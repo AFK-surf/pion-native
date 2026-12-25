@@ -1,0 +1,90 @@
+// The making of what plays: an export's pictures and sound, only that they go to the page and no file.
+
+import { audioFilters, frameStartUs, jobParts, SOUND_RATE, videoFilters } from './edit.js';
+import { toPicture } from './preview.js';
+import { Pump } from './transcode.js';
+
+const AHEAD_US = 500_000; // made before it is due
+// The sound and the picture of a file can lie apart, or one ends early. What is this far behind the
+// other counts as a gap, else the page would wait for it with ever more of the other in its hands.
+const APART_US = 1_000_000;
+const CHUNK = SOUND_RATE / 10;
+const SCALER = 'bilinear'; // less work than an export's, and each picture is gone in a moment
+
+/**
+ * Makes everything from frame `fromNumber` of the edited video on, never far ahead of `playhead.us`,
+ * which rings `playhead.bell`. `tell({ picture, atUs })`, `tell({ sound: [samples of each channel] })`, each with
+ * `picturesUntilUs` and `soundUntilUs`.
+ */
+export async function play(ff, { blob, info, edit, size, decoder, hasSound, fromNumber, playhead, signal, tell }) {
+  const stream = info.video === null ? null : info.streams[info.video];
+  const fromUs = frameStartUs(size, fromNumber);
+  playhead.us = Math.max(playhead.us, fromUs);
+  const job = ff.openJob(blob, null, {
+    parts: jobParts(stream, edit, size, { fromUs, scaler: SCALER }), video: stream !== null, audio: hasSound, decodeOutside: decoder !== null, encodeOutside: true,
+    width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
+    videoFilters: stream === null ? '' : videoFilters(edit, size, { fromNumber }), audioFilters: audioFilters(edit, fromUs),
+  });
+  let pictures = { untilUs: stream === null ? Infinity : fromUs, ended: stream === null };
+  let sound = { untilUs: hasSound ? fromUs : Infinity, ended: !hasSound };
+  let samples = 0; // told
+  let waiting = [];
+  let waitingFor = 0;
+
+  // Up to where nothing more is to come of `one`. Once there is a gap, no more than usual is made ahead of it.
+  const until = (one, other) => {
+    if (one.ended) return Infinity;
+    if (!other.ended && other.untilUs - one.untilUs > APART_US) one.gap = true;
+    return one.gap ? Math.max(one.untilUs, other.untilUs) : one.untilUs;
+  };
+  const say = (what, move) => tell({ ...what, picturesUntilUs: until(pictures, sound), soundUntilUs: until(sound, pictures) }, move);
+
+  const move = async () => {
+    while (!pictures.ended) {
+      const f = job.pull();
+      if (f === null) break;
+      if (f === false) {
+        pictures.ended = true;
+        break;
+      }
+      const picture = await toPicture(ff, f, size, stream);
+      pictures = { untilUs: frameStartUs(size, f.number + 1), ended: false };
+      say({ picture, atUs: frameStartUs(size, f.number) }, [picture]);
+    }
+    while (!sound.ended) {
+      const channels = job.pullSound();
+      if (channels === null) break;
+      if (channels === false) sound.ended = true;
+      else {
+        waiting.push(channels);
+        waitingFor += channels[0].length;
+      }
+      if (waitingFor === 0 || (waitingFor < CHUNK && !sound.ended)) continue;
+      const joined = waiting[0].map((_, side) => {
+        const all = new Float32Array(waitingFor);
+        let at = 0;
+        for (const part of waiting) {
+          all.set(part[side], at);
+          at += part[side].length;
+        }
+        return all;
+      });
+      samples += waitingFor;
+      waiting = [];
+      waitingFor = 0;
+      sound = { ...sound, untilUs: fromUs + (samples * 1e6) / SOUND_RATE, gap: false };
+      say({ sound: joined }, joined.map((c) => c.buffer));
+    }
+    return (pictures.ended && sound.ended) || Math.min(until(pictures, sound), until(sound, pictures)) < playhead.us + AHEAD_US;
+  };
+
+  const pump = new Pump(ff, job, { decoder: stream === null ? null : decoder, stream, fps: size.fpsNum / size.fpsDen, signal, move });
+  playhead.bell = pump.bell;
+  try {
+    await pump.run();
+    while (!pictures.ended || !sound.ended) await pump.settle();
+  } finally {
+    pump.close();
+    job.close();
+  }
+}

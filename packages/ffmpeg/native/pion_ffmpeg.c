@@ -2587,6 +2587,26 @@ static int32_t check_loops(const AVFilterGraph *graph) {
     return 0;
 }
 
+// Makes a graph whose ends are all linked ready to run, and looks at the sizes it came to.
+static int32_t configure_graph(AVFilterGraph *graph) {
+    int32_t st = check_loops(graph);
+    if (st == 0) {
+        int rc = avfilter_graph_config(graph, NULL);
+        // `scale` of old versions finds an option it does not know only here.
+        st = rc == AVERROR_OPTION_NOT_FOUND ? PION_FFMPEG_E_FILTER_OPTION : rc < 0 ? status_of(rc) : 0;
+    }
+    for (unsigned i = 0; st == 0 && i < graph->nb_filters; i++) {
+        const AVFilterContext *ctx = graph->filters[i];
+        for (unsigned k = 0; k < ctx->nb_inputs; k++) {
+            const AVFilterLink *link = ctx->inputs[k];
+            if (link->type == AVMEDIA_TYPE_VIDEO && !size_ok(link->w, link->h)) {
+                st = PION_FFMPEG_E_LIMIT;
+            }
+        }
+    }
+    return st;
+}
+
 static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg) {
     AVFilterInOut *ins = NULL;
     AVFilterInOut *outs = NULL;
@@ -2621,24 +2641,7 @@ static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg) 
     }
     avfilter_inout_free(&ins);
     avfilter_inout_free(&outs);
-    if (st == 0) {
-        st = check_loops(f->graph);
-    }
-    if (st == 0) {
-        int rc = avfilter_graph_config(f->graph, NULL);
-        // `scale` of old versions finds an option it does not know only here.
-        st = rc == AVERROR_OPTION_NOT_FOUND ? PION_FFMPEG_E_FILTER_OPTION : rc < 0 ? status_of(rc) : 0;
-    }
-    for (unsigned i = 0; st == 0 && i < f->graph->nb_filters; i++) {
-        const AVFilterContext *ctx = f->graph->filters[i];
-        for (unsigned k = 0; k < ctx->nb_inputs; k++) {
-            const AVFilterLink *link = ctx->inputs[k];
-            if (link->type == AVMEDIA_TYPE_VIDEO && !size_ok(link->w, link->h)) {
-                st = PION_FFMPEG_E_LIMIT;
-            }
-        }
-    }
-    return st;
+    return st == 0 ? configure_graph(f->graph) : st;
 }
 
 int64_t pion_ffmpeg_filter_open(const char *names, int64_t names_len, const int64_t *cfg) {

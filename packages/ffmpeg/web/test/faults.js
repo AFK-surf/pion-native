@@ -1,0 +1,203 @@
+// What goes wrong in browsers but not when a test wants it to. Most faults happen once, then all is well.
+
+const armed = new Map();
+const take = (name) => {
+  const fault = armed.get(name);
+  armed.delete(name);
+  return fault;
+};
+let release;
+
+// What a test may ask for by `{ fault: 'counts' }`: pictures the browser decoded, bytes read of files.
+const counts = { fault: 'counts', decoded: 0, read: 0 };
+
+// Ahead of the worker's own handler, which does not see these.
+addEventListener('message', (event) => {
+  if (event.data.fault === undefined) return;
+  event.stopImmediatePropagation();
+  if (event.data.fault === 'release') release();
+  else if (event.data.fault === 'counts') postMessage({ ...counts });
+  else armed.set(event.data.fault, event.data);
+});
+
+// `hold`: the browser takes its time to copy a picture into FFmpeg's memory, until `release`.
+if (typeof VideoFrame !== 'undefined') {
+  const { copyTo } = VideoFrame.prototype;
+  VideoFrame.prototype.copyTo = async function (...args) {
+    if (take('hold')) {
+      const held = new Promise((resolve) => (release = resolve));
+      postMessage({ fault: 'held' });
+      await held;
+      const done = await copyTo.apply(this, args);
+      postMessage({ fault: 'copied' });
+      return done;
+    }
+    return copyTo.apply(this, args);
+  };
+}
+
+// `crash`: the instance ends in the middle of a call, as it does when it runs out of stack or hits a trap.
+const crashing = (imports) => Object.fromEntries(Object.entries(imports).map(([name, all]) => [name, Object.fromEntries(
+  Object.entries(all).map(([key, f]) => [key, typeof f !== 'function' ? f : (...args) => {
+    if (take('crash')) throw new WebAssembly.RuntimeError('unreachable');
+    return f(...args);
+  }]),
+)]));
+for (const name of ['instantiate', 'instantiateStreaming']) {
+  const real = WebAssembly[name];
+  WebAssembly[name] = (source, imports) => real.call(WebAssembly, source, crashing(imports));
+}
+
+// `unreadable`: the file cannot be read, once.
+const { readAsArrayBuffer } = FileReaderSync.prototype;
+FileReaderSync.prototype.readAsArrayBuffer = function (blob) {
+  if (take('unreadable')) throw new DOMException('Not now.', 'NotReadableError');
+  counts.read += blob.size;
+  return readAsArrayBuffer.call(this, blob);
+};
+
+// Where an export is kept. `write`: once more than `after` bytes would be written, only half of them are, and the
+// call fails as `how` says: by the name of an exception, or 'short' where it only tells how much it wrote.
+// `store`: there is no way to a new private file. `flush`, `finish`: a private or a chosen file fails as it is completed.
+// All say `met` with the bytes that were written.
+const refuse = (fault, written) => {
+  postMessage({ fault: 'met', written });
+  if (fault.how !== 'short') throw new DOMException('As the test wants it.', fault.how);
+};
+let written = 0;
+const tooMuch = (bytes) => {
+  const fault = armed.get('write');
+  if (fault === undefined) return null;
+  fault.written = (fault.written ?? 0) + bytes;
+  if (fault.written <= fault.after) return null;
+  written = fault.written - bytes + (bytes >> 1);
+  return take('write');
+};
+if (typeof FileSystemSyncAccessHandle !== 'undefined') {
+  const { write, flush } = FileSystemSyncAccessHandle.prototype;
+  FileSystemSyncAccessHandle.prototype.write = function (data, options) {
+    const fault = tooMuch(data.length);
+    if (fault === null) return write.call(this, data, options);
+    const done = write.call(this, data.subarray(0, data.length >> 1), options);
+    refuse(fault, written);
+    return done;
+  };
+  FileSystemSyncAccessHandle.prototype.flush = function () {
+    const fault = take('flush');
+    if (fault) refuse(fault, this.getSize());
+    return flush.call(this);
+  };
+  const { createSyncAccessHandle } = FileSystemFileHandle.prototype;
+  FileSystemFileHandle.prototype.createSyncAccessHandle = async function (...args) {
+    const fault = take('store');
+    if (fault) refuse(fault, 0);
+    return createSyncAccessHandle.apply(this, args);
+  };
+}
+if (typeof FileSystemWritableFileStream !== 'undefined') {
+  const { write } = FileSystemWritableFileStream.prototype;
+  const { close } = WritableStream.prototype;
+  FileSystemWritableFileStream.prototype.write = async function (chunk) {
+    const fault = tooMuch(chunk.data.length);
+    if (fault === null) return write.call(this, chunk);
+    await write.call(this, { ...chunk, data: chunk.data.subarray(0, chunk.data.length >> 1) });
+    return refuse(fault, written);
+  };
+  FileSystemWritableFileStream.prototype.close = async function () {
+    const fault = take('finish');
+    if (fault) refuse(fault, 0);
+    return close.call(this);
+  };
+}
+
+// `shallow`: the decoder gives its pictures in 8-bit RGB, whatever the file has, as Firefox does.
+const shallow = (picture) => {
+  const { codedWidth, codedHeight, timestamp, duration } = picture;
+  picture.close();
+  return new VideoFrame(new Uint8Array(codedWidth * codedHeight * 4).fill(128), { format: 'BGRX', codedWidth, codedHeight, timestamp, duration });
+};
+
+// `rgb`: the same with the pictures as they are, as Firefox gives plain video on a Mac.
+const asRgb = (picture) => {
+  const { displayWidth: codedWidth, displayHeight: codedHeight, timestamp, duration } = picture;
+  const c = new OffscreenCanvas(codedWidth, codedHeight).getContext('2d', { willReadFrequently: true });
+  c.drawImage(picture, 0, 0);
+  picture.close();
+  const { data } = c.getImageData(0, 0, codedWidth, codedHeight);
+  for (let i = 0; i < data.length; i += 4) [data[i], data[i + 2]] = [data[i + 2], data[i]];
+  return new VideoFrame(data, { format: 'BGRX', codedWidth, codedHeight, timestamp, duration });
+};
+
+// `dies`: the decoder gives up after `after` pictures. `stuck`: it takes everything and gives nothing.
+if (typeof VideoDecoder !== 'undefined') {
+  const Real = VideoDecoder;
+  self.VideoDecoder = class extends Real {
+    constructor({ output, error }) {
+      let given = 0;
+      super({
+        output: (picture) => {
+          counts.decoded++;
+          if (++given <= (armed.get('dies')?.after ?? Infinity)) return output(armed.has('shallow') ? shallow(picture) : armed.has('rgb') ? asRgb(picture) : picture);
+          picture.close();
+          if (this.state === 'closed') return;
+          take('dies');
+          this.close();
+          error(new DOMException('Decoding error.', 'EncodingError'));
+        },
+        error,
+      });
+    }
+
+    decode(chunk) {
+      if (armed.has('stuck')) {
+        if (!armed.get('stuck').told) postMessage({ fault: 'stuck' });
+        armed.get('stuck').told = true;
+        return;
+      }
+      super.decode(chunk);
+    }
+
+    flush() {
+      return armed.has('stuck') ? new Promise(() => {}) : super.flush();
+    }
+  };
+}
+
+// `encoder`: it cannot be configured (`after` 0), or gives up after that many pictures.
+// `reorder`: an encoder that gives every other picture before the one ahead of it, as one with B pictures
+// does. With `always` it does so in the Baseline profile too, which has none.
+if (typeof VideoEncoder !== 'undefined') {
+  const Real = VideoEncoder;
+  self.VideoEncoder = class extends Real {
+    constructor({ output, error }) {
+      let held = null;
+      let given = 0;
+      super({
+        output: (chunk, meta) => {
+          if (++given === armed.get('encoder')?.after) {
+            take('encoder');
+            this.close();
+            return error(new DOMException('Encoding error.', 'EncodingError'));
+          }
+          if (this.state === 'closed') return;
+          if (!this.reorders || chunk.type === 'key') return output(chunk, meta);
+          if (held === null) return void (held = chunk);
+          output(chunk);
+          output(held);
+          held = null;
+        },
+        error,
+      });
+    }
+
+    configure(config) {
+      if (armed.get('encoder')?.after === 0) {
+        take('encoder');
+        throw new DOMException('Not now.', 'NotSupportedError');
+      }
+      const fault = armed.get('reorder');
+      this.reorders = fault !== undefined && (fault.always || !config.codec.startsWith('avc1.42'));
+      return super.configure(config);
+    }
+  };
+}

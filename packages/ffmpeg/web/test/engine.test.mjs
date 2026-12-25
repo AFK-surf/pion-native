@@ -1,0 +1,1705 @@
+// The engine in a real browser: `node --test test/engine.test.mjs`, after build.sh. Needs Chrome, ffmpeg and ffprobe.
+// The inputs are made here with FFmpeg's own encoders; the H.264 one is an export of the first test.
+
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { promisify } from 'node:util';
+import { gunzipSync } from 'node:zlib';
+import { launch } from './chrome.mjs';
+import { serve } from '../serve.mjs';
+
+const run = promisify(execFile);
+const ffmpeg = (...args) => run('ffmpeg', ['-v', 'error', '-y', ...args], { encoding: 'buffer', maxBuffer: 1 << 28 });
+const S = 1e6;
+let dir, server, chrome, page;
+
+// 6 s of moving bars and a tone that gets higher each second.
+const SOURCE = ['-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=25:d=6', '-f', 'lavfi', '-i', 'aevalsrc=0.4*sin(2*PI*t*(300+100*floor(t))):s=44100:d=6'];
+
+// 50 pictures, each lighter than the one before, in H.264 with B pictures, which no encoder of FFmpeg's own makes.
+const IN_ANOTHER_ORDER = [
+  'H4sICEBxLWsCA2IubXA0AGNgYFBIK6ksyCzOz2VgYGIA0UBslFiWbJhbYGLIwMDalZufX8bAwJCTW5aRwoACmF8wMLBfYGBkACEEYERVhc53YMALmBgYWLaWFCVmA9kxJdlgO5kxTQPa',
+  'y4DfHqz2LgDiBDBXJTWlpBhIy6TmFJcgdIDMZYHqZdHNTclMBDIUclPQ/W4ExCkMoUfAHN2MlJwimExZZkoqssowID/fIzEvJScVpIb5Rm5mXhqQIVKWCzYU2ZkqKRA5mZSi1DQkb/CU',
+  'FuUoQNjMM4pLknKA7APFJcUpSGo2gCINR1CAPJ7A4AGkPWAqRH2A6s0M9Qwt9QwNDBVyMpMqjMxMkHRI/P8PJM2AqpwZUxh4/j9kkEoH0mvKBLnMDriAIoUFRJywCVgm2MDIwJrxwrn/',
+  '9N8fP0B6BQoSiwug7gBhkaSSImgg832AmV9cAo4AmHuNwHEP9DvQXzBxZqicKBBrApkTkhF6DCByLFD9XAyofJi5THSS54AmXiaGkeEuFlhcJSPFITQewfQdoFwVWo4BpU9hIOYFpWko',
+  'lgUlCqgYCMuh8RXQ+EpIbCMqmKdIonkgvkhxSXI+wt+su4B0YmlKCaiwiMxNBdMgoIhcMAALk6LEgoIc5GypkwkpfVRWluTngzN+IlgzOMCBOTQNmEPNgRnUGMjlSCtKBZYszEdygYpA',
+  'pU5qRyMD7/9/3z78YzVzVAmYLnj2xVxj+f2iO/amBf+c9EBbbznTjFUMMg2MFhwCO4Ea+B1ncUrcsGNxMf//b3kL43GgEKfjPIE+xXqGz40gCxjnSfgKrGcMhrJvTYCwJR1nSQm9YuEQ',
+  'EOvIkWdSkWdi4MiHm8DlOE+xuyP+P8QITsZ5mt4u2v/B+kCcmypQjpTjLG1hsCHXQKa4yDMpMLQhm2LUmSSOMMXKM5ALborVzSVQU2QcZ9kIWjUysbBu3bpImv3ARPYDHQxMkv//zRNg',
+  'Owsxx7nzEZI53p4XEeZ43+iEcuQcZ/lcrIKYAzLo4BN5dmDQMon+/2fhIGUACZkQjxmt9TC9MTNWQvXqpXY0NDDy//veuN/oZPOWNdPl55VfOnXm8znn43WSX1s3qnuo7yra5ejg4sBY',
+  'wnafByngj2AJ+AaiA75FnimB8oAHmYI14BtICviV7AcWwAL+DAkBL4sS8PLMHyqZPwBrCsV4ULgbEgr3RgYWe3C4n9p66rXq8edzv2zabPN5wsf7bbWJOZ6XON/NWTchQFCAIZZx+2FE',
+  'uLO2GMPdSUaCPyLPtIAj/v+/ng1sT0kId6AhWsHQcK9hEXJwdIClLgCmyiuedgkAAA==',
+];
+
+// White, grey, red and blue as BT.709 has them, side by side, in HLG: VP9 with 10 bits, for the same reason.
+const FOUR_IN_HLG = [
+  'H4sIAAAAAAAC/5Nyvb94vlNbI6PTdyD+1Mji9LmRw6mppTw1KdepvZHJqbWRSSK4IZ2RAQSYvAR9Z5fs8t3dHby6RdRzZVrwmsaFEJ5YyLpsIO+Y7+4eIE8o5HB68JomRgUIVyZ4N1CyicnkDcQchk',
+  'gGWgGQqxZoXd/YzO/k4NvQ4pNYlhbuCKZcOjsc+h3AikCOvboO6haf642MxUc7oPoZ5zQyKG2d01yal9LRyNDWGhYfFmDZ3Mio/Li5hfv1IYYHczc0MTLsanSY1cgUumFC6K5GodCNjZyhu4F4ZyMj',
+  'yONXiosvJh/oTkaYmX5ijuvidlc/Z38X1yCX9n6gc5IVcjKTygoqdMsKLNNPLHRd3OESGuQY4unv59I+2cDACoQM9QxggEHeeVupw9bnjQyLrzQyMDRM8mx2CmD/wfibQUaIj4eHgUEigYEh3f7//9',
+  'wKibmPA////xr3ZraG/P//19cZ/geCkhKg3P+v/zbJRp/8/P//yYnRINHJMx///88nG72GYfHURoYTDNMYHCbNYXBlYGAGmhalcAAkzDgBKuySgCzMFIFVNbMCVNj5AFwYFPsTd/dvbmTY3gVMZR+b',
+  'GCs/NDIDAPc7BPF6AgAA',
+];
+
+// Four white pictures of 64x64 in HLG as AV1, which this FFmpeg cannot decode and has no encoder of its own for.
+const HLG_AS_AV1 = [
+  'H4sIAAAAAAAC/31SzUrDQBCeJFVqUay1h4JFIvQggmCLHoWCIEW86knQbTbR4G4TkjWop3r1DUTfQfCkB0HFB+gbePDiW9SZtLVr/RkymdlvZud3AcD21Fnox4EEMIEkS1aqKGsyXK0CWCUZBAkACJ',
+  'kccfhG1geyDQbQNyTju9fouQ7/konfoYrYMep76jjNaf2Mhnnh/zy/5q1/FVBxuYpRll0Rq+GNftz0rvEmuc9QsSUf7X2RYNh5TQ/LR1xEA0vic1f33MVz0GAtLlzyMS6l3/JQKSYyDaqXWeE9W5lH',
+  'rqe1MXkSCbunG1uxagrUX2IVc83njhb3xyio6To0UDYGHtPbLHFs4TdZIJdZUv1xo9Tt4n8OTRsXsA25KVrObfd6f6lQKWTxkPN8V6SZZp1ARC1HnMIEFJCR8iGLw34lxMWmivpjtgadlWKVrmBQcQ',
+  'aA4kIRO9Nx4jJizgiW6csK2s61ygmfp7I0xphOoK2Z5rB+whWtd026qSRa0FeJ649YGAp9LFm/916yXuTSnvclZ2pkOLWpPNy3wcSXZj28m7WZFeupDbD5CITZMN9BaOwZ6xzvINRG6CqP0LiZyQyh',
+  'm4NP0MKxxZ8DAAA=',
+];
+
+const piped = async (name, ...args) => writeFile(join(dir, name), (await ffmpeg(...args, '-')).stdout);
+
+before(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'ffmpeg-web-test-'));
+  const at = (name) => join(dir, name);
+  await Promise.all([
+    ffmpeg(...SOURCE, '-c:v', 'mpeg4', '-q:v', '2', '-g', '50', '-c:a', 'aac', '-shortest', at('mpeg4.mp4')),
+    ffmpeg(...SOURCE, '-c:v', 'ffv1', '-c:a', 'pcm_s16le', at('lossless.mkv')),
+    ffmpeg(...SOURCE, '-t', '1', '-c:v', 'snow', '-strict', '-2', '-c:a', 'aac', at('snow.mkv')),
+    ffmpeg(...SOURCE.slice(0, 4), '-t', '1', '-c:v', 'snow', '-strict', '-2', at('silent-snow.mkv')),
+    ffmpeg('-f', 'lavfi', '-i', 'sine=d=3', '-c:a', 'aac', at('sound.m4a')),
+    ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2', '-c:v', 'mpeg4', at('silent.mp4')),
+    ffmpeg(...SOURCE.slice(0, 4), '-f', 'lavfi', '-i', 'sine=d=1', '-c:v', 'mpeg4', '-c:a', 'aac', at('short-sound.mp4')),
+    ffmpeg('-f', 'lavfi', '-i', 'color=white:s=640x360:r=25:d=0.2', '-c:v', 'mpeg4', '-q:v', '2', at('white.mp4')),
+    ffmpeg('-f', 'lavfi', '-i', 'color=red:s=320x180:r=25:d=0.4', '-c:v', 'mpeg4', '-q:v', '2', at('red.mp4')),
+    ffmpeg('-f', 'lavfi', '-i', 'color=red:s=320x180:r=25:d=0.4,setparams=color_primaries=smpte170m:color_trc=smpte170m:colorspace=smpte170m', '-c:v', 'mpeg4', '-q:v', '2',
+      '-color_primaries', 'smpte170m', '-color_trc', 'smpte170m', '-colorspace', 'smpte170m', at('red-tv.mp4')),
+    ffmpeg(...SOURCE.slice(0, 4), '-vf', 'format=yuv420p,lutyuv=u=(val-128)*0.4+128:v=(val-128)*0.4+128', '-t', '1', '-c:v', 'mpeg4', '-q:v', '2', at('pale.mp4')),
+    ffmpeg('-f', 'lavfi', '-i', 'aevalsrc=0.4*sin(2*PI*200*t):s=48000:d=10', at('tone.wav')),
+    // A short beep in the middle of each half second.
+    ffmpeg('-f', 'lavfi', '-i', "aevalsrc='if(lt(mod(t+0.25,0.5),0.05),0.5*sin(2*PI*1000*t),0)':s=48000:d=20", at('beeps.wav')),
+    // Red, green, blue and white, 2 s each: a picture says when it begins, and nothing how long it stays.
+    ffmpeg('-f', 'lavfi', '-i', 'color=red:s=320x180:r=1:d=2', '-f', 'lavfi', '-i', 'color=lime:s=320x180:r=1:d=2', '-f', 'lavfi', '-i', 'color=blue:s=320x180:r=1:d=2',
+      '-f', 'lavfi', '-i', 'color=white:s=320x180:r=1:d=2.04', '-lavfi', 'concat=n=4,settb=1/1000,select=not(mod(n\\,2))+gte(t\\,7.9)', '-fps_mode', 'passthrough',
+      '-enc_time_base', '1/1000', '-c:v', 'mpeg4', '-q:v', '2', at('stills.mkv')),
+    // The same without a word on how long it is, as what is written while it is recorded.
+    piped('live.mkv', ...SOURCE, '-c:v', 'mpeg4', '-q:v', '2', '-c:a', 'aac', '-f', 'matroska'),
+    piped('large-live.mkv', ...SOURCE, '-c:v', 'ffv1', '-c:a', 'pcm_s16le', '-f', 'matroska'),
+    ffmpeg(...SOURCE, '-c:v', 'mpeg4', '-q:v', '2', '-c:a', 'dca', '-strict', '-2', at('odd-sound.mkv')),
+    ffmpeg(...SOURCE, '-c:v', 'mpeg4', '-q:v', '2', '-af', 'aselect=not(between(t\\,1\\,5))', '-c:a', 'pcm_s16le', at('hole.mkv')),
+    writeFile(at('order.mp4'), gunzipSync(Buffer.from(IN_ANOTHER_ORDER.join(''), 'base64'))),
+    writeFile(at('hlg.webm'), gunzipSync(Buffer.from(FOUR_IN_HLG.join(''), 'base64'))),
+    writeFile(at('hlg-av1.mp4'), gunzipSync(Buffer.from(HLG_AS_AV1.join(''), 'base64'))),
+    writeFile(at('text.mp4'), 'This is no video.\n'.repeat(500)),
+  ]);
+  server = await serve(0, { '/media/': `${dir}/` });
+  chrome = await launch();
+  page = await chrome.page(`http://localhost:${server.address().port}/test/engine.html`);
+  await page.until(() => window.ready);
+  await page.run(() => {
+    window.engines = { browser: engine, ffmpeg: new Engine({ prefer: { decode: 'ffmpeg', encode: 'ffmpeg' } }), decoder: new Engine({ prefer: { encode: 'ffmpeg' } }) };
+    window.load = async (name, by = 'browser') => {
+      const response = await fetch(`/media/${name}`);
+      return engines[by].open(await response.blob());
+    };
+    // An engine whose workers fail when they are told to: `faulty.fail('screen', { fault: 'crash' })`.
+    window.faulty = (prefer) => {
+      const [engine, Real] = [new Engine({ prefer }), Worker];
+      window.Worker = class extends Real {
+        constructor(url, options) {
+          super(String(url).replace('/src/worker.js', '/test/worker.js'), options);
+        }
+      };
+      for (const who of ['screen', 'player', 'exporter']) engine[who].start();
+      window.Worker = Real;
+      return Object.assign(engine, {
+        fail: (who, fault) => engine[who].worker.postMessage(fault),
+        told: (who, what) => new Promise((resolve) => engine[who].worker.addEventListener('message', ({ data }) => data.fault === what && resolve(data))),
+        counts(who) {
+          const counts = this.told(who, 'counts');
+          this.fail(who, { fault: 'counts' });
+          return counts;
+        },
+      });
+    };
+    window.bytes = async (name) => (await fetch(`/media/${name}`)).blob();
+    window.why = (work) => Promise.resolve().then(work).then(() => 'none', (error) => error.reason ?? String(error));
+    window.storedFiles = async () => {
+      const names = [];
+      for await (const name of (await navigator.storage.getDirectory()).keys()) names.push(name);
+      return names.sort().join();
+    };
+    window.base64 = (blob) => new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+      reader.readAsDataURL(blob);
+    });
+    window.pixels = (bitmap) => {
+      const c = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
+      c.drawImage(bitmap, 0, 0);
+      return new Blob([c.getImageData(0, 0, bitmap.width, bitmap.height).data]);
+    };
+  });
+});
+
+after(async () => {
+  await chrome?.close();
+  server?.close();
+  await rm(dir, { recursive: true, force: true });
+});
+
+/** Exports in the page, keeps the file as `out` and says what ffprobe and a full decode find in it. */
+async function exported(name, out, edit, options = {}, by = 'browser') {
+  const { data, ...result } = await page.run(async (name, edit, options, by) => {
+    const own = by.fault && faulty(by.prefer);
+    if (own) own.fail('exporter', by);
+    const media = own ? await own.open(await bytes(name)) : await load(name, by);
+    const progress = [];
+    const { file, ...done } = await media.export(edit, { ...options, onProgress: (p) => progress.push(p.progress) });
+    const data = await base64(file);
+    await media.close();
+    own?.close();
+    return { ...done, progress, data };
+  }, name, edit, options, by);
+  const path = join(dir, out);
+  await writeFile(path, Buffer.from(data, 'base64'));
+  const { stdout } = await run('ffprobe', ['-v', 'error', '-count_frames', '-show_streams', '-show_format', '-of', 'json', path]);
+  const { stderr } = await ffmpeg('-xerror', '-i', path, '-f', 'null', '-');
+  assert.equal(stderr.toString(), '');
+  const { streams, format } = JSON.parse(stdout);
+  const find = (type) => streams.find((s) => s.codec_type === type);
+  assert.equal(Number(format.size), result.bytes);
+  // It begins again when FFmpeg takes over.
+  if (!result.fellBack) assert.deepEqual(result.progress, [...result.progress].sort((a, b) => a - b));
+  assert.equal(result.progress.at(-1), 1);
+  return { ...result, path, video: find('video'), audio: find('audio'), seconds: Number(format.duration) };
+}
+
+// A file that the browser decodes by itself.
+let h264;
+const browserFile = () => (h264 ??= exported('mpeg4.mp4', 'h264.mp4', {}));
+
+/** Mean difference of two RGB pictures, 0..255. */
+function difference(a, b, channelsA = 4, channelsB = 3) {
+  assert.equal(a.length / channelsA, b.length / channelsB);
+  let sum = 0;
+  for (let i = 0, j = 0; i < a.length; i += channelsA, j += channelsB) for (let c = 0; c < 3; c++) sum += Math.abs(a[i + c] - b[j + c]);
+  return sum / ((a.length / channelsA) * 3);
+}
+
+const still = async (path, seconds) =>
+  (await ffmpeg('-i', path, '-vf', `select=gte(t\\,${seconds - 0.001}),scale=out_range=pc,format=rgb24`, '-frames:v', '1', '-f', 'rawvideo', '-')).stdout;
+
+const EDIT = {
+  parts: [{ startUs: 1 * S, endUs: 3 * S }, { startUs: 4 * S, endUs: 6 * S, speed: 2 }, { startUs: 0, endUs: 0.5 * S, speed: 0.25 }],
+  aspect: 9 / 8, rotate: 1, flip: true, zoom: 1.2, center: { x: 0.4, y: 0.3 }, tilt: -7,
+  look: 'film', brightness: 0.2, saturation: 0.5, volume: 0.5, fadeInUs: 0.5 * S,
+};
+
+for (const [by, codec] of [['browser', 'h264'], ['ffmpeg', 'mpeg4']]) {
+  test(`parts, speeds and filters, by ${by}`, async () => {
+    const r = await exported('mpeg4.mp4', `edited-${by}.mp4`, EDIT, {}, by);
+    assert.equal(r.encodedBy, by);
+    assert.equal(r.lengthUs, 5 * S);
+    assert.deepEqual([r.video.codec_name, r.video.width, r.video.height, r.video.nb_read_frames], [codec, 360, 320, '125']);
+    assert.equal(r.audio.codec_name, 'aac');
+    assert.ok(Math.abs(r.seconds - 5) < 0.06, `${r.seconds} s`);
+    // The preview shows what the export gives, in each part and in the fade.
+    const times = [0.24, 1, 2.52, 4];
+    const frames = await page.run(async (edit, times, by) => {
+      const media = await load('mpeg4.mp4', by);
+      const out = [];
+      for (const t of times) {
+        const bitmap = await media.frame(t * 1e6, { edit });
+        out.push({ size: [bitmap.width, bitmap.height], data: await base64(pixels(bitmap)) });
+      }
+      await media.close();
+      return out;
+    }, EDIT, times, by);
+    await Promise.all(times.map(async (t, i) => {
+      assert.deepEqual(frames[i].size, [360, 320]);
+      const off = difference(Buffer.from(frames[i].data, 'base64'), await still(r.path, t));
+      assert.ok(off < 6, `at ${t} s the pictures differ by ${off}`);
+    }));
+  });
+}
+
+const OWN = {
+  aspect: 9 / 8, rotate: 1, look: 'film', zoom: 1.2, volume: 0.5, fadeInUs: 0.2 * S, fadeOutUs: 0.2 * S,
+  parts: [
+    { startUs: 1 * S, endUs: 2.03 * S },
+    { startUs: 2.03 * S, endUs: 3 * S, look: 'mono', brightness: 0.2, zoom: 2, center: { x: 0.3, y: 0.6 }, tilt: 10, volume: 1 },
+    { startUs: 4 * S, endUs: 5.5 * S, speed: 1.5, look: 'cool', fadeInUs: 0.24 * S, fadeOutUs: 0.4 * S },
+    { startUs: 3 * S, endUs: 3.48 * S, tilt: -5, saturation: 2 },
+  ],
+};
+
+for (const by of ['browser', 'ffmpeg']) {
+  test(`parts with settings of their own, by ${by}`, async () => {
+    const r = await exported('mpeg4.mp4', `own-${by}.mp4`, OWN, {}, by);
+    assert.deepEqual([r.video.width, r.video.height, r.video.nb_read_frames], [360, 320, '87']);
+    const { stdout } = await ffmpeg('-i', r.path, '-vf', 'scale=out_range=pc,format=rgb24', '-f', 'rawvideo', '-');
+    const one = 360 * 320 * 3;
+    const exportedFrame = (i) => stdout.subarray(i * one, (i + 1) * one);
+    // Around where the parts meet (frames 26, 50 and 75), in the fades, and at both ends.
+    const numbers = [0, 1, 4, 12, 24, 25, 26, 27, 40, 48, 49, 50, 51, 53, 56, 63, 66, 70, 73, 74, 75, 76, 80, 84, 86];
+    const shown = await page.run(async (edit, numbers, by) => {
+      const media = await load('mpeg4.mp4', by);
+      const out = [];
+      for (const i of numbers) out.push(await base64(pixels(await media.frame(i * 40000, { edit }))));
+      await media.close();
+      return out;
+    }, OWN, numbers, by);
+    for (const [i, number] of numbers.entries()) {
+      const off = difference(Buffer.from(shown[i], 'base64'), exportedFrame(number));
+      assert.ok(off < 6, `frame ${number} differs by ${off}`);
+    }
+    // The settings change with the very frame.
+    const mean = (i, f) => {
+      const frame = exportedFrame(i);
+      let sum = 0;
+      for (let k = 0; k < one; k += 3) sum += f(frame[k], frame[k + 1], frame[k + 2]);
+      return sum / (one / 3);
+    };
+    const colour = (i) => mean(i, (r, g, b) => Math.max(r, g, b) - Math.min(r, g, b));
+    const light = (i) => mean(i, (r, g, b) => (r + g + b) / 3);
+    assert.ok(colour(25) > 40 && colour(26) < 4 && colour(49) < 4, `${[25, 26, 49].map(colour)}`);
+    assert.ok(light(49) > 60 && light(50) < 2 && light(74) < 16 && light(75) > 60, `${[49, 50, 74, 75].map(light)}`);
+  });
+}
+
+// The first channel of a file, at its rate.
+const waveOf = async (path) => {
+  const { stdout } = await ffmpeg('-i', path, '-ac', '1', '-f', 'f32le', '-');
+  return new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + stdout.length));
+};
+
+test('volumes change where the parts meet, and are not heard to', async () => {
+  const parts = [
+    { startUs: 0, endUs: S }, { startUs: S, endUs: 2 * S, volume: 0.25 }, { startUs: 2 * S, endUs: 3 * S, volume: 2 },
+    { startUs: 3 * S, endUs: 4.5 * S, speed: 1.5, volume: 1 }, { startUs: 4.5 * S, endUs: 5.5 * S, volume: 0 },
+    { startUs: 7.1234 * S, endUs: 8.1234 * S, fadeInUs: 0.5 * S, fadeOutUs: 0.25 * S }, { startUs: 8.1234 * S, endUs: 9.1234 * S },
+  ];
+  const wave = await waveOf((await exported('tone.wav', 'volumes.mp4', { volume: 0.5, parts })).path);
+  const loud = (from, to = from + 0.05) => {
+    const piece = wave.subarray(Math.round(from * 48000), Math.round(to * 48000));
+    return Math.sqrt((2 * piece.reduce((sum, x) => sum + x * x, 0)) / piece.length);
+  };
+  for (const [at, is] of [
+    [0.5, 0.2], [0.94, 0.2], [1.01, 0.1], [1.94, 0.1], [2.01, 0.8], [2.94, 0.8], [3.02, 0.4], [3.93, 0.4], [4.02, 0], [4.9, 0],
+    [5.225, 0.1], [5.6, 0.2], [5.85, 0.1], [6.01, 0.2], [6.9, 0.2],
+  ]) assert.ok(Math.abs(loud(at) - is) < 0.02, `${loud(at)} loud at ${at} s instead of ${is}`);
+  // A click is a bend in the wave; that of the tone itself is 0.00055 at a volume of 2.
+  let [worst, where] = [0, 0];
+  for (let i = 2; i < 6.95 * 48000; i++) {
+    const bend = Math.abs(wave[i] - 2 * wave[i - 1] + wave[i - 2]);
+    if (bend > worst) [worst, where] = [bend, i / 48000];
+  }
+  assert.ok(worst < 0.02, `a click of ${worst} at ${where} s`);
+});
+
+test('the sound stays in step through many parts of other speeds', async () => {
+  const speeds = [1, 1.5, 1, 0.7, 2];
+  const parts = Array.from({ length: 38 }, (_, i) => ({ startUs: i * 0.5 * S, endUs: (i + 1) * 0.5 * S, speed: speeds[i % 5], volume: i % 5 === 1 ? 0.5 : 1 }));
+  const wave = await waveOf((await exported('beeps.wav', 'steps.mp4', { parts })).path);
+  let at = 0;
+  for (const [i, { speed }] of parts.entries()) {
+    const due = at + 0.25 / speed;
+    let found = Math.round(at * 48000 + 480);
+    while (Math.abs(wave[found]) < 0.05) found++;
+    // What changes the speed may move it by half of its window, but not what follows.
+    const [early, late] = speed === 1 ? [-0.002, 0.002] : [-0.04, 0.02];
+    const off = found / 48000 - due;
+    assert.ok(off > early && off < late, `the beep of part ${i} (speed ${speed}) is off by ${off} s`);
+    at += 0.5 / speed;
+  }
+});
+
+test('turning and flipping an edit takes its parts along', async () => {
+  const { turned, flipped } = await import('../src/edit.js');
+  const edit = { center: { x: 0.2, y: 0.4 }, parts: [{ startUs: 0, endUs: S, center: { x: 0.25, y: 0.75 }, tilt: 5 }, { startUs: S, endUs: 2 * S, zoom: 2 }] };
+  const [part, plain] = flipped(edit).parts;
+  assert.deepEqual([part.center, part.tilt, plain], [{ x: 0.75, y: 0.75 }, -5, edit.parts[1]]);
+  assert.deepEqual(turned(edit).parts[0].center, { x: 0.25, y: 0.25 });
+  assert.deepEqual(flipped(flipped(edit)).parts, edit.parts);
+  assert.deepEqual(turned(turned(edit, 1), -1).parts, edit.parts);
+});
+
+test('the sound follows the parts and their speed', async () => {
+  // The tone of second s is (300 + 100 s) Hz. In the output: 1, 2, then 4 and 5 at double speed, then 0.
+  const sound = async (name) => {
+    const { stdout } = await ffmpeg('-i', join(dir, name), '-ac', '1', '-ar', '8000', '-f', 's16le', '-');
+    return new Int16Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + (stdout.length & ~1)));
+  };
+  await exported('mpeg4.mp4', 'pitches.mp4', EDIT);
+  const samples = await sound('pitches.mp4');
+  const pitch = (samples, from, to) => {
+    let crossings = 0;
+    for (let i = from * 8000 + 1; i < to * 8000; i++) if (samples[i - 1] < 0 && samples[i] >= 0) crossings++;
+    return crossings / (to - from);
+  };
+  for (const [from, to, hz] of [[0.1, 0.9, 400], [1.1, 1.9, 500], [2.1, 2.4, 700], [2.6, 2.9, 800], [3.2, 4.8, 300]]) {
+    const found = pitch(samples, from, to);
+    assert.ok(Math.abs(found - hz) < 15, `${from}..${to} s: ${found} Hz instead of ${hz}`);
+  }
+  // Unless it is to go with the speed.
+  const parts = [{ startUs: 2 * S, endUs: 4 * S, speed: 2, keepPitch: false }, { startUs: S, endUs: 1.5 * S, speed: 0.5, keepPitch: false }];
+  const r = await exported('mpeg4.mp4', 'pitch.mp4', { parts });
+  assert.ok(Math.abs(r.seconds - 2) < 0.06, `${r.seconds} s`);
+  const other = await sound('pitch.mp4');
+  for (const [from, to, hz] of [[0.1, 0.45, 1000], [0.55, 0.9, 1200], [1.1, 1.9, 200]]) {
+    const found = pitch(other, from, to);
+    assert.ok(Math.abs(found - hz) < 15, `${from}..${to} s: ${found} Hz instead of ${hz}`);
+  }
+});
+
+// Frames of the page as RGBA, one for each edit.
+const frames = (name, edits, atUs = 0) => page.run(async (name, edits, atUs) => {
+  const media = await load(name);
+  const out = [];
+  for (const edit of edits) {
+    const bitmap = await media.frame(atUs, { edit });
+    out.push({ size: [bitmap.width, bitmap.height], data: await base64(pixels(bitmap)) });
+  }
+  await media.close();
+  return out;
+}, name, edits, atUs).then((all) => all.map(({ size, data }) => ({ size, data: Buffer.from(data, 'base64') })));
+
+test('shape, zoom, tilt, flip and turns show the right part of the picture', async () => {
+  const { turned, flipped } = await import('../src/edit.js');
+  const corner = { aspect: 1, zoom: 2, center: { x: 0.25, y: 0.75 } };
+  const [cos, sin] = [Math.cos(Math.PI / 18), Math.sin(Math.PI / 18)];
+  const grown = 1 / (0.995 * Math.min(640 / (640 * cos + 360 * sin), 360 / (640 * sin + 360 * cos)));
+  const tilt = `scale=${Math.round(320 * grown) * 2}:${Math.round(180 * grown) * 2}:flags=bicubic,rotate=PI/18:ow=640:oh=360`;
+  const cases = [
+    [corner, [360, 360], 'crop=180:180:70:180,scale=360:360:flags=bicubic'],
+    [flipped(corner), [360, 360], 'crop=180:180:70:180,hflip,scale=360:360:flags=bicubic'],
+    [turned(corner), [360, 360], 'crop=180:180:70:180,transpose=clock,scale=360:360:flags=bicubic'],
+    [turned(flipped(corner), -1), [360, 360], 'crop=180:180:70:180,hflip,transpose=cclock,scale=360:360:flags=bicubic'],
+    [{ tilt: 10 }, [640, 360], tilt],
+    [flipped({ tilt: 10 }), [640, 360], `${tilt},hflip`],
+    [{ aspect: 9 / 16 }, [202, 360], 'crop=202:360,scale=202:360'],
+  ];
+  const found = await frames('mpeg4.mp4', cases.map(([edit]) => edit));
+  await Promise.all(cases.map(async ([edit, size, filters], i) => {
+    assert.deepEqual(found[i].size, size, JSON.stringify(edit));
+    const { stdout } = await ffmpeg('-i', join(dir, 'mpeg4.mp4'), '-vf', `${filters},format=rgb24`, '-frames:v', '1', '-f', 'rawvideo', '-');
+    const off = difference(found[i].data, stdout);
+    assert.ok(off < 8, `${JSON.stringify(edit)}: the pictures differ by ${off}`);
+  }));
+  // However it is tilted, nothing from beyond the edges comes in.
+  const white = [];
+  for (const tilt of [-45, -20, 3, 45]) for (const aspect of [null, 9 / 16, 1, 3]) white.push({ tilt, aspect, center: { x: tilt < 0 ? 0 : 1, y: 1 } });
+  for (const [i, { data }] of (await frames('white.mp4', white)).entries()) {
+    assert.ok(data.every((v) => v > 245), JSON.stringify(white[i]));
+  }
+});
+
+test('the looks', async () => {
+  const names = ['none', 'film', 'warm', 'cool', 'fade', 'mono'];
+  const edits = [...names.map((look) => ({ look })), { look: 'mono', brightness: 0.4 }];
+  const mean = ({ data }) => {
+    const sum = [0, 0, 0];
+    let colour = 0;
+    let darkest = 255;
+    for (let i = 0; i < data.length; i += 4) {
+      const [r, g, b] = [data[i], data[i + 1], data[i + 2]];
+      sum[0] += r;
+      sum[1] += g;
+      sum[2] += b;
+      colour += Math.max(r, g, b) - Math.min(r, g, b);
+      darkest = Math.min(darkest, (r + g + b) / 3);
+    }
+    const n = data.length / 4;
+    return { light: (sum[0] + sum[1] + sum[2]) / 3 / n, warmth: (sum[0] - sum[2]) / n, colour: colour / n, darkest };
+  };
+  const [none, film, warm, cool, fade, mono, bright] = (await frames('pale.mp4', edits)).map(mean);
+  assert.ok(warm.warmth > none.warmth + 10 && cool.warmth < none.warmth - 10, JSON.stringify([none, warm, cool]));
+  assert.ok(film.colour < none.colour && fade.colour < film.colour);
+  assert.ok(fade.darkest > none.darkest + 15);
+  assert.ok(mono.colour < 1 && bright.colour < 1 && bright.light > mono.light + 15);
+});
+
+test('H.264 and AAC in, a smaller size out', async () => {
+  for (const by of ['browser', 'ffmpeg']) {
+    const whole = by === 'browser' ? await browserFile() : null;
+    if (whole) assert.deepEqual([whole.video.codec_name, whole.audio.codec_name, whole.video.nb_read_frames], ['h264', 'aac', '150']);
+    const r = await exported('h264.mp4', `small-${by}.mp4`, { parts: [{ startUs: 2 * S, endUs: 5 * S }], contrast: 1.2 }, { shortSide: 180 }, by);
+    assert.deepEqual([r.decodedBy, r.video.width, r.video.height, r.video.nb_read_frames], [by, 320, 180, '75']);
+    assert.ok(Math.abs(r.seconds - 3) < 0.06);
+  }
+});
+
+test('formats the browser cannot decode, files without sound or picture', async () => {
+  const mkv = await exported('lossless.mkv', 'from-mkv.mp4', {});
+  assert.deepEqual([mkv.decodedBy, mkv.encodedBy, mkv.video.nb_read_frames, mkv.audio.codec_name], ['ffmpeg', 'browser', '150', 'aac']);
+  const silent = await exported('silent.mp4', 'from-silent.mp4', {});
+  assert.deepEqual([silent.video.nb_read_frames, silent.audio], ['50', undefined]);
+  const sound = await exported('sound.m4a', 'from-sound.mp4', { parts: [{ startUs: S, endUs: 2 * S }] });
+  assert.equal(sound.video, undefined);
+  assert.ok(Math.abs(sound.seconds - 1) < 0.06);
+});
+
+test('the export goes to memory and to a file alike', async () => {
+  const memory = await exported('mpeg4.mp4', 'memory.mp4', { parts: [{ startUs: 0, endUs: S }] }, { sink: 'memory' });
+  assert.equal(memory.storedIn, 'memory');
+  const written = await page.run(async () => {
+    const root = await navigator.storage.getDirectory();
+    const handle = await root.getFileHandle('chosen.mp4', { create: true });
+    const media = await load('mpeg4.mp4');
+    const done = await media.export({ parts: [{ startUs: 0, endUs: 1e6 }] }, { handle });
+    const { size } = await handle.getFile();
+    await root.removeEntry('chosen.mp4');
+    return { storedIn: done.storedIn, bytes: done.bytes, size };
+  });
+  assert.equal(written.storedIn, 'disk');
+  assert.equal(written.size, written.bytes);
+});
+
+test('cancelling ends the work and leaves nothing behind', async () => {
+  for (const by of ['browser', 'ffmpeg']) {
+    const r = await page.run(async (by) => {
+      const media = await load('mpeg4.mp4', by);
+      const abort = new AbortController();
+      const long = { parts: Array.from({ length: 200 }, () => ({ startUs: 0, endUs: 6e6 })) };
+      const files = async () => {
+        const names = [];
+        for await (const name of (await navigator.storage.getDirectory()).keys()) names.push(name);
+        return names;
+      };
+      const before = await files(); // the other engine's last export stays
+      let at = 0;
+      let after = 0;
+      const reason = await media.export(long, {
+        signal: abort.signal,
+        onProgress: () => {
+          if (at !== 0) after++;
+          else {
+            at = performance.now();
+            abort.abort();
+          }
+        },
+      }).then(() => 'finished', (error) => error.reason);
+      const ms = performance.now() - at;
+      const left = (await files()).filter((name) => !before.includes(name));
+      const again = await media.export({ parts: [{ startUs: 0, endUs: 1e6 }] }); // the worker is still good
+      return { reason, ms, after, left, again: again.bytes > 0 };
+    }, by);
+    assert.equal(r.reason, 'cancelled');
+    assert.ok(r.ms < 2000, `${r.ms} ms`);
+    assert.ok(r.after <= 1);
+    assert.deepEqual([r.left, r.again], [[], true]);
+  }
+});
+
+for (const by of ['browser', 'ffmpeg']) {
+  test(`a colour or a fade that changes takes neither reading nor decoding, by ${by}`, async () => {
+    const r = await page.run(async (prefer) => {
+      const blob = await bytes('order.mp4');
+      const sum = (a, b) => a.reduce((most, x, i) => Math.max(most, Math.abs(x - b[i])), 0);
+      const seen = async (media, us, edit) => {
+        const bitmap = await media.frame(us, { edit });
+        return new Uint8Array(await pixels(bitmap).arrayBuffer());
+      };
+      const engine = faulty(prefer);
+      const media = await engine.open(blob);
+      const edits = [{}, { brightness: 0.3 }, { look: 'warm', warmth: 0.4 }, { fadeInUs: 2e6 }, { fadeOutUs: 2e6, contrast: 1.4 }, {}];
+      await seen(media, 1e6, edits[0]);
+      const before = await engine.counts('screen');
+      const again = [];
+      for (const edit of edits) again.push(await seen(media, 1e6, edit));
+      const after = await engine.counts('screen');
+      // Each of them alone, by an engine that has kept nothing.
+      const off = [];
+      for (const [i, edit] of edits.entries()) {
+        const fresh = faulty(prefer);
+        off.push(sum(again[i], await seen(await fresh.open(blob), 1e6, edit)));
+        fresh.close();
+      }
+      const moved = [await seen(media, 1.5e6, edits[1]), await seen(media, 1e6, { ...edits[1], zoom: 2 })];
+      const more = await engine.counts('screen');
+      engine.close();
+      return { off, changed: again.slice(1, 5).map((x) => sum(x, again[0])), moved: moved.map((x) => sum(x, again[1])),
+        decoded: [after.decoded - before.decoded, more.decoded - after.decoded] };
+    }, by === 'ffmpeg' ? { decode: 'ffmpeg' } : {});
+    assert.deepEqual(r.off, [0, 0, 0, 0, 0, 0]);
+    assert.ok(r.changed.every((x) => x > 5), `${r.changed}`);
+    assert.ok(r.moved[0] > 5, `${r.moved}`);
+    assert.equal(r.decoded[0], 0);
+    if (by === 'browser') assert.ok(r.decoded[1] > 0);
+  });
+}
+
+test('thumbnails, peaks, plan, and a frame that is overtaken', async () => {
+  const r = await page.run(async () => {
+    const media = await load('mpeg4.mp4');
+    const strip = [];
+    const [first, second, peaks, plan] = await Promise.all([
+      media.frame(1e6), media.frame(2e6), load('lossless.mkv').then((m) => m.peaks(12)), media.plan({}, { shortSide: 180 }),
+      media.thumbnails([5e6, 0, 6e6], ({ index, bitmap }) => strip.push([index, bitmap.width, bitmap.height]), { maxHeight: 90 }),
+    ]);
+    const silent = await (await load('silent.mp4')).plan({});
+    return { first, second: second.width, peaks: [...peaks], plan, strip, silent: silent.bytes, info: [media.durationUs, media.video, media.audio] };
+  });
+  assert.deepEqual([r.first, r.second], [null, 640]);
+  assert.deepEqual(r.strip, [[0, 160, 90], [1, 160, 90], [2, 160, 90]]);
+  assert.ok(r.peaks.every((p) => p > 0.38 && p < 0.42), `${r.peaks}`);
+  assert.deepEqual([r.plan.width, r.plan.height, r.plan.lengthUs, r.plan.encodedBy], [320, 180, r.info[0], 'browser']);
+  assert.ok(r.plan.bytes > 0 && r.plan.roomBytes > r.plan.bytes && r.silent > 0);
+  assert.deepEqual(r.info[1], { width: 640, height: 360, fps: 25, codec: 'mpeg4', bitRate: r.info[1].bitRate, decodable: true });
+  assert.deepEqual(r.info[2], { codec: 'aac', sampleRate: 44100, channels: 1, decodable: true });
+});
+
+// Plays in the page; gives the pictures' times and the sound as the context got it.
+const played = (name, edit, options = {}, by = 'browser') => page.run(async (name, edit, options, by) => {
+  const media = await load(name, by);
+  if (options.claim) media.info.streams[media.info.video].codec = options.claim;
+  const pieces = [];
+  const { start } = AudioBufferSourceNode.prototype;
+  AudioBufferSourceNode.prototype.start = function (when, offset) {
+    pieces.push({ when: when - offset, late: offset > 0, buffer: this.buffer });
+    return start.call(this, when, offset);
+  };
+  try {
+    const at = [];
+    const states = [];
+    let shown = null;
+    const playback = media.play(edit, {
+      ...options, onState: (state) => states.push(state),
+      onPicture: (picture, us) => {
+        at.push(us);
+        if (at.length !== 5) return picture.close();
+        const c = new OffscreenCanvas(picture.displayWidth, picture.displayHeight).getContext('2d');
+        c.drawImage(picture, 0, 0);
+        shown = { us, pixels: new Blob([c.getImageData(0, 0, c.canvas.width, c.canvas.height).data]) };
+        picture.close();
+      },
+    });
+    const started = performance.now();
+    const how = await playback.done;
+    const ms = performance.now() - started;
+    const same = shown && (await media.frame(shown.us, { edit, ...options }));
+    await media.close();
+    const length = pieces.reduce((sum, { buffer }) => sum + buffer.length, 0);
+    const sound = new Float32Array(length);
+    let gaps = 0;
+    pieces.reduce((n, { when, buffer }, i) => {
+      sound.set(buffer.getChannelData(0), n);
+      if (i > 0 && Math.abs(when - pieces[i - 1].when - pieces[i - 1].buffer.duration) > 1e-6) gaps++;
+      return n + buffer.length;
+    }, 0);
+    return {
+      how, ms, at, states, gaps, late: pieces.some((p) => p.late), positionUs: playback.positionUs, sound: await base64(new Blob([sound])),
+      picture: shown && [await base64(shown.pixels), await base64(pixels(same))],
+    };
+  } finally {
+    AudioBufferSourceNode.prototype.start = start;
+  }
+}, name, edit, options, by);
+
+for (const by of ['browser', 'ffmpeg']) {
+  test(`playing gives the pictures and the sound of the edit, by ${by}`, async () => {
+    const edit = { parts: [{ startUs: S, endUs: 2 * S }, { startUs: 4 * S, endUs: 6 * S, speed: 2 }], rotate: 1, brightness: 0.2, volume: 0.5, fadeInUs: S };
+    const r = await played('mpeg4.mp4', edit, { fromUs: 0.5 * S, maxHeight: 320 }, by);
+    assert.deepEqual([r.how, r.positionUs, r.states.at(-1), r.gaps], ['ended', 2 * S, 'ended', 0]);
+    // 25 a second, some of which a busy machine does not get to show.
+    assert.ok(r.at.every((us, i) => us % 40000 === 0 && us >= 0.48 * S && us < 2 * S && (i === 0 || us > r.at[i - 1])), `${r.at}`);
+    assert.equal(r.at[0], 0.48 * S); // the frame on screen at 0.5 s
+    const [shown, still] = r.picture.map((p) => Buffer.from(p, 'base64'));
+    assert.ok(difference(shown, still, 4, 4) < 3);
+    const bytes = Buffer.from(r.sound, 'base64');
+    const samples = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
+    assert.ok(Math.abs(samples.length / 48000 - 1.52) < 0.01, `${samples.length}`);
+    const tone = (from, to) => {
+      const piece = samples.subarray(from * 48000, to * 48000);
+      let crossings = 0;
+      for (let i = 1; i < piece.length; i++) if (piece[i - 1] < 0 && piece[i] >= 0) crossings++;
+      return [crossings / (to - from), Math.sqrt((2 * piece.reduce((sum, x) => sum + x * x, 0)) / piece.length)];
+    };
+    // From 0.48 s: second 1 of the file, then 4 and 5 at double speed. The fade still goes on at first.
+    for (const [from, to, hz, loud] of [[0, 0.1, 400, 0.115], [0.6, 0.95, 700, 0.2], [1.1, 1.45, 800, 0.2]]) {
+      const [found, amplitude] = tone(from, to);
+      assert.ok(Math.abs(found - hz) < 20, `${from}..${to} s: ${found} Hz instead of ${hz}`);
+      assert.ok(Math.abs(amplitude - loud) < 0.02, `${from}..${to} s: ${amplitude} loud instead of ${loud}`);
+    }
+  });
+}
+
+test('playing from inside a part with settings of its own', async () => {
+  const edit = {
+    volume: 0.5, parts: [{ startUs: 0, endUs: S }, { startUs: S, endUs: 2.5 * S, look: 'mono', zoom: 2, volume: 1, fadeInUs: S, fadeOutUs: 0.25 * S }],
+  };
+  const r = await played('mpeg4.mp4', edit, { fromUs: 1.4 * S, maxHeight: 320 });
+  assert.deepEqual([r.how, r.at[0], r.gaps], ['ended', 1.4 * S, 0]);
+  const [shown, still] = r.picture.map((p) => Buffer.from(p, 'base64'));
+  assert.ok(difference(shown, still, 4, 4) < 3);
+  const bytes = Buffer.from(r.sound, 'base64');
+  const samples = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
+  assert.ok(Math.abs(samples.length / 48000 - 1.1) < 0.01, `${samples.length}`);
+  for (const [from, is] of [[0.075, 0.2], [0.275, 0.28], [0.7, 0.4], [0.95, 0.2]]) {
+    const piece = samples.subarray(from * 48000, (from + 0.05) * 48000);
+    const loud = Math.sqrt((2 * piece.reduce((sum, x) => sum + x * x, 0)) / piece.length);
+    assert.ok(Math.abs(loud - is) < 0.025, `${loud} loud at ${from} s instead of ${is}`);
+  }
+});
+
+test('playing files whose sound is missing, alone or shorter than the picture', async () => {
+  const quick = { parts: [{ startUs: 0, endUs: 6 * S, speed: 4 }] };
+  const short = await played('short-sound.mp4', quick);
+  assert.deepEqual([short.how, short.at.at(-1) > 1.2 * S], ['ended', true]);
+  const silent = await played('silent.mp4', { parts: [{ startUs: S, endUs: 2 * S }] });
+  assert.deepEqual([silent.how, silent.sound, silent.at[0]], ['ended', '', 0]);
+  // A stream that the browser says it decodes and then cannot: FFmpeg goes on.
+  const wrong = await played('silent.mp4', { parts: [{ startUs: S, endUs: 2 * S }] }, { claim: 'vp8' });
+  assert.deepEqual([wrong.how, wrong.at[0], wrong.at.length > 5], ['ended', 0, true]);
+  const alone = await played('sound.m4a', { parts: [{ startUs: 0, endUs: S }] });
+  assert.deepEqual([alone.how, alone.at], ['ended', []]);
+  assert.equal(Buffer.from(alone.sound, 'base64').length, 48000 * 4);
+});
+
+test('a playback is paused, goes on, and ends when stopped or when another one starts', async () => {
+  const r = await page.run(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const media = await load('mpeg4.mp4');
+    let pictures = 0;
+    const is = (playback, state) => new Promise((resolve) => (playback.onState = (s) => s === state && resolve()));
+    const first = media.play({}, {
+      onPicture: (picture) => {
+        picture.close();
+        pictures++;
+      },
+    });
+    await is(first, 'playing');
+    await wait(300);
+    first.pause();
+    await wait(100); // the context takes a moment to stand still
+    const [at, count] = [first.positionUs, pictures];
+    await wait(300);
+    const stood = [first.positionUs - at, pictures - count];
+    first.resume();
+    await is(first, 'playing');
+    await wait(300);
+    const moved = first.positionUs - at;
+    const second = media.play({}, { fromUs: 5e6 });
+    const ends = [await first.done];
+    await is(second, 'playing');
+    second.stop();
+    const stopped = second.positionUs;
+    ends.push(await second.done);
+    const why = [];
+    try {
+      media.play({ parts: [] });
+    } catch (error) {
+      why.push(error.reason);
+    }
+    return { at, stood, moved, ends, stopped, why };
+  });
+  assert.ok(r.at > 0.2 * S && r.at < 3 * S, `${r.at}`);
+  assert.deepEqual(r.stood, [0, 0]);
+  assert.ok(r.moved > 0.2 * S);
+  assert.ok(r.stopped >= 5 * S);
+  assert.deepEqual([r.ends, r.why], [['stopped', 'stopped'], ['bad-edit']]);
+});
+
+test('an engine is closed while the sound waits for a device or a click', async () => {
+  const r = await page.run(async () => {
+    // Without either, `resume` is not answered; closing the context turns it down.
+    const { resume, close } = AudioContext.prototype;
+    const [waiting, unhandled] = [[], []];
+    const note = (event) => {
+      event.preventDefault();
+      unhandled.push(event.reason.message);
+    };
+    addEventListener('unhandledrejection', note);
+    AudioContext.prototype.resume = () => new Promise((_, reject) => waiting.push(reject));
+    AudioContext.prototype.close = function () {
+      for (const reject of waiting) reject(new Error('closed'));
+      return close.call(this);
+    };
+    try {
+      const engine = new Engine();
+      const media = await engine.open(await (await fetch('/media/mpeg4.mp4')).blob());
+      const playback = media.play({}, { onPicture: (picture) => picture.close() });
+      while (!playback.moving) await new Promise((resolve) => setTimeout(resolve, 20));
+      const { state } = playback;
+      engine.close();
+      const end = await playback.done;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return [state, end, waiting.length, unhandled];
+    } finally {
+      Object.assign(AudioContext.prototype, { resume, close });
+      removeEventListener('unhandledrejection', note);
+    }
+  });
+  assert.deepEqual(r, ['waiting', 'stopped', 2, []]);
+});
+
+test('a file says whether its picture can be decoded', async () => {
+  const found = await page.run(async () => {
+    const [good, bad] = [await load('mpeg4.mp4'), await load('snow.mkv')];
+    const why = await bad.frame(0).then(() => 'none', (error) => error.reason);
+    const silent = await load('silent-snow.mkv');
+    return [good.video.decodable, bad.video.decodable, bad.video.codec, bad.audio.decodable, why, (await bad.peaks(4)).length, silent.video.decodable, silent.audio];
+  });
+  assert.deepEqual(found, [true, false, 'snow', true, 'no-decoder', 4, false, null]);
+});
+
+test('errors say why', async () => {
+  const reasons = await page.run(async () => {
+    const why = (work) => work.then(() => 'none', (error) => error.reason);
+    const media = await load('mpeg4.mp4');
+    return [
+      await why(load('text.mp4')),
+      await why(media.export({ parts: [] })),
+      await why(media.export({ parts: [{ startUs: 5e6, endUs: 4e6 }] })),
+      await why(media.export({ parts: [{ startUs: 0, endUs: 1e6, speed: 99 }] })),
+      await why(media.plan({ colour: 1 })),
+      await why(media.plan({ look: 'toString' })),
+      await why(media.plan({ aspect: 0 })),
+      await why(media.frame(0, { edit: { tilt: 50 } })),
+      await why(media.plan({ parts: [{ startUs: 0, endUs: 1e6, zoom: 9 }] })),
+      await why(media.plan({ parts: [{ startUs: 0, endUs: 1e6, aspect: 1 }] })),
+    ];
+  });
+  assert.deepEqual(reasons, ['not-a-video', ...Array(9).fill('bad-edit')]);
+});
+
+test('closing a file waits for the picture that the browser is copying', async () => {
+  await browserFile();
+  const r = await page.run(async () => {
+    const engine = faulty();
+    const media = await engine.open(await bytes('h264.mp4'));
+    const log = [];
+    engine.fail('screen', { fault: 'hold' });
+    const held = engine.told('screen', 'held');
+    const copied = engine.told('screen', 'copied').then(() => log.push('copied'));
+    let given = 0;
+    const strip = media.thumbnails(Array.from({ length: 50 }, (_, i) => i * 1e5), ({ bitmap }) => {
+      bitmap.close();
+      given++;
+    }).then(() => 'finished', (error) => error.reason);
+    await held;
+    const closed = media.close().then(() => log.push('closed'));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    engine.fail('screen', { fault: 'release' });
+    await Promise.all([copied, closed]);
+    const other = await engine.open(await bytes('h264.mp4'));
+    const good = (await other.frame(1e6)).width;
+    const why = await strip;
+    engine.close();
+    return { log, why, given, good };
+  });
+  assert.deepEqual(r, { log: ['copied', 'closed'], why: 'cancelled', given: 0, good: 640 });
+});
+
+test('after a crash there is a new FFmpeg, and open files stay open', async () => {
+  const r = await page.run(async () => {
+    const engine = faulty({ decode: 'ffmpeg', encode: 'ffmpeg' });
+    const [media, other] = [await engine.open(await bytes('mpeg4.mp4')), await engine.open(await bytes('silent.mp4'))];
+    const shot = async () => base64(pixels(await media.frame(3e6)));
+    const why = (work) => work.then(() => 'none', (error) => error.reason);
+    const before = await shot();
+    await other.frame(0);
+    engine.fail('screen', { fault: 'crash' });
+    const crashed = [await why(media.frame(2e6))];
+    const same = (await shot()) === before;
+    const width = (await other.frame(1e6)).width;
+    engine.fail('screen', { fault: 'crash' });
+    crashed.push(await why(media.peaks(4)));
+    const peaks = (await media.peaks(4)).length;
+    // A strip that is being made when the crash comes to someone else is not hurt.
+    let given = 0;
+    const strip = why(media.thumbnails(Array.from({ length: 30 }, (_, i) => i * 2e5), () => ++given === 3 && (engine.fail('screen', { fault: 'crash' }), other.frame(1.5e6).catch(() => {}))));
+    const stripWas = await strip;
+    engine.fail('exporter', { fault: 'crash' });
+    const edit = { parts: [{ startUs: 0, endUs: 1e6 }] };
+    crashed.push(await why(media.export(edit)));
+    const { bytes: size } = await media.export(edit);
+    await media.close();
+    engine.close();
+    return { crashed, same, width, peaks, strip: [stripWas, given], exported: size > 0 };
+  });
+  const [strip, given] = r.strip;
+  assert.ok((strip === 'none' && given === 30) || strip === 'failed', `${r.strip}`); // it may be the one that crashes
+  delete r.strip;
+  assert.deepEqual(r, { crashed: ['failed', 'failed', 'failed'], same: true, width: 320, peaks: 4, exported: true });
+});
+
+test('a picture that failed is not the last one', async () => {
+  const r = await page.run(async () => {
+    const engine = faulty();
+    const media = await engine.open(await bytes('mpeg4.mp4'));
+    const why = (work) => work.then((bitmap) => bitmap.width, (error) => error.reason);
+    const out = [];
+    engine.fail('screen', { fault: 'unreadable' });
+    out.push(await why(media.frame(1e6)), await why(media.frame(1e6)));
+    // One that the browser says it decodes and cannot, nor can FFmpeg: the reason stays the same.
+    const claimed = await engine.open(await bytes('snow.mkv'));
+    out.push(await why(claimed.frame(0)), await why(claimed.frame(0)));
+    engine.close();
+    return out;
+  });
+  assert.deepEqual(r, ['file-gone', 640, 'no-decoder', 'no-decoder']);
+});
+
+test('an export stays until a later one is done or the page lets go of it', async () => {
+  const r = await page.run(async () => {
+    const engine = faulty();
+    const media = await engine.open(await bytes('mpeg4.mp4'));
+    const files = async () => {
+      const names = [];
+      for await (const name of (await navigator.storage.getDirectory()).keys()) names.push(name);
+      return names.length;
+    };
+    const readable = (file) => file.arrayBuffer().then((b) => b.byteLength === file.size && b.byteLength > 0, () => false);
+    const edit = { parts: [{ startUs: 0, endUs: 1e6 }] };
+    const others = await files();
+    const first = await media.export(edit);
+    const out = [first.storedIn, await readable(first.file)];
+    const abort = new AbortController();
+    out.push(await media.export({}, { signal: abort.signal, onProgress: () => abort.abort() }).catch((error) => error.reason), await readable(first.file));
+    engine.fail('exporter', { fault: 'unreadable' });
+    out.push(await media.export(edit).catch((error) => error.reason), await readable(first.file));
+    engine.exporter.stop({ reason: 'cancelled', message: 'As when it does not answer.' });
+    const again = new AbortController();
+    out.push(await media.export({}, { signal: again.signal, onProgress: () => again.abort() }).catch((error) => error.reason), await readable(first.file), (await files()) - others);
+    const second = await media.export(edit);
+    out.push(await readable(second.file), await readable(first.file), (await files()) - others);
+    await second.release();
+    out.push(await readable(second.file), (await files()) - others);
+    engine.close();
+    return out;
+  });
+  assert.deepEqual(r, ['private', true, 'cancelled', true, 'file-gone', true, 'cancelled', true, 1, true, false, 1, false, 0]);
+});
+
+test('an export that cannot be written says why, leaves nothing and keeps the one before', async () => {
+  const r = await page.run(async () => {
+    const root = await navigator.storage.getDirectory();
+    const files = async () => {
+      const names = [];
+      for await (const name of root.keys()) names.push(name);
+      return names.sort().join();
+    };
+    const out = [];
+    const chosen = await root.getFileHandle('chosen-before.mp4', { create: true });
+    const old = await chosen.createWritable();
+    await old.write('what was there before');
+    await old.close();
+    const edit = { parts: [{ startUs: 0, endUs: 1e6 }] };
+    for (const prefer of [undefined, { decode: 'ffmpeg', encode: 'ffmpeg' }]) {
+      const engine = faulty(prefer);
+      const media = await engine.open(await bytes('mpeg4.mp4'));
+      const first = await media.export(edit);
+      const whole = await first.file.arrayBuffer().then((b) => b.byteLength);
+      const before = await files();
+      for (const [fault, how, handle] of [
+        ['write', 'short'], ['write', 'QuotaExceededError'], ['write', 'InvalidStateError'], ['flush', 'QuotaExceededError'], ['store', 'InvalidStateError'],
+        ['write', 'QuotaExceededError', chosen], ['write', 'InvalidStateError', chosen], ['finish', 'QuotaExceededError', chosen],
+      ]) {
+        const met = engine.told('exporter', 'met');
+        engine.fail('exporter', { fault, how, after: whole >> 1 });
+        const error = await media.export(edit, { handle }).then((done) => ({ reason: `none, ${done.storedIn}` }), (e) => e);
+        const { written } = await met;
+        out.push({
+          what: `${fault} ${how} ${handle ? 'chosen' : 'private'} ${prefer ? 'ffmpeg' : 'browser'}`, reason: error.reason, message: error.message, written,
+          same: (await files()) === before, first: await first.file.arrayBuffer().then((b) => b.byteLength === whole, () => false),
+          chosen: await (await chosen.getFile()).text(),
+        });
+      }
+      const next = await media.export(edit); // the worker is still good
+      out.push({ next: next.bytes > 0, storedIn: next.storedIn, fellBack: next.fellBack });
+      await next.release();
+      engine.close();
+    }
+    await root.removeEntry('chosen-before.mp4');
+    return out;
+  });
+  const failed = r.filter((one) => one.what);
+  assert.equal(failed.length, 16);
+  for (const { what, reason, message, written, same, first, chosen } of failed) {
+    assert.equal(reason, /short|Quota/.test(what) ? 'no-space' : 'failed', `${what}: ${message}`);
+    assert.match(message, /short/.test(what) ? /The disk is full/ : /As the test wants it/, what);
+    if (what.startsWith('write')) assert.ok(written > 0, `${what}: some of it was written before`);
+    assert.deepEqual([same, first, chosen], [true, true, 'what was there before'], what);
+  }
+  assert.deepEqual(r.filter((one) => !one.what), Array(2).fill({ next: true, storedIn: 'private', fellBack: null }));
+});
+
+test('an engine that is closed while it exports takes away what it wrote', async () => {
+  const r = await page.run(async () => {
+    const before = await storedFiles();
+    const engine = new Engine({ prefer: { decode: 'ffmpeg', encode: 'ffmpeg' } });
+    const media = await engine.open(await bytes('mpeg4.mp4'));
+    let half;
+    const written = new Promise((resolve) => (half = resolve));
+    const exporting = why(() => media.export({ parts: Array(20).fill({ startUs: 0, endUs: 6e6 }) }, { onProgress: ({ progress }) => progress > 0.05 && half() }));
+    await written;
+    const during = (await storedFiles()) !== before;
+    engine.close();
+    return [during, await exporting, (await storedFiles()) === before];
+  });
+  assert.deepEqual(r, [true, 'cancelled', true]);
+});
+
+test('an engine that is closed as an export begins does not begin it', async () => {
+  const r = await page.run(async () => {
+    const before = await storedFiles();
+    const engine = new Engine();
+    const media = await engine.open(await bytes('mpeg4.mp4'));
+    const exporting = why(() => media.export({ parts: [{ startUs: 0, endUs: 1e6 }] }));
+    await Promise.resolve();
+    engine.close();
+    const out = [await exporting, engine.exporter.worker === undefined, (await storedFiles()) === before];
+    engine.exporter.stop({ reason: 'closed', message: 'In case it began.' });
+    return out;
+  });
+  assert.deepEqual(r, ['closed', true, true]);
+});
+
+test('an export leaves the files of the page alone', async () => {
+  const left = await page.run(async () => {
+    const root = await navigator.storage.getDirectory();
+    const names = ['export-mine.mp4', 'export-settings.json'];
+    for (const name of names) await root.getFileHandle(name, { create: true });
+    const media = await load('mpeg4.mp4');
+    await (await media.export({ parts: [{ startUs: 0, endUs: 2e5 }] })).release();
+    const there = (await storedFiles()).split(',');
+    const out = names.map((name) => there.includes(name));
+    for (const name of names) await root.removeEntry(name).catch(() => {});
+    return out;
+  });
+  assert.deepEqual(left, [true, true]);
+});
+
+test('an encoder that puts pictures out of order is not the end of the export', async () => {
+  for (const [always, by, codec] of [[false, 'browser', 'h264'], [true, 'ffmpeg', 'mpeg4']]) {
+    const r = await exported('mpeg4.mp4', `reordered-${by}.mp4`, { parts: [{ startUs: 0, endUs: 2 * S }] }, {}, { fault: 'reorder', always });
+    assert.deepEqual([r.encodedBy, r.video.codec_name, r.video.nb_read_frames, typeof r.fellBack], [by, codec, '50', 'string']);
+  }
+});
+
+// Where the pictures are few and far between, a cut falls into the time of one.
+const nameOf = (r, g, b) => (r > 128 && g > 128 && b > 128 ? 'white' : r > 128 ? 'red' : g > 128 ? 'green' : b > 128 ? 'blue' : 'black');
+async function colours(name, edit, by) {
+  const r = await exported(name, `${name}-${by}.mp4`, edit, {}, by);
+  const { stdout } = await ffmpeg('-i', r.path, '-vf', 'scale=1:1:flags=area,format=rgb24', '-f', 'rawvideo', '-');
+  const inFile = Array.from({ length: stdout.length / 3 }, (_, i) => nameOf(...stdout.subarray(i * 3, i * 3 + 3)));
+  const shown = await page.run(async (name, edit, by, nameOf) => {
+    nameOf = eval(nameOf);
+    const media = await load(name, by);
+    const look = (picture) => {
+      const c = new OffscreenCanvas(1, 1).getContext('2d');
+      c.drawImage(picture, 0, 0, 1, 1);
+      picture.close();
+      return nameOf(...c.getImageData(0, 0, 1, 1).data);
+    };
+    const { fps } = media.video;
+    const count = Math.round((media.lengthUs(edit) * fps) / 1e6);
+    const [frames, played] = [[], []];
+    for (let i = 0; i < count; i++) {
+      const bitmap = await media.frame((i * 1e6) / fps + 1, { edit });
+      frames.push(bitmap === null ? 'nothing' : look(bitmap));
+    }
+    const playback = media.play(edit, { onPicture: (picture, us) => played.push([Math.round((us * fps) / 1e6), look(picture)]) });
+    await playback.done;
+    await media.close();
+    return { frames, played, durationUs: media.durationUs };
+  }, name, edit, by, String(nameOf));
+  return { inFile, ...shown };
+}
+
+for (const by of ['browser', 'ffmpeg']) {
+  test(`a cut into a picture that stays for long, by ${by}`, async () => {
+    const edit = { parts: [{ startUs: 3.5 * S, endUs: 3.8 * S }, { startUs: 1.5 * S, endUs: 2.5 * S, speed: 2 }, { startUs: 5 * S, endUs: 5.2 * S }] };
+    const r = await colours('stills.mkv', edit, by);
+    const due = r.inFile.map((_, i) => {
+      const s = i / r.inFile.length + 1e-6;
+      return s < 0.3 ? 'green' : s < 0.55 ? 'red' : s < 0.8 ? 'green' : 'blue';
+    });
+    assert.ok(Math.abs(r.inFile.length - 30) <= 1, `${r.inFile.length} frames`);
+    assert.deepEqual(r.inFile, due);
+    assert.deepEqual(r.frames, r.inFile);
+    for (const [i, colour] of r.played) assert.equal(colour, r.inFile[i], `frame ${i} as it is played`);
+  });
+}
+
+/** How light each picture is, in steps of `order.mp4`: their numbers there. */
+const numbersOf = async (path) => {
+  const { stdout } = await ffmpeg('-i', path, '-vf', 'scale=1:1:flags=area,format=gray', '-f', 'rawvideo', '-');
+  return [...stdout].map((light) => Math.round(((light * 219) / 255 - 4) / 4));
+};
+const range = (from, until) => Array.from({ length: until - from }, (_, i) => from + i);
+
+for (const by of ['browser', 'ffmpeg']) {
+  test(`pictures that are stored in another order than they are shown, by ${by}`, async () => {
+    // Always encoded by FFmpeg: that of the browser may be off by half a step.
+    const engine = by === 'browser' ? 'decoder' : by;
+    const whole = await exported('order.mp4', `order-${by}.mp4`, {}, {}, engine);
+    assert.equal(whole.decodedBy, by);
+    assert.deepEqual(await numbersOf(whole.path), range(0, 50));
+    // Parts that begin and end anywhere between key pictures, and go back.
+    const edit = { parts: [[27, 43], [3, 9], [11, 30]].map(([from, until]) => ({ startUs: from * 40000, endUs: until * 40000 })) };
+    const due = [...range(27, 43), ...range(3, 9), ...range(11, 30)];
+    const parts = await exported('order.mp4', `order-parts-${by}.mp4`, edit, {}, engine);
+    assert.equal(parts.decodedBy, by);
+    assert.deepEqual(await numbersOf(parts.path), due);
+    const r = await page.run(async (edit, count, prefer) => {
+      const engine = faulty(prefer);
+      const media = await engine.open(await bytes('order.mp4'));
+      const number = (picture) => {
+        const c = new OffscreenCanvas(1, 1).getContext('2d');
+        c.drawImage(picture, 0, 0, 1, 1);
+        picture.close();
+        return Math.round(((c.getImageData(0, 0, 1, 1).data[0] * 219) / 255 - 4) / 4);
+      };
+      const [frames, played] = [[], []];
+      for (let i = 0; i < count; i++) frames.push(number(await media.frame(i * 40000, { edit })));
+      const playback = media.play(edit, { onPicture: (picture, us, size) => played.push([us / 40000, number(picture), size.width, size.height]) });
+      const how = await playback.done;
+      const decoded = [(await engine.counts('screen')).decoded, (await engine.counts('player')).decoded];
+      engine.close();
+      return { frames, played, how, decoded };
+    }, edit, due.length, by === 'ffmpeg' ? { decode: 'ffmpeg' } : {});
+    assert.deepEqual(r.frames, due);
+    assert.ok(r.how === 'ended' && r.played.length > 5);
+    for (const [i, number, ...size] of r.played) assert.deepEqual([number, size], [due[i], [160, 96]], `frame ${i} as it is played`);
+    assert.deepEqual(r.decoded.map((n) => n > 0), by === 'browser' ? [true, true] : [false, false]);
+  });
+}
+
+for (const by of ['browser', 'ffmpeg']) {
+  test(`HDR pictures get the colours of others, by ${by}`, async () => {
+    const r = await page.run(async (by) => {
+      const media = await load('hlg.webm', by);
+      const four = (picture) => {
+        const c = new OffscreenCanvas(256, 64).getContext('2d');
+        c.drawImage(picture, 0, 0, 256, 64);
+        picture.close();
+        return [32, 96, 160, 224].map((x) => [...c.getImageData(x, 32, 1, 1).data].slice(0, 3));
+      };
+      const { decodedBy, file } = await media.export({});
+      const frame = four(await media.frame(4e5));
+      const made = await engines.browser.open(file);
+      const again = [];
+      for (let i = 1; i <= 5; i++) {
+        const at = performance.now();
+        (await media.frame(1e5 * i, { edit: { brightness: i / 100 } })).close();
+        again.push(performance.now() - at);
+      }
+      return { decodedBy, frame, exported: four(await made.frame(4e5)), again: Math.min(...again) };
+    }, by);
+    assert.equal(r.decodedBy, by);
+    // Of white, grey of 18 %, a red and a blue of 60 and 50 %, where plain video has them; without a conversion white is 179.
+    const wanted = [[250, 253, 249], [121, 123, 120], [208, 51, 45], [46, 48, 184]];
+    for (const what of ['frame', 'exported']) {
+      const off = Math.max(...wanted.flat().map((x, i) => Math.abs(x - r[what].flat()[i])));
+      assert.ok(off <= 10, `${what}: ${JSON.stringify(r[what])}`);
+    }
+    assert.ok(r.again < 200, `a frame of another edit takes ${r.again} ms`); // more than a second when each makes the table again
+  });
+}
+
+test('HDR that the browser gives in 8-bit RGB is decoded by FFmpeg', async () => {
+  await browserFile();
+  const r = await exported('hlg.webm', 'shallow.mp4', {}, {}, { fault: 'shallow' });
+  assert.deepEqual([r.decodedBy, r.fellBack], ['ffmpeg', 'decode: HDR in 8-bit RGB']);
+  const plain = await exported('h264.mp4', 'shallow-plain.mp4', {}, {}, { fault: 'shallow' });
+  assert.deepEqual([plain.decodedBy, plain.fellBack], ['browser', null]);
+});
+
+test('HDR that only the browser can decode is taken as it gives it', async () => {
+  const r = await exported('hlg-av1.mp4', 'shallow-av1.mp4', {}, {}, { fault: 'shallow' });
+  assert.deepEqual([r.decodedBy, r.fellBack, r.video.nb_read_frames], ['browser', null, '4']);
+  const shown = await page.run(async () => {
+    const engine = faulty();
+    const media = await engine.open(await bytes('hlg-av1.mp4'));
+    for (const who of ['screen', 'player']) engine.fail(who, { fault: 'shallow' });
+    let played = 0;
+    const width = await media.frame(1e5).then((bitmap) => bitmap.width, (error) => error.reason);
+    const how = await media.play({}, { onPicture: (picture) => (picture.close(), played++) }).done.catch((error) => error.reason);
+    engine.close();
+    return [width, how, played > 0];
+  });
+  assert.deepEqual(shown, [64, 'ended', true]);
+});
+
+test('what is shown and exported has the primaries that the file names, else those of today', async () => {
+  for (const [name, primaries] of [['red.mp4', 'bt709'], ['red-tv.mp4', 'smpte170m']]) {
+    const { video } = await exported(name, `primaries-${name}`, {});
+    assert.deepEqual([video.color_primaries, video.color_space], [primaries, 'smpte170m'], name);
+    const shown = await page.run(async (name) => {
+      const media = await load(name, 'browser');
+      let seen;
+      await media.play({}, { onPicture: (picture) => ((seen ??= picture.colorSpace.toJSON()), picture.close()) }).done;
+      return seen;
+    }, name);
+    assert.deepEqual([shown.primaries, shown.matrix], [primaries, 'smpte170m'], name);
+  }
+});
+
+test('turned pictures and pixels that are not square', async () => {
+  await browserFile();
+  const at = (name) => join(dir, name);
+  await Promise.all([
+    ffmpeg('-display_rotation', '90', '-i', at('h264.mp4'), '-c', 'copy', at('turned.mp4')),
+    ffmpeg('-i', at('h264.mp4'), '-c', 'copy', '-aspect', '32:9', '-bsf:v', 'h264_metadata=sample_aspect_ratio=2/1', at('wide.mp4')),
+  ]);
+  for (const [name, size, filters] of [['turned.mp4', [360, 640], 'null'], ['wide.mp4', [1280, 360], 'scale=1280:360']]) {
+    for (const by of ['browser', 'ffmpeg']) {
+      const r = await exported(name, `${by}-${name}`, { parts: [{ startUs: 2 * S, endUs: 3 * S }] }, {}, by);
+      assert.deepEqual([r.decodedBy, r.video.width, r.video.height, r.video.side_data_list], [by, ...size, undefined]);
+      const { stdout } = await ffmpeg('-ss', '2', '-i', at(name), '-vf', `${filters},scale=out_range=pc,format=rgb24`, '-frames:v', '1', '-f', 'rawvideo', '-');
+      const off = difference(await still(r.path, 0), stdout, 3);
+      assert.ok(off < 6, `${name} by ${by}: the pictures differ by ${off}`);
+    }
+    const [shown] = await frames(name, [{}], 2 * S);
+    assert.deepEqual(shown.size, size);
+  }
+});
+
+test('a cut in a transport stream, which has no index, decoded by the browser', async () => {
+  await browserFile();
+  await ffmpeg('-i', join(dir, 'h264.mp4'), '-c', 'copy', join(dir, 'stream.ts'));
+  const parts = [{ startUs: 3.2 * S, endUs: 4 * S }, { startUs: 1.08 * S, endUs: 2 * S }];
+  const [stream, file] = [await exported('stream.ts', 'from-ts.mp4', { parts }), await exported('stream.ts', 'from-ts-ffmpeg.mp4', { parts }, {}, 'ffmpeg')];
+  assert.deepEqual([stream.decodedBy, stream.fellBack, stream.video.nb_read_frames], ['browser', null, '43']);
+  for (const t of [0, 0.4, 0.8, 1.2]) {
+    const off = difference(await still(stream.path, t), await still(file.path, t), 3);
+    assert.ok(off < 3, `at ${t} s the pictures differ by ${off}`);
+  }
+});
+
+test('files that do not say how long they are', async () => {
+  const r = await page.run(async () => {
+    const out = {};
+    for (const name of ['live.mkv', 'large-live.mkv']) {
+      const engine = faulty();
+      const blob = await bytes(name);
+      const media = await engine.open(blob);
+      const bitmap = await media.frame(5e6);
+      out[name] = { durationUs: media.durationUs, width: bitmap.width, peaks: [...(await media.peaks(6))] };
+      engine.close();
+    }
+    // One that the browser itself makes.
+    const c = Object.assign(document.createElement('canvas'), { width: 320, height: 180 });
+    const g = c.getContext('2d');
+    const recorder = new MediaRecorder(c.captureStream(0), { mimeType: 'video/webm;codecs=vp8' });
+    const track = recorder.stream.getVideoTracks()[0];
+    const pieces = [];
+    recorder.ondataavailable = ({ data }) => pieces.push(data);
+    recorder.start(100);
+    for (const colour of ['red', 'lime', 'blue']) {
+      g.fillStyle = colour;
+      g.fillRect(0, 0, 320, 180);
+      track.requestFrame();
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    const stopped = new Promise((resolve) => (recorder.onstop = resolve));
+    recorder.stop();
+    await stopped;
+    const media = await engines.browser.open(new Blob(pieces));
+    let played = 0;
+    const playback = media.play({}, { onPicture: (picture) => (picture.close(), played++) });
+    const done = await media.export({});
+    out.recorded = { durationUs: media.durationUs, bytes: done.bytes, width: (await media.frame(media.durationUs)).width, how: await playback.done, played: played > 0 };
+    // Whoever does not want to wait for it says so.
+    const abort = new AbortController();
+    const opening = engines.browser.open(await bytes('live.mkv'), { signal: abort.signal });
+    abort.abort();
+    out.cancelled = await opening.then(() => 'opened', (error) => error.reason);
+    return out;
+  });
+  for (const name of ['live.mkv', 'large-live.mkv']) {
+    assert.ok(Math.abs(r[name].durationUs - 6 * S) < 0.06 * S, `${name}: ${r[name].durationUs}`);
+    assert.equal(r[name].width, 640);
+    assert.ok(r[name].peaks.every((p) => p > 0.35), `${r[name].peaks}`);
+  }
+  assert.ok(r.recorded.durationUs > 0.9 * S && r.recorded.durationUs < 5 * S, `${r.recorded.durationUs}`);
+  assert.ok(r.recorded.bytes > 0);
+  assert.deepEqual([r.recorded.width, r.recorded.how, r.recorded.played, r.cancelled], [320, 'ended', true, 'cancelled']);
+  const live = await exported('live.mkv', 'from-live.mp4', {});
+  assert.ok(Math.abs(live.seconds - 6) < 0.06 && live.audio, `${live.seconds} s`);
+});
+
+test('a sound that nothing can decode does not stop the picture', async () => {
+  const r = await exported('odd-sound.mkv', 'without-sound.mp4', { parts: [{ startUs: S, endUs: 2 * S }] });
+  assert.deepEqual([r.video.nb_read_frames, r.audio], ['25', undefined]);
+  const [how, decodable] = await page.run(async () => {
+    const media = await load('odd-sound.mkv');
+    return [await media.play({ parts: [{ startUs: 0, endUs: 2e5 }] }).done, media.audio.decodable];
+  });
+  assert.deepEqual([how, decodable], ['ended', false]);
+});
+
+test('an export of a file without any good picture says so and leaves nothing', async () => {
+  await browserFile();
+  const r = await page.run(async () => {
+    const good = new Uint8Array(await (await bytes('h264.mp4')).arrayBuffer());
+    const view = new DataView(good.buffer);
+    for (let at = 0; at < good.length; at += view.getUint32(at)) {
+      if (String.fromCharCode(...good.subarray(at + 4, at + 8)) === 'mdat') good.fill(0, at + 8, at + view.getUint32(at));
+    }
+    const files = async () => {
+      let n = 0;
+      for await (const _ of (await navigator.storage.getDirectory()).keys()) n++;
+      return n;
+    };
+    const why = (work) => work.then(() => 'none', (error) => error.reason);
+    const before = await files();
+    const out = [];
+    for (const by of ['browser', 'ffmpeg']) {
+      const media = await engines[by].open(new Blob([good]));
+      out.push(await why(media.export({})), await why(media.frame(1e6)), (await files()) - before);
+    }
+    return out;
+  });
+  assert.deepEqual(r, ['no-picture', 'no-picture', 0, 'no-picture', 'no-picture', 0]);
+});
+
+test('an encoder of the browser that fails is replaced', async () => {
+  for (const after of [0, 20]) {
+    const r = await exported('mpeg4.mp4', `encoder-${after}.mp4`, { parts: [{ startUs: 0, endUs: 2 * S }] }, {}, { fault: 'encoder', after });
+    assert.deepEqual([r.encodedBy, r.video.nb_read_frames, typeof r.fellBack], ['ffmpeg', '50', 'string']);
+  }
+});
+
+test('a decoder of the browser that fails on the way is replaced', async () => {
+  await browserFile();
+  const r = await exported('h264.mp4', 'decoder-died.mp4', { parts: [{ startUs: 0, endUs: 3 * S }] }, {}, { fault: 'dies', after: 20 });
+  assert.deepEqual([r.decodedBy, r.encodedBy, r.video.nb_read_frames, typeof r.fellBack], ['ffmpeg', 'browser', '75', 'string']);
+  const played = await page.run(async () => {
+    const engine = faulty();
+    const media = await engine.open(await bytes('h264.mp4'));
+    engine.fail('player', { fault: 'dies', after: 40 });
+    engine.fail('screen', { fault: 'dies', after: 3 });
+    const at = [];
+    const playback = media.play({ parts: [{ startUs: 0, endUs: 3e6 }] }, { onPicture: (picture, us) => (picture.close(), at.push(us)) });
+    const how = await playback.done;
+    const { width } = await media.frame(1.9e6);
+    const counts = await engine.counts('player');
+    engine.close();
+    return { how, at, width, decoded: counts.decoded };
+  });
+  assert.deepEqual([played.how, played.width, played.decoded >= 40], ['ended', 640, true]);
+  assert.ok(played.at.every((us, i) => us % 40000 === 0 && (i === 0 || us > played.at[i - 1])), `${played.at}`);
+  assert.ok(played.at.at(-1) > 2.5 * S, `${played.at}`);
+});
+
+test('a decoder that is stuck does not hold up who cancels', async () => {
+  await browserFile();
+  const r = await page.run(async () => {
+    const engine = faulty();
+    const media = await engine.open(await bytes('h264.mp4'));
+    const out = [];
+    for (const [who, work] of [
+      ['screen', (signal) => media.thumbnails([1e6], () => {}, { signal })],
+      ['exporter', (signal) => media.export({}, { signal })],
+    ]) {
+      const abort = new AbortController();
+      const stuck = engine.told(who, 'stuck');
+      engine.fail(who, { fault: 'stuck' });
+      const done = work(abort.signal).then(() => 'finished', (error) => error.reason);
+      await stuck;
+      const at = performance.now();
+      abort.abort();
+      out.push(await done, performance.now() - at < 2000);
+    }
+    const at = performance.now();
+    await media.close(); // waits until nothing works on the file any more
+    out.push(performance.now() - at < 2000);
+    engine.close();
+    return out;
+  });
+  assert.deepEqual(r, ['cancelled', true, 'cancelled', true, true]);
+});
+
+test('one export at a time, and what is closed says so', async () => {
+  const r = await page.run(async () => {
+    const engine = new Engine();
+    const media = await engine.open(await bytes('mpeg4.mp4'));
+    const why = async (work) => {
+      try {
+        await work();
+        return 'none';
+      } catch (error) {
+        return error.reason;
+      }
+    };
+    const edit = { parts: [{ startUs: 0, endUs: 1e6 }] };
+    const first = media.export(edit);
+    const out = [await why(() => media.export(edit))];
+    const { file } = await first;
+    out.push((await file.arrayBuffer()).byteLength === file.size, await why(() => media.export(edit)));
+    // The worker for single pictures ends, and another one takes its place.
+    engine.screen.stop({ reason: 'failed', message: 'As when the browser ends it.' });
+    out.push((await media.frame(1e6)).width);
+    const sound = await engine.open(await bytes('sound.m4a'));
+    out.push(await why(() => sound.frame(0)), await why(() => sound.thumbnails([0], () => {})), (await sound.peaks(3)).length);
+    await media.close();
+    await media.close();
+    for (const work of [() => media.frame(0), () => media.peaks(3), () => media.plan(), () => media.play(), () => media.export()]) out.push(await why(work));
+    engine.close();
+    await sound.close();
+    out.push(await why(() => sound.peaks(3)), await why(() => engine.load()), await why(async () => engine.open(await bytes('sound.m4a'))));
+    return out;
+  });
+  assert.deepEqual(r, ['busy', true, 'none', 640, 'no-picture', 'no-picture', 3, ...Array(8).fill('closed')]);
+});
+
+test('playing to the end of a video that ends between two frames, and from beyond it', async () => {
+  const short = await played('mpeg4.mp4', { parts: [{ startUs: 0, endUs: 0.09 * S }] }, { fromUs: 0.085 * S });
+  assert.deepEqual([short.how, short.at], ['ended', [40000]]);
+  const all = await page.run(async () => {
+    const media = await load('mpeg4.mp4');
+    const { width } = await media.frame(0.085e6, { edit: { parts: [{ startUs: 0, endUs: 0.09e6 }] } });
+    return width;
+  });
+  assert.equal(all, 640);
+});
+
+test('where the sound has a hole or ends, no more pictures are made ahead than elsewhere', async () => {
+  const most = await page.run(async () => {
+    const out = [];
+    for (const [name, fromUs] of [['mpeg4.mp4', 1.4e6], ['hole.mkv', 1.4e6], ['short-sound.mp4', 1.4e6]]) {
+      const media = await load(name);
+      const playback = media.play({}, { fromUs, onPicture: (picture) => picture.close() });
+      playback.pause();
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      out.push(playback.pictures.length);
+      playback.stop();
+      await media.close();
+    }
+    return out;
+  });
+  assert.ok(most.every((n) => n > 5 && n <= 26), `${most}`); // a second, up to which it is not taken for a hole
+});
+
+/** What `work(ff, blob, config, code)` gives in a worker with nothing but FFmpeg, where `code` is what a bare call answers. */
+const withFfmpeg = (name, work) => page.run(async (name, work) => {
+  const code = `
+    import { loadFfmpeg } from '${location.origin}/src/ffmpeg.js';
+    onunhandledrejection = ({ reason }) => { throw reason; };
+    const config = {
+      parts: [{ startUs: 0, endUs: 1e6, speed: 1 }], video: true, audio: false, decodeOutside: false, encodeOutside: true,
+      width: 64, height: 64, fpsNum: 25, fpsDen: 1, videoBitRate: 0, audioBitRate: 0, videoFilters: 'scale=64:64', audioFilters: '',
+    };
+    const code = (call) => { try { return Number(call() ?? 0); } catch (error) { return error.code ?? String(error); } };
+    onmessage = async ({ data }) => postMessage(await (${work})(await loadFfmpeg(), data, config, code));`;
+  const worker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })), { type: 'module' });
+  const done = new Promise((resolve, reject) => Object.assign(worker, { onmessage: ({ data }) => resolve(data), onerror: (event) => reject(new Error(event.message)) }));
+  worker.postMessage(await bytes(name));
+  return done.finally(() => worker.terminate());
+}, name, String(work));
+
+test('handles of another kind are no jobs, nor jobs something else', async () => {
+  const { good, ...calls } = await withFfmpeg('mpeg4.mp4', (ff, blob, config, code) => {
+    const reader = ff.openReader(blob);
+    const job = ff.openJob(blob, null, config);
+    const [c, h, p] = [ff.core, reader.handle, ff.cells];
+    const as = {
+      restart: () => c._pion_ffmpeg_web_job_restart(h, p, 1n, p, 1, 0), step: () => c._pion_ffmpeg_web_job_step(h, p),
+      frame: () => { ff.heap.set([110, 118, 49, 50, 0], p); return c._pion_ffmpeg_web_job_frame(h, p, 4n, 2, 2, p); }, // nv12
+      push: () => c._pion_ffmpeg_web_job_push(h, 0n, 0n, 1, 0, 2, 2),
+      pushEnd: () => c._pion_ffmpeg_web_job_push_end(h), pull: () => c._pion_ffmpeg_web_job_pull(h, p),
+      pullSound: () => c._pion_ffmpeg_web_job_pull_sound(h, p), packet: () => c._pion_ffmpeg_web_job_packet(h, p, 1n, 0n, 0),
+      position: () => c._pion_ffmpeg_web_job_position(h), finish: () => c._pion_ffmpeg_web_job_finish(h), close: () => c._pion_ffmpeg_web_job_close(h),
+      readsJob: () => c._pion_ffmpeg_reader_info(job.handle, p, p + 136), scansJob: () => c._pion_ffmpeg_web_reader_scan(job.handle, p),
+      closesJob: () => c._pion_ffmpeg_reader_close(job.handle),
+    };
+    const out = Object.fromEntries(Object.entries(as).map(([name, call]) => [name, code(call)]));
+    out.good = reader.info().streams.length > 0 && job.step() >= 0;
+    return out;
+  });
+  assert.ok(good && Object.keys(calls).length === 14);
+  for (const [name, code] of Object.entries(calls)) assert.equal(code, -10001, name);
+});
+
+test('sizes that are odd are refused, and pictures for a job that takes none', async () => {
+  const r = await withFfmpeg('mpeg4.mp4', (ff, blob, config, code) => {
+    const sized = (width, height, more) => code(() => ff.openJob(blob, null, { ...config, width, height, ...more }).close());
+    const pushes = (more) => {
+      const job = ff.openJob(blob, null, { ...config, ...more });
+      const out = [code(() => job.frame('nv12', 64, 64)), code(() => job.push(0, 4e4, 1, false, 2, 2)), code(() => job.step()) >= 0];
+      job.close();
+      return out;
+    };
+    return {
+      odd: [sized(63, 64), sized(64, 63), sized(63, 63), sized(63, 64, { decodeOutside: true })],
+      even: [sized(64, 64), sized(64, 64, { decodeOutside: true })],
+      soundAlone: pushes({ video: false, audio: true, decodeOutside: true }),
+      decodesItself: pushes({}),
+      outside: pushes({ decodeOutside: true }),
+      early: (() => {
+        const job = ff.openJob(blob, null, { ...config, decodeOutside: true });
+        const out = [code(() => job.push(0, 4e4, 1, false, 2, 2)), code(() => job.frame('nv12', 64, 64)), code(() => job.push(0, 4e4, 1, false, 2, 2))];
+        job.close();
+        return out;
+      })(),
+    };
+  });
+  const BAD = -10003;
+  assert.deepEqual(r.odd, [BAD, BAD, BAD, BAD]);
+  assert.deepEqual(r.even, [0, 0]);
+  assert.deepEqual([r.soundAlone, r.decodesItself], [[BAD, BAD, true], [BAD, BAD, true]]); // and the job goes on
+  assert.equal(r.outside[1], 0);
+  assert.equal(r.early[0], BAD); // no picture was filled in
+  assert.equal(r.early[2], 0);
+});
+
+test('where the tone loses its middle it goes on without a click', async () => {
+  const parts = [{ startUs: 0, endUs: 1.0012 * S }, { startUs: 5.0031 * S, endUs: 6.0031 * S }, { startUs: 6.0031 * S, endUs: 7 * S }];
+  const r = await exported('tone.wav', 'seam.mp4', { parts });
+  const wave = await waveOf(r.path);
+  assert.ok(Math.abs(r.seconds - 2.9981) < 0.03, `${r.seconds} s`);
+  const bend = (from, to) => {
+    let most = 0;
+    for (let i = Math.round(from * 48000); i < to * 48000; i++) most = Math.max(most, Math.abs(wave[i] - 2 * wave[i - 1] + wave[i - 2]));
+    return most;
+  };
+  assert.ok(bend(0.9, 1.1) < 0.01, `a click of ${bend(0.9, 1.1)}`);
+  // The next two parts follow each other in the file: nothing is done there.
+  const loudest = (from, to) => wave.subarray(from * 48000, to * 48000).reduce((most, x) => Math.max(most, Math.abs(x)), 0);
+  assert.ok(bend(1.9, 2.1) < 0.001 && loudest(1.998, 2.0045) > 0.39, `${bend(1.9, 2.1)}, ${loudest(1.998, 2.0045)}`);
+});
+
+/** Pieces of a transport stream, one after the other, as `name`. */
+const joined = async (name, pieces) => {
+  let at = 0;
+  const all = [];
+  for (const { seconds, args } of pieces) {
+    all.push((await ffmpeg(...args, '-output_ts_offset', String(at), '-f', 'mpegts', '-')).stdout);
+    at += seconds;
+  }
+  await writeFile(join(dir, name), Buffer.concat(all));
+};
+
+for (const by of ['browser', 'ffmpeg']) {
+  test(`pictures that change their size on the way, by ${by}`, async () => {
+    const edits = [{ rotate: 1 }, { flip: true }, { zoom: 2, center: { x: 0.2, y: 0.8 } }, { rotate: 3, tilt: 8, look: 'film' }];
+    const at = (name) => join(dir, name);
+    await exported('mpeg4.mp4', `large-${by}.mp4`, { parts: [{ startUs: 0, endUs: 2 * S }] });
+    await exported('mpeg4.mp4', `little-${by}.mp4`, { parts: [{ startUs: 2 * S, endUs: 4 * S }] }, { shortSide: 180 });
+    await joined(`sizes-${by}.ts`, ['large', 'little'].map((name) => ({ seconds: 2, args: ['-i', at(`${name}-${by}.mp4`), '-an', '-c', 'copy'] })));
+    for (const [i, edit] of edits.entries()) {
+      const parts = [{ startUs: 0, endUs: 3.8 * S }];
+      const r = await exported(`sizes-${by}.ts`, `sizes-${by}-${i}.mp4`, { ...edit, parts }, {}, by);
+      const whole = await exported('mpeg4.mp4', `sizes-whole-${by}-${i}.mp4`, { ...edit, parts });
+      assert.deepEqual([r.decodedBy, r.fellBack, r.video.width, r.video.nb_read_frames], [by, null, whole.video.width, '95']);
+      for (const t of [1, 3]) {
+        const off = difference(await still(r.path, t), await still(whole.path, t), 3);
+        assert.ok(off < 12, `${JSON.stringify(edit)} at ${t} s: the pictures differ by ${off}`);
+      }
+    }
+    const r = await played(`sizes-${by}.ts`, { ...edits[0], parts: [{ startUs: 1.5 * S, endUs: 2.5 * S }] }, { maxHeight: 320 }, by);
+    assert.equal(r.how, 'ended');
+    assert.ok(r.at.at(-1) > 0.6 * S, `${r.at}`);
+  });
+}
+
+test('sound that changes its channels and its rate on the way', async () => {
+  const piece = (hz, channels, rate) => ({ seconds: 2, args: ['-f', 'lavfi', '-i', `aevalsrc=${Array(channels).fill(`0.4*sin(2*PI*${hz}*t)`).join('|')}:s=${rate}:d=2`, '-c:a', 'mp2'] });
+  await joined('sounds.ts', [piece(400, 2, 48000), piece(600, 1, 48000), piece(900, 1, 44100), piece(1300, 2, 48000)]);
+  await joined('sounds-from-one.ts', [piece(400, 1, 44100), piece(600, 2, 48000), piece(900, 2, 44100), piece(1300, 1, 44100)]);
+  const listen = (wave, tones, where) => {
+    for (const [from, to, hz] of tones) {
+      const heard = wave.subarray(from * 48000, to * 48000);
+      let crossings = 0;
+      for (let i = 1; i < heard.length; i++) if (heard[i - 1] < 0 && heard[i] >= 0) crossings++;
+      const loud = Math.sqrt((2 * heard.reduce((sum, x) => sum + x * x, 0)) / heard.length);
+      assert.ok(Math.abs(crossings / (to - from) - hz) < hz * 0.03, `${where}, ${from}..${to} s: ${crossings / (to - from)} Hz instead of ${hz}`);
+      assert.ok(loud > 0.24 && loud < 0.6, `${where}, ${from}..${to} s: ${loud} loud`);
+    }
+  };
+  const straight = [[0.2, 1.8, 400], [2.2, 3.8, 600], [4.2, 5.8, 900], [6.2, 7.6, 1300]];
+  const cut = { parts: [{ startUs: S, endUs: 5 * S, speed: 2 }, { startUs: 6.5 * S, endUs: 7.5 * S }, { startUs: 2.5 * S, endUs: 3.5 * S }] };
+  for (const name of ['sounds.ts', 'sounds-from-one.ts']) {
+    const resampled = async (path) => {
+      const { stdout } = await ffmpeg('-i', path, '-ac', '1', '-ar', '48000', '-f', 'f32le', '-');
+      return new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + stdout.length));
+    };
+    const whole = await exported(name, `${name}.mp4`, {});
+    assert.ok(Math.abs(whole.seconds - 8) < 0.15, `${whole.seconds} s`);
+    listen(await resampled(whole.path), straight, name);
+    const parts = await exported(name, `${name}-cut.mp4`, cut);
+    assert.ok(Math.abs(parts.seconds - 4) < 0.06, `${parts.seconds} s`);
+    listen(await resampled(parts.path), [[0.1, 0.4, 400], [0.6, 1.4, 600], [1.6, 1.9, 900], [2.1, 2.9, 1300], [3.1, 3.9, 600]], `${name}, cut`);
+    const r = await played(name, { parts: [{ startUs: 1.5 * S, endUs: 2.5 * S }] });
+    assert.equal(r.how, 'ended');
+    const bytes = Buffer.from(r.sound, 'base64');
+    listen(new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length)), [[0.1, 0.4, 400], [0.6, 0.9, 600]], `${name}, played`);
+  }
+});
+
+/** A copy of `mpeg4.mp4` as `name`, changed by `work(bytes, packets, sizeAt)`: its packets, and where the size of one is in the file. */
+const hurt = async (name, type, work) => {
+  const path = join(dir, 'mpeg4.mp4');
+  const file = await readFile(path);
+  const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', type, '-show_entries', 'packet=pos,size', '-of', 'json', path], { maxBuffer: 1 << 26 });
+  const packets = JSON.parse(stdout).packets.map(({ pos, size }) => ({ pos: Number(pos), size: Number(size) }));
+  // The picture is the first track, the sound the second.
+  const table = file.indexOf('stsz', type === 'v' ? 0 : file.indexOf('stsz') + 4);
+  assert.equal(file.readUInt32BE(table + 12), packets.length);
+  work(file, packets, (i) => table + 16 + i * 4);
+  await writeFile(join(dir, name), file);
+};
+
+test('a damaged packet costs its own picture or sound and no more', async () => {
+  // The last one of a chunk, so that those after it stay where they are.
+  const empty = (file, packets, sizeAt) => {
+    const i = packets.findIndex(({ pos, size }, i) => i > packets.length / 3 && pos + size !== packets[i + 1].pos);
+    file.writeUInt32BE(0, sizeAt(i));
+  };
+  await Promise.all([
+    hurt('hurt-sound.mp4', 'a', (file, packets) => {
+      const { pos, size } = packets[packets.length >> 1];
+      file.fill(0xff, pos, pos + size); // for which the decoder has a word of its own, not "invalid data"
+    }),
+    hurt('empty-sound.mp4', 'a', empty),
+    hurt('empty-picture.mp4', 'v', empty),
+  ]);
+  const good = await exported('mpeg4.mp4', 'unhurt.mp4', {}, {}, 'ffmpeg');
+  const unhurt = await waveOf(good.path);
+  for (const name of ['hurt-sound.mp4', 'empty-sound.mp4', 'empty-picture.mp4']) {
+    const r = await exported(name, `from-${name}`, {}, {}, 'ffmpeg');
+    assert.equal(r.video.nb_read_frames, '150', name);
+    assert.ok(Math.abs(r.seconds - 6) < 0.06, `${name}: ${r.seconds} s`);
+    for (const t of [1, 5.6]) {
+      const off = difference(await still(r.path, t), await still(good.path, t), 3);
+      assert.ok(off < 3, `${name}: at ${t} s the pictures differ by ${off}`);
+    }
+    const wave = await waveOf(r.path);
+    for (const from of [0.5, 5.2]) {
+      const [loudest, due] = [wave, unhurt].map((w) => w.subarray(from * 44100, (from + 0.5) * 44100).reduce((most, x) => Math.max(most, x), 0));
+      assert.ok(due > 0.35 && Math.abs(loudest - due) < 0.03, `${name}: ${loudest} instead of ${due} from ${from} s on`);
+    }
+    const peaks = await page.run(async (name) => {
+      const media = await load(name, 'ffmpeg');
+      return media.peaks(6).then((all) => [...all], (error) => error.reason);
+    }, name);
+    assert.ok(Array.isArray(peaks) && peaks.length === 6 && peaks.every((p) => p > 0.35), `${name}: ${peaks}`);
+  }
+});
+
+test('what is no damage is still told', async () => {
+  const told = await page.run(async () => {
+    const engine = faulty({ decode: 'ffmpeg', encode: 'ffmpeg' });
+    const media = await engine.open(await bytes('mpeg4.mp4'));
+    await media.export({ parts: [{ startUs: 0, endUs: 2e5 }] });
+    engine.fail('exporter', { fault: 'unreadable' });
+    const out = [await why(() => media.export({}))];
+    engine.fail('screen', { fault: 'unreadable' });
+    out.push(await why(() => media.peaks(6)), await why(() => media.export({ parts: [{ startUs: 0, endUs: 2e5 }] })));
+    engine.close();
+    // A file with sound alone, none of which can be decoded.
+    const noise = new Uint8Array(await (await bytes('sound.m4a')).arrayBuffer());
+    const view = new DataView(noise.buffer);
+    for (let at = 0; at < noise.length; at += view.getUint32(at)) {
+      if (String.fromCharCode(...noise.subarray(at + 4, at + 8)) === 'mdat') noise.fill(0, at + 8, at + view.getUint32(at));
+    }
+    const before = await storedFiles();
+    const silent = await engines.browser.open(new Blob([noise]));
+    out.push(await why(() => silent.export({})), (await storedFiles()) === before);
+    return out;
+  });
+  assert.deepEqual(told, ['file-gone', 'file-gone', 'none', 'no-sound', true]);
+  // With no more memory than some bytes, wherever that ends.
+  const codes = await withFfmpeg('mpeg4.mp4', async (_, blob, config, code) => {
+    const { grow } = WebAssembly.Memory.prototype;
+    const out = [];
+    for (const left of [0, 1e4, 1e5, 3e5, 1e6, 3e6]) {
+      const ff = await loadFfmpeg();
+      const [job, reader] = [ff.openJob(blob, null, { ...config, audio: true }), ff.openReader(blob, { video: false })];
+      const spare = ff.core._malloc(left + 1);
+      WebAssembly.Memory.prototype.grow = () => { throw new RangeError('No more.'); };
+      for (let size = 1 << 24; size >= 64; size >>= 1) while (ff.core._malloc(size) !== 0);
+      ff.core._free(spare);
+      out.push(code(() => { while (job.step() !== 0) while (job.pull() || job.pullSound()); }), code(() => { while (reader.readSound() !== null); }));
+      WebAssembly.Memory.prototype.grow = grow;
+    }
+    return out;
+  });
+  assert.ok(codes.every((code) => code === -10009 || code === 0) && codes.slice(0, 2).every((code) => code === -10009), `${codes}`);
+});
+
+test('a file without sound has no peaks, and one of an unknown codec no decoder', async () => {
+  const file = await readFile(join(dir, 'mpeg4.mp4'));
+  const at = file.indexOf('mp4v');
+  file.write('zzzz', at);
+  file.fill(0, at + 28, at + 32); // width and height
+  file.write('free', file.indexOf('esds', at));
+  await writeFile(join(dir, 'unknown.mp4'), file);
+  const r = await page.run(async () => {
+    const [mute, unknown] = [await load('silent.mp4'), await load('unknown.mp4')];
+    return [
+      await why(() => mute.peaks(4)), unknown.video.decodable, await why(() => unknown.export({})), await why(() => unknown.frame(0)), await why(() => unknown.plan({})),
+      await why(() => unknown.play({}).done), (await unknown.peaks(4)).length,
+    ];
+  });
+  assert.deepEqual(r, ['no-sound', false, 'no-decoder', 'no-decoder', 'no-decoder', 'no-decoder', 4]);
+});
+
+test('the page says how many bits a second the picture may have', async () => {
+  const edit = { parts: [{ startUs: 0, endUs: 5 * S }] };
+  const rate = (r) => Number(r.video.bit_rate);
+  const plans = await page.run(async (edit) => {
+    const out = {};
+    for (const by of ['browser', 'ffmpeg']) {
+      const media = await load('mpeg4.mp4', by);
+      const [free, low] = [await media.plan(edit), await media.plan(edit, { videoBitRate: 300_000 })];
+      out[by] = [free.bytes, low.bytes, 'bitRate' in low];
+    }
+    return out;
+  }, edit);
+  // With 160 kbit/s of sound, 5 s: as much as was asked for, twice that as MPEG-4.
+  assert.deepEqual(plans, { browser: [Math.round((640 * 360 * 25 * 0.1 + 160_000) * 5 / 8), 287_500, false], ffmpeg: [Math.round((640 * 360 * 25 * 0.2 + 160_000) * 5 / 8), 475_000, false] });
+  const [high, low] = [await exported('mpeg4.mp4', 'rate-high.mp4', edit, { videoBitRate: 2_000_000 }), await exported('mpeg4.mp4', 'rate-low.mp4', edit, { videoBitRate: 300_000 })];
+  assert.deepEqual([high.encodedBy, low.encodedBy], ['browser', 'browser']);
+  assert.ok(rate(low) < 450_000 && rate(high) > 2 * rate(low), `${rate(low)}, ${rate(high)}`);
+  // The same by FFmpeg, from the start and when it takes over.
+  const inside = await exported('mpeg4.mp4', 'rate-ffmpeg.mp4', edit, { videoBitRate: 500_000 }, 'ffmpeg');
+  const after = await exported('mpeg4.mp4', 'rate-fallback.mp4', edit, { videoBitRate: 500_000 }, { fault: 'encoder', after: 20 });
+  assert.deepEqual([inside.encodedBy, after.encodedBy], ['ffmpeg', 'ffmpeg']);
+  for (const r of [inside, after]) assert.ok(rate(r) > 750_000 && rate(r) < 1_300_000, `${rate(r)}`);
+  const said = await page.run(async () => {
+    const [mp4, live, sound] = [await load('mpeg4.mp4'), await load('live.mkv'), await load('tone.wav')];
+    const bad = [];
+    for (const videoBitRate of [0, -1, NaN, Infinity, '1000000', null]) bad.push(await why(() => mp4.export({}, { videoBitRate })), await why(() => mp4.plan({}, { videoBitRate })));
+    return { video: mp4.video.bitRate, whole: mp4.bitRate, size: mp4.blob.size, live: [live.video.bitRate, live.bitRate, live.blob.size, live.durationUs], sound: sound.bitRate, bad };
+  });
+  assert.ok(said.video > 0 && said.video < said.whole && Math.abs(said.whole / ((said.size * 8) / 6) - 1) < 0.02, JSON.stringify(said));
+  assert.ok(said.live[0] === 0 && Math.abs(said.live[1] / ((said.live[2] * 8e6) / said.live[3]) - 1) < 0.02, `${said.live}`);
+  assert.ok(Math.abs(said.sound - 768_000) < 8000, `${said.sound}`);
+  assert.deepEqual(said.bad, Array(12).fill('bad-edit'));
+});
+
+test('plain video that the browser gives as RGB looks as it does otherwise', async () => {
+  await browserFile();
+  const edit = { parts: [{ startUs: 0, endUs: 2 * S }], brightness: 0.1 };
+  const [plain, rgb] = [await exported('h264.mp4', 'as-yuv.mp4', edit), await exported('h264.mp4', 'as-rgb.mp4', edit, {}, { fault: 'rgb' })];
+  assert.deepEqual([rgb.decodedBy, rgb.fellBack, rgb.video.nb_read_frames, rgb.video.color_space], ['browser', null, '50', plain.video.color_space]);
+  for (const t of [0, 1, 1.9]) {
+    const off = difference(await still(rgb.path, t), await still(plain.path, t), 3);
+    assert.ok(off < 2.5, `at ${t} s the pictures differ by ${off}`);
+  }
+  // Each channel by itself, in both orders of the bytes, both matrices, and sizes that are odd.
+  const found = await withFfmpeg('mpeg4.mp4', (ff, blob, config) => {
+    const out = [];
+    for (const [width, height] of [[64, 64], [63, 61], [1, 1], [1280, 720]]) for (const format of ['rgb0', 'bgr0', 'rgba', 'bgra']) for (const rgb of [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0], [200, 90, 30]]) {
+      const job = ff.openJob(blob, null, { ...config, decodeOutside: true, videoFilters: '', width: 64, height: 64, parts: [{ startUs: 0, endUs: 1e6, speed: 1, videoFilters: 'scale=64:64:flags=area' }] });
+      const [{ offset, stride }] = job.frame(format, width, height);
+      const four = format.startsWith('b') ? [...rgb].reverse() : rgb;
+      for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) ff.heap.set([...four, 0], offset + y * stride + x * 4);
+      job.push(0, 1e6, 0, true, 2, 2);
+      job.pushEnd();
+      const f = job.pull();
+      out.push({ width, height, format, rgb, matrix: f.matrix, yuv: f.planes.map((p) => ff.heap[p.offset]), last: ff.heap[f.planes[0].offset + 63 * f.planes[0].stride + 63] });
+      job.close();
+    }
+    return out;
+  });
+  assert.equal(found.length, 96);
+  for (const { width, height, format, rgb: [r, g, b], matrix, yuv, last } of found) {
+    assert.equal(matrix === 1, height === 720, `matrix ${matrix} of ${width}x${height}`);
+    const [kr, kb] = matrix === 1 ? [0.2126, 0.0722] : [0.299, 0.114];
+    const y = kr * r + (1 - kr - kb) * g + kb * b;
+    const due = [16 + (y * 219) / 255, 128 + (((b - y) / (1 - kb) / 2) * 224) / 255, 128 + (((r - y) / (1 - kr) / 2) * 224) / 255];
+    const off = Math.max(...due.map((x, i) => Math.abs(x - yuv[i])), Math.abs(last - due[0]));
+    assert.ok(off <= 2, `${width}x${height} ${format} ${[r, g, b]}: ${yuv} instead of ${due}`);
+  }
+});

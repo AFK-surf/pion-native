@@ -1,0 +1,112 @@
+#ifndef PION_NATIVE_FFMPEG_WEB_H
+#define PION_NATIVE_FFMPEG_WEB_H
+
+#include "pion_ffmpeg.h"
+
+// What the browser build adds to the bridge of `../../native`: a transcoding job whose video may be
+// decoded and encoded outside FFmpeg (WebCodecs). FFmpeg always reads and writes the container, runs
+// the filters and does the sound. Jobs share the handle table, locks and statuses of the bridge.
+//
+//   packets --> [decoder or caller] --> video filters --> [encoder or caller] --> packets --> file
+//
+// The exported functions, read by build.sh:
+// export: pion_ffmpeg_version pion_ffmpeg_license pion_ffmpeg_strerror pion_ffmpeg_free
+// export: pion_ffmpeg_set_log_level pion_ffmpeg_reader_open pion_ffmpeg_reader_close pion_ffmpeg_reader_info
+// export: pion_ffmpeg_reader_stream pion_ffmpeg_web_reader_sound
+// export: pion_ffmpeg_web_reader_config pion_ffmpeg_web_reader_scan pion_ffmpeg_web_job_open pion_ffmpeg_web_job_restart
+// export: pion_ffmpeg_web_job_step
+// export: pion_ffmpeg_web_job_frame pion_ffmpeg_web_job_push pion_ffmpeg_web_job_push_end
+// export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_packet
+// export: pion_ffmpeg_web_job_position pion_ffmpeg_web_job_finish pion_ffmpeg_web_job_close
+
+// The configuration record of stream `index` (`avcC`, `hvcC`, ...) into `*out`, freed with
+// pion_ffmpeg_free. info[7]: profile, level, bits per sample (each -1 = unknown), AVColorPrimaries and
+// AVColorTransferCharacteristic (2 = unknown), 1 when the duration of the input is only a guess from its size
+// and bit rate, and 1 when neither the file nor its pictures name a colour matrix. Returns the length of the record; 0 = the stream has none.
+int64_t pion_ffmpeg_web_reader_config(int64_t reader, int32_t index, uint8_t **out, int64_t *info);
+
+// For files that do not say how long they are: reads some packets on without decoding them and gives in
+// `*until_us` when the last of them ends, from the start of the input (PION_FFMPEG_UNKNOWN: none says a time). 1: there is more, 0: this was the end.
+int32_t pion_ffmpeg_web_reader_scan(int64_t reader, int64_t *until_us);
+
+// The next sound of a reader, as pion_ffmpeg_reader_next gives it, but a damaged packet is left out where that one
+// fails. PION_FFMPEG_E_NO_STREAM: the input has none, or the reader was opened without.
+int64_t pion_ffmpeg_web_reader_sound(int64_t reader, uint8_t **out, int64_t *info);
+
+// Job configuration cells.
+#define PION_FFMPEG_JCFG_DECODE    0 // 1: the caller decodes the video, 0: FFmpeg
+#define PION_FFMPEG_JCFG_ENCODE    1 // 1: the caller encodes the video, as H.264 in Annex B; 0: FFmpeg
+#define PION_FFMPEG_JCFG_VIDEO     2 // take the video / the sound, where the input has them
+#define PION_FFMPEG_JCFG_AUDIO     3
+#define PION_FFMPEG_JCFG_WIDTH     4 // of the output; the video filters must end in this size
+#define PION_FFMPEG_JCFG_HEIGHT    5
+#define PION_FFMPEG_JCFG_FPS_NUM   6 // of the output; the video filters must end in this rate
+#define PION_FFMPEG_JCFG_FPS_DEN   7
+#define PION_FFMPEG_JCFG_VBITRATE  8
+#define PION_FFMPEG_JCFG_ABITRATE  9
+#define PION_FFMPEG_JCFG_THREADS   10
+#define PION_FFMPEG_JCFG_CELLS     11
+
+#define PION_FFMPEG_JOB_DONE   0 // the input is used up; pull what is left, then finish
+#define PION_FFMPEG_JOB_MORE   1
+#define PION_FFMPEG_JOB_PACKET 2 // a video packet for the caller's decoder
+#define PION_FFMPEG_JOB_PART   3 // a part of the input ended: before the next step the caller's decoder
+                                 // has to give all its pictures, and starts anew with a key picture
+
+#define PION_FFMPEG_JOB_MAX_PARTS 10000
+#define PION_FFMPEG_PART_CELLS 6
+#define PION_FFMPEG_JOB_MIN_SPEED 62500    // 1/16, in millionths
+#define PION_FFMPEG_JOB_MAX_SPEED 16000000
+#define PION_FFMPEG_JOB_SOUND_RATE 48000 // of a preview
+
+// `texts` holds NUL-terminated strings one after another: input path, output path (MP4), video filters,
+// sound filters, and then those that parts name. `parts` holds `n_parts` times six numbers: start and end
+// (us, from the start of the input), speed (millionths) and whether the sound keeps its pitch (0 / 1) of the
+// pieces to take, in the order to put them together; and which strings, counted from the fifth, have the
+// filters that only the pictures and only the sound of this part go through (they may be empty). Those of the
+// pictures must give each picture at once, at its time in the output; those of the sound see the part start
+// at 0 with its speed. The filters for all parts come after them and see one input without gaps that starts
+// at 0. After those of the picture comes a conversion to yuv420p.
+// An empty output path makes a preview: the caller pulls the pictures and the sound, and there is
+// nothing to finish. It needs PION_FFMPEG_JCFG_ENCODE.
+int64_t pion_ffmpeg_web_job_open(const char *texts, int64_t texts_len, const int64_t *parts, int32_t n_parts,
+                                 const int64_t *cfg);
+// Starts a preview without sound over with other parts. `texts` are the video filters and then those that
+// parts name.
+// With `near_ok` the key picture ahead of the first part stands in for its first one, which is quicker.
+int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_len, const int64_t *parts,
+                                    int32_t n_parts, int32_t near_ok);
+
+// Reads one packet and does everything FFmpeg can do with it. The caller pulls (when it encodes)
+// before each step, so that no more than a few pictures wait. For PION_FFMPEG_JOB_PACKET, info[5]:
+// data pointer (until the next step), length, pts (us, as the frame has to be pushed), duration (us),
+// key (0 / 1).
+int32_t pion_ffmpeg_web_job_step(int64_t h, int64_t *info);
+
+// A picture of the caller's decoder: `frame` makes room and gives info[8]: pointer and stride of up
+// to four planes; `push` sends it to the filters. `format` is FFmpeg's name (`yuv420p`, `nv12`).
+// `matrix` is an AVColorSpace, `primaries` and `transfer` are as reader_config gives them (2 = not known),
+// `full` the range.
+int32_t pion_ffmpeg_web_job_frame(int64_t h, const char *format, int64_t format_len, int32_t width, int32_t height,
+                                  int64_t *info);
+int32_t pion_ffmpeg_web_job_push(int64_t h, int64_t pts_us, int64_t dur_us, int32_t matrix, int32_t full,
+                                 int32_t primaries, int32_t transfer);
+int32_t pion_ffmpeg_web_job_push_end(int64_t h);
+
+// The next filtered picture for the caller's encoder, yuv420p: 1 with info[8]: planes and strides as
+// above in 0..5, frame number in 6, matrix in 7; 0 when more input is needed; AVERROR_EOF at the end.
+// It stays valid until the next pull.
+int32_t pion_ffmpeg_web_job_pull(int64_t h, int64_t *info);
+// The next filtered sound of a preview, as `pull`: 1 with info[4]: the 32-bit float samples of the first
+// and of the second channel, how many each has, and the number of channels (as in an export: one stays
+// one, more than two become two), at PION_FFMPEG_JOB_SOUND_RATE. No gap comes between two calls. It stays valid until the next one.
+int32_t pion_ffmpeg_web_job_pull_sound(int64_t h, int64_t *info);
+// One encoded picture, in decoding order; `number` is the frame number `pull` gave.
+int32_t pion_ffmpeg_web_job_packet(int64_t h, const uint8_t *data, int64_t len, int64_t number, int32_t key);
+
+// How much of the output (us) is made.
+int64_t pion_ffmpeg_web_job_position(int64_t h);
+int32_t pion_ffmpeg_web_job_finish(int64_t h);
+int32_t pion_ffmpeg_web_job_close(int64_t h);
+
+#endif

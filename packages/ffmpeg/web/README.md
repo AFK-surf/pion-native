@@ -1,0 +1,148 @@
+# FFmpeg in the browser
+
+FFmpeg built for WebAssembly and an engine on top of it: open a local file, show frames, cut, join and
+adjust, export an MP4. Files stay on the device. The engine draws nothing; a page brings its own looks.
+
+```sh
+sh build.sh          # downloads emscripten and FFmpeg (pinned, checksummed), builds dist/
+node serve.mjs       # http://localhost:8080, a bare test page
+node --test test/*.test.mjs                      # needs Chrome, ffmpeg and ffprobe
+node bench/bench.mjs video.mp4 60 both           # size, load time, export time, memory
+```
+
+`dist/` and `src/` are all that a page needs, on the same origin, next to each other.
+
+## Use
+
+```js
+import { Engine } from './src/engine.js';
+
+const engine = new Engine();
+const media = await engine.open(file); // a File or Blob
+const edit = {
+  parts: [{ startUs: 0, endUs: 2e6 }, { startUs: 5e6, endUs: 9e6, speed: 2 }],
+  brightness: 0.1,
+};
+const bitmap = await media.frame(1.5e6, { edit, maxWidth: 1280 });
+const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, signal });
+```
+
+| Call | Gives |
+| --- | --- |
+| `engine.load()` | `{ version, license }`; loads FFmpeg ahead of the first file |
+| `engine.open(blob, { signal })` | a media: `durationUs`, `format`, `bitRate` (of the whole file), `video` (`width`, `height`, `fps`, `codec`, `bitRate`, 0 where the file does not say it, `decodable`) or null, `audio` (`codec`, `sampleRate`, `channels`, `decodable`) or null |
+| `media.frame(atUs, { edit, maxWidth, maxHeight })` | an `ImageBitmap` of the edited video at that time; a later call overtakes it, it then gives null |
+| `media.play(edit, { fromUs, maxWidth, maxHeight, onPicture, onState })` | a `Playback`, see below; it ends the one before |
+| `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | `onPicture({ index, atUs, bitmap })` for each time; where FFmpeg has to decode, the key picture before it |
+| `media.peaks(count, { onProgress, signal })` | a `Float32Array`: the loudest of each stretch of the file, 0 to 1; `no-sound` where it has none |
+| `media.lengthUs(edit)` | how long the edited video is |
+| `media.plan(edit, { shortSide, videoBitRate })` | `width`, `height`, `lengthUs`, `bytes` (an estimate), `decodedBy` and `encodedBy` (`browser` or `ffmpeg`), `roomBytes` |
+| `media.export(edit, { shortSide, videoBitRate, handle, onProgress, signal })` | `file`, `bytes`, `lengthUs`, `width`, `height`, `ms`, `decodedBy`, `encodedBy`, `storedIn`, `fellBack` (at what a codec of the browser failed, so that another way was taken, or null), `release()`; one at a time |
+| `media.close()`, `engine.close()` | what is used after that throws `closed` |
+
+**Playing**: `onPicture(picture, atUs, { width, height })` gets each picture when it is due, a `VideoFrame` (an
+`ImageBitmap` where the browser has none), and **has to `close()` it**, else the browser soon gives no more. The engine makes the sound, whose clock the pictures
+follow; when making them cannot keep up, both wait. A `Playback` has `pause()`, `resume()`, `stop()`,
+`positionUs`, `state` (`waiting`, `playing`, `paused`, `ended`, `stopped`; `onState` hears of each change)
+and `done`, a promise of `ended` or `stopped`. Call `play` in a click: until there was one, browsers keep a
+page silent and the state stays `waiting`. For an edit that changed, play again from `positionUs`.
+
+Times are microseconds. Where there is an edit they are times of the edited video, else of the file.
+
+**An edit is plain data**, so it can be kept, sent and undone as JSON. What it leaves out stays as it is:
+
+| Field | Values |
+| --- | --- |
+| `parts` | `[{ startUs, endUs, speed, keepPitch }]` in playing order, `speed` 1/16 to 16; with `keepPitch: false` the pitch goes with the speed. A stretch may come more than once |
+| `rotate`, `flip` | quarter turns clockwise; then `true` swaps left and right |
+| `aspect` | width / height of the result, 0.1 to 10; `null` is that of the turned picture. It alone, with `rotate`, decides the size of the result |
+| `zoom`, `center` | 1 to 8; `{ x, y }`, 0 to 1 in the turned and flipped picture, moved as far as the edges need it |
+| `tilt` | -45 to 45 degrees clockwise; zooms in so far that no corner is empty |
+| `look` | `none`, `film`, `warm`, `cool`, `fade`, `mono`; the next two rows go on top |
+| `brightness`, `warmth` | -1 to 1 |
+| `contrast`, `saturation` | 0 to 2, 1 changes nothing |
+| `volume` | 0 to 4 |
+| `fadeInUs`, `fadeOutUs` | at the start and end of the whole video, picture and sound |
+
+**A part may have settings of its own**: `look`, `brightness`, `contrast`, `saturation`, `warmth`, `volume`,
+`zoom`, `center` and `tilt` in a part stand in for those of the edit. `fadeInUs` and `fadeOutUs` in a part are
+fades of that part, in the time of the edited video, on top of those of the whole. `aspect`, `rotate` and `flip`
+are for the whole video only; in a part they are a `bad-edit`. The settings change with the first frame of the
+part. Where they do, or where a part does not go on where the one before it ended in the file, a ramp of 5 ms on
+both sides keeps the sound from clicking; it takes no time away. Other parts are joined as they are.
+
+`turned(edit, quarters)` and `flipped(edit)` in `src/edit.js` give the edit, parts included, whose picture
+is turned or flipped as it is seen, for buttons that do so.
+
+**Errors** are `EngineError`s with a `reason`: `cancelled`, `closed` (the file or the engine), `busy` (an export is
+not done yet), `not-a-video`, `no-decoder`, `no-picture` (the file has none, or none that is whole), `no-sound` (likewise), `bad-edit`,
+`no-space`, `file-gone`, `out-of-memory`, `failed`. An edit with a field, a number or a type that is not in the
+tables is a `bad-edit`; nothing is guessed.
+
+**How large an export gets**: `videoBitRate` is what the encoder of the picture aims at on average, in bits per
+second, 1000 to 1e9; more than that comes out where a short or restless picture needs it. It is meant for H.264; where
+FFmpeg has to encode, as MPEG-4 Part 2, twice as much is used. Without it, it is a tenth of a bit per pixel and at
+least 400 kbit/s, whatever the source has. The sound adds 160 kbit/s. Where it asks for more than the H.264 encoder
+of the browser takes (Chrome took 100 Mbit/s and not 300), the export becomes MPEG-4 Part 2; `encodedBy` of `plan`
+says so before.
+
+**Where an export goes**: to `handle` (from `showSaveFilePicker`) when one is given, else to the origin's
+private storage on disk, else to memory, there with at most 1 GiB. `file` is on disk in the first two
+cases. **The one in private storage is good until a later export has succeeded**, `release()` is called or the
+page is gone; an export that fails or is cancelled does not touch it. Keep a copy, or let the person save it,
+before that. A page that is done with it calls `release()`, which gives the room on the disk back. After an export
+into a `handle` failed or was cancelled, a file that the person has just named may be left with 0 bytes: the
+picker makes it. The engine cannot tell it from one that was there before, so the page removes it if it is
+still empty.
+
+## How it works
+
+FFmpeg reads and writes the containers, runs the filters and does the sound. WebCodecs decodes the
+picture and encodes it as H.264 where the browser can; `src/codecs.js` asks it for the very stream.
+Where it cannot, or fails on the way, FFmpeg takes over. **Its MPEG-4 Part 2 pictures play in desktop
+players but not in browsers**: this build has no H.264 encoder, since x264 is GPL. `encodedBy` tells
+which one it was.
+
+**Colours**: pictures come out as 8-bit BT.601 or BT.709 with the primaries that the file names, BT.709 where it
+names none. HDR (HLG and PQ) is brought down to BT.709, for the screen and the export alike.
+
+**Which way it goes** depends on the browser and on what the system can decode; `media.plan` says it for a file.
+These were tried on `test/smoke.html`:
+
+| | Chrome 158, 159 | Safari 27.2 | Firefox 162 (Linux) |
+|---|---|---|---|
+| H.264, VP9 | browser | browser | browser |
+| HEVC | browser on a Mac | browser | FFmpeg |
+| MPEG-4 Part 2 | FFmpeg | FFmpeg | FFmpeg |
+| HDR in HEVC | browser on a Mac | browser, with 8 bits: up to 7 of 255 off | FFmpeg |
+| HDR in VP9 | browser | FFmpeg: the pictures of the browser have no format | FFmpeg: those of the browser are 8-bit RGB, with bands |
+| encoding as H.264 | browser | browser | browser; its first try puts pictures out of order, the second, as Baseline, is good |
+
+**Playing goes by the clock of the sound.** Without a click, or where there is no device for the sound, Firefox
+keeps that clock still, and the playback stays `waiting` until it is stopped.
+
+A frame and what is played go through the same filters as an export. Everything runs in workers: one for
+single pictures, one for playing, one for exports.
+
+A file that does not say how long it is, as browsers record them, is read once as a whole by `open`, without
+decoding it, for the last time it holds.
+
+`native/pion_ffmpeg_web.c` includes the bridge of the native package unchanged, so `Reader` in `src/ffmpeg.js`
+has the options, times and error codes of the Pion package.
+
+**Damaged files**: a packet that cannot be decoded costs its own picture or sound, and the work goes on; a file
+that cannot be read any more is `file-gone`. Where the size of the picture, or the rate or channels of the sound,
+change on the way, all of it is brought to those of the beginning.
+
+**Known limits**
+
+- A long silence in the sound of a file, where it has no packets at all, is made in memory as one piece: 30 minutes
+  take about 1 GB, 60 minutes about 2 GB, and more than that can end as `out-of-memory`.
+- An edit in which every part fades (`fadeInUs`, `fadeOutUs`) fails with more than about 500 parts: each fade is a
+  filter, and their number is bounded.
+
+## Licence
+
+`build.sh` configures FFmpeg without `--enable-gpl` and without outside libraries: LGPL 2.1 or later. A
+page that ships `dist/` has to say that it uses FFmpeg under the LGPL and where its source is. That is
+<https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz>, unchanged, and `build.sh`.

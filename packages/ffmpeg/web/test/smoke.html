@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>FFmpeg in the browser: what this browser does</title>
+<!-- For browsers that no test here can steer: open /test/smoke.html?file=<url>&file=<url> on the server of
+     serve.mjs. It opens each file, shows a frame, plays, exports, cancels an export, and writes down which way each
+     went; with &report=<url> it posts that there. Browsers that ask for a click before a sound need one. -->
+<pre id="out">working ...</pre>
+<script type="module">
+  import { Engine } from '../src/engine.js';
+
+  const query = new URLSearchParams(location.search);
+  const engine = new Engine();
+  const files = async () => {
+    const names = [];
+    try {
+      for await (const name of (await navigator.storage.getDirectory()).keys()) names.push(name);
+    } catch (error) {
+      return String(error);
+    }
+    return names.length;
+  };
+  const within = (ms, work) => Promise.race([work, new Promise((_, reject) => setTimeout(() => reject(new Error('it takes too long')), ms))]);
+  const tried = async (work) => {
+    const at = performance.now();
+    try {
+      return { ...(await within(60_000, work())), ms: Math.round(performance.now() - at) };
+    } catch (error) {
+      return { failed: error.reason ?? error.name, why: error.message };
+    }
+  };
+  // The mean colour of what is shown, so that a black picture does not pass for a good one.
+  const colour = (picture) => {
+    const [w, h] = [picture.displayWidth ?? picture.width, picture.displayHeight ?? picture.height];
+    const c = new OffscreenCanvas(w, h).getContext('2d');
+    c.drawImage(picture, 0, 0, w, h);
+    const sum = [0, 0, 0];
+    c.getImageData(0, 0, w, h).data.forEach((x, i) => i % 4 < 3 && (sum[i % 4] += x));
+    return sum.map((x) => Math.round(x / (w * h)));
+  };
+
+  async function all(url) {
+    const out = { file: url.split('/').at(-1) };
+    let media;
+    out.open = await tried(async () => {
+      media = await engine.open(await (await fetch(url)).blob());
+      return { durationUs: media.durationUs, video: media.video, audio: media.audio, ...(await media.plan()) };
+    });
+    if (!media) return out;
+    const edit = { parts: [{ startUs: 0.4e6, endUs: 1.2e6 }, { startUs: 0.2e6, endUs: 0.8e6 }], brightness: 0.1 };
+    out.frame = await tried(async () => {
+      const bitmap = await media.frame(0.5e6, { edit });
+      return { size: [bitmap.width, bitmap.height], colour: colour(bitmap) };
+    });
+    out.play = await tried(async () => {
+      let pictures = 0;
+      let first;
+      const states = [];
+      const playback = media.play(edit, {
+        onState: (state) => states.push(state),
+        onPicture: (picture) => {
+          first ??= [picture.constructor.name, colour(picture)];
+          picture.close();
+          pictures++;
+        },
+      });
+      return { how: await playback.done, pictures, first, states };
+    });
+    out.export = await tried(async () => {
+      const { file, release, ...done } = await media.export(edit);
+      const again = await engine.open(file);
+      const bitmap = await again.frame(0.5e6);
+      const shown = { size: [bitmap.width, bitmap.height], colour: colour(bitmap), durationUs: again.durationUs };
+      await again.close();
+      await release();
+      // How far what was exported is from what was shown of the same moment.
+      const off = Math.max(...shown.colour.map((x, i) => Math.abs(x - out.frame.colour?.[i])));
+      return { ...done, shown, off };
+    });
+    out.cancel = await tried(async () => {
+      const before = await files();
+      const abort = new AbortController();
+      const long = { parts: Array(100).fill({ startUs: 0, endUs: 1.5e6 }) };
+      const how = await media.export(long, { signal: abort.signal, onProgress: () => abort.abort() }).then(() => 'finished', (error) => error.reason);
+      return { how, left: (await files()) - before };
+    });
+    await media.close();
+    return out;
+  }
+
+  const result = { browser: navigator.userAgent, has: {}, files: [] };
+  for (const name of ['VideoDecoder', 'VideoEncoder', 'VideoFrame', 'OffscreenCanvas', 'FileSystemFileHandle']) result.has[name] = name in window;
+  for (const url of query.getAll('file')) result.files.push(await all(url));
+  engine.close();
+  document.getElementById('out').textContent = JSON.stringify(result, null, 2);
+  if (query.has('report')) await fetch(query.get('report'), { method: 'POST', body: JSON.stringify(result) });
+  window.result = result;
+</script>
+</html>

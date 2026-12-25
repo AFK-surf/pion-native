@@ -1,0 +1,212 @@
+// Single pictures of a file as an edit shows them. They go through the very filters of an export, in two steps: the
+// picture as it is before its colours change is kept, for whoever drags a slider asks for it again and again.
+
+import { STEP } from './ffmpeg.js';
+import { browserError, Decoder, decoderFor } from './codecs.js';
+import { colourFilter, complete, editedSize, fading, fitInside, outputRate, shapeFilters, shownAt, uprightSize, videoFilters } from './edit.js';
+import { Bell, breathe, packed, pictureOf, push } from './transcode.js';
+
+export class Preview {
+  turn = Promise.resolve(); // until the last picture that was asked for is made or given up
+  kept = null; // the last picture without its colours: `{ key, bytes, matrix }`, its planes packed
+  colours = null; // the job for the second step, once it is needed
+
+  static async open(ff, blob, info, config, prefer = {}) {
+    return new Preview().start(ff, blob, info, config, prefer);
+  }
+
+  async start(ff, blob, info, config, prefer) {
+    const stream = info.streams[info.video];
+    const decoder = prefer.decode === 'ffmpeg' ? null : await decoderFor(stream, config);
+    const { width, height } = fitInside(uprightSize(stream));
+    const work = {
+      parts: [{ startUs: 0, endUs: 1, speed: 1 }], video: true, audio: false, decodeOutside: decoder !== null, encodeOutside: true,
+      width, height, ...outputRate(stream), videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: '',
+    };
+    const job = ff.openJob(blob, null, work);
+    const openColours = () => ff.openJob(blob, null, { ...work, decodeOutside: true });
+    const withoutBrowser = () => this.start(ff, blob, info, config, { ...prefer, decode: 'ffmpeg' });
+    return Object.assign(this, { ff, job, stream, info, decoder, dec: null, openColours, withoutBrowser });
+  }
+
+  /** The picture `atUs` into the edited video, no larger than the box, as an ImageBitmap. */
+  async picture(what) {
+    const before = this.turn;
+    let done;
+    this.turn = new Promise((resolve) => {
+      done = resolve;
+    });
+    await before;
+    try {
+      what.signal?.throwIfAborted();
+      if (this.job === null) throw Object.assign(new Error('An earlier picture failed.'), { late: true });
+      return await this.make(what);
+    } finally {
+      done();
+    }
+  }
+
+  async make({ atUs, edit, maxWidth, maxHeight, near = false, signal }) {
+    const { ff, job, stream } = this;
+    const all = complete(edit, this.info.durationUs);
+    const size = { ...fitInside(editedSize(stream, all), maxWidth, maxHeight), ...outputRate(stream) };
+    const { number, part, us } = shownAt(all, size, atUs);
+    const shape = shapeFilters(stream, all, part, size);
+    const colours = colourFilter(part);
+    const plain = colours === null && !fading(all);
+    const key = JSON.stringify([us, near, size, shape]);
+    if (this.kept?.key === key) return this.colour(colours, videoFilters(all, size, { still: number }), size);
+    this.kept = null;
+    job.restart([{ startUs: us, endUs: us + 1, speed: 1, videoFilters: shape }], '', near && this.decoder === null);
+    if (this.decoder === null) {
+      await this.decodeInside(signal);
+    } else {
+      try {
+        await this.decodeOutside(us, signal);
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (error.outside !== 'decode') throw error;
+        // The browser said it can and then could not.
+        this.end();
+        await this.withoutBrowser();
+        return this.make({ atUs, edit, maxWidth, maxHeight, near, signal });
+      }
+    }
+    signal?.throwIfAborted();
+    const f = job.pull();
+    if (!f) return null;
+    this.kept = { key, matrix: f.matrix, bytes: packed(ff.heap, f, size) };
+    return plain ? toBitmap(ff, f, size, stream) : this.colour(colours, videoFilters(all, size, { still: number }), size);
+  }
+
+  /** The second step: the kept picture with its colours, and as light as it is where the video fades. */
+  async colour(colours, filters, size) {
+    const { ff, stream, kept } = this;
+    const job = (this.colours ??= this.openColours());
+    job.restart([{ startUs: 0, endUs: 1, speed: 1, videoFilters: colours ?? '' }], filters);
+    let at = 0;
+    for (const [i, { offset, stride }] of job.frame('yuv420p', size.width, size.height).entries()) {
+      const [w, h] = i === 0 ? [size.width, size.height] : [size.width / 2, size.height / 2];
+      for (let to = offset; to < offset + h * stride; to += stride, at += w) ff.heap.set(kept.bytes.subarray(at, at + w), to);
+    }
+    job.push(0, 1, kept.matrix, false, 2, 2);
+    job.pushEnd();
+    const f = job.pull();
+    return f ? toBitmap(ff, f, size, stream) : null;
+  }
+
+  async decodeInside(signal) {
+    for (let told = performance.now(); this.job.step() !== STEP.DONE; ) {
+      if (performance.now() - told < 8) continue;
+      await breathe();
+      signal?.throwIfAborted();
+      told = performance.now();
+    }
+    this.job.pushEnd();
+  }
+
+  async decodeOutside(us, signal) {
+    const { ff, job, stream } = this;
+    const bell = new Bell();
+    let best = null; // the last picture that begins by then, else the first one
+    let failure = null;
+    this.onPicture = (p) => {
+      if (best === null || (p.timestamp <= us && (best.timestamp > us || p.timestamp > best.timestamp))) {
+        best?.close();
+        best = p;
+      } else {
+        p.close();
+      }
+      bell.ring();
+    };
+    this.onError = (error) => {
+      failure ??= error;
+      bell.ring();
+    };
+    this.onMove = bell.ring;
+    let abort;
+    const aborted = new Promise((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal?.addEventListener('abort', abort);
+    });
+    const orAbort = (work) => Promise.race([work, aborted]);
+    const check = () => {
+      signal?.throwIfAborted();
+      if (failure !== null) throw failure;
+    };
+    aborted.catch(() => {});
+    try {
+      if (this.dec === null) {
+        this.dec = new Decoder(this.decoder, { onPicture: (p) => this.onPicture(p), onError: (e) => this.onError(e), onMove: () => this.onMove() });
+      } else {
+        this.dec.restart();
+      }
+      for (let step = STEP.MORE; step !== STEP.DONE; ) {
+        while (this.dec.waiting > 8 && failure === null) await orAbort(bell.wait());
+        check();
+        step = job.step();
+        if (step === STEP.PACKET) this.dec.decode(job.packet());
+      }
+      await orAbort(this.dec.flush());
+      check();
+      if (best === null) throw browserError('decode', new Error('no picture')); // FFmpeg may see one
+      await push(ff, job, best, Math.min(best.timestamp, us), Math.max(0, us - best.timestamp) + 1, stream);
+      job.pushEnd();
+    } finally {
+      signal?.removeEventListener('abort', abort);
+      best?.close();
+      this.onPicture = (p) => p.close();
+      this.onError = () => {};
+      this.onMove = () => {};
+    }
+  }
+
+  /** Waits for the picture that is being made; those that wait for it have to be aborted before. */
+  async close() {
+    await this.turn;
+    this.end();
+  }
+
+  end() {
+    this.dec?.close();
+    this.job?.close();
+    this.colours?.close();
+    this.job = this.colours = this.kept = null;
+  }
+}
+
+async function toBitmap(ff, f, size, stream) {
+  const picture = await toPicture(ff, f, size, stream);
+  if (picture instanceof ImageBitmap) return picture;
+  try {
+    return await createImageBitmap(picture);
+  } finally {
+    picture.close();
+  }
+}
+
+/** A VideoFrame, or an ImageBitmap where the browser has none. */
+export async function toPicture(ff, f, size, stream) {
+  if (typeof VideoFrame !== 'undefined') return pictureOf(ff, f, size, stream, 0, 1);
+  return createImageBitmap(new ImageData(rgbaOf(ff.heap, f, size), size.width, size.height));
+}
+
+/** Studio range YUV as RGBA, for browsers that have no VideoFrame. */
+export function rgbaOf(heap, { planes, matrix }, { width, height }) {
+  const [r, g1, g2, b] = matrix === 1 ? [1.7927, 0.2132, 0.5329, 2.1124] : [1.596, 0.3918, 0.813, 2.0172];
+  const out = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0, o = 0; y < height; y++) {
+    const row = planes[0].offset + y * planes[0].stride;
+    const [us, vs] = [1, 2].map((i) => planes[i].offset + (y >> 1) * planes[i].stride);
+    for (let x = 0; x < width; x++, o += 4) {
+      const l = 1.1644 * (heap[row + x] - 16);
+      const u = heap[us + (x >> 1)] - 128;
+      const v = heap[vs + (x >> 1)] - 128;
+      out[o] = l + r * v;
+      out[o + 1] = l - g1 * u - g2 * v;
+      out[o + 2] = l + b * u;
+      out[o + 3] = 255;
+    }
+  }
+  return out;
+}

@@ -164,14 +164,23 @@ static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned p
   return h;
 }
 
+#ifdef PION_AIO_TESTING
+/* What a handle was refused for last on this thread: `Closed` alone does not say which way it came. */
+static _Thread_local char t_why[160];
+const char *pion_aio_test_why(void) { return t_why; }
+#define REFUSE(what, v) (snprintf(t_why, sizeof t_why, "%s: handle %llx, state %llx, kind %d", what, (unsigned long long)h, (unsigned long long)(v), (int)kind), (slot *)NULL)
+#else
+#define REFUSE(what, v) ((slot *)NULL)
+#endif
 static slot *pin_with(int64_t h, int32_t kind, uint64_t also) {
-  if (h < SLOTS) return NULL; /* generation 0: a slot never used */
+  if (h < SLOTS) return REFUSE("no handle", 0); /* generation 0: a slot never used */
   slot *s = slot_at(h);
-  if (!s) return NULL;
+  if (!s) return REFUSE("no such part of the table", 0);
   uint64_t v = atomic_load(&s->state);
   do {
-    if (v >> GEN_AT != (uint64_t)h >> SLOT_BITS || (v & CLOSING) || (v & PINS) == PINS) return NULL;
-    if (kind && atomic_load(&s->kind) != kind) return NULL;
+    if (v >> GEN_AT != (uint64_t)h >> SLOT_BITS) return REFUSE("another generation", v);
+    if ((v & CLOSING) || (v & PINS) == PINS) return REFUSE("closing", v);
+    if (kind && atomic_load(&s->kind) != kind) return REFUSE("another kind", v);
   } while (!atomic_compare_exchange_weak(&s->state, &v, (v + 1) | also));
   return s;
 }

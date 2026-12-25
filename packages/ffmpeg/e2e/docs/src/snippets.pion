@@ -277,3 +277,35 @@ pub fn packets() -> Result[Unit, ffmpeg::FfmpegError] {
   ffmpeg::remux("out.ts", [ffmpeg::clip("in.mp4")])? // what a container needs happens by itself, as ever
   Ok(())
 }
+
+/// Raw input and options of formats.
+pub fn inputs() -> Result[Unit, ffmpeg::FfmpegError] {
+  // Pictures and samples without any header
+  let yuv = ffmpeg::raw_video("yuv420p", 1920, 1080, 30000, fps_den=1001)
+  let film = ffmpeg::Reader::open("camera.yuv", ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), input: Some(yuv) })?
+  let pcm = ffmpeg::raw_audio("s16le", 48000, 2) // more than two channels: layout="5.1"
+
+  // Both into one file, as they are
+  ffmpeg::remux("both.mkv", [ffmpeg::Clip::{ ..ffmpeg::clip("camera.yuv"), input: Some(yuv) }], tracks=[ffmpeg::Track::{ ..ffmpeg::track("mic.pcm"), input: Some(pcm) }])?
+
+  // Options of a format, whose name may be left out where the file says it
+  let deaf = ffmpeg::input("", [("ignore_editlist", "1"), ("probesize", "10000000")])
+
+  // Numbered pictures: shot0001.png, shot0002.png, ...
+  let shots = ffmpeg::input("image2", [("framerate", "25"), ("start_number", "1")])
+  let row = ffmpeg::Reader::open("shot%04d.png", ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), input: Some(shots) })?
+  Ok(())
+}
+
+/// Files in pieces.
+pub fn pieces() -> Result[Unit, ffmpeg::FfmpegError] {
+  let hls = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "hls",
+    options: [("hls_time", "6"), ("hls_playlist_type", "vod"), ("hls_segment_filename", "out/film%03d.ts")],
+    video: Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(1920, 1080, 25), options: [("g", "150")] }), // a keyframe for each piece
+    audio: [ffmpeg::audio_config(48000, 2)],
+  }
+  let w = ffmpeg::Writer::open("out/film.m3u8", hls)?
+  Ok(())
+}

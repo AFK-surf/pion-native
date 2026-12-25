@@ -513,6 +513,10 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_BSF_OPTION: own = "unknown option of a bitstream filter, or a value it cannot have"; break;
     case PION_FFMPEG_E_BSF_STREAM: own = "a bitstream filter without a stream it can work on"; break;
     case PION_FFMPEG_E_BSF_FAILED: own = "a bitstream filter failed"; break;
+    case PION_FFMPEG_E_INPUT_REFUSED: own = "an input format or option that is not allowed"; break;
+    case PION_FFMPEG_E_INPUT_OPTION: own = "an input option that the format does not have, a value it cannot be, or one that is missing"; break;
+    case PION_FFMPEG_E_INPUT_FORMAT: own = "this FFmpeg build has no such input format, or not for this source"; break;
+    case PION_FFMPEG_E_INPUT_CUT: own = "the input ends within a picture or sample, or is empty"; break;
     case PION_FFMPEG_E_CONTAINER: own = "the output container cannot hold a chosen stream"; break;
     case PION_FFMPEG_E_EMPTY: own = "nothing to write: no packet lies in the range, or no subtitle shows any text"; break;
     case PION_FFMPEG_E_NO_TIMES: own = "the input's packets lack the times a copy needs"; break;
@@ -1267,6 +1271,9 @@ int32_t pion_ffmpeg_bell_close(int64_t h) {
     return rc;
 }
 
+static int input_is_pcm(const AVInputFormat *f); // pion_ffmpeg_input.h
+static int input_is_video(const AVInputFormat *f);
+
 int64_t pion_ffmpeg_parts_new(int64_t bell, const char *format, int64_t format_len, int32_t timeout_ms) {
     static const char *const FORMATS[] = {"mpegts", "mov", "aac", "mp3"}; // that can be read without going back
     if (!is_text(format, format_len) || timeout_ms <= 0) {
@@ -1282,7 +1289,10 @@ int64_t pion_ffmpeg_parts_new(int64_t bell, const char *format, int64_t format_l
         }
     }
     if (found == NULL) {
-        return PION_FFMPEG_E_BAD_ARG;
+        found = av_find_input_format(format);
+        if (found == NULL || !(input_is_video(found) || input_is_pcm(found))) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
     }
     parts_t *p = calloc(1, sizeof(*p));
     if (p == NULL) {
@@ -1444,6 +1454,11 @@ enum { WITHOUT_DASH = 1, WITHOUT_CONCAT = 2 };
 static int is_kept_out(const char *format, int without) {
     return strcmp(format, "avisynth") == 0 || ((without & WITHOUT_DASH) != 0 && strcmp(format, "dash") == 0) ||
            ((without & WITHOUT_CONCAT) != 0 && strcmp(format, "concat") == 0);
+}
+
+// Why a local file of that format is not opened, or 0.
+static int32_t why_kept_out(const AVInputFormat *f) {
+    return !is_kept_out(f->name, DASH_ASKS ? 0 : WITHOUT_DASH) ? 0 : strcmp(f->name, "dash") == 0 ? PION_FFMPEG_E_DASH : PION_FFMPEG_E_SCRIPT;
 }
 
 // The formats that a reader may take a file for, as a list for `format_whitelist`, which FFmpeg hands on to the files that
@@ -2241,6 +2256,8 @@ typedef struct kept {
     int shown;     // how many pictures of this packet the device has shown
 } kept_t;
 
+typedef struct input input_t; // pion_ffmpeg_input.h
+
 typedef struct reader {
     AVFormatContext *fmt;
     AVIOContext *io; // from memory, a feed or parts only
@@ -2251,6 +2268,10 @@ typedef struct reader {
     uint8_t *mem;
     int64_t mem_len;
     int64_t mem_pos;
+    input_t *input;       // what the caller says of the input, or NULL
+    int64_t unit;         // bytes of each picture (or sample of all channels) when the input has nothing else; 0: it has
+    int64_t cut;          // how many are left behind the last whole one
+    int units;            // there was a whole one
     AVPacket *pkt;
     AVFrame *frame;
     AVFrame *fetched; // a picture out of a device's memory; NULL = decoded in software only
@@ -2368,6 +2389,20 @@ static void forget_kept(reader_t *r, int n) {
     }
 }
 
+#if !defined(__EMSCRIPTEN__) // pion_ffmpeg_input.h
+static int32_t input_learn(const char *text, int64_t len, input_t **out);
+static input_t *input_keep(input_t *in);
+static void input_drop(input_t **in);
+static int32_t input_choose(const reader_t *r, const char *url, const AVInputFormat **format);
+static int input_options(const reader_t *r, AVDictionary **opts);
+static int32_t input_opened(reader_t *r, const AVDictionary *left);
+static int32_t input_of_network(const net_t *n);
+static int input_read(reader_t *r, AVPacket *pkt);
+#else
+static int input_read(reader_t *r, AVPacket *pkt) { return av_read_frame(r->fmt, pkt); }
+static void input_drop(input_t **in) { *in = NULL; }
+#endif
+
 static void reader_free(reader_t *r) {
     if (r == NULL) {
         return;
@@ -2381,6 +2416,7 @@ static void reader_free(reader_t *r) {
         parts_stop(r->parts, PION_FFMPEG_E_FEED_CLOSED);
         parts_drop(r->parts);
     }
+    input_drop(&r->input);
     net_farewell(r->net);
 #endif
     forget_kept(r, r->n_kept);
@@ -2726,7 +2762,7 @@ static int32_t explain_refusal(const reader_t *r, const char *url) {
     const AVInputFormat *format = NULL;
     int32_t why = 0;
     if (pb != NULL && avio_seek(pb, 0, SEEK_SET) == 0 && av_probe_input_buffer(pb, &format, url, NULL, 0, 0) >= 0) {
-        why = !is_kept_out(format->name, left_out(NULL)) ? 0 : strcmp(format->name, "dash") == 0 ? PION_FFMPEG_E_DASH : PION_FFMPEG_E_SCRIPT;
+        why = why_kept_out(format);
     }
     avio_closep(&own);
     return why != 0 ? why : AVERROR(EINVAL);
@@ -2773,7 +2809,19 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
             return PION_FFMPEG_E_NOMEM;
         }
         r->fmt->pb = r->io;
+        r->fmt->flags |= AVFMT_FLAG_CUSTOM_IO; // `avformat_close_input` leaves it alone, also when nothing was opened
     }
+#if !defined(__EMSCRIPTEN__)
+    int32_t said = cfg[PION_FFMPEG_RCFG_INPUT] == 0
+                       ? 0
+                       : input_learn((const char *)(cfg + PION_FFMPEG_RCFG_CELLS + cfg[PION_FFMPEG_RCFG_TRACKS]),
+                                     cfg[PION_FFMPEG_RCFG_INPUT], &r->input);
+    said = said == 0 && r->net != NULL ? input_of_network(r->net) : said;
+    said = said == 0 ? input_choose(r, url, &format) : said;
+    if (said != 0) {
+        return said;
+    }
+#endif
     AVDictionary *opts = NULL;
     int rc = 0;
 #if !defined(__EMSCRIPTEN__)
@@ -2801,15 +2849,20 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
         rc = formats == NULL ? AVERROR(ENOMEM) : av_dict_set(&opts, "format_whitelist", formats, 0);
         av_free(formats);
     }
+    rc = rc >= 0 ? input_options(r, &opts) : rc;
 #endif
     if (rc >= 0) {
         rc = avformat_open_input(&r->fmt, url, format, &opts); // frees and clears r->fmt on failure
     }
 #if !defined(__EMSCRIPTEN__)
+    said = rc >= 0 ? input_opened(r, opts) : 0;
     int left = av_dict_count(opts);
 #endif
     av_dict_free(&opts);
 #if !defined(__EMSCRIPTEN__)
+    if (said != 0) {
+        return said;
+    }
     if (rc == AVERROR(EINVAL) && r->net == NULL && format == NULL) {
         return explain_refusal(r, url);
     }
@@ -3937,7 +3990,7 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             // Told to drain, a decoder only ever has a frame or its end.
             return over ? 0 : AVERROR_BUG;
         }
-        int rc = av_read_frame(r->fmt, r->pkt);
+        int rc = input_read(r, r->pkt);
         if (r->lost != 0) { // whatever the demuxer makes of it: an end, or a packet that is cut short
             av_packet_unref(r->pkt);
             return r->lost;
@@ -4036,7 +4089,10 @@ static int starts_by(reader_t *r, int64_t limit) {
     return 0;
 }
 
-static int demux_seek(reader_t *r, int64_t ts) { return avformat_seek_file(r->fmt, -1, INT64_MIN, ts, ts, 0); }
+static int demux_seek(reader_t *r, int64_t ts) {
+    r->cut = 0;
+    return avformat_seek_file(r->fmt, -1, INT64_MIN, ts, ts, 0);
+}
 
 // Puts the demuxer at a keyframe from which the picture shown at `ts` can be decoded. Containers
 // without an index (MPEG-TS) seek to some packet near `ts`, often past the keyframe: look what comes,
@@ -4447,7 +4503,16 @@ typedef struct writer {
     int over; // finished or failed: nothing more can be written
     int tee_open; // `tee` closes its outputs in its trailer and nowhere else
     struct net *net; // what the output may open; NULL = there is no file
+    int lost; // the first error of a file that the muxer opened itself (`watch_pieces`), or 0
+    int (*open_piece)(struct AVFormatContext *f, AVIOContext **pb, const char *url, int flags, AVDictionary **options); // FFmpeg's
+    struct renamed *pieces; // those that get their names once they are whole
+    int n_pieces;
 } writer_t;
+
+// Files that the muxer opens itself: pion_ffmpeg_pieces.h, at the end.
+static void watch_pieces(writer_t *w);
+static void pieces_forget(writer_t *w);
+static int or_lost(writer_t *w, int rc, int last);
 
 static void close_encoder(encoder_t *e) {
     if (e->ctx != NULL) {
@@ -4522,6 +4587,7 @@ static void writer_free(writer_t *w) {
         end_output(w);
         avformat_free_context(w->fmt);
     }
+    pieces_forget(w);
     av_free(w->data);
 #if !defined(__EMSCRIPTEN__)
     net_free(w->net);
@@ -4681,6 +4747,19 @@ static enum AVSampleFormat pick_sample_format(const AVCodecContext *ctx, const A
         }
     }
     return *list;
+}
+
+// The codec a container usually holds. `segment` has none of its own: it is that of its pieces.
+static enum AVCodecID usual_codec(const AVFormatContext *fmt, enum AVMediaType type) {
+    const AVOutputFormat *of = fmt->oformat;
+    if (av_match_name("segment", of->name) || av_match_name("stream_segment", of->name)) {
+        uint8_t *named = NULL;
+        const AVOutputFormat *piece = av_opt_get(fmt->priv_data, "segment_format", 0, &named) >= 0 && named != NULL
+                                          ? av_guess_format((const char *)named, NULL, NULL) : NULL;
+        av_free(named);
+        return av_guess_codec(piece != NULL ? piece : of, NULL, piece != NULL ? NULL : fmt->url, NULL, type);
+    }
+    return type == AVMEDIA_TYPE_VIDEO ? of->video_codec : of->audio_codec;
 }
 
 // Allocates the context of the named encoder, or of the container's own choice.
@@ -5018,7 +5097,7 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     if (variable && !keeps_times(w->fmt->oformat)) {
         return PION_FFMPEG_E_CONTAINER; // AVI, for one, would fill every tick with an empty picture
     }
-    int32_t st = new_encoder(w, e, AVMEDIA_TYPE_VIDEO, name, w->fmt->oformat->video_codec, &codec);
+    int32_t st = new_encoder(w, e, AVMEDIA_TYPE_VIDEO, name, usual_codec(w->fmt, AVMEDIA_TYPE_VIDEO), &codec);
     if (st != 0) {
         return st;
     }
@@ -5148,7 +5227,7 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
 static int32_t open_audio(writer_t *w, encoder_t *e, const int64_t *cfg, int threads, const char *name,
                           const char *options) {
     const AVCodec *codec = NULL;
-    int32_t st = new_encoder(w, e, AVMEDIA_TYPE_AUDIO, name, w->fmt->oformat->audio_codec, &codec);
+    int32_t st = new_encoder(w, e, AVMEDIA_TYPE_AUDIO, name, usual_codec(w->fmt, AVMEDIA_TYPE_AUDIO), &codec);
     if (st != 0) {
         return st;
     }
@@ -5662,7 +5741,7 @@ static int write_cues(writer_t *w, int64_t until_us) {
             pkt->pts = pkt->dts = av_rescale_q(pkt->pts, US, s->st->time_base);
             pkt->duration = FFMAX(end - pkt->pts, 1);
             pkt->stream_index = s->st->index;
-            rc = av_interleaved_write_frame(w->fmt, pkt);
+            rc = or_lost(w, av_interleaved_write_frame(w->fmt, pkt), 0);
         }
     }
     return rc;
@@ -5805,9 +5884,11 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
             return PION_FFMPEG_E_BAD_OPTION;
         }
 #endif
+    } else {
+        watch_pieces(w);
     }
     if (rc >= 0) {
-        rc = avformat_write_header(w->fmt, NULL);
+        rc = or_lost(w, avformat_write_header(w->fmt, NULL), 0);
         w->tee_open = rc >= 0 && strcmp(of->name, "tee") == 0;
     }
     if (rc >= 0 && w->cover != NULL) {
@@ -5956,7 +6037,7 @@ static int encode(writer_t *w, encoder_t *e, const AVFrame *frame) {
             break;
         }
         NET_WIND(w);
-        rc = av_interleaved_write_frame(w->fmt, w->pkt); // takes the packet, also when it fails
+        rc = or_lost(w, av_interleaved_write_frame(w->fmt, w->pkt), 0); // takes the packet, also when it fails
     }
     return rc;
 }
@@ -6219,7 +6300,7 @@ int32_t pion_ffmpeg_writer_finish(int64_t h) {
         } else if (rc >= 0) {
             NET_WIND(w);
             w->tee_open = 0;
-            rc = av_write_trailer(w->fmt);
+            rc = or_lost(w, av_write_trailer(w->fmt), 1);
         }
         int closed = end_output(w);
         rc = (int)NET_LEAVE(w, rc < 0 ? rc : closed);
@@ -8571,6 +8652,7 @@ typedef struct clip {
     char *url;     // NULL: `mem`
     uint8_t *mem;
     int64_t mem_len;
+    input_t *input;   // what the caller says of it, or NULL
     int64_t start_us; // rel, where it really starts
     int64_t end_us;   // rel, UNKNOWN = the input's end
     int64_t seek_us;  // rel, where reading starts
@@ -8615,6 +8697,7 @@ typedef struct remux {
     int header, over, complete;
     int own;         // the caller says what the file says of itself, not the inputs
     bsf_rules_t *bsf;
+    input_t *input;  // for the next one that is added
     AVPacket *cover; // the caller's, until it is written
     AVPacket *pkt;
 
@@ -8780,6 +8863,7 @@ static void remux_free(remux_t *m) {
     for (int i = 0; i < m->n_clips; i++) {
         av_free(m->clips[i].url);
         free(m->clips[i].mem);
+        input_drop(&m->clips[i].input);
     }
     for (int i = 0; i < m->n_tracks; i++) {
         track_free(&m->tracks[i]);
@@ -8788,6 +8872,7 @@ static void remux_free(remux_t *m) {
     free(m->lanes);
     free(m->clips);
     bsf_forget(&m->bsf);
+    input_drop(&m->input);
     av_free(m->path);
     av_free(m->temp);
     av_packet_free(&m->cover);
@@ -8797,8 +8882,8 @@ static void remux_free(remux_t *m) {
 
 static int is_far(int64_t v) { return v <= -FAR_US || v >= FAR_US; }
 
-// Opens an input that decodes nothing. `mem` stays the caller's.
-static int32_t open_source(const char *url, uint8_t *mem, int64_t mem_len, reader_t **out) {
+// Opens an input that decodes nothing. `mem` stays the caller's. `input`: what the caller says of it, or NULL.
+static int32_t open_source(const char *url, uint8_t *mem, int64_t mem_len, input_t *input, reader_t **out) {
     static const int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0, 0, 0, 0, 0, 0, 1};
     reader_t *r = calloc(1, sizeof(*r));
     if (r == NULL) {
@@ -8806,6 +8891,11 @@ static int32_t open_source(const char *url, uint8_t *mem, int64_t mem_len, reade
     }
     r->mem = mem;
     r->mem_len = mem_len;
+#if !defined(__EMSCRIPTEN__)
+    r->input = input_keep(input);
+#else
+    (void)input;
+#endif
     int32_t st = reader_start(r, url, cfg);
     if (st == 0 && (is_far(r->start_us) || (r->fmt->duration != AV_NOPTS_VALUE && is_far(r->fmt->duration)))) {
         st = AVERROR_INVALIDDATA;
@@ -8821,7 +8911,7 @@ static int32_t open_source(const char *url, uint8_t *mem, int64_t mem_len, reade
 
 // The demuxer reports a failed read as the end of the file.
 static int next_packet(reader_t *r, AVPacket *pkt) {
-    int rc = av_read_frame(r->fmt, pkt);
+    int rc = input_read(r, pkt);
     if (rc == AVERROR_EOF && r->fmt->pb != NULL && r->fmt->pb->error < 0 && r->fmt->pb->error != AVERROR_EOF) {
         rc = r->fmt->pb->error;
     }
@@ -9053,7 +9143,7 @@ int64_t pion_ffmpeg_keyframes(const char *path, int64_t path_len, const uint8_t 
     // The bytes are only read, and not after this call.
     st = pkt == NULL || (path != NULL && url == NULL)
                      ? PION_FFMPEG_E_NOMEM
-                     : open_source(url, (uint8_t *)(uintptr_t)data, data_len, &r);
+                     : open_source(url, (uint8_t *)(uintptr_t)data, data_len, NULL, &r);
     av_free(url);
     int stream = st == 0 ? av_find_best_stream(r->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0) : 0;
     if (st == 0 && (stream < 0 || is_cover(r->fmt->streams[stream]))) {
@@ -9243,7 +9333,7 @@ int64_t pion_ffmpeg_subtitles(const char *path, int64_t path_len, const uint8_t 
     // The bytes are only read, and not after this call.
     st = pkt == NULL || (path != NULL && url == NULL)
                      ? PION_FFMPEG_E_NOMEM
-                     : open_source(url, (uint8_t *)(uintptr_t)data, data_len, &r);
+                     : open_source(url, (uint8_t *)(uintptr_t)data, data_len, NULL, &r);
     av_free(url);
     st = st == 0 ? choose_cues(r->fmt, stream, &from, &c) : st;
     if (st == 0) {
@@ -9783,7 +9873,7 @@ static int32_t find_stop(remux_t *m, clip_t *c, int beside) {
     int found = 0;
     for (int whole = 0; whole < 2 && found == 0; whole++) {
         reader_t *r = NULL;
-        int32_t st = open_source(c->url, c->mem, c->mem_len, &r);
+        int32_t st = open_source(c->url, c->mem, c->mem_len, c->input, &r);
         st = st == 0 ? map_streams(m, r) : st;
         if (st != 0) {
             close_source(&r);
@@ -9807,7 +9897,7 @@ static int32_t find_stop(remux_t *m, clip_t *c, int beside) {
 
 static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
     reader_t *r = NULL;
-    int32_t st = open_source(c->url, c->mem, c->mem_len, &r);
+    int32_t st = open_source(c->url, c->mem, c->mem_len, c->input, &r);
     if (st != 0) {
         return st;
     }
@@ -9883,25 +9973,25 @@ static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
 
 int32_t pion_ffmpeg_remux_add(int64_t h, const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
                               int64_t start_us, int64_t end_us, int32_t flags, int64_t *actual_us) {
-    if (actual_us == NULL || (flags & ~PION_FFMPEG_CLIP_HIDE) != 0 || start_us > FAR_US / 2 ||
+    int bad = actual_us == NULL || (flags & ~PION_FFMPEG_CLIP_HIDE) != 0 || start_us > FAR_US / 2 ||
         (end_us != PION_FFMPEG_UNKNOWN && (end_us <= 0 || end_us <= start_us || end_us > FAR_US / 2)) ||
         (path == NULL ? data == NULL || data_len <= 0 || (uint64_t)data_len > SIZE_MAX
-                      : !is_text(path, path_len) || path_len == 0)) {
-        return PION_FFMPEG_E_BAD_ARG;
-    }
+                      : !is_text(path, path_len) || path_len == 0);
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_REMUX);
     if (s == NULL) {
-        return PION_FFMPEG_E_BAD_HANDLE;
+        return bad ? PION_FFMPEG_E_BAD_ARG : PION_FFMPEG_E_BAD_HANDLE;
     }
     remux_t *m = s->obj;
     m->slot = s;
-    int32_t st = m->over || m->header ? PION_FFMPEG_E_STATE : 0;
+    int32_t st = bad ? PION_FFMPEG_E_BAD_ARG : m->over || m->header ? PION_FFMPEG_E_STATE : 0;
     if (st == 0 && (flags & PION_FFMPEG_CLIP_HIDE) != 0) {
         st = m->n_clips > 0 ? PION_FFMPEG_E_HIDE_LATER : !is_mp4(m->fmt->oformat) ? PION_FFMPEG_E_MP4_ONLY : 0;
     }
     if (st == 0) {
         clip_t c = {0};
         c.end_us = end_us;
+        c.input = m->input; // its own from here on
+        m->input = NULL;
         c.hide = (flags & PION_FFMPEG_CLIP_HIDE) != 0;
         clip_t *more = realloc(m->clips, ((size_t)m->n_clips + 1u) * sizeof(*more));
         if (more != NULL) {
@@ -9924,8 +10014,10 @@ int32_t pion_ffmpeg_remux_add(int64_t h, const char *path, int64_t path_len, con
             m->over = 1; // half an input may be in the output's description
             av_free(c.url);
             free(c.mem);
+            input_drop(&c.input);
         }
     }
+    input_drop(&m->input); // what was said of this one is not true of the next
     release(s);
     return st;
 }
@@ -9935,7 +10027,7 @@ static int32_t track_open(remux_t *m, track_t *t, const char *url, int64_t mem_l
     if (t->pkt == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
-    int32_t st = open_source(url, t->mem, mem_len, &t->in);
+    int32_t st = open_source(url, t->mem, mem_len, m->input, &t->in);
     if (st != 0) {
         return st;
     }
@@ -9983,20 +10075,17 @@ int32_t pion_ffmpeg_remux_track(int64_t h, const char *path, int64_t path_len, c
                                 int32_t stream, int64_t offset_us, const char *tags, int64_t tags_len, int64_t n_tags) {
     const about_t about = {tags, tags_len, (int64_t[PION_FFMPEG_MCFG_CELLS]){n_tags}, NULL, 0};
     int32_t st = check_about(&about);
-    if (st != 0) {
-        return st;
-    }
-    if (stream < -1 || offset_us > FAR_US / 2 || offset_us < -FAR_US / 2 ||
-        (path == NULL ? data == NULL || data_len <= 0 || (uint64_t)data_len > SIZE_MAX
-                      : !is_text(path, path_len) || path_len == 0)) {
-        return PION_FFMPEG_E_BAD_ARG;
+    if (st == 0 && (stream < -1 || offset_us > FAR_US / 2 || offset_us < -FAR_US / 2 ||
+                    (path == NULL ? data == NULL || data_len <= 0 || (uint64_t)data_len > SIZE_MAX
+                                  : !is_text(path, path_len) || path_len == 0))) {
+        st = PION_FFMPEG_E_BAD_ARG;
     }
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_REMUX);
     if (s == NULL) {
-        return PION_FFMPEG_E_BAD_HANDLE;
+        return st != 0 ? st : PION_FFMPEG_E_BAD_HANDLE;
     }
     remux_t *m = s->obj;
-    st = m->over || m->header || m->n_clips == 0 ? PION_FFMPEG_E_STATE : 0;
+    st = st != 0 ? st : m->over || m->header || m->n_clips == 0 ? PION_FFMPEG_E_STATE : 0;
     track_t *more = st == 0 ? realloc(m->tracks, ((size_t)m->n_tracks + 1u) * sizeof(*more)) : NULL;
     if (st == 0 && more == NULL) {
         st = PION_FFMPEG_E_NOMEM;
@@ -10020,6 +10109,7 @@ int32_t pion_ffmpeg_remux_track(int64_t h, const char *path, int64_t path_len, c
         }
         m->over = st != 0; // half of it may be in the output's description
     }
+    input_drop(&m->input);
     release(s);
     return st;
 }
@@ -10138,7 +10228,7 @@ int32_t pion_ffmpeg_remux_start(int64_t h) {
 // Opens the next clip's input before its first packet. The file may have changed since it was added.
 static int32_t begin_clip(remux_t *m) {
     clip_t *c = &m->clips[m->clip];
-    int32_t st = open_source(c->url, c->mem, c->mem_len, &m->in);
+    int32_t st = open_source(c->url, c->mem, c->mem_len, c->input, &m->in);
     if (st == 0) {
         st = map_streams(m, m->in);
     }
@@ -10724,3 +10814,7 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 }
 
 #include "pion_ffmpeg_bsf.h"
+#include "pion_ffmpeg_pieces.h"
+#if !defined(__EMSCRIPTEN__)
+#include "pion_ffmpeg_input.h"
+#endif

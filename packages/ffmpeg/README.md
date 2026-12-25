@@ -36,6 +36,8 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 | Play HLS and DASH (films cut into small pieces, to be played over the network) | [`ffmpeg_stream`](../ffmpeg_stream) |
 | Write HLS or DASH into a local folder | `Writer::open` with the `format` `hls` or `dash` (encodes; `remux` cannot) |
 | Change the title, tags, chapters and cover | `metadata` of `remux`, `WriterConfig.metadata` for a new file |
+| Read pictures or samples without a header (YUV, PCM), or wrap them in a container as they are | [`raw_video`, `raw_audio`](#saying-what-an-input-is-input-raw_video-raw_audio) as `input` of `ReadOptions`, or of a `Clip` or `Track` |
+| Make a film of numbered pictures | `Reader` with `input("image2", ..)`, then `Writer` |
 | Correct what a stream says of its colours, pixel shape and so on, without encoding | [`bsf` of `remux`](#changing-packets-while-copying-bsf) |
 | Read from memory, write into memory | `Reader::open_bytes`; `Writer::open_memory` |
 | Read a network camera or a live stream, send a live broadcast | `Reader::open_url`, `Writer::open_url` |
@@ -48,7 +50,6 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 - Playing: sound on a loudspeaker, pictures on a screen (in work)
 - Subtitles that are pictures (PGS of Blu-ray, DVD, DVB) drawn into the picture, and closed captions, which lie within the data of the pictures (in work); the first can be copied as they are
 - Information on each packet and each frame (in work)
-- Raw data without a header, such as YUV and PCM (in work)
 - Data handed to the program while it is encoded, to go straight to a web page, for one (in work)
 - Pictures that stay in the graphics card's memory from decoding through scaling to encoding
 
@@ -464,7 +465,7 @@ for m in burnt.missing_text()? {
   - What the linked FFmpeg speaks depends on its build: `has_protocol("srt")`. The builds of `bundled/` have none of it: `NET_NO_PROTOCOL` names what is missing.
   - Not in the browser. `Remuxer` takes files only.
 - **Feed**: here FFmpeg connects to nobody, so whom to ask stays the program's own decision. A playlist in a feed is refused as it is from memory: [`ffmpeg_stream`](../ffmpeg_stream) plays HLS and DASH in the same way. The size has to be known. `Reader::open_feed`, `read_frame` and `seek` wait for the serving thread: never call them on that thread, nor on one that must not wait. When the thread is gone or stuck, they fail with `FEED_TIMEOUT` once nothing they asked for came for `timeout_ms` (30 s unless given; any wanted byte starts that time again); after `Feed::fail` at once with `FEED_FAILED`. What fails so is never taken for the end of the film, and the reader stays failed. Not in the browser.
-- **Parts**: for an input that comes from the first byte to the last and whose size nobody knows, as the segments of a stream one behind the other: `Parts::give` takes the pieces, `Reader::open_parts` reads them (MPEG-TS, fragmented MP4, ADTS, MP3). It never waits, so look at `Parts::waiting` to keep the memory within bounds; the `Bell` rings when a piece is used up. `seek` only goes forward there, and `info` knows no duration. `ffmpeg_stream` is made of these.
+- **Parts**: for an input that comes from the first byte to the last and whose size nobody knows, as the segments of a stream one behind the other: `Parts::give` takes the pieces, `Reader::open_parts` reads them (MPEG-TS, fragmented MP4, ADTS, MP3, and with `input` data without a header). It never waits, so look at `Parts::waiting` to keep the memory within bounds; the `Bell` rings when a piece is used up. `seek` only goes forward there, and `info` knows no duration. `ffmpeg_stream` is made of these.
 - **Not there**: subtitles that are pictures (PGS, DVD, DVB) as text (they can be copied).
 
 ### Copying without encoding (`Remuxer`, `remux`)
@@ -527,6 +528,65 @@ Compared with the `ffmpeg` command (7.1.6, both with the same libraries): 31 com
 
 MPEG-TS packs sound another way than the command does by default, with or without filters: one packet of sound in each PES packet, as with its `-muxdelay 0`. The sound is the same.
 
+### Saying what an input is (`input`, `raw_video`, `raw_audio`)
+
+What the `ffmpeg` command takes before `-i`: the format of data that does not say itself what it is, and options of FFmpeg's demuxers by FFmpeg's names. It goes into `ReadOptions`, `Clip` and `Track` as `input`.
+
+```pion
+// Pictures and samples without any header
+let yuv = ffmpeg::raw_video("yuv420p", 1920, 1080, 30000, fps_den=1001)
+let film = ffmpeg::Reader::open("camera.yuv", ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), input: Some(yuv) })?
+let pcm = ffmpeg::raw_audio("s16le", 48000, 2) // more than two channels: layout="5.1"
+
+// Both into one file, as they are
+ffmpeg::remux("both.mkv", [ffmpeg::Clip::{ ..ffmpeg::clip("camera.yuv"), input: Some(yuv) }], tracks=[ffmpeg::Track::{ ..ffmpeg::track("mic.pcm"), input: Some(pcm) }])?
+
+// Options of a format, whose name may be left out where the file says it
+let deaf = ffmpeg::input("", [("ignore_editlist", "1"), ("probesize", "10000000")])
+
+// Numbered pictures: shot0001.png, shot0002.png, ...
+let shots = ffmpeg::input("image2", [("framerate", "25"), ("start_number", "1")])
+let row = ffmpeg::Reader::open("shot%04d.png", ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), input: Some(shots) })?
+```
+
+- **Without a header** (`rawvideo` and the bare PCM formats) size, pixel format and frame rate, or sample rate and channels, have to be given: FFmpeg would take 25 pictures a second or 44,100 Hz without a word, here it is `INPUT_OPTION`. Rows are read without a gap between them. What is wrong but fits the length cannot be found: such data has nothing to compare it with.
+- **Data that is not whole** is an error, `INPUT_CUT`, where FFmpeg makes a short packet of the rest: of a file, bytes or a `Feed`, whose length is known, when it is opened; of `Parts` or a pipe only at the end, behind all pictures and samples that are whole.
+- **Every option is checked before anything is opened**: one that no format has, that this format does not have, that is there twice or cannot have that value is `INPUT_OPTION`; a format this FFmpeg does not have, or that cannot read from this source, `INPUT_FORMAT`. All are `Other`, and `message()` names the option.
+- **Numbered pictures** go from the first number, which has to be within `start_number` and the four behind it (`start_number_range`), up to the next one that is missing: a gap in the row is its end. A picture that is there when the row is counted and gone when its turn comes is an error. No `glob`, and no times by the date of the files (`ts_from_file`).
+- **With `Reader::open_url`** each option has one place: what is about the data goes into `input`, what is about the connection into `network(options=..)`, which are the options of the protocol, those of RTSP, and how a playlist is fetched (`http_persistent`, `allowed_extensions`). In the wrong place it is an error that names the right one, and what is refused below is refused there too. The formats `rtsp`, `rtp` and `sdp` come from the address, never from `input`.
+- `keyframes`, `keyframe_before` and `read_subtitles` take no `input`.
+
+What is refused (`INPUT_REFUSED`; `message()` says why and what to do instead). The options of every demuxer in FFmpeg 5.1 to 9.1 were read in its source; one that is new, or that a build added, is refused until somebody has looked at it.
+
+| | |
+| --- | --- |
+| Open other files, or say which may be opened: `enable_drefs`, `use_absolute_path`, `safe`, `sub_name`, `assetmaps`, `seg_format_options`, `allowed_extensions`, `extension_picky`, ... | Put the files where the format looks for them |
+| Connect, or say how: `rtsp_transport`, `rtsp_flags`, `http_persistent`, `user_agent`, `timeout`, `listen_timeout`, `cert_file`, ... and the formats `rtsp`, `rtp`, `sdp` | `Reader::open_url` |
+| What the package decides: `protocol_whitelist`, `format_whitelist`, `codec_whitelist`, `avioflags`, `seek2any` | |
+| Devices, `lavfi`, `dvdvideo`, `vapoursynth` and others that open their input themselves | |
+
+Compared with the `ffmpeg` command (7.1.6, both with the same libraries): 45 commands with `-c copy`, with eight pixel formats, ten of PCM, 5.1, numbered PNG and JPEG, and options of MP4, Matroska, MPEG-TS, HLS and concat lists. In 42 the packets and their times are the same byte for byte. In the other three they differ by the rules of `remux`, not by the input: two begin with pictures shown before the first keyframe, which are left out here, and in one the first packet of AAC says that it is shorter. Two kinds are refused here that the command writes: `mulaw` and `alaw`, and PNG, in Matroska (`COPY_CONTAINER`).
+
+### Files in pieces (HLS, DASH, `segment`, `image2`)
+
+`Writer::open` writes them with the options that FFmpeg's muxers have. [`examples/pieces`](examples/pieces) does each of these, and makes a film of numbered pictures:
+
+```pion
+let hls = ffmpeg::WriterConfig::{
+  ..ffmpeg::writer_config(),
+  format: "hls",
+  options: [("hls_time", "6"), ("hls_playlist_type", "vod"), ("hls_segment_filename", "out/film%03d.ts")],
+  video: Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(1920, 1080, 25), options: [("g", "150")] }), // a keyframe for each piece
+  audio: [ffmpeg::audio_config(48000, 2)],
+}
+let w = ffmpeg::Writer::open("out/film.m3u8", hls)?
+```
+
+- The folder has to be there. A piece can only begin with a keyframe, so give the encoder their distance.
+- **Every piece counts**: one that could not be opened, written or closed (a full disk, say) is an error of the next `write_*` or of `finish`. So is one that is whole but could not be renamed (`hls_flags=temp_file` and others write `<name>.tmp` first), at the latest in `finish`: a playlist gets another chance with each piece. FFmpeg's `hls` and `dash` themselves go on without a word; with their option `ignore_io_errors` that is so here too. Pieces that are there already stay.
+- In pieces of MPEG-TS, use H.264, HEVC or MPEG-2. `mpeg4` needs `hls_segment_type=fmp4`: FFmpeg leaves its headers out of the `.ts` files, and nothing plays them.
+- Reading a playlist, FFmpeg goes on behind a piece that is missing, with a line in its log; only when none can be opened is it an error. And its `dash` reader finds the pieces of a relative path only when that has no folder in it: give the whole path.
+
 ## Safety
 
 - Handles are private, checked by generation and closed by draining: a call after `close`, on any thread, is `BadHandle`. Calls on one handle run one at a time; different handles run in parallel.
@@ -557,6 +617,7 @@ MPEG-TS packs sound another way than the command does by default, with or withou
 - A graph must not have a loop, where something comes back to a filter it went through (`BadGraph`): with `amix` and `acrossfade`, for two, FFmpeg would hang or take all memory. That leaves out `feedback`, which needs one. At most 1024 filters (`Limit`).
 - A graph may still take any time and memory it likes. Put numbers of strangers into one, never their text.
 - Pictures above 2^28 pixels or 65,535 on a side are refused (`Limit`).
+- Options of an input (`input`) stay with the data given: what opens other files, connects or takes one of these checks away is refused. They can still take time and memory (`probesize`, `loop`), so put numbers of strangers into them, never their text.
 - `WriterConfig.options`, `format` and the options of encoders are the program's own: never put what strangers write there. Some name more files to write (`hls`, `segment`, `tee`).
 - FFmpeg decodes untrusted input in this process. Keep the copy you link up to date.
 
@@ -566,6 +627,9 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.15.0 | A `Writer` of `hls`, `dash`, `segment` or `image2` that could not write one of its pieces, on a full disk for one, often said nothing: `finish` succeeded and the piece was missing or cut | That error comes from the next `write_*` or from `finish` | Nothing, or the option `ignore_io_errors=1` of `hls` and `dash` to go on without the piece |
+| 0.15.0 | `network(options=..)` of `Reader::open_url` took options of the demuxer too (`probesize`, `analyzeduration`, `fflags`, `max_delay`), `enable_drefs`, `safe` and the like among them | `Other(INPUT_OPTION)`, or `Other(INPUT_REFUSED)` for those that no input may have, before anything is asked | Give the first to `ReadOptions.input`: `ffmpeg::input("", [("probesize", "100000")])` |
+| 0.15.0 | `segment` had no usual encoder: `NoCodec` without a name | The usual ones of the pieces' own format | Nothing |
 | 0.14.0 | A writer to a local file could reach the network through its format: `tee` with an address among its outputs, `hls_segment_filename` | `Other(NET_NOT_ALLOWED)` | `Writer::open_url` with `network(protocols=["file", ..])` |
 | 0.14.0 | The formats `fifo`, `rtsp` and `sap` of a writer to a local file, and `use_fifo` or `fifo_options` of `tee`: FFmpeg opens their outputs in a way that nobody can check | `BadArg` | `Writer::open_url` for RTSP. An output of `tee` that is slow holds the others up; give it a writer of its own on another thread |
 | 0.14.0 | `tee` with FFmpeg before 8.1 went on without an output that failed, and nobody was told (7.1.6 is repaired) | The writer fails with `Other(OUTPUT_FAILED)`, with every FFmpeg | Write `onfail=ignore` among the options of an output that may fail |

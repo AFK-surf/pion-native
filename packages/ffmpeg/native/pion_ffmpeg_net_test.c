@@ -86,10 +86,23 @@ static pair_t pair(const char *a, const char *b) {
     return p;
 }
 
-static int64_t open_url(const char *url, const char *protocols, const char *options, int timeout_ms, int64_t cancel) {
-    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
+// `input`: its format, then names and values of options, with a `|` between any two.
+static int64_t open_as(const char *input, const char *url, const char *protocols, const char *options, int timeout_ms, int64_t cancel) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS + 32] = {1, 1, 0, 0, 0, 0, 1};
+    if (input != NULL) {
+        char *text = (char *)(cfg + PION_FFMPEG_RCFG_CELLS);
+        snprintf(text, 32 * sizeof(*cfg), "%s", input);
+        cfg[PION_FFMPEG_RCFG_INPUT] = (int64_t)strlen(text) + 1;
+        for (char *p = text; (p = strchr(p, '|')) != NULL; p++) {
+            *p = 0;
+        }
+    }
     pair_t p = pair(protocols, options);
     return pion_ffmpeg_reader_open_url(url, (int64_t)strlen(url), p.text, p.len, timeout_ms, cancel, cfg);
+}
+
+static int64_t open_url(const char *url, const char *protocols, const char *options, int timeout_ms, int64_t cancel) {
+    return open_as(NULL, url, protocols, options, timeout_ms, cancel);
 }
 
 static const int64_t WCFG[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 200000, 1, 0, 0, 1, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0};
@@ -436,6 +449,33 @@ static void test_refused(void) {
     refuse(open_url("file:/etc/passwd", "http,tcp", "", 10000, 0), PION_FFMPEG_E_NET_NOT_ALLOWED, "\"file\"");
     EQ(atomic_load(&g_came), before);
     EQ(open_url(film, "", "no_such=1\n", 10000, 0), PION_FFMPEG_E_BAD_OPTION);
+    // Each option has one place, and is told which.
+    before = atomic_load(&g_came);
+    refuse(open_url(film, "", "probesize=40000\n", 10000, 0), PION_FFMPEG_E_INPUT_OPTION, "probesize is not one of the network");
+    static const char *const refused[][2] = {
+        {"enable_drefs=1\nuse_absolute_path=1\n", "opens files"}, {"safe=0\n", "below the folder"}, {"seek2any=1\n", "keyframe"},
+        {"seg_format_options=safe=0\n", "nobody checks"}, {"recursion_limit=9\n", "sets it itself"}, {"sub_name=x\n", "another file"},
+        {"avioflags=direct\n", "reads the input itself"}, {"export_path_metadata=1\n", "writes the path"}, {"fdebug=ts\n", "log"},
+        {"rtbufsize=100000\n", "capture"}, {"stride=9\n", "gap"}, {"ts_from_file=1\n", "framerate"},
+    };
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(refused); i++) {
+        refuse(open_url(film, "", refused[i][0], 10000, 0), PION_FFMPEG_E_INPUT_REFUSED, refused[i][1]);
+    }
+    refuse(open_as("|user_agent|x", film, "", "", 10000, 0), PION_FFMPEG_E_INPUT_REFUSED, "to the network of open_url");
+    refuse(open_as("rtsp", film, "", "", 10000, 0), PION_FFMPEG_E_INPUT_REFUSED, "from the address");
+    refuse(open_as("rawvideo", film, "", "", 10000, 0), PION_FFMPEG_E_INPUT_OPTION, "video_size");
+    EQ(atomic_load(&g_came), before);
+    refuse(open_as("|ignore_editlist|1", film, "", "", 10000, 0), PION_FFMPEG_E_INPUT_OPTION, "mpegts has no option");
+    int whole = 0;
+    int64_t end = 0, r = open_as("mpegts|scan_all_pmts|1", film, "", "user_agent=test\n", 10000, 0);
+    OPEN(r);
+    whole = read_all(r, &end);
+    EQ(whole, FRAMES);
+    EQ(end, 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    // Data without a header, whose length the server says: not whole, and whole.
+    refuse(open_as("s16le|sample_rate|48000|channels|7", film, "", "", 10000, 0),
+           g_film_len % 14 != 0 ? PION_FFMPEG_E_INPUT_CUT : 0, "bytes are left");
 
     // Where the server leads to is held to the same list.
     if (avformat_version() < AV_VERSION_INT(60, 0, 100)) { // these ask for HTTP by themselves, and do not say what it was
@@ -577,7 +617,7 @@ static void test_ends_waiting(void) {
     snprintf(u, sizeof(u), "rtsp://127.0.0.1:%d/x", free_port());
     refuse(open_url(u, "", "rtsp_transport=tcp\nrtsp_flags=listen\n", 300, 0), PION_FFMPEG_E_NET_TIMEOUT, "in time");
     CHECK(now_ms() - since >= 600 && now_ms() - since < 10000);
-    int64_t r = open_url(url("http", "stall"), "", "analyzeduration=100000\nprobesize=40000\nseekable=0\n", 1500, 0);
+    int64_t r = open_as("|analyzeduration|100000|probesize|40000", url("http", "stall"), "", "seekable=0\n", 1500, 0);
     OPEN(r);
     since = now_ms();
     CHECK(read_all(r, &end) > 0);
@@ -618,7 +658,7 @@ static void test_ends_waiting(void) {
     EQ(pion_ffmpeg_reader_close(r), 0);
 
     // `close` on another thread ends a read, and a write, that would wait for ever.
-    r = open_url(url("http", "stall"), "", "analyzeduration=100000\nprobesize=40000\nseekable=0\n", 0, 0);
+    r = open_as("|analyzeduration|100000|probesize|40000", url("http", "stall"), "", "seekable=0\n", 0, 0);
     OPEN(r);
     l = (later_t){r, 1};
     CHECK(pthread_create(&t, NULL, later, &l) == 0);

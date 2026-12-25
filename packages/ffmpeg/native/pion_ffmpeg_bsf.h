@@ -41,7 +41,7 @@ static const char *const BSFS[] = {
     "dv_error_marker", "noise", "null", "showinfo", "trace_headers",
 };
 
-// What went wrong last on this thread, for `strerror` to name the filter.
+// What went wrong last on this thread, for `strerror` to name the filter, or the input option (`pion_ffmpeg_input.h`).
 static _Thread_local struct {
     int32_t code;
     char text[240];

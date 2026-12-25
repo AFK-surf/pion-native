@@ -36,6 +36,8 @@
 | 播放 HLS 和 DASH（把视频切成小段、通过网络播放的两种格式） | [`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) |
 | 把 HLS 或 DASH 写到本地文件夹 | `Writer::open`，`format` 填 `hls` 或 `dash`（会重新编码；`remux` 写不了） |
 | 改标题、标签、章节和封面 | `remux` 的 `metadata`；新写文件用 `WriterConfig.metadata` |
+| 读没有文件头的裸数据（YUV、PCM），或者把它原样装进封装格式 | [`raw_video`、`raw_audio`](#说明输入是什么inputraw_videoraw_audio)，填进 `ReadOptions`、`Clip` 或 `Track` 的 `input` |
+| 把一串编了号的图片做成视频 | `Reader`，配 `input("image2", ..)`，再用 `Writer` |
 | 改正视频里写错的颜色、像素形状等标记，不重新编码 | [`remux` 的 `bsf`](#复制时改数据包bsf) |
 | 从内存读，写进内存 | `Reader::open_bytes`；`Writer::open_memory` |
 | 读网络摄像头或直播流，把直播推出去 | `Reader::open_url`、`Writer::open_url` |
@@ -48,7 +50,6 @@
 - 播放：用扬声器放出声音，在屏幕上显示画面（在做）
 - 图片形式的字幕（蓝光 PGS、DVD、DVB）画到画面上，读出藏在画面数据里的隐藏字幕（在做）；图片字幕现在能原样复制
 - 逐个数据包、逐帧的信息（在做）
-- 没有文件头的裸数据，例如 YUV、PCM（在做）
 - 一边编码一边把数据交给程序，例如直接送给网页（在做）
 - 画面全程留在显卡上：解码、缩放、编码之间不拷回内存
 
@@ -491,7 +492,7 @@ for m in burnt.missing_text()? {
   - 能用哪些协议，取决于你链接的那份 FFmpeg 是怎么构建的：用 `has_protocol("srt")` 查。`bundled/` 的版本一种网络协议都没有；缺哪一种，`NET_NO_PROTOCOL` 的错误信息会说明。
   - 浏览器里没有这个功能。`Remuxer` 只接受文件。
 - **按需取数据（`Feed`）**：这时 FFmpeg 不连接任何人，所以向谁要数据只由你的程序决定。放在 `Feed` 里的播放列表会被拒绝，和从内存打开时一样：[`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) 用同样的方式播放 HLS 和 DASH。总大小必须事先知道。`Reader::open_feed`、`read_frame` 和 `seek` 会等取数据的线程：绝不要在那个线程上调用它们，也不要在不能等待的线程上调用。如果那个线程没了或卡住了，等到 `timeout_ms`（默认 30 秒）内没有来任何需要的数据，它们就返回 `FEED_TIMEOUT`；只要来了一个需要的字节，就重新计时。调用 `Feed::fail` 之后，会立即返回 `FEED_FAILED`。这类失败绝不会被当成影片结束，而且这个 `Reader` 从此一直是失败状态。浏览器里没有这个功能。
-- **按顺序送数据（`Parts`）**：用于从第一个字节到最后一个字节依次到来、谁也不知道总大小的输入，例如网络流里一段接一段的分片：用 `Parts::give` 送进去，用 `Reader::open_parts` 读（支持 MPEG-TS、分段 MP4、ADTS、MP3）。`give` 从不等待，所以要看着 `Parts::waiting`，别让内存无限增长；每用完一段，`Bell`（用来叫醒等待线程的铃）会响一次。在这种输入上，`seek` 只能往后跳，`info` 也不知道总时长。`ffmpeg_stream` 就是用它做的。
+- **按顺序送数据（`Parts`）**：用于从第一个字节到最后一个字节依次到来、谁也不知道总大小的输入，例如网络流里一段接一段的分片：用 `Parts::give` 送进去，用 `Reader::open_parts` 读（支持 MPEG-TS、分段 MP4、ADTS、MP3，写了 `input` 时还有没有文件头的裸数据）。`give` 从不等待，所以要看着 `Parts::waiting`，别让内存无限增长；每用完一段，`Bell`（用来叫醒等待线程的铃）会响一次。在这种输入上，`seek` 只能往后跳，`info` 也不知道总时长。`ffmpeg_stream` 就是用它做的。
 - **没有的**：把图片形式的字幕（PGS、DVD、DVB）读成文字。它们可以原样复制。
 
 ### 不重新编码的复制（`Remuxer`、`remux`）
@@ -560,6 +561,67 @@ ffmpeg::remux("out.ts", [ffmpeg::clip("in.mp4")])? // what a container needs hap
 
 MPEG-TS 装声音的方式和命令行的默认方式不同，用不用滤镜都一样：每个 PES 包（MPEG-TS 里的一层包装）只放一个声音数据包，相当于命令行加 `-muxdelay 0`。声音本身相同。
 
+### 说明输入是什么（`input`、`raw_video`、`raw_audio`）
+
+对应 `ffmpeg` 命令写在 `-i` 前面的内容：数据自己说不清是什么格式时，由你来说明；还可以按 FFmpeg 的名字给解封装器（负责拆开封装格式的部分）写选项。它填在 `ReadOptions`、`Clip` 和 `Track` 的 `input` 里。
+
+下面依次是：读没有文件头的画面和声音；把两者原样装进一个文件；给某种封装格式写选项（文件自己能说明格式时，名字可以留空）；读编了号的图片 shot0001.png、shot0002.png……
+
+```pion
+// Pictures and samples without any header
+let yuv = ffmpeg::raw_video("yuv420p", 1920, 1080, 30000, fps_den=1001)
+let film = ffmpeg::Reader::open("camera.yuv", ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), input: Some(yuv) })?
+let pcm = ffmpeg::raw_audio("s16le", 48000, 2) // more than two channels: layout="5.1"
+
+// Both into one file, as they are
+ffmpeg::remux("both.mkv", [ffmpeg::Clip::{ ..ffmpeg::clip("camera.yuv"), input: Some(yuv) }], tracks=[ffmpeg::Track::{ ..ffmpeg::track("mic.pcm"), input: Some(pcm) }])?
+
+// Options of a format, whose name may be left out where the file says it
+let deaf = ffmpeg::input("", [("ignore_editlist", "1"), ("probesize", "10000000")])
+
+// Numbered pictures: shot0001.png, shot0002.png, ...
+let shots = ffmpeg::input("image2", [("framerate", "25"), ("start_number", "1")])
+let row = ffmpeg::Reader::open("shot%04d.png", ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), input: Some(shots) })?
+```
+
+- **没有文件头的数据**（`rawvideo` 和各种裸 PCM 格式）：必须写明尺寸、像素格式和帧率，或者采样率和声道数。不写的话，FFmpeg 会不作声地按每秒 25 帧或 44,100 Hz 处理，这里则是 `INPUT_OPTION`。读的时候，行与行之间没有空隙。写错了但长度刚好对得上，就查不出来：这种数据里没有东西可以核对。
+- **数据不完整**是错误（`INPUT_CUT`），FFmpeg 则会把剩下的一截做成一个短的数据包。文件、字节和 `Feed` 知道总长度，打开时就会报告；`Parts` 和管道要到最后才知道，会先给出所有完整的画面和声音，再报告。
+- **选项都在打开之前检查**：哪种格式都没有的、这种格式没有的、写了两遍的、不能取这个值的，都是 `INPUT_OPTION`；当前这份 FFmpeg 没有的格式，或者不能从这种来源读的格式，是 `INPUT_FORMAT`。它们都是 `Other`，`message()` 会说出是哪个选项。
+- **编了号的图片**从第一个号码读起，这个号码要在 `start_number` 和它后面的四个之内（范围由 `start_number_range` 定），一直读到缺了的那个号码为止：中间断了，就到此结束。清点时还在、轮到它时却没了的图片是错误。不支持 `glob`，也不能用文件日期当时间（`ts_from_file`）。
+- **用 `Reader::open_url` 时**，每个选项只有一个位置：和数据有关的写进 `input`；和连接有关的写进 `network(options=..)`，也就是协议的选项、RTSP 的选项，以及怎么取播放列表（`http_persistent`、`allowed_extensions`）。写错了位置就是错误，会说出该写在哪里；下面列出的不允许的选项，写在那里同样不允许。`rtsp`、`rtp` 和 `sdp` 这几种格式由地址决定，不能写在 `input` 里。
+- `keyframes`、`keyframe_before` 和 `read_subtitles` 不接受 `input`。
+
+下面这些会被拒绝（`INPUT_REFUSED`，`message()` 会说明原因和该怎么做）。FFmpeg 5.1 到 9.1 里每一个解封装器的选项都在源码里读过；新出现的，或者某个构建自己加的，在有人看过之前一律拒绝。
+
+| | |
+| --- | --- |
+| 会打开别的文件，或者规定哪些可以打开：`enable_drefs`、`use_absolute_path`、`safe`、`sub_name`、`assetmaps`、`seg_format_options`、`allowed_extensions`、`extension_picky` 等 | 把文件放到这种格式会去找的地方 |
+| 会连接网络，或者规定怎么连接：`rtsp_transport`、`rtsp_flags`、`http_persistent`、`user_agent`、`timeout`、`listen_timeout`、`cert_file` 等，以及 `rtsp`、`rtp`、`sdp` 格式 | `Reader::open_url` |
+| 由这个包决定的：`protocol_whitelist`、`format_whitelist`、`codec_whitelist`、`avioflags`、`seek2any` | |
+| 设备、`lavfi`、`dvdvideo`、`vapoursynth`，以及其他自己打开输入的格式 | |
+
+和 `ffmpeg` 命令比较过（7.1.6，两边用同样的库）：45 条带 `-c copy` 的命令，涉及八种像素格式、十种 PCM、5.1 声道、编了号的 PNG 和 JPEG，以及 MP4、Matroska、MPEG-TS、HLS 和拼接列表的选项。其中 42 条的数据包和时间逐字节相同。另外三条的差别来自 `remux` 的规则，和输入无关：两条的开头有显示在第一个关键帧之前的画面，这里不要它们；一条的第一个 AAC 数据包写明自己短一些。有两种命令能写，这里会拒绝：把 `mulaw`、`alaw` 或者 PNG 放进 Matroska（`COPY_CONTAINER`）。
+
+### 切成小段的文件（HLS、DASH、`segment`、`image2`）
+
+用 `Writer::open` 写，选项就是 FFmpeg 封装器的选项。[`examples/pieces`](examples/pieces) 里每一种都有，还能把编了号的图片做成视频：
+
+```pion
+let hls = ffmpeg::WriterConfig::{
+  ..ffmpeg::writer_config(),
+  format: "hls",
+  options: [("hls_time", "6"), ("hls_playlist_type", "vod"), ("hls_segment_filename", "out/film%03d.ts")],
+  video: Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(1920, 1080, 25), options: [("g", "150")] }), // a keyframe for each piece
+  audio: [ffmpeg::audio_config(48000, 2)],
+}
+let w = ffmpeg::Writer::open("out/film.m3u8", hls)?
+```
+
+- 文件夹要事先建好。每一段只能从关键帧开始，所以要给编码器写明关键帧的间隔。
+- **每一段都算数**：有一段打不开、写不进去或者关不上（例如磁盘满了），下一次 `write_*` 或者 `finish` 就会报错。写完了却改不成正式名字的（`hls_flags=temp_file` 等会先写 `<名字>.tmp`）也一样，最迟由 `finish` 报告；播放列表每写一段都会再试一次。FFmpeg 自己的 `hls` 和 `dash` 会不作声地继续；写了它们的选项 `ignore_io_errors`，这里也一样。已经写好的段会留下。
+- 用 MPEG-TS 分段时，请用 H.264、HEVC 或 MPEG-2。`mpeg4` 要加 `hls_segment_type=fmp4`：FFmpeg 不会把它的头信息写进 `.ts` 文件，什么播放器都放不了。
+- 读播放列表时，如果缺了一段，FFmpeg 会跳过它继续，只在日志里写一行；一段都打不开才是错误。另外，它的 `dash` 读取器遇到带文件夹的相对路径时，找不到各段：请写完整路径。
+
 ## 安全
 
 - 句柄（指向底层对象的编号）是私有的，每个只用一次：关掉之后，旧的不会碰巧指到后来的新对象。关闭时会先等进行中的调用结束；`close` 之后，任何线程上的调用都返回 `BadHandle`。同一个句柄上的调用一个接一个执行，不同句柄可以同时运行。
@@ -590,6 +652,7 @@ MPEG-TS 装声音的方式和命令行的默认方式不同，用不用滤镜都
 - 滤镜图不能有环，也就是数据又回到它经过的滤镜（`BadGraph`）：比如遇到 `amix` 和 `acrossfade`，FFmpeg 会卡死或耗尽内存。所以必须有环才能用的 `feedback` 不能用。最多 1024 个滤镜（`Limit`）。
 - 滤镜图仍然可以占用任意多的时间和内存。可以把陌生人给的数字放进去，绝不要把他们给的文字放进去。
 - 超过 2^28 个像素，或者单边超过 65,535 的画面会被拒绝（`Limit`）。
+- 输入的选项（`input`）离不开给出的那份数据：会打开别的文件、连接网络或者去掉这里某项检查的，都会被拒绝。不过它们仍然可以占用时间和内存（`probesize`、`loop`），所以可以把陌生人给的数字放进去，绝不要把他们给的文字放进去。
 - `WriterConfig.options`、`format` 和编码器的选项只能由程序自己写：绝不要把陌生人写的内容放进去。其中有些会让它再写出其他文件（`hls`、`segment`、`tee`）。
 - 别人给的文件，FFmpeg 就在你的程序进程里解码。请及时更新你用的那份 FFmpeg。
 
@@ -599,6 +662,9 @@ MPEG-TS 装声音的方式和命令行的默认方式不同，用不用滤镜都
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.15.0 | 用 `Writer` 写 `hls`、`dash`、`segment` 或 `image2` 时，如果有一段写不进去（例如磁盘满了），常常什么都不说：`finish` 成功了，那一段却没有，或者只有半截 | 下一次 `write_*` 或者 `finish` 会报告这个错误 | 不用改；想丢下那一段继续，就给 `hls` 和 `dash` 写选项 `ignore_io_errors=1` |
+| 0.15.0 | `Reader::open_url` 的 `network(options=..)` 也接受解封装器的选项（`probesize`、`analyzeduration`、`fflags`、`max_delay`），连 `enable_drefs`、`safe` 这类也接受 | `Other(INPUT_OPTION)`；任何输入都不允许的是 `Other(INPUT_REFUSED)`。都在发出任何请求之前就报告 | 前一类写进 `ReadOptions.input`：`ffmpeg::input("", [("probesize", "100000")])` |
+| 0.15.0 | `segment` 没有常用的编码器：不写名字就是 `NoCodec` | 用每一段自己的格式常用的编码器 | 不用改 |
 | 0.14.0 | 写本地文件时，可能通过封装格式连上网络：`tee` 的某一路输出是网址，或者用了 `hls_segment_filename` | `Other(NET_NOT_ALLOWED)` | 用 `Writer::open_url`，写上 `network(protocols=["file", ..])` |
 | 0.14.0 | 写本地文件时可以用 `fifo`、`rtsp` 和 `sap` 格式，`tee` 可以用 `use_fifo` 或 `fifo_options`：FFmpeg 打开它们的输出时，没有办法检查 | `BadArg` | RTSP 用 `Writer::open_url`。`tee` 里慢的那一路会拖住其他几路；请单独为它开一个写入器，放在另一个线程上 |
 | 0.14.0 | FFmpeg 8.1 之前，`tee` 有一路输出失败时会丢下它继续，而且不告诉任何人（7.1.6 已修好） | 不管哪个版本的 FFmpeg，整个写入都以 `Other(OUTPUT_FAILED)` 失败 | 允许失败的那一路，在它的选项里写 `onfail=ignore` |

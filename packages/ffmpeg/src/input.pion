@@ -1,0 +1,83 @@
+///| What a program says of an input: its format, where the data does not say it, and options for FFmpeg's demuxers.
+
+extern "C" fn pion_ffmpeg_remux_input(h : Int64, text : Ptr, len : Int64) -> Int
+
+/// `FfmpegError::Other` with this code: the input is not whole. Data without a header ends within a picture or a
+/// sample, or there is none at all. Of a file, bytes or a `Feed` this is known when it is opened; of `Parts` and a pipe,
+/// whose length nobody knows, only at the end: all that is whole comes first, then this error instead of `None`.
+/// After this one and the next three, `message()` says what is wrong, as long as the same thread had no newer such error.
+pub let INPUT_CUT : Int = -10084
+
+/// An option or format that opens other files, connects, or was not looked at. `message()` says why, and what to do
+/// instead.
+pub let INPUT_REFUSED : Int = -10081
+
+/// The format has no such option, the option cannot have that value, or one is missing that the data does not say.
+pub let INPUT_OPTION : Int = -10082
+
+/// This FFmpeg build has no format of that name, or it is none for this source.
+pub let INPUT_FORMAT : Int = -10083
+
+/// What FFmpeg's command takes before `-i`. Make one with `input`, `raw_video` or `raw_audio`, and give it to
+/// `ReadOptions`, `Clip` or `Track`.
+pub val struct Input {
+  /// FFmpeg's name of the format (`-f`). Empty: it is found by the data.
+  pub format : String
+  pub options : ImmArray[(String, String)]
+}
+
+/// A format by FFmpeg's name, and options of its demuxer by theirs. An option that the format turns out not to have is
+/// an error; so is one that names a file, connects, or takes a check away. The README says which.
+pub fn input(format : String, options : ImmArray[(String, String)]) -> Input {
+  Input::{ format, options }
+}
+
+/// Pictures without any header, one behind the other. `pixel_format` is FFmpeg's name: "yuv420p", "nv12", "rgba",
+/// "yuv420p10le", ... `fps_num / fps_den` are pictures a second.
+pub fn raw_video(pixel_format : String, width : Int, height : Int, fps_num : Int, fps_den : Int = 1) -> Input {
+  input(
+    "rawvideo",
+    [("pixel_format", pixel_format), ("video_size", "\{width}x\{height}"), ("framerate", "\{fps_num}/\{fps_den}")],
+  )
+}
+
+/// Samples without any header, the channels in turn. `format` is FFmpeg's name: "s16le", "s24le", "s32le", "f32le",
+/// "u8", "mulaw", "alaw", ... `layout` says where the speakers of more than two channels are ("5.1", "7.1").
+pub fn raw_audio(format : String, sample_rate : Int, channels : Int, layout : String = "") -> Input {
+  if layout == "" {
+    input(format, [("sample_rate", "\{sample_rate}"), ("channels", "\{channels}")])
+  } else {
+    input(format, [("sample_rate", "\{sample_rate}"), ("channels", "\{channels}"), ("ch_layout", layout)])
+  }
+}
+
+// As the bridge takes it. `None`: a text with a NUL in it.
+fn input_text(i : Input) -> Option[Bytes] {
+  let words : Array[String] = [i.format]
+  for option in i.options {
+    let (name, value) = option
+    words.push(name)
+    words.push(value)
+  }
+  for word in words {
+    if word.contains("\u{0}") {
+      return None
+    }
+  }
+  Some(joined(words))
+}
+
+// Tells the remuxer `h`, before the clip or track that it is of. 0 or an error.
+fn give_input(h : Int64, i : Option[Input]) -> Int {
+  match i {
+    None => 0
+    Some(i) => match input_text(i) {
+      None => E_BAD_ARG
+      Some(text) => {
+        let rc = unsafe { pion_ffmpeg_remux_input(h, bytes_data_ptr(text), text.length().to_int64()) }
+        let _ = text.length()
+        rc
+      }
+    }
+  }
+}

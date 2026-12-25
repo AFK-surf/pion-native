@@ -450,6 +450,8 @@ pub val struct ReadOptions {
   /// `Auto` takes work off the processor, for large pictures above all. Off, since it is not always faster and
   /// the hardware's rounding may differ. `Reader::uses_hardware` tells what came of it.
   pub hardware : Hardware
+  /// What the program says of the input: `raw_video`, `raw_audio` or `input`. `None`: FFmpeg finds out.
+  pub input : Option[Input]
 }
 
 /// Both streams, pictures and samples as the source has them, but HDR as SDR.
@@ -469,6 +471,7 @@ pub fn read_options() -> ReadOptions {
     hdr: Hdr::ToSdr,
     pixels: Pixels::Rgba8,
     hardware: Hardware::Off,
+    input: None,
   }
 }
 
@@ -637,10 +640,27 @@ fn read_cells(o : ReadOptions) -> Result[Ptr, FfmpegError] {
     flag(o.sample_format == SampleFormat::F32),
     flag(o.pixels == Pixels::Rgba16),
   ]
+  let text = match o.input {
+    None => Bytes::new(0)
+    Some(i) => match input_text(i) {
+      Some(text) => text
+      None => return Err(FfmpegError::BadArg)
+    }
+  }
+  values.push(text.length().to_int64())
   for i in o.audio_streams {
     values.push(i.to_int64())
   }
-  Ok(cells(values))
+  // The text goes behind the numbers.
+  let numbers = values.length()
+  while (values.length() - numbers) * 8 < text.length() {
+    values.push(0L)
+  }
+  let p = cells(values)
+  for i in 0..<text.length() {
+    unsafe { ptr_write_u8(p, (numbers * 8 + i).to_int64(), text[i].to_int()) }
+  }
+  Ok(p)
 }
 
 fn reader_from(h : Int64) -> Result[Reader, FfmpegError] {
@@ -720,7 +740,8 @@ pub val struct Network {
   /// `NET_TIMEOUT`. 0 is no limit, as a listener needs that waits for somebody to call (`srt://:9000?mode=listener`). The
   /// system's look-up of a name cannot be interrupted, neither by this nor by `Cancel` or `close`.
   pub timeout_ms : Int
-  /// Options of the protocol and of the format, `[("rtsp_transport", "tcp")]`. Certificates are checked, and whom they are
+  /// Options of the protocol and of RTSP, `[("rtsp_transport", "tcp")]`; those of the data go into `ReadOptions.input`, or
+  /// `WriterConfig.options`. Certificates are checked, and whom they are
   /// for: `("tls_verify", "0")` stops that, `("ca_file", path)` names other authorities.
   pub options : ImmArray[(String, String)]
   /// Ends the opening from another thread. Later `close` of the reader or writer does.
@@ -937,8 +958,8 @@ pub val struct PartsWaiting {
   bytes : Int64
 }
 
-/// `format` is what the pieces make up: "mpegts", "mov" (fragmented MP4, the initialization first), "aac" (ADTS) or
-/// "mp3"; `BadArg` for any other. `bell` rings when a piece is used up, and when the reader is closed.
+/// `format` is what the pieces make up: "mpegts", "mov" (fragmented MP4, the initialization first), "aac" (ADTS), "mp3",
+/// or data without a header ("rawvideo", "s16le", ...), whose reader needs `ReadOptions.input`; `BadArg` for any other. `bell` rings when a piece is used up, and when the reader is closed.
 pub fn Parts::new(bell : Bell, format : String, timeout_ms : Int = 30000) -> Result[Parts, FfmpegError] {
   let h = unsafe { pion_ffmpeg_parts_new(bell.handle, str_data_ptr(format), format.length().to_int64(), timeout_ms) }
   let _ = format.length()
@@ -2263,11 +2284,13 @@ pub struct Clip {
   /// use it to remove something private; for that encode the piece again (`Reader`, `Writer`). MP4 and MOV
   /// only, and only the first clip.
   pub hide_before_start : Bool
+  /// What the program says of the input: `raw_video`, `raw_audio` or `input`. `None`: FFmpeg finds out.
+  pub input : Option[Input]
 }
 
 /// The whole file at `path`.
 pub fn clip(path : String) -> Clip {
-  Clip::{ source: Source::File(path), start_us: 0L, end_us: None, hide_before_start: false }
+  Clip::{ source: Source::File(path), start_us: 0L, end_us: None, hide_before_start: false, input: None }
 }
 
 /// Sound or subtitles of another file, beside all the clips. Make one with `track`.
@@ -2279,11 +2302,13 @@ pub struct Track {
   pub offset_us : Int64
   /// Its tags in the new file (`[("language", "ger"), ("title", "Commentary")]`). Empty: those it has.
   pub tags : Array[(String, String)]
+  /// As in `Clip`.
+  pub input : Option[Input]
 }
 
 /// The best sound of the file at `path`, from the beginning on.
 pub fn track(path : String) -> Track {
-  Track::{ source: Source::File(path), stream: None, offset_us: 0L, tags: [] }
+  Track::{ source: Source::File(path), stream: None, offset_us: 0L, tags: [], input: None }
 }
 
 /// Which streams to copy.
@@ -2316,22 +2341,22 @@ pub struct Remuxer {
 }
 
 // A source as the bridge takes it: a path or bytes. Valid only inside `with_source`.
-struct Input {
+struct Given {
   priv path : Ptr
   priv path_len : Int64
   priv data : Ptr
   priv len : Int64
 }
 
-fn with_source[T](source : Source, call : (Input) -> T) -> T {
+fn with_source[T](source : Source, call : (Given) -> T) -> T {
   match source {
     File(path) => {
-      let out = call(Input::{ path: unsafe { str_data_ptr(path) }, path_len: path.length().to_int64(), data: ptr_null(), len: 0L })
+      let out = call(Given::{ path: unsafe { str_data_ptr(path) }, path_len: path.length().to_int64(), data: ptr_null(), len: 0L })
       let _ = path.length()
       out
     }
     Data(data) => {
-      let out = call(Input::{ path: ptr_null(), path_len: 0L, data: unsafe { bytes_data_ptr(data) }, len: data.length().to_int64() })
+      let out = call(Given::{ path: ptr_null(), path_len: 0L, data: unsafe { bytes_data_ptr(data) }, len: data.length().to_int64() })
       let _ = data.length()
       out
     }
@@ -2424,10 +2449,13 @@ pub fn Remuxer::create(
   }
   for c in clips {
     if rc == 0 {
+      rc = give_input(h, c.input)
+    }
+    if rc == 0 {
       let hide = if c.hide_before_start { 1 } else { 0 }
       rc = with_source(
         c.source,
-        fn(s : Input) -> Int {
+        fn(s : Given) -> Int {
           unsafe { pion_ffmpeg_remux_add(h, s.path, s.path_len, s.data, s.len, c.start_us, or_unknown(c.end_us), hide, actual) }
         },
       )
@@ -2441,6 +2469,9 @@ pub fn Remuxer::create(
       rc = E_BAD_ARG
     }
     if rc == 0 {
+      rc = give_input(h, t.input)
+    }
+    if rc == 0 {
       let text = joined(names)
       let stream = match t.stream {
         Some(i) => if i < 0 { -2 } else { i } // -1 would be the best
@@ -2448,7 +2479,7 @@ pub fn Remuxer::create(
       }
       rc = with_source(
         t.source,
-        fn(s : Input) -> Int {
+        fn(s : Given) -> Int {
           unsafe { pion_ffmpeg_remux_track(
             h,
             s.path,
@@ -2571,7 +2602,7 @@ pub fn read_subtitles(source : Source, stream : Option[Int] = None) -> Result[Ar
   let cell = unsafe { ptr_alloc(8L) }
   let n = with_source(
     source,
-    fn(s : Input) -> Int64 {
+    fn(s : Given) -> Int64 {
       unsafe { pion_ffmpeg_subtitles(s.path, s.path_len, s.data, s.len, index, cell) }
     },
   )
@@ -2610,7 +2641,7 @@ fn key_times(source : Source, from_us : Int64, to_us : Int64, before : Int) -> R
   let cell = unsafe { ptr_alloc(8L) }
   let n = with_source(
     source,
-    fn(s : Input) -> Int64 {
+    fn(s : Given) -> Int64 {
       unsafe { pion_ffmpeg_keyframes(s.path, s.path_len, s.data, s.len, from_us, to_us, before, cell) }
     },
   )

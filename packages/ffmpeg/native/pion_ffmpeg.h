@@ -128,7 +128,15 @@ void pion_ffmpeg_free(void *p);
 #define PION_FFMPEG_RCFG_HARDWARE 10 // decode pictures with the system's video hardware where it can
 #define PION_FFMPEG_RCFG_FLOAT    11 // samples as 32-bit floats instead of 16-bit integers
 #define PION_FFMPEG_RCFG_DEEP     12 // pictures with 16 bits a colour
-#define PION_FFMPEG_RCFG_CELLS    13
+#define PION_FFMPEG_RCFG_INPUT    13 // bytes of what the caller says of the input (see remux_input), behind the listed streams
+#define PION_FFMPEG_RCFG_CELLS    14
+
+// What the caller says of an input. Right after one of these, `strerror` on the same thread names the option or format,
+// and for a refused one what to do instead.
+#define PION_FFMPEG_E_INPUT_REFUSED (-10081) // an option or format that opens other files, connects, or was not looked at
+#define PION_FFMPEG_E_INPUT_OPTION  (-10082) // no such option of that format, not that value, or a missing one
+#define PION_FFMPEG_E_INPUT_FORMAT  (-10083) // this FFmpeg build has no such format, or it is none for this source
+#define PION_FFMPEG_E_INPUT_CUT     (-10084) // data without a header that ends within a picture or sample, or is empty
 
 // Opens a file (only FFmpeg's `file` protocol, also for whatever the file refers to), or a copy of
 // `data` (no protocol at all). Returns a handle or a negative status.
@@ -165,7 +173,7 @@ int64_t pion_ffmpeg_bell_wait(int64_t h, int64_t heard, int64_t timeout_ms);
 int32_t pion_ffmpeg_bell_close(int64_t h);
 
 // Parts: an input whose bytes the caller brings from the first to the last, in pieces, without being asked. `format`:
-// mpegts, mov, aac or mp3. `bell` rings when the reader has used up a piece and when the parts are over. The reader's
+// mpegts, mov, aac, mp3, or one without a header (rawvideo, s16le, ...). `bell` rings when the reader has used up a piece and when the parts are over. The reader's
 // calls wait for the next piece, at most `timeout_ms` (1 or more). Not in the browser build.
 int64_t pion_ffmpeg_parts_new(int64_t bell, const char *format, int64_t format_len, int32_t timeout_ms);
 // 1 when it was taken (it never waits), 0 when nobody wants it: the reader is closed, or the parts failed. No bytes at
@@ -451,6 +459,10 @@ int32_t pion_ffmpeg_remux_describe(int64_t h, const char *text, int64_t text_len
 int32_t pion_ffmpeg_remux_bsf(int64_t h, const char *text, int64_t text_len, int64_t n);
 // 1: this FFmpeg build has the bitstream filter `name` and it is allowed. 0: not, or a bad name.
 int32_t pion_ffmpeg_has_bsf(const char *name, int64_t len);
+// What the caller says of the next input or track that is added: `len` bytes, the name of its format (empty: FFmpeg finds
+// out) and then names and values of options of FFmpeg's demuxers in turn, each with its NUL:
+// "rawvideo\0video_size\0" "640x360\0pixel_format\0yuv420p\0framerate\0" "25\0". Not in the browser build.
+int32_t pion_ffmpeg_remux_input(int64_t h, const char *text, int64_t len);
 // Appends [start_us, end_us) of a file, or of a copy of `data` when `path` is NULL. `start_us` <= 0 is
 // the beginning, `end_us` = UNKNOWN the end. Video starts at the last keyframe shown by `start_us`:
 // `*actual_us` is where the copy really starts. `flags`: 0 or PION_FFMPEG_CLIP_HIDE. The input must match the

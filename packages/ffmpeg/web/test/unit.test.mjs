@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { test } from 'node:test';
 import { decoderFor } from '../src/codecs.js';
-import { complete, jobParts, placeOf, shapeFilters, uprightSize } from '../src/edit.js';
+import { colourTables, complete, jobParts, LOOKS, placeOf, shapeFilters, uprightSize } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { Pace } from '../src/pace.js';
 import { Playback } from '../src/playback.js';
@@ -418,4 +418,21 @@ test('each picture is on screen from its own time to that of the next', () => {
   closed.length = 0;
   t.close();
   assert.deepEqual(closed, [0, 320]);
+});
+
+test('colour tables stay in studio range and leave plain edits alone', () => {
+  assert.equal(colourTables(complete({}, S).parts[0]), null);
+  for (const look of Object.keys(LOOKS)) {
+    for (const edit of [{ look, brightness: -1, contrast: 2, saturation: 2, warmth: -1 }, { look, brightness: 1, contrast: 0, saturation: 0, warmth: 1 }]) {
+      const t = colourTables(complete(edit, S).parts[0]);
+      assert.equal(t.length, 768);
+      for (let i = 0; i < 256; i++) {
+        assert.ok(t[i] >= 16 && t[i] <= 235, `${look} Y[${i}]=${t[i]}`);
+        assert.ok(t[256 + i] >= 16 && t[256 + i] <= 240, `${look} U[${i}]=${t[256 + i]}`);
+        assert.ok(t[512 + i] >= 16 && t[512 + i] <= 240, `${look} V[${i}]=${t[512 + i]}`);
+      }
+    }
+  }
+  const mono = colourTables(complete({ look: 'mono' }, S).parts[0]);
+  for (let i = 0; i < 256; i++) assert.deepEqual([mono[256 + i], mono[512 + i]], [128, 128]);
 });

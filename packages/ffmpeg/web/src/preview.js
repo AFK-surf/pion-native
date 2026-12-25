@@ -7,10 +7,13 @@ import { browserError, Decoder, decoderFor } from './codecs.js';
 import { colourFilter, complete, editedSize, fadedTo, fading, fitInside, outputRate, shapeFilters, shownAt, uprightSize, videoFilters } from './edit.js';
 import { Bell, breathe, packed, pictureOf, push } from './transcode.js';
 
+const CONTINUE_MAX_US = 1_000_000; // forward scrub within this window continues decoding instead of restarting from the keyframe
+
 export class Preview {
   turn = Promise.resolve(); // until the last picture that was asked for is made or given up
-  kept = null; // the last picture without its colours: `{ key, bytes, matrix }`, its planes packed; no bytes where `painter` has it
+  kept = null; // the last picture without its colours: `{ key, bytes, matrix }`, or `{ us }` where `painter` has it
   colours = null; // the job for the second step, once it is needed
+  cursor = null; // continuous decoder state for `painter`: `{ bestTs, queued, eof, failure, bell }`
 
   static async open(ff, blob, info, config, prefer = {}) {
     return new Preview().start(ff, blob, info, config, prefer);
@@ -28,7 +31,7 @@ export class Preview {
     const openColours = () => ff.openJob(blob, null, { ...work, decodeOutside: true });
     const withoutBrowser = () => this.start(ff, blob, info, config, { ...prefer, decode: 'ffmpeg' });
     const card = decoder === null || prefer.draw === 'ffmpeg' ? null : cardFor(stream, prefer);
-    const painter = card && new Painter(card, stream, () => (this.colours ??= openColours()));
+    const painter = card && new Painter(card, stream);
     return Object.assign(this, { ff, job, stream, info, decoder, painter, dec: null, openColours, withoutBrowser });
   }
 
@@ -55,26 +58,17 @@ export class Preview {
     const all = complete(edit, this.info.durationUs);
     const size = { ...fitInside(editedSize(stream, all), maxWidth, maxHeight), ...outputRate(stream) };
     const { number, part, us } = shownAt(all, size, atUs);
-    const shape = shapeFilters(stream, all, part, size);
-    const colours = colourFilter(part);
-    const plain = colours === null && !fading(all);
-    // The graphics card keeps the picture as the decoder gave it: another shape is only drawn anew.
-    const key = JSON.stringify(painter ? us : [us, near, size, shape]);
-    const draw = () => this.drawn(() => painter.paint(all, part, size, fadedTo(all, size, number), { fine: !near }), what);
-    if (this.kept?.key === key && painter) return draw();
-    if (this.kept?.key === key) return this.colour(colours, videoFilters(all, size, { still: number }), size);
-    this.kept = null;
-    job.restart([{ startUs: us, endUs: us + 1, speed: 1, videoFilters: shape }], '', near && this.decoder === null);
-    if (this.decoder === null) {
-      await this.decodeInside(signal);
-    } else {
+    if (painter) {
+      const draw = () => this.drawn(() => painter.paint(all, part, size, fadedTo(all, size, number), { fine: !near }), what);
+      const c = this.cursor;
+      const nextTs = c === null ? -Infinity : c.queued.length > 0 ? c.queued[0].timestamp : (c.eof ? Infinity : -Infinity);
+      const samePicture = this.kept?.us === us || (c !== null && c.failure === null && c.bestTs <= us && us < nextTs);
+      if (samePicture) return draw();
+      this.kept = null;
       try {
-        await this.decodeOutside(us, signal, async (picture) => {
-          if (painter) return painter.load(picture);
-          await push(ff, job, picture, Math.min(picture.timestamp, us), Math.max(0, us - picture.timestamp) + 1, stream);
-          job.pushEnd();
-        });
+        await this.decodeForCard(us, signal);
       } catch (error) {
+        this.resetCursor();
         signal?.throwIfAborted();
         if (error.outside === 'draw') return this.drawn(() => { throw error; }, what);
         if (error.outside !== 'decode') throw error;
@@ -83,12 +77,35 @@ export class Preview {
         await this.withoutBrowser();
         return this.make(what);
       }
-    }
-    signal?.throwIfAborted();
-    if (painter) {
-      this.kept = { key };
+      signal?.throwIfAborted();
+      this.kept = { us };
       return draw();
     }
+    const shape = shapeFilters(stream, all, part, size);
+    const colours = colourFilter(part);
+    const plain = colours === null && !fading(all);
+    const key = JSON.stringify([us, near, size, shape]);
+    if (this.kept?.key === key) return this.colour(colours, videoFilters(all, size, { still: number }), size);
+    this.kept = null;
+    job.restart([{ startUs: us, endUs: us + 1, speed: 1, videoFilters: shape }], '', near && this.decoder === null);
+    if (this.decoder === null) {
+      await this.decodeInside(signal);
+    } else {
+      try {
+        await this.decodeOutside(us, signal, async (picture) => {
+          await push(ff, job, picture, Math.min(picture.timestamp, us), Math.max(0, us - picture.timestamp) + 1, stream);
+          job.pushEnd();
+        });
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (error.outside !== 'decode') throw error;
+        // The browser said it can and then could not.
+        this.end();
+        await this.withoutBrowser();
+        return this.make(what);
+      }
+    }
+    signal?.throwIfAborted();
     const f = job.pull();
     if (!f) return null;
     this.kept = { key, matrix: f.matrix, bytes: packed(ff.heap, f, size) };
@@ -101,9 +118,139 @@ export class Preview {
       return draw();
     } catch (error) {
       if (error.outside !== 'draw') throw error;
+      this.resetCursor();
       this.painter.close();
       this.painter = this.kept = null;
       return this.make(what);
+    }
+  }
+
+  resetCursor() {
+    if (this.cursor === null) return;
+    for (const p of this.cursor.queued) p.close();
+    this.cursor = null;
+  }
+
+  /** Decodes to `us` and loads the picture into `painter`, continuing without seeking on short forward scrubs. */
+  async decodeForCard(us, signal) {
+    const { job, painter } = this;
+    const bell = new Bell();
+    let best = null;
+    let flushedEarly = false;
+    let abort;
+    const aborted = new Promise((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal?.addEventListener('abort', abort);
+    });
+    const orAbort = (work) => Promise.race([work, aborted]);
+    aborted.catch(() => {});
+
+    const canContinue = this.cursor !== null && this.cursor.failure === null && us >= this.cursor.bestTs && us - this.cursor.bestTs <= CONTINUE_MAX_US;
+    if (!canContinue) {
+      this.resetCursor();
+      const endUs = Math.max(this.info.durationUs + 1_000_000, us + 1);
+      job.restart([{ startUs: us, endUs, speed: 1, videoFilters: '' }], '', false);
+      if (this.dec === null) {
+        this.dec = new Decoder(this.decoder, {
+          onPicture: (p) => this.onPicture(p), onError: (e) => this.onError(e), onMove: () => this.onMove(),
+        });
+      } else {
+        this.dec.restart();
+      }
+      this.cursor = { bestTs: -Infinity, queued: [], eof: false, failure: null, bell };
+    }
+    const cursor = this.cursor;
+    cursor.bell = bell;
+    this.onPicture = (p) => {
+      if (this.cursor === cursor) {
+        cursor.queued.push(p);
+        cursor.bell?.ring();
+      } else {
+        p.close();
+      }
+    };
+    this.onError = (error) => {
+      if (this.cursor === cursor) {
+        cursor.failure ??= error;
+        cursor.bell?.ring();
+      }
+    };
+    this.onMove = () => {
+      if (this.cursor === cursor) cursor.bell?.ring();
+    };
+    const check = () => {
+      signal?.throwIfAborted();
+      if (cursor.failure !== null) throw cursor.failure;
+    };
+    const drain = () => {
+      while (cursor.queued.length > 0) {
+        const p = cursor.queued[0];
+        if (p.timestamp <= us) {
+          cursor.queued.shift();
+          best?.close();
+          best = p;
+        } else {
+          if (best === null && cursor.bestTs === -Infinity) {
+            cursor.queued.shift();
+            best = p;
+          }
+          return true;
+        }
+      }
+      return false;
+    };
+    let passed = false;
+    // Drain decoded pictures while flushing: a decoder with a small output pool stops producing (and never resolves
+    // `flush()`) while earlier pictures stay open. Once `us` is passed, we stop waiting for the tail of the flush.
+    const finish = async () => {
+      let over = false;
+      const flushed = this.dec.flush().then(
+        () => { over = true; },
+        (error) => { cursor.failure ??= error; over = true; bell.ring(); },
+      );
+      while (!(passed = drain()) && !over && cursor.failure === null) {
+        await orAbort(Promise.race([flushed, bell.wait()]));
+      }
+      check();
+      if (!over) flushedEarly = true;
+      return over;
+    };
+    try {
+      passed = drain();
+      let pastPackets = 0;
+      while (!passed && !cursor.eof) {
+        while (this.dec.waiting > (pastPackets > 0 ? 4 : 8) && cursor.failure === null && !(passed = drain())) {
+          await orAbort(bell.wait());
+        }
+        check();
+        if (passed || (passed = drain())) break;
+        const step = job.step();
+        if (step === STEP.PACKET) {
+          const pkt = job.packet();
+          if (this.dec.decode(pkt) && pkt.ptsUs > us) pastPackets++;
+          if (pastPackets >= 32) {
+            await finish();
+            flushedEarly = true;
+            break;
+          }
+        } else if (step === STEP.DONE) {
+          cursor.eof = await finish();
+          if (!cursor.eof) break;
+        } else {
+          check();
+        }
+      }
+      check();
+      if (best === null && cursor.bestTs === -Infinity) throw browserError('decode', new Error('no picture'));
+      if (best !== null) {
+        painter.load(best);
+        cursor.bestTs = best.timestamp;
+      }
+      if (flushedEarly) this.resetCursor();
+    } finally {
+      signal?.removeEventListener('abort', abort);
+      best?.close();
+      if (this.cursor === cursor) cursor.bell = null;
     }
   }
 
@@ -196,6 +343,7 @@ export class Preview {
   }
 
   end() {
+    this.resetCursor();
     this.dec?.close();
     this.job?.close();
     this.colours?.close();

@@ -2,7 +2,7 @@
 // into FFmpeg's memory nor read back. What is to be done to them, and with which numbers, says edit.js for both.
 
 import { isMadeRgb, matrixOf } from './codecs.js';
-import { colourFilter, placeOf } from './edit.js';
+import { colourTables, placeOf } from './edit.js';
 import { spaceOf } from './transcode.js';
 
 // What red and blue are of the light, by the name that a picture of the browser gives its matrix, and FFmpeg's number.
@@ -200,14 +200,18 @@ class Card {
   }
 }
 
-/** The pictures of one file, for one that shows them. It holds a picture and the tables of the looks. */
+const colourKey = (part) => (part.look === 'none' && part.contrast === 1 && part.brightness === 0 && part.saturation === 1 && part.warmth === 0
+  ? null
+  : `${part.look}|${part.brightness}|${part.contrast}|${part.saturation}|${part.warmth}`);
+
+/** The pictures of one file, for one that shows them. It holds a picture and the table of the active look. */
 export class Painter {
-  tables = new Map(); // of each colour filter
+  tableTexture = null;
+  tableKey = null;
   picture = null; // { width, height, matrix } of what is in the texture
 
-  /** `openJob()`: one for a single picture from outside, in which FFmpeg works the tables out. */
-  constructor(card, stream, openJob) {
-    Object.assign(this, { card, stream, openJob, texture: null });
+  constructor(card, stream) {
+    Object.assign(this, { card, stream, texture: null });
   }
 
   /** Takes on a picture of the decoder, which is no longer needed then. */
@@ -251,8 +255,8 @@ export class Painter {
       if (gl.drawingBufferColorSpace !== space) throw cardError(`no canvas in ${space}`);
     }
     gl.viewport(0, 0, size.width, size.height);
-    const filter = colourFilter(part);
-    if (filter !== null) this.useTables(filter);
+    const key = colourKey(part);
+    if (key !== null) this.useTables(key, part);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     const { ax, bx, cx, ay, by, cy } = placeOf(stream, edit, part, size, picture);
@@ -260,7 +264,7 @@ export class Painter {
     gl.uniform3f(at.placeY, ay, by, cy);
     gl.uniform2f(at.pixels, Math.max(1, Math.hypot(ax / size.width, bx / size.height) * picture.width), Math.max(1, Math.hypot(ay / size.width, by / size.height) * picture.height));
     gl.uniform1i(at.cubic, fine);
-    gl.uniform1i(at.tabled, filter !== null);
+    gl.uniform1i(at.tabled, key !== null);
     gl.uniformMatrix3fv(at.toYuv, false, toYuv(picture.matrix));
     gl.uniformMatrix3fv(at.toRgb, false, toRgb(picture.matrix));
     gl.uniform1f(at.light, light);
@@ -278,50 +282,23 @@ export class Painter {
     }
   }
 
-  useTables(filter) {
+  useTables(key, part) {
     const { gl } = this.card;
     gl.activeTexture(gl.TEXTURE1);
-    let texture = this.tables.get(filter);
-    if (texture !== undefined) return gl.bindTexture(gl.TEXTURE_2D, texture);
-    const bytes = tablesOf(this.openJob, filter);
-    if (this.tables.size > 32) this.forgetTables(); // a slider makes ever new ones
-    texture = this.card.texture();
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 256, 3, 0, gl.RED, gl.UNSIGNED_BYTE, bytes);
-    this.tables.set(filter, texture);
-  }
-
-  forgetTables() {
-    for (const texture of this.tables.values()) this.card.gl.deleteTexture(texture);
-    this.tables.clear();
+    if (this.tableTexture === null) {
+      this.tableTexture = this.card.texture();
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 256, 3, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, this.tableTexture);
+    }
+    if (this.tableKey === key) return;
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 3, gl.RED, gl.UNSIGNED_BYTE, colourTables(part));
+    this.tableKey = key;
   }
 
   close() {
-    this.forgetTables();
+    this.card.gl.deleteTexture(this.tableTexture);
     this.card.gl.deleteTexture(this.texture);
-    this.texture = this.picture = null;
+    this.tableTexture = this.tableKey = this.texture = this.picture = null;
   }
-}
-
-const known = new Map(); // filter -> its tables
-
-/** What `filter` makes of each value of Y, U and V, 768 bytes: FFmpeg's own answer, from one small picture that holds them all. */
-function tablesOf(openJob, filter) {
-  if (known.has(filter)) return known.get(filter);
-  const job = openJob();
-  const { ff } = job;
-  job.restart([{ startUs: 0, endUs: 1, speed: 1, videoFilters: filter }], '');
-  const values = (count) => Uint8Array.from({ length: count }, (_, i) => i);
-  // Two rows of 512: the light twice over, and 256 of each colour.
-  for (const [i, { offset, stride }] of job.frame('yuv420p', 512, 2).entries()) {
-    for (const row of i === 0 ? [0, stride] : [0]) for (let x = 0; x < (i === 0 ? 512 : 256); x += 256) ff.heap.set(values(256), offset + row + x);
-  }
-  job.push(0, 1, 6, false, 2, 2);
-  job.pushEnd();
-  const f = job.pull();
-  if (!f) throw cardError('no tables');
-  const out = new Uint8Array(768);
-  f.planes.forEach(({ offset }, i) => out.set(ff.heap.subarray(offset, offset + 256), i * 256));
-  if (known.size > 64) known.clear(); // a slider makes ever new ones
-  known.set(filter, out);
-  return out;
 }

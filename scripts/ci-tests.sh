@@ -104,7 +104,8 @@ check_fmt() {
     ok_json "$PIONC" fmt --check --json packages/ffmpeg_stream &&
     ok_json "$PIONC" fmt --check --json packages/ffmpeg_devices &&
     ok_json "$PIONC" fmt --check --json packages/ffmpeg_player &&
-    ok_json "$PIONC" fmt --check --json packages/whisper
+    ok_json "$PIONC" fmt --check --json packages/whisper &&
+    ok_json "$PIONC" fmt --check --json examples/player
 }
 
 # That each entry of index/ says what its package says: else no tag is pushed after the merge (tag.yml).
@@ -129,7 +130,7 @@ check_ffmpeg() {
     packages/ffmpeg/examples/outputs packages/ffmpeg/examples/pieces packages/ffmpeg/examples/burn \
     packages/ffmpeg/examples/live packages/ffmpeg/e2e/docs packages/ffmpeg_stream packages/ffmpeg_stream/e2e/docs \
     packages/ffmpeg_devices packages/ffmpeg_devices/e2e/docs packages/ffmpeg_devices/examples/record \
-    packages/whisper/e2e/docs; do
+    packages/whisper/e2e/docs examples/player; do
     ok_json "$PIONC" check --json "$dir" || return 1
   done
 }

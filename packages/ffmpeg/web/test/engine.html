@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>FFmpeg in the browser: test page</title>
+<style>body { font: 14px system-ui; margin: 16px } canvas { display: block; margin: 12px 0; background: #000 } #at { width: 640px }</style>
+<p><input type="file" id="pick"> <span id="facts"></span></p>
+<canvas id="picture" width="640" height="360"></canvas>
+<div id="strip"></div>
+<p><input type="range" id="at" min="0" max="1" step="any" value="0"> <span id="now"></span></p>
+<p><button id="play">Play / pause</button> <button id="split">Split here</button> <button id="drop">Remove this piece</button> <button id="faster">2x this piece</button></p>
+<ol id="parts"></ol>
+<p><button id="export">Export</button> <button id="cancel">Cancel</button> <span id="state"></span> <a id="save"></a></p>
+<script type="module">
+  import { Engine } from '../src/engine.js';
+
+  const $ = (id) => document.getElementById(id);
+  const s = (us) => (us / 1e6).toFixed(2);
+  const engine = new Engine();
+  let media = null;
+  let edit = {};
+  let abort = null;
+  Object.assign(window, { Engine, engine });
+
+  const at = () => $('at').value * media.lengthUs(edit);
+  async function show() {
+    $('now').textContent = `${s(at())} / ${s(media.lengthUs(edit))}`;
+    $('parts').innerHTML = edit.parts.map((p) => `<li>${s(p.startUs)} – ${s(p.endUs)}, ${p.speed}x</li>`).join('');
+    const bitmap = await media.frame(at(), { edit, maxWidth: 640, maxHeight: 640 });
+    if (bitmap === null) return;
+    Object.assign($('picture'), { width: bitmap.width, height: bitmap.height });
+    $('picture').getContext('2d').drawImage(bitmap, 0, 0);
+    bitmap.close();
+  }
+  // The piece under the slider, and the time of the file there.
+  function here() {
+    let left = at();
+    const i = edit.parts.findIndex((p) => {
+      const length = (p.endUs - p.startUs) / p.speed;
+      if (left < length) return true;
+      left -= length;
+    });
+    const index = i < 0 ? edit.parts.length - 1 : i;
+    return { index, part: edit.parts[index], us: edit.parts[index].startUs + left * edit.parts[index].speed };
+  }
+  window.openFile = async (file) => {
+    await media?.close();
+    media = window.media = await engine.open(file);
+    edit = window.edit = { parts: [{ startUs: 0, endUs: media.durationUs, speed: 1 }] };
+    const { video, audio } = media;
+    $('facts').textContent = `${s(media.durationUs)} s, ${video?.width}x${video?.height} ${video?.codec}, ${audio?.codec ?? 'no sound'}`;
+    $('strip').replaceChildren();
+    await show();
+    await media.thumbnails(Array.from({ length: 8 }, (_, i) => ((i + 0.5) * media.durationUs) / 8), ({ bitmap }) => {
+      const c = Object.assign(document.createElement('canvas'), { width: bitmap.width, height: bitmap.height });
+      c.style.display = 'inline-block';
+      c.getContext('2d').drawImage(bitmap, 0, 0);
+      $('strip').append(c);
+    }, { maxHeight: 60 });
+  };
+  $('pick').onchange = () => openFile($('pick').files[0]);
+  $('at').oninput = () => {
+    playback?.stop();
+    show();
+  };
+  let playback = null;
+  $('play').onclick = () => {
+    if (playback?.state === 'paused') return playback.resume();
+    if (playback?.state === 'playing') return playback.pause();
+    playback = window.playback = media.play(edit, {
+      fromUs: at() < media.lengthUs(edit) - 1e5 ? at() : 0, maxWidth: 640, maxHeight: 640,
+      onPicture: (picture, us, size) => {
+        Object.assign($('picture'), size);
+        $('picture').getContext('2d').drawImage(picture, 0, 0);
+        picture.close();
+        $('at').value = us / media.lengthUs(edit);
+        $('now').textContent = `${s(us)} / ${s(media.lengthUs(edit))}`;
+      },
+      onState: (state) => ($('state').textContent = state),
+    });
+  };
+  $('split').onclick = () => {
+    const { index, part, us } = here();
+    if (us > part.startUs && us < part.endUs) edit.parts.splice(index, 1, { ...part, endUs: us }, { ...part, startUs: us });
+    show();
+  };
+  $('drop').onclick = () => {
+    if (edit.parts.length > 1) edit.parts.splice(here().index, 1);
+    show();
+  };
+  $('faster').onclick = () => {
+    here().part.speed = 2;
+    show();
+  };
+  $('export').onclick = async () => {
+    abort = new AbortController();
+    try {
+      const done = (window.done = await media.export(edit, {
+        signal: abort.signal,
+        onProgress: ({ progress }) => ($('state').textContent = `${Math.round(progress * 100)}%`),
+      }));
+      $('state').textContent = `${s(done.lengthUs)} s, ${done.bytes} bytes in ${(done.ms / 1000).toFixed(1)} s; decoded by ${done.decodedBy}, encoded by ${done.encodedBy}`;
+      Object.assign($('save'), { href: URL.createObjectURL(done.file), download: 'export.mp4', textContent: 'Save' });
+    } catch (error) {
+      $('state').textContent = error.reason;
+    }
+  };
+  $('cancel').onclick = () => abort?.abort();
+  window.ready = true;
+</script>
+</html>

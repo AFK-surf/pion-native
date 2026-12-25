@@ -1,0 +1,333 @@
+// The Wasm bridge as JavaScript objects: `Reader` has the methods, options and errors of the Pion package,
+// and `Job` is the transcoder of the browser build.
+
+import createCore from '../dist/ffmpeg-core.mjs';
+import { inputFile, mountFiles } from './files.js';
+
+const NAME_CAP = 64;
+const UNKNOWN = -(1n << 63n);
+const KINDS = ['other', 'video', 'audio', 'subtitle'];
+export const EOF = -541478725;
+export const INVALID_DATA = -1094995529;
+export const NO_PICTURE = -10101; // the engine's own, beyond those of the bridge
+export const NO_SOUND = -10102;
+const IO_ERROR = -29;
+
+export class FfmpegError extends Error {
+  constructor(code, message, cause) {
+    super(message, cause ? { cause } : undefined);
+    this.name = 'FfmpegError';
+    this.code = code;
+  }
+}
+
+/**
+ * FFmpeg ended in the middle of a call, or had before this one (`late`). Its memory may be in any state, so
+ * nothing more can be done with this instance; a new one is as good as ever.
+ */
+export class CrashError extends Error {
+  constructor(cause, late) {
+    super('FFmpeg stopped', { cause });
+    this.name = 'CrashError';
+    this.late = late;
+  }
+}
+
+export async function loadFfmpeg(options = {}) {
+  return new Ffmpeg(await createCore(options));
+}
+
+class Ffmpeg {
+  crash = null; // what ended it
+
+  constructor(core) {
+    this.core = core;
+    for (const [name, call] of Object.entries(core)) {
+      if (name[0] !== '_' || typeof call !== 'function') continue;
+      const letsGo = /_(free|close)$/.test(name); // of what went with the instance
+      core[name] = (...args) => {
+        if (this.crash !== null && letsGo) return 0;
+        if (this.crash !== null) throw new CrashError(this.crash, true);
+        try {
+          return call(...args);
+        } catch (error) {
+          this.crash = error;
+          throw new CrashError(error, false);
+        }
+      };
+    }
+    this.files = mountFiles(core.FS);
+    // Cells for the out parameters of a call: 16 numbers, a pointer and two names.
+    this.cells = core._malloc(16 * 8 + 8 + 2 * NAME_CAP);
+  }
+
+  get heap() {
+    return this.core.HEAPU8; // a new one whenever the memory grew
+  }
+
+  get memoryBytes() {
+    return this.core.HEAPU8.length;
+  }
+
+  version() {
+    return this.text(this.core._pion_ffmpeg_version());
+  }
+
+  license() {
+    return this.text(this.core._pion_ffmpeg_license());
+  }
+
+  text(p) {
+    const heap = this.heap;
+    return new TextDecoder().decode(heap.slice(p, heap.indexOf(0, p)));
+  }
+
+  cell(i) {
+    return Number(this.core.HEAP64[(this.cells >> 3) + i]);
+  }
+
+  /** `cell`, or null where the bridge says that it does not know. */
+  known(i) {
+    const v = this.core.HEAP64[(this.cells >> 3) + i];
+    return v === UNKNOWN ? null : Number(v);
+  }
+
+  /** `value` when it is no failure and all went well with the `files` it worked on. */
+  check(value, files = []) {
+    const cause = files.map((file) => file.takeFailure()).find(Boolean);
+    if (value >= 0 && !cause) return value;
+    // FFmpeg may take a file that can no longer be read for one that ends there.
+    const code = value >= 0 ? IO_ERROR : Number(value);
+    this.core._pion_ffmpeg_strerror(code, this.cells, 256n);
+    throw new FfmpegError(code, this.text(this.cells), cause);
+  }
+
+  /** Calls `f(pointer, length)` with a copy of `bytes`, NUL-terminated beyond its length. */
+  withBytes(bytes, f) {
+    const p = this.core._malloc(bytes.length + 1);
+    if (p === 0) throw new FfmpegError(-10009, 'memory allocation failed');
+    this.heap.set(bytes, p);
+    this.heap[p + bytes.length] = 0;
+    try {
+      return f(p, BigInt(bytes.length));
+    } finally {
+      this.core._free(p);
+    }
+  }
+
+  withNumbers(numbers, f) {
+    return this.withBytes(new Uint8Array(BigInt64Array.from(numbers, (n) => BigInt(Math.round(n))).buffer), f);
+  }
+
+  /** The buffer that the pointer cell names, copied and freed. */
+  take(cell, size) {
+    const p = this.core.HEAP32[cell >> 2];
+    const out = this.heap.slice(p, p + size);
+    this.core._pion_ffmpeg_free(p);
+    return out;
+  }
+
+  openReader(blob, options = {}) {
+    const o = { video: true, audio: true, width: 0, height: 0, sampleRate: 0, channels: 0, threads: 1, ...options };
+    const file = this.files.add(inputFile(blob));
+    try {
+      const cfg = [o.video, o.audio, o.width, o.height, o.sampleRate, o.channels, o.threads].map(Number);
+      const h = this.withBytes(encode(file.path), (p, n) =>
+        this.withNumbers(cfg, (c) => this.check(this.core._pion_ffmpeg_reader_open(p, n, c), [file])));
+      return new Reader(this, h, file);
+    } catch (error) {
+      file.remove();
+      throw error;
+    }
+  }
+
+  openJob(blob, output, o) {
+    const input = this.files.add(inputFile(blob));
+    const target = output && this.files.add(output); // none: a preview
+    const files = target ? [input, target] : [input];
+    const work = jobWork([input.path, target?.path ?? '', o.videoFilters, o.audioFilters], o.parts);
+    const cfg = [
+      Number(o.decodeOutside), Number(o.encodeOutside), Number(o.video), Number(o.audio),
+      o.width, o.height, o.fpsNum, o.fpsDen, o.videoBitRate, o.audioBitRate, o.threads ?? 1,
+    ];
+    try {
+      const h = this.withBytes(work.texts, (t, n) =>
+        this.withNumbers(work.cells, (p) =>
+          this.withNumbers(cfg, (c) => this.check(this.core._pion_ffmpeg_web_job_open(t, n, p, o.parts.length, c), files))));
+      return new Job(this, h, files);
+    } catch (error) {
+      input.remove();
+      target?.remove();
+      throw error;
+    }
+  }
+}
+
+const encode = (s) => new TextEncoder().encode(s);
+
+/** The strings and numbers of a job: `first`, then every filter that parts have of their own, once. */
+function jobWork(first, parts) {
+  const filters = new Map();
+  const named = (text = '') => {
+    if (!filters.has(text)) filters.set(text, filters.size);
+    return filters.get(text);
+  };
+  const cells = parts.flatMap((p) => [
+    p.startUs, p.endUs, p.speed * 1e6, Number(p.keepPitch ?? true), named(p.videoFilters), named(p.audioFilters),
+  ]);
+  return { cells, texts: encode([...first, ...filters.keys()].map((s) => `${s}\0`).join('')) };
+}
+
+class Reader {
+  constructor(ff, handle, file) {
+    Object.assign(this, { ff, handle, file });
+  }
+
+  info() {
+    const { ff, handle } = this;
+    const c = ff.core;
+    const names = ff.cells + 136;
+    const count = ff.check(c._pion_ffmpeg_reader_info(handle, ff.cells, names));
+    const out = {
+      format: ff.text(names),
+      durationUs: ff.known(0),
+      bitRate: ff.cell(1),
+      video: ff.cell(2) < 0 ? null : ff.cell(2),
+      audio: ff.cell(3) < 0 ? null : ff.cell(3),
+      streams: [],
+    };
+    for (let i = 0; i < count; i++) {
+      ff.check(c._pion_ffmpeg_reader_stream(handle, i, ff.cells, names, names + NAME_CAP));
+      out.streams.push({
+        index: i, kind: KINDS[ff.cell(0)] ?? 'other', codec: ff.text(names), pixelFormat: ff.text(names + NAME_CAP),
+        width: ff.cell(1), height: ff.cell(2), fpsNum: ff.cell(3), fpsDen: ff.cell(4), sarNum: ff.cell(5), sarDen: ff.cell(6),
+        rotation: ff.cell(7), sampleRate: ff.cell(8), channels: ff.cell(9), durationUs: ff.known(10), bitRate: ff.cell(11),
+        attachedPicture: ff.cell(12) === 1, isDefault: ff.cell(13) === 1,
+      });
+    }
+    return out;
+  }
+
+  /** What a decoder outside FFmpeg has to know about a stream. */
+  config(index) {
+    const { ff } = this;
+    const at = ff.cells + 128;
+    const n = Number(ff.check(ff.core._pion_ffmpeg_web_reader_config(this.handle, index, at, ff.cells)));
+    const [profile, level, depth, primaries, transfer, guessed, noMatrix] = [0, 1, 2, 3, 4, 5, 6].map((i) => ff.cell(i));
+    return { profile, level, depth, primaries, transfer, lengthGuessed: guessed === 1, noMatrix: noMatrix === 1, description: n > 0 ? ff.take(at, n) : null };
+  }
+
+  /**
+   * When the next packets end, from the start of the file; some at a time: `{ untilUs, more }`, where
+   * `untilUs` is null when none of them says a time.
+   */
+  scan() {
+    const { ff } = this;
+    const more = ff.check(ff.core._pion_ffmpeg_web_reader_scan(this.handle, ff.cells), [this.file]) === 1;
+    return { untilUs: ff.known(0), more };
+  }
+
+  /** The next sound (`pcm`), or null at the end; packets that are damaged are left out. */
+  readSound() {
+    const { ff } = this;
+    const at = ff.cells + 128;
+    const n = Number(ff.check(ff.core._pion_ffmpeg_web_reader_sound(this.handle, at, ff.cells), [this.file]));
+    if (n === 0) return null;
+    return { ptsUs: ff.cell(1), durationUs: ff.cell(2), sampleRate: ff.cell(5), channels: ff.cell(6), samples: ff.cell(7), pcm: ff.take(at, n) };
+  }
+
+  close() {
+    this.ff.check(this.ff.core._pion_ffmpeg_reader_close(this.handle));
+    this.file.remove();
+  }
+}
+
+export const STEP = { DONE: 0, MORE: 1, PACKET: 2, PART: 3 };
+
+class Job {
+  constructor(ff, handle, files) {
+    Object.assign(this, { ff, handle, files });
+  }
+
+  check(value) {
+    return this.ff.check(value, this.files);
+  }
+
+  /** Starts a preview over; `near`: the key picture before will do. */
+  restart(parts, videoFilters, near = false) {
+    const { ff } = this;
+    const { texts, cells } = jobWork([videoFilters], parts);
+    ff.withBytes(texts, (t, n) =>
+      ff.withNumbers(cells, (p) =>
+        this.check(ff.core._pion_ffmpeg_web_job_restart(this.handle, t, n, p, parts.length, Number(near)))));
+  }
+
+  step() {
+    return this.check(this.ff.core._pion_ffmpeg_web_job_step(this.handle, this.ff.cells));
+  }
+
+  /** The packet that `step` announced. */
+  packet() {
+    const { ff } = this;
+    const [p, size] = [ff.cell(0), ff.cell(1)];
+    return { data: ff.heap.slice(p, p + size), ptsUs: ff.cell(2), durationUs: ff.cell(3), key: ff.cell(4) === 1 };
+  }
+
+  /** Room for a picture of the outside decoder: the offset and stride of each plane in `ff.heap`. */
+  frame(format, width, height) {
+    const { ff } = this;
+    ff.withBytes(encode(format), (p, n) => this.check(ff.core._pion_ffmpeg_web_job_frame(this.handle, p, n, width, height, ff.cells)));
+    return this.planes(4);
+  }
+
+  planes(most) {
+    const out = [];
+    for (let i = 0; i < most && this.ff.cell(i * 2) !== 0; i++) out.push({ offset: this.ff.cell(i * 2), stride: this.ff.cell(i * 2 + 1) });
+    return out;
+  }
+
+  push(ptsUs, durationUs, matrix, full, primaries, transfer) {
+    const [pts, dur] = [BigInt(Math.round(ptsUs)), BigInt(Math.max(0, Math.round(durationUs)))];
+    this.check(this.ff.core._pion_ffmpeg_web_job_push(this.handle, pts, dur, matrix, Number(full), primaries, transfer));
+  }
+
+  pushEnd() {
+    this.check(this.ff.core._pion_ffmpeg_web_job_push_end(this.handle));
+  }
+
+  /** The next filtered picture; null when more input is needed, `false` at the end. */
+  pull() {
+    const { ff } = this;
+    const rc = ff.core._pion_ffmpeg_web_job_pull(this.handle, ff.cells);
+    if (rc === EOF) return false;
+    if (this.check(rc) === 0) return null;
+    return { planes: this.planes(3), number: ff.cell(6), matrix: ff.cell(7) };
+  }
+
+  /** The next filtered sound of a preview, one Float32Array per channel (1 or 2) at 48 kHz; null and `false` as `pull`. */
+  pullSound() {
+    const { ff } = this;
+    const rc = ff.core._pion_ffmpeg_web_job_pull_sound(this.handle, ff.cells);
+    if (rc === EOF) return false;
+    if (this.check(rc) === 0) return null;
+    return [0, 1].slice(0, ff.cell(3)).map((i) => new Float32Array(ff.heap.slice(ff.cell(i), ff.cell(i) + ff.cell(2) * 4).buffer));
+  }
+
+  writePacket(bytes, number, key) {
+    const { ff } = this;
+    ff.withBytes(bytes, (p, n) => this.check(ff.core._pion_ffmpeg_web_job_packet(this.handle, p, n, BigInt(number), Number(key))));
+  }
+
+  positionUs() {
+    return Number(this.check(this.ff.core._pion_ffmpeg_web_job_position(this.handle)));
+  }
+
+  finish() {
+    this.check(this.ff.core._pion_ffmpeg_web_job_finish(this.handle));
+  }
+
+  close() {
+    this.check(this.ff.core._pion_ffmpeg_web_job_close(this.handle));
+    for (const file of this.files) file.remove();
+  }
+}

@@ -80,7 +80,9 @@ check() {
   if with_ffmpeg; then
     ok_json "$PIONC" check --json packages/ffmpeg &&
       ok_json "$PIONC" check --json packages/ffmpeg/examples/transcode &&
-      ok_json "$PIONC" check --json packages/ffmpeg/examples/cut
+      ok_json "$PIONC" check --json packages/ffmpeg/examples/cut &&
+      ok_json "$PIONC" test --json packages/ffmpeg/examples/remote &&
+      "$PIONC" run packages/ffmpeg/e2e/threads
   fi
 }
 

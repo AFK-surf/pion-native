@@ -1,0 +1,9 @@
+[package]
+name = "ffmpeg_remote"
+version = "0.1.0"
+
+[dependencies]
+ffmpeg = { path = "../.." }
+dial = { std = true }
+http = { std = true }
+tls = { std = true }

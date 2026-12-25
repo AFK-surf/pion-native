@@ -252,6 +252,26 @@ To encode only the sound again (louder, mixed, another codec) and copy the pictu
 
 `examples/cut` is that as a program: `pionc run examples/cut -- out.mp4 in.mp4@5.5-12.3 in.mp4@20-30`.
 
+Something that is no local file is read through a `Feed`: one thread fetches the ranges that the reader asks for, so a picture from the middle of a film takes a few hundred kilobytes, not the film.
+
+```pion
+let feed = ffmpeg::Feed::new(size)? // bytes in all
+scope(world, fn(s : Scope) -> Unit {
+  spawn(s, fn() -> Unit {
+    while true {
+      match feed.next() {
+        Some(range) => fetch(world, range, feed) // yours: calls `feed.give(offset, bytes)` as they come
+        None => break
+      }
+    }
+  })
+  read(feed) // `ffmpeg::Reader::open_feed(feed, ffmpeg::read_options())`, then as any reader
+  let _ = feed.close() // ends the thread, whatever happened
+})
+```
+
+[`examples/remote`](examples/remote/src/main.pion) does that with a web server. Take over how it connects when URLs come from other people: it allows HTTPS only, looks a name up once, and connects to the very address that it found to be a public one, after a redirect too. To check the name and then connect to the name is not enough: the second lookup can answer something else.
+
 A `Filter` goes between the two. This one scales, puts a logo on and doubles the speed:
 
 ```pion
@@ -323,7 +343,8 @@ let look = ffmpeg::Filter::open(
 - **Colours of ASS scripts**: from FFmpeg 8 on, `subtitles` and `ass` give the text of a script without `YCbCr Matrix: None` in its `[Script Info]` the colours of limited range, on RGBA pictures too: white comes out as 235, black as 16. Put `format=yuv444p,` in front of the filter, or that line into the script. SRT files are not affected.
 - **Hardware encoders**: `h264_videotoolbox`, `h264_mf` and the like take pictures as any encoder does. One that only takes pictures in the device's memory (`h264_vaapi`) gets them copied there, on the system's default device; without such a device `Writer::create` fails. Encoding through VAAPI has not been tried on a real device yet.
 - **Hardware decoding**: `hardware: ffmpeg::Hardware::Auto` in `ReadOptions` gives the pictures to VideoToolbox, VAAPI, Direct3D 11 or CUDA where there is such a device and FFmpeg can use it for the stream, and to FFmpeg's own decoder otherwise; `Reader::uses_hardware` tells which it was. Tested with VideoToolbox only. It is off by default: what it saves is the processor's work, more than time. On an Apple M5 Max that was busy with other things, 10 s of 3840 x 2160 at 30 pictures a second to RGBA took 0.9 s of processor time instead of 8.0 for H.264, and 12.9 instead of 26.2 for 10-bit HEVC, but H.264 was not done any sooner. Pictures come back into ordinary memory, since frames are `Bytes`. On Android nothing changes: MediaCodec is not one of these.
-- **Not there**: network input, and subtitles that are pictures (PGS, DVD, DVB) as text (they can be copied).
+- **Feed**: the package opens no connections, so whom a program may ask stays the program's own decision, and there is no second place to forget about. HLS and DASH are not there yet: a playlist in a feed is refused as it is from memory. The size has to be known. `Reader::open_feed`, `read_frame` and `seek` wait for the serving thread: never call them on that thread, nor on one that must not wait. When the thread is gone or stuck, they fail with `FEED_TIMEOUT` once nothing they asked for came for `timeout_ms` (30 s unless given; any wanted byte starts that time again); after `Feed::fail` at once with `FEED_FAILED`. What fails so is never taken for the end of the film, and the reader stays failed. Not in the browser.
+- **Not there**: subtitles that are pictures (PGS, DVD, DVB) as text (they can be copied).
 
 ### Copying without encoding (`Remuxer`, `remux`)
 

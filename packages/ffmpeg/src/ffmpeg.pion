@@ -22,7 +22,13 @@ extern "C" fn pion_ffmpeg_load_openh264(path : Ptr, len : Int64) -> Int
 extern "C" fn pion_ffmpeg_free(p : Ptr) -> Unit
 extern "C" fn pion_ffmpeg_reader_open(path : Ptr, path_len : Int64, cfg : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_open_bytes(data : Ptr, len : Int64, cfg : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_open_feed(feed : Int64, cfg : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_close(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_feed_new(size : Int64, timeout_ms : Int) -> Int64
+extern "C" fn pion_ffmpeg_feed_next(h : Int64, range : Ptr) -> Int
+extern "C" fn pion_ffmpeg_feed_give(h : Int64, offset : Int64, data : Ptr, len : Int64) -> Int
+extern "C" fn pion_ffmpeg_feed_fail(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_feed_close(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_reader_info(h : Int64, info : Ptr, format : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_stream(h : Int64, index : Int, info : Ptr, codec : Ptr, pixel_format : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_next(h : Int64, out : Ptr, info : Ptr) -> Int64
@@ -544,6 +550,86 @@ pub fn Reader::open_bytes(data : Bytes, options : ReadOptions) -> Result[Reader,
   let _ = data.length()
   unsafe { ptr_free(cfg) }
   reader_from(h)
+}
+
+/// `open` on an input that the program fetches itself while it is read: from a web server, a store of its own, a
+/// device. Another thread has to serve `feed` by then, since this and the calls on the reader wait for what they need;
+/// see `Feed`. A feed has one reader ever (`BadArg` for a second one), and is over once that is closed or could not be
+/// opened.
+pub fn Reader::open_feed(feed : Feed, options : ReadOptions) -> Result[Reader, FfmpegError] {
+  let cfg = read_cells(options)?
+  let h = unsafe { pion_ffmpeg_reader_open_feed(feed.handle, cfg) }
+  unsafe { ptr_free(cfg) }
+  reader_from(h)
+}
+
+/// An input of a known size that is fetched in the ranges its reader asks for (`Reader::open_feed`). This package opens
+/// no connections: the program decides where the bytes come from, who may be asked and how. One thread serves it:
+///
+/// ```pion
+/// while true {
+///   match feed.next() {
+///     Some(range) => fetch(range.offset, range.length) // calls `feed.give(offset, bytes)` with each piece that comes
+///     None => break // the reader is closed, or the feed is over for another reason
+///   }
+/// }
+/// ```
+///
+/// The reader never waits for longer than `timeout_ms` without a byte that it asked for. Whatever became of the serving
+/// thread, its call then fails with `FEED_TIMEOUT`, and so do all later ones. Copies share one native feed.
+pub val struct Feed {
+  priv handle : Int64
+}
+
+/// What the reader wants now: `length` bytes from `offset` on, at most 2 MiB.
+pub val struct FeedRange {
+  offset : Int64
+  length : Int64
+}
+
+/// A feed for an input of `size` bytes. Up to 16 MiB of what came is kept for the way back.
+pub fn Feed::new(size : Int64, timeout_ms : Int = 30000) -> Result[Feed, FfmpegError] {
+  let h = unsafe { pion_ffmpeg_feed_new(size, timeout_ms) }
+  if h > 0L {
+    Ok(Feed::{ handle: h })
+  } else {
+    Err(error_from_status(h.to_int()))
+  }
+}
+
+/// Waits until the reader wants something. `None` once the feed is over. A range that was not given in full comes
+/// again, from where it broke off, so a lost connection needs no more than another try.
+pub fn Feed::next(self : Feed) -> Option[FeedRange] {
+  let range = cells([0L, 0L])
+  let rc = unsafe { pion_ffmpeg_feed_next(self.handle, range) }
+  let got = FeedRange::{ offset: unsafe { ptr_read_i64(range, 0L) }, length: unsafe { ptr_read_i64(range, 8L) } }
+  unsafe { ptr_free(range) }
+  if rc == 1 {
+    Some(got)
+  } else {
+    None
+  }
+}
+
+/// Bytes of the input from `offset` on, in pieces of any size, each behind the last. `false` when none of them were
+/// wanted: the reader went elsewhere or has enough for now. Stop that download and ask `next`. `BadArg` when they lie
+/// outside the input, `BadHandle` after `close`.
+pub fn Feed::give(self : Feed, offset : Int64, data : Bytes) -> Result[Bool, FfmpegError] {
+  let rc = unsafe { pion_ffmpeg_feed_give(self.handle, offset, bytes_data_ptr(data), data.length().to_int64()) }
+  let _ = data.length()
+  status_unit(rc)?
+  Ok(rc == 1)
+}
+
+/// The rest cannot be had. The reader fails with `FEED_FAILED` at once, instead of after the timeout.
+pub fn Feed::fail(self : Feed) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_feed_fail(self.handle) })
+}
+
+/// Ends every wait on the feed, in `next` and in its reader, on any thread. A reader that needs more after this fails
+/// with `FEED_CLOSED`.
+pub fn Feed::close(self : Feed) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_feed_close(self.handle) })
 }
 
 fn Reader::chapters(self : Reader) -> Result[Array[Chapter], FfmpegError] {
@@ -1478,6 +1564,13 @@ pub let BAD_COVER : Int = -10011
 
 /// Subtitles that are pictures (PGS, DVD, DVB), or that nothing here can read as text.
 pub let NO_TEXT : Int = -10012
+
+/// Codes in `FfmpegError::Other` of a reader with a `Feed`. Nothing came for the feed's timeout.
+pub let FEED_TIMEOUT : Int = -10051
+/// `Feed::fail` was called.
+pub let FEED_FAILED : Int = -10052
+/// `Feed::close` was called while the reader still needed something.
+pub let FEED_CLOSED : Int = -10053
 
 /// Codes in `FfmpegError::Other` when streams cannot be copied; `message` describes each.
 /// The output container cannot hold a chosen stream, or a cover.

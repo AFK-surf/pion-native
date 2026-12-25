@@ -36,6 +36,7 @@
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
+#include <libavutil/time.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 
@@ -88,6 +89,16 @@ static void pion_ffmpeg_cond_wait(pion_ffmpeg_cond_t *c, pion_ffmpeg_lock_t *l) 
     SleepConditionVariableSRW(c, l, INFINITE, 0);
 }
 static void pion_ffmpeg_cond_broadcast(pion_ffmpeg_cond_t *c) { WakeAllConditionVariable(c); }
+static int pion_ffmpeg_cond_init(pion_ffmpeg_cond_t *c) {
+    InitializeConditionVariable(c);
+    return 1;
+}
+static void pion_ffmpeg_cond_free(pion_ffmpeg_cond_t *c) { (void)c; }
+static void pion_ffmpeg_lock_free(pion_ffmpeg_lock_t *l) { (void)l; }
+// Waits at most `ms`; may return early.
+static void pion_ffmpeg_cond_wait_for(pion_ffmpeg_cond_t *c, pion_ffmpeg_lock_t *l, int32_t ms) {
+    SleepConditionVariableSRW(c, l, (DWORD)ms, 0);
+}
 #else
 #include <pthread.h>
 
@@ -100,6 +111,41 @@ static void pion_ffmpeg_lock(pion_ffmpeg_lock_t *l) { pthread_mutex_lock(l); }
 static void pion_ffmpeg_unlock(pion_ffmpeg_lock_t *l) { pthread_mutex_unlock(l); }
 static void pion_ffmpeg_cond_wait(pion_ffmpeg_cond_t *c, pion_ffmpeg_lock_t *l) { pthread_cond_wait(c, l); }
 static void pion_ffmpeg_cond_broadcast(pion_ffmpeg_cond_t *c) { pthread_cond_broadcast(c); }
+#if !defined(__EMSCRIPTEN__) // where nothing can wait
+#include <time.h>
+
+static void pion_ffmpeg_cond_free(pion_ffmpeg_cond_t *c) { pthread_cond_destroy(c); }
+static void pion_ffmpeg_lock_free(pion_ffmpeg_lock_t *l) { pthread_mutex_destroy(l); }
+#if defined(__APPLE__)
+static int pion_ffmpeg_cond_init(pion_ffmpeg_cond_t *c) { return pthread_cond_init(c, NULL) == 0; }
+static void pion_ffmpeg_cond_wait_for(pion_ffmpeg_cond_t *c, pion_ffmpeg_lock_t *l, int32_t ms) {
+    struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000};
+    pthread_cond_timedwait_relative_np(c, l, &t);
+}
+#else
+// By the clock that nobody sets.
+static int pion_ffmpeg_cond_init(pion_ffmpeg_cond_t *c) {
+    pthread_condattr_t a;
+    if (pthread_condattr_init(&a) != 0) {
+        return 0;
+    }
+    int ok = pthread_condattr_setclock(&a, CLOCK_MONOTONIC) == 0 && pthread_cond_init(c, &a) == 0;
+    pthread_condattr_destroy(&a);
+    return ok;
+}
+static void pion_ffmpeg_cond_wait_for(pion_ffmpeg_cond_t *c, pion_ffmpeg_lock_t *l, int32_t ms) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    t.tv_sec += ms / 1000;
+    t.tv_nsec += (long)(ms % 1000) * 1000000;
+    if (t.tv_nsec >= 1000000000) {
+        t.tv_sec++;
+        t.tv_nsec -= 1000000000;
+    }
+    pthread_cond_timedwait(c, l, &t);
+}
+#endif
+#endif
 #endif
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -145,11 +191,12 @@ static uint64_t a_fetch_sub64(volatile uint64_t *p, uint64_t v) {
 #define PION_FFMPEG_SLOT_WRITER 2u
 #define PION_FFMPEG_SLOT_FILTER 3u
 #define PION_FFMPEG_SLOT_REMUX  4u
+#define PION_FFMPEG_SLOT_FEED   5u
 
 typedef struct pion_ffmpeg_slot {
     volatile uint64_t state;      // generation << 17 | closing << 16 | inflight
     pion_ffmpeg_lock_t conn_lock; // serializes every FFmpeg call on this object
-    void *obj;                    // reader_t * / writer_t * / filter_t * (immutable while published)
+    void *obj;                    // reader_t * / writer_t * / filter_t * / .. (immutable while published)
     uint32_t kind;                // PION_FFMPEG_SLOT_* (immutable while published)
     uint64_t gen;                 // last generation handed out (g_table_lock)
     uint8_t in_use;               // g_table_lock
@@ -180,9 +227,20 @@ static int decode_handle(int64_t h, uint32_t *out_slot, uint64_t *out_gen) {
     return 1;
 }
 
-// Pins a live handle of `kind` (one CAS), then takes its `conn_lock`. Returns NULL for forged,
-// stale, closing, wrong-kind or saturated handles.
-static pion_ffmpeg_slot_t *acquire(int64_t h, uint32_t kind) {
+static void unpin(pion_ffmpeg_slot_t *s) {
+    uint64_t prev = a_fetch_sub64(&s->state, 1u);
+    if ((prev & PION_FFMPEG_ST_CLOSING) != 0 && (prev & PION_FFMPEG_ST_INFLIGHT) == 1u) {
+        // The closer re-reads `inflight` under g_table_lock before waiting, so broadcasting under
+        // the same lock after the decrement cannot lose the wakeup.
+        pion_ffmpeg_lock(&g_table_lock);
+        pion_ffmpeg_cond_broadcast(&g_table_cond);
+        pion_ffmpeg_unlock(&g_table_lock);
+    }
+}
+
+// Pins a live handle of `kind` (one CAS), without its `conn_lock`. Returns NULL for forged, stale, closing,
+// wrong-kind or saturated handles.
+static pion_ffmpeg_slot_t *pin(int64_t h, uint32_t kind) {
     uint32_t idx = 0;
     uint64_t gen = 0;
     if (!decode_handle(h, &idx, &gen)) {
@@ -201,29 +259,24 @@ static pion_ffmpeg_slot_t *acquire(int64_t h, uint32_t kind) {
         }
     }
     if (s->kind != kind) {
-        // Pinned but the wrong kind (a writer handle passed as a reader): unpin.
-        uint64_t prev = a_fetch_sub64(&s->state, 1u);
-        if ((prev & PION_FFMPEG_ST_CLOSING) != 0 && (prev & PION_FFMPEG_ST_INFLIGHT) == 1u) {
-            pion_ffmpeg_lock(&g_table_lock);
-            pion_ffmpeg_cond_broadcast(&g_table_cond);
-            pion_ffmpeg_unlock(&g_table_lock);
-        }
+        unpin(s); // a writer's handle where a reader's belongs
         return NULL;
     }
-    pion_ffmpeg_lock(&s->conn_lock);
+    return s;
+}
+
+// Pins the handle, then takes its `conn_lock`.
+static pion_ffmpeg_slot_t *acquire(int64_t h, uint32_t kind) {
+    pion_ffmpeg_slot_t *s = pin(h, kind);
+    if (s != NULL) {
+        pion_ffmpeg_lock(&s->conn_lock);
+    }
     return s;
 }
 
 static void release(pion_ffmpeg_slot_t *s) {
     pion_ffmpeg_unlock(&s->conn_lock);
-    uint64_t prev = a_fetch_sub64(&s->state, 1u);
-    if ((prev & PION_FFMPEG_ST_CLOSING) != 0 && (prev & PION_FFMPEG_ST_INFLIGHT) == 1u) {
-        // The closer re-reads `inflight` under g_table_lock before waiting, so broadcasting under
-        // the same lock after the decrement cannot lose the wakeup.
-        pion_ffmpeg_lock(&g_table_lock);
-        pion_ffmpeg_cond_broadcast(&g_table_cond);
-        pion_ffmpeg_unlock(&g_table_lock);
-    }
+    unpin(s);
 }
 
 // Publishes `obj` in a free slot. Returns the handle or a negative status (the caller destroys
@@ -400,6 +453,9 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_BAD_COVER: own = "the cover is no JPEG or PNG picture"; break;
     case PION_FFMPEG_E_NO_TEXT: own = "these subtitles cannot be read as text"; break;
     case PION_FFMPEG_E_NOMEM: own = "memory allocation failed"; break;
+    case PION_FFMPEG_E_FEED_TIMEOUT: own = "the feed gave nothing for too long"; break;
+    case PION_FFMPEG_E_FEED_FAILED: own = "the feed failed"; break;
+    case PION_FFMPEG_E_FEED_CLOSED: own = "the feed was closed while its reader needed more"; break;
     case PION_FFMPEG_E_MP4_ONLY: own = "only MP4 and MOV can hide a beginning or have their index first"; break;
     case PION_FFMPEG_E_HIDE_LATER: own = "only the first clip can hide its beginning"; break;
     case PION_FFMPEG_E_CONTAINER: own = "the output container cannot hold a chosen stream"; break;
@@ -621,9 +677,318 @@ typedef struct tone {
     uint8_t code[CODE_STEPS + 1]; // sRGB, by the light
 } tone_t;
 
+// ---------------------------------------------------------------------------------------------
+// Feeds: an input that the caller fetches
+// ---------------------------------------------------------------------------------------------
+//
+// One range is wanted at a time, `want_len` bytes from `want` on; `want` moves on as they come. They land in blocks
+// that are filled from their beginning, so the bytes of a block are always one piece. The reader asks for a small
+// range where it goes and for more and more where it goes on, and for the next one before it runs out, so that a
+// connection is kept busy, but a jump costs little.
+
+typedef struct feed feed_t;
+
+#if !defined(__EMSCRIPTEN__)
+#define FEED_BLOCK  65536
+#define FEED_BLOCKS 256 // 16 MiB, so that a file with its sound far from its pictures is not fetched twice
+#define FEED_LEAST  ((int64_t)128 << 10)
+#define FEED_MOST   ((int64_t)2 << 20)
+
+typedef struct feed_block {
+    int64_t at; // a multiple of FEED_BLOCK
+    int64_t have;
+    uint64_t used;
+    uint8_t *data;
+} feed_block_t;
+
+// Held by its handle and by its reader. `lock` is a leaf: nothing else is taken under it.
+struct feed {
+    pion_ffmpeg_lock_t lock;
+    pion_ffmpeg_cond_t cond; // both sides wait on it
+    int refs;
+    int taken;      // it has or had its reader
+    int32_t status; // why it is over; 0 = it is not
+    int64_t size;
+    int32_t timeout_ms;
+    int64_t want, want_len;
+    int64_t ahead;  // length of the last range asked for
+    uint64_t given; // counts what came and was wanted
+    uint64_t clock;
+    int n_blocks;
+    feed_block_t blocks[FEED_BLOCKS];
+};
+
+static void feed_drop(feed_t *f) {
+    pion_ffmpeg_lock(&f->lock);
+    int refs = --f->refs;
+    pion_ffmpeg_unlock(&f->lock);
+    if (refs > 0) {
+        return;
+    }
+    for (int i = 0; i < f->n_blocks; i++) {
+        free(f->blocks[i].data);
+    }
+    pion_ffmpeg_cond_free(&f->cond);
+    pion_ffmpeg_lock_free(&f->lock);
+    free(f);
+}
+
+// The first reason stays.
+static void feed_over(feed_t *f, int32_t status) {
+    if (f->status == 0) {
+        f->status = status;
+        f->want_len = 0;
+        pion_ffmpeg_cond_broadcast(&f->cond);
+    }
+}
+
+static void feed_stop(feed_t *f, int32_t status) {
+    pion_ffmpeg_lock(&f->lock);
+    feed_over(f, status);
+    pion_ffmpeg_unlock(&f->lock);
+}
+
+static int32_t feed_take(feed_t *f) {
+    pion_ffmpeg_lock(&f->lock);
+    int32_t st = f->taken ? PION_FFMPEG_E_BAD_ARG : f->status;
+    if (st == 0) {
+        f->taken = 1;
+        f->refs++;
+    }
+    pion_ffmpeg_unlock(&f->lock);
+    return st;
+}
+
+static feed_block_t *feed_block(feed_t *f, int64_t pos) {
+    int64_t at = pos - pos % FEED_BLOCK;
+    for (int i = 0; i < f->n_blocks; i++) {
+        if (f->blocks[i].at == at) {
+            return &f->blocks[i];
+        }
+    }
+    return NULL;
+}
+
+// The first byte at or behind `pos` that is not here, `end` when there is none before it. Of a block that is not
+// here at all, that is its first byte.
+static int64_t feed_gap(feed_t *f, int64_t pos, int64_t end) {
+    while (pos < end) {
+        int64_t at = pos - pos % FEED_BLOCK;
+        const feed_block_t *b = feed_block(f, pos);
+        int64_t have = b == NULL ? 0 : b->have;
+        if (have < FEED_BLOCK) {
+            return FFMIN(at + have, end);
+        }
+        pos = at + FEED_BLOCK;
+    }
+    return end;
+}
+
+static void feed_want(feed_t *f, int64_t from) {
+    int goes_on = from > 0 && feed_block(f, from - 1) != NULL;
+    f->ahead = goes_on ? FFMIN(f->ahead * 2, FEED_MOST) : FEED_LEAST;
+    int64_t end = f->size - from < f->ahead ? f->size : from + f->ahead;
+    // Up to the next piece that is here.
+    for (int64_t at = from - from % FEED_BLOCK + FEED_BLOCK; at < end; at += FEED_BLOCK) {
+        if (feed_block(f, at) != NULL) {
+            end = at;
+        }
+    }
+    f->want = from;
+    f->want_len = end - from;
+    pion_ffmpeg_cond_broadcast(&f->cond);
+}
+
+// Bytes from `pos` (inside the input) on, at least one, or why there are none. Waits for them.
+static int32_t feed_get(feed_t *f, int64_t pos, uint8_t *buf, int size) {
+    pion_ffmpeg_lock(&f->lock);
+    int64_t since = av_gettime_relative();
+    uint64_t given = f->given;
+    int32_t n = 0;
+    for (;;) {
+        feed_block_t *b = feed_block(f, pos);
+        int64_t in = pos % FEED_BLOCK;
+        if (b != NULL && b->have > in) {
+            n = (int32_t)FFMIN(b->have - in, size);
+            memcpy(buf, b->data + in, (size_t)n);
+            b->used = ++f->clock;
+            break;
+        }
+        if (f->status != 0) {
+            n = f->status;
+            break;
+        }
+        int64_t from = b == NULL ? pos - in : b->at + b->have;
+        if (f->want_len == 0 || from < f->want || from - f->want >= FFMIN(f->want_len, FEED_LEAST)) {
+            feed_want(f, from);
+        }
+        int64_t now = av_gettime_relative();
+        if (f->given != given) {
+            given = f->given;
+            since = now;
+        }
+        int64_t left = f->timeout_ms - (now - since) / 1000;
+        if (left <= 0) {
+            feed_over(f, PION_FFMPEG_E_FEED_TIMEOUT);
+            continue;
+        }
+        pion_ffmpeg_cond_wait_for(&f->cond, &f->lock, (int32_t)left);
+    }
+    if (n > 0 && f->status == 0 && f->want_len == 0 && f->ahead > FEED_LEAST) {
+        int64_t half = pos + f->ahead / 2;
+        int64_t gap = feed_gap(f, pos + n, half < f->size ? half : f->size);
+        if (gap < half && gap < f->size) {
+            feed_want(f, gap);
+        }
+    }
+    pion_ffmpeg_unlock(&f->lock);
+    return n;
+}
+
+// A block for `at`, in place of the one that was not used for longest once there are enough. NULL without memory.
+static feed_block_t *feed_new_block(feed_t *f, int64_t at) {
+    feed_block_t *b = &f->blocks[0];
+    if (f->n_blocks < FEED_BLOCKS) {
+        b = &f->blocks[f->n_blocks];
+        b->data = malloc(FEED_BLOCK);
+        if (b->data == NULL) {
+            return NULL;
+        }
+        f->n_blocks++;
+    } else {
+        for (int i = 1; i < f->n_blocks; i++) {
+            b = f->blocks[i].used < b->used ? &f->blocks[i] : b;
+        }
+    }
+    b->at = at;
+    b->have = 0;
+    return b;
+}
+
+int64_t pion_ffmpeg_feed_new(int64_t size, int32_t timeout_ms) {
+    if (size <= 0 || size > INT64_MAX - FEED_MOST || timeout_ms <= 0) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    feed_t *f = calloc(1, sizeof(*f));
+    if (f == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    f->refs = 1;
+    f->size = size;
+    f->timeout_ms = timeout_ms;
+    f->ahead = FEED_LEAST;
+    if (!pion_ffmpeg_lock_init(&f->lock)) {
+        free(f);
+        return PION_FFMPEG_E_NOMEM;
+    }
+    if (!pion_ffmpeg_cond_init(&f->cond)) {
+        pion_ffmpeg_lock_free(&f->lock);
+        free(f);
+        return PION_FFMPEG_E_NOMEM;
+    }
+    int64_t h = publish(f, PION_FFMPEG_SLOT_FEED);
+    if (h <= 0) {
+        feed_drop(f);
+    }
+    return h;
+}
+
+int32_t pion_ffmpeg_feed_next(int64_t h, int64_t *range) {
+    if (range == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    pion_ffmpeg_slot_t *s = pin(h, PION_FFMPEG_SLOT_FEED);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    feed_t *f = s->obj;
+    pion_ffmpeg_lock(&f->lock);
+    while (f->status == 0 && f->want_len == 0) {
+        pion_ffmpeg_cond_wait(&f->cond, &f->lock);
+    }
+    range[0] = f->want;
+    range[1] = f->want_len;
+    int32_t wanted = f->status == 0;
+    pion_ffmpeg_unlock(&f->lock);
+    unpin(s);
+    return wanted;
+}
+
+int32_t pion_ffmpeg_feed_give(int64_t h, int64_t offset, const uint8_t *data, int64_t len) {
+    if (offset < 0 || len < 0 || (data == NULL && len > 0)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    pion_ffmpeg_slot_t *s = pin(h, PION_FFMPEG_SLOT_FEED);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    feed_t *f = s->obj;
+    int32_t taken = 0;
+    pion_ffmpeg_lock(&f->lock);
+    if (offset > f->size || len > f->size - offset) {
+        taken = PION_FFMPEG_E_BAD_ARG;
+    } else if (f->want_len > 0 && offset <= f->want && len > f->want - offset) {
+        data += f->want - offset;
+        len = FFMIN(len - (f->want - offset), f->want_len);
+        while (len > 0) {
+            int64_t in = f->want % FEED_BLOCK;
+            feed_block_t *b = feed_block(f, f->want);
+            if (b == NULL && in == 0) {
+                b = feed_new_block(f, f->want);
+            }
+            if (b == NULL) {
+                feed_over(f, PION_FFMPEG_E_NOMEM);
+                break;
+            }
+            int64_t n = FFMIN(FEED_BLOCK - in, len);
+            memcpy(b->data + in, data, (size_t)n);
+            b->have = in + n;
+            b->used = ++f->clock;
+            data += n;
+            len -= n;
+            f->want += n;
+            f->want_len -= n;
+            taken = 1;
+        }
+        f->given++;
+        pion_ffmpeg_cond_broadcast(&f->cond);
+    }
+    pion_ffmpeg_unlock(&f->lock);
+    unpin(s);
+    return taken;
+}
+
+int32_t pion_ffmpeg_feed_fail(int64_t h) {
+    pion_ffmpeg_slot_t *s = pin(h, PION_FFMPEG_SLOT_FEED);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    feed_stop(s->obj, PION_FFMPEG_E_FEED_FAILED);
+    unpin(s);
+    return 0;
+}
+
+int32_t pion_ffmpeg_feed_close(int64_t h) {
+    pion_ffmpeg_slot_t *s = pin(h, PION_FFMPEG_SLOT_FEED);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    feed_stop(s->obj, PION_FFMPEG_E_FEED_CLOSED); // ends the calls that unpublish waits for
+    unpin(s);
+    int32_t rc = 0;
+    feed_t *f = unpublish(h, PION_FFMPEG_SLOT_FEED, &rc);
+    if (f != NULL) {
+        feed_drop(f);
+    }
+    return rc;
+}
+#endif
+
 typedef struct reader {
     AVFormatContext *fmt;
-    AVIOContext *io; // from memory only
+    AVIOContext *io; // from memory or a feed only
+    feed_t *feed;    // instead of `mem`; immutable while published
+    int32_t lost;    // why the feed gave no more when something was needed: every later call says it again
     uint8_t *mem;
     int64_t mem_len;
     int64_t mem_pos;
@@ -679,10 +1044,35 @@ static int64_t mem_seek(void *opaque, int64_t offset, int whence) {
     return r->mem_pos;
 }
 
+#if !defined(__EMSCRIPTEN__)
+static int feed_read(void *opaque, uint8_t *buf, int size) {
+    reader_t *r = opaque;
+    if (r->lost != 0) {
+        return AVERROR(EIO); // of a file that lacks a piece nothing behind it is worth having
+    }
+    if (r->mem_pos >= r->mem_len) {
+        return AVERROR_EOF;
+    }
+    int n = feed_get(r->feed, r->mem_pos, buf, size);
+    if (n < 0) {
+        r->lost = n;
+        return AVERROR(EIO);
+    }
+    r->mem_pos += n;
+    return n;
+}
+#endif
+
 static void reader_free(reader_t *r) {
     if (r == NULL) {
         return;
     }
+#if !defined(__EMSCRIPTEN__)
+    if (r->feed != NULL) {
+        feed_stop(r->feed, PION_FFMPEG_E_FEED_CLOSED);
+        feed_drop(r->feed);
+    }
+#endif
     avcodec_free_context(&r->video.ctx);
     for (int i = 0; i < r->n_audio; i++) {
         avcodec_free_context(&r->audio[i].ctx);
@@ -829,7 +1219,7 @@ static int32_t check_reader_cfg(const int64_t *cfg) {
     return 0;
 }
 
-// Opens `url`, or `r->mem` when it is NULL.
+// Opens `url`, or `r->feed` or `r->mem` when it is NULL.
 static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     r->video.index = -1;
     r->audio[0].index = -1;
@@ -853,7 +1243,11 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
         if (buffer == NULL) {
             return PION_FFMPEG_E_NOMEM;
         }
-        r->io = avio_alloc_context(buffer, 32768, 0, r, mem_read, NULL, mem_seek);
+        int (*from)(void *, uint8_t *, int) = mem_read;
+#if !defined(__EMSCRIPTEN__)
+        from = r->feed != NULL ? feed_read : from;
+#endif
+        r->io = avio_alloc_context(buffer, 32768, 0, r, from, NULL, mem_seek);
         if (r->io == NULL) {
             av_free(buffer);
             return PION_FFMPEG_E_NOMEM;
@@ -958,7 +1352,49 @@ int64_t pion_ffmpeg_reader_open_bytes(const uint8_t *data, int64_t len, const in
     return publish_reader(r, reader_start(r, NULL, cfg));
 }
 
+#if !defined(__EMSCRIPTEN__)
+int64_t pion_ffmpeg_reader_open_feed(int64_t feed, const int64_t *cfg) {
+    int32_t st = check_reader_cfg(cfg);
+    if (st == 0) {
+        st = begin();
+    }
+    if (st != 0) {
+        return st;
+    }
+    reader_t *r = calloc(1, sizeof(*r));
+    if (r == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    pion_ffmpeg_slot_t *s = pin(feed, PION_FFMPEG_SLOT_FEED);
+    st = s == NULL ? PION_FFMPEG_E_BAD_HANDLE : feed_take(s->obj);
+    if (st == 0) {
+        r->feed = s->obj;
+        r->mem_len = r->feed->size;
+    }
+    if (s != NULL) {
+        unpin(s); // the reader holds the feed by itself: closing its handle must not wait for the reader
+    }
+    if (st != 0) {
+        free(r);
+        return st;
+    }
+    st = reader_start(r, NULL, cfg);
+    return publish_reader(r, r->lost != 0 ? r->lost : st); // demuxers take a lost piece for the end
+}
+#endif
+
 int32_t pion_ffmpeg_reader_close(int64_t h) {
+#if !defined(__EMSCRIPTEN__)
+    // A read that waits for its feed ends now, not after the feed's timeout.
+    pion_ffmpeg_slot_t *s = pin(h, PION_FFMPEG_SLOT_READER);
+    if (s != NULL) {
+        reader_t *r = s->obj;
+        if (r->feed != NULL) {
+            feed_stop(r->feed, PION_FFMPEG_E_BAD_HANDLE);
+        }
+        unpin(s);
+    }
+#endif
     int32_t rc = 0;
     reader_free(unpublish(h, PION_FFMPEG_SLOT_READER, &rc));
     return rc;
@@ -1687,6 +2123,10 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             return over ? 0 : AVERROR_BUG;
         }
         int rc = av_read_frame(r->fmt, r->pkt);
+        if (r->lost != 0) { // whatever the demuxer makes of it: an end, or a packet that is cut short
+            av_packet_unref(r->pkt);
+            return r->lost;
+        }
         if (rc == AVERROR_EOF) {
             r->eof = 1;
             for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
@@ -1803,6 +2243,7 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
     }
     r->eof = 0;
     r->skip_us = pos_us;
+    rc = r->lost != 0 ? r->lost : rc;
     release(s);
     return rc < 0 ? status_of(rc) : 0;
 }

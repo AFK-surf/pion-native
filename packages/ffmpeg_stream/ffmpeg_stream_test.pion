@@ -60,6 +60,7 @@ fn error_text[T](r : Result[T, StreamError]) -> String {
 fn film(format : String, width : Int, height : Int, seconds : Int, pictures : Bool = true, sound : Bool = true, from_s : Int = 0) -> Bytes {
   let options : Array[(String, String)] = match format {
     "mpegts" => [("mpegts_flags", "+pat_pmt_at_frames"), ("output_ts_offset", from_s.to_string())]
+    "mp4" if !pictures => [("movflags", "+empty_moov+default_base_moof"), ("frag_duration", "1000000")]
     "mp4" => [("movflags", "+frag_keyframe+empty_moov+default_base_moof")]
     _ => []
   }
@@ -387,7 +388,7 @@ fn put_parts(site : Site, name : String, parts : Array[Bytes], ending : String) 
 fn media(s : String) -> Media {
   match good(parse_playlist(ROOT, text(s), []), "parse") {
     Segments(m) => m
-    Menu(_) => panic("a menu")
+    _ => panic("no list of segments")
   }
 }
 
@@ -432,7 +433,7 @@ test "the examples of RFC 8216, section 8" {
     "8.6",
   ) {
     Menu(m) => m
-    Segments(_) => panic("8.6 is a menu")
+    _ => panic("8.6 is a menu")
   }
   expect(menu.qualities.length() == 4 && menu.sounds.length() == 3, "8.6 counts")
   expect(menu.qualities[1].url == "https://media.example.com/show/mid/video-only.m3u8", "8.6 address")
@@ -491,16 +492,8 @@ test "playlists that break a rule which changes nothing are played" {
   let data = text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,CLOSED-CAPTIONS=NONE\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000,SUBTITLES=\"none\"\nb.m3u8\n")
   match good(parse_playlist(ROOT, data, []), "a menu") {
     Menu(m) => expect(m.qualities.length() == 2, "\{m.qualities.length()} qualities")
-    Segments(_) => panic("no menu")
+    _ => panic("no menu")
   }
-}
-
-test "DASH is not HLS" {
-  let mpd = "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\"><Period/></MPD>"
-  for list in [mpd, "\u{FEFF}" + mpd, "<?xml version=\"1.0\"?>\n" + mpd, "\n <?xml version=\"1.0\"?><d:MPD xmlns:d=\"urn:mpeg:dash:schema:mpd:2011\"/>"] {
-    expect(refused(list) == "not supported: DASH", refused(list))
-  }
-  expect(refused("<html></html>").starts_with("the playlist is damaged"), "a page is no playlist")
 }
 
 test "a name from the address of the first playlist holds in the others" {
@@ -1224,8 +1217,7 @@ fn live_list(name : String, from : Int, to : Int, ended : Bool = false, extinf :
 }
 
 fn ask_at(s : Stream, now : Int64) -> Option[Ask] {
-  s.pump()
-  match s.state.with_lock(fn(st) { st.plan(now) }) {
+  match s.look(now) {
     Ask(a) => Some(a)
     _ => None
   }
@@ -1812,5 +1804,740 @@ test "live: playlists that contradict each other are taken or refused, never a c
     }
     let _ = round
     s.close()
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DASH
+// ---------------------------------------------------------------------------------------------
+
+/// A film in pieces as DASH has them, and when each begins; the last entry of `times` is the end.
+struct Track {
+  whole : Bytes
+  init : Bytes
+  parts : Array[Bytes]
+  times : Array[Int64]
+}
+
+fn track(whole : Bytes, end : Int64) -> Track {
+  let all = cut_mp4(whole)
+  let times : Array[Int64] = []
+  for i in 1..<all.length() {
+    let (at, _) = some(box_at(all[i], ["moof", "traf", "tfdt"]))
+    times.push(if all[i][at].to_int() == 1 { number_at(all[i], at + 4, 8) } else { number_at(all[i], at + 4, 4) })
+  }
+  times.push(end)
+  Track::{ whole, init: all[0], parts: part(all, 1, all.length(), []), times }
+}
+
+/// The ways to say where segments are.
+enum Way4 {
+  Numbers
+  Times
+  List
+  Index
+}
+
+fn joined(list : Array[Bytes]) -> Bytes {
+  let mut n = 0
+  for b in list {
+    n = n + b.length()
+  }
+  let out = Bytes::new(n)
+  let mut at = 0
+  for b in list {
+    for i in 0..<b.length() {
+      out[at + i] = b[i]
+    }
+    at = at + b.length()
+  }
+  out
+}
+
+/// The index of a file (`sidx`), whose segments follow it.
+fn sidx(t : Track, unit : Int) -> Bytes {
+  let out : Array[Int] = []
+  let put = fn(v : Int64, bytes : Int) {
+    for i in 0..<bytes {
+      out.push((v >> (8 * (bytes - 1 - i)) & 255L).to_int())
+    }
+  }
+  put((44 + 12 * t.parts.length() - 12).to_int64(), 4)
+  for c in [115, 105, 100, 120, 0, 0, 0, 0] {
+    out.push(c)
+  }
+  put(1L, 4)
+  put(unit.to_int64(), 4)
+  put(t.times[0], 4)
+  put(0L, 4)
+  put(t.parts.length().to_int64(), 4)
+  for i, p in t.parts {
+    put(p.length().to_int64(), 4)
+    put(t.times[i + 1] - t.times[i], 4)
+    put(2415919104L, 4)
+  }
+  let all = Bytes::new(out.length())
+  for i, v in out {
+    all[i] = v.to_byte()
+  }
+  all
+}
+
+/// Puts the pieces of `t` on the server, and gives the element that says where they are.
+fn Site::put_track(self : Site, way : Way4, name : String, t : Track, unit : Int, offset : Int64 = 0L) -> String {
+  self.put(name + "-i.mp4", t.init)
+  let head = "timescale=\"\{unit}\" presentationTimeOffset=\"\{offset}\""
+  match way {
+    Numbers => {
+      for i, p in t.parts {
+        self.put("\{name}-00\{i + 3}.m4s", p)
+      }
+      "<SegmentTemplate \{head} duration=\"\{unit}\" startNumber=\"3\" initialization=\"$RepresentationID$-i.mp4\" media=\"$RepresentationID$-$Number%03d$.m4s\"/>"
+    }
+    Times => {
+      let mut line = ""
+      for i, p in t.parts {
+        self.put("\{name}-t\{t.times[i]}.m4s", p)
+        line = line + "<S t=\"\{t.times[i]}\" d=\"\{t.times[i + 1] - t.times[i]}\"/>"
+      }
+      "<SegmentTemplate \{head} initialization=\"$RepresentationID$-i.mp4\" media=\"$RepresentationID$-t$Time$.m4s\"><SegmentTimeline>\{line}</SegmentTimeline></SegmentTemplate>"
+    }
+    List => {
+      let mut line = ""
+      for i, p in t.parts {
+        self.put("\{name}-l\{i}.m4s", p)
+        line = line + "<SegmentURL media=\"\{name}-l\{i}.m4s\"/>"
+      }
+      "<SegmentList \{head} duration=\"\{unit}\"><Initialization sourceURL=\"\{name}-i.mp4\"/>\{line}</SegmentList>"
+    }
+    Index => {
+      let index = sidx(t, unit)
+      let from = t.init.length()
+      self.put(name + ".mp4", joined(part([t.init, index], 0, 2, t.parts)))
+      "<BaseURL>\{name}.mp4</BaseURL><SegmentBase \{head} indexRange=\"\{from}-\{from + index.length() - 1}\"><Initialization range=\"0-\{from - 1}\"/></SegmentBase>"
+    }
+  }
+}
+
+fn manifest(attributes : String, inside : String) -> String {
+  "<?xml version=\"1.0\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" profiles=\"urn:mpeg:dash:profile:full:2011\" minBufferTime=\"PT1S\" \{attributes}>\{inside}</MPD>"
+}
+
+fn picture_set(id : String, where_ : String, width : Int = 64, height : Int = 48, bandwidth : Int = 500000) -> String {
+  "<AdaptationSet mimeType=\"video/mp4\"><Representation id=\"\{id}\" bandwidth=\"\{bandwidth}\" width=\"\{width}\" height=\"\{height}\" frameRate=\"25\" codecs=\"mp4v.20.9\">\{where_}</Representation></AdaptationSet>"
+}
+
+fn sound_set(id : String, where_ : String, lang : String = "en", role : String = "main") -> String {
+  "<AdaptationSet mimeType=\"audio/mp4\" lang=\"\{lang}\"><Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"\{role}\"/><Representation id=\"\{id}\" bandwidth=\"64000\" codecs=\"mp4a.40.2\" audioSamplingRate=\"48000\">\{where_}</Representation></AdaptationSet>"
+}
+
+let PICTURE_UNIT : Int = 12800
+
+fn sound_track(seconds : Int) -> Track {
+  let whole = film("mp4", 64, 48, seconds, pictures=false)
+  // Whole frames, and one more, with which the encoder begins.
+  track(whole, ((seconds * 48000 + 2047) / 1024 * 1024).to_int64())
+}
+
+fn picture_track(seconds : Int, width : Int = 64, height : Int = 48) -> Track {
+  track(film("mp4", width, height, seconds, sound=false), (seconds * PICTURE_UNIT).to_int64())
+}
+
+test "DASH: the film it was, in each of the four ways to list segments" {
+  let v = picture_track(5)
+  let a = sound_track(5)
+  expect(v.parts.length() == 5 && v.times[1] == 12800L, "\{v.parts.length()} segments, the second at \{v.times[1]}")
+  expect(a.parts.length() >= 5, "\{a.parts.length()} segments of sound")
+  let pictures = read_file(v.whole, ffmpeg::read_options()).pictures
+  let sounds = read_file(a.whole, ffmpeg::read_options()).sounds
+  let mut first = 0L
+  for i, way in [Way4::Numbers, Way4::Times, Way4::List, Way4::Index] {
+    let what = "way \{i}"
+    let site = Site::new()
+    // The sound is cut where its frames end, so only the clock within says the times to a tick.
+    let inside = "<Period>" + picture_set("v", site.put_track(way, "v", v, PICTURE_UNIT)) + sound_set("a", site.put_track(way, "a", a, 48000)) + "</Period>"
+    site.put("index.m3u8", text(manifest("type=\"static\" mediaPresentationDuration=\"PT5S\"", inside)))
+    let (s, r) = open(site, options())
+    let info = good(r.info(), "info")
+    expect(!info.is_live && info.from_us == 0L && info.duration_us == 5000000L, "\{what}: \{info.duration_us} long")
+    expect(info.qualities.length() == 1 && info.qualities[0].width == 64 && info.qualities[0].frames_per_1000_s == 25000L, what + ": quality")
+    expect(info.sounds.length() == 1 && info.sounds[0].language == "en", what + ": sound")
+    let seen = read_all(site, s, r)
+    in_order(seen, what)
+    same_pictures(seen.pictures, pictures, 0L, what)
+    if i == 0 {
+      first = seen.sounds[0].pts_us - sounds[0].pts_us
+      expect(first.abs() < 50000L, "sound from \{seen.sounds[0].pts_us}")
+    }
+    expect((seen.sounds[0].pts_us - sounds[0].pts_us - first).abs() <= 25L, "\{what}: sound from \{seen.sounds[0].pts_us}")
+    for at in [3210000L, 0L, 4990000L] {
+      s.seek(at)
+      let after = read_all(site, s, r)
+      same_pictures(after.pictures, part(pictures, (at / 40000L).to_int(), 125, []), 0L, "\{what} from \{at}")
+      let begin = after.sounds[0]
+      expect((begin.pts_us - at).abs() <= 22000L, "\{what}: sound of \{at} from \{begin.pts_us}")
+    }
+    s.close()
+  }
+}
+
+/// How many samples were heard.
+fn samples(seen : Seen) -> Int {
+  let mut n = 0
+  for a in seen.sounds {
+    n = n + a.samples
+  }
+  n
+}
+
+test "DASH: periods of other sizes and clocks, cut where they end" {
+  let v = picture_track(5)
+  let a = sound_track(5)
+  let w = picture_track(2, width=96, height=32)
+  let b = sound_track(2)
+  let site = Site::new()
+  let period = fn(id : String, attributes : String, x : Track, y : Track, from_s : Int) -> String {
+    let pictures = site.put_track(Way4::Times, "v" + id, x, PICTURE_UNIT, offset=(from_s * PICTURE_UNIT).to_int64())
+    let sound = site.put_track(Way4::Times, "a" + id, y, 48000, offset=(from_s * 48000).to_int64())
+    let size = if x.parts.length() == 2 { (96, 32) } else { (64, 48) }
+    "<Period id=\"\{id}\" \{attributes}>" + picture_set("v" + id, pictures, width=size.0, height=size.1) + sound_set("a" + id, sound) + "</Period>"
+  }
+  // The first ends within a segment, the third begins two seconds into its file, and an empty one shows nothing.
+  let inside = period("1", "duration=\"PT1.52S\"", v, a, 0) +
+  period("2", "duration=\"PT2S\"", w, b, 0) +
+  period("3", "duration=\"PT0S\"", w, b, 0) +
+  period("4", "duration=\"PT2S\"", v, a, 2)
+  site.put("index.m3u8", text(manifest("type=\"static\"", inside)))
+  let (s, r) = open(site, options())
+  expect(some(s.info()).duration_us == 5520000L, "\{some(s.info()).duration_us} long")
+  let seen = read_all(site, s, r)
+  in_order(seen, "periods")
+  let main = read_file(v.whole, ffmpeg::read_options()).pictures
+  let spot = read_file(w.whole, ffmpeg::read_options()).pictures
+  expect(seen.pictures.length() == 138, "\{seen.pictures.length()} pictures")
+  same_pictures(part(seen.pictures, 0, 38, []), part(main, 0, 38, []), 0L, "the first")
+  same_pictures(part(seen.pictures, 38, 88, []), spot, 1520000L, "the second")
+  same_pictures(part(seen.pictures, 88, 138, []), part(main, 50, 100, []), 1520000L, "the last")
+  // Sound comes in frames of 1024 samples, and the ones at a border may be left out.
+  expect((samples(seen) - 264960).abs() <= 3 * 1024, "\{samples(seen)} samples")
+  for a in site.asked {
+    expect(!a.ends_with("/v1-t25600.m4s") && !a.ends_with("/v4-t12800.m4s"), "asked for " + a)
+  }
+  for c in [(1510000L, 37, 64), (1520000L, 38, 96), (3530000L, 88, 64)] {
+    s.seek(c.0)
+    let after = read_all(site, s, r)
+    expect(after.pictures.length() == 138 - c.1 && after.pictures[0].width == c.2, "\{after.pictures.length()} from \{c.0}")
+    expect(after.pictures[0].pts_us == seen.pictures[c.1].pts_us, "from \{c.0}")
+  }
+  s.close()
+}
+
+/// Two sizes and two languages.
+fn two_of_each(site : Site, large_way : Way4) -> (Track, Track) {
+  let small = picture_track(6)
+  let large = picture_track(6, width=128, height=96)
+  let a = sound_track(6)
+  let of_way = fn(id : String, t : Track, width : Int, height : Int, bandwidth : Int, way : Way4) -> String {
+    picture_set(id, site.put_track(way, id, t, PICTURE_UNIT), width~, height~, bandwidth~)
+  }
+  let inside = "<Period>" +
+  of_way("s", small, 64, 48, 500000, Way4::Numbers) +
+  of_way("l", large, 128, 96, 2000000, large_way) +
+  sound_set("de", site.put_track(Way4::Times, "de", a, 48000), lang="de", role="dub") +
+  sound_set("en", site.put_track(Way4::Times, "en", a, 48000)) +
+  "</Period>"
+  site.put("index.m3u8", text(manifest("type=\"static\" mediaPresentationDuration=\"PT6S\"", inside)))
+  (small, large)
+}
+
+test "DASH: another quality and another sound" {
+  for way in [Way4::Times, Way4::Index] {
+    let site = Site::new()
+    let (small, large) = two_of_each(site, way)
+    let (s, r) = open(site, StreamOptions::{ ..options(), ahead: 2, bandwidth: 600000L })
+    let info = good(r.info(), "info")
+    expect(info.quality == 0 && info.qualities.length() == 2 && info.qualities[0].bandwidth == 564000L, "begins small")
+    expect(info.sounds.length() == 2 && info.sounds[0].name == "de dub", "sounds")
+    let all = Seen::{ pictures: [], sounds: [] }
+    while all.pictures.length() < 10 {
+      all.take(some(good(r.read_frame(), "read")))
+    }
+    good(s.pick_quality(1), "pick")
+    good(s.pick_sound(0), "pick a sound")
+    play_out(site, s, ffmpeg::Bell::now_ms(), r, all)
+    in_order(all, "switch")
+    let x = read_file(small.whole, ffmpeg::read_options()).pictures
+    let y = read_file(large.whole, ffmpeg::read_options()).pictures
+    let mut turned = 0
+    while turned < all.pictures.length() && all.pictures[turned].width == 64 {
+      turned = turned + 1
+    }
+    expect(turned == 25 || turned == 50, "large from picture \{turned}")
+    same_pictures(all.pictures, part(x, 0, turned, part(y, turned, 150, [])), 0L, "switch")
+    expect((samples(all) - 288000).abs() <= 1024, "\{samples(all)} samples")
+    let mut german = false
+    for a in site.asked {
+      german = german || a.contains("/de-t")
+    }
+    expect(german && r.quality() == 1, "the other sound")
+    s.close()
+  }
+}
+
+let BORN : String = "2026-12-25T10:00:00Z"
+
+/// A stream at which it is `at_us` in the film when the clock here says `now`.
+fn open_live(site : Site, at_us : Int64, now : Int64, o : StreamOptions) -> Stream {
+  let s = good(Stream::open(ROOT, o), "open")
+  s.state.with_lock(fn(st) { st.unix_us = some(parse_date(BORN)) + at_us - now * 1000L })
+  site.serve_at(s, now)
+  s
+}
+
+fn asked_last(site : Site, name : String) -> Bool {
+  site.asked[site.asked.length() - 1].ends_with("/" + name)
+}
+
+test "DASH live: numbers alone, and the clock says what is there" {
+  let v = picture_track(16)
+  let site = Site::new()
+  let inside = "<Period start=\"PT0S\">" + picture_set("v", "<SegmentTemplate timescale=\"10\" duration=\"10\" startNumber=\"1\" initialization=\"v-i.mp4\" media=\"v$Number$.m4s\"/>") + "</Period>"
+  site.put("v-i.mp4", v.init)
+  for i, p in v.parts {
+    site.put("v\{i + 1}.m4s", p)
+  }
+  site.put("index.m3u8", text(manifest("type=\"dynamic\" availabilityStartTime=\"\{BORN}\" timeShiftBufferDepth=\"PT4S\"", inside)))
+  let t = ffmpeg::Bell::now_ms()
+  // Half a second is left for clocks that differ: nine segments are there, and the first five are gone.
+  let s = open_live(site, 10300000L, t, options())
+  let info = some(s.info())
+  expect(info.is_live && info.from_us == 0L && info.duration_us == 4000000L, "\{info.from_us}..\{info.duration_us}")
+  expect(site.asked[2].ends_with("/v7.m4s") || site.asked[1].ends_with("/v7.m4s"), "from the third last: " + site.asked[1])
+  expect(asked_last(site, "v9.m4s"), "up to the last")
+  expect(ask_at(s, t + 199L) is None, "not before it is there")
+  site.serve_at(s, t + 201L)
+  expect(asked_last(site, "v10.m4s"), "the tenth in time")
+  site.serve_at(s, t + 2201L)
+  expect(asked_last(site, "v12.m4s"), "two more")
+  let info = some(s.info())
+  expect(info.from_us == 3000000L && info.duration_us == 7000000L, "\{info.from_us}..\{info.duration_us}")
+  let r = good(s.reader(), "reader")
+  let seen = Seen::{ pictures: [], sounds: [] }
+  play_to(site, s, t + 2201L, r, seen, 5960000L)
+  let want = read_file(v.whole, ffmpeg::read_options()).pictures
+  same_pictures(seen.pictures, part(want, 150, 150 + seen.pictures.length(), []), -5000000L, "live")
+  let mut manifests = 0
+  for a in site.asked {
+    if a == ROOT {
+      manifests = manifests + 1
+    }
+  }
+  expect(manifests == 1 && s.skipped().is_empty(), "nothing says to load it again")
+  s.close()
+}
+
+fn live_times(v : Track, from : Int, to : Int, kind : String, more : String) -> Bytes {
+  let mut line = ""
+  for i in from..<to {
+    line = line + "<S t=\"\{v.times[i]}\" d=\"\{v.times[i + 1] - v.times[i]}\"/>"
+  }
+  let inside = "<Period id=\"p\" start=\"PT0S\">" + picture_set("v", "<SegmentTemplate timescale=\"12800\" initialization=\"v-i.mp4\" media=\"v-t$Time$.m4s\"><SegmentTimeline>\{line}</SegmentTimeline></SegmentTemplate>") + "</Period>"
+  text(manifest("type=\"\{kind}\" availabilityStartTime=\"\{BORN}\" \{more}", inside))
+}
+
+test "DASH live: a list of times that is loaded again, until the server says it is over" {
+  let v = picture_track(12)
+  let site = Site::new()
+  let _ = site.put_track(Way4::Times, "v", v, PICTURE_UNIT)
+  let again = "minimumUpdatePeriod=\"PT2S\" suggestedPresentationDelay=\"PT2S\""
+  site.put("index.m3u8", live_times(v, 0, 5, "dynamic", again))
+  let t = ffmpeg::Bell::now_ms()
+  let s = open_live(site, 5500000L, t, options())
+  expect(asked_last(site, "v-t51200.m4s") && due(s) == t + 2000L, "the last, and when to look again")
+  expect(site.asked.contains("https://media.example.com/show/v-t38400.m4s") && !site.asked.contains("https://media.example.com/show/v-t25600.m4s"), "two seconds from the end")
+  expect(ask_at(s, t + 1999L) is None, "not before")
+  // The window moves, and what is there keeps its times.
+  site.put("index.m3u8", live_times(v, 3, 8, "dynamic", again))
+  site.serve_at(s, t + 2000L)
+  expect(asked_last(site, "v-t89600.m4s"), "three more")
+  let info = some(s.info())
+  expect(info.from_us == 3000000L && info.duration_us == 8000000L, "\{info.from_us}..\{info.duration_us}")
+  // An older copy says nothing.
+  site.put("index.m3u8", live_times(v, 0, 5, "dynamic", again))
+  site.serve_at(s, t + 4000L)
+  expect(some(s.info()).duration_us == 8000000L, "an older copy")
+  let r = good(s.reader(), "reader")
+  let seen = Seen::{ pictures: [], sounds: [] }
+  read_to(r, seen, 7000000L)
+  site.put("index.m3u8", live_times(v, 0, 12, "static", "mediaPresentationDuration=\"PT12S\""))
+  site.serve_at(s, t + 6000L)
+  expect(!some(s.info()).is_live, "it is over")
+  play_out(site, s, t + 6000L, r, seen)
+  same_pictures(seen.pictures, part(read_file(v.whole, ffmpeg::read_options()).pictures, 75, 300, []), 0L, "live")
+  expect(s.skipped().is_empty() && ask_at(s, t + 99999L) is None, "no holes")
+  s.seek(0L)
+  site.serve_at(s, t + 6000L)
+  expect(some(good(r.read_frame(), "from the beginning")) is Video(_), "all of it can be played now")
+  s.close()
+}
+
+test "DASH live: the time of day from the server" {
+  let v = picture_track(8)
+  let site = Site::new()
+  let _ = site.put_track(Way4::Numbers, "v", v, PICTURE_UNIT)
+  let set = picture_set("v", "<SegmentTemplate timescale=\"1\" duration=\"1\" startNumber=\"3\" initialization=\"v-i.mp4\" media=\"v-$Number%03d$.m4s\"/>")
+  let clock = "<UTCTiming schemeIdUri=\"urn:mpeg:dash:utc:http-xsdate:2014\" value=\"https://time.example.com/now https://b.example.com\"/>"
+  site.put("index.m3u8", text(manifest("type=\"dynamic\" availabilityStartTime=\"\{BORN}\"", "<Period start=\"PT0S\">" + set + "</Period>" + clock)))
+  site.files.set("https://time.example.com/now", text("2026-12-25T10:00:05.700Z\n"))
+  let s = good(Stream::open(ROOT, options()), "open") // the clock here is far off
+  site.answer(s, must_ask(s, "the manifest"))
+  let a = must_ask(s, "the time")
+  expect(a.url == "https://time.example.com/now" && a.kind is Playlist && s.info() is None, a.url)
+  site.answer(s, a)
+  expect(some(s.info()).duration_us == 5000000L, "\{some(s.info()).duration_us}")
+  s.close()
+
+  // Without it the clock here has to do.
+  let s = good(Stream::open(ROOT, options()), "open")
+  let t = ffmpeg::Bell::now_ms()
+  s.state.with_lock(fn(st) { st.unix_us = some(parse_date(BORN)) + 7600000L - t * 1000L })
+  site.answer(s, must_ask(s, "the manifest"))
+  s.fail(must_ask(s, "the time").id, Failure::Stop)
+  expect(some(s.info()).duration_us == 7000000L, "the clock here")
+  s.close()
+
+  // Written into the manifest itself.
+  let said = "<UTCTiming schemeIdUri=\"urn:mpeg:dash:utc:direct:2014\" value=\"2026-12-25T10:00:04.600Z\"/>"
+  site.put("index.m3u8", text(manifest("type=\"dynamic\" availabilityStartTime=\"\{BORN}\"", "<Period start=\"PT0S\">" + set + "</Period>" + said)))
+  let s = good(Stream::open(ROOT, options()), "open")
+  site.serve(s)
+  expect(some(s.info()).duration_us == 4000000L, "as it says")
+  s.close()
+}
+
+test "DASH live: nothing there yet, and sound of its own that begins a little earlier" {
+  let v = picture_track(8)
+  let a = sound_track(8)
+  let site = Site::new()
+  let _ = site.put_track(Way4::Times, "v", v, PICTURE_UNIT)
+  let _ = site.put_track(Way4::Times, "a", a, 48000)
+  let list = fn(from : Int, to : Int) -> Bytes {
+    let line = fn(t : Track, before : Int) -> String {
+      let mut out = ""
+      for i in (from - before).max(0)..<to {
+        out = out + "<S t=\"\{t.times[i]}\" d=\"\{t.times[i + 1] - t.times[i]}\"/>"
+      }
+      out
+    }
+    let of_way = fn(name : String, unit : Int, t : Track, before : Int) -> String {
+      "<SegmentTemplate timescale=\"\{unit}\" initialization=\"\{name}-i.mp4\" media=\"\{name}-t$Time$.m4s\"><SegmentTimeline>\{line(t, before)}</SegmentTimeline></SegmentTemplate>"
+    }
+    let inside = "<Period id=\"p\" start=\"PT0S\">" + picture_set("v", of_way("v", PICTURE_UNIT, v, 0)) + sound_set("a", of_way("a", 48000, a, 1)) + "</Period>"
+    text(manifest("type=\"dynamic\" availabilityStartTime=\"\{BORN}\" minimumUpdatePeriod=\"PT1S\" suggestedPresentationDelay=\"PT30S\"", inside))
+  }
+  site.put("index.m3u8", list(0, 0))
+  let t = ffmpeg::Bell::now_ms()
+  let s = open_live(site, 1000000L, t, options())
+  expect(site.asked.length() == 1 && some(s.info()).duration_us == 0L, "nothing yet")
+  site.put("index.m3u8", list(3, 7))
+  site.serve_at(s, t + 1000L)
+  let info = some(s.info())
+  expect(info.from_us == 0L && info.duration_us >= 4000000L && info.duration_us < 4030000L, "\{info.from_us}..\{info.duration_us}")
+  let r = good(s.reader(), "reader")
+  let seen = Seen::{ pictures: [], sounds: [] }
+  play_to(site, s, t + 1000L, r, seen, 2960000L)
+  in_order(seen, "live")
+  expect(seen.pictures[0].pts_us == 0L && seen.sounds[0].pts_us >= 0L && seen.sounds[0].pts_us < 30000L, "\{seen.pictures[0].pts_us}, sound from \{seen.sounds[0].pts_us}")
+  same_pictures(seen.pictures, part(read_file(v.whole, ffmpeg::read_options()).pictures, 75, 75 + seen.pictures.length(), []), -3000000L, "live")
+  // Back to the beginning, and to a time that has gone meanwhile.
+  site.put("index.m3u8", list(5, 8))
+  site.serve_at(s, t + 2000L)
+  s.seek(0L)
+  site.serve_at(s, t + 2000L)
+  let again = Seen::{ pictures: [], sounds: [] }
+  play_to(site, s, t + 2000L, r, again, 2960000L)
+  expect(again.pictures[0].pts_us == 2000000L && some(s.info()).from_us == 2000000L, "from \{again.pictures[0].pts_us}")
+  s.close()
+}
+
+/// What `parse_film` says against a manifest, "" = nothing.
+fn film_error(xml : String) -> String {
+  match parse_film(ROOT, xml) {
+    Ok(_) => ""
+    Err(e) => e.message()
+  }
+}
+
+test "DASH: what is damaged or cannot be played says so" {
+  let made = "<SegmentTemplate timescale=\"1\" duration=\"2\" media=\"$Number$.m4s\"/>"
+  let of_set = fn(set : String) -> String { manifest("type=\"static\" mediaPresentationDuration=\"PT6S\"", "<Period>\{set}</Period>") }
+  expect(film_error(of_set(picture_set("v", made))) == "", film_error(of_set(picture_set("v", made))))
+  // The same with what may stand in front of it, and with names that have a prefix.
+  let body = of_set(picture_set("v", made))
+  let body = body.slice(body.index_of("<MPD"), body.length())
+  for head in ["\u{feff}", "\n <!-- <MPD> --> ", "<?xml version=\"1.0\"?><!-- a -->\n"] {
+    match good(parse_playlist(ROOT, (head + body).to_bytes(), []), "with a head") {
+      Film(f) => expect(f.periods.length() == 1, "one period")
+      _ => panic("no film: " + head)
+    }
+  }
+  let named = "<d:MPD xmlns:d=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT6S\"><d:Period><d:AdaptationSet mimeType=\"video/mp4\"><d:Representation id=\"v\" bandwidth=\"1\"><d:BaseURL>a.mp4</d:BaseURL></d:Representation></d:AdaptationSet></d:Period></d:MPD>"
+  match good(parse_playlist(ROOT, text(named), []), "with a prefix") {
+    Film(f) => expect(f.periods[0].pictures[0].shape is Whole(_), "a single file")
+    _ => panic("no film")
+  }
+  // What a set says once for all its versions, unless one says otherwise.
+  let shared = of_set("<AdaptationSet mimeType=\"video/mp4\" width=\"1280\" height=\"720\" frameRate=\"50\" codecs=\"avc1.4d401f\">\{made}<Representation id=\"a\" bandwidth=\"1\"/><Representation id=\"b\" bandwidth=\"2\" width=\"1920\" height=\"1080\" frameRate=\"25\"/></AdaptationSet>")
+  let versions = good(parse_film(ROOT, shared), "one size for all").periods[0].pictures
+  expect(versions.length() == 2, "two versions")
+  let (a, b) = (versions[0], versions[1])
+  expect(a.width == 1280 && a.height == 720 && a.frames_per_1000_s == 50000L && a.codecs == "avc1.4d401f", "the set's: \{a.width}x\{a.height}")
+  expect(b.width == 1920 && b.height == 1080 && b.frames_per_1000_s == 25000L, "its own: \{b.width}x\{b.height}")
+  let locked = "<ContentProtection schemeIdUri=\"urn:mpeg:dash:mp4protection:2011\" value=\"cenc\"/>"
+  for c in [
+    ("<AdaptationSet mimeType=\"video/mp4\">\{locked}<Representation id=\"v\" bandwidth=\"1\">\{made}</Representation></AdaptationSet>", "not supported: DRM"),
+    ("<AdaptationSet mimeType=\"video/webm\"><Representation id=\"v\" bandwidth=\"1\">\{made}</Representation></AdaptationSet>", "not supported: DASH with segments that are neither MP4 nor MPEG-TS"),
+    ("<AdaptationSet xmlns:xlink=\"http://www.w3.org/1999/xlink\" xlink:href=\"https://a.example.com/set\"/>", "not supported: a DASH manifest whose parts lie elsewhere"),
+    (picture_set("v", "<SegmentTemplate duration=\"2\"/>"), "the playlist is damaged: a template without addresses"),
+    (picture_set("v", "<SegmentTemplate media=\"a\"/>"), "the playlist is damaged: a template that does not say how long segments are"),
+    (picture_set("v", "<SegmentTemplate timescale=\"0\" duration=\"2\" media=\"a\"/>"), "the playlist is damaged"),
+    (picture_set("v", "<SegmentBase indexRange=\"9-3\"/>"), "the playlist is damaged"),
+    (picture_set("v", ""), "the playlist is damaged: a version that does not say where it is"),
+    ("<AdaptationSet mimeType=\"text/vtt\"><Representation id=\"t\" bandwidth=\"1\"><BaseURL>a.vtt</BaseURL></Representation></AdaptationSet>", "the playlist is damaged: nothing to play"),
+  ] {
+    let got = film_error(of_set(c.0))
+    expect(got.starts_with(c.1), "'\{c.0}': \{got}")
+  }
+  for bad in ["<MPD", "<MPD></MPD>", manifest("type=\"static\"", ""), manifest("type=\"static\"", "<Period start=\"PT9S\"/><Period start=\"PT1S\"/>"), manifest("type=\"static\"", "<Period start=\"PT0S\" duration=\"PT10S\">" + picture_set("v", made) + "</Period><Period start=\"PT10S\" duration=\"PT0S\"/><Period start=\"PT5S\" duration=\"PT9S\"/>")] {
+    expect(film_error(bad).starts_with("the playlist is damaged"), "'\{bad}': \{film_error(bad)}")
+  }
+  // Pictures for winding, and what a player must not take without knowing what it is, are not on the menu.
+  for mark in [
+    "<EssentialProperty schemeIdUri=\"http://dashif.org/guidelines/trickmode\" value=\"1\"/>",
+    "<SupplementalProperty schemeIdUri=\"http://dashif.org/guidelines/trickmode\" value=\"1\"/>",
+    "<EssentialProperty schemeIdUri=\"urn:mpeg:dash:srd:2014\" value=\"0,0,0,1,1,2,2\"/>",
+  ] {
+    let set = "<AdaptationSet mimeType=\"video/mp4\">\{mark}<Representation id=\"w\" bandwidth=\"9\">\{made}</Representation></AdaptationSet>"
+    let ways = good(parse_film(ROOT, of_set(set + picture_set("v", made))), "a plain one too").periods[0].pictures
+    expect(ways.length() == 1 && ways[0].id == "v", "'\{mark}' is on the menu")
+  }
+  let set = "<AdaptationSet mimeType=\"video/mp4\"><EssentialProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:ColourPrimaries\" value=\"1\"/><Representation id=\"w\" bandwidth=\"9\">\{made}</Representation></AdaptationSet>"
+  expect(film_error(of_set(set)) == "", "what colours mean is no reason")
+  // Locked sets are left out where there are others.
+  let two = picture_set("v", made) + "<AdaptationSet mimeType=\"video/mp4\">\{locked}<Representation id=\"w\" bandwidth=\"1\">\{made}</Representation></AdaptationSet>"
+  expect(good(parse_film(ROOT, of_set(two)), "one is open").periods[0].pictures.length() == 1, "one of two")
+}
+
+/// The segments of the pictures of a manifest at `now_us`, from which times count, as when a stream begins.
+fn listing(attributes : String, period : String, template : String, now_us : Int64) -> Result[Listing, StreamError] {
+  let xml = manifest(attributes, "<Period \{period}>" + picture_set("v", template) + "</Period>")
+  let (d, _) = dash_of(good(parse_film(ROOT, xml), "manifest"), 0L)
+  Dash::{ ..d, origin_us: now_us.max(0L) }.segments("v0", 0L, now_us)
+}
+
+test "DASH: billions of segments in a few letters cost nothing" {
+  let line = fn(s : String, more : String) -> String {
+    "<SegmentTemplate \{more} media=\"$Number$\"><SegmentTimeline>\{s}</SegmentTimeline></SegmentTemplate>"
+  }
+  let whole = "type=\"static\""
+  let second = "start=\"PT0S\" duration=\"PT1S\""
+  let l = good(listing(whole, second, line("<S t=\"0\" d=\"1\" r=\"2000000000\"/>", "timescale=\"1\""), 0L), "behind the end").list
+  expect(l.length() == 1 && l[0].place.url.ends_with("/1"), "one second")
+  // The same in front of the beginning.
+  let late = line("<S t=\"0\" d=\"1\" r=\"2000000000\"/>", "timescale=\"1\" presentationTimeOffset=\"1999999999\"")
+  let l = good(listing(whole, "start=\"PT0S\" duration=\"PT2S\"", late, 0L), "in front").list
+  expect(l.length() == 2 && l[0].place.url.ends_with("/2000000000") && l[0].start_us == 0L && l[1].end_us() == 2000000L, "the last two")
+  // Cut on both sides, with lengths that are no whole microseconds.
+  let thirds = line("<S t=\"0\" d=\"1\" r=\"99\"/>", "timescale=\"3\" presentationTimeOffset=\"10\"")
+  let l = good(listing(whole, second, thirds, 0L), "thirds").list
+  expect(l.length() == 3 && l[0].place.url.ends_with("/11") && l[2].place.url.ends_with("/13"), "\{l.length()} thirds")
+  // So short that none is ever shown.
+  match listing(whole, second, line("<S t=\"0\" d=\"1\" r=\"900000000000\"/>", "timescale=\"1000000000000\""), 0L) {
+    Err(e) => expect(e.message().ends_with("too many segments"), e.message())
+    Ok(_) => panic("a million in a microsecond")
+  }
+}
+
+test "DASH: an index of a later version is not read as an older one" {
+  let index = sidx(picture_track(2), 1000)
+  expect(good(parse_index(index, 0L), "as it is").length() == 2, "two segments")
+  for version in [2, 255] {
+    index[8] = version.to_byte()
+    match parse_index(index, 0L) {
+      Err(e) => expect(e.message().ends_with("a version that is not known"), e.message())
+      Ok(_) => panic("version \{version}")
+    }
+  }
+}
+
+test "DASH live: the last ones of a stream that goes on for long" {
+  let line = "<SegmentTemplate timescale=\"1\" media=\"$Number$\"><SegmentTimeline><S t=\"0\" d=\"1\" r=\"-1\"/></SegmentTimeline></SegmentTemplate>"
+  let live = "type=\"dynamic\" availabilityStartTime=\"1970-01-01T00:00:00Z\""
+  for t in [200000L, 1798216130L] {
+    let l = good(listing(live, "start=\"PT0S\"", line, t * 1000000L + SLACK_US), "\{t} s").list
+    expect(l.length() == 50000 && l[49999].end_us() == -SLACK_US && l[49999].place.url.ends_with("/\{t}"), "\{l.length()} at \{t} s")
+    let l = good(listing(live + " timeShiftBufferDepth=\"PT10S\"", "start=\"PT0S\"", line, t * 1000000L + SLACK_US), "ten").list
+    expect(l.length() == 11 && l[10].end_us() == -SLACK_US, "\{l.length()} of the last ten seconds")
+  }
+  // The last ones of all periods together.
+  let two = "start=\"PT0S\" duration=\"PT40000S\">" + picture_set("v", line) + "</Period><Period start=\"PT40000S\""
+  let l = good(listing(live, two, line, 80000000000L + SLACK_US), "two periods").list
+  expect(l.length() == 50000 && l[0].place.url.ends_with("/30001") && l[10000].place.url.ends_with("/1") && l[49999].end_us() == -SLACK_US, "\{l.length()} of two")
+  // More than a number can count, none of which is ever shown.
+  let short = "<SegmentTemplate timescale=\"1000000000000\" media=\"$Number$\"><SegmentTimeline><S t=\"0\" d=\"1\" r=\"2000000000000000000\"/></SegmentTimeline></SegmentTemplate>"
+  let mut many = "start=\"PT0S\" duration=\"PT2000000S\""
+  for i in 1..<5 {
+    many = many + ">" + picture_set("v", short) + "</Period><Period start=\"PT\{i * 2000000}S\" duration=\"PT2000000S\""
+  }
+  expect(good(listing(live, many, short, 10000000000000L), "five periods").list.length() <= 1, "nothing to show")
+  match listing("type=\"static\"", many, short, 0L) {
+    Err(e) => expect(e.message().ends_with("too many segments"), e.message())
+    Ok(_) => panic("a recording of them")
+  }
+  // One that has not begun, with a clock as fine as may be.
+  let fine = "<SegmentTemplate timescale=\"1000000000000\" duration=\"1000000000000\" media=\"$Number$\"/>"
+  let l = good(listing(live, "start=\"PT0S\"", fine, -10000000000000L), "in 116 days")
+  expect(l.list.is_empty() && l.next_us == Some(1000000L + SLACK_US), "nothing yet")
+}
+
+test "DASH live: the clock ends it where nothing more comes, and the readers hear of it" {
+  let v = picture_track(2)
+  let site = Site::new()
+  // The third third would begin where the period ends.
+  let inside = "<Period start=\"PT0S\" duration=\"PT1S\">" + picture_set("v", "<SegmentTemplate timescale=\"3\" initialization=\"v-i.mp4\" media=\"v$Number$.m4s\"><SegmentTimeline><S t=\"1\" d=\"1\" r=\"-1\"/></SegmentTimeline></SegmentTemplate>") + "</Period>"
+  site.put("v-i.mp4", v.init)
+  site.put("v1.m4s", v.parts[0])
+  site.put("v2.m4s", v.parts[1])
+  site.put("index.m3u8", text(manifest("type=\"dynamic\" availabilityStartTime=\"\{BORN}\"", inside)))
+  let t = ffmpeg::Bell::now_ms()
+  let s = open_live(site, 1550000L, t, options())
+  let lane = fn() -> (Bool, Bool, Int) {
+    s.state.with_lock(fn(st) { (st.main.live is Some(_), st.main.open is Some(_), st.main.list.length()) })
+  }
+  let (live, open, count) = lane()
+  expect(live && open && count == 2, "two are there: \{live} \{open} \{count}")
+  let rings = s.bell.wait(0L, Some(0L))
+  expect(ask_at(s, t + 400L) is None, "nothing more")
+  let (live, open, _) = lane()
+  expect(!live && !open, "over, and its reader knows: \{live} \{open}")
+  expect(some(s.bell.wait(0L, Some(0L))) > some(rings), "whoever waits is woken")
+  s.close()
+}
+
+test "DASH: examples of ISO/IEC 23009-1, annex G" {
+  let look = fn(xml : String, lane : String) -> ImmArray[Segment] {
+    let (d, _) = dash_of(good(parse_film("https://x.example.com/dir/a.mpd", xml), "example"), 0L)
+    let l = good(d.segments(lane, 0L, 0L), "segments")
+    expect(l.missing.is_empty(), "nothing is missing")
+    l.list
+  }
+  // G.3: MPEG-TS, what is common stands at the set, and the last segment goes beyond the end.
+  let ts = manifest(
+    "type=\"static\" mediaPresentationDuration=\"PT6158S\"",
+    "<BaseURL>http://cdn1.example.com/</BaseURL><BaseURL>http://cdn2.example.com/</BaseURL><Period id=\"42\" duration=\"PT6158S\"><AdaptationSet mimeType=\"video/mp2t\" codecs=\"avc1.4D401F,mp4a\" frameRate=\"24000/1001\" bitstreamSwitching=\"true\"><ContentComponent contentType=\"video\" id=\"481\"/><ContentComponent contentType=\"audio\" id=\"482\" lang=\"en\"/><BaseURL>SomeMovie/</BaseURL><SegmentTemplate media=\"$RepresentationID$_$Number%05d$.ts\" index=\"$RepresentationID$.sidx\" initialization=\"$RepresentationID$-init.ts\" bitstreamSwitching=\"$RepresentationID$-bssw.ts\" duration=\"4\"/><Representation id=\"720kbps\" bandwidth=\"792000\" width=\"640\" height=\"368\"/><Representation id=\"1130kbps\" bandwidth=\"1243000\" width=\"704\" height=\"400\"/></AdaptationSet></Period>",
+  )
+  let list = look(ts, "v1")
+  let last = list[list.length() - 1]
+  expect(list.length() == 1540 && list[0].place.url == "http://cdn1.example.com/SomeMovie/1130kbps_00001.ts", list[0].place.url)
+  expect(some(list[0].init).place.url == "http://cdn1.example.com/SomeMovie/1130kbps-init.ts", "the initialization")
+  expect(last.place.url.ends_with("_01540.ts") && last.start_us == 6156000000L && last.duration_us == 2000000L, "cut at the end")
+  // G.4: a list, a part of which stands at the period.
+  let two = manifest(
+    "type=\"static\" mediaPresentationDuration=\"PT30S\"",
+    "<Period duration=\"PT30S\"><SegmentList><Initialization sourceURL=\"seg-m-init.mp4\"/></SegmentList><AdaptationSet mimeType=\"video/mp4\" codecs=\"mvc1.4D4028\"><Representation id=\"C2\" bandwidth=\"128000\"><SegmentList duration=\"10\"><SegmentURL media=\"seg-m1-C2view-1.mp4\"/><SegmentURL media=\"seg-m1-C2view-2.mp4\"/><SegmentURL media=\"seg-m1-C2view-3.mp4\"/></SegmentList></Representation></AdaptationSet></Period>",
+  )
+  let list = look(two, "v0")
+  expect(list.length() == 3 && list[2].start_us == 20000000L && list[2].place.url == "https://x.example.com/dir/seg-m1-C2view-3.mp4", "a list")
+  expect(some(list[0].init).place.url == "https://x.example.com/dir/seg-m-init.mp4", "from the period")
+}
+
+/// Everything the package does with a manifest before it asks for a segment.
+fn try_film(xml : String) -> Unit {
+  if let Ok(film) = parse_film(ROOT, xml) {
+    let (d, m) = dash_of(film, 600000L)
+    for time in [0L, 1700000000000000L] {
+      for begun in [false, true] {
+        let d = Dash::{ ..d, origin_us: if begun { film.periods[0].start_us } else { time }, is_begun: begun }
+        for q in m.qualities {
+          if let Ok(l) = d.segments(q.url, 600000L, time) {
+            let mut end = 0L
+            for i, x in l.list {
+              expect(x.duration_us > 0L && x.start_us.abs() <= MOST_US && x.number == i.to_int64(), "\{x.start_us} + \{x.duration_us}: \{xml}")
+              end = x.end_us()
+            }
+            let _ = renumbered(l.list, l.list)
+          }
+        }
+      }
+    }
+  }
+}
+
+test "DASH: manifests and indexes with errors in them never crash it" {
+  let whole : Array[String] = []
+  let site = Site::new()
+  let v = picture_track(2)
+  let mut index = Bytes::new(0)
+  for way in [Way4::Numbers, Way4::Times, Way4::List, Way4::Index] {
+    let where_ = site.put_track(way, "v", v, PICTURE_UNIT)
+    for kind in ["type=\"static\" mediaPresentationDuration=\"PT2S\"", "type=\"dynamic\" availabilityStartTime=\"\{BORN}\" timeShiftBufferDepth=\"PT4S\""] {
+      whole.push(manifest(kind, "<Period start=\"PT0S\">" + picture_set("v", where_) + "</Period>"))
+    }
+    index = sidx(v, PICTURE_UNIT)
+  }
+  let numbers = ["0", "-1", "1", "9", "2147483648", "9223372036854775807", "-9223372036854775808", "99999999999999999999999", "", "x", "PT0S", "PT9999999999H", "0.5"]
+  let mut seed = 7L
+  let next = fn(n : Int) -> Int {
+    seed = (seed * 1103515245L + 12345L) & 2147483647L
+    ((seed >> 8) % n.to_int64()).to_int()
+  }
+  for xml in whole {
+    try_film(xml)
+    // Each value in quotes becomes each of `numbers`.
+    let parts = xml.split("\"")
+    for i in 0..<parts.length() {
+      if i % 2 == 1 {
+        for n in numbers {
+          let mut out = ""
+          for j, p in parts {
+            out = out + (if j == 0 { "" } else { "\"" }) + (if j == i { n } else { p })
+          }
+          try_film(out)
+        }
+      }
+    }
+    for _ in 0..<300 {
+      let data = text(xml)
+      for _ in 0..<1 + next(3) {
+        data[next(data.length())] = (32 + next(95)).to_byte()
+      }
+      try_film(data.to_string())
+      try_film(xml.slice(0, next(xml.length())))
+    }
+  }
+  for i in 0..<index.length() {
+    for v in [0, 1, 127, 128, 255] {
+      let data = index.slice(0, index.length())
+      data[i] = v.to_byte()
+      if let Ok(list) = parse_index(data, 100L) {
+        for x in list {
+          expect(x.length > 0L && x.from >= 0L && x.unit > 0L && x.start >= 0L && x.duration >= 0L, "byte \{i}")
+        }
+      }
+    }
+    let _ = parse_index(index.slice(0, i), 0L)
+  }
+  // The segments may begin some bytes behind the index.
+  let data = index.slice(0, index.length())
+  data[27] = 5.to_byte()
+  let near = good(parse_index(index, 100L), "next to it")
+  let behind = good(parse_index(data, 100L), "behind it")
+  expect(near[0].from == 100L + index.length().to_int64(), "from \{near[0].from}")
+  expect(behind[0].from == near[0].from + 5L && behind[1].from == near[1].from + 5L, "from \{behind[0].from}")
+  let data = index.slice(0, index.length())
+  data[32] = 128.to_byte() // the first piece is another index
+  match parse_index(data, 0L) {
+    Err(Unsupported(what)) => expect(what == "an index of indexes", what)
+    _ => panic("an index of indexes")
   }
 }

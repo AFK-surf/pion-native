@@ -1,10 +1,12 @@
-///| Plays HLS (RFC 8216) with `packages/ffmpeg`. This package opens no connection: it says which address it needs next
-///| (`Stream::next`), and the program fetches it, or does not. So the program alone decides where its connections go.
+///| Plays HLS (RFC 8216) and DASH (ISO/IEC 23009-1) with `packages/ffmpeg`. This package opens no connection: it says
+///| which address it needs next (`Stream::next`), and the program fetches it, or does not. So the program alone decides
+///| where its connections go.
 ///|
 ///| Two sides work at the same time: one thread or several that serve (`next`, `give`, `done`), and one that reads
 ///| pictures and sound (`Stream::reader`, `StreamReader::read_frame`).
 
 import "ffmpeg"
+import "fs_ops"
 
 /// Why the stream cannot go on. It stays so: every later `read_frame` says it again.
 pub enum StreamError {
@@ -141,7 +143,7 @@ pub val struct Stream {
   priv bell : ffmpeg::Bell
 }
 
-/// `url` is that of a playlist, of qualities or of segments. Nothing is fetched until `next` is called.
+/// `url` is that of a playlist, of qualities or of segments, or of a DASH manifest. Nothing is fetched until `next` is called.
 pub fn Stream::open(url : String, options : StreamOptions) -> Result[Stream, StreamError] {
   let o = options
   if url == "" ||
@@ -170,7 +172,7 @@ pub fn Stream::open(url : String, options : StreamOptions) -> Result[Stream, Str
     read: o.read,
   }
   let bell = of_ffmpeg(ffmpeg::Bell::new())?
-  Ok(Stream::{ state: Mutex::new(State::new(url, limits, ffmpeg::Bell::now_ms())), bell })
+  Ok(Stream::{ state: Mutex::new(State::new(url, limits, ffmpeg::Bell::now_ms(), fs_ops::unix_time_ns() / 1000L)), bell })
 }
 
 fn Stream::ring(self : Stream) -> Unit {
@@ -199,14 +201,23 @@ fn Stream::pump(self : Stream) -> Unit {
   }
 }
 
+/// What is to be done now. The clock comes first: where it says that a live stream is over, nothing else happens that would
+/// tell the readers.
+fn Stream::look(self : Stream, now : Int64) -> Plan {
+  if self.state.with_lock(fn(s) { s.grow(now) }) {
+    self.ring()
+  }
+  self.pump()
+  self.state.with_lock(fn(s) { s.plan(now) })
+}
+
 /// Waits until something is to be fetched. Several threads may ask, each for one thing at a time; `None` once the stream
 /// is closed or has failed. The order is that in which the reader needs things.
 pub fn Stream::next(self : Stream) -> Option[Ask] {
   let mut heard = 0L
   while true {
-    self.pump()
     let now = ffmpeg::Bell::now_ms()
-    let limit = match self.state.with_lock(fn(s) { s.plan(now) }) {
+    let limit = match self.look(now) {
       Ask(a) => return Some(a)
       Over => return None
       Wait(Some(at)) => Some((at - now).max(0L))
@@ -285,9 +296,22 @@ pub fn Stream::moved(self : Stream, id : Int64, url : String) -> Unit {
 pub fn Stream::done(self : Stream, id : Int64) -> Unit {
   let now = ffmpeg::Bell::now_ms()
   let list = self.state.with_lock(fn(s) { s.done(id, now) })
-  if let Some((o, names)) = list {
-    let parsed = parse_playlist(o.url, whole(o.pieces).to_bytes(), names)
-    self.state.with_lock(fn(s) { s.parsed(o, parsed, now) })
+  if let Some((o, reading)) = list {
+    let data = whole(o.pieces).to_bytes()
+    match reading {
+      List(names) => {
+        let parsed = parse_playlist(o.url, data, names)
+        self.state.with_lock(fn(s) { s.parsed(o, parsed, now) })
+      }
+      Index(from) => {
+        let read = Read::Slices(parse_index(data, from))
+        self.state.with_lock(fn(s) { s.read(o, read, now) })
+      }
+      Clock => {
+        let read = Read::Time(parse_date(data.to_string().trim()))
+        self.state.with_lock(fn(s) { s.read(o, read, now) })
+      }
+    }
   }
   self.pump()
   self.ring()
@@ -346,10 +370,11 @@ pub fn Stream::seek(self : Stream, at_us : Int64) -> Unit {
 /// Goes over to another quality with the first segment that has not come yet; asks for the old one end then. Pictures go
 /// on without a hole and without a repetition. `BadArg` for one that is not there, or before `info` is.
 pub fn Stream::pick_quality(self : Stream, index : Int) -> Result[Unit, StreamError] {
+  let now = ffmpeg::Bell::now_ms()
   let ok = self.state.with_lock(fn(s) {
     match s.info() {
       Some(i) if index >= 0 && index < i.qualities.length() => {
-        s.choose(index, s.sound)
+        s.choose(index, s.sound, now)
         true
       }
       _ => false
@@ -365,10 +390,11 @@ pub fn Stream::pick_quality(self : Stream, index : Int) -> Result[Unit, StreamEr
 
 /// Goes over to another sound in the same way. A quality that does not have it plays the one it begins with.
 pub fn Stream::pick_sound(self : Stream, index : Int) -> Result[Unit, StreamError] {
+  let now = ffmpeg::Bell::now_ms()
   let ok = self.state.with_lock(fn(s) {
     match s.info() {
       Some(i) if index >= 0 && index < i.sounds.length() => {
-        s.choose(s.quality, Some(index))
+        s.choose(s.quality, Some(index), now)
         true
       }
       _ => false

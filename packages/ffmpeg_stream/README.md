@@ -1,10 +1,10 @@
 # ffmpeg_stream
 
-Plays HLS (RFC 8216) with [`ffmpeg`](../ffmpeg): gives the pictures and the sound of a stream, goes to any time, and changes the quality on the way.
+Plays HLS (RFC 8216) and DASH (ISO/IEC 23009-1) with [`ffmpeg`](../ffmpeg): gives the pictures and the sound of a stream, goes to any time, and changes the quality on the way.
 
-**It opens no connection.** It says which address it needs next, and the program fetches it, or refuses. Every address in a playlist was written by somebody else, so the program alone decides where its connections go.
+**It opens no connection.** It says which address it needs next, and the program fetches it, or refuses. Every address in a playlist or a manifest was written by somebody else, so the program alone decides where its connections go.
 
-It plays recordings and [live streams](#live-streams). Not there yet: DASH. Not planned: `SAMPLE-AES`, DRM; the stream fails with `Unsupported` for these, it never plays something wrong. A low latency playlist plays as an ordinary live stream, so without the low latency.
+It plays recordings and [live streams](#live-streams). `Stream::open` takes the address of either kind, and what follows holds for both; [DASH](#dash) says what is different there. Not planned: `SAMPLE-AES`, DRM; the stream fails with `Unsupported` for these, it never plays something wrong. A low latency playlist plays as an ordinary live stream, so without the low latency.
 
 ## Use
 
@@ -83,6 +83,22 @@ When nothing comes for `timeout_ms` that brings the reader further it fails with
 - **Who falls behind**, after a long pause perhaps, goes on with the first segment the server still has. `skipped` says from when on and how long the hole is.
 - When the server says it was the last segment, `is_live` becomes `false` and the reader ends with `None`. A server that lists nothing new for `timeout_ms`, or for three times the length of a segment if that is longer, counts as gone: `TimedOut`.
 
+## DASH
+
+A manifest (`.mpd`) is asked for as `AskKind::Playlist`, and so is everything else that is no segment: the index of a file, and the time of day.
+
+| Segments | |
+| --- | --- |
+| `SegmentTemplate` | addresses made from numbers or times, with one length for all or with a `SegmentTimeline` |
+| `SegmentList` | one address after the other, or ranges of one file |
+| `SegmentBase` | one file with an index (`sidx`), which is asked for first, as a range |
+| nothing of these | one file that is a single segment |
+
+- **Periods** follow each other without a jump, whatever clock, codec or size each has. Segments that begin before their period or end behind it are cut there. `StreamInfo` lists what the period with the most versions has; in the others the version that is closest is played.
+- **Sound** nearly always comes in segments of its own, so let at least two threads serve. The sound that the manifest calls the main one comes first.
+- **Live streams** are often manifests that are loaded only once, and the time of day says which segments there are. `ffmpeg_stream` takes that from the server where the manifest says how (`UTCTiming`: `direct`, `http-iso`, `http-xsdate`), else from the clock of the machine. If that is wrong by more than some seconds, segments are asked for too early or the stream begins too far back. When the time cannot be had from the server, the clock of the machine has to do.
+- `Unsupported`: DRM where nothing else is offered, parts of the manifest that lie elsewhere (`xlink`), segments that are WebM only, an index of indexes. Pictures for fast forward and versions that a player must not take without knowing what they are (`EssentialProperty`) are left out of the menu. A low latency stream plays with whole segments, so without the low latency. Events and subtitles are not read.
+
 ## Limits
 
 | `StreamOptions` | Default | At most | |
@@ -97,10 +113,11 @@ Whoever goes on giving after `Wait` is not stopped until the segment is larger t
 
 ## What it reads
 
-- Segments of MPEG-TS, fragmented MP4 (`EXT-X-MAP`), ADTS and MP3, whole or as byte ranges; sound in playlists of its own (`EXT-X-MEDIA`); variables (`EXT-X-DEFINE`); `EXT-X-GAP`.
+- HLS: segments of MPEG-TS, fragmented MP4 (`EXT-X-MAP`), ADTS and MP3, whole or as byte ranges; sound in playlists of its own (`EXT-X-MEDIA`); variables (`EXT-X-DEFINE`); `EXT-X-GAP`.
+- DASH: segments of fragmented MP4 and MPEG-TS, found in the ways [above](#dash).
 - `AES-128`. A key is asked for like everything else (`AskKind::Key`). It is decrypted in Pion, about 40 MB a second on one core of a busy server: far more than a film needs, but not free on a phone.
-- Subtitles in playlists of their own are not read.
+- Subtitles are not read.
 
 It needs FFmpeg 5.1 or later as `ffmpeg` does: see [there](../ffmpeg/README.md#linking-and-licence) for installing and shipping it. Not in the browser.
 
-Tested with segments that FFmpeg makes, with the examples of RFC 8216 and damaged ones, and by hand with public test streams of Apple and Mux.
+Tested with segments that FFmpeg makes, with the examples of RFC 8216 and of ISO/IEC 23009-1, with damaged ones, and by hand with public streams, recorded and live. For DASH, pictures and sound were compared for seven manifests, one for each way to list segments that FFmpeg wrote, with what the `ffmpeg` command line decodes from them: the same bytes.

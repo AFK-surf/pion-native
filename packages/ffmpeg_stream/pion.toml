@@ -1,11 +1,13 @@
 [package]
 name = "ffmpeg_stream"
-version = "0.2.0"
+version = "0.3.0"
 license = "MIT"
-description = "Plays HLS with packages/ffmpeg: the program fetches what it is asked for, so it decides which addresses may be used"
+description = "Plays HLS and DASH with packages/ffmpeg: the program fetches what it is asked for, so it decides which addresses may be used"
 
 [dependencies]
 ffmpeg = { path = "../ffmpeg" }
-hls = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "hls-v0.1.2", subdir = "packages/hls" }
+fs_ops = { path = "../fs_ops" }
+dash = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "dash-v0.2.0", subdir = "packages/dash" }
+hls = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "hls-v0.1.3", subdir = "packages/hls" }
 url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.6", subdir = "packages/url" }
 crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.9", subdir = "packages/crypto" }

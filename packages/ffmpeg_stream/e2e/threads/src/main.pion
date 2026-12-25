@@ -106,6 +106,23 @@ fn put_film(files : Array[File], name : String, film : Bytes) -> Unit {
   files.push(File::{ url: "\{HOST}\{name}.m3u8", data: text(list + "#EXT-X-ENDLIST\n") })
 }
 
+/// The same segments in a manifest of DASH. It has to say what their clock shows at the beginning.
+fn manifest(film : Bytes) -> ImmBytes {
+  let r = ok(ffmpeg::Reader::open_bytes(film, ffmpeg::read_options()), "open_bytes")
+  let _ = ok(r.read_frame(), "read")
+  let clock_us = ok(r.clock_us(), "clock_us")
+  ok(r.close(), "close")
+  let ways = StringBuilder()
+  for i, name in ["s", "l"] {
+    ways.write_string(
+      "<Representation id=\"\{name}\" bandwidth=\"\{(i + 1) * 4000000}\" codecs=\"mp4v.61\"><SegmentTemplate timescale=\"1000000\" duration=\"1000000\" startNumber=\"0\" presentationTimeOffset=\"\{clock_us}\" media=\"\{name}$Number$.ts\"/></Representation>",
+    )
+  }
+  text(
+    "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" profiles=\"urn:mpeg:dash:profile:mp2t-simple:2011\" minBufferTime=\"PT1S\" mediaPresentationDuration=\"PT\{SECONDS}S\"><Period><AdaptationSet contentType=\"video\" mimeType=\"video/mp2t\">\{ways.to_string()}</AdaptationSet></Period></MPD>",
+  )
+}
+
 /// The playlist of a film that is made while it is watched: it grows by a segment every 300 ms.
 fn live_list(passed_ms : Int64) -> ImmBytes {
   let there = (3L + passed_ms / 300L).min(SECONDS.to_int64()).to_int()
@@ -254,6 +271,7 @@ pub fn main(world : World) -> Int {
       data: text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000\ns.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\nl.m3u8\n"),
     },
   )
+  list.push(File::{ url: HOST + "index.mpd", data: manifest(small) })
   let sounds = make_sound(3)
   let mut tones = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n"
   for i, t in sounds {
@@ -274,15 +292,16 @@ pub fn main(world : World) -> Int {
   let count = SECONDS * 25
   let plain = ffmpeg_stream::stream_options()
 
-  // All of it, by one server or three, with room for much or for less than a segment.
-  for case in 0..<4 {
-    let servers = [1, 3, 1, 3][case]
-    let options = if case < 2 {
+  // All of it, by one server or three, with room for much or for less than a segment, as HLS and as DASH.
+  for case in 0..<8 {
+    let servers = [1, 3, 1, 3][case % 4]
+    let options = if case % 4 < 2 {
       plain
     } else {
       ffmpeg_stream::StreamOptions::{ ..plain, max_waiting_bytes: 20000L, max_asks: 3 }
     }
-    let s = good(ffmpeg_stream::Stream::open(HOST + "index.m3u8", options), "open")
+    let address = HOST + (if case < 4 { "index.m3u8" } else { "index.mpd" })
+    let s = good(ffmpeg_stream::Stream::open(address, options), "open")
     scope(world, fn(sc : Scope) -> Unit {
       for _ in 0..<servers {
         spawn(sc, fn() -> Unit { serve(s, files, "") })
@@ -329,46 +348,48 @@ pub fn main(world : World) -> Int {
   }
 
   // Somebody else seeks and picks while it is read. Each picture has to be the one of its time and size.
-  let s = good(ffmpeg_stream::Stream::open(HOST + "index.m3u8", plain), "open")
-  let over = AtomicInt::new(0)
-  scope(world, fn(sc : Scope) -> Unit {
-    spawn(sc, fn() -> Unit { serve(s, files, "") })
-    spawn(sc, fn() -> Unit { serve(s, files, "") })
-    let r = good(s.reader(), "reader")
-    let _ = good(r.info(), "info")
-    spawn(sc, fn() -> Unit {
-      for i in 0..<60 {
-        if i % 3 == 0 {
-          s.seek((i * 7 % (SECONDS * 10)).to_int64() * 100000L)
-        } else {
-          good(s.pick_quality(i % 2), "pick")
+  for address in ["index.m3u8", "index.mpd"] {
+    let s = good(ffmpeg_stream::Stream::open(HOST + address, plain), "open")
+    let over = AtomicInt::new(0)
+    scope(world, fn(sc : Scope) -> Unit {
+      spawn(sc, fn() -> Unit { serve(s, files, "") })
+      spawn(sc, fn() -> Unit { serve(s, files, "") })
+      let r = good(s.reader(), "reader")
+      let _ = good(r.info(), "info")
+      spawn(sc, fn() -> Unit {
+        for i in 0..<60 {
+          if i % 3 == 0 {
+            s.seek((i * 7 % (SECONDS * 10)).to_int64() * 100000L)
+          } else {
+            good(s.pick_quality(i % 2), "pick")
+          }
+          let bell = ok(ffmpeg::Bell::new(), "bell")
+          let _ = bell.wait(0L, Some(i.to_int64() % 7L)) // some milliseconds
+          let _ = bell.close()
         }
-        let bell = ok(ffmpeg::Bell::new(), "bell")
-        let _ = bell.wait(0L, Some(i.to_int64() % 7L)) // some milliseconds
-        let _ = bell.close()
+        over.store(1)
+      })
+      let mut n = 0
+      let mut last = false
+      while !last {
+        last = over.load() == 1
+        if last {
+          s.seek(0L)
+        }
+        while let Some(v) = next_picture(r, "read on") {
+          let film = films[if v.width == 64 { 0 } else { 1 }]
+          let i = ((v.pts_us + 20000L) / 40000L).to_int()
+          expect_same(v, film[i], "after a seek")
+          n = n + 1
+        }
       }
-      over.store(1)
+      if n < count {
+        panic("only \{n} pictures")
+      }
+      r.close()
+      s.close()
     })
-    let mut n = 0
-    let mut last = false
-    while !last {
-      last = over.load() == 1
-      if last {
-        s.seek(0L)
-      }
-      while let Some(v) = next_picture(r, "read on") {
-        let film = films[if v.width == 64 { 0 } else { 1 }]
-        let i = ((v.pts_us + 20000L) / 40000L).to_int()
-        expect_same(v, film[i], "after a seek")
-        n = n + 1
-      }
-    }
-    if n < count {
-      panic("only \{n} pictures")
-    }
-    r.close()
-    s.close()
-  })
+  }
 
   // The servers leave in the middle, or the stream is closed while everyone waits.
   for case in 0..<2 {

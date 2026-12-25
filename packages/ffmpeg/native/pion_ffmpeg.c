@@ -451,6 +451,7 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_BAD_GRAPH: own = "malformed filter graph, or inputs and outputs left open"; break;
     case PION_FFMPEG_E_VERSION: own = "an FFmpeg library of another major version than its headers"; break;
     case PION_FFMPEG_E_BAD_COVER: own = "the cover is no JPEG or PNG picture"; break;
+    case PION_FFMPEG_E_NO_DEPTH: own = "HDR needs an encoder and a pixel format with 10 bits a colour"; break;
     case PION_FFMPEG_E_NO_TEXT: own = "these subtitles cannot be read as text"; break;
     case PION_FFMPEG_E_NOMEM: own = "memory allocation failed"; break;
     case PION_FFMPEG_E_FEED_TIMEOUT: own = "the feed gave nothing for too long"; break;
@@ -631,6 +632,10 @@ static int64_t *frame_ticks(AVFrame *f) {
 static enum AVSampleFormat format_of(int is_float) { return is_float ? AV_SAMPLE_FMT_FLT : AV_SAMPLE_FMT_S16; }
 static int bytes_of(int is_float) { return is_float ? 4 : 2; }
 
+// Pictures as the caller sees them.
+static enum AVPixelFormat rgba_of(int deep) { return deep ? AV_PIX_FMT_RGBA64 : AV_PIX_FMT_RGBA; }
+static int pixel_of(int deep) { return deep ? 8 : 4; } // bytes
+
 static int new_swr(SwrContext **swr, AVChannelLayout *out_layout, enum AVSampleFormat out_format, int out_rate,
                    AVChannelLayout *in_layout, enum AVSampleFormat in_format, int in_rate) {
     swr_free(swr);
@@ -679,6 +684,7 @@ typedef struct tone {
     float shown[TONE_STEPS + 1]; // HLG: what a display makes of a scene, by `step_of` its luminance
     float to_709[9];
     uint8_t code[CODE_STEPS + 1]; // sRGB, by the light
+    float deep[CODE_STEPS + 1];   // the same with 16 bits, for what lies between two steps
 } tone_t;
 
 // ---------------------------------------------------------------------------------------------
@@ -1007,7 +1013,7 @@ typedef struct reader {
     int64_t start_us; // the container's start time: 0 in the caller's time
     int64_t skip_us;  // after a seek, frames that end by then are dropped; UNKNOWN = none
 
-    int want_w, want_h, want_rate, want_channels, want_float, threads, upright, to_sdr, hardware;
+    int want_w, want_h, want_rate, want_channels, want_float, threads, upright, to_sdr, hardware, deep;
 
     struct SwsContext *sws;
     int sws_src_w, sws_src_h, sws_w, sws_h, sws_full;
@@ -1236,6 +1242,7 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     r->threads = (int)cfg[PION_FFMPEG_RCFG_THREADS];
     r->upright = cfg[PION_FFMPEG_RCFG_UPRIGHT] != 0;
     r->to_sdr = cfg[PION_FFMPEG_RCFG_TO_SDR] != 0;
+    r->deep = cfg[PION_FFMPEG_RCFG_DEEP] != 0;
     r->hardware = cfg[PION_FFMPEG_RCFG_HARDWARE] != 0;
     r->pkt = av_packet_alloc();
     r->frame = av_frame_alloc();
@@ -1545,7 +1552,9 @@ int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char 
             info[7] = shown_as(r, st, NULL, &info[1], &info[2], &turn) ? 0 : info[7];
             info[5] = info[6] = 1;
         }
-        info[14] = is_hdr(par->color_trc);
+        info[14] = par->color_trc == AVCOL_TRC_SMPTE2084      ? PION_FFMPEG_TRANSFER_PQ
+                   : par->color_trc == AVCOL_TRC_ARIB_STD_B67 ? PION_FFMPEG_TRANSFER_HLG
+                                                              : PION_FFMPEG_TRANSFER_SDR;
         const char *name = av_get_pix_fmt_name(par->format);
         av_strlcpy(pixel_format, name == NULL ? "" : name, PION_FFMPEG_NAME_CAP);
     } else if (par->codec_type == AVMEDIA_TYPE_AUDIO) {
@@ -1770,7 +1779,9 @@ static void fill_tone(tone_t *t) {
     }
     for (int i = 0; i <= CODE_STEPS; i++) {
         double x = (double)i / CODE_STEPS;
-        t->code[i] = (uint8_t)lround(255 * (x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055));
+        double shown = x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055;
+        t->code[i] = (uint8_t)lround(255 * shown);
+        t->deep[i] = (float)(65535 * shown);
     }
 }
 
@@ -1822,8 +1833,8 @@ static int32_t setup_tone(reader_t *r, enum AVColorTransferCharacteristic transf
     return 0;
 }
 
-// `n` pixels of RGBA with 16 bits, in place: to 8 bits of SDR.
-static void to_sdr(const tone_t *t, uint8_t *rgba, int64_t n) {
+// `n` pixels of RGBA with 16 bits, in place: to SDR with 8 bits, or `deep` with 16.
+static void to_sdr(const tone_t *t, uint8_t *rgba, int64_t n, int deep) {
     const float *m = t->to_709;
     int hlg = t->transfer == AVCOL_TRC_ARIB_STD_B67;
     float below_peak = (float)(SDR_WHITE / t->peak);
@@ -1853,6 +1864,15 @@ static void to_sdr(const tone_t *t, uint8_t *rgba, int64_t n) {
                 c[k] = av_clipf(y + keep * (c[k] - y), 0, 1);
             }
         }
+        if (deep) {
+            for (int k = 0; k < 3; k++) {
+                float at = c[k] * CODE_STEPS;
+                int step = FFMIN((int)at, CODE_STEPS - 1);
+                px[k] = (uint16_t)(t->deep[step] + (t->deep[step + 1] - t->deep[step]) * (at - (float)step) + 0.5f);
+            }
+            memcpy(rgba + i * 8, px, sizeof(px));
+            continue;
+        }
         for (int k = 0; k < 3; k++) {
             rgba[i * 4 + k] = t->code[(int)(c[k] * CODE_STEPS + 0.5f)];
         }
@@ -1878,16 +1898,22 @@ static void stretch(uint8_t *data, int64_t n, int white) {
     }
 }
 
+// How the colours of a frame are to be read, which it says itself or its stream does.
+static enum AVColorTransferCharacteristic transfer_of(const reader_t *r) {
+    enum AVColorTransferCharacteristic own = r->frame->color_trc;
+    return own != AVCOL_TRC_UNSPECIFIED ? own : r->fmt->streams[r->video.index]->codecpar->color_trc;
+}
+
 static int32_t setup_sws(reader_t *r) {
     const AVFrame *f = r->frame;
     const AVCodecParameters *par = r->fmt->streams[r->video.index]->codecpar;
-    enum AVColorTransferCharacteristic transfer = f->color_trc != AVCOL_TRC_UNSPECIFIED ? f->color_trc : par->color_trc;
-    enum AVPixelFormat out = r->to_sdr && is_hdr(transfer) ? AV_PIX_FMT_RGBA64 : AV_PIX_FMT_RGBA;
+    enum AVColorTransferCharacteristic transfer = transfer_of(r);
+    enum AVPixelFormat out = rgba_of(r->deep || (r->to_sdr && is_hdr(transfer)));
     int full = f->color_range == AVCOL_RANGE_JPEG;
     enum AVPixelFormat format = plain_format(f->format, &full);
     enum AVColorSpace matrix = matrix_or_default(f->colorspace, f->height);
-    if (out == AV_PIX_FMT_RGBA64) {
-        int32_t st = setup_tone(r, transfer);
+    if (out == AV_PIX_FMT_RGBA64 && is_hdr(transfer)) {
+        int32_t st = r->to_sdr ? setup_tone(r, transfer) : 0;
         if (st != 0) {
             return st;
         }
@@ -1944,7 +1970,7 @@ static int32_t setup_sws(reader_t *r) {
 }
 
 // `from`, `w` x `h` pixels, turned into `to`. In squares, so that few rows are in use at a time.
-static void turn_picture(const uint8_t *from, int w, int h, turn_t turn, uint8_t *to) {
+static inline void turn_pixels(const uint8_t *from, int w, int h, turn_t turn, uint8_t *to, size_t pixel) {
     int64_t row = turn.swap ? h : w, rows = turn.swap ? w : h;
     int64_t right = turn.flip_x ? -1 : 1, down = turn.flip_y ? -row : row; // where the next pixel is, and the next row
     int64_t start = (turn.flip_x ? row - 1 : 0) + (turn.flip_y ? (rows - 1) * row : 0);
@@ -1953,10 +1979,19 @@ static void turn_picture(const uint8_t *from, int w, int h, turn_t turn, uint8_t
         for (int left = 0; left < w; left += 16) {
             for (int y = top; y < h && y < top + 16; y++) {
                 for (int x = left; x < w && x < left + 16; x++) {
-                    memcpy(to + (start + y * by_y + x * by_x) * 4, from + ((int64_t)y * w + x) * 4, 4);
+                    memcpy(to + (start + y * by_y + x * by_x) * (int64_t)pixel, from + ((int64_t)y * w + x) * (int64_t)pixel,
+                           pixel);
                 }
             }
         }
+    }
+}
+
+static void turn_picture(const uint8_t *from, int w, int h, turn_t turn, uint8_t *to, int deep) {
+    if (deep) { // each with a size the compiler knows
+        turn_pixels(from, w, h, turn, to, 8);
+    } else {
+        turn_pixels(from, w, h, turn, to, 4);
     }
 }
 
@@ -1965,23 +2000,30 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
     if (st != 0) {
         return st;
     }
-    int64_t size = (int64_t)r->sws_w * r->sws_h * 4;
-    int wide = r->sws_out == AV_PIX_FMT_RGBA64 ? 2 : 1;
-    uint8_t *rgba = malloc((size_t)size * (size_t)wide + 64u); // swscale's SIMD may write a little past a row
+    int64_t size = (int64_t)r->sws_w * r->sws_h * pixel_of(r->deep);
+    if (size > INT32_MAX) {
+        return PION_FFMPEG_E_LIMIT;
+    }
+    int row = r->sws_w * pixel_of(r->sws_out == AV_PIX_FMT_RGBA64);
+    uint8_t *rgba = malloc((size_t)row * (size_t)r->sws_h + 64u); // swscale's SIMD may write a little past a row
     if (rgba == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
     uint8_t *planes[4] = {rgba, NULL, NULL, NULL};
-    int strides[4] = {r->sws_w * 4 * wide, 0, 0, 0};
+    int strides[4] = {row, 0, 0, 0};
     int rc = sws_scale(r->sws, (const uint8_t *const *)r->frame->data, r->frame->linesize, 0, r->frame->height, planes,
                        strides);
     if (rc != r->sws_h) {
         free(rgba);
         return rc < 0 ? status_of(rc) : AVERROR_EXTERNAL;
     }
-    if (wide == 2) {
-        stretch(rgba, size, white_of(r->sws_format, r->sws_full));
-        to_sdr(r->tone, rgba, size / 4);
+    if (r->sws_out == AV_PIX_FMT_RGBA64) {
+        stretch(rgba, (int64_t)r->sws_w * r->sws_h * 4, white_of(r->sws_format, r->sws_full));
+    }
+    if (r->to_sdr && is_hdr(transfer_of(r))) {
+        to_sdr(r->tone, rgba, (int64_t)r->sws_w * r->sws_h, r->deep);
+    }
+    if (r->sws_out == AV_PIX_FMT_RGBA64 && !r->deep) {
         uint8_t *half = realloc(rgba, (size_t)size);
         rgba = half == NULL ? rgba : half;
     }
@@ -1991,7 +2033,7 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
             free(rgba);
             return PION_FFMPEG_E_NOMEM;
         }
-        turn_picture(rgba, r->sws_w, r->sws_h, r->turn, turned);
+        turn_picture(rgba, r->sws_w, r->sws_h, r->turn, turned, r->deep);
         free(rgba);
         rgba = turned;
     }
@@ -2575,6 +2617,8 @@ typedef struct writer {
     int n_subtitles;
     AVFrame *surface; // the picture in the device's memory, for encoders that take no other
     struct SwsContext *sws;
+    int deep; // the caller's pictures have 16 bits a colour
+    uint16_t *squeezed; // such a picture with the white that swscale has for limited range (`white_of`); NULL: not needed
     AVFilterGraph *palette; // of GIF: gives each picture its own 256 colours, from `colours` to `indexed`
     AVFilterContext *colours, *indexed;
     AVPacket *cover; // until it is written, behind the header
@@ -2636,6 +2680,7 @@ static void writer_free(writer_t *w) {
     av_packet_free(&w->pkt);
     av_packet_free(&w->cover);
     sws_freeContext(w->sws);
+    free(w->squeezed);
     avfilter_graph_free(&w->palette);
     if (w->fmt != NULL) {
         end_output(w);
@@ -2657,7 +2702,14 @@ static const void *supported(const AVCodecContext *ctx, const AVCodec *codec, en
 #define SUPPORTED(ctx, codec, what, field) ((void)(ctx), (codec)->field)
 #endif
 
-static int32_t pick_pixel_format(const AVCodecContext *ctx, const AVCodec *codec, const char *name,
+// Three colours or more, the least of them with 10 bits.
+static int is_deep(enum AVPixelFormat f) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f);
+    return d != NULL && d->nb_components >= 3 && d->comp[0].depth >= 10 && d->comp[1].depth >= 10 && d->comp[2].depth >= 10;
+}
+
+// The format `name`; without one the usual 4:2:0, for `deep` pictures with 10 bits if the encoder can.
+static int32_t pick_pixel_format(const AVCodecContext *ctx, const AVCodec *codec, const char *name, int deep,
                                  enum AVPixelFormat *out) {
     const enum AVPixelFormat *list = SUPPORTED(ctx, codec, AV_CODEC_CONFIG_PIX_FORMAT, pix_fmts);
     enum AVPixelFormat want = AV_PIX_FMT_NONE;
@@ -2668,8 +2720,21 @@ static int32_t pick_pixel_format(const AVCodecContext *ctx, const AVCodec *codec
         }
     }
     if (list == NULL) {
-        *out = want != AV_PIX_FMT_NONE ? want : AV_PIX_FMT_YUV420P;
+        *out = want != AV_PIX_FMT_NONE ? want : deep ? AV_PIX_FMT_YUV420P10 : AV_PIX_FMT_YUV420P;
         return sws_isSupportedOutput(*out) ? 0 : PION_FFMPEG_E_BAD_ARG;
+    }
+    if (deep && want == AV_PIX_FMT_NONE) {
+        int best = 0;
+        for (const enum AVPixelFormat *f = list; *f != AV_PIX_FMT_NONE; f++) {
+            int rank = *f == AV_PIX_FMT_YUV420P10 ? 3 : *f == AV_PIX_FMT_P010 ? 2 : is_deep(*f);
+            if (rank > best && sws_isSupportedOutput(*f)) {
+                best = rank;
+                *out = *f;
+            }
+        }
+        if (best > 0) {
+            return 0;
+        }
     }
     enum AVPixelFormat first = AV_PIX_FMT_NONE;
     enum AVPixelFormat nv12 = AV_PIX_FMT_NONE;
@@ -2973,6 +3038,8 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     const AVCodec *codec = NULL;
     encoder_t *e = &w->video;
     int variable = cfg[PION_FFMPEG_WCFG_VARIABLE] != 0;
+    int hdr = cfg[PION_FFMPEG_WCFG_TRANSFER] != PION_FFMPEG_TRANSFER_SDR;
+    w->deep = cfg[PION_FFMPEG_WCFG_DEEP] != 0;
     if (variable && !keeps_times(w->fmt->oformat)) {
         return PION_FFMPEG_E_CONTAINER; // AVI, for one, would fill every tick with an empty picture
     }
@@ -2987,14 +3054,17 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     if (palette) {
         c->pix_fmt = AV_PIX_FMT_PAL8;
     } else {
-        st = pick_pixel_format(c, codec, pixel_format, &c->pix_fmt);
+        st = pick_pixel_format(c, codec, pixel_format, w->deep || hdr, &c->pix_fmt);
     }
     if (st != 0) {
         hw = device_config(codec, pixel_format);
         if (hw == NULL) {
             return st;
         }
-        c->pix_fmt = AV_PIX_FMT_NV12; // what every video device takes
+        c->pix_fmt = hdr ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12; // what every video device takes
+    }
+    if (hdr && !is_deep(c->pix_fmt)) {
+        return PION_FFMPEG_E_NO_DEPTH; // BT.2100 knows no less, and with 8 bits skies have steps
     }
     enum AVPixelFormat format = c->pix_fmt;
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(format);
@@ -3029,11 +3099,18 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     if (codec->id == AV_CODEC_ID_MJPEG || codec->id == AV_CODEC_ID_WEBP) {
         matrix = AVCOL_SPC_SMPTE170M; // whatever the size: these formats know no other
     }
+    if (hdr) {
+        matrix = AVCOL_SPC_BT2020_NCL;
+    }
     if (is_yuv(plain)) {
         c->colorspace = matrix;
         c->color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
         c->color_primaries = matrix == AVCOL_SPC_BT709 ? AVCOL_PRI_BT709 : AVCOL_PRI_SMPTE170M;
         c->color_trc = matrix == AVCOL_SPC_BT709 ? AVCOL_TRC_BT709 : AVCOL_TRC_SMPTE170M;
+    }
+    if (hdr) {
+        c->color_primaries = AVCOL_PRI_BT2020;
+        c->color_trc = cfg[PION_FFMPEG_WCFG_TRANSFER] == PION_FFMPEG_TRANSFER_PQ ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_ARIB_STD_B67;
     }
     st = hw != NULL ? use_device(w, c, hw) : 0;
     if (st == 0) {
@@ -3058,14 +3135,22 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     e->frame->height = c->height;
     e->frame->colorspace = c->colorspace;
     e->frame->color_range = c->color_range;
+    e->frame->color_primaries = c->color_primaries;
+    e->frame->color_trc = c->color_trc;
     int rc = av_frame_get_buffer(e->frame, 0);
     if (rc < 0) {
         return status_of(rc);
     }
-    w->sws = sws_getContext(c->width, c->height, AV_PIX_FMT_RGBA, c->width, c->height, plain,
+    w->sws = sws_getContext(c->width, c->height, rgba_of(w->deep), c->width, c->height, plain,
                             SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INP, NULL, NULL, NULL);
     if (w->sws == NULL) {
         return AVERROR(ENOSYS);
+    }
+    if (w->deep && is_yuv(plain) && !full) {
+        w->squeezed = malloc((size_t)c->width * (size_t)c->height * 8u);
+        if (w->squeezed == NULL) {
+            return PION_FFMPEG_E_NOMEM;
+        }
     }
     if (is_yuv(plain)) {
         sws_setColorspaceDetails(w->sws, sws_getCoefficients(SWS_CS_DEFAULT), 1, sws_getCoefficients(matrix), full, 0,
@@ -3112,6 +3197,7 @@ static int32_t check_writer_cfg(const int64_t *cfg) {
     if (cfg == NULL || cfg[PION_FFMPEG_WCFG_THREADS] < 0 || cfg[PION_FFMPEG_WCFG_THREADS] > 1024 ||
         cfg[PION_FFMPEG_WCFG_TRACKS] < 0 || cfg[PION_FFMPEG_WCFG_SUBTITLES] < 0 ||
         (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_TRACKS] == 0 && cfg[PION_FFMPEG_WCFG_SUBTITLES] == 0) ||
+        cfg[PION_FFMPEG_WCFG_TRANSFER] < PION_FFMPEG_TRANSFER_SDR || cfg[PION_FFMPEG_WCFG_TRANSFER] > PION_FFMPEG_TRANSFER_HLG ||
         cfg[PION_FFMPEG_WCFG_VTAGS] < 0 || (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_VARIABLE] != 0)) {
         return PION_FFMPEG_E_BAD_ARG;
     }
@@ -3745,8 +3831,16 @@ static int encode(writer_t *w, encoder_t *e, const AVFrame *frame) {
 // Turns the caller's picture into what the encoder takes, in its frame.
 static int convert_picture(writer_t *w, const uint8_t *rgba) {
     encoder_t *e = &w->video;
+    if (w->squeezed != NULL) { // 65535 to 65280; else white comes out as 943 of 940
+        for (int64_t i = 0; i < (int64_t)e->ctx->width * e->ctx->height * 4; i++) {
+            uint16_t v;
+            memcpy(&v, rgba + i * 2, sizeof(v));
+            w->squeezed[i] = (uint16_t)(v - ((v * 255u + 32768) >> 16));
+        }
+        rgba = (const uint8_t *)w->squeezed;
+    }
     const uint8_t *planes[4] = {rgba, NULL, NULL, NULL};
-    int strides[4] = {e->ctx->width * 4, 0, 0, 0};
+    int strides[4] = {e->ctx->width * pixel_of(w->deep), 0, 0, 0};
     int rc = av_frame_make_writable(e->frame);
     return rc < 0 ? rc : sws_scale(w->sws, planes, strides, 0, e->ctx->height, e->frame->data, e->frame->linesize);
 }
@@ -3776,7 +3870,7 @@ static int32_t write_video(writer_t *w, const uint8_t *rgba, int64_t len, int64_
     if (e->ctx == NULL) {
         return PION_FFMPEG_E_NO_STREAM;
     }
-    if (rgba == NULL || len != (int64_t)e->ctx->width * e->ctx->height * 4 || pts_us > FAR_US) {
+    if (rgba == NULL || len != (int64_t)e->ctx->width * e->ctx->height * pixel_of(w->deep) || pts_us > FAR_US) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     int64_t pts = pts_us < 0 ? e->next_pts : av_rescale_q(pts_us, US, e->clock);
@@ -4036,11 +4130,13 @@ int64_t pion_ffmpeg_encode_image(const uint8_t *rgba, int64_t len, int32_t width
     if (st != 0) {
         return st;
     }
-    if (rgba == NULL || len != (int64_t)width * height * 4 || quality < 1 || quality > 100 || !is_text(format, format_len)) {
+    int deep = len == (int64_t)width * height * pixel_of(1);
+    cfg[PION_FFMPEG_WCFG_DEEP] = deep;
+    if (rgba == NULL || (len != (int64_t)width * height * 4 && !deep) || quality < 1 || quality > 100 || !is_text(format, format_len)) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     char options[64] = "";
-    const char *encoder = NULL, *pixels = "rgba";
+    const char *encoder = NULL, *pixels = deep ? "rgba64be" : "rgba"; // PNG's own
     if (strcmp(format, "jpeg") == 0) {
         encoder = "mjpeg";
         pixels = "yuvj444p"; // takes odd sizes too, and keeps red text sharp
@@ -4781,7 +4877,7 @@ static int32_t parse_graph(AVFilterGraph *graph, const char *text, const allowed
 
 typedef struct filter_input {
     AVFilterContext *src;
-    int kind, w, h, rate, channels, is_float;
+    int kind, w, h, rate, channels, is_float, deep;
     AVRational tick; // of the times given to the graph
     AVRational step; // one picture / one sample
     int64_t base;    // when the last picture or block whose time was given starts, in ticks
@@ -4795,6 +4891,7 @@ typedef struct filter {
     AVFrame *frame;
     int kind;        // of what comes out
     int is_float;    // sound does
+    int deep;        // pictures have 16 bits a colour
     int64_t next_us; // where the next frame starts if it does not say
     AVDictionary *notes; // what the filters wrote on the last frame that came out
     int n;
@@ -4845,15 +4942,16 @@ static int32_t open_input(filter_t *f, filter_input_t *in, const int64_t *cfg, c
     in->h = (int)cfg[PION_FFMPEG_FIN_HEIGHT];
     in->rate = (int)cfg[PION_FFMPEG_FIN_RATE];
     in->channels = (int)cfg[PION_FFMPEG_FIN_CHANNELS];
-    in->is_float = cfg[PION_FFMPEG_FIN_FLOAT] != 0;
     int video = in->kind == PION_FFMPEG_KIND_VIDEO;
+    in->deep = video && cfg[PION_FFMPEG_FIN_WIDE] != 0;
+    in->is_float = !video && cfg[PION_FFMPEG_FIN_WIDE] != 0;
     if (video) {
         int num = (int)cfg[PION_FFMPEG_FIN_FPS_NUM];
         int den = (int)cfg[PION_FFMPEG_FIN_FPS_DEN];
         in->tick = US;
         in->step = (AVRational){den, num};
-        snprintf(args, sizeof(args), "video_size=%dx%d:pix_fmt=rgba:time_base=1/1000000:pixel_aspect=1/1:frame_rate=%d/%d",
-                 in->w, in->h, num, den);
+        snprintf(args, sizeof(args), "video_size=%dx%d:pix_fmt=%s:time_base=1/1000000:pixel_aspect=1/1:frame_rate=%d/%d",
+                 in->w, in->h, av_get_pix_fmt_name(rgba_of(in->deep)), num, den);
     } else {
         char layout[128];
         AVChannelLayout channels = {0};
@@ -4909,8 +5007,11 @@ static int32_t open_output(filter_t *f, const AVFilterInOut *out) {
     int video = avfilter_pad_get_type(out->filter_ctx->output_pads, out->pad_idx) == AVMEDIA_TYPE_VIDEO;
     AVFilterContext *format = NULL;
     f->kind = video ? PION_FFMPEG_KIND_VIDEO : PION_FFMPEG_KIND_AUDIO;
-    int rc = avfilter_graph_create_filter(&format, avfilter_get_by_name(video ? "format" : "aformat"), "convert",
-                                          video ? "pix_fmts=rgba" : f->is_float ? "sample_fmts=flt" : "sample_fmts=s16", NULL, f->graph);
+    char want[64];
+    snprintf(want, sizeof(want), video ? "pix_fmts=%s" : "sample_fmts=%s",
+             video ? av_get_pix_fmt_name(rgba_of(f->deep)) : av_get_sample_fmt_name(format_of(f->is_float)));
+    int rc = avfilter_graph_create_filter(&format, avfilter_get_by_name(video ? "format" : "aformat"), "convert", want, NULL,
+                                          f->graph);
     if (rc >= 0) {
         rc = avfilter_graph_create_filter(&f->sink, avfilter_get_by_name(video ? "buffersink" : "abuffersink"), "output",
                                           NULL, NULL, f->graph);
@@ -4985,7 +5086,8 @@ static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg) 
     AVFilterInOut *ins = NULL;
     AVFilterInOut *outs = NULL;
     f->n = (int)cfg[PION_FFMPEG_FCFG_INPUTS];
-    f->is_float = cfg[PION_FFMPEG_FCFG_FLOAT] != 0;
+    f->is_float = (cfg[PION_FFMPEG_FCFG_WIDE] & PION_FFMPEG_WIDE_SOUND) != 0;
+    f->deep = (cfg[PION_FFMPEG_FCFG_WIDE] & PION_FFMPEG_WIDE_PICTURES) != 0;
     f->frame = av_frame_alloc();
     f->graph = avfilter_graph_alloc();
     if (f->frame == NULL || f->graph == NULL) {
@@ -5126,7 +5228,7 @@ static int32_t filter_send(filter_t *f, filter_input_t *in, const uint8_t *data,
     }
     int rc = 0;
     if (video) {
-        frame->format = AV_PIX_FMT_RGBA;
+        frame->format = rgba_of(in->deep);
         frame->width = in->w;
         frame->height = in->h;
         frame->sample_aspect_ratio = (AVRational){1, 1};
@@ -5139,7 +5241,8 @@ static int32_t filter_send(filter_t *f, filter_input_t *in, const uint8_t *data,
     rc = av_frame_get_buffer(frame, 0);
     if (rc >= 0) {
         if (video) {
-            av_image_copy_plane(frame->data[0], frame->linesize[0], data, in->w * 4, in->w * 4, in->h);
+            int row = in->w * pixel_of(in->deep);
+            av_image_copy_plane(frame->data[0], frame->linesize[0], data, row, row, in->h);
         } else {
             memcpy(frame->data[0], data, (size_t)n * (size_t)in->channels * (size_t)bytes_of(in->is_float));
         }
@@ -5169,7 +5272,8 @@ int32_t pion_ffmpeg_filter_video(int64_t h, int32_t index, const uint8_t *rgba, 
     }
     filter_input_t *in = input_at(s->obj, index, PION_FFMPEG_KIND_VIDEO);
     int32_t rc = PION_FFMPEG_E_BAD_ARG;
-    if (in != NULL && rgba != NULL && width == in->w && height == in->h && len == (int64_t)width * height * 4) {
+    if (in != NULL && rgba != NULL && width == in->w && height == in->h &&
+        len == (int64_t)width * height * pixel_of(in->deep)) {
         rc = in->over ? 0 : filter_send(s->obj, in, rgba, 1, pts_us);
     }
     release(s);
@@ -5234,7 +5338,7 @@ static int64_t give_filtered(filter_t *f, uint8_t **out, int64_t *info) {
     info[0] = f->kind;
     info[1] = frame->pts == AV_NOPTS_VALUE ? f->next_us : near_us(frame->pts, tb);
     if (f->kind == PION_FFMPEG_KIND_VIDEO) {
-        if (frame->format != AV_PIX_FMT_RGBA) {
+        if (frame->format != rgba_of(f->deep)) {
             return AVERROR_EXTERNAL;
         }
         if (!size_ok(frame->width, frame->height)) {
@@ -5247,7 +5351,7 @@ static int64_t give_filtered(filter_t *f, uint8_t **out, int64_t *info) {
         }
         info[3] = frame->width;
         info[4] = frame->height;
-        size = (int64_t)frame->width * frame->height * 4;
+        size = (int64_t)frame->width * frame->height * pixel_of(f->deep);
     } else {
         int channels = frame->ch_layout.nb_channels;
         if (frame->format != format_of(f->is_float) || channels <= 0 || frame->sample_rate <= 0 || frame->nb_samples <= 0) {
@@ -5258,16 +5362,17 @@ static int64_t give_filtered(filter_t *f, uint8_t **out, int64_t *info) {
         info[6] = channels;
         info[7] = frame->nb_samples;
         size = (int64_t)frame->nb_samples * channels * bytes_of(f->is_float);
-        if (size > INT32_MAX) {
-            return PION_FFMPEG_E_LIMIT;
-        }
+    }
+    if (size > INT32_MAX) {
+        return PION_FFMPEG_E_LIMIT;
     }
     *out = malloc((size_t)size);
     if (*out == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
     if (f->kind == PION_FFMPEG_KIND_VIDEO) {
-        av_image_copy_plane(*out, frame->width * 4, frame->data[0], frame->linesize[0], frame->width * 4, frame->height);
+        int row = frame->width * pixel_of(f->deep);
+        av_image_copy_plane(*out, row, frame->data[0], frame->linesize[0], row, frame->height);
     } else {
         memcpy(*out, frame->data[0], (size_t)size);
     }

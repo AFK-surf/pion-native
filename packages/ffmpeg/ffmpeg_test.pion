@@ -1442,6 +1442,66 @@ test "notes: silence, a cut, black and loudness are found" {
   expect(dark.length() == 1, "\{dark.length()} black parts")
 }
 
+test "deep colour: HDR10 read, filtered and written again as HDR10" {
+  let deep = fn(grey : Int) -> Bytes {
+    let out = Bytes::new(W * H * 8)
+    for i in 0..<W * H {
+      for k in 0..<4 {
+        let v = if k == 3 { 65535 } else { grey + i % W * 300 }
+        out[i * 8 + k * 2] = (v & 255).to_byte()
+        out[i * 8 + k * 2 + 1] = (v >> 8).to_byte()
+      }
+    }
+    out
+  }
+  let config = fn(encoder : String, transfer : Transfer) -> WriterConfig {
+    let video = VideoConfig::{ ..video_config(W, H, 25), encoder, pixels: Pixels::Rgba16, transfer }
+    WriterConfig::{ ..writer_config(), format: "matroska", video: Some(video) }
+  }
+  expect_err(Writer::open_memory(config("mpeg4", Transfer::Pq)), FfmpegError::Other(NO_DEPTH), "8 bits")
+  let mut file = Bytes::new(0)
+  for transfer in [Transfer::Pq, Transfer::Hlg, Transfer::Sdr] {
+    let input = [video_input(W, H, 25, pixels=Pixels::Rgba16)]
+    let flip = ok_or_panic(Filter::open("hflip", input, pixels=Pixels::Rgba16), "filter")
+    // The first time what is made here, then what the file before holds.
+    for again in [false, true] {
+      let options = ReadOptions::{ ..read_options(), hdr: Hdr::Keep, pixels: Pixels::Rgba16 }
+      let rgba = if again {
+        let r = ok_or_panic(Reader::open_bytes(file, options), "open")
+        expect(ok_or_panic(r.info(), "info").streams[0].transfer == transfer, "the kind of HDR is in the file")
+        let got = match ok_or_panic(r.read_frame(), "read") {
+          Some(Video(f)) => f.rgba
+          _ => panic("no picture")
+        }
+        ok_or_panic(r.close(), "close reader")
+        got
+      } else {
+        deep(20000)
+      }
+      expect(rgba.length() == W * H * 8, "8 bytes a pixel")
+      let frame = Frame::Video(VideoFrame::{ pts_us: if again { 40000L } else { 0L }, duration_us: 40000L, width: W, height: H, rgba })
+      expect(ok_or_panic(flip.send(frame), "send"), "taken")
+      let out = match ok_or_panic(flip.receive(), "receive") {
+        Out(Video(f)) => f.rgba
+        _ => panic("no picture")
+      }
+      let w = ok_or_panic(Writer::open_memory(config("ffv1", transfer)), "open_memory")
+      expect_err(w.write_video(picture(W, H, fn(_ : Int, _ : Int) -> (Int, Int, Int, Int) { (0, 0, 0, 255) })), FfmpegError::BadArg, "8 bits")
+      ok_or_panic(w.write_video(out), "write")
+      file = ok_or_panic(w.finish_bytes(), "finish_bytes")
+      ok_or_panic(w.close(), "close writer")
+      if again { // mirrored twice
+        for i in 0..<W * H * 4 {
+          let want = if i % 4 == 3 { 65535 } else { 20000 + i / 4 % W * 300 }
+          let got = out[i * 2].to_int() + out[i * 2 + 1].to_int() * 256
+          expect(got - want < 150 && want - got < 150, "\{i}: \{got} for \{want}")
+        }
+      }
+    }
+    ok_or_panic(flip.close(), "close filter")
+  }
+}
+
 test "hdr: as SDR by default, or as it is stored" {
   let dir = tmp_dir()
   let path = dir + "/hdr.mkv"

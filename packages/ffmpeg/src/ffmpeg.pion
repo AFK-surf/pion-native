@@ -319,6 +319,27 @@ pub enum SampleFormat {
   F32
 }
 
+/// How many bits a colour of a picture has. Four colours make a pixel: red, green, blue, alpha.
+#derive(Eq)
+pub enum Pixels {
+  /// 8 bits, 4 bytes a pixel.
+  Rgba8
+  /// 16 bits, 8 bytes a pixel, each colour little-endian from 0 to 65535: for HDR, for 10-bit recordings, and for work
+  /// in several steps that would leave steps in a sky.
+  Rgba16
+}
+
+/// How the numbers of a picture stand for light.
+#derive(Eq)
+pub enum Transfer {
+  /// Everything that is not HDR.
+  Sdr
+  /// HDR10 (SMPTE ST 2084): films, consoles, most televisions.
+  Pq
+  /// HLG (ARIB STD-B67): phones and broadcast.
+  Hlg
+}
+
 /// What a reader decodes, and into what.
 pub val struct ReadOptions {
   /// Decode pictures: of `video_stream`, or else of the best video stream.
@@ -345,6 +366,8 @@ pub val struct ReadOptions {
   pub upright : Bool
   /// What to make of HDR. Other pictures are the same either way.
   pub hdr : Hdr
+  /// `Rgba16` doubles the memory of a picture. To pass HDR on, take it with `hdr: Hdr::Keep`.
+  pub pixels : Pixels
   /// `Auto` takes work off the processor, for large pictures above all. Off, since it is not always faster and
   /// the hardware's rounding may differ. `Reader::uses_hardware` tells what came of it.
   pub hardware : Hardware
@@ -365,6 +388,7 @@ pub fn read_options() -> ReadOptions {
     threads: 0,
     upright: false,
     hdr: Hdr::ToSdr,
+    pixels: Pixels::Rgba8,
     hardware: Hardware::Off,
   }
 }
@@ -391,6 +415,8 @@ pub val struct StreamInfo {
   pub pixel_format : String
   /// The source is HDR (PQ or HLG), whatever `ReadOptions.hdr` makes of it.
   pub hdr : Bool
+  /// Which kind of HDR that is: for `VideoConfig.transfer`, when pictures read with `Hdr::Keep` are written again.
+  pub transfer : Transfer
   /// Frames per second as a fraction.
   pub fps_num : Int
   pub fps_den : Int
@@ -466,7 +492,7 @@ pub struct Chapter {
   pub title : String
 }
 
-/// A decoded picture: `width * height * 4` bytes, rows top-down without padding, alpha 255 where
+/// A decoded picture: `width * height * 4` bytes, or `* 8` where `Rgba16` was asked for, rows top-down without padding, alpha 255 where
 /// the source has none.
 pub struct VideoFrame {
   /// When it is shown, from the start of the input.
@@ -531,6 +557,7 @@ fn read_cells(o : ReadOptions) -> Result[Ptr, FfmpegError] {
     flag(o.hdr == Hdr::ToSdr),
     flag(o.hardware == Hardware::Auto),
     flag(o.sample_format == SampleFormat::F32),
+    flag(o.pixels == Pixels::Rgba16),
   ]
   for i in o.audio_streams {
     values.push(i.to_int64())
@@ -733,7 +760,12 @@ fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError]
         width: at(1),
         height: at(2),
         pixel_format: unsafe { cstr_to_str(pixel_format) },
-        hdr: at(14) == 1,
+        hdr: at(14) != 0,
+        transfer: match at(14) {
+          1 => Transfer::Pq
+          2 => Transfer::Hlg
+          _ => Transfer::Sdr
+        },
         fps_num: at(3),
         fps_den: at(4),
         sar_num: at(5),
@@ -902,6 +934,12 @@ pub struct VideoConfig {
   pub variable_rate : Bool
   /// Encoder name (`libx264`, `h264_videotoolbox`). Empty: the container's usual one.
   pub encoder : String
+  /// What `write_video` gets. With `Rgba16` the encoder takes 10 bits where it can (`libx265`, `libsvtav1`,
+  /// `hevc_videotoolbox`). `libx264` can too, but few players and no phone show H.264 with 10 bits: name `yuv420p` for it.
+  pub pixels : Pixels
+  /// What the pictures are, for the file to say; nothing is converted. `Pq` and `Hlg` are HDR in the colours of BT.2020,
+  /// as `Hdr::Keep` reads it. They need an encoder with 10 bits, `NO_DEPTH` otherwise, and `Rgba16` to look like it.
+  pub transfer : Transfer
   /// `yuv420p` and the like. Empty: 4:2:0 where the encoder has it, else its first one.
   pub pixel_format : String
   /// Bits per second. 0 is the encoder's own default, very low for some (`mpeg4`: 200,000).
@@ -930,7 +968,7 @@ pub struct AudioConfig {
 }
 
 pub fn video_config(width : Int, height : Int, fps : Int) -> VideoConfig {
-  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, variable_rate: false, encoder: "", pixel_format: "", bit_rate: 0L, options: [], tags: [] }
+  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, variable_rate: false, encoder: "", pixels: Pixels::Rgba8, transfer: Transfer::Sdr, pixel_format: "", bit_rate: 0L, options: [], tags: [] }
 }
 
 pub fn audio_config(sample_rate : Int, channels : Int) -> AudioConfig {
@@ -1155,6 +1193,12 @@ fn start_writer(file : Option[String], config : WriterConfig) -> Result[Writer, 
     config.audio.length().to_int64(),
     config.subtitles.length().to_int64(),
     flag(v.variable_rate),
+    flag(v.pixels == Pixels::Rgba16),
+    match v.transfer {
+      Sdr => 0L
+      Pq => 1L
+      Hlg => 2L
+    },
   ]
   if !push_tags(names, v.tags) {
     return Err(FfmpegError::BadArg)
@@ -1220,9 +1264,9 @@ fn start_writer(file : Option[String], config : WriterConfig) -> Result[Writer, 
   }
 }
 
-/// Encodes the next picture (`width * height * 4` bytes, rows top-down) one frame after the last. With
-/// `VideoConfig.variable_rate` and more frames a second than the container can tell apart (100 in a GIF), it comes at
-/// the next time that the container has.
+/// Encodes the next picture (`width * height * 4` bytes, or `* 8` with `Rgba16`, rows top-down) one frame after the last.
+/// With `VideoConfig.variable_rate` and more frames a second than the container can tell apart (100 in a GIF), it comes
+/// at the next time that the container has.
 pub fn Writer::write_video(self : Writer, rgba : Bytes) -> Result[Unit, FfmpegError] {
   let rc = unsafe { pion_ffmpeg_writer_video(self.handle, bytes_data_ptr(rgba), rgba.length().to_int64(), -1L) }
   let _ = rgba.length()
@@ -1269,7 +1313,8 @@ pub fn Writer::finish_bytes(self : Writer) -> Result[Bytes, FfmpegError] {
 }
 
 /// A picture as a whole file: `format` is `jpeg`, `png` or `webp`. `quality`, from 1 to 100, is about what other
-/// programs call that; PNG loses nothing whatever it is. PNG and WebP keep alpha, JPEG leaves it out. WebP needs an
+/// programs call that; PNG loses nothing whatever it is. PNG and WebP keep alpha, JPEG leaves it out. Of an `Rgba16` picture
+/// PNG keeps all 16 bits, the others 8. WebP needs an
 /// FFmpeg with `libwebp` (`has_encoder("libwebp")`), else `NoCodec`.
 pub fn encode_image(frame : VideoFrame, format : String, quality : Int = 90) -> Result[Bytes, FfmpegError] {
   let cell = unsafe { ptr_alloc(8L) }
@@ -1322,6 +1367,7 @@ pub val struct FilterInput {
   pub sample_rate : Int
   pub channels : Int
   pub sample_format : SampleFormat
+  pub pixels : Pixels
 }
 
 /// Pictures of that size, `fps_num / fps_den` a second.
@@ -1331,8 +1377,9 @@ pub fn video_input(
   fps_num : Int,
   fps_den : Int = 1,
   label : String = "in",
+  pixels : Pixels = Pixels::Rgba8,
 ) -> FilterInput {
-  FilterInput::{ label, kind: StreamKind::Video, width, height, fps_num, fps_den, sample_rate: 0, channels: 0, sample_format: SampleFormat::I16 }
+  FilterInput::{ label, kind: StreamKind::Video, width, height, fps_num, fps_den, sample_rate: 0, channels: 0, sample_format: SampleFormat::I16, pixels }
 }
 
 pub fn audio_input(
@@ -1341,7 +1388,7 @@ pub fn audio_input(
   label : String = "in",
   sample_format : SampleFormat = SampleFormat::I16,
 ) -> FilterInput {
-  FilterInput::{ label, kind: StreamKind::Audio, width: 0, height: 0, fps_num: 0, fps_den: 0, sample_rate, channels, sample_format }
+  FilterInput::{ label, kind: StreamKind::Audio, width: 0, height: 0, fps_num: 0, fps_den: 0, sample_rate, channels, sample_format, pixels: Pixels::Rgba8 }
 }
 
 /// What comes out of a filter graph, to configure a `Writer` with. What does not apply is 0.
@@ -1391,7 +1438,7 @@ pub fn filter_path(path : String) -> String {
 /// Builds the graph that `graph` describes in FFmpeg's language: `scale=640:-2,hflip`, or with
 /// labels `[in]scale=640:-2[a];[a][logo]overlay=10:10`. An input whose label is not in it goes to the
 /// first open end without one. It must use every input once (`split` makes more of one) and leave
-/// one output open. Sound comes out as `sample_format`, whatever the inputs have.
+/// one output open. Sound comes out as `sample_format`, pictures as `pixels`, whatever the inputs have.
 ///
 /// The graph may read the files whose absolute paths are in `files`, and no others: `lut3d`,
 /// `subtitles`, `ass`, `movie`, `arnndn`, `fontfile` of `drawtext`. Write a path into it with
@@ -1406,9 +1453,11 @@ pub fn Filter::open(
   files : Array[String] = [],
   threads : Int = 0,
   sample_format : SampleFormat = SampleFormat::I16,
+  pixels : Pixels = Pixels::Rgba8,
 ) -> Result[Filter, FfmpegError] {
   let texts : Array[String] = [graph]
-  let numbers : Array[Int64] = [inputs.length().to_int64(), threads.to_int64(), files.length().to_int64(), flag(sample_format == SampleFormat::F32)]
+  let wide = flag(sample_format == SampleFormat::F32) + 2L * flag(pixels == Pixels::Rgba16)
+  let numbers : Array[Int64] = [inputs.length().to_int64(), threads.to_int64(), files.length().to_int64(), wide]
   for i in inputs {
     texts.push(i.label)
     numbers.push(
@@ -1421,7 +1470,7 @@ pub fn Filter::open(
     for n in [i.width, i.height, i.fps_num, i.fps_den, i.sample_rate, i.channels] {
       numbers.push(n.to_int64())
     }
-    numbers.push(flag(i.sample_format == SampleFormat::F32))
+    numbers.push(flag(i.sample_format == SampleFormat::F32 || i.pixels == Pixels::Rgba16))
   }
   for path in files {
     texts.push(path)
@@ -1462,7 +1511,7 @@ pub fn Filter::output(self : Filter) -> Result[FilterOutput, FfmpegError] {
   out
 }
 
-/// Gives a frame of the configured size, or rate, channels and sample format, to an input. `false` when the graph
+/// Gives a frame of the configured size and `pixels`, or rate, channels and sample format, to an input. `false` when the graph
 /// takes nothing more from it (a `trim` has its end): the frame is dropped, and so are later ones.
 /// Send what `receive` asks for; what is sent ahead of that waits in memory.
 pub fn Filter::send(self : Filter, frame : Frame, input : Int = 0) -> Result[Bool, FfmpegError] {
@@ -1596,6 +1645,10 @@ pub let LIBRARY_VERSION : Int = -10010
 
 /// Code in `FfmpegError::Other` when `Metadata.cover` is no JPEG or PNG file.
 pub let BAD_COVER : Int = -10011
+
+/// Code in `FfmpegError::Other` when `VideoConfig.transfer` is HDR and the encoder, or the `pixel_format` named, has less
+/// than 10 bits a colour.
+pub let NO_DEPTH : Int = -10013
 
 /// Subtitles that are pictures (PGS, DVD, DVB), or that nothing here can read as text.
 pub let NO_TEXT : Int = -10012

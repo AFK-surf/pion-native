@@ -86,7 +86,7 @@ jobs:
           cd "$RUNNER_TEMP/ci-tests"
           (
             rc=0
-            PION_GPU_REQUIRE_DEVICE=1 C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" \
+            PION_GPU_REQUIRE_DEVICE=1 PION_AIO_REQUIRE_URING=1 C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" \
               sh "$GITHUB_WORKSPACE/scripts/c-suite.sh" || rc=$?
             echo "$rc" >c-suite.rc.part
             mv c-suite.rc.part c-suite.rc

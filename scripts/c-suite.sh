@@ -24,7 +24,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-ALL_PKGS="sqlite udp tcp netwatch fs_ops opus keyring audio_loopback zstd win_ops gpu sysproxy ffmpeg"
+ALL_PKGS="sqlite udp tcp aio netwatch fs_ops opus keyring audio_loopback zstd win_ops gpu sysproxy ffmpeg"
 PKGS=${*:-$ALL_PKGS}
 
 trap 'wait; rm -rf "$WORK"' EXIT
@@ -206,6 +206,7 @@ libs_for() {
 # Defines of a package's C test build: test-only ones (never in its pion.toml), and `PION_OPUS_BUNDLED`.
 defs_for() {
   case "$1" in
+    aio) echo "-DPION_AIO_TESTING" ;;
     fs_ops) echo "-DPION_FS_OPS_TESTING" ;;
     gpu) echo "-DPION_GPU_TESTING" ;;
     netwatch) echo "-DPION_NETWATCH_TESTING" ;;
@@ -592,6 +593,7 @@ suite_env() {
 # What it depends on for package $1 alone: the libraries found for it.
 pkg_env() {
   case "$1" in
+    aio) echo "uring=${PION_AIO_REQUIRE_URING:-}" ;;
     opus) echo "opus=$OPUS_SYS" ;;
     zstd) echo "zstd=$ZSTD_FLAGS" ;;
     ffmpeg) echo "ffmpeg=$FFMPEG_FLAGS $(pkg-config --modversion $FFMPEG_LIBS 2>/dev/null | tr '\n' ' ')" ;;

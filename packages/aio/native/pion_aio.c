@@ -1,0 +1,2091 @@
+/* See pion_aio.h, and "aio" in AGENTS.md for the rules this file keeps.
+ *
+ * Parts: handles | the Io, its tasks and groups | the fake | direct calls | the thread pool |
+ * batches (common) | batches over epoll and threads | batches over io_uring | entry points. */
+#define _GNU_SOURCE
+#include "pion_aio.h"
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <linux/io_uring.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#endif
+
+#define CANCELED PION_AIO_E_CANCELED
+#define TIMED_OUT PION_AIO_E_TIMED_OUT
+#define CLOSED PION_AIO_E_CLOSED
+#define INVALID PION_AIO_E_INVALID
+#define HANGS (-6001) /* fake: this operation does not end by itself */
+#define FOREVER INT64_MAX
+
+/* ---- Handles ----
+ * handle = generation << 16 | slot. A slot's state word is generation << 17 | closing << 16 | pins.
+ * Closing never waits: it ends the handle at once, and whoever lets go of the last pin frees what is behind
+ * it. So a descriptor stays open, and its number unused, for as long as any call or the kernel uses it. */
+enum { K_IO = 1, K_TASK, K_LISTENER, K_CONN, K_FILE, K_BATCH };
+#define SLOTS 65536
+#define MAX_GEN ((INT64_C(1) << 46) - 1)
+#define CLOSING UINT64_C(0x10000)
+#define PINS UINT64_C(0xffff)
+typedef struct {
+  _Atomic uint64_t state;
+  _Atomic int64_t owner; /* handle of the Io it belongs to */
+  _Atomic int32_t kind;
+  int32_t fd, next_free;
+  uint8_t direct;
+  void *p; /* an io, task, batch or fake object */
+} slot;
+static slot g_slots[SLOTS];
+static pthread_mutex_t g_table_lock = PTHREAD_MUTEX_INITIALIZER; /* a leaf: nothing is locked under it */
+static int32_t g_free = -1, g_used = 1;                          /* slot 0 stays unused, so 0 is no handle */
+static void destroy(slot *s);
+
+static int64_t handle_of(const slot *s, uint64_t state) { return (int64_t)(state >> 17 << 16) | (int64_t)(s - g_slots); }
+
+/* Takes over `fd` / `p` only when it succeeds. The new handle starts with `pins` pins. */
+static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned pins) {
+  pthread_mutex_lock(&g_table_lock);
+  int32_t i = g_free;
+  if (i >= 0) g_free = g_slots[i].next_free;
+  else if (g_used < SLOTS) i = g_used++;
+  pthread_mutex_unlock(&g_table_lock);
+  if (i < 0) return -ENFILE;
+  slot *s = &g_slots[i];
+  uint64_t gen = (atomic_load(&s->state) >> 17) + 1;
+  s->fd = fd;
+  s->p = p;
+  s->direct = 0;
+  atomic_store(&s->kind, kind);
+  atomic_store(&s->owner, owner);
+  atomic_store(&s->state, gen << 17 | pins);
+  return handle_of(s, gen << 17);
+}
+
+static slot *pin_with(int64_t h, int32_t kind, uint64_t also) {
+  if (h <= 0) return NULL;
+  slot *s = &g_slots[h & 0xffff];
+  uint64_t v = atomic_load(&s->state);
+  do {
+    if (v >> 17 != (uint64_t)h >> 16 || (v & CLOSING) || (v & PINS) == PINS) return NULL;
+    if (kind && atomic_load(&s->kind) != kind) return NULL;
+  } while (!atomic_compare_exchange_weak(&s->state, &v, (v + 1) | also));
+  return s;
+}
+static slot *pin(int64_t h, int32_t kind) { return pin_with(h, kind, 0); }
+static int is_closing(slot *s) { return (atomic_load(&s->state) & CLOSING) != 0; }
+
+static void unpin(slot *s) {
+  uint64_t v = atomic_fetch_sub(&s->state, 1) - 1;
+  if (!(v & CLOSING) || (v & PINS)) return;
+  destroy(s);
+  uint64_t gen = v >> 17;
+  atomic_store(&s->owner, 0);
+  s->p = NULL;
+  s->fd = -1;
+  pthread_mutex_lock(&g_table_lock);
+  if (gen < (uint64_t)MAX_GEN) { /* a slot whose generations are used up is retired, never reused */
+    s->next_free = g_free;
+    g_free = (int32_t)(s - g_slots);
+  }
+  pthread_mutex_unlock(&g_table_lock);
+}
+
+static int64_t now_ns(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+static int64_t deadline_of(int64_t ms) {
+  if (ms < 0 || ms > INT64_MAX / 4000000) return FOREVER;
+  return ms == 0 ? 0 : now_ns() + ms * 1000000;
+}
+
+/* ---- The Io, its tasks and groups ---- */
+typedef struct task task;
+typedef struct group group;
+typedef struct batch batch;
+typedef struct op op;
+typedef struct fobj fobj;
+typedef struct {
+  _Atomic int32_t refs, closing;
+  int32_t mode, max_tasks;
+  char reason[96];
+  int64_t self;
+  pthread_mutex_t lock; /* everything below, every list of tasks, groups and pool work, every fake object */
+  pthread_cond_t cond;  /* a task ended, a pool thread ended, something was canceled or closed */
+  int32_t live, placed; /* tasks; places kept for operations of a threads batch. `max_tasks` holds for both */
+  group *groups;
+  batch *batches;
+  op *jobs, *jobs_end;
+  pthread_cond_t work;
+  int32_t idle, queued, threads, max_threads;
+  /* fake */
+  fobj *fakes;
+  int32_t *order, order_len;
+  int64_t submitted;
+} io_t;
+
+struct group {
+  group *next, *prev, *below; /* the Io's list; the group opened before this one on the same thread */
+  io_t *io;
+  task *owner, *tasks;
+  int32_t live, canceled;
+};
+struct task {
+  task *next, *prev;
+  io_t *io;
+  group *in;
+  int64_t self;
+  _Atomic int32_t cancel;  /* 0 no, 1 asked for, 2 reported */
+  _Atomic int32_t wake_fd; /* made when it first has to wait */
+};
+static _Thread_local task *t_task;
+static _Thread_local group *t_group;
+
+static void io_ref(io_t *io) { atomic_fetch_add(&io->refs, 1); }
+static void fakes_free(io_t *io);
+static void io_unref(io_t *io) {
+  if (atomic_fetch_sub(&io->refs, 1) != 1) return;
+  fakes_free(io);
+  free(io->order);
+  pthread_mutex_destroy(&io->lock);
+  pthread_cond_destroy(&io->cond);
+  pthread_cond_destroy(&io->work);
+  free(io);
+}
+
+static void poke(int fd) {
+  uint64_t one = 1;
+  if (fd >= 0) while (write(fd, &one, 8) < 0 && errno == EINTR) {}
+}
+static void drain(int fd) {
+  uint64_t x;
+  while (read(fd, &x, 8) < 0 && errno == EINTR) {}
+}
+
+/* With the Io's lock held. Also ends what the task itself is waiting for in its own groups. */
+static void cancel_group_tasks(group *g);
+static void cancel_task(task *t) {
+  int32_t none = 0;
+  if (atomic_compare_exchange_strong(&t->cancel, &none, 1)) poke(atomic_load(&t->wake_fd));
+  for (group *g = t->io->groups; g; g = g->next)
+    if (g->owner == t) cancel_group_tasks(g);
+}
+static void cancel_group_tasks(group *g) {
+  g->canceled = 1;
+  for (task *t = g->tasks; t; t = t->next) cancel_task(t);
+}
+
+/* Whether the current call has to end with `Canceled`: once for each request. */
+static int take_cancel(task *t) {
+  int32_t asked = 1;
+  if (!t || !atomic_compare_exchange_strong(&t->cancel, &asked, 2)) return 0;
+  int fd = atomic_load(&t->wake_fd);
+  if (fd >= 0) drain(fd);
+  return 1;
+}
+
+#ifdef __linux__
+/* A cancel sets the flag, then signals; whoever sees the signal drains it and looks at the flag again. */
+static void drain_task(void) {
+  if (t_task && atomic_load(&t_task->wake_fd) >= 0) drain(atomic_load(&t_task->wake_fd));
+}
+#endif
+
+/* ---- Fake ---- */
+typedef struct feed {
+  struct feed *next;
+  int64_t conn;
+  int32_t kind, len, used, err;
+  uint8_t data[];
+} feed;
+struct fobj {
+  fobj *next;
+  int64_t self, bad_at;
+  int32_t kind, send_limit, len, cap;
+  feed *feeds, **end;
+  uint8_t *data; /* sent bytes, or the file */
+};
+
+static void fakes_free(io_t *io) {
+  for (fobj *o = io->fakes, *n; o; o = n) {
+    n = o->next;
+    for (feed *f = o->feeds, *m; f; f = m) { m = f->next; free(f); }
+    free(o->data);
+    free(o);
+  }
+}
+static fobj *fake_of(io_t *io, int64_t h) {
+  fobj *o = io->fakes;
+  while (o && o->self != h) o = o->next;
+  return o;
+}
+static int fake_grow(fobj *o, int64_t len) {
+  if (len > INT32_MAX) return -EFBIG;
+  if (len > o->cap) {
+    int64_t cap = len * 2 > INT32_MAX ? INT32_MAX : len * 2;
+    uint8_t *p = realloc(o->data, (size_t)cap);
+    if (!p) return -ENOMEM;
+    memset(p + o->cap, 0, (size_t)(cap - o->cap));
+    o->data = p;
+    o->cap = (int32_t)cap;
+  }
+  if (len > o->len) o->len = (int32_t)len;
+  return 0;
+}
+static void feed_drop(fobj *o) {
+  feed *f = o->feeds;
+  o->feeds = f->next;
+  if (!o->feeds) o->end = &o->feeds;
+  free(f);
+}
+/* One operation, with the Io's lock held. Accept gives the handle, everything else a count or an error. */
+static int64_t fake_do(fobj *o, int32_t kind, uint8_t *p, int32_t len, int64_t at) {
+  feed *f = o->feeds;
+  switch (kind) {
+    case PION_AIO_ACCEPT: {
+      if (!f) return CLOSED;
+      if (f->kind == 2) return HANGS;
+      int64_t r = f->conn ? f->conn : f->err;
+      feed_drop(o);
+      return r;
+    }
+    case PION_AIO_RECV: {
+      if (!f) return 0;
+      if (f->kind == 2) return HANGS;
+      if (f->kind == 1) {
+        int32_t err = f->err;
+        feed_drop(o);
+        return err;
+      }
+      int32_t n = f->len - f->used < len ? f->len - f->used : len;
+      memcpy(p, f->data + f->used, (size_t)n);
+      f->used += n;
+      if (f->used == f->len) feed_drop(o);
+      return n;
+    }
+    case PION_AIO_SEND: {
+      int32_t n = o->send_limit >= 0 && o->len + (int64_t)len > o->send_limit ? o->send_limit - o->len : len, old = o->len;
+      int e = n > 0 ? fake_grow(o, (int64_t)old + n) : 0;
+      if (e) return e;
+      if (n > 0) memcpy(o->data + old, p, (size_t)n);
+      return n < len ? -ECONNRESET : 0;
+    }
+    case PION_AIO_READ: {
+      int64_t n = at >= o->len ? 0 : o->len - at < len ? o->len - at : len;
+      if (o->bad_at >= at && o->bad_at < at + n) return -EIO;
+      if (n > 0) memcpy(p, o->data + at, (size_t)n);
+      return n;
+    }
+    case PION_AIO_WRITE: {
+      if (o->bad_at >= at && o->bad_at < at + len) return -EIO;
+      int e = at > INT32_MAX ? -EFBIG : fake_grow(o, at + len);
+      if (e) return e;
+      memcpy(o->data + at, p, (size_t)len);
+      return 0;
+    }
+    default: return 0;
+  }
+}
+/* A direct call on a fake object. */
+static int64_t fake_call(io_t *io, slot *s, task *t, int32_t kind, uint8_t *p, int32_t len, int64_t at, int64_t deadline) {
+  int64_t r;
+  pthread_mutex_lock(&io->lock);
+  for (;;) {
+    if (take_cancel(t)) { r = CANCELED; break; }
+    if (is_closing(s)) { r = CLOSED; break; }
+    r = fake_do(s->p, kind, p, len, at);
+    if (r != HANGS) break;
+    if (deadline != FOREVER) { r = TIMED_OUT; break; } /* no real time passes in a fake */
+    pthread_cond_wait(&io->cond, &io->lock);
+  }
+  pthread_mutex_unlock(&io->lock);
+  return r;
+}
+
+/* ---- Direct calls ----
+ * Try first, wait only when the kernel has nothing: with one operation under way there is nothing to gain from
+ * io_uring. The task is given, since a pool thread works for an operation of a batch, not for a task. */
+static int32_t backend_refuses(int32_t mode) {
+#ifdef __linux__
+  return mode < PION_AIO_AUTO || mode > PION_AIO_SINGLE ? INVALID : 0;
+#else
+  (void)mode;
+  return -ENOSYS;
+#endif
+}
+
+#ifdef __linux__
+static int wake_fd_of(task *t) {
+  int fd = atomic_load(&t->wake_fd);
+  if (fd < 0) {
+    fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (fd < 0) return -errno;
+    atomic_store(&t->wake_fd, fd); /* a cancel before this is seen by the check after it */
+  }
+  return fd;
+}
+
+/* Waits until `fd` (or nothing, -1) is ready: 0, or why the call has to end. */
+static int32_t wait_fd(int fd, short events, slot *s, io_t *io, task *t, int64_t deadline) {
+  struct pollfd p[2] = {{.fd = fd, .events = events}, {.fd = -1, .events = POLLIN}};
+  if (t && (p[1].fd = wake_fd_of(t)) < 0) return p[1].fd;
+  for (;;) {
+    if (take_cancel(t)) return CANCELED;
+    if (s ? is_closing(s) : io && atomic_load(&io->closing)) return CLOSED;
+    struct timespec ts, *tp = NULL;
+    if (deadline != FOREVER) {
+      int64_t left = deadline == 0 ? 0 : deadline - now_ns();
+      if (left < 0) left = 0;
+      ts.tv_sec = (time_t)(left / 1000000000);
+      ts.tv_nsec = (long)(left % 1000000000);
+      tp = &ts;
+    }
+    int n = ppoll(p, 2, tp, NULL);
+    if (n < 0 && errno != EINTR) return -errno;
+    if (n == 0) return TIMED_OUT;
+    if (n < 0) continue;
+    if (p[1].revents) { drain(p[1].fd); continue; }
+    if (p[0].revents) return is_closing(s) ? CLOSED : 0;
+  }
+}
+
+/* Errors of `accept` that belong to one client, not to the listener (accept(2), "Error handling"). */
+static int client_gone(int e) {
+  return e == ECONNABORTED || e == EPROTO || e == EPERM || e == ENETDOWN || e == ENOPROTOOPT || e == EHOSTDOWN ||
+         e == ENONET || e == EHOSTUNREACH || e == EOPNOTSUPP || e == ENETUNREACH || e == EINTR;
+}
+/* Owns `fd`. The descriptor blocks; every call says MSG_DONTWAIT itself. TCP_NODELAY comes from the listener. */
+static int64_t conn_new(int64_t io, int fd) {
+  int64_t h = slot_new(K_CONN, io, fd, NULL, 0);
+  if (h < 0) close(fd);
+  return h;
+}
+static int64_t do_accept(slot *s, task *t, int64_t deadline) {
+  for (;;) {
+    if (take_cancel(t)) return CANCELED;
+    int fd = accept4(s->fd, NULL, NULL, SOCK_CLOEXEC);
+    if (is_closing(s)) {
+      if (fd >= 0) close(fd);
+      return CLOSED;
+    }
+    if (fd >= 0) return conn_new(atomic_load(&s->owner), fd);
+    if (client_gone(errno)) continue;
+    if (errno != EAGAIN) return -errno;
+    int32_t e = wait_fd(s->fd, POLLIN, s, NULL, t, deadline);
+    if (e) return e;
+  }
+}
+static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline) {
+  for (;;) {
+    if (take_cancel(t)) return CANCELED;
+    ssize_t n = recv(s->fd, p, (size_t)len, MSG_DONTWAIT);
+    if (n > 0) return (int32_t)n;
+    int e = errno;
+    if (is_closing(s)) return CLOSED;
+    if (n == 0) return 0;
+    if (e == EINTR) continue;
+    if (e != EAGAIN) return -e;
+    int32_t w = wait_fd(s->fd, POLLIN, s, NULL, t, deadline);
+    if (w) return w;
+  }
+}
+static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline) {
+  for (int32_t done = 0; done < len;) {
+    if (take_cancel(t)) return CANCELED;
+    ssize_t n = send(s->fd, p + done, (size_t)(len - done), MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n >= 0) { done += (int32_t)n; continue; }
+    int e = errno;
+    if (is_closing(s)) return CLOSED;
+    if (e == EINTR) continue;
+    if (e != EAGAIN) return -e;
+    int32_t w = wait_fd(s->fd, POLLOUT, s, NULL, t, deadline);
+    if (w) return w;
+  }
+  return 0;
+}
+/* A descriptor that is no handle yet; blocking again once connected. */
+static int64_t do_connect(int64_t io, task *t, const struct sockaddr_storage *a, socklen_t len, int64_t deadline) {
+  if (take_cancel(t)) return CANCELED;
+  int fd = socket(a->ss_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0), one = 1;
+  if (fd < 0) return -errno;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  slot *s = NULL;
+  int32_t e = 0;
+  /* As a handle from the start, so that `shutdown` of the Io ends the wait. */
+  int64_t h = slot_new(K_CONN, io, fd, NULL, 1);
+  if (h < 0) { close(fd); return h; }
+  s = &g_slots[h & 0xffff];
+  if (connect(fd, (const struct sockaddr *)a, len)) {
+    e = errno == EINPROGRESS || errno == EINTR ? wait_fd(fd, POLLOUT, s, NULL, t, deadline) : -errno;
+    socklen_t n = sizeof one;
+    if (!e && (getsockopt(fd, SOL_SOCKET, SO_ERROR, &one, &n) || one)) e = one ? -one : -errno;
+  }
+  if (!e && fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)) e = -errno;
+  if (!e && is_closing(s)) e = CLOSED;
+  if (e) pion_aio_close(0, h);
+  unpin(s);
+  return e ? e : h;
+}
+
+/* O_DIRECT wants everything on a sector; 512 is the smallest there is, the device may want more (EINVAL). */
+static int misaligned(const slot *s, const uint8_t *p, int32_t len, int64_t at) {
+  return s->direct && (((uintptr_t)p | (uint64_t)len | (uint64_t)at) & 511);
+}
+static int32_t do_read(slot *s, uint8_t *p, int32_t len, int64_t at) {
+  int32_t done = 0;
+  while (done < len) {
+    ssize_t n = pread(s->fd, p + done, (size_t)(len - done), at + done);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) return -errno;
+    done += (int32_t)n;
+    if (n == 0 || (s->direct && (n & 511))) break;
+  }
+  return done;
+}
+static int32_t do_write(slot *s, const uint8_t *p, int32_t len, int64_t at) {
+  for (int32_t done = 0; done < len;) {
+    ssize_t n = pwrite(s->fd, p + done, (size_t)(len - done), at + done);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return n < 0 ? -errno : -EIO;
+    done += (int32_t)n;
+  }
+  return 0;
+}
+static int32_t do_sync(slot *s) {
+  while (fsync(s->fd))
+    if (errno != EINTR) return -errno;
+  return 0;
+}
+
+/* `host` as an address, or through the system's resolver (which blocks, and cannot be canceled). */
+static int32_t resolve(const void *host, int32_t len, int32_t port, int names, struct addrinfo **out) {
+  char name[256], service[8];
+  if (len <= 0 || len >= (int32_t)sizeof name || memchr(host, 0, (size_t)len) || port < 0 || port > 65535) return INVALID;
+  memcpy(name, host, (size_t)len);
+  name[len] = 0;
+  snprintf(service, sizeof service, "%d", port);
+  struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICHOST | AI_NUMERICSERV};
+  int e = getaddrinfo(name, service, &hints, out);
+  if (e == EAI_NONAME && names) {
+    hints.ai_flags = AI_NUMERICSERV;
+    e = getaddrinfo(name, service, &hints, out);
+    if (e == EAI_NONAME) return -EHOSTUNREACH;
+  }
+  if (e == 0) return 0;
+  return e == EAI_SYSTEM ? -errno : e == EAI_MEMORY ? -ENOMEM : e == EAI_AGAIN ? -EAGAIN : names ? -EHOSTUNREACH : INVALID;
+}
+#endif
+
+/* ---- Batches: what all implementations share ----
+ * A batch belongs to the thread that opened it. Operations and buffers are arrays; an operation's slot is free
+ * again only when its completion was handed out. In one batch, operations of one direction on one socket run in
+ * the order they were submitted: only the first of the chain is started. */
+enum { FREE, QUEUED, RUN, POLLING, DONE };
+struct op {
+  int32_t kind, state, res, buf, from, len, done, fd;
+  int32_t next;  /* chain, list of finished ones or list of free ones; -1 ends it */
+  int32_t start; /* list of those to start */
+  int32_t heap;  /* place among the timers, -1 for none */
+  int32_t canceled, placed;
+  int64_t gen, target, made, at, tag, order;
+  slot *s;
+  op *job_next;
+  batch *b;
+  task waiter; /* threads: what a cancel wakes */
+#ifdef __linux__
+  struct sockaddr_storage addr;
+  socklen_t addr_len;
+#endif
+};
+typedef struct {
+  int64_t h;
+  int32_t head[2], tail[2];
+  uint8_t can[2], hup, watched;
+} watch;
+typedef struct { int32_t first, last; } list;
+#ifdef __linux__
+typedef struct {
+  int fd;
+  unsigned *sq_head, *sq_tail, *cq_head, *cq_tail, sq_mask, sq_size, cq_mask, tail, sent;
+  struct io_uring_sqe *sqes;
+  struct io_uring_cqe *cqes;
+  void *map;
+  size_t map_len, sqes_len;
+} ring;
+#endif
+struct batch {
+  io_t *io;
+  batch *next, *prev;
+  int64_t self;
+  pthread_t thread;
+  int32_t nops, buf_size, nfree_bufs, timers, pending, watching_task, skipped;
+  op *ops;
+  int32_t free_op;
+  list done, to_start;
+  uint8_t *mem, *in_use;
+  size_t mem_len;
+  int64_t *buf_gen;
+  int32_t *free_bufs, *heap;
+  watch *watches;
+  /* what other threads finished, under the Io's lock */
+  op *over;
+  int wake_fd, ep;
+#ifdef __linux__
+  ring r;
+#endif
+};
+#define BUF_BITS 20
+#define MAX_OPS 32000 /* room in io_uring's largest queue for a completion and a cancel of each, so none is ever lost */
+
+static void append(batch *b, list *l, int32_t i, int by_start) {
+  int32_t *link = by_start ? &b->ops[i].start : &b->ops[i].next;
+  *link = -1;
+  if (l->first < 0) l->first = i;
+  else if (by_start) b->ops[l->last].start = i;
+  else b->ops[l->last].next = i;
+  l->last = i;
+}
+static int side_of(int32_t kind) { return kind == PION_AIO_SEND ? 1 : kind == PION_AIO_RECV || kind == PION_AIO_ACCEPT ? 0 : -1; }
+
+static int sooner(batch *b, int32_t x, int32_t y) { return b->ops[x].at < b->ops[y].at; }
+static void heap_put(batch *b, int32_t at, int32_t i) { b->heap[at] = i; b->ops[i].heap = at; }
+static void heap_fix(batch *b, int32_t at) {
+  int32_t i = b->heap[at];
+  while (at > 0 && sooner(b, i, b->heap[(at - 1) / 2])) { heap_put(b, at, b->heap[(at - 1) / 2]); at = (at - 1) / 2; }
+  for (;;) {
+    int32_t c = at * 2 + 1;
+    if (c >= b->timers) break;
+    if (c + 1 < b->timers && sooner(b, b->heap[c + 1], b->heap[c])) c++;
+    if (!sooner(b, b->heap[c], i)) break;
+    heap_put(b, at, b->heap[c]);
+    at = c;
+  }
+  heap_put(b, at, i);
+}
+static void heap_remove(batch *b, int32_t i) {
+  int32_t at = b->ops[i].heap, last = b->heap[--b->timers];
+  b->ops[i].heap = -1;
+  if (last == i) return;
+  heap_put(b, at, last);
+  heap_fix(b, at);
+}
+
+/* The one way an operation ends. Starting what waited behind it is left to `start_waiting`. */
+static void finish(batch *b, int32_t i, int64_t res) {
+  op *o = &b->ops[i];
+  int side = side_of(o->kind);
+  if (res == -ECANCELED) res = CANCELED;
+  if ((o->kind == PION_AIO_ACCEPT || o->kind == PION_AIO_CONNECT) && res > 0) { o->made = res; res = 0; }
+  if (o->s) {
+    if (side >= 0 && is_closing(o->s) && (res < 0 || o->kind != PION_AIO_SEND)) {
+      if (o->made) { pion_aio_close(0, o->made); o->made = 0; }
+      if (res <= 0) res = CLOSED;
+    }
+    if (side >= 0) {
+      watch *w = &b->watches[o->target & 0xffff];
+      if (w->head[side] == i) { /* one canceled further back was taken out already */
+        w->head[side] = o->next;
+        if (o->next >= 0) append(b, &b->to_start, o->next, 1);
+      }
+    }
+    unpin(o->s);
+    o->s = NULL;
+  }
+  if (o->placed) {
+    o->placed = 0;
+    pthread_mutex_lock(&b->io->lock);
+    b->io->placed--;
+    pthread_mutex_unlock(&b->io->lock);
+  }
+  o->res = (int32_t)res;
+  o->state = DONE;
+  append(b, &b->done, i, 0);
+}
+
+static void start(batch *b, int32_t i);
+static void start_waiting(batch *b) {
+  while (b->to_start.first >= 0) {
+    int32_t i = b->to_start.first;
+    b->to_start.first = b->ops[i].start;
+    if (b->ops[i].state == QUEUED) start(b, i);
+  }
+}
+
+#ifdef __linux__
+static uint8_t *op_ptr(batch *b, const op *o) {
+  return b->mem + (size_t)o->buf * (size_t)b->buf_size + (size_t)o->from + (size_t)o->done;
+}
+
+/* The kernel moved `n` bytes for `i`: ends it, or goes on with the rest. */
+static void moved(batch *b, int32_t i, int64_t n) {
+  op *o = &b->ops[i];
+  o->done += (int32_t)n;
+  int whole = o->done >= o->len;
+  switch (o->kind) {
+    case PION_AIO_SEND: if (whole) { finish(b, i, 0); return; } break;
+    case PION_AIO_WRITE:
+      if (whole || n == 0) { finish(b, i, whole ? 0 : -EIO); return; }
+      break;
+    case PION_AIO_READ:
+      if (whole || n == 0 || (o->s->direct && (n & 511))) { finish(b, i, o->done); return; }
+      break;
+    default: finish(b, i, n); return;
+  }
+  start(b, i);
+}
+
+/* ---- The thread pool: files of an epoll batch, everything of a threads batch ---- */
+static int64_t run_op(op *o) {
+  uint8_t *p = o->buf >= 0 ? op_ptr(o->b, o) : NULL;
+  int32_t len = o->len - o->done;
+  switch (o->kind) {
+    case PION_AIO_ACCEPT: return do_accept(o->s, &o->waiter, FOREVER);
+    case PION_AIO_CONNECT: return do_connect(o->b->io->self, &o->waiter, &o->addr, o->addr_len, FOREVER);
+    case PION_AIO_RECV: return do_recv(o->s, &o->waiter, p, len, FOREVER);
+    case PION_AIO_SEND: return do_send(o->s, &o->waiter, p, len, FOREVER);
+    case PION_AIO_READ: return do_read(o->s, p, len, o->at + o->done);
+    case PION_AIO_WRITE: return do_write(o->s, p, len, o->at + o->done);
+    default: return do_sync(o->s);
+  }
+}
+static void *pool_thread(void *arg) {
+  io_t *io = arg;
+  pthread_mutex_lock(&io->lock);
+  for (;;) {
+    while (!io->jobs && !atomic_load(&io->closing)) {
+      io->idle++;
+      pthread_cond_wait(&io->work, &io->lock);
+      io->idle--;
+    }
+    op *o = io->jobs;
+    if (!o) break;
+    io->jobs = o->job_next;
+    io->queued--;
+    pthread_mutex_unlock(&io->lock);
+    int64_t r = run_op(o);
+    pthread_mutex_lock(&io->lock);
+    batch *b = o->b;
+    o->at = o->kind == PION_AIO_READ || o->kind == PION_AIO_WRITE ? o->at : r; /* a handle needs 64 bits */
+    o->res = (int32_t)(r > INT32_MAX ? 1 : r);
+    o->job_next = b->over;
+    b->over = o;
+    poke(b->wake_fd); /* under the lock: the batch is freed only after it took this from the list */
+  }
+  io->threads--;
+  pthread_cond_broadcast(&io->cond);
+  pthread_mutex_unlock(&io->lock);
+  io_unref(io);
+  return NULL;
+}
+static void to_pool(batch *b, int32_t i) {
+  io_t *io = b->io;
+  op *o = &b->ops[i];
+  o->waiter = (task){.io = io};
+  atomic_store(&o->waiter.wake_fd, -1);
+  o->job_next = NULL;
+  int32_t err = 0;
+  pthread_mutex_lock(&io->lock);
+  /* One thread for each piece of work that waits: a thread already woken is no longer free (`queued`, not `idle`). */
+  if (io->queued + 1 > io->idle && io->threads < io->max_threads) {
+    pthread_t t;
+    pthread_attr_t a;
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    err = pthread_create(&t, &a, pool_thread, io);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    pthread_attr_destroy(&a);
+    if (!err) { io->threads++; io_ref(io); }
+    /* Files wait for a thread that exists; an operation on a socket could wait behind one that never ends. */
+    if (io->threads > 0 && io->mode != PION_AIO_THREADS) err = 0;
+  }
+  if (!err) {
+    if (io->jobs) io->jobs_end->job_next = o;
+    else io->jobs = o;
+    io->jobs_end = o;
+    io->queued++;
+    pthread_cond_signal(&io->work);
+  }
+  pthread_mutex_unlock(&io->lock);
+  if (err) finish(b, i, -err);
+}
+static void take_over(batch *b) {
+  pthread_mutex_lock(&b->io->lock);
+  op *o = b->over, *n, *in_order = NULL;
+  b->over = NULL;
+  pthread_mutex_unlock(&b->io->lock);
+  for (; o; o = n) { n = o->job_next; o->job_next = in_order; in_order = o; }
+  for (o = in_order; o; o = n) {
+    n = o->job_next;
+    int fd = atomic_exchange(&o->waiter.wake_fd, -1);
+    if (fd >= 0) close(fd);
+    int64_t r = o->kind == PION_AIO_READ || o->kind == PION_AIO_WRITE ? o->res : o->at;
+    if (o->kind == PION_AIO_READ && r >= 0) r += o->done;
+    finish(b, (int32_t)(o - b->ops), r);
+  }
+}
+
+/* ---- Batches over epoll ----
+ * Edge-triggered, each socket registered once; `can` remembers whether trying is worth it. */
+#define EV_WAKE UINT64_MAX
+#define EV_TASK (UINT64_MAX - 1)
+#define EV_CONNECT (UINT64_C(1) << 63)
+
+static int attempt(batch *b, int32_t i, watch *w) {
+  op *o = &b->ops[i];
+  int side = side_of(o->kind);
+  for (;;) {
+    int64_t n;
+    if (o->kind == PION_AIO_ACCEPT) n = accept4(o->s->fd, NULL, NULL, SOCK_CLOEXEC);
+    else if (o->kind == PION_AIO_RECV) n = recv(o->s->fd, op_ptr(b, o), (size_t)o->len, MSG_DONTWAIT);
+    else n = send(o->s->fd, op_ptr(b, o), (size_t)(o->len - o->done), MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n >= 0) {
+      if (o->kind == PION_AIO_ACCEPT) { finish(b, i, conn_new(b->io->self, (int)n)); return 1; }
+      if (o->kind == PION_AIO_RECV) {
+        /* Less than asked for: nothing is left, and anything new brings another edge. */
+        if (n < o->len && !w->hup) w->can[0] = 0;
+        finish(b, i, n);
+        return 1;
+      }
+      o->done += (int32_t)n;
+      if (o->done < o->len) continue;
+      finish(b, i, 0);
+      return 1;
+    }
+    if (errno == EINTR || (o->kind == PION_AIO_ACCEPT && client_gone(errno) && !is_closing(o->s))) continue;
+    if (errno == EAGAIN) { w->can[side] = 0; return 0; }
+    finish(b, i, -errno);
+    return 1;
+  }
+}
+static void epoll_start(batch *b, int32_t i) {
+  op *o = &b->ops[i];
+  int side = side_of(o->kind);
+  if (o->kind == PION_AIO_CONNECT) {
+    int one = 1;
+    o->fd = socket(o->addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (o->fd < 0) { finish(b, i, -errno); return; }
+    setsockopt(o->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    struct epoll_event e = {.events = EPOLLOUT | EPOLLONESHOT, .data.u64 = EV_CONNECT | (uint64_t)i};
+    int bad = connect(o->fd, (struct sockaddr *)&o->addr, o->addr_len) && errno != EINPROGRESS;
+    if (bad || epoll_ctl(b->ep, EPOLL_CTL_ADD, o->fd, &e)) {
+      int err = errno;
+      close(o->fd);
+      o->fd = -1;
+      finish(b, i, -err);
+    }
+    return;
+  }
+  if (side < 0) {
+    if (b->io->mode == PION_AIO_SINGLE) { o->waiter = (task){0}; finish(b, i, run_op(o)); return; }
+    if (o->kind == PION_AIO_READ) { /* what the page cache holds needs no thread */
+      struct iovec v = {op_ptr(b, o), (size_t)(o->len - o->done)};
+      ssize_t n = preadv2(o->s->fd, &v, 1, o->at + o->done, RWF_NOWAIT);
+      if (n == (ssize_t)v.iov_len) { finish(b, i, o->len); return; }
+      if (n > 0) o->done += (int32_t)n;
+    }
+    to_pool(b, i);
+    return;
+  }
+  watch *w = &b->watches[o->target & 0xffff];
+  if (!w->watched) {
+    struct epoll_event e = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data.u64 = (uint64_t)o->target};
+    if (epoll_ctl(b->ep, EPOLL_CTL_ADD, o->s->fd, &e)) { finish(b, i, -errno); return; }
+    w->watched = w->can[0] = w->can[1] = 1;
+  }
+  if (w->can[side]) attempt(b, i, w);
+}
+static void epoll_event_in(batch *b, uint64_t id, uint32_t e) {
+  if (id == EV_WAKE) { drain(b->wake_fd); return; }
+  if (id == EV_TASK) { drain_task(); return; }
+  if (id & EV_CONNECT) {
+    int32_t i = (int32_t)(id & INT32_MAX);
+    op *o = &b->ops[i];
+    int err = 0;
+    socklen_t n = sizeof err;
+    if (o->kind != PION_AIO_CONNECT || o->state != RUN || o->fd < 0) return;
+    int fd = o->fd;
+    o->fd = -1;
+    epoll_ctl(b->ep, EPOLL_CTL_DEL, fd, NULL);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &n)) err = errno;
+    if (!err && fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)) err = errno;
+    if (err) close(fd);
+    finish(b, i, err ? -err : conn_new(b->io->self, fd));
+    return;
+  }
+  watch *w = &b->watches[id & 0xffff];
+  if (w->h != (int64_t)id) return;
+  if (e & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) w->hup = 1;
+  if (e & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) w->can[0] = 1;
+  if (e & (EPOLLOUT | EPOLLHUP | EPOLLERR)) w->can[1] = 1;
+  for (int side = 0; side < 2; side++) {
+    int32_t i = w->head[side];
+    if (w->can[side] && i >= 0 && b->ops[i].state == RUN) attempt(b, i, w);
+  }
+}
+/* 0 or an error; the caller looks at the lists again. */
+static int32_t epoll_step(batch *b, int64_t deadline) {
+  struct epoll_event ev[128];
+  int64_t left = deadline == FOREVER ? -1 : deadline == 0 ? 0 : deadline - now_ns();
+  if (deadline != FOREVER && left < 0) left = 0;
+  int64_t ms = left < 0 ? -1 : (left + 999999) / 1000000;
+  int n = epoll_wait(b->ep, ev, 128, ms > INT32_MAX ? INT32_MAX : (int)ms);
+  if (n < 0) return errno == EINTR ? 0 : -errno;
+  for (int k = 0; k < n; k++) epoll_event_in(b, ev[k].data.u64, ev[k].events);
+  return 0;
+}
+
+/* ---- Batches over io_uring ----
+ * Raw system calls; the memory order of the two queues follows liburing. The ring has one issuer, and
+ * completions are run only when this thread asks for them, so nothing interrupts it. */
+#ifndef IORING_SETUP_COOP_TASKRUN
+#define IORING_SETUP_COOP_TASKRUN (1U << 8)
+#endif
+#ifndef IORING_SETUP_SINGLE_ISSUER
+#define IORING_SETUP_SINGLE_ISSUER (1U << 12)
+#endif
+#ifndef IORING_SETUP_DEFER_TASKRUN
+#define IORING_SETUP_DEFER_TASKRUN (1U << 13)
+#endif
+#define UD_IGNORE UINT64_MAX
+#define UD_WAKE (UINT64_MAX - 1)
+#define UD_TASK (UINT64_MAX - 2)
+static _Atomic int32_t g_refuse_uring;
+
+static void ring_close(ring *r) {
+  if (r->sqes) munmap(r->sqes, r->sqes_len);
+  if (r->map) munmap(r->map, r->map_len);
+  if (r->fd >= 0) close(r->fd);
+  memset(r, 0, sizeof *r);
+  r->fd = -1;
+}
+static int32_t ring_open(ring *r, unsigned entries, unsigned completions) {
+  static const unsigned flags[] = {IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN, IORING_SETUP_COOP_TASKRUN, 0};
+  const unsigned need = IORING_FEAT_SINGLE_MMAP | IORING_FEAT_NODROP | IORING_FEAT_SUBMIT_STABLE | IORING_FEAT_FAST_POLL |
+                        IORING_FEAT_EXT_ARG;
+  struct io_uring_params p;
+  memset(r, 0, sizeof *r);
+  r->fd = -1;
+  if (atomic_load(&g_refuse_uring) == 1) return -EPERM;
+  for (size_t k = 0; k < sizeof flags / sizeof *flags && r->fd < 0; k++) {
+    memset(&p, 0, sizeof p);
+    p.flags = flags[k] | IORING_SETUP_CLAMP | IORING_SETUP_CQSIZE;
+    p.cq_entries = completions;
+    r->fd = (int)syscall(__NR_io_uring_setup, entries, &p);
+    if (r->fd < 0 && errno != EINVAL) return -errno;
+  }
+  if (r->fd < 0) return -errno;
+  if ((p.features & need) != need) { ring_close(r); return -ENOSYS; }
+  size_t sq = p.sq_off.array + p.sq_entries * sizeof(unsigned), cq = p.cq_off.cqes + p.cq_entries * sizeof *r->cqes;
+  r->map_len = sq > cq ? sq : cq;
+  r->sqes_len = p.sq_entries * sizeof *r->sqes;
+  char *m = mmap(NULL, r->map_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, r->fd, IORING_OFF_SQ_RING);
+  void *q = mmap(NULL, r->sqes_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, r->fd, IORING_OFF_SQES);
+  int err = errno;
+  if (m != MAP_FAILED) r->map = m;
+  if (q != MAP_FAILED) r->sqes = q;
+  if (!r->map || !r->sqes) { ring_close(r); return -err; }
+  r->sq_head = (unsigned *)(void *)(m + p.sq_off.head);
+  r->sq_tail = (unsigned *)(void *)(m + p.sq_off.tail);
+  r->cq_head = (unsigned *)(void *)(m + p.cq_off.head);
+  r->cq_tail = (unsigned *)(void *)(m + p.cq_off.tail);
+  r->cqes = (struct io_uring_cqe *)(void *)(m + p.cq_off.cqes);
+  r->sq_mask = p.sq_entries - 1;
+  r->sq_size = p.sq_entries;
+  r->cq_mask = p.cq_entries - 1;
+  unsigned *array = (unsigned *)(void *)(m + p.sq_off.array);
+  for (unsigned i = 0; i < p.sq_entries; i++) array[i] = i;
+  return 0;
+}
+static unsigned ring_ready(ring *r) {
+  return atomic_load_explicit((_Atomic unsigned *)r->cq_tail, memory_order_acquire) - *r->cq_head;
+}
+/* Hands over what was prepared and waits for `want` completions, at most `left` ns (negative: no limit). */
+static int32_t ring_enter(ring *r, unsigned want, int64_t left) {
+  struct __kernel_timespec ts = {.tv_sec = left / 1000000000, .tv_nsec = left % 1000000000};
+  struct io_uring_getevents_arg arg = {.ts = (uint64_t)(uintptr_t)&ts};
+  unsigned flags = IORING_ENTER_GETEVENTS;
+  int timed = want && left >= 0;
+  if (timed) flags |= IORING_ENTER_EXT_ARG;
+  atomic_store_explicit((_Atomic unsigned *)r->sq_tail, r->tail, memory_order_release);
+  long n = syscall(__NR_io_uring_enter, r->fd, r->tail - r->sent, want, flags, timed ? (void *)&arg : NULL, timed ? sizeof arg : 0);
+  int err = n < 0 ? errno : 0;
+  /* The kernel's own count of what it took, also when it took some and then failed to wait. */
+  r->sent = atomic_load_explicit((_Atomic unsigned *)r->sq_head, memory_order_acquire);
+  return err == ETIME || err == EINTR || err == EBUSY || err == EAGAIN ? 0 : -err;
+}
+static struct io_uring_sqe *ring_sqe(ring *r) {
+  for (int tries = 0; r->tail - r->sent >= r->sq_size; tries++)
+    if (ring_enter(r, 0, -1) < 0 || tries == 1000) return NULL;
+  struct io_uring_sqe *q = &r->sqes[r->tail++ & r->sq_mask];
+  memset(q, 0, sizeof *q);
+  return q;
+}
+static void uring_poll(batch *b, int fd, unsigned events, uint64_t id) {
+  struct io_uring_sqe *q = ring_sqe(&b->r);
+  if (!q) return;
+  q->opcode = IORING_OP_POLL_ADD;
+  q->fd = fd;
+  q->poll32_events = events;
+  q->user_data = id;
+}
+static void uring_start(batch *b, int32_t i) {
+  static const uint8_t code[] = {[PION_AIO_ACCEPT] = IORING_OP_ACCEPT, [PION_AIO_CONNECT] = IORING_OP_CONNECT,
+                                 [PION_AIO_RECV] = IORING_OP_RECV,     [PION_AIO_SEND] = IORING_OP_SEND,
+                                 [PION_AIO_READ] = IORING_OP_READ,     [PION_AIO_WRITE] = IORING_OP_WRITE,
+                                 [PION_AIO_SYNC] = IORING_OP_FSYNC};
+  op *o = &b->ops[i];
+  if (o->kind == PION_AIO_CONNECT) {
+    int one = 1;
+    o->fd = socket(o->addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (o->fd < 0) { finish(b, i, -errno); return; }
+    setsockopt(o->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  }
+  struct io_uring_sqe *q = ring_sqe(&b->r);
+  if (!q) { finish(b, i, -EIO); return; }
+  q->opcode = code[o->kind];
+  q->fd = o->s ? o->s->fd : o->fd;
+  q->user_data = (uint64_t)i;
+  if (o->buf >= 0) {
+    q->addr = (uint64_t)(uintptr_t)op_ptr(b, o);
+    q->len = (uint32_t)(o->len - o->done);
+  }
+  if (o->kind == PION_AIO_READ || o->kind == PION_AIO_WRITE) q->off = (uint64_t)(o->at + o->done);
+  if (o->kind == PION_AIO_SEND) q->msg_flags = MSG_NOSIGNAL;
+  if (o->kind == PION_AIO_ACCEPT) q->accept_flags = SOCK_CLOEXEC;
+  if (o->kind == PION_AIO_CONNECT) { q->addr = (uint64_t)(uintptr_t)&o->addr; q->off = o->addr_len; }
+}
+static void uring_result(batch *b, uint64_t id, int32_t res) {
+  if (id == UD_IGNORE) return;
+  if (id == UD_WAKE) { drain(b->wake_fd); uring_poll(b, b->wake_fd, POLLIN, UD_WAKE); return; }
+  if (id == UD_TASK) { drain_task(); b->watching_task = 0; return; }
+  int32_t i = (int32_t)id;
+  op *o = &b->ops[i];
+  if (o->state == POLLING) { /* only waited for the socket: now try again */
+    o->state = QUEUED;
+    if (res < 0) finish(b, i, res);
+    else start(b, i);
+    return;
+  }
+  if (o->kind == PION_AIO_CONNECT) {
+    int fd = o->fd;
+    o->fd = -1;
+    if (res < 0) close(fd);
+    finish(b, i, res < 0 ? res : conn_new(b->io->self, fd));
+    return;
+  }
+  if (res >= 0) {
+    if (o->kind == PION_AIO_ACCEPT) finish(b, i, conn_new(b->io->self, res));
+    else moved(b, i, res);
+    return;
+  }
+  int again = res == -EINTR || (o->kind == PION_AIO_ACCEPT && client_gone(-res));
+  if (again && !o->canceled) { o->state = QUEUED; start(b, i); return; }
+  if (res == -EAGAIN && side_of(o->kind) >= 0 && !o->canceled) { /* a non-blocking descriptor, or another reader was faster */
+    o->state = POLLING;
+    uring_poll(b, o->s->fd, o->kind == PION_AIO_SEND ? POLLOUT : POLLIN, (uint64_t)i);
+    return;
+  }
+  finish(b, i, o->canceled && res == -EINTR ? CANCELED : res);
+}
+static int32_t uring_step(batch *b, int64_t deadline) {
+  ring *r = &b->r;
+  if (r->tail != r->sent || !ring_ready(r)) {
+    int64_t left = deadline == FOREVER ? -1 : deadline == 0 ? 0 : deadline - now_ns();
+    if (deadline != FOREVER && left < 0) left = 0;
+    int32_t e = ring_enter(r, deadline == 0 || ring_ready(r) ? 0 : 1, left);
+    if (e < 0) return e;
+  }
+  for (unsigned n = ring_ready(r); n > 0; n--) {
+    struct io_uring_cqe *c = &r->cqes[*r->cq_head & r->cq_mask];
+    uint64_t id = c->user_data;
+    int32_t res = c->res;
+    atomic_store_explicit((_Atomic unsigned *)r->cq_head, *r->cq_head + 1, memory_order_release);
+    uring_result(b, id, res);
+  }
+  return 0;
+}
+
+/* Whether io_uring really works here: a container may allow the setup and refuse the rest. */
+static int32_t uring_works(char *why, size_t cap) {
+  static const uint8_t used[] = {IORING_OP_ACCEPT, IORING_OP_CONNECT, IORING_OP_RECV, IORING_OP_SEND, IORING_OP_READ,
+                                 IORING_OP_WRITE, IORING_OP_FSYNC, IORING_OP_POLL_ADD, IORING_OP_ASYNC_CANCEL};
+  ring r;
+  int32_t e = ring_open(&r, 4, 8);
+  if (e < 0) { snprintf(why, cap, "io_uring_setup: %s", strerror(-e)); return e; }
+  union { struct io_uring_probe p; uint8_t room[sizeof(struct io_uring_probe) + 256 * sizeof(struct io_uring_probe_op)]; } pr;
+  memset(&pr, 0, sizeof pr);
+  if (syscall(__NR_io_uring_register, r.fd, IORING_REGISTER_PROBE, &pr, 256)) e = -errno;
+  for (size_t k = 0; !e && k < sizeof used; k++)
+    if (used[k] > pr.p.last_op || !(pr.p.ops[used[k]].flags & IO_URING_OP_SUPPORTED)) e = -EOPNOTSUPP;
+  if (e < 0) snprintf(why, cap, "io_uring lacks an operation: %s", strerror(-e));
+  int sv[2] = {-1, -1};
+  char got = 0;
+  if (!e && (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) || write(sv[1], "x", 1) != 1)) e = -errno;
+  if (!e) {
+    struct io_uring_sqe *q = ring_sqe(&r);
+    q->opcode = IORING_OP_RECV;
+    q->fd = sv[0];
+    q->addr = (uint64_t)(uintptr_t)&got;
+    q->len = 1;
+    if (atomic_load(&g_refuse_uring) == 2) e = -EPERM;
+    int64_t end = now_ns() + 1000000000;
+    while (!e && !ring_ready(&r)) {
+      e = ring_enter(&r, 1, 100000000);
+      if (!e && now_ns() > end) e = -ETIMEDOUT;
+    }
+    if (!e) { int32_t res = r.cqes[*r.cq_head & r.cq_mask].res; e = res < 0 ? res : res == 1 && got == 'x' ? 0 : -EIO; }
+    if (e < 0) snprintf(why, cap, "io_uring_enter: %s", strerror(-e));
+  }
+  ring_close(&r); /* before `got` goes away */
+  if (sv[0] >= 0) { close(sv[0]); close(sv[1]); }
+  return e;
+}
+#endif
+
+/* ---- Batches: common, second half ---- */
+static void start(batch *b, int32_t i) {
+  op *o = &b->ops[i];
+  if (o->canceled) { finish(b, i, CANCELED); return; }
+  if (o->s && side_of(o->kind) >= 0 && is_closing(o->s)) { finish(b, i, CLOSED); return; }
+  o->state = RUN;
+#ifdef __linux__
+  switch (b->io->mode) {
+    case PION_AIO_URING: uring_start(b, i); break;
+    case PION_AIO_THREADS: to_pool(b, i); break;
+    case PION_AIO_FAKE: break;
+    default: epoll_start(b, i);
+  }
+#endif
+}
+
+/* The fake's turn: which pending operation ends next was written down by the test. */
+static int fake_step(batch *b) {
+  io_t *io = b->io;
+  int32_t best = -1;
+  int64_t best_rank = INT64_MAX, res = 0;
+  pthread_mutex_lock(&io->lock);
+  for (int32_t i = 0; i < b->nops; i++) {
+    op *o = &b->ops[i];
+    if (o->state != RUN) continue;
+    if (o->s && o->s->p && side_of(o->kind) >= 0 && !is_closing(o->s) && ((fobj *)o->s->p)->feeds &&
+        ((fobj *)o->s->p)->feeds->kind == 2 && o->kind != PION_AIO_SEND)
+      continue; /* hangs */
+    int64_t rank = (int64_t)io->order_len + o->order;
+    for (int32_t k = 0; k < io->order_len; k++)
+      if (io->order[k] == o->order) { rank = k; break; }
+    if (rank < best_rank) { best_rank = rank; best = i; }
+  }
+  if (best >= 0) {
+    op *o = &b->ops[best];
+    if (o->kind == PION_AIO_CONNECT) res = -ECONNREFUSED;
+    else if (o->s && side_of(o->kind) >= 0 && is_closing(o->s)) res = CLOSED;
+    else if (o->s)
+      res = fake_do(o->s->p, o->kind, o->buf < 0 ? NULL : b->mem + (size_t)o->buf * (size_t)b->buf_size + o->from, o->len, o->at);
+  }
+  pthread_mutex_unlock(&io->lock);
+  if (best < 0) return 0;
+  if (b->ops[best].heap >= 0) heap_remove(b, best);
+  finish(b, best, res);
+  return 1;
+}
+
+/* Runs until something is finished, the time is over, the task (which may be NULL) was canceled or the Io closed.
+ * `last`: while the batch is closed, when only its operations count. */
+static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
+  io_t *io = b->io;
+  for (;;) {
+    start_waiting(b);
+    if (io->mode != PION_AIO_FAKE && b->timers) {
+      int64_t now = now_ns();
+      while (b->timers && b->ops[b->heap[0]].at <= now) {
+        int32_t i = b->heap[0];
+        heap_remove(b, i);
+        finish(b, i, 0);
+      }
+    }
+    if (io->mode == PION_AIO_FAKE) {
+      if (b->done.first >= 0 || !b->pending) return 0;
+      if (take_cancel(t)) return CANCELED;
+      if (fake_step(b)) return 0;
+      if (deadline != FOREVER) return 0;
+      pthread_mutex_lock(&io->lock);
+      /* A cancel or a close under the lock broadcasts; look once more before sleeping. */
+      int wait = !(t && atomic_load(&t->cancel) == 1) && (last || !atomic_load(&io->closing));
+      for (int32_t i = 0; wait && i < b->nops; i++) wait = !(b->ops[i].state == RUN && b->ops[i].s && is_closing(b->ops[i].s));
+      if (wait) pthread_cond_wait(&io->cond, &io->lock);
+      pthread_mutex_unlock(&io->lock);
+      if (!last && atomic_load(&io->closing) && !(t && atomic_load(&t->cancel) == 1)) return CLOSED;
+      continue;
+    }
+#ifdef __linux__
+    int have = b->done.first >= 0;
+    if (!have && !b->pending) return 0;
+    if (!have && take_cancel(t)) return CANCELED;
+    if (!have && !last && atomic_load(&io->closing)) return CLOSED;
+    if (have && b->skipped < 8) { b->skipped++; return 0; } /* the system is asked less often than there is something */
+    b->skipped = 0;
+    int64_t until = have ? 0 : deadline;
+    int by_timer = 0;
+    if (!have && b->timers && b->ops[b->heap[0]].at < until) { until = b->ops[b->heap[0]].at; by_timer = 1; }
+    int32_t e = 0;
+    if (t && !b->watching_task && !have) {
+      int fd = wake_fd_of(t);
+      if (fd < 0) return fd;
+      if (io->mode == PION_AIO_URING) uring_poll(b, fd, POLLIN, UD_TASK);
+      else if (b->ep >= 0) {
+        struct epoll_event ev = {.events = EPOLLIN, .data.u64 = EV_TASK};
+        if (epoll_ctl(b->ep, EPOLL_CTL_ADD, fd, &ev)) return -errno;
+      }
+      b->watching_task = 1;
+      if (take_cancel(t)) return CANCELED;
+    }
+    switch (io->mode) {
+      case PION_AIO_URING: e = uring_step(b, until); break;
+      case PION_AIO_THREADS: {
+        if (have) break;
+        struct pollfd p[2] = {{.fd = b->wake_fd, .events = POLLIN}, {.fd = t ? wake_fd_of(t) : -1, .events = POLLIN}};
+        struct timespec ts, *tp = NULL;
+        if (until != FOREVER) {
+          int64_t left = until == 0 ? 0 : until - now_ns();
+          if (left < 0) left = 0;
+          ts.tv_sec = (time_t)(left / 1000000000);
+          ts.tv_nsec = (long)(left % 1000000000);
+          tp = &ts;
+        }
+        if (ppoll(p, 2, tp, NULL) < 0 && errno != EINTR) e = -errno;
+        if (p[0].revents) drain(b->wake_fd);
+        if (p[1].revents) drain_task();
+        break;
+      }
+      default: e = epoll_step(b, until);
+    }
+    if (io->mode != PION_AIO_SINGLE && io->mode != PION_AIO_URING) take_over(b);
+    if (e < 0 && b->done.first < 0) return e;
+    start_waiting(b);
+    if (b->done.first >= 0) return 0;
+    if (deadline != FOREVER && !by_timer && (deadline == 0 || now_ns() >= deadline)) return 0;
+#endif
+  }
+}
+
+static void cancel_op(batch *b, int32_t i) {
+  op *o = &b->ops[i];
+  io_t *io = b->io;
+  if (o->state == DONE || o->state == FREE || o->canceled) return;
+  o->canceled = 1;
+  if (o->heap >= 0) { heap_remove(b, i); finish(b, i, CANCELED); return; }
+  int side = side_of(o->kind);
+  if (side >= 0) { /* not started yet: out of the chain */
+    watch *w = &b->watches[o->target & 0xffff];
+    if (w->head[side] != i) {
+      int32_t p = w->head[side];
+      while (b->ops[p].next != i) p = b->ops[p].next;
+      b->ops[p].next = o->next;
+      if (w->tail[side] == i) w->tail[side] = p;
+      finish(b, i, CANCELED);
+      return;
+    }
+  }
+  if (io->mode == PION_AIO_FAKE) { finish(b, i, CANCELED); return; }
+#ifdef __linux__
+  if (io->mode == PION_AIO_URING) {
+    struct io_uring_sqe *q = o->state == RUN || o->state == POLLING ? ring_sqe(&b->r) : NULL;
+    if (q) {
+      q->opcode = IORING_OP_ASYNC_CANCEL;
+      q->addr = (uint64_t)i;
+      q->user_data = UD_IGNORE;
+    }
+    return; /* its own completion ends it; one that waits to be started again sees `canceled` */
+  }
+  if (io->mode != PION_AIO_THREADS && (side >= 0 || o->kind == PION_AIO_CONNECT)) {
+    if (o->fd >= 0) { close(o->fd); o->fd = -1; }
+    finish(b, i, CANCELED);
+    return;
+  }
+  pthread_mutex_lock(&io->lock);
+  op **at = &io->jobs, *prev = NULL;
+  while (*at && *at != o) { prev = *at; at = &(*at)->job_next; }
+  int queued = *at == o;
+  if (queued) {
+    *at = o->job_next;
+    if (io->jobs_end == o) io->jobs_end = prev;
+    io->queued--;
+  } else if (io->mode == PION_AIO_THREADS) {
+    atomic_store(&o->waiter.cancel, 1);
+    poke(atomic_load(&o->waiter.wake_fd));
+  }
+  pthread_mutex_unlock(&io->lock);
+  if (queued) finish(b, i, CANCELED);
+#endif
+}
+
+static void batch_free_all(batch *b) {
+#ifdef __linux__
+  if (b->io->mode == PION_AIO_URING) ring_close(&b->r);
+  if (b->ep >= 0) close(b->ep);
+  if (b->wake_fd >= 0) close(b->wake_fd);
+  if (b->mem) munmap(b->mem, b->mem_len);
+#else
+  free(b->mem);
+#endif
+  free(b->ops);
+  free(b->in_use);
+  free(b->buf_gen);
+  free(b->free_bufs);
+  free(b->heap);
+  free(b->watches);
+  io_unref(b->io);
+  free(b);
+}
+
+/* What is behind a handle, once nobody uses it. */
+static void destroy(slot *s) {
+  switch (atomic_load(&s->kind)) {
+    case K_IO: io_unref(s->p); break;
+    case K_TASK: {
+      task *t = s->p;
+      if (atomic_load(&t->wake_fd) >= 0) close(atomic_load(&t->wake_fd));
+      io_unref(t->io);
+      free(t);
+      break;
+    }
+    case K_BATCH: batch_free_all(s->p); break;
+    default: if (s->fd >= 0) close(s->fd); /* a fake object stays for the test to look at */
+  }
+}
+
+/* ---- Entry points: Io, tasks ---- */
+static int64_t io_new(int32_t mode, int32_t tasks, const char *reason, int32_t *order, int32_t order_len) {
+  io_t *io = calloc(1, sizeof *io);
+  if (!io) return -ENOMEM;
+  atomic_store(&io->refs, 1);
+  io->mode = mode;
+  io->max_tasks = tasks;
+  io->max_threads = mode == PION_AIO_THREADS ? tasks : tasks < 32 ? tasks : 32;
+  io->order = order;
+  io->order_len = order_len;
+  snprintf(io->reason, sizeof io->reason, "%s", reason);
+  pthread_mutex_init(&io->lock, NULL);
+  pthread_cond_init(&io->cond, NULL);
+  pthread_cond_init(&io->work, NULL);
+  int64_t h = slot_new(K_IO, 0, -1, io, 1);
+  if (h < 0) { io->order = NULL; io_unref(io); return h; }
+  io->self = h;
+  unpin(&g_slots[h & 0xffff]);
+  return h;
+}
+int64_t pion_aio_open(int32_t backend, int32_t tasks) {
+  if (tasks < 1 || tasks > 32768) return INVALID;
+  int32_t e = backend_refuses(backend);
+  if (e) return e;
+  char why[96] = "";
+#ifdef __linux__
+  if (backend == PION_AIO_AUTO || backend == PION_AIO_URING) {
+    e = uring_works(why, sizeof why);
+    if (e < 0 && backend == PION_AIO_URING) return e;
+    backend = e < 0 ? PION_AIO_EPOLL : PION_AIO_URING;
+  }
+#endif
+  return io_new(backend, tasks, why, NULL, 0);
+}
+int32_t pion_aio_backend(int64_t h) {
+  slot *s = pin(h, K_IO);
+  if (!s) return CLOSED;
+  int32_t m = ((io_t *)s->p)->mode;
+  unpin(s);
+  return m;
+}
+int32_t pion_aio_reason(int64_t h, void *out, int32_t cap) {
+  slot *s = pin(h, K_IO);
+  if (!s) return 0;
+  int32_t n = (int32_t)strlen(((io_t *)s->p)->reason);
+  if (n > cap) n = cap;
+  memcpy(out, ((io_t *)s->p)->reason, (size_t)n);
+  unpin(s);
+  return n;
+}
+static void close_handle(int64_t h) {
+  slot *s = pin_with(h, 0, CLOSING);
+  if (!s) return;
+#ifdef __linux__
+  int32_t k = atomic_load(&s->kind);
+  if ((k == K_CONN || k == K_LISTENER) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) shutdown(s->fd, SHUT_RDWR);
+#endif
+  unpin(s);
+}
+void pion_aio_close(int64_t h, int64_t what) {
+  int32_t k = what > 0 ? atomic_load(&g_slots[what & 0xffff].kind) : 0;
+  if (k != K_CONN && k != K_LISTENER && k != K_FILE) return;
+  close_handle(what);
+  slot *s = pin(h, K_IO); /* a fake wait sleeps on the Io's condition */
+  if (!s) return;
+  io_t *io = s->p;
+  if (io->mode == PION_AIO_FAKE) {
+    pthread_mutex_lock(&io->lock);
+    pthread_cond_broadcast(&io->cond);
+    pthread_mutex_unlock(&io->lock);
+  }
+  unpin(s);
+}
+int32_t pion_aio_is_open(int64_t h) {
+  slot *s = pin(h, 0);
+  if (s) unpin(s);
+  return s != NULL;
+}
+int32_t pion_aio_shutdown(int64_t h) {
+  slot *s = pin(h, K_IO);
+  if (!s) return CLOSED;
+  io_t *io = s->p;
+  if (t_task && t_task->io == io) { unpin(s); return PION_AIO_E_STUCK; }
+  pthread_mutex_lock(&io->lock);
+  if (atomic_exchange(&io->closing, 1)) { /* another thread does it already */
+    pthread_mutex_unlock(&io->lock);
+    unpin(s);
+    return CLOSED;
+  }
+  for (group *g = io->groups; g; g = g->next) cancel_group_tasks(g);
+  for (batch *b = io->batches; b; b = b->next) poke(b->wake_fd);
+  pthread_cond_broadcast(&io->cond);
+  pthread_cond_broadcast(&io->work);
+  pthread_mutex_unlock(&io->lock);
+  pthread_mutex_lock(&g_table_lock);
+  int32_t used = g_used;
+  pthread_mutex_unlock(&g_table_lock);
+  for (int32_t pass = 0; pass < 2; pass++) { /* again after the tasks, which may have opened something meanwhile */
+    for (int32_t i = 1; i < used; i++) {
+      uint64_t v = atomic_load(&g_slots[i].state); /* first: closing checks that the owner was of this generation */
+      int32_t k = atomic_load(&g_slots[i].kind);
+      if (atomic_load(&g_slots[i].owner) == h && !(v & CLOSING) && (k == K_CONN || k == K_LISTENER || k == K_FILE))
+        close_handle(handle_of(&g_slots[i], v));
+    }
+    pthread_mutex_lock(&io->lock);
+    pthread_cond_broadcast(&io->cond);
+    while (io->live > 0) pthread_cond_wait(&io->cond, &io->lock);
+    pthread_mutex_unlock(&io->lock);
+    used = g_used;
+  }
+  close_handle(h);
+  unpin(s);
+  return 0;
+}
+
+int32_t pion_aio_group_enter(int64_t h) {
+  slot *s = pin(h, K_IO);
+  if (!s) return CLOSED;
+  io_t *io = s->p;
+  group *g = calloc(1, sizeof *g);
+  if (!g) { unpin(s); return -ENOMEM; }
+  io_ref(io);
+  g->io = io;
+  g->owner = t_task && t_task->io == io ? t_task : NULL;
+  g->below = t_group;
+  t_group = g;
+  pthread_mutex_lock(&io->lock);
+  g->next = io->groups;
+  if (g->next) g->next->prev = g;
+  io->groups = g;
+  /* A task that was told to stop does not start more. */
+  g->canceled = atomic_load(&io->closing) || (g->owner && atomic_load(&g->owner->cancel) == 1);
+  pthread_mutex_unlock(&io->lock);
+  unpin(s);
+  return 0;
+}
+static void group_wait(group *g) {
+  while (g->live > 0) pthread_cond_wait(&g->io->cond, &g->io->lock);
+}
+void pion_aio_group_exit(void) {
+  group *g = t_group;
+  if (!g) return;
+  io_t *io = g->io;
+  pthread_mutex_lock(&io->lock);
+  group_wait(g);
+  if (g->prev) g->prev->next = g->next;
+  else io->groups = g->next;
+  if (g->next) g->next->prev = g->prev;
+  pthread_mutex_unlock(&io->lock);
+  t_group = g->below;
+  io_unref(io);
+  free(g);
+}
+int32_t pion_aio_group_cancel(int64_t h) {
+  group *g = t_group;
+  if (!g || g->io->self != h) return INVALID;
+  pthread_mutex_lock(&g->io->lock);
+  cancel_group_tasks(g);
+  pthread_cond_broadcast(&g->io->cond);
+  group_wait(g);
+  g->canceled = atomic_load(&g->io->closing);
+  pthread_mutex_unlock(&g->io->lock);
+  return 0;
+}
+/* A place for one more task in the innermost group of this thread; `pion_aio_task_begin` on its own thread. */
+int64_t pion_aio_task_new(int64_t h) {
+  group *g = t_group;
+  if (!g || g->io->self != h) return pion_aio_is_open(h) ? INVALID : CLOSED;
+  io_t *io = g->io;
+  if (io->mode == PION_AIO_SINGLE) return PION_AIO_E_NO_CONCURRENCY;
+  task *t = calloc(1, sizeof *t);
+  if (!t) return -ENOMEM;
+  t->io = io;
+  t->in = g;
+  atomic_store(&t->wake_fd, -1);
+  pthread_mutex_lock(&io->lock);
+  int64_t r = atomic_load(&io->closing) ? CLOSED : io->live + io->placed >= io->max_tasks ? PION_AIO_E_NO_CONCURRENCY : 0;
+  if (!r) r = slot_new(K_TASK, h, -1, t, 0);
+  if (r > 0) {
+    t->self = r;
+    io_ref(io);
+    io->live++;
+    g->live++;
+    t->next = g->tasks;
+    if (t->next) t->next->prev = t;
+    g->tasks = t;
+    if (g->canceled) atomic_store(&t->cancel, 1);
+  }
+  pthread_mutex_unlock(&io->lock);
+  if (r < 0) free(t);
+  return r;
+}
+void pion_aio_task_begin(int64_t h) {
+  slot *s = pin(h, K_TASK); /* until `pion_aio_task_end` */
+  t_task = s ? s->p : NULL;
+}
+void pion_aio_task_end(void) {
+  task *t = t_task;
+  if (!t) return;
+  io_t *io = t->io;
+  slot *s = &g_slots[t->self & 0xffff];
+  t_task = NULL;
+  io_ref(io); /* the task's own reference goes with its handle */
+  pthread_mutex_lock(&io->lock);
+  if (t->prev) t->prev->next = t->next;
+  else t->in->tasks = t->next;
+  if (t->next) t->next->prev = t->prev;
+  pthread_mutex_unlock(&io->lock);
+  close_handle(t->self);
+  group *g = t->in;
+  unpin(s);
+  pthread_mutex_lock(&io->lock);
+  g->live--;
+  io->live--;
+  pthread_cond_broadcast(&io->cond);
+  pthread_mutex_unlock(&io->lock);
+  io_unref(io);
+}
+void pion_aio_task_cancel(int64_t h) {
+  slot *s = pin(h, K_TASK);
+  if (!s) return; /* it has ended */
+  task *t = s->p;
+  pthread_mutex_lock(&t->io->lock);
+  cancel_task(t);
+  pthread_cond_broadcast(&t->io->cond);
+  pthread_mutex_unlock(&t->io->lock);
+  unpin(s);
+}
+/* The current task when it belongs to this Io; a call from any other thread cannot be canceled. */
+static task *task_in(io_t *io) { return t_task && t_task->io == io ? t_task : NULL; }
+
+int32_t pion_aio_check(int64_t h) {
+  slot *s = pin(h, K_IO);
+  int32_t r = take_cancel(t_task) ? CANCELED : !s || atomic_load(&((io_t *)s->p)->closing) ? CLOSED : 0;
+  if (s) unpin(s);
+  return r;
+}
+int32_t pion_aio_sleep(int64_t h, int64_t ms) {
+  int32_t r = pion_aio_check(h);
+  if (r || ms <= 0) return r;
+  slot *s = pin(h, K_IO);
+  if (!s) return CLOSED;
+  io_t *io = s->p;
+#ifdef __linux__
+  if (io->mode != PION_AIO_FAKE) {
+    /* A thread that is no task has nothing to wake it when the Io closes: it looks now and then. */
+    int64_t end = deadline_of(ms);
+    task *t = task_in(io);
+    do {
+      int64_t slice = t ? FOREVER : now_ns() + 50000000;
+      r = wait_fd(-1, 0, NULL, io, t, end < slice ? end : slice);
+    } while (r == TIMED_OUT && end != 0 && now_ns() < end);
+    if (r == TIMED_OUT) r = 0;
+  }
+#endif
+  (void)io;
+  unpin(s);
+  return r;
+}
+
+/* ---- Entry points: direct calls ---- */
+/* Pins what a direct call works on, and tells whether it is this Io's. */
+static slot *target_of(int64_t io, int64_t h, int32_t kind) {
+  slot *s = pin(h, kind);
+  if (s && atomic_load(&s->owner) != io) { unpin(s); return NULL; }
+  return s;
+}
+static io_t *fake_io(int64_t h, slot **s) {
+  *s = pin(h, K_IO);
+  if (*s && ((io_t *)(*s)->p)->mode == PION_AIO_FAKE) return (*s)->p;
+  if (*s) unpin(*s);
+  *s = NULL;
+  return NULL;
+}
+/* Every direct call on a handle goes through here. */
+static int64_t call(int64_t io, int64_t h, int32_t slot_kind, int32_t kind, uint8_t *p, int32_t len, int64_t at, int64_t ms) {
+  slot *s = target_of(io, h, slot_kind);
+  if (!s) return CLOSED;
+  int64_t r = INVALID, deadline = deadline_of(ms);
+  if ((kind != PION_AIO_ACCEPT && kind != PION_AIO_SYNC && len <= 0) || at < 0) goto out;
+  if (s->p) {
+    slot *si;
+    io_t *f = fake_io(io, &si);
+    r = f ? fake_call(f, s, task_in(f), kind, p, len, at, deadline) : CLOSED;
+    if (si) unpin(si);
+    goto out;
+  }
+#ifdef __linux__
+  task *t = t_task;
+  if (slot_kind == K_FILE) {
+    if (take_cancel(t)) { r = CANCELED; goto out; }
+    if (kind != PION_AIO_SYNC && misaligned(s, p, len, at)) goto out;
+  }
+  switch (kind) {
+    case PION_AIO_ACCEPT: r = do_accept(s, t, deadline); break;
+    case PION_AIO_RECV: r = do_recv(s, t, p, len, deadline); break;
+    case PION_AIO_SEND: r = do_send(s, t, p, len, deadline); break;
+    case PION_AIO_READ: r = do_read(s, p, len, at); break;
+    case PION_AIO_WRITE: r = do_write(s, p, len, at); break;
+    default: r = do_sync(s);
+  }
+#endif
+out:
+  unpin(s);
+  return r;
+}
+int64_t pion_aio_accept(int64_t io, int64_t l, int64_t ms) { return call(io, l, K_LISTENER, PION_AIO_ACCEPT, NULL, 0, 0, ms); }
+int32_t pion_aio_recv(int64_t io, int64_t c, void *p, int32_t len, int64_t ms) {
+  return (int32_t)call(io, c, K_CONN, PION_AIO_RECV, p, len, 0, ms);
+}
+int32_t pion_aio_send(int64_t io, int64_t c, const void *p, int32_t len, int64_t ms) {
+  return (int32_t)call(io, c, K_CONN, PION_AIO_SEND, (uint8_t *)(uintptr_t)p, len, 0, ms);
+}
+int32_t pion_aio_read_at(int64_t io, int64_t f, int64_t at, void *p, int32_t len) {
+  return (int32_t)call(io, f, K_FILE, PION_AIO_READ, p, len, at, -1);
+}
+int32_t pion_aio_write_at(int64_t io, int64_t f, int64_t at, const void *p, int32_t len) {
+  return (int32_t)call(io, f, K_FILE, PION_AIO_WRITE, (uint8_t *)(uintptr_t)p, len, at, -1);
+}
+int32_t pion_aio_sync(int64_t io, int64_t f) { return (int32_t)call(io, f, K_FILE, PION_AIO_SYNC, NULL, 0, 0, -1); }
+
+int64_t pion_aio_size(int64_t io, int64_t h) {
+  slot *s = target_of(io, h, K_FILE);
+  if (!s) return CLOSED;
+  int64_t r = s->p ? pion_aio_fake_content(io, h, NULL, 0) : 0;
+#ifdef __linux__
+  if (!s->p) {
+    r = lseek(s->fd, 0, SEEK_END); /* also right for a block device; nothing here uses the position */
+    if (r < 0) r = -errno;
+  }
+#endif
+  unpin(s);
+  return r;
+}
+#ifdef __linux__
+/* The real Io behind `h`, or why there is none. */
+static int32_t real_io(int64_t h) {
+  slot *s = pin(h, K_IO);
+  if (!s) return CLOSED;
+  io_t *io = s->p;
+  int32_t r = atomic_load(&io->closing) ? CLOSED : io->mode == PION_AIO_FAKE ? INVALID : 0;
+  unpin(s);
+  return r;
+}
+int64_t pion_aio_listen(int64_t io, const void *host, int32_t len, int32_t port) {
+  struct addrinfo *a;
+  int32_t e = real_io(io);
+  if (!e) e = resolve(host, len, port, 1, &a);
+  if (e) return e;
+  int one = 1, fd = socket(a->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0) e = -errno;
+  else if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) || setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) ||
+           bind(fd, a->ai_addr, a->ai_addrlen) || listen(fd, 4096))
+    e = -errno;
+  freeaddrinfo(a);
+  int64_t h = e ? e : slot_new(K_LISTENER, io, fd, NULL, 0);
+  if (h < 0 && fd >= 0) close(fd);
+  return h;
+}
+int32_t pion_aio_port(int64_t io, int64_t l) {
+  slot *s = target_of(io, l, K_LISTENER);
+  if (!s) return CLOSED;
+  struct sockaddr_storage a;
+  socklen_t n = sizeof a;
+  int32_t r = s->p || getsockname(s->fd, (struct sockaddr *)&a, &n) ? 0
+              : ntohs(a.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&a)->sin6_port : ((struct sockaddr_in *)&a)->sin_port);
+  unpin(s);
+  return r;
+}
+int64_t pion_aio_connect(int64_t io, const void *host, int32_t len, int32_t port, int64_t ms) {
+  struct addrinfo *all;
+  int64_t deadline = deadline_of(ms), r = real_io(io);
+  if (!r) r = resolve(host, len, port, 1, &all);
+  if (r) return r;
+  for (struct addrinfo *a = all; a; a = a->ai_next) {
+    struct sockaddr_storage to = {0};
+    memcpy(&to, a->ai_addr, a->ai_addrlen);
+    r = do_connect(io, t_task, &to, a->ai_addrlen, deadline);
+    if (r > 0 || r == CANCELED || r == TIMED_OUT || r == CLOSED) break;
+  }
+  freeaddrinfo(all);
+  return r;
+}
+int64_t pion_aio_open_file(int64_t io, const void *path, int32_t len, int32_t direct, int32_t write) {
+  char name[4096];
+  int32_t e = real_io(io);
+  if (e) return e;
+  if (len <= 0 || memchr(path, 0, (size_t)len)) return INVALID;
+  if (len >= (int32_t)sizeof name) return -ENAMETOOLONG;
+  memcpy(name, path, (size_t)len);
+  name[len] = 0;
+  int fd;
+  do fd = open(name, O_CLOEXEC | O_NONBLOCK | (write ? O_RDWR | O_CREAT : O_RDONLY) | (direct ? O_DIRECT : 0), 0666);
+  while (fd < 0 && errno == EINTR);
+  if (fd < 0) return -errno;
+  struct stat st;
+  e = fstat(fd, &st) ? -errno : S_ISREG(st.st_mode) || S_ISBLK(st.st_mode) ? 0 : S_ISDIR(st.st_mode) ? -EISDIR : INVALID;
+  /* O_NONBLOCK only kept a pipe from blocking `open`; io_uring would take it as an answer EAGAIN. */
+  if (!e && fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)) e = -errno;
+  int64_t h = e ? e : slot_new(K_FILE, io, fd, NULL, 1);
+  if (h < 0) { close(fd); return h; }
+  g_slots[h & 0xffff].direct = direct != 0;
+  unpin(&g_slots[h & 0xffff]);
+  return h;
+}
+#else
+int64_t pion_aio_listen(int64_t io, const void *h, int32_t n, int32_t p) { (void)io, (void)h, (void)n, (void)p; return INVALID; }
+int32_t pion_aio_port(int64_t io, int64_t l) { (void)io, (void)l; return 0; }
+int64_t pion_aio_connect(int64_t io, const void *h, int32_t n, int32_t p, int64_t ms) {
+  (void)io, (void)h, (void)n, (void)p, (void)ms;
+  return INVALID;
+}
+int64_t pion_aio_open_file(int64_t io, const void *p, int32_t n, int32_t d, int32_t w) {
+  (void)io, (void)p, (void)n, (void)d, (void)w;
+  return INVALID;
+}
+#endif
+
+/* ---- Entry points: batches ---- */
+/* The batch, for the thread it belongs to; any other gets NULL. Pinned. */
+static batch *batch_of(int64_t h, slot **s) {
+  *s = pin(h, K_BATCH);
+  if (!*s) return NULL;
+  batch *b = (*s)->p;
+  if (pthread_equal(b->thread, pthread_self())) return b;
+  unpin(*s);
+  return NULL;
+}
+int64_t pion_aio_batch_open(int64_t h, int32_t ops, int32_t buf_size) {
+  if (ops < 1 || ops > MAX_OPS || buf_size < 1 || (int64_t)ops * buf_size > INT64_C(1) << 40) return INVALID;
+  slot *s = pin(h, K_IO);
+  if (!s) return CLOSED;
+  io_t *io = s->p;
+  batch *b = calloc(1, sizeof *b);
+  if (!b) { unpin(s); return -ENOMEM; }
+  size_t n = (size_t)ops;
+  io_ref(io);
+  b->io = io;
+  b->thread = pthread_self();
+  b->nops = b->nfree_bufs = ops;
+  b->buf_size = buf_size;
+  b->done.first = b->to_start.first = b->wake_fd = b->ep = -1;
+  b->ops = calloc(n, sizeof *b->ops);
+  b->in_use = calloc(n, 1);
+  b->buf_gen = calloc(n, sizeof *b->buf_gen);
+  b->free_bufs = calloc(n, sizeof *b->free_bufs);
+  b->heap = calloc(n, sizeof *b->heap);
+  b->watches = calloc(SLOTS, sizeof *b->watches);
+  b->mem_len = n * (size_t)buf_size;
+  int64_t e = b->ops && b->in_use && b->buf_gen && b->free_bufs && b->heap && b->watches ? 0 : -ENOMEM;
+#ifdef __linux__
+  b->r.fd = -1;
+  b->mem = mmap(NULL, b->mem_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (b->mem == MAP_FAILED) { b->mem = NULL; e = -ENOMEM; }
+  if (!e && io->mode != PION_AIO_FAKE && (b->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) < 0) e = -errno;
+  if (!e && io->mode == PION_AIO_URING) {
+    e = ring_open(&b->r, ops < 4094 ? (unsigned)ops + 2 : 4096, 2 * (unsigned)ops + 8);
+    if (!e) uring_poll(b, b->wake_fd, POLLIN, UD_WAKE);
+  }
+  if (!e && (io->mode == PION_AIO_EPOLL || io->mode == PION_AIO_SINGLE)) {
+    struct epoll_event ev = {.events = EPOLLIN, .data.u64 = EV_WAKE};
+    b->ep = epoll_create1(EPOLL_CLOEXEC);
+    if (b->ep < 0 || epoll_ctl(b->ep, EPOLL_CTL_ADD, b->wake_fd, &ev)) e = -errno;
+  }
+#else
+  b->mem = calloc(n, (size_t)buf_size);
+  if (!b->mem) e = -ENOMEM;
+#endif
+  if (!e) {
+    for (int32_t i = 0; i < ops; i++) {
+      b->ops[i].next = i + 1 < ops ? i + 1 : -1;
+      b->ops[i].gen = b->buf_gen[i] = 1;
+      b->ops[i].heap = b->ops[i].fd = -1;
+      b->free_bufs[i] = ops - 1 - i;
+    }
+    pthread_mutex_lock(&io->lock);
+    e = atomic_load(&io->closing) ? CLOSED : slot_new(K_BATCH, h, -1, b, 0);
+    if (e > 0) {
+      b->self = e;
+      b->next = io->batches;
+      if (b->next) b->next->prev = b;
+      io->batches = b;
+    }
+    pthread_mutex_unlock(&io->lock);
+  }
+  if (e < 0) batch_free_all(b);
+  unpin(s);
+  return e;
+}
+
+static int64_t buf_handle(batch *b, int32_t i) { return b->buf_gen[i] << BUF_BITS | i; }
+/* The buffer that `h` names and the program holds, or -1. */
+static int32_t held(batch *b, int64_t h) {
+  int32_t i = (int32_t)(h & ((1 << BUF_BITS) - 1));
+  return h > 0 && i < b->nops && h >> BUF_BITS == b->buf_gen[i] && b->in_use[i] == 1 ? i : -1;
+}
+static void buf_free(batch *b, int32_t i) {
+  b->in_use[i] = 0;
+  b->buf_gen[i]++;
+  b->free_bufs[b->nfree_bufs++] = i;
+}
+int64_t pion_aio_batch_buf(int64_t h) {
+  slot *s;
+  batch *b = batch_of(h, &s);
+  if (!b) return CLOSED;
+  int64_t r = PION_AIO_E_FULL;
+  if (b->nfree_bufs > 0) {
+    int32_t i = b->free_bufs[--b->nfree_bufs];
+    b->in_use[i] = 1;
+    r = buf_handle(b, i);
+  }
+  unpin(s);
+  return r;
+}
+void pion_aio_batch_free(int64_t h, int64_t buf) {
+  slot *s;
+  batch *b = batch_of(h, &s);
+  if (!b) return;
+  int32_t i = held(b, buf);
+  if (i >= 0) buf_free(b, i);
+  unpin(s);
+}
+static int32_t copy(int64_t h, int64_t buf, int32_t at, void *into, const void *data, int32_t len) {
+  slot *s;
+  batch *b = batch_of(h, &s);
+  if (!b) return CLOSED;
+  int32_t i = held(b, buf), r = i < 0 ? PION_AIO_E_STALE : at < 0 || len < 0 || at > b->buf_size - len ? INVALID : 0;
+  if (!r && len > 0) {
+    uint8_t *p = b->mem + (size_t)i * (size_t)b->buf_size + at;
+    if (into) memcpy(into, p, (size_t)len);
+    else memcpy(p, data, (size_t)len);
+  }
+  unpin(s);
+  return r;
+}
+int32_t pion_aio_batch_copy_in(int64_t h, int64_t buf, int32_t to, const void *data, int32_t len) {
+  return copy(h, buf, to, NULL, data, len);
+}
+int32_t pion_aio_batch_copy_out(int64_t h, int64_t buf, int32_t from, void *into, int32_t len) {
+  return copy(h, buf, from, into, NULL, len);
+}
+
+/* A threads batch runs each operation on a thread of its own, so it needs a place, as a task does. */
+static int32_t take_place(io_t *io, op *o) {
+  if (io->mode != PION_AIO_THREADS) return 0;
+  pthread_mutex_lock(&io->lock);
+  int32_t r = io->live + io->placed < io->max_tasks ? 0 : PION_AIO_E_NO_CONCURRENCY;
+  if (!r) { io->placed++; o->placed = 1; }
+  pthread_mutex_unlock(&io->lock);
+  return r;
+}
+static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32_t from, int32_t len, int64_t at, int64_t tag,
+                      const void *addr, int32_t addr_len) {
+  static const int32_t on[] = {0, K_LISTENER, 0, K_CONN, K_CONN, K_FILE, K_FILE, K_FILE, 0};
+  io_t *io = b->io;
+  (void)addr; /* only Linux connects */
+  int has_buf = kind >= PION_AIO_RECV && kind <= PION_AIO_WRITE, side = side_of(kind);
+  int32_t bi = has_buf ? held(b, buf) : -1;
+  slot *s = NULL;
+  int64_t r = 0;
+  if (has_buf && bi < 0) return PION_AIO_E_STALE;
+  if (has_buf && len < 0 && from >= 0) len = b->buf_size - from;
+  if (kind < PION_AIO_ACCEPT || kind > PION_AIO_TIMER || at < 0) r = INVALID;
+  else if (has_buf && (from < 0 || len <= 0 || from > b->buf_size - len)) r = INVALID;
+  else if (atomic_load(&io->closing)) r = CLOSED;
+  else if (on[kind] && !(s = target_of(io->self, target, on[kind]))) r = CLOSED;
+  else if (b->free_op < 0) r = PION_AIO_E_FULL;
+#ifdef __linux__
+  else if (has_buf && side < 0 && !s->p && misaligned(s, b->mem + (size_t)bi * (size_t)b->buf_size + from, len, at)) r = INVALID;
+#endif
+  int32_t i = b->free_op;
+  op *o = &b->ops[i < 0 ? 0 : i];
+  if (!r && kind != PION_AIO_TIMER) r = take_place(io, o);
+  if (r) {
+    if (bi >= 0) buf_free(b, bi);
+    if (s) unpin(s);
+    return r;
+  }
+  b->free_op = o->next;
+  o->kind = kind;
+  o->state = QUEUED;
+  o->buf = bi;
+  o->from = from;
+  o->len = len;
+  o->done = o->canceled = o->res = 0;
+  o->fd = o->next = -1;
+  o->target = target;
+  o->made = 0;
+  o->at = at;
+  o->tag = tag;
+  o->s = s;
+  o->b = b;
+  if (addr_len) {
+#ifdef __linux__
+    memcpy(&o->addr, addr, (size_t)addr_len);
+    o->addr_len = (socklen_t)addr_len;
+#endif
+  }
+  if (bi >= 0) { b->in_use[bi] = 2; b->buf_gen[bi]++; }
+  if (io->mode == PION_AIO_FAKE) {
+    pthread_mutex_lock(&io->lock);
+    o->order = io->submitted++;
+    pthread_mutex_unlock(&io->lock);
+  }
+  b->pending++;
+  r = o->gen << BUF_BITS | i;
+  if (kind == PION_AIO_TIMER) {
+    o->state = RUN;
+    o->at = at > INT64_MAX / 4000000 ? FOREVER : io->mode == PION_AIO_FAKE ? at : now_ns() + at * 1000000;
+    b->heap[b->timers++] = i;
+    o->heap = b->timers - 1;
+    heap_fix(b, o->heap);
+    return r;
+  }
+  if (side >= 0) {
+    watch *w = &b->watches[target & 0xffff];
+    if (w->h != target) *w = (watch){.h = target, .head = {-1, -1}};
+    if (w->head[side] >= 0) { /* one like it is under way on this socket: after that one */
+      b->ops[w->tail[side]].next = i;
+      w->tail[side] = i;
+      return r;
+    }
+    w->head[side] = w->tail[side] = i;
+  }
+  start(b, i);
+  return r;
+}
+int64_t pion_aio_batch_submit(int64_t h, int32_t kind, int64_t target, int64_t buf, int32_t from, int32_t len, int64_t at, int64_t tag) {
+  slot *s;
+  batch *b = batch_of(h, &s);
+  if (!b) return CLOSED;
+  int64_t r = kind == PION_AIO_CONNECT ? INVALID : submit(b, kind, target, buf, from, len, at, tag, NULL, 0);
+  unpin(s);
+  return r;
+}
+int64_t pion_aio_batch_connect(int64_t h, const void *host, int32_t len, int32_t port, int64_t tag) {
+  slot *s;
+  batch *b = batch_of(h, &s);
+  if (!b) return CLOSED;
+  int64_t r;
+#ifdef __linux__
+  struct addrinfo *a;
+  r = resolve(host, len, port, 0, &a);
+  if (!r) {
+    r = submit(b, PION_AIO_CONNECT, 0, 0, 0, 0, 0, tag, a->ai_addr, (int32_t)a->ai_addrlen);
+    freeaddrinfo(a);
+  }
+#else
+  (void)host, (void)len, (void)port;
+  r = submit(b, PION_AIO_CONNECT, 0, 0, 0, 0, 0, tag, NULL, 0);
+#endif
+  unpin(s);
+  return r;
+}
+void pion_aio_batch_cancel(int64_t h, int64_t id) {
+  slot *s;
+  batch *b = batch_of(h, &s);
+  if (!b) return;
+  int32_t i = (int32_t)(id & ((1 << BUF_BITS) - 1));
+  if (id > 0 && i < b->nops && b->ops[i].gen == id >> BUF_BITS) cancel_op(b, i);
+  unpin(s);
+}
+/* Takes one finished operation out; its slot is free afterwards. */
+static void hand_out(batch *b, pion_aio_done *d) {
+  int32_t i = b->done.first;
+  op *o = &b->ops[i];
+  b->done.first = o->next;
+  *d = (pion_aio_done){.kind = o->kind, .res = o->res, .target = o->target, .made = o->made,
+                       .op = o->gen << BUF_BITS | i, .tag = o->tag, .at = o->at};
+  if (o->buf >= 0) { b->in_use[o->buf] = 1; d->buf = buf_handle(b, o->buf); }
+  o->state = FREE;
+  o->gen++;
+  o->next = b->free_op;
+  b->free_op = i;
+  b->pending--;
+}
+int32_t pion_aio_batch_wait(int64_t h, void *done, int32_t max, int64_t ms) {
+  slot *s;
+  batch *b = batch_of(h, &s);
+  if (!b) return CLOSED;
+  int32_t n = max < 1 ? INVALID : batch_run(b, task_in(b->io), deadline_of(ms), 0);
+  if (n == 0)
+    while (n < max && b->done.first >= 0) {
+      pion_aio_done d;
+      hand_out(b, &d);
+      memcpy((uint8_t *)done + (size_t)n++ * sizeof d, &d, sizeof d);
+    }
+  unpin(s);
+  return n;
+}
+void pion_aio_batch_close(int64_t h) {
+  slot *s;
+  batch *b = batch_of(h, &s);
+  if (!b) return;
+  io_t *io = b->io;
+  for (int32_t i = 0; i < b->nops; i++) cancel_op(b, i);
+  /* Until the kernel and the pool let go of every buffer; a file operation under way runs to its end. */
+  while (b->pending > 0) {
+    if (b->done.first < 0 && batch_run(b, NULL, FOREVER, 1) < 0) { /* the kernel may still write: never free that */
+      unpin(s);
+      return;
+    }
+    while (b->done.first >= 0) {
+      pion_aio_done d;
+      hand_out(b, &d);
+      if (d.made) pion_aio_close(0, d.made); /* nobody will ever hear of it */
+    }
+  }
+  pthread_mutex_lock(&io->lock);
+  if (b->prev) b->prev->next = b->next;
+  else io->batches = b->next;
+  if (b->next) b->next->prev = b->prev;
+  pthread_mutex_unlock(&io->lock);
+  close_handle(h);
+  unpin(s);
+}
+
+/* ---- Entry points: fake ---- */
+int64_t pion_aio_fake_open(const void *order, int32_t count, int32_t tasks) {
+  if (count < 0 || tasks < 1) return INVALID;
+  int32_t *copy_of = NULL;
+  if (count > 0) {
+    if (!(copy_of = malloc((size_t)count * sizeof *copy_of))) return -ENOMEM;
+    memcpy(copy_of, order, (size_t)count * sizeof *copy_of);
+  }
+  int64_t h = io_new(PION_AIO_FAKE, tasks, "", copy_of, count);
+  if (h < 0) free(copy_of);
+  return h;
+}
+static int64_t fake_new(int64_t h, int32_t slot_kind, int32_t send_limit, const void *data, int32_t len, int64_t bad_at) {
+  slot *si;
+  io_t *io = fake_io(h, &si);
+  if (!io) return CLOSED;
+  fobj *o = calloc(1, sizeof *o);
+  int64_t r = o ? 0 : -ENOMEM;
+  if (o) {
+    o->end = &o->feeds;
+    o->send_limit = send_limit;
+    o->bad_at = bad_at;
+    if (len > 0 && !(r = fake_grow(o, len))) memcpy(o->data, data, (size_t)len);
+    if (!r) r = slot_new(slot_kind, h, -1, o, 0);
+  }
+  if (r > 0) {
+    o->self = r;
+    pthread_mutex_lock(&io->lock);
+    o->next = io->fakes;
+    io->fakes = o;
+    pthread_mutex_unlock(&io->lock);
+  } else if (o) { free(o->data); free(o); }
+  unpin(si);
+  return r;
+}
+int64_t pion_aio_fake_conn(int64_t io, int32_t send_limit) { return fake_new(io, K_CONN, send_limit, NULL, 0, -1); }
+int64_t pion_aio_fake_listener(int64_t io) { return fake_new(io, K_LISTENER, -1, NULL, 0, -1); }
+int64_t pion_aio_fake_file(int64_t io, const void *data, int32_t len, int64_t bad_at) {
+  return fake_new(io, K_FILE, -1, data, len, bad_at);
+}
+static int32_t feed_add(int64_t h, int64_t to, int32_t kind, int64_t conn, const void *data, int32_t len, int32_t err) {
+  if (len < 0 || (kind == 0 && !conn && len == 0)) return INVALID;
+  slot *si;
+  io_t *io = fake_io(h, &si);
+  if (!io) return CLOSED;
+  feed *f = malloc(sizeof *f + (size_t)len);
+  int32_t r = f ? 0 : -ENOMEM;
+  if (f) {
+    *f = (feed){.kind = kind, .conn = conn, .len = len, .err = err};
+    if (len > 0) memcpy(f->data, data, (size_t)len);
+    pthread_mutex_lock(&io->lock);
+    fobj *o = fake_of(io, to);
+    if (o) { *o->end = f; o->end = &f->next; }
+    else { free(f); r = CLOSED; }
+    pthread_cond_broadcast(&io->cond);
+    pthread_mutex_unlock(&io->lock);
+  }
+  unpin(si);
+  return r;
+}
+int32_t pion_aio_fake_feed(int64_t io, int64_t c, int32_t kind, const void *data, int32_t len, int32_t err) {
+  return feed_add(io, c, kind, 0, data, len, err);
+}
+int32_t pion_aio_fake_client(int64_t io, int64_t l, int64_t conn, int32_t err) {
+  return feed_add(io, l, conn ? 0 : 1, conn, NULL, 0, err);
+}
+int32_t pion_aio_fake_content(int64_t h, int64_t what, void *out, int32_t cap) {
+  slot *si;
+  io_t *io = fake_io(h, &si);
+  if (!io) return CLOSED;
+  pthread_mutex_lock(&io->lock);
+  fobj *o = fake_of(io, what);
+  int32_t n = o ? o->len : CLOSED;
+  if (n > 0 && out) memcpy(out, o->data, (size_t)(n < cap ? n : cap));
+  pthread_mutex_unlock(&io->lock);
+  unpin(si);
+  return n;
+}
+
+#ifdef PION_AIO_TESTING
+void pion_aio_test_refuse_uring(int32_t stage) {
+#ifdef __linux__
+  atomic_store(&g_refuse_uring, stage);
+#else
+  (void)stage;
+#endif
+}
+int32_t pion_aio_test_open_handles(void) {
+  pthread_mutex_lock(&g_table_lock);
+  int32_t n = g_used - 1;
+  for (int32_t i = g_free; i >= 0; i = g_slots[i].next_free) n--;
+  pthread_mutex_unlock(&g_table_lock);
+  return n;
+}
+#endif

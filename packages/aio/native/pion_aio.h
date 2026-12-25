@@ -1,0 +1,87 @@
+/* Bridge of the Pion package `aio`: one IO interface over io_uring, epoll with a thread pool, threads,
+ * a single thread, and a scripted fake. Everything crosses as integers and (pointer, length) pairs;
+ * handles are generation-checked, so a stale or invented one is refused, never followed. */
+#ifndef PION_AIO_H
+#define PION_AIO_H
+#include <stdint.h>
+
+/* Results: >= 0 is success, -4095..-1 is -errno, and these: */
+#define PION_AIO_E_CANCELED (-5001)
+#define PION_AIO_E_TIMED_OUT (-5002)
+#define PION_AIO_E_CLOSED (-5003)
+#define PION_AIO_E_NO_CONCURRENCY (-5004)
+#define PION_AIO_E_STUCK (-5005)
+#define PION_AIO_E_STALE (-5006)
+#define PION_AIO_E_FULL (-5007)
+#define PION_AIO_E_INVALID (-5008)
+
+enum { PION_AIO_AUTO, PION_AIO_URING, PION_AIO_EPOLL, PION_AIO_THREADS, PION_AIO_SINGLE, PION_AIO_FAKE };
+enum {
+  PION_AIO_ACCEPT = 1, PION_AIO_CONNECT, PION_AIO_RECV, PION_AIO_SEND,
+  PION_AIO_READ, PION_AIO_WRITE, PION_AIO_SYNC, PION_AIO_TIMER
+};
+
+/* One completion, as `pion_aio_batch_wait` writes it. `made` is the new connection of accept / connect. */
+typedef struct {
+  int32_t kind, res;
+  int64_t target, made, buf, op, tag, at;
+} pion_aio_done;
+
+int64_t pion_aio_open(int32_t backend, int32_t tasks);
+int32_t pion_aio_backend(int64_t io);
+int32_t pion_aio_reason(int64_t io, void *out, int32_t cap);
+int32_t pion_aio_shutdown(int64_t io);
+
+int32_t pion_aio_group_enter(int64_t io);
+void pion_aio_group_exit(void);
+int32_t pion_aio_group_cancel(int64_t io);
+int64_t pion_aio_task_new(int64_t io);
+void pion_aio_task_begin(int64_t task);
+void pion_aio_task_end(void);
+void pion_aio_task_cancel(int64_t task);
+int32_t pion_aio_check(int64_t io);
+int32_t pion_aio_sleep(int64_t io, int64_t ms);
+
+int64_t pion_aio_listen(int64_t io, const void *host, int32_t host_len, int32_t port);
+int32_t pion_aio_port(int64_t io, int64_t listener);
+int64_t pion_aio_accept(int64_t io, int64_t listener, int64_t timeout_ms);
+int64_t pion_aio_connect(int64_t io, const void *host, int32_t host_len, int32_t port, int64_t timeout_ms);
+int32_t pion_aio_recv(int64_t io, int64_t conn, void *into, int32_t len, int64_t timeout_ms);
+int32_t pion_aio_send(int64_t io, int64_t conn, const void *data, int32_t len, int64_t timeout_ms);
+int64_t pion_aio_open_file(int64_t io, const void *path, int32_t path_len, int32_t direct, int32_t write);
+int64_t pion_aio_size(int64_t io, int64_t file);
+int32_t pion_aio_read_at(int64_t io, int64_t file, int64_t at, void *into, int32_t len);
+int32_t pion_aio_write_at(int64_t io, int64_t file, int64_t at, const void *data, int32_t len);
+int32_t pion_aio_sync(int64_t io, int64_t file);
+void pion_aio_close(int64_t io, int64_t handle);
+
+int64_t pion_aio_batch_open(int64_t io, int32_t ops, int32_t buf_size);
+int64_t pion_aio_batch_buf(int64_t batch);
+void pion_aio_batch_free(int64_t batch, int64_t buf);
+int32_t pion_aio_batch_copy_in(int64_t batch, int64_t buf, int32_t to, const void *data, int32_t len);
+int32_t pion_aio_batch_copy_out(int64_t batch, int64_t buf, int32_t from, void *into, int32_t len);
+/* `len` < 0: up to the end of the buffer. `at` is the file position, or the milliseconds of a timer. */
+int64_t pion_aio_batch_submit(int64_t batch, int32_t kind, int64_t target, int64_t buf, int32_t from, int32_t len,
+                              int64_t at, int64_t tag);
+int64_t pion_aio_batch_connect(int64_t batch, const void *host, int32_t host_len, int32_t port, int64_t tag);
+void pion_aio_batch_cancel(int64_t batch, int64_t op);
+int32_t pion_aio_batch_wait(int64_t batch, void *done, int32_t max, int64_t timeout_ms);
+void pion_aio_batch_close(int64_t batch);
+
+int64_t pion_aio_fake_open(const void *order, int32_t count, int32_t tasks);
+int64_t pion_aio_fake_conn(int64_t io, int32_t send_limit);
+/* kind 0: data, 1: fails with `err`, 2: hangs */
+int32_t pion_aio_fake_feed(int64_t io, int64_t conn, int32_t kind, const void *data, int32_t len, int32_t err);
+int64_t pion_aio_fake_listener(int64_t io);
+int32_t pion_aio_fake_client(int64_t io, int64_t listener, int64_t conn, int32_t err);
+int64_t pion_aio_fake_file(int64_t io, const void *data, int32_t len, int64_t bad_at);
+/* What was sent on a connection, or what a file holds; also after it was closed. */
+int32_t pion_aio_fake_content(int64_t io, int64_t handle, void *out, int32_t cap);
+int32_t pion_aio_is_open(int64_t handle);
+
+#ifdef PION_AIO_TESTING
+/* 1: io_uring_setup is refused; 2: the first real operation on the ring is. */
+void pion_aio_test_refuse_uring(int32_t stage);
+int32_t pion_aio_test_open_handles(void);
+#endif
+#endif

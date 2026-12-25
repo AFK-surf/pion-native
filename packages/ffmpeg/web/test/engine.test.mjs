@@ -1705,10 +1705,11 @@ test('the clock does not stop where the sound has a hole or ends, whoever makes 
 });
 
 /** What `work(ff, blob, config, code)` gives in a worker with nothing but FFmpeg, where `code` is what a bare call answers. */
-const withFfmpeg = (name, work) => page.run(async (name, work) => {
+const withFfmpeg = (name, work, { START = 0 } = {}) => page.run(async (name, work, START) => {
   const code = `
     import { loadFfmpeg } from '${location.origin}/src/ffmpeg.js';
     onunhandledrejection = ({ reason }) => { throw reason; };
+    const START = ${START};
     const config = {
       parts: [{ startUs: 0, endUs: 1e6, speed: 1 }], video: true, audio: false, decodeOutside: false, encodeOutside: true,
       width: 64, height: 64, fpsNum: 25, fpsDen: 1, videoBitRate: 0, audioBitRate: 0, videoFilters: 'scale=64:64', audioFilters: '',
@@ -1719,7 +1720,7 @@ const withFfmpeg = (name, work) => page.run(async (name, work) => {
   const done = new Promise((resolve, reject) => Object.assign(worker, { onmessage: ({ data }) => resolve(data), onerror: (event) => reject(new Error(event.message)) }));
   worker.postMessage(await bytes(name));
   return done.finally(() => worker.terminate());
-}, name, String(work));
+}, name, String(work), START);
 
 // Stored size, shape of a pixel, size shown. The C tests hold the bridge against the same rows (`test_shapes`): change both.
 const SHAPES = [
@@ -1967,23 +1968,119 @@ test('what is no damage is still told', async () => {
     return out;
   });
   assert.deepEqual(told, ['file-gone', 'file-gone', 'none', 'no-sound', true]);
-  // With no more memory than some bytes, wherever that ends.
-  const codes = await withFfmpeg('mpeg4.mp4', async (_, blob, config, code) => {
+});
+
+test('where memory runs out is told as that, and nothing goes on without what it lacks', async () => {
+  // FFmpeg is refused memory once, after it took some more bytes, and could have it again.
+  const { good, bad, told, all } = await withFfmpeg('mpeg4.mp4', async (_, blob, config) => {
     const { grow } = WebAssembly.Memory.prototype;
+    const uses = {
+      open: (ff) => {
+        const reader = ff.openReader(blob);
+        const info = reader.info();
+        reader.close();
+        return JSON.stringify(info);
+      },
+      sound: (ff) => {
+        const reader = ff.openReader(blob, { video: false });
+        let samples = 0;
+        for (let i = 0, some; i < 5 && (some = reader.readSound()) !== null; i++) samples += some.samples;
+        reader.close();
+        return samples;
+      },
+      job: (ff) => {
+        const job = ff.openJob(blob, null, { ...config, parts: [{ startUs: 0, endUs: 8e4, speed: 1 }], audio: true });
+        const got = [0, 0];
+        for (let more = true; more; ) {
+          more = job.step() !== 0;
+          for (;;) {
+            const [picture, sound] = [job.pull(), job.pullSound()];
+            if (picture) got[0]++;
+            if (sound) got[1] += sound[0].length;
+            if (!picture && !sound) break;
+          }
+        }
+        job.close();
+        return got.join();
+      },
+    };
+    const good = {};
+    const bad = [];
+    let [told, all] = [0, 0];
+    for (const [name, use] of Object.entries(uses)) {
+      good[name] = use(await loadFfmpeg());
+      for (let left = 0; left < 3e6; left = Math.ceil(left * 1.09 + 500)) {
+        const ff = await loadFfmpeg();
+        const spare = ff.core._malloc(left + 1);
+        let refused = 0;
+        WebAssembly.Memory.prototype.grow = () => { throw new RangeError('No more.'); };
+        for (let size = 1 << 24; size >= 64; size >>= 1) while (ff.core._malloc(size) !== 0);
+        ff.core._free(spare);
+        // Emscripten asks up to three times for one allocation.
+        WebAssembly.Memory.prototype.grow = function (pages) {
+          if (refused++ < 3) throw new RangeError('Not now.');
+          return grow.call(this, pages);
+        };
+        let got;
+        try {
+          got = use(ff);
+        } catch (error) {
+          got = error.code ?? String(error);
+        }
+        WebAssembly.Memory.prototype.grow = grow;
+        all++;
+        if (got === -10009) told++;
+        else if (got !== good[name]) bad.push([name, left, got]);
+      }
+    }
+    return { good, bad, told, all };
+  });
+  assert.ok(JSON.parse(good.open).streams.length === 2 && good.sound > 0 && good.job.startsWith('2,'), JSON.stringify(good));
+  assert.deepEqual(bad, []);
+  assert.ok(told > all / 4, `${told} of ${all}`);
+});
+
+test('a picture that says it is larger than any costs itself alone, unless all are', async () => {
+  // Pictures that are files of their own: some then say that they have 16000x16000 pixels, for which there is no memory.
+  // Noise makes them long enough for FFmpeg to believe that.
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=1600x900:r=10:d=1,noise=alls=100:allf=t', '-c:v', 'mjpeg', '-q:v', '1', join(dir, 'motion.mov'));
+  const whole = await readFile(join(dir, 'motion.mov'));
+  for (const [name, hurt] of [['one', (i) => i === 5], ['rest', (i) => i > 2]]) {
+    const file = Buffer.from(whole);
+    let n = 0;
+    for (let at = -1; (at = file.indexOf(Buffer.from([0xff, 0xc0, 0, 17, 8]), at + 1)) >= 0; n++) if (hurt(n)) file.writeUInt32BE(16000 * 65537, at + 5);
+    assert.equal(n, 10);
+    await writeFile(join(dir, `large-${name}.mov`), file);
+  }
+  const got = async (name, startUs) => withFfmpeg(name, (ff, blob, config, code) => {
+    const { grow } = WebAssembly.Memory.prototype;
+    WebAssembly.Memory.prototype.grow = function (pages) {
+      if (pages > 1600) throw new RangeError('No more.');
+      return grow.call(this, pages);
+    };
+    const job = ff.openJob(blob, null, { ...config, parts: [{ startUs: START, endUs: 1e6, speed: 1 }] });
+    let pictures = 0;
+    const end = code(() => { while (job.step() !== 0) while (job.pull()) pictures++; while (job.pull()) pictures++; });
+    return [end, pictures];
+  }, { START: startUs });
+  assert.deepEqual(await got('motion.mov', 0), [0, 10]);
+  assert.deepEqual(await got('large-one.mov', 0), [0, 9]);
+  assert.deepEqual(await got('large-rest.mov', 0.4 * S), [-10009, 0]);
+});
+
+test('sound is read right with more than 2 GiB in use', async () => {
+  const [few, many] = await withFfmpeg('mpeg4.mp4', async (_, blob) => {
     const out = [];
-    for (const left of [0, 1e4, 1e5, 3e5, 1e6, 3e6]) {
+    for (const blocks of [0, 3]) {
       const ff = await loadFfmpeg();
-      const [job, reader] = [ff.openJob(blob, null, { ...config, audio: true }), ff.openReader(blob, { video: false })];
-      const spare = ff.core._malloc(left + 1);
-      WebAssembly.Memory.prototype.grow = () => { throw new RangeError('No more.'); };
-      for (let size = 1 << 24; size >= 64; size >>= 1) while (ff.core._malloc(size) !== 0);
-      ff.core._free(spare);
-      out.push(code(() => { while (job.step() !== 0) while (job.pull() || job.pullSound()); }), code(() => { while (reader.readSound() !== null); }));
-      WebAssembly.Memory.prototype.grow = grow;
+      for (let i = 0; i < blocks; i++) if (ff.core._malloc(750 << 20) === 0) throw new Error('no memory for the test');
+      const { pcm } = ff.openReader(blob, { video: false }).readSound();
+      out.push([pcm.length, pcm.reduce((sum, x, i) => (sum * 31 + x + i) | 0, 0)]);
     }
     return out;
   });
-  assert.ok(codes.every((code) => code === -10009 || code === 0) && codes.slice(0, 2).every((code) => code === -10009), `${codes}`);
+  assert.ok(few[0] > 0);
+  assert.deepEqual(many, few);
 });
 
 test('a file without sound has no peaks, and one of an unknown codec no decoder', async () => {

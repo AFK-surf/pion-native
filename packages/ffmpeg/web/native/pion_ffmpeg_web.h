@@ -18,6 +18,11 @@
 // export: pion_ffmpeg_web_job_frame pion_ffmpeg_web_job_push pion_ffmpeg_web_job_push_end
 // export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_packet
 // export: pion_ffmpeg_web_job_position pion_ffmpeg_web_job_finish pion_ffmpeg_web_job_close
+// export: pion_ffmpeg_web_ran_out
+
+// Whether FFmpeg was refused memory since this was asked last. If so during a call, what that call gives cannot be
+// relied on, whatever its status says.
+int32_t pion_ffmpeg_web_ran_out(void);
 
 // The configuration record of stream `index` (`avcC`, `hvcC`, ...) into `*out`, freed with
 // pion_ffmpeg_free. info[8]: profile, level, bits per sample (each -1 = unknown), AVColorPrimaries and

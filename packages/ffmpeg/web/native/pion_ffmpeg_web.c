@@ -57,6 +57,33 @@ void avpriv_slicethread_free(AVSliceThread **t) {
     av_freep(t);
 }
 
+// FFmpeg does not always say that memory ran out: some of it answers that the data is bad or the input over, or goes
+// on without what it could not keep. So the linker has the two functions that it allocates with come by here (`--wrap`).
+void *__real_realloc(void *p, size_t size);
+int __real_posix_memalign(void **out, size_t align, size_t size);
+void *__wrap_realloc(void *p, size_t size);
+int __wrap_posix_memalign(void **out, size_t align, size_t size);
+
+static int g_ran_out;
+
+void *__wrap_realloc(void *p, size_t size) {
+    void *out = __real_realloc(p, size);
+    g_ran_out |= out == NULL && size > 0;
+    return out;
+}
+
+int __wrap_posix_memalign(void **out, size_t align, size_t size) {
+    int rc = __real_posix_memalign(out, align, size);
+    g_ran_out |= rc != 0;
+    return rc;
+}
+
+int32_t pion_ffmpeg_web_ran_out(void) {
+    int before = g_ran_out;
+    g_ran_out = 0;
+    return before;
+}
+
 // The table with which swscale turns HDR into plain colours takes far longer to make than a picture, and it makes
 // one for each graph, so for each picture that is shown. The linker has it ask here (`--wrap`), where the last one
 // is kept. There is one thread, so no lock.
@@ -75,7 +102,9 @@ int __wrap_ff_sws_color_map_generate_static(v3u16_t *lut, int size, const SwsCol
     int rc = __real_ff_sws_color_map_generate_static(lut, size, map);
     if (rc >= 0) {
         av_free(kept);
+        int before = g_ran_out;
         kept = av_memdup(lut, bytes); // without memory for it the next one is made again
+        g_ran_out = before;
         kept_size = size;
         kept_map = *map;
     }
@@ -133,6 +162,9 @@ typedef struct chain {
     } of; // the pictures that the graph was made for
 } chain_t;
 
+// No level of a codec has larger pictures than this (HEVC 7.2). Where one says so, it is as a rule damage.
+#define MOST_PIXELS 142606336
+
 // No codec lets more pictures than this be stored ahead of one that is shown before them.
 #define MOST_AHEAD 16
 
@@ -165,6 +197,8 @@ typedef struct job {
     int moved_on;               // the demuxer is no longer where it was opened
     int ended;                  // the part is over, the next one not entered
     int over;                   // everything was read and the decoders are empty
+    int too_large;              // there was no memory for a picture beyond MOST_PIXELS, which was left out
+    int usual;                  // a picture came that is not that large
     AVFrame *in;                // the caller's decoder writes here
     AVFrame *before;            // what may be on screen where the part begins, see push_video
     AVFrame *late;              // a picture that is left out if the next one is due as well, see offer_video
@@ -684,11 +718,24 @@ static int damaged(int rc) {
     return rc < 0 && rc != AVERROR(EAGAIN) && rc != AVERROR_EOF && rc != AVERROR(ENOMEM);
 }
 
+// Whether the decoder of the pictures was refused memory just now for one so large that it is taken for damaged: one
+// packet may say so among good ones. Then it costs that picture alone, unless all are like that (see job_step).
+static int too_large(job_t *j, const decoder_t *d, int ran_out_before) {
+    if (d != &j->r->video || ran_out_before || !g_ran_out || (int64_t)d->ctx->coded_width * d->ctx->coded_height <= MOST_PIXELS) {
+        return 0;
+    }
+    g_ran_out = 0;
+    j->too_large = 1;
+    return 1;
+}
+
 // Every frame `d` has ready goes to the filters. A damaged packet costs its own picture or sound, not the whole job.
 static int take_frames(job_t *j, decoder_t *d) {
     reader_t *r = j->r;
     while (d->index >= 0 && !d->done) {
+        int before = g_ran_out;
         int rc = avcodec_receive_frame(d->ctx, r->frame);
+        int lost = too_large(j, d, before);
         if (rc == AVERROR(EAGAIN)) {
             return 0;
         }
@@ -696,7 +743,7 @@ static int take_frames(job_t *j, decoder_t *d) {
             d->done = 1;
             return 0;
         }
-        if (damaged(rc)) {
+        if (damaged(rc) || (rc < 0 && lost)) {
             continue; // the packet is used up; at the end of the input FFmpeg bounds how often this comes
         }
         if (rc < 0) {
@@ -705,6 +752,7 @@ static int take_frames(job_t *j, decoder_t *d) {
         int64_t pts = 0;
         int64_t dur = 0;
         frame_times(r, d, &pts, &dur);
+        j->usual |= d == &r->video && (int64_t)r->frame->width * r->frame->height <= MOST_PIXELS;
         rc = d == &r->audio[0] ? push_audio(j, r->frame, pts, dur) : push_video(j, r->frame, pts, dur);
         av_frame_unref(r->frame);
         if (rc < 0) {
@@ -718,8 +766,10 @@ static int send(job_t *j, decoder_t *d, const AVPacket *pkt) {
     if (pkt != NULL && pkt->size <= 0) {
         return 0; // a decoder would take it for the end of the input
     }
+    int before = g_ran_out;
     int rc = avcodec_send_packet(d->ctx, pkt);
-    return rc < 0 && rc != AVERROR_EOF && !damaged(rc) ? rc : take_frames(j, d);
+    int lost = too_large(j, d, before);
+    return rc < 0 && rc != AVERROR_EOF && !damaged(rc) && !lost ? rc : take_frames(j, d);
 }
 
 // Puts the demuxer at the current part.
@@ -805,6 +855,9 @@ static int job_step(job_t *j, int64_t *info) {
     }
     if (rc == AVERROR_EOF) {
         rc = end_part(j);
+        if (rc >= 0 && j->too_large && !j->usual && j->part + 1 >= j->n_parts) {
+            return PION_FFMPEG_E_NOMEM; // the file is what is large
+        }
         if (rc >= 0 && j->part + 1 < j->n_parts) {
             j->ended = 1;
             return PION_FFMPEG_JOB_PART;
@@ -1133,6 +1186,8 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
     j->offset_us = 0;
     j->ended = 0;
     j->over = 0;
+    j->too_large = 0;
+    j->usual = 0;
     j->moved_on = 1;
     return leave(s, enter_part(j));
 }

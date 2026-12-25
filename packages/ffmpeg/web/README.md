@@ -94,8 +94,8 @@ tables is a `bad-edit`; nothing is guessed.
 second, 1000 to 1e9; more than that comes out where a short or restless picture needs it. It is meant for H.264; where
 FFmpeg has to encode, as MPEG-4 Part 2, twice as much is used. Without it, it is a tenth of a bit per pixel and at
 least 400 kbit/s, whatever the source has. The sound adds 160 kbit/s. Where it asks for more than the H.264 encoder
-of the browser takes (Chrome took 100 Mbit/s and not 300), the export becomes MPEG-4 Part 2; `encodedBy` of `plan`
-says so before.
+of the browser takes (Chrome took 100 Mbit/s and not 300), the export becomes MPEG-4 Part 2. `encodedBy` of `plan`
+says so before, unless the browser only finds out as it encodes (Chrome with 370 Mbit/s): that of the export is right.
 
 **Where an export goes**: to `handle` (from `showSaveFilePicker`) when one is given, else to the origin's
 private storage on disk, else to memory, there with at most 1 GiB. `file` is on disk in the first two

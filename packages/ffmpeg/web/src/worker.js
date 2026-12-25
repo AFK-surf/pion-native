@@ -2,7 +2,7 @@
 // and { id, progress } on the way. One worker answers what the page shows, one plays and one exports.
 
 import { cardFor } from './card.js';
-import { FfmpegError, INVALID_DATA, loadFfmpeg, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
+import { FfmpegError, INVALID_DATA, loadFfmpeg, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
 import { openOutput } from './files.js';
 import { complete } from './edit.js';
 import { decoderFor, simplerEncoder } from './codecs.js';
@@ -244,7 +244,7 @@ function reason(error) {
   if (error.code === NO_DECODER) return 'no-decoder';
   if (error.code === NO_PICTURE) return 'no-picture';
   if (error.code === NO_SOUND) return 'no-sound';
-  if (error.code === -10009 || (error instanceof RangeError && !error.message.startsWith('edit.'))) return 'out-of-memory';
+  if (error.code === NO_MEMORY || (error instanceof RangeError && !error.message.startsWith('edit.'))) return 'out-of-memory';
   if (error.code === INVALID_DATA) return 'not-a-video';
   return error instanceof RangeError ? 'bad-edit' : 'failed';
 }

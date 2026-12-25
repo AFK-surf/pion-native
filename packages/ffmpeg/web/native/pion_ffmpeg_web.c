@@ -414,7 +414,10 @@ static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     int full = f->color_range == AVCOL_RANGE_JPEG;
     f->format = plain_format(f->format, &full);
     if (is_yuv(f->format)) {
-        f->colorspace = matrix_or_default(is_matrix(f->colorspace) ? f->colorspace : AVCOL_SPC_UNSPECIFIED, f->height);
+        // Decoders give what the packets say. Where that is nothing, the container may name one.
+        enum AVColorSpace of_file = j->r->fmt->streams[j->video_index]->codecpar->color_space;
+        enum AVColorSpace named = is_matrix(f->colorspace) ? f->colorspace : is_matrix(of_file) ? of_file : AVCOL_SPC_UNSPECIFIED;
+        f->colorspace = matrix_or_default(named, f->height);
         f->color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
     } else {
         f->colorspace = AVCOL_SPC_RGB;
@@ -1185,8 +1188,9 @@ int32_t pion_ffmpeg_web_job_frame(int64_t h, const char *format, int64_t format_
 
 // Some browsers hand out plain video as 8-bit RGB. swscale takes five times as long to make YUV of that than for all
 // the rest of a picture, so it is done here: `rgb`, whose red is the first or the third byte of four, into `*out` as
-// yuv420p in the matrix that a file of this height has, a colour for each four pixels.
-static int yuv_of(const AVFrame *rgb, int red_first, AVFrame **out) {
+// yuv420p in `matrix`, the file's, or where that is not known in the one that a file of this height has; a colour for
+// each four pixels.
+static int yuv_of(const AVFrame *rgb, int red_first, enum AVColorSpace matrix, AVFrame **out) {
     AVFrame *f = av_frame_alloc();
     if (f == NULL) {
         return AVERROR(ENOMEM);
@@ -1199,7 +1203,8 @@ static int yuv_of(const AVFrame *rgb, int red_first, AVFrame **out) {
         av_frame_free(&f);
         return rc;
     }
-    f->colorspace = matrix_or_default(AVCOL_SPC_UNSPECIFIED, f->height);
+    int is_usual = matrix == AVCOL_SPC_BT709 || matrix == AVCOL_SPC_SMPTE170M || matrix == AVCOL_SPC_BT470BG;
+    f->colorspace = matrix_or_default(is_usual ? matrix : AVCOL_SPC_UNSPECIFIED, f->height);
     f->color_range = AVCOL_RANGE_MPEG;
     // What red and blue add to the light; green the rest.
     const double kr = f->colorspace == AVCOL_SPC_BT709 ? 0.2126 : 0.299;
@@ -1261,7 +1266,7 @@ int32_t pion_ffmpeg_web_job_push(int64_t h, int64_t pts_us, int64_t dur_us, int3
     int hdr = transfer == AVCOL_TRC_SMPTE2084 || transfer == AVCOL_TRC_ARIB_STD_B67; // stays as exact as it can be
     if (!hdr && (red_first || j->in->format == AV_PIX_FMT_BGR0 || j->in->format == AV_PIX_FMT_BGRA)) {
         AVFrame *yuv = NULL;
-        int made = yuv_of(j->in, red_first, &yuv);
+        int made = yuv_of(j->in, red_first, matrix, &yuv);
         if (made < 0) {
             return leave(s, made);
         }

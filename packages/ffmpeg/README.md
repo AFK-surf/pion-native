@@ -112,6 +112,14 @@ let info = ffmpeg::probe("in.mp4")?
 // One picture, 320 pixels wide, as players show it
 let thumb = ffmpeg::picture_at("in.mp4", 1500000L, width=320, upright=true)?
 
+// It as a file: JPEG, PNG or WebP
+match thumb {
+  Some(picture) => {
+    let jpeg = ffmpeg::encode_image(picture, "jpeg", quality=85)?
+  }
+  None => () // the file ends before 1.5 s
+}
+
 // Pictures and sound of another size and rate, for a writer that is configured like that
 let same = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), width: 1920, height: 1080, sample_rate: 48000, channels: 2 }
 let r = ffmpeg::Reader::open("in.mp4", same)?
@@ -120,6 +128,18 @@ let r = ffmpeg::Reader::open("in.mp4", same)?
 let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(1920, 1080, 30), encoder: "libx264", options: [("crf", "20")] }
 let w = ffmpeg::Writer::create("out.mp4", Some(video), Some(ffmpeg::audio_config(48000, 2)))?
 ```
+
+A GIF, given back as bytes instead of a file. Each picture gets the 256 colours that suit it best, and is see-through where its alpha is below half:
+
+```pion
+let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(ffmpeg::video_config(320, 180, 10)), format: "gif" }
+let w = ffmpeg::Writer::open_memory(config)?
+w.write_video(rgba)? // and the others
+let gif = w.finish_bytes()?
+w.close()?
+```
+
+`open_memory` takes every format that is one file, `mp4` and `webm` too, but not `index_first`. Moving pictures with all colours: `format: "apng"` with `pixel_format: "rgba"`, or `format: "webp"` with `encoder: "libwebp_anim"` and `pixel_format: "bgra"` where FFmpeg has it. JPEG and WebP know one matrix only, BT.601, and are written with it at every size. Before 0.5.2, pictures of 720 lines and more got that of BT.709 and so showed slightly wrong colours: the same picture now gives other bytes.
 
 Several tracks of sound, each with its language, and an MP4 that a web page can play before it has all of it:
 

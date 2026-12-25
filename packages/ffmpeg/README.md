@@ -253,6 +253,31 @@ while true {
 f.close()?
 ```
 
+Filters that measure write what they find on the frames that pass. `f.note(name)`, called behind `receive`, reads it from the frame that came out last; `f.notes()` gives all of them. Sound of an even loudness (-16 LUFS here) takes two rounds, the first to measure:
+
+```pion
+let meter = ffmpeg::Filter::open("ebur128=metadata=1", [ffmpeg::audio_input(48000, 2)])?
+// Send all the sound, and behind each frame that comes out:
+match meter.note("lavfi.r128.I")? { // LUFS up to there, so the last one counts
+  Some(value) => loudness = value
+  None => ()
+}
+// Then once more through this, into the writer; the limiter catches what gets too loud:
+let even = ffmpeg::Filter::open(
+  "volume='pow(10,(-16-(\{loudness}))/20)',alimiter=limit=0.89:level=false",
+  [ffmpeg::audio_input(48000, 2)],
+)?
+```
+
+| What | Filter | Notes |
+|---|---|---|
+| Silence | `silencedetect=noise=-50dB:d=0.5` | `lavfi.silence_start`, `lavfi.silence_end` (`.1`, `.2`, ... behind them with `mono=true`) |
+| Black pictures | `blackdetect=d=0.2` | `lavfi.black_start`, `lavfi.black_end` |
+| Cuts | `scdet=threshold=10` | `lavfi.scd.time` |
+| Black borders (GPL builds) | `cropdetect` | `lavfi.cropdetect.w`, `.h`, `.x`, `.y` |
+
+These four write seconds or pixels. Silence or black that goes on to the end has a beginning and no end. `volumedetect` and `loudnorm` write only to FFmpeg's log: take `astats=metadata=1` and `ebur128`.
+
 A look-up table or burnt-in subtitles are files, so they have to be listed:
 
 ```pion

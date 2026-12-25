@@ -9,11 +9,11 @@
 ```pion
 import "ffmpeg_player"
 
-fn main() -> Unit {
+fn main(world : World) -> Unit {
   let p = match ffmpeg_player::Player::open("film.mkv", ffmpeg_player::player_options()) {
     Ok(p) => p
     Err(e) => {
-      println(e.message())
+      io_println(world, e.message())
       return
     }
   }

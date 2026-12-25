@@ -87,6 +87,7 @@ jobs:
           (
             rc=0
             PION_GPU_REQUIRE_DEVICE=1 PION_AIO_REQUIRE_URING=1 C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" \
+              C_SUITE_UDP_DONE="$RUNNER_TEMP/ci-tests/c-suite-udp.done" \
               sh "$GITHUB_WORKSPACE/scripts/c-suite.sh" || rc=$?
             echo "$rc" >c-suite.rc.part
             mv c-suite.rc.part c-suite.rc
@@ -186,8 +187,8 @@ jobs:
           cas-dir: ${{ runner.temp }}/pion-cas
           git-dir: ${{ runner.temp }}/pion-git
 
-      - name: Format, check, test, and end of the C sanitizer suite
-        run: sh scripts/ci-tests.sh "$RUNNER_TEMP/ci-tests"
+      - name: Format, check, test, WebGL2 smoke, and end of the C sanitizer suite
+        run: CI_WEBGL2=1 C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" sh scripts/ci-tests.sh "$RUNNER_TEMP/ci-tests"
 
       # Named by the passes and the runs that made them, so a run that adds none saves nothing.
       # Also after a failure or a timeout: the packages that did pass need not run again.
@@ -223,19 +224,6 @@ jobs:
           path: ${{ runner.temp }}/passed.tar
           retention-days: 7
           overwrite: true
-
-      # pionc writes the web runtime of its own revision (share/pion/pion_wasm_rt_web.mjs), so nothing is downloaded.
-      - name: WebGL2 (wasm32) smoke test in headless Chrome
-        run: |
-          set -euo pipefail
-          node --check packages/gpu/web/pion_gpu_webgl2.mjs
-          node --check packages/gpu/wasm_smoke/run_web.mjs
-          node packages/gpu/web/pion_gpu_webgl2_test.mjs
-          WASM_OUT="$RUNNER_TEMP/gpu_wasm_smoke.wasm"
-          RT_WEB="$RUNNER_TEMP/pion_wasm_rt_web.mjs"
-          "$PIONC" build --target wasm32 --emit-web-rt="$RT_WEB" -o "$WASM_OUT" packages/gpu/wasm_smoke
-          node packages/gpu/wasm_smoke/run_web.mjs "$RT_WEB" packages/gpu/web/pion_gpu_webgl2.mjs "$WASM_OUT"
-          rm -f "$WASM_OUT" "$RT_WEB"
 
       - name: Clean worktree
         run: |
@@ -314,6 +302,7 @@ jobs:
           (
             rc=0
             PION_GPU_REQUIRE_DEVICE=1 C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" \
+              C_SUITE_UDP_DONE="$RUNNER_TEMP/ci-tests/c-suite-udp.done" \
               sh "$GITHUB_WORKSPACE/scripts/c-suite.sh" || rc=$?
             echo "$rc" >c-suite.rc.part
             mv c-suite.rc.part c-suite.rc

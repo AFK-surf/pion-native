@@ -583,7 +583,8 @@ static void test_lost_pictures(void) {
 static void test_end(void) {
     static const double LATE[] = {0, 300000, 0};
     for (int i = 0; i < 3; i++) {
-        g_w = (world_t){.seconds = 60, .fps = 25, .late = LATE[i]};
+        // On a busy machine one device may run a minute ahead of the other, and must still have something to give.
+        g_w = (world_t){.seconds = 4000, .fps = 25, .late = LATE[i]};
         if (i == 2) { // then the picture that comes next lies far behind the end
             g_w.skip_from = 280;
             g_w.skip = 200;

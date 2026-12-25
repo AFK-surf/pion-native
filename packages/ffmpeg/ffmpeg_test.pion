@@ -1367,3 +1367,80 @@ test "tracks: one of each language is written, found by its tag and read alone o
   refused(writer_config(), FfmpegError::BadArg, "nothing to write")
   expect(ok_or_panic(probe(path), "probe").streams.length() == 3, "the file is as it was")
 }
+
+test "metadata: tags, chapters and a cover go into a file, along with a copy, and out again" {
+  let path = tmp_dir() + "/about.m4a"
+  let copied = tmp_dir() + "/about.mka"
+  // One red pixel as a PNG file.
+  let picture = Bytes::new(69)
+  let red = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 0x90, 0x77, 0x53, 0xde, 0, 0, 0, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0, 0, 3, 1, 1,
+    0, 0xc9, 0xfe, 0x92, 0xef, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+  ]
+  for i in 0..<red.length() {
+    picture[i] = red[i].to_byte()
+  }
+  let about = Metadata::{
+    tags: [("title", "Un été"), ("artist", "Somebody")],
+    chapters: [
+      Chapter::{ start_us: 0L, end_us: 5000000L, title: "First" }, // cut where the next one starts
+      Chapter::{ start_us: 500000L, end_us: 1000000L, title: "Second" },
+    ],
+    cover: Some(picture),
+  }
+  let config = WriterConfig::{ ..writer_config(), audio: [AudioConfig::{ ..audio_config(48000, 2), encoder: "aac" }] }
+  let write = fn(m : Metadata) -> Result[Unit, FfmpegError] {
+    let w = Writer::open(path, WriterConfig::{ ..config, metadata: m })?
+    for i in 0..<FRAMES {
+      ok_or_panic(w.write_audio(sound(i)), "write_audio")
+    }
+    ok_or_panic(w.finish(), "finish")
+    w.close()
+  }
+  let same = fn(a : Option[Bytes], b : Bytes) -> Bool {
+    match a {
+      Some(x) => {
+        let mut equal = x.length() == b.length()
+        for i in 0..<b.length() {
+          equal = equal && x[i] == b[i]
+        }
+        equal
+      }
+      None => false
+    }
+  }
+  ok_or_panic(write(about), "write")
+  ok_or_panic(remux(copied, [clip(path)]), "remux")
+  for file in [path, copied] {
+    let info = ok_or_panic(probe(file), "probe")
+    expect(info.tag("Title") == Some("Un été") && info.tag("artist") == Some("Somebody"), "tags")
+    expect(info.tag("no such") == None, "a tag that is not there")
+    expect(info.chapters.length() == 2, "two chapters")
+    let (first, second) = (info.chapters[0], info.chapters[1])
+    expect(first.title == "First" && first.start_us == 0L && first.end_us == 500000L, "the first chapter")
+    expect(second.title == "Second" && second.start_us == 500000L && second.end_us == 1000000L, "the second chapter")
+    expect(same(ok_or_panic(cover(file), "cover"), picture), "the cover")
+  }
+
+  // Changed, with the rest as it was; then with nothing left.
+  let info = ok_or_panic(probe(path), "probe")
+  let changed = Metadata::{ ..metadata(), tags: [("title", "Another")], chapters: info.chapters }
+  ok_or_panic(remux(copied, [clip(path)], metadata=Some(changed)), "remux")
+  let info = ok_or_panic(probe(copied), "probe")
+  expect(info.tag("title") == Some("Another") && info.tag("artist") == None && info.chapters.length() == 2, "changed")
+  expect(ok_or_panic(cover(copied), "cover").is_none(), "no cover")
+  ok_or_panic(remux(copied, [clip(path)], metadata=Some(metadata())), "remux")
+  let info = ok_or_panic(probe(copied), "probe")
+  expect(info.tag("title") == None && info.chapters.length() == 0, "nothing left")
+
+  let late = Chapter::{ start_us: 0L, end_us: 0L, title: "" }
+  expect_err(write(Metadata::{ ..metadata(), chapters: [late] }), FfmpegError::BadArg, "a chapter that lasts no time")
+  expect_err(write(Metadata::{ ..metadata(), tags: [("", "x")] }), FfmpegError::BadArg, "a tag with no name")
+  expect_err(write(Metadata::{ ..metadata(), cover: Some("no picture".to_bytes()) }), FfmpegError::Other(BAD_COVER), "no picture")
+  let nameless = Some(Metadata::{ ..metadata(), tags: [("", "x")] })
+  expect_err(remux(copied, [clip(path)], metadata=nameless), FfmpegError::BadArg, "a copy with a tag with no name")
+  let ts = remux(tmp_dir() + "/about.ts", [clip(path)], metadata=Some(about))
+  expect_err(ts, FfmpegError::Other(COPY_CONTAINER), "a cover where there is no place for one")
+  expect(ok_or_panic(probe(path), "probe").tag("title") == Some("Un été"), "the file is as it was")
+}

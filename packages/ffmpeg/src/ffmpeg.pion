@@ -27,8 +27,21 @@ extern "C" fn pion_ffmpeg_reader_info(h : Int64, info : Ptr, format : Ptr) -> In
 extern "C" fn pion_ffmpeg_reader_stream(h : Int64, index : Int, info : Ptr, codec : Ptr, pixel_format : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_next(h : Int64, out : Ptr, info : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_tags(h : Int64, index : Int, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_chapters(h : Int64, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_cover(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_seek(h : Int64, pos_us : Int64) -> Int
-extern "C" fn pion_ffmpeg_writer_open(path : Ptr, path_len : Int64, names : Ptr, names_len : Int64, cfg : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_writer_open(
+  path : Ptr,
+  path_len : Int64,
+  names : Ptr,
+  names_len : Int64,
+  cfg : Ptr,
+  text : Ptr,
+  text_len : Int64,
+  cells : Ptr,
+  cover : Ptr,
+  cover_len : Int64,
+) -> Int64
 extern "C" fn pion_ffmpeg_writer_video(h : Int64, rgba : Ptr, len : Int64, pts_us : Int64) -> Int
 extern "C" fn pion_ffmpeg_writer_audio(h : Int64, track : Int, pcm : Ptr, len : Int64) -> Int
 extern "C" fn pion_ffmpeg_writer_finish(h : Int64) -> Int
@@ -342,6 +355,11 @@ pub fn StreamInfo::tag(self : StreamInfo, name : String) -> Option[String] {
   find_tag(self.tags, name)
 }
 
+/// The value of the file's own tag `name`, in capitals or not; `None` when it has none.
+pub fn MediaInfo::tag(self : MediaInfo, name : String) -> Option[String] {
+  find_tag(self.tags.to_imm(), name)
+}
+
 fn find_tag(tags : ImmArray[(String, String)], name : String) -> Option[String] {
   for pair in tags {
     let (key, value) = pair
@@ -376,6 +394,18 @@ pub struct MediaInfo {
   /// Index of the streams `read_frame` decodes: of several audio streams the first.
   pub video : Option[Int]
   pub audio : Option[Int]
+  /// What the file says of itself, as `(name, value)`: `title`, `artist`, `date`, `location` and others. `tag` looks
+  /// one up. Streams have their own.
+  pub tags : Array[(String, String)]
+  pub chapters : Array[Chapter]
+}
+
+/// A part of a recording, in microseconds from its start.
+pub struct Chapter {
+  pub start_us : Int64
+  pub end_us : Int64
+  /// Empty when it has none.
+  pub title : String
 }
 
 /// A decoded picture: `width * height * 4` bytes, rows top-down without padding, alpha 255 where
@@ -474,6 +504,42 @@ pub fn Reader::open_bytes(data : Bytes, options : ReadOptions) -> Result[Reader,
   reader_from(h)
 }
 
+fn Reader::chapters(self : Reader) -> Result[Array[Chapter], FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_reader_chapters(self.handle, cell) }
+  let list = unsafe { ptr_read_ptr(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  if n < 0L {
+    return Err(error_from_status(n.to_int()))
+  }
+  let out : Array[Chapter] = []
+  let mut at = n * 16L // the titles
+  for i in 0..<n.to_int() {
+    let title = unsafe { cstr_to_str(ptr_offset(list, at)) }
+    at = at + title.length().to_int64() + 1L
+    let times = i.to_int64() * 16L
+    out.push(
+      Chapter::{ start_us: unsafe { ptr_read_i64(list, times) }, end_us: unsafe { ptr_read_i64(list, times + 8L) }, title },
+    )
+  }
+  unsafe { pion_ffmpeg_free(list) }
+  Ok(out)
+}
+
+/// The cover picture (of several the first), a whole JPEG or PNG file as a rule; `None` when there is none.
+pub fn Reader::cover(self : Reader) -> Result[Option[Bytes], FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_reader_cover(self.handle, cell) }
+  let data = unsafe { ptr_read_ptr(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  if n <= 0L {
+    return if n == 0L { Ok(None) } else { Err(error_from_status(n.to_int())) }
+  }
+  let out = unsafe { bytes_from_ptr(data, n.to_int()) }
+  unsafe { pion_ffmpeg_free(data) }
+  Ok(Some(out))
+}
+
 fn Reader::tags(self : Reader, index : Int) -> Result[ImmArray[(String, String)], FfmpegError] {
   let cell = unsafe { ptr_alloc(8L) }
   let n = unsafe { pion_ffmpeg_reader_tags(self.handle, index, cell) }
@@ -551,6 +617,11 @@ pub fn Reader::info(self : Reader) -> Result[MediaInfo, FfmpegError] {
   let video = unsafe { ptr_read_i64(cell, 16L) }.to_int()
   let audio = unsafe { ptr_read_i64(cell, 24L) }.to_int()
   unsafe { ptr_free(cell) }
+  let tags : Array[(String, String)] = []
+  for pair in self.tags(-1)? {
+    tags.push(pair)
+  }
+  let chapters = self.chapters()?
   let streams : Array[StreamInfo] = []
   for i in 0..<n {
     streams.push(self.stream(i)?)
@@ -563,6 +634,8 @@ pub fn Reader::info(self : Reader) -> Result[MediaInfo, FfmpegError] {
       streams,
       video: if video < 0 { None } else { Some(video) },
       audio: if audio < 0 { None } else { Some(audio) },
+      tags,
+      chapters,
     },
   )
 }
@@ -617,6 +690,14 @@ pub fn Reader::seek(self : Reader, pos_us : Int64) -> Result[Unit, FfmpegError] 
 /// Closes the reader; later calls on any copy return `Err(BadHandle)`.
 pub fn Reader::close(self : Reader) -> Result[Unit, FfmpegError] {
   status_unit(unsafe { pion_ffmpeg_reader_close(self.handle) })
+}
+
+/// The cover picture of the file at `path`: see `Reader::cover`.
+pub fn cover(path : String) -> Result[Option[Bytes], FfmpegError] {
+  let r = Reader::open(path, ReadOptions::{ ..read_options(), video: false, audio: false })?
+  let out = r.cover()
+  let _ = r.close()
+  out
 }
 
 /// Describes the file at `path` without decoding it.
@@ -729,6 +810,66 @@ fn joined(names : Array[String]) -> Bytes {
   out
 }
 
+/// What a new file says of itself. Make one with `metadata`; `MediaInfo` has the tags and chapters of a file that is
+/// there, `cover` its picture. Containers drop the tags and chapters they have no place for.
+pub struct Metadata {
+  /// `[("title", "A walk"), ("artist", "Somebody"), ("date", "2026")]`. Those that tell what wrote a file
+  /// (`encoder`, `major_brand`) are left out.
+  pub tags : Array[(String, String)]
+  /// In the order they start, each later than the one before (else `BadArg`). One that ends behind the start of the
+  /// next is cut there.
+  pub chapters : Array[Chapter]
+  /// A JPEG or PNG file (else `BAD_COVER`) of at most 64 MiB, for MP4, M4A, MP3, FLAC and Matroska: `COPY_CONTAINER`
+  /// for others, MOV too.
+  pub cover : Option[Bytes]
+}
+
+/// Nothing: `Metadata::{ ..metadata(), tags: [("title", "A walk")] }`.
+pub fn metadata() -> Metadata {
+  Metadata::{ tags: [], chapters: [], cover: None }
+}
+
+// Metadata as the bridge takes it. Valid only inside `with_metadata`.
+struct About {
+  priv text : Ptr
+  priv text_len : Int64
+  priv cells : Ptr
+  priv cover : Ptr
+  priv cover_len : Int64
+}
+
+fn with_metadata[T](m : Metadata, call : (About) -> T) -> Result[T, FfmpegError] {
+  let names : Array[String] = []
+  if !push_tags(names, m.tags) {
+    return Err(FfmpegError::BadArg)
+  }
+  let values = [m.tags.length().to_int64(), m.chapters.length().to_int64()]
+  for c in m.chapters {
+    values.push(c.start_us)
+    values.push(c.end_us)
+    names.push(c.title)
+  }
+  let text = joined(names)
+  let picture = match m.cover {
+    Some(data) => data
+    None => Bytes::new(0)
+  }
+  let list = cells(values)
+  let out = call(
+    About::{
+      text: unsafe { bytes_data_ptr(text) },
+      text_len: text.length().to_int64(),
+      cells: list,
+      cover: if m.cover.is_none() { ptr_null() } else { unsafe { bytes_data_ptr(picture) } },
+      cover_len: picture.length().to_int64(),
+    },
+  )
+  let _ = text.length()
+  let _ = picture.length()
+  unsafe { ptr_free(list) }
+  Ok(out)
+}
+
 /// What goes into a file, and how. Make one with `writer_config`.
 pub struct WriterConfig {
   pub video : Option[VideoConfig]
@@ -745,11 +886,13 @@ pub struct WriterConfig {
   pub index_first : Bool
   /// Encoder threads. 0 is automatic.
   pub threads : Int
+  /// What the file says of itself.
+  pub metadata : Metadata
 }
 
 /// Nothing to write yet: `WriterConfig::{ ..writer_config(), video: Some(..), audio: [..] }`.
 pub fn writer_config() -> WriterConfig {
-  WriterConfig::{ video: None, audio: [], format: "", options: [], index_first: false, threads: 0 }
+  WriterConfig::{ video: None, audio: [], format: "", options: [], index_first: false, threads: 0, metadata: metadata() }
 }
 
 // Appends the names and values; false when one has no name.
@@ -827,16 +970,27 @@ pub fn Writer::open(path : String, config : WriterConfig) -> Result[Writer, Ffmp
   }
   let text = joined(names)
   let cfg = cells(values)
-  let h = unsafe { pion_ffmpeg_writer_open(
-    str_data_ptr(path),
-    path.length().to_int64(),
-    bytes_data_ptr(text),
-    text.length().to_int64(),
-    cfg,
-  ) }
+  let opened = with_metadata(
+    config.metadata,
+    fn(a : About) -> Int64 {
+      unsafe { pion_ffmpeg_writer_open(
+        str_data_ptr(path),
+        path.length().to_int64(),
+        bytes_data_ptr(text),
+        text.length().to_int64(),
+        cfg,
+        a.text,
+        a.text_len,
+        a.cells,
+        a.cover,
+        a.cover_len,
+      ) }
+    },
+  )
   let _ = path.length()
   let _ = text.length()
   unsafe { ptr_free(cfg) }
+  let h = opened?
   if h > 0L {
     Ok(Writer::{ handle: h })
   } else {
@@ -1111,6 +1265,14 @@ extern "C" fn pion_ffmpeg_remux_add(
   flags : Int,
   actual_us : Ptr,
 ) -> Int
+extern "C" fn pion_ffmpeg_remux_describe(
+  h : Int64,
+  text : Ptr,
+  text_len : Int64,
+  cells : Ptr,
+  cover : Ptr,
+  cover_len : Int64,
+) -> Int
 extern "C" fn pion_ffmpeg_remux_start(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_remux_step(h : Int64, budget_ms : Int, info : Ptr) -> Int
 extern "C" fn pion_ffmpeg_remux_stream(h : Int64, index : Int) -> Int
@@ -1131,8 +1293,11 @@ extern "C" fn pion_ffmpeg_keyframes(
 /// `search_paths` made the program link a different FFmpeg.
 pub let LIBRARY_VERSION : Int = -10010
 
+/// Code in `FfmpegError::Other` when `Metadata.cover` is no JPEG or PNG file.
+pub let BAD_COVER : Int = -10011
+
 /// Codes in `FfmpegError::Other` when streams cannot be copied; `message` describes each.
-/// The output container cannot hold a chosen stream.
+/// The output container cannot hold a chosen stream, or a cover.
 pub let COPY_CONTAINER : Int = -10041
 /// Nothing of the input lies in the clip's range.
 pub let COPY_EMPTY : Int = -10042
@@ -1248,6 +1413,10 @@ fn or_unknown(v : Option[Int64]) -> Int64 {
 /// `index_first` puts the index of an MP4 or MOV at its beginning, so that a web page can play it while
 /// it loads. The file is written a second time for that, in the last `step`.
 ///
+/// The new file takes over tags, chapters and covers from its clips, of the tags and covers those of the first. With
+/// `metadata` it has those given there and none of the clips' (`Some(metadata())`: nothing, so
+/// no `location` either). What a stream says of itself, such as its language, goes along either way.
+///
 /// The data goes to a temporary file beside `path`, which takes its place only once complete: until
 /// then, and after a failure or an early `close`, whatever was at `path` is untouched.
 pub fn Remuxer::create(
@@ -1256,6 +1425,7 @@ pub fn Remuxer::create(
   streams : Streams = Streams::All,
   format : String = "",
   index_first : Bool = false,
+  metadata : Option[Metadata] = None,
 ) -> Result[Remuxer, FfmpegError] {
   let (which, only) = match streams {
     All => (0, [])
@@ -1286,7 +1456,18 @@ pub fn Remuxer::create(
   }
   let starts : Array[Int64] = []
   let actual = unsafe { ptr_alloc(8L) }
-  let mut rc = 0
+  let mut rc = match metadata {
+    Some(m) => match with_metadata(
+      m,
+      fn(a : About) -> Int {
+        unsafe { pion_ffmpeg_remux_describe(h, a.text, a.text_len, a.cells, a.cover, a.cover_len) }
+      },
+    ) {
+      Ok(code) => code
+      Err(_) => E_BAD_ARG
+    }
+    None => 0
+  }
   for c in clips {
     if rc == 0 {
       let hide = if c.hide_before_start { 1 } else { 0 }
@@ -1368,8 +1549,9 @@ pub fn remux(
   streams : Streams = Streams::All,
   format : String = "",
   index_first : Bool = false,
+  metadata : Option[Metadata] = None,
 ) -> Result[Array[Int64], FfmpegError] {
-  let m = Remuxer::create(path, clips, streams=streams, format=format, index_first=index_first)?
+  let m = Remuxer::create(path, clips, streams=streams, format=format, index_first=index_first, metadata=metadata)?
   let mut out : Result[Array[Int64], FfmpegError] = Ok(m.starts)
   let mut open = true
   while open {

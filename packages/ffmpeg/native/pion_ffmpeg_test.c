@@ -83,7 +83,7 @@ static const char *quoted(const char *path) {
 }
 
 static int64_t writer(const char *path, const char *names, int64_t names_len, const int64_t *cfg) {
-    return pion_ffmpeg_writer_open(path, (int64_t)strlen(path), names, names_len, cfg);
+    return pion_ffmpeg_writer_open(path, (int64_t)strlen(path), names, names_len, cfg, NULL, 0, (int64_t[2]){0}, NULL, 0);
 }
 #define NAMES(s) s, (int64_t)sizeof(s) // the literal's own NUL is the last one
 
@@ -195,6 +195,13 @@ static void test_lossless(void) {
     EQ(pion_ffmpeg_reader_close(r), 0);
     EQ(pion_ffmpeg_reader_next(r, &out, info), PION_FFMPEG_E_BAD_HANDLE);
 }
+
+static const uint8_t RED[] = { // one red pixel
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+    0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+    0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+    0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+    0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
 
 static uint8_t *slurp(const char *path, int64_t *len) {
     FILE *f = fopen(path, "rb");
@@ -1604,14 +1611,8 @@ static void dress(const char *from, const char *to, const char *format, int how,
     CHECK(avformat_write_header(out, &opts) >= 0);
     av_dict_free(&opts);
     if ((how & COVER) != 0) {
-        static const uint8_t png[] = { // one red pixel
-            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
-            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
-            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
-            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
-            0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
-        CHECK(av_new_packet(pkt, sizeof(png)) >= 0);
-        memcpy(pkt->data, png, sizeof(png));
+        CHECK(av_new_packet(pkt, sizeof(RED)) >= 0);
+        memcpy(pkt->data, RED, sizeof(RED));
         pkt->stream_index = (int)out->nb_streams - 1;
         pkt->pts = pkt->dts = 0;
         pkt->flags = AV_PKT_FLAG_KEY;
@@ -2045,7 +2046,7 @@ static void test_carried(void) {
         for (unsigned i = 0; i < o->f->nb_streams; i++) {
             covers += (o->f->streams[i]->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0;
         }
-        EQ(covers, k == 0);
+        EQ(covers, 1);
         unload(o);
     }
     // One of two sounds; and a container that does not take what must be there.
@@ -3909,6 +3910,202 @@ static void test_tracks(void) {
     free(still);
 }
 
+// A small picture as a JPEG file, whose length goes to `*len`.
+static uint8_t *make_jpeg(int64_t *len) {
+    AVCodecContext *c = avcodec_alloc_context3(avcodec_find_encoder(AV_CODEC_ID_MJPEG));
+    AVFrame *f = av_frame_alloc();
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(c != NULL && f != NULL && pkt != NULL);
+    c->width = f->width = 48;
+    c->height = f->height = 32;
+    c->pix_fmt = AV_PIX_FMT_YUV420P;
+    f->format = AV_PIX_FMT_YUV420P;
+    c->color_range = f->color_range = AVCOL_RANGE_JPEG;
+    c->time_base = (AVRational){1, 25};
+    CHECK(avcodec_open2(c, NULL, NULL) >= 0 && av_frame_get_buffer(f, 0) >= 0);
+    for (int p = 0; p < 3; p++) {
+        memset(f->data[p], 90 + 40 * p, (size_t)f->linesize[p] * (p == 0 ? 32 : 16));
+    }
+    CHECK(avcodec_send_frame(c, f) >= 0 && avcodec_receive_packet(c, pkt) >= 0);
+    uint8_t *data = malloc((size_t)pkt->size);
+    CHECK(data != NULL);
+    memcpy(data, pkt->data, (size_t)pkt->size);
+    *len = pkt->size;
+    av_packet_free(&pkt);
+    av_frame_free(&f);
+    avcodec_free_context(&c);
+    return data;
+}
+
+#define ABOUT "title\0A st\xC3\xB8ry\0artist\0Somebody\0encoder\0Mine\0Intro\0\0L\xC3\xA9 fin"
+// The first one goes on behind the start of the second, and is cut there.
+static const int64_t ABOUT_CELLS[] = {3, 3, 0, 900000, 500000, 1000000, 1000000, 2000000};
+
+// Two seconds of pictures, unless `sound`, and of silence, described as above.
+static int64_t described(const char *path, const char *names, int64_t names_len, int sound, const uint8_t *cover, int64_t len) {
+    int64_t cfg[] = {!sound, W, H, FPS, 1, 0, 1, 0, 0, 1, 48000, 2, 0, 0};
+    int64_t w = pion_ffmpeg_writer_open(path, (int64_t)strlen(path), names, names_len, cfg, NAMES(ABOUT), ABOUT_CELLS, cover, len);
+    if (w <= 0) {
+        return w;
+    }
+    static uint8_t rgba[W * H * 4];
+    static int16_t pcm[PER * 2];
+    for (int i = 0; i < FRAMES; i++) {
+        paint(rgba, i);
+        CHECK(sound || pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1) == 1);
+        EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, sizeof(pcm)), 0);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    return pion_ffmpeg_writer_close(w);
+}
+
+// Checks what the file says of itself, and that its sound and its pictures are whole.
+static void check_described(const char *path, int sound, const uint8_t *cover, int64_t len) {
+    static const char *const titles[] = {"Intro", "", "L\xC3\xA9 fin"};
+    static const int64_t starts[] = {0, 500000, 1000000, 2000000};
+    int64_t r = reader(path, !sound, 1), got = 0, info[9], pictures = 0, heard = 0;
+    CHECK(r > 0);
+    CHECK(has_tag(r, -1, "title", "A st\xC3\xB8ry") || has_tag(r, -1, "TITLE", "A st\xC3\xB8ry"));
+    CHECK(!has_tag(r, -1, "encoder", "Mine") && !has_tag(r, -1, "ENCODER", "Mine"));
+    uint8_t *out = NULL;
+    int chapters = strstr(path, ".flac") == NULL ? 3 : 0; // FFmpeg writes none there
+    EQ(pion_ffmpeg_reader_chapters(r, &out), chapters);
+    const char *title = (const char *)out + chapters * 16;
+    for (int i = 0; i < chapters; i++, title += strlen(title) + 1) {
+        int64_t at[2];
+        memcpy(at, out + i * 16, sizeof(at));
+        CHECK(llabs(at[0] - starts[i]) <= 25000 && llabs(at[1] - starts[i + 1]) <= 25000);
+        CHECK(strcmp(title, titles[i]) == 0);
+    }
+    pion_ffmpeg_free(out);
+    EQ(pion_ffmpeg_reader_cover(r, &out), len);
+    CHECK(len == 0 ? out == NULL : memcmp(out, cover, (size_t)len) == 0);
+    pion_ffmpeg_free(out);
+    while ((got = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
+        pictures += info[0] == PION_FFMPEG_KIND_VIDEO;
+        heard += info[0] == PION_FFMPEG_KIND_AUDIO ? info[7] : 0;
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    EQ(pictures, sound ? 0 : FRAMES);
+    CHECK(near((int)heard, FRAMES * PER, 3000));
+    EQ(pion_ffmpeg_reader_close(r), 0);
+}
+
+static void test_described(void) {
+    static const struct {
+        const char *name, *names;
+        int64_t names_len;
+        int sound;
+    } KINDS[] = {{"about.mp4", NAMES("\0\0mpeg4\0\0\0aac\0"), 0},
+                 {"about.mkv", NAMES("\0\0mpeg4\0\0\0aac\0"), 0},
+                 {"about.mov", NAMES("\0\0mpeg4\0\0\0aac\0"), 0},
+                 {"about.m4a", NAMES("\0\0\0\0\0aac\0"), 1},
+                 {"about.flac", NAMES("\0\0\0\0\0flac\0"), 1}};
+    char path[512], out[512];
+    int64_t jpeg_len = 0, actual = 0, before = 0, after = 0;
+    uint8_t *jpeg = make_jpeg(&jpeg_len), *got = NULL;
+    for (size_t i = 0; i < sizeof(KINDS) / sizeof(KINDS[0]); i++) {
+        int sound = KINDS[i].sound;
+        EQ(described(at(path, KINDS[i].name), KINDS[i].names, KINDS[i].names_len, sound, NULL, 0), 0);
+        check_described(path, sound, NULL, 0);
+        if (strcmp(KINDS[i].name, "about.mov") == 0) {
+            EQ(described(path, KINDS[i].names, KINDS[i].names_len, sound, RED, sizeof(RED)), PION_FFMPEG_E_CONTAINER);
+            continue;
+        }
+        EQ(described(path, KINDS[i].names, KINDS[i].names_len, sound, RED, sizeof(RED)), 0);
+        check_described(path, sound, RED, sizeof(RED));
+        EQ(described(path, KINDS[i].names, KINDS[i].names_len, sound, jpeg, jpeg_len), 0);
+        check_described(path, sound, jpeg, jpeg_len);
+        // Copied, it all goes along; and none of it when the caller says something else.
+        for (int own = 0; own < 3; own++) {
+            int64_t h = remuxer(at(out, i == 3 ? "copied.m4a" : i == 4 ? "copied.flac" : "copied.mkv"), PION_FFMPEG_COPY_ALL);
+            static const int64_t nothing[2] = {0};
+            if (own != 0) {
+                EQ(own == 1 ? pion_ffmpeg_remux_describe(h, NULL, 0, nothing, NULL, 0)
+                            : pion_ffmpeg_remux_describe(h, NAMES(ABOUT), ABOUT_CELLS, RED, sizeof(RED)), 0);
+                EQ(pion_ffmpeg_remux_describe(h, NULL, 0, nothing, NULL, 0), PION_FFMPEG_E_STATE);
+            }
+            EQ(add(h, path, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+            EQ(pion_ffmpeg_remux_describe(h, NULL, 0, nothing, NULL, 0), PION_FFMPEG_E_STATE);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            if (own != 1) {
+                check_described(out, sound, own == 0 ? jpeg : RED, own == 0 ? jpeg_len : (int64_t)sizeof(RED));
+                continue;
+            }
+            int64_t r = reader(out, 0, 0);
+            CHECK(!has_tag(r, -1, "title", "A st\xC3\xB8ry") && !has_tag(r, -1, "TITLE", "A st\xC3\xB8ry"));
+            EQ(pion_ffmpeg_reader_chapters(r, &got), 0);
+            pion_ffmpeg_free(got);
+            EQ(pion_ffmpeg_reader_cover(r, &got), 0);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+    }
+    // From Matroska into MP4; and a cover that is asked for by its number.
+    EQ(copy(at(path, "about.mkv"), at(out, "copied.mp4"), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    check_described(out, 0, jpeg, jpeg_len);
+    static const int64_t only[] = {0, 1, 2};
+    int64_t h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "", 0, PION_FFMPEG_COPY_ONLY, only, 3, 0);
+    EQ(pion_ffmpeg_remux_describe(h, NAMES(ABOUT), ABOUT_CELLS, NULL, 0), 0);
+    EQ(add(h, path, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    check_described(out, 0, jpeg, jpeg_len);
+
+    // What is refused leaves the file that is there alone.
+    uint8_t *old = slurp(at(path, "about.mp4"), &before);
+#define NAMED(names, cover, len) described(path, NAMES(names "\0mpeg4\0\0\0aac\0"), 0, cover, len)
+    EQ(NAMED("webm\0", RED, sizeof(RED)) < 0, 1);
+    EQ(NAMED("mpegts\0", RED, sizeof(RED)), PION_FFMPEG_E_CONTAINER);
+    EQ(NAMED("mp4\0", RED, 0), PION_FFMPEG_E_BAD_COVER);
+    EQ(NAMED("mp4\0", RED, 32), PION_FFMPEG_E_BAD_COVER);
+    EQ(NAMED("mp4\0", RED + 1, sizeof(RED) - 1), PION_FFMPEG_E_BAD_COVER);
+    EQ(NAMED("mp4\0", NULL, 5), PION_FFMPEG_E_BAD_ARG);
+    EQ(NAMED("mp4\0", RED, PION_FFMPEG_MAX_COVER + 1), PION_FFMPEG_E_LIMIT);
+    for (int64_t n = 1; n < jpeg_len; n++) { // cut anywhere: refused, or its size was there
+        uint8_t *part = malloc((size_t)n);
+        CHECK(part != NULL);
+        memcpy(part, jpeg, (size_t)n);
+        h = remuxer(at(out, "never.mp4"), PION_FFMPEG_COPY_ALL);
+        int32_t rc = pion_ffmpeg_remux_describe(h, NULL, 0, (int64_t[2]){0}, part, n);
+        CHECK(rc == (n < offset_of(jpeg, jpeg_len, "\xFF\xC0\x00\x11") + 9 ? PION_FFMPEG_E_BAD_COVER : 0));
+        EQ(add(h, path, 0, PION_FFMPEG_UNKNOWN, &actual), rc == 0 ? 0 : PION_FFMPEG_E_STATE);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        free(part);
+    }
+    no_trace("never.mp4");
+    static const struct {
+        const char *text;
+        int64_t len, cells[6];
+    } BAD[] = {{"a", 2, {-1, 0}},                    // fewer than none
+               {"a", 2, {0, -1}},
+               {"a", 2, {1, 0}},                     // a tag with no value
+               {"\0b", 3, {1, 0}},                   // or no name
+               {"a\0b", 3, {1, 0}},                  // text without its last NUL
+               {"a", 2, {0, 1, 0, 0}},               // chapters that last no time, begin too early, late or together
+               {"a", 2, {0, 1, -1, 5}},
+               {"a", 2, {0, 1, 1, INT64_MAX}},
+               {"a\0b", 4, {0, 2, 5, 9, 5, 9}},
+               {"a\0b", 4, {0, 2, 5, 9, 4, 9}}};
+    for (size_t i = 0; i < sizeof(BAD) / sizeof(BAD[0]); i++) {
+        h = remuxer(at(out, "never.mp4"), PION_FFMPEG_COPY_ALL);
+        EQ(pion_ffmpeg_remux_describe(h, BAD[i].text, BAD[i].len, BAD[i].cells, NULL, 0), PION_FFMPEG_E_BAD_ARG);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+    }
+    uint8_t *still = slurp(path, &after);
+    CHECK(after == before && memcmp(old, still, (size_t)before) == 0);
+    free(old);
+    free(still);
+    free(jpeg);
+    int64_t r = reader(path, 0, 0);
+    EQ(pion_ffmpeg_reader_chapters(r, NULL), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_cover(r, NULL), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    EQ(pion_ffmpeg_reader_chapters(r, &got), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_reader_cover(r, &got), PION_FFMPEG_E_BAD_HANDLE);
+}
+
 int main(void) {
 #if defined(_WIN32)
     snprintf(g_dir, sizeof(g_dir), "%s/pion-ffmpeg.%d", getenv("TEMP"), (int)getpid());
@@ -3955,6 +4152,7 @@ int main(void) {
     test_subtitles();
     test_long_subtitles();
     test_tracks();
+    test_described();
     test_gaps();
     test_sound_gaps();
     test_no_picture();
@@ -3973,7 +4171,10 @@ int main(void) {
                                        "m.ts", "m.mkv", "m.mp4", "n.mp4", "n.mkv", "n.ts", "wrap.ts", "wrap.mp4",
                                        "j.mp4", "j.mkv", "j.ts", "full.mp4", "carried.mp4", "carried.mkv", "kept.mp4",
                                        "p.wav", "p.mka", "q.wav", "q.mka", "q.flac", "pcm.mp4",
-                                       "hidden.mp4", "hidden.m4a", "adts.ts", "adts.mp4", "far.bin", "tracks.mkv", "tracks.mp4"};
+                                       "hidden.mp4", "hidden.m4a", "adts.ts", "adts.mp4", "far.bin", "tracks.mkv", "tracks.mp4",
+                                       "about.mp4", "about.mkv",
+                                       "about.mov", "about.m4a", "about.flac", "copied.mkv", "copied.mp4", "copied.m4a",
+                                       "copied.flac"};
     char path[512];
     for (size_t i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
         unlink(at(path, made[i]));

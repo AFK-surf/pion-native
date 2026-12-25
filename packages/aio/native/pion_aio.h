@@ -130,6 +130,7 @@ void pion_aio_test_post_gap(int32_t us); /* so long after a wake of `Fibers` is 
 void pion_aio_test_full(int32_t full);
 void pion_aio_test_skip_slots(int32_t to); /* no new handle gets a slot below `to` */
 int32_t pion_aio_test_parked(int64_t io);
+const char *pion_aio_test_why(void);
 int64_t pion_aio_test_copied(void); /* how many direct calls went through a buffer of the library's */
 int64_t pion_aio_test_pool_ops(void); /* how many operations batches gave to threads */
 #endif

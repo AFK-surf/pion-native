@@ -44,7 +44,7 @@ static int32_t g_cores = 1; /* of `PION_AIO_FIBERS` */
 #define IS(got, want) \
   do { \
     long long g_ = (long long)(got), w_ = (long long)(want); \
-    if (g_ != w_) { fprintf(stderr, "%s:%d [%s]: %s is %lld, not %lld\n", __FILE__, __LINE__, g_name, #got, g_, w_); abort(); } \
+    if (g_ != w_) { fprintf(stderr, "%s:%d [%s]: %s is %lld, not %lld (last refused: %s)\n", __FILE__, __LINE__, g_name, #got, g_, w_, pion_aio_test_why()); abort(); } \
   } while (0)
 
 #ifdef _WIN32
@@ -206,11 +206,14 @@ typedef struct { int64_t io; int file; _Atomic int on; } opener;
 static char g_path[300];
 static void *open_things(void *p) {
   opener *o = p;
-  int64_t h = 0;
+  /* On a busy machine they would else take every place of the table. The last ones stay open: `shutdown` has to find them. */
+  int64_t kept[100] = {0}, h = 0;
   o->on++;
-  while (h != PION_AIO_E_CLOSED) {
+  for (int at = 0; h != PION_AIO_E_CLOSED; at = (at + 1) % 100) {
+    if (kept[at] > 0) pion_aio_close(o->io, kept[at]);
     h = o->file ? pion_aio_open_file(o->io, g_path, (int32_t)strlen(g_path), 0, 0) : pion_aio_fake_conn(o->io, -1);
     CHECK(h > 0 || h == PION_AIO_E_CLOSED || h == -ENFILE || h == -EMFILE);
+    kept[at] = h;
   }
   return NULL;
 }

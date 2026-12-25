@@ -1,6 +1,8 @@
 // Exports that do not encode the pictures anew: whether an edit allows it, and how its parts go into the file.
+// Supports both a single file and joined files sharing the same `files` + `parts[{ file, startUs, endUs, ... }]` model.
 
-import { AUDIO_BIT_RATE, editedSize, isRaised, lengthUs, picturesStay } from './edit.js';
+import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, h264SpsInfo, h264SpsInterlaced } from './codecs.js';
+import { AUDIO_BIT_RATE, editedSize, isRaised, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
 import { CUT, FfmpegError, NO_MEMORY } from './ffmpeg.js';
 import { breathe } from './transcode.js';
 
@@ -11,13 +13,38 @@ const SOUNDS = ['aac', 'mp3', 'opus'];
 const WHY = { [CUT.HIDDEN]: 'hidden', [CUT.LATE]: 'late-picture', [CUT.TIMES]: 'times' };
 const no = (because, more) => ({ possible: false, because, ...more });
 
-/** The pieces of the file that `parts` show, where parts that follow each other in it are one; `first` and `last` number those. */
+/** Normalizes single-file `{ blob, info, config }` or joined `{ files }` into an array of source entries. */
+function sourcesOf(given) {
+  if (Array.isArray(given?.files)) return given.files;
+  return [{ number: undefined, blob: given.blob, info: given.info, config: given.config }];
+}
+
+/** The distinct sources referenced by `edit.parts`, in order of first appearance, plus `byFile` and `inputOf` maps. */
+function usedSources(given, edit) {
+  const sources = sourcesOf(given);
+  const joined = Array.isArray(given?.files);
+  const byFile = new Map(sources.map((s) => [joined ? s.number : undefined, s]));
+  const used = [];
+  const inputOf = new Map();
+  for (const part of edit.parts) {
+    const key = joined ? part.file : undefined;
+    if (!inputOf.has(key)) {
+      const src = byFile.get(key);
+      if (!src) return null;
+      inputOf.set(key, used.length);
+      used.push(src);
+    }
+  }
+  return { joined, used, byFile, inputOf };
+}
+
+/** The pieces of the file(s) that `parts` show, where adjacent parts from the same file merge into one; `first` and `last` number those. */
 export function piecesOf(parts) {
   const out = [];
-  for (const [i, { startUs, endUs }] of parts.entries()) {
+  for (const [i, { file, startUs, endUs }] of parts.entries()) {
     const before = out.at(-1);
-    if (before?.endUs === startUs) Object.assign(before, { endUs, last: i });
-    else out.push({ startUs, endUs, first: i, last: i });
+    if (before && before.file === file && before.endUs === startUs) Object.assign(before, { endUs, last: i });
+    else out.push({ ...(file !== undefined ? { file } : {}), startUs, endUs, first: i, last: i });
   }
   return out;
 }
@@ -34,46 +61,246 @@ export function whyNot(info, edit, size, fileBytes) {
   return stream.hdr ? no('hdr') : null;
 }
 
-/** Whether the sound can go into the file as it is too: unchanged volume, speed 1, no fades, MP4-compatible codec. */
-export function soundStays(info, edit) {
-  if (info.audio === null || !SOUNDS.includes(info.streams[info.audio].codec)) return false;
-  if (edit.volume !== 1 || edit.fadeInUs > 0 || edit.fadeOutUs > 0) return false;
-  return edit.parts.every((part) => part.volume === 1 && part.speed === 1 && part.fadeInUs === 0 && part.fadeOutUs === 0);
-}
-
-/** Whether `edit` keeps the entire file in one unbroken piece. */
-export function isWholeFile(info, edit) {
-  const pieces = piecesOf(edit.parts);
-  return pieces.length === 1 && pieces[0].startUs === 0 && pieces[0].endUs >= info.durationUs;
+/** Whether `config.description` holds 4-byte AVCC (`'avcc'`) or Annex B (`'annexb'`) H.264 parameter sets, or null. */
+function h264Framing(description) {
+  if (!description || description.length < 7) return null;
+  if (description[0] === 1) return (description[4] & 3) === 3 ? 'avcc' : null;
+  for (let i = 0; i + 4 < description.length; i++) {
+    if (description[i] === 0 && description[i + 1] === 0 &&
+        (description[i + 2] === 1 || (description[i + 2] === 0 && description[i + 3] === 1))) return 'annexb';
+  }
+  return null;
 }
 
 /**
- * `{ possible: true, bytes? }`, or the first reason why the pictures of this edit have to be encoded anew. For `cut`
- * it says `at` which end of which part, and the nearest places before and after where a cut would do, null where none is near.
+ * Runs a tiny 128×128 I420 round-trip (`VideoEncoder -> VideoDecoder -> VideoEncoder`) and checks whether the
+ * browser preserves the source stream's `video_full_range_flag` in SPS VUI. Catches both encoder-side range
+ * shifts and decoder-side range shifts (e.g. Safari's `VideoDecoder` turning limited-range H.264 into full-range
+ * NV12 so the re-encoded bridge shifts colours against copied limited-range GOPs). Cached per engine and config.
  */
-export async function planCopy(ff, { blob, info, edit, size, sounds = [], overlays = [], signal }) {
-  if (sounds.length > 0) return no('sounds'); // they are mixed with the video's own, which copying does not do
-  if (overlays.length > 0) return no('overlays'); // nor can it lay an image on pictures
-  if (edit.canvas !== null) return no('changed'); // so it is for joined files, which have no `blob` here
-  if (info.audio !== null && isRaised(edit)) return no('volume'); // nor does it keep a louder one from clipping
-  const against = whyNot(info, edit, size, blob.size);
-  if (against !== null) return against;
-  const reader = ff.openReader(blob, { video: false, audio: false });
+async function probeBridgeFullRange(ff, encoderCfg, sourceFullRange, signal) {
+  if (
+    typeof VideoEncoder === 'undefined' ||
+    typeof VideoDecoder === 'undefined' ||
+    typeof VideoFrame === 'undefined' ||
+    typeof EncodedVideoChunk === 'undefined'
+  ) return false;
+  const cache = (ff._bridgeRangeCache ??= new Map());
+  const key = `${encoderCfg.codec}|${encoderCfg.hardwareAcceleration ?? ''}|${encoderCfg.latencyMode ?? ''}|${sourceFullRange ? 1 : 0}`;
+  if (cache.has(key)) return cache.get(key);
+  const w = 128;
+  const h = 128;
+  const yuv = new Uint8Array((w * h * 3) >> 1).fill(128);
+  const cfg = {
+    ...encoderCfg,
+    width: w,
+    height: h,
+    bitrate: Math.min(encoderCfg.bitrate ?? 500_000, 500_000),
+    framerate: 30,
+    avc: { format: 'annexb' },
+  };
+  const encodeOne = async (vf) => {
+    let keyBytes = null;
+    let failed = false;
+    const enc = new VideoEncoder({
+      output: (chunk) => {
+        if (keyBytes === null && chunk.type === 'key') {
+          keyBytes = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(keyBytes);
+        }
+      },
+      error: () => { failed = true; },
+    });
+    try {
+      enc.configure(cfg);
+      enc.encode(vf, { keyFrame: true });
+      await enc.flush();
+      return !failed ? keyBytes : null;
+    } finally {
+      if (enc.state !== 'closed') enc.close();
+    }
+  };
+  let frame = null;
+  let dec = null;
+  let decoded = null;
+  let decFailed = false;
   try {
+    frame = new VideoFrame(yuv, {
+      format: 'I420',
+      codedWidth: w,
+      codedHeight: h,
+      timestamp: 0,
+      duration: 33_333,
+      colorSpace: { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: Boolean(sourceFullRange) },
+    });
+    const seedBytes = await encodeOne(frame);
+    frame.close();
+    frame = null;
+    signal?.throwIfAborted();
+    if (seedBytes === null || !bridgeRangeMatches(h264SpsInfo(seedBytes), sourceFullRange)) {
+      cache.set(key, false);
+      return false;
+    }
+    dec = new VideoDecoder({
+      output: (vf) => {
+        if (decoded === null) decoded = vf;
+        else vf.close();
+      },
+      error: () => { decFailed = true; },
+    });
+    dec.configure({
+      codec: encoderCfg.codec,
+      codedWidth: w,
+      codedHeight: h,
+      hardwareAcceleration: 'no-preference',
+      colorSpace: { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: Boolean(sourceFullRange) },
+    });
+    dec.decode(new EncodedVideoChunk({ type: 'key', timestamp: 0, duration: 33_333, data: seedBytes }));
+    await dec.flush();
+    signal?.throwIfAborted();
+    if (decFailed || decoded === null) {
+      cache.set(key, false);
+      return false;
+    }
+    const roundTripBytes = await encodeOne(decoded);
+    signal?.throwIfAborted();
+    const ok = roundTripBytes !== null && bridgeRangeMatches(h264SpsInfo(roundTripBytes), sourceFullRange);
+    cache.set(key, ok);
+    return ok;
+  } catch {
+    if (signal?.aborted) throw signal.reason;
+    cache.set(key, false);
+    return false;
+  } finally {
+    frame?.close();
+    decoded?.close();
+    if (dec !== null && dec.state !== 'closed') dec.close();
+  }
+}
+
+const sameSar = (a, b) => (a.sarNum || 1) * (b.sarDen || 1) === (b.sarNum || 1) * (a.sarDen || 1);
+
+/** Whether the sound can go into the file as it is too: unchanged volume, speed 1, no fades, compatible codec. */
+export function soundStays(infoOrFile, edit) {
+  if (edit.volume !== 1 || edit.fadeInUs > 0 || edit.fadeOutUs > 0) return false;
+  if (!edit.parts.every((part) => part.volume === 1 && part.speed === 1 && part.fadeInUs === 0 && part.fadeOutUs === 0)) return false;
+  if (!Array.isArray(infoOrFile?.files)) {
+    const info = infoOrFile?.info ?? infoOrFile;
+    return info.audio !== null && SOUNDS.includes(info.streams[info.audio].codec);
+  }
+  const ref = usedSources(infoOrFile, edit);
+  if (!ref || ref.used.length === 0) return false;
+  const first = ref.used[0].info;
+  if (first.audio === null) return false;
+  const a0 = first.streams[first.audio];
+  if (ref.used.length === 1) return SOUNDS.includes(a0.codec);
+  // Joining multiple files losslessly uses AAC-LC smart-cut and requires matching sample rate & channels.
+  if (a0.codec !== 'aac') return false;
+  return ref.used.every(({ info }) => {
+    if (info.audio === null) return false;
+    const a = info.streams[info.audio];
+    return a.codec === 'aac' && a.sampleRate === a0.sampleRate && a.channels === a0.channels;
+  });
+}
+
+/** Whether `edit` keeps a single entire file in one unbroken piece. */
+export function isWholeFile(infoOrFile, edit) {
+  if (edit.canvas !== null) return false;
+  const pieces = piecesOf(edit.parts);
+  if (pieces.length !== 1) return false;
+  if (Array.isArray(infoOrFile?.files)) {
+    const src = infoOrFile.files.find((f) => f.number === pieces[0].file);
+    return src !== undefined && pieces[0].startUs === 0 && pieces[0].endUs >= src.info.durationUs;
+  }
+  const info = infoOrFile?.info ?? infoOrFile;
+  return pieces[0].startUs === 0 && pieces[0].endUs >= info.durationUs;
+}
+
+/**
+ * `{ possible: true, bytes?, smart?, runs?, inputs?, smartDecoders?, smartEncoder? }`, or the first reason why the
+ * pictures of this edit have to be encoded anew. Accepts either a single file `{ blob, info, config }` or joined
+ * `{ files: [{ number, blob, info, config }] }` sharing the same `edit.parts` list.
+ */
+export async function planCopy(ff, given) {
+  const { prefer = {}, edit, size, sound = true, sounds = [], overlays = [], signal } = given;
+  if (sounds.length > 0) return no('sounds'); // added sound tracks are mixed with the video's own
+  if (overlays.length > 0) return no('overlays'); // overlaid images require re-encoding the pictures
+  const ref = usedSources(given, edit);
+  if (!ref || ref.used.length === 0) return no('changed');
+  const { joined, used, byFile, inputOf } = ref;
+  const multi = used.length > 1;
+  if (sound && used.some((src) => src.info.audio !== null) && isRaised(edit)) {
+    return no('volume'); // raised volume needs limiting, which copying does not do
+  }
+
+  // Validate every referenced source individually (and canvas rate when specified).
+  const streamOf = (part) => {
+    const info = byFile.get(joined ? part.file : undefined)?.info;
+    return info && info.video !== null ? info.streams[info.video] : null;
+  };
+  if (!picturesStay(streamOf, edit)) return no('changed');
+  for (const src of used) {
+    const stream = src.info.video === null ? null : src.info.streams[src.info.video];
+    if (stream === null) return no('codec');
+    const own = editedSize(stream, edit);
+    const bitRate = stream.bitRate > 0 ? stream.bitRate : (src.blob.size * 8e6) / src.info.durationUs;
+    if (size.width < own.width || size.height < own.height || size.bitRate < bitRate) return no('changed');
+    if (!PICTURES[stream.codec]?.test(stream.pixelFormat)) return no('codec');
+    if (stream.hdr) return no('hdr');
+    if ((joined || edit.canvas !== null) && (OTHER_PRIMARIES.includes(stream.primaries) || stream.fullRange || (stream.matrix !== 1 && stream.matrix !== 2))) {
+      return no('changed');
+    }
+  }
+  const s0 = used[0].info.streams[used[0].info.video];
+  const rate0 = outputRate(s0);
+  if (edit.canvas !== null && Math.abs(edit.canvas.fps - rate0.fpsNum / rate0.fpsDen) > 0.01) return no('changed');
+
+  // Multi-file copy requires compatible H.264 streams (same stored dimensions, rotation, SAR, color, and framing)
+  // so every copied keyframe can carry its own file's inline SPS/PPS inside one MP4 video track.
+  if (multi) {
+    const f0 = h264Framing(used[0].config?.description);
+    if (s0.codec !== 'h264' || s0.fullRange || f0 === null) return no('changed');
+    const t0 = used[0].config?.transfer ?? 2;
+    const anyAudio = used.some((s) => s.info.audio !== null);
+    const allAudio = used.every((s) => s.info.audio !== null);
+    if (sound && anyAudio && !allAudio) return no('changed');
+    for (let i = 1; i < used.length; i++) {
+      const s = used[i].info.streams[used[i].info.video];
+      const f = h264Framing(used[i].config?.description);
+      const t = used[i].config?.transfer ?? 2;
+      if (s.codec !== 'h264' || s.fullRange || f !== f0) return no('changed');
+      if (s.width !== s0.width || s.height !== s0.height || s.rotation !== s0.rotation || !sameSar(s, s0)) return no('changed');
+      if (s.matrix !== s0.matrix || s.primaries !== s0.primaries || t !== t0) return no('changed');
+    }
+  }
+
+  const readers = new Map();
+  try {
+    for (const src of used) {
+      readers.set(joined ? src.number : undefined, ff.openReader(src.blob, { video: false, audio: false }));
+    }
     let told = performance.now();
     const pieces = piecesOf(edit.parts);
+    let firstCutNo = null;
+    const cuts = [];
     for (const [i, piece] of pieces.entries()) {
+      const key = joined ? piece.file : undefined;
+      const src = byFile.get(key);
+      const reader = readers.get(key);
+      const pair = {};
       for (const edge of ['start', 'end']) {
         const us = piece[`${edge}Us`];
-        const cut = reader.cut(info.video, us, edge === 'end' ? 0 : i === 0 ? 1 : 2);
+        const edgeCode = edge === 'end' ? 0 : i === 0 && !multi ? 1 : 2;
+        const cut = reader.cut(src.info.video, us, edgeCode);
         if (WHY[cut.answer]) return no(WHY[cut.answer]);
-        if (cut.answer === CUT.NO) {
+        pair[edge] = cut;
+        if (cut.answer === CUT.NO && firstCutNo === null) {
           const [before, after] = cut.nearest;
           const nearest = [
             before !== null && (edge === 'start' ? before >= 0 : before > piece.startUs) ? before : null,
-            edge === 'start' ? (after !== null && after < piece.endUs ? after : null) : after !== null ? Math.min(after, info.durationUs) : null,
+            edge === 'start' ? (after !== null && after < piece.endUs ? after : null) : after !== null ? Math.min(after, src.info.durationUs) : null,
           ];
-          return no('cut', { at: { part: edge === 'start' ? piece.first : piece.last, edge, us, nearest } });
+          firstCutNo = { part: edge === 'start' ? piece.first : piece.last, edge, us, nearest };
         }
         if (performance.now() - told > 100) {
           await breathe();
@@ -81,39 +308,153 @@ export async function planCopy(ff, { blob, info, edit, size, sounds = [], overla
           told = performance.now();
         }
       }
+      cuts.push(pair);
     }
+
+    let smartRuns = null;
+    let smartDecoders = null;
+    let smartEncoder = null;
+    let encodedUs = 0;
+    if (firstCutNo !== null || multi) {
+      // Non-keyframe cuts or multi-file H.264 joins: copy interior GOPs verbatim with per-file inline SPS/PPS,
+      // and bridge only non-keyframe cut boundaries via WebCodecs.
+      // Interlaced H.264 (frame_mbs_only_flag == 0) cannot safely mix with progressive WebCodecs bridges (AVFoundation -11821).
+      const framing0 = h264Framing(used[0].config?.description);
+      if (s0.codec !== 'h264' || s0.hdr || s0.fullRange || framing0 === null ||
+          used.some((src) => h264SpsInterlaced(src.config?.description))) {
+        return firstCutNo !== null ? no('cut', { at: firstCutNo }) : no('codec');
+      }
+      const runs = [];
+      let copiedUs = 0;
+      let outOffsetUs = 0;
+      let hasBridges = false;
+      const bridgedKeys = new Set();
+      for (let i = 0; i < pieces.length; i++) {
+        const piece = pieces[i];
+        const key = joined ? piece.file : undefined;
+        const input = inputOf.get(key);
+        const { start, end } = cuts[i];
+        const copyStartUs = start.answer === CUT.OK
+          ? piece.startUs
+          : (start.nearest[1] !== null && start.nearest[1] > piece.startUs && start.nearest[1] < piece.endUs ? start.nearest[1] : null);
+        const copyEndUs = copyStartUs === null
+          ? null
+          : end.answer === CUT.OK
+            ? piece.endUs
+            : (end.nearest[0] !== null && end.nearest[0] > copyStartUs && end.nearest[0] < piece.endUs ? end.nearest[0] : null);
+        if (copyStartUs !== null && copyEndUs !== null && copyEndUs > copyStartUs) {
+          copiedUs += copyEndUs - copyStartUs;
+          const headBridge = copyStartUs > piece.startUs ? { startUs: piece.startUs, endUs: copyStartUs, outStartUs: outOffsetUs } : null;
+          const tailBridge = copyEndUs < piece.endUs ? { startUs: copyEndUs, endUs: piece.endUs, outStartUs: outOffsetUs + (copyEndUs - piece.startUs) } : null;
+          if (headBridge) encodedUs += headBridge.endUs - headBridge.startUs;
+          if (tailBridge) encodedUs += tailBridge.endUs - tailBridge.startUs;
+          if (headBridge || tailBridge) {
+            hasBridges = true;
+            bridgedKeys.add(key);
+          }
+          runs.push({
+            ...(joined ? { file: piece.file } : {}),
+            input,
+            first: piece.first,
+            last: piece.last,
+            startUs: piece.startUs,
+            endUs: piece.endUs,
+            outStartUs: outOffsetUs,
+            copyStartUs,
+            copyEndUs,
+            headBridge,
+            tailBridge,
+          });
+        } else {
+          hasBridges = true;
+          bridgedKeys.add(key);
+          encodedUs += piece.endUs - piece.startUs;
+          runs.push({
+            ...(joined ? { file: piece.file } : {}),
+            input,
+            first: piece.first,
+            last: piece.last,
+            startUs: piece.startUs,
+            endUs: piece.endUs,
+            outStartUs: outOffsetUs,
+            copyStartUs: piece.endUs,
+            copyEndUs: piece.endUs,
+            headBridge: { startUs: piece.startUs, endUs: piece.endUs, outStartUs: outOffsetUs },
+            tailBridge: null,
+          });
+        }
+        outOffsetUs += piece.endUs - piece.startUs;
+      }
+      if (copiedUs <= 0) return no('cut', { at: firstCutNo });
+
+      if (hasBridges) {
+        if (prefer.decode === 'ffmpeg' || prefer.encode === 'ffmpeg') return no('cut', { at: firstCutNo });
+        const keys = [...bridgedKeys];
+        const maxBitRate = Math.max(...used.map((src) => {
+          const st = src.info.streams[src.info.video];
+          return st.bitRate > 0 ? st.bitRate : (src.blob.size * 8e6) / src.info.durationUs;
+        }));
+        const [decList, enc] = await Promise.all([
+          Promise.all(keys.map((key) => {
+            const src = byFile.get(key);
+            return decoderFor(src.info.streams[src.info.video], src.config);
+          })),
+          bridgeEncoderFor(s0, used[0].config, {
+            fps: rate0.fpsNum / rate0.fpsDen,
+            bitRate: maxBitRate,
+            configs: used.map((src) => src.config),
+          }),
+        ]);
+        if (decList.some((d) => !d) || !enc) return no('cut', { at: firstCutNo });
+        if (!(await probeBridgeFullRange(ff, enc, Boolean(s0.fullRange), signal))) {
+          return no('cut', firstCutNo !== null ? { at: firstCutNo } : undefined);
+        }
+        smartDecoders = new Map(keys.map((k, idx) => [k, decList[idx]]));
+        smartEncoder = enc;
+      }
+      smartRuns = runs;
+    }
+
     // Exact byte estimate from the container index (MP4/MOV) when available.
     let bytes = null;
-    if (isWholeFile(info, edit) && (info.audio === null || soundStays(info, edit))) {
-      bytes = blob.size;
+    const keepSound = soundStays(given, edit);
+    if (smartRuns === null && !multi && isWholeFile(given, edit) && (used[0].info.audio === null || keepSound)) {
+      bytes = used[0].blob.size;
     } else {
       let videoBytes = 0;
       let audioBytes = 0;
-      const keepSound = soundStays(info, edit);
       let indexed = true;
       for (const piece of pieces) {
-        const vb = reader.bytes(info.video, piece.startUs, piece.endUs);
+        const key = joined ? piece.file : undefined;
+        const src = byFile.get(key);
+        const reader = readers.get(key);
+        const vb = reader.bytes(src.info.video, piece.startUs, piece.endUs);
         if (vb === null) { indexed = false; break; }
         videoBytes += vb;
-        if (info.audio !== null && keepSound) {
-          const ab = reader.bytes(info.audio, piece.startUs, piece.endUs);
+        if (src.info.audio !== null && keepSound) {
+          const ab = reader.bytes(src.info.audio, piece.startUs, piece.endUs);
           if (ab === null) { indexed = false; break; }
           audioBytes += ab;
         }
       }
       if (indexed) {
-        if (info.audio !== null && !keepSound) {
+        const hasAudio = used.some((src) => src.info.audio !== null);
+        if (hasAudio && !keepSound) {
           audioBytes = Math.round((AUDIO_BIT_RATE * lengthUs(edit)) / 8e6);
         }
         bytes = videoBytes + audioBytes + 1536;
       }
     }
-    return bytes === null ? { possible: true } : { possible: true, bytes };
+    const out = bytes === null ? { possible: true, encodedUs, inputs: used } : { possible: true, bytes, encodedUs, inputs: used };
+    if (smartRuns !== null) {
+      Object.assign(out, { smart: true, runs: smartRuns, smartDecoders, smartEncoder });
+    }
+    return out;
   } catch (error) {
     // Damage in the file, which an export may still get past.
     if (error instanceof FfmpegError && !error.cause && error.code !== NO_MEMORY) return no('times');
     throw error;
   } finally {
-    reader.close();
+    for (const reader of readers.values()) reader.close();
   }
 }

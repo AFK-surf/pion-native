@@ -8,8 +8,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { decoderFor } from '../src/codecs.js';
-import { canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, fadedTo, isSeen, jobParts, LOOKS, overlayBox, placeOf, shapeFilters, soundFilters, uprightSize, videoFilters } from '../src/edit.js';
+import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, h264SpsInfo, nextEncoder } from '../src/codecs.js';
+import { canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, fadedTo, isSeen, jobParts, LOOKS, overlayBox, picturesStay, placeOf, shapeFilters, soundFilters, uprightSize, videoFilters } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { heard, Mix, mixFor } from '../src/mix.js';
 import { Pace } from '../src/pace.js';
@@ -785,4 +785,174 @@ test('a file that names a length says whether its end is there', async () => {
     assert.equal(await lacks(isOpen, box('ftyp', 16), box('moov', 200), box('mdat', 300, 200)), false); // all of it, and not all of the rest
   }
   assert.equal(await is('mpegts', box('moof', 16), box('mdat', 300, 200)), false);
+});
+
+test('bridgeEncoderFor stays within source H.264 profile, raw dimensions, quality Annex B', async () => {
+  const seen = [];
+  globalThis.VideoEncoder = {
+    isConfigSupported: async (cfg) => {
+      seen.push(cfg.codec);
+      return { supported: cfg.codec.startsWith('avc1.4d00') || cfg.codec.startsWith('avc1.42e0') };
+    },
+  };
+  try {
+    const highAvcc = new Uint8Array([1, 0x64, 0x00, 0x28, 0xff, 0xe1, 0, 1, 0x67, 1, 0, 1, 0x68]);
+    const mainAvcc = new Uint8Array([1, 0x4d, 0x00, 0x1f, 0xff, 0xe1, 0, 1, 0x67, 1, 0, 1, 0x68]);
+    const baseAvcc = new Uint8Array([1, 0x42, 0xe0, 0x1e, 0xff, 0xe1, 0, 1, 0x67, 1, 0, 1, 0x68]);
+    const cHigh = await bridgeEncoderFor({ codec: 'h264', width: 1920, height: 1080 }, { description: highAvcc }, { fps: 30, bitRate: 6_000_000 });
+    assert.equal(cHigh.codec, 'avc1.4d0028');
+    assert.deepEqual([cHigh.width, cHigh.height, cHigh.latencyMode, cHigh.avc.format], [1920, 1080, 'quality', 'annexb']);
+    assert.equal(cHigh.bitrate, 7_500_000);
+    seen.length = 0;
+    const cBase = await bridgeEncoderFor({ codec: 'h264', width: 640, height: 360 }, { description: baseAvcc }, { fps: 30, bitRate: 1_000_000 });
+    assert.equal(cBase.codec, 'avc1.42e01e');
+    assert.ok(seen.every((c) => c.startsWith('avc1.42e0')), `baseline source must not try higher profiles: ${seen}`);
+    const cMain = await bridgeEncoderFor({ codec: 'h264', width: 1280, height: 720 }, { description: mainAvcc }, { fps: 30, bitRate: 2_000_000 });
+    assert.equal(cMain.codec, 'avc1.4d001f');
+    // Bitrate is clamped to the H.264 level MaxBR so hardware encoders (e.g. VideoToolbox) never reject Level 3.1/4.0 configs.
+    const cHighBrL31 = await bridgeEncoderFor({ codec: 'h264', width: 1280, height: 720 }, { description: mainAvcc }, { fps: 30, bitRate: 60_000_000 });
+    assert.equal(cHighBrL31.codec, 'avc1.4d001f');
+    assert.equal(cHighBrL31.bitrate, 14_000_000);
+    assert.equal(await bridgeEncoderFor({ codec: 'hevc', width: 1920, height: 1080 }, { description: highAvcc }, { fps: 30, bitRate: 6_000_000 }), null);
+    assert.equal(await bridgeEncoderFor({ codec: 'h264', width: 640, height: 360 }, { description: new Uint8Array([0, 0, 0, 1, 0x67]) }, { fps: 30, bitRate: 1_000_000 }), null);
+    // Multi-file configs cap profile at the minimum across joined files and raise level to the maximum.
+    const cMulti = await bridgeEncoderFor({ codec: 'h264', width: 1280, height: 720 }, { description: highAvcc }, {
+      fps: 30, bitRate: 4_000_000, configs: [{ description: highAvcc }, { description: baseAvcc }],
+    });
+    assert.equal(cMulti.codec, 'avc1.42e028');
+  } finally {
+    delete globalThis.VideoEncoder;
+  }
+});
+
+test('picturesStay validates joined canvas dimensions and part fit', () => {
+  const durs = { 1: 4 * S, 2: 6 * S };
+  const edit = complete({
+    canvas: { width: 1280, height: 720, fps: 30 },
+    parts: [
+      { file: 1, startUs: 0, endUs: S },
+      { file: 1, startUs: S, endUs: 2 * S },
+      { file: 2, startUs: 2 * S, endUs: 4 * S },
+      { file: 1, startUs: 2 * S, endUs: 3 * S },
+    ],
+  }, durs);
+  const stream = { width: 1280, height: 720, sarNum: 1, sarDen: 1, rotation: 0 };
+  assert.equal(picturesStay(() => stream, edit), true);
+  assert.equal(picturesStay(() => ({ ...stream, width: 640, height: 360 }), edit), false);
+  const wholeFit = complete({ parts: [{ file: 1, startUs: 0, endUs: S, fit: 'whole' }] }, durs);
+  assert.equal(picturesStay(() => stream, wholeFit), false);
+});
+
+test('nextEncoder walks High -> Baseline -> prefer-software -> null', async () => {
+  globalThis.VideoEncoder = {
+    isConfigSupported: async (cfg) => ({ supported: cfg.codec.startsWith('avc1.') }),
+  };
+  try {
+    const start = { codec: 'avc1.640028', width: 1280, height: 720, framerate: 30, bitrate: 4_000_000, latencyMode: 'quality', avc: { format: 'annexb' } };
+    const step1 = await nextEncoder(start);
+    assert.deepEqual([step1.codec, step1.hardwareAcceleration], ['avc1.42e028', undefined]);
+    const step2 = await nextEncoder(step1);
+    assert.deepEqual([step2.codec, step2.hardwareAcceleration], ['avc1.42e028', 'prefer-software']);
+    const step3 = await nextEncoder(step2);
+    assert.equal(step3, null);
+    // Starting directly from Baseline jumps straight to prefer-software, then null.
+    const fromBase = await nextEncoder({ ...start, codec: 'avc1.42e028' });
+    assert.deepEqual([fromBase.codec, fromBase.hardwareAcceleration], ['avc1.42e028', 'prefer-software']);
+    assert.equal(await nextEncoder(fromBase), null);
+  } finally {
+    delete globalThis.VideoEncoder;
+  }
+});
+
+test('h264SpsInfo parses VUI colour range with VUI, without VUI, and across emulation prevention bytes', () => {
+  const buildSps = ({ profile = 100, interlaced = false, vui = null, extendedSar = null }) => {
+    const bits = [];
+    const put = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+    const putUe = (val) => {
+      const code = val + 1;
+      const len = Math.floor(Math.log2(code));
+      for (let i = 0; i < len; i++) bits.push(0);
+      put(code, len + 1);
+    };
+    put(profile, 8);
+    put(0x00, 8);
+    put(0x28, 8);
+    putUe(0); // seq_parameter_set_id
+    if (profile === 100) {
+      putUe(1); // chroma_format_idc = 4:2:0
+      putUe(0); putUe(0); put(0, 1); put(0, 1); // bit depths, qpprime, scaling_matrix=0
+    }
+    putUe(0); // log2_max_frame_num_minus4
+    putUe(0); putUe(0); // poc_type=0, log2_max_pic_order_cnt_lsb_minus4=0
+    putUe(2); put(0, 1); // max_num_ref_frames, gaps=0
+    putUe(39); putUe(22); // 640x368
+    put(interlaced ? 0 : 1, 1);
+    if (interlaced) put(0, 1);
+    put(1, 1); // direct_8x8_inference_flag
+    put(0, 1); // frame_cropping_flag=0
+    if (vui === null) {
+      put(0, 1); // vui_parameters_present_flag=0
+    } else {
+      put(1, 1); // vui_parameters_present_flag=1
+      if (extendedSar) {
+        put(1, 1); put(255, 8); put(extendedSar[0], 16); put(extendedSar[1], 16);
+      } else {
+        put(0, 1); // aspect_ratio_info_present_flag=0
+      }
+      put(0, 1); // overscan_info_present_flag=0
+      put(1, 1); // video_signal_type_present_flag=1
+      put(5, 3); // video_format=unspecified
+      put(vui.fullRange ? 1 : 0, 1);
+      if (vui.primaries !== undefined) {
+        put(1, 1); // colour_description_present_flag=1
+        put(vui.primaries, 8); put(vui.transfer, 8); put(vui.matrix, 8);
+      } else {
+        put(0, 1);
+      }
+      put(0, 1); put(0, 1); put(0, 1); put(0, 1); put(0, 1); put(0, 1);
+    }
+    put(1, 1); // rbsp_stop_one_bit
+    while (bits.length % 8 !== 0) bits.push(0);
+    const rbsp = [];
+    for (let i = 0; i < bits.length; i += 8) {
+      let b = 0;
+      for (let k = 0; k < 8; k++) b = (b << 1) | bits[i + k];
+      rbsp.push(b);
+    }
+    const nal = [0x67];
+    for (let i = 0, zeros = 0; i < rbsp.length; i++) {
+      const b = rbsp[i];
+      if (zeros === 2 && b <= 3) { nal.push(3); zeros = 0; }
+      nal.push(b);
+      zeros = b === 0 ? zeros + 1 : 0;
+    }
+    return Uint8Array.from(nal);
+  };
+  const asAnnexB = (nal) => Uint8Array.from([0, 0, 0, 1, ...nal, 0, 0, 0, 1, 0x68, 0xee]);
+  const asAvcc = (nal) => Uint8Array.from([1, nal[1], nal[2], nal[3], 0xff, 0xe1, nal.length >> 8, nal.length & 255, ...nal, 1, 0, 2, 0x68, 0xee]);
+
+  // 1. With VUI (limited BT.709 and full BT.601), both Annex B and AVCC.
+  const lim709 = buildSps({ vui: { fullRange: false, primaries: 1, transfer: 1, matrix: 1 } });
+  const full601 = buildSps({ profile: 66, vui: { fullRange: true, primaries: 6, transfer: 6, matrix: 6 } });
+  assert.deepEqual(h264SpsInfo(asAnnexB(lim709)), { interlaced: false, fullRange: false, primaries: 1, transfer: 1, matrix: 1 });
+  assert.deepEqual(h264SpsInfo(asAvcc(lim709)), { interlaced: false, fullRange: false, primaries: 1, transfer: 1, matrix: 1 });
+  assert.deepEqual(h264SpsInfo(asAnnexB(full601)), { interlaced: false, fullRange: true, primaries: 6, transfer: 6, matrix: 6 });
+
+  // 2. Without VUI (defaults to limited range, unspecified colour tags).
+  const noVui = buildSps({ vui: null });
+  assert.deepEqual(h264SpsInfo(asAnnexB(noVui)), { interlaced: false, fullRange: false, primaries: 2, transfer: 2, matrix: 2 });
+
+  // 3. With emulation prevention bytes (00 00 03) inside VUI Extended_SAR right before video_signal_type.
+  const epbSps = buildSps({ extendedSar: [0x0000, 0x0001], vui: { fullRange: true, primaries: 1, transfer: 1, matrix: 1 } });
+  let hasEpb = false;
+  for (let i = 0; i + 2 < epbSps.length; i++) if (epbSps[i] === 0 && epbSps[i + 1] === 0 && epbSps[i + 2] === 3) hasEpb = true;
+  assert.equal(hasEpb, true, 'test fixture must exercise 00 00 03 emulation prevention bytes');
+  assert.deepEqual(h264SpsInfo(asAnnexB(epbSps)), { interlaced: false, fullRange: true, primaries: 1, transfer: 1, matrix: 1 });
+
+  // 4. Both mismatch directions in bridgeRangeMatches (limited vs full and full vs limited).
+  assert.equal(bridgeRangeMatches({ fullRange: false }, false), true);
+  assert.equal(bridgeRangeMatches({ fullRange: true }, false), false);
+  assert.equal(bridgeRangeMatches({ fullRange: false }, true), false);
+  assert.equal(bridgeRangeMatches({ fullRange: true }, true), true);
+  assert.equal(bridgeRangeMatches(null, false), false);
 });

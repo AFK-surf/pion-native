@@ -3930,7 +3930,7 @@ test('joined files go by the primaries that the file names, also where the strea
     await writeFile(join(dir, `${name}.mp4`), data);
     for (const by of ['browser', 'ffmpeg']) {
       const edit = { canvas: { width: 1280, height: 720, fps: 25 }, parts: [{ file: 1, startUs: 0, endUs: 0.4 * S }] };
-      const r = await exportedReel([`${name}.mp4`], `${name}-${by}.mp4`, edit, { by, times: [0.2 * S] });
+      const r = await exportedReel([`${name}.mp4`], `${name}-${by}.mp4`, edit, { by, copy: 'never', times: [0.2 * S] });
       assert.equal(r.decodedBy, by);
       const { stdout } = await ffmpeg('-i', r.path, '-frames:v', '1', '-vf', 'crop=2:2:640:360,scale=out_range=pc:flags=accurate_rnd+full_chroma_int,format=rgb24', '-f', 'rawvideo', '-');
       const middle = (360 * 1280 + 640) * 4;

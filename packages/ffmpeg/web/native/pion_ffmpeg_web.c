@@ -533,13 +533,53 @@ static int feed_video(job_t *j, AVFrame *f) {
     return rc < 0 ? rc : drain_video(j);
 }
 
+// Gives a picture without colours the middle of both, so that it goes the way of all others: swscale takes grey for full
+// range, whatever it is told. Those it knows no like of stay as they are.
+static int add_colours(AVFrame *f) {
+    const enum AVPixelFormat like = f->format == AV_PIX_FMT_GRAY8    ? AV_PIX_FMT_YUV420P
+                                    : f->format == AV_PIX_FMT_GRAY10 ? AV_PIX_FMT_YUV420P10
+                                    : f->format == AV_PIX_FMT_GRAY12 ? AV_PIX_FMT_YUV420P12
+                                                                     : AV_PIX_FMT_NONE;
+    if (like == AV_PIX_FMT_NONE || f->buf[1] != NULL) {
+        return 0;
+    }
+    const int deep = av_pix_fmt_desc_get(like)->comp[0].depth;
+    const size_t line = FFALIGN((size_t)AV_CEIL_RSHIFT(f->width, 1) * (deep > 8 ? 2 : 1), 64);
+    const size_t plane = line * (size_t)AV_CEIL_RSHIFT(f->height, 1);
+    f->buf[1] = av_buffer_alloc(2 * plane + 64); // swscale may read a little further
+    if (f->buf[1] == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    uint8_t *to = f->buf[1]->data;
+    if (deep == 8) {
+        memset(to, 128, 2 * plane + 64);
+    } else {
+        for (size_t i = 0; i < plane + 32; i++) {
+            ((uint16_t *)to)[i] = (uint16_t)(1 << (deep - 1));
+        }
+    }
+    f->data[1] = to;
+    f->data[2] = to + plane;
+    f->linesize[1] = f->linesize[2] = (int)line;
+    f->format = like;
+    return 0;
+}
+
 // Gives a picture of the part to the filters, with its time in the caller's microseconds.
 static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     if (!size_ok(f->width, f->height)) {
         return PION_FFMPEG_E_LIMIT;
     }
+    const enum AVCodecID codec = j->r->fmt->streams[j->video_index]->codecpar->codec_id;
     int full = f->color_range == AVCOL_RANGE_JPEG;
     f->format = plain_format(f->format, &full);
+    if (!is_yuv(f->format) && f->color_range == AVCOL_RANGE_UNSPECIFIED) {
+        full = codec != AV_CODEC_ID_H264 && codec != AV_CODEC_ID_HEVC; // grey that says nothing, by the custom of its format
+    }
+    int rc = add_colours(f);
+    if (rc < 0) {
+        return rc;
+    }
     if (is_yuv(f->format)) {
         // Decoders give what the packets say. Where that is nothing, the container may name one.
         enum AVColorSpace of_file = j->r->fmt->streams[j->video_index]->codecpar->color_space;
@@ -550,7 +590,7 @@ static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
         f->colorspace = AVCOL_SPC_RGB;
         f->color_range = AVCOL_RANGE_JPEG;
     }
-    int rc = to_studio(f);
+    rc = to_studio(f);
     if (rc < 0) {
         return rc;
     }

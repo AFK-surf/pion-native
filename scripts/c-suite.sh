@@ -12,9 +12,9 @@
 #
 # C_SUITE_PASSED=<dir> (CI) skips a package whose whole suite already passed on the same inputs: a package's native
 # directory is self-contained, so its key covers that directory, this script without what belongs to other packages, the
-# compiler, the runner image and the libraries it links. A pass is recorded as soon as all of the package's own checks
-# have passed, and is taken for at most 14 days. Its record says which key passed, when and in which run; a record that
-# does not is dropped.
+# compiler, the OS / C runtime and the libraries it links or loads. A pass is recorded as soon as all of the package's
+# own checks have passed, and is taken for at most 14 days. Its record says which key passed, when and in which run; a
+# record that does not is dropped.
 #
 # What belongs to a package `x`: the lines from `# {{{ x` to `# }}}`, and case arms of one line, `x) ... ;;`. They may
 # only set and use what is `x`'s own, since a change there reruns `x` alone. Everything else is shared: a change there
@@ -78,9 +78,8 @@ run_test() { # pkg command...
 }
 
 # The worker of a package holds a file in $WORK/todo until it has succeeded, so a package is done once it has none.
-# $WORK/todo/all stands for the workers still to come.
+# $WORK/todo/<pkg>.all stands for workers of that package still to come.
 mkdir "$WORK/todo"
-: >"$WORK/todo/all"
 workers=0
 
 submit() { # pkg command...
@@ -664,11 +663,17 @@ script_for() {
   ' "$ROOT/scripts/c-suite.sh"
 }
 
+# Installed dpkg versions matching any pattern, sorted; missing or uninstalled packages are ignored.
+dpkg_vers() {
+  command -v dpkg-query >/dev/null 2>&1 || return 0
+  dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\t${Version}\n' "$@" 2>/dev/null |
+    awk -F '\t' '$1 ~ /^ii/ { print $2 "\t" $3 }' | LC_ALL=C sort || true
+}
+
 # What the result of every package depends on beside its own sources and this script.
 suite_env() {
   uname -srm
   $CC --version
-  echo "gpu=${PION_GPU_REQUIRE_DEVICE:-}"
   if [ "$OS" = Darwin ]; then
     # Not the runner image's own version: it changes every week, mostly for tools the suites never meet. The build of
     # macOS stands for the system's libraries, those of the SDKs for the headers.
@@ -681,18 +686,28 @@ suite_env() {
       if [ -f "$file" ]; then shasum -a 256 "$file"; else echo "no $file"; fi
     done
   else
-    echo "image=${ImageOS:-} ${ImageVersion:-}"
-    dpkg-query -W 2>/dev/null || true
+    # Not the runner image's own version nor the full `dpkg-query -W` list: weekly image bumps and unrelated apt
+    # packages (e.g. Xvfb / PulseAudio for ffmpeg_devices) otherwise invalidate every package's cache at once.
+    # Cover only the shared C / sanitizer runtime here; each package hashes its own libraries in `pkg_env`.
+    dpkg_vers libc6 libc6-dev linux-libc-dev 'libgcc-s*' 'libstdc++*' 'libasan*' 'libtsan*' 'libubsan*' 'libclang-rt*'
   fi
 }
 
-# What it depends on for package $1 alone: the libraries found for it.
+# What it depends on for package $1 alone: its own env toggles and libraries.
+# Keep each arm on one line so `script_for` drops it for every other package.
 pkg_env() {
   case "$1" in
     aio) echo "uring=${PION_AIO_REQUIRE_URING:-}" ;;
-    opus) echo "opus=$OPUS_SYS" ;;
-    zstd) echo "zstd=$ZSTD_FLAGS" ;;
-    ffmpeg) echo "ffmpeg=$FFMPEG_FLAGS $(pkg-config --modversion $FFMPEG_LIBS 2>/dev/null | tr '\n' ' ')" ;;
+    audio_loopback) [ "$OS" = Darwin ] || dpkg_vers 'libpulse0*' ;;
+    audio_out) [ "$OS" = Darwin ] || dpkg_vers 'libpulse0*' 'libasound2*' ;;
+    # shellcheck disable=SC2086 # word-split $FFMPEG_LIBS on purpose
+    ffmpeg) echo "ffmpeg=$FFMPEG_FLAGS $(pkg-config --modversion $FFMPEG_LIBS 2>/dev/null | tr '\n' ' ')"; [ "$OS" = Darwin ] || dpkg_vers 'libavfilter*' 'libavformat*' 'libavcodec*' 'libavutil*' 'libswscale*' 'libswresample*' ;;
+    gpu) echo "gpu=${PION_GPU_REQUIRE_DEVICE:-}"; [ "$OS" = Darwin ] || dpkg_vers 'libegl*' 'libgles*' 'libgl1-mesa*' 'libglx-mesa*' 'libllvm*' 'mesa-*' ;;
+    keyring) [ "$OS" = Darwin ] || dpkg_vers 'libsecret*' 'libglib2.0*' ;;
+    opus) echo "opus=$OPUS_SYS"; [ "$OS" = Darwin ] || [ -z "$OPUS_SYS" ] || dpkg_vers 'libopus*' ;;
+    sqlite) [ "$OS" = Darwin ] || dpkg_vers 'libsqlite3*' ;;
+    sysproxy) [ "$OS" = Darwin ] || dpkg_vers 'libglib2.0*' ;;
+    zstd) echo "zstd=$ZSTD_FLAGS"; [ "$OS" = Darwin ] || dpkg_vers 'libzstd*' ;;
   esac
 }
 
@@ -740,7 +755,7 @@ reuse_passed() {
 # Records the pass of package $1 once all its workers have succeeded: whichever ends last does it, so that a run that is
 # cut short, or fails in another package, keeps it.
 record_passed() {
-  if [ -z "${C_SUITE_PASSED:-}" ] || [ -e "$WORK/todo/all" ]; then
+  if [ -z "${C_SUITE_PASSED:-}" ] || [ -e "$WORK/todo/$1.all" ]; then
     return 0
   fi
   for left in "$WORK/todo/$1".*; do
@@ -756,6 +771,12 @@ record_passed() {
         mv -f "$record" "$C_SUITE_PASSED/$key" ;;
     esac
   done <"$WORK/keys"
+}
+
+# Marks that every worker of package $1 has been submitted, so it can be recorded as soon as all of them pass.
+package_submitted() {
+  rm -f "$WORK/todo/$1.all"
+  record_passed "$1"
 }
 
 has() {
@@ -784,11 +805,15 @@ opus="$WORK/opus_link"
 if [ -n "${C_SUITE_PASSED:-}" ]; then
   reuse_passed
 fi
+for pkg in $PKGS; do
+  : >"$WORK/todo/$pkg.all"
+done
 # {{{ udp
 # The udp test binaries run one at a time (see `run_test`), so their runs form the longest chain of the suite.
 # Build them first: that chain then overlaps the other packages' builds and is not left alone at the end.
 if has udp; then
   variants submit udp run_one udp
+  [ "$OS" = Darwin ] || package_submitted udp
 fi
 # }}}
 # Collect prerequisite PIDs separately so linking never waits for tests.
@@ -813,6 +838,7 @@ fi
 # Start the fsync-heavy file backend early so it overlaps later builds.
 if [ "$OS" != Darwin ] && has keyring; then
   variants submit keyring run_one keyring
+  package_submitted keyring
 fi
 # }}}
 # {{{ sqlite
@@ -839,6 +865,7 @@ if has gpu; then
     variants submit gpu run_one gpu
     variants submit gpu gpu_host_gles3_variant
     submit gpu gpu_host_only_gles3
+    package_submitted gpu
   fi
 fi
 # }}}
@@ -851,6 +878,7 @@ if has sqlite; then
     for mode in embedded external external_sys conflict; do
       submit sqlite piece "$sql.$mode" sqlite_link "$mode"
     done
+    [ "$OS" = Darwin ] || package_submitted sqlite
   fi
 fi
 # }}}
@@ -862,6 +890,7 @@ if has opus; then
     for mode in external ${OPUS_SYS:+external_sys} conflict; do
       submit opus piece "$opus.$mode" opus_link "$mode"
     done
+    [ "$OS" = Darwin ] || package_submitted opus
   fi
 fi
 # }}}
@@ -887,18 +916,18 @@ for pkg in $PKGS; do
     keyring) if [ "$OS" != Darwin ]; then continue; fi ;;
   esac
   variants submit "$pkg" run_one "$pkg"
+  [ "$OS" = Darwin ] || package_submitted "$pkg"
 done
 # Compile-only checks can overlap the final native test runs.
 if [ "$OS" = Darwin ]; then
   ios_sdk_compile
-fi
-# Every package has all its workers now, unless there was no iOS SDK to compile them for. (Where a compile failed, its
-# own file stays.)
-if [ ! -e "$WORK/ios_sdk.failed" ]; then
-  rm "$WORK/todo/all"
-  for pkg in $PKGS; do
-    record_passed "$pkg"
-  done
+  # Every package has all its workers now, unless there was no iOS SDK to compile them for. (Where a compile failed,
+  # its own file stays.)
+  if [ ! -e "$WORK/ios_sdk.failed" ]; then
+    for pkg in $PKGS; do
+      package_submitted "$pkg"
+    done
+  fi
 fi
 join_jobs "$pids"
 # {{{ sqlite

@@ -811,23 +811,92 @@ fn write_pcm_all(
   true
 }
 
-/// Write `gap_us` microseconds of silence PCM (optionally through `atempo`) in interruptible 20ms chunks
-/// so late-starting audio and mid-stream audio holes keep exact A/V sync.
-fn write_silence_us(
+/// Action decided by `AudioLine::step` for a single decoded audio frame.
+pub enum AudioLineAction {
+  /// Timestamp is within ±20 ms of expected media time; write the frame as-is.
+  Pass
+  /// Positive gap > 20 ms (up to 10 min): write `Int64` frames of silence, then the frame.
+  Pad(Int64)
+  /// Negative overlap > 20 ms (up to 1 s): drop the first `Int` frames of this frame (or all if >= samples).
+  Trim(Int)
+  /// Initial frame without a prior base, or timestamp discontinuity (< -1 s or > 10 min): start a new segment at `Int64`.
+  Reset(Int64)
+}
+
+/// Pure media-time tracker for an audio stream (no threads, no sink).
+/// Tracks only `start_us` and cumulative `frames` handed to the pipeline (including inserted silence),
+/// so small holes and slight PTS drift can never accumulate past 20 ms.
+pub struct AudioLine {
+  mut start_us : Int64
+  mut frames : Int64
+  sample_rate : Int
+  mut has_base : Bool
+}
+
+pub fn AudioLine::new(sample_rate : Int) -> AudioLine {
+  AudioLine::{ start_us: 0L, frames: 0L, sample_rate: sample_rate, has_base: false }
+}
+
+pub fn AudioLine::reset(self : AudioLine, media_us : Int64) -> Unit {
+  self.start_us = media_us
+  self.frames = 0L
+  self.has_base = true
+}
+
+pub fn AudioLine::expected_us(self : AudioLine) -> Int64 {
+  if self.sample_rate <= 0 {
+    return self.start_us
+  }
+  self.start_us + (self.frames * 1000000L) / self.sample_rate.to_int64()
+}
+
+pub fn AudioLine::step(self : AudioLine, pts_us : Int64, samples : Int) -> AudioLineAction {
+  let s = samples.max(0)
+  if !self.has_base {
+    self.start_us = pts_us
+    self.frames = s.to_int64()
+    self.has_base = true
+    return AudioLineAction::Reset(pts_us)
+  }
+  let exp = self.expected_us()
+  let gap = pts_us - exp
+  if gap < -1000000L || gap > 600000000L {
+    self.start_us = pts_us
+    self.frames = s.to_int64()
+    return AudioLineAction::Reset(pts_us)
+  }
+  if gap > 20000L && self.sample_rate > 0 {
+    let sil = (gap * self.sample_rate.to_int64()) / 1000000L
+    self.frames = self.frames + sil + s.to_int64()
+    return AudioLineAction::Pad(sil)
+  }
+  if gap < -20000L && self.sample_rate > 0 {
+    let trim64 = ((-gap) * self.sample_rate.to_int64()) / 1000000L
+    let trim = if trim64 >= s.to_int64() { s } else { trim64.to_int() }
+    self.frames = self.frames + (s - trim).to_int64()
+    return AudioLineAction::Trim(trim)
+  }
+  self.frames = self.frames + s.to_int64()
+  AudioLineAction::Pass
+}
+
+/// Write `total_frames` sample frames of silence PCM (optionally through `atempo`) in interruptible
+/// 20ms chunks so late-starting audio and arbitrarily long mid-stream audio holes keep exact A/V sync.
+fn write_silence_frames(
   core : Mutex[PlayerCore],
   bell : ffmpeg::Bell,
   sink : AudioSink,
   atempo : Option[ffmpeg::Filter],
   sample_rate : Int,
   channels : Int,
-  gap_us : Int64,
+  total_frames : Int64,
   expected_seek_gen : Int64,
   expected_track_gen : Int64,
 ) -> Bool {
-  if gap_us <= 0L || sample_rate <= 0 || channels <= 0 {
+  if total_frames <= 0L || sample_rate <= 0 || channels <= 0 {
     return true
   }
-  let mut rem_frames = (gap_us * sample_rate.to_int64()) / 1000000L
+  let mut rem_frames = total_frames
   let chunk_frames = (sample_rate / 50).max(256)
   while rem_frames > 0L {
     let n = rem_frames.min(chunk_frames.to_int64()).to_int()
@@ -864,6 +933,104 @@ fn write_silence_us(
     rem_frames = rem_frames - n.to_int64()
   }
   true
+}
+
+/// Unified timed audio write shared by `audio_worker_loop` and `audio_pump_worker`.
+/// Delegates all gap/overlap/discontinuity decisions to pure `AudioLine::step`.
+fn write_timed_audio_frame(
+  core : Mutex[PlayerCore],
+  bell : ffmpeg::Bell,
+  sink : AudioSink,
+  atempo : Option[ffmpeg::Filter],
+  line : AudioLine,
+  need_segment : Bool,
+  af : ffmpeg::AudioFrame,
+  sample_rate : Int,
+  channels : Int,
+  my_rate : Float,
+  my_seek_gen : Int64,
+  my_track_gen : Int64,
+) -> (Bool, Bool) {
+  let mut ns = need_segment
+  let seg_media_before = line.expected_us()
+  let action = line.step(af.pts_us, af.samples)
+
+  let push_seg_at : Option[Int64] = match action {
+    AudioLineAction::Reset(new_start) => Some(new_start)
+    _ => if ns { Some(seg_media_before) } else { None }
+  }
+  if let Some(seg_start) = push_seg_at {
+    let base_frame = match sink.clock() {
+      Ok(clk) => clk.written_frames
+      Err(_) => 0L
+    }
+    core.with_lock(fn(c) {
+      if c.seek_gen == my_seek_gen {
+        if c.segments.is_empty() || !c.audio_written_any {
+          c.segments.clear()
+        }
+        c.segments.push(RateSegment::{
+          start_frame: base_frame,
+          start_media_us: seg_start,
+          rate: my_rate,
+        })
+        c.audio_written_any = true
+      }
+    })
+    ns = false
+  }
+
+  let mut frame_to_write = af
+  match action {
+    AudioLineAction::Pad(sil_frames) => {
+      if !write_silence_frames(core, bell, sink, atempo, sample_rate, channels, sil_frames, my_seek_gen, my_track_gen) {
+        return (false, ns)
+      }
+    }
+    AudioLineAction::Trim(trim) => {
+      if trim >= af.samples || channels <= 0 {
+        return (true, ns)
+      }
+      let start_byte = trim * channels * 4
+      if start_byte >= af.pcm.length() {
+        return (true, ns)
+      }
+      frame_to_write = ffmpeg::AudioFrame::{
+        ..af,
+        samples: af.samples - trim,
+        pcm: af.pcm.slice(start_byte, af.pcm.length()),
+      }
+    }
+    _ => ()
+  }
+
+  core.with_lock(fn(c) {
+    if c.seek_gen == my_seek_gen {
+      c.audio_last_pts_us = af.pts_us
+    }
+  })
+
+  let ok = match atempo {
+    Some(f) => {
+      let mut all_ok = true
+      if f.send(ffmpeg::Frame::Audio(frame_to_write), 0) is Ok(_) {
+        while true {
+          match f.receive() {
+            Ok(ffmpeg::Filtered::Out(ffmpeg::Frame::Audio(out_af))) => {
+              if !write_pcm_all(core, bell, sink, out_af.pcm, channels, my_seek_gen, expected_track_gen = my_track_gen) {
+                all_ok = false
+                break
+              }
+            }
+            _ => break
+          }
+        }
+      }
+      all_ok
+    }
+    None => write_pcm_all(core, bell, sink, frame_to_write.pcm, channels, my_seek_gen, expected_track_gen = my_track_gen)
+  }
+  (ok, ns)
 }
 
 /// Video worker for File / Bytes (separate reader, never starved by audio).
@@ -941,15 +1108,73 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
       }
       match r.seek(target_us) {
         Ok(()) => {
-          core.with_lock(fn(c) {
-            if c.seek_gen == gen {
+          // Read the first frame right away; if target_us is at/past the last frame's PTS
+          // (e.g. seek(duration_us)), fall back to the final frame before EOF so the screen updates.
+          let mut first_frame : Option[ffmpeg::VideoFrame] = None
+          let mut hit_eof = false
+          let mut read_err : Option[ffmpeg::FfmpegError] = None
+          match r.read_frame() {
+            Ok(Some(ffmpeg::Frame::Video(vf))) => first_frame = Some(vf)
+            Ok(Some(_)) => ()
+            Ok(None) => {
+              hit_eof = true
+              let backoffs : Array[Int64] = [1000000L, 5000000L, 30000000L, target_us]
+              for bo in backoffs {
+                let try_us = (target_us - bo).max(0L)
+                if r.seek(try_us) is Ok(()) {
+                  let mut last_vf : Option[ffmpeg::VideoFrame] = None
+                  while true {
+                    match r.read_frame() {
+                      Ok(Some(ffmpeg::Frame::Video(vf))) => last_vf = Some(vf)
+                      Ok(Some(_)) => ()
+                      _ => break
+                    }
+                  }
+                  if last_vf is Some(_) {
+                    first_frame = last_vf
+                    break
+                  }
+                }
+                if try_us == 0L {
+                  break
+                }
+              }
+            }
+            Err(e) => read_err = Some(e)
+          }
+          let now = sink.now_us()
+          let woke = core.with_lock(fn(c) {
+            if !c.closed && c.seek_gen == gen {
+              let was_seeking = c.is_seeking()
               c.video_q.clear()
               c.video_q_bytes = 0L
               c.video_seek_gen = gen
-              c.video_eof = false
+              c.video_eof = hit_eof
               c.video_need_show = true
+              if let Some(vf) = first_frame {
+                let qvf = QueuedVideo::from_frame(vf, gen, false)
+                if c.video_start_us is None {
+                  c.video_start_us = Some(qvf.pts_us)
+                }
+                c.video_q_bytes = qvf.rgba.length().to_int64()
+                c.video_q.push(qvf)
+                c.video_last_pts_us = qvf.pts_us
+              } else if let Some(e) = read_err {
+                c.failed = Some(PlayerError::Corrupt(target_us, e.message()))
+              }
+              if was_seeking && !c.is_seeking() {
+                if c.user_playing && !c.buffering && !c.ended {
+                  c.resume_sys_clock(now)
+                }
+                c.sync_sink_paused(sink)
+                return true
+              }
             }
+            false
           })
+          if woke {
+            let _ = bell.ring()
+          }
         }
         Err(e) => {
           core.with_lock(fn(c) {
@@ -1047,7 +1272,10 @@ fn audio_worker_loop(
   let mut my_rate = 1.0f
   let mut atempo : Option[ffmpeg::Filter] = None
   let mut need_segment = true
-  let mut expected_audio_us : Option[Int64] = None
+  let line = AudioLine::new(sample_rate)
+  if core.with_lock(fn(c) { c.has_video }) {
+    line.reset(0L)
+  }
 
   while true {
     let clk = match sink.clock() {
@@ -1107,7 +1335,7 @@ fn audio_worker_loop(
           core.with_lock(fn(c) { c.audio_reader = Some(r) })
           let _ = sink.flush()
           need_segment = true
-          expected_audio_us = Some(cur_pos)
+          line.reset(cur_pos)
           my_rate = cur_rate
           atempo = open_atempo_filter(my_rate, sample_rate, channels)
         }
@@ -1139,7 +1367,7 @@ fn audio_worker_loop(
           my_rate = cur_rate
           atempo = open_atempo_filter(my_rate, sample_rate, channels)
           need_segment = true
-          expected_audio_us = Some(target_us)
+          line.reset(target_us)
           core.with_lock(fn(c) {
             if c.seek_gen == gen {
               let was_seeking = c.is_seeking()
@@ -1192,6 +1420,9 @@ fn audio_worker_loop(
       }
       my_rate = cur_rate
       atempo = open_atempo_filter(my_rate, sample_rate, channels)
+      if line.has_base {
+        line.reset(line.expected_us())
+      }
       need_segment = true
     }
 
@@ -1205,97 +1436,21 @@ fn audio_worker_loop(
 
     match r.read_frame() {
       Ok(Some(ffmpeg::Frame::Audio(af))) => {
-        // Detect late-starting audio (e.g. video starts at 0s, audio starts at 2s) while preserving
-        // non-zero container start times (e.g. MPEG-TS where both video and audio start at 1.4s).
-        let mut lead_gap_us = 0L
-        let mut seg_start_us = af.pts_us
-        if need_segment && expected_audio_us is None && af.pts_us > 100000L {
-          let has_v = core.with_lock(fn(c) { c.has_video })
-          if has_v {
-            let wait_dl = mono_us() + 100000L
-            while mono_us() < wait_dl {
-              let done = core.with_lock(fn(c) { c.closed || c.video_start_us is Some(_) || c.video_eof })
-              if done {
-                break
-              }
-              unsafe { pion_ffmpeg_player_sleep_ms(2) }
-            }
-            let v_start = core.with_lock(fn(c) { c.video_start_us.unwrap_or(0L) })
-            if af.pts_us - v_start > 80000L {
-              lead_gap_us = af.pts_us - v_start
-              seg_start_us = v_start
-            }
-          }
-        } else if let Some(exp) = expected_audio_us {
-          let gap = af.pts_us - exp
-          if gap > 80000L && gap <= 60000000L {
-            lead_gap_us = gap
-            if need_segment {
-              seg_start_us = exp
-            }
-          } else if gap > 60000000L || gap < -80000L {
-            need_segment = true
-            seg_start_us = af.pts_us
-          }
-        }
-
-        if need_segment {
-          let base_frame = match sink.clock() {
-            Ok(clk) => clk.written_frames
-            Err(_) => 0L
-          }
-          core.with_lock(fn(c) {
-            if c.seek_gen == my_seek_gen {
-              if c.segments.is_empty() || !c.audio_written_any {
-                c.segments.clear()
-              }
-              c.segments.push(RateSegment::{
-                start_frame: base_frame,
-                start_media_us: seg_start_us,
-                rate: my_rate,
-              })
-              c.audio_written_any = true
-            }
-          })
-          need_segment = false
-        }
-        if lead_gap_us > 0L {
-          if !write_silence_us(core, bell, sink, atempo, sample_rate, channels, lead_gap_us, my_seek_gen, my_track_gen) {
-            continue
-          }
-        }
-        let frame_dur_us = if af.duration_us > 0L {
-          af.duration_us
-        } else if sample_rate > 0 {
-          (af.samples.to_int64() * 1000000L) / sample_rate.to_int64()
-        } else {
-          20000L
-        }
-        expected_audio_us = Some(af.pts_us + frame_dur_us)
-        core.with_lock(fn(c) {
-          if c.seek_gen == my_seek_gen {
-            c.audio_last_pts_us = af.pts_us
-          }
-        })
-        match atempo {
-          Some(f) => {
-            if f.send(ffmpeg::Frame::Audio(af), 0) is Ok(_) {
-              while true {
-                match f.receive() {
-                  Ok(ffmpeg::Filtered::Out(ffmpeg::Frame::Audio(out_af))) => {
-                    if !write_pcm_all(core, bell, sink, out_af.pcm, channels, my_seek_gen, expected_track_gen = my_track_gen) {
-                      break
-                    }
-                  }
-                  _ => break
-                }
-              }
-            }
-          }
-          None => {
-            let _ = write_pcm_all(core, bell, sink, af.pcm, channels, my_seek_gen, expected_track_gen = my_track_gen)
-          }
-        }
+        let (_, next_ns) = write_timed_audio_frame(
+          core,
+          bell,
+          sink,
+          atempo,
+          line,
+          need_segment,
+          af,
+          sample_rate,
+          channels,
+          my_rate,
+          my_seek_gen,
+          my_track_gen,
+        )
+        need_segment = next_ns
       }
       Ok(Some(_)) => ()
       Ok(None) => {
@@ -1577,6 +1732,11 @@ fn audio_pump_worker(
   let mut my_rate = 1.0f
   let mut atempo : Option[ffmpeg::Filter] = None
   let mut need_segment = true
+  let line = AudioLine::new(sample_rate)
+  let init_reset = core.with_lock(fn(c) { c.has_video && !(c.source is PlayerSource::Stream) })
+  if init_reset {
+    line.reset(0L)
+  }
 
   while true {
     let (closed, failed, want_seek, cur_rate, next_af, audio_eof) = core.with_lock(fn(c) {
@@ -1618,6 +1778,7 @@ fn audio_pump_worker(
       my_rate = cur_rate
       atempo = open_atempo_filter(my_rate, sample_rate, channels)
       need_segment = true
+      line.reset(target_us)
       core.with_lock(fn(c) {
         if c.seek_gen == gen {
           let was_seeking = c.is_seeking()
@@ -1658,6 +1819,9 @@ fn audio_pump_worker(
       }
       my_rate = cur_rate
       atempo = open_atempo_filter(my_rate, sample_rate, channels)
+      if line.has_base {
+        line.reset(line.expected_us())
+      }
       need_segment = true
     }
     match next_af {
@@ -1669,45 +1833,21 @@ fn audio_pump_worker(
           raw_af
         }
         let _ = bell.ring()
-        if need_segment {
-          let base_frame = match sink.clock() {
-            Ok(clk) => clk.written_frames
-            Err(_) => 0L
-          }
-          core.with_lock(fn(c) {
-            if c.seek_gen == my_seek_gen {
-              if c.segments.is_empty() || !c.audio_written_any {
-                c.segments.clear()
-              }
-              c.segments.push(RateSegment::{
-                start_frame: base_frame,
-                start_media_us: af.pts_us,
-                rate: my_rate,
-              })
-              c.audio_written_any = true
-            }
-          })
-          need_segment = false
-        }
-        match atempo {
-          Some(f) => {
-            if f.send(ffmpeg::Frame::Audio(af), 0) is Ok(_) {
-              while true {
-                match f.receive() {
-                  Ok(ffmpeg::Filtered::Out(ffmpeg::Frame::Audio(out_af))) => {
-                    if !write_pcm_all(core, bell, sink, out_af.pcm, channels, my_seek_gen, expected_track_gen = my_track_gen) {
-                      break
-                    }
-                  }
-                  _ => break
-                }
-              }
-            }
-          }
-          None => {
-            let _ = write_pcm_all(core, bell, sink, af.pcm, channels, my_seek_gen, expected_track_gen = my_track_gen)
-          }
-        }
+        let (_, next_ns) = write_timed_audio_frame(
+          core,
+          bell,
+          sink,
+          atempo,
+          line,
+          need_segment,
+          af,
+          sample_rate,
+          channels,
+          my_rate,
+          my_seek_gen,
+          my_track_gen,
+        )
+        need_segment = next_ns
       }
       None => {
         if audio_eof {

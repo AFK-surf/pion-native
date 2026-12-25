@@ -1627,3 +1627,468 @@ test "open_bytes and select_subtitles load cues asynchronously without blocking"
   p.close()
   assert_true(wait_workers_zero(2000))
 }
+
+test "AudioLine pure table: small holes, PTS drift, 85s hole, overlap, late start, MPEG-TS, discontinuity" {
+  // 1. 60 ms small hole every second for 10 minutes (600 s): error stays <= 20 ms.
+  let l1 = AudioLine::new(48000)
+  l1.reset(0L)
+  let mut padded_count = 0
+  for sec in 0..<600 {
+    let base = sec.to_int64() * 1000000L + 60000L
+    // 47 frames of 20 ms (960 samples) = 940 ms per second, leaving a 60 ms hole each second.
+    for k in 0..<47 {
+      let pts = base + k.to_int64() * 20000L
+      match l1.step(pts, 960) {
+        AudioLineAction::Pad(n) => {
+          assert_true(n > 0L)
+          padded_count = padded_count + 1
+        }
+        AudioLineAction::Pass => ()
+        _ => panic("unexpected action in small-hole test")
+      }
+    }
+  }
+  assert_true(padded_count >= 599)
+  assert_true((l1.expected_us() - 600000000L).abs() <= 20000L)
+
+  // 2. +0.3% PTS drift over 60 s: error never exceeds 20 ms.
+  let l2 = AudioLine::new(48000)
+  l2.reset(0L)
+  let mut drift_pads = 0
+  for k in 0..<3000 {
+    let pts = (k.to_int64() * 20060L)
+    match l2.step(pts, 960) {
+      AudioLineAction::Pad(_) => drift_pads = drift_pads + 1
+      AudioLineAction::Pass => ()
+      _ => panic("unexpected action in drift test")
+    }
+    assert_true((l2.expected_us() - (pts + 20000L)).abs() <= 25000L)
+  }
+  assert_true(drift_pads >= 5)
+
+  // 3. 85 s hole (5 s -> 90 s): padded with silence, never jumps.
+  let l3 = AudioLine::new(48000)
+  l3.reset(0L)
+  for k in 0..<250 {
+    let _ = l3.step(k.to_int64() * 20000L, 960)
+  }
+  match l3.step(90000000L, 960) {
+    AudioLineAction::Pad(sil) => assert_eq(sil, 85L * 48000L)
+    _ => panic("expected Pad for 85s hole")
+  }
+  assert_eq(l3.expected_us(), 90020000L)
+
+  // 4. 30 ms overlap trims 1440 samples; full-frame overlap trims all samples.
+  let l4 = AudioLine::new(48000)
+  l4.reset(1000000L)
+  match l4.step(970000L, 1920) {
+    AudioLineAction::Trim(t) => assert_eq(t, 1440)
+    _ => panic("expected Trim(1440) for 30ms overlap")
+  }
+  assert_eq(l4.expected_us(), 1010000L)
+  match l4.step(960000L, 960) {
+    AudioLineAction::Trim(t) => assert_eq(t, 960)
+    _ => panic("expected full-frame Trim(960)")
+  }
+  assert_eq(l4.expected_us(), 1010000L)
+
+  // 5. Late-starting audio (video at 0 s, audio starts at 2 s): Pad(96000).
+  let l5 = AudioLine::new(48000)
+  l5.reset(0L)
+  match l5.step(2000000L, 960) {
+    AudioLineAction::Pad(sil) => assert_eq(sil, 96000L)
+    _ => panic("expected Pad(96000) for 2s late start")
+  }
+  assert_eq(l5.expected_us(), 2020000L)
+
+  // 6. MPEG-TS starting at 1.4 s: reset(1.4s) + frame at 1.4s -> Pass.
+  let l6 = AudioLine::new(48000)
+  l6.reset(1400000L)
+  match l6.step(1400000L, 960) {
+    AudioLineAction::Pass => ()
+    _ => panic("expected Pass for MPEG-TS 1.4s start")
+  }
+  assert_eq(l6.expected_us(), 1420000L)
+
+  // 7. Backward jump > 1 s and forward jump > 10 min -> Reset.
+  let l7 = AudioLine::new(48000)
+  l7.reset(5000000L)
+  match l7.step(3000000L, 960) {
+    AudioLineAction::Reset(ts) => assert_eq(ts, 3000000L)
+    _ => panic("expected Reset for >1s backward jump")
+  }
+  match l7.step(700000000L, 960) {
+    AudioLineAction::Reset(ts) => assert_eq(ts, 700000000L)
+    _ => panic("expected Reset for >10min forward jump")
+  }
+}
+
+/// Build an MKV in memory with lossless PCM audio whose sample amplitude encodes its time
+/// (`sample_i16 = ((t_ms / 100) + 1) * 100`, capped at 30000) for exact audio-content verification.
+fn make_encoded_pcm_mkv(video_seconds : Int, audio_seconds : Int, fps : Int) -> Bytes {
+  let w = 32
+  let h = 32
+  let vcfg = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(w, h, fps),
+    encoder: "mpeg4",
+    bit_rate: 150000L,
+    options: [("g", "\{fps}"), ("bf", "0")],
+  }
+  let acfg = [ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), encoder: "pcm_s16le" }]
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "matroska",
+    video: Some(vcfg),
+    audio: acfg,
+  }
+  let wr = ok_ff(ffmpeg::Writer::open_memory(cfg), "Writer::open_memory encoded pcm")
+  let pic = Bytes::new(w * h * 4)
+  for f in 0..<(video_seconds * fps) {
+    let r = ((f * 5 + 30) % 240).to_byte()
+    let mut i = 0
+    while i < pic.length() {
+      pic[i] = r
+      pic[i + 1] = 100.to_byte()
+      pic[i + 2] = 180.to_byte()
+      pic[i + 3] = 255.to_byte()
+      i = i + 4
+    }
+    ok_ff(wr.write_video(pic), "write_video")
+  }
+  let total_ms = audio_seconds * 1000
+  let mut t_ms = 0
+  while t_ms < total_ms {
+    let chunk_ms = (total_ms - t_ms).min(20)
+    let n = (chunk_ms * 48000) / 1000
+    let pcm = Bytes::new(n * 4)
+    let bucket = (t_ms / 100) + 1
+    let v = (bucket * 100).min(30000)
+    let lo = (v & 255).to_byte()
+    let hi = ((v >> 8) & 255).to_byte()
+    for s in 0..<n {
+      pcm[s * 4] = lo
+      pcm[s * 4 + 1] = hi
+      pcm[s * 4 + 2] = lo
+      pcm[s * 4 + 3] = hi
+    }
+    ok_ff(wr.write_audio(pcm), "write_audio")
+    t_ms = t_ms + chunk_ms
+  }
+  let data = ok_ff(wr.finish_bytes(), "finish_bytes")
+  ok_ff(wr.close(), "close")
+  data
+}
+
+/// Look up `first_sample` at global `frame_idx` from `FakeAudioOut::records`.
+fn sample_at_frame(records : ImmArray[AudioWriteRecord], frame_idx : Int64) -> Option[Double] {
+  for rec in records {
+    if frame_idx >= rec.start_frame && frame_idx < rec.start_frame + rec.frames.to_int64() {
+      return Some(rec.first_sample.to_double())
+    }
+  }
+  None
+}
+
+/// Build an f32 stereo PCM frame of `n` samples filled with constant value `amp`.
+fn make_f32_const_pcm(n : Int, channels : Int, amp : Double) -> Bytes {
+  let out = Bytes::new(n * channels * 4)
+  let p = unsafe { bytes_data_ptr(out) }
+  for i in 0..<(n * channels) {
+    unsafe { ptr_write_f32(p, (i * 4).to_int64(), amp) }
+  }
+  let _ = out.length()
+  out
+}
+
+/// Feed a list of `(start_ms, end_ms)` audio ranges through `write_timed_audio_frame` + `FakeAudioOut`
+/// and return the sink so tests can inspect exact audio content at any frame index.
+fn run_timed_audio_ranges(ranges_ms : Array[(Int, Int)], init_reset_us : Option[Int64]) -> (FakeAudioOut, Int64) {
+  let bell = ok_ff(ffmpeg::Bell::new(), "Bell::new")
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 120000, latency_ms = 20, virtual_clock = true)
+  let asink = AudioSink::Fake(sink)
+  let core = Mutex::new(
+    PlayerCore::{
+      source: PlayerSource::Bytes(Bytes::new(0).to_imm()),
+      config: config_of(player_options()),
+      bell: bell,
+      has_video: true,
+      has_audio: true,
+      sample_rate: 48000,
+      channels: 2,
+      duration_us: None,
+      audio_stream_ids: [1],
+      subtitle_stream_ids: [],
+      closed: false,
+      user_playing: true,
+      buffering: false,
+      prebuffered: true,
+      ended: false,
+      failed: None,
+      rate: 1.0f,
+      volume: 1.0f,
+      audio_track: Some(1),
+      subtitle_track: None,
+      audio_track_gen: 0L,
+      sub_track_gen: 0L,
+      sub_worker_started: false,
+      cues: [],
+      video_start_us: Some(0L),
+      seek_gen: 0L,
+      pending_seek_us: None,
+      video_seek_gen: 0L,
+      audio_seek_gen: 0L,
+      video_need_show: false,
+      segments: [],
+      audio_drained_to_sys: false,
+      sys_base_mono_us: 0L,
+      sys_base_media_us: 0L,
+      sys_running: false,
+      last_position_us: 0L,
+      video_q: [],
+      video_q_bytes: 0L,
+      video_eof: false,
+      video_last_pts_us: 0L,
+      audio_q: [],
+      audio_q_us: 0L,
+      audio_eof: false,
+      audio_last_pts_us: 0L,
+      audio_written_any: false,
+      shown_any: true,
+      last_shown_pts_us: 0L,
+      dropped_frames: 0L,
+      repeated_frames: 0L,
+      preview_frames_queued: 0,
+      refine_aborted: 0,
+      video_reader: None,
+      audio_reader: None,
+    },
+  )
+  let line = AudioLine::new(48000)
+  if let Some(t0) = init_reset_us {
+    line.reset(t0)
+  }
+  let mut need_seg = true
+  for range in ranges_ms {
+    let (s_ms, e_ms) = range
+    let mut t_ms = s_ms
+    while t_ms < e_ms {
+      let chunk_ms = (e_ms - t_ms).min(20)
+      let n = (chunk_ms * 48000) / 1000
+      let bucket = (t_ms / 100) + 1
+      let amp = ((bucket * 100).min(30000)).to_double() / 32768.0
+      let af = ffmpeg::AudioFrame::{
+        pts_us: t_ms.to_int64() * 1000L,
+        duration_us: chunk_ms.to_int64() * 1000L,
+        sample_rate: 48000,
+        channels: 2,
+        samples: n,
+        pcm: make_f32_const_pcm(n, 2, amp),
+      }
+      let (ok, ns) = write_timed_audio_frame(core, bell, asink, None, line, need_seg, af, 48000, 2, 1.0f, 0L, -1L)
+      need_seg = ns
+      assert_true(ok)
+      t_ms = t_ms + chunk_ms
+    }
+  }
+  let clk = match sink.clock() {
+    Ok(c) => Some(c)
+    Err(_) => None
+  }
+  let last_pos = core.with_lock(fn(c) { c.clock_us(clk, sink.now_us(), None) })
+  let _ = bell.close()
+  (sink, last_pos)
+}
+
+test "real playback audio-content alignment: continuous file, 3s hole, 2s late start, 60ms small holes, 65s long hole" {
+  // 1. Real file (open_bytes) continuous 3s clip: verifies audio content matches position_us
+  //    within <= 40 ms (catches +100 ms `start_media_us` clock offset mutations).
+  let cont = make_encoded_pcm_mkv(3, 3, 10)
+  let s1 = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 500, latency_ms = 20, virtual_clock = true)
+  let p1 = ok_pl(Player::open_bytes(cont, PlayerOptions::{ ..player_options(), audio_sink: Some(s1) }), "open cont")
+  assert_true(wait_first_picture(p1, 2000) is Some(_))
+  ok_pl(p1.play(), "play cont")
+  for _ in 0..<180 {
+    s1.advance_us(10000L)
+    let _ = p1.picture()
+    unsafe { pion_ffmpeg_player_sleep_ms(1) }
+  }
+  let pos1 = p1.state().position_us
+  let clk1 = ok_str(s1.clock(), "clk1")
+  let v1 = sample_at_frame(s1.records(), clk1.position_frames).unwrap_or(-1.0)
+  // Expected bucket at pos1: ((pos1 / 100000) + 1).
+  let expected_b1 = (pos1 / 100000L).to_int() + 1
+  let got_b1 = (v1 * 32768.0 / 100.0 + 0.5).to_int()
+  assert_true((got_b1 - expected_b1).abs() <= 1)
+  // Also check exact bucket at 1.55s (mid-bucket 16, +/- 40ms stays bucket 16).
+  let v155 = sample_at_frame(s1.records(), 1550L * 48L).unwrap_or(-1.0)
+  assert_eq((v155 * 32768.0 / 100.0 + 0.5).to_int(), 16)
+  p1.close()
+  assert_true(wait_workers_zero(2000))
+
+  // 2. 3s hole (0..1s and 4..5s): silence at 2.5s, bucket 44 at 4.35s.
+  let (s2, _) = run_timed_audio_ranges([(0, 1000), (4000, 5000)], Some(0L))
+  assert_true(sample_at_frame(s2.records(), 2500L * 48L).unwrap_or(-1.0).abs() < 0.0001)
+  let v_after = sample_at_frame(s2.records(), 4350L * 48L).unwrap_or(-1.0)
+  assert_eq((v_after * 32768.0 / 100.0 + 0.5).to_int(), 44)
+
+  // 3. 2s late-starting audio (2..4s): silence at 0.5s, bucket 26 at 2.55s.
+  let (s3, _) = run_timed_audio_ranges([(2000, 4000)], Some(0L))
+  assert_true(sample_at_frame(s3.records(), 500L * 48L).unwrap_or(-1.0).abs() < 0.0001)
+  let v_late = sample_at_frame(s3.records(), 2550L * 48L).unwrap_or(-1.0)
+  assert_eq((v_late * 32768.0 / 100.0 + 0.5).to_int(), 26)
+
+  // 4. 60 ms small holes every 1 s for 6 s: bucket 56 at 5.55 s (zero accumulated drift).
+  let small_ranges : Array[(Int, Int)] = []
+  for sec in 0..<6 {
+    small_ranges.push((sec * 1000 + 60, (sec + 1) * 1000))
+  }
+  let (s4, _) = run_timed_audio_ranges(small_ranges, Some(0L))
+  let v_small = sample_at_frame(s4.records(), 5550L * 48L).unwrap_or(-1.0)
+  assert_eq((v_small * 32768.0 / 100.0 + 0.5).to_int(), 56)
+
+  // 5. >60s long hole (0..1s and 65..66s): silence at 10s (no jump to 65s), bucket 656 at 65.55s.
+  let (s5, _) = run_timed_audio_ranges([(0, 1000), (65000, 66000)], Some(0L))
+  assert_true(sample_at_frame(s5.records(), 10000L * 48L).unwrap_or(-1.0).abs() < 0.0001)
+  let v_long = sample_at_frame(s5.records(), 65550L * 48L).unwrap_or(-1.0)
+  let expected_long = (65550 / 100) + 1
+  assert_eq((v_long * 32768.0 / 100.0 + 0.5).to_int(), expected_long.min(300))
+}
+
+test "Feed playback aligns audio content through AudioLine" {
+  let media = make_encoded_pcm_mkv(3, 3, 10).to_imm()
+  let feed = ok_ff(ffmpeg::Feed::new(media.length().to_int64()), "Feed::new")
+  feed_all_bg(feed, media)
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 500, latency_ms = 20, virtual_clock = true)
+  let p = ok_pl(Player::open_feed(feed, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }), "open feed")
+  assert_true(wait_first_picture(p, 2000) is Some(_))
+  ok_pl(p.play(), "play feed")
+  for _ in 0..<180 {
+    sink.advance_us(10000L)
+    let _ = p.picture()
+    unsafe { pion_ffmpeg_player_sleep_ms(1) }
+  }
+  let v155 = sample_at_frame(sink.records(), 1550L * 48L).unwrap_or(-1.0)
+  assert_eq((v155 * 32768.0 / 100.0 + 0.5).to_int(), 16)
+  p.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "seek to duration or past EOF displays the final video frame (including shorter video)" {
+  // Normal 2s clip: seek(duration_us) and seek(3600s) both produce a New final frame.
+  let media = make_av_bytes(2, 20, true)
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let p = ok_pl(Player::open_bytes(media, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }), "open eof seek")
+  let f0_pts = match wait_first_picture(p, 2000) {
+    Some(f) => f.pts_us
+    None => panic("missing initial frame")
+  }
+  assert_true(f0_pts < 200000L)
+  let dur = p.state().duration_us.unwrap_or(2000000L)
+  ok_pl(p.seek(dur), "seek dur")
+  let f_end_pts = match wait_first_picture(p, 2000) {
+    Some(f) => f.pts_us
+    None => panic("missing final frame on seek(duration_us)")
+  }
+  assert_true(f_end_pts >= dur - 250000L)
+
+  // Seek back to 0, then seek(3600s) -> also shows final frame.
+  ok_pl(p.seek(0L), "seek 0")
+  let _ = wait_first_picture(p, 2000)
+  ok_pl(p.seek(3600000000L), "seek 3600s")
+  let f_far_pts = match wait_first_picture(p, 2000) {
+    Some(f) => f.pts_us
+    None => panic("missing final frame on seek(3600s)")
+  }
+  assert_true(f_far_pts >= dur - 250000L)
+  p.close()
+  assert_true(wait_workers_zero(2000))
+
+  // Shorter video (video 2s, audio 5s): seek(5s) still displays video's final frame near 2s.
+  let short_v = make_encoded_pcm_mkv(2, 5, 10)
+  let s2 = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let p2 = ok_pl(Player::open_bytes(short_v, PlayerOptions::{ ..player_options(), audio_sink: Some(s2) }), "open short_v")
+  let _ = wait_first_picture(p2, 2000)
+  ok_pl(p2.seek(5000000L), "seek 5s on 2s video")
+  let f_sv_pts = match wait_first_picture(p2, 2000) {
+    Some(f) => f.pts_us
+    None => panic("missing final frame on shorter-video seek")
+  }
+  assert_true(f_sv_pts >= 1500000L)
+  p2.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "audio sink stays paused while seek is in flight" {
+  // Directly exercise PlayerCore::sync_sink_paused while `video_seek_gen != seek_gen`:
+  // removing `|| self.is_seeking()` from `sync_sink_paused` makes this fail immediately.
+  let bell = ok_ff(ffmpeg::Bell::new(), "Bell::new")
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 0, virtual_clock = true)
+  let pcm = Bytes::new(4800 * 8)
+  let _ = ok_str(sink.write_f32_bytes(pcm), "write")
+  let core = PlayerCore::{
+    source: PlayerSource::Bytes(Bytes::new(0).to_imm()),
+    config: config_of(player_options()),
+    bell: bell,
+    has_video: true,
+    has_audio: true,
+    sample_rate: 48000,
+    channels: 2,
+    duration_us: Some(5000000L),
+    audio_stream_ids: [1],
+    subtitle_stream_ids: [],
+    closed: false,
+    user_playing: true,
+    buffering: false,
+    prebuffered: true,
+    ended: false,
+    failed: None,
+    rate: 1.0f,
+    volume: 1.0f,
+    audio_track: Some(1),
+    subtitle_track: None,
+    audio_track_gen: 0L,
+    sub_track_gen: 0L,
+    sub_worker_started: false,
+    cues: [],
+    video_start_us: Some(0L),
+    seek_gen: 2L,
+    pending_seek_us: Some(1000000L),
+    video_seek_gen: 1L,
+    audio_seek_gen: 2L,
+    video_need_show: true,
+    segments: [],
+    audio_drained_to_sys: false,
+    sys_base_mono_us: 0L,
+    sys_base_media_us: 1000000L,
+    sys_running: false,
+    last_position_us: 1000000L,
+    video_q: [],
+    video_q_bytes: 0L,
+    video_eof: false,
+    video_last_pts_us: 0L,
+    audio_q: [],
+    audio_q_us: 0L,
+    audio_eof: false,
+    audio_last_pts_us: 0L,
+    audio_written_any: false,
+    shown_any: true,
+    last_shown_pts_us: 0L,
+    dropped_frames: 0L,
+    repeated_frames: 0L,
+    preview_frames_queued: 0,
+    refine_aborted: 0,
+    video_reader: None,
+    audio_reader: None,
+  }
+  let asink = AudioSink::Fake(sink)
+  core.sync_sink_paused(asink)
+  sink.advance_us(100000L)
+  assert_eq(ok_str(sink.clock(), "clk seeking").position_frames, 0L)
+  // Once video_seek_gen catches up and target frame has landed, sink resumes and advances.
+  core.video_seek_gen = 2L
+  core.video_need_show = false
+  core.sync_sink_paused(asink)
+  sink.advance_us(80000L)
+  assert_true(ok_str(sink.clock(), "clk landed").position_frames > 1000L)
+  let _ = bell.close()
+}

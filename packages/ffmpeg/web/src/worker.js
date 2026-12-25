@@ -1,6 +1,7 @@
 // Runs FFmpeg away from the page. Messages in: { id, op, ... }; out: { id, result } or { id, error },
 // and { id, progress } on the way. One worker answers what the page shows, one plays and one exports.
 
+import { cardFor } from './card.js';
 import { FfmpegError, INVALID_DATA, loadFfmpeg, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
 import { openOutput } from './files.js';
 import { complete } from './edit.js';
@@ -54,11 +55,11 @@ async function probe(ff, blob, signal) {
     const config = info.video === null ? null : reader.config(info.video);
     if (reader.config(info.video ?? info.audio ?? 0).lengthGuessed) info.durationUs = null;
     if (config) {
-      const { matrix, primaries, transfer } = config;
+      const { matrix, fullRange, primaries, transfer } = config;
       const stream = info.streams[info.video];
       stream.onlyBrowser = !decodable.video; // nothing else can decode it
       // The pictures of HDR (HLG and PQ) are brought down to the range and the colours of others.
-      Object.assign(stream, HDR.includes(transfer) ? { matrix, hdr: { primaries, transfer } } : { matrix, primaries });
+      Object.assign(stream, HDR.includes(transfer) ? { matrix, hdr: { primaries, transfer } } : { matrix, fullRange, primaries });
     }
     info.durationUs ??= await lengthOf(ff, blob, signal);
     return { info, decodable, config };
@@ -117,8 +118,10 @@ async function picture({ media, blob, info, config, prefer }, use, what) {
 }
 
 const ops = {
-  async load() {
+  /** `draws`: `{ stream, prefer }` of what is likely to play, for which the graphics card is made ready. */
+  async load({ draws }) {
     const ff = await ffmpeg();
+    if (draws && draws.prefer.draw !== 'ffmpeg') cardFor(draws.stream, draws.prefer);
     return { version: ff.version(), license: ff.license() };
   },
 
@@ -196,7 +199,7 @@ const ops = {
     playheads.set(playback, playhead);
     try {
       const decoder = info.video === null || prefer.decode === 'ffmpeg' ? null : await decoderFor(info.streams[info.video], config);
-      await play(await ffmpeg(), { ...what, blob, info, edit: complete(edit, info.durationUs), decoder, playhead });
+      await play(await ffmpeg(), { ...what, prefer, blob, info, edit: complete(edit, info.durationUs), decoder, playhead });
     } finally {
       playheads.delete(playback);
     }

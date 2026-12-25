@@ -15,7 +15,7 @@ import { serve } from '../serve.mjs';
 const run = promisify(execFile);
 const ffmpeg = (...args) => run('ffmpeg', ['-v', 'error', '-y', ...args], { encoding: 'buffer', maxBuffer: 1 << 28 });
 const S = 1e6;
-let dir, server, chrome, page;
+let dir, server, chrome, page, withCard;
 
 // 6 s of moving bars and a tone that gets higher each second.
 const SOURCE = ['-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=25:d=6', '-f', 'lavfi', '-i', 'aevalsrc=0.4*sin(2*PI*t*(300+100*floor(t))):s=44100:d=6'];
@@ -89,7 +89,12 @@ before(async () => {
   ]);
   server = await serve(0, { '/media/': `${dir}/` });
   chrome = await launch();
-  page = await chrome.page(`http://localhost:${server.address().port}/test/engine.html`);
+  page = await enginePage(chrome);
+});
+
+/** The page of the tests in a Chrome of theirs. */
+async function enginePage(chrome) {
+  const page = await chrome.page(`http://localhost:${server.address().port}/test/engine.html`);
   await page.until(() => window.ready);
   await page.run(() => {
     window.engines = { browser: engine, ffmpeg: new Engine({ prefer: { decode: 'ffmpeg', encode: 'ffmpeg' } }), decoder: new Engine({ prefer: { encode: 'ffmpeg' } }) };
@@ -135,10 +140,11 @@ before(async () => {
       return new Blob([c.getImageData(0, 0, bitmap.width, bitmap.height).data]);
     };
   });
-});
+  return page;
+}
 
 after(async () => {
-  await chrome?.close();
+  await Promise.all([chrome?.close(), withCard?.then(({ chrome }) => chrome.close())]);
   server?.close();
   await rm(dir, { recursive: true, force: true });
 });
@@ -227,7 +233,7 @@ for (const [by, codec] of [['browser', 'h264'], ['ffmpeg', 'mpeg4']]) {
 }
 
 const OWN = {
-  aspect: 9 / 8, rotate: 1, look: 'film', zoom: 1.2, volume: 0.5, fadeInUs: 0.2 * S, fadeOutUs: 0.2 * S,
+  aspect: 9 / 8, rotate: 1, look: 'film', zoom: 1.2, volume: 0.5, fadeInUs: 0.2 * S, fadeOutUs: 0.1 * S,
   parts: [
     { startUs: 1 * S, endUs: 2.03 * S },
     { startUs: 2.03 * S, endUs: 3 * S, look: 'mono', brightness: 0.2, zoom: 2, center: { x: 0.3, y: 0.6 }, tilt: 10, volume: 1 },
@@ -1484,6 +1490,30 @@ test('pictures that are shown for long all come in time, though the decoder keep
   assert.ok(late.every((ms) => ms < 500), `${late}`);
 });
 
+test('a decoder that has only a few pictures does not stop where the sound lies behind them in the file', async () => {
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=120:d=2.5', ...SOURCE.slice(4), '-t', '2.5', '-c:v', 'mpeg4', '-q:v', '2', '-c:a', 'aac', join(dir, 'quick-mpeg4.mp4'));
+  await exported('quick-mpeg4.mp4', 'quick.mp4', {});
+  // Written as if the sound began later, then without the word on that: each sound lies almost 1 s behind its pictures.
+  await ffmpeg('-i', join(dir, 'quick.mp4'), '-itsoffset', '0.97', '-i', join(dir, 'quick.mp4'), '-map', '0:v', '-map', '1:a', '-c', 'copy', join(dir, 'later.mp4'));
+  const behind = await readFile(join(dir, 'later.mp4'));
+  behind.write('free', behind.lastIndexOf('edts'));
+  await writeFile(join(dir, 'behind.mp4'), behind);
+  for (const most of [4, 8]) {
+    const r = await runWithCard(async (most) => {
+      const engine = faulty({ draw: 'card' });
+      const media = await engine.open(await bytes('behind.mp4'));
+      engine.fail('player', { fault: 'few', most });
+      let pictures = 0;
+      const playback = media.play({}, { onPicture: (picture) => (picture.close(), pictures++) });
+      const how = await Promise.race([playback.done, new Promise((resolve) => setTimeout(resolve, 20000, 'stopped'))]);
+      const { copied } = await engine.counts('player');
+      engine.close();
+      return { how, pictures, copied };
+    }, most);
+    assert.ok(r.how === 'ended' && r.pictures > 40 && r.copied === 0, `with ${most}: ${JSON.stringify(r)}`);
+  }
+});
+
 test('a decoder starts over only with a key picture that nothing behind refers past', async () => {
   await browserFile();
   const [whole, open] = await withFfmpeg('h264.mp4', async (ff, blob, config) => {
@@ -1912,14 +1942,70 @@ test('the page says how many bits a second the picture may have', async () => {
   assert.deepEqual(said.bad, Array(12).fill('bad-edit'));
 });
 
-test('the colours go by what the file names, not by what the browser says', async () => {
-  // Two halves, so that a wrong matrix shows and the edges do not count.
+// Two halves, so that a wrong matrix shows and the edges do not count. Named SMPTE 170M, as all of ours that are this small.
+let halves;
+const halvesFile = () => (halves ??= (async () => {
   await ffmpeg('-f', 'lavfi', '-i', 'color=red:s=640x360:r=25:d=1', '-vf', 'drawbox=w=320:c=0x00c000:t=fill', '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'halves-mpeg4.mp4'));
-  await exported('halves-mpeg4.mp4', 'halves.mp4', {}); // named SMPTE 170M, as all of ours that are this small
+  return exported('halves-mpeg4.mp4', 'halves.mp4', {});
+})());
+
+test('the colours go by what the file names, not by what the browser says', async () => {
+  await halvesFile();
   const [plain, wrong] = [await exported('halves.mp4', 'named.mp4', {}), await exported('halves.mp4', 'misnamed.mp4', {}, {}, { fault: 'misnamed' })];
   assert.deepEqual([wrong.decodedBy, wrong.fellBack, wrong.video.color_space], ['browser', null, 'smpte170m']);
   const off = difference(await still(wrong.path, 0.5), await still(plain.path, 0.5), 3);
   assert.ok(off < 2, `the pictures differ by ${off}`);
+});
+
+test('strong colours are those of an export, also where only the container names them or nothing does', async () => {
+  await halvesFile();
+  const again = (name, matrix, ...args) => ffmpeg('-i', join(dir, 'halves.mp4'), '-c', 'copy', '-bsf:v', `h264_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=${matrix}`, ...args, join(dir, name));
+  const unknown = ['-color_primaries', 'unknown', '-color_trc', 'unknown'];
+  await Promise.all([
+    again('halves-container.mp4', 2, '-color_primaries', 'smpte170m', '-color_trc', 'smpte170m', '-colorspace', 'smpte170m'),
+    again('halves-unnamed.mp4', 2, ...unknown, '-colorspace', 'unknown'),
+    again('halves-matrix.mp4', 6, ...unknown, '-colorspace', 'smpte170m'),
+  ]);
+  for (const name of ['halves.mp4', 'halves-container.mp4', 'halves-unnamed.mp4', 'halves-matrix.mp4']) {
+    const found = await runWithCard(async (name) => {
+      const out = [];
+      for (const draw of ['card', 'ffmpeg']) {
+        const engine = faulty({ draw });
+        const media = await engine.open(await bytes(name));
+        const c = new OffscreenCanvas(640, 360).getContext('2d');
+        c.drawImage(await media.frame(0.5e6, {}), 0, 0);
+        const { drawn } = await engine.counts('screen');
+        engine.close();
+        out.push({ drawn, colours: [100, 540].map((x) => [...c.getImageData(x, 180, 1, 1).data].slice(0, 3)) });
+      }
+      return out;
+    }, name);
+    const [card, ff] = found;
+    assert.deepEqual([card.drawn > 0, ff.drawn], [true, 0], name);
+    const off = Math.max(...card.colours.flat().map((value, i) => Math.abs(value - ff.colours.flat()[i])));
+    assert.ok(off <= 4, `${name}: ${JSON.stringify(found)}`);
+  }
+  // Where the browser goes by another matrix all the same, as Safari does, FFmpeg makes the pictures.
+  const [frames, played, drawn, off] = await runWithCard(async () => {
+    const engine = faulty({ draw: 'card' });
+    const media = await engine.open(await bytes('halves.mp4'));
+    for (const who of ['screen', 'player']) engine.fail(who, { fault: 'misnamed' });
+    const c = new OffscreenCanvas(640, 360).getContext('2d', { willReadFrequently: true });
+    const [frames, played] = [[], []];
+    const look = (picture, all) => {
+      c.drawImage(picture, 0, 0);
+      picture.close();
+      all.push([100, 540].flatMap((x) => [...c.getImageData(x * (c.canvas.width / 640), 180, 1, 1).data].slice(0, 3)));
+    };
+    for (const us of [0, 0.5e6]) look(await media.frame(us, {}), frames);
+    const how = await media.play({}, { onPicture: (picture) => look(picture, played) }).done;
+    const counts = await Promise.all(['screen', 'player'].map((who) => engine.counts(who)));
+    engine.close();
+    const off = Math.max(...[...frames, ...played].flatMap((all) => all.map((value, i) => Math.abs(value - [0, 193, 0, 253, 0, 0][i]))));
+    return [frames.length, how === 'ended' && played.length > 0, counts.map((c) => c.drawn), off];
+  });
+  assert.deepEqual([frames, played, drawn], [2, true, [0, 0]]);
+  assert.ok(off <= 6, `${off}`);
 });
 
 test('a file that names no matrix, or one that FFmpeg cannot turn into another, is shown and exported all the same', async () => {
@@ -2023,4 +2109,130 @@ test('plain video that the browser gives as RGB looks as it does otherwise', asy
     const off = Math.max(...due.map((x, i) => Math.abs(x - yuv[i])), Math.abs(last - due[0]));
     assert.ok(off <= 2, `${width}x${height} ${format} ${[r, g, b]}: ${yuv} instead of ${due}`);
   }
+});
+
+/** Runs `f` where there is WebGL, which the processor stands in for: the engine draws there when it is told to. */
+const runWithCard = async (f, ...values) => {
+  withCard ??= launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] }).then(async (chrome) => ({ chrome, page: await enginePage(chrome) }));
+  return (await withCard).page.run(f, ...values);
+};
+
+test('what the graphics card draws looks as FFmpeg makes it, and is never copied', async () => {
+  await browserFile();
+  const two = { parts: [{ startUs: 0, endUs: 2e6 }, { startUs: 4e6, endUs: 5e6, look: 'warm', zoom: 1.5 }] };
+  const cases = [
+    ...['film', 'warm', 'cool', 'fade', 'mono'].map((look) => [{ look }]),
+    [{}], [{ brightness: 0.4, contrast: 1.4 }], [{ saturation: 0.3, warmth: -0.8 }], [{ rotate: 1, flip: true }], [{ rotate: 3 }],
+    [{ aspect: 9 / 16, zoom: 1.5, center: { x: 0.2, y: 0.9 } }], [{ tilt: 12, aspect: 1 }], [two, 1e6], [two, 2.5e6],
+    [{ fadeInUs: 2e6 }, 0.52e6], [{ fadeOutUs: 1e6 }, 5.6e6],
+    // Fades that begin and end between two frames, and one shorter than a frame.
+    [{ fadeOutUs: 1e5 }, 5.9e6], [{ fadeOutUs: 1e5 }, 5.94e6], [{ fadeInUs: 1e4 }, 0], [{ fadeInUs: 1e4 }, 0.04e6],
+  ].map(([edit, us = 1.5e6]) => ({ edit, us }));
+  const r = await runWithCard(async (cases) => {
+    const out = [];
+    const of = (draw) => faulty({ draw });
+    const engines = [of('card'), of('ffmpeg')];
+    const media = [];
+    for (const engine of engines) media.push(await engine.open(await bytes('h264.mp4')));
+    for (const { edit, us } of cases) for (const box of [{}, { maxWidth: 320, maxHeight: 320 }]) {
+      const [a, b] = await Promise.all(media.map((m) => m.frame(us, { edit, ...box })));
+      const size = [a.width, a.height, b.width, b.height];
+      const [x, y] = await Promise.all([a, b].map(async (bitmap) => new Uint8Array(await pixels(bitmap).arrayBuffer())));
+      let sum = 0;
+      for (let i = 0; i < x.length; i++) sum += Math.abs(x[i] - y[i]);
+      out.push({ size, off: (sum / x.length) * (4 / 3) });
+    }
+    const counts = await Promise.all(engines.map((engine) => engine.counts('screen')));
+    engines.forEach((engine) => engine.close());
+    return { out, counts };
+  }, cases);
+  r.out.forEach(({ size, off }, i) => {
+    const what = `${JSON.stringify(cases[i >> 1])}${i % 2 ? ', small' : ''}`;
+    assert.deepEqual(size.slice(0, 2), size.slice(2), what);
+    // Of a smaller picture FFmpeg has the colours, unlike the light, at half its size.
+    assert.ok(off < (i % 2 ? 3.5 : 1), `${what}: the pictures differ by ${off}`);
+  });
+  const [card, ff] = r.counts;
+  assert.deepEqual([card.copied, card.drawn, ff.drawn], [0, 2 * cases.length, 0]);
+  assert.ok(ff.copied > 0);
+});
+
+/** What plays, picture by picture, drawn as `draw` says; `gone`: the graphics card goes away after so many. */
+const drawn = (name, edit, draw, gone = null) => runWithCard(async (name, edit, draw, gone) => {
+  const engine = faulty({ draw });
+  const media = await engine.open(await bytes(name));
+  if (gone !== null) engine.fail('player', { fault: 'gone', after: gone });
+  const [at, lights] = [[], []];
+  const c = new OffscreenCanvas(16, 9).getContext('2d', { willReadFrequently: true });
+  c.imageSmoothingQuality = 'high'; // all of the picture counts
+  const playback = media.play(edit, {
+    maxWidth: 320, maxHeight: 320,
+    onPicture(picture, us) {
+      c.drawImage(picture, 0, 0, 16, 9);
+      picture.close();
+      at.push(us);
+      lights.push(Math.round(c.getImageData(0, 0, 16, 9).data.reduce((sum, v) => sum + v, 0) / (16 * 9 * 4) * (4 / 3) - 85));
+    },
+  });
+  const how = await playback.done;
+  const { decoded, copied, drawn } = await engine.counts('player');
+  engine.close();
+  return { how, at, lights, decoded, copied, drawn };
+}, name, edit, draw, gone);
+
+test('what plays is drawn on the graphics card, as light as FFmpeg makes it', async () => {
+  await browserFile();
+  const edit = { parts: [{ startUs: 0, endUs: S }, { startUs: 3 * S, endUs: 4 * S, speed: 2, fadeInUs: 0.2 * S }], fadeInUs: 0.4 * S, look: 'fade' };
+  const [card, ff] = [await drawn('h264.mp4', edit, 'card'), await drawn('h264.mp4', edit, 'ffmpeg')];
+  assert.deepEqual([card.how, card.copied, ff.drawn], ['ended', 0, 0]);
+  assert.ok(card.drawn >= card.at.length && card.at.length > 3, `${card.at.length} of ${card.drawn}`);
+  assert.ok(card.at.every((us, i) => us % 40000 === 0 && (i === 0 || us > card.at[i - 1])), `${card.at}`);
+  let both = 0;
+  ff.at.forEach((us, i) => {
+    const same = card.at.indexOf(us);
+    if (same < 0) return; // left out on a busy machine
+    both++;
+    assert.ok(Math.abs(card.lights[same] - ff.lights[i]) <= 12, `at ${us}: ${card.lights[same]} and ${ff.lights[i]}`);
+  });
+  assert.ok(both > 3, `${both}`);
+});
+
+test('a graphics card that goes away is replaced by FFmpeg, and nothing is black', async () => {
+  await browserFile();
+  const r = await drawn('h264.mp4', { parts: [{ startUs: 0, endUs: 2 * S }] }, 'card', 12);
+  assert.equal(r.how, 'ended');
+  assert.ok(r.copied > 0 && r.drawn === 12, `${r.copied} ${r.drawn}`);
+  assert.ok(r.at.at(-1) > 1.5 * S && r.at.every((us, i) => i === 0 || us > r.at[i - 1]), `${r.at}`);
+  assert.ok(r.lights.every((light) => light > 10), `${r.lights}`);
+  const still = await runWithCard(async () => {
+    const engine = faulty({ draw: 'card' });
+    const media = await engine.open(await bytes('h264.mp4'));
+    await media.frame(0);
+    engine.fail('screen', { fault: 'gone', after: 0 });
+    const data = new Uint8Array(await pixels(await media.frame(1e6)).arrayBuffer());
+    const again = await media.frame(2e6, { edit: { look: 'film' } });
+    const { copied, drawn } = await engine.counts('screen');
+    engine.close();
+    return { light: data.reduce((sum, v, i) => (i % 4 === 3 ? sum : sum + v), 0) / (data.length * 0.75), width: again.width, copied, drawn };
+  });
+  assert.ok(still.light > 40, `${still.light}`);
+  assert.deepEqual([still.width, still.copied, still.drawn], [640, 2, 1]);
+});
+
+test('the graphics card is left alone where it is slow, and with what it cannot show', async () => {
+  await browserFile();
+  const drawn = async (cases) => {
+    const out = [];
+    for (const [name, prefer] of cases) {
+      const engine = faulty(prefer);
+      const media = await engine.open(await bytes(name));
+      const { width } = await media.frame(0);
+      out.push([name, width > 0, (await engine.counts('screen')).drawn]);
+      engine.close();
+    }
+    return out;
+  };
+  assert.deepEqual(await page.run(drawn, [['h264.mp4', {}]]), [['h264.mp4', true, 0]]);
+  const found = await runWithCard(drawn, [['h264.mp4', { draw: 'ffmpeg' }], ['hlg.webm', { draw: 'card' }], ['mpeg4.mp4', { draw: 'card' }]]);
+  assert.deepEqual(found, [['h264.mp4', true, 0], ['hlg.webm', true, 0], ['mpeg4.mp4', true, 0]]);
 });

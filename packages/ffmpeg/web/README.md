@@ -40,18 +40,19 @@ const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, sig
 | `media.export(edit, { shortSide, videoBitRate, handle, onProgress, signal })` | `file`, `bytes`, `lengthUs`, `width`, `height`, `ms`, `decodedBy`, `encodedBy`, `storedIn`, `fellBack` (at what a codec of the browser failed, so that another way was taken, or null), `release()`; one at a time |
 | `media.close()`, `engine.close()` | what is used after that throws `closed` |
 
-**Playing**: `onPicture(picture, atUs, { width, height })` gets each picture when it is due, a `VideoFrame` (an
-`ImageBitmap` where the browser has none), and **has to `close()` it**, else the browser soon gives no more. The engine makes the sound, whose clock the pictures
-follow. Where making them cannot keep up, the sound goes on and pictures are left out, but one still comes every
-half a second or so (every key picture where FFmpeg decodes and that alone takes too long), and the last one is
-waited for at the end, for two seconds at most. They can then be late: by a fifth to a third of a second where a
-device needs nine times as long as the video has. Both wait only when there is no sound, or in a video without any no
-picture, and in one more case, so that **pictures are about a second late at most**: where the browser decodes more
-slowly than the video plays and there was no key picture for two seconds to go on with (few key pictures, a single one,
-open GOPs), sound and pictures stop until those have caught up, and the state is `waiting`. A `Playback` has `pause()`, `resume()`, `stop()`,
-`positionUs`, `state` (`waiting`, `playing`, `paused`, `ended`, `stopped`; `onState` hears of each change)
-and `done`, a promise of `ended` or `stopped`. Call `play` in a click: until there was one, browsers keep a
-page silent and the state stays `waiting`. For an edit that changed, play again from `positionUs`.
+**Playing**: `onPicture(picture, atUs, { width, height })` gets each picture when it is due, an `ImageBitmap` or
+a `VideoFrame`, and **has to `close()` it**, else the memory for pictures soon runs out. Both can be drawn on a
+canvas. The engine makes the sound, whose clock the pictures follow. Where making them cannot keep up, the sound
+goes on and pictures are left out, but one still comes every half a second or so (every key picture where FFmpeg
+decodes and that alone takes too long), and the last one is waited for at the end, for two seconds at most. They can
+then be late: by a fifth to a third of a second where a device needs nine times as long as the video has. Both wait
+only when there is no sound, or in a video without any no picture, and in one more case, so that **pictures are about
+a second late at most**: where the browser decodes more slowly than the video plays and there was no key picture for
+two seconds to go on with (few key pictures, a single one, open GOPs), sound and pictures stop until those have caught
+up, and the state is `waiting`. A `Playback` has `pause()`, `resume()`, `stop()`,
+`positionUs`, `state` (`waiting`, `playing`, `paused`, `ended`, `stopped`; `onState` hears of each change) and
+`done`, a promise of `ended` or `stopped`. Call `play` in a click: until there was one, browsers keep a page
+silent and the state stays `waiting`. For an edit that changed, play again from `positionUs`.
 
 Times are microseconds. Where there is an edit they are times of the edited video, else of the file.
 
@@ -131,8 +132,14 @@ These were tried on `test/smoke.html`:
 **Playing goes by the clock of the sound.** Without a click, or where there is no device for the sound, Firefox
 keeps that clock still, and the playback stays `waiting` until it is stopped.
 
-A frame and what is played go through the same filters as an export. Everything runs in workers: one for
-single pictures, one for playing, one for exports.
+**The graphics card**: frames, thumbnails and what plays are drawn with WebGL 2 from the picture of the browser's
+decoder (`src/card.js`), without a copy into FFmpeg's memory. An export goes through FFmpeg's filters. Both come out the
+same, but for rounding and for sharp edges where the size changes: the place, the fades and the values of the
+colour filters come from the same code (`src/edit.js`), and FFmpeg itself works out the tables of the colour
+filters. FFmpeg's filters make the pictures where FFmpeg decodes, for HDR and other wide colours, without WebGL 2 or
+with one that is slow, and from the moment on at which the card fails. `prefer: { draw: 'ffmpeg' }` always takes them.
+
+Everything runs in workers: one for single pictures, one for playing, one for exports.
 
 A file that does not say how long it is, as browsers record them, is read once as a whole by `open`, without
 decoding it, for the last time it holds.

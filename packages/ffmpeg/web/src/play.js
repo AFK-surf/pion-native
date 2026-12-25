@@ -1,8 +1,10 @@
 // The making of what plays: an export's pictures and sound, only that they go to the page and no file.
 
-import { audioFilters, frameStartUs, jobParts, SOUND_RATE, videoFilters } from './edit.js';
+import { cardFor, Painter } from './card.js';
+import { audioFilters, frameNumberAt, frameStartUs, jobParts, SOUND_RATE, videoFilters } from './edit.js';
 import { AHEAD_US, APART_US, Pace } from './pace.js';
 import { toPicture } from './preview.js';
+import { Timeline } from './timeline.js';
 import { Pump } from './transcode.js';
 
 // The first picture is shown from the start on, however late it begins: it is waited for longer, with
@@ -17,11 +19,19 @@ const SCALER = 'bilinear'; // less work than an export's, and each picture is go
  * `tell({ sound: [samples of each channel] })`, `tell({})`, each with `picturesUntilUs`, `soundUntilUs` and `held`: whether
  * the clock is to stand still until the pictures have caught up.
  */
-export async function play(ff, { blob, info, edit, size, decoder, hasSound, fromNumber, playhead, signal, tell }) {
+export async function play(ff, { blob, info, edit, size, prefer = {}, decoder, hasSound, fromNumber, playhead, signal, tell }) {
   const stream = info.video === null ? null : info.streams[info.video];
   const fromUs = frameStartUs(size, fromNumber);
   playhead.us = Math.max(playhead.us, fromUs);
   const parts = jobParts(stream, edit, size, { fromUs, scaler: SCALER });
+  const card = decoder === null || prefer.draw === 'ffmpeg' ? null : cardFor(stream, prefer);
+  const timeline = card && new Timeline({ parts, edit, size, fromNumber });
+  let tables = null; // the job in which FFmpeg says what the colour filters do
+  const openTables = () => (tables ??= ff.openJob(blob, null, {
+    parts: [{ startUs: 0, endUs: 1, speed: 1 }], video: true, audio: false, decodeOutside: true, encodeOutside: true,
+    width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: '',
+  }));
+  const painter = card && new Painter(card, stream, openTables);
   const job = ff.openJob(blob, null, {
     parts, video: stream !== null, audio: hasSound, decodeOutside: decoder !== null, encodeOutside: true,
     width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
@@ -45,11 +55,25 @@ export async function play(ff, { blob, info, edit, size, decoder, hasSound, from
   const pace = stream === null ? null : new Pace({ job, parts, fromUs, playhead, made: { pictures, sound, soundUntil: () => until(sound, pictures) }, hasRoom, isOutside: decoder !== null });
   const say = (what, move) => tell({ ...what, picturesUntilUs: until(pictures, sound), soundUntilUs: until(sound, pictures), held: (saidHeld = pace?.held ?? false) }, move);
 
+  // The next picture, as `job.pull` gives those of the filters.
+  const draw = () => {
+    // One that fades gives many. But a decoder has only so many pictures, and stops until some are drawn: where the
+    // sound lies behind them in the file, it would never come.
+    if (pictures.untilUs >= playhead.us + AHEAD_US && timeline.shown.length < 3) return null;
+    const next = timeline.take(playhead.moving ? frameNumberAt(size, playhead.us) : 0);
+    if (next === null) return timeline.isDone ? false : null;
+    const { picture, isNew, part, number, until, light } = next;
+    if (isNew) {
+      painter.load(picture);
+      picture.close(); // the decoder has only a few
+    }
+    return { number, until, picture: painter.paint(edit, parts[part].of, size, light) };
+  };
   let saidUs = fromUs;
   let saidHeld = false;
   const move = async () => {
     for (let n = 0; !pictures.ended; n++) {
-      const f = job.pull();
+      const f = timeline ? draw() : job.pull();
       if (f === null) {
         if (n > 0) pace.skipped = false;
         break;
@@ -58,9 +82,9 @@ export async function play(ff, { blob, info, edit, size, decoder, hasSound, from
         pictures.ended = true;
         break;
       }
-      Object.assign(pictures, { untilUs: Math.max(pictures.untilUs, frameStartUs(size, f.number + 1)), none: false, gap: false });
-      if (n > 0 && pace.skipped) continue; // the same again, in the place of those left out
-      const picture = await toPicture(ff, f, size, stream);
+      Object.assign(pictures, { untilUs: Math.max(pictures.untilUs, frameStartUs(size, f.until ?? f.number + 1)), none: false, gap: false });
+      if (n > 0 && pace.skipped && !timeline) continue; // the same again, in the place of those left out
+      const picture = f.picture ?? (await toPicture(ff, f, size, stream));
       say({ picture, atUs: frameStartUs(size, f.number) }, [picture]);
       saidUs = pictures.untilUs;
       pace.gave();
@@ -96,13 +120,15 @@ export async function play(ff, { blob, info, edit, size, decoder, hasSound, from
     return hasRoom();
   };
 
-  const pump = new Pump(ff, job, { decoder: stream === null ? null : decoder, stream, fps: size.fpsNum / size.fpsDen, signal, move, pace });
+  const pump = new Pump(ff, job, { decoder: stream === null ? null : decoder, stream, fps: size.fpsNum / size.fpsDen, signal, move, pace, timeline });
   playhead.bell = pump.bell;
   try {
     await pump.run();
     while (!pictures.ended || !sound.ended) await pump.settle();
   } finally {
     pump.close();
+    painter?.close();
+    tables?.close();
     job.close();
   }
 }

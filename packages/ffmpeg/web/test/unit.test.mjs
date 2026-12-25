@@ -8,6 +8,7 @@ import { complete, jobParts } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { Pace } from '../src/pace.js';
 import { Playback } from '../src/playback.js';
+import { Timeline } from '../src/timeline.js';
 import { serve } from '../serve.mjs';
 
 const S = 1e6;
@@ -340,7 +341,7 @@ test('when FFmpeg goes on for the browser, the sound stands still and it begins 
   playback.tick();
   makes[0].reject(Object.assign(new Error('decode'), { outside: 'decode' }));
   await soon();
-  assert.deepEqual([playback.state, makes[1].fromUs % 40000, makes[1].again], ['waiting', 0, true]);
+  assert.deepEqual([playback.state, makes[1].fromUs % 40000, makes[1].without], ['waiting', 0, ['decode']]);
   assert.ok(Math.abs(playback.positionUs - 0.28 * S) < 1, `${playback.positionUs}`);
   give(0, 0.5, { picturesUntilUs: 0.78 * S, soundUntilUs: 0.78 * S });
   await soon();
@@ -354,4 +355,44 @@ test('an address that is none is refused, and the server goes on', async () => {
   const status = (path) => new Promise((resolve, reject) => request({ port, path, agent: false }, (r) => resolve(r.resume().statusCode)).on('error', reject).end());
   assert.deepEqual([await status('/%zz'), await status('/README.md'), await status('/none')], [400, 200, 404]);
   server.close();
+});
+
+test('each picture is on screen from its own time to that of the next', () => {
+  const closed = [];
+  const picture = (ms) => ({ timestamp: ms * 1000, close: () => closed.push(ms) });
+  const size = { fpsNum: 25, fpsDen: 1 };
+  const timeline = (parts, edit = {}) => {
+    const all = complete({ parts, ...edit }, 100 * S);
+    return new Timeline({ parts: all.parts, edit: all, size, fromNumber: 0 });
+  };
+  const taken = (t) => {
+    const out = [];
+    for (let next; (next = t.take()) !== null; ) out.push([next.picture.timestamp / 1000, next.number, next.until, next.part]);
+    return out;
+  };
+  // The last one that begins by then is on screen where a part begins; the one behind it is told by the next.
+  let t = timeline([{ startUs: 0.1 * S, endUs: 0.3 * S }, { startUs: S, endUs: 1.4 * S, speed: 2 }]);
+  for (const ms of [0, 40, 80, 120, 200]) t.push(picture(ms));
+  assert.deepEqual(taken(t), [[80, 0, 1, 0], [120, 1, 3, 0]]);
+  assert.deepEqual(closed.splice(0), [0, 40, 80, 120]);
+  t.push(picture(320)); // behind the end
+  t.endPart();
+  for (const ms of [960, 1040, 1080, 1200]) t.push(picture(ms));
+  t.end();
+  assert.deepEqual(taken(t), [[200, 3, 5, 0], [960, 5, 6, 1], [1080, 6, 8, 1], [1200, 8, 10, 1]]);
+  assert.deepEqual([t.isDone, closed.splice(0).sort((a, b) => a - b)], [true, [200, 320, 960, 1040, 1080, 1200]]);
+  // A part whose first picture comes late begins with it.
+  t = timeline([{ startUs: 0, endUs: 0.2 * S }]);
+  t.push(picture(120));
+  t.end();
+  assert.deepEqual(taken(t), [[120, 0, 5, 0]]);
+  // One that fades comes again for each frame, but for those that are over; and nothing is left open.
+  t = timeline([{ startUs: 0, endUs: 0.4 * S }], { fadeInUs: 0.16 * S });
+  t.push(picture(0));
+  t.push(picture(320));
+  const lights = [t.take(), t.take(2), t.take(2), t.take(2)].map(({ number, until, light, isNew }) => [number, until, Math.round(light * 100), isNew]);
+  assert.deepEqual(lights, [[0, 1, 0, true], [2, 3, 50, false], [3, 4, 75, false], [4, 8, 100, false]]);
+  closed.length = 0;
+  t.close();
+  assert.deepEqual(closed, [0, 320]);
 });

@@ -2,7 +2,7 @@
 // the pictures are decoded and encoded by the browser where it can, else by FFmpeg.
 
 import { FfmpegError, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
-import { browserError, Decoder, decoderFor, encoderFor } from './codecs.js';
+import { browserError, isMadeRgb, Decoder, decoderFor, encoderFor } from './codecs.js';
 import { AUDIO_BIT_RATE, audioFilters, jobParts, lengthUs, videoBitRate, videoFilters } from './edit.js';
 
 // WebCodecs' names for pixel formats, and FFmpeg's.
@@ -50,12 +50,7 @@ export class Bell {
 /** Gives a picture of the browser's decoder to the filters of `job`; `hdr`, `matrix` and `onlyBrowser` are those of its stream. */
 export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, onlyBrowser }) {
   const { width, height } = picture.visibleRect;
-  // Firefox makes 8-bit RGB of all. Of HDR without a conversion: skies get bands, where FFmpeg keeps the 10 bits. Of others
-  // by BT.709 where the stream itself does not name another matrix, whatever the container says. That is right only for what
-  // is in BT.709, by its name or, without one, from 720 lines on; in others red turns orange, and more so with each export.
-  if (!onlyBrowser && /^(RGB|BGR)/.test(picture.format) && (hdr || (matrix === 2 ? height < 720 : matrix !== 1))) {
-    throw browserError('decode', new Error(hdr ? 'HDR in 8-bit RGB' : 'RGB of colours it may have guessed'));
-  }
+  isMadeRgb(picture, { hdr, matrix, onlyBrowser }); // throws where FFmpeg is to decode
   const format = FORMATS[picture.format] ? picture.format : 'RGBA'; // a surface with no format of its own
   const options = { layout: job.frame(FORMATS[format], width, height), rect: picture.visibleRect };
   if (format !== picture.format) options.format = format;
@@ -86,6 +81,11 @@ export function packed(heap, { planes }, { width, height }) {
   return out;
 }
 
+/** What the browser is told of the colours of FFmpeg's pictures, by FFmpeg's numbers. */
+export const spaceOf = (matrix, primaries) => ({
+  matrix: matrix === 1 ? 'bt709' : 'smpte170m', primaries: PRIMARIES[primaries] ?? 'bt709', transfer: 'bt709', fullRange: false,
+});
+
 /**
  * What the filters gave, as a picture of the browser. FFmpeg's planes lie anywhere in its memory; Safari's encoder
  * takes wrong colours from such a layout, so they are packed. Its primaries are those of `stream`, as in the file.
@@ -94,7 +94,7 @@ export function pictureOf(ff, f, size, stream, timestamp, duration) {
   const bytes = packed(ff.heap, f, size);
   return new VideoFrame(bytes, {
     format: 'I420', codedWidth: size.width, codedHeight: size.height, timestamp, duration, transfer: [bytes.buffer],
-    colorSpace: { matrix: f.matrix === 1 ? 'bt709' : 'smpte170m', primaries: PRIMARIES[stream.primaries] ?? 'bt709', transfer: 'bt709', fullRange: false },
+    colorSpace: spaceOf(f.matrix, stream.primaries),
   });
 }
 
@@ -118,8 +118,8 @@ export async function plan(info, config, size, prefer = {}) {
  * called whenever something may have come out of the filters; it takes that on and says whether there is
  * room for more. Whatever it waits for rings the `bell`.
  *
- * What plays also gives a `pace` (see pace.js), since it cannot wait for its pictures. What does not gives the `parts` of
- * the job.
+ * What plays also gives a `pace` (see pace.js), since it cannot wait for its pictures, and where the graphics card
+ * makes them the `timeline` that takes them in the place of the filters. What does not gives the `parts` of the job.
  */
 export class Pump {
   bell = new Bell();
@@ -129,8 +129,8 @@ export class Pump {
   part = 0;
   kept = 0; // how many of the pictures wait for the one behind them
 
-  constructor(ff, job, { decoder, stream, fps, signal, move, pace = null, parts = [] }) {
-    Object.assign(this, { ff, job, decoder, stream, fps, signal, move, pace, parts });
+  constructor(ff, job, { decoder, stream, fps, signal, move, pace = null, timeline = null, parts = [] }) {
+    Object.assign(this, { ff, job, decoder, stream, fps, signal, move, pace, timeline, parts });
     signal?.addEventListener('abort', this.bell.ring);
   }
 
@@ -175,10 +175,13 @@ export class Pump {
       const picture = pace ? pace.pick(this.pictures, rest, this.dec?.waiting ?? 0) : this.next(rest);
       if (picture !== null) {
         const began = performance.now();
-        try {
-          await push(this.ff, this.job, picture, picture.timestamp, picture.duration ?? 1e6 / this.fps, this.stream);
-        } finally {
-          picture.close();
+        if (this.timeline) this.timeline.push(picture);
+        else {
+          try {
+            await push(this.ff, this.job, picture, picture.timestamp, picture.duration ?? 1e6 / this.fps, this.stream);
+          } finally {
+            picture.close();
+          }
         }
         this.check();
         if (pace) {
@@ -230,12 +233,14 @@ export class Pump {
         this.pace?.read(packet, isTaken);
       } else if (step === STEP.PART) {
         if (this.dec !== null) await this.finishDecoding();
+        this.timeline?.endPart();
         this.pace?.nextPart();
         this.part++;
       }
     }
     if (this.dec !== null) {
       await this.finishDecoding();
+      this.timeline?.end();
       this.job.pushEnd();
     }
   }
@@ -264,6 +269,7 @@ export class Pump {
   close() {
     this.signal?.removeEventListener('abort', this.bell.ring);
     for (const picture of this.pictures) picture.close();
+    this.timeline?.close();
     this.dec?.close();
   }
 }

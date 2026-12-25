@@ -1,3 +1,4 @@
+import "dstate_sync"
 import "sqlite"
 import "fs_ops"
 import "seep"
@@ -28,13 +29,6 @@ fn fixture_bytes(n : Int, seed : Int) -> Bytes {
 fn identity(domain : seep::AppDomain, seed : Int) -> seep::DeviceIdentity {
   require_ok(seep::DeviceIdentity::generate(domain, fixture_bytes(32, seed), fixture_bytes(32, seed + 32),
     fixture_bytes(64, seed + 64)), "identity")
-}
-
-fn entropy(seed : Int) -> seep::ConnectionEntropy {
-  seep::ConnectionEntropy::{
-    random: fixture_bytes(32, seed), client_seed: fixture_bytes(64, seed + 32),
-    kem_randomness: fixture_bytes(32, seed + 96), ephemeral_randomness: fixture_bytes(32, seed + 128),
-  }
 }
 
 struct Group {
@@ -121,8 +115,21 @@ fn Group::connect(self : Group, left : Int, right : Int) -> Int {
   let stream = self.next_stream
   self.next_stream = stream + 1
   self.links.set(stream, (left, right))
-  self.event(right, seep::SeepEvent::Accepted(stream, entropy(37 + 4 * stream)))
-  self.event(left, seep::SeepEvent::Dialed(stream, self.ids[right].device_card().fingerprint(), entropy(39 + 4 * stream)))
+  let exporter = fixture_bytes(32, 37 + 4 * stream)
+  self.event(right, seep::SeepEvent::OpenStream(seep::StreamOpen::{
+    stream_id: stream,
+    outbound: false,
+    expected_fingerprint: None,
+    peer_tls_key: self.ids[left].device_card().tls_public_key(),
+    exporter_secret: exporter,
+  }))
+  self.event(left, seep::SeepEvent::OpenStream(seep::StreamOpen::{
+    stream_id: stream,
+    outbound: true,
+    expected_fingerprint: Some(self.ids[right].device_card().fingerprint()),
+    peer_tls_key: self.ids[right].device_card().tls_public_key(),
+    exporter_secret: exporter,
+  }))
   stream
 }
 
@@ -176,7 +183,7 @@ fn Group::scan(self : Group, node : Int) -> Unit {
 
 test "two Seep peers synchronize a real multichunk file" {
   let g = Group::new(2)
-  let bytes = fixture_bytes(5 * seep::chunk_size + 107, 21)
+  let bytes = fixture_bytes(5 * dstate_sync::fastcdc_avg_size + 107, 21)
   g.write(0, "document.bin", bytes)
   g.start()
   let _ = g.connect(0, 1)
@@ -187,9 +194,9 @@ test "two Seep peers synchronize a real multichunk file" {
 
 test "watch scan syncs modifications and rename, ignores excluded files, and archives deletion" {
   let g = Group::new(2)
-  let bytes = fixture_bytes(5 * seep::chunk_size + 107, 23)
+  let bytes = fixture_bytes(5 * dstate_sync::fastcdc_avg_size + 107, 23)
   let changed = bytes.slice(0, bytes.length())
-  changed[seep::chunk_size + 400] = 183.to_byte()
+  changed[dstate_sync::fastcdc_avg_size + 400] = 183.to_byte()
   g.write(0, ".seepignore", "*.local\n".to_bytes())
   g.write(0, "notes/rename.txt", "rename bytes".to_bytes())
   g.write(0, "large.bin", bytes)
@@ -282,7 +289,7 @@ test "three offline writers converge on identical conflicts without seeding dupl
 
 test "a receiver restores verified SQLite chunk progress across restart" {
   let g = Group::new(2)
-  let bytes = fixture_bytes(8 * seep::chunk_size + 83, 31)
+  let bytes = fixture_bytes(8 * dstate_sync::fastcdc_avg_size + 83, 31)
   let manifest = require_ok(seep::build_blob_manifest(bytes), "expected large-file manifest")
   g.write(0, "restart.bin", bytes)
   g.start()
@@ -291,7 +298,7 @@ test "a receiver restores verified SQLite chunk progress across restart" {
     g.hosts[1].engine.bitfield(manifest.digest) is Some(bits) && bits.has(0)
   })
   guard g.hosts[1].engine.bitfield(manifest.digest) is Some(bits) && bits.has(0) &&
-  !bits.has(manifest.chunks.length() - 1) else { panic("could not interrupt a partial transfer") }
+  !bits.has(manifest.chunk_count() - 1) else { panic("could not interrupt a partial transfer") }
   g.expect_missing(1, "restart.bin")
   let _ = g.links.remove(stream)
   g.cursor = g.queue.length()
@@ -299,7 +306,7 @@ test "a receiver restores verified SQLite chunk progress across restart" {
   host_result(g.hosts[1].close())
   g.hosts[1] = g.open(1)
   guard g.hosts[1].engine.bitfield(manifest.digest) is Some(restored) && restored.has(0) &&
-  !restored.has(manifest.chunks.length() - 1) else { panic("verified chunk was not restored from SQLite") }
+  !restored.has(manifest.chunk_count() - 1) else { panic("verified chunk was not restored from SQLite") }
   let _ = g.connect(0, 1)
   g.settle()
   g.expect(1, "restart.bin", bytes)
@@ -314,15 +321,15 @@ test "an index hit cannot seed unchecked bytes, and watcher overflow rescans fil
   g.start()
   let host = g.hosts[0]
   let manifest = require_ok(seep::build_blob_manifest(good), "expected seed manifest")
-  let request = seep::ChunkRequest::{digest: manifest.digest, index: 0, offset: 0}
-  if host_result(host.read_chunk(request, good.length())) != good { panic("indexed worktree read failed") }
+  let request = seep::ChunkRequest::{digest: manifest.digest, index: 0}
+  if host_result(host.read_chunk(request, 0L, good.length())) != good { panic("indexed worktree read failed") }
   g.write(0, "seed.txt", bad)
-  if host_result(host.read_chunk(request, good.length())).length() != 0 { panic("stale file was advertised") }
+  if host_result(host.read_chunk(request, 0L, good.length())).length() != 0 { panic("stale file was advertised") }
   guard host.entries.get("seed.txt") is Some(entry) else { panic("missing indexed worktree entry") }
   let current = require_ok(fs_ops::stat_ex_under(g.tree(0), "seed.txt"), "changed file stat")
   // Simulate a cache hit even though the disk bytes no longer match the manifest.
   host_result(host.save_file(IndexChange::Save(IndexedFile::{..entry, stamp: stamp(current)})))
-  if host_result(host.read_chunk(request, good.length())).length() != 0 { panic("hash mismatch escaped verification") }
+  if host_result(host.read_chunk(request, 0L, good.length())).length() != 0 { panic("hash mismatch escaped verification") }
   guard host_result(host.load_blob(manifest.digest)) is BlobUnavailable(_) else { panic("loaded a stale seed") }
 
   let new = "detected after overflow".to_bytes()
@@ -497,11 +504,26 @@ test "startup sweeps orphan publication files and preserves staged block files a
   g.close()
 }
 
-test "filesystem host rejects a peer advertising only seep 3" {
+test "filesystem host rejects a stream with mismatched session binding" {
   let g = Group::new(2)
   g.start()
-  require_ok(g.hosts[1].engine.set_alpn(["seep/3"]), "configure the legacy-only peer")
-  let stream = g.connect(0, 1)
+  let stream = g.next_stream
+  g.next_stream = stream + 1
+  g.links.set(stream, (0, 1))
+  g.event(1, seep::SeepEvent::OpenStream(seep::StreamOpen::{
+    stream_id: stream,
+    outbound: false,
+    expected_fingerprint: None,
+    peer_tls_key: g.ids[0].device_card().tls_public_key(),
+    exporter_secret: fixture_bytes(32, 11),
+  }))
+  g.event(0, seep::SeepEvent::OpenStream(seep::StreamOpen::{
+    stream_id: stream,
+    outbound: true,
+    expected_fingerprint: Some(g.ids[1].device_card().fingerprint()),
+    peer_tls_key: g.ids[1].device_card().tls_public_key(),
+    exporter_secret: fixture_bytes(32, 99),
+  }))
   let mut refused = false
   while g.cursor < g.queue.length() {
     let (node, effect) = g.queue[g.cursor]
@@ -510,11 +532,11 @@ test "filesystem host rejects a peer advertising only seep 3" {
       Write(id, bytes) => g.event(1 - node, seep::SeepEvent::BytesReceived(id, bytes))
       Close(_) => { refused = true; break }
       Fault(_, _) => ()
-      Authenticated(_, _) => panic("legacy peer was authenticated")
+      Authenticated(_, _) => panic("mismatched session binding was authenticated")
       _ => ()
     }
   }
-  if !refused || g.hosts[0].engine.protocol_version(stream).is_some() { panic("expected ALPN refusal") }
+  if !refused { panic("expected session binding refusal") }
   g.close()
 }
 

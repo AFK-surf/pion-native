@@ -1,371 +1,266 @@
-import "dstate_sync"
-import "iroh_endpoint"
-import "iroh_relay"
-import "mdns"
+import "crypto"
 import "netaddr"
+import "netwatch"
 import "quic"
-import "seep"
+import "seep_quic"
 import "udp"
 
-fn require[T, E](value : Result[T, E], operation : String) -> T {
-  match value {
-    Ok(v) => v
-    Err(_) => panic(operation)
-  }
+struct TestEntropy {
+  mut state : UInt64
 }
 
-struct FixtureEntropy {
-  mut seed : UInt64
-}
-
-impl quic::EntropySource for FixtureEntropy {
-  fn random_bytes(self : FixtureEntropy, length : Int) -> Bytes {
-    let out = Bytes::new(length)
-    for i in 0..<length {
-      self.seed = self.seed * 6364136223846793005UL + 1UL
-      out[i] = (self.seed >> 56).to_int().to_byte()
+impl quic::EntropySource for TestEntropy {
+  fn random_bytes(self : TestEntropy, len : Int) -> Bytes {
+    let out = Bytes::new(len)
+    let mut i = 0
+    while i < len {
+      self.state = self.state * 6364136223846793005UL + 1442695040888963407UL
+      out[i] = ((self.state >> 33) & 255UL).to_int().to_byte()
+      i = i + 1
     }
     out
   }
 }
 
-fn fixture_bytes(n : Int, tag : Int) -> Bytes {
-  let out = Bytes::new(n)
-  for i in 0..<n { out[i] = ((i + tag) & 255).to_byte() }
-  out
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond { panic("seep_p2p test failed: " + msg) }
 }
 
-fn device(domain : seep::AppDomain, tag : Int) -> seep::DeviceIdentity {
-  require(seep::DeviceIdentity::generate(domain, fixture_bytes(32, tag), fixture_bytes(32, tag + 32), fixture_bytes(64, tag + 64)), "device")
+fn now_ms() -> Int64 {
+  netwatch::monotonic_ns() / 1000000L
 }
 
-fn loopback(engine : seep::SeepEngine, tag : Int, relay_url : Option[String], rate : Int) -> Transport {
-  let key = require(iroh_endpoint::SecretKey::from_seed(fixture_bytes(32, tag)), "endpoint key")
-  let config = iroh_endpoint::EndpointConfig::{ ..iroh_endpoint::EndpointConfig::new(key, [alpn]), send_buffer_limit: 4096, relay_url }
-  require(Transport::bind(engine, config, FixtureEntropy::{seed: tag.to_int64().to_uint64()},
-    udp::SocketAddr::new(udp::IpAddr::localhost_v4(), 0), 0L, upload=rate, download=rate), "bind real UDP transport")
-}
-
-fn storage(node : Transport, now : Int64, payload : Bytes, written : Map[Int, Bytes]) -> Unit {
-  for effect in require(node.poll(now), "transport poll") {
-    match effect {
-      seep::SeepEffect::PersistDelta(token, _) | seep::SeepEffect::PersistState(token, _) |
-      seep::SeepEffect::PersistPartial(token, _, _) => node.submit(now, seep::SeepEvent::DurableAck(token, true))
-      seep::SeepEffect::PersistChunk(token, request, data) => {
-        written.set(request.index, data)
-        node.submit(now, seep::SeepEvent::DurableAck(token, true))
-      }
-      seep::SeepEffect::ReadChunk(token, request, count) => {
-        let start = request.index * seep::chunk_size + request.offset
-        node.submit(now, seep::SeepEvent::ChunkRead(token, payload.slice(start, start + count)))
-      }
-      seep::SeepEffect::LoadBlob(digest) => node.submit(now, seep::SeepEvent::BlobUnavailable(digest))
-      seep::SeepEffect::Fault(_, error) => panic(error.to_string())
-      _ => ()
-    }
+fn make_driver(
+  w : World,
+  seed_byte : Int,
+  now_us : Int64,
+  idle_ms : Int64 = 5000L,
+  keep_alive_ms : Int64 = 500L,
+  probe_servers : Array[netaddr::SocketAddr] = [],
+) -> NetDriver {
+  let seed = Bytes::new(32)
+  for i in 0..<32 { seed[i] = ((seed_byte + i * 7) & 255).to_byte() }
+  let secret = match seep_quic::SecretKey::from_seed(seed) {
+    Ok(k) => k
+    Err(_) => panic("secret key")
+  }
+  let ep_cfg = seep_quic::EndpointConfig::{
+    ..seep_quic::EndpointConfig::new(secret, ["seep/5"]),
+    path_keep_alive_ms: keep_alive_ms,
+    path_idle_timeout_ms: if idle_ms < 2000L { idle_ms } else { 2000L },
+    connection_idle_timeout_ms: idle_ms,
+    transport: quic::TransportParams::{
+      ..seep_quic::default_transport(),
+      max_idle_timeout: idle_ms.to_uint64(),
+    },
+    probe_servers: probe_servers,
+  }
+  let bind_addr = match udp::SocketAddr::parse("127.0.0.1:0") {
+    Some(a) => a
+    None => panic("parse loopback")
+  }
+  let ent = TestEntropy::{ state: (seed_byte.to_int64().to_uint64() + 1UL) * 0x9e3779b97f4a7c15UL }
+  match NetDriver::bind(w, NetConfig::new(ep_cfg), ent, bind_addr, now_us) {
+    Ok(d) => d
+    Err(e) => panic("bind driver: " + e.to_string())
   }
 }
 
-let test_relay : String = "https://relay.example.com"
+test "seep_p2p direct QUIC handshake, stream echo, and matching TLS keying material" (w : World) {
+  let mut now_us = now_ms() * 1000L
+  let a = make_driver(w, 1, now_us)
+  let b = make_driver(w, 2, now_us)
 
-fn relay_accept(server : iroh_relay::RelayServer, transport : Transport, id : Int) -> Unit {
-  let raw = "GET /relay HTTP/1.1\r\nHost: relay.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: iroh-relay-v2\r\n\r\n"
-  guard require(iroh_relay::parse_upgrade_request(raw.to_bytes()), "relay upgrade") is iroh_relay::UpgradeParse::Complete(request) else {
-    panic("incomplete relay upgrade")
+  let h_ab = match a.connect(w, now_us, b.addr(), "seep/5") {
+    Ok(h) => h
+    Err(e) => panic("connect: " + e.to_string())
   }
-  let _ = require(server.accept(0L, id, request, fixture_bytes(16, id), None, None), "accept relay")
-  let _ = require(transport.attach_relay(0L, test_relay, request.version), "attach relay")
-}
 
-fn relay_frames(server : iroh_relay::RelayServer, transport : Transport, id : Int, now : Int64) -> Unit {
-  while server.poll_transmit(now / 1000L, id) is Some(frame) {
-    let _ = require(transport.relay_receive(now, test_relay, frame), "receive relay frame")
-  }
-  while transport.relay_send(test_relay) is Some(frame) {
-    let _ = require(server.handle_message(now / 1000L, id, frame), "send relay frame")
-  }
-}
-
-fn devices() -> (seep::AppDomain, seep::DeviceIdentity, seep::DeviceIdentity, seep::SignedRoster) {
-  let profile = seep::SeepAppProfile::{app_id: "example-notes", major_version: 1, invite_prefix: "EXM3", legacy_invite_prefixes: []}
-  let domain = require(seep::AppDomain::new(profile), "domain")
-  let writer = device(domain, 1)
-  let reader = device(domain, 129)
-  let key = fixture_bytes(32, 194)
-  let roster = require(seep::SignedRoster::create(domain, fixture_bytes(32, 99), writer, key, fixture_bytes(32, 87), fixture_bytes(32, 88)), "roster")
-  let _ = require(roster.sign_admit(writer, reader.device_card(), fixture_bytes(32, 15), key, fixture_bytes(32, 16), fixture_bytes(32, 17)), "admit")
-  (domain, writer, reader, roster)
-}
-
-fn synchronize(payload : Bytes, blob : Bool, use_relay : Bool = false, rate : Int = 0, rebind : Bool = false, close_stream : Bool = false) -> Unit {
-  let (domain, writer, reader, roster) = devices()
-  let manifest = require(seep::build_blob_manifest(payload), "manifest")
-  let value = if blob {
-    dstate_sync::CellValue::BlobRef(require(manifest.blob_ref(), "blob ref"))
-  } else {
-    dstate_sync::CellValue::Str(payload.to_string())
-  }
-  let store = dstate_sync::SyncStore::new()
-  let actor = writer.device_card().actor_id()
-  let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, actor)
-  let clock = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2L, 2L, actor)
-  let _ = store.apply_local_entity("notes", dstate_sync::EntityLifecycle::live(birth))
-  let _ = store.apply_local_cell(dstate_sync::Cell::new("notes", "content", birth, clock, value))
-  let source_engine = require(seep::SeepEngine::new(domain, writer, roster, require(roster.open_epoch(writer), "writer epoch"), store), "source engine")
-  let target_engine = require(seep::SeepEngine::new(domain, reader, roster, require(roster.open_epoch(reader), "reader epoch"), dstate_sync::SyncStore::new()), "target engine")
-  let relay_url = if use_relay { Some(test_relay) } else { None }
-  let source = loopback(source_engine, 50, relay_url, rate)
-  let target = loopback(target_engine, 70, relay_url, rate)
-  let server = iroh_relay::RelayServer::new(iroh_relay::ServerConfig::default(), 29UL)
-  if use_relay {
-    relay_accept(server, source, 0)
-    relay_accept(server, target, 1)
-    for _ in 0..<4 {
-      relay_frames(server, source, 0, 0L)
-      relay_frames(server, target, 1, 0L)
-    }
-    if server.active_connection(source.addr().id) != Some(0) || server.active_connection(target.addr().id) != Some(1) {
-      panic("relay clients did not authenticate")
-    }
-  }
-  if blob { source.submit(0L, seep::SeepEvent::RegisterBlob(manifest, fixture_bytes(1, 7), true)) }
-  let direct = source.addr()
-  let destination = if use_relay { direct.with_addrs([]) } else {
-    // Learn the direct candidate from the discovery adapter, then dial by identity alone.
-    target.apply_discovery(0L, mdns::LookupOutput::Event(1, mdns::DiscoveryEvent::Discovered(
-      mdns::EndpointInfo::{endpoint_id: direct.id.to_bytes(), data: mdns::EndpointData::new(direct.addrs).with_relay_url(test_relay)},
-    )))
-    if target.peer_addrs(direct.id).length() == 0 { panic("mDNS candidate missing") }
-    iroh_endpoint::EndpointAddr::new(direct.id)
-  }
-  let stream = require(target.connect(0L, destination, writer.device_card().fingerprint()), "dial")
-  let written : Map[Int, Bytes] = Map::new()
-  let mut done_at = -1L
-  let mut rebound = false
-  for tick in 0..<30000 {
-    let now = tick.to_int64() * 1000L
-    storage(target, now, Bytes::new(0), written)
-    storage(source, now, payload, Map::new())
-    if rebind && !rebound && target_engine.protocol_version(stream).is_some() {
-      let before = require(target.socket.local_addr(), "old UDP bind")
-      let _ = require(target.rebind(now), "network rebind")
-      let after = require(target.socket.local_addr(), "new UDP bind")
-      if before.port == after.port { panic("UDP socket did not rebind") }
-      rebound = true
-    }
-    if use_relay {
-      relay_frames(server, source, 0, now)
-      relay_frames(server, target, 1, now)
-    }
-    if target_engine.snapshot().get_cell("notes", "content").is_some() &&
-    (!blob || written.length() == 3) && target_engine.is_stream_quiescent(stream) {
-      done_at = now
-      break
-    }
-  }
-  if rebind && !rebound { panic("network rebind was not exercised") }
-  if done_at < 0L { panic("sync did not quiesce; received chunks: " + written.length().to_string()) }
-  guard target_engine.snapshot().get_cell("notes", "content") is Some(cell) else { panic("target cell differs") }
-  match (cell.value, value) {
-    (dstate_sync::CellValue::Str(a), dstate_sync::CellValue::Str(b)) => if a != b { panic("inline bytes differ") }
-    (dstate_sync::CellValue::BlobRef(a), dstate_sync::CellValue::BlobRef(b)) => if a.digest != b.digest { panic("blob digest differs") }
-    _ => panic("target value type differs")
-  }
-  if target_engine.protocol_version(stream) != Some(seep::SeepVersion::V3_1) { panic("inner ALPN differs") }
-  if use_relay && (source.endpoint.stats().relay_rx == 0L || target.endpoint.stats().relay_rx == 0L) {
-    panic("relay received no QUIC packets")
-  }
-  if rate > 0 && done_at < (payload.length().to_int64() * 1000000L / rate.to_int64()) - 100000L {
-    panic("transfer finished before its byte allowance")
-  }
-  if !use_relay {
-    target.apply_discovery(done_at, mdns::LookupOutput::Event(1, mdns::DiscoveryEvent::Expired(direct.id.to_bytes())))
-    let cached = target.peer_addrs(direct.id)
-    if cached.length() != 1 || cached[0].to_string() != direct.addrs[0].to_string() {
-      panic("discovery expiry removed the authenticated address")
-    }
-    guard netaddr::SocketAddr::parse("127.0.0.1:9") is Some(other) else { panic("test candidate") }
-    let _ = require(target.remember(done_at, direct.with_addrs([other])), "replace pairing candidate")
-    if target.peer_addrs(direct.id).length() != 2 { panic("pairing refresh dropped the cached path") }
-  }
-  if close_stream {
-    close_rounds(source, target, writer.device_card().fingerprint(), payload, written, stream, done_at)
-  } else {
-    source.close(30000000L)
-    target.close(30000000L)
-  }
-  if blob {
-    for index in 0..<3 {
-      let start = index * seep::chunk_size
-      let end = if index == 2 { payload.length() } else { start + seep::chunk_size }
-      if written.get(index) != Some(payload.slice(start, end)) { panic("chunk differs") }
-    }
-  }
-}
-
-test "loopback UDP QUIC synchronizes an inline configuration over Seep 3.1" {
-  let mut text = ""
-  for _ in 0..<128 { text = text + "theme=dark; language=en\n" }
-  synchronize(text.to_bytes(), false)
-}
-
-test "loopback UDP QUIC persists every byte of a three-chunk blob under backpressure" {
-  synchronize(fixture_bytes(2 * seep::chunk_size + 117, 13), true)
-}
-
-test "Seep stream ingress limits every engine step to 64 KiB" {
-  if engine_input_size(131073) != 65536 { panic("oversized ingress") }
-}
-
-test "relay frames carry Seep 3.1 when the dial has no direct candidate" {
-  synchronize("relay configuration".to_bytes(), false, use_relay=true)
-}
-
-test "Seep 3.1 bulk transfer observes both stream byte budgets" {
-  synchronize(fixture_bytes(2 * seep::chunk_size + 117, 13), true, rate=131072, rebind=true)
-}
-
-test "token bucket refills monotonically and preserves fractional credit" {
-  let bucket = Bucket::new(3, 0L)
-  if bucket.allow(4096, 0L) != 1 { panic("initial burst") }
-  bucket.spend(1)
-  if bucket.allow(4096, 333333L) != 0 || bucket.allow(4096, 1L) != 0 { panic("early refill") }
-  if bucket.allow(4096, 333334L) != 1 { panic("lost fractional credit") }
-  bucket.spend(1)
-  if bucket.allow(4096, 9223372036854775807L) != 1 { panic("uncapped burst") }
-  if Bucket::new(0, 0L).allow(4096, 0L) != 4096 { panic("zero must be unlimited") }
-}
-
-fn close_rounds(source : Transport, target : Transport, fingerprint : Bytes, payload : Bytes, written : Map[Int, Bytes], first_stream : Int, done_at : Int64) -> Unit {
-  let empty = Bytes::new(0)
-  let source_chunks : Map[Int, Bytes] = Map::new()
-  let mut stream = first_stream
-  let mut now = done_at
-  for round in 0..<3 {
-    if round > 0 {
-      stream = require(target.connect(now, source.addr(), fingerprint), "redial on the same endpoints")
-      for _ in 0..<1000 {
-        now = now + 1000L
-        storage(target, now, empty, written)
-        storage(source, now, payload, source_chunks)
-        if target.engine.is_stream_quiescent(stream) { break }
-      }
-      if !target.engine.is_stream_quiescent(stream) { panic("redial did not synchronize") }
-    }
-    // Emit the engine's Close effect while keeping both endpoints and sockets alive.
-    target.step_engine(now, seep::SeepEvent::StreamClosed(stream))
-    for _ in 0..<1000 {
-      now = now + 1000L
-      storage(target, now, empty, written)
-      storage(source, now, payload, source_chunks)
-      if source.endpoint.connection_count() == 0 && target.endpoint.connection_count() == 0 { break }
-    }
-    assert_reclaimed(source)
-    assert_reclaimed(target)
-  }
-  target.close(now)
-  source.close(now)
-}
-
-fn assert_reclaimed(node : Transport) -> Unit {
-  if node.endpoint.connection_count() != 0 || node.sessions.length() != 0 || node.streams.length() != 0 {
-    panic("connection or stream retained")
-  }
-}
-
-fn empty_pair() -> (Transport, Transport, Bytes) {
-  let (domain, writer, reader, roster) = devices()
-  let source = require(seep::SeepEngine::new(domain, writer, roster, require(roster.open_epoch(writer), "writer epoch"), dstate_sync::SyncStore::new()), "source engine")
-  let target = require(seep::SeepEngine::new(domain, reader, roster, require(roster.open_epoch(reader), "reader epoch"), dstate_sync::SyncStore::new()), "target engine")
-  (loopback(source, 51, None, 0), loopback(target, 71, None, 0), writer.device_card().fingerprint())
-}
-
-test "Seep bilateral FIN reclaims the QUIC connection after each sync" {
-  synchronize("theme=dark".to_bytes(), false, close_stream=true)
-}
-
-test "QUIC peers that never open the Seep stream are reclaimed after ten seconds" {
-  let (receiver, peer, _) = empty_pair()
-  let _ = require(peer.endpoint.connect(0L, receiver.addr(), alpn), "dial only QUIC")
-  for tick in 0..<100 {
-    let now = tick.to_int64() * 100000L
-    let _ = require(peer.poll(now), "poll QUIC peer")
-    let _ = require(receiver.poll(now), "poll unopened connection")
-  }
-  guard receiver.sessions.keys().length() == 1 && receiver.sessions.get(receiver.sessions.keys()[0]) is Some(session) else {
-    panic("unopened QUIC session was not established")
-  }
-  if session.opened || session.authenticated { panic("unexpected Seep stream") }
-  let _ = require(receiver.poll(9999999L), "poll just before deadline")
-  if receiver.endpoint.connection_count() != 1 { panic("closed before deadline") }
-  let _ = require(receiver.poll(10500000L), "poll after deadline")
-  assert_reclaimed(receiver)
-  receiver.close(10500000L)
-  peer.close(10500000L)
-}
-
-test "a peer that withholds FIN cannot hold a closing Seep connection" {
-  let (source, target, fingerprint) = empty_pair()
-  let stream = require(target.connect(0L, source.addr(), fingerprint), "dial")
-  let mut ready_at = -1L
-  for tick in 0..<1000 {
-    let now = tick.to_int64() * 1000L
-    let _ = require(target.poll(now), "poll target")
-    let _ = require(source.poll(now), "poll source")
-    if target.streams.get(stream) is Some(handle) && target.sessions.get(handle) is Some(session) && session.authenticated {
-      ready_at = now
-      break
-    }
-  }
-  if ready_at < 0L { panic("session not authenticated") }
-  target.step_engine(ready_at, seep::SeepEvent::StreamClosed(stream))
-  let _ = require(target.poll(ready_at), "send FIN")
-  let _ = require(target.poll(ready_at + 1999999L), "poll while lingering")
-  if target.endpoint.connection_count() != 1 { panic("closed before FIN deadline") }
-  let _ = require(target.poll(ready_at + 2000000L), "poll at FIN deadline")
-  assert_reclaimed(target)
-  target.close(ready_at + 2000000L)
-  source.close(ready_at + 2000000L)
-}
-
-test "a Seep engine stream refusal closes the inbound QUIC handle immediately" {
-  let (source, target, fingerprint) = empty_pair()
-  for id in 100..<116 {
-    let effects = source.engine.step(seep::SeepEvent::Accepted(id, source.connection_entropy()), 0L)
-    for effect in effects {
-      if effect is seep::SeepEffect::Fault(_, _) { panic("could not fill engine admission slots") }
-    }
-  }
-  let _ = require(target.connect(0L, source.addr(), fingerprint), "dial")
-  for tick in 0..<1000 {
-    let now = tick.to_int64() * 1000L
-    let _ = require(target.poll(now), "poll target")
-    for effect in require(source.poll(now), "poll source") {
-      if effect is seep::SeepEffect::Fault(_, seep::SeepError::Limit) {
-        assert_reclaimed(source)
-        target.close(now)
-        source.close(now)
-        return
+  let mut a_conn = false
+  let mut b_handle = 0UL
+  let mut b_conn = false
+  let deadline = now_ms() + 5000L
+  while !(a_conn && b_conn) && now_ms() < deadline {
+    now_us = now_ms() * 1000L
+    for ev in a.poll(w, now_us) {
+      if ev is NetEvent::Connected(h, peer, alpn) {
+        expect(h == h_ab && peer == b.id() && alpn == "seep/5", "A connected to B")
+        a_conn = true
       }
     }
-  }
-  panic("engine refusal was not observed")
-}
-
-test "an outbound dial refused by the Seep engine releases its QUIC handle immediately" {
-  let (source, target, _) = empty_pair()
-  let _ = require(target.connect(0L, source.addr(), Bytes::new(32)), "dial with unknown Seep fingerprint")
-  for tick in 0..<1000 {
-    let now = tick.to_int64() * 1000L
-    let _ = require(source.poll(now), "poll source")
-    for effect in require(target.poll(now), "poll target") {
-      if effect is seep::SeepEffect::Fault(_, seep::SeepError::Authentication) {
-        assert_reclaimed(target)
-        target.close(now)
-        source.close(now)
-        return
+    for ev in b.poll(w, now_us) {
+      if ev is NetEvent::Connected(h, peer, alpn) {
+        expect(peer == a.id() && alpn == "seep/5", "B accepted A")
+        b_handle = h
+        b_conn = true
       }
     }
+    sleep_ms(w, 2)
   }
-  panic("engine refusal was not observed")
+  expect(a_conn && b_conn, "both peers completed QUIC handshake")
+
+  // Verify RFC 5705 / 8446 exporter keying material matches on both ends.
+  let label = "EXPORTER-seep-5-test".to_bytes()
+  let ctx = Some(crypto::blake3("group-1".to_bytes()))
+  let ekm_a = match a.export_keying_material(h_ab, label, ctx, 32) {
+    Ok(k) => k
+    Err(e) => panic("ekm_a: " + e.to_string())
+  }
+  let ekm_b = match b.export_keying_material(b_handle, label, ctx, 32) {
+    Ok(k) => k
+    Err(e) => panic("ekm_b: " + e.to_string())
+  }
+  expect(ekm_a.length() == 32 && ekm_a == ekm_b, "exporter keying material matches on both peers")
+
+  // Open bidi stream A -> B and echo back.
+  let sid = match a.open_stream(h_ab, true) {
+    Ok(s) => s
+    Err(e) => panic("open_stream: " + e.to_string())
+  }
+  let msg = "hello-seep-p2p".to_bytes()
+  expect(a.write_stream(h_ab, sid, msg, false).is_ok(), "write A -> B")
+
+  let mut echoed = false
+  let dl2 = now_ms() + 3000L
+  while !echoed && now_ms() < dl2 {
+    now_us = now_ms() * 1000L
+    for ev in b.poll(w, now_us) {
+      if ev is NetEvent::StreamData(h, s, data, _) && data == msg {
+        expect(b.write_stream(h, s, data, false).is_ok(), "echo B -> A")
+      }
+    }
+    for ev in a.poll(w, now_us) {
+      if ev is NetEvent::StreamData(h, s, data, _) && h == h_ab && s == sid && data == msg {
+        echoed = true
+      }
+    }
+    sleep_ms(w, 2)
+  }
+  expect(echoed, "stream echo succeeded")
+  a.close(w, now_us)
+  b.close(w, now_us)
+}
+
+test "seep_p2p silent peer drop emits StreamClosed and allows opposite-direction redial" (w : World) {
+  let mut now_us = now_ms() * 1000L
+  let a = make_driver(w, 11, now_us, idle_ms=1500L, keep_alive_ms=250L)
+  let b1 = make_driver(w, 12, now_us, idle_ms=1500L, keep_alive_ms=250L)
+
+  let h_ab = match a.connect(w, now_us, b1.addr(), "seep/5") {
+    Ok(h) => h
+    Err(e) => panic("connect: " + e.to_string())
+  }
+  let mut a_conn = false
+  let mut b_conn = false
+  let dl1 = now_ms() + 4000L
+  while !(a_conn && b_conn) && now_ms() < dl1 {
+    now_us = now_ms() * 1000L
+    for ev in a.poll(w, now_us) {
+      if ev is NetEvent::Connected(_, _, _) { a_conn = true }
+    }
+    for ev in b1.poll(w, now_us) {
+      if ev is NetEvent::Connected(_, _, _) { b_conn = true }
+    }
+    sleep_ms(w, 2)
+  }
+  expect(a_conn && b_conn, "initial connection established")
+
+  let sid = match a.open_stream(h_ab, true) {
+    Ok(s) => s
+    Err(e) => panic("open stream: " + e.to_string())
+  }
+  expect(a.write_stream(h_ab, sid, "ping".to_bytes(), false).is_ok(), "write ping")
+  let _ = a.poll(w, now_ms() * 1000L)
+
+  // Peer B vanishes silently (no CONNECTION_CLOSE sent).
+  b1.close(w, now_ms() * 1000L)
+
+  // Peer A must report StreamClosed and ConnectionClosed in finite time.
+  let mut saw_stream_closed = false
+  let mut saw_conn_closed = false
+  let dl2 = now_ms() + 4000L
+  while !(saw_stream_closed && saw_conn_closed) && now_ms() < dl2 {
+    now_us = now_ms() * 1000L
+    for ev in a.poll(w, now_us) {
+      match ev {
+        NetEvent::StreamClosed(h, s) => if h == h_ab && s == sid { saw_stream_closed = true }
+        NetEvent::ConnectionClosed(h, _, _) => if h == h_ab { saw_conn_closed = true }
+        _ => ()
+      }
+    }
+    sleep_ms(w, 10)
+  }
+  expect(saw_stream_closed, "silent peer drop emitted StreamClosed")
+  expect(saw_conn_closed, "silent peer drop emitted ConnectionClosed")
+
+  // Peer B restarts with the same identity and dials A in the opposite direction.
+  now_us = now_ms() * 1000L
+  let b2 = make_driver(w, 12, now_us, idle_ms=3000L, keep_alive_ms=500L)
+  expect(b2.id() == b1.id(), "restarted B keeps identity")
+  let _ = match b2.connect(w, now_us, a.addr(), "seep/5") {
+    Ok(h) => h
+    Err(e) => panic("opposite redial: " + e.to_string())
+  }
+
+  let mut a_reconn = false
+  let mut b_reconn = false
+  let dl3 = now_ms() + 4000L
+  while !(a_reconn && b_reconn) && now_ms() < dl3 {
+    now_us = now_ms() * 1000L
+    for ev in a.poll(w, now_us) {
+      if ev is NetEvent::Connected(_, peer, _) && peer == b2.id() { a_reconn = true }
+    }
+    for ev in b2.poll(w, now_us) {
+      if ev is NetEvent::Connected(_, peer, _) && peer == a.id() { b_reconn = true }
+    }
+    sleep_ms(w, 2)
+  }
+  expect(a_reconn && b_reconn, "opposite-direction redial succeeded after silent drop")
+  a.close(w, now_us)
+  b2.close(w, now_us)
+}
+
+test "seep_p2p UDP public address probe populates observed addresses" (w : World) {
+  let probe_bind = match udp::SocketAddr::parse("127.0.0.1:0") {
+    Some(a) => a
+    None => panic("parse probe bind")
+  }
+  let probe_sock = match udp::UdpSocket::bind(probe_bind) {
+    Ok(s) => s
+    Err(_) => panic("bind probe sock")
+  }
+  let probe_local = match probe_sock.local_addr() {
+    Ok(a) => a
+    Err(_) => panic("probe local_addr")
+  }
+  let probe_netaddr = match netaddr::SocketAddr::parse(probe_local.to_string()) {
+    Some(a) => a
+    None => panic("parse probe netaddr")
+  }
+
+  let mut now_us = now_ms() * 1000L
+  let driver = make_driver(w, 21, now_us, probe_servers=[probe_netaddr])
+  let recv = udp::RecvBuffers::new(8, 256)
+  let mut observed = false
+  let dl = now_ms() + 3000L
+  while !observed && now_ms() < dl {
+    now_us = now_ms() * 1000L
+    let _ = driver.poll(w, now_us)
+    if probe_sock.recv(recv) is Ok(n) && n > 0 {
+      for i in 0..<n {
+        let meta = recv.meta(i)
+        if netaddr::SocketAddr::parse(meta.addr.to_string()) is Some(src) &&
+        seep_quic::probe_reply(recv.payload_bytes(i), src) is Some(reply) {
+          let _ = probe_sock.send_to(meta.addr, reply, 0, reply.length())
+        }
+      }
+    }
+    if driver.observed_addrs().length() > 0 {
+      observed = true
+    }
+    sleep_ms(w, 2)
+  }
+  expect(observed, "UDP public address probe populated observed_addrs")
+  let _ = probe_sock.close()
+  driver.close(w, now_us)
 }

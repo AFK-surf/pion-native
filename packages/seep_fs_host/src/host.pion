@@ -90,7 +90,6 @@ fn start_host(
     None => roster
   }
   let engine = protocol(seep::SeepEngine::new(domain, identity, roster, keys, index.restore()?))?
-  protocol(engine.set_alpn(["seep/3.1"]))?
   let token = index.setting("watch_since")?
   let entries : Map[String, IndexedFile] = Map::new()
   for file in index.files()? { entries.set(file.path, file) }
@@ -145,6 +144,9 @@ fn Host::start(self : Host) -> Result[Array[seep::SeepEffect], String] {
     self.index.save_stage(checked)?
     self.stages.set(key, checked)
     self.deliver(seep::SeepEvent::RegisterBlob(checked.manifest, checked.bits, false), [], output)?
+    if checked.bits != all_bits(checked.manifest) && checked.manifest.blob_ref() is Ok(reference) {
+      self.deliver(seep::SeepEvent::WantBlob(reference), [], output)?
+    }
   }
   for path in self.entries.keys() {
     guard self.entries.get(path) is Some(entry) && self.matches(entry) else { continue }
@@ -259,28 +261,26 @@ fn Host::drain(
       let effect = queue[i]
       i = i + 1
       match effect {
-        PersistState(token, store) => {
-          let batch = dstate_sync::extract_delta_ctx(store, dstate_sync::DotContext::new())
-          self.index.commit(batch, true, [])?
-          self.dirty = true
-          append_effects(queue, self.engine.step(seep::SeepEvent::DurableAck(token, true), self.now))
-        }
-        PersistDelta(token, batch) => {
+        PersistDelta(token, batch, _changed, added_refs, _removed_refs) => {
           let changes = if !local_committed { edits } else { [] }
           self.index.commit(batch, false, changes)?
           for edit in changes { self.record(edit) }
           local_committed = true
           self.dirty = true
           append_effects(queue, self.engine.step(seep::SeepEvent::DurableAck(token, true), self.now))
+          for reference in added_refs {
+            if reference.total_bytes > 0L {
+              append_effects(queue, self.engine.step(seep::SeepEvent::WantBlob(reference), self.now))
+            }
+          }
         }
         PersistRoster(token, roster) => {
           self.index.set_setting("roster", protocol(roster.encode())?)?
           append_effects(queue, self.engine.step(seep::SeepEvent::DurableAck(token, true), self.now))
         }
-        PersistChunk(token, chunk, data) => writes.push(ChunkWrite::{token, chunk, data})
-        PersistPartial(_, _, _) => return Err("seep/3.1 host received a partial-chunk effect")
-        ReadChunk(token, chunk, count) => {
-          let bytes = self.read_chunk(chunk, count)?
+        PersistChunk(token, chunk, offset, data) => writes.push(ChunkWrite::{token, chunk, offset, data})
+        ReadChunk(token, chunk, offset, count) => {
+          let bytes = self.read_chunk(chunk, offset, count)?
           append_effects(queue, self.engine.step(seep::SeepEvent::ChunkRead(token, bytes), self.now))
         }
         LoadBlob(digest) => {

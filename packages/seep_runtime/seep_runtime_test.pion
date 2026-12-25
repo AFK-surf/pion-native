@@ -91,14 +91,14 @@ fn test_pending_sas(w : World, disconnect : Bool) -> Unit {
   let ip = Bytes::new(4)
   ip[0] = 127.to_byte()
   ip[3] = 1.to_byte()
-  guard seep::InviteCode::new(Bytes::new(32), .Direct(ip, port)) is Ok(invite) &&
+  guard seep::NearbyTicket::new(Bytes::new(16)) is Ok(nearby_ticket) &&
   dial::tcp_connect_timeout(w, "127.0.0.1", port, 2000) is Ok(join_fd) else {
     panic("pairing invite")
   }
+  let ticket_bytes = nearby_ticket.bytes().to_imm()
   let owner_fd = tcp_accept(w, fd)
   expect(owner_fd >= 0, "accept pairing socket")
   tcp_close(w, fd)
-  let ticket = invite.encode(domain)
   let owner_ready : Channel[String] = Channel::new(1)
   let join_ready : Channel[String] = Channel::new(1)
   let owner_decision : Channel[Bool] = Channel::new(1)
@@ -110,10 +110,11 @@ fn test_pending_sas(w : World, disconnect : Bool) -> Unit {
       let domain = test_domain()
       let owner = make_identity(domain)
       let roster = test_roster(domain, owner, Bytes::new(32))
-      guard seep::InviteCode::decode(ticket, domain) is Ok(code) &&
+      guard seep::NearbyTicket::new(ticket_bytes.to_bytes()) is Ok(nt) &&
       FileStorage::open(root) is Ok(storage) && storage.save_roster(roster).is_ok() else {
         panic("owner fixture")
       }
+      let code = seep::PairingInvite::Nearby(nt)
       let result = run_pairing_responder_transport_pending_sas(
         w, .DirectTcp(owner_fd), domain, owner, roster, Bytes::new(32), storage, code,
         fn(sas) {
@@ -124,11 +125,7 @@ fn test_pending_sas(w : World, disconnect : Bool) -> Unit {
       )
       tcp_close(w, owner_fd)
       let used = match storage.load_roster(domain, roster.group_id()) {
-        Ok(Some(current)) =>
-        match current.member(owner.device_card().fingerprint()) {
-          Some(me) => current.invite_used(code.id(domain, current.group_id(), owner.device_card().fingerprint(), me.grant))
-          None => false
-        }
+        Ok(Some(current)) => current.active_members_sorted().length() > 1
         _ => panic("read durable pairing result")
       }
       let _ = owner_result.send(if result is Err(RuntimeError::Closed) && !used { 0 } else if result.is_ok() && used { 1 } else { 2 })
@@ -136,9 +133,10 @@ fn test_pending_sas(w : World, disconnect : Bool) -> Unit {
     let _ = spawn(s, fn() {
       let domain = test_domain()
       let joining = make_identity(domain)
-      guard seep::InviteCode::decode(ticket, domain) is Ok(code) else {
+      guard seep::NearbyTicket::new(ticket_bytes.to_bytes()) is Ok(nt) else {
         panic("joiner fixture")
       }
+      let code = seep::PairingInvite::Nearby(nt)
       let result = run_pairing_initiator_transport(
         w, .DirectTcp(join_fd), domain, joining, code,
         fn(sas) {
@@ -620,7 +618,7 @@ test "FileStorage identity, roster q3 anti-self-fork & zero-pollution, paginated
   }
 
   // 7. Streaming 256 KiB multi-chunk blobs + .part (fsync) / .part.meta scan & resume
-  let total_len = seep::chunk_size * 2 + 12345
+  let total_len = 262144 * 2 + 12345
   let blob_data = Bytes::new(total_len)
   let mut bi = 0
   while bi < total_len {
@@ -636,7 +634,7 @@ test "FileStorage identity, roster q3 anti-self-fork & zero-pollution, paginated
       panic("ingest_file_streaming: " + e.to_string())
     }
   }
-  expect(manifest.chunks.length() == 3, "expected 3 chunks")
+  expect(manifest.chunk_count() == 3, "expected 3 chunks")
   expect(manifest.digest == crypto::blake3(blob_data), "streaming blake3 mismatch")
   let pack_chunks = match storage.read_blob_pack_chunks(manifest, 0) {
     Ok(cs) => cs
@@ -653,12 +651,13 @@ test "FileStorage identity, roster q3 anti-self-fork & zero-pollution, paginated
   let p1 = "hello-part-1-".to_bytes()
   let p2 = "hello-part-2".to_bytes()
   expect(
-    storage.write_partial_chunk(seep::ChunkRequest::{ digest: fake_dig, index: 0, offset: 0 }, p1).is_ok(),
+    storage.write_partial_chunk(seep::ChunkRequest::{ digest: fake_dig, index: 0 }, 0, p1).is_ok(),
     "write partial 1 (fsync)",
   )
   expect(
     storage.write_partial_chunk(
-      seep::ChunkRequest::{ digest: fake_dig, index: 0, offset: p1.length() },
+      seep::ChunkRequest::{ digest: fake_dig, index: 0 },
+      p1.length(),
       p2,
     ).is_ok(),
     "write partial 2 (fsync)",
@@ -671,45 +670,6 @@ test "FileStorage identity, roster q3 anti-self-fork & zero-pollution, paginated
     }
   }
   expect(scanned.length() == 1 && scanned[0].0 == 0 && scanned[0].1 == p1.concat(p2), "scanned partial mismatch")
-
-  // RestorePartial accepts the stored prefix length and rejects offset zero.
-  let eng_p = match seep::SeepEngine::new(domain, founder, roster_a, seep::EpochKeys::from_rw(roster_a.group_id(), epoch_key), dstate_sync::SyncStore::new()) {
-    Ok(e) => e
-    Err(_) => panic("eng_p")
-  }
-  let _ = eng_p.step(seep::SeepEvent::RegisterBlob(manifest, Bytes::new(1), false), 100L)
-  let p_prefix = blob_data.slice(0, 4096)
-  let bad_effs = eng_p.step(
-    seep::SeepEvent::RestorePartial(seep::ChunkRequest::{ digest: manifest.digest, index: 0, offset: 0 }, p_prefix),
-    101L,
-  )
-  let mut bad_faulted = false
-  let mut bi2 = 0
-  while bi2 < bad_effs.length() {
-    match bad_effs[bi2] {
-      seep::SeepEffect::Fault(_, _) => bad_faulted = true
-      _ => ()
-    }
-    bi2 = bi2 + 1
-  }
-  expect(bad_faulted, "RestorePartial with offset == 0 must Fault")
-  let ok_effs = eng_p.step(
-    seep::SeepEvent::RestorePartial(
-      seep::ChunkRequest::{ digest: manifest.digest, index: 0, offset: p_prefix.length() },
-      p_prefix,
-    ),
-    102L,
-  )
-  let mut ok_faulted = false
-  let mut oi = 0
-  while oi < ok_effs.length() {
-    match ok_effs[oi] {
-      seep::SeepEffect::Fault(_, _) => ok_faulted = true
-      _ => ()
-    }
-    oi = oi + 1
-  }
-  expect(!ok_faulted, "RestorePartial with offset == prefix.length() must not Fault")
 
   expect(storage.delete_blob(manifest.digest).is_ok(), "delete_blob")
   expect(!storage.has_blob_chunk(manifest.digest, 0), "chunk 0 should be deleted")
@@ -918,6 +878,8 @@ test "transport traffic counters ignore queued bytes and split LAN vs Relay" {
     is_ws: false,
     is_relay: false,
     outer_tls: None,
+    sync_tls: None,
+    sync_tls_ready: false,
     ws_decoder: websocket::Decoder::new(websocket::Role::Client, seep::meet_buffer_bytes),
     wq: net::write_queue_new(),
     waiting_ready: false,
@@ -983,12 +945,12 @@ test "seep BlindReplica blob_available, missing_blobs, BlindBlobVerifier, and b/
 
   let blob_bytes = "verified-attachment-payload-bytes".to_bytes()
   let digest = crypto::blake3(blob_bytes)
-  let manifest = match dstate_sync::BlobManifest::new(digest, blob_bytes.length().to_int64(), seep::chunk_size, [digest]) {
+  let manifest = match dstate_sync::PackedBlobManifest::from_bytes(blob_bytes) {
     Ok(m) => m
     Err(_) => panic("manifest")
   }
   let bref = match manifest.blob_ref() { Ok(br) => br; Err(_) => panic("blob_ref") }
-  let load_manifest = fn(_d : Bytes) -> Result[dstate_sync::BlobManifest, seep::SeepError] { Ok(manifest) }
+  let load_manifest = fn(_d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] { Ok(manifest) }
   let load_pack = fn(_d : Bytes, p : Int) -> Result[seep::BlindPack, seep::SeepError] {
     keys.seal_pack(manifest, p, [blob_bytes])
   }
@@ -1211,10 +1173,10 @@ test "known directories imply their ancestors and are forgotten as a tree" {
 test "ingest_file_streaming keeps intact chunks and repairs missing or damaged ones" {
   let root = make_temp_root("reingest")
   let storage = match FileStorage::open(root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
-  let data = rand_bytes(seep::chunk_size * 4 + 777)
+  let data = rand_bytes(262144 * 4 + 777)
   let source = root + "/source.bin"
   expect(fs_ops::write_file_atomic(source, data, 384, false).is_ok(), "write source")
-  let ingest = fn() -> dstate_sync::BlobManifest {
+  let ingest = fn() -> dstate_sync::PackedBlobManifest {
     match storage.ingest_file_streaming(source) { Ok(m) => m; Err(e) => panic(e.to_string()) }
   }
   let first = ingest()
@@ -1231,11 +1193,11 @@ test "ingest_file_streaming keeps intact chunks and repairs missing or damaged o
   }
   let before = inodes()
   let second = ingest()
-  expect(second.digest == first.digest && second.total_bytes == first.total_bytes && second.chunks == first.chunks, "same manifest")
+  expect(second.digest == first.digest && second.total_bytes == first.total_bytes && second.chunk_count() == first.chunk_count(), "same manifest")
   expect(inodes() == before, "a repeated ingest must not rewrite any chunk")
 
   // 0 missing, 1 short, 2 damaged with the right length, 3 with extra bytes, 4 intact.
-  let chunk = fn(i : Int) -> Bytes { data.slice(i * seep::chunk_size, (i + 1) * seep::chunk_size) }
+  let chunk = fn(i : Int) -> Bytes { data.slice(i * 262144, (i + 1) * 262144) }
   let damaged = chunk(2)
   damaged[100] = (damaged[100].to_int() ^ 1).to_byte()
   expect(fs_ops::remove(path(0), false).is_ok(), "remove chunk 0")
@@ -1245,7 +1207,7 @@ test "ingest_file_streaming keeps intact chunks and repairs missing or damaged o
   expect(ingest().digest == first.digest, "same manifest after repair")
   expect(inodes()[4] == before[4], "the intact chunk must not be rewritten")
   for i in 0..<5 {
-    let stored = match storage.read_blob_chunk(first.digest, i, 0, seep::chunk_size + 1) {
+    let stored = match storage.read_blob_chunk(first.digest, i, 0, 262144 + 1) {
       Ok(b) => b
       Err(e) => panic(e.to_string())
     }

@@ -1,78 +1,129 @@
-import "iroh_endpoint"
-import "iroh_relay"
-import "mdns"
+///| LAN beacon discovery (`seep_lan::LanBeacon`) and `netwatch` local address tracking.
 import "netaddr"
 import "netwatch"
-import "portmapper"
-import "quic"
+import "seep_lan"
 import "udp"
 
-struct LanDiscovery {
-  mut lookup : mdns::MdnsAddressLookup
+let lan_beacon_group : udp::IpAddr = udp::IpAddr::v4(239, 255, 77, 83)
+let lan_beacon_default_port : Int = 41777
+
+struct LanDriver {
+  beacon : seep_lan::LanBeacon
+  port : Int
   mut socket : Option[udp::UdpSocket]
   recv : udp::RecvBuffers
   mut joined : Array[udp::IpAddr]
 }
 
-struct Mapping {
-  mapper : portmapper::PortMapper
-  socket : udp::UdpSocket
-  recv : udp::RecvBuffers
-  generation : Int
-  mut request : Option[MappingRequest]
-}
-
-struct Network {
-  monitor : netwatch::NetMonitor
-  discovery : Option[LanDiscovery]
-  mapping_enabled : Bool
-  mut mapping : Option[Mapping]
-  mut mapping_generation : Int
-  relays : Map[String, iroh_relay::RelayClient]
-  secret : iroh_endpoint::SecretKey
-}
-
-fn Network::open(config : iroh_endpoint::EndpointConfig, endpoint : iroh_endpoint::IrohEndpoint, entropy : dyn quic::EntropySource, discovery : Bool, mapping : Bool, now_us : Int64) -> Result[Network, String] {
-  let lan = if discovery {
-    guard mdns::MdnsAddressLookup::new(endpoint.id().to_bytes(), true, "seep", entropy.random_bytes(32), now_us / 1000L) is Ok(created) else { return Err("initialize Seep mDNS") }
-    let mut lookup = created
-    let _ = lookup.subscribe()
-    Some(LanDiscovery::{lookup, socket: None, recv: udp::RecvBuffers::new(4, 9000), joined: []})
-  } else { None }
-  guard netwatch::NetMonitor::open() is Ok(monitor) else { return Err("open network monitor") }
-  Ok(Network::{monitor, discovery: lan, mapping_enabled: mapping, mapping: None,
-    mapping_generation: 0, relays: Map::new(), secret: config.secret})
-}
-
-let mdns_group : udp::IpAddr = udp::IpAddr::v4(224, 0, 0, 251)
-
-fn LanDiscovery::configure(self : LanDiscovery, addrs : Array[netaddr::SocketAddr]) -> Unit {
-  if self.socket is None && udp::UdpSocket::bind_multicast_v4(5353) is Ok(socket) {
-    let _ = socket.set_multicast_ttl_v4(255)
-    self.socket = Some(socket)
+fn LanDriver::open(config : seep_lan::BeaconConfig, seed : Bytes, port : Int) -> Result[LanDriver, String] {
+  let beacon = match seep_lan::LanBeacon::new(config, seed) {
+    Ok(b) => b
+    Err(_) => return Err("initialize LAN beacon")
   }
-  guard self.socket is Some(socket) else { return }
+  Ok(LanDriver::{
+    beacon,
+    port: if port > 0 { port } else { lan_beacon_default_port },
+    socket: None,
+    recv: udp::RecvBuffers::new(16, 2048),
+    joined: [],
+  })
+}
+
+fn LanDriver::configure(self : LanDriver, addrs : Array[netaddr::SocketAddr]) -> Unit {
+  if self.socket is None && udp::UdpSocket::bind_multicast_v4(self.port) is Ok(sock) {
+    let _ = sock.set_multicast_ttl_v4(1)
+    self.socket = Some(sock)
+  }
+  guard self.socket is Some(sock) else { return }
   let next : Array[udp::IpAddr] = []
-  let advertise : Array[netaddr::SocketAddr] = []
   for addr in addrs {
     if udp::IpAddr::parse(addr.ip().to_string()) is Some(ip) && ip.is_ipv4() {
-      if self.joined.contains(ip) || socket.join_multicast_v4(mdns_group, ip).is_ok() {
+      if self.joined.contains(ip) || sock.join_multicast_v4(lan_beacon_group, ip).is_ok() {
         next.push(ip)
-        advertise.push(addr)
       }
     }
   }
   for old in self.joined {
-    if !next.contains(old) { let _ = socket.leave_multicast_v4(mdns_group, old) }
+    if !next.contains(old) {
+      let _ = sock.leave_multicast_v4(lan_beacon_group, old)
+    }
   }
   self.joined = next
-  let mut lookup = self.lookup
-  lookup.publish(mdns::EndpointData::new(advertise))
-  self.lookup = lookup
 }
 
-fn Transport::refresh_local_addrs(self : Transport, now_us : Int64) -> Result[Unit, String] {
-  guard self.socket.local_addr() is Ok(bound) else { return Err("read QUIC bind address") }
+fn LanDriver::set_roles(self : LanDriver, roles : Array[seep_lan::BeaconRole], now_ms : Int64) -> Result[Unit, String] {
+  match self.beacon.set_roles(roles) {
+    Ok(()) => {
+      self.beacon.probe(now_ms)
+      Ok(())
+    }
+    Err(_) => Err("invalid LAN beacon roles")
+  }
+}
+
+fn LanDriver::network_changed(self : LanDriver, now_ms : Int64) -> Unit {
+  self.beacon.network_changed()
+  self.beacon.probe(now_ms)
+}
+
+fn LanDriver::poll(self : LanDriver, now_ms : Int64, out : Array[seep_lan::BeaconEvent]) -> Unit {
+  if self.socket is Some(sock) {
+    for _ in 0..<8 {
+      let n = match sock.recv(self.recv) {
+        Ok(k) => k
+        Err(_) => break
+      }
+      if n == 0 { break }
+      for i in 0..<n {
+        let meta = self.recv.meta(i)
+        if meta.truncated { continue }
+        if netaddr::IpAddr::parse(meta.addr.ip.to_string()) is Some(src_ip) {
+          self.beacon.handle_datagram(now_ms, src_ip, meta.addr.port, self.recv.payload_bytes(i))
+        }
+      }
+    }
+  }
+  if self.beacon.poll_timeout() is Some(due) && now_ms >= due {
+    self.beacon.handle_timeout(now_ms)
+  }
+  if self.socket is Some(sock) {
+    let mcast_dst = udp::SocketAddr::new(lan_beacon_group, self.port)
+    while self.beacon.poll_transmit() is Some(tx) {
+      match tx.target {
+        seep_lan::BeaconTarget::Broadcast => {
+          let _ = sock.send_to(mcast_dst, tx.payload, 0, tx.payload.length())
+        }
+        seep_lan::BeaconTarget::Unicast(ip, port) =>
+        if udp::IpAddr::parse(ip.to_string()) is Some(uip) {
+          let dst = udp::SocketAddr::new(uip, port)
+          let _ = sock.send_to(dst, tx.payload, 0, tx.payload.length())
+        }
+      }
+    }
+  } else {
+    while self.beacon.poll_transmit().is_some() { () }
+  }
+  while self.beacon.poll_event() is Some(ev) {
+    out.push(ev)
+  }
+}
+
+fn LanDriver::next_timeout_us(self : LanDriver) -> Option[Int64] {
+  match self.beacon.poll_timeout() {
+    Some(ms) => Some(ms * 1000L)
+    None => None
+  }
+}
+
+fn LanDriver::close(self : LanDriver) -> Unit {
+  if self.socket is Some(sock) {
+    let _ = sock.close()
+    self.socket = None
+  }
+  self.joined = []
+}
+
+fn collect_local_addrs(bound : udp::SocketAddr) -> Array[netaddr::SocketAddr] {
   let addrs : Array[netaddr::SocketAddr] = []
   let snapshot = netwatch::detailed_snapshot()
   if bound.ip == udp::IpAddr::unspecified_v4() || bound.ip == udp::IpAddr::unspecified_v6() {
@@ -88,232 +139,5 @@ fn Transport::refresh_local_addrs(self : Transport, now_us : Int64) -> Result[Un
   } else if netaddr::SocketAddr::parse(bound.to_string()) is Some(address) {
     addrs.push(address)
   }
-  self.endpoint.set_local_addrs(now_us, addrs)
-  if self.network.discovery is Some(discovery) { discovery.configure(addrs) }
-  self.stop_mapping(now_us)
-  if self.network.mapping_enabled && snapshot is Ok(snap) {
-    self.start_mapping(now_us, snap.state, bound)
-  }
-  Ok(())
-}
-
-///| Refresh the host sockets and QUIC paths after a network change.
-pub fn Transport::rebind(self : Transport, now_us : Int64) -> Result[Unit, String] {
-  if self.closed { return Err("transport closed") }
-  // Fixed-port wildcard sockets already receive on new interfaces. An ephemeral
-  // port can be replaced before the old socket is closed.
-  if self.bind_address.port == 0 && udp::UdpSocket::bind(self.bind_address) is Ok(replacement) {
-    let _ = self.socket.close()
-    self.socket = replacement
-  }
-  self.endpoint.on_network_change(now_us)
-  self.refresh_local_addrs(now_us)
-}
-
-fn Transport::poll_network(self : Transport, now_us : Int64) -> Result[Unit, String] {
-  guard self.network.monitor.poll_change(0) is Ok(changed) else { return Err("poll network monitor") }
-  if changed {
-    self.rebind(now_us)?
-  }
-  if self.network.discovery is Some(discovery) { self.poll_mdns(now_us, discovery) }
-  if self.network.mapping is Some(mapping) { self.poll_mapping(now_us, mapping) }
-  for url in self.network.relays.keys() {
-    if self.network.relays.get(url) is Some(client) {
-      client.handle_timeout(now_us / 1000L)
-      while client.poll_event() is Some(event) {
-        self.endpoint.handle_relay(now_us, url, event)
-      }
-    }
-  }
-  Ok(())
-}
-
-fn Transport::poll_mdns(self : Transport, now_us : Int64, lan : LanDiscovery) -> Unit {
-  guard lan.socket is Some(socket) else { return }
-  let mut lookup = lan.lookup
-  if socket.recv(lan.recv) is Ok(count) {
-    for i in 0..<count {
-      let meta = lan.recv.meta(i)
-      if !meta.truncated && netaddr::IpAddr::parse(meta.addr.ip.to_string()) is Some(src) {
-        lookup.handle_datagram(now_us / 1000L, src, lan.recv.payload_bytes(i))
-      }
-    }
-  }
-  lookup.handle_timeout(now_us / 1000L)
-  while lookup.poll_transmit() is Some(tx) {
-    let mut sent = false
-    for iface in lan.joined {
-      let selected = match tx.egress {
-        mdns::Egress::V4Default => true
-        mdns::Egress::V4Interface(ip) => ip.to_string() == iface.to_string()
-        mdns::Egress::V6Default => false
-        mdns::Egress::V6Interface(_) => false
-      }
-      if selected && socket.set_multicast_if_v4(iface).is_ok() &&
-      socket.send_to(udp::SocketAddr::new(mdns_group, 5353), tx.payload, 0, tx.payload.length()).is_ok() {
-        sent = true
-      }
-    }
-    lookup.on_send_result(tx, sent)
-  }
-  while lookup.poll_output() is Some(output) {
-    self.apply_discovery(now_us, output)
-  }
-  lan.lookup = lookup
-}
-
-fn Transport::apply_discovery(self : Transport, now_us : Int64, output : mdns::LookupOutput) -> Unit {
-  match output {
-    mdns::LookupOutput::Event(_, mdns::DiscoveryEvent::Discovered(info)) |
-    mdns::LookupOutput::Resolved(_, info) => {
-      if iroh_endpoint::endpoint_id_from_bytes(info.endpoint_id) is Some(id) {
-        // TXT values are unauthenticated. Keep relay choice in the pairing record.
-        let addr = iroh_endpoint::EndpointAddr::new(id).with_addrs(info.data.addrs)
-        let _ = self.endpoint.add_peer_addr(now_us, addr, iroh_endpoint::AddrSource::Mdns)
-      }
-    }
-    mdns::LookupOutput::Event(_, mdns::DiscoveryEvent::Expired(id_bytes)) => {
-      if iroh_endpoint::endpoint_id_from_bytes(id_bytes) is Some(id) {
-        self.endpoint.remove_peer_addrs(now_us, id, iroh_endpoint::AddrSource::Mdns)
-      }
-    }
-  }
-}
-
-///| Register a relay WebSocket after its TLS and HTTP upgrade have been verified by the host.
-pub fn Transport::attach_relay(self : Transport, now_us : Int64, url : String, version : iroh_relay::ProtocolVersion) -> Result[Unit, String] {
-  if self.closed { return Err("transport closed") }
-  let seed = self.entropy.random_bytes(8).read_u64_be(0)
-  guard iroh_relay::RelayClient::new(self.network.secret.seed(), version, iroh_relay::ClientConfig::default(),
-    now_us / 1000L, seed) is Ok(client) else { return Err("initialize iroh relay client") }
-  self.detach_relay(url)
-  self.network.relays.set(url, client)
-  Ok(())
-}
-
-pub fn Transport::detach_relay(self : Transport, url : String) -> Unit {
-  if self.network.relays.get(url) is Some(client) {
-    client.close()
-    self.network.relays.remove(url)
-  }
-}
-
-///| A complete binary message received on the upgraded relay WebSocket.
-pub fn Transport::relay_receive(self : Transport, now_us : Int64, url : String, frame : ImmBytes) -> Result[Unit, String] {
-  guard self.network.relays.get(url) is Some(client) else { return Err("relay is not attached") }
-  match client.handle_message(now_us / 1000L, frame) { Ok(_) => Ok(()); Err(e) => Err(e.to_string()) }
-}
-
-///| Take the next relay frame when the WebSocket can accept a binary message.
-pub fn Transport::relay_send(self : Transport, url : String) -> Option[ImmBytes] {
-  match self.network.relays.get(url) {
-    Some(client) => client.poll_transmit()
-    None => None
-  }
-}
-
-fn Network::send_relay(self : Network, url : String, now_us : Int64, peer : iroh_relay::EndpointId, ecn : Int, bytes : Bytes) -> Unit {
-  if self.relays.get(url) is Some(client) {
-    let datagrams = iroh_relay::Datagrams::new(iroh_relay::ecn_from_bits(ecn), 0, bytes.to_imm().view(0, bytes.length()))
-    let _ = client.send_datagrams(now_us / 1000L, peer, datagrams)
-  }
-}
-
-fn Transport::start_mapping(self : Transport, now_us : Int64, state : netwatch::NetworkState, bound : udp::SocketAddr) -> Unit {
-  guard state.default_route is Some(route) && route.gateway_ip is Some(gateway) &&
-  portmapper::Ipv4::parse(gateway.to_string()) is Some(gw) &&
-  state.interface(route.interface_name) is Some(iface) else { return }
-  for addr in iface.addrs {
-    let ip = addr.addr.to_string()
-    if portmapper::Ipv4::parse(ip) is Some(local) && udp::IpAddr::parse(ip) is Some(bind_ip) &&
-    (bound.ip == udp::IpAddr::unspecified_v4() || bound.ip == udp::IpAddr::unspecified_v6() || bound.ip == bind_ip) &&
-    udp::UdpSocket::bind(udp::SocketAddr::new(bind_ip, 0)) is Ok(socket) {
-      let seed = self.entropy.random_bytes(8).read_u64_be(0)
-      let mapper = portmapper::PortMapper::new(portmapper::MapperConfig::default(), local, gw, seed)
-      self.network.mapping_generation = self.network.mapping_generation + 1
-      self.network.mapping = Some(Mapping::{mapper, socket, recv: udp::RecvBuffers::new(4, 4096),
-        generation: self.network.mapping_generation, request: None})
-      mapper.update_local_port(now_us / 1000L, bound.port)
-      return
-    }
-  }
-}
-
-fn Transport::stop_mapping(self : Transport, now_us : Int64) -> Unit {
-  if self.network.mapping is Some(mapping) {
-    mapping.mapper.deactivate(now_us / 1000L)
-    // Send UDP lease deletions before closing the socket.
-    while mapping.mapper.poll_transmit() is Some(tx) {
-      if tx is portmapper::Transmit::Udp(ip, port, request) { mapping.send_udp(ip, port, request) }
-    }
-    self.endpoint.handle_portmap(now_us, portmapper::MapperEvent::ExternalAddress(None))
-    let _ = mapping.socket.close()
-    self.network.mapping = None
-  }
-}
-
-fn Transport::poll_mapping(self : Transport, now_us : Int64, mapping : Mapping) -> Unit {
-  let now_ms = now_us / 1000L
-  if mapping.socket.recv(mapping.recv) is Ok(count) {
-    for i in 0..<count {
-      let meta = mapping.recv.meta(i)
-      if !meta.truncated && portmapper::Ipv4::parse(meta.addr.ip.to_string()) is Some(src) {
-        mapping.mapper.handle_udp(now_ms, src, meta.addr.port, mapping.recv.payload_bytes(i))
-      }
-    }
-  }
-  mapping.mapper.handle_timeout(now_ms)
-  while mapping.mapper.poll_event() is Some(event) { self.endpoint.handle_portmap(now_us, event) }
-  mapping.dispatch()
-}
-
-///| The host performs the UPnP HTTP exchange and returns the raw response.
-///| The generation identifies the network on which the request was issued.
-pub struct MappingRequest {
-  pub generation : Int
-  pub id : Int
-  pub destination : udp::SocketAddr
-  pub request : Bytes
-}
-
-fn Mapping::send_udp(self : Mapping, ip : portmapper::Ipv4, port : Int, payload : Bytes) -> Unit {
-  if udp::IpAddr::parse(ip.to_string()) is Some(addr) {
-    let _ = self.socket.send_to(udp::SocketAddr::new(addr, port), payload, 0, payload.length())
-  }
-}
-
-fn Mapping::dispatch(self : Mapping) -> Unit {
-  while self.request is None && self.mapper.poll_transmit() is Some(tx) {
-    match tx {
-      portmapper::Transmit::Udp(ip, port, request) => self.send_udp(ip, port, request)
-      portmapper::Transmit::Http(id, ip, port, request) => {
-        if udp::IpAddr::parse(ip.to_string()) is Some(addr) {
-          self.request = Some(MappingRequest::{generation: self.generation, id,
-            destination: udp::SocketAddr::new(addr, port), request})
-        }
-      }
-    }
-  }
-}
-
-pub fn Transport::poll_mapping_request(self : Transport) -> Option[MappingRequest] {
-  guard self.network.mapping is Some(mapping) else { return None }
-  let request = mapping.request
-  mapping.request = None
-  request
-}
-
-pub fn Transport::mapping_response(self : Transport, now_us : Int64, request : MappingRequest, response : Bytes) -> Unit {
-  if self.network.mapping is Some(mapping) && mapping.generation == request.generation {
-    mapping.mapper.handle_http(now_us / 1000L, request.id, response)
-  }
-}
-
-fn Network::close(self : Network) -> Unit {
-  if self.discovery is Some(lan) && lan.socket is Some(socket) { let _ = socket.close() }
-  for url in self.relays.keys() {
-    if self.relays.get(url) is Some(client) { client.close() }
-    self.relays.remove(url)
-  }
-  let _ = self.monitor.close()
+  addrs
 }

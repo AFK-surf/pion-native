@@ -1,0 +1,802 @@
+import "base64"
+import "crypto"
+import "dstate_sync"
+import "netaddr"
+import "netwatch"
+import "quic"
+import "seep"
+import "seep_p2p"
+import "seep_quic"
+import "seep_runtime"
+import "tls13"
+import "udp"
+
+struct NodeTestEntropy {
+  mut state : UInt64
+}
+
+impl quic::EntropySource for NodeTestEntropy {
+  fn random_bytes(self : NodeTestEntropy, len : Int) -> Bytes {
+    let out = Bytes::new(len)
+    let mut i = 0
+    while i < len {
+      self.state = self.state * 6364136223846793005UL + 1442695040888963407UL
+      out[i] = ((self.state >> 33) & 255UL).to_int().to_byte()
+      i = i + 1
+    }
+    out
+  }
+}
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond { panic("seep_node test failed: " + msg) }
+}
+
+fn now_ms() -> Int64 {
+  netwatch::monotonic_ns() / 1000000L
+}
+
+fn now_us() -> Int64 {
+  netwatch::monotonic_ns() / 1000L
+}
+
+fn det_bytes(seed : Int, len : Int) -> Bytes {
+  let out = Bytes::new(len)
+  let mut st = (seed.to_int64().to_uint64() + 1UL) * 0x9e3779b97f4a7c15UL
+  let mut i = 0
+  while i < len {
+    st = st * 6364136223846793005UL + 1442695040888963407UL
+    out[i] = ((st >> 33) & 255UL).to_int().to_byte()
+    i = i + 1
+  }
+  out
+}
+
+fn test_domain() -> seep::AppDomain {
+  match seep::AppDomain::new(seep::SeepAppProfile::{
+    app_id: "example-sync-node",
+    major_version: 1,
+    invite_prefix: "EXN1",
+    legacy_invite_prefixes: [],
+  }) {
+    Ok(d) => d
+    Err(_) => panic("domain")
+  }
+}
+
+fn make_identity(domain : seep::AppDomain, seed : Int) -> seep::DeviceIdentity {
+  match seep::DeviceIdentity::generate(
+    domain,
+    det_bytes(seed, 32),
+    det_bytes(seed + 1, 32),
+    det_bytes(seed + 2, 64),
+  ) {
+    Ok(id) => id
+    Err(_) => panic("identity")
+  }
+}
+
+fn make_secret_for(id : seep::DeviceIdentity) -> seep_quic::SecretKey {
+  let tls_seed = id.encode_secret().slice(33, 65)
+  match seep_quic::SecretKey::from_seed(tls_seed) {
+    Ok(k) => k
+    Err(_) => panic("secret key from DeviceIdentity")
+  }
+}
+
+fn make_group(
+  domain : seep::AppDomain,
+  founder : seep::DeviceIdentity,
+  member : seep::DeviceIdentity,
+  seed : Int,
+) -> (seep::SignedRoster, seep::EpochKeys) {
+  let gseed = det_bytes(seed, 32)
+  let ekey = det_bytes(seed + 10, 32)
+  let roster = match seep::SignedRoster::create(
+    domain, gseed, founder, ekey, det_bytes(seed + 11, 32), det_bytes(seed + 12, 32),
+  ) {
+    Ok(r) => r
+    Err(_) => panic("create roster")
+  }
+  let op = match roster.sign_admit(
+    founder, member.device_card(), det_bytes(seed + 13, 32), ekey, det_bytes(seed + 14, 32), det_bytes(seed + 15, 32),
+  ) {
+    Ok(o) => o
+    Err(_) => panic("sign_admit")
+  }
+  expect(roster.apply(op).is_ok(), "apply admit")
+  let keys = seep::EpochKeys::from_rw(roster.group_id(), ekey)
+  (roster, keys)
+}
+
+fn make_text_delta(actor : Bytes, seq : Int64, entity : String, field : String, text : String) -> dstate_sync::DeltaBatch {
+  let st = dstate_sync::SyncStore::new()
+  let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq * 20L, seq * 2L - 1L, actor)
+  let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq * 20L + 1L, seq * 2L, actor)
+  let _ = st.apply_local_entity(entity, dstate_sync::EntityLifecycle::live(c1))
+  let _ = st.apply_local_cell(dstate_sync::Cell::new(entity, field, c1, c2, dstate_sync::CellValue::Str(text)))
+  dstate_sync::extract_delta_ctx(st, dstate_sync::DotContext::new())
+}
+
+fn make_blob_delta(
+  actor : Bytes,
+  seq : Int64,
+  entity : String,
+  field : String,
+  bref : dstate_sync::BlobRef,
+) -> dstate_sync::DeltaBatch {
+  let st = dstate_sync::SyncStore::new()
+  let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq * 20L, seq * 2L - 1L, actor)
+  let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq * 20L + 1L, seq * 2L, actor)
+  let _ = st.apply_local_entity(entity, dstate_sync::EntityLifecycle::live(c1))
+  let _ = st.apply_local_cell(dstate_sync::Cell::new(entity, field, c1, c2, dstate_sync::CellValue::BlobRef(bref)))
+  dstate_sync::extract_delta_ctx(st, dstate_sync::DotContext::new())
+}
+
+fn bind_node(
+  w : World,
+  id : seep::DeviceIdentity,
+  store : NodeStore,
+  relays : Array[String],
+  profile : KeepAliveProfile,
+  ent_seed : Int,
+  relay_trust : seep_p2p::RelayTrustMode = seep_p2p::RelayTrustMode::WebPki,
+) -> SeepNode {
+  let cfg = NodeConfig::{
+    ..NodeConfig::new(make_secret_for(id)),
+    relays: relays,
+    relay_trust: relay_trust,
+    profile: profile,
+  }
+  let bind_addr = match udp::SocketAddr::parse("127.0.0.1:0") {
+    Some(a) => a
+    None => panic("loopback addr")
+  }
+  let ent = NodeTestEntropy::{ state: (ent_seed.to_int64().to_uint64() + 1UL) * 0x9e3779b97f4a7c15UL }
+  match SeepNode::start(w, cfg, store, ent, bind_addr, now_us()) {
+    Ok(n) => n
+    Err(e) => panic("start node: " + e.to_string())
+  }
+}
+
+fn poll_pair_until(w : World, a : SeepNode, b : SeepNode, timeout_ms : Int64, pred : () -> Bool) -> Bool {
+  let dl = now_ms() + timeout_ms
+  while now_ms() < dl {
+    let t = now_us()
+    expect(a.poll(w, t).is_ok(), "poll A")
+    expect(b.poll(w, t).is_ok(), "poll B")
+    if pred() { return true }
+    sleep_ms(w, 2)
+  }
+  pred()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Relay-only bootstrap when UDP is blocked
+// ---------------------------------------------------------------------------------------------
+test "relay-only bootstrap syncs delta and multi-chunk blob when UDP is blocked" (w : World) {
+  let (lfd, waker, relay) = match seep_runtime::relay_bind(w, "127.0.0.1", 0) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  let relay_url = "ws://127.0.0.1:" + relay.port.to_string() + "/v1/pkt"
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let core = match seep::RelayCore::new(None) { Ok(c) => c; Err(_) => panic("RelayCore") }
+      seep_runtime::serve_relay_loop(w, lfd, waker, relay, core)
+    })
+
+    let domain = test_domain()
+    let id_a = make_identity(domain, 100)
+    let id_b = make_identity(domain, 200)
+    let (roster, keys) = make_group(domain, id_a, id_b, 300)
+    let gid = roster.group_id()
+
+    let store_a = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+    let store_b = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+    let node_a = bind_node(w, id_a, store_a, [relay_url], KeepAliveProfile::Desktop, 101)
+    let node_b = bind_node(w, id_b, store_b, [relay_url], KeepAliveProfile::Desktop, 201)
+
+    // Block all UDP on both nodes before adding peer or syncing.
+    expect(node_a.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true)).is_ok(), "block UDP A")
+    expect(node_b.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true)).is_ok(), "block UDP B")
+
+    expect(node_a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now_us()).is_ok(), "add group A")
+    expect(node_b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now_us()).is_ok(), "add group B")
+
+    // Give A only B's relay-only EndpointAddr (zero direct UDP addresses).
+    let b_relay_only = seep_quic::EndpointAddr::new(node_b.id()).with_relay(relay_url)
+    expect(
+      node_a.add_peer(w, b_relay_only, Some(id_b.device_card().fingerprint()), [gid], now_us()).is_ok(),
+      "add peer B on A",
+    )
+
+    // Write a 300 KiB multi-chunk blob + delta referencing it on A.
+    let blob_data = det_bytes(333, 300000)
+    let manifest = match node_a.put_local_blob(w, gid, blob_data, now_us()) {
+      Ok(m) => m
+      Err(e) => panic("put_local_blob: " + e.to_string())
+    }
+    let bref = match manifest.blob_ref() { Ok(r) => r; Err(_) => panic("blob_ref") }
+    let delta = make_blob_delta(id_a.device_card().actor_id(), 1L, "file/1", "content", bref)
+    expect(node_a.apply_local_delta(w, gid, delta, now_us()).is_ok(), "apply blob delta on A")
+
+    let synced = poll_pair_until(w, node_a, node_b, 10000L, fn() -> Bool {
+      match (node_a.group_projection(gid), node_b.group_projection(gid), node_b.has_complete_blob(gid, manifest.digest)) {
+        (Ok(pa), Ok(pb), Ok(true)) => pa == pb
+        _ => false
+      }
+    })
+    let pa_dbg = match node_a.group_projection(gid) { Ok(p) => p.length(); Err(_) => -1 }
+    let pb_dbg = match node_b.group_projection(gid) { Ok(p) => p.length(); Err(_) => -1 }
+    let st_a_dbg = match node_a.group_stats(gid) { Some(st) => "A(d=" + st.deltas_persisted.to_string() + ",r=" + st.chunks_read.to_string() + ")"; None => "none" }
+    let st_b_dbg = match node_b.group_stats(gid) { Some(st) => "B(d=" + st.deltas_persisted.to_string() + ",w=" + st.want_issued.to_string() + ",c=" + st.chunks_persisted.to_string() + ")"; None => "none" }
+    let comp_dbg = node_b.has_complete_blob(gid, manifest.digest) is Ok(true)
+    expect(synced, "relay-only sync failed: connA=" + node_a.is_peer_connected(node_b.id()).to_string() + " pa=" + pa_dbg.to_string() + " pb=" + pb_dbg.to_string() + " comp=" + comp_dbg.to_string() + " " + st_a_dbg + " " + st_b_dbg)
+    expect(node_a.peer_path(node_b.id()) is Some(seep_quic::PathKind::Relay(_)), "active path must be Relay when UDP is blocked")
+
+    let downloaded = match node_b.read_blob_bytes(gid, manifest.digest) {
+      Ok(Some(b)) => b
+      _ => panic("read downloaded blob on B")
+    }
+    expect(downloaded == blob_data, "downloaded blob matches source byte-for-byte")
+    match node_b.group_stats(gid) {
+      Some(st) => expect(st.want_issued >= 1, "WantBlob was driven by PersistDelta.added_refs")
+      None => panic("missing stats")
+    }
+
+    node_a.close(w, now_us())
+    node_b.close(w, now_us())
+    relay.stop(w)
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Relay <-> direct path switching and mid-transfer network change
+// ---------------------------------------------------------------------------------------------
+test "relay to direct switching during transfer preserves chunks without retransmitting acked chunks" (w : World) {
+  let (lfd, waker, relay) = match seep_runtime::relay_bind(w, "127.0.0.1", 0) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  let relay_url = "ws://127.0.0.1:" + relay.port.to_string() + "/v1/pkt"
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let core = match seep::RelayCore::new(None) { Ok(c) => c; Err(_) => panic("RelayCore") }
+      seep_runtime::serve_relay_loop(w, lfd, waker, relay, core)
+    })
+
+    let domain = test_domain()
+    let id_a = make_identity(domain, 400)
+    let id_b = make_identity(domain, 500)
+    let (roster, keys) = make_group(domain, id_a, id_b, 600)
+    let gid = roster.group_id()
+
+    let store_a = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+    let store_b = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+    let profile = KeepAliveProfile::Custom(300L, 1200L, 10000L, 200L, 2000L)
+    let node_a = bind_node(w, id_a, store_a, [relay_url], profile, 401)
+    let node_b = bind_node(w, id_b, store_b, [relay_url], profile, 501)
+
+    expect(node_a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now_us()).is_ok(), "add group A")
+    expect(node_b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now_us()).is_ok(), "add group B")
+
+    // Phase 1: Block UDP so connection establishes strictly over Relay, and sync Blob 1.
+    expect(node_a.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true)).is_ok(), "block UDP A")
+    expect(node_b.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true)).is_ok(), "block UDP B")
+    expect(
+      node_a.add_peer(w, node_b.addr(), Some(id_b.device_card().fingerprint()), [gid], now_us()).is_ok(),
+      "add peer B",
+    )
+
+    let blob1 = det_bytes(601, 280000)
+    let man1 = match node_a.put_local_blob(w, gid, blob1, now_us()) { Ok(m) => m; Err(e) => panic(e.to_string()) }
+    let ref1 = match man1.blob_ref() { Ok(r) => r; Err(_) => panic("ref1") }
+    expect(
+      node_a.apply_local_delta(w, gid, make_blob_delta(id_a.device_card().actor_id(), 1L, "doc/1", "b", ref1), now_us()).is_ok(),
+      "apply blob1",
+    )
+    expect(
+      poll_pair_until(w, node_a, node_b, 10000L, fn() -> Bool {
+        node_b.has_complete_blob(gid, man1.digest) is Ok(true)
+      }),
+      "Blob 1 synced over /v1/pkt relay",
+    )
+    expect(
+      node_a.peer_path(node_b.id()) is Some(seep_quic::PathKind::Relay(_)),
+      "Phase 1 active path must be Relay while UDP is blocked",
+    )
+    let reads_after_1 = match node_a.group_stats(gid) { Some(st) => st.chunks_read; None => 0 }
+    expect(reads_after_1 == man1.chunk_count(), "A served each Blob 1 chunk once")
+
+    // Phase 2: Start multi-chunk Blob 2 on Relay, switch to Direct mid-transfer after >=1 chunk arrives.
+    let blob2 = det_bytes(602, 800000)
+    let man2 = match node_a.put_local_blob(w, gid, blob2, now_us()) { Ok(m) => m; Err(e) => panic(e.to_string()) }
+    expect(man2.chunk_count() >= 3, "Blob 2 has at least 3 chunks")
+    let ref2 = match man2.blob_ref() { Ok(r) => r; Err(_) => panic("ref2") }
+    expect(
+      node_a.apply_local_delta(w, gid, make_blob_delta(id_a.device_card().actor_id(), 2L, "doc/2", "b", ref2), now_us()).is_ok(),
+      "apply blob2",
+    )
+    let persisted_before_2 = match node_b.group_stats(gid) { Some(st) => st.chunks_persisted; None => 0 }
+    let _ = poll_pair_until(w, node_a, node_b, 5000L, fn() -> Bool {
+      match node_b.group_stats(gid) {
+        Some(st) => st.chunks_persisted > persisted_before_2
+        None => false
+      }
+    })
+
+    // Unblock UDP + trigger network change mid-transfer so QUIC upgrades back to Direct.
+    expect(!(node_b.has_complete_blob(gid, man2.digest) is Ok(true)), "Blob 2 still in progress when switching to Direct")
+    expect(node_a.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(false)).is_ok(), "unblock UDP A")
+    expect(node_b.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(false)).is_ok(), "unblock UDP B")
+    expect(node_a.apply_net(w, now_us(), seep_p2p::NetCommand::TriggerNetworkChange).is_ok(), "netchange A")
+    expect(node_b.apply_net(w, now_us(), seep_p2p::NetCommand::TriggerNetworkChange).is_ok(), "netchange B")
+
+    expect(
+      poll_pair_until(w, node_a, node_b, 10000L, fn() -> Bool {
+        node_b.has_complete_blob(gid, man2.digest) is Ok(true) &&
+        node_a.peer_path(node_b.id()) is Some(seep_quic::PathKind::Direct(_))
+      }),
+      "Blob 2 completed and path upgraded to Direct after unblocking UDP",
+    )
+    expect(
+      node_a.peer_path(node_b.id()) is Some(seep_quic::PathKind::Direct(_)),
+      "Phase 2/3 active path must be Direct after unblocking UDP",
+    )
+    let reads_after_2 = match node_a.group_stats(gid) { Some(st) => st.chunks_read; None => 0 }
+
+    // Phase 3: Sync Blob 3 over Direct and confirm no retransmission of already-acked chunks.
+    let blob3 = det_bytes(603, 64000)
+    let man3 = match node_a.put_local_blob(w, gid, blob3, now_us()) { Ok(m) => m; Err(e) => panic(e.to_string()) }
+    let ref3 = match man3.blob_ref() { Ok(r) => r; Err(_) => panic("ref3") }
+    expect(
+      node_a.apply_local_delta(w, gid, make_blob_delta(id_a.device_card().actor_id(), 3L, "doc/3", "b", ref3), now_us()).is_ok(),
+      "apply blob3",
+    )
+    expect(
+      poll_pair_until(w, node_a, node_b, 10000L, fn() -> Bool {
+        node_b.has_complete_blob(gid, man3.digest) is Ok(true)
+      }),
+      "Blob 3 synced over Direct path",
+    )
+    expect(
+      node_a.peer_path(node_b.id()) is Some(seep_quic::PathKind::Direct(_)),
+      "Phase 3 remains on Direct path",
+    )
+
+    // Verify all 3 blobs match byte-for-byte and already-acked chunks were not retransmitted.
+    expect(node_b.read_blob_bytes(gid, man1.digest) is Ok(Some(b1)) && b1 == blob1, "Blob 1 intact")
+    expect(node_b.read_blob_bytes(gid, man2.digest) is Ok(Some(b2)) && b2 == blob2, "Blob 2 intact")
+    expect(node_b.read_blob_bytes(gid, man3.digest) is Ok(Some(b3)) && b3 == blob3, "Blob 3 intact")
+    let reads_after_3 = match node_a.group_stats(gid) { Some(st) => st.chunks_read; None => 0 }
+    expect(reads_after_2 - reads_after_1 <= man2.chunk_count() + 1, "Blob 2 did not retransmit acked chunks across path switch")
+    expect(reads_after_3 - reads_after_2 == man3.chunk_count(), "Blob 3 did not retransmit acked chunks from Blob 1/2")
+
+    node_a.close(w, now_us())
+    node_b.close(w, now_us())
+    relay.stop(w)
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Silent peer drop, dead connection eviction, and opposite-direction redial
+// ---------------------------------------------------------------------------------------------
+test "silent peer drop evicts dead connection and opposite-direction redial syncs cleanly" (w : World) {
+  let domain = test_domain()
+  let id_a = make_identity(domain, 700)
+  let id_b = make_identity(domain, 800)
+  let (roster, keys) = make_group(domain, id_a, id_b, 900)
+  let gid = roster.group_id()
+
+  let fast_profile = KeepAliveProfile::Custom(250L, 1200L, 1500L, 200L, 2000L)
+  let store_a = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let store_b1 = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let node_a = bind_node(w, id_a, store_a, [], fast_profile, 701)
+  let node_b1 = bind_node(w, id_b, store_b1, [], fast_profile, 801)
+
+  expect(node_a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now_us()).is_ok(), "add group A")
+  expect(node_b1.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now_us()).is_ok(), "add group B1")
+  expect(node_a.add_peer(w, node_b1.addr(), Some(id_b.device_card().fingerprint()), [gid], now_us()).is_ok(), "A dials B1")
+
+  expect(
+    node_a.apply_local_delta(w, gid, make_text_delta(id_a.device_card().actor_id(), 1L, "k/1", "v", "before-drop"), now_us()).is_ok(),
+    "delta 1",
+  )
+  expect(
+    poll_pair_until(w, node_a, node_b1, 5000L, fn() -> Bool {
+      match (node_a.group_projection(gid), node_b1.group_projection(gid)) {
+        (Ok(pa), Ok(pb)) => pa == pb
+        _ => false
+      }
+    }),
+    "initial sync before drop",
+  )
+
+  // Peer B1 disappears silently without sending CONNECTION_CLOSE.
+  node_b1.close(w, now_us())
+
+  // Poll A until the dead connection is evicted in finite time.
+  let dl = now_ms() + 4000L
+  while node_a.is_peer_connected(node_b1.id()) && now_ms() < dl {
+    expect(node_a.poll(w, now_us()).is_ok(), "poll A during timeout")
+    sleep_ms(w, 10)
+  }
+  expect(!node_a.is_peer_connected(node_b1.id()), "dead connection evicted after silent peer drop")
+
+  // Restart B with the same identity and dial A in the opposite direction.
+  let store_b2 = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let node_b2 = bind_node(w, id_b, store_b2, [], fast_profile, 802)
+  expect(node_b2.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now_us()).is_ok(), "add group B2")
+  expect(node_b2.add_peer(w, node_a.addr(), Some(id_a.device_card().fingerprint()), [gid], now_us()).is_ok(), "B2 dials A")
+  expect(
+    node_b2.apply_local_delta(w, gid, make_text_delta(id_b.device_card().actor_id(), 2L, "k/2", "v", "after-redial"), now_us()).is_ok(),
+    "delta 2 on B2",
+  )
+
+  expect(
+    poll_pair_until(w, node_a, node_b2, 5000L, fn() -> Bool {
+      match (node_a.group_projection(gid), node_b2.group_projection(gid)) {
+        (Ok(pa), Ok(pb)) => pa == pb && pa.length() > 0
+        _ => false
+      }
+    }),
+    "opposite-direction redial converged both deltas",
+  )
+
+  node_a.close(w, now_us())
+  node_b2.close(w, now_us())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Multi-group multiplexing over single QUIC connection + SQLite WAL/FULL recovery
+// ---------------------------------------------------------------------------------------------
+test "multi-group multiplexing over single QUIC connection and SQLite recovery" (w : World) {
+  let domain = test_domain()
+  let id_a = make_identity(domain, 1000)
+  let id_b = make_identity(domain, 1100)
+  let (roster1, keys1) = make_group(domain, id_a, id_b, 1200)
+  let (roster2, keys2) = make_group(domain, id_a, id_b, 1300)
+  let gid1 = roster1.group_id()
+  let gid2 = roster2.group_id()
+
+  let store_a = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let store_b = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  match store_a.pragmas() {
+    Ok((_, sync_mode)) => expect(sync_mode == 2L, "SQLite synchronous=FULL (2)")
+    Err(e) => panic(e.to_string())
+  }
+
+  let node_a = bind_node(w, id_a, store_a, [], KeepAliveProfile::Desktop, 1001)
+  let node_b = bind_node(w, id_b, store_b, [], KeepAliveProfile::Desktop, 1101)
+
+  expect(node_a.add_group(GroupConfig::{ domain, identity: id_a, roster: roster1, keys: keys1 }, now_us()).is_ok(), "A g1")
+  expect(node_a.add_group(GroupConfig::{ domain, identity: id_a, roster: roster2, keys: keys2 }, now_us()).is_ok(), "A g2")
+  expect(node_b.add_group(GroupConfig::{ domain, identity: id_b, roster: roster1, keys: keys1 }, now_us()).is_ok(), "B g1")
+  expect(node_b.add_group(GroupConfig::{ domain, identity: id_b, roster: roster2, keys: keys2 }, now_us()).is_ok(), "B g2")
+
+  expect(
+    node_a.add_peer(w, node_b.addr(), Some(id_b.device_card().fingerprint()), [gid1, gid2], now_us()).is_ok(),
+    "add peer with 2 groups",
+  )
+
+  expect(
+    node_a.apply_local_delta(w, gid1, make_text_delta(id_a.device_card().actor_id(), 1L, "folder1/a", "t", "one"), now_us()).is_ok(),
+    "write group 1",
+  )
+  expect(
+    node_a.apply_local_delta(w, gid2, make_text_delta(id_a.device_card().actor_id(), 1L, "folder2/b", "t", "two"), now_us()).is_ok(),
+    "write group 2",
+  )
+
+  expect(
+    poll_pair_until(w, node_a, node_b, 5000L, fn() -> Bool {
+      match (
+        node_a.group_projection(gid1), node_b.group_projection(gid1),
+        node_a.group_projection(gid2), node_b.group_projection(gid2),
+      ) {
+        (Ok(a1), Ok(b1), Ok(a2), Ok(b2)) => a1 == b1 && a2 == b2 && a1 != a2
+        _ => false
+      }
+    }),
+    "both groups converged independently over one QUIC connection",
+  )
+
+  // Startup refcount rebuild: persist a delta referencing an incomplete blob, reopen group -> WantBlob issued.
+  let store_rec = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let fake_data = det_bytes(1400, 1024)
+  let fake_man = match dstate_sync::PackedBlobManifest::from_bytes(fake_data) { Ok(m) => m; Err(_) => panic("man") }
+  let fake_ref = match fake_man.blob_ref() { Ok(r) => r; Err(_) => panic("ref") }
+  expect(store_rec.save_manifest(gid1, fake_man).is_ok(), "save incomplete manifest")
+  let d_ref = make_blob_delta(id_a.device_card().actor_id(), 10L, "doc/pending", "file", fake_ref)
+  expect(store_rec.persist_delta(gid1, d_ref, [fake_ref], []).is_ok(), "persist delta with ref")
+  let node_rec = bind_node(w, id_a, store_rec, [], KeepAliveProfile::Mobile, 1401)
+  expect(node_rec.add_group(GroupConfig::{ domain, identity: id_a, roster: roster1, keys: keys1 }, now_us()).is_ok(), "reopen group")
+  match node_rec.group_stats(gid1) {
+    Some(st) => expect(st.want_issued == 1, "startup rebuild_refcounts re-issued WantBlob: got want_issued=" + st.want_issued.to_string())
+    None => panic("missing stats on reopened node")
+  }
+
+  node_a.close(w, now_us())
+  node_b.close(w, now_us())
+  node_rec.close(w, now_us())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Long idle keep-alive and immediate post-idle sync
+// ---------------------------------------------------------------------------------------------
+test "idle past 10 seconds keeps connection alive and syncs immediately" (w : World) {
+  let domain = test_domain()
+  let id_a = make_identity(domain, 1500)
+  let id_b = make_identity(domain, 1600)
+  let (roster, keys) = make_group(domain, id_a, id_b, 1700)
+  let gid = roster.group_id()
+
+  let store_a = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let store_b = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let node_a = bind_node(w, id_a, store_a, [], KeepAliveProfile::Desktop, 1501)
+  let node_b = bind_node(w, id_b, store_b, [], KeepAliveProfile::Desktop, 1601)
+
+  expect(node_a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now_us()).is_ok(), "add group A")
+  expect(node_b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now_us()).is_ok(), "add group B")
+  expect(node_a.add_peer(w, node_b.addr(), Some(id_b.device_card().fingerprint()), [gid], now_us()).is_ok(), "connect")
+
+  expect(
+    node_a.apply_local_delta(w, gid, make_text_delta(id_a.device_card().actor_id(), 1L, "t6/1", "v", "before-idle"), now_us()).is_ok(),
+    "delta 1",
+  )
+  expect(
+    poll_pair_until(w, node_a, node_b, 5000L, fn() -> Bool {
+      match (node_a.group_projection(gid), node_b.group_projection(gid)) {
+        (Ok(pa), Ok(pb)) => pa == pb
+        _ => false
+      }
+    }),
+    "initial sync before 10s idle",
+  )
+
+  // Stay completely idle for 10.5 seconds while driving keep-alive polls.
+  let idle_until = now_ms() + 10500L
+  while now_ms() < idle_until {
+    let t = now_us()
+    expect(node_a.poll(w, t).is_ok(), "idle poll A")
+    expect(node_b.poll(w, t).is_ok(), "idle poll B")
+    expect(node_a.is_peer_connected(node_b.id()), "connection stayed alive during 10s idle")
+    sleep_ms(w, 25)
+  }
+
+  // Write Delta 2 after > 10s idle and verify immediate sync (< 1000 ms).
+  expect(
+    node_a.apply_local_delta(w, gid, make_text_delta(id_a.device_card().actor_id(), 2L, "t6/2", "v", "after-10s-idle"), now_us()).is_ok(),
+    "delta 2 after idle",
+  )
+  expect(
+    poll_pair_until(w, node_a, node_b, 1500L, fn() -> Bool {
+      match (node_a.group_projection(gid), node_b.group_projection(gid)) {
+        (Ok(pa), Ok(pb)) => pa == pb
+        _ => false
+      }
+    }),
+    "immediate sync succeeded after > 10s idle",
+  )
+
+  node_a.close(w, now_us())
+  node_b.close(w, now_us())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Adding a group after connection + automatic stream reopen after single-stream close
+// ---------------------------------------------------------------------------------------------
+test "adding a group after connect and reopening a closed stream reuse the live QUIC connection" (w : World) {
+  let domain = test_domain()
+  let id_a = make_identity(domain, 1800)
+  let id_b = make_identity(domain, 1900)
+  let (roster1, keys1) = make_group(domain, id_a, id_b, 2000)
+  let (roster2, keys2) = make_group(domain, id_a, id_b, 2100)
+  let gid1 = roster1.group_id()
+  let gid2 = roster2.group_id()
+
+  let store_a = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let store_b = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let profile = KeepAliveProfile::Custom(500L, 2000L, 15000L, 100L, 1000L)
+  let node_a = bind_node(w, id_a, store_a, [], profile, 1801)
+  let node_b = bind_node(w, id_b, store_b, [], profile, 1901)
+
+  expect(node_a.add_group(GroupConfig::{ domain, identity: id_a, roster: roster1, keys: keys1 }, now_us()).is_ok(), "A g1")
+  expect(node_b.add_group(GroupConfig::{ domain, identity: id_b, roster: roster1, keys: keys1 }, now_us()).is_ok(), "B g1")
+  expect(node_a.add_peer(w, node_b.addr(), Some(id_b.device_card().fingerprint()), [gid1], now_us()).is_ok(), "connect g1")
+
+  expect(
+    node_a.apply_local_delta(w, gid1, make_text_delta(id_a.device_card().actor_id(), 1L, "g1/a", "v", "init"), now_us()).is_ok(),
+    "g1 delta 1",
+  )
+  expect(
+    poll_pair_until(w, node_a, node_b, 5000L, fn() -> Bool {
+      match (node_a.group_projection(gid1), node_b.group_projection(gid1)) {
+        (Ok(pa), Ok(pb)) => pa == pb
+        _ => false
+      }
+    }),
+    "initial group 1 converged",
+  )
+  let initial_conn = match node_a.peers.get(node_b.id().to_hex()) {
+    Some(p) => p.active_conn
+    None => None
+  }
+  expect(initial_conn.is_some(), "active QUIC connection established")
+
+  // 1. Add Group 2 after peers are already connected -> opens new stream on the same QUIC connection and syncs.
+  expect(node_a.add_group(GroupConfig::{ domain, identity: id_a, roster: roster2, keys: keys2 }, now_us()).is_ok(), "A g2")
+  expect(node_b.add_group(GroupConfig::{ domain, identity: id_b, roster: roster2, keys: keys2 }, now_us()).is_ok(), "B g2")
+  expect(node_a.add_peer(w, node_b.addr(), Some(id_b.device_card().fingerprint()), [gid2], now_us()).is_ok(), "attach g2")
+  expect(
+    node_a.apply_local_delta(w, gid2, make_text_delta(id_a.device_card().actor_id(), 1L, "g2/a", "v", "added-later"), now_us()).is_ok(),
+    "g2 delta 1",
+  )
+  expect(
+    poll_pair_until(w, node_a, node_b, 5000L, fn() -> Bool {
+      match (node_a.group_projection(gid2), node_b.group_projection(gid2)) {
+        (Ok(pa), Ok(pb)) => pa == pb && pa.length() > 0
+        _ => false
+      }
+    }),
+    "group 2 added after connect converged on existing QUIC connection",
+  )
+  let conn_after_g2 = match node_a.peers.get(node_b.id().to_hex()) {
+    Some(p) => p.active_conn
+    None => None
+  }
+  expect(conn_after_g2 == initial_conn, "adding group 2 reused the same QUIC connection")
+
+  // 2. Peer B resets Group 1's single QUIC stream while keeping the QUIC connection alive ->
+  //    node A receives the real NetEvent::StreamClosed, schedules backoff, and auto-reopens.
+  let g1_hex = base64::hex_encode(gid1)
+  let mut closed_one = false
+  for sid in node_b.streams_by_id.keys() {
+    if node_b.streams_by_id.get(sid) is Some(st) && st.group_hex == g1_hex {
+      expect(
+        node_b.apply_net(w, now_us(), seep_p2p::NetCommand::ResetStream(st.conn_handle, st.quic_stream, 0UL)).is_ok(),
+        "peer B resets Group 1 stream",
+      )
+      expect(
+        node_b.apply_net(w, now_us(), seep_p2p::NetCommand::StopSending(st.conn_handle, st.quic_stream, 0UL)).is_ok(),
+        "peer B stops sending on Group 1 stream",
+      )
+      closed_one = true
+      break
+    }
+  }
+  expect(closed_one, "peer B sent ResetStream for Group 1")
+  // Poll until node A processes the real NetEvent::StreamClosed from peer B's reset.
+  expect(
+    poll_pair_until(w, node_a, node_b, 3000L, fn() -> Bool {
+      match initial_conn {
+        Some(h) => !node_a.has_group_stream_on_conn(h, g1_hex)
+        None => false
+      }
+    }),
+    "node A processed real StreamClosed for Group 1",
+  )
+
+  expect(
+    node_a.apply_local_delta(w, gid1, make_text_delta(id_a.device_card().actor_id(), 2L, "g1/b", "v", "after-stream-reopen"), now_us()).is_ok(),
+    "g1 delta 2",
+  )
+  expect(
+    poll_pair_until(w, node_a, node_b, 5000L, fn() -> Bool {
+      match (node_a.group_projection(gid1), node_b.group_projection(gid1)) {
+        (Ok(pa), Ok(pb)) => pa == pb
+        _ => false
+      }
+    }),
+    "Group 1 stream reopened automatically and converged delta 2",
+  )
+  let conn_after_reopen = match node_a.peers.get(node_b.id().to_hex()) {
+    Some(p) => p.active_conn
+    None => None
+  }
+  expect(conn_after_reopen == initial_conn, "stream reopen reused the same QUIC connection")
+
+  node_a.close(w, now_us())
+  node_b.close(w, now_us())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loopback wss:// packet relay TLS certificate verification
+// ---------------------------------------------------------------------------------------------
+let test_wss_leaf_der_hex : String = "3082013f3081f2a003020102020102300506032b6570301f311d301b06035504030c1450696f6e205465737420456432" +
+"35353139204341301e170d3236303130313030303030305a170d3336303130313030303030305a301631143012060355" +
+"04030c0b6578616d706c652e636f6d302a300506032b6570032100bbc93545a9645762fabb1c24161d0b3b9dbb4209cc" +
+"de5ab8319da1f491cbdda4a35c305a300c0603551d130101ff04023000300e0603551d0f0101ff040403020780301306" +
+"03551d25040c300a06082b0601050507030130250603551d11041e301c820b6578616d706c652e636f6d820d2a2e6578" +
+"616d706c652e636f6d300506032b65700341008fdc593159800a24f431c290b2584d68832e3f579434773c615d6ba46c" +
+"090866c4bda981f80c2cf7908098bf31fed67ddfacd5b21cef4d9caa15e5b6a02e060f"
+
+let test_wss_leaf_seed_hex : String = "38dbfa0c8d5f4aaf7f78392f19fc2a33dfbe0d6ef449d3323e375efd5d650bc3"
+
+test "wss packet relay rejects untrusted certificate and syncs with trusted pin" (w : World) {
+  let leaf_der = match base64::hex_decode(test_wss_leaf_der_hex) { Ok(b) => b; Err(_) => panic("leaf hex") }
+  let leaf_seed = match base64::hex_decode(test_wss_leaf_seed_hex) { Ok(b) => b; Err(_) => panic("seed hex") }
+  let leaf_pin = crypto::sha256(leaf_der)
+  let leaf_der_imm = leaf_der.to_imm()
+  let leaf_seed_imm = leaf_seed.to_imm()
+
+  let (lfd, waker, relay) = match seep_runtime::relay_bind(w, "127.0.0.1", 0) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  let wss_url = "wss://127.0.0.1:" + relay.port.to_string() + "/v1/pkt"
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let cred = tls13::ServerCredential::{
+        chain: [leaf_der_imm.to_bytes()],
+        key: tls13::ServerKey::Ed25519(leaf_seed_imm.to_bytes()),
+        names: [],
+      }
+      let scfg = tls13::ServerConfig::{ ..tls13::ServerConfig::new([cred]), alpn: ["http/1.1"] }
+      let core = match seep::RelayCore::new(None) { Ok(c) => c; Err(_) => panic("RelayCore") }
+      seep_runtime::serve_relay_loop_with_tls(w, lfd, waker, relay, core, Some(scfg))
+    })
+
+    // 1. Untrusted certificate (default WebPKI against self-signed test cert) must be rejected.
+    let domain = test_domain()
+    let id_bad = make_identity(domain, 2200)
+    let ep_bad = seep_quic::EndpointConfig::{
+      ..seep_quic::EndpointConfig::new(make_secret_for(id_bad), [seep::seep_alpn]),
+      relay_url: Some(wss_url),
+    }
+    let bad_bind = match udp::SocketAddr::parse("127.0.0.1:0") { Some(a) => a; None => panic("bind") }
+    let bad_ent = NodeTestEntropy::{ state: 2201UL }
+    let bad_driver = match seep_p2p::NetDriver::bind(w, seep_p2p::NetConfig::new(ep_bad), bad_ent, bad_bind, now_us()) {
+      Ok(d) => d
+      Err(e) => panic("bad_driver: " + e.to_string())
+    }
+    let mut bad_ready = false
+    let dl_bad = now_ms() + 800L
+    while now_ms() < dl_bad {
+      for ev in bad_driver.poll(w, now_us()) {
+        if ev is seep_p2p::NetEvent::RelayReady(_) { bad_ready = true }
+      }
+      sleep_ms(w, 10)
+    }
+    expect(!bad_ready, "default WebPKI trust must reject self-signed wss:// relay certificate")
+    bad_driver.close(w, now_us())
+
+    // 2. Trusted certificate pin connects and syncs delta over wss://127.0.0.1:<port>/v1/pkt with UDP blocked.
+    let trust = seep_p2p::RelayTrustMode::PinnedLeafSha256(leaf_pin, Some("example.com"))
+    let id_a = make_identity(domain, 2300)
+    let id_b = make_identity(domain, 2400)
+    let (roster, keys) = make_group(domain, id_a, id_b, 2500)
+    let gid = roster.group_id()
+
+    let store_a = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+    let store_b = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+    let node_a = bind_node(w, id_a, store_a, [wss_url], KeepAliveProfile::Desktop, 2301, relay_trust=trust)
+    let node_b = bind_node(w, id_b, store_b, [wss_url], KeepAliveProfile::Desktop, 2401, relay_trust=trust)
+
+    expect(node_a.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true)).is_ok(), "block UDP A")
+    expect(node_b.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true)).is_ok(), "block UDP B")
+    expect(node_a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now_us()).is_ok(), "A g")
+    expect(node_b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now_us()).is_ok(), "B g")
+
+    let b_relay_only = seep_quic::EndpointAddr::new(node_b.id()).with_relay(wss_url)
+    expect(node_a.add_peer(w, b_relay_only, Some(id_b.device_card().fingerprint()), [gid], now_us()).is_ok(), "A->B")
+    expect(
+      node_a.apply_local_delta(w, gid, make_text_delta(id_a.device_card().actor_id(), 1L, "wss/1", "v", "verified-tls"), now_us()).is_ok(),
+      "delta over wss",
+    )
+    expect(
+      poll_pair_until(w, node_a, node_b, 10000L, fn() -> Bool {
+        match (node_a.group_projection(gid), node_b.group_projection(gid)) {
+          (Ok(pa), Ok(pb)) => pa == pb && pa.length() > 0
+          _ => false
+        }
+      }),
+      "trusted wss:// packet relay completed handshake and synced delta",
+    )
+
+    node_a.close(w, now_us())
+    node_b.close(w, now_us())
+    relay.stop(w)
+  })
+}

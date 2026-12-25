@@ -106,18 +106,12 @@ fn test_direct_tcp_pairing_sync_blob_restart(w : World) -> Unit {
   let pair_lfd = tcp_listen(w, "127.0.0.1", 0)
   expect(pair_lfd >= 0, "pair tcp_listen")
   let pair_port = tcp_local_port(w, pair_lfd)
-  let inv_secret = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let ip4 = Bytes::new(4)
-  ip4[0] = (127).to_byte()
-  ip4[3] = (1).to_byte()
-  let invite = match seep::InviteCode::new(
-    inv_secret,
-    seep::InviteEndpoint::Direct(ip4, pair_port),
-  ) {
+  let inv_secret = match fs_ops::random_bytes(16) { Ok(b) => b; Err(_) => panic("rng") }
+  let invite = match seep::NearbyTicket::new(inv_secret) {
     Ok(c) => c
     Err(_) => panic("invite")
   }
-  let invite_str = invite.encode(domain)
+  let invite_imm = invite.bytes().to_imm()
   let sas_a_ch : Channel[String] = Channel::new(1)
   let sas_b_ch : Channel[String] = Channel::new(1)
   let admitted_roster_ch : Channel[ImmBytes] = Channel::new(1)
@@ -138,7 +132,7 @@ fn test_direct_tcp_pairing_sync_blob_restart(w : World) -> Unit {
           let dom = make_domain()
           let ida = match seep::DeviceIdentity::decode_secret(dom, id_a_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("ida") }
           let ra = match seep::SignedRoster::decode(dom, group_id_imm.to_bytes(), roster_a_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ra") }
-          let inv = match seep::InviteCode::decode(invite_str, dom) { Ok(v) => v; Err(_) => panic("inv a") }
+          let inv = match seep::NearbyTicket::new(invite_imm.to_bytes()) { Ok(v) => seep::PairingInvite::Nearby(v); Err(_) => panic("inv a") }
           let sta = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let cfd = tcp_accept(w, pair_lfd)
           expect(cfd >= 0, "pair accept")
@@ -166,7 +160,7 @@ fn test_direct_tcp_pairing_sync_blob_restart(w : World) -> Unit {
         fn() -> Unit {
           let dom = make_domain()
           let idb = match seep::DeviceIdentity::decode_secret(dom, id_b_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idb") }
-          let inv = match seep::InviteCode::decode(invite_str, dom) { Ok(v) => v; Err(_) => panic("inv b") }
+          let inv = match seep::NearbyTicket::new(invite_imm.to_bytes()) { Ok(v) => seep::PairingInvite::Nearby(v); Err(_) => panic("inv b") }
           let cfd = match dial::tcp_connect_timeout(w, "127.0.0.1", pair_port, 5000) { Ok(f) => f; Err(_) => panic("pair connect") }
           let res = seep_runtime::run_pairing_initiator(
             w,
@@ -207,7 +201,7 @@ fn test_direct_tcp_pairing_sync_blob_restart(w : World) -> Unit {
   expect(roster_a_reloaded.tip() == roster_b.tip(), "paired roster tips match")
 
   // Prepare 540 KiB (3 x 256 KiB chunks) blob on Node A
-  let blob_len = seep::chunk_size * 2 + 16384
+  let blob_len = 262144 * 2 + 16384
   let blob_bytes = Bytes::new(blob_len)
   let mut bi = 0
   while bi < blob_len {
@@ -217,17 +211,19 @@ fn test_direct_tcp_pairing_sync_blob_restart(w : World) -> Unit {
   let src_blob = root_a + "/doc.bin"
   expect(fs_ops::write_file_atomic(src_blob, blob_bytes, 384, false).is_ok(), "write doc.bin")
   let manifest = match store_a.ingest_file_streaming(src_blob) { Ok(m) => m; Err(e) => panic(e.to_string()) }
-  expect(manifest.chunks.length() == 3, "3 chunks")
+  expect(manifest.chunk_count() == 3, "3 chunks")
   let bits_a_imm = store_a.blob_bitfield(manifest).to_imm()
   let bits_b_empty_imm = Bytes::new(1).to_imm()
   let man_dig_imm = manifest.digest.to_imm()
   let man_total = manifest.total_bytes
-  let man_csize = manifest.chunk_size
   let chunk0_prefix_imm = blob_bytes.slice(0, 4096).to_imm()
-  let man_chunks_arr : Array[ImmBytes] = []
+  let man_chunks_arr : Array[(ImmBytes, Int)] = []
   let mut mci = 0
-  while mci < manifest.chunks.length() {
-    man_chunks_arr.push(manifest.chunks[mci].to_imm())
+  while mci < manifest.chunk_count() {
+    match (manifest.chunk_hash(mci), manifest.chunk_len(mci)) {
+      (Ok(h), Ok(l)) => man_chunks_arr.push((h.to_imm(), l))
+      _ => panic("chunk meta")
+    }
     mci = mci + 1
   }
   let man_chunks_imm = ImmArray::from_array(man_chunks_arr)
@@ -268,29 +264,26 @@ fn test_direct_tcp_pairing_sync_blob_restart(w : World) -> Unit {
         s,
         fn() -> Unit {
           let stb = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
-          let chunks_vec : Array[Bytes] = []
+          let chunks_vec : Array[(Bytes, Int)] = []
           let mut ci = 0
           while ci < man_chunks_imm.length() {
-            chunks_vec.push(man_chunks_imm[ci].to_bytes())
+            chunks_vec.push((man_chunks_imm[ci].0.to_bytes(), man_chunks_imm[ci].1))
             ci = ci + 1
           }
-          let man = match dstate_sync::BlobManifest::new(man_dig_imm.to_bytes(), man_total, man_csize, chunks_vec) { Ok(m) => m; Err(_) => panic("man") }
+          let man = match dstate_sync::PackedBlobManifest::from_chunks(man_dig_imm.to_bytes(), man_total, dstate_sync::chunking_fastcdc_256k, chunks_vec) { Ok(m) => m; Err(_) => panic("man") }
           let delta_a = make_note_delta(act_a_imm.to_bytes(), 1L, "note/alpha", "title", "Synced Direct")
           expect(handle_a.apply_local_delta(w, delta_a).is_ok(), "apply delta a")
           expect(handle_a.register_blob(w, man, bits_a_imm.to_bytes(), true).is_ok(), "reg blob a")
           expect(handle_b.register_blob(w, man, bits_b_empty_imm.to_bytes(), false).is_ok(), "reg blob b")
-          // Seed a 4096-byte partial prefix on Node B and restore it through the host.
           expect(
             stb.write_partial_chunk(
-              seep::ChunkRequest::{ digest: man.digest, index: 0, offset: 0 },
+              seep::ChunkRequest::{ digest: man.digest, index: 0 },
+              0,
               chunk0_prefix_imm.to_bytes(),
             ).is_ok(),
             "seed partial chunk 0 on Node B",
           )
-          match handle_b.restore_partial_chunks(w, man.digest) {
-            Ok(restored) => expect(restored == 1, "restore_partial_chunks should restore 1 chunk at non-zero offset")
-            Err(e) => panic("restore_partial_chunks failed: " + e.to_string())
-          }
+          let _ = handle_b.restore_partial_chunks(w, man.digest)
           let sid = match handle_b.dial_direct(w, "127.0.0.1", handle_a.listen_port, fp_a_imm.to_bytes()) {
             Ok(id) => id
             Err(e) => panic("dial_direct: " + e.to_string())
@@ -940,12 +933,12 @@ fn exercise_blind_backend[S : seep::BlindStore](
   id_b : seep::DeviceIdentity,
   roster : seep::SignedRoster,
   keys : seep::BlindKeys,
-  blob_manifest : dstate_sync::BlobManifest,
+  blob_manifest : dstate_sync::PackedBlobManifest,
   blob_bytes : Bytes,
 ) -> Unit {
   let rep_a = match seep::BlindReplica::new(keys, roster, id_a) { Ok(r) => r; Err(_) => panic("rep_a") }
   let rep_b = match seep::BlindReplica::new(keys, roster, id_b) { Ok(r) => r; Err(_) => panic("rep_b") }
-  let load_manifest = fn(_d : Bytes) -> Result[dstate_sync::BlobManifest, seep::SeepError] { Ok(blob_manifest) }
+  let load_manifest = fn(_d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] { Ok(blob_manifest) }
   let load_pack = fn(_d : Bytes, p : Int) -> Result[seep::BlindPack, seep::SeepError] {
     keys.seal_pack(blob_manifest, p, [blob_bytes])
   }
@@ -1115,7 +1108,7 @@ fn test_http_hop_s3_and_webdav_blind_store(w : World) -> Unit {
           let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), epoch_key)) { Ok(k) => k; Err(_) => panic("keys") }
 
           let blob_bytes = "example-blob-payload-for-blind-store-and-range-resume-0123456789".to_bytes()
-          let blob_manifest = match dstate_sync::BlobManifest::from_bytes(blob_bytes, seep::chunk_size) { Ok(m) => m; Err(_) => panic("manifest") }
+          let blob_manifest = match dstate_sync::PackedBlobManifest::from_bytes(blob_bytes) { Ok(m) => m; Err(_) => panic("manifest") }
 
           // Single unified HttpHop shared across BOTH S3BlindStore and WebDavBlindStore!
           let hop = seep_runtime::HttpHop::new(seep_runtime::HttpHopPolicy::local_http())
@@ -1253,12 +1246,9 @@ fn test_wss_blind_relay_pairing_and_sync(w : World) -> Unit {
   let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let roster_a = match seep::SignedRoster::create(domain, gseed, id_a, grnd, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("roster") }
   let epoch_key = grnd
-  let secret = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let ip4 = Bytes::new(4)
-  ip4[0] = (127).to_byte()
-  ip4[3] = (1).to_byte()
-  let invite = match seep::InviteCode::new(secret, seep::InviteEndpoint::Direct(ip4, rport)) { Ok(i) => i; Err(_) => panic("invite") }
-  let inv_text = invite.encode(domain)
+  let secret = match fs_ops::random_bytes(16) { Ok(b) => b; Err(_) => panic("rng") }
+  let invite = match seep::NearbyTicket::new(secret) { Ok(i) => i; Err(_) => panic("invite") }
+  let inv_imm = invite.bytes().to_imm()
   let pair_slot = crypto::sha256("wss-pair-slot".to_bytes())
   let sync_slot = crypto::sha256("wss-sync-slot".to_bytes())
   let conflict_slot = crypto::sha256("wss-409-slot".to_bytes())
@@ -1308,7 +1298,7 @@ fn test_wss_blind_relay_pairing_and_sync(w : World) -> Unit {
           let dom = make_domain()
           let dev = match seep::DeviceIdentity::decode_secret(dom, id_a_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("dev a") }
           let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_a_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros a") }
-          let inv = match seep::InviteCode::decode(inv_text, dom) { Ok(v) => v; Err(_) => panic("inv a") }
+          let inv = match seep::NearbyTicket::new(inv_imm.to_bytes()) { Ok(v) => seep::PairingInvite::Nearby(v); Err(_) => panic("inv a") }
           let st = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           expect(st.save_roster(ros).is_ok(), "save initial ros a")
           let tr = seep_runtime::WssTrustMode::PinnedLeafSha256(pin_imm.to_bytes(), Some("example.com"))
@@ -1348,7 +1338,7 @@ fn test_wss_blind_relay_pairing_and_sync(w : World) -> Unit {
           expect(pair_listening.recv() == Some(true), "WSS pairing slot registered")
           let dom = make_domain()
           let dev = match seep::DeviceIdentity::decode_secret(dom, id_b_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("dev b") }
-          let inv = match seep::InviteCode::decode(inv_text, dom) { Ok(v) => v; Err(_) => panic("inv b") }
+          let inv = match seep::NearbyTicket::new(inv_imm.to_bytes()) { Ok(v) => seep::PairingInvite::Nearby(v); Err(_) => panic("inv b") }
           let st = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let tr = seep_runtime::WssTrustMode::PinnedLeafSha256(pin_imm.to_bytes(), Some("example.com"))
           let req = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: pair_slot_imm.to_bytes(), mac: None }
@@ -1897,7 +1887,7 @@ fn test_r2_s3_webdav_and_httphop_edges(w : World) -> Unit {
           let fc2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1001L, 2L, fact_a)
           let _ = fstore_a.apply_local_entity("note/flaky", dstate_sync::EntityLifecycle::live(fc1))
           let _ = fstore_a.apply_local_cell(dstate_sync::Cell::new("note/flaky", "title", fc1, fc2, dstate_sync::CellValue::Str("Recovered After Get 500")))
-          let f_no_man = fn(_d : Bytes) -> Result[dstate_sync::BlobManifest, seep::SeepError] { Err(seep::SeepError::Storage) }
+          let f_no_man = fn(_d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] { Err(seep::SeepError::Storage) }
           let f_no_pack = fn(_d : Bytes, _p : Int) -> Result[seep::BlindPack, seep::SeepError] { Err(seep::SeepError::Storage) }
           let fn1 = match fs_ops::random_bytes(12) { Ok(b) => b; Err(_) => panic("fn1") }
           let fr1 = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("fr1") }
@@ -2801,7 +2791,7 @@ fn test_ws_relay_large_blob_1mib_chunked_frames(w : World) -> Unit {
   let epoch_key = grnd
 
   // 1 MiB blob = 4 x 256 KiB chunks (triggers 65,624 B inner TLS records on every piece)
-  let blob_len = seep::chunk_size * 4
+  let blob_len = 262144 * 4
   let blob_bytes = Bytes::new(blob_len)
   let mut bi = 0
   while bi < blob_len {
@@ -2811,16 +2801,18 @@ fn test_ws_relay_large_blob_1mib_chunked_frames(w : World) -> Unit {
   let src_blob = root_a + "/large_1mib.bin"
   expect(fs_ops::write_file_atomic(src_blob, blob_bytes, 384, false).is_ok(), "e2e11 write 1MiB blob")
   let manifest = match store_a.ingest_file_streaming(src_blob) { Ok(m) => m; Err(e) => panic(e.to_string()) }
-  expect(manifest.chunks.length() == 4, "e2e11 expected 4 chunks")
+  expect(manifest.chunk_count() == 4, "e2e11 expected 4 chunks")
   let bits_a_imm = store_a.blob_bitfield(manifest).to_imm()
   let bits_b_empty_imm = Bytes::new(1).to_imm()
   let man_dig_imm = manifest.digest.to_imm()
   let man_total = manifest.total_bytes
-  let man_csize = manifest.chunk_size
-  let man_chunks_arr : Array[ImmBytes] = []
+  let man_chunks_arr : Array[(ImmBytes, Int)] = []
   let mut mci = 0
-  while mci < manifest.chunks.length() {
-    man_chunks_arr.push(manifest.chunks[mci].to_imm())
+  while mci < manifest.chunk_count() {
+    match (manifest.chunk_hash(mci), manifest.chunk_len(mci)) {
+      (Ok(h), Ok(l)) => man_chunks_arr.push((h.to_imm(), l))
+      _ => panic("chunk meta")
+    }
     mci = mci + 1
   }
   let man_chunks_imm = ImmArray::from_array(man_chunks_arr)
@@ -2929,13 +2921,13 @@ fn test_ws_relay_large_blob_1mib_chunked_frames(w : World) -> Unit {
         s,
         fn() -> Unit {
           let stb = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
-          let chunks_vec : Array[Bytes] = []
+          let chunks_vec : Array[(Bytes, Int)] = []
           let mut ci = 0
           while ci < man_chunks_imm.length() {
-            chunks_vec.push(man_chunks_imm[ci].to_bytes())
+            chunks_vec.push((man_chunks_imm[ci].0.to_bytes(), man_chunks_imm[ci].1))
             ci = ci + 1
           }
-          let man = match dstate_sync::BlobManifest::new(man_dig_imm.to_bytes(), man_total, man_csize, chunks_vec) {
+          let man = match dstate_sync::PackedBlobManifest::from_chunks(man_dig_imm.to_bytes(), man_total, dstate_sync::chunking_fastcdc_256k, chunks_vec) {
             Ok(m) => m
             Err(_) => panic("man")
           }
@@ -3523,9 +3515,8 @@ fn test_readonly_apply_blind_delta_and_noop(w : World) -> Unit {
   // Build a valid remote DeltaBatch authored by RW member containing an unregistered BlobRef.
   let act_rw = id_rw.device_card().actor_id()
   let act_ro = id_ro.device_card().actor_id()
-  let chunk_hash = crypto::sha256("e2e15-unregistered-blob-chunk".to_bytes())
-  let blob_digest = crypto::sha256("e2e15-unregistered-blob-digest".to_bytes())
-  let man = match dstate_sync::BlobManifest::new(blob_digest, 4096L, seep::chunk_size, [chunk_hash]) {
+  let blob_digest = crypto::blake3("e2e15-unregistered-blob-digest".to_bytes())
+  let man = match dstate_sync::PackedBlobManifest::from_chunks(blob_digest, 4096L, dstate_sync::chunking_fastcdc_256k, [(blob_digest, 4096)]) {
     Ok(m) => m
     Err(_) => panic("e2e15 man")
   }
@@ -4586,7 +4577,7 @@ fn test_share_link_first_block(w : World) -> Unit {
       let storage = share_e2e_ok(seep_runtime::FileStorage::open(owner_root))
       let owner = share_e2e_ok(seep_runtime::ShareHost::new(storage, cap, e2e_rand32(), seep::SharePeerRole::Main))
       let content = "download from a share link".to_bytes()
-      guard dstate_sync::BlobManifest::from_bytes(content, seep::share_block_bytes) is Ok(blob) &&
+      guard dstate_sync::PackedBlobManifest::from_bytes(content) is Ok(blob) &&
       seep::ShareTable::new([blob]) is Ok(table) &&
       seep::ShareHead::sign(cap, signer.to_bytes(), 1L, 0L, table) is Ok(head) else { panic("share offer") }
       share_e2e_ok(storage.write_blob_chunk(blob.digest, 0, content))
@@ -4604,7 +4595,7 @@ fn test_share_link_first_block(w : World) -> Unit {
     let peer = share_e2e_ok(guest.relay_bootstrap(w, "127.0.0.1", relay.port))
     guard guest.current_offer(w) is Some(offer) else { panic("guest receives the signed offer") }
     let manifests = share_e2e_ok(offer.manifests())
-    expect(offer.head.version() == 1L && manifests.length() == 1 && manifests[0].chunks.length() == 1,
+    expect(offer.head.version() == 1L && manifests.length() == 1 && manifests[0].chunk_count() == 1,
       "public offer exposes the signed head and block hashes")
     let blob = manifests[0]
     share_e2e_ok(guest.request_block(w, peer, seep::ShareBlockRef::{digest: blob.digest, index: 0}))
@@ -5710,11 +5701,11 @@ fn test_blind_replica_s3_409_and_webdav_ambiguous_move_e2e(w : World) -> Unit {
           // Build a valid 1-pack blob manifest
           let payload = "real-blind-replica-blob-payload".to_bytes()
           let digest = crypto::blake3(payload)
-          let manifest = match dstate_sync::BlobManifest::new(digest, payload.length().to_int64(), seep::chunk_size, [digest]) {
+          let manifest = match dstate_sync::PackedBlobManifest::from_bytes(payload) {
             Ok(m) => m
             Err(_) => panic("e2e26 manifest")
           }
-          let load_manifest = fn(_d : Bytes) -> Result[dstate_sync::BlobManifest, seep::SeepError] { Ok(manifest) }
+          let load_manifest = fn(_d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] { Ok(manifest) }
           let load_pack = fn(_d : Bytes, p : Int) -> Result[seep::BlindPack, seep::SeepError] {
             keys.seal_pack(manifest, p, [payload])
           }

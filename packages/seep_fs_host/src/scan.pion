@@ -207,7 +207,7 @@ fn Host::scan_file(
   }
   if batch.is_none() {
     let meta = seep_fs::FileMeta::{kind: seep_fs::Kind::File, size: current.size, mtime_ns: current.mtime_ns,
-      executable: false, symlink_target: None, blob_ref: Some(reference)}
+      mode: 420, symlink_target: None, blob_ref: Some(reference)}
     batch = Some(seep_fs::put(store, path, base, meta, clock)?)
   }
   guard batch is Some(delta) else { return Err("missing file delta") }

@@ -1,0 +1,630 @@
+///| Non-blocking `/v1/pkt` WebSocket relay client with verified TLS 1.3 and jittered backoff.
+import "base64"
+import "quic"
+import "seep_quic"
+import "tcp"
+import "tls13"
+import "webpki_roots"
+import "websocket"
+
+let relay_backoff_min_ms : Int64 = 200L
+let relay_backoff_max_ms : Int64 = 30000L
+let relay_upgrade_timeout_us : Int64 = 5000000L
+let relay_ws_max_msg : Int = 1024 * 1024
+
+///| Trust anchor policy for outer `wss://` TLS 1.3 connections to a packet relay.
+pub enum RelayTrustMode {
+  /// Verify server certificate against embedded Mozilla WebPKI roots (`webpki_roots`) and SNI hostname.
+  WebPki
+  /// Verify server certificate against a single custom CA certificate (DER).
+  SingleCaDer(Bytes)
+  /// Verify server leaf certificate SHA-256 digest (32 bytes) with optional SAN override
+  /// (`verify_name`) for loopback/IP-dialed test or pinned-origin deployments.
+  PinnedLeafSha256(Bytes, Option[String])
+}
+
+fn build_webpki_root_store() -> Option[tls13::RootStore] {
+  let store = tls13::RootStore::empty()
+  let roots = webpki_roots::roots()
+  let mut i = 0
+  while i < roots.length() {
+    let r = roots[i]
+    if store.add_constrained(r.der, r.permitted_dns).is_err() {
+      return None
+    }
+    i = i + 1
+  }
+  Some(store)
+}
+
+fn build_relay_tls_client(
+  w : World,
+  server_name : String,
+  trust : RelayTrustMode,
+  entropy : dyn quic::EntropySource,
+) -> Option[tls13::TlsClient] {
+  let (verify, verify_name) = match trust {
+    RelayTrustMode::WebPki => {
+      guard build_webpki_root_store() is Some(store) else { return None }
+      (tls13::VerifyPolicy::{ anchor: tls13::TrustAnchor::Roots(store), pin_sha256: [] }, None)
+    }
+    RelayTrustMode::SingleCaDer(der) =>
+    (tls13::VerifyPolicy::{ anchor: tls13::TrustAnchor::SingleCaDer(der), pin_sha256: [] }, None)
+    RelayTrustMode::PinnedLeafSha256(pin, vname) =>
+    (tls13::VerifyPolicy::{ anchor: tls13::TrustAnchor::PinnedLeaf, pin_sha256: [pin] }, vname)
+  }
+  let cfg = tls13::ClientConfig::{
+    ..tls13::ClientConfig::new(server_name),
+    verify_name: verify_name,
+    alpn: ["http/1.1"],
+    verify: verify,
+    now_unix: clock_now_ms(w) / 1000L,
+  }
+  let tls_ent = tls13::ClientEntropy::{
+    random: entropy.random_bytes(32),
+    session_id: entropy.random_bytes(32),
+    x25519_secret: entropy.random_bytes(32),
+    p256_secret: entropy.random_bytes(32),
+    mlkem_seed: entropy.random_bytes(64),
+  }
+  match tls13::TlsClient::new(cfg, tls_ent) {
+    Ok(tc) => Some(tc)
+    Err(_) => None
+  }
+}
+
+struct ParsedRelayUrl {
+  secure : Bool
+  host : String
+  port : Int
+  path : String
+}
+
+fn parse_relay_url(raw : String) -> Option[ParsedRelayUrl] {
+  let (secure, rest) = if raw.starts_with("wss://") {
+    (true, raw.slice(6, raw.length()))
+  } else if raw.starts_with("ws://") {
+    (false, raw.slice(5, raw.length()))
+  } else if raw.starts_with("https://") {
+    (true, raw.slice(8, raw.length()))
+  } else if raw.starts_with("http://") {
+    (false, raw.slice(7, raw.length()))
+  } else {
+    return None
+  }
+  let rest_b = rest.to_bytes()
+  let mut slash = -1
+  let mut i = 0
+  while i < rest_b.length() {
+    if rest_b[i].to_int() == 47 {
+      slash = i
+      break
+    }
+    i = i + 1
+  }
+  let authority = if slash < 0 { rest } else { rest.slice(0, slash) }
+  let raw_path = if slash < 0 { "" } else { rest.slice(slash, rest.length()) }
+  let path = if raw_path == "" || raw_path == "/" { "/v1/pkt" } else { raw_path }
+  let default_port = if secure { 443 } else { 80 }
+  let mut host = authority
+  let mut port = default_port
+  let auth_b = authority.to_bytes()
+  if authority.starts_with("[") {
+    let mut rb = -1
+    let mut j = 1
+    while j < auth_b.length() {
+      if auth_b[j].to_int() == 93 {
+        rb = j
+        break
+      }
+      j = j + 1
+    }
+    if rb < 0 { return None }
+    host = authority.slice(1, rb)
+    if rb + 1 < auth_b.length() && auth_b[rb + 1].to_int() == 58 {
+      match parse_port_str(authority.slice(rb + 2, authority.length())) {
+        Some(p) => port = p
+        None => return None
+      }
+    }
+  } else {
+    let mut colon = -1
+    let mut j = 0
+    while j < auth_b.length() {
+      if auth_b[j].to_int() == 58 {
+        colon = j
+      }
+      j = j + 1
+    }
+    if colon >= 0 {
+      host = authority.slice(0, colon)
+      match parse_port_str(authority.slice(colon + 1, authority.length())) {
+        Some(p) => port = p
+        None => return None
+      }
+    }
+  }
+  if host.length() == 0 { return None }
+  Some(ParsedRelayUrl::{ secure, host, port, path })
+}
+
+fn parse_port_str(s : String) -> Option[Int] {
+  let sb = s.to_bytes()
+  if sb.length() == 0 || sb.length() > 5 { return None }
+  let mut acc = 0
+  let mut i = 0
+  while i < sb.length() {
+    let b = sb[i].to_int()
+    if b < 48 || b > 57 { return None }
+    acc = acc * 10 + (b - 48)
+    i = i + 1
+  }
+  if acc <= 0 || acc > 65535 { return None }
+  Some(acc)
+}
+
+fn find_http_header_end(buf : Bytes) -> Int {
+  let n = buf.length()
+  let mut i = 0
+  while i + 3 < n {
+    if buf[i].to_int() == 13 && buf[i + 1].to_int() == 10 &&
+    buf[i + 2].to_int() == 13 && buf[i + 3].to_int() == 10 {
+      return i + 4
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn bytes_to_ascii_string(b : Bytes) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < b.length() {
+    sb.write_byte(b[i])
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn mask_key_from_entropy(entropy : dyn quic::EntropySource) -> UInt {
+  let b = entropy.random_bytes(4)
+  (b[0].to_int().to_uint() << 24) |
+  (b[1].to_int().to_uint() << 16) |
+  (b[2].to_int().to_uint() << 8) |
+  b[3].to_int().to_uint()
+}
+
+fn jittered_backoff_ms(base_ms : Int64, entropy : dyn quic::EntropySource) -> Int64 {
+  let b = entropy.random_bytes(2)
+  let r = ((b[0].to_int() << 8) | b[1].to_int()).to_int64()
+  // Uniform jitter in [75%, 125%] of base_ms.
+  let pct = 75L + (r % 51L)
+  let ms = (base_ms * pct) / 100L
+  if ms < 50L { 50L } else { ms }
+}
+
+fn encode_ws_client_binary(payload : Bytes, mask : UInt) -> Bytes {
+  websocket::encode_frame(websocket::Frame::binary(payload, Some(mask)))
+}
+
+enum RelayWsState {
+  Disconnected
+  Connecting
+  TlsHandshake
+  WsUpgrade
+  Active
+}
+
+struct RelayWsConn {
+  url : String
+  parsed : ParsedRelayUrl
+  secret : seep_quic::SecretKey
+  trust : RelayTrustMode
+  mut state : RelayWsState
+  mut dial : Option[tcp::TcpDial]
+  mut stream : Option[tcp::TcpStream]
+  mut outer_tls : Option[tls13::TlsClient]
+  mut upgrade_buf : Bytes
+  mut upgrade_deadline_us : Int64
+  mut decoder : websocket::Decoder
+  mut client : Option[seep_quic::RelayClient]
+  mut tx_buf : Bytes
+  rx_scratch : Bytes
+  mut backoff_ms : Int64
+  mut next_retry_us : Int64
+  mut ready_reported : Bool
+}
+
+fn RelayWsConn::new(
+  url : String,
+  secret : seep_quic::SecretKey,
+  trust : RelayTrustMode,
+  now_us : Int64,
+) -> Option[RelayWsConn] {
+  let parsed = match parse_relay_url(url) {
+    Some(p) => p
+    None => return None
+  }
+  Some(RelayWsConn::{
+    url,
+    parsed,
+    secret,
+    trust,
+    state: RelayWsState::Disconnected,
+    dial: None,
+    stream: None,
+    outer_tls: None,
+    upgrade_buf: Bytes::new(0),
+    upgrade_deadline_us: 0L,
+    decoder: websocket::Decoder::new(websocket::Role::Client, relay_ws_max_msg),
+    client: None,
+    tx_buf: Bytes::new(0),
+    rx_scratch: Bytes::new(16384),
+    backoff_ms: relay_backoff_min_ms,
+    next_retry_us: now_us,
+    ready_reported: false,
+  })
+}
+
+fn RelayWsConn::close_socket(
+  self : RelayWsConn,
+  now_us : Int64,
+  schedule_retry : Bool,
+  entropy : dyn quic::EntropySource,
+) -> Bool {
+  let was_ready = self.ready_reported
+  if self.dial is Some(d) {
+    d.close()
+    self.dial = None
+  }
+  if self.stream is Some(s) {
+    let _ = s.close()
+    self.stream = None
+  }
+  if self.client is Some(c) {
+    c.close()
+  }
+  self.client = None
+  self.outer_tls = None
+  self.upgrade_buf = Bytes::new(0)
+  self.decoder = websocket::Decoder::new(websocket::Role::Client, relay_ws_max_msg)
+  self.tx_buf = Bytes::new(0)
+  self.state = RelayWsState::Disconnected
+  self.ready_reported = false
+  if schedule_retry {
+    let delay_ms = jittered_backoff_ms(self.backoff_ms, entropy)
+    self.next_retry_us = now_us + delay_ms * 1000L
+    let doubled = self.backoff_ms * 2L
+    self.backoff_ms = if doubled > relay_backoff_max_ms { relay_backoff_max_ms } else { doubled }
+  }
+  was_ready
+}
+
+fn RelayWsConn::reset_backoff(self : RelayWsConn, now_us : Int64) -> Unit {
+  self.backoff_ms = relay_backoff_min_ms
+  if self.state is RelayWsState::Disconnected {
+    self.next_retry_us = now_us
+  }
+}
+
+fn RelayWsConn::queue_raw(self : RelayWsConn, data : Bytes) -> Bool {
+  if self.stream.is_none() { return false }
+  match self.outer_tls {
+    Some(tc) =>
+    match tc.write(data) {
+      Ok(rec) => {
+        self.tx_buf = self.tx_buf.concat(rec)
+        true
+      }
+      Err(_) => false
+    }
+    None => {
+      self.tx_buf = self.tx_buf.concat(data)
+      true
+    }
+  }
+}
+
+fn RelayWsConn::flush_write(self : RelayWsConn) -> Bool {
+  guard self.stream is Some(s) else { return false }
+  while self.tx_buf.length() > 0 {
+    match s.try_write(self.tx_buf, 0, self.tx_buf.length()) {
+      Ok(n) => {
+        if n <= 0 { return true }
+        if n >= self.tx_buf.length() {
+          self.tx_buf = Bytes::new(0)
+        } else {
+          self.tx_buf = self.tx_buf.slice(n, self.tx_buf.length())
+        }
+      }
+      Err(e) => return e.is_would_block()
+    }
+  }
+  true
+}
+
+fn RelayWsConn::send_ws_upgrade(self : RelayWsConn, entropy : dyn quic::EntropySource) -> Bool {
+  let key_bytes = entropy.random_bytes(16)
+  let ws_key = base64::encode(key_bytes)
+  let host_hdr = if (self.parsed.secure && self.parsed.port == 443) || (!self.parsed.secure && self.parsed.port == 80) {
+    self.parsed.host
+  } else {
+    self.parsed.host + ":" + self.parsed.port.to_string()
+  }
+  let req = "GET " + self.parsed.path + " HTTP/1.1\r\n" +
+  "Host: " + host_hdr + "\r\n" +
+  "Upgrade: websocket\r\n" +
+  "Connection: Upgrade\r\n" +
+  "Sec-WebSocket-Key: " + ws_key + "\r\n" +
+  "Sec-WebSocket-Version: 13\r\n\r\n"
+  self.queue_raw(req.to_bytes())
+}
+
+fn RelayWsConn::start_dial(self : RelayWsConn, now_us : Int64, entropy : dyn quic::EntropySource) -> Unit {
+  match tcp::TcpDial::start(self.parsed.host, self.parsed.port, 5000) {
+    Ok(d) => {
+      self.dial = Some(d)
+      self.tx_buf = Bytes::new(0)
+      self.upgrade_buf = Bytes::new(0)
+      self.upgrade_deadline_us = now_us + relay_upgrade_timeout_us
+      self.state = RelayWsState::Connecting
+    }
+    Err(_) => {
+      let _ = self.close_socket(now_us, true, entropy)
+    }
+  }
+}
+
+fn RelayWsConn::on_tcp_connected(
+  self : RelayWsConn,
+  w : World,
+  stream : tcp::TcpStream,
+  now_us : Int64,
+  entropy : dyn quic::EntropySource,
+) -> Unit {
+  self.stream = Some(stream)
+  self.tx_buf = Bytes::new(0)
+  self.upgrade_buf = Bytes::new(0)
+  self.upgrade_deadline_us = now_us + relay_upgrade_timeout_us
+  if self.parsed.secure {
+    match build_relay_tls_client(w, self.parsed.host, self.trust, entropy) {
+      Some(tc) =>
+      match tc.start() {
+        Ok(outs) => {
+          for o in outs {
+            if o is tls13::Output::Send(rec) {
+              self.tx_buf = self.tx_buf.concat(rec)
+            }
+          }
+          self.outer_tls = Some(tc)
+          self.state = RelayWsState::TlsHandshake
+          if !self.flush_write() {
+            let _ = self.close_socket(now_us, true, entropy)
+          }
+        }
+        Err(_) => { let _ = self.close_socket(now_us, true, entropy) }
+      }
+      None => { let _ = self.close_socket(now_us, true, entropy) }
+    }
+  } else {
+    self.outer_tls = None
+    self.state = RelayWsState::WsUpgrade
+    if !self.send_ws_upgrade(entropy) || !self.flush_write() {
+      let _ = self.close_socket(now_us, true, entropy)
+    }
+  }
+}
+
+fn RelayWsConn::send_datagram(
+  self : RelayWsConn, now_us : Int64, dst : seep_quic::EndpointId, data : Bytes, entropy : dyn quic::EntropySource,
+) -> Bool {
+  guard self.state is RelayWsState::Active && self.client is Some(c) && c.is_ready() else { return false }
+  if !c.send(now_us, dst, data) { return false }
+  self.drain_client_tx(now_us, entropy)
+}
+
+fn RelayWsConn::drain_client_tx(
+  self : RelayWsConn, now_us : Int64, entropy : dyn quic::EntropySource,
+) -> Bool {
+  guard self.client is Some(c) else { return false }
+  while c.poll_transmit(now_us) is Some(msg) {
+    let frame = encode_ws_client_binary(msg, mask_key_from_entropy(entropy))
+    if !self.queue_raw(frame) { return false }
+  }
+  self.flush_write()
+}
+
+fn RelayWsConn::handle_plain_bytes(
+  self : RelayWsConn,
+  now_us : Int64,
+  chunk : Bytes,
+  entropy : dyn quic::EntropySource,
+  out_events : Array[seep_quic::RelayClientEvent],
+) -> Bool {
+  if self.state is RelayWsState::WsUpgrade {
+    self.upgrade_buf = self.upgrade_buf.concat(chunk)
+    if self.upgrade_buf.length() > 16384 { return false }
+    let hend = find_http_header_end(self.upgrade_buf)
+    if hend < 0 { return true }
+    let head = bytes_to_ascii_string(self.upgrade_buf.slice(0, hend))
+    if !head.starts_with("HTTP/1.1 101 ") { return false }
+    let rem = self.upgrade_buf.slice(hend, self.upgrade_buf.length())
+    self.upgrade_buf = Bytes::new(0)
+    self.decoder = websocket::Decoder::new(websocket::Role::Client, relay_ws_max_msg)
+    let seed_b = entropy.random_bytes(8)
+    let mut seed = 0UL
+    for i in 0..<8 {
+      seed = (seed << 8) | seed_b[i].to_int().to_int64().to_uint64()
+    }
+    self.client = Some(seep_quic::RelayClient::new(self.secret, now_us, seed))
+    self.state = RelayWsState::Active
+    if rem.length() > 0 {
+      self.decoder.feed(rem)
+    }
+  } else if self.state is RelayWsState::Active {
+    self.decoder.feed(chunk)
+  } else {
+    return true
+  }
+  if self.state is RelayWsState::Active && self.client is Some(c) {
+    while true {
+      match self.decoder.next_message() {
+        Ok(Some(websocket::Message::Binary(msg))) => {
+          c.handle_message(now_us, msg)
+          if !self.drain_client_tx(now_us, entropy) { return false }
+          for ev in c.drain_events() {
+            out_events.push(ev)
+          }
+        }
+        Ok(Some(websocket::Message::Ping(p))) => {
+          let pong = websocket::encode_frame(websocket::Frame::pong(p, Some(mask_key_from_entropy(entropy))))
+          if !self.queue_raw(pong) { return false }
+        }
+        Ok(Some(websocket::Message::Close(_))) => return false
+        Ok(Some(_)) => ()
+        Ok(None) => break
+        Err(_) => return false
+      }
+    }
+    if !self.flush_write() { return false }
+  }
+  true
+}
+
+fn RelayWsConn::poll(
+  self : RelayWsConn,
+  w : World,
+  now_us : Int64,
+  entropy : dyn quic::EntropySource,
+  out_events : Array[seep_quic::RelayClientEvent],
+) -> (Bool, Bool) {
+  let mut became_ready = false
+  let mut became_disconnected = false
+  if self.state is RelayWsState::Disconnected {
+    if now_us >= self.next_retry_us {
+      self.start_dial(now_us, entropy)
+    }
+    return (false, false)
+  }
+  if self.state is RelayWsState::Connecting {
+    guard self.dial is Some(d) else {
+      became_disconnected = self.close_socket(now_us, true, entropy)
+      return (false, became_disconnected)
+    }
+    match d.try_take() {
+      Ok(stream) => {
+        d.close()
+        self.dial = None
+        self.on_tcp_connected(w, stream, now_us, entropy)
+      }
+      Err(e) => {
+        if !e.is_would_block() || now_us >= self.upgrade_deadline_us {
+          became_disconnected = self.close_socket(now_us, true, entropy)
+          return (false, became_disconnected)
+        }
+        return (false, false)
+      }
+    }
+    if self.state is RelayWsState::Disconnected {
+      return (false, false)
+    }
+  }
+  if (self.state is RelayWsState::TlsHandshake || self.state is RelayWsState::WsUpgrade) && now_us >= self.upgrade_deadline_us {
+    became_disconnected = self.close_socket(now_us, true, entropy)
+    return (false, became_disconnected)
+  }
+  if !self.flush_write() {
+    became_disconnected = self.close_socket(now_us, true, entropy)
+    return (false, became_disconnected)
+  }
+  // Read all available non-blocking bytes.
+  let mut alive = true
+  for _ in 0..<32 {
+    guard self.stream is Some(s) && alive else { break }
+    match s.try_read_into(self.rx_scratch, 0, self.rx_scratch.length()) {
+      Ok(n) => {
+        if n <= 0 {
+          alive = false
+          break
+        }
+        let chunk = self.rx_scratch.slice(0, n)
+        match self.outer_tls {
+          Some(tc) =>
+          match tc.feed(chunk) {
+            Ok(initial) => {
+              let q : Array[tls13::Output] = []
+              for o in initial { q.push(o) }
+              let mut qi = 0
+              while qi < q.length() && alive {
+                let out = q[qi]
+                qi = qi + 1
+                match out {
+                  tls13::Output::Send(rec) => self.tx_buf = self.tx_buf.concat(rec)
+                  tls13::Output::VerifyChain(_) => {
+                    // Fail closed: TLS certificate verification is enforced via `tls13::VerifyPolicy`.
+                    alive = false
+                  }
+                  tls13::Output::Connected(_) =>
+                  if self.state is RelayWsState::TlsHandshake {
+                    self.state = RelayWsState::WsUpgrade
+                    if !self.send_ws_upgrade(entropy) { alive = false }
+                  }
+                  tls13::Output::AppData(app) =>
+                  if !self.handle_plain_bytes(now_us, app, entropy, out_events) { alive = false }
+                  tls13::Output::PeerClosed => alive = false
+                  _ => ()
+                }
+              }
+              if alive && !self.flush_write() { alive = false }
+            }
+            Err(_) => alive = false
+          }
+          None =>
+          if !self.handle_plain_bytes(now_us, chunk, entropy, out_events) { alive = false }
+        }
+      }
+      Err(e) => {
+        if e.is_would_block() { break }
+        alive = false
+        break
+      }
+    }
+  }
+  if alive && self.state is RelayWsState::Active && self.client is Some(c) {
+    if c.next_timeout_us() is Some(due) && now_us >= due {
+      c.handle_timeout(now_us)
+      if !self.drain_client_tx(now_us, entropy) { alive = false }
+      for ev in c.drain_events() {
+        out_events.push(ev)
+      }
+    }
+  }
+  for ev in out_events {
+    match ev {
+      seep_quic::RelayClientEvent::Connected =>
+      if !self.ready_reported {
+        self.ready_reported = true
+        self.backoff_ms = relay_backoff_min_ms
+        became_ready = true
+      }
+      seep_quic::RelayClientEvent::Closed(_) => alive = false
+      _ => ()
+    }
+  }
+  if !alive {
+    became_disconnected = self.close_socket(now_us, true, entropy)
+  }
+  (became_ready, became_disconnected)
+}
+
+fn RelayWsConn::next_timeout_us(self : RelayWsConn) -> Option[Int64] {
+  match self.state {
+    RelayWsState::Disconnected => Some(self.next_retry_us)
+    RelayWsState::Connecting | RelayWsState::TlsHandshake | RelayWsState::WsUpgrade => Some(self.upgrade_deadline_us)
+    RelayWsState::Active =>
+    match self.client {
+      Some(c) => c.next_timeout_us()
+      None => None
+    }
+  }
+}

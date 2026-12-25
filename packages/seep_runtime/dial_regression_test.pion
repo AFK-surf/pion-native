@@ -51,12 +51,43 @@ fn serve_dial_test_peer(w : World, fd : Int, fixture : DialTestIdentity, respond
   payload[0] = seep::meet_ready_byte
   let ready = websocket::encode_frame(websocket::Frame::binary(payload, None))
   expect(write_all_nb_poller(w, poller, fd, ready, diag.deadline_ms).is_ok(), "write test READY")
-  let (_, engine) = fixture.engine()
-  guard generate_connection_entropy() is Ok(entropy) else { panic("test entropy") }
-  let _ = engine.step(seep::SeepEvent::Accepted(1, entropy), monotonic_ms())
+  let (peer_id, engine) = fixture.engine()
+  let domain = test_domain()
+  guard generate_tls_server_entropy() is Ok(tls_ent) else { panic("test tls entropy") }
+  let rpk : Array[Int] = [tls13::cert_type_raw_public_key]
+  let cred = tls13::ServerCredential::{
+    chain: [peer_id.device_card().spki_der()],
+    key: tls13::ServerKey::Ed25519(peer_id.encode_secret().slice(33, 65)),
+    names: ["seep.invalid"],
+  }
+  let tls_cfg = tls13::ServerConfig::{
+    ..tls13::ServerConfig::new([cred]),
+    alpn: [seep::seep_alpn],
+    supported_groups: [tls13::group_x25519_mlkem768],
+    cipher_suites: [tls13::suite_chacha20_poly1305_sha256],
+    server_certificate_types: rpk,
+    client_certificate_types: rpk,
+    client_auth: Some(tls13::ClientAuth::{
+      required: true,
+      anchor: tls13::TrustAnchor::System,
+      signature_schemes: [tls13::sig_ed25519],
+      pin_sha256: [],
+    }),
+  }
+  guard tls13::TlsServer::new(tls_cfg, tls_ent) is Ok(tls_server) else { panic("test tls server") }
   let decoder = websocket::Decoder::new(websocket::Role::Server, seep::meet_buffer_bytes)
   let mut open = true
   let mut first = true
+  let mut tls_ready = false
+  let send_tls_record = fn(rec : Bytes) -> Bool {
+    write_all_nb_poller(w, poller, fd, encode_ws_binary_frames(rec, false), diag.deadline_ms).is_ok()
+  }
+  let send_engine_wire = fn(wire : Bytes) -> Bool {
+    match tls_server.write(wire) {
+      Ok(rec) => send_tls_record(rec)
+      Err(_) => false
+    }
+  }
   while open {
     match read_chunk_nb_poller(w, poller, fd, 16384, diag, None) {
       Ok(chunk) => if respond {
@@ -66,11 +97,54 @@ fn serve_dial_test_peer(w : World, fd : Int, fixture : DialTestIdentity, respond
             expect(gate.recv_timeout(1500L) == Ok(Some(true)), "direct connect entered its blocked phase")
           }
           first = false
-          for effect in engine.step(seep::SeepEvent::BytesReceived(1, payload), monotonic_ms()) {
-            if effect is seep::SeepEffect::Write(_, wire) &&
-            write_all_nb_poller(w, poller, fd, encode_ws_binary_frames(wire, false), diag.deadline_ms).is_err() {
-              open = false
+          match tls_server.feed(payload) {
+            Ok(initial) => {
+              let q : Array[tls13::Output] = []
+              for o in initial { q.push(o) }
+              let mut qi = 0
+              while qi < q.length() && open {
+                let out = q[qi]
+                qi = qi + 1
+                match out {
+                  tls13::Output::Send(rec) => if !send_tls_record(rec) { open = false }
+                  tls13::Output::VerifyChain(_) => {
+                    match tls_server.resume_verify(Ok(())) {
+                      Ok(more) => { for m in more { q.push(m) } }
+                      Err(_) => open = false
+                    }
+                  }
+                  tls13::Output::Connected(info) => {
+                    if !tls_ready {
+                      tls_ready = true
+                      guard host_rpk_peer_key(info) is Some(peer_tls_key) else {
+                        open = false
+                        continue
+                      }
+                      match tls_server.export_keying_material(domain.exporter_label(), Some(fixture.group.to_bytes()), 32) {
+                        Ok(exporter_secret) => {
+                          let ev = seep::SeepEvent::OpenStream(seep::StreamOpen::{
+                            stream_id: 1, outbound: false, expected_fingerprint: None,
+                            peer_tls_key, exporter_secret,
+                          })
+                          for effect in engine.step(ev, monotonic_ms()) {
+                            if effect is seep::SeepEffect::Write(_, wire) && !send_engine_wire(wire) { open = false }
+                          }
+                        }
+                        Err(_) => open = false
+                      }
+                    }
+                  }
+                  tls13::Output::AppData(app) => {
+                    for effect in engine.step(seep::SeepEvent::BytesReceived(1, app), monotonic_ms()) {
+                      if effect is seep::SeepEffect::Write(_, wire) && !send_engine_wire(wire) { open = false }
+                    }
+                  }
+                  tls13::Output::PeerClosed => open = false
+                  _ => ()
+                }
+              }
             }
+            Err(_) => open = false
           }
         }
       }
@@ -178,7 +252,7 @@ test "listener keepalive write failure closes the stream despite notification ba
   let streams : Map[Int, HostStream] = Map::new()
   let fds : Map[Int, Int] = Map::new()
   streams.set(7, HostStream::{
-    id: 7, fd: -1, is_ws: true, is_relay: true, outer_tls: None,
+    id: 7, fd: -1, is_ws: true, is_relay: true, outer_tls: None, sync_tls: None, sync_tls_ready: false,
     ws_decoder: websocket::Decoder::new(websocket::Role::Client, seep::meet_buffer_bytes),
     wq: net::write_queue_new(), waiting_ready: true, next_keepalive_ms: 10L, expected_peer: None,
     authenticated_peer: None, was_synchronized: false, reported_control: false,

@@ -203,7 +203,7 @@ fn serve(a : udp::UdpSocket, b : udp::UdpSocket) -> Result[Unit, udp::UdpError] 
   pollers, a wait / wake / modify / close stress, and shared-port multicast (bind validation,
   IPv4/IPv6 dual bind with unicast exclusivity intact, `IPV6_V6ONLY = 1`, cross-family and range
   rejection, loopback delivery where available, and concurrent close race). 51 tests on macOS, 44 on
-  Linux (seven are Apple-only). Windows CI runs the 18 tests (16 poller + 2 multicast).
+  Linux (seven are Apple-only). Windows CI runs 19 tests (17 poller, one of them for Windows alone, + 2 multicast).
   Green under `-O2 -Wall -Wextra -Werror`, ASan + UBSan and TSan on macOS arm64 and Linux x86_64;
   compiles warning-free for iOS, Android (NDK r27), FreeBSD, NetBSD, OpenBSD and Windows (MinGW).
 - `udp_test.pion` (36 tests): the same suite through the Pion API plus address parsing /

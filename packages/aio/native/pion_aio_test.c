@@ -504,7 +504,11 @@ static int64_t io_open(int tasks) {
 static int raw_to(int port) {
   int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
   struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-  CHECK(fd >= 0 && !connect(fd, (struct sockaddr *)&a, sizeof a));
+  int rc = connect(fd, (struct sockaddr *)&a, sizeof a);
+#ifdef _WIN32
+  if (rc && WSAGetLastError() == WSAENOBUFS) rc = connect(fd, (struct sockaddr *)&a, sizeof a); /* see `bind_port` */
+#endif
+  CHECK(fd >= 0 && !rc);
   return fd;
 }
 static int64_t pair(int64_t io, int64_t l, int *raw) {
@@ -2952,6 +2956,42 @@ static void test_lost_port(void) {
   IS(pion_aio_shutdown(io), 0);
   IS(pion_aio_test_open_handles(), before + 2); /* the batch and its connection */
 }
+/* While 65534 is taken, Windows refuses the call that comes to it: neither a listener nor a connection may show that. */
+static int next_port(void) {
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  int len = sizeof a;
+  SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+  int port = !bind(s, (struct sockaddr *)&a, len) && !getsockname(s, (struct sockaddr *)&a, &len) ? ntohs(a.sin_port) : 0;
+  closesocket(s);
+  return port;
+}
+static void test_last_port(void) {
+  int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  int32_t to = pion_aio_port(io, l);
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(65534), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  SOCKET held = socket(AF_INET, SOCK_STREAM, 0);
+  if (bind(held, (struct sockaddr *)&a, sizeof a)) { /* somebody else has it, or Windows itself: the counter still goes round */
+    int e = WSAGetLastError();
+    CHECK(e == WSAEADDRINUSE || e == WSAEACCES);
+  }
+  for (int connects = 0; connects < 2; connects++) {
+    int port = 0;
+    for (int i = 0; port < 65000 || port > 65500; i++) { CHECK(i < 100000); port = next_port(); }
+    for (int i = 65535 - port + 8; i > 0; i--) {
+      int64_t h = connects ? pion_aio_connect(io, "127.0.0.1", 9, to, 5000) : pion_aio_listen(io, "127.0.0.1", 9, 0);
+      CHECK(h > 0);
+      if (connects) {
+        int64_t s = pion_aio_accept(io, l, 5000);
+        CHECK(s > 0);
+        pion_aio_close(io, s);
+      }
+      pion_aio_close(io, h);
+    }
+    CHECK(next_port() < port); /* Windows began anew */
+  }
+  closesocket(held);
+  IS(pion_aio_shutdown(io), 0);
+}
 #endif
 
 int main(void) {
@@ -3005,6 +3045,8 @@ int main(void) {
   RUN(test_aborted_late());
   g_name = "lost port";
   RUN(test_lost_port());
+  g_name = "last port";
+  RUN(test_last_port());
 #else
   IS(linux_error(11), 35); /* EDEADLK, which Linux numbers like EAGAIN here */
   IS(linux_error(35), 11);

@@ -45,6 +45,9 @@ extern void pion_udp_test_set_wake_fault(int32_t status, int32_t count);
 extern int32_t pion_udp_test_wake_faults_left(void);
 extern int32_t pion_udp_test_wake_faults_met(void);
 extern void pion_udp_test_cut_channel(int64_t poller);
+#if defined(_WIN32)
+extern int32_t pion_udp_test_last_ports(void);
+#endif
 #endif
 
 static int g_checks = 0;
@@ -2069,6 +2072,76 @@ static void test_poller_stress(void) {
     CHECK(wakes > 0 && closes > 0, "the threads interleaved: wakes=%d closes=%d", wakes, closes);
 }
 
+#if defined(_WIN32) && defined(PION_UDP_TESTING)
+// A port of 127.0.0.1 as Windows gives it, or 0.
+static int next_port(int type) {
+    struct sockaddr_in in;
+    int len = (int)sizeof(in);
+    memset(&in, 0, sizeof(in));
+    in.sin_family = AF_INET;
+    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    SOCKET s = socket(AF_INET, type, 0);
+    CHECK(s != INVALID_SOCKET, "socket");
+    int port = bind(s, (struct sockaddr *)&in, len) == 0 && getsockname(s, (struct sockaddr *)&in, &len) == 0
+                   ? ntohs(in.sin_port)
+                   : 0;
+    closesocket(s);
+    return port;
+}
+
+// Makes `op`, which takes `each` ports, until Windows begins with the first port again, while 65534
+// is taken: the call that comes to 65534 fails inside of `op`, which must not show it.
+static void past_last_port(const char *what, int type, int each, void (*op)(void)) {
+    struct sockaddr_in in;
+    memset(&in, 0, sizeof(in));
+    in.sin_family = AF_INET;
+    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    in.sin_port = htons(65534);
+    SOCKET held = socket(AF_INET, type, 0);
+    CHECK(held != INVALID_SOCKET, "socket");
+    // Somebody else may have it, or Windows keeps it for itself: then the counter still goes round.
+    if (bind(held, (struct sockaddr *)&in, sizeof(in)) != 0) {
+        int e = WSAGetLastError();
+        CHECK(e == WSAEADDRINUSE || e == WSAEACCES, "bind 65534: %d", e);
+    }
+    int port = 0;
+    // Other processes take ports as well, and Windows may keep blocks of 100 back: the aim is wide.
+    for (int i = 0; port < 65000 || port > 65500; i++) {
+        CHECK(i < 100000, "the ports do not go up one by one: %d", port);
+        port = next_port(type);
+    }
+    int32_t met = pion_udp_test_last_ports();
+    for (int i = (65535 - port) / each + 8; i > 0; i--) {
+        op();
+    }
+    int then = next_port(type);
+    CHECK(then < port, "still at the end: %d, then %d", port, then);
+    printf("note last_port %s: from %d to %d, refused %d\n", what, port, then, (int)(pion_udp_test_last_ports() - met));
+    closesocket(held);
+}
+
+static void bind_once(void) {
+    int64_t s = bind_v4();
+    CHECK(s > 0, "bind %lld", (long long)s);
+    CHECK(pion_udp_close(s) == 0, "close");
+}
+
+static void bind_multicast_once(void) {
+    int64_t s = pion_udp_bind_multicast(4, 0);
+    CHECK(s > 0, "bind_multicast %lld", (long long)s);
+    CHECK(pion_udp_close(s) == 0, "close");
+}
+
+static void poller_once(void) { CHECK(pion_udp_poller_close(open_poller()) == 0, "close poller"); }
+
+static void test_poller_last_port(void) {
+    poller_once(); // starts Winsock
+    past_last_port("bind", SOCK_DGRAM, 1, bind_once);
+    past_last_port("bind_multicast", SOCK_DGRAM, 1, bind_multicast_once);
+    past_last_port("poller", SOCK_STREAM, 2, poller_once);
+}
+#endif
+
 // ---------------------------------------------------------------------------------------------
 // Strict DSCP
 // ---------------------------------------------------------------------------------------------
@@ -2892,6 +2965,9 @@ int main(int argc, char **argv) {
         {"poller_unsent_signal", test_poller_unsent_signal},
         {"poller_failed_signal_changes_nothing", test_poller_failed_signal_changes_nothing},
         {"poller_lost_channel", test_poller_lost_channel},
+#endif
+#if defined(_WIN32) && defined(PION_UDP_TESTING)
+        {"poller_last_port", test_poller_last_port},
 #endif
         {"poller_shared_socket", test_poller_shared_socket},
         {"poller_stress", test_poller_stress},

@@ -397,6 +397,51 @@ static int32_t os_error(int e) {
 // The status of a failed read, write or signal, which can be tried again once there is room or data.
 static int32_t os_status(int e) { return is_would_block(e) ? PION_TCP_E_WOULD_BLOCK : os_error(e); }
 
+// Windows gives out the ports for port 0 from one counter per protocol, never 65535. When 65534 is
+// taken as the counter comes to it, the call fails with WSAENOBUFS, however many ports are free. That
+// call has moved the counter back to the first port, so the same call made once more gets one. When
+// ports or memory did run out, it fails again, and that error stands.
+#if defined(_WIN32)
+#if defined(PION_TCP_TESTING)
+static volatile int32_t g_test_last_ports = 0;
+int32_t pion_tcpio_test_last_ports(void);
+int32_t pion_tcpio_test_last_ports(void) { return __atomic_load_n(&g_test_last_ports, __ATOMIC_SEQ_CST); }
+#endif
+
+static int is_past_last_port(void) {
+    if (WSAGetLastError() != WSAENOBUFS) {
+        return 0;
+    }
+#if defined(PION_TCP_TESTING)
+    (void)__atomic_fetch_add(&g_test_last_ports, 1, __ATOMIC_SEQ_CST);
+#endif
+    return 1;
+}
+#endif
+
+// `bind`; use it wherever the port may be 0.
+static int bind_port(pion_tcpio_fd_t fd, const struct sockaddr *addr, socklen_t len) {
+    int rc = bind(fd, addr, len);
+#if defined(_WIN32)
+    // (the port is at the same place in both families)
+    if (rc != 0 && ((const struct sockaddr_in *)(const void *)addr)->sin_port == 0 && is_past_last_port()) {
+        rc = bind(fd, addr, len);
+    }
+#endif
+    return rc;
+}
+
+// `connect` of a socket that has no port yet.
+static int connect_unbound(pion_tcpio_fd_t fd, const struct sockaddr *addr, socklen_t len) {
+    int rc = connect(fd, addr, len);
+#if defined(_WIN32)
+    if (rc != 0 && is_past_last_port()) {
+        rc = connect(fd, addr, len);
+    }
+#endif
+    return rc;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Sockets & addresses
 // ---------------------------------------------------------------------------------------------
@@ -569,7 +614,7 @@ static int start_connect(const pion_tcpio_addr_t *to, pion_tcpio_fd_t *out) {
     if (ok) {
         struct sockaddr_storage ss;
         socklen_t len = addr_to_sys(to, &ss);
-        ok = connect(fd, (const struct sockaddr *)&ss, len) == 0 || is_connecting(last_error());
+        ok = connect_unbound(fd, (const struct sockaddr *)&ss, len) == 0 || is_connecting(last_error());
     }
     if (!ok) {
         e = last_error();
@@ -854,10 +899,10 @@ static int wake_connect(SOCKET listener, SOCKET *rx, SOCKET tx) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&on, sizeof(on)) != 0 ||
         ioctlsocket(listener, FIONBIO, &nb) != 0 ||
-        bind(listener, (const struct sockaddr *)&addr, len) != 0 ||
+        bind_port(listener, (const struct sockaddr *)&addr, len) != 0 ||
         listen(listener, 8) != 0 ||
         getsockname(listener, (struct sockaddr *)&addr, &len) != 0 ||
-        connect(tx, (const struct sockaddr *)&addr, len) != 0 ||
+        connect_unbound(tx, (const struct sockaddr *)&addr, len) != 0 ||
         getsockname(tx, (struct sockaddr *)&self, &len) != 0) {
         return last_error();
     }
@@ -1611,7 +1656,7 @@ static int32_t addr_gone(const pion_tcpio_addr_t *local) {
     if (e != 0) {
         return os_error(e);
     }
-    e = bind(fd, (const struct sockaddr *)&ss, len) == 0 ? 0 : last_error();
+    e = bind_port(fd, (const struct sockaddr *)&ss, len) == 0 ? 0 : last_error();
     close_fd(fd);
     return e == PION_TCP_SYS_NO_ADDR ? 1 : e == 0 ? 0 : os_error(e);
 }

@@ -130,6 +130,16 @@ These were tried on `test/smoke.html`:
 | HDR in VP9 | browser | FFmpeg: the pictures of the browser have no format | FFmpeg: those of the browser are 8-bit RGB, with bands |
 | encoding as H.264 | browser | browser | browser; its first try puts pictures out of order, the second, as Baseline, is good |
 
+No phone or tablet has been tried yet, nor Chrome on Windows.
+
+**How long it takes**: one minute of 1920x1080 at 30 pictures a second (H.264 with AAC) with more saturation, measured once
+by `bench/bench.mjs` in Chrome 159 on an Apple M5 Pro that was busy with other work:
+
+| | time | memory over what the browser had before |
+|---|---|---|
+| decoded and encoded by the browser | 12 s | 430 MiB |
+| both by FFmpeg | 132 s | 281 MiB |
+
 **Playing goes by the clock of the sound.** Without a click, or where there is no device for the sound, Firefox
 keeps that clock still, and the playback stays `waiting` until it is stopped.
 

@@ -147,7 +147,8 @@ export function cardFor(stream, { draw } = {}) {
 class Card {
   constructor(anyCard) {
     this.canvas = new OffscreenCanvas(16, 16);
-    const gl = this.canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, failIfMajorPerformanceCaveat: !anyCard });
+    // Not `alpha: false`, though nothing is clear: Chrome's page dies when it hands a bitmap of such a canvas to WebGPU.
+    const gl = this.canvas.getContext('webgl2', { antialias: false, depth: false, failIfMajorPerformanceCaveat: !anyCard });
     if (gl === null) throw cardError('no WebGL 2');
     this.gl = gl;
     this.largest = gl.getParameter(gl.MAX_TEXTURE_SIZE);

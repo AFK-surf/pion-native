@@ -2147,9 +2147,9 @@ test('plain video that the browser gives as RGB looks as it does otherwise', asy
   }
 });
 
-/** Runs `f` where there is WebGL, which the processor stands in for: the engine draws there when it is told to. */
+/** Runs `f` where there are WebGL and WebGPU, which the processor stands in for: the engine draws there when it is told to. */
 const runWithCard = async (f, ...values) => {
-  withCard ??= launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] }).then(async (chrome) => ({ chrome, page: await enginePage(chrome) }));
+  withCard ??= launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader'] }).then(async (chrome) => ({ chrome, page: await enginePage(chrome) }));
   return (await withCard).page.run(f, ...values);
 };
 
@@ -2231,6 +2231,45 @@ test('what plays is drawn on the graphics card, as light as FFmpeg makes it', as
     assert.ok(Math.abs(card.lights[same] - ff.lights[i]) <= 12, `at ${us}: ${card.lights[same]} and ${ff.lights[i]}`);
   });
   assert.ok(both > 3, `${both}`);
+});
+
+test('a page can hand what the graphics card draws to WebGPU, and none of it is clear', async () => {
+  await browserFile();
+  const r = await runWithCard(async () => {
+    const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+    const errors = [];
+    device.onuncapturederror = ({ error }) => errors.push(error.message);
+    /** By how much the picture differs there from what a 2D canvas shows of it. */
+    const off = async (picture) => {
+      const [width, height] = [picture.displayWidth ?? picture.width, picture.displayHeight ?? picture.height];
+      const texture = device.createTexture({ size: [width, height], format: 'rgba8unorm', usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
+      device.queue.copyExternalImageToTexture({ source: picture }, { texture }, [width, height]);
+      const c = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
+      c.drawImage(picture, 0, 0);
+      picture.close();
+      const row = Math.ceil(width / 64) * 256;
+      const buffer = device.createBuffer({ size: row * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const encoder = device.createCommandEncoder();
+      encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow: row }, [width, height]);
+      device.queue.submit([encoder.finish()]);
+      await buffer.mapAsync(GPUMapMode.READ);
+      const there = new Uint8Array(buffer.getMappedRange());
+      const { data } = c.getImageData(0, 0, width, height);
+      let sum = 0;
+      for (let i = 3; i < data.length; i += 4) if (data[i] !== 255) errors.push(`clear at ${i >> 2}`);
+      for (let y = 0; y < height; y++) for (let x = 0; x < width * 4; x++) sum += Math.abs(there[y * row + x] - data[y * width * 4 + x]);
+      return sum / data.length;
+    };
+    const engine = faulty({ draw: 'card' });
+    const media = await engine.open(await bytes('h264.mp4'));
+    const all = [off(await media.frame(1e6, { edit: { look: 'warm' }, maxWidth: 320, maxHeight: 320 }))];
+    await media.play({ parts: [{ startUs: 0, endUs: 1e6 }] }, { maxWidth: 320, maxHeight: 320, onPicture: (picture) => all.push(off(picture)) }).done;
+    const { drawn } = await engine.counts('player');
+    engine.close();
+    return { all: await Promise.all(all), drawn, errors };
+  });
+  assert.deepEqual(r.errors, []);
+  assert.ok(r.drawn > 0 && r.all.length > 2 && r.all.every((off) => off < 1), `${r.drawn} ${r.all}`);
 });
 
 test('a graphics card that goes away is replaced by FFmpeg, and nothing is black', async () => {

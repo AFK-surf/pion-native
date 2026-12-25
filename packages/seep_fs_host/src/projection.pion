@@ -118,7 +118,7 @@ fn Host::publish(self : Host, path : String, entity : String, version : seep_fs:
 
 fn Host::publication_source(
   self : Host, reference : dstate_sync::BlobRef,
-) -> Result[Option[(String, dstate_sync::BlobManifest, Bool)], String] {
+) -> Result[Option[(String, dstate_sync::PackedBlobManifest, Bool)], String] {
   let digest = reference.digest.to_bytes()
   if self.stages.get(hex(digest)) is Some(stage) && stage.bits == all_bits(stage.manifest) {
     let path = stage_path(digest)
@@ -168,11 +168,12 @@ fn Host::copy_verified(self : Host, entry : IndexedFile, candidate : String) -> 
 }
 
 fn Host::copy_blocks(
-  self : Host, file : fs_ops::File, manifest : dstate_sync::BlobManifest, candidate : String,
+  self : Host, file : fs_ops::File, manifest : dstate_sync::PackedBlobManifest, candidate : String,
 ) -> Result[Unit, String] {
-  for i in 0..<manifest.chunks.length() {
+  for i in 0..<manifest.chunk_count() {
+    guard manifest.chunk_offset(i) is Ok(off) else { return Err("invalid chunk offset") }
     guard checked_block(file, manifest, i) is Some(data) else { return Err("publication source changed while copying") }
-    fs_result(fs_ops::write_at_under_nofollow(self.root, candidate, data, chunk_offset(i)), candidate)?
+    fs_result(fs_ops::write_at_under_nofollow(self.root, candidate, data, off), candidate)?
   }
   fs_result(fs_ops::write_at_under_nofollow(self.root, candidate, Bytes::new(0), 0L, sync=true), candidate)
 }
@@ -181,7 +182,7 @@ fn Host::archive(self : Host, file : IndexedFile, remote : Option[seep_fs::FileM
   if !self.matches(file) { return Ok(false) }
   let reference = convert_error(file.manifest.blob_ref(), fn(e) { e.to_string() })?
   let meta = seep_fs::FileMeta::{kind: seep_fs::Kind::File, size: file.stamp.size,
-    mtime_ns: file.stamp.mtime_ns, executable: false, symlink_target: None, blob_ref: Some(reference)}
+    mtime_ns: file.stamp.mtime_ns, mode: 420, symlink_target: None, blob_ref: Some(reference)}
   let clock = self.clock()?
   guard seep_fs::plan_trash_move(file.path, meta, remote, self.now, clock.dev_seq)? is Some(TrashMove(_, dest)) else {
     return Ok(false)

@@ -1552,7 +1552,7 @@ pub fn drive_blind_replica_detailed[S : seep::BlindStore](
   replica : seep::BlindReplica,
   store : S,
   initial_events : Array[seep::BlindEvent],
-  load_manifest : (Bytes) -> Result[dstate_sync::BlobManifest, seep::SeepError],
+  load_manifest : (Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError],
   load_pack : (Bytes, Int) -> Result[seep::BlindPack, seep::SeepError],
 ) -> Result[BlindDriveOutcome, RuntimeError] {
   let mut queue : Array[Option[seep::BlindEvent]] = []
@@ -1670,7 +1670,7 @@ pub fn drive_blind_replica[S : seep::BlindStore](
   replica : seep::BlindReplica,
   store : S,
   initial_events : Array[seep::BlindEvent],
-  load_manifest : (Bytes) -> Result[dstate_sync::BlobManifest, seep::SeepError],
+  load_manifest : (Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError],
   load_pack : (Bytes, Int) -> Result[seep::BlindPack, seep::SeepError],
 ) -> Result[Bool, RuntimeError] {
   let out = drive_blind_replica_detailed(replica, store, initial_events, load_manifest, load_pack)?
@@ -1704,7 +1704,7 @@ pub fn publish_blind_checked[S : seep::BlindStore](
   roster : seep::SignedRoster,
   store : S,
   publish : seep::BlindEvent,
-  load_manifest : (Bytes) -> Result[dstate_sync::BlobManifest, seep::SeepError],
+  load_manifest : (Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError],
   load_pack : (Bytes, Int) -> Result[seep::BlindPack, seep::SeepError],
 ) -> Result[BlindDriveOutcome, RuntimeError] {
   match check_blind_write(roster) {

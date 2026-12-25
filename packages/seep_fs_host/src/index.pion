@@ -18,7 +18,7 @@ struct IndexedFile {
   path : String
   entity : String
   stamp : FileStamp
-  manifest : dstate_sync::BlobManifest
+  manifest : dstate_sync::PackedBlobManifest
   birth : dstate_sync::Dot
 }
 
@@ -129,17 +129,15 @@ fn Index::commit_rows(self : Index, wire : Bytes, replace : Bool, edits : Array[
   Ok(())
 }
 
-fn pack_hashes(manifest : dstate_sync::BlobManifest) -> Bytes {
-  let bytes = Bytes::new(manifest.chunks.length() * 32)
-  for i, hash in manifest.chunks { hash.blit_to(bytes, 0, i * 32, 32) }
-  bytes
+fn pack_hashes(manifest : dstate_sync::PackedBlobManifest) -> Bytes {
+  manifest.packed_entries_bytes()
 }
 
-fn unpack_manifest(digest : Bytes, size : Int64, hashes : Bytes) -> Result[dstate_sync::BlobManifest, String] {
-  if hashes.length() % 32 != 0 { return Err("invalid packed manifest") }
-  let chunks : Array[Bytes] = []
-  for i in 0..<(hashes.length() / 32) { chunks.push(hashes.slice(i * 32, (i + 1) * 32)) }
-  convert_error(dstate_sync::BlobManifest::new(digest, size, seep::chunk_size, chunks), fn(_) { "invalid manifest" })
+fn unpack_manifest(digest : Bytes, size : Int64, packed : Bytes) -> Result[dstate_sync::PackedBlobManifest, String] {
+  convert_error(
+    dstate_sync::PackedBlobManifest::new(digest, size, dstate_sync::chunking_fastcdc_256k, packed),
+    fn(_) { "invalid manifest" },
+  )
 }
 
 fn Index::edit(self : Index, edit : IndexChange) -> Result[Unit, String] {
@@ -196,7 +194,7 @@ fn Index::sources(self : Index, digest : Bytes) -> Result[Array[IndexedFile], St
 }
 
 struct Stage {
-  manifest : dstate_sync::BlobManifest
+  manifest : dstate_sync::PackedBlobManifest
   bits : Bytes
 }
 
@@ -207,7 +205,7 @@ fn Index::stages(self : Index) -> Result[Array[Stage], String] {
     guard rows.bytes(i, 0) is Some(digest) && rows.int64(i, 1) is Some(size) &&
     rows.bytes(i, 2) is Some(hashes) && rows.bytes(i, 3) is Some(bits) else { return Err("invalid stage row") }
     let manifest = unpack_manifest(digest, size, hashes)?
-    let _ = convert_error(seep::Bitfield::new(digest, manifest.chunks.length(), bits), fn(e) { e.to_string() })?
+    let _ = convert_error(seep::Bitfield::new(digest, manifest.chunk_count(), bits), fn(e) { e.to_string() })?
     stages.push(Stage::{manifest, bits})
   }
   Ok(stages)

@@ -1,0 +1,664 @@
+///| Generic SQLite storage skeleton (`WAL + synchronous=FULL`) for `seep_node`.
+///| Persists generic sync state (`versions`, `ctx`, `blobs`, `manifest_pages`, `stages`)
+///| and host-managed blob reference counts for explicit `WantBlob`/`ForgetBlob` control.
+import "base64"
+import "dstate_sync"
+import "seep"
+import "sqlite"
+
+///| Errors returned by `NodeStore` and `SeepNode`.
+pub enum NodeError {
+  Sqlite(String)
+  Seep(seep::SeepError)
+  Net(String)
+  NotFound(String)
+  Invalid(String)
+}
+
+pub fn NodeError::to_string(self : NodeError) -> String {
+  match self {
+    NodeError::Sqlite(msg) => "sqlite error: " + msg
+    NodeError::Seep(err) => "seep error: " + err.to_string()
+    NodeError::Net(msg) => "network error: " + msg
+    NodeError::NotFound(msg) => "not found: " + msg
+    NodeError::Invalid(msg) => "invalid: " + msg
+  }
+}
+
+fn sq_err(e : sqlite::SqliteError) -> NodeError {
+  NodeError::Sqlite(e.message)
+}
+
+fn sq[T](r : Result[T, sqlite::SqliteError]) -> Result[T, NodeError] {
+  match r {
+    Ok(v) => Ok(v)
+    Err(e) => Err(NodeError::Sqlite(e.message))
+  }
+}
+
+///| Result of committing a persisted delta batch and updating host blob refcounts.
+pub struct DeltaCommitResult {
+  ///| Newly referenced incomplete blobs that the node must request via `SeepEvent::WantBlob`.
+  pub newly_wanted : Array[dstate_sync::BlobRef]
+  ///| Blobs whose host refcount dropped to zero (`SeepEvent::ForgetBlob`).
+  pub newly_forgotten : Array[Bytes]
+}
+
+///| Stored blob record loaded from SQLite.
+pub struct StoredBlob {
+  pub manifest : dstate_sync::PackedBlobManifest
+  pub bitfield : Bytes
+  pub refcount : Int
+  pub complete : Bool
+}
+
+///| Generic SQLite store shared across all sync groups of a `SeepNode`.
+pub struct NodeStore {
+  priv db : sqlite::Db
+}
+
+fn NodeStore::init_schema(self : NodeStore) -> Result[Unit, NodeError] {
+  sq(self.db.exec("PRAGMA journal_mode=WAL;"))?
+  sq(self.db.exec("PRAGMA synchronous=FULL;"))?
+  sq(self.db.exec("PRAGMA foreign_keys=ON;"))?
+  sq(self.db.exec(
+    "CREATE TABLE IF NOT EXISTS versions (" +
+    "  group_id BLOB NOT NULL," +
+    "  seq INTEGER NOT NULL," +
+    "  batch BLOB NOT NULL," +
+    "  PRIMARY KEY (group_id, seq)" +
+    ");"
+  ))?
+  sq(self.db.exec(
+    "CREATE TABLE IF NOT EXISTS ctx (" +
+    "  group_id BLOB PRIMARY KEY," +
+    "  dot_context BLOB NOT NULL," +
+    "  roster BLOB NOT NULL" +
+    ");"
+  ))?
+  sq(self.db.exec(
+    "CREATE TABLE IF NOT EXISTS blobs (" +
+    "  group_id BLOB NOT NULL," +
+    "  digest BLOB NOT NULL," +
+    "  total_bytes INTEGER NOT NULL DEFAULT 0," +
+    "  chunking INTEGER NOT NULL DEFAULT 0," +
+    "  chunk_count INTEGER NOT NULL DEFAULT 0," +
+    "  refcount INTEGER NOT NULL DEFAULT 0," +
+    "  bitfield BLOB NOT NULL," +
+    "  manifest BLOB NOT NULL," +
+    "  PRIMARY KEY (group_id, digest)" +
+    ");"
+  ))?
+  sq(self.db.exec(
+    "CREATE TABLE IF NOT EXISTS manifest_pages (" +
+    "  group_id BLOB NOT NULL," +
+    "  digest BLOB NOT NULL," +
+    "  page_index INTEGER NOT NULL," +
+    "  data BLOB NOT NULL," +
+    "  PRIMARY KEY (group_id, digest, page_index)" +
+    ");"
+  ))?
+  sq(self.db.exec(
+    "CREATE TABLE IF NOT EXISTS stages (" +
+    "  group_id BLOB NOT NULL," +
+    "  digest BLOB NOT NULL," +
+    "  chunk_index INTEGER NOT NULL," +
+    "  committed INTEGER NOT NULL DEFAULT 0," +
+    "  data BLOB NOT NULL," +
+    "  PRIMARY KEY (group_id, digest, chunk_index)" +
+    ");"
+  ))?
+  Ok(())
+}
+
+///| Open a durable file-backed SQLite store at `path` with `WAL + synchronous=FULL`.
+pub fn NodeStore::open(path : String) -> Result[NodeStore, NodeError] {
+  let db = sq(sqlite::Db::open(path))?
+  let store = NodeStore::{ db }
+  store.init_schema()?
+  Ok(store)
+}
+
+///| Open an in-memory SQLite store (useful for ephemeral or unit tests).
+pub fn NodeStore::open_in_memory() -> Result[NodeStore, NodeError] {
+  let db = sq(sqlite::Db::open_in_memory())?
+  let store = NodeStore::{ db }
+  store.init_schema()?
+  Ok(store)
+}
+
+///| Close the underlying SQLite connection.
+pub fn NodeStore::close(self : NodeStore) -> Result[Unit, NodeError] {
+  sq(self.db.close())
+}
+
+///| Query `PRAGMA journal_mode` and `PRAGMA synchronous` for verification.
+pub fn NodeStore::pragmas(self : NodeStore) -> Result[(String, Int64), NodeError] {
+  let s1 = sq(self.db.prepare("PRAGMA journal_mode;"))?
+  let jm = match sq(s1.step())? {
+    sqlite::StepResult::Row => sq(s1.column_text(0))?
+    sqlite::StepResult::Done => ""
+  }
+  let _ = s1.finalize()
+  let s2 = sq(self.db.prepare("PRAGMA synchronous;"))?
+  let sync_mode = match sq(s2.step())? {
+    sqlite::StepResult::Row => sq(s2.column_int64(0))?
+    sqlite::StepResult::Done => -1L
+  }
+  let _ = s2.finalize()
+  Ok((jm, sync_mode))
+}
+
+fn bitfield_len_for_chunks(chunk_count : Int) -> Int {
+  if chunk_count <= 0 { 0 } else { (chunk_count + 7) / 8 }
+}
+
+fn bitfield_set(bf : Bytes, index : Int) -> Bytes {
+  let byte_idx = index / 8
+  let bit_mask = 1 << (index % 8)
+  let need_len = byte_idx + 1
+  let out = if bf.length() >= need_len {
+    let copy = Bytes::new(bf.length())
+    for i in 0..<bf.length() { copy[i] = bf[i] }
+    copy
+  } else {
+    let grown = Bytes::new(need_len)
+    for i in 0..<bf.length() { grown[i] = bf[i] }
+    grown
+  }
+  out[byte_idx] = (out[byte_idx].to_int() | bit_mask).to_byte()
+  out
+}
+
+fn bitfield_is_complete(bf : Bytes, chunk_count : Int) -> Bool {
+  if chunk_count <= 0 { return false }
+  if bf.length() < bitfield_len_for_chunks(chunk_count) { return false }
+  for i in 0..<chunk_count {
+    let byte_idx = i / 8
+    let bit_mask = 1 << (i % 8)
+    if (bf[byte_idx].to_int() & bit_mask) == 0 { return false }
+  }
+  true
+}
+
+fn encode_manifest_bytes(manifest : dstate_sync::PackedBlobManifest) -> Result[Bytes, NodeError] {
+  let count = manifest.chunk_count()
+  let out = Bytes::new(32 + 8 + 1 + 4 + count * 36)
+  for i in 0..<32 { out[i] = manifest.digest[i] }
+  let total = manifest.total_bytes
+  for i in 0..<8 {
+    out[32 + i] = ((total >> (i * 8)) & 255L).to_int().to_byte()
+  }
+  out[40] = manifest.chunking
+  for i in 0..<4 {
+    out[41 + i] = ((count >> (i * 8)) & 255).to_byte()
+  }
+  let mut off = 45
+  for idx in 0..<count {
+    let h = match manifest.chunk_hash(idx) {
+      Ok(b) => b
+      Err(_) => return Err(NodeError::Invalid("manifest chunk_hash"))
+    }
+    let l = match manifest.chunk_len(idx) {
+      Ok(v) => v
+      Err(_) => return Err(NodeError::Invalid("manifest chunk_len"))
+    }
+    for j in 0..<32 { out[off + j] = h[j] }
+    off = off + 32
+    for j in 0..<4 { out[off + j] = ((l >> (j * 8)) & 255).to_byte() }
+    off = off + 4
+  }
+  Ok(out)
+}
+
+fn decode_manifest_bytes(data : Bytes) -> Result[dstate_sync::PackedBlobManifest, NodeError] {
+  if data.length() < 45 { return Err(NodeError::Invalid("manifest too short")) }
+  let digest = data.slice(0, 32)
+  let mut total = 0L
+  for i in 0..<8 {
+    total = total | (data[32 + i].to_int().to_int64() << (i * 8))
+  }
+  let chunking = data[40]
+  let mut count = 0
+  for i in 0..<4 {
+    count = count | (data[41 + i].to_int() << (i * 8))
+  }
+  if data.length() != 45 + count * 36 {
+    return Err(NodeError::Invalid("manifest length mismatch"))
+  }
+  let pairs : Array[(Bytes, Int)] = []
+  let mut off = 45
+  for _ in 0..<count {
+    let h = data.slice(off, off + 32)
+    off = off + 32
+    let mut l = 0
+    for j in 0..<4 { l = l | (data[off + j].to_int() << (j * 8)) }
+    off = off + 4
+    pairs.push((h, l))
+  }
+  match dstate_sync::PackedBlobManifest::from_chunks(digest, total, chunking, pairs) {
+    Ok(m) => Ok(m)
+    Err(_) => Err(NodeError::Invalid("decode PackedBlobManifest"))
+  }
+}
+
+///| Persist the group's signed roster into `ctx`.
+pub fn NodeStore::save_roster(self : NodeStore, group_id : Bytes, roster : seep::SignedRoster) -> Result[Unit, NodeError] {
+  let encoded = match roster.encode() {
+    Ok(b) => b
+    Err(e) => return Err(NodeError::Seep(e))
+  }
+  let stmt = sq(self.db.prepare(
+    "INSERT INTO ctx (group_id, dot_context, roster) VALUES (?, ?, ?) " +
+    "ON CONFLICT(group_id) DO UPDATE SET roster = excluded.roster;"
+  ))?
+  sq(stmt.bind_blob(1, group_id))?
+  sq(stmt.bind_blob(2, Bytes::new(0)))?
+  sq(stmt.bind_blob(3, encoded))?
+  let _ = sq(stmt.step())?
+  let _ = stmt.finalize()
+  Ok(())
+}
+
+///| Load the group's persisted signed roster from `ctx`, if present.
+pub fn NodeStore::load_roster(self : NodeStore, domain : seep::AppDomain, group_id : Bytes) -> Result[Option[seep::SignedRoster], NodeError] {
+  let stmt = sq(self.db.prepare("SELECT roster FROM ctx WHERE group_id = ?;"))?
+  sq(stmt.bind_blob(1, group_id))?
+  let res = match sq(stmt.step())? {
+    sqlite::StepResult::Row => {
+      let raw = sq(stmt.column_blob(0))?
+      if raw.length() == 0 {
+        None
+      } else {
+        match seep::SignedRoster::decode(domain, group_id, raw) {
+          Ok(r) => Some(r)
+          Err(e) => {
+            let _ = stmt.finalize()
+            return Err(NodeError::Seep(e))
+          }
+        }
+      }
+    }
+    sqlite::StepResult::Done => None
+  }
+  let _ = stmt.finalize()
+  Ok(res)
+}
+
+///| Replay all persisted `versions` rows for `group_id` into a fresh `dstate_sync::SyncStore`.
+pub fn NodeStore::load_sync_store(self : NodeStore, group_id : Bytes) -> Result[dstate_sync::SyncStore, NodeError] {
+  let sync_store = dstate_sync::SyncStore::new()
+  let stmt = sq(self.db.prepare("SELECT batch FROM versions WHERE group_id = ? ORDER BY seq ASC;"))?
+  sq(stmt.bind_blob(1, group_id))?
+  while sq(stmt.step())? is sqlite::StepResult::Row {
+    let raw = sq(stmt.column_blob(0))?
+    match seep::decode_delta_batch(raw) {
+      Ok(batch) => { let _ = sync_store.apply_batch(batch) }
+      Err(e) => {
+        let _ = stmt.finalize()
+        return Err(NodeError::Seep(e))
+      }
+    }
+  }
+  let _ = stmt.finalize()
+  Ok(sync_store)
+}
+
+///| Atomically persist a delta batch in `versions`, update `ctx`, and maintain host blob
+///| reference counts in `blobs` (`added_refs` / `removed_refs` multisets).
+pub fn NodeStore::persist_delta(
+  self : NodeStore,
+  group_id : Bytes,
+  batch : dstate_sync::DeltaBatch,
+  added_refs : Array[dstate_sync::BlobRef],
+  removed_refs : Array[dstate_sync::BlobRef],
+) -> Result[DeltaCommitResult, NodeError] {
+  let encoded = match seep::encode_delta_batch(batch) {
+    Ok(b) => b
+    Err(e) => return Err(NodeError::Seep(e))
+  }
+  let newly_wanted : Array[dstate_sync::BlobRef] = []
+  let newly_forgotten : Array[Bytes] = []
+  self.db.transaction_err(fn(db) -> Result[Unit, NodeError] {
+    // 1. Append batch to `versions` with next monotonic seq.
+    let s_max = sq(db.prepare("SELECT COALESCE(MAX(seq), 0) FROM versions WHERE group_id = ?;"))?
+    sq(s_max.bind_blob(1, group_id))?
+    let next_seq = match sq(s_max.step())? {
+      sqlite::StepResult::Row => sq(s_max.column_int64(0))? + 1L
+      sqlite::StepResult::Done => 1L
+    }
+    let _ = s_max.finalize()
+
+    let s_ins = sq(db.prepare("INSERT INTO versions (group_id, seq, batch) VALUES (?, ?, ?);"))?
+    sq(s_ins.bind_blob(1, group_id))?
+    sq(s_ins.bind_int64(2, next_seq))?
+    sq(s_ins.bind_blob(3, encoded))?
+    let _ = sq(s_ins.step())?
+    let _ = s_ins.finalize()
+
+    // 2. Apply multiset deltas to `blobs.refcount`.
+    let ref_delta : Map[String, Int] = Map::new()
+    let ref_obj : Map[String, dstate_sync::BlobRef] = Map::new()
+    for r in added_refs {
+      let k = base64::hex_encode(r.digest.to_bytes())
+      ref_delta.set(k, ref_delta.get(k).unwrap_or(0) + 1)
+      ref_obj.set(k, r)
+    }
+    for r in removed_refs {
+      let k = base64::hex_encode(r.digest.to_bytes())
+      ref_delta.set(k, ref_delta.get(k).unwrap_or(0) - 1)
+      if ref_obj.get(k).is_none() { ref_obj.set(k, r) }
+    }
+
+    for k in ref_delta.keys() {
+      let delta = ref_delta.get(k).unwrap_or(0)
+      guard ref_obj.get(k) is Some(bref) else { continue }
+      let digest_b = bref.digest.to_bytes()
+      let s_get = sq(db.prepare(
+        "SELECT refcount, chunk_count, bitfield FROM blobs WHERE group_id = ? AND digest = ?;"
+      ))?
+      sq(s_get.bind_blob(1, group_id))?
+      sq(s_get.bind_blob(2, digest_b))?
+      let (old_rc, chunk_count, bf, existed) = match sq(s_get.step())? {
+        sqlite::StepResult::Row => (
+          sq(s_get.column_int64(0))?.to_int(),
+          sq(s_get.column_int64(1))?.to_int(),
+          sq(s_get.column_blob(2))?,
+          true,
+        )
+        sqlite::StepResult::Done => (0, 0, Bytes::new(0), false)
+      }
+      let _ = s_get.finalize()
+
+      let mut new_rc = old_rc + delta
+      if new_rc < 0 { new_rc = 0 }
+      if existed {
+        let s_upd = sq(db.prepare("UPDATE blobs SET refcount = ? WHERE group_id = ? AND digest = ?;"))?
+        sq(s_upd.bind_int64(1, new_rc.to_int64()))?
+        sq(s_upd.bind_blob(2, group_id))?
+        sq(s_upd.bind_blob(3, digest_b))?
+        let _ = sq(s_upd.step())?
+        let _ = s_upd.finalize()
+      } else if new_rc > 0 {
+        let s_add = sq(db.prepare(
+          "INSERT INTO blobs (group_id, digest, total_bytes, chunking, chunk_count, refcount, bitfield, manifest) " +
+          "VALUES (?, ?, ?, 0, 0, ?, ?, ?);"
+        ))?
+        sq(s_add.bind_blob(1, group_id))?
+        sq(s_add.bind_blob(2, digest_b))?
+        sq(s_add.bind_int64(3, bref.total_bytes))?
+        sq(s_add.bind_int64(4, new_rc.to_int64()))?
+        sq(s_add.bind_blob(5, Bytes::new(0)))?
+        sq(s_add.bind_blob(6, Bytes::new(0)))?
+        let _ = sq(s_add.step())?
+        let _ = s_add.finalize()
+      }
+
+      let complete = bitfield_is_complete(bf, chunk_count)
+      if old_rc == 0 && new_rc > 0 && !complete {
+        newly_wanted.push(bref)
+      } else if old_rc > 0 && new_rc == 0 {
+        newly_forgotten.push(digest_b)
+      }
+    }
+    Ok(())
+  }, sq_err)?
+  Ok(DeltaCommitResult::{ newly_wanted, newly_forgotten })
+}
+
+///| Save a blob's manifest and its packed pages in `blobs` and `manifest_pages`.
+///| Preserves any existing `refcount` and `bitfield`.
+pub fn NodeStore::save_manifest(
+  self : NodeStore,
+  group_id : Bytes,
+  manifest : dstate_sync::PackedBlobManifest,
+) -> Result[Unit, NodeError] {
+  let man_bytes = encode_manifest_bytes(manifest)?
+  let chunk_count = manifest.chunk_count()
+  let bf_len = bitfield_len_for_chunks(chunk_count)
+  let page_count = manifest.page_count()
+  self.db.transaction_err(fn(db) -> Result[Unit, NodeError] {
+    let s_up = sq(db.prepare(
+      "INSERT INTO blobs (group_id, digest, total_bytes, chunking, chunk_count, refcount, bitfield, manifest) " +
+      "VALUES (?, ?, ?, ?, ?, 0, ?, ?) " +
+      "ON CONFLICT(group_id, digest) DO UPDATE SET " +
+      "total_bytes = excluded.total_bytes, chunking = excluded.chunking, " +
+      "chunk_count = excluded.chunk_count, manifest = excluded.manifest, " +
+      "bitfield = CASE WHEN length(blobs.bitfield) < length(excluded.bitfield) THEN excluded.bitfield ELSE blobs.bitfield END;"
+    ))?
+    sq(s_up.bind_blob(1, group_id))?
+    sq(s_up.bind_blob(2, manifest.digest))?
+    sq(s_up.bind_int64(3, manifest.total_bytes))?
+    sq(s_up.bind_int64(4, manifest.chunking.to_int().to_int64()))?
+    sq(s_up.bind_int64(5, chunk_count.to_int64()))?
+    sq(s_up.bind_blob(6, Bytes::new(bf_len)))?
+    sq(s_up.bind_blob(7, man_bytes))?
+    let _ = sq(s_up.step())?
+    let _ = s_up.finalize()
+
+    for p in 0..<page_count {
+      let page = match manifest.encode_page(p) {
+        Ok(b) => b
+        Err(_) => return Err(NodeError::Invalid("encode_page"))
+      }
+      let s_pg = sq(db.prepare(
+        "INSERT OR REPLACE INTO manifest_pages (group_id, digest, page_index, data) VALUES (?, ?, ?, ?);"
+      ))?
+      sq(s_pg.bind_blob(1, group_id))?
+      sq(s_pg.bind_blob(2, manifest.digest))?
+      sq(s_pg.bind_int64(3, p.to_int64()))?
+      sq(s_pg.bind_blob(4, page))?
+      let _ = sq(s_pg.step())?
+      let _ = s_pg.finalize()
+    }
+    Ok(())
+  }, sq_err)
+}
+
+///| Persist a verified complete chunk into `stages` and update `blobs.bitfield`.
+///| `file_offset` is the chunk's byte offset in the blob (informational); each row in
+///| `stages` stores the complete chunk payload for `(group_id, digest, chunk_index)`.
+pub fn NodeStore::persist_chunk(
+  self : NodeStore,
+  group_id : Bytes,
+  digest : Bytes,
+  chunk_index : Int,
+  _file_offset : Int64,
+  data : Bytes,
+) -> Result[Unit, NodeError] {
+  self.db.transaction_err(fn(db) -> Result[Unit, NodeError] {
+    let s_ins = sq(db.prepare(
+      "INSERT OR REPLACE INTO stages (group_id, digest, chunk_index, committed, data) VALUES (?, ?, ?, 1, ?);"
+    ))?
+    sq(s_ins.bind_blob(1, group_id))?
+    sq(s_ins.bind_blob(2, digest))?
+    sq(s_ins.bind_int64(3, chunk_index.to_int64()))?
+    sq(s_ins.bind_blob(4, data))?
+    let _ = sq(s_ins.step())?
+    let _ = s_ins.finalize()
+
+    let s_bf = sq(db.prepare("SELECT bitfield FROM blobs WHERE group_id = ? AND digest = ?;"))?
+    sq(s_bf.bind_blob(1, group_id))?
+    sq(s_bf.bind_blob(2, digest))?
+    let old_bf = match sq(s_bf.step())? {
+      sqlite::StepResult::Row => Some(sq(s_bf.column_blob(0))?)
+      sqlite::StepResult::Done => None
+    }
+    let _ = s_bf.finalize()
+
+    if old_bf is Some(bf) {
+      let next_bf = bitfield_set(bf, chunk_index)
+      let s_upd = sq(db.prepare("UPDATE blobs SET bitfield = ? WHERE group_id = ? AND digest = ?;"))?
+      sq(s_upd.bind_blob(1, next_bf))?
+      sq(s_upd.bind_blob(2, group_id))?
+      sq(s_upd.bind_blob(3, digest))?
+      let _ = sq(s_upd.step())?
+      let _ = s_upd.finalize()
+    }
+    Ok(())
+  }, sq_err)
+}
+
+///| Read a persisted chunk from `stages`.
+///| `file_offset` is the chunk's byte offset in the blob; each row in `stages` holds the full chunk.
+pub fn NodeStore::read_chunk(
+  self : NodeStore,
+  group_id : Bytes,
+  digest : Bytes,
+  chunk_index : Int,
+  _file_offset : Int64,
+  max_len : Int,
+) -> Result[Option[Bytes], NodeError] {
+  let stmt = sq(self.db.prepare(
+    "SELECT data FROM stages WHERE group_id = ? AND digest = ? AND chunk_index = ?;"
+  ))?
+  sq(stmt.bind_blob(1, group_id))?
+  sq(stmt.bind_blob(2, digest))?
+  sq(stmt.bind_int64(3, chunk_index.to_int64()))?
+  let out = match sq(stmt.step())? {
+    sqlite::StepResult::Row => {
+      let raw = sq(stmt.column_blob(0))?
+      let end = if max_len < raw.length() { max_len } else { raw.length() }
+      Some(raw.slice(0, end))
+    }
+    sqlite::StepResult::Done => None
+  }
+  let _ = stmt.finalize()
+  Ok(out)
+}
+
+///| Load a stored blob record (manifest, bitfield, refcount, complete) from `blobs`.
+pub fn NodeStore::load_blob(self : NodeStore, group_id : Bytes, digest : Bytes) -> Result[Option[StoredBlob], NodeError] {
+  let stmt = sq(self.db.prepare(
+    "SELECT chunk_count, refcount, bitfield, manifest FROM blobs WHERE group_id = ? AND digest = ?;"
+  ))?
+  sq(stmt.bind_blob(1, group_id))?
+  sq(stmt.bind_blob(2, digest))?
+  let out = match sq(stmt.step())? {
+    sqlite::StepResult::Row => {
+      let chunk_count = sq(stmt.column_int64(0))?.to_int()
+      let refcount = sq(stmt.column_int64(1))?.to_int()
+      let bf = sq(stmt.column_blob(2))?
+      let raw_man = sq(stmt.column_blob(3))?
+      if raw_man.length() == 0 {
+        None
+      } else {
+        match decode_manifest_bytes(raw_man) {
+          Ok(manifest) => Some(StoredBlob::{
+            manifest,
+            bitfield: bf,
+            refcount,
+            complete: bitfield_is_complete(bf, chunk_count),
+          })
+          Err(e) => {
+            let _ = stmt.finalize()
+            return Err(e)
+          }
+        }
+      }
+    }
+    sqlite::StepResult::Done => None
+  }
+  let _ = stmt.finalize()
+  Ok(out)
+}
+
+///| Rebuild host blob reference counts from live `SyncStore` cells on startup,
+///| returning all live `BlobRef`s that are not yet complete (for `SeepEvent::WantBlob`).
+pub fn NodeStore::rebuild_refcounts(
+  self : NodeStore,
+  group_id : Bytes,
+  sync_store : dstate_sync::SyncStore,
+) -> Result[Array[dstate_sync::BlobRef], NodeError] {
+  let counts : Map[String, Int] = Map::new()
+  let refs : Map[String, dstate_sync::BlobRef] = Map::new()
+  for entity_key in sync_store.sorted_entity_keys() {
+    if !sync_store.is_live(entity_key) { continue }
+    for cell in sync_store.sorted_cells(entity_key) {
+      if cell.value is dstate_sync::CellValue::BlobRef(bref) {
+        let k = base64::hex_encode(bref.digest.to_bytes())
+        counts.set(k, counts.get(k).unwrap_or(0) + 1)
+        refs.set(k, bref)
+      }
+    }
+  }
+  let incomplete_live : Array[dstate_sync::BlobRef] = []
+  self.db.transaction_err(fn(db) -> Result[Unit, NodeError] {
+    let s_zero = sq(db.prepare("UPDATE blobs SET refcount = 0 WHERE group_id = ?;"))?
+    sq(s_zero.bind_blob(1, group_id))?
+    let _ = sq(s_zero.step())?
+    let _ = s_zero.finalize()
+
+    for k in counts.keys() {
+      let rc = counts.get(k).unwrap_or(0)
+      guard refs.get(k) is Some(bref) else { continue }
+      let digest_b = bref.digest.to_bytes()
+      let s_get = sq(db.prepare(
+        "SELECT chunk_count, bitfield FROM blobs WHERE group_id = ? AND digest = ?;"
+      ))?
+      sq(s_get.bind_blob(1, group_id))?
+      sq(s_get.bind_blob(2, digest_b))?
+      let (existed, chunk_count, bf) = match sq(s_get.step())? {
+        sqlite::StepResult::Row => (
+          true,
+          sq(s_get.column_int64(0))?.to_int(),
+          sq(s_get.column_blob(1))?,
+        )
+        sqlite::StepResult::Done => (false, 0, Bytes::new(0))
+      }
+      let _ = s_get.finalize()
+
+      if existed {
+        let s_upd = sq(db.prepare("UPDATE blobs SET refcount = ? WHERE group_id = ? AND digest = ?;"))?
+        sq(s_upd.bind_int64(1, rc.to_int64()))?
+        sq(s_upd.bind_blob(2, group_id))?
+        sq(s_upd.bind_blob(3, digest_b))?
+        let _ = sq(s_upd.step())?
+        let _ = s_upd.finalize()
+      } else {
+        let s_ins = sq(db.prepare(
+          "INSERT INTO blobs (group_id, digest, total_bytes, chunking, chunk_count, refcount, bitfield, manifest) " +
+          "VALUES (?, ?, ?, 0, 0, ?, ?, ?);"
+        ))?
+        sq(s_ins.bind_blob(1, group_id))?
+        sq(s_ins.bind_blob(2, digest_b))?
+        sq(s_ins.bind_int64(3, bref.total_bytes))?
+        sq(s_ins.bind_int64(4, rc.to_int64()))?
+        sq(s_ins.bind_blob(5, Bytes::new(0)))?
+        sq(s_ins.bind_blob(6, Bytes::new(0)))?
+        let _ = sq(s_ins.step())?
+        let _ = s_ins.finalize()
+      }
+      if !bitfield_is_complete(bf, chunk_count) {
+        incomplete_live.push(bref)
+      }
+    }
+    Ok(())
+  }, sq_err)?
+  Ok(incomplete_live)
+}
+
+///| Read all stored blobs for `group_id` that have a saved manifest (for startup registration).
+pub fn NodeStore::list_blobs_with_manifest(self : NodeStore, group_id : Bytes) -> Result[Array[StoredBlob], NodeError] {
+  let out : Array[StoredBlob] = []
+  let stmt = sq(self.db.prepare(
+    "SELECT chunk_count, refcount, bitfield, manifest FROM blobs WHERE group_id = ? AND length(manifest) > 0;"
+  ))?
+  sq(stmt.bind_blob(1, group_id))?
+  while sq(stmt.step())? is sqlite::StepResult::Row {
+    let chunk_count = sq(stmt.column_int64(0))?.to_int()
+    let refcount = sq(stmt.column_int64(1))?.to_int()
+    let bf = sq(stmt.column_blob(2))?
+    let raw_man = sq(stmt.column_blob(3))?
+    if decode_manifest_bytes(raw_man) is Ok(manifest) {
+      out.push(StoredBlob::{
+        manifest,
+        bitfield: bf,
+        refcount,
+        complete: bitfield_is_complete(bf, chunk_count),
+      })
+    }
+  }
+  let _ = stmt.finalize()
+  Ok(out)
+}

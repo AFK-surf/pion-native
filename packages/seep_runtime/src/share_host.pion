@@ -201,26 +201,29 @@ pub struct ShareOffer {
 }
 
 ///| Read every object and its per-block hashes from the signed offer's canonical table.
-pub fn ShareOffer::manifests(self : ShareOffer) -> Result[Array[dstate_sync::BlobManifest], RuntimeError] {
+pub fn ShareOffer::manifests(self : ShareOffer) -> Result[Array[dstate_sync::PackedBlobManifest], RuntimeError] {
   let data = self.table.encode()
   let count = read_u32_be_at(data, 0)?
-  if count < 0 || count > (data.length() - 4) / 40 { return Err(seep_err(seep::SeepError::InvalidFrame)) }
-  let out : Array[dstate_sync::BlobManifest] = []
+  if count < 0 || count > (data.length() - 4) / 45 { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+  let out : Array[dstate_sync::PackedBlobManifest] = []
   let mut pos = 4
-  let size = seep::share_block_bytes.to_int64()
+  let entry_bytes = dstate_sync::manifest_entry_bytes
   for _ in 0..<count {
-    let total = read_i64_be_at(data, pos + 32)?
-    if total < 0L { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+    if pos + 45 > data.length() { return Err(seep_err(seep::SeepError::InvalidFrame)) }
     let digest = data.slice(pos, pos + 32)
-    pos = pos + 40
-    let blocks = if total == 0L { 0L } else { 1L + (total - 1L) / size }
-    if blocks > ((data.length() - pos) / 32).to_int64() { return Err(seep_err(seep::SeepError::InvalidFrame)) }
-    let chunks : Array[Bytes] = []
-    for _ in 0..<blocks.to_int() {
-      chunks.push(data.slice(pos, pos + 32))
-      pos = pos + 32
+    let total = read_i64_be_at(data, pos + 32)?
+    let chunking = data[pos + 40]
+    let blocks = read_u32_be_at(data, pos + 41)?
+    pos = pos + 45
+    if total < 0L || blocks < 0 || blocks > (data.length() - pos) / entry_bytes {
+      return Err(seep_err(seep::SeepError::InvalidFrame))
     }
-    out.push(dstate_sync::BlobManifest::{digest, total_bytes: total, chunk_size: seep::share_block_bytes, chunks})
+    let packed = data.slice(pos, pos + blocks * entry_bytes)
+    pos = pos + blocks * entry_bytes
+    match dstate_sync::PackedBlobManifest::new(digest, total, chunking, packed) {
+      Ok(m) => out.push(m)
+      Err(_) => return Err(seep_err(seep::SeepError::InvalidFrame))
+    }
   }
   if pos != data.length() { return Err(seep_err(seep::SeepError::InvalidFrame)) }
   Ok(out)
@@ -267,7 +270,7 @@ pub struct ShareHost {
 pub fn ShareHost::new(
   storage : FileStorage, capability : seep::ShareCapability, local_seed : Bytes, role : seep::SharePeerRole,
   committed : Option[() -> dstate_sync::SyncStore] = None,
-  manifest : Option[(Bytes) -> Option[dstate_sync::BlobManifest]] = None,
+  manifest : Option[(Bytes) -> Option[dstate_sync::PackedBlobManifest]] = None,
   classify : (Bytes) -> seep::SharePeerRole = fn(_) { seep::SharePeerRole::Guest },
 ) -> Result[ShareHost, RuntimeError] {
   guard seep::ShareIdentity::derive(capability, local_seed) is Ok(identity) else {
@@ -276,8 +279,7 @@ pub fn ShareHost::new(
   let business_root = if committed is Some(snapshot) && manifest is Some(lookup) {
     Some(fn(digest : Bytes, length : Int64, index : Int, hash : Bytes) -> Bool {
       guard lookup(digest) is Some(known) && known.digest == digest && known.total_bytes == length &&
-      known.chunk_size == seep::share_block_bytes && index >= 0 && index < known.chunks.length() &&
-      known.chunks[index] == hash else { return false }
+      known.chunk_digest_equals(index, hash) else { return false }
       let root = digest.to_imm()
       for live in snapshot().live_blob_digests() { if live == root { return true } }
       false

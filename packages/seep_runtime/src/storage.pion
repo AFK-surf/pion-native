@@ -1474,15 +1474,19 @@ fn part_meta_rel(digest : Bytes, index : Int) -> Result[String, RuntimeError] {
   Ok("parts/" + base64::hex_encode(digest) + "_" + index.to_string() + ".part.meta")
 }
 
-///| Atomically persist a verified 256 KiB blob chunk and remove any leftover `.part` files.
+let storage_max_chunk_bytes : Int = 1048576
+
+let storage_default_chunk_bytes : Int = 262144
+
+///| Atomically persist a verified blob chunk and remove any leftover `.part` files.
 pub fn FileStorage::write_blob_chunk(
   self : FileStorage,
   digest : Bytes,
   index : Int,
   data : Bytes,
 ) -> Result[Unit, RuntimeError] {
-  if data.length() > seep::chunk_size {
-    return Err(RuntimeError::InvalidState("chunk exceeds 256 KiB"))
+  if data.length() > storage_max_chunk_bytes {
+    return Err(RuntimeError::InvalidState("chunk exceeds max chunk size"))
   }
   let (bucket, dir) = blob_dir_rel(digest)?
   match fs_ops::ensure_dir_mode_under_nofollow(self.root, bucket, mode_dir_private) {
@@ -1549,8 +1553,8 @@ pub fn FileStorage::has_blob_chunk(self : FileStorage, digest : Bytes, index : I
 }
 
 ///| Build the compact chunk bitfield for `manifest` by probing stored chunk files on disk.
-pub fn FileStorage::blob_bitfield(self : FileStorage, manifest : dstate_sync::BlobManifest) -> Bytes {
-  let n = manifest.chunks.length()
+pub fn FileStorage::blob_bitfield(self : FileStorage, manifest : dstate_sync::PackedBlobManifest) -> Bytes {
+  let n = manifest.chunk_count()
   let byte_len = if n == 0 { 0 } else { 1 + (n - 1) / 8 }
   let bits = Bytes::new(byte_len)
   let mut i = 0
@@ -1569,14 +1573,15 @@ pub fn FileStorage::blob_bitfield(self : FileStorage, manifest : dstate_sync::Bl
 pub fn FileStorage::write_partial_chunk(
   self : FileStorage,
   req : seep::ChunkRequest,
+  offset : Int,
   data : Bytes,
 ) -> Result[Unit, RuntimeError] {
-  if req.offset < 0 || req.offset + data.length() > seep::chunk_size {
-    return Err(RuntimeError::InvalidState("partial chunk write out of 256 KiB bounds"))
+  if offset < 0 || offset + data.length() > storage_max_chunk_bytes {
+    return Err(RuntimeError::InvalidState("partial chunk write out of bounds"))
   }
   let data_path = part_data_rel(req.digest, req.index)?
   let meta_path = part_meta_rel(req.digest, req.index)?
-  if req.offset == 0 {
+  if offset == 0 {
     match fs_ops::create_excl_under_nofollow(self.root, data_path, mode_file_private) {
       Ok(_) => ()
       Err(fs_ops::FsError::AlreadyExists) => ()
@@ -1584,11 +1589,11 @@ pub fn FileStorage::write_partial_chunk(
     }
   }
   // Write data at offset and fsync `.part` BEFORE persisting `.part.meta`.
-  match fs_ops::write_at_under_nofollow(self.root, data_path, data, req.offset.to_int64(), true) {
+  match fs_ops::write_at_under_nofollow(self.root, data_path, data, offset.to_int64(), true) {
     Ok(_) => ()
     Err(e) => return Err(RuntimeError::Fs(e))
   }
-  let committed = req.offset + data.length()
+  let committed = offset + data.length()
   let meta = Bytes::new(8)
   meta.write_u32_be(0, req.index.to_uint())
   meta.write_u32_be(4, committed.to_uint())
@@ -1611,7 +1616,7 @@ pub fn FileStorage::load_partial_chunk(
   }
   let recorded_idx = meta.read_u32_be(0).to_int()
   let committed = meta.read_u32_be(4).to_int()
-  if recorded_idx != index || committed < 0 || committed > seep::chunk_size {
+  if recorded_idx != index || committed < 0 || committed > storage_max_chunk_bytes {
     return Err(RuntimeError::Protocol("invalid .part.meta bounds"))
   }
   let data_path = part_data_rel(digest, index)?
@@ -1703,20 +1708,24 @@ pub fn FileStorage::clear_partial_chunk(
 ///| Peak memory stays `<= 8 MiB` even for multi-GiB files.
 pub fn FileStorage::read_blob_pack_chunks(
   self : FileStorage,
-  manifest : dstate_sync::BlobManifest,
+  manifest : dstate_sync::PackedBlobManifest,
   pack_index : Int,
 ) -> Result[Array[Bytes], RuntimeError] {
   let first = pack_index * seep::pack_chunks
-  if pack_index < 0 || first >= manifest.chunks.length() {
+  if pack_index < 0 || first >= manifest.chunk_count() {
     return Err(RuntimeError::InvalidState("pack index out of range"))
   }
-  let rem = manifest.chunks.length() - first
+  let rem = manifest.chunk_count() - first
   let count = if rem < seep::pack_chunks { rem } else { seep::pack_chunks }
   let out : Array[Bytes] = []
   let mut i = 0
   while i < count {
     let chunk_idx = first + i
-    let chunk = self.read_blob_chunk(manifest.digest, chunk_idx, 0, seep::chunk_size)?
+    let clen = match manifest.chunk_len(chunk_idx) {
+      Ok(l) => l
+      Err(_) => return Err(RuntimeError::InvalidState("chunk index out of range"))
+    }
+    let chunk = self.read_blob_chunk(manifest.digest, chunk_idx, 0, clen)?
     if manifest.verify_chunk(chunk_idx, chunk).is_err() {
       return Err(RuntimeError::Protocol("stored blob chunk failed BLAKE3 verification"))
     }
@@ -1726,13 +1735,13 @@ pub fn FileStorage::read_blob_pack_chunks(
   Ok(out)
 }
 
-///| Stream a local file into 256 KiB content-addressed chunks on disk in constant memory (`<= 1 MiB`),
-///| returning its verified `dstate_sync::BlobManifest`. Chunks already stored intact are not rewritten.
+///| Stream a local file into content-addressed chunks on disk in constant memory (`<= 1 MiB`),
+///| returning its verified `dstate_sync::PackedBlobManifest`. Chunks already stored intact are not rewritten.
 pub fn FileStorage::ingest_file_streaming(
   self : FileStorage,
   source_path : String,
   cancel : Option[AtomicInt] = None,
-) -> Result[dstate_sync::BlobManifest, RuntimeError] {
+) -> Result[dstate_sync::PackedBlobManifest, RuntimeError] {
   if cancel is Some(flag) && flag.load() != 0 {
     return Err(RuntimeError::Closed)
   }
@@ -1742,18 +1751,18 @@ pub fn FileStorage::ingest_file_streaming(
   }
   let total_size = file.size_at_open()
   let whole_hasher = crypto::Blake3Hasher::new()
-  let chunk_hashes : Array[Bytes] = []
-  let buf = Bytes::new(seep::chunk_size)
+  let chunk_entries : Array[(Bytes, Int)] = []
+  let buf = Bytes::new(storage_default_chunk_bytes)
   let mut offset = 0L
   while offset < total_size {
     if cancel is Some(flag) && flag.load() != 0 {
       let _ = file.close()
       return Err(RuntimeError::Closed)
     }
-    let want = if total_size - offset < seep::chunk_size.to_int64() {
+    let want = if total_size - offset < storage_default_chunk_bytes.to_int64() {
       (total_size - offset).to_int()
     } else {
-      seep::chunk_size
+      storage_default_chunk_bytes
     }
     let n = match file.pread(buf, offset, len=want) {
       Ok(k) => k
@@ -1765,31 +1774,33 @@ pub fn FileStorage::ingest_file_streaming(
     if n <= 0 {
       break
     }
-    let slice = if n == seep::chunk_size { buf.slice(0, seep::chunk_size) } else { buf.slice(0, n) }
+    let slice = if n == storage_default_chunk_bytes {
+      buf.slice(0, storage_default_chunk_bytes)
+    } else {
+      buf.slice(0, n)
+    }
     whole_hasher.update(slice)
-    chunk_hashes.push(crypto::blake3(slice))
+    chunk_entries.push((crypto::blake3(slice), n))
     offset = offset + n.to_int64()
   }
   let digest = whole_hasher.finalize()
-  let manifest = match dstate_sync::BlobManifest::new(digest, offset, seep::chunk_size, chunk_hashes) {
+  let manifest = match dstate_sync::PackedBlobManifest::from_chunks(
+    digest, offset, dstate_sync::chunking_fastcdc_256k, chunk_entries,
+  ) {
     Ok(m) => m
     Err(_) => {
       let _ = file.close()
-      return Err(RuntimeError::Protocol("failed to construct BlobManifest"))
+      return Err(RuntimeError::Protocol("failed to construct PackedBlobManifest"))
     }
   }
   let mut write_off = 0L
   let mut idx = 0
-  while idx < chunk_hashes.length() {
+  while idx < chunk_entries.length() {
     if cancel is Some(flag) && flag.load() != 0 {
       let _ = file.close()
       return Err(RuntimeError::Closed)
     }
-    let want = if offset - write_off < seep::chunk_size.to_int64() {
-      (offset - write_off).to_int()
-    } else {
-      seep::chunk_size
-    }
+    let (_, want) = chunk_entries[idx]
     let chunk = match file.read_at(write_off, want) {
       Ok(b) => b
       Err(e) => {

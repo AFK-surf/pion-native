@@ -1,19 +1,23 @@
 [package]
 name = "seep_p2p"
-version = "0.1.1"
+version = "0.2.0"
 license = "MIT"
-description = "Native QUIC transport for Seep"
+description = "Pure native QUIC, relay, and LAN network driver for Seep"
+
+[native]
+allow_deps = ["crypto_accel"]
 
 [dependencies]
 udp = { path = "../udp" }
+tcp = { path = "../tcp" }
 netwatch = { path = "../netwatch" }
-seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/seep" }
-iroh_endpoint = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/iroh_endpoint" }
-iroh_relay = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/iroh_relay" }
-mdns = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/mdns" }
-portmapper = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/portmapper" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/crypto" }
-tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/tls13" }
-quic = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/quic" }
-netaddr = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/netaddr" }
-dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/dstate_sync" }
+seep_quic = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/seep_quic" }
+seep_lan = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/seep_lan" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/crypto" }
+crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/crypto_accel" }
+tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/tls13" }
+quic = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/quic" }
+netaddr = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/netaddr" }
+websocket = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/websocket" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/base64" }
+webpki_roots = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/webpki_roots" }

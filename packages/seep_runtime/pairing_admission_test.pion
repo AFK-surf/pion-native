@@ -25,8 +25,9 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
   let roster = test_roster(domain, owner, Bytes::new(32))
   guard FileStorage::open(root) is Ok(storage) &&
   storage.save_identity(owner).is_ok() && storage.save_roster(roster).is_ok() &&
-  seep::InviteCode::new(Bytes::new(32), .Direct(ip, port)) is Ok(invite) &&
+  seep::NearbyTicket::new(Bytes::new(16)) is Ok(nearby_ticket) &&
   dial::tcp_connect_timeout(w, "127.0.0.1", port, 2000) is Ok(join_fd) else { panic("fixture setup") }
+  let ticket_bytes = nearby_ticket.bytes().to_imm()
   let group = roster.group_id().to_imm()
   let count = if scenario is LargeWelcome { 40 } else { 3 }
   for n in 1..<count {
@@ -61,7 +62,6 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
   let owner_fd = tcp_accept(w, fd)
   expect(owner_fd >= 0, "accept pairing socket")
   tcp_close(w, fd)
-  let ticket = invite.encode(domain)
   if scenario is LargeWelcome {
     guard roster.encode() is Ok(encoded) && encoded.length() > 300000 else { panic("large Welcome fixture") }
   }
@@ -75,9 +75,10 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
     let _ = spawn(s, fn() {
       let dom = test_domain()
       guard FileStorage::open(root) is Ok(st) && st.load_identity(dom) is Ok(Some(id)) &&
-      st.load_roster(dom, group.to_bytes()) is Ok(Some(snapshot)) && seep::InviteCode::decode(ticket, dom) is Ok(code) else {
+      st.load_roster(dom, group.to_bytes()) is Ok(Some(snapshot)) && seep::NearbyTicket::new(ticket_bytes.to_bytes()) is Ok(nt) else {
         panic("owner fixture")
       }
+      let code = seep::PairingInvite::Nearby(nt)
       let result = run_pairing_responder_transport_staged(
         w, .DirectTcp(owner_fd), dom, id, snapshot, Bytes::new(32), st, code,
         fn(sas) {
@@ -96,7 +97,8 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
     let _ = spawn(s, fn() {
       let dom = test_domain()
       guard seep::DeviceIdentity::decode_secret(dom, applicant_secret.to_bytes()) is Ok(id) else { panic("joiner identity") }
-      guard seep::InviteCode::decode(ticket, dom) is Ok(code) else { panic("joiner fixture") }
+      guard seep::NearbyTicket::new(ticket_bytes.to_bytes()) is Ok(nt) else { panic("joiner fixture") }
+      let code = seep::PairingInvite::Nearby(nt)
       let result = run_pairing_initiator_transport_pending_sas(
         w, .DirectTcp(join_fd), dom, id, code,
         fn(sas) {
@@ -135,9 +137,10 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
     } else {
       if (scenario is SlowConfirmation || scenario is LargeWelcome) { sleep_ms(w, 1700) }
       let _ = owner_decision.send(true)
+      sleep_ms(w, 50)
+      let _ = join_decision.send(true)
     }
     let owner_out = match owner_result.recv_timeout(4000L) { Ok(Some(v)) => v; _ => "no owner result" }
-    if scenario is WelcomeBeforeConfirmation { let _ = join_decision.send(true) }
     let join_out = match join_result.recv_timeout(4000L) { Ok(Some(v)) => v; _ => "no joiner result" }
     let expected = match scenario {
       UserRejects => join_out == "pairing rejected: user_rejected" && owner_out == join_out

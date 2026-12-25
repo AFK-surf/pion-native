@@ -10,20 +10,20 @@ fn share_result[T](result : Result[T, RuntimeError]) -> T {
   }
 }
 
-fn share_manifest(data : Bytes) -> dstate_sync::BlobManifest {
-  guard dstate_sync::BlobManifest::from_bytes(data, seep::share_block_bytes) is Ok(manifest) else { panic("manifest") }
+fn share_manifest(data : Bytes) -> dstate_sync::PackedBlobManifest {
+  guard dstate_sync::PackedBlobManifest::from_bytes(data) is Ok(manifest) else { panic("manifest") }
   manifest
 }
 
 fn share_fixture_offer(
-  cap : seep::ShareCapability, signing_seed : Bytes, manifests : Array[dstate_sync::BlobManifest],
+  cap : seep::ShareCapability, signing_seed : Bytes, manifests : Array[dstate_sync::PackedBlobManifest],
 ) -> ShareOffer {
   guard seep::ShareTable::new(manifests) is Ok(table) &&
   seep::ShareHead::sign(cap, signing_seed, 1L, 0L, table) is Ok(head) else { panic("offer") }
   ShareOffer::{head, table}
 }
 
-fn share_fixture_root(objects : Array[dstate_sync::BlobManifest]) -> dstate_sync::SyncStore {
+fn share_fixture_root(objects : Array[dstate_sync::PackedBlobManifest]) -> dstate_sync::SyncStore {
   let state = dstate_sync::SyncStore::new()
   let actor = Bytes::new(16)
   actor[0] = (1).to_byte()
@@ -541,7 +541,7 @@ test "ingest_file_streaming aborts when cancel token is set without disturbing e
   let storage = share_result(FileStorage::open(root))
   let existing = share_manifest("existing blob".to_bytes())
   share_result(storage.write_blob_chunk(existing.digest, 0, "existing blob".to_bytes()))
-  let source_data = Bytes::new(seep::chunk_size + 32)
+  let source_data = Bytes::new(262144 + 32)
   source_data[0] = (42).to_byte()
   share_result(write_atomic_under(root, "source.bin", source_data))
   let source_manifest = share_manifest(source_data)

@@ -16,7 +16,7 @@
 set -eu
 
 DIR=$1
-UDP_PKGS="udp seep_p2p"
+UDP_PKGS="udp seep_p2p seep_node"
 LATE_E2E="tcp seep_runtime"
 T0=$(date +%s)
 

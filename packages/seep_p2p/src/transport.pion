@@ -1,414 +1,666 @@
-import "iroh_endpoint"
-import "iroh_relay"
+///| Pure native network driver over `seep_quic`, `seep_lan`, `udp`, and `netwatch`.
+///| Owns no `SeepEngine`; driven via `poll(w, now_us)` and `apply(w, now_us, cmd)`.
 import "netaddr"
+import "netwatch"
 import "quic"
-import "seep"
+import "seep_lan"
+import "seep_quic"
 import "udp"
 
-pub let alpn : String = "seep/3.1"
-let seep_stream : UInt64 = 0UL
-let auth_timeout_us : Int64 = 10000000L
-let close_timeout_us : Int64 = 2000000L
-let min_fin_linger_us : Int64 = 100000L
+let probe_min_interval_us : Int64 = 10000000L
 
-fn engine_input_size(size : Int) -> Int {
-  if size > 65536 { 65536 } else { size }
+///| Errors returned by `NetDriver`.
+pub enum NetError {
+  Bind(String)
+  Endpoint(seep_quic::EndpointError)
+  InvalidRelayUrl(String)
+  Closed
+  Other(String)
 }
 
-struct ByteQueue {
-  chunks : Array[Bytes]
-  mut offset : Int
-}
-
-fn ByteQueue::new() -> ByteQueue { ByteQueue::{chunks: [], offset: 0} }
-
-fn ByteQueue::consume(self : ByteQueue, size : Int) -> Unit {
-  self.offset = self.offset + size
-  if self.offset == self.chunks[0].length() {
-    let _ = self.chunks.remove(0)
-    self.offset = 0
+pub fn NetError::to_string(self : NetError) -> String {
+  match self {
+    NetError::Bind(msg) => "bind error: " + msg
+    NetError::Endpoint(err) => "endpoint error: " + err.to_string()
+    NetError::InvalidRelayUrl(url) => "invalid relay url: " + url
+    NetError::Closed => "network driver closed"
+    NetError::Other(msg) => msg
   }
 }
 
-struct Session {
-  id : Int
-  peer : iroh_relay::EndpointId
-  expected : Option[Bytes]
-  input : ByteQueue
-  output : ByteQueue
-  mut pre_auth_bytes : Int
-  mut opened : Bool
-  mut fin : Bool
-  mut engine_closed : Bool
-  created_at_us : Int64
-  mut closing_at_us : Option[Int64]
-  mut sent_fin_at_us : Option[Int64]
-  mut authenticated : Bool
+///| Configuration for `NetDriver::bind`.
+pub struct NetConfig {
+  pub endpoint : seep_quic::EndpointConfig
+  ///| Relay `/v1/pkt` WebSocket URLs to maintain. If `endpoint.relay_url` is set, it is
+  ///| included automatically.
+  pub relays : Array[String]
+  ///| TLS trust policy for `wss://` packet relay connections (defaults to Mozilla WebPKI roots).
+  pub relay_trust : RelayTrustMode
+  ///| Enable `seep_lan::LanBeacon` UDP multicast discovery.
+  pub enable_lan : Bool
+  pub lan_config : seep_lan::BeaconConfig
+  ///| Custom UDP port for LAN beacon multicast (0 uses default 41777).
+  pub lan_port : Int
 }
 
-fn Session::new(id : Int, peer : iroh_relay::EndpointId, expected : Option[Bytes], now_us : Int64) -> Session {
-  Session::{id, peer, expected, input: ByteQueue::new(), output: ByteQueue::new(),
-    pre_auth_bytes: 0, opened: false, fin: false, engine_closed: false, created_at_us: now_us, closing_at_us: None, sent_fin_at_us: None, authenticated: false}
+pub fn NetConfig::new(endpoint : seep_quic::EndpointConfig) -> NetConfig {
+  let relays : Array[String] = []
+  if endpoint.relay_url is Some(u) {
+    relays.push(u)
+  }
+  NetConfig::{
+    endpoint,
+    relays,
+    relay_trust: RelayTrustMode::WebPki,
+    enable_lan: false,
+    lan_config: seep_lan::BeaconConfig::default(),
+    lan_port: 0,
+  }
 }
 
-///| Drive from one event loop. Timestamps are monotonic microseconds.
-pub struct Transport {
-  priv engine : seep::SeepEngine
-  priv endpoint : iroh_endpoint::IrohEndpoint
+///| Events emitted by `NetDriver::poll`.
+pub enum NetEvent {
+  Connected(UInt64, seep_quic::EndpointId, String)
+  ConnectFailed(UInt64, String)
+  StreamData(UInt64, UInt64, Bytes, Bool)
+  StreamReset(UInt64, UInt64, UInt64)
+  StopSending(UInt64, UInt64, UInt64)
+  StreamClosed(UInt64, UInt64)
+  Writable(UInt64)
+  Datagram(UInt64, Bytes)
+  ConnectionClosed(UInt64, UInt64, String)
+  Superseded(UInt64, UInt64)
+  PathChanged(UInt64, seep_quic::PathKind)
+  LocalAddrs(Array[netaddr::SocketAddr])
+  RelayReady(String)
+  RelayDisconnected(String)
+  LanPeerFound(seep_lan::LanPeer)
+  LanPeerLost(seep_lan::LanPeer)
+  NetworkChanged
+}
+
+///| Commands accepted by `NetDriver::apply`.
+pub enum NetCommand {
+  Connect(seep_quic::EndpointAddr, String)
+  AddPeerAddr(seep_quic::EndpointAddr, seep_quic::AddrSource)
+  RemovePeerAddrs(seep_quic::EndpointId, seep_quic::AddrSource)
+  WriteStream(UInt64, UInt64, Bytes, Bool)
+  ReleaseStreamCredit(UInt64, UInt64, Int)
+  ResetStream(UInt64, UInt64, UInt64)
+  StopSending(UInt64, UInt64, UInt64)
+  CloseConnection(UInt64, UInt64, String)
+  SetRelays(Array[String])
+  SetProbeServers(Array[netaddr::SocketAddr])
+  SetLanRoles(Array[seep_lan::BeaconRole])
+  TriggerNetworkChange
+  SetUdpBlocked(Bool)
+}
+
+///| Pure network driver combining `seep_quic::Endpoint`, UDP socket I/O, `/v1/pkt` WebSocket
+///| relays, UDP public address probes, `netwatch`, and optional `seep_lan::LanBeacon`.
+pub struct NetDriver {
+  priv endpoint : seep_quic::Endpoint
   priv entropy : dyn quic::EntropySource
-  priv mut socket : udp::UdpSocket
-  priv bind_address : udp::SocketAddr
+  priv socket : udp::UdpSocket
   priv recv : udp::RecvBuffers
-  priv sessions : Map[UInt64, Session]
-  priv streams : Map[Int, UInt64]
-  priv mut next_stream : Int
-  priv mut service_start : Int
-  priv mut effects : Array[seep::SeepEffect]
-  priv upload : Bucket
-  priv download : Bucket
-  priv network : Network
+  priv monitor : netwatch::NetMonitor
+  priv secret : seep_quic::SecretKey
+  priv relay_trust : RelayTrustMode
+  priv relays : Map[String, RelayWsConn]
+  priv mut lan : Option[LanDriver]
+  priv mut probe_servers : Array[netaddr::SocketAddr]
+  priv mut last_probe_us : Int64
+  priv conn_streams : Map[UInt64, Array[UInt64]]
+  priv conn_paths : Map[UInt64, seep_quic::PathKind]
+  priv mut udp_blocked : Bool
   priv mut closed : Bool
 }
 
-pub fn Transport::bind(engine : seep::SeepEngine, config : iroh_endpoint::EndpointConfig, entropy : dyn quic::EntropySource, bind : udp::SocketAddr, now_us : Int64, upload : Int = 0, download : Int = 0, discovery : Bool = false, mapping : Bool = false) -> Result[Transport, String] {
-  if upload < 0 || download < 0 { return Err("negative stream rate") }
-  let made = iroh_endpoint::IrohEndpoint::new(iroh_endpoint::EndpointConfig::{
-    ..config, alpns: [alpn], defer_receive_credit: true,
-  }, entropy)
-  let endpoint = endpoint_error(made)?
-  if engine.set_alpn([alpn]) is Err(e) { return Err(e.to_string()) }
-  guard udp::UdpSocket::bind(bind) is Ok(socket) else { return Err("bind QUIC UDP socket") }
-  let network = match Network::open(config, endpoint, entropy, discovery, mapping, now_us) {
-    Ok(n) => n
-    Err(e) => { let _ = socket.close(); return Err(e) }
+///| Bind a `NetDriver` on `bind_addr`.
+pub fn NetDriver::bind(
+  w : World,
+  config : NetConfig,
+  entropy : dyn quic::EntropySource,
+  bind_addr : udp::SocketAddr,
+  now_us : Int64,
+) -> Result[NetDriver, NetError] {
+  let socket = match udp::UdpSocket::bind(bind_addr) {
+    Ok(s) => s
+    Err(_) => return Err(NetError::Bind("failed to bind UDP socket"))
   }
-  let transport = Transport::{
-    engine, endpoint, entropy, socket, bind_address: bind, recv: udp::RecvBuffers::new(8, 65536),
-    sessions: Map::new(), streams: Map::new(), next_stream: 1, service_start: 0, effects: [],
-    upload: Bucket::new(upload, now_us), download: Bucket::new(download, now_us),
-    network, closed: false,
+  let monitor = match netwatch::NetMonitor::open() {
+    Ok(m) => m
+    Err(_) => {
+      let _ = socket.close()
+      return Err(NetError::Bind("failed to open network monitor"))
+    }
   }
-  if transport.refresh_local_addrs(now_us) is Err(e) {
-    transport.close(now_us)
-    return Err(e)
+  let endpoint = match seep_quic::Endpoint::new(config.endpoint, entropy) {
+    Ok(ep) => ep
+    Err(e) => {
+      let _ = monitor.close()
+      let _ = socket.close()
+      return Err(NetError::Endpoint(e))
+    }
   }
-  Ok(transport)
+  let lan = if config.enable_lan {
+    match LanDriver::open(config.lan_config, entropy.random_bytes(32), config.lan_port) {
+      Ok(l) => Some(l)
+      Err(msg) => {
+        let _ = monitor.close()
+        let _ = socket.close()
+        return Err(NetError::Bind(msg))
+      }
+    }
+  } else {
+    None
+  }
+  let relays : Map[String, RelayWsConn] = Map::new()
+  let mut relay_urls : Array[String] = []
+  for u in config.relays {
+    if !relay_urls.contains(u) { relay_urls.push(u) }
+  }
+  if config.endpoint.relay_url is Some(u) && !relay_urls.contains(u) {
+    relay_urls.push(u)
+  }
+  for u in relay_urls {
+    match RelayWsConn::new(u, config.endpoint.secret, config.relay_trust, now_us) {
+      Some(rc) => relays.set(u, rc)
+      None => {
+        if lan is Some(l) { l.close() }
+        let _ = monitor.close()
+        let _ = socket.close()
+        return Err(NetError::InvalidRelayUrl(u))
+      }
+    }
+  }
+  let probe_servers : Array[netaddr::SocketAddr] = []
+  for ps in config.endpoint.probe_servers {
+    probe_servers.push(ps)
+  }
+  let driver = NetDriver::{
+    endpoint,
+    entropy,
+    socket,
+    recv: udp::RecvBuffers::new(32, 2048),
+    monitor,
+    secret: config.endpoint.secret,
+    relay_trust: config.relay_trust,
+    relays,
+    lan,
+    probe_servers,
+    last_probe_us: if probe_servers.length() > 0 { now_us } else { 0L },
+    conn_streams: Map::new(),
+    conn_paths: Map::new(),
+    udp_blocked: false,
+    closed: false,
+  }
+  driver.refresh_local_addrs(now_us)?
+  let _ = driver.flush_outputs(w, now_us, [])
+  Ok(driver)
 }
 
-pub fn Transport::addr(self : Transport) -> iroh_endpoint::EndpointAddr { self.endpoint.addr() }
-
-fn Transport::new_session(self : Transport, handle : UInt64, peer : iroh_relay::EndpointId, expected : Option[Bytes], now_us : Int64) -> Session {
-  let id = self.next_stream
-  self.next_stream = id + 1
-  let session = Session::new(id, peer, expected, now_us)
-  self.sessions.set(handle, session)
-  self.streams.set(id, handle)
-  session
+///| Local endpoint public key.
+pub fn NetDriver::id(self : NetDriver) -> seep_quic::EndpointId {
+  self.endpoint.id()
 }
 
-///| Replace the addresses supplied by pairing, keeping discovery and validated paths.
-pub fn Transport::remember(self : Transport, now_us : Int64, addr : iroh_endpoint::EndpointAddr) -> Result[Unit, String] {
-  endpoint_error(self.endpoint.add_peer_addr(now_us, addr, iroh_endpoint::AddrSource::Manual))
+///| Current endpoint address (public key, relay URL, and direct candidates).
+pub fn NetDriver::addr(self : NetDriver) -> seep_quic::EndpointAddr {
+  self.endpoint.addr()
 }
 
-pub fn Transport::peer_addrs(self : Transport, id : iroh_relay::EndpointId) -> Array[netaddr::SocketAddr] {
+///| Bound local UDP socket address.
+pub fn NetDriver::local_addr(self : NetDriver) -> Result[udp::SocketAddr, NetError] {
+  match self.socket.local_addr() {
+    Ok(a) => Ok(a)
+    Err(_) => Err(NetError::Other("failed to read local UDP address"))
+  }
+}
+
+///| Known direct candidate addresses for a peer.
+pub fn NetDriver::peer_addrs(self : NetDriver, id : seep_quic::EndpointId) -> Array[netaddr::SocketAddr] {
   self.endpoint.peer_addrs(id)
 }
 
-///| Dial by endpoint identity and pin the expected Seep device fingerprint.
-pub fn Transport::connect(self : Transport, now_us : Int64, addr : iroh_endpoint::EndpointAddr, fingerprint : Bytes) -> Result[Int, String] {
-  if self.closed { return Err("transport closed") }
-  if fingerprint.length() != 32 { return Err("invalid Seep peer fingerprint") }
-  if addr.custom_addrs.length() != 0 { return Err("custom QUIC transports are unsupported") }
-  let handle = endpoint_error(self.endpoint.connect(now_us, addr, alpn))?
-  Ok(self.new_session(handle, addr.id, Some(fingerprint.slice(0, 32)), now_us).id)
+///| Observed public addresses reported by UDP probe servers.
+pub fn NetDriver::observed_addrs(self : NetDriver) -> Array[netaddr::SocketAddr] {
+  self.endpoint.observed_addrs()
 }
 
-fn Transport::step_engine(self : Transport, now_us : Int64, event : seep::SeepEvent) -> Unit {
-  let _ = self.apply_effects(now_us, self.engine.step(event, now_us / 1000L))
+///| Active path kind (Direct or Relay) for a connection.
+pub fn NetDriver::connection_path(self : NetDriver, handle : UInt64) -> Option[seep_quic::PathKind] {
+  self.endpoint.connection_path(handle)
 }
 
-fn Transport::apply_effects(self : Transport, now_us : Int64, effects : Array[seep::SeepEffect]) -> Bool {
-  let mut faulted = false
-  for effect in effects {
-    match effect {
-      seep::SeepEffect::Write(id, bytes) => {
-        if self.streams.get(id) is Some(handle) && self.sessions.get(handle) is Some(session) &&
-        !session.engine_closed && session.sent_fin_at_us.is_none() && bytes.length() > 0 {
-          session.output.chunks.push(bytes)
-          if !session.authenticated { session.pre_auth_bytes = session.pre_auth_bytes + bytes.length() }
-        }
-      }
-      seep::SeepEffect::Close(id) => {
-        if self.streams.get(id) is Some(handle) && self.sessions.get(handle) is Some(session) {
-          session.engine_closed = true
-          session.begin_close(now_us)
-        }
-      }
-      seep::SeepEffect::Authenticated(id, _) => {
-        if self.streams.get(id) is Some(handle) && self.sessions.get(handle) is Some(session) {
-          session.authenticated = true
-          self.cache_path(now_us, handle, session)
-        }
-        self.effects.push(effect)
-      }
-      seep::SeepEffect::Fault(_, _) => {
-        faulted = true
-        self.effects.push(effect)
-      }
-      _ => self.effects.push(effect)
-    }
-  }
-  faulted
+///| QUIC connection stats for a handle.
+pub fn NetDriver::connection_stats(self : NetDriver, handle : UInt64) -> Option[quic::ConnectionStats] {
+  self.endpoint.connection_stats(handle)
 }
 
-///| Submit storage or application events. Stream lifecycle events belong to the transport.
-pub fn Transport::submit(self : Transport, now_us : Int64, event : seep::SeepEvent) -> Unit {
-  if self.closed { return }
-  match event {
-    seep::SeepEvent::Dialed(_, _, _) | seep::SeepEvent::Accepted(_, _) |
-    seep::SeepEvent::BytesReceived(_, _) | seep::SeepEvent::StreamClosed(_) => ()
-    _ => self.step_engine(now_us, event)
+///| Export TLS 1.3 keying material (RFC 5705 / RFC 8446) from the outer QUIC handshake.
+pub fn NetDriver::export_keying_material(
+  self : NetDriver,
+  handle : UInt64,
+  label : Bytes,
+  context : Option[Bytes],
+  length : Int,
+) -> Result[Bytes, NetError] {
+  if self.closed { return Err(NetError::Closed) }
+  match self.endpoint.export_keying_material(handle, label, context, length) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(NetError::Endpoint(e))
   }
 }
 
-fn Transport::connection_entropy(self : Transport) -> seep::ConnectionEntropy {
-  seep::ConnectionEntropy::{
-    random: self.entropy.random_bytes(32),
-    client_seed: self.entropy.random_bytes(64),
-    kem_randomness: self.entropy.random_bytes(32),
-    ephemeral_randomness: self.entropy.random_bytes(32),
-  }
-}
-
-fn Transport::cache_path(self : Transport, now_us : Int64, handle : UInt64, session : Session) -> Unit {
-  if session.authenticated && self.endpoint.connection_path(handle) is Some(iroh_endpoint::PathKind::Direct(addr)) {
-    let _ = self.endpoint.add_peer_addr(now_us, iroh_endpoint::EndpointAddr::new(session.peer).with_addrs([addr]), iroh_endpoint::AddrSource::Incoming)
-  }
-}
-
-fn Transport::forget(self : Transport, now_us : Int64, handle : UInt64) -> Unit {
-  if self.sessions.get(handle) is Some(session) {
-    self.sessions.remove(handle)
-    self.streams.remove(session.id)
-    if session.opened { self.step_engine(now_us, seep::SeepEvent::StreamClosed(session.id)) }
-  }
-}
-
-fn Session::begin_close(self : Session, now_us : Int64) -> Unit {
-  if self.closing_at_us is None { self.closing_at_us = Some(now_us) }
-}
-
-fn Transport::end_connection(self : Transport, now_us : Int64, handle : UInt64, code : UInt64, reason : String) -> Unit {
-  self.endpoint.close(now_us, handle, code, reason)
-  self.forget(now_us, handle)
-}
-
-fn Transport::open_engine_stream(self : Transport, now_us : Int64, handle : UInt64, session : Session, event : seep::SeepEvent) -> Bool {
-  session.opened = true
-  if self.apply_effects(now_us, self.engine.step(event, now_us / 1000L)) {
-    self.end_connection(now_us, handle, 1UL, "Seep stream refused")
-    return false
-  }
-  true
-}
-
-fn Transport::expire_sessions(self : Transport, now_us : Int64) -> Unit {
-  for handle in self.sessions.keys() {
-    if self.sessions.get(handle) is Some(session) {
-      if !session.authenticated && now_us - session.created_at_us >= auth_timeout_us {
-        self.end_connection(now_us, handle, 1UL, "Seep authentication timeout")
-      } else if session.closing_at_us is Some(start) && now_us - start >= close_timeout_us {
-        self.end_connection(now_us, handle, 1UL, "Seep FIN timeout")
-      }
-    }
-  }
-}
-
-fn Transport::feed_event(self : Transport, now_us : Int64, event : iroh_endpoint::Event) -> Unit {
-  match event {
-    iroh_endpoint::Event::Connected(handle, peer, _) => {
-      match self.sessions.get(handle) {
-        Some(session) => {
-          if self.endpoint.open_stream(handle, true) is Ok(stream) && stream == seep_stream && session.expected is Some(fingerprint) {
-            let _ = self.open_engine_stream(now_us, handle, session, seep::SeepEvent::Dialed(session.id, fingerprint, self.connection_entropy()))
-          } else {
-            self.end_connection(now_us, handle, 1UL, "Seep stream unavailable")
-          }
-        }
-        None => { let _ = self.new_session(handle, peer, None, now_us) }
-      }
-    }
-    iroh_endpoint::Event::StreamData(handle, stream, bytes, fin) => {
-      guard self.sessions.get(handle) is Some(session) else { return }
-      if stream != seep_stream {
-        let _ = self.endpoint.stop_sending(handle, stream, 1UL)
-        return
-      }
-      if !session.opened && !self.open_engine_stream(now_us, handle, session, seep::SeepEvent::Accepted(session.id, self.connection_entropy())) {
-        return
-      }
-      if bytes.length() > 0 { session.input.chunks.push(bytes) }
-      if fin {
-        session.fin = true
-        session.begin_close(now_us)
-      }
-    }
-    iroh_endpoint::Event::ConnectionPath(handle, _) => {
-      if self.sessions.get(handle) is Some(session) { self.cache_path(now_us, handle, session) }
-    }
-    iroh_endpoint::Event::ConnectFailed(handle, _) | iroh_endpoint::Event::Closed(handle, _, _) => self.forget(now_us, handle)
-    iroh_endpoint::Event::StreamReset(handle, stream, _) | iroh_endpoint::Event::StopSending(handle, stream, _) => {
-      if stream == seep_stream {
-        self.end_connection(now_us, handle, 1UL, "Seep stream interrupted")
-      }
-    }
-    _ => ()
-  }
-}
-
-fn Transport::service_stream(self : Transport, now_us : Int64, handle : UInt64, session : Session) -> Unit {
-  let input = session.input
-  while !session.engine_closed && input.chunks.length() > 0 {
-    let data = input.chunks[0]
-    let limit = engine_input_size(data.length() - input.offset)
-    let throttle = session.authenticated && !self.engine.is_control_only(session.id)
-    let size = if throttle { self.download.allow(limit, now_us) } else { limit }
-    if size == 0 { break }
-    let bytes = if size == data.length() { data } else { data.slice(input.offset, input.offset + size) }
-    self.step_engine(now_us, seep::SeepEvent::BytesReceived(session.id, bytes))
-    input.consume(size)
-    if throttle { self.download.spend(size) }
-    let _ = self.endpoint.release_stream_credit(handle, seep_stream, size)
-  }
-  let output = session.output
-  while output.chunks.length() > 0 {
-    let data = output.chunks[0]
-    let limit = data.length() - output.offset
-    let throttle = session.pre_auth_bytes == 0 && session.authenticated && !self.engine.is_control_only(session.id)
-    let size = if throttle { self.upload.allow(limit, now_us) } else { limit }
-    if size == 0 { return }
-    match self.endpoint.write_stream_slice(handle, seep_stream, data, output.offset, size, false) {
-      Ok(n) => {
-        if n == 0 { return }
-        output.consume(n)
-        if session.pre_auth_bytes > 0 { session.pre_auth_bytes = session.pre_auth_bytes - n }
-        if throttle { self.upload.spend(n) }
-        if n < size { return }
-      }
-      Err(_) => {
-        self.end_connection(now_us, handle, 1UL, "Seep write failed")
-        return
-      }
-    }
-  }
-  if session.sent_fin_at_us is None && (session.engine_closed || (session.fin && input.chunks.length() == 0)) {
-    // Finish behind already queued bytes so a final Seep record is not discarded.
-    session.begin_close(now_us)
-    match self.endpoint.write_stream(handle, seep_stream, Bytes::new(0), true) {
-      Ok(_) => session.sent_fin_at_us = Some(now_us)
-      Err(_) => {
-        self.end_connection(now_us, handle, 1UL, "Seep FIN failed")
-        return
-      }
-    }
-  }
-  if session.sent_fin_at_us is Some(sent_at) && session.fin {
-    // QUIC's write has only queued the final bytes. Give flush and loss recovery
-    // time to deliver them before CONNECTION_CLOSE. The close deadline still applies.
-    let srtt = match self.endpoint.connection_stats(handle) {
-      Some(stats) => stats.smoothed_rtt_us
-      None => 0L
-    }
-    let linger = if srtt > close_timeout_us / 3L { close_timeout_us }
-    else if srtt < min_fin_linger_us / 3L { min_fin_linger_us }
-    else { srtt * 3L }
-    if now_us - sent_at >= linger {
-      self.end_connection(now_us, handle, 0UL, "Seep stream finished")
-    }
-  }
-}
-
-pub fn Transport::poll(self : Transport, now_us : Int64) -> Result[Array[seep::SeepEffect], String] {
-  if self.closed { return Err("transport closed") }
-  self.expire_sessions(now_us)
-  self.poll_network(now_us)?
-  for _ in 0..<8 {
-    let n = match self.socket.recv(self.recv) {
-      Ok(count) => count
-      Err(udp::UdpError::WouldBlock) => break
-      Err(_) => return Err("receive QUIC UDP datagram")
-    }
-    if n == 0 { break }
-    for i in 0..<n {
-      let meta = self.recv.meta(i)
-      if !meta.truncated && meta.stride > 0 && netaddr::SocketAddr::parse(meta.addr.to_string()) is Some(source) {
-        let payload = self.recv.payload_bytes(i)
-        let ecn = match meta.ecn { Some(code) => code.to_bits(); None => 0 }
-        let mut start = 0
-        while start < payload.length() {
-          let end = if start + meta.stride < payload.length() { start + meta.stride } else { payload.length() }
-          let packet = if end - start == payload.length() { payload } else { payload.slice(start, end) }
-          self.endpoint.ingest_udp_owned(now_us, source, ecn, packet)
-          start = end
-        }
-      }
-    }
-  }
-  self.endpoint.handle_timeout(now_us)
-  self.drain_endpoint(now_us)?
-  if self.engine.next_deadline_ms() is Some(deadline) && deadline <= now_us / 1000L {
-    self.step_engine(now_us, seep::SeepEvent::Timer)
-  }
-  let handles = self.sessions.keys()
-  let count = handles.length()
-  if count > 0 {
-    let first = self.service_start % count
-    for i in 0..<count {
-      let handle = handles[(first + i) % count]
-      if self.sessions.get(handle) is Some(session) { self.service_stream(now_us, handle, session) }
-    }
-    self.service_start = (first + 1) % count
+///| Initiate a QUIC connection and return its handle.
+pub fn NetDriver::connect(
+  self : NetDriver,
+  w : World,
+  now_us : Int64,
+  addr : seep_quic::EndpointAddr,
+  alpn : String,
+) -> Result[UInt64, NetError] {
+  if self.closed { return Err(NetError::Closed) }
+  let handle = match self.endpoint.connect(now_us, addr, alpn) {
+    Ok(h) => h
+    Err(e) => return Err(NetError::Endpoint(e))
   }
   self.endpoint.flush(now_us)
-  self.drain_endpoint(now_us)?
-  let effects = self.effects
-  self.effects = []
-  Ok(effects)
+  let _ = self.flush_outputs(w, now_us, [])
+  Ok(handle)
 }
 
-fn Transport::drain_endpoint(self : Transport, now_us : Int64) -> Result[Unit, String] {
-  while self.endpoint.poll_output() is Some(output) {
-    match output {
-      iroh_endpoint::Output::Udp(dest, ecn, bytes) => {
-        if udp::SocketAddr::parse(dest.to_string()) is Some(addr) {
-          if udp::EcnCodepoint::from_bits(ecn) is Some(code) {
-            let _ = self.socket.send_to(addr, bytes, 0, bytes.length(), ecn=code)
-          } else {
-            let _ = self.socket.send_to(addr, bytes, 0, bytes.length())
-          }
+///| Open a new stream on an established QUIC connection.
+pub fn NetDriver::open_stream(
+  self : NetDriver,
+  handle : UInt64,
+  bidi : Bool,
+) -> Result[UInt64, NetError] {
+  if self.closed { return Err(NetError::Closed) }
+  let sid = match self.endpoint.open_stream(handle, bidi) {
+    Ok(s) => s
+    Err(e) => return Err(NetError::Endpoint(e))
+  }
+  self.track_stream(handle, sid)
+  Ok(sid)
+}
+
+///| Write bytes to a QUIC stream.
+pub fn NetDriver::write_stream(
+  self : NetDriver,
+  handle : UInt64,
+  stream : UInt64,
+  data : Bytes,
+  fin : Bool,
+) -> Result[Int, NetError] {
+  if self.closed { return Err(NetError::Closed) }
+  match self.endpoint.write_stream(handle, stream, data, fin) {
+    Ok(n) => Ok(n)
+    Err(e) => Err(NetError::Endpoint(e))
+  }
+}
+
+///| Apply a `NetCommand` to the network driver.
+pub fn NetDriver::apply(
+  self : NetDriver,
+  w : World,
+  now_us : Int64,
+  cmd : NetCommand,
+) -> Result[Unit, NetError] {
+  if self.closed { return Err(NetError::Closed) }
+  match cmd {
+    NetCommand::Connect(addr, alpn) => {
+      let _ = self.connect(w, now_us, addr, alpn)?
+      Ok(())
+    }
+    NetCommand::AddPeerAddr(addr, source) =>
+    match self.endpoint.add_peer_addr(now_us, addr, source) {
+      Ok(()) => Ok(())
+      Err(e) => Err(NetError::Endpoint(e))
+    }
+    NetCommand::RemovePeerAddrs(id, source) => {
+      self.endpoint.remove_peer_addrs(now_us, id, source)
+      Ok(())
+    }
+    NetCommand::WriteStream(handle, stream, data, fin) => {
+      let _ = self.write_stream(handle, stream, data, fin)?
+      Ok(())
+    }
+    NetCommand::ReleaseStreamCredit(handle, stream, count) =>
+    match self.endpoint.release_stream_credit(handle, stream, count) {
+      Ok(()) => Ok(())
+      Err(e) => Err(NetError::Endpoint(e))
+    }
+    NetCommand::ResetStream(handle, stream, code) => {
+      self.untrack_stream(handle, stream)
+      match self.endpoint.reset_stream(handle, stream, code) {
+        Ok(()) => Ok(())
+        Err(e) => Err(NetError::Endpoint(e))
+      }
+    }
+    NetCommand::StopSending(handle, stream, code) =>
+    match self.endpoint.stop_sending(handle, stream, code) {
+      Ok(()) => Ok(())
+      Err(e) => Err(NetError::Endpoint(e))
+    }
+    NetCommand::CloseConnection(handle, code, reason) => {
+      self.endpoint.close(now_us, handle, code, reason)
+      self.endpoint.flush(now_us)
+      Ok(())
+    }
+    NetCommand::SetRelays(urls) => self.set_relays(w, now_us, urls)
+    NetCommand::SetProbeServers(servers) => {
+      self.probe_servers = []
+      for s in servers { self.probe_servers.push(s) }
+      self.endpoint.set_probe_servers(now_us, servers)
+      if servers.length() > 0 {
+        self.last_probe_us = now_us
+      }
+      Ok(())
+    }
+    NetCommand::SetLanRoles(roles) =>
+    match self.lan {
+      Some(l) =>
+      match l.set_roles(roles, now_us / 1000L) {
+        Ok(()) => Ok(())
+        Err(msg) => Err(NetError::Other(msg))
+      }
+      None => Ok(())
+    }
+    NetCommand::TriggerNetworkChange => {
+      self.handle_network_change(now_us)
+      Ok(())
+    }
+    NetCommand::SetUdpBlocked(blocked) => {
+      self.udp_blocked = blocked
+      Ok(())
+    }
+  }
+}
+
+///| Drive one non-blocking iteration of UDP I/O, `/v1/pkt` relays, LAN beacon, `netwatch`,
+///| UDP public address probes, and `seep_quic::Endpoint`, returning all emitted `NetEvent`s.
+pub fn NetDriver::poll(self : NetDriver, w : World, now_us : Int64) -> Array[NetEvent] {
+  let events : Array[NetEvent] = []
+  if self.closed { return events }
+
+  // 1. Check OS network changes.
+  if self.monitor.poll_change(0) is Ok(true) {
+    self.handle_network_change(now_us)
+    events.push(NetEvent::NetworkChanged)
+  }
+
+  // 2. Drain inbound UDP datagrams.
+  for _ in 0..<16 {
+    let count = match self.socket.recv(self.recv) {
+      Ok(n) => n
+      Err(_) => break
+    }
+    if count == 0 { break }
+    if self.udp_blocked { continue }
+    for i in 0..<count {
+      let meta = self.recv.meta(i)
+      if meta.truncated { continue }
+      if netaddr::SocketAddr::parse(meta.addr.to_string()) is Some(src) {
+        let ecn = match meta.ecn {
+          Some(e) => e.to_bits()
+          None => 0
+        }
+        self.endpoint.ingest_udp(now_us, src, ecn, self.recv.payload_bytes(i))
+      }
+    }
+  }
+
+  // 3. Poll `/v1/pkt` relay WebSocket connections.
+  let relay_keys = self.relays.keys()
+  for url in relay_keys {
+    if self.relays.get(url) is Some(rc) {
+      let r_events : Array[seep_quic::RelayClientEvent] = []
+      let (became_ready, became_disc) = rc.poll(w, now_us, self.entropy, r_events)
+      if became_ready {
+        events.push(NetEvent::RelayReady(url))
+      }
+      for ev in r_events {
+        if ev is seep_quic::RelayClientEvent::Received(src, data) {
+          self.endpoint.handle_relay(now_us, url, src, data)
         }
       }
-      iroh_endpoint::Output::Event(event) => self.feed_event(now_us, event)
-      iroh_endpoint::Output::Relay(url, peer, ecn, bytes) => self.network.send_relay(url, now_us, peer, ecn, bytes)
-      iroh_endpoint::Output::Custom(_, _, _) => ()
+      if became_disc {
+        events.push(NetEvent::RelayDisconnected(url))
+      }
+    }
+  }
+
+  // 4. Poll LAN beacon discovery.
+  if self.lan is Some(l) {
+    let lan_events : Array[seep_lan::BeaconEvent] = []
+    l.poll(now_us / 1000L, lan_events)
+    for ev in lan_events {
+      match ev {
+        seep_lan::BeaconEvent::Found(peer) => events.push(NetEvent::LanPeerFound(peer))
+        seep_lan::BeaconEvent::Lost(peer) => events.push(NetEvent::LanPeerLost(peer))
+      }
+    }
+  }
+
+  // 5. Periodic UDP public address probe refresh when relay-only (minimum 10s interval).
+  if self.probe_servers.length() > 0 && now_us - self.last_probe_us >= probe_min_interval_us && self.has_relay_only_conn() {
+    self.endpoint.set_probe_servers(now_us, self.probe_servers)
+    self.last_probe_us = now_us
+  }
+
+  // 6. Advance QUIC timers and flush all outputs.
+  if self.endpoint.next_timeout_us() is Some(due) && now_us >= due {
+    self.endpoint.handle_timeout(now_us)
+  }
+  self.endpoint.flush(now_us)
+  self.flush_outputs(w, now_us, events)
+  events
+}
+
+///| Earliest monotonic microsecond deadline across QUIC, relays, and LAN beacon.
+pub fn NetDriver::next_timeout_us(self : NetDriver) -> Option[Int64] {
+  if self.closed { return None }
+  let mut earliest = self.endpoint.next_timeout_us()
+  let take_min = fn(cur : Option[Int64], cand : Option[Int64]) -> Option[Int64] {
+    match (cur, cand) {
+      (None, x) => x
+      (x, None) => x
+      (Some(a), Some(b)) => Some(if b < a { b } else { a })
+    }
+  }
+  for url in self.relays.keys() {
+    if self.relays.get(url) is Some(rc) {
+      earliest = take_min(earliest, rc.next_timeout_us())
+    }
+  }
+  if self.lan is Some(l) {
+    earliest = take_min(earliest, l.next_timeout_us())
+  }
+  earliest
+}
+
+///| Close all sockets, relays, LAN beacon, and network monitor.
+pub fn NetDriver::close(self : NetDriver, w : World, now_us : Int64) -> Unit {
+  if self.closed { return }
+  self.closed = true
+  for url in self.relays.keys() {
+    if self.relays.get(url) is Some(rc) {
+      let _ = rc.close_socket(now_us, false, self.entropy)
+    }
+  }
+  self.relays.clear()
+  if self.lan is Some(l) {
+    l.close()
+    self.lan = None
+  }
+  let _ = self.monitor.close()
+  let _ = self.socket.close()
+}
+
+fn NetDriver::refresh_local_addrs(self : NetDriver, now_us : Int64) -> Result[Unit, NetError] {
+  let bound = match self.socket.local_addr() {
+    Ok(b) => b
+    Err(_) => return Err(NetError::Bind("failed to read bound UDP address"))
+  }
+  let addrs = collect_local_addrs(bound)
+  self.endpoint.set_local_addrs(now_us, addrs)
+  if self.lan is Some(l) {
+    l.configure(addrs)
+  }
+  Ok(())
+}
+
+fn NetDriver::handle_network_change(self : NetDriver, now_us : Int64) -> Unit {
+  let _ = self.refresh_local_addrs(now_us)
+  self.endpoint.on_network_change(now_us)
+  if self.probe_servers.length() > 0 {
+    self.last_probe_us = now_us
+  }
+  for url in self.relays.keys() {
+    if self.relays.get(url) is Some(rc) {
+      rc.reset_backoff(now_us)
+    }
+  }
+  if self.lan is Some(l) {
+    l.network_changed(now_us / 1000L)
+  }
+}
+
+fn NetDriver::set_relays(self : NetDriver, w : World, now_us : Int64, urls : Array[String]) -> Result[Unit, NetError] {
+  // Remove relays not in the new list.
+  let existing = self.relays.keys()
+  for old in existing {
+    if !urls.contains(old) {
+      if self.relays.get(old) is Some(rc) {
+        let _ = rc.close_socket(now_us, false, self.entropy)
+      }
+      self.relays.remove(old)
+    }
+  }
+  // Add new relays.
+  for u in urls {
+    if self.relays.get(u).is_none() {
+      match RelayWsConn::new(u, self.secret, self.relay_trust, now_us) {
+        Some(rc) => self.relays.set(u, rc)
+        None => return Err(NetError::InvalidRelayUrl(u))
+      }
     }
   }
   Ok(())
 }
 
-pub fn Transport::close(self : Transport, now_us : Int64) -> Unit {
-  if self.closed { return }
-  for handle in self.sessions.keys() {
-    self.end_connection(now_us, handle, 0UL, "Seep transport closed")
+fn NetDriver::has_relay_only_conn(self : NetDriver) -> Bool {
+  for h in self.conn_paths.keys() {
+    if self.conn_paths.get(h) is Some(seep_quic::PathKind::Relay(_)) {
+      return true
+    }
   }
-  let _ = self.drain_endpoint(now_us)
-  self.stop_mapping(now_us)
-  self.network.close()
-  let _ = self.socket.close()
-  self.closed = true
+  false
 }
 
-fn endpoint_error[T](result : Result[T, iroh_endpoint::EndpointError]) -> Result[T, String] {
-  match result { Ok(value) => Ok(value); Err(error) => Err(error.to_string()) }
+fn NetDriver::track_stream(self : NetDriver, handle : UInt64, stream : UInt64) -> Unit {
+  match self.conn_streams.get(handle) {
+    Some(list) => if !list.contains(stream) { list.push(stream) }
+    None => self.conn_streams.set(handle, [stream])
+  }
+}
+
+fn NetDriver::untrack_stream(self : NetDriver, handle : UInt64, stream : UInt64) -> Unit {
+  if self.conn_streams.get(handle) is Some(list) {
+    let next : Array[UInt64] = []
+    for s in list {
+      if s != stream { next.push(s) }
+    }
+    self.conn_streams.set(handle, next)
+  }
+}
+
+fn NetDriver::close_conn_streams(self : NetDriver, handle : UInt64, events : Array[NetEvent]) -> Unit {
+  if self.conn_streams.get(handle) is Some(list) {
+    for sid in list {
+      events.push(NetEvent::StreamClosed(handle, sid))
+    }
+    self.conn_streams.remove(handle)
+  }
+  self.conn_paths.remove(handle)
+}
+
+fn NetDriver::flush_outputs(
+  self : NetDriver,
+  w : World,
+  now_us : Int64,
+  events : Array[NetEvent],
+) -> Unit {
+  while self.endpoint.poll_output() is Some(out) {
+    match out {
+      seep_quic::Output::Udp(dst, _ecn, payload) =>
+      if !self.udp_blocked {
+        if udp::SocketAddr::parse(dst.to_string()) is Some(udst) {
+          let _ = self.socket.send_to(udst, payload, 0, payload.length())
+        }
+      }
+      seep_quic::Output::Relay(url, dst, payload) => {
+        if self.relays.get(url) is Some(rc) {
+          let _ = rc.send_datagram(now_us, dst, payload, self.entropy)
+        } else {
+          // Lazily open a relay connection if requested by an incoming peer's relay URL.
+          if RelayWsConn::new(url, self.secret, self.relay_trust, now_us) is Some(rc) {
+            self.relays.set(url, rc)
+          }
+        }
+      }
+      seep_quic::Output::Event(ev) =>
+      match ev {
+        seep_quic::Event::Connected(h, peer, alpn) => {
+          if self.endpoint.connection_path(h) is Some(p) {
+            self.conn_paths.set(h, p)
+          }
+          events.push(NetEvent::Connected(h, peer, alpn))
+        }
+        seep_quic::Event::ConnectFailed(h, reason) => {
+          self.close_conn_streams(h, events)
+          events.push(NetEvent::ConnectFailed(h, reason))
+        }
+        seep_quic::Event::StreamData(h, sid, data, fin) => {
+          self.track_stream(h, sid)
+          events.push(NetEvent::StreamData(h, sid, data, fin))
+          if fin {
+            self.untrack_stream(h, sid)
+            events.push(NetEvent::StreamClosed(h, sid))
+          }
+        }
+        seep_quic::Event::StreamReset(h, sid, code) => {
+          self.untrack_stream(h, sid)
+          events.push(NetEvent::StreamReset(h, sid, code))
+          events.push(NetEvent::StreamClosed(h, sid))
+        }
+        seep_quic::Event::StopSending(h, sid, code) => events.push(NetEvent::StopSending(h, sid, code))
+        seep_quic::Event::Writable(h) => events.push(NetEvent::Writable(h))
+        seep_quic::Event::Datagram(h, data) => events.push(NetEvent::Datagram(h, data))
+        seep_quic::Event::Closed(h, code, reason) => {
+          self.close_conn_streams(h, events)
+          events.push(NetEvent::ConnectionClosed(h, code, reason))
+        }
+        seep_quic::Event::Superseded(loser, winner) => {
+          self.close_conn_streams(loser, events)
+          events.push(NetEvent::Superseded(loser, winner))
+        }
+        seep_quic::Event::ConnectionPath(h, path) => {
+          let lost_direct = match self.conn_paths.get(h) {
+            Some(seep_quic::PathKind::Direct(_)) => path is seep_quic::PathKind::Relay(_)
+            _ => false
+          }
+          self.conn_paths.set(h, path)
+          if lost_direct && self.probe_servers.length() > 0 {
+            self.endpoint.set_probe_servers(now_us, self.probe_servers)
+            self.last_probe_us = now_us
+          }
+          events.push(NetEvent::PathChanged(h, path))
+        }
+        seep_quic::Event::LocalAddrs(addrs) => events.push(NetEvent::LocalAddrs(addrs))
+      }
+    }
+  }
 }

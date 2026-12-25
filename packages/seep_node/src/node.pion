@@ -1,0 +1,1033 @@
+///| `SeepNode`: sole owner of per-group `seep::SeepEngine` instances over `seep_p2p::NetDriver`
+///| and `NodeStore` (generic SQLite storage skeleton).
+///|
+///| Architecture:
+///| - One QUIC connection per peer, one bidirectional QUIC stream per sync group.
+///| - Outer `seep_quic` mutual Ed25519 RPK + `X25519MLKEM768` (`seep/5` ALPN) + RFC 5705/8446
+///|   exporter keying material fed into `SeepEvent::OpenStream` (no inner TLS).
+///| - Reconnect backoff with desktop and mobile idle keep-alive profiles.
+///| - Explicit `WantBlob` / `ForgetBlob` driven by `PersistDelta` host refcounts + `DurableAck`.
+import "base64"
+import "dstate_sync"
+import "netaddr"
+import "quic"
+import "seep"
+import "seep_lan"
+import "seep_p2p"
+import "seep_quic"
+import "udp"
+
+let max_engine_rx_chunk : Int = 65536
+let stream_header_len : Int = 32
+let max_pending_inbound_per_conn : Int = 32
+let pending_inbound_timeout_us : Int64 = 5000000L
+
+///| Keep-alive and reconnect backoff policy.
+pub enum KeepAliveProfile {
+  Desktop
+  Mobile
+  Custom(Int64, Int64, Int64, Int64, Int64)
+}
+
+fn KeepAliveProfile::params(self : KeepAliveProfile) -> (Int64, Int64, Int64, Int64, Int64) {
+  match self {
+    // (path_keep_alive_ms, path_idle_timeout_ms, connection_idle_timeout_ms, reconnect_min_ms, reconnect_max_ms)
+    KeepAliveProfile::Desktop => (1000L, 3000L, 30000L, 500L, 30000L)
+    KeepAliveProfile::Mobile => (5000L, 15000L, 60000L, 1000L, 60000L)
+    KeepAliveProfile::Custom(ka, pi, ci, rmin, rmax) => (ka, pi, ci, rmin, rmax)
+  }
+}
+
+///| Configuration for `SeepNode::start`.
+pub struct NodeConfig {
+  pub secret : seep_quic::SecretKey
+  pub relays : Array[String]
+  pub relay_trust : seep_p2p::RelayTrustMode
+  pub probe_servers : Array[netaddr::SocketAddr]
+  pub profile : KeepAliveProfile
+  pub enable_lan : Bool
+  pub lan_port : Int
+}
+
+pub fn NodeConfig::new(secret : seep_quic::SecretKey) -> NodeConfig {
+  NodeConfig::{
+    secret,
+    relays: [],
+    relay_trust: seep_p2p::RelayTrustMode::WebPki,
+    probe_servers: [],
+    profile: KeepAliveProfile::Desktop,
+    enable_lan: false,
+    lan_port: 0,
+  }
+}
+
+///| Configuration for adding one sync group (folder / database) to a `SeepNode`.
+pub struct GroupConfig {
+  pub domain : seep::AppDomain
+  pub identity : seep::DeviceIdentity
+  pub roster : seep::SignedRoster
+  pub keys : seep::EpochKeys
+}
+
+///| Per-group transfer counters for observability and testing.
+pub struct GroupStats {
+  pub deltas_persisted : Int
+  pub chunks_read : Int
+  pub chunks_persisted : Int
+  pub want_issued : Int
+  pub forget_issued : Int
+  pub last_fault : String
+}
+
+struct GroupState {
+  group_id : Bytes
+  group_hex : String
+  domain : seep::AppDomain
+  engine : seep::SeepEngine
+  sync_store : dstate_sync::SyncStore
+  mut deltas_persisted : Int
+  mut chunks_read : Int
+  mut chunks_persisted : Int
+  mut want_issued : Int
+  mut forget_issued : Int
+  mut last_fault : String
+}
+
+struct PeerRecord {
+  peer_id : seep_quic::EndpointId
+  peer_hex : String
+  mut addr : seep_quic::EndpointAddr
+  expected_fingerprint : Option[Bytes]
+  groups : Array[String]
+  mut active_conn : Option[UInt64]
+  mut dialing_conn : Option[UInt64]
+  mut backoff_ms : Int64
+  mut next_dial_us : Int64
+}
+
+struct ActiveStream {
+  stream_id : Int
+  conn_handle : UInt64
+  quic_stream : UInt64
+  group_hex : String
+  outbound : Bool
+  mut pending_tx : Bytes
+}
+
+struct PendingInboundStream {
+  conn_handle : UInt64
+  quic_stream : UInt64
+  opened_us : Int64
+  mut header_buf : Bytes
+}
+
+fn stream_key(conn_handle : UInt64, quic_stream : UInt64) -> String {
+  conn_handle.to_string() + ":" + quic_stream.to_string()
+}
+
+fn peer_group_key(peer_hex : String, group_hex : String) -> String {
+  peer_hex + ":" + group_hex
+}
+
+///| Multi-group Seep sync node owning `seep_p2p::NetDriver`, `NodeStore`, and per-group `SeepEngine`s.
+pub struct SeepNode {
+  priv driver : seep_p2p::NetDriver
+  priv store : NodeStore
+  priv groups : Map[String, GroupState]
+  priv peers : Map[String, PeerRecord]
+  priv conn_peer : Map[UInt64, seep_quic::EndpointId]
+  priv streams_by_id : Map[Int, ActiveStream]
+  priv streams_by_quic : Map[String, Int]
+  priv pending_inbound : Map[String, PendingInboundStream]
+  priv stream_retry_us : Map[String, Int64]
+  priv stream_backoff_ms : Map[String, Int64]
+  priv mut next_stream_id : Int
+  priv reconnect_min_ms : Int64
+  priv reconnect_max_ms : Int64
+}
+
+///| Start a `SeepNode` bound to `bind_addr` with the given `NodeStore`.
+pub fn SeepNode::start(
+  w : World,
+  config : NodeConfig,
+  store : NodeStore,
+  entropy : dyn quic::EntropySource,
+  bind_addr : udp::SocketAddr,
+  now_us : Int64,
+) -> Result[SeepNode, NodeError] {
+  let (ka_ms, pi_ms, ci_ms, rmin_ms, rmax_ms) = config.profile.params()
+  let relay_url = if config.relays.length() > 0 { Some(config.relays[0]) } else { None }
+  let ep_cfg = seep_quic::EndpointConfig::{
+    ..seep_quic::EndpointConfig::new(config.secret, [seep::seep_alpn]),
+    relay_url: relay_url,
+    probe_servers: config.probe_servers,
+    path_keep_alive_ms: ka_ms,
+    path_idle_timeout_ms: pi_ms,
+    connection_idle_timeout_ms: ci_ms,
+    transport: quic::TransportParams::{
+      ..seep_quic::default_transport(),
+      max_idle_timeout: ci_ms.to_uint64(),
+    },
+  }
+  let net_cfg = seep_p2p::NetConfig::{
+    ..seep_p2p::NetConfig::new(ep_cfg),
+    relays: config.relays,
+    relay_trust: config.relay_trust,
+    enable_lan: config.enable_lan,
+    lan_port: config.lan_port,
+  }
+  let driver = match seep_p2p::NetDriver::bind(w, net_cfg, entropy, bind_addr, now_us) {
+    Ok(d) => d
+    Err(e) => return Err(NodeError::Net(e.to_string()))
+  }
+  Ok(SeepNode::{
+    driver,
+    store,
+    groups: Map::new(),
+    peers: Map::new(),
+    conn_peer: Map::new(),
+    streams_by_id: Map::new(),
+    streams_by_quic: Map::new(),
+    pending_inbound: Map::new(),
+    stream_retry_us: Map::new(),
+    stream_backoff_ms: Map::new(),
+    next_stream_id: 1,
+    reconnect_min_ms: rmin_ms,
+    reconnect_max_ms: rmax_ms,
+  })
+}
+
+///| Underlying `NetDriver` endpoint ID.
+pub fn SeepNode::id(self : SeepNode) -> seep_quic::EndpointId {
+  self.driver.id()
+}
+
+///| Underlying `NetDriver` endpoint address (public key, relay URL, direct candidates).
+pub fn SeepNode::addr(self : SeepNode) -> seep_quic::EndpointAddr {
+  self.driver.addr()
+}
+
+///| Active path kind for the peer's QUIC connection, if connected.
+pub fn SeepNode::peer_path(self : SeepNode, peer_id : seep_quic::EndpointId) -> Option[seep_quic::PathKind] {
+  let k = peer_id.to_hex()
+  match self.peers.get(k) {
+    Some(p) =>
+    match p.active_conn {
+      Some(h) => self.driver.connection_path(h)
+      None => None
+    }
+    None => None
+  }
+}
+
+///| Whether the node currently has an active QUIC connection to `peer_id`.
+pub fn SeepNode::is_peer_connected(self : SeepNode, peer_id : seep_quic::EndpointId) -> Bool {
+  match self.peers.get(peer_id.to_hex()) {
+    Some(p) => p.active_conn.is_some()
+    None => false
+  }
+}
+
+///| Apply a raw `NetCommand` to the underlying `NetDriver` (e.g., `SetUdpBlocked`, `TriggerNetworkChange`).
+pub fn SeepNode::apply_net(self : SeepNode, w : World, now_us : Int64, cmd : seep_p2p::NetCommand) -> Result[Unit, NodeError] {
+  match self.driver.apply(w, now_us, cmd) {
+    Ok(()) => Ok(())
+    Err(e) => Err(NodeError::Net(e.to_string()))
+  }
+}
+
+///| Add a sync group to this node, recovering its persisted `SyncStore` and roster from
+///| SQLite, registering persisted blobs, and re-issuing `WantBlob` for incomplete live refs.
+pub fn SeepNode::add_group(self : SeepNode, cfg : GroupConfig, now_us : Int64) -> Result[Bytes, NodeError] {
+  let group_id = cfg.roster.group_id()
+  let group_hex = base64::hex_encode(group_id)
+  if self.groups.get(group_hex).is_some() {
+    return Err(NodeError::Invalid("group already registered"))
+  }
+  let roster = match self.store.load_roster(cfg.domain, group_id)? {
+    Some(saved) => saved
+    None => {
+      self.store.save_roster(group_id, cfg.roster)?
+      cfg.roster
+    }
+  }
+  let sync_store = self.store.load_sync_store(group_id)?
+  let engine = match seep::SeepEngine::new(cfg.domain, cfg.identity, roster, cfg.keys, sync_store.clone()) {
+    Ok(e) => e
+    Err(e) => return Err(NodeError::Seep(e))
+  }
+  let gs = GroupState::{
+    group_id,
+    group_hex,
+    domain: cfg.domain,
+    engine,
+    sync_store,
+    deltas_persisted: 0,
+    chunks_read: 0,
+    chunks_persisted: 0,
+    want_issued: 0,
+    forget_issued: 0,
+    last_fault: "",
+  }
+  self.groups.set(group_hex, gs)
+
+  // Register any previously persisted blob manifests (incomplete bitfield does NOT imply want).
+  let now_ms = now_us / 1000L
+  let blobs = self.store.list_blobs_with_manifest(group_id)?
+  for b in blobs {
+    let effs = gs.engine.step(seep::SeepEvent::RegisterBlob(b.manifest, b.bitfield, b.complete), now_ms)
+    let _ = effs
+  }
+  // Rebuild host refcounts from live SyncStore cells and explicitly issue `WantBlob` for incomplete live refs.
+  let incomplete_live = self.store.rebuild_refcounts(group_id, gs.sync_store)?
+  for bref in incomplete_live {
+    let _ = gs.engine.step(seep::SeepEvent::WantBlob(bref), now_ms)
+    gs.want_issued = gs.want_issued + 1
+  }
+  // Clear any stream backoff for already-registered peers sharing this group so `poll()` opens it promptly.
+  for pk in self.peers.keys() {
+    let rk = peer_group_key(pk, group_hex)
+    self.stream_retry_us.remove(rk)
+    self.stream_backoff_ms.remove(rk)
+  }
+  Ok(group_id)
+}
+
+///| Register a peer for one or more sync groups and initiate connection if needed.
+pub fn SeepNode::add_peer(
+  self : SeepNode,
+  w : World,
+  addr : seep_quic::EndpointAddr,
+  expected_fingerprint : Option[Bytes],
+  group_ids : Array[Bytes],
+  now_us : Int64,
+) -> Result[Unit, NodeError] {
+  let peer_hex = addr.id.to_hex()
+  let g_hexes : Array[String] = []
+  for g in group_ids { g_hexes.push(base64::hex_encode(g)) }
+  match self.peers.get(peer_hex) {
+    Some(existing) => {
+      existing.addr = addr
+      for gh in g_hexes {
+        if !existing.groups.contains(gh) {
+          existing.groups.push(gh)
+          let rk = peer_group_key(peer_hex, gh)
+          self.stream_retry_us.remove(rk)
+          self.stream_backoff_ms.remove(rk)
+        }
+      }
+      let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::AddPeerAddr(addr, seep_quic::AddrSource::Manual))
+    }
+    None => {
+      let rec = PeerRecord::{
+        peer_id: addr.id,
+        peer_hex,
+        addr,
+        expected_fingerprint,
+        groups: g_hexes,
+        active_conn: None,
+        dialing_conn: None,
+        backoff_ms: self.reconnect_min_ms,
+        next_dial_us: now_us,
+      }
+      self.peers.set(peer_hex, rec)
+      let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::AddPeerAddr(addr, seep_quic::AddrSource::Manual))
+    }
+  }
+  Ok(())
+}
+
+///| Apply a local CRDT delta batch to `group_id`, persisting it durably and broadcasting to peers.
+pub fn SeepNode::apply_local_delta(
+  self : SeepNode,
+  w : World,
+  group_id : Bytes,
+  batch : dstate_sync::DeltaBatch,
+  now_us : Int64,
+) -> Result[Unit, NodeError] {
+  let ghex = base64::hex_encode(group_id)
+  guard self.groups.get(ghex) is Some(gs) else { return Err(NodeError::NotFound("group")) }
+  let effs = gs.engine.step(seep::SeepEvent::LocalDelta(batch), now_us / 1000L)
+  self.process_engine_effects(w, gs, effs, now_us)
+}
+
+///| Store a complete local blob (manifest + chunks) in SQLite and register it with `SeepEngine`.
+pub fn SeepNode::put_local_blob(
+  self : SeepNode,
+  w : World,
+  group_id : Bytes,
+  data : Bytes,
+  now_us : Int64,
+) -> Result[dstate_sync::PackedBlobManifest, NodeError] {
+  let ghex = base64::hex_encode(group_id)
+  guard self.groups.get(ghex) is Some(gs) else { return Err(NodeError::NotFound("group")) }
+  let manifest = match dstate_sync::PackedBlobManifest::from_bytes(data) {
+    Ok(m) => m
+    Err(_) => return Err(NodeError::Invalid("build PackedBlobManifest"))
+  }
+  self.store.save_manifest(group_id, manifest)?
+  let count = manifest.chunk_count()
+  let mut off = 0
+  for idx in 0..<count {
+    let clen = match manifest.chunk_len(idx) {
+      Ok(l) => l
+      Err(_) => return Err(NodeError::Invalid("chunk_len"))
+    }
+    let slice = data.slice(off, off + clen)
+    off = off + clen
+    self.store.persist_chunk(group_id, manifest.digest, idx, 0L, slice)?
+  }
+  let bf = match self.store.load_blob(group_id, manifest.digest)? {
+    Some(sb) => sb.bitfield
+    None => Bytes::new(0)
+  }
+  let effs = gs.engine.step(seep::SeepEvent::RegisterBlob(manifest, bf, true), now_us / 1000L)
+  self.process_engine_effects(w, gs, effs, now_us)?
+  Ok(manifest)
+}
+
+///| Read the current `dstate_sync::SyncStore` canonical projection for `group_id`.
+pub fn SeepNode::group_projection(self : SeepNode, group_id : Bytes) -> Result[Bytes, NodeError] {
+  let ghex = base64::hex_encode(group_id)
+  guard self.groups.get(ghex) is Some(gs) else { return Err(NodeError::NotFound("group")) }
+  Ok(gs.sync_store.canonical_projection())
+}
+
+///| Check whether a blob is completely stored in SQLite for `group_id`.
+pub fn SeepNode::has_complete_blob(self : SeepNode, group_id : Bytes, digest : Bytes) -> Result[Bool, NodeError] {
+  match self.store.load_blob(group_id, digest)? {
+    Some(sb) => Ok(sb.complete)
+    None => Ok(false)
+  }
+}
+
+///| Read a complete blob's concatenated chunk bytes from SQLite.
+pub fn SeepNode::read_blob_bytes(self : SeepNode, group_id : Bytes, digest : Bytes) -> Result[Option[Bytes], NodeError] {
+  let sb = match self.store.load_blob(group_id, digest)? {
+    Some(v) => v
+    None => return Ok(None)
+  }
+  if !sb.complete { return Ok(None) }
+  let count = sb.manifest.chunk_count()
+  let mut out = Bytes::new(0)
+  for idx in 0..<count {
+    let clen = match sb.manifest.chunk_len(idx) {
+      Ok(l) => l
+      Err(_) => return Err(NodeError::Invalid("chunk_len"))
+    }
+    match self.store.read_chunk(group_id, digest, idx, 0L, clen)? {
+      Some(c) => out = out.concat(c)
+      None => return Ok(None)
+    }
+  }
+  Ok(Some(out))
+}
+
+///| Return per-group counters (`deltas_persisted`, `chunks_read`, `chunks_persisted`, `want_issued`, `forget_issued`).
+pub fn SeepNode::group_stats(self : SeepNode, group_id : Bytes) -> Option[GroupStats] {
+  match self.groups.get(base64::hex_encode(group_id)) {
+    Some(gs) => Some(GroupStats::{
+      deltas_persisted: gs.deltas_persisted,
+      chunks_read: gs.chunks_read,
+      chunks_persisted: gs.chunks_persisted,
+      want_issued: gs.want_issued,
+      forget_issued: gs.forget_issued,
+      last_fault: gs.last_fault,
+    })
+    None => None
+  }
+}
+
+///| Return total queued outbound stream bytes waiting for QUIC send buffer space.
+pub fn SeepNode::pending_tx_bytes(self : SeepNode) -> Int {
+  let mut total = 0
+  for sid in self.streams_by_id.keys() {
+    if self.streams_by_id.get(sid) is Some(st) {
+      total = total + st.pending_tx.length()
+    }
+  }
+  total
+}
+
+///| Drive one non-blocking tick of networking, reconnect scheduling, stream multiplexing,
+///| and per-group `SeepEngine` timers and effects.
+pub fn SeepNode::poll(self : SeepNode, w : World, now_us : Int64) -> Result[Unit, NodeError] {
+  // 1. Dial disconnected peers whose backoff timer has elapsed.
+  for peer_hex in self.peers.keys() {
+    if self.peers.get(peer_hex) is Some(p) && p.active_conn.is_none() && p.dialing_conn.is_none() && now_us >= p.next_dial_us {
+      match self.driver.connect(w, now_us, p.addr, seep::seep_alpn) {
+        Ok(h) => {
+          p.dialing_conn = Some(h)
+          self.conn_peer.set(h, p.peer_id)
+        }
+        Err(_) => self.schedule_peer_backoff(p, now_us)
+      }
+    }
+  }
+
+  // 2. Poll the underlying `NetDriver`.
+  let net_events = self.driver.poll(w, now_us)
+  for ev in net_events {
+    self.handle_net_event(w, ev, now_us)?
+  }
+
+  // 2b. Expire half-open inbound streams that failed to deliver a 32-byte group header within 5s.
+  self.sweep_expired_pending_inbound(w, now_us)
+
+  // 3. Open missing group streams on live connections (for newly added groups or backoff-elapsed reopens).
+  self.ensure_due_group_streams(w, now_us)?
+
+  // 4. Flush any pending stream TX bytes.
+  self.flush_all_streams()
+
+  // 5. Advance per-group `SeepEngine` timers.
+  let now_ms = now_us / 1000L
+  for ghex in self.groups.keys() {
+    if self.groups.get(ghex) is Some(gs) {
+      if gs.engine.next_deadline_ms() is Some(dl) && now_ms >= dl {
+        let effs = gs.engine.step(seep::SeepEvent::Timer, now_ms)
+        self.process_engine_effects(w, gs, effs, now_us)?
+      }
+    }
+  }
+  self.flush_all_streams()
+  Ok(())
+}
+
+///| Close the node's network driver and SQLite store.
+pub fn SeepNode::close(self : SeepNode, w : World, now_us : Int64) -> Unit {
+  self.driver.close(w, now_us)
+  let _ = self.store.close()
+}
+
+fn SeepNode::schedule_peer_backoff(self : SeepNode, p : PeerRecord, now_us : Int64) -> Unit {
+  p.next_dial_us = now_us + p.backoff_ms * 1000L
+  let doubled = p.backoff_ms * 2L
+  p.backoff_ms = if doubled > self.reconnect_max_ms { self.reconnect_max_ms } else { doubled }
+}
+
+fn SeepNode::schedule_stream_backoff(self : SeepNode, peer_hex : String, group_hex : String, now_us : Int64) -> Unit {
+  let rk = peer_group_key(peer_hex, group_hex)
+  let cur = match self.stream_backoff_ms.get(rk) {
+    Some(ms) => ms
+    None => self.reconnect_min_ms
+  }
+  self.stream_retry_us.set(rk, now_us + cur * 1000L)
+  let doubled = cur * 2L
+  self.stream_backoff_ms.set(rk, if doubled > self.reconnect_max_ms { self.reconnect_max_ms } else { doubled })
+}
+
+fn SeepNode::clear_stream_backoffs_for_peer(self : SeepNode, peer_hex : String) -> Unit {
+  let prefix = peer_hex + ":"
+  for k in self.stream_retry_us.keys() {
+    if k.starts_with(prefix) { self.stream_retry_us.remove(k) }
+  }
+  for k in self.stream_backoff_ms.keys() {
+    if k.starts_with(prefix) { self.stream_backoff_ms.remove(k) }
+  }
+}
+
+fn SeepNode::close_streams_for_conn(self : SeepNode, w : World, conn_handle : UInt64, now_us : Int64) -> Result[Unit, NodeError] {
+  let to_close : Array[Int] = []
+  for sid in self.streams_by_id.keys() {
+    if self.streams_by_id.get(sid) is Some(st) && st.conn_handle == conn_handle {
+      to_close.push(sid)
+    }
+  }
+  for sid in to_close {
+    if self.streams_by_id.get(sid) is Some(st) {
+      self.streams_by_id.remove(sid)
+      self.streams_by_quic.remove(stream_key(st.conn_handle, st.quic_stream))
+      if self.groups.get(st.group_hex) is Some(gs) {
+        let effs = gs.engine.step(seep::SeepEvent::StreamClosed(sid), now_us / 1000L)
+        self.process_engine_effects(w, gs, effs, now_us)?
+      }
+    }
+  }
+  Ok(())
+}
+
+fn SeepNode::handle_net_event(self : SeepNode, w : World, ev : seep_p2p::NetEvent, now_us : Int64) -> Result[Unit, NodeError] {
+  match ev {
+    seep_p2p::NetEvent::Connected(handle, peer_id, _alpn) => {
+      self.conn_peer.set(handle, peer_id)
+      let peer_hex = peer_id.to_hex()
+      if self.peers.get(peer_hex) is Some(p) {
+        let was_dialing = p.dialing_conn == Some(handle)
+        p.active_conn = Some(handle)
+        p.dialing_conn = None
+        p.backoff_ms = self.reconnect_min_ms
+        self.clear_stream_backoffs_for_peer(peer_hex)
+        // Open 1 bidirectional QUIC stream per shared group on the outbound side (or deterministic tie-break).
+        if was_dialing || self.driver.id().less(peer_id) {
+          self.ensure_group_streams(w, handle, p, now_us)?
+        }
+      }
+    }
+    seep_p2p::NetEvent::ConnectFailed(handle, _reason) => {
+      if self.conn_peer.get(handle) is Some(peer_id) {
+        if self.peers.get(peer_id.to_hex()) is Some(p) && p.dialing_conn == Some(handle) {
+          p.dialing_conn = None
+          self.schedule_peer_backoff(p, now_us)
+        }
+        self.conn_peer.remove(handle)
+      }
+    }
+    seep_p2p::NetEvent::Superseded(loser, winner) => {
+      self.cleanup_pending_for_conn(loser)
+      self.close_streams_for_conn(w, loser, now_us)?
+      if self.conn_peer.get(loser) is Some(peer_id) {
+        self.conn_peer.remove(loser)
+        self.conn_peer.set(winner, peer_id)
+        let peer_hex = peer_id.to_hex()
+        self.clear_stream_backoffs_for_peer(peer_hex)
+        if self.peers.get(peer_hex) is Some(p) {
+          if p.active_conn == Some(loser) { p.active_conn = Some(winner) }
+          if p.dialing_conn == Some(loser) { p.dialing_conn = None }
+          if self.driver.id().less(peer_id) {
+            self.ensure_group_streams(w, winner, p, now_us)?
+          }
+        }
+      }
+    }
+    seep_p2p::NetEvent::StreamData(handle, quic_sid, data, fin) => {
+      let sk = stream_key(handle, quic_sid)
+      match self.streams_by_quic.get(sk) {
+        Some(sid) => self.deliver_stream_bytes(w, sid, data, now_us)?
+        None => self.handle_inbound_stream_bytes(w, handle, quic_sid, data, fin, now_us)?
+      }
+    }
+    seep_p2p::NetEvent::StreamClosed(handle, quic_sid) => {
+      let sk = stream_key(handle, quic_sid)
+      self.pending_inbound.remove(sk)
+      if self.streams_by_quic.get(sk) is Some(sid) {
+        self.streams_by_quic.remove(sk)
+        if self.streams_by_id.get(sid) is Some(as_info) {
+          self.streams_by_id.remove(sid)
+          if self.conn_peer.get(handle) is Some(peer_id) &&
+          self.peers.get(peer_id.to_hex()) is Some(p) &&
+          p.active_conn == Some(handle) {
+            self.schedule_stream_backoff(p.peer_hex, as_info.group_hex, now_us)
+          }
+          if self.groups.get(as_info.group_hex) is Some(gs) {
+            let effs = gs.engine.step(seep::SeepEvent::StreamClosed(sid), now_us / 1000L)
+            self.process_engine_effects(w, gs, effs, now_us)?
+          }
+        }
+      }
+    }
+    seep_p2p::NetEvent::ConnectionClosed(handle, _code, _reason) => {
+      self.cleanup_pending_for_conn(handle)
+      self.close_streams_for_conn(w, handle, now_us)?
+      if self.conn_peer.get(handle) is Some(peer_id) {
+        self.conn_peer.remove(handle)
+        let peer_hex = peer_id.to_hex()
+        self.clear_stream_backoffs_for_peer(peer_hex)
+        if self.peers.get(peer_hex) is Some(p) {
+          if p.active_conn == Some(handle) { p.active_conn = None }
+          if p.dialing_conn == Some(handle) { p.dialing_conn = None }
+          self.schedule_peer_backoff(p, now_us)
+        }
+      }
+    }
+    seep_p2p::NetEvent::Writable(_handle) => self.flush_all_streams()
+    seep_p2p::NetEvent::NetworkChanged => {
+      for pk in self.peers.keys() {
+        if self.peers.get(pk) is Some(p) {
+          p.backoff_ms = self.reconnect_min_ms
+          if p.active_conn.is_none() && p.dialing_conn.is_none() {
+            p.next_dial_us = now_us
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  Ok(())
+}
+
+fn SeepNode::cleanup_pending_for_conn(self : SeepNode, conn_handle : UInt64) -> Unit {
+  let prefix = conn_handle.to_string() + ":"
+  let keys = self.pending_inbound.keys()
+  for k in keys {
+    if k.starts_with(prefix) {
+      self.pending_inbound.remove(k)
+    }
+  }
+}
+
+fn SeepNode::pending_inbound_count_for_conn(self : SeepNode, conn_handle : UInt64) -> Int {
+  let mut count = 0
+  for k in self.pending_inbound.keys() {
+    if self.pending_inbound.get(k) is Some(p) && p.conn_handle == conn_handle {
+      count = count + 1
+    }
+  }
+  count
+}
+
+fn SeepNode::sweep_expired_pending_inbound(self : SeepNode, w : World, now_us : Int64) -> Unit {
+  let expired : Array[String] = []
+  for k in self.pending_inbound.keys() {
+    if self.pending_inbound.get(k) is Some(p) && now_us - p.opened_us >= pending_inbound_timeout_us {
+      expired.push(k)
+    }
+  }
+  for k in expired {
+    if self.pending_inbound.get(k) is Some(p) {
+      self.pending_inbound.remove(k)
+      let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::ResetStream(p.conn_handle, p.quic_stream, 4UL))
+      let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::StopSending(p.conn_handle, p.quic_stream, 4UL))
+    }
+  }
+}
+
+fn SeepNode::has_group_stream_on_conn(self : SeepNode, conn_handle : UInt64, group_hex : String) -> Bool {
+  for sid in self.streams_by_id.keys() {
+    if self.streams_by_id.get(sid) is Some(st) && st.conn_handle == conn_handle && st.group_hex == group_hex {
+      return true
+    }
+  }
+  false
+}
+
+fn SeepNode::open_group_stream(
+  self : SeepNode,
+  w : World,
+  conn_handle : UInt64,
+  peer : PeerRecord,
+  ghex : String,
+  now_us : Int64,
+) -> Result[Unit, NodeError] {
+  if self.has_group_stream_on_conn(conn_handle, ghex) { return Ok(()) }
+  guard self.groups.get(ghex) is Some(gs) else { return Ok(()) }
+  let quic_sid = match self.driver.open_stream(conn_handle, true) {
+    Ok(s) => s
+    Err(_) => {
+      self.schedule_stream_backoff(peer.peer_hex, ghex, now_us)
+      return Ok(())
+    }
+  }
+  let exporter_secret = match self.driver.export_keying_material(
+    conn_handle,
+    gs.domain.exporter_label(),
+    Some(gs.group_id),
+    32,
+  ) {
+    Ok(k) => k
+    Err(_) => {
+      let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::ResetStream(conn_handle, quic_sid, 2UL))
+      self.schedule_stream_backoff(peer.peer_hex, ghex, now_us)
+      return Ok(())
+    }
+  }
+  let rk = peer_group_key(peer.peer_hex, ghex)
+  self.stream_retry_us.remove(rk)
+  self.stream_backoff_ms.remove(rk)
+  let sid = self.next_stream_id
+  self.next_stream_id = self.next_stream_id + 1
+  let st = ActiveStream::{
+    stream_id: sid,
+    conn_handle,
+    quic_stream: quic_sid,
+    group_hex: ghex,
+    outbound: true,
+    pending_tx: gs.group_id,
+  }
+  self.streams_by_id.set(sid, st)
+  self.streams_by_quic.set(stream_key(conn_handle, quic_sid), sid)
+  let open = seep::StreamOpen::{
+    stream_id: sid,
+    outbound: true,
+    expected_fingerprint: peer.expected_fingerprint,
+    peer_tls_key: peer.peer_id.to_bytes(),
+    exporter_secret,
+  }
+  let effs = gs.engine.step(seep::SeepEvent::OpenStream(open), now_us / 1000L)
+  self.process_engine_effects(w, gs, effs, now_us)
+}
+
+fn SeepNode::ensure_group_streams(
+  self : SeepNode,
+  w : World,
+  conn_handle : UInt64,
+  peer : PeerRecord,
+  now_us : Int64,
+) -> Result[Unit, NodeError] {
+  for ghex in peer.groups {
+    self.open_group_stream(w, conn_handle, peer, ghex, now_us)?
+  }
+  Ok(())
+}
+
+fn SeepNode::ensure_due_group_streams(self : SeepNode, w : World, now_us : Int64) -> Result[Unit, NodeError] {
+  for peer_hex in self.peers.keys() {
+    guard self.peers.get(peer_hex) is Some(p) && p.active_conn is Some(h) else { continue }
+    for ghex in p.groups {
+      if self.groups.get(ghex).is_none() || self.has_group_stream_on_conn(h, ghex) { continue }
+      let rk = peer_group_key(peer_hex, ghex)
+      let due_now = match self.stream_retry_us.get(rk) {
+        None => true
+        Some(due) => now_us >= due
+      }
+      if due_now {
+        self.open_group_stream(w, h, p, ghex, now_us)?
+      }
+    }
+  }
+  Ok(())
+}
+
+fn SeepNode::handle_inbound_stream_bytes(
+  self : SeepNode,
+  w : World,
+  conn_handle : UInt64,
+  quic_sid : UInt64,
+  data : Bytes,
+  fin : Bool,
+  now_us : Int64,
+) -> Result[Unit, NodeError] {
+  let sk = stream_key(conn_handle, quic_sid)
+  let pend = match self.pending_inbound.get(sk) {
+    Some(p) => p
+    None => {
+      if self.pending_inbound_count_for_conn(conn_handle) >= max_pending_inbound_per_conn {
+        let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::ResetStream(conn_handle, quic_sid, 3UL))
+        let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::StopSending(conn_handle, quic_sid, 3UL))
+        return Ok(())
+      }
+      let created = PendingInboundStream::{ conn_handle, quic_stream: quic_sid, opened_us: now_us, header_buf: Bytes::new(0) }
+      self.pending_inbound.set(sk, created)
+      created
+    }
+  }
+  pend.header_buf = pend.header_buf.concat(data)
+  if pend.header_buf.length() < stream_header_len {
+    if fin {
+      self.pending_inbound.remove(sk)
+      let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::ResetStream(conn_handle, quic_sid, 1UL))
+      let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::StopSending(conn_handle, quic_sid, 1UL))
+    }
+    return Ok(())
+  }
+  let group_id = pend.header_buf.slice(0, stream_header_len)
+  let rem = pend.header_buf.slice(stream_header_len, pend.header_buf.length())
+  self.pending_inbound.remove(sk)
+
+  let ghex = base64::hex_encode(group_id)
+  let peer_id = match self.conn_peer.get(conn_handle) {
+    Some(id) => id
+    None => {
+      let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::ResetStream(conn_handle, quic_sid, 1UL))
+      return Ok(())
+    }
+  }
+  guard self.groups.get(ghex) is Some(gs) else {
+    let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::ResetStream(conn_handle, quic_sid, 1UL))
+    let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::StopSending(conn_handle, quic_sid, 1UL))
+    return Ok(())
+  }
+  let exporter_secret = match self.driver.export_keying_material(
+    conn_handle,
+    gs.domain.exporter_label(),
+    Some(gs.group_id),
+    32,
+  ) {
+    Ok(k) => k
+    Err(_) => {
+      let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::ResetStream(conn_handle, quic_sid, 2UL))
+      return Ok(())
+    }
+  }
+
+  let sid = self.next_stream_id
+  self.next_stream_id = self.next_stream_id + 1
+  let st = ActiveStream::{
+    stream_id: sid,
+    conn_handle,
+    quic_stream: quic_sid,
+    group_hex: ghex,
+    outbound: false,
+    pending_tx: Bytes::new(0),
+  }
+  self.streams_by_id.set(sid, st)
+  self.streams_by_quic.set(sk, sid)
+  let rk = peer_group_key(peer_id.to_hex(), ghex)
+  self.stream_retry_us.remove(rk)
+  self.stream_backoff_ms.remove(rk)
+
+  // Inbound stream must deliver `OpenStream` before any `BytesReceived`.
+  let open = seep::StreamOpen::{
+    stream_id: sid,
+    outbound: false,
+    expected_fingerprint: None,
+    peer_tls_key: peer_id.to_bytes(),
+    exporter_secret,
+  }
+  let effs = gs.engine.step(seep::SeepEvent::OpenStream(open), now_us / 1000L)
+  self.process_engine_effects(w, gs, effs, now_us)?
+  if rem.length() > 0 && self.streams_by_id.get(sid).is_some() {
+    self.deliver_stream_bytes(w, sid, rem, now_us)?
+  }
+  Ok(())
+}
+
+fn SeepNode::deliver_stream_bytes(
+  self : SeepNode,
+  w : World,
+  stream_id : Int,
+  data : Bytes,
+  now_us : Int64,
+) -> Result[Unit, NodeError] {
+  guard self.streams_by_id.get(stream_id) is Some(st) else { return Ok(()) }
+  guard self.groups.get(st.group_hex) is Some(gs) else { return Ok(()) }
+  let mut off = 0
+  while off < data.length() && self.streams_by_id.get(stream_id).is_some() {
+    let end = if off + max_engine_rx_chunk < data.length() { off + max_engine_rx_chunk } else { data.length() }
+    let chunk = data.slice(off, end)
+    off = end
+    let effs = gs.engine.step(seep::SeepEvent::BytesReceived(stream_id, chunk), now_us / 1000L)
+    self.process_engine_effects(w, gs, effs, now_us)?
+  }
+  Ok(())
+}
+
+fn SeepNode::flush_stream(self : SeepNode, st : ActiveStream) -> Unit {
+  if st.pending_tx.length() == 0 { return }
+  match self.driver.write_stream(st.conn_handle, st.quic_stream, st.pending_tx, false) {
+    Ok(n) =>
+    if n >= st.pending_tx.length() {
+      st.pending_tx = Bytes::new(0)
+    } else if n > 0 {
+      st.pending_tx = st.pending_tx.slice(n, st.pending_tx.length())
+    }
+    Err(_) => ()
+  }
+}
+
+fn SeepNode::flush_all_streams(self : SeepNode) -> Unit {
+  for sid in self.streams_by_id.keys() {
+    if self.streams_by_id.get(sid) is Some(st) {
+      self.flush_stream(st)
+    }
+  }
+}
+
+fn SeepNode::process_engine_effects(
+  self : SeepNode,
+  w : World,
+  gs : GroupState,
+  initial : Array[seep::SeepEffect],
+  now_us : Int64,
+) -> Result[Unit, NodeError] {
+  let queue : Array[seep::SeepEffect] = []
+  for e in initial { queue.push(e) }
+  let mut head = 0
+  let now_ms = now_us / 1000L
+  while head < queue.length() {
+    let eff = queue[head]
+    head = head + 1
+    match eff {
+      seep::SeepEffect::Write(sid, wire) =>
+      if self.streams_by_id.get(sid) is Some(st) {
+        st.pending_tx = st.pending_tx.concat(wire)
+        self.flush_stream(st)
+      }
+      seep::SeepEffect::Close(sid) =>
+      if self.streams_by_id.get(sid) is Some(st) {
+        self.streams_by_id.remove(sid)
+        self.streams_by_quic.remove(stream_key(st.conn_handle, st.quic_stream))
+        if self.conn_peer.get(st.conn_handle) is Some(peer_id) &&
+        self.peers.get(peer_id.to_hex()) is Some(p) &&
+        p.active_conn == Some(st.conn_handle) {
+          self.schedule_stream_backoff(p.peer_hex, st.group_hex, now_us)
+        }
+        let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::ResetStream(st.conn_handle, st.quic_stream, 0UL))
+        let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::StopSending(st.conn_handle, st.quic_stream, 0UL))
+      }
+      seep::SeepEffect::PersistDelta(token, batch, _changed_keys, added_refs, removed_refs) => {
+        match self.store.persist_delta(gs.group_id, batch, added_refs, removed_refs) {
+          Ok(commit) => {
+            let _ = gs.sync_store.apply_batch(batch)
+            gs.deltas_persisted = gs.deltas_persisted + 1
+            for more in gs.engine.step(seep::SeepEvent::DurableAck(token, true), now_ms) {
+              queue.push(more)
+            }
+            for bref in commit.newly_wanted {
+              gs.want_issued = gs.want_issued + 1
+              for more in gs.engine.step(seep::SeepEvent::WantBlob(bref), now_ms) {
+                queue.push(more)
+              }
+            }
+            for dig in commit.newly_forgotten {
+              gs.forget_issued = gs.forget_issued + 1
+              for more in gs.engine.step(seep::SeepEvent::ForgetBlob(dig), now_ms) {
+                queue.push(more)
+              }
+            }
+          }
+          Err(_) => {
+            for more in gs.engine.step(seep::SeepEvent::DurableAck(token, false), now_ms) {
+              queue.push(more)
+            }
+          }
+        }
+      }
+      seep::SeepEffect::PersistChunk(token, req, offset, data) => {
+        if self.store.load_blob(gs.group_id, req.digest) is Ok(None) {
+          if gs.engine.blob_manifest(req.digest) is Some(man) {
+            let _ = self.store.save_manifest(gs.group_id, man)
+          }
+        }
+        match self.store.persist_chunk(gs.group_id, req.digest, req.index, offset, data) {
+          Ok(()) => {
+            gs.chunks_persisted = gs.chunks_persisted + 1
+            for more in gs.engine.step(seep::SeepEvent::DurableAck(token, true), now_ms) {
+              queue.push(more)
+            }
+          }
+          Err(_) => {
+            for more in gs.engine.step(seep::SeepEvent::DurableAck(token, false), now_ms) {
+              queue.push(more)
+            }
+          }
+        }
+      }
+      seep::SeepEffect::ReadChunk(token, req, offset, max_len) => {
+        let bytes = match self.store.read_chunk(gs.group_id, req.digest, req.index, offset, max_len) {
+          Ok(Some(b)) => {
+            gs.chunks_read = gs.chunks_read + 1
+            b
+          }
+          _ => Bytes::new(0)
+        }
+        for more in gs.engine.step(seep::SeepEvent::ChunkRead(token, bytes), now_ms) {
+          queue.push(more)
+        }
+      }
+      seep::SeepEffect::LoadBlob(digest) => {
+        match self.store.load_blob(gs.group_id, digest) {
+          Ok(Some(sb)) => {
+            for more in gs.engine.step(seep::SeepEvent::RegisterBlob(sb.manifest, sb.bitfield, sb.complete), now_ms) {
+              queue.push(more)
+            }
+          }
+          _ => {
+            for more in gs.engine.step(seep::SeepEvent::BlobUnavailable(digest), now_ms) {
+              queue.push(more)
+            }
+          }
+        }
+      }
+      seep::SeepEffect::PersistRoster(token, roster) => {
+        let ok = self.store.save_roster(gs.group_id, roster).is_ok()
+        for more in gs.engine.step(seep::SeepEvent::DurableAck(token, ok), now_ms) {
+          queue.push(more)
+        }
+      }
+      seep::SeepEffect::Fault(_, err) => gs.last_fault = err.to_string()
+      _ => ()
+    }
+  }
+  Ok(())
+}

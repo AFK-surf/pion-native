@@ -1,0 +1,240 @@
+import "crypto"
+import "crypto_accel"
+import "dial"
+import "net"
+import "netaddr"
+import "seep"
+import "seep_quic"
+import "udp"
+import "websocket"
+
+fn ws_dial_pkt(w : World, port : Int) -> (Int, net::Poller, websocket::Decoder, RelayDialDiag) {
+  let fd = match dial::tcp_connect_timeout(w, "127.0.0.1", port, 3000) {
+    Ok(f) => f
+    Err(_) => panic("tcp connect /v1/pkt")
+  }
+  expect(net::tcp_set_nonblock_result(w, fd, true).is_ok(), "nonblock /v1/pkt")
+  let poller = match net::poller_new(w) { Ok(p) => p; Err(_) => panic("poller") }
+  expect(net::poller_add(w, poller, fd, net::EV_READ), "poller add")
+  let now = monotonic_ms()
+  let diag = relay_dial_diag_new(seep::MeetRole::Dial, MeetSlotKind::PairingSlot, now, now + 5000L)
+  let key = "dGhlIHNhbXBsZSBub25jZQ=="
+  let req = "GET /v1/pkt HTTP/1.1\r\n" +
+  "Host: 127.0.0.1:" + port.to_string() + "\r\n" +
+  "Upgrade: websocket\r\n" +
+  "Connection: Upgrade\r\n" +
+  "Sec-WebSocket-Key: " + key + "\r\n" +
+  "Sec-WebSocket-Version: 13\r\n\r\n"
+  expect(write_all_nb_poller(w, poller, fd, req.to_bytes(), diag.deadline_ms).is_ok(), "write /v1/pkt upgrade request")
+  let mut buf = Bytes::new(0)
+  while find_header_end(buf) < 0 {
+    let chunk = match read_chunk_nb_poller(w, poller, fd, 4096, diag, None) {
+      Ok(c) => c
+      Err(_) => panic("read /v1/pkt upgrade response")
+    }
+    buf = buf.concat(chunk)
+  }
+  let hend = find_header_end(buf)
+  let head = bytes_to_raw_string(buf.slice(0, hend))
+  expect(head.starts_with("HTTP/1.1 101 "), "expected 101 upgrade, got: " + head)
+  let decoder = websocket::Decoder::new(websocket::Role::Client, 1024 * 1024)
+  if hend < buf.length() {
+    decoder.feed(buf.slice(hend, buf.length()))
+  }
+  (fd, poller, decoder, diag)
+}
+
+fn ws_read_binary_msg(
+  w : World, fd : Int, poller : net::Poller, decoder : websocket::Decoder, diag : RelayDialDiag,
+) -> Option[Bytes] {
+  while true {
+    match decoder.next_message() {
+      Ok(Some(websocket::Message::Binary(payload))) => return Some(payload)
+      Ok(Some(_)) => ()
+      Ok(None) =>
+      match read_chunk_nb_poller(w, poller, fd, 4096, diag, None) {
+        Ok(chunk) => decoder.feed(chunk)
+        Err(_) => return None
+      }
+      Err(_) => return None
+    }
+  }
+  None
+}
+
+fn ws_send_binary_msg(w : World, poller : net::Poller, fd : Int, payload : Bytes, deadline_ms : Int64) -> Bool {
+  let frames = encode_ws_binary_frames(payload, true)
+  write_all_nb_poller(w, poller, fd, frames, deadline_ms).is_ok()
+}
+
+test "relay /v1/pkt rejects raw-challenge and wrong-domain signatures and forwards valid datagrams" (w : World) {
+  let (lfd, waker, relay) = match relay_bind(w, "127.0.0.1", 0) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  let port = relay.port
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let core = match seep::RelayCore::new(None) { Ok(c) => c; Err(_) => panic("RelayCore") }
+      serve_relay_loop(w, lfd, waker, relay, core)
+    })
+
+    let seed_a = rand_bytes(32)
+    let key_a = match seep_quic::SecretKey::from_seed(seed_a) { Ok(k) => k; Err(_) => panic("key_a") }
+    let pub_a = key_a.public().to_bytes()
+
+    // 1. Raw challenge signature (no domain separation) must be rejected.
+    let (fd_raw, p_raw, dec_raw, diag_raw) = ws_dial_pkt(w, port)
+    let chal_raw = match ws_read_binary_msg(w, fd_raw, p_raw, dec_raw, diag_raw) {
+      Some(b) => b
+      None => panic("missing challenge for raw-sig test")
+    }
+    expect(chal_raw.length() == 32, "challenge must be 32 bytes")
+    let raw_sig = match crypto_accel::ed25519_sign(seed_a, chal_raw) { Ok(sig) => sig; Err(_) => panic("sign raw") }
+    expect(ws_send_binary_msg(w, p_raw, fd_raw, pub_a.concat(raw_sig), diag_raw.deadline_ms), "send raw-sig auth")
+    expect(ws_read_binary_msg(w, fd_raw, p_raw, dec_raw, diag_raw).is_none(), "raw-challenge signature must be rejected")
+    net::poller_close(w, p_raw)
+    tcp_close(w, fd_raw)
+
+    // 2. Wrong domain-separation label signature must be rejected.
+    let (fd_wrong, p_wrong, dec_wrong, diag_wrong) = ws_dial_pkt(w, port)
+    let chal_wrong = match ws_read_binary_msg(w, fd_wrong, p_wrong, dec_wrong, diag_wrong) {
+      Some(b) => b
+      None => panic("missing challenge for wrong-domain test")
+    }
+    expect(chal_wrong.length() == 32, "challenge must be 32 bytes")
+    let wrong_digest = crypto::blake3_derive_key("seep/4 wrong relay label", chal_wrong)
+    let wrong_sig = match crypto_accel::ed25519_sign(seed_a, wrong_digest) { Ok(sig) => sig; Err(_) => panic("sign wrong") }
+    expect(ws_send_binary_msg(w, p_wrong, fd_wrong, pub_a.concat(wrong_sig), diag_wrong.deadline_ms), "send wrong-domain auth")
+    expect(ws_read_binary_msg(w, fd_wrong, p_wrong, dec_wrong, diag_wrong).is_none(), "wrong-domain signature must be rejected")
+    net::poller_close(w, p_wrong)
+    tcp_close(w, fd_wrong)
+
+    // 3. Valid RelayClient auth for two peers forwards datagrams end-to-end.
+    let seed_b = rand_bytes(32)
+    let key_b = match seep_quic::SecretKey::from_seed(seed_b) { Ok(k) => k; Err(_) => panic("key_b") }
+    let now_us = monotonic_ms() * 1000L
+    let client_a = seep_quic::RelayClient::new(key_a, now_us, 1UL)
+    let client_b = seep_quic::RelayClient::new(key_b, now_us, 2UL)
+
+    let (fd_a, p_a, dec_a, diag_a) = ws_dial_pkt(w, port)
+    let (fd_b, p_b, dec_b, diag_b) = ws_dial_pkt(w, port)
+
+    let drive_auth = fn(
+      fd : Int, p : net::Poller, dec : websocket::Decoder, diag : RelayDialDiag, client : seep_quic::RelayClient,
+    ) -> Unit {
+      while !client.is_ready() {
+        let msg = match ws_read_binary_msg(w, fd, p, dec, diag) {
+          Some(b) => b
+          None => panic("relay closed during valid auth")
+        }
+        let t = monotonic_ms() * 1000L
+        client.handle_message(t, msg)
+        while client.poll_transmit(t) is Some(out) {
+          expect(ws_send_binary_msg(w, p, fd, out, diag.deadline_ms), "send relay auth/pong")
+        }
+      }
+    }
+
+    drive_auth(fd_a, p_a, dec_a, diag_a, client_a)
+    drive_auth(fd_b, p_b, dec_b, diag_b, client_b)
+    expect(client_a.is_ready() && client_b.is_ready(), "both relay clients admitted")
+
+    let payload = "hello-via-pkt-relay".to_bytes()
+    let t_send = monotonic_ms() * 1000L
+    expect(client_a.send(t_send, key_b.public(), payload), "queue datagram A -> B")
+    while client_a.poll_transmit(t_send) is Some(out) {
+      expect(ws_send_binary_msg(w, p_a, fd_a, out, diag_a.deadline_ms), "send datagram frame")
+    }
+
+    let mut received = false
+    while !received {
+      let msg = match ws_read_binary_msg(w, fd_b, p_b, dec_b, diag_b) {
+        Some(b) => b
+        None => panic("relay closed before B received datagram")
+      }
+      let t = monotonic_ms() * 1000L
+      client_b.handle_message(t, msg)
+      while client_b.poll_transmit(t) is Some(out) {
+        let _ = ws_send_binary_msg(w, p_b, fd_b, out, diag_b.deadline_ms)
+      }
+      for ev in client_b.drain_events() {
+        if ev is seep_quic::RelayClientEvent::Received(src, data) {
+          expect(src == key_a.public() && data == payload, "forwarded datagram matches sender and payload")
+          received = true
+        }
+      }
+    }
+    expect(received, "peer B received forwarded datagram")
+
+    net::poller_close(w, p_a)
+    net::poller_close(w, p_b)
+    tcp_close(w, fd_a)
+    tcp_close(w, fd_b)
+    relay.stop(w)
+  })
+}
+
+test "relay UDP public address probe echoes nonce and source address without amplification" {
+  let bind_addr = match udp::SocketAddr::parse("127.0.0.1:0") {
+    Some(a) => a
+    None => panic("parse bind addr")
+  }
+  let (server, handle) = match relay_probe_bind(bind_addr) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  let target = match udp::SocketAddr::parse("127.0.0.1:" + handle.port.to_string()) {
+    Some(a) => a
+    None => panic("parse target addr")
+  }
+  let client = match udp::UdpSocket::bind(bind_addr) {
+    Ok(sock) => sock
+    Err(_) => panic("bind probe client")
+  }
+  let local_addr = match client.local_addr() {
+    Ok(a) => a
+    Err(_) => panic("client local_addr")
+  }
+  let nonce = rand_bytes(16)
+  let req = match seep_quic::encode_probe(nonce) {
+    Some(b) => b
+    None => panic("encode_probe")
+  }
+  expect(client.send_to(target, req, 0, req.length()).is_ok(), "send UDP probe request")
+
+  let mut replied = 0
+  let deadline = monotonic_ms() + 1000L
+  while replied == 0 && monotonic_ms() < deadline {
+    replied = server.poll_once()
+  }
+  expect(replied == 1, "probe server replied to request")
+
+  let recv = udp::RecvBuffers::new(4, 256)
+  let mut got_reply = false
+  let deadline2 = monotonic_ms() + 1000L
+  while !got_reply && monotonic_ms() < deadline2 {
+    if client.poll_readable(50) is Ok(true) {
+      match client.recv(recv) {
+        Ok(n) => {
+          for i in 0..<n {
+            let data = recv.payload_bytes(i)
+            expect(data.length() <= req.length(), "probe reply must never exceed request size")
+            match seep_quic::decode_probe_reply(data, nonce) {
+              Some(observed) => {
+                expect(observed.to_string() == local_addr.to_string(), "observed address matches client loopback address")
+                got_reply = true
+              }
+              None => panic("failed to decode probe reply")
+            }
+          }
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  expect(got_reply, "received valid UDP probe reply")
+  let _ = client.close()
+  handle.stop()
+  server.close()
+}

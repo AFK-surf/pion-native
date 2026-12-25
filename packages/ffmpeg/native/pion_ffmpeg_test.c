@@ -116,7 +116,7 @@ static void sound(int16_t *p, int first, int n) {
 }
 
 static void make(const char *path, const char *names, int64_t names_len, int64_t bit_rate) {
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, bit_rate, 1, 0, 0, 1, 0, 0, RATE, 2, 0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, bit_rate, 1, 0, 0, 1, 0, 0, 0, 0, RATE, 2, 0};
     static uint8_t rgba[W * H * 4];
     static int16_t pcm[PER * 2];
     int64_t w = writer(path, names, names_len, cfg);
@@ -272,6 +272,8 @@ static uint8_t *third(const char *path, int upright, int width, int64_t *info, i
 }
 
 // Pictures come as they are stored, and with `upright` as they are shown: by all eight ways to lay one down.
+static int near(int a, int b, int by) { return abs(a - b) <= by; }
+
 static void test_upright(void) {
     char from[512], path[512];
     int64_t info[9], stream[15];
@@ -299,6 +301,23 @@ static void test_upright(void) {
             }
         }
         pion_ffmpeg_free(is);
+        // With 16 bits a colour every pixel goes to the same place.
+        uint8_t *both[2] = {NULL};
+        int64_t sizes[2];
+        for (int deep = 0; deep < 2; deep++) {
+            int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, deep};
+            int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+            CHECK(r > 0);
+            sizes[deep] = pion_ffmpeg_reader_next(r, &both[deep], info);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+        EQ(sizes[0], sizeof(want));
+        EQ(sizes[1], 2 * sizeof(want));
+        for (size_t i = 0; i < sizeof(want); i++) {
+            CHECK(near(((uint16_t *)(void *)both[1])[i], both[0][i] * 257, 257)); // swscale is not exact here
+        }
+        pion_ffmpeg_free(both[0]);
+        pion_ffmpeg_free(both[1]);
         unlink(path);
     }
 
@@ -335,7 +354,7 @@ static void test_upright(void) {
         printf("skipped: a photo on its side, no encoder\n");
         return;
     }
-    const int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 2000000, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+    const int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 2000000, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     w = writer(at(path, "photo.mjpeg"), NAMES("image2\0\0mjpeg\0\0"), cfg);
     CHECK(w > 0);
     EQ(pion_ffmpeg_writer_video(w, want, sizeof(want), -1), 1);
@@ -358,7 +377,6 @@ static void test_upright(void) {
     unlink(path);
 }
 
-static int near(int a, int b, int by) { return abs(a - b) <= by; }
 
 // Fields of one colour, `n` of them side by side, as HDR: 10 bits of `format`, whose planes hold `px`. `cll` and
 // `mastering` are its peak in the container, 0 = not told.
@@ -431,26 +449,33 @@ static void make_hdr(const char *path, enum AVPixelFormat format, enum AVColorSp
     av_packet_free(&pkt);
 }
 
-// The first picture of `path`; its fields go to `got`.
-static void read_hdr(const char *path, int sdr, int (*got)[3], int n) {
-    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, 0, 0, sdr}, info[15];
+// The first picture of `path`; its fields go to `got`, `deep` ones with 16 bits. Returns what kind of HDR it is.
+static int64_t read_fields(const char *path, int sdr, int deep, int (*got)[3], int n) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, 0, 0, sdr, 0, 0, deep}, info[15];
     char codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
     int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
     CHECK(r > 0);
     EQ(pion_ffmpeg_reader_stream(r, 0, info, codec, pix), 0);
-    EQ(info[14], 1);
+    int64_t transfer = info[14];
     uint8_t *data = NULL;
-    EQ(pion_ffmpeg_reader_next(r, &data, info), (int64_t)n * FIELD * FIELD * 4);
+    EQ(pion_ffmpeg_reader_next(r, &data, info), (int64_t)n * FIELD * FIELD * (deep ? 8 : 4));
     for (int i = 0; i < n; i++) {
-        const uint8_t *p = data + ((FIELD / 2 * n + i) * FIELD + FIELD / 2) * 4;
-        for (int k = 0; k < 3; k++) {
-            got[i][k] = p[k];
+        int px = ((FIELD / 2 * n + i) * FIELD + FIELD / 2) * 4;
+        for (int k = 0; k < 4; k++) {
+            int c = deep ? ((uint16_t *)(void *)data)[px + k] : data[px + k];
+            if (k == 3) {
+                EQ(c, deep ? 65535 : 255);
+            } else {
+                got[i][k] = c;
+            }
         }
-        EQ(p[3], 255);
     }
     pion_ffmpeg_free(data);
     EQ(pion_ffmpeg_reader_close(r), 0);
+    return transfer;
 }
+
+static void read_hdr(const char *path, int sdr, int (*got)[3], int n) { CHECK(read_fields(path, sdr, 0, got, n) != 0); }
 
 static void test_hdr(void) {
     char path[512];
@@ -503,6 +528,17 @@ static void test_hdr(void) {
         for (int k = 0; k < n * 3; k++) {
             CHECK(near(got[k / 3][k % 3], CASES[i].px[k / 3][k % 3] / 4, 1));
         }
+        // With 16 bits: the same as SDR, but for what 8 bits round away, and exact as it is.
+        int fine[MOST][3];
+        read_hdr(path, 1, got, n);
+        EQ(read_fields(path, 1, 1, fine, n), CASES[i].transfer == AVCOL_TRC_SMPTE2084 ? PION_FFMPEG_TRANSFER_PQ : PION_FFMPEG_TRANSFER_HLG);
+        for (int k = 0; k < n * 3; k++) {
+            CHECK(near(fine[k / 3][k % 3], got[k / 3][k % 3] * 257, 140));
+        }
+        read_fields(path, 0, 1, fine, n);
+        for (int k = 0; k < n * 3; k++) {
+            CHECK(near(fine[k / 3][k % 3], CASES[i].px[k / 3][k % 3] * 65535 / 1023, 64));
+        }
     }
     // As video is stored; without a matrix, or with one that video cannot have, it is that of BT.2020, however few lines
     // there are.
@@ -514,8 +550,131 @@ static void test_hdr(void) {
         read_hdr(path, 1, got, 2);
         CHECK(got[0][0] == 229 && got[0][1] == 229 && got[0][2] == 229); // 228 with the white of swscale
         CHECK(near(got[1][0], 255, 3) && near(got[1][1], 101, 3) && near(got[1][2], 118, 3));
+        read_fields(path, 0, 1, got, 2);
+        CHECK(near(got[0][0], (573 - 64) * 65535 / 876, 8)); // worth 940 - 64 = white
     }
     unlink(path);
+}
+
+// Pictures with 16 bits a colour are written, HDR said so, and read again as they were.
+static void deep_in(const char *names, int64_t names_len, const char *codec, int transfer, int off) {
+    enum { N = 8 };
+    static const int PX[N][3] = {{0, 0, 0},         {1000, 1000, 1000},    {20000, 20000, 20000}, {20100, 20100, 20100},
+                                 {65535, 65535, 65535}, {40000, 30000, 20000}, {15000, 40000, 25000}, {20000, 25000, 45000}};
+    static uint16_t rgba[N * FIELD * FIELD * 4];
+    const int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, N * FIELD, FIELD, FPS, 1, 8000000, 1, 0, 0, 0, 0, 0, 1, transfer};
+    char path[512];
+    int got[N][3];
+    if (pion_ffmpeg_has_codec(codec, (int64_t)strlen(codec), 1) != 1) {
+        printf("skipped: %s with 10 bits, no encoder\n", codec);
+        return;
+    }
+    for (int i = 0; i < N * FIELD * FIELD; i++) {
+        for (int k = 0; k < 4; k++) {
+            rgba[i * 4 + k] = (uint16_t)(k == 3 ? 65535 : PX[i / FIELD % N][k]);
+        }
+    }
+    int64_t w = writer(at(path, "deep.out"), names, names_len, cfg);
+    if (w < 0 && strstr(codec, "_videotoolbox") != NULL) {
+        printf("skipped: %s with 10 bits cannot run here (%d)\n", codec, (int)w);
+        return;
+    }
+    if (w <= 0) {
+        EQ(w, 1);
+    }
+    EQ(pion_ffmpeg_writer_video(w, (uint8_t *)rgba, sizeof(rgba) / 2, -1), PION_FFMPEG_E_BAD_ARG); // one of 8 bits
+    for (int i = 0; i < 3; i++) {
+        EQ(pion_ffmpeg_writer_video(w, (uint8_t *)rgba, sizeof(rgba), -1), 1);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    EQ(read_fields(path, 0, 1, got, N), transfer);
+    for (int k = 0; k < N * 3; k++) {
+        if (!near(got[k / 3][k % 3], PX[k / 3][k % 3], off)) {
+            fprintf(stderr, "%s, transfer %d, field %d, colour %d: ", codec, transfer, k / 3, k % 3);
+            EQ(got[k / 3][k % 3], PX[k / 3][k % 3]);
+        }
+    }
+    unlink(path);
+}
+
+static int64_t graph(const char *text, const char *labels, int64_t labels_len, const int64_t *cfg);
+
+static void test_deep_color(void) {
+    for (int transfer = PION_FFMPEG_TRANSFER_SDR; transfer <= PION_FFMPEG_TRANSFER_HLG; transfer++) {
+        deep_in(NAMES("matroska\0\0ffv1\0\0"), "ffv1", transfer, 150);       // 10 bits: a step is 75
+        deep_in(NAMES("matroska\0\0ffv1\0gbrp16le\0"), "ffv1", transfer, 0); // and the colours as they are
+        deep_in(NAMES("mov\0\0prores_ks\0\0"), "prores_ks", transfer, 300);
+        deep_in(NAMES("mov\0\0hevc_videotoolbox\0\0"), "hevc_videotoolbox", transfer, 1500);
+    }
+
+    // 8 bits are enough for what is not HDR, never for HDR; then no file is made.
+    static uint8_t rgba[W * H * 8];
+    char path[512], names[64] = "";
+    at(path, "eight.mkv");
+    for (int i = 0; i < 2; i++) {
+        memcpy(names + 2, i == 0 ? "mpeg4\0\0" : "ffv1\0yuv420p\0", i == 0 ? 8 : 14);
+        int64_t len = i == 0 ? 10 : 16;
+        for (int transfer = 0; transfer < 4; transfer++) {
+            const int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 0, 1, 0, 0, 0, 0, 0, 1, transfer};
+            int64_t w = writer(path, names, len, cfg);
+            if (transfer != 0) {
+                EQ(w, transfer == 3 ? PION_FFMPEG_E_BAD_ARG : PION_FFMPEG_E_NO_DEPTH);
+                CHECK(access(path, F_OK) != 0);
+                continue;
+            }
+            CHECK(w > 0);
+            EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
+            EQ(pion_ffmpeg_writer_finish(w), 0);
+            EQ(pion_ffmpeg_writer_close(w), 0);
+            CHECK(unlink(path) == 0);
+        }
+    }
+
+    // Through a filter without a loss, and from 8 bits to 16 and back.
+    uint16_t *deep = (uint16_t *)(void *)rgba;
+    for (int i = 0; i < W * H * 4; i++) {
+        deep[i] = (uint16_t)(i * 7919);
+    }
+    for (int in = 0; in < 2; in++) {
+        for (int out = 0; out < 2; out++) {
+            const int64_t cfg[] = {1, 1, 0, out ? PION_FFMPEG_WIDE_PICTURES : PION_FFMPEG_WIDE_SOUND, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, in};
+            int64_t f = graph("hflip", NAMES("in"), cfg), info[9], size = W * H * 4;
+            uint8_t *got = NULL;
+            CHECK(f > 0);
+            EQ(pion_ffmpeg_filter_video(f, 0, rgba, size * (2 - in), W, H, 0), PION_FFMPEG_E_BAD_ARG);
+            EQ(pion_ffmpeg_filter_video(f, 0, rgba, size * (1 + in), W, H, 0), 1);
+            EQ(pion_ffmpeg_filter_end(f, 0), 0);
+            EQ(pion_ffmpeg_filter_next(f, &got, info), size * (1 + out));
+            for (int i = 0; i < W * H * 4; i++) {
+                int from = i / 4 / W * W + W - 1 - i / 4 % W;
+                int want = in ? deep[from * 4 + i % 4] : rgba[from * 4 + i % 4] * 257;
+                int is = out ? ((uint16_t *)(void *)got)[i] : got[i] * 257;
+                CHECK(near(is, want, in == out ? 0 : 400)); // else FFmpeg converts, not exactly
+            }
+            pion_ffmpeg_free(got);
+            EQ(pion_ffmpeg_filter_close(f), 0);
+        }
+    }
+
+    // PNG has 16 bits too, and JPEG takes the pictures.
+    uint8_t *file = NULL, *back = NULL;
+    if (pion_ffmpeg_has_codec("png", 3, 1) == 1) {
+        int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1}, info[9];
+        int64_t n = pion_ffmpeg_encode_image(rgba, sizeof(rgba), W, H, "png", 3, 90, &file);
+        CHECK(n > 0);
+        int64_t r = pion_ffmpeg_reader_open_bytes(file, n, cfg);
+        CHECK(r > 0);
+        EQ(pion_ffmpeg_reader_next(r, &back, info), sizeof(rgba));
+        CHECK(memcmp(back, rgba, sizeof(rgba)) == 0);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        pion_ffmpeg_free(back);
+        pion_ffmpeg_free(file);
+    }
+    if (pion_ffmpeg_has_codec("mjpeg", 5, 1) == 1) {
+        CHECK(pion_ffmpeg_encode_image(rgba, sizeof(rgba), W, H, "jpeg", 4, 90, &file) > 0);
+        pion_ffmpeg_free(file);
+    }
 }
 
 // An encoder that not every machine has: skipped where it cannot be opened.
@@ -572,7 +731,7 @@ static void test_hardware(void) {
 static void encoder_in(const char *encoder, const char *format, int variable_rate) {
     enum { DW = 320, DH = 240 };
     char path[512], names[128];
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, DW, DH, FPS, 1, 2000000, 1, 0, 0, 0, 0, variable_rate, 0, 0, 0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, DW, DH, FPS, 1, 2000000, 1, 0, 0, 0, 0, variable_rate, 0, 0, 0, 0, 0};
     if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
         return;
     }
@@ -850,7 +1009,7 @@ static void test_refusals(void) {
         EQ(pion_ffmpeg_reader_close(forged[i]), PION_FFMPEG_E_BAD_HANDLE);
     }
 
-    int64_t w[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+    int64_t w[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     at(path, "refused.mp4");
     EQ(writer(path, NAMES("\0\0no_such_encoder\0\0"), w), PION_FFMPEG_E_NO_CODEC);
     EQ(writer(path, NAMES("\0\0aac\0\0"), w), PION_FFMPEG_E_BAD_ARG);
@@ -872,7 +1031,7 @@ static void test_refusals(void) {
 // Explicit times go to frame slots; a taken slot drops the picture. No sound here.
 static void test_times(void) {
     char path[512];
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     static uint8_t rgba[W * H * 4];
     static const int64_t give[] = {0, 45000, 50000, 200000, 190000, -1};
     static const int taken[] = {1, 1, 0, 1, 0, 1};
@@ -900,7 +1059,7 @@ static void test_times(void) {
     EQ(pion_ffmpeg_reader_close(r), 0);
 
     // 44.1 kHz mono into an encoder that is given the rate it takes.
-    int64_t only[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 44100, 1, 0};
+    int64_t only[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 44100, 1, 0};
     w = writer(at(path, "s.wav"), NAMES("\0\0\0\0\0\0"), only);
     CHECK(w > 0);
     EQ(pion_ffmpeg_writer_audio(w, 0, rgba, 3), PION_FFMPEG_E_BAD_ARG);
@@ -1005,7 +1164,7 @@ static void test_transcode(void) {
         return;
     }
     char from[512], to[512], names[256], codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, DW, DH, FPS, 1, 2000000, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, DW, DH, FPS, 1, 2000000, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     const char *options = strcmp(encoder, "h264_mf") == 0 ? "hw_encoding=0" : "";
     if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
         fprintf(stderr, "this FFmpeg has no encoder %s\n", encoder);
@@ -1691,7 +1850,7 @@ static void test_float_sound(void) {
         {NAMES("flac\0\0\0\0\0flac\0"), 1.2e-7, 1}, // of 24 bits
         {NAMES("wav\0\0\0\0\0pcm_s16le\0"), 1.6e-5, 1},
     };
-    int64_t w_cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, RATE, 2, 0, 0, 1};
+    int64_t w_cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, RATE, 2, 0, 0, 1};
     int64_t info[9];
     for (int f = 0; f < 3; f++) {
         uint8_t *file = NULL, *out = NULL;
@@ -2983,7 +3142,7 @@ static void test_join(void) {
     unload(m);
 
     // What does not fit is refused before anything is written.
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W * 2, H, FPS, 1, 0, 1, 0, 0, 1, 0, 0, RATE, 2, 0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W * 2, H, FPS, 1, 0, 1, 0, 0, 1, 0, 0, 0, 0, RATE, 2, 0};
     static uint8_t rgba[W * 2 * H * 4], pcm[PER * 4];
     static const struct {
         int width, audio, rate;
@@ -3230,7 +3389,7 @@ static void test_cancel(void) {
 static void test_copy_sound(void) {
     static const char *const from[] = {"p.wav", "p.mka"};
     char path[512], out[512];
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, RATE, 2, 0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, RATE, 2, 0};
     static int16_t pcm[PER * 2];
     for (int k = 0; k < 2; k++) {
         int64_t w = k == 0 ? writer(at(path, from[k]), NAMES("\0\0\0\0\0pcm_s16le\0"), cfg)
@@ -4653,7 +4812,7 @@ static void test_flood(void) {
 // Four channels are not always the same four.
 static void test_speakers(void) {
     char a[512], b[512], out[512];
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, RATE, 4, 0}, actual = 0, len = 0;
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, RATE, 4, 0}, actual = 0, len = 0;
     static uint8_t pcm[PER * 8];
     int64_t w = writer(at(a, "four.wav"), NAMES("\0\0\0\0\0pcm_s16le\0"), cfg);
     CHECK(w > 0);
@@ -4757,7 +4916,7 @@ static const int TRACK_CHANNELS[TRACKS] = {2, 1, 1};
 static int16_t level(int track) { return (int16_t)(1000 * (track + 1)); }
 
 static void make_tracks(const char *path, const char *names, int64_t names_len, int index_first) {
-    int64_t cfg[] = {1,     W, H, FPS, 1, 1000000, 1, index_first, 1, TRACKS, 0, 0, // a tag of the video
+    int64_t cfg[] = {1,     W, H, FPS, 1, 1000000, 1, index_first, 1, TRACKS, 0, 0, 0, 0, // a tag of the video
                      48000, 2, 0, 2,   0,                                           // tags of each track
                      32000, 1, 0, 1,   0, 44100,   1, 0,           0, 0};
     static uint8_t rgba[W * H * 4];
@@ -4979,7 +5138,7 @@ static const int64_t ABOUT_CELLS[] = {3, 3, 0, 900000, 500000, 1000000, 1000000,
 
 // Two seconds of pictures, unless `sound`, and of silence, described as above.
 static int64_t described(const char *path, const char *names, int64_t names_len, int sound, const uint8_t *cover, int64_t len) {
-    int64_t cfg[] = {!sound, W, H, FPS, 1, 0, 1, 0, 0, 1, 0, 0, 48000, 2, 0, 0, 0};
+    int64_t cfg[] = {!sound, W, H, FPS, 1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 48000, 2, 0, 0, 0};
     int64_t w = pion_ffmpeg_writer_open(path, (int64_t)strlen(path), names, names_len, cfg, NAMES(ABOUT), ABOUT_CELLS, cover, len);
     if (w <= 0) {
         return w;
@@ -5794,6 +5953,7 @@ int main(void) {
     test_lossless();
     test_upright();
     test_hdr();
+    test_deep_color();
     test_lossy();
     test_no_index();
     test_damaged();

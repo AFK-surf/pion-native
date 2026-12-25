@@ -32,6 +32,7 @@ extern "C" {
 #define PION_FFMPEG_E_STATE       (-10007) // a writer that is finished or that failed before
 #define PION_FFMPEG_E_BAD_OPTION  (-10008) // an encoder option the encoder does not have
 #define PION_FFMPEG_E_NOMEM       (-10009)
+#define PION_FFMPEG_E_NO_DEPTH    (-10013) // HDR, and the encoder or the pixel format named has less than 10 bits a colour
 #define PION_FFMPEG_E_NO_TEXT     (-10012) // subtitles that are pictures, or that nothing here can read as text
 #define PION_FFMPEG_E_BAD_COVER   (-10011) // the cover is no JPEG or PNG picture
 #define PION_FFMPEG_E_VERSION     (-10010) // a library has another major version than the headers; strerror names it
@@ -64,6 +65,12 @@ extern "C" {
 #define PION_FFMPEG_KIND_AUDIO    2
 #define PION_FFMPEG_KIND_SUBTITLE 3
 
+// Pictures are RGBA: 4 bytes a pixel, or where a configuration says DEEP or WIDE 8, as 16-bit numbers in the order of
+// the machine (little-endian on every one that this runs on). How their colours are to be read:
+#define PION_FFMPEG_TRANSFER_SDR  0
+#define PION_FFMPEG_TRANSFER_PQ   1 // HDR10: SMPTE ST 2084, BT.2020
+#define PION_FFMPEG_TRANSFER_HLG  2 // ARIB STD-B67, BT.2020
+
 // What is not known in an int64 cell.
 #define PION_FFMPEG_UNKNOWN INT64_MIN
 
@@ -95,7 +102,8 @@ void pion_ffmpeg_free(void *p);
 #define PION_FFMPEG_RCFG_TO_SDR   9 // pictures of HDR (PQ, HLG) as those of SDR
 #define PION_FFMPEG_RCFG_HARDWARE 10 // decode pictures with the system's video hardware where it can
 #define PION_FFMPEG_RCFG_FLOAT    11 // samples as 32-bit floats instead of 16-bit integers
-#define PION_FFMPEG_RCFG_CELLS    12
+#define PION_FFMPEG_RCFG_DEEP     12 // pictures with 16 bits a colour
+#define PION_FFMPEG_RCFG_CELLS    13
 
 // Opens a file (only FFmpeg's `file` protocol, also for whatever the file refers to), or a copy of
 // `data` (no protocol at all). Returns a handle or a negative status.
@@ -129,7 +137,7 @@ int32_t pion_ffmpeg_reader_info(int64_t h, int64_t *info, char *format);
 
 // info[15]: kind, width, height, frame rate num / den, sample aspect ratio num / den (0 = unknown),
 // clockwise rotation in degrees to show the picture upright (0..359), sample rate, channels,
-// duration (us) or UNKNOWN, bit rate, attached picture (0 / 1), default (0 / 1), HDR (0 / 1).
+// duration (us) or UNKNOWN, bit rate, attached picture (0 / 1), default (0 / 1), PION_FFMPEG_TRANSFER_*.
 // `codec` and `pixel_format` take NAME_CAP bytes each.
 int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char *codec, char *pixel_format);
 
@@ -176,7 +184,9 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 #define PION_FFMPEG_WCFG_TRACKS    9 // audio streams: ACFG_CELLS for each follow the cells
 #define PION_FFMPEG_WCFG_SUBTITLES 10 // subtitle streams: SCFG_CELLS for each follow those of the audio streams
 #define PION_FFMPEG_WCFG_VARIABLE  11 // pictures keep the times they are given; the rate is only what to expect
-#define PION_FFMPEG_WCFG_CELLS     12
+#define PION_FFMPEG_WCFG_DEEP      12 // the pictures given have 16 bits a colour
+#define PION_FFMPEG_WCFG_TRANSFER  13 // what they are, for the file to say: PION_FFMPEG_TRANSFER_*
+#define PION_FFMPEG_WCFG_CELLS     14
 #define PION_FFMPEG_ACFG_RATE      0
 #define PION_FFMPEG_ACFG_CHANNELS  1
 #define PION_FFMPEG_ACFG_BITRATE   2
@@ -207,7 +217,7 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *names, int64_t names_len,
                                 const int64_t *cfg, const char *text, int64_t text_len, const int64_t *cells,
                                 const uint8_t *cover, int64_t cover_len);
-// Encodes one picture of exactly width * height * 4 bytes. `pts_us` < 0 places it one frame after the last;
+// Encodes one picture of exactly width * height * 4 bytes, or * 8 with WCFG_DEEP. `pts_us` < 0 places it one frame after the last;
 // otherwise it goes to the nearest frame slot. Returns 1, or 0 when that slot is already taken (dropped).
 int32_t pion_ffmpeg_writer_video(int64_t h, const uint8_t *rgba, int64_t len, int64_t pts_us);
 // Encodes interleaved PCM16 that follows the samples before it in audio stream `track` (0 = the first);
@@ -220,7 +230,8 @@ int32_t pion_ffmpeg_writer_finish(int64_t h);
 int64_t pion_ffmpeg_writer_take(int64_t h, uint8_t **out);
 int32_t pion_ffmpeg_writer_close(int64_t h);
 // One picture (as pion_ffmpeg_writer_video takes it) as a whole file: `format` "jpeg", "png" or "webp" (by libwebp, which
-// not every build has). `quality` from 1 to 100; PNG loses nothing whatever it is. JPEG leaves out alpha. Returns how
+// not every build has). `quality` from 1 to 100; PNG loses nothing whatever it is, and
+// keeps 16 bits a colour where `len` is that of such a picture. JPEG leaves out alpha. Returns how
 // many bytes, and `*out` to free with pion_ffmpeg_free.
 int64_t pion_ffmpeg_encode_image(const uint8_t *rgba, int64_t len, int32_t width, int32_t height, const char *format,
                                  int64_t format_len, int32_t quality, uint8_t **out);
@@ -230,7 +241,7 @@ int64_t pion_ffmpeg_encode_image(const uint8_t *rgba, int64_t len, int32_t width
 #define PION_FFMPEG_FCFG_INPUTS  0
 #define PION_FFMPEG_FCFG_THREADS 1
 #define PION_FFMPEG_FCFG_FILES   2
-#define PION_FFMPEG_FCFG_FLOAT   3 // sound comes out as 32-bit floats
+#define PION_FFMPEG_FCFG_WIDE    3 // what comes out: WIDE_SOUND = as 32-bit floats | WIDE_PICTURES = with 16 bits a colour
 #define PION_FFMPEG_FCFG_CELLS   4
 #define PION_FFMPEG_FIN_KIND     0 // KIND_VIDEO or KIND_AUDIO
 #define PION_FFMPEG_FIN_WIDTH    1
@@ -239,8 +250,10 @@ int64_t pion_ffmpeg_encode_image(const uint8_t *rgba, int64_t len, int32_t width
 #define PION_FFMPEG_FIN_FPS_DEN  4
 #define PION_FFMPEG_FIN_RATE     5
 #define PION_FFMPEG_FIN_CHANNELS 6
-#define PION_FFMPEG_FIN_FLOAT    7 // the samples given are 32-bit floats
+#define PION_FFMPEG_FIN_WIDE     7 // the samples given are 32-bit floats, the pictures have 16 bits a colour
 #define PION_FFMPEG_FIN_CELLS    8
+#define PION_FFMPEG_WIDE_SOUND    1
+#define PION_FFMPEG_WIDE_PICTURES 2
 
 #define PION_FFMPEG_MAX_INPUTS   64
 #define PION_FFMPEG_MAX_FILES    1024
@@ -260,7 +273,7 @@ int64_t pion_ffmpeg_filter_open(const char *names, int64_t names_len, const int6
 // info[7]: what comes out: kind, width, height, frame rate num / den (0 = not constant), sample rate,
 // channels.
 int32_t pion_ffmpeg_filter_output(int64_t h, int64_t *info);
-// Give one RGBA picture (width * height * 4 bytes) / one block of samples to input `index`. Its size, or rate
+// Give one RGBA picture (width * height * 4 bytes, or * 8) / one block of samples to input `index`. Its size, or rate
 // and channels, must be the configured ones. `pts_us` UNKNOWN = it follows the one before. Returns 1,
 // or 0 when the graph takes nothing more from that input (dropped).
 int32_t pion_ffmpeg_filter_video(int64_t h, int32_t index, const uint8_t *rgba, int64_t len, int32_t width,

@@ -69,7 +69,7 @@ let scripted = aio::Fake::new().io() // or a test writes down what happens
 | `Iocp` | the I/O completion port of Windows for batches, and a thread pool for files |
 | `Threads` | a thread for every operation that waits |
 | `Single` | the calling thread alone; nothing runs in the background |
-| `Fibers` | an experiment on Linux: many tasks on one thread, and io_uring for everything that waits |
+| `Fibers` | an experiment on Linux: many tasks on one thread, or on several with `cores=`, and io_uring for everything that waits |
 | `Fake` | no kernel, no network, no disk: the test decides what arrives and what finishes first |
 
 Linux has `Uring`, `Epoll` and `Fibers` (x86-64 and arm64), macOS and iOS have `Kqueue`, Windows (10 and later) has `Iocp`, and all of them have
@@ -216,16 +216,23 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
 ```
 
 With this line the server above, not a word of it changed, holds thousands of clients on one thread, and io_uring does all
-its waiting. Every task has a stack of its own and stays on the thread that opened its group. While it waits, others run:
-in a call of this library, and also in Pion's own `Channel`, `Mutex`, `scope` and `sleep_ms`. `Auto` never takes it, and it
-may change or go. What to know before you try it:
+its waiting. Every task has a stack of its own. While it waits, others run: in a call of this library, and also in Pion's
+own `Channel`, `Mutex`, `scope` and `sleep_ms`. `Auto` never takes it, and it may change or go. What to know before you
+try it:
 
-- **One thread does all the work of a group.** Two tasks never compute at the same time; for that open groups on several
-  threads (`spawn`), each with tasks of its own.
-- **Whoever does not wait holds up the others**: a long computation (`io.check()` in it lets them go on), and a C library
+- **By itself it uses one core**: every task runs on the thread that opened its group. `open(.., cores=4)` lets it use up to
+  four, `cores=0` as many as the process may use, by its affinity and by the limit of its container (`cpu.max`), and the
+  program stays the same. The threads come when there is work for them and stay until `shutdown`. It is worth it for thousands
+  of connections, or where each task computes for more than some 10 to 20 µs; [smaller ones](#more-than-one-core) get slower.
+- **A task that has begun stays on its thread**, also with more than one core. When its turn comes a new one goes where the
+  fewest have begun, unless tasks of late were over without ever waiting; and a thread with nothing to do takes one that has
+  not begun from a thread that does not get on. So the connections of a server spread evenly, but not by how busy each one
+  turns out to be: when all who talk happen to be on one core, the others cannot help it.
+- **Whoever does not wait holds up the others on its thread**: a long computation (`io.check()` in it lets them go on), and a C library
   that sleeps, SQLite for instance. Give that a thread (`spawn`) and wait for the answer on a `Channel`; `blocking` does not
   help yet. When one task has kept its thread for 5 seconds, a line on stderr says so.
-- A `#thread_local` value belongs to the thread, so its tasks share it, as they share what a C library keeps there.
+- A `#thread_local` value belongs to the thread, so the tasks there share it, as they share what a C library keeps there. Which
+  tasks those are nobody can tell beforehand, unless there is one core: then it is all of a group.
 - Another task may run wherever yours waits. A `Mutex` keeps them out all the same.
 - A task has 8 MiB of stack, as a thread does, and only what it used takes memory. One that needs more ends the program with
   a message that says so, unless the program handles `SIGSEGV` itself. A single C function whose own variables take more than
@@ -271,8 +278,8 @@ With 5000 clients who talk without a pause:
 | One core, answers a second | 6.8 | 81,000 | 75,000 | 52,000 | 76,000 | 58,000 | 59,000 |
 | One core, the slowest 1% | 7.0 | 52 ms | 56 ms | 180 ms | 52 ms | 181 ms | 81 ms |
 | One core, the slowest 1% | 6.8 | 63 ms | 68 ms | 222 ms | 67 ms | 1201 ms | 88 ms |
-| Two cores, answers a second | 7.0 |  | 121,000 | 110,000 |  | 116,000 | 142,000 |
-| Two cores, answers a second | 6.8 |  | 111,000 | 108,000 |  | 122,000 | 131,000 |
+| Two cores, answers a second | 7.0 |  | 176,000 with `cores=2` | 96,000 |  | 107,000 | 112,000 |
+| Two cores, answers a second | 6.8 |  | 209,000 with `cores=2` | 115,000 |  | 127,000 | 161,000 |
 | Memory, page tables too | 7.0 | 2 MB | 65 MB | 113 MB | 29 MB | 1332 MB | 80 MB |
 | Memory, page tables too | 6.8 | 2 MB | 65 MB | 113 MB | 29 MB | 1332 MB | 80 MB |
 
@@ -293,11 +300,58 @@ Processor time for 4 KB of a file, through the page cache unless it says `direct
 | `direct` write, 32 at a time | 7.0 | 9.3 | 3.7 | 8.9 | 9.0 | 5.6 |
 | `direct` write, 32 at a time | 6.8 | 14.9 | 3.8 | 13.0 | 14.7 | 7.7 |
 
+#### More than one core
+
+The same server with `cores=2` and Zig 0.18-dev `Evented` on the same two cores, answers a second, medians of 30 rounds and
+more on three machines for each kernel. Compare within a row only, since not all of them come from the same machines:
+
+| Clients | Who talks | Linux | `Fibers` | Zig 0.18-dev `Evented` | |
+| --- | --- | --- | --- | --- | --- |
+| 100 | all | 7.0 | 270,000 | 248,000 | 9% more |
+| 100 | all | 6.8 | 309,000 | 276,000 | 7% more |
+| 100 | half of them, drawn at random | 7.0 | 271,000 | 252,000 | 10% more |
+| 100 | half of them, drawn at random | 6.8 | 239,000 | 235,000 | 3% more |
+| 100 | half of them, all on one core | 7.0 | 168,000 | 248,000 | **32% less** |
+| 100 | half of them, all on one core | 6.8 | 152,000 | 235,000 | **33% less** |
+| 5000 | all | 7.0 | 176,000 | 112,000 | 49% more |
+| 5000 | all | 6.8 | 209,000 | 161,000 | 28% more |
+| 5000 | half of them, drawn at random | 7.0 | 218,000 | 193,000 | 12% more |
+| 5000 | half of them, drawn at random | 6.8 | 168,000 | 159,000 | 10% more |
+| 5000 | half of them, all on one core | 7.0 | 134,000 | 199,000 | **33% less** |
+| 5000 | half of them, all on one core | 6.8 | 107,000 | 162,000 | **35% less** |
+
+Half of them, all on one core, is the worst there is: a task that has begun stays where it is, so one core does all the work and
+the other sleeps. Zig moves tasks. Drawn at random is what a program sees as a rule. Where a few clients make most of the work,
+let the handler start new tasks for what it computes: those do go to the other core. Several `Io`s with one core each help only
+if the program itself decides which client goes where.
+
+Small tasks that never wait, all of one `io.all` in a group that is open already, µs for the whole call:
+
+| Tasks | Each computes | Linux | One core | `cores=2` | `cores=4` |
+| --- | --- | --- | --- | --- | --- |
+| 1 | nothing | 7.0 | 0.7 | 1.0 | 1.0 |
+| 1 | nothing | 6.8 | 0.8 | 1.1 | 1.1 |
+| 4 | nothing | 7.0 | 2.4 | 3.6 | 4.6 |
+| 4 | nothing | 6.8 | 2.7 | 3.9 | 3.8 |
+| 16 | nothing | 7.0 | 8.8 | 13.1 | 13.1 |
+| 16 | nothing | 6.8 | 8.8 | 13.2 | 12.8 |
+| 1 | 12 µs | 7.0 | 12.4 | 12.7 | 12.8 |
+| 1 | 12 µs | 6.8 | 12.4 | 12.6 | 12.6 |
+| 2 | 12 µs | 7.0 | 24.4 | 28.2 | 28.1 |
+| 2 | 12 µs | 6.8 | 24.4 | 29.3 | 29.4 |
+| 4 | 12 µs | 7.0 | 48.2 | 42.2 | 42.1 |
+| 4 | 12 µs | 6.8 | 48.2 | 43.1 | 47.5 |
+| 16 | 12 µs | 7.0 | 192 | 152 | 139 |
+| 16 | 12 µs | 6.8 | 192 | 151 | 138 |
+
+So more cores are worth it from some 10 to 20 µs in each task and several of them, or with many connections. A single
+task that is waited for at once, as here, begins on the thread that waits, without waking another one. One that you `start`
+while you compute yourself goes to another core: 20 ms there and 20 ms here take 20 ms together with `cores=2`.
+
 Where it loses:
 
-- **More than one core.** A group is one thread, and one server can do no more than that. Zig's `Evented` spreads its
-  tasks over the cores: with 100 clients on two cores it gives some 1.7 times as many answers. The same goes for reads
-  from memory: 32 tasks share one core, where 32 threads use them all.
+- **More than one core, when those who talk happen to be on one of them**: a third fewer answers than Zig's `Evented`, as in
+  [the table](#more-than-one-core). Small tasks take longer with several cores than with one.
 - **Against a loop by hand** it takes some 7% more with 5000 busy clients, up to 15% more when they are not busy, and
   some 13 KB for each client where that takes nothing.
 - **One small read from memory** costs 0.2 to 0.3 µs more than `pread`, which is a sixth on Linux 6.8 and two fifths

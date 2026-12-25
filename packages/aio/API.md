@@ -100,12 +100,12 @@ The interface itself. Immutable and `Send`: hand it to any function or task.
 ### `Io::open`
 
 ```pion
-pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024) -> Result[Io, IoError]
+pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024, cores~ : Int = 1) -> Result[Io, IoError]
 ```
 
-Opens an implementation. `Auto` takes io_uring where it works, else epoll; `Kqueue` on macOS and iOS, `Iocp` on Windows. `tasks`: how many may run at once, 1 to 32768.
+Opens an implementation. `Auto` takes io_uring where it works, else epoll; `Kqueue` on macOS and iOS, `Iocp` on Windows. `tasks`: how many may run at once, 1 to 32768. `cores`: on how many threads `Fibers` runs them, 1 to 1024; 0 is as many as the program may use (its CPU affinity and the limit of its container, rounded up). The others take no notice of it.
 
-- **Errors**: `Invalid` (`tasks` out of range, or `Scripted`), `Unsupported` (one of another system; on Android every one), `Os` (the system refuses it: no io_uring, descriptors or memory).
+- **Errors**: `Invalid` (`tasks` or `cores` out of range, or `Scripted`), `Unsupported` (one of another system; on Android every one), `Os` (the system refuses it: no io_uring, descriptors or memory).
 
 ### `Io::info`
 

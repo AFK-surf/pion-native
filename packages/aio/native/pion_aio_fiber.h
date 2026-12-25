@@ -1,7 +1,7 @@
-/* Tasks that are no threads: a stack of their own each, on the thread that opened the group. A part of `pion_aio.c`,
- * included once. EXPERIMENT, Linux on x86-64 and arm64.
+/* Tasks that are no threads: a stack of their own each, on the thread that opened the group or on one of those that the Io
+ * has for its other cores (`seat`). A part of `pion_aio.c`, included once. EXPERIMENT, Linux on x86-64 and arm64.
  *
- * A task never leaves its thread. So the thread's own state (Pion's owner of a count, `#thread_local`, what C libraries
+ * A task that has begun never leaves its thread. So the thread's own state (Pion's owner of a count, `#thread_local`, what C libraries
  * keep there) is the right one by itself, and nothing in here needs a lock against another task. What waits hands an entry
  * to the thread's ring and goes on with another task; the ring is asked when none can go on. `pion_aio_waits.h` does the same
  * for what Pion itself waits with. C code that sleeps holds up the whole thread, and `stall_watch` says so. */
@@ -21,16 +21,20 @@ typedef struct {
 } place;
 struct fiber {
   place at;
-  sched *on;
+  _Atomic(sched *) on; /* where it runs; until it begins others may take it */
   task *t, *of;   /* `t_task` and `t_group` while others run; `of`: the task it runs */
-  group *g;
+  group *g, *leaves; /* `leaves`: once its task is over, the group that waits until the closure is gone too */
   void (*run)(void *);
   void *closure;
+#ifdef PION_AIO_TESTING
+  int lone;
+#endif
   fiber *next;    /* ready ones or idle ones */
   fiber *posted;  /* woken by another thread */
-  fiber *all;     /* every one made on this thread */
+  fiber *before, *behind; /* `here`: those that run a task on this thread */
   int32_t res, in_ring;
   int32_t queued;
+  int32_t waited; /* the task has given up its turn once */
   int32_t firm;   /* what it waits for runs to its end, also when the task is canceled */
   char *stack;
   void *shadow;   /* of the sanitizers */
@@ -38,20 +42,23 @@ struct fiber {
 struct sched {
   ring r;
   int wake_fd, armed;
-  int32_t groups, unasked, nidle, nall;
+  int32_t groups, unasked, nidle;
   int32_t nready, owed;         /* so many can go on; so many do before the ring has to be asked again */
   int64_t write_rest, write_watch; /* no write is done at once before the first, see `file_at_once` */
   int32_t far;                  /* the kernel tells of more at once than a turn has room for */
   _Atomic(fiber *) posted;
+  _Atomic int32_t posting;      /* threads that still use this one's `wake_fd` for that */
   _Atomic int32_t told;         /* another thread canceled something here */
-  _Atomic int32_t busy;         /* tasks that are not over, while one runs; 0: the thread waits in the ring */
+  _Atomic int32_t busy;         /* tasks that have begun here, or are about to, and are not over */
+  _Atomic int32_t asleep;       /* in the ring */
   _Atomic int64_t beat;
   sched *next;                  /* all of them, for `stall_watch`, which owns the rest of this line and the next */
   int64_t seen;
   int32_t still;
   void *alt;                    /* the stack for `out_of_stack` */
   fiber first, *cur;            /* first: what the thread did before, on its own stack */
-  fiber *ready, *ready_last, *idle, *all;
+  fiber *ready, *ready_last, *idle, *here;
+  seat *seats;                  /* one for each Io with more cores that has a group here */
   int64_t switches, enters;
 };
 #ifndef FIBER_ROOM
@@ -132,7 +139,9 @@ static void fiber_ready(fiber *f) {
   else s->ready = f;
   s->ready_last = f;
 }
-static void fiber_landed(fiber *me) {
+/* A stack that was idle may come back on another thread. These are no part of whoever calls them: the compiler would keep
+ * where a thread's own things are, from before. */
+static JUMP void fiber_landed(fiber *me) {
 #if defined(__SANITIZE_ADDRESS__)
   __sanitizer_finish_switch_fiber(me->shadow, NULL, NULL);
 #endif
@@ -140,7 +149,7 @@ static void fiber_landed(fiber *me) {
   t_group = me->g;
 }
 #if defined(__SANITIZE_ADDRESS__)
-/* `fiber_go` runs on while what the sanitizer has for this stack goes, so it must have nothing there. */
+/* These run on while what the sanitizer has for this stack goes, so they must have nothing there. */
 #define PLAIN __attribute__((noinline, no_sanitize_address))
 static __attribute__((noinline)) void own_stack(void **low, size_t *n) {
   pthread_attr_t a;
@@ -176,7 +185,10 @@ static PLAIN void fiber_go(sched *s, fiber *to, int over) {
   fiber_jump(&me->at, &to->at);
   fiber_landed(me);
 }
-static void sched_ask(sched *s, int wait);
+static void sched_ask(sched *s, int64_t wait);
+static int fresh_begin(sched *s);
+static void sched_idle(sched *s);
+static void sched_busy(sched *s);
 /* As with a batch: the ring is asked each turn, but not while a turn's worth can go on already. What it tells of is read
  * by the kernel then and there, and read long before its answer it costs a packet more. Yet once twice as many went on as
  * it told of last, it is asked: whoever answers fast would else go round and round. */
@@ -184,10 +196,24 @@ static int has_enough(sched *s) { return s->nready + (int32_t)ring_ready(&s->r) 
 static void sched_look(sched *s) {
   if (++s->unasked >= TURN && !has_enough(s)) sched_ask(s, 0);
 }
+static void is_brief(io_t *io, int32_t yes) {
+  if (atomic_load_explicit(&io->brief, memory_order_relaxed) != yes) atomic_store_explicit(&io->brief, yes, memory_order_relaxed);
+}
 /* The running one stops here until somebody calls `fiber_ready` for it. */
-static void fiber_next(sched *s, int over) {
+static PLAIN void fiber_next(sched *s, int over) {
   sched_look(s);
-  while (!s->ready) sched_ask(s, 1);
+  if (!s->cur->waited && !over) {
+    s->cur->waited = 1;
+    if (s->cur->of) is_brief(s->cur->of->io, 0);
+  }
+  if (s->seats) {
+    fresh_begin(s);
+    if (!s->ready) {
+      do sched_idle(s); while (!s->ready && !fresh_begin(s));
+      sched_busy(s);
+    }
+  }
+  while (!s->ready) sched_ask(s, FOREVER);
   fiber *f = s->ready;
   s->ready = f->next;
   f->queued = 0;
@@ -200,7 +226,7 @@ static void fiber_park(sched *s) { fiber_next(s, 0); }
 static void fiber_turn(void) {
   sched *s = t_sched;
   sched_look(s);
-  if (!s->ready) return;
+  if (!s->ready && !(s->seats && fresh_begin(s))) return;
   fiber_ready(s->cur);
   fiber_park(s);
 }
@@ -226,13 +252,21 @@ static void fiber_resume(fiber *f) {
   if (f->in_ring) op_cancel(f); /* it only waits for the time there */
   else fiber_ready(f);
 }
+static void fiber_post(sched *s, fiber *f) {
+  atomic_fetch_add(&s->posting, 1); /* once it is on the list that thread may go on, and be over, before it was woken */
+  fiber *had = atomic_load(&s->posted);
+  do f->posted = had; while (!atomic_compare_exchange_weak(&s->posted, &had, f));
+#ifdef PION_AIO_TESTING
+  if (atomic_load(&g_post_gap)) usleep((useconds_t)atomic_load(&g_post_gap));
+#endif
+  if (!had) poke(s->wake_fd); /* else whoever came first does it, and the thread takes them all */
+  atomic_fetch_sub(&s->posting, 1);
+}
 /* Whoever wakes one this way does it once for each time that one stops, see `parked`. */
 static void fiber_wake(fiber *f) {
   sched *s = f->on;
   if (s == t_sched) { fiber_resume(f); return; }
-  f->posted = atomic_load(&s->posted);
-  while (!atomic_compare_exchange_weak(&s->posted, &f->posted, f)) {}
-  poke(s->wake_fd);
+  fiber_post(s, f);
 }
 static void sched_posted(sched *s, const fiber *but) {
   for (fiber *f = atomic_exchange(&s->posted, NULL), *next; f; f = next) {
@@ -242,13 +276,15 @@ static void sched_posted(sched *s, const fiber *but) {
 }
 /* Called by whoever cancels, with the Io's lock held. */
 static void fiber_tell(task *t) {
-  if (t->fib->on == t_sched) fiber_cancel(t->fib);
+  sched *s = t->fib->on;
+  if (s == t_sched) fiber_cancel(t->fib);
   else {
-    atomic_store(&t->fib->on->told, 1);
-    poke(t->fib->on->wake_fd);
+    atomic_store(&s->told, 1);
+    poke(s->wake_fd);
   }
 }
-static void sched_ask(sched *s, int wait) {
+/* `wait`: so long until something came, at most, in ns; 0 not at all. */
+static void sched_ask(sched *s, int64_t wait) {
   ring *r = &s->r;
   s->unasked = 0;
   if (!s->armed) {
@@ -262,10 +298,10 @@ static void sched_ask(sched *s, int wait) {
   unsigned told = ring_ready(r);
   int later = has_enough(s); /* then the kernel only takes what is new */
   if (!r->broken && (r->tail != r->sent || !told || !later)) {
-    int32_t sleeps = !told && wait, busy = atomic_load_explicit(&s->busy, memory_order_relaxed);
-    if (sleeps) atomic_store_explicit(&s->busy, 0, memory_order_relaxed);
-    r->broken = ring_enter(r, sleeps, -1, later ? 0 : IORING_ENTER_GETEVENTS);
-    if (sleeps) atomic_store_explicit(&s->busy, busy, memory_order_relaxed);
+    int32_t sleeps = !told && wait;
+    if (sleeps) atomic_store_explicit(&s->asleep, 1, memory_order_relaxed);
+    r->broken = ring_enter(r, sleeps, wait == FOREVER ? -1 : wait, later ? 0 : IORING_ENTER_GETEVENTS);
+    if (sleeps) atomic_store_explicit(&s->asleep, 0, memory_order_relaxed);
     s->enters++;
     told = ring_ready(r);
     if (!later) {
@@ -281,7 +317,7 @@ static void sched_ask(sched *s, int wait) {
       s->armed = 0;
       drain(s->wake_fd);
       sched_posted(s, NULL);
-      for (fiber *f = atomic_exchange(&s->told, 0) ? s->all : NULL; f; f = f->all)
+      for (fiber *f = atomic_exchange(&s->told, 0) ? s->here : NULL; f; f = f->behind)
         if (f->in_ring && f->of && (atomic_load(&f->of->cancel) == 1 || atomic_load(&f->of->io->closing))) fiber_cancel(f);
     } else if (c.user_data) {
       fiber *f = (fiber *)(uintptr_t)c.user_data;
@@ -532,7 +568,7 @@ static void *stall_watch(void *v) {
     for (sched *s = g_watched; s; s = s->next) {
       int64_t beat = atomic_load_explicit(&s->beat, memory_order_relaxed);
       int32_t busy = atomic_load_explicit(&s->busy, memory_order_relaxed);
-      s->still = busy && beat == s->seen ? s->still + 1 : 0;
+      s->still = busy && !atomic_load_explicit(&s->asleep, memory_order_relaxed) && beat == s->seen ? s->still + 1 : 0;
       s->seen = beat;
       if (s->still != FIBER_STALL) continue;
       atomic_fetch_add(&g_stalls, 1);
@@ -554,38 +590,94 @@ static void watch_begin(void) {
 }
 
 /* ---- Tasks ---- */
+static void fresh_add(seat *v, fiber *f, int waits);
+static void task_gone(group *g);
+static fiber *g_stacks; /* of nobody, under `g_watch_lock`: tasks may begin on one thread and end on another */
+#ifdef PION_AIO_TESTING
+int32_t pion_aio_test_stacks(void);
+int32_t pion_aio_test_stacks(void) {
+  int32_t n = 0;
+  pthread_mutex_lock(&g_watch_lock);
+  for (const fiber *f = g_stacks; f; f = f->next) n++;
+  pthread_mutex_unlock(&g_watch_lock);
+  return n;
+}
+#endif
+static void fiber_free(fiber *f) {
+#if defined(__SANITIZE_THREAD__)
+  __tsan_destroy_fiber(f->shadow);
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+  __asan_unpoison_memory_region(f->stack, FIBER_STACK); /* it ends in the middle; GCC 11 keeps that for the next `mmap` */
+#endif
+  munmap(f->stack, FIBER_STACK);
+  free(f);
+}
 static void fiber_back(sched *s, fiber *f) {
+  if (s->seats && s->nidle >= 2 * FIBER_WARM) { /* for the thread that lacks them */
+    pthread_mutex_lock(&g_watch_lock);
+    for (; s->nidle > FIBER_WARM; s->nidle--) {
+      fiber *x = s->idle;
+      s->idle = x->next;
+      x->next = g_stacks;
+      g_stacks = x;
+    }
+    pthread_mutex_unlock(&g_watch_lock);
+  }
   s->nidle++;
   f->next = s->idle;
   s->idle = f;
 }
-static void fiber_main(void) {
+/* One task, until the stack is somebody else's. `JUMP`: a part of nobody, since the compiler would keep where the thread's
+ * own things are (arm64 has that in a register), and this stack may come back on another thread. So nothing in here uses
+ * any of them behind `fiber_next`. */
+static JUMP void fiber_once(void) {
   sched *s = t_sched;
   fiber *me = s->cur;
-  fiber_landed(me);
-  for (;;) { /* once for each task that gets this stack */
-    me->run(me->closure);
-    pion_rc_dec(me->closure); /* the task itself ended in there (`pion_aio_task_end`) */
-    me->closure = NULL;
+  me->waited = 0;
+  me->before = NULL;
+  if ((me->behind = s->here)) s->here->before = me;
+  s->here = me;
+  me->run(me->closure);
+  pion_rc_dec(me->closure); /* the task itself ended in there (`pion_aio_task_end`) */
+  me->closure = NULL;
+  if (me->before) me->before->behind = me->behind;
+  else s->here = me->behind;
+  if (me->behind) me->behind->before = me->before;
+  group *g = me->leaves;
+  me->leaves = NULL;
+  if (g) task_gone(g); /* from here on the group may be over, on another thread too */
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
-    if (s->nidle >= FIBER_WARM) { /* what is below here is of no use to anybody */
-      uintptr_t low = (uintptr_t)me->stack + FIBER_GUARD, page = (uintptr_t)sysconf(_SC_PAGESIZE); /* up to 64 KiB on arm64 */
-      uintptr_t here = ((uintptr_t)__builtin_frame_address(0) - 4096) & ~(page - 1); /* what runs now needs less than that */
+  if (s->nidle >= FIBER_WARM) { /* what is below here is of no use to anybody */
+    uintptr_t low = (uintptr_t)me->stack + FIBER_GUARD, page = (uintptr_t)sysconf(_SC_PAGESIZE); /* up to 64 KiB on arm64 */
+    uintptr_t here = ((uintptr_t)__builtin_frame_address(0) - 4096) & ~(page - 1); /* what runs now needs less than that */
 #ifdef PION_AIO_TESTING
-      volatile uint64_t mark = 0x5afe5afe; /* a wrong page size would have the system round up, over what still runs here */
+    volatile uint64_t mark = 0x5afe5afe; /* a wrong page size would have the system round up, over what still runs here */
 #endif
-      int e = madvise((void *)low, here - low, MADV_DONTNEED);
+    int e = madvise((void *)low, here - low, MADV_DONTNEED);
 #ifdef PION_AIO_TESTING
-      if (e || mark != 0x5afe5afe) abort();
+    if (e || mark != 0x5afe5afe) abort();
 #endif
-      (void)e;
-    }
-#endif
-    fiber_back(s, me);
-    fiber_next(s, 1); /* comes back as another task */
+    (void)e;
   }
+#endif
+  fiber_back(s, me);
+  fiber_next(s, 1); /* comes back as another task */
+}
+static void fiber_main(void) {
+  fiber_landed(t_sched->cur);
+  for (;;) fiber_once();
 }
 static fiber *fiber_new(sched *s) {
+  if (!s->idle && s->seats) {
+    pthread_mutex_lock(&g_watch_lock);
+    for (fiber *x; s->nidle < FIBER_WARM && (x = g_stacks); s->nidle++) {
+      g_stacks = x->next;
+      x->next = s->idle;
+      s->idle = x;
+    }
+    pthread_mutex_unlock(&g_watch_lock);
+  }
   fiber *f = s->idle;
   if (f) {
     s->idle = f->next;
@@ -600,7 +692,6 @@ static fiber *fiber_new(sched *s) {
     }
     madvise(m, FIBER_STACK, MADV_NOHUGEPAGE); /* else each one could take 2 MiB */
     f->stack = m;
-    f->on = s;
     void **top = (void **)(void *)(m + FIBER_STACK) - 2;
 #ifdef __x86_64__
     *--top = NULL; /* where a caller would be */
@@ -609,23 +700,30 @@ static fiber *fiber_new(sched *s) {
 #if defined(__SANITIZE_THREAD__)
     f->shadow = __tsan_create_fiber(0);
 #endif
-    f->all = s->all;
-    s->all = f;
   }
+  atomic_store(&f->on, s);
   return f;
 }
 static void fiber_give(fiber *f, task *t) {
   f->of = f->t = t;
   f->g = NULL;
   t->fib = f;
-  atomic_fetch_add_explicit(&f->on->busy, 1, memory_order_relaxed);
 }
-/* It begins when the caller waits next. The closure's counts stay this thread's own. */
-static void fiber_start(fiber *f, void *run, void *closure) {
+/* It begins when the caller waits next, or somewhere else before that. Where it can only begin on this thread, the counts
+ * of its closure stay this thread's own. */
+static void fiber_start(fiber *f, void *run, void *closure, int waits) {
   f->at.fp = fp_now(); /* as a thread takes it from the one that starts it */
   f->run = (void (*)(void *))(uintptr_t)run;
   f->closure = closure;
+  if (f->of->in->at) {
+    pion_enter_mt();
+    pion_rc_freeze(closure); /* by now: who takes it from here cannot, while this thread goes on */
+    pion_rc_inc(closure);
+    fresh_add(f->of->in->at, f, waits);
+    return;
+  }
   pion_rc_inc(closure);
+  atomic_fetch_add_explicit(&f->on->busy, 1, memory_order_relaxed);
   fiber_ready(f);
 }
 static int32_t sched_enter(void) {
@@ -641,7 +739,7 @@ static int32_t sched_enter(void) {
     if (!sigaltstack(NULL, &had) && (had.ss_flags & SS_DISABLE) && (s->alt = malloc(ALT_STACK)))
       sigaltstack(&(stack_t){.ss_sp = s->alt, .ss_size = ALT_STACK}, NULL);
     s->cur = &s->first;
-    s->first.on = s;
+    atomic_store(&s->first.on, s);
 #if defined(__SANITIZE_THREAD__)
     s->first.shadow = __tsan_get_current_fiber();
 #endif
@@ -665,22 +763,16 @@ static void sched_exit(void) {
   pthread_mutex_lock(&g_watch_lock);
   for (sched **at = &g_watched; *at; at = &(*at)->next)
     if (*at == s) { *at = s->next; break; }
+  fiber *left = g_watched ? NULL : g_stacks;
+  if (left) g_stacks = NULL;
   pthread_mutex_unlock(&g_watch_lock);
+  for (fiber *next; left; left = next) { next = left->next; fiber_free(left); }
+  while (atomic_load(&s->posting)) sched_yield(); /* `fiber_post` */
   if (s->alt) sigaltstack(&(stack_t){.ss_flags = SS_DISABLE}, NULL);
   free(s->alt);
   ring_close(&s->r);
   close(s->wake_fd);
-  for (fiber *f = s->all, *next; f; f = next) {
-    next = f->all;
-#if defined(__SANITIZE_THREAD__)
-    __tsan_destroy_fiber(f->shadow);
-#endif
-#if defined(__SANITIZE_ADDRESS__)
-    __asan_unpoison_memory_region(f->stack, FIBER_STACK); /* it ends in the middle; GCC 11 keeps that for the next `mmap` */
-#endif
-    munmap(f->stack, FIBER_STACK);
-    free(f);
-  }
+  for (fiber *f = s->idle, *next; f; f = next) { next = f->next; fiber_free(f); }
   t_sched = NULL;
   free(s);
 }

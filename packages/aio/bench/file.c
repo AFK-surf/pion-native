@@ -105,7 +105,7 @@ int main(int c, char **v) {
       ring_seen(&r, q);
     }
   } else if (!strcmp(v[1], "pkg-direct")) {
-    int64_t io = pion_aio_open(PION_AIO_AUTO, 8), f = pion_aio_open_file(io, v[6], (int)strlen(v[6]), atoi(v[4]), 0);
+    int64_t io = pion_aio_open(PION_AIO_AUTO, 8, 1), f = pion_aio_open_file(io, v[6], (int)strlen(v[6]), atoi(v[4]), 0);
     uint8_t *b = pages((size_t)bs);
     if (f < 0) return 3;
     do
@@ -116,7 +116,7 @@ int main(int c, char **v) {
              : !strcmp(v[1], "pkg-epoll")  ? PION_AIO_EPOLL
              : !strcmp(v[1], "pkg-single") ? PION_AIO_SINGLE
                                            : PION_AIO_THREADS;
-    int64_t io = pion_aio_open(be, 1024), f = pion_aio_open_file(io, v[6], (int)strlen(v[6]), atoi(v[4]), 0),
+    int64_t io = pion_aio_open(be, 1024, 1), f = pion_aio_open_file(io, v[6], (int)strlen(v[6]), atoi(v[4]), 0),
             b = pion_aio_batch_open(io, qd, bs);
     static pion_aio_done d[256];
     int fly = 0, go = 1;

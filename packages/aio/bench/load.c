@@ -19,7 +19,7 @@ typedef struct {
   int ep;
   int *fds;
   int64_t *t0;
-  char *seen, *got;
+  char *seen, *got, *mute; // mute: answered once, then it says nothing more (HOT)
 } th;
 static void cpus(const char *s, cpu_set_t *c) {
   CPU_ZERO(c);
@@ -55,6 +55,7 @@ static void *client(void *v) {
       for (int i = 0; i < t->n; i++) {
         if (t->seen[i] != 2) continue;
         t->seen[i] = 1;
+        if (t->mute[i]) continue;
         if (rate) {
           q[(qh + ql++) % (conns + 1)] = i;
           continue;
@@ -169,6 +170,47 @@ static long proc_of(int pid, const char *k) {
   if (x) fclose(x);
   return r;
 }
+#include <dirent.h>
+// processor time of each thread of the server, in ticks; the share of the busiest one says how the work was spread
+static int threads_of(int pid, long *id, long *used, int max) {
+  char d[64], f[400], l[600];
+  snprintf(d, sizeof d, "/proc/%d/task", pid);
+  DIR *x = opendir(d);
+  int n = 0;
+  for (struct dirent *e; x && n < max && (e = readdir(x));) {
+    if (e->d_name[0] == '.') continue;
+    snprintf(f, sizeof f, "%s/%s/stat", d, e->d_name);
+    FILE *y = fopen(f, "r");
+    if (y && fgets(l, sizeof l, y)) {
+      char *q = strrchr(l, ')');
+      long a = 0, b = 0;
+      if (q && sscanf(q + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %ld %ld", &a, &b) == 2) id[n] = atol(e->d_name), used[n++] = a + b;
+    }
+    if (y) fclose(y);
+  }
+  if (x) closedir(x);
+  return n;
+}
+static int switches_of(int pid, long *id, long *used, int max) { // how often each thread went to sleep
+  char d[64], f[400], l[256];
+  snprintf(d, sizeof d, "/proc/%d/task", pid);
+  DIR *x = opendir(d);
+  int n = 0;
+  for (struct dirent *e; x && n < max && (e = readdir(x));) {
+    if (e->d_name[0] == '.') continue;
+    snprintf(f, sizeof f, "%s/%s/status", d, e->d_name);
+    FILE *y = fopen(f, "r");
+    if (y && fgets(l, sizeof l, y) && strstr(l, "iou-")) { // a thread of the kernel's for io_uring
+      fclose(y);
+      continue;
+    }
+    while (y && fgets(l, sizeof l, y))
+      if (!strncmp(l, "voluntary_ctxt_switches:", 24)) id[n] = atol(e->d_name), used[n++] = atol(l + 24);
+    if (y) fclose(y);
+  }
+  if (x) closedir(x);
+  return n;
+}
 int main(int c, char **v) {
   if (c < 9) return 2;
   port = atoi(v[1]);
@@ -209,6 +251,7 @@ int main(int c, char **v) {
     t[i].t0 = calloc((size_t)conns, 8);
     t[i].seen = calloc((size_t)conns, 1);
     t[i].got = calloc((size_t)conns, 1);
+    t[i].mute = calloc((size_t)conns, 1);
     t[i].ep = epoll_create1(0);
   }
   int64_t conn0 = 0;
@@ -229,6 +272,55 @@ int main(int c, char **v) {
     x->fds[x->n] = s;
     struct epoll_event e = {.events = EPOLLIN, .data.fd = x->n++};
     epoll_ctl(x->ep, EPOLL_CTL_ADD, s, &e);
+  }
+  if (getenv("HOT") && atoi(getenv("HOT")) == 3) { // any half of them, drawn by SEED
+    srand48(getenv("SEED") ? atol(getenv("SEED")) : 1);
+    for (int i = 0, left = conns / 2; i < conns; i++) {
+      int on = drand48() * (conns - i) < left;
+      left -= on;
+      t[i % nthr].mute[i / nthr] = !on;
+    }
+    fprintf(stderr, "HOT 0 at random, of %d\n", conns / 2);
+  } else if (getenv("HOT")) { // only those go on talking that one thread of the server has
+    usleep(300000);
+    static long id[256], was[256];
+    int kn = switches_of(pid, id, was, 256), *at = calloc((size_t)conns, 4), have[256] = {0};
+    char b[M];
+    memset(b, 'x', M);
+    for (int i = 0; atoi(getenv("HOT")) == 1 && i < conns; i++) { // 2: a thread for each, any half will do
+      int s = t[i % nthr].fds[i / nthr];
+      int best = 0;
+      for (int again = 0, one = 0; !one && again < 8; again++) { // until exactly one thread was awake for it
+        if (write(s, b, M) != M || recv(s, b, M, MSG_WAITALL) != M) DIE("probe");
+        usleep(30);
+        static long id1[256], is[256];
+        int k = switches_of(pid, id1, is, 256), many = 0;
+        long most = 0;
+        if (k != kn) DIE("threads changed");
+        for (int j = 0; j < k; j++) {
+          if (is[j] > was[j]) many++;
+          if (is[j] - was[j] > most) most = is[j] - was[j], best = j;
+          was[j] = is[j];
+        }
+        one = many == 1;
+      }
+      at[i] = best;
+      have[best]++;
+    }
+    int busy = 0, hot = 0;
+    for (int j = 0; j < kn; j++)
+      if (have[j] > have[busy]) busy = j;
+    // half of them talk for every server: where one thread has fewer (a thread for each), others make up for it
+    int on_it = 0, of = conns / 2;
+    for (int i = 0; i < conns; i++) {
+      int on = at[i] == busy && hot < of;
+      hot += on;
+      t[i % nthr].mute[i / nthr] = !on;
+    }
+    on_it = hot;
+    for (int i = 0; i < conns && hot < of; i++)
+      if (t[i % nthr].mute[i / nthr]) t[i % nthr].mute[i / nthr] = 0, hot++;
+    fprintf(stderr, "HOT %d on one thread, of %d\n", on_it, hot);
   }
   int base = getenv("BASE") ? atoi(getenv("BASE")) : 0;
   int64_t begin = now_ns();
@@ -251,12 +343,22 @@ int main(int c, char **v) {
   if (clock_getcpuclockid(pid, &ck)) DIE("clock");
   int64_t w0 = now_ns(), c0 = cpu_ns(ck);
   double n0[3], n1[3];
+  static long i0[256], u0[256], i1[256], u1[256];
+  int k0 = threads_of(pid, i0, u0, 256);
   net(n0);
   int came = atomic_load(&answered);
   atomic_store(&phase, 1);
   usleep((useconds_t)(secs * 1e6));
   atomic_store(&phase, 2);
   int64_t w1 = now_ns(), c1 = cpu_ns(ck);
+  int k1 = threads_of(pid, i1, u1, 256);
+  long most = 0, sum = 0;
+  for (int i = 0; i < k1; i++) {
+    for (int j = 0; j < k0; j++)
+      if (i0[j] == i1[i]) u1[i] -= u0[j];
+    sum += u1[i];
+    if (u1[i] > most) most = u1[i];
+  }
   net(n1);
   uint64_t done = 0, nl = 0;
   int none = conns;
@@ -284,9 +386,9 @@ int main(int c, char **v) {
   }
   printf("rps %.0f p50us %.0f p99us %.0f cpu%% %.0f ns/req %.0f segs/req %.2f "
          "delack/req %.3f rssK %ld pteK %ld thr %ld "
-         "half %.0f all %.0f in %d none %d maxus %.0f\n",
+         "half %.0f all %.0f in %d none %d maxus %.0f most%% %.0f\n",
          done / ((w1 - w0) / 1e9), all[nl / 2] / 1e3, all[nl * 99 / 100] / 1e3, 100.0 * (c1 - c0) / (w1 - w0),
          (double)(c1 - c0) / done, (n1[0] - n0[0]) / done, (n1[1] - n0[1]) / done, rss, pte, nt,
-         t_half ? (t_half - begin) / 1e6 : -1, t_all ? (t_all - begin) / 1e6 : -1, came, none, nl ? all[nl - 1] / 1e3 : -1);
+         t_half ? (t_half - begin) / 1e6 : -1, t_all ? (t_all - begin) / 1e6 : -1, came, none, nl ? all[nl - 1] / 1e3 : -1, sum ? 100.0 * most / sum : -1);
   return 0;
 }

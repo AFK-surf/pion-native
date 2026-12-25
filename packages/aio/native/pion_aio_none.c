@@ -2,7 +2,7 @@
  * depends on the package links there and can say so. No fake either. */
 #include "pion_aio.h"
 #define NO PION_AIO_E_UNSUPPORTED
-int64_t pion_aio_open(int32_t backend, int32_t tasks) { (void)backend, (void)tasks; return NO; }
+int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) { (void)backend, (void)tasks, (void)cores; return NO; }
 int32_t pion_aio_backend(int64_t io) { (void)io; return NO; }
 int32_t pion_aio_reason(int64_t io, void *out, int32_t cap) { (void)io, (void)out, (void)cap; return 0; }
 int32_t pion_aio_shutdown(int64_t io) { (void)io; return NO; }
@@ -10,7 +10,7 @@ int32_t pion_aio_group_enter(int64_t io) { (void)io; return NO; }
 void pion_aio_group_exit(void) {}
 int32_t pion_aio_group_cancel(int64_t io) { (void)io; return NO; }
 int64_t pion_aio_task_new(int64_t io) { (void)io; return NO; }
-int32_t pion_aio_task_start(int64_t task, void *run, const void *cell) { (void)task, (void)run, (void)cell; return NO; }
+int32_t pion_aio_task_start(int64_t task, void *run, const void *cell, int32_t waits) { (void)task, (void)run, (void)cell, (void)waits; return NO; }
 void pion_aio_task_begin(int64_t task) { (void)task; }
 void pion_aio_task_end(void) {}
 void pion_aio_task_cancel(int64_t task) { (void)task; }

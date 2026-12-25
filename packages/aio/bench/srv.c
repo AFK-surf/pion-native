@@ -207,7 +207,7 @@ static void uring(int l, int conns) {
   }
 }
 static void pkg(int be, int port, int conns) {
-  int64_t io = pion_aio_open(be, conns * 2 + 64), l = pion_aio_listen(io, "127.0.0.1", 9, port),
+  int64_t io = pion_aio_open(be, conns * 2 + 64, 1), l = pion_aio_listen(io, "127.0.0.1", 9, port),
           b = pion_aio_batch_open(io, conns + 1024, bufsz);
   static pion_aio_done d[256];
   if (io < 0 || l < 0 || b < 0 || pion_aio_backend(io) != be) DIE("pkg");
@@ -239,7 +239,7 @@ static void pkg(int be, int port, int conns) {
   }
 }
 static void pkgall(int be, int port, int conns) {
-  int64_t io = pion_aio_open(be, conns * 2 + 64), l = pion_aio_listen(io, "127.0.0.1", 9, port),
+  int64_t io = pion_aio_open(be, conns * 2 + 64, 1), l = pion_aio_listen(io, "127.0.0.1", 9, port),
           b = pion_aio_batch_open(io, 2 * conns + 1024, bufsz);
   static pion_aio_done d[256];
   if (io < 0 || l < 0 || b < 0 || pion_aio_backend(io) != be) DIE("pkg");
@@ -287,7 +287,7 @@ static void *dir_one(void *v) {
 /* a thread for each connection, direct calls: what a task of the package does
  */
 static void dir(int port) {
-  int64_t io = pion_aio_open(PION_AIO_THREADS, 64), l = pion_aio_listen(io, "127.0.0.1", 9, port);
+  int64_t io = pion_aio_open(PION_AIO_THREADS, 64, 1), l = pion_aio_listen(io, "127.0.0.1", 9, port);
   pthread_attr_t a;
   pthread_attr_init(&a);
   if (getenv("SMALL")) pthread_attr_setstacksize(&a, 65536);

@@ -29,8 +29,8 @@ fn expect(ok : Bool, what : String) -> Unit {
   }
 }
 
-fn open(w : World, tasks~ : Int = 20000) -> aio::Io {
-  must(aio::Io::open(w, backend=aio::Backend::Fibers, tasks~), "open")
+fn open(w : World, tasks~ : Int = 20000, cores~ : Int = 1) -> aio::Io {
+  must(aio::Io::open(w, backend=aio::Backend::Fibers, tasks~, cores~), "open")
 }
 
 /// Values that many tasks hold and let go of at different times.
@@ -68,7 +68,7 @@ fn counts(io : aio::Io) -> Unit {
   expect(words[0] + words[1] + words[2] + text == "one!two!three!shared 3", "still whole")
 }
 
-/// All of them on one thread, which is that of the group: Pion's thread-local values and those of C are the same for all.
+/// With one core all of them are on one thread, which is that of the group: Pion's thread-local values and those of C are the same for all.
 fn locals(io : aio::Io, w : World) -> Unit {
   let before = count()
   let was = MINE.load()
@@ -355,7 +355,7 @@ fn wait_in(io : aio::Io, l : aio::Listener, port : Int, what : Int) -> Result[Un
 }
 
 /// Whatever a task waits in, a cancel ends it; and a close from another thread ends what waits on that handle.
-fn ends(io : aio::Io, w : World) -> Unit {
+fn ends(io : aio::Io, w : World, cores : Int) -> Unit {
   let l = must(io.listen("127.0.0.1", 0), "listen")
   let port = must(io.port(l), "port")
   let is_over = fn(r : Result[Unit, aio::IoError]) -> Bool { r is Err(aio::IoError::Canceled) }
@@ -407,7 +407,7 @@ fn ends(io : aio::Io, w : World) -> Unit {
   })
   // The end of the whole, by another thread while tasks wait, and by the one whose tasks they are.
   for own in [false, true] {
-    let io = open(w)
+    let io = open(w, cores~)
     scope(w, fn(s) {
       let waits : Channel[Unit] = Channel::new(1)
       if !own {
@@ -437,7 +437,7 @@ fn ends(io : aio::Io, w : World) -> Unit {
 }
 
 /// Ten thousand at once, again and again: nothing may stay behind.
-fn crowd(io : aio::Io, w : World) -> Unit {
+fn crowd(io : aio::Io, w : World, cores : Int) -> Unit {
   let round = fn(n : Int) {
     io.group(fn(g) {
       let all = []
@@ -470,7 +470,9 @@ fn crowd(io : aio::Io, w : World) -> Unit {
   let now = [used(0), used(1), used(2), used(3), used(4)]
   let said = "KB " + was[0].to_string() + " -> " + now[0].to_string() + ", MB of addresses " + was[1].to_string() + " -> " + now[1].to_string() + ", mappings " + was[2].to_string() + " -> " + now[2].to_string() + ", descriptors " + was[3].to_string() + " -> " + now[3].to_string() + ", threads " + now[4].to_string()
   io_println(w, "  " + said)
-  expect(now[0] < was[0] + 3000L && now[1] < was[1] + 100L && now[2] < was[2] + 20L && now[3] == was[3] && now[4] == was[4], "something stayed: " + said)
+  // Which thread keeps how many stacks for later differs from round to round: up to 128 each, of 8 MiB and two mappings.
+  let kept = if cores > 1 { cores.to_int64() * 128L } else { 0L }
+  expect(now[0] < was[0] + 3000L + kept * 8L && now[1] < was[1] + 100L + kept * 8L && now[2] < was[2] + 20L + kept * 2L && now[3] == was[3] && now[4] == was[4], "something stayed: " + said)
 }
 
 fn deep(n : Int) -> Int {
@@ -482,8 +484,49 @@ fn deep(n : Int) -> Int {
   }
 }
 
+fn all(io : aio::Io, world : World, cores : Int) -> Unit {
+  let parts : Array[(String, () -> Unit)] = [
+    ("counts", fn() { counts(io) }),
+    ("channels", fn() { channels(io, world) }),
+    ("mutexes", fn() { mutexes(io, world) }),
+    ("threads", fn() { threads(io, world) }),
+    ("ends", fn() { ends(io, world, cores) }),
+    ("crowd", fn() { crowd(io, world, cores) }),
+  ]
+  if cores == 1 {
+    parts.push(("thread-local values", fn() { locals(io, world) }))
+  }
+  for p in parts {
+    let (name, f) = p
+    let t = clock_monotonic_us()
+    f()
+    io_println(world, name + ": ok, " + ((clock_monotonic_us() - t) / 1000L).to_string() + " ms")
+  }
+}
+
+/// Whoever asks for no more has one thread, on which all tasks run.
+fn unasked(world : World) -> Unit {
+  let io = must(aio::Io::open(world, backend=aio::Backend::Fibers), "open")
+  MINE.store(77)
+  io.group(fn(g) {
+    for _ in 0..<200 {
+      let _ = must(
+        io.concurrent(
+          g,
+          fn() {
+            must(io.sleep(1L), "sleep")
+            expect(MINE.load() == 77, "a task on another thread, and nobody asked for one")
+          },
+        ),
+        "task",
+      )
+    }
+  })
+  must(io.shutdown(), "shutdown")
+}
+
 pub fn main(world : World) -> Int {
-  let io = match aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000) {
+  let io = match aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores=1) {
     Ok(io) => io
     Err(e) => {
       io_println(world, "fibers: left out, " + e.message())
@@ -514,21 +557,21 @@ pub fn main(world : World) -> Int {
     })
     return 0
   }
-  let parts : Array[(String, () -> Unit)] = [
-    ("counts", fn() { counts(io) }),
-    ("thread-local values", fn() { locals(io, world) }),
-    ("channels", fn() { channels(io, world) }),
-    ("mutexes", fn() { mutexes(io, world) }),
-    ("threads", fn() { threads(io, world) }),
-    ("ends", fn() { ends(io, world) }),
-    ("crowd", fn() { crowd(io, world) }),
-  ]
-  for p in parts {
-    let (name, f) = p
-    let t = clock_monotonic_us()
-    f()
-    io_println(world, name + ": ok, " + ((clock_monotonic_us() - t) / 1000L).to_string() + " ms")
-  }
+  all(io, world, 1)
   must(io.shutdown(), "shutdown")
+  for cores in [2, 5] {
+    let io = open(world, cores~)
+    io_println(world, "with " + cores.to_string() + " cores:")
+    all(io, world, cores)
+    must(io.shutdown(), "shutdown")
+  }
+  unasked(world)
+  for cores in [-1, 1025] {
+    expect(aio::Io::open(world, backend=aio::Backend::Fibers, cores~) is Err(aio::IoError::Invalid), "so many cores")
+  }
+  must(
+    must(aio::Io::open(world, backend=aio::Backend::Fibers, cores=0), "as many as there are").shutdown(),
+    "shutdown",
+  )
   0
 }

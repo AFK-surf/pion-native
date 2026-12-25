@@ -1,6 +1,6 @@
 [package]
 name = "seep_blind_host"
-version = "0.1.0"
+version = "0.2.0"
 description = "Native passive-storage host for Seep: streaming S3/WebDAV/mailbox adapters, SQLite row persistence, bounded concurrency, and two-step garbage collection"
 license = "MIT"
 

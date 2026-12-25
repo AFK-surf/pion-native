@@ -29,6 +29,7 @@ extern "C" fn pion_ffmpeg_reader_next(h : Int64, out : Ptr, info : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_tags(h : Int64, index : Int, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_chapters(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_cover(h : Int64, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_hardware(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_reader_seek(h : Int64, pos_us : Int64) -> Int
 extern "C" fn pion_ffmpeg_writer_open(
   path : Ptr,
@@ -293,6 +294,15 @@ pub enum Hdr {
   ToSdr
 }
 
+/// What decodes the pictures.
+#derive(Eq)
+pub enum Hardware {
+  /// FFmpeg's own decoders, on the processor.
+  Off
+  /// The system's video hardware for every stream it takes, FFmpeg's own decoders for the others.
+  Auto
+}
+
 /// What a reader decodes, and into what.
 pub val struct ReadOptions {
   /// Decode pictures: of `video_stream`, or else of the best video stream.
@@ -318,6 +328,9 @@ pub val struct ReadOptions {
   pub upright : Bool
   /// What to make of HDR. Other pictures are the same either way.
   pub hdr : Hdr
+  /// `Auto` takes work off the processor, for large pictures above all. Off, since it is not always faster and
+  /// the hardware's rounding may differ. `Reader::uses_hardware` tells what came of it.
+  pub hardware : Hardware
 }
 
 /// Both streams, pictures and samples as the source has them, but HDR as SDR.
@@ -334,6 +347,7 @@ pub fn read_options() -> ReadOptions {
     threads: 0,
     upright: false,
     hdr: Hdr::ToSdr,
+    hardware: Hardware::Off,
   }
 }
 
@@ -497,6 +511,7 @@ fn read_cells(o : ReadOptions) -> Result[Ptr, FfmpegError] {
     flag(o.upright),
     o.audio_streams.length().to_int64(),
     flag(o.hdr == Hdr::ToSdr),
+    flag(o.hardware == Hardware::Auto),
   ]
   for i in o.audio_streams {
     values.push(i.to_int64())
@@ -713,6 +728,11 @@ pub fn Reader::read_from(self : Reader) -> Result[Option[(Int, Frame)], FfmpegEr
   let stream = unsafe { ptr_read_i64(cell, 72L) }.to_int()
   unsafe { ptr_free(cell) }
   Ok(Some((stream, frame)))
+}
+
+/// Whether the last picture was decoded in hardware. `false` before the first one.
+pub fn Reader::uses_hardware(self : Reader) -> Bool {
+  unsafe { pion_ffmpeg_reader_hardware(self.handle) } == 1
 }
 
 /// Moves to `pos_us` from the start. The next picture is the one shown at that time, wherever the

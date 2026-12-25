@@ -1,0 +1,20 @@
+[package]
+name = "ffmpeg_player"
+version = "0.1.0"
+license = "MIT"
+description = "Local audio and video player for Pion over packages/ffmpeg and packages/ffmpeg_stream: audio-master clock, dual-thread file/bytes decoding, atempo speed control, coalesced accurate seeking, and non-blocking UI frame polling"
+
+[dependencies]
+audio_out = { path = "../audio_out" }
+ffmpeg = { path = "../ffmpeg" }
+ffmpeg_stream = { path = "../ffmpeg_stream" }
+
+[link.linux]
+c_sources = ["native/pion_ffmpeg_player.c"]
+libs = ["pthread"]
+
+[link.macos]
+c_sources = ["native/pion_ffmpeg_player.c"]
+
+[link.windows]
+c_sources = ["native/pion_ffmpeg_player.c"]

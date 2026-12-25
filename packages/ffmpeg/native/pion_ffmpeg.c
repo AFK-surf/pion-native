@@ -6842,14 +6842,9 @@ static void fix_duration(const AVStream *st, AVPacket *pkt) {
     }
 }
 
-// Whether the decoder forgets every earlier picture at this keyframe, so that it can follow another
-// clip. H.264 and HEVC mark pictures as keyframes that do not (recovery points, CRA): decoding may start
-// there, but behind other pictures those are taken for references and shown in the wrong order.
-static int is_clean_break(const AVCodecParameters *par, const AVPacket *pkt) {
+// The NAL unit type of the first slice in a packet of H.264 or HEVC, -1 = there is none.
+static int slice_type(const AVCodecParameters *par, const AVPacket *pkt) {
     int hevc = par->codec_id == AV_CODEC_ID_HEVC;
-    if (!hevc && par->codec_id != AV_CODEC_ID_H264) {
-        return 1;
-    }
     int size_at = hevc ? 21 : 4; // in hvcC / avcC, which start with 1; else Annex B
     int prefixed = par->extradata_size > size_at && par->extradata[0] == 1;
     int len_size = prefixed ? (par->extradata[size_at] & 3) + 1 : 0;
@@ -6859,7 +6854,7 @@ static int is_clean_break(const AVCodecParameters *par, const AVPacket *pkt) {
         int64_t len = 0;
         if (prefixed) {
             if (end - p <= len_size) {
-                return 0;
+                return -1;
             }
             for (int i = 0; i < len_size; i++) {
                 len = len << 8 | *p++;
@@ -6869,20 +6864,31 @@ static int is_clean_break(const AVCodecParameters *par, const AVPacket *pkt) {
                 p++;
             }
             if (end - p <= 3) {
-                return 0;
+                return -1;
             }
             p += 3;
         }
         int type = hevc ? (*p >> 1) & 63 : *p & 31;
-        if (hevc ? type < 32 : type >= 1 && type <= 5) { // the first slice
-            return hevc ? type >= 16 && type <= 20 : type == 5;
+        if (hevc ? type < 32 : type >= 1 && type <= 5) {
+            return type;
         }
         if (len > end - p) {
-            return 0;
+            return -1;
         }
         p += len;
     }
-    return 0;
+    return -1;
+}
+
+// Whether the decoder forgets every earlier picture at this keyframe, so that it can follow another
+// clip. H.264 and HEVC mark pictures as keyframes that do not (recovery points, CRA): decoding may start
+// there, but behind other pictures those are taken for references and shown in the wrong order.
+static int is_clean_break(const AVCodecParameters *par, const AVPacket *pkt) {
+    if (par->codec_id == AV_CODEC_ID_HEVC) {
+        int type = slice_type(par, pkt);
+        return type >= 16 && type <= 20;
+    }
+    return par->codec_id != AV_CODEC_ID_H264 || slice_type(par, pkt) == 5;
 }
 
 // Goes to where `stream` can be read from `to_us` (rel) on, or from its beginning.

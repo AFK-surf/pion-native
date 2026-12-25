@@ -1,8 +1,13 @@
 // The parts of the engine that need no browser: `node --test test/unit.test.mjs`.
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { decoderFor } from '../src/codecs.js';
 import { colourTables, complete, jobParts, LOOKS, placeOf, shapeFilters, uprightSize } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
@@ -438,4 +443,27 @@ test('colour tables stay in studio range and leave plain edits alone', () => {
   }
   const mono = colourTables(complete({ look: 'mono' }, S).parts[0]);
   for (let i = 0; i < 256; i++) assert.deepEqual([mono[256 + i], mono[512 + i]], [128, 128]);
+});
+
+test('build.sh check-patches validates version and headers and fails on mismatch', () => {
+  const webDir = dirname(dirname(fileURLToPath(import.meta.url)));
+  const buildSh = join(webDir, 'build.sh');
+  execFileSync('sh', [buildSh, 'check-patches'], { stdio: 'pipe' });
+
+  const badDir = mkdtempSync(join(tmpdir(), 'ffweb-bad-patch-'));
+  try {
+    writeFileSync(join(badDir, '0001-wrong-ver.patch'), [
+      'FFmpeg-Version: 9.9.9',
+      'Modified-Files: libavcodec/aacenc.c',
+      'Modified-Date: 2026-12-25',
+      'License: LGPL-2.1-or-later',
+      'Reason: test version mismatch',
+      '',
+      '--- a/libavcodec/aacenc.c',
+      '+++ b/libavcodec/aacenc.c',
+    ].join('\n'));
+    assert.throws(() => execFileSync('sh', [buildSh, 'check-patches', badDir], { stdio: 'pipe' }), /version mismatch/);
+  } finally {
+    rmSync(badDir, { recursive: true, force: true });
+  }
 });

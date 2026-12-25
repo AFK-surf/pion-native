@@ -5,6 +5,7 @@ const EIO = 29;
 const EPERM = 63;
 const EINVAL = 28;
 const BLOCK = 1 << 20;
+const WRITE_BUF = 4 * BLOCK;
 
 /** What an export may take up in memory when the browser can keep it nowhere else. */
 export const MEMORY_LIMIT = 1 << 30;
@@ -241,10 +242,34 @@ class PrivateOutput {
 
   size = 0;
   kind = 'private';
+  held = null;
+  heldAt = 0;
+  heldSize = 0;
+
+  flush() {
+    if (this.heldSize === 0) return;
+    const need = this.heldSize;
+    const at = this.heldAt;
+    const written = this.access.write(this.held.subarray(0, need), { at });
+    this.heldAt = at + need;
+    this.heldSize = 0;
+    if (written !== need) throw new DOMException('The disk is full.', 'QuotaExceededError');
+  }
 
   write(bytes, position) {
-    if (this.access.write(bytes, { at: position }) !== bytes.length) {
-      throw new DOMException('The disk is full.', 'QuotaExceededError');
+    this.held ??= new Uint8Array(WRITE_BUF);
+    if (position !== this.heldAt + this.heldSize || this.heldSize + bytes.length > this.held.length) {
+      this.flush();
+      this.heldAt = position;
+    }
+    if (bytes.length >= this.held.length) {
+      if (this.access.write(bytes, { at: position }) !== bytes.length) {
+        throw new DOMException('The disk is full.', 'QuotaExceededError');
+      }
+      this.heldAt = position + bytes.length;
+    } else {
+      this.held.set(bytes, this.heldSize);
+      this.heldSize += bytes.length;
     }
     this.size = Math.max(this.size, position + bytes.length);
   }
@@ -252,12 +277,16 @@ class PrivateOutput {
   settle() {}
 
   async close() {
+    this.flush();
+    this.held = null;
     this.access.flush();
     this.access.close();
     return this.handle.getFile();
   }
 
   async abort() {
+    this.held = null;
+    this.heldSize = 0;
     this.access?.close();
     await this.root.removeEntry(this.name).catch(() => {});
   }

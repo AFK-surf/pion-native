@@ -14,6 +14,8 @@ export const NO_SOUND = -10102;
 export const NO_MEMORY = -10009;
 const IO_ERROR = -29;
 const READER_CELLS = 32; // of numbers for a reader; the core checks that it takes no more
+export const COPY = { NONE: 0, PICTURES: 1, ALL: 2, PARTS: 3 };
+export const CUT = { OK: 0, NO: 1, HIDDEN: 2, LATE: 3, TIMES: 4 };
 
 export class FfmpegError extends Error {
   constructor(code, message, cause) {
@@ -161,7 +163,7 @@ class Ffmpeg {
     const work = jobWork([input.path, target?.path ?? '', o.videoFilters, o.audioFilters], o.parts);
     const cfg = [
       Number(o.decodeOutside), Number(o.encodeOutside), Number(o.video), Number(o.audio),
-      o.width, o.height, o.fpsNum, o.fpsDen, o.videoBitRate, o.audioBitRate, o.threads ?? 1,
+      o.width, o.height, o.fpsNum, o.fpsDen, o.videoBitRate, o.audioBitRate, o.threads ?? 1, o.copy ?? COPY.NONE,
     ];
     try {
       const h = this.withBytes(work.texts, (t, n) =>
@@ -238,6 +240,20 @@ class Reader {
     const { ff } = this;
     const more = ff.check(ff.core._pion_ffmpeg_web_reader_scan(this.handle, ff.cells), [this.file]) === 1;
     return { untilUs: ff.known(0), more };
+  }
+
+  /** Whether stream `index` can be cut `atUs` without encoding; `edge`: 0 end, 1 first start, 2 later start. */
+  cut(index, atUs, edge) {
+    const { ff } = this;
+    const answer = ff.check(ff.core._pion_ffmpeg_web_reader_cut(this.handle, index, BigInt(Math.round(atUs)), edge, ff.cells), [this.file]);
+    return { answer, nearest: [ff.known(0), ff.known(1)] };
+  }
+
+  /** Estimated output bytes of stream `index` in `[startUs, endUs)`, or null if unindexed. */
+  bytes(index, startUs, endUs) {
+    const { ff } = this;
+    const n = Number(ff.core._pion_ffmpeg_web_reader_bytes(this.handle, index, BigInt(Math.round(startUs)), BigInt(Math.round(endUs))));
+    return n < 0 ? null : n;
   }
 
   /** The next sound (`pcm`), or null at the end; packets that are damaged are left out. */

@@ -6,7 +6,7 @@
 #   sh build.sh libs       only the FFmpeg libraries of $VARIANT
 #   sh build.sh link       only dist/ (after `libs`)
 #
-# VARIANT: simd (default) or scalar (no SIMD). Needs sh, curl, tar, xz, make and python3.
+# VARIANT: simd (default) or scalar (no SIMD). Needs sh, curl, tar, xz, patch, make and python3.
 set -eu
 
 FFMPEG_VERSION=8.1.4
@@ -99,15 +99,57 @@ list() { # list <kind> <names>
   for n in "$@"; do printf ' --enable-%s=%s' "$kind" "$n"; done
 }
 
+check_patches() {
+  PATCH_DIR=${1:-$HERE/patches}
+  if [ ! -d "$PATCH_DIR" ]; then
+    return 0
+  fi
+  for p in "$PATCH_DIR"/*.patch; do
+    [ -f "$p" ] || continue
+    ver=$(sed -n 's/^FFmpeg-Version:[[:space:]]*//p' "$p" | head -n 1)
+    files=$(sed -n 's/^Modified-Files:[[:space:]]*//p' "$p" | head -n 1)
+    date=$(sed -n 's/^Modified-Date:[[:space:]]*//p' "$p" | head -n 1)
+    reason=$(sed -n 's/^Reason:[[:space:]]*//p' "$p" | head -n 1)
+    if [ -z "$ver" ] || [ -z "$files" ] || [ -z "$date" ] || [ -z "$reason" ]; then
+      echo "patch missing required headers (FFmpeg-Version, Modified-Files, Modified-Date, Reason): $p" >&2
+      exit 1
+    fi
+    if [ "$ver" != "$FFMPEG_VERSION" ]; then
+      echo "patch version mismatch: $p targets FFmpeg $ver, build.sh uses $FFMPEG_VERSION" >&2
+      exit 1
+    fi
+  done
+}
+
+patch_hash() {
+  python3 -c '
+import glob, hashlib, os, sys
+h = hashlib.sha256()
+h.update(sys.argv[1].encode())
+for p in sorted(glob.glob(os.path.join(sys.argv[2], "*.patch"))):
+    h.update(os.path.basename(p).encode())
+    h.update(b"\0")
+    h.update(open(p, "rb").read())
+print(h.hexdigest())
+' "$FFMPEG_VERSION" "$HERE/patches"
+}
+
 libs() {
+  check_patches
   toolchain
   env_on
   SRC=$BUILD/ffmpeg-$FFMPEG_VERSION
-  if [ ! -d "$SRC" ]; then
+  WANT_PATCH=$(patch_hash)
+  if [ ! -d "$SRC" ] || [ "$(cat "$SRC/.patched" 2>/dev/null || true)" != "$WANT_PATCH" ]; then
     fetch "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz" "$FFMPEG_SHA256" "$BUILD/dl/ffmpeg-$FFMPEG_VERSION.tar.xz"
-    rm -rf "$SRC.part"
+    rm -rf "$SRC" "$SRC.part"
     mkdir -p "$SRC.part"
     tar xJf "$BUILD/dl/ffmpeg-$FFMPEG_VERSION.tar.xz" -C "$SRC.part" --strip-components=1
+    for p in "$HERE/patches"/*.patch; do
+      [ -f "$p" ] || continue
+      patch -p1 -d "$SRC.part" -i "$p"
+    done
+    printf '%s\n' "$WANT_PATCH" >"$SRC.part/.patched"
     mv "$SRC.part" "$SRC"
   fi
   mkdir -p "$PREFIX/obj"
@@ -117,7 +159,7 @@ libs() {
     --cc=emcc --cxx=em++ --ar=emar --ranlib=emranlib --nm=emnm --pkg-config=false \
     --disable-autodetect --disable-programs --disable-doc --disable-debug --disable-stripping --disable-network \
     --disable-everything --disable-avdevice --disable-runtime-cpudetect --disable-pthreads $ARCH_CONF \
-    --extra-cflags="-O3 $ARCH_FLAGS" --optflags=-O3 \
+    --extra-cflags="-O3 $ARCH_FLAGS -ffile-prefix-map=$BUILD/=" --optflags=-O3 \
     --enable-protocol=file --enable-muxer=mp4 --enable-encoder=mpeg4 --enable-encoder=aac --enable-bsf=extract_extradata \
     $(list decoder $DECODERS) $(list demuxer $DEMUXERS) $(list filter $FILTERS) $(list parser $PARSERS) \
     >"$PREFIX/configure.log" 2>&1 || { tail -n 30 "$PREFIX/configure.log" >&2; tail -n 30 ffbuild/config.log >&2; exit 1; }
@@ -134,8 +176,9 @@ link() {
   mkdir -p "$BUILD/link-$VARIANT" "$DIST"
   # What an earlier link left is not to pass for the result of this one.
   rm -f "$DIST/ffmpeg-core.mjs" "$DIST/ffmpeg-core.wasm" "$BUILD/link-$VARIANT/ffmpeg-core.mjs" "$BUILD/link-$VARIANT/ffmpeg-core.wasm"
+  # The names of this machine's folders are not to go into what is given away.
   # shellcheck disable=SC2086
-  emcc -std=gnu11 -O3 -Wall -Wextra -Werror $ARCH_FLAGS -I"$PREFIX/include" -I"$HERE/../native" \
+  emcc -std=gnu11 -O3 -Wall -Wextra -Werror $ARCH_FLAGS -ffile-prefix-map="$BUILD/=" -ffile-prefix-map="$HERE/=" -I"$PREFIX/include" -I"$HERE/../native" \
     -isystem "$BUILD/ffmpeg-$FFMPEG_VERSION" -isystem "$PREFIX/obj" \
     -Wl,--wrap=ff_sws_color_map_generate_static,--wrap=ff_sws_init_scale,--wrap=ff_sws_init_range_convert \
     -Wl,--wrap=realloc,--wrap=posix_memalign \
@@ -152,8 +195,9 @@ link() {
 
 case ${1:-all} in
   toolchain) toolchain ;;
+  check-patches) check_patches "${2:-$HERE/patches}" ;;
   libs) libs ;;
   link) link ;;
   all) libs; link ;;
-  *) echo "usage: sh build.sh [toolchain|libs|link]" >&2; exit 2 ;;
+  *) echo "usage: sh build.sh [toolchain|check-patches|libs|link]" >&2; exit 2 ;;
 esac

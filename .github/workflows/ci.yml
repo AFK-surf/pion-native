@@ -143,6 +143,8 @@ jobs:
           cp "$O/qbe" "$PION_OUT/bin/qbe"
           cp "$O/libpionrt.a" "$O/libpionrt_simd.a" "$PION_OUT/lib/"
           sh "$P/scripts/stage-std.sh" "$P/std" "$PION_OUT/std"
+          mkdir -p "$PION_OUT/share/pion"
+          cp "$P/runtime/pion_wasm_rt_web.mjs" "$PION_OUT/share/pion/"
           cd "$GITHUB_WORKSPACE"
           rm -rf "$P" "$W"
 
@@ -222,57 +224,18 @@ jobs:
           retention-days: 7
           overwrite: true
 
-      # The web runtime of the pinned compiler never changes for one PION_REV: main keeps it in the cache, so that a
-      # warm run asks no GitHub host for it (raw.githubusercontent.com answers 503 now and then).
-      - name: Restore the Pion web runtime
-        id: rt-web
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/pion-wasm-rt-web
-          key: pion-wasm-rt-web-${{ env.PION_REV }}
-
+      # pionc writes the web runtime of its own revision (share/pion/pion_wasm_rt_web.mjs), so nothing is downloaded.
       - name: WebGL2 (wasm32) smoke test in headless Chrome
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           node --check packages/gpu/web/pion_gpu_webgl2.mjs
           node --check packages/gpu/wasm_smoke/run_web.mjs
           node packages/gpu/web/pion_gpu_webgl2_test.mjs
           WASM_OUT="$RUNNER_TEMP/gpu_wasm_smoke.wasm"
-          RT_WEB="$RUNNER_TEMP/pion-wasm-rt-web/pion_wasm_rt_web.mjs"
-          "$PIONC" build --target wasm32 -o "$WASM_OUT" packages/gpu/wasm_smoke
-          # Cold cache: raw.githubusercontent.com, then the contents API (another front end) when it keeps failing.
-          # The file lands under its name only whole and parsed, so a failure leaves nothing for the cache.
-          if [ ! -s "$RT_WEB" ]; then
-            mkdir -p "$(dirname "$RT_WEB")"
-            PART="${RT_WEB%.mjs}.part.mjs"
-            FETCH="curl -fsSL --connect-timeout 5 --max-time 20 --retry 3 --retry-all-errors --retry-delay 2"
-            rm -f "$PART"
-            if ! $FETCH "https://raw.githubusercontent.com/AFK-surf/pion/${PION_REV}/runtime/pion_wasm_rt_web.mjs" -o "$PART" ||
-              ! node --check "$PART"; then
-              echo "::warning title=Pion web runtime::raw.githubusercontent.com failed, trying api.github.com"
-              rm -f "$PART"
-              if ! $FETCH -H "Accept: application/vnd.github.raw" -H "X-GitHub-Api-Version: 2022-11-28" \
-                ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
-                "https://api.github.com/repos/AFK-surf/pion/contents/runtime/pion_wasm_rt_web.mjs?ref=${PION_REV}" -o "$PART" ||
-                ! node --check "$PART"; then
-                rm -f "$PART"
-                echo "::error title=Pion web runtime::could not fetch runtime/pion_wasm_rt_web.mjs at ${PION_REV}"
-                exit 1
-              fi
-            fi
-            mv "$PART" "$RT_WEB"
-          fi
+          RT_WEB="$RUNNER_TEMP/pion_wasm_rt_web.mjs"
+          "$PIONC" build --target wasm32 --emit-web-rt="$RT_WEB" -o "$WASM_OUT" packages/gpu/wasm_smoke
           node packages/gpu/wasm_smoke/run_web.mjs "$RT_WEB" packages/gpu/web/pion_gpu_webgl2.mjs "$WASM_OUT"
-          rm -f "$WASM_OUT"
-
-      - name: Save the Pion web runtime
-        if: github.ref == 'refs/heads/main' && steps.rt-web.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/pion-wasm-rt-web
-          key: pion-wasm-rt-web-${{ env.PION_REV }}
+          rm -f "$WASM_OUT" "$RT_WEB"
 
       - name: Clean worktree
         run: |

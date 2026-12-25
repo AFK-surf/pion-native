@@ -121,7 +121,9 @@ closing a media ends what uses it. These belong to it; `canvas` and `fit` may be
 A higher frame rate than the canvas's loses pictures and a lower one has them repeated, by time. All colours become
 BT.709, each file's by what it says itself; where FFmpeg encodes below 720 lines they are in BT.601, and marked so. The sound is stereo at 48 kHz; a part without any is silent for as long as
 its picture, and where no file has sound the result has none. An `EngineError` that is about one of the files has
-its number as `file`.
+its number as `file`. Once a file is closed, what is made of it ends, except an export, and
+edits that take something of it fail as `closed`; all others go on, `lengthUs` still answers, and `add` may give its
+number to another file. `close` ends what is made of the files together, but not an export; they stay open.
 
 **Errors** are `EngineError`s with a `reason`: `cancelled`, `closed` (the file or the engine), `busy` (an export is
 not done yet), `not-a-video`, `no-decoder`, `no-picture` (the file has none, or none that is whole), `no-sound` (likewise), `bad-edit`,

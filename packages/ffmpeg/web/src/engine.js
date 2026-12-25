@@ -202,7 +202,7 @@ class Media {
     return this.audio?.decodable ?? false;
   }
 
-  /** Whether it needs `media` to be open. */
+  /** Whether `all`, a complete edit of it, needs `media` to be open. */
   uses(media) {
     return media === this;
   }
@@ -337,7 +337,7 @@ class Media {
       },
       tellPlayhead: (us, moving) => engine.player.tell('playhead', { playback, us, moving }),
     });
-    engine.playing.media = this;
+    Object.assign(engine.playing, { media: this, edit: all });
     return engine.playing;
   }
 
@@ -403,7 +403,7 @@ class Media {
   /** Ends what is made of the file, but not an export. */
   close() {
     this.asked?.abort();
-    if (this.engine.playing?.media.uses(this)) this.engine.playing.stop();
+    if (this.engine.playing?.media.uses(this, this.engine.playing.edit)) this.engine.playing.stop();
     const { screen } = this.engine;
     this.closing ??= screen.worker === undefined ? Promise.resolve() : screen.call('close', { media: this.id });
     return this.closing;
@@ -420,11 +420,11 @@ class Reel extends Media {
     if (this.files.size === 0) throw new EngineError({ reason: 'bad-edit', message: 'There is nothing to join.' });
   }
 
-  /** Adds an open file under a number that is not taken. */
+  /** Adds an open file under a number that is not taken, or whose file was closed. */
   add(number, media) {
     this.check();
     const bad = (reason, message) => new EngineError({ reason, message: `file ${number}: ${message}`, file: number });
-    if (!Number.isInteger(number) || number < 0 || this.files.has(number)) throw bad('bad-edit', 'not a number for another file');
+    if (!Number.isInteger(number) || number < 0 || (this.files.get(number)?.closing === null)) throw bad('bad-edit', 'not a number for another file');
     if (!(media instanceof Media) || media.files !== undefined || media.engine !== this.engine) throw bad('bad-edit', 'not a file that this engine opened');
     if (media.closing !== null) throw bad('closed', 'The file is closed.');
     if (!media.stream) throw bad('no-picture', 'The file has no picture.');
@@ -434,12 +434,17 @@ class Reel extends Media {
   }
 
   get file() {
-    return { files: [...this.files].map(([number, media]) => ({ number, ...media.file })), prefer: this.engine.prefer };
+    const files = [...this.files].filter(([, media]) => media.closing === null);
+    return { media: this.id, files: files.map(([number, media]) => ({ number, ...media.file })), prefer: this.engine.prefer };
   }
 
   given(edit) {
+    const { parts } = checked(() => complete(edit, this.durationUs));
+    for (const { file } of parts) {
+      if (this.files.get(file).closing !== null) throw new EngineError({ reason: 'closed', message: `file ${file}: The file is closed.`, file });
+    }
     if ((edit.canvas ?? null) !== null) return edit;
-    const [{ file }] = checked(() => complete(edit, this.durationUs)).parts;
+    const [{ file }] = parts;
     const { stream } = this.files.get(file);
     const { fpsNum, fpsDen } = outputRate(stream);
     return { ...edit, canvas: { ...fitShortSide(uprightSize(stream), 0), fps: fpsNum / fpsDen } };
@@ -449,28 +454,20 @@ class Reel extends Media {
     return parts.some(({ file }) => this.files.get(file).hasSound());
   }
 
-  uses(media) {
-    return media === this || [...this.files.values()].includes(media);
+  uses(media, { parts }) {
+    return media === this || parts.some(({ file }) => this.files.get(file) === media);
   }
 
-  check(needsPicture) {
-    super.check(needsPicture);
-    for (const [number, media] of this.files ?? []) {
-      if (media.closing !== null) throw new EngineError({ reason: 'closed', message: `file ${number}: The file is closed.`, file: number });
-    }
+  /** Also for files that are closed, since their lengths are known. */
+  lengthUs(edit = {}) {
+    return lengthUs(checked(() => complete(edit, this.durationUs)));
   }
 
   peaks() {
     throw new EngineError({ reason: 'failed', message: 'Ask each file for its own.' });
   }
 
-  /** Ends what is made of the files together; they stay open. */
-  close() {
-    this.asked?.abort();
-    if (this.engine.playing?.media === this) this.engine.playing.stop();
-    this.closing ??= Promise.resolve();
-    return this.closing;
-  }
+  // To `close` it is to end what is made of the files together, but not an export; they stay open.
 }
 
 const NOTHING = { streams: [], video: null, audio: null, durationUs: 0, format: '', bitRate: 1 };

@@ -1,322 +1,1147 @@
-import "crypto"
 import "dstate_sync"
 import "fs_ops"
+import "os"
 import "seep"
 import "seep_fs"
 
-/// Owns one working tree and its private SQLite index. Serialize calls on the
-/// owner thread. Store the database outside the synchronized directory.
+///| What a folder does with changes of either side.
+#derive(Eq)
+pub enum Direction {
+  Both
+  ///| Nothing remote reaches the tree; `Status::unshown` counts what differs.
+  SendOnly
+  ///| Local changes stay here, listed as issues until `revert_local`.
+  ReceiveOnly
+}
+
+#derive(Eq)
+pub enum Permissions {
+  ///| All nine permission bits.
+  All
+  ///| Only whether a file can be run.
+  Executable
+}
+
+pub struct Options {
+  pub direction : Direction
+  pub permissions : Permissions
+  ///| Refuse names that Windows cannot store.
+  pub windows_names : Bool
+  ///| Ask before one scan deletes more entries than this, or half of ten or more.
+  pub delete_limit : Int
+  pub rescan_ms : Int64
+  ///| Time between full scans while no watcher works.
+  pub unwatched_rescan_ms : Int64
+  ///| How long replaced and deleted files stay in the trash, `-1` for ever.
+  pub retention_ms : Int64
+  ///| Give local changes no sequence numbers before `caught_up`, so that a restored old index never
+  ///| uses one again. Turn it off for a device that has neither peers nor another store.
+  pub wait_for_peer : Bool
+}
+
+pub fn Options::default() -> Options {
+  Options::{
+    direction: Direction::Both, permissions: Permissions::Executable, windows_names: os::is_windows(), delete_limit: 1000,
+    rescan_ms: 3600000L, unwatched_rescan_ms: 60000L, retention_ms: seep_fs::default_retention_ms(),
+    wait_for_peer: true,
+  }
+}
+
+#derive(Eq)
+pub enum FolderState {
+  Scanning
+  Idle
+  ///| Waits for `caught_up`.
+  Waiting
+  ///| So many deletions wait for `confirm_deletes` or `restore_deletes`.
+  ConfirmDeletes(Int)
+  ///| The root or its marker file is missing. Nothing is read, written or announced.
+  RootMissing
+  ///| The index cannot be written. The host has to be opened again.
+  Broken(String)
+}
+
+#derive(Eq)
+pub enum IssueKind {
+  Io
+  Busy
+  Denied
+  ///| This system cannot store the name.
+  Name
+  ///| Two entries on disk stand for one key.
+  Collision
+  ///| A link that leaves the folder.
+  UnsafeLink
+  ///| Changed here while the folder only receives.
+  LocalChange
+  ///| Downloaded bytes that are not what the version names.
+  Content
+}
+
+pub struct Issue {
+  pub path : String
+  pub kind : IssueKind
+  pub detail : String
+  pub attempts : Int
+}
+
+pub struct Status {
+  pub state : FolderState
+  pub issues : Int
+  ///| Versions the tree does not show, because they wait for content or the folder only sends.
+  pub unshown : Int
+  ///| No watcher works, so changes are found by full scans alone.
+  pub watcher_degraded : Bool
+  ///| Something in the trash is due but cannot be removed.
+  pub trash_blocked : Bool
+}
+
+///| What a job was started for.
+enum Purpose {
+  HashFor(Found)
+  StoreFor(Array[Pending])
+  CopyFor(Bytes, Option[Int], Array[String])
+  SealFor(Bytes)
+  ReadFor(Int, String, Bytes)
+  PublishFor(Plan)
+}
+
+///| One synchronized folder. The owner of the engine hands it the storage effects (`handle`), gives
+///| it time (`tick`) and steps the engine with the events it returns (`take_events`).
 pub struct Host {
+  priv fs : dyn Vfs
   priv root : String
+  priv workers : Option[Workers]
+  priv replies : Channel[(Int, Outcome)]
   priv index : Index
-  priv engine : seep::SeepEngine
+  priv clock : dstate_sync::HlcClock
   priv actor : Bytes
-  priv fingerprint : Bytes
-  priv lock : fs_ops::FileLock
-  priv watch : fs_ops::FsWatch
-  priv entries : Map[String, IndexedFile]
-  priv stages : Map[String, Stage]
-  priv occupied : Map[String, Bool]
-  priv mut rules : seep_fs::IgnoreRules
-  priv mut closed : Bool
-  priv mut dirty : Bool
-  priv mut next_sequence : Int64
-  priv mut now : Int64
+  priv options : Options
+  priv events : Array[seep::SeepEvent]
+  ///| Jobs a host without workers runs itself.
+  priv own_jobs : Array[(Int, Job)]
+  priv purposes : Map[Int, Purpose]
+  priv scan : Scan
+  priv writes : Map[String, Pending]
+  priv storing : Map[String, Bool]
+  ///| Content asked for, by digest, and the keys that want it.
+  priv wants : Map[String, Want]
+  ///| Digests that may have lost the last key that wants them.
+  priv unwanted : Array[String]
+  priv want_of : Map[String, Array[String]]
+  ///| Wanted digests the engine does not know of yet. Every open want costs it work with each offer
+  ///| of a peer, so it is given a limited number at a time.
+  priv mut queue : Array[String]
+  ///| Wants the engine has, and when it last got something for them.
+  priv active : Map[String, Int64]
+  priv mut rotate_due : Int64
+  priv sealed : Map[String, Bool]
+  priv filling : Map[String, Bool]
+  ///| Questions of the engine about new manifests.
+  priv asked : Array[(Int, dstate_sync::PackedBlobManifest)]
+  ///| Manifests the engine holds only because a peer asked, oldest first.
+  priv loaded : Array[(Bytes, Int)]
+  priv mut loaded_chunks : Int
+  ///| Content of the tree that could not be read for a peer, how often, and when to offer it again.
+  priv refused : Map[String, (Bytes, Int, Int64)]
+  priv mut refused_due : Int64
+  priv local : Array[LocalGroup]
+  ///| Keys whose own change is on its way through the engine.
+  priv in_flight : Map[String, Bool]
+  ///| Paths a running publication may change, which a scan leaves alone.
+  priv busy : Map[String, Bool]
+  ///| Files that copies read, and how many do.
+  priv reading : Map[String, Int]
+  ///| Keys that wait for the end of a copy, since it reads what they would replace.
+  priv held : Map[String, Bool]
+  priv mut next_job : Int
+  priv mut publishing : Bool
+  priv mut ready : Bool
+  priv mut now_ms : Int64
+  priv mut root_ok : Bool
+  priv mut broken : Option[String]
+  priv mut selection : Option[Array[String]]
+  priv mut issues_due : Int64
+  priv mut purge_due : Int64
+  priv mut trash_blocked : Bool
+  priv mut root_due : Int64
+  ///| Count of commits when there was last nothing to show.
+  priv mut idle_commits : Int
+  priv mut work : Work
 }
 
-fn fs_result[T](result : Result[T, fs_ops::FsError], path : String) -> Result[T, String] {
-  convert_error(result, fn(e) { path + ": " + e.message() })
+///| How often the host did something expensive. Tests hold these against budgets.
+pub struct Work {
+  pub mut listed : Int
+  pub mut hashed : Int
+  pub mut copied_bytes : Int64
+  pub mut projected : Int
+  pub mut batches : Int
 }
 
-fn protocol[T](result : Result[T, seep::SeepError]) -> Result[T, String] {
-  convert_error(result, fn(e) { e.to_string() })
+let most_loaded : Int = 4096
+let most_loaded_chunks : Int = 65536
+let most_active : Int = 256
+///| How long a want may get nothing before another one takes its place.
+let patience_ms : Int64 = 30000L
+
+struct Want {
+  digest : Bytes
+  reference : dstate_sync::BlobRef
+  keys : Map[String, Bool]
+  ///| Whether the queue, the engine or a job is after it. If not, the next key that wants it has to ask again.
+  mut asked : Bool
 }
 
-fn hex(data : Bytes) -> String {
-  let alphabet = "0123456789abcdef"
-  let output = StringBuilder::with_capacity(data.length() * 2)
-  for i in 0..<data.length() {
-    let byte = data[i].to_int()
-    let high = byte >> 4
-    let low = byte & 15
-    output.write_string(alphabet.slice(high, high + 1))
-    output.write_string(alphabet.slice(low, low + 1))
-  }
-  output.to_string()
+struct Pending {
+  digest : Bytes
+  chunks : Array[ChunkWrite]
 }
 
+///| Tree entries that become true once the engine persists the delta that names them.
+struct LocalGroup {
+  mut probe : dstate_sync::Dot
+  own : Bool
+  rows : Array[FileRow]
+  drops : Array[String]
+  keys : Array[String]
+  manifests : Array[dstate_sync::PackedBlobManifest]
+}
+
+///| Open the folder at `root`, whose index lives at `index_path` outside the tree. `actor` is the
+///| device's own actor id. `now_ms` is Unix time.
 pub fn Host::open(
-  root : String, index_path : String, domain : seep::AppDomain,
-  identity : seep::DeviceIdentity, roster : seep::SignedRoster,
-  keys : seep::EpochKeys, now_ms : Int64,
-) -> Result[(Host, Array[seep::SeepEffect]), String] {
-  if now_ms < 0L { return Err("invalid initial sync time") }
-  let absolute = fs_result(fs_ops::realpath(root), root)?
-  let stat = fs_result(fs_ops::stat_ex_under(root, ""), root)?
-  if stat.kind != fs_ops::FileKind::Dir { return Err("sync root is not a directory") }
-  fs_result(fs_ops::ensure_dir_mode_under_nofollow(absolute, ".seep-tmp", 448), ".seep-tmp")?
-  let lock_path = absolute + "/.seep-tmp/host.lock"
-  guard fs_result(fs_ops::flock_try_exclusive(lock_path, create=true), lock_path)? is Some(lock) else {
-    return Err("working tree already has an open sync host")
+  root : String, index_path : String, actor : Bytes, options : Options, now_ms : Int64, workers~ : Option[Workers] = None,
+) -> Result[Host, String] {
+  let fs : dyn Vfs = DiskFs::new(root)
+  Host::open_on(fs, root, index_path, actor, options, now_ms, workers, fn() { true })
+}
+
+///| `open` on a tree of the caller's own, whose work then runs inside `tick`.
+pub fn Host::open_vfs(
+  fs : dyn Vfs, index_path : String, actor : Bytes, options : Options, now_ms : Int64,
+) -> Result[Host, String] {
+  Host::open_on(fs, "", index_path, actor, options, now_ms, None, fn() { true })
+}
+
+fn Host::open_on(
+  fs : dyn Vfs, root : String, index_path : String, actor : Bytes, options : Options, now_ms : Int64,
+  workers : Option[Workers], allow_commit : () -> Bool,
+) -> Result[Host, String] {
+  if actor.length() != 16 { return Err("an actor id has 16 bytes") }
+  let root_ok = fs.stat("") is Ok(stat) && stat.kind == fs_ops::FileKind::Dir
+  let index = Index::open(index_path, allow_commit)?
+  let started = match prepare_root(fs, index, root_ok) {
+    Ok(_) => learn_case(fs, index)
+    Err(e) => Err(e)
   }
-  let index = match Index::open(index_path) {
-    Ok(index) => index
-    Err(error) => {
-      let _ = lock.unlock()
-      return Err(error)
+  if started is Err(e) {
+    let _ = index.close()
+    return Err(e)
+  }
+  let clock = match index.own_floor(actor) {
+    Ok(floor) => sync_result(dstate_sync::HlcClock::recover(actor, floor, now_ms))
+    Err(e) => Err(e)
+  }
+  let clock = match clock {
+    Ok(clock) => clock
+    Err(e) => {
+      let _ = index.close()
+      return Err(e)
     }
   }
-  match start_host(absolute, index, lock, domain, identity, roster, keys, now_ms) {
-    Ok(value) => Ok(value)
-    Err(error) => { let _ = index.close(); let _ = lock.unlock(); Err(error) }
+  let host = Host::{
+    fs, root, workers, replies: Channel::new(0), index, clock, actor, options, events: [], own_jobs: [], purposes: Map::new(),
+    scan: Scan::new(), writes: Map::new(), storing: Map::new(), wants: Map::new(), want_of: Map::new(), unwanted: [], queue: [], active: Map::new(), rotate_due: 0L, sealed: Map::new(),
+    filling: Map::new(), asked: [], loaded: [], loaded_chunks: 0, refused: Map::new(), refused_due: 0L, local: [], in_flight: Map::new(), busy: Map::new(), reading: Map::new(), held: Map::new(), next_job: 1, publishing: false,
+    ready: !options.wait_for_peer, now_ms, root_ok, broken: None, selection: None, issues_due: 0L, purge_due: 0L,
+    trash_blocked: false, root_due: 0L, idle_commits: -1, work: Work::{ listed: 0, hashed: 0, copied_bytes: 0L, projected: 0, batches: 0 },
+  }
+  match host.recover() {
+    Ok(_) => Ok(host)
+    Err(e) => {
+      let _ = host.close()
+      Err(e)
+    }
   }
 }
 
-fn start_host(
-  root : String, index : Index, lock : fs_ops::FileLock, domain : seep::AppDomain, identity : seep::DeviceIdentity,
-  roster : seep::SignedRoster, keys : seep::EpochKeys, now : Int64,
-) -> Result[(Host, Array[seep::SeepEffect]), String] {
-  let actor = identity.device_card().actor_id()
-  let owner = roster.group_id().concat(actor)
-  if index.setting("owner")? is Some(bound) {
-    if bound != owner { return Err("index belongs to a different group or identity") }
-  } else {
-    index.set_setting("owner", owner)?
-  }
-  let roster = match index.setting("roster")? {
-    Some(wire) => {
-      let saved = protocol(seep::SignedRoster::decode(domain, roster.group_id(), wire))?
-      if roster.contains_all(saved) { roster } else { saved }
+///| Give a new folder its marker. A folder that had one and lost it stays untouched: an unmounted
+///| disk looks the same as a tree whose files were all deleted.
+fn prepare_root(fs : dyn Vfs, index : Index, root_ok : Bool) -> Result[Unit, String] {
+  if index.setting("root")?.is_some() { return Ok(()) }
+  if !root_ok { return Err("the folder does not exist") }
+  let id = match read_marker(fs) {
+    Some(id) => id
+    None => {
+      let id = hex(fs_result(fs_ops::random_bytes(16))?).to_bytes()
+      write_marker(fs, id)?
+      id
     }
-    None => roster
   }
-  let engine = protocol(seep::SeepEngine::new(domain, identity, roster, keys, index.restore()?))?
-  let token = index.setting("watch_since")?
-  let entries : Map[String, IndexedFile] = Map::new()
-  for file in index.files()? { entries.set(file.path, file) }
-  let stages : Map[String, Stage] = Map::new()
-  for stage in index.stages()? { stages.set(hex(stage.manifest.digest), stage) }
-  let rules = seep_fs::compile_ignore([])?
-  let next_sequence = match index.setting("sequence")? {
-    Some(value) if value.length() == 8 => value.read_i64_le(0)
-    Some(_) => return Err("invalid local sequence")
-    None => 1L
-  }
-  // Set up the watcher before scanning so writes during startup stay observable.
-  let watch = fs_result(fs_ops::FsWatch::open(root, since_token=token), root)?
-  let host = Host::{root, index, engine, actor, fingerprint: identity.device_card().fingerprint(), lock, watch, entries, stages, occupied: Map::new(), rules, closed: false,
-    dirty: true, next_sequence, now}
-  match host.start() {
-    Ok(effects) => Ok((host, effects))
-    Err(e) => { watch.close(); Err(e) }
+  index.transaction(fn() { index.set_setting("root", id) })
+}
+
+///| The marker answers under another spelling only where case does not count. While it is out of
+///| reach, what the disk said last holds.
+fn learn_case(fs : dyn Vfs, index : Index) -> Result[Unit, String] {
+  if !(fs.stat(marker_name) is Ok(_)) { return Ok(()) }
+  match fs.stat(".SEEP-FOLDER") {
+    Ok(_) => index.set_case(true)
+    Err(NotFound) => index.set_case(false)
+    Err(_) => Ok(())
   }
 }
 
-fn Host::start(self : Host) -> Result[Array[seep::SeepEffect], String] {
-  self.sweep_orphan_stages("", ".seep-tmp-clone-")?
-  self.sweep_orphan_stages(".seep-tmp", "publish-")?
-  let output : Array[seep::SeepEffect] = []
-  for pending in self.index.pending()? {
-    let parts = pending.path.split("/")
-    let archive = parts.length() >= 4 && parts[0] == ".seep-trash"
-    if self.matches(pending) {
-      self.save_file(IndexChange::Save(pending))?
-      if archive {
-        let prefix = parts[0].length() + parts[1].length() + parts[2].length() + 3
-        let source = pending.path.slice(prefix, pending.path.length())
-        if self.entries.get(source) is Some(old) && same_stamp(old.stamp, pending.stamp) && !self.matches(old) {
-          self.save_file(IndexChange::Remove(source))?
-        }
-      }
-    } else if archive {
-      self.index.cancel_archive(pending.path)?
-      continue
-    }
-    self.index.finish_publication(pending.path)?
-  }
-  for key in self.stages.keys() {
-    guard self.stages.get(key) is Some(stage) else { continue }
-    if fs_ops::stat_ex_under(self.root, stage_path(stage.manifest.digest)) is Err(NotFound) {
-      self.index.drop_stage(stage.manifest.digest)?
-      self.stages.remove(key)
-      continue
-    }
-    let checked = self.verify_stage(stage)
-    self.index.save_stage(checked)?
-    self.stages.set(key, checked)
-    self.deliver(seep::SeepEvent::RegisterBlob(checked.manifest, checked.bits, false), [], output)?
-    if checked.bits != all_bits(checked.manifest) && checked.manifest.blob_ref() is Ok(reference) {
-      self.deliver(seep::SeepEvent::WantBlob(reference), [], output)?
-    }
-  }
-  for path in self.entries.keys() {
-    guard self.entries.get(path) is Some(entry) && self.matches(entry) else { continue }
-    self.deliver(seep::SeepEvent::RegisterBlob(entry.manifest, all_bits(entry.manifest), false), [], output)?
-  }
-  self.scan_all(output)?
-  self.project()?
-  self.purge_trash(self.now)?
-  Ok(output)
+fn fs_result[T](result : Result[T, fs_ops::FsError]) -> Result[T, String] {
+  convert_error(result, fn(e) { e.message() })
 }
 
-fn Host::clock(self : Host) -> Result[dstate_sync::RecordClock, String] {
-  let seq = self.next_sequence
-  if seq <= 0L || seq > 9223372036854775802L { return Err("local sequence exhausted") }
-  let next = seq + 5L
-  let wire = Bytes::new(8)
-  wire.write_i64_le(0, next)
-  self.index.set_setting("sequence", wire)?
-  self.next_sequence = next
-  Ok(dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, self.now, seq, self.actor))
+fn read_marker(fs : dyn Vfs) -> Option[Bytes] {
+  match fs.read(marker_name, 0L, 64) {
+    Ok(bytes) if bytes.length() == 32 => Some(bytes)
+    _ => None
+  }
 }
 
-fn Host::enter(self : Host, now : Int64) -> Result[Unit, String] {
-  if self.closed { return Err("sync host is closed") }
-  if now < self.now || now < 0L { return Err("sync time moved backwards") }
-  self.now = now
+fn write_marker(fs : dyn Vfs, id : Bytes) -> Result[Unit, String] {
+  if fs.stat(marker_name) is Ok(_) { fs_result(fs.unlink(marker_name))? }
+  fs_result(fs.create(marker_name))?
+  fs_result(fs.write(marker_name, 0L, id))?
+  fs_result(fs.sync_file(marker_name))?
+  fs_result(fs.sync_dir(""))?
+  fs_result(fs.flush_drive())
+}
+
+///| Whether this is still the tree the index speaks of.
+fn Host::check_root(self : Host) -> Bool {
+  let expected = self.index.setting("root")
+  self.root_ok = expected is Ok(Some(id)) && read_marker(self.fs) is Some(found) && found == id
+  self.root_ok
+}
+
+///| Accept the tree at the root as this folder although its marker is gone. Entries that are
+///| missing in it count as deleted from now on.
+pub fn Host::accept_root(self : Host) -> Result[Unit, String] {
+  guard self.index.setting("root")? is Some(id) else { return Err("the folder was never opened") }
+  write_marker(self.fs, id)?
+  learn_case(self.fs, self.index)?
+  self.root_ok = true
+  self.scan.full_due = 0L
   Ok(())
 }
+
+///| Put in order what a crash may have left, and offer what is complete.
+fn Host::recover(self : Host) -> Result[Unit, String] {
+  if self.index.setting("selection")? is Some(raw) { self.selection = Some(split_lines(raw)) }
+  self.check_root()
+  let index = self.index
+  if self.root_ok {
+    // An entry whose move was planned may be at either end or both.
+    let planned = index.query("SELECT seq,path,archive FROM trash WHERE state=0", params())?
+    index.transaction(fn() {
+      for r in 0..<planned.rows() {
+        let path = planned.string(r, 1).unwrap_or("")
+        let archive = planned.string(r, 2).unwrap_or("")
+        self.doubt_row(path)?
+        let both = self.fs.stat(path) is Ok(a) && self.fs.stat(archive) is Ok(b) && a == b
+        if both { let _ = self.fs.unlink(archive) }
+        if both || archive.starts_with(stage_prefix) || !(self.fs.stat(archive) is Ok(_)) {
+          index.exec("DELETE FROM trash WHERE seq=?", params().push_int64(planned.int64(r, 0).unwrap_or(0L)))?
+        } else {
+          index.exec("UPDATE trash SET state=1 WHERE seq=?", params().push_int64(planned.int64(r, 0).unwrap_or(0L)))?
+        }
+      }
+      index.exec("UPDATE versions SET settled=0 WHERE settled IN (2,3)", params())
+    })?
+    self.recover_stages()?
+  }
+  self.offer_all()
+}
+
+///| Drop the row of a path and let its key be shown again.
+fn Host::forget_row(self : Host, path : String) -> Result[Unit, String] {
+  if self.index.file_at(path)? is Some(row) {
+    self.index.settle(row.key, to_project)?
+    self.index.drop_file(path)?
+  }
+  Ok(())
+}
+
+///| After a batch of unknown outcome: a file that was left alone keeps its row, or its old bytes would
+///| pass for a new edit. Without a row the next scan does not take an absence for a deletion.
+fn Host::doubt_row(self : Host, path : String) -> Result[Unit, String] {
+  if self.index.file_at(path)? is Some(row) && self.fs.stat(path) is Ok(stat) && stat == row.stat {
+    self.index.settle(row.key, to_project)?
+    return if row.state == normal { self.index.put_file(FileRow::{ ..row, state: stale }) } else { Ok(()) }
+  }
+  self.forget_row(path)
+}
+
+fn Host::recover_stages(self : Host) -> Result[Unit, String] {
+  let known : Map[String, Bool] = Map::new()
+  let gone : Array[Bytes] = []
+  let rows = self.index.query("SELECT b.digest FROM stages s JOIN blobs b ON b.id=s.blob WHERE s.page=0", params())?
+  for r in 0..<rows.rows() {
+    guard rows.bytes(r, 0) is Some(digest) else { continue }
+    if self.fs.stat(stage_name(digest)) is Ok(_) { known.set(stage_name(digest), true) } else { gone.push(digest) }
+  }
+  for item in fs_result(self.fs.list(""))? {
+    if item.name.starts_with(stage_prefix) && known.get(item.name).is_none() { let _ = self.fs.unlink(item.name) }
+  }
+  self.index.transaction(fn() {
+    for digest in gone { self.index.drop_stage(digest)? }
+    Ok(())
+  })
+}
+
+///| Tell the engine at once about everything that can be served. It keeps the reference of what is
+///| complete and asks for a manifest again when a peer wants it.
+fn Host::offer_all(self : Host) -> Result[Unit, String] {
+  let mut after = 0L
+  while true {
+    let rows = self.index.query("SELECT b.id,b.digest,b.size FROM blobs b WHERE b.id>? AND b.size>0 AND " +
+      "EXISTS (SELECT 1 FROM files f WHERE f.digest=b.digest) ORDER BY b.id LIMIT 1024", params().push_int64(after))?
+    if rows.rows() == 0 { return Ok(()) }
+    for r in 0..<rows.rows() {
+      after = rows.int64(r, 0).unwrap_or(after)
+      guard rows.bytes(r, 1) is Some(digest) && self.index.manifest(digest)? is Some(manifest) else { continue }
+      self.offer(manifest)?
+    }
+  }
+  Ok(())
+}
+
+///| The replicated state to start the engine with.
+pub fn Host::restore(self : Host) -> Result[dstate_sync::SyncStore, String] { self.index.restore() }
 
 pub fn Host::close(self : Host) -> Result[Unit, String] {
-  if self.closed { return Ok(()) }
-  self.closed = true
-  self.watch.close()
-  let index = self.index.close()
-  let unlocked = fs_result(self.lock.unlock(), self.root)
-  index?
-  unlocked
+  self.replies.close()
+  self.index.close()
 }
 
-fn Host::can_author(self : Host) -> Bool {
-  self.engine.roster().can_write(self.fingerprint) && self.engine.epoch_keys().can_write()
+///| Events for the engine, in the order it has to see them.
+pub fn Host::take_events(self : Host) -> Array[seep::SeepEvent] {
+  let out = self.events.copy()
+  while self.events.pop().is_some() {}
+  out
 }
 
-/// Feeds one transport event and runs its durable storage effects before
-/// returning the remaining transport effects in their original order.
-pub fn Host::step(self : Host, event : seep::SeepEvent, now_ms : Int64) -> Result[Array[seep::SeepEffect], String] {
-  self.enter(now_ms)?
-  let output : Array[seep::SeepEffect] = []
-  self.deliver(event, [], output)?
-  self.project()?
-  if event is Timer { self.purge_trash(now_ms)? }
-  Ok(output)
-}
+///| Tell the host that the state of a peer or another store was merged completely once, so that no
+///| sequence number this device ever used is still unknown to it.
+pub fn Host::caught_up(self : Host) -> Unit { self.ready = true }
 
-/// The next time at which the transport owner should deliver a timer event.
-pub fn Host::next_deadline_ms(self : Host) -> Option[Int64] {
-  self.engine.next_deadline_ms()
-}
-
-pub fn Host::scan(self : Host, now_ms : Int64) -> Result[Array[seep::SeepEffect], String] {
-  self.enter(now_ms)?
-  let output : Array[seep::SeepEffect] = []
-  self.scan_all(output)?
-  self.project()?
-  Ok(output)
-}
-
-/// Waits for a native watcher batch. The cursor is committed after the scan.
-pub fn Host::poll(self : Host, timeout_ms : Int, now_ms : Int64) -> Result[Array[seep::SeepEffect], String] {
-  self.enter(now_ms)?
-  let batch = fs_result(self.watch.poll(timeout_ms), self.root)?
-  let output : Array[seep::SeepEffect] = []
-  self.scan_watch(batch, output)?
-  self.project()?
-  if batch.next_token is Some(token) { self.index.set_setting("watch_since", token)? }
-  Ok(output)
-}
-
-fn append_effects(target : Array[seep::SeepEffect], source : Array[seep::SeepEffect]) -> Unit {
-  for effect in source { target.push(effect) }
-}
-
-fn Host::deliver(
-  self : Host, event : seep::SeepEvent, edits : Array[IndexChange], output : Array[seep::SeepEffect],
-) -> Result[Unit, String] {
-  self.drain(self.engine.step(event, self.now), edits, output)
-}
-
-/// Processes ready transport input together so multiple received chunks can
-/// share one file flush before their acknowledgements.
-pub fn Host::receive(self : Host, stream : Int, buffers : Array[Bytes], now_ms : Int64) -> Result[Array[seep::SeepEffect], String] {
-  self.enter(now_ms)?
-  let effects : Array[seep::SeepEffect] = []
-  for data in buffers {
-    append_effects(effects, self.engine.step(seep::SeepEvent::BytesReceived(stream, data), self.now))
-  }
-  let output : Array[seep::SeepEffect] = []
-  self.drain(effects, [], output)?
-  self.project()?
-  Ok(output)
-}
-
-fn Host::drain(
-  self : Host, queue : Array[seep::SeepEffect], edits : Array[IndexChange], output : Array[seep::SeepEffect],
-) -> Result[Unit, String] {
-  let mut i = 0
-  let mut local_committed = false
-  while i < queue.length() {
-    let writes : Array[ChunkWrite] = []
-    let end = queue.length()
-    while i < end {
-      let effect = queue[i]
-      i = i + 1
-      match effect {
-        PersistDelta(token, batch, _changed, added_refs, _removed_refs) => {
-          let changes = if !local_committed { edits } else { [] }
-          self.index.commit(batch, false, changes)?
-          for edit in changes { self.record(edit) }
-          local_committed = true
-          self.dirty = true
-          append_effects(queue, self.engine.step(seep::SeepEvent::DurableAck(token, true), self.now))
-          for reference in added_refs {
-            if reference.total_bytes > 0L {
-              append_effects(queue, self.engine.step(seep::SeepEvent::WantBlob(reference), self.now))
-            }
-          }
-        }
-        PersistRoster(token, roster) => {
-          self.index.set_setting("roster", protocol(roster.encode())?)?
-          append_effects(queue, self.engine.step(seep::SeepEvent::DurableAck(token, true), self.now))
-        }
-        PersistChunk(token, chunk, offset, data) => writes.push(ChunkWrite::{token, chunk, offset, data})
-        ReadChunk(token, chunk, offset, count, expected_hash) => {
-          let raw = self.read_chunk(chunk, offset, count)?
-          let bytes = if raw.length() > 0 && crypto::blake3(raw) == expected_hash { raw } else { Bytes::new(0) }
-          append_effects(queue, self.engine.step(seep::SeepEvent::ChunkRead(token, bytes), self.now))
-        }
-        ResolveLocalChunks(token, _) => {
-          append_effects(queue, self.engine.step(seep::SeepEvent::LocalChunksResolved(token, Bytes::new(0)), self.now))
-        }
-        LoadBlob(digest) => {
-          let reply = self.load_blob(digest)?
-          append_effects(queue, self.engine.step(reply, self.now))
-        }
-        Fault(_, error) if edits.length() != 0 => return Err(error.to_string())
-        _ => output.push(effect)
-      }
-    }
-    if writes.length() != 0 {
-      self.flush(writes)?
-      self.dirty = true
-      for write in writes {
-        append_effects(queue, self.engine.step(seep::SeepEvent::DurableAck(write.token, true), self.now))
-      }
-    }
-  }
-  if edits.length() != 0 && !local_committed { return Err("engine did not persist local file changes") }
+///| Raise the sequence floor to one that somebody else has seen from this device.
+pub fn Host::observe_sequence(self : Host, seen : Int64) -> Result[Unit, String] {
+  if seen <= self.clock.last_dev_seq() { return Ok(()) }
+  self.index.transaction(fn() { self.index.set_int_setting("sequence", seen) })?
+  self.clock.bump_seq_floor(seen)
   Ok(())
 }
 
-fn Host::record(self : Host, edit : IndexChange) -> Unit {
-  match edit {
-    Save(file) => self.entries.set(file.path, file)
-    Remove(path) => self.entries.remove(path)
+pub fn Host::work(self : Host) -> Work { self.work }
+
+fn Host::fail(self : Host, why : String) -> Unit {
+  if self.broken.is_none() { self.broken = Some(why) }
+}
+
+fn Host::attempt(self : Host, result : Result[Unit, String]) -> Unit {
+  if result is Err(why) { self.fail(why) }
+}
+
+// ---- effects ----
+
+///| Take one effect of the engine. `false` means that it is not one for the host.
+pub fn Host::handle(self : Host, effect : seep::SeepEffect) -> Bool {
+  match effect {
+    PersistDelta(token, batch, keys, _, _) => {
+      let saved = self.persist(batch, keys)
+      if saved is Err(why) { self.fail(why) }
+      self.events.push(seep::SeepEvent::DurableAck(token, saved is Ok(_)))
+      true
+    }
+    PersistChunk(token, request, offset, data) => {
+      if self.broken.is_some() {
+        self.events.push(seep::SeepEvent::DurableAck(token, false))
+        return true
+      }
+      let name = hex(request.digest)
+      let write = ChunkWrite::{ token, index: request.index, offset, data: data.to_imm() }
+      match self.writes.get(name) {
+        Some(pending) => pending.chunks.push(write)
+        None => self.writes.set(name, Pending::{ digest: request.digest, chunks: [write] })
+      }
+      true
+    }
+    ReadChunk(token, request, offset, len, expected) => {
+      if self.serve(token, request.digest, offset, len, expected) is Err(why) {
+        self.fail(why)
+        self.events.push(seep::SeepEvent::ChunkRead(token, Bytes::new(0)))
+      }
+      true
+    }
+    ResolveLocalChunks(token, manifest) => {
+      self.asked.push((token, manifest))
+      true
+    }
+    LoadBlob(digest) => {
+      match self.load(digest) {
+        Ok(Some((manifest, bits))) => {
+          self.events.push(seep::SeepEvent::RegisterBlob(manifest, bits, false))
+          self.remember_loaded(manifest)
+        }
+        _ => self.events.push(seep::SeepEvent::BlobUnavailable(digest))
+      }
+      true
+    }
+    _ => false
   }
 }
 
-fn Host::save_file(self : Host, edit : IndexChange) -> Result[Unit, String] {
-  self.index.edit(edit)?
-  self.record(edit)
+fn Host::persist(self : Host, batch : dstate_sync::DeltaBatch, keys : Array[String]) -> Result[Unit, String] {
+  if self.broken is Some(why) { return Err(why) }
+  // The delta of this host's own change comes back with the first dot it was made with.
+  let mut group : Option[LocalGroup] = None
+  if self.local.length() > 0 {
+    let first = self.local[0]
+    let found = if first.own {
+      batch.entities.length() > 0 && { let (_, life) = batch.entities[0]; life.birth_ver.dot() == first.probe }
+    } else {
+      batch.entities.length() == 0 && batch.ctx.contains(first.probe.actor_id, first.probe.seq)
+    }
+    if found { group = Some(first) }
+  }
+  self.index.transaction(fn() {
+    self.index.apply_batch(batch, keys)?
+    if group is Some(own) {
+      for manifest in own.manifests { let _ = self.index.save_manifest(manifest)? }
+      for path in own.drops { self.index.drop_file(path)? }
+      for row in own.rows {
+        self.index.put_file(row)?
+        self.clear_issue(row.path)?
+      }
+    }
+    self.index.set_int_setting("sequence", self.index.own_floor(self.actor)?)
+  })?
+  self.clock.bump_seq_floor(self.index.own_floor(self.actor)?)
+  if group is Some(own) {
+    self.local.remove(0)
+    for key in own.keys { self.in_flight.remove(key) }
+    for manifest in own.manifests { self.offer(manifest)? }
+  }
   Ok(())
+}
+
+///| Where the bytes of a digest are: a file that still looks as it was read, or a stage.
+fn Host::source_of(self : Host, digest : Bytes) -> Result[Option[String], String] {
+  for row in self.index.files("digest=? LIMIT 16", params().push_blob(digest.as_view()))? {
+    if self.fs.stat(row.path) is Ok(stat) && stat == row.stat { return Ok(Some(row.path)) }
+  }
+  Ok(if self.index.stage_bits(digest)?.is_some() { Some(stage_name(digest)) } else { None })
+}
+
+fn Host::serve(
+  self : Host, token : Int, digest : Bytes, offset : Int64, len : Int, expected : Bytes,
+) -> Result[Unit, String] {
+  match self.source_of(digest)? {
+    Some(path) => self.start(Read(token, path, offset, len, Some(expected.to_imm())), ReadFor(token, path, digest))
+    None => {
+      self.refuse(digest)
+      self.events.push(seep::SeepEvent::ChunkRead(token, Bytes::new(0)))
+    }
+  }
+  Ok(())
+}
+
+///| The engine takes a chunk it did not get for gone. The trouble may pass, so offer it again later.
+fn Host::refuse(self : Host, digest : Bytes) -> Unit {
+  let name = hex(digest)
+  let tries = if self.refused.get(name) is Some((_, n, due)) {
+    if due >= 0L { return }
+    n + 1
+  } else { 0 }
+  if self.refused.length() >= most_loaded { for old in self.refused.keys() { self.refused.remove(old) } }
+  let delay = if tries < 9 { 10000L * (1 << tries).to_int64() } else { 3600000L }
+  self.refused.set(name, (digest, tries, self.now_ms + delay))
+}
+
+fn Host::offer_refused(self : Host) -> Result[Unit, String] {
+  if self.refused.length() == 0 || self.now_ms < self.refused_due && self.refused_due - self.now_ms <= 1000L { return Ok(()) }
+  self.refused_due = self.now_ms + 1000L
+  for name in self.refused.keys() {
+    guard self.refused.get(name) is Some((digest, tries, due)) && due >= 0L else { continue }
+    if self.now_ms < due && due - self.now_ms <= 3600000L { continue }
+    self.refused.set(name, (digest, tries, -1L))
+    if self.source_of(digest)? is Some(path) && !path.starts_with(stage_prefix) && self.index.manifest(digest)? is Some(manifest) {
+      self.offer(manifest)?
+    } else if self.index.files("digest=? LIMIT 1", params().push_blob(digest.as_view()))?.length() > 0 {
+      // Still out of reach, and nobody will ask for it before it is offered again.
+      self.refuse(digest)
+    } else {
+      self.refused.remove(name)
+    }
+  }
+  Ok(())
+}
+
+fn Host::load(self : Host, digest : Bytes) -> Result[Option[(dstate_sync::PackedBlobManifest, Bytes)], String] {
+  guard self.index.manifest(digest)? is Some(manifest) else { return Ok(None) }
+  if self.index.files("digest=? LIMIT 1", params().push_blob(digest.as_view()))?.length() > 0 {
+    return Ok(Some((manifest, full_bits(manifest.chunk_count()))))
+  }
+  match self.index.stage_bits(digest)? {
+    Some(bits) => Ok(Some((manifest, bits)))
+    None => Ok(None)
+  }
+}
+
+///| Every change of what the engine holds makes it tell all peers, so old manifests go many at once.
+fn Host::remember_loaded(self : Host, manifest : dstate_sync::PackedBlobManifest) -> Unit {
+  self.loaded.push((manifest.digest, manifest.chunk_count()))
+  self.loaded_chunks = self.loaded_chunks + manifest.chunk_count()
+  if self.loaded.length() <= most_loaded && self.loaded_chunks <= most_loaded_chunks { return }
+  let old = self.loaded.copy()
+  while self.loaded.pop().is_some() {}
+  self.loaded_chunks = 0
+  let kept : Map[String, Bool] = Map::new()
+  let mut i = old.length() - 1
+  let last = i
+  while i >= 0 {
+    let (digest, count) = old[i]
+    let name = hex(digest)
+    if kept.get(name).is_none() {
+      if i == last || self.loaded.length() < most_loaded / 2 && self.loaded_chunks + count <= most_loaded_chunks / 2 {
+        kept.set(name, true)
+        self.loaded.push((digest, count))
+        self.loaded_chunks = self.loaded_chunks + count
+      } else {
+        kept.set(name, false)
+        if self.wants.get(name).is_none() { self.events.push(seep::SeepEvent::ForgetBlob(digest)) }
+      }
+    }
+    i = i - 1
+  }
+  self.loaded.reverse()
+}
+
+// ---- jobs ----
+
+fn Host::start(self : Host, job : Job, purpose : Purpose) -> Unit {
+  let id = self.next_job
+  self.next_job = id + 1
+  self.purposes.set(id, purpose)
+  match self.workers {
+    Some(workers) => {
+      let _ = workers.requests.send(Request::{ root: self.root, id, job, reply: self.replies })
+    }
+    None => self.own_jobs.push((id, job))
+  }
+}
+
+fn Host::finish_jobs(self : Host) -> Unit {
+  let done : Array[(Int, Outcome)] = []
+  let own = self.own_jobs.copy()
+  while self.own_jobs.pop().is_some() {}
+  for item in own {
+    let (id, job) = item
+    done.push((id, run_job(self.fs, job)))
+  }
+  while self.replies.try_drain(done, 64) is Ok(n) && n > 0 {}
+  for item in done {
+    let (id, outcome) = item
+    guard self.purposes.get(id) is Some(purpose) else { continue }
+    self.purposes.remove(id)
+    self.attempt(self.finish(purpose, outcome))
+  }
+}
+
+fn Host::finish(self : Host, purpose : Purpose, outcome : Outcome) -> Result[Unit, String] {
+  match purpose {
+    HashFor(found) => self.hashed(found, outcome)
+    StoreFor(stages) => self.stored(stages, outcome)
+    CopyFor(digest, token, sources) => {
+      self.release(sources)
+      self.copied(digest, token, outcome)
+    }
+    SealFor(digest) => self.sealed_stage(digest, outcome)
+    ReadFor(token, path, digest) => {
+      match outcome {
+        Bytes(data) => self.events.push(seep::SeepEvent::ChunkRead(token, data.to_bytes()))
+        _ => {
+          self.scan.ask(parent_of(path))
+          self.refuse(digest)
+          self.events.push(seep::SeepEvent::ChunkRead(token, Bytes::new(0)))
+        }
+      }
+      Ok(())
+    }
+    PublishFor(plan) => self.published(plan, outcome)
+  }
+}
+
+///| Hand every chunk that came since the last batch to one job, so that they share its flush.
+fn Host::flush_writes(self : Host) -> Result[Unit, String] {
+  if self.storing.length() > 0 { return Ok(()) }
+  let stages : Array[Pending] = []
+  let writes : Array[StageWrite] = []
+  for name in self.writes.keys() {
+    guard self.writes.get(name) is Some(pending) && self.filling.get(name).is_none() else { continue }
+    self.writes.remove(name)
+    self.storing.set(name, true)
+    stages.push(pending)
+    writes.push(StageWrite::{
+      digest: pending.digest.to_imm(), create: self.index.stage_bits(pending.digest)?.is_none(), chunks: pending.chunks.to_imm(),
+    })
+  }
+  if stages.length() > 0 { self.start(Store(writes.to_imm()), StoreFor(stages)) }
+  Ok(())
+}
+
+fn Host::answer_chunks(self : Host, pending : Pending, saved : Bool) -> Unit {
+  for chunk in pending.chunks { self.events.push(seep::SeepEvent::DurableAck(chunk.token, saved)) }
+}
+
+fn Host::stored(self : Host, stages : Array[Pending], outcome : Outcome) -> Result[Unit, String] {
+  let failed : Array[Option[Trouble]] = []
+  for i in 0..<stages.length() {
+    self.storing.remove(hex(stages[i].digest))
+    failed.push(match outcome {
+      Stored(results) => results[i]
+      Failed(why) => Some(why)
+      _ => Some(Trouble::Io("unexpected result"))
+    })
+  }
+  let full : Array[Bytes] = []
+  let saved = self.index.transaction(fn() {
+    for i in 0..<stages.length() {
+      let digest = stages[i].digest
+      guard failed[i].is_none() && self.wants.get(hex(digest)).is_some() else { continue }
+      guard self.index.blob_size(digest)? is Some((_, count)) else { return Err("chunk without a manifest") }
+      let bits = self.index.stage_bits(digest)?.unwrap_or(Bytes::new((count + 7) / 8))
+      for chunk in stages[i].chunks { set_bit(bits, chunk.index) }
+      if is_full(bits, count) { full.push(digest) }
+      if self.active.get(hex(digest)).is_some() { self.active.set(hex(digest), self.now_ms) }
+      self.index.save_stage(digest, bits)?
+    }
+    Ok(())
+  })
+  for i in 0..<stages.length() {
+    let digest = stages[i].digest
+    let want = self.wants.get(hex(digest))
+    self.answer_chunks(stages[i], saved is Ok(_) && failed[i].is_none() && want.is_some())
+    if want.is_none() { let _ = self.fs.unlink(stage_name(digest)) }
+    if failed[i] is Some(why) && want is Some(keys) {
+      // Asking again at once would only fetch the same bytes for the same full disk.
+      for key in keys.keys.keys() { self.note(key, issue_of(why), why.text())? }
+      keys.asked = false
+      self.active.remove(hex(digest))
+      self.events.push(seep::SeepEvent::ForgetBlob(digest))
+    }
+  }
+  saved?
+  self.index.transaction(fn() {
+    for digest in full { self.stage_full(digest)? }
+    Ok(())
+  })
+}
+
+///| All chunks are here. Those of one-chunk files were checked against the digest of the file.
+fn Host::stage_full(self : Host, digest : Bytes) -> Result[Unit, String] {
+  let name = hex(digest)
+  self.active.remove(name)
+  if self.sealed.get(name).is_some() || self.filling.get(name).is_some() { return Ok(()) }
+  guard self.index.blob_size(digest)? is Some((size, count)) else { return Ok(()) }
+  self.filling.set(name, true)
+  if count > 1 {
+    self.start(Seal(digest.to_imm(), size), SealFor(digest))
+    return Ok(())
+  }
+  self.sealed_stage(digest, Sealed(true))
+}
+
+fn Host::sealed_stage(self : Host, digest : Bytes, outcome : Outcome) -> Result[Unit, String] {
+  let name = hex(digest)
+  self.filling.remove(name)
+  if outcome is Sealed(true) {
+    self.sealed.set(name, true)
+    return self.wake(digest)
+  }
+  // Every chunk fits the manifest, so whoever wrote the version named the wrong digest.
+  self.index.transaction(fn() { self.index.drop_stage(digest) })?
+  let _ = self.fs.unlink(stage_name(digest))
+  if self.wants.get(name) is Some(want) {
+    for key in want.keys.keys() { self.note(key, IssueKind::Content, "the content does not match its version")? }
+    self.wants.remove(name)
+    self.active.remove(name)
+  }
+  self.events.push(seep::SeepEvent::ForgetBlob(digest))
+  Ok(())
+}
+
+///| Let the keys that waited for this content be shown.
+fn Host::wake(self : Host, digest : Bytes) -> Result[Unit, String] {
+  self.index.transaction(fn() {
+    self.index.exec("UPDATE versions SET settled=0 WHERE settled=2 AND key IN (SELECT key FROM versions WHERE digest=?)",
+      params().push_blob(digest.as_view()))
+  })
+}
+
+///| Fill a stage from files that are here already. `token` is set when the engine asked.
+fn Host::resolve(
+  self : Host, manifest : dstate_sync::PackedBlobManifest, token : Option[Int],
+) -> Result[Unit, String] {
+  let digest = manifest.digest
+  let name = hex(digest)
+  let sources : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  let add = fn(rows : Array[FileRow]) -> Unit {
+    for row in rows {
+      if row.stat.kind == fs_ops::FileKind::File && seen.get(row.path).is_none() && sources.length() < 16 {
+        seen.set(row.path, true)
+        sources.push(row.path)
+      }
+    }
+  }
+  add(self.index.files("digest=? LIMIT 4", params().push_blob(digest.as_view()))?)
+  // One chunk is the whole file, so only the same content can have it.
+  if manifest.chunk_count() > 1 && self.wants.get(name) is Some(want) {
+    for key in want.keys.keys() {
+      if sources.length() >= 12 { break }
+      add(self.index.files("key=? LIMIT 4", params().push_text(key))?)
+      // A file that was moved and then changed is still there under its old name.
+      let base = base_of(key)
+      for row in self.index.files("state=1 LIMIT 256", params())? { if base_of(row.key) == base { add([row]) } }
+    }
+    // Or it left the tree a moment ago.
+    let trash = self.index.query("SELECT archive FROM trash ORDER BY seq DESC LIMIT 64", params())?
+    for r in 0..<trash.rows() {
+      if sources.length() >= 16 { break }
+      let archive = trash.string(r, 0).unwrap_or("")
+      let size = if self.fs.stat(archive) is Ok(stat) { stat.size } else { 0L }
+      let wanted = manifest.total_bytes
+      if archive.starts_with(trash_dir) && size / 4L <= wanted && wanted / 4L <= size { sources.push(archive) }
+    }
+  }
+  let bits = self.index.stage_bits(digest)?.unwrap_or(Bytes::new((manifest.chunk_count() + 7) / 8))
+  if sources.length() == 0 {
+    self.answer_resolved(token, bits)
+    return if is_full(bits, manifest.chunk_count()) { self.stage_full(digest) } else { Ok(()) }
+  }
+  self.filling.set(name, true)
+  for path in sources { self.reading.set(path, self.reading.get(path).unwrap_or(0) + 1) }
+  self.start(Copy(digest.to_imm(), manifest.total_bytes, manifest.packed_entries_bytes().to_imm(), bits.to_imm(),
+    sources.to_imm()), CopyFor(digest, token, sources))
+  Ok(())
+}
+
+fn Host::release(self : Host, sources : Array[String]) -> Unit {
+  for path in sources {
+    match self.reading.get(path) {
+      Some(n) if n > 1 => self.reading.set(path, n - 1)
+      _ => { self.reading.remove(path) }
+    }
+  }
+  if self.held.length() > 0 {
+    for key in self.held.keys() { self.held.remove(key) }
+    self.idle_commits = -1
+  }
+}
+
+fn Host::copied(self : Host, digest : Bytes, token : Option[Int], outcome : Outcome) -> Result[Unit, String] {
+  self.filling.remove(hex(digest))
+  guard self.index.manifest(digest)? is Some(manifest) else { return Ok(()) }
+  let mut bits = self.index.stage_bits(digest)?.unwrap_or(Bytes::new((manifest.chunk_count() + 7) / 8))
+  if outcome is Copied(found, read) {
+    self.work.copied_bytes = self.work.copied_bytes + read
+    bits = found.to_bytes()
+    let mut any = false
+    for i in 0..<bits.length() { if bits[i].to_int() != 0 { any = true } }
+    if any { self.index.transaction(fn() { self.index.save_stage(digest, bits) })? }
+  }
+  self.answer_resolved(token, bits)
+  if is_full(bits, manifest.chunk_count()) { return self.stage_full(digest) }
+  if token.is_none() && self.wants.get(hex(digest)).is_some() {
+    // The copy that was to spare the download is not whole after all.
+    self.queue.push(hex(digest))
+  }
+  Ok(())
+}
+
+fn Host::answer_resolved(self : Host, token : Option[Int], bits : Bytes) -> Unit {
+  if token is Some(asked) { self.events.push(seep::SeepEvent::LocalChunksResolved(asked, bits)) }
+}
+
+///| Save the manifests that came since the last tick in one transaction, then look for their chunks.
+fn Host::answer_asked(self : Host) -> Result[Unit, String] {
+  if self.asked.length() == 0 { return Ok(()) }
+  let asked = self.asked.copy()
+  while self.asked.pop().is_some() {}
+  self.index.transaction(fn() {
+    for item in asked {
+      let (token, manifest) = item
+      if self.wants.get(hex(manifest.digest)).is_none() {
+        self.answer_resolved(Some(token), Bytes::new(0))
+        continue
+      }
+      let _ = self.index.save_manifest(manifest)?
+      if self.active.get(hex(manifest.digest)).is_some() { self.active.set(hex(manifest.digest), self.now_ms) }
+      self.resolve(manifest, Some(token))?
+    }
+    Ok(())
+  })
+}
+
+///| Give the engine the next wants. One that got nothing for a while, since no peer here has the
+///| content, goes to the end of the queue, so it cannot keep others from their turn.
+fn Host::ask_engine(self : Host) -> Result[Unit, String] {
+  if self.queue.length() == 0 { return Ok(()) }
+  if self.active.length() >= most_active {
+    if self.now_ms < self.rotate_due && self.rotate_due - self.now_ms <= 1000L { return Ok(()) }
+    self.rotate_due = self.now_ms + 1000L
+    for name in self.active.keys() {
+      guard self.active.get(name) is Some(at) && self.wants.get(name) is Some(want) else { continue }
+      if at > self.now_ms { self.active.set(name, self.now_ms) }
+      if self.now_ms - at < patience_ms || self.writes.get(name).is_some() || self.storing.get(name).is_some() ||
+      self.filling.get(name).is_some() { continue }
+      self.active.remove(name)
+      self.events.push(seep::SeepEvent::ForgetBlob(want.digest))
+      self.queue.push(name)
+    }
+  }
+  let rest : Array[String] = []
+  let mut at = 0
+  while at < self.queue.length() && self.active.length() < most_active {
+    let name = self.queue[at]
+    at = at + 1
+    guard self.wants.get(name) is Some(want) && want.asked && self.active.get(name).is_none() && self.sealed.get(name).is_none() else {
+      continue
+    }
+    if self.filling.get(name).is_some() { rest.push(name); continue }
+    if self.index.manifest(want.digest)? is Some(manifest) {
+      // The engine may still count what was here before, and would then ask nobody.
+      let bits = self.index.stage_bits(want.digest)?.unwrap_or(Bytes::new((manifest.chunk_count() + 7) / 8))
+      self.events.push(seep::SeepEvent::RegisterBlob(manifest, bits, false))
+    }
+    self.events.push(seep::SeepEvent::WantBlob(want.reference))
+    self.active.set(name, self.now_ms)
+  }
+  if at > 0 {
+    for i in at..<self.queue.length() { rest.push(self.queue[i]) }
+    self.queue = rest
+  }
+  Ok(())
+}
+
+// ---- issues ----
+
+fn issue_number(kind : IssueKind) -> Int {
+  match kind {
+    Io => 0
+    Busy => 1
+    Denied => 2
+    Name => 3
+    Collision => 4
+    UnsafeLink => 5
+    LocalChange => 6
+    Content => 7
+  }
+}
+
+fn issue_kind(number : Int64) -> IssueKind {
+  match number.to_int() {
+    1 => IssueKind::Busy
+    2 => IssueKind::Denied
+    3 => IssueKind::Name
+    4 => IssueKind::Collision
+    5 => IssueKind::UnsafeLink
+    6 => IssueKind::LocalChange
+    7 => IssueKind::Content
+    _ => IssueKind::Io
+  }
+}
+
+fn issue_of(why : Trouble) -> IssueKind {
+  match why {
+    Busy => IssueKind::Busy
+    Denied => IssueKind::Denied
+    _ => IssueKind::Io
+  }
+}
+
+fn Trouble::text(self : Trouble) -> String {
+  match self {
+    Busy => "in use by another program"
+    Denied => "permission denied"
+    Moved => "changed meanwhile"
+    NotEmpty => "the directory is not empty"
+    Io(message) => message
+  }
+}
+
+let never : Int64 = 9223372036854775807L
+///| Being tried again right now.
+let retrying : Int64 = 0L
+
+///| Record what went wrong with a path. Those that may pass are tried again after 1 s, 2 s, 4 s and
+///| so on up to an hour.
+fn Host::note(self : Host, path : String, kind : IssueKind, detail : String) -> Result[Unit, String] {
+  let rows = self.index.query("SELECT attempts FROM issues WHERE path=?", params().push_text(path))?
+  let attempts = first_int(rows, 0).unwrap_or(0L).to_int() + 1
+  let due = match kind {
+    Io | Busy | Denied | Content => {
+      let wait = if attempts > 12 { 3600000L } else { 1000L << (attempts - 1) }
+      self.now_ms + (if wait > 3600000L { 3600000L } else { wait })
+    }
+    _ => never
+  }
+  self.index.exec("INSERT OR REPLACE INTO issues VALUES (?,?,?,?,?)", params().push_text(path)
+    .push_int(issue_number(kind)).push_text(detail).push_int(attempts).push_int64(due))
+}
+
+fn Host::clear_issue(self : Host, path : String) -> Result[Unit, String] {
+  if self.index.query("SELECT 1 FROM issues WHERE path=?", params().push_text(path))?.rows() == 0 { return Ok(()) }
+  self.index.exec("DELETE FROM issues WHERE path=?", params().push_text(path))
+}
+
+fn Host::retry_issues(self : Host) -> Result[Unit, String] {
+  if self.now_ms < self.issues_due && self.issues_due - self.now_ms <= 1000L { return Ok(()) }
+  self.issues_due = self.now_ms + 1000L
+  self.drop_stale_issues()?
+  let rows = self.index.query("SELECT path FROM issues WHERE due_ms>0 AND due_ms<=? LIMIT 256", params().push_int64(self.now_ms))?
+  if rows.rows() == 0 { return Ok(()) }
+  self.index.transaction(fn() {
+    for r in 0..<rows.rows() {
+      let path = rows.string(r, 0).unwrap_or("")
+      self.index.exec("UPDATE issues SET due_ms=? WHERE path=?", params().push_int64(retrying).push_text(path))?
+      let key = seep_fs_key(path)
+      self.index.exec("UPDATE versions SET settled=0 WHERE key=? AND settled=2", params().push_text(key))?
+      if self.index.file_at(path)? is Some(row) {
+        self.index.exec("UPDATE versions SET settled=0 WHERE key=? AND settled=2", params().push_text(row.key))?
+      }
+      self.scan.ask(parent_of(path))
+    }
+    Ok(())
+  })
+}
+
+///| Forget trouble with paths that neither the tree nor any version has now.
+fn Host::drop_stale_issues(self : Host) -> Result[Unit, String] {
+  let rows = self.index.query("SELECT path FROM issues i WHERE (due_ms=0 OR kind IN (3,5)) AND NOT EXISTS (SELECT 1 " +
+    "FROM versions v WHERE v.key=i.path) LIMIT 256", params())?
+  for r in 0..<rows.rows() {
+    let path = rows.string(r, 0).unwrap_or("")
+    if self.index.file_at(path)?.is_none() && is_gone(self.fs.stat(path)) { self.clear_issue(path)? }
+  }
+  Ok(())
+}
+
+///| What needs attention, at most `limit` entries after the path `after`.
+pub fn Host::issues(self : Host, after~ : String = "", limit~ : Int = 100) -> Result[Array[Issue], String] {
+  let rows = self.index.query("SELECT path,kind,detail,attempts FROM issues WHERE path>? ORDER BY path LIMIT ?",
+    params().push_text(after).push_int(limit))?
+  let out : Array[Issue] = []
+  for r in 0..<rows.rows() {
+    out.push(Issue::{
+      path: rows.string(r, 0).unwrap_or(""), kind: issue_kind(rows.int64(r, 1).unwrap_or(0L)),
+      detail: rows.string(r, 2).unwrap_or(""), attempts: rows.int64(r, 3).unwrap_or(0L).to_int(),
+    })
+  }
+  Ok(out)
+}
+
+pub fn Host::status(self : Host) -> Result[Status, String] {
+  let state = if self.broken is Some(why) { FolderState::Broken(why) }
+  else if !self.root_ok { FolderState::RootMissing }
+  else if !self.ready { FolderState::Waiting }
+  else if self.scan.held.length() > 0 { FolderState::ConfirmDeletes(self.scan.held.length()) }
+  else if self.scan.is_running() { FolderState::Scanning } else { FolderState::Idle }
+  Ok(Status::{
+    state, issues: self.index.count("SELECT count(*) FROM issues")?,
+    unshown: self.index.count("SELECT count(DISTINCT key) FROM versions WHERE settled<>1")?,
+    watcher_degraded: self.scan.unwatched, trash_blocked: self.trash_blocked,
+  })
+}
+
+// ---- time ----
+
+///| Give the host time: it takes finished work in, reads some directories and starts the next batch.
+///| Call it often, and again at once while it returns `true`.
+pub fn Host::tick(self : Host, now_ms : Int64) -> Bool {
+  self.now_ms = now_ms
+  self.finish_jobs()
+  if self.broken.is_some() {
+    for name in self.writes.keys() {
+      if self.writes.get(name) is Some(pending) { self.answer_chunks(pending, false) }
+      self.writes.remove(name)
+    }
+    return false
+  }
+  self.attempt(self.advance())
+  self.is_busy()
+}
+
+fn Host::advance(self : Host) -> Result[Unit, String] {
+  self.answer_asked()?
+  self.flush_writes()?
+  if !self.root_ok {
+    if self.now_ms < self.root_due && self.root_due - self.now_ms <= 1000L { return Ok(()) }
+    self.root_due = self.now_ms + 1000L
+    if !self.check_root() { return Ok(()) }
+    learn_case(self.fs, self.index)?
+  }
+  self.retry_issues()?
+  self.offer_refused()?
+  self.scan_step()?
+  if self.broken.is_none() && self.root_ok {
+    self.project_step()?
+    self.ask_engine()?
+    self.purge_trash()?
+  }
+  Ok(())
+}
+
+fn Host::is_busy(self : Host) -> Bool {
+  self.broken.is_none() && self.root_ok &&
+  (self.own_jobs.length() > 0 || self.events.length() > 0 || self.scan.is_running() || self.asked.length() > 0 ||
+    self.writes.length() > 0 && self.storing.length() == 0)
+}
+
+// ---- trash ----
+
+fn Host::purge_trash(self : Host) -> Result[Unit, String] {
+  if self.options.retention_ms < 0L || self.publishing { return Ok(()) }
+  if self.now_ms < self.purge_due && self.purge_due - self.now_ms <= 60000L { return Ok(()) }
+  self.purge_due = self.now_ms + 60000L
+  let rows = self.index.query("SELECT seq,archive,archived_ms FROM trash WHERE state=1 AND archived_ms<=? LIMIT 1024",
+    params().push_int64(self.now_ms - self.options.retention_ms))?
+  self.trash_blocked = false
+  if rows.rows() == 0 { return Ok(()) }
+  let entries : Array[seep_fs::TrashEntry] = []
+  for r in 0..<rows.rows() {
+    entries.push(seep_fs::TrashEntry::{
+      archived_ms: rows.int64(r, 2).unwrap_or(0L), archive_rel_path: rows.string(r, 1).unwrap_or(""),
+    })
+  }
+  let gone : Array[String] = []
+  for action in seep_fs::plan_trash_purge(entries, self.now_ms, self.options.retention_ms)? {
+    guard action is TrashPurge(path) else { continue }
+    match self.fs.unlink(path) {
+      Ok(_) | Err(NotFound) => {
+        gone.push(path)
+        let mut dir = parent_of(path)
+        while dir != "" && dir != trash_dir && self.fs.rmdir(dir) is Ok(_) { dir = parent_of(dir) }
+      }
+      Err(_) => self.trash_blocked = true
+    }
+  }
+  self.index.transaction(fn() {
+    for path in gone { self.index.exec("DELETE FROM trash WHERE archive=?", params().push_text(path))? }
+    Ok(())
+  })
+}
+
+fn split_lines(raw : Bytes) -> Array[String] {
+  let out : Array[String] = []
+  for line in raw.to_string().split("\n") { if line != "" { out.push(line) } }
+  out
 }

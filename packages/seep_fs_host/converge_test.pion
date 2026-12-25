@@ -1,0 +1,275 @@
+import "dstate_sync"
+import "fs_ops"
+import "seep_fs"
+
+///| Every content a person had before the devices met again is still somewhere.
+fn expect_kept(net : Net, before : Map[String, Bool]) -> Unit {
+  let after : Map[String, Bool] = Map::new()
+  for node in net.nodes { for hash in all_contents(node.fs, true).keys() { after.set(hash, true) } }
+  for hash in before.keys() { if after.get(hash).is_none() { panic("lost " + hash + "\n" + net.describe(0)) } }
+}
+
+fn everything(net : Net) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map::new()
+  for node in net.nodes { for hash in all_contents(node.fs, false).keys() { out.set(hash, true) } }
+  out
+}
+
+test "moved directories, edits below them and names that differ in case converge" {
+  for seed in 0..<12 {
+    let net = Net::new(3, 200 + seed)
+    // One of the disks does not tell upper case from lower case.
+    net.fs(2).fold_case = true
+    let a = net.fs(0)
+    for i in 0..<6 {
+      a.text("work/plans/p" + i.to_string(), "plan " + i.to_string())
+      a.text("work/notes/n" + i.to_string(), "note " + i.to_string())
+    }
+    a.put("work/plans/film.bin", noise(5 * dstate_sync::fastcdc_avg_size, 201))
+    net.start()
+    net.link_all()
+    net.settle()
+    net.expect_same()
+    net.cut_all()
+    let (b, c) = (net.fs(1), net.fs(2))
+    a.move_to("work/plans", "work/ideas")
+    a.text("Readme", "upper")
+    b.move_to("work/plans", "archive")
+    b.text("work/notes/n1", "edited by the second")
+    b.text("README", "all upper")
+    c.text("work/plans/p2", "edited below the old name")
+    c.erase("work/plans/p3")
+    c.text("readme", "lower")
+    c.move_to("work/notes/n4", "work/notes/N4")
+    net.settle()
+    let before = everything(net)
+    // Break the exchange off a few times on the way.
+    for _ in 0..<3 {
+      net.link_all()
+      let end = net.wire_bytes + (2000 + net.random.below(200000)).to_int64()
+      let _ = net.run_until(fn() { net.wire_bytes >= end })
+      net.cut_all()
+    }
+    net.link_all()
+    net.settle()
+    net.pass(3700000L)
+    expect_kept(net, before)
+    // The disk that folds case shows some names in another way, but the same versions.
+    for i in 0..<3 { net.expect_sound(i) }
+    let state = net.engine(0).snapshot().live_state_digest()
+    for i in 1..<3 { check(net.engine(i).snapshot().live_state_digest() == state, "the versions differ") }
+    check(a.tree() == b.tree(), "the trees differ\n" + net.describe(0) + "\n" + net.describe(1))
+    check(all_contents(c, false).length() == all_contents(a, false).length(), "the third tree lacks something\n" + net.describe(0) + "\n" + net.describe(2))
+    for fs in [a, b, c] {
+      for i in [0, 1, 4, 5] { check(fs.stat("work/plans/p" + i.to_string()) is Err(_), "a moved file came back") }
+      check(fs.content("work/plans/p2") == Some("edited below the old name".to_bytes()), "an edit below a moved directory is gone")
+      check(fs.stat("work/ideas/p5") is Ok(_) && fs.stat("archive/p5") is Ok(_), "one of the two moves is gone")
+    }
+    net.close()
+  }
+}
+
+fn random_path(random : Random) -> String {
+  let dirs = ["", "x", "y", "x/z", "y/w"]
+  let names = ["a", "b", "c", "x", "z"]
+  join(dirs[random.below(dirs.length())], names[random.below(names.length())])
+}
+
+///| One thing a person does, if the tree allows it.
+fn random_change(fs : MemFs, random : Random, unique : Int) -> Unit {
+  let path = random_path(random)
+  let found = fs.stat(path)
+  match random.below(8) {
+    0 | 1 | 2 | 3 => {
+      // A directory in the way of a file, or a file in the way of a directory, stays.
+      let mut dir = parent_of(path)
+      while dir != "" {
+        if fs.stat(dir) is Ok(stat) && stat.kind != fs_ops::FileKind::Dir { return }
+        dir = parent_of(dir)
+      }
+      if found is Ok(stat) && stat.kind == fs_ops::FileKind::Dir { return }
+      fs.put(path, noise(20 + random.below(400), 10000 + unique))
+    }
+    4 | 5 => if found is Ok(_) { fs.erase(path) }
+    6 => {
+      let to = random_path(random)
+      if found is Ok(_) && fs.stat(to) is Err(_) && fs.stat(parent_of(to)) is Ok(stat) && stat.kind == fs_ops::FileKind::Dir &&
+      !(to + "/").starts_with(path + "/") { fs.move_to(path, to) }
+    }
+    _ => if found is Ok(stat) && stat.kind == fs_ops::FileKind::File {
+      fs.by_user(fn() { fs.set_meta(path, if (stat.mode & 0x40) != 0 { 0x1A4 } else { 0x1ED }, stat.mtime_ns) })
+    }
+  }
+}
+
+test "random changes on devices that meet now and then converge and lose nothing" {
+  for seed in 0..<40 {
+    let net = Net::new(3, 300 + seed)
+    let random = Random::new(900 + seed)
+    if seed % 2 == 1 { for node in net.nodes { node.jumbled = true } }
+    // Clocks that are off by a year in both directions decide nothing about what survives.
+    if seed % 4 == 1 { net.nodes[1].skew = 31536000000L; net.nodes[2].skew = -31536000000L }
+    net.start()
+    net.link_all()
+    net.settle()
+    let mut unique = seed * 1000
+    for round in 0..<4 {
+      net.cut_all()
+      for i in 0..<3 {
+        for _ in 0..<random.below(9) {
+          random_change(net.fs(i), random, unique)
+          unique = unique + 1
+          if random.below(3) == 0 { net.settle() }
+        }
+      }
+      net.settle()
+      let before = everything(net)
+      net.link_all()
+      if random.below(2) == 0 {
+        let end = net.wire_bytes + random.below(20000).to_int64()
+        let _ = net.run_until(fn() { net.wire_bytes >= end })
+        net.cut_all()
+        if random.below(2) == 0 { net.reopen(random.below(3)) }
+        net.link_all()
+      }
+      net.settle()
+      // A deletion that a scan held back is let go.
+      for i in 0..<3 { if state(net, i) is ConfirmDeletes(_) { net.host(i).confirm_deletes() } }
+      net.settle()
+      net.pass(3700000L)
+      expect_kept(net, before)
+      net.expect_same()
+      let _ = round
+    }
+    net.close()
+  }
+}
+
+test "both versions of a file survive when clocks are a year apart" {
+  for ahead in [-31536000000L, 31536000000L] {
+    let net = Net::new(2, 400)
+    net.nodes[1].skew = ahead
+    let (a, b) = (net.fs(0), net.fs(1))
+    a.text("note.txt", "base")
+    net.start()
+    let first = net.link(0, 1)
+    net.settle()
+    net.cut(first)
+    a.text("note.txt", "from the first")
+    b.text("note.txt", "from the second")
+    net.settle()
+    let _ = net.link(0, 1)
+    net.settle()
+    net.expect_same()
+    check(a.tree().length() == 2, "a version is gone" + show(a.tree()))
+    // Whoever deletes the copy and edits the file has settled it for good.
+    let copy = if a.tree()[0].starts_with("note.txt ") { a.tree()[1] } else { a.tree()[0] }
+    b.erase(copy.slice(0, copy.length() - 13))
+    net.settle()
+    a.text("note.txt", "decided")
+    net.settle()
+    net.expect_same()
+    check(a.tree().length() == 1 && b.content("note.txt") == Some("decided".to_bytes()), "the conflict was not settled" + show(b.tree()))
+    net.close()
+  }
+}
+
+test "a file that loses a conflict is kept, whatever wins and however long copies take" {
+  for turns in [0, 3, 200] {
+    for winner in 0..<5 {
+      let net = Net::new(2, 440 + winner)
+      let (a, b) = (net.fs(0), net.fs(1))
+      for node in net.nodes { node.copy_turns = turns }
+      a.put("film.bin", noise(3 * dstate_sync::fastcdc_avg_size, 440))
+      net.start()
+      let first = net.link(0, 1)
+      net.settle()
+      net.cut(first)
+      // Only the first device ever has these bytes under this name.
+      let mine = noise(12 * dstate_sync::fastcdc_avg_size, 441)
+      a.put("film.bin", mine)
+      net.settle()
+      net.pass(5000L)
+      b.erase("film.bin")
+      match winner {
+        0 => b.put("film.bin", Bytes::new(0))
+        1 => b.by_user(fn() { b.mkdir("film.bin") })
+        2 => b.by_user(fn() { b.symlink("elsewhere", "film.bin") })
+        3 => b.put("film.bin", noise(2 * dstate_sync::fastcdc_avg_size, 442))
+        // One chunk is here long before a slow copy has read anything.
+        _ => b.put("film.bin", noise(1000, 443))
+      }
+      net.settle()
+      let _ = net.link(0, 1)
+      net.settle()
+      net.expect_same()
+      check(a.tree().length() == 2, "not both versions are here\n" + net.describe(0))
+      check(!(a.content("film.bin") == Some(mine)), "the older change won")
+      let kept = hex(crypto_accel_hash(mine)).slice(0, 12)
+      for fs in [a, b] { check(all_contents(fs, false).get(kept).is_some(), "the version that lost is gone\n" + net.describe(0)) }
+      if winner < 3 { check(net.host(0).work().copied_bytes == 0L, "a file was copied that could move") }
+      net.close()
+    }
+  }
+}
+
+test "a restored old index neither reuses sequence numbers nor undoes anything" {
+  let net = Net::new(2, 410)
+  let (a, b) = (net.fs(0), net.fs(1))
+  for i in 0..<10 { a.text("f" + i.to_string(), "old " + i.to_string()) }
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  net.shut(0)
+  let backup = must(fs_result(fs_ops::read_file(net.nodes[0].db)))
+  must(net.open(0))
+  let _ = net.link(0, 1)
+  for i in 0..<10 {
+    a.text("f" + i.to_string(), "new " + i.to_string())
+    net.settle()
+  }
+  a.erase("f9")
+  net.settle()
+  net.expect_same()
+  net.shut(0)
+  must(fs_result(fs_ops::write_file_atomic(net.nodes[0].db, backup)))
+  a.text("after", "written after the restore")
+  a.text("f0", "newest")
+  must(net.open(0))
+  net.settle()
+  check(net.nodes[0].announced > 0 && state(net, 0) == FolderState::Waiting, "numbers were given out before a peer was heard")
+  let _ = net.link(0, 1)
+  net.settle()
+  net.pass(61000L)
+  net.expect_same()
+  check(b.content("after") == Some("written after the restore".to_bytes()) && b.content("f0") == Some("newest".to_bytes()), "a new change was dropped")
+  for i in 1..<9 { check(b.content("f" + i.to_string()) == Some(("new " + i.to_string()).to_bytes()), "an old index undid a change") }
+  net.close()
+}
+
+test "a folder without peers can count for itself" {
+  let net = Net::new(1, 420)
+  net.nodes[0].options = Options::{ ..Options::default(), wait_for_peer: false }
+  net.fs(0).text("alone", "one")
+  net.start()
+  net.settle()
+  net.expect_sound(0)
+  check(net.engine(0).is_live("alone"), "nothing was announced")
+  net.close()
+}
+
+test "contexts stay without holes while files come and go" {
+  let net = Net::new(3, 430)
+  net.start()
+  net.link_all()
+  net.settle()
+  for round in 0..<30 {
+    let fs = net.fs(round % 3)
+    let path = "f" + (round % 4).to_string()
+    if round % 5 == 4 && fs.stat(path) is Ok(_) { fs.erase(path) } else { fs.text(path, "round " + round.to_string()) }
+    let _ = net.run_until(fn() { net.random.below(40) == 0 })
+  }
+  net.settle()
+  net.expect_same()
+  net.close()
+}

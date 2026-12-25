@@ -1,14 +1,17 @@
 [package]
 name = "seep_fs_host"
-version = "0.1.1"
+version = "0.2.0"
 license = "MIT"
 description = "Native filesystem host for Seep synchronization"
 
+[native]
+allow_deps = ["crypto_accel"]
+
 [dependencies]
+os = { std = true }
 fs_ops = { path = "../fs_ops" }
 sqlite = { path = "../sqlite" }
 seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/seep" }
 seep_fs = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/seep_fs" }
 dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/dstate_sync" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/crypto" }
-tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/tls13" }
+crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/crypto_accel" }

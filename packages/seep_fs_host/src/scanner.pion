@@ -1,0 +1,683 @@
+import "dstate_sync"
+import "fs_ops"
+import "seep"
+import "seep_fs"
+
+///| A round reads directories (all, or those that something changed in), then waits for the hashes
+///| it asked for, then deals with what is gone. Deletions come last because only a finished round
+///| can tell a moved file from a deleted one.
+struct Scan {
+  queue : Array[(String, Bool)]
+  mut head : Int
+  mut running : Bool
+  mut full : Bool
+  ///| Directories to read in the next round, and when it may start.
+  asked : Map[String, Bool]
+  mut asked_at : Int64
+  mut full_due : Int64
+  mut hashing : Int
+  missing : Array[FileRow]
+  ///| Rows whose file was found under another name.
+  moved : Map[String, Bool]
+  ready : Array[Found]
+  ///| Deletions that wait for a person.
+  mut held : Array[FileRow]
+  mut confirmed : Bool
+  ignore_files : Map[String, String]
+  mut rules : Option[seep_fs::IgnoreRules]
+  mut rules_changed : Bool
+  mut walked_once : Bool
+  mut unwatched : Bool
+}
+
+struct Found {
+  path : String
+  key : String
+  stat : Stat
+  ///| What the index says of this path, and of the path the file came from.
+  row : Option[FileRow]
+  from : Option[FileRow]
+  mut target : Option[String]
+  mut digest : Option[Bytes]
+  mut manifest : Option[dstate_sync::PackedBlobManifest]
+}
+
+fn Scan::new() -> Scan {
+  Scan::{
+    queue: [], head: 0, running: false, full: false, asked: Map::new(), asked_at: 0L, full_due: 0L, hashing: 0, missing: [],
+    moved: Map::new(), ready: [], held: [], confirmed: false, ignore_files: Map::new(), rules: None, rules_changed: false,
+    walked_once: false, unwatched: false,
+  }
+}
+
+fn Scan::ask(self : Scan, dir : String) -> Unit { self.asked.set(dir, true) }
+
+fn Scan::is_running(self : Scan) -> Bool { self.running }
+
+///| Read the whole tree in the next round.
+pub fn Host::rescan(self : Host) -> Unit { self.scan.full_due = 0L }
+
+let dirs_per_tick : Int = 64
+let batch_files : Int = 1024
+///| Deltas of this host the engine may hold at a time.
+let deltas_in_flight : Int = 8
+
+fn Host::scan_step(self : Host) -> Result[Unit, String] {
+  if !self.ready { return Ok(()) }
+  self.read_watcher()
+  let scan = self.scan
+  if !scan.running {
+    if !self.begin_round() { return Ok(()) }
+  }
+  let mut dirs = 0
+  while scan.head < scan.queue.length() && dirs < dirs_per_tick && scan.hashing < 256 && scan.ready.length() < 4096 {
+    let (dir, deep) = scan.queue[scan.head]
+    scan.head = scan.head + 1
+    dirs = dirs + 1
+    self.read_dir(dir, deep)?
+  }
+  if scan.ready.length() >= batch_files { self.announce_ready()? }
+  if scan.head < scan.queue.length() { return Ok(()) }
+  if scan.full && !scan.walked_once { scan.walked_once = true }
+  if scan.hashing > 0 { return Ok(()) }
+  self.announce_ready()?
+  if scan.ready.length() > 0 { return Ok(()) }
+  self.end_round()
+}
+
+fn Host::read_watcher(self : Host) -> Unit {
+  let scan = self.scan
+  match self.fs.watch() {
+    Unavailable => {
+      scan.unwatched = true
+      let latest = self.now_ms + self.options.unwatched_rescan_ms
+      if scan.full_due > latest { scan.full_due = latest }
+    }
+    Changes(paths, overflow) => {
+      scan.unwatched = false
+      if overflow { scan.full_due = 0L }
+      for path in paths {
+        if path == "" { scan.full_due = 0L }
+        else if !is_reserved(parent_of(path)) && !is_own_file(base_of(path)) { scan.ask(parent_of(path)) }
+      }
+    }
+  }
+}
+
+fn Host::begin_round(self : Host) -> Bool {
+  let scan = self.scan
+  // A clock that was set back must not put the next scan off for longer than usual.
+  let full = self.now_ms >= scan.full_due || scan.full_due - self.now_ms > self.options.rescan_ms
+  if !full && (scan.asked.length() == 0 || self.now_ms < scan.asked_at && scan.asked_at - self.now_ms < 1000L) { return false }
+  if !self.check_root() { return false }
+  while scan.queue.pop().is_some() {}
+  scan.head = 0
+  while scan.missing.pop().is_some() {}
+  for key in scan.moved.keys() { scan.moved.remove(key) }
+  if full {
+    self.attempt(self.index.exec("DELETE FROM issues WHERE kind IN (3,4)", params()))
+    scan.queue.push(("", true))
+    for key in scan.ignore_files.keys() { if key != "" { scan.ignore_files.remove(key) } }
+    let wait = if scan.unwatched { self.options.unwatched_rescan_ms } else { self.options.rescan_ms }
+    scan.full_due = self.now_ms + wait
+  } else {
+    for dir in scan.asked.keys() { scan.queue.push((dir, false)) }
+  }
+  for dir in scan.asked.keys() { scan.asked.remove(dir) }
+  scan.asked_at = self.now_ms + 200L
+  scan.full = full
+  scan.running = true
+  true
+}
+
+///| Whether the folder leaves this path alone: an ignore rule names it or it was not selected.
+fn Host::is_excluded(self : Host, key : String, is_dir : Bool) -> Bool {
+  if self.scan.rules is Some(rules) && rules.is_ignored(key, is_dir) { return true }
+  !self.is_selected(key, is_dir)
+}
+
+fn Host::is_selected(self : Host, key : String, is_dir : Bool) -> Bool {
+  guard self.selection is Some(paths) else { return true }
+  for path in paths {
+    if key == path || key.starts_with(path + "/") || is_dir && path.starts_with(key + "/") { return true }
+  }
+  false
+}
+
+fn Host::load_rules(self : Host, dir : String, present : Bool) -> Result[Unit, String] {
+  let scan = self.scan
+  let text = if present {
+    match self.fs.read(join(dir, ".seepignore"), 0L, 1048576) {
+      Ok(bytes) => {
+        self.clear_issue(join(dir, ".seepignore"))?
+        Some(bytes.to_string())
+      }
+      Err(e) => {
+        self.note(join(dir, ".seepignore"), issue_of(trouble(e)), e.message())?
+        return Ok(())
+      }
+    }
+  } else { None }
+  let before = scan.ignore_files.get(dir)
+  if text == before { return Ok(()) }
+  match text {
+    Some(content) => scan.ignore_files.set(dir, content)
+    None => scan.ignore_files.remove(dir)
+  }
+  let layers : Array[seep_fs::IgnoreLayer] = []
+  for root in scan.ignore_files.keys() {
+    if scan.ignore_files.get(root) is Some(content) {
+      layers.push(seep_fs::IgnoreLayer::{ root: seep_fs_key(root), content })
+    }
+  }
+  match seep_fs::compile_ignore(layers) {
+    Ok(rules) => {
+      scan.rules = Some(rules)
+      if scan.walked_once { scan.rules_changed = true }
+    }
+    Err(e) => self.note(join(dir, ".seepignore"), IssueKind::Name, e)?
+  }
+  Ok(())
+}
+
+fn Host::read_dir(self : Host, dir : String, deep : Bool) -> Result[Unit, String] {
+  let scan = self.scan
+  self.work.listed = self.work.listed + 1
+  let items = match self.fs.list(dir) {
+    Ok(items) => items
+    Err(NotFound) | Err(NotDirectory) | Err(SymlinkLoop) => {
+      // Its own entry says what became of it, unless that is the root.
+      if dir == "" { self.root_ok = false; self.abort_round() } else { scan.ask(parent_of(dir)) }
+      return Ok(())
+    }
+    Err(e) => {
+      if dir == "" { self.abort_round() }
+      // What is in it is unknown, so nothing counts as deleted.
+      return self.note(dir, issue_of(trouble(e)), e.message())
+    }
+  }
+  self.clear_issue(dir)?
+  let mut has_rules = false
+  for item in items { if item.name == ".seepignore" && item.stat.kind == fs_ops::FileKind::File { has_rules = true } }
+  self.load_rules(dir, has_rules)?
+  let rows : Map[String, FileRow] = Map::new()
+  let order : Array[String] = []
+  for row in self.index.files("parent=?", params().push_text(self.index.fold(dir)))? {
+    let fold = self.index.fold(row.path)
+    if fold == "" { continue }
+    rows.set(fold, row)
+    order.push(fold)
+  }
+  let names : Map[String, String] = Map::new()
+  for item in items {
+    let path = join(dir, item.name)
+    if is_reserved(item.name) { continue }
+    let key = match key_of(path) {
+      Ok(key) => key
+      Err(why) => {
+        self.note(path, IssueKind::Name, why)?
+        continue
+      }
+    }
+    if self.options.windows_names && seep_fs::windows_path_issue(key) is Some(why) {
+      self.note(path, IssueKind::Name, why)?
+      continue
+    }
+    let fold = self.index.fold(path)
+    let row = rows.get(fold)
+    if self.busy.get(fold).is_some() {
+      rows.remove(fold)
+      scan.ask(dir)
+      continue
+    }
+    if names.get(fold) is Some(other) || row is Some(known) && known.path != path && self.fs.stat(known.path) is Ok(s) && s != item.stat {
+      let _ = other_name(names.get(fold), row)
+      self.note(path, IssueKind::Collision, "another entry here has the same name up to its spelling")?
+      continue
+    }
+    names.set(fold, path)
+    rows.remove(fold)
+    let is_dir = item.stat.kind == fs_ops::FileKind::Dir
+    if self.is_excluded(key, is_dir) {
+      // Out of sight, not deleted: the versions stay as they are.
+      if row is Some(known) && known.state != edited && self.is_selected(key, is_dir) { self.untrack(known)? }
+      continue
+    }
+    if self.in_flight.get(key).is_some() || row is Some(known) && self.in_flight.get(known.key).is_some() {
+      scan.ask(dir)
+      if is_dir && deep { scan.queue.push((path, true)) }
+      continue
+    }
+    self.look_at(path, key, item.stat, row)?
+    if is_dir && (deep || !(row is Some(known) && known.stat.kind == fs_ops::FileKind::Dir)) { scan.queue.push((path, true)) }
+  }
+  for fold in order {
+    if rows.get(fold) is Some(row) && self.busy.get(fold).is_none() { scan.missing.push(row) }
+  }
+  Ok(())
+}
+
+fn other_name(a : Option[String], row : Option[FileRow]) -> String {
+  match (a, row) {
+    (Some(name), _) => name
+    (None, Some(known)) => known.path
+    _ => ""
+  }
+}
+
+fn Host::untrack(self : Host, row : FileRow) -> Result[Unit, String] {
+  self.index.transaction(fn() {
+    self.index.drop_file(row.path)?
+    if row.stat.kind == fs_ops::FileKind::Dir {
+      for below in self.index.files_below(row.path)? { self.index.drop_file(below.path)? }
+    }
+    Ok(())
+  })
+}
+
+///| The permission bits this folder synchronizes.
+fn Host::mode_bits(self : Host, mode : Int) -> Int {
+  match self.options.permissions {
+    All => mode & 0x1FF
+    Executable => if (mode & 0x40) != 0 { 1 } else { 0 }
+  }
+}
+
+fn Host::look_at(self : Host, path : String, key : String, stat : Stat, row : Option[FileRow]) -> Result[Unit, String] {
+  let scan = self.scan
+  let mut from : Option[FileRow] = None
+  if row is Some(known) && known.stat.kind == stat.kind && known.path == path && known.state != deleted {
+    // The time of a directory says that its entries changed, which a scan sees anyway.
+    let same = if stat.kind == fs_ops::FileKind::Dir { self.mode_bits(known.stat.mode) == self.mode_bits(stat.mode) }
+    else { known.stat == stat }
+    if same || stat.kind == fs_ops::FileKind::Dir && known.birth.is_none() { return Ok(()) }
+  }
+  match stat.kind {
+    Other => return Ok(())
+    Dir => ()
+    _ => {
+      if row is Some(known) && known.path != path { from = Some(known) }
+      else if row.is_none() {
+        for old in self.index.files("ino=? AND dev=?", params().push_int64(stat.ino).push_int64(stat.dev))? {
+          if old.stat.kind == stat.kind && old.state != deleted && self.scan.moved.get(self.index.fold(old.path)).is_none() &&
+          self.busy.get(self.index.fold(old.path)).is_none() && self.in_flight.get(old.key).is_none() &&
+          is_gone(self.fs.stat(old.path)) {
+            from = Some(old)
+            break
+          }
+        }
+      }
+    }
+  }
+  if from is Some(old) { scan.moved.set(self.index.fold(old.path), true) }
+  let row = if row is Some(known) && known.path != path { None } else { row }
+  let found = Found::{ path, key, stat, row, from, target: None, digest: None, manifest: None }
+  match stat.kind {
+    Link => match self.fs.read_link(path) {
+      Ok(target) => found.target = Some(target)
+      Err(e) => return self.note(path, issue_of(trouble(e)), e.message())
+    }
+    File => {
+      let base = if from.is_some() { from } else { row }
+      // A move or a new mode alone leaves the bytes, and what is known of them, as they were.
+      if base is Some(old) && old.stat.size == stat.size && old.stat.mtime_ns == stat.mtime_ns && old.stat.ino == stat.ino &&
+      old.stat.dev == stat.dev && old.digest is Some(_) {
+        found.digest = old.digest
+      } else {
+        scan.hashing = scan.hashing + 1
+        self.work.hashed = self.work.hashed + 1
+        self.start(Hash(path, stat), HashFor(found))
+        return Ok(())
+      }
+    }
+    _ => ()
+  }
+  scan.ready.push(found)
+  Ok(())
+}
+
+fn Host::hashed(self : Host, found : Found, outcome : Outcome) -> Result[Unit, String] {
+  let scan = self.scan
+  scan.hashing = scan.hashing - 1
+  match outcome {
+    Hashed(digest, packed) => {
+      let manifest = if found.stat.size == 0L { small_manifest(digest.to_bytes(), 0L)? } else {
+        convert_error(dstate_sync::PackedBlobManifest::new(digest.to_bytes(), found.stat.size,
+          dstate_sync::chunking_fastcdc_256k, packed.to_bytes()), manifest_error)?
+      }
+      found.digest = Some(manifest.digest)
+      found.manifest = Some(manifest)
+      scan.ready.push(found)
+      Ok(())
+    }
+    Failed(why) => {
+      if found.from is Some(old) { scan.moved.set(self.index.fold(old.path), true) }
+      // Still being written, or gone again: the next look decides.
+      self.note(found.path, issue_of(why), why.text())
+    }
+    _ => Ok(())
+  }
+}
+
+fn Found::meta(self : Found) -> Result[seep_fs::FileMeta, String] {
+  match self.stat.kind {
+    Dir => Ok(seep_fs::FileMeta::{
+      kind: seep_fs::Kind::Dir, size: 0L, mtime_ns: 0L, mode: self.stat.mode, symlink_target: None, blob_ref: None,
+    })
+    Link => Ok(seep_fs::FileMeta::{
+      kind: seep_fs::Kind::Symlink, size: 0L, mtime_ns: 0L, mode: 0, symlink_target: self.target, blob_ref: None,
+    })
+    _ => {
+      guard self.manifest is Some(manifest) else { return Err("file without a manifest") }
+      Ok(seep_fs::FileMeta::{
+        kind: seep_fs::Kind::File, size: self.stat.size, mtime_ns: self.stat.mtime_ns, mode: self.stat.mode,
+        symlink_target: None, blob_ref: Some(sync_result(manifest.blob_ref())?),
+      })
+    }
+  }
+}
+
+fn Found::row_for(self : Found, birth : Option[dstate_sync::Dot], state : Int) -> FileRow {
+  FileRow::{ path: self.path, key: self.key, stat: self.stat, digest: self.digest, target: self.target, birth, state }
+}
+
+fn is_same_content(a : seep_fs::FileMeta, b : seep_fs::FileMeta) -> Bool {
+  a.kind == b.kind && a.blob_ref == b.blob_ref && a.symlink_target == b.symlink_target
+}
+
+///| Every complete version of a key, the one that wins first.
+fn versions_of(store : dstate_sync::SyncStore, key : String) -> (Bool, Array[seep_fs::Version]) {
+  let projection = seep_fs::project(store, key, [])
+  let out : Array[seep_fs::Version] = []
+  if projection.winner is Some(winner) { out.push(winner) }
+  for conflict in projection.conflicts { out.push(conflict.version) }
+  (projection.complete, out)
+}
+
+fn merge_into(batch : dstate_sync::DeltaBatch, more : dstate_sync::DeltaBatch) -> Unit {
+  for item in more.entities { batch.entities.push(item) }
+  for cell in more.cells { batch.cells.push(cell) }
+  let _ = batch.ctx.merge(more.ctx)
+}
+
+///| Turn what a round found into one delta, or into rows alone where a version says the same already.
+fn Host::announce_ready(self : Host) -> Result[Unit, String] {
+  let scan = self.scan
+  if scan.ready.length() == 0 || self.local.length() >= deltas_in_flight { return Ok(()) }
+  let items : Array[Found] = []
+  let later : Array[Found] = []
+  let taken : Map[String, Bool] = Map::new()
+  for found in scan.ready {
+    let mut clash = taken.get(found.key).is_some() || self.in_flight.get(found.key).is_some()
+    if found.from is Some(old) && (taken.get(old.key).is_some() || self.in_flight.get(old.key).is_some()) { clash = true }
+    if clash || items.length() >= batch_files { later.push(found); continue }
+    taken.set(found.key, true)
+    if found.from is Some(old) { taken.set(old.key, true) }
+    items.push(found)
+  }
+  while scan.ready.pop().is_some() {}
+  for found in later { scan.ready.push(found) }
+  let batch = no_delta()
+  let group = LocalGroup::{ probe: dstate_sync::Dot::new(self.actor, 0L), own: true, rows: [], drops: [], keys: [], manifests: [] }
+  let adopted : Array[(Found, dstate_sync::Dot, Bool)] = []
+  let kept : Array[FileRow] = []
+  for found in items {
+    if found.manifest.is_none() && found.digest is Some(digest) { found.manifest = self.index.manifest(digest)? }
+    if found.stat.kind == fs_ops::FileKind::File && found.manifest.is_none() {
+      // Known by its stamp only, so read it after all.
+      if self.index.file_at(found.path)? is Some(_) { self.index.transaction(fn() { self.index.drop_file(found.path) })? }
+      scan.ask(parent_of(found.path))
+      continue
+    }
+    let meta = found.meta()?
+    let store = self.index.load_key(found.key)?
+    let (_, live) = versions_of(store, found.key)
+    let mut same : Option[seep_fs::Version] = None
+    for version in live { if same.is_none() && is_same_content(version.meta, meta) { same = Some(version) } }
+    let base = match found.row {
+      Some(row) if row.key == found.key => row.birth
+      _ => None
+    }
+    if same is Some(version) && found.from.is_none() {
+      let mode_edited = found.row is Some(row) && row.key == found.key && meta.kind != seep_fs::Kind::Symlink &&
+      self.mode_bits(row.stat.mode) != self.mode_bits(found.stat.mode) &&
+      self.mode_bits(version.meta.mode) != self.mode_bits(found.stat.mode)
+      if !mode_edited || self.options.direction == Direction::ReceiveOnly {
+        adopted.push((found, version.birth.dot(), false))
+        continue
+      }
+    }
+    if self.options.direction == Direction::ReceiveOnly {
+      kept.push(found.row_for(base, edited))
+      if found.from is Some(old) { kept.push(FileRow::{ ..old, state: deleted }) }
+      continue
+    }
+    let birth = seep_fs::next_version_clock(self.clock, store, found.key, self.now_ms)?
+    if group.keys.length() == 0 { group.probe = birth.dot() }
+    // A mode change of a version with the same bytes has to retire that version, whichever it is.
+    let over = if base.is_none() && same is Some(version) { Some(version.birth.dot()) } else { base }
+    merge_into(batch, seep_fs::put(store, found.key, over, meta, birth)?)
+    group.keys.push(found.key)
+    group.rows.push(found.row_for(Some(birth.dot()), normal))
+    if found.manifest is Some(manifest) { group.manifests.push(manifest) }
+    // An edited conflict copy becomes a file of its own, and the version it showed is done with.
+    let replaced = if found.from.is_some() { found.from } else {
+      match found.row {
+        Some(row) if row.key != found.key => Some(row)
+        _ => None
+      }
+    }
+    if replaced is Some(old) {
+      if old.birth is Some(dot) && old.key != found.key {
+        merge_into(batch, seep_fs::delete(self.index.load_key(old.key)?, old.key, dot)?)
+        group.keys.push(old.key)
+      }
+      if self.index.fold(old.path) != self.index.fold(found.path) { group.drops.push(old.path) }
+    }
+  }
+  if adopted.length() > 0 || kept.length() > 0 {
+    self.index.transaction(fn() {
+      for item in adopted {
+        let (found, dot, _) = item
+        if found.manifest is Some(manifest) { let _ = self.index.save_manifest(manifest)? }
+        self.index.put_file(found.row_for(Some(dot), normal))?
+        self.index.settle(found.key, to_project)?
+        self.clear_issue(found.path)?
+      }
+      for row in kept {
+        self.index.put_file(row)?
+        self.note(row.path, IssueKind::LocalChange, "changed here, and this folder only receives")?
+      }
+      Ok(())
+    })?
+    for item in adopted {
+      let (found, _, _) = item
+      if found.manifest is Some(manifest) { self.offer(manifest)? }
+    }
+  }
+  self.send_group(batch, group)
+}
+
+fn Host::send_group(self : Host, batch : dstate_sync::DeltaBatch, group : LocalGroup) -> Result[Unit, String] {
+  if group.keys.length() == 0 { return Ok(()) }
+  self.work.batches = self.work.batches + 1
+  for manifest in group.manifests {
+    self.events.push(seep::SeepEvent::RegisterBlob(manifest, full_bits(manifest.chunk_count()), true))
+  }
+  for key in group.keys { self.in_flight.set(key, true) }
+  self.local.push(group)
+  self.events.push(seep::SeepEvent::LocalDelta(batch))
+  Ok(())
+}
+
+///| Drop a round that cannot be trusted, together with everything it took for deleted.
+fn Host::abort_round(self : Host) -> Unit {
+  let scan = self.scan
+  scan.running = false
+  scan.head = scan.queue.length()
+  while scan.missing.pop().is_some() {}
+  while scan.ready.pop().is_some() {}
+  scan.full_due = 0L
+}
+
+fn Host::end_round(self : Host) -> Result[Unit, String] {
+  let scan = self.scan
+  let gone : Array[FileRow] = []
+  let seen : Map[String, Bool] = Map::new()
+  // Entries below a missing directory were never listed.
+  let mut at = 0
+  while at < scan.missing.length() {
+    let row = scan.missing[at]
+    at = at + 1
+    if row.stat.kind == fs_ops::FileKind::Dir { for below in self.index.files_below(row.path)? { scan.missing.push(below) } }
+    let fold = self.index.fold(row.path)
+    if seen.get(fold).is_some() || scan.moved.get(fold).is_some() || self.busy.get(fold).is_some() || row.state == deleted { continue }
+    seen.set(fold, true)
+    if self.in_flight.get(row.key).is_some() { scan.ask(parent_of(row.path)); continue }
+    // Minutes may have passed since the listing.
+    guard self.index.file_at(row.path)? is Some(current) && is_gone(self.fs.stat(row.path)) else { continue }
+    gone.push(current)
+  }
+  scan.running = false
+  while scan.missing.pop().is_some() {}
+  self.drop_stale_issues()?
+  if scan.rules_changed {
+    scan.rules_changed = false
+    scan.full_due = 0L
+    self.index.transaction(fn() { self.index.exec("UPDATE versions SET settled=0", params()) })?
+  } else if scan.full {
+    self.index.transaction(fn() {
+      self.index.exec("UPDATE versions SET settled=0 WHERE settled=2", params())?
+      self.index.sweep_blobs()
+    })?
+  }
+  if gone.length() == 0 {
+    if scan.full { scan.held = [] }
+    return Ok(())
+  }
+  // Without the marker the disk was taken away while the round ran, and nothing was deleted.
+  if !self.check_root() { return Ok(()) }
+  let tracked = self.index.count("SELECT count(*) FROM files")?
+  if !scan.confirmed && (gone.length() > self.options.delete_limit || gone.length() >= 10 && gone.length() * 2 > tracked) {
+    scan.held = gone
+    return Ok(())
+  }
+  scan.confirmed = false
+  scan.held = []
+  self.announce_gone(gone)
+}
+
+fn Host::announce_gone(self : Host, gone : Array[FileRow]) -> Result[Unit, String] {
+  let implied : Array[FileRow] = []
+  let real : Array[FileRow] = []
+  for row in gone { if row.birth.is_none() { implied.push(row) } else { real.push(row) } }
+  if self.options.direction == Direction::ReceiveOnly {
+    return self.index.transaction(fn() {
+      for row in implied { self.index.drop_file(row.path)? }
+      for row in real {
+        self.index.put_file(FileRow::{ ..row, state: deleted })?
+        self.note(row.path, IssueKind::LocalChange, "deleted here, and this folder only receives")?
+      }
+      Ok(())
+    })
+  }
+  let stale_rows : Array[FileRow] = []
+  let used : Map[String, Bool] = Map::new()
+  let mut batch = no_delta()
+  let mut group = LocalGroup::for_deletes(self.actor)
+  for row in real {
+    guard row.birth is Some(dot) else { continue }
+    let store = self.index.load_key(row.key)?
+    let mut live = false
+    for birth in store.all_births(row.key) { if birth.dot() == dot { live = true } }
+    if !live {
+      stale_rows.push(row)
+      continue
+    }
+    if used.get(row.key).is_some() {
+      self.scan.ask(parent_of(row.path))
+      continue
+    }
+    if group.keys.length() >= batch_files {
+      self.send_group(batch, group)?
+      batch = no_delta()
+      group = LocalGroup::for_deletes(self.actor)
+    }
+    if self.local.length() >= deltas_in_flight {
+      // The rest of what was allowed follows in the next round.
+      self.scan.confirmed = true
+      self.scan.full_due = 0L
+      break
+    }
+    used.set(row.key, true)
+    if group.keys.length() == 0 { group.probe = dot }
+    merge_into(batch, seep_fs::delete(store, row.key, dot)?)
+    group.keys.push(row.key)
+    group.drops.push(row.path)
+  }
+  self.index.transaction(fn() {
+    for row in implied { self.index.drop_file(row.path)? }
+    // The version it showed is gone already, so the newer one is still to be shown.
+    for row in stale_rows { self.forget_row(row.path)? }
+    Ok(())
+  })?
+  self.send_group(batch, group)
+}
+
+fn LocalGroup::for_deletes(actor : Bytes) -> LocalGroup {
+  LocalGroup::{ probe: dstate_sync::Dot::new(actor, 0L), own: false, rows: [], drops: [], keys: [], manifests: [] }
+}
+
+///| Announce the deletions that a scan held back.
+pub fn Host::confirm_deletes(self : Host) -> Unit {
+  self.scan.held = []
+  self.scan.confirmed = true
+  self.scan.full_due = 0L
+}
+
+///| Bring back what a scan found deleted, from the peers that have it.
+pub fn Host::restore_deletes(self : Host) -> Result[Unit, String] {
+  let held = self.scan.held
+  self.scan.held = []
+  self.index.transaction(fn() {
+    for row in held {
+      if is_gone(self.fs.stat(row.path)) { self.forget_row(row.path)? }
+    }
+    Ok(())
+  })
+}
+
+///| Give up a change that was made here while the folder only receives. The file goes to the trash.
+pub fn Host::revert_local(self : Host, path : String) -> Result[Unit, String] {
+  guard self.index.file_at(path)? is Some(row) && (row.state == edited || row.state == deleted) else {
+    return Err("no local change at this path")
+  }
+  self.index.transaction(fn() {
+    if row.state == deleted { self.index.drop_file(path)? } else { self.index.put_file(FileRow::{ ..row, state: stale })? }
+    self.index.settle(row.key, to_project)?
+    self.clear_issue(path)
+  })
+}
+
+///| Synchronize only these files and folders, or everything with `None`. Nothing else is downloaded,
+///| and what was here of it goes to the trash. Asking for one more path fetches it on demand.
+pub fn Host::select(self : Host, paths : Option[Array[String]]) -> Result[Unit, String] {
+  let list = match paths {
+    None => None
+    Some(given) => {
+      let out : Array[String] = []
+      for path in given { out.push(seep_fs::normalize_rel_path(path)?) }
+      Some(out)
+    }
+  }
+  self.index.transaction(fn() {
+    match list {
+      Some(paths) => self.index.set_setting("selection", paths.join("\n").to_bytes())?
+      None => self.index.exec("DELETE FROM settings WHERE key='selection'", params())?
+    }
+    self.index.exec("UPDATE versions SET settled=0", params())
+  })?
+  self.selection = list
+  self.scan.full_due = 0L
+  Ok(())
+}

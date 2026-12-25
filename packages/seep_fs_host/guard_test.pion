@@ -1,0 +1,208 @@
+import "crypto_accel"
+import "dstate_sync"
+import "fs_ops"
+import "seep_fs"
+
+fn state(net : Net, i : Int) -> FolderState { must(net.host(i).status()).state }
+
+fn issue_at(net : Net, i : Int, path : String) -> Option[Issue] {
+  for issue in must(net.host(i).issues()) { if issue.path == path { return Some(issue) } }
+  None
+}
+
+///| Two devices with the same few files.
+fn pair(seed : Int) -> Net {
+  let net = Net::new(2, seed)
+  for i in 0..<24 { net.fs(0).text("d" + (i % 4).to_string() + "/f" + i.to_string(), "file " + i.to_string()) }
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  net.expect_same()
+  net
+}
+
+test "a folder that was unmounted deletes nothing, whenever that happened" {
+  for reads in 0..<8 {
+    let net = pair(100 + reads)
+    let (a, b) = (net.fs(0), net.fs(1))
+    let tree = b.tree()
+    net.host(0).rescan()
+    a.unmount_after = a.lists + reads
+    a.text("d0/f0", "edited just before")
+    net.settle()
+    a.unmount_after = -1
+    a.mounted = false
+    net.pass(7200000L)
+    check(state(net, 0) == FolderState::RootMissing, "a missing root was not noticed")
+    check(b.tree().length() == tree.length(), "a missing root deleted files" + show(b.tree()))
+    net.reopen(0)
+    let _ = net.link(0, 1)
+    net.pass(60000L)
+    check(state(net, 0) == FolderState::RootMissing && b.tree().length() == tree.length(), "a restart without the root deleted files")
+    a.mounted = true
+    net.pass(61000L)
+    net.expect_same()
+    check(b.content("d0/f0") == Some("edited just before".to_bytes()), "the folder did not go on")
+    net.close()
+  }
+}
+
+test "an empty folder without its marker is not this folder until somebody says so" {
+  let net = pair(110)
+  let (a, b) = (net.fs(0), net.fs(1))
+  let tree = b.tree()
+  for item in must(fs_result(a.list(""))) { a.erase(item.name) }
+  net.pass(7200000L)
+  check(state(net, 0) == FolderState::RootMissing, "a replaced root was not noticed")
+  check(b.tree() == tree && a.tree().length() == 0, "a replaced root was read or written")
+  must(net.host(0).accept_root())
+  net.settle()
+  check(state(net, 0) == FolderState::ConfirmDeletes(28), "so many deletions were not held back")
+  check(b.tree() == tree, "deletions went out before they were confirmed")
+  must(net.host(0).restore_deletes())
+  net.settle()
+  net.expect_same()
+  net.expect_tree(0, tree)
+  net.close()
+}
+
+test "many deletions wait for a person, and go out once" {
+  let net = pair(120)
+  let (a, b) = (net.fs(0), net.fs(1))
+  for dir in ["d0", "d1", "d2"] { a.erase(dir) }
+  a.text("d3/f3", "edited meanwhile")
+  net.settle()
+  check(state(net, 0) == FolderState::ConfirmDeletes(21), "so many deletions were not held back")
+  check(b.tree().length() == 28 && b.content("d3/f3") == Some("edited meanwhile".to_bytes()), "other changes have to go on")
+  net.reopen(0)
+  let _ = net.link(0, 1)
+  net.pass(61000L)
+  check(state(net, 0) == FolderState::ConfirmDeletes(21) && b.tree().length() == 28, "a restart let the deletions out\n" + net.describe(0))
+  net.host(0).confirm_deletes()
+  net.settle()
+  net.expect_same()
+  check(b.tree().length() == 7, "the deletions did not arrive" + show(b.tree()))
+  a.erase("d3/f3")
+  net.settle()
+  net.expect_same()
+  net.close()
+}
+
+test "one path in trouble holds up nothing else and heals by itself" {
+  for error in [fs_ops::FsError::Busy, fs_ops::FsError::PermissionDenied, fs_ops::FsError::Os(5)] {
+    let net = pair(130)
+    let (a, b) = (net.fs(0), net.fs(1))
+    b.faults.set("d1/f1", error)
+    a.faults.set("d2/f2", error)
+    a.text("d1/f1", "one")
+    a.text("d1/new", "new")
+    a.text("d3/f3", "three")
+    a.erase("d0/f0")
+    a.faults.remove("d2/f2")
+    a.text("d2/f2", "two")
+    a.faults.set("d2/f2", error)
+    net.settle()
+    check(b.content("d1/new") == Some("new".to_bytes()) && b.content("d3/f3") == Some("three".to_bytes()) &&
+      b.content("d0/f0").is_none(), "one path held up others\n" + net.describe(1))
+    check(b.content("d2/f2") == Some("file 2".to_bytes()), "an unreadable file was taken for a deleted one")
+    guard issue_at(net, 1, "d1/f1") is Some(first) && issue_at(net, 0, "d2/f2").is_some() else { panic("trouble was not reported") }
+    let steps = b.steps
+    for _ in 0..<60 { net.pass(60000L) }
+    guard issue_at(net, 1, "d1/f1") is Some(later) else { panic("trouble was forgotten") }
+    check(later.attempts > first.attempts && later.attempts < 20, "tried " + later.attempts.to_string() + " times")
+    check(b.steps - steps < 1000, "trouble kept the disk busy")
+    b.faults.remove("d1/f1")
+    a.faults.remove("d2/f2")
+    net.pass(3600000L)
+    net.pass(60000L)
+    net.expect_same()
+    check(b.content("d1/f1") == Some("one".to_bytes()) && b.content("d2/f2") == Some("two".to_bytes()), "healed paths did not catch up")
+    net.close()
+  }
+}
+
+test "a directory that cannot be read counts as unknown, not as empty" {
+  let net = pair(140)
+  let (a, b) = (net.fs(0), net.fs(1))
+  a.faults.set("d1", fs_ops::FsError::PermissionDenied)
+  net.pass(3700000L)
+  check(b.tree().length() == 28, "an unreadable directory deleted its files")
+  check(issue_at(net, 0, "d1").is_some(), "the directory was not reported")
+  a.faults.remove("d1")
+  net.pass(3700000L)
+  net.expect_same()
+  net.close()
+}
+
+test "nothing is read or written through a link" {
+  let net = pair(150)
+  let (a, b) = (net.fs(0), net.fs(1))
+  // A link that leaves the folder is shown by nobody.
+  a.by_user(fn() { a.symlink("../../etc", "out") })
+  a.by_user(fn() { a.symlink("/etc/passwd", "d0/absolute") })
+  a.by_user(fn() { a.symlink("../d1/f1", "d0/inside") })
+  net.settle()
+  check(b.stat("out") is Err(_) && b.stat("d0/absolute") is Err(_), "an unsafe link was written")
+  check(must(fs_result(b.read_link("d0/inside"))) == "../d1/f1", "a safe link is missing")
+  check(issue_at(net, 1, "out") is Some(issue) && issue.kind == IssueKind::UnsafeLink, "the unsafe link was not reported")
+  // Here a directory of the folder is a link by now, and a file is to go into it.
+  net.cut_all()
+  net.settle()
+  b.move_to("d2", "elsewhere")
+  b.by_user(fn() { b.symlink("elsewhere", "d2") })
+  a.text("d2/planted", "must not go through the link")
+  net.link_all()
+  net.settle()
+  check(b.stat("elsewhere/planted") is Err(_), "a file was written through a link")
+  net.close()
+}
+
+test "a damaged file is never served, and its content comes from elsewhere" {
+  let net = Net::new(3, 160)
+  let film = noise(3 * dstate_sync::fastcdc_avg_size, 161)
+  net.fs(0).put("film.bin", film)
+  net.start()
+  let first = net.link(0, 1)
+  net.settle()
+  net.cut(first)
+  // The same length, time and inode, but other bytes: what a failing disk does.
+  let damaged = film.slice(0, film.length())
+  damaged[film.length() / 2] = (255 - damaged[film.length() / 2].to_int()).to_byte()
+  guard net.fs(1).find("film.bin") is Ok(node) else { panic("no film") }
+  node.data = damaged
+  let _ = net.link(1, 2)
+  net.settle()
+  check(net.fs(2).content("film.bin").is_none(), "damaged bytes were taken")
+  let _ = net.link(0, 2)
+  net.settle()
+  check(net.fs(2).content("film.bin") == Some(film), "the content did not come from the other device")
+  net.close()
+}
+
+test "a damaged download is noticed when it is served, and fetched again" {
+  let net = Net::new(3, 170)
+  let film = noise(6 * dstate_sync::fastcdc_avg_size, 171)
+  net.fs(0).put("film.bin", film)
+  net.start()
+  let first = net.link(0, 1)
+  let digest = whole_digest(film)
+  let half = net.run_until(fn() {
+    must(net.host(1).index.stage_bits(digest)) is Some(bits) && bits[0].to_int() % 4 == 3
+  })
+  check(half, "the download was over too soon")
+  net.cut(first)
+  net.settle()
+  guard net.fs(1).find(stage_name(digest)) is Ok(node) else { panic("no stage") }
+  let bad = node.data.slice(0, node.data.length())
+  bad[1000] = (255 - bad[1000].to_int()).to_byte()
+  node.data = bad
+  // Asked for the damaged chunk, the device finds out, and then it wants that chunk itself.
+  let _ = net.link(1, 2)
+  net.settle()
+  check(net.engine(1).bitfield(digest) is Some(bits) && !bits.has(0), "the damaged chunk still counts")
+  let _ = net.link(0, 1)
+  net.settle()
+  net.expect_same()
+  check(net.fs(1).content("film.bin") == Some(film) && net.fs(2).content("film.bin") == Some(film), "the download did not heal")
+  net.close()
+}

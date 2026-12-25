@@ -1,0 +1,157 @@
+import "crypto_accel"
+import "dstate_sync"
+import "fs_ops"
+
+///| What has to hold on the disk of a machine that just came back, before anything is repaired.
+fn expect_honest(net : Net, i : Int) -> Unit {
+  let node = net.nodes[i]
+  if fs_ops::stat(node.db) is Err(_) { return }
+  let index = must(Index::open(node.db, fn() { true }))
+  // Every chunk that was ever acknowledged is there.
+  let stages = must(index.query("SELECT b.digest FROM stages s JOIN blobs b ON b.id=s.blob", params()))
+  for r in 0..<stages.rows() {
+    guard stages.bytes(r, 0) is Some(digest) else { continue }
+    guard must(index.manifest(digest)) is Some(manifest) && must(index.stage_bits(digest)) is Some(bits) else { panic("stage without a manifest") }
+    // The stage may have become a file, or a file on its way may become one.
+    let planned = must(index.query("SELECT path FROM trash WHERE state=0 AND archive=?", params().push_text(stage_name(digest))))
+    let data = match node.fs.content(stage_name(digest)) {
+      Some(data) => Some(data)
+      None => if planned.rows() > 0 && planned.string(0, 0) is Some(path) { node.fs.content(path) } else { None }
+    }
+    guard data is Some(content) else {
+      // Published and named already, with the row still to be written.
+      check(all_contents(node.fs, true).get(hex(digest).slice(0, 12)).is_some(), "an acknowledged stage is gone\n" + net.describe(i))
+      continue
+    }
+    let mut at = 0
+    for k in 0..<manifest.chunk_count() {
+      let len = must(sync_result(manifest.chunk_len(k)))
+      if bit(bits, k) {
+        check(at + len <= content.length() && crypto_accel::blake3(content.slice(at, at + len)) == must(sync_result(manifest.chunk_hash(k))), "an acknowledged chunk is gone")
+      }
+      at = at + len
+    }
+  }
+  // A row vouches for the bytes of its file.
+  for row in must(index.files("digest IS NOT NULL", params())) {
+    if node.fs.stat(row.path) is Ok(stat) && stat == row.stat && node.fs.content(row.path) is Some(data) {
+      check(Some(whole_digest(data)) == row.digest, "a row names other bytes than " + row.path + " has")
+    }
+  }
+  // Nobody knows of a change that this device has forgotten.
+  let floor = must(index.own_floor(net.actor(i)))
+  for k in 0..<net.nodes.length() {
+    if k != i && net.nodes[k].engine is Some(engine) {
+      check(!engine.causal_context().contains(net.actor(i), floor + 1L), "a peer knows a change that was not durable")
+    }
+  }
+  must(index.close())
+}
+
+fn whole_digest(data : Bytes) -> Bytes { crypto_accel::blake3(data) }
+
+///| Bring a dead machine back, which may die again while it recovers.
+fn revive(net : Net, i : Int, loss : Loss, again : Int) -> Unit {
+  let node = net.nodes[i]
+  let mut left = again
+  while true {
+    net.cut_all()
+    if node.host is Some(host) { let _ = host.close() }
+    node.host = None
+    node.engine = None
+    node.fs.crash(loss)
+    expect_honest(net, i)
+    if left > 0 {
+      node.fs.stop_at = node.fs.steps + left
+      left = 0
+    }
+    match net.open(i) {
+      Ok(_) => return
+      Err(why) => if !node.fs.dead { panic("cannot open again: " + why) }
+    }
+  }
+}
+
+fn first_tree(a : MemFs) -> Unit {
+  a.text("a.txt", "first")
+  a.text("dir/b.txt", "second")
+  a.text("dir/deep/c.txt", "third")
+  a.text("other/d.txt", "fourth")
+  a.put("dir/big.bin", noise(2 * dstate_sync::fastcdc_avg_size, 11))
+  a.text("swap", "a file for now")
+  a.put("none", Bytes::new(0))
+  a.by_user(fn() { a.symlink("dir/b.txt", "link") })
+}
+
+fn second_tree(a : MemFs) -> Unit {
+  a.text("a.txt", "first, edited")
+  a.move_to("dir/deep", "other/moved")
+  a.move_to("dir/big.bin", "big.bin")
+  let big = present(a.content("big.bin"), "file")
+  a.put("big.bin", big.slice(0, 300000).concat(noise(1000, 12)).concat(big.slice(300000, big.length())))
+  a.erase("other/d.txt")
+  a.erase("swap")
+  a.text("swap/inside.txt", "a directory now")
+  a.by_user(fn() { a.set_meta("dir/b.txt", 0x1ED, 1600000000000000000L) })
+  a.erase("link")
+  a.by_user(fn() { a.symlink("a.txt", "link") })
+}
+
+///| Run both devices from nothing to the second tree while the machine `who` dies at a step. Returns
+///| whether it lived that long.
+fn crash_run(who : Int, first : Bool, stop : Int, loss : Loss, again : Int) -> Bool {
+  let net = Net::new(2, stop)
+  let a = net.fs(0)
+  first_tree(a)
+  if !first {
+    net.start()
+    let _ = net.link(0, 1)
+    net.settle()
+    second_tree(a)
+  }
+  let goal = a.tree()
+  let fs = net.fs(who)
+  fs.steps = 0
+  fs.stop_at = stop
+  if first { for i in 0..<2 { if net.open(i) is Err(why) { check(fs.dead, why) } } }
+  if !fs.dead && net.links.length() == 0 { let _ = net.link(0, 1) }
+  net.settle()
+  let died = fs.dead
+  if died {
+    revive(net, who, loss, again)
+    if net.nodes[1 - who].host.is_none() { must(net.open(1 - who)) }
+    let _ = net.link(0, 1)
+    net.settle()
+    // The machine may have died a second time after it had recovered.
+    if fs.dead {
+      revive(net, who, loss, 0)
+      let _ = net.link(0, 1)
+      net.settle()
+    }
+  }
+  fs.stop_at = -1
+  net.pass(61000L)
+  net.expect_tree(0, goal)
+  net.expect_same()
+  net.close()
+  died
+}
+
+fn crash_sweep(who : Int, first : Bool, stride : Int) -> Int {
+  let mut stop = 1
+  while true {
+    let losses = [Loss::Everything, Loss::OnlyBytes, Loss::Random(stop), Loss::Random(stop * 7 + 1)]
+    let loss = losses[stop / stride % 4]
+    if !crash_run(who, first, stop, loss, if stop / stride % 3 == 0 { 1 + stop % 9 } else { 0 }) { return stop }
+    stop = stop + stride
+  }
+  stop
+}
+
+test "a sender may die at any step of its first scan" { check(crash_sweep(0, true, 1) > 5, "no steps") }
+
+test "a receiver may die at any step of the first download" { check(crash_sweep(1, true, 1) > 40, "no steps") }
+
+test "a sender may die at any step while it announces changes" { check(crash_sweep(0, false, 1) > 3, "no steps") }
+
+test "a receiver may die at any step while it follows changes" { check(crash_sweep(1, false, 1) > 30, "no steps") }

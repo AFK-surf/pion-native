@@ -1,0 +1,603 @@
+import "dstate_sync"
+import "fs_ops"
+import "seep"
+import "seep_fs"
+
+///| One entry the tree should have.
+struct Target {
+  path : String
+  key : String
+  version : seep_fs::Version
+}
+
+///| A batch on its way to the disk, and the rows that hold once it is there.
+struct Plan {
+  keys : Array[String]
+  changes : Array[Change]
+  ///| The row to write after the last change of a path succeeded.
+  rows : Map[String, FileRow]
+  ///| Paths whose row goes.
+  drops : Map[String, FileRow]
+  ///| Files that something new takes the place of, with the key it is for.
+  replaced : Array[(String, FileRow)]
+  ///| Moves into the trash or a stage: path, destination and the digest a stage is for.
+  moves : Array[(String, String, Option[Bytes])]
+  ///| Keys that wait for something else, whatever comes of the batch.
+  waits : Map[String, Bool]
+  ///| Keys that go into the next batch again.
+  again : Map[String, Bool]
+  ///| Keys whose entries stay as they are.
+  leave : Map[String, Bool]
+  ///| Rows that only get another version.
+  relabel : Array[FileRow]
+  ///| Stages this batch uses up.
+  used : Map[String, Bytes]
+  ///| Digests whose bytes another change of this batch brings.
+  taken : Map[String, String]
+}
+
+let batch_keys : Int = 256
+
+fn Plan::new() -> Plan {
+  Plan::{
+    keys: [], changes: [], rows: Map::new(), drops: Map::new(), replaced: [], moves: [], waits: Map::new(), again: Map::new(), leave: Map::new(), relabel: [], used: Map::new(),
+    taken: Map::new(),
+  }
+}
+
+fn Host::project_step(self : Host) -> Result[Unit, String] {
+  if self.publishing || !self.scan.walked_once || self.index.commits == self.idle_commits { return Ok(()) }
+  if self.options.direction == Direction::SendOnly { return self.compare_step() }
+  let keys : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  let sources = [
+    "SELECT DISTINCT key FROM versions WHERE settled=0 LIMIT ?",
+    // An entry in trouble waits for its next try.
+    "SELECT DISTINCT key FROM files f WHERE state=1 AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.path=f.path AND i.due_ms<>0) " +
+    "AND NOT EXISTS (SELECT 1 FROM versions v WHERE v.key=f.key AND v.settled=2) LIMIT ?",
+  ]
+  for sql in sources {
+    let rows = self.index.query(sql, params().push_int(batch_keys))?
+    for r in 0..<rows.rows() {
+      let key = rows.string(r, 0).unwrap_or("")
+      if seen.get(key).is_none() && self.in_flight.get(key).is_none() && self.held.get(key).is_none() { seen.set(key, true); keys.push(key) }
+    }
+  }
+  if keys.length() == 0 {
+    self.idle_commits = self.index.commits
+    return Ok(())
+  }
+  if !self.check_root() { return Ok(()) }
+  let mut left = keys
+  while left.length() > 0 {
+    let held = self.held.length()
+    let plan = self.plan_batch(left)?
+    self.hold_read(plan)
+    if self.held.length() == held {
+      self.drop_unwanted(plan)?
+      return self.commit_plan(plan)
+    }
+    // Nothing of this plan was done yet, so the rest gets one of its own.
+    let free : Array[String] = []
+    for key in left { if self.held.get(key).is_none() { free.push(key) } }
+    left = free
+  }
+  Ok(())
+}
+
+///| A copy may be the last to know the bytes of a file, so what it reads stays where it is.
+fn Host::hold_read(self : Host, plan : Plan) -> Unit {
+  if self.reading.length() == 0 { return }
+  for path in plan.drops.keys() {
+    if self.reading.get(path).is_some() && plan.drops.get(path) is Some(row) { self.held.set(row.key, true) }
+  }
+  for item in plan.replaced {
+    let (key, row) = item
+    if self.reading.get(row.path).is_some() { self.held.set(key, true) }
+  }
+}
+
+fn Host::plan_batch(self : Host, keys : Array[String]) -> Result[Plan, String] {
+  let plan = Plan::new()
+  // What shares a name with a key of this batch is asked for once.
+  let targets : Array[Target] = []
+  let by_fold : Map[String, Target] = Map::new()
+  for key in keys {
+    self.work.projected = self.work.projected + 1
+    self.unwant(key)
+    plan.keys.push(key)
+    for target in self.targets_of(key, plan)? {
+      targets.push(target)
+      by_fold.set(self.index.fold(target.path), target)
+    }
+  }
+  let removals : Array[FileRow] = []
+  for key in keys {
+    for row in self.index.files("key=?", params().push_text(key))? {
+      let wanted = by_fold.get(self.index.fold(row.path))
+      if wanted is Some(target) && target.key == key { continue }
+      if plan.leave.get(key).is_some() || row.state == edited || row.state == deleted { continue }
+      if row.state == normal && row.birth.is_none() { continue }
+      removals.push(row)
+    }
+  }
+  // A target may reuse the bytes of what goes, so the targets are planned first.
+  let leaving : Map[String, FileRow] = Map::new()
+  for row in removals { if row.digest is Some(digest) { leaving.set(hex(digest), row) } }
+  let puts : Array[Change] = []
+  for target in targets { self.plan_target(target, plan, leaving, puts)? }
+  for item in plan.replaced {
+    let (_, row) = item
+    self.plan_removal(row, plan)?
+  }
+  for row in removals { self.plan_removal(row, plan)? }
+  sort_changes(plan.changes, true)
+  sort_changes(puts, false)
+  for change in puts { plan.changes.push(change) }
+  Ok(plan)
+}
+
+///| A folder that only sends notes which versions its tree shows, and leaves it at that.
+fn Host::compare_step(self : Host) -> Result[Unit, String] {
+  if self.index.query("SELECT 1 FROM versions WHERE settled=0 LIMIT 1", params())?.rows() > 0 {
+    self.index.exec("UPDATE versions SET settled=CASE WHEN EXISTS (SELECT 1 FROM files f WHERE f.key=versions.key " +
+      "AND f.actor=versions.actor AND f.seq=versions.seq AND f.state<>2) THEN 1 ELSE 2 END WHERE settled=0", params())?
+  }
+  self.idle_commits = self.index.commits
+  Ok(())
+}
+
+///| Removals: files first, then directories from the bottom up. Everything new: from the top down.
+fn sort_changes(changes : Array[Change], removing : Bool) -> Unit {
+  let rank = fn(change : Change) -> Int {
+    let depth = depth_of(change.path())
+    match change {
+      Take(_, _, _) => 0
+      Remove(_, stat) if stat.kind == fs_ops::FileKind::Dir => 1000000 - depth
+      Remove(_, _) => 0
+      PutDir(_, _) => depth
+      _ => if removing { 0 } else { 1000000 }
+    }
+  }
+  let width = changes.length().to_int64() + 1L
+  let ranked : Array[Int64] = []
+  for i in 0..<changes.length() { ranked.push(rank(changes[i]).to_int64() * width + i.to_int64()) }
+  ranked.sort()
+  let old = changes.copy()
+  for i in 0..<ranked.length() { changes[i] = old[(ranked[i] % width).to_int()] }
+}
+
+///| Where the versions of a key belong. A key that is left out, or that this disk cannot store, has
+///| no place but may still be reported.
+fn Host::targets_of(self : Host, key : String, plan : Plan) -> Result[Array[Target], String] {
+  let out : Array[Target] = []
+  let store = self.index.load_key(key)?
+  let projection = seep_fs::project(store, key, [])
+  if !projection.complete {
+    plan.waits.set(key, true)
+    plan.leave.set(key, true)
+  }
+  guard projection.complete && projection.winner is Some(winner) else { return Ok(out) }
+  let is_dir = winner.meta.kind == seep_fs::Kind::Dir
+  if is_reserved(key) || self.is_excluded(key, is_dir) {
+    // An ignored file only drops out of sight, while one that was not selected makes room.
+    if self.is_selected(key, is_dir) { plan.leave.set(key, true) }
+    return Ok(out)
+  }
+  if self.options.windows_names && seep_fs::windows_path_issue(key) is Some(why) {
+    self.note(key, IssueKind::Name, why)?
+    plan.waits.set(key, true)
+    return Ok(out)
+  }
+  // Only keys that share the name, or have it as a directory, can push this one aside.
+  let fold = self.index.fold(key)
+  let rivals : Array[(String, seep_fs::Version)] = [(key, winner)]
+  let near = self.index.query("SELECT DISTINCT key FROM versions WHERE fold=? AND key<>?", params().push_text(fold).push_text(key))?
+  for r in 0..<near.rows() {
+    let other = near.string(r, 0).unwrap_or("")
+    let (complete, versions) = versions_of(self.index.load_key(other)?, other)
+    if complete && versions.length() > 0 { rivals.push((other, versions[0])) }
+  }
+  if winner.meta.kind != seep_fs::Kind::Dir {
+    let below = self.index.query("SELECT key FROM versions WHERE fold>? AND fold<? LIMIT 1",
+      params().push_text(fold + "/").push_text(fold + "0"))?
+    if below.rows() > 0 {
+      let other = below.string(0, 0).unwrap_or("")
+      let (_, versions) = versions_of(self.index.load_key(other)?, other)
+      if versions.length() > 0 { rivals.push((other, versions[0])) }
+    }
+  }
+  for entry in seep_fs::project_paths(rivals, self.index.case_insensitive) {
+    if entry.crdt_key == key { out.push(Target::{ path: entry.disk_path, key, version: winner }) }
+  }
+  for conflict in projection.conflicts { out.push(Target::{ path: conflict.rel_path, key, version: conflict.version }) }
+  Ok(out)
+}
+
+fn Host::disk_mode(self : Host, meta : seep_fs::FileMeta) -> Int {
+  let is_dir = meta.kind == seep_fs::Kind::Dir
+  match self.options.permissions {
+    // The owner keeps access, or the next change could not be written.
+    All if (meta.mode & 0x1FF) != 0 => (meta.mode & 0x1FF) | (if is_dir { 0x1C0 } else { 0x180 })
+    _ => if is_dir || meta.is_executable() { 0x1ED } else { 0x1A4 }
+  }
+}
+
+fn Host::shows(self : Host, row : FileRow, meta : seep_fs::FileMeta) -> Bool {
+  match (row.stat.kind, meta.kind) {
+    (File, File) => meta.blob_ref is Some(reference) && row.digest == Some(reference.digest.to_bytes())
+    (Dir, Dir) => true
+    (Link, Symlink) => row.target == meta.symlink_target
+    _ => false
+  }
+}
+
+fn Host::plan_target(
+  self : Host, target : Target, plan : Plan, leaving : Map[String, FileRow], puts : Array[Change],
+) -> Result[Unit, String] {
+  let meta = target.version.meta
+  let birth = target.version.birth.dot()
+  let row = self.index.file_at(target.path)?
+  // What is on disk under another spelling of the name keeps its spelling.
+  let path = match row {
+    Some(known) if seep_fs_key(known.path) == target.path => known.path
+    _ => target.path
+  }
+  if row is Some(known) {
+    if known.state == edited || known.state == deleted { return Ok(()) }
+    if known.key != target.key && known.birth.is_some() {
+      // Its own key has to leave first.
+      if self.held.get(known.key).is_some() {
+        self.held.set(target.key, true)
+        return Ok(())
+      }
+      plan.again.set(target.key, true)
+      self.index.settle(known.key, to_project)?
+      return self.index.exec("UPDATE files SET state=1 WHERE key=? AND state=0", params().push_text(known.key))
+    }
+    if self.shows(known, meta) {
+      let mode = self.disk_mode(meta)
+      let keeps = known.birth == Some(birth) || meta.kind == seep_fs::Kind::Symlink ||
+      self.mode_bits(known.stat.mode) == self.mode_bits(mode) &&
+      (meta.kind == seep_fs::Kind::Dir || known.stat.mtime_ns == meta.mtime_ns)
+      let next = FileRow::{ ..known, key: target.key, birth: Some(birth), state: normal }
+      if keeps || known.birth == Some(birth) && self.mode_bits(known.stat.mode) == self.mode_bits(mode) {
+        plan.relabel.push(next)
+        return Ok(())
+      }
+      let time = if meta.kind == seep_fs::Kind::Dir { known.stat.mtime_ns } else { meta.mtime_ns }
+      puts.push(SetMeta(path, known.stat, mode, time))
+      plan.rows.set(path, next)
+      return Ok(())
+    }
+  }
+  if self.index.case_insensitive || row.is_none() {
+    if row.is_none() && self.fs.stat(path) is Ok(found) && !(found.kind == fs_ops::FileKind::Dir && meta.kind == seep_fs::Kind::Dir) {
+      // Somebody put something here that no scan has seen.
+      plan.waits.set(target.key, true)
+      self.scan.ask(parent_of(path))
+      return Ok(())
+    }
+  }
+  let blank = FileRow::{
+    path, key: target.key, stat: Stat::{ kind: fs_ops::FileKind::Other, size: 0L, mtime_ns: 0L, mode: 0, dev: 0L, ino: 0L },
+    digest: None, target: meta.symlink_target, birth: Some(birth), state: normal,
+  }
+  match meta.kind {
+    Dir => puts.push(PutDir(path, self.disk_mode(meta)))
+    Symlink => {
+      guard meta.symlink_target is Some(to) && is_link_inside(path, to) else {
+        self.note(target.key, IssueKind::UnsafeLink, "the link points outside the folder")?
+        plan.waits.set(target.key, true)
+        return Ok(())
+      }
+      puts.push(PutLink(path, to))
+    }
+    File => {
+      guard meta.blob_ref is Some(reference) else { return Ok(()) }
+      let digest = reference.digest.to_bytes()
+      if !self.have_stage(target, reference, plan, leaving)? {
+        plan.waits.set(target.key, true)
+        return Ok(())
+      }
+      if meta.size > 0L { plan.used.set(hex(digest), digest) }
+      puts.push(PutFile(path, reference.digest, meta.size, self.disk_mode(meta), meta.mtime_ns))
+      plan.rows.set(path, FileRow::{ ..blank, digest: Some(digest) })
+      if row is Some(known) { replace(plan, target, known, leaving) }
+      return Ok(())
+    }
+  }
+  plan.rows.set(path, blank)
+  if row is Some(known) { replace(plan, target, known, leaving) }
+  Ok(())
+}
+
+///| Another version may want the bytes of what is replaced, first of all the copy that keeps them
+///| after a conflict, so they leave only once all targets are planned.
+fn replace(plan : Plan, target : Target, known : FileRow, leaving : Map[String, FileRow]) -> Unit {
+  plan.replaced.push((target.key, known))
+  if known.digest is Some(digest) { leaving.set(hex(digest), known) }
+}
+
+///| Whether the bytes of a file lie in a stage of their own when the batch starts. If not, whatever
+///| gets them there is under way: a check, a copy from a file that is here, or a download.
+fn Host::have_stage(
+  self : Host, target : Target, reference : dstate_sync::BlobRef, plan : Plan, leaving : Map[String, FileRow],
+) -> Result[Bool, String] {
+  let digest = reference.digest.to_bytes()
+  let name = hex(digest)
+  if reference.total_bytes == 0L { return Ok(true) }
+  if self.sealed.get(name).is_some() && plan.used.get(name).is_none() { return Ok(true) }
+  if leaving.get(name) is Some(row) && plan.taken.get(name).is_none() && plan.used.get(name).is_none() &&
+  self.index.stage_bits(digest)?.is_none() && !self.is_filled(name) {
+    if self.fs.stat(row.path) is Ok(stat) && stat == row.stat {
+      plan.taken.set(name, row.path)
+      return Ok(true)
+    }
+  }
+  if plan.used.get(name).is_some() {
+    // Another path takes the stage now, and then this one copies from there.
+    return Ok(false)
+  }
+  self.want(target.key, reference)?
+  Ok(self.sealed.get(name).is_some())
+}
+
+///| Whether something writes to the stage of a digest, or may at any time.
+fn Host::is_filled(self : Host, name : String) -> Bool {
+  self.filling.get(name).is_some() || self.active.get(name).is_some() || self.writes.get(name).is_some() || self.storing.get(name).is_some()
+}
+
+///| The content of `reference` is needed for `key`. Files that are here come before the network.
+fn Host::want(self : Host, key : String, reference : dstate_sync::BlobRef) -> Result[Unit, String] {
+  let digest = reference.digest.to_bytes()
+  let name = hex(digest)
+  let fresh = !(self.wants.get(name) is Some(old) && old.asked)
+  if self.wants.get(name).is_none() { self.wants.set(name, Want::{ digest, reference, keys: Map::new(), asked: true }) }
+  if self.wants.get(name) is Some(want) {
+    want.keys.set(key, true)
+    want.asked = true
+  }
+  match self.want_of.get(key) {
+    Some(names) => names.push(name)
+    None => self.want_of.set(key, [name])
+  }
+  if !fresh || self.filling.get(name).is_some() { return Ok(()) }
+  let manifest = self.index.manifest(digest)?
+  if manifest is Some(known) {
+    if self.index.stage_bits(digest)? is Some(bits) && is_full(bits, known.chunk_count()) { return self.stage_full(digest) }
+    if self.index.files("digest=? LIMIT 1", params().push_blob(digest.as_view()))?.length() > 0 {
+      return self.resolve(known, None)
+    }
+  }
+  self.queue.push(name)
+  Ok(())
+}
+
+///| The tree has this content. The engine keeps only its reference and asks for the manifest again
+///| when a peer wants it. Whoever here still waits for the content can copy it now.
+fn Host::offer(self : Host, manifest : dstate_sync::PackedBlobManifest) -> Result[Unit, String] {
+  if manifest.total_bytes == 0L { return Ok(()) }
+  self.events.push(seep::SeepEvent::RegisterBlob(manifest, full_bits(manifest.chunk_count()), false))
+  self.events.push(seep::SeepEvent::ForgetBlob(manifest.digest))
+  guard self.wants.get(hex(manifest.digest)) is Some(want) else { return Ok(()) }
+  want.asked = false
+  self.active.remove(hex(manifest.digest))
+  self.wake(manifest.digest)
+}
+
+fn Host::unwant(self : Host, key : String) -> Unit {
+  guard self.want_of.get(key) is Some(names) else { return }
+  self.want_of.remove(key)
+  for name in names {
+    if self.wants.get(name) is Some(want) {
+      want.keys.remove(key)
+      if want.keys.length() == 0 { self.unwanted.push(name) }
+    }
+  }
+}
+
+///| Stop downloads nobody asks for any more, and free what they had fetched.
+fn Host::drop_unwanted(self : Host, plan : Plan) -> Result[Unit, String] {
+  let names = self.unwanted.copy()
+  while self.unwanted.pop().is_some() {}
+  for name in names {
+    guard self.wants.get(name) is Some(want) && want.keys.length() == 0 else { continue }
+    if self.filling.get(name).is_some() {
+      self.unwanted.push(name)
+      continue
+    }
+    self.wants.remove(name)
+    self.active.remove(name)
+    if plan.used.get(name).is_some() { continue }
+    self.sealed.remove(name)
+    self.events.push(seep::SeepEvent::ForgetBlob(want.digest))
+    if self.index.stage_bits(want.digest)?.is_some() {
+      self.index.transaction(fn() { self.index.drop_stage(want.digest) })?
+      if self.storing.get(name).is_none() { let _ = self.fs.unlink(stage_name(want.digest)) }
+    }
+  }
+  Ok(())
+}
+
+fn Host::plan_removal(self : Host, row : FileRow, plan : Plan) -> Result[Unit, String] {
+  if plan.drops.get(row.path).is_some() { return Ok(()) }
+  plan.drops.set(row.path, row)
+  if is_gone(self.fs.stat(row.path)) { return Ok(()) }
+  guard row.stat.kind == fs_ops::FileKind::File else {
+    plan.changes.push(Remove(row.path, row.stat))
+    return Ok(())
+  }
+  if row.digest is Some(digest) && plan.taken.get(hex(digest)) == Some(row.path) {
+    let to = stage_name(digest)
+    plan.moves.push((row.path, to, Some(digest)))
+    plan.changes.push(Take(row.path, row.stat, to))
+    return Ok(())
+  }
+  plan.moves.push((row.path, "", None))
+  Ok(())
+}
+
+///| Write down every move before the first one happens, then hand the batch to a worker.
+fn Host::commit_plan(self : Host, plan : Plan) -> Result[Unit, String] {
+  let moves = plan.moves.copy()
+  let changes = plan.changes.copy()
+  self.index.transaction(fn() {
+    let mut seq = self.index.int_setting("trash")?
+    for i in 0..<moves.length() {
+      let (path, to, digest) = moves[i]
+      seq = seq + 1L
+      let mut end = to
+      if digest is Some(bytes) {
+        // From now on these bytes are a complete stage, which outlives a crash in the middle.
+        if self.index.blob_size(bytes)? is Some((_, count)) { self.index.save_stage(bytes, full_bits(count))? }
+      } else {
+        guard plan.drops.get(path) is Some(row) else { continue }
+        let local = seep_fs::FileMeta::{
+          kind: seep_fs::Kind::File, size: row.stat.size, mtime_ns: row.stat.mtime_ns, mode: row.stat.mode, symlink_target: None,
+          blob_ref: None,
+        }
+        guard seep_fs::plan_trash_move(seep_fs_key(path), local, None, self.now_ms, seq)? is Some(TrashMove(_, archive)) else {
+          return Err("no place in the trash for " + path)
+        }
+        end = archive
+        changes.push(Take(path, row.stat, end))
+      }
+      self.index.exec("INSERT OR REPLACE INTO trash VALUES (?,?,?,?,0)",
+        params().push_int64(seq).push_text(path).push_text(end).push_int64(self.now_ms))?
+    }
+    self.index.set_int_setting("trash", seq)?
+    for row in plan.relabel {
+      self.index.put_file(row)?
+      self.clear_issue(row.path)?
+    }
+    if changes.length() == 0 { for path in plan.drops.keys() { self.index.drop_file(path)? } }
+    for key in plan.keys {
+      let state = if plan.again.get(key).is_some() { to_project } else if plan.waits.get(key).is_some() { waiting }
+      else if changes.length() == 0 { settled } else { working }
+      self.index.settle(key, state)?
+    }
+    Ok(())
+  })?
+  if changes.length() == 0 { return Ok(()) }
+  // A file leaves before its directory does, and everything leaves before something new comes.
+  let first : Array[Change] = []
+  let rest : Array[Change] = []
+  for change in changes { if change is Take(_, _, _) { first.push(change) } else { rest.push(change) } }
+  for change in rest { first.push(change) }
+  for change in first { self.busy.set(self.index.fold(change.path()), true) }
+  self.publishing = true
+  self.start(Publish(first.to_imm()), PublishFor(plan))
+  Ok(())
+}
+
+fn Host::published(self : Host, plan : Plan, outcome : Outcome) -> Result[Unit, String] {
+  self.publishing = false
+  for fold in self.busy.keys() { self.busy.remove(fold) }
+  guard outcome is Published(results, made, problem) else { return Err("unexpected result") }
+  if problem is Some(why) { return self.forget_plan(plan, why) }
+  let removed : Map[String, Result[Option[Stat], Trouble]] = Map::new()
+  let placed : Map[String, Result[Option[Stat], Trouble]] = Map::new()
+  for item in results { if item.removes { removed.set(item.path, item.result) } else { placed.set(item.path, item.result) } }
+  let failed : Map[String, Bool] = Map::new()
+  let retired : Array[Bytes] = []
+  self.index.transaction(fn() {
+    for path in plan.drops.keys() {
+      guard plan.drops.get(path) is Some(row) else { continue }
+      if removed.get(path) is Some(Err(why)) {
+        if row.stat.kind == fs_ops::FileKind::Dir && why == Trouble::NotEmpty && plan.rows.get(path).is_none() {
+          // Something is still in it, so it stays without a version of its own.
+          self.index.put_file(FileRow::{ ..row, birth: None, state: normal })?
+        } else {
+          self.trouble_at(path, row.key, why, failed)?
+        }
+        self.index.exec("DELETE FROM trash WHERE state=0 AND path=?", params().push_text(path))?
+        if row.digest is Some(digest) && plan.taken.get(hex(digest)) == Some(path) { self.index.drop_stage(digest)? }
+        continue
+      }
+      self.index.drop_file(path)?
+      self.index.exec("DELETE FROM trash WHERE state=0 AND path=? AND archive LIKE '.seep-tmp-%'", params().push_text(path))?
+      self.index.exec("UPDATE trash SET state=1 WHERE state=0 AND path=?", params().push_text(path))?
+      self.free_parent(parent_of(path))?
+    }
+    for path in plan.rows.keys() {
+      guard plan.rows.get(path) is Some(row) else { continue }
+      match placed.get(path) {
+        Some(Ok(Some(stat))) => {
+          self.index.put_file(FileRow::{ ..row, stat, state: if self.is_live(row)? { normal } else { stale } })?
+          self.clear_issue(path)?
+          if row.digest is Some(digest) && plan.used.get(hex(digest)).is_some() {
+            self.index.drop_stage(digest)?
+            retired.push(digest)
+          }
+        }
+        Some(Err(why)) => if removed.get(path) is Some(Err(_)) { failed.set(row.key, true) } else {
+          self.trouble_at(path, row.key, why, failed)?
+        }
+        _ => ()
+      }
+    }
+    for path in made {
+      if self.index.file_at(path)?.is_none() && self.fs.stat(path) is Ok(stat) {
+        self.index.put_file(FileRow::{ path, key: seep_fs_key(path), stat, digest: None, target: None, birth: None, state: normal })?
+      }
+    }
+    // A delta that came meanwhile has set its keys back, and they stay so.
+    for key in plan.keys {
+      self.index.exec("UPDATE versions SET settled=? WHERE key=? AND settled=3",
+        params().push_int(if failed.get(key).is_some() { waiting } else { settled }).push_text(key))?
+    }
+    // Others that want the same bytes can copy them now.
+    for digest in retired {
+      self.index.exec("UPDATE versions SET settled=0 WHERE digest=? AND settled=2", params().push_blob(digest.as_view()))?
+    }
+    Ok(())
+  })?
+  for digest in retired {
+    self.sealed.remove(hex(digest))
+    if self.index.manifest(digest)? is Some(manifest) { self.offer(manifest)? }
+  }
+  Ok(())
+}
+
+///| Nothing of a batch that could not be flushed is sure to last, so forget what was known of its
+///| paths and look at the disk again.
+fn Host::forget_plan(self : Host, plan : Plan, why : Trouble) -> Result[Unit, String] {
+  self.index.transaction(fn() {
+    for path in plan.drops.keys() { self.doubt_row(path)? }
+    let moves = self.index.query("SELECT seq,archive FROM trash WHERE state=0", params())?
+    for r in 0..<moves.rows() {
+      let archive = moves.string(r, 1).unwrap_or("")
+      let kept = !archive.starts_with(stage_prefix) && self.fs.stat(archive) is Ok(_)
+      self.index.exec(if kept { "UPDATE trash SET state=1 WHERE seq=?" } else { "DELETE FROM trash WHERE seq=?" },
+        params().push_int64(moves.int64(r, 0).unwrap_or(0L)))?
+    }
+    for name in plan.used.keys() {
+      if plan.used.get(name) is Some(digest) && !(self.fs.stat(stage_name(digest)) is Ok(_)) {
+        self.index.drop_stage(digest)?
+        self.sealed.remove(name)
+      }
+    }
+    for key in plan.keys { self.index.exec("UPDATE versions SET settled=2 WHERE key=? AND settled=3", params().push_text(key))? }
+    self.scan.full_due = 0L
+    self.note("", issue_of(why), why.text())
+  })
+}
+
+fn Host::is_live(self : Host, row : FileRow) -> Result[Bool, String] {
+  guard row.birth is Some(dot) else { return Ok(false) }
+  Ok(self.index.query("SELECT 1 FROM versions WHERE key=? AND actor=? AND seq=?",
+    params().push_text(row.key).push_blob(dot.actor_id.as_view()).push_int64(dot.seq))?.rows() > 0)
+}
+
+fn Host::trouble_at(self : Host, path : String, key : String, why : Trouble, failed : Map[String, Bool]) -> Result[Unit, String] {
+  failed.set(key, true)
+  self.scan.ask(parent_of(path))
+  self.note(path, issue_of(why), why.text())
+}
+
+///| A directory that was only there for its entries goes with the last of them.
+fn Host::free_parent(self : Host, dir : String) -> Result[Unit, String] {
+  if dir == "" { return Ok(()) }
+  self.index.exec("UPDATE files SET state=1 WHERE fold=? AND actor IS NULL AND state=0", params().push_text(self.index.fold(dir)))
+}

@@ -1,30 +1,79 @@
 import "dstate_sync"
+import "fs_ops"
 import "seep"
 import "sqlite"
+
+///| Raise this with every change of a table.
+let schema_version : Int64 = 2L
+
+let schema : String =
+"CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID; " +
+"CREATE TABLE IF NOT EXISTS versions (key TEXT NOT NULL, fold TEXT NOT NULL, actor BLOB NOT NULL, " +
+"seq INTEGER NOT NULL, digest BLOB, data BLOB NOT NULL, settled INTEGER NOT NULL DEFAULT 0, " +
+"PRIMARY KEY(key, actor, seq)) WITHOUT ROWID; " +
+"CREATE INDEX IF NOT EXISTS versions_fold ON versions(fold); " +
+"CREATE INDEX IF NOT EXISTS versions_digest ON versions(digest) WHERE digest IS NOT NULL; " +
+"CREATE INDEX IF NOT EXISTS versions_todo ON versions(settled, key) WHERE settled<>1; " +
+"CREATE TABLE IF NOT EXISTS ctx (actor BLOB NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL, " +
+"PRIMARY KEY(actor, first)) WITHOUT ROWID; " +
+"CREATE TABLE IF NOT EXISTS files (fold TEXT PRIMARY KEY, path TEXT NOT NULL, parent TEXT NOT NULL, " +
+"key TEXT NOT NULL, kind INTEGER NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, " +
+"mode INTEGER NOT NULL, dev INTEGER NOT NULL, ino INTEGER NOT NULL, digest BLOB, target TEXT, " +
+"actor BLOB, seq INTEGER NOT NULL, state INTEGER NOT NULL) WITHOUT ROWID; " +
+"CREATE INDEX IF NOT EXISTS files_parent ON files(parent); " +
+"CREATE INDEX IF NOT EXISTS files_key ON files(key); " +
+"CREATE INDEX IF NOT EXISTS files_ino ON files(ino); " +
+"CREATE INDEX IF NOT EXISTS files_digest ON files(digest) WHERE digest IS NOT NULL; " +
+"CREATE INDEX IF NOT EXISTS files_stale ON files(key) WHERE state=1; " +
+"CREATE TABLE IF NOT EXISTS blobs (id INTEGER PRIMARY KEY, digest BLOB NOT NULL UNIQUE, " +
+"size INTEGER NOT NULL, chunks INTEGER NOT NULL); " +
+"CREATE TABLE IF NOT EXISTS manifest_pages (blob INTEGER NOT NULL, page INTEGER NOT NULL, " +
+"data BLOB NOT NULL, PRIMARY KEY(blob, page)); " +
+"CREATE TABLE IF NOT EXISTS stages (blob INTEGER NOT NULL, page INTEGER NOT NULL, bits BLOB NOT NULL, " +
+"PRIMARY KEY(blob, page)) WITHOUT ROWID; " +
+"CREATE TABLE IF NOT EXISTS trash (seq INTEGER PRIMARY KEY, path TEXT NOT NULL, " +
+"archive TEXT NOT NULL, archived_ms INTEGER NOT NULL, state INTEGER NOT NULL); " +
+"CREATE TABLE IF NOT EXISTS issues (path TEXT PRIMARY KEY, kind INTEGER NOT NULL, " +
+"detail TEXT NOT NULL, attempts INTEGER NOT NULL, due_ms INTEGER NOT NULL) WITHOUT ROWID;"
+
+// `versions.settled`: whether the tree shows what the row's key says.
+let to_project : Int = 0
+let settled : Int = 1
+///| Content is missing or the path has to be scanned first.
+let waiting : Int = 2
+///| Part of the batch that is being written.
+let working : Int = 3
+
+// `files.state`
+let normal : Int = 0
+///| The key changed, so this entry may have to go.
+let stale : Int = 1
+///| Edited here while the folder only receives.
+let edited : Int = 2
+///| Deleted here while the folder only receives.
+let deleted : Int = 3
 
 struct Index {
   db : sqlite::Db
   stmts : sqlite::StmtCache
+  mut case_insensitive : Bool
+  ///| Asked before every commit, so that tests can end a run at any of them.
+  allow_commit : () -> Bool
+  mut ctx : dstate_sync::DotContext
+  mut commits : Int
+  mut inside : Bool
 }
 
-struct FileStamp {
-  mtime_ns : Int64
-  size : Int64
-  dev : Int64
-  inode : Int64
-}
-
-struct IndexedFile {
+///| One entry of the tree as the host last left or read it, and the version it shows.
+///| `birth` is `None` for a directory that exists only because something is in it.
+struct FileRow {
   path : String
-  entity : String
-  stamp : FileStamp
-  manifest : dstate_sync::PackedBlobManifest
-  birth : dstate_sync::Dot
-}
-
-enum IndexChange {
-  Save(IndexedFile)
-  Remove(String)
+  key : String
+  stat : Stat
+  digest : Option[Bytes]
+  target : Option[String]
+  birth : Option[dstate_sync::Dot]
+  state : Int
 }
 
 fn convert_error[T, E](result : Result[T, E], describe : (E) -> String) -> Result[T, String] {
@@ -38,186 +87,494 @@ fn sql_result[T](result : Result[T, sqlite::SqliteError]) -> Result[T, String] {
   convert_error(result, fn(e) { "SQLite: " + e.message })
 }
 
-fn Index::open(path : String) -> Result[Index, String] {
-  let db = sql_result(sqlite::Db::open(path))?
-  let index = Index::{db, stmts: sqlite::StmtCache::new(db)}
-  let setup = sql_result(db.exec_all(
-    "PRAGMA synchronous=FULL; " +
-    "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value BLOB NOT NULL); " +
-    "CREATE TABLE IF NOT EXISTS delta_log (id INTEGER PRIMARY KEY, batch BLOB NOT NULL); " +
-    "CREATE TABLE IF NOT EXISTS files ( " +
-    "rel_path TEXT PRIMARY KEY, entity TEXT NOT NULL, mtime_ns INTEGER NOT NULL, " +
-    "size INTEGER NOT NULL, dev INTEGER NOT NULL, inode INTEGER NOT NULL, " +
-    "digest BLOB NOT NULL, manifest_root BLOB NOT NULL, manifest_bytes BLOB NOT NULL, " +
-    "birth_actor BLOB NOT NULL, birth_seq INTEGER NOT NULL); " +
-    "CREATE INDEX IF NOT EXISTS files_by_digest ON files(digest); " +
-    "CREATE TABLE IF NOT EXISTS pending_publication AS SELECT * FROM files WHERE 0; " +
-    "CREATE UNIQUE INDEX IF NOT EXISTS pending_by_path ON pending_publication(rel_path); " +
-    "CREATE TABLE IF NOT EXISTS stages ( " +
-    "digest BLOB PRIMARY KEY, size INTEGER NOT NULL, manifest_bytes BLOB NOT NULL, bits BLOB NOT NULL); " +
-    "CREATE TABLE IF NOT EXISTS trash (path TEXT PRIMARY KEY, archived_ms INTEGER NOT NULL);",
-  ))
-  if setup is Err(e) {
-    let _ = db.close()
-    return Err(e)
+fn sync_result[T](result : Result[T, dstate_sync::SyncError]) -> Result[T, String] {
+  convert_error(result, fn(e) { e.to_string() })
+}
+
+fn params() -> sqlite::Params { sqlite::Params::new() }
+
+fn push_opt(p : sqlite::Params, value : Option[Bytes]) -> sqlite::Params {
+  match value {
+    Some(bytes) => p.push_blob(bytes.as_view())
+    None => p.push_null()
   }
-  Ok(index)
 }
 
-fn Index::close(self : Index) -> Result[Unit, String] {
-  let closed = sql_result(self.stmts.close())
-  let db_closed = sql_result(self.db.close())
-  closed?
-  db_closed
+fn dot_key(dot : dstate_sync::Dot) -> String { hex(dot.actor_id) + "-" + dot.seq.to_string() }
+
+fn Index::open(path : String, allow_commit : () -> Bool) -> Result[Index, String] {
+  let db = sql_result(sqlite::Db::open(path))?
+  let index = Index::{
+    db, stmts: sqlite::StmtCache::new(db), case_insensitive: false, allow_commit, ctx: dstate_sync::DotContext::new(),
+    commits: 0, inside: false,
+  }
+  match index.prepare() {
+    Ok(_) => Ok(index)
+    Err(e) => {
+      let _ = index.close()
+      Err(e)
+    }
+  }
 }
 
-fn Index::exec(self : Index, sql : String, params : sqlite::Params) -> Result[Unit, String] {
-  let _ = sql_result(self.stmts.execute(sql, params))?
+fn Index::prepare(self : Index) -> Result[Unit, String] {
+  sql_result(self.db.exec_all("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;"))?
+  if sql_result(self.db.pragma_int("synchronous"))? != 2L { return Err("SQLite: synchronous=FULL was refused") }
+  let version = sql_result(self.db.pragma_int("user_version"))?
+  if version == 0L && self.count("SELECT count(*) FROM sqlite_master")? == 0 {
+    sql_result(self.db.exec_all("BEGIN IMMEDIATE; " + schema + " PRAGMA user_version=" + schema_version.to_string() + "; COMMIT;"))?
+  } else if version != schema_version {
+    return Err("the index was written by another version of this package, so the folder needs a new one")
+  }
+  self.case_insensitive = self.int_setting("caseless")? == 1L
+  self.load_ctx()
+}
+
+fn Index::load_ctx(self : Index) -> Result[Unit, String] {
+  let rows = self.query("SELECT actor,first,last FROM ctx", params())?
+  let ranges : Array[(Bytes, Int64, Int64)] = []
+  for r in 0..<rows.rows() {
+    guard rows.bytes(r, 0) is Some(actor) && rows.int64(r, 1) is Some(first) && rows.int64(r, 2) is Some(last) else {
+      return Err("invalid context row")
+    }
+    ranges.push((actor, first, last))
+  }
+  self.ctx = dstate_sync::DotContext::from_ranges(ranges)
   Ok(())
 }
 
-fn Index::query(self : Index, sql : String, params : sqlite::Params) -> Result[sqlite::BinaryRows, String] {
-  sql_result(self.stmts.query_all_binary(sql, params))
+fn Index::close(self : Index) -> Result[Unit, String] {
+  let cached = sql_result(self.stmts.close())
+  let closed = sql_result(self.db.close())
+  cached?
+  closed
+}
+
+fn Index::exec(self : Index, sql : String, p : sqlite::Params) -> Result[Unit, String] {
+  if !self.inside { return self.transaction(fn() { self.exec(sql, p) }) }
+  let _ = sql_result(self.stmts.execute(sql, p))?
+  Ok(())
+}
+
+fn Index::query(self : Index, sql : String, p : sqlite::Params) -> Result[sqlite::BinaryRows, String] {
+  sql_result(self.stmts.query_all_binary(sql, p))
+}
+
+///| A number of the first row, if there is one.
+fn first_int(rows : sqlite::BinaryRows, column : Int) -> Option[Int64] {
+  if rows.rows() == 0 { None } else { rows.int64(0, column) }
+}
+
+fn Index::count(self : Index, sql : String) -> Result[Int, String] {
+  Ok(first_int(self.query(sql, params())?, 0).unwrap_or(0L).to_int())
+}
+
+///| Everything `apply` writes, or nothing. One inside another is a part of the outer one.
+fn Index::transaction(self : Index, apply : () -> Result[Unit, String]) -> Result[Unit, String] {
+  if self.inside { return apply() }
+  sql_result(self.db.exec("BEGIN IMMEDIATE"))?
+  self.inside = true
+  let mut done = apply()
+  self.inside = false
+  if done is Ok(_) {
+    let allow = self.allow_commit
+    done = if allow() { sql_result(self.db.exec("COMMIT")) } else { Err("the process ended") }
+    if done is Ok(_) {
+      self.commits = self.commits + 1
+      return done
+    }
+  }
+  let _ = self.db.exec("ROLLBACK")
+  self.load_ctx()?
+  done
 }
 
 fn Index::setting(self : Index, key : String) -> Result[Option[Bytes], String] {
-  let rows = self.query("SELECT value FROM settings WHERE key=?", sqlite::Params::new().push_text(key))?
+  let rows = self.query("SELECT value FROM settings WHERE key=?", params().push_text(key))?
   if rows.rows() == 0 { Ok(None) } else { Ok(rows.bytes(0, 0)) }
 }
 
 fn Index::set_setting(self : Index, key : String, value : Bytes) -> Result[Unit, String] {
-  self.exec("INSERT OR REPLACE INTO settings VALUES (?,?)",
-    sqlite::Params::new().push_text(key).push_blob(value.as_view()))
+  self.exec("INSERT OR REPLACE INTO settings VALUES (?,?)", params().push_text(key).push_blob(value.as_view()))
 }
 
-fn Index::restore(self : Index) -> Result[dstate_sync::SyncStore, String] {
-  let store = dstate_sync::SyncStore::new()
-  let mut last = 0L
-  while true {
-    let rows = self.query("SELECT id,batch FROM delta_log WHERE id>? ORDER BY id LIMIT 1",
-      sqlite::Params::new().push_int64(last))?
-    if rows.rows() == 0 { return Ok(store) }
-    guard rows.int64(0, 0) is Some(id) && rows.bytes(0, 1) is Some(bytes) else { return Err("invalid delta log row") }
-    let batch = convert_error(seep::decode_delta_batch(bytes), fn(e) { e.to_string() })?
-    let _ = convert_error(store.apply_batch_checked(batch), fn(_) { "invalid delta log batch" })?
-    last = id
+fn Index::int_setting(self : Index, key : String) -> Result[Int64, String] {
+  match self.setting(key)? {
+    Some(bytes) if bytes.length() == 8 => Ok(bytes.read_u64_be(0).to_int64())
+    _ => Ok(0L)
   }
+}
+
+fn Index::set_int_setting(self : Index, key : String, value : Int64) -> Result[Unit, String] {
+  let bytes = Bytes::new(8)
+  bytes.write_u64_be(0, value.to_uint64())
+  self.set_setting(key, bytes)
+}
+
+///| What tells two paths apart on this disk.
+fn Index::fold(self : Index, path : String) -> String {
+  let key = seep_fs_key(path)
+  if self.case_insensitive { lower(key) } else { key }
+}
+
+///| Whether case counts on this disk. That changes only when the folder moved to another one, and
+///| then every path is filed anew and shown again.
+fn Index::set_case(self : Index, insensitive : Bool) -> Result[Unit, String] {
+  if insensitive == self.case_insensitive { return Ok(()) }
+  self.transaction(fn() {
+    self.case_insensitive = insensitive
+    self.set_int_setting("caseless", if insensitive { 1L } else { 0L })?
+    let keys = self.query("SELECT DISTINCT key FROM versions", params())?
+    for r in 0..<keys.rows() {
+      let key = keys.string(r, 0).unwrap_or("")
+      self.exec("UPDATE versions SET fold=?,settled=0 WHERE key=?", params().push_text(self.fold(key)).push_text(key))?
+    }
+    let paths = self.query("SELECT fold,path FROM files", params())?
+    for r in 0..<paths.rows() {
+      let fold = self.fold(paths.string(r, 1).unwrap_or(""))
+      self.exec("UPDATE OR REPLACE files SET fold=?,parent=? WHERE fold=?",
+        params().push_text(fold).push_text(parent_of(fold)).push_text(paths.string(r, 0).unwrap_or("")))?
+    }
+    Ok(())
+  })
+}
+
+// ---- replicated state ----
+
+fn no_delta() -> dstate_sync::DeltaBatch { dstate_sync::DeltaBatch::empty() }
+
+fn insert_dot(ctx : dstate_sync::DotContext, dot : dstate_sync::Dot) -> Unit {
+  let _ = ctx.insert_dot(dot.actor_id, dot.seq)
+}
+
+///| The live rows of one key as a store of its own, which the functions of `seep_fs` read.
+fn Index::load_key(self : Index, key : String) -> Result[dstate_sync::SyncStore, String] {
+  let store = dstate_sync::SyncStore::new()
+  let _ = sync_result(store.apply_batch_checked(self.key_batch(key)?))?
   Ok(store)
 }
 
-fn Index::commit(self : Index, batch : dstate_sync::DeltaBatch, replace : Bool, edits : Array[IndexChange]) -> Result[Unit, String] {
-  let wire = convert_error(seep::encode_delta_batch(batch), fn(e) { e.to_string() })?
-  self.transaction(fn() { self.commit_rows(wire, replace, edits) })
+fn Index::key_batch(self : Index, key : String) -> Result[dstate_sync::DeltaBatch, String] {
+  let rows = self.query("SELECT data FROM versions WHERE key=?", params().push_text(key))?
+  let batch = no_delta()
+  for r in 0..<rows.rows() { append_row(batch, rows.bytes(r, 0))? }
+  Ok(batch)
 }
 
-fn Index::transaction(self : Index, apply : () -> Result[Unit, String]) -> Result[Unit, String] {
-  sql_result(self.db.exec("BEGIN IMMEDIATE"))?
-  match apply() {
-    Ok(_) => {
-      let committed = sql_result(self.db.exec("COMMIT"))
-      if committed.is_err() { let _ = self.db.exec("ROLLBACK") }
-      committed
-    }
-    Err(e) => { let _ = self.db.exec("ROLLBACK"); Err(e) }
-  }
-}
-
-fn Index::commit_rows(self : Index, wire : Bytes, replace : Bool, edits : Array[IndexChange]) -> Result[Unit, String] {
-  if replace { sql_result(self.db.exec("DELETE FROM delta_log"))? }
-  self.exec("INSERT INTO delta_log(batch) VALUES (?)", sqlite::Params::new().push_blob(wire.as_view()))?
-  for edit in edits { self.edit(edit)? }
+fn append_row(batch : dstate_sync::DeltaBatch, data : Option[Bytes]) -> Result[Unit, String] {
+  guard data is Some(bytes) else { return Err("invalid version row") }
+  let row = convert_error(seep::decode_delta_batch(bytes), fn(e) { e.to_string() })?
+  for item in row.entities { batch.entities.push(item) }
+  for cell in row.cells { batch.cells.push(cell) }
   Ok(())
 }
 
-fn pack_hashes(manifest : dstate_sync::PackedBlobManifest) -> Bytes {
-  manifest.packed_entries_bytes()
+///| The whole replicated state, read from its live rows and its context: nothing is replayed.
+fn Index::restore(self : Index) -> Result[dstate_sync::SyncStore, String] {
+  let batch = dstate_sync::DeltaBatch::{ entities: [], cells: [], ctx: self.ctx.clone() }
+  let mut after = ""
+  while true {
+    // Whole keys only, so that a page boundary never splits one.
+    let rows = self.query("SELECT key,data FROM versions WHERE key>? AND key<=coalesce((SELECT max(key) FROM " +
+      "(SELECT DISTINCT key FROM versions WHERE key>? ORDER BY key LIMIT 4096)),'') ORDER BY key",
+      params().push_text(after).push_text(after))?
+    if rows.rows() == 0 { break }
+    for r in 0..<rows.rows() { append_row(batch, rows.bytes(r, 1))? }
+    after = rows.string(rows.rows() - 1, 0).unwrap_or("")
+  }
+  let store = dstate_sync::SyncStore::new()
+  let _ = sync_result(store.apply_batch_checked(batch))?
+  Ok(store)
 }
 
-fn unpack_manifest(digest : Bytes, size : Int64, packed : Bytes) -> Result[dstate_sync::PackedBlobManifest, String] {
-  convert_error(
-    dstate_sync::PackedBlobManifest::new(digest, size, dstate_sync::chunking_fastcdc_256k, packed),
-    fn(_) { "invalid manifest" },
-  )
+struct KeyPart {
+  entities : Array[(String, dstate_sync::EntityLifecycle)]
+  cells : Array[dstate_sync::Cell]
 }
 
-fn Index::edit(self : Index, edit : IndexChange) -> Result[Unit, String] {
-  match edit {
-    Remove(path) => self.exec("DELETE FROM files WHERE rel_path=?", sqlite::Params::new().push_text(path))
-    Save(entry) => self.put_file("files", entry)
+///| Join a persisted batch into the rows of the keys it touches. Runs inside a transaction.
+fn Index::apply_batch(self : Index, batch : dstate_sync::DeltaBatch, keys : Array[String]) -> Result[Unit, String] {
+  let parts : Map[String, KeyPart] = Map::new()
+  for key in keys { parts.set(key, KeyPart::{ entities: [], cells: [] }) }
+  let gained = batch.ctx.clone()
+  for item in batch.entities {
+    let (key, life) = item
+    insert_dot(gained, life.birth_ver.dot())
+    if parts.get(key).is_none() { parts.set(key, KeyPart::{ entities: [], cells: [] }) }
+    if parts.get(key) is Some(part) { part.entities.push(item) }
+  }
+  for cell in batch.cells {
+    insert_dot(gained, cell.birth_ver.dot())
+    insert_dot(gained, cell.clock.dot())
+    if parts.get(cell.entity_key).is_none() { parts.set(cell.entity_key, KeyPart::{ entities: [], cells: [] }) }
+    if parts.get(cell.entity_key) is Some(part) { part.cells.push(cell) }
+  }
+  for key in parts.keys() {
+    if parts.get(key) is Some(part) { self.apply_key(key, part, batch.ctx)? }
+  }
+  for range in gained.ranges() { self.add_range(range)? }
+  let _ = self.ctx.merge(gained)
+  Ok(())
+}
+
+fn Index::apply_key(self : Index, key : String, part : KeyPart, retired : dstate_sync::DotContext) -> Result[Unit, String] {
+  // Only the dots that matter for this key, instead of a copy of the whole context.
+  let known = dstate_sync::DotContext::new()
+  let covered = dstate_sync::DotContext::new()
+  let note = fn(dot : dstate_sync::Dot) -> Unit {
+    if self.ctx.contains(dot.actor_id, dot.seq) { insert_dot(known, dot) }
+    if retired.contains(dot.actor_id, dot.seq) { insert_dot(covered, dot) }
+  }
+  let old = self.key_batch(key)?
+  for item in old.entities { let (_, life) = item; note(life.birth_ver.dot()) }
+  for cell in old.cells { note(cell.clock.dot()) }
+  for item in part.entities { let (_, life) = item; note(life.birth_ver.dot()) }
+  for cell in part.cells { note(cell.birth_ver.dot()); note(cell.clock.dot()) }
+  let store = dstate_sync::SyncStore::new()
+  let _ = sync_result(store.apply_batch_checked(dstate_sync::DeltaBatch::{
+    entities: old.entities, cells: old.cells, ctx: known,
+  }))?
+  let _ = sync_result(store.apply_batch_checked(dstate_sync::DeltaBatch::{
+    entities: part.entities, cells: part.cells, ctx: covered,
+  }))?
+  self.exec("DELETE FROM versions WHERE key=?", params().push_text(key))?
+  let cells = store.all_cells(key)
+  let fold = self.fold(key)
+  for birth in store.all_births(key) {
+    let row = no_delta()
+    row.entities.push((key, dstate_sync::EntityLifecycle::live(birth)))
+    let mut digest : Option[Bytes] = None
+    for cell in cells {
+      if cell.birth_ver.dot() == birth.dot() {
+        row.cells.push(cell)
+        if cell.value is AnnotatedBlob(reference, _) { digest = Some(reference.digest.to_bytes()) }
+      }
+    }
+    let data = convert_error(seep::encode_delta_batch(row), fn(e) { e.to_string() })?
+    self.exec("INSERT INTO versions VALUES (?,?,?,?,?,?,0)", push_opt(params().push_text(key).push_text(fold)
+      .push_blob(birth.actor_id.as_view()).push_int64(birth.dev_seq), digest).push_blob(data.as_view()))?
+  }
+  self.exec("UPDATE files SET state=1 WHERE key=? AND state=0", params().push_text(key))?
+  // Whatever shares the name, or lies above or below it, may now need another one.
+  self.exec("UPDATE versions SET settled=0 WHERE fold=? AND key<>?", params().push_text(fold).push_text(key))?
+  let mut above = parent_of(fold)
+  while above != "" {
+    self.exec("UPDATE versions SET settled=0 WHERE fold=? AND digest IS NOT NULL AND settled=1", params().push_text(above))?
+    above = parent_of(above)
+  }
+  Ok(())
+}
+
+///| Add one range of dots, joined with the ranges it touches.
+fn Index::add_range(self : Index, range : (Bytes, Int64, Int64)) -> Result[Unit, String] {
+  let (actor, from, to) = range
+  let mut first = from
+  let mut last = to
+  while true {
+    let reach = if last == 9223372036854775807L { last } else { last + 1L }
+    let rows = self.query("SELECT first,last FROM ctx WHERE actor=? AND first<=? ORDER BY first DESC LIMIT 1",
+      params().push_blob(actor.as_view()).push_int64(reach))?
+    guard first_int(rows, 0) is Some(a) && first_int(rows, 1) is Some(b) && b >= first - 1L else { break }
+    if a <= first && b >= last { return Ok(()) }
+    self.exec("DELETE FROM ctx WHERE actor=? AND first=?", params().push_blob(actor.as_view()).push_int64(a))?
+    if a < first { first = a }
+    if b > last { last = b }
+  }
+  self.exec("INSERT INTO ctx VALUES (?,?,?)", params().push_blob(actor.as_view()).push_int64(first).push_int64(last))
+}
+
+///| The highest sequence this device is known to have used, whoever told so.
+fn Index::own_floor(self : Index, actor : Bytes) -> Result[Int64, String] {
+  let rows = self.query("SELECT max(last) FROM ctx WHERE actor=?", params().push_blob(actor.as_view()))?
+  let seen = first_int(rows, 0).unwrap_or(0L)
+  let kept = self.int_setting("sequence")?
+  Ok(if seen > kept { seen } else { kept })
+}
+
+fn Index::settle(self : Index, key : String, state : Int) -> Result[Unit, String] {
+  self.exec("UPDATE versions SET settled=? WHERE key=?", params().push_int(state).push_text(key))
+}
+
+// ---- tree entries ----
+
+let file_columns : String = "path,key,kind,size,mtime_ns,mode,dev,ino,digest,target,actor,seq,state"
+
+fn kind_number(kind : fs_ops::FileKind) -> Int {
+  match kind {
+    File => 0
+    Dir => 1
+    Link => 2
+    Other => 3
   }
 }
 
-fn Index::put_file(self : Index, table : String, entry : IndexedFile) -> Result[Unit, String] {
-  let reference = convert_error(entry.manifest.blob_ref(), fn(_) { "invalid file manifest" })?
-  let root = reference.manifest_root.to_bytes()
-  let hashes = pack_hashes(entry.manifest)
-  self.exec("INSERT OR REPLACE INTO " + table + " VALUES (?,?,?,?,?,?,?,?,?,?,?)", sqlite::Params::new()
-    .push_text(entry.path).push_text(entry.entity).push_int64(entry.stamp.mtime_ns).push_int64(entry.stamp.size)
-    .push_int64(entry.stamp.dev).push_int64(entry.stamp.inode).push_blob(entry.manifest.digest.as_view())
-    .push_blob(root.as_view()).push_blob(hashes.as_view()).push_blob(entry.birth.actor_id.as_view())
-    .push_int64(entry.birth.seq))
+fn kind_of(number : Int64) -> fs_ops::FileKind {
+  if number == 0L { fs_ops::FileKind::File } else if number == 1L { fs_ops::FileKind::Dir }
+  else if number == 2L { fs_ops::FileKind::Link } else { fs_ops::FileKind::Other }
 }
 
-fn Index::pending(self : Index) -> Result[Array[IndexedFile], String] {
-  decode_files(self.query("SELECT * FROM pending_publication", sqlite::Params::new())?)
-}
-
-fn Index::finish_publication(self : Index, path : String) -> Result[Unit, String] {
-  self.exec("DELETE FROM pending_publication WHERE rel_path=?", sqlite::Params::new().push_text(path))
-}
-
-fn decode_files(rows : sqlite::BinaryRows) -> Result[Array[IndexedFile], String] {
-  let files : Array[IndexedFile] = []
-  for i in 0..<rows.rows() {
-    guard rows.string(i, 0) is Some(path) && rows.string(i, 1) is Some(entity) &&
-    rows.int64(i, 2) is Some(mtime_ns) && rows.int64(i, 3) is Some(size) &&
-    rows.int64(i, 4) is Some(dev) && rows.int64(i, 5) is Some(inode) &&
-    rows.bytes(i, 6) is Some(digest) && rows.bytes(i, 7) is Some(root) &&
-    rows.bytes(i, 8) is Some(hashes) && rows.bytes(i, 9) is Some(actor) &&
-    rows.int64(i, 10) is Some(seq) else { return Err("invalid file index row") }
-    let manifest = unpack_manifest(digest, size, hashes)?
-    let reference = convert_error(manifest.blob_ref(), fn(_) { "invalid file manifest" })?
-    if reference.manifest_root.to_bytes() != root { return Err("incorrect manifest root in index") }
-    files.push(IndexedFile::{path, entity, stamp: FileStamp::{mtime_ns, size, dev, inode},
-      manifest, birth: dstate_sync::Dot::new(actor, seq)})
+fn Index::files(self : Index, filter : String, p : sqlite::Params) -> Result[Array[FileRow], String] {
+  let rows = self.query("SELECT " + file_columns + " FROM files WHERE " + filter, p)?
+  let out : Array[FileRow] = Array::with_capacity(rows.rows())
+  for r in 0..<rows.rows() {
+    guard rows.string(r, 0) is Some(path) && rows.string(r, 1) is Some(key) && rows.int64(r, 2) is Some(kind) &&
+    rows.int64(r, 11) is Some(seq) else { return Err("invalid file row") }
+    out.push(FileRow::{
+      path,
+      key,
+      stat: Stat::{
+        kind: kind_of(kind), size: rows.int64(r, 3).unwrap_or(0L), mtime_ns: rows.int64(r, 4).unwrap_or(0L),
+        mode: rows.int64(r, 5).unwrap_or(0L).to_int(), dev: rows.int64(r, 6).unwrap_or(0L), ino: rows.int64(r, 7).unwrap_or(0L),
+      },
+      digest: rows.bytes(r, 8),
+      target: rows.string(r, 9),
+      birth: match rows.bytes(r, 10) {
+        Some(actor) => Some(dstate_sync::Dot::new(actor, seq))
+        None => None
+      },
+      state: rows.int64(r, 12).unwrap_or(0L).to_int(),
+    })
   }
-  Ok(files)
+  Ok(out)
 }
 
-fn Index::files(self : Index) -> Result[Array[IndexedFile], String] {
-  decode_files(self.query("SELECT * FROM files ORDER BY rel_path", sqlite::Params::new())?)
+fn Index::file_at(self : Index, path : String) -> Result[Option[FileRow], String] {
+  let rows = self.files("fold=?", params().push_text(self.fold(path)))?
+  Ok(if rows.length() == 0 { None } else { Some(rows[0]) })
 }
 
-fn Index::sources(self : Index, digest : Bytes) -> Result[Array[IndexedFile], String] {
-  decode_files(self.query("SELECT * FROM files WHERE digest=? ORDER BY rel_path",
-    sqlite::Params::new().push_blob(digest.as_view()))?)
-}
-
-struct Stage {
-  manifest : dstate_sync::PackedBlobManifest
-  bits : Bytes
-}
-
-fn Index::stages(self : Index) -> Result[Array[Stage], String] {
-  let rows = self.query("SELECT digest,size,manifest_bytes,bits FROM stages", sqlite::Params::new())?
-  let stages : Array[Stage] = []
-  for i in 0..<rows.rows() {
-    guard rows.bytes(i, 0) is Some(digest) && rows.int64(i, 1) is Some(size) &&
-    rows.bytes(i, 2) is Some(hashes) && rows.bytes(i, 3) is Some(bits) else { return Err("invalid stage row") }
-    let manifest = unpack_manifest(digest, size, hashes)?
-    let _ = convert_error(seep::Bitfield::new(digest, manifest.chunk_count(), bits), fn(e) { e.to_string() })?
-    stages.push(Stage::{manifest, bits})
+fn Index::put_file(self : Index, row : FileRow) -> Result[Unit, String] {
+  let fold = self.fold(row.path)
+  let p = params().push_text(fold).push_text(row.path).push_text(parent_of(fold)).push_text(row.key)
+  .push_int(kind_number(row.stat.kind)).push_int64(row.stat.size).push_int64(row.stat.mtime_ns).push_int(row.stat.mode)
+  .push_int64(row.stat.dev).push_int64(row.stat.ino)
+  let p = push_opt(p, row.digest)
+  let p = match row.target {
+    Some(target) => p.push_text(target)
+    None => p.push_null()
   }
-  Ok(stages)
+  let p = match row.birth {
+    Some(dot) => p.push_blob(dot.actor_id.as_view()).push_int64(dot.seq)
+    None => p.push_null().push_int64(0L)
+  }
+  self.exec("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", p.push_int(row.state))
 }
 
-fn Index::save_stage(self : Index, stage : Stage) -> Result[Unit, String] {
-  let hashes = pack_hashes(stage.manifest)
-  self.exec("INSERT OR REPLACE INTO stages VALUES (?,?,?,?)", sqlite::Params::new()
-    .push_blob(stage.manifest.digest.as_view()).push_int64(stage.manifest.total_bytes)
-    .push_blob(hashes.as_view()).push_blob(stage.bits.as_view()))
+fn Index::drop_file(self : Index, path : String) -> Result[Unit, String] {
+  self.exec("DELETE FROM files WHERE fold=?", params().push_text(self.fold(path)))
+}
+
+///| Every row below the directory `path`, not itself.
+fn Index::files_below(self : Index, path : String) -> Result[Array[FileRow], String] {
+  let fold = self.fold(path)
+  self.files("fold>? AND fold<?", params().push_text(fold + "/").push_text(fold + "0"))
+}
+
+// ---- content ----
+
+fn Index::save_manifest(self : Index, manifest : dstate_sync::PackedBlobManifest) -> Result[Int64, String] {
+  if self.blob_id(manifest.digest)? is Some(id) { return Ok(id) }
+  self.exec("INSERT INTO blobs(digest,size,chunks) VALUES (?,?,?)", params().push_blob(manifest.digest.as_view())
+    .push_int64(manifest.total_bytes).push_int(manifest.chunk_count()))?
+  let id = sql_result(self.db.last_insert_rowid())?
+  // The one chunk of a small file has the digest of the file, so its page says nothing new.
+  if manifest.chunk_count() > 1 {
+    for page in 0..<manifest.page_count() {
+      let data = sync_result(manifest.encode_page(page))?
+      self.exec("INSERT INTO manifest_pages VALUES (?,?,?)",
+        params().push_int64(id).push_int(page).push_blob(data.as_view()))?
+    }
+  }
+  Ok(id)
+}
+
+fn Index::blob_id(self : Index, digest : Bytes) -> Result[Option[Int64], String] {
+  let rows = self.query("SELECT id FROM blobs WHERE digest=?", params().push_blob(digest.as_view()))?
+  Ok(first_int(rows, 0))
+}
+
+///| Size and number of chunks of known content, without its manifest.
+fn Index::blob_size(self : Index, digest : Bytes) -> Result[Option[(Int64, Int)], String] {
+  let rows = self.query("SELECT size,chunks FROM blobs WHERE digest=?", params().push_blob(digest.as_view()))?
+  guard first_int(rows, 0) is Some(size) && first_int(rows, 1) is Some(chunks) else { return Ok(None) }
+  Ok(Some((size, chunks.to_int())))
+}
+
+fn manifest_error(e : dstate_sync::SyncError) -> String { "invalid manifest: " + e.to_string() }
+
+fn small_manifest(digest : Bytes, size : Int64) -> Result[dstate_sync::PackedBlobManifest, String] {
+  if size == 0L { return convert_error(dstate_sync::PackedBlobManifest::from_bytes(Bytes::new(0)), manifest_error) }
+  convert_error(dstate_sync::PackedBlobManifest::from_chunks(digest, size, dstate_sync::chunking_fastcdc_256k,
+    [(digest, size.to_int())]), manifest_error)
+}
+
+fn Index::manifest(self : Index, digest : Bytes) -> Result[Option[dstate_sync::PackedBlobManifest], String] {
+  let rows = self.query("SELECT id,size,chunks FROM blobs WHERE digest=?", params().push_blob(digest.as_view()))?
+  guard first_int(rows, 0) is Some(id) && first_int(rows, 1) is Some(size) && first_int(rows, 2) is Some(chunks) else {
+    return Ok(None)
+  }
+  if chunks <= 1L { return Ok(Some(small_manifest(digest, size)?)) }
+  let found = self.query("SELECT data FROM manifest_pages WHERE blob=? ORDER BY page", params().push_int64(id))?
+  let pages : Array[Bytes] = []
+  for r in 0..<found.rows() { pages.push(found.bytes(r, 0).unwrap_or(Bytes::new(0))) }
+  Ok(Some(convert_error(dstate_sync::PackedBlobManifest::from_pages(digest, size, chunks.to_int(),
+    dstate_sync::chunking_fastcdc_256k, pages), manifest_error)?))
+}
+
+///| Which chunks of a download are here. Kept in pages, so that one more chunk of a huge file does not
+///| write the bits of all others again.
+let stage_page_bytes : Int = 512
+
+fn Index::stage_bits(self : Index, digest : Bytes) -> Result[Option[Bytes], String] {
+  guard self.blob_id(digest)? is Some(id) else { return Ok(None) }
+  let pages = self.stage_pages(id)?
+  if pages.length() == 0 { return Ok(None) }
+  if pages.length() == 1 { return Ok(Some(pages[0])) }
+  let mut size = 0
+  for page in pages { size = size + page.length() }
+  let out = Bytes::new(size)
+  let mut at = 0
+  for page in pages {
+    for i in 0..<page.length() { out[at + i] = page[i] }
+    at = at + page.length()
+  }
+  Ok(Some(out))
+}
+
+fn Index::stage_pages(self : Index, id : Int64) -> Result[Array[Bytes], String] {
+  let rows = self.query("SELECT bits FROM stages WHERE blob=? ORDER BY page", params().push_int64(id))?
+  let out : Array[Bytes] = []
+  for r in 0..<rows.rows() { out.push(rows.bytes(r, 0).unwrap_or(Bytes::new(0))) }
+  Ok(out)
+}
+
+fn Index::save_stage(self : Index, digest : Bytes, bits : Bytes) -> Result[Unit, String] {
+  guard self.blob_id(digest)? is Some(id) else { return Err("stage without a manifest") }
+  let old = self.stage_pages(id)?
+  self.transaction(fn() {
+    let mut page = 0
+    while page == 0 || page * stage_page_bytes < bits.length() {
+      let from = page * stage_page_bytes
+      let end = if bits.length() - from < stage_page_bytes { bits.length() } else { from + stage_page_bytes }
+      let part = bits.slice(from, end)
+      if page >= old.length() || old[page] != part {
+        self.exec("INSERT OR REPLACE INTO stages VALUES (?,?,?)",
+          params().push_int64(id).push_int(page).push_blob(part.as_view()))?
+      }
+      page = page + 1
+    }
+    Ok(())
+  })
 }
 
 fn Index::drop_stage(self : Index, digest : Bytes) -> Result[Unit, String] {
-  self.exec("DELETE FROM stages WHERE digest=?", sqlite::Params::new().push_blob(digest.as_view()))
+  self.exec("DELETE FROM stages WHERE blob=(SELECT id FROM blobs WHERE digest=?)", params().push_blob(digest.as_view()))
+}
+
+///| Forget the manifests of content that no version, file or download names any more.
+fn Index::sweep_blobs(self : Index) -> Result[Unit, String] {
+  let unused = "NOT EXISTS (SELECT 1 FROM versions v WHERE v.digest=b.digest) AND " +
+  "NOT EXISTS (SELECT 1 FROM files f WHERE f.digest=b.digest) AND NOT EXISTS (SELECT 1 FROM stages s WHERE s.blob=b.id)"
+  self.exec("DELETE FROM manifest_pages WHERE blob IN (SELECT b.id FROM blobs b WHERE " + unused + ")", params())?
+  self.exec("DELETE FROM blobs AS b WHERE " + unused, params())
 }

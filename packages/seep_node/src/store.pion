@@ -527,6 +527,36 @@ pub fn NodeStore::read_chunk(
   Ok(out)
 }
 
+///| Drop a chunk that no longer has its hash, so that it is neither served nor counted again.
+///| Returns the blob if something still refers to it and the chunk has to be fetched.
+pub fn NodeStore::drop_chunk(
+  self : NodeStore,
+  group_id : Bytes,
+  digest : Bytes,
+  chunk_index : Int,
+) -> Result[Option[StoredBlob], NodeError] {
+  guard self.load_blob(group_id, digest)? is Some(blob) else { return Ok(None) }
+  let bits = blob.bitfield.slice(0, blob.bitfield.length())
+  let at = chunk_index / 8
+  if at < bits.length() { bits[at] = (bits[at].to_int() & (255 - (1 << (chunk_index % 8)))).to_byte() }
+  self.db.transaction_err(fn(db) -> Result[Unit, NodeError] {
+    let s_del = sq(db.prepare("DELETE FROM stages WHERE group_id = ? AND digest = ? AND chunk_index = ?;"))?
+    sq(s_del.bind_blob(1, group_id))?
+    sq(s_del.bind_blob(2, digest))?
+    sq(s_del.bind_int64(3, chunk_index.to_int64()))?
+    let _ = sq(s_del.step())?
+    let _ = s_del.finalize()
+    let s_upd = sq(db.prepare("UPDATE blobs SET bitfield = ? WHERE group_id = ? AND digest = ?;"))?
+    sq(s_upd.bind_blob(1, bits))?
+    sq(s_upd.bind_blob(2, group_id))?
+    sq(s_upd.bind_blob(3, digest))?
+    let _ = sq(s_upd.step())?
+    let _ = s_upd.finalize()
+    Ok(())
+  }, sq_err)?
+  Ok(if blob.refcount > 0 { Some(StoredBlob::{ ..blob, bitfield: bits, complete: false }) } else { None })
+}
+
 ///| Load a stored blob record (manifest, bitfield, refcount, complete) from `blobs`.
 pub fn NodeStore::load_blob(self : NodeStore, group_id : Bytes, digest : Bytes) -> Result[Option[StoredBlob], NodeError] {
   let stmt = sq(self.db.prepare(
@@ -563,6 +593,14 @@ pub fn NodeStore::load_blob(self : NodeStore, group_id : Bytes, digest : Bytes) 
   Ok(out)
 }
 
+///| The blob a cell refers to, in either of its two forms.
+fn blob_of(value : dstate_sync::CellValue) -> Option[dstate_sync::BlobRef] {
+  match value {
+    BlobRef(reference) | AnnotatedBlob(reference, _) => Some(reference)
+    _ => None
+  }
+}
+
 ///| Rebuild host blob reference counts from live `SyncStore` cells on startup,
 ///| returning all live `BlobRef`s that are not yet complete (for `SeepEvent::WantBlob`).
 pub fn NodeStore::rebuild_refcounts(
@@ -575,7 +613,7 @@ pub fn NodeStore::rebuild_refcounts(
   for entity_key in sync_store.sorted_entity_keys() {
     if !sync_store.is_live(entity_key) { continue }
     for cell in sync_store.sorted_cells(entity_key) {
-      if cell.value is dstate_sync::CellValue::BlobRef(bref) {
+      if blob_of(cell.value) is Some(bref) {
         let k = base64::hex_encode(bref.digest.to_bytes())
         counts.set(k, counts.get(k).unwrap_or(0) + 1)
         refs.set(k, bref)

@@ -1,258 +1,460 @@
-import "crypto"
+import "crypto_accel"
 import "dstate_sync"
 import "fs_ops"
-import "seep"
-import "seep_fs"
+
+///| Work that touches file content or waits for a flush. Everything in it can cross threads.
+enum Job {
+  ///| Hash the file that looked like this.
+  Hash(String, Stat)
+  ///| Write chunks into their stages and flush them all at once.
+  Store(ImmArray[StageWrite])
+  ///| Fill the stage of a manifest from files that may hold some of its chunks.
+  Copy(ImmBytes, Int64, ImmBytes, ImmBytes, ImmArray[String])
+  ///| Check the whole stage against its digest.
+  Seal(ImmBytes, Int64)
+  ///| Read one chunk to serve it.
+  Read(Int, String, Int64, Int, Option[ImmBytes])
+  Publish(ImmArray[Change])
+}
+
+struct StageWrite {
+  digest : ImmBytes
+  create : Bool
+  chunks : ImmArray[ChunkWrite]
+}
 
 struct ChunkWrite {
   token : Int
-  chunk : seep::ChunkRequest
+  index : Int
   offset : Int64
-  data : Bytes
+  data : ImmBytes
 }
 
-fn stamp(stat : fs_ops::StatEx) -> FileStamp {
-  FileStamp::{mtime_ns: stat.mtime_ns(), size: stat.size, dev: stat.dev, inode: stat.ino}
+enum Outcome {
+  Hashed(ImmBytes, ImmBytes)
+  ///| What went wrong with each stage.
+  Stored(ImmArray[Option[Trouble]])
+  ///| Chunks now in the stage, and how many bytes were read to find them.
+  Copied(ImmBytes, Int64)
+  Sealed(Bool)
+  Bytes(ImmBytes)
+  Published(ImmArray[Applied], ImmArray[String], Option[Trouble])
+  Failed(Trouble)
 }
 
-fn same_stamp(a : FileStamp, b : FileStamp) -> Bool {
-  a.mtime_ns == b.mtime_ns && a.size == b.size && a.dev == b.dev && a.inode == b.inode
+///| Why a path could not be handled.
+#derive(Eq)
+pub enum Trouble {
+  ///| In use elsewhere, tried again.
+  Busy
+  Denied
+  ///| Something else changed the path meanwhile, so it is read again.
+  Moved
+  NotEmpty
+  Io(String)
 }
 
-fn Host::matches(self : Host, file : IndexedFile) -> Bool {
-  fs_ops::stat_ex_under(self.root, file.path) is Ok(current) &&
-  current.kind == fs_ops::FileKind::File && same_stamp(file.stamp, stamp(current))
-}
-
-fn manifest_at(root : String, path : String, meta : FileStamp) -> Result[dstate_sync::PackedBlobManifest, String] {
-  let file = fs_result(fs_ops::open_ro_under_nofollow(root, path), path)?
-  let result = fingerprint(file, path, meta.size)
-  let closed = fs_result(file.close(), path)
-  let manifest = result?
-  closed?
-  let after = fs_result(fs_ops::stat_ex_under(root, path), path)?
-  if !same_stamp(meta, stamp(after)) || after.kind != fs_ops::FileKind::File {
-    return Err(path + ": changed while reading")
+fn trouble(error : fs_ops::FsError) -> Trouble {
+  match error {
+    Busy => Trouble::Busy
+    PermissionDenied => Trouble::Denied
+    NotFound | AlreadyExists | NotDirectory | IsDirectory | SymlinkLoop | NotRegular => Trouble::Moved
+    NotEmpty => Trouble::NotEmpty
+    other => Trouble::Io(other.message())
   }
-  Ok(manifest)
 }
 
-fn fingerprint(file : fs_ops::File, path : String, size : Int64) -> Result[dstate_sync::PackedBlobManifest, String] {
-  if size == 0L {
-    if fs_result(file.size(), path)? != 0L { return Err(path + ": file size changed while reading") }
-    return convert_error(dstate_sync::PackedBlobManifest::from_bytes(Bytes::new(0)), fn(e) { e.to_string() })
-  }
-  let full = crypto::Blake3Hasher::new()
-  let chunks : Array[(Bytes, Int)] = []
-  let mut pos = 0L
-  while pos < size {
-    let left = size - pos
-    let max_read = if left > dstate_sync::fastcdc_max_size.to_int64() {
-      dstate_sync::fastcdc_max_size
-    } else {
-      left.to_int()
-    }
-    let buf = fs_result(file.read_at(pos, max_read), path)?
-    if buf.length() != max_read { return Err(path + ": file was truncated while reading") }
-    let cut = dstate_sync::fastcdc_next_boundary(buf, 0)
-    let piece = if cut == buf.length() { buf } else { buf.slice(0, cut) }
-    full.update(piece)
-    chunks.push((crypto::blake3(piece), cut))
-    pos = pos + cut.to_int64()
-  }
-  if fs_result(file.size(), path)? != size { return Err(path + ": file size changed while reading") }
-  convert_error(
-    dstate_sync::PackedBlobManifest::from_chunks(full.finalize(), size, dstate_sync::chunking_fastcdc_256k, chunks),
-    fn(e) { e.to_string() },
-  )
+///| One step of making the tree show what the versions say.
+enum Change {
+  ///| Move a file away: into the trash, or into a stage because another path wants its bytes.
+  Take(String, Stat, String)
+  ///| Remove a link or an empty directory.
+  Remove(String, Stat)
+  ///| Move the stage of a digest to a path that must be free. An empty file has no stage.
+  PutFile(String, ImmBytes, Int64, Int, Int64)
+  PutDir(String, Int)
+  PutLink(String, String)
+  SetMeta(String, Stat, Int, Int64)
 }
 
-fn bit_bytes(manifest : dstate_sync::PackedBlobManifest) -> Bytes { Bytes::new((manifest.chunk_count() + 7) / 8) }
-
-fn has_bit(bits : Bytes, index : Int) -> Bool {
-  (bits[index / 8].to_int() & (1 << (index % 8))) != 0
+struct Applied {
+  path : String
+  removes : Bool
+  result : Result[Option[Stat], Trouble]
 }
+
+fn stage_name(digest : Bytes) -> String { stage_prefix + hex(digest) }
+
+fn bit(bits : Bytes, index : Int) -> Bool { ((bits[index / 8].to_int() >> (index % 8)) & 1) == 1 }
 
 fn set_bit(bits : Bytes, index : Int) -> Unit {
   bits[index / 8] = (bits[index / 8].to_int() | (1 << (index % 8))).to_byte()
 }
 
-fn all_bits(manifest : dstate_sync::PackedBlobManifest) -> Bytes {
-  let bits = bit_bytes(manifest)
-  for i in 0..<manifest.chunk_count() { set_bit(bits, i) }
+fn full_bits(chunks : Int) -> Bytes {
+  let bits = Bytes::new((chunks + 7) / 8)
+  for i in 0..<chunks { set_bit(bits, i) }
   bits
 }
 
-fn stage_path(digest : Bytes) -> String { ".seep-tmp/" + hex(digest) }
+fn is_full(bits : Bytes, chunks : Int) -> Bool {
+  for i in 0..<chunks { if !bit(bits, i) { return false } }
+  true
+}
 
-fn checked_block(file : fs_ops::File, manifest : dstate_sync::PackedBlobManifest, index : Int) -> Option[Bytes] {
-  guard manifest.chunk_offset(index) is Ok(offset) && manifest.chunk_len(index) is Ok(len) else { return None }
-  if file.read_at(offset, len) is Ok(data) &&
-  manifest.verify_chunk(index, data).is_ok() {
-    return Some(data)
+fn run_job(fs : dyn Vfs, job : Job) -> Outcome {
+  let result = match job {
+    Hash(path, stat) => hash_file(fs, path, stat)
+    Store(stages) => store_chunks(fs, stages)
+    Copy(digest, size, packed, bits, sources) => copy_chunks(fs, digest.to_bytes(), size, packed.to_bytes(), bits.to_bytes(), sources)
+    Seal(digest, size) => seal(fs, digest.to_bytes(), size)
+    Read(_, path, offset, len, expected) => read_chunk(fs, path, offset, len, expected)
+    Publish(changes) => Ok(publish(fs, changes))
   }
-  None
+  match result {
+    Ok(outcome) => outcome
+    Err(error) => Failed(trouble(error))
+  }
 }
 
-fn read_block(root : String, path : String, manifest : dstate_sync::PackedBlobManifest, index : Int) -> Option[Bytes] {
-  guard fs_ops::open_ro_under_nofollow(root, path) is Ok(file) else { return None }
-  let bytes = checked_block(file, manifest, index)
-  let _ = file.close()
-  bytes
+///| Reads a file front to back and cuts it into the chunks every device cuts it into.
+struct Cutter {
+  fs : dyn Vfs
+  path : String
+  size : Int64
+  mut window : Bytes
+  mut start : Int64
 }
 
-fn Host::verify_stage(self : Host, stage : Stage) -> Stage {
-  let bits = bit_bytes(stage.manifest)
-  if fs_ops::open_ro_under_nofollow(self.root, stage_path(stage.manifest.digest)) is Ok(file) {
-    for i in 0..<stage.manifest.chunk_count() {
-      if has_bit(stage.bits, i) && checked_block(file, stage.manifest, i).is_some() { set_bit(bits, i) }
+let window_bytes : Int = 4 * 1048576
+
+fn Cutter::next(self : Cutter) -> Result[Option[(Int64, Bytes)], fs_ops::FsError] {
+  let max = dstate_sync::fastcdc_max_size
+  if self.window.length() < max && self.start + self.window.length().to_int64() < self.size {
+    let at = self.start + self.window.length().to_int64()
+    let left = self.size - at
+    let room = window_bytes - self.window.length()
+    let want = if left < room.to_int64() { left.to_int() } else { room }
+    let more = self.fs.read(self.path, at, want)?
+    if more.length() != want { return Err(fs_ops::FsError::NotFound) }
+    self.window = if self.window.length() == 0 { more } else { self.window.concat(more) }
+  }
+  if self.window.length() == 0 { return Ok(None) }
+  // Up to 256 KiB is one chunk, as a whole file and nowhere else.
+  let whole = self.start == 0L && self.size <= dstate_sync::fastcdc_avg_size.to_int64()
+  let end = if whole { self.window.length() } else { dstate_sync::fastcdc_next_boundary(self.window, 0) }
+  let chunk = self.window.slice(0, end)
+  let at = self.start
+  self.window = self.window.slice(end, self.window.length())
+  self.start = at + end.to_int64()
+  Ok(Some((at, chunk)))
+}
+
+fn hash_file(fs : dyn Vfs, path : String, stat : Stat) -> Result[Outcome, fs_ops::FsError] {
+  let packed : Array[Bytes] = []
+  let full = crypto_accel::Blake3Hasher::new()
+  let single = stat.size <= dstate_sync::fastcdc_avg_size.to_int64()
+  let cutter = Cutter::{ fs, path, size: stat.size, window: Bytes::new(0), start: 0L }
+  let mut digest = crypto_accel::blake3(Bytes::new(0))
+  while cutter.next()? is Some((_, chunk)) {
+    let hash = crypto_accel::blake3(chunk)
+    if single { digest = hash } else { full.update(chunk) }
+    let entry = Bytes::new(dstate_sync::manifest_entry_bytes)
+    hash.blit_to(entry, 0, 0, 32)
+    entry.write_u32_be(32, chunk.length().to_uint())
+    packed.push(entry)
+  }
+  if !single { digest = full.finalize() }
+  if fs.stat(path)? != stat { return Err(fs_ops::FsError::NotFound) }
+  Ok(Hashed(digest.to_imm(), join_bytes(packed).to_imm()))
+}
+
+fn join_bytes(parts : Array[Bytes]) -> Bytes {
+  let mut total = 0
+  for part in parts { total = total + part.length() }
+  let out = Bytes::new(total)
+  let mut at = 0
+  for part in parts {
+    part.blit_to(out, 0, at, part.length())
+    at = at + part.length()
+  }
+  out
+}
+
+fn open_stage(fs : dyn Vfs, name : String) -> Result[Unit, fs_ops::FsError] {
+  match fs.create(name) {
+    Ok(_) | Err(AlreadyExists) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+fn flush_stage(fs : dyn Vfs, name : String, created : Bool) -> Result[Unit, fs_ops::FsError] {
+  fs.sync_file(name)?
+  if created { fs.sync_dir("")? }
+  fs.flush_drive()
+}
+
+fn store_chunks(fs : dyn Vfs, stages : ImmArray[StageWrite]) -> Result[Outcome, fs_ops::FsError] {
+  let results : Array[Option[Trouble]] = []
+  let mut created = false
+  for stage in stages {
+    if stage.create { created = true }
+    results.push(match store_stage(fs, stage) {
+      Ok(_) => None
+      Err(e) => Some(trouble(e))
+    })
+  }
+  if created { fs.sync_dir("")? }
+  fs.flush_drive()?
+  Ok(Stored(results.to_imm()))
+}
+
+fn store_stage(fs : dyn Vfs, stage : StageWrite) -> Result[Unit, fs_ops::FsError] {
+  let name = stage_name(stage.digest.to_bytes())
+  if stage.create { open_stage(fs, name)? }
+  for write in stage.chunks { fs.write(name, write.offset, write.data.to_bytes())? }
+  fs.sync_file(name)
+}
+
+///| Look for the missing chunks of a manifest in files that are here already. A chunk counts only
+///| after its hash was checked, so a source that changed meanwhile does no harm.
+fn copy_chunks(
+  fs : dyn Vfs, digest : Bytes, size : Int64, packed : Bytes, bits : Bytes, sources : ImmArray[String],
+) -> Result[Outcome, fs_ops::FsError] {
+  let entry = dstate_sync::manifest_entry_bytes
+  let chunks = packed.length() / entry
+  let wanted : Map[String, Array[Int]] = Map::new()
+  let offsets : Array[Int64] = Array::with_capacity(chunks)
+  let mut at = 0L
+  let mut missing = 0
+  for i in 0..<chunks {
+    offsets.push(at)
+    at = at + packed.read_u32_be(i * entry + 32).to_int64()
+    if bit(bits, i) { continue }
+    missing = missing + 1
+    let key = hex(packed.slice(i * entry, i * entry + 32))
+    match wanted.get(key) {
+      Some(places) => places.push(i)
+      None => wanted.set(key, [i])
     }
-    let _ = file.close()
   }
-  Stage::{manifest: stage.manifest, bits}
-}
-
-fn Host::load_blob(self : Host, digest : Bytes) -> Result[seep::SeepEvent, String] {
-  for entry in self.index.sources(digest)? {
-    if self.matches(entry) && manifest_at(self.root, entry.path, entry.stamp) is Ok(verified) &&
-    verified == entry.manifest {
-      return Ok(seep::SeepEvent::RegisterBlob(entry.manifest, all_bits(entry.manifest), false))
-    }
-  }
-  if self.stages.get(hex(digest)) is Some(stage) {
-    let verified = self.verify_stage(stage)
-    return Ok(seep::SeepEvent::RegisterBlob(verified.manifest, verified.bits, false))
-  }
-  Ok(seep::SeepEvent::BlobUnavailable(digest))
-}
-
-fn Host::read_chunk(self : Host, request : seep::ChunkRequest, offset : Int64, count : Int) -> Result[Bytes, String] {
-  for entry in self.index.sources(request.digest)? {
-    guard entry.manifest.chunk_offset(request.index) is Ok(chunk_off) else { continue }
-    let local_off = (offset - chunk_off).to_int()
-    if self.matches(entry) && read_block(self.root, entry.path, entry.manifest, request.index) is Some(bytes) &&
-    self.matches(entry) {
-      return Ok(chunk_slice(bytes, local_off, count))
-    }
-  }
-  if self.stages.get(hex(request.digest)) is Some(stage) &&
-  request.index >= 0 && request.index < stage.manifest.chunk_count() && has_bit(stage.bits, request.index) &&
-  stage.manifest.chunk_offset(request.index) is Ok(chunk_off) &&
-  read_block(self.root, stage_path(request.digest), stage.manifest, request.index) is Some(bytes) {
-    let local_off = (offset - chunk_off).to_int()
-    return Ok(chunk_slice(bytes, local_off, count))
-  }
-  Ok(Bytes::new(0))
-}
-
-fn chunk_slice(bytes : Bytes, offset : Int, count : Int) -> Bytes {
-  if offset < 0 || offset > bytes.length() || count <= 0 || count > bytes.length() - offset {
-    return Bytes::new(0)
-  }
-  if offset == 0 && count == bytes.length() { return bytes }
-  bytes.slice(offset, offset + count)
-}
-
-fn Host::stage_for(self : Host, manifest : dstate_sync::PackedBlobManifest) -> Result[Stage, String] {
-  let path = stage_path(manifest.digest)
-  if self.stages.get(hex(manifest.digest)) is Some(stage) {
-    if stage.manifest != manifest { return Err("staged manifest changed") }
-    if fs_ops::stat_ex_under(self.root, path) is Ok(stat) && stat.kind == fs_ops::FileKind::File {
-      return Ok(stage)
-    }
-  }
-  match fs_ops::unlink_under_nofollow(self.root, path) {
-    Ok(_) | Err(NotFound) => ()
-    Err(e) => return Err(path + ": " + e.message())
-  }
-  let stage = Stage::{manifest, bits: bit_bytes(manifest)}
-  if !self.clone_basis(manifest, path)? {
-    fs_result(fs_ops::create_excl_under_nofollow(self.root, path), path)?
-  }
-  Ok(stage)
-}
-
-fn Host::clone_basis(self : Host, manifest : dstate_sync::PackedBlobManifest, path : String) -> Result[Bool, String] {
-  let store = self.engine.snapshot()
-  for entity in store.sorted_entity_keys() {
-    guard self.entries.get(entity) is Some(file) && !file.path.contains("/") && self.matches(file) &&
-    file.manifest.total_bytes == manifest.total_bytes &&
-    fs_ops::stat_ex_under(self.root, file.path) is Ok(stat) && (stat.mode & 128) != 0 else { continue }
-    let projection = seep_fs::project(store, entity, [])
-    guard projection.winner is Some(version) && version.meta.blob_ref is Some(ref) &&
-    ref.digest.to_bytes() == manifest.digest else { continue }
-    let shared = if file.manifest.chunk_count() < manifest.chunk_count() {
-      file.manifest.chunk_count()
-    } else {
-      manifest.chunk_count()
-    }
-    for i in 0..<shared {
-      if file.manifest.chunk_hash(i) != manifest.chunk_hash(i) { continue }
-      // clone_file takes paths. Keep both operands as immediate children of the
-      // validated root, then move the clone into staging with a confined rename.
-      let nonce = fs_result(fs_ops::random_bytes(16), "clone randomness")?
-      let temp = ".seep-tmp-clone-" + hex(nonce)
-      match fs_ops::clone_file(self.root + "/" + file.path, self.root + "/" + temp,
-        excl=true, allow_copy_fallback=false) {
-        Ok(_) => {
-          let moved = fs_ops::publish_noreplace_under_nofollow(self.root, temp, path)
-          if moved.is_err() { let _ = fs_ops::unlink_under_nofollow(self.root, temp) }
-          fs_result(moved, path)?
-          return Ok(true)
-        }
-        Err(Unsupported) | Err(NotFound) | Err(PermissionDenied) => return Ok(false)
-        Err(e) => return Err(path + ": clone: " + e.message())
+  let out = bits.slice(0, bits.length())
+  let name = stage_name(digest)
+  let mut opened = false
+  let mut read = 0L
+  for path in sources {
+    if missing == 0 { break }
+    guard fs.stat(path) is Ok(stat) && stat.kind == fs_ops::FileKind::File else { continue }
+    let cutter = Cutter::{ fs, path, size: stat.size, window: Bytes::new(0), start: 0L }
+    while missing > 0 {
+      guard cutter.next() is Ok(Some((_, chunk))) else { break }
+      read = read + chunk.length().to_int64()
+      guard wanted.get(hex(crypto_accel::blake3(chunk))) is Some(places) else { continue }
+      if !opened {
+        open_stage(fs, name)?
+        opened = true
+      }
+      for i in places {
+        if bit(out, i) { continue }
+        fs.write(name, offsets[i], chunk)?
+        set_bit(out, i)
+        missing = missing - 1
       }
     }
   }
-  Ok(false)
+  if opened { flush_stage(fs, name, true)? }
+  let _ = size
+  Ok(Copied(out.to_imm(), read))
 }
 
-fn Host::flush(self : Host, writes : Array[ChunkWrite]) -> Result[Unit, String] {
-  let touched : Map[String, Stage] = Map::new()
-  for write in writes {
-    let request = write.chunk
-    let key = hex(request.digest)
-    let stage = match touched.get(key) {
-      Some(current) => current
-      None => {
-        guard self.engine.blob_manifest(request.digest) is Some(manifest) else { return Err("chunk has no verified manifest") }
-        let prior = self.stage_for(manifest)?
-        // Keep the published availability bits unchanged until fsync and SQL commit.
-        Stage::{manifest: prior.manifest, bits: prior.bits.slice(0, prior.bits.length())}
+fn seal(fs : dyn Vfs, digest : Bytes, size : Int64) -> Result[Outcome, fs_ops::FsError] {
+  let name = stage_name(digest)
+  let full = crypto_accel::Blake3Hasher::new()
+  let mut at = 0L
+  while at < size {
+    let left = size - at
+    let want = if left < window_bytes.to_int64() { left.to_int() } else { window_bytes }
+    let data = fs.read(name, at, want)?
+    if data.length() != want { return Ok(Sealed(false)) }
+    full.update(data)
+    at = at + want.to_int64()
+  }
+  Ok(Sealed(fs.stat(name)?.size == size && full.finalize() == digest))
+}
+
+fn read_chunk(
+  fs : dyn Vfs, path : String, offset : Int64, len : Int, expected : Option[ImmBytes],
+) -> Result[Outcome, fs_ops::FsError] {
+  let data = fs.read(path, offset, len)?
+  if data.length() != len { return Err(fs_ops::FsError::NotFound) }
+  if expected is Some(hash) && crypto_accel::blake3(data) != hash.to_bytes() { return Err(fs_ops::FsError::NotFound) }
+  Ok(Bytes(data.to_imm()))
+}
+
+// ---- publication ----
+
+///| Directories whose entries changed, those that got a name before those that lost one: a crash
+///| between two flushes then leaves a file under both names, never under none.
+struct Touched {
+  gained : Map[String, Bool]
+  lost : Map[String, Bool]
+  ///| Directories nobody asked for by name.
+  made : Array[String]
+}
+
+fn make_dirs(fs : dyn Vfs, path : String, touched : Touched) -> Result[Unit, fs_ops::FsError] {
+  if path == "" { return Ok(()) }
+  match fs.stat(path) {
+    Ok(stat) => return if stat.kind == fs_ops::FileKind::Dir { Ok(()) } else { Err(fs_ops::FsError::NotDirectory) }
+    Err(NotFound) => ()
+    Err(e) => return Err(e)
+  }
+  make_dirs(fs, parent_of(path), touched)?
+  match fs.mkdir(path) {
+    Ok(_) => {
+      touched.gained.set(parent_of(path), true)
+      touched.made.push(path)
+      Ok(())
+    }
+    Err(AlreadyExists) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+///| Apply every change that can be applied. One path in trouble stops only the later changes of the
+///| same path. The third part of the answer is set when the batch could not be flushed.
+fn publish(fs : dyn Vfs, changes : ImmArray[Change]) -> Outcome {
+  let touched = Touched::{ gained: Map::new(), lost: Map::new(), made: [] }
+  let failed : Map[String, Trouble] = Map::new()
+  let results : Array[Applied] = []
+  for change in changes {
+    let path = change.path()
+    let result : Result[Option[Stat], Trouble] = match failed.get(path) {
+      Some(before) => Err(before)
+      None => match apply_change(fs, change, touched) {
+        Ok(stat) => Ok(stat)
+        Err(e) => Err(trouble(e))
       }
     }
-    guard stage.manifest.chunk_offset(request.index) is Ok(chunk_off) else {
-      return Err("invalid chunk index from engine")
-    }
-    if write.offset != chunk_off || stage.manifest.verify_chunk(request.index, write.data).is_err() {
-      return Err("invalid complete chunk from engine")
-    }
-    let path = stage_path(request.digest)
-    if read_block(self.root, path, stage.manifest, request.index).is_none() {
-      fs_result(fs_ops::write_at_under_nofollow(self.root, path, write.data, chunk_off), path)?
-    }
-    set_bit(stage.bits, request.index)
-    touched.set(key, stage)
+    if result is Err(why) { failed.set(path, why) }
+    results.push(Applied::{ path, removes: change is Take(_, _, _) || change is Remove(_, _), result })
   }
-  for key in touched.keys() {
-    guard touched.get(key) is Some(stage) else { continue }
-    let path = stage_path(stage.manifest.digest)
-    fs_result(fs_ops::write_at_under_nofollow(self.root, path, Bytes::new(0), 0L, sync=true), path)?
-    self.index.save_stage(stage)?
-    self.stages.set(key, stage)
+  let mut flushed : Result[Unit, fs_ops::FsError] = Ok(())
+  for dir in touched.gained.keys() { if flushed is Ok(_) { flushed = fs.sync_dir(dir) } }
+  for dir in touched.lost.keys() {
+    // A directory that is gone by now has nothing left to flush.
+    if flushed is Ok(_) && touched.gained.get(dir).is_none() {
+      flushed = match fs.sync_dir(dir) {
+        Err(NotFound) => Ok(())
+        other => other
+      }
+    }
   }
-  Ok(())
+  if flushed is Ok(_) { flushed = fs.flush_drive() }
+  let problem = match flushed {
+    Ok(_) => None
+    Err(e) => Some(trouble(e))
+  }
+  Published(results.to_imm(), touched.made.to_imm(), problem)
 }
 
-fn Host::sweep_orphan_stages(self : Host, dir : String, prefix : String) -> Result[Unit, String] {
-  for entry in fs_result(fs_ops::read_dir_under_nofollow(self.root, dir), dir)? {
-    if entry.kind != fs_ops::FileKind::File || !entry.name.starts_with(prefix) { continue }
-    let path = child_path(dir, entry.name)
-    match fs_ops::unlink_under_nofollow(self.root, path) {
-      Ok(_) | Err(NotFound) => ()
-      Err(e) => return Err(path + ": " + e.message())
+fn Change::path(self : Change) -> String {
+  match self {
+    Take(path, _, _) => path
+    Remove(path, _) => path
+    PutFile(path, _, _, _, _) => path
+    PutDir(path, _) => path
+    PutLink(path, _) => path
+    SetMeta(path, _, _, _) => path
+  }
+}
+
+fn expect_stat(fs : dyn Vfs, path : String, stat : Stat) -> Result[Unit, fs_ops::FsError] {
+  let now = fs.stat(path)?
+  // The time of a directory changes with its entries.
+  let same = if stat.kind == fs_ops::FileKind::Dir { now.kind == stat.kind } else { now == stat }
+  if same { Ok(()) } else { Err(fs_ops::FsError::AlreadyExists) }
+}
+
+fn apply_change(fs : dyn Vfs, change : Change, touched : Touched) -> Result[Option[Stat], fs_ops::FsError] {
+  match change {
+    Take(path, stat, to) => {
+      expect_stat(fs, path, stat)?
+      make_dirs(fs, parent_of(to), touched)?
+      fs.rename(path, to)?
+      touched.gained.set(parent_of(to), true)
+      touched.lost.set(parent_of(path), true)
+      Ok(None)
+    }
+    Remove(path, stat) => {
+      expect_stat(fs, path, stat)?
+      if stat.kind == fs_ops::FileKind::Dir { fs.rmdir(path)? } else { fs.unlink(path)? }
+      touched.lost.set(parent_of(path), true)
+      Ok(None)
+    }
+    PutFile(path, digest, size, mode, mtime_ns) => {
+      let stage = stage_name(digest.to_bytes())
+      if size == 0L { open_stage(fs, stage)? }
+      if fs.stat(path) is Ok(_) { return Err(fs_ops::FsError::AlreadyExists) }
+      make_dirs(fs, parent_of(path), touched)?
+      fs.set_meta(stage, mode, mtime_ns)?
+      fs.sync_file(stage)?
+      fs.rename(stage, path)?
+      touched.gained.set(parent_of(path), true)
+      touched.lost.set("", true)
+      Ok(Some(fs.stat(path)?))
+    }
+    PutDir(path, mode) => {
+      let before = touched.made.length()
+      make_dirs(fs, path, touched)?
+      if touched.made.length() > before { let _ = touched.made.pop() }
+      let stat = fs.stat(path)?
+      if stat.mode != mode { fs.set_meta(path, mode, stat.mtime_ns)? }
+      Ok(Some(fs.stat(path)?))
+    }
+    PutLink(path, target) => {
+      make_dirs(fs, parent_of(path), touched)?
+      fs.symlink(target, path)?
+      touched.gained.set(parent_of(path), true)
+      Ok(Some(fs.stat(path)?))
+    }
+    SetMeta(path, stat, mode, mtime_ns) => {
+      expect_stat(fs, path, stat)?
+      fs.set_meta(path, mode, mtime_ns)?
+      if stat.kind == fs_ops::FileKind::File { fs.sync_file(path)? }
+      Ok(Some(fs.stat(path)?))
     }
   }
-  Ok(())
 }
+
+// ---- workers ----
+
+struct Request {
+  root : String
+  id : Int
+  job : Job
+  reply : Channel[(Int, Outcome)]
+}
+
+///| Threads that hash, copy and flush for any number of folders. Without one a host does that work
+///| itself inside `tick`, which suits small folders and tests.
+pub struct Workers {
+  priv requests : Channel[Request]
+}
+
+pub fn Workers::new() -> Workers { Workers::{ requests: Channel::new(0) } }
+
+///| Start `threads` workers. They end after `close`, once the work already asked for is done.
+pub fn Workers::start(self : Workers, s : Scope, threads : Int) -> Unit {
+  let requests = self.requests
+  for _ in 0..<threads {
+    let _ = spawn(s, fn() {
+      while requests.recv() is Some(request) {
+        let fs : dyn Vfs = DiskFs::new(request.root)
+        let _ = request.reply.send((request.id, run_job(fs, request.job)))
+      }
+    })
+  }
+}
+
+pub fn Workers::close(self : Workers) -> Unit { self.requests.close() }

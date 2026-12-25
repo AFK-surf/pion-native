@@ -1,0 +1,242 @@
+import "base64"
+import "dstate_sync"
+import "fs_ops"
+import "seep"
+import "seep_fs_host"
+
+fn ok[T](result : Result[T, NodeError]) -> T {
+  match result {
+    Ok(value) => value
+    Err(e) => panic(e.to_string())
+  }
+}
+
+fn done[T](result : Result[T, String]) -> T {
+  match result {
+    Ok(value) => value
+    Err(e) => panic(e)
+  }
+}
+
+fn on_disk[T](result : Result[T, fs_ops::FsError]) -> T {
+  match result {
+    Ok(value) => value
+    Err(e) => panic(e.message())
+  }
+}
+
+fn reference_of(data : Bytes) -> (dstate_sync::PackedBlobManifest, dstate_sync::BlobRef) {
+  guard dstate_sync::PackedBlobManifest::from_bytes(data) is Ok(manifest) && manifest.blob_ref() is Ok(reference) else {
+    panic("manifest")
+  }
+  (manifest, reference)
+}
+
+fn cell_delta(actor : Bytes, seq : Int64, entity : String, field : String, value : dstate_sync::CellValue) -> dstate_sync::DeltaBatch {
+  let st = dstate_sync::SyncStore::new()
+  let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq * 20L, seq * 2L - 1L, actor)
+  let write = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq * 20L + 1L, seq * 2L, actor)
+  let _ = st.apply_local_entity(entity, dstate_sync::EntityLifecycle::live(birth))
+  let _ = st.apply_local_cell(dstate_sync::Cell::new(entity, field, birth, write, value))
+  dstate_sync::extract_delta_ctx(st, dstate_sync::DotContext::new())
+}
+
+test "a restart counts plain and annotated references alike" {
+  let store = ok(NodeStore::open_in_memory())
+  let group = det_bytes(2000, 32)
+  let actor = det_bytes(2001, 16)
+  let (one, one_ref) = reference_of(det_bytes(2002, 1000))
+  let (two, two_ref) = reference_of(det_bytes(2003, 1000))
+  for manifest in [one, two] { ok(store.save_manifest(group, manifest)) }
+  let values = [
+    dstate_sync::CellValue::AnnotatedBlob(one_ref, "{}".to_bytes().to_imm()),
+    dstate_sync::CellValue::BlobRef(one_ref),
+    dstate_sync::CellValue::AnnotatedBlob(two_ref, "{}".to_bytes().to_imm()),
+  ]
+  for i in 0..<values.length() {
+    let _ = ok(store.persist_delta(group, cell_delta(actor, i.to_int64() + 1L, "e/" + i.to_string(), "content", values[i]), [], []))
+  }
+  let wanted = ok(store.rebuild_refcounts(group, ok(store.load_sync_store(group))))
+  expect(wanted.length() == 2, "every incomplete blob is wanted once, not " + wanted.length().to_string())
+  let count = fn(digest : Bytes) -> Int {
+    match ok(store.load_blob(group, digest)) {
+      Some(blob) => blob.refcount
+      None => -1
+    }
+  }
+  expect(count(one.digest) == 2 && count(two.digest) == 1, "references are miscounted")
+  ok(store.close())
+}
+
+///| Poll every node until `pred` holds.
+fn poll_all_until(w : World, nodes : Array[SeepNode], timeout_ms : Int64, pred : () -> Bool) -> Bool {
+  let end = now_ms() + timeout_ms
+  while now_ms() < end {
+    let t = now_us()
+    for node in nodes { ok(node.poll(w, t)) }
+    if pred() { return true }
+    sleep_ms(w, 1)
+  }
+  pred()
+}
+
+test "a damaged chunk is never served, and its holder fetches it again" (w : World) {
+  let domain = test_domain()
+  let ids = [make_identity(domain, 2100), make_identity(domain, 2110), make_identity(domain, 2120)]
+  let (roster, keys) = make_group(domain, ids[0], ids[1], 2130)
+  guard roster.sign_admit(ids[0], ids[2].device_card(), det_bytes(2150, 32), det_bytes(2140, 32), det_bytes(2151, 32), det_bytes(2152, 32)) is Ok(op) &&
+  roster.apply(op).is_ok() else { panic("admit") }
+  let group = roster.group_id()
+  let stores : Array[NodeStore] = []
+  let nodes : Array[SeepNode] = []
+  for i in 0..<3 {
+    let store = ok(NodeStore::open_in_memory())
+    let node = bind_node(w, ids[i], store, [], KeepAliveProfile::Desktop, 2160 + i)
+    let _ = ok(node.add_group(GroupConfig::{ domain, identity: ids[i], roster, keys }, now_us()))
+    stores.push(store)
+    nodes.push(node)
+  }
+  let data = det_bytes(2170, 1500000)
+  let manifest = ok(nodes[0].put_local_blob(w, group, data, now_us()))
+  expect(manifest.chunk_count() > 2, "the blob needs several chunks")
+  guard manifest.blob_ref() is Ok(reference) else { panic("reference") }
+  let delta = cell_delta(ids[0].device_card().actor_id(), 1L, "file", "content",
+    dstate_sync::CellValue::AnnotatedBlob(reference, "{}".to_bytes().to_imm()))
+  ok(nodes[0].apply_local_delta(w, group, delta, now_us()))
+  let holds = fn(i : Int) -> Bool { ok(nodes[i].has_complete_blob(group, manifest.digest)) }
+  ok(nodes[1].add_peer(w, nodes[0].addr(), Some(ids[0].device_card().fingerprint()), [group], now_us()))
+  expect(poll_all_until(w, nodes, 10000L, fn() { holds(1) }), "the first copy did not arrive")
+
+  // One bit of the second chunk flips behind the back of the node.
+  guard ok(stores[1].read_chunk(group, manifest.digest, 1, 0L, 4194304)) is Some(chunk) else { panic("chunk") }
+  chunk[100] = (chunk[100].to_int() ^ 1).to_byte()
+  ok(stores[1].persist_chunk(group, manifest.digest, 1, 0L, chunk))
+  ok(nodes[2].add_peer(w, nodes[1].addr(), Some(ids[1].device_card().fingerprint()), [group], now_us()))
+  expect(poll_all_until(w, nodes, 10000L, fn() { holds(1) && holds(2) }), "the damaged chunk was not replaced")
+  for node in nodes { expect(ok(node.read_blob_bytes(group, manifest.digest)) == Some(data), "a copy differs") }
+  guard nodes[2].group_stats(group) is Some(stats) else { panic("stats") }
+  expect(stats.last_fault == "", "damaged bytes went out: " + stats.last_fault)
+  for node in nodes { node.close(w, now_us()) }
+}
+
+fn host_a_folder(host : seep_fs_host::Host) -> GroupHost {
+  GroupHost::{
+    handle: fn(effect) { host.handle(effect) },
+    tick: fn() { host.tick(fs_ops::unix_time_ms()) },
+    take_events: fn() { host.take_events() },
+    caught_up: fn() { host.caught_up() },
+  }
+}
+
+test "both versions of a large file survive on hosts that share threads" (w : World) {
+  let domain = test_domain()
+  let ids = [make_identity(domain, 2400), make_identity(domain, 2410)]
+  let base = on_disk(fs_ops::known_dir(fs_ops::KnownDir::Temp)) + "/seep-node-" + base64::hex_encode(on_disk(fs_ops::random_bytes(8)))
+  on_disk(fs_ops::mkdir_exclusive(base))
+  let film = det_bytes(2420, 16777216)
+  let workers = seep_fs_host::Workers::new()
+  scope(w, fn(s) {
+    workers.start(s, 2)
+    let nodes : Array[SeepNode] = []
+    let hosts : Array[seep_fs_host::Host] = []
+    let (roster, keys) = make_group(domain, ids[0], ids[1], 2440)
+    let group = roster.group_id()
+    let options = seep_fs_host::Options::{ ..seep_fs_host::Options::default(), wait_for_peer: false }
+    for i in 0..<2 {
+      let root = base + "/" + i.to_string()
+      on_disk(fs_ops::mkdir_exclusive(root))
+      on_disk(fs_ops::write_file_atomic(root + "/film.bin", if i == 0 { film } else { Bytes::new(0) }))
+      let node = bind_node(w, ids[i], ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, 2430 + i)
+      let host = done(seep_fs_host::Host::open(root, root + ".db", ids[i].device_card().actor_id(), options, fs_ops::unix_time_ms(),
+        workers=Some(workers)))
+      let _ = ok(node.add_hosted_group(GroupConfig::{ domain, identity: ids[i], roster, keys }, done(host.restore()), host_a_folder(host)))
+      // The empty file is announced last, so it wins.
+      let before = ok(node.group_projection(group))
+      expect(poll_all_until(w, [node], 20000L, fn() { ok(node.group_projection(group)) != before }), "the file was not announced")
+      nodes.push(node)
+      hosts.push(host)
+    }
+    ok(nodes[0].add_peer(w, nodes[1].addr(), Some(ids[1].device_card().fingerprint()), [group], now_us()))
+    let sizes = fn(i : Int) -> (Int, Int) {
+      let mut empty = 0
+      let mut whole = 0
+      for item in on_disk(fs_ops::read_dir(base + "/" + i.to_string())) {
+        if !item.name.starts_with("film") { continue }
+        guard fs_ops::read_file(base + "/" + i.to_string() + "/" + item.name) is Ok(bytes) else { continue }
+        if bytes.length() == 0 && item.name == "film.bin" { empty = empty + 1 }
+        if bytes == film { whole = whole + 1 }
+      }
+      (empty, whole)
+    }
+    let mut looked = 0L
+    let kept = poll_all_until(w, nodes, 20000L, fn() {
+      // Reading 16 MiB takes longer than a poll.
+      if now_ms() - looked < 100L { return false }
+      looked = now_ms()
+      sizes(0) == (1, 1) && sizes(1) == (1, 1)
+    })
+    expect(kept, "one of the two versions is gone")
+    for node in nodes { node.close(w, now_us()) }
+    workers.close()
+    for host in hosts { done(host.close()) }
+  })
+  on_disk(fs_ops::remove(base, true))
+}
+
+test "a node keeps several folders in step over one connection" (w : World) {
+  let folders = 3
+  let domain = test_domain()
+  let ids = [make_identity(domain, 2200), make_identity(domain, 2210)]
+  let base = on_disk(fs_ops::known_dir(fs_ops::KnownDir::Temp)) + "/seep-node-" + base64::hex_encode(on_disk(fs_ops::random_bytes(8)))
+  on_disk(fs_ops::mkdir_exclusive(base))
+  let film = det_bytes(2220, 1500000)
+  let workers = seep_fs_host::Workers::new()
+  scope(w, fn(s) {
+    workers.start(s, 2)
+    let nodes : Array[SeepNode] = []
+    let hosts : Array[seep_fs_host::Host] = []
+    let groups : Array[Bytes] = []
+    for i in 0..<2 { nodes.push(bind_node(w, ids[i], ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, 2230 + i)) }
+    for f in 0..<folders {
+      let (roster, keys) = make_group(domain, ids[0], ids[1], 2300 + f * 20)
+      for i in 0..<2 {
+        let root = base + "/" + i.to_string() + "-" + f.to_string()
+        on_disk(fs_ops::mkdir_exclusive(root))
+        on_disk(fs_ops::write_file_atomic(root + "/from " + i.to_string(), ("folder " + f.to_string()).to_bytes()))
+        let host = done(seep_fs_host::Host::open(root, root + ".db", ids[i].device_card().actor_id(), seep_fs_host::Options::default(),
+          fs_ops::unix_time_ms(), workers=Some(workers)))
+        hosts.push(host)
+        let _ = ok(nodes[i].add_hosted_group(GroupConfig::{ domain, identity: ids[i], roster, keys }, done(host.restore()), host_a_folder(host)))
+      }
+      groups.push(roster.group_id())
+    }
+    on_disk(fs_ops::mkdir_exclusive(base + "/0-1/films"))
+    on_disk(fs_ops::write_file_atomic(base + "/0-1/films/film.bin", film))
+    ok(nodes[0].add_peer(w, nodes[1].addr(), Some(ids[1].device_card().fingerprint()), groups, now_us()))
+    let has = fn(path : String, bytes : Bytes) -> Bool { fs_ops::read_file(base + path) is Ok(found) && found == bytes }
+    let synced = poll_all_until(w, nodes, 20000L, fn() {
+      let mut all = has("/1-1/films/film.bin", film)
+      for f in 0..<folders {
+        let text = ("folder " + f.to_string()).to_bytes()
+        all = all && has("/0-" + f.to_string() + "/from 1", text) && has("/1-" + f.to_string() + "/from 0", text)
+      }
+      all
+    })
+    let state = StringBuilder()
+    for host in hosts {
+      for issue in done(host.issues()) { state.write_string(" " + issue.path + ": " + issue.detail) }
+    }
+    expect(synced, "the folders did not converge" + state.to_string())
+    expect(nodes[0].conn_peer.length() == 1 && nodes[1].conn_peer.length() == 1, "more than one connection")
+    expect(nodes[0].pending_per_conn.length() == 0 && nodes[1].pending_per_conn.length() == 0, "a stream still counts as unnamed")
+    for f in 0..<folders {
+      let same = nodes[0].group_projection(groups[f]) is Ok(a) && nodes[1].group_projection(groups[f]) is Ok(b) && a == b
+      expect(same, "the replicated states differ")
+      expect(ok(nodes[1].store.list_blobs_with_manifest(groups[f])).length() == 0, "the node stored what belongs to the folder")
+    }
+    for node in nodes { node.close(w, now_us()) }
+    workers.close()
+    for host in hosts { done(host.close()) }
+  })
+  on_disk(fs_ops::remove(base, true))
+}

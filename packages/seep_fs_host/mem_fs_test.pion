@@ -1,0 +1,464 @@
+import "crypto_accel"
+import "fs_ops"
+
+struct DirOp {
+  ///| Both halves of a move have the same number.
+  id : Int
+  removed : String
+  added : String
+  ino : Int64
+}
+
+struct Inode {
+  ino : Int64
+  kind : fs_ops::FileKind
+  target : String
+  mut data : Bytes
+  mut synced : Bytes
+  mut safe : Bytes
+  mut mode : Int
+  mut mtime_ns : Int64
+  names : Map[String, Int64]
+  safe_names : Map[String, Int64]
+  ///| Changes of a directory since the last one that is sure to last.
+  ops : Array[DirOp]
+  mut synced_ops : Int
+}
+
+///| How a crash treats what was not flushed.
+#derive(Eq)
+enum Loss {
+  Everything
+  ///| Names last, bytes do not.
+  OnlyBytes
+  ///| The first changes of names last, as with a journal, and each file has its old or new bytes.
+  Random(Int)
+}
+
+///| A tree in memory that forgets on a crash what was never flushed, and fails where it is told to.
+///| Its order of flushes is the strict one: bytes and names last after `sync_file` or `sync_dir`
+///| and then `flush_drive`.
+struct MemFs {
+  inodes : Map[Int64, Inode]
+  mut next_ino : Int64
+  mut time_ns : Int64
+  ///| Changes and commits so far, and the one at which the process ends.
+  mut steps : Int
+  mut ops : Int
+  mut stop_at : Int
+  mut dead : Bool
+  mut mounted : Bool
+  mut fold_case : Bool
+  ///| The disk goes away after so many listings.
+  mut unmount_after : Int
+  faults : Map[String, fs_ops::FsError]
+  mut watching : Bool
+  mut lost_events : Bool
+  changed : Array[String]
+  mut lists : Int
+  mut read_bytes : Int64
+  mut written_bytes : Int64
+  mut file_syncs : Int
+  mut dir_syncs : Int
+  mut flushes : Int
+}
+
+fn new_inode(ino : Int64, kind : fs_ops::FileKind, target : String, mode : Int, mtime_ns : Int64) -> Inode {
+  Inode::{
+    ino, kind, target, data: Bytes::new(0), synced: Bytes::new(0), safe: Bytes::new(0), mode, mtime_ns, names: Map::new(),
+    safe_names: Map::new(), ops: [], synced_ops: 0,
+  }
+}
+
+fn MemFs::new() -> MemFs {
+  let fs = MemFs::{
+    inodes: Map::new(), next_ino: 2L, time_ns: 1700000000000000000L, steps: 0, ops: 0, stop_at: -1, dead: false, mounted: true,
+    fold_case: false, unmount_after: -1, faults: Map::new(), watching: false, lost_events: false, changed: [], lists: 0, read_bytes: 0L,
+    written_bytes: 0L, file_syncs: 0, dir_syncs: 0, flushes: 0,
+  }
+  fs.inodes.set(1L, new_inode(1L, fs_ops::FileKind::Dir, "", 0x1ED, fs.time_ns))
+  fs
+}
+
+fn MemFs::now(self : MemFs) -> Int64 {
+  self.time_ns = self.time_ns + 1000000L
+  self.time_ns
+}
+
+fn MemFs::name_in(self : MemFs, dir : Inode, name : String) -> Option[String] {
+  if dir.names.get(name).is_some() { return Some(name) }
+  if self.fold_case { for other in dir.names.keys() { if lower(other) == lower(name) { return Some(other) } } }
+  None
+}
+
+fn MemFs::find(self : MemFs, path : String) -> Result[Inode, fs_ops::FsError] {
+  if self.dead { return Err(fs_ops::FsError::BadHandle) }
+  if !self.mounted { return Err(fs_ops::FsError::NotFound) }
+  if self.faults.get(path) is Some(error) { return Err(error) }
+  guard self.inodes.get(1L) is Some(root) else { return Err(fs_ops::FsError::NotFound) }
+  let mut at = root
+  if path == "" { return Ok(at) }
+  for name in path.split("/") {
+    if at.kind == fs_ops::FileKind::Link { return Err(fs_ops::FsError::SymlinkLoop) }
+    if at.kind != fs_ops::FileKind::Dir { return Err(fs_ops::FsError::NotDirectory) }
+    guard self.name_in(at, name) is Some(real) && at.names.get(real) is Some(ino) && self.inodes.get(ino) is Some(next) else {
+      return Err(fs_ops::FsError::NotFound)
+    }
+    at = next
+  }
+  Ok(at)
+}
+
+fn MemFs::find_dir(self : MemFs, path : String) -> Result[Inode, fs_ops::FsError] {
+  let dir = self.find(path)?
+  match dir.kind {
+    Dir => Ok(dir)
+    Link => Err(fs_ops::FsError::SymlinkLoop)
+    _ => Err(fs_ops::FsError::NotDirectory)
+  }
+}
+
+fn MemFs::find_file(self : MemFs, path : String) -> Result[Inode, fs_ops::FsError] {
+  let file = self.find(path)?
+  match file.kind {
+    File => Ok(file)
+    Dir => Err(fs_ops::FsError::IsDirectory)
+    Link => Err(fs_ops::FsError::SymlinkLoop)
+    Other => Err(fs_ops::FsError::NotRegular)
+  }
+}
+
+///| One more change. The process may end instead of making it.
+fn MemFs::step(self : MemFs) -> Result[Unit, fs_ops::FsError] {
+  if self.dead { return Err(fs_ops::FsError::BadHandle) }
+  self.steps = self.steps + 1
+  if self.steps == self.stop_at {
+    self.dead = true
+    return Err(fs_ops::FsError::BadHandle)
+  }
+  Ok(())
+}
+
+fn MemFs::next_op(self : MemFs) -> Int {
+  self.ops = self.ops + 1
+  self.ops
+}
+
+fn MemFs::note_op(self : MemFs, dir : Inode, op : DirOp) -> Unit {
+  if op.removed != "" { dir.names.remove(op.removed) }
+  if op.added != "" { dir.names.set(op.added, op.ino) }
+  dir.ops.push(op)
+  dir.mtime_ns = self.now()
+}
+
+fn MemFs::add(self : MemFs, path : String, kind : fs_ops::FileKind, target : String, mode : Int) -> Result[Unit, fs_ops::FsError] {
+  let dir = self.find_dir(parent_of(path))?
+  if self.faults.get(path) is Some(error) { return Err(error) }
+  if self.name_in(dir, base_of(path)).is_some() { return Err(fs_ops::FsError::AlreadyExists) }
+  self.step()?
+  let ino = self.next_ino
+  self.next_ino = ino + 1L
+  self.inodes.set(ino, new_inode(ino, kind, target, mode, self.now()))
+  self.note_op(dir, DirOp::{ id: self.next_op(), removed: "", added: base_of(path), ino })
+  self.changed.push(path)
+  Ok(())
+}
+
+fn MemFs::take_out(self : MemFs, path : String) -> Result[Unit, fs_ops::FsError] {
+  let dir = self.find_dir(parent_of(path))?
+  self.step()?
+  guard self.name_in(dir, base_of(path)) is Some(real) else { return Err(fs_ops::FsError::NotFound) }
+  self.note_op(dir, DirOp::{ id: self.next_op(), removed: real, added: "", ino: 0L })
+  self.changed.push(path)
+  Ok(())
+}
+
+impl Vfs for MemFs {
+  fn list(self : MemFs, rel : String) -> Result[Array[DirItem], fs_ops::FsError] {
+    let dir = self.find_dir(rel)?
+    if self.lists == self.unmount_after {
+      self.mounted = false
+      return Err(fs_ops::FsError::NotFound)
+    }
+    self.lists = self.lists + 1
+    let names = dir.names.keys()
+    names.sort()
+    let out : Array[DirItem] = []
+    for name in names {
+      if dir.names.get(name) is Some(ino) && self.inodes.get(ino) is Some(node) { out.push(DirItem::{ name, stat: node.stat() }) }
+    }
+    Ok(out)
+  }
+
+  fn stat(self : MemFs, rel : String) -> Result[Stat, fs_ops::FsError] { Ok(self.find(rel)?.stat()) }
+
+  fn read_link(self : MemFs, rel : String) -> Result[String, fs_ops::FsError] {
+    let node = self.find(rel)?
+    if node.kind == fs_ops::FileKind::Link { Ok(node.target) } else { Err(fs_ops::FsError::InvalidInput) }
+  }
+
+  fn read(self : MemFs, rel : String, offset : Int64, len : Int) -> Result[Bytes, fs_ops::FsError] {
+    let data = self.find_file(rel)?.data
+    let size = data.length().to_int64()
+    let from = if offset > size { size } else { offset }
+    let to = if from + len.to_int64() > size { size } else { from + len.to_int64() }
+    self.read_bytes = self.read_bytes + to - from
+    Ok(data.slice(from.to_int(), to.to_int()))
+  }
+
+  fn create(self : MemFs, rel : String) -> Result[Unit, fs_ops::FsError] { self.add(rel, fs_ops::FileKind::File, "", 0x1A4) }
+
+  fn write(self : MemFs, rel : String, offset : Int64, data : Bytes) -> Result[Unit, fs_ops::FsError] {
+    let file = self.find_file(rel)?
+    self.step()?
+    let at = offset.to_int()
+    let end = at + data.length()
+    let next = Bytes::new(if end > file.data.length() { end } else { file.data.length() })
+    file.data.blit_to(next, 0, 0, file.data.length())
+    data.blit_to(next, 0, at, data.length())
+    file.data = next
+    file.mtime_ns = self.now()
+    self.written_bytes = self.written_bytes + data.length().to_int64()
+    self.changed.push(rel)
+    Ok(())
+  }
+
+  fn sync_file(self : MemFs, rel : String) -> Result[Unit, fs_ops::FsError] {
+    let file = self.find_file(rel)?
+    self.step()?
+    self.file_syncs = self.file_syncs + 1
+    file.synced = file.data
+    Ok(())
+  }
+
+  fn rename(self : MemFs, src : String, dst : String) -> Result[Unit, fs_ops::FsError] {
+    let file = self.find_file(src)?
+    let from = self.find_dir(parent_of(src))?
+    let to = self.find_dir(parent_of(dst))?
+    if self.faults.get(dst) is Some(error) { return Err(error) }
+    if self.name_in(to, base_of(dst)).is_some() { return Err(fs_ops::FsError::AlreadyExists) }
+    guard self.name_in(from, base_of(src)) is Some(real) else { return Err(fs_ops::FsError::NotFound) }
+    self.step()?
+    if from.ino == to.ino {
+      self.note_op(from, DirOp::{ id: self.next_op(), removed: real, added: base_of(dst), ino: file.ino })
+    } else {
+      let id = self.next_op()
+      self.note_op(to, DirOp::{ id, removed: "", added: base_of(dst), ino: file.ino })
+      self.note_op(from, DirOp::{ id, removed: real, added: "", ino: 0L })
+    }
+    self.changed.push(src)
+    self.changed.push(dst)
+    Ok(())
+  }
+
+  fn unlink(self : MemFs, rel : String) -> Result[Unit, fs_ops::FsError] {
+    if self.find(rel)?.kind == fs_ops::FileKind::Dir { return Err(fs_ops::FsError::IsDirectory) }
+    self.take_out(rel)
+  }
+
+  fn rmdir(self : MemFs, rel : String) -> Result[Unit, fs_ops::FsError] {
+    if self.find_dir(rel)?.names.length() > 0 { return Err(fs_ops::FsError::NotEmpty) }
+    self.take_out(rel)
+  }
+
+  fn mkdir(self : MemFs, rel : String) -> Result[Unit, fs_ops::FsError] { self.add(rel, fs_ops::FileKind::Dir, "", 0x1ED) }
+
+  fn symlink(self : MemFs, target : String, rel : String) -> Result[Unit, fs_ops::FsError] {
+    self.add(rel, fs_ops::FileKind::Link, target, 0x1FF)
+  }
+
+  fn set_meta(self : MemFs, rel : String, mode : Int, mtime_ns : Int64) -> Result[Unit, fs_ops::FsError] {
+    let node = self.find(rel)?
+    self.step()?
+    node.mode = mode
+    node.mtime_ns = mtime_ns
+    Ok(())
+  }
+
+  fn sync_dir(self : MemFs, rel : String) -> Result[Unit, fs_ops::FsError] {
+    let dir = self.find_dir(rel)?
+    self.step()?
+    self.dir_syncs = self.dir_syncs + 1
+    dir.synced_ops = dir.ops.length()
+    Ok(())
+  }
+
+  fn flush_drive(self : MemFs) -> Result[Unit, fs_ops::FsError] {
+    self.step()?
+    self.flushes = self.flushes + 1
+    for ino in self.inodes.keys() {
+      if self.inodes.get(ino) is Some(node) {
+        node.safe = node.synced
+        node.keep_ops(node.synced_ops)
+        node.synced_ops = 0
+      }
+    }
+    Ok(())
+  }
+
+  fn watch(self : MemFs) -> WatchPoll {
+    if !self.watching || self.dead { return Unavailable }
+    let paths = self.changed.copy()
+    while self.changed.pop().is_some() {}
+    let lost = self.lost_events
+    self.lost_events = false
+    Changes(if lost { [] } else { paths }, lost)
+  }
+}
+
+fn Inode::stat(self : Inode) -> Stat {
+  Stat::{
+    kind: self.kind, size: self.data.length().to_int64(), mtime_ns: self.mtime_ns, mode: self.mode, dev: 1L, ino: self.ino,
+  }
+}
+
+///| Make the first `count` changes of a directory last.
+fn Inode::keep_ops(self : Inode, count : Int) -> Unit {
+  if count == 0 { return }
+  let rest : Array[DirOp] = []
+  for i in 0..<self.ops.length() {
+    let op = self.ops[i]
+    if i >= count { rest.push(op); continue }
+    if op.removed != "" { self.safe_names.remove(op.removed) }
+    if op.added != "" { self.safe_names.set(op.added, op.ino) }
+  }
+  while self.ops.pop().is_some() {}
+  for op in rest { self.ops.push(op) }
+}
+
+///| The machine lost power and is up again.
+fn MemFs::crash(self : MemFs, loss : Loss) -> Unit {
+  let mut state = match loss {
+    Random(seed) => seed.to_int64().to_uint64() * 2654435761UL + 1UL
+    _ => 0UL
+  }
+  let inos = self.inodes.keys()
+  inos.sort()
+  // The oldest change that may be lost lies among the last few.
+  let mut first = self.ops + 1
+  for ino in inos {
+    if self.inodes.get(ino) is Some(node) && node.ops.length() > 0 && node.ops[0].id < first { first = node.ops[0].id }
+  }
+  let last = first + ((state >> 7) % (self.ops - first + 2).to_int64().to_uint64()).to_int64().to_int()
+  for ino in inos {
+    guard self.inodes.get(ino) is Some(node) else { continue }
+    state = state * 6364136223846793005UL + 1442695040888963407UL
+    let dice = (state >> 40).to_int64().to_int()
+    let kept = match loss {
+      Everything => 0
+      OnlyBytes => node.ops.length()
+      Random(_) => {
+        let mut count = 0
+        for op in node.ops { if op.id < last { count = count + 1 } }
+        count
+      }
+    }
+    node.keep_ops(kept)
+    while node.ops.pop().is_some() {}
+    node.synced_ops = 0
+    for name in node.names.keys() { node.names.remove(name) }
+    for name in node.safe_names.keys() { if node.safe_names.get(name) is Some(child) { node.names.set(name, child) } }
+    if !(loss is Random(_)) || dice / 64 % 2 == 0 { node.data = node.safe }
+    node.synced = node.data
+    node.safe = node.data
+  }
+  self.dead = false
+  self.stop_at = -1
+  while self.changed.pop().is_some() {}
+}
+
+// ---- what a user does, which is safe at once ----
+
+fn MemFs::settle_disk(self : MemFs) -> Unit {
+  for ino in self.inodes.keys() {
+    if self.inodes.get(ino) is Some(node) {
+      node.synced = node.data
+      node.safe = node.data
+      node.keep_ops(node.ops.length())
+      node.synced_ops = 0
+    }
+  }
+}
+
+fn MemFs::by_user(self : MemFs, act : () -> Result[Unit, fs_ops::FsError]) -> Unit {
+  let steps = self.steps
+  let stop_at = self.stop_at
+  self.stop_at = -1
+  if act() is Err(e) { panic("test change failed: " + e.message()) }
+  self.steps = steps
+  self.stop_at = stop_at
+  self.settle_disk()
+}
+
+fn MemFs::put(self : MemFs, path : String, data : Bytes) -> Unit {
+  self.by_user(fn() {
+    let mut dir = ""
+    let parts = path.split("/")
+    for i in 0..<parts.length() - 1 {
+      dir = join(dir, parts[i])
+      if self.stat(dir) is Err(_) { self.mkdir(dir)? }
+    }
+    if self.stat(path) is Err(_) { self.create(path)? }
+    let file = self.find_file(path)?
+    file.data = data
+    file.mtime_ns = self.now()
+    self.changed.push(path)
+    Ok(())
+  })
+}
+
+fn MemFs::text(self : MemFs, path : String, text : String) -> Unit { self.put(path, text.to_bytes()) }
+
+fn MemFs::erase(self : MemFs, path : String) -> Unit {
+  self.by_user(fn() {
+    if self.find(path)?.kind == fs_ops::FileKind::Dir {
+      for item in self.list(path)? { self.erase(join(path, item.name)) }
+      self.rmdir(path)
+    } else { self.unlink(path) }
+  })
+}
+
+///| Rename anything, directories too, as a file manager does.
+fn MemFs::move_to(self : MemFs, src : String, dst : String) -> Unit {
+  self.by_user(fn() {
+    let node = self.find(src)?
+    let from = self.find_dir(parent_of(src))?
+    let to = self.find_dir(parent_of(dst))?
+    self.note_op(from, DirOp::{ id: self.next_op(), removed: base_of(src), added: "", ino: 0L })
+    self.note_op(to, DirOp::{ id: self.next_op(), removed: "", added: base_of(dst), ino: node.ino })
+    self.changed.push(src)
+    self.changed.push(dst)
+    Ok(())
+  })
+}
+
+fn MemFs::content(self : MemFs, path : String) -> Option[Bytes] {
+  match self.find_file(path) {
+    Ok(file) => Some(file.data)
+    Err(_) => None
+  }
+}
+
+///| One line for each entry a user sees, without what the host keeps for itself.
+fn MemFs::tree(self : MemFs) -> Array[String] {
+  let out : Array[String] = []
+  self.walk("", false, out)
+  out
+}
+
+fn MemFs::walk(self : MemFs, dir : String, all : Bool, out : Array[String]) -> Unit {
+  guard self.find_dir(dir) is Ok(node) else { return }
+  let names = node.names.keys()
+  names.sort()
+  for name in names {
+    if !all && is_reserved(name) { continue }
+    let path = join(dir, name)
+    guard self.find(path) is Ok(child) else { continue }
+    out.push(match child.kind {
+      Dir => path + "/"
+      Link => path + " -> " + child.target
+      _ => path + " " + hex(crypto_accel::blake3(child.data)).slice(0, 12) + (if (child.mode & 0x40) != 0 { " x" } else { "" })
+    })
+    if child.kind == fs_ops::FileKind::Dir { self.walk(path, all, out) }
+  }
+}

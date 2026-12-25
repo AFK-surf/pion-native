@@ -1426,6 +1426,37 @@ test('a decoder of the browser that fails on the way is replaced', async () => {
   assert.ok(played.at.at(-1) > 2.5 * S, `${played.at}`);
 });
 
+test('an export whose pictures the graphics card lost at its very end is made again', async () => {
+  await browserFile();
+  const edit = { parts: [{ startUs: 0, endUs: 3 * S }] };
+  const lost = await exported('h264.mp4', 'card-lost.mp4', edit, {}, { fault: 'lost', after: 70 });
+  assert.deepEqual([lost.decodedBy, lost.encodedBy, lost.video.nb_read_frames, typeof lost.fellBack], ['ffmpeg', 'browser', '75', 'string']);
+  const well = await exported('h264.mp4', 'card-kept.mp4', edit);
+  assert.deepEqual([well.decodedBy, well.fellBack ?? null], ['browser', null]);
+});
+
+test('a single HDR picture without a format is read by a canvas, as in an export', async () => {
+  const r = await page.run(async () => {
+    const engine = faulty();
+    const media = await engine.open(await bytes('hlg.webm'));
+    const looks = async () => {
+      const picture = await media.frame(0);
+      const c = new OffscreenCanvas(picture.width, picture.height).getContext('2d');
+      c.drawImage(picture, 0, 0);
+      return [0.125, 0.375, 0.625, 0.875].flatMap((x) => [...c.getImageData(picture.width * x, picture.height / 2, 1, 1).data]);
+    };
+    engine.fail('screen', { fault: 'surface' });
+    const read = await looks();
+    const { copied, decoded } = await engine.counts('screen');
+    engine.close();
+    return { read, copied, decoded };
+  });
+  assert.equal(r.copied, 0);
+  assert.ok(r.decoded > 0);
+  assert.ok(r.read[0] > 150 && Math.abs(r.read[0] - r.read[2]) < 6, `${r.read}`); // white
+  assert.ok(r.read[8] > 2 * r.read[9] && r.read[14] > 2 * r.read[12], `${r.read}`); // red, blue
+});
+
 test('the sound goes on where the pictures take too long, and those that come are not late for ever', async () => {
   await browserFile();
   const r = await page.run(async () => {

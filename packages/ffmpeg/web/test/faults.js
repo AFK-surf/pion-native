@@ -56,6 +56,19 @@ if (typeof WebGL2RenderingContext !== 'undefined') {
   };
 }
 
+// `lost`: the graphics card went away once the decoder gave `after` pictures: what was painted before is gone, and nothing
+// says so.
+if (typeof OffscreenCanvasRenderingContext2D !== 'undefined') {
+  const { getImageData } = OffscreenCanvasRenderingContext2D.prototype;
+  OffscreenCanvasRenderingContext2D.prototype.getImageData = function (...args) {
+    if (counts.decoded >= armed.get('lost')?.after) {
+      take('lost');
+      this.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    }
+    return getImageData.apply(this, args);
+  };
+}
+
 // `crash`: the instance ends in the middle of a call, as it does when it runs out of stack or hits a trap.
 const crashing = (imports) => Object.fromEntries(Object.entries(imports).map(([name, all]) => [name, Object.fromEntries(
   Object.entries(all).map(([key, f]) => [key, typeof f !== 'function' ? f : (...args) => {
@@ -189,6 +202,9 @@ const i420 = (rgba, { codedWidth: w, codedHeight: h, timestamp, duration }) => {
   return new VideoFrame(out, { format: 'I420', codedWidth: w, codedHeight: h, timestamp, duration, colorSpace });
 };
 
+// `surface`: the pictures as they are, but without a format, as a Mac gives those with 10 bits.
+const surface = (picture) => Object.defineProperty(picture, 'format', { value: null });
+
 // `reserved`: the decoder keeps that many pictures (`most`) to itself until more follow, as for B pictures.
 // `slowly`: it takes `ms` for each picture, beside the worker.
 // `few`: it stops taking packets while `most` of its pictures are not closed, beside the 16 it may need itself.
@@ -230,7 +246,7 @@ if (typeof VideoDecoder !== 'undefined') {
             this.feed();
             this.releasePool();
           };
-          if (++given <= (armed.get('dies')?.after ?? Infinity)) return output(armed.has('shallow') ? shallow(picture) : armed.has('rgb') ? asRgb(picture) : armed.has('misnamed') ? misnamed(picture) : picture);
+          if (++given <= (armed.get('dies')?.after ?? Infinity)) return output(armed.has('shallow') ? shallow(picture) : armed.has('rgb') ? asRgb(picture) : armed.has('misnamed') ? misnamed(picture) : armed.has('surface') ? surface(picture) : picture);
           picture.close();
           if (this.state === 'closed') return;
           take('dies');

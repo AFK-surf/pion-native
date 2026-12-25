@@ -13,6 +13,7 @@ export class Preview {
   turn = Promise.resolve(); // until the last picture that was asked for is made or given up
   kept = null; // the last picture without its colours: `{ key, bytes, matrix }`, or `{ us }` where `painter` has it
   colours = null; // the job for the second step, once it is needed
+  scratch = {}; // the canvas by which pictures without a format are read
   cursor = null; // continuous decoder state for `painter`: `{ bestTs, queued, eof, failure, bell }`
 
   static async open(ff, blob, info, config, prefer = {}) {
@@ -93,7 +94,7 @@ export class Preview {
     } else {
       try {
         await this.decodeOutside(us, signal, async (picture) => {
-          await push(ff, job, picture, Math.min(picture.timestamp, us), Math.max(0, us - picture.timestamp) + 1, stream);
+          await push(ff, job, picture, Math.min(picture.timestamp, us), Math.max(0, us - picture.timestamp) + 1, stream, this.scratch);
           job.pushEnd();
         });
       } catch (error) {
@@ -349,6 +350,7 @@ export class Preview {
     this.colours?.close();
     this.painter?.close();
     this.job = this.colours = this.kept = this.painter = null;
+    this.scratch = {};
   }
 }
 

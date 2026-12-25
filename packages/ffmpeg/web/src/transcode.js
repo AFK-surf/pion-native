@@ -81,6 +81,28 @@ function readViaCanvas(ff, [plane], picture, scratch) {
   }
 }
 
+/**
+ * Tells whether the graphics card went away. Pictures without a format that wait in its memory are black or white from
+ * then on, and neither a copy of them nor `isContextLost` says so. But what was painted there does not come back either.
+ */
+class Mark {
+  constructor() {
+    if (typeof OffscreenCanvas !== 'function') return;
+    this.ctx = new OffscreenCanvas(256, 256).getContext('2d', { willReadFrequently: false }); // smaller ones may stay off the card
+    if (!this.ctx) return;
+    this.ctx.fillStyle = '#5a3cc8';
+    this.ctx.fillRect(0, 0, 256, 256);
+    const painted = this.read();
+    if (this.read() === painted) this.painted = painted; // some browsers add noise, against being recognised by it
+  }
+
+  read = () => this.ctx.getImageData(128, 128, 1, 1).data.join();
+
+  check() {
+    if (this.painted !== undefined && this.read() !== this.painted) throw browserError('decode', new Error('the graphics card went away'));
+  }
+}
+
 /** Gives a picture of the browser's decoder to the filters of `job`; `hdr`, `matrix` and `onlyBrowser` are those of its stream. */
 export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, onlyBrowser }, scratch = null) {
   const { width, height } = picture.visibleRect;
@@ -377,6 +399,7 @@ export async function transcode(ff, { blob, output, info, edit, size, decoder, e
     signal?.addEventListener('abort', abort);
   });
   aborted.catch(() => {});
+  const mark = stream === null || decoder === null ? null : new Mark();
   const pump = new Pump(ff, job, { decoder: stream === null ? null : decoder, stream, fps, signal, move, parts });
 
   try {
@@ -401,6 +424,7 @@ export async function transcode(ff, { blob, output, info, edit, size, decoder, e
       peak = Math.max(peak, ff.memoryBytes);
       onProgress?.(Math.min(1, job.positionUs() / total));
     });
+    mark?.check(); // once is enough: every picture has been read by now
     while (!ended) await pump.settle();
     if (enc !== null) {
       await Promise.race([enc.flush(), aborted]).catch((error) => {

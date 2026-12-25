@@ -23,10 +23,11 @@ enum {
   PION_AIO_READ, PION_AIO_WRITE, PION_AIO_SYNC, PION_AIO_TIMER, PION_AIO_RECV_ALL
 };
 
-/* One completion, as `pion_aio_batch_wait` writes it. `made` is the new connection of accept / connect. */
+/* One completion, as `pion_aio_batch_wait` writes it. `made` is the new connection of accept / connect, `obj` the object
+ * of `target` for `pion_aio_give`, or 0. */
 typedef struct {
   int32_t kind, res;
-  int64_t target, made, buf, op, tag, at;
+  int64_t target, made, buf, op, tag, at, obj;
 } pion_aio_done;
 
 int64_t pion_aio_open(int32_t backend, int32_t tasks);
@@ -59,6 +60,10 @@ int32_t pion_aio_read_at(int64_t io, int64_t file, int64_t at, void *into, int32
 int32_t pion_aio_write_at(int64_t io, int64_t file, int64_t at, const void *data, int32_t len);
 int32_t pion_aio_sync(int64_t io, int64_t file);
 void pion_aio_close(int64_t io, int64_t handle);
+/* Writes Pion's object for a new handle to `out`, a free place of an `Array[Option[..]]`; it closes the handle when the last
+ * reference to it goes. Once for each handle. `give`: the same for an object that came with a completion. */
+void pion_aio_own(int64_t handle, void *out);
+void pion_aio_give(int64_t obj, void *out);
 
 int64_t pion_aio_batch_open(int64_t io, int32_t ops, int32_t buf_size);
 int64_t pion_aio_batch_buf(int64_t batch);
@@ -70,6 +75,9 @@ int32_t pion_aio_batch_copy_out(int64_t batch, int64_t buf, int32_t from, void *
  * `len` < 0: up to the end of the buffer. `at` is the file position, or the milliseconds of a timer. */
 int64_t pion_aio_batch_submit(int64_t batch, int32_t kind, int64_t target, int64_t buf, int32_t from, int32_t len,
                               int64_t at, int64_t tag);
+/* Right after a submit: the batch takes the object of the target out of `place` (as in `pion_aio_own`), so that it stays open
+ * until the event was handed out, though the program lets go of it. */
+void pion_aio_batch_keep(int64_t batch, int64_t op, void *place);
 int64_t pion_aio_batch_connect(int64_t batch, const void *host, int32_t host_len, int32_t port, int64_t tag);
 void pion_aio_batch_cancel(int64_t batch, int64_t op);
 int32_t pion_aio_batch_wait(int64_t batch, void *done, int32_t max, int64_t timeout_ms);
@@ -102,6 +110,8 @@ void pion_aio_test_on_client(int32_t (*f)(void));
 /* io_uring: `f` runs once, when the ring says that a socket which an operation waited for can be used, and before the
  * library looks at either. */
 void pion_aio_test_on_ready(void (*f)(void));
+/* Runs `f` once, when `shutdown` has found a handle and is about to close it. */
+void pion_aio_test_on_sweep(void (*f)(void));
 /* Windows: the next end of an operation of a batch says that it was aborted, however much it moved. */
 void pion_aio_test_abort_next(void);
 /* Windows: looking at the completion port fails from now on, or no longer. */

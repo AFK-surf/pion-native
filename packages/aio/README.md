@@ -94,9 +94,7 @@ fn accept_loop(io : aio::Io, l : aio::Listener, g : Option[Scope]) -> aio::IoErr
     match io.accept(l) {
       Ok(c) => {
         // No room for another task: this client is turned away, the others go on.
-        if io.concurrent(g, fn() { echo(io, c) }) is Err(_) {
-          io.close(c)
-        }
+        let _ = io.concurrent(g, fn() { echo(io, c) })
       }
       Err(e) => {
         // Out of descriptors or memory for now; anything else ends the service.
@@ -116,9 +114,11 @@ fn echo(io : aio::Io, c : aio::Conn) -> Unit {
       break
     }
   }
-  io.close(c)
 }
 ```
+
+**Nothing has to be closed.** A connection, a listener or a file closes when nobody has it any more: no variable, no task, no
+list, no operation under way. So an early `return` or `?` leaves nothing open. `io.close(c)` closes it earlier, for everybody.
 
 Several things at once, and when one fails, the others stop:
 
@@ -186,30 +186,23 @@ elsewhere it costs the same (measured on Linux, see below). It works the same on
 
 ```pion
 aio::Event::Received(c, buf, Ok(n)) if n > 0 => {
-  if b.send(c, move buf, len=n, tag=d.tag) is Ok(_) {
-    all.sending[who] = all.sending[who] + 1
-  } else {
-    io.close(c) // the receive ends with `Closed`
+  if b.send(c, move buf, len=n) is Err(_) {
+    io.close(c) // ends its receive as well
   }
 }
-aio::Event::Received(c, _, _) => {
-  // The client has finished, or was lost: the last event of its receive.
-  all.receiving[who] = false
-  all.settle(io, c, who)
-}
+// The client has finished: its connection closes after the last answer.
+aio::Event::Received(_, _, _) => ()
 aio::Event::Sent(c, buf, sent) => {
   b.free(move buf)
-  all.sending[who] = all.sending[who] - 1
   if sent is Err(_) {
     io.close(c)
   }
-  all.settle(io, c, who)
 }
 ```
 
 - The last event brings no data: `Ok(0)` (the peer finished) or `Err`. Until then `pending()` counts the receive.
-- **It runs ahead of your answers.** The end may come while a `send` is still on its way, and `close` would cut that off:
-  close after the last `Sent`, as `settle` does here. With one `recv` at a time that comes by itself.
+- **It runs ahead of your answers.** The end may come while a `send` is still on its way, and an `io.close(c)` there would
+  cut that off. Leave it out, as here: the answers under way keep the connection open, and it closes after the last one.
 - Give every buffer back. While none is free the receive pauses: nothing is lost, the peer just gets slower, and it goes
   on once one is back. When nothing else can wake a `wait` without a limit of time either, it answers `Full` instead of
   waiting for ever. The compiler does not notice a buffer that was forgotten.
@@ -322,6 +315,7 @@ of the releases 0.17.0 and 0.17.1 does not compile on Linux.
 - The same errors, the same short reads (`recv`: at least one byte, 0 when the peer has finished; `read_at`: short only
   at the end of the file), the same results of cancel, close and time limits. `send` and `write_at` do all or fail.
 - A client that gives up before it is accepted is skipped.
+- A connection, listener or file closes with the last one who has it; an operation of a batch and its event count, too.
 - `close` never waits. The handle is over at once, calls under way on it end with `Closed`, and the descriptor is closed
   by the last one that uses it. File reads and writes under way finish.
 - Every handle carries a generation: one that is over answers `Closed` or `StaleBuffer`, and never reaches something
@@ -459,6 +453,9 @@ What only `Fibers` has is [above](#fibers-an-experiment).
 - Direct calls take `timeout_ms`; a single operation of a batch has no limit of time: use `timer` and `cancel`.
 - A cancel, and the end of an `Io`, wake what waits in a call of this library, not a task that waits on a `Channel` or a
   `Mutex` of its own (nor with `Fibers`).
+- An `Io` and a `Batch` do not close by themselves, since that may have to wait: `io.shutdown()`, `b.close()`. What is
+  still in a global or in a list that lives on, or what a task has that never ends, stays open as well. What a `match` looked at lives until the function returns, in
+  a loop until the round is over: where the moment matters, give it a function of its own, or close it.
 - A `Batch` belongs to the thread that opened it. `Io`, `Conn`, `Listener` and `File` may go to any thread.
 - Do not let another thread change a `Bytes` while a call works on it, for instance through a global. The compiler
   refuses the usual ways to do that, but not this one.

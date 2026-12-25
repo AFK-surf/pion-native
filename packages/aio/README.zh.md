@@ -88,9 +88,7 @@ fn accept_loop(io : aio::Io, l : aio::Listener, g : Option[Scope]) -> aio::IoErr
     match io.accept(l) {
       Ok(c) => {
         // No room for another task: this client is turned away, the others go on.
-        if io.concurrent(g, fn() { echo(io, c) }) is Err(_) {
-          io.close(c)
-        }
+        let _ = io.concurrent(g, fn() { echo(io, c) })
       }
       Err(e) => {
         // Out of descriptors or memory for now; anything else ends the service.
@@ -110,9 +108,10 @@ fn echo(io : aio::Io, c : aio::Conn) -> Unit {
       break
     }
   }
-  io.close(c)
 }
 ```
+
+**不用手动关闭。** 连接、监听和文件，等最后一个用它的人放手就自动关上：变量、任务、列表和进行中的操作都算「在用」。所以中途 `return` 或 `?` 出错，也不会漏关。想提前关，就用 `io.close(c)`，它对所有人立即生效。
 
 几件事一起做，有一件失败就停掉其余的：
 
@@ -167,29 +166,22 @@ b.close()
 
 ```pion
 aio::Event::Received(c, buf, Ok(n)) if n > 0 => {
-  if b.send(c, move buf, len=n, tag=d.tag) is Ok(_) {
-    all.sending[who] = all.sending[who] + 1
-  } else {
-    io.close(c) // the receive ends with `Closed`
+  if b.send(c, move buf, len=n) is Err(_) {
+    io.close(c) // ends its receive as well
   }
 }
-aio::Event::Received(c, _, _) => {
-  // The client has finished, or was lost: the last event of its receive.
-  all.receiving[who] = false
-  all.settle(io, c, who)
-}
+// The client has finished: its connection closes after the last answer.
+aio::Event::Received(_, _, _) => ()
 aio::Event::Sent(c, buf, sent) => {
   b.free(move buf)
-  all.sending[who] = all.sending[who] - 1
   if sent is Err(_) {
     io.close(c)
   }
-  all.settle(io, c, who)
 }
 ```
 
 - 最后一个事件不带数据：`Ok(0)`（对端发完了）或 `Err`。在这之前，`pending()` 一直把它算在内。
-- **它会跑在你的回答前面。** 对端发完的事件到来时，可能还有 `send` 没发完，这时 `close` 会把回答截断。要像这里的 `settle` 一样，等最后一个 `Sent` 之后再关。一次只挂一个 `recv` 时不会遇到这个问题。
+- **它会跑在你的回答前面。** 对端发完的事件到来时，可能还有 `send` 没发完，这时 `io.close(c)` 会把回答截断。像这里一样不写就行：没发完的回答会让连接开着，最后一个发完才自动关。
 - 每块缓冲区都要还。一块空的都没有时，接收会暂停：数据不会丢，对端只是慢下来，还回一块就自动继续。如果也没有别的事能让不限时的 `wait` 醒来，它会返回 `Full`，不会永远等下去。忘了还，编译器发现不了。
 - 这期间在同一个连接上再挂一个接收，会被拒绝（`Invalid`）。
 - `cancel` 或 `close` 之后，已经收到的数据仍会先交出，然后才是结束。
@@ -272,6 +264,7 @@ Zig 的 `Evented` 用的是开发版 0.18.0-dev.2015。它还不能监听端口�
 - 每个操作恰好结束一次。直接调用返回之后，或者事件把缓冲区还给你之后，再没有人会碰那块内存。
 - 错误一样；短读的规则一样（`recv` 至少一个字节，对方发完了才是 0；`read_at` 只在文件末尾才会变短）；取消、关闭和超时的结果一样。`send` 和 `write_at` 要么全部做完，要么失败。
 - 还没被接进来就放弃的客户会被跳过。
+- 连接、监听和文件，最后一个用它的人放手时关闭；一批里的操作和它的事件也算在用。
 - `close` 从不等待。句柄马上作废，正在用它的调用以 `Closed` 结束，最后一个用完的人才真正关掉描述符。进行中的文件读写会做完。
 - 每个句柄都带代数：过期的只会得到 `Closed` 或 `StaleBuffer`，绝不会碰到后来的新东西。
 
@@ -381,6 +374,7 @@ Windows 和 macOS 的速度完全没有测过，只检查过能正确工作：�
 - 目前还查不到对方的地址，也不能只关闭连接的发送方向。
 - 直接调用有 `timeout_ms`；批量里的单个操作没有超时，请用 `timer` 加 `cancel`。
 - 取消任务或关闭 `Io`，只能叫醒正在等这个库的调用；任务如果在等自己的 `Channel` 或 `Mutex`，叫不醒（`Fibers` 也一样）。
+- `Io` 和 `Batch` 不会自己关，因为关它们可能要等：请写 `io.shutdown()`、`b.close()`。还放在全局变量里、还在用的列表里，或还有一个不结束的任务拿着的连接，也会一直开着。`match` 看过的值会留到函数返回，在循环里则留到这一轮结束；要它早点关，就单独写一个函数，或手动关。
 - `Batch` 只属于打开它的那个线程。`Io`、`Conn`、`Listener` 和 `File` 可以交给任何线程。
 - 一个调用正在用某个 `Bytes` 时，不要让别的线程去改它，比如通过全局变量。常见的写法编译器会拦住，这一种拦不住。
 - `Io::connect` 用系统的解析器查名字，这一步既不能取消，也不受超时限制。`Batch::connect` 只接受地址。

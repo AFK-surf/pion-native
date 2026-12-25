@@ -33,7 +33,6 @@ fn echo(io : Io, c : Conn) -> Unit {
       break
     }
   }
-  io.close(c)
 }
 
 fn accept_all(io : Io, l : Listener) -> IoError {
@@ -65,72 +64,9 @@ fn echo_loop(io : Io, b : Batch, l : Listener) -> Result[Unit, IoError] {
     for d in b.wait()? {
       match d.event {
         Accepted(_, Ok(c)) => {
-          let started = match b.buf() {
-            Ok(buf) => b.recv(c, move buf) is Ok(_)
-            Err(_) => false
+          if b.buf() is Ok(buf) {
+            let _ = b.recv(c, move buf)
           }
-          if !started {
-            io.close(c)
-          }
-          let _ = b.accept(l)?
-        }
-        Accepted(_, Err(e)) => {
-          if e.busy() {
-            let _ = b.timer(50L)?
-          } else {
-            why = Err(e)
-          }
-        }
-        Elapsed(_) => {
-          let _ = b.accept(l)?
-        }
-        Received(c, buf, Ok(0)) => {
-          b.free(move buf)
-          io.close(c)
-        }
-        Received(c, buf, Ok(n)) => {
-          if b.send(c, move buf, len=n) is Err(_) {
-            io.close(c)
-          }
-        }
-        Sent(c, buf, Ok(_)) => {
-          if b.recv(c, move buf) is Err(_) {
-            io.close(c)
-          }
-        }
-        Received(c, buf, Err(_)) => {
-          b.free(move buf)
-          io.close(c)
-        }
-        Sent(c, buf, Err(_)) => {
-          b.free(move buf)
-          io.close(c)
-        }
-        _ => ()
-      }
-    }
-  }
-  why
-}
-
-// The same with a standing receive for each client. It runs ahead of the answers, so the end of a client may come while
-// some are still under way: the connection is closed after the last one.
-fn echo_all(io : Io, l : Listener, ops : Int) -> Result[Unit, IoError] {
-  let b = io.batch(ops~)?
-  let _ = b.accept(l)?
-  let mut why : Result[Unit, IoError] = Ok(())
-  let sending : Array[Int] = [] // for each client, whose number is the tag
-  let ended : Array[Bool] = []
-  while b.pending() > 0 {
-    for d in b.wait()? {
-      let who = d.tag.to_int()
-      match d.event {
-        Accepted(_, Ok(c)) => {
-          if b.recv_all(c, tag=sending.length().to_int64()) is Err(_) {
-            io.close(c)
-          }
-          sending.push(0)
-          ended.push(false)
           let _ = b.accept(l)?
         }
         Accepted(_, Err(e)) => {
@@ -144,22 +80,52 @@ fn echo_all(io : Io, l : Listener, ops : Int) -> Result[Unit, IoError] {
           let _ = b.accept(l)?
         }
         Received(c, buf, Ok(n)) if n > 0 => {
-          if b.send(c, move buf, len=n, tag=d.tag) is Ok(_) {
-            sending[who] = sending[who] + 1
+          let _ = b.send(c, move buf, len=n)
+        }
+        Sent(c, buf, Ok(_)) => {
+          let _ = b.recv(c, move buf)
+        }
+        Received(_, buf, _) => b.free(move buf)
+        Sent(_, buf, _) => b.free(move buf)
+        _ => ()
+      }
+    }
+  }
+  why
+}
+
+// The same with a standing receive for each client. It runs ahead of the answers, so the end of a client may come while
+// some are still under way: they keep the connection open.
+fn echo_all(io : Io, l : Listener, ops : Int) -> Result[Unit, IoError] {
+  let b = io.batch(ops~)?
+  let _ = b.accept(l)?
+  let mut why : Result[Unit, IoError] = Ok(())
+  while b.pending() > 0 {
+    for d in b.wait()? {
+      match d.event {
+        Accepted(_, Ok(c)) => {
+          let _ = b.recv_all(c)
+          let _ = b.accept(l)?
+        }
+        Accepted(_, Err(e)) => {
+          if e.busy() {
+            let _ = b.timer(50L)?
           } else {
+            why = Err(e)
+          }
+        }
+        Elapsed(_) => {
+          let _ = b.accept(l)?
+        }
+        Received(c, buf, Ok(n)) if n > 0 => {
+          if b.send(c, move buf, len=n) is Err(_) {
             io.close(c)
           }
         }
-        Received(c, _, _) => {
-          ended[who] = true
-          if sending[who] == 0 {
-            io.close(c)
-          }
-        }
+        Received(_, _, _) => ()
         Sent(c, buf, r) => {
           b.free(move buf)
-          sending[who] = sending[who] - 1
-          if r is Err(_) || (ended[who] && sending[who] == 0) {
+          if r is Err(_) {
             io.close(c)
           }
         }
@@ -362,6 +328,61 @@ test "parts of buffers" {
   refused(b.copy_out(x, 5, out), Invalid, "larger than the target")
   refused(b.copy_out(x, 2, out, from=7), Invalid, "past the end of the buffer")
   b.free(move x)
+  b.close()
+  must(io.shutdown(), "shutdown")
+}
+
+fn first_byte(io : Io, l : Listener) -> Result[Byte, IoError] {
+  let c = io.accept(l)?
+  let buf = Bytes::new(1)
+  let n = io.recv(c, buf)? // closes the connection when it fails, too
+  if n == 0 { Err(Invalid) } else { Ok(buf[0]) }
+}
+
+fn begin(io : Io, b : Batch, l : Listener) -> Result[Op, IoError] {
+  b.recv(io.accept(l)?, b.buf()?)
+}
+
+fn answer(f : Fake, b : Batch, c : Conn) -> Unit {
+  match one(b).event {
+    Received(mine, buf, Ok(1)) => {
+      expect(f.is_open(c), "in the event")
+      must(f.io().send(mine, text("ok")), "send")
+      b.free(move buf)
+    }
+    _ => panic("expected a byte")
+  }
+}
+
+test "what nobody has any more is closed" {
+  let f = Fake::new()
+  let io = f.io()
+  let conns = []
+  for script in [[Data(text("a"))], [Fails(Os(104))], [], [Hangs], [Data(text("b")), Data(text("c"))]] {
+    conns.push(f.conn(script))
+  }
+  let l = f.listener([Ok(conns[0]), Ok(conns[1]), Ok(conns[2]), Ok(conns[3]), Ok(conns[4])])
+  expect(must(first_byte(io, l), "first") == b'a', "the byte")
+  refused(first_byte(io, l), Os(104), "a lost client")
+  refused(first_byte(io, l), Invalid, "an early return")
+  for i in 0..<3 {
+    expect(!f.is_open(conns[i]), "closed by itself")
+  }
+  // A list keeps one open, and closing it by hand is for everybody.
+  let kept = [must(io.accept(l), "accept")]
+  expect(f.is_open(conns[3]), "in a list")
+  let again = kept[0]
+  io.close(again)
+  expect(!f.is_open(conns[3]), "closed by hand")
+  refused(io.send(kept[0], text("x")), Closed, "for everybody")
+  kept.clear()
+  // An operation and its event keep it open.
+  let b = must(io.batch(ops=2), "batch")
+  let _ = must(begin(io, b, l), "start")
+  expect(f.is_open(conns[4]), "under way")
+  answer(f, b, conns[4])
+  expect(!f.is_open(conns[4]), "after the event")
+  expect(f.sent(conns[4]).to_string() == "ok", "what was sent can still be asked for")
   b.close()
   must(io.shutdown(), "shutdown")
 }

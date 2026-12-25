@@ -26,9 +26,7 @@ fn accept_loop(io : aio::Io, l : aio::Listener, g : Option[Scope]) -> aio::IoErr
     match io.accept(l) {
       Ok(c) => {
         // No room for another task: this client is turned away, the others go on.
-        if io.concurrent(g, fn() { echo(io, c) }) is Err(_) {
-          io.close(c)
-        }
+        let _ = io.concurrent(g, fn() { echo(io, c) })
       }
       Err(e) => {
         // Out of descriptors or memory for now; anything else ends the service.
@@ -48,7 +46,6 @@ fn echo(io : aio::Io, c : aio::Conn) -> Unit {
       break
     }
   }
-  io.close(c)
 }
 
 fn serve_batch(io : aio::Io, l : aio::Listener, standing : Bool) -> aio::IoError {
@@ -73,14 +70,47 @@ fn batch_loop(io : aio::Io, b : aio::Batch, l : aio::Listener) -> Result[Unit, a
     for d in b.wait()? {
       match d.event {
         aio::Event::Accepted(_, Ok(c)) => {
-          let started = match b.buf() {
-            Ok(buf) => b.recv(c, move buf) is Ok(_)
-            Err(_) => false
-          }
-          if !started {
-            io.close(c)
+          // Whatever fails here and below: nothing is under way for this client then, so its connection closes.
+          if b.buf() is Ok(buf) {
+            let _ = b.recv(c, move buf)
           }
           let _ = b.accept(l)?
+        }
+        aio::Event::Accepted(_, Err(e)) => {
+          if !e.busy() {
+            return Err(e)
+          }
+          let _ = b.timer(50L)?
+        }
+        aio::Event::Elapsed(_) => {
+          let _ = b.accept(l)?
+        }
+        aio::Event::Received(c, buf, Ok(n)) if n > 0 => {
+          let _ = b.send(c, move buf, len=n)
+        }
+        aio::Event::Sent(c, buf, Ok(_)) => {
+          let _ = b.recv(c, move buf)
+        }
+        aio::Event::Received(_, buf, _) => b.free(move buf)
+        aio::Event::Sent(_, buf, _) => b.free(move buf)
+        _ => ()
+      }
+    }
+  }
+  Ok(())
+}
+
+fn standing_loop(io : aio::Io, b : aio::Batch, l : aio::Listener) -> Result[Unit, aio::IoError] {
+  for _ in 0..<DOORS {
+    let _ = b.accept(l)?
+  }
+  while true {
+    for d in b.wait()? {
+      match d.event {
+        aio::Event::Accepted(_, Ok(c)) => {
+          // The door first: a client too many is then turned away, and the others go on.
+          let _ = b.accept(l)?
+          let _ = b.recv_all(c)
         }
         aio::Event::Accepted(_, Err(e)) => {
           if !e.busy() {
@@ -93,104 +123,16 @@ fn batch_loop(io : aio::Io, b : aio::Batch, l : aio::Listener) -> Result[Unit, a
         }
         aio::Event::Received(c, buf, Ok(n)) if n > 0 => {
           if b.send(c, move buf, len=n) is Err(_) {
-            io.close(c)
+            io.close(c) // ends its receive as well
           }
         }
-        aio::Event::Sent(c, buf, Ok(_)) => {
-          if b.recv(c, move buf) is Err(_) {
-            io.close(c)
-          }
-        }
-        aio::Event::Received(c, buf, _) => {
-          b.free(move buf)
-          io.close(c)
-        }
-        aio::Event::Sent(c, buf, _) => {
-          b.free(move buf)
-          io.close(c)
-        }
-        _ => ()
-      }
-    }
-  }
-  Ok(())
-}
-
-/// What is under way for each client; its place here is the tag of its operations.
-struct Clients {
-  sending : Array[Int]
-  receiving : Array[Bool]
-  free : Array[Int]
-}
-
-fn Clients::add(self : Clients) -> Int {
-  match self.free.pop() {
-    Some(who) => {
-      self.receiving[who] = true
-      who
-    }
-    None => {
-      self.sending.push(0)
-      self.receiving.push(true)
-      self.sending.length() - 1
-    }
-  }
-}
-
-/// Closes the connection after the last event it brings: a client may have finished while answers are still on their way.
-fn Clients::settle(self : Clients, io : aio::Io, c : aio::Conn, who : Int) -> Unit {
-  if !self.receiving[who] && self.sending[who] == 0 {
-    io.close(c)
-    self.free.push(who)
-  }
-}
-
-fn standing_loop(io : aio::Io, b : aio::Batch, l : aio::Listener) -> Result[Unit, aio::IoError] {
-  let all = Clients::{ sending: [], receiving: [], free: [] }
-  for _ in 0..<DOORS {
-    let _ = b.accept(l)?
-  }
-  while true {
-    for d in b.wait()? {
-      let who = d.tag.to_int()
-      match d.event {
-        aio::Event::Accepted(_, Ok(c)) => {
-          // The door first: a client too many is then turned away, and the others go on.
-          let _ = b.accept(l)?
-          let who = all.add()
-          if b.recv_all(c, tag=who.to_int64()) is Err(_) {
-            all.receiving[who] = false
-            all.settle(io, c, who)
-          }
-        }
-        aio::Event::Accepted(_, Err(e)) => {
-          if !e.busy() {
-            return Err(e)
-          }
-          let _ = b.timer(50L)?
-        }
-        aio::Event::Elapsed(_) => {
-          let _ = b.accept(l)?
-        }
-        aio::Event::Received(c, buf, Ok(n)) if n > 0 => {
-          if b.send(c, move buf, len=n, tag=d.tag) is Ok(_) {
-            all.sending[who] = all.sending[who] + 1
-          } else {
-            io.close(c) // the receive ends with `Closed`
-          }
-        }
-        aio::Event::Received(c, _, _) => {
-          // The client has finished, or was lost: the last event of its receive.
-          all.receiving[who] = false
-          all.settle(io, c, who)
-        }
+        // The client has finished: its connection closes after the last answer.
+        aio::Event::Received(_, _, _) => ()
         aio::Event::Sent(c, buf, sent) => {
           b.free(move buf)
-          all.sending[who] = all.sending[who] - 1
           if sent is Err(_) {
             io.close(c)
           }
-          all.settle(io, c, who)
         }
         _ => ()
       }

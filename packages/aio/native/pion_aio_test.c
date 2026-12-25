@@ -68,14 +68,47 @@ static void *watch_over(void *p) {
 
 /* Pion's own, which a program has from its runtime. Closures here are plain memory; what is held is counted. */
 static _Atomic int g_held;
+typedef struct made { struct made *next; void (*drop)(void *); int refs; int64_t h; } made;
+static made *g_made; /* what Pion has for a handle */
+static pthread_mutex_t g_made_lock = PTHREAD_MUTEX_INITIALIZER;
+void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *));
 void pion_enter_mt(void);
 void pion_rc_freeze(void *o);
 void pion_rc_inc(void *o);
 void pion_rc_dec(void *o);
 void pion_enter_mt(void) {}
 void pion_rc_freeze(void *o) { (void)o; }
-void pion_rc_inc(void *o) { (void)o; g_held++; }
-void pion_rc_dec(void *o) { (void)o; g_held--; }
+void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *)) {
+  made *m = calloc(1, sizeof *m);
+  CHECK(m && size == 8 && tag == 4);
+  *m = (made){.drop = drop, .refs = 1};
+  pthread_mutex_lock(&g_made_lock);
+  m->next = g_made;
+  g_made = m;
+  pthread_mutex_unlock(&g_made_lock);
+  return &m->h;
+}
+static void count_by(void *o, int by) {
+  made *m, **at = &g_made;
+  int left = 1;
+  pthread_mutex_lock(&g_made_lock);
+  for (; (m = *at) && (void *)&m->h != o; at = &m->next) {}
+  if (m && !(left = m->refs += by)) *at = m->next;
+  if (!m) g_held += by;
+  pthread_mutex_unlock(&g_made_lock);
+  if (left) return;
+  m->drop(o);
+  free(m);
+}
+void pion_rc_inc(void *o) { count_by(o, 1); }
+void pion_rc_dec(void *o) { count_by(o, -1); }
+static void *own(int64_t h) {
+  void *o;
+  CHECK(h > 0);
+  pion_aio_own(h, &o);
+  IS(*(int64_t *)o, h);
+  return o;
+}
 
 /* ---- A task, as the Pion side starts one ---- */
 typedef struct {
@@ -154,7 +187,6 @@ static void shutdown_against(int64_t io, int file) {
 }
 /* The handle that `shutdown` is about to close goes, and its place is another Io's by then. Relaxed: nothing here may put the
  * two threads in an order that they do not have by themselves, or ThreadSanitizer sees no race. */
-void pion_aio_test_on_sweep(void (*f)(void));
 static struct { int64_t io, other, h, got; _Atomic int go, done; } g_reuse;
 static void swept(void) {
   atomic_store_explicit(&g_reuse.go, 1, memory_order_relaxed);
@@ -1366,6 +1398,168 @@ static void test_unheard_accept(int64_t io, int64_t l) {
   }
 }
 
+/* What Pion has closes its handle once the last count is gone, also behind a close by hand, and an operation of a batch
+ * counts until its event was handed out. */
+static void *of(pion_aio_done d, int64_t h) {
+  void *o;
+  IS(d.target, h);
+  pion_aio_give(d.obj, &o);
+  CHECK(o);
+  IS(*(int64_t *)o, h);
+  return o;
+}
+/* Submits as Pion does: `o` stays the caller's, the batch gets a count of its own. */
+static void kept(int64_t b, int32_t kind, void *o, int64_t at) {
+  int32_t buffer = kind == PION_AIO_RECV || kind == PION_AIO_SEND;
+  int64_t op = pion_aio_batch_submit(b, kind, *(int64_t *)o, buffer ? buf_of(b) : 0, 0, buffer ? -1 : 0, at, 0);
+  void *place = o;
+  CHECK(op > 0);
+  pion_rc_inc(o);
+  pion_aio_batch_keep(b, op, &place);
+  CHECK(!place);
+}
+static void test_owned(void) {
+  int before = pion_aio_test_open_handles(), raw[4], n = 0;
+  int64_t io = io_open(8), h = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  int32_t port = pion_aio_port(io, h);
+  void *l = own(h), *o[2];
+  pion_aio_done d;
+  char x[4];
+  int64_t a = pair(io, h, &raw[0]);
+  void *c = own(a);
+  pion_rc_inc(c);
+  pion_rc_dec(c);
+  IS(pion_aio_is_open(a), 1);
+  pion_rc_dec(c);
+  IS(pion_aio_is_open(a), 0);
+  IS(get(raw[0], x, 1), 0); /* and the peer sees it */
+  hang_up(raw[0]);
+  /* Closed by hand, and its place taken by another one: that stays open. */
+  a = pair(io, h, &raw[0]);
+  c = own(a);
+  pion_aio_close(io, a);
+  int64_t next = pair(io, h, &raw[1]);
+  IS(next & 0xfffff, a & 0xfffff);
+  pion_rc_dec(c);
+  IS(pion_aio_is_open(next), 1);
+  pion_aio_close(io, next);
+  hang_up(raw[0]);
+  hang_up(raw[1]);
+  int64_t f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 0, 0);
+  void *file = own(f);
+  int64_t b = pion_aio_batch_open(io, 4, 16);
+  kept(b, PION_AIO_SYNC, file, 0);
+  pion_rc_dec(file);
+  IS(pion_aio_is_open(f), 1);
+  d = one(b);
+  IS(pion_aio_is_open(f), 1);
+  pion_rc_dec(of(d, f));
+  IS(pion_aio_is_open(f), 0);
+  CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 0, 0) > 0); /* in the place of that operation */
+  IS(one(b).obj, 0);
+  /* The program let go of all: the listener, then the connection, while the batch works with them. */
+  kept(b, PION_AIO_ACCEPT, l, 0);
+  pion_rc_dec(l);
+  IS(pion_aio_is_open(h), 1);
+  raw[0] = raw_to(port);
+  d = one(b);
+  IS(d.res, 0);
+  a = d.made;
+  c = own(a);
+  pion_rc_dec(of(d, h));
+  IS(pion_aio_is_open(h), 0);
+  kept(b, PION_AIO_RECV, c, 0);
+  kept(b, PION_AIO_SEND, c, 0);
+  pion_rc_dec(c);
+  CHECK(put(raw[0], "abc", 3) == 3);
+  o[0] = of(one(b), a);
+  IS(pion_aio_is_open(a), 1);
+  o[1] = of(one(b), a);
+  CHECK(o[0] == o[1]);
+  pion_rc_dec(o[0]);
+  IS(pion_aio_is_open(a), 1);
+  pion_rc_dec(o[1]);
+  IS(pion_aio_is_open(a), 0);
+  hang_up(raw[0]);
+  /* A standing receive counts for itself and for every piece it brought. */
+  h = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  l = own(h);
+  a = pair(io, h, &raw[0]);
+  c = own(a);
+  kept(b, PION_AIO_RECV_ALL, c, 0);
+  pion_rc_dec(c);
+  CHECK(put(raw[0], "abc", 3) == 3);
+  d = one(b);
+  IS(d.kind, PION_AIO_RECV_ALL);
+  pion_aio_batch_free(b, d.buf);
+  pion_rc_dec(of(d, a));
+  IS(pion_aio_is_open(a), 1);
+  hang_up(raw[0]);
+  do { d = one(b); c = of(d, a); n++; IS(pion_aio_is_open(a), 1); pion_rc_dec(c); } while (d.kind == PION_AIO_RECV_ALL);
+  IS(n, 1);
+  IS(pion_aio_is_open(a), 0);
+  /* A batch that is closed lets go of what it had, also of pieces and clients that nobody asked for. */
+  for (int i = 0; i < 4; i++) {
+    a = pair(io, h, &raw[0]);
+    c = own(a);
+    kept(b, i % 2 ? PION_AIO_RECV_ALL : PION_AIO_RECV, c, 0);
+    kept(b, PION_AIO_ACCEPT, l, 0);
+    CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 0, 0) > 0);
+    raw[1] = raw_to(port = pion_aio_port(io, h));
+    if (i > 1) CHECK(put(raw[0], "abc", 3) == 3);
+    d = one(b);
+    if (d.obj) pion_rc_dec((void *)(intptr_t)d.obj);
+    if (d.made) pion_aio_close(io, d.made);
+    if (d.buf) pion_aio_batch_free(b, d.buf);
+    pion_rc_dec(c);
+    pion_aio_batch_close(b);
+    IS(pion_aio_is_open(a), 0);
+    b = pion_aio_batch_open(io, 4, 16);
+    a = pion_aio_accept(io, h, 0); /* the cancel was faster */
+    if (a > 0) pion_aio_close(io, a);
+    hang_up(raw[0]);
+    hang_up(raw[1]);
+  }
+  /* It goes after the Io. */
+  a = pair(io, h, &raw[0]);
+  c = own(a);
+  pion_aio_batch_close(b);
+  IS(pion_aio_shutdown(io), 0);
+  pion_rc_dec(c);
+  pion_rc_dec(l);
+  hang_up(raw[0]);
+  CHECK(!g_made);
+  IS(pion_aio_test_open_handles(), before);
+}
+/* What a fake accepts closes with whoever accepted it. */
+static void test_fake_owned(void) {
+  g_name = "fake, owned";
+  int before = pion_aio_test_open_handles();
+  int64_t io = pion_aio_fake_open(NULL, 0, 4), l = pion_aio_fake_listener(io), c[3], b = pion_aio_batch_open(io, 2, 4);
+  for (int i = 0; i < 3; i++) {
+    c[i] = pion_aio_fake_conn(io, -1);
+    IS(pion_aio_fake_client(io, l, c[i], 0), 0);
+  }
+  IS(pion_aio_accept(io, l, -1), c[0]);
+  pion_rc_dec(own(c[0]));
+  IS(pion_aio_is_open(c[0]), 0);
+  void *own_l = own(l);
+  kept(b, PION_AIO_ACCEPT, own_l, 0);
+  kept(b, PION_AIO_ACCEPT, own_l, 0);
+  pion_rc_dec(own_l);
+  pion_aio_done d = one(b); /* the other client stays with the batch */
+  pion_rc_dec(of(d, l));
+  IS(d.made, c[1]);
+  pion_rc_dec(own(c[1]));
+  IS(pion_aio_is_open(c[1]), 0);
+  IS(pion_aio_is_open(l), 1);
+  pion_aio_batch_close(b);
+  IS(pion_aio_is_open(l), 0);
+  IS(pion_aio_shutdown(io), 0);
+  CHECK(!g_made);
+  IS(pion_aio_test_open_handles(), before);
+}
+
 /* A crowd at the door: a batch with many accepts takes as many clients in one turn, and tells of them by turns with
  * what the clients already here have ended, also while there is always something else to tell. */
 static void test_crowd(int64_t io, int64_t l) {
@@ -2129,7 +2323,7 @@ static void *cu_uses(void *p) {
     int32_t r = pion_aio_recv(s->io, c, x, 16, 1);
     CHECK(r > 0 || over_or(r, PION_AIO_E_TIMED_OUT)); /* never what somebody else's cancel says */
     for (int i = 0; i < r; i++) CHECK(x[i] == mark(c));
-    r = pion_aio_send(s->io, c, "y", 1, 1);
+    r = pion_aio_send(s->io, c, "y", 1, 5000); /* the other end never reads, but there is room for more than this */
     CHECK(over_or(r, 0));
   }
   return NULL;
@@ -2636,6 +2830,7 @@ static void test_backend(int mode, const char *name) {
   IS(pion_aio_shutdown(io), 0);
   RUN(test_shutdown());
   RUN(test_close_own());
+  RUN(test_owned());
   if (mode != PION_AIO_SINGLE) {
     RUN(test_stubborn());
     RUN(test_other_io());
@@ -2768,6 +2963,7 @@ int main(void) {
   g_name = "fake";
   RUN(test_fake_parked());
   RUN(test_handles());
+  RUN(test_fake_owned());
   printf("fake ok\n");
   pion_aio_test_skip_slots(65530); /* all that follows has handles on both sides of where the tables grow */
 #ifndef _WIN32

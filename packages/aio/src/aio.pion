@@ -31,6 +31,9 @@ extern "C" fn pion_aio_read_at(io : Int64, file : Int64, at : Int64, into : Ptr,
 extern "C" fn pion_aio_write_at(io : Int64, file : Int64, at : Int64, data : Ptr, len : Int) -> Int
 extern "C" fn pion_aio_sync(io : Int64, file : Int64) -> Int
 extern "C" fn pion_aio_close(io : Int64, handle : Int64) -> Unit
+extern "C" fn pion_aio_own(handle : Int64, out : Ptr) -> Unit
+extern "C" fn pion_aio_batch_keep(batch : Int64, op : Int64, place : Ptr) -> Unit
+extern "C" fn pion_aio_give(obj : Int64, out : Ptr) -> Unit
 extern "C" fn pion_aio_batch_open(io : Int64, ops : Int, buf_size : Int) -> Int64
 extern "C" fn pion_aio_batch_buf(batch : Int64) -> Int64
 extern "C" fn pion_aio_batch_free(batch : Int64, buf : Int64) -> Unit
@@ -68,7 +71,7 @@ let WRITE : Int = 6
 let SYNC : Int = 7
 let TIMER : Int = 8
 let RECV_ALL : Int = 9
-let DONE_SIZE : Int = 56
+let DONE_SIZE : Int = 64
 /// As `TURN` in `pion_aio.c`: a wait gives no more.
 let MOST_AT_ONCE : Int = 32
 
@@ -352,8 +355,7 @@ pub fn Io::wait[T : Send](_self : Io, f : Future[T]) -> T {
 
 /// Runs `f` for each of `items` side by side and gives what they returned, in the order of `items`. The first error stops
 /// the others, and is returned once all of them have ended. With no room for a task of its own, the next item waits until
-/// one is done; so no item may wait for one behind it. What the others had returned before an error is dropped: a `Conn` or
-/// `File` among it stays open until `Io::shutdown`.
+/// one is done; so no item may wait for one behind it. What the others had returned before an error is dropped.
 /// Errors: those of `f`, `Canceled`, `Closed` (the `Io` was shut down).
 pub fn Io::all[A : Send, T : Send](
   self : Io,
@@ -440,22 +442,52 @@ pub fn Io::blocking[T : Send](self : Io, move f : () -> T) -> Result[T, IoError]
 //
 // `timeout_ms`: negative is no limit, 0 tries once and does not wait. A handle of another `Io` is `Closed`.
 
-/// A socket that lets clients in. `Send`; it stays open until `Io::close_listener` or `Io::shutdown`.
+// A `Conn`, `Listener` or `File` closes when the last one who had it is gone: a variable, a task, a list, an operation of a
+// `Batch`. The C side makes these values (`pion_aio_own`), so that it hears of that. Only a `Fake` writes `Conn::{ .. }`,
+// which closes nothing: a test keeps what it made to look at, and that must not hold it open.
+
+/// A socket that lets clients in. `Send`. It closes when nobody has it any more; `Io::close_listener` closes it earlier.
 #derive(Eq)
 pub struct Listener {
   priv h : Int64
 }
 
-/// A connection. `Send`; it stays open until `Io::close` or `Io::shutdown`, also after an error.
+/// A connection. `Send`. It closes when nobody has it any more; `Io::close` closes it earlier. An error does not close it.
 #derive(Eq)
 pub struct Conn {
   priv h : Int64
 }
 
-/// An open file. `Send`; it stays open until `Io::close_file` or `Io::shutdown`.
+/// An open file. `Send`. It closes when nobody has it any more; `Io::close_file` closes it earlier.
 #derive(Eq)
 pub struct File {
   priv h : Int64
+}
+
+// `pion_aio_own` and `pion_aio_give` write the one value to a list that has a place for it.
+fn own_conn(h : Int64) -> Conn {
+  let out : Array[Option[Conn]] = [None]
+  unsafe { pion_aio_own(h, array_data_ptr(out)) }
+  taken(out[0])
+}
+
+fn own_listener(h : Int64) -> Listener {
+  let out : Array[Option[Listener]] = [None]
+  unsafe { pion_aio_own(h, array_data_ptr(out)) }
+  taken(out[0])
+}
+
+fn own_file(h : Int64) -> File {
+  let out : Array[Option[File]] = [None]
+  unsafe { pion_aio_own(h, array_data_ptr(out)) }
+  taken(out[0])
+}
+
+fn taken[T](x : Option[T]) -> T {
+  match x {
+    Some(x) => x
+    None => panic("aio: a handle without a value")
+  }
 }
 
 /// Listens on an address or name of this machine. Port 0: the system chooses one, see `Io::port`.
@@ -463,19 +495,23 @@ pub struct File {
 pub fn Io::listen(self : Io, host : String, port : Int) -> Result[Listener, IoError] {
   let h = unsafe { pion_aio_listen(self.h, str_data_ptr(host), host.length(), port) }
   let _ = host.length()
-  Ok(Listener::{ h: handle(h)? })
+  Ok(own_listener(handle(h)?))
 }
 
 /// The port it listens on; 0 for one of a `Fake`.
 /// Errors: `Closed`.
 pub fn Io::port(self : Io, l : Listener) -> Result[Int, IoError] {
-  count(unsafe { pion_aio_port(self.h, l.h) })
+  let r = unsafe { pion_aio_port(self.h, l.h) }
+  let _ = l.h
+  count(r)
 }
 
 /// Waits for the next client. A client that gave up before it was accepted is skipped, not reported.
 /// Errors: `Closed` (the listener), `Canceled`, `TimedOut`, `Os`. After one with `IoError::busy` try again, any other ends the listener.
 pub fn Io::accept(self : Io, l : Listener, timeout_ms~ : Int64 = -1L) -> Result[Conn, IoError] {
-  Ok(Conn::{ h: handle(unsafe { pion_aio_accept(self.h, l.h, timeout_ms) })? })
+  let h = unsafe { pion_aio_accept(self.h, l.h, timeout_ms) }
+  let _ = l.h
+  Ok(own_conn(handle(h)?))
 }
 
 /// Tries every address of `host`. Looking the name up can neither be canceled nor limited.
@@ -488,7 +524,7 @@ pub fn Io::connect(
 ) -> Result[Conn, IoError] {
   let h = unsafe { pion_aio_connect(self.h, str_data_ptr(host), host.length(), port, timeout_ms) }
   let _ = host.length()
-  Ok(Conn::{ h: handle(h)? })
+  Ok(own_conn(handle(h)?))
 }
 
 /// Waits for data and gives how much came: at least one byte; 0: the peer finished sending.
@@ -508,6 +544,7 @@ pub fn Io::recv(
   }
   let r = unsafe { pion_aio_recv(self.h, c.h, ptr_offset(bytes_data_ptr(into), from.to_int64()), n, timeout_ms) }
   let _ = into.length()
+  let _ = c.h
   count(r)
 }
 
@@ -528,6 +565,7 @@ pub fn Io::send(
   }
   let r = unsafe { pion_aio_send(self.h, c.h, ptr_offset(bytes_data_ptr(data), from.to_int64()), n, timeout_ms) }
   let _ = data.length()
+  let _ = c.h
   nothing(r)
 }
 
@@ -544,13 +582,15 @@ pub fn Io::open_file(
   let w = if write { 1 } else { 0 }
   let h = unsafe { pion_aio_open_file(self.h, str_data_ptr(path), path.length(), d, w) }
   let _ = path.length()
-  Ok(File::{ h: handle(h)? })
+  Ok(own_file(handle(h)?))
 }
 
 /// How long the file is now, in bytes.
 /// Errors: `Closed`, `Os`.
 pub fn Io::size(self : Io, f : File) -> Result[Int64, IoError] {
-  handle(unsafe { pion_aio_size(self.h, f.h) })
+  let r = unsafe { pion_aio_size(self.h, f.h) }
+  let _ = f.h
+  handle(r)
 }
 
 /// Reads at a position and gives how much: fewer bytes than asked for only at the end of the file.
@@ -570,6 +610,7 @@ pub fn Io::read_at(
   }
   let r = unsafe { pion_aio_read_at(self.h, f.h, at, ptr_offset(bytes_data_ptr(into), from.to_int64()), n) }
   let _ = into.length()
+  let _ = f.h
   count(r)
 }
 
@@ -590,13 +631,16 @@ pub fn Io::write_at(
   }
   let r = unsafe { pion_aio_write_at(self.h, f.h, at, ptr_offset(bytes_data_ptr(data), from.to_int64()), n) }
   let _ = data.length()
+  let _ = f.h
   nothing(r)
 }
 
 /// Returns once what was written is on the disk.
 /// Errors: `Closed`, `Canceled` (before it began), `Os`.
 pub fn Io::sync(self : Io, f : File) -> Result[Unit, IoError] {
-  nothing(unsafe { pion_aio_sync(self.h, f.h) })
+  let r = unsafe { pion_aio_sync(self.h, f.h) }
+  let _ = f.h
+  nothing(r)
 }
 
 /// Closes a connection. Never waits. The handle is over at once, and calls under way on it end with `Closed`; the
@@ -661,11 +705,14 @@ pub struct Done {
   pub event : Event
 }
 
-/// Belongs to the thread that opened it. Operations of one direction on one connection run in the order they were
-/// submitted; everything else ends in any order.
+/// Belongs to the thread that opened it, and stays open until `Batch::close`, unlike what it works on. Operations of one
+/// direction on one connection run in the order they were submitted; everything else ends in any order.
 pub struct Batch {
   priv h : Int64
   priv scratch : Bytes
+  priv conn : Array[Option[Conn]] // a place for each kind of value, for `pion_aio_give`
+  priv listener : Array[Option[Listener]]
+  priv file : Array[Option[File]]
   priv mut left : Int
 }
 
@@ -675,7 +722,7 @@ pub struct Batch {
 pub fn Io::batch(self : Io, ops~ : Int, buf_size~ : Int = 4096) -> Result[Batch, IoError] {
   let h = handle(unsafe { pion_aio_batch_open(self.h, ops, buf_size) })?
   let most = if ops < MOST_AT_ONCE { ops } else { MOST_AT_ONCE }
-  Ok(Batch::{ h: h, scratch: Bytes::new(most * DONE_SIZE), left: 0 })
+  Ok(Batch::{ h: h, scratch: Bytes::new(most * DONE_SIZE), conn: [None], listener: [None], file: [None], left: 0 })
 }
 
 /// Takes a free buffer.
@@ -759,6 +806,46 @@ fn Batch::submit(
   self.started(unsafe { pion_aio_batch_submit(self.h, kind, target, h, from, len, at, tag) })
 }
 
+// One operation on a connection. The batch has a count of it from here to the event.
+fn Batch::on_conn(
+  self : Batch,
+  kind : Int,
+  c : Conn,
+  b : Option[Buf],
+  from : Int,
+  len : Int,
+  tag : Int64,
+) -> Result[Op, IoError] {
+  self.conn[0] = Some(c)
+  let r = self.submit(kind, c.h, b, from, len, 0L, tag)
+  if r is Ok(op) {
+    unsafe { pion_aio_batch_keep(self.h, op.h, array_data_ptr(self.conn)) } // takes it out
+  } else {
+    self.conn[0] = None
+  }
+  r
+}
+
+fn Batch::on_file(
+  self : Batch,
+  kind : Int,
+  f : File,
+  at : Int64,
+  b : Option[Buf],
+  from : Int,
+  len : Int,
+  tag : Int64,
+) -> Result[Op, IoError] {
+  self.file[0] = Some(f)
+  let r = self.submit(kind, f.h, b, from, len, at, tag)
+  if r is Ok(op) {
+    unsafe { pion_aio_batch_keep(self.h, op.h, array_data_ptr(self.file)) }
+  } else {
+    self.file[0] = None
+  }
+  r
+}
+
 fn Batch::started(self : Batch, op : Int64) -> Result[Op, IoError] {
   let h = handle(op)?
   self.left = self.left + 1
@@ -768,7 +855,14 @@ fn Batch::started(self : Batch, op : Int64) -> Result[Op, IoError] {
 /// Lets in one client: `Event::Accepted`.
 /// Errors: `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already).
 pub fn Batch::accept(self : Batch, l : Listener, tag~ : Int64 = 0L) -> Result[Op, IoError] {
-  self.submit(ACCEPT, l.h, None, 0, 0, 0L, tag)
+  self.listener[0] = Some(l)
+  let r = self.submit(ACCEPT, l.h, None, 0, 0, 0L, tag)
+  if r is Ok(op) {
+    unsafe { pion_aio_batch_keep(self.h, op.h, array_data_ptr(self.listener)) }
+  } else {
+    self.listener[0] = None
+  }
+  r
 }
 
 /// Makes a connection: `Event::Connected`. `host` is an address here, not a name.
@@ -790,7 +884,7 @@ pub fn Batch::recv(
   len~ : Int = -1,
   tag~ : Int64 = 0L,
 ) -> Result[Op, IoError] {
-  self.submit(RECV, c.h, Some(b), from, len, 0L, tag)
+  self.on_conn(RECV, c, Some(b), from, len, tag)
 }
 
 /// Receives again and again, until the peer finished sending or something goes wrong: an `Event::Received` for each
@@ -800,7 +894,7 @@ pub fn Batch::recv(
 /// Errors: `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already). `Batch::recv` and `Batch::recv_all` on a connection that has a `recv_all` under way: `Invalid`; behind a `Batch::recv` it starts once that has ended.
 /// Buffer: every piece comes in one of the batch's own, yours from then on: hand it to `Batch::send` or `Batch::free` it. The `Buf` of the last event is empty: there is nothing to give back, and it is `StaleBuffer` elsewhere.
 pub fn Batch::recv_all(self : Batch, c : Conn, tag~ : Int64 = 0L) -> Result[Op, IoError] {
-  self.submit(RECV_ALL, c.h, None, 0, 0, 0L, tag)
+  self.on_conn(RECV_ALL, c, None, 0, 0, tag)
 }
 
 /// Sends all of that part: `Event::Sent`. After an error some of it may have been sent.
@@ -814,7 +908,7 @@ pub fn Batch::send(
   len~ : Int = -1,
   tag~ : Int64 = 0L,
 ) -> Result[Op, IoError] {
-  self.submit(SEND, c.h, Some(b), from, len, 0L, tag)
+  self.on_conn(SEND, c, Some(b), from, len, tag)
 }
 
 /// Reads at a position: `Event::Read`.
@@ -829,7 +923,7 @@ pub fn Batch::read_at(
   len~ : Int = -1,
   tag~ : Int64 = 0L,
 ) -> Result[Op, IoError] {
-  self.submit(READ, f.h, Some(b), from, len, at, tag)
+  self.on_file(READ, f, at, Some(b), from, len, tag)
 }
 
 /// Writes all of that part at a position: `Event::Wrote`. After an error some of it may have been written.
@@ -844,13 +938,13 @@ pub fn Batch::write_at(
   len~ : Int = -1,
   tag~ : Int64 = 0L,
 ) -> Result[Op, IoError] {
-  self.submit(WRITE, f.h, Some(b), from, len, at, tag)
+  self.on_file(WRITE, f, at, Some(b), from, len, tag)
 }
 
 /// Ends once what was written is on the disk: `Event::Synced`. It says nothing about writes that are still under way.
 /// Errors: `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already).
 pub fn Batch::sync(self : Batch, f : File, tag~ : Int64 = 0L) -> Result[Op, IoError] {
-  self.submit(SYNC, f.h, None, 0, 0, 0L, tag)
+  self.on_file(SYNC, f, 0L, None, 0, 0, tag)
 }
 
 /// Ends after that time: `Event::Elapsed`.
@@ -871,6 +965,31 @@ pub fn Batch::pending(self : Batch) -> Int {
   self.left
 }
 
+fn made(res : Int, h : Int64) -> Result[Conn, IoError] {
+  if res < 0 { Err(error_of(res)) } else { Ok(own_conn(h)) }
+}
+
+fn Batch::conn_of(self : Batch, obj : Int64) -> Conn {
+  unsafe { pion_aio_give(obj, array_data_ptr(self.conn)) }
+  let c = taken(self.conn[0])
+  self.conn[0] = None
+  c
+}
+
+fn Batch::listener_of(self : Batch, obj : Int64) -> Listener {
+  unsafe { pion_aio_give(obj, array_data_ptr(self.listener)) }
+  let l = taken(self.listener[0])
+  self.listener[0] = None
+  l
+}
+
+fn Batch::file_of(self : Batch, obj : Int64) -> File {
+  unsafe { pion_aio_give(obj, array_data_ptr(self.file)) }
+  let f = taken(self.file[0])
+  self.file[0] = None
+  f
+}
+
 /// What has finished; waits for the first one. Empty: nothing under way, or the time is over.
 /// It gives a few dozen at most, so that everyone has a turn: call it again for the rest.
 /// Errors: `Canceled` (the task that waits; its operations go on), `Closed` (also when the `Io` was shut down), `Full` (without a limit of time only: receives of `Batch::recv_all` wait for a free buffer, and nothing else is under way), `Os` (the waiting itself failed; when io_uring did, it stays so: close the batch).
@@ -884,23 +1003,21 @@ pub fn Batch::wait(self : Batch, timeout_ms~ : Int64 = -1L) -> Result[Array[Done
     let p = i * DONE_SIZE
     let kind = s.read_i32_le(p)
     let res = s.read_i32_le(p + 4)
-    let target = s.read_i64_le(p + 8)
-    let made = s.read_i64_le(p + 16)
     let buf = Buf::{ h: s.read_i64_le(p + 24), batch: self.h }
     let at = s.read_i64_le(p + 48)
-    let conn : Result[Conn, IoError] = if res < 0 { Err(error_of(res)) } else { Ok(Conn::{ h: made }) }
+    let obj = s.read_i64_le(p + 56)
     let event = match kind {
-      1 => Accepted(Listener::{ h: target }, conn)
-      2 => Connected(conn)
-      3 => Received(Conn::{ h: target }, buf, count(res))
+      1 => Accepted(self.listener_of(obj), made(res, s.read_i64_le(p + 16)))
+      2 => Connected(made(res, s.read_i64_le(p + 16)))
+      3 => Received(self.conn_of(obj), buf, count(res))
       9 => {
         more = more + 1
-        Received(Conn::{ h: target }, buf, count(res))
+        Received(self.conn_of(obj), buf, count(res))
       }
-      4 => Sent(Conn::{ h: target }, buf, nothing(res))
-      5 => Read(File::{ h: target }, at, buf, count(res))
-      6 => Wrote(File::{ h: target }, at, buf, nothing(res))
-      7 => Synced(File::{ h: target }, nothing(res))
+      4 => Sent(self.conn_of(obj), buf, nothing(res))
+      5 => Read(self.file_of(obj), at, buf, count(res))
+      6 => Wrote(self.file_of(obj), at, buf, nothing(res))
+      7 => Synced(self.file_of(obj), nothing(res))
       _ => Elapsed(nothing(res))
     }
     out.push(Done::{ op: Op::{ h: s.read_i64_le(p + 32), batch: self.h }, tag: s.read_i64_le(p + 40), event: event })
@@ -955,7 +1072,7 @@ pub fn Fake::io(self : Fake) -> Io {
   self.io
 }
 
-fn made(what : String, h : Int64) -> Int64 {
+fn scripted(what : String, h : Int64) -> Int64 {
   match handle(h) {
     Ok(h) => h
     Err(e) => panic("aio: Fake::" + what + ": " + e.message())
@@ -965,7 +1082,7 @@ fn made(what : String, h : Int64) -> Int64 {
 /// Each `recv` takes from the next piece only (short reads); after the last one the peer has finished.
 /// Sending fails with a lost connection after `send_limit` bytes.
 pub fn Fake::conn(self : Fake, incoming : Array[Feed], send_limit~ : Int = -1) -> Conn {
-  let h = made("conn", unsafe { pion_aio_fake_conn(self.io.h, send_limit) })
+  let h = scripted("conn", unsafe { pion_aio_fake_conn(self.io.h, send_limit) })
   for f in incoming {
     let none = Bytes::new(0)
     let (kind, data, err) = match f {
@@ -975,20 +1092,20 @@ pub fn Fake::conn(self : Fake, incoming : Array[Feed], send_limit~ : Int = -1) -
     }
     let r = unsafe { pion_aio_fake_feed(self.io.h, h, kind, bytes_data_ptr(data), data.length(), err) }
     let _ = data.length()
-    let _ = made("conn", r.to_int64())
+    let _ = scripted("conn", r.to_int64())
   }
   Conn::{ h: h }
 }
 
 /// Gives these connections or errors one by one, then `Closed`.
 pub fn Fake::listener(self : Fake, clients : Array[Result[Conn, IoError]]) -> Listener {
-  let h = made("listener", unsafe { pion_aio_fake_listener(self.io.h) })
+  let h = scripted("listener", unsafe { pion_aio_fake_listener(self.io.h) })
   for c in clients {
     let (conn, err) = match c {
       Ok(c) => (c.h, 0)
       Err(e) => (0L, code_of(e))
     }
-    let _ = made("listener", unsafe { pion_aio_fake_client(self.io.h, h, conn, err) }.to_int64())
+    let _ = scripted("listener", unsafe { pion_aio_fake_client(self.io.h, h, conn, err) }.to_int64())
   }
   Listener::{ h: h }
 }
@@ -998,7 +1115,7 @@ pub fn Fake::listener(self : Fake, clients : Array[Result[Conn, IoError]]) -> Li
 pub fn Fake::file(self : Fake, content : Bytes, bad_at~ : Int64 = -1L) -> File {
   let h = unsafe { pion_aio_fake_file(self.io.h, bytes_data_ptr(content), content.length(), bad_at) }
   let _ = content.length()
-  File::{ h: made("file", h) }
+  File::{ h: scripted("file", h) }
 }
 
 fn Fake::copy_of(self : Fake, h : Int64) -> Bytes {
@@ -1022,7 +1139,9 @@ pub fn Fake::content(self : Fake, f : File) -> Bytes {
   self.copy_of(f.h)
 }
 
-/// Whether a connection was not closed yet: a test asks it to find one that was forgotten.
+/// Whether a connection was not closed yet: a test asks it to find one that was forgotten. One that came out of an accept
+/// closes when the code under test has let go of it, though the test still has what `Fake::conn` gave. One that the test
+/// hands over itself stays open until `Io::close`.
 pub fn Fake::is_open(_self : Fake, c : Conn) -> Bool {
   unsafe { pion_aio_is_open(c.h) } != 0
 }

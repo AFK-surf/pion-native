@@ -6,8 +6,9 @@ One interface for sockets, files and tasks, with exchangeable implementations, a
 an `Io` and never asks how it works.
 
 **What io_uring, epoll, kqueue and IOCP do here today is [`Batch`](#batch) alone.** Ordinary calls (`io.recv(c, buf)`) and tasks are
-the same on every backend: a call that has to wait blocks its thread, and each task is a thread. Another backend changes
-neither their speed nor how many tasks a machine can hold. For thousands of connections write a batch.
+the same on all of these: a call that has to wait blocks its thread, and each task is a thread. Another one of them changes
+neither their speed nor how many tasks a machine can hold. For thousands of connections write a batch. The one exception
+is an experiment, [`Fibers`](#fibers-an-experiment).
 
 ## Start here
 
@@ -67,9 +68,10 @@ let scripted = aio::Fake::new().io() // or a test writes down what happens
 | `Iocp` | the I/O completion port of Windows for batches, and a thread pool for files |
 | `Threads` | a thread for every operation that waits |
 | `Single` | the calling thread alone; nothing runs in the background |
+| `Fibers` | an experiment on Linux: many tasks on one thread, and io_uring for everything that waits |
 | `Fake` | no kernel, no network, no disk: the test decides what arrives and what finishes first |
 
-Linux has `Uring` and `Epoll`, macOS and iOS have `Kqueue`, Windows (10 and later) has `Iocp`, and all of them have
+Linux has `Uring`, `Epoll` and `Fibers` (x86-64 and arm64), macOS and iOS have `Kqueue`, Windows (10 and later) has `Iocp`, and all of them have
 `Threads` and `Single`; asking for one of another system answers `Unsupported`. On Android the package builds and every
 `Io::open` answers that; `Fake::new` panics there and says so. A program cannot plug in an implementation of its own yet.
 
@@ -129,8 +131,8 @@ fn echo(io : aio::Io, c : aio::Conn) -> Unit {
 - `blocking(f)` is for calls that block or need a deep stack (SQLite, FFmpeg), `check()` for long computations. Use
   them now: today they cost nothing, and they keep a program right when tasks are no longer threads.
 
-**Today each task is a thread.** `tasks~` (1024 unless you say otherwise) limits how many run at once. For thousands
-of connections use a batch.
+**Today each task is a thread**, except with `Fibers`. `tasks~` (1024 unless you say otherwise) limits how many run at
+once. For thousands of connections use a batch.
 
 ## Batch
 
@@ -203,6 +205,105 @@ aio::Event::Sent(c, buf, sent) => {
   waiting for ever. The compiler does not notice a buffer that was forgotten.
 - A second receive on the same connection meanwhile is refused (`Invalid`).
 - After `cancel` or `close`, what was received by then still comes, then the end.
+
+## Fibers, an experiment
+
+```pion
+let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
+```
+
+With this line the server above, not a word of it changed, holds thousands of clients on one thread, and io_uring does all
+its waiting. Every task has a stack of its own and stays on the thread that opened its group. While it waits, others run:
+in a call of this library, and also in Pion's own `Channel`, `Mutex`, `scope` and `sleep_ms`. `Auto` never takes it, and it
+may change or go. What to know before you try it:
+
+- **One thread does all the work of a group.** Two tasks never compute at the same time; for that open groups on several
+  threads (`spawn`), each with tasks of its own.
+- **Whoever does not wait holds up the others**: a long computation (`io.check()` in it lets them go on), and a C library
+  that sleeps, SQLite for instance. Give that a thread (`spawn`) and wait for the answer on a `Channel`; `blocking` does not
+  help yet. When one task has kept its thread for 5 seconds, a line on stderr says so.
+- A `#thread_local` value belongs to the thread, so its tasks share it, as they share what a C library keeps there.
+- Another task may run wherever yours waits. A `Mutex` keeps them out all the same.
+- A task has 8 MiB of stack, as a thread does, and only what it used takes memory. One that needs more ends the program with
+  a message that says so, unless the program handles `SIGSEGV` itself. A single C function whose own variables take more than
+  1 MiB may step over the guard below the stack and write into something else, as on any thread.
+- A `Mutex` that somebody took while no `Io` with `Fibers` was open, and still has, is one this library knows nothing of: a
+  task that wants it keeps its thread asleep until it is free. Open the `Io` first.
+- Files: a read that the page cache can answer and a write of up to 64 KiB through the cache are done at once, since the ring
+  takes some ten times as long for a small write. Everything else waits in the ring. The system may keep a write waiting when
+  too much is not on the disk yet; when that kept the thread for more than 1 ms, twice in a row, writes go through the ring
+  for a hundred times as long, then it tries again.
+- Every task takes two mappings, of which Linux gives a process 65530 (`vm.max_map_count`): about 32,000 tasks. One too
+  many is refused with `Os(12)`.
+- A read or write of a file goes on to its end when its task is canceled, as with threads.
+- If io_uring itself fails, the program ends: the kernel may still be writing to what the tasks gave it.
+- AddressSanitizer and ThreadSanitizer have to be told of each change of the stack. That is done where the C part is built
+  with one of them (GCC's `-fsanitize=address` or `thread`), and nothing is known of other such tools.
+- **It needs `pionc` to link the program.** Pion's own waits come to this library through the linker (`--wrap`, in this package's
+  `pion.toml`). A program that something else links gets `Unsupported` from `open`. In every Linux program with this package,
+  a call of a `Channel` or `Mutex` takes 2 to 4 ns more because of that, also without `Fibers`.
+
+### What was measured of `Fibers`
+
+On Linux only, as [below](#what-was-measured): three idle machines of GitHub for each of two kernels, one core for the server
+unless a row says two, everything on the loopback, medians of nine rounds. The same echo server, written in Pion, on `Fibers`, on `Threads` and as a `Batch`, and
+one written in Zig. The clock starts when all clients were taken and answered once. Processor time for one answer, against
+a loop over epoll by hand in C; clients that answer at once keep the core busy, in the last two rows they send 40,000
+messages a second:
+
+| Connections | Linux | `Fibers` | `Threads` | `Batch`, `recv`, `Uring` | Zig 0.17.1 `Threaded` | Zig 0.18-dev `Evented` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 100 | 7.0 | 10% less | **75% more** | the same | **45% more** | **19% more** |
+| 100 | 6.8 | 7% less | **79% more** | 3% less | **77% more** | 8% more |
+| 5000 | 7.0 | 7% more | **80% more** | the same | **56% more** | **51% more** |
+| 5000 | 6.8 | 7% more | **56% more** | 6% more | **39% more** | **33% more** |
+| 5000, not busy all the time | 7.0 | **15% more** | **57% more** | **12% more** | **39% more** | **21% more** |
+| 5000, not busy all the time | 6.8 | 1% more | **56% more** | 7% more | **45% more** | **12% more** |
+
+With 5000 clients who talk without a pause:
+
+| 5000 connections | Linux | By hand | `Fibers` | `Threads` | `Batch`, `recv`, `Uring` | Zig 0.17.1 `Threaded` | Zig 0.18-dev `Evented` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| One core, answers a second | 7.0 | 99,000 | 92,000 | 55,000 | 98,000 | 63,000 | 64,000 |
+| One core, answers a second | 6.8 | 81,000 | 75,000 | 52,000 | 76,000 | 58,000 | 59,000 |
+| One core, the slowest 1% | 7.0 | 52 ms | 56 ms | 180 ms | 52 ms | 181 ms | 81 ms |
+| One core, the slowest 1% | 6.8 | 63 ms | 68 ms | 222 ms | 67 ms | 1201 ms | 88 ms |
+| Two cores, answers a second | 7.0 |  | 121,000 | 110,000 |  | 116,000 | 142,000 |
+| Two cores, answers a second | 6.8 |  | 111,000 | 108,000 |  | 122,000 | 131,000 |
+| Memory, page tables too | 7.0 | 2 MB | 65 MB | 113 MB | 29 MB | 1332 MB | 80 MB |
+| Memory, page tables too | 6.8 | 2 MB | 65 MB | 113 MB | 29 MB | 1332 MB | 80 MB |
+
+Processor time for 4 KB of a file, through the page cache unless it says `direct`:
+
+| 4 KB each, µs | Linux | `pread`, `pwrite` | `Fibers` | `Threads` | Zig 0.17.1 `Threaded` | Zig 0.18-dev `Evented` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Read, in memory, one at a time | 7.0 | 0.6 | 0.9 | 0.8 | 0.7 | 1.1 |
+| Read, in memory, one at a time | 6.8 | 0.9 | 1.1 | 1.0 | 1.0 | 1.3 |
+| Read, in memory, 32 at a time | 7.0 | 0.9 | 0.9 | 1.0 | 1.0 | 1.1 |
+| Read, in memory, 32 at a time | 6.8 | 1.4 | 1.1 | 1.6 | 1.5 | 1.7 |
+| Write, one at a time | 7.0 | 3.5 | 3.5 | 3.3 | 3.2 | 16.5 |
+| Write, one at a time | 6.8 | 1.4 | 1.4 | 1.4 | 1.5 | 16.7 |
+| Write, 32 at a time | 7.0 | 12.7 | 3.5 | 12.9 | 13.0 | 13.9 |
+| Write, 32 at a time | 6.8 | 5.7 | 1.5 | 5.7 | 5.6 | 6.8 |
+| `direct` read, 32 at a time | 7.0 | 8.0 | 3.7 | 8.3 | 8.1 | 6.1 |
+| `direct` read, 32 at a time | 6.8 | 11.7 | 5.0 | 12.6 | 11.5 | 9.0 |
+| `direct` write, 32 at a time | 7.0 | 9.3 | 3.7 | 8.9 | 9.0 | 5.6 |
+| `direct` write, 32 at a time | 6.8 | 14.9 | 3.8 | 13.0 | 14.7 | 7.7 |
+
+Where it loses:
+
+- **More than one core.** A group is one thread, and one server can do no more than that. Zig's `Evented` spreads its
+  tasks over the cores: with 100 clients on two cores it gives some 1.7 times as many answers. The same goes for reads
+  from memory: 32 tasks share one core, where 32 threads use them all.
+- **Against a loop by hand** it takes some 7% more with 5000 busy clients, up to 15% more when they are not busy, and
+  some 13 KB for each client where that takes nothing.
+- **One small read from memory** costs 0.2 to 0.3 µs more than `pread`, which is a sixth on Linux 6.8 and two fifths
+  on 7.0.
+- One round differs from the next by 10 to 20%, so a few percent mean nothing. On Linux 6.8 the 7% more with 5000 busy clients
+  are the middle of rounds from 10% less to 59% more; the three machines by themselves gave 6, 6 and 24% more.
+
+Zig's `Evented` of the development version 0.18.0-dev.2015 cannot listen yet; an ordinary thread took the clients for it. That
+of the releases 0.17.0 and 0.17.1 does not compile on Linux.
 
 ## What every implementation guarantees
 
@@ -335,6 +436,8 @@ C part was compiled, for devices and for the simulator; nothing ever ran there, 
 
 ## Limits
 
+What only `Fibers` has is [above](#fibers-an-experiment).
+
 - `ops` is 1 to 32000 a batch, `tasks` 1 to 32768 an `Io`.
 - A process has 65535 handles at most, for everything together: connections, listeners, files, tasks, batches and `Io`s.
   A connection with a task of its own takes two. With none left, everything that opens something answers `Os(23)`
@@ -343,7 +446,7 @@ C part was compiled, for devices and for the simulator; nothing ever ran there, 
 - The address of the peer cannot be asked for yet, nor can only the sending side of a connection be closed.
 - Direct calls take `timeout_ms`; a single operation of a batch has no limit of time: use `timer` and `cancel`.
 - A cancel, and the end of an `Io`, wake what waits in a call of this library, not a task that waits on a `Channel` or a
-  `Mutex` of its own.
+  `Mutex` of its own (nor with `Fibers`).
 - A `Batch` belongs to the thread that opened it. `Io`, `Conn`, `Listener` and `File` may go to any thread.
 - Do not let another thread change a `Bytes` while a call works on it, for instance through a global. The compiler
   refuses the usual ways to do that, but not this one.
@@ -351,7 +454,7 @@ C part was compiled, for devices and for the simulator; nothing ever ran there, 
   address only.
 - With `direct=true` (past the page cache), positions, lengths and buffers have to be aligned to 512 bytes, else
   `Invalid`. The buffers of a batch are, from 512 bytes up (whatever `buf_size` is); a `Bytes` of your own may not be.
-- A task that waits holds one `eventfd` (on macOS a kqueue, on Windows an event), so count two descriptors for each connection that has a task. On macOS a listener has a second descriptor too.
+- A task that waits holds one `eventfd` (none with `Fibers`; on macOS a kqueue, on Windows an event), so count two descriptors for each connection that has a task. On macOS a listener has a second descriptor too.
 - When io_uring itself fails under a batch, `wait` gives what had finished, then that error every time: close the batch
   and open another.
 
@@ -361,6 +464,8 @@ C part was compiled, for devices and for the simulator; nothing ever ran there, 
 sh scripts/c-suite.sh aio                 # C11 suite on every backend: -O2 -Werror, ASan+UBSan, TSan
 pionc test --json packages/aio            # the Pion side, on the fake
 pionc run packages/aio/e2e/threads        # one program on every implementation
+pionc run packages/aio/e2e/least          # a program with next to nothing of Pion's runtime in it
+pionc run packages/aio/e2e/fibers         # what `Fibers` has to keep: counts, locks, stacks, 10,000 tasks again and again
 pionc run packages/aio/e2e/docs           # API.md and the examples here against the code
 ```
 

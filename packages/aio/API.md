@@ -24,6 +24,8 @@ pub enum Backend {
   Threads
   /// The calling thread alone: nothing runs in the background.
   Single
+  /// An experiment, on Linux only (x86-64 and arm64): tasks that are no threads, and io_uring for direct calls too. Read what the README says of it first.
+  Fibers
   /// `Fake`. `Io::info` tells it; only `Fake::new` opens one.
   Scripted
 }

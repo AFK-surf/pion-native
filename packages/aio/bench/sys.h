@@ -32,7 +32,7 @@ typedef struct {
   struct io_uring_cqe *cqes;
   unsigned tail, sent;
 } ring;
-static int ring_open(ring *r, unsigned n) {
+static inline int ring_open(ring *r, unsigned n) {
   struct io_uring_params p;
   memset(&p, 0, sizeof p);
   p.flags = IORING_SETUP_CLAMP | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE;
@@ -57,7 +57,7 @@ static int ring_open(ring *r, unsigned n) {
   for (unsigned i = 0; i < r->sqn; i++) r->sqa[i] = i;
   return 0;
 }
-static int ring_enter(ring *r, unsigned want) {
+static inline int ring_enter(ring *r, unsigned want) {
   atomic_store_explicit((_Atomic unsigned *)r->sqt, r->tail, memory_order_release);
   unsigned n = r->tail - r->sent;
   int k = (int)syscall(__NR_io_uring_enter, r->fd, n, want, IORING_ENTER_GETEVENTS, 0, 0);
@@ -65,7 +65,7 @@ static int ring_enter(ring *r, unsigned want) {
   r->sent += (unsigned)k;
   return k;
 }
-static struct io_uring_sqe *ring_sqe(ring *r) {
+static inline struct io_uring_sqe *ring_sqe(ring *r) {
   while (r->tail - r->sent >= r->sqn) {
     int k = ring_enter(r, 0);
     if (k < 0 && k != -EINTR) return 0;
@@ -74,11 +74,11 @@ static struct io_uring_sqe *ring_sqe(ring *r) {
   memset(s, 0, sizeof *s);
   return s;
 }
-static unsigned ring_ready(ring *r) {
+static inline unsigned ring_ready(ring *r) {
   return atomic_load_explicit((_Atomic unsigned *)r->cqt, memory_order_acquire) - *r->cqh;
 }
-static struct io_uring_cqe *ring_peek(ring *r, unsigned i) { return &r->cqes[(*r->cqh + i) & r->cqm]; }
-static void ring_seen(ring *r, unsigned n) {
+static inline struct io_uring_cqe *ring_peek(ring *r, unsigned i) { return &r->cqes[(*r->cqh + i) & r->cqm]; }
+static inline void ring_seen(ring *r, unsigned n) {
   atomic_store_explicit((_Atomic unsigned *)r->cqh, *r->cqh + n, memory_order_release);
 }
 static inline int64_t now_ns(void) {

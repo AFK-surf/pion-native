@@ -18,7 +18,9 @@ The programs behind the numbers in the package's README. Linux only, and everyth
 
 `load` prints requests a second, the median and the 99th percentile, the server's CPU load, its CPU time for a
 request, TCP segments and late acknowledgements for a request, its memory, page tables and threads, and after how many
-milliseconds half and all of the connections had their first answer. `file` prints MB/s, reads a second and CPU time for
+milliseconds half and all of the connections had their first answer, how many had one when the measuring began (`in`), how
+many got none while it lasted (`none`), and the slowest answer. `HOLD=30000` lets nobody ask twice until everybody was
+answered once, or 30 s are over: without it a server that takes its clients slowly is measured with fewer of them. `file` prints MB/s, reads a second and CPU time for
 a read; the three numbers behind them (system calls, instructions in the program and in the kernel) are -1 where `perf`
 is not allowed.
 

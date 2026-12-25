@@ -109,8 +109,24 @@ run_aio() {
   # Where the system lets no thread start. Linux alone counts threads there.
   if [ "$(uname -s)" = Linux ]; then
     "$PIONC" build -o "$DIR/e2e-aio" packages/aio/e2e/threads &&
-      PION_AIO_NO_THREADS=1 prlimit --nproc=1 "$DIR/e2e-aio"
+      PION_AIO_NO_THREADS=1 prlimit --nproc=1 "$DIR/e2e-aio" &&
+      aio_fibers
   fi
+}
+
+# The tasks that are no threads, and how a program ends that asks too much of them.
+aio_fibers() {
+  f="$DIR/e2e-fibers"
+  "$PIONC" run packages/aio/e2e/least || return 1
+  "$PIONC" build -o "$f" packages/aio/e2e/fibers || return 1
+  PION_AIO_FIBERS_DO=stall "$f" >"$f.stall" 2>&1 & # takes 7 s, asleep
+  stall=$!
+  "$f" && PION_AIO_FIBERS_DO=fits "$f" || return 1
+  if (ulimit -c 0; PION_AIO_FIBERS_DO=deep "$f" >"$f.deep" 2>&1); then echo "deep: did not end"; return 1; fi
+  grep "needs more stack" "$f.deep" || { cat "$f.deep"; return 1; }
+  if (ulimit -c 0; PION_AIO_FIBERS_DO=panic "$f" >"$f.panic" 2>&1); then echo "panic: did not end"; return 1; fi
+  grep "on purpose" "$f.panic" || { cat "$f.panic"; return 1; }
+  wait "$stall" && grep "held up its thread" "$f.stall" || { cat "$f.stall"; return 1; }
 }
 
 # What Android links has every function that the package calls.

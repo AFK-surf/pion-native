@@ -2,12 +2,11 @@
 // load <port> <connections> <seconds> <server cpus> <client cpus> <client threads> -- <server> <arguments...>
 #include "sys.h"
 
-#include "ctr.h"
 #include <sched.h>
 #include <signal.h>
 #include <sys/wait.h>
 enum { M = 64 };
-static atomic_int phase, answered;
+static atomic_int phase, answered, held; // held: who was answered once waits until everybody was
 static _Atomic int64_t t_half, t_all;
 static int port, conns, nthr;
 static cpu_set_t ccpu;
@@ -20,7 +19,7 @@ typedef struct {
   int ep;
   int *fds;
   int64_t *t0;
-  char *seen;
+  char *seen, *got;
 } th;
 static void cpus(const char *s, cpu_set_t *c) {
   CPU_ZERO(c);
@@ -46,9 +45,24 @@ static void *client(void *v) {
   int *q = calloc((size_t)conns + 1, 4);
   int qh = 0, ql = 0;
   int64_t next = now_ns();
+  int was = atomic_load(&held);
   while (atomic_load(&phase) < 2) {
     int k = epoll_wait(t->ep, ev, 256, ql ? 0 : 100);
     int on = atomic_load(&phase) == 1;
+    if (was && !atomic_load(&held)) {
+      was = 0;
+      next = now_ns();
+      for (int i = 0; i < t->n; i++) {
+        if (t->seen[i] != 2) continue;
+        t->seen[i] = 1;
+        if (rate) {
+          q[(qh + ql++) % (conns + 1)] = i;
+          continue;
+        }
+        t->t0[i] = now_ns();
+        if (write(t->fds[i], b, M) != M) DIE("write");
+      }
+    }
     for (int j = 0; j < k; j++) {
       int i = ev[j].data.fd;
       ssize_t n = read(t->fds[i], b, M);
@@ -63,7 +77,12 @@ static void *client(void *v) {
         int a = atomic_fetch_add(&answered, 1) + 1;
         if (a == conns / 2) atomic_store(&t_half, now);
         if (a == conns) atomic_store(&t_all, now);
+        if (was) {
+          t->seen[i] = 2;
+          continue;
+        }
       }
+      if (on) t->got[i] = 1;
       if (on) t->lat[t->done++ & (cap - 1)] = (uint32_t)(now - t->t0[i]);
       if (rate) {
         q[(qh + ql++) % (conns + 1)] = i;
@@ -73,7 +92,7 @@ static void *client(void *v) {
       if (write(t->fds[i], b, M) != M) DIE("write");
     }
     int64_t now = now_ns();
-    if (rate) {
+    if (rate && !was) {
       if (next < now - 5000000) next = now - 5000000;
       while (ql && next <= now) {
         int i = q[qh];
@@ -178,8 +197,6 @@ int main(int c, char **v) {
     _exit(127);
   }
   srvpid = pid;
-  ctr_open(pid);
-  double r0[3], r1[3];
   close(pp[0]);
   if (write(pp[1], "x", 1) != 1) DIE("pipe");
   close(pp[1]);
@@ -191,6 +208,7 @@ int main(int c, char **v) {
     t[i].fds = calloc((size_t)conns, 4);
     t[i].t0 = calloc((size_t)conns, 8);
     t[i].seen = calloc((size_t)conns, 1);
+    t[i].got = calloc((size_t)conns, 1);
     t[i].ep = epoll_create1(0);
   }
   int64_t conn0 = 0;
@@ -215,6 +233,8 @@ int main(int c, char **v) {
   int base = getenv("BASE") ? atoi(getenv("BASE")) : 0;
   int64_t begin = now_ns();
   fprintf(stderr, "BEGIN %.1f connect %.1f\n", begin / 1e6, (begin - conn0) / 1e6);
+  int hold = getenv("HOLD") ? atoi(getenv("HOLD")) : 0;
+  atomic_store(&held, hold > 0);
   pthread_t p[64];
   for (int i = 0; i < nthr; i++) pthread_create(&p[i], 0, client, &t[i]);
   pthread_t q[3];
@@ -224,21 +244,26 @@ int main(int c, char **v) {
     T = t;
     for (long i = 0; i < 3; i++) pthread_create(&q[i], 0, late, (void *)i);
   }
+  for (; hold > 0 && atomic_load(&answered) < conns; hold -= 10) usleep(10000);
+  atomic_store(&held, 0);
   usleep(getenv("WARM") ? atoi(getenv("WARM")) * 1000 : 300000);
   clockid_t ck;
   if (clock_getcpuclockid(pid, &ck)) DIE("clock");
   int64_t w0 = now_ns(), c0 = cpu_ns(ck);
   double n0[3], n1[3];
   net(n0);
+  int came = atomic_load(&answered);
   atomic_store(&phase, 1);
   usleep((useconds_t)(secs * 1e6));
   atomic_store(&phase, 2);
   int64_t w1 = now_ns(), c1 = cpu_ns(ck);
   net(n1);
   uint64_t done = 0, nl = 0;
+  int none = conns;
   for (int i = 0; i < nthr; i++) {
     pthread_join(p[i], 0);
     done += t[i].done;
+    for (int j = 0; j < conns; j++) none -= t[i].got[j];
     nl += t[i].nlat;
   }
   uint32_t *all = malloc((nl + 1) * 4);
@@ -259,9 +284,9 @@ int main(int c, char **v) {
   }
   printf("rps %.0f p50us %.0f p99us %.0f cpu%% %.0f ns/req %.0f segs/req %.2f "
          "delack/req %.3f rssK %ld pteK %ld thr %ld "
-         "half %.0f all %.0f\n",
+         "half %.0f all %.0f in %d none %d maxus %.0f\n",
          done / ((w1 - w0) / 1e9), all[nl / 2] / 1e3, all[nl * 99 / 100] / 1e3, 100.0 * (c1 - c0) / (w1 - w0),
          (double)(c1 - c0) / done, (n1[0] - n0[0]) / done, (n1[1] - n0[1]) / done, rss, pte, nt,
-         t_half ? (t_half - begin) / 1e6 : -1, t_all ? (t_all - begin) / 1e6 : -1);
+         t_half ? (t_half - begin) / 1e6 : -1, t_all ? (t_all - begin) / 1e6 : -1, came, none, nl ? all[nl - 1] / 1e3 : -1);
   return 0;
 }

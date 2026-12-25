@@ -191,6 +191,7 @@ libs_for() {
   case "$1" in
     sqlite) echo "-lsqlite3 -lpthread" ;;
     opus) echo "-lm -lpthread" ;;
+    aio) echo "-lm -lpthread" ;;
     zstd) echo "$ZSTD_FLAGS -lpthread" ;;
     ffmpeg) echo "$FFMPEG_FLAGS -lm -lpthread$(on_darwin "" " -ldl")" ;;
     keyring) echo "$(on_darwin "-framework Security -framework CoreFoundation" -ldl) -lpthread" ;;

@@ -9,6 +9,22 @@ description = "One IO interface for sockets, files and tasks over io_uring, epol
 [link.linux]
 c_sources = ["native/pion_aio.c"]
 libs = ["pthread"]
+# What Pion waits with goes through `native/pion_aio_waits.h`, for `Backend::Fibers`.
+flags = [
+  "-Wl,--wrap=pion_chan_send",
+  "-Wl,--wrap=pion_chan_try_send",
+  "-Wl,--wrap=pion_chan_recv",
+  "-Wl,--wrap=pion_chan_recv_timeout",
+  "-Wl,--wrap=pion_chan_try_drain",
+  "-Wl,--wrap=pion_chan_close",
+  "-Wl,--wrap=pion_mutex_lock",
+  "-Wl,--wrap=pion_mutex_set",
+  "-Wl,--wrap=pion_mutex_set_and_unlock",
+  "-Wl,--wrap=pion_mutex_unlock",
+  "-Wl,--wrap=pion_scope_spawn",
+  "-Wl,--wrap=pion_scope_end",
+  "-Wl,--wrap=pion_sleep_ms",
+]
 
 [link.macos]
 c_sources = ["native/pion_aio.c"]

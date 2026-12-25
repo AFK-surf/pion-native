@@ -479,7 +479,7 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
       io_println(w, name + ": left out, " + e.message())
       if e == aio::IoError::Unsupported {
         // of another system
-        return backend == aio::Backend::Uring || backend == aio::Backend::Epoll || backend == aio::Backend::Kqueue || backend == aio::Backend::Iocp
+        return backend != aio::Backend::Auto && backend != aio::Backend::Threads && backend != aio::Backend::Single
       }
       return backend == aio::Backend::Uring && env_get(w, "PION_AIO_REQUIRE_URING") != Some("1")
     }
@@ -532,6 +532,7 @@ pub fn main(world : World) -> Int {
     (aio::Backend::Iocp, "iocp"),
     (aio::Backend::Threads, "threads"),
     (aio::Backend::Single, "single"),
+    (aio::Backend::Fibers, "fibers"),
   ] {
     let (backend, name) = b
     ok = run(world, backend, name, dir) && ok

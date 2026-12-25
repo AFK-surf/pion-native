@@ -759,6 +759,7 @@ typedef struct decoder {
     int done;  // every frame was given
     AVCodecContext *ctx;
     int64_t next_us; // where the next frame starts if it does not say
+    AVRational rate; // cached video frame rate for frames without a duration
 
     // Of sound: into the caller's samples.
     SwrContext *swr;
@@ -3443,6 +3444,109 @@ int32_t pion_ffmpeg_reader_light(int64_t h, int32_t index, int64_t *light) {
     return st;
 }
 
+static int cmp_i64(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+// `av_guess_frame_rate` picks the greatest common divisor of packet intervals, so a few uneven
+// intervals at splice seams turn a 30 fps indexed stream into 60, 120 or 240 fps. When the
+// guessed rate exceeds `avg_frame_rate` by more than 25% on a stream with a complete packet index
+// and at least 90% of sampled intervals lie within +/-10% of the median, report the inverse of
+// those in-band intervals' mean (if it differs from the guess by at least 5%), snapping to a
+// standard rate when within 0.05% so millisecond-quantized streams report clean rationals.
+// Genuine VFR streams (<90% in band) and incomplete indexes (Matroska Cues, fragmented MP4)
+// stay unchanged.
+static AVRational stream_frame_rate(AVFormatContext *fmt, AVStream *st) {
+    AVRational rate = av_guess_frame_rate(fmt, st, NULL);
+    if (rate.num <= 0 || rate.den <= 0 || st->avg_frame_rate.num <= 0 || st->avg_frame_rate.den <= 0) {
+        return rate;
+    }
+    double guessed = av_q2d(rate);
+    double avg = av_q2d(st->avg_frame_rate);
+    if (guessed <= avg * 1.25 || st->time_base.num <= 0 || st->time_base.den <= 0 || st->nb_frames <= 0) {
+        return rate;
+    }
+    int n = avformat_index_get_entries_count(st);
+    if (n < 3 || (int64_t)n < st->nb_frames) {
+        return rate;
+    }
+    int pairs = n - 1;
+    int samples = pairs > 4096 ? 4096 : pairs;
+    int64_t *deltas = malloc((size_t)samples * sizeof(*deltas));
+    if (deltas == NULL) {
+        return rate;
+    }
+    int m = 0;
+    for (int k = 0; k < samples; k++) {
+        int i = samples == pairs ? k : (int)(((int64_t)k * pairs) / samples);
+        const AVIndexEntry *e0 = avformat_index_get_entry(st, i);
+        const AVIndexEntry *e1 = avformat_index_get_entry(st, i + 1);
+        if (e0 != NULL && e1 != NULL && e0->timestamp != AV_NOPTS_VALUE && e1->timestamp != AV_NOPTS_VALUE) {
+            int64_t dt = e1->timestamp - e0->timestamp;
+            if (dt > 0) {
+                deltas[m++] = dt;
+            }
+        }
+    }
+    if (m == 0 || (int64_t)m * 10 < (int64_t)samples * 9) {
+        free(deltas);
+        return rate;
+    }
+    qsort(deltas, (size_t)m, sizeof(*deltas), cmp_i64);
+    double med = (m & 1) != 0 ? (double)deltas[m / 2] : 0.5 * ((double)deltas[m / 2 - 1] + (double)deltas[m / 2]);
+    double lo = med * 0.9, hi = med * 1.1;
+    int in_band = 0;
+    int64_t sum = 0;
+    int sum_ok = 1;
+    double sum_d = 0;
+    for (int i = 0; i < m; i++) {
+        double v = (double)deltas[i];
+        if (v >= lo && v <= hi) {
+            in_band++;
+            sum_d += v;
+            if (sum_ok && deltas[i] <= INT64_MAX - sum) {
+                sum += deltas[i];
+            } else {
+                sum_ok = 0;
+            }
+        }
+    }
+    free(deltas);
+    if (in_band <= 0 || (int64_t)in_band * 10 < (int64_t)samples * 9 || sum_d <= 0) {
+        return rate;
+    }
+    AVRational out = {0, 1};
+    if (sum_ok && sum > 0 && sum <= INT64_MAX / st->time_base.num) {
+        av_reduce(&out.num, &out.den, (int64_t)in_band * (int64_t)st->time_base.den,
+                  sum * (int64_t)st->time_base.num, 1000000);
+    } else {
+        out = av_d2q(((double)in_band * (double)st->time_base.den) / (sum_d * (double)st->time_base.num), 1000000);
+    }
+    if (out.num <= 0 || out.den <= 0) {
+        return rate;
+    }
+    double est = av_q2d(out);
+    if (fabs(est - guessed) / guessed < 0.05) {
+        return rate;
+    }
+    static const AVRational STD_RATES[] = {
+        {24000, 1001}, {24, 1}, {25, 1}, {30000, 1001}, {30, 1}, {48, 1},
+        {50, 1}, {60000, 1001}, {60, 1}, {120000, 1001}, {120, 1}, {240, 1},
+    };
+    double best_rel = 0.0005;
+    AVRational snapped = out;
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(STD_RATES); i++) {
+        double std_fps = av_q2d(STD_RATES[i]);
+        double rel = fabs(est - std_fps) / std_fps;
+        if (rel < best_rel) {
+            best_rel = rel;
+            snapped = STD_RATES[i];
+        }
+    }
+    return snapped;
+}
+
 int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char *codec, char *pixel_format) {
     if (info == NULL || codec == NULL || pixel_format == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
@@ -3461,7 +3565,7 @@ int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char 
     memset(info, 0, 15 * sizeof(*info));
     pixel_format[0] = 0;
     if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
-        AVRational rate = av_guess_frame_rate(r->fmt, st, NULL);
+        AVRational rate = stream_frame_rate(r->fmt, st);
         AVRational sar = av_guess_sample_aspect_ratio(r->fmt, st, NULL);
         info[0] = PION_FFMPEG_KIND_VIDEO;
         info[1] = par->width;
@@ -3634,9 +3738,11 @@ static void frame_times(reader_t *r, decoder_t *d, int64_t *pts, int64_t *dur) {
         int64_t ticks = *frame_ticks(r->frame);
         *dur = ticks > 0 ? near_us(ticks, st->time_base) : 0;
         if (*dur == 0) {
-            AVRational rate = av_guess_frame_rate(r->fmt, st, NULL);
-            if (rate.num > 0 && rate.den > 0) {
-                *dur = av_rescale(1000000, rate.den, rate.num);
+            if (d->rate.num == 0 && d->rate.den == 0) {
+                d->rate = stream_frame_rate(r->fmt, st);
+            }
+            if (d->rate.num > 0 && d->rate.den > 0) {
+                *dur = av_rescale(1000000, d->rate.den, d->rate.num);
             }
         }
     }

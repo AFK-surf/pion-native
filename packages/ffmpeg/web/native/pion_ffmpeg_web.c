@@ -318,6 +318,7 @@ typedef struct copied {
     int src_max_level;   // max source level_idc across all inputs
     int64_t bridge_dts_shift; // global DTS advance (in c->video->time_base ticks) matching max input B-frame reorder delay
     int64_t input_dts_extra;  // extra DTS advance for copied packets of the current input (= bridge_dts_shift - input shift)
+    AVRational rate;          // cached stream_frame_rate of the current input's video stream
     AVStream *video, *audio; // of the output
     int64_t run_start_us; // in the input
     int64_t run_end_us;   // in the input
@@ -2558,11 +2559,10 @@ static int is_mp4_eof_half_packet(const reader_t *r, const AVPacket *p) {
 }
 
 // Computes a video stream's B-frame reorder DTS advance (keyframe pts - dts) in `out_tb` ticks, or 0 if no reorder.
-static int64_t smart_video_dts_shift(AVFormatContext *fmt, AVStream *in, AVRational out_tb) {
+static int64_t smart_video_dts_shift(AVStream *in, AVRational fr, AVRational out_tb) {
     if (in == NULL) {
         return 0;
     }
-    AVRational fr = av_guess_frame_rate(fmt, in, NULL);
     int64_t est = in->codecpar->video_delay > 0 && fr.num > 0 && fr.den > 0
         ? av_rescale_q(in->codecpar->video_delay, (AVRational){fr.den, fr.num}, out_tb)
         : 0;
@@ -2645,7 +2645,7 @@ static int copy_video(job_t *j, AVPacket *p) {
     // next run so adjacent runs never round onto the same CFR frame tick (never done when B-frames may reorder).
     if (c->has_next_run && (!c->smart_video || c->copy_end_us == c->run_end_us) &&
         in->codecpar->video_delay == 0 && p->pts != AV_NOPTS_VALUE && p->dts == p->pts) {
-        AVRational fr = av_guess_frame_rate(j->r->fmt, (AVStream *)in, NULL);
+        AVRational fr = c->rate;
         if (fr.num > 0 && fr.den > 0) {
             int64_t half_frame = av_rescale_q(1, (AVRational){fr.den, fr.num}, US) / 2;
             if (half_frame > CUT_NEAR_US && half_frame < 50000) {
@@ -4199,6 +4199,7 @@ static int32_t open_file(job_t *j, int i) {
     j->moved_on = 0;
     j->skip = 0;
     j->video_index = -1;
+    j->copy.rate = (AVRational){0, 1};
     j->decode = j->copy.mode != 0 || (j->inputs[i] & PION_FFMPEG_INPUT_DECODE) != 0;
     int64_t rcfg[PION_FFMPEG_RCFG_CELLS] = {0};
     rcfg[PION_FFMPEG_RCFG_VIDEO] = j->want_video && !j->decode;
@@ -4227,17 +4228,20 @@ static int32_t open_file(job_t *j, int i) {
         if (j->video_index < 0) {
             st = PION_FFMPEG_E_JOIN_OPEN;
         } else {
-            const AVCodecParameters *vpar = j->r->fmt->streams[j->video_index]->codecpar;
+            AVStream *vst = j->r->fmt->streams[j->video_index];
+            const AVCodecParameters *vpar = vst->codecpar;
             if (vpar->codec_id != j->copy.video->codecpar->codec_id) {
                 st = PION_FFMPEG_E_JOIN_OPEN;
-            } else if (j->copy.smart_video) {
-                AVStream *vst = j->r->fmt->streams[j->video_index];
-                int rc = smart_extract_h264_sps_pps(&j->copy, vpar);
-                if (rc < 0) {
-                    st = rc == PION_FFMPEG_E_JOIN_OPEN ? rc : status_of(rc);
-                } else {
-                    int64_t sh = smart_video_dts_shift(j->r->fmt, vst, j->copy.video->time_base);
-                    j->copy.input_dts_extra = j->copy.bridge_dts_shift > sh ? j->copy.bridge_dts_shift - sh : 0;
+            } else {
+                j->copy.rate = stream_frame_rate(j->r->fmt, vst);
+                if (j->copy.smart_video) {
+                    int rc = smart_extract_h264_sps_pps(&j->copy, vpar);
+                    if (rc < 0) {
+                        st = rc == PION_FFMPEG_E_JOIN_OPEN ? rc : status_of(rc);
+                    } else {
+                        int64_t sh = smart_video_dts_shift(vst, j->copy.rate, j->copy.video->time_base);
+                        j->copy.input_dts_extra = j->copy.bridge_dts_shift > sh ? j->copy.bridge_dts_shift - sh : 0;
+                    }
                 }
             }
         }
@@ -4566,6 +4570,7 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
     if (c->video == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
+    c->rate = stream_frame_rate(j->r->fmt, j->r->fmt->streams[j->video_index]);
     if (c->smart_video) {
         if (id != AV_CODEC_ID_H264) {
             return PION_FFMPEG_E_BAD_ARG;
@@ -4578,7 +4583,7 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
         if (rc < 0) {
             return rc == PION_FFMPEG_E_JOIN_OPEN ? rc : status_of(rc);
         }
-        int64_t shift0 = smart_video_dts_shift(j->r->fmt, j->r->fmt->streams[j->video_index], c->video->time_base);
+        int64_t shift0 = smart_video_dts_shift(j->r->fmt->streams[j->video_index], c->rate, c->video->time_base);
         c->bridge_dts_shift = shift0;
         // Pre-scan all other joined inputs so every bridge SPS (including the very first run) uses the
         // global maximum reorder/DPB/level and DTS reorder shift across all inputs in the export.
@@ -4612,7 +4617,8 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
                     if (vst->codecpar->video_delay > c->video->codecpar->video_delay) {
                         c->video->codecpar->video_delay = vst->codecpar->video_delay;
                     }
-                    int64_t sh = smart_video_dts_shift(tmp->fmt, vst, c->video->time_base);
+                    AVRational other_fr = stream_frame_rate(tmp->fmt, vst);
+                    int64_t sh = smart_video_dts_shift(vst, other_fr, c->video->time_base);
                     if (sh > c->bridge_dts_shift) {
                         c->bridge_dts_shift = sh;
                     }

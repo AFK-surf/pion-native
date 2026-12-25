@@ -523,8 +523,10 @@ if (typeof VideoEncoder !== 'undefined') {
       let given = 0;
       super({
         output: (chunk, meta) => {
-          if (++given === armed.get('encoder')?.after) {
-            take('encoder');
+          given++;
+          const encFault = armed.get('encoder');
+          if (encFault !== undefined && given === encFault.after) {
+            if (!encFault.always) take('encoder');
             this.close();
             return error(new DOMException('Encoding error.', 'EncodingError'));
           }
@@ -571,8 +573,9 @@ if (typeof VideoEncoder !== 'undefined') {
     }
 
     configure(config) {
-      if (armed.get('encoder')?.after === 0) {
-        take('encoder');
+      const encFault = armed.get('encoder');
+      if (encFault !== undefined && encFault.after === 0) {
+        if (!encFault.always) take('encoder');
         throw new DOMException('Not now.', 'NotSupportedError');
       }
       const fault = armed.get('reorder');

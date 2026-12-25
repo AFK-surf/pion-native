@@ -363,7 +363,7 @@ const ops = {
         // The browser said it can and then could not: once more with FFmpeg in its place, for that file.
         const failed = error.input === undefined ? inputs : [inputs[error.input]];
         if (error.outside === 'decode' && failed.some((one) => one.decoder !== null)) for (const one of failed) one.decoder = null;
-        else if (error.outside === 'encode' && encoder !== null) encoder = error.disorder || error.retryEncode ? await nextEncoder(encoder) : null;
+        else if (error.outside === 'encode' && encoder !== null) encoder = await nextEncoder(encoder);
         else throw error;
         fellBack = error.message;
       }

@@ -73,10 +73,11 @@ function h264Framing(description) {
 }
 
 /**
- * Runs a tiny 128×128 I420 round-trip (`VideoEncoder -> VideoDecoder -> VideoEncoder`) and checks whether the
- * browser preserves the source stream's `video_full_range_flag` in SPS VUI. Catches both encoder-side range
+ * Runs a tiny I420 round-trip (up to 256×256, clamped to the stream's dimensions) (`VideoEncoder -> VideoDecoder ->
+ * VideoEncoder`) and checks whether the browser preserves the source stream's `video_full_range_flag` in SPS VUI. Catches both encoder-side range
  * shifts and decoder-side range shifts (e.g. Safari's `VideoDecoder` turning limited-range H.264 into full-range
- * NV12 so the re-encoded bridge shifts colours against copied limited-range GOPs). Cached per engine and config.
+ * NV12 so the re-encoded bridge shifts colours against copied limited-range GOPs). Definitive range outcomes are
+ * cached per engine and config; transient codec errors are not cached.
  */
 async function probeBridgeFullRange(ff, encoderCfg, sourceFullRange, signal) {
   if (
@@ -86,10 +87,12 @@ async function probeBridgeFullRange(ff, encoderCfg, sourceFullRange, signal) {
     typeof EncodedVideoChunk === 'undefined'
   ) return false;
   const cache = (ff._bridgeRangeCache ??= new Map());
-  const key = `${encoderCfg.codec}|${encoderCfg.hardwareAcceleration ?? ''}|${encoderCfg.latencyMode ?? ''}|${sourceFullRange ? 1 : 0}`;
+  // Clamp probe size to the stream's dimensions (min 64, max 256) so small Level 1.0 streams
+  // (e.g. 64×64 with MaxFS = 99 macroblocks) do not exceed their H.264 level during the probe.
+  const w = Math.max(64, Math.min(256, (encoderCfg.width ?? 256) & ~1));
+  const h = Math.max(64, Math.min(256, (encoderCfg.height ?? 256) & ~1));
+  const key = `${encoderCfg.codec}|${encoderCfg.hardwareAcceleration ?? ''}|${encoderCfg.latencyMode ?? ''}|${w}x${h}|${sourceFullRange ? 1 : 0}`;
   if (cache.has(key)) return cache.get(key);
-  const w = 128;
-  const h = 128;
   const yuv = new Uint8Array((w * h * 3) >> 1).fill(128);
   const cfg = {
     ...encoderCfg,
@@ -137,7 +140,8 @@ async function probeBridgeFullRange(ff, encoderCfg, sourceFullRange, signal) {
     frame.close();
     frame = null;
     signal?.throwIfAborted();
-    if (seedBytes === null || !bridgeRangeMatches(h264SpsInfo(seedBytes), sourceFullRange)) {
+    if (seedBytes === null) return false;
+    if (!bridgeRangeMatches(h264SpsInfo(seedBytes), sourceFullRange)) {
       cache.set(key, false);
       return false;
     }
@@ -158,18 +162,15 @@ async function probeBridgeFullRange(ff, encoderCfg, sourceFullRange, signal) {
     dec.decode(new EncodedVideoChunk({ type: 'key', timestamp: 0, duration: 33_333, data: seedBytes }));
     await dec.flush();
     signal?.throwIfAborted();
-    if (decFailed || decoded === null) {
-      cache.set(key, false);
-      return false;
-    }
+    if (decFailed || decoded === null) return false;
     const roundTripBytes = await encodeOne(decoded);
     signal?.throwIfAborted();
-    const ok = roundTripBytes !== null && bridgeRangeMatches(h264SpsInfo(roundTripBytes), sourceFullRange);
+    if (roundTripBytes === null) return false;
+    const ok = bridgeRangeMatches(h264SpsInfo(roundTripBytes), sourceFullRange);
     cache.set(key, ok);
     return ok;
   } catch {
     if (signal?.aborted) throw signal.reason;
-    cache.set(key, false);
     return false;
   } finally {
     frame?.close();

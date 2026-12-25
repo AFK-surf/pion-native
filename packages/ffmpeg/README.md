@@ -789,6 +789,7 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.21.1 | An indexed constant-rate video with a few uneven frame intervals (such as at splice seams) could report a multiple of its true frame rate (60, 120 or 240 fps instead of 30) | When `av_guess_frame_rate` exceeds `avg_frame_rate` by more than 25% on a stream with a full packet index and at least 90% of intervals lie within ±10% of the median, `Reader::info` and frame durations report the inverse mean of those intervals (genuine variable-rate clips and unindexed streams stay unchanged) | Nothing |
 | 0.20.0 | `Remuxer` left out pictures without a word where the clock of an MPEG-TS file was set back by less than a second, to before the clip began, between two keyframes: all of them up to the next keyframe | They are all there. Files whose clock only goes forward are copied as before | Nothing |
 | 0.19.0 | Copying from Matroska into Matroska left the attached files (fonts) out | They go along with `Streams::All`, so the new file is larger by them, and has more streams | Nothing. Without them: `Streams::Only` with the streams wanted |
 | 0.19.0 | A clip that begins later than its file kept the timecode of the file's beginning | It has the timecode of its own first picture | Nothing, unless a program moved it on itself |

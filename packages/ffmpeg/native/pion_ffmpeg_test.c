@@ -1236,6 +1236,21 @@ static void device_lost_everywhere(const char *path) {
     CHECK(n >= FRAMES);
 }
 
+// The same for a file that is another one twice: each place fails one way in the first half and the other way in the
+// second, since every try decodes all of it.
+static void device_lost_in_turn(const char *path) {
+    int n = 0;
+    static shown_t soft;
+    soft.n[0] = 0;
+    for (;; n++) {
+        int by_packet = (n + n / FRAMES) % 2;
+        if (!device_lost(path, by_packet ? THREADS : 1, by_packet ? -1 : n, by_packet ? n : -1, 0, &soft)) {
+            break;
+        }
+    }
+    CHECK(n >= 2 * FRAMES - 1);
+}
+
 static void device_lost_anywhere(const char *path) {
     static const int at[] = {0, 1, 2, 7, 12, 13, 14, 36, FRAMES - 2, FRAMES - 1};
     int failed = 0;
@@ -1291,6 +1306,7 @@ static void device_lost_small(const char *path, int picture, int64_t kept_bytes,
 }
 #else
 static void device_lost_everywhere(const char *path) { (void)path; }
+static void device_lost_in_turn(const char *path) { (void)path; }
 static void device_lost_small(const char *path, int picture, int64_t kept_bytes, int64_t end) {
     (void)path, (void)picture, (void)kept_bytes, (void)end;
 }
@@ -1338,7 +1354,7 @@ static void test_device_lost_times(void) {
     uint8_t *data = slurp(path, &len);
     CHECK(f != NULL && fwrite(data, 1, (size_t)len, f) == (size_t)len && fwrite(data, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
     free(data);
-    device_lost_everywhere(other);
+    device_lost_in_turn(other);
     CHECK(unlink(path) == 0 && unlink(other) == 0);
     make(at(path, "plain.mkv"), NAMES("matroska\0\0mpeg4\0\0g=100\0pcm_s16le\0"), 4000000);
     same_time(path, at(other, "same.mkv"), 9);
@@ -3501,7 +3517,7 @@ static void test_output_full(void) {
     f = outputs("[in]asplit[a][b];[b]loudnorm[d]", NAMES("in\0a\0d"), second, 2);
     CHECK(f > 0);
     EQ(pion_ffmpeg_filter_close_output(f, 1), 0);
-    for (int sent = 0; sent < 120;) {
+    for (int sent = 0; sent < 40;) { // each second costs FFmpeg 40 ms
         int64_t n = pion_ffmpeg_filter_next_of(f, 0, &out, info);
         CHECK(n >= 0);
         pion_ffmpeg_free(out);

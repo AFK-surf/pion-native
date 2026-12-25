@@ -168,6 +168,9 @@ static void test_outlet_formats(void) {
         {NAMES("mpegts\0\0\0\0\0mp2\0"), 0, 1, 0, 2, 0},
     };
     for (int k = 0; k < (int)(sizeof(made) / sizeof(made[0])); k++) {
+        if (WITH_TSAN && k % 4 != 0) {
+            continue; // the threads are the same for each: two of MPEG-TS, MOV and sound alone will do
+        }
         taker_t taker = {.max = 3000};
         if (strncmp(made[k].names, "mpegts", 6) == 0) {
             taker.t.packet = strstr(made[k].names + 7, "m2ts") != NULL ? 192 : 188;

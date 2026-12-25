@@ -43,6 +43,10 @@ extern "C" {
 #define PION_FFMPEG_E_FEED_FAILED  (-10052) // `feed_fail` was called
 #define PION_FFMPEG_E_FEED_CLOSED  (-10053) // the feed was closed, or had been over before, while something was needed
 
+// Files that no reader opens.
+#define PION_FFMPEG_E_DASH   (-10067) // a DASH manifest, with an FFmpeg before 8.0
+#define PION_FFMPEG_E_SCRIPT (-10068) // an AviSynth script
+
 // Filter graphs.
 #define PION_FFMPEG_E_FILTER_REFUSED (-10020) // a filter or an option that reaches outside the graph
 #define PION_FFMPEG_E_NO_FILTER      (-10021) // this FFmpeg build has no such filter

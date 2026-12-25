@@ -21,6 +21,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,7 +34,11 @@
 #define rmdir _rmdir
 static int make_dir(char *path) { return _mkdir(path); }
 #else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 static int make_dir(char *path) { return mkdtemp(path) != NULL ? 0 : -1; }
 #endif
 
@@ -7323,6 +7328,123 @@ static void test_missing(void) {
     printf("%s missing characters%s%s\n", drawtext && subtitles ? "ok" : "skipped in part:", drawtext ? "" : ", no drawtext", subtitles ? "" : ", no subtitles");
 }
 
+// Plays a server that nobody should ask: counts who connects and hangs up.
+typedef struct ear {
+    int fd;
+    atomic_int calls, over;
+} ear_t;
+
+#if !defined(_WIN32)
+static void *hang_up(void *arg) {
+    ear_t *e = arg;
+    while (!e->over) {
+        struct pollfd p = {e->fd, POLLIN, 0};
+        int c = poll(&p, 1, 20) > 0 ? accept(e->fd, NULL, NULL) : -1;
+        if (c >= 0) {
+            e->calls++;
+            close(c);
+        }
+    }
+    return NULL;
+}
+
+typedef struct piped {
+    const char *path, *text;
+} piped_t;
+
+static void *write_once(void *arg) {
+    piped_t *p = arg;
+    FILE *f = fopen(p->path, "wb"); // until the reader is there
+    CHECK(f != NULL && fputs(p->text, f) >= 0);
+    fclose(f);
+    return NULL;
+}
+#endif
+
+static int64_t closed(int64_t h) {
+    if (h > 0) {
+        EQ(pion_ffmpeg_reader_close(h), 0);
+    }
+    return h > 0 ? 1 : h;
+}
+
+static const char *put_text_file(char *path, const char *name, const char *text) {
+    FILE *f = fopen(at(path, name), "wb");
+    CHECK(f != NULL && fputs(text, f) >= 0 && fclose(f) == 0);
+    return path;
+}
+
+// Opening a file connects to nobody and runs nothing, whatever the file says.
+static void test_local_only(void) {
+    char path[512], other[512], text[1024];
+    int port = 9;
+    ear_t ear = {-1, 0, 0};
+#if !defined(_WIN32)
+    struct sockaddr_in to = {.sin_family = AF_INET};
+    socklen_t size = sizeof(to);
+    pthread_t t;
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ear.fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(ear.fd >= 0 && bind(ear.fd, (struct sockaddr *)&to, size) == 0 && listen(ear.fd, 16) == 0);
+    CHECK(getsockname(ear.fd, (struct sockaddr *)&to, &size) == 0);
+    port = ntohs(to.sin_port);
+    CHECK(pthread_create(&t, NULL, hang_up, &ear) == 0);
+#endif
+    snprintf(text, sizeof(text),
+             "<?xml version=\"1.0\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" "
+             "mediaPresentationDuration=\"PT2S\" minBufferTime=\"PT1S\" "
+             "profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\"><Period><AdaptationSet mimeType=\"video/mp4\">"
+             "<Representation id=\"1\" bandwidth=\"1000\"><BaseURL>http://127.0.0.1:%d/</BaseURL>"
+             "<SegmentList duration=\"2\"><SegmentURL media=\"film.ts\"/></SegmentList></Representation>"
+             "</AdaptationSet></Period></MPD>\n",
+             port);
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
+    int64_t got[5];
+    got[0] = closed(pion_ffmpeg_reader_open_bytes((const uint8_t *)text, (int64_t)strlen(text), cfg));
+    got[1] = closed(reader(put_text_file(path, "film.mpd", text), 1, 0));
+    got[2] = closed(reader(put_text_file(other, "list.txt", "ffconcat version 1.0\nfile film.mpd\n"), 1, 0));
+    server_t v;
+    pthread_t u;
+    server((const uint8_t *)text, (int64_t)strlen(text), 100, 60000, &u, &v);
+    got[3] = closed(pion_ffmpeg_reader_open_feed(v.feed, cfg));
+    pion_ffmpeg_feed_close(v.feed);
+    CHECK(pthread_join(u, NULL) == 0);
+    got[4] = got[1];
+    CHECK(unlink(path) == 0 && unlink(other) == 0);
+#if !defined(_WIN32)
+    // A pipe gives its bytes once: whoever looks a second time waits for ever.
+    piped_t once = {path, text};
+    CHECK(mkfifo(path, 0600) == 0 && pthread_create(&u, NULL, write_once, &once) == 0);
+    got[4] = closed(reader(path, 1, 0));
+    CHECK(pthread_join(u, NULL) == 0 && unlink(path) == 0);
+    sleep_ms(50);
+    ear.over = 1;
+    CHECK(pthread_join(t, NULL) == 0 && close(ear.fd) == 0);
+#endif
+    EQ(ear.calls, 0);
+    int refused = av_find_input_format("dash") != NULL && avformat_version() >> 16 < 62;
+    for (int i = 0; i < 5; i++) {
+        CHECK(got[i] < 0);
+        if (i != 2 && i != 4) {
+            CHECK((got[i] == PION_FFMPEG_E_DASH) == refused);
+        }
+    }
+
+    // An AviSynth script is told by its name alone, where FFmpeg knows them at all.
+    int scripts = av_find_input_format("avisynth") != NULL;
+    got[0] = closed(reader(put_text_file(path, "film.avs", "Version()\n"), 1, 0));
+    CHECK(got[0] < 0 && (got[0] == PION_FFMPEG_E_SCRIPT) == scripts);
+    CHECK(unlink(path) == 0);
+    // What is something else by its bytes is no script, nor a manifest.
+    static const char *const names[] = {"film.avs", "film.mpd"};
+    for (int i = 0; i < 2; i++) {
+        CHECK(rename(at(path, "a.mkv"), at(other, names[i])) == 0);
+        EQ(closed(reader(other, 1, 0)), 1);
+        CHECK(rename(other, path) == 0);
+    }
+    printf("ok files that would connect%s\n", scripts ? " or run" : "");
+}
+
 int main(void) {
 #if defined(_WIN32)
     snprintf(g_dir, sizeof(g_dir), "%s/pion-ffmpeg.%d", getenv("TEMP"), (int)getpid());
@@ -7356,6 +7478,7 @@ int main(void) {
     test_far_times();
     test_race();
     test_feed();
+    test_local_only();
     test_parts();
     test_images();
     test_gif();

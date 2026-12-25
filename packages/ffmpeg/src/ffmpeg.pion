@@ -1943,6 +1943,12 @@ pub let FEED_FAILED : Int = -10052
 /// `Feed::close` or `Parts::close` was called while the reader still needed something.
 pub let FEED_CLOSED : Int = -10053
 
+/// Codes in `FfmpegError::Other` of a file that no reader opens. A DASH manifest, with an FFmpeg before 8.0: some of
+/// those versions connect to whatever a manifest names, also when it is a local file. `ffmpeg_stream` plays DASH.
+pub let DASH_REFUSED : Int = -10067
+/// An AviSynth script, with any FFmpeg: to open it is to run it.
+pub let SCRIPT_REFUSED : Int = -10068
+
 /// Codes in `FfmpegError::Other` when streams cannot be copied; `message` describes each.
 /// The output container cannot hold a chosen stream, or a cover.
 pub let COPY_CONTAINER : Int = -10041

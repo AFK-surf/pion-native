@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <title>FFmpeg in the browser: what this browser does</title>
 <!-- For browsers that no test here can steer: open /test/smoke.html?file=<url>&file=<url> on the server of
-     serve.mjs. It opens each file, shows a frame, plays, exports, cancels an export, and writes down which way each
+     serve.mjs. It opens each file, shows a frame, plays, exports, also as a GIF, cancels an export, and writes down which way each
      went; with &report=<url> it posts that there. Browsers that ask for a click before a sound need one. -->
 <pre id="out">working ...</pre>
 <script type="module">
@@ -76,6 +76,26 @@
       // How far what was exported is from what was shown of the same moment.
       const off = Math.max(...shown.colour.map((x, i) => Math.abs(x - out.frame.colour?.[i])));
       return { ...done, shown, off };
+    });
+    out.gif = await tried(async () => {
+      const { file, release, ...done } = await media.export(edit, { format: 'gif', longSide: 320 });
+      // The first picture alone, as an <img> shows it at once.
+      const bitmap = await createImageBitmap(file);
+      const shown = { size: [bitmap.width, bitmap.height], colour: colour(bitmap) };
+      bitmap.close();
+      let pictures = null;
+      if ('ImageDecoder' in window) {
+        const decoder = new ImageDecoder({ type: 'image/gif', data: await file.arrayBuffer() });
+        await decoder.tracks.ready;
+        await decoder.completed;
+        pictures = decoder.tracks.selectedTrack.frameCount;
+        decoder.close();
+      }
+      const first = await media.frame(0, { edit });
+      const off = Math.max(...colour(first).map((x, i) => Math.abs(x - shown.colour[i])));
+      first.close?.();
+      await release();
+      return { ...done, shown, pictures, off };
     });
     out.cancel = await tried(async () => {
       const before = await files();

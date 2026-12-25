@@ -50,7 +50,7 @@ export class Ffmpeg {
     for (const [name, call] of Object.entries(core)) {
       if (name[0] !== '_' || typeof call !== 'function') continue;
       const letsGo = /_(free|close)$/.test(name); // of what went with the instance
-      const works = /_(reader|job)_/.test(name) && !letsGo;
+      const works = /_(reader|job|gif)_/.test(name) && !letsGo;
       core[name] = (...args) => {
         if (this.crash !== null && letsGo) return 0;
         if (this.crash !== null) throw new CrashError(this.crash, true);
@@ -193,6 +193,18 @@ export class Ffmpeg {
     } catch (error) {
       for (const file of files) file.remove();
       error.input ??= o.parts[0].input ?? 0;
+      throw error;
+    }
+  }
+
+  /** A GIF of `size` that goes into `output`, see native/pion_ffmpeg_web.h. */
+  openGif(output, { width, height }) {
+    const file = this.files.add(output);
+    try {
+      const h = this.withBytes(encode(file.path), (p, n) => this.check(this.core._pion_ffmpeg_web_gif_open(p, n, width, height), [file]));
+      return new Gif(this, h, file);
+    } catch (error) {
+      file.remove();
       throw error;
     }
   }
@@ -467,5 +479,33 @@ class Job {
   close() {
     this.check(this.ff.core._pion_ffmpeg_web_job_close(this.handle));
     for (const file of this.files) file.remove();
+  }
+}
+
+class Gif {
+  constructor(ff, handle, file) {
+    Object.assign(this, { ff, handle, file });
+  }
+
+  check(value) {
+    this.ff.check(value, [this.file]);
+  }
+
+  /** The picture that `job` gave last. All of them come, then `colours` is called, and all come once more. */
+  push(job) {
+    this.check(this.ff.core._pion_ffmpeg_web_gif_push(this.handle, job.handle));
+  }
+
+  colours() {
+    this.check(this.ff.core._pion_ffmpeg_web_gif_colours(this.handle));
+  }
+
+  finish(lengthUs) {
+    this.check(this.ff.core._pion_ffmpeg_web_gif_finish(this.handle, BigInt(lengthUs)));
+  }
+
+  close() {
+    this.check(this.ff.core._pion_ffmpeg_web_gif_close(this.handle));
+    this.file.remove();
   }
 }

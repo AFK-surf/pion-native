@@ -21,6 +21,8 @@
 // export: pion_ffmpeg_web_job_overlay pion_ffmpeg_web_job_copy_window pion_ffmpeg_web_job_bridge_packet
 // export: pion_ffmpeg_web_job_video_frames pion_ffmpeg_web_job_join
 // export: pion_ffmpeg_web_job_position pion_ffmpeg_web_job_finish pion_ffmpeg_web_job_close
+// export: pion_ffmpeg_web_gif_open pion_ffmpeg_web_gif_push pion_ffmpeg_web_gif_colours pion_ffmpeg_web_gif_finish
+// export: pion_ffmpeg_web_gif_close
 // export: pion_ffmpeg_web_ran_out pion_ffmpeg_web_last_why
 
 // Whether FFmpeg was refused memory since this was asked last. If so during a call, what that call gives cannot be
@@ -161,7 +163,8 @@ int32_t pion_ffmpeg_web_job_pull_sound(int64_t h, int64_t *info);
 int32_t pion_ffmpeg_web_job_push_sound(int64_t h, const float *samples, int32_t n);
 // Lays an image on what the filters give, from `from_us` up to `until_us` in the output, on top of those that were given
 // before; its first pixel lies on (x, y), and all of it within the picture. `rgba`: 4 * width * height bytes in sRGB, the
-// alpha not multiplied in, of which a copy is kept. To be called before the first step; not for a preview.
+// alpha not multiplied in, of which a copy is kept. To be called before the first step; for a preview only of joined files,
+// which can then not be started over.
 int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t width, int32_t height, int32_t x, int32_t y,
                                     int64_t from_us, int64_t until_us);
 // Where frames of the output are made of two pictures. What the filters give waits from the frame on that was named last, and
@@ -201,5 +204,16 @@ int32_t pion_ffmpeg_web_job_video_frames(int64_t h, int64_t *info);
 int64_t pion_ffmpeg_web_job_position(int64_t h);
 int32_t pion_ffmpeg_web_job_finish(int64_t h);
 int32_t pion_ffmpeg_web_job_close(int64_t h);
+
+// A GIF of `width` x `height` at `path`, which shows for ever. It takes the pictures that a preview gives, each of them
+// twice, from the first to the last: `push` hands on the one that `job` gave last (`job_pull`). After the first round
+// `colours` works out the 256 that all of them share, and creates the file; the second round is written. Pictures must
+// come in the order of their times, at most 50 a second. `finish` completes the file, of which the last picture stays until
+// `length_us`; without it the file is not whole.
+int64_t pion_ffmpeg_web_gif_open(const char *path, int64_t path_len, int32_t width, int32_t height);
+int32_t pion_ffmpeg_web_gif_push(int64_t h, int64_t job);
+int32_t pion_ffmpeg_web_gif_colours(int64_t h);
+int32_t pion_ffmpeg_web_gif_finish(int64_t h, int64_t length_us);
+int32_t pion_ffmpeg_web_gif_close(int64_t h);
 
 #endif

@@ -2138,6 +2138,7 @@ test('handles of another kind are no jobs, nor jobs something else', async () =>
     const reader = ff.openReader(blob);
     const job = ff.openJob(blob, null, config);
     const [c, h, p] = [ff.core, reader.handle, ff.cells];
+    const gif = { handle: ff.withBytes(new TextEncoder().encode('/none.gif'), (p, n) => c._pion_ffmpeg_web_gif_open(p, n, 64, 64)) };
     const as = {
       restart: () => c._pion_ffmpeg_web_job_restart(h, p, 1n, p, 1, 0), step: () => c._pion_ffmpeg_web_job_step(h, p),
       frame: () => { ff.heap.set([110, 118, 49, 50, 0], p); return c._pion_ffmpeg_web_job_frame(h, p, 4n, 2, 2, p); }, // nv12
@@ -2147,12 +2148,15 @@ test('handles of another kind are no jobs, nor jobs something else', async () =>
       position: () => c._pion_ffmpeg_web_job_position(h), finish: () => c._pion_ffmpeg_web_job_finish(h), close: () => c._pion_ffmpeg_web_job_close(h),
       readsJob: () => c._pion_ffmpeg_reader_info(job.handle, p, p + 136), scansJob: () => c._pion_ffmpeg_web_reader_scan(job.handle, p),
       closesJob: () => c._pion_ffmpeg_reader_close(job.handle),
+      gifPush: () => c._pion_ffmpeg_web_gif_push(gif.handle, h),
+      gifColours: () => c._pion_ffmpeg_web_gif_colours(h), gifFinish: () => c._pion_ffmpeg_web_gif_finish(job.handle, 1n), gifClose: () => c._pion_ffmpeg_web_gif_close(job.handle),
+      closesGif: () => c._pion_ffmpeg_web_job_close(gif.handle),
     };
     const out = Object.fromEntries(Object.entries(as).map(([name, call]) => [name, code(call)]));
     out.good = reader.info().streams.length > 0 && job.step() >= 0;
     return out;
   });
-  assert.ok(good && Object.keys(calls).length === 15);
+  assert.ok(good && Object.keys(calls).length === 20);
   for (const [name, code] of Object.entries(calls)) assert.equal(code, -10001, name);
 });
 

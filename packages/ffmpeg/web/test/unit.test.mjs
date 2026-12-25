@@ -12,7 +12,7 @@ import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, encoderFor, h264SpsIn
 import { COPY, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { copyPictures, transcode } from '../src/transcode.js';
-import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, entersOf, fadedTo, isSeen, jobParts, joinOf, LOOKS, overlayBox, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, uprightSize, videoFilters } from '../src/edit.js';
+import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, entersOf, fadedTo, framesUntil, gifSize, isSeen, jobParts, joinOf, LOOKS, overlayBox, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, uprightSize, videoFilters, withPicture } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { heard, Mix, mixFor } from '../src/mix.js';
 import { Pace } from '../src/pace.js';
@@ -38,6 +38,36 @@ test('an edit that cannot be is refused, whatever it holds', () => {
   ];
   for (const edit of bad) assert.throws(() => complete(edit, 10 * S), { name: 'RangeError', message: /^edit\..* is not possible$/ }, JSON.stringify(edit));
   assert.equal(complete({ parts: [{ startUs: 0, endUs: 99 * S }] }, 10 * S).parts[0].endUs, 10 * S); // a page may round the end up
+});
+
+test('a GIF is as large and has as many pictures a second as was asked for, but is never larger than the video', () => {
+  const of = (width, height, edit, options) => {
+    const { width: w, height: h, fpsNum, fpsDen } = gifSize({ width, height, rotation: 0 }, complete(edit, 10 * S), options);
+    return [w, h, fpsNum / fpsDen];
+  };
+  assert.deepEqual(of(1920, 1080, {}), [480, 270, 12]);
+  assert.deepEqual(of(1080, 1920, {}, { longSide: 320, fps: 25 }), [180, 320, 25]);
+  assert.deepEqual(of(1920, 1080, { rotate: 1 }, { longSide: 640 }), [360, 640, 12]);
+  assert.deepEqual(of(1920, 1080, { aspect: 1 }, { longSide: 1080 }), [1080, 1080, 12]);
+  assert.deepEqual(of(320, 240, {}, { longSide: 1080, fps: 50 }), [320, 240, 50]);
+  assert.deepEqual(of(1920, 1080, { parts: [{ startUs: 0, endUs: 500 }] }), [480, 270, 12]); // however short it is
+  for (const options of [{ longSide: 15 }, { longSide: 1081 }, { longSide: '480' }, { longSide: null }, { longSide: NaN }, { fps: 0.9 }, { fps: 50.1 }, { fps: '12' }]) {
+    assert.throws(() => of(1920, 1080, {}, options), { name: 'RangeError', message: / is not possible: / }, JSON.stringify(options));
+  }
+});
+
+test('a video too short for a picture at the rate asked for has one all the same', () => {
+  for (const fps of [1, 7, 12, 30000 / 1001, 50]) {
+    const size = gifSize({ width: 640, height: 360, rotation: 0 }, complete({}, 10 * S), { fps });
+    for (let us = 1; us < 600_000; us += us < 3000 ? 1 : 97) {
+      const edit = complete({ parts: [{ startUs: 0, endUs: us }] }, 10 * S);
+      const used = withPicture(size, edit);
+      const said = `${us} us at ${fps}: ${used.fpsNum}/${used.fpsDen}`;
+      if (framesUntil(size, us) > 0) assert.equal(used, size, said);
+      else assert.deepEqual([framesUntil(used, 0), framesUntil(used, us)], [0, 1], said); // it begins with frame 0 and ends before the next
+      assert.ok(used.fpsNum / used.fpsDen <= 1000, said); // more is refused
+    }
+  }
 });
 
 test('an image covers whole pixels, and those that meet have no gap between them', () => {

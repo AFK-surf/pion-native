@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-把 FFmpeg 编译成 WebAssembly（浏览器能直接运行的二进制程序），再加上一个引擎：打开本地文件、显示画面、剪辑、拼接、调整、导出 MP4。文件不离开用户的设备。引擎不带任何界面，长什么样由网页自己决定。
+把 FFmpeg 编译成 WebAssembly（浏览器能直接运行的二进制程序），再加上一个引擎：打开本地文件、显示画面、剪辑、拼接、调整、导出 MP4 或 GIF 动图。文件不离开用户的设备。引擎不带任何界面，长什么样由网页自己决定。
 
 ```sh
 sh build.sh          # 下载 emscripten 和 FFmpeg（版本固定，核对校验和），生成 dist/
@@ -27,6 +27,7 @@ const edit = {
 };
 const bitmap = await media.frame(1.5e6, { edit, maxWidth: 1280 });
 const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, signal });
+const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, onProgress, signal });
 ```
 
 | 调用 | 得到什么 |
@@ -41,6 +42,7 @@ const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, sig
 | `media.lengthUs(edit)` | 剪辑后的视频有多长 |
 | `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`、`height`、`lengthUs`、`bytes`（估计值）、`decodedBy` 和 `encodedBy`（`browser` 或 `ffmpeg`）、`roomBytes`、`copy`（`{ possible: true, bytes, encodedUs }`，其中 `encodedUs` 是非关键帧剪口附近需要重编的成片时间线微秒数，画面全部原样复制时为 0；或 `{ possible: false, because, at? }`） |
 | `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`、`bytes`、`lengthUs`、`width`、`height`、`ms`、`copied`、`encodedUs`、`decodedBy`、`encodedBy`、`storedIn`、`fellBack`（复制或浏览器的编解码器在哪一步失败、因此换了别的办法；没有就是 null）、`release()`；同一时间只能导出一个。`copy` 默认是 `'auto'`：原样复制没有改动的画面，非关键帧 H.264 剪切点仅重编边界 GOP 桥接，并在没有 `sounds`、没有 `overlays`、没有大于 1 的 `volume` 时对 AAC-LC 声音只重编剪切处（截断输入与损坏的 NAL 长度会回退到重编，而 NAL 长度完好的包内负载损坏仅在重编时检出）；`'never'` 则一律重新编码，用在 `plan` 里还可以免去为此读文件 |
+| `media.plan(edit, { format: 'gif', longSide, fps, … })`、`media.export(edit, { format: 'gif', longSide, fps, overlays, handle, onProgress, signal })` | 换成 GIF 动图，见下文 |
 | `engine.join({ 1: media, 2: another })` | 把几个文件当成一个用，media 的调用除了 `peaks` 和 `samples` 都有；见下文 |
 | `media.close()`、`engine.close()` | 之后再用就会抛出 `closed` |
 
@@ -107,6 +109,8 @@ const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, sig
 - `frame`、`play` 和 `export` 都有转场，`thumbnails` 没有。设备太慢、来不及同时做两个画面时，播放会用第二个画面稍早的一张，或者先不显示它，声音不停；导出则每一张都等。有转场的导出不会原样复制（`plan` 会说 `transition`）。
 
 **错误**都是带 `reason` 的 `EngineError`：`cancelled`、`closed`（文件或引擎已经关闭）、`busy`（上一个导出还没完成）、`not-a-video`、`no-decoder`、`no-picture`（文件里没有画面，或者没有一张完整的）、`no-sound`（声音同理）、`bad-edit`、`no-space`、`file-gone`、`incomplete`（见下文）、`out-of-memory`、`failed`。剪辑里如果有表格中没有的字段、数值或类型，就是 `bad-edit`；引擎不会去猜。
+
+**GIF 动图**里的画面和导出成 MP4 时一样，转场也在，只是没有声音（给了 `sounds` 也不报错，直接不用），放完自动从头再放，一直循环。`longSide` 是长边的像素数，16 到 1080，不写就是 480，不会比剪辑后的视频更大；`fps` 是每秒几张，1 到 50，不写就是 12。`shortSide`、`videoBitRate` 和 `copy` 只用于 MP4，写在这里会报 `bad-edit`；反过来，MP4 也不接受 `longSide` 和 `fps`。这个引擎能做哪些格式，看 `src/engine.js` 里的 `FORMATS`。`encodedBy` 总是 `ffmpeg`，`copied` 总是 false。GIF 有多大，要看画面里动的东西有多少，事先算不准，所以 `plan` 给的 `bytes` 是 null；导出时 `onProgress({ progress, bytes })` 会告诉你已经写了多少。前面将近一半的时间里它是 0：所有画面共用 256 种颜色，FFmpeg 要先看完整个视频选好颜色，才开始写第一张。GIF 的时间以百分之一秒为单位，所以每秒 12 张时，每张停 8 或 9 个单位；误差不会越积越多，总长度最多差百分之一秒。视频短得不够一张画面时，也会有一张。不管视频多长，内存里同时只有一张画面，另外记着每种颜色出现过多少次：前 65,536 种颜色逐一记，之后再出现的，和已有颜色只差最后一位的就算作同一种，所以这份记录再大也就约 120 MB，那得是满屏噪点的视频。画面中途和导出 MP4 时一样要过一道 4:2:0，所以大片纯色的视频，做出来可能比直接用 `ffmpeg` 命令大一成左右。文件写到哪里，和 MP4 一样。
 
 **后面缺了一截的文件**，比如没下载完的：文件完整时 `media.missing` 是 null，否则是 `{ fromUs, lengthUs }`。
 

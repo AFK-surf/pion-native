@@ -1,6 +1,6 @@
 [package]
 name = "seep_fs_host"
-version = "0.2.0"
+version = "0.2.1"
 license = "MIT"
 description = "Native filesystem host for Seep synchronization"
 

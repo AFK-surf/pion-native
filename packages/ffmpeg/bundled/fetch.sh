@@ -1,6 +1,6 @@
 #!/bin/sh
 # Puts the bundled FFmpeg of a target into a directory (include/, lib/, licenses/):
-#   sh fetch.sh <target> <full|slim|full-text|slim-text> <dir>
+#   sh fetch.sh <target> <flavour> <dir>
 # The archive is the one prebuilt.tsv names, checked against its SHA-256 before it is unpacked.
 # FFMPEG_ARCHIVE: a local archive to use in place of the download (checked too, when it is listed).
 set -eu

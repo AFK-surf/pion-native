@@ -1,6 +1,6 @@
 #!/bin/sh
 # Tests an archive on its own system, with pionc and a C compiler (Linux: and podman):
-#   PIONC=.. sh test.sh <target> <full|slim|full-text|slim-text> <archive>
+#   PIONC=.. sh test.sh <target> <flavour> <archive>
 # PION_FFMPEG_TEST_FONT: the full path of a font with Chinese, which the text flavours need, and
 # PION_FFMPEG_TEST_FONT_NAME: its name, which `subtitles` is told.
 # PION_FFMPEG_TEST_OPENH264: Cisco's OpenH264 library, to test that encoder too; `fetch` (Linux x86_64) takes
@@ -9,7 +9,7 @@
 # libraries from elsewhere and run, on Linux in CLEAN_IMAGE, which has no FFmpeg.
 set -eu
 TARGET=$1 FLAVOR=$2 ARCHIVE=$(readlink -f "$3") IMAGE=${CLEAN_IMAGE:-docker.io/library/debian:12-slim}
-case $FLAVOR in *-text) [ -f "${PION_FFMPEG_TEST_FONT:-}" ] || { echo "PION_FFMPEG_TEST_FONT names no font" >&2; exit 1; } ;; esac
+case $FLAVOR in *-text*) [ -f "${PION_FFMPEG_TEST_FONT:-}" ] || { echo "PION_FFMPEG_TEST_FONT names no font" >&2; exit 1; } ;; esac
 PKG=$(cd "$(dirname "$0")/.." && pwd)
 E2E="$PKG/e2e/bundled"
 L="$E2E/ffmpeg-libs"

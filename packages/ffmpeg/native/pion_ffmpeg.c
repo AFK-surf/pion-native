@@ -470,6 +470,8 @@ const char *pion_ffmpeg_license(void) { return avformat_license(); }
 void pion_ffmpeg_free(void *p) { free(p); }
 
 static int bsf_why(int32_t code, char *buf, size_t cap); // pion_ffmpeg_bsf.h
+static int32_t no_decoder(enum AVCodecID id);
+static int32_t no_encoder(const char *name, enum AVCodecID id);
 #if !defined(__EMSCRIPTEN__)
 static void describe_refusal(int32_t code, char *buf, size_t cap);
 
@@ -489,7 +491,7 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_NO_CODEC: own = "this FFmpeg build has no such decoder or encoder"; break;
     case PION_FFMPEG_E_LIMIT: own = "picture or buffer too large"; break;
     case PION_FFMPEG_E_STATE: own = "the writer is finished or failed before"; break;
-    case PION_FFMPEG_E_BAD_OPTION: own = "unknown encoder option"; break;
+    case PION_FFMPEG_E_BAD_OPTION: own = "unknown encoder option, or a value it cannot have"; break;
     case PION_FFMPEG_E_FILTER_REFUSED: own = "a filter or filter option that is not allowed"; break;
     case PION_FFMPEG_E_NO_FILTER: own = "this FFmpeg build has no such filter"; break;
     case PION_FFMPEG_E_FILTER_OPTION: own = "unknown filter option"; break;
@@ -636,7 +638,7 @@ int32_t pion_ffmpeg_load_openh264(const char *path, int64_t len) {
     }
     const AVCodec *codec = avcodec_find_encoder_by_name("libopenh264");
     if (codec == NULL) {
-        return PION_FFMPEG_E_NO_CODEC;
+        return no_encoder("libopenh264", AV_CODEC_ID_NONE);
     }
     if (access(path, R_OK) != 0) {
         return AVERROR(errno);
@@ -2623,7 +2625,7 @@ static int fetch(reader_t *r) {
 static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecContext **out) {
     const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
     if (codec == NULL) {
-        return PION_FFMPEG_E_NO_CODEC;
+        return no_decoder(st->codecpar->codec_id);
     }
     AVCodecContext *c = *out = avcodec_alloc_context3(codec);
     if (c == NULL) {
@@ -4966,6 +4968,7 @@ typedef struct encoder {
     AVFrame *frame;
     AVRational clock; // what the times here count in, `ctx->time_base` but for an encoder that gets numbers
     int64_t next_pts; // where a picture without a time goes, or the next samples
+    int is_fed;       // it got a picture, or samples
 
     // Of pictures.
     int64_t shown;     // how long one of the configured rate is
@@ -5031,8 +5034,32 @@ static void outlet_over(struct outlet *o, int32_t end, int32_t over);
 static void outlet_drop(struct outlet *o);
 static int outlet_is_full(struct outlet *o);
 
+static int is_svt(const AVCodec *codec) { return strcmp(codec->name, "libsvtav1") == 0; }
+
+// SVT-AV1 1.4 (Debian 12) never comes back from its end when it did not get a single picture, as when the file cannot be
+// created. So it gets one. An end sent to it before, as one would think of first, makes it and 1.7 hang where they do not now.
+static void feed_svt(AVCodecContext *c) {
+    AVFrame *f = av_frame_alloc();
+    if (f != NULL) {
+        f->format = c->pix_fmt;
+        f->width = c->width;
+        f->height = c->height;
+        f->pts = 0;
+        if (av_frame_get_buffer(f, 0) >= 0) {
+            for (int i = 0; i < AV_NUM_DATA_POINTERS && f->buf[i] != NULL; i++) {
+                memset(f->buf[i]->data, 0, f->buf[i]->size);
+            }
+            (void)avcodec_send_frame(c, f);
+        }
+    }
+    av_frame_free(&f);
+}
+
 static void close_encoder(encoder_t *e) {
     if (e->ctx != NULL) {
+        if (!e->is_fed && avcodec_is_open(e->ctx) && is_svt(e->ctx->codec)) {
+            feed_svt(e->ctx);
+        }
         av_freep(&e->ctx->stats_in); // the caller's, says FFmpeg
     }
     avcodec_free_context(&e->ctx);
@@ -5297,7 +5324,7 @@ static int32_t new_encoder(writer_t *w, encoder_t *e, enum AVMediaType type, con
         codec = avcodec_find_encoder(fallback);
     }
     if (codec == NULL) {
-        return PION_FFMPEG_E_NO_CODEC;
+        return no_encoder(name, fallback);
     }
     e->ctx = avcodec_alloc_context3(codec);
     e->st = avformat_new_stream(w->fmt, NULL);
@@ -5310,6 +5337,38 @@ static int32_t new_encoder(writer_t *w, encoder_t *e, enum AVMediaType type, con
     }
     *out = codec;
     return 0;
+}
+
+// FFmpeg only warns of an entry in `svtav1-params` that SVT-AV1 does not know, and encodes as if it was not there: with
+// `lp=2` misspelt that is twice the memory. This makes it an error. It goes behind the caller's own `err_detect`, which
+// would take a flag set on the context back; this encoder reads nothing else of it.
+static int32_t strict_svt(AVDictionary **options) {
+    int rc = av_dict_set(options, "err_detect", "+explode", AV_DICT_APPEND | AV_DICT_MATCH_CASE);
+    return rc < 0 ? status_of(rc) : 0;
+}
+
+// SVT-AV1 refused to open, by the one code FFmpeg has for all its reasons. Was it `svtav1-params`? Then it opens without.
+static int is_list_wrong(const AVCodecContext *c, const AVCodec *codec, AVDictionary **options) {
+    if (av_dict_get(*options, "svtav1-params", NULL, AV_DICT_MATCH_CASE) == NULL) {
+        return 0;
+    }
+    AVCodecParameters *par = avcodec_parameters_alloc();
+    AVCodecContext *again = avcodec_alloc_context3(codec);
+    int rc = par == NULL || again == NULL ? AVERROR(ENOMEM) : avcodec_parameters_from_context(par, c);
+    rc = rc < 0 ? rc : avcodec_parameters_to_context(again, par);
+    rc = rc < 0 ? rc : av_dict_set(options, "svtav1-params", NULL, AV_DICT_MATCH_CASE);
+    if (rc >= 0) {
+        again->time_base = c->time_base;
+        again->framerate = c->framerate;
+        again->flags = c->flags;
+        rc = avcodec_open2(again, codec, options);
+    }
+    if (rc >= 0) {
+        feed_svt(again);
+    }
+    avcodec_free_context(&again);
+    avcodec_parameters_free(&par);
+    return rc >= 0;
 }
 
 // `more` goes over the caller's `options`, but in x265's list of its own, where it goes behind.
@@ -5327,14 +5386,22 @@ static int32_t open_context(AVCodecContext *c, const AVCodec *codec, const char 
             st = rc < 0 ? status_of(rc) : 0;
         }
     }
+    AVDictionary *all = NULL; // what an encoder takes goes out of `dict`
+    if (st == 0 && is_svt(codec)) {
+        st = strict_svt(&dict);
+        int rc = av_dict_copy(&all, dict, 0);
+        st = st == 0 && rc < 0 ? status_of(rc) : st;
+    }
     if (st == 0) {
         int rc = avcodec_open2(c, codec, &dict);
-        if (rc == AVERROR_OPTION_NOT_FOUND || (rc >= 0 && av_dict_count(dict) != 0)) {
+        if (rc == AVERROR_OPTION_NOT_FOUND || (rc >= 0 && av_dict_count(dict) != 0) ||
+            (rc == AVERROR(EINVAL) && is_svt(codec) && is_list_wrong(c, codec, &all))) {
             st = PION_FFMPEG_E_BAD_OPTION;
         } else if (rc < 0) {
             st = status_of(rc);
         }
     }
+    av_dict_free(&all);
     av_dict_free(&dict);
     return st;
 }
@@ -5710,6 +5777,11 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     if (desc == NULL || (c->width & ((1 << desc->log2_chroma_w) - 1)) != 0 ||
         (c->height & ((1 << desc->log2_chroma_h) - 1)) != 0) {
         return PION_FFMPEG_E_BAD_ARG; // 4:2:0 has no odd sizes
+    }
+    if (is_svt(codec) && (int64_t)c->width * c->height < 64 * 64) {
+        // SVT-AV1 4 takes them, but has 3 bytes for 8 pixels to write the header of a picture into, and does not look:
+        // it writes on behind. Those before take nothing below 64 x 64.
+        return PION_FFMPEG_E_BAD_ARG;
     }
     c->framerate = (AVRational){(int)cfg[PION_FFMPEG_WCFG_FPS_NUM], (int)cfg[PION_FFMPEG_WCFG_FPS_DEN]};
     c->time_base = av_inv_q(c->framerate);
@@ -6179,7 +6251,7 @@ static const char SCRIPT_HEAD[] =
 static int32_t open_cue_encoder(const char *name, enum AVCodecID id, AVCodecContext **out) {
     const AVCodec *codec = name[0] != 0 ? avcodec_find_encoder_by_name(name) : avcodec_find_encoder(id);
     if (codec == NULL) {
-        return PION_FFMPEG_E_NO_CODEC;
+        return no_encoder(name, id);
     }
     if (codec->id != AV_CODEC_ID_MOV_TEXT && codec->id != AV_CODEC_ID_SUBRIP && codec->id != AV_CODEC_ID_ASS &&
         codec->id != AV_CODEC_ID_WEBVTT) {
@@ -6579,7 +6651,11 @@ static int64_t time_of(const encoder_t *e, int64_t n) {
 
 // Sends `frame` (NULL: the end) and writes every packet that comes out.
 static int encode(writer_t *w, encoder_t *e, const AVFrame *frame) {
+    if (frame == NULL && !e->is_fed && is_svt(e->ctx->codec)) {
+        return 0; // nothing to come, and it may wait for that (`feed_svt`)
+    }
     int rc = avcodec_send_frame(e->ctx, frame);
+    e->is_fed |= frame != NULL && rc >= 0;
     while (rc >= 0) {
         rc = avcodec_receive_packet(e->ctx, w->pkt);
         if (w->stats != NULL && e->ctx->stats_out != NULL && (rc >= 0 || rc == AVERROR_EOF)) {
@@ -9874,7 +9950,7 @@ static int32_t open_cue_decoder(const AVStream *st, AVCodecContext **out) {
     }
     const AVCodec *codec = avcodec_find_decoder(d->id);
     if (codec == NULL) {
-        return PION_FFMPEG_E_NO_CODEC;
+        return no_decoder(d->id);
     }
     *out = avcodec_alloc_context3(codec);
     int rc = *out == NULL ? AVERROR(ENOMEM) : avcodec_parameters_to_context(*out, st->codecpar);

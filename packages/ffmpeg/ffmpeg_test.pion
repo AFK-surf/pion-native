@@ -2161,6 +2161,35 @@ test "two passes: measured first, then written to the size asked for" {
   clean(dir, ["passes.log", "film.mp4"])
 }
 
+test "AV1: written where the build can, and else the error says which build does" {
+  expect(match Writer::create("no.mkv", Some(VideoConfig::{ ..video_config(W, H, 25), encoder: "no_such" }), None) {
+    Err(NoCodec) => FfmpegError::NoCodec.message().contains("no_such")
+    _ => false
+  }, "the encoder that is missing has a name")
+  let dir = tmp_dir()
+  let path = dir + "/av1.mp4"
+  let video = VideoConfig::{ ..video_config(64, 64, 25), encoder: "libsvtav1", options: [("crf", "35"), ("preset", "8")] }
+  if has_encoder("libsvtav1") {
+    let w = ok_or_panic(Writer::create(path, Some(video), None), "create")
+    for i in 0..<10 {
+      let picture = Bytes::new(64 * 64 * 4)
+      for p in 0..<picture.length() {
+        picture[p] = (20 + i * 6).to_byte()
+      }
+      ok_or_panic(w.write_video(picture), "write")
+    }
+    ok_or_panic(w.finish(), "finish")
+    ok_or_panic(w.close(), "close")
+    expect(ok_or_panic(probe(path), "probe").streams[0].codec == "av1", "a film")
+  } else {
+    expect_err(Writer::create(path, Some(video), None), FfmpegError::NoCodec, "no encoder")
+    let said = FfmpegError::NoCodec.message()
+    expect(said.contains("cannot encode AV1") && said.contains("slim-av1"), "which build: " + said)
+    expect_err(probe(path), FfmpegError::NotFound, "and no file")
+  }
+  clean(dir, ["av1.mp4"])
+}
+
 // How threads wait for each other over parts and a bell is in native/pion_ffmpeg_test.c.
 test "parts: a film in pieces, and refusals" {
   let film = ts_film()

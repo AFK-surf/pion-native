@@ -70,7 +70,7 @@ static int32_t cap_open(captions_t *c, int channel) {
         }
         AVCodecContext *x = c->of[i].ctx = codec == NULL ? NULL : avcodec_alloc_context3(codec);
         if (x == NULL) {
-            return codec == NULL ? PION_FFMPEG_E_NO_CODEC : PION_FFMPEG_E_NOMEM;
+            return codec == NULL ? no_decoder(AV_CODEC_ID_EIA_608) : PION_FFMPEG_E_NOMEM;
         }
         x->pkt_timebase = AV_TIME_BASE_Q;
         int rc = av_opt_set_int(x->priv_data, "data_field", i / 2, 0);

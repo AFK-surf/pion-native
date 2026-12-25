@@ -30,9 +30,11 @@ and copy the libraries next to the program, into the directory that `rpaths` nam
 | | `full` | `slim` |
 | --- | --- | --- |
 | Decoders | all of FFmpeg's, and AV1 through dav1d | H.264, H.265, AV1, VP8, VP9, MPEG-2, MPEG-4, AAC, MP3, Opus, Vorbis, FLAC, ALAC, AC-3, PCM, common images, raw pictures, subtitles as text and as pictures (PGS, DVD, DVB), closed captions |
-| Encoders without hardware | FFmpeg's own, VP8 / VP9 (libvpx), Opus (libopus), MP3 (LAME) | MPEG-4, MPEG-2, FFV1, raw pictures, AAC, MP2, FLAC, PCM, images, subtitles |
+| Encoders without hardware | FFmpeg's own, AV1 (SVT-AV1), VP8 / VP9 (libvpx), Opus (libopus), MP3 (LAME) | MPEG-4, MPEG-2, FFV1, raw pictures, AAC, MP2, FLAC, PCM, images, subtitles |
 | Files | all | mp4, m4a, mov, 3gp, mkv, mka, webm, ts, mp3, aac, wav, flac, ogg, gif, avi, images, subtitles (srt, ass, vtt, sup, idx), raw H.264, H.265, pictures and PCM; written only: DASH, segments |
 | Filters | all that LGPL allows | about 110 common ones |
+
+`slim-av1` is `slim` with the AV1 encoder of `full`; see [AV1](#av1). All of them decode AV1.
 
 Neither can write text into pictures. `full-text` and `slim-text` can, and are the same otherwise; see [Text and subtitles](#text-and-subtitles).
 
@@ -60,9 +62,73 @@ How far each target is proven:
 | Windows x86_64 | the C tests on Windows Server, encoding H.264 with Media Foundation in software: `slim` in CI, `full` in one separate run, with the example; no graphics card |
 | Linux arm64 | built; not run |
 | `full-text`, `slim-text` | Linux x86_64: all of the tests above, and Chinese drawn by `subtitles` and `drawtext`. macOS arm64: the C tests, Chinese included. Windows x86_64: the same with `slim-text` under wine, but for one refusal that wine words otherwise. iOS, Android, Linux arm64: built; not run |
+| AV1 encoding (`full`, `slim-av1`) | Linux x86_64, macOS arm64: the C tests with both. Windows x86_64: the same under wine. macOS x86_64: the same under Rosetta. iOS, Android, Linux arm64: `full` built; not run |
 | VAAPI encoding | not verified on a device; copying pictures to one and back is tested with a mock libva, as before 2.21 (Debian 12, Ubuntu 24.04) and newer |
 
 libva is loaded when it is first used, so a Linux program starts without it. `libopenh264` is there for Linux machines without such a device; see below. The Linux libraries need glibc 2.31 or later.
+
+### AV1
+
+Every build decodes AV1, with dav1d. `full` and `slim-av1` (`slim-text-av1` with text) also encode it, with [SVT-AV1](https://gitlab.com/AOMediaCodec/SVT-AV1) 4.3.0: `encoder: "libsvtav1"`. In a build without it `Writer` answers `NoCodec`, and `message()` says which build to take.
+
+What it adds, in KB (1024 bytes), to the six libraries and to the packed archive:
+
+| | Without | With AV1 | More | The packed archive |
+| --- | ---: | ---: | ---: | ---: |
+| Linux x86_64, `slim` | 14,804 | 19,667 | +4,863 (+33%) | +1,630 |
+| Linux x86_64, `full` | 29,112 | 33,975 | +4,863 (+17%) | +1,615 |
+| Windows x86_64, `slim` | 14,246 | 19,130 | +4,884 (+34%) | +1,586 |
+| Windows x86_64, `full` | 28,798 | 33,680 | +4,882 (+17%) | +1,575 |
+| macOS arm64, `slim` | 11,320 | 14,406 | +3,086 (+27%) | +1,009 |
+| macOS arm64, `full` | 24,773 | 27,859 | +3,086 (+12%) | +978 |
+| Android arm64, `slim` | 11,177 | 14,459 | +3,282 (+29%) | +1,158 |
+
+That is why `slim` goes without.
+
+How it compares, with one real clip (`tractor_1080p25`, 1920x1080, 690 pictures) on 12 threads of an Intel Xeon at 2.2 GHz under Linux. x264 and x265 are GPL and in none of these builds; they are here only to compare with. The quality is VMAF 95 for all, sizes and speeds there interpolated between four values of `crf`; one core and memory were measured at `crf` 35 for AV1, 23 for x264 and 26 for x265.
+
+| | Size | Against x264 | Pictures/s, 12 threads | Pictures/s, one core | Memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `libsvtav1`, `preset` 6 | 9.7 MB | -37% | 28 | 4.8 | 1,585 MB |
+| `libsvtav1`, `preset` 8 | 12.1 MB | -22% | 65 | 10.4 | 1,038 MB |
+| `libsvtav1`, `preset` 10 | 15.2 MB | -2% | 131 | 21.0 | 1,002 MB |
+| `libsvtav1`, `preset` 12 | 17.6 MB | +13% | 137 | 22.7 | 996 MB |
+| x264, `medium` | 15.5 MB | | 42 | 5.9 | 836 MB |
+| x265, `medium` | 12.5 MB | -19% | 17 | 2.6 | 661 MB |
+
+What the pictures show changes a lot, so here are three clips more, on the same machine: size against x264 `medium` at the same VMAF, and pictures/s on 12 threads.
+
+| | VMAF | `preset` 8 | `preset` 10 | Pictures/s: 8, 10, x264 |
+| --- | ---: | ---: | ---: | --- |
+| Camera, `tractor` | 95 | -22% | -2% | 65, 131, 42 |
+| Animation, the trailer of Sintel, 690 pictures | 95 | -36% | -8% | 97, 196, 59 |
+| Screen, reading and scrolling a web page, 130 pictures | 97.5 | -86% | -63% | 52, 165, 79 |
+| Screen, stepping through code in a debugger, 130 pictures | 95 | -58% | **+32%** | 69, 190, 121 |
+
+- **`preset`**: 8 to begin with, whatever the pictures show: it was the smallest of the three for each clip. 6 for still smaller files, 10 where it has to be fast. Not 12: it is hardly faster than 10, and SVT-AV1 itself warns of visible faults from 10 on.
+- **Screen recordings**: stay at 8. It is slower than x264 there, but the files are less than half the size. 10 can make them larger than x264 does.
+- **Memory** is about 1 GB at `preset` 8 for 1920x1080 and goes by the number of threads. `("svtav1-params", "lp=2")` holds it down: at `preset` 8, `lp=1` takes 373 MB (11 pictures/s), `lp=2` 486 MB (28), `lp=4` 841 MB (58). The file is the same to the byte.
+- These are four clips, and VMAF was made for films, not for text on a screen. Try your own.
+
+The clips are from <https://media.xiph.org/video/>: `tractor_1080p25`, pictures 250 to 939 of `sintel_trailer_2k_1080p24` (© Blender Foundation, CC BY 3.0), and the first 130 of `Wikipedia_1920x1080p30` (CC0) and `Debugging_1920x1080_30fps_8bit_420` (Netflix, CC BY 4.0).
+
+Two buffers of SVT-AV1 4.3.0 are made larger than in its release (`build_svtav1` in `build.sh`). It writes the header of a picture beyond the first one when the picture is tiny, and with AVX2 it reads 8 bytes behind the second one at some widths, 854 and 1048 among them. The bytes it encodes stay the same. A system's SVT-AV1 has both faults. `Writer` therefore refuses tiny pictures with every build; the 8 bytes that are read are not used.
+
+No option in `svtav1-params` names a file: they are all numbers, switches and names of a mode, so none of them opens one. (Checked in the source of 4.3.0.) But **do not take `resize-*` and `superres-*` from a user**: they make the encoder shrink the pictures, and SVT-AV1 4.3.0 then hangs or crashes at some sizes, with `resize-mode=1:resize-denom=16` for example at 90 x 480, 256 x 1000 and 1000 x 1000. 1920 x 1080, 1080 x 1920 and 720 x 1280 worked, but that is no promise for others. `Writer` passes them on as they are. To make a film smaller, give the encoder smaller pictures.
+
+An option that SVT-AV1 does not know, or a value that it cannot take, is `BadOption`; the `ffmpeg` command only warns and goes on without it.
+
+The encoder lies in `avcodec`, so there is no further library to ship. What it would write to the program's stderr is compiled out, and with it the log file that the environment variable `SVT_LOG_FILE` names otherwise.
+
+| Part of SVT-AV1 | Licence |
+| --- | --- |
+| itself | BSD 3-Clause Clear, older parts BSD 2-Clause, both with the Alliance for Open Media Patent License 1.0 |
+| assembly from dav1d | BSD 2-Clause |
+| `fastfeat` | BSD 3-Clause |
+| `x86inc.asm` | ISC |
+| `safestringlib`, `vector` | MIT |
+
+All the texts, the patent licence among them, are in `licenses/svt-av1.txt`. FFmpeg's configure counts SVT-AV1 neither as GPL nor as nonfree, nor asks for LGPL 3 because of it. These licences ask only that their notices go along (the FSF lists the Clear BSD licence as compatible with GPL 2 and 3), and the patent licence is a grant beside them, not a condition on copying. So the six libraries stay under LGPL 2.1 or later, and what a program has to do is [the same](#what-a-program-that-ships-them-has-to-do) as without the encoder.
 
 ### Text and subtitles
 
@@ -130,7 +196,7 @@ Cisco's patent licence covers personal use and other unpaid use only. OpenH264 b
 
 ```sh
 podman build -t pion-ffmpeg-build bundled                                      # Linux and Windows targets
-podman run --rm -v "$PWD/bundled:/src:ro" -v "$PWD/out:/out" pion-ffmpeg-build sh /src/build.sh linux-x86_64 full /out
+podman run --rm -v "$PWD/bundled:/src:ro" -v "$PWD/out:/out" pion-ffmpeg-build sh /src/build.sh linux-x86_64 full /out   # or slim, slim-av1, full-text, slim-text, slim-text-av1
 sh bundled/build.sh macos-arm64 full out                                       # Apple targets, on a Mac
 ANDROID_NDK=... sh bundled/build.sh android-arm64 full out
 PIONC=... sh bundled/test.sh linux-x86_64 full out/ffmpeg-linux-x86_64-full.tar.xz

@@ -171,7 +171,7 @@ static int32_t inspect_add_decoder(inspect_t *in, int index) {
     AVStream *s = in->r->fmt->streams[index];
     const AVCodec *codec = avcodec_find_decoder(s->codecpar->codec_id);
     if (codec == NULL) {
-        return PION_FFMPEG_E_NO_CODEC;
+        return no_decoder(s->codecpar->codec_id);
     }
     AVCodecContext *ctx = avcodec_alloc_context3(codec);
     if (ctx == NULL) {

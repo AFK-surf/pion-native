@@ -83,6 +83,24 @@ static bsf_name_t bsf_name(const char *s) {
     return n;
 }
 
+// NO_CODEC, always by one of these two, so that `strerror` never names the one of an earlier failure.
+static int32_t no_decoder(enum AVCodecID id) {
+    return bsf_says(PION_FFMPEG_E_NO_CODEC, "this FFmpeg build has no decoder for %s", avcodec_get_name(id));
+}
+
+static int32_t no_encoder(const char *name, enum AVCodecID id) {
+    if (strcmp(name, "libsvtav1") == 0 || (name[0] == 0 && id == AV_CODEC_ID_AV1)) {
+        return bsf_says(PION_FFMPEG_E_NO_CODEC,
+                        "this FFmpeg build cannot encode AV1, it has no libsvtav1: take a `full` build of this package's bundled/, "
+                        "or build `slim-av1` there (sh build.sh <target> slim-av1 <directory>)");
+    }
+    if (name[0] == 0 && id == AV_CODEC_ID_NONE) {
+        return bsf_says(PION_FFMPEG_E_NO_CODEC, "the container has no usual encoder for this stream: name one");
+    }
+    return bsf_says(PION_FFMPEG_E_NO_CODEC, "this FFmpeg build has no encoder %s%s", name[0] != 0 ? "" : "for ",
+                    name[0] != 0 ? bsf_name(name).s : avcodec_get_name(id));
+}
+
 static int bsf_allowed(const char *name) {
     for (size_t i = 0; i < sizeof(BSFS) / sizeof(BSFS[0]); i++) {
         if (strcmp(BSFS[i], name) == 0) {

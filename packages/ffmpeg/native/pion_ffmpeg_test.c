@@ -8287,6 +8287,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_outlet_test.h"
 #include "pion_ffmpeg_streams_test.h"
 #include "pion_ffmpeg_packets_test.h"
+#include "pion_ffmpeg_av1_test.h"
 
 static void test_encoders(void) {
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
@@ -8590,6 +8591,10 @@ static const test_t TESTS[] = {
     {test_inspect_corrupt_and_long, "inspect corrupt and long", 0},
     {test_inspect_race, "inspect race", 0},
     {test_inspect_regressions_and_data, "inspect regressions and data", 0},
+    {test_av1_decode, "av1 decode", 0},
+    {test_no_decoder, "no decoder", ONE_THREAD},
+    {test_av1_encode, "av1 encode", 0},
+    {test_no_codec, "no codec", 0},
 };
 
 // `pion_ffmpeg_test` runs all tests. Several `pion_ffmpeg_test <empty directory>` side by side run each of them once.

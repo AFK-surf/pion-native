@@ -3375,6 +3375,18 @@ static void test_edits(void) {
             }
             CHECK(last - m->f->start_time >= actual - 1000);
         }
+        int from = -1; // the keyframe it starts with: everything behind it is there
+        for (int k = 0; k < m->n; k++) {
+            from = m->p[k].key && llabs(m->p[k].pts - m->f->start_time - actual) <= 1000 ? k : from;
+        }
+        CHECK(from >= 0);
+        for (int k = from; k < m->n; k++) {
+            int there = m->p[k].pts < m->p[from].pts;
+            for (int i = 0; i < o->n && !there; i++) {
+                there = o->p[i].sum == m->p[k].sum;
+            }
+            CHECK(there);
+        }
         unload(o);
         unlink(out);
     }

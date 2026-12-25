@@ -467,6 +467,16 @@ fn run(graph : String, inputs : Array[FilterInput], given : Array[Array[Frame]])
   out
 }
 
+test "the filter of the README makes every size even" {
+  for sizes in [(1, 2), (53, 54), (54, 54), (361, 362)] {
+    let (from, to) = sizes
+    let f = ok_or_panic(Filter::open("scale=round(iw/2)*2:round(ih/2)*2", [video_input(from, 64, 25)]), "open")
+    let size = ok_or_panic(f.output(), "output")
+    expect(size.width == to && size.height == 64, "\{from} became \{size.width}")
+    ok_or_panic(f.close(), "close")
+  }
+}
+
 fn pictures(frames : Array[Frame]) -> Array[VideoFrame] {
   let out : Array[VideoFrame] = []
   for f in frames {

@@ -1721,12 +1721,14 @@ static int shown_as(reader_t *r, AVStream *st, AVFrame *f, int64_t *w, int64_t *
         return 1;
     }
     AVRational sar = av_guess_sample_aspect_ratio(r->fmt, st, f);
-    if (sar.num > 0 && sar.den > 0) {
-        int64_t wide = av_rescale(*w, sar.num, sar.den), low = av_rescale(*h, sar.den, sar.num);
-        if (size_ok(wide, *h)) {
-            *w = wide;
-        } else if (wide > *w && size_ok(*w, low)) { // too large that way
-            *h = low;
+    if (sar.num > 0 && sar.den > 0) { // the side that is too short gets longer, as `uprightSize` in web/src/edit.js does it
+        int64_t *side = sar.num < sar.den ? h : w, *other = side == h ? w : h;
+        int64_t most = FFMAX(sar.num, sar.den), least = FFMIN(sar.num, sar.den);
+        int64_t longer = av_rescale(*side, most, least), shorter = av_rescale(*other, least, most);
+        if (size_ok(longer, *other)) {
+            *side = longer;
+        } else if (size_ok(*side, shorter)) { // too large that way
+            *other = shorter;
         } // else the shape is nonsense
     }
     int32_t matrix[9];

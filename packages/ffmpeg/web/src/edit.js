@@ -84,11 +84,23 @@ export function complete(edit, durationUs) {
 
 const even = (n) => Math.max(2, Math.round(n / 2) * 2);
 
-/** The picture as it is shown, before any edit: turned upright, with square pixels. */
-export function uprightSize(stream) {
-  const sar = stream.sarNum > 0 && stream.sarDen > 0 ? stream.sarNum / stream.sarDen : 1;
-  const [w, h] = sar >= 1 ? [stream.width * sar, stream.height] : [stream.width, stream.height / sar];
-  return stream.rotation % 180 === 0 ? { width: w, height: h } : { width: h, height: w };
+// The largest picture there may be, as in native/pion_ffmpeg.h.
+const sizeOk = (a, b) => a > 0 && b > 0 && a <= 65535 && b <= 65535 && a * b <= 2 ** 28;
+
+/**
+ * The picture as it is shown, before any edit: turned upright, with square pixels. The side that is too short for
+ * that gets longer; where the picture would be too large then, the other one gets shorter. The same numbers as
+ * `upright` gives in the bridge (`shown_as`). At an angle that is no quarter it stays as it lies.
+ */
+export function uprightSize({ width: w, height: h, sarNum, sarDen, rotation }) {
+  if (sarNum > 0 && sarDen > 0) {
+    const [most, least] = [Math.max(sarNum, sarDen), Math.min(sarNum, sarDen)];
+    const [side, other] = sarNum < sarDen ? [h, w] : [w, h];
+    const [longer, shorter] = [Math.round((side * most) / least), Math.round((other * least) / most)];
+    const [a, b] = sizeOk(longer, other) ? [longer, other] : sizeOk(side, shorter) ? [side, shorter] : [side, other];
+    [w, h] = sarNum < sarDen ? [b, a] : [a, b];
+  }
+  return rotation % 180 === 90 ? { width: h, height: w } : { width: w, height: h };
 }
 
 const turnedSize = (stream, edit) => {
@@ -251,7 +263,7 @@ export function shapeFilters(stream, edit, part, { width, height }, scaler = 'bi
  * ay * x + by * y + cy]`, 0..1 as well. It cuts at the whole pixels at which the `crop` filter does.
  */
 export function placeOf(stream, edit, part, size, { width, height }) {
-  const quarters = (((stream.rotation / 90) | 0) + edit.rotate) % 4;
+  const quarters = ((turns[stream.rotation] ? stream.rotation / 90 : 0) + edit.rotate) % 4;
   const [w, h] = quarters % 2 === 0 ? [width, height] : [height, width]; // as it is turned
   const piece = shownPiece(stream, edit, part);
   const { all, box } = piece;

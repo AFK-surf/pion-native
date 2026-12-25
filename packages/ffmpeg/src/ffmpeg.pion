@@ -384,7 +384,8 @@ pub val struct ReadOptions {
   /// Decoder threads. 0 is automatic.
   pub threads : Int
   /// Pictures as players show them: turned the way the recording says (phones), mirrored where it says so, and
-  /// with square pixels. `width`, `height` and `Reader::info` are then about these: `rotation` is 0. Off, so
+  /// with square pixels: the side that is too short for that gets longer. The size may be odd, which most encoders
+  /// do not take. `width`, `height` and `Reader::info` are then about these: `rotation` is 0. Off, so
   /// that programs which turn pictures by `StreamInfo.rotation` do not turn them twice.
   pub upright : Bool
   /// What to make of HDR. Other pictures are the same either way.

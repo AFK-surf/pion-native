@@ -1267,6 +1267,29 @@ test('a cut in a transport stream, which has no index, decoded by the browser', 
   }
 });
 
+test('of the pictures that lead up to a part, an export copies only the one that is shown', async () => {
+  await browserFile();
+  // Key pictures are 2 s apart. The second part begins between two pictures, the third with one, the last is the end.
+  const parts = [{ startUs: 3.21 * S, endUs: 3.6 * S }, { startUs: 1.51 * S, endUs: 1.8 * S }, { startUs: 1.8 * S, endUs: 2 * S }, { startUs: 5.9 * S, endUs: 6 * S }];
+  const { copied, frames } = await page.run(async (parts) => {
+    const engine = faulty();
+    const media = await engine.open(await bytes('h264.mp4'));
+    const { file, decodedBy } = await media.export({ parts });
+    const { copied } = await engine.counts('exporter');
+    const data = await base64(file);
+    engine.close();
+    return { copied: [decodedBy, copied], frames: data };
+  }, parts);
+  await writeFile(join(dir, 'led-up.mp4'), Buffer.from(frames, 'base64'));
+  const whole = await exported('h264.mp4', 'led-up-ffmpeg.mp4', { parts }, {}, 'ffmpeg');
+  // 98 or so are decoded for the 25 that are shown. The decoder gives some behind a part as well.
+  assert.ok(copied[0] === 'browser' && copied[1] >= 24 && copied[1] < 45, `${copied}`);
+  for (const t of [0, 0.36, 0.4, 0.64, 0.72, 0.88, 0.92]) {
+    const off = difference(await still(join(dir, 'led-up.mp4'), t), await still(whole.path, t), 3);
+    assert.ok(off < 3, `at ${t} s the pictures differ by ${off}`);
+  }
+});
+
 test('files that do not say how long they are', async () => {
   const r = await page.run(async () => {
     const out = {};

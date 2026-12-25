@@ -118,16 +118,19 @@ export async function plan(info, config, size, prefer = {}) {
  * called whenever something may have come out of the filters; it takes that on and says whether there is
  * room for more. Whatever it waits for rings the `bell`.
  *
- * What plays also gives a `pace` (see pace.js), since it cannot wait for its pictures.
+ * What plays also gives a `pace` (see pace.js), since it cannot wait for its pictures. What does not gives the `parts` of
+ * the job.
  */
 export class Pump {
   bell = new Bell();
   pictures = []; // decoded, not yet in the filters
   failure = null;
   dec = null;
+  part = 0;
+  kept = 0; // how many of the pictures wait for the one behind them
 
-  constructor(ff, job, { decoder, stream, fps, signal, move, pace = null }) {
-    Object.assign(this, { ff, job, decoder, stream, fps, signal, move, pace });
+  constructor(ff, job, { decoder, stream, fps, signal, move, pace = null, parts = [] }) {
+    Object.assign(this, { ff, job, decoder, stream, fps, signal, move, pace, parts });
     signal?.addEventListener('abort', this.bell.ring);
   }
 
@@ -140,6 +143,19 @@ export class Pump {
   check() {
     this.signal?.throwIfAborted();
     if (this.failure) throw this.failure;
+  }
+
+  /**
+   * The next picture for the filters, or null. Of those between the key picture and the part only the last can be
+   * shown, so the others are closed before they are copied, which can take longer than all else; and one of them waits
+   * for the next, unless it is the last `one`.
+   */
+  next(rest) {
+    const { pictures } = this;
+    const startUs = this.parts[this.part]?.startUs ?? -Infinity;
+    while (pictures.length > 1 && pictures[1].timestamp <= startUs) pictures.shift().close();
+    this.kept = pictures.length === 1 && pictures[0].timestamp < startUs && rest !== 'one' ? 1 : 0;
+    return this.kept === 0 ? (pictures.shift() ?? null) : null;
   }
 
   /**
@@ -156,7 +172,7 @@ export class Pump {
         pace.leaveOut(this.pictures, rest);
         if (pace.soundFirst()) return;
       }
-      const picture = pace ? pace.pick(this.pictures, rest, this.dec?.waiting ?? 0) : (this.pictures.shift() ?? null);
+      const picture = pace ? pace.pick(this.pictures, rest, this.dec?.waiting ?? 0) : this.next(rest);
       if (picture !== null) {
         const began = performance.now();
         try {
@@ -173,7 +189,7 @@ export class Pump {
         continue;
       }
       const room = await this.move();
-      if (room && this.pictures.length <= (rest === 'one' ? 0 : (pace?.kept ?? 0)) && (this.dec?.waiting ?? 0) < 12) return;
+      if (room && this.pictures.length <= (rest === 'one' ? 0 : (pace ?? this).kept) && (this.dec?.waiting ?? 0) < 12) return;
       await this.bell.wait();
     }
   }
@@ -215,6 +231,7 @@ export class Pump {
       } else if (step === STEP.PART) {
         if (this.dec !== null) await this.finishDecoding();
         this.pace?.nextPart();
+        this.part++;
       }
     }
     if (this.dec !== null) {
@@ -256,8 +273,9 @@ export async function transcode(ff, { blob, output, info, edit, size, decoder, e
   const stream = info.video === null ? null : info.streams[info.video];
   const total = lengthUs(edit);
   const fps = size.fpsNum / size.fpsDen;
+  const parts = jobParts(stream, edit, size);
   const job = ff.openJob(blob, output, {
-    parts: jobParts(stream, edit, size), video: stream !== null, audio: sound && info.audio !== null,
+    parts, video: stream !== null, audio: sound && info.audio !== null,
     decodeOutside: decoder !== null, encodeOutside: encoder !== null,
     width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen,
     videoBitRate: videoBitRate(size, encoder !== null), audioBitRate: AUDIO_BIT_RATE,
@@ -311,7 +329,7 @@ export async function transcode(ff, { blob, output, info, edit, size, decoder, e
     signal?.addEventListener('abort', abort);
   });
   aborted.catch(() => {});
-  const pump = new Pump(ff, job, { decoder: stream === null ? null : decoder, stream, fps, signal, move });
+  const pump = new Pump(ff, job, { decoder: stream === null ? null : decoder, stream, fps, signal, move, parts });
 
   try {
     if (encoder !== null && stream !== null) {

@@ -8,8 +8,9 @@ const take = (name) => {
 };
 let release;
 
-// What a test may ask for by `{ fault: 'counts' }`: pictures the browser decoded, bytes read of files.
-const counts = { fault: 'counts', decoded: 0, read: 0 };
+// What a test may ask for by `{ fault: 'counts' }`: pictures the browser decoded, those copied into FFmpeg's
+// memory, bytes read of files.
+const counts = { fault: 'counts', decoded: 0, copied: 0, read: 0 };
 
 // Ahead of the worker's own handler, which does not see these.
 addEventListener('message', (event) => {
@@ -25,6 +26,7 @@ addEventListener('message', (event) => {
 if (typeof VideoFrame !== 'undefined') {
   const { copyTo } = VideoFrame.prototype;
   VideoFrame.prototype.copyTo = async function (...args) {
+    counts.copied++;
     if (take('hold')) {
       const held = new Promise((resolve) => (release = resolve));
       postMessage({ fault: 'held' });

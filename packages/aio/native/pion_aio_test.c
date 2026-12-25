@@ -54,6 +54,18 @@ static int64_t now_us(void) {
   return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
+/* Nothing here waits for ever: a test that hangs fails, and says which one it was. */
+static _Atomic int64_t g_until;
+static const char *_Atomic g_test;
+static void *watch_over(void *p) {
+  for (;; nap(100)) {
+    int64_t until = atomic_load(&g_until);
+    if (until && now_us() > until) { fprintf(stderr, "[%s] %s hangs\n", g_name, atomic_load(&g_test)); abort(); }
+  }
+  return p;
+}
+#define RUN(test) (atomic_store(&g_test, #test), atomic_store(&g_until, now_us() + 60000000), (void)(test))
+
 /* ---- A task, as the Pion side starts one ---- */
 typedef struct {
   pthread_t t;
@@ -237,6 +249,130 @@ static void test_fake(void) {
   IS(pion_aio_shutdown(io), 0);
   IS(pion_aio_shutdown(io), PION_AIO_E_CLOSED);
   IS(pion_aio_test_open_handles(), before);
+}
+
+/* Cancels, closes, ends and a lack of buffers in any order, a thousand rounds for each seed, and what has to hold is looked
+ * at after every step. The fake decides when what happens, so a seed that fails fails again. */
+static void test_fake_random(unsigned seed) {
+  enum { CONNS = 150, OPS = 170 }; /* more than go on at once */
+#define RND(n) ((int)((seed = seed * 1103515245u + 12345u) >> 16) % (n))
+  struct { int64_t c, op; int left, hangs, err, over, next, want; } x[CONNS] = {{0}};
+  int64_t held[OPS];
+  int nheld = 0, order[64];
+  char say[32];
+  snprintf(say, sizeof say, "fake, seed %u", seed);
+  g_name = say;
+  int before = pion_aio_test_open_handles();
+  for (int i = 0; i < 64; i++) order[i] = RND(400);
+  int64_t io = pion_aio_fake_open(order, 64, 8), b = pion_aio_batch_open(io, OPS, 4);
+  for (int round = 0; round < 1000; round++) {
+    int what = RND(16), i = RND(CONNS);
+    if (what < 6) { /* some that have none get one */
+      for (int k = RND(40); k > 0; k--, i = (i + 1) % CONNS) {
+        if (x[i].op) continue;
+        if (!x[i].c) {
+          CHECK((x[i].c = pion_aio_fake_conn(io, -1)) > 0);
+          x[i].left = RND(5);
+          x[i].next = x[i].want = x[i].err = 0;
+          for (int m = 0; m < x[i].left; m++) IS(pion_aio_fake_feed(io, x[i].c, 0, &(int){x[i].next++}, 4, 0), 0);
+          x[i].hangs = RND(2);
+          if (x[i].hangs) IS(pion_aio_fake_feed(io, x[i].c, 2, NULL, 0, 0), 0);
+          else if (RND(2)) IS(pion_aio_fake_feed(io, x[i].c, 1, NULL, 0, x[i].err = -ECONNRESET), 0);
+        }
+        CHECK((x[i].op = pion_aio_batch_submit(b, PION_AIO_RECV_ALL, x[i].c, 0, 0, 0, 0, i)) > 0);
+        x[i].over = 0;
+      }
+    } else if (what < 8) {
+      for (int k = RND(OPS); k > 0; k--) {
+        int64_t h = pion_aio_batch_buf(b);
+        if (h == PION_AIO_E_FULL) break;
+        CHECK(h > 0);
+        held[nheld++] = h;
+      }
+    } else if (what < 10) {
+      int most = RND(2) ? 4 : OPS;
+      for (int k = RND(most); k > 0 && nheld; k--) { int m = RND(nheld); pion_aio_batch_free(b, held[m]); held[m] = held[--nheld]; }
+    } else if (what == 10) {
+      if (x[i].op) { pion_aio_batch_cancel(b, x[i].op); if (!x[i].over) x[i].over = PION_AIO_E_CANCELED; }
+    } else if (what == 11) {
+      if (x[i].c) {
+        pion_aio_close(io, x[i].c);
+        x[i].c = 0;
+        if (x[i].op) x[i].over = x[i].over ? 1 : PION_AIO_E_CLOSED; /* 1: both, and either may be told */
+      }
+    } else {
+      pion_aio_done d[OPS];
+      int over = 0, ready = 0, under_way = 0;
+      for (int k = 0; k < CONNS; k++) {
+        under_way += x[k].op != 0;
+        over += x[k].op && x[k].over;
+        ready += x[k].op && (x[k].over || x[k].left || !x[k].hangs);
+      }
+      int for_ever = under_way && (ready || nheld == OPS) && RND(2); /* else it may rightly wait for ever */
+      int n = pion_aio_batch_wait(b, d, 1 + RND(OPS), for_ever ? -1 : 0);
+      if (n == PION_AIO_E_FULL) { CHECK(for_ever && nheld == OPS); n = 0; }
+      else CHECK(n >= !!for_ever);
+      if (!n) IS(over, 0);
+      IS(pion_aio_test_batch(b, !n), 0);
+      for (int k = 0; k < n; k++) {
+        int w = (int)d[k].tag, got = -1;
+        IS(d[k].op, x[w].op);
+        if (d[k].kind == PION_AIO_RECV_ALL) {
+          IS(d[k].res, 4);
+          IS(pion_aio_batch_copy_out(b, d[k].buf, 0, &got, 4), 0);
+          IS(got, x[w].want++);
+          x[w].left--;
+          held[nheld++] = d[k].buf;
+          continue;
+        }
+        if (x[w].over) CHECK(x[w].over == 1 ? d[k].res == PION_AIO_E_CANCELED || d[k].res == PION_AIO_E_CLOSED : d[k].res == x[w].over || (!x[w].left && d[k].res == x[w].err));
+        else { IS(x[w].left, 0); CHECK(!x[w].hangs); IS(d[k].res, x[w].err); }
+        x[w].op = 0;
+        if (x[w].c && d[k].res != PION_AIO_E_CANCELED) { pion_aio_close(io, x[w].c); x[w].c = 0; }
+      }
+    }
+    IS(pion_aio_test_batch(b, 0), 0);
+  }
+  pion_aio_batch_close(b);
+  for (int i = 0; i < CONNS; i++) if (x[i].c) pion_aio_close(io, x[i].c);
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_open_handles(), before);
+#undef RND
+}
+/* The same from another thread, on the fake: one has no buffer, the other one hangs, so that `wait` sleeps. */
+static void fake_batch_parked(void *p) {
+  job *j = p;
+  int64_t b = pion_aio_batch_open(j->io, 1, 16), h = buf_of(b);
+  pion_aio_done d;
+  CHECK(h > 0 && pion_aio_batch_submit(b, PION_AIO_RECV_ALL, j->a, 0, 0, 0, 0, 0) > 0);
+  j->got[0] = pion_aio_batch_wait(b, &d, 1, -1);
+  IS(j->got[0], PION_AIO_E_FULL);
+  int64_t b2 = pion_aio_batch_open(j->io, 2, 16);
+  CHECK(pion_aio_batch_submit(b2, PION_AIO_RECV, j->b, buf_of(b2), 0, -1, 0, 1) > 0 && buf_of(b2) > 0);
+  pion_aio_batch_close(b);
+  CHECK(pion_aio_batch_submit(b2, PION_AIO_RECV_ALL, j->a, 0, 0, 0, 0, 0) > 0);
+  j->step = 1;
+  IS(pion_aio_batch_wait(b2, &d, 1, -1), 1);
+  IS(d.tag, 0);
+  IS(d.res, PION_AIO_E_CLOSED);
+  pion_aio_batch_close(b2);
+}
+static void test_fake_parked(void) {
+  int64_t io = pion_aio_fake_open(NULL, 0, 8);
+  for (int i = 0; i < 20; i++) {
+    int64_t c[2];
+    for (int k = 0; k < 2; k++) { c[k] = pion_aio_fake_conn(io, -1); IS(pion_aio_fake_feed(io, c[k], 2, NULL, 0, 0), 0); }
+    job j = {0};
+    IS(pion_aio_group_enter(io), 0);
+    go(&j, io, fake_batch_parked, c[0], c[1]);
+    while (!j.step) nap(1);
+    if (i & 1) nap(2);
+    pion_aio_close(io, c[0]);
+    done_with(&j);
+    pion_aio_group_exit();
+    pion_aio_close(io, c[1]);
+  }
+  IS(pion_aio_shutdown(io), 0);
 }
 
 /* ---- Every real implementation ----
@@ -1106,7 +1242,7 @@ static void test_crowd(int64_t io, int64_t l) {
 
 /* Connections that always have something more do not keep the others waiting: the system is asked again soon. */
 static void test_fair(int64_t io) {
-  enum { HOT = 60 };
+  enum { HOT = 100 };
   if (g_mode == PION_AIO_THREADS) return; /* there each waits in a thread of its own */
   int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), b = pion_aio_batch_open(io, HOT + 1, 1);
   int raw[HOT + 1];
@@ -1132,12 +1268,572 @@ static void test_fair(int64_t io) {
       handed++;
     }
   }
-  CHECK(late <= 150); /* 32 until the system is asked, and what was in front by then */
+  if (late > 4 * HOT) { fprintf(stderr, "[%s] %d receives came before the quiet one\n", g_name, late); abort(); } /* 32 until the system is asked, then all in front */
   pion_aio_batch_close(b);
   for (int i = 0; i <= HOT; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
   pion_aio_close(io, l);
 }
+/* Nor do they keep new clients out: with few accepts under way each has to come back soon, however many are busy. */
+static void test_crowd_busy(int64_t io) {
+  enum { HOT = 200, NEW = 60, ACCEPTS = 4 };
+  if (g_mode == PION_AIO_THREADS) return;
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), b = pion_aio_batch_open(io, HOT + ACCEPTS, 1), c[HOT];
+  int raw[HOT], crowd[NEW], got = 0, handed = 0;
+  static char much[8000];
+  pion_aio_done d[32];
+  for (int i = 0; i < HOT; i++) { c[i] = pair(io, l, &raw[i]); CHECK(put(raw[i], much, sizeof much) == sizeof much); }
+  nap(20);
+  for (int i = 0; i < ACCEPTS; i++) sub(b, PION_AIO_ACCEPT, l, HOT);
+  for (int i = 0; i < HOT; i++) sub(b, PION_AIO_RECV, c[i], i);
+  while (got < NEW) {
+    int n = pion_aio_batch_wait(b, d, 32, 5000);
+    CHECK(n > 0);
+    if (!handed) { for (int i = 0; i < NEW; i++) crowd[i] = raw_to(pion_aio_port(io, l)); nap(20); }
+    for (int i = 0; i < n; i++) {
+      if (d[i].tag == HOT) {
+        CHECK(d[i].made > 0);
+        pion_aio_close(io, d[i].made);
+        got++;
+        sub(b, PION_AIO_ACCEPT, l, HOT);
+        continue;
+      }
+      IS(d[i].res, 1);
+      pion_aio_batch_free(b, d[i].buf);
+      sub(b, PION_AIO_RECV, c[d[i].tag], d[i].tag);
+      handed++;
+    }
+  }
+  /* At most one turn of all the others for each time the accepts start again. Linux 7.0 needs that, 6.8 a third, epoll
+   * less; where they waited at the end of a long ring, none came in before the others were through: 1600000. */
+  if (handed > (NEW / ACCEPTS + 5) * HOT) { fprintf(stderr, "[%s] %d receives came before the last new client\n", g_name, handed); abort(); }
+  pion_aio_batch_close(b);
+  for (int i = 0; i < HOT; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
+  for (int i = 0; i < NEW; i++) hang_up(crowd[i]);
+  pion_aio_close(io, l);
+}
 
+/* Standing receives. What was sent is a count, so that a byte lost, doubled or out of place shows. */
+static int64_t all_of(int64_t b, int64_t c, int64_t tag) { return pion_aio_batch_submit(b, PION_AIO_RECV_ALL, c, 0, 0, 0, 0, tag); }
+typedef struct { uint32_t out, in; } counted;
+static uint8_t nth(uint32_t k) { return (uint8_t)(k * 7 + (k >> 8)); }
+static void put_count(int raw, counted *n, int len) {
+  uint8_t x[4096];
+  for (int i = 0; i < len; i++) x[i] = nth(n->out + (uint32_t)i);
+  int k = put(raw, x, (size_t)len);
+  CHECK(k > 0 || would_block());
+  if (k > 0) n->out += (uint32_t)k;
+}
+/* Looks at a piece; its buffer stays the caller's. */
+static void is_next(int64_t b, const pion_aio_done *d, counted *n) {
+  uint8_t x[4096];
+  IS(d->kind, PION_AIO_RECV_ALL);
+  CHECK(d->res > 0 && d->buf > 0);
+  IS(pion_aio_batch_copy_out(b, d->buf, 0, x, d->res), 0);
+  for (int i = 0; i < d->res; i++) IS(x[i], nth(n->in++));
+}
+static void is_over(const pion_aio_done *d, int32_t res) {
+  IS(d->kind, PION_AIO_RECV);
+  IS(d->res, res);
+  IS(d->buf, 0);
+}
+/* Takes pieces until everything that was sent has come. */
+static void take_all(int64_t b, counted *n) {
+  while (n->in != n->out) {
+    pion_aio_done d = one(b);
+    is_next(b, &d, n);
+    pion_aio_batch_free(b, d.buf);
+  }
+}
+static void close_late(void *p) {
+  job *j = p;
+  nap(20);
+  pion_aio_close(j->io, j->a);
+}
+static void test_standing(int64_t io, int64_t l) {
+  pion_aio_done d;
+  int raw, other;
+  counted n = {0, 0}, m = {0, 0};
+  int64_t b = pion_aio_batch_open(io, 8, 100), c = pair(io, l, &raw), o = all_of(b, c, 5);
+  CHECK(o > 0);
+  /* Nothing can wait behind it, and a refused receive gives its buffer back. */
+  IS(all_of(b, c, 6), PION_AIO_E_INVALID);
+  for (int i = 0; i < 20; i++) IS(pion_aio_batch_submit(b, PION_AIO_RECV, c, buf_of(b), 0, -1, 0, 0), PION_AIO_E_INVALID);
+  IS(pion_aio_batch_wait(b, &d, 1, 5), 0);
+  /* Far more than there are buffers, in many pieces and in few; sending goes on meanwhile. */
+  for (int i = 0; i < 60; i++) {
+    put_count(raw, &n, 1 + i * 37 % 1500);
+    if (i % 3) take_all(b, &n);
+    if (i % 10 == 0) {
+      char x[100];
+      sub(b, PION_AIO_SEND, c, 9);
+      do {
+        d = one(b);
+        if (d.kind == PION_AIO_RECV_ALL) is_next(b, &d, &n);
+        CHECK(d.res >= 0 && d.tag == (d.kind == PION_AIO_SEND ? 9 : 5) && (d.kind == PION_AIO_SEND || d.op == o));
+        pion_aio_batch_free(b, d.buf);
+      } while (d.kind != PION_AIO_SEND);
+      raw_read(raw, x, 100);
+    }
+  }
+  take_all(b, &n);
+  /* What came before a cancel is handed out before the end of it, and what comes later is for the next one. */
+  put_count(raw, &n, 300);
+  nap(20);
+  IS(pion_aio_batch_wait(b, &d, 1, 1000), 1);
+  is_next(b, &d, &n);
+  pion_aio_batch_free(b, d.buf);
+  pion_aio_batch_cancel(b, o);
+  while ((d = one(b)).kind == PION_AIO_RECV_ALL) { is_next(b, &d, &n); pion_aio_batch_free(b, d.buf); }
+  is_over(&d, PION_AIO_E_CANCELED);
+  CHECK(d.op == o && d.tag == 5);
+  IS(pion_aio_batch_wait(b, &d, 1, -1), 0); /* nothing is under way */
+  put_count(raw, &n, 10);
+  sub(b, PION_AIO_RECV, c, 0); /* one behind a plain one starts after it */
+  CHECK(all_of(b, c, 7) > 0);
+  IS(pion_aio_batch_submit(b, PION_AIO_RECV, c, buf_of(b), 0, -1, 0, 0), PION_AIO_E_INVALID);
+  d = one(b);
+  IS(d.kind, PION_AIO_RECV);
+  CHECK(d.buf > 0);
+  d.kind = PION_AIO_RECV_ALL;
+  is_next(b, &d, &n);
+  pion_aio_batch_free(b, d.buf);
+  /* The peer finishes: first all it sent, then 0. */
+  put_count(raw, &n, 900);
+  IS(shutdown(raw, SHUT_WR), 0);
+  take_all(b, &n);
+  d = one(b);
+  is_over(&d, 0);
+  IS(d.tag, 7);
+  CHECK(all_of(b, c, 0) > 0); /* and again, as `recv` does */
+  d = one(b);
+  is_over(&d, 0);
+  hang_up(raw);
+  pion_aio_close(io, c);
+  IS(all_of(b, c, 0), PION_AIO_E_CLOSED);
+
+  /* Closed here, by this thread and by another one, with data at hand and without. */
+  for (int i = 0; i < 4; i++) {
+    n = (counted){0, 0};
+    c = pair(io, l, &raw);
+    CHECK(all_of(b, c, i) > 0);
+    if (i & 1) { put_count(raw, &n, 50); d = one(b); is_next(b, &d, &n); pion_aio_batch_free(b, d.buf); }
+    else IS(pion_aio_batch_wait(b, &d, 1, 2), 0);
+    job j = {0};
+    int late = i > 1 && g_mode != PION_AIO_SINGLE;
+    if (late) { CHECK(pion_aio_group_enter(io) == 0); go(&j, io, close_late, c, 0); }
+    else pion_aio_close(io, c);
+    d = one(b);
+    is_over(&d, PION_AIO_E_CLOSED);
+    if (late) { done_with(&j); pion_aio_group_exit(); }
+    hang_up(raw);
+  }
+  /* The peer breaks it off. */
+  c = pair(io, l, &raw);
+  CHECK(all_of(b, c, 0) > 0);
+  IS(pion_aio_batch_wait(b, &d, 1, 2), 0);
+  reset_by_peer(raw);
+  d = one(b);
+  is_over(&d, -ECONNRESET);
+  pion_aio_close(io, c);
+  pion_aio_batch_close(b);
+
+  /* Every buffer is held: nothing is lost, nobody is told that the connection ended, and one that is given back is enough. */
+  enum { HAVE = 4 };
+  int64_t held[HAVE + 1], c2, o2;
+  int nheld = 0, first = 0;
+  b = pion_aio_batch_open(io, HAVE, 64);
+  c = pair(io, l, &raw);
+  c2 = pair(io, l, &other);
+  n = m = (counted){0, 0};
+  CHECK(all_of(b, c, 0) > 0);
+  o2 = all_of(b, c2, 1);
+  CHECK(o2 > 0);
+  put_count(raw, &n, 1000);
+  put_count(other, &m, 1000);
+  int32_t r;
+  while ((r = pion_aio_batch_wait(b, &d, 1, -1)) == 1) {
+    CHECK(nheld < HAVE);
+    is_next(b, &d, d.tag ? &m : &n);
+    held[nheld++] = d.buf;
+  }
+  IS(r, PION_AIO_E_FULL); /* it would wait for ever */
+  IS(nheld, HAVE);
+  IS(pion_aio_batch_buf(b), PION_AIO_E_FULL);
+  IS(pion_aio_batch_wait(b, &d, 1, 5), 0);
+  while (n.in != n.out || m.in != m.out) {
+    pion_aio_batch_free(b, held[first++ % HAVE]);
+    IS(pion_aio_batch_wait(b, &d, 1, -1), 1);
+    is_next(b, &d, d.tag ? &m : &n);
+    held[(first - 1) % HAVE] = d.buf;
+  }
+  put_count(raw, &n, 100);
+  put_count(other, &m, 100);
+  IS(pion_aio_batch_wait(b, &d, 1, 20), 0);
+  /* The end of one needs no buffer. */
+  pion_aio_batch_cancel(b, o2);
+  d = one(b);
+  is_over(&d, PION_AIO_E_CANCELED);
+  int64_t t = pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 60000, 0); /* so that it waits */
+  CHECK(t > 0);
+  if (g_mode != PION_AIO_SINGLE) {
+    job j = {0};
+    IS(pion_aio_group_enter(io), 0);
+    go(&j, io, close_late, c, 0);
+    IS(pion_aio_batch_wait(b, &d, 1, -1), 1);
+    done_with(&j);
+    pion_aio_group_exit();
+  } else {
+    pion_aio_close(io, c);
+    d = one(b);
+  }
+  is_over(&d, PION_AIO_E_CLOSED);
+  CHECK(all_of(b, c2, 0) > 0); /* closed with one that has no buffer and one that has data */
+  pion_aio_batch_wait(b, &d, 1, 0);
+  pion_aio_batch_close(b);
+  pion_aio_close(io, c2);
+  hang_up(raw);
+  hang_up(other);
+
+  b = pion_aio_batch_open(io, 8, 16);
+  c = pair(io, l, &raw);
+  n = (counted){0, 0};
+  CHECK(all_of(b, c, 0) > 0);
+  put_count(raw, &n, 500);
+  nap(5);
+  IS(pion_aio_batch_wait(b, &d, 1, 1000), 1);
+  pion_aio_batch_close(b); /* pieces wait that nobody hears of */
+  pion_aio_close(io, c);
+  hang_up(raw);
+}
+/* Whoever holds a buffer can send it, however many operations without one are under way: else what came would be lost. */
+static void test_always_room(int64_t io, int64_t l) {
+  enum { OPS = 3, SIZE = 64 };
+  int raw;
+  unsigned char x[OPS * SIZE], y[OPS * SIZE];
+  int64_t c = pair(io, l, &raw), b = pion_aio_batch_open(io, OPS, SIZE), h[OPS];
+  for (int i = 0; i < OPS * SIZE; i++) x[i] = (unsigned char)(i * 7);
+  CHECK(all_of(b, c, 0) > 0);
+  for (int i = 1; i < OPS; i++) CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 60000, i) > 0);
+  IS(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 1, 0), PION_AIO_E_FULL);
+  for (int round = 0; round < 3; round++) {
+    CHECK(put(raw, x, sizeof x) == sizeof x);
+    for (int i = 0; i < OPS; i++) {
+      pion_aio_done d = one(b);
+      IS(d.kind, PION_AIO_RECV_ALL);
+      IS(d.res, SIZE);
+      h[i] = d.buf;
+    }
+    for (int i = 0; i < OPS; i++) CHECK(pion_aio_batch_submit(b, PION_AIO_SEND, c, h[i], 0, SIZE, 0, 7) > 0);
+    for (int i = 0; i < OPS; i++) {
+      pion_aio_done d = one(b);
+      IS(d.kind, PION_AIO_SEND);
+      IS(d.res, 0);
+      pion_aio_batch_free(b, d.buf);
+    }
+    CHECK(recv(raw, (void *)y, sizeof y, MSG_WAITALL) == sizeof y && !memcmp(x, y, sizeof x));
+  }
+  IS(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 1, 0), PION_AIO_E_FULL);
+  pion_aio_batch_close(b);
+  pion_aio_close(io, c);
+  hang_up(raw);
+}
+
+/* More of them without a buffer than are started again at once: all that are over are told, whichever they are. */
+static void test_standing_over(int64_t io, int64_t l) {
+  enum { MANY = 300 };
+  static int64_t h[MANY], op[MANY], c[MANY];
+  static int raw[MANY];
+  const int ops = g_mode == PION_AIO_THREADS ? 40 : MANY; /* each has a thread */
+  pion_aio_done d;
+  for (int i = 0; i < ops; i++) c[i] = pair(io, l, &raw[i]);
+  for (int how = 0; how < 3; how++) {
+    int64_t b = pion_aio_batch_open(io, ops, 16);
+    for (int i = 0; i < ops; i++) CHECK((h[i] = pion_aio_batch_buf(b)) > 0);
+    for (int i = 0; i < ops; i++) CHECK((op[i] = all_of(b, c[i], i)) > 0);
+    if (g_mode != PION_AIO_THREADS) IS(pion_aio_batch_wait(b, &d, 1, -1), PION_AIO_E_FULL);
+    if (how) {
+      if (how == 1) pion_aio_batch_cancel(b, op[ops - 10]);
+      else pion_aio_close(io, c[ops - 10]);
+      IS(pion_aio_batch_wait(b, &d, 1, 5000), 1);
+      IS(d.tag, ops - 10);
+      IS(d.res, how == 1 ? PION_AIO_E_CANCELED : PION_AIO_E_CLOSED);
+      if (g_mode != PION_AIO_THREADS) IS(pion_aio_batch_wait(b, &d, 1, -1), PION_AIO_E_FULL);
+    }
+    pion_aio_batch_close(b);
+  }
+  for (int i = 0; i < ops; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
+}
+/* The program always has something else to do, and hears nevertheless of one that is over far back in the queue. */
+static void test_standing_busy(int64_t io, int64_t l) {
+  enum { MANY = 100 };
+  int raw[MANY];
+  int64_t c[MANY], op[MANY], b = pion_aio_batch_open(io, 2 * MANY, 16);
+  const int ops = g_mode == PION_AIO_THREADS ? 40 : MANY;
+  pion_aio_done d;
+  for (int i = 0; i < 2 * MANY; i++) buf_of(b);
+  for (int i = 0; i < ops; i++) { c[i] = pair(io, l, &raw[i]); CHECK((op[i] = all_of(b, c[i], i)) > 0); }
+  for (int i = 0; i < 10; i++) CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 0, 1000) > 0);
+  for (int how = 1; how < 3; how++) {
+    int others = 0;
+    for (int i = 0; i < 300; i++) { /* the timers go on */
+      if (i == 150) { if (how == 1) pion_aio_batch_cancel(b, op[ops - how]); else pion_aio_close(io, c[ops - how]); }
+      IS(pion_aio_batch_wait(b, &d, 1, 5000), 1);
+      if (d.tag != 1000) { IS(d.tag, ops - how); break; }
+      others++;
+      CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 0, 1000) > 0);
+    }
+    CHECK(d.tag != 1000 && others >= 150);
+  }
+  pion_aio_batch_close(b);
+  for (int i = 0; i < ops; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
+}
+/* A connection is closed by another thread while its receive finds no buffer: before, while or after `wait` goes to sleep. */
+typedef struct { int64_t io, c; int us; } closing_at;
+static void *close_at(void *p) {
+  closing_at *a = p;
+  for (int64_t end = now_us() + a->us; now_us() < end; ) {}
+  pion_aio_close(a->io, a->c);
+  return NULL;
+}
+static void test_standing_closed(int64_t io, int64_t l) {
+  int64_t b = pion_aio_batch_open(io, 2, 16);
+  CHECK(buf_of(b) > 0 && buf_of(b) > 0);
+  for (int i = 0; i < 600; i++) {
+    int raw, sleeps = i & 1;
+    closing_at a = {io, pair(io, l, &raw), i % 60};
+    pthread_t t;
+    pion_aio_done d;
+    int64_t timer = sleeps ? pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 100000, 1000) : 0;
+    CHECK(!pthread_create(&t, NULL, close_at, &a));
+    int64_t id = all_of(b, a.c, i);
+    CHECK(id > 0 || id == PION_AIO_E_CLOSED);
+    for (int n = 0; id > 0 && n != 1; ) {
+      n = pion_aio_batch_wait(b, &d, 1, -1);
+      CHECK(n == 1 || (n == PION_AIO_E_FULL && !sleeps));
+      if (n == 1) { IS(d.tag, i); IS(d.res, PION_AIO_E_CLOSED); }
+    }
+    CHECK(!pthread_join(t, NULL));
+    if (sleeps) { pion_aio_batch_cancel(b, timer); IS(one(b).res, PION_AIO_E_CANCELED); }
+    hang_up(raw);
+  }
+  pion_aio_batch_close(b);
+}
+/* Once no standing receive is under way the program can have every buffer, and while one is a part of them. */
+static void test_standing_lends(int64_t io, int64_t l) {
+  for (int ops = 1; ops < 6; ops++) {
+    int64_t b = pion_aio_batch_open(io, ops, 16), h[6];
+    for (int round = 0; round < 3; round++) {
+      int raw;
+      int64_t c = pair(io, l, &raw);
+      CHECK(all_of(b, c, 0) > 0);
+      for (int i = 0; i < 3; i++) { /* an echo, which with one buffer has to do with that */
+        char x[4] = "";
+        CHECK(put(raw, "abc", 3) == 3);
+        pion_aio_done d = one(b);
+        IS(d.res, 3);
+        CHECK(pion_aio_batch_submit(b, PION_AIO_SEND, c, d.buf, 0, 3, 0, 1) > 0);
+        d = one(b);
+        IS(d.kind, PION_AIO_SEND);
+        pion_aio_batch_free(b, d.buf);
+        raw_read(raw, x, 3);
+        CHECK(!memcmp(x, "abc", 3));
+      }
+      int n = 0;
+      while ((h[n] = pion_aio_batch_buf(b)) > 0) n++;
+      CHECK(n >= (ops + 1) / 2);
+      while (n) pion_aio_batch_free(b, h[--n]);
+      hang_up(raw);
+      IS(one(b).res, 0);
+      for (n = 0; n < ops; n++) CHECK((h[n] = pion_aio_batch_buf(b)) > 0);
+      IS(pion_aio_batch_buf(b), PION_AIO_E_FULL);
+      while (n) pion_aio_batch_free(b, h[--n]);
+      pion_aio_close(io, c);
+    }
+    pion_aio_batch_close(b);
+  }
+}
+#ifndef _WIN32
+/* Whether the kernel takes buffers for standing receives: some of Linux 6.8 refuse that as those before 5.19 do. */
+static int lends(int64_t io, int64_t l) {
+  if (g_mode != PION_AIO_URING) return 0;
+  int raw, n = 0;
+  int64_t c = pair(io, l, &raw), b = pion_aio_batch_open(io, 4, 16);
+  pion_aio_done d;
+  CHECK(all_of(b, c, 0) > 0);
+  IS(pion_aio_batch_wait(b, &d, 1, 5), 0);
+  while (pion_aio_batch_buf(b) > 0) n++;
+  pion_aio_batch_close(b);
+  pion_aio_close(io, c);
+  hang_up(raw);
+  return n < 4;
+}
+#endif
+#ifdef __linux__
+/* Canceled, and the kernel's last word is that it had no buffer. */
+static void test_standing_canceled_dry(int64_t io, int64_t l) {
+  if (g_mode != PION_AIO_URING) return;
+  for (int how = 0; how < 2; how++) {
+    int raw[2];
+    int64_t c[2], id[2], b = pion_aio_batch_open(io, 2, 16);
+    pion_aio_done d;
+    for (int i = 0; i < 2; i++) { c[i] = pair(io, l, &raw[i]); CHECK((id[i] = all_of(b, c[i], i)) > 0); }
+    CHECK(buf_of(b) > 0);
+    CHECK(put(raw[1], "hello", 5) == 5); /* into the other buffer, the last one */
+    IS(one(b).res, 5);
+    for (int i = 0; i < 2; i++) pion_aio_batch_cancel(b, id[i]);
+    pion_aio_test_uring_answer(-ENOBUFS);
+    for (int i = 0; how && i < 2; i++) { IS(pion_aio_batch_wait(b, &d, 1, -1), 1); IS(d.res, PION_AIO_E_CANCELED); }
+    pion_aio_batch_close(b);
+    pion_aio_test_uring_answer(0);
+    for (int i = 0; i < 2; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
+  }
+}
+/* The kernel refuses one while it has another: the buffers it was lent for that are not the program's before it ended. */
+static void test_standing_refused_late(int64_t io, int64_t l) {
+  if (!lends(io, l)) return;
+  enum { OPS = 4 };
+  int raw[2], n = 0;
+  int64_t c[2], b = pion_aio_batch_open(io, OPS, 16), h[OPS];
+  pion_aio_done d;
+  for (int i = 0; i < 2; i++) c[i] = pair(io, l, &raw[i]);
+  CHECK(all_of(b, c[0], 0) > 0);
+  IS(pion_aio_batch_wait(b, &d, 1, 5), 0);
+  pion_aio_test_refuse_uring(4);
+  CHECK(all_of(b, c[1], 1) > 0);
+  IS(pion_aio_batch_wait(b, &d, 1, 5), 0);
+  pion_aio_test_refuse_uring(0);
+  while ((h[n] = pion_aio_batch_buf(b)) > 0) { IS(pion_aio_batch_copy_in(b, h[n], 0, "mine", 4), 0); n++; }
+  IS(n, OPS / 2);
+  IS(pion_aio_test_batch(b, 0), 0);
+  for (int i = 0; i < 2; i++) CHECK(put(raw[i], "more", 4) == 4);
+  for (int k = 0; k < 2; k++) {
+    char x[4];
+    d = one(b);
+    IS(d.res, 4);
+    IS(pion_aio_batch_copy_out(b, d.buf, 0, x, 4), 0);
+    CHECK(!memcmp(x, "more", 4));
+    for (int i = 0; i < n; i++) { IS(pion_aio_batch_copy_out(b, h[i], 0, x, 4), 0); CHECK(!memcmp(x, "mine", 4)); }
+    if (!k) pion_aio_batch_free(b, d.buf);
+  }
+  pion_aio_batch_close(b);
+  for (int i = 0; i < 2; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
+}
+#endif
+/* Many of them, few buffers, held at will, canceled and started again: each connection's bytes still come in order. */
+static void test_standing_random(int64_t io, int64_t l) {
+  enum { CONNS = 12, OPS = 14 };
+  int raw[CONNS], nheld = 0;
+  int64_t c[CONNS], op[CONNS] = {0}, held[OPS], b = pion_aio_batch_open(io, OPS, 256);
+  counted n[CONNS] = {{0, 0}};
+  unsigned seed = 4711;
+#define RND(n) ((int)((seed = seed * 1103515245u + 12345u) >> 16) % (n))
+  for (int i = 0; i < CONNS; i++) { c[i] = pair(io, l, &raw[i]); no_wait(raw[i]); }
+  for (int round = 0, busy = 1; round < 4000 || busy; round++) {
+    int i = RND(CONNS), what = round < 4000 ? RND(8) : 7;
+    if (what < 3) put_count(raw[i], &n[i], 1 + RND(700));
+    else if (what == 3 && op[i] && RND(4) == 0) pion_aio_batch_cancel(b, op[i]);
+    else if (what == 4 && nheld) { int k = RND(nheld); pion_aio_batch_free(b, held[k]); held[k] = held[--nheld]; }
+    else {
+      pion_aio_done d[OPS];
+      if (round >= 4000) while (nheld) pion_aio_batch_free(b, held[--nheld]);
+      for (int k = 0; k < CONNS; k++) if (!op[k]) { op[k] = all_of(b, c[k], k); CHECK(op[k] > 0); }
+      int got = pion_aio_batch_wait(b, d, OPS, round < 4000 ? 0 : 5000);
+      CHECK(got >= 0 && (got || round < 4000));
+      IS(pion_aio_test_batch(b, 0), 0);
+      for (int k = 0; k < got; k++) {
+        int64_t who = d[k].tag;
+        IS(d[k].op, op[who]);
+        if (d[k].kind == PION_AIO_RECV) { is_over(&d[k], PION_AIO_E_CANCELED); op[who] = 0; continue; }
+        is_next(b, &d[k], &n[who]);
+        held[nheld++] = d[k].buf;
+      }
+    }
+    busy = 0;
+    for (int k = 0; k < CONNS; k++) busy |= n[k].in != n[k].out;
+  }
+  pion_aio_batch_close(b);
+  for (int i = 0; i < CONNS; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
+#undef RND
+}
+/* Whoever answers fast does not jump the queue: its next request comes behind those that were there before. */
+static void test_no_jump(int64_t io, int64_t l, int all) {
+  (void)io, (void)l, (void)all;
+#ifndef _WIN32 /* there and with the threads the wait starts again only after the hand-out */
+  if (g_mode == PION_AIO_THREADS || (all && g_mode == PION_AIO_URING && !lends(io, l))) return; /* the latter: see `test_far` */
+  int raw[2];
+  int64_t c[2], b = pion_aio_batch_open(io, 8, 16);
+  pion_aio_done d;
+  for (int i = 0; i < 2; i++) { c[i] = pair(io, l, &raw[i]); CHECK((all ? all_of(b, c[i], i) : sub(b, PION_AIO_RECV, c[i], i)) > 0); }
+  IS(pion_aio_batch_wait(b, &d, 1, 5), 0);
+  for (int round = 0; round < 3; round++) {
+    CHECK(put(raw[0], "a", 1) == 1);
+    IS(pion_aio_batch_wait(b, &d, 1, 5000), 1);
+    IS(d.tag, 0);
+    pion_aio_batch_free(b, d.buf);
+    CHECK(put(raw[1], "b", 1) == 1);
+    nap(5);
+    CHECK(put(raw[0], "c", 1) == 1);
+    nap(5);
+    if (!all) sub(b, PION_AIO_RECV, c[0], 0);
+    for (int i = 1; i >= 0; i--) {
+      IS(pion_aio_batch_wait(b, &d, 1, 5000), 1);
+      IS(d.tag, i);
+      pion_aio_batch_free(b, d.buf);
+      if (!all) sub(b, PION_AIO_RECV, c[i], i);
+    }
+  }
+  pion_aio_batch_close(b);
+  for (int i = 0; i < 2; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
+#endif
+}
+/* Those who send without a pause do not keep one waiting that says little. */
+static void test_standing_fair(int64_t io, int64_t l) {
+  enum { HOT = 60 };
+  if (g_mode == PION_AIO_THREADS) return;
+  static char much[8000];
+  int raw[HOT + 1], handed = 0;
+  int64_t c[HOT + 1], b = pion_aio_batch_open(io, 4 * HOT, 16);
+  pion_aio_done d[4 * HOT];
+  for (int i = 0; i <= HOT; i++) { c[i] = pair(io, l, &raw[i]); CHECK(all_of(b, c[i], i) > 0); }
+  IS(pion_aio_batch_wait(b, d, 1, 5), 0);
+  for (int i = 0; i < HOT; i++) CHECK(put(raw[i], much, sizeof much) == sizeof much);
+  nap(20);
+  for (int quiet = 1; quiet; ) {
+    int n = pion_aio_batch_wait(b, d, 4 * HOT, 5000);
+    CHECK(n > 0 && n <= 32);
+    if (!handed) { CHECK(put(raw[HOT], "x", 1) == 1); nap(20); }
+    for (int i = 0; i < n; i++) {
+      IS(d[i].kind, PION_AIO_RECV_ALL);
+      pion_aio_batch_free(b, d[i].buf);
+      if (d[i].tag == HOT) quiet = 0;
+      else handed += quiet;
+    }
+  }
+  /* A few pieces of each go ahead, however many they are: 3 to 9 on io_uring (Linux 6.8 to 7.0), 5 to 8 on epoll. */
+  if (handed > 10 * HOT) { fprintf(stderr, "[%s] %d pieces came before the quiet one\n", g_name, handed); abort(); }
+  pion_aio_batch_close(b);
+  for (int i = 0; i <= HOT; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
+}
+
+#ifdef __linux__
+/* A kernel that cannot fill buffers of its own choice for standing receives, or not more than once. */
+static void test_old_kernel(void) {
+  for (int stage = 3; stage < 5; stage++) {
+    int64_t io = io_open(64), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+    pion_aio_test_refuse_uring(stage);
+    RUN(test_standing(io, l));
+    RUN(test_always_room(io, l));
+    RUN(test_standing_random(io, l));
+    RUN(test_standing_fair(io, l));
+    RUN(test_standing_over(io, l));
+    RUN(test_standing_busy(io, l));
+    RUN(test_standing_closed(io, l));
+    RUN(test_standing_lends(io, l));
+    pion_aio_test_refuse_uring(0);
+    IS(pion_aio_shutdown(io), 0);
+  }
+}
+#endif
 /* Canceled before the kernel ever saw it: it reports the cancel, not what the kernel answered. */
 static void test_cancel_at_once(int64_t io, int64_t l) {
   int64_t b = pion_aio_batch_open(io, 2, 1);
@@ -1511,45 +2207,92 @@ static void test_late_cancel(int64_t io, int64_t l) {
   hang_up(raw);
 }
 
+#ifdef __linux__
+/* A kernel that reads far ahead, or here: says that it does. Receives and accepts only wait in the ring.
+ * Without `test_no_jump`: a wait for what is there already ends as it is handed over, before the kernel tells of those
+ * that came since it was asked last. It tells of all of them when asked next, and `owed` sees to that. */
+static void test_far(void) {
+  int64_t io = io_open(64), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  pion_aio_test_refuse_uring(5);
+  RUN(test_batch_net(io, l));
+  RUN(test_short_reads(io, l));
+  RUN(test_order(io, l));
+  RUN(test_crowd(io, l));
+  RUN(test_fair(io));
+  RUN(test_crowd_busy(io));
+  RUN(test_standing(io, l));
+  RUN(test_always_room(io, l));
+  RUN(test_standing_random(io, l));
+  RUN(test_standing_fair(io, l));
+  RUN(test_standing_over(io, l));
+  RUN(test_standing_busy(io, l));
+  RUN(test_standing_closed(io, l));
+  RUN(test_cancel_at_once(io, l));
+  RUN(test_unheard_accept(io, l));
+  RUN(test_closed_under_batch(io));
+  RUN(test_reset_under_sends(io, l));
+  RUN(test_random(io, l));
+  RUN(test_races(io, l));
+  RUN(test_many_batches(io, l));
+  pion_aio_test_refuse_uring(0);
+  IS(pion_aio_shutdown(io), 0);
+}
+#endif
+
 static void test_backend(int mode, const char *name) {
   g_mode = mode;
   g_name = name;
   int fds = count_fds(), handles = pion_aio_test_open_handles();
   int64_t io = io_open(64), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   CHECK(l > 0);
-  test_direct(io, l);
-  test_files(io);
-  test_batch_net(io, l);
-  test_short_reads(io, l);
-  test_order(io, l);
-  test_limits(io, l);
-  test_crowd(io, l);
-  test_fair(io);
-  test_cancel_at_once(io, l);
-  test_unheard_accept(io, l);
-  test_at_accept(io);
-  test_closed_under_batch(io);
-  test_reset_under_sends(io, l);
-  test_random(io, l);
-  test_races(io, l);
-  test_many_batches(io, l);
+  RUN(test_direct(io, l));
+  RUN(test_files(io));
+  RUN(test_batch_net(io, l));
+  RUN(test_short_reads(io, l));
+  RUN(test_order(io, l));
+  RUN(test_limits(io, l));
+  RUN(test_crowd(io, l));
+  RUN(test_fair(io));
+  RUN(test_crowd_busy(io));
+  RUN(test_standing(io, l));
+  RUN(test_always_room(io, l));
+  RUN(test_standing_random(io, l));
+  RUN(test_standing_over(io, l));
+  RUN(test_standing_busy(io, l));
+  RUN(test_standing_closed(io, l));
+  RUN(test_standing_lends(io, l));
+#ifdef __linux__
+  RUN(test_standing_canceled_dry(io, l));
+  RUN(test_standing_refused_late(io, l));
+#endif
+  RUN(test_no_jump(io, l, 0));
+  RUN(test_no_jump(io, l, 1));
+  RUN(test_standing_fair(io, l));
+  RUN(test_cancel_at_once(io, l));
+  RUN(test_unheard_accept(io, l));
+  RUN(test_at_accept(io));
+  RUN(test_closed_under_batch(io));
+  RUN(test_reset_under_sends(io, l));
+  RUN(test_random(io, l));
+  RUN(test_races(io, l));
+  RUN(test_many_batches(io, l));
   if (mode != PION_AIO_SINGLE) {
-    test_next_task(io);
-    test_successor(io, l);
-    test_late_cancel(io, l);
-    test_gives_up(io, l);
+    RUN(test_next_task(io));
+    RUN(test_successor(io, l));
+    RUN(test_late_cancel(io, l));
+    RUN(test_gives_up(io, l));
   }
-  test_tasks(io, l);
+  RUN(test_tasks(io, l));
   IS(pion_aio_shutdown(io), 0);
-  test_shutdown();
+  RUN(test_shutdown());
   if (mode != PION_AIO_SINGLE) {
-    test_stubborn();
-    test_other_io();
+    RUN(test_stubborn());
+    RUN(test_other_io());
   }
-  for (int i = 0; i < 20; i++) shutdown_against(io_open(4), 1);
-  test_must_be_concurrent();
-  test_pool_wakeup();
-  if (g_mode == PION_AIO_THREADS) test_no_thread();
+  for (int i = 0; i < 20; i++) RUN(shutdown_against(io_open(4), 1));
+  RUN(test_must_be_concurrent());
+  RUN(test_pool_wakeup());
+  if (g_mode == PION_AIO_THREADS) RUN(test_no_thread());
   IS(pion_aio_test_open_handles(), handles);
   for (int i = 0; i < 500 && count_fds() != fds; i++) nap(10); /* pool threads let go of the last things */
   IS(count_fds(), fds);
@@ -1667,8 +2410,13 @@ static void test_lost_port(void) {
 
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
-  test_fake();
-  test_handles();
+  pthread_t watcher;
+  CHECK(!pthread_create(&watcher, NULL, watch_over, NULL));
+  RUN(test_fake());
+  for (unsigned seed = 1; seed <= 20; seed++) RUN(test_fake_random(seed));
+  g_name = "fake";
+  RUN(test_fake_parked());
+  RUN(test_handles());
   printf("fake ok\n");
 #ifndef _WIN32
   snprintf(g_path, sizeof g_path, "/tmp/pion_aio_test_XXXXXX");
@@ -1680,12 +2428,14 @@ int main(void) {
   int64_t io = pion_aio_open(PION_AIO_URING, 1);
   CHECK(io > 0 || !getenv("PION_AIO_REQUIRE_URING"));
   if (io > 0) pion_aio_shutdown(io);
-  test_fallback(io > 0);
+  RUN(test_fallback(io > 0));
   if (io > 0) {
     test_backend(PION_AIO_URING, "uring");
-    test_kernel_answers();
-    test_ring_fails_once();
-    test_lost_ring();
+    RUN(test_kernel_answers());
+    RUN(test_ring_fails_once());
+    test_old_kernel();
+    test_far();
+    RUN(test_lost_ring());
   } else printf("uring skipped: %s\n", strerror((int)-io));
   test_backend(PION_AIO_EPOLL, "epoll");
 #elif defined(_WIN32)
@@ -1693,13 +2443,13 @@ int main(void) {
   CHECK(GetTempPathA(sizeof dir, dir) > 0);
   CHECK(GetTempFileNameA(dir, "aio", 0, g_path) > 0);
   IS(pion_aio_open(PION_AIO_URING, 1), PION_AIO_E_UNSUPPORTED);
-  test_system_opens(PION_AIO_IOCP);
+  RUN(test_system_opens(PION_AIO_IOCP));
   test_backend(PION_AIO_IOCP, "iocp");
   g_mode = PION_AIO_IOCP;
   g_name = "aborted";
-  test_aborted_late();
+  RUN(test_aborted_late());
   g_name = "lost port";
-  test_lost_port();
+  RUN(test_lost_port());
 #else
   IS(linux_error(11), 35); /* EDEADLK, which Linux numbers like EAGAIN here */
   IS(linux_error(35), 11);
@@ -1708,7 +2458,7 @@ int main(void) {
   int64_t io = pion_aio_open(PION_AIO_AUTO, 1);
   IS(pion_aio_backend(io), PION_AIO_KQUEUE);
   IS(pion_aio_shutdown(io), 0);
-  test_system_opens(PION_AIO_KQUEUE);
+  RUN(test_system_opens(PION_AIO_KQUEUE));
   test_backend(PION_AIO_KQUEUE, "kqueue");
 #endif
   test_backend(PION_AIO_THREADS, "threads");

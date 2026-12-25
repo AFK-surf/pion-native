@@ -1,4 +1,4 @@
-///| Holds the documents of `aio` against its code. API.md is written from src/aio.pion: every public type and function
+///| Holds the documents of `aio` against its code. API.md is written from what lies in src/: every public type and function
 ///| with its signature and the comment above it, which has to say `Errors:` where it returns a `Result`, and `Buffer:`
 ///| where a `Bytes` or `Buf` goes in or out. Every Pion block in README.md and README.zh.md has to be a piece of a file
 ///| that is compiled, and both have to show the same blocks and tables.
@@ -17,6 +17,23 @@ fn read(w : World, name : String) -> String {
     Ok(s) => s
     Err(e) => panic(name + ": " + e + " (run it from the root of the repository)")
   }
+}
+
+/// Every file of the package, one behind the other.
+fn sources(w : World) -> String {
+  let names = fs_list_dir(w, AT + "src")
+  names.sort()
+  if names.is_empty() {
+    panic("nothing in src (run it from the root of the repository)")
+  }
+  let mut out = ""
+  for n in names {
+    if !n.ends_with(".pion") {
+      panic("src/" + n + ": e2e/docs reads only Pion files right there")
+    }
+    out = out + read(w, "src/" + n) + "\n"
+  }
+  out
 }
 
 fn starts_one_of(s : String, all : Array[String]) -> Bool {
@@ -64,6 +81,17 @@ fn prose(doc : Array[String]) -> String {
   out
 }
 
+/// `Buf` as a word of its own.
+fn has_buf(code : String) -> Bool {
+  let parts = code.split("Buf")
+  for i in 1..<parts.length() {
+    if parts[i] == "" || " ,)]=\n".contains(parts[i].slice(0, 1)) {
+      return true
+    }
+  }
+  false
+}
+
 fn api(source : String, wrong : Array[String]) -> String {
   let mut out =
   "# aio: every public type and function\n\n" +
@@ -78,7 +106,7 @@ fn api(source : String, wrong : Array[String]) -> String {
     if l.starts_with("// ---- ") {
       out = out + "\n## " + l.slice(8, l.length()).replace(" ----", "") + "\n"
       let notes : Array[String] = []
-      while lines[i + 1].starts_with("//") && !lines[i + 1].starts_with("///") {
+      while i + 1 < lines.length() && lines[i + 1].starts_with("//") && !lines[i + 1].starts_with("///") {
         i = i + 1
         notes.push(lines[i].slice(2, lines[i].length()).trim())
       }
@@ -95,6 +123,9 @@ fn api(source : String, wrong : Array[String]) -> String {
       let end = if is_fn { " {" } else { "}" }
       while !lines[i].ends_with(end) {
         i = i + 1
+        if i == lines.length() {
+          panic("the end of `" + name_of(l) + "` is not where `pionc fmt` puts it")
+        }
         if lines[i].trim().starts_with("priv ") {
           hidden = true
         } else {
@@ -111,20 +142,20 @@ fn api(source : String, wrong : Array[String]) -> String {
       let name = name_of(l)
       let text = prose(doc)
       if text == "" {
-        wrong.push("src/aio.pion: `" + name + "` has no comment")
+        wrong.push("src: `" + name + "` has no comment")
       }
       if is_fn && code.contains("-> Result[") && !text.contains("- **Errors**: ") {
-        wrong.push("src/aio.pion: `" + name + "` does not say `Errors:`")
+        wrong.push("src: `" + name + "` does not say `Errors:`")
       }
-      if is_fn && (code.contains("Bytes") || code.contains("Buf,") || code.contains("Buf)") || code.contains("Buf]")) &&
+      if is_fn && (code.contains("Bytes") || has_buf(code)) &&
       !text.contains("- **Buffer**: ") {
-        wrong.push("src/aio.pion: `" + name + "` does not say `Buffer:`")
+        wrong.push("src: `" + name + "` does not say `Buffer:`")
       }
       out = out + "\n### `" + name + "`\n\n```pion\n" + code + "\n```\n\n" + text + "\n"
       doc = []
     } else if !l.starts_with("#derive") {
       if l.starts_with("pub ") {
-        wrong.push("src/aio.pion: e2e/docs does not know what this is: " + l)
+        wrong.push("src: e2e/docs does not know what this is: " + l)
       }
       doc = []
     }
@@ -173,7 +204,7 @@ fn shape(text : String) -> String {
 
 pub fn main(world : World) -> Int {
   let wrong : Array[String] = []
-  let made = api(read(world, "src/aio.pion"), wrong)
+  let made = api(sources(world), wrong)
   let args = args_get(world)
   if args.length() > 1 && args[1] == "write" {
     match fs_write(world, AT + "API.md", made) {

@@ -113,6 +113,64 @@ fn echo_loop(io : Io, b : Batch, l : Listener) -> Result[Unit, IoError] {
   why
 }
 
+// The same with a standing receive for each client. It runs ahead of the answers, so the end of a client may come while
+// some are still under way: the connection is closed after the last one.
+fn echo_all(io : Io, l : Listener, ops : Int) -> Result[Unit, IoError] {
+  let b = io.batch(ops~)?
+  let _ = b.accept(l)?
+  let mut why : Result[Unit, IoError] = Ok(())
+  let sending : Array[Int] = [] // for each client, whose number is the tag
+  let ended : Array[Bool] = []
+  while b.pending() > 0 {
+    for d in b.wait()? {
+      let who = d.tag.to_int()
+      match d.event {
+        Accepted(_, Ok(c)) => {
+          if b.recv_all(c, tag=sending.length().to_int64()) is Err(_) {
+            io.close(c)
+          }
+          sending.push(0)
+          ended.push(false)
+          let _ = b.accept(l)?
+        }
+        Accepted(_, Err(e)) => {
+          if e.busy() {
+            let _ = b.timer(50L)?
+          } else {
+            why = Err(e)
+          }
+        }
+        Elapsed(_) => {
+          let _ = b.accept(l)?
+        }
+        Received(c, buf, Ok(n)) if n > 0 => {
+          if b.send(c, move buf, len=n, tag=d.tag) is Ok(_) {
+            sending[who] = sending[who] + 1
+          } else {
+            io.close(c)
+          }
+        }
+        Received(c, _, _) => {
+          ended[who] = true
+          if sending[who] == 0 {
+            io.close(c)
+          }
+        }
+        Sent(c, buf, r) => {
+          b.free(move buf)
+          sending[who] = sending[who] - 1
+          if r is Err(_) || (ended[who] && sending[who] == 0) {
+            io.close(c)
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  b.close()
+  why
+}
+
 // Three clients: one speaks in pieces, one is lost in the middle, one can take only two bytes; and between them the
 // machine is out of descriptors once. A service must outlive all of it.
 fn clients(f : Fake) -> (Array[Conn], Listener) {
@@ -150,6 +208,72 @@ test "the same service in a batch, whatever finishes first" {
     check_clients(f, conns, "batch")
     must(io.shutdown(), "shutdown")
   }
+}
+
+test "the same service with standing receives" {
+  for ops in [4, 16] {
+    for order in [[], [1, 0], [2, 1, 0], [5, 4, 3, 2, 1, 0], [3, 1, 6, 0, 2]] {
+      let f = Fake::new(order~)
+      let io = f.io()
+      let (conns, l) = clients(f)
+      refused(echo_all(io, l, ops), Closed, "ends with the listener")
+      check_clients(f, conns, "standing")
+      must(io.shutdown(), "shutdown")
+    }
+  }
+}
+
+fn one(b : Batch) -> Done {
+  let all = must(b.wait(), "wait")
+  expect(all.length() == 1, "one event, not " + all.length().to_string())
+  all[0]
+}
+
+test "a standing receive: what it lends, when it pauses and how it ends" {
+  let f = Fake::new()
+  let io = f.io()
+  let c = f.conn([Data(text("ab")), Data(text("cd")), Data(text("ef"))])
+  let b = must(io.batch(ops=2), "batch")
+  let op = must(b.recv_all(c, tag=7L), "recv_all")
+  refused(b.recv_all(c), Invalid, "a second one")
+  refused(b.recv(c, must(b.buf(), "buf")), Invalid, "a plain one behind it")
+  let held : Array[Buf] = []
+  for want in ["ab", "cd"] {
+    let d = one(b)
+    expect(d.op.h == op.h && d.tag == 7L, "every piece says whose it is")
+    expect(b.pending() == 1, "it goes on")
+    match d.event {
+      Received(from, buf, Ok(2)) => {
+        let out = Bytes::new(2)
+        must(b.copy_out(buf, 2, out), "copy")
+        expect(from == c && out.to_string() == want, "in order")
+        held.push(buf)
+      }
+      _ => panic("not a piece")
+    }
+  }
+  refused(b.wait(), Full, "no buffer is left, and nothing else can end")
+  expect(must(b.wait(timeout_ms=0L), "wait").is_empty(), "with a limit it is just late")
+  b.free(held[0])
+  b.free(held[0]) // the second time does nothing
+  refused(b.copy_out(held[0], 1, Bytes::new(1)), StaleBuffer, "given back")
+  match one(b).event {
+    Received(_, buf, Ok(2)) => b.free(move buf)
+    _ => panic("it goes on")
+  }
+  match one(b).event {
+    Received(_, buf, Ok(0)) => {
+      refused(b.copy_out(buf, 1, Bytes::new(1)), StaleBuffer, "the last event has no buffer")
+      refused(b.send(c, buf), StaleBuffer, "nor one to send")
+      b.free(move buf)
+    }
+    _ => panic("the peer finished")
+  }
+  expect(b.pending() == 0, "over")
+  let _ = must(b.buf(), "the buffer that was free is still the only one")
+  refused(b.buf(), Full, "one is held")
+  b.close()
+  must(io.shutdown(), "shutdown")
 }
 
 test "a batch reports in the scripted order, with the caller's tags" {

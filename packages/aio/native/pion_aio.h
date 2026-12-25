@@ -20,7 +20,7 @@ enum { PION_AIO_AUTO, PION_AIO_URING, PION_AIO_EPOLL, PION_AIO_THREADS, PION_AIO
        PION_AIO_KQUEUE };
 enum {
   PION_AIO_ACCEPT = 1, PION_AIO_CONNECT, PION_AIO_RECV, PION_AIO_SEND,
-  PION_AIO_READ, PION_AIO_WRITE, PION_AIO_SYNC, PION_AIO_TIMER
+  PION_AIO_READ, PION_AIO_WRITE, PION_AIO_SYNC, PION_AIO_TIMER, PION_AIO_RECV_ALL
 };
 
 /* One completion, as `pion_aio_batch_wait` writes it. `made` is the new connection of accept / connect. */
@@ -62,7 +62,9 @@ int64_t pion_aio_batch_buf(int64_t batch);
 void pion_aio_batch_free(int64_t batch, int64_t buf);
 int32_t pion_aio_batch_copy_in(int64_t batch, int64_t buf, int32_t to, const void *data, int32_t len);
 int32_t pion_aio_batch_copy_out(int64_t batch, int64_t buf, int32_t from, void *into, int32_t len);
-/* `len` < 0: up to the end of the buffer. `at` is the file position, or the milliseconds of a timer. */
+/* RECV_ALL: a standing receive. It takes no buffer; every piece of data is a completion of kind RECV_ALL with a buffer of
+ * its own, and the operation ends with one of kind RECV that has none: 0, the peer has finished, or an error.
+ * `len` < 0: up to the end of the buffer. `at` is the file position, or the milliseconds of a timer. */
 int64_t pion_aio_batch_submit(int64_t batch, int32_t kind, int64_t target, int64_t buf, int32_t from, int32_t len,
                               int64_t at, int64_t tag);
 int64_t pion_aio_batch_connect(int64_t batch, const void *host, int32_t host_len, int32_t port, int64_t tag);
@@ -82,7 +84,9 @@ int32_t pion_aio_fake_content(int64_t io, int64_t handle, void *out, int32_t cap
 int32_t pion_aio_is_open(int64_t handle);
 
 #ifdef PION_AIO_TESTING
-/* 1: io_uring_setup is refused; 2: the first real operation on the ring is. */
+/* 1: io_uring_setup is refused; 2: the first real operation on the ring is; 3: the ring of buffers of a standing
+ * receive is (before Linux 5.19); 4: such a receive is (before 6.0); 5: nothing is, but a batch works as on a kernel
+ * that reads far ahead (before 6.14). */
 void pion_aio_test_refuse_uring(int32_t stage);
 /* The next completion of an operation of a batch says `res`, whatever the kernel said. */
 void pion_aio_test_uring_answer(int32_t res);
@@ -95,6 +99,9 @@ void pion_aio_test_on_client(int32_t (*f)(void));
 void pion_aio_test_abort_next(void);
 /* Windows: looking at the completion port fails from now on, or no longer. */
 void pion_aio_test_lose_port(int32_t lost);
+/* What has to hold for a batch between two calls: 0, or the line of the check that failed. `idle`: also what holds once
+ * `wait` found nothing: no standing receive is parked that has a reason to go on. */
+int32_t pion_aio_test_batch(int64_t b, int32_t idle);
 int32_t pion_aio_test_open_handles(void);
 int32_t pion_aio_test_fd(int64_t h); /* the descriptor behind a handle that is open */
 void pion_aio_test_no_thread(void);

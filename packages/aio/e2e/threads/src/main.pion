@@ -72,14 +72,15 @@ fn echo(io : aio::Io, c : aio::Conn) -> Unit {
 }
 
 /// Serves `clients` clients, then returns.
-fn serve_batch(io : aio::Io, l : aio::Listener, clients : Int) -> Result[Unit, aio::IoError] {
-  let b = io.batch(ops=clients + 1)?
-  let why = echo_loop(io, b, l, clients)
+fn serve_batch(io : aio::Io, l : aio::Listener, clients : Int, all : Bool) -> Result[Unit, aio::IoError] {
+  // receive and send at once, for a standing one
+  let b = io.batch(ops=if all { 2 * clients + 1 } else { clients + 1 })?
+  let why = echo_loop(io, b, l, clients, all)
   b.close()
   why
 }
 
-fn echo_loop(io : aio::Io, b : aio::Batch, l : aio::Listener, clients : Int) -> Result[Unit, aio::IoError] {
+fn echo_loop(io : aio::Io, b : aio::Batch, l : aio::Listener, clients : Int, all : Bool) -> Result[Unit, aio::IoError] {
   let mut left = clients
   let _ = b.accept(l)?
   while b.pending() > 0 {
@@ -87,7 +88,7 @@ fn echo_loop(io : aio::Io, b : aio::Batch, l : aio::Listener, clients : Int) -> 
       match d.event {
         aio::Event::Accepted(_, r) => {
           let c = r?
-          let _ = b.recv(c, b.buf()?)?
+          let _ = if all { b.recv_all(c)? } else { b.recv(c, b.buf()?)? }
           left = left - 1
           if left > 0 {
             let _ = b.accept(l)?
@@ -104,7 +105,11 @@ fn echo_loop(io : aio::Io, b : aio::Batch, l : aio::Listener, clients : Int) -> 
         }
         aio::Event::Sent(c, buf, r) => {
           r?
-          let _ = b.recv(c, move buf)?
+          if all {
+            b.free(move buf)
+          } else {
+            let _ = b.recv(c, move buf)?
+          }
         }
         _ => return Err(aio::IoError::Invalid)
       }
@@ -249,16 +254,21 @@ fn tasks(io : aio::Io, w : World) -> Unit {
   })
   expect(good == CLIENTS * ROUNDS, "echo by tasks: " + good.to_string())
 
+  for all in [false, true] {
+    let l = must(io.listen("127.0.0.1", 0), "listen")
+    let port = must(io.port(l), "port")
+    let good = io.group(fn(g) {
+      let server = must(io.concurrent(g, fn() { serve_batch(io, l, CLIENTS, all) }), "server task")
+      let good = run_clients(io, port)
+      must(io.wait(server), "batch server")
+      good
+    })
+    expect(good == CLIENTS * ROUNDS, "echo by a batch: " + good.to_string())
+    io.close_listener(l)
+  }
+
   let l = must(io.listen("127.0.0.1", 0), "listen")
   let port = must(io.port(l), "port")
-  let good = io.group(fn(g) {
-    let server = must(io.concurrent(g, fn() { serve_batch(io, l, CLIENTS) }), "server task")
-    let good = run_clients(io, port)
-    must(io.wait(server), "batch server")
-    good
-  })
-  expect(good == CLIENTS * ROUNDS, "echo by a batch: " + good.to_string())
-
   // A canceled task ends with `Canceled`, once; the group goes on, and so does the listener.
   io.group(fn(g) {
     let f = must(io.concurrent(g, fn() { (io.accept(l), io.check()) }), "accept task")
@@ -380,6 +390,32 @@ fn alone(io : aio::Io) -> Unit {
     }
   }
   expect(got == data, "one batch, both ends")
+  // Again, with one standing receive and a send that waits for it in the same thread.
+  let _ = must(b.recv_all(there), "recv_all")
+  let mut n = 0
+  let mut over = false
+  let buf = must(b.buf(), "buf")
+  must(b.copy_in(buf, data, len=70000), "copy")
+  let _ = must(b.send(here, move buf, len=70000), "send")
+  // The end may be told before the send is.
+  while !over || b.pending() > 0 {
+    for d in must(b.wait(timeout_ms=20000L), "wait") {
+      match d.event {
+        aio::Event::Received(_, buf, Ok(k)) if k > 0 => {
+          must(b.copy_out(buf, k, got, to=n), "copy")
+          n = n + k
+          b.free(move buf)
+          if n == 70000 {
+            io.close(here)
+          }
+        }
+        aio::Event::Received(_, _, Ok(_)) => over = true
+        aio::Event::Sent(_, buf, Ok(_)) => b.free(move buf)
+        _ => panic("lost")
+      }
+    }
+  }
+  expect(n == 70000 && got == data, "one standing receive, to the end of the peer")
   b.close()
   io.close(here)
   io.close(there)

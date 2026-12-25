@@ -102,7 +102,8 @@ with_ffmpeg() { [ "$(uname -s)" = Linux ]; }
 check_fmt() {
   ok_json "$PIONC" fmt --check --json . && ok_json "$PIONC" fmt --check --json packages/ffmpeg &&
     ok_json "$PIONC" fmt --check --json packages/ffmpeg_stream &&
-    ok_json "$PIONC" fmt --check --json packages/ffmpeg_devices
+    ok_json "$PIONC" fmt --check --json packages/ffmpeg_devices &&
+    ok_json "$PIONC" fmt --check --json packages/ffmpeg_player
 }
 
 check() {
@@ -133,6 +134,12 @@ run_ffmpeg_stream() {
   no_failed "$PIONC" test --json packages/ffmpeg_stream &&
     ok_json "$PIONC" test --json packages/ffmpeg_stream/examples/play &&
     "$PIONC" run packages/ffmpeg_stream/e2e/threads
+}
+
+run_ffmpeg_player() {
+  ok_json "$PIONC" check --json packages/ffmpeg_player &&
+    ok_json "$PIONC" test --json packages/ffmpeg_player/e2e/docs &&
+    no_failed "$PIONC" test --json packages/ffmpeg_player
 }
 
 # Who has no FFmpeg is told what to install. The macOS runner has none.
@@ -355,6 +362,7 @@ if with_ffmpeg; then
   start ffmpeg run_ffmpeg
   start ffmpeg_stream run_ffmpeg_stream
   start ffmpeg_devices no_failed "$PIONC" test --json packages/ffmpeg_devices
+  start ffmpeg_player run_ffmpeg_player
 fi
 finish
 say "formatted, checked and tested, but for what comes last"

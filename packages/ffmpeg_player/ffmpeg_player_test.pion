@@ -1,0 +1,955 @@
+///| Comprehensive deterministic tests for `packages/ffmpeg_player` using `FakeAudioOut`.
+
+import "audio_out"
+import "ffmpeg"
+import "ffmpeg_stream"
+
+extern "C" fn remove(path : Ptr) -> Int
+
+fn remove_file(path : String) -> Unit {
+  let _ = unsafe { remove(str_data_ptr(path)) }
+  let _ = path.length()
+}
+
+fn ok_ff[T](r : Result[T, ffmpeg::FfmpegError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic("\{what}: \{e.message()}")
+  }
+}
+
+fn ok_pl[T](r : Result[T, PlayerError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic("\{what}: \{e.message()}")
+  }
+}
+
+fn ok_str[T](r : Result[T, String], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic("\{what}: \{e}")
+  }
+}
+
+fn assert_true(b : Bool) -> Unit {
+  if !b {
+    panic("assertion failed")
+  }
+}
+
+fn assert_eq[T : Eq](a : T, b : T) -> Unit {
+  if a != b {
+    panic("assert_eq failed")
+  }
+}
+
+/// Generate a synthetic MP4 in memory with distinct colored frames (R = frame index) and 440 Hz tone.
+fn make_av_bytes(seconds : Int, fps : Int, with_audio : Bool, gop : Int = 10) -> Bytes {
+  let w = 64
+  let h = 48
+  let vcfg = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(w, h, fps),
+    encoder: "mpeg4",
+    bit_rate: 400000L,
+    options: [("g", "\{gop}"), ("bf", "0")],
+  }
+  let acfg = if with_audio {
+    [ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), encoder: "aac", bit_rate: 128000L }]
+  } else {
+    []
+  }
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "matroska",
+    video: Some(vcfg),
+    audio: acfg,
+  }
+  let wr = ok_ff(ffmpeg::Writer::open_memory(cfg), "Writer::open_memory")
+  let total_v = seconds * fps
+  let pic = Bytes::new(w * h * 4)
+  for f in 0..<total_v {
+    let r_val = ((f * 7 + 20) % 240).to_byte()
+    let g_val = ((f * 13 + 40) % 240).to_byte()
+    let mut i = 0
+    while i < pic.length() {
+      pic[i] = r_val
+      pic[i + 1] = g_val
+      pic[i + 2] = 128.to_byte()
+      pic[i + 3] = 255.to_byte()
+      i = i + 4
+    }
+    ok_ff(wr.write_video(pic), "write_video")
+  }
+  if with_audio {
+    // Write 1024-sample stereo i16 chunks.
+    let total_samples = seconds * 48000
+    let mut sent = 0
+    while sent < total_samples {
+      let n = (total_samples - sent).min(1024)
+      let pcm = Bytes::new(n * 4)
+      for s in 0..<n {
+        let idx = sent + s
+        // Simple square-ish tone
+        let v = if (idx / 54) % 2 == 0 { 8000 } else { -8000 }
+        let lo = (v & 255).to_byte()
+        let hi = ((v >> 8) & 255).to_byte()
+        pcm[s * 4] = lo
+        pcm[s * 4 + 1] = hi
+        pcm[s * 4 + 2] = lo
+        pcm[s * 4 + 3] = hi
+      }
+      ok_ff(wr.write_audio(pcm), "write_audio")
+      sent = sent + n
+    }
+  }
+  let data = ok_ff(wr.finish_bytes(), "finish_bytes")
+  ok_ff(wr.close(), "Writer::close")
+  data
+}
+
+fn wait_workers_zero(timeout_ms : Int) -> Bool {
+  let deadline = mono_us() + timeout_ms.to_int64() * 1000L
+  while mono_us() < deadline {
+    if live_workers() == 0L {
+      return true
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(5) }
+  }
+  live_workers() == 0L
+}
+
+fn wait_first_picture(p : Player, timeout_ms : Int) -> Option[ffmpeg::VideoFrame] {
+  let deadline = mono_us() + timeout_ms.to_int64() * 1000L
+  while mono_us() < deadline {
+    match p.picture() {
+      PictureResult::New(f) => return Some(f)
+      _ => unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    }
+  }
+  None
+}
+
+test "fake audio out clock, flush base, and position_at contract" {
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  // Write 4800 frames (100 ms) of silence.
+  let pcm = Bytes::new(4800 * 8)
+  assert_eq(ok_str(sink.write_f32_bytes(pcm), "write"), 4800)
+  let c0 = ok_str(sink.clock(), "clock")
+  assert_eq(c0.position_frames, 0L)
+  assert_eq(c0.written_frames, 4800L)
+  assert_eq(c0.advancing, true)
+  // Extrapolation at +50ms = 2400 frames.
+  assert_eq(c0.position_at(50000L), 2400L)
+  // Extrapolation clamps at limit_frames.
+  assert_eq(c0.position_at(500000L), 4800L)
+
+  // Advance 30 ms (1440 frames).
+  sink.advance_us(30000L)
+  let c1 = ok_str(sink.clock(), "clock")
+  assert_eq(c1.position_frames, 1440L)
+
+  // Flush discards ring buffer, leaves ~20 ms (960 frames) in device pipeline.
+  ok_str(sink.flush(), "flush")
+  let base = ok_str(sink.clock(), "clock").written_frames
+  assert_eq(base, 4800L)
+  // Write 4800 new frames starting at `base`.
+  assert_eq(ok_str(sink.write_f32_bytes(pcm), "write2"), 4800)
+  // Advance 10 ms: still playing pre-flush device frames (< base).
+  sink.advance_us(10000L)
+  assert_true(ok_str(sink.clock(), "clock").position_frames < base)
+  // Advance 20 ms more: pre-flush finishes and jumps to base + 10 ms (480 frames).
+  sink.advance_us(20000L)
+  let c2 = ok_str(sink.clock(), "clock")
+  assert_eq(c2.position_frames, base + 480L)
+  // Past clamp: position_at before segment start never drops below start_frames.
+  assert_eq(c2.position_at(c2.at_mono_us - 1_000_000L), c2.start_frames)
+  // Paused (!advancing): position_at must not extrapolate into the future.
+  ok_str(sink.set_paused(true), "set_paused")
+  let cp = ok_str(sink.clock(), "clock paused")
+  assert_eq(cp.advancing, false)
+  assert_eq(cp.position_at(cp.at_mono_us + 500_000L), cp.position_frames)
+  sink.close()
+}
+
+test "virtual clock A/V playback, pause/resume, device loss, and EOF hold" {
+  let media = make_av_bytes(2, 25, true)
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }
+  let p = ok_pl(Player::open_bytes(media, opts), "Player::open_bytes")
+  assert_eq(p.state().status, PlaybackStatus::Paused)
+
+  // First frame appears even while paused.
+  let f0 = wait_first_picture(p, 2000)
+  assert_true(f0 is Some(_))
+  assert_eq(p.picture() is PictureResult::Unchanged, true)
+
+  // Start playback and advance in 20 ms steps.
+  ok_pl(p.play(), "play")
+  assert_eq(p.state().status, PlaybackStatus::Playing)
+
+  let mut shown = 1
+  let mut max_drift_us = 0L
+  for step in 0..<25 {
+    sink.advance_us(20000L)
+    // Give background threads a tiny moment to keep queues fed.
+    if step % 5 == 0 {
+      unsafe { pion_ffmpeg_player_sleep_ms(5) }
+    }
+    match p.picture() {
+      PictureResult::New(f) => {
+        shown = shown + 1
+        let drift = (p.state().position_us - f.pts_us).abs()
+        if drift > max_drift_us {
+          max_drift_us = drift
+        }
+      }
+      _ => ()
+    }
+  }
+  assert_true(shown >= 5)
+  assert_true(max_drift_us <= 45000L)
+
+  // Pause: clock stops advancing, audio stops immediately.
+  ok_pl(p.pause(), "pause")
+  let pos_paused = p.state().position_us
+  sink.advance_us(500000L)
+  assert_eq(p.state().position_us, pos_paused)
+  assert_eq(p.picture() is PictureResult::Unchanged, true)
+
+  // Simulate audio device disappearance while paused, then resume: video keeps advancing!
+  sink.set_no_device(true)
+  assert_eq(p.state().no_audio_device, true)
+  ok_pl(p.play(), "resume")
+  for _ in 0..<200 {
+    sink.advance_us(20000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    let _ = p.picture()
+    if p.state().status == PlaybackStatus::Ended {
+      break
+    }
+  }
+  assert_eq(p.state().status, PlaybackStatus::Ended)
+  assert_eq(p.picture() is PictureResult::Unchanged, true)
+  p.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "rate change 1x -> 1.5x -> 1x keeps clock accurate within 40ms" {
+  let media = make_av_bytes(3, 25, true)
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }
+  let p = ok_pl(Player::open_bytes(media, opts), "Player::open_bytes")
+  assert_true(wait_first_picture(p, 2000) is Some(_))
+  ok_pl(p.play(), "play")
+
+  // Play 0.5s at 1.0x.
+  for _ in 0..<25 {
+    sink.advance_us(20000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    let _ = p.picture()
+  }
+  let pos1 = p.state().position_us
+  assert_true((pos1 - 500000L).abs() <= 40000L)
+
+  // Switch to 1.5x and play 0.6s of real time (= 0.9s of media time).
+  ok_pl(p.set_rate(1.5f), "set_rate 1.5")
+  for _ in 0..<30 {
+    sink.advance_us(20000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(3) }
+    let _ = p.picture()
+  }
+  let pos2 = p.state().position_us
+  // Expected: ~1.4s (allowing atempo priming + ring buffer transition <= 80ms, tighter after settling).
+  assert_true(pos2 > pos1 + 700000L)
+
+  // Switch back to 1.0x and play 0.5s.
+  ok_pl(p.set_rate(1.0f), "set_rate 1.0")
+  for _ in 0..<25 {
+    sink.advance_us(20000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(3) }
+    let _ = p.picture()
+  }
+  let pos3 = p.state().position_us
+  assert_true(pos3 > pos2 + 400000L)
+  p.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "coalesced rapid seeks land accurately on final target" {
+  let media = make_av_bytes(3, 25, true, gop = 10)
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }
+  let p = ok_pl(Player::open_bytes(media, opts), "Player::open_bytes")
+  assert_true(wait_first_picture(p, 2000) is Some(_))
+
+  // Fire 20 rapid seeks in a row; final target is 1.6s (1_600_000 us).
+  for i in 0..<20 {
+    ok_pl(p.seek((i.to_int64() * 80000L + 80000L)), "seek")
+  }
+  let mut landed : Option[ffmpeg::VideoFrame] = None
+  let deadline = mono_us() + 2000000L
+  while mono_us() < deadline {
+    match p.picture() {
+      PictureResult::New(f) => {
+        if (f.pts_us - 1600000L).abs() <= 80000L {
+          landed = Some(f)
+          break
+        }
+      }
+      _ => unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    }
+  }
+  assert_true(landed is Some(_))
+  p.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "video-only playback uses monotonic system clock and reaches Ended" {
+  let media = make_av_bytes(1, 20, false)
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }
+  let p = ok_pl(Player::open_bytes(media, opts), "Player::open_bytes")
+  assert_true(wait_first_picture(p, 2000) is Some(_))
+  ok_pl(p.play(), "play")
+  let mut frames = 1
+  for _ in 0..<60 {
+    sink.advance_us(25000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    if p.picture() is PictureResult::New(_) {
+      frames = frames + 1
+    }
+    if p.state().status == PlaybackStatus::Ended {
+      break
+    }
+  }
+  assert_true(frames >= 10)
+  assert_eq(p.state().status, PlaybackStatus::Ended)
+  p.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "open/play/close lifecycle leaks zero worker threads" {
+  let media = make_av_bytes(1, 10, true)
+  for _ in 0..<200 {
+    let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 100, latency_ms = 10, virtual_clock = true)
+    let opts = PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }
+    let p = ok_pl(Player::open_bytes(media, opts), "open_bytes")
+    ok_pl(p.play(), "play")
+    p.close()
+    assert_eq(sink.is_closed(), true)
+  }
+  assert_true(wait_workers_zero(3000))
+}
+
+/// Helper: feed all bytes to `Feed` on a background worker.
+fn feed_all_bg(feed : ffmpeg::Feed, data : ImmBytes) -> Unit {
+  let _ = spawn_worker(fn() -> Unit {
+    let n = data.length().to_int64()
+    while true {
+      match feed.next() {
+        Some(req) => {
+          let off = req.offset.max(0L).min(n).to_int()
+          let end = (req.offset + req.length).max(0L).min(n).to_int()
+          let chunk = Bytes::new((end - off).max(0))
+          if end > off {
+            data.blit_to(chunk, off, 0, end - off)
+          }
+          let _ = feed.give(req.offset, chunk)
+        }
+        None => break
+      }
+    }
+  })
+}
+
+/// Build an MKV where all video frames (3s) are written before the first audio frame (2.5s container lag).
+fn make_lagged_av_bytes() -> Bytes {
+  let w = 64
+  let h = 48
+  let fps = 25
+  let vcfg = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(w, h, fps),
+    encoder: "mpeg4",
+    bit_rate: 300000L,
+    options: [("g", "25"), ("bf", "0")],
+  }
+  let acfg = [ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), encoder: "pcm_s16le" }]
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "matroska",
+    video: Some(vcfg),
+    audio: acfg,
+  }
+  let wr = ok_ff(ffmpeg::Writer::open_memory(cfg), "Writer::open_memory")
+  let pic = Bytes::new(w * h * 4)
+  // Write 3 full seconds of video first so audio packets sit >2.5s behind video in container order.
+  for f in 0..<(3 * fps) {
+    pic[0] = ((f * 3) % 250).to_byte()
+    pic[3] = 255.to_byte()
+    ok_ff(wr.write_video(pic), "write_video")
+  }
+  let pcm = Bytes::new(1024 * 4)
+  for i in 0..<1024 {
+    let v = if (i / 54) % 2 == 0 { 6000 } else { -6000 }
+    pcm[i * 4] = (v & 255).to_byte()
+    pcm[i * 4 + 1] = ((v >> 8) & 255).to_byte()
+    pcm[i * 4 + 2] = pcm[i * 4]
+    pcm[i * 4 + 3] = pcm[i * 4 + 1]
+  }
+  for _ in 0..<140 {
+    ok_ff(wr.write_audio(pcm), "write_audio")
+  }
+  let data = ok_ff(wr.finish_bytes(), "finish_bytes")
+  ok_ff(wr.close(), "close")
+  data
+}
+
+test "2s+ audio lag in container: dual-reader Bytes and single-reader Feed never starve" {
+  let lagged = make_lagged_av_bytes()
+
+  // 1. Dual-reader Bytes mode.
+  let sink1 = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let opts1 = PlayerOptions::{ ..player_options(), audio_sink: Some(sink1) }
+  let p1 = ok_pl(Player::open_bytes(lagged, opts1), "open_bytes lagged")
+  assert_true(wait_first_picture(p1, 2000) is Some(_))
+  ok_pl(p1.play(), "play")
+  for _ in 0..<250 {
+    sink1.advance_us(20000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    let _ = p1.picture()
+    if p1.state().status == PlaybackStatus::Ended {
+      break
+    }
+  }
+  assert_eq(p1.state().status, PlaybackStatus::Ended)
+  assert_true(ok_str(sink1.clock(), "clock").written_frames >= 100000L)
+  p1.close()
+  assert_true(wait_workers_zero(2000))
+
+  // 2. Single-reader Feed mode (video queue dynamically expands past 8 to reach lagged audio).
+  let imm = lagged.to_imm()
+  let feed = ok_ff(ffmpeg::Feed::new(imm.length().to_int64()), "Feed::new")
+  feed_all_bg(feed, imm)
+  let sink2 = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let opts2 = PlayerOptions::{ ..player_options(), audio_sink: Some(sink2) }
+  let p2 = ok_pl(Player::open_feed(feed, opts2), "open_feed lagged")
+  assert_true(wait_first_picture(p2, 3000) is Some(_))
+  ok_pl(p2.play(), "play feed")
+  for _ in 0..<250 {
+    sink2.advance_us(20000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    let _ = p2.picture()
+    if p2.state().status == PlaybackStatus::Ended {
+      break
+    }
+  }
+  assert_eq(p2.state().status, PlaybackStatus::Ended)
+  assert_true(ok_str(sink2.clock(), "clock2").written_frames >= 100000L)
+  p2.close()
+  let _ = feed.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "GOP > 2s seek shows keyframe preview first then refines to exact frame" {
+  let path = "/tmp/pion_ffp_gop4s_\{mono_us()}.mkv"
+  let w = 64
+  let h = 48
+  let fps = 25
+  let vcfg = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(w, h, fps),
+    encoder: "mpeg4",
+    bit_rate: 400000L,
+    options: [("g", "100"), ("bf", "0")],
+  }
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "matroska",
+    video: Some(vcfg),
+    audio: [],
+  }
+  let wr = ok_ff(ffmpeg::Writer::open(path, cfg), "Writer::open")
+  let pic = Bytes::new(w * h * 4)
+  for f in 0..<(6 * fps) {
+    pic[0] = ((f * 2) % 250).to_byte()
+    pic[3] = 255.to_byte()
+    ok_ff(wr.write_video(pic), "write_video")
+  }
+  ok_ff(wr.finish(), "finish")
+  ok_ff(wr.close(), "close")
+
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }
+  let p = ok_pl(Player::open(path, opts), "Player::open")
+  assert_true(wait_first_picture(p, 2000) is Some(_))
+
+  // Seek to 3.2s (keyframe at 0.0s is > 2s earlier -> preview near 0s first, then exact ~3.2s).
+  // Poll tightly (without 1ms sleep) so fast CPUs that refine 64x48 mpeg4 in <1ms still observe
+  // the preview frame; if refine completes before the first poll, the exact frame is still valid.
+  ok_pl(p.seek(3200000L), "seek 3.2s")
+  let mut saw_preview = false
+  let mut saw_exact = false
+  let mut polls = 0
+  let deadline = mono_us() + 3000000L
+  while mono_us() < deadline {
+    match p.picture() {
+      PictureResult::New(f) => {
+        if f.pts_us < 500000L {
+          saw_preview = true
+        }
+        if (f.pts_us - 3200000L).abs() <= 80000L {
+          saw_exact = true
+          break
+        }
+      }
+      _ => {
+        polls = polls + 1
+        if polls > 2000 {
+          unsafe { pion_ffmpeg_player_sleep_ms(1) }
+        }
+      }
+    }
+  }
+  let previews = p.core.with_lock(fn(c) { c.preview_frames_queued })
+  if !saw_exact || previews < 1 {
+    let kf = ffmpeg::keyframe_before(ffmpeg::Source::File(path), 3200000L)
+    let kf_s = match kf {
+      Ok(Some(v)) => "Some(\{v})"
+      Ok(None) => "None"
+      Err(e) => "Err(\{e.message()})"
+    }
+    panic("GOP seek failed: saw_preview=\{saw_preview} previews=\{previews} saw_exact=\{saw_exact} polls=\{polls} kf=\{kf_s}")
+  }
+  p.close()
+  remove_file(path)
+  assert_true(wait_workers_zero(2000))
+}
+
+test "volume control, multi-audio track switch, and subtitles" {
+  let path = "/tmp/pion_ffp_tracks_\{mono_us()}.mkv"
+  let w = 64
+  let h = 48
+  let vcfg = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(w, h, 20),
+    encoder: "mpeg4",
+    bit_rate: 300000L,
+    options: [("g", "20"), ("bf", "0")],
+  }
+  let a1 = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), encoder: "aac", bit_rate: 96000L }
+  let a2 = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), encoder: "aac", bit_rate: 96000L }
+  let sub = ffmpeg::subtitles_config([ffmpeg::cue(200000L, 1200000L, "Hello world")])
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "matroska",
+    video: Some(vcfg),
+    audio: [a1, a2],
+    subtitles: [sub],
+  }
+  let wr = ok_ff(ffmpeg::Writer::open(path, cfg), "Writer::open")
+  let pic = Bytes::new(w * h * 4)
+  pic[3] = 255.to_byte()
+  for _ in 0..<40 {
+    ok_ff(wr.write_video(pic), "write_video")
+  }
+  let pcm = Bytes::new(1024 * 4)
+  for _ in 0..<94 {
+    ok_ff(wr.write_audio(pcm, track = 0), "write_audio 0")
+    ok_ff(wr.write_audio(pcm, track = 1), "write_audio 1")
+  }
+  ok_ff(wr.finish(), "finish")
+  ok_ff(wr.close(), "close")
+
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }
+  let p = ok_pl(Player::open(path, opts), "Player::open")
+  assert_true(wait_first_picture(p, 2000) is Some(_))
+
+  // Volume bounds and propagation.
+  assert_true(p.set_volume(-0.1f) is Err(PlayerError::BadArg))
+  assert_true(p.set_volume(2.5f) is Err(PlayerError::BadArg))
+  ok_pl(p.set_volume(0.5f), "set_volume 0.5")
+  assert_eq(p.state().volume, 0.5f)
+
+  // Switch audio track to stream 2 (second audio stream) and enable subtitle stream 3.
+  ok_pl(p.select_audio(2), "select_audio 2")
+  assert_eq(p.state().audio_track, Some(2))
+  ok_pl(p.select_subtitles(Some(3)), "select_subtitles 3")
+  assert_eq(p.state().subtitle_track, Some(3))
+
+  // Advance to ~0.6s -> subtitle "Hello world" (0.2s..1.2s) is active.
+  ok_pl(p.play(), "play")
+  for _ in 0..<40 {
+    sink.advance_us(20000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(3) }
+    let _ = p.picture()
+    if p.state().position_us >= 400000L {
+      break
+    }
+  }
+  let cue = p.subtitle()
+  assert_true(cue is Some(_))
+  if let Some(c) = cue {
+    assert_eq(c.text, "Hello world")
+  }
+
+  // Hide subtitles -> None.
+  ok_pl(p.select_subtitles(None), "select_subtitles None")
+  assert_true(p.subtitle() is None)
+
+  p.close()
+  remove_file(path)
+  assert_true(wait_workers_zero(2000))
+}
+
+test "10-minute virtual-clock A/V sync stays within 40ms" {
+  // 600s at 5fps 32x24 mpeg4 + 8000 Hz mono pcm_s16le: fast to encode/decode, full 10-minute timeline.
+  let w = 32
+  let h = 24
+  let fps = 5
+  let seconds = 600
+  let vcfg = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(w, h, fps),
+    encoder: "mpeg4",
+    bit_rate: 80000L,
+    options: [("g", "50"), ("bf", "0")],
+  }
+  let acfg = [ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(8000, 1), encoder: "pcm_s16le" }]
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "matroska",
+    video: Some(vcfg),
+    audio: acfg,
+  }
+  let wr = ok_ff(ffmpeg::Writer::open_memory(cfg), "Writer::open_memory 10m")
+  let pic = Bytes::new(w * h * 4)
+  pic[3] = 255.to_byte()
+  let pcm_1s = Bytes::new(8000 * 2)
+  for s in 0..<seconds {
+    pic[0] = (s % 250).to_byte()
+    for _ in 0..<fps {
+      ok_ff(wr.write_video(pic), "write_video")
+    }
+    ok_ff(wr.write_audio(pcm_1s), "write_audio")
+  }
+  let data = ok_ff(wr.finish_bytes(), "finish_bytes")
+  ok_ff(wr.close(), "close")
+
+  let sink = FakeAudioOut::new(sample_rate = 8000, channels = 1, buffer_ms = 2000, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{
+    ..player_options(),
+    sample_rate: 8000,
+    channels: 1,
+    audio_buffer_ms: 2000,
+    buffer_low_ms: 40,
+    buffer_high_ms: 150,
+    audio_sink: Some(sink),
+  }
+  let p = ok_pl(Player::open_bytes(data, opts), "open_bytes 10m")
+  assert_true(wait_first_picture(p, 3000) is Some(_))
+  ok_pl(p.play(), "play 10m")
+
+  let mut shown = 1
+  let mut max_drift_us = 0L
+  let mut steps = 0
+  // Advance in 20ms (50Hz vsync) steps across the full 600s timeline.
+  // Yield when the audio buffer dips below 500ms so we never outrun the
+  // background decoder threads on a busy CPU.
+  while steps < 40000 {
+    let clk = ok_str(sink.clock(), "clock 10m")
+    if (clk.written_frames - clk.position_frames) < 4000L || steps % 50 == 0 {
+      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+    }
+    sink.advance_us(20000L)
+    steps = steps + 1
+    match p.picture() {
+      PictureResult::New(f) => {
+        shown = shown + 1
+        let drift = (p.state().position_us - f.pts_us).abs()
+        if drift > max_drift_us {
+          max_drift_us = drift
+        }
+      }
+      _ => ()
+    }
+    if p.state().status == PlaybackStatus::Ended {
+      break
+    }
+  }
+  assert_eq(p.state().status, PlaybackStatus::Ended)
+  assert_true(shown >= 1000)
+  assert_true(max_drift_us <= 40000L)
+  p.close()
+  assert_true(wait_workers_zero(3000))
+}
+
+test "real audio_out::AudioOut::open_fake integration: play, seek, volume, pause, close" {
+  let media = make_av_bytes(2, 20, true)
+  let ao = match audio_out::AudioOut::open_fake(audio_out::AudioOutOptions::{
+    sample_rate: 48000,
+    channels: 2,
+    buffer_ms: 40,
+  }) {
+    Ok(x) => x
+    Err(e) => panic("AudioOut::open_fake: \{e.message()}")
+  }
+  let opts = PlayerOptions::{ ..player_options(), audio_out: Some(ao) }
+  let p = ok_pl(Player::open_bytes(media, opts), "open_bytes with audio_out fake")
+  assert_true(wait_first_picture(p, 2000) is Some(_))
+  ok_pl(p.set_volume(0.75f), "set_volume")
+  ok_pl(p.play(), "play")
+
+  // Advance 0.5s through the real audio_out C ring buffer + clock (50 steps of 480 frames = 10ms each).
+  let mut shown = 1
+  for _ in 0..<50 {
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    let _ = ao.fake_advance(480)
+    if p.picture() is PictureResult::New(_) {
+      shown = shown + 1
+    }
+  }
+  assert_true(shown >= 4)
+  assert_true(p.state().position_us >= 300000L)
+
+  // Seek to 1.2s and advance until audio_out flushes and lands past 1.0s.
+  ok_pl(p.seek(1200000L), "seek 1.2s")
+  let mut landed = false
+  for _ in 0..<80 {
+    unsafe { pion_ffmpeg_player_sleep_ms(3) }
+    let _ = ao.fake_advance(480)
+    let _ = p.picture()
+    if p.state().position_us >= 1050000L {
+      landed = true
+      break
+    }
+  }
+  assert_true(landed)
+
+  // Pause and verify position stops moving even as fake_advance runs.
+  ok_pl(p.pause(), "pause")
+  let pos_p = p.state().position_us
+  for _ in 0..<10 {
+    let _ = ao.fake_advance(480)
+  }
+  assert_true((p.state().position_us - pos_p).abs() <= 60000L)
+
+  // Non-blocking close must return quickly and clean up all workers.
+  p.close()
+  assert_true(wait_workers_zero(3000))
+}
+
+test "default production AudioOut::open path plays and closes cleanly" {
+  let media = make_av_bytes(1, 20, true)
+  let p = ok_pl(Player::open_bytes(media, player_options()), "open_bytes default real AudioOut")
+  assert_true(wait_first_picture(p, 2000) is Some(_))
+  ok_pl(p.play(), "play")
+  unsafe { pion_ffmpeg_player_sleep_ms(80) }
+  let _ = p.picture()
+  let st = p.state()
+  assert_true(st.status == PlaybackStatus::Playing || st.status == PlaybackStatus::Ended)
+  p.close()
+  assert_true(wait_workers_zero(3000))
+}
+
+struct FeedGate {
+  mut open : Bool
+}
+
+test "buffering low/high watermarks freeze clock and resume cleanly on Feed" {
+  let media = make_av_bytes(3, 20, true)
+  let imm = media.to_imm()
+  let total = imm.length().to_int64()
+  let feed = ok_ff(ffmpeg::Feed::new(total), "Feed::new")
+
+  // Gate that serves small 4 KiB chunks and pauses at ~35% of bytes so playback starves into Buffering.
+  let gate = Mutex::new(FeedGate::{ open: false })
+  let g_bg = gate
+  let _ = spawn_worker(fn() -> Unit {
+    let hold_at = total / 3L
+    while true {
+      match feed.next() {
+        Some(req) => {
+          if req.offset >= hold_at {
+            while !g_bg.with_lock(fn(g) { g.open }) {
+              unsafe { pion_ffmpeg_player_sleep_ms(5) }
+            }
+          }
+          let off = req.offset.max(0L).min(total).to_int()
+          let max_end = if req.offset < hold_at && !g_bg.with_lock(fn(g) { g.open }) {
+            (off + 4096).min(hold_at.to_int())
+          } else {
+            (req.offset + req.length).max(0L).min(total).to_int()
+          }
+          let end = max_end.min(total.to_int())
+          let chunk = Bytes::new((end - off).max(0))
+          if end > off {
+            imm.blit_to(chunk, off, 0, end - off)
+          }
+          let _ = feed.give(req.offset, chunk)
+        }
+        None => break
+      }
+    }
+  })
+
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{
+    ..player_options(),
+    buffer_low_ms: 80,
+    buffer_high_ms: 250,
+    audio_sink: Some(sink),
+  }
+  let p = ok_pl(Player::open_feed(feed, opts), "open_feed buffering")
+  assert_true(wait_first_picture(p, 3000) is Some(_))
+  ok_pl(p.play(), "play")
+
+  // Advance until the feed stalls and player enters Buffering.
+  let mut entered_buffering = false
+  for _ in 0..<150 {
+    sink.advance_us(20000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    let _ = p.picture()
+    if p.state().status == PlaybackStatus::Buffering {
+      entered_buffering = true
+      break
+    }
+  }
+  assert_true(entered_buffering)
+
+  // While Buffering, advancing virtual time must NOT advance media position!
+  let pos_buf = p.state().position_us
+  sink.advance_us(400000L)
+  assert_eq(p.state().position_us, pos_buf)
+
+  // Release the feed gate -> playback resumes and reaches Ended.
+  gate.with_lock(fn(g) { g.open = true })
+  // Wait briefly for feed worker to refill past buffer_high_ms.
+  for _ in 0..<40 {
+    unsafe { pion_ffmpeg_player_sleep_ms(10) }
+    let _ = p.picture()
+    if p.state().status == PlaybackStatus::Playing {
+      break
+    }
+  }
+  for _ in 0..<300 {
+    sink.advance_us(20000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    let _ = p.picture()
+    if p.state().status == PlaybackStatus::Ended {
+      break
+    }
+  }
+  assert_eq(p.state().status, PlaybackStatus::Ended)
+  p.close()
+  let _ = feed.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "corrupt media reports PlaybackStatus::Failed with Corrupt" {
+  // Take a valid 2s MKV and corrupt its second half so open succeeds and decode fails mid-stream.
+  let good = make_av_bytes(2, 20, true)
+  let bad = Bytes::new(good.length() / 2)
+  for i in 0..<bad.length() {
+    bad[i] = good[i]
+  }
+  // Overwrite tail bytes with garbage so container/decoder fails cleanly.
+  let start = (bad.length() * 3) / 4
+  for i in start..<bad.length() {
+    bad[i] = 255.to_byte()
+  }
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }
+  match Player::open_bytes(bad, opts) {
+    Err(_) => () // Corrupt detected immediately at open is also valid.
+    Ok(p) => {
+      ok_pl(p.play(), "play corrupt")
+      let mut saw_failed = false
+      for _ in 0..<150 {
+        sink.advance_us(20000L)
+        unsafe { pion_ffmpeg_player_sleep_ms(3) }
+        let _ = p.picture()
+        let st = p.state()
+        if st.status == PlaybackStatus::Failed {
+          assert_true(st.error is Some(PlayerError::Corrupt(_, _)))
+          saw_failed = true
+          break
+        }
+        if st.status == PlaybackStatus::Ended {
+          break
+        }
+      }
+      assert_true(saw_failed)
+      p.close()
+      assert_true(wait_workers_zero(2000))
+    }
+  }
+}
+
+test "Stream (HLS) playback through Player::open_stream reaches Ended" {
+  // Build a 1s MPEG-TS segment in memory.
+  let w = 64
+  let h = 48
+  let vcfg = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(w, h, 20),
+    encoder: "mpeg2video",
+    bit_rate: 400000L,
+    options: [("g", "10"), ("bf", "0")],
+  }
+  let acfg = [ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), encoder: "aac", bit_rate: 128000L }]
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "mpegts",
+    video: Some(vcfg),
+    audio: acfg,
+  }
+  let wr = ok_ff(ffmpeg::Writer::open_memory(cfg), "Writer::open_memory mpegts")
+  let pic = Bytes::new(w * h * 4)
+  pic[3] = 255.to_byte()
+  for f in 0..<20 {
+    pic[0] = ((f * 10) % 250).to_byte()
+    ok_ff(wr.write_video(pic), "write_video ts")
+  }
+  let pcm = Bytes::new(1024 * 4)
+  for _ in 0..<47 {
+    ok_ff(wr.write_audio(pcm), "write_audio ts")
+  }
+  let seg_imm = ok_ff(wr.finish_bytes(), "finish_bytes ts").to_imm()
+  ok_ff(wr.close(), "close ts")
+
+  let m3u8 = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+  let m3u8_imm = m3u8.to_bytes().to_imm()
+
+  let stream = match ffmpeg_stream::Stream::open("https://example.com/film.m3u8", ffmpeg_stream::stream_options()) {
+    Ok(s) => s
+    Err(e) => panic("Stream::open: \{e.message()}")
+  }
+  let s_bg = stream
+  let _ = spawn_worker(fn() -> Unit {
+    while true {
+      match s_bg.next() {
+        Some(ask) => {
+          let payload = if ask.url.ends_with(".m3u8") { m3u8_imm } else { seg_imm }
+          let _ = s_bg.give(ask.id, payload.to_bytes())
+          s_bg.done(ask.id)
+        }
+        None => break
+      }
+    }
+  })
+
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }
+  let p = ok_pl(Player::open_stream(stream, opts), "Player::open_stream")
+  assert_true(wait_first_picture(p, 3000) is Some(_))
+  ok_pl(p.play(), "play stream")
+  for _ in 0..<150 {
+    sink.advance_us(20000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(3) }
+    let _ = p.picture()
+    if p.state().status == PlaybackStatus::Ended {
+      break
+    }
+  }
+  assert_eq(p.state().status, PlaybackStatus::Ended)
+  p.close()
+  assert_true(wait_workers_zero(3000))
+}

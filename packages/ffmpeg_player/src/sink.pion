@@ -1,0 +1,587 @@
+///| Audio clock, real `audio_out::AudioOut` adapter, and `FakeAudioOut` for deterministic tests.
+
+import "audio_out"
+
+extern "C" fn pion_ffmpeg_player_mono_us() -> Int64
+extern "C" fn pion_ffmpeg_player_sleep_ms(ms : Int) -> Unit
+extern "C" fn pion_ffmpeg_player_spawn(run : Ptr, cell : Ptr) -> Int
+extern "C" fn pion_ffmpeg_player_live_workers() -> Int64
+
+extern "C" fn pion_ffmpeg_player_run_closure(f : () -> Unit) -> Unit {
+  f()
+}
+
+/// Monotonic time in microseconds (same clock as `audio_out::mono_us()` and `AudioClock.at_mono_us`).
+pub fn mono_us() -> Int64 {
+  audio_out::mono_us()
+}
+
+/// Number of live background worker threads belonging to `ffmpeg_player`.
+pub fn live_workers() -> Int64 {
+  unsafe { pion_ffmpeg_player_live_workers() }
+}
+
+fn spawn_worker(move f : () -> Unit) -> Result[Unit, Int] {
+  let cell : Array[() -> Unit] = [f]
+  let rc = unsafe { pion_ffmpeg_player_spawn(c_fn_ptr(pion_ffmpeg_player_run_closure), array_data_ptr(cell)) }
+  let _ = cell.length()
+  if rc == 0 {
+    Ok(())
+  } else {
+    Err(rc)
+  }
+}
+
+/// Snapshot of the audio output clock, matching `audio_out::AudioClock`.
+pub val struct AudioClock {
+  /// Frame index currently sounding at `at_mono_us` (monotonic, reaches `written_frames` at EOF).
+  pub position_frames : Int64
+  /// First frame index of the current continuous segment (after open, flush, or underrun).
+  pub start_frames : Int64
+  /// Monotonic timestamp (us) corresponding to `position_frames`.
+  pub at_mono_us : Int64
+  /// True while audio content is actively advancing (false when paused, underrun, or finished).
+  pub advancing : Bool
+  /// Upper bound that extrapolation must not exceed.
+  pub limit_frames : Int64
+  /// Total frames accepted so far (including frames later discarded by `flush`).
+  pub written_frames : Int64
+  /// Frames still queued in the ring buffer, not yet handed to the device.
+  pub buffered_frames : Int64
+  /// Estimated device latency in microseconds (display/diagnostics only; not subtracted from position).
+  pub latency_us : Int64
+  pub sample_rate : Int
+  pub paused : Bool
+  pub no_device : Bool
+  pub device_changes : Int64
+  pub underruns : Int64
+}
+
+/// Extrapolate the playing frame index at `mono_us` (for next-vsync prediction).
+pub fn AudioClock::position_at(self : AudioClock, at_us : Int64) -> Int64 {
+  if !self.advancing || self.sample_rate <= 0 {
+    return self.position_frames
+  }
+  let dt = at_us - self.at_mono_us
+  let delta = (dt * self.sample_rate.to_int64()) / 1000000L
+  let pred = self.position_frames + delta
+  if pred < self.start_frames {
+    self.start_frames
+  } else if pred > self.limit_frames {
+    self.limit_frames
+  } else {
+    pred
+  }
+}
+
+/// A single PCM write recorded by `FakeAudioOut` for test assertions.
+pub val struct AudioWriteRecord {
+  pub at_mono_us : Int64
+  pub start_frame : Int64
+  pub frames : Int
+  pub volume : Float
+  pub first_sample : Float
+  pub peak : Float
+}
+
+struct FakeAudioState {
+  sample_rate : Int
+  channels : Int
+  buffer_frames : Int64
+  latency_us : Int64
+  virtual_clock : Bool
+  mut now_us : Int64
+  mut last_step_us : Int64
+  mut position_frames : Int64
+  mut written_frames : Int64
+  /// Frames currently held in the ring buffer (flushed by `flush()`).
+  mut queued_frames : Int64
+  /// Frames already handed to the device (not flushed by `flush()`, drain over `latency_us`).
+  mut device_frames : Int64
+  /// Remaining pre-flush frames still in the device pipeline before `position_frames` jumps to `post_flush_base`.
+  mut pre_flush_device_frames : Int64
+  /// Frame index (`written_frames` at `flush()`) to jump to once `pre_flush_device_frames` drains.
+  mut post_flush_base : Int64
+  mut frac_us : Int64
+  mut paused : Bool
+  mut volume : Float
+  mut no_device : Bool
+  mut device_changes : Int64
+  mut underruns : Int64
+  mut was_advancing : Bool
+  mut closed : Bool
+  mut flush_count : Int64
+  mut records : Array[AudioWriteRecord]
+}
+
+fn FakeAudioState::current_mono_us(self : FakeAudioState) -> Int64 {
+  if self.virtual_clock {
+    self.now_us
+  } else {
+    mono_us()
+  }
+}
+
+/// Advance simulated playback up to `now` according to `sample_rate`, `paused`, and queued/device frames.
+fn FakeAudioState::step_to(self : FakeAudioState, now : Int64) -> Unit {
+  if self.closed {
+    return
+  }
+  let dt = now - self.last_step_us
+  if dt <= 0L {
+    return
+  }
+  self.last_step_us = now
+  if self.paused {
+    self.was_advancing = false
+    return
+  }
+  let total_rem = self.device_frames + self.queued_frames
+  if total_rem <= 0L {
+    if self.was_advancing {
+      self.underruns = self.underruns + 1L
+      self.was_advancing = false
+    }
+    return
+  }
+  let sr = self.sample_rate.to_int64()
+  let total_us = self.frac_us + dt
+  let want = (total_us * sr) / 1000000L
+  self.frac_us = total_us - (want * 1000000L) / sr
+  let played = want.min(total_rem)
+  if self.pre_flush_device_frames > 0L {
+    let pre_played = played.min(self.pre_flush_device_frames)
+    self.position_frames = self.position_frames + pre_played
+    self.pre_flush_device_frames = self.pre_flush_device_frames - pre_played
+    let post_played = played - pre_played
+    if self.pre_flush_device_frames == 0L {
+      if self.position_frames < self.post_flush_base {
+        self.position_frames = self.post_flush_base
+      }
+      self.position_frames = self.position_frames + post_played
+    }
+  } else {
+    if self.position_frames < self.post_flush_base {
+      self.position_frames = self.post_flush_base
+    }
+    self.position_frames = self.position_frames + played
+  }
+  let from_dev = played.min(self.device_frames)
+  self.device_frames = self.device_frames - from_dev
+  let from_q = played - from_dev
+  self.queued_frames = self.queued_frames - from_q
+  // Refill device pipeline up to latency_frames from ring buffer.
+  let lat_frames = (self.latency_us * sr) / 1000000L
+  if self.device_frames < lat_frames && self.queued_frames > 0L {
+    let move_n = (lat_frames - self.device_frames).min(self.queued_frames)
+    self.device_frames = self.device_frames + move_n
+    self.queued_frames = self.queued_frames - move_n
+  }
+  if self.device_frames + self.queued_frames == 0L {
+    // Reached end of written audio (counts as underrun per clock_api.md).
+    if played > 0L || self.was_advancing {
+      self.underruns = self.underruns + 1L
+    }
+    self.was_advancing = false
+  } else {
+    self.was_advancing = true
+  }
+}
+
+/// Deterministic fake audio output device for testing without a real speaker.
+/// Safe to share across threads (`Send`).
+pub val struct FakeAudioOut {
+  priv state : Mutex[FakeAudioState]
+}
+
+/// Create a fake audio device.
+/// - `virtual_clock = false`: driven by the real monotonic clock (`mono_us()`).
+/// - `virtual_clock = true`: driven only by `advance_us()` calls (for instant 10-minute tests).
+pub fn FakeAudioOut::new(
+  sample_rate : Int = 48000,
+  channels : Int = 2,
+  buffer_ms : Int = 200,
+  latency_ms : Int = 20,
+  virtual_clock : Bool = false,
+) -> FakeAudioOut {
+  let sr = if sample_rate > 0 { sample_rate } else { 48000 }
+  let ch = if channels > 0 { channels } else { 2 }
+  let buf_f = (sr.to_int64() * buffer_ms.max(10).to_int64()) / 1000L
+  let lat_us = latency_ms.max(0).to_int64() * 1000L
+  let t0 = if virtual_clock { 0L } else { mono_us() }
+  FakeAudioOut::{
+    state: Mutex::new(FakeAudioState::{
+      sample_rate: sr,
+      channels: ch,
+      buffer_frames: buf_f,
+      latency_us: lat_us,
+      virtual_clock: virtual_clock,
+      now_us: t0,
+      last_step_us: t0,
+      position_frames: 0L,
+      written_frames: 0L,
+      queued_frames: 0L,
+      device_frames: 0L,
+      pre_flush_device_frames: 0L,
+      post_flush_base: 0L,
+      frac_us: 0L,
+      paused: false,
+      volume: 1.0f,
+      no_device: false,
+      device_changes: 0L,
+      underruns: 0L,
+      was_advancing: false,
+      closed: false,
+      flush_count: 0L,
+      records: [],
+    }),
+  }
+}
+
+/// Advance the virtual clock by `delta_us` microseconds (for `virtual_clock = true` tests).
+pub fn FakeAudioOut::advance_us(self : FakeAudioOut, delta_us : Int64) -> Unit {
+  if delta_us <= 0L {
+    return
+  }
+  self.state.with_lock(fn(s) {
+    if s.virtual_clock {
+      s.now_us = s.now_us + delta_us
+      s.step_to(s.now_us)
+    }
+  })
+}
+
+/// Current monotonic time seen by this fake device.
+pub fn FakeAudioOut::now_us(self : FakeAudioOut) -> Int64 {
+  self.state.with_lock(fn(s) { s.current_mono_us() })
+}
+
+/// Simulate losing or regaining the hardware audio device.
+pub fn FakeAudioOut::set_no_device(self : FakeAudioOut, missing : Bool) -> Unit {
+  self.state.with_lock(fn(s) {
+    let was = s.no_device
+    s.no_device = missing
+    if was && !missing {
+      s.device_changes = s.device_changes + 1L
+    }
+  })
+}
+
+/// Simulate switching to another output device.
+pub fn FakeAudioOut::simulate_device_change(self : FakeAudioOut) -> Unit {
+  self.state.with_lock(fn(s) {
+    s.device_changes = s.device_changes + 1L
+  })
+}
+
+/// Inspect all recorded audio writes.
+pub fn FakeAudioOut::records(self : FakeAudioOut) -> ImmArray[AudioWriteRecord] {
+  self.state.with_lock(fn(s) { s.records.to_imm() })
+}
+
+/// Number of times `flush()` was called.
+pub fn FakeAudioOut::flush_count(self : FakeAudioOut) -> Int64 {
+  self.state.with_lock(fn(s) { s.flush_count })
+}
+
+/// Whether `close()` has been called.
+pub fn FakeAudioOut::is_closed(self : FakeAudioOut) -> Bool {
+  self.state.with_lock(fn(s) { s.closed })
+}
+
+fn read_f32_le(b : Bytes, off : Int) -> Float {
+  let b0 = b[off].to_int() & 255
+  let b1 = b[off + 1].to_int() & 255
+  let b2 = b[off + 2].to_int() & 255
+  let b3 = b[off + 3].to_int() & 255
+  let bits = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+  Float::from_bits(bits)
+}
+
+/// Write interleaved f32 PCM bytes, returning the number of frames accepted.
+pub fn FakeAudioOut::write_f32_bytes(self : FakeAudioOut, pcm : Bytes, timeout_ms : Int = 0) -> Result[Int, String] {
+  let deadline = mono_us() + timeout_ms.max(0).to_int64() * 1000L
+  while true {
+    let res : Result[Option[Int], String] = self.state.with_lock(fn(s) {
+      if s.closed {
+        return Err("audio output closed")
+      }
+      let now = s.current_mono_us()
+      s.step_to(now)
+      let frame_bytes = s.channels * 4
+      if frame_bytes <= 0 || pcm.length() % frame_bytes != 0 {
+        return Err("bad pcm length")
+      }
+      let nframes = pcm.length() / frame_bytes
+      if nframes == 0 {
+        return Ok(Some(0))
+      }
+      let space = (s.buffer_frames - s.queued_frames).max(0L).to_int()
+      if space <= 0 {
+        return Ok(None)
+      }
+      let take = nframes.min(space)
+      let start_f = s.written_frames
+      s.written_frames = s.written_frames + take.to_int64()
+      // Move directly into device pipeline if under latency_frames, else ring buffer.
+      let lat_frames = (s.latency_us * s.sample_rate.to_int64()) / 1000000L
+      let to_dev = (lat_frames - s.device_frames).max(0L).min(take.to_int64())
+      s.device_frames = s.device_frames + to_dev
+      s.queued_frames = s.queued_frames + (take.to_int64() - to_dev)
+      let mut first_s = 0.0f
+      let mut peak = 0.0f
+      let samples = take * s.channels
+      let check_n = samples.min(64)
+      for i in 0..<check_n {
+        let v = read_f32_le(pcm, i * 4) * s.volume
+        if i == 0 {
+          first_s = v
+        }
+        let a = if v < 0.0f { 0.0f - v } else { v }
+        if a > peak {
+          peak = a
+        }
+      }
+      if s.records.length() < 16384 {
+        s.records.push(AudioWriteRecord::{
+          at_mono_us: now,
+          start_frame: start_f,
+          frames: take,
+          volume: s.volume,
+          first_sample: first_s,
+          peak: peak,
+        })
+      }
+      Ok(Some(take))
+    })
+    match res {
+      Err(e) => return Err(e)
+      Ok(Some(n)) => return Ok(n)
+      Ok(None) => {
+        if timeout_ms <= 0 || mono_us() >= deadline {
+          return Ok(0)
+        }
+        unsafe { pion_ffmpeg_player_sleep_ms(2) }
+      }
+    }
+  }
+  Ok(0)
+}
+
+/// Read the audio clock snapshot (non-blocking).
+pub fn FakeAudioOut::clock(self : FakeAudioOut) -> Result[AudioClock, String] {
+  self.state.with_lock(fn(s) {
+    if s.closed {
+      return Err("audio output closed")
+    }
+    let now = s.current_mono_us()
+    s.step_to(now)
+    let rem = s.device_frames + s.queued_frames
+    let advancing = !s.paused && rem > 0L
+    let start_f = if s.pre_flush_device_frames == 0L { s.post_flush_base } else { 0L }
+    Ok(AudioClock::{
+      position_frames: s.position_frames,
+      start_frames: start_f,
+      at_mono_us: now,
+      advancing: advancing,
+      limit_frames: s.written_frames,
+      written_frames: s.written_frames,
+      buffered_frames: s.queued_frames,
+      latency_us: s.latency_us,
+      sample_rate: s.sample_rate,
+      paused: s.paused,
+      no_device: s.no_device,
+      device_changes: s.device_changes,
+      underruns: s.underruns,
+    })
+  })
+}
+
+pub fn FakeAudioOut::set_paused(self : FakeAudioOut, paused : Bool) -> Result[Unit, String] {
+  self.state.with_lock(fn(s) {
+    if s.closed {
+      return Err("audio output closed")
+    }
+    let now = s.current_mono_us()
+    s.step_to(now)
+    s.paused = paused
+    if paused {
+      s.was_advancing = false
+    }
+    Ok(())
+  })
+}
+
+pub fn FakeAudioOut::set_volume(self : FakeAudioOut, volume : Float) -> Result[Unit, String] {
+  self.state.with_lock(fn(s) {
+    if s.closed {
+      return Err("audio output closed")
+    }
+    s.volume = volume
+    Ok(())
+  })
+}
+
+/// Discard ring-buffered frames (frames already handed to the device still finish playing).
+/// `written_frames` never resets.
+pub fn FakeAudioOut::flush(self : FakeAudioOut) -> Result[Unit, String] {
+  self.state.with_lock(fn(s) {
+    if s.closed {
+      return Err("audio output closed")
+    }
+    let now = s.current_mono_us()
+    s.step_to(now)
+    s.queued_frames = 0L
+    s.pre_flush_device_frames = s.device_frames
+    s.post_flush_base = s.written_frames
+    if s.device_frames == 0L && s.position_frames < s.post_flush_base {
+      s.position_frames = s.post_flush_base
+    }
+    s.flush_count = s.flush_count + 1L
+    Ok(())
+  })
+}
+
+/// Wait until all frames written so far have sounded.
+pub fn FakeAudioOut::drain(self : FakeAudioOut, timeout_ms : Int) -> Result[Bool, String] {
+  let target = self.state.with_lock(fn(s) {
+    if s.closed {
+      return Err("audio output closed")
+    }
+    Ok(s.written_frames)
+  })?
+  let deadline = mono_us() + timeout_ms.max(0).to_int64() * 1000L
+  while true {
+    let done = self.state.with_lock(fn(s) {
+      if s.closed {
+        return Err("audio output closed")
+      }
+      let now = s.current_mono_us()
+      s.step_to(now)
+      Ok(s.position_frames >= target || (s.device_frames == 0L && s.queued_frames == 0L))
+    })?
+    if done {
+      return Ok(true)
+    }
+    if timeout_ms <= 0 || mono_us() >= deadline {
+      return Ok(false)
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+  }
+  Ok(false)
+}
+
+pub fn FakeAudioOut::close(self : FakeAudioOut) -> Unit {
+  self.state.with_lock(fn(s) {
+    s.closed = true
+    s.queued_frames = 0L
+    s.device_frames = 0L
+  })
+}
+
+/// Internal audio output abstraction: real `audio_out::AudioOut`, deterministic `FakeAudioOut`,
+/// or `Silent` (for video-only inputs without opening an OS audio device).
+enum AudioSink {
+  Real(audio_out::AudioOut)
+  Fake(FakeAudioOut)
+  Silent
+}
+
+fn AudioSink::now_us(self : AudioSink) -> Int64 {
+  match self {
+    Fake(f) => f.now_us()
+    Real(_) | Silent => audio_out::mono_us()
+  }
+}
+
+fn AudioSink::clock(self : AudioSink) -> Result[AudioClock, String] {
+  match self {
+    Real(ao) =>
+    match ao.clock() {
+      Ok(c) =>
+      Ok(AudioClock::{
+        position_frames: c.position_frames,
+        start_frames: c.start_frames,
+        at_mono_us: c.at_mono_us,
+        advancing: c.advancing,
+        limit_frames: c.limit_frames,
+        written_frames: c.written_frames,
+        buffered_frames: c.buffered_frames,
+        latency_us: c.latency_us,
+        sample_rate: c.sample_rate,
+        paused: c.paused,
+        no_device: c.no_device,
+        device_changes: c.device_changes,
+        underruns: c.underruns,
+      })
+      Err(e) => Err(e.message())
+    }
+    Fake(f) => f.clock()
+    Silent => Err("no audio sink")
+  }
+}
+
+fn AudioSink::write_f32_bytes(self : AudioSink, pcm : Bytes, timeout_ms : Int = 0) -> Result[Int, String] {
+  match self {
+    Real(ao) =>
+    match ao.write_f32_bytes(pcm, timeout_ms = timeout_ms) {
+      Ok(n) => Ok(n)
+      Err(e) => Err(e.message())
+    }
+    Fake(f) => f.write_f32_bytes(pcm, timeout_ms = timeout_ms)
+    Silent => Ok(0)
+  }
+}
+
+fn AudioSink::set_paused(self : AudioSink, paused : Bool) -> Result[Unit, String] {
+  match self {
+    Real(ao) =>
+    match ao.pause(paused) {
+      Ok(()) => Ok(())
+      Err(e) => Err(e.message())
+    }
+    Fake(f) => f.set_paused(paused)
+    Silent => Ok(())
+  }
+}
+
+fn AudioSink::set_volume(self : AudioSink, volume : Float) -> Result[Unit, String] {
+  match self {
+    Real(ao) =>
+    match ao.set_volume(volume.to_double()) {
+      Ok(()) => Ok(())
+      Err(e) => Err(e.message())
+    }
+    Fake(f) => f.set_volume(volume)
+    Silent => Ok(())
+  }
+}
+
+fn AudioSink::flush(self : AudioSink) -> Result[Unit, String] {
+  match self {
+    Real(ao) =>
+    match ao.flush() {
+      Ok(()) => Ok(())
+      Err(e) => Err(e.message())
+    }
+    Fake(f) => f.flush()
+    Silent => Ok(())
+  }
+}
+
+/// Close the audio sink without blocking the caller thread.
+/// On macOS with Bluetooth headphones, `audio_out::AudioOut::close()` can block 1-2s,
+/// so `Real` pauses+flushes immediately and runs `close()` on a detached worker thread.
+fn AudioSink::close_nonblocking(self : AudioSink) -> Unit {
+  match self {
+    Real(ao) => {
+      let _ = ao.pause(true)
+      let _ = ao.flush()
+      if spawn_worker(fn() -> Unit { let _ = ao.close() }) is Err(_) {
+        let _ = ao.close()
+      }
+    }
+    Fake(f) => f.close()
+    Silent => ()
+  }
+}

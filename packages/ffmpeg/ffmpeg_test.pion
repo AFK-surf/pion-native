@@ -2259,3 +2259,43 @@ test "feed: refusals, and nobody who serves it" {
   expect_err(Reader::open_feed(failed, read_options()), FfmpegError::Other(FEED_FAILED), "a feed that failed")
   ok_or_panic(failed.close(), "close")
 }
+
+// Real servers are in native/pion_ffmpeg_net_test.c and e2e/net. Nobody is asked anything here.
+test "network: what is refused before anybody is called" {
+  expect(has_protocol("file") && !has_protocol("no_such") && !has_protocol(""), "protocols by name")
+  expect(has_protocol("tcp") && has_protocol("http") && has_protocol("rtsp"), "those of every build")
+  let options = read_options()
+  let video = VideoConfig::{ ..video_config(64, 48, 25), encoder: "mpeg2video" }
+  let config = WriterConfig::{ ..writer_config(), video: Some(video) }
+  for url in ["", "nosuch://127.0.0.1:1/x", "concat:a|b", "subfile,,start,0,end,9,,:/x"] {
+    expect_err(Reader::open_url(url, options), FfmpegError::BadArg, "reading " + url)
+    expect_err(Writer::open_url(url, config), FfmpegError::BadArg, "writing " + url)
+  }
+  let here = "http://127.0.0.1:1/film.ts"
+  for name in ["", "http,tcp", "concat", "data", "no_such"] {
+    expect_err(Reader::open_url(here, options, network=network(protocols=[name])), FfmpegError::BadArg, "allowing " + name)
+  }
+  expect_err(Reader::open_url(here, options, network=network(timeout_ms=-1)), FfmpegError::BadArg, "less than no time")
+  expect_err(Reader::open_url(here, options, network=network(options=[("a=b", "1")])), FfmpegError::BadArg, "a malformed option")
+  let refused = FfmpegError::Other(NET_NOT_ALLOWED)
+  let closed = network(protocols=["rtsp", "tcp"])
+  match Reader::open_url(here, options, network=closed) {
+    Ok(_) => panic("a protocol that is not on the list")
+    Err(e) => expect(e == refused && e.message().index_of("\"http\"") >= 0, "it names what is missing: " + e.message())
+  }
+  for path in ["film.ts", "/film.ts", "file:film.ts"] {
+    expect_err(Reader::open_url(path, options), refused, "a file is no address: " + path)
+    expect_err(Writer::open_url(path, config), refused, "a file is no address: " + path)
+  }
+  expect_err(Writer::open_url("rtmp://127.0.0.1:1/x", config, network=closed), refused, "writing with such a list")
+  let cancel = ok_or_panic(Cancel::new(), "Cancel::new")
+  ok_or_panic(cancel.cancel(), "cancel")
+  let gone = FfmpegError::Other(NET_CANCELLED)
+  expect_err(Reader::open_url(here, options, network=network(cancel=Some(cancel))), gone, "cancelled before")
+  ok_or_panic(cancel.close(), "close")
+  expect_err(cancel.close(), FfmpegError::BadHandle, "close twice")
+  expect_err(Reader::open_url(here, options, network=network(cancel=Some(cancel))), FfmpegError::BadHandle, "a closed one")
+  for code in [NET_NO_PROTOCOL, NET_NOT_ALLOWED, NET_TIMEOUT, NET_CANCELLED, NET_UNVERIFIED, NET_UNGUARDED] {
+    expect(FfmpegError::Other(code).message().length() > 20, "\{code}: " + FfmpegError::Other(code).message())
+  }
+}

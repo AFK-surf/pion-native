@@ -10,8 +10,9 @@
 // serialized natively, `close` drains calls in flight on other threads first, and every later use
 // returns `FfmpegError::BadHandle`. None is closed by itself: call `close`.
 //
-// A reader opens local files only, never a URL, and one over bytes opens nothing at all, whatever
-// the input refers to. A filter graph reads only the files its caller lists.
+// A reader opens local files only, and one over bytes opens nothing at all, whatever the input refers to; a writer
+// creates local files only. FFmpeg connects by itself in `Reader::open_url` and `Writer::open_url` alone, with the
+// protocols of one list. A filter graph reads only the files its caller lists.
 
 extern "C" fn pion_ffmpeg_version() -> Ptr
 extern "C" fn pion_ffmpeg_license() -> Ptr
@@ -23,6 +24,19 @@ extern "C" fn pion_ffmpeg_free(p : Ptr) -> Unit
 extern "C" fn pion_ffmpeg_reader_open(path : Ptr, path_len : Int64, cfg : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_open_bytes(data : Ptr, len : Int64, cfg : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_open_feed(feed : Int64, cfg : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_open_url(
+  url : Ptr,
+  url_len : Int64,
+  net : Ptr,
+  net_len : Int64,
+  timeout_ms : Int,
+  cancel : Int64,
+  cfg : Ptr,
+) -> Int64
+extern "C" fn pion_ffmpeg_has_protocol(name : Ptr, len : Int64) -> Int
+extern "C" fn pion_ffmpeg_cancel_new() -> Int64
+extern "C" fn pion_ffmpeg_cancel(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_cancel_close(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_reader_close(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_feed_new(size : Int64, timeout_ms : Int) -> Int64
 extern "C" fn pion_ffmpeg_feed_next(h : Int64, range : Ptr) -> Int
@@ -54,6 +68,22 @@ extern "C" fn pion_ffmpeg_reader_seek(h : Int64, pos_us : Int64) -> Int
 extern "C" fn pion_ffmpeg_writer_open(
   path : Ptr,
   path_len : Int64,
+  names : Ptr,
+  names_len : Int64,
+  cfg : Ptr,
+  text : Ptr,
+  text_len : Int64,
+  cells : Ptr,
+  cover : Ptr,
+  cover_len : Int64,
+) -> Int64
+extern "C" fn pion_ffmpeg_writer_open_url(
+  url : Ptr,
+  url_len : Int64,
+  net : Ptr,
+  net_len : Int64,
+  timeout_ms : Int,
+  cancel : Int64,
   names : Ptr,
   names_len : Int64,
   cfg : Ptr,
@@ -207,10 +237,11 @@ pub fn FfmpegError::status(self : FfmpegError) -> Int {
   }
 }
 
-/// Human-readable description.
+/// Human-readable description. Of a refused connection it names the protocol, as long as that was the last one refused
+/// on this thread.
 pub fn FfmpegError::message(self : FfmpegError) -> String {
-  let buf = unsafe { ptr_alloc(256L) }
-  unsafe { pion_ffmpeg_strerror(self.status(), buf, 256L) }
+  let buf = unsafe { ptr_alloc(512L) }
+  unsafe { pion_ffmpeg_strerror(self.status(), buf, 512L) }
   let s = unsafe { cstr_to_str(buf) }
   unsafe { ptr_free(buf) }
   s
@@ -265,6 +296,14 @@ pub fn has_encoder(name : String) -> Bool {
 /// Whether this FFmpeg build has the decoder of that name (`h264`, `libdav1d`).
 pub fn has_decoder(name : String) -> Bool {
   let rc = unsafe { pion_ffmpeg_has_codec(str_data_ptr(name), name.length().to_int64(), 0) }
+  let _ = name.length()
+  rc == 1
+}
+
+/// Whether this FFmpeg build speaks that protocol, by the name an address begins with (`srt`, `rtmps`, `rtsp`, `https`).
+/// `false` as well for those that no list may hold; see `Network.protocols`.
+pub fn has_protocol(name : String) -> Bool {
+  let rc = unsafe { pion_ffmpeg_has_protocol(str_data_ptr(name), name.length().to_int64()) }
   let _ = name.length()
   rc == 1
 }
@@ -642,8 +681,114 @@ pub fn Reader::open_feed(feed : Feed, options : ReadOptions) -> Result[Reader, F
   reader_from(h)
 }
 
-/// An input of a known size that is fetched in the ranges its reader asks for (`Reader::open_feed`). This package opens
-/// no connections: the program decides where the bytes come from, who may be asked and how. One thread serves it:
+/// `open` on an address, to which FFmpeg connects by itself: `Reader::open_url("rtsp://...", ffmpeg::read_options())`.
+/// `network` says what it may use for that. For addresses that the program trusts, such as its own camera: the list of
+/// protocols says nothing of who is asked, so an address of somebody else's could lead into the program's own network.
+/// Take a `Feed` for those, or the package `ffmpeg_stream` for HLS and DASH.
+///
+/// `NET_NO_PROTOCOL` when this FFmpeg build lacks a protocol of the list, `NET_NOT_ALLOWED` when the address, a redirect or
+/// a playlist asks for one that is not on it, `NET_UNVERIFIED` when this FFmpeg cannot check a certificate.
+/// `close` on another thread ends a call that waits for the other side; that call answers `BadHandle`. A connection that
+/// broke is an error of the call that found out, and of all later ones, never the end of the film.
+pub fn Reader::open_url(url : String, options : ReadOptions, network : Network = network()) -> Result[Reader, FfmpegError] {
+  let net = network.text()?
+  let cfg = read_cells(options)?
+  let h = unsafe { pion_ffmpeg_reader_open_url(
+    str_data_ptr(url),
+    url.length().to_int64(),
+    bytes_data_ptr(net),
+    net.length().to_int64(),
+    network.timeout_ms,
+    network.cancel_handle(),
+    cfg,
+  ) }
+  let _ = url.length()
+  let _ = net.length()
+  unsafe { ptr_free(cfg) }
+  reader_from(h)
+}
+
+/// What FFmpeg may do to reach an address. Make one with `network`.
+pub val struct Network {
+  /// The protocols it may use, those underneath too: `["https", "tls", "tcp"]`. It holds wherever a playlist, a redirect
+  /// or `tee` leads. Empty, the address decides: `rtsp` allows rtsp, rtp, udp and tcp; `rtmp` and `http` themselves and
+  /// tcp; `rtmps` and `https` themselves, tls and tcp, so that an encrypted address never leads to an open one; `srt`,
+  /// `rist` and `udp` themselves. Only protocols of the network can be on it, and `file` where the address is a file of
+  /// the program's own that names others; `BadArg` for the rest (`concat`, `subfile`, `data`).
+  pub protocols : ImmArray[String]
+  /// How long opening may take in all, and after that each call that reads, seeks or writes. Then it fails with
+  /// `NET_TIMEOUT`. 0 is no limit, as a listener needs that waits for somebody to call (`srt://:9000?mode=listener`). The
+  /// system's look-up of a name cannot be interrupted, neither by this nor by `Cancel` or `close`.
+  pub timeout_ms : Int
+  /// Options of the protocol and of the format, `[("rtsp_transport", "tcp")]`. Certificates are checked, and whom they are
+  /// for: `("tls_verify", "0")` stops that, `("ca_file", path)` names other authorities.
+  pub options : ImmArray[(String, String)]
+  /// Ends the opening from another thread. Later `close` of the reader or writer does.
+  pub cancel : Option[Cancel]
+}
+
+/// The protocols that the address needs, 10 seconds a call, certificates checked.
+pub fn network(
+  protocols : ImmArray[String] = [],
+  timeout_ms : Int = 10000,
+  options : ImmArray[(String, String)] = [],
+  cancel : Option[Cancel] = None,
+) -> Network {
+  Network::{ protocols, timeout_ms, options, cancel }
+}
+
+fn Network::text(self : Network) -> Result[Bytes, FfmpegError] {
+  let mut list = ""
+  for name in self.protocols {
+    if name.is_empty() || name.contains(",") {
+      return Err(FfmpegError::BadArg)
+    }
+    list = if list.is_empty() { name } else { list + "," + name }
+  }
+  let options : Array[(String, String)] = []
+  for pair in self.options {
+    options.push(pair)
+  }
+  match option_lines(options) {
+    Some(lines) => Ok(joined([list, lines]))
+    None => Err(FfmpegError::BadArg)
+  }
+}
+
+fn Network::cancel_handle(self : Network) -> Int64 {
+  match self.cancel {
+    Some(c) => c.handle
+    None => 0L
+  }
+}
+
+/// Lets another thread give up on `Reader::open_url` and `Writer::open_url` while they connect. Copies share one.
+pub val struct Cancel {
+  priv handle : Int64
+}
+
+pub fn Cancel::new() -> Result[Cancel, FfmpegError] {
+  let h = unsafe { pion_ffmpeg_cancel_new() }
+  if h > 0L {
+    Ok(Cancel::{ handle: h })
+  } else {
+    Err(error_from_status(h.to_int()))
+  }
+}
+
+/// What is being opened with it fails with `NET_CANCELLED`, and so does all that is opened with it from now on. What is
+/// open already goes on.
+pub fn Cancel::cancel(self : Cancel) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_cancel(self.handle) })
+}
+
+/// Frees it. What is being opened with it goes on.
+pub fn Cancel::close(self : Cancel) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_cancel_close(self.handle) })
+}
+
+/// An input of a known size that is fetched in the ranges its reader asks for (`Reader::open_feed`). FFmpeg connects to
+/// nobody then: the program decides where the bytes come from, who may be asked and how. One thread serves it:
 ///
 /// ```pion
 /// while true {
@@ -1350,14 +1495,31 @@ pub fn Writer::create(
 /// Creates the file at `path`, replacing one that is there. Nothing is created or replaced when an encoder or an
 /// option is refused.
 pub fn Writer::open(path : String, config : WriterConfig) -> Result[Writer, FfmpegError] {
-  start_writer(Some(path), config, false)
+  start_writer(Some(path), config, false, None)
+}
+
+/// Sends what it writes to an address, to which FFmpeg connects by itself: RTMP, RTSP, SRT and what else this build
+/// speaks. `network` and the errors are as for `Reader::open_url`. Without a `format` RTMP gets FLV, SRT, RIST, UDP and
+/// TCP get MPEG-TS, RTSP its own. A server wants pictures no faster than they are shown: the program keeps the time.
+///
+/// `close` does not wait until the other side has everything where the protocol has no end, as with SRT and UDP: what is
+/// still under way may be lost.
+///
+/// Each call fails with `NET_TIMEOUT` once one packet took longer than `Network.timeout_ms`, and a writer that failed
+/// stays `Finished`; open another one to go on.
+///
+/// The format `tee` writes to several places at once, files among them, each of which has to be allowed by the list:
+/// `Writer::open_url("[f=flv]rtmp://...|[f=mpegts]copy.ts", config, network=network(protocols=["rtmp", "tcp", "file"]))`.
+/// Its `use_fifo` and `fifo_options` are `BadArg`: FFmpeg would open the outputs where nobody can check them.
+pub fn Writer::open_url(url : String, config : WriterConfig, network : Network = network()) -> Result[Writer, FfmpegError] {
+  start_writer(Some(url), config, false, Some(network))
 }
 
 /// Writes into memory instead of a file; `finish_bytes` gives the result, 2 GiB at most. `WriterConfig.format` has to
 /// be given (`BadArg` without). `index_first` is refused, and so is `movflags=+faststart` among the options, as are
 /// formats that write several files.
 pub fn Writer::open_memory(config : WriterConfig) -> Result[Writer, FfmpegError] {
-  start_writer(None, config, false)
+  start_writer(None, config, false, None)
 }
 
 /// The first of two passes: finds out how hard the pictures are to encode and writes that, and no film, to the file
@@ -1374,7 +1536,7 @@ pub fn Writer::measure(stats : String, video : VideoConfig, threads : Int = 0) -
     return Err(FfmpegError::BadArg)
   }
   let config = WriterConfig::{ ..writer_config(), format: "matroska", video: Some(VideoConfig::{ ..video, measured: stats }), threads }
-  start_writer(None, config, true)
+  start_writer(None, config, true, None)
 }
 
 fn push_light(values : Array[Int64], light : Option[Light]) -> Unit {
@@ -1392,7 +1554,12 @@ fn push_light(values : Array[Int64], light : Option[Light]) -> Unit {
   values.push(s.min.to_int64())
 }
 
-fn start_writer(file : Option[String], config : WriterConfig, measures : Bool) -> Result[Writer, FfmpegError] {
+fn start_writer(
+  file : Option[String],
+  config : WriterConfig,
+  measures : Bool,
+  network : Option[Network],
+) -> Result[Writer, FfmpegError] {
   let path = file.unwrap_or("")
   let v = match config.video {
     Some(c) => c
@@ -1466,11 +1633,33 @@ fn start_writer(file : Option[String], config : WriterConfig, measures : Bool) -
       values.push(c.end_us)
     }
   }
+  let (net, timeout_ms, cancel) = match network {
+    Some(n) => (n.text()?, n.timeout_ms, n.cancel_handle())
+    None => (Bytes::new(0), 0, 0L)
+  }
   let text = joined(names)
   let cfg = cells(values)
   let opened = with_metadata(
     config.metadata,
     fn(a : About) -> Int64 {
+      if network.is_some() {
+        return unsafe { pion_ffmpeg_writer_open_url(
+          str_data_ptr(path),
+          path.length().to_int64(),
+          bytes_data_ptr(net),
+          net.length().to_int64(),
+          timeout_ms,
+          cancel,
+          bytes_data_ptr(text),
+          text.length().to_int64(),
+          cfg,
+          a.text,
+          a.text_len,
+          a.cells,
+          a.cover,
+          a.cover_len,
+        ) }
+      }
       unsafe { pion_ffmpeg_writer_open(
         if file.is_none() { ptr_null() } else { str_data_ptr(path) },
         path.length().to_int64(),
@@ -1486,6 +1675,7 @@ fn start_writer(file : Option[String], config : WriterConfig, measures : Bool) -
     },
   )
   let _ = path.length()
+  let _ = net.length()
   let _ = text.length()
   unsafe { ptr_free(cfg) }
   let h = opened?
@@ -2003,8 +2193,28 @@ pub let FEED_FAILED : Int = -10052
 /// `Feed::close` or `Parts::close` was called while the reader still needed something.
 pub let FEED_CLOSED : Int = -10053
 
+/// Codes in `FfmpegError::Other` of `Reader::open_url` and `Writer::open_url`. This FFmpeg build lacks a protocol of the
+/// list; `message` names it, here and in the next one.
+pub let NET_NO_PROTOCOL : Int = -10061
+/// The address, or one that it leads to, needs a protocol that is not on the list.
+pub let NET_NOT_ALLOWED : Int = -10062
+/// Nothing came of it within `Network.timeout_ms`.
+pub let NET_TIMEOUT : Int = -10063
+/// `Cancel::cancel` was called.
+pub let NET_CANCELLED : Int = -10064
+/// This FFmpeg cannot check certificates, or not whom they are for: nothing is wrong with the server's. `message` says
+/// what helps.
+pub let NET_UNVERIFIED : Int = -10065
+/// This FFmpeg would open what a playlist of this kind names without asking the list; `message` says what to do.
+pub let NET_UNGUARDED : Int = -10066
+
+/// Code in `FfmpegError::Other` of a writer to `tee`, one of whose outputs failed, when it was opened or later.
+/// `message` says which one and why, without the name, the password or the key of a stream in its address.
+pub let OUTPUT_FAILED : Int = -10069
+
 /// Codes in `FfmpegError::Other` of a file that no reader opens. A DASH manifest, with an FFmpeg before 8.0: some of
-/// those versions connect to whatever a manifest names, also when it is a local file. `ffmpeg_stream` plays DASH.
+/// those versions connect to whatever a manifest names, also when it is a local file. `ffmpeg_stream` plays DASH;
+/// `Reader::open_url` opens a manifest that the program trusts, as `message` says.
 pub let DASH_REFUSED : Int = -10067
 /// An AviSynth script, with any FFmpeg: to open it is to run it.
 pub let SCRIPT_REFUSED : Int = -10068

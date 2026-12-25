@@ -316,6 +316,22 @@ ffmpeg_versions() {
     "$ROOT/packages/ffmpeg/native/pion_ffmpeg_version_test.c" $(libs_for ffmpeg) -o "$WORK/ffmpeg_versions" &&
     release_slot && "$WORK/ffmpeg_versions"
 }
+
+# Reading and writing over the network, with servers of its own on the loopback interface (TCP only).
+ffmpeg_net() { # variant flags...
+  bin="$WORK/ffmpeg_net_$1"
+  runner=""
+  if [ "$1" = tsan ]; then runner=$TSAN_RUN; fi
+  shift
+  # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
+  $CC -std=c11 "$@" -Wall -Wextra -Werror "$ROOT/packages/ffmpeg/native/pion_ffmpeg.c" \
+    "$ROOT/packages/ffmpeg/native/pion_ffmpeg_net_test.c" $(libs_for ffmpeg) -o "$bin" &&
+    release_slot && $runner "$bin"
+}
+
+ffmpeg_net_variant() { # variant flags...
+  submit ffmpeg piece "$WORK/ffmpeg_net.$1" ffmpeg_net "$@"
+}
 # }}}
 
 # {{{ fs_ops
@@ -790,6 +806,7 @@ fi
 # {{{ ffmpeg
 if has ffmpeg; then
   submit ffmpeg piece "$WORK/ffmpeg_versions.o2" ffmpeg_versions
+  variants ffmpeg_net_variant
 fi
 # }}}
 # {{{ fs_ops
@@ -830,6 +847,7 @@ fi
 # {{{ ffmpeg
 if has ffmpeg; then
   summarize "$WORK/ffmpeg_versions" "ffmpeg versions" "libraries of another major version refused"
+  summarize "$WORK/ffmpeg_net" "ffmpeg network" "servers near and far, honest and not (o2, asan, tsan)"
 fi
 # }}}
 # {{{ fs_ops

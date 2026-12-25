@@ -37,7 +37,6 @@
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
-#include <libavutil/time.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 
@@ -100,8 +99,23 @@ static void pion_ffmpeg_lock_free(pion_ffmpeg_lock_t *l) { (void)l; }
 static void pion_ffmpeg_cond_wait_for(pion_ffmpeg_cond_t *c, pion_ffmpeg_lock_t *l, int32_t ms) {
     SleepConditionVariableSRW(c, l, (DWORD)ms, 0);
 }
+// Microseconds by the clock that nobody sets. av_gettime_relative() is the time of day where FFmpeg was built without
+// clock_gettime, as for Windows: a limit then ends early or never when somebody sets it, and it moves in steps of 16 ms.
+static int64_t now_us(void) {
+    LARGE_INTEGER n, f;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&n);
+    return n.QuadPart / f.QuadPart * 1000000 + n.QuadPart % f.QuadPart * 1000000 / f.QuadPart;
+}
 #else
 #include <pthread.h>
+#include <time.h>
+
+static int64_t now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
 
 typedef pthread_mutex_t pion_ffmpeg_lock_t;
 typedef pthread_cond_t pion_ffmpeg_cond_t;
@@ -113,8 +127,6 @@ static void pion_ffmpeg_unlock(pion_ffmpeg_lock_t *l) { pthread_mutex_unlock(l);
 static void pion_ffmpeg_cond_wait(pion_ffmpeg_cond_t *c, pion_ffmpeg_lock_t *l) { pthread_cond_wait(c, l); }
 static void pion_ffmpeg_cond_broadcast(pion_ffmpeg_cond_t *c) { pthread_cond_broadcast(c); }
 #if !defined(__EMSCRIPTEN__) // where nothing can wait
-#include <time.h>
-
 static void pion_ffmpeg_cond_free(pion_ffmpeg_cond_t *c) { pthread_cond_destroy(c); }
 static void pion_ffmpeg_lock_free(pion_ffmpeg_lock_t *l) { pthread_mutex_destroy(l); }
 #if defined(__APPLE__)
@@ -195,6 +207,7 @@ static uint64_t a_fetch_sub64(volatile uint64_t *p, uint64_t v) {
 #define PION_FFMPEG_SLOT_FEED   5u
 #define PION_FFMPEG_SLOT_BELL   6u
 #define PION_FFMPEG_SLOT_PARTS  7u
+#define PION_FFMPEG_SLOT_CANCEL 10u
 
 typedef struct pion_ffmpeg_slot {
     volatile uint64_t state;      // generation << 17 | closing << 16 | inflight
@@ -435,6 +448,11 @@ const char *pion_ffmpeg_license(void) { return avformat_license(); }
 void pion_ffmpeg_free(void *p) { free(p); }
 
 static int bsf_why(int32_t code, char *buf, size_t cap); // pion_ffmpeg_bsf.h
+#if !defined(__EMSCRIPTEN__)
+static void describe_refusal(int32_t code, char *buf, size_t cap);
+
+static _Thread_local char t_output[448]; // what the last failure of an output of `tee` in this thread was
+#endif
 
 void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     const char *own = NULL;
@@ -464,7 +482,8 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_FEED_FAILED: own = "the feed failed"; break;
     case PION_FFMPEG_E_FEED_CLOSED: own = "the feed was closed while its reader needed more"; break;
     case PION_FFMPEG_E_DASH:
-        own = "a DASH manifest: FFmpeg before 8.0 may connect to whatever it names; play it with ffmpeg_stream";
+        own = "a DASH manifest: FFmpeg before 8.0 may connect to whatever it names; play it with ffmpeg_stream, or, if you trust "
+              "it, open it by open_url with \"file\", \"http\", \"https\", \"tls\" and \"tcp\" allowed and tls_verify=0";
         break;
     case PION_FFMPEG_E_SCRIPT: own = "an AviSynth script: to open it is to run it"; break;
     case PION_FFMPEG_E_MP4_ONLY: own = "only MP4 and MOV can hide a beginning or have their index first"; break;
@@ -485,11 +504,24 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_JOIN_AUDIO: own = "an input's sample rate, channels or format differ from the first one's"; break;
     case PION_FFMPEG_E_JOIN_HEADER: own = "an input's codec headers differ from the first one's"; break;
     case PION_FFMPEG_E_JOIN_OPEN: own = "a later clip starts at an open GOP's keyframe, no clean break"; break;
+    case PION_FFMPEG_E_NET_TIMEOUT: own = "the other side did not answer in time"; break;
+    case PION_FFMPEG_E_NET_CANCELLED: own = "opening was cancelled"; break;
     default: break;
     }
     if (bsf_why(code, buf, (size_t)cap)) {
         return;
     }
+#if !defined(__EMSCRIPTEN__)
+    if (code == PION_FFMPEG_E_OUTPUT) {
+        av_strlcpy(buf, t_output[0] != 0 ? t_output : "an output of tee failed", (size_t)cap);
+        return;
+    }
+    if (code == PION_FFMPEG_E_NET_NO_PROTOCOL || code == PION_FFMPEG_E_NET_NOT_ALLOWED ||
+        code == PION_FFMPEG_E_NET_UNVERIFIED || code == PION_FFMPEG_E_NET_UNGUARDED) {
+        describe_refusal(code, buf, (size_t)cap);
+        return;
+    }
+#endif
     if (code == PION_FFMPEG_E_VERSION && wrong_library() >= 0) {
         describe_library(wrong_library(), buf, (size_t)cap);
     } else if (own != NULL) {
@@ -830,7 +862,7 @@ static void feed_want(feed_t *f, int64_t from) {
 // Bytes from `pos` (inside the input) on, at least one, or why there are none. Waits for them.
 static int32_t feed_get(feed_t *f, int64_t pos, uint8_t *buf, int size) {
     pion_ffmpeg_lock(&f->lock);
-    int64_t since = av_gettime_relative();
+    int64_t since = now_us();
     uint64_t given = f->given;
     int32_t n = 0;
     for (;;) {
@@ -850,7 +882,7 @@ static int32_t feed_get(feed_t *f, int64_t pos, uint8_t *buf, int size) {
         if (f->want_len == 0 || from < f->want || from - f->want >= FFMIN(f->want_len, FEED_LEAST)) {
             feed_want(f, from);
         }
-        int64_t now = av_gettime_relative();
+        int64_t now = now_us();
         if (f->given != given) {
             given = f->given;
             since = now;
@@ -1108,10 +1140,10 @@ static void parts_drop(parts_t *p) {
 static int32_t parts_get(parts_t *p, uint8_t *buf, int size) {
     bell_t *b = p->bell;
     pion_ffmpeg_lock(&b->lock);
-    int64_t since = av_gettime_relative();
+    int64_t since = now_us();
     uint64_t given = p->given;
     while (p->status == 0 && p->first == NULL && p->end == 0) {
-        int64_t now = av_gettime_relative();
+        int64_t now = now_us();
         if (p->given != given) {
             given = p->given;
             since = now;
@@ -1138,7 +1170,7 @@ static int32_t parts_get(parts_t *p, uint8_t *buf, int size) {
     return n;
 }
 
-int64_t pion_ffmpeg_now_ms(void) { return av_gettime_relative() / 1000; }
+int64_t pion_ffmpeg_now_ms(void) { return now_us() / 1000; }
 
 int64_t pion_ffmpeg_bell_new(void) {
     bell_t *b = calloc(1, sizeof(*b));
@@ -1181,10 +1213,10 @@ int64_t pion_ffmpeg_bell_wait(int64_t h, int64_t heard, int64_t timeout_ms) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     bell_t *b = s->obj;
-    int64_t since = av_gettime_relative();
+    int64_t since = now_us();
     pion_ffmpeg_lock(&b->lock);
     while (!b->over && b->rings == heard) {
-        int64_t left = timeout_ms < 0 ? INT32_MAX : timeout_ms - (av_gettime_relative() - since) / 1000;
+        int64_t left = timeout_ms < 0 ? INT32_MAX : timeout_ms - (now_us() - since) / 1000;
         if (left <= 0) {
             break;
         }
@@ -1345,6 +1377,842 @@ int32_t pion_ffmpeg_parts_close(int64_t h) {
 }
 #endif
 
+// `key=value` lines into a dictionary.
+static int32_t parse_options(const char *text, AVDictionary **dict) {
+    while (*text != 0) {
+        size_t line = strcspn(text, "\n");
+        const char *eq = memchr(text, '=', line);
+        if (eq == NULL || eq == text) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
+        char *key = av_strndup(text, (size_t)(eq - text));
+        char *value = av_strndup(eq + 1, line - (size_t)(eq + 1 - text));
+        if (key == NULL || value == NULL) {
+            av_free(key);
+            av_free(value);
+            return PION_FFMPEG_E_NOMEM;
+        }
+        int rc = av_dict_set(dict, key, value, AV_DICT_DONT_STRDUP_KEY | AV_DICT_DONT_STRDUP_VAL);
+        if (rc < 0) {
+            return status_of(rc);
+        }
+        text += line;
+        text += *text == '\n';
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Connections
+// ---------------------------------------------------------------------------------------------
+//
+// FFmpeg connects by itself only for `reader_open_url` and `writer_open_url`, and only with the protocols of one list,
+// which holds wherever a playlist, a redirect or `tee` leads. FFmpeg's own `protocol_whitelist` is a part of that, but it
+// says nothing of formats ("rtsp" is one), is not handed on by every format (`tee`), and lets HTTPS go on as HTTP before
+// 8.1. So every address a format opens comes through `net_open`, and where one was led to is looked at once more.
+
+// FFmpeg 9 hands the list and the check of certificates on to whatever its formats open.
+#define HANDS_ON (LIBAVFORMAT_VERSION_MAJOR >= 63)
+// Before 8.0 not every release asks the list for what a DASH manifest names (7.1.0, 6.1.2 and 5.1.6 do not), and its
+// version does not tell: a manifest on the disk or in memory would make it connect.
+#define DASH_ASKS (LIBAVFORMAT_VERSION_MAJOR >= 62)
+
+#if !defined(__EMSCRIPTEN__)
+// Formats that would reach past the list. `avisynth` runs a script, which can open anything.
+enum { WITHOUT_DASH = 1, WITHOUT_CONCAT = 2 };
+
+static int is_kept_out(const char *format, int without) {
+    return strcmp(format, "avisynth") == 0 || ((without & WITHOUT_DASH) != 0 && strcmp(format, "dash") == 0) ||
+           ((without & WITHOUT_CONCAT) != 0 && strcmp(format, "concat") == 0);
+}
+
+// The formats that a reader may take a file for, as a list for `format_whitelist`, which FFmpeg hands on to the files that
+// a file names. The caller frees it.
+static char *safe_formats(int without) {
+    AVBPrint b;
+    av_bprint_init(&b, 0, INT32_MAX);
+    void *at = NULL;
+    for (const AVInputFormat *f; (f = av_demuxer_iterate(&at)) != NULL;) {
+        if (!is_kept_out(f->name, without)) {
+            av_bprintf(&b, "%s%s", b.len == 0 ? "" : ",", f->name);
+        }
+    }
+    char *list = NULL;
+    if (!av_bprint_is_complete(&b)) {
+        av_bprint_finalize(&b, NULL);
+        return NULL;
+    }
+    return av_bprint_finalize(&b, &list) < 0 ? NULL : list;
+}
+
+typedef struct scheme {
+    const char *name;
+    const char *needs;  // the list when the caller gives none; NULL: no address by itself, "" : never on a list
+    const char *format; // what a writer sends when the caller does not say
+    int tls;
+} scheme_t;
+
+// The protocols a program may allow. The others are only here to be named when something asks for them: they reach the
+// machine's own files, or wrap another address in ways that nobody asked for.
+static const scheme_t SCHEMES[] = {
+    {"another", "", NULL, 0},
+    {"http", "http,tcp", NULL, 0},
+    {"https", "https,tls,tcp", NULL, 1}, // without "http": a redirect must not leave out the encryption
+    {"rtmp", "rtmp,tcp", "flv", 0},
+    {"rtmps", "rtmps,tls,tcp", "flv", 1},
+    {"rtsp", "rtsp,rtp,udp,tcp", "rtsp", 0},
+    {"rtsps", "rtsps,rtp,udp,tls,tcp", "rtsp", 1},
+    {"srt", "srt", "mpegts", 0},
+    {"rist", "rist", "mpegts", 0},
+    {"udp", "udp", "mpegts", 0},
+    {"rtp", "rtp,udp", "rtp_mpegts", 0},
+    {"tcp", "tcp", "mpegts", 0},
+    {"tls", "tls,tcp", "mpegts", 1},
+    {"ftp", "ftp,tcp", NULL, 0},
+    {"icecast", "icecast,http,tcp", NULL, 0},
+    {"httpproxy", NULL, NULL, 0},
+    {"crypto", NULL, NULL, 0}, // decrypts what comes from an address, which is asked for by the same list
+    {"file", NULL, NULL, 0}, // only where the program itself names a file (`settle_protocols`)
+    {"pipe", "", NULL, 0},
+    {"fd", "", NULL, 0},
+    {"unix", "", NULL, 0},
+    {"data", "", NULL, 0},
+    {"cache", "", NULL, 0},
+    {"async", "", NULL, 0},
+    {"concat", "", NULL, 0},
+    {"concatf", "", NULL, 0},
+    {"subfile", "", NULL, 0},
+    {"dtls", "", NULL, 0},
+    {"srtp", "", NULL, 0},
+    {"rtmpt", "", NULL, 0},
+    {"rtmpe", "", NULL, 0},
+    {"rtmpts", "", NULL, 0},
+    {"rtmpte", "", NULL, 0},
+    {"gopher", "", NULL, 0},
+    {"gophers", "", NULL, 0},
+    {"mmsh", "", NULL, 0},
+    {"mmst", "", NULL, 0},
+    {"sctp", "", NULL, 0},
+    {"sftp", "", NULL, 0},
+    {"smb", "", NULL, 0},
+    {"ipfs", "", NULL, 0},
+    {"ipns", "", NULL, 0},
+    {"bluray", "", NULL, 0},
+};
+
+static uint32_t scheme_named(const char *name, size_t len) {
+    for (uint32_t i = 1; i < FF_ARRAY_ELEMS(SCHEMES); i++) {
+        if (strlen(SCHEMES[i].name) == len && memcmp(SCHEMES[i].name, name, len) == 0) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+static int may_be_listed(uint32_t id) { return SCHEMES[id].needs == NULL || SCHEMES[id].needs[0] != 0; }
+
+// The protocol FFmpeg takes for `url`: without one it is a file.
+static uint32_t scheme_of(const char *url) {
+    size_t n = strspn(url, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.");
+    if (n != 0 && url[n] == ',' && strchr(url + n, ':') != NULL) {
+        return scheme_named(url, n); // with options: "subfile,,start,0,end,0,,:x"
+    }
+    if (url[n] != ':' || n == 0) {
+        return scheme_named("file", 4);
+    }
+#if defined(_WIN32)
+    if (n == 1) {
+        return scheme_named("file", 4); // a drive
+    }
+#endif
+    uint32_t id = scheme_named(url, strcspn(url, "+:")); // "crypto+https:" is one of "crypto"
+    return id;
+}
+
+typedef struct cancel {
+    volatile uint64_t over;
+    int refs; // g_cancel_lock
+} cancel_t;
+
+static pion_ffmpeg_lock_t g_cancel_lock = PION_FFMPEG_LOCK_INIT;
+
+static void cancel_drop(cancel_t *c) {
+    pion_ffmpeg_lock(&g_cancel_lock);
+    int last = c != NULL && --c->refs == 0;
+    pion_ffmpeg_unlock(&g_cancel_lock);
+    if (last) {
+        free(c);
+    }
+}
+
+// Why TLS is refused.
+enum { NO_NAMES = 1, NO_ROOTS, NO_RTSPS };
+
+typedef struct net {
+    char *protocols;     // FFmpeg's list
+    AVDictionary *tls;   // what is said to every protocol that may need it
+    AVDictionary *extra; // the caller's options, until something takes them
+    int64_t limit_us;    // 0 = none
+    volatile uint64_t until_us; // when the call that runs now has to be over; 0 = never
+    volatile uint64_t over;     // `close` was called
+    volatile uint64_t status;   // why nothing goes on any more: an index into SCHEMES, or a reason, << 32 | the code
+    cancel_t *cancel;    // only while it opens
+    int32_t *lost;       // of the reader
+    int remote;          // 0: a writer's local file
+    int astray;          // why the last seek of an input failed: nothing more comes then, which looks like the end
+    char **outputs;      // of `tee`: what an error calls each; NULL = it was given up, as the caller allows
+    int n_outputs;
+    int failed;          // the number of the output that ended it all, from 1
+} net_t;
+
+static _Thread_local net_t *t_net;    // what this thread's call is about, for `hear_log`
+static _Thread_local uint32_t t_told; // what the last such failure in this thread was about, for `strerror`
+
+static void net_free(net_t *n) {
+    if (n != NULL) {
+        t_net = NULL; // of `net_farewell`
+        if (n->cancel != NULL) {
+            cancel_drop(n->cancel);
+        }
+        av_dict_free(&n->tls);
+        av_dict_free(&n->extra);
+        for (int i = 0; i < n->n_outputs; i++) {
+            av_free(n->outputs[i]);
+        }
+        av_free(n->outputs);
+        av_free(n->protocols);
+        free(n);
+    }
+}
+
+// Only the first failure counts: the others follow from it.
+static void net_fail(net_t *n, uint32_t about, int32_t code) {
+    uint64_t none = 0;
+    a_cas64(&n->status, &none, (uint64_t)about << 32 | (uint32_t)code);
+    if (n->lost != NULL && *n->lost == 0) {
+        *n->lost = (int32_t)(uint32_t)a_load64(&n->status);
+    }
+}
+
+// FFmpeg asks this at least every 100 ms while it waits, but not while it looks up a name.
+static int net_is_over(void *arg) {
+    net_t *n = arg;
+    if (a_load64(&n->status) != 0) {
+        return 1;
+    }
+    uint64_t until = a_load64(&n->until_us);
+    int32_t code = a_load64(&n->over) != 0                                         ? PION_FFMPEG_E_BAD_HANDLE
+                   : n->cancel != NULL && a_load64(&n->cancel->over) != 0          ? PION_FFMPEG_E_NET_CANCELLED
+                   : until != 0 && (uint64_t)now_us() >= until ? PION_FFMPEG_E_NET_TIMEOUT
+                                                                                   : 0;
+    if (code != 0) {
+        net_fail(n, 0, code);
+    }
+    return code != 0;
+}
+
+static void net_wind(net_t *n) {
+    if (n != NULL && n->limit_us != 0) {
+        a_store64(&n->until_us, (uint64_t)(now_us() + n->limit_us));
+    }
+}
+
+// Around every call that may read or write. The second gives the status of the call.
+static void net_enter(net_t *n) {
+    t_net = n;
+    net_wind(n);
+}
+
+static int64_t net_leave(net_t *n, int64_t rc) {
+    t_net = NULL;
+    uint64_t status = n == NULL ? 0 : a_load64(&n->status);
+    if (status != 0) {
+        t_told = (uint32_t)(status >> 32);
+        rc = (int32_t)(uint32_t)status;
+    }
+    if (rc < 0 && n != NULL && n->failed != 0 && (status == 0 || rc == PION_FFMPEG_E_NET_TIMEOUT) &&
+        rc != AVERROR(ENOMEM) && rc != PION_FFMPEG_E_NOMEM) {
+        char why[128];
+        pion_ffmpeg_strerror((int32_t)rc, why, sizeof(why));
+        snprintf(t_output, sizeof(t_output), "output %d of %d (%s) failed: %s", n->failed, n->n_outputs,
+                 n->outputs[n->failed - 1], why);
+        return PION_FFMPEG_E_OUTPUT;
+    }
+    return rc;
+}
+
+// How many bytes at `url`, behind "://", say whom to ask. A name and a password in front of that go to `*secret`.
+static size_t host_in(const char *url, size_t len, size_t *secret) {
+    size_t n = 0;
+    *secret = 0;
+    for (; n < len && strchr("/?#", url[n]) == NULL; n++) {
+        *secret = url[n] == '@' ? n + 1 : *secret;
+    }
+    // A password with a slash in it: better no host than half of that.
+    return memchr(url + n, '@', len - n) != NULL ? *secret : n;
+}
+
+// What an error calls an address: without the name, the password and the key of a stream. A path is given whole.
+static char *name_output(const char *url) {
+    enum { MOST = 200 };
+    if (scheme_of(url) == scheme_named("file", 4)) {
+        size_t n = strlen(url), at = n > MOST ? n - MOST : 0;
+        while (at != 0 && ((uint8_t)url[at] & 0xC0) == 0x80) { // within a character
+            at++;
+        }
+        return av_asprintf("%s%s", at != 0 ? "..." : "", url + at);
+    }
+    size_t to = strcspn(url, ":") + 1, secret = 0;
+    if (strncmp(url + to, "//", 2) != 0) {
+        return av_asprintf("%.*s...", (int)to, url);
+    }
+    const char *whom = url + to + 2;
+    size_t n = host_in(whom, strlen(whom), &secret);
+    if (n - secret > MOST) {
+        return av_asprintf("%.*s//...", (int)to, url);
+    }
+    return av_asprintf("%.*s//%.*s%s", (int)to, url, (int)(n - secret), whom + secret, whom[n] != 0 ? "/..." : "");
+}
+
+// What is said at the end (RTSP's TEARDOWN, RTMP's) gets a second, unless the other side has not answered already.
+static void net_farewell(net_t *n) {
+    if (n != NULL && n->remote) {
+        t_net = n;
+        a_store64(&n->over, 0);
+        int32_t why = (int32_t)(uint32_t)a_load64(&n->status);
+        // An output of `tee` that got stuck is closed: that is not the others' fault.
+        if (why == PION_FFMPEG_E_BAD_HANDLE || (why == PION_FFMPEG_E_NET_TIMEOUT && n->failed != 0)) {
+            a_store64(&n->status, 0);
+        }
+        a_store64(&n->until_us, (uint64_t)(now_us() + (n->limit_us == 0 ? 1000000 : FFMIN(n->limit_us, 1000000))));
+    }
+}
+
+// Which of its outputs failed `tee` says only in its log, in the same words since 5.1.
+static void hear_tee(net_t *n, const char *format, va_list args) {
+    va_list again;
+    va_copy(again, args);
+    if (strncmp(format, "Slave muxer #%u failed", 22) == 0) {
+        unsigned i = va_arg(again, unsigned);
+        if (i < (unsigned)n->n_outputs && n->outputs[i] != NULL) {
+            if (strstr(format, "continuing") == NULL) {
+                n->failed = n->failed != 0 ? n->failed : (int)i + 1;
+            } else {
+                av_freep(&n->outputs[i]);
+                // It was the slow one: the others have their own time.
+                if ((int32_t)(uint32_t)a_load64(&n->status) == PION_FFMPEG_E_NET_TIMEOUT) {
+                    a_store64(&n->status, 0);
+                    net_wind(n);
+                }
+            }
+        }
+    } else if (strncmp(format, "All tee outputs failed", 22) == 0) { // the last one that was left
+        for (int i = 0; i < n->n_outputs && n->failed == 0; i++) {
+            n->failed = n->outputs[i] != NULL ? i + 1 : 0;
+        }
+    }
+    va_end(again);
+}
+
+// Where FFmpeg refuses by itself it says why only in its log.
+static void hear_refusal(const char *format, va_list args) {
+    if (strncmp(format, "Protocol '%s' not on whitelist", 30) == 0) {
+        va_list again;
+        va_copy(again, args);
+        const char *name = va_arg(again, const char *);
+        va_end(again);
+        net_fail(t_net, scheme_named(name, strlen(name)), PION_FFMPEG_E_NET_NOT_ALLOWED);
+    } else if (strncmp(format, "Format not on whitelist", 23) == 0) {
+        net_fail(t_net, 0, PION_FFMPEG_E_NET_UNGUARDED);
+    } else if (t_net->n_outputs != 0) {
+        hear_tee(t_net, format, args);
+    }
+}
+
+// How far an address goes that starts before `s`. Nobody can tell for sure, since any character may be part of a password
+// or a key: until FFmpeg's own words go on, as they do behind a quote, a colon or a comma, and at least behind the last
+// `@` of the line. Rather a word too few than half a secret.
+static size_t address_in(const char *s) {
+    size_t line = strcspn(s, "\r\n"), n = line;
+    while (n != 0 && s[n - 1] != '@') {
+        n--;
+    }
+    for (; n < line; n++) {
+        if (strchr("'\"`:,;)>]", s[n]) != NULL && (n + 1 == line || s[n + 1] == ' ' || (s[n] != ':' && s[n + 1] == ':'))) {
+            break;
+        }
+    }
+    return n;
+}
+
+// Without the secrets of the addresses in it.
+static void mask_line(const char *line, AVBPrint *b) {
+    for (const char *p; (p = strstr(line, "://")) != NULL;) {
+        size_t n = address_in(p + 3), secret = 0, host = host_in(p + 3, n, &secret);
+        av_bprintf(b, "%.*s", (int)(p + 3 - line), line);
+        if (p - line >= 4 && memcmp(p - 4, "file", 4) == 0 && memchr(p + 3, '@', n) == NULL && strstr(p + 3, "://") == NULL) {
+            av_bprintf(b, "%.*s", (int)n, p + 3);
+        } else {
+            av_bprintf(b, "%.*s%s", (int)(host - secret), p + 3 + secret, host < n ? "/..." : "");
+        }
+        line = p + 3 + n;
+    }
+    av_bprintf(b, "%s", line);
+}
+
+static int may_open(const net_t *n, uint32_t id) {
+    return id != 0 && av_match_list(SCHEMES[id].name, n->protocols, ',') > 0;
+}
+
+// HTTP may be sent on with each request, also one after a seek. Before FFmpeg 8.1 it goes from HTTPS to HTTP without
+// asking the list, so where it ended is looked at. The request has been sent by then.
+static int is_astray(net_t *n, AVIOContext *pb) {
+    uint8_t *led_to = NULL;
+    int rc = av_opt_get(pb, "location", AV_OPT_SEARCH_CHILDREN, &led_to);
+    uint32_t id = rc >= 0 && led_to != NULL && led_to[0] != 0 ? scheme_of((const char *)led_to) : 0;
+    int astray = rc >= 0 && led_to != NULL && led_to[0] != 0 && !may_open(n, id);
+    av_free(led_to);
+    if (astray) {
+        net_fail(n, id, PION_FFMPEG_E_NET_NOT_ALLOWED);
+    }
+    return astray;
+}
+
+typedef int64_t (*seek_t)(void *opaque, int64_t offset, int whence);
+static volatile uint64_t g_seek; // FFmpeg's own, the same for every connection
+
+// A seek asks the server again. Demuxers pass over it when that fails, and what they read next is the end.
+static int64_t net_seek(void *opaque, int64_t offset, int whence) {
+    int64_t at = ((seek_t)(uintptr_t)a_load64(&g_seek))(opaque, offset, whence);
+    if (t_net != NULL && (whence & AVSEEK_SIZE) == 0) {
+        // The others are the server's or FFmpeg's answer to a place that is none.
+        int broke = at == AVERROR(EIO) || at == AVERROR(ECONNREFUSED) || at == AVERROR(ECONNRESET) || at == AVERROR(EPIPE) ||
+                    at == AVERROR(ETIMEDOUT) || at == AVERROR(ENETUNREACH) || at == AVERROR(EHOSTUNREACH);
+        t_net->astray = broke ? (int)at : at < 0 ? t_net->astray : 0;
+    }
+    return at;
+}
+
+// `io_open` of every context, and of those that a format makes for itself: they take over the interrupt callback.
+static int net_open(AVFormatContext *s, AVIOContext **pb, const char *url, int flags, AVDictionary **options) {
+    net_t *n = s->interrupt_callback.opaque;
+    uint32_t id = scheme_of(url);
+    if (!may_open(n, id)) {
+        net_fail(n, id, PION_FFMPEG_E_NET_NOT_ALLOWED);
+        return AVERROR(EPERM);
+    }
+    AVDictionary *none = NULL, **opts = options != NULL ? options : &none;
+    int rc = av_dict_set(opts, "protocol_whitelist", n->protocols, 0);
+    if (rc >= 0) {
+        rc = av_dict_copy(opts, n->tls, 0);
+    }
+    if (rc >= 0) {
+        rc = avio_open2(pb, url, flags, &s->interrupt_callback, opts);
+    }
+    for (const AVDictionaryEntry *e = NULL; (e = av_dict_get(n->tls, "", e, AV_DICT_IGNORE_SUFFIX)) != NULL;) {
+        av_dict_set(opts, e->key, NULL, 0); // no protocol that it would be for
+    }
+    av_dict_set(opts, "protocol_whitelist", NULL, 0);
+    av_dict_free(&none);
+    if (rc >= 0 && n->remote && is_astray(n, *pb)) {
+        avio_closep(pb);
+        rc = AVERROR(EPERM);
+    }
+    if (rc >= 0 && n->remote && (flags & AVIO_FLAG_WRITE) == 0 && (*pb)->seek != NULL) {
+        a_store64(&g_seek, (uint64_t)(uintptr_t)(*pb)->seek);
+        (*pb)->seek = net_seek;
+    }
+    return rc;
+}
+
+static int32_t net_attach(net_t *n, AVFormatContext *fmt) {
+    fmt->interrupt_callback = (AVIOInterruptCB){net_is_over, n};
+    fmt->io_open = net_open;
+    av_freep(&fmt->protocol_whitelist);
+    fmt->protocol_whitelist = av_strdup(n->protocols);
+    return fmt->protocol_whitelist == NULL ? PION_FFMPEG_E_NOMEM : 0;
+}
+
+// For the files of a writer: what it opens beside the one it was given (`tee`, HLS) has to be a file too.
+static net_t *net_local(void) {
+    net_t *n = calloc(1, sizeof(*n));
+    if (n != NULL && (n->protocols = av_strdup("file,crypto")) == NULL) {
+        free(n);
+        n = NULL;
+    }
+    return n;
+}
+
+static int may_use(const net_t *n, const char *name) { return av_match_list(name, n->protocols, ',') > 0; }
+
+// `dash` and `concat` open what they name with contexts of their own. Before FFmpeg 9 those are not told to check
+// certificates, and nobody sees where HTTPS is led to.
+static int left_out(const net_t *n) {
+    if (n == NULL) {
+        return DASH_ASKS ? 0 : WITHOUT_DASH;
+    }
+    const AVDictionaryEntry *verify = av_dict_get(n->tls, "tls_verify", NULL, 0);
+    if (HANDS_ON || (verify != NULL && (strcmp(verify->value, "0") != 0 || !may_use(n, "http")))) {
+        return HANDS_ON ? 0 : WITHOUT_DASH | WITHOUT_CONCAT;
+    }
+    // Where nobody may ask the list, all that `dash` can open has to be on it.
+    int all = may_use(n, "file") && may_use(n, "http") && may_use(n, "https") && may_use(n, "tls") && may_use(n, "tcp");
+    return DASH_ASKS || all ? 0 : WITHOUT_DASH;
+}
+
+static int knows_protocol(const char *name) {
+    if (strcmp(name, "rtsp") == 0 || strcmp(name, "rtsps") == 0) { // a format to FFmpeg
+        return av_find_input_format("rtsp") != NULL || av_guess_format("rtsp", NULL, NULL) != NULL;
+    }
+    for (int writes = 0; writes < 2; writes++) {
+        void *at = NULL;
+        for (const char *p; (p = avio_enum_protocols(&at, writes)) != NULL;) {
+            if (strcmp(p, name) == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int32_t pion_ffmpeg_has_protocol(const char *name, int64_t len) {
+    if (!is_text(name, len)) {
+        return 0;
+    }
+    uint32_t id = scheme_named(name, (size_t)len);
+    return id != 0 && may_be_listed(id) && wrong_library() < 0 && knows_protocol(name);
+}
+
+// The outputs that `url` names for the format `tee`, as FFmpeg reads them (`tee.c`, `tee_common.c`).
+// 1: `*one` is the next one, `*file` its address (both to be freed) and `*opts` its options. 0: that was all.
+static int32_t next_address(const char **at, char **one, char **file, AVDictionary **opts) {
+    if (**at == 0) {
+        return 0;
+    }
+    *one = av_get_token(at, "|");
+    if (*one == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    *at += strspn(*at, "|");
+    const char *p = *one;
+    while (*p == '[' || (p != *one && *p == ':')) {
+        char *key = NULL, *value = NULL;
+        if (*++p == ']') {
+            break;
+        }
+        int rc = av_opt_get_key_value(&p, "=", ":]", 0, &key, &value);
+        if (rc >= 0) {
+            rc = av_dict_set(opts, key, value, AV_DICT_DONT_STRDUP_KEY | AV_DICT_DONT_STRDUP_VAL);
+        }
+        if (rc < 0) {
+            return rc == AVERROR(ENOMEM) ? PION_FFMPEG_E_NOMEM : PION_FFMPEG_E_BAD_ARG;
+        }
+    }
+    *file = av_strdup(p + (*p == ']'));
+    return *file == NULL ? PION_FFMPEG_E_NOMEM : 1;
+}
+
+// Formats that make outputs of their own, all through `io_open`. The others open them past it.
+static int opens_by_asking(const AVOutputFormat *of) {
+    static const char *const names[] = {"hls", "segment", "stream_segment,ssegment", "image2", "dash", "null"};
+    if ((of->flags & AVFMT_NOFILE) == 0) {
+        return 1;
+    }
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(names); i++) {
+        if (strcmp(of->name, names[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// A writer's local file may be one of these too, which ask the list themselves where they do not go through `io_open`.
+// Nothing else that opens outputs past it, `fifo` above all: it would start `tee` or RTSP without anybody looking.
+static int stays_local(const AVOutputFormat *of) {
+    static const char *const names[] = {"smoothstreaming", "hds", "webm_chunk"};
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(names); i++) {
+        if (strcmp(of->name, names[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// What else `dash` does past `io_open`: a single file, and TLS before FFmpeg 9.
+static int32_t check_dash(const net_t *n, const AVOutputFormat *of, int single) {
+    if (!n->remote || strcmp(of->name, "dash") != 0) {
+        return 0;
+    }
+    return single ? PION_FFMPEG_E_BAD_ARG : !HANDS_ON && av_dict_count(n->tls) != 0 ? PION_FFMPEG_E_NET_UNGUARDED : 0;
+}
+
+// `tee` hands neither list on, so each output it names is looked at before it opens any. Before 8.1 it forgets that
+// one that fails is a failure unless told otherwise, and goes on without it: `*told` is `url` with that said.
+static int32_t check_outputs(net_t *n, const char *url, char **told) {
+    AVBPrint all;
+    av_bprint_init(&all, 0, AV_BPRINT_SIZE_UNLIMITED);
+    int32_t st = 1;
+    while (st == 1) {
+        char *one = NULL, *file = NULL;
+        AVDictionary *opts = NULL;
+        st = next_address(&url, &one, &file, &opts);
+        if (st == 1) {
+            const AVDictionaryEntry *e = av_dict_get(opts, "f", NULL, 0);
+            const AVDictionaryEntry *single = av_dict_get(opts, "single_file", NULL, 0);
+            const AVOutputFormat *of = av_guess_format(e == NULL ? NULL : e->value, file, NULL);
+            uint32_t id = scheme_of(file);
+            if (!may_open(n, id)) {
+                net_fail(n, id, PION_FFMPEG_E_NET_NOT_ALLOWED);
+                st = PION_FFMPEG_E_NET_NOT_ALLOWED;
+            } else if ((of != NULL && !opens_by_asking(of)) || av_dict_get(opts, "use_fifo", NULL, 0) != NULL ||
+                       av_dict_get(opts, "fifo_options", NULL, 0) != NULL) {
+                st = PION_FFMPEG_E_BAD_ARG;
+            } else if (of != NULL) {
+                int32_t why = check_dash(n, of, single != NULL && strcmp(single->value, "0") != 0);
+                st = why == 0 ? st : why;
+            }
+        }
+        if (st == 1) {
+            int says = av_dict_get(opts, "onfail", NULL, 0) != NULL, has = one[0] == '[';
+            av_bprintf(&all, "%s%s", all.len == 0 ? "" : "|", says ? "" : has ? "[onfail=abort:" : "[onfail=abort]");
+            av_bprint_escape(&all, one + (!says && has), "|", AV_ESCAPE_MODE_BACKSLASH, 0);
+            char *name = name_output(file);
+            if (name == NULL || av_dynarray_add_nofree(&n->outputs, &n->n_outputs, name) < 0) {
+                av_free(name);
+                st = PION_FFMPEG_E_NOMEM;
+            }
+        }
+        av_dict_free(&opts);
+        av_free(file);
+        av_free(one);
+    }
+    int whole = av_bprint_is_complete(&all);
+    int rc = av_bprint_finalize(&all, st == 0 && whole ? told : NULL);
+    return st == 0 && (!whole || rc < 0) ? PION_FFMPEG_E_NOMEM : st;
+}
+
+// Adds what `id` needs to the list. A file, or what only wraps another address, has to be allowed by name.
+static int32_t add_needs(AVBPrint *b, uint32_t id) {
+    if (!may_be_listed(id)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    if (SCHEMES[id].needs == NULL) {
+        t_told = id;
+        return PION_FFMPEG_E_NET_NOT_ALLOWED;
+    }
+    av_bprintf(b, "%s%s", b->len == 0 ? "" : ",", SCHEMES[id].needs);
+    return 0;
+}
+
+// Whether the linked FFmpeg can tell a server's certificate from anybody's: 0, or why not.
+static int unverified(const char *protocols, int has_roots) {
+    const char *built = avformat_configuration();
+    int old = LIBAVFORMAT_VERSION_MAJOR < 62; // before 8.0
+    if (old && av_match_list("rtsps", protocols, ',') > 0) {
+        return NO_RTSPS; // it cannot be told to check anything
+    }
+    if (old && strstr(built, "--enable-openssl") != NULL) {
+        return NO_NAMES; // any certificate would do that anybody got from an authority, for whatever name
+    }
+    return strstr(built, "--enable-mbedtls") != NULL && !has_roots ? NO_ROOTS : 0;
+}
+
+// Takes the options that are for TLS out of the caller's, and settles that certificates are checked.
+static int32_t settle_tls(net_t *n) {
+    static const char *const names[] = {"tls_verify", "ca_file", "cafile", "cert_file", "key_file", "verifyhost"};
+    int tls = 0;
+    for (uint32_t i = 1; i < FF_ARRAY_ELEMS(SCHEMES); i++) {
+        tls |= SCHEMES[i].tls && may_open(n, i);
+    }
+    if (!tls) {
+        return 0; // such an option is then one too many
+    }
+    int rc = av_dict_set(&n->tls, "tls_verify", "1", 0);
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(names) && rc >= 0; i++) {
+        const AVDictionaryEntry *e = av_dict_get(n->extra, names[i], NULL, AV_DICT_MATCH_CASE);
+        if (e != NULL) {
+            if (i == 0 && strcmp(e->value, "0") != 0 && strcmp(e->value, "1") != 0) {
+                return PION_FFMPEG_E_BAD_ARG;
+            }
+            rc = av_dict_set(&n->tls, names[i], e->value, 0);
+            av_dict_set(&n->extra, names[i], NULL, 0);
+        }
+    }
+    if (rc < 0) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    if (strcmp(av_dict_get(n->tls, "tls_verify", NULL, 0)->value, "0") != 0) {
+        int why = unverified(n->protocols, av_dict_get(n->tls, "ca", NULL, AV_DICT_IGNORE_SUFFIX) != NULL);
+        if (why != 0) {
+            t_told = (uint32_t)why;
+            return PION_FFMPEG_E_NET_UNVERIFIED;
+        }
+    }
+    return 0;
+}
+
+// `protocols` has commas between the names; empty: what the address needs. Touches no network.
+static int32_t settle_protocols(net_t *n, const char *url, const char *protocols, int tee) {
+    AVBPrint b;
+    av_bprint_init(&b, 0, INT32_MAX);
+    int32_t st = 0;
+    if (protocols[0] == 0 && !tee) {
+        st = add_needs(&b, scheme_of(url));
+    }
+    for (int32_t more = 1; protocols[0] == 0 && tee && more == 1 && st == 0;) {
+        char *one = NULL, *file = NULL;
+        AVDictionary *opts = NULL;
+        more = next_address(&url, &one, &file, &opts);
+        st = more < 0 ? more : more == 1 ? add_needs(&b, scheme_of(file)) : 0;
+        av_dict_free(&opts);
+        av_free(one);
+        av_free(file);
+    }
+    av_bprintf(&b, "%s", protocols);
+    int whole = av_bprint_is_complete(&b);
+    if (av_bprint_finalize(&b, &n->protocols) < 0 || !whole) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    for (const char *p = n->protocols; st == 0; p++) {
+        size_t len = strcspn(p, ",");
+        uint32_t id = scheme_named(p, len);
+        // Files are for what the program itself names, or a server could have them read.
+        int stray = strcmp(SCHEMES[id].name, "file") == 0 && !tee && scheme_of(url) != id;
+        if (id == 0 || !may_be_listed(id) || stray) {
+            st = PION_FFMPEG_E_BAD_ARG;
+        } else if (!knows_protocol(SCHEMES[id].name)) {
+            t_told = id;
+            st = PION_FFMPEG_E_NET_NO_PROTOCOL;
+        }
+        p += len;
+        if (*p == 0) {
+            break;
+        }
+    }
+    uint32_t id = scheme_of(url);
+    if (st == 0 && !tee && !may_open(n, id)) {
+        t_told = id;
+        st = PION_FFMPEG_E_NET_NOT_ALLOWED;
+    }
+    return st;
+}
+
+// The failure is the last one of this thread.
+static void describe_refusal(int32_t code, char *buf, size_t cap) {
+    static const char *const why[] = {
+        "certificates cannot be checked here",
+        "this FFmpeg (before 8.0, with OpenSSL) does not check whom a certificate is for: take 8.0 or later or one with "
+        "GnuTLS, or say tls_verify=0 for a server that you trust all the same",
+        "this FFmpeg (with mbedTLS) knows no authorities: name a file of them with ca_file",
+        "FFmpeg before 8.0 checks no certificate for rtsps: take a later one, or say tls_verify=0 for a server that you "
+        "trust all the same",
+    };
+    const char *name = SCHEMES[t_told < FF_ARRAY_ELEMS(SCHEMES) ? t_told : 0].name;
+    if (code == PION_FFMPEG_E_NET_UNVERIFIED) {
+        av_strlcpy(buf, why[t_told < FF_ARRAY_ELEMS(why) ? t_told : 0], cap);
+    } else if (code == PION_FFMPEG_E_NET_UNGUARDED) {
+        av_strlcpy(buf,
+                   "this FFmpeg does not hold what this kind of playlist names to the list of protocols, nor to checking "
+                   "certificates: for a manifest that you trust allow \"file\", \"http\", \"https\", \"tls\" and \"tcp\" with "
+                   "tls_verify=0, or play it with ffmpeg_stream",
+                   cap);
+    } else if (code == PION_FFMPEG_E_NET_NO_PROTOCOL) {
+        snprintf(buf, cap, "this FFmpeg build has no protocol \"%s\"", name);
+    } else {
+        snprintf(buf, cap, "the protocol \"%s\" is not on the list of those allowed", name);
+    }
+}
+
+static void listen_to_log(void);
+
+// `text` holds two strings: the protocols and the options.
+static int32_t net_new(const char *url, int64_t url_len, const char *text, int64_t text_len, int32_t timeout_ms,
+                       int64_t cancel, int tee, net_t **out) {
+    if (!is_text(url, url_len) || url_len == 0 || text == NULL || text_len < 2 || text[text_len - 1] != 0 ||
+        timeout_ms < 0 || cancel < 0) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    const char *options = text + strlen(text) + 1;
+    if (options + strlen(options) + 1 != text + text_len) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    net_t *n = *out = calloc(1, sizeof(*n));
+    if (n == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    n->remote = 1;
+    n->limit_us = (int64_t)timeout_ms * 1000;
+    if (cancel != 0) {
+        pion_ffmpeg_slot_t *s = pin(cancel, PION_FFMPEG_SLOT_CANCEL);
+        if (s == NULL) {
+            return PION_FFMPEG_E_BAD_HANDLE;
+        }
+        pion_ffmpeg_lock(&g_cancel_lock);
+        n->cancel = s->obj;
+        n->cancel->refs++;
+        pion_ffmpeg_unlock(&g_cancel_lock);
+        unpin(s);
+    }
+    int32_t st = parse_options(options, &n->extra);
+    for (const AVDictionaryEntry *e = NULL; st == 0 && (e = av_dict_get(n->extra, "", e, AV_DICT_IGNORE_SUFFIX)) != NULL;) {
+        if (strstr(e->key, "_whitelist") != NULL || strstr(e->key, "_blacklist") != NULL) {
+            st = PION_FFMPEG_E_BAD_ARG; // the list is given in one place
+        }
+    }
+    st = st == 0 ? settle_protocols(n, url, text, tee) : st;
+    st = st == 0 ? settle_tls(n) : st;
+    if (st == 0) {
+        listen_to_log();
+    }
+    return st;
+}
+
+int64_t pion_ffmpeg_cancel_new(void) {
+    cancel_t *c = calloc(1, sizeof(*c));
+    if (c == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    c->refs = 1;
+    int64_t h = publish(c, PION_FFMPEG_SLOT_CANCEL);
+    if (h <= 0) {
+        free(c);
+    }
+    return h;
+}
+
+int32_t pion_ffmpeg_cancel(int64_t h) {
+    pion_ffmpeg_slot_t *s = pin(h, PION_FFMPEG_SLOT_CANCEL);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    a_store64(&((cancel_t *)s->obj)->over, 1);
+    unpin(s);
+    return 0;
+}
+
+// What is being opened with it goes on.
+int32_t pion_ffmpeg_cancel_close(int64_t h) {
+    int32_t rc = 0;
+    cancel_t *c = unpublish(h, PION_FFMPEG_SLOT_CANCEL, &rc);
+    if (c != NULL) {
+        cancel_drop(c);
+    }
+    return rc;
+}
+#endif
+
+#if defined(__EMSCRIPTEN__)
+#define NET_ENTER(x) (void)(x)
+#define NET_LEAVE(x, rc) (rc)
+#define NET_LOOK(r) (void)(r)
+#define NET_WIND(x) (void)(x)
+#else
+#define NET_ENTER(x) net_enter((x)->net)
+#define NET_LEAVE(x, rc) net_leave((x)->net, rc)
+#define NET_LOOK(r) (void)((r)->net != NULL && (r)->fmt->pb != NULL && is_astray((r)->net, (r)->fmt->pb))
+#define NET_WIND(x) net_wind((x)->net)
+#endif
+
 // The most that a reader keeps of a film a device decodes: more than a minute at 8 Mbit/s.
 #define KEPT_BYTES (INT64_C(64) << 20)
 
@@ -1358,7 +2226,8 @@ typedef struct reader {
     AVIOContext *io; // from memory, a feed or parts only
     feed_t *feed;    // instead of `mem`; immutable while published
     struct parts *parts; // likewise
-    int32_t lost;    // why the feed gave no more when something was needed: every later call says it again
+    int32_t lost;    // why the feed or the connection gave no more when something was needed: later calls say it again
+    struct net *net; // a connection of FFmpeg's own; NULL = none
     uint8_t *mem;
     int64_t mem_len;
     int64_t mem_pos;
@@ -1492,6 +2361,7 @@ static void reader_free(reader_t *r) {
         parts_stop(r->parts, PION_FFMPEG_E_FEED_CLOSED);
         parts_drop(r->parts);
     }
+    net_farewell(r->net);
 #endif
     forget_kept(r, r->n_kept);
     free(r->kept);
@@ -1506,6 +2376,9 @@ static void reader_free(reader_t *r) {
         av_freep(&r->io->buffer);
         avio_context_free(&r->io);
     }
+#if !defined(__EMSCRIPTEN__)
+    net_free(r->net);
+#endif
     free(r->mem);
     av_packet_free(&r->pkt);
     av_frame_free(&r->frame);
@@ -1813,35 +2686,6 @@ static int32_t check_reader_cfg(const int64_t *cfg) {
 }
 
 #if !defined(__EMSCRIPTEN__)
-// Why no reader may take a file for `format`: E_DASH, E_SCRIPT, or 0 when it may.
-static int32_t why_refused(const AVInputFormat *format) {
-    // Some versions before 8.0 open what a manifest names without asking `protocol_whitelist`. Distributions fix that
-    // in versions of their own numbers, so none before 8.0 is trusted.
-    if (LIBAVFORMAT_VERSION_MAJOR < 62 && strcmp(format->name, "dash") == 0) {
-        return PION_FFMPEG_E_DASH;
-    }
-    return strcmp(format->name, "avisynth") == 0 ? PION_FFMPEG_E_SCRIPT : 0;
-}
-
-// Everything else, as a list for `format_whitelist`, which FFmpeg hands on to the files that a file names. The caller
-// frees it.
-static char *safe_formats(void) {
-    AVBPrint b;
-    av_bprint_init(&b, 0, AV_BPRINT_SIZE_UNLIMITED);
-    void *at = NULL;
-    for (const AVInputFormat *f; (f = av_demuxer_iterate(&at)) != NULL;) {
-        if (why_refused(f) == 0) {
-            av_bprintf(&b, "%s%s", b.len == 0 ? "" : ",", f->name);
-        }
-    }
-    int whole = av_bprint_is_complete(&b);
-    char *list = NULL;
-    if (av_bprint_finalize(&b, whole ? &list : NULL) < 0) {
-        return NULL;
-    }
-    return list;
-}
-
 static int32_t check_file(const char *path, char *is_dir);
 
 // What to say when FFmpeg answered EINVAL, as it does for a format that is not on the list and for much else: looks once
@@ -1862,7 +2706,7 @@ static int32_t explain_refusal(const reader_t *r, const char *url) {
     const AVInputFormat *format = NULL;
     int32_t why = 0;
     if (pb != NULL && avio_seek(pb, 0, SEEK_SET) == 0 && av_probe_input_buffer(pb, &format, url, NULL, 0, 0) >= 0) {
-        why = why_refused(format);
+        why = !is_kept_out(format->name, left_out(NULL)) ? 0 : strcmp(format->name, "dash") == 0 ? PION_FFMPEG_E_DASH : PION_FFMPEG_E_SCRIPT;
     }
     avio_closep(&own);
     return why != 0 ? why : AVERROR(EINVAL);
@@ -1911,11 +2755,29 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
         r->fmt->pb = r->io;
     }
     AVDictionary *opts = NULL;
-    // A playlist in memory names files of whoever made it: "none" matches no protocol.
-    int rc = av_dict_set(&opts, "protocol_whitelist", url == NULL ? "none" : "file", 0);
+    int rc = 0;
+#if !defined(__EMSCRIPTEN__)
+    if (r->net != NULL) {
+        FFSWAP(AVDictionary *, opts, r->net->extra);
+        if (net_attach(r->net, r->fmt) != 0) {
+            rc = AVERROR(ENOMEM);
+        } else if (strncmp(url, "rtsps:", 6) == 0 && LIBAVFORMAT_VERSION_MAJOR >= 62) {
+            rc = av_dict_copy(&opts, r->net->tls, 0); // it opens TLS itself, by options of the format
+        }
+        // FFmpeg 9 refuses its own "no limit" for one who waits to be called: the most it takes, 24 days.
+        const AVDictionaryEntry *flags = av_dict_get(opts, "rtsp_flags", NULL, 0);
+        if (rc >= 0 && flags != NULL && strstr(flags->value, "listen") != NULL) {
+            rc = av_dict_set(&opts, "listen_timeout", "2147483", AV_DICT_DONT_OVERWRITE);
+        }
+    } else
+#endif
+    {
+        // A playlist in memory names files of whoever made it: "none" matches no protocol.
+        rc = av_dict_set(&opts, "protocol_whitelist", url == NULL ? "none" : "file", 0);
+    }
 #if !defined(__EMSCRIPTEN__)
     if (rc >= 0) {
-        char *formats = safe_formats();
+        char *formats = safe_formats(left_out(r->net));
         rc = formats == NULL ? AVERROR(ENOMEM) : av_dict_set(&opts, "format_whitelist", formats, 0);
         av_free(formats);
     }
@@ -1923,14 +2785,28 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     if (rc >= 0) {
         rc = avformat_open_input(&r->fmt, url, format, &opts); // frees and clears r->fmt on failure
     }
+#if !defined(__EMSCRIPTEN__)
+    int left = av_dict_count(opts);
+#endif
     av_dict_free(&opts);
 #if !defined(__EMSCRIPTEN__)
-    if (rc == AVERROR(EINVAL) && format == NULL) {
+    if (rc == AVERROR(EINVAL) && r->net == NULL && format == NULL) {
         return explain_refusal(r, url);
+    }
+    if (rc >= 0 && r->net != NULL) {
+        uint32_t led_to = scheme_of(r->fmt->url); // RTSP puts there where it was sent on to
+        if (!may_open(r->net, led_to)) {
+            net_fail(r->net, led_to, PION_FFMPEG_E_NET_NOT_ALLOWED);
+            return PION_FFMPEG_E_NET_NOT_ALLOWED;
+        }
+        if (left != 0) {
+            return PION_FFMPEG_E_BAD_OPTION;
+        }
     }
 #endif
     if (rc >= 0) {
         rc = avformat_find_stream_info(r->fmt, NULL);
+        NET_LOOK(r); // it may have gone to the end of the file and back
     }
     if (rc < 0) {
         return status_of(rc);
@@ -2021,6 +2897,34 @@ int64_t pion_ffmpeg_reader_open_bytes(const uint8_t *data, int64_t len, const in
 }
 
 #if !defined(__EMSCRIPTEN__)
+int64_t pion_ffmpeg_reader_open_url(const char *url, int64_t url_len, const char *text, int64_t text_len,
+                                    int32_t timeout_ms, int64_t cancel, const int64_t *cfg) {
+    int32_t st = check_reader_cfg(cfg);
+    if (st == 0) {
+        st = begin();
+    }
+    if (st != 0) {
+        return st;
+    }
+    net_t *n = NULL;
+    st = net_new(url, url_len, text, text_len, timeout_ms, cancel, 0, &n);
+    reader_t *r = st == 0 ? calloc(1, sizeof(*r)) : NULL;
+    if (r == NULL) {
+        net_free(n);
+        return st != 0 ? st : PION_FFMPEG_E_NOMEM;
+    }
+    r->net = n;
+    n->lost = &r->lost;
+    net_enter(n);
+    st = reader_start(r, url, cfg);
+    st = (int32_t)net_leave(n, st);
+    if (n->cancel != NULL) {
+        cancel_drop(n->cancel);
+        n->cancel = NULL;
+    }
+    return publish_reader(r, st);
+}
+
 int64_t pion_ffmpeg_reader_open_feed(int64_t feed, const int64_t *cfg) {
     int32_t st = check_reader_cfg(cfg);
     if (st == 0) {
@@ -2097,6 +3001,9 @@ int32_t pion_ffmpeg_reader_close(int64_t h) {
         }
         if (r->parts != NULL) {
             parts_stop(r->parts, PION_FFMPEG_E_BAD_HANDLE);
+        }
+        if (r->net != NULL) {
+            a_store64(&r->net->over, 1);
         }
         unpin(s);
     }
@@ -3015,6 +3922,15 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             av_packet_unref(r->pkt);
             return r->lost;
         }
+#if !defined(__EMSCRIPTEN__)
+        if (rc == AVERROR_EOF && r->net != NULL && r->fmt->pb != NULL && r->fmt->pb->error < 0 &&
+            r->fmt->pb->error != AVERROR_EOF) { // the connection broke, which many demuxers take for the end
+            return r->lost = status_of(r->fmt->pb->error);
+        }
+        if (rc == AVERROR_EOF && r->net != NULL && r->net->astray != 0) {
+            return r->lost = status_of(r->net->astray);
+        }
+#endif
         if (rc == AVERROR_EOF) {
             r->eof = 1;
             for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
@@ -3056,7 +3972,11 @@ int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info) {
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
-    int64_t n = reader_next(s->obj, out, info);
+    reader_t *r = s->obj;
+    NET_ENTER(r);
+    int64_t n = reader_next(r, out, info);
+    NET_LOOK(r);
+    n = NET_LEAVE(r, n);
     release(s);
     return n;
 }
@@ -3145,6 +4065,7 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
         release(s);
         return lost;
     }
+    NET_ENTER(r);
     int rc = go_to(r, pos_us + r->start_us);
     for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
         decoder_t *d = decoder_of(r, (int)i);
@@ -3159,7 +4080,8 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
     forget_kept(r, r->n_kept);
     r->kept_gap = r->catching_up = 0;
     r->skip_us = pos_us;
-    rc = r->lost != 0 ? r->lost : rc;
+    NET_LOOK(r);
+    rc = (int)NET_LEAVE(r, r->lost != 0 ? r->lost : rc);
     release(s);
     return rc < 0 ? status_of(rc) : 0;
 }
@@ -3503,6 +4425,8 @@ typedef struct writer {
     uint8_t *data;
     int size;
     int over; // finished or failed: nothing more can be written
+    int tee_open; // `tee` closes its outputs in its trailer and nowhere else
+    struct net *net; // what the output may open; NULL = there is no file
 } writer_t;
 
 static void close_encoder(encoder_t *e) {
@@ -3568,11 +4492,20 @@ static void writer_free(writer_t *w) {
     av_free(w->measured);
     avio_closep(&w->stats);
     avfilter_graph_free(&w->palette);
+#if !defined(__EMSCRIPTEN__)
+    net_farewell(w->net);
+#endif
+    if (w->tee_open) { // those that did not fail end as they should
+        av_write_trailer(w->fmt);
+    }
     if (w->fmt != NULL) {
         end_output(w);
         avformat_free_context(w->fmt);
     }
     av_free(w->data);
+#if !defined(__EMSCRIPTEN__)
+    net_free(w->net);
+#endif
     free(w);
 }
 
@@ -3728,31 +4661,6 @@ static enum AVSampleFormat pick_sample_format(const AVCodecContext *ctx, const A
         }
     }
     return *list;
-}
-
-// `key=value` lines into a dictionary.
-static int32_t parse_options(const char *text, AVDictionary **dict) {
-    while (*text != 0) {
-        size_t line = strcspn(text, "\n");
-        const char *eq = memchr(text, '=', line);
-        if (eq == NULL || eq == text) {
-            return PION_FFMPEG_E_BAD_ARG;
-        }
-        char *key = av_strndup(text, (size_t)(eq - text));
-        char *value = av_strndup(eq + 1, line - (size_t)(eq + 1 - text));
-        if (key == NULL || value == NULL) {
-            av_free(key);
-            av_free(value);
-            return PION_FFMPEG_E_NOMEM;
-        }
-        int rc = av_dict_set(dict, key, value, AV_DICT_DONT_STRDUP_KEY | AV_DICT_DONT_STRDUP_VAL);
-        if (rc < 0) {
-            return status_of(rc);
-        }
-        text += line;
-        text += *text == '\n';
-    }
-    return 0;
 }
 
 // Allocates the context of the named encoder, or of the container's own choice.
@@ -4740,6 +5648,45 @@ static int write_cues(writer_t *w, int64_t until_us) {
     return rc;
 }
 
+#if !defined(__EMSCRIPTEN__)
+// Everything the format opens goes through the list, and what goes past it is refused.
+static int32_t prepare_output(writer_t *w, const char *url) {
+    const AVOutputFormat *of = w->fmt->oformat;
+    int32_t st = net_attach(w->net, w->fmt);
+    if (st == 0 && strcmp(of->name, "tee") == 0) {
+        char *told = NULL;
+        st = check_outputs(w->net, url, &told);
+        listen_to_log();
+        if (st == 0) {
+            av_free(w->fmt->url);
+            w->fmt->url = told;
+        }
+    } else if (st == 0 && !opens_by_asking(of) && (w->net->remote ? strcmp(of->name, "rtsp") != 0 : !stays_local(of))) {
+        st = PION_FFMPEG_E_BAD_ARG;
+    }
+    if (st == 0 && (of->flags & AVFMT_NOFILE) != 0 && w->net->remote) { // there is no protocol to take the options
+        int rc = 0;
+        if (strncmp(url, "rtsps:", 6) == 0 && LIBAVFORMAT_VERSION_MAJOR >= 62) {
+            rc = av_dict_copy(&w->net->extra, w->net->tls, 0);
+        }
+        rc = rc < 0 ? rc : av_opt_set_dict2(w->fmt, &w->net->extra, AV_OPT_SEARCH_CHILDREN);
+        st = rc < 0 ? status_of(rc) : av_dict_count(w->net->extra) != 0 ? PION_FFMPEG_E_BAD_OPTION : 0;
+    }
+    // Now that all options are set.
+    int64_t flag = 0;
+    if (st == 0 && strcmp(of->name, "dash") == 0) {
+        st = check_dash(w->net, of, av_opt_get_int(w->fmt->priv_data, "single_file", 0, &flag) < 0 || flag != 0);
+    }
+    // Its outputs would be opened and written by threads of FFmpeg's own, behind one more reading of the address: what
+    // `check_outputs` saw would not hold, and nobody there knows of this writer, its secrets and its `Cancel`.
+    if (st == 0 && strcmp(of->name, "tee") == 0 &&
+        (av_opt_get_int(w->fmt->priv_data, "use_fifo", 0, &flag) < 0 || flag != 0)) {
+        st = PION_FFMPEG_E_BAD_ARG;
+    }
+    return st;
+}
+#endif
+
 // The encoders are opened before the file is, so that a refused configuration leaves no file behind
 // and truncates none. `names` holds count_names() strings, `about` was checked.
 static int32_t writer_start(writer_t *w, const char *url, const char *names, const int64_t *cfg, const about_t *about) {
@@ -4749,6 +5696,15 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
     }
     const char *format = next_name(&names);
     w->in_memory = url == NULL;
+#if !defined(__EMSCRIPTEN__)
+    int remote = w->net != NULL && w->net->remote;
+    if (remote && cfg[PION_FFMPEG_WCFG_INDEX_FIRST] != 0) {
+        return PION_FFMPEG_E_BAD_ARG; // it is written twice
+    }
+    if (remote && format[0] == 0 && SCHEMES[scheme_of(url)].format != NULL) {
+        format = SCHEMES[scheme_of(url)].format;
+    }
+#endif
     int rc = avformat_alloc_output_context2(&w->fmt, NULL, format[0] != 0 ? format : NULL, url);
     if (rc < 0) {
         return status_of(rc);
@@ -4757,6 +5713,11 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
         return PION_FFMPEG_E_BAD_ARG;
     }
     int32_t st = set_container(w->fmt, next_name(&names), cfg[PION_FFMPEG_WCFG_INDEX_FIRST] != 0, w->in_memory);
+#if !defined(__EMSCRIPTEN__)
+    if (st == 0 && w->net != NULL) {
+        st = prepare_output(w, url);
+    }
+#endif
     const char *encoder = next_name(&names), *pixel_format = next_name(&names), *options = next_name(&names);
     const char *stats = cfg[PION_FFMPEG_WCFG_PASS] != 0 ? next_name(&names) : NULL;
     if (stats != NULL && stats[0] == 0) {
@@ -4815,10 +5776,19 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
         return st;
     }
     if ((of->flags & AVFMT_NOFILE) == 0) {
+#if defined(__EMSCRIPTEN__)
         rc = w->in_memory ? avio_open_dyn_buf(&w->fmt->pb) : avio_open(&w->fmt->pb, url, AVIO_FLAG_WRITE);
+#else
+        rc = w->in_memory ? avio_open_dyn_buf(&w->fmt->pb)
+                          : net_open(w->fmt, &w->fmt->pb, url, AVIO_FLAG_WRITE, &w->net->extra);
+        if (rc >= 0 && !w->in_memory && av_dict_count(w->net->extra) != 0) {
+            return PION_FFMPEG_E_BAD_OPTION;
+        }
+#endif
     }
     if (rc >= 0) {
         rc = avformat_write_header(w->fmt, NULL);
+        w->tee_open = rc >= 0 && strcmp(of->name, "tee") == 0;
     }
     if (rc >= 0 && w->cover != NULL) {
         rc = write_cover(w->fmt, (int)w->fmt->nb_streams - 1, w->cover);
@@ -4827,13 +5797,12 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
     return rc < 0 ? status_of(rc) : 0;
 }
 
-int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *names, int64_t names_len,
-                                const int64_t *cfg, const char *text, int64_t text_len, const int64_t *cells,
-                                const uint8_t *cover, int64_t cover_len) {
-    about_t about = {text, text_len, cells, cover, cover_len};
+// What can be told of the arguments before anything is opened.
+static int32_t check_writer(const char *path, int64_t path_len, const char *names, int64_t names_len,
+                            const int64_t *cfg, const about_t *about) {
     int32_t st = check_writer_cfg(cfg);
     if (st == 0) {
-        st = check_about(&about);
+        st = check_about(about);
     }
     if (st != 0) {
         return st;
@@ -4850,25 +5819,74 @@ int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *
     if (given != count_names(cfg) || (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_VTAGS] != 0)) {
         return PION_FFMPEG_E_BAD_ARG;
     }
-    st = begin();
-    if (st != 0) {
-        return st;
-    }
-    char *url = path != NULL ? file_url(path) : NULL;
+    return begin();
+}
+
+// `n` is what a URL may do, NULL for a file or for none.
+static int64_t open_writer(const char *path, struct net *n, const char *names, const int64_t *cfg,
+                           const about_t *about) {
     writer_t *w = calloc(1, sizeof(*w));
-    if ((path != NULL && url == NULL) || w == NULL) {
-        av_free(url);
-        free(w);
+    if (w == NULL) {
+#if !defined(__EMSCRIPTEN__)
+        net_free(n);
+#endif
         return PION_FFMPEG_E_NOMEM;
     }
-    st = writer_start(w, url, names, cfg, &about);
+    w->net = n;
+    char *url = NULL;
+    int32_t st = 0;
+#if !defined(__EMSCRIPTEN__)
+    if (path != NULL && n == NULL && (w->net = net_local()) == NULL) {
+        st = PION_FFMPEG_E_NOMEM;
+    }
+#endif
+    if (st == 0 && path != NULL && (url = n == NULL ? file_url(path) : av_strdup(path)) == NULL) {
+        st = PION_FFMPEG_E_NOMEM;
+    }
+    NET_ENTER(w);
+    st = st == 0 ? writer_start(w, url, names, cfg, about) : st;
+    st = (int32_t)NET_LEAVE(w, st);
     av_free(url);
+#if !defined(__EMSCRIPTEN__)
+    if (n != NULL && n->cancel != NULL) {
+        cancel_drop(n->cancel);
+        n->cancel = NULL;
+    }
+#endif
     int64_t h = st == 0 ? publish(w, PION_FFMPEG_SLOT_WRITER) : st;
     if (h <= 0) {
         writer_free(w);
     }
     return h;
 }
+
+int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *names, int64_t names_len,
+                                const int64_t *cfg, const char *text, int64_t text_len, const int64_t *cells,
+                                const uint8_t *cover, int64_t cover_len) {
+    about_t about = {text, text_len, cells, cover, cover_len};
+    int32_t st = check_writer(path, path_len, names, names_len, cfg, &about);
+    return st != 0 ? st : open_writer(path, NULL, names, cfg, &about);
+}
+
+#if !defined(__EMSCRIPTEN__)
+int64_t pion_ffmpeg_writer_open_url(const char *url, int64_t url_len, const char *net, int64_t net_len, int32_t timeout_ms,
+                                    int64_t cancel, const char *names, int64_t names_len, const int64_t *cfg,
+                                    const char *text, int64_t text_len, const int64_t *cells, const uint8_t *cover,
+                                    int64_t cover_len) {
+    about_t about = {text, text_len, cells, cover, cover_len};
+    int32_t st = url == NULL ? PION_FFMPEG_E_BAD_ARG : check_writer(url, url_len, names, names_len, cfg, &about);
+    if (st != 0) {
+        return st;
+    }
+    net_t *n = NULL;
+    st = net_new(url, url_len, net, net_len, timeout_ms, cancel, strcmp(names, "tee") == 0, &n);
+    if (st != 0) {
+        net_free(n);
+        return st;
+    }
+    return open_writer(url, n, names, cfg, &about);
+}
+#endif
 
 // The time of picture `n`. An encoder that changes the order starts to decode before the first one.
 static int64_t time_of(const encoder_t *e, int64_t n) {
@@ -4917,6 +5935,7 @@ static int encode(writer_t *w, encoder_t *e, const AVFrame *frame) {
             av_packet_unref(w->pkt);
             break;
         }
+        NET_WIND(w);
         rc = av_interleaved_write_frame(w->fmt, w->pkt); // takes the packet, also when it fails
     }
     return rc;
@@ -5024,7 +6043,11 @@ int32_t pion_ffmpeg_writer_video(int64_t h, const uint8_t *rgba, int64_t len, in
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     writer_t *w = s->obj;
-    int32_t rc = w->over ? PION_FFMPEG_E_STATE : write_video(w, rgba, len, pts_us);
+    int32_t rc = PION_FFMPEG_E_STATE;
+    if (!w->over) {
+        NET_ENTER(w);
+        rc = (int32_t)NET_LEAVE(w, write_video(w, rgba, len, pts_us));
+    }
     if (rc < 0 && rc != PION_FFMPEG_E_BAD_ARG && rc != PION_FFMPEG_E_NO_STREAM) {
         w->over = 1;
     }
@@ -5122,7 +6145,11 @@ int32_t pion_ffmpeg_writer_audio(int64_t h, int32_t track, const uint8_t *pcm, i
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     writer_t *w = s->obj;
-    int32_t rc = w->over ? PION_FFMPEG_E_STATE : write_audio(w, track, pcm, len);
+    int32_t rc = PION_FFMPEG_E_STATE;
+    if (!w->over) {
+        NET_ENTER(w);
+        rc = (int32_t)NET_LEAVE(w, write_audio(w, track, pcm, len));
+    }
     if (rc < 0 && rc != PION_FFMPEG_E_BAD_ARG && rc != PION_FFMPEG_E_NO_STREAM) {
         w->over = 1;
     }
@@ -5149,6 +6176,7 @@ int32_t pion_ffmpeg_writer_finish(int64_t h) {
     int rc = PION_FFMPEG_E_STATE;
     if (!w->over) {
         w->over = 1;
+        NET_ENTER(w);
         rc = w->palette != NULL ? encode_indexed(w, NULL) : 0;
         if (rc >= 0 && w->video.ctx != NULL) {
             rc = encode(w, &w->video, NULL);
@@ -5169,10 +6197,12 @@ int32_t pion_ffmpeg_writer_finish(int64_t h) {
         if (rc >= 0 && w->measured != NULL) {
             rc = end_measuring(w);
         } else if (rc >= 0) {
+            NET_WIND(w);
+            w->tee_open = 0;
             rc = av_write_trailer(w->fmt);
         }
         int closed = end_output(w);
-        rc = rc < 0 ? rc : closed;
+        rc = (int)NET_LEAVE(w, rc < 0 ? rc : closed);
         if (rc < 0) {
             av_freep(&w->data);
         }
@@ -5211,6 +6241,16 @@ int64_t pion_ffmpeg_writer_take(int64_t h, uint8_t **out) {
 
 int32_t pion_ffmpeg_writer_close(int64_t h) {
     int32_t rc = 0;
+#if !defined(__EMSCRIPTEN__)
+    pion_ffmpeg_slot_t *s = pin(h, PION_FFMPEG_SLOT_WRITER);
+    if (s != NULL) { // a write that waits for the other side ends now
+        net_t *n = ((writer_t *)s->obj)->net;
+        if (n != NULL && n->remote) {
+            a_store64(&n->over, 1);
+        }
+        unpin(s);
+    }
+#endif
     writer_free(unpublish(h, PION_FFMPEG_SLOT_WRITER, &rc));
     return rc;
 }
@@ -6135,11 +7175,43 @@ static _Thread_local lost_text_t *t_lost;
 static const char HEARD[] = " "; // as the format of a line: is `hear_log` still the one that gets them?
 static _Thread_local int t_heard;
 
+#if !defined(__EMSCRIPTEN__)
+static void log_as(void *from, int level, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    av_log_default_callback(from, level, format, args);
+    va_end(args);
+}
+
+static void log_masked(void *from, int level, const char *format, va_list args) {
+    AVBPrint line, masked;
+    va_list again;
+    av_bprint_init(&line, 0, AV_BPRINT_SIZE_AUTOMATIC);
+    av_bprint_init(&masked, 0, AV_BPRINT_SIZE_AUTOMATIC);
+    va_copy(again, args);
+    av_vbprintf(&line, format, again);
+    va_end(again);
+    mask_line(line.str, &masked);
+    log_as(from, level, "%s", masked.str);
+}
+#endif
+
 static void hear_log(void *from, int level, const char *format, va_list args) {
     if (format == HEARD) {
         t_heard = 1;
         return;
     }
+#if !defined(__EMSCRIPTEN__)
+    if (t_net != NULL) {
+        hear_refusal(format, args);
+        if (t_net->remote) {
+            if ((level & 0xff) <= av_log_get_level()) {
+                log_masked(from, level, format, args);
+            }
+            return; // whatever the level is by now
+        }
+    }
+#endif
     if (t_lost != NULL && from != NULL) {
         int filter = *(const AVClass *const *)from == avfilter_get_class();
         const char *name = filter ? ((const AVFilterContext *)from)->filter->name : "";
@@ -7426,7 +8498,6 @@ int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info) {
 // ends with the last of those, so that no picture is missing before it.
 
 #include <libavutil/random_seed.h>
-#include <libavutil/time.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -9597,10 +10668,10 @@ int32_t pion_ffmpeg_remux_step(int64_t h, int32_t budget_ms, int64_t *info) {
     m->slot = s;
     int rc = m->complete ? 0 : m->over || !m->header ? PION_FFMPEG_E_STATE : 1;
     if (rc == 1) {
-        int64_t until = av_gettime_relative() + (int64_t)budget_ms * 1000;
+        int64_t until = now_us() + (int64_t)budget_ms * 1000;
         do {
             rc = remux_one(m);
-        } while (rc == 1 && (a_load64(&s->state) & PION_FFMPEG_ST_CLOSING) == 0 && av_gettime_relative() < until);
+        } while (rc == 1 && (a_load64(&s->state) & PION_FFMPEG_ST_CLOSING) == 0 && now_us() < until);
         if (rc < 0) {
             remux_fail(m);
         }

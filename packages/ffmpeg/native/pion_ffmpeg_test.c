@@ -1557,7 +1557,8 @@ static void test_refusals(void) {
     CHECK(reader("/nonexistent/x.mp4", 1, 1) == -2); // ENOENT
     // A path, never a URL: no such file, or on Windows no valid name.
 #if defined(_WIN32)
-    EQ(reader("http://127.0.0.1:9/x.mp4", 1, 1), -22);
+    int64_t none = reader("http://127.0.0.1:9/x.mp4", 1, 1);
+    CHECK(none == -22 || none == -2); // the second is wine's answer
 #else
     EQ(reader("http://127.0.0.1:9/x.mp4", 1, 1), -2);
 #endif
@@ -3743,6 +3744,7 @@ static void test_feed(void) {
             }
         }
         EQ(n, why[i % 3]);
+        // FFmpeg's clock may go on by 16 ms at a time on Windows: its 150 ms can be fewer by another one.
         CHECK(now_ms() - since < 30000 && (i % 3 == 1 || now_ms() - since >= 150));
         if (i < 3) {
             EQ(pion_ffmpeg_reader_next(r, &out, info), n);

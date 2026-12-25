@@ -9,7 +9,7 @@
 #
 # Some runs wait for the end of the C suite, and only their builds overlap it. Then they run one after the other, since
 # they disturb each other too (together they take about 10 s, nearly all of it the seep_runtime e2e waiting):
-# - what sends UDP datagrams (UDP_PKGS, `packages/tcp/e2e/threads`): the udp C test floods the loopback interface, and
+# - what sends UDP datagrams (UDP_PKGS, `packages/tcp/e2e/threads`, `packages/ffmpeg/e2e/net`): the udp C test floods the loopback interface, and
 #   macOS then silently drops datagrams of other processes (see `run_test` in c-suite.sh). The tests of the UDP_PKGS
 #   disturb one another in the same way;
 # - `packages/seep_runtime/e2e/threads`: its relays give up after 2 to 3 s, which a starved process can miss.
@@ -99,6 +99,9 @@ build_rest() {
   for pkg in $LATE_E2E; do
     "$PIONC" build -o "$DIR/e2e-$pkg" "packages/$pkg/e2e/threads" || return 1
   done
+  if with_ffmpeg; then
+    "$PIONC" build -o "$DIR/e2e-ffmpeg-net" packages/ffmpeg/e2e/net || return 1
+  fi
   "$PIONC" run packages/win_ops/e2e/threads
 }
 
@@ -196,5 +199,9 @@ for pkg in $LATE_E2E; do
   start "run-$pkg" "$DIR/e2e-$pkg"
   finish
 done
+if with_ffmpeg; then
+  start run-ffmpeg-net "$DIR/e2e-ffmpeg-net"
+  finish
+fi
 say "all done"
 exit "$rc"

@@ -107,11 +107,14 @@ class Mark {
   }
 }
 
+/** Whether `picture` has no format that FFmpeg knows: it lies on the graphics card, and can only be had as RGB. */
+export const isSurface = ({ format }) => !FORMATS[format];
+
 /** Gives a picture of the browser's decoder to the filters of `job`; `hdr`, `matrix` and `onlyBrowser` are those of its stream, `wide` its primaries where they are to be changed. */
 export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, onlyBrowser, wide }, scratch = null) {
   const { width, height } = picture.visibleRect;
   const isRgb = isMadeRgb(picture, { hdr, matrix, onlyBrowser }); // throws where FFmpeg is to decode
-  const format = FORMATS[picture.format] ? picture.format : 'RGBA'; // a surface with no format of its own
+  const format = isSurface(picture) ? 'RGBA' : picture.format;
   const layout = job.frame(FORMATS[format], width, height);
   if (format === picture.format || !readViaCanvas(ff, layout, picture, scratch)) {
     const options = { layout, rect: picture.visibleRect };

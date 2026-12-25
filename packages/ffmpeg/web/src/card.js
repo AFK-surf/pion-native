@@ -3,7 +3,7 @@
 
 import { isMadeRgb, matrixOf } from './codecs.js';
 import { colourTables, placeOf } from './edit.js';
-import { spaceOf } from './transcode.js';
+import { isSurface, spaceOf } from './transcode.js';
 
 // What red and blue are of the light, by the name that a picture of the browser gives its matrix, and FFmpeg's number.
 const [HD, SD, WIDE] = [[0.2126, 0.0722], [0.299, 0.114], [0.2627, 0.0593]];
@@ -145,14 +145,14 @@ const LOOK_MS = 4;
 const SOFTWARE = /swiftshader|llvmpipe|softpipe|software|basic render/i;
 // Of what kinds of streams the pictures came with another matrix: Safari calls H.264 in BT.601 BT.709, told or not.
 const misnamed = new Set();
-const kindOf = (stream) => `${stream.codec} ${matrixOf(stream)}`;
+const kindOf = (stream) => `${stream.codec} ${stream.hdr ? 'HDR' : matrixOf(stream)}`;
 
 /**
  * The graphics card, for pictures of `stream`; null where it cannot be had, or is not to be trusted with them. With
  * `draw: 'card'` one that the processor stands in for will do, though it is slower than FFmpeg.
  */
 export function cardFor(stream, { draw } = {}) {
-  if (stream.hdr || (!stream.wide && SPACES[stream.primaries ?? 2] === undefined) || typeof OffscreenCanvas === 'undefined' || losses > 1 || misnamed.has(kindOf(stream))) return null;
+  if ((!stream.wide && SPACES[stream.primaries ?? 2] === undefined) || typeof OffscreenCanvas === 'undefined' || losses > 1 || misnamed.has(kindOf(stream))) return null;
   if (shared?.gl.isContextLost()) shared = null;
   try {
     shared ??= new Card(draw === 'card');
@@ -256,6 +256,7 @@ const colourKey = (part) => (part.look === 'none' && part.contrast === 1 && part
 export class Painter {
   tableTexture = null;
   tableKey = null;
+  light = null; // the canvas for HDR
   picture = null; // { width, height, matrix, stream } of what is in the texture
 
   constructor(card) {
@@ -266,6 +267,7 @@ export class Painter {
   load(frame, stream) {
     const { gl } = this.card;
     const { width, height } = frame.visibleRect;
+    if (stream.hdr) return this.loadHdr(frame, stream);
     const matrix = MATRICES[stream.matrix < 1 ? frame.colorSpace.matrix : matrixOf(stream)];
     const isRgb = isMadeRgb(frame, stream);
     // Firefox makes RGB by the matrix of the file and then says BT.709 of all, and that no range is full.
@@ -275,19 +277,47 @@ export class Painter {
       misnamed.add(kindOf(stream));
       throw cardError(`a picture in ${frame.colorSpace.matrix}, ${stream.matrix}`);
     }
+    this.upload(frame, { width, height, matrix, stream });
+  }
+
+  /**
+   * HDR, brought down to the light and the colours of others by a canvas of the browser, as `push` gives it to FFmpeg. Only
+   * pictures without a format: of others FFmpeg gets the numbers of the file, and brings them down itself.
+   */
+  loadHdr(frame, stream) {
+    const { width, height } = frame.visibleRect;
+    if (isMadeRgb(frame, stream) || !isSurface(frame)) {
+      misnamed.add(kindOf(stream));
+      throw cardError(`HDR in ${frame.format}`);
+    }
+    if (this.light?.canvas.width !== width || this.light.canvas.height !== height) {
+      this.light = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: false });
+      if (this.light === null) throw cardError('no canvas');
+      this.light.globalCompositeOperation = 'copy';
+    }
+    this.light.drawImage(frame, 0, 0, width, height);
+    if (this.light.isContextLost?.()) throw cardError('the canvas has gone');
+    // Its colours are changed in the matrix in which FFmpeg gets it, `yuv_of` in the bridge.
+    const own = matrixOf(stream);
+    this.upload(this.light.canvas, { width, height, matrix: MATRICES[[1, 5, 6].includes(own) ? own : matrixOf({ matrix: 2, height })], stream });
+  }
+
+  upload(source, about) {
+    const { gl } = this.card;
+    const { width, height } = about;
     gl.activeTexture(gl.TEXTURE0);
     this.texture ??= this.card.texture();
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     const isAnother = this.picture?.width !== width || this.picture?.height !== height;
     // The browser makes RGB of it, by the matrix and the range that it says the picture has, and nothing else. By another
     // one than the file's, strong colours are cut off there for good.
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     this.picture = null;
     // Asking waits for the card, so only where something is new.
     const error = isAnother ? gl.getError() : gl.NO_ERROR;
     this.card.check();
     if (error !== gl.NO_ERROR) throw cardError(`WebGL ${error}`);
-    this.picture = { width, height, matrix, stream };
+    this.picture = about;
   }
 
   /** The picture as `part` of `edit` shows it, with that much `light`, as an ImageBitmap; `fine`: scaled as in an export. */
@@ -353,6 +383,6 @@ export class Painter {
   close() {
     this.card.gl.deleteTexture(this.tableTexture);
     this.card.gl.deleteTexture(this.texture);
-    this.tableTexture = this.tableKey = this.texture = this.picture = null;
+    this.tableTexture = this.tableKey = this.texture = this.picture = this.light = null;
   }
 }

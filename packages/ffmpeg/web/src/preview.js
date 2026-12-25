@@ -74,6 +74,7 @@ export class Preview {
     this.dec?.close();
     this.dec = null;
     this.scratch = {};
+    if (this.painter) this.painter.light = null; // the canvas for HDR
     this.isResting = true;
     this.onRest();
   }

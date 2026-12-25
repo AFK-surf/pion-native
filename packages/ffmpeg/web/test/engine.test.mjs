@@ -3082,6 +3082,44 @@ test('the graphics card is left alone where it is slow, and with what it cannot 
   assert.deepEqual(found, [['h264.mp4', true, 0], ['h264.mp4', true, 0], ['hlg.webm', true, 0], ['mpeg4.mp4', true, 0]]);
 });
 
+test('HDR without a format is drawn by the graphics card, among other files too, and looks as FFmpeg makes it', async () => {
+  await browserFile();
+  const r = await runWithCard(async () => {
+    const out = { stills: [], played: [], counts: [] };
+    const looks = [{}, { look: 'mono' }, { look: 'film', brightness: 0.1 }];
+    for (const [draw, isSurface] of [['card', true], ['ffmpeg', true], ['card', false]]) {
+      const engine = faulty({ draw });
+      if (isSurface) for (const who of ['screen', 'player']) engine.fail(who, { fault: 'surface' });
+      const [plain, hdr] = [await engine.open(await bytes('h264.mp4')), await engine.open(await bytes('hlg.webm'))];
+      const reel = engine.join({ 1: plain, 2: hdr });
+      const own = { file: 2, startUs: 0, endUs: 4e5 };
+      const parts = [{ file: 1, startUs: 0, endUs: 4e5 }, ...looks.map((look) => ({ ...own, ...look })), { file: 1, startUs: 4e5, endUs: 8e5 }];
+      const edit = { canvas: { width: 640, height: 360, fps: 25 }, parts, fadeOutUs: 2e5 };
+      const read = async (picture) => new Uint8Array(await pixels(picture).arrayBuffer());
+      const stills = [];
+      for (const us of [2e5, 6e5, 10e5, 14e5, 18e5]) stills.push(await read(await reel.frame(us, { edit })));
+      for (const look of looks) stills.push(await read(await hdr.frame(2e5, { edit: look }))); // by itself
+      let played = 0;
+      const how = await reel.play(edit, { onPicture: (picture) => (picture.close(), played++) }).done;
+      out.stills.push(stills);
+      out.played.push([how, played]);
+      out.counts.push([await engine.counts('screen'), await engine.counts('player')].map(({ drawn, copied }) => ({ drawn, copied })));
+      engine.close();
+    }
+    const off = (a, b) => a.reduce((sum, v, i) => sum + Math.abs(v - b[i]), 0) / a.length * (4 / 3);
+    return { ...out, stills: out.stills[0].map((still, i) => off(still, out.stills[1][i])), light: out.stills[0].map((still) => still.reduce((sum, v) => sum + v, 0) / still.length) };
+  });
+  const [card, ff, deep] = r.counts;
+  assert.ok(card.every(({ drawn, copied }) => drawn > 0 && copied === 0), `${JSON.stringify(card)}`);
+  assert.ok(ff.every(({ drawn }) => drawn === 0), `${JSON.stringify(ff)}`);
+  // Of pictures with a format FFmpeg has all 10 bits, and so it makes them, and the others of the film with them.
+  assert.ok(deep[1].copied > 0, `${JSON.stringify(deep)}`);
+  // Below 720 lines FFmpeg has to change the matrix too where files are joined, and is up to 5 off by that itself.
+  assert.ok(r.stills.slice(0, 5).every((off) => off < 4) && r.stills.slice(5).every((off) => off < 1), `${r.stills}`);
+  assert.ok(r.light.every((light) => light > 70), `${r.light}`); // the alpha alone is 64
+  assert.ok(r.played.every(([how, n]) => how === 'ended' && n > 5), `${r.played}`);
+});
+
 test('a graphics card slower than the video is never asked for more than a few pictures, and the sound goes on', async () => {
   await browserFile();
   const r = await runWithCard(async () => {

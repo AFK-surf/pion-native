@@ -217,9 +217,10 @@ decoder (`src/card.js`), without a copy into FFmpeg's memory. An export goes thr
 same, but for rounding and for sharp edges where the size changes: the place, the fades and the colour filter
 tables (`colourTables`) come from the same code (`src/edit.js`), matching FFmpeg's `lutyuv` tables byte for byte. The
 card also changes the primaries of joined files (P3, BT.2020, BT.601's of Europe) to those of BT.709, by the numbers of the
-bridge (`to_primaries`). FFmpeg's filters make the pictures where FFmpeg decodes, for HDR, for a single file with the primaries
-of BT.2020 or BT.601's Europe, without WebGL 2 or
-with one that is slow or that the processor stands in for, and from the moment on at which the card fails.
+bridge (`to_primaries`). HDR that the browser gives without a format, as on a Mac, is brought down by a canvas of the browser,
+from which an export gets it too; the card draws that. FFmpeg's filters make the pictures where FFmpeg decodes, for HDR
+in a format, for a single file with the primaries of BT.2020 or BT.601's Europe, without WebGL 2 or with one that is slow
+or that the processor stands in for, and from the moment on at which the card fails.
 `prefer: { draw: 'ffmpeg' }` always takes them, and `draw: 'card'` takes any WebGL 2. At most three pictures wait for the
 card: what is asked of one that is slower than the video would pile up in memory without end. While it has these, no other
 is asked for, and those that are late by then are left out.

@@ -257,7 +257,7 @@ pub fn Io::listen(self : Io, host : String, port : Int) -> Result[Listener, IoEr
 
 Listens on an address or name of this machine. Port 0: the system chooses one, see `Io::port`.
 
-- **Errors**: `Invalid` (`host` empty or longer than 255 bytes, `port` not 0 to 65535, or a `Fake`), `Closed`, `Os` (98: the port is taken; 13: not allowed; 113: no such name).
+- **Errors**: `Invalid` (`host` empty, longer than 255 bytes or with a zero in it, `port` not 0 to 65535, or a `Fake`), `Closed`, `Os` (98: the port is taken; 13: not allowed; 113: no such name).
 
 ### `Io::port`
 
@@ -292,7 +292,7 @@ pub fn Io::connect(
 
 Tries every address of `host`. Looking the name up can neither be canceled nor limited.
 
-- **Errors**: `Invalid` (`host` empty or longer than 255 bytes, `port` not 0 to 65535, or a `Fake`), `Closed` (the `Io` was shut down), `Canceled`, `TimedOut`, `Os` (that of the last address; 111: refused; 113: no such name, or no way there).
+- **Errors**: `Invalid` (`host` empty, longer than 255 bytes or with a zero in it, `port` not 0 to 65535, or a `Fake`), `Closed` (the `Io` was shut down), `Canceled`, `TimedOut`, `Os` (that of the last address; 111: refused; 113: no such name, or no way there).
 
 ### `Io::recv`
 
@@ -499,7 +499,7 @@ Belongs to the thread that opened it. Operations of one direction on one connect
 pub fn Io::batch(self : Io, ops~ : Int, buf_size~ : Int = 4096) -> Result[Batch, IoError]
 ```
 
-Opens a batch. `ops`: how many operations may be under way, and how many buffers there are; 1 to 32000.
+Opens a batch. `ops`, 1 to 32000: how many buffers there are, and how many operations without one may be under way besides. So whoever holds a buffer can always start something with it.
 
 - **Errors**: `Invalid` (`ops` out of range, `buf_size` below 1, or more than 1 TiB in all), `Closed` (the `Io` was shut down), `Os` (no memory or descriptors left).
 
@@ -537,7 +537,7 @@ pub fn Batch::copy_in(
 ) -> Result[Unit, IoError]
 ```
 
-Copies `data[from, from + len)` into the buffer at `to`.
+Copies `data[from, from + len)` into the buffer at `to`; `len` -1: the rest of `data`.
 
 - **Errors**: `Invalid` (outside of `data` or of the buffer), `StaleBuffer`, `Closed`.
 - **Buffer**: both stay yours.
@@ -595,8 +595,19 @@ pub fn Batch::recv(
 
 Waits for data on a connection: `Event::Received`.
 
-- **Errors**: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer), `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already).
+- **Errors**: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer), `Closed`, `NoConcurrency` (`Threads` only: `tasks` run already).
 - **Buffer**: `b` is the batch's until the event brings it back.
+
+### `Batch::recv_all`
+
+```pion
+pub fn Batch::recv_all(self : Batch, c : Conn, tag~ : Int64 = 0L) -> Result[Op, IoError]
+```
+
+Receives again and again, until the peer finished sending or something goes wrong: an `Event::Received` for each piece. The last one brings no data (`Ok(0)` or `Err`), and nothing comes after it; a cancel and `Io::close` end it too, after what was received by then. While all buffers of the batch are in use it pauses: nothing is lost, and it goes on once one is free. A connection that waits holds no buffer.
+
+- **Errors**: `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already). `Batch::recv` and `Batch::recv_all` on a connection that has one under way: `Invalid`.
+- **Buffer**: every piece comes in one of the batch's own, yours from then on: hand it to `Batch::send` or `Batch::free` it. The `Buf` of the last event is empty: there is nothing to give back, and it is `StaleBuffer` elsewhere.
 
 ### `Batch::send`
 
@@ -613,7 +624,7 @@ pub fn Batch::send(
 
 Sends all of that part: `Event::Sent`. After an error some of it may have been sent.
 
-- **Errors**: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer), `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already).
+- **Errors**: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer), `Closed`, `NoConcurrency` (`Threads` only: `tasks` run already).
 - **Buffer**: `b` is the batch's until the event brings it back.
 
 ### `Batch::read_at`
@@ -632,7 +643,7 @@ pub fn Batch::read_at(
 
 Reads at a position: `Event::Read`.
 
-- **Errors**: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer, `at` is negative, or something is not aligned for `direct`), `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already).
+- **Errors**: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer, `at` is negative, or something is not aligned for `direct`), `Closed`, `NoConcurrency` (`Threads` only: `tasks` run already).
 - **Buffer**: `b` is the batch's until the event brings it back.
 
 ### `Batch::write_at`
@@ -651,7 +662,7 @@ pub fn Batch::write_at(
 
 Writes all of that part at a position: `Event::Wrote`. After an error some of it may have been written.
 
-- **Errors**: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer, `at` is negative, or something is not aligned for `direct`), `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already).
+- **Errors**: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer, `at` is negative, or something is not aligned for `direct`), `Closed`, `NoConcurrency` (`Threads` only: `tasks` run already).
 - **Buffer**: `b` is the batch's until the event brings it back.
 
 ### `Batch::sync`
@@ -698,7 +709,7 @@ pub fn Batch::wait(self : Batch, timeout_ms~ : Int64 = -1L) -> Result[Array[Done
 
 What has finished; waits for the first one. Empty: nothing under way, or the time is over. It gives a few dozen at most, so that everyone has a turn: call it again for the rest.
 
-- **Errors**: `Canceled` (the task that waits; its operations go on), `Closed` (also when the `Io` was shut down), `Os` (the waiting itself failed; when io_uring did, it stays so: close the batch).
+- **Errors**: `Canceled` (the task that waits; its operations go on), `Closed` (also when the `Io` was shut down), `Full` (without a limit of time only: receives of `Batch::recv_all` wait for a free buffer, and nothing else is under way), `Os` (the waiting itself failed; when io_uring did, it stays so: close the batch).
 - **Buffer**: each event brings back the one of its operation.
 
 ### `Batch::close`

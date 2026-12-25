@@ -156,7 +156,47 @@ b.close()
   behind all the work of those inside.
 - `cancel(op)`: the operation still reports once, with its result if it was faster.
 - `close` waits until the system has let go of every buffer.
-- `examples/echo` is a whole server, written both ways: `pionc run packages/aio/examples/echo -- auto batch 7000`
+- `ops` counts the operations without a buffer (`accept`, `connect`, `sync`, `timer`, `recv_all`), and there are as many
+  buffers. So whoever holds a buffer can always start something with it.
+- `examples/echo` is a whole server, written three ways: `pionc run packages/aio/examples/echo -- auto standing 7000`
+
+### One receive for the whole connection
+
+`recv_all(c)` is submitted once and brings a `Received` for every piece that comes, each in a buffer of the batch.
+A connection that waits holds no buffer, and with io_uring it costs less processor time than a `recv` for every message;
+elsewhere it costs the same (measured on Linux, see below). It works the same on every implementation:
+
+```pion
+aio::Event::Received(c, buf, Ok(n)) if n > 0 => {
+  if b.send(c, move buf, len=n, tag=d.tag) is Ok(_) {
+    all.sending[who] = all.sending[who] + 1
+  } else {
+    io.close(c) // the receive ends with `Closed`
+  }
+}
+aio::Event::Received(c, _, _) => {
+  // The client has finished, or was lost: the last event of its receive.
+  all.receiving[who] = false
+  all.settle(io, c, who)
+}
+aio::Event::Sent(c, buf, sent) => {
+  b.free(move buf)
+  all.sending[who] = all.sending[who] - 1
+  if sent is Err(_) {
+    io.close(c)
+  }
+  all.settle(io, c, who)
+}
+```
+
+- The last event brings no data: `Ok(0)` (the peer finished) or `Err`. Until then `pending()` counts the receive.
+- **It runs ahead of your answers.** The end may come while a `send` is still on its way, and `close` would cut that off:
+  close after the last `Sent`, as `settle` does here. With one `recv` at a time that comes by itself.
+- Give every buffer back. While none is free the receive pauses: nothing is lost, the peer just gets slower, and it goes
+  on once one is back. When nothing else can wake a `wait` without a limit of time either, it answers `Full` instead of
+  waiting for ever. The compiler does not notice a buffer that was forgotten.
+- A second receive on the same connection meanwhile is refused (`Invalid`).
+- After `cancel` or `close`, what was received by then still comes, then the end.
 
 ## What every implementation guarantees
 
@@ -178,6 +218,7 @@ b.close()
 | `concurrent` | yes, up to `tasks` | same | same | same | same | always `NoConcurrency` |
 | Network operations of a batch | go on together | go on together | go on together | go on together | a thread each; `NoConcurrency` when there is no room | go on together |
 | Files in a batch hold up the rest | no | no | no | no | no | yes |
+| Buffers set aside while a `recv_all` is under way | up to half of them, 256 at most (none with `ops=1`); you cannot take these with `buf` before the last `recv_all` has ended | none | none | none | none | none |
 | Threads of its own | none (the kernel may have some) | a pool, once a batch reads files that are not in memory | a pool, once a batch uses files | a pool, once a batch uses files; none for reads with `direct=true` | one for each waiting operation | none |
 
 Order, speed and what overtakes what differ everywhere. A program that needs two things to go on at once has to say so
@@ -216,32 +257,61 @@ it takes `Iocp`, on macOS and iOS `Kqueue`. `io.info()` tells which one runs and
 same code on every backend: one thread that waits for one thing gains nothing from io_uring.
 
 `Auto` prefers io_uring because many `direct` reads at once cost a fraction of what they cost with epoll and threads, and
-because serving connections costs no more with it than with epoll.
+because it serves standing receives for the least processor time.
 
 ### What was measured
 
-On Linux only: three idle machines of GitHub (4 virtual processors, AMD EPYC, Linux 7.0), one thread serving, everything on
-the loopback; medians. "By hand" is a loop over epoll that shares one buffer among all connections, as `std/net` does it.
+On Linux only: three idle machines of GitHub for each of two kernels, 7.0 and 6.8 (4 virtual processors), one thread
+serving, everything on the loopback; medians. "By hand" is a loop over epoll that shares one buffer among all connections, as `std/net` does it.
 
-Processor time for one answer of an echo server with 64-byte messages, against the loop by hand:
+Processor time for one answer of an echo server with 64-byte messages, against the loop by hand. The clients send the next
+message as soon as they have the answer, so the server's processor is always busy; only in the last row they send 40,000
+messages a second, a third to two thirds of what it can do:
 
-| Connections | `Uring` | `Epoll` |
-| --- | --- | --- |
-| 1 | 10% more | 3% more |
-| 100 | no difference beyond the noise | no difference beyond the noise |
-| 5000 | **30% more** | **37% more** |
+| Connections | Linux | `recv`, `Uring` | `recv`, `Epoll` | `recv_all`, `Uring` | `recv_all`, `Epoll` |
+| --- | --- | --- | --- | --- | --- |
+| 100 | 7.0 | 5% less | **12% more** | 3% more | **13% more** |
+| 100 | 6.8 | 15% less | **10% more** | **19% more** | **11% more** |
+| 1000 | 7.0 | 11% less | 11% less | 20% less | 10% less |
+| 1000 | 6.8 | the same | 17% less | 17% less | 19% less |
+| 2500 | 7.0 | 1% less | 6% less | 14% less | 5% less |
+| 2500 | 6.8 | the same | 10% less | 16% less | 10% less |
+| 5000 | 7.0 | 3% less | 5% less | 16% less | 6% less |
+| 5000 | 6.8 | 6% more | 4% less | 13% less | 7% less |
+| 5000, not busy all the time | 7.0 | 8% more | 8% more | 3% more | the same |
+| 5000, not busy all the time | 6.8 | **10% more** | 1% more | the same | 4% more |
 
-With 100 connections one round differed from the next by up to 30%, more than the servers from each other. Thousands of busy connections cost more here than by hand; a program that needs the last bit there should not use a batch.
+These are numbers of the C part. The same server written in Pion, as `examples/echo` is:
+
+| Connections | Linux | `recv`, `Uring` | `recv`, `Epoll` | `recv_all`, `Uring` | `recv_all`, `Epoll` |
+| --- | --- | --- | --- | --- | --- |
+| 1000 | 7.0 | 6% less | 7% less | 20% less | 3% less |
+| 1000 | 6.8 | 1% less | 14% less | 14% less | 13% less |
+| 5000 | 7.0 | 2% more | 1% less | 14% less | the same |
+| 5000 | 6.8 | 2% more | 3% less | 9% less | 3% less |
+| 5000, not busy all the time | 7.0 | **13% more** | **15% more** | 4% more | **10% more** |
+| 5000, not busy all the time | 6.8 | 9% more | **12% more** | 6% more | 6% more |
+
+One round differed from the next by 10 to 20%, with 100 connections by more, so a few percent mean nothing. With a single
+connection the difference was smaller than that. So with many connections and the processor at its limit, `recv` costs
+about what the loop by hand does, and `recv_all` with `Uring` less. With 100 connections, or with time to spare, a batch
+mostly uses more. Between 6.8 and 7.0 the kernel changed how much io_uring reads at once (6.14 or so); the library works
+differently on each side of that, and nothing in between was measured.
 
 5000 clients at once, all of whom talk without a pause: until the last one had its first answer.
 
-| | `Uring` | `Epoll` | By hand |
-| --- | --- | --- | --- |
-| All connected, then all begin to talk | 0.11 s | 0.10 s | 0.10 s |
-| 1000 are talking, 4000 more come; 64 `accept` under way | 0.13 s | 0.14 s | 0.20 s |
-| The same with one `accept` under way | 0.88 s | 1.00 s | |
+| | Linux | `recv`, `Uring` | `recv`, `Epoll` | `recv_all`, `Uring` | `recv_all`, `Epoll` | By hand |
+| --- | --- | --- | --- | --- | --- | --- |
+| All connected, then all begin to talk | 7.0 | 0.09 s | 0.09 s | 0.07 s | 0.08 s | 0.09 s |
+| All connected, then all begin to talk | 6.8 | 0.09 s | 0.09 s | 0.11 s | 0.08 s | 0.09 s |
+| 1000 are talking, 4000 more come; 64 `accept` under way | 7.0 | 0.12 s | 0.13 s | 0.11 s | 0.13 s | 0.17 s |
+| 1000 are talking, 4000 more come; 64 `accept` under way | 6.8 | 0.22 s | 0.18 s | 0.24 s | 0.17 s | 0.28 s |
+| The same, written in Pion | 7.0 | 0.12 s | 0.13 s | 0.11 s | 0.13 s |  |
+| The same, written in Pion | 6.8 | 0.21 s | 0.15 s | 0.18 s | 0.14 s |  |
+| The same in C with one `accept` under way | 7.0 | 1.40 s | 0.80 s |  |  |  |
+| The same in C with one `accept` under way | 6.8 | 0.79 s | 0.76 s |  |  |  |
 
-Processor time for one read of 4 KB at a random place, in µs (range over the three machines):
+Processor time for one read of 4 KB at a random place, in µs (range over three machines, Linux 7.0):
 
 | | `pread` | `Uring` | `Epoll` |
 | --- | --- | --- | --- |
@@ -250,8 +320,8 @@ Processor time for one read of 4 KB at a random place, in µs (range over the th
 | `direct`, one at a time | 6 to 11 | 6 to 11 | 20 to 31 |
 | `direct`, 32 at a time | 9 to 10 | 3.5 to 4.2 | 27 to 29 |
 
-Reading a file from front to back is no faster with io_uring. These are numbers of the C part; the Pion side adds a little
-to each operation.
+Reading a file from front to back is no faster with io_uring. The numbers for reading are those of the C part;
+the Pion side adds a little to each operation.
 
 On Windows and macOS nothing about speed has been measured at all. What was checked there is that it works: the test suite
 runs on GitHub's Windows Server 2025 and macOS 15 machines, for every change, and ran on a Mac with macOS 27.3. For iOS the

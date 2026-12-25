@@ -1,7 +1,8 @@
-///| An echo server, written twice against the same `Io`: a task for each client (simple, for hundreds), and one batch
-///| (one thread, for thousands). It says what it runs on and serves until it is stopped.
+///| An echo server, written three times against the same `Io`: a task for each client (simple, for hundreds), one batch
+///| (one thread, for thousands), and a batch with one standing receive for each client (less work for the processor).
+///| It says what it runs on and serves until it is stopped.
 ///|
-///|   pionc run packages/aio/examples/echo -- [auto|uring|epoll|threads|single] [tasks|batch] [port]
+///|   pionc run packages/aio/examples/echo -- [auto|uring|epoll|threads|single] [tasks|batch|standing] [port]
 ///|   nc 127.0.0.1 7000
 
 import "aio"
@@ -50,10 +51,10 @@ fn echo(io : aio::Io, c : aio::Conn) -> Unit {
   io.close(c)
 }
 
-fn serve_batch(io : aio::Io, l : aio::Listener) -> aio::IoError {
+fn serve_batch(io : aio::Io, l : aio::Listener, standing : Bool) -> aio::IoError {
   match io.batch(ops=CLIENTS + DOORS) {
     Ok(b) => {
-      let why = match batch_loop(io, b, l) {
+      let why = match if standing { standing_loop(io, b, l) } else { batch_loop(io, b, l) } {
         Ok(_) => aio::IoError::Closed
         Err(e) => e
       }
@@ -115,6 +116,88 @@ fn batch_loop(io : aio::Io, b : aio::Batch, l : aio::Listener) -> Result[Unit, a
   Ok(())
 }
 
+/// What is under way for each client; its place here is the tag of its operations.
+struct Clients {
+  sending : Array[Int]
+  receiving : Array[Bool]
+  free : Array[Int]
+}
+
+fn Clients::add(self : Clients) -> Int {
+  match self.free.pop() {
+    Some(who) => {
+      self.receiving[who] = true
+      who
+    }
+    None => {
+      self.sending.push(0)
+      self.receiving.push(true)
+      self.sending.length() - 1
+    }
+  }
+}
+
+/// Closes the connection after the last event it brings: a client may have finished while answers are still on their way.
+fn Clients::settle(self : Clients, io : aio::Io, c : aio::Conn, who : Int) -> Unit {
+  if !self.receiving[who] && self.sending[who] == 0 {
+    io.close(c)
+    self.free.push(who)
+  }
+}
+
+fn standing_loop(io : aio::Io, b : aio::Batch, l : aio::Listener) -> Result[Unit, aio::IoError] {
+  let all = Clients::{ sending: [], receiving: [], free: [] }
+  for _ in 0..<DOORS {
+    let _ = b.accept(l)?
+  }
+  while true {
+    for d in b.wait()? {
+      let who = d.tag.to_int()
+      match d.event {
+        aio::Event::Accepted(_, Ok(c)) => {
+          let who = all.add()
+          if b.recv_all(c, tag=who.to_int64()) is Err(_) {
+            all.receiving[who] = false
+            all.settle(io, c, who)
+          }
+          let _ = b.accept(l)?
+        }
+        aio::Event::Accepted(_, Err(e)) => {
+          if !e.busy() {
+            return Err(e)
+          }
+          let _ = b.timer(50L)?
+        }
+        aio::Event::Elapsed(_) => {
+          let _ = b.accept(l)?
+        }
+        aio::Event::Received(c, buf, Ok(n)) if n > 0 => {
+          if b.send(c, move buf, len=n, tag=d.tag) is Ok(_) {
+            all.sending[who] = all.sending[who] + 1
+          } else {
+            io.close(c) // the receive ends with `Closed`
+          }
+        }
+        aio::Event::Received(c, _, _) => {
+          // The client has finished, or was lost: the last event of its receive.
+          all.receiving[who] = false
+          all.settle(io, c, who)
+        }
+        aio::Event::Sent(c, buf, sent) => {
+          b.free(move buf)
+          all.sending[who] = all.sending[who] - 1
+          if sent is Err(_) {
+            io.close(c)
+          }
+          all.settle(io, c, who)
+        }
+        _ => ()
+      }
+    }
+  }
+  Ok(())
+}
+
 fn name_of(b : aio::Backend) -> String {
   match b {
     aio::Backend::Auto => "auto"
@@ -146,7 +229,7 @@ fn run(w : World) -> Result[Unit, aio::IoError] {
   let how = at(2, "batch")
   let on = name_of(info.backend) + (if info.reason == "" { "" } else { " (" + info.reason + ")" })
   io_println(w, "echo on 127.0.0.1:" + io.port(l)?.to_string() + ", " + how + ", " + on)
-  let why = if how == "tasks" { serve(io, l) } else { serve_batch(io, l) }
+  let why = if how == "tasks" { serve(io, l) } else { serve_batch(io, l, how == "standing") }
   io_println(w, "stopped: " + why.message())
   io.shutdown()
 }

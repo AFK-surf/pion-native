@@ -274,6 +274,18 @@ static int64_t do_accept(slot *s, task *t, int64_t deadline) {
   unpin(si);
   return r;
 }
+/* What is there; -EAGAIN: nothing. */
+static int32_t recv_now(int fd, uint8_t *p, int32_t len) {
+  int n = recv(sock_of(fd), (char *)p, len, 0);
+  return n < 0 ? last_error() : n;
+}
+/* A receive of no bytes ends when there are some, and holds no buffer until then. */
+static int32_t until_readable(slot *s, task *t) {
+  single o;
+  int32_t e = single_new(&o, 0);
+  if (!e) e = single_end(&o, start_recv(s->fd, NULL, 0, &o.ov), s, t, FOREVER);
+  return e == AGAIN ? 0 : e;
+}
 static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline) {
   for (;;) {
     if (take_cancel(t)) return CANCELED;
@@ -449,7 +461,7 @@ static void port_start(batch *b, int32_t i) {
   switch (o->kind) {
     case PION_AIO_ACCEPT: ok = start_accept(o->s, o->fd, &o->addr, &o->ov); break; /* a connect's address and this never meet */
     case PION_AIO_CONNECT: ok = start_connect(o->fd, &o->addr, o->addr_len, &o->ov); break;
-    case PION_AIO_RECV: ok = start_recv(o->s->fd, op_ptr(b, o), o->len, &o->ov); break;
+    case PION_AIO_RECV: ok = start_recv(o->s->fd, o->all ? NULL : op_ptr(b, o), o->all ? 0 : o->len, &o->ov); break;
     case PION_AIO_SEND: ok = start_send(o->s->fd, op_ptr(b, o), o->len - o->done, &o->ov); break;
     default:
       o->ov.Offset = (DWORD)(o->at + o->done);

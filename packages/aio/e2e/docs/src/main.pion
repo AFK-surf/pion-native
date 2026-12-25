@@ -41,7 +41,7 @@ fn packages() -> Array[Package] {
     },
     Package::{
       name: "ffmpeg",
-      files: [("ffmpeg.pion", "FFmpeg"), ("input.pion", "Saying what an input is"), ("bsf.pion", "Changing packets while copying")],
+      files: [("ffmpeg.pion", "FFmpeg"), ("input.pion", "Saying what an input is"), ("bsf.pion", "Changing packets while copying"), ("subs.pion", "Subtitles that are pictures")],
       titles: [
         ("Reader", "Reading: files, bytes, feeds and parts"),
         ("Writer", "Writing: files, tags, subtitles and pictures"),

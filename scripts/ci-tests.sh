@@ -86,6 +86,7 @@ check() {
       ok_json "$PIONC" check --json packages/ffmpeg/examples/cut &&
       ok_json "$PIONC" check --json packages/ffmpeg/examples/outputs &&
       ok_json "$PIONC" check --json packages/ffmpeg/examples/pieces &&
+      ok_json "$PIONC" check --json packages/ffmpeg/examples/burn &&
       ok_json "$PIONC" test --json packages/ffmpeg/examples/remote &&
       ok_json "$PIONC" check --json packages/ffmpeg/e2e/docs &&
       "$PIONC" run packages/ffmpeg/e2e/threads &&

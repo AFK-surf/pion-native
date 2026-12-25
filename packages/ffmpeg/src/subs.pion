@@ -1,0 +1,198 @@
+///| Subtitles that are pictures (PGS, DVD, DVB): read one by one, and given to a filter graph.
+
+extern "C" fn pion_ffmpeg_reader_bitmaps(h : Int64, stream : Int, transfer : Int) -> Int
+extern "C" fn pion_ffmpeg_reader_bitmap(h : Int64, out : Ptr, info : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_filter_bitmap(
+  h : Int64,
+  index : Int,
+  data : Ptr,
+  len : Int64,
+  rects : Int,
+  width : Int,
+  height : Int,
+  start_us : Int64,
+  end_us : Int64,
+) -> Int
+
+/// Code in `FfmpegError::Other` for subtitles that are text (`read_subtitles` reads those).
+pub let NO_BITMAPS : Int = -10015
+
+/// Code in `FfmpegError::Other` when nothing in the input says how large the picture is that the places of subtitles
+/// belong to: neither they nor a video beside them.
+pub let NO_CANVAS : Int = -10016
+
+// Of each rectangle: x, y, width, height and whether it is forced, 8 bytes each.
+let RECT_CELLS : Int = 40
+
+/// What is on the screen from `start_us` until `end_us`: one or more pictures at once.
+pub struct BitmapSubtitle {
+  /// In microseconds, by the clock of the pictures of the same file.
+  pub start_us : Int64
+  /// `None`: the file does not say, and nothing comes after it.
+  pub end_us : Option[Int64]
+  /// The size of the picture that the places below belong to. It may be another one than the video has.
+  pub width : Int
+  pub height : Int
+  pub rects : Array[SubtitleRect]
+}
+
+/// One picture of a subtitle.
+pub struct SubtitleRect {
+  /// Its left upper corner. A damaged or careless file may place it partly outside.
+  pub x : Int
+  pub y : Int
+  pub width : Int
+  pub height : Int
+  /// To be shown also to those who turned subtitles off: a sign, or a language that the film itself translates.
+  pub forced : Bool
+  /// Red, green, blue and alpha, rows from the top, exactly `width * 4` bytes each. The colours are not multiplied
+  /// with alpha.
+  pub rgba : Bytes
+}
+
+/// Reads subtitles that are pictures, one at a time: only one or two are ever in memory. Copies share one native reader.
+pub val struct SubtitleReader {
+  priv handle : Int64
+}
+
+fn subtitle_reader(r : Reader, stream : Option[Int], transfer : Transfer) -> Result[SubtitleReader, FfmpegError] {
+  let index = match stream {
+    Some(i) => if i < 0 { -2 } else { i } // -2 is refused
+    None => -1
+  }
+  let kind = match transfer {
+    Sdr => 0
+    Pq => 1
+    Hlg => 2
+  }
+  let rc = unsafe { pion_ffmpeg_reader_bitmaps(r.handle, index, kind) }
+  if rc < 0 {
+    let _ = r.close()
+    return Err(error_from_status(rc))
+  }
+  Ok(SubtitleReader::{ handle: r.handle })
+}
+
+fn nothing_else() -> ReadOptions {
+  ReadOptions::{ ..read_options(), video: false, audio: false }
+}
+
+/// Opens the subtitles of a film or of a file of their own (`.sup`, `.idx` beside its `.sub`). `stream` is a
+/// `StreamInfo.index`; `None` is the default one of those that are pictures, or else the first. `NO_BITMAPS` when they
+/// are text, `NoStream` when there are none.
+///
+/// `transfer` is what the pictures are to be drawn on. For a film with HDR give its `StreamInfo.transfer`: their white
+/// becomes as bright as white is there, 203 cd/m2, and their colours those of BT.2020; else they would glare.
+pub fn SubtitleReader::open(
+  source : Source,
+  stream : Option[Int] = None,
+  transfer : Transfer = Transfer::Sdr,
+) -> Result[SubtitleReader, FfmpegError] {
+  let r = match source {
+    File(path) => Reader::open(path, nothing_else())?
+    Data(data) => Reader::open_bytes(data, nothing_else())?
+  }
+  subtitle_reader(r, stream, transfer)
+}
+
+/// `open` on an input that the program fetches itself; see `Reader::open_feed`.
+pub fn SubtitleReader::open_feed(
+  feed : Feed,
+  stream : Option[Int] = None,
+  transfer : Transfer = Transfer::Sdr,
+) -> Result[SubtitleReader, FfmpegError] {
+  subtitle_reader(Reader::open_feed(feed, nothing_else())?, stream, transfer)
+}
+
+/// The next subtitle, or `None` when there are no more. It reads on until it knows when this one is over, which most
+/// files say only with the next one. A damaged one is `InvalidData`, and the next call goes on behind it.
+pub fn SubtitleReader::next(self : SubtitleReader) -> Result[Option[BitmapSubtitle], FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let info = unsafe { ptr_alloc(40L) }
+  let n = unsafe { pion_ffmpeg_reader_bitmap(self.handle, cell, info) }
+  let at = fn(i : Int) -> Int64 { unsafe { ptr_read_i64(info, (i * 8).to_int64()) } }
+  let start_us = at(0)
+  let end_us = known(at(1))
+  let width = at(2).to_int()
+  let height = at(3).to_int()
+  let count = at(4).to_int()
+  unsafe { ptr_free(info) }
+  let data = unsafe { ptr_read_ptr(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  if n <= 0L {
+    return if n < 0L { Err(error_from_status(n.to_int())) } else { Ok(None) }
+  }
+  let rects : Array[SubtitleRect] = []
+  let mut pixels = (count * RECT_CELLS).to_int64()
+  for i in 0..<count {
+    let of = fn(k : Int) -> Int { unsafe { ptr_read_i64(data, (i * RECT_CELLS + k * 8).to_int64()) }.to_int() }
+    let size = of(2) * of(3) * 4
+    let rgba = unsafe { bytes_from_ptr(ptr_offset(data, pixels), size) }
+    pixels = pixels + size.to_int64()
+    rects.push(SubtitleRect::{ x: of(0), y: of(1), width: of(2), height: of(3), forced: of(4) != 0, rgba })
+  }
+  unsafe { pion_ffmpeg_free(data) }
+  Ok(Some(BitmapSubtitle::{ start_us, end_us, width, height, rects }))
+}
+
+/// Moves to `pos_us`: the next subtitle is the one that is on then, with the time it really began, or else the first
+/// one after it. To find it this reads from 10 seconds before, and from further back, twice as far each time, while
+/// nothing there says what is on.
+pub fn SubtitleReader::seek(self : SubtitleReader, pos_us : Int64) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_reader_seek(self.handle, pos_us) })
+}
+
+/// Closes the reader; later calls on any copy return `Err(BadHandle)`.
+pub fn SubtitleReader::close(self : SubtitleReader) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_reader_close(self.handle) })
+}
+
+/// Gives a subtitle to an input of the graph, whose size has to be `sub.width` and `sub.height` (`video_input`). The
+/// graph gets a picture that is transparent but for the subtitle, and at its end one without anything, so that
+/// FFmpeg's `overlay` shows it exactly as long as it is on; with `eof_action=pass` the film also ends when it should.
+/// Send the next one whenever `receive` says that the graph needs this input, and `end` when there are no more.
+/// `false` as with `send`.
+pub fn Filter::send_subtitle(self : Filter, sub : BitmapSubtitle, input : Int = 0) -> Result[Bool, FfmpegError] {
+  let head = sub.rects.length() * RECT_CELLS
+  let mut total = head.to_int64()
+  for r in sub.rects {
+    let size = r.rgba.length().to_int64()
+    if r.width <= 0 || r.height <= 0 || size != r.width.to_int64() * r.height.to_int64() * 4L {
+      return Err(FfmpegError::BadArg)
+    }
+    total = total + size
+  }
+  if total > 2147483647L {
+    return Err(FfmpegError::Limit)
+  }
+  let data = Bytes::new(total.to_int())
+  let mut at = head
+  for i in 0..<sub.rects.length() {
+    let r = sub.rects[i]
+    let cells = [r.x, r.y, r.width, r.height, if r.forced { 1 } else { 0 }]
+    for k in 0..<cells.length() {
+      unsafe { ptr_write_i64(bytes_data_ptr(data), (i * RECT_CELLS + k * 8).to_int64(), cells[k].to_int64()) }
+    }
+    r.rgba.blit_to(data, 0, at, r.rgba.length())
+    at = at + r.rgba.length()
+  }
+  let rc = unsafe {
+    pion_ffmpeg_filter_bitmap(
+      self.handle,
+      input,
+      bytes_data_ptr(data),
+      total,
+      sub.rects.length(),
+      sub.width,
+      sub.height,
+      sub.start_us,
+      or_unknown(sub.end_us),
+    )
+  }
+  let _ = data.length()
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(rc == 1)
+  }
+}

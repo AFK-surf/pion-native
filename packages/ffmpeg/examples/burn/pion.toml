@@ -1,0 +1,6 @@
+[package]
+name = "ffmpeg_burn"
+version = "0.1.0"
+
+[dependencies]
+ffmpeg = { path = "../.." }

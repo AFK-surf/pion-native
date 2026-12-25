@@ -35,6 +35,8 @@ extern "C" {
 #define PION_FFMPEG_E_NO_DEPTH    (-10013) // HDR, and the encoder or the pixel format named has less than 10 bits a colour
 #define PION_FFMPEG_E_NO_PASSES   (-10014) // two passes, and the encoder cannot, or not with statistics in a file of the caller's
 #define PION_FFMPEG_E_NO_TEXT     (-10012) // subtitles that are pictures, or that nothing here can read as text
+#define PION_FFMPEG_E_NO_BITMAPS  (-10015) // subtitles that are text where pictures were asked for
+#define PION_FFMPEG_E_NO_CANVAS   (-10016) // subtitles in a file that says no size, neither theirs nor that of a picture
 #define PION_FFMPEG_E_BAD_COVER   (-10011) // the cover is no JPEG or PNG picture
 #define PION_FFMPEG_E_VERSION     (-10010) // a library has another major version than the headers; strerror names it
 
@@ -229,6 +231,18 @@ int64_t pion_ffmpeg_reader_chapters(int64_t h, uint8_t **out);
 // pion_ffmpeg_free). Returns its length, 0 with NULL when there is none.
 int64_t pion_ffmpeg_reader_cover(int64_t h, uint8_t **out);
 
+// Makes a reader that was opened without video and audio read subtitle stream `stream` (-1: the default one, or the
+// first), whose subtitles are pictures (PGS, DVD, DVB, XSUB): E_NO_BITMAPS when they are text. The colours are given as
+// pictures of `transfer` have them (PION_FFMPEG_TRANSFER_*): in HDR white is 203 cd/m2. pion_ffmpeg_reader_seek then goes
+// to what is on at that time; pion_ffmpeg_reader_next gives nothing.
+int32_t pion_ffmpeg_reader_bitmaps(int64_t h, int32_t stream, int32_t transfer);
+// The next subtitle: info[5] = start, end (us; UNKNOWN = the input ends without saying), width and height of the canvas
+// that places are in, number of rectangles. `*out` (free it with pion_ffmpeg_free) holds x, y, width, height and whether
+// it is forced (int64) of each, then their pictures, RGBA with 4 bytes a pixel. Returns its length, 0 at the end. It reads
+// on to the subtitle after that, which may take long; a close from another thread ends it. After AVERROR_INVALIDDATA, for
+// one that is damaged, the next call goes on behind it.
+int64_t pion_ffmpeg_reader_bitmap(int64_t h, uint8_t **out, int64_t *info);
+
 // The text of subtitle stream `stream` (-1: the default one, or the first) of a file, or of `data` when `path` is
 // NULL, which is read to its end for that. `*out` (free it with pion_ffmpeg_free) holds start and end (int64, us) of
 // each cue, then for each its plain text and the same with the codes of ASS (`{\\i1}`), empty when it has none; UTF-8
@@ -379,6 +393,10 @@ int32_t pion_ffmpeg_filter_video(int64_t h, int32_t index, const uint8_t *rgba, 
 // `samples` per channel, 0 = as many as `len` holds; else both have to agree.
 int32_t pion_ffmpeg_filter_audio(int64_t h, int32_t index, const uint8_t *pcm, int64_t len, int32_t samples, int32_t rate,
                                  int32_t channels, int64_t pts_us);
+// Gives a subtitle as pion_ffmpeg_reader_bitmap does (`rects` of them in `data`) to video input `index`, whose size has to
+// be that of its canvas: it is on from `start_us` until `end_us` (UNKNOWN: for good) or the next one. Returns as above.
+int32_t pion_ffmpeg_filter_bitmap(int64_t h, int32_t index, const uint8_t *data, int64_t len, int32_t rects, int32_t width,
+                                  int32_t height, int64_t start_us, int64_t end_us);
 // No more comes to input `index`.
 int32_t pion_ffmpeg_filter_end(int64_t h, int32_t index);
 // The next frame out, as pion_ffmpeg_reader_next gives it. 0 with info[0] = 0 at the end, or with

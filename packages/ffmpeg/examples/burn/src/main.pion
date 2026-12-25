@@ -1,0 +1,133 @@
+///| Draws subtitles that are pictures (Blu-ray, DVD, DVB) into a film, for players that cannot show them.
+///|
+///|   pionc run packages/ffmpeg/examples/burn -- IN SUBTITLES OUT.mp4 [ENCODER]
+///|
+///| SUBTITLES is a file (`.sup`, `.idx`), or `-` for those in IN itself. ENCODER is the usual one for MP4 unless given;
+///| a film with HDR stays one and needs an encoder with 10 bits (`libx265`, `hevc_videotoolbox`, `hevc_nvenc`).
+
+import "ffmpeg"
+
+fn some[T](o : Option[T], what : String) -> T {
+  match o {
+    Some(v) => v
+    None => panic(what)
+  }
+}
+
+fn burn(from : String, subtitles : String, to : String, encoder : String) -> Result[Int, ffmpeg::FfmpegError] {
+  let options = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), hdr: ffmpeg::Hdr::Keep }
+  let mut r = ffmpeg::Reader::open(from, options)?
+  let film = r.info()?
+  let v = film.streams[some(film.video, "no video in " + from)]
+  let pixels = if v.hdr { ffmpeg::Pixels::Rgba16 } else { ffmpeg::Pixels::Rgba8 }
+  if v.hdr { // it is only known now, and 8 bits are not enough for it
+    r.close()?
+    r = ffmpeg::Reader::open(from, ffmpeg::ReadOptions::{ ..options, pixels })?
+  }
+
+  let source = ffmpeg::Source::File(if subtitles == "-" { from } else { subtitles })
+  let s = ffmpeg::SubtitleReader::open(source, transfer=v.transfer)?
+  let mut next = s.next()?
+  // Their pictures belong on one of this size, which is not always the film's: 720p made of a Blu-ray, or black bars
+  // cut off. So they are fitted to its width and stand on its lower edge.
+  let first = match next {
+    Some(sub) => sub
+    None => panic("the subtitles are empty")
+  }
+  // `scale` mixes the black of what is transparent into the edges, so they are multiplied by their alpha meanwhile. The
+  // slim builds of `bundled/` lack the two filters for that.
+  let fitted = if first.width == v.width {
+    "null"
+  } else {
+    "premultiply=inplace=1,scale=\{v.width}:-1,unpremultiply=inplace=1"
+  }
+  // `overlay` blends in these formats: no colour is halved in size, and HDR keeps its 10 bits (FFmpeg 6.1 or later).
+  let format = if v.hdr { "yuv444p10" } else { "gbrp" }
+  let f = ffmpeg::Filter::open(
+    "[sub]\{fitted}[fitted];[in][fitted]overlay=x=0:y=H-h:eof_action=pass:format=\{format}",
+    [
+      ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den, pixels=pixels),
+      ffmpeg::video_input(first.width, first.height, v.fps_num, fps_den=v.fps_den, label="sub"),
+    ],
+    pixels=pixels,
+  )?
+
+  let video = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(v.width, v.height, 0),
+    fps_num: v.fps_num,
+    fps_den: v.fps_den,
+    encoder,
+    pixels,
+    transfer: v.transfer,
+    light: v.light,
+    bit_rate: v.width.to_int64() * v.height.to_int64() * 4L,
+  }
+  let audio = match film.audio {
+    Some(i) => {
+      let a = film.streams[i]
+      Some(ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(a.sample_rate, a.channels), encoder: "aac", bit_rate: 160000L })
+    }
+    None => None
+  }
+  let w = ffmpeg::Writer::create(to, Some(video), audio)?
+  let mut drawn = 0
+  let mut open = true
+  let mut begun = false
+  while open {
+    match f.receive()? {
+      Out(Video(p)) => {
+        if !begun && p.pts_us > 0L { // sound often starts a little earlier: no black until the first picture then
+          let _ = w.write_video_at(p.rgba, 0L)?
+        }
+        begun = true
+        let _ = w.write_video_at(p.rgba, p.pts_us)?
+      }
+      Out(Audio(_)) => ()
+      Needs(1) => { // the graph asks for the next subtitle when it gets to where the last one ends
+        match next {
+          Some(sub) => {
+            let _ = f.send_subtitle(sub, input=1)?
+            drawn = drawn + 1
+            next = s.next()?
+          }
+          None => f.end(input=1)?
+        }
+      }
+      Needs(_) =>
+      match r.read_frame()? {
+        Some(Audio(a)) => w.write_audio(a.pcm)?
+        Some(frame) => {
+          let _ = f.send(frame)?
+        }
+        None => f.end()?
+      }
+      End => {
+        open = false
+      }
+    }
+  }
+  w.finish()?
+  w.close()?
+  f.close()?
+  s.close()?
+  r.close()?
+  Ok(drawn)
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() < 4 {
+    io_eprintln(world, "usage: burn IN SUBTITLES|- OUT.mp4 [ENCODER]")
+    return 2
+  }
+  match burn(args[1], args[2], args[3], if args.length() > 4 { args[4] } else { "" }) {
+    Ok(drawn) => {
+      io_println(world, "\{args[3]}: \{drawn} subtitles")
+      0
+    }
+    Err(e) => {
+      io_eprintln(world, "failed: " + e.message())
+      1
+    }
+  }
+}

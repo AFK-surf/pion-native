@@ -30,6 +30,8 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 | Read and write subtitle files | `read_subtitles`, `write_subtitles` |
 | Subtitles in a video that viewers turn on and off | A film that is there: `remux` with a `Track`. One being written: `SubtitlesConfig` |
 | Subtitles or text drawn into the picture | The filters `subtitles` and `drawtext` in a `Filter` |
+| Subtitles of a Blu-ray or DVD, which are pictures, drawn into the film | `SubtitleReader`, `Filter::send_subtitle`: a whole program is in [`examples/burn`](examples/burn/src/main.pion) |
+| Those subtitles one by one, as pictures with times | `SubtitleReader` |
 | HDR: turn it into SDR, or keep it | Reading: `ReadOptions.hdr`. Writing: `VideoConfig.transfer` and `VideoConfig.light` |
 | Encode and decode in hardware | `VideoConfig.encoder` (`h264_videotoolbox`, for one); `ReadOptions.hardware` |
 | A file of about a given size | Two passes: `Writer::measure` |
@@ -48,7 +50,7 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 
 - Recording from cameras, microphones and the screen
 - Playing: sound on a loudspeaker, pictures on a screen (in work)
-- Subtitles that are pictures (PGS of Blu-ray, DVD, DVB) drawn into the picture, and closed captions, which lie within the data of the pictures (in work); the first can be copied as they are
+- Closed captions, which lie within the data of the pictures (in work)
 - Information on each packet and each frame (in work)
 - Data handed to the program while it is encoded, to go straight to a web page, for one (in work)
 - Pictures that stay in the graphics card's memory from decoding through scaling to encoding
@@ -439,7 +441,7 @@ for m in burnt.missing_text()? {
 ## Behaviour
 
 - **Reader**: `Reader::open` (a file) or `open_bytes` (a copy of the bytes) decodes the best video and the best audio stream, or only one of them, or those that `video_stream` and `audio_streams` list (up to 32 of sound). One that is listed and not there is `NoStream`. Frames come in the order the input holds them, with times from its start. `seek` goes to any time, not only to keyframes: the next picture is the one shown then.
-- **Pictures** are RGBA, converted with the matrix and range the stream names; without one, BT.709 from 720 lines up and BT.601 below. HDR (PQ and HLG) comes as SDR, for sRGB screens: up to about 100 cd/m2 as bright as it was, HDR's white (203 cd/m2) at 90 % of full, highlights squeezed in above, and colours that SDR does not have paler. The peak is the one the file names, else 1,000 cd/m2. `hdr: ffmpeg::Hdr::Keep` in `ReadOptions` gives the colours as they are stored, as every version before 0.5.0 did: for programs that convert them themselves. `StreamInfo.hdr` tells what the source is. Dolby Vision is read without its own data, so profile 5, which has no picture for others, has wrong colours; HDR10+ is read as HDR10. The conversion takes time, on top of decoding (about 15 to 40 ms for a picture of 1920 x 1080 on one core): ask for a smaller size where you need no more, since it comes after scaling. `ReadOptions.upright` (and `upright=true` of `picture_at`) gives them as players show them: turned and mirrored as the recording says, with square pixels (the side that is too short for that gets longer; above the limit the other one gets shorter); `Reader::info` then tells that size and a `rotation` of 0. A photo says so in its EXIF data, which is followed too, but `info` does not know it beforehand. It is off by default: a program that turns pictures by `StreamInfo.rotation` itself would turn them twice. Turned at an angle that is no quarter, they are left as they are, and `rotation` says it.
+- **Pictures** are RGBA, converted with the matrix and range the stream names; without one, BT.709 from 720 lines up and BT.601 below. HDR (PQ and HLG) comes as SDR, for sRGB screens: up to about 100 cd/m² as bright as it was, HDR's white (203 cd/m²) at 90 % of full, highlights squeezed in above, and colours that SDR does not have paler. The peak is the one the file names, else 1,000 cd/m². `hdr: ffmpeg::Hdr::Keep` in `ReadOptions` gives the colours as they are stored, as every version before 0.5.0 did: for programs that convert them themselves. `StreamInfo.hdr` tells what the source is. Dolby Vision is read without its own data, so profile 5, which has no picture for others, has wrong colours; HDR10+ is read as HDR10. The conversion takes time, on top of decoding (about 15 to 40 ms for a picture of 1920 x 1080 on one core): ask for a smaller size where you need no more, since it comes after scaling. `ReadOptions.upright` (and `upright=true` of `picture_at`) gives them as players show them: turned and mirrored as the recording says, with square pixels (the side that is too short for that gets longer; above the limit the other one gets shorter); `Reader::info` then tells that size and a `rotation` of 0. A photo says so in its EXIF data, which is followed too, but `info` does not know it beforehand. It is off by default: a program that turns pictures by `StreamInfo.rotation` itself would turn them twice. Turned at an angle that is no quarter, they are left as they are, and `rotation` says it.
 - **Deep colour and HDR out**: `pixels: ffmpeg::Pixels::Rgba16`, in `ReadOptions`, `VideoConfig`, `video_input` and `Filter::open`, each for itself, gives and takes pictures with 16 bits a colour (8 bytes a pixel). Choose it all the way: where one step has 8 bits and the next 16, FFmpeg's filters convert with an error of up to one or two steps of 8 bits. The encoder then writes 10 bits where it can; H.264 with 10 bits is shown by few players, so name `pixel_format: "yuv420p"` for that one. To write HDR, say so with `VideoConfig.transfer`: a film read with `Hdr::Keep` and written with the `StreamInfo.transfer` it had stays the HDR10 or HLG it was. Nothing is converted by it: pictures of SDR do not become HDR. An encoder without 10 bits is refused (`NO_DEPTH`). `StreamInfo.light` tells how bright a film gets (MaxCLL, MaxFALL) and what screen it was made on, and `VideoConfig.light` writes the same: pass it on, or televisions have to guess. Nothing is measured: after a change of brightness, or for pictures made by the program, give your own numbers or `None`. Matroska, WebM, MP4 and MOV keep it. In MPEG-TS and bare HEVC files it is only within the pictures, so there `StreamInfo.light` is known once the first one was read, and it is written only with FFmpeg 7.1 or later and an encoder that puts it there (`libx264`, `libx265`, `libsvtav1`).
 - **Two passes**, for a file of a given size: `Writer::measure(stats, video)` takes all pictures once and writes only how hard they are to encode, to the file `stats`; then write the film with the same `video` and `measured: stats`. The encoder has to be named, and `bit_rate` given. One pass guesses, and in a test whose second half was the hard one `mpeg4` and `mpeg2video` missed the size by about 20 %, with two passes by 3 %. Where the quality matters and not the size, one pass with `crf` does as well in half the time. `libx264`, `libx265`, `libvpx`, `libvpx-vp9`, `libaom-av1`, `mpeg4`, `mpeg2video` and `mpeg1video` can do it; others are refused (`NO_PASSES`), hardware too. `libx264` and `libx265` put a second file beside `stats`, so use a folder of your own and remove it afterwards.
 - **Sound** is 16-bit PCM, and with `sample_format: ffmpeg::SampleFormat::F32` 32-bit floats: in `ReadOptions`, `AudioConfig`, `audio_input` and `Filter::open`, each for itself, so choose it all the way. Nothing louder than full scale is then cut off between two steps, and 24-bit recordings keep their quiet parts. What is written in the end depends on the encoder: `aac` takes floats, `flac` gets 24 bits, WAV needs `pcm_s24le` or `pcm_f32le` for more than 16.
@@ -466,7 +468,7 @@ for m in burnt.missing_text()? {
   - Not in the browser. `Remuxer` takes files only.
 - **Feed**: here FFmpeg connects to nobody, so whom to ask stays the program's own decision. A playlist in a feed is refused as it is from memory: [`ffmpeg_stream`](../ffmpeg_stream) plays HLS and DASH in the same way. The size has to be known. `Reader::open_feed`, `read_frame` and `seek` wait for the serving thread: never call them on that thread, nor on one that must not wait. When the thread is gone or stuck, they fail with `FEED_TIMEOUT` once nothing they asked for came for `timeout_ms` (30 s unless given; any wanted byte starts that time again); after `Feed::fail` at once with `FEED_FAILED`. What fails so is never taken for the end of the film, and the reader stays failed. Not in the browser.
 - **Parts**: for an input that comes from the first byte to the last and whose size nobody knows, as the segments of a stream one behind the other: `Parts::give` takes the pieces, `Reader::open_parts` reads them (MPEG-TS, fragmented MP4, ADTS, MP3, and with `input` data without a header). It never waits, so look at `Parts::waiting` to keep the memory within bounds; the `Bell` rings when a piece is used up. `seek` only goes forward there, and `info` knows no duration. `ffmpeg_stream` is made of these.
-- **Not there**: subtitles that are pictures (PGS, DVD, DVB) as text (they can be copied).
+- **Not there**: the text of subtitles that are pictures (PGS, DVD, DVB), since nothing here recognizes characters. They can be [drawn into the film and read as pictures](#subtitles-that-are-pictures-subtitlereader), and copied as they are.
 
 ### Copying without encoding (`Remuxer`, `remux`)
 
@@ -586,6 +588,39 @@ let w = ffmpeg::Writer::open("out/film.m3u8", hls)?
 - **Every piece counts**: one that could not be opened, written or closed (a full disk, say) is an error of the next `write_*` or of `finish`. So is one that is whole but could not be renamed (`hls_flags=temp_file` and others write `<name>.tmp` first), at the latest in `finish`: a playlist gets another chance with each piece. FFmpeg's `hls` and `dash` themselves go on without a word; with their option `ignore_io_errors` that is so here too. Pieces that are there already stay.
 - In pieces of MPEG-TS, use H.264, HEVC or MPEG-2. `mpeg4` needs `hls_segment_type=fmp4`: FFmpeg leaves its headers out of the `.ts` files, and nothing plays them.
 - Reading a playlist, FFmpeg goes on behind a piece that is missing, with a line in its log; only when none can be opened is it an error. And its `dash` reader finds the pieces of a relative path only when that has no folder in it: give the whole path.
+
+### Subtitles that are pictures (`SubtitleReader`)
+
+Those of Blu-rays (PGS), DVDs and DVB broadcasts are small pictures with times and places, no text. This reads them one at a time and puts them into a film for players that cannot show them:
+
+```pion
+let s = ffmpeg::SubtitleReader::open(ffmpeg::Source::File("film.mkv"))? // or a .sup, or the .idx of a DVD
+let f = ffmpeg::Filter::open(
+  "[in][sub]overlay=eof_action=pass:format=gbrp",
+  [ffmpeg::video_input(1920, 1080, 24), ffmpeg::video_input(1920, 1080, 24, label="sub")],
+)?
+// Whenever `f.receive()` says `Needs(1)`:
+match s.next()? {
+  Some(sub) => {
+    let _ = f.send_subtitle(sub, input=1)?
+  }
+  None => f.end(input=1)?
+}
+```
+
+[`examples/burn`](examples/burn/src/main.pion) is the whole program, with sound, HDR and subtitles of another size than the film: `pionc run examples/burn -- in.mkv film.sup out.mp4`.
+
+- **What comes**: `next` gives what is on from `start_us` to `end_us`, with one or more rectangles at once. `rgba` has rows of exactly `width * 4` bytes, and colours that are not multiplied with alpha. `end_us` is `None` only for a last one that nothing ends. DVB broadcasts name a time after which one goes at the latest; FFmpeg's own encoder writes 30 s.
+- **Places** belong to a picture of `width` by `height`, which the subtitles name, not always the size of the video. Those that name none (some DVDs) get that of the video in the same file; without one it is `Other(NO_CANVAS)`.
+- **Which ones**: without `stream`, the default one of those that are pictures, or else the first of them. Is there only text, it is `Other(NO_BITMAPS)`, and `NoStream` when there are no subtitles at all.
+- **Times** are by the same clock as the pictures that a `Reader` gives of that file. In a file with nothing but subtitles they are as written there, so that a `.sup` or `.idx` fits the film it was made for.
+- **`seek`** makes `next` begin with the subtitle that is on at that time, with its real start. For that it reads from 10 seconds before, and as long as nothing there says what is on, from twice as far back each time, down to the beginning.
+- **Damage** is an error (`InvalidData`), also where FFmpeg only logs it and goes on. The next `next` goes on behind it. It comes before the subtitle that was on by then, which waits for its end and still comes.
+- **HDR**: with `transfer` (that of the film, from `StreamInfo`) the colours are converted from BT.709 to BT.2020 and to PQ or HLG, with white at 203 cd/m² as BT.2408 has it. Read the film with `Hdr::Keep` and `Rgba16`, and let `overlay` work in `format=yuv444p10`: outside the subtitles the film then stays the same to 1 of 1024 steps. FFmpeg knows that format there from 6.1 on. Before, `yuv422p10` is the best it has, which changes hard edges between colours by up to 9 of 1024 all over the picture.
+- **`eof_action=pass`** ends the film with its last picture. Without it `overlay` repeats that picture once more where a subtitle ends or begins later than the film.
+- **Same as `ffmpeg`**: `ffmpeg -filter_complex overlay` (7.1) gives the same pictures to 1 of 255 steps at the same times, but for three things. It leaves out a subtitle that starts at 0 s in the first picture, it can keep one that ends at the very time of a picture for that picture, and without `eof_action=pass` it adds a picture at the end.
+- **Cost**: other streams are passed over without decoding. Opening a Matroska file of 1 GB (400 s) took 12 ms at most and reading all its 134 subtitles 0.8 to 1.0 s, on a busy 8-core x86_64 Linux machine with the file in memory: the file is read once from end to end.
+- **Limits**: no text comes out of them, that needs a program for character recognition. FFmpeg does not cut PGS pictures where the disc asks for that (rare), so they show whole. A DVB stream that carries several services in one gives them all together, as with `ffmpeg`. An `.idx` needs its `.sub` beside it, so it opens as `File` only. `send_subtitle` leaves out what lies outside the picture; `ffmpeg` leaves out that whole rectangle.
 
 ## Safety
 

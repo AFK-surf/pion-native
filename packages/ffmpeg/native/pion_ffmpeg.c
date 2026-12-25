@@ -434,6 +434,8 @@ const char *pion_ffmpeg_version(void) { return av_version_info(); }
 const char *pion_ffmpeg_license(void) { return avformat_license(); }
 void pion_ffmpeg_free(void *p) { free(p); }
 
+static int bsf_why(int32_t code, char *buf, size_t cap); // pion_ffmpeg_bsf.h
+
 void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     const char *own = NULL;
     if (buf == NULL || cap <= 0) {
@@ -467,6 +469,11 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_SCRIPT: own = "an AviSynth script: to open it is to run it"; break;
     case PION_FFMPEG_E_MP4_ONLY: own = "only MP4 and MOV can hide a beginning or have their index first"; break;
     case PION_FFMPEG_E_HIDE_LATER: own = "only the first clip can hide its beginning"; break;
+    case PION_FFMPEG_E_BSF_REFUSED: own = "a bitstream filter that is not allowed"; break;
+    case PION_FFMPEG_E_BSF_MISSING: own = "this FFmpeg build has no such bitstream filter"; break;
+    case PION_FFMPEG_E_BSF_OPTION: own = "unknown option of a bitstream filter, or a value it cannot have"; break;
+    case PION_FFMPEG_E_BSF_STREAM: own = "a bitstream filter without a stream it can work on"; break;
+    case PION_FFMPEG_E_BSF_FAILED: own = "a bitstream filter failed"; break;
     case PION_FFMPEG_E_CONTAINER: own = "the output container cannot hold a chosen stream"; break;
     case PION_FFMPEG_E_EMPTY: own = "nothing to write: no packet lies in the range, or no subtitle shows any text"; break;
     case PION_FFMPEG_E_NO_TIMES: own = "the input's packets lack the times a copy needs"; break;
@@ -479,6 +486,9 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_JOIN_HEADER: own = "an input's codec headers differ from the first one's"; break;
     case PION_FFMPEG_E_JOIN_OPEN: own = "a later clip starts at an open GOP's keyframe, no clean break"; break;
     default: break;
+    }
+    if (bsf_why(code, buf, (size_t)cap)) {
+        return;
     }
     if (code == PION_FFMPEG_E_VERSION && wrong_library() >= 0) {
         describe_library(wrong_library(), buf, (size_t)cap);
@@ -7437,6 +7447,9 @@ int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info) {
 #define COPY_MAX_STREAMS 256
 #define FLAC_INFO       34       // bytes of a FLAC STREAMINFO
 
+typedef struct bsf_chain bsf_chain_t;
+typedef struct bsf_rules bsf_rules_t;
+
 typedef struct packets {
     AVPacket **at;
     int n, cap;
@@ -7460,6 +7473,7 @@ typedef struct lane {
     int started, done;
     packets_t held;    // past the end, so far
     packets_t undated; // no dts yet
+    bsf_chain_t *bsf;  // what its packets go through at the very end, or NULL
 } lane_t;
 
 typedef struct clip {
@@ -7509,6 +7523,7 @@ typedef struct remux {
     int n_clips;
     int header, over, complete;
     int own;         // the caller says what the file says of itself, not the inputs
+    bsf_rules_t *bsf;
     AVPacket *cover; // the caller's, until it is written
     AVPacket *pkt;
 
@@ -7523,6 +7538,16 @@ typedef struct remux {
     int64_t shown_us;
     int64_t bytes;
 } remux_t;
+
+// Bitstream filters: pion_ffmpeg_bsf.h, at the end.
+static void bsf_free(bsf_chain_t **chain);
+static void bsf_forget(bsf_rules_t **rules);
+static int32_t bsf_for(const remux_t *m, const AVStream *from, bsf_chain_t **chain);
+static enum AVCodecID bsf_codec(const bsf_chain_t *chain, const AVStream *from);
+static int bsf_describe(const bsf_chain_t *chain, AVStream *to);
+static int32_t bsf_check(const remux_t *m);
+static int bsf_put(remux_t *m, lane_t *lane, AVPacket *pkt);
+static int bsf_finish(remux_t *m);
 
 #if defined(_WIN32)
 static wchar_t *wide(const char *s) {
@@ -7641,6 +7666,7 @@ static void close_source(reader_t **r) {
 
 static void track_free(track_t *t) {
     close_source(&t->in);
+    bsf_free(&t->lane.bsf);
     free(t->mem);
     av_packet_free(&t->pkt);
 }
@@ -7658,6 +7684,7 @@ static void remux_free(remux_t *m) {
         drop_held(m, &m->lanes[i].undated);
         free(m->lanes[i].held.at);
         free(m->lanes[i].undated.at);
+        bsf_free(&m->lanes[i].bsf);
     }
     for (int i = 0; i < m->n_clips; i++) {
         av_free(m->clips[i].url);
@@ -7669,6 +7696,7 @@ static void remux_free(remux_t *m) {
     free(m->tracks);
     free(m->lanes);
     free(m->clips);
+    bsf_forget(&m->bsf);
     av_free(m->path);
     av_free(m->temp);
     av_packet_free(&m->cover);
@@ -8282,13 +8310,18 @@ static int copy_params(AVStream *to, const AVStream *from) {
     return rc;
 }
 
-// Makes a stream of the output that takes the packets of `from`. A cover comes without its picture.
-static int add_stream(AVFormatContext *out, const AVStream *from, AVStream **made) {
+// Makes a stream of the output that takes the packets of `from`, or what the filters make of them. A cover comes without
+// its picture.
+static int add_stream(AVFormatContext *out, const AVStream *from, const bsf_chain_t *bsf, AVStream **made) {
     AVStream *to = *made = avformat_new_stream(out, NULL);
     if (to == NULL) {
         return AVERROR(ENOMEM);
     }
     int rc = copy_params(to, from);
+    to->time_base = from->time_base;
+    if (rc >= 0 && bsf != NULL) {
+        rc = bsf_describe(bsf, to);
+    }
     if (rc >= 0) {
         rc = av_dict_copy(&to->metadata, from->metadata, 0);
     }
@@ -8298,16 +8331,15 @@ static int add_stream(AVFormatContext *out, const AVStream *from, AVStream **mad
     }
     // The input container's tag, unless the output's has another one for this codec.
     const struct AVCodecTag *const *tags = out->oformat->codec_tag;
-    enum AVCodecID id = from->codecpar->codec_id;
+    enum AVCodecID id = to->codecpar->codec_id;
     unsigned int other = 0;
-    if (tags != NULL && av_codec_get_id(tags, from->codecpar->codec_tag) != id && av_codec_get_tag2(tags, id, &other)) {
+    if (tags != NULL && av_codec_get_id(tags, to->codecpar->codec_tag) != id && av_codec_get_tag2(tags, id, &other)) {
         to->codecpar->codec_tag = 0;
     }
     if (id == AV_CODEC_ID_HEVC && tags != NULL && to->codecpar->codec_tag == 0 &&
         av_codec_get_id(tags, MKTAG('h', 'v', 'c', '1')) == id) {
         to->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1'); // Apple's players refuse `hev1`, the default
     }
-    to->time_base = from->time_base;
     to->avg_frame_rate = from->avg_frame_rate;
     to->r_frame_rate = from->r_frame_rate;
     to->disposition = from->disposition;
@@ -8320,14 +8352,14 @@ static void lane_init(lane_t *lane, const AVStream *out, int source) {
     lane->last_dts = lane->key_pts = lane->reach = lane->clip_dts = PION_FFMPEG_UNKNOWN;
 }
 
-static int32_t add_lane(remux_t *m, const reader_t *r, int index) {
+static int32_t add_lane(remux_t *m, const reader_t *r, int index, bsf_chain_t **bsf) {
     const AVStream *from = r->fmt->streams[index];
     AVStream *to = NULL;
     AVStream *like = avformat_new_stream(m->like, NULL);
     if (like == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
-    int rc = add_stream(m->fmt, from, &to);
+    int rc = add_stream(m->fmt, from, *bsf, &to);
     if (rc >= 0) {
         rc = copy_params(like, from);
     }
@@ -8336,6 +8368,8 @@ static int32_t add_lane(remux_t *m, const reader_t *r, int index) {
     }
     lane_t *lane = &m->lanes[m->n_lanes++];
     lane_init(lane, to, index);
+    lane->bsf = *bsf;
+    *bsf = NULL;
     lane->cover = is_cover(from);
     for (int i = 0; i < index; i++) {
         const AVStream *st = r->fmt->streams[i];
@@ -8353,8 +8387,8 @@ static int32_t add_lane(remux_t *m, const reader_t *r, int index) {
     return rc < 0 ? status_of(rc) : 0;
 }
 
-// Whether the output container takes the stream: 1, 0.
-static int container_takes(const remux_t *m, const AVStream *st) {
+// Whether the output container takes the stream, or what the filters make of it: 1, 0.
+static int container_takes(const remux_t *m, const AVStream *st, const bsf_chain_t *bsf) {
     const AVOutputFormat *of = m->fmt->oformat;
     if (is_cover(st)) {
         int place = cover_place(of);
@@ -8363,7 +8397,7 @@ static int container_takes(const remux_t *m, const AVStream *st) {
                (place == COVER_PACKET ||
                 (place == COVER_ATTACHMENT && (id == AV_CODEC_ID_MJPEG || id == AV_CODEC_ID_PNG)));
     }
-    enum AVCodecID id = st->codecpar->codec_id;
+    enum AVCodecID id = bsf_codec(bsf, st);
     int takes = avformat_query_codec(of, id, FF_COMPLIANCE_NORMAL); // below 0: it does not know
     if (st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE) {
         return takes != 0;
@@ -8403,13 +8437,15 @@ static int32_t choose_streams(remux_t *m, const reader_t *r) {
         if (!want || (m->own && is_cover(st) && m->which != PION_FFMPEG_COPY_ONLY)) {
             continue;
         }
-        if (!container_takes(m, st) || (!main_type && type != AVMEDIA_TYPE_SUBTITLE)) {
-            if (must) {
-                return PION_FFMPEG_E_CONTAINER;
-            }
+        bsf_chain_t *bsf = NULL;
+        int32_t rc = main_type || type == AVMEDIA_TYPE_SUBTITLE ? bsf_for(m, st, &bsf) : PION_FFMPEG_E_CONTAINER;
+        if (rc == 0) {
+            rc = container_takes(m, st, bsf) ? add_lane(m, r, i, &bsf) : PION_FFMPEG_E_CONTAINER;
+        }
+        bsf_free(&bsf);
+        if (rc == PION_FFMPEG_E_CONTAINER && !must) {
             continue;
         }
-        int32_t rc = add_lane(m, r, i);
         if (rc != 0) {
             return rc;
         }
@@ -8825,11 +8861,15 @@ static int32_t track_open(remux_t *m, track_t *t, const char *url, int64_t mem_l
     if (type != AVMEDIA_TYPE_AUDIO && type != AVMEDIA_TYPE_SUBTITLE) {
         return PION_FFMPEG_E_NO_STREAM;
     }
-    if (!container_takes(m, from)) {
+    st = bsf_for(m, from, &t->lane.bsf);
+    if (st != 0) {
+        return st;
+    }
+    if (!container_takes(m, from, t->lane.bsf)) {
         return PION_FFMPEG_E_CONTAINER;
     }
     from->discard = AVDISCARD_DEFAULT;
-    int rc = add_stream(m->fmt, from, &to);
+    int rc = add_stream(m->fmt, from, t->lane.bsf, &to);
     if (rc < 0) {
         return status_of(rc);
     }
@@ -8923,6 +8963,7 @@ static int32_t forget_length(remux_t *m) {
 
 static int32_t remux_start(remux_t *m) {
     int32_t st = forget_length(m);
+    st = st == 0 ? bsf_check(m) : st;
     for (int i = 0; i < m->n_tracks; i++) {
         const track_t *t = &m->tracks[i];
         int words = t->in->fmt->streams[t->lane.in]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
@@ -9066,6 +9107,19 @@ static int rides(const remux_t *m, const lane_t *lane) {
     return lane != &m->lanes[m->primary] && m->fmt->streams[lane->out]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
 }
 
+static int write_packet(remux_t *m, int stream, AVPacket *pkt) {
+    pkt->stream_index = stream;
+    pkt->pos = -1;
+    int rc = headers_in_band(m, m->fmt->streams[stream], pkt);
+    if (rc >= 0) {
+        rc = av_interleaved_write_frame(m->fmt, pkt); // takes the packet, also when it fails
+    }
+    if (rc >= 0 && m->fmt->pb->error < 0) {
+        rc = m->fmt->pb->error;
+    }
+    return rc;
+}
+
 // Writes `pkt` (output ticks, complete times) and leaves it empty.
 static int put(remux_t *m, lane_t *lane, AVPacket *pkt) {
     const AVStream *out = m->fmt->streams[lane->out];
@@ -9126,16 +9180,7 @@ static int put(remux_t *m, lane_t *lane, AVPacket *pkt) {
         m->shown_us = shown;
     }
     m->wrote += !lane->beside;
-    pkt->stream_index = lane->out;
-    pkt->pos = -1;
-    int rc = headers_in_band(m, out, pkt);
-    if (rc >= 0) {
-        rc = av_interleaved_write_frame(m->fmt, pkt); // takes the packet, also when it fails
-    }
-    if (rc >= 0 && m->fmt->pb->error < 0) {
-        rc = m->fmt->pb->error;
-    }
-    return rc;
+    return lane->bsf != NULL ? bsf_put(m, lane, pkt) : write_packet(m, lane->out, pkt);
 }
 
 // Writes the packets a demuxer gave no dts, as Matroska's does after a seek, in the order they came.
@@ -9470,8 +9515,12 @@ static int finish_file(remux_t *m) {
             return PION_FFMPEG_E_EMPTY;
         }
     }
+    int rc = bsf_finish(m);
+    if (rc < 0) {
+        return rc;
+    }
     m->ending = 1;
-    int rc = av_write_trailer(m->fmt);
+    rc = av_write_trailer(m->fmt);
     rc = rc >= 0 && is_cancelled(m) ? AVERROR_EXIT : rc; // moving the index stops without a word
     int64_t size = avio_size(m->fmt->pb);
     m->bytes = size > 0 ? size : 0;
@@ -9560,8 +9609,8 @@ int32_t pion_ffmpeg_remux_step(int64_t h, int32_t budget_ms, int64_t *info) {
     info[1] = m->complete || m->total_us < m->shown_us ? m->shown_us : m->total_us;
     int64_t at = m->fmt->pb != NULL ? avio_tell(m->fmt->pb) : m->bytes;
     info[2] = at > 0 ? at : 0;
-    // A `close` ended this step, between two packets or in the trailer.
-    int closed = (rc == 1 || (rc < 0 && m->ending)) && (a_load64(&s->state) & PION_FFMPEG_ST_CLOSING) != 0;
+    // A `close` ended this step, between two packets (also those that filters made of one) or in the trailer.
+    int closed = (rc == 1 || rc == AVERROR_EXIT || (rc < 0 && m->ending)) && (a_load64(&s->state) & PION_FFMPEG_ST_CLOSING) != 0;
     release(s);
     return closed ? PION_FFMPEG_E_BAD_HANDLE : rc < 0 ? status_of(rc) : rc;
 }
@@ -9582,3 +9631,5 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
     remux_free(unpublish(h, PION_FFMPEG_SLOT_REMUX, &rc));
     return rc;
 }
+
+#include "pion_ffmpeg_bsf.h"

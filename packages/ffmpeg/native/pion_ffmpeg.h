@@ -377,6 +377,12 @@ int32_t pion_ffmpeg_filter_close(int64_t h);
 #define PION_FFMPEG_E_NO_TIMES    (-10043) // packets without the times a copy needs
 #define PION_FFMPEG_E_MP4_ONLY    (-10044) // PION_FFMPEG_CLIP_HIDE or PION_FFMPEG_INDEX_FIRST for another container
 #define PION_FFMPEG_E_HIDE_LATER  (-10045) // PION_FFMPEG_CLIP_HIDE for a clip after the first
+// Bitstream filters. Right after one of these, `strerror` on the same thread names the filter, the option or the stream.
+#define PION_FFMPEG_E_BSF_REFUSED (-10071) // not one of those allowed
+#define PION_FFMPEG_E_BSF_MISSING (-10072) // this FFmpeg build has no such one
+#define PION_FFMPEG_E_BSF_OPTION  (-10073) // no such option, or not that value
+#define PION_FFMPEG_E_BSF_STREAM  (-10074) // no such stream is copied, or the filter does not take it
+#define PION_FFMPEG_E_BSF_FAILED  (-10075) // on a packet, or nothing came out of it, or impossible times
 // An input cannot follow the first one in one file, because of its ...
 #define PION_FFMPEG_E_JOIN_STREAM (-10031) // missing stream
 #define PION_FFMPEG_E_JOIN_CODEC  (-10032) // codec or profile
@@ -409,6 +415,13 @@ int64_t pion_ffmpeg_remux_open(const char *path, int64_t path_len, const char *f
 // of each stream stay. Before the first input. A cover among the listed streams of COPY_ONLY is copied all the same.
 int32_t pion_ffmpeg_remux_describe(int64_t h, const char *text, int64_t text_len, const int64_t *cells,
                                    const uint8_t *cover, int64_t cover_len);
+// Bitstream filters for the copied packets, `n` times which streams and their filters in FFmpeg's words, each with its
+// NUL: "v", "h264_metadata=colour_primaries=9,dump_extra". Streams: "" all, "v" "a" "s" those of a kind, "a:1", "2",
+// counted in the output, covers never. The last one that fits a stream counts, one that fits none is E_BSF_STREAM. Once,
+// before the first input.
+int32_t pion_ffmpeg_remux_bsf(int64_t h, const char *text, int64_t text_len, int64_t n);
+// 1: this FFmpeg build has the bitstream filter `name` and it is allowed. 0: not, or a bad name.
+int32_t pion_ffmpeg_has_bsf(const char *name, int64_t len);
 // Appends [start_us, end_us) of a file, or of a copy of `data` when `path` is NULL. `start_us` <= 0 is
 // the beginning, `end_us` = UNKNOWN the end. Video starts at the last keyframe shown by `start_us`:
 // `*actual_us` is where the copy really starts. `flags`: 0 or PION_FFMPEG_CLIP_HIDE. The input must match the

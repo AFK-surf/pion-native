@@ -8055,6 +8055,8 @@ static void test_local_only(void) {
     printf("ok files that would connect%s\n", scripts ? " or run" : "");
 }
 
+#include "pion_ffmpeg_bsf_test.h"
+
 int main(void) {
 #if defined(_WIN32)
     snprintf(g_dir, sizeof(g_dir), "%s/pion-ffmpeg.%d", getenv("TEMP"), (int)getpid());
@@ -8151,6 +8153,7 @@ int main(void) {
     test_flood();
     test_speakers();
     test_copy_far_times();
+    test_bsf();
     static const char *const made[] = {"a.mkv", "b.mp4", "c.ts", "t.mkv", "s.wav", "v.mp4", "w.mkv", "x.mp4", "s.m4a",
                                        "m.ts", "m.mkv", "m.mp4", "n.mp4", "n.mkv", "n.ts", "wrap.ts", "wrap.mp4",
                                        "j.mp4", "j.mkv", "j.ts", "full.mp4", "carried.mp4", "carried.mkv", "kept.mp4",

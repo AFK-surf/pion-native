@@ -13,13 +13,15 @@ let io = aio::Fake::new().io()                                  // or a test wri
 | --- | --- |
 | `Uring` | Linux io_uring for batches |
 | `Epoll` | epoll for batches, and a thread pool for files that are not in memory |
+| `Iocp` | the I/O completion port of Windows for batches, and a thread pool for files |
 | `Threads` | a thread for every operation that waits |
 | `Single` | the calling thread alone; nothing runs in the background |
 | `Fake` | no kernel, no network, no disk: the test decides what arrives and what finishes first |
 
-**Linux only for now.** Elsewhere the package builds and `Io::open` answers `Unsupported`. On macOS and iOS `Fake`
-works, so tests run there; on Windows and Android it does not (`Fake::new` panics and says so). A program cannot plug
-in an implementation of its own yet.
+**Linux and Windows for now.** Linux has `Uring` and `Epoll`, Windows (10 and later) has `Iocp`, both have `Threads` and
+`Single`; asking for one of the other system answers `Unsupported`. Elsewhere the package builds and every `Io::open`
+answers that. On macOS and iOS `Fake` works, so tests run there; on Android it does not (`Fake::new` panics and says
+so). A program cannot plug in an implementation of its own yet.
 
 ## Direct calls and tasks
 
@@ -107,16 +109,28 @@ b.close()
 
 ## What differs
 
-| | `Uring` | `Epoll` | `Threads` | `Single` |
-| --- | --- | --- | --- | --- |
-| `async` | side by side; at once when there is no room | same | same | always at once |
-| `concurrent` | yes, up to `tasks` | same | same | always `NoConcurrency` |
-| Network operations of a batch | go on together | go on together | a thread each; `NoConcurrency` when there is no room | go on together |
-| Files in a batch hold up the rest | no | no | no | yes |
-| Threads of its own | none (the kernel may have some) | a pool, once a batch reads files that are not in memory | one for each waiting operation | none |
+| | `Uring` | `Epoll` | `Iocp` | `Threads` | `Single` |
+| --- | --- | --- | --- | --- | --- |
+| `async` | side by side; at once when there is no room | same | same | same | always at once |
+| `concurrent` | yes, up to `tasks` | same | same | same | always `NoConcurrency` |
+| Network operations of a batch | go on together | go on together | go on together | a thread each; `NoConcurrency` when there is no room | go on together |
+| Files in a batch hold up the rest | no | no | no | no | yes |
+| Threads of its own | none (the kernel may have some) | a pool, once a batch reads files that are not in memory | a pool, once a batch uses files; none for reads with `direct=true` | one for each waiting operation | none |
 
 Order, speed and what overtakes what differ everywhere. A program that needs two things to go on at once has to say so
 with `concurrent` or a batch.
+
+On Windows, whichever implementation runs:
+
+- System errors carry Linux's numbers (`Os(104)`: reset by the peer), so a program compares them once. What has no such
+  number is 20000 plus Windows' own.
+- A `send` has ended once the system took the data. Windows takes a whole one, however large, while there is any room in
+  the connection's buffer, so a peer that does not read is noticed a `send` or two later than on Linux.
+- After a connection broke, `send` may say `Os(104)` or `Os(103)` where Linux says `Os(32)`.
+- Time limits end up to a clock tick late (about 16 ms, unless the program asked the system for a finer one).
+- `sync` needs a file opened for writing, else `Os(9)`.
+- One port has one listener: a second one is refused, never let in beside the first. It opens files so that others may
+  read, write, rename and delete them meanwhile, as on Linux.
 
 **The library does not guess about deadlocks.** Two tasks that wait for each other wait for ever, unless you set a time
 limit: an `Io` cannot know whether another thread will still wake one of them. `Stuck` has one meaning only: a task
@@ -124,8 +138,8 @@ called `shutdown` on the `Io` it runs in.
 
 ## Which one runs
 
-`Auto` tries io_uring with a real operation, and takes epoll where the kernel or a container refuses it; `io.info()`
-tells which one runs and why. Asking for `Uring` by name fails instead of quietly taking another. Direct calls are the
+`Auto` tries io_uring with a real operation, and takes epoll where the kernel or a container refuses it; on Windows
+it takes `Iocp`. `io.info()` tells which one runs and why. Asking for `Uring` by name fails instead of quietly taking another. Direct calls are the
 same code on every backend: one thread that waits for one thing gains nothing from io_uring.
 
 There are no performance numbers yet: they wait for measurements on an idle machine, and so does the last word on what
@@ -141,7 +155,7 @@ There are no performance numbers yet: they wait for measurements on an idle mach
   address only.
 - With `direct=true` (past the page cache), positions, lengths and buffers have to be aligned to 512 bytes, else
   `Invalid`. The buffers of a batch are, from 512 bytes up (whatever `buf_size` is); a `Bytes` of your own may not be.
-- A task that waits holds one `eventfd`, so count two descriptors for each connection that has a task.
+- A task that waits holds one `eventfd` (on Windows an event), so count two descriptors for each connection that has a task.
 
 - When io_uring itself fails under a batch, `wait` gives what had finished, then that error every time: close the batch
   and open another.

@@ -3,7 +3,7 @@
 
 import { COPY, FfmpegError, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
 import { browserError, isMadeRgb, Decoder, decoderFor, encoderFor } from './codecs.js';
-import { AUDIO_BIT_RATE, audioFilters, jobParts, lengthUs, OTHER_PRIMARIES, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, jobParts, lengthUs, OTHER_PRIMARIES, overlayBox, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US } from './pace.js';
 import { framesOf } from './timeline.js';
 import { mixFor } from './mix.js';
@@ -568,11 +568,24 @@ export async function copyPictures(ff, { blob, output, info, edit, size, copy, s
   }
 }
 
+/** What is seen of `overlays`, all of which are (`isSeen`), in pictures of `size`, for `Job.overlay`: `{ data, width, height, x, y, fromUs, untilUs }` of each. */
+export function overlayPixels(overlays, size) {
+  return overlays.map(({ image, fromUs, untilUs, ...place }) => {
+    const box = overlayBox(place, size);
+    const [x, y] = [Math.max(0, box.left), Math.max(0, box.top)];
+    const [width, height] = [Math.min(size.width, box.left + box.width) - x, Math.min(size.height, box.top + box.height) - y];
+    const ctx = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(image, box.left - x, box.top - y, box.width, box.height);
+    return { data: ctx.getImageData(0, 0, width, height).data, width, height, x, y, fromUs, untilUs };
+  });
+}
+
 /**
  * Runs the export into `output`: `inputs`, `ofPart`, `joined` and `stream` are as `inputsOf` gives them. Returns what was
  * done; throws the signal's reason when it is aborted.
  */
-export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size, encoder, sound = true, sounds = [], signal, onProgress }) {
+export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size, encoder, sound = true, sounds = [], overlays = [], signal, onProgress }) {
   const total = lengthUs(edit);
   const fps = size.fpsNum / size.fpsDen;
   const parts = jobParts((part) => inputs[ofPart(part)].stream, edit, size, { input: ofPart });
@@ -649,6 +662,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
   const pump = new Pump(ff, job, { inputs, fps, signal, move, parts, frameOf: framesOf(parts, size) });
 
   try {
+    for (const overlay of overlays) job.overlay(overlay);
     if (encoder !== null && stream !== null) {
       enc = encoding(() => new VideoEncoder({
         output: (chunk) => {

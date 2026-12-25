@@ -37,8 +37,8 @@ const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, sig
 | `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | `onPicture({ index, atUs, bitmap })` for each time; where FFmpeg has to decode, the key picture before it |
 | `media.peaks(count, { onProgress, signal })` | a `Float32Array`: the loudest of each stretch of the file, 0 to 1; `no-sound` where it has none |
 | `media.lengthUs(edit)` | how long the edited video is |
-| `media.plan(edit, { shortSide, videoBitRate, sounds, copy })` | `width`, `height`, `lengthUs`, `bytes` (an estimate), `decodedBy` and `encodedBy` (`browser` or `ffmpeg`), `roomBytes`, `copy` (`{ possible: true, bytes }` or `{ possible: false, because, at? }`) |
-| `media.export(edit, { shortSide, videoBitRate, sounds, copy, handle, onProgress, signal })` | `file`, `bytes`, `lengthUs`, `width`, `height`, `ms`, `copied`, `decodedBy`, `encodedBy`, `storedIn`, `fellBack` (at what copying or a codec of the browser failed, so that another way was taken, or null), `release()`; one at a time. `copy` defaults to `'auto'` (stream-copies unchanged pictures and smart-cuts AAC-LC audio when cuts align to keyframes and there are no `sounds` and no `volume` above 1; `'never'` forces re-encoding, and in `plan` keeps the file from being read for it) |
+| `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`, `height`, `lengthUs`, `bytes` (an estimate), `decodedBy` and `encodedBy` (`browser` or `ffmpeg`), `roomBytes`, `copy` (`{ possible: true, bytes }` or `{ possible: false, because, at? }`) |
+| `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`, `bytes`, `lengthUs`, `width`, `height`, `ms`, `copied`, `decodedBy`, `encodedBy`, `storedIn`, `fellBack` (at what copying or a codec of the browser failed, so that another way was taken, or null), `release()`; one at a time. `copy` defaults to `'auto'` (stream-copies unchanged pictures and smart-cuts AAC-LC audio when cuts align to keyframes and there are no `sounds`, no `overlays` and no `volume` above 1; `'never'` forces re-encoding, and in `plan` keeps the file from being read for it) |
 | `engine.join({ 1: media, 2: another })` | several files as one, with all calls of a media but `peaks`; see below |
 | `media.close()`, `engine.close()` | what is used after that throws `closed` |
 
@@ -95,6 +95,15 @@ They are no part of the edit, since files are no plain data.
 **What is too loud** is turned down to -3 dB, 5 ms before it comes and slowly up again after it, instead of being clipped:
 where there are `sounds`, and where a `volume` is above 1. The sound of the export has two channels at 48 kHz then, and its
 pictures are encoded (`plan` says `volume` for a copy). Without either the sound is left as loud as it is.
+
+**Images on the video**, such as titles: `overlays` is `[{ image, x, y, width, height, fromUs, untilUs }]`, at most 200, for
+`plan` and `export`. `image` is an `ImageBitmap`, which stays the page's; where it lies is said in shares of the picture (0 to 1; it may
+reach beyond the edges, which cut it) and when in the edited video, `untilUs` not included. Without these it covers all of
+it, from beginning to end. A later one lies on top. An image that has exactly the pixels it covers is laid on as it is, so a
+page draws a title for the `width` and `height` of `plan`, on edges that are whole pixels; others are made larger or
+smaller. **The page shows the same images itself**, above the picture of `frame` and `play`: so one can be dragged without
+a new picture for each step. The fades of the video do not change them. One of which nothing is seen, since it lies beside the picture
+or begins behind the end, is left out.
 
 `turned(edit, quarters)` and `flipped(edit)` in `src/edit.js` give the edit, parts included, whose picture
 is turned or flipped as it is seen, for buttons that do so.

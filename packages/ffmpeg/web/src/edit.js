@@ -497,6 +497,41 @@ export function soundFilters(sound, edit, fromUs) {
   return f.join(',');
 }
 
+/** The most images that can lie on a video. */
+export const MAX_OVERLAYS = 200;
+
+/**
+ * Number `i` of the images laid on the edited video, but for the image: where it lies, in shares of the picture (it may
+ * reach beyond it), and from when until when. Throws as `complete` does.
+ */
+export function completeOverlay(overlay, i) {
+  const bad = (what) => {
+    throw new RangeError(`edit.overlays[${i}]${what} is not possible`);
+  };
+  const all = { x: 0, y: 0, width: 1, height: 1, fromUs: 0, untilUs: Number.MAX_SAFE_INTEGER };
+  for (const key of Object.keys(overlay)) if (!(key in all)) bad(`.${key}`);
+  Object.assign(all, overlay);
+  for (const [key, value] of Object.entries(all)) if (!Number.isFinite(value) || Math.abs(value) > (key.endsWith('Us') ? Number.MAX_SAFE_INTEGER : 100)) bad(`.${key}`);
+  for (const key of ['fromUs', 'untilUs']) all[key] = Math.round(all[key]);
+  if (all.width <= 0 || all.height <= 0 || all.fromUs < 0 || all.untilUs <= all.fromUs) bad('');
+  return all;
+}
+
+/**
+ * The pixels of a picture of `size` that an overlay covers, `{ left, top, width, height }`: from its edges, each rounded to
+ * a whole one. An image that has as many is laid on as it is.
+ */
+export function overlayBox({ x, y, width, height }, size) {
+  const [left, top] = [Math.round(x * size.width), Math.round(y * size.height)];
+  return { left, top, width: Math.max(1, Math.round((x + width) * size.width) - left), height: Math.max(1, Math.round((y + height) * size.height) - top) };
+}
+
+/** Whether anything of an overlay is seen: it can lie beside the picture, or begin when the video is over. */
+export function isSeen(overlay, edit, size) {
+  const { left, top, width, height } = overlayBox(overlay, size);
+  return overlay.fromUs < lengthUs(edit) && left < size.width && top < size.height && left + width > 0 && top + height > 0;
+}
+
 const RAMP_US = 5000;
 
 /**

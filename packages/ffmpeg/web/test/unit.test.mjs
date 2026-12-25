@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { decoderFor } from '../src/codecs.js';
-import { canvasOf, colourTables, complete, completeSound, editedSize, jobParts, LOOKS, placeOf, shapeFilters, soundFilters, uprightSize } from '../src/edit.js';
+import { canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, isSeen, jobParts, LOOKS, overlayBox, placeOf, shapeFilters, soundFilters, uprightSize } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { heard, Mix, mixFor } from '../src/mix.js';
 import { Pace } from '../src/pace.js';
@@ -33,6 +33,28 @@ test('an edit that cannot be is refused, whatever it holds', () => {
   ];
   for (const edit of bad) assert.throws(() => complete(edit, 10 * S), { name: 'RangeError', message: /^edit\..* is not possible$/ }, JSON.stringify(edit));
   assert.equal(complete({ parts: [{ startUs: 0, endUs: 99 * S }] }, 10 * S).parts[0].endUs, 10 * S); // a page may round the end up
+});
+
+test('an image covers whole pixels, and those that meet have no gap between them', () => {
+  const size = { width: 1280, height: 720 };
+  assert.deepEqual(overlayBox(completeOverlay({}, 0), size), { left: 0, top: 0, width: 1280, height: 720 });
+  assert.deepEqual(overlayBox({ x: 101 / 1280, y: -7 / 720, width: 333 / 1280, height: 55 / 720 }, size), { left: 101, top: -7, width: 333, height: 55 });
+  assert.deepEqual(overlayBox({ x: 0.5, y: 0.5, width: 1e-6, height: 1e-6 }, size), { left: 640, top: 360, width: 1, height: 1 });
+  for (let i = 0; i < 100; i++) {
+    const [x, y, width, height] = [i / 97, i / 89, (i + 1) / 61, (i + 1) / 53];
+    const [a, right, below] = [overlayBox({ x, y, width, height }, size), overlayBox({ x: x + width, y, width, height }, size), overlayBox({ x, y: y + height, width, height }, size)];
+    assert.deepEqual([a.left + a.width, a.top + a.height], [right.left, below.top], `${i}`);
+  }
+  for (const overlay of [{ x: NaN }, { width: 0 }, { height: -1 }, { fromUs: -1 }, { fromUs: 5, untilUs: 5 }, { x: 101 }, { y: '0' }, { turn: 1 }]) {
+    assert.throws(() => completeOverlay(overlay, 2), { name: 'RangeError', message: /^edit\.overlays\[2\].* is not possible$/ }, JSON.stringify(overlay));
+  }
+});
+
+test('an image beside the picture or behind the end of the video is not seen', () => {
+  const edit = complete({ parts: [{ startUs: 0, endUs: 2 * S }] }, 2 * S);
+  const seen = (overlay) => isSeen(completeOverlay({ width: 0.1, height: 0.1, ...overlay }, 0), edit, { width: 1280, height: 720 });
+  for (const overlay of [{}, { x: -0.09 }, { y: -0.09 }, { x: 0.99 }, { y: 0.99 }, { fromUs: 2 * S - 1 }, { untilUs: 1 }]) assert.ok(seen(overlay), JSON.stringify(overlay));
+  for (const overlay of [{ x: 3 }, { x: -0.1 }, { x: 1 }, { y: 1 }, { y: -0.1 }, { fromUs: 2 * S }, { fromUs: 5 * S, untilUs: 6 * S }]) assert.ok(!seen(overlay), JSON.stringify(overlay));
 });
 
 test('a picture that would be too large with square pixels keeps its shape', () => {

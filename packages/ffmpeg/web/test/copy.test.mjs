@@ -560,6 +560,20 @@ test('what alters a picture, and files that do not allow it', async () => {
     assert.equal((await exported('closed264.mp4', louder)).copied, false);
   }
   assert.equal((await plan('closed264-silent.mp4', { volume: 1.5 })).possible, true);
+  // Nor does it with an image on them.
+  const titled = await page.run(async () => {
+    const video = await load('closed264.mp4');
+    const image = await createImageBitmap(new ImageData(8, 8));
+    const more = { overlays: [{ image, x: 0, y: 0, width: 0.5, height: 0.5, fromUs: 0, untilUs: 1e6 }] };
+    const { copy } = await video.plan({}, more);
+    const done = await video.export({}, more);
+    await done.release();
+    const unseen = await video.export({}, { overlays: [{ image, x: 3 }, { image, fromUs: 1e9 }] });
+    await unseen.release();
+    await video.close();
+    return { copy, copied: done.copied, unseen: unseen.copied };
+  });
+  assert.deepEqual(titled, { copy: { possible: false, because: 'overlays' }, copied: false, unseen: true });
   for (const same of [{ volume: 0.5 }, { aspect: 1 }, { rotate: 4 }]) assert.equal((await plan('closed264.mp4', same)).possible, true, JSON.stringify(same));
   assert.equal((await plan('closed264.mp4', {}, { shortSide: 720, videoBitRate: 1e8 })).possible, true);
 

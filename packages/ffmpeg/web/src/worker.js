@@ -9,7 +9,7 @@ import { canvasOf, complete, editedSize, fitInside, outputRate, shownAt } from '
 import { decoderFor, simplerEncoder } from './codecs.js';
 import { play } from './play.js';
 import { Preview } from './preview.js';
-import { breathe, copyPictures, inputsOf, madeBy, outsideEncoder, transcode } from './transcode.js';
+import { breathe, copyPictures, inputsOf, madeBy, outsideEncoder, overlayPixels, transcode } from './transcode.js';
 
 const NO_STREAM = -10004;
 const NO_DECODER = -10005;
@@ -226,9 +226,9 @@ const ops = {
     });
   },
 
-  async plan({ file, edit, size, sounds, copy: wanted, signal }) {
+  async plan({ file, edit, size, sounds, overlays, copy: wanted, signal }) {
     const { inputs } = await inputsFor(file, edit);
-    const copy = wanted === 'never' ? { possible: false, because: 'never' } : await outliving(async () => planCopy(await ffmpeg(), { ...file, edit: complete(edit, durations(file)), size, sounds, signal }));
+    const copy = wanted === 'never' ? { possible: false, because: 'never' } : await outliving(async () => planCopy(await ffmpeg(), { ...file, edit: complete(edit, durations(file)), size, sounds, overlays, signal }));
     return { ...madeBy(inputs, await outsideEncoder(size, file.prefer)), copy };
   },
 
@@ -244,13 +244,19 @@ const ops = {
     }
   },
 
-  async export({ file, edit: given, size, copy, sound, sounds, handle, name, sink, signal, tell }) {
+  async export({ file, edit: given, size, copy, sound, sounds, overlays, handle, name, sink, signal, tell }) {
     const ff = await ffmpeg();
     const started = performance.now();
     const edit = complete(given, durations(file));
     let fellBack = null;
+    let pixels;
+    try {
+      pixels = overlayPixels(overlays, size);
+    } finally {
+      for (const { image } of overlays) image.close();
+    }
     // First without encoding anything (whole file or multi-part cut), then with new sound, and only then with new pictures.
-    const can = copy === 'auto' && (await planCopy(ff, { ...file, edit, size, sounds, signal })).possible;
+    const can = copy === 'auto' && (await planCopy(ff, { ...file, edit, size, sounds, overlays, signal })).possible;
     const { blob, info } = file; // of one file: joined ones are never copied
     const lossless = can && sound && soundStays(info, edit) ? [isWholeFile(info, edit) ? COPY.ALL : COPY.PARTS] : [];
     for (const what of can ? [...lossless, COPY.PICTURES] : []) {
@@ -278,7 +284,7 @@ const ops = {
       const output = await openOutput(handle, name, sink);
       try {
         const done = await naming(how, () => transcode(ff, {
-          ...how, output, edit, size, sound, sounds, encoder, signal,
+          ...how, output, edit, size, sound, sounds, overlays: pixels, encoder, signal,
           onProgress: (progress) => tell({ progress, ...madeBy(inputs, encoder) }),
         }));
         const made = await output.close();

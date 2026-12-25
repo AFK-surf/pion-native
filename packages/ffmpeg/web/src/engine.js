@@ -12,7 +12,7 @@
 // All times are microseconds. An edit is plain data; `NO_CHANGE` in edit.js lists what it may hold.
 
 import {
-  AUDIO_BIT_RATE, canvasOf, complete, completeSound, editedSize, fitInside, fitShortSide, frameNumberAt, frameStartUs, framesUntil, lengthUs, MAX_SOUNDS, outputRate, SOUND_RATE, uprightSize, videoBitRate,
+  AUDIO_BIT_RATE, canvasOf, complete, completeOverlay, completeSound, editedSize, fitInside, fitShortSide, frameNumberAt, frameStartUs, framesUntil, isSeen, lengthUs, MAX_OVERLAYS, MAX_SOUNDS, outputRate, SOUND_RATE, uprightSize, videoBitRate,
 } from './edit.js';
 import { MEMORY_LIMIT, reserve } from './files.js';
 import { heard } from './mix.js';
@@ -268,19 +268,35 @@ class Media {
   }
 
   /**
+   * What `plan` and `export` get as `overlays`, for the worker: `[{ image, x, y, width, height, fromUs, untilUs }]`, each an ImageBitmap
+   * that lies on the edited video for a while, later ones on top. Those that are not seen are left out.
+   */
+  over(overlays, edit, size) {
+    if (!Array.isArray(overlays) || overlays.length > MAX_OVERLAYS) throw new EngineError({ reason: 'bad-edit', message: 'edit.overlays is not possible' });
+    if (overlays.length > 0 && !this.stream) throw new EngineError({ reason: 'no-picture', message: 'The file has no picture.' });
+    const all = this.completed(edit);
+    return overlays.map((given, index) => {
+      const { image, ...overlay } = given ?? {};
+      if (!(image instanceof ImageBitmap) || image.width === 0) throw new EngineError({ reason: 'bad-edit', message: `edit.overlays[${index}].image is not possible` });
+      return { ...checked(() => completeOverlay(overlay, index)), image };
+    }).filter((overlay) => isSeen(overlay, all, size));
+  }
+
+  /**
    * What an export would give, before it is started. `copy` says whether the pictures can go into it as they are:
    * `{ possible: true, bytes }`, with about the size it then has, or `{ possible: false, because }`; for `cut` also
    * `at: { part, edge, us, nearest: [before, after] }`, the first cut that needs new pictures. With `copy: 'never'`, for an
    * export that gets the same, the file is not read for that.
    */
-  async plan(edit = {}, { shortSide = 0, videoBitRate: bitRate, sounds = [], copy = 'auto' } = {}) {
+  async plan(edit = {}, { shortSide = 0, videoBitRate: bitRate, sounds = [], overlays = [], copy = 'auto' } = {}) {
     this.check();
     checkCopy(copy);
     const others = this.under(sounds, edit);
-    const hasSound = others.length > 0 || this.hasSound(this.completed(edit));
     const size = this.size(edit, shortSide, bitRate);
+    const places = this.over(overlays, edit, size).map(({ image, ...place }) => place); // the images themselves need not go to the worker
+    const hasSound = others.length > 0 || this.hasSound(this.completed(edit));
     const length = this.lengthUs(edit);
-    const how = await this.ask('plan', { edit: this.given(edit), size, sounds: others, copy });
+    const how = await this.ask('plan', { edit: this.given(edit), size, sounds: others, overlays: places, copy });
     if (how.copy.possible) how.copy.bytes ??= Math.round((this.blob.size * length) / this.durationUs);
     const video = this.stream ? videoBitRate(size, how.encodedBy === 'browser') : 0;
     const bytes = Math.round(((video + (hasSound ? AUDIO_BIT_RATE : 0)) * length) / 8e6);
@@ -345,29 +361,30 @@ class Media {
    * `file` is good until a later export is done; `release()` removes it sooner. An export that fails or is
    * cancelled leaves nothing behind and takes nothing away. An engine makes one at a time.
    */
-  async export(edit = {}, { shortSide = 0, videoBitRate, sounds, copy = 'auto', handle, onProgress, signal, sink } = {}) {
+  async export(edit = {}, { shortSide = 0, videoBitRate, sounds, overlays, copy = 'auto', handle, onProgress, signal, sink } = {}) {
     this.check();
     checkCopy(copy);
     const others = this.under(sounds ?? [], edit);
     const size = this.size(edit, shortSide, videoBitRate);
+    const images = this.over(overlays ?? [], edit, size);
     const { engine } = this;
     if (engine.exporting) throw new EngineError({ reason: 'busy', message: 'Another export is not done yet.' });
     engine.exporting = true;
     try {
-      return await this.exportAlone(edit, size, { sounds: others, copy, handle, onProgress, signal, sink });
+      return await this.exportAlone(edit, size, { sounds: others, overlays: images, copy, handle, onProgress, signal, sink });
     } finally {
       engine.exporting = false;
     }
   }
 
-  async exportAlone(edit, size, { sounds, copy, handle, onProgress, signal, sink }) {
+  async exportAlone(edit, size, { sounds, overlays, copy, handle, onProgress, signal, sink }) {
     const { engine } = this;
     const place = handle || sink === 'memory' ? null : await reserve();
     let result;
     try {
       if (engine.closed) throw closed('engine'); // meanwhile, and nothing would end what begins now
       result = await engine.exporter.call('export', {
-        file: this.file, edit: this.given(edit), size, copy, sound: this.hasSound(this.completed(edit)), sounds, handle, name: place?.name, sink,
+        file: this.file, edit: this.given(edit), size, copy, sound: this.hasSound(this.completed(edit)), sounds, overlays, handle, name: place?.name, sink,
       }, { onProgress, signal, settle: true });
     } catch (error) {
       await place?.letGo();

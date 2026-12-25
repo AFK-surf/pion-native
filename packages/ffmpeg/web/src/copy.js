@@ -51,8 +51,9 @@ export function isWholeFile(info, edit) {
  * `{ possible: true, bytes? }`, or the first reason why the pictures of this edit have to be encoded anew. For `cut`
  * it says `at` which end of which part, and the nearest places before and after where a cut would do, null where none is near.
  */
-export async function planCopy(ff, { blob, info, edit, size, sounds = [], signal }) {
+export async function planCopy(ff, { blob, info, edit, size, sounds = [], overlays = [], signal }) {
   if (sounds.length > 0) return no('sounds'); // they are mixed with the video's own, which copying does not do
+  if (overlays.length > 0) return no('overlays'); // nor can it lay an image on pictures
   if (edit.canvas !== null) return no('changed'); // so it is for joined files, which have no `blob` here
   if (info.audio !== null && isRaised(edit)) return no('volume'); // nor does it keep a louder one from clipping
   const against = whyNot(info, edit, size, blob.size);

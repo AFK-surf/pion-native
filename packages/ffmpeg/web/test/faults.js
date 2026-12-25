@@ -177,6 +177,7 @@ const i420 = (rgba, { codedWidth: w, codedHeight: h, timestamp, duration }) => {
 // `reserved`: the decoder keeps that many pictures (`most`) to itself until more follow, as for B pictures.
 // `slowly`: it takes `ms` for each picture, beside the worker.
 // `few`: it stops taking packets while `most` of its pictures are not closed, beside the 16 it may need itself.
+// `pool`: it holds decoded pictures back while `most` of its pictures are not closed, and `flush()` waits for them.
 // `dies`: the decoder gives up after `after` pictures. `stuck`: it takes everything and gives nothing.
 if (typeof VideoDecoder !== 'undefined') {
   const Real = VideoDecoder;
@@ -184,9 +185,17 @@ if (typeof VideoDecoder !== 'undefined') {
     constructor({ output: give, error }) {
       let given = 0;
       const kept = [];
+      const held = [];
+      const flushing = [];
+      let open = 0;
+      const giveNow = (picture) => {
+        if (!armed.has('pool')) return give(picture);
+        held.push(picture);
+        this.releasePool();
+      };
       const output = (picture) => {
         kept.push(picture);
-        while (kept.length > (armed.get('reserved')?.most ?? 0)) give(kept.shift());
+        while (kept.length > (armed.get('reserved')?.most ?? 0)) giveNow(kept.shift());
       };
       super({
         output: (picture) => {
@@ -194,10 +203,17 @@ if (typeof VideoDecoder !== 'undefined') {
           const { close } = picture;
           let isOpen = true;
           picture.close = () => {
-            if (isOpen) this.lent--;
+            if (isOpen) {
+              this.lent--;
+              if (picture._pooled) {
+                picture._pooled = false;
+                open--;
+              }
+            }
             isOpen = false;
             close.call(picture);
             this.feed();
+            this.releasePool();
           };
           if (++given <= (armed.get('dies')?.after ?? Infinity)) return output(armed.has('shallow') ? shallow(picture) : armed.has('rgb') ? asRgb(picture) : armed.has('misnamed') ? misnamed(picture) : picture);
           picture.close();
@@ -208,7 +224,25 @@ if (typeof VideoDecoder !== 'undefined') {
         },
         error,
       });
-      this.giveAll = () => kept.splice(0).forEach(give);
+      this.releasePool = () => {
+        if (this.poolBusy) return;
+        this.poolBusy = true;
+        const limit = armed.get('pool')?.most ?? Infinity;
+        while (held.length > 0 && open < limit) {
+          const p = held.shift();
+          p._pooled = true;
+          open++;
+          give(p);
+        }
+        this.poolBusy = false;
+        if (held.length === 0) flushing.splice(0).forEach((r) => r());
+      };
+      this.clearPool = () => {
+        for (const p of held.splice(0)) p.close();
+        flushing.splice(0).forEach((r) => r());
+      };
+      this.waitPool = () => (held.length > 0 ? new Promise((r) => flushing.push(r)) : Promise.resolve());
+      this.giveAll = () => kept.splice(0).forEach(giveNow);
       this.todo = [];
       this.lent = 0; // packets and pictures of them that are not closed
     }
@@ -241,7 +275,15 @@ if (typeof VideoDecoder !== 'undefined') {
       this.timer = null;
       this.todo = [];
       this.lent = 0;
+      this.clearPool();
       super.reset();
+    }
+
+    close() {
+      clearTimeout(this.timer);
+      this.timer = null;
+      this.clearPool();
+      super.close();
     }
 
     decode(chunk) {
@@ -262,7 +304,9 @@ if (typeof VideoDecoder !== 'undefined') {
     async flush() {
       if (armed.has('stuck')) return new Promise(() => {});
       if (this.todo.length > 0) await new Promise((resolve) => (this.rested = resolve));
-      return super.flush().then(this.giveAll);
+      await super.flush();
+      this.giveAll();
+      await this.waitPool();
     }
   };
 }

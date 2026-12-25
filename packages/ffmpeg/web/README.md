@@ -134,9 +134,8 @@ keeps that clock still, and the playback stays `waiting` until it is stopped.
 
 **The graphics card**: frames, thumbnails and what plays are drawn with WebGL 2 from the picture of the browser's
 decoder (`src/card.js`), without a copy into FFmpeg's memory. An export goes through FFmpeg's filters. Both come out the
-same, but for rounding and for sharp edges where the size changes: the place, the fades and the values of the
-colour filters come from the same code (`src/edit.js`), and FFmpeg itself works out the tables of the colour
-filters. FFmpeg's filters make the pictures where FFmpeg decodes, for HDR and other wide colours, without WebGL 2 or
+same, but for rounding and for sharp edges where the size changes: the place, the fades and the colour filter
+tables (`colourTables`) come from the same code (`src/edit.js`), matching FFmpeg's `lutyuv` tables byte for byte. FFmpeg's filters make the pictures where FFmpeg decodes, for HDR and other wide colours, without WebGL 2 or
 with one that is slow, and from the moment on at which the card fails. `prefer: { draw: 'ffmpeg' }` always takes them.
 
 Everything runs in workers: one for single pictures, one for playing, one for exports.

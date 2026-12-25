@@ -210,10 +210,12 @@ export function shownAt(edit, size, atUs) {
   return { number, part, us: Math.max(part.startUs, Math.min(part.endUs - 1, us)) };
 }
 
+const isPlainColour = (part) => part.look === 'none' && part.contrast === 1 && part.brightness === 0 && part.saturation === 1 && part.warmth === 0;
+
 /** The filter of the look and the four colour numbers on top of it, or null where nothing changes. */
 export function colourFilter(part) {
+  if (isPlainColour(part)) return null;
   const { low, high, curve, saturation, warmth } = LOOKS[part.look];
-  if (part.look === 'none' && part.contrast === 1 && part.brightness === 0 && part.saturation === 1 && part.warmth === 0) return null;
   // The scale filter hands on 8-bit studio range: 16..235, colours around 128.
   const x = 'clip((val-16)/219\\,0\\,1)';
   const bent = curve === 0 ? x : `(${x}-${n(curve / (2 * Math.PI))}*sin(2*PI*${x}))`;
@@ -224,6 +226,28 @@ export function colourFilter(part) {
   // The filter works its table out for 65536 values, whatever the depth, which takes longer than a picture does.
   const byte = (x) => `if(gt(val\\,255)\\,0\\,${x})`;
   return `lutyuv=y=${byte(`clip(${y}\\,16\\,235)`)}:u=${byte(chroma(-shift))}:v=${byte(chroma(shift))}`;
+}
+
+/** What `colourFilter` makes of each 8-bit value of Y, U and V (768 bytes), or null where nothing changes. */
+export function colourTables(part) {
+  if (isPlainColour(part)) return null;
+  const { low, high, curve, saturation, warmth } = LOOKS[part.look];
+  const r6 = (x) => Number(x.toFixed(6));
+  const clip = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const [cLow, cSpan, cCurve] = [r6(low), r6(high - low), r6(curve / (2 * Math.PI))];
+  const [cContrast, cBright] = [r6(part.contrast), r6(0.5 + part.brightness * 0.25)];
+  const shift = (warmth + part.warmth) * 0.08 * 224;
+  const [cMuch, cU, cV] = [r6(saturation * part.saturation * part.contrast), r6(128 - shift), r6(128 + shift)];
+  const out = new Uint8Array(768);
+  for (let val = 0; val < 256; val++) {
+    const x = clip((val - 16) / 219, 0, 1);
+    const bent = curve === 0 ? x : x - cCurve * Math.sin(2 * Math.PI * x);
+    const y = ((cLow + cSpan * bent - 0.5) * cContrast + cBright) * 219 + 16;
+    out[val] = clip(y, 16, 235) | 0;
+    out[256 + val] = clip((val - 128) * cMuch + cU, 16, 240) | 0;
+    out[512 + val] = clip((val - 128) * cMuch + cV, 16, 240) | 0;
+  }
+  return out;
 }
 
 const turns = { 90: 'transpose=clock', 180: 'hflip,vflip', 270: 'transpose=cclock' };

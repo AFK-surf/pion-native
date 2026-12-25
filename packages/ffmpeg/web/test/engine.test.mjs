@@ -2311,3 +2311,129 @@ test('the graphics card is left alone where it is slow, and with what it cannot 
   const found = await runWithCard(drawn, [['h264.mp4', { draw: 'ffmpeg' }], ['hlg.webm', { draw: 'card' }], ['mpeg4.mp4', { draw: 'card' }]]);
   assert.deepEqual(found, [['h264.mp4', true, 0], ['hlg.webm', true, 0], ['mpeg4.mp4', true, 0]]);
 });
+
+test('scrubbing forward on the graphics card reuses the decoder and matches FFmpeg on B pictures', async () => {
+  const times = [0, 0.08, 0.16, 0.17, 0.24, 0.32, 0.4, 0.48, 0.56, 0.64, 0.72, 0.8, 0.24, 1.8, 1.96].map((s) => Math.round(s * S));
+  const r = await runWithCard(async (times) => {
+    const engines = [faulty({ draw: 'card' }), faulty({ draw: 'ffmpeg' })];
+    const media = [];
+    for (const engine of engines) media.push(await engine.open(await bytes('order.mp4')));
+    const diffs = [];
+    for (const us of times) {
+      const [a, b] = await Promise.all(media.map((m) => m.frame(us, { edit: { look: 'film', brightness: 0.15 } })));
+      const [x, y] = await Promise.all([a, b].map(async (bitmap) => new Uint8Array(await pixels(bitmap).arrayBuffer())));
+      let sum = 0;
+      for (let i = 0; i < x.length; i++) sum += Math.abs(x[i] - y[i]);
+      diffs.push((sum / x.length) * (4 / 3));
+    }
+    const counts = await Promise.all(engines.map((engine) => engine.counts('screen')));
+    engines.forEach((engine) => engine.close());
+    return { diffs, counts };
+  }, times);
+  r.diffs.forEach((off, i) => assert.ok(off < 1.5, `at ${times[i]}: off=${off}`));
+  const [card, ff] = r.counts;
+  // Forward scrubs reuse the warm decoder instead of restarting from the keyframe at every step.
+  assert.equal(card.copied, 0);
+  assert.ok(card.decoded < ff.decoded, `expected card.decoded (${card.decoded}) < ff.decoded (${ff.decoded})`);
+});
+
+test('scrubbing to the end finishes when the decoder holds only a few open pictures', async () => {
+  await browserFile();
+  const r = await runWithCard(async () => {
+    const engine = faulty({ draw: 'card' });
+    const media = await engine.open(await bytes('h264.mp4'));
+    engine.fail('screen', { fault: 'pool', most: 4 });
+    const d = media.durationUs;
+    const times = [0, 40000, d / 2, d - 400000, d - 200000, d - 100000, d - 1];
+    let ok = 0;
+    for (const us of times) {
+      const pic = await Promise.race([
+        media.frame(Math.round(us)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`timeout at ${us}`)), 6000)),
+      ]);
+      if (pic && pic.width > 0) ok++;
+      pic?.close();
+    }
+    const { copied, drawn } = await engine.counts('screen');
+    engine.close();
+    return { ok, total: times.length, copied, drawn };
+  });
+  assert.deepEqual([r.ok, r.copied, r.drawn], [r.total, 0, r.total]);
+});
+
+test('colourTables matches FFmpeg lutyuv byte for byte', async () => {
+  await browserFile();
+  const r = await page.run(async () => {
+    const blob = await bytes('h264.mp4');
+    const code = `
+      import { loadFfmpeg } from '${location.origin}/src/ffmpeg.js';
+      import { colourFilter, colourTables, complete, LOOKS } from '${location.origin}/src/edit.js';
+      onmessage = async ({ data: blob }) => {
+        try {
+          const ff = await loadFfmpeg();
+          const job = ff.openJob(blob, null, {
+            parts: [{ startUs: 0, endUs: 1, speed: 1 }], video: true, audio: false,
+            decodeOutside: true, encodeOutside: true, width: 512, height: 2, fpsNum: 25, fpsDen: 1,
+            videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: '',
+          });
+          const all = Uint8Array.from({ length: 256 }, (_, k) => k);
+          const theirs = (filter) => {
+            job.restart([{ startUs: 0, endUs: 1, speed: 1, videoFilters: filter }], '');
+            for (const [k, { offset, stride }] of job.frame('yuv420p', 512, 2).entries()) {
+              for (const row of k === 0 ? [0, stride] : [0]) {
+                for (let x = 0; x < (k === 0 ? 512 : 256); x += 256) ff.heap.set(all, offset + row + x);
+              }
+            }
+            job.push(0, 1, 6, false, 2, 2);
+            job.pushEnd();
+            const f = job.pull();
+            const out = new Uint8Array(768);
+            f.planes.forEach(({ offset }, k) => out.set(ff.heap.subarray(offset, offset + 256), k * 256));
+            return out;
+          };
+          const cases = [
+            {},
+            { brightness: 0, contrast: 1, saturation: 1, warmth: 0 },
+            ...Object.keys(LOOKS).map((look) => ({ look })),
+            { look: 'none', brightness: -1, contrast: 0, saturation: 0, warmth: -1 },
+            { look: 'none', brightness: 1, contrast: 2, saturation: 2, warmth: 1 },
+            { look: 'film', brightness: -0.37, contrast: 1.43, saturation: 0.72, warmth: 0.65 },
+            { look: 'mono', brightness: 0.25, contrast: 1.85, saturation: 1.5, warmth: -0.8 },
+            { look: 'fade', brightness: 0.12, contrast: 0.45, saturation: 0.35, warmth: 0.4 },
+            { look: 'warm', brightness: -0.6, contrast: 1.2, saturation: 1.9, warmth: 0.95 },
+            { look: 'cool', brightness: 0.85, contrast: 0.15, saturation: 1.33, warmth: -0.95 },
+          ];
+          let checked = 0;
+          const mismatches = [];
+          for (const edit of cases) {
+            const [part] = complete(edit, 1e6).parts;
+            const filter = colourFilter(part);
+            const mine = colourTables(part);
+            if ((filter === null) !== (mine === null)) { mismatches.push({ edit, nullDiff: true }); continue; }
+            if (filter === null) continue;
+            const them = theirs(filter);
+            for (let k = 0; k < 768; k++) {
+              if (them[k] !== mine[k]) {
+                mismatches.push({ edit, k, mine: mine[k], them: them[k] });
+                break;
+              }
+            }
+            checked++;
+          }
+          job.close();
+          postMessage({ ok: true, checked, mismatches });
+        } catch (e) {
+          postMessage({ ok: false, error: e.stack || String(e) });
+        }
+      };
+    `;
+    const w = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })), { type: 'module' });
+    return await new Promise((resolve, reject) => {
+      w.onmessage = ({ data }) => { w.terminate(); data.ok ? resolve(data) : reject(new Error(data.error)); };
+      w.onerror = (e) => { w.terminate(); reject(new Error(e.message || 'worker error')); };
+      w.postMessage(blob);
+    });
+  });
+  assert.ok(r.checked >= 10, `checked=${r.checked}`);
+  assert.deepEqual(r.mismatches, []);
+});

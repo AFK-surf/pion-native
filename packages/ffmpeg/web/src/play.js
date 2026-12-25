@@ -26,12 +26,7 @@ export async function play(ff, { blob, info, edit, size, prefer = {}, decoder, h
   const parts = jobParts(stream, edit, size, { fromUs, scaler: SCALER });
   const card = decoder === null || prefer.draw === 'ffmpeg' ? null : cardFor(stream, prefer);
   const timeline = card && new Timeline({ parts, edit, size, fromNumber });
-  let tables = null; // the job in which FFmpeg says what the colour filters do
-  const openTables = () => (tables ??= ff.openJob(blob, null, {
-    parts: [{ startUs: 0, endUs: 1, speed: 1 }], video: true, audio: false, decodeOutside: true, encodeOutside: true,
-    width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: '',
-  }));
-  const painter = card && new Painter(card, stream, openTables);
+  const painter = card && new Painter(card, stream);
   const job = ff.openJob(blob, null, {
     parts, video: stream !== null, audio: hasSound, decodeOutside: decoder !== null, encodeOutside: true,
     width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
@@ -128,7 +123,6 @@ export async function play(ff, { blob, info, edit, size, prefer = {}, decoder, h
   } finally {
     pump.close();
     painter?.close();
-    tables?.close();
     job.close();
   }
 }

@@ -1,0 +1,72 @@
+// What README.md and README.zh.md show. It only has to compile: `packages/aio/e2e/docs` checks that each of their
+// blocks is a piece of it.
+
+import "ffmpeg"
+import "ffmpeg_devices"
+
+/// The one the system prefers, else the first.
+fn preferred(kind : ffmpeg_devices::Kind) -> Result[Option[String], ffmpeg::FfmpegError] {
+  let mut id : Option[String] = None
+  for d in ffmpeg_devices::list(kind)? {
+    if id.is_none() || d.is_default {
+      id = Some(d.id)
+    }
+  }
+  Ok(id)
+}
+
+/// Records the screen and the microphone.
+fn record(path : String, seconds : Int) -> Result[Unit, ffmpeg::FfmpegError] {
+  let screen = preferred(ffmpeg_devices::Kind::Screen)?
+  let microphone = preferred(ffmpeg_devices::Kind::Microphone)?
+  let r = ffmpeg_devices::open(ffmpeg_devices::device_options(0, 0, 30), video=screen, audio=microphone)?
+  let mut video : Option[ffmpeg::VideoConfig] = None
+  let sound : Array[ffmpeg::AudioConfig] = []
+  for s in r.info()?.streams {
+    if s.kind == ffmpeg::StreamKind::Video {
+      video = Some(ffmpeg::video_config(s.width, s.height, 30))
+    } else {
+      sound.push(ffmpeg::audio_config(s.sample_rate, s.channels))
+    }
+  }
+  let w = ffmpeg::Writer::open(path, ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video, audio: sound })?
+  let mut is_ending = false
+  while true {
+    match r.read_frame()? {
+      Some(Video(v)) => {
+        let _ = w.write_video_at(v.rgba, v.pts_us)? // with its time, since a device may leave a picture out
+        if v.pts_us >= seconds.to_int64() * 1000000L && !is_ending {
+          is_ending = true
+          r.end_capture()? // what was taken until now still comes, then `None`
+        }
+      }
+      Some(Audio(a)) => w.write_audio(a.pcm)?
+      None => break
+    }
+  }
+  r.close()?
+  w.finish()?
+  w.close()
+}
+
+fn why_not(kind : ffmpeg_devices::Kind) -> Option[String] {
+  match ffmpeg_devices::access(kind) {
+    Allowed => None
+    Denied => Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message()) // says where to change it
+    Unsupported => Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE).message())
+  }
+}
+
+pub fn main(world : World) -> Int {
+  if let Some(why) = why_not(ffmpeg_devices::Kind::Screen) {
+    io_eprintln(world, why)
+    return 1
+  }
+  match record("screen.mp4", 10) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, e.message())
+      1
+    }
+  }
+}

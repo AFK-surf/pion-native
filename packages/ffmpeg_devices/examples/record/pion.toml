@@ -1,0 +1,7 @@
+[package]
+name = "ffmpeg_record"
+version = "0.1.0"
+
+[dependencies]
+ffmpeg = { path = "../../../ffmpeg" }
+ffmpeg_devices = { path = "../.." }

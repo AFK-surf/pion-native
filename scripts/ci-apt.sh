@@ -18,6 +18,10 @@ missing() {
   pkg-config --exists libzstd || need libzstd-dev
   pkg-config --exists libavfilter libavformat libswscale libswresample ||
     need libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev
+  # ffmpeg_devices: a screen and a sound server for scripts/devices-test.sh.
+  pkg-config --exists libavdevice || need libavdevice-dev
+  command -v Xvfb >/dev/null || need xvfb
+  command -v pulseaudio >/dev/null || need pulseaudio
   /sbin/ldconfig -p | grep -q 'libpulse\.so\.0 ' || need libpulse0
   # gpu: runtime libraries only (loaded with dlopen), rendering on Mesa's llvmpipe.
   /sbin/ldconfig -p | grep -q 'libEGL\.so\.1 ' || need libegl1

@@ -66,12 +66,14 @@ finish() {
   fi
 }
 
-# ffmpeg and ffmpeg_stream are no workspace members, since they need FFmpeg's libraries: only the Linux job installs them.
+# ffmpeg, ffmpeg_stream and ffmpeg_devices are no workspace members, since they need FFmpeg's libraries: only the Linux
+# job installs them.
 with_ffmpeg() { [ "$(uname -s)" = Linux ]; }
 
 check_fmt() {
   ok_json "$PIONC" fmt --check --json . && ok_json "$PIONC" fmt --check --json packages/ffmpeg &&
-    ok_json "$PIONC" fmt --check --json packages/ffmpeg_stream
+    ok_json "$PIONC" fmt --check --json packages/ffmpeg_stream &&
+    ok_json "$PIONC" fmt --check --json packages/ffmpeg_devices
 }
 
 check() {
@@ -94,7 +96,9 @@ check() {
       ok_json "$PIONC" check --json packages/ffmpeg_stream &&
       ok_json "$PIONC" test --json packages/ffmpeg_stream/examples/play &&
       ok_json "$PIONC" check --json packages/ffmpeg_stream/e2e/docs &&
-      "$PIONC" run packages/ffmpeg_stream/e2e/threads
+      "$PIONC" run packages/ffmpeg_stream/e2e/threads &&
+      ok_json "$PIONC" check --json packages/ffmpeg_devices &&
+      ok_json "$PIONC" check --json packages/ffmpeg_devices/e2e/docs
   fi
 }
 
@@ -118,9 +122,31 @@ build_rest() {
     "$PIONC" build -o "$DIR/e2e-$pkg" "packages/$pkg/e2e/threads" || return 1
   done
   if with_ffmpeg; then
-    "$PIONC" build -o "$DIR/e2e-ffmpeg-net" packages/ffmpeg/e2e/net || return 1
+    "$PIONC" build -o "$DIR/e2e-ffmpeg-net" packages/ffmpeg/e2e/net &&
+      "$PIONC" build -o "$DIR/record" packages/ffmpeg_devices/examples/record || return 1
+    # shellcheck disable=SC2046 # word-split flag lists on purpose
+    cc -std=c11 -O2 -Wall -Wextra -Werror packages/ffmpeg/native/pion_ffmpeg.c packages/ffmpeg_devices/native/*.c \
+      $(pkg-config --cflags --libs libavdevice libavfilter libavformat libavcodec libswscale libswresample libavutil) \
+      -lm -lpthread -ldl -o "$DIR/devices" || return 1
   fi
   "$PIONC" run packages/win_ops/e2e/threads
+}
+
+# The screen and the sound of a machine, on one made for the test. Where pictures and sound come out in time is
+# measured, so it runs alone.
+run_devices() {
+  PION_FFMPEG_DEVICES_SECONDS=4 PION_FFMPEG_DEVICES_REQUIRE=screen,sound sh scripts/devices-test.sh "$DIR/devices" &&
+    record_both
+}
+record_both() {
+  record_screen 1280x720 1280x720 &
+  even=$!
+  status=0
+  record_screen 1367x769 1366x768 || status=1 # H.264 takes no odd size
+  wait "$even" && return "$status"
+}
+record_screen() { # the screen, the file
+  SCREEN=$1 sh scripts/devices-test.sh "$DIR/record" "$DIR/record-$1.mp4" 1 && "$DIR/devices" "$DIR/record-$1.mp4" "$2"
 }
 
 # The Linux runner has io_uring, so a run that leaves it out is a failure.
@@ -179,12 +205,13 @@ say "formatted and checked"
 start test no_failed "$PIONC" test --json $(flags --exclude) .
 start build build_rest
 start aio run_aio
-start docs "$PIONC" run packages/aio/e2e/docs # aio, ffmpeg and ffmpeg_stream: only text, so no FFmpeg is needed
+start docs "$PIONC" run packages/aio/e2e/docs # aio and the packages of FFmpeg: only text, so no FFmpeg is needed
 [ "$(uname -s)" != Darwin ] || start ffmpeg_missing ffmpeg_missing
 start web node --test packages/ffmpeg/web/test/unit.test.mjs # the rest needs what build.sh makes, and Chrome
 if with_ffmpeg; then
   start ffmpeg no_failed "$PIONC" test --json packages/ffmpeg
   start ffmpeg_stream no_failed "$PIONC" test --json packages/ffmpeg_stream
+  start ffmpeg_devices no_failed "$PIONC" test --json packages/ffmpeg_devices
 fi
 finish
 say "tests and e2e without UDP or tight limits run, the others built"
@@ -220,6 +247,8 @@ for pkg in $LATE_E2E; do
 done
 if with_ffmpeg; then
   start run-ffmpeg-net "$DIR/e2e-ffmpeg-net"
+  finish
+  start run-devices run_devices
   finish
 fi
 say "all done"

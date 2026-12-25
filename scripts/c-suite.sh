@@ -348,19 +348,23 @@ ffmpeg_compile() { # unit flags...
     -c "$ROOT/packages/ffmpeg/native/$unit.c" -o "$bin.$unit.o" >"$bin.$unit.log" 2>&1
 }
 
-# Reading and writing over the network, with servers of its own on the loopback interface (TCP only).
-ffmpeg_net() { # flags...
+# `net`: reading and writing over the network, with servers of its own on the loopback interface (TCP only).
+# `device`: cameras, microphones and screens that the test plays itself, with clocks of their own.
+ffmpeg_beside() { # net|device flags...
+  unit=$1
+  shift
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
-  $CC "$@" "$bin.pion_ffmpeg.o" "$bin.pion_ffmpeg_net_test.o" $(libs_for ffmpeg) -o "${bin}_net" &&
-    $runner "${bin}_net"
+  $CC "$@" "$bin.pion_ffmpeg.o" "$bin.pion_ffmpeg_${unit}_test.o" $(libs_for ffmpeg) -o "${bin}_$unit" &&
+    $runner "${bin}_$unit"
 }
 
-# One build of the bridge, linked into its tests and into those over the network. The tests take the compiler longest,
-# so the other two files are compiled beside them.
+# One build of the bridge, linked into its tests and into those of `ffmpeg_beside`. The tests take the compiler longest,
+# so the other files are compiled beside them.
 ffmpeg_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
   runner=""
   if [ "$variant" = tsan ]; then runner=$TSAN_RUN; fi
-  { ffmpeg_compile pion_ffmpeg "$@" && ffmpeg_compile pion_ffmpeg_net_test "$@"; } &
+  { ffmpeg_compile pion_ffmpeg "$@" && ffmpeg_compile pion_ffmpeg_net_test "$@" &&
+    ffmpeg_compile pion_ffmpeg_device_test "$@"; } &
   others=$!
   compiled=0
   ffmpeg_compile pion_ffmpeg_test "$@" || compiled=1
@@ -369,18 +373,25 @@ ffmpeg_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
   if [ "$compiled" = 0 ] &&
     $CC "$@" "$bin.pion_ffmpeg.o" "$bin.pion_ffmpeg_test.o" $(libs_for ffmpeg) -o "$bin" >>"$log" 2>&1; then
-    piece "$WORK/ffmpeg_net.$variant" ffmpeg_net "$@" &
+    piece "$WORK/ffmpeg_net.$variant" ffmpeg_beside net "$@" &
     net=$!
+    piece "$WORK/ffmpeg_device.$variant" ffmpeg_beside device "$@" &
+    device=$!
     release_slot
     if run_test ffmpeg ffmpeg_parts $runner "$bin" >>"$log" 2>&1; then
       echo "ok   ffmpeg $variant: $(tail -n 1 "$log")"
-      wait "$net" || return 1
-      return 0
+      besides=0
+      wait "$net" || besides=1
+      wait "$device" || besides=1
+      return "$besides"
     fi
     wait "$net" || :
+    wait "$device" || :
   else
-    echo "not built" >"$WORK/ffmpeg_net.$variant.log"
-    touch "$WORK/ffmpeg_net.$variant.error"
+    for unit in net device; do
+      echo "not built" >"$WORK/ffmpeg_$unit.$variant.log"
+      touch "$WORK/ffmpeg_$unit.$variant.error"
+    done
   fi
   echo "FAIL ffmpeg $variant" >"$bin.failed"
   echo "FAIL ffmpeg $variant"
@@ -901,6 +912,8 @@ fi
 if has ffmpeg; then
   summarize "$WORK/ffmpeg_versions" "ffmpeg versions" "libraries of another major version refused"
   summarize "$WORK/ffmpeg_net" "ffmpeg network" "servers near and far, honest and not (o2, asan, tsan)"
+  summarize "$WORK/ffmpeg_device" "ffmpeg devices" "clocks that drift, silent, slow and unplugged devices (o2, asan, tsan); o2 $(
+    grep -ho 'in [0-9.]* s, [0-9.]* s of it the clocks' "$WORK/ffmpeg_device.o2.log")"
 fi
 # }}}
 # {{{ fs_ops

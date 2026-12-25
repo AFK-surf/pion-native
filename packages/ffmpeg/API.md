@@ -11,18 +11,18 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `FfmpegError`: [`status`](#ffmpegerrorstatus), [`message`](#ffmpegerrormessage)
 
 - **[Codes in `FfmpegError::Other`](#codes-in-ffmpegerrorother)**
-  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_CUT`](#input_cut), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken)
+  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`NO_DEVICES`](#no_devices), [`DEVICE_MODE`](#device_mode), [`DEVICE_SILENT`](#device_silent), [`DEVICE_GONE`](#device_gone), [`NO_ACCESS`](#no_access), [`NO_CAPTURE`](#no_capture), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_CUT`](#input_cut), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken)
 
 - **[The FFmpeg build](#the-ffmpeg-build)**
   - Types: [`LogLevel`](#loglevel)
   - Functions: [`version`](#version), [`license`](#license), [`has_encoder`](#has_encoder), [`has_decoder`](#has_decoder), [`has_protocol`](#has_protocol), [`load_openh264`](#load_openh264), [`set_log_level`](#set_log_level)
 
 - **[Reading: files, bytes, feeds and parts](#reading-files-bytes-feeds-and-parts)**
-  - Types: [`Hdr`](#hdr), [`Hardware`](#hardware), [`SampleFormat`](#sampleformat), [`Pixels`](#pixels), [`Transfer`](#transfer), [`Light`](#light), [`Screen`](#screen), [`ReadOptions`](#readoptions), [`StreamKind`](#streamkind), [`StreamInfo`](#streaminfo), [`MediaInfo`](#mediainfo), [`Chapter`](#chapter), [`VideoFrame`](#videoframe), [`AudioFrame`](#audioframe), [`Frame`](#frame), [`Reader`](#reader), [`Network`](#network), [`Cancel`](#cancel), [`Feed`](#feed), [`FeedRange`](#feedrange), [`Bell`](#bell), [`Parts`](#parts), [`PartsWaiting`](#partswaiting)
+  - Types: [`Hdr`](#hdr), [`Hardware`](#hardware), [`SampleFormat`](#sampleformat), [`Pixels`](#pixels), [`Transfer`](#transfer), [`Light`](#light), [`Screen`](#screen), [`ReadOptions`](#readoptions), [`StreamKind`](#streamkind), [`StreamInfo`](#streaminfo), [`MediaInfo`](#mediainfo), [`Chapter`](#chapter), [`VideoFrame`](#videoframe), [`AudioFrame`](#audioframe), [`Frame`](#frame), [`Reader`](#reader), [`Network`](#network), [`Cancel`](#cancel), [`Feed`](#feed), [`FeedRange`](#feedrange), [`DeviceSource`](#devicesource), [`CaptureStats`](#capturestats), [`Bell`](#bell), [`Parts`](#parts), [`PartsWaiting`](#partswaiting)
   - Functions: [`read_options`](#read_options), [`network`](#network-1), [`cover`](#cover), [`probe`](#probe), [`picture_at`](#picture_at)
   - `StreamInfo`: [`tag`](#streaminfotag)
   - `MediaInfo`: [`tag`](#mediainfotag)
-  - `Reader`: [`open`](#readeropen), [`open_bytes`](#readeropen_bytes), [`open_feed`](#readeropen_feed), [`open_url`](#readeropen_url), [`open_parts`](#readeropen_parts), [`clock_us`](#readerclock_us), [`cover`](#readercover), [`info`](#readerinfo), [`read_frame`](#readerread_frame), [`read_from`](#readerread_from), [`uses_hardware`](#readeruses_hardware), [`seek`](#readerseek), [`close`](#readerclose)
+  - `Reader`: [`open`](#readeropen), [`open_bytes`](#readeropen_bytes), [`open_feed`](#readeropen_feed), [`open_url`](#readeropen_url), [`open_parts`](#readeropen_parts), [`open_devices`](#readeropen_devices), [`capture_stats`](#readercapture_stats), [`end_capture`](#readerend_capture), [`clock_us`](#readerclock_us), [`cover`](#readercover), [`info`](#readerinfo), [`read_frame`](#readerread_frame), [`read_from`](#readerread_from), [`uses_hardware`](#readeruses_hardware), [`seek`](#readerseek), [`close`](#readerclose)
   - `Cancel`: [`new`](#cancelnew), [`cancel`](#cancelcancel), [`close`](#cancelclose)
   - `Feed`: [`new`](#feednew), [`next`](#feednext), [`give`](#feedgive), [`fail`](#feedfail), [`close`](#feedclose)
   - `Bell`: [`new`](#bellnew), [`ring`](#bellring), [`wait`](#bellwait), [`now_ms`](#bellnow_ms), [`close`](#bellclose)
@@ -285,6 +285,54 @@ pub let SCRIPT_REFUSED : Int = -10068
 ```
 
 An AviSynth script, with any FFmpeg: to open it is to run it.
+
+### `NO_DEVICES`
+
+```pion
+pub let NO_DEVICES : Int = -10121
+```
+
+Codes in `FfmpegError::Other` of cameras, microphones and screens. This FFmpeg has no such kind of device, or the package `ffmpeg_devices` did not open it.
+
+### `DEVICE_MODE`
+
+```pion
+pub let DEVICE_MODE : Int = -10122
+```
+
+The device does not give that size, rate or number of channels.
+
+### `DEVICE_SILENT`
+
+```pion
+pub let DEVICE_SILENT : Int = -10123
+```
+
+It gave nothing for longer than `DeviceSource.silent_us`.
+
+### `DEVICE_GONE`
+
+```pion
+pub let DEVICE_GONE : Int = -10124
+```
+
+It was unplugged, or ended by itself.
+
+### `NO_ACCESS`
+
+```pion
+pub let NO_ACCESS : Int = -10125
+```
+
+The system does not let this program at it; `message` says where to change that.
+
+### `NO_CAPTURE`
+
+```pion
+pub let NO_CAPTURE : Int = -10126
+```
+
+Nothing here can: another system, or a screen of Wayland.
 
 ### `COPY_CONTAINER`
 
@@ -1013,6 +1061,89 @@ pub fn Reader::open_parts(parts : Parts, options : ReadOptions) -> Result[Reader
 ```
 
 `open` on an input that comes from the first byte to the last, of any size: see `Parts`. `seek` cannot go back on such a reader; it leaves out what ends before that time. `info` knows no duration. Parts have one reader ever, as a feed.
+
+### `DeviceSource`
+
+```pion
+pub val struct DeviceSource {
+  /// FFmpeg's name of the kind of device: `v4l2`, `x11grab`, `pulse`, `alsa`, `gdigrab`, `dshow`, `avfoundation`.
+  pub format : String
+  /// Which one, as FFmpeg names it. Neither a path, but for `/dev/video` and a number, nor an address.
+  pub id : String
+  /// It gives sound, not pictures.
+  pub sound : Bool
+  /// 0 is what the device likes; a screen needs its size. What it cannot do is `DEVICE_MODE`, never something else
+  /// instead.
+  pub width : Int
+  pub height : Int
+  pub fps_num : Int
+  pub fps_den : Int
+  pub sample_rate : Int
+  pub channels : Int
+  /// Of screens: draw the mouse pointer, and the corner of the part to take.
+  pub cursor : Bool
+  pub x : Int
+  pub y : Int
+  /// Puts the sound that much later than the device says, or earlier.
+  pub delay_us : Int64
+  /// How long it may give nothing before that is `DEVICE_SILENT`.
+  pub silent_us : Int64
+}
+```
+
+A camera, a microphone or a screen, for `Reader::open_devices`. The package `ffmpeg_devices` makes these.
+
+### `Reader::open_devices`
+
+```pion
+pub fn Reader::open_devices(sources : ImmArray[DeviceSource], options : ReadOptions) -> Result[Reader, FfmpegError]
+```
+
+`open` on devices: one of pictures, one of sound or one of each, on one clock. For the package `ffmpeg_devices`, which knows what there is and links FFmpeg's `libavdevice`: programs call that one. Without it no device is known here (`NO_DEVICES`). Returns once every device has given something. `read_frame` then waits for what comes, until `end_capture`, `close` or an error.
+
+### `CaptureStats`
+
+```pion
+pub val struct CaptureStats {
+  /// The moment of time 0, by the system's clock that nobody can set (`CLOCK_MONOTONIC`, Windows'
+  /// `QueryPerformanceCounter`), in microseconds: it puts what several readers give in one order.
+  pub started_mono_us : Int64
+  /// Left out because the program read too slowly and the queue was full. Exact. Silence takes the place of samples.
+  pub dropped_frames : Int64
+  pub dropped_samples : Int64
+  /// Pictures that the device gave as damaged (`v4l2` says so). Exact.
+  pub damaged_frames : Int64
+  /// By the gaps in the device's times. An estimate for pictures: a camera that takes fewer in the dark counts too.
+  pub missing_frames : Int64
+  /// Likewise, filled with silence, by the reader's rate. Less than 25 ms at once is made good without a gap, by
+  /// stretching what follows, and does not count.
+  pub missing_samples : Int64
+  /// The other way round: the microphone gave more sound than time went by, and that much was cut out.
+  pub surplus_samples : Int64
+  /// What went wrong with the camera or the screen, and with the microphone: this says which one `read_frame` failed
+  /// for. `None` while nothing did.
+  pub video_error : Option[FfmpegError]
+  pub audio_error : Option[FfmpegError]
+}
+```
+
+What a reader of devices has done so far.
+
+### `Reader::capture_stats`
+
+```pion
+pub fn Reader::capture_stats(self : Reader) -> Result[CaptureStats, FfmpegError]
+```
+
+How much was lost, and when time 0 was. `BadArg` for a reader of anything but devices. Does not wait for a `read_frame` on another thread.
+
+### `Reader::end_capture`
+
+```pion
+pub fn Reader::end_capture(self : Reader) -> Result[Unit, FfmpegError]
+```
+
+Ends a recording at this moment. `read_frame` still gives what the devices took until now, pictures and sound to the same moment, and then `None`: go on until there, or the last sound is lost, which comes later than the pictures. Returns at once, also while another thread waits in `read_frame`. `BadArg` for a reader of anything but devices.
 
 ### `Reader::clock_us`
 

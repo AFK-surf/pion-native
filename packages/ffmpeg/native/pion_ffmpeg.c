@@ -508,6 +508,20 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
               "it, open it by open_url with \"file\", \"http\", \"https\", \"tls\" and \"tcp\" allowed and tls_verify=0";
         break;
     case PION_FFMPEG_E_SCRIPT: own = "an AviSynth script: to open it is to run it"; break;
+    case PION_FFMPEG_E_NO_DEVICES: own = "this FFmpeg has no such kind of device, or ffmpeg_devices did not open it"; break;
+    case PION_FFMPEG_E_DEVICE_MODE: own = "the device does not give that size, rate or number of channels"; break;
+    case PION_FFMPEG_E_DEVICE_SILENT: own = "the device gave nothing for too long"; break;
+    case PION_FFMPEG_E_DEVICE_GONE: own = "the device was unplugged, or ended by itself"; break;
+    case PION_FFMPEG_E_NO_CAPTURE: own = "cameras, microphones and screens cannot be read on this system (under Wayland, no screen)"; break;
+    case PION_FFMPEG_E_NO_ACCESS:
+#if defined(_WIN32)
+        own = "the system does not allow it: Settings > Privacy & security > Camera or Microphone, also for desktop apps";
+#elif defined(__APPLE__)
+        own = "the system does not allow it: System Settings > Privacy & Security > Camera, Microphone or Screen Recording";
+#else
+        own = "the system does not allow it: a camera needs the group \"video\", which counts from the next login on";
+#endif
+        break;
     case PION_FFMPEG_E_MP4_ONLY: own = "only MP4 and MOV can hide a beginning or have their index first"; break;
     case PION_FFMPEG_E_HIDE_LATER: own = "only the first clip can hide its beginning"; break;
     case PION_FFMPEG_E_BSF_REFUSED: own = "a bitstream filter that is not allowed"; break;
@@ -744,6 +758,13 @@ typedef struct decoder {
     AVChannelLayout swr_in;
     enum AVSampleFormat swr_format;
     int swr_rate, out_rate, out_channels;
+#if !defined(__EMSCRIPTEN__)
+    // Of a device's sound, which is kept on time (`sound_on_time`):
+    int paced;       // it has begun, at second 0: from there on the samples given count, not the times of packets
+    int64_t given;   // samples given
+    int64_t hush;    // samples of silence to be given first
+    double ratio;    // by how much what comes now is made longer
+#endif
 } decoder_t;
 
 // How a picture as it is stored becomes one as it is shown: rows become columns first, then it is mirrored.
@@ -2242,6 +2263,10 @@ int32_t pion_ffmpeg_cancel_close(int64_t h) {
 }
 #endif
 
+#if !defined(__EMSCRIPTEN__)
+#include "pion_ffmpeg_device.h"
+#endif
+
 #if defined(__EMSCRIPTEN__)
 #define NET_ENTER(x) (void)(x)
 #define NET_LEAVE(x, rc) (rc)
@@ -2275,6 +2300,7 @@ typedef struct reader {
     struct parts *parts; // likewise
     int32_t lost;    // why the feed or the connection gave no more when something was needed: later calls say it again
     struct net *net; // a connection of FFmpeg's own; NULL = none
+    struct capture *capture; // devices in place of a demuxer: `fmt` then only says what they give
     uint8_t *mem;
     int64_t mem_len;
     int64_t mem_pos;
@@ -2429,6 +2455,11 @@ static void reader_free(reader_t *r) {
     }
     input_drop(&r->input);
     net_farewell(r->net);
+    if (r->capture != NULL) {
+        capture_free(r->capture);
+        avformat_free_context(r->fmt); // nobody opened it, so it cannot be closed
+        r->fmt = NULL;
+    }
 #endif
     bitmaps_free(r->bitmaps);
     forget_kept(r, r->n_kept);
@@ -2584,6 +2615,9 @@ static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecC
     }
     c->pkt_timebase = st->time_base;
     c->thread_count = r->threads;
+    if (r->capture != NULL) {
+        c->thread_type = FF_THREAD_SLICE; // each other thread would keep a picture back
+    }
     c->max_pixels = PION_FFMPEG_MAX_PIXELS;
 #if LIBAVCODEC_VERSION_MAJOR >= 60
     c->flags |= AV_CODEC_FLAG_COPY_OPAQUE; // for `packet_of`
@@ -2803,8 +2837,8 @@ static int open_format(AVFormatContext **fmt, const char *url, const AVInputForm
     return avformat_open_input(fmt, url, format, opts);
 }
 
-// Opens `url`, or `r->feed`, `r->parts` or `r->mem` when it is NULL.
-static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
+// What `cfg` says, and what every reader needs.
+static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     r->video.index = -1;
     r->audio[0].index = -1;
     r->skip_us = PION_FFMPEG_UNKNOWN;
@@ -2823,6 +2857,39 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     r->fmt = avformat_alloc_context();
     if (r->pkt == NULL || r->frame == NULL || r->fmt == NULL) {
         return PION_FFMPEG_E_NOMEM;
+    }
+    return 0;
+}
+
+// Opens the decoders of the streams that `cfg` chooses from `r->fmt`.
+static int32_t reader_choose(reader_t *r, const int64_t *cfg) {
+    int want_video = cfg[PION_FFMPEG_RCFG_VIDEO] != 0;
+    int want_audio = cfg[PION_FFMPEG_RCFG_AUDIO] != 0;
+    int32_t st = want_video ? open_decoder(r, AVMEDIA_TYPE_VIDEO, cfg[PION_FFMPEG_RCFG_VIDEO] - 2, &r->video) : 0;
+    int tracks = !want_audio ? 0 : FFMAX((int)cfg[PION_FFMPEG_RCFG_TRACKS], 1);
+    for (int i = 0; i < tracks && st == 0; i++) {
+        int64_t wanted = cfg[PION_FFMPEG_RCFG_TRACKS] == 0 ? -1 : cfg[PION_FFMPEG_RCFG_CELLS + i];
+        r->audio[i].index = -1;
+        r->n_audio = i + 1;
+        st = open_decoder(r, AVMEDIA_TYPE_AUDIO, wanted, &r->audio[i]);
+    }
+    if (st != 0) {
+        return st;
+    }
+    if ((want_video || want_audio) && r->video.index < 0 && r->audio[0].index < 0) {
+        return PION_FFMPEG_E_NO_STREAM;
+    }
+    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        r->fmt->streams[i]->discard = decoder_of(r, (int)i) == NULL ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
+    }
+    return 0;
+}
+
+// Opens `url`, or `r->feed`, `r->parts` or `r->mem` when it is NULL.
+static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
+    int32_t ready = reader_setup(r, cfg);
+    if (ready != 0) {
+        return ready;
     }
     const AVInputFormat *format = NULL;
     if (url == NULL) {
@@ -2917,27 +2984,7 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     if (clamp_us(r->start_us) != r->start_us) {
         return AVERROR_INVALIDDATA;
     }
-
-    int want_video = cfg[PION_FFMPEG_RCFG_VIDEO] != 0;
-    int want_audio = cfg[PION_FFMPEG_RCFG_AUDIO] != 0;
-    int32_t st = want_video ? open_decoder(r, AVMEDIA_TYPE_VIDEO, cfg[PION_FFMPEG_RCFG_VIDEO] - 2, &r->video) : 0;
-    int tracks = !want_audio ? 0 : FFMAX((int)cfg[PION_FFMPEG_RCFG_TRACKS], 1);
-    for (int i = 0; i < tracks && st == 0; i++) {
-        int64_t wanted = cfg[PION_FFMPEG_RCFG_TRACKS] == 0 ? -1 : cfg[PION_FFMPEG_RCFG_CELLS + i];
-        r->audio[i].index = -1;
-        r->n_audio = i + 1;
-        st = open_decoder(r, AVMEDIA_TYPE_AUDIO, wanted, &r->audio[i]);
-    }
-    if (st != 0) {
-        return st;
-    }
-    if ((want_video || want_audio) && r->video.index < 0 && r->audio[0].index < 0) {
-        return PION_FFMPEG_E_NO_STREAM;
-    }
-    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
-        r->fmt->streams[i]->discard = decoder_of(r, (int)i) == NULL ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
-    }
-    return 0;
+    return reader_choose(r, cfg);
 }
 
 static int64_t publish_reader(reader_t *r, int32_t st) {
@@ -3092,6 +3139,66 @@ int64_t pion_ffmpeg_reader_open_parts(int64_t parts, const int64_t *cfg) {
 }
 #endif
 
+#if !defined(__EMSCRIPTEN__)
+int64_t pion_ffmpeg_reader_open_devices(const char *text, int64_t text_len, const int64_t *cells, int32_t n,
+                                        const int64_t *cfg) {
+    int32_t st = check_reader_cfg(cfg);
+    if (st == 0) {
+        st = begin();
+    }
+    if (st != 0) {
+        return st;
+    }
+    reader_t *r = calloc(1, sizeof(*r));
+    if (r == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    st = capture_new(text, text_len, cells, n, &r->capture);
+    st = st == 0 ? reader_setup(r, cfg) : st;
+    st = st == 0 ? capture_start(r->capture) : st;
+    st = st == 0 ? capture_streams(r->capture, r->fmt) : st;
+    r->hardware = 0;
+    return publish_reader(r, st == 0 ? reader_choose(r, cfg) : st);
+}
+
+int32_t pion_ffmpeg_reader_capture(int64_t h, int64_t *cells) {
+    if (cells == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    // Only pinned: a read of the same reader may be waiting.
+    pion_ffmpeg_slot_t *s = pin(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    capture_t *c = ((const reader_t *)s->obj)->capture;
+    if (c != NULL) {
+        pion_ffmpeg_lock(&c->lock);
+        memcpy(cells, c->stats, sizeof(c->stats));
+        for (int i = 0; i < c->n; i++) {
+            cells[c->grabs[i].is_sound ? PION_FFMPEG_CAPTURE_SOUND_STATUS : PION_FFMPEG_CAPTURE_PICTURE_STATUS] = FFMIN(c->grabs[i].status, 0);
+        }
+        pion_ffmpeg_unlock(&c->lock);
+    }
+    unpin(s);
+    return c != NULL ? 0 : PION_FFMPEG_E_BAD_ARG;
+}
+
+int32_t pion_ffmpeg_reader_capture_end(int64_t h) {
+    pion_ffmpeg_slot_t *s = pin(h, PION_FFMPEG_SLOT_READER); // only that, as above
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    capture_t *c = ((const reader_t *)s->obj)->capture;
+    if (c != NULL) {
+        pion_ffmpeg_lock(&c->lock);
+        capture_end(c);
+        pion_ffmpeg_unlock(&c->lock);
+    }
+    unpin(s);
+    return c != NULL ? 0 : PION_FFMPEG_E_BAD_ARG;
+}
+#endif
+
 int32_t pion_ffmpeg_reader_close(int64_t h) {
 #if !defined(__EMSCRIPTEN__)
     // A read that waits for its feed or parts ends now, not after the feed's timeout.
@@ -3106,6 +3213,9 @@ int32_t pion_ffmpeg_reader_close(int64_t h) {
         }
         if (r->net != NULL) {
             a_store64(&r->net->over, 1);
+        }
+        if (r->capture != NULL) {
+            capture_stop(r->capture);
         }
         unpin(s);
     }
@@ -3905,6 +4015,17 @@ static int64_t give_audio(const reader_t *r, decoder_t *d, const AVFrame *f, int
         return 0;
     }
     pts -= swr_get_delay(d->swr, 1000000);
+#if !defined(__EMSCRIPTEN__)
+    if (d->paced) {
+        pts = av_rescale(d->given, 1000000, d->out_rate);
+        // For the next 10 s, or until the next packet says something else.
+        int over = d->out_rate * 10;
+        int rc = swr_set_compensation(d->swr, (int)lrint(d->ratio * over), over);
+        if (rc < 0) {
+            return status_of(rc);
+        }
+    }
+#endif
     int cap = swr_get_out_samples(d->swr, f == NULL ? 0 : f->nb_samples);
     if (cap <= 0) {
         return status_of(cap);
@@ -3930,12 +4051,68 @@ static int64_t give_audio(const reader_t *r, decoder_t *d, const AVFrame *f, int
     info[5] = d->out_rate;
     info[6] = d->out_channels;
     info[7] = n;
+#if !defined(__EMSCRIPTEN__)
+    d->given += n;
+#endif
     return n * width;
 }
+
+#if !defined(__EMSCRIPTEN__)
+// Silence where sound of a device is missing, at most a second at a time.
+static int64_t give_hush(const reader_t *r, decoder_t *d, uint8_t **out, int64_t *info) {
+    int64_t n = FFMIN(d->hush, d->out_rate);
+    int64_t size = n * d->out_channels * bytes_of(r->want_float);
+    *out = calloc(1, (size_t)size);
+    if (*out == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    info[0] = PION_FFMPEG_KIND_AUDIO;
+    info[1] = av_rescale(d->given, 1000000, d->out_rate);
+    info[2] = av_rescale(n, 1000000, d->out_rate);
+    info[5] = d->out_rate;
+    info[6] = d->out_channels;
+    info[7] = n;
+    info[8] = d->index;
+    d->given += n;
+    d->hush -= n;
+    return size;
+}
+
+// The next packet of the devices into `r->pkt`, or why there is none.
+static int32_t capture_next(reader_t *r) {
+    for (;;) {
+        int index = -1;
+        int32_t st = 0;
+        grabbed_t *p = capture_take(r->capture, &index, &st);
+        if (p == NULL) {
+            return st;
+        }
+        decoder_t *d = decoder_of(r, index);
+        const grab_t *g = &r->capture->grabs[index];
+        int channels = g->is_sound && r->want_channels == 0 ? g->par->ch_layout.nb_channels : r->want_channels;
+        int rate = g->is_sound && r->want_rate == 0 ? g->par->sample_rate : r->want_rate;
+        if (d == NULL || (g->is_sound && !sound_on_time(r->capture, d, g, p, rate, channels))) {
+            grabbed_free(p);
+            continue;
+        }
+        av_packet_move_ref(r->pkt, p->pkt);
+        r->pkt->stream_index = index;
+        r->pkt->pts = r->pkt->dts = p->at_us - r->capture->zero_us;
+        r->pkt->duration = p->dur_us;
+        grabbed_free(p);
+        return 0;
+    }
+}
+#endif
 
 // One frame of `d` if its decoder has one: its length, 0 when it needs input or is done.
 static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *info) {
     while (d->index >= 0 && !d->done) {
+#if !defined(__EMSCRIPTEN__)
+        if (d->hush > 0) {
+            return give_hush(r, d, out, info);
+        }
+#endif
         int rc = avcodec_receive_frame(d->ctx, r->frame);
         if (rc == AVERROR(EAGAIN)) {
             return 0;
@@ -4019,7 +4196,18 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             // Told to drain, a decoder only ever has a frame or its end.
             return over ? 0 : AVERROR_BUG;
         }
-        int rc = input_read(r, r->pkt);
+        int rc = 0;
+#if !defined(__EMSCRIPTEN__)
+        if (r->capture != NULL) {
+            rc = r->lost == 0 ? capture_next(r) : 0;
+            if (rc != 0 && rc != AVERROR_EOF) { // which is that of `capture_end`
+                r->lost = rc;
+            }
+        } else
+#endif
+        {
+            rc = input_read(r, r->pkt);
+        }
         if (r->lost != 0) { // whatever the demuxer makes of it: an end, or a packet that is cut short
             av_packet_unref(r->pkt);
             return r->lost;
@@ -4168,6 +4356,10 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
         int32_t st = seek_bitmaps(r, s, pos_us);
         release(s);
         return st;
+    }
+    if (r->capture != NULL) {
+        release(s);
+        return PION_FFMPEG_E_BAD_ARG;
     }
     if (r->parts != NULL) { // these only go on
         r->skip_us = pos_us;

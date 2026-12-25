@@ -1,0 +1,92 @@
+// What needs no device: a machine that runs this may have none. Reading from a real screen and a real sound server is in
+// `native/pion_ffmpeg_devices_test.c`, devices that misbehave are in `../ffmpeg/native/pion_ffmpeg_device_test.c`.
+
+import "ffmpeg"
+
+fn refused(r : Result[ffmpeg::Reader, ffmpeg::FfmpegError], what : String) -> ffmpeg::FfmpegError {
+  match r {
+    Ok(_) => panic(what + ": opened")
+    Err(e) => e
+  }
+}
+
+fn expect_bad(r : Result[ffmpeg::Reader, ffmpeg::FfmpegError], what : String) -> Unit {
+  let e = refused(r, what)
+  if e != ffmpeg::FfmpegError::BadArg {
+    panic(what + ": " + e.message())
+  }
+}
+
+test "lists devices, or none" {
+  for kind in [Kind::Camera, Kind::Microphone, Kind::Screen] {
+    match list(kind) {
+      Ok(all) => {
+        let mut defaults = 0
+        for d in all {
+          if d.kind != kind || d.id.is_empty() || d.name.is_empty() || (kind == Kind::Screen) != (d.width > 0 && d.height > 0) {
+            panic("a device without what it needs: " + d.id)
+          }
+          defaults = defaults + (if d.is_default { 1 } else { 0 })
+        }
+        if defaults > 1 {
+          panic("more than one default")
+        }
+      }
+      Err(e) => panic(e.message())
+    }
+  }
+}
+
+test "refuses what is no device" {
+  let o = device_options(0, 0, 0)
+  expect_bad(open(o), "nothing")
+  for id in [
+    "", "v4l2", " /dev/video0", "v4l2 ", "v4l2 /etc/passwd", "v4l2 /dev/video0/../sda", "concat a.mp4", "lavfi testsrc", "x11grab :0",
+    "x11grab :0 0,0", "x11grab :0 0,0,0x0", "x11grab host:0 0,0,640x480", "gdigrab title=Bank 0,0,640x480", "v4l2 http://example.com/",
+  ] {
+    let e = refused(open(o, video=Some(id)), id)
+    // A screen that cannot be here is told first.
+    if e != ffmpeg::FfmpegError::BadArg && e != ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE) {
+      panic(id + ": " + e.message())
+    }
+  }
+  expect_bad(open(o, audio=Some("alsa file:out.raw")), "a device that writes")
+  expect_bad(open(o, audio=Some("x11grab :0 0,0,640x480")), "a screen as sound")
+  // A second device, which nobody was asked for.
+  expect_bad(open(o, audio=Some("dshow Microphone:video=Camera")), "two devices in one name")
+}
+
+test "a part of a screen has to lie on it" {
+  let id = "x11grab :0 0,0,640x480"
+  let o = device_options(0, 0, 0)
+  expect_bad(open(DeviceOptions::{ ..o, x: -1 }, video=Some(id)), "left of it")
+  expect_bad(open(DeviceOptions::{ ..o, x: 640 }, video=Some(id)), "right of it")
+  expect_bad(open(DeviceOptions::{ ..o, x: 600, width: 100, height: 100 }, video=Some(id)), "beyond its edge")
+  expect_bad(open(DeviceOptions::{ ..o, y: 479, width: 100, height: 100 }, video=Some(id)), "below it")
+}
+
+fn expect(got : String, want : String) -> Unit {
+  if got != want {
+    panic("got " + got + ", want " + want)
+  }
+}
+
+test "all of an odd screen is even" {
+  let whole = fn(o : DeviceOptions) -> String {
+    match source("x11grab :0 10,20,1367x769", false, o) {
+      Ok(s) => "\{s.width}x\{s.height} \{s.x},\{s.y} \{s.fps_num}/\{s.fps_den}"
+      Err(e) => e.message()
+    }
+  }
+  let o = device_options(0, 0, 0)
+  expect(whole(o), "1366x768 10,20 30/1")
+  expect(whole(DeviceOptions::{ ..o, x: 1, fps_den: 0 }), "1366x768 11,20 30/1")
+  expect(whole(DeviceOptions::{ ..o, width: 101, height: 51 }), "101x51 10,20 30/1")
+}
+
+test "a camera that is not there" {
+  match refused(open(device_options(640, 480, 30), video=Some("v4l2 /dev/video63")), "no such camera") {
+    ffmpeg::FfmpegError::BadArg => panic("taken for a bad name")
+    _ => ()
+  }
+}

@@ -55,6 +55,9 @@ extern "C" fn pion_ffmpeg_parts_end(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_parts_fail(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_parts_close(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_reader_open_parts(parts : Int64, cfg : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_open_devices(text : Ptr, text_len : Int64, cells : Ptr, n : Int, cfg : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_capture(h : Int64, cells : Ptr) -> Int
+extern "C" fn pion_ffmpeg_reader_capture_end(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_reader_clock(h : Int64, start_us : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_info(h : Int64, info : Ptr, format : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_light(h : Int64, index : Int, light : Ptr) -> Int
@@ -884,6 +887,130 @@ pub fn Reader::open_parts(parts : Parts, options : ReadOptions) -> Result[Reader
   let h = unsafe { pion_ffmpeg_reader_open_parts(parts.handle, cfg) }
   unsafe { ptr_free(cfg) }
   reader_from(h)
+}
+
+/// A camera, a microphone or a screen, for `Reader::open_devices`. The package `ffmpeg_devices` makes these.
+pub val struct DeviceSource {
+  /// FFmpeg's name of the kind of device: `v4l2`, `x11grab`, `pulse`, `alsa`, `gdigrab`, `dshow`, `avfoundation`.
+  pub format : String
+  /// Which one, as FFmpeg names it. Neither a path, but for `/dev/video` and a number, nor an address.
+  pub id : String
+  /// It gives sound, not pictures.
+  pub sound : Bool
+  /// 0 is what the device likes; a screen needs its size. What it cannot do is `DEVICE_MODE`, never something else
+  /// instead.
+  pub width : Int
+  pub height : Int
+  pub fps_num : Int
+  pub fps_den : Int
+  pub sample_rate : Int
+  pub channels : Int
+  /// Of screens: draw the mouse pointer, and the corner of the part to take.
+  pub cursor : Bool
+  pub x : Int
+  pub y : Int
+  /// Puts the sound that much later than the device says, or earlier.
+  pub delay_us : Int64
+  /// How long it may give nothing before that is `DEVICE_SILENT`.
+  pub silent_us : Int64
+}
+
+/// `open` on devices: one of pictures, one of sound or one of each, on one clock. For the package `ffmpeg_devices`,
+/// which knows what there is and links FFmpeg's `libavdevice`: programs call that one. Without it no device is known
+/// here (`NO_DEVICES`). Returns once every device has given something. `read_frame` then waits for what comes, until
+/// `end_capture`, `close` or an error.
+pub fn Reader::open_devices(sources : ImmArray[DeviceSource], options : ReadOptions) -> Result[Reader, FfmpegError] {
+  let names : Array[String] = []
+  let values : Array[Int64] = []
+  for d in sources {
+    names.push(d.format)
+    names.push(d.id)
+    values.push(flag(d.sound))
+    for v in [d.width, d.height, d.fps_num, d.fps_den] {
+      values.push(v.to_int64())
+    }
+    values.push(flag(d.cursor))
+    for v in [d.x, d.y, d.sample_rate, d.channels] {
+      values.push(v.to_int64())
+    }
+    values.push(d.delay_us)
+    values.push(d.silent_us)
+  }
+  if names.is_empty() {
+    return Err(FfmpegError::BadArg)
+  }
+  let cfg = read_cells(options)?
+  let list = cells(values)
+  let text = joined(names)
+  let h = unsafe { pion_ffmpeg_reader_open_devices(
+    bytes_data_ptr(text),
+    text.length().to_int64(),
+    list,
+    sources.length(),
+    cfg,
+  ) }
+  let _ = text.length()
+  unsafe { ptr_free(list) }
+  unsafe { ptr_free(cfg) }
+  reader_from(h)
+}
+
+/// What a reader of devices has done so far.
+pub val struct CaptureStats {
+  /// The moment of time 0, by the system's clock that nobody can set (`CLOCK_MONOTONIC`, Windows'
+  /// `QueryPerformanceCounter`), in microseconds: it puts what several readers give in one order.
+  pub started_mono_us : Int64
+  /// Left out because the program read too slowly and the queue was full. Exact. Silence takes the place of samples.
+  pub dropped_frames : Int64
+  pub dropped_samples : Int64
+  /// Pictures that the device gave as damaged (`v4l2` says so). Exact.
+  pub damaged_frames : Int64
+  /// By the gaps in the device's times. An estimate for pictures: a camera that takes fewer in the dark counts too.
+  pub missing_frames : Int64
+  /// Likewise, filled with silence, by the reader's rate. Less than 25 ms at once is made good without a gap, by
+  /// stretching what follows, and does not count.
+  pub missing_samples : Int64
+  /// The other way round: the microphone gave more sound than time went by, and that much was cut out.
+  pub surplus_samples : Int64
+  /// What went wrong with the camera or the screen, and with the microphone: this says which one `read_frame` failed
+  /// for. `None` while nothing did.
+  pub video_error : Option[FfmpegError]
+  pub audio_error : Option[FfmpegError]
+}
+
+/// How much was lost, and when time 0 was. `BadArg` for a reader of anything but devices. Does not wait for a
+/// `read_frame` on another thread.
+pub fn Reader::capture_stats(self : Reader) -> Result[CaptureStats, FfmpegError] {
+  let p = cells([0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L])
+  let rc = unsafe { pion_ffmpeg_reader_capture(self.handle, p) }
+  let at = fn(i : Int) -> Int64 { unsafe { ptr_read_i64(p, (i * 8).to_int64()) } }
+  let wrong = fn(i : Int) -> Option[FfmpegError] {
+    match status_unit(at(i).to_int()) {
+      Ok(_) => None
+      Err(e) => Some(e)
+    }
+  }
+  let stats = CaptureStats::{
+    started_mono_us: at(0),
+    dropped_frames: at(1),
+    dropped_samples: at(2),
+    damaged_frames: at(3),
+    missing_frames: at(4),
+    missing_samples: at(5),
+    surplus_samples: at(8),
+    video_error: wrong(6),
+    audio_error: wrong(7),
+  }
+  unsafe { ptr_free(p) }
+  status_unit(rc)?
+  Ok(stats)
+}
+
+/// Ends a recording at this moment. `read_frame` still gives what the devices took until now, pictures and sound to the
+/// same moment, and then `None`: go on until there, or the last sound is lost, which comes later than the pictures.
+/// Returns at once, also while another thread waits in `read_frame`. `BadArg` for a reader of anything but devices.
+pub fn Reader::end_capture(self : Reader) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_reader_capture_end(self.handle) })
 }
 
 /// The time, by the input's own clock, that this reader calls 0. Inputs cut out of one long recording, as the segments
@@ -2254,6 +2381,20 @@ pub let OUTPUT_FAILED : Int = -10069
 pub let DASH_REFUSED : Int = -10067
 /// An AviSynth script, with any FFmpeg: to open it is to run it.
 pub let SCRIPT_REFUSED : Int = -10068
+
+/// Codes in `FfmpegError::Other` of cameras, microphones and screens. This FFmpeg has no such kind of device, or the
+/// package `ffmpeg_devices` did not open it.
+pub let NO_DEVICES : Int = -10121
+/// The device does not give that size, rate or number of channels.
+pub let DEVICE_MODE : Int = -10122
+/// It gave nothing for longer than `DeviceSource.silent_us`.
+pub let DEVICE_SILENT : Int = -10123
+/// It was unplugged, or ended by itself.
+pub let DEVICE_GONE : Int = -10124
+/// The system does not let this program at it; `message` says where to change that.
+pub let NO_ACCESS : Int = -10125
+/// Nothing here can: another system, or a screen of Wayland.
+pub let NO_CAPTURE : Int = -10126
 
 /// Codes in `FfmpegError::Other` when streams cannot be copied; `message` describes each.
 /// The output container cannot hold a chosen stream, or a cover.

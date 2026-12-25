@@ -316,9 +316,19 @@ static void test_files(int64_t io) {
     IS(pion_aio_read_at(io, f, 0, a + 1, 4096), PION_AIO_E_INVALID);
     IS(pion_aio_read_at(io, f, 0, a, 4096), 13);
     free(a);
-    b = pion_aio_batch_open(io, 2, 4096);
+    b = pion_aio_batch_open(io, 4, 4096);
     sub(b, PION_AIO_READ, f, 0);
     IS(one(b).res, 13);
+    /* The disk is waited for by a thread, never by the batch: that would let one read run at a time. Whole blocks and
+     * the second read count: a short one, or one that finds unwritten pages in the cache, goes to a thread anyway. */
+    IS(truncate(g_path, 8192), 0);
+    int64_t before = pion_aio_test_pool_ops();
+    for (int i = 0; i < 2; i++) {
+      sub(b, PION_AIO_READ, f, 0);
+      IS(one(b).res, 4096);
+    }
+    if (g_mode == PION_AIO_EPOLL || g_mode == PION_AIO_THREADS) IS(pion_aio_test_pool_ops() - before, 2);
+    IS(truncate(g_path, 13), 0);
     pion_aio_batch_close(b);
     pion_aio_close(io, f);
   }

@@ -2151,6 +2151,11 @@ fn or_unknown(v : Option[Int64]) -> Int64 {
 /// clips, end with the last one and never make the file longer. One of which nothing lies in the file is
 /// `COPY_EMPTY`. Nothing is encoded, so the container has to take them as they are (`COPY_CONTAINER`).
 ///
+/// `bsf` names bitstream filters as FFmpeg's `-bsf` does, for each which streams of the new file and their filters:
+/// `[("v", "h264_metadata=colour_primaries=9,filter_units=remove_types=6")]`. Streams are `""` (all), `v`, `a`, `s`, one
+/// of a kind (`a:1`) or a number (`2`), covers never; the last one that fits a stream counts, and one that fits none is
+/// `BSF_STREAM`. The README lists the filters.
+///
 /// The data goes to a temporary file beside `path`, which takes its place only once complete: until
 /// then, and after a failure or an early `close`, whatever was at `path` is untouched.
 pub fn Remuxer::create(
@@ -2161,6 +2166,7 @@ pub fn Remuxer::create(
   index_first : Bool = false,
   metadata : Option[Metadata] = None,
   tracks : Array[Track] = [],
+  bsf : Array[(String, String)] = [],
 ) -> Result[Remuxer, FfmpegError] {
   let (which, only) = match streams {
     All => (0, [])
@@ -2202,6 +2208,9 @@ pub fn Remuxer::create(
       Err(_) => E_BAD_ARG
     }
     None => 0
+  }
+  if rc == 0 {
+    rc = give_bsf(h, bsf)
   }
   for c in clips {
     if rc == 0 {
@@ -2317,8 +2326,9 @@ pub fn remux(
   index_first : Bool = false,
   metadata : Option[Metadata] = None,
   tracks : Array[Track] = [],
+  bsf : Array[(String, String)] = [],
 ) -> Result[Array[Int64], FfmpegError] {
-  let m = Remuxer::create(path, clips, streams=streams, format=format, index_first=index_first, metadata=metadata, tracks=tracks)?
+  let m = Remuxer::create(path, clips, streams=streams, format=format, index_first=index_first, metadata=metadata, tracks=tracks, bsf=bsf)?
   let mut out : Result[Array[Int64], FfmpegError] = Ok(m.starts)
   let mut open = true
   while open {

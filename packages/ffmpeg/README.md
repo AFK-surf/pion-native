@@ -409,6 +409,51 @@ for m in burnt.missing_text()? {
 - **Refused**: raw H.264 and AVI with B-frames, whose packets have no times (`COPY_NO_TIMES`); part of a FLAC stream in a `.flac` file, whose frames are numbered (`COPY_CONTAINER`: use `.mka` or `.mp4`); a file whose streams lie so far apart that more than 64 MiB would have to wait in memory for the end of the picture (`Limit`; the file itself may be fine).
 - **Index of an MP4**: at the end, as FFmpeg does by default, so a web page has to ask for the end of the file before it can play. `index_first` puts it at the beginning: the file is then written twice, the second time in the last `step`, which can take as long as copying it (a `close` stops that too). MP4 and MOV only (`COPY_MP4_ONLY`).
 
+### Changing packets while copying (`bsf`)
+
+FFmpeg's bitstream filters, as its `-bsf` option takes them: they change the packets, and nothing is decoded or encoded. `remux` and `Remuxer::create` take a list of which streams of the new file, and their filters.
+
+```pion
+// A file that says the wrong colours (here: it is HDR10), without its SEI messages
+let hdr = "h264_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9"
+ffmpeg::remux("right.mp4", [ffmpeg::clip("in.mp4")], bsf=[("v", hdr + ",filter_units=remove_types=6")])?
+
+// The bare H.264 of a file, and an MPEG-TS
+ffmpeg::remux("out.h264", [ffmpeg::clip("in.mp4")], streams=ffmpeg::Streams::Video, bsf=[("v", "h264_mp4toannexb")])?
+ffmpeg::remux("out.ts", [ffmpeg::clip("in.mp4")])? // what a container needs happens by itself, as ever
+```
+
+- **Which streams**: `""` is all, `v`, `a` and `s` those of a kind, `a:1` the second one of sound, `2` the third stream, counted in the new file. Where several fit a stream, the last one counts. One that fits none is an error (`BSF_STREAM`). Covers are never filtered and do not count.
+- **The filters**: `name=option=value:option=value,name`, with FFmpeg's quotes and backslashes, at most 16 for a stream. `has_bsf` says whether the linked FFmpeg has one.
+- **Clips that are joined**: one chain runs through the whole stream, from the first clip to the last. So `N` of `setts` counts on, and its times are in the ticks of the first clip. Whether clips fit together is asked before the filters: they cannot make two fit that differ.
+- **Times**: the clips are cut and laid one behind the other first, and the filters get those times, rounded to what the container can hold (Matroska: milliseconds). They may move or drop packets, but one without a time, one shown before it is decoded, and one set back by more than a second is an error (`BSF_FAILED`), and so is a stream of which nothing is left. A packet without data goes past the filters, which would take it for the end; with one that changes times or waits for more packets (`setts`, `dts2pts`, `pcm_rechunk`, the merging ones) it is an error.
+- **What the container says** changes along with the stream, since players believe an MP4's own words first. The `*_metadata` filters for video take along: primaries, transfer, matrix and range of the colours, the shape of a pixel (`sample_aspect_ratio`, for MPEG-2 `display_aspect_ratio`), and for H.264 and HEVC the size of the picture after `crop_*`. Every other option (level, profile, frame rate, ...) changes the stream alone.
+- **Errors** are `Other` with `BSF_REFUSED`, `BSF_MISSING`, `BSF_OPTION`, `BSF_STREAM` or `BSF_FAILED`, and `message()` names the filter, option or stream. All but the last come before there is a file, and none leaves one.
+
+Which filters there are. The source of each was read in FFmpeg 5.1 to 9.1: none opens a file or a connection, loads code, looks for a codec by its name or needs a device. Any other name is `BSF_REFUSED`.
+
+| Filters | What they do, and what their options can be |
+| --- | --- |
+| `apv_metadata`, `av1_metadata`, `h264_metadata`, `hevc_metadata`, `lcevc_metadata`, `mpeg2_metadata`, `opus_metadata`, `prores_metadata`, `vp9_metadata`, `vvc_metadata` | Write into the headers. Numbers; `sei_user_data` is text for the stream itself |
+| `aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `vvc_mp4toannexb`, `dump_extra`, `remove_extra`, `extract_extradata`, `av1_frame_merge`, `av1_frame_split`, `evc_frame_merge`, `vp9_superframe`, `vp9_superframe_split`, `vvc_frame_merge`, ... | The same data packed another way: start codes or lengths, headers in the packets or beside them. Numbers and flags |
+| `filter_units`, `h264_redundant_pps`, `chomp`, `dca_core`, `eac3_core`, `truehd_core`, `vp9_raw_reorder`, `mpeg4_unpack_bframes`, `pgs_frame_merge`, `dovi_rpu`, ... | Leave parts out, or put them in order. Numbers |
+| `mjpeg2jpeg`, `mjpegadump`, `imxdump`, `mov2textsub`, `text2movsub`, `media100_to_mjpegb`, `ahx_to_mp2`, `mp3decomp`, ... | From one form of a codec into another. The container is asked about the new one: with `mov2textsub`, subtitles of an MP4 go into Matroska |
+| `setts`, `dts2pts` | Times. Arithmetic only |
+| `noise`, `null`, `showinfo`, `trace_headers`, `dv_error_marker` | Damage on purpose, do nothing, or write to FFmpeg's log |
+| Not allowed: `lcevc_merge`, which takes two streams; `eia608_to_smpte436m` and `smpte436m_to_eia608`, one side of which is a data stream | |
+
+Compared with the `ffmpeg` command (7.1.6, both with the same libraries): 31 commands with `-c copy -bsf`, among H.264, HEVC, VP9, AV1, MPEG-2 and AAC, in MP4, Matroska, WebM, IVF, MPEG-TS and bare streams. The packets are the same byte for byte, and so are their times but for 1 ms in some sound from MPEG-TS to Matroska. On purpose, five things are not:
+
+| | `ffmpeg` | Here |
+| --- | --- | --- |
+| A filter that fails on a packet | Goes on, and leaves a file without those packets; the exit code can be 0 | `BSF_FAILED`, and no file |
+| Filters for a stream that is not there | Left out without a word | `BSF_STREAM` |
+| Colours, shape and size in the container | Colours and size follow in some versions and for some filters, the shape of a pixel does not | As the stream says |
+| `h264_metadata` or another filter that gives start codes, from MP4 or Matroska into MPEG-TS or a bare stream, without `h264_mp4toannexb` before it | A file without the codec headers, unless the packets had them: nothing plays it | `h264_mp4toannexb` (`hevc_`, `vvc_`) comes first by itself |
+| `mov2textsub`, `text2movsub` | Take any stream and leave the codec's name as it was: the file says MP4 subtitles and holds plain text | Take subtitles of that format only, and the file says what it holds |
+
+MPEG-TS packs sound another way than the command does by default, with or without filters: one packet of sound in each PES packet, as with its `-muxdelay 0`. The sound is the same.
+
 ## Safety
 
 - Handles are private, checked by generation and closed by draining: a call after `close`, on any thread, is `BadHandle`. Calls on one handle run one at a time; different handles run in parallel.

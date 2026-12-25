@@ -1,0 +1,44 @@
+///| Bitstream filters: they change copied packets, or leave some out, without decoding them.
+
+extern "C" fn pion_ffmpeg_has_bsf(name : Ptr, len : Int64) -> Int
+extern "C" fn pion_ffmpeg_remux_bsf(h : Int64, text : Ptr, text_len : Int64, n : Int64) -> Int
+
+/// `FfmpegError::Other` with this code: a bitstream filter that is not one of those allowed. After this one and the
+/// next four, `message()` names the filter, and the option or stream, as long as the same thread had no newer such error.
+pub let BSF_REFUSED : Int = -10071
+
+/// This FFmpeg build has no such bitstream filter (`has_bsf`).
+pub let BSF_MISSING : Int = -10072
+
+/// The bitstream filter has no such option, or it cannot have that value.
+pub let BSF_OPTION : Int = -10073
+
+/// No copied stream is the one named, or the bitstream filter does not take it: another codec, or damaged headers.
+pub let BSF_STREAM : Int = -10074
+
+/// The bitstream filter failed on a packet, left nothing of the stream, or gave times that no file can have.
+pub let BSF_FAILED : Int = -10075
+
+/// Whether `remux` can use the bitstream filter of that name: this FFmpeg build has it, and it is one of those allowed.
+pub fn has_bsf(name : String) -> Bool {
+  let rc = unsafe { pion_ffmpeg_has_bsf(str_data_ptr(name), name.length().to_int64()) }
+  let _ = name.length()
+  rc == 1
+}
+
+// Tells the remuxer `h`, before its first input. 0 or an error.
+fn give_bsf(h : Int64, bsf : Array[(String, String)]) -> Int {
+  if bsf.length() == 0 {
+    return 0
+  }
+  let names : Array[String] = []
+  for rule in bsf {
+    let (streams, filters) = rule
+    names.push(streams)
+    names.push(filters)
+  }
+  let text = joined(names)
+  let rc = unsafe { pion_ffmpeg_remux_bsf(h, bytes_data_ptr(text), text.length().to_int64(), bsf.length().to_int64()) }
+  let _ = text.length()
+  rc
+}

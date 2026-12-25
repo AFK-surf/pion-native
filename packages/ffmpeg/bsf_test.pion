@@ -1,0 +1,42 @@
+// Tests for `src/bsf.pion`. What the filters do to packets is checked in `native/pion_ffmpeg_bsf_test.h`; here that they
+// reach the bridge, and what comes back.
+
+fn expect_says[T](r : Result[T, FfmpegError], code : Int, parts : Array[String], what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": no error")
+    Err(e) => {
+      expect(e == FfmpegError::Other(code), what + ": " + e.message())
+      for part in parts {
+        expect(e.message().contains(part), what + ": '" + e.message() + "' without " + part)
+      }
+    }
+  }
+}
+
+test "bitstream filters" {
+  let dir = tmp_dir()
+  let from = dir + "/d.mp4"
+  let to = dir + "/d.mkv"
+  make_b_frames(from)
+  expect(has_bsf("h264_mp4toannexb") && has_bsf("setts"), "FFmpeg has these")
+  expect(!has_bsf("lcevc_merge") && !has_bsf("nope") && !has_bsf(""), "not these")
+
+  // Every other packet of the sound, and the pictures as they are.
+  ok_or_panic(remux(to, [clip(from)], bsf=[("", "null"), ("a:0", "noise=amount=0:drop='mod(n,2)'")]), "remux")
+  let sound = packets(from, 1)
+  expect(packets(from, 0) == packets(to, 0), "every picture")
+  expect(packets(to, 1).length() == (sound.length() + 1) / 2, "half of the sound")
+
+  // Beside the clips, counted in the output.
+  ok_or_panic(remux(to, [clip(from)], streams=Streams::Video, tracks=[track(from)], bsf=[("1", "noise=drop='lt(n,3)'")]), "a track")
+  expect(packets(to, 1).length() == sound.length() - 3, "but three")
+
+  expect_says(remux(to, [clip(from)], bsf=[("v", "null,'lcevc_merge'")]), BSF_REFUSED, ["lcevc_merge"], "refused")
+  expect_says(remux(to, [clip(from)], bsf=[("v", "setts=nope=1")]), BSF_OPTION, ["setts", "nope"], "option")
+  expect_says(remux(to, [clip(from)], bsf=[("s", "null")]), BSF_STREAM, ["'s'"], "no subtitles")
+  expect_says(remux(to, [clip(from)], bsf=[("v", "h264_metadata=aud=insert")]), BSF_STREAM, ["h264_metadata", "mpeg4"], "codec")
+  expect_says(remux(to, [clip(from)], bsf=[("a", "noise=drop=1")]), BSF_FAILED, ["noise"], "nothing left")
+  expect_err(remux(to, [clip(from)], bsf=[("v\u{0}a", "null")]), FfmpegError::BadArg, "a NUL")
+  expect(packets(to, 1).length() == sound.length() - 3, "what was there stays")
+  clean(dir, ["d.mp4", "d.mkv"])
+}

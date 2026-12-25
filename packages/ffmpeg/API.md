@@ -11,7 +11,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `FfmpegError`: [`status`](#ffmpegerrorstatus), [`message`](#ffmpegerrormessage)
 
 - **[Codes in `FfmpegError::Other`](#codes-in-ffmpegerrorother)**
-  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed)
+  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_CUT`](#input_cut), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed)
 
 - **[The FFmpeg build](#the-ffmpeg-build)**
   - Types: [`LogLevel`](#loglevel)
@@ -42,6 +42,10 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - Types: [`Source`](#source), [`Clip`](#clip), [`Track`](#track), [`Streams`](#streams), [`CopyProgress`](#copyprogress), [`Remuxer`](#remuxer)
   - Functions: [`clip`](#clip-1), [`track`](#track-1), [`remux`](#remux), [`read_subtitles`](#read_subtitles), [`write_subtitles`](#write_subtitles), [`keyframes`](#keyframes), [`keyframe_before`](#keyframe_before)
   - `Remuxer`: [`create`](#remuxercreate), [`starts`](#remuxerstarts), [`streams`](#remuxerstreams), [`step`](#remuxerstep), [`close`](#remuxerclose)
+
+- **[Saying what an input is](#saying-what-an-input-is)**
+  - Types: [`Input`](#input)
+  - Functions: [`input`](#input-1), [`raw_video`](#raw_video), [`raw_audio`](#raw_audio)
 
 - **[Changing packets while copying](#changing-packets-while-copying)**
   - Functions: [`has_bsf`](#has_bsf)
@@ -334,6 +338,38 @@ pub let JOIN_OPEN_GOP : Int = -10038
 
 A clip after the first would start at an open GOP's keyframe (H.264 and HEVC): pictures behind it would decode wrongly. As the first clip it is fine.
 
+### `INPUT_CUT`
+
+```pion
+pub let INPUT_CUT : Int = -10084
+```
+
+`FfmpegError::Other` with this code: the input is not whole. Data without a header ends within a picture or a sample, or there is none at all. Of a file, bytes or a `Feed` this is known when it is opened; of `Parts` and a pipe, whose length nobody knows, only at the end: all that is whole comes first, then this error instead of `None`. After this one and the next three, `message()` says what is wrong, as long as the same thread had no newer such error.
+
+### `INPUT_REFUSED`
+
+```pion
+pub let INPUT_REFUSED : Int = -10081
+```
+
+An option or format that opens other files, connects, or was not looked at. `message()` says why, and what to do instead.
+
+### `INPUT_OPTION`
+
+```pion
+pub let INPUT_OPTION : Int = -10082
+```
+
+The format has no such option, the option cannot have that value, or one is missing that the data does not say.
+
+### `INPUT_FORMAT`
+
+```pion
+pub let INPUT_FORMAT : Int = -10083
+```
+
+This FFmpeg build has no format of that name, or it is none for this source.
+
 ### `BSF_REFUSED`
 
 ```pion
@@ -582,6 +618,8 @@ pub val struct ReadOptions {
   /// `Auto` takes work off the processor, for large pictures above all. Off, since it is not always faster and
   /// the hardware's rounding may differ. `Reader::uses_hardware` tells what came of it.
   pub hardware : Hardware
+  /// What the program says of the input: `raw_video`, `raw_audio` or `input`. `None`: FFmpeg finds out.
+  pub input : Option[Input]
 }
 ```
 
@@ -794,7 +832,8 @@ pub val struct Network {
   /// `NET_TIMEOUT`. 0 is no limit, as a listener needs that waits for somebody to call (`srt://:9000?mode=listener`). The
   /// system's look-up of a name cannot be interrupted, neither by this nor by `Cancel` or `close`.
   pub timeout_ms : Int
-  /// Options of the protocol and of the format, `[("rtsp_transport", "tcp")]`. Certificates are checked, and whom they are
+  /// Options of the protocol and of RTSP, `[("rtsp_transport", "tcp")]`; those of the data go into `ReadOptions.input`, or
+  /// `WriterConfig.options`. Certificates are checked, and whom they are
   /// for: `("tls_verify", "0")` stops that, `("ca_file", path)` names other authorities.
   pub options : ImmArray[(String, String)]
   /// Ends the opening from another thread. Later `close` of the reader or writer does.
@@ -1004,7 +1043,7 @@ What was given and is not used up yet.
 pub fn Parts::new(bell : Bell, format : String, timeout_ms : Int = 30000) -> Result[Parts, FfmpegError]
 ```
 
-`format` is what the pieces make up: "mpegts", "mov" (fragmented MP4, the initialization first), "aac" (ADTS) or "mp3"; `BadArg` for any other. `bell` rings when a piece is used up, and when the reader is closed.
+`format` is what the pieces make up: "mpegts", "mov" (fragmented MP4, the initialization first), "aac" (ADTS), "mp3", or data without a header ("rawvideo", "s16le", ...), whose reader needs `ReadOptions.input`; `BadArg` for any other. `bell` rings when a piece is used up, and when the reader is closed.
 
 ### `Parts::give`
 
@@ -1698,6 +1737,8 @@ pub struct Clip {
   /// use it to remove something private; for that encode the piece again (`Reader`, `Writer`). MP4 and MOV
   /// only, and only the first clip.
   pub hide_before_start : Bool
+  /// What the program says of the input: `raw_video`, `raw_audio` or `input`. `None`: FFmpeg finds out.
+  pub input : Option[Input]
 }
 ```
 
@@ -1722,6 +1763,8 @@ pub struct Track {
   pub offset_us : Int64
   /// Its tags in the new file (`[("language", "ger"), ("title", "Commentary")]`). Empty: those it has.
   pub tags : Array[(String, String)]
+  /// As in `Clip`.
+  pub input : Option[Input]
 }
 ```
 
@@ -1888,6 +1931,44 @@ pub fn keyframe_before(source : Source, pos_us : Int64) -> Result[Option[Int64],
 ```
 
 The keyframe a clip that asks for `pos_us` starts with: the last one shown by then, or the first of all. `None` when the video has none.
+
+## Saying what an input is
+
+### `Input`
+
+```pion
+pub val struct Input {
+  /// FFmpeg's name of the format (`-f`). Empty: it is found by the data.
+  pub format : String
+  pub options : ImmArray[(String, String)]
+}
+```
+
+What FFmpeg's command takes before `-i`. Make one with `input`, `raw_video` or `raw_audio`, and give it to `ReadOptions`, `Clip` or `Track`.
+
+### `input`
+
+```pion
+pub fn input(format : String, options : ImmArray[(String, String)]) -> Input
+```
+
+A format by FFmpeg's name, and options of its demuxer by theirs. An option that the format turns out not to have is an error; so is one that names a file, connects, or takes a check away. The README says which.
+
+### `raw_video`
+
+```pion
+pub fn raw_video(pixel_format : String, width : Int, height : Int, fps_num : Int, fps_den : Int = 1) -> Input
+```
+
+Pictures without any header, one behind the other. `pixel_format` is FFmpeg's name: "yuv420p", "nv12", "rgba", "yuv420p10le", ... `fps_num / fps_den` are pictures a second.
+
+### `raw_audio`
+
+```pion
+pub fn raw_audio(format : String, sample_rate : Int, channels : Int, layout : String = "") -> Input
+```
+
+Samples without any header, the channels in turn. `format` is FFmpeg's name: "s16le", "s24le", "s32le", "f32le", "u8", "mulaw", "alaw", ... `layout` says where the speakers of more than two channels are ("5.1", "7.1").
 
 ## Changing packets while copying
 

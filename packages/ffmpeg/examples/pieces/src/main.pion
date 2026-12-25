@@ -1,0 +1,137 @@
+///| Writes a film in pieces into a folder that is there already, and makes a film of numbered pictures.
+///|
+///|   pionc run packages/ffmpeg/examples/pieces -- hls IN DIR [ENCODER]       DIR/film.m3u8 and DIR/film000.ts, ...
+///|   pionc run packages/ffmpeg/examples/pieces -- dash IN DIR [ENCODER]      DIR/film.mpd and its .m4s files
+///|   pionc run packages/ffmpeg/examples/pieces -- segments IN DIR [ENCODER]  DIR/film000.mp4, ..., each a whole file
+///|   pionc run packages/ffmpeg/examples/pieces -- pictures IN DIR            DIR/film00001.png, ..., one a second
+///|   pionc run packages/ffmpeg/examples/pieces -- film DIR FPS OUT [ENCODER] and back, FPS of them a second
+///|
+///| ENCODER is the usual one of the format unless given. Each piece begins with a keyframe, every 2 seconds.
+
+import "ffmpeg"
+
+fn some[T](o : Option[T], what : String) -> T {
+  match o {
+    Some(v) => v
+    None => panic(what)
+  }
+}
+
+// The container's name, the file it is given, and its options.
+fn container(kind : String, dir : String) -> Option[(String, String, Array[(String, String)])] {
+  match kind {
+    "hls" => Some((
+      "hls",
+      dir + "/film.m3u8",
+      [("hls_time", "2"), ("hls_playlist_type", "vod"), ("hls_segment_filename", dir + "/film%03d.ts")],
+    ))
+    "dash" => Some(("dash", dir + "/film.mpd", [("seg_duration", "2")]))
+    "segments" => Some((
+      "segment",
+      dir + "/film%03d.mp4",
+      [("segment_time", "2"), ("segment_format", "mp4"), ("reset_timestamps", "1")],
+    ))
+    "pictures" => Some(("image2", dir + "/film%05d.png", []))
+    _ => None
+  }
+}
+
+fn split(kind : String, from : String, dir : String, encoder : String) -> Result[Int, ffmpeg::FfmpegError] {
+  let (format, path, options) = some(container(kind, dir), "no such kind: " + kind)
+  let r = ffmpeg::Reader::open(from, ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), audio: kind != "pictures" })?
+  let info = r.info()?
+  let v = info.streams[some(info.video, "no video in " + from)]
+  let still = kind == "pictures"
+  let f = ffmpeg::Filter::open(
+    if still { "fps=1" } else { "fps=25,scale=trunc(iw/2)*2:trunc(ih/2)*2" },
+    [ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den)],
+  )?
+  let o = f.output()?
+  let video = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(o.width, o.height, o.fps_num),
+    fps_den: o.fps_den,
+    encoder: if still { "png" } else { encoder },
+    bit_rate: if still { 0L } else { o.width.to_int64() * o.height.to_int64() * 3L },
+    options: if still { [] } else { [("g", "50")] },
+  }
+  let audio = match info.audio {
+    Some(i) if !still => [ffmpeg::audio_config(info.streams[i].sample_rate, info.streams[i].channels)]
+    _ => []
+  }
+  let w = ffmpeg::Writer::open(path, ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format, options, video: Some(video), audio })?
+  let mut pictures = 0
+  let mut open = true
+  while open {
+    match f.receive()? {
+      Out(Video(p)) => {
+        w.write_video(p.rgba)?
+        pictures = pictures + 1
+      }
+      Needs(_) =>
+      match r.read_frame()? {
+        Some(Audio(a)) => w.write_audio(a.pcm)?
+        Some(frame) => {
+          let _ = f.send(frame)?
+        }
+        None => f.end()?
+      }
+      End => {
+        open = false
+      }
+      _ => () // sound, which this graph has none of
+    }
+  }
+  w.finish()? // a piece that could not be written is an error here, or already above
+  w.close()?
+  f.close()?
+  r.close()?
+  Ok(pictures)
+}
+
+fn film(dir : String, fps : Int, to : String, encoder : String) -> Result[Int, ffmpeg::FfmpegError] {
+  let numbered = ffmpeg::input("image2", [("start_number", "1"), ("framerate", "\{fps}")])
+  let r = ffmpeg::Reader::open(dir + "/film%05d.png", ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), input: Some(numbered) })?
+  let info = r.info()?
+  let v = info.streams[some(info.video, "no pictures in " + dir)]
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(v.width, v.height, fps), encoder, bit_rate: 4000000L }
+  let w = ffmpeg::Writer::create(to, Some(video), None)?
+  let mut pictures = 0
+  while true {
+    match r.read_frame()? {
+      Some(Video(p)) => {
+        w.write_video(p.rgba)?
+        pictures = pictures + 1
+      }
+      Some(_) => ()
+      None => break
+    }
+  }
+  w.finish()?
+  w.close()?
+  r.close()?
+  Ok(pictures)
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  let at = fn(i : Int) -> String { if args.length() > i { args[i] } else { "" } }
+  let fps = at(3).to_int()
+  let done = match (at(1), fps) {
+    ("film", Some(n)) if n > 0 && at(4) != "" => film(at(2), n, at(4), at(5))
+    (kind, _) if container(kind, "").is_some() && at(3) != "" => split(kind, at(2), at(3), at(4))
+    _ => {
+      io_eprintln(world, "usage: pieces hls|dash|segments|pictures IN DIR [ENCODER], or pieces film DIR FPS OUT [ENCODER]")
+      return 2
+    }
+  }
+  match done {
+    Ok(pictures) => {
+      io_println(world, "done, \{pictures} pictures")
+      0
+    }
+    Err(e) => {
+      io_eprintln(world, "failed: " + e.message())
+      1
+    }
+  }
+}

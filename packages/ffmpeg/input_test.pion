@@ -1,0 +1,143 @@
+// Tests for `src/input.pion`. What the bridge makes of formats and options is checked in
+// `native/pion_ffmpeg_input_test.h`; here that they reach it, from every place that takes them.
+
+fn joined_bytes(parts : Array[Bytes]) -> Bytes {
+  let mut n = 0
+  for p in parts {
+    n = n + p.length()
+  }
+  let out = Bytes::new(n)
+  let mut at = 0
+  for p in parts {
+    for i in 0..<p.length() {
+      out[at + i] = p[i]
+    }
+    at = at + p.length()
+  }
+  out
+}
+
+fn greys(n : Int) -> Bytes {
+  let parts : Array[Bytes] = []
+  for i in 0..<n {
+    parts.push(grey(i))
+  }
+  joined_bytes(parts)
+}
+
+// The pictures of a reader, which must be `grey(0)`, `grey(1)`, ... at 25 a second. The error it ends with, if it does.
+fn count_greys(r : Reader) -> (Int, Option[FfmpegError]) {
+  let mut n = 0
+  while true {
+    match r.read_frame() {
+      Ok(Some(Video(v))) => {
+        expect(v.pts_us == n.to_int64() * 40000L && v.rgba == grey(n), "picture \{n}")
+        n = n + 1
+      }
+      Ok(Some(Audio(_))) => panic("no sound in there")
+      Ok(None) => return (n, None)
+      Err(e) => return (n, Some(e))
+    }
+  }
+  (n, None)
+}
+
+fn raw_options() -> ReadOptions {
+  ReadOptions::{ ..read_options(), input: Some(raw_video("rgba", W, H, 25)) }
+}
+
+test "raw pictures and sound" {
+  let data = greys(4)
+  let r = ok_or_panic(Reader::open_bytes(data, raw_options()), "raw pictures")
+  let info = ok_or_panic(r.info(), "info")
+  expect(info.streams.length() == 1 && info.streams[0].codec == "rawvideo", "one stream")
+  expect(info.streams[0].width == W && info.streams[0].fps_num == 25 && info.streams[0].fps_den == 1, "as it was said")
+  expect(count_greys(r) == (4, None), "four pictures")
+  ok_or_panic(r.close(), "close")
+
+  // The text goes behind the streams that are listed.
+  let listed = ReadOptions::{ ..read_options(), audio_streams: [0], input: Some(raw_audio("s16le", 48000, 2)) }
+  let s = ok_or_panic(Reader::open_bytes(sound(3), listed), "raw sound")
+  let parts : Array[Bytes] = []
+  while true {
+    match ok_or_panic(s.read_frame(), "sound") {
+      Some(Audio(a)) => {
+        expect(a.sample_rate == 48000 && a.channels == 2, "as it was said")
+        parts.push(a.pcm)
+      }
+      Some(Video(_)) => panic("no picture in there")
+      None => break
+    }
+  }
+  expect(joined_bytes(parts) == sound(3), "the same samples")
+  ok_or_panic(s.close(), "close")
+  let round = ReadOptions::{ ..read_options(), input: Some(raw_audio("s16le", 48000, 6, layout="5.1")) }
+  let around = ok_or_panic(Reader::open_bytes(Bytes::new(1200), round), "5.1")
+  expect(ok_or_panic(around.info(), "info").streams[0].channels == 6, "six channels")
+  ok_or_panic(around.close(), "close")
+}
+
+test "raw input that is cut" {
+  // Known at once.
+  let short = greys(2).slice(0, 2 * W * H * 4 - 1)
+  expect_says(Reader::open_bytes(short, raw_options()), INPUT_CUT, ["picture"], "bytes")
+  // Known at the end.
+  let bell = ok_or_panic(Bell::new(), "bell")
+  let parts = ok_or_panic(Parts::new(bell, "rawvideo"), "parts")
+  expect(ok_or_panic(parts.give(short), "give"), "taken")
+  ok_or_panic(parts.end(), "end")
+  let r = ok_or_panic(Reader::open_parts(parts, raw_options()), "parts")
+  expect(count_greys(r) == (1, Some(FfmpegError::Other(INPUT_CUT))), "the whole one, then the error")
+  ok_or_panic(r.close(), "close")
+  ok_or_panic(parts.close(), "close")
+  ok_or_panic(bell.close(), "close")
+}
+
+test "input options" {
+  let said = fn(i : Input) -> Result[Reader, FfmpegError] { Reader::open_bytes(greys(1), ReadOptions::{ ..read_options(), input: Some(i) }) }
+  expect_says(said(input("rawvideo", [("video_size", "64x48")])), INPUT_OPTION, ["rawvideo", "framerate"], "missing")
+  expect_says(said(raw_video("yuv42", W, H, 25)), INPUT_OPTION, ["pixel_format", "yuv42"], "value")
+  expect_says(said(raw_video("rgba", W, H, 25, fps_den=0)), INPUT_OPTION, ["framerate"], "no rate")
+  expect_says(said(raw_audio("s16le", 48000, 2, layout="5.1")), INPUT_OPTION, ["5.1", "6"], "layout")
+  expect_says(said(input("nope", [])), INPUT_FORMAT, ["nope"], "format")
+  expect_says(said(input("", [("protocol_whitelist", "file,tcp")])), INPUT_REFUSED, ["protocol_whitelist"], "refused")
+  expect_says(said(input("rtsp", [])), INPUT_REFUSED, ["rtsp", "open_url"], "connects")
+  expect_err(said(input("rawvideo", [("video_size", "64x48\u{0}")])), FfmpegError::BadArg, "a NUL")
+}
+
+test "raw input copied" {
+  let dir = tmp_dir()
+  let to = dir + "/r.mkv"
+  let pictures = Clip::{ ..clip(""), source: Source::Data(greys(5)), input: Some(raw_video("rgba", W, H, 25)) }
+  let beside = Track::{ ..track(""), source: Source::Data(joined_bytes([sound(0), sound(1)])), input: Some(raw_audio("s16le", 48000, 2)) }
+  ok_or_panic(remux(to, [pictures], tracks=[beside]), "remux")
+  let info = ok_or_panic(probe(to), "probe")
+  expect(info.streams.length() == 2, "both")
+  let r = ok_or_panic(Reader::open(to, ReadOptions::{ ..read_options(), audio: false }), "open")
+  expect(count_greys(r) == (5, None), "five pictures")
+  ok_or_panic(r.close(), "close")
+  expect_says(remux(to, [Clip::{ ..pictures, input: Some(raw_video("rgba", W, H + 1, 25)) }]), INPUT_CUT, ["picture"], "another size")
+  expect_says(remux(to, [pictures], tracks=[Track::{ ..beside, input: Some(input("s16le", [])) }]), INPUT_OPTION, ["s16le"], "no rate")
+  clean(dir, ["r.mkv"])
+}
+
+test "numbered pictures" {
+  let dir = tmp_dir()
+  let config = WriterConfig::{
+    ..writer_config(),
+    format: "image2",
+    options: [("start_number", "7")],
+    video: Some(VideoConfig::{ ..video_config(W, H, 25), encoder: "png" }),
+  }
+  let w = ok_or_panic(Writer::open(dir + "/p%02d.png", config), "writer")
+  for i in 0..<3 {
+    ok_or_panic(w.write_video(grey(i)), "write")
+  }
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+  let numbered = input("image2", [("start_number", "7"), ("framerate", "25")])
+  let r = ok_or_panic(Reader::open(dir + "/p%02d.png", ReadOptions::{ ..read_options(), input: Some(numbered) }), "reader")
+  expect(count_greys(r) == (3, None), "three pictures")
+  ok_or_panic(r.close(), "close")
+  clean(dir, ["p07.png", "p08.png", "p09.png"])
+}

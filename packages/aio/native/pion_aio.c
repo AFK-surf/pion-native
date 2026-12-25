@@ -708,7 +708,7 @@ static int32_t resolve(const void *host, int32_t len, int32_t port, int names, s
 /* ---- Batches: what all implementations share ----
  * A batch belongs to the thread that opened it. Operations and buffers are arrays; an operation's slot is free
  * again only when its completion was handed out. In one batch, operations of one direction on one socket run in
- * the order they were submitted: only the first of the chain is started. */
+ * the order they were submitted: only the first of the chain is started. Accepts have no order (`chain_of`). */
 enum { FREE, QUEUED, RUN, POLLING, DONE };
 struct op {
   int32_t kind, state, res, buf, from, len, done, fd;
@@ -756,12 +756,14 @@ struct batch {
 #else
   pthread_t thread;
 #endif
-  int32_t nops, buf_size, nfree_bufs, timers, pending, skipped;
+  int32_t nops, buf_size, nfree_bufs, timers, pending;
+  int32_t unasked; /* handed out since the system was asked last */
   int64_t watched_task; /* whose wake descriptor is in the epoll set, the kqueue or the ring, 0 for nobody's */
   size_t stride;        /* from one buffer to the next */
   op *ops;
   int32_t free_op;
-  list done, to_start;
+  list done, came, to_start; /* came: the finished accepts, see `hand_out` */
+  int32_t came_last;         /* an accept was handed out last */
   uint8_t *mem, *in_use;
   size_t mem_len;
   int64_t *buf_gen;
@@ -775,6 +777,8 @@ struct batch {
 #endif
 };
 #define BUF_BITS 20
+#define TURN 32 /* so much is handed out before the system is asked again, or whoever answers fast is served over and
+                * over while others wait for their first answer */
 #define MAX_OPS 32000 /* room in io_uring's largest queue for a completion and a cancel of each, so none is ever lost */
 
 static void append(batch *b, list *l, int32_t i, int by_start) {
@@ -787,6 +791,18 @@ static void append(batch *b, list *l, int32_t i, int by_start) {
 }
 static uint8_t *buf_ptr(const batch *b, int32_t i) { return b->mem + (size_t)i * b->stride; }
 static int side_of(int32_t kind) { return kind == PION_AIO_SEND ? 1 : kind == PION_AIO_RECV || kind == PION_AIO_ACCEPT ? 0 : -1; }
+/* The chain an operation waits in, -1 for none. Where the kernel does the work it gets all accepts at once, or it
+ * would take one client a turn. Epoll and kqueue go through the chain when one comes; a thread holds one accept. */
+static int chain_of(const batch *b, int32_t kind) {
+#ifdef _WIN32
+  int all = b->io->mode == PION_AIO_IOCP || b->io->mode == PION_AIO_SINGLE; /* both have the port */
+#else
+  int all = b->io->mode == PION_AIO_URING;
+#endif
+  if (kind == PION_AIO_ACCEPT && all) return -1;
+  return side_of(kind);
+}
+static int any_done(const batch *b) { return b->done.first >= 0 || b->came.first >= 0; }
 
 static int sooner(batch *b, int32_t x, int32_t y) { return b->ops[x].at < b->ops[y].at; }
 static void heap_put(batch *b, int32_t at, int32_t i) { b->heap[at] = i; b->ops[i].heap = at; }
@@ -823,7 +839,7 @@ static void finish(batch *b, int32_t i, int64_t res) {
       if (o->made) { pion_aio_close(0, o->made); o->made = 0; }
       if (res <= 0) res = CLOSED;
     }
-    if (side >= 0) {
+    if (chain_of(b, o->kind) >= 0) {
       watch *w = &b->watches[o->target & 0xffff];
       if (w->head[side] == i) { /* one canceled further back was taken out already */
         w->head[side] = o->next;
@@ -841,7 +857,7 @@ static void finish(batch *b, int32_t i, int64_t res) {
   }
   o->res = (int32_t)res;
   o->state = DONE;
-  append(b, &b->done, i, 0);
+  append(b, o->kind == PION_AIO_ACCEPT ? &b->came : &b->done, i, 0);
 }
 
 static void start(batch *b, int32_t i);
@@ -1422,6 +1438,7 @@ static void start(batch *b, int32_t i) {
     default: set_start(b, i);
 #endif
   }
+  if (o->kind == PION_AIO_ACCEPT && o->state == RUN) b->unasked = TURN; /* a client may be there: the next wait asks */
 }
 
 /* The fake's turn: which pending operation ends next was written down by the test. */
@@ -1470,7 +1487,7 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
       }
     }
     if (io->mode == PION_AIO_FAKE) {
-      if (b->done.first >= 0 || !b->pending) return 0;
+      if (any_done(b) || !b->pending) return 0;
       if (take_cancel(t)) return CANCELED;
       if (fake_step(b)) return 0;
       if (deadline != FOREVER) return 0;
@@ -1483,12 +1500,12 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
       if (!last && atomic_load(&io->closing) && !(t && atomic_load(&t->cancel) == 1)) return CLOSED;
       continue;
     }
-    int have = b->done.first >= 0;
+    int have = any_done(b);
     if (!have && !b->pending) return 0;
     if (!have && take_cancel(t)) return CANCELED;
     if (!have && !last && atomic_load(&io->closing)) return CLOSED;
-    if (have && b->skipped < 8) { b->skipped++; return 0; } /* the system is asked less often than there is something */
-    b->skipped = 0;
+    if (have && b->unasked < TURN) return 0; /* the system is asked less often than there is something */
+    b->unasked = 0;
     int64_t until = have ? 0 : deadline;
     int by_timer = 0;
     if (!have && b->timers && b->ops[b->heap[0]].at < until) { until = b->ops[b->heap[0]].at; by_timer = 1; }
@@ -1523,9 +1540,9 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
     }
     if (io->mode != PION_AIO_SINGLE && io->mode != PION_AIO_URING) take_over(b);
 #endif
-    if (e < 0 && b->done.first < 0) return e;
+    if (e < 0 && !any_done(b)) return e;
     start_waiting(b);
-    if (b->done.first >= 0) return 0;
+    if (any_done(b)) return 0;
     if (deadline != FOREVER && !by_timer && (deadline == 0 || now_ns() >= deadline)) return 0;
   }
 }
@@ -1537,7 +1554,7 @@ static void cancel_op(batch *b, int32_t i) {
   o->canceled = 1;
   if (o->heap >= 0) { heap_remove(b, i); finish(b, i, CANCELED); return; }
   int side = side_of(o->kind);
-  if (side >= 0) { /* not started yet: out of the chain */
+  if (chain_of(b, o->kind) >= 0) { /* not started yet: out of the chain */
     watch *w = &b->watches[o->target & 0xffff];
     if (w->head[side] != i) {
       int32_t p = w->head[side];
@@ -2081,7 +2098,7 @@ int64_t pion_aio_batch_open(int64_t h, int32_t ops, int32_t buf_size) {
 #endif
   b->nops = b->nfree_bufs = ops;
   b->buf_size = buf_size;
-  b->done.first = b->to_start.first = b->wake_fd = b->ep = -1;
+  b->done.first = b->came.first = b->to_start.first = b->wake_fd = b->ep = -1;
   b->ops = calloc(n, sizeof *b->ops);
   b->in_use = calloc(n, 1);
   b->buf_gen = calloc(n, sizeof *b->buf_gen);
@@ -2253,7 +2270,7 @@ static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32
     heap_fix(b, o->heap);
     return r;
   }
-  if (side >= 0) {
+  if (chain_of(b, kind) >= 0) {
     watch *w = &b->watches[target & 0xffff];
     if (w->h != target) *w = (watch){.h = target, .head = {-1, -1}};
     if (w->head[side] >= 0) { /* one like it is under way on this socket: after that one */
@@ -2296,11 +2313,14 @@ void pion_aio_batch_cancel(int64_t h, int64_t id) {
   if (id > 0 && i < b->nops && b->ops[i].gen == id >> BUF_BITS) cancel_op(b, i);
   unpin(s);
 }
-/* Takes one finished operation out; its slot is free afterwards. */
+/* Takes one finished operation out; its slot is free afterwards. Accepts go first, by turns with the rest: behind
+ * everything the clients already here have ended, new ones would wait for seconds while a crowd arrives. */
 static void hand_out(batch *b, pion_aio_done *d) {
-  int32_t i = b->done.first;
+  list *l = b->came.first >= 0 && (!b->came_last || b->done.first < 0) ? &b->came : &b->done;
+  int32_t i = l->first;
   op *o = &b->ops[i];
-  b->done.first = o->next;
+  b->came_last = l == &b->came;
+  l->first = o->next;
   *d = (pion_aio_done){.kind = o->kind, .res = o->res, .target = o->target, .made = o->made,
                        .op = o->gen << BUF_BITS | i, .tag = o->tag, .at = o->at};
   if (o->buf >= 0) { b->in_use[o->buf] = 1; d->buf = buf_handle(b, o->buf); }
@@ -2315,12 +2335,15 @@ int32_t pion_aio_batch_wait(int64_t h, void *done, int32_t max, int64_t ms) {
   batch *b = batch_of(h, &s);
   if (!b) return CLOSED;
   int32_t n = max < 1 ? INVALID : batch_run(b, task_in(b->io->self), deadline_of(ms), 0);
-  if (n == 0)
-    while (n < max && b->done.first >= 0) {
+  if (n == 0) {
+    if (max > TURN) max = TURN;
+    while (n < max && any_done(b)) {
       pion_aio_done d;
       hand_out(b, &d);
       memcpy((uint8_t *)done + (size_t)n++ * sizeof d, &d, sizeof d);
     }
+    b->unasked += n < 4 ? 4 : n; /* what the program does with one may take long */
+  }
   unpin(s);
   return n;
 }
@@ -2332,8 +2355,8 @@ void pion_aio_batch_close(int64_t h) {
   for (int32_t i = 0; i < b->nops; i++) cancel_op(b, i);
   /* Until the kernel and the pool let go of every buffer; a file operation under way runs to its end. */
   while (b->pending > 0) {
-    if (b->done.first < 0 && batch_run(b, NULL, FOREVER, 1) < 0) break;
-    while (b->done.first >= 0) {
+    if (!any_done(b) && batch_run(b, NULL, FOREVER, 1) < 0) break;
+    while (any_done(b)) {
       pion_aio_done d;
       hand_out(b, &d);
       if (d.made) pion_aio_close(0, d.made); /* nobody will ever hear of it */

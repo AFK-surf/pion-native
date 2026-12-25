@@ -1026,6 +1026,118 @@ static void test_unheard_accept(int64_t io, int64_t l) {
   }
 }
 
+/* A crowd at the door: a batch with many accepts takes as many clients in one turn, and tells of them by turns with
+ * what the clients already here have ended, also while there is always something else to tell. */
+static void test_crowd(int64_t io, int64_t l) {
+  enum { N = 12 };
+  int raw[N], crowd[N], got = 0;
+  int64_t c[N], op[N], b = pion_aio_batch_open(io, 3 * N, 16);
+  int32_t port = pion_aio_port(io, l);
+  pion_aio_done d[N];
+  for (int i = 0; i < N; i++) crowd[i] = raw_to(port);
+  for (int i = 0; i < N; i++) sub(b, PION_AIO_ACCEPT, l, i);
+  while (got < N) {
+    int n = pion_aio_batch_wait(b, d + got, N - got, 5000);
+    CHECK(n > 0);
+#ifndef _WIN32 /* there each may have a packet of its own */
+    if (g_mode != PION_AIO_THREADS) IS(n, N);
+#endif
+    got += n;
+  }
+  for (int i = 0; i < N; i++) { CHECK(d[i].made > 0); pion_aio_close(io, d[i].made); hang_up(crowd[i]); }
+
+  /* One is canceled, the listener stays with the others. */
+  for (int i = 0; i < 3; i++) op[i] = sub(b, PION_AIO_ACCEPT, l, i);
+  IS(pion_aio_batch_wait(b, d, 1, 5), 0);
+  pion_aio_batch_cancel(b, op[1]);
+  *d = one(b);
+  CHECK(d->res == PION_AIO_E_CANCELED && d->tag == 1);
+  for (int i = 0; i < 2; i++) {
+    crowd[i] = raw_to(port);
+    *d = one(b);
+    CHECK(d->made > 0 && d->tag != 1);
+    pion_aio_close(io, d->made);
+    hang_up(crowd[i]);
+  }
+
+  if (g_mode != PION_AIO_THREADS) {
+    for (int i = 0; i < N; i++) { c[i] = pair(io, l, &raw[i]); CHECK(put(raw[i], "x", 1) == 1); }
+    for (int i = 0; i < 2; i++) crowd[i] = raw_to(port);
+    nap(20);
+    CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 0, 0) > 0);
+    IS(one(b).kind, PION_AIO_TIMER); /* no accept came last */
+    for (int i = 0; i < N; i++) sub(b, PION_AIO_RECV, c[i], i);
+    for (int i = 0; i < 2; i++) sub(b, PION_AIO_ACCEPT, l, N);
+    nap(20);
+    for (int i = 0; i < 4; i++) {
+      d[i] = one(b);
+      IS(d[i].kind, i % 2 ? PION_AIO_RECV : PION_AIO_ACCEPT);
+      if (d[i].made) { pion_aio_close(io, d[i].made); hang_up(crowd[i / 2]); }
+    }
+    for (int i = 2; i < N; i++) IS(one(b).kind, PION_AIO_RECV);
+    for (int i = 0; i < N; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
+
+    for (int i = 0; i < 4; i++) {
+      crowd[0] = raw_to(port);
+      sub(b, PION_AIO_ACCEPT, l, 0);
+      nap(10); /* the system finds the two together */
+      int turns = 0;
+      do {
+        CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 0, 0) > 0);
+        *d = one(b);
+      } while (d->kind == PION_AIO_TIMER && ++turns < 4);
+      IS(d->kind, PION_AIO_ACCEPT);
+      pion_aio_close(io, d->made);
+      hang_up(crowd[0]);
+      while (turns-- >= 0 && pion_aio_batch_wait(b, d, N, 0) > 0) {}
+    }
+  }
+
+  /* All of them hear that the listener is over. */
+  int64_t other = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  for (int i = 0; i < N; i++) sub(b, PION_AIO_ACCEPT, other, i);
+  int64_t t = pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 5, 0);
+  CHECK(t > 0);
+  while (pion_aio_batch_wait(b, d, 1, 5000) == 1 && d->kind != PION_AIO_TIMER) {}
+  pion_aio_close(io, other);
+  for (int i = 0; i < N; i++) IS(one(b).res, PION_AIO_E_CLOSED);
+  pion_aio_batch_close(b);
+}
+
+/* Connections that always have something more do not keep the others waiting: the system is asked again soon. */
+static void test_fair(int64_t io) {
+  enum { HOT = 60 };
+  if (g_mode == PION_AIO_THREADS) return; /* there each waits in a thread of its own */
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), b = pion_aio_batch_open(io, HOT + 1, 1);
+  int raw[HOT + 1];
+  int64_t c[HOT + 1];
+  static char much[4000];
+  pion_aio_done d[HOT + 1];
+  for (int i = 0; i <= HOT; i++) c[i] = pair(io, l, &raw[i]);
+  sub(b, PION_AIO_RECV, c[HOT], HOT);
+  IS(pion_aio_batch_wait(b, d, 1, 5), 0);
+  for (int i = 0; i < HOT; i++) CHECK(put(raw[i], much, sizeof much) == sizeof much);
+  nap(20);
+  for (int i = 0; i < HOT; i++) sub(b, PION_AIO_RECV, c[i], i);
+  int handed = 0, late = 0;
+  for (int quiet = 1; quiet; ) {
+    int n = pion_aio_batch_wait(b, d, HOT + 1, 5000);
+    CHECK(n > 0 && n <= 32);
+    if (!handed) { CHECK(put(raw[HOT], "x", 1) == 1); nap(20); } /* now, behind all the others */
+    for (int i = 0; i < n; i++) {
+      IS(d[i].res, 1);
+      pion_aio_batch_free(b, d[i].buf);
+      if (d[i].tag == HOT) { quiet = 0; late = handed; }
+      else sub(b, PION_AIO_RECV, c[d[i].tag], d[i].tag);
+      handed++;
+    }
+  }
+  CHECK(late <= 150); /* 32 until the system is asked, and what was in front by then */
+  pion_aio_batch_close(b);
+  for (int i = 0; i <= HOT; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
+  pion_aio_close(io, l);
+}
+
 /* Canceled before the kernel ever saw it: it reports the cancel, not what the kernel answered. */
 static void test_cancel_at_once(int64_t io, int64_t l) {
   int64_t b = pion_aio_batch_open(io, 2, 1);
@@ -1411,6 +1523,8 @@ static void test_backend(int mode, const char *name) {
   test_short_reads(io, l);
   test_order(io, l);
   test_limits(io, l);
+  test_crowd(io, l);
+  test_fair(io);
   test_cancel_at_once(io, l);
   test_unheard_accept(io, l);
   test_at_accept(io);

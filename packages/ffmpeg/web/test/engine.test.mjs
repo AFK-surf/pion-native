@@ -1375,6 +1375,46 @@ test('a decoder of the browser that fails on the way is replaced', async () => {
   assert.ok(played.at.at(-1) > 2.5 * S, `${played.at}`);
 });
 
+test('the sound goes on where the pictures take too long, and those that come are not late for ever', async () => {
+  await browserFile();
+  const r = await page.run(async () => {
+    const engine = faulty();
+    const media = await engine.open(await bytes('h264.mp4'));
+    engine.fail('player', { fault: 'slow', ms: 120 }); // three times what there is for one
+    const states = [];
+    const late = [];
+    const playback = media.play({ parts: [{ startUs: 0, endUs: 4e6 }] }, {
+      onState: (state) => states.push(state),
+      onPicture: (picture, us) => (picture.close(), late.push(Math.round((playback?.positionUs ?? 0) - us) / 1000)),
+    });
+    await playback.done;
+    engine.close();
+    return { states, late };
+  });
+  assert.deepEqual(r.states, ['playing', 'ended']);
+  assert.ok(r.late.length >= 8, `${r.late}`);
+  assert.ok(r.late.every((ms) => ms < 900), `${r.late}`);
+});
+
+test('where FFmpeg decodes, late pictures are left out ahead of the filters, and it goes on with a key picture when told', async () => {
+  const [all, late, skipped] = await withFfmpeg('mpeg4.mp4', (ff, blob, config) => [[null, false], [500_000, false], [null, true]].map(([lateUs, skip]) => {
+    const job = ff.openJob(blob, null, { ...config, parts: [{ startUs: 0, endUs: 3e6, speed: 1 }] });
+    const at = [];
+    let left = 0;
+    job.hurry(lateUs, false);
+    for (let n = 0, over = false; !over; n++) {
+      over = job.step() === 0;
+      left = Math.max(left, job.hurry(lateUs, skip && n === 8));
+      for (let f; (f = job.pull()); ) at.push(ff.heap[f.planes[0].offset] === undefined ? -1 : f.number);
+    }
+    job.close();
+    return { at, left };
+  }));
+  assert.deepEqual([all.at.length, all.left, late.left], [75, 0, 480_000]);
+  assert.deepEqual(late.at.at(-1), 74);
+  assert.ok(skipped.at.length > 0, `${skipped.at}`);
+});
+
 test('a decoder that is stuck does not hold up who cancels', async () => {
   await browserFile();
   const r = await page.run(async () => {

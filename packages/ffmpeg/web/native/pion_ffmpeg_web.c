@@ -136,6 +136,11 @@ typedef struct job {
     int over;                   // everything was read and the decoders are empty
     AVFrame *in;                // the caller's decoder writes here
     AVFrame *before;            // what may be on screen where the part begins, see push_video
+    AVFrame *late;              // a picture that is left out if the next one is due as well, see offer_video
+    int64_t late_pts, late_dur;
+    int64_t late_us;            // what begins by then in the output is late; INT64_MIN: nothing
+    int64_t left_us;            // where the next one begins after one that was left out, or 0
+    int skip;                   // the pictures up to the next key packet are not decoded
     AVFrame *out;               // the caller's encoder reads here
     AVFrame *sound;             // and the caller of a preview the sound here
     AVFrame *first_sound;       // has the format, rate and channels that all sound is brought to
@@ -166,6 +171,7 @@ static void job_free(job_t *j) {
     chain_reset(&j->part_audio);
     av_frame_free(&j->in);
     av_frame_free(&j->before);
+    av_frame_free(&j->late);
     av_frame_free(&j->out);
     av_frame_free(&j->sound);
     av_frame_free(&j->first_sound);
@@ -413,6 +419,32 @@ static int show_before(job_t *j) {
     return rc;
 }
 
+static int show_late(job_t *j) {
+    if (j->late->buf[0] == NULL) {
+        return 0;
+    }
+    int rc = show_video(j, j->late, j->late_pts, j->late_dur);
+    av_frame_unref(j->late);
+    return rc;
+}
+
+// Leaves a picture out when the next one is late too: the filters take most of the time.
+static int offer_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
+    int64_t at = j->offset_us + sped(j, pts - j->start_us);
+    if (at <= j->late_us) {
+        if (j->late->buf[0] != NULL) {
+            j->left_us = at;
+            av_frame_unref(j->late);
+        }
+        av_frame_move_ref(j->late, f);
+        j->late_pts = pts;
+        j->late_dur = dur;
+        return 0;
+    }
+    int rc = show_late(j);
+    return rc < 0 ? rc : show_video(j, f, pts, dur);
+}
+
 // Takes on a decoded picture, in the order they are shown. Those outside the part are dropped, but for the one
 // on screen at its start: the last that begins by then, or where the pictures of a file begin later than its sound,
 // the first of all. Which one that is shows only once the next one comes, or none: a file need not say how long a
@@ -438,7 +470,7 @@ static int push_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
         av_frame_unref(j->before);
     }
     int rc = show_before(j);
-    return rc < 0 || pts >= j->end_us ? rc : show_video(j, f, pts, dur);
+    return rc < 0 || pts >= j->end_us ? rc : offer_video(j, f, pts, dur);
 }
 
 // Leaves `n` samples of `f` from `skip` on.
@@ -699,6 +731,9 @@ static int end_part(job_t *j) {
     if (rc >= 0 && !j->decode) {
         rc = show_before(j);
     }
+    if (rc >= 0) {
+        rc = show_late(j);
+    }
     if (rc >= 0 && j->part_audio.graph != NULL) {
         rc = chain_close(&j->part_audio, j->sound_end_us - j->start_us);
         if (rc >= 0) {
@@ -780,6 +815,13 @@ static int job_step(job_t *j, int64_t *info) {
             j->begun |= info[4] != 0 && p->size > 0;
             return p->size > 0 ? PION_FFMPEG_JOB_PACKET : PION_FFMPEG_JOB_MORE;
         }
+        if (j->skip && (p->flags & AV_PKT_FLAG_KEY) == 0) {
+            return PION_FFMPEG_JOB_MORE;
+        }
+        if (j->skip) {
+            j->skip = 0;
+            avcodec_flush_buffers(r->video.ctx);
+        }
         rc = send(j, &r->video, p);
     } else if (p->stream_index == r->audio.index && !j->audio_over) {
         j->audio_over = past;
@@ -845,14 +887,16 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
     j->audio.text = text[3];
     j->in = av_frame_alloc();
     j->before = av_frame_alloc();
+    j->late = av_frame_alloc();
+    j->late_us = INT64_MIN;
     j->out = av_frame_alloc();
     j->sound = av_frame_alloc();
     j->r = calloc(1, sizeof(*j->r));
     j->w = calloc(1, sizeof(*j->w));
     char *in_url = file_url(text[0]);
     char *out_url = file_url(text[1]);
-    int32_t st = j->in == NULL || j->before == NULL || j->out == NULL || j->sound == NULL || j->r == NULL || j->w == NULL ||
-                         in_url == NULL || out_url == NULL
+    int32_t st = j->in == NULL || j->before == NULL || j->late == NULL || j->out == NULL || j->sound == NULL ||
+                         j->r == NULL || j->w == NULL || in_url == NULL || out_url == NULL
                      ? PION_FFMPEG_E_NOMEM
                      : 0;
     int want_video = cfg[PION_FFMPEG_JCFG_VIDEO] != 0;
@@ -1031,6 +1075,7 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
     av_packet_unref(j->r->pkt);
     av_frame_unref(j->in);
     av_frame_unref(j->before);
+    av_frame_unref(j->late);
     av_frame_unref(j->out);
     if (j->r->video.index >= 0) {
         avcodec_flush_buffers(j->r->video.ctx);
@@ -1051,6 +1096,19 @@ int32_t pion_ffmpeg_web_job_step(int64_t h, int64_t *info) {
     }
     ENTER_JOB(j)
     return leave(s, job_step(j, info));
+}
+
+int64_t pion_ffmpeg_web_job_hurry(int64_t h, int64_t late_us, int32_t skip) {
+    ENTER_JOB(j)
+    if (!j->preview) {
+        return leave(s, PION_FFMPEG_E_BAD_ARG);
+    }
+    int64_t left_us = j->left_us;
+    j->left_us = 0;
+    j->late_us = late_us;
+    j->skip |= skip != 0;
+    leave(s, 0);
+    return left_us;
 }
 
 int32_t pion_ffmpeg_web_job_frame(int64_t h, const char *format, int64_t format_len, int32_t width, int32_t height,

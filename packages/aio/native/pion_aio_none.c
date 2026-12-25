@@ -52,6 +52,9 @@ int32_t pion_aio_write_at(int64_t io, int64_t file, int64_t at, const void *data
 }
 int32_t pion_aio_sync(int64_t io, int64_t file) { (void)io, (void)file; return NO; }
 void pion_aio_close(int64_t io, int64_t handle) { (void)io, (void)handle; }
+void pion_aio_own(int64_t handle, void *out) { (void)handle, (void)out; }
+void pion_aio_batch_keep(int64_t batch, int64_t op, void *place) { (void)batch, (void)op, (void)place; }
+void pion_aio_give(int64_t obj, void *out) { (void)obj, (void)out; }
 int64_t pion_aio_batch_open(int64_t io, int32_t ops, int32_t buf_size) {
   (void)io, (void)ops, (void)buf_size;
   return NO;

@@ -47,9 +47,7 @@ fn accept_loop(io : aio::Io, l : aio::Listener, g : Option[Scope]) -> aio::IoErr
   while true {
     match io.accept(l) {
       Ok(c) => {
-        if io.concurrent(g, fn() { echo(io, c) }) is Err(_) {
-          io.close(c)
-        }
+        let _ = io.concurrent(g, fn() { echo(io, c) })
       }
       Err(e) => {
         if !e.busy() || io.sleep(50L) is Err(_) {
@@ -68,7 +66,6 @@ fn echo(io : aio::Io, c : aio::Conn) -> Unit {
       break
     }
   }
-  io.close(c)
 }
 
 /// Serves `clients` clients, then returns.
@@ -98,7 +95,6 @@ fn echo_loop(io : aio::Io, b : aio::Batch, l : aio::Listener, clients : Int, all
           let n = r?
           if n == 0 {
             b.free(move buf)
-            io.close(c)
           } else {
             let _ = b.send(c, move buf, len=n)?
           }
@@ -239,6 +235,130 @@ fn files(io : aio::Io, path : String) -> Unit {
   expect(must(sum_batch(io, f, size), "sum in a batch") == want, "sum by a batch")
   io.close_file(f)
   refused(io.size(f), aio::IoError::Closed, "closed file")
+}
+
+/// Whether the peer of `there` closes, or has.
+fn gone(io : aio::Io, there : aio::Conn) -> Bool {
+  io.recv(there, Bytes::new(1), timeout_ms=20000L) is Ok(0)
+}
+
+/// Whether it is open still.
+fn here(io : aio::Io, there : aio::Conn) -> Bool {
+  io.recv(there, Bytes::new(1), timeout_ms=0L) is Err(aio::IoError::TimedOut)
+}
+
+fn leave(io : aio::Io, c : aio::Conn) -> Result[Int, aio::IoError] {
+  io.send(c, "x".to_bytes())?
+  let _ = io.recv(c, Bytes::new(1), timeout_ms=0L)?
+  Ok(1)
+}
+
+fn fails(io : aio::Io, l : aio::Listener, port : Int) -> aio::Conn {
+  let (mine, there) = pair(io, l, port)
+  refused(leave(io, mine), aio::IoError::TimedOut, "nothing came")
+  expect(must(io.recv(there, Bytes::new(1), timeout_ms=20000L), "x") == 1, "what was sent")
+  expect(here(io, there), "open while a variable has it")
+  let _ = io.recv(mine, Bytes::new(1), timeout_ms=0L)
+  there
+}
+
+fn hand_over(io : aio::Io, b : aio::Batch, l : aio::Listener) -> Result[aio::Conn, aio::IoError] {
+  let (mine, there) = pair(io, l, io.port(l)?)
+  let _ = b.recv(mine, b.buf()?)?
+  Ok(there)
+}
+
+fn take(b : aio::Batch) -> Result[Unit, aio::IoError] {
+  for d in b.wait(timeout_ms=20000L)? {
+    match d.event {
+      aio::Event::Received(_, buf, r) => {
+        let _ = r?
+        b.free(move buf)
+      }
+      _ => return Err(aio::IoError::Invalid)
+    }
+  }
+  Ok(())
+}
+
+/// Only a task has the other end when this returns, and that waits for two bytes, one in each call.
+fn lent(io : aio::Io, l : aio::Listener, port : Int, g : Option[Scope], started : Channel[Unit]) -> aio::Conn {
+  let (mine, there) = pair(io, l, port)
+  let _ = must(
+    io.concurrent(
+      g,
+      fn() {
+        let _ = started.send(())
+        for _ in 0..<2 {
+          match io.recv(mine, Bytes::new(1)) {
+            Ok(n) => expect(n == 1, "a byte for the last one")
+            Err(e) => {
+              expect(e == aio::IoError::Canceled, "the last one hears: " + e.message())
+              break
+            }
+          }
+        }
+      },
+    ),
+    "task",
+  )
+  there
+}
+
+/// Connections, listeners and files close when nobody has them any more. The peer tells.
+fn unheld(io : aio::Io, side_by_side : Bool) -> Unit {
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  let port = must(io.port(l), "port")
+  // An error on the way out.
+  expect(gone(io, fails(io, l, port)), "closed behind an error")
+  // The last one is an operation of a batch.
+  let b = must(io.batch(ops=2), "batch")
+  let there = must(hand_over(io, b, l), "hand over")
+  expect(here(io, there), "open while a batch works on it")
+  must(io.send(there, "y".to_bytes()), "send")
+  must(take(b), "take")
+  expect(gone(io, there), "closed behind its last event")
+  let there = must(hand_over(io, b, l), "hand over")
+  b.close()
+  expect(gone(io, there), "closed with the batch")
+  if side_by_side {
+    // Tasks on threads of their own have it last, in any order, many times.
+    for _ in 0..<50 {
+      let theirs = io.group(fn(g) {
+        let (mine, there) = pair(io, l, port)
+        for _ in 0..<4 {
+          let _ = must(io.concurrent(g, fn() { io.send(mine, "z".to_bytes()) }), "task")
+        }
+        there
+      })
+      let mut n = 0
+      while io.recv(theirs, Bytes::new(8), timeout_ms=20000L) is Ok(k) && k > 0 {
+        n = n + k
+      }
+      expect(n == 4, "all four, then the end")
+    }
+    // Whoever opened it lets go while the only one left waits in a call: it stays open for that one.
+    for _ in 0..<50 {
+      io.group(fn(g) {
+        let started : Channel[Unit] = Channel::new(1)
+        let there = lent(io, l, port, g, started)
+        let _ = started.recv()
+        expect(here(io, there), "open while a task waits on it")
+        must(io.send(there, "ab".to_bytes()), "send to the last one")
+        expect(gone(io, there), "closed behind the last one")
+      })
+    }
+    // A task that is forgotten keeps it open, until it is canceled.
+    let there = io.group(fn(g) {
+      let started : Channel[Unit] = Channel::new(1)
+      let there = lent(io, l, port, g, started)
+      let _ = started.recv()
+      expect(io.recv(there, Bytes::new(1), timeout_ms=50L) is Err(aio::IoError::TimedOut), "open while a task is forgotten")
+      io.cancel_group(g)
+      there
+    })
+    expect(gone(io, there), "closed with the group")
+  }
 }
 
 /// Everything that needs tasks side by side.
@@ -532,6 +652,7 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
   mixed_up(io)
   files(io, dir + "/" + name)
   everyone(w, backend)
+  unheld(io, backend != aio::Backend::Single)
   if backend == aio::Backend::Single {
     let r = io.group(fn(g) { io.concurrent(g, fn() { 1 }) is Err(aio::IoError::NoConcurrency) })
     expect(r, "one thread cannot promise side by side")

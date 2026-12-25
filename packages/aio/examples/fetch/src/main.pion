@@ -3,20 +3,8 @@ import "aio"
 // Fetches several files at once. When one fails, the others stop.
 fn fetch(io : aio::Io, port : Int, name : String) -> Result[Unit, aio::IoError] {
   let c = io.connect("127.0.0.1", port)?
-  let r = save(io, c, name)
-  io.close(c)
-  r
-}
-
-fn save(io : aio::Io, c : aio::Conn, name : String) -> Result[Unit, aio::IoError] {
   io.send(c, (name + "\n").to_bytes())?
   let out = io.open_file(name + ".got", write=true)?
-  let r = receive(io, c, out)
-  io.close_file(out)
-  r
-}
-
-fn receive(io : aio::Io, c : aio::Conn, out : aio::File) -> Result[Unit, aio::IoError] {
   let buf = Bytes::new(65536)
   let mut at = 0L
   while true {

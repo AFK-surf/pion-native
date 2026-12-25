@@ -47,10 +47,10 @@ for (names) |_| try (try all.await()).file;
 | | Pion | Zig |
 | --- | --- | --- |
 | 一起做，失败就停 | `io.all`，1 个 | `Select`、装结果的 union、一块够大的结果缓冲（小了会死锁，`Io.zig:1623`）、`concurrent`、`await`、`cancelDiscard`，6 个 |
-| 下载一个文件 | 自己的缓冲区、写到文件的哪个位置、手动关闭，3 个 | reader / writer、它们的缓冲区、`flush`、真正的错误要去 `.err` 里取，4 个 |
+| 下载一个文件 | 自己的缓冲区、写到文件的哪个位置，2 个 | reader / writer、它们的缓冲区、`flush`、真正的错误要去 `.err` 里取、`defer` 关闭，5 个 |
 | 分配内存 | 不用管 | 分配器，1 个 |
 
 **我们多出来的，能不能去掉：**
 
 - **「等最先结束的那个」要自己拼 `Channel`**：去掉了。原来要用 `group`、`concurrent`、`Channel`、`cancel_group` 四样，现在是一个 `io.all`。
-- **手动关闭**：还没去掉。Zig 有 `defer`，Pion 没有，所以上面的下载要拆成三个小函数，保证出错时也会关。根治要给语言加 `defer`，不在这个包里。
+- **手动关闭**：去掉了。最后一个用它的人放手，连接和文件就自动关上，中途出错也一样，所以上面的下载只有一个函数。Zig 要在每个打开的地方写 `defer`。

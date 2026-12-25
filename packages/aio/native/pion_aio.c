@@ -100,14 +100,19 @@ static slot *slot_at(int64_t h) {
 }
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_full;
-static void (*_Atomic g_on_sweep)(void); /* `shutdown` has found a handle and is about to close it */
-void pion_aio_test_on_sweep(void (*f)(void));
+static void (*_Atomic g_on_sweep)(void);
 void pion_aio_test_on_sweep(void (*f)(void)) { atomic_store(&g_on_sweep, f); }
 #endif
 static mu g_table_lock = MU_INIT; /* a leaf: nothing is locked under it */
 static int32_t g_free = -1, g_used = 1;                          /* slot 0 stays unused, so 0 is no handle */
 static void destroy(slot *s);
 static void close_handle(int64_t h);
+/* Pion's own, `pion_rt.h`. */
+extern void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *));
+extern void pion_enter_mt(void);
+extern void pion_rc_freeze(void *);
+extern void pion_rc_inc(void *);
+extern void pion_rc_dec(void *);
 
 /* Whether there is a slot to take, under the table's lock. */
 static int has_slot(void) {
@@ -866,6 +871,7 @@ struct op {
   int32_t single; /* it met an empty pool: a piece at a time */
   int64_t gen, target, made, at, tag, order, ret; /* ret: what a pool thread got */
   slot *s;
+  void *obj; /* what Pion has for `target`, counted, see `pion_aio_batch_keep` */
   op *job_next;
   batch *b;
   task waiter; /* threads: what a cancel wakes */
@@ -2148,11 +2154,6 @@ static void destroy(slot *s) {
   }
 }
 
-/* Pion's own, `pion_rt.h`. */
-extern void pion_enter_mt(void);
-extern void pion_rc_freeze(void *);
-extern void pion_rc_inc(void *);
-extern void pion_rc_dec(void *);
 #ifdef FIBERS
 #include "pion_aio_fiber.h"
 #include "pion_aio_waits.h"
@@ -2271,6 +2272,25 @@ void pion_aio_close(int64_t h, int64_t what) {
     mu_unlock(&io->lock);
   }
   unpin(s);
+}
+/* ---- What Pion holds ----
+ * A Conn, Listener or File is an object of Pion's with the handle in it, made here so that Pion calls `let_go` when the
+ * last one who had it is gone: that closes the handle, if nobody did before. An operation of a batch has one count of it
+ * (`pion_aio_batch_keep`) until its event was handed out, and every piece of a standing receive takes another. The counts
+ * are Pion's: they are changed on a thread that Pion runs on, and never under a lock of this library. */
+static void let_go(void *obj) {
+  int64_t h;
+  memcpy(&h, obj, sizeof h);
+  pion_aio_close(atomic_load(&slot_at(h)->owner), h);
+}
+void pion_aio_own(int64_t h, void *out) {
+  void *o = pion_alloc(sizeof h, 4, let_go); /* 4: a struct */
+  memcpy(o, &h, sizeof h);
+  memcpy(out, &o, sizeof o);
+}
+void pion_aio_give(int64_t obj, void *out) {
+  void *o = (void *)(intptr_t)obj;
+  memcpy(out, &o, sizeof o);
 }
 int32_t pion_aio_is_open(int64_t h) {
   slot *s = pin(h, 0);
@@ -2938,6 +2958,7 @@ static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32
   o->at = at;
   o->tag = tag;
   o->s = s;
+  o->obj = NULL;
   o->b = b;
   if (addr_len) {
     memcpy(&o->addr, addr, (size_t)addr_len);
@@ -2980,6 +3001,14 @@ int64_t pion_aio_batch_submit(int64_t h, int32_t kind, int64_t target, int64_t b
   unpin(s);
   return r;
 }
+void pion_aio_batch_keep(int64_t h, int64_t id, void *place) {
+  slot *s;
+  batch *b = batch_of(h, &s);
+  if (!b) return;
+  memcpy(&b->ops[id & ((1 << BUF_BITS) - 1)].obj, place, sizeof(void *));
+  memset(place, 0, sizeof(void *));
+  unpin(s);
+}
 int64_t pion_aio_batch_connect(int64_t h, const void *host, int32_t len, int32_t port, int64_t tag) {
   slot *s;
   batch *b = batch_of(h, &s);
@@ -3020,14 +3049,15 @@ static void hand_out(batch *b, pion_aio_done *d) {
     b->npieces--;
     b->in_use[i] = 1;
     *d = (pion_aio_done){.kind = PION_AIO_RECV_ALL, .res = p->len, .target = of->target, .buf = buf_handle(b, i),
-                         .op = of->gen << BUF_BITS | p->op, .tag = of->tag};
+                         .op = of->gen << BUF_BITS | p->op, .tag = of->tag, .obj = (intptr_t)of->obj};
+    if (of->obj) pion_rc_inc(of->obj);
     if (of->resting) { of->resting = 0; append(b, &b->to_start, p->op, 1); }
     return;
   }
   op *o = &b->ops[i];
   l->first = o->next;
   *d = (pion_aio_done){.kind = o->kind, .res = o->res, .target = o->target, .made = o->made,
-                       .op = o->gen << BUF_BITS | i, .tag = o->tag, .at = o->at};
+                       .op = o->gen << BUF_BITS | i, .tag = o->tag, .at = o->at, .obj = (intptr_t)o->obj};
   if (o->buf >= 0) { b->in_use[o->buf] = 1; d->buf = buf_handle(b, o->buf); }
   else b->nplain--;
   o->state = FREE;
@@ -3069,6 +3099,7 @@ void pion_aio_batch_close(int64_t h) {
       pion_aio_done d;
       hand_out(b, &d);
       if (d.made) close_handle(d.made); /* nobody will ever hear of it */
+      if (d.obj) pion_rc_dec((void *)(intptr_t)d.obj);
     }
   }
   mu_lock(&io->lock);

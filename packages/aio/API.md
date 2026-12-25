@@ -185,7 +185,7 @@ pub fn Io::all[A : Send, T : Send](
 ) -> Result[Array[T], IoError]
 ```
 
-Runs `f` for each of `items` side by side and gives what they returned, in the order of `items`. The first error stops the others, and is returned once all of them have ended. With no room for a task of its own, the next item waits until one is done; so no item may wait for one behind it. What the others had returned before an error is dropped: a `Conn` or `File` among it stays open until `Io::shutdown`.
+Runs `f` for each of `items` side by side and gives what they returned, in the order of `items`. The first error stops the others, and is returned once all of them have ended. With no room for a task of its own, the next item waits until one is done; so no item may wait for one behind it. What the others had returned before an error is dropped.
 
 - **Errors**: those of `f`, `Canceled`, `Closed` (the `Io` was shut down).
 
@@ -247,7 +247,7 @@ They return when done, and the buffer is the caller's own `Bytes`: nobody touche
 pub struct Listener
 ```
 
-A socket that lets clients in. `Send`; it stays open until `Io::close_listener` or `Io::shutdown`.
+A socket that lets clients in. `Send`. It closes when nobody has it any more; `Io::close_listener` closes it earlier.
 
 ### `Conn`
 
@@ -255,7 +255,7 @@ A socket that lets clients in. `Send`; it stays open until `Io::close_listener` 
 pub struct Conn
 ```
 
-A connection. `Send`; it stays open until `Io::close` or `Io::shutdown`, also after an error.
+A connection. `Send`. It closes when nobody has it any more; `Io::close` closes it earlier. An error does not close it.
 
 ### `File`
 
@@ -263,7 +263,7 @@ A connection. `Send`; it stays open until `Io::close` or `Io::shutdown`, also af
 pub struct File
 ```
 
-An open file. `Send`; it stays open until `Io::close_file` or `Io::shutdown`.
+An open file. `Send`. It closes when nobody has it any more; `Io::close_file` closes it earlier.
 
 ### `Io::listen`
 
@@ -507,7 +507,7 @@ An operation that ended. `tag` is the number given when it was submitted, for th
 pub struct Batch
 ```
 
-Belongs to the thread that opened it. Operations of one direction on one connection run in the order they were submitted; everything else ends in any order.
+Belongs to the thread that opened it, and stays open until `Batch::close`, unlike what it works on. Operations of one direction on one connection run in the order they were submitted; everything else ends in any order.
 
 ### `Io::batch`
 
@@ -833,4 +833,4 @@ What a file holds now, also after it was closed; empty after `shutdown`.
 pub fn Fake::is_open(_self : Fake, c : Conn) -> Bool
 ```
 
-Whether a connection was not closed yet: a test asks it to find one that was forgotten.
+Whether a connection was not closed yet: a test asks it to find one that was forgotten. One that came out of an accept closes when the code under test has let go of it, though the test still has what `Fake::conn` gave. One that the test hands over itself stays open until `Io::close`.

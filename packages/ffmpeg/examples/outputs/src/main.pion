@@ -1,0 +1,152 @@
+///| Makes three things of a video while decoding it once: OUT-1080.mp4, OUT-720.mp4 and a small JPEG of each second
+///| (OUT-0.jpg, OUT-1.jpg, ...).
+///|
+///|   pionc run packages/ffmpeg/examples/outputs -- IN OUT [ENCODER [ONLY]]
+///|
+///| ENCODER is the usual one for MP4 unless given (`-` for that). ONLY, one of 1080, 720 and jpg, makes that one alone,
+///| to compare with: three runs decode the video three times.
+
+import "ffmpeg"
+
+fn some[T](o : Option[T], what : String) -> T {
+  match o {
+    Some(v) => v
+    None => panic(what)
+  }
+}
+
+// One of the things to make: its branch of the graph, and the film it goes into, if it does.
+val struct Branch {
+  name : String
+  filters : String
+  film : Bool
+}
+
+fn branches(only : String) -> Array[Branch] {
+  let out : Array[Branch] = []
+  for b in [
+    Branch::{ name: "1080", filters: "scale=-2:1080", film: true },
+    Branch::{ name: "720", filters: "scale=-2:720", film: true },
+    Branch::{ name: "jpg", filters: "fps=1,scale=320:-2", film: false },
+  ] {
+    if only == "" || b.name == only {
+      out.push(b)
+    }
+  }
+  out
+}
+
+fn convert(world : World, from : String, to : String, encoder : String, only : String) -> Result[Int, ffmpeg::FfmpegError] {
+  let r = ffmpeg::Reader::open(from, ffmpeg::read_options())?
+  let info = r.info()?
+  let v = info.streams[some(info.video, "no video in " + from)]
+  let wanted = branches(only)
+  // [in]split=3[in0][in1][in2];[in0]scale=-2:1080[out0];...
+  let mut graph = "[in]split=\{wanted.length()}"
+  let mut rest = ""
+  let labels : Array[String] = []
+  for i in 0..<wanted.length() {
+    graph = graph + "[in\{i}]"
+    rest = rest + ";[in\{i}]\{wanted[i].filters}[out\{i}]"
+    labels.push("out\{i}")
+  }
+  let f = ffmpeg::Filter::open(
+    graph + rest,
+    [ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den)],
+    outputs=labels,
+  )?
+  let audio = match info.audio {
+    Some(i) => {
+      let s = info.streams[i]
+      Some(ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(s.sample_rate, s.channels), encoder: "aac", bit_rate: 160000L })
+    }
+    None => None
+  }
+  let films : Array[Option[ffmpeg::Writer]] = []
+  for i in 0..<wanted.length() {
+    if wanted[i].film {
+      let o = f.output(index=i)?
+      let video = ffmpeg::VideoConfig::{
+        ..ffmpeg::video_config(o.width, o.height, 0),
+        fps_num: o.fps_num,
+        fps_den: o.fps_den,
+        encoder,
+        bit_rate: o.width.to_int64() * o.height.to_int64() * 3L,
+      }
+      films.push(Some(ffmpeg::Writer::create("\{to}-\{wanted[i].name}.mp4", Some(video), audio)?))
+    } else {
+      films.push(None)
+    }
+  }
+  let mut pictures = 0
+  let mut open = true
+  while open {
+    match f.receive_any()? {
+      Out(i, Video(p)) =>
+      match films[i] {
+        Some(w) => {
+          let _ = w.write_video_at(p.rgba, p.pts_us)?
+        }
+        None => {
+          let jpeg = ffmpeg::encode_image(p, "jpeg")?
+          let path = "\{to}-\{pictures}.jpg"
+          if fs_write_bytes(world, path, jpeg).is_err() {
+            panic("cannot write " + path)
+          }
+          pictures = pictures + 1
+        }
+      }
+      Needs(_) =>
+      match r.read_frame()? {
+        Some(Audio(a)) => {
+          for film in films {
+            match film {
+              Some(w) => w.write_audio(a.pcm)?
+              None => ()
+            }
+          }
+        }
+        Some(frame) => {
+          let _ = f.send(frame)?
+        }
+        None => f.end()?
+      }
+      End => {
+        open = false
+      }
+      _ => () // sound, which this graph has none of, or one output that ended before the others
+    }
+  }
+  for film in films {
+    match film {
+      Some(w) => {
+        w.finish()?
+        w.close()?
+      }
+      None => ()
+    }
+  }
+  f.close()?
+  r.close()?
+  Ok(pictures)
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  let only = if args.length() > 4 { args[4] } else { "" }
+  if args.length() < 3 || branches(only).is_empty() {
+    io_eprintln(world, "usage: outputs IN OUT [ENCODER [1080|720|jpg]]")
+    return 2
+  }
+  let encoder = if args.length() > 3 && args[3] != "-" { args[3] } else { "" }
+  match convert(world, args[1], args[2], encoder, only) {
+    Ok(pictures) => {
+      io_println(world, "done, \{pictures} small pictures")
+      0
+    }
+    Err(e) => {
+      io_eprintln(world, "failed: " + e.message())
+      1
+    }
+  }
+}

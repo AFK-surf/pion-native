@@ -451,6 +451,7 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_FILTER_REFUSED: own = "a filter or filter option that is not allowed"; break;
     case PION_FFMPEG_E_NO_FILTER: own = "this FFmpeg build has no such filter"; break;
     case PION_FFMPEG_E_FILTER_OPTION: own = "unknown filter option"; break;
+    case PION_FFMPEG_E_OUTPUT_FULL: own = "too much waits in the filter's other outputs"; break;
     case PION_FFMPEG_E_BAD_GRAPH: own = "malformed filter graph, or inputs and outputs left open"; break;
     case PION_FFMPEG_E_VERSION: own = "an FFmpeg library of another major version than its headers"; break;
     case PION_FFMPEG_E_BAD_COVER: own = "the cover is no JPEG or PNG picture"; break;
@@ -6442,22 +6443,71 @@ typedef struct filter_input {
     int over;        // ended by the caller, or the graph takes no more
 } filter_input_t;
 
+// A frame that came out and was not taken yet.
+typedef struct held_frame {
+    AVFrame *frame;
+    int64_t size;
+    struct held_frame *next;
+} held_frame_t;
+
+typedef struct filter_output {
+    AVFilterContext *sink;
+    int kind;        // of what comes out
+    int64_t next_us; // where the next frame starts if it does not say
+    uint64_t feeds;  // the inputs it is made of, a bit for each
+    uint64_t shares; // the other outputs that share a filter upstream with it, a bit for each
+    // Only where `queued`:
+    held_frame_t *first, *last;
+    int64_t at_us;   // how far it has come: the time of its last frame, or of its inputs once all they had is used up
+    int ahead;       // frames beyond its inputs since one of them got something
+    int dry;         // gives nothing more until an input gets something
+    int over;        // FFmpeg has no more for it
+    int told;        // and the caller of `next_of` for any output knows
+    int closed;      // the caller wants no more
+} filter_output_t;
+
 typedef struct filter {
     AVFilterGraph *graph;
-    AVFilterContext *sink;
     AVFrame *frame;
-    int kind;        // of what comes out
-    int is_float;    // sound does
-    int deep;        // pictures have 16 bits a colour
-    int64_t next_us; // where the next frame starts if it does not say
+    int is_float;    // sound that comes out does
+    int deep;        // pictures that do have 16 bits a colour
     AVDictionary *notes; // what the filters wrote on the last frame that came out
     lost_text_t *lost;   // text that is not in the pictures, if the caller wants to know
     int n;
     filter_input_t in[PION_FFMPEG_MAX_INPUTS];
+    int queued;      // what comes out goes through `held`: the outputs were named, or the caller asked for any
+    int64_t held;    // bytes of the frames that wait in them
+    int32_t failed;  // what the graph failed with: what waits still comes, then this
+    int n_out;
+    filter_output_t out[PION_FFMPEG_MAX_OUTPUTS];
 } filter_t;
+
+// The first frame that waits in `o`, which the caller has to free, or NULL.
+static AVFrame *take_held(filter_t *f, filter_output_t *o) {
+    held_frame_t *first = o->first;
+    if (first == NULL) {
+        return NULL;
+    }
+    AVFrame *frame = first->frame;
+    o->first = first->next;
+    o->last = o->first == NULL ? NULL : o->last;
+    f->held -= first->size;
+    free(first);
+    return frame;
+}
+
+static void drop_waiting(filter_t *f, filter_output_t *o) {
+    while (o->first != NULL) {
+        AVFrame *frame = take_held(f, o);
+        av_frame_free(&frame);
+    }
+}
 
 static void filter_free(filter_t *f) {
     if (f != NULL) {
+        for (int i = 0; i < f->n_out; i++) {
+            drop_waiting(f, &f->out[i]);
+        }
         avfilter_graph_free(&f->graph);
         av_frame_free(&f->frame);
         av_dict_free(&f->notes);
@@ -6558,30 +6608,98 @@ static int32_t open_inputs(filter_t *f, const char *labels, const int64_t *cfg, 
     return *ins != NULL ? PION_FFMPEG_E_BAD_GRAPH : 0;
 }
 
-// The one output, as RGBA or samples of the format asked for.
-static int32_t open_output(filter_t *f, const AVFilterInOut *out) {
-    if (out == NULL || out->next != NULL) {
-        return PION_FFMPEG_E_BAD_GRAPH;
-    }
+// One output, as RGBA or samples of the format asked for.
+static int32_t open_output(filter_t *f, filter_output_t *o, const AVFilterInOut *out) {
     int video = avfilter_pad_get_type(out->filter_ctx->output_pads, out->pad_idx) == AVMEDIA_TYPE_VIDEO;
     AVFilterContext *format = NULL;
-    f->kind = video ? PION_FFMPEG_KIND_VIDEO : PION_FFMPEG_KIND_AUDIO;
+    o->kind = video ? PION_FFMPEG_KIND_VIDEO : PION_FFMPEG_KIND_AUDIO;
     char want[64];
     snprintf(want, sizeof(want), video ? "pix_fmts=%s" : "sample_fmts=%s",
              video ? av_get_pix_fmt_name(rgba_of(f->deep)) : av_get_sample_fmt_name(format_of(f->is_float)));
     int rc = avfilter_graph_create_filter(&format, avfilter_get_by_name(video ? "format" : "aformat"), "convert", want, NULL,
                                           f->graph);
     if (rc >= 0) {
-        rc = avfilter_graph_create_filter(&f->sink, avfilter_get_by_name(video ? "buffersink" : "abuffersink"), "output",
+        rc = avfilter_graph_create_filter(&o->sink, avfilter_get_by_name(video ? "buffersink" : "abuffersink"), "output",
                                           NULL, NULL, f->graph);
     }
     if (rc >= 0) {
         rc = avfilter_link(out->filter_ctx, (unsigned)out->pad_idx, format, 0);
     }
     if (rc >= 0) {
-        rc = avfilter_link(format, 0, f->sink, 0);
+        rc = avfilter_link(format, 0, o->sink, 0);
     }
     return rc < 0 ? status_of(rc) : 0;
+}
+
+// Links the outputs: the one end that is open, or those with the `names`, in that order. None may be left.
+static int32_t open_outputs(filter_t *f, const char *names, int n, AVFilterInOut **outs) {
+    f->queued = n > 0;
+    int32_t st = 0;
+    for (int i = 0; st == 0 && i < (n > 0 ? n : 1); i++) {
+        AVFilterInOut *out = take_end(outs, n > 0 ? names : NULL);
+        if (out == NULL) {
+            return PION_FFMPEG_E_BAD_GRAPH;
+        }
+        f->out[i].at_us = INT64_MIN;
+        f->n_out = i + 1;
+        st = open_output(f, &f->out[i], out);
+        avfilter_inout_free(&out);
+        names = n > 0 ? names + strlen(names) + 1 : names;
+    }
+    return st == 0 && *outs != NULL ? PION_FFMPEG_E_BAD_GRAPH : st;
+}
+
+// Finds which inputs each output is made of, and which other outputs share a filter upstream with it.
+static int32_t find_feeds(filter_t *f) {
+    unsigned n = f->graph->nb_filters;
+    AVFilterContext *const *all = f->graph->filters;
+    unsigned *next = calloc(n, 2 * sizeof(*next)); // the filters to look at, and which were put there
+    uint64_t *owners = calloc(n, sizeof(*owners));
+    if (next == NULL || owners == NULL) {
+        free(next);
+        free(owners);
+        return PION_FFMPEG_E_NOMEM;
+    }
+    unsigned *seen = next + n;
+    for (int i = 0; i < f->n_out; i++) {
+        unsigned count = 0;
+        memset(seen, 0, n * sizeof(*seen));
+        for (unsigned k = 0; k < n; k++) {
+            if (all[k] == f->out[i].sink) {
+                seen[k] = 1;
+                next[count++] = k;
+            }
+        }
+        for (unsigned at = 0; at < count; at++) {
+            unsigned idx = next[at];
+            const AVFilterContext *ctx = all[idx];
+            owners[idx] |= (uint64_t)1 << i;
+            for (int k = 0; k < f->n; k++) {
+                f->out[i].feeds |= f->in[k].src == ctx ? (uint64_t)1 << k : 0;
+            }
+            for (unsigned k = 0; k < ctx->nb_inputs; k++) {
+                unsigned from = 0;
+                while (from < n && all[from] != ctx->inputs[k]->src) {
+                    from++;
+                }
+                if (from < n && !seen[from]) {
+                    seen[from] = 1;
+                    next[count++] = from;
+                }
+            }
+        }
+    }
+    for (unsigned k = 0; k < n; k++) {
+        uint64_t m = owners[k];
+        for (int i = 0; i < f->n_out; i++) {
+            if ((m >> i & 1) != 0) {
+                f->out[i].shares |= m & ~((uint64_t)1 << i);
+            }
+        }
+    }
+    free(owners);
+    free(next);
+    return 0;
 }
 
 // Refuses a graph in which something comes back to a filter it went through: FFmpeg opens some of them
@@ -6641,7 +6759,7 @@ static int32_t configure_graph(AVFilterGraph *graph) {
     return st;
 }
 
-static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg) {
+static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg, int outputs) {
     AVFilterInOut *ins = NULL;
     AVFilterInOut *outs = NULL;
     f->n = (int)cfg[PION_FFMPEG_FCFG_INPUTS];
@@ -6663,6 +6781,10 @@ static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg) 
     for (int i = 0; i < f->n; i++) {
         paths += strlen(paths) + 1;
     }
+    const char *out_names = paths;
+    for (int64_t i = 0; i < cfg[PION_FFMPEG_FCFG_FILES]; i++) {
+        out_names += strlen(out_names) + 1;
+    }
     allowed_files_t files = {0};
     int32_t st = read_files(&files, paths, (int)cfg[PION_FFMPEG_FCFG_FILES]);
     if (st == 0) {
@@ -6673,15 +6795,20 @@ static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg) 
         st = open_inputs(f, labels, cfg, &ins);
     }
     if (st == 0) {
-        st = open_output(f, outs);
+        st = open_outputs(f, out_names, outputs, &outs);
     }
     avfilter_inout_free(&ins);
     avfilter_inout_free(&outs);
-    return st == 0 ? configure_graph(f->graph) : st;
+    st = st == 0 ? configure_graph(f->graph) : st;
+    return st == 0 ? find_feeds(f) : st;
 }
 
 int64_t pion_ffmpeg_filter_open(const char *names, int64_t names_len, const int64_t *cfg) {
-    int32_t st = check_filter_cfg(cfg);
+    return pion_ffmpeg_filter_open_outputs(names, names_len, cfg, 0);
+}
+
+int64_t pion_ffmpeg_filter_open_outputs(const char *names, int64_t names_len, const int64_t *cfg, int32_t outputs) {
+    int32_t st = outputs < 0 || outputs > PION_FFMPEG_MAX_OUTPUTS ? PION_FFMPEG_E_BAD_ARG : check_filter_cfg(cfg);
     if (st != 0) {
         return st;
     }
@@ -6690,7 +6817,7 @@ int64_t pion_ffmpeg_filter_open(const char *names, int64_t names_len, const int6
     }
     const char *p = names;
     const char *end = names + names_len;
-    for (int64_t i = 0; i <= cfg[PION_FFMPEG_FCFG_INPUTS] + cfg[PION_FFMPEG_FCFG_FILES]; i++) {
+    for (int64_t i = 0; i <= cfg[PION_FFMPEG_FCFG_INPUTS] + cfg[PION_FFMPEG_FCFG_FILES] + outputs; i++) {
         const char *nul = p < end ? memchr(p, 0, (size_t)(end - p)) : NULL;
         if (nul == NULL || nul == p || (i == 0 && nul - p > PION_FFMPEG_MAX_GRAPH)) {
             return PION_FFMPEG_E_BAD_ARG;
@@ -6717,7 +6844,7 @@ int64_t pion_ffmpeg_filter_open(const char *names, int64_t names_len, const int6
         listen_to_log();
     }
     t_lost = f->lost;
-    st = filter_start(f, names, cfg);
+    st = filter_start(f, names, cfg, outputs);
     t_lost = NULL;
     int64_t h = st == 0 ? publish(f, PION_FFMPEG_SLOT_FILTER) : st;
     if (h <= 0) {
@@ -6772,7 +6899,9 @@ int32_t pion_ffmpeg_filter_close(int64_t h) {
     return rc;
 }
 
-int32_t pion_ffmpeg_filter_output(int64_t h, int64_t *info) {
+int32_t pion_ffmpeg_filter_output(int64_t h, int64_t *info) { return pion_ffmpeg_filter_output_at(h, 0, info); }
+
+int32_t pion_ffmpeg_filter_output_at(int64_t h, int32_t index, int64_t *info) {
     if (info == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
     }
@@ -6781,19 +6910,24 @@ int32_t pion_ffmpeg_filter_output(int64_t h, int64_t *info) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     const filter_t *f = s->obj;
+    if (index < 0 || index >= f->n_out) {
+        release(s);
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    const filter_output_t *o = &f->out[index];
     memset(info, 0, 7 * sizeof(*info));
-    info[0] = f->kind;
-    if (f->kind == PION_FFMPEG_KIND_VIDEO) {
-        AVRational rate = av_buffersink_get_frame_rate(f->sink);
-        info[1] = av_buffersink_get_w(f->sink);
-        info[2] = av_buffersink_get_h(f->sink);
+    info[0] = o->kind;
+    if (o->kind == PION_FFMPEG_KIND_VIDEO) {
+        AVRational rate = av_buffersink_get_frame_rate(o->sink);
+        info[1] = av_buffersink_get_w(o->sink);
+        info[2] = av_buffersink_get_h(o->sink);
         if (rate.num > 0 && rate.den > 0) {
             info[3] = rate.num;
             info[4] = rate.den;
         }
     } else {
-        info[5] = av_buffersink_get_sample_rate(f->sink);
-        info[6] = av_buffersink_get_channels(f->sink);
+        info[5] = av_buffersink_get_sample_rate(o->sink);
+        info[6] = av_buffersink_get_channels(o->sink);
     }
     release(s);
     return 0;
@@ -6803,6 +6937,13 @@ int32_t pion_ffmpeg_filter_output(int64_t h, int64_t *info) {
 static int64_t input_next(const filter_input_t *in) {
     int64_t t = av_rescale_q(in->count, in->step, in->tick);
     return clamp_us(in->base + (t < 0 ? FAR_US : clamp_us(t))); // negative: does not fit
+}
+
+// An input got something, or its end: every output may have more.
+static void refresh(filter_t *f) {
+    for (int i = 0; i < f->n_out; i++) {
+        f->out[i].dry = f->out[i].ahead = 0;
+    }
 }
 
 // Gives `n` pictures (1) or samples to the graph.
@@ -6847,6 +6988,7 @@ static int32_t filter_send(filter_t *f, filter_input_t *in, const uint8_t *data,
         rc = av_buffersrc_add_frame_flags(in->src, frame, 0); // takes the frame's data
     }
     av_frame_unref(frame);
+    refresh(f);
     if (rc == AVERROR_EOF) {
         in->over = 1; // a `trim` that has all it wants
         return 0;
@@ -6904,6 +7046,7 @@ int32_t pion_ffmpeg_filter_end(int64_t h, int32_t index) {
     int rc = in == NULL ? PION_FFMPEG_E_BAD_ARG : 0;
     if (in != NULL && !in->over) {
         in->over = 1;
+        refresh(s->obj);
         t_lost = ((filter_t *)s->obj)->lost;
         rc = av_buffersrc_close(in->src, input_next(in), 0);
         t_lost = NULL;
@@ -6913,12 +7056,12 @@ int32_t pion_ffmpeg_filter_end(int64_t h, int32_t index) {
     return rc < 0 ? status_of(rc) : 0;
 }
 
-// The input the graph waits for most, or -1.
-static int needed_input(const filter_t *f) {
+// The input of those in `feeds` that the graph waits for most, or -1.
+static int needed_input(const filter_t *f, uint64_t feeds) {
     int best = -1;
     unsigned most = 0;
     for (int i = 0; i < f->n; i++) {
-        if (!f->in[i].over) {
+        if (!f->in[i].over && (feeds >> i & 1) != 0) {
             unsigned failed = av_buffersrc_get_nb_failed_requests(f->in[i].src);
             if (best < 0 || failed > most) {
                 best = i;
@@ -6929,21 +7072,20 @@ static int needed_input(const filter_t *f) {
     return best;
 }
 
-// Copies the picture or block in `f->frame` out.
-static int64_t give_filtered(filter_t *f, uint8_t **out, int64_t *info) {
-    AVFrame *frame = f->frame;
-    AVRational tb = av_buffersink_get_time_base(f->sink);
+// Copies the picture or block in `frame` out.
+static int64_t give_filtered(const filter_t *f, filter_output_t *o, AVFrame *frame, uint8_t **out, int64_t *info) {
+    AVRational tb = av_buffersink_get_time_base(o->sink);
     int64_t size = 0;
-    info[0] = f->kind;
-    info[1] = frame->pts == AV_NOPTS_VALUE ? f->next_us : near_us(frame->pts, tb);
-    if (f->kind == PION_FFMPEG_KIND_VIDEO) {
+    info[0] = o->kind;
+    info[1] = frame->pts == AV_NOPTS_VALUE ? o->next_us : near_us(frame->pts, tb);
+    if (o->kind == PION_FFMPEG_KIND_VIDEO) {
         if (frame->format != rgba_of(f->deep)) {
             return AVERROR_EXTERNAL;
         }
         if (!size_ok(frame->width, frame->height)) {
             return PION_FFMPEG_E_LIMIT;
         }
-        AVRational rate = av_buffersink_get_frame_rate(f->sink);
+        AVRational rate = av_buffersink_get_frame_rate(o->sink);
         info[2] = *frame_ticks(frame) > 0 ? near_us(*frame_ticks(frame), tb) : 0;
         if (info[2] == 0 && rate.num > 0 && rate.den > 0) {
             info[2] = av_rescale(1000000, rate.den, rate.num);
@@ -6969,34 +7111,234 @@ static int64_t give_filtered(filter_t *f, uint8_t **out, int64_t *info) {
     if (*out == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
-    if (f->kind == PION_FFMPEG_KIND_VIDEO) {
+    if (o->kind == PION_FFMPEG_KIND_VIDEO) {
         int row = frame->width * pixel_of(f->deep);
         av_image_copy_plane(*out, row, frame->data[0], frame->linesize[0], row, frame->height);
     } else {
         memcpy(*out, frame->data[0], (size_t)size);
     }
-    f->next_us = clamp_us(info[1] + info[2]);
+    o->next_us = clamp_us(info[1] + info[2]);
     return size;
 }
 
-int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info) {
-    if (out == NULL || info == NULL) {
-        return PION_FFMPEG_E_BAD_ARG;
+// Several outputs
+//
+// FFmpeg runs the whole graph for one frame of one output, and what comes out of the others meanwhile it keeps
+// without a limit. So everything is taken from it at once and waits here (`held_frame_t`), where it is counted:
+// a caller that takes from one output only is stopped (`E_OUTPUT_FULL`), one that takes from any never has it
+// wait. Some filters (`loudnorm`) take only a little each time a frame is asked for, and the rest piles up before
+// them without a limit, so before an input is asked for, all outputs are, until they are `dry`. An output made of nothing the caller
+// sends (`amovie`) has frames for ever: it only goes as far as the inputs are.
+
+#define AHEAD_MOST 64 // frames of an output later than its inputs, for each thing sent: `loop` never runs dry
+
+// Asks FFmpeg for one frame of `o`; with AV_BUFFERSINK_FLAG_NO_REQUEST only for one that is there. 1 = it waits in
+// `o` (or was dropped), 0 = there is none, or an error.
+static int fetch_output(filter_t *f, filter_output_t *o, int flags) {
+    if (o->over) {
+        return 0;
     }
-    *out = NULL;
-    memset(info, 0, 8 * sizeof(*info));
-    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_FILTER);
-    if (s == NULL) {
-        return PION_FFMPEG_E_BAD_HANDLE;
+    held_frame_t *held = calloc(1, sizeof(*held));
+    AVFrame *frame = av_frame_alloc();
+    int rc = held == NULL || frame == NULL ? AVERROR(ENOMEM) : av_buffersink_get_frame_flags(o->sink, frame, flags);
+    if (rc >= 0) {
+        o->at_us = frame->pts == AV_NOPTS_VALUE ? o->at_us : near_us(frame->pts, av_buffersink_get_time_base(o->sink));
     }
-    filter_t *f = s->obj;
+    if (rc < 0 || o->closed) {
+        av_frame_free(&frame);
+        free(held);
+        o->over |= rc == AVERROR_EOF;
+        return rc >= 0 ? 1 : rc == AVERROR_EOF || rc == AVERROR(EAGAIN) ? 0 : rc;
+    }
+    held->frame = frame;
+    held->size = (int64_t)sizeof(*held) + (int64_t)sizeof(*frame);
+    for (int i = 0; i < AV_NUM_DATA_POINTERS && frame->buf[i] != NULL; i++) {
+        held->size += (int64_t)frame->buf[i]->size;
+    }
+    *(o->last == NULL ? &o->first : &o->last->next) = held;
+    o->last = held;
+    f->held += held->size;
+    return 1;
+}
+
+// Whether the output wants no more: its end, or the caller's.
+static int is_done(const filter_output_t *o) { return o->over || o->closed; }
+
+// Ends the inputs that no output needs any more, since all they lead to is done. FFmpeg is told as well: a filter
+// on such a way may wait for this input, and meanwhile collect what comes from another.
+static void end_inputs(filter_t *f) {
+    uint64_t needed = 0, known = 0;
+    int done = 1;
+    for (int i = 0; i < f->n_out; i++) {
+        known |= f->out[i].feeds;
+        needed |= is_done(&f->out[i]) ? 0 : f->out[i].feeds;
+        done &= is_done(&f->out[i]);
+    }
+    for (int i = 0; i < f->n; i++) {
+        filter_input_t *in = &f->in[i];
+        if (!in->over && (done || ((known & ~needed) >> i & 1) != 0)) {
+            in->over = 1;
+            av_buffersrc_close(in->src, input_next(in), 0); // what it answers is of no use: nobody looks there
+            refresh(f);
+        }
+    }
+}
+
+// How far the inputs in `feeds` have come that did not end; INT64_MAX = all did.
+static int64_t inputs_at(const filter_t *f, uint64_t feeds) {
+    int64_t at = INT64_MAX;
+    for (int i = 0; i < f->n; i++) {
+        if (!f->in[i].over && (feeds >> i & 1) != 0) {
+            at = FFMIN(at, near_us(input_next(&f->in[i]), f->in[i].tick));
+        }
+    }
+    return at;
+}
+
+// Runs the graph for one frame of `o`, and takes all that came out of any. Marks `o` where it gives nothing.
+static int run_output(filter_t *f, filter_output_t *o) {
+    int64_t before = o->at_us;
     t_lost = f->lost;
-    int64_t n = av_buffersink_get_frame(f->sink, f->frame);
+    int rc = fetch_output(f, o, 0);
+    for (int i = 0; i < f->n_out; i++) {
+        while (fetch_output(f, &f->out[i], AV_BUFFERSINK_FLAG_NO_REQUEST) > 0) {
+        }
+    }
     t_lost = NULL;
-    av_dict_free(&f->notes);
+    int64_t sent = inputs_at(f, o->feeds);
+    if (rc == 0 && !o->over) {
+        o->dry = 1;
+        o->at_us = sent != INT64_MAX ? FFMAX(o->at_us, sent) : o->at_us;
+    }
+    sent = inputs_at(f, UINT64_MAX);
+    o->ahead += rc > 0 && (o->at_us > sent || o->at_us <= before || o->feeds == 0);
+    end_inputs(f);
+    return FFMIN(rc, 0);
+}
+
+// The output that is behind all others of those that may have more, or NULL. Open outputs go first; closed ones
+// that share a filter upstream with an open one still run afterwards so filters like `loudnorm` do not pile up.
+static filter_output_t *next_output(filter_t *f) {
+    int64_t sent = inputs_at(f, UINT64_MAX);
+    uint64_t open = 0;
+    for (int i = 0; i < f->n_out; i++) {
+        open |= is_done(&f->out[i]) ? 0 : (uint64_t)1 << i;
+    }
+    filter_output_t *best = NULL;
+    for (int i = 0; i < f->n_out; i++) {
+        filter_output_t *o = &f->out[i];
+        if (o->over || o->dry || o->ahead >= AHEAD_MOST || (o->feeds == 0 && o->at_us > sent)) {
+            continue;
+        }
+        if (o->closed && (o->shares & open) == 0) {
+            continue;
+        }
+        if (best == NULL || o->closed < best->closed || (o->closed == best->closed && o->at_us < best->at_us)) {
+            best = o;
+        }
+    }
+    return best;
+}
+
+// Starts a new turn once no input is left and every open output hit `AHEAD_MOST`.
+static int reset_ahead(filter_t *f) {
+    int any = 0;
+    for (int i = 0; i < f->n_out; i++) {
+        any |= !is_done(&f->out[i]) && f->out[i].ahead > 0;
+        f->out[i].ahead = 0;
+    }
+    return any;
+}
+
+// An output in which a frame waits, or NULL.
+static filter_output_t *first_held(filter_t *f) {
+    for (int i = 0; i < f->n_out; i++) {
+        if (f->out[i].first != NULL) {
+            return &f->out[i];
+        }
+    }
+    return NULL;
+}
+
+// Which input is needed: for `one`, or for the output that is furthest behind.
+static int64_t need_input(const filter_t *f, const filter_output_t *one) {
+    int best = one == NULL ? -1 : needed_input(f, one->feeds);
+    int64_t at = 0;
+    for (int i = 0; one == NULL && i < f->n_out; i++) {
+        const filter_output_t *o = &f->out[i];
+        int in = is_done(o) ? -1 : needed_input(f, o->feeds);
+        if (in >= 0 && (best < 0 || o->at_us < at)) {
+            best = in;
+            at = o->at_us;
+        }
+    }
+    return best >= 0 ? best : needed_input(f, UINT64_MAX);
+}
+
+// The next frame of `one`, or of any (NULL), as pion_ffmpeg_filter_next_of tells.
+static int64_t find_next(filter_t *f, filter_output_t *one, uint8_t **out, int64_t *info) {
+    for (;;) {
+        filter_output_t *o = one == NULL ? first_held(f) : one;
+        AVFrame *frame = o == NULL ? NULL : take_held(f, o);
+        if (frame != NULL) {
+            FFSWAP(AVDictionary *, f->notes, frame->metadata);
+            info[PION_FFMPEG_FILTER_INFO_OUTPUT] = o - f->out;
+            int64_t n = give_filtered(f, o, frame, out, info);
+            av_frame_free(&frame);
+            return n;
+        }
+        if (one != NULL && is_done(one)) {
+            info[PION_FFMPEG_FILTER_INFO_OUTPUT] = one - f->out;
+            one->told = 1;
+            return 0;
+        }
+        int done = 1;
+        for (int i = 0; one == NULL && i < f->n_out; i++) {
+            o = &f->out[i];
+            if (o->over && !o->told && !o->closed) {
+                o->told = 1;
+                info[0] = -2;
+                info[PION_FFMPEG_FILTER_INFO_OUTPUT] = i;
+                return 0;
+            }
+            done &= is_done(o);
+        }
+        if (one == NULL && done) {
+            return 0;
+        }
+        if (f->failed != 0) {
+            return f->failed;
+        }
+        int full = f->held > PION_FFMPEG_FILTER_HELD_BYTES;
+        if (one != NULL && !one->dry && full) {
+            return PION_FFMPEG_E_OUTPUT_FULL;
+        }
+        o = one != NULL && !one->dry ? one : full ? NULL : next_output(f);
+        if (o == NULL) {
+            int64_t in = need_input(f, one);
+            if (in >= 0) {
+                info[0] = -1;
+                info[1] = in;
+                return 0;
+            }
+            if (!full && reset_ahead(f)) {
+                continue;
+            }
+            return AVERROR_BUG;
+        }
+        int rc = run_output(f, o);
+        f->failed = rc < 0 ? status_of(rc) : 0;
+    }
+}
+
+// The next frame of a graph with one output that has no name, straight from FFmpeg.
+static int64_t next_of_one(filter_t *f, uint8_t **out, int64_t *info) {
+    t_lost = f->lost;
+    int64_t n = av_buffersink_get_frame(f->out[0].sink, f->frame);
+    t_lost = NULL;
     if (n >= 0) {
         FFSWAP(AVDictionary *, f->notes, f->frame->metadata);
-        n = give_filtered(f, out, info);
+        n = give_filtered(f, &f->out[0], f->frame, out, info);
         av_frame_unref(f->frame);
     } else if (n == AVERROR_EOF) {
         n = 0;
@@ -7005,12 +7347,58 @@ int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info) {
         }
     } else if (n == AVERROR(EAGAIN)) {
         info[0] = -1;
-        info[1] = needed_input(f);
+        info[1] = needed_input(f, UINT64_MAX);
         n = info[1] < 0 ? AVERROR_BUG : 0;
     } else {
         n = status_of((int)n);
     }
+    return n;
+}
+
+int64_t pion_ffmpeg_filter_next_of(int64_t h, int32_t index, uint8_t **out, int64_t *info) {
+    if (out == NULL || info == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    memset(info, 0, PION_FFMPEG_FILTER_INFO_CELLS * sizeof(*info));
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_FILTER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    filter_t *f = s->obj;
+    int64_t n = PION_FFMPEG_E_BAD_ARG;
+    if (index >= -1 && index < f->n_out) {
+        av_dict_free(&f->notes);
+        f->queued |= index < 0;
+        n = f->queued ? find_next(f, index < 0 ? NULL : &f->out[index], out, info) : next_of_one(f, out, info);
+    }
     release(s);
+    return n;
+}
+
+int32_t pion_ffmpeg_filter_close_output(int64_t h, int32_t index) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_FILTER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    filter_t *f = s->obj;
+    int32_t st = index < 0 || index >= f->n_out ? PION_FFMPEG_E_BAD_ARG : 0;
+    if (st == 0) {
+        drop_waiting(f, &f->out[index]);
+        f->out[index].closed = 1;
+        f->queued = 1;
+        end_inputs(f);
+    }
+    release(s);
+    return st;
+}
+
+int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info) {
+    int64_t all[PION_FFMPEG_FILTER_INFO_CELLS] = {0};
+    int64_t n = pion_ffmpeg_filter_next_of(h, 0, out, info == NULL ? NULL : all);
+    if (info != NULL) {
+        memcpy(info, all, 8 * sizeof(*info));
+    }
     return n;
 }
 

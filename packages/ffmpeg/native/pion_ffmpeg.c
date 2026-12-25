@@ -3209,6 +3209,7 @@ typedef struct lane {
     int64_t off;      // clip: subtracted from its times, in ticks of the output
     int64_t key_pts;  // clip, video: the keyframe it started with, input ticks; UNKNOWN = not yet
     int64_t reach;    // clip, video: when the last picture given so far is shown, rel
+    int64_t clip_dts; // clip: the latest dts so far as the input has it, ticks of the output; UNKNOWN = none yet
     int started, done;
     packets_t held;    // past the end, so far
     packets_t undated; // no dts yet
@@ -3445,7 +3446,8 @@ static int64_t rel_us(const reader_t *r, const AVStream *st, int64_t ts) { retur
 static int64_t shown_at(const AVPacket *p) { return p->pts != AV_NOPTS_VALUE ? p->pts : p->dts; }
 
 // How many samples of `*rate` a packet of sound decodes to; 0 = cannot be told. FFmpeg's function knows the
-// length of one frame of these codecs, or the usual one, while MP4 and MOV put several into a packet.
+// length of one frame of the first codecs, or the usual one, while MP4 and MOV put several into a packet; of
+// the last it knows none. Of ALAC and Vorbis this is the most a packet can hold.
 static int packet_samples(const AVCodecParameters *par, const AVPacket *pkt, int *rate) {
     static const uint8_t amr_nb[16] = {13, 14, 16, 18, 20, 21, 27, 32, 6, 1, 1, 1, 1, 1, 1, 1};
     static const uint8_t amr_wb[16] = {18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 1, 1, 1, 1, 1, 1};
@@ -3476,6 +3478,42 @@ static int packet_samples(const AVCodecParameters *par, const AVPacket *pkt, int
     case AV_CODEC_ID_QCELP:
     case AV_CODEC_ID_EVRC:
         return 0;
+    case AV_CODEC_ID_FLAC: { // RFC 9639, 9.1: a code, or the number itself behind the frame's own (1 to 7 bytes)
+        // A frame of silence may take as little as 10 bytes.
+        if (size < 10 || p[0] != 0xFF || (p[1] & 0xFE) != 0xF8) {
+            return 0;
+        }
+        int code = p[2] >> 4;
+        int at = 5;
+        for (int lead = p[4]; lead >= 0xC0 && (lead & 0x40) != 0; lead = (lead << 1) & 0xFF) {
+            at++;
+        }
+        if (at + 2 > size) {
+            return 0;
+        }
+        return code == 0 ? 0 : code == 1 ? 192 : code < 6 ? 576 << (code - 2) : code == 6 ? p[at] + 1
+             : code == 7 ? (p[at] << 8 | p[at + 1]) + 1 : 256 << (code - 8);
+    }
+    case AV_CODEC_ID_DTS: { // ETSI TS 102 114, 5.3.1: blocks of 32 samples; only with a core, stored as most do
+        static const int rates[16] = {0, 8000, 16000, 32000, 0, 0, 11025, 22050, 44100, 0, 0, 12000, 24000, 48000, 96000, 192000};
+        if (size < 9 || p[0] != 0x7F || p[1] != 0xFE || p[2] != 0x80 || p[3] != 0x01) {
+            return 0;
+        }
+        *rate = rates[(p[8] >> 2) & 15];
+        return (((p[4] & 1) << 6 | p[5] >> 2) + 1) * 32;
+    }
+    case AV_CODEC_ID_ALAC: { // the length of all packets but the last
+        const uint8_t *e = par->extradata;
+        return par->extradata_size < 36 || e[12] != 0 || e[13] != 0 ? 0 : e[14] << 8 | e[15];
+    }
+    case AV_CODEC_ID_VORBIS: // the longer of the two block sizes in the first header; half of it is new
+        for (int i = 0; i + 30 <= par->extradata_size && i < 1024; i++) {
+            if (memcmp(par->extradata + i, "\x01vorbis", 7) == 0) {
+                int log2 = par->extradata[i + 28] >> 4;
+                return log2 < 6 || log2 > 13 ? 0 : 1 << (log2 - 1);
+            }
+        }
+        return 0;
     default:
         return av_get_audio_frame_duration2((AVCodecParameters *)(uintptr_t)par, pkt->size);
     }
@@ -3495,7 +3533,8 @@ static void fix_duration(const AVStream *st, AVPacket *pkt) {
         if (samples > 0 && rate > 0) {
             int64_t own = av_rescale_q(samples, (AVRational){1, rate}, st->time_base);
             if (pkt->duration == 0) {
-                pkt->duration = own;
+                int at_most = par->codec_id == AV_CODEC_ID_ALAC || par->codec_id == AV_CODEC_ID_VORBIS;
+                pkt->duration = at_most ? 0 : own;
             } else if ((pkt->duration - 1) / 2 > own) { // a tick is rounding
                 pkt->duration = own > 0 ? own : 1;
             }
@@ -4357,7 +4396,7 @@ static int32_t begin_clip(remux_t *m) {
         lane_t *lane = &m->lanes[i];
         lane->started = 0;
         lane->done = lane->cover;
-        lane->key_pts = lane->reach = PION_FFMPEG_UNKNOWN;
+        lane->key_pts = lane->reach = lane->clip_dts = PION_FFMPEG_UNKNOWN;
         int64_t from = av_rescale_q(c->zero_us + m->in->start_us, US, m->fmt->streams[i]->time_base);
         int64_t to = av_rescale_q(m->base_us, US, m->fmt->streams[i]->time_base);
         if (is_far(from) || is_far(to)) {
@@ -4425,12 +4464,22 @@ static int put(remux_t *m, lane_t *lane, AVPacket *pkt) {
             }
         }
     }
+    // Within a clip the decode times tell whether the input's clock was set back.
+    if (lane->clip_dts != PION_FFMPEG_UNKNOWN && pkt->dts < lane->clip_dts &&
+        near_us(lane->clip_dts - pkt->dts, out->time_base) > 1000000) {
+        return AVERROR_INVALIDDATA;
+    }
+    if (lane->clip_dts == PION_FFMPEG_UNKNOWN || pkt->dts > lane->clip_dts) {
+        lane->clip_dts = pkt->dts; // before it is moved below
+    }
     int first = lane->last_dts == PION_FFMPEG_UNKNOWN;
     if (!first) {
         int64_t least = lane->last_dts + ((m->fmt->oformat->flags & AVFMT_TS_NONSTRICT) == 0);
         if (pkt->dts < least) {
-            if (near_us(least - pkt->dts, out->time_base) > 1000000) {
-                return AVERROR_INVALIDDATA; // the input's clock was set back
+            // Behind the last clip only the time shown tells: the first pictures of a clip are decoded as many
+            // pictures early as are reordered, and those may be seconds apart.
+            if (least > pkt->pts && near_us(least - pkt->pts, out->time_base) > 1000000) {
+                return AVERROR_INVALIDDATA;
             }
             pkt->dts = least; // rounding, or the reordering of two clips
         }

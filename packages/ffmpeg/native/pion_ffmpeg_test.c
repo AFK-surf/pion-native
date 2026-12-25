@@ -11,6 +11,7 @@
 #include <libavfilter/avfilter.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avstring.h>
+#include <libavutil/crc.h>
 #include <libavutil/display.h>
 #include <libavutil/opt.h>
 
@@ -2516,14 +2517,16 @@ static int put_avcc(uint8_t *to) {
     return n + b;
 }
 
-// Four groups of 13 pictures, stored 0 4 2 1 3 8 6 5 7 12 10 9 11: 40 ms each, but the very first `first_ms`.
-static void make_reordered(const char *to, int64_t first_ms) {
+// Four groups of 13 pictures, stored 0 4 2 1 3 8 6 5 7 12 10 9 11: `every_ms` each, but the very first
+// `first_ms`. The first is shown at `from_ms`.
+static void make_reordered(const char *to, int64_t from_ms, int64_t first_ms, int64_t every_ms) {
     static const int shown[] = {0, 4, 2, 1, 3, 8, 6, 5, 7, 12, 10, 9, 11};
     AVFormatContext *out = NULL;
     AVPacket *pkt = av_packet_alloc();
-    CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, "matroska", to) >= 0);
+    CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, NULL, to) >= 0);
     AVStream *st = avformat_new_stream(out, NULL);
     CHECK(st != NULL);
+    st->time_base = (AVRational){1, 1000};
     AVCodecParameters *par = st->codecpar;
     par->codec_type = AVMEDIA_TYPE_VIDEO;
     par->codec_id = AV_CODEC_ID_H264;
@@ -2559,10 +2562,13 @@ static void make_reordered(const char *to, int64_t first_ms) {
         CHECK(av_new_packet(pkt, size) >= 0);
         memcpy(pkt->data, b.at, (size_t)size);
         int place = n / 13 * 13 + at;
-        pkt->pts = place * 40 + (place > 0 ? first_ms - 40 : 0);
-        pkt->dts = n < 1 ? -80 : (n - 2) * 40 + (n > 2 ? first_ms - 40 : 0);
-        pkt->duration = place == 0 ? first_ms : 40;
+        pkt->pts = place * every_ms + (place > 0 ? first_ms - every_ms : 0);
+        pkt->dts = n < 1 ? -2 * every_ms : (n - 2) * every_ms + (n > 2 ? first_ms - every_ms : 0);
+        pkt->pts += from_ms;
+        pkt->dts += from_ms;
+        pkt->duration = place == 0 ? first_ms : every_ms;
         pkt->flags = key ? AV_PKT_FLAG_KEY : 0;
+        av_packet_rescale_ts(pkt, (AVRational){1, 1000}, st->time_base);
         CHECK(av_write_frame(out, pkt) >= 0);
         av_packet_unref(pkt);
     }
@@ -2576,8 +2582,8 @@ static void make_reordered(const char *to, int64_t first_ms) {
 static void test_undated(void) {
     char even[512], slow[512], out[512];
     int64_t actual = 0;
-    make_reordered(at(even, "even.mkv"), 40);
-    make_reordered(at(slow, "slow.mkv"), 2040);
+    make_reordered(at(even, "even.mkv"), 0, 40, 40);
+    make_reordered(at(slow, "slow.mkv"), 0, 2040, 40);
     media_t *m = load(even);
     EQ(m->f->streams[0]->codecpar->video_delay, 2);
     for (int i = 0; i < 40; i++) { // the picture shown at a hidden start, though later ones are stored before it
@@ -2605,6 +2611,91 @@ static void test_undated(void) {
     unlink(even);
     unlink(slow);
     unlink(out);
+}
+
+// Pictures seconds apart: the first of a clip are decoded long before they are shown, so before the end of the last clip.
+static void test_slow_pictures(void) {
+    static const int shown[] = {0, 4, 2, 1, 3, 8, 6, 5, 7, 12, 10, 9, 11};
+    static const char *const outs[] = {"apart_out.mp4", "apart_out.mkv", "apart_out.ts"};
+    char even[512], apart[512], out[512];
+    int64_t actual = 0;
+    make_reordered(at(even, "even.mkv"), 0, 40, 40);
+    make_reordered(at(apart, "apart.mp4"), 0, 3000, 3000);
+    for (int k = 0; k < 6; k++) { // the slow clip behind the fast one, and behind itself
+        int64_t first = k < 3 ? 40000 : 3000000;
+        int64_t h = remuxer(at(out, outs[k % 3]), PION_FFMPEG_COPY_VIDEO);
+        EQ(add(h, k < 3 ? even : apart, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(add(h, apart, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        media_t *o = load(out);
+        EQ(count(o, 0), 104);
+        for (int i = 0; i < 104; i++) {
+            const pkt_t *p = &o->p[nth(o, 0, i)];
+            int n = i % 52, place = n / 13 * 13 + shown[n % 13];
+            int64_t want = i < 52 ? place * first : 52 * first + place * 3000000LL;
+            CHECK(llabs(p->pts - o->p[nth(o, 0, 0)].pts - want) <= 1001);
+            int64_t last = i > 0 ? o->p[nth(o, 0, i - 1)].dts : AV_NOPTS_VALUE;
+            CHECK(p->dts == AV_NOPTS_VALUE ? k % 3 == 1 && i < 3 : p->dts <= p->pts && p->dts > last); // Matroska stores none
+        }
+        unload(o);
+        unlink(out);
+    }
+    unlink(even);
+    unlink(apart);
+    // Alone, also from Matroska, which has no decode times for the first pictures.
+    make_reordered(at(apart, "apart.mkv"), 0, 3000, 3000);
+    for (int k = 0; k < 3; k++) {
+        EQ(copy(apart, at(out, outs[k]), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        media_t *o = load(out);
+        EQ(count(o, 0), 52);
+        for (int i = 0; i < 52; i++) {
+            int64_t want = (i / 13 * 13 + shown[i % 13]) * 3000000LL;
+            CHECK(llabs(o->p[nth(o, 0, i)].pts - o->p[nth(o, 0, 0)].pts - want) <= 1001);
+        }
+        unload(o);
+        unlink(out);
+    }
+    unlink(apart);
+    // Slow pictures whose clock goes on, or is set back in the middle: by 2 to 6 seconds of decode time.
+    make_reordered(at(even, "ahead.ts"), 20000, 3000, 3000);
+    for (int64_t back = 1; back <= 6; back++) {
+        // The last picture there is decoded at 167 s, and the first one here 6 s before it is shown.
+        make_reordered(at(apart, "again.ts"), back == 1 ? 176000 : 173000 - back * 1000, 3000, 3000);
+        int64_t sizes[2];
+        uint8_t *parts[] = {slurp(even, &sizes[0]), slurp(apart, &sizes[1])};
+        FILE *f = fopen(apart, "wb");
+        CHECK(f != NULL);
+        for (int i = 0; i < 2; i++) {
+            CHECK(fwrite(parts[i], 1, (size_t)sizes[i], f) == (size_t)sizes[i]);
+            free(parts[i]);
+        }
+        CHECK(fclose(f) == 0);
+        for (int k = 0; k < 3; k++) {
+            EQ(copy(apart, at(out, outs[k]), 0, PION_FFMPEG_UNKNOWN, &actual), back == 1 ? 0 : AVERROR_INVALIDDATA);
+            if (back == 1) {
+                media_t *o = load(out);
+                EQ(count(o, 0), 104);
+                unload(o);
+                unlink(out);
+            } else {
+                no_trace(outs[k]);
+            }
+        }
+        unlink(apart);
+    }
+    unlink(even);
+    // The same with quick pictures: a recording twice in one file.
+    int64_t len = 0;
+    make(at(even, "once.ts"), NAMES("mpegts\0mpeg2video\0\0mp2\0g=12\nbf=2\nqmax=4\n\0"), 4000000);
+    uint8_t *data = slurp(even, &len);
+    FILE *f = fopen(at(apart, "back.ts"), "wb");
+    CHECK(f != NULL && fwrite(data, 1, (size_t)len, f) == (size_t)len && fwrite(data, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
+    free(data);
+    EQ(copy(apart, at(out, "never.mkv"), 0, PION_FFMPEG_UNKNOWN, &actual), AVERROR_INVALIDDATA);
+    no_trace("never.mkv");
+    unlink(even);
+    unlink(apart);
 }
 
 // Pictures that the first input hides come out where the output cannot hide them, and all times say so.
@@ -2684,15 +2775,19 @@ static void test_two_videos(void) {
 // Subtitles lie in the file where they are shown, however long one of them is, and end with their clip.
 enum { TIMES = 8, LENGTH = TIMES * FRAMES * 40000 };
 
-static void make_long(char *whole) {
-    char v[512];
+static void make_long_of(const char *v, const char *name, char *whole) {
     int64_t actual = 0;
-    int64_t h = remuxer(at(whole, "long.mp4"), PION_FFMPEG_COPY_ALL);
+    int64_t h = remuxer(at(whole, name), PION_FFMPEG_COPY_ALL);
     for (int i = 0; i < TIMES; i++) {
-        EQ(add(h, at(v, "v.mp4"), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(add(h, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
     }
     EQ(run(h), 0);
     EQ(pion_ffmpeg_remux_close(h), 0);
+}
+
+static void make_long(char *whole) {
+    char v[512];
+    make_long_of(at(v, "v.mp4"), "long.mp4", whole);
 }
 
 static void test_long_subtitles(void) {
@@ -2812,9 +2907,11 @@ static void test_gaps(void) {
 }
 
 // Kinds of sound that `make_sound` puts beside the pictures of `whole`.
-enum { SOUND_AAC, SOUND_HE_AAC, SOUND_OPUS, SOUND_AMR, SOUND_IMA, SOUND_PCM, SOUND_KINDS };
+enum { SOUND_AAC, SOUND_HE_AAC, SOUND_OPUS, SOUND_AMR, SOUND_IMA, SOUND_PCM, SOUND_SILENCE, SOUND_FLAC, SOUND_ALAC, SOUND_VORBIS, SOUND_DTS, SOUND_KINDS };
 static const char *const SOUND_FILES[][2] = {{"gs.mp4", "gs_out.mp4"}, {"gs.mp4", "gs_out.mp4"}, {"gs.mp4", "gs_out.mp4"},
-                                             {"gs.3gp", "gs_out.3gp"}, {"gs.mov", "gs_out.mov"}, {"gs.mov", "gs_out.mov"}};
+                                             {"gs.3gp", "gs_out.3gp"}, {"gs.mov", "gs_out.mov"}, {"gs.mov", "gs_out.mov"},
+                                             {"gs.mp4", "gs_out.mkv"}, {"gs.mp4", "gs_out.mkv"}, {"gs.mov", "gs_out.mov"}, {"gs.mp4", "gs_out.mp4"},
+                                             {"gs.mp4", "gs_out.mp4"}};
 
 // The next packet of a kind: its length in samples and its bytes. The packets of Opus and AMR vary.
 static int next_sound(int kind, int i, uint8_t *to, int *size) {
@@ -2836,6 +2933,27 @@ static int next_sound(int kind, int i, uint8_t *to, int *size) {
         }
         to[60] = (uint8_t)i;
         return n * 320;
+    } else if (kind == SOUND_SILENCE) { // FLAC of one channel with 16 bits, down to 11 bytes
+        int at = 4;
+        to[0] = 0xFF;
+        to[1] = 0xF8;
+        to[2] = n == 3 ? 0x7A : 0xCA; // 4096 samples, by their number behind the frame's or by a code
+        to[3] = 0x08;
+        if (i >= 128) {
+            to[at++] = (uint8_t)(0xC0 | i >> 6);
+        }
+        to[at++] = (uint8_t)(i < 128 ? i : 0x80 | (i & 63));
+        if (n == 3) {
+            to[at++] = 4095 >> 8;
+            to[at++] = 4095 & 255;
+        }
+        to[at] = (uint8_t)av_crc(av_crc_get_table(AV_CRC_8_ATM), 0, to, (size_t)at);
+        at += 4; // behind the checksum three bytes for one sample that all are like
+        uint32_t crc = av_crc(av_crc_get_table(AV_CRC_16_ANSI), 0, to, (size_t)at);
+        to[at++] = (uint8_t)crc; // FFmpeg's has the bytes swapped
+        to[at++] = (uint8_t)(crc >> 8);
+        *size = at;
+        return 4096;
     }
     *size = kind == SOUND_IMA ? 16 * 34 * 2 : 4096;
     to[33] = (uint8_t)i;
@@ -2844,9 +2962,10 @@ static int next_sound(int kind, int i, uint8_t *to, int *size) {
 
 // The pictures of `whole`, and sound that has a gap of `gap` ms from 4 s on.
 static void make_sound(const char *whole, const char *to, int kind, int gap) {
-    static const int codecs[] = {AV_CODEC_ID_AAC, AV_CODEC_ID_AAC, AV_CODEC_ID_OPUS, AV_CODEC_ID_AMR_WB, AV_CODEC_ID_ADPCM_IMA_QT, AV_CODEC_ID_PCM_S16LE};
+    static const int codecs[] = {AV_CODEC_ID_AAC, AV_CODEC_ID_AAC, AV_CODEC_ID_OPUS, AV_CODEC_ID_AMR_WB, AV_CODEC_ID_ADPCM_IMA_QT, AV_CODEC_ID_PCM_S16LE, AV_CODEC_ID_FLAC};
     static const uint8_t he_aac[] = {0x29, 0x90, 0x10}; // SBR over 48 kHz: twice the samples at twice the rate
     static const uint8_t head[] = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 0};
+    static const uint8_t flac[34] = {0x10, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0x0B, 0xB8, 0, 0xF0}; // 48 kHz, one channel
     static uint8_t bytes[8192];
     AVFormatContext *in = NULL, *out = NULL;
     AVPacket *pkt = av_packet_alloc(), *more = av_packet_alloc();
@@ -2854,19 +2973,19 @@ static void make_sound(const char *whole, const char *to, int kind, int gap) {
     EQ(avformat_open_input(&in, whole, NULL, NULL), 0);
     CHECK(avformat_find_stream_info(in, NULL) >= 0 && avformat_alloc_output_context2(&out, NULL, NULL, to) >= 0);
     out->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
-    int aac = kind <= SOUND_HE_AAC;
+    int copied = kind <= SOUND_HE_AAC || kind >= SOUND_FLAC; // the sound of `whole` itself
     for (int i = 0; i < 2; i++) {
         AVStream *st = avformat_new_stream(out, NULL);
         CHECK(st != NULL);
         AVCodecParameters *par = st->codecpar;
-        if (i == 0 || aac) {
+        if (i == 0 || copied) {
             CHECK(avcodec_parameters_copy(par, in->streams[i]->codecpar) >= 0);
             par->codec_tag = 0;
             st->time_base = in->streams[i]->time_base;
         }
-        const uint8_t *extra = kind == SOUND_OPUS ? head : he_aac;
-        size_t len = kind == SOUND_OPUS ? sizeof(head) : sizeof(he_aac);
-        if (i == 1 && (kind == SOUND_HE_AAC || kind == SOUND_OPUS)) {
+        const uint8_t *extra = kind == SOUND_OPUS ? head : kind == SOUND_SILENCE ? flac : he_aac;
+        size_t len = kind == SOUND_OPUS ? sizeof(head) : kind == SOUND_SILENCE ? sizeof(flac) : sizeof(he_aac);
+        if (i == 1 && (kind == SOUND_HE_AAC || kind == SOUND_OPUS || kind == SOUND_SILENCE)) {
             av_freep(&par->extradata);
             par->extradata = av_mallocz(len + AV_INPUT_BUFFER_PADDING_SIZE);
             CHECK(par->extradata != NULL);
@@ -2876,12 +2995,12 @@ static void make_sound(const char *whole, const char *to, int kind, int gap) {
         if (i == 1 && kind == SOUND_HE_AAC) {
             par->sample_rate *= 2;
             par->frame_size = 2048;
-        } else if (i == 1 && !aac) {
+        } else if (i == 1 && !copied) {
             par->codec_type = AVMEDIA_TYPE_AUDIO;
             par->codec_id = (enum AVCodecID)codecs[kind];
             par->sample_rate = kind == SOUND_AMR ? 16000 : RATE;
-            av_channel_layout_default(&par->ch_layout, kind == SOUND_AMR ? 1 : 2);
-            par->frame_size = kind == SOUND_AMR ? 320 : kind == SOUND_IMA ? 64 : kind == SOUND_OPUS ? 960 : 0;
+            av_channel_layout_default(&par->ch_layout, kind == SOUND_AMR || kind == SOUND_SILENCE ? 1 : 2);
+            par->frame_size = kind == SOUND_AMR ? 320 : kind == SOUND_IMA ? 64 : kind == SOUND_OPUS ? 960 : kind == SOUND_SILENCE ? 4096 : 0;
             par->block_align = kind == SOUND_IMA ? 68 : kind == SOUND_PCM ? 4 : 0;
             par->bits_per_coded_sample = kind == SOUND_IMA ? 4 : 16;
             st->time_base = (AVRational){1, par->sample_rate};
@@ -2893,7 +3012,7 @@ static void make_sound(const char *whole, const char *to, int kind, int gap) {
     for (int n = 0; av_read_frame(in, pkt) >= 0;) {
         int s = pkt->stream_index;
         const AVRational tb = in->streams[s]->time_base;
-        while (s == 0 && !aac && av_compare_ts(now, own, pkt->dts, tb) <= 0) { // the sound up to this picture
+        while (s == 0 && !copied && av_compare_ts(now, own, pkt->dts, tb) <= 0) { // the sound up to this picture
             int size = 0;
             int samples = next_sound(kind, n++, bytes, &size);
             if (now < from || now >= until) {
@@ -2908,7 +3027,7 @@ static void make_sound(const char *whole, const char *to, int kind, int gap) {
             now += samples;
         }
         int64_t t = av_rescale_q(pkt->pts, tb, own);
-        if (s == 0 || (aac && (t < from || t >= until))) {
+        if (s == 0 || (copied && (t < from || t >= until))) {
             av_packet_rescale_ts(pkt, tb, out->streams[s]->time_base);
             pkt->pos = -1;
             CHECK(av_interleaved_write_frame(out, pkt) >= 0);
@@ -3000,11 +3119,34 @@ static void keeps_sync(const char *path, const char *to, int64_t end, int64_t st
 // MP4 counts a gap in the sound as part of the packet before it: that must not move the sound of the next clip,
 // nor count as sound at the start of one. And no packet is taken for shorter than it is.
 static void test_sound_gaps(void) {
-    static const char *const names[] = {"AAC", "HE-AAC", "Opus", "AMR", "IMA ADPCM", "PCM"};
-    char whole[512], path[512], what[64];
+    static const char *const names[] = {"AAC", "HE-AAC", "Opus", "AMR", "IMA ADPCM", "PCM", "silent FLAC", "FLAC", "ALAC", "Vorbis", "DTS"};
+    static const int64_t lasts[] = {21334, 21334, 120000, 200000, 21334, 21334, 85334, 96000, 85334, 21334, 10667}; // a packet, at most
+#define SOUND_NAMES(codec) NAMES("\0mpeg4\0\0" codec "\0g=12\nbf=2\nsc_threshold=1000000000\n\0strict=experimental")
+    char whole[512], path[512], what[64], v[512];
     make_long(whole);
     for (int kind = 0; kind < SOUND_KINDS; kind++) {
-        int64_t longest = kind == SOUND_OPUS ? 120000 : kind == SOUND_AMR ? 200000 : 21334;
+        int64_t longest = lasts[kind];
+        if (kind >= SOUND_FLAC) {
+            static const char *const encoders[] = {"flac", "alac", "vorbis", "dca"}; // a small build may lack some
+            const char *encoder = encoders[kind - SOUND_FLAC];
+            if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
+                printf("skipped: a gap in %s, no encoder\n", names[kind]);
+                continue;
+            }
+            at(v, kind == SOUND_FLAC ? "gs_v.mkv" : "gs_v.mp4"); // FFmpeg 5.1 writes no FLAC into MP4 unless told to
+            if (kind == SOUND_FLAC) {
+                make(v, SOUND_NAMES("flac"), 1000000);
+            } else if (kind == SOUND_ALAC) {
+                make(v, SOUND_NAMES("alac"), 1000000);
+            } else if (kind == SOUND_VORBIS) {
+                make(v, SOUND_NAMES("vorbis"), 1000000);
+            } else {
+                make(v, SOUND_NAMES("dca"), 1000000);
+            }
+            unlink(whole);
+            make_long_of(v, kind == SOUND_FLAC ? "gs_long.mkv" : "gs_long.mp4", whole);
+            unlink(v);
+        }
         for (int gap = 0; gap <= (kind == SOUND_PCM ? 0 : 7500); gap += 7500) { // FFmpeg reads over one in PCM
             make_sound(whole, at(path, SOUND_FILES[kind][0]), kind, gap);
             static const int64_t clips[][2] = {{2000000, 5000000}, {2000000, 10000000}, {6000000, 12500000}, {0, 5000000}, {0, 10000000}};
@@ -3297,6 +3439,7 @@ int main(void) {
     test_no_picture();
     test_early_dts();
     test_undated();
+    test_slow_pictures();
     test_unhidden();
     test_no_length();
     test_two_videos();

@@ -1968,6 +1968,8 @@ test('head-bridged B-frame smart-cut writes consistent elst/dts so Chrome seeks 
         v.addEventListener('seeked', onSeeked);
         v.currentTime = t;
       });
+      // Wait for headless Chrome's compositor to present the sought video frame before drawImage().
+      await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
       const got = readFrame();
       const want = 106 + idx;
       if (got !== want) mismatches.push({ idx, t: +t.toFixed(4), want, got });
@@ -2230,4 +2232,115 @@ test('B-frame H.264 without SPS VUI still advances head-bridge DTS to match copi
   const copiedShift = copiedKey.pts - copiedKey.dts;
   assert.ok(bridgeShift > 0, `head bridge must advance DTS (pts-dts > 0) for no-VUI B-frame stream, got ${bridgeShift}`);
   assert.equal(bridgeShift, copiedShift, `head bridge pts-dts (${bridgeShift}) must match copied keyframe pts-dts (${copiedShift})`);
+});
+
+test('smart-cut outputs report true frame rate across 200 cuts, NTSC/ms rates, and keep true VFR at 60 fps', async () => {
+  const clips = [
+    ['fps-30.mp4', ['-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30:d=12', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '30', '-keyint_min', '30', '-sc_threshold', '0', '-bf', '0', '-preset', 'ultrafast']],
+    ['fps-2997.mp4', ['-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30000/1001:d=6', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '30', '-keyint_min', '30', '-sc_threshold', '0', '-bf', '0', '-preset', 'ultrafast']],
+    ['fps-23976.mp4', ['-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=24000/1001:d=6', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '24', '-keyint_min', '24', '-sc_threshold', '0', '-bf', '0', '-preset', 'ultrafast']],
+    ['fps-5994.mp4', ['-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=60000/1001:d=6', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '60', '-keyint_min', '60', '-sc_threshold', '0', '-bf', '0', '-preset', 'ultrafast']],
+    ['fps-ms2997.mp4', ['-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30000/1001:d=6', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '30', '-keyint_min', '30', '-sc_threshold', '0', '-bf', '0', '-preset', 'ultrafast', '-video_track_timescale', '1000']],
+  ];
+  for (const [name, args] of clips) await ffmpeg(...args, at(name));
+  // Genuine VFR screen recording: 1s @ 60 + 4s @ 30 + 1s @ 60 + 4s @ 30 (360f, avg 36 fps, r_frame_rate 60) -> must stay 60 fps.
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=60:d=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast', '-video_track_timescale', '60000', at('fps-vfr-hi.mp4'));
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30:d=4', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast', '-video_track_timescale', '60000', at('fps-vfr-lo.mp4'));
+  await writeFile(at('fps-vfr.txt'), `file '${at('fps-vfr-hi.mp4')}'\nfile '${at('fps-vfr-lo.mp4')}'\nfile '${at('fps-vfr-hi.mp4')}'\nfile '${at('fps-vfr-lo.mp4')}'\n`);
+  await ffmpeg('-f', 'concat', '-safe', '0', '-i', at('fps-vfr.txt'), '-c', 'copy', at('fps-vfr60.mp4'));
+
+  const r = await page.run(async () => {
+    const checkFps = async (blob) => {
+      const m = await window.engine.open(blob);
+      try {
+        const v = m.info.streams[m.info.video];
+        return v.fpsNum / v.fpsDen;
+      } finally {
+        await m.close();
+      }
+    };
+
+    const bad = [];
+    // 1. Exact repro: 30 fps no-B-frame, 1.234567..3.51 + 6.54321..7.77 -> previously 120 fps.
+    const b30 = await fetch('/media/fps-30.mp4').then((x) => x.blob());
+    const m30 = await window.engine.open(b30);
+    const repro = await m30.export({ parts: [{ startUs: 1_234_567, endUs: 3_510_000 }, { startUs: 6_543_210, endUs: 7_770_000 }] }, { sink: 'memory' });
+    const reproFps = await checkFps(repro.file);
+    await repro.release?.();
+    if (!repro.copied || Math.abs(reproFps - 30) > 0.05) bad.push({ case: 'repro', copied: repro.copied, fps: reproFps });
+
+    // 2. 200 distinct non-keyframe smart-cut exports across 30 fps (plus NTSC & ms-timebase clips below).
+    let totalChecked = 1;
+    for (let i = 0; i < 180; i++) {
+      const s1 = 150_000 + ((i * 37_123) % 1_700_000);
+      const e1 = s1 + 2_300_000 + ((i * 19_333) % 1_200_000);
+      const s2 = 5_600_000 + ((i * 41_777) % 1_500_000);
+      const e2 = s2 + 2_300_000 + ((i * 23_111) % 1_200_000);
+      const out = await m30.export({ parts: [{ startUs: s1, endUs: e1 }, { startUs: s2, endUs: e2 }] }, { sink: 'memory' });
+      const fps = await checkFps(out.file);
+      await out.release?.();
+      totalChecked++;
+      if (!out.copied || Math.abs(fps - 30) > 0.5) {
+        bad.push({ case: `cut30-${i}`, s1, e1, s2, e2, copied: out.copied, fellBack: out.fellBack, fps });
+        if (bad.length >= 10) break;
+      }
+    }
+    await m30.close();
+
+    // 3. NTSC 29.97, 23.976, 59.94, and ms-timebase 29.97 (5 cuts each -> total 201 smart-cut exports).
+    const others = [
+      ['fps-2997.mp4', 30000 / 1001, 0.5],
+      ['fps-23976.mp4', 24000 / 1001, 0.5],
+      ['fps-5994.mp4', 60000 / 1001, 0.8],
+      ['fps-ms2997.mp4', 30000 / 1001, 0.5],
+    ];
+    for (const [file, want, tol] of others) {
+      const blob = await fetch(`/media/${file}`).then((x) => x.blob());
+      const m = await window.engine.open(blob);
+      for (let k = 0; k < 5; k++) {
+        const s = 234_567 + k * 171_111;
+        const e = s + 2_345_678 + k * 91_333;
+        const out = await m.export({ parts: [{ startUs: s, endUs: e }] }, { sink: 'memory' });
+        const fps = await checkFps(out.file);
+        await out.release?.();
+        totalChecked++;
+        if (!out.copied || Math.abs(fps - want) > tol) bad.push({ case: `${file}-${k}`, copied: out.copied, fellBack: out.fellBack, fps, want });
+      }
+      await m.close();
+    }
+
+    // 4. Genuine VFR screen recording (60 + 30 mixed, avg 36 fps) must still report 60 fps.
+    const vfrBlob = await fetch('/media/fps-vfr60.mp4').then((x) => x.blob());
+    const vfrFps = await checkFps(vfrBlob);
+    return { totalChecked, reproFps, vfrFps, bad };
+  });
+  assert.deepEqual(r.bad, [], `smart-cut fps mismatches: ${JSON.stringify(r.bad)}`);
+  assert.ok(r.totalChecked >= 200, `expected >= 200 smart-cut outputs checked, got ${r.totalChecked}`);
+  assert.ok(Math.abs(r.vfrFps - 60) < 0.5, `true VFR 60/30 clip must stay 60 fps, got ${r.vfrFps}`);
+});
+
+test('probeBridgeFullRange does not cache a transient encoder failure', async () => {
+  const r = await page.run(async () => {
+    const own = faulty();
+    try {
+      const media = await own.open(await bytes('fps-30.mp4'));
+      try {
+        const edit = { parts: [{ startUs: 500_000, endUs: 3_500_000 }] };
+        // First plan() hits a one-shot VideoEncoder.configure error during the range probe -> must refuse once without caching.
+        own.fail('screen', { fault: 'encoder', after: 0 });
+        const first = await media.plan(edit);
+        // Second plan() on the SAME engine must probe cleanly and allow smart-cut.
+        const second = await media.plan(edit);
+        return { first: first.copy, second: second.copy };
+      } finally {
+        await media.close();
+      }
+    } finally {
+      own.close();
+    }
+  });
+  assert.equal(r.first.possible, false);
+  assert.equal(r.first.because, 'cut');
+  assert.equal(r.second.possible, true);
+  assert.ok(r.second.encodedUs > 0);
 });

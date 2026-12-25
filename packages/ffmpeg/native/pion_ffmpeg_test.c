@@ -8286,9 +8286,195 @@ static void test_cues_in_steps(void) {
     }
 }
 
+static void probe_fps_file(const char *path, int64_t *num, int64_t *den, AVRational *raw_guess) {
+    AVFormatContext *fmt = NULL;
+    EQ(avformat_open_input(&fmt, path, NULL, NULL), 0);
+    CHECK(avformat_find_stream_info(fmt, NULL) >= 0);
+    *raw_guess = av_guess_frame_rate(fmt, fmt->streams[0], NULL);
+    avformat_close_input(&fmt);
+
+    int64_t r = reader(path, 0, 0);
+    CHECK(r > 0);
+    int64_t info[15];
+    char codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
+    EQ(pion_ffmpeg_reader_stream(r, 0, info, codec, pix), 0);
+    *num = info[3];
+    *den = info[4];
+    EQ(pion_ffmpeg_reader_close(r), 0);
+}
+
+static void write_timed_video(const char *path, const char *format, const char *movflags, int tb_den,
+                              const int64_t *pts, int n) {
+    const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
+    CHECK(enc != NULL);
+    AVFormatContext *out = NULL;
+    CHECK(avformat_alloc_output_context2(&out, NULL, format, path) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL);
+    AVCodecContext *cc = avcodec_alloc_context3(enc);
+    CHECK(cc != NULL);
+    cc->width = 64;
+    cc->height = 64;
+    cc->pix_fmt = AV_PIX_FMT_YUV420P;
+    cc->time_base = (AVRational){1, 30}; // MPEG-4 ASP caps vop_time_increment_resolution at 65535
+    cc->gop_size = 30;
+    cc->max_b_frames = 0;
+    cc->qmin = cc->qmax = 8;
+    if ((out->oformat->flags & AVFMT_GLOBALHEADER) != 0) {
+        cc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    }
+    EQ(avcodec_open2(cc, enc, NULL), 0);
+    EQ(avcodec_parameters_from_context(st->codecpar, cc), 0);
+    AVRational src_tb = {1, tb_den};
+    st->time_base = src_tb;
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0);
+    AVDictionary *opts = NULL;
+    if (movflags != NULL && *movflags != 0) {
+        av_dict_set(&opts, "movflags", movflags, 0);
+    }
+    CHECK(avformat_write_header(out, &opts) >= 0);
+    av_dict_free(&opts);
+
+    AVFrame *f = av_frame_alloc();
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(f != NULL && pkt != NULL);
+    f->format = cc->pix_fmt;
+    f->width = cc->width;
+    f->height = cc->height;
+    EQ(av_frame_get_buffer(f, 0), 0);
+    for (int i = 0; i < n; i++) {
+        EQ(av_frame_make_writable(f), 0);
+        memset(f->data[0], 64 + (i % 64), (size_t)f->linesize[0] * (size_t)f->height);
+        memset(f->data[1], 128, (size_t)f->linesize[1] * (size_t)(f->height / 2));
+        memset(f->data[2], 128, (size_t)f->linesize[2] * (size_t)(f->height / 2));
+        f->pts = i;
+        EQ(avcodec_send_frame(cc, f), 0);
+        while (avcodec_receive_packet(cc, pkt) == 0) {
+            CHECK(pkt->pts >= 0 && pkt->pts < n);
+            int64_t t = pts[pkt->pts];
+            pkt->pts = t;
+            pkt->dts = t;
+            pkt->stream_index = 0;
+            av_packet_rescale_ts(pkt, src_tb, st->time_base);
+            EQ(av_interleaved_write_frame(out, pkt), 0);
+            av_packet_unref(pkt);
+        }
+    }
+    EQ(avcodec_send_frame(cc, NULL), 0);
+    while (avcodec_receive_packet(cc, pkt) == 0) {
+        CHECK(pkt->pts >= 0 && pkt->pts < n);
+        int64_t t = pts[pkt->pts];
+        pkt->pts = t;
+        pkt->dts = t;
+        pkt->stream_index = 0;
+        av_packet_rescale_ts(pkt, src_tb, st->time_base);
+        EQ(av_interleaved_write_frame(out, pkt), 0);
+        av_packet_unref(pkt);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    av_packet_free(&pkt);
+    av_frame_free(&f);
+    avcodec_free_context(&cc);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+}
+
+static void test_frame_rate(void) {
+    char path[512];
+    int64_t pts[400];
+    int64_t num = 0, den = 0;
+    AVRational raw = {0, 1};
+
+    // 1. Constant 30 fps (tb=1/15360, step=512) with 2 uneven seam intervals (128, 384) -> guessed 120, fixed to 30/1.
+    pts[0] = 0;
+    for (int i = 1; i < 120; i++) {
+        int64_t dt = i == 5 ? 128 : i == 6 ? 384 : 512;
+        pts[i] = pts[i - 1] + dt;
+    }
+    write_timed_video(at(path, "fps30.mp4"), "mp4", NULL, 15360, pts, 120);
+    probe_fps_file(path, &num, &den, &raw);
+    CHECK(av_q2d(raw) > 100.0);
+    EQ(num, 30);
+    EQ(den, 1);
+    CHECK(unlink(path) == 0);
+
+    // 2. 29.97 (30000/1001), 23.976 (24000/1001), 59.94 (60000/1001) each with uneven seam intervals.
+    // Put the seam early (i=5,6) so avformat_find_stream_info sees it before its 20-frame / 1s window ends,
+    // and use tb = NTSCS[k] * 2 with normal step 2002 and seam 1001 + 3003 so gcd = 1001 and raw = 2x true fps.
+    static const int NTSCS[3] = {30000, 24000, 60000};
+    for (int k = 0; k < 3; k++) {
+        int tb = NTSCS[k] * 2;
+        pts[0] = 0;
+        for (int i = 1; i < 120; i++) {
+            int64_t dt = i == 5 ? 1001 : i == 6 ? 3003 : 2002;
+            pts[i] = pts[i - 1] + dt;
+        }
+        write_timed_video(at(path, "fps_ntsc.mp4"), "mp4", NULL, tb, pts, 120);
+        probe_fps_file(path, &num, &den, &raw);
+        CHECK(av_q2d(raw) > (double)NTSCS[k] / 1001.0 * 1.5);
+        EQ(num, NTSCS[k]);
+        EQ(den, 1001);
+        CHECK(unlink(path) == 0);
+    }
+
+    // 3. Millisecond timebase (1/1000) 29.97 fps (33/33/34 ms) with an early half-frame splice phase shift
+    // (dt[5]=18 ms, shifting all later frames by -16 ms -> variance > 0.04 so avformat cannot fit 30000/1001,
+    // guessing >= 59.94 fps) -> mean inverse ~29.970 snaps within 0.05% to exact 30000/1001 (not median 30.30).
+    pts[0] = 0;
+    for (int i = 1; i < 300; i++) {
+        pts[i] = (int64_t)((i * 1001 + 15) / 30) - (i >= 5 ? 16 : 0);
+    }
+    write_timed_video(at(path, "fps_ms.mp4"), "mp4", NULL, 1000, pts, 300);
+    probe_fps_file(path, &num, &den, &raw);
+    CHECK(av_q2d(raw) > 50.0);
+    EQ(num, 30000);
+    EQ(den, 1001);
+    CHECK(unlink(path) == 0);
+
+    // 4. Genuine VFR screen recording: 1s @ 60 fps + 4s @ 30 fps + 1s @ 60 fps + 4s @ 30 fps
+    // (120 @ 60 fps + 240 @ 30 fps, avg 36 fps, r_frame_rate 60 fps, only 67% in band) -> MUST stay 60/1.
+    pts[0] = 0;
+    for (int i = 1; i < 360; i++) {
+        int fast = i <= 60 || (i > 180 && i <= 240);
+        pts[i] = pts[i - 1] + (fast ? 1000 : 2000);
+    }
+    write_timed_video(at(path, "fps_vfr.mp4"), "mp4", NULL, 60000, pts, 360);
+    probe_fps_file(path, &num, &den, &raw);
+    EQ(num, 60);
+    EQ(den, 1);
+    CHECK(unlink(path) == 0);
+
+    // 5. Matroska (incomplete keyframe-only Cues): stays unchanged (matches av_guess_frame_rate).
+    pts[0] = 0;
+    for (int i = 1; i < 120; i++) {
+        int64_t dt = i == 25 ? 10 : i == 26 ? 23 : 33;
+        pts[i] = pts[i - 1] + dt;
+    }
+    write_timed_video(at(path, "fps_mkv.mkv"), "matroska", NULL, 1000, pts, 120);
+    probe_fps_file(path, &num, &den, &raw);
+    EQ(num, raw.num);
+    EQ(den, raw.den);
+    CHECK(unlink(path) == 0);
+
+    // 6. Fragmented MP4 (empty_moov, incomplete index): stays unchanged (matches av_guess_frame_rate).
+    pts[0] = 0;
+    for (int i = 1; i < 120; i++) {
+        int64_t dt = i == 25 ? 128 : i == 26 ? 384 : 512;
+        pts[i] = pts[i - 1] + dt;
+    }
+    write_timed_video(at(path, "fps_frag.mp4"), "mp4", "frag_keyframe+empty_moov", 15360, pts, 120);
+    probe_fps_file(path, &num, &den, &raw);
+    EQ(num, raw.num);
+    EQ(den, raw.den);
+    CHECK(unlink(path) == 0);
+
+    printf("ok frame rate\n");
+}
+
 // In this order. `made` in `main` is what they leave behind.
 static const test_t TESTS[] = {
     {test_lossless, "lossless", MAKES_FILES},
+    {test_frame_rate, "frame rate", 0},
     {test_upright, "upright", ONE_THREAD},
     {test_hdr, "hdr", ONE_THREAD},
     {test_deep_color, "deep color", ONE_THREAD},

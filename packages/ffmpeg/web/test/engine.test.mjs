@@ -1724,10 +1724,14 @@ test('an export of a file without any good picture says so and leaves nothing', 
   assert.deepEqual(r, ['no-picture', 'no-picture', 0, 'no-picture', 'no-picture', 0]);
 });
 
-test('an encoder of the browser that fails is replaced', async () => {
+test('an encoder of the browser that fails tries other H.264 configs before falling back to FFmpeg', async () => {
   for (const after of [0, 20]) {
-    const r = await exported('mpeg4.mp4', `encoder-${after}.mp4`, { parts: [{ startUs: 0, endUs: 2 * S }] }, {}, { fault: 'encoder', after });
-    assert.deepEqual([r.encodedBy, r.video.nb_read_frames, typeof r.fellBack], ['ffmpeg', '50', 'string']);
+    // One-shot failure on the first H.264 config retries with the next H.264 config via nextEncoder().
+    const retried = await exported('mpeg4.mp4', `encoder-retry-${after}.mp4`, { parts: [{ startUs: 0, endUs: 2 * S }] }, {}, { fault: 'encoder', after });
+    assert.deepEqual([retried.encodedBy, retried.video.codec_name, retried.video.nb_read_frames, typeof retried.fellBack], ['browser', 'h264', '50', 'string']);
+    // Persistent failure exhausts all H.264 configs and falls back to FFmpeg.
+    const replaced = await exported('mpeg4.mp4', `encoder-${after}.mp4`, { parts: [{ startUs: 0, endUs: 2 * S }] }, {}, { fault: 'encoder', after, always: true });
+    assert.deepEqual([replaced.encodedBy, replaced.video.nb_read_frames, typeof replaced.fellBack], ['ffmpeg', '50', 'string']);
   }
 });
 
@@ -2725,7 +2729,7 @@ test('the page says how many bits a second the picture may have', async () => {
   assert.ok(rate(low) < 450_000 && rate(high) > 2 * rate(low), `${rate(low)}, ${rate(high)}`);
   // The same by FFmpeg, from the start and when it takes over.
   const inside = await exported('mpeg4.mp4', 'rate-ffmpeg.mp4', edit, { videoBitRate: 500_000 }, 'ffmpeg');
-  const after = await exported('mpeg4.mp4', 'rate-fallback.mp4', edit, { videoBitRate: 500_000 }, { fault: 'encoder', after: 20 });
+  const after = await exported('mpeg4.mp4', 'rate-fallback.mp4', edit, { videoBitRate: 500_000 }, { fault: 'encoder', after: 20, always: true });
   assert.deepEqual([inside.encodedBy, after.encodedBy], ['ffmpeg', 'ffmpeg']);
   for (const r of [inside, after]) assert.ok(rate(r) > 750_000 && rate(r) < 1_300_000, `${rate(r)}`);
   const said = await page.run(async () => {

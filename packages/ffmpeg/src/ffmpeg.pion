@@ -18,6 +18,7 @@ extern "C" fn pion_ffmpeg_license() -> Ptr
 extern "C" fn pion_ffmpeg_set_log_level(level : Int) -> Unit
 extern "C" fn pion_ffmpeg_strerror(code : Int, buf : Ptr, cap : Int64) -> Unit
 extern "C" fn pion_ffmpeg_has_codec(name : Ptr, len : Int64, encoder : Int) -> Int
+extern "C" fn pion_ffmpeg_load_openh264(path : Ptr, len : Int64) -> Int
 extern "C" fn pion_ffmpeg_free(p : Ptr) -> Unit
 extern "C" fn pion_ffmpeg_reader_open(path : Ptr, path_len : Int64, cfg : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_open_bytes(data : Ptr, len : Int64, cfg : Ptr) -> Int64
@@ -216,6 +217,17 @@ pub fn has_decoder(name : String) -> Bool {
   let rc = unsafe { pion_ffmpeg_has_codec(str_data_ptr(name), name.length().to_int64(), 0) }
   let _ = name.length()
   rc == 1
+}
+
+/// Loads Cisco's OpenH264 from an absolute path, on Linux with an FFmpeg of `bundled/`; from then on its
+/// encoder `libopenh264` works in this process. `InvalidData` when the file is no OpenH264 of the version
+/// FFmpeg was built for (2.7), even when another one was loaded before. Loading the same file again is fine; a
+/// second OpenH264 is an error, since the encoder would go on using the first. The package neither contains nor
+/// downloads it: see `bundled/README.md` for what Cisco's licence asks of a program that does.
+pub fn load_openh264(path : String) -> Result[Unit, FfmpegError] {
+  let rc = unsafe { pion_ffmpeg_load_openh264(str_data_ptr(path), path.length().to_int64()) }
+  let _ = path.length()
+  status_unit(rc)
 }
 
 /// What FFmpeg prints to stderr.
@@ -947,6 +959,11 @@ extern "C" fn pion_ffmpeg_keyframes(
   before : Int,
   out : Ptr,
 ) -> Int64
+
+/// Code in `FfmpegError::Other` when an FFmpeg library has another major version than the headers this program was
+/// built with: nothing can be opened. `message` names the library and both versions. Usually another dependency's
+/// `search_paths` made the program link a different FFmpeg.
+pub let LIBRARY_VERSION : Int = -10010
 
 /// Codes in `FfmpegError::Other` when streams cannot be copied; `message` describes each.
 /// The output container cannot hold a chosen stream.

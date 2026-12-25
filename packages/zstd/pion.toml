@@ -1,6 +1,6 @@
 [package]
 name = "zstd"
-version = "0.1.2"
+version = "0.1.3"
 license = "MIT"
 description = "Zstandard (RFC 8878) for Pion over the system libzstd: one-shot compress / bounded decompress, streaming decoder and encoder"
 
@@ -10,10 +10,12 @@ description = "Zstandard (RFC 8878) for Pion over the system libzstd: one-shot c
 c_sources = ["native/pion_zstd.c"]
 libs = ["zstd", "pthread"]
 
+# Homebrew's directories are searched last (`-idirafter`, and `flags` rather than `search_paths`): they hold other
+# libraries too, and a dependency's search paths come before those of the program.
 [link.macos]
 c_sources = ["native/pion_zstd.c"]
-cc_flags = ["-I/opt/homebrew/include", "-I/usr/local/include"]
-search_paths = ["/opt/homebrew/lib", "/usr/local/lib"]
+cc_flags = ["-idirafter/opt/homebrew/include", "-idirafter/usr/local/include"]
+flags = ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
 libs = ["zstd"]
 
 [link.ios]

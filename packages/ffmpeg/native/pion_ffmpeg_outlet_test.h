@@ -546,10 +546,16 @@ typedef struct {
     int64_t handle;
     int kind; // 0 = an outlet, 1 = a writer, 2 = a remuxer, 3 = stops that
     int after_ms;
+    int64_t behind; // an outlet that has to hold a piece first, however slow the machine is; 0 = none
 } closer_t;
 
 static void *out_closer(void *arg) {
     closer_t *c = arg;
+    int64_t cells[2] = {0};
+    for (int64_t from = now_ms(); c->behind != 0 && cells[0] == 0 && now_ms() - from < 15000;) {
+        EQ(pion_ffmpeg_outlet_waiting(c->behind, cells), 0);
+        sleep_ms(1);
+    }
     sleep_ms(c->after_ms);
     EQ(c->kind == 0   ? pion_ffmpeg_outlet_close(c->handle)
        : c->kind == 1 ? pion_ffmpeg_writer_close(c->handle)
@@ -566,7 +572,7 @@ static void test_outlet_leaves(void) {
         int64_t outlet = pion_ffmpeg_outlet_new(1, 60000);
         int64_t w = out_open(outlet, 1, 1, NAMES(OUT_TS));
         CHECK(w > 0);
-        closer_t c = {is_writer ? w : outlet, is_writer, 50};
+        closer_t c = {is_writer ? w : outlet, is_writer, 50, outlet};
         int64_t since = now_ms();
         CHECK(pthread_create(&t, NULL, out_closer, &c) == 0);
         int32_t rc = 0;
@@ -593,7 +599,7 @@ static void test_outlet_leaves(void) {
         int64_t outlet = pion_ffmpeg_outlet_new(INT64_C(16) << 20, 60000);
         int64_t w = out_open(outlet, 1, 0, NAMES("mpegts\0\0mpeg2video\0\0g=10\nsc_threshold=1000000000"));
         CHECK(w > 0);
-        closer_t c = {is_writer ? w : outlet, is_writer, 50};
+        closer_t c = {is_writer ? w : outlet, is_writer, 50, 0};
         CHECK(pthread_create(&t, NULL, out_closer, &c) == 0);
         taken_t got = {0};
         out_take(outlet, -1, &got);
@@ -720,7 +726,7 @@ static void test_outlet_race(void) {
         int64_t w = out_open(outlet, 1, 1, NAMES(OUT_TS));
         CHECK(w > 0);
         pthread_t t[3];
-        closer_t c = {round % 2 ? w : outlet, round % 2, round / 2 % 6};
+        closer_t c = {round % 2 ? w : outlet, round % 2, round / 2 % 6, 0};
         CHECK(pthread_create(&t[0], NULL, out_drain, &outlet) == 0 && pthread_create(&t[1], NULL, out_drain, &outlet) == 0);
         CHECK(pthread_create(&t[2], NULL, out_closer, &c) == 0);
         int32_t rc = 0;
@@ -913,7 +919,7 @@ static void test_outlet_copy_ends(void) {
         int64_t outlet = pion_ffmpeg_outlet_new(1, k == 0 ? 150 : 60000), since = now_ms();
         int64_t m = out_remuxer(outlet, "mpegts");
         EQ(out_add(m, film, len, 0, PION_FFMPEG_UNKNOWN), 0);
-        closer_t c = {k == 1 ? outlet : m, k == 1 ? 0 : 2, 50};
+        closer_t c = {k == 1 ? outlet : m, k == 1 ? 0 : 2, 50, outlet};
         pthread_t t;
         CHECK(k == 0 || pthread_create(&t, NULL, out_closer, &c) == 0);
         EQ(out_steps(m), WHY[k]);
@@ -1135,7 +1141,7 @@ static void test_outlet_copy_race(void) {
         EQ(out_add(m, film, len, 0, PION_FFMPEG_UNKNOWN), 0);
         pthread_t t[2];
         int kind = round % 3;
-        closer_t c = {kind == 0 ? outlet : m, kind == 0 ? 0 : kind + 1, round / 3 % 5};
+        closer_t c = {kind == 0 ? outlet : m, kind == 0 ? 0 : kind + 1, round / 3 % 5, 0};
         CHECK(pthread_create(&t[0], NULL, out_drain, &outlet) == 0 && pthread_create(&t[1], NULL, out_closer, &c) == 0);
         int32_t rc = out_steps(m);
         CHECK(rc == 0 || rc == (kind == 0 ? PION_FFMPEG_E_OUTLET_CLOSED : kind == 1 ? PION_FFMPEG_E_BAD_HANDLE : PION_FFMPEG_E_EMPTY));

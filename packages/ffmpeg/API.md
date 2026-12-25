@@ -89,10 +89,10 @@ What can fail returns `Result[.., FfmpegError]`. `message()` describes any of th
 | `TableFull` | 1,024 are open at once, all kinds together (readers, writers, filters, remuxers, feeds, ...). Close those that are done with: nothing closes by itself |
 | `BadArg` | An argument that cannot be: a negative size, a `Bytes` of the wrong length, options that exclude each other. The comment of the function says what else it takes for one |
 | `NoStream` | The input has none of the streams asked for, or the writer was opened without the one that is written to |
-| `NoCodec` | This build of FFmpeg has no such decoder or encoder. `has_decoder` and `has_encoder` tell beforehand |
+| `NoCodec` | This build of FFmpeg has no such decoder or encoder; `message()` names it. `has_decoder` and `has_encoder` tell beforehand |
 | `Limit` | Too large: a picture above 2^28 pixels or 65,535 on a side, a graph of more than 1024 filters, or a copy for which more than 64 MiB would have to wait in memory |
 | `Finished` | The writer is finished, or an earlier call on it failed. Only `close` is left |
-| `BadOption` | The encoder has no option of that name |
+| `BadOption` | The encoder has no option of that name, or it cannot have that value |
 | `NoMemory` | The system gave no memory |
 | `NotFound` | There is no such file |
 | `InvalidData` | The input is damaged, or no media file. After it `read_frame` can be called again, and goes on behind the damage |
@@ -115,7 +115,7 @@ pub enum FfmpegError {
   BadArg
   /// The input has none of the requested streams, or the writer was opened without that one.
   NoStream
-  /// This FFmpeg build has no such decoder or encoder.
+  /// This FFmpeg build has no such decoder or encoder: `message` names it, and says for `libsvtav1` which build has it.
   NoCodec
   /// A picture above 2^28 pixels or 65,535 on a side.
   Limit

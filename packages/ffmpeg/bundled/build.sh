@@ -1,18 +1,21 @@
 #!/bin/sh
 # Builds the FFmpeg libraries this package can bring along: shared, LGPL 2.1 or later, no network,
 # devices or programs.
-#   sh build.sh <target> <full|slim|full-text|slim-text> <out-dir>
+#   sh build.sh <target> <full|slim|slim-av1|full-text|slim-text|slim-text-av1> <out-dir>
 # `-text`: also draws text and subtitles (`drawtext`, `subtitles`, `ass`), with FreeType and libass.
+# `-av1`: also encodes AV1 (`libsvtav1`), with SVT-AV1, as `full` always does. All of them decode it.
 # Targets: linux-x86_64, linux-arm64, windows-x86_64 (in the container of Containerfile), macos-arm64,
 # macos-x86_64, ios-arm64, ios-simulator-arm64 (on a Mac), android-arm64 (ANDROID_NDK: an NDK r27 or
 # later). Sources are pinned by SHA-256 in sources.tsv.
 # FFMPEG_SOURCES: a directory that keeps the downloaded archives. JOBS: parallel compiles.
 set -eu
 umask 022
-TARGET=${1:?target} NAME=${2:?full or slim, with -text or without} OUT=${3:?output directory}
-FLAVOR=${NAME%-text} TEXT=""
-[ "$FLAVOR" = "$NAME" ] || TEXT=yes
-case "$FLAVOR" in full|slim) ;; *) echo "full, slim, full-text or slim-text, not $NAME" >&2; exit 2 ;; esac
+TARGET=${1:?target} NAME=${2:?flavour} OUT=${3:?output directory}
+REST=${NAME%-av1} TEXT="" AV1=""
+[ "$REST" = "$NAME" ] || AV1=yes
+FLAVOR=${REST%-text}
+[ "$FLAVOR" = "$REST" ] || TEXT=yes
+case "$FLAVOR$AV1" in full) AV1=yes ;; slim|slimyes) ;; *) echo "full, slim or slim-av1, or with text full-text, slim-text or slim-text-av1, not $NAME" >&2; exit 2 ;; esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -139,6 +142,33 @@ build_dav1d() {
   meson setup --cross-file cross.ini --buildtype release --default-library static --prefix "$D" --libdir lib \
     -Denable_tools=false -Denable_tests=false build "$s"
   ninja -C build -j "$JOBS" install
+}
+# in_source <file> <sed expression>: changes a line of a source, which has to be there.
+in_source() {
+  sed "$2" "$1" >"$1.new"
+  ! cmp -s "$1" "$1.new" || { echo "$1: nothing there for $2" >&2; exit 1; }
+  mv "$1.new" "$1"
+}
+
+build_svtav1() {
+  s=$(source_of svtav1)
+  # Two buffers of 4.3.0 are too small. It writes the header of a picture before it looks whether there is room, which a
+  # small picture has not; and with AVX2 it reads 8 bytes behind the pixels where the width leaves 24 of 32 (854 x 480 too).
+  in_source "$s/Source/Lib/Codec/pcs.c" 's|return picture_width \* picture_height \* 3 / 2 / 4;|return picture_width * picture_height * 3 / 2 / 4 + 1024;|'
+  in_source "$s/Source/Lib/Codec/pic_buffer_desc.c" 's|EB_MALLOC_ALIGNED_ARRAY(pic_buf->buffer_alloc, alloc_sz);|EB_MALLOC_ALIGNED_ARRAY(pic_buf->buffer_alloc, alloc_sz + 32);|'
+  mkdir -p "$WORK/svtav1"; cd "$WORK/svtav1"
+  system=Linux
+  case "$OS" in windows) system=Windows ;; macos|ios*) system=Darwin ;; esac
+  sdk_of=""
+  case "$OS" in ios*) sdk_of="-DCMAKE_OSX_SYSROOT=$(xcrun --sdk "$sdk" --show-sdk-path)" ;; esac
+  # LOG_QUIET: it would write to the program's stderr, past FFmpeg's log.
+  # The compilers come from the environment, with their words for the target; assembly for ARM goes through the C compiler.
+  # CMake tries the C++ compiler too, though nothing here is C++: without the flags of the target that fails for an Intel Mac.
+  ASM="$CC" CXXFLAGS="$CFLAGS" cmake "$s" -DCMAKE_SYSTEM_NAME="$system" -DCMAKE_SYSTEM_PROCESSOR="$ARCH" -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_AR="$(command -v "$AR")" -DCMAKE_RANLIB="$(command -v "$RANLIB")" -DCMAKE_INSTALL_PREFIX="$D" -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DBUILD_SHARED_LIBS=OFF -DBUILD_APPS=OFF -DBUILD_TESTING=OFF -DEXCLUDE_HASH=ON -DLOG_QUIET=ON -DSVT_AV1_LTO=OFF $sdk_of
+  make -j"$JOBS" install
 }
 build_opus() {
   s=$(source_of opus); mkdir -p "$WORK/opus"; cd "$WORK/opus"
@@ -286,6 +316,10 @@ configure_ffmpeg() {
     for x in $SLIM_DEMUXERS; do set -- "$@" --enable-demuxer="$x"; done
     for x in $SLIM_FILTERS; do set -- "$@" --enable-filter="$x"; done
   fi
+  if [ -n "$AV1" ]; then
+    set -- "$@" --enable-libsvtav1
+    [ "$FLAVOR" = full ] || set -- "$@" --enable-encoder=libsvtav1
+  fi
   if [ -n "$TEXT" ]; then
     set -- "$@" --enable-libfreetype --enable-libharfbuzz --enable-libfribidi --enable-libass
     [ "$FLAVOR" = full ] || set -- "$@" --enable-filter=drawtext --enable-filter=subtitles --enable-filter=ass
@@ -306,6 +340,7 @@ deps=dav1d
 [ "$FLAVOR" = slim ] || deps="$deps opus lame libvpx"
 [ "$OS" != linux ] || deps="$deps vaapi openh264"
 [ -z "$TEXT" ] || deps="$deps text"
+[ -z "$AV1" ] || deps="$deps svtav1"
 for d in $deps; do (step "$d" "build_$d") & pids="$pids $!"; done
 for p in $pids; do wait "$p"; done
 step configure configure_ffmpeg
@@ -383,6 +418,16 @@ grep -q . "$WORK/needs" || { echo "FAIL: cannot read what the libraries need" >&
 if grep -vxE "$have" "$WORK/needs" >&2; then echo "FAIL: the libraries need these, which not every such system has" >&2; exit 1; fi
 if grep -rqF "$WORK" "$P/lib"; then echo "FAIL: a library names the build directory" >&2; exit 1; fi
 S="$WORK/src"
+# Some files have a notice of their own, which has to go along: what stands before their first directive.
+with_notices() { # library, its licence, files
+  l=$1; shift; cat "$S/$l/$1"; shift
+  for f in "$@"; do
+    printf '\n---- %s ----\n\n' "$f"
+    sed '/^[#%]/,$d' "$S/$l/$f" >"$WORK/notice"
+    grep -q "Copyright" "$WORK/notice" || { echo "FAIL: no notice in $l/$f" >&2; exit 1; }
+    cat "$WORK/notice"
+  done
+}
 cp "$S/ffmpeg/COPYING.LGPLv2.1" "$S/ffmpeg/LICENSE.md" "$P/licenses/"
 cp "$S/zlib/LICENSE" "$P/licenses/zlib.txt"
 cp "$S/dav1d/COPYING" "$P/licenses/dav1d.txt"
@@ -391,19 +436,18 @@ if [ "$FLAVOR" = full ]; then
   cp "$S/lame/COPYING" "$P/licenses/lame-LGPL.txt"
   cat "$S/libvpx/LICENSE" "$S/libvpx/PATENTS" >"$P/licenses/libvpx.txt"
 fi
+if [ -n "$AV1" ]; then
+  L=Source/Lib
+  { cat "$S/svtav1/LICENSE.md" "$S/svtav1/LICENSE-BSD2.md"
+    with_notices svtav1 PATENTS.md $L/Codec/vector.c $L/ASM_SSE2/x86inc.asm $L/ASM_AVX2/dav1d_x86inc.asm $L/ASM_AVX2/itx_avx2.asm \
+      $L/ASM_AVX2/itx16_avx2.asm $L/ASM_AVX2/mc_avx2.asm $L/ASM_AVX2/itx_lbd.h $L/ASM_NEON/dav1d_asm.S $L/ASM_NEON/dav1d_util.S \
+      $L/ASM_NEON/itx.S $L/ASM_NEON/itx_lbd_neon.h
+    for d in fastfeat safestringlib; do printf '\n---- third_party/%s ----\n\n' "$d"; cat "$S/svtav1/third_party/$d/LICENSE"; done
+  } >"$P/licenses/svt-av1.txt"
+fi
 if [ -n "$TEXT" ]; then
   # FreeType's licence goes together with version 3 of the LGPL, which adds to the GPL, but not surely with 2.1.
   cp "$S/ffmpeg/COPYING.LGPLv3" "$S/ffmpeg/COPYING.GPLv3" "$P/licenses/"
-  # Some files among them have a notice of their own, which has to go along: what stands before their first directive.
-  with_notices() { # library, its licence, files
-    l=$1; shift; cat "$S/$l/$1"; shift
-    for f in "$@"; do
-      printf '\n---- %s ----\n\n' "$f"
-      sed '/^[#%]/,$d' "$S/$l/$f" >"$WORK/notice"
-      grep -q "Copyright" "$WORK/notice" || { echo "FAIL: no notice in $l/$f" >&2; exit 1; }
-      cat "$WORK/notice"
-    done
-  }
   with_notices libass COPYING libass/ass_strtod.c libass/x86/x86inc.asm libass/aarch64/asm.S >"$P/licenses/libass.txt"
   with_notices freetype LICENSE.TXT src/base/fthash.c src/autofit/ft-hb-ft.c >"$P/licenses/freetype.txt"
   cp "$S/freetype/docs/FTL.TXT" "$P/licenses/freetype-FTL.txt"
@@ -425,6 +469,10 @@ fi
 # Where the source is: with the licences, since a program ships those.
 cp "$HERE/sources.tsv" "$P/licenses/"
 sed "s/@VERSION@/$(row ffmpeg | cut -f 2)/g" "$HERE/SOURCE.txt" >"$P/licenses/SOURCE.txt"
+[ -z "$AV1" ] || cat >>"$P/licenses/SOURCE.txt" <<'E'
+
+SVT-AV1 is the exception to that: this build makes two of its buffers larger (build_svtav1 in build.sh).
+E
 [ -z "$TEXT" ] || cat >>"$P/licenses/SOURCE.txt" <<'E'
 
 This build contains FreeType and is passed on under version 3 of the GNU Lesser General Public License

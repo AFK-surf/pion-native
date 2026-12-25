@@ -30,7 +30,7 @@ extern "C" {
 #define PION_FFMPEG_E_NO_CODEC    (-10005) // this FFmpeg build has no such decoder / encoder
 #define PION_FFMPEG_E_LIMIT       (-10006) // a picture or buffer past the limits below
 #define PION_FFMPEG_E_STATE       (-10007) // a writer that is finished or that failed before
-#define PION_FFMPEG_E_BAD_OPTION  (-10008) // an encoder option the encoder does not have
+#define PION_FFMPEG_E_BAD_OPTION  (-10008) // an encoder option the encoder does not have, or a value it cannot have
 #define PION_FFMPEG_E_NOMEM       (-10009)
 #define PION_FFMPEG_E_NO_DEPTH    (-10013) // HDR, and the encoder or the pixel format named has less than 10 bits a colour
 #define PION_FFMPEG_E_NO_PASSES   (-10014) // two passes, and the encoder cannot, or not with statistics in a file of the caller's

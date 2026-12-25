@@ -148,7 +148,7 @@ pub enum FfmpegError {
   BadArg
   /// The input has none of the requested streams, or the writer was opened without that one.
   NoStream
-  /// This FFmpeg build has no such decoder or encoder.
+  /// This FFmpeg build has no such decoder or encoder: `message` names it, and says for `libsvtav1` which build has it.
   NoCodec
   /// A picture above 2^28 pixels or 65,535 on a side.
   Limit

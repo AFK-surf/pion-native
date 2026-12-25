@@ -59,7 +59,7 @@ static int is_bitmap_codec(enum AVCodecID id) {
 static int32_t open_bitmap_decoder(const AVStream *st, AVCodecContext **out) {
     const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
     if (codec == NULL) {
-        return PION_FFMPEG_E_NO_CODEC;
+        return no_decoder(st->codecpar->codec_id);
     }
     AVCodecContext *c = avcodec_alloc_context3(codec);
     int rc = c == NULL ? AVERROR(ENOMEM) : avcodec_parameters_to_context(c, st->codecpar);

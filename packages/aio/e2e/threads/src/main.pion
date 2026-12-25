@@ -226,7 +226,9 @@ fn files(io : aio::Io, path : String) -> Unit {
   for i in 0..<FILE_SIZE {
     want = want + data[i].to_int().to_int64()
   }
-  let f = must(io.open_file(path, write=true), "open " + path)
+  let old = must(io.open_file(path, write=true), "open " + path)
+  must(io.write_at(old, FILE_SIZE.to_int64(), "longer".to_bytes()), "write behind it")
+  let f = must(io.open_file(path, write=true, truncate=true), "open anew")
   must(io.write_at(f, 0L, data), "write")
   must(io.sync(f), "sync")
   let size = must(io.size(f), "size")
@@ -235,6 +237,17 @@ fn files(io : aio::Io, path : String) -> Unit {
   expect(must(sum_batch(io, f, size), "sum in a batch") == want, "sum by a batch")
   io.close_file(f)
   refused(io.size(f), aio::IoError::Closed, "closed file")
+  // Past the page cache with a buffer that lies wherever Pion put it. Not every file system can.
+  match io.open_file(path, write=true, direct=true) {
+    Ok(d) => {
+      let back = Bytes::new(4096)
+      expect(must(io.read_at(d, 0L, back), "read past the cache") == 4096, "all of it")
+      expect(back.slice(0, 4096) == data.slice(0, 4096), "the same bytes")
+      must(io.write_at(d, 0L, back), "write past the cache")
+    }
+    Err(e) => expect(e is aio::IoError::Os(22), "direct: " + e.message())
+  }
+  expect(must(io.blocking(fn() { 7 }), "blocking") == 7, "blocking gives what it returned")
 }
 
 /// Whether the peer of `there` closes, or has.

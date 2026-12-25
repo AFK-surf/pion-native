@@ -231,7 +231,7 @@ Waits for that long; on `Fake` it returns at once.
 pub fn Io::blocking[T : Send](self : Io, move f : () -> T) -> Result[T, IoError]
 ```
 
-Runs a blocking or stack-hungry call (SQLite, FFmpeg) where it holds nobody up. Nothing cancels it.
+Runs a blocking or stack-hungry call (SQLite, FFmpeg) where it holds nobody up: with `Fibers` on a thread of its own, else right here, since every task has a thread. Nothing cancels it, and calls of the `Io` inside `f` may not hear of a cancel either.
 
 - **Errors**: `Canceled`, `Closed` (the `Io` was shut down). `f` was not run then.
 
@@ -354,12 +354,13 @@ pub fn Io::open_file(
   path : String,
   direct~ : Bool = false,
   write~ : Bool = false,
+  truncate~ : Bool = false,
 ) -> Result[File, IoError]
 ```
 
-Opens a file for reading. `write`: also for writing, and created when missing. `direct`: past the page cache; buffers, lengths and positions are then multiples of the sector size, which the buffers of a `Batch` can be.
+Opens a file for reading. `write`: also for writing, and created when missing; what is in the file stays, so one that is written anew needs `truncate` too, which empties it first. `direct`: past the page cache; lengths and positions are then multiples of the sector size (512, or 4096 on some disks), while a `Bytes` may lie anywhere (it is copied when it does not lie on a multiple of 4096; the buffers of a `Batch` do).
 
-- **Errors**: `Invalid` (`path` empty or with a zero byte, something that is no file, or a `Fake`), `Closed` (the `Io` was shut down), `Os` (2: not there; 13: not allowed; 21: a directory; 36: the path is longer than 4095 bytes).
+- **Errors**: `Invalid` (`path` empty or with a zero byte, `truncate` without `write`, something that is no file, or a `Fake`), `Closed` (the `Io` was shut down), `Os` (2: not there; 13: not allowed; 21: a directory; 36: the path is longer than 4095 bytes).
 
 ### `Io::size`
 
@@ -386,7 +387,7 @@ pub fn Io::read_at(
 
 Reads at a position and gives how much: fewer bytes than asked for only at the end of the file.
 
-- **Errors**: `Invalid` (the part is empty or outside of `into`, `at` is negative, or something is not aligned for `direct`), `Closed`, `Canceled` (before it began; once it runs it goes to its end), `Os`.
+- **Errors**: `Invalid` (the part is empty or outside of `into`, `at` is negative, or it or the length is no multiple of a sector with `direct`), `Closed`, `Canceled` (before it began; once it runs it goes to its end), `Os`.
 - **Buffer**: `into` stays yours. It is written before the call returns, never after.
 
 ### `Io::write_at`
@@ -404,7 +405,7 @@ pub fn Io::write_at(
 
 Writes all of that part at a position. After an error some of it may have been written.
 
-- **Errors**: `Invalid` (the part is empty or outside of `data`, `at` is negative, or something is not aligned for `direct`), `Closed`, `Canceled` (before it began), `Os` (9: not opened with `write`; 28: the disk is full).
+- **Errors**: `Invalid` (the part is empty or outside of `data`, `at` is negative, or it or the length is no multiple of a sector with `direct`), `Closed`, `Canceled` (before it began), `Os` (9: not opened with `write`; 28: the disk is full).
 - **Buffer**: `data` stays yours. It is read before the call returns, never after.
 
 ### `Io::sync`
@@ -659,7 +660,7 @@ pub fn Batch::read_at(
 
 Reads at a position: `Event::Read`.
 
-- **Errors**: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer, `at` is negative, or something is not aligned for `direct`), `Closed`, `NoConcurrency` (`Threads` only: `tasks` run already).
+- **Errors**: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer, `at` is negative, or it or the length is no multiple of a sector with `direct`), `Closed`, `NoConcurrency` (`Threads` only: `tasks` run already).
 - **Buffer**: `b` is the batch's until the event brings it back.
 
 ### `Batch::write_at`
@@ -678,7 +679,7 @@ pub fn Batch::write_at(
 
 Writes all of that part at a position: `Event::Wrote`. After an error some of it may have been written.
 
-- **Errors**: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer, `at` is negative, or something is not aligned for `direct`), `Closed`, `NoConcurrency` (`Threads` only: `tasks` run already).
+- **Errors**: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer, `at` is negative, or it or the length is no multiple of a sector with `direct`), `Closed`, `NoConcurrency` (`Threads` only: `tasks` run already).
 - **Buffer**: `b` is the batch's until the event brings it back.
 
 ### `Batch::sync`
@@ -697,7 +698,7 @@ Ends once what was written is on the disk: `Event::Synced`. It says nothing abou
 pub fn Batch::timer(self : Batch, ms : Int64, tag~ : Int64 = 0L) -> Result[Op, IoError]
 ```
 
-Ends after that time: `Event::Elapsed`.
+Ends after that time: `Event::Elapsed`. On `Fake` no time passes: it ends when its turn comes, as `order` in `Fake::new` says, whatever `ms` and the `timeout_ms` of `wait` are.
 
 - **Errors**: `Invalid` (`ms` is negative), `Closed` (also when the `Io` was shut down), `Full`.
 

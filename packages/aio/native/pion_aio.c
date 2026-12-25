@@ -109,6 +109,7 @@ static void destroy(slot *s);
 static void close_handle(int64_t h);
 /* Pion's own, `pion_rt.h`. */
 extern void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *));
+#define WORKER_STACK (8u << 20) /* of every thread that runs what Pion wrote: as the main thread's and those of its `spawn` */
 extern void pion_enter_mt(void);
 extern void pion_rc_freeze(void *);
 extern void pion_rc_inc(void *);
@@ -822,6 +823,12 @@ static int open_path(io_t *io, const char *name, int write, int *direct) {
 #else
   if (e == INVALID && S_ISBLK(st.st_mode)) e = 0;
 #endif
+  if (!e && (write & 2) && S_ISREG(st.st_mode)) {
+    int r;
+    do r = ftruncate(fd, 0);
+    while (r < 0 && errno == EINTR);
+    if (r < 0) e = -errno;
+  }
   if (!e) e = settle(fd);
   if (!e) return fd;
   close(fd);
@@ -837,6 +844,39 @@ static int32_t rest(io_t *io, task *t, int64_t deadline) { return wait_fd(-1, 0,
 /* O_DIRECT wants everything on a sector; 512 is the smallest there is, the device may want more (EINVAL). */
 static int misaligned(const slot *s, const uint8_t *p, int32_t len, int64_t at) {
   return s->direct && (((uintptr_t)p | (uint64_t)len | (uint64_t)at) & 511);
+}
+/* Where a program's own buffer lies nobody chooses, so a direct call takes one that lies right for every disk (some have
+ * sectors of 4096) and copies. */
+#define PIECE (1 << 20)
+#ifdef PION_AIO_TESTING
+static _Atomic int64_t g_copied;
+int64_t pion_aio_test_copied(void) { return atomic_load(&g_copied); }
+#endif
+static int32_t do_read(slot *s, uint8_t *p, int32_t len, int64_t at);
+static int32_t do_write(slot *s, const uint8_t *p, int32_t len, int64_t at);
+static int32_t by_pieces(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
+  uint8_t *room = malloc((size_t)(len < PIECE ? len : PIECE) + 4096);
+  if (!room) return -ENOMEM;
+#ifdef PION_AIO_TESTING
+  atomic_fetch_add(&g_copied, 1);
+#endif
+  uint8_t *a = room + (4096 - ((uintptr_t)room & 4095));
+  int32_t done = 0, r = 0;
+  while (done < len) {
+    int32_t n = len - done < PIECE ? len - done : PIECE;
+    if (kind == PION_AIO_WRITE) {
+      memcpy(a, p + done, (size_t)n);
+      if ((r = do_write(s, a, n, at + done)) < 0) break;
+      done += n;
+      continue;
+    }
+    if ((r = do_read(s, a, n, at + done)) <= 0) break;
+    memcpy(p + done, a, (size_t)r);
+    done += r;
+    if (r < n) break; /* the end of the file */
+  }
+  free(room);
+  return r < 0 ? r : kind == PION_AIO_WRITE ? 0 : done;
 }
 #ifdef _WIN32
 static int32_t net_init(void);
@@ -1892,11 +1932,16 @@ static int32_t uring_works(char *why, size_t cap) {
   memset(&pr, 0, sizeof pr);
   if (syscall(__NR_io_uring_register, r.fd, IORING_REGISTER_PROBE, &pr, 256)) e = -errno;
   for (size_t k = 0; !e && k < sizeof used; k++)
-    if (used[k] > pr.p.last_op || !(pr.p.ops[used[k]].flags & IO_URING_OP_SUPPORTED)) e = -EOPNOTSUPP;
+    if (used[k] > pr.p.last_op || !(pr.p.ops[used[k]].flags & IO_URING_OP_SUPPORTED) ||
+        (used[k] == IORING_OP_FSYNC && atomic_load(&g_refuse_uring) == 6))
+      e = -EOPNOTSUPP;
   if (e < 0) snprintf(why, cap, "io_uring lacks an operation: %s", strerror(-e));
   int sv[2] = {-1, -1};
   char got = 0;
-  if (!e && (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) || write(sv[1], "x", 1) != 1)) e = -errno;
+  if (!e && (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) || write(sv[1], "x", 1) != 1)) {
+    e = -errno;
+    snprintf(why, cap, "no sockets to try io_uring with: %s", strerror(-e));
+  }
   if (!e) {
     struct io_uring_sqe *q = ring_sqe(&r);
     q->opcode = IORING_OP_RECV;
@@ -2379,6 +2424,27 @@ int32_t pion_aio_shutdown(int64_t h) {
   return 0;
 }
 
+/* What blocks, or needs much stack. Where a task is a thread it runs right here. */
+#ifdef FIBERS
+typedef struct { void (*run)(void *); void *closure; } outside;
+static int32_t run_outside(void *v) {
+  outside *o = v;
+  o->run(o->closure);
+  return 0;
+}
+#endif
+void pion_aio_blocking(void *run, const void *cell) {
+  void *closure = *(void *const *)cell;
+#ifdef FIBERS
+  if (t_sched) {
+    pion_enter_mt();
+    pion_rc_freeze(closure); /* the counts of what it holds are now for all threads */
+    fiber_aside(run_outside, &(outside){(void (*)(void *))(uintptr_t)run, closure});
+    return;
+  }
+#endif
+  ((void (*)(void *))(uintptr_t)run)(closure);
+}
 int32_t pion_aio_group_enter(int64_t h) {
   slot *s = pin(h, K_IO);
   if (!s) return CLOSED;
@@ -2571,7 +2637,6 @@ static unsigned __stdcall worker_main(void *w) { worker_run(w); return 0; }
 #else
 static void *worker_main(void *w) { worker_run(w); return NULL; }
 #endif
-#define WORKER_STACK (8u << 20) /* as the main thread's and those of Pion's `spawn` */
 int32_t pion_aio_task_start(int64_t h, void *run, const void *cell, int32_t waits) {
   slot *s = pin(h, K_TASK);
   if (!s) return CLOSED;
@@ -2701,7 +2766,8 @@ static int64_t call(int64_t io, int64_t h, int32_t slot_kind, int32_t kind, uint
   task *t = task_in(io);
   if (slot_kind == K_FILE) {
     if (take_cancel(t)) { r = CANCELED; goto out; }
-    if (kind != PION_AIO_SYNC && misaligned(s, p, len, at)) goto out;
+    if (kind != PION_AIO_SYNC && misaligned(s, NULL, len, at)) goto out;
+    if (kind != PION_AIO_SYNC && s->direct && ((uintptr_t)p & 4095)) { r = by_pieces(kind, s, p, len, at); goto out; }
   }
   switch (kind) {
     case PION_AIO_ACCEPT: r = do_accept(s, t, deadline); break;
@@ -2803,7 +2869,7 @@ int64_t pion_aio_open_file(int64_t io, const void *path, int32_t len, int32_t di
   char name[4096];
   int32_t e = real_io(io);
   if (e) return e;
-  if (len <= 0 || memchr(path, 0, (size_t)len)) return INVALID;
+  if (len <= 0 || memchr(path, 0, (size_t)len) || write == 2) return INVALID;
   if (len >= (int32_t)sizeof name) return -ENAMETOOLONG;
   memcpy(name, path, (size_t)len);
   name[len] = 0;

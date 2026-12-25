@@ -410,6 +410,12 @@ static int open_path(io_t *io, const char *name, int write, int *direct) {
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? -EISDIR : e;
   }
   if (GetFileType(f) != FILE_TYPE_DISK) { CloseHandle(f); return INVALID; }
+  FILE_END_OF_FILE_INFO none = {0};
+  if ((write & 2) && !SetFileInformationByHandle(f, FileEndOfFileInfo, &none, sizeof none)) {
+    int32_t e = last_error();
+    CloseHandle(f);
+    return e;
+  }
   /* First the mode: once on the port, a file that sends packets for what ended at once could not be used. */
   if (*direct && io->mode == PION_AIO_IOCP && SetFileCompletionNotificationModes(f, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) &&
       CreateIoCompletionPort(f, io->port, 0, 0))

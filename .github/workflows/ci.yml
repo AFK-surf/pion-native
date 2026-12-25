@@ -669,7 +669,17 @@ jobs:
           "$BIN" multicast
           rm -f "$BIN"
 
-      - name: Build and run tcp and aio C11 test suites
+      # Only a build that is ready made: compiling pionc here would take longer than the job may.
+      - name: Fetch pionc
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+          self-test: version
+          toolchain-sha256: |
+            windows-x86_64 74dd4df707015b30561a0695b6a04fd044dd19728813bf2b93097823d3c249ae
+
+      - name: Build and run tcp and aio C11 test suites, and aio from Pion
         run: |
           set -euo pipefail
           CC=""
@@ -692,11 +702,21 @@ jobs:
           wait "$pid_tcp"
           "$AIO" >"$RUNNER_TEMP/aio.log" 2>&1 &
           pid_aio=$!
+          (
+            export PATH="$(dirname "$CC"):$PATH"
+            out=$(pionc test --json packages/aio) || { printf '%s\n' "$out"; exit 1; }
+            printf '%s\n' "$out"
+            case "$out" in *'"ok":true'*) ;; *) exit 1 ;; esac
+            pionc run packages/aio/e2e/threads | tee "$RUNNER_TEMP/aio-e2e.log"
+            tr -d '\r' <"$RUNNER_TEMP/aio-e2e.log" | grep -q '^iocp: ok'
+          ) >"$RUNNER_TEMP/aio-pion.log" 2>&1 &
+          pid_pion=$!
           rc=0
           "$BIN" || rc=1
           wait "$pid_aio" || rc=1
-          cat "$RUNNER_TEMP/aio.log"
-          rm -f "$BIN" "$AIO" "$RUNNER_TEMP/aio.log"
+          wait "$pid_pion" || rc=1
+          cat "$RUNNER_TEMP/aio.log" "$RUNNER_TEMP/aio-pion.log"
+          rm -f "$BIN" "$AIO" "$RUNNER_TEMP"/aio*.log
           exit "$rc"
 
       - name: Build netwatch and test multicast flags

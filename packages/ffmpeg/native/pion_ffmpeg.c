@@ -4868,8 +4868,68 @@ static int32_t reopen_mediacodec(encoder_t *e, const AVCodec *codec, const char 
     return rc < 0 ? status_of(rc) : open_context(c, codec, options, NULL);
 }
 
+// Whether the header of an HEVC stream, in either form, holds all of VPS, SPS and PPS (types 32 to 34).
+static int has_hevc_sets(const uint8_t *p, int64_t n) {
+    int seen = 0;
+    if (n > 23 && p[0] == 1) { // hvcC: lists by type
+        int64_t at = 23;
+        int lists = p[22];
+        for (; lists > 0 && at + 3 <= n; lists--) {
+            int type = p[at] & 0x3F, count = AV_RB16(p + at + 1);
+            for (at += 3; count > 0 && at + 2 < n && AV_RB16(p + at) > 0 && at + 2 + AV_RB16(p + at) <= n; count--) {
+                seen |= type >= 32 && type <= 34 ? 1 << (type - 32) : 0;
+                at += 2 + AV_RB16(p + at);
+            }
+            if (count > 0) {
+                return 0;
+            }
+        }
+        return seen == 7 && lists == 0;
+    }
+    for (int64_t at = 0; at + 4 < n; at++) { // Annex B: behind start codes
+        int type = p[at + 3] >> 1 & 0x3F;
+        if (AV_RB24(p + at) == 1 && type >= 32 && type <= 34) {
+            seen |= 1 << (type - 32);
+        }
+    }
+    return seen == 7;
+}
+
+// Apple's players refuse `hev1`, which FFmpeg writes into MP4 and MOV unless told otherwise. `hvc1` promises that
+// the parameter sets are in the header, so a stream that has them only among its pictures stays `hev1`.
+static void tag_hevc(const AVOutputFormat *of, AVCodecParameters *par) {
+    const unsigned int tag = MKTAG('h', 'v', 'c', '1');
+    // These hand the tag on to the files they write, or drop it where those have another one.
+    int takes = of->codec_tag != NULL ? av_codec_get_id(of->codec_tag, tag) == AV_CODEC_ID_HEVC
+                                      : av_match_name(of->name, "hls,dash,segment") || av_match_name("stream_segment", of->name);
+    if (par->codec_id == AV_CODEC_ID_HEVC && par->codec_tag == 0 && takes && has_hevc_sets(par->extradata, par->extradata_size)) {
+        par->codec_tag = tag;
+    }
+}
+
+#if defined(PION_FFMPEG_TESTING)
+// The tag that a stream with this header gets in the container, 0 where FFmpeg is left to choose.
+int64_t pion_ffmpeg_test_hevc_tag(const char *format, const uint8_t *header, int64_t len) {
+    AVCodecParameters *par = avcodec_parameters_alloc();
+    const AVOutputFormat *of = av_guess_format(format, NULL, NULL);
+    if (par == NULL || of == NULL) {
+        avcodec_parameters_free(&par);
+        return -1;
+    }
+    par->codec_id = AV_CODEC_ID_HEVC;
+    par->extradata = (uint8_t *)header;
+    par->extradata_size = (int)len;
+    tag_hevc(of, par);
+    int64_t tag = par->codec_tag;
+    par->extradata = NULL;
+    avcodec_parameters_free(&par);
+    return tag;
+}
+#endif
+
 // Opens the encoder with the caller's options and gives its parameters to the stream.
-static int32_t open_encoder(encoder_t *e, const AVCodec *codec, const char *options, const AVDictionary *more) {
+static int32_t open_encoder(const AVOutputFormat *of, encoder_t *e, const AVCodec *codec, const char *options,
+                            const AVDictionary *more) {
     int32_t st = open_context(e->ctx, codec, options, more);
     if (st == 0) {
         e->st->time_base = e->times != NULL ? e->clock : e->ctx->time_base;
@@ -4878,6 +4938,7 @@ static int32_t open_encoder(encoder_t *e, const AVCodec *codec, const char *opti
     if (st >= 0 && (e->ctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) != 0 && strstr(codec->name, "_mediacodec") != NULL) {
         st = reopen_mediacodec(e, codec, options);
     }
+    tag_hevc(of, e->st->codecpar);
     return st < 0 ? st : 0;
 }
 
@@ -5206,7 +5267,7 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     if (st == 0) {
         AVDictionary *more = NULL;
         st = stats != NULL ? set_pass(e, codec, (int)cfg[PION_FFMPEG_WCFG_PASS], stats, &more) : 0;
-        st = st == 0 ? open_encoder(e, codec, options, more) : st;
+        st = st == 0 ? open_encoder(w->fmt->oformat, e, codec, options, more) : st;
         av_dict_free(&more);
         c = e->ctx;
     }
@@ -5273,7 +5334,7 @@ static int32_t open_audio(writer_t *w, encoder_t *e, const int64_t *cfg, int thr
     if (cfg[PION_FFMPEG_ACFG_BITRATE] > 0) {
         c->bit_rate = cfg[PION_FFMPEG_ACFG_BITRATE];
     }
-    st = open_encoder(e, codec, options, NULL);
+    st = open_encoder(w->fmt->oformat, e, codec, options, NULL);
     c = e->ctx;
     if (st != 0) {
         return st;
@@ -9556,10 +9617,7 @@ static int add_stream(AVFormatContext *out, const AVStream *from, const bsf_chai
     if (tags != NULL && av_codec_get_id(tags, to->codecpar->codec_tag) != id && av_codec_get_tag2(tags, id, &other)) {
         to->codecpar->codec_tag = 0;
     }
-    if (id == AV_CODEC_ID_HEVC && tags != NULL && to->codecpar->codec_tag == 0 &&
-        av_codec_get_id(tags, MKTAG('h', 'v', 'c', '1')) == id) {
-        to->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1'); // Apple's players refuse `hev1`, the default
-    }
+    tag_hevc(out->oformat, to->codecpar);
     to->avg_frame_rate = from->avg_frame_rate;
     to->r_frame_rate = from->r_frame_rate;
     to->disposition = from->disposition;

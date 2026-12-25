@@ -662,6 +662,7 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.16.0 | `Writer` marked H.265 in MP4 and MOV, and in the MP4 pieces of HLS, DASH and segments, as `hev1`, which iPhones and QuickTime refuse to play | It is `hvc1`, as from `Remuxer` before. Only an encoder that does not put its parameter sets in the header (VPS, SPS, PPS) still gives `hev1`. Parameter sets that change on the way in a copied stream (MPEG-TS) stay in its pictures, also under `hvc1` | Nothing. `ffmpeg -i old.mp4 -c copy -tag:v hvc1 new.mp4` mends files made before |
 | 0.15.0 | A `Writer` of `hls`, `dash`, `segment` or `image2` that could not write one of its pieces, on a full disk for one, often said nothing: `finish` succeeded and the piece was missing or cut | That error comes from the next `write_*` or from `finish` | Nothing, or the option `ignore_io_errors=1` of `hls` and `dash` to go on without the piece |
 | 0.15.0 | `network(options=..)` of `Reader::open_url` took options of the demuxer too (`probesize`, `analyzeduration`, `fflags`, `max_delay`), `enable_drefs`, `safe` and the like among them | `Other(INPUT_OPTION)`, or `Other(INPUT_REFUSED)` for those that no input may have, before anything is asked | Give the first to `ReadOptions.input`: `ffmpeg::input("", [("probesize", "100000")])` |
 | 0.15.0 | `segment` had no usual encoder: `NoCodec` without a name | The usual ones of the pieces' own format | Nothing |

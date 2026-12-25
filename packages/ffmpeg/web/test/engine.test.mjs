@@ -1903,7 +1903,8 @@ test('a file that names no matrix, or one that FFmpeg cannot turn into another, 
   await browserFile();
   const again = (from, to, ...args) => ffmpeg('-i', join(dir, from), '-c', 'copy', ...args, join(dir, to));
   await Promise.all([
-    again('hlg-av1.mp4', 'silent-av1.mp4', '-bsf:v', 'av1_metadata=color_primaries=2:transfer_characteristics=2:matrix_coefficients=2'), // which FFmpeg cannot decode
+    again('hlg-av1.mp4', 'silent-av1.mp4', '-bsf:v', 'av1_metadata=color_primaries=2:transfer_characteristics=2:matrix_coefficients=2',
+      '-color_primaries', 'unknown', '-color_trc', 'unknown', '-colorspace', 'unknown'), // which FFmpeg cannot decode
     again('h264.mp4', 'ycgco.mp4', '-an', '-colorspace', 'ycgco', '-bsf:v', 'h264_metadata=matrix_coefficients=8'),
     again('h264.mp4', 'constant.mp4', '-an', '-colorspace', 'bt2020c', '-bsf:v', 'h264_metadata=matrix_coefficients=10'),
     again('h264.mp4', 'unheard.mp4', '-an', '-colorspace', 'unknown', '-bsf:v', 'h264_metadata=matrix_coefficients=200'),
@@ -1921,6 +1922,38 @@ test('a file that names no matrix, or one that FFmpeg cannot turn into another, 
       return [bitmap.width > 0, how, played > 0];
     }, name, edit);
     assert.deepEqual(shown, [true, 'ended', true], name);
+  }
+});
+
+test('a picture in full range keeps its colours, grey stays grey', async () => {
+  const found = await withFfmpeg('mpeg4.mp4', (ff, blob, config) => {
+    const out = [];
+    for (const format of ['nv12', 'yuv420p', 'yuv420p10le']) for (const width of [512, 256]) {
+      const job = ff.openJob(blob, null, { ...config, decodeOutside: true, videoFilters: '', width, height: 16, parts: [{ startUs: 0, endUs: 1e6, speed: 1, videoFilters: `scale=${width}:16:out_range=tv,format=yuv420p` }] });
+      const deep = format === 'yuv420p10le';
+      const set = ({ offset }, at, value) => (deep ? (ff.heap[offset + at * 2] = (value * 4) & 255, ff.heap[offset + at * 2 + 1] = (value * 4) >> 8) : (ff.heap[offset + at] = value));
+      const planes = job.frame(format, 512, 16);
+      const across = (plane) => plane.stride / (deep ? 2 : 1);
+      // Bands of 8 pixels, so that making it smaller changes no value in their middle.
+      for (let y = 0; y < 16; y++) for (let x = 0; x < 512; x++) set(planes[0], y * across(planes[0]) + x, 100 + (x >> 4));
+      for (let y = 0; y < 8; y++) for (let x = 0; x < 256; x++) for (const c of [0, 1]) {
+        if (format === 'nv12') set(planes[1], y * across(planes[1]) + x * 2 + c, 112 + (x >> 3));
+        else set(planes[1 + c], y * across(planes[1 + c]) + x, 112 + (x >> 3));
+      }
+      job.push(0, 1e6, 1, true, 2, 2);
+      job.pushEnd();
+      const f = job.pull();
+      const middles = (plane, n) => Array.from({ length: 32 }, (_, i) => ff.heap[plane.offset + 4 * plane.stride + Math.floor(((i + 0.5) * n) / 32)]);
+      out.push([format, width, middles(f.planes[0], width), middles(f.planes[1], width / 2), middles(f.planes[2], width / 2)]);
+      job.close();
+    }
+    return out;
+  });
+  for (const [format, width, y, u, v] of found) {
+    // Ten bits are dithered when they become eight.
+    const [step, most] = format === 'yuv420p10le' ? [4 / 1023, 1] : [1 / 255, 0.6];
+    y.forEach((value, i) => assert.ok(Math.abs(value - (100 + i) * 219 * step - 16) < most, `${format} ${width}: light ${100 + i} became ${value}`));
+    for (const c of [u, v]) c.forEach((value, i) => assert.ok(Math.abs(value - (i - 16) * 224 * step - 128) < most, `${format} ${width}: colour ${112 + i} became ${value}`));
   }
 });
 

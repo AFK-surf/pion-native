@@ -718,6 +718,7 @@ pub fn Batch::pending(self : Batch) -> Int {
 }
 
 /// What has finished; waits for the first one. Empty: nothing under way, or the time is over.
+/// It gives a few dozen at most, so that everyone has a turn: call it again for the rest.
 pub fn Batch::wait(self : Batch, timeout_ms~ : Int64 = -1L) -> Result[Array[Done], IoError] {
   let s = self.scratch
   let n = count(unsafe { pion_aio_batch_wait(self.h, bytes_data_ptr(s), s.length() / DONE_SIZE, timeout_ms) })?

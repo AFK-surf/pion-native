@@ -91,6 +91,9 @@ b.close()
 ```
 
 - Operations of one direction on one connection run in the order you submitted them. Everything else ends in any order.
+- One `accept` lets in one client. Have as many of them under way as you want to let in at a time, 64 for instance: they
+  end together when a crowd comes, and `wait` gives them by turns with everything else, so that nobody waits at the door
+  behind all the work of those inside.
 - `cancel(op)`: the operation still reports once, with its result if it was faster.
 - `close` waits until the system has let go of every buffer.
 - `examples/echo` is a whole server, written both ways: `pionc run packages/aio/examples/echo -- auto batch 7000`
@@ -152,8 +155,43 @@ called `shutdown` on the `Io` it runs in.
 it takes `Iocp`, on macOS and iOS `Kqueue`. `io.info()` tells which one runs and why. Asking for `Uring` by name fails instead of quietly taking another. Direct calls are the
 same code on every backend: one thread that waits for one thing gains nothing from io_uring.
 
-There are no performance numbers yet: they wait for measurements on an idle machine, and so does the last word on what
-`Auto` prefers.
+`Auto` prefers io_uring because it is cheaper with some hundred connections and with many reads at once, and where it is
+dearer than a program that does the system calls itself, epoll is just as dear.
+
+### What was measured
+
+On Linux only: three idle machines of GitHub (4 virtual processors, AMD EPYC, Linux 7.0), one thread serving, everything on
+the loopback; medians. "By hand" is a loop over epoll that shares one buffer among all connections, as `std/net` does it.
+
+Processor time for one answer of an echo server with 64-byte messages, against the loop by hand:
+
+| Connections | `Uring` | `Epoll` |
+| --- | --- | --- |
+| 1 | 10% more | 3% more |
+| 100 | 10% less | about the same |
+| 5000 | **30% more** | **37% more** |
+
+So thousands of busy connections cost more here than by hand; a program that needs the last bit there should not use a batch.
+
+5000 clients at once, all of whom talk without a pause: until the last one had its first answer.
+
+| | `Uring` | `Epoll` | By hand |
+| --- | --- | --- | --- |
+| All connected, then all begin to talk | 0.11 s | 0.10 s | 0.10 s |
+| 1000 are talking, 4000 more come; 64 `accept` under way | 0.13 s | 0.14 s | 0.20 s |
+| The same with one `accept` under way | 0.88 s | 1.00 s | |
+
+Processor time for one read of 4 KB at a random place, in µs (range over the three machines):
+
+| | `pread` | `Uring` | `Epoll` |
+| --- | --- | --- | --- |
+| In memory, one at a time | 0.7 to 0.9 | 1.1 to 1.4 | 0.9 to 1.1 |
+| In memory, 32 at a time | 1.1 | 0.8 to 0.9 | 0.9 to 1.0 |
+| `direct`, one at a time | 6 to 11 | 6 to 11 | 20 to 31 |
+| `direct`, 32 at a time | 9 to 10 | 3.5 to 4.2 | 27 to 29 |
+
+Reading a file from front to back is no faster with io_uring. These are numbers of the C part; the Pion side adds a little
+to each operation.
 
 On Windows and macOS nothing about speed has been measured at all. What was checked there is that it works: the test suite
 runs on GitHub's Windows Server 2025 and macOS 15 machines, for every change, and ran on a Mac with macOS 27.3. For iOS the

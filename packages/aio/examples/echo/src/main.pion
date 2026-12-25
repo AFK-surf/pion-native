@@ -9,6 +9,9 @@ import "aio"
 /// How many clients the batch serves at once: each has one operation under way.
 let CLIENTS : Int = 10000
 
+/// How many of a crowd the batch lets in at a time.
+let DOORS : Int = 64
+
 fn serve(io : aio::Io, l : aio::Listener) -> aio::IoError {
   io.group(fn(g) {
     let why = accept_loop(io, l, g)
@@ -48,7 +51,7 @@ fn echo(io : aio::Io, c : aio::Conn) -> Unit {
 }
 
 fn serve_batch(io : aio::Io, l : aio::Listener) -> aio::IoError {
-  match io.batch(ops=CLIENTS + 1) {
+  match io.batch(ops=CLIENTS + DOORS) {
     Ok(b) => {
       let why = match batch_loop(io, b, l) {
         Ok(_) => aio::IoError::Closed
@@ -62,7 +65,9 @@ fn serve_batch(io : aio::Io, l : aio::Listener) -> aio::IoError {
 }
 
 fn batch_loop(io : aio::Io, b : aio::Batch, l : aio::Listener) -> Result[Unit, aio::IoError] {
-  let _ = b.accept(l)?
+  for _ in 0..<DOORS {
+    let _ = b.accept(l)?
+  }
   while true {
     for d in b.wait()? {
       match d.event {

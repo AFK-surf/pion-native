@@ -1,0 +1,213 @@
+///| Holds the documents of `aio` against its code. API.md is written from src/aio.pion: every public type and function
+///| with its signature and the comment above it, which has to say `Errors:` where it returns a `Result`, and `Buffer:`
+///| where a `Bytes` or `Buf` goes in or out. Every Pion block in README.md and README.zh.md has to be a piece of a file
+///| that is compiled, and both have to show the same blocks and tables.
+///|
+///|   pionc run packages/aio/e2e/docs              # from the root of the repository: tells what does not match
+///|   pionc run packages/aio/e2e/docs -- write     # writes API.md anew
+
+let AT : String = "packages/aio/"
+
+let COMPILED : Array[String] = [
+  "examples/hello/src/main.pion", "examples/echo/src/main.pion", "e2e/docs/src/snippets.pion",
+]
+
+fn read(w : World, name : String) -> String {
+  match fs_read(w, AT + name) {
+    Ok(s) => s
+    Err(e) => panic(name + ": " + e + " (run it from the root of the repository)")
+  }
+}
+
+fn starts_one_of(s : String, all : Array[String]) -> Bool {
+  for a in all {
+    if s.starts_with(a) {
+      return true
+    }
+  }
+  false
+}
+
+/// `Batch::recv` of `pub fn Batch::recv(`, `Future` of `pub struct Future[T] {`.
+fn name_of(line : String) -> String {
+  let from = if line.starts_with("pub fn ") {
+    7
+  } else if line.starts_with("pub enum ") {
+    9
+  } else {
+    11
+  }
+  let mut to = from
+  while to < line.length() && !"([ ".contains(line.slice(to, to + 1)) {
+    to = to + 1
+  }
+  line.slice(from, to)
+}
+
+/// The comment as Markdown: paragraphs, and an item of a list for each of `Errors:` and `Buffer:`.
+fn prose(doc : Array[String]) -> String {
+  let mut out = ""
+  let mut open = false
+  for l in doc {
+    if l == "" {
+      out = out + "\n\n"
+      open = false
+    } else if starts_one_of(l, ["Errors: ", "Buffer: "]) {
+      out = out + (if out.contains("- **") { "\n" } else if out == "" { "" } else { "\n\n" })
+      out = out + "- **" + l.slice(0, 6) + "**" + l.slice(6, l.length())
+      open = true
+    } else {
+      out = out + (if open { " " } else { "" }) + l
+      open = true
+    }
+  }
+  out
+}
+
+fn api(source : String, wrong : Array[String]) -> String {
+  let mut out =
+  "# aio: every public type and function\n\n" +
+  "<!-- Written from src/aio.pion by `pionc run packages/aio/e2e/docs -- write`. Do not edit it here. -->\n\n" +
+  "How they work together, what every implementation guarantees and what differs: [README.md](README.md), " +
+  "[中文说明](README.zh.md).\n"
+  let lines = source.split("\n")
+  let mut doc : Array[String] = []
+  let mut i = 0
+  while i < lines.length() {
+    let l = lines[i]
+    if l.starts_with("// ---- ") {
+      out = out + "\n## " + l.slice(8, l.length()).replace(" ----", "") + "\n"
+      let notes : Array[String] = []
+      while lines[i + 1].starts_with("//") && !lines[i + 1].starts_with("///") {
+        i = i + 1
+        notes.push(lines[i].slice(2, lines[i].length()).trim())
+      }
+      if notes.length() > 0 {
+        out = out + "\n" + prose(notes) + "\n"
+      }
+      doc = []
+    } else if l.starts_with("///") {
+      doc.push(l.slice(3, l.length()).trim())
+    } else if starts_one_of(l, ["pub fn ", "pub struct ", "pub enum "]) {
+      let is_fn = l.starts_with("pub fn ")
+      let mut code = l
+      let mut hidden = false
+      let end = if is_fn { " {" } else { "}" }
+      while !lines[i].ends_with(end) {
+        i = i + 1
+        if lines[i].trim().starts_with("priv ") {
+          hidden = true
+        } else {
+          code = code + "\n" + lines[i]
+        }
+      }
+      if is_fn {
+        code = code.slice(0, code.length() - 2)
+      } else if code.ends_with("{\n}") {
+        code = code.slice(0, code.length() - 4)
+      } else if hidden {
+        code = code.slice(0, code.length() - 1) + "  // and private fields\n}"
+      }
+      let name = name_of(l)
+      let text = prose(doc)
+      if text == "" {
+        wrong.push("src/aio.pion: `" + name + "` has no comment")
+      }
+      if is_fn && code.contains("-> Result[") && !text.contains("- **Errors**: ") {
+        wrong.push("src/aio.pion: `" + name + "` does not say `Errors:`")
+      }
+      if is_fn && (code.contains("Bytes") || code.contains("Buf,") || code.contains("Buf)") || code.contains("Buf]")) &&
+      !text.contains("- **Buffer**: ") {
+        wrong.push("src/aio.pion: `" + name + "` does not say `Buffer:`")
+      }
+      out = out + "\n### `" + name + "`\n\n```pion\n" + code + "\n```\n\n" + text + "\n"
+      doc = []
+    } else if !l.starts_with("#derive") {
+      if l.starts_with("pub ") {
+        wrong.push("src/aio.pion: e2e/docs does not know what this is: " + l)
+      }
+      doc = []
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// Without indentation and empty lines, so that a piece of a function can be shown at the margin.
+fn plain(s : String) -> String {
+  let mut out = "\n"
+  for l in s.split("\n") {
+    if l.trim() != "" {
+      out = out + l.trim() + "\n"
+    }
+  }
+  out
+}
+
+fn blocks(text : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut from = 0
+  let parts = text.split("```")
+  while from + 1 < parts.length() {
+    let b = parts[from + 1]
+    if b.starts_with("pion\n") {
+      out.push(plain(b.slice(5, b.length())))
+    }
+    from = from + 2
+  }
+  out
+}
+
+/// Headings and rows of tables, as far as they have to be the same in every language.
+fn shape(text : String) -> String {
+  let mut out = ""
+  for l in text.split("\n") {
+    if l.starts_with("#") {
+      out = out + l.split(" ")[0] + " "
+    } else if l.starts_with("|") {
+      out = out + "|" + l.split("|").length().to_string() + " "
+    }
+  }
+  out
+}
+
+pub fn main(world : World) -> Int {
+  let wrong : Array[String] = []
+  let made = api(read(world, "src/aio.pion"), wrong)
+  let args = args_get(world)
+  if args.length() > 1 && args[1] == "write" {
+    match fs_write(world, AT + "API.md", made) {
+      Ok(_) => ()
+      Err(e) => wrong.push("API.md: " + e)
+    }
+  } else if read(world, "API.md") != made {
+    wrong.push("API.md is not what src/aio.pion says: run `pionc run packages/aio/e2e/docs -- write`")
+  }
+  let mut code = ""
+  for f in COMPILED {
+    code = code + plain(read(world, f))
+  }
+  let en = read(world, "README.md")
+  let zh = read(world, "README.zh.md")
+  for page in [("README.md", en), ("README.zh.md", zh)] {
+    let (name, text) = page
+    for b in blocks(text) {
+      if !code.contains(b) {
+        wrong.push(name + ": no compiled file has this:" + b)
+      }
+    }
+  }
+  if blocks(en).join("") != blocks(zh).join("") {
+    wrong.push("README.md and README.zh.md show different examples")
+  }
+  if shape(en) != shape(zh) {
+    wrong.push("README.md and README.zh.md have different headings or tables:\n  " + shape(en) + "\n  " + shape(zh))
+  }
+  for w in wrong {
+    io_eprintln(world, w)
+  }
+  if wrong.length() == 0 {
+    io_println(world, "aio docs: they match the code")
+  }
+  if wrong.length() == 0 { 0 } else { 1 }
+}

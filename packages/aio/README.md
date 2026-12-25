@@ -1,12 +1,57 @@
 # aio
 
+[中文说明](README.zh.md) · [Every type and function, with its errors](API.md)
+
 One interface for sockets, files and tasks, with exchangeable implementations, after Zig's `std.Io`. A program takes
-an `Io` and never asks how it works; the choice is one line at the start:
+an `Io` and never asks how it works.
+
+## Start here
+
+A whole program: it connects to itself, sends "hello" and prints what came.
 
 ```pion
-let io = aio::Io::open(world)?                                  // the library chooses
-let io = aio::Io::open(world, backend=aio::Backend::Epoll)?     // or you do
-let io = aio::Fake::new().io()                                  // or a test writes down what happens
+import "aio"
+
+fn hello(world : World) -> Result[Unit, aio::IoError] {
+  let io = aio::Io::open(world)?
+  let l = io.listen("127.0.0.1", 0)?
+  let client = io.connect("127.0.0.1", io.port(l)?)?
+  let server = io.accept(l)?
+  io.send(client, "hello".to_bytes())?
+  let buf = Bytes::new(64)
+  let n = io.recv(server, buf)?
+  io_println(world, buf.slice(0, n).to_string())
+  io.shutdown()
+}
+
+pub fn main(world : World) -> Int {
+  match hello(world) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, e.message())
+      1
+    }
+  }
+}
+```
+
+```sh
+pionc init --template cli demo
+cd demo
+pionc add aio --registry https://github.com/AFK-surf/pion-native.git
+printf '\n[native]\nallow_deps = ["aio"]\n' >> pion.toml   # it brings C code, which a program has to allow
+# put the program above into src/main.pion
+pionc run .
+```
+
+Pion itself: [AFK-surf/pion](https://github.com/AFK-surf/pion).
+
+What does the work is chosen in one place, where the `Io` is opened. Nothing else in a program changes:
+
+```pion
+let chosen = aio::Io::open(world)? // the library chooses
+let yours = aio::Io::open(world, backend=aio::Backend::Epoll)? // or you do
+let scripted = aio::Fake::new().io() // or a test writes down what happens
 ```
 
 | Backend | How it works |
@@ -28,14 +73,6 @@ Linux has `Uring` and `Epoll`, macOS and iOS have `Kqueue`, Windows (10 and late
 A call returns when it is done and works on your own `Bytes`:
 
 ```pion
-fn echo(io : aio::Io, c : aio::Conn) -> Unit {
-  let buf = Bytes::new(4096)
-  while io.recv(c, buf) is Ok(n) && n > 0 {
-    if io.send(c, buf, len=n) is Err(_) { break }
-  }
-  io.close(c)
-}
-
 fn serve(io : aio::Io, l : aio::Listener) -> aio::IoError {
   io.group(fn(g) {
     let why = accept_loop(io, l, g)
@@ -47,11 +84,31 @@ fn serve(io : aio::Io, l : aio::Listener) -> aio::IoError {
 fn accept_loop(io : aio::Io, l : aio::Listener, g : Option[Scope]) -> aio::IoError {
   while true {
     match io.accept(l) {
-      Ok(c) => if io.concurrent(g, fn() { echo(io, c) }) is Err(_) { io.close(c) }
-      Err(e) => if !e.busy() || io.sleep(50L) is Err(_) { return e }
+      Ok(c) => {
+        // No room for another task: this client is turned away, the others go on.
+        if io.concurrent(g, fn() { echo(io, c) }) is Err(_) {
+          io.close(c)
+        }
+      }
+      Err(e) => {
+        // Out of descriptors or memory for now; anything else ends the service.
+        if !e.busy() || io.sleep(50L) is Err(_) {
+          return e
+        }
+      }
     }
   }
   aio::IoError::Closed
+}
+
+fn echo(io : aio::Io, c : aio::Conn) -> Unit {
+  let buf = Bytes::new(4096)
+  while io.recv(c, buf) is Ok(n) && n > 0 {
+    if io.send(c, buf, len=n) is Err(_) {
+      break
+    }
+  }
+  io.close(c)
 }
 ```
 
@@ -81,8 +138,11 @@ let _ = b.read_at(file, 16384L, b.buf()?, tag=2L)?
 while b.pending() > 0 {
   for d in b.wait()? {
     match d.event {
-      aio::Event::Read(_, at, buf, Ok(n)) => { b.copy_out(buf, n, into)?; b.free(move buf) }
-      aio::Event::Read(_, at, buf, Err(e)) => b.free(move buf)
+      aio::Event::Read(_, at, buf, Ok(n)) => {
+        b.copy_out(buf, n, into, to=at.to_int())?
+        b.free(move buf)
+      }
+      aio::Event::Read(_, _, buf, Err(_)) => b.free(move buf)
       _ => ()
     }
   }
@@ -217,6 +277,7 @@ C part was compiled, for devices and for the simulator; nothing ever ran there, 
 sh scripts/c-suite.sh aio                 # C11 suite on every backend: -O2 -Werror, ASan+UBSan, TSan
 pionc test --json packages/aio            # the Pion side, on the fake
 pionc run packages/aio/e2e/threads        # one program on every implementation
+pionc run packages/aio/e2e/docs           # API.md and the examples here against the code
 ```
 
 `PION_AIO_REQUIRE_URING=1` makes a kernel that refuses io_uring a failure instead of a note.

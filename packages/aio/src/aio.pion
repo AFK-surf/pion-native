@@ -69,6 +69,8 @@ let TIMER : Int = 8
 let DONE_SIZE : Int = 56
 let MOST_AT_ONCE : Int = 256
 
+// ---- Choosing an implementation ----
+
 /// How an `Io` does its work. The rest of a program never needs to know.
 #derive(Eq)
 pub enum Backend {
@@ -86,20 +88,22 @@ pub enum Backend {
   Threads
   /// The calling thread alone: nothing runs in the background.
   Single
-  /// `Fake`.
+  /// `Fake`. `Io::info` tells it; only `Fake::new` opens one.
   Scripted
 }
 
-/// What an `Io` works with, and why `Auto` did not take io_uring ("io_uring_setup: Operation not permitted").
+/// What an `Io` works with, as `Io::info` tells it, and why `Auto` did not take io_uring ("io_uring_setup: Operation not permitted").
 pub struct Info {
   pub backend : Backend
   pub reason : String
 }
 
+/// Why something did not work. Every function here lists those it gives. The numbers in `Os` are the same on every system.
 #derive(Eq)
 pub enum IoError {
   /// The task or group was canceled; reported once, by the next call that waits.
   Canceled
+  /// `timeout_ms` went by.
   TimedOut
   /// The handle was closed on this side, also while the call was under way.
   Closed
@@ -131,6 +135,7 @@ pub fn IoError::busy(self : IoError) -> Bool {
   }
 }
 
+/// A few words for a log, in English.
 pub fn IoError::message(self : IoError) -> String {
   match self {
     Canceled => "canceled"
@@ -201,13 +206,15 @@ fn part(size : Int, from : Int, len : Int) -> Int {
   }
 }
 
-/// Immutable and `Send`: hand it to any function or task.
+/// The interface itself. Immutable and `Send`: hand it to any function or task.
 pub struct Io {
   priv h : Int64
   priv w : Option[World]
 }
 
+/// Opens an implementation. `Auto` takes io_uring where it works, else epoll; `Kqueue` on macOS and iOS, `Iocp` on Windows.
 /// `tasks`: how many may run at once, 1 to 32768.
+/// Errors: `Invalid` (`tasks` out of range, or `Scripted`), `Unsupported` (one of another system; on Android every one), `Os` (the system refuses it: no io_uring, descriptors or memory).
 pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024) -> Result[Io, IoError] {
   let mode = match backend {
     Auto => 0
@@ -223,6 +230,7 @@ pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024) -> Re
   Ok(Io::{ h: h, w: Some(w) })
 }
 
+/// Which implementation runs, and why it is not io_uring where `Auto` could not take that.
 pub fn Io::info(self : Io) -> Info {
   let text = Bytes::new(96)
   let n = unsafe { pion_aio_reason(self.h, bytes_data_ptr(text), 96) }
@@ -242,11 +250,13 @@ pub fn Io::info(self : Io) -> Info {
 
 /// Cancels every task, closes every handle, waits for the tasks, then frees everything. Batches are closed by
 /// the threads they belong to.
+/// Errors: `Stuck` (called by a task of this very `Io`; nothing is done), `Closed` (it was shut down already).
 pub fn Io::shutdown(self : Io) -> Result[Unit, IoError] {
   nothing(unsafe { pion_aio_shutdown(self.h) })
 }
 
-// ---- Tasks (Zig: Io.Group, async, concurrent, Future.await, Future.cancel) ----
+// ---- Tasks ----
+// Zig: `Io.Group`, `async`, `concurrent`, `Future.await`, `Future.cancel`.
 
 /// What a task will return.
 pub struct Future[T] {
@@ -273,6 +283,7 @@ pub fn Io::group[R](self : Io, body : (Option[Scope]) -> R) -> R {
 }
 
 /// Runs `f` side by side with the caller, or refuses with `NoConcurrency`.
+/// Errors: `NoConcurrency` (`tasks` of them run already, or the implementation runs one thing at a time), `Closed` (the `Io` was shut down), `Invalid` (`g` is a group of another `Io`), `Os` (no memory or handles left). `f` was not run then.
 pub fn Io::concurrent[T : Send](
   self : Io,
   g : Option[Scope],
@@ -344,56 +355,70 @@ pub fn Io::cancel_group(self : Io, _g : Option[Scope]) -> Unit {
 }
 
 /// For long computations: reports a cancel, and lets other tasks go on.
+/// Errors: `Canceled`, `Closed` (the `Io` was shut down).
 pub fn Io::check(self : Io) -> Result[Unit, IoError] {
   nothing(unsafe { pion_aio_check(self.h) })
 }
 
+/// Waits for that long; on `Fake` it returns at once.
+/// Errors: `Canceled`, `Closed` (the `Io` was shut down), `Os` (no descriptor left to wait with).
 pub fn Io::sleep(self : Io, ms : Int64) -> Result[Unit, IoError] {
   nothing(unsafe { pion_aio_sleep(self.h, ms) })
 }
 
 /// Runs a blocking or stack-hungry call (SQLite, FFmpeg) where it holds nobody up. Nothing cancels it.
+/// Errors: `Canceled`, `Closed` (the `Io` was shut down). `f` was not run then.
 pub fn Io::blocking[T : Send](self : Io, move f : () -> T) -> Result[T, IoError] {
   self.check()?
   Ok(f())
 }
 
-// ---- Direct calls: they return when done; the buffer is the caller's own Bytes ----
-// `from` and `len` choose a part of the buffer; by default all of it. An empty part or one outside of the
-// buffer is `Invalid`, and nothing is done.
+// ---- Direct calls ----
+// They return when done, and the buffer is the caller's own `Bytes`: nobody touches it any more once the call has
+// returned, whatever the result. `from` and `len` choose a part of the buffer; by default all of it.
+//
+// `timeout_ms`: negative is no limit, 0 tries once and does not wait. A handle of another `Io` is `Closed`.
 
+/// A socket that lets clients in. `Send`; it stays open until `Io::close_listener` or `Io::shutdown`.
 #derive(Eq)
 pub struct Listener {
   priv h : Int64
 }
 
+/// A connection. `Send`; it stays open until `Io::close` or `Io::shutdown`, also after an error.
 #derive(Eq)
 pub struct Conn {
   priv h : Int64
 }
 
+/// An open file. `Send`; it stays open until `Io::close_file` or `Io::shutdown`.
 #derive(Eq)
 pub struct File {
   priv h : Int64
 }
 
-/// Port 0: the system chooses one, see `Io::port`.
+/// Listens on an address or name of this machine. Port 0: the system chooses one, see `Io::port`.
+/// Errors: `Invalid` (`host` empty or longer than 255 bytes, `port` not 0 to 65535, or a `Fake`), `Closed`, `Os` (98: the port is taken; 13: not allowed; 113: no such name).
 pub fn Io::listen(self : Io, host : String, port : Int) -> Result[Listener, IoError] {
   let h = unsafe { pion_aio_listen(self.h, str_data_ptr(host), host.length(), port) }
   let _ = host.length()
   Ok(Listener::{ h: handle(h)? })
 }
 
+/// The port it listens on; 0 for one of a `Fake`.
+/// Errors: `Closed`.
 pub fn Io::port(self : Io, l : Listener) -> Result[Int, IoError] {
   count(unsafe { pion_aio_port(self.h, l.h) })
 }
 
-/// A client that gave up before it was accepted is skipped, not reported.
+/// Waits for the next client. A client that gave up before it was accepted is skipped, not reported.
+/// Errors: `Closed` (the listener), `Canceled`, `TimedOut`, `Os`. After one with `IoError::busy` try again, any other ends the listener.
 pub fn Io::accept(self : Io, l : Listener, timeout_ms~ : Int64 = -1L) -> Result[Conn, IoError] {
   Ok(Conn::{ h: handle(unsafe { pion_aio_accept(self.h, l.h, timeout_ms) })? })
 }
 
 /// Tries every address of `host`. Looking the name up can neither be canceled nor limited.
+/// Errors: `Invalid` (`host` empty or longer than 255 bytes, `port` not 0 to 65535, or a `Fake`), `Closed` (the `Io` was shut down), `Canceled`, `TimedOut`, `Os` (that of the last address; 111: refused; 113: no such name, or no way there).
 pub fn Io::connect(
   self : Io,
   host : String,
@@ -405,7 +430,9 @@ pub fn Io::connect(
   Ok(Conn::{ h: handle(h)? })
 }
 
-/// At least one byte; 0: the peer finished sending.
+/// Waits for data and gives how much came: at least one byte; 0: the peer finished sending.
+/// Errors: `Invalid` (the part is empty or outside of `into`), `Closed`, `Canceled`, `TimedOut`, `Os` (104: the peer reset the connection).
+/// Buffer: `into` stays yours. It is written before the call returns, never after.
 pub fn Io::recv(
   self : Io,
   c : Conn,
@@ -424,6 +451,8 @@ pub fn Io::recv(
 }
 
 /// Sends all of that part. After an error some of it may have been sent.
+/// Errors: `Invalid` (the part is empty or outside of `data`), `Closed`, `Canceled`, `TimedOut`, `Os` (32 or 104: the peer is gone).
+/// Buffer: `data` stays yours. It is read before the call returns, never after.
 pub fn Io::send(
   self : Io,
   c : Conn,
@@ -441,8 +470,9 @@ pub fn Io::send(
   nothing(r)
 }
 
-/// `write`: also for writing, and created when missing. `direct`: past the page cache; buffers, lengths and
-/// positions are then multiples of the sector size, which the buffers of a `Batch` can be.
+/// Opens a file for reading. `write`: also for writing, and created when missing. `direct`: past the page cache;
+/// buffers, lengths and positions are then multiples of the sector size, which the buffers of a `Batch` can be.
+/// Errors: `Invalid` (`path` empty or with a zero byte, something that is no file, or a `Fake`), `Closed` (the `Io` was shut down), `Os` (2: not there; 13: not allowed; 21: a directory; 36: the path is longer than 4095 bytes).
 pub fn Io::open_file(
   self : Io,
   path : String,
@@ -456,11 +486,15 @@ pub fn Io::open_file(
   Ok(File::{ h: handle(h)? })
 }
 
+/// How long the file is now, in bytes.
+/// Errors: `Closed`, `Os`.
 pub fn Io::size(self : Io, f : File) -> Result[Int64, IoError] {
   handle(unsafe { pion_aio_size(self.h, f.h) })
 }
 
-/// Fewer bytes than asked for only at the end of the file.
+/// Reads at a position and gives how much: fewer bytes than asked for only at the end of the file.
+/// Errors: `Invalid` (the part is empty or outside of `into`, `at` is negative, or something is not aligned for `direct`), `Closed`, `Canceled` (before it began; once it runs it goes to its end), `Os`.
+/// Buffer: `into` stays yours. It is written before the call returns, never after.
 pub fn Io::read_at(
   self : Io,
   f : File,
@@ -478,6 +512,9 @@ pub fn Io::read_at(
   count(r)
 }
 
+/// Writes all of that part at a position. After an error some of it may have been written.
+/// Errors: `Invalid` (the part is empty or outside of `data`, `at` is negative, or something is not aligned for `direct`), `Closed`, `Canceled` (before it began), `Os` (9: not opened with `write`; 28: the disk is full).
+/// Buffer: `data` stays yours. It is read before the call returns, never after.
 pub fn Io::write_at(
   self : Io,
   f : File,
@@ -495,78 +532,99 @@ pub fn Io::write_at(
   nothing(r)
 }
 
+/// Returns once what was written is on the disk.
+/// Errors: `Closed`, `Canceled` (before it began), `Os`.
 pub fn Io::sync(self : Io, f : File) -> Result[Unit, IoError] {
   nothing(unsafe { pion_aio_sync(self.h, f.h) })
 }
 
-/// Never waits. The handle is over at once, and calls under way on it end with `Closed`; the descriptor
-/// itself is closed when the last of them has let go of it.
+/// Closes a connection. Never waits. The handle is over at once, and calls under way on it end with `Closed`; the
+/// descriptor itself is closed when the last of them has let go of it.
 pub fn Io::close(self : Io, c : Conn) -> Unit {
   unsafe { pion_aio_close(self.h, c.h) }
 }
 
+/// As `Io::close`. Clients that were let in already stay connected.
 pub fn Io::close_listener(self : Io, l : Listener) -> Unit {
   unsafe { pion_aio_close(self.h, l.h) }
 }
 
-/// Reads and writes that are under way still run to their end.
+/// As `Io::close`, but reads and writes that are under way still run to their end.
 pub fn Io::close_file(self : Io, f : File) -> Unit {
   unsafe { pion_aio_close(self.h, f.h) }
 }
 
-// ---- Batch: many operations under way in one task (Zig: Io.Batch) ----
+// ---- Batch ----
+// Many operations under way in one thread. Zig: `Io.Batch`.
+//
+// Starting an operation gives its `Op`, or an error at once: then no event comes, and the buffer handed over is free
+// again. How an operation ended is in its event. On another thread than the one that opened the batch, and after
+// `Batch::close`, everything that can fail answers `Closed` and the rest does nothing.
 
-/// A buffer the batch owns. Handing it over makes this value useless; the completion brings a new one.
+/// A buffer the batch owns; this value is the right to use it. Handing it over makes this value useless; the event
+/// brings a new one. Give it back with `Batch::free`: one that is forgotten is missing until the batch is closed.
+/// Buffer: handed over with `move`, as in `b.free(move buf)`, a value cannot be used again: that does not compile. Without `move`, and where the compiler cannot see it, it is `StaleBuffer`.
 pub struct Buf {
   priv h : Int64
   priv batch : Int64
 }
 
+/// An operation that was started, for `Batch::cancel`.
 pub struct Op {
   priv h : Int64
   priv batch : Int64
 }
 
-/// Every event names what it was for, and gives its buffer back, whether it worked or not.
+/// What ended. Every event names what it was for, and gives its buffer back, whether it worked or not.
+/// Errors: `Canceled` (by `Batch::cancel`), `Closed` (the handle was closed meanwhile) and `Os`, the same as from the direct call.
+/// Buffer: the `Buf` in an event is yours again: hand it to the next operation, or `Batch::free` it.
 pub enum Event {
   Accepted(Listener, Result[Conn, IoError])
   Connected(Result[Conn, IoError])
+  /// How many bytes came, from the start of the part that was asked for; 0: the peer finished sending.
   Received(Conn, Buf, Result[Int, IoError])
   Sent(Conn, Buf, Result[Unit, IoError])
+  /// The position, and how many bytes; fewer than asked for only at the end of the file.
   Read(File, Int64, Buf, Result[Int, IoError])
+  /// The position.
   Wrote(File, Int64, Buf, Result[Unit, IoError])
   Synced(File, Result[Unit, IoError])
+  /// A timer.
   Elapsed(Result[Unit, IoError])
 }
 
-/// `tag` is the number given when it was submitted, for the program's own use.
+/// An operation that ended. `tag` is the number given when it was submitted, for the program's own use.
 pub struct Done {
   pub op : Op
   pub tag : Int64
   pub event : Event
 }
 
-/// Belongs to the thread that opened it. Operations of one direction on one connection run in the order they
-/// were submitted; everything else ends in any order.
+/// Belongs to the thread that opened it. Operations of one direction on one connection run in the order they were
+/// submitted; everything else ends in any order.
 pub struct Batch {
   priv h : Int64
   priv scratch : Bytes
   priv mut left : Int
 }
 
-/// `ops`: how many operations may be under way, and how many buffers there are; 1 to 32000.
+/// Opens a batch. `ops`: how many operations may be under way, and how many buffers there are; 1 to 32000.
+/// Errors: `Invalid` (`ops` out of range, `buf_size` below 1, or more than 1 TiB in all), `Closed` (the `Io` was shut down), `Os` (no memory or descriptors left).
 pub fn Io::batch(self : Io, ops~ : Int, buf_size~ : Int = 4096) -> Result[Batch, IoError] {
   let h = handle(unsafe { pion_aio_batch_open(self.h, ops, buf_size) })?
   let most = if ops < MOST_AT_ONCE { ops } else { MOST_AT_ONCE }
   Ok(Batch::{ h: h, scratch: Bytes::new(most * DONE_SIZE), left: 0 })
 }
 
-/// A free buffer; `Full` when all are in use.
+/// Takes a free buffer.
+/// Errors: `Full` (all are in use), `Closed`.
+/// Buffer: it is yours until you hand it to an operation or `Batch::free` it. What is in it is left from its last use.
 pub fn Batch::buf(self : Batch) -> Result[Buf, IoError] {
   Ok(Buf::{ h: handle(unsafe { pion_aio_batch_buf(self.h) })?, batch: self.h })
 }
 
-/// Gives a buffer back that is not handed to another operation.
+/// Gives a buffer back.
+/// Buffer: `b` is over. One that was handed over already is left alone.
 pub fn Batch::free(self : Batch, move b : Buf) -> Unit {
   if b.batch == self.h {
     unsafe { pion_aio_batch_free(self.h, b.h) }
@@ -574,6 +632,8 @@ pub fn Batch::free(self : Batch, move b : Buf) -> Unit {
 }
 
 /// Copies `data[from, from + len)` into the buffer at `to`.
+/// Errors: `Invalid` (outside of `data` or of the buffer), `StaleBuffer`, `Closed`.
+/// Buffer: both stay yours.
 pub fn Batch::copy_in(
   self : Batch,
   b : Buf,
@@ -595,6 +655,8 @@ pub fn Batch::copy_in(
 }
 
 /// Copies `len` bytes of the buffer, starting at `from`, into `into` at `to`.
+/// Errors: `Invalid` (outside of the buffer or of `into`), `StaleBuffer`, `Closed`.
+/// Buffer: both stay yours.
 pub fn Batch::copy_out(
   self : Batch,
   b : Buf,
@@ -637,19 +699,23 @@ fn Batch::started(self : Batch, op : Int64) -> Result[Op, IoError] {
   Ok(Op::{ h: h, batch: self.h })
 }
 
-// An operation refused at once (`Err`) gives no event; its buffer is free again.
-
+/// Lets in one client: `Event::Accepted`.
+/// Errors: `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already).
 pub fn Batch::accept(self : Batch, l : Listener, tag~ : Int64 = 0L) -> Result[Op, IoError] {
   self.submit(ACCEPT, l.h, None, 0, 0, 0L, tag)
 }
 
-/// `host` is an address here, not a name.
+/// Makes a connection: `Event::Connected`. `host` is an address here, not a name.
+/// Errors: `Invalid` (`host` is a name, or `port` not 0 to 65535), `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already), `Os`.
 pub fn Batch::connect(self : Batch, host : String, port : Int, tag~ : Int64 = 0L) -> Result[Op, IoError] {
   let r = unsafe { pion_aio_batch_connect(self.h, str_data_ptr(host), host.length(), port, tag) }
   let _ = host.length()
   self.started(r)
 }
 
+/// Waits for data on a connection: `Event::Received`.
+/// Errors: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer), `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already).
+/// Buffer: `b` is the batch's until the event brings it back.
 pub fn Batch::recv(
   self : Batch,
   c : Conn,
@@ -661,7 +727,9 @@ pub fn Batch::recv(
   self.submit(RECV, c.h, Some(b), from, len, 0L, tag)
 }
 
-/// Sends all of that part.
+/// Sends all of that part: `Event::Sent`. After an error some of it may have been sent.
+/// Errors: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer), `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already).
+/// Buffer: `b` is the batch's until the event brings it back.
 pub fn Batch::send(
   self : Batch,
   c : Conn,
@@ -673,6 +741,9 @@ pub fn Batch::send(
   self.submit(SEND, c.h, Some(b), from, len, 0L, tag)
 }
 
+/// Reads at a position: `Event::Read`.
+/// Errors: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer, `at` is negative, or something is not aligned for `direct`), `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already).
+/// Buffer: `b` is the batch's until the event brings it back.
 pub fn Batch::read_at(
   self : Batch,
   f : File,
@@ -685,6 +756,9 @@ pub fn Batch::read_at(
   self.submit(READ, f.h, Some(b), from, len, at, tag)
 }
 
+/// Writes all of that part at a position: `Event::Wrote`. After an error some of it may have been written.
+/// Errors: `StaleBuffer`, `Invalid` (the part is empty or outside of the buffer, `at` is negative, or something is not aligned for `direct`), `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already).
+/// Buffer: `b` is the batch's until the event brings it back.
 pub fn Batch::write_at(
   self : Batch,
   f : File,
@@ -697,15 +771,19 @@ pub fn Batch::write_at(
   self.submit(WRITE, f.h, Some(b), from, len, at, tag)
 }
 
+/// Ends once what was written is on the disk: `Event::Synced`. It says nothing about writes that are still under way.
+/// Errors: `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already).
 pub fn Batch::sync(self : Batch, f : File, tag~ : Int64 = 0L) -> Result[Op, IoError] {
   self.submit(SYNC, f.h, None, 0, 0, 0L, tag)
 }
 
+/// Ends after that time: `Event::Elapsed`.
+/// Errors: `Invalid` (`ms` is negative), `Closed` (also when the `Io` was shut down), `Full`.
 pub fn Batch::timer(self : Batch, ms : Int64, tag~ : Int64 = 0L) -> Result[Op, IoError] {
   self.submit(TIMER, 0L, None, 0, 0, ms, tag)
 }
 
-/// The operation still completes once: with its result if it was faster, else with `Err(Canceled)`.
+/// Asks an operation to stop. It still completes once: with its result if it was faster, else with `Err(Canceled)`.
 pub fn Batch::cancel(self : Batch, op : Op) -> Unit {
   if op.batch == self.h {
     unsafe { pion_aio_batch_cancel(self.h, op.h) }
@@ -719,6 +797,8 @@ pub fn Batch::pending(self : Batch) -> Int {
 
 /// What has finished; waits for the first one. Empty: nothing under way, or the time is over.
 /// It gives a few dozen at most, so that everyone has a turn: call it again for the rest.
+/// Errors: `Canceled` (the task that waits; its operations go on), `Closed` (also when the `Io` was shut down), `Os` (the waiting itself failed; when io_uring did, it stays so: close the batch).
+/// Buffer: each event brings back the one of its operation.
 pub fn Batch::wait(self : Batch, timeout_ms~ : Int64 = -1L) -> Result[Array[Done], IoError] {
   let s = self.scratch
   let n = count(unsafe { pion_aio_batch_wait(self.h, bytes_data_ptr(s), s.length() / DONE_SIZE, timeout_ms) })?
@@ -750,14 +830,18 @@ pub fn Batch::wait(self : Batch, timeout_ms~ : Int64 = -1L) -> Result[Array[Done
 
 /// Cancels everything, waits until the system let go of every buffer, then frees them. Connections it
 /// accepted or made and did not report yet are closed.
+/// Buffer: every `Buf` of the batch is over, also those you hold.
 pub fn Batch::close(self : Batch) -> Unit {
   unsafe { pion_aio_batch_close(self.h) }
   self.left = 0
 }
 
-// ---- Fake: an implementation for tests. No kernel, no network, no disk; the test writes down what happens ----
+// ---- Fake ----
+// An implementation for tests. No kernel, no network, no disk; the test writes down what happens. What a test gets wrong
+// in setting one up panics and says so. A `Fake` cannot connect: `Io::connect` gives `Invalid`, a batch `Os(111)`.
 
 /// What a `recv` on a connection of a `Fake` meets.
+/// Buffer: `Data` is copied when `Fake::conn` takes it. It may not be empty.
 pub enum Feed {
   Data(Bytes)
   Fails(IoError)
@@ -765,6 +849,7 @@ pub enum Feed {
   Hangs
 }
 
+/// A scripted `Io`, and what the test asks of it.
 pub struct Fake {
   priv io : Io
 }
@@ -784,6 +869,7 @@ pub fn Fake::new(w? : World, order~ : Array[Int] = [], tasks~ : Int = 64) -> Fak
   }
 }
 
+/// The `Io` to hand to the code under test.
 pub fn Fake::io(self : Fake) -> Io {
   self.io
 }
@@ -826,7 +912,8 @@ pub fn Fake::listener(self : Fake, clients : Array[Result[Conn, IoError]]) -> Li
   Listener::{ h: h }
 }
 
-/// Every access that touches the byte at `bad_at` fails.
+/// A file with that content. Every access that touches the byte at `bad_at` fails with `Os(5)`.
+/// Buffer: `content` is copied.
 pub fn Fake::file(self : Fake, content : Bytes, bad_at~ : Int64 = -1L) -> File {
   let h = unsafe { pion_aio_fake_file(self.io.h, bytes_data_ptr(content), content.length(), bad_at) }
   let _ = content.length()
@@ -843,14 +930,18 @@ fn Fake::copy_of(self : Fake, h : Int64) -> Bytes {
 }
 
 /// What was sent on a connection so far, also after it was closed; empty after `shutdown`.
+/// Buffer: a copy, yours.
 pub fn Fake::sent(self : Fake, c : Conn) -> Bytes {
   self.copy_of(c.h)
 }
 
+/// What a file holds now, also after it was closed; empty after `shutdown`.
+/// Buffer: a copy, yours.
 pub fn Fake::content(self : Fake, f : File) -> Bytes {
   self.copy_of(f.h)
 }
 
+/// Whether a connection was not closed yet: a test asks it to find one that was forgotten.
 pub fn Fake::is_open(_self : Fake, c : Conn) -> Bool {
   unsafe { pion_aio_is_open(c.h) } != 0
 }

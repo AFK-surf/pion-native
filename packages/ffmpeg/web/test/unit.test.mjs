@@ -273,6 +273,90 @@ test('a decoder that starts in the middle does not get the pictures that need wh
   }
 });
 
+test('pictures come in the order they are shown in, also from a decoder that gives them in that of the file', async () => {
+  const closed = [];
+  let browser;
+  // `next` says which of the packets it has comes out now, if one does.
+  let next;
+  const frame = (timestamp) => ({ timestamp, close: () => closed.push(timestamp) });
+  Object.assign(globalThis, {
+    EncodedVideoChunk: class { constructor(init) { Object.assign(this, init); } },
+    VideoFrame: class { constructor({ timestamp: old }, { timestamp }) { Object.assign(this, frame(timestamp), { old }); } },
+    VideoDecoder: class {
+      has = [];
+      constructor({ output }) { Object.assign(this, { output }); browser = this; }
+      configure() {}
+      give(isAll) { for (let i; (i = next(this.has, isAll)) >= 0;) this.output(frame(this.has.splice(i, 1)[0])); }
+      decode({ timestamp }) { this.has.push(timestamp); this.give(false); }
+      async flush() { this.give(true); }
+      reset() { this.has = []; }
+      close() { this.has = []; }
+    },
+  });
+  // As Safari sorts them: a time below 0 is a very late one.
+  const late = (us) => (us < 0 ? us + 2 ** 64 : us);
+  const first = (has) => has.reduce((best, us, i) => (late(us) < late(has[best]) ? i : best), 0);
+  const shown = (depth) => (has, isAll) => (has.length > (isAll ? 0 : depth) ? first(has) : -1);
+  const filed = (behind) => (has, isAll) => (has.length > (isAll ? 0 : behind) ? 0 : -1);
+  // A phone's with 60 pictures a second has two layers of time, and says for the higher one alone that 2 can come before an earlier one.
+  const phone = { codec: 'hvc1.1.6.L90.90', description: new Uint8Array(Buffer.from('AQFgAAAAkAAAAAAAWvAA/P34+AAAEwOgAAEAHEABDAL//wFgAAADAJAAAAMAAAMAWgAAlZSsoEihAAEAK0IBAgFgAAADAJAAAAMAAAMAWgAAoAUCAWllFZZJMrwFoCAAAAMAIAAAB4GiAAEAB0QBwXK0YkA=', 'base64')) };
+  const film = [0, 4, 2, 1, 3, 8, 6, 5, 7, 12, 10, 9, 11, 16, 14, 13, 15].map((n) => n * 10);
+  try {
+    assert.equal(hevcSpsInfo(phone.description).maxReorder, 2);
+    const run = async (config, times, by, { lost = [], also = () => {} } = {}) => {
+      next = by;
+      closed.length = 0;
+      const given = [];
+      let came = 0;
+      const decoder = new Decoder(config, { onPicture: ({ timestamp }) => given.push(timestamp) });
+      const { output } = browser;
+      browser.output = (picture) => lost.includes(picture.timestamp) || (came++, output(picture));
+      const taken = times.filter((ptsUs, i) => {
+        const isTaken = decoder.decode({ key: i === 0, ptsUs, durationUs: 10, data: new Uint8Array(8) });
+        also({ given, came, isTaken });
+        return isTaken;
+      });
+      await decoder.flush();
+      assert.equal(closed.length, times[0] < 0 ? taken.length : 0); // the browser's, each of which has become one with its own time
+      return { given, taken };
+    };
+    const inOrder = (times) => times.toSorted((a, b) => a - b);
+    // None waits for longer than it has to, also for one that never comes.
+    const lost = [10, 80, 150];
+    const kept = (most) => ({ also: ({ given, came }) => assert.ok(came - given.length <= most, `${came} came, ${given}`) });
+    for (const behind of [0, 1, 3, 9]) {
+      assert.deepEqual((await run(phone, film, filed(behind), kept(2))).given, inOrder(film));
+      assert.deepEqual((await run(phone, film, filed(behind), { lost, ...kept(3) })).given, inOrder(film).filter((us) => !lost.includes(us)));
+    }
+    // A decoder that keeps to the rules is not held up at all.
+    for (const depth of [2, 4]) assert.deepEqual((await run(phone, film, shown(depth), kept(0))).given, inOrder(film));
+    // Of a film whose beginning was cut off, what comes before it has times below 0.
+    const avc = { codec: 'avc1.64001f', description: new Uint8Array(7) };
+    const cut = film.map((us) => us - 75);
+    for (const config of [phone, avc]) assert.deepEqual((await run(config, cut, shown(2))).given, inOrder(cut));
+    assert.deepEqual((await run(phone, cut, filed(1))).given, inOrder(cut));
+    // Where it was cut at a key picture, what is stored behind that and shown before it cannot be decoded.
+    for (const config of [phone, avc]) assert.deepEqual((await run(config, [0, -20, -10, 40, 20, 10, 30], shown(2))).given, [0, 10, 20, 30, 40]);
+
+    // What waits is let go of with the rest, and the next part can be from anywhere.
+    next = filed(0);
+    closed.length = 0;
+    const given = [];
+    const decoder = new Decoder(phone, { onPicture: ({ timestamp }) => given.push(timestamp) });
+    const send = (times) => times.forEach((ptsUs, i) => decoder.decode({ key: i === 0, ptsUs, durationUs: 10, data: new Uint8Array(8) }));
+    send([400, 440, 420]);
+    decoder.restart();
+    assert.deepEqual([given, closed.toSorted()], [[400], [420, 440]]);
+    send([0, 40, 20]);
+    await decoder.flush();
+    send([200, 240]);
+    decoder.close();
+    assert.deepEqual([given, closed.toSorted()], [[400, 0, 20, 40], [200, 240, 420, 440]]);
+  } finally {
+    for (const name of ['VideoDecoder', 'VideoFrame', 'EncodedVideoChunk']) delete globalThis[name];
+  }
+});
+
 test('an export into a file that is given up does not write what waits', async () => {
   const log = [];
   const output = await openOutput({

@@ -820,15 +820,63 @@ function needsEarlier({ codec, description }, data) {
   return false;
 }
 
+/**
+ * The pictures of HEVC, from one key picture on, in the order they are shown in. A decoder is to give them so, but Safari's gives those
+ * of a film with layers of time, as phones make with 60 pictures a second, in the order of the file. `depth`: how many can come before
+ * one that is shown earlier, as the stream says.
+ */
+class InOrder {
+  sent = []; // when those are shown that have not come
+  held = []; // those that have, but not all that are shown before them
+  isAll = false; // nothing more is sent
+
+  constructor(depth, give) {
+    Object.assign(this, { depth, give });
+  }
+
+  add(picture) {
+    const { timestamp } = picture;
+    // One that was sent before it and is shown before it would have come by now, in either order: the decoder has lost it.
+    const at = this.sent.indexOf(timestamp);
+    this.sent = this.sent.filter((us, i) => us > timestamp || (at >= 0 && i > at));
+    const next = this.held.findIndex((one) => one.timestamp > timestamp);
+    this.held.splice(next < 0 ? this.held.length : next, 0, picture);
+    this.move();
+  }
+
+  move() {
+    const isNext = ({ timestamp }) => (this.isAll || this.held.length + this.sent.length > this.depth) && this.sent.every((us) => us >= timestamp);
+    while (this.held.length > 0 && isNext(this.held[0])) this.give(this.held.shift());
+  }
+
+  /** Nothing more is sent; `isDone`: nor does anything more come. */
+  end(isDone) {
+    this.isAll = true;
+    if (isDone) this.sent = [];
+    this.move();
+  }
+
+  close() {
+    for (const picture of this.held.splice(0)) picture.close();
+  }
+}
+
+// Longer than any picture that is stored behind a key picture is shown before it.
+const LEAD_US = 60_000_000;
+
 /** The browser's decoder, for the packets of a job. It throws, and gives to `onError`, only errors marked by `browserError`. */
 export class Decoder {
   wantsKey = true; // it starts with a key picture, and seeking in some files does not
   startUs = 0; // when that is shown
+  aheadUs = 0; // what is added to the times for the browser
+  order = null;
 
   constructor(config, { onPicture, onError, onMove }) {
     this.config = config;
+    this.onPicture = onPicture;
     this.onError = (error) => onError(browserError('decode', error));
-    this.decoder = this.ask(() => new VideoDecoder({ output: onPicture, error: this.onError }));
+    this.depth = config.codec.startsWith('hvc1') ? (hevcSpsInfo(config.description)?.maxReorder ?? 0) : null;
+    this.decoder = this.ask(() => new VideoDecoder({ output: (picture) => this.came(picture), error: this.onError }));
     this.decoder.ondequeue = onMove;
     try {
       this.ask(() => this.decoder.configure(config));
@@ -852,25 +900,52 @@ export class Decoder {
 
   /** Whether it takes the packet on. */
   decode({ key, ptsUs, durationUs, data }) {
-    if (this.wantsKey && !key) return false;
-    if (this.wantsKey) this.startUs = ptsUs;
-    else if (ptsUs < this.startUs && needsEarlier(this.config, data)) return false;
-    this.wantsKey = false;
-    this.ask(() => this.decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ptsUs, duration: durationUs, data })));
+    if (this.wantsKey) {
+      if (!key) return false;
+      this.begin(ptsUs);
+    } else if (ptsUs < this.startUs && (ptsUs + this.aheadUs < 0 || needsEarlier(this.config, data))) return false;
+    this.order?.sent.push(ptsUs);
+    this.ask(() => this.decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ptsUs + this.aheadUs, duration: durationUs, data })));
     return true;
+  }
+
+  /**
+   * A film whose beginning was cut off without encoding it anew still has the pictures from the key picture up to there, with times
+   * below 0. Safari's decoder takes these for the last of all, and gives the others in the order of the file for it.
+   */
+  begin(startUs) {
+    this.wantsKey = false;
+    this.startUs = startUs;
+    this.aheadUs = startUs < 0 ? LEAD_US - startUs : 0;
+    this.order?.close();
+    this.order = this.depth === null ? null : new InOrder(this.depth, this.onPicture);
+  }
+
+  came(picture) {
+    let own = picture;
+    if (this.aheadUs > 0) {
+      own = new VideoFrame(picture, { timestamp: picture.timestamp - this.aheadUs });
+      picture.close();
+    }
+    if (this.order === null) this.onPicture(own);
+    else this.order.add(own);
   }
 
   /** Until all its pictures have come. */
   async flush() {
     this.wantsKey = true;
+    const { order } = this;
+    order?.end(false);
     await this.decoder.flush().catch((error) => {
       throw browserError('decode', error);
     });
+    order?.end(true);
   }
 
   /** Forgets everything; what waits for `flush` gets an error. */
   restart() {
     this.wantsKey = true;
+    this.order?.close();
     this.ask(() => {
       this.decoder.reset();
       this.decoder.configure(this.config);
@@ -878,6 +953,7 @@ export class Decoder {
   }
 
   close() {
+    this.order?.close();
     if (this.decoder.state !== 'closed') this.decoder.close();
   }
 }

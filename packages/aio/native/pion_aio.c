@@ -2716,7 +2716,7 @@ static void task_over(task *t) {
   if (t->fib) {
     t->fib->of = NULL;
     t->fib->leaves = t->in;
-    atomic_fetch_sub_explicit(&t->fib->on->busy, 1, memory_order_relaxed);
+    busy_add(t->fib->on, -1);
     if (!t->fib->waited) is_brief(io, 1);
   }
 #endif

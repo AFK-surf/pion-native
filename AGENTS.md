@@ -77,6 +77,7 @@ scripts/ci-tests.sh              # What the Linux and macOS CI jobs run beside i
 scripts/ci-windows.sh            # What the Windows CI job runs (ci-windows-msvc.cmd: its part with MSVC)
 scripts/ci-apt.sh                # Ubuntu packages of the Linux CI job: cached .deb files first, else a bounded download
 scripts/devices-test.sh          # Runs a command with an Xvfb screen and a PulseAudio sink of its own (ffmpeg_devices)
+scripts/web-check.sh             # Builds the browser's engine at a commit and runs its tests in Chrome, on a Mac a film in WebKit too (never in CI; web-check/ holds its parts)
 scripts/c-suite.sh               # All packages' C11 tests: -O2 -Werror, ASan+UBSan, TSan, in parallel
 .github/workflows/whisper.yml    # Hears with a real model on Linux, macOS and Windows when `packages/whisper` changes
 .github/workflows/ci.yml         # Ubuntu + macOS + Windows CI (<= 60s target, 3m hard cap; Windows runs gpu + sqlite + opus + tcp + aio C tests, the udp poller & multicast C tests, and aio from Pion)

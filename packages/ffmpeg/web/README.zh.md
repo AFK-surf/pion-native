@@ -8,6 +8,7 @@
 sh build.sh          # 下载 emscripten 和 FFmpeg（版本固定，核对校验和），生成 dist/
 node serve.mjs       # http://localhost:8080，一个很简单的测试页
 node --test test/*.test.mjs                      # 需要 Chrome、ffmpeg 和 ffprobe
+sh ../../../scripts/web-check.sh                 # 对最近一次提交做同样的检查，只要几分钟；在 Mac 上还会跑 WebKit
 node bench/bench.mjs video.mp4 60 both           # 体积、加载时间、导出时间、内存
 node bench/steps.mjs ../older-web                # 和那个版本相比，导出有没有变慢
 ```

@@ -15,6 +15,7 @@ CACHE_FRESH = timedelta(days=5)
 CACHE_SEEN = timedelta(days=14)
 HEX40 = re.compile("[0-9a-f]{40}")
 HEX64 = re.compile("[0-9a-f]{64}")
+CC_KEY = re.compile("cc-v1-Linux-[0-9a-f]{16}")
 
 CI_LINUX_EXCLUDED_WORKFLOWS = frozenset({
     ".github/workflows/ffmpeg-oldest.yml",
@@ -43,6 +44,9 @@ MACOS_EXCLUDED_FILES = frozenset({
     "index/whisper.toml",
     "scripts/ci-apt.sh",
     "scripts/ci-c-suite-linux.sh",
+    "scripts/ci-cc.sh",
+    "scripts/ci-cc-test.sh",
+    "scripts/ci-cc/cc",
     "scripts/ci-windows.sh",
     "scripts/ci-windows-msvc.cmd",
     "scripts/devices-test.sh",
@@ -367,6 +371,13 @@ def warm(platform, proof, tree, rev, deb, caches, now, scope_hash=None):
     # The PR packs these alongside passed.tar. In particular, a new C pass
     # changes the final key: let main import and publish it as usual.
     lines = proof.splitlines()
+    if platform == "linux":
+        # The last line names the compiled C that the PR ended with (scripts/ci-cc.sh). What it had to compile is stored by
+        # a run of main alone.
+        cc = lines.pop() if lines else ""
+        if not CC_KEY.fullmatch(cc) or cc not in caches:
+            print(platform, "main has not stored all of the compiled C")
+            return False
     if len(lines) == 4:
         tested, passed, cas, git = lines
         if tested != tree:

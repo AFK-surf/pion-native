@@ -238,8 +238,19 @@ jobs:
           cas-dir: ${{ runner.temp }}/pion-cas
           git-dir: ${{ runner.temp }}/pion-git
 
+      # The C that main compiled, in the newest cache of these: what did not change is not compiled again (scripts/ci-cc.sh).
+      - name: Restore compiled C
+        id: cc
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/ci-cc/keep
+          key: cc-v1-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: cc-v1-${{ runner.os }}-
+
       - name: Format, check, test, WebGL2 smoke, and end of the C sanitizer suite
-        run: CI_WEBGL2=1 C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" sh scripts/ci-tests.sh "$RUNNER_TEMP/ci-tests"
+        run: >-
+          CI_WEBGL2=1 CI_CC="$RUNNER_TEMP/ci-cc" C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed"
+          sh scripts/ci-tests.sh "$RUNNER_TEMP/ci-tests"
 
       - name: Save system packages
         if: github.ref == 'refs/heads/main' && steps.apt.outputs.packages != '' && steps.debs.outputs.cache-hit != 'true'
@@ -250,13 +261,14 @@ jobs:
 
       # Named by the passes and the runs that made them, so a run that adds none saves nothing.
       # Also after a failure or a timeout: the packages that did pass need not run again.
-      - name: Name the C suite passes
+      - name: Name the C suite passes and the compiled C
         if: always() && (github.ref == 'refs/heads/main' || github.event_name == 'pull_request')
         continue-on-error: ${{ github.event_name == 'pull_request' }}
         run: |
           if [ -n "$(ls -A "$RUNNER_TEMP/c-suite-passed" 2>/dev/null)" ]; then
             echo "C_PASSED_KEY=c-suite-passed-v1-$RUNNER_OS-$(cd "$RUNNER_TEMP/c-suite-passed" && grep -r . . | LC_ALL=C sort | shasum -a 256 | cut -c 1-16)" >> "$GITHUB_ENV"
           fi
+          if key=$(sh scripts/ci-cc.sh key "$RUNNER_TEMP/ci-cc"); then echo "CC_KEY=$key" >> "$GITHUB_ENV"; fi
 
       - name: Save C suite passes
         if: always() && github.ref == 'refs/heads/main' && env.C_PASSED_KEY != '' && env.C_PASSED_KEY != steps.c-passed.outputs.cache-matched-key
@@ -264,6 +276,13 @@ jobs:
         with:
           path: ${{ runner.temp }}/c-suite-passed
           key: ${{ env.C_PASSED_KEY }}
+
+      - name: Save compiled C
+        if: always() && github.ref == 'refs/heads/main' && env.CC_KEY != '' && env.CC_KEY != steps.cc.outputs.cache-matched-key
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/ci-cc/keep
+          key: ${{ env.CC_KEY }}
 
       # For main and for later runs of the pull request (see scripts/c-passes.sh), also after a failure or a timeout.
       # They only save time, so they never fail the job.
@@ -278,7 +297,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/c-suite-passed"
           tar -cf "$RUNNER_TEMP/passed.tar" -C "$RUNNER_TEMP/c-suite-passed" .
           SCOPE=$(python3 -B scripts/main_reuse.py --scope ci-linux)
-          printf '%s\n' "$(git rev-parse 'HEAD^{tree}')" "$C_PASSED_KEY" "$CAS_KEY" "$GIT_KEY" "$SCOPE" > "$RUNNER_TEMP/reuse.txt"
+          printf '%s\n' "$(git rev-parse 'HEAD^{tree}')" "$C_PASSED_KEY" "$CAS_KEY" "$GIT_KEY" "$SCOPE" "$CC_KEY" > "$RUNNER_TEMP/reuse.txt"
 
       - name: Keep the C suite passes
         if: "always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"

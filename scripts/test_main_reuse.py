@@ -156,6 +156,11 @@ class ScopeHash(unittest.TestCase):
         self.assertTrue(m.in_scope("ci-linux", "scripts/ci-c-suite-linux.sh"))
         self.assertFalse(m.in_scope("ci-macos", "scripts/ci-c-suite-linux.sh"))
         self.assertFalse(m.in_scope("ci-windows", "scripts/ci-c-suite-linux.sh"))
+        for path in ("scripts/ci-cc.sh", "scripts/ci-cc-test.sh", "scripts/ci-cc/cc"):
+            self.assertTrue(Path(__file__).parent.parent.joinpath(path).is_file(), path)
+            self.assertTrue(m.in_scope("ci-linux", path), path)
+            self.assertFalse(m.in_scope("ci-macos", path), path)
+            self.assertFalse(m.in_scope("ci-windows", path), path)
         self.assertFalse(m.in_scope("ci-macos", "scripts/ci-windows.sh"))
         self.assertFalse(m.in_scope("ci-macos", "scripts/ci-windows-msvc.cmd"))
         self.assertFalse(m.in_scope("ci-macos", "scripts/devices-test.sh"))
@@ -421,6 +426,8 @@ class Reuse(unittest.TestCase):
                 self.keys.extend([cas, git, f"pionc-prebuilt-{os_name}-{arch}-{'d'*40}-v1"])
             self.files.append(dict(id=i, name=f"c-suite-passed-pr7-{os_name}", expired=False, size_in_bytes=99))
             self.proofs[str(i)] = [self.tree, key, cas, git]
+        self.keys.append("cc-v1-Linux-0123456789abcdef")
+        self.proofs["0"].append(self.keys[-1])
         self.created = self.now
         self.accessed = self.now
 
@@ -467,6 +474,13 @@ class Reuse(unittest.TestCase):
         # Invalid hex in 5th line rejected.
         self.proofs["1"][4] = "not-a-hex"
         self.assertEqual(self.skipped(), {"linux"})
+
+    def test_new_compiled_c_is_stored(self):
+        for line in ("", "cc-v1-Linux-" + "a" * 16, "cc-v1-macOS-0123456789abcdef"):
+            self.proofs["0"][-1] = line
+            self.assertEqual(self.skipped(), {"macos", "windows"})
+        self.proofs["0"].pop()  # a run from before there was such a line
+        self.assertEqual(self.skipped(), {"macos", "windows"})
 
     def test_fork(self):
         for repo in (self.pr["head"]["repo"], self.run["head_repository"]):

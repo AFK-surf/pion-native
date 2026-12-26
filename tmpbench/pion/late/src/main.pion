@@ -1,0 +1,102 @@
+///| One task computes and never waits. After each `--every` microseconds it sends a word to the next of `--others` tasks,
+///| which only note how long it was on its way. Prints the median, the 99th of 100 and the longest, in microseconds.
+
+import "aio"
+
+fn work(seed : UInt64, times : Int) -> UInt64 {
+  let mut x = seed
+  let mut acc = 0UL
+  for _ in 0..<times {
+    x = x * 6364136223846793005UL + 1442695040888963407UL
+    acc = acc ^ (x >> 29)
+  }
+  acc
+}
+
+fn hears(io : aio::Io, ch : Channel[Int64]) -> ImmArray[Int64] {
+  let all : Array[Int64] = []
+  while io.take(ch) is Ok(Some(sent)) {
+    all.push(clock_monotonic_us() - sent)
+  }
+  ImmArray::from_array(all)
+}
+
+fn computes(io : aio::Io, chs : ImmArray[Channel[Int64]], words : Int, every : Int64) -> UInt64 {
+  let mut acc = 0UL
+  let mut next = clock_monotonic_us() + every
+  for i in 0..<words {
+    while clock_monotonic_us() < next {
+      acc = acc ^ work(acc + 1UL, 100)
+    }
+    let now = clock_monotonic_us()
+    next = now + every
+    if io.put(chs[i % chs.length()], now) is Err(_) {
+      break
+    }
+  }
+  for i in 0..<chs.length() {
+    chs[i].close()
+  }
+  acc
+}
+
+fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
+  let words = arg(args, "--words", 1000)
+  let others = arg(args, "--others", 1)
+  let every = arg(args, "--every", 100).to_int64()
+  let io = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=others + 1, cores=cores(args))?
+  let made : Array[Channel[Int64]] = []
+  for _ in 0..<others {
+    made.push(Channel::new(256))
+  }
+  let chs = ImmArray::from_array(made)
+  let late = io.group(fn(g) -> Result[Array[Int64], aio::IoError] {
+    let results : Array[aio::Future[ImmArray[Int64]]] = []
+    for i in 0..<others {
+      let ch = chs[i]
+      results.push(io.concurrent(g, fn() { hears(io, ch) })?)
+    }
+    let _ = io.concurrent(g, fn() { computes(io, chs, words, every) })?
+    let all : Array[Int64] = []
+    for r in results {
+      let x = io.wait(r)
+      for i in 0..<x.length() {
+        all.push(x[i])
+      }
+    }
+    Ok(all)
+  })?
+  late.sort()
+  let n = late.length()
+  if n != words {
+    panic("only " + n.to_string() + " words")
+  }
+  io_println(world, "late: median \{late[n / 2]} us, 99% \{late[n * 99 / 100]} us, longest \{late[n - 1]} us")
+  io.shutdown()
+}
+
+/// The value of `--name=N`, or `other`.
+fn arg(args : Array[String], name : String, other : Int) -> Int {
+  for a in args {
+    let kv = a.split("=")
+    if kv.length() == 2 && kv[0] == name {
+      return kv[1].to_int().unwrap_or(other)
+    }
+  }
+  other
+}
+
+/// `--st`: one core, `--mt`: all of them.
+fn cores(args : Array[String]) -> Int {
+  if args.contains("--mt") { 0 } else { 1 }
+}
+
+pub fn main(world : World) -> Int {
+  match run(world, args_get(world)) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "error: " + e.message())
+      1
+    }
+  }
+}

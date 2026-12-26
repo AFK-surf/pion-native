@@ -1,0 +1,459 @@
+// The Pion side of the package, on `Fake`: no `World`, no threads, no kernel. What the real implementations do is
+// tested by native/pion_aio_test.c and, through this same interface, by e2e/threads.
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn must[T](r : Result[T, IoError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn refused[T](r : Result[T, IoError], want : IoError, what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": expected " + want.message())
+    Err(e) => expect(e == want, what + ": expected " + want.message() + ", got " + e.message())
+  }
+}
+
+fn text(s : String) -> Bytes {
+  s.to_bytes()
+}
+
+// The service of the README, one connection.
+fn echo(io : Io, c : Conn) -> Unit {
+  let buf = Bytes::new(4096)
+  while io.recv(c, buf) is Ok(n) && n > 0 {
+    if io.send(c, buf, len=n) is Err(_) {
+      break
+    }
+  }
+}
+
+fn accept_all(io : Io, l : Listener) -> IoError {
+  while true {
+    match io.accept(l) {
+      Ok(c) => echo(io, c)
+      Err(e) => {
+        if !e.busy() || io.sleep(50L) is Err(_) {
+          return e
+        }
+      }
+    }
+  }
+  Closed
+}
+
+fn echo_batch(io : Io, l : Listener, ops : Int) -> Result[Unit, IoError] {
+  let b = io.batch(ops~)?
+  let why = echo_loop(io, b, l)
+  b.close()
+  why
+}
+
+// Ends with the listener, once the clients it has are served.
+fn echo_loop(io : Io, b : Batch, l : Listener) -> Result[Unit, IoError] {
+  let mut why : Result[Unit, IoError] = Ok(())
+  let _ = b.accept(l)?
+  while b.pending() > 0 {
+    for d in b.wait()? {
+      match d.event {
+        Accepted(_, Ok(c)) => {
+          if b.buf() is Ok(buf) {
+            let _ = b.recv(c, move buf)
+          }
+          let _ = b.accept(l)?
+        }
+        Accepted(_, Err(e)) => {
+          if e.busy() {
+            let _ = b.timer(50L)?
+          } else {
+            why = Err(e)
+          }
+        }
+        Elapsed(_) => {
+          let _ = b.accept(l)?
+        }
+        Received(c, buf, Ok(n)) if n > 0 => {
+          let _ = b.send(c, move buf, len=n)
+        }
+        Sent(c, buf, Ok(_)) => {
+          let _ = b.recv(c, move buf)
+        }
+        Received(_, buf, _) => b.free(move buf)
+        Sent(_, buf, _) => b.free(move buf)
+        _ => ()
+      }
+    }
+  }
+  why
+}
+
+// The same with a standing receive for each client. It runs ahead of the answers, so the end of a client may come while
+// some are still under way: they keep the connection open.
+fn echo_all(io : Io, l : Listener, ops : Int) -> Result[Unit, IoError] {
+  let b = io.batch(ops~)?
+  let _ = b.accept(l)?
+  let mut why : Result[Unit, IoError] = Ok(())
+  while b.pending() > 0 {
+    for d in b.wait()? {
+      match d.event {
+        Accepted(_, Ok(c)) => {
+          let _ = b.recv_all(c)
+          let _ = b.accept(l)?
+        }
+        Accepted(_, Err(e)) => {
+          if e.busy() {
+            let _ = b.timer(50L)?
+          } else {
+            why = Err(e)
+          }
+        }
+        Elapsed(_) => {
+          let _ = b.accept(l)?
+        }
+        Received(c, buf, Ok(n)) if n > 0 => {
+          if b.send(c, move buf, len=n) is Err(_) {
+            io.close(c)
+          }
+        }
+        Received(_, _, _) => ()
+        Sent(c, buf, r) => {
+          b.free(move buf)
+          if r is Err(_) {
+            io.close(c)
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  b.close()
+  why
+}
+
+// Three clients: one speaks in pieces, one is lost in the middle, one can take only two bytes; and between them the
+// machine is out of descriptors once. A service must outlive all of it.
+fn clients(f : Fake) -> (Array[Conn], Listener) {
+  let a = f.conn([Data(text("he")), Data(text("llo")), Data(text("!"))])
+  let b = f.conn([Data(text("abc")), Fails(Os(104))])
+  let c = f.conn([Data(text("abc")), Data(text("def"))], send_limit=2)
+  let l = f.listener([Ok(a), Err(Os(24)), Ok(b), Ok(c)])
+  ([a, b, c], l)
+}
+
+fn check_clients(f : Fake, conns : Array[Conn], what : String) -> Unit {
+  expect(f.sent(conns[0]).to_string() == "hello!", what + ": all pieces come back")
+  expect(f.sent(conns[1]).to_string() == "abc", what + ": up to the lost connection")
+  expect(f.sent(conns[2]).to_string() == "ab", what + ": up to the limit")
+  for c in conns {
+    expect(!f.is_open(c), what + ": every connection is closed")
+  }
+}
+
+test "a service outlives failing clients and a full machine" {
+  let f = Fake::new()
+  let io = f.io()
+  let (conns, l) = clients(f)
+  expect(accept_all(io, l) == Closed, "ends with the listener")
+  check_clients(f, conns, "direct")
+  must(io.shutdown(), "shutdown")
+}
+
+test "the same service in a batch, whatever finishes first" {
+  for order in [[], [1, 0], [2, 1, 0], [5, 4, 3, 2, 1, 0], [3, 1, 6, 0, 2]] {
+    let f = Fake::new(order~)
+    let io = f.io()
+    let (conns, l) = clients(f)
+    refused(echo_batch(io, l, 16), Closed, "ends with the listener")
+    check_clients(f, conns, "batch")
+    must(io.shutdown(), "shutdown")
+  }
+}
+
+test "the same service with standing receives" {
+  for ops in [4, 16] {
+    for order in [[], [1, 0], [2, 1, 0], [5, 4, 3, 2, 1, 0], [3, 1, 6, 0, 2]] {
+      let f = Fake::new(order~)
+      let io = f.io()
+      let (conns, l) = clients(f)
+      refused(echo_all(io, l, ops), Closed, "ends with the listener")
+      check_clients(f, conns, "standing")
+      must(io.shutdown(), "shutdown")
+    }
+  }
+}
+
+fn one(b : Batch) -> Done {
+  let all = must(b.wait(), "wait")
+  expect(all.length() == 1, "one event, not " + all.length().to_string())
+  all[0]
+}
+
+test "a standing receive: what it lends, when it pauses and how it ends" {
+  let f = Fake::new()
+  let io = f.io()
+  let c = f.conn([Data(text("ab")), Data(text("cd")), Data(text("ef"))])
+  let b = must(io.batch(ops=2), "batch")
+  let op = must(b.recv_all(c, tag=7L), "recv_all")
+  refused(b.recv_all(c), Invalid, "a second one")
+  refused(b.recv(c, must(b.buf(), "buf")), Invalid, "a plain one behind it")
+  let held : Array[Buf] = []
+  for want in ["ab", "cd"] {
+    let d = one(b)
+    expect(d.op.h == op.h && d.tag == 7L, "every piece says whose it is")
+    expect(b.pending() == 1, "it goes on")
+    match d.event {
+      Received(from, buf, Ok(2)) => {
+        let out = Bytes::new(2)
+        must(b.copy_out(buf, 2, out), "copy")
+        expect(from == c && out.to_string() == want, "in order")
+        held.push(buf)
+      }
+      _ => panic("not a piece")
+    }
+  }
+  refused(b.wait(), Full, "no buffer is left, and nothing else can end")
+  expect(must(b.wait(timeout_ms=0L), "wait").is_empty(), "with a limit it is just late")
+  b.free(held[0])
+  b.free(held[0]) // the second time does nothing
+  refused(b.copy_out(held[0], 1, Bytes::new(1)), StaleBuffer, "given back")
+  match one(b).event {
+    Received(_, buf, Ok(2)) => b.free(move buf)
+    _ => panic("it goes on")
+  }
+  match one(b).event {
+    Received(_, buf, Ok(0)) => {
+      refused(b.copy_out(buf, 1, Bytes::new(1)), StaleBuffer, "the last event has no buffer")
+      refused(b.send(c, buf), StaleBuffer, "nor one to send")
+      b.free(move buf)
+    }
+    _ => panic("the peer finished")
+  }
+  expect(b.pending() == 0, "over")
+  let _ = must(b.buf(), "the buffer that was free is still the only one")
+  refused(b.buf(), Full, "one is held")
+  b.close()
+  must(io.shutdown(), "shutdown")
+}
+
+test "a batch reports in the scripted order, with the caller's tags" {
+  let f = Fake::new(order=[2, 0, 1])
+  let io = f.io()
+  let file = f.file(text("0123456789"))
+  let b = must(io.batch(ops=3), "batch")
+  for i in 0L..<3L {
+    let _ = must(b.read_at(file, i * 3L, must(b.buf(), "buf"), len=3, tag=100L + i), "read")
+  }
+  refused(b.buf(), Full, "no fourth buffer")
+  expect(b.pending() == 3, "three under way")
+  let seen = StringBuilder::new()
+  while b.pending() > 0 {
+    for d in must(b.wait(), "wait") {
+      match d.event {
+        Read(h, at, buf, Ok(n)) => {
+          let out = Bytes::new(3)
+          must(b.copy_out(buf, n, out), "copy")
+          expect(h == file && d.tag == 100L + at / 3L, "event belongs to its operation")
+          seen.write_string(out.to_string() + ";")
+          b.free(move buf)
+        }
+        _ => panic("not a read")
+      }
+    }
+  }
+  let got = seen.to_string()
+  expect(got == "678;012;345;", "order: " + got)
+  expect(must(b.wait(), "idle").is_empty(), "nothing under way: no waiting")
+  b.close()
+  must(io.shutdown(), "shutdown")
+}
+
+test "a failed operation gives its buffer back" {
+  let f = Fake::new()
+  let io = f.io()
+  let file = f.file(text("0123456789"), bad_at=4L)
+  let b = must(io.batch(ops=1), "batch")
+  for _ in 0..<3 {
+    let _ = must(b.read_at(file, 2L, must(b.buf(), "buffer is back"), len=4), "read")
+    for d in must(b.wait(), "wait") {
+      match d.event {
+        Read(_, _, buf, Err(Os(5))) => b.free(move buf)
+        _ => panic("expected the bad sector")
+      }
+    }
+  }
+  b.close()
+  let part = Bytes::new(4)
+  expect(must(io.read_at(file, 0L, part), "before the bad byte") == 4, "four bytes")
+  refused(io.read_at(file, 4L, part), Os(5), "on the bad byte")
+  must(io.shutdown(), "shutdown")
+}
+
+test "parts of buffers" {
+  let f = Fake::new()
+  let io = f.io()
+  let c = f.conn([Data(text("abc")), Data(text("def"))])
+  let buf = text("........")
+  expect(must(io.recv(c, buf, from=2), "recv") == 3, "one piece")
+  expect(must(io.recv(c, buf, from=5, len=2), "recv") == 2, "only as much as there is room")
+  expect(buf.to_string() == "..abcde.", "into its place: " + buf.to_string())
+  must(io.send(c, buf, from=3, len=2), "send")
+  expect(f.sent(c).to_string() == "bc", "only that part")
+  for bad in [(-1, 1), (0, 9), (8, 1), (8, -1), (3, 6), (0, 0)] {
+    let (from, len) = bad
+    refused(io.recv(c, buf, from~, len~), Invalid, "recv outside")
+    refused(io.send(c, buf, from~, len~), Invalid, "send outside")
+  }
+  let file = f.file(text("0123456789"))
+  must(io.write_at(file, 8L, text("xABCDy"), from=1, len=4), "write")
+  expect(f.content(file).to_string() == "01234567ABCD", "written past the end")
+  expect(must(io.size(file), "size") == 12L, "size")
+  must(io.sync(file), "sync")
+  expect(must(io.read_at(file, 10L, buf, from=1), "read") == 2, "short only at the end")
+  expect(buf.to_string() == ".CDbcde.", "read into its place")
+  expect(must(io.read_at(file, 12L, buf), "read") == 0, "end")
+  let b = must(io.batch(ops=2, buf_size=8), "batch")
+  let x = must(b.buf(), "buf")
+  must(b.copy_in(x, text("0123"), from=1, len=2, to=3), "copy in")
+  let out = Bytes::new(4)
+  must(b.copy_out(x, 2, out, from=3, to=1), "copy out")
+  expect(out[1] == 49.to_byte() && out[2] == 50.to_byte(), "copied")
+  refused(b.copy_in(x, text("012345678")), Invalid, "larger than the buffer")
+  refused(b.copy_out(x, 5, out), Invalid, "larger than the target")
+  refused(b.copy_out(x, 2, out, from=7), Invalid, "past the end of the buffer")
+  b.free(move x)
+  b.close()
+  must(io.shutdown(), "shutdown")
+}
+
+fn first_byte(io : Io, l : Listener) -> Result[Byte, IoError] {
+  let c = io.accept(l)?
+  let buf = Bytes::new(1)
+  let n = io.recv(c, buf)? // closes the connection when it fails, too
+  if n == 0 { Err(Invalid) } else { Ok(buf[0]) }
+}
+
+fn begin(io : Io, b : Batch, l : Listener) -> Result[Op, IoError] {
+  b.recv(io.accept(l)?, b.buf()?)
+}
+
+fn answer(f : Fake, b : Batch, c : Conn) -> Unit {
+  match one(b).event {
+    Received(mine, buf, Ok(1)) => {
+      expect(f.is_open(c), "in the event")
+      must(f.io().send(mine, text("ok")), "send")
+      b.free(move buf)
+    }
+    _ => panic("expected a byte")
+  }
+}
+
+test "what nobody has any more is closed" {
+  let f = Fake::new()
+  let io = f.io()
+  let conns = []
+  for script in [[Data(text("a"))], [Fails(Os(104))], [], [Hangs], [Data(text("b")), Data(text("c"))]] {
+    conns.push(f.conn(script))
+  }
+  let l = f.listener([Ok(conns[0]), Ok(conns[1]), Ok(conns[2]), Ok(conns[3]), Ok(conns[4])])
+  expect(must(first_byte(io, l), "first") == b'a', "the byte")
+  refused(first_byte(io, l), Os(104), "a lost client")
+  refused(first_byte(io, l), Invalid, "an early return")
+  for i in 0..<3 {
+    expect(!f.is_open(conns[i]), "closed by itself")
+  }
+  // A list keeps one open, and closing it by hand is for everybody.
+  let kept = [must(io.accept(l), "accept")]
+  expect(f.is_open(conns[3]), "in a list")
+  let again = kept[0]
+  io.close(again)
+  expect(!f.is_open(conns[3]), "closed by hand")
+  refused(io.send(kept[0], text("x")), Closed, "for everybody")
+  kept.clear()
+  // An operation and its event keep it open.
+  let b = must(io.batch(ops=2), "batch")
+  let _ = must(begin(io, b, l), "start")
+  expect(f.is_open(conns[4]), "under way")
+  answer(f, b, conns[4])
+  expect(!f.is_open(conns[4]), "after the event")
+  expect(f.sent(conns[4]).to_string() == "ok", "what was sent can still be asked for")
+  b.close()
+  must(io.shutdown(), "shutdown")
+}
+
+test "limits, closed handles and a silent peer" {
+  let f = Fake::new()
+  let io = f.io()
+  let buf = Bytes::new(8)
+  let c = f.conn([Hangs])
+  refused(io.recv(c, buf, timeout_ms=30L), TimedOut, "silent peer")
+  io.close(c)
+  refused(io.recv(c, buf), Closed, "closed")
+  refused(io.send(c, buf), Closed, "closed")
+  io.close(c)
+  let b = must(io.batch(ops=2), "batch")
+  let quiet = f.conn([Hangs])
+  let op = must(b.recv(quiet, must(b.buf(), "buf"), tag=7L), "recv")
+  expect(must(b.wait(timeout_ms=5L), "wait").is_empty(), "the time is over")
+  b.cancel(op)
+  let ended = must(b.wait(), "wait")
+  expect(ended.length() == 1, "one event")
+  for d in ended {
+    expect(d.tag == 7L, "tag")
+    match d.event {
+      Received(_, buf, Err(Canceled)) => b.free(move buf)
+      _ => panic("expected Canceled")
+    }
+  }
+  refused(b.recv(c, must(b.buf(), "buf")), Closed, "closed handle in a batch")
+  let one = must(b.buf(), "the refused operation gave its buffer back")
+  b.free(move one)
+  b.close()
+  refused(b.buf(), Closed, "closed batch")
+  must(io.shutdown(), "shutdown")
+  refused(io.check(), Closed, "after shutdown")
+}
+
+test "a buffer belongs to one batch" {
+  let f = Fake::new()
+  let io = f.io()
+  let c = f.conn([Data(text("abc"))])
+  let one = must(io.batch(ops=1), "batch")
+  let two = must(io.batch(ops=1), "batch")
+  refused(two.recv(c, must(one.buf(), "buf")), StaleBuffer, "buffer of another batch")
+  one.close()
+  two.close()
+  must(io.shutdown(), "shutdown")
+}
+
+test "without a World nothing runs side by side, and `concurrent` says so" {
+  let f = Fake::new()
+  let io = f.io()
+  let n = io.group(fn(g) {
+    refused(io.concurrent(g, fn() { 1 }), NoConcurrency, "concurrent")
+    let a = io.async(g, fn() { 20 })
+    let b = io.async(g, fn() { 22 })
+    expect(io.wait(a) == 20, "a result may be asked for again")
+    io.wait(a) + io.cancel(b)
+  })
+  expect(n == 42, "async ran both")
+  expect(must(io.blocking(fn() { 7 }), "blocking") == 7, "blocking")
+  let info = io.info()
+  expect(info.backend == Scripted, "backend")
+  must(io.shutdown(), "shutdown")
+}
+
+test "which errors pass by themselves" {
+  for e in [Full, NoConcurrency, Os(11), Os(12), Os(23), Os(24), Os(105)] {
+    expect(e.busy(), e.message())
+  }
+  for e in [Canceled, Closed, TimedOut, Stuck, StaleBuffer, Invalid, Os(9), Os(104)] {
+    expect(!e.busy(), e.message())
+  }
+}

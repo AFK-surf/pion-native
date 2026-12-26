@@ -1,0 +1,46 @@
+diff --git a/src/queue_ping_pong_native.zig b/src/queue_ping_pong_native.zig
+index 269b12e..4385517 100644
+--- a/src/queue_ping_pong_native.zig
++++ b/src/queue_ping_pong_native.zig
+@@ -17,12 +17,12 @@ const Context = struct {
+ 
+ fn taskA(ctx: *Context) zio.Cancelable!void {
+     ctx.a_to_b.send(0) catch |err| switch (err) {
+-        error.ChannelClosed => return,
++        error.Closed => return,
+         error.Canceled => return error.Canceled,
+     };
+     while (true) {
+         const val = ctx.b_to_a.receive() catch |err| switch (err) {
+-            error.ChannelClosed => return,
++            error.Closed => return,
+             error.Canceled => return error.Canceled,
+         };
+         const next = val + 1;
+@@ -31,7 +31,7 @@ fn taskA(ctx: *Context) zio.Cancelable!void {
+             return;
+         }
+         ctx.a_to_b.send(next) catch |err| switch (err) {
+-            error.ChannelClosed => return,
++            error.Closed => return,
+             error.Canceled => return error.Canceled,
+         };
+     }
+@@ -40,7 +40,7 @@ fn taskA(ctx: *Context) zio.Cancelable!void {
+ fn taskB(ctx: *Context) zio.Cancelable!void {
+     while (true) {
+         const val = ctx.a_to_b.receive() catch |err| switch (err) {
+-            error.ChannelClosed => return,
++            error.Closed => return,
+             error.Canceled => return error.Canceled,
+         };
+         const next = val + 1;
+@@ -49,7 +49,7 @@ fn taskB(ctx: *Context) zio.Cancelable!void {
+             return;
+         }
+         ctx.b_to_a.send(next) catch |err| switch (err) {
+-            error.ChannelClosed => return,
++            error.Closed => return,
+             error.Canceled => return error.Canceled,
+         };
+     }

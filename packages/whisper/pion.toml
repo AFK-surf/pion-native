@@ -10,24 +10,31 @@ fs = { std = true }
 ioerr = { std = true }
 os = { std = true }
 
+# -O2, since every byte of a model is hashed before the engine gets any, and a model has up to 3 GB. Where a package names
+# no level, `pionc` builds its C with none (`--release`: for size). A Xeon 8573C then took 3.7 s for each 32 MB, not 0.02.
 [link.linux]
 c_sources = ["native/pion_whisper.c"]
+cc_flags = ["-O2"]
 libs = ["whisper_engine", "pthread"]
 
 [link.macos]
 c_sources = ["native/pion_whisper.c"]
+cc_flags = ["-O2"]
 libs = ["whisper_engine"]
 
 [link.ios]
 c_sources = ["native/pion_whisper.c"]
+cc_flags = ["-O2"]
 libs = ["whisper_engine"]
 
 [link.android]
 c_sources = ["native/pion_whisper.c"]
+cc_flags = ["-O2"]
 libs = ["whisper_engine"]
 
 [link.windows]
 c_sources = ["native/pion_whisper.c"]
+cc_flags = ["-O2"]
 libs = ["whisper_engine"]
 
 # The engine for each system (whisper.cpp, engine/README.md): `pionc` loads it down, checks it and puts it beside the

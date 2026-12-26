@@ -152,8 +152,7 @@ static void *s_main(void *p) {
 }
 static void s_go(sends *s) {
   if (s->kind == FIBER) {
-    void *cell = s;
-    s->id = pion_aio_task_start(s->io, (void *)(uintptr_t)s_run, &cell, NULL, 0);
+    s->id = pion_aio_task_start(s->io, (void *)(uintptr_t)s_run, s, NULL, 0);
     CHECK(s->id > 0);
     return;
   }

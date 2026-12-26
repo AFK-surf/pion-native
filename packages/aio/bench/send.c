@@ -49,9 +49,8 @@ int main(int c, char **v) {
   conn = must(pion_aio_connect(io, "127.0.0.1", 9, ntohs(a.sin_port), -1), "connect");
   if (c > 6) __wrap_pion_chan_send(lock = __wrap_pion_chan_new(1, 0), 1);
   int64_t from = now_ns();
-  void *none = 0;
   must(pion_aio_group_enter(io), "group");
-  for (int i = 0; i < tasks; i++) must(pion_aio_task_start(io, (void *)(uintptr_t)task, &none, 0, 0), "task");
+  for (int i = 0; i < tasks; i++) must(pion_aio_task_start(io, (void *)(uintptr_t)task, NULL, NULL, 0), "task");
   pion_aio_group_exit();
   double us = (double)(now_ns() - from) / 1e3 / tasks / sends;
   pion_aio_close(io, conn);

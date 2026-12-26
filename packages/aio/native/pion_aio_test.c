@@ -135,8 +135,16 @@ void pion_rc_freeze(void *o);
 void pion_rc_inc(void *o);
 void pion_rc_dec(void *o);
 static _Thread_local unsigned t_enters, t_freezes, t_at_freeze;
+static _Thread_local void *t_frozen;
 void pion_enter_mt(void) { t_enters++; }
-void pion_rc_freeze(void *o) { (void)o; t_freezes++; t_at_freeze = t_enters; }
+static void *_Atomic g_slowly; /* what is done with the counts of this closure takes long (`test_kept_first`) */
+static _Atomic int g_appeared; /* its task has begun */
+static void slowly(const void *o) {
+  if (!o || atomic_load(&g_slowly) != o) return;
+  for (int i = 0; i < 20 && !atomic_load(&g_appeared); i++) nap(1);
+  IS(atomic_load(&g_appeared), 0);
+}
+void pion_rc_freeze(void *o) { slowly(o); t_frozen = o; t_freezes++; t_at_freeze = t_enters; }
 void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *)) { /* a handle, a `Future`, or a channel */
   made *m = calloc(1, sizeof *m + size);
   CHECK(m && (tag == 8 || ((size == 8 || size == 32) && tag == 4)));
@@ -161,7 +169,7 @@ static void count_by(void *o, int by) {
 }
 void *pion_alloc_uninit(uint32_t size, uint16_t tag, void (*drop)(void *));
 void *pion_alloc_uninit(uint32_t size, uint16_t tag, void (*drop)(void *)) { return memset(pion_alloc(size, tag, drop), 0xA5, size); }
-void pion_rc_inc(void *o) { count_by(o, 1); }
+void pion_rc_inc(void *o) { slowly(o); count_by(o, 1); }
 static void (*_Atomic g_on_dec)(void); /* letting go of something may take its time */
 void pion_rc_dec(void *o) {
   void (*f)(void) = atomic_load(&g_on_dec);
@@ -1304,7 +1312,6 @@ static void count_start(void *p) { (*(int *)p)++; }
  * closure holds, not who the caller is. */
 static void test_start(int64_t io) {
   work w = {.io = io};
-  void *cell = &w;
   int handles = pion_aio_test_open_handles();
   IS(pion_aio_group_enter(io), 0);
   for (int left = 0; left < 4; left++) {
@@ -1312,7 +1319,7 @@ static void test_start(int64_t io) {
     for (int i = 0; i < 100; i++) {
       w.ran = 0;
       w.go = 0;
-      int64_t t = pion_aio_task_start(io, (void *)(uintptr_t)work_run, &cell, NULL, 0);
+      int64_t t = pion_aio_task_start(io, (void *)(uintptr_t)work_run, &w, NULL, 0);
       if (i >= left) IS(t, -EAGAIN);
       else {
         CHECK(t > 0);
@@ -1324,14 +1331,13 @@ static void test_start(int64_t io) {
     }
   }
   int ran = 0;
-  cell = &ran;
   pion_aio_test_threads_left(0);
-  IS(pion_aio_start(io, (void *)(uintptr_t)count_start, &cell), -EAGAIN);
-  CHECK(cell == &ran);
+  IS(pion_aio_start(io, (void *)(uintptr_t)count_start, &ran), -EAGAIN);
   IS(ran, 0);
   pion_aio_test_threads_left(-1);
-  IS(pion_aio_start(io, (void *)(uintptr_t)count_start, &cell), 0);
-  CHECK(cell == &ran);
+  t_frozen = NULL;
+  IS(pion_aio_start(io, (void *)(uintptr_t)count_start, &ran), 0);
+  CHECK(t_frozen == &ran);
   pion_aio_group_exit();
   IS(ran, 1);
   IS(g_held, 0);
@@ -1357,10 +1363,9 @@ static void test_shutdown_closures(void) {
     keeper *k = pion_alloc(sizeof *k, 8, keeper_gone);
     k->l = own(l);
     k->io = io;
-    void *cell = k;
     atomic_store(&g_kept, 0);
     IS(pion_aio_group_enter(io), 0);
-    int64_t t = pion_aio_task_start(io, (void *)(uintptr_t)keeper_run, &cell, NULL, 0);
+    int64_t t = pion_aio_task_start(io, (void *)(uintptr_t)keeper_run, k, NULL, 0);
     CHECK(t > 0);
     pion_rc_dec(k);
     atomic_store(&k->go, 1);
@@ -1382,13 +1387,43 @@ static void test_room_behind(void) {
   int64_t io = io_open(1);
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i < 50; i++) {
-    void *cell = pion_alloc(8, 8, slowly_gone);
-    int64_t t = pion_aio_task_start(io, (void *)(uintptr_t)nothing_run, &cell, NULL, 0);
+    void *closure = pion_alloc(8, 8, slowly_gone);
+    int64_t t = pion_aio_task_start(io, (void *)(uintptr_t)nothing_run, closure, NULL, 0);
     IS(t > 0 ? 0 : t, 0);
-    pion_rc_dec(cell);
+    pion_rc_dec(closure);
     pion_aio_task_wait(t);
   }
   pion_aio_group_exit();
+  IS(pion_aio_shutdown(io), 0);
+}
+/* A task has its own reference, and its closure is frozen if another thread may take it, before it can begin. So nothing goes
+ * wrong when both take long, or when the task is over before `pion_aio_task_start` is back: more start here than may wait to
+ * begin (`AHEAD`). */
+static void comes_run(void *p) { (void)p; atomic_store(&g_appeared, 1); }
+static void says_gone(void *p) { ++**(_Atomic int **)p; }
+static void test_kept_first(int64_t io) { /* which is its own */
+  static _Atomic int gone[200];
+  CHECK(io > 0);
+  int closure = 0;
+  int n = pion_aio_backend(io) == PION_AIO_FIBERS ? 200 : 4; /* only fibers have an AHEAD, others take a thread each */
+  IS(pion_aio_group_enter(io), 0);
+  atomic_store(&g_appeared, 0);
+  atomic_store(&g_slowly, &closure);
+  int64_t t = pion_aio_task_start(io, (void *)(uintptr_t)comes_run, &closure, NULL, 0);
+  IS(t > 0 ? 0 : t, 0);
+  atomic_store(&g_slowly, NULL);
+  for (int i = 0; i < n; i++) {
+    _Atomic int **mine = pion_alloc(sizeof *mine, 8, says_gone);
+    gone[i] = 0;
+    *mine = &gone[i];
+    t = pion_aio_task_start(io, (void *)(uintptr_t)nothing_run, mine, NULL, 0);
+    IS(t > 0 ? 0 : t, 0);
+    IS(gone[i], 0);
+    pion_rc_dec(mine);
+  }
+  pion_aio_group_exit();
+  IS(g_appeared, 1);
+  for (int i = 0; i < n; i++) IS(gone[i], 1);
   IS(pion_aio_shutdown(io), 0);
 }
 /* What a task returned is there for everybody who waited for its end, whatever they are, and goes with the last `Future`. */
@@ -1408,10 +1443,9 @@ static void awaits_run(void *p) {
 }
 static void *awaits_main(void *p) { awaits_run(p); return NULL; }
 static void *awaits_elsewhere(void *p) { /* as a task of another Io */
-  void *cell = p;
   int64_t io = pion_aio_open(g_mode, 4);
   IS(pion_aio_group_enter(io), 0);
-  CHECK(pion_aio_task_start(io, (void *)(uintptr_t)awaits_run, &cell, NULL, 0) > 0);
+  CHECK(pion_aio_task_start(io, (void *)(uintptr_t)awaits_run, p, NULL, 0) > 0);
   pion_aio_group_exit();
   IS(pion_aio_shutdown(io), 0);
   return NULL;
@@ -1420,22 +1454,18 @@ static void test_future(int64_t io) {
   for (int round = 0; round < 6; round++) {
     returns r = {.io = io};
     awaits a[8];
-    void *cell = &r;
     pthread_t t[4];
     int early = round & 1;
     g_gone = 0;
     IS(pion_aio_group_enter(io), 0);
-    r.id = pion_aio_task_start(io, (void *)(uintptr_t)returns_run, &cell, r.place, 0);
+    r.id = pion_aio_task_start(io, (void *)(uintptr_t)returns_run, &r, r.place, 0);
     CHECK(r.id > 0);
     void *f = r.place[0];
     IS(*(int64_t *)f, r.id);
     if (early) { r.go = 1; pion_aio_task_wait(r.id); }
     for (int i = 0; i < 8; i++) a[i] = (awaits){.of = &r};
     for (int i = 0; i < 4; i++) CHECK(!pthread_create(&t[i], NULL, i & 1 ? awaits_elsewhere : awaits_main, &a[i]));
-    for (int i = 4; i < 8; i++) {
-      cell = &a[i];
-      CHECK(pion_aio_task_start(io, (void *)(uintptr_t)awaits_run, &cell, NULL, 0) > 0);
-    }
+    for (int i = 4; i < 8; i++) CHECK(pion_aio_task_start(io, (void *)(uintptr_t)awaits_run, &a[i], NULL, 0) > 0);
     for (int i = 0; i < 10; i++) IS(pion_aio_sleep(io, 1), 0);
     if (!early) for (int i = 0; i < 8; i++) IS(a[i].saw, 0);
     r.go = 1;
@@ -3281,6 +3311,7 @@ static void test_backend(void) {
   if (mode != PION_AIO_SINGLE) {
     RUN(test_shutdown_closures());
     RUN(test_room_behind());
+    RUN(test_kept_first(io_open(1000)));
     RUN(test_stubborn());
     RUN(test_other_io());
   }

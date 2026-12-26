@@ -13,8 +13,8 @@ extern "C" fn pion_aio_shutdown(io : Int64) -> Int
 extern "C" fn pion_aio_group_enter(io : Int64) -> Int
 extern "C" fn pion_aio_group_exit() -> Unit
 extern "C" fn pion_aio_group_cancel(io : Int64) -> Int
-extern "C" fn pion_aio_task_start(io : Int64, run : Ptr, cell : Ptr, place : Ptr, waits : Int) -> Int64
-extern "C" fn pion_aio_start(io : Int64, run : Ptr, cell : Ptr) -> Int
+extern "C" fn pion_aio_task_start(io : Int64, run : Ptr, f : () -> Unit, place : Ptr, waits : Int) -> Int64
+extern "C" fn pion_aio_start(io : Int64, run : Ptr, f : () -> Unit) -> Int
 extern "C" fn pion_aio_task_run(f : () -> Unit) -> Unit { f() }
 extern "C" fn pion_aio_task_wait(task : Int64) -> Unit
 extern "C" fn pion_aio_task_cancel(task : Int64) -> Unit
@@ -340,14 +340,10 @@ pub fn Io::group[R](self : Io, body : (Option[Scope]) -> R) -> R {
 fn with_result[T](io : Int64, move f : () -> T, waits : Bool) -> Result[Future[T], IoError] {
   // C puts the task's own `Future` first (and so knows the order of its fields); what `f` returned comes second, and the task's then holds it.
   let place : Array[Option[Future[T]]] = [None, None]
-  // C takes no closure, only the address of a place that holds one.
-  let cell : Array[() -> Unit] = [
-    fn() -> Unit { place[1] = Some(Future::{ task: 0L, made: None, value: Some((move f)()) }) },
-  ]
+  let run = fn() -> Unit { place[1] = Some(Future::{ task: 0L, made: None, value: Some((move f)()) }) }
   let r = unsafe {
-    pion_aio_task_start(io, c_fn_ptr(pion_aio_task_run), array_data_ptr(cell), array_data_ptr(place), if waits { 1 } else { 0 })
+    pion_aio_task_start(io, c_fn_ptr(pion_aio_task_run), run, array_data_ptr(place), if waits { 1 } else { 0 })
   }
-  let _ = cell.length()
   let _ = handle(r)?
   Ok(taken(place[0]))
 }
@@ -358,8 +354,7 @@ pub fn Io::start(self : Io, g : Option[Scope], move f : () -> Unit) -> Result[Un
   if g is None {
     return Err(NoConcurrency)
   }
-  let cell = [f]
-  nothing(unsafe { pion_aio_start(self.h, c_fn_ptr(pion_aio_task_run), array_data_ptr(cell)) })
+  nothing(unsafe { pion_aio_start(self.h, c_fn_ptr(pion_aio_task_run), f) })
 }
 
 /// Runs `f` side by side with the caller, or refuses with `NoConcurrency`.

@@ -18,12 +18,24 @@ pub val struct Input {
   /// FFmpeg's name of the format (`-f`). Empty: it is found by the data.
   pub format : String
   pub options : ImmArray[(String, String)]
+  /// Decoders by FFmpeg's name (`-c` before `-i`), each as `(stream, decoder)` where `stream` is `"v"`, `"a"`,
+  /// `"s"`, `"v:0"`, `"1"` or `""` for all streams — the same specifiers as `dispositions` and `codec_tags`.
+  /// Unknown decoder names fail with `NoCodec` upfront (even on stream copy); unmatched specifiers fail with
+  /// `NoStream`; a decoder of another media type fails with `BadArg`. A decoder of the same media type overrides
+  /// the container's codec id, and `ReadOptions.hardware` still applies (`Hardware::Auto` offers hardware decoding
+  /// when the chosen decoder supports it).
+  pub decoders : ImmArray[(String, String)]
 }
 
-/// A format by FFmpeg's name, and options of its demuxer by theirs. An option that the format turns out not to have is
-/// an error; so is one that names a file, connects, or takes a check away. The README says which.
-pub fn input(format : String, options : ImmArray[(String, String)]) -> Input {
-  Input::{ format, options }
+/// A format by FFmpeg's name, options of its demuxer by theirs, and optional per-stream decoders (`-c` before `-i`).
+/// An option that the format turns out not to have is an error; so is one that names a file, connects, or takes a
+/// check away. The README says which.
+pub fn input(
+  format : String = "",
+  options : ImmArray[(String, String)] = [],
+  decoders : ImmArray[(String, String)] = [],
+) -> Input {
+  Input::{ format, options, decoders }
 }
 
 /// Pictures without any header, one behind the other. `pixel_format` is FFmpeg's name: "yuv420p", "nv12", "rgba",
@@ -48,10 +60,18 @@ pub fn raw_audio(format : String, sample_rate : Int, channels : Int, layout : St
 // As the bridge takes it. `None`: a text with a NUL in it.
 fn input_text(i : Input) -> Option[Bytes] {
   let words : Array[String] = [i.format]
+  if !i.decoders.is_empty() {
+    words.push("\{i.options.length()}")
+  }
   for option in i.options {
     let (name, value) = option
     words.push(name)
     words.push(value)
+  }
+  for rule in i.decoders {
+    let (spec, dec) = rule
+    words.push(spec)
+    words.push(dec)
   }
   for word in words {
     if word.contains("\u{0}") {

@@ -56,8 +56,8 @@ static int is_bitmap_codec(enum AVCodecID id) {
     return d != NULL && (d->props & AV_CODEC_PROP_BITMAP_SUB) != 0;
 }
 
-static int32_t open_bitmap_decoder(const AVStream *st, AVCodecContext **out) {
-    const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
+static int32_t open_bitmap_decoder(const reader_t *r, const AVStream *st, AVCodecContext **out) {
+    const AVCodec *codec = input_decoder_for(r, st);
     if (codec == NULL) {
         return no_decoder(st->codecpar->codec_id);
     }
@@ -70,7 +70,7 @@ static int32_t open_bitmap_decoder(const AVStream *st, AVCodecContext **out) {
     }
     if (rc < 0) {
         avcodec_free_context(&c);
-        return status_of(rc);
+        return input_decode_err(r, st, codec, status_of(rc));
     }
     *out = c;
     return 0;
@@ -79,7 +79,7 @@ static int32_t open_bitmap_decoder(const AVStream *st, AVCodecContext **out) {
 // Forgets all that came so far. These decoders have no flush, so this takes a new one.
 static int32_t bitmaps_reset(const reader_t *r, bitmaps_t *b) {
     AVCodecContext *c = NULL;
-    int32_t st = open_bitmap_decoder(r->fmt->streams[b->stream], &c);
+    int32_t st = open_bitmap_decoder(r, r->fmt->streams[b->stream], &c);
     if (st == 0) {
         avcodec_free_context(&b->ctx);
         b->ctx = c;
@@ -189,7 +189,7 @@ static int spu_is_clear(const AVStream *st, const AVPacket *pkt) {
     AVCodecContext *c = NULL;
     int clear = 0;
     if (copy != NULL && first != NULL && av_packet_make_writable(copy) >= 0 && spu_cover(copy->data, copy->size) &&
-        open_bitmap_decoder(st, &c) == 0) {
+        open_bitmap_decoder(NULL, st, &c) == 0) {
         AVSubtitle sub = {0};
         first->data = opaque;
         first->size = 14;
@@ -695,7 +695,7 @@ int32_t pion_ffmpeg_reader_bitmaps(int64_t h, int32_t stream, int32_t transfer) 
         b->stream = found;
         b->transfer = transfer;
         b->spu = av_packet_alloc();
-        st = b->spu == NULL ? PION_FFMPEG_E_NOMEM : open_bitmap_decoder(r->fmt->streams[found], &b->ctx);
+        st = b->spu == NULL ? PION_FFMPEG_E_NOMEM : open_bitmap_decoder(r, r->fmt->streams[found], &b->ctx);
     }
     int alone = 1;
     for (unsigned i = 0; i < r->fmt->nb_streams; i++) {

@@ -881,7 +881,7 @@ static void read_thread(transcode_t *t) {
             s->end_pts = s->last_pts == AV_NOPTS_VALUE ? AV_NOPTS_VALUE : av_sat_add64(s->last_pts, s->lasts);
             s->end_tick = s->tick;
         } else if (rc < 0 && !s->over) {
-            t->lost = status_of(rc);
+            t->lost = input_decode_err(t->sources[s->source].r, s->st, s->ctx != NULL ? s->ctx->codec : NULL, status_of(rc));
             t->lost_why = t_why;
         } else if (rc < 0) { // it broke where nobody looks any more
             s->ended = 1;
@@ -3012,7 +3012,7 @@ static int32_t prepare_cues(tc_lane_t *l) {
         return prepare_copy(l, NULL);
     }
     enum AVCodecID id = cue_codec(o->w->fmt->oformat);
-    int32_t st = id == AV_CODEC_ID_NONE ? PION_FFMPEG_E_CONTAINER : open_cue_decoder(from, &l->cues);
+    int32_t st = id == AV_CODEC_ID_NONE ? PION_FFMPEG_E_CONTAINER : open_cue_decoder(o->t->sources[o->t->streams[l->from].source].r, from, &l->cues);
     st = st == 0 ? open_cue_encoder("", id, &l->e.ctx) : st;
     if (st != 0) {
         return st == PION_FFMPEG_E_NO_TEXT ? PION_FFMPEG_E_CONTAINER : st;

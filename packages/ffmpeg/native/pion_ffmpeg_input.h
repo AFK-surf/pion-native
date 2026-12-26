@@ -103,6 +103,9 @@ struct input {
     const AVInputFormat *demuxer;
     const char *name[INPUT_MOST], *value[INPUT_MOST];
     int n;
+    bsf_rule_t dec_rule[INPUT_MOST];
+    const AVCodec *dec_codec[INPUT_MOST];
+    int n_dec;
     int channels;      // 0: not given
     int copied;        // for a copy, which can keep what is whole: `keep_cut`
     int keep_cut;
@@ -348,7 +351,8 @@ static int32_t input_check_format(input_t *in) {
                        : bsf_says(PION_FFMPEG_E_INPUT_REFUSED, "the input format %s is not allowed: %s", bsf_name(in->format).s, why);
 }
 
-// Takes `len` bytes: the format (or nothing), then names and values in turn, each with its NUL. Everything but what
+// Takes `len` bytes: either odd word count `[format, opt_name, opt_value, ...]` or even word count
+// `[format, "<n_opts>", opt_name, opt_value, ..., dec_spec, dec_name, ...]`, each with its NUL. Everything but what
 // depends on the data is checked now.
 static int32_t input_learn(const char *text, int64_t len, input_t **out) {
     if (text == NULL || len <= 0) {
@@ -361,11 +365,8 @@ static int32_t input_learn(const char *text, int64_t len, input_t **out) {
     for (int64_t i = 0; i < len; i++) {
         words += text[i] == 0;
     }
-    if (text[len - 1] != 0 || words % 2 != 1) {
+    if (text[len - 1] != 0) {
         return PION_FFMPEG_E_BAD_ARG;
-    }
-    if (words / 2 > INPUT_MOST) {
-        return PION_FFMPEG_E_LIMIT;
     }
     input_t *in = calloc(1, sizeof(*in));
     if (in == NULL) {
@@ -374,18 +375,62 @@ static int32_t input_learn(const char *text, int64_t len, input_t **out) {
     in->refs = 1;
     in->text = malloc((size_t)len);
     int32_t st = in->text == NULL ? PION_FFMPEG_E_NOMEM : 0;
+    int64_t n_opts = 0, n_dec = 0;
+    const char *p = NULL;
     if (st == 0) {
         memcpy(in->text, text, (size_t)len);
         in->format = in->text;
-        st = *in->format != 0 ? input_check_format(in) : 0;
+        p = in->format + strlen(in->format) + 1u;
+        if (words % 2 == 1) {
+            n_opts = words / 2;
+        } else {
+            size_t digits = strspn(p, "0123456789");
+            if (digits == 0 || digits > 4 || p[digits] != 0) {
+                st = PION_FFMPEG_E_BAD_ARG;
+            } else {
+                n_opts = atoi(p);
+                p += digits + 1u;
+                if (n_opts < 0 || 2 + 2 * n_opts > words) {
+                    st = PION_FFMPEG_E_BAD_ARG;
+                } else {
+                    n_dec = (words - 2 - 2 * n_opts) / 2;
+                }
+            }
+        }
     }
-    const char *p = st == 0 ? in->format + strlen(in->format) + 1u : NULL;
-    for (int64_t i = 0; i < words / 2 && st == 0; i++) {
+    if (st == 0 && (n_opts > INPUT_MOST || n_dec > INPUT_MOST)) {
+        st = PION_FFMPEG_E_LIMIT;
+    }
+    if (st == 0 && *in->format != 0) {
+        st = input_check_format(in);
+    }
+    for (int64_t i = 0; i < n_opts && st == 0; i++) {
         const char *name = p, *value = p + strlen(p) + 1u;
         p = value + strlen(value) + 1u;
         st = input_check_option(in, name, value);
         in->name[in->n] = name;
         in->value[in->n++] = value;
+    }
+    for (int64_t i = 0; i < n_dec && st == 0; i++) {
+        char *spec = (char *)p;
+        char *dec = spec + strlen(spec) + 1u;
+        p = dec + strlen(dec) + 1u;
+        bsf_rule_t *rule = &in->dec_rule[in->n_dec];
+        memset(rule, 0, sizeof(*rule));
+        rule->spec = spec;
+        rule->filters = dec;
+        if (!bsf_spec(rule)) {
+            st = bsf_says(PION_FFMPEG_E_BAD_ARG, "'%s' does not say which streams: v, a, s, a:1, 2 or nothing for all",
+                          bsf_name(spec).s);
+        } else {
+            const AVCodec *codec = *dec == 0 ? NULL : avcodec_find_decoder_by_name(dec);
+            if (codec == NULL) {
+                st = bsf_says(PION_FFMPEG_E_NO_CODEC, "this FFmpeg build has no decoder '%s'%s", bsf_name(dec).s,
+                              PION_FFMPEG_ELSEWHERE);
+            } else {
+                in->dec_codec[in->n_dec++] = codec;
+            }
+        }
     }
     st = st == 0 ? input_check_channels(in) : st;
     st = st == 0 && in->demuxer != NULL ? input_needs(in, in->demuxer) : st;
@@ -394,6 +439,108 @@ static int32_t input_learn(const char *text, int64_t len, input_t **out) {
     }
     *out = in;
     return st;
+}
+
+static int input_nth(const AVFormatContext *fmt, unsigned index) {
+    int nth = 0;
+    for (unsigned i = 0; i < index; i++) {
+        nth += fmt->streams[i]->codecpar->codec_type == fmt->streams[index]->codecpar->codec_type && !is_cover(fmt->streams[i]);
+    }
+    return nth;
+}
+
+// Last decoder rule in `in` matching stream `index` of `fmt`, or -1.
+static int input_dec_rule(const input_t *in, const AVFormatContext *fmt, unsigned index) {
+    if (in == NULL || in->n_dec == 0 || fmt == NULL || index >= fmt->nb_streams) {
+        return -1;
+    }
+    const AVStream *st = fmt->streams[index];
+    if (is_cover(st) || st->codecpar->codec_type == AVMEDIA_TYPE_ATTACHMENT) {
+        return -1;
+    }
+    int nth = input_nth(fmt, index);
+    for (int k = in->n_dec - 1; k >= 0; k--) {
+        if (bsf_fits(&in->dec_rule[k], st->codecpar->codec_type, nth, (int)index)) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+// Applies caller-requested input decoders (`-c` before `-i`). Called before `avformat_find_stream_info` (`final == 0`)
+// so probing uses the overridden codec_id, and again after (`final == 1`) to catch streams discovered during probing
+// and report unmatched stream specifiers.
+static int32_t input_apply_decoders(reader_t *r, int final) {
+    const input_t *in = r->input;
+    if (in == NULL || in->n_dec == 0 || r->fmt == NULL) {
+        return 0;
+    }
+    if (r->fmt->nb_streams > r->n_orig_codecs) {
+        enum AVCodecID *more = realloc(r->orig_codecs, (size_t)r->fmt->nb_streams * sizeof(*more));
+        if (more == NULL) {
+            return PION_FFMPEG_E_NOMEM;
+        }
+        for (unsigned i = r->n_orig_codecs; i < r->fmt->nb_streams; i++) {
+            more[i] = r->fmt->streams[i]->codecpar->codec_id;
+        }
+        r->orig_codecs = more;
+        r->n_orig_codecs = r->fmt->nb_streams;
+    }
+    if (final) {
+        for (int k = 0; k < in->n_dec; k++) {
+            int fits = 0;
+            for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+                const AVStream *st = r->fmt->streams[i];
+                fits |= !is_cover(st) && st->codecpar->codec_type != AVMEDIA_TYPE_ATTACHMENT &&
+                        bsf_fits(&in->dec_rule[k], st->codecpar->codec_type, input_nth(r->fmt, i), (int)i);
+            }
+            if (!fits) {
+                return bsf_says(PION_FFMPEG_E_NO_STREAM, "no stream of the input is '%s', which the decoder '%s' is for",
+                                bsf_name(in->dec_rule[k].spec).s, in->dec_codec[k]->name);
+            }
+        }
+    }
+    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        int k = input_dec_rule(in, r->fmt, i);
+        if (k < 0) {
+            continue;
+        }
+        AVStream *st = r->fmt->streams[i];
+        const AVCodec *codec = in->dec_codec[k];
+        if (codec->type != st->codecpar->codec_type) {
+            const char *got = av_get_media_type_string(codec->type);
+            const char *want = av_get_media_type_string(st->codecpar->codec_type);
+            return bsf_says(PION_FFMPEG_E_BAD_ARG, "decoder '%s' is for %s, not %s (stream %u)", codec->name,
+                            got != NULL ? got : "unknown", want != NULL ? want : "unknown", i);
+        }
+        if (st->codecpar->codec_id != codec->id) {
+            st->codecpar->codec_id = codec->id;
+            st->codecpar->codec_tag = 0;
+        }
+    }
+    return 0;
+}
+
+static const AVCodec *input_decoder_for(const reader_t *r, const AVStream *st) {
+    if (r != NULL && r->input != NULL && r->input->n_dec > 0 && st != NULL && st->index >= 0) {
+        int k = input_dec_rule(r->input, r->fmt, (unsigned)st->index);
+        if (k >= 0) {
+            return r->input->dec_codec[k];
+        }
+    }
+    return avcodec_find_decoder(st->codecpar->codec_id);
+}
+
+static int32_t input_decode_err(const reader_t *r, const AVStream *st, const AVCodec *codec, int32_t status) {
+    if (r == NULL || r->orig_codecs == NULL || st == NULL || st->index < 0 || (unsigned)st->index >= r->n_orig_codecs) {
+        return status;
+    }
+    enum AVCodecID orig = r->orig_codecs[st->index];
+    if (orig == AV_CODEC_ID_NONE || codec == NULL || orig == codec->id) {
+        return status;
+    }
+    return bsf_says(status, "decoder '%s' failed on stream %d (the file says %s)", codec->name, st->index,
+                    avcodec_get_name(orig));
 }
 
 // The format to open the data of `r` as. `*format` is what its source has said, or NULL.

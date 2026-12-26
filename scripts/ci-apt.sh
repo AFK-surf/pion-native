@@ -46,7 +46,7 @@ timed() {
   shift
   began=$(date +%s)
   rc=0
-  sudo nice -n -10 timeout -k 2 "$limit" "$@" || rc=$?
+  sudo nice -n -10 env DEBIAN_FRONTEND=noninteractive timeout -k 2 "$limit" "$@" || rc=$?
   echo "$(basename "$1") $2: $(($(date +%s) - began)) s, exit $rc"
   return "$rc"
 }
@@ -54,7 +54,7 @@ timed() {
 # Only Ubuntu's own lists: the image also names other vendors', which have none of these packages.
 download() {
   sources=/etc/apt/sources.list.d/ubuntu.sources
-  set -- -q -o Acquire::http::Timeout=8 -o Acquire::https::Timeout=8 -o Acquire::Retries=1
+  set -- -c "$debs.conf" -q -o Acquire::http::Timeout=8 -o Acquire::https::Timeout=8 -o Acquire::Retries=1
   timed 15 apt-get update "$@" -o APT::Update::Error-Mode=any \
     -o Dir::Etc::sourcelist="$sources" -o Dir::Etc::sourceparts=- || return 1
   # shellcheck disable=SC2086 # the packages are words
@@ -63,13 +63,29 @@ download() {
   (cd "$debs" && sha256sum ./*.deb >SHA256SUMS)
 }
 
+installed() { # all of them, whole
+  for package in $packages; do
+    [ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" = installed ] || return 1
+  done
+}
+
 # apt, not dpkg: it refuses files that do not fit together before it changes anything, where dpkg would leave half of
 # them installed and every later apt-get failing. With no sources it knows only these files and asks no mirror.
+# Once it was cut off it does not finish: a package that it was unpacking it neither configures nor unpacks again, and one
+# that lacks only its last step is installed for it. dpkg does both, and by then the files are known to fit. The second
+# time is for a dpkg that was still there. (No pty, or the one that apt started would go on alone.)
 unpack() {
   [ -f "$debs/SHA256SUMS" ] || return 1
   (cd "$debs" && sha256sum --check --quiet SHA256SUMS) || return 1
-  timed 60 apt-get install -q -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io \
-    -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- "$debs"/*.deb
+  timed 60 apt-get install -c "$debs.conf" -q -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io \
+    -o Dpkg::Use-Pty=0 -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- "$debs"/*.deb && return
+  [ "$rc" -ge 124 ] || return 1
+  for _ in 1 2; do
+    timed 30 dpkg --unpack --skip-same-version --force-unsafe-io "$debs"/*.deb && timed 30 dpkg --configure -a &&
+      installed && return
+    sleep 1
+  done
+  return 1
 }
 
 # The mirror apt asks first goes to the end of the runner's list.
@@ -84,6 +100,12 @@ next_mirror() {
 
 install_packages() {
   mkdir -p "$debs/partial"
+  # Apt is what the image makes of it (which build of a package it takes, for example), but without what the image hangs on
+  # it: to look for updates and for services to start anew took longer than the packages did, and at the lowest priority.
+  for hook in DPkg::Pre-Invoke DPkg::Post-Invoke DPkg::Pre-Install-Pkgs APT::Update::Pre-Invoke APT::Update::Post-Invoke \
+    APT::Update::Post-Invoke-Success; do
+    echo "#clear $hook;"
+  done >"$debs.conf"
   if unpack; then
     echo "installed from the cache"
     return

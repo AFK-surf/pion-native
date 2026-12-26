@@ -133,8 +133,12 @@ fn Reader::dispositions(self : Reader, index : Int) -> Result[ImmArray[String], 
 }
 
 // Both as the bridge takes them, null for none. What it is given to frees it.
-fn extras_of(dispositions : Array[(String, String)], files : Array[Attachment]) -> Result[Ptr, FfmpegError] {
-  if dispositions.is_empty() && files.is_empty() {
+fn extras_of(
+  dispositions : Array[(String, String)],
+  codec_tags : Array[(String, String)],
+  files : Array[Attachment],
+) -> Result[Ptr, FfmpegError] {
+  if dispositions.is_empty() && codec_tags.is_empty() && files.is_empty() {
     return Ok(ptr_null())
   }
   let extras = unsafe { pion_ffmpeg_extras_new() }
@@ -154,6 +158,9 @@ fn extras_of(dispositions : Array[(String, String)], files : Array[Attachment]) 
       ) }
     }
     let _ = streams.length() + marks.length()
+  }
+  if rc == 0 {
+    rc = unsafe { push_codec_tags(extras, codec_tags) }
   }
   for f in files {
     if rc == 0 {
@@ -177,11 +184,16 @@ fn extras_of(dispositions : Array[(String, String)], files : Array[Attachment]) 
 }
 
 // Tells the remuxer `h`, behind its last input. 0 or an error.
-fn give_extras(h : Int64, dispositions : Array[(String, String)], files : Array[Attachment]) -> Int {
-  if dispositions.is_empty() && files.is_empty() {
+fn give_extras(
+  h : Int64,
+  dispositions : Array[(String, String)],
+  codec_tags : Array[(String, String)],
+  files : Array[Attachment],
+) -> Int {
+  if dispositions.is_empty() && codec_tags.is_empty() && files.is_empty() {
     return 0
   }
-  match extras_of(dispositions, files) {
+  match extras_of(dispositions, codec_tags, files) {
     Ok(extras) => unsafe { pion_ffmpeg_remux_extras(h, extras) }
     Err(e) => e.status()
   }

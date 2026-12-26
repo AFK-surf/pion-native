@@ -185,10 +185,10 @@ The lines are pieces of [one program](e2e/options/src/main.pion), each with its 
 | `-bsf` | Changes packets without encoding | `bsf=[("v", "h264_metadata=level=4.2")]` in [`remux`](API.md#remux); not for streams that are encoded | yes, compared |
 | `-vbsf` 5.1 only | The old name of `-bsf:v` | As `-bsf` | yes |
 | `-absf` 5.1 only | The old name of `-bsf:a` | As `-bsf` | yes |
-| `-tag` | Sets the four letters that name the codec | Its usual aim, `-tag:v hvc1` for Apple's players, is met by itself | not yet (worth it) |
-| `-vtag` | The same for pictures | As `-tag` | not yet (worth it) |
-| `-atag` | The same for sound | As `-tag` | not yet (worth it) |
-| `-stag` | The same for subtitles | As `-tag` | not yet (worth it) |
+| `-tag` | Sets the four letters that name the codec | `codec_tags=[("v", "DIVX")]` in [`remux`](API.md#remux), or `codec_tags` in [`WriterConfig`](API.md#writerconfig) | yes, compared |
+| `-vtag` | The same for pictures | As `-tag` | yes |
+| `-atag` | The same for sound | As `-tag` | yes |
+| `-stag` | The same for subtitles | As `-tag` | yes |
 | `-muxdelay` | How long before its time a packet may come, in MPEG streams | `options: [("max_delay", "200000")]` in [`WriterConfig`](API.md#writerconfig), in microseconds | passed on |
 | `-muxpreload` | How long before the first picture an MPEG program stream begins | `options: [("preload", "100000")]` in [`WriterConfig`](API.md#writerconfig), in microseconds | passed on |
 | `-time_base` | In which unit the container counts time | For MP4 and MOV `options: [("video_track_timescale", "90000")]` in [`WriterConfig`](API.md#writerconfig); the others choose for themselves | yes, compared |

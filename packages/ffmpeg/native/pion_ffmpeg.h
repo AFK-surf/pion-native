@@ -745,6 +745,12 @@ void pion_ffmpeg_extras_free(void *extras);
 // `marks` in the words of FFmpeg's `-disposition` ("default+forced", "+dub-default", "0") for the streams `spec`, which is
 // read as in pion_ffmpeg_remux_bsf. The last one that fits a stream counts.
 int32_t pion_ffmpeg_extras_mark(void *extras, const char *spec, int64_t spec_len, const char *marks, int64_t marks_len);
+// `tag` in the words of FFmpeg's `-tag` (a 1..4 character FourCC such as "hvc1" or "XVID", or a 32-bit number such as "0")
+// for the streams `spec`. The last one that fits a stream counts.
+int32_t pion_ffmpeg_extras_tag(void *extras, const char *spec, int64_t spec_len, const char *tag, int64_t tag_len);
+// The codec tag (FourCC) of the reader's stream `index`, NUL-terminated, in `*out` (free it with pion_ffmpeg_free);
+// returns 0 with `*out == NULL` when the stream has none.
+int64_t pion_ffmpeg_reader_codec_tag(int64_t h, int32_t index, uint8_t **out);
 // A copy of `data` as a file of that name. `mime` may be empty for a font whose name ends like one. One with the name and
 // the bytes of another is left out.
 int32_t pion_ffmpeg_extras_attach(void *extras, const char *name, int64_t name_len, const char *mime, int64_t mime_len,
@@ -794,6 +800,7 @@ int32_t pion_ffmpeg_inspect_stream_detail(int64_t h, int32_t index, int64_t *lev
 int32_t pion_ffmpeg_inspect_light(int64_t h, int32_t index, int64_t *light);
 int64_t pion_ffmpeg_inspect_tags(int64_t h, int32_t index, uint8_t **out);
 int64_t pion_ffmpeg_inspect_marks(int64_t h, int32_t index, uint8_t **out);
+int64_t pion_ffmpeg_inspect_codec_tag(int64_t h, int32_t index, uint8_t **out);
 int64_t pion_ffmpeg_inspect_chapters(int64_t h, uint8_t **out);
 int64_t pion_ffmpeg_inspect_programs(int64_t h, uint8_t **out);
 // Raw codec extradata (e.g. avcC, hvcC, AudioSpecificConfig) for stream `index`.

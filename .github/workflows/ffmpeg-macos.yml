@@ -1,0 +1,160 @@
+# Runs the ffmpeg C test suite and Pion tests on macOS ARM64 against the pinned bundled FFmpeg
+# (`packages/ffmpeg/bundled/prebuilt.tsv`, `macos-arm64 full`), without installing Homebrew's FFmpeg.
+# Covers macOS-only paths (NEON RGBA conversion, VideoToolbox, Apple software H.264 fallback, upright rotation).
+name: ffmpeg-macos
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/ffmpeg/**"
+      - "packages/ffmpeg_player/**"
+      - "packages/ffmpeg_stream/**"
+      - "packages/ffmpeg_devices/**"
+      - ".github/workflows/ffmpeg-macos.yml"
+  pull_request:
+    paths:
+      - "packages/ffmpeg/**"
+      - "packages/ffmpeg_player/**"
+      - "packages/ffmpeg_stream/**"
+      - "packages/ffmpeg_devices/**"
+      - ".github/workflows/ffmpeg-macos.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ffmpeg-macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # Pinned AFK-surf/pion compiler revision (kept in step with ci.yml).
+  PION_REV: b0c6c09c006da5fcb7d11fd93f533542337ca038
+  # Maximum allowed skipped C tests on macos-15 with bundled `macos-arm64 full`.
+  # Failing when this grows prevents tests from silently disappearing.
+  MAX_C_SKIPS: "7"
+
+jobs:
+  macos:
+    name: FFmpeg on macOS ARM64
+    runs-on: macos-15
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: |
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          echo "PION_OUT=$RUNNER_TEMP/pion-out" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch the pinned bundled FFmpeg
+        run: sh packages/ffmpeg/bundled/fetch.sh macos-arm64 full "$RUNNER_TEMP/ff"
+
+      - name: Run C tests against bundled FFmpeg
+        run: |
+          set -euo pipefail
+          FF="$RUNNER_TEMP/ff"
+          W="$RUNNER_TEMP/ff-ctest"
+          mkdir -p "$W/shared"
+
+          T0=$(date +%s)
+          clang -std=c11 -O2 -Wall -Wextra -Werror -DPION_FFMPEG_TESTING -I"$FF/include" \
+            -c packages/ffmpeg/native/pion_ffmpeg.c -o "$W/pion_ffmpeg.o" &
+          P1=$!
+          clang -std=c11 -O0 -Wall -Wextra -Werror -DPION_FFMPEG_TESTING -I"$FF/include" \
+            -c packages/ffmpeg/native/pion_ffmpeg_test.c -o "$W/pion_ffmpeg_test.o" &
+          P2=$!
+          wait "$P1"
+          wait "$P2"
+          clang "$W/pion_ffmpeg.o" "$W/pion_ffmpeg_test.o" -L"$FF/lib" -Wl,-rpath,"$FF/lib" \
+            -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread -o "$W/ctest"
+          T1=$(date +%s)
+          echo "Compile took $((T1 - T0))s"
+
+          # Verify the test binary links only the bundled @rpath dylibs, never a system/Homebrew FFmpeg.
+          if otool -L "$W/ctest" | grep -E 'libav|libsw' | grep -v '@rpath/'; then
+            echo "FAIL: test binary links an FFmpeg library outside @rpath" >&2
+            exit 1
+          fi
+
+          for part in 1 2 3; do
+            "$W/ctest" "$W/shared" >"$W/part.$part.log" 2>&1 &
+            eval "PID_$part=$!"
+          done
+          RC=0
+          for part in 1 2 3; do
+            eval "wait \$PID_$part" || RC=1
+          done
+          T2=$(date +%s)
+          cat "$W/part.1.log" "$W/part.2.log" "$W/part.3.log" >"$W/all.log"
+          cat "$W/all.log"
+          echo "C tests (3 parts) took $((T2 - T1))s (rc=$RC)"
+          if [ "$RC" -ne 0 ]; then
+            exit "$RC"
+          fi
+
+          RAN=$(grep -c '^ok ' "$W/all.log" || true)
+          SKIPPED_LINES=$(grep '^skipped' "$W/all.log" || true)
+          if [ -n "$SKIPPED_LINES" ]; then
+            SKIPPED=$(printf '%s\n' "$SKIPPED_LINES" | wc -l | tr -d ' ')
+            echo "=== Skipped C tests ($SKIPPED) ==="
+            printf '%s\n' "$SKIPPED_LINES"
+          else
+            SKIPPED=0
+            echo "=== Skipped C tests (0) ==="
+          fi
+          echo "C tests summary: ran ${RAN}, skipped ${SKIPPED} (max allowed: ${MAX_C_SKIPS})"
+          if [ "$SKIPPED" -gt "$MAX_C_SKIPS" ]; then
+            echo "::error::Skipped C test count (${SKIPPED}) exceeded baseline (${MAX_C_SKIPS})"
+            exit 1
+          fi
+
+      - name: Restore Pion toolchain
+        id: toolchain
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pion-out
+          key: pionc-prebuilt-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
+
+      - name: Fetch prebuilt Pion toolchain
+        id: fetch
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+          toolchain-dir: ${{ runner.temp }}/pion-out
+          self-test: version
+          toolchain-sha256: |
+            linux-x86_64 a52c7c6f837974c71af2c58c68ddacc86de9c5b19bc29ce1ce842c8fccc25d51
+            darwin-arm64 f1e916b5ac6656c0dc75f18ca600de323d59a590124af22bd4808e526a22fba6
+
+      - name: Run Pion tests (ffmpeg, ffmpeg_player, ffmpeg_stream)
+        env:
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cache
+        run: |
+          set -euo pipefail
+          PIONC="$PION_OUT/bin/pionc"
+          if [ ! -x "$PIONC" ]; then
+            echo "FAIL: prebuilt pionc not found at $PIONC" >&2
+            exit 1
+          fi
+          for pkg in packages/ffmpeg packages/ffmpeg_player packages/ffmpeg_stream; do
+            T0=$(date +%s)
+            echo "=== pionc test $pkg ==="
+            "$PIONC" test "$pkg"
+            T1=$(date +%s)
+            echo "$pkg took $((T1 - T0))s (total elapsed $((T1 - JOB_START_EPOCH))s)"
+          done
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job macos duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::macos took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi

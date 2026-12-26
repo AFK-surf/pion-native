@@ -776,8 +776,9 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
     if (!atomic_fetch_add(&g_starved, 1)) stacks_lack();
     if (!f->of->in->at) s->nahead++;
     /* A woken task already has a stack. If we wait only for the ready queue, we can keep
-     * retrying the new tasks forever without running the one that could give a stack back. */
-    if (cores && (soon_of(s) || woken_here(s))) sched_next(s);
+     * retrying the new tasks forever without running the one that could give a stack back.
+     * There is none in the hand: `sched_next` took it out before this loop, and no task has run since. */
+    if (cores && woken_here(s)) sched_next(s);
     ready_await(s);
   }
   if (over) stack_put(s, s->cur->stack); /* still in use, but nobody takes it before `fiber_go` is through */

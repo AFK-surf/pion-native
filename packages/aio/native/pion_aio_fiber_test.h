@@ -349,6 +349,7 @@ static void says_and_sees(fjob *j) {
   IS(pion_aio_recv(j->io, to[2], p, 4, 20000), 1);
   j->got = now_us();
 }
+int32_t pion_aio_test_set_has(int64_t h); /* on Linux */
 static void test_fiber_batches(int64_t io) {
   int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   int raw[10];
@@ -380,7 +381,10 @@ static void test_fiber_batches(int64_t io) {
   IS(pion_aio_group_enter(io), 0);
   for (int round = 0; round < 3; round++) {
     CHECK(pion_aio_batch_submit(b, PION_AIO_RECV, j[0].a, buf_of(b), 0, -1, 0, 0) > 0);
-    IS(pion_aio_batch_wait(b, &d, 1, 1), 0);
+    for (int i = 0; !i || (g_ringless && !pion_aio_test_set_has(b)); i++) { /* on a busy machine the time may be over before it waits */
+      SAY_WHY(i == 1000, "its set does not have the batch\n");
+      IS(pion_aio_batch_wait(b, &d, 1, 1), 0);
+    }
     int64_t was = pion_aio_test_in_vain();
     for (int i = 0; i < 10; i++) { CHECK(put(raw[0], "x", 1) == 1); IS(pion_aio_sleep(io, 1), 0); }
     IS(pion_aio_test_in_vain() - was, g_ringless ? 4 : 0);
@@ -4438,11 +4442,15 @@ static void test_cores_move_out(int64_t io) {
 #ifdef __linux__
 /* A task waited for a connection at one thread and goes on at another. What comes is told at the first one too, whose epoll set
  * still has it: four times for nobody, then it is taken out and nothing more is told. Whoever waits there again is told again. */
-static struct { _Atomic int say, over; _Atomic int64_t at; chan *away; } g_behind;
-static void is_about(fjob *j) { /* some of these are at every thread */
+static struct { _Atomic int say, over; _Atomic int64_t from, at; int raw; chan *away; } g_behind;
+static void says_then(int32_t where) { /* the task waits by now, and its thread knows where */
+  if (where != 12 || !atomic_exchange(&g_behind.say, 0)) return;
+  atomic_store(&g_behind.from, this_thread());
+  CHECK(put(g_behind.raw, "x", 1) == 1);
+}
+static void is_about(fjob *j) { /* so many of these that with `move_all` one is soon at another thread */
   while (!atomic_load(&g_behind.over)) {
     IS(pion_aio_sleep(j->io, 1), 0);
-    if (pion_aio_test_set_waits(j->a) && atomic_exchange(&g_behind.say, 0)) CHECK(put(j->nth, "x", 1) == 1); /* it waits here by now */
     int64_t at = atomic_load(&g_behind.at);
     if (at && at != this_thread() && atomic_exchange(&g_behind.at, 0)) IS(__wrap_pion_chan_send(g_behind.away, 0), 1); /* it comes along */
   }
@@ -4451,16 +4459,17 @@ static void leaves_behind(fjob *j) {
   char x;
   for (int round = 0; round < 6; round++) {
     atomic_store(&g_behind.say, 1);
-    IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1); /* it waited here */
-    int64_t at = this_thread(), v;
+    IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
+    int64_t at = atomic_load(&g_behind.from), v; /* it waited there */
     pion_aio_test_move_all(1);
     while (this_thread() == at) { atomic_store(&g_behind.at, at); IS(__wrap_pion_chan_recv(g_behind.away, &v), 1); }
     pion_aio_test_move_all(0);
     int64_t was = pion_aio_test_in_vain();
     for (int i = 0, more = 20; more && i < 5000; i++) {
       if (pion_aio_test_in_vain() - was == 4) more--;
-      CHECK(put(j->nth, "x", 1) == 1);
-      IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1); /* it is there already */
+      CHECK(put(g_behind.raw, "x", 1) == 1);
+      is_there(pion_aio_test_fd(j->a)); /* so this one never waits for it */
+      IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
       IS(pion_aio_sleep(j->io, 1), 0);
     }
     IS(pion_aio_test_in_vain() - was, 4);
@@ -4473,11 +4482,13 @@ static void test_cores_left_behind(int64_t io) {
   fjob j[9] = {{.f = leaves_behind, .io = io, .a = pair(io, l, &raw)}};
   memset(&g_behind, 0, sizeof g_behind);
   g_behind.away = CHAN(1);
-  j[0].nth = raw;
+  g_behind.raw = raw;
+  pion_aio_test_gap(says_then);
   IS(pion_aio_group_enter(io), 0);
   fgo(&j[0]);
-  for (int i = 1; i < 9; i++) { j[i] = (fjob){.f = is_about, .io = io, .a = j[0].a, .nth = raw}; fgo(&j[i]); }
+  for (int i = 1; i < 9; i++) { j[i] = (fjob){.f = is_about, .io = io}; fgo(&j[i]); }
   pion_aio_group_exit();
+  pion_aio_test_gap(NULL);
   pion_rc_dec(g_behind.away);
   hang_up(raw);
   pion_aio_close(io, j[0].a);
@@ -5260,6 +5271,14 @@ static void locked_guard(void) {
   IS(getrlimit(RLIMIT_MEMLOCK, &mem), 0);
   char *low;
   int light;
+  /* The page with which it learns what the kernel can do is locked, too: that still holds for all that comes later. */
+  if (mem.rlim_cur >= 1 << 20 && !syscall(SYS_mlockall, MCL_FUTURE | MCL_ONFAULT)) {
+    pion_aio_test_guard_reset();
+    void *k = pion_aio_test_next_stack(&low, &light); /* there may be no room for one until then */
+    IS(syscall(SYS_munlockall), 0);
+    if (k) pion_aio_test_unmap(k);
+    guard_in_child(1, 0);
+  }
   void *held = NULL, *second = NULL;
   char *page = NULL;
   if (mem.rlim_cur >= pion_aio_test_span && !syscall(SYS_mlockall, MCL_FUTURE | MCL_ONFAULT)) {

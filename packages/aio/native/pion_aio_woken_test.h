@@ -6,8 +6,8 @@ int32_t pion_aio_test_here(int32_t what), pion_aio_test_brisk(void), pion_aio_te
 int64_t pion_aio_test_unstuck(void), pion_aio_test_woken_looks(void), pion_aio_test_watch_calls(void), pion_aio_test_left(void);
 int64_t pion_aio_test_guest_looks(void);
 void pion_aio_test_doze(int64_t ns), pion_aio_test_rob(int32_t yes), pion_aio_test_quick(int32_t yes), pion_aio_test_get_on(int32_t yes);
-void pion_aio_test_second(int64_t ns), pion_aio_test_soon(int64_t *out);
-enum { HERE_IDLE, HERE_LOOKS, HERE_DOZES, HERE_HAND, HERE_RING, HERE_PACE, HERE_SLOW, HERE_TALKS, HERE_GAVE_UP };
+void pion_aio_test_second(int64_t ns), pion_aio_test_soon(int64_t *out), pion_aio_test_ready_next(void);
+enum { HERE_IDLE, HERE_LOOKS, HERE_DOZES, HERE_HAND, HERE_RING, HERE_PACE, HERE_SLOW, HERE_TALKS, HERE_GAVE_UP, HERE_LACKS };
 #define HERE(what) pion_aio_test_here(HERE_##what) /* threads of this Io with nothing to do, and so on; of this thread; of this task */
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
 #define ROBBED 300
@@ -751,7 +751,10 @@ static void asks_once(fjob *j) {
   pion_aio_test_quick(0);
   IS(__wrap_pion_chan_send(j->out, 1), 1);
   IS(HERE(RING), 1);
+  IS(HERE(LACKS), 0);
+  pion_aio_test_ready_next(); /* else it depends on the turns before this whether the woken one comes first */
   IS(__wrap_pion_chan_recv(j->in, &v), 1);
+  IS(HERE(LACKS), 1); /* so the third one did have its turn while a woken one was here */
   IS(v, this_thread());
   __wrap_pion_chan_close(j->out);
 }

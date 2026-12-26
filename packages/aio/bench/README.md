@@ -1,8 +1,9 @@
 # Measuring `aio`
 
-The programs behind the numbers in the package's README. Linux only, and everything stays on `127.0.0.1`.
+The programs behind the numbers in the package's README. Linux only but for `small`, and everything stays on `127.0.0.1`.
 [`zio/`](zio/README.md) runs the benchmarks of another library, zio, with `aio` beside Go, Tokio, Asio and Photon.
 [`http-arena/`](http-arena/README.md) runs HttpArena, a comparison of HTTP servers, with one on `aio` among them.
+[`small/`](#a-few-small-tasks) is for a few small tasks at a time.
 
 ```sh
 ./run.sh                 # builds all four programs, then one short round at 100 connections
@@ -33,3 +34,16 @@ is not allowed.
 Compare only numbers of the same run on the same machine, with server and clients on CPUs of their own that share no
 core, and repeat: on a busy machine two runs of one program differ by more than most of the differences here.
 Backends change with the kernel: before 6.14 io_uring's reads ahead cost more.
+
+## A few small tasks
+
+`small CORES MS` measures `io.all` with 1, 2, 4 and 16 tasks that compute for 0, 2, 5 and 12 µs each, and prints how long the
+whole call takes, in ns. With more than one core it also has two tasks answer each other from two threads where nothing else
+lies. It runs on Linux, macOS and Windows. The program takes the `aio` it lies in, so to measure another version copy `small`
+into the `bench` of that one.
+
+```sh
+pionc build --release -o /tmp/old OLD/packages/aio/bench/small
+pionc build --release -o /tmp/new NEW/packages/aio/bench/small
+python3 small/compare.py 300 old=/tmp/old new=/tmp/new again=/tmp/old   # 5 minutes, in µs
+```

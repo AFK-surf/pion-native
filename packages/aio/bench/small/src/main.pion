@@ -1,0 +1,134 @@
+///| Small tasks that never wait: how long one `io.all` takes, in a group that is open already. `small CORES MS` prints a line
+///| for each size and number of tasks: the median over rounds of about 1 ms, in ns for the whole call. With more than one
+///| core the last line is a message there and back between two tasks that stay at two threads, where nothing else lies.
+
+import "aio"
+
+fn work(seed : UInt64, times : Int) -> UInt64 {
+  let mut x = seed
+  let mut acc = 0UL
+  for _ in 0..<times {
+    x = x * 6364136223846793005UL + 1442695040888963407UL
+    acc = acc ^ (x >> 29)
+  }
+  acc
+}
+
+/// So many turns of `work` take a millisecond here.
+fn turns_of_ms() -> Int {
+  let mut best = 0
+  let mut sum = 0UL
+  for i in 0..<20 {
+    let from = clock_monotonic_us()
+    sum = sum ^ work(i.to_int64().to_uint64(), 2000000)
+    let us = (clock_monotonic_us() - from).to_int()
+    let n = 2000000 / us * 1000
+    if n > best { best = n }
+  }
+  if sum == 1UL { 1 } else { best } // the work must not be left out
+}
+
+fn middle(took : Array[Int]) -> Int {
+  took.sort()
+  took[took.length() / 2]
+}
+
+fn all_of(io : aio::Io, tasks : Int, times : Int, us : Int, ms : Int) -> Result[Int, aio::IoError] {
+  let items : Array[Int] = []
+  for i in 0..<tasks { items.push(i) }
+  let calls = if us * tasks > 500 { 2 } else { 1000 / (us * tasks + tasks + 1) + 1 }
+  io.group(fn(_) -> Result[Int, aio::IoError] {
+    let took : Array[Int] = []
+    let end = clock_monotonic_us() + (ms * 1000).to_int64()
+    while clock_monotonic_us() < end {
+      let from = clock_monotonic_us()
+      for _ in 0..<calls {
+        let _ = io.all(items, fn(i) -> Result[UInt64, aio::IoError] { Ok(work(i.to_int64().to_uint64(), times)) })?
+      }
+      took.push((clock_monotonic_us() - from).to_int() * 1000 / calls)
+    }
+    Ok(middle(took))
+  })
+}
+
+/// Whether both are here at the same time: neither lets the other one run at its own thread meanwhile. Where all tasks have one
+/// core that is never so, and the queues are closed.
+fn meet(here : AtomicInt, ask : Channel[Int], answer : Channel[Int]) -> Bool {
+  let _ = here.fetch_add(1)
+  let end = clock_monotonic_us() + 1000000L
+  while here.load() < 2 {
+    if clock_monotonic_us() > end {
+      ask.close()
+      answer.close()
+      return false
+    }
+  }
+  true
+}
+
+fn there_and_back(io : aio::Io, ms : Int) -> Result[Int, aio::IoError] {
+  let ask : Channel[Int] = Channel::new(1)
+  let answer : Channel[Int] = Channel::new(1)
+  let here = AtomicInt::new(0)
+  io.group(fn(g) -> Result[Int, aio::IoError] {
+    let _ = io.concurrent(g, fn() -> Result[Unit, aio::IoError] {
+      aio::on_one_thread(fn() -> Result[Unit, aio::IoError] {
+        if meet(here, ask, answer) {
+          while io.take(ask)? is Some(v) { let _ = io.put(answer, v)? }
+        }
+        Ok(())
+      })
+    })?
+    let took = io.concurrent(g, fn() -> Result[Int, aio::IoError] {
+      aio::on_one_thread(fn() -> Result[Int, aio::IoError] {
+        let took : Array[Int] = [0]
+        let _ = meet(here, ask, answer)
+        let end = clock_monotonic_us() + (ms * 1000).to_int64()
+        while clock_monotonic_us() < end {
+          let from = clock_monotonic_us()
+          for i in 0..<1000 {
+            let _ = io.put(ask, i)?
+            if io.take(answer)? is None { return Ok(0) }
+          }
+          took.push((clock_monotonic_us() - from).to_int())
+        }
+        ask.close()
+        Ok(middle(took))
+      })
+    })?
+    io.wait(took)
+  })
+}
+
+/// The last ones count: what started this program may stand in front of them.
+fn number(args : Array[String], from_end : Int, other : Int) -> Int {
+  let at = args.length() - from_end
+  if at >= 0 { args[at].to_int().unwrap_or(other) } else { other }
+}
+
+fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
+  let cores = number(args, 2, 1)
+  let ms = number(args, 1, 200)
+  let of_ms = turns_of_ms()
+  let io = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=64, cores=cores)?
+  for us in [0, 2, 5, 12] {
+    for tasks in [1, 2, 4, 16] {
+      let times = of_ms * us / 1000
+      let _ = all_of(io, tasks, times, us, 20)? // the threads are there, and it is known how long these take
+      io_println(world, "all \{cores} \{us} \{tasks} \{all_of(io, tasks, times, us, ms)?}")
+    }
+  }
+  let ns = if cores > 1 { there_and_back(io, ms)? } else { 0 }
+  if ns > 0 { io_println(world, "apart \{cores} 0 2 \{ns}") }
+  io.shutdown()
+}
+
+pub fn main(world : World) -> Int {
+  match run(world, args_get(world)) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "error: " + e.message())
+      1
+    }
+  }
+}

@@ -580,6 +580,10 @@ static int32_t rewind_input(reader_t *r) {
     }
     avformat_close_input(&r->fmt);
     r->fmt = again;
+    int32_t dec_st = input_apply_decoders(r, 1);
+    if (dec_st != 0) {
+        return dec_st;
+    }
     return 0;
 }
 

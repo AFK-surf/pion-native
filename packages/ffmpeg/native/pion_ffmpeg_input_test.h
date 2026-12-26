@@ -1059,6 +1059,57 @@ static void test_input_decoders(void) {
         EQ(pion_ffmpeg_reader_close(r), 0);
     }
 
+    // 5) Matroska bitmap subtitle with decoder override: rewind_input on seek must re-apply input decoders
+    // so a second seek does not fail with EINVAL when reopening the bitmap decoder.
+    if (avcodec_find_decoder_by_name("dvdsub") != NULL) {
+        char sub_mkv[512];
+        at(sub_mkv, "dec_sub.mkv");
+        AVFormatContext *in_v = NULL, *of = NULL;
+        EQ(avformat_open_input(&in_v, avi, NULL, NULL), 0);
+        CHECK(avformat_find_stream_info(in_v, NULL) >= 0);
+        EQ(avformat_alloc_output_context2(&of, NULL, "matroska", sub_mkv), 0);
+        CHECK(of != NULL);
+        AVStream *vst = avformat_new_stream(of, NULL);
+        CHECK(vst != NULL);
+        EQ(avcodec_parameters_copy(vst->codecpar, in_v->streams[0]->codecpar), 0);
+        vst->codecpar->codec_tag = 0;
+        AVStream *sst = avformat_new_stream(of, NULL);
+        CHECK(sst != NULL);
+        sst->codecpar->codec_type = AVMEDIA_TYPE_SUBTITLE;
+        sst->codecpar->codec_id = AV_CODEC_ID_HDMV_PGS_SUBTITLE;
+        sst->codecpar->width = 320;
+        sst->codecpar->height = 180;
+        sst->time_base = (AVRational){1, 1000};
+        EQ(avio_open(&of->pb, sub_mkv, AVIO_FLAG_WRITE), 0);
+        EQ(avformat_write_header(of, NULL), 0);
+        AVPacket *sp = av_packet_alloc();
+        CHECK(sp != NULL);
+        while (av_read_frame(in_v, sp) >= 0) {
+            if (sp->stream_index == 0) {
+                if (sp->pts == AV_NOPTS_VALUE) {
+                    sp->pts = sp->dts;
+                }
+                av_packet_rescale_ts(sp, in_v->streams[0]->time_base, vst->time_base);
+                sp->pos = -1;
+                EQ(av_write_frame(of, sp), 0);
+            }
+            av_packet_unref(sp);
+        }
+        av_packet_free(&sp);
+        EQ(av_write_trailer(of), 0);
+        avio_closep(&of->pb);
+        avformat_free_context(of);
+        avformat_close_input(&in_v);
+
+        int64_t r = pion_ffmpeg_reader_open(sub_mkv, (int64_t)strlen(sub_mkv), say_input(0, 0, "|0|s|dvdsub"));
+        CHECK(r > 0);
+        EQ(pion_ffmpeg_reader_bitmaps(r, 1, 0), 0);
+        EQ(pion_ffmpeg_reader_seek(r, 100000), 0);
+        EQ(pion_ffmpeg_reader_seek(r, 200000), 0);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        unlink(sub_mkv);
+    }
+
     unlink(avi);
     unlink(bad_avi);
     unlink(out_mkv);

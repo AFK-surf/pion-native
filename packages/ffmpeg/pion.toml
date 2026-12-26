@@ -1,6 +1,6 @@
 [package]
 name = "ffmpeg"
-version = "0.27.1"
+version = "0.28.0"
 license = "MIT"
 description = "Audio and video files for Pion over the FFmpeg libraries, which come along: probe, decode to RGBA / PCM16, exact seek, filter graphs, encode and mux, trim and join without re-encoding"
 

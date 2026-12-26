@@ -1,7 +1,7 @@
 #!/bin/sh
-# The Ubuntu packages of the Linux CI job. Two steps of ci.yml, with a cache of the .deb files between them:
+# The Ubuntu packages of Linux CI jobs. Two steps in a workflow, with a cache of the .deb files between them:
 #
-#   sh scripts/ci-apt.sh missing             # writes `packages` and `key` (the cache's) to $GITHUB_OUTPUT
+#   sh scripts/ci-apt.sh missing [package...] # writes `packages` and `key` (the cache's) to $GITHUB_OUTPUT
 #   sh scripts/ci-apt.sh install <dir> <packages>
 #
 # The key names the runner image and the packages, so the files kept are all that this image lacks: they are installed
@@ -14,22 +14,28 @@ set -eu
 missing() {
   packages=
   need() { packages="$packages $*"; }
-  pkg-config --exists sqlite3 || need libsqlite3-dev
-  pkg-config --exists libzstd || need libzstd-dev
-  pkg-config --exists libavfilter libavformat libswscale libswresample ||
-    need libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev
-  # The options of the program, for packages/ffmpeg/OPTIONS.md.
-  command -v ffmpeg >/dev/null || need ffmpeg
-  # ffmpeg_devices: a screen and a sound server for scripts/devices-test.sh.
-  pkg-config --exists libavdevice || need libavdevice-dev
-  command -v Xvfb >/dev/null || need xvfb
-  command -v pulseaudio >/dev/null || need pulseaudio
-  /sbin/ldconfig -p | grep -q 'libpulse\.so\.0 ' || need libpulse0
-  # gpu: runtime libraries only (loaded with dlopen), rendering on Mesa's llvmpipe.
-  /sbin/ldconfig -p | grep -q 'libEGL\.so\.1 ' || need libegl1
-  /sbin/ldconfig -p | grep -q 'libGLESv2\.so\.2 ' || need libgles2
-  ls /usr/share/glvnd/egl_vendor.d/*mesa*.json >/dev/null 2>&1 || need libegl-mesa0
-  ls /usr/lib/x86_64-linux-gnu/dri/swrast_dri.so >/dev/null 2>&1 || need libgl1-mesa-dri
+  if [ "$#" -gt 0 ]; then
+    for package in "$@"; do
+      [ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" = installed ] || need "$package"
+    done
+  else
+    pkg-config --exists sqlite3 || need libsqlite3-dev
+    pkg-config --exists libzstd || need libzstd-dev
+    pkg-config --exists libavfilter libavformat libswscale libswresample ||
+      need libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev
+    # The options of the program, for packages/ffmpeg/OPTIONS.md.
+    command -v ffmpeg >/dev/null || need ffmpeg
+    # ffmpeg_devices: a screen and a sound server for scripts/devices-test.sh.
+    pkg-config --exists libavdevice || need libavdevice-dev
+    command -v Xvfb >/dev/null || need xvfb
+    command -v pulseaudio >/dev/null || need pulseaudio
+    /sbin/ldconfig -p | grep -q 'libpulse\.so\.0 ' || need libpulse0
+    # gpu: runtime libraries only (loaded with dlopen), rendering on Mesa's llvmpipe.
+    /sbin/ldconfig -p | grep -q 'libEGL\.so\.1 ' || need libegl1
+    /sbin/ldconfig -p | grep -q 'libGLESv2\.so\.2 ' || need libgles2
+    ls /usr/share/glvnd/egl_vendor.d/*mesa*.json >/dev/null 2>&1 || need libegl-mesa0
+    ls /usr/lib/x86_64-linux-gnu/dri/swrast_dri.so >/dev/null 2>&1 || need libgl1-mesa-dri
+  fi
   packages=${packages# }
   echo "missing: ${packages:-nothing}"
   sum=$(printf '%s' "$packages" | sha256sum | cut -c 1-16)
@@ -121,14 +127,17 @@ install_packages() {
 }
 
 case $1 in
-missing) missing ;;
+missing)
+  shift
+  missing "$@"
+  ;;
 install)
   debs=$2
   packages=$3
   install_packages
   ;;
 *)
-  echo "usage: ci-apt.sh missing | install <dir> <packages>" >&2
+  echo "usage: ci-apt.sh missing [package...] | install <dir> <packages>" >&2
   exit 2
   ;;
 esac

@@ -39,12 +39,19 @@ fn on_hardware(p : Player) -> Bool {
   }
 }
 
-/// The next picture. One on the card is the caller's to close.
-fn next_decoded(p : Player, what : String) -> PictureDecodedResult {
+/// The next picture. One on the card is the caller's to close. With `sink` its clock goes on meanwhile, as a sound card's does: on a
+/// busy machine the player leaves out pictures that would be over before they are decoded, and then its next one is due a little
+/// later.
+fn next_decoded(p : Player, what : String, sink : Option[FakeAudioOut] = None) -> PictureDecodedResult {
   let deadline = mono_us() + 5000000L
   while mono_us() < deadline {
     match p.picture_decoded() {
-      Unchanged | Empty => unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      Unchanged | Empty => {
+        unsafe { pion_ffmpeg_player_sleep_ms(1) }
+        if let Some(s) = sink {
+          s.advance_us(1000L)
+        }
+      }
       got => {
         assert_eq(p.state().on_surface, got is Surface(_), "\{what}: on_surface")
         return got
@@ -151,12 +158,12 @@ test "surfaces: each one that is shown, dropped or left over is closed, and one 
   }
   assert_held(p, kept.length(), "paused at the start")
   ok_pl(p.play(), "play")
-  // In steps of 0.12 s, so that two pictures of three are dropped, with jumps between them.
-  for jump in [Some(3000000L), Some(400000L), None] {
+  // In steps of 0.12 s, so that two pictures of three are dropped, with jumps between them, all well before the end of the film.
+  for jump in [Some(2000000L), Some(400000L), None] {
     for step in 0..<6 {
-      wait_sink_ready_decoded(p, sink, 200000L, "step \{step}")
+      wait_sink_runs(p, sink, 120000L, "step \{step}")
       sink.advance_us(120000L)
-      match next_decoded(p, "step \{step}") {
+      match next_decoded(p, "step \{step}", sink = Some(sink)) {
         Surface(s) => {
           cards = cards + 1
           ok_ff(s.close(), "close")
@@ -191,14 +198,14 @@ test "surfaces: each one that is shown, dropped or left over is closed, and one 
   }
 }
 
-/// `wait_sink_ready` without a look at the pictures, which would take them.
-fn wait_sink_ready_decoded(p : Player, sink : FakeAudioOut, least_us : Int64, what : String) -> Unit {
+/// Waits until the clock can go on by `by_us`: the sink runs and has that much sound. The status does not say that. It is `Playing`
+/// during a jump too, when the sink is held and the sound still in it is from before the jump.
+fn wait_sink_runs(p : Player, sink : FakeAudioOut, by_us : Int64, what : String) -> Unit {
   let deadline = mono_us() + 5000000L
   while mono_us() < deadline {
-    let st = p.state()
-    let clk = ok_str(sink.clock(), "clock")
     let all = p.core.with_lock(fn(c) { c.audio_eof })
-    if st.status is Playing && (all || (clk.written_frames - clk.position_frames) * 1000000L >= least_us * 48000L) {
+    let clk = ok_str(sink.clock(), "clock")
+    if !clk.paused && (all || clk.buffered_frames * 1000000L >= by_us * 48000L) {
       return
     }
     if let Surface(s) = p.picture_decoded() {

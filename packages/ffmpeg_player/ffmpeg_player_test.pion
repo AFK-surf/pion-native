@@ -3152,3 +3152,132 @@ test "picture_imm returns zero-copy ImmBytes matching picture()" {
   assert_true(p2.picture_imm() is PictureImmResult::Empty)
   assert_true(wait_workers_zero(2000))
 }
+
+test "Stream (HLS) skips late video at reader level without stalling audio" {
+  // Deterministic reader-level skip test for `combined_stream_worker`:
+  // seg0.ts has 1.0s of video (25 frames) and 2.5s of audio (63 frames), so the audio clock
+  // can advance cleanly to 1.8s while staying Playing. seg1.ts starts at ~1.0s (discontinuity
+  // aligned to seg0's video end / EXTINF 1.0), so its early video frames are behind the 1.8s
+  // audio clock and MUST be skipped via `StreamReader::set_video_skip_before` + `take_skipped_video`.
+  let w = 64
+  let h = 48
+  let vcfg = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(w, h, 25),
+    encoder: "mpeg2video",
+    bit_rate: 400000L,
+    options: [("g", "25"), ("bf", "0")],
+  }
+  let acfg = [ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), encoder: "aac", bit_rate: 128000L }]
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "mpegts",
+    video: Some(vcfg),
+    audio: acfg,
+  }
+  let pic = Bytes::new(w * h * 4)
+  pic[3] = 255.to_byte()
+  let pcm = Bytes::new(1920 * 4) // 40ms @ 48kHz stereo s16le
+
+  let wr0 = ok_ff(ffmpeg::Writer::open_memory(cfg), "Writer::open_memory seg0")
+  for f in 0..<25 {
+    pic[0] = (20 + f * 6).to_byte()
+    ok_ff(wr0.write_video(pic), "write_video seg0")
+    ok_ff(wr0.write_audio(pcm), "write_audio seg0")
+  }
+  for _ in 0..<38 {
+    ok_ff(wr0.write_audio(pcm), "write_audio seg0 tail")
+  }
+  let seg0_imm = ok_ff(wr0.finish_bytes(), "finish_bytes seg0").to_imm()
+  ok_ff(wr0.close(), "close seg0")
+
+  let wr1 = ok_ff(ffmpeg::Writer::open_memory(cfg), "Writer::open_memory seg1")
+  for f in 0..<50 {
+    pic[0] = (20 + f * 4).to_byte()
+    ok_ff(wr1.write_video(pic), "write_video seg1")
+    ok_ff(wr1.write_audio(pcm), "write_audio seg1")
+  }
+  let seg1_imm = ok_ff(wr1.finish_bytes(), "finish_bytes seg1").to_imm()
+  ok_ff(wr1.close(), "close seg1")
+
+  let m3u8 = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2.0,\nseg1.ts\n#EXT-X-ENDLIST\n"
+  let m3u8_imm = m3u8.to_bytes().to_imm()
+
+  let stream = match ffmpeg_stream::Stream::open("https://example.com/skip.m3u8", ffmpeg_stream::stream_options()) {
+    Ok(s) => s
+    Err(e) => panic("Stream::open: \{e.message()}")
+  }
+  let release_seg1 = Mutex::new([false])
+  let s_bg = stream
+  let _ = spawn_worker(fn() -> Unit {
+    while true {
+      match s_bg.next() {
+        Some(ask) => {
+          if ask.url.ends_with(".m3u8") {
+            let _ = s_bg.give(ask.id, m3u8_imm.to_bytes())
+            s_bg.done(ask.id)
+          } else if ask.url.ends_with("seg0.ts") {
+            let _ = s_bg.give(ask.id, seg0_imm.to_bytes())
+            s_bg.done(ask.id)
+          } else {
+            let dl = mono_us() + 5000000L
+            while !release_seg1.with_lock(fn(g) { g[0] }) && mono_us() < dl {
+              unsafe { pion_ffmpeg_player_sleep_ms(2) }
+            }
+            let _ = s_bg.give(ask.id, seg1_imm.to_bytes())
+            s_bg.done(ask.id)
+          }
+        }
+        None => break
+      }
+    }
+  })
+
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 3000, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{
+    ..player_options(),
+    buffer_low_ms: 25,
+    buffer_high_ms: 80,
+    max_video_queue_bytes: 1L,
+    audio_sink: Some(sink),
+  }
+  let p = ok_pl(Player::open_stream(stream, opts), "Player::open_stream skip")
+  assert_true(wait_first_picture(p, 3000) is Some(_))
+  ok_pl(p.play(), "play stream skip")
+  assert_status(wait_status(p, PlaybackStatus::Playing, 5000), PlaybackStatus::Playing, "stream playing")
+
+  // Wait for seg0's audio to buffer >= 2.0s in sink, then advance clock to 1.8s (ahead of seg1's 1.0s start).
+  let fill_dl = mono_us() + 5000000L
+  while p.state().buffered_us < 2000000L && mono_us() < fill_dl {
+    let _ = p.picture()
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+  }
+  assert_true(p.state().buffered_us >= 2000000L)
+  sink.advance_us(1800000L)
+  let _ = p.picture()
+
+  // Release seg1.ts while keeping picture() uncalled so only StreamReader::set_video_skip_before can record new drops.
+  let drops_before = p.state().dropped_frames
+  release_seg1.with_lock(fn(g) { g[0] = true })
+  let _ = p.core.with_lock(fn(c) {
+    c.last_video_shown_mono_us = sink.now_us()
+    c.bell.ring()
+  })
+  let skip_dl = mono_us() + 5000000L
+  let mut skipped = false
+  while mono_us() < skip_dl {
+    let st = p.state()
+    assert_status(st, PlaybackStatus::Playing, "stream stays Playing on video lag")
+    if st.dropped_frames > drops_before {
+      skipped = true
+      break
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+  }
+  if !skipped {
+    let st = p.state()
+    let vpts = p.core.with_lock(fn(c) { c.video_last_pts_us })
+    panic("combined_stream_worker set_video_skip_before did not record dropped_frames: pos=\{st.position_us} buf=\{st.buffered_us} vpts=\{vpts} drops=\{st.dropped_frames} before=\{drops_before}")
+  }
+  p.close()
+  assert_true(wait_workers_zero(2000))
+}

@@ -2097,6 +2097,7 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
 fn combined_stream_worker(
   core : Mutex[PlayerCore],
   bell : ffmpeg::Bell,
+  sink : AudioSink,
   stream : ffmpeg_stream::Stream,
 ) -> Unit {
   let sr = match stream.reader() {
@@ -2113,6 +2114,11 @@ fn combined_stream_worker(
   }
   let mut heard = 0L
   let mut my_seek_gen = 0L
+  let mut skip_active = false
+  let mut discard_mode = ffmpeg::VideoDiscard::Default
+  let mut avg_work_us = 0L
+  let mut est_decode_us = 0L
+  let mut last_frame_dur_us = 33333L
   while true {
     let (closed, failed, want_seek, can_read, both_eof) = core.with_lock(fn(c) {
       let ws = if c.seek_gen != my_seek_gen {
@@ -2132,6 +2138,8 @@ fn combined_stream_worker(
     }
     if let Some((gen, target_us)) = want_seek {
       my_seek_gen = gen
+      skip_active = false
+      discard_mode = ffmpeg::VideoDiscard::Default
       let _ = stream.seek(target_us)
       core.with_lock(fn(c) {
         if c.seek_gen == gen {
@@ -2155,11 +2163,63 @@ fn combined_stream_worker(
       }
       continue
     }
-    match sr.read_frame() {
+    let clk_pre = match sink.clock() {
+      Ok(c) => Some(c)
+      Err(_) => None
+    }
+    let now_pre = sink.now_us()
+    let stream_lag = core.with_lock(fn(c) {
+      if c.closed || !c.user_playing || c.ended || c.buffering || !c.shown_any || c.video_need_show || c.video_seek_gen != c.seek_gen {
+        return None
+      }
+      Some(c.clock_us(clk_pre, now_pre, None) - c.video_last_pts_us)
+    })
+    let want_discard = match stream_lag {
+      Some(lag) if lag > 300000L => ffmpeg::VideoDiscard::NonRef
+      Some(lag) if lag <= 100000L => ffmpeg::VideoDiscard::Default
+      Some(_) => discard_mode
+      None => ffmpeg::VideoDiscard::Default
+    }
+    if want_discard != discard_mode {
+      if sr.set_video_discard(want_discard) is Ok(()) {
+        discard_mode = want_discard
+      }
+    }
+    let skip_thresh = core.with_lock(fn(c) {
+      c.video_skip_threshold(clk_pre, now_pre, avg_work_us, est_decode_us, last_frame_dur_us)
+    })
+    match skip_thresh {
+      Some(t) => {
+        let _ = sr.set_video_skip_before(Some(t))
+        skip_active = true
+      }
+      None =>
+      if skip_active {
+        let _ = sr.set_video_skip_before(None)
+        skip_active = false
+      }
+    }
+    let read_t0 = mono_us()
+    let read_res = sr.read_frame()
+    let read_dt = (mono_us() - read_t0).max(0L)
+    let skipped_n = if skip_active { sr.take_skipped_video() } else { 0L }
+    if skipped_n > 0L {
+      let per_dec = ((read_dt - avg_work_us).max(1000L) / skipped_n).min(100000L)
+      est_decode_us = if est_decode_us == 0L { per_dec } else { (est_decode_us * 3L + per_dec) / 4L }
+    } else if read_res is Ok(Some(ffmpeg::Frame::Video(_))) {
+      avg_work_us = if avg_work_us == 0L { read_dt } else { (avg_work_us * 3L + read_dt) / 4L }
+    }
+    match read_res {
       Ok(Some(ffmpeg::Frame::Video(vf))) => {
         let qvf = QueuedVideo::from_frame(vf, my_seek_gen, false)
+        if qvf.duration_us > 0L {
+          last_frame_dur_us = qvf.duration_us
+        }
         core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
+            if skipped_n > 0L {
+              c.dropped_frames = c.dropped_frames + skipped_n
+            }
             c.video_q_bytes = c.video_q_bytes + qvf.rgba.length().to_int64()
             c.video_q.push(qvf)
             c.video_last_pts_us = qvf.pts_us
@@ -2171,6 +2231,9 @@ fn combined_stream_worker(
         let qaf = QueuedAudio::from_frame(af, my_seek_gen)
         core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
+            if skipped_n > 0L {
+              c.dropped_frames = c.dropped_frames + skipped_n
+            }
             c.has_audio = true
             let dur = if qaf.duration_us > 0L {
               qaf.duration_us
@@ -2186,9 +2249,20 @@ fn combined_stream_worker(
         })
         let _ = bell.ring()
       }
+      Ok(Some(_)) =>
+      if skipped_n > 0L {
+        core.with_lock(fn(c) {
+          if !c.closed && c.seek_gen == my_seek_gen {
+            c.dropped_frames = c.dropped_frames + skipped_n
+          }
+        })
+      }
       Ok(None) => {
         core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
+            if skipped_n > 0L {
+              c.dropped_frames = c.dropped_frames + skipped_n
+            }
             c.video_eof = true
             c.audio_eof = true
           }
@@ -2198,6 +2272,9 @@ fn combined_stream_worker(
       Err(e) => {
         core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
+            if skipped_n > 0L {
+              c.dropped_frames = c.dropped_frames + skipped_n
+            }
             c.failed = Some(PlayerError::Stream(e))
           }
         })
@@ -2821,7 +2898,8 @@ pub fn Player::open_stream(
   })
   let c1 = core
   let b1 = bell
-  if spawn_worker(fn() -> Unit { combined_stream_worker(c1, b1, stream) }) is Err(ec) {
+  let s1 = sink
+  if spawn_worker(fn() -> Unit { combined_stream_worker(c1, b1, s1, stream) }) is Err(ec) {
     let _ = bell.close()
     sink.close_nonblocking()
     return Err(PlayerError::Audio("failed to spawn stream worker: \{ec}"))

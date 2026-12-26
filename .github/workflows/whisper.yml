@@ -33,7 +33,8 @@ jobs:
           - { target: linux-x86_64, os: ubuntu-latest, pion: true }
           - { target: linux-arm64, os: ubuntu-24.04-arm, pion: false }
           - { target: macos-arm64, os: macos-15, pion: true }
-          - { target: windows-x86_64, os: windows-latest, pion: true }
+          # The oldest Windows that GitHub has: its tar, with which pionc unpacks, reads no xz, as that of newer ones does.
+          - { target: windows-x86_64, os: windows-2022, pion: true }
     defaults:
       run:
         shell: bash

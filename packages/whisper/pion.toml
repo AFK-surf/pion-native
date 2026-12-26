@@ -1,6 +1,6 @@
 [package]
 name = "whisper"
-version = "0.2.2"
+version = "0.2.3"
 license = "MIT"
 description = "Speech to text on the user's own machine with whisper.cpp: sentences with their times from 16 kHz sound, in a thread of its own, with models that need not be trusted; Metal on Apple's systems, the processor elsewhere"
 
@@ -48,8 +48,8 @@ url = "https://github.com/AFK-surf/pion-native/releases/download/whisper-engine-
 sha256 = "86036fd9ee0c3b45b8de461c15a9c4232e8864600bef85630aca223ce93f4f6d"
 
 [prebuilt.default.amd64_win]
-url = "https://github.com/AFK-surf/pion-native/releases/download/whisper-engine-1.9.6-2/whisper-windows-x86_64.tar.xz"
-sha256 = "2454625e521dd1ce038ab2561389ba50c9d526fc5ec6eb874c8db08f4784bf39"
+url = "https://github.com/AFK-surf/pion-native/releases/download/whisper-engine-1.9.6-3/whisper-windows-x86_64.tar.gz"
+sha256 = "5a7a366650e781805a9dea45250c75fb4599ec07a4dc9d07d4d6070b5ec83122"
 
 [prebuilt.default.android_arm64]
 url = "https://github.com/AFK-surf/pion-native/releases/download/whisper-engine-1.9.6-2/whisper-android-arm64.tar.xz"

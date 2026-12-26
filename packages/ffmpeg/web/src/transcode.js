@@ -1406,11 +1406,16 @@ export async function layOver(job, overlays, size, signal) {
  */
 export function openExport(ff, { inputs, ofPart, joined, stream, edit, size }, output, more = {}) {
   const parts = jobParts((part) => inputs[ofPart(part)].stream, edit, size, { input: ofPart });
-  const job = ff.openJob(jobInputs(inputs).map((one, i) => ({ ...one, cutShort: mayBreakOff(inputs[i].info) })), output, {
-    parts, joined, video: stream !== null, audio: false, encodeOutside: true,
-    width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
-    videoFilters: stream === null ? '' : videoFilters(edit, size), audioFilters: '', ...more,
-  });
+  const wantAudio = Boolean(more.audio);
+  const job = ff.openJob(
+    jobInputs(inputs).map((one, i) => ({ ...one, sound: wantAudio && one.sound, cutShort: mayBreakOff(inputs[i].info) })),
+    output,
+    {
+      parts, joined, video: stream !== null, audio: false, encodeOutside: true,
+      width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
+      videoFilters: stream === null ? '' : videoFilters(edit, size), audioFilters: '', ...more,
+    },
+  );
   return { job, parts };
 }
 

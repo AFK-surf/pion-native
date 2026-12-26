@@ -1,0 +1,57 @@
+import "aio"
+
+/// `senders` threads send `items` numbers to `takers` threads through a queue of `room` places; ns for each.
+fn cross(world : World, senders : Int, takers : Int, room : Int, items : Int) -> Int64 {
+  let ch : Channel[Int] = Channel::new(room)
+  let left = AtomicInt::new(senders)
+  let start = clock_monotonic_us()
+  scope(world, fn(s : Scope) -> Unit {
+    for _ in 0..<takers {
+      spawn(s, fn() -> Unit {
+        while ch.recv() is Some(_) {
+          ()
+        }
+      })
+    }
+    for _ in 0..<senders {
+      spawn(s, fn() -> Unit {
+        for i in 0..<(items / senders) {
+          let _ = ch.send(i)
+        }
+        if left.fetch_add(-1) == 1 {
+          ch.close()
+        }
+      })
+    }
+  })
+  (clock_monotonic_us() - start) * 1000L / items.to_int64()
+}
+
+/// One thread fills it and empties it again.
+fn alone(room : Int, rounds : Int) -> Int64 {
+  let ch : Channel[Int] = Channel::new(room)
+  let start = clock_monotonic_us()
+  for _ in 0..<rounds {
+    for i in 0..<room {
+      let _ = ch.send(i)
+    }
+    for _ in 0..<room {
+      let _ = ch.recv()
+    }
+  }
+  (clock_monotonic_us() - start) * 1000L / (room * rounds).to_int64()
+}
+
+pub fn main(world : World) -> Int {
+  // With a line of the library, so that its C part is there and the channel its own.
+  let io = match aio::Io::open(world, backend=aio::Backend::Threads) {
+    Ok(io) => io
+    Err(_) => return 1
+  }
+  let _ = io.shutdown()
+  io_println(world, "1to1 " + cross(world, 1, 1, 256, 1000000).to_string())
+  io_println(world, "4to4 " + cross(world, 4, 4, 256, 1000000).to_string())
+  io_println(world, "1to1-one " + cross(world, 1, 1, 1, 100000).to_string())
+  io_println(world, "alone " + alone(256, 20000).to_string())
+  0
+}

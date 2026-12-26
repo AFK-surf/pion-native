@@ -9,7 +9,7 @@ ffmpeg = { path = "../ffmpeg" }
 
 [link.linux]
 c_sources = ["native/pion_ffmpeg_devices.c"]
-cc_flags = ["-idirafter/usr/include/ffmpeg"]
+cc_flags = ["-isystem/usr/include/ffmpeg"]
 libs = ["avdevice", "avformat", "avutil", "dl"]
 
 [link.macos]

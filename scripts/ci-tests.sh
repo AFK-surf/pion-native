@@ -136,10 +136,22 @@ check_ffmpeg() {
   done
 }
 
+# Fails when the C of a program that was just built is compiled again: pionc keeps none that has a flag it does not know.
+c_is_kept() { # program; asked twice, since a directory of headers that changes meanwhile is a reason too
+  for _ in 1 2; do
+    again=$(PION_CAS_TRACE=1 "$PIONC" build -o "$DIR/again-$(basename "$1")" "$1" 2>&1) || break
+    c=$(printf '%s\n' "$again" | grep 'cstub=') || break
+    case "$c" in *' MISS '*) ;; *) return 0 ;; esac
+  done
+  printf '%s\n' "$again"
+  return 1
+}
+
 run_ffmpeg() {
   no_failed "$PIONC" test --json packages/ffmpeg &&
     ok_json "$PIONC" test --json packages/ffmpeg/examples/remote &&
-    "$PIONC" run packages/ffmpeg/e2e/threads
+    "$PIONC" run packages/ffmpeg/e2e/threads &&
+    c_is_kept packages/ffmpeg/e2e/threads
 }
 
 run_ffmpeg_stream() {
@@ -264,6 +276,7 @@ devices_key() {
 
 build_devices() {
   "$PIONC" build -o "$DIR/record" packages/ffmpeg_devices/examples/record || return 1
+  c_is_kept packages/ffmpeg_devices/examples/record || return 1
   # The bridge is not optimized: the C suite has that build, and here nearly all is waiting.
   libs="libavdevice libavfilter libavformat libavcodec libswscale libswresample libavutil"
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose

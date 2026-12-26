@@ -10,11 +10,12 @@ description = "Zstandard (RFC 8878) for Pion over the system libzstd: one-shot c
 c_sources = ["native/pion_zstd.c"]
 libs = ["zstd", "pthread"]
 
-# Homebrew's directories are searched last (`-idirafter`, and `flags` rather than `search_paths`): they hold other
-# libraries too, and a dependency's search paths come before those of the program.
+# Homebrew's directories are searched after those of the program (`-isystem`, and `flags` rather than `search_paths`):
+# they hold other libraries too, and a dependency's search paths come before those of the program. Never `-idirafter`:
+# `pionc` does not know it, and compiles C anew in every build that has a flag it does not know.
 [link.macos]
 c_sources = ["native/pion_zstd.c"]
-cc_flags = ["-idirafter/opt/homebrew/include", "-idirafter/usr/local/include"]
+cc_flags = ["-isystem/opt/homebrew/include", "-isystem/usr/local/include"]
 flags = ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
 libs = ["zstd"]
 

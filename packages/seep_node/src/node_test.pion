@@ -5,6 +5,7 @@ import "netaddr"
 import "netwatch"
 import "quic"
 import "seep"
+import "seep_lan"
 import "seep_p2p"
 import "seep_quic"
 import "seep_runtime"
@@ -944,4 +945,173 @@ test "silent crash-restart within 5s recovers on second dial before rival window
 
   node_b.close(w, now_us())
   node_a2.close(w, now_us())
+}
+
+///| `n` rows of `size` characters each.
+fn make_rows_delta(actor : Bytes, n : Int, size : Int) -> dstate_sync::DeltaBatch {
+  let st = dstate_sync::SyncStore::new()
+  let text = base64::hex_encode(det_bytes(77, size / 2))
+  let mut seq = 1L
+  for i in 0..<n {
+    let row = "row/" + i.to_string()
+    let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq, seq, actor)
+    let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1001L + seq, seq + 1L, actor)
+    seq = seq + 2L
+    let _ = st.apply_local_entity(row, dstate_sync::EntityLifecycle::live(c1))
+    let _ = st.apply_local_cell(dstate_sync::Cell::new(row, "v", c1, c2, dstate_sync::CellValue::Str(i.to_string() + text)))
+  }
+  dstate_sync::extract_delta_ctx(st, dstate_sync::DotContext::new())
+}
+
+fn spin_us(us : Int64) -> Unit {
+  let end = now_us() + us
+  while now_us() < end { let _ = 0 }
+}
+
+test "a first sync of several pages is quick for a host that polls every 33 ms" (w : World) {
+  let domain = test_domain()
+  let id_a = make_identity(domain, 5000)
+  let id_b = make_identity(domain, 5100)
+  let (roster, keys) = make_group(domain, id_a, id_b, 5200)
+  let gid = roster.group_id()
+  let store_a = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let store_b = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let a = bind_node(w, id_a, store_a, [], KeepAliveProfile::Desktop, 5001)
+  let b = bind_node(w, id_b, store_b, [], KeepAliveProfile::Desktop, 5002)
+  // The clock of the nodes moves 33 ms from poll to poll, whatever the machine does meanwhile.
+  let t0 = now_us()
+  let mut t = t0
+  expect(a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, t).is_ok(), "group a")
+  expect(b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, t).is_ok(), "group b")
+  // 5000 rows of 900 characters, which is more than one page of 4 MiB.
+  expect(a.apply_local_delta(w, gid, make_rows_delta(id_a.device_card().actor_id(), 5000, 900), t).is_ok(), "delta")
+  expect(a.add_peer(w, b.addr(), Some(id_b.device_card().fingerprint()), [gid], t).is_ok(), "peer")
+  let mut synced = false
+  let mut lost = 0
+  while !synced && t - t0 < 5000000L {
+    t = t + 33000L
+    expect(a.poll(w, t).is_ok(), "poll a")
+    // Loopback needs a moment to deliver.
+    spin_us(100L)
+    expect(b.poll(w, t).is_ok(), "poll b")
+    spin_us(100L)
+    // `next_stream_id` counts every stream a node ever had.
+    if a.next_stream_id > 2 || b.next_stream_id > 2 { lost = lost + 1 }
+    if b.group_stats(gid) is Some(s) && s.deltas_persisted >= 2 {
+      synced = a.group_projection(gid) is Ok(pa) && b.group_projection(gid) is Ok(pb) && pa == pb
+    }
+  }
+  let took = ((t - t0) / 1000L).to_string() + " ms"
+  expect(synced, "synced within 5 s of the nodes' time, gave up after " + took)
+  expect(lost == 0 && a.next_stream_id == 2 && b.next_stream_id == 2, "one stream carried it all")
+  a.close(w, t)
+  b.close(w, t)
+}
+
+fn lan_peer(mode : seep_lan::BeaconMode, id : Bytes, ip : String, port : Int) -> seep_lan::LanPeer {
+  let address = match netaddr::IpAddr::parse(ip) {
+    Some(a) => a
+    None => panic("ip " + ip)
+  }
+  seep_lan::LanPeer::{ mode, id, address, port, name: "device", needs_key: false }
+}
+
+fn addrs_text(n : SeepNode, id : seep_quic::EndpointId) -> String {
+  let out : Array[String] = []
+  for a in n.driver.peer_addrs(id) { out.push(a.to_string()) }
+  out.sort()
+  out.join(" ")
+}
+
+test "LAN events are kept for the application, the last 256 of them" (w : World) {
+  let domain = test_domain()
+  let id = make_identity(domain, 6000)
+  let store = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let n = bind_node(w, id, store, [], KeepAliveProfile::Desktop, 6001)
+  let t = now_us()
+  expect(n.take_lan_events().length() == 0, "none yet")
+  for i in 1..<301 {
+    let peer = lan_peer(seep_lan::BeaconMode::PublicNearby, det_bytes(6100, 32), "192.0.2.7", i)
+    let ev = if i % 2 == 0 { seep_p2p::NetEvent::LanPeerLost(peer) } else { seep_p2p::NetEvent::LanPeerFound(peer) }
+    expect(n.handle_net_event(w, ev, t).is_ok(), "event")
+  }
+  let events = n.take_lan_events()
+  expect(events.length() == 256, "bounded, got " + events.length().to_string())
+  for i in 0..<events.length() {
+    let port = 45 + i
+    let ok = match events[i] {
+      seep_lan::BeaconEvent::Found(p) => p.port == port && port % 2 == 1
+      seep_lan::BeaconEvent::Lost(p) => p.port == port && port % 2 == 0
+    }
+    expect(ok, "the last events, in order, at " + i.to_string())
+  }
+  expect(n.take_lan_events().length() == 0, "taken only once")
+  n.close(w, t)
+}
+
+test "LAN events move the discovered addresses of a registered peer" (w : World) {
+  let domain = test_domain()
+  let id_a = make_identity(domain, 6200)
+  let id_b = make_identity(domain, 6300)
+  let store = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let n = bind_node(w, id_a, store, [], KeepAliveProfile::Desktop, 6201)
+  let peer_id = make_secret_for(id_b).public()
+  let print = id_b.device_card().fingerprint()
+  let manual = match netaddr::SocketAddr::parse("10.0.0.1:7000") { Some(a) => a; None => panic("addr") }
+  let t = now_us()
+  let addr = seep_quic::EndpointAddr::new(peer_id).with_addrs([manual])
+  expect(n.add_peer(w, addr, Some(print), [], t).is_ok(), "peer")
+  let p = match n.peers.get(peer_id.to_hex()) { Some(r) => r; None => panic("record") }
+  let group = seep_lan::BeaconMode::GroupPeer
+  let step = fn(found : Bool, peer : seep_lan::LanPeer, want : String) -> Unit {
+    let ev = if found { seep_p2p::NetEvent::LanPeerFound(peer) } else { seep_p2p::NetEvent::LanPeerLost(peer) }
+    expect(n.handle_net_event(w, ev, t).is_ok(), "event")
+    expect(addrs_text(n, peer_id) == want, "want " + want + ", got " + addrs_text(n, peer_id))
+  }
+  // A peer that waits for its next attempt is tried at once.
+  p.backoff_ms = 60000L
+  p.next_dial_us = t + 60000000L
+  // Named by its certificate, then by its endpoint.
+  step(true, lan_peer(group, print, "192.0.2.10", 7001), "10.0.0.1:7000 192.0.2.10:7001")
+  expect(p.next_dial_us == t && p.backoff_ms == n.reconnect_min_ms, "dialed at once")
+  step(true, lan_peer(group, peer_id.to_bytes(), "192.0.2.11", 7001), "10.0.0.1:7000 192.0.2.10:7001 192.0.2.11:7001")
+  // Said twice, it is there once. A new port takes the place of the old one, which is never lost.
+  step(true, lan_peer(group, print, "192.0.2.10", 7001), "10.0.0.1:7000 192.0.2.10:7001 192.0.2.11:7001")
+  step(true, lan_peer(group, print, "192.0.2.10", 7002), "10.0.0.1:7000 192.0.2.10:7002 192.0.2.11:7001")
+  // Not this peer, not this mode, no port.
+  let same = "10.0.0.1:7000 192.0.2.10:7002 192.0.2.11:7001"
+  step(true, lan_peer(group, det_bytes(6400, 32), "192.0.2.12", 7001), same)
+  step(true, lan_peer(seep_lan::BeaconMode::PublicNearby, print, "192.0.2.12", 7001), same)
+  step(true, lan_peer(group, print, "192.0.2.12", 0), same)
+  step(true, lan_peer(group, print, "192.0.2.12", 65536), same)
+  // The other addresses stay, in the end those from elsewhere.
+  step(false, lan_peer(group, print, "192.0.2.10", 7001), same)
+  step(false, lan_peer(group, print, "192.0.2.10", 7002), "10.0.0.1:7000 192.0.2.11:7001")
+  step(false, lan_peer(group, peer_id.to_bytes(), "192.0.2.11", 7001), "10.0.0.1:7000")
+  expect(n.lan_peer_addrs.keys().length() == 0, "nothing is kept of a peer that is gone")
+  expect(n.take_lan_events().length() == 11, "every event reaches the application")
+  n.close(w, t)
+}
+
+test "a peer known only by its ID connects once the LAN beacon finds it" (w : World) {
+  let domain = test_domain()
+  let id_a = make_identity(domain, 6500)
+  let id_b = make_identity(domain, 6600)
+  let (roster, keys) = make_group(domain, id_a, id_b, 6700)
+  let gid = roster.group_id()
+  let store_a = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let store_b = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let a = bind_node(w, id_a, store_a, [], KeepAliveProfile::Desktop, 6501)
+  let b = bind_node(w, id_b, store_b, [], KeepAliveProfile::Desktop, 6502)
+  expect(a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now_us()).is_ok(), "group a")
+  expect(b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now_us()).is_ok(), "group b")
+  let print = id_b.device_card().fingerprint()
+  expect(a.add_peer(w, seep_quic::EndpointAddr::new(b.id()), Some(print), [gid], now_us()).is_ok(), "peer")
+  expect(a.poll(w, now_us()).is_ok() && a.peer_path(b.id()).is_none(), "no way there yet")
+  let port = match b.driver.local_addr() { Ok(at) => at.port; Err(e) => panic(e.to_string()) }
+  let found = seep_p2p::NetEvent::LanPeerFound(lan_peer(seep_lan::BeaconMode::GroupPeer, print, "127.0.0.1", port))
+  expect(a.handle_net_event(w, found, now_us()).is_ok(), "found")
+  expect(poll_pair_until(w, a, b, 5000L, fn() -> Bool { a.peer_path(b.id()).is_some() }), "connected")
+  a.close(w, now_us())
+  b.close(w, now_us())
 }

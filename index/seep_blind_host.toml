@@ -1,5 +1,5 @@
 name = "seep_blind_host"
-version = "0.2.2"
+version = "0.2.3"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "seep_blind_host-v0.2.2"
+tag = "seep_blind_host-v0.2.3"
 subdir = "packages/seep_blind_host"

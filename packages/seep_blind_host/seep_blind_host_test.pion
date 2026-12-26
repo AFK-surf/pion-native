@@ -2102,3 +2102,236 @@ test "a state database of another schema version is refused and left as it is" {
   }
   if fs_ops::remove(base, true) is Err(e) { panic(e.message()) }
 }
+
+///| Run `run` against a server that gives every request the status it is set to. The URL of the
+///| second one has nobody behind it.
+fn with_status_server(w : World, run : (String, String, AtomicInt) -> Unit) -> Unit {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen")
+  let port = tcp_local_port(w, lfd)
+  let gone = tcp_listen(w, "127.0.0.1", 0)
+  expect(gone >= 0, "listen")
+  let gone_port = tcp_local_port(w, gone)
+  tcp_close(w, gone)
+  let stop_flag = AtomicInt::new(0)
+  let status = AtomicInt::new(200)
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while stop_flag.load() == 0 {
+        let cfd = tcp_accept_nb(w, lfd)
+        if cfd < 0 {
+          sleep_ms(w, 1)
+          continue
+        }
+        let _ = tcp_set_nonblock(w, cfd, false)
+        if http::conn_read_request(w, http::new_conn(cfd)) is Ok(Some(_)) {
+          let code = status.load()
+          let head = "HTTP/1.1 " + code.to_string() + " Set\r\n"
+          let _ = tcp_write(
+            w,
+            cfd,
+            head + (if code == 204 { "" } else { "Content-Length: 2\r\n" }) + "Connection: close\r\n\r\n" +
+            (if code == 204 { "" } else { "ok" }),
+          )
+        }
+        tcp_close(w, cfd)
+      }
+      tcp_close(w, lfd)
+    })
+    run("http://127.0.0.1:" + port.to_string(), "http://127.0.0.1:" + gone_port.to_string(), status)
+    stop_flag.store(1)
+  })
+}
+
+fn one_chunk(data : Bytes) -> () -> Result[Option[Bytes], seep_runtime::RuntimeError] {
+  let mut sent = false
+  fn() -> Result[Option[Bytes], seep_runtime::RuntimeError] {
+    if sent { return Ok(None) }
+    sent = true
+    Ok(Some(data))
+  }
+}
+
+fn is_status(e : Option[BlindHostError], code : Int) -> Bool {
+  match e {
+    Some(BlindHostError::HttpStatus(c, _)) => c == code
+    _ => false
+  }
+}
+
+fn failure_text(e : Option[BlindHostError], status : Option[Int]) -> String {
+  (match e { Some(x) => x.to_string(); None => "no error" }) + ", " +
+  (match status { Some(c) => c.to_string(); None => "no status" })
+}
+
+test "S3BlindStore tells why its last operation failed" (w : World) {
+  with_status_server(w, fn(url : String, gone : String, status : AtomicInt) -> Unit {
+    let cfg = seep_s3::S3Config::{
+      endpoint: url,
+      region: "us-east-1",
+      bucket: "blind-bucket",
+      access_key: "AKIAEXAMPLE",
+      secret_key: "secret-example-key",
+      session_token: None,
+      addressing: seep_s3::AddressingStyle::PathStyle,
+      policy: seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true },
+      send_checksum_sha256: false,
+    }
+    let open = fn(c : seep_s3::S3Config) -> S3BlindStore {
+      match S3BlindStore::new(w, c, seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(st) => st
+        Err(e) => panic(e.to_string())
+      }
+    }
+    let s3 = open(cfg)
+    let body = "body".to_bytes()
+    let sink = fn(_c : Bytes) -> Result[Unit, seep_runtime::RuntimeError] { Ok(()) }
+    let said = fn() -> String { failure_text(s3.last_error(), s3.last_http_status()) }
+    expect(s3.last_error().is_none() && s3.last_http_status().is_none(), "nothing failed yet")
+
+    for code in [404, 405, 507] {
+      let at = " " + code.to_string()
+      status.store(code)
+      // The two streams return the status as well.
+      let put = s3.put_stream("v4/e/a", 4L, one_chunk(body))
+      expect(put is Err(e) && is_status(Some(e), code), "put_stream" + at)
+      expect(is_status(s3.last_error(), code) && s3.last_http_status() == Some(code), "after put_stream" + at + ": " + said())
+      if code == 404 {
+        expect(s3.get_stream("v4/e/a", sink) is Ok(false), "get_stream" + at)
+        expect(s3.last_error().is_none() && s3.last_http_status().is_none(), "a missing object is no failure: " + said())
+      } else {
+        expect(s3.get_stream("v4/e/a", sink) is Err(e) && is_status(Some(e), code), "get_stream" + at)
+        expect(is_status(s3.last_error(), code) && s3.last_http_status() == Some(code), "after get_stream" + at + ": " + said())
+      }
+      expect(s3.list("v4/", None, 10).is_err(), "list" + at)
+      expect(s3.last_error().is_some() && s3.last_http_status() == Some(code), "after list" + at + ": " + said())
+      expect(s3.create("v4/e/a", body).is_err(), "create" + at)
+      expect(s3.last_error().is_some() && s3.last_http_status() == Some(code), "after create" + at + ": " + said())
+      if code != 404 {
+        expect(s3.get("v4/e/a").is_err() && s3.last_http_status() == Some(code), "after get" + at + ": " + said())
+        expect(s3.exists("v4/e/a").is_err() && s3.last_http_status() == Some(code), "after exists" + at + ": " + said())
+        expect(s3.delete("v4/e/a").is_err() && s3.last_http_status() == Some(code), "after delete" + at + ": " + said())
+        expect(s3.get_range("v4/e/a", 0L, 2L).is_err() && s3.last_http_status() == Some(code), "after get_range" + at + ": " + said())
+      }
+      status.store(204)
+      expect(s3.delete("v4/e/a").is_ok(), "delete succeeds")
+      expect(s3.last_error().is_none() && s3.last_http_status().is_none(), "a success clears it: " + said())
+    }
+    // Refused before any request: an error, and no status left from before.
+    status.store(405)
+    expect(s3.get("v4/e/a").is_err() && s3.last_http_status() == Some(405), "405 again")
+    expect(s3.get_range("v4/e/a", -1L, 2L).is_err(), "bad range")
+    expect(s3.last_error() is Some(BlindHostError::InvalidConfig(_)) && s3.last_http_status().is_none(), said())
+    // A list that is no XML came with a good status.
+    status.store(200)
+    expect(s3.list("v4/", None, 10).is_err(), "list of nonsense")
+    expect(s3.last_error() is Some(BlindHostError::S3(_)) && s3.last_http_status().is_none(), said())
+    s3.close()
+
+    let lost = open(seep_s3::S3Config::{ ..cfg, endpoint: gone })
+    expect(lost.get("v4/e/a").is_err(), "nobody there")
+    expect(lost.last_error() is Some(BlindHostError::Runtime(_)) && lost.last_http_status().is_none(), "transport failure")
+    expect(lost.get_stream("v4/e/a", sink) is Err(BlindHostError::Runtime(_)), "stream from nobody")
+    expect(lost.last_error() is Some(BlindHostError::Runtime(_)), "stream transport failure")
+    lost.close()
+  })
+}
+
+test "WebDavBlindStore tells why its last operation failed" (w : World) {
+  with_status_server(w, fn(url : String, gone : String, status : AtomicInt) -> Unit {
+    let open = fn(base : String) -> WebDavBlindStore {
+      let cfg = seep_webdav::WebDavConfig::new(base + "/dav", seep_webdav::WebDavAuth::NoAuth)
+      .with_policy(seep_webdav::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+      match WebDavBlindStore::new(w, cfg, seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(d) => d
+        Err(e) => panic(e.to_string())
+      }
+    }
+    let dav = open(url)
+    let body = "body".to_bytes()
+    let sink = fn(_c : Bytes) -> Result[Unit, seep_runtime::RuntimeError] { Ok(()) }
+    let said = fn() -> String { failure_text(dav.last_error(), dav.last_http_status()) }
+    expect(dav.last_error().is_none() && dav.last_http_status().is_none(), "nothing failed yet")
+    // It makes the folders and remembers them, so that the PUT itself fails below.
+    status.store(201)
+    expect(dav.put_stream("v4/e/a", 4L, one_chunk(body)) is Ok(seep::BlindCreate::Created), "put_stream succeeds: " + said())
+
+    for code in [404, 405, 507] {
+      let at = " " + code.to_string()
+      status.store(code)
+      let put = dav.put_stream("v4/e/a", 4L, one_chunk(body))
+      expect(put is Err(e) && is_status(Some(e), code), "put_stream" + at + ": " + said())
+      expect(is_status(dav.last_error(), code) && dav.last_http_status() == Some(code), "after put_stream" + at + ": " + said())
+      if code == 404 {
+        expect(dav.get_stream("v4/e/a", sink) is Ok(false), "get_stream" + at)
+        expect(dav.last_error().is_none() && dav.last_http_status().is_none(), "a missing object is no failure: " + said())
+      } else {
+        expect(dav.get_stream("v4/e/a", sink) is Err(e) && is_status(Some(e), code), "get_stream" + at)
+        expect(is_status(dav.last_error(), code) && dav.last_http_status() == Some(code), "after get_stream" + at + ": " + said())
+        expect(dav.get("v4/e/a").is_err() && dav.last_http_status() == Some(code), "after get" + at + ": " + said())
+        expect(dav.exists("v4/e/a").is_err() && dav.last_http_status() == Some(code), "after exists" + at + ": " + said())
+        expect(dav.delete("v4/e/a").is_err() && dav.last_http_status() == Some(code), "after delete" + at + ": " + said())
+        expect(dav.get_range("v4/e/a", 0L, 2L).is_err() && dav.last_http_status() == Some(code), "after get_range" + at + ": " + said())
+        expect(dav.list("v4/", None, 10).is_err() && dav.last_http_status() == Some(code), "after list" + at + ": " + said())
+      }
+      expect(dav.create("v4/e/a", body).is_err() && dav.last_http_status() == Some(code), "after create" + at + ": " + said())
+      status.store(204)
+      expect(dav.delete("v4/e/a").is_ok(), "delete succeeds")
+      expect(dav.last_error().is_none() && dav.last_http_status().is_none(), "a success clears it: " + said())
+    }
+    dav.close()
+
+    let lost = open(gone)
+    expect(lost.get("v4/e/a").is_err(), "nobody there")
+    expect(lost.last_error() is Some(BlindHostError::Runtime(_)) && lost.last_http_status().is_none(), "transport failure")
+    lost.close()
+  })
+}
+
+test "MailboxBlindStore tells why its last operation failed" (w : World) {
+  with_status_server(w, fn(url : String, gone : String, status : AtomicInt) -> Unit {
+    let gid = rand_bytes(32)
+    let keys = match seep_mailbox::MailboxKeys::for_epoch(seep::EpochKeys::from_rw(gid, rand_bytes(32)), gid) {
+      Ok(k) => k
+      Err(_) => panic("mailbox keys")
+    }
+    let open = fn(base : String) -> MailboxBlindStore {
+      match MailboxBlindStore::new(w, base, keys, seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(m) => m
+        Err(e) => panic(e.to_string())
+      }
+    }
+    let mbox = open(url)
+    let body = "body".to_bytes()
+    let name = "v4/e/a"
+    let said = fn() -> String { failure_text(mbox.last_error(), mbox.last_http_status()) }
+    expect(mbox.last_error().is_none() && mbox.last_http_status().is_none(), "nothing failed yet")
+    for code in [404, 405, 507] {
+      let at = " " + code.to_string()
+      status.store(code)
+      expect(mbox.create(name, body).is_err(), "create" + at)
+      expect(is_status(mbox.last_error(), code) && mbox.last_http_status() == Some(code), "after create" + at + ": " + said())
+      if code == 404 {
+        expect(mbox.get(name) is Ok(None), "get" + at)
+        expect(mbox.last_error().is_none() && mbox.last_http_status().is_none(), "a missing object is no failure: " + said())
+      } else {
+        expect(mbox.get(name).is_err(), "get" + at)
+        expect(is_status(mbox.last_error(), code) && mbox.last_http_status() == Some(code), "after get" + at + ": " + said())
+      }
+      status.store(201)
+      expect(mbox.create(name, body) is Ok(_), "create succeeds")
+      expect(mbox.last_error().is_none() && mbox.last_http_status().is_none(), "a success clears it: " + said())
+    }
+    mbox.close()
+
+    let lost = open(gone)
+    expect(lost.get(name).is_err(), "nobody there")
+    expect(lost.last_error() is Some(BlindHostError::Runtime(_)) && lost.last_http_status().is_none(), "transport failure")
+    lost.close()
+  })
+}
+
+test "an HTTP status reads as one" {
+  expect(BlindHostError::HttpStatus(507, "full").to_string() == "http status 507: full", "to_string")
+}

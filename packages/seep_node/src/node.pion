@@ -22,6 +22,8 @@ let max_engine_rx_chunk : Int = 65536
 let stream_header_len : Int = 32
 let max_pending_inbound_per_conn : Int = 32
 let pending_inbound_timeout_us : Int64 = 5000000L
+///| LAN events kept for `SeepNode::take_lan_events`. The oldest go first.
+let max_lan_events : Int = 256
 
 ///| Keep-alive and reconnect backoff policy.
 pub enum KeepAliveProfile {
@@ -173,6 +175,9 @@ pub struct SeepNode {
   priv reconnect_max_ms : Int64
   priv lan : Buckets
   priv wan : Buckets
+  priv lan_events : Array[seep_lan::BeaconEvent]
+  ///| Where the LAN beacon sees each peer now, by its ID in hex.
+  priv lan_peer_addrs : Map[String, Array[netaddr::SocketAddr]]
 }
 
 ///| Start a `SeepNode` bound to `bind_addr` with the given `NodeStore`.
@@ -226,6 +231,8 @@ pub fn SeepNode::start(
     reconnect_max_ms: rmax_ms,
     lan: Buckets::new(),
     wan: Buckets::new(),
+    lan_events: [],
+    lan_peer_addrs: Map::new(),
   })
 }
 
@@ -250,6 +257,15 @@ pub fn SeepNode::peer_path(self : SeepNode, peer_id : seep_quic::EndpointId) -> 
     }
     None => None
   }
+}
+
+///| What the LAN beacon found and lost since the last call, in order. The node keeps the last 256
+///| events. It has already given the addresses of its own peers to the connections it makes.
+pub fn SeepNode::take_lan_events(self : SeepNode) -> Array[seep_lan::BeaconEvent] {
+  let events : Array[seep_lan::BeaconEvent] = []
+  for ev in self.lan_events { events.push(ev) }
+  self.lan_events.clear()
+  events
 }
 
 ///| Limit how fast the content of files moves over one class of path, in all groups and with all peers
@@ -751,9 +767,57 @@ fn SeepNode::handle_net_event(self : SeepNode, w : World, ev : seep_p2p::NetEven
         }
       }
     }
+    seep_p2p::NetEvent::LanPeerFound(peer) => {
+      self.push_lan_event(seep_lan::BeaconEvent::Found(peer))
+      self.update_lan_peer(w, peer, true, now_us)
+    }
+    seep_p2p::NetEvent::LanPeerLost(peer) => {
+      self.push_lan_event(seep_lan::BeaconEvent::Lost(peer))
+      self.update_lan_peer(w, peer, false, now_us)
+    }
     _ => ()
   }
   Ok(())
+}
+
+fn SeepNode::push_lan_event(self : SeepNode, ev : seep_lan::BeaconEvent) -> Unit {
+  if self.lan_events.length() >= max_lan_events { let _ = self.lan_events.remove(0) }
+  self.lan_events.push(ev)
+}
+
+///| Tell the network where the beacon sees a registered peer, or that it is gone from there. The
+///| beacon names a device by the ID of its endpoint or by the fingerprint of its certificate.
+fn SeepNode::update_lan_peer(self : SeepNode, w : World, peer : seep_lan::LanPeer, found : Bool, now_us : Int64) -> Unit {
+  if !(peer.mode is seep_lan::BeaconMode::GroupPeer) || peer.port < 1 || peer.port > 65535 { return }
+  guard netaddr::SocketAddr::new(peer.address, peer.port.to_uint()) is Some(at) else { return }
+  for peer_hex in self.peers.keys() {
+    guard self.peers.get(peer_hex) is Some(p) else { continue }
+    if p.peer_id.to_bytes() != peer.id && p.expected_fingerprint != Some(peer.id) { continue }
+    let addrs : Array[netaddr::SocketAddr] = []
+    if self.lan_peer_addrs.get(peer_hex) is Some(known) {
+      for a in known {
+        // One device listens on one port of an address. The beacon reports a new port without
+        // taking the old one back, so what it finds replaces that.
+        let same = if found { a.ip().eq(at.ip()) } else { a.to_string() == at.to_string() }
+        if !same { addrs.push(a) }
+      }
+    }
+    if found { addrs.push(at) }
+    if addrs.length() == 0 { self.lan_peer_addrs.remove(peer_hex) } else { self.lan_peer_addrs.set(peer_hex, addrs) }
+
+    let source = seep_quic::AddrSource::Discovery
+    let command = if addrs.length() == 0 {
+      seep_p2p::NetCommand::RemovePeerAddrs(p.peer_id, source)
+    } else {
+      // The list takes the place of everything this source said before.
+      seep_p2p::NetCommand::AddPeerAddr(seep_quic::EndpointAddr::new(p.peer_id).with_addrs(addrs), source)
+    }
+    let _ = self.driver.apply(w, now_us, command)
+    if found && p.active_conn.is_none() && p.dialing_conn.is_none() {
+      p.backoff_ms = self.reconnect_min_ms
+      p.next_dial_us = now_us
+    }
+  }
 }
 
 fn SeepNode::cleanup_pending_for_conn(self : SeepNode, conn_handle : UInt64) -> Unit {

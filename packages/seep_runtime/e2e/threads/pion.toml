@@ -8,12 +8,12 @@ allow_deps = ["crypto_accel"]
 [dependencies]
 seep_runtime = { path = "../.." }
 fs_ops = { path = "../../../fs_ops" }
-dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "794f629b7370fb03cddc6c2eceee83b3253cb647", subdir = "packages/dstate_sync" }
-seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "794f629b7370fb03cddc6c2eceee83b3253cb647", subdir = "packages/seep" }
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "794f629b7370fb03cddc6c2eceee83b3253cb647", subdir = "packages/base64" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "794f629b7370fb03cddc6c2eceee83b3253cb647", subdir = "packages/crypto" }
-tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "794f629b7370fb03cddc6c2eceee83b3253cb647", subdir = "packages/tls13" }
-websocket = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "794f629b7370fb03cddc6c2eceee83b3253cb647", subdir = "packages/websocket" }
+dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "77655342a852b5581ccf4894488049eefb0809bd", subdir = "packages/dstate_sync" }
+seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "77655342a852b5581ccf4894488049eefb0809bd", subdir = "packages/seep" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "77655342a852b5581ccf4894488049eefb0809bd", subdir = "packages/base64" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "77655342a852b5581ccf4894488049eefb0809bd", subdir = "packages/crypto" }
+tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "77655342a852b5581ccf4894488049eefb0809bd", subdir = "packages/tls13" }
+websocket = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "77655342a852b5581ccf4894488049eefb0809bd", subdir = "packages/websocket" }
 http = { std = true }
 dial = { std = true }
 net = { std = true }

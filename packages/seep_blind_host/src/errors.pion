@@ -21,6 +21,8 @@ pub enum BlindHostError {
   InvalidConfig(String)
   InvalidState(String)
   WriteBlocked(String)
+  ///| The server answered with this status, which the operation does not expect.
+  HttpStatus(Int, String)
 }
 
 ///| Convert `BlindHostError` to a human-readable string.
@@ -36,6 +38,7 @@ pub fn BlindHostError::to_string(self : BlindHostError) -> String {
     InvalidConfig(msg) => "invalid config: " + msg
     InvalidState(msg) => "invalid state: " + msg
     WriteBlocked(msg) => "write blocked: " + msg
+    HttpStatus(code, msg) => "http status " + code.to_string() + ": " + msg
   }
 }
 
@@ -55,4 +58,94 @@ fn mailbox_error_to_string(e : seep_mailbox::MailboxError) -> String {
 
 fn sqlite_err(e : sqlite::SqliteError) -> BlindHostError {
   BlindHostError::Sqlite(e.message)
+}
+
+///| Why an operation of a store failed, and the status of the response that said so. The
+///| status stands beside the error because not every error of a protocol package carries it.
+struct StoreFailure {
+  error : BlindHostError
+  status : Option[Int]
+}
+
+fn local_failure(error : BlindHostError) -> StoreFailure {
+  StoreFailure::{ error, status: None }
+}
+
+fn storage_failure() -> StoreFailure {
+  local_failure(BlindHostError::Seep(seep::SeepError::Storage))
+}
+
+fn status_failure(status : Int, message : String) -> StoreFailure {
+  StoreFailure::{ error: BlindHostError::HttpStatus(status, message), status: Some(status) }
+}
+
+fn refused_status(status : Int) -> Option[Int] {
+  if status >= 200 && status < 300 { None } else { Some(status) }
+}
+
+///| A response to `seep_s3` that is no success. One of a status the protocol has no name for
+///| becomes `HttpStatus`, everything else stays the error of the protocol.
+fn s3_failure(error : seep_s3::S3Error, status : Int) -> StoreFailure {
+  match (error, refused_status(status)) {
+    (seep_s3::S3Error::InvalidResponse(msg), Some(code)) => status_failure(code, "S3 " + msg)
+    (e, refused) => StoreFailure::{ error: BlindHostError::S3(e), status: refused }
+  }
+}
+
+///| `s3_failure` for `seep_webdav`.
+fn webdav_failure(error : seep_webdav::WebDavError, status : Int) -> StoreFailure {
+  match (error, refused_status(status)) {
+    (seep_webdav::WebDavError::InvalidResponse(msg), Some(code)) => status_failure(code, "WebDAV " + msg)
+    (e, refused) => StoreFailure::{ error: BlindHostError::WebDav(e), status: refused }
+  }
+}
+
+///| What `seep::BlindStore` says about this failure.
+fn StoreFailure::to_seep(self : StoreFailure) -> seep::SeepError {
+  match self.error {
+    Seep(e) => e
+    S3(e) => s3_to_seep_err(e)
+    WebDav(e) => webdav_to_seep_err(e)
+    HttpStatus(_, _) => seep::SeepError::InvalidFrame
+    _ => seep::SeepError::Storage
+  }
+}
+
+///| How the last operation of a store failed. A new operation clears it.
+struct LastFailure {
+  mut failure : Option[StoreFailure]
+}
+
+fn last_failure_new() -> Mutex[LastFailure] {
+  Mutex::new(LastFailure::{ failure: None })
+}
+
+fn set_last_failure(last : Mutex[LastFailure], failure : Option[StoreFailure]) -> Unit {
+  last.with_lock(fn(l : LastFailure) -> Unit { l.failure = failure })
+}
+
+fn get_last_failure(last : Mutex[LastFailure]) -> Option[StoreFailure] {
+  last.with_lock(fn(l : LastFailure) -> Option[StoreFailure] { l.failure })
+}
+
+///| Run one public operation, and keep how it failed.
+fn recorded[T](last : Mutex[LastFailure], run : () -> Result[T, StoreFailure]) -> Result[T, StoreFailure] {
+  set_last_failure(last, None)
+  let result = run()
+  if result is Err(failure) { set_last_failure(last, Some(failure)) }
+  result
+}
+
+fn host_result[T](result : Result[T, StoreFailure]) -> Result[T, BlindHostError] {
+  match result {
+    Ok(value) => Ok(value)
+    Err(failure) => Err(failure.error)
+  }
+}
+
+fn seep_result[T](result : Result[T, StoreFailure]) -> Result[T, seep::SeepError] {
+  match result {
+    Ok(value) => Ok(value)
+    Err(failure) => Err(failure.to_seep())
+  }
 }

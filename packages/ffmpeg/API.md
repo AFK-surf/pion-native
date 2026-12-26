@@ -231,7 +231,7 @@ Code in `FfmpegError::Other` when `Filter::receive` cannot go on, because more t
 pub let NO_FONT : Int = -10027
 ```
 
-Code in `FfmpegError::Other` when `subtitles` or `ass` has text to draw and there is no font at all, where the `ffmpeg` command makes a film without it and calls that a success. `message` says how to get one.
+Code in `FfmpegError::Other` when `subtitles` or `ass` has text to draw and there is no font at all, where the `ffmpeg` command makes a film without it and calls that a success. From `transcode` and `measure` also when no font has a letter of it, which the command draws as a box. `message` says how to get one.
 
 ### `NO_TEXT`
 
@@ -3273,7 +3273,9 @@ pub fn transcode(
 ) -> Result[Unit, FfmpegError]
 ```
 
-Makes the film `to` from the film `from`: `transcode("in.mov", "out.mp4")` is `ffmpeg -i in.mov out.mp4`. The parameters are those of `Clip`, `Output` and `WriterConfig`; for more than one input or output, progress and a way to cancel take a `Transcoder`, whose description holds here too. After an error, `INPUT_CUT` too, there is no file. That no font has a character of the subtitles is no error, and only a `Transcoder` tells it (`missing_text`).
+Makes the film `to` from the film `from`: `transcode("in.mov", "out.mp4")` is `ffmpeg -i in.mov out.mp4`. The parameters are those of `Clip`, `Output` and `WriterConfig`; for more than one input or output, progress and a way to cancel take a `Transcoder`, whose description holds here too. After an error, `INPUT_CUT` too, there is no file.
+
+`NO_FONT` here also when no font has a letter of the subtitles, which any character of a script is, a Chinese one too. It comes when that is to be drawn, and `message()` says which. An emoji or another sign that no font has is no error, nor is what a `drawtext` lacks. A `Transcoder` makes the film either way and tells what is missing (`missing_text`).
 
 ### `measure`
 
@@ -3290,7 +3292,7 @@ pub fn measure(
 ) -> Result[Unit, FfmpegError]
 ```
 
-`Transcoder::measure` from beginning to end, for one film: before `transcode` with the same parameters and `VideoConfig.measured`.
+`Transcoder::measure` from beginning to end, for one film: before `transcode` with the same parameters and `VideoConfig.measured`. A letter that no font has is an error here as well.
 
 ## Pictures that stay in the video hardware's memory
 

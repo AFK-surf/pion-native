@@ -5,6 +5,7 @@
 ///|   pionc run packages/ffmpeg/e2e/text            # with whatever font the system has; in an empty folder
 ///|   pionc run packages/ffmpeg/e2e/text -- NAME    # with one that is asked for by name, there or not
 ///|   pionc run packages/ffmpeg/e2e/text -- --none  # where there is no font at all: an error that says what to do
+///|   pionc run packages/ffmpeg/e2e/text -- --latin # where none has a Chinese character: an error that names them
 
 import "ffmpeg"
 import "os"
@@ -209,6 +210,34 @@ fn by_hand(graph : String, subs : String) -> Result[ByHand, ffmpeg::FfmpegError]
   Ok(seen)
 }
 
+/// What `transcode` in one line makes of that text, and the first of two passes, which has to know as much. `lost`: the letters
+/// that no font has, and the error names them alone; none: a film as ever, whatever sign is missing.
+fn in_one_line(world : World, text : String, lost : String) -> Array[String] {
+  let wrong = []
+  let _ = fs_write(world, "one.srt", "1\n00:00:01,000 --> 00:00:02,000\n\{text}\n")
+  let to = if lost == "" { "signs" } else { "letters" }
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "mpeg4", bit_rate: 200000L }
+  let made = [
+    (to + ".mp4", ffmpeg::transcode("dark.mp4", to + ".mp4", filter="subtitles=one.srt", files=["one.srt"])),
+    (to + ".log", ffmpeg::measure("dark.mp4", to + ".log", video, filter="subtitles=one.srt", files=["one.srt"])),
+  ]
+  for way in made {
+    let (file, result) = way
+    let is_right = match result {
+      Err(e) if lost != "" && e is Other(ffmpeg::NO_FONT) => {
+        io_println(world, e.message())
+        e.message().contains("no font has \{lost}, which") && !fs_exists(world, file)
+      }
+      Err(_) => false
+      Ok(_) => lost == "" && fs_exists(world, file)
+    }
+    if !is_right {
+      wrong.push("\{file}, of which no font has '\{lost}': " + (match result { Err(e) => e.message(), Ok(_) => "no error" }))
+    }
+  }
+  wrong
+}
+
 /// What is wrong, one line each; nothing when all is right.
 fn look(world : World, name : String) -> Result[Array[String], ffmpeg::FfmpegError] {
   let (subs, graph) = prepare(world, name)?
@@ -252,6 +281,8 @@ fn look(world : World, name : String) -> Result[Array[String], ffmpeg::FfmpegErr
   if own.fonts.is_empty() || !own.lost.is_empty() {
     wrong.push("a Filter names \{own.fonts.length()} fonts for 你好, and \{own.lost.length()} lines as missing")
   }
+  wrong.extend(in_one_line(world, "今天天气\u{4ABCD}好", "\u{4ABCD}")) // one that nobody has been given yet
+  wrong.extend(in_one_line(world, "你好\u{1FAE8}\u{10FFFD}", ""))
   Ok(wrong)
 }
 
@@ -279,10 +310,30 @@ fn no_font(world : World) -> Result[Array[String], ffmpeg::FfmpegError] {
   Ok(wrong)
 }
 
+fn latin_only(world : World) -> Result[Array[String], ffmpeg::FfmpegError] {
+  write_dark("dark.mp4")?
+  let wrong = in_one_line(world, "你好\u{1FAE8}", "你好")
+  // Who takes a Transcoder gets the film, with boxes, and hears of all that is missing.
+  let t = ffmpeg::Transcoder::open([ffmpeg::clip("dark.mp4")], [ffmpeg::output("text.mp4", filter="subtitles=one.srt")], files=["one.srt"])?
+  while !t.step()?.done {
+  }
+  let lost = t.missing_text()?
+  t.close()?
+  if lost.length() != 1 || !(lost[0].what is Characters("你好\u{1FAE8}")) {
+    wrong.push("a Transcoder does not say that all of it is missing")
+  }
+  Ok(wrong)
+}
+
 pub fn main(world : World) -> Int {
   let args = world_args(world)
   let name = if args.length() > 1 { args[1] } else { "" }
-  let wrong = match (if name == "--none" { no_font(world) } else { look(world, name) }) {
+  let looked = match name {
+    "--none" => no_font(world)
+    "--latin" => latin_only(world)
+    _ => look(world, name)
+  }
+  let wrong = match looked {
     Ok(lines) => lines
     Err(e) => [e.message()]
   }

@@ -459,15 +459,17 @@ The builds `text` and `gpl` bring no fonts, they take those of the system. Where
 | | Is there a Chinese font |
 | --- | --- |
 | Windows, macOS | yes, it is drawn as it is. Only a container of Windows Server Core has none, it has Lucida Console alone: bring a font there |
-| Linux | when one is installed: on Debian and Ubuntu `apt install fonts-noto-cjk` has Latin, Chinese, Japanese and Korean. Slim containers often have no font at all |
+| Linux | when one is installed: on Debian and Ubuntu `apt install fonts-noto-cjk` has English, Chinese, Japanese and Korean, `fonts-noto-core` nearly all other scripts and all letters with accents. Slim containers often have no font at all |
 
 Where no font at all is found, `transcode`, `Transcoder` and `Filter` fail with `Other(ffmpeg::NO_FONT)`, and `message()` says what to install: nobody gets a film without its subtitles.
+
+`transcode` in one line, and `measure`, fail like this too when no font has one of the letters, since a row of boxes is no subtitle either; `message()` names the letters. A letter is any character of a script, a Chinese one as well. An emoji or another sign that no font has stops nothing.
 
 - **One font by its name**: add `:force_style='FontName=Noto Sans CJK SC'` behind `subtitles=…`.
 - **Which shapes Chinese characters have**: on Linux without a language (`LANG`) Noto CJK draws them as Japanese writes them, some of them differ. The name as above, or `LANG=zh_CN.UTF-8`, gives the Chinese ones.
 - **The same on every machine**: bring the font. Put it into a folder, add `:fontsdir=/opt/app/fonts:force_style='FontName=…'`, and list the folder in `files` too.
 
-Characters that no font has are no error to FFmpeg: it draws boxes, or nothing. Once all is drawn, ask which they were, and which fonts it took:
+A `Transcoder` goes on as FFmpeg does, which draws a box in the place of such a letter, or nothing: take one to get the film all the same. Once all is drawn, ask it what no font had, signs too, and which fonts were taken:
 
 ```pion
 let graph = "subtitles=\{ffmpeg::filter_path(srt)}"
@@ -486,6 +488,8 @@ t.close()?
 ```
 
 Who goes through every picture with a `Filter` opens it with `check_text=true` and asks its `missing_text()` once the last one came out.
+
+`drawtext` writes with the one font that you name in it. What that lacks is never an error, only `missing_text()` tells it.
 
 ### Every picture yourself
 
@@ -570,6 +574,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - An output that ends early (`trim`) ends alone. When something in the graph fails, the frames that had come out can still be taken, and then every output gives that same error.
   - Pictures that the graph makes itself have no input to wait for. While FFmpeg looks for the next frame of one output it does not come back before it has it, and what a `movie` or `testsrc` sends to another output meanwhile is neither counted nor stopped by this package: `movie=a.mkv,split[x][y];[x]select=0[none]` reads the whole film into memory. So read files with a `Reader` and `send` the frames, as any other input, and give `testsrc`, `color` and the like a `duration` or a `trim` behind them.
 - **Characters that no font has** (`Transcoder::missing_text`, and `Filter::missing_text` of one that was opened with `check_text=true`): for `subtitles` and `ass` it is what libass says while it draws, so of the lines that were on in the pictures made so far; fonts that stand in for the one asked for count as well. For `drawtext`, which says nothing itself, the text it has when you ask is looked up in `fontfile`: not what `%{...}` stands for, nor `%Y` and the like with `expansion=strftime`. A `timecode` counts as all ten digits. Without a `fontfile` (some systems look for one themselves), with one whose table of characters is damaged, or with `text_source`, the answer is `Unknown`. While `subtitles` and `ass` draw, this package's log callback is in place (above), also where the program has set its own. If another thread sets one in the middle of a picture, the answer is `Unknown`, with no font named. To a `Filter` with `check_text=true` it is no error (`NO_FONT`) that there is no font at all: `missing_text` answers `Everything` then, and the lines are not in the pictures.
+- **Letters that no font has** (`transcode`, `measure`): `NO_FONT`, as soon as the first of them is to be drawn, out of what `missing_text` would tell of `subtitles` and `ass`. No letters are emojis, symbols, arrows, punctuation, and what Unicode leaves to everybody's own use. An accent that is a character of its own (`e` and U+0301 for `é`) is none either where libass draws both as one, as with the builds that come along; with `shaping=simple`, and with `subtitles` of the system's FFmpeg before 9, it is drawn apart, and counts. Where the answer would be `Unknown` there is no error.
 - **Which fonts were taken** (`Transcoder::fonts`, `Filter::fonts`): `asked` is the name that the subtitles ask for, `Arial` when an SRT file names none, `used` the one they got, by its PostScript name, and `file` its file, empty for those out of the subtitles or `fontsdir` and on Windows. One name may have several lines: one for Latin letters, another for the Chinese ones that the first lacks.
 - **Subtitles**: `read_subtitles` gives plain text and, in `styled`, the same with the codes of ASS (italics, colours, places) where there are any; the writers turn these into what the format has. Lost on the way through cues are the styles, fonts and comments of an ASS script, and all but one of a line's fields: copy the stream to keep them. SubRip and WebVTT end a cue at an empty line, so empty lines are left out there (in SubRip those of spaces, too). SubRip has no way to write a literal `<b>`: it is read as bold again. MP4 shows one cue at a time: where some overlap, it gets one with the text of all. A cue that began before its file does starts with the file, and one that was over by then is left out. Subtitles alone need at least one that shows text, else there is no file (`COPY_EMPTY`). ASS keeps times to 10 ms, SubRip and WebVTT to 1 ms. Text has to be UTF-8 (or UTF-16 with a byte order mark), else `InvalidData`. Closed captions within the data of the pictures are read by [`read_captions`](#closed-captions-read_captions).
 - **Colours of ASS scripts**: from FFmpeg 8 on, `subtitles` and `ass` give the text of a script without `YCbCr Matrix: None` in its `[Script Info]` the colours of limited range, on RGBA pictures too: white comes out as 235, black as 16. Put `format=yuv444p,` in front of the filter, or that line into the script. SRT files are not affected.
@@ -1126,6 +1131,7 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.35.0 | `transcode` drew a letter of the subtitles that no font has as a box, and called it a success. With Latin fonts alone, as many a Linux has them, Chinese subtitles were nothing but boxes | `transcode` and `measure` fail with `Other(ffmpeg::NO_FONT)`; `message()` names the letters and says what to install. `measure` does so that the first of two passes tells it, not the second one hours later. An emoji or another sign that no font has is no error, as before, nor is what a `drawtext` lacks ([fonts](#fonts-of-drawn-subtitles)) | Install a font that has them, or bring one. Who wants the film all the same takes a `Transcoder`: nothing changes there |
 | 0.34.0 | `Clip` had no `hardware` field and `transcode` always decoded on the CPU | Added `Clip.hardware` (`Hardware::Off` in `clip()`), `hardware` on `transcode` / `Transcoder::open_url` / `measure`, and `Transcoder::hardware()` | Programs writing `Clip::{ .. }` in full add `hardware: Hardware::Off`; callers using `clip()` or `..clip(..)` need no change |
 | 0.33.0 | `files` took absolute paths only: a relative one was `BadArg`, and `message()` did not say why | Relative ones too, from the folder that the program is in when it opens the filter ([more](#safety)). Where a listed file is not there or cannot be used, `message()` names it, and where a relative path leads | Nothing |
 | 0.32.0 | After `seek(0)` a Matroska film (MKV, WebM) did not sound as when it was opened. Where its sound begins before its pictures, that up to the first picture was missing: 13.5 ms with Opus, more where the pictures begin later. Of several tracks read without pictures, what the others have before the first one begins was missing. Opus read without pictures began with what its encoder had put before it (6.5 ms with libopus), and so did, with FFmpeg from 8.1 on, all sound that begins later than the pictures (21 ms with AAC). With these versions the first 12 ms of AAC were wrong as well | The sound is the same as when the film was opened, unless the pictures begin more than about 5 s after it | Nothing |

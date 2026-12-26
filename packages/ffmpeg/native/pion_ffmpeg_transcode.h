@@ -244,6 +244,7 @@ typedef struct transcode {
     int looked;       // whether one does
     int damage;       // a decoder refused a packet, and no step has said so yet
     lost_text_t text; // what its filters drew; the filtering thread writes it, under `lock`
+    int letters;      // one of the subtitles that no font has ends the film; set before the threads start
     int filter_ended; // nothing comes behind the items; `status` says why
     why_t why;        // what the filtering thread knows of `status`, for the thread that calls `step`
     bsf_why_t bsf;
@@ -1832,7 +1833,7 @@ static int32_t build_graph(transcode_t *t, tc_graph_t *g) {
         const AVFilterContext *f = g->graph->filters[k];
         int source = strcmp(f->filter->name, "buffer") == 0 || strcmp(f->filter->name, "abuffer") == 0;
         g->plain &= source || f->nb_outputs == 0 || (f->filter->flags & AVFILTER_FLAG_METADATA_ONLY) != 0;
-        t->text.draws |= is_libass(f->filter->name);
+        will_draw(&t->text, f);
         if (strcmp(f->filter->name, "drawtext") == 0 && (st = look_up(&t->text, g->graph->filters[k])) != 0) {
             return st;
         }
@@ -2270,6 +2271,71 @@ static int32_t filter_round(transcode_t *t, AVFrame *f) {
     return st != 0 ? st : 1;
 }
 
+// Emojis, arrows, punctuation, what belongs to nobody: text can be read without them. All that is not in here is a letter.
+static int is_sign(int32_t c) {
+    static const int32_t SIGNS[][2] = {
+        {0x20, 0x2F}, {0x3A, 0x40}, {0x5B, 0x60}, {0x7B, 0xBF}, {0xD7, 0xD7}, {0xF7, 0xF7},
+        {0x2000, 0x2BFF},                                                       // from general punctuation to arrows
+        {0x2E00, 0x2E7F}, {0x2FF0, 0x3004}, {0x3008, 0x3020}, {0x3030, 0x3030}, // punctuation of Chinese and Japanese,
+        {0x3036, 0x3037}, {0x303D, 0x303F}, {0x309B, 0x309C}, {0xFE10, 0xFE6F}, // also upright and small,
+        {0xFF01, 0xFF0F}, {0xFF1A, 0xFF20}, {0xFF3B, 0xFF40}, {0xFF5B, 0xFF65}, // and as wide as a character
+        {0x3200, 0x33FF}, {0x4DC0, 0x4DFF},                                     // in circles and squares; hexagrams
+        {0xE000, 0xF8FF}, {0xFFE0, 0xFFFF}, {0x1D000, 0x1D37F}, {0x1F000, 0x1FBFF}, {0xE0000, 0x10FFFF},
+    };
+    for (size_t i = 0; i < sizeof(SIGNS) / sizeof(SIGNS[0]); i++) {
+        if (c >= SIGNS[i][0] && c <= SIGNS[i][1]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#if defined(PION_FFMPEG_TESTING)
+int pion_ffmpeg_test_is_sign(int32_t c) { return is_sign(c); }
+#endif
+
+// Those that stand behind a letter as characters of their own, as in text from a Mac, while many a font has only both in one.
+static int is_accent(int32_t c) { return (c >= 0x300 && c <= 0x36F) || c == 0x3099 || c == 0x309A; }
+
+// Those that `fonts-noto-cjk` is for: Chinese, Japanese, Korean.
+static int is_cjk(int32_t c) {
+    return (c >= 0x1100 && c <= 0x11FF) || (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xA960 && c <= 0xA97F) || (c >= 0xAC00 && c <= 0xD7FF) ||
+           (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFDF) || (c >= 0x1AFF0 && c <= 0x1B16F) || (c >= 0x20000 && c <= 0x3FFFF);
+}
+
+// 0, or an error that says which letters of the subtitles no font has: with boxes in their place they are no better than left out.
+static int32_t lost_letters(lost_text_t *l) {
+    enum { MOST = 10 };
+    int32_t codes[MOST];
+    uint8_t text[MOST * 4 + 1], *to = text;
+    char what[128], install[128];
+    int n = 0, more = 0, cjk = 0;
+    for (; l->looked < l->n && !more; l->looked++) {
+        int32_t code = l->at[l->looked].code;
+        int i = 0;
+        while (i < n && codes[i] != code) {
+            i++;
+        }
+        if (code <= 0 || l->at[l->looked].chosen || is_sign(code) || (is_accent(code) && !l->apart) || i < n) {
+            continue;
+        }
+        if (n == MOST) {
+            more = 1;
+            continue;
+        }
+        codes[n++] = code;
+        cjk += is_cjk(code);
+        PUT_UTF8((uint32_t)code, uint8_t byte, *to++ = byte;)
+    }
+    if (n == 0) {
+        return 0;
+    }
+    *to = 0;
+    snprintf(what, sizeof(what), "no font has %s%s, which the subtitles write", (char *)text, more ? " and others" : "");
+    snprintf(install, sizeof(install), "install one that does, as with `apt install%s%s`", cjk > 0 ? " fonts-noto-cjk" : "", cjk < n ? " fonts-noto-core" : "");
+    return say_no_font(what, install);
+}
+
 static void filter_thread(transcode_t *t) {
     AVFrame *f = av_frame_alloc();
     int32_t st = f == NULL ? PION_FFMPEG_E_NOMEM : 1;
@@ -2279,7 +2345,8 @@ static void filter_thread(transcode_t *t) {
     }
     while (st == 1 && !tc_is_over(t)) {
         st = filter_round(t, f);
-        st = st >= 0 && t->text.none != 0 ? no_font(&t->text) : st;
+        int32_t lost = st < 0 ? 0 : t->text.none != 0 ? no_font(&t->text) : t->letters ? lost_letters(&t->text) : 0;
+        st = lost != 0 ? lost : st;
     }
     av_frame_free(&f);
     pion_ffmpeg_lock(&t->lock);
@@ -4544,6 +4611,20 @@ int32_t pion_ffmpeg_transcode_output(void *extras, int64_t h, const char *path, 
     outlet_over(to, PION_FFMPEG_E_OUTLET_BROKEN, PION_FFMPEG_E_STATE);
     outlet_drop(to);
     extras_free(&x);
+    return st;
+}
+
+int32_t pion_ffmpeg_transcode_want_letters(int64_t h) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_TRANSCODE);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    transcode_t *t = s->obj;
+    int32_t st = t->started || t->over ? PION_FFMPEG_E_STATE : 0;
+    if (st == 0) {
+        t->letters = 1;
+    }
+    release(s);
     return st;
 }
 

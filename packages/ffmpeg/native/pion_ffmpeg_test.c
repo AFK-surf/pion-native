@@ -8777,7 +8777,7 @@ static void test_chinese(void) {
 }
 
 // A font, so that what is said to be missing can be held against pictures on every system: "Pion Test" has one shape,
-// a square, for a few characters, and nothing at all for the others.
+// a square, for a few characters, and nothing at all for the others. An A with an accent, in one, is as empty as a space.
 typedef struct font_bytes {
     uint8_t b[2048];
     int n;
@@ -8817,7 +8817,7 @@ static void put_characters(font_bytes_t *f, int format) {
         break;
     case 12:
         PUT16(f, 12, 0);
-        PUT32(f, 16 + 5 * 12, 0, 5, 0x20, 0x20, 2, 0x41, 0x41, 1, 0x43, 0x43, 1, 0xE010, 0xE010, 1, 0x1F600, 0x1F600, 1);
+        PUT32(f, 16 + 6 * 12, 0, 6, 0x20, 0x20, 2, 0x41, 0x41, 1, 0x43, 0x43, 1, 0xC1, 0xC1, 2, 0xE010, 0xE010, 1, 0x1F600, 0x1F600, 1);
         break;
     default:
         PUT16(f, 13, 0);
@@ -10222,6 +10222,9 @@ static const test_t TESTS[] = {
     {test_display_matrix, "display matrix", 0},
     {test_fonts, "fonts", 0},
     {test_transcode_hardware, "transcode hardware", 0},
+#if defined(PION_FFMPEG_TESTING)
+    {test_signs, "signs", ONE_THREAD},
+#endif
 };
 
 // `pion_ffmpeg_test` runs all tests. Several `pion_ffmpeg_test <empty directory>` side by side run each of them once.

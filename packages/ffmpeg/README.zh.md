@@ -468,15 +468,17 @@ let look = ffmpeg::Filter::open(
 | | 系统里有没有中文字体 |
 | --- | --- |
 | Windows、macOS | 有，直接就能画。只有 Windows Server Core 的容器里没有（那里只有 Lucida Console 这一种字体），要自己带 |
-| Linux | 装了才有。Debian 和 Ubuntu 上装 `apt install fonts-noto-cjk`，英文、中文、日文、韩文都在里面。精简的容器里往往一个字体都没有 |
+| Linux | 装了才有。Debian 和 Ubuntu 上装 `apt install fonts-noto-cjk`，英文、中文、日文、韩文都在里面；其他文字和带重音的字母大多在 `fonts-noto-core` 里。精简的容器里往往一个字体都没有 |
 
 一个字体都找不到时，`transcode`、`Transcoder` 和 `Filter` 返回 `Other(ffmpeg::NO_FONT)`，`message()` 里写着该装什么，不会给你一个没有字幕的文件。
+
+用一行 `transcode` 时，只要字幕里有一个字是哪个字体都没有的，也返回这个错误，`measure` 也一样：一排方框同样等于没有字幕。`message()` 里会写明是哪些字。汉字、假名、各国的字母都算「字」；表情和各种符号不算，缺了照旧出片。
 
 - **指定字体**：在 `subtitles=…` 后面接着写 `:force_style='FontName=Noto Sans CJK SC'`。
 - **汉字的写法**：Linux 上没设语言（`LANG`）时，Noto CJK 按日文的写法画汉字，有些字和简体不一样。像上面那样指定字体，或者设 `LANG=zh_CN.UTF-8`，就是简体的写法。
 - **每台机器画出来都一样**：自己带字体。放进一个文件夹，接着写 `:fontsdir=/opt/app/fonts:force_style='FontName=…'`，文件夹也列进 `files`。
 
-哪个字体都没有的字，FFmpeg 不当成错误：它画成方框，或者空着。画完以后可以问是哪些字，也可以问用了哪些字体：
+`Transcoder` 和 FFmpeg 一样，缺了字也照画，那里是方框，或者空着：想照样出片就用它。画完以后可以问缺了什么（表情和符号也会说），也可以问用了哪些字体：
 
 ```pion
 let graph = "subtitles=\{ffmpeg::filter_path(srt)}"
@@ -495,6 +497,8 @@ t.close()?
 ```
 
 用 `Filter` 自己处理每一张画面的，打开时写 `check_text=true`，最后一张出来之后问它的 `missing_text()`。
+
+`drawtext` 只用你在里面写明的那个字体。那个字体缺字从来不报错，只有 `missing_text()` 会说。
 
 ### 自己处理每一张画面
 
@@ -594,6 +598,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **字体里没有的字**（`Transcoder::missing_text`；`Filter` 要先写 `check_text=true`，再问它的 `missing_text`）：对 `subtitles` 和 `ass`，依据的是 libass 画字时报告的情况，所以只包括到目前为止的画面里出现过的行；顶替用的字体里有的字也算有。`drawtext` 自己什么都不说，所以是拿你询问时它的文字，去 `fontfile` 里查：不包括 `%{...}` 代表的内容；用 `expansion=strftime` 时，也不包括 `%Y` 之类。`timecode` 按十个数字全都用到来算。没写 `fontfile`（有些系统会自己找一个）、字体的字符表损坏，或者用了 `text_source`，回答都是 `Unknown`（无法判断）。
   - 画 `subtitles` 和 `ass` 时用的是这个包的日志回调（见上面第一条），程序换掉过也会重新装上。正在画的时候，别的线程又装了一个，就回答 `Unknown`，也不写字体名。
   - 写了 `check_text=true` 的 `Filter`，一个字体都没有时不报 `NO_FONT`，而是由 `missing_text` 回答 `Everything`（整行都不在画面里）。
+- **哪个字体都没有的字**（`transcode`、`measure`）：轮到画第一个这样的字时返回 `NO_FONT`，依据和 `missing_text` 对 `subtitles`、`ass` 说的一样。表情、符号、箭头、标点，还有 Unicode 留给大家自己用的那些码位，都不算字。单独占一个字符的重音（`é` 写成 `e` 加 U+0301），libass 会和字母合成一个来画时也不算，自带的那几份就是这样；写了 `shaping=simple`，或者用的是系统里 9 以前的 FFmpeg 的 `subtitles`，重音会分开画，那就算。`missing_text` 会回答 `Unknown` 的时候，不报错。
 - **用了哪些字体**（`Transcoder::fonts`、`Filter::fonts`）：`asked` 是字幕要的名字，SRT 没写就是 `Arial`；`used` 是画的时候用的那个，写的是它的 PostScript 名；`file` 是它的文件，字幕自带的、`fontsdir` 里的，还有 Windows 上的，都是空的。一个名字可能有几行：一行画英文，一行画它没有的中文。
 - **字幕**：`read_subtitles` 给出纯文字；如果有样式，`styled` 里还有带 ASS 代码（斜体、颜色、位置）的同一段文字；写的时候会转成目标格式有的样式。这样读出来再写回去，会丢掉 ASS 脚本里的样式表、字体和注释，以及每行里除一个以外的其他字段：要保留它们，就直接复制那条流。
   - SubRip（`.srt`）和 WebVTT（`.vtt`）用空行表示一条字幕结束，所以写的时候会去掉文字里的空行（SubRip 里，只有空格的行也会去掉）。SubRip 没有办法写出字面上的 `<b>`：再读回来会变成粗体。
@@ -1168,6 +1173,7 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.35.0 | 字幕里有哪个字体都没有的字时，`transcode` 把它画成方框，算成功。很多 Linux 上只有西文字体，中文字幕就全是方框 | `transcode` 和 `measure` 返回 `Other(ffmpeg::NO_FONT)`，`message()` 里写明是哪些字、该装什么。`measure` 也报，是为了分两遍压缩时第一遍就告诉你，不用等几个小时后的第二遍。只缺表情或别的符号时照旧出片，`drawtext` 里缺的字也照旧不报（[字幕用哪个字体](#字幕用哪个字体)） | 装一个有这些字的字体，或者自己带。缺字也要出片的，用 `Transcoder`，它没有变 |
 | 0.34.0 | `Clip` 没有 `hardware` 字段，`transcode` 始终用处理器解码 | 新增 `Clip.hardware`（`clip()` 默认 `Hardware::Off`），`transcode` / `Transcoder::open_url` / `measure` 新增 `hardware` 参数，以及 `Transcoder::hardware()` | 把 `Clip::{ .. }` 写全的程序补上 `hardware: Hardware::Off`；用 `clip()` 或 `..clip(..)` 的不用动 |
 | 0.33.0 | `files` 里只能写绝对路径，写相对路径会报 `BadArg`，`message()` 也不说原因 | 相对路径也能写，从打开滤镜时程序所在的文件夹算起（[详情](#安全)）。列出的文件不存在或者不能用时，`message()` 会写明是哪一个；写的是相对路径，还会写出它指向哪里 | 不用改 |
 | 0.32.0 | Matroska（MKV、WebM）在 `seek(0)` 之后，声音和刚打开时不一样。声音比画面先开始时，会少掉第一张画面之前的那一段：Opus 少 13.5 毫秒，画面开始得越晚少得越多。不读画面、同时读几条音轨时，会少掉第一条开始之前其他音轨的声音。只读声音的 Opus，开头会多出编码器垫在前面的那一段（libopus 是 6.5 毫秒）；用 FFmpeg 8.1 及以后的版本时，凡是比画面晚开始的声音也会这样（AAC 是 21 毫秒）。这些版本还会让 AAC 开头的 12 毫秒出错 | 和刚打开时的声音相同，除非画面比声音晚约 5 秒以上才开始 | 不用改 |

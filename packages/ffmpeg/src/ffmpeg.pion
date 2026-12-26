@@ -2680,7 +2680,8 @@ pub let NO_PASSES : Int = -10014
 pub let OUTPUT_FULL : Int = -10024
 
 /// Code in `FfmpegError::Other` when `subtitles` or `ass` has text to draw and there is no font at all, where the `ffmpeg`
-/// command makes a film without it and calls that a success. `message` says how to get one.
+/// command makes a film without it and calls that a success. From `transcode` and `measure` also when no font has a letter of
+/// it, which the command draws as a box. `message` says how to get one.
 pub let NO_FONT : Int = -10027
 
 /// Subtitles that are pictures (PGS, DVD, DVB), or that nothing here can read as text.

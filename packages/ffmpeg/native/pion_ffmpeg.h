@@ -92,7 +92,7 @@ extern "C" {
 #define PION_FFMPEG_E_OUTPUT_FULL    (-10024) // take from the other outputs first, or close them
 #define PION_FFMPEG_E_COMMAND_TARGET (-10025) // no filter of the graph has that name, or several have
 #define PION_FFMPEG_E_COMMAND_VALUE  (-10026) // the option cannot have that value, or not while the filter runs
-#define PION_FFMPEG_E_NO_FONT        (-10027) // `subtitles` or `ass` has text to draw, and there is no font at all
+#define PION_FFMPEG_E_NO_FONT        (-10027) // `subtitles` or `ass` has text to draw, and there is no font at all, or `transcode_want_letters`
 
 // How streams are marked, and files inside a file. Right after one of these, `strerror` on the same thread says which.
 #define PION_FFMPEG_E_MARK           (-10085) // no disposition, or one that nobody can give
@@ -761,6 +761,9 @@ int32_t pion_ffmpeg_transcode_input_url(int64_t h, const char *url, int64_t url_
 int32_t pion_ffmpeg_transcode_output(void *extras, int64_t h, const char *path, int64_t path_len, int64_t outlet, const char *names,
                                      int64_t names_len, const int64_t *cfg, const char *maps, int64_t maps_len, const char *text,
                                      int64_t text_len, const int64_t *cells, const uint8_t *cover, int64_t cover_len, int32_t flags);
+// Before the start: a letter of `subtitles` or `ass` that no font has ends the film with E_NO_FONT, once it is to be drawn. An
+// emoji or another sign does not, nor what a `drawtext` lacks.
+int32_t pion_ffmpeg_transcode_want_letters(int64_t h);
 // `names`: the graph (may be empty) and `n_files` files it may read, each with its NUL. Refuses what cannot be before
 // anything is written.
 int32_t pion_ffmpeg_transcode_start(int64_t h, const char *names, int64_t names_len, int32_t n_files);

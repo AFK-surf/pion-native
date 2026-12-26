@@ -1,5 +1,7 @@
 // What goes wrong in browsers but not when a test wants it to. Most faults happen once, then all is well.
 
+import { Ffmpeg } from '../src/ffmpeg.js';
+
 const armed = new Map();
 const take = (name) => {
   const fault = armed.get(name);
@@ -190,6 +192,24 @@ for (const name of ['instantiate', 'instantiateStreaming']) {
     return { module, instance: { exports: Object.fromEntries(Object.entries(instance.exports).map(([key, f]) => [key, typeof f === 'function' ? timed(f) : f])) } };
   };
 }
+
+// `gif`, for as long as the worker lives: the page is sent each picture that is written into a GIF, as `{ fault: 'written' }`.
+const { openGif } = Ffmpeg.prototype;
+Ffmpeg.prototype.openGif = function (output, size) {
+  const gif = openGif.call(this, output, size);
+  if (!armed.has('gif')) return gif;
+  const { push, colours } = gif;
+  let isWritten = false; // the first time all pictures come, only their colours are counted
+  gif.colours = () => (colours.call(gif), (isWritten = true));
+  gif.push = (job) => {
+    if (isWritten) {
+      const planes = job.planes(3).map(({ offset, stride }, i) => ({ stride, data: this.heap.slice(offset, offset + stride * Math.ceil(size.height / (i ? 2 : 1))) }));
+      postMessage({ fault: 'written', planes, matrix: this.cell(7) });
+    }
+    push.call(gif, job);
+  };
+  return gif;
+};
 
 // `unreadable`: the file cannot be read, once.
 const { readAsArrayBuffer } = FileReaderSync.prototype;

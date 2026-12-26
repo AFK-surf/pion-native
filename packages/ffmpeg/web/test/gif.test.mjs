@@ -301,20 +301,41 @@ for (const [how, what, edit, overlays = null] of CASES) {
   });
 }
 
-/** How far the pictures of `path` are from `film`, in dB, and how large it is. */
-async function against(film, path) {
-  const { stderr } = await run('ffmpeg', ['-hide_banner', '-i', path, '-i', at(film), '-lavfi',
-    '[0:v]setpts=N/12/TB,format=rgb24[a];[1:v]fps=12,scale=480:270:flags=bicubic+accurate_rnd+full_chroma_int,setpts=N/12/TB,format=rgb24[b];[a][b]psnr=shortest=1', '-f', 'null', '-']);
-  return { psnr: Number(/average:([\d.]+)/.exec(stderr)[1]), bytes: (await stat(path)).size };
-}
-
 for (const film of ['wide.mp4', 'noise.mp4', 'flat.mp4']) {
   test(`a GIF of ${film} is as large and as good as the one the ffmpeg command makes`, async () => {
-    // The command left to itself takes a quicker way to RGB, whose blocks of four pixels alone make the file some hundredths larger.
-    const well = 'flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp';
-    await ffmpeg('-i', at(film), '-lavfi', `fps=12,scale=480:270:${well},scale=${well},format=bgra,${COLOURED}`, at('native.gif'));
-    const native = await against(film, at('native.gif'));
-    const ours = await against(film, (await gif(film)).path);
+    // Of the very pictures that are written into ours: each version of FFmpeg scales in its own way, and that alone changes the
+    // size of a file of a few flat colours by more than is asked here.
+    const r = await page.run(async (film) => {
+      const own = faulty();
+      const written = [];
+      own.exporter.worker.addEventListener('message', ({ data }) => data.fault === 'written' && written.push(data));
+      own.fail({ fault: 'gif' });
+      const media = await own.open(await bytes(film));
+      const { file, width, height } = await media.export({}, { format: 'gif' });
+      const pictures = [];
+      for (const { planes } of written) {
+        const rows = planes.flatMap(({ data, stride }, i) => {
+          const [w, h] = i === 0 ? [width, height] : [width / 2, height / 2];
+          return Array.from({ length: h }, (_, y) => data.subarray(y * stride, y * stride + w));
+        });
+        pictures.push(await base64(new Blob(rows)));
+      }
+      const done = { width, height, pictures, matrices: [...new Set(written.map((one) => one.matrix))], file: await base64(file) };
+      await own.close();
+      return done;
+    }, film);
+    assert.deepEqual(r.matrices, [1]); // BT.709
+    await writeFile(at('ours.gif'), Buffer.from(r.file, 'base64'));
+    await writeFile(at('written.yuv'), Buffer.concat(r.pictures.map((one) => Buffer.from(one, 'base64'))));
+    const written = ['-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', `${r.width}x${r.height}`, '-r', '12', '-i', at('written.yuv')];
+    // Without these flags the command takes a quicker way to RGB, in blocks of four pixels.
+    const rgb = 'scale=in_color_matrix=bt709:flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp,format=bgra';
+    await ffmpeg(...written, '-lavfi', `${rgb},${COLOURED}`, at('native.gif'));
+    const [native, ours] = await Promise.all(['native.gif', 'ours.gif'].map(async (name) => {
+      const { stderr } = await run('ffmpeg', ['-hide_banner', '-i', at(name), ...written, '-lavfi',
+        `[0:v]setpts=N/12/TB,format=rgb24[a];[1:v]${rgb},format=rgb24,setpts=N/12/TB[b];[a][b]psnr`, '-f', 'null', '-']);
+      return { psnr: Number(/average:([\d.]+)/.exec(stderr)[1]), bytes: (await stat(at(name))).size };
+    }));
     console.log(`# ${JSON.stringify({ native, ours })}`);
     assert.ok(ours.psnr >= native.psnr - 0.3, JSON.stringify({ native, ours }));
     assert.ok(Math.abs(ours.bytes / native.bytes - 1) <= 0.05, JSON.stringify({ native, ours }));

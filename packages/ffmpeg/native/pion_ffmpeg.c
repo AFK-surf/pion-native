@@ -2520,6 +2520,10 @@ typedef struct reader {
     int64_t video_skipped; // count of video frames skipped via video_skip_us since last take
     int64_t jumped_us; // min_pts_us of the last successful seek_keyframe_after; UNKNOWN = none
     int await_key; // after a jump: video packets before the first keyframe are left out
+    int seek_fresh; // awaiting the first video keyframe after a seek/flush
+    int seek_dropped; // video packets dropped while waiting for the first keyframe after a seek
+    int vt_dirty; // at least one video packet has been sent since the decoder was opened/reopened
+    int64_t seek_key_pts; // pts of that keyframe when open-GOP; leading packets with pts < seek_key_pts are dropped
     enum AVDiscard video_discard; // active video decoder skip_frame mode
     AVFrame *last_skipped; // most recently skipped video frame, emitted at EOF so playback ends on the final frame
     int has_last_skipped;
@@ -2753,6 +2757,10 @@ void pion_ffmpeg_test_no_scaler(int fails) { t_no_scaler = fails; }
 // `inside` (`begins_inside`): such a film is not for VideoToolbox, which gives pictures of the right size, but from the
 // corner of the coded ones, and FFmpeg then says no more that something was to be cut off there.
 static int32_t offer_device(reader_t *r, AVCodecContext *c, const AVCodec *codec, int inside) {
+    if (r->video.ctx != NULL && r->video.ctx->hw_device_ctx != NULL) {
+        c->hw_device_ctx = av_buffer_ref(r->video.ctx->hw_device_ctx);
+        return c->hw_device_ctx == NULL ? PION_FFMPEG_E_NOMEM : 0;
+    }
     const AVCodecHWConfig *hw;
     for (int i = 0; (hw = avcodec_get_hw_config(codec, i)) != NULL; i++) {
         int known = (hw->device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX && !inside) ||
@@ -2767,7 +2775,10 @@ static int32_t offer_device(reader_t *r, AVCodecContext *c, const AVCodec *codec
     }
     if (PRETEND_DEVICE && !inside) {
         r->from_corner = 1;
-        r->fetched = av_frame_alloc();
+        if (r->fetched == NULL) {
+            r->fetched = av_frame_alloc();
+            return r->fetched == NULL ? PION_FFMPEG_E_NOMEM : 0;
+        }
     }
     return 0;
 }
@@ -2968,6 +2979,58 @@ static int leave_device(reader_t *r) {
     return 1;
 }
 
+#define SEEK_KEY_WAIT_MAX 300
+
+static int is_clean_break(const AVCodecParameters *par, const AVPacket *pkt);
+
+static int uses_videotoolbox(const reader_t *r) {
+    if (r->fetched == NULL || r->video.ctx == NULL) {
+        return 0;
+    }
+    if (r->video.ctx->hw_device_ctx != NULL) {
+        const AVHWDeviceContext *dev = (const AVHWDeviceContext *)r->video.ctx->hw_device_ctx->data;
+        return dev != NULL && dev->type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
+    }
+    return PRETEND_DEVICE && r->from_corner;
+}
+
+// Reopens a VideoToolbox hardware decoder with a fresh session (reusing the existing hw_device_ctx)
+// so stale DPB state from before a seek cannot corrupt an open-GOP non-IDR H.264 recovery.
+// If reopening fails (e.g. hardware decoder session limit), falls back to software rather than
+// keeping the stale hardware decoder.
+static void reopen_hw_video(reader_t *r) {
+    if (!uses_videotoolbox(r)) {
+        return;
+    }
+    AVStream *st = r->fmt->streams[r->video.index];
+    AVCodecContext *c = NULL;
+    int32_t rc = FAILS_AT_PACKET(r) ? status_of(AVERROR_EXTERNAL) : new_decoder(r, st, 1, &c);
+    if (rc == 0) {
+        avcodec_free_context(&r->video.ctx);
+        r->video.ctx = c;
+        r->video.ctx->skip_frame = r->video_discard;
+        r->vt_dirty = 0;
+        return;
+    }
+    avcodec_free_context(&c);
+    if (new_decoder(r, st, 0, &c) == 0) {
+        avcodec_free_context(&r->video.ctx);
+        r->video.ctx = c;
+        r->video.ctx->skip_frame = r->video_discard;
+        av_frame_free(&r->fetched);
+        if (r->has_last_skipped) {
+            av_frame_unref(r->last_skipped);
+            r->has_last_skipped = 0;
+        }
+        r->by_device = r->from_corner = r->unfit = 0;
+        r->vt_dirty = 0;
+        forget_kept(r, r->n_kept);
+        r->kept_gap = r->catching_up = 0;
+    } else {
+        avcodec_free_context(&c);
+    }
+}
+
 // Opens the decoder of stream `wanted`, or with -1 of the best one of `type`. That there is no best one is no
 // error, but a wanted one has to be there.
 static int32_t open_decoder(reader_t *r, enum AVMediaType type, int64_t wanted, decoder_t *d) {
@@ -3101,6 +3164,9 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     }
     r->video_skip_us = PION_FFMPEG_UNKNOWN;
     r->jumped_us = PION_FFMPEG_UNKNOWN;
+    r->seek_fresh = 0;
+    r->seek_dropped = 0;
+    r->seek_key_pts = AV_NOPTS_VALUE;
     r->await_key = 0;
     if (r->has_last_skipped) {
         av_frame_unref(r->last_skipped);
@@ -4887,8 +4953,37 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             }
             r->await_key = 0;
         }
+        if (d == &r->video && r->seek_fresh) {
+            const AVCodecParameters *par = r->fmt->streams[r->video.index]->codecpar;
+            if ((r->pkt->flags & AV_PKT_FLAG_KEY) != 0) {
+                r->seek_fresh = 0;
+                r->seek_dropped = 0;
+                if (uses_videotoolbox(r) && par->codec_id == AV_CODEC_ID_H264 && !is_clean_break(par, r->pkt)) {
+                    r->seek_key_pts = r->pkt->pts;
+                    if (r->vt_dirty) {
+                        reopen_hw_video(r);
+                    }
+                }
+            } else if (uses_videotoolbox(r) && par->codec_id == AV_CODEC_ID_H264) {
+                if (r->seek_dropped < SEEK_KEY_WAIT_MAX) {
+                    r->seek_dropped++;
+                    av_packet_unref(r->pkt);
+                    continue;
+                }
+                r->seek_fresh = 0;
+                r->seek_dropped = 0;
+            }
+        } else if (d == &r->video && r->seek_key_pts != AV_NOPTS_VALUE) {
+            if ((r->pkt->flags & AV_PKT_FLAG_KEY) != 0) {
+                r->seek_key_pts = AV_NOPTS_VALUE;
+            } else if (r->pkt->pts != AV_NOPTS_VALUE && r->pkt->pts < r->seek_key_pts) {
+                av_packet_unref(r->pkt);
+                continue;
+            }
+        }
         if (d == &r->video) {
             r->video_sent++;
+            r->vt_dirty = 1;
             r->unfit = r->unfit || (r->from_corner && begins_inside(r->fmt->streams[d->index]->codecpar, r->pkt));
             kept = r->fetched != NULL ? keep(r, r->pkt, r->video_sent) : 0;
             rc = kept == 0 && r->unfit && leave_device(r) ? 0 : send_video(r, r->pkt, r->video_sent);
@@ -5085,6 +5180,9 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
     r->skip_us = pos_us;
     r->jumped_us = PION_FFMPEG_UNKNOWN;
     r->await_key = 0;
+    r->seek_fresh = 1;
+    r->seek_dropped = 0;
+    r->seek_key_pts = AV_NOPTS_VALUE;
     r->video_skip_us = PION_FFMPEG_UNKNOWN;
     if (r->has_last_skipped) {
         av_frame_unref(r->last_skipped);
@@ -5226,6 +5324,9 @@ int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
         r->eof = 0;
         forget_kept(r, r->n_kept);
         r->kept_gap = r->catching_up = 0;
+        r->seek_fresh = 1;
+        r->seek_dropped = 0;
+        r->seek_key_pts = AV_NOPTS_VALUE;
         if (r->jumped_us != PION_FFMPEG_UNKNOWN && any_not_gave) {
             int64_t jtarget_us = r->jumped_us + r->start_us;
             int64_t jmin_st = av_rescale_q_rnd(jtarget_us, AV_TIME_BASE_Q, vst->time_base, AV_ROUND_UP);
@@ -5258,6 +5359,9 @@ int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
     r->kept_gap = r->catching_up = 0;
     r->jumped_us = min_pts_us;
     r->await_key = 1;
+    r->seek_fresh = 1;
+    r->seek_dropped = 0;
+    r->seek_key_pts = AV_NOPTS_VALUE;
     r->skip_us = PION_FFMPEG_UNKNOWN;
     r->video_skip_us = PION_FFMPEG_UNKNOWN;
     if (r->has_last_skipped) {

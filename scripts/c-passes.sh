@@ -16,6 +16,13 @@
 set -eu
 
 pass_name='^[a-z0-9_]+-[0-9a-f]{64}$'
+if command -v cygpath >/dev/null 2>&1; then
+  C_SUITE_PASSED=$(cygpath -u "$C_SUITE_PASSED")
+fi
+TAR=tar
+if command -v cygpath >/dev/null 2>&1 && [ -x /usr/bin/tar ]; then
+  TAR=/usr/bin/tar
+fi
 into=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-passes.XXXXXX")
 trap 'rm -rf "$into"' EXIT
 end=$(($(date +%s) + ${C_PASSES_SECONDS:-20}))
@@ -24,15 +31,19 @@ end=$(($(date +%s) + ${C_PASSES_SECONDS:-20}))
 ask() {
   left=$((end - $(date +%s)))
   [ "$left" -gt 0 ] || return 1
-  perl -e '
-    my $left = shift;
-    my $pid = fork // exit 1;
-    if (!$pid) { exec @ARGV or exit 127 }
-    $SIG{ALRM} = sub { kill "KILL", $pid };
-    alarm $left;
-    waitpid $pid, 0;
-    exit($? ? 1 : 0);
-  ' "$left" gh "$@"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 2 "$left" gh "$@"
+  else
+    perl -e '
+      my $left = shift;
+      my $pid = fork // exit 1;
+      if (!$pid) { exec @ARGV or exit 127 }
+      $SIG{ALRM} = sub { kill "KILL", $pid };
+      alarm $left;
+      waitpid $pid, 0;
+      exit($? ? 1 : 0);
+    ' "$left" gh "$@"
+  fi
 }
 
 none() {
@@ -57,9 +68,13 @@ run=$(ask api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" -f name=
   '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.updated_at // .created_at) | last | .workflow_run.id // empty') ||
   none "GitHub did not list the artifacts"
 [ -n "$run" ] || none "pull request #$pr kept none"
-ask run download "$run" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$into" || none "run $run: no download"
+dl_into=$into
+if command -v cygpath >/dev/null 2>&1; then
+  dl_into=$(cygpath -w "$into")
+fi
+ask run download "$run" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$dl_into" || none "run $run: no download"
 mkdir "$into/passed"
-tar -xf "$into/passed.tar" -C "$into/passed" || none "run $run: not a tar"
+"$TAR" -xf "$into/passed.tar" -C "$into/passed" || none "run $run: not a tar"
 
 mkdir -p "$C_SUITE_PASSED"
 taken=0

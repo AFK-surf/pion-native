@@ -481,6 +481,10 @@ jobs:
     name: Windows x86_64
     runs-on: windows-latest
     timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     defaults:
       run:
         shell: bash
@@ -491,6 +495,21 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+
+      - name: Restore C suite passes
+        id: c-passed
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/c-suite-passed
+          key: c-suite-passed-v1-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: c-suite-passed-v1-${{ runner.os }}-
+
+      - name: Take the C suite passes of the pull request
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" sh scripts/c-passes.sh
 
       # Only a build that is ready made: compiling pionc here would take longer than the job may.
       - name: Fetch pionc
@@ -507,7 +526,47 @@ jobs:
       - name: Build and run the C11 test suites, and aio from Pion
         run: |
           mkdir "$RUNNER_TEMP/ci"
-          bash scripts/ci-windows.sh "$RUNNER_TEMP/ci"
+          C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" bash scripts/ci-windows.sh "$RUNNER_TEMP/ci"
+
+      # Named by the passes and the runs that made them, so a run that adds none saves nothing.
+      # Also after a failure or a timeout: the packages that did pass need not run again.
+      - name: Name the C suite passes
+        if: always() && github.ref == 'refs/heads/main'
+        run: |
+          PASSED=$(cygpath -u "$RUNNER_TEMP/c-suite-passed")
+          if [ -n "$(ls -A "$PASSED" 2>/dev/null)" ]; then
+            echo "C_PASSED_KEY=c-suite-passed-v1-$RUNNER_OS-$(cd "$PASSED" && grep -r . . | LC_ALL=C sort | sha256sum | cut -c 1-16)" >> "$GITHUB_ENV"
+          fi
+
+      - name: Save C suite passes
+        if: always() && github.ref == 'refs/heads/main' && env.C_PASSED_KEY != '' && env.C_PASSED_KEY != steps.c-passed.outputs.cache-matched-key
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/c-suite-passed
+          key: ${{ env.C_PASSED_KEY }}
+
+      # For main and for later runs of the pull request (see scripts/c-passes.sh), also after a failure or a timeout.
+      # They only save time, so they never fail the job.
+      - name: Pack the C suite passes
+        if: "always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          PASSED=$(cygpath -u "$RUNNER_TEMP/c-suite-passed")
+          TAR_OUT=$(cygpath -u "$RUNNER_TEMP/passed.tar")
+          mkdir -p "$PASSED"
+          /usr/bin/tar -cf "$TAR_OUT" -C "$PASSED" .
+
+      - name: Keep the C suite passes
+        if: "always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: c-suite-passed-pr${{ github.event.pull_request.number }}-${{ runner.os }}
+          path: ${{ runner.temp }}/passed.tar
+          retention-days: 7
+          overwrite: true
 
       - name: Clean worktree
         run: |

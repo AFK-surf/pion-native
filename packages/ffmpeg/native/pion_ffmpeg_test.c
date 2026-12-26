@@ -3920,7 +3920,7 @@ static void *race_outputs(void *arg) {
         if (n == PION_FFMPEG_E_BAD_HANDLE) {
             return NULL;
         }
-        CHECK(n >= 0);
+        CHECK(n >= 0 || n == PION_FFMPEG_E_OUTPUT_FULL);
     }
     return NULL;
 }

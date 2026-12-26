@@ -70,6 +70,8 @@ extern "C" fn pion_ffmpeg_reader_programs(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_cover(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_hardware(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_reader_seek(h : Int64, pos_us : Int64) -> Int
+extern "C" fn pion_ffmpeg_reader_skip_video(h : Int64, min_pts_us : Int64) -> Int
+extern "C" fn pion_ffmpeg_reader_take_skipped_video(h : Int64) -> Int64
 extern "C" fn pion_ffmpeg_writer_open_with(
   extras : Ptr,
   path : Ptr,
@@ -1488,6 +1490,24 @@ pub fn Reader::uses_hardware(self : Reader) -> Bool {
 /// keyframes are, and the next sound is the block that holds it. Past the end nothing is left.
 pub fn Reader::seek(self : Reader, pos_us : Int64) -> Result[Unit, FfmpegError] {
   status_unit(unsafe { pion_ffmpeg_reader_seek(self.handle, pos_us) })
+}
+
+/// Drops decoded video frames whose end (`pts_us + duration_us`) is at or before `min_pts_us`
+/// before GPU download and colour conversion; `None` clears the threshold. Audio frames are
+/// unaffected, and `seek` clears the threshold.
+pub fn Reader::set_video_skip_before(self : Reader, min_pts_us : Option[Int64]) -> Result[Unit, FfmpegError] {
+  let v = match min_pts_us {
+    Some(us) => if us == UNKNOWN { UNKNOWN + 1L } else { us }
+    None => UNKNOWN
+  }
+  status_unit(unsafe { pion_ffmpeg_reader_skip_video(self.handle, v) })
+}
+
+/// Returns and resets the number of video frames skipped by `set_video_skip_before` since the
+/// last call.
+pub fn Reader::take_skipped_video(self : Reader) -> Result[Int64, FfmpegError] {
+  let n = unsafe { pion_ffmpeg_reader_take_skipped_video(self.handle) }
+  if n < 0L { Err(error_from_status(n.to_int())) } else { Ok(n) }
 }
 
 /// Closes the reader; later calls on any copy return `Err(BadHandle)`.

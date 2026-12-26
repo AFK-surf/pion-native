@@ -1162,6 +1162,7 @@ static int both_ways(const char *path) { return both_ways_in(path, 0); }
 
 #if defined(PION_FFMPEG_TESTING)
 void pion_ffmpeg_test_device_fails(int picture, int packet, int64_t kept_bytes);
+int pion_ffmpeg_test_has_device(int64_t h);
 
 // What a reader gives: the time of everything, and of a picture what is on it and how bright it is (16 = one step).
 enum { MOST = 400 };
@@ -8244,7 +8245,10 @@ static void test_local_only(void) {
              "<SegmentList duration=\"2\"><SegmentURL media=\"film.ts\"/></SegmentList></Representation>"
              "</AdaptationSet></Period></MPD>\n",
              port);
-    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0};
+    cfg[PION_FFMPEG_RCFG_VIDEO] = 1;
+    cfg[PION_FFMPEG_RCFG_AUDIO] = 1;
+    cfg[PION_FFMPEG_RCFG_THREADS] = 1;
     int64_t got[5];
     got[0] = closed(pion_ffmpeg_reader_open_bytes((const uint8_t *)text, (int64_t)strlen(text), cfg));
     got[1] = closed(reader(put_text_file(path, "film.mpd", text), 1, 0));
@@ -8504,9 +8508,144 @@ static void test_frame_rate(void) {
     printf("ok frame rate\n");
 }
 
+static void test_video_skip_before(void) {
+    char path[512];
+    // 1. B-frames (mpeg4, bf=2, g=12) + uncompressed audio (pcm_s16le):
+    //    reference pass collects every video frame's pts, first 64 RGBA bytes, and total audio bytes.
+    make(at(path, "skip_bf.mkv"), NAMES("matroska\0\0mpeg4\0\0g=12\nbf=2\0pcm_s16le\0"), 4000000);
+    int64_t ref_pts[FRAMES + 8];
+    uint8_t ref_px[FRAMES + 8][64];
+    int ref_v = 0;
+    int64_t ref_audio_bytes = 0;
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0};
+    cfg[PION_FFMPEG_RCFG_VIDEO] = 1;
+    cfg[PION_FFMPEG_RCFG_AUDIO] = 1;
+    cfg[PION_FFMPEG_RCFG_THREADS] = 1;
+    int64_t h = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(h > 0);
+    int64_t info[9], got = 0;
+    uint8_t *out = NULL;
+    while ((got = pion_ffmpeg_reader_next(h, &out, info)) > 0) {
+        if (info[0] == 1) {
+            CHECK(ref_v < FRAMES + 8);
+            ref_pts[ref_v] = info[1];
+            memcpy(ref_px[ref_v], out, got >= 64 ? 64 : (size_t)got);
+            ref_v++;
+        } else if (info[0] == 2) {
+            ref_audio_bytes += got;
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    CHECK(ref_v >= 20 && ref_audio_bytes > 0);
+    EQ(pion_ffmpeg_reader_close(h), 0);
+
+    // 2. Skip first ~10 frames (threshold = ref_pts[10]), then clear threshold mid-stream and verify
+    //    kept frames match reference RGBA pixels identically and zero audio bytes are lost.
+    int64_t cutoff = ref_pts[10];
+    h = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(h > 0);
+    EQ(pion_ffmpeg_reader_skip_video(h, cutoff), 0);
+    int got_v = 0, cleared = 0;
+    int64_t got_audio_bytes = 0;
+    int64_t first_kept_pts = -1;
+    while ((got = pion_ffmpeg_reader_next(h, &out, info)) > 0) {
+        if (info[0] == 1) {
+            int64_t pts = info[1], dur = info[2];
+            if (first_kept_pts < 0) {
+                first_kept_pts = pts;
+                CHECK(pts >= cutoff || pts + dur > cutoff);
+            }
+            // Match against reference frame with same pts and verify pixel-exact output (B-frame refs intact).
+            int idx = -1;
+            for (int i = 0; i < ref_v; i++) {
+                if (ref_pts[i] == pts) {
+                    idx = i;
+                    break;
+                }
+            }
+            CHECK(idx >= 0);
+            CHECK(memcmp(ref_px[idx], out, got >= 64 ? 64 : (size_t)got) == 0);
+            got_v++;
+            if (!cleared && got_v == 3) {
+                EQ(pion_ffmpeg_reader_skip_video(h, PION_FFMPEG_UNKNOWN), 0);
+                cleared = 1;
+            }
+        } else if (info[0] == 2) {
+            got_audio_bytes += got;
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    int64_t skipped = pion_ffmpeg_reader_take_skipped_video(h);
+    CHECK(skipped > 0);
+    EQ(skipped + got_v, ref_v);
+    EQ(pion_ffmpeg_reader_take_skipped_video(h), 0); // take resets counter
+    EQ(got_audio_bytes, ref_audio_bytes);            // audio completely untouched
+
+    // 3. Seek clears video_skip_before so frame 0 is returned normally.
+    EQ(pion_ffmpeg_reader_skip_video(h, ref_pts[ref_v - 1] + 1000000), 0);
+    EQ(pion_ffmpeg_reader_seek(h, 0), 0);
+    int saw_first = 0;
+    while ((got = pion_ffmpeg_reader_next(h, &out, info)) > 0) {
+        if (info[0] == 1) {
+            EQ(info[1], ref_pts[0]);
+            saw_first = 1;
+            pion_ffmpeg_free(out);
+            break;
+        }
+        pion_ffmpeg_free(out);
+    }
+    CHECK(saw_first);
+    EQ(pion_ffmpeg_reader_close(h), 0);
+
+    // 4. Invalid handle returns BAD_HANDLE.
+    EQ(pion_ffmpeg_reader_skip_video(0, 1000), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_reader_take_skipped_video(0), PION_FFMPEG_E_BAD_HANDLE);
+
+#if defined(PION_FFMPEG_TESTING)
+    // 5. Hardware-decode mid-stream failure while video_skip_before is active:
+    //    frames already skipped must not be re-emitted or double-counted on software replay.
+    int64_t hw_cfg[PION_FFMPEG_RCFG_CELLS] = {0};
+    hw_cfg[PION_FFMPEG_RCFG_VIDEO] = 1;
+    hw_cfg[PION_FFMPEG_RCFG_AUDIO] = 1;
+    hw_cfg[PION_FFMPEG_RCFG_THREADS] = 1;
+    hw_cfg[PION_FFMPEG_RCFG_HARDWARE] = 1;
+    pion_ffmpeg_test_device_fails(12, -1, 0);
+    h = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), hw_cfg);
+    CHECK(h > 0);
+    EQ(pion_ffmpeg_test_has_device(h), 1);
+    EQ(pion_ffmpeg_reader_skip_video(h, cutoff), 0);
+    int hw_v = 0;
+    int64_t hw_audio = 0;
+    while ((got = pion_ffmpeg_reader_next(h, &out, info)) > 0) {
+        if (info[0] == 1) {
+            int64_t pts = info[1], dur = info[2];
+            CHECK(pts >= cutoff || pts + dur > cutoff);
+            hw_v++;
+        } else if (info[0] == 2) {
+            hw_audio += got;
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    EQ(pion_ffmpeg_test_has_device(h), 0); // really fell back to software mid-stream
+    int64_t hw_skipped = pion_ffmpeg_reader_take_skipped_video(h);
+    CHECK(hw_skipped > 0);
+    EQ(hw_skipped + hw_v, ref_v);
+    EQ(hw_audio, ref_audio_bytes);
+    pion_ffmpeg_test_device_fails(-1, -1, 0);
+    EQ(pion_ffmpeg_reader_close(h), 0);
+#endif
+
+    CHECK(unlink(path) == 0);
+    printf("ok video skip before\n");
+}
+
 // In this order. `made` in `main` is what they leave behind.
 static const test_t TESTS[] = {
     {test_lossless, "lossless", MAKES_FILES},
+    {test_video_skip_before, "video skip before", 0},
     {test_frame_rate, "frame rate", 0},
     {test_upright, "upright", ONE_THREAD},
     {test_hdr, "hdr", ONE_THREAD},

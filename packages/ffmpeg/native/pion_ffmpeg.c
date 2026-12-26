@@ -51,6 +51,7 @@
 #include <libavutil/bprint.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/display.h>
+#include <libavutil/downmix_info.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/intreadwrite.h>
@@ -2353,6 +2354,7 @@ typedef struct reader {
     int64_t skip_us;  // after a seek, frames that end by then are dropped; UNKNOWN = none
 
     int want_w, want_h, want_rate, want_channels, want_float, threads, upright, to_sdr, hardware, deep;
+    int uncut; // the decoders leave the edge that the codec wants cut off to the caller
 
     struct SwsContext *sws;
     int sws_src_w, sws_src_h, sws_w, sws_h, sws_full;
@@ -2643,6 +2645,7 @@ static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecC
         c->thread_type = FF_THREAD_SLICE; // each other thread would keep a picture back
     }
     c->max_pixels = PION_FFMPEG_MAX_PIXELS;
+    c->apply_cropping = !r->uncut;
 #if LIBAVCODEC_VERSION_MAJOR >= 60
     c->flags |= AV_CODEC_FLAG_COPY_OPAQUE; // for `packet_of`
 #endif
@@ -5555,7 +5558,8 @@ static int32_t set_pass(encoder_t *e, const AVCodec *codec, int pass, const char
     } else if (rc >= 0 && kind == X265) {
         char *escaped = NULL;
         rc = av_escape(&escaped, path, ":", AV_ESCAPE_MODE_BACKSLASH, 0);
-        char *params = rc < 0 ? NULL : av_asprintf("pass=%d:stats=%s", pass, escaped);
+        const AVDictionaryEntry *own = av_dict_get(*more, "x265-params", NULL, AV_DICT_MATCH_CASE);
+        char *params = rc < 0 ? NULL : av_asprintf("%s%spass=%d:stats=%s", own != NULL ? own->value : "", own != NULL ? ":" : "", pass, escaped);
         av_free(escaped);
         rc = rc < 0 ? rc : params == NULL ? AVERROR(ENOMEM) : av_dict_set(more, "x265-params", params, AV_DICT_DONT_STRDUP_VAL);
     }
@@ -10521,6 +10525,24 @@ static int32_t map_streams(remux_t *m, reader_t *r) {
     return 0;
 }
 
+// Leaves out the chapters from `end_us` on, and ends there the one that goes on.
+static void cut_chapters(AVFormatContext *fmt, int64_t end_us) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < fmt->nb_chapters; i++) {
+        AVChapter *c = fmt->chapters[i];
+        if (near_us(c->start, c->time_base) >= end_us) {
+            av_dict_free(&c->metadata);
+            av_free(c);
+            continue;
+        }
+        if (near_us(c->end, c->time_base) > end_us) {
+            c->end = av_rescale_q(end_us, US, c->time_base);
+        }
+        fmt->chapters[n++] = c;
+    }
+    fmt->nb_chapters = n;
+}
+
 // The chapters of a clip up to `stop_us` (rel), moved to the clip's place.
 static int add_chapters(remux_t *m, const reader_t *r, const clip_t *c, int64_t stop_us) {
     for (unsigned i = 0; i < r->fmt->nb_chapters; i++) {
@@ -11539,20 +11561,7 @@ static int stop_here(remux_t *m) {
     }
     m->clip = m->n_clips;
     // MP4 writes them at the end, see `remux_start`; other formats have written them.
-    unsigned n = 0;
-    for (unsigned i = 0; i < m->fmt->nb_chapters; i++) {
-        AVChapter *c = m->fmt->chapters[i];
-        if (near_us(c->start, c->time_base) >= m->shown_us) {
-            av_dict_free(&c->metadata);
-            av_free(c);
-            continue;
-        }
-        if (near_us(c->end, c->time_base) > m->shown_us) {
-            c->end = av_rescale_q(m->shown_us, US, c->time_base);
-        }
-        m->fmt->chapters[n++] = c;
-    }
-    m->fmt->nb_chapters = n;
+    cut_chapters(m->fmt, m->shown_us);
     return 1;
 }
 
@@ -11734,3 +11743,4 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 #include "pion_ffmpeg_outlet.h"
 #include "pion_ffmpeg_live.h"
 #include "pion_ffmpeg_packets.h"
+#include "pion_ffmpeg_transcode.h"

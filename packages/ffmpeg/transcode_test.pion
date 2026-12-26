@@ -1,0 +1,192 @@
+// Tests for `Transcoder`, on the calling thread. What comes out, to the picture and sample: `native/pion_ffmpeg_transcode_test.h`.
+// Against the `ffmpeg` command: `e2e/transcode`.
+
+/// 30 grey pictures and 1.2 s of stereo without any loss.
+fn make_whole(path : String) -> Unit {
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "ffv1", pixel_format: "yuv444p" }
+  make(path, video, AudioConfig::{ ..audio_config(48000, 2), encoder: "pcm_s16le" })
+}
+
+fn whole_video() -> Option[VideoConfig] {
+  Some(VideoConfig::{ ..video_config(), encoder: "ffv1" })
+}
+
+fn whole_audio() -> AudioConfig {
+  AudioConfig::{ ..audio_config(), encoder: "pcm_s16le" }
+}
+
+fn info_of(path : String) -> MediaInfo {
+  let r = ok_or_panic(Reader::open(path, read_options()), "open " + path)
+  let info = ok_or_panic(r.info(), "info")
+  ok_or_panic(r.close(), "close")
+  info
+}
+
+fn all_steps(t : Transcoder) -> Result[CopyProgress, FfmpegError] {
+  let mut last = t.step()?
+  while !last.done {
+    last = t.step()?
+  }
+  Ok(last)
+}
+
+test "a film from a film in one line" {
+  let dir = tmp_dir()
+  let from = dir + "/a.mkv"
+  let to = dir + "/b.mkv"
+  make_whole(from)
+  ok_or_panic(transcode(from, to, video=whole_video(), audio=Some(whole_audio())), "transcode")
+  let (a, b) = (info_of(from), info_of(to))
+  expect(b.streams.length() == 2 && b.streams[0].pixel_format == "yuv444p", "the same streams")
+  expect(b.streams[0].fps_num == 25 * b.streams[0].fps_den && b.streams[1].channels == a.streams[1].channels, "the same rates")
+  let (before, after) = (shown_pictures(from), shown_pictures(to))
+  expect(after.length() == FRAMES, "all pictures")
+  expect_run(before, after, 0, 0, FRAMES, "one line")
+  expect(packets(from, 1) == packets(to, 1), "the same sound")
+
+  // A part of it, smaller, slower, without sound.
+  let small = VideoConfig::{ ..video_config(width=W / 2), encoder: "ffv1" }
+  let end = Some(800000L)
+  ok_or_panic(transcode(from, to, filter="hflip,fps=5", video=Some(small), map=["0:v"], start_us=400000L, end_us=end), "a part")
+  let info = info_of(to)
+  expect(info.streams.length() == 1 && info.streams[0].width == W / 2 && info.streams[0].height == H / 2, "half the size")
+  let part = shown_pictures(to)
+  expect(part.length() == 2 && is_grey(before[10].rgba, 10, 3), "two pictures: " + part.length().to_string())
+
+  // Over the input itself.
+  ok_or_panic(transcode(from, from, audio_filter="volume=0", video=whole_video(), audio=Some(whole_audio())), "in place")
+  expect(shown_pictures(from).length() == FRAMES, "still a film")
+  expect_err(transcode(dir + "/none.mkv", to), FfmpegError::NotFound, "no input")
+  expect_err(transcode(from, to, filter="movie=x"), FfmpegError::FilterRefused, "a filter that reads files")
+  clean(dir, ["a.mkv", "b.mkv"])
+}
+
+test "several films in and out, step by step" {
+  let dir = tmp_dir()
+  let from = dir + "/a.mkv"
+  make_whole(from)
+  let config = WriterConfig::{
+    ..writer_config(),
+    video: whole_video(),
+    audio: [whole_audio()],
+    metadata: Metadata::{ ..metadata(), tags: [("title", "Twice")] },
+    subtitles: [subtitles_config([cue(1200000L, 1300000L, "again")])],
+  }
+  let sound_only = WriterConfig::{ ..writer_config(), audio: [whole_audio()] }
+  let outputs = [
+    output(dir + "/both.mkv", map=["[v]", "[a]"], config=config),
+    output(dir + "/small.mkv", map=["[s]"], config=WriterConfig::{ ..writer_config(), video: whole_video() }),
+    output(dir + "/sound.wav", map=["0:a"], audio_filter="volume=0.5", config=sound_only),
+  ]
+  let graph = "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[j][a];[j]split[v][t];[t]scale=32:-2[s]"
+  let inputs = [clip(from), Clip::{ ..clip(from), start_us: 1000000L }]
+  let t = ok_or_panic(Transcoder::open(inputs, outputs, graph=graph), "open")
+  expect(!exists(dir + "/both.mkv") && !exists(dir + "/sound.wav"), "nothing before the end")
+  let last = ok_or_panic(all_steps(t), "step")
+  expect(last.copied_us == 1400000L && last.total_us == last.copied_us && last.bytes_written > 0L, "how far: \{last.copied_us}")
+  expect(ok_or_panic(t.step(), "step after the end").done, "stays done")
+  ok_or_panic(t.close(), "close")
+  expect_err(t.step(), FfmpegError::BadHandle, "step after close")
+  expect_err(t.stop(), FfmpegError::BadHandle, "stop after close")
+  expect_err(t.close(), FfmpegError::BadHandle, "close twice")
+  let before = shown_pictures(from)
+  let both = shown_pictures(dir + "/both.mkv")
+  expect(both.length() == 35, "joined: " + both.length().to_string())
+  expect_run(before, both, 0, 0, FRAMES, "the first")
+  expect_run(before, both, FRAMES, 25, FRAMES, "the end of the second")
+  let info = info_of(dir + "/both.mkv")
+  expect(info.tags.contains(("title", "Twice")), "its title")
+  let said = ok_or_panic(read_subtitles(Source::File(dir + "/both.mkv")), "read_subtitles")
+  expect(said.length() == 1 && said[0].text == "again" && said[0].start_us == 1200000L, "its subtitles")
+  expect(info_of(dir + "/small.mkv").streams[0].width == 32, "the small one")
+  expect(info_of(dir + "/sound.wav").streams.length() == 1, "the sound")
+  clean(dir, ["a.mkv", "both.mkv", "small.mkv", "sound.wav"])
+}
+
+test "two passes" {
+  let dir = tmp_dir()
+  let from = dir + "/a.mkv"
+  let stats = dir + "/stats.log"
+  make_whole(from)
+  let video = VideoConfig::{ ..video_config(), encoder: "mpeg4", bit_rate: 200000L }
+  ok_or_panic(measure(from, stats, video, filter="hflip"), "measure")
+  expect(exists(stats), "what the first pass saw")
+  let second = Some(VideoConfig::{ ..video, measured: stats })
+  ok_or_panic(transcode(from, dir + "/b.mkv", filter="hflip", video=second, map=["0:v"]), "the second pass")
+  expect(shown_pictures(dir + "/b.mkv").length() == FRAMES, "all pictures")
+  expect_err(Transcoder::measure([clip(from)], "", video), FfmpegError::BadArg, "nowhere to write")
+  clean(dir, ["a.mkv", "b.mkv", "stats.log"])
+}
+
+test "a transcoder that is stopped or closed early" {
+  let dir = tmp_dir()
+  let from = dir + "/a.mkv"
+  let to = dir + "/b.mkv"
+  make_whole(from)
+  let config = WriterConfig::{ ..writer_config(), video: whole_video() }
+  let t = ok_or_panic(Transcoder::open([clip(from)], [output(to, config=config)]), "open")
+  let _ = ok_or_panic(t.step(budget_ms=0), "step")
+  ok_or_panic(t.close(), "close")
+  expect(!exists(to), "nothing is left")
+  let t = ok_or_panic(Transcoder::open([clip(from)], [output(to, config=config)]), "open")
+  let mut p = ok_or_panic(t.step(budget_ms=0), "step")
+  while !p.done && p.copied_us < 200000L {
+    p = ok_or_panic(t.step(budget_ms=0), "step")
+  }
+  ok_or_panic(t.stop(), "stop")
+  let _ = ok_or_panic(all_steps(t), "the rest")
+  ok_or_panic(t.close(), "close")
+  expect(shown_pictures(to).length() >= 5, "a whole film")
+  clean(dir, ["a.mkv", "b.mkv"])
+}
+
+test "what a transcoder refuses, and who hears of it" {
+  let dir = tmp_dir()
+  let from = dir + "/a.mkv"
+  let to = dir + "/b.mkv"
+  make_whole(from)
+  let with_video = fn(v : VideoConfig) -> Result[Transcoder, FfmpegError] {
+    Transcoder::open([clip(from)], [output(to, config=WriterConfig::{ ..writer_config(), video: Some(v) })])
+  }
+  expect_err(with_video(VideoConfig::{ ..video_config(), pixels: Pixels::Rgba16 }), FfmpegError::BadArg, "pixels")
+  expect_err(with_video(VideoConfig::{ ..video_config(), transfer: Transfer::Pq }), FfmpegError::BadArg, "transfer")
+  expect_err(with_video(VideoConfig::{ ..video_config(), light: Some(Light::{ brightest: 900, brightest_average: 300, screen: None }) }), FfmpegError::BadArg, "light")
+  expect_err(with_video(VideoConfig::{ ..video_config(), encoder: "none" }), FfmpegError::NoCodec, "no such encoder")
+  let deep = [AudioConfig::{ ..audio_config(), sample_format: SampleFormat::F32 }]
+  let with_sound = output(to, config=WriterConfig::{ ..writer_config(), audio: deep })
+  expect_err(Transcoder::open([clip(from)], [with_sound]), FfmpegError::BadArg, "sample_format")
+  expect_err(Transcoder::open([Clip::{ ..clip(from), hide_before_start: true }], [output(to)]), FfmpegError::BadArg, "hide_before_start")
+  expect_err(Transcoder::open([], [output(to)]), FfmpegError::BadArg, "no input")
+  expect_err(Transcoder::open([clip(from)], []), FfmpegError::BadArg, "no output")
+  expect_err(Transcoder::open([clip(from)], [output(to), output(to)]), FfmpegError::BadArg, "one path twice")
+  expect_err(Transcoder::open([clip(from)], [output(to, map=["0:v:3"])]), FfmpegError::NoStream, "no such stream")
+  expect_err(Transcoder::open([clip(from)], [output(to, map=["0:v"])], graph="[0:v]null[x]"), FfmpegError::BadGraph, "an end that nobody takes")
+  let filtered = output(to, map=["[x]"], filter="hflip")
+  expect_err(Transcoder::open([clip(from)], [filtered], graph="[0:v]null[x]"), FfmpegError::BadArg, "a filter behind the graph")
+  expect(!exists(to), "no file")
+  // Whoever waits at an outlet is told, whatever was wrong.
+  for i in 0..<4 {
+    let outlet = ok_or_panic(Outlet::new(), "Outlet::new")
+    let config = film_config(if i == 0 { "none" } else { "mpegts" }, [])
+    let config = if i == 1 { WriterConfig::{ ..config, dispositions: [("v", "none")] } } else { config }
+    let config = if i == 3 { WriterConfig::{ ..config, metadata: Metadata::{ ..metadata(), tags: [("", "x")] } } } else { config }
+    let o = Output::{ ..output("", config=config), to: CopyTo::Outlet(outlet) }
+    let source = if i == 2 { dir + "/none.mkv" } else { from }
+    expect(Transcoder::open([clip(source)], [o]).is_err(), "refused")
+    expect_broken(outlet, "refusal \{i}")
+  }
+  clean(dir, ["a.mkv"])
+}
+
+test "a transcoder into an outlet, from bytes" {
+  let outlet = ok_or_panic(Outlet::new(), "Outlet::new")
+  let video = VideoConfig::{ ..video_config(width=32), encoder: "mpeg4", options: [("g", "10")] }
+  let config = WriterConfig::{ ..writer_config(), format: "mpegts", video: Some(video) }
+  let o = Output::{ ..output("", config=config), to: CopyTo::Outlet(outlet) }
+  let t = ok_or_panic(Transcoder::open([from_bytes(film_bytes())], [o]), "open")
+  let _ = ok_or_panic(all_steps(t), "step")
+  ok_or_panic(t.close(), "close")
+  let (pieces, end) = take_all(outlet)
+  expect(end == 0 && shown(pieces) == OUT_FRAMES, "all pictures")
+  ok_or_panic(outlet.close(), "close")
+}

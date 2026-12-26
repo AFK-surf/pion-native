@@ -211,3 +211,16 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - `extras_t` is what a caller gives beyond the rest, for the writer and the remuxer alike; whoever is handed one frees it, also after an error.
 - Attachments come behind all streams that have packets, whose numbers they must not move (before the cover in a copy, which `remux_stream` counts on, behind it in a writer); those of the inputs count towards the same limits as the caller's, before anything is created.
 - `clock_move` moves the timecode by whole pictures of the timecode's own rate, once, for the first clip; `clock_on` in the tests counts apart from it, picture by picture, so never let one call the other.
+
+## FFmpeg transcoder (`packages/ffmpeg/native/pion_ffmpeg_transcode.h`, `src/transcode.pion`)
+
+- Slot kind 12, a part of `pion_ffmpeg.c`, included once at its end; tests in `pion_ffmpeg_transcode_test.h`.
+- The `ffmpeg` command is the measure: the same settings give the same bytes. CI has no such command, so after a change to times, to the order of filters or to how an encoder is opened run `sh packages/ffmpeg/e2e/transcode/compare.sh`, which takes its commands out of the table in `README.md`: that table is what is tested, and its Pion lines stand in `e2e/transcode/src/main.pion`.
+- An encoder is opened from the first frame that leaves the filters, never from the configuration, so that nothing of the picture has to be told twice; the file is made once all are open.
+- Three threads: `read_main` decodes, `filter_main` filters, `step` encodes and writes. What comes next may depend on the times in the film alone (`wanted`, `next_stream` only says what is worth decoding early), or the bytes differ from run to run.
+- A graph that is not built yet comes before all others (`filter_round`): frames for its other ends would pile up without a limit.
+- `t->lock` is a leaf. `quit` ends the two threads, `closed` also a write that is under way: finishing sets the first and still has to write.
+- `close` leaves the freeing to a thread, since an encoder takes its time; tests wait for those with `tc_settle`.
+- A decoder that refuses a packet is damage (`is_damage`), told once by `step`, and the film goes on when it is called again; everything else ends all outputs.
+- A setting that this way cannot honour is `BAD_ARG`, never left out.
+- ThreadSanitizer cannot see inside FFmpeg: `__tsan_default_suppressions` leaves out races with one side in its libraries only.

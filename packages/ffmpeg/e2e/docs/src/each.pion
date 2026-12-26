@@ -1,0 +1,63 @@
+// What README.md and README.zh.md show under "Every picture yourself".
+
+import "ffmpeg"
+
+// Writes the pictures that the filter has ready.
+fn write_ready(f : ffmpeg::Filter, w : ffmpeg::Writer) -> Result[Unit, ffmpeg::FfmpegError] {
+  while true {
+    match f.receive()? {
+      Out(Video(v)) => {
+        let _ = w.write_video_at(v.rgba, v.pts_us)?
+      }
+      Out(Audio(_)) => ()
+      Needs(_) => break
+      End => break
+    }
+  }
+  Ok(())
+}
+
+fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  let r = ffmpeg::Reader::open(from, ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), upright: true })?
+  let info = r.info()?
+  let v = match info.video {
+    Some(i) => info.streams[i]
+    None => panic("no video in " + from)
+  }
+  let even = ffmpeg::Filter::open(
+    "scale=round(iw/2)*2:round(ih/2)*2", // most encoders want even sizes
+    [ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den)],
+  )?
+  let size = even.output()?
+  let video = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(size.width, size.height, size.fps_num),
+    fps_den: size.fps_den,
+    bit_rate: 4000000L,
+  }
+  let audio = match info.audio {
+    Some(i) => Some(ffmpeg::audio_config(info.streams[i].sample_rate, info.streams[i].channels))
+    None => None
+  }
+  let w = ffmpeg::Writer::create(to, Some(video), audio)?
+  while true {
+    match r.read_frame()? {
+      Some(Video(f)) => {
+        let _ = even.send(ffmpeg::Frame::Video(f))?
+        write_ready(even, w)?
+      }
+      Some(Audio(f)) => w.write_audio(f.pcm)?
+      None => break
+    }
+  }
+  even.end()?
+  write_ready(even, w)?
+  w.finish()?
+  w.close()?
+  even.close()?
+  r.close()
+}
+
+/// Shown nowhere: `each_picture` has to be used.
+pub fn each() -> Result[Unit, ffmpeg::FfmpegError] {
+  each_picture("in.mov", "out.mp4")
+}

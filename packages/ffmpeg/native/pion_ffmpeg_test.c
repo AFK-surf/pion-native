@@ -14,9 +14,11 @@
 #include <libavutil/avstring.h>
 #include <libavutil/crc.h>
 #include <libavutil/display.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/intreadwrite.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -38,6 +40,7 @@
 
 #if defined(_WIN32)
 #include <direct.h>
+#include <io.h>
 #define rmdir _rmdir
 static int make_dir(char *path) { return _mkdir(path); }
 #else
@@ -148,6 +151,14 @@ static char g_dir[256];
 const char *__lsan_default_suppressions(void);
 const char *__lsan_default_suppressions(void) {
     return "leak:FT_Glyph_To_Bitmap\nleak:libass\nleak:libfontconfig\n";
+}
+
+// FFmpeg's libraries are not built for ThreadSanitizer, so it sees neither how they count who holds a frame nor how
+// their own threads wait for each other, and calls it a race when the last one lets go of what another thread read.
+// Where one of ours is on both sides of a race, that is still told.
+const char *__tsan_default_suppressions(void);
+const char *__tsan_default_suppressions(void) {
+    return "race:libavutil\nrace:libavcodec\nrace:libavfilter\nrace:libavformat\nrace:libswscale\n";
 }
 
 static const char *at(char *buf, const char *name) {
@@ -8289,6 +8300,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_streams_test.h"
 #include "pion_ffmpeg_packets_test.h"
 #include "pion_ffmpeg_av1_test.h"
+#include "pion_ffmpeg_transcode_test.h"
 
 static void test_encoders(void) {
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
@@ -8601,6 +8613,20 @@ static const test_t TESTS[] = {
     {test_no_decoder, "no decoder", ONE_THREAD},
     {test_av1_encode, "av1 encode", 0},
     {test_no_codec, "no codec", 0},
+    {test_transcode_as_is, "transcode as it is", 0},
+    {test_transcode_cut, "transcode cut", 0},
+    {test_transcode_changed, "transcode changed", 0},
+    {test_transcode_center, "transcode center", 0},
+    {test_transcode_graph, "transcode graph", 0},
+    {test_transcode_reshaped, "transcode reshaped", 0},
+    {test_transcode_av1, "transcode AV1", 0},
+    {test_transcode_passes, "transcode passes", 0},
+    {test_transcode_x265, "transcode x265", 0},
+    {test_transcode_refused, "transcode refused", 0},
+    {test_transcode_ended, "transcode ended", 0},
+    {test_transcode_broken, "transcode broken", 0},
+    {test_transcode_outlet, "transcode outlet", 0},
+    {test_transcode_kinds, "transcode kinds", 0},
 };
 
 // `pion_ffmpeg_test` runs all tests. Several `pion_ffmpeg_test <empty directory>` side by side run each of them once.

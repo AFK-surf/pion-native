@@ -232,7 +232,7 @@ static uint8_t *toned_by_us(const raw_t *p, int w, int h, const rgba_loops_t *lo
     c->loops = loops != NULL ? loops : c->loops;
     memset(out, 1, (size_t)w * (size_t)h * 4);
     for (int i = 0; i < 2; i++) { // the second one with what the first left behind
-        EQ(rgba_convert(c, p->data, p->stride, p->h, out), 0);
+        EQ(rgba_convert(c, p->data, p->stride, p->h, (turn_t){0}, out), 0);
     }
     rgba_free(&c);
     CHECK(c == NULL);
@@ -349,6 +349,71 @@ static void test_rgba_as_good(void) {
         }
     }
     printf("ok rgba as good\n");
+}
+
+// Whether `got` is `from`, `w` x `h` pixels, turned: rows become columns first, then it is mirrored.
+static int is_turned(const uint8_t *got, const uint8_t *from, int w, int h, turn_t turn) {
+    const int wide = turn.swap ? h : w, high = turn.swap ? w : h;
+    for (int i = 0; i < w * h; i++) {
+        int x = turn.swap ? i / w : i % w, y = turn.swap ? i % w : i / w;
+        x = turn.flip_x ? wide - 1 - x : x;
+        y = turn.flip_y ? high - 1 - y : y;
+        if (memcmp(got + (y * wide + x) * 4, from + i * 4, 4) != 0) {
+            fprintf(stderr, "%dx%d, turn %d%d%d: pixel %d %d\n", w, h, turn.swap, turn.flip_x, turn.flip_y, i % w, i / w);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// A picture that is turned while it is made is the one that is made first, by all eight ways, which one converter does in turn.
+static void test_rgba_turned(void) {
+    static const int sizes[][2] = {{1, 1},  {1, 37}, {37, 1},  {2, 16},  {3, 17},  {4, 4},
+                                   {5, 32}, {16, 2}, {21, 15}, {31, 48}, {64, 33}, {RGBA_BLOCK + 7, 20}};
+    static const struct {
+        enum AVPixelFormat format;
+        int hdr;     // its transfer, 0: SDR
+        int smaller; // than the video by this
+    } cases[] = {{AV_PIX_FMT_YUV420P, 0, 1},
+                 {AV_PIX_FMT_NV12, 0, 1},
+                 {AV_PIX_FMT_YUV422P10LE, 0, 1},
+                 {AV_PIX_FMT_YUV444P, 0, 1},
+                 {AV_PIX_FMT_GRAY8, 0, 1},
+                 {AV_PIX_FMT_YUV420P10LE, AVCOL_TRC_ARIB_STD_B67, 1},
+                 {AV_PIX_FMT_P010LE, AVCOL_TRC_SMPTE2084, 1},
+                 {AV_PIX_FMT_NV12, 0, 2},
+                 {AV_PIX_FMT_YUV420P10LE, AVCOL_TRC_ARIB_STD_B67, 2}};
+    for (size_t k = 0; k < FF_ARRAY_ELEMS(cases); k++) {
+        tone_t *tone = NULL;
+        CHECK(cases[k].hdr == 0 || tone_ready(&tone, cases[k].hdr, AVCOL_PRI_BT2020, 1000));
+        for (size_t s = 0; s < FF_ARRAY_ELEMS(sizes); s++) {
+            const int w = sizes[s][0], h = sizes[s][1], by = cases[k].smaller;
+            raw_t p = raw_picture(cases[k].format, w * by, h * by, 0, SWS_CS_BT2020, RAW_FILM, (int)s, 0);
+            rgba_t *c = rgba_open(p.format, p.w, p.h, w, h, p.table, p.full, tone != NULL);
+            CHECK(c != NULL);
+            if (tone != NULL) {
+                rgba_tone(c, tone);
+            }
+            uint8_t *flat = NULL;
+            for (int way = 0; way < 8; way++) {
+                const turn_t turn = {way >> 2, way >> 1 & 1, way & 1};
+                uint8_t *got = malloc((size_t)w * (size_t)h * 4); // it ends with the picture
+                CHECK(got != NULL);
+                EQ(rgba_convert(c, p.data, p.stride, p.h, turn, got), 0);
+                if (way == 0) {
+                    flat = got;
+                    continue;
+                }
+                CHECK(is_turned(got, flat, w, h, turn));
+                free(got);
+            }
+            free(flat);
+            rgba_free(&c);
+            raw_free(&p);
+        }
+        tone_drop(&tone);
+    }
+    printf("ok rgba turned\n");
 }
 
 // HDR as SDR: near the formulas, and the same bytes on all processors, for any width (blocks are of RGBA_BLOCK pixels).
@@ -813,7 +878,8 @@ static void put_mpeg2(AVFormatContext *out, enum AVColorTransferCharacteristic t
     AVFrame *p = av_frame_alloc();
     AVPacket *pkt = av_packet_alloc();
     CHECK(c != NULL && p != NULL && pkt != NULL);
-    c->width = p->width = c->height = p->height = 64;
+    c->width = p->width = 64;
+    c->height = p->height = 48;
     c->pix_fmt = AV_PIX_FMT_YUV420P;
     p->format = AV_PIX_FMT_YUV420P;
     c->color_trc = p->color_trc = transfer;
@@ -823,7 +889,7 @@ static void put_mpeg2(AVFormatContext *out, enum AVColorTransferCharacteristic t
     EQ(avcodec_open2(c, c->codec, NULL), 0);
     EQ(av_frame_get_buffer(p, 0), 0);
     for (int k = 0; k < 3; k++) {
-        for (int y = 0; y < (k == 0 ? 64 : 32); y++) {
+        for (int y = 0; y < (k == 0 ? 48 : 24); y++) {
             for (int x = 0; x < (k == 0 ? 64 : 32); x++) {
                 p->data[k][y * p->linesize[k] + x] = (uint8_t)(k == 0 ? 40 + 2 * x + y / 2 : 110 + k * y / 2);
             }
@@ -843,48 +909,133 @@ static void put_mpeg2(AVFormatContext *out, enum AVColorTransferCharacteristic t
     av_packet_free(&pkt);
 }
 
-// Pictures of HDR and SDR in turn, made RGBA only when the reader is at the end: each keeps the tone it had.
+// Pictures of HDR and SDR in turn, made RGBA only when the reader is at the end: each keeps the tone it had. Then the same
+// of a phone that was held upright.
 static void test_rgba_late_hdr(void) {
     static const enum AVColorTransferCharacteristic kinds[] = {AVCOL_TRC_BT709, AVCOL_TRC_SMPTE2084, AVCOL_TRC_ARIB_STD_B67,
                                                                AVCOL_TRC_BT709};
-    enum { EACH = 3, ALL_OF_THEM = 4 * EACH, BYTES = 64 * 64 * 4 };
-    char path[512];
+    static const int32_t clockwise[9] = {0, 65536, 0, -65536, 0, 0, 0, 0, 1 << 30}; // to (-y, x)
+    enum { EACH = 3, ALL_OF_THEM = 4 * EACH, WIDTH = 64, HEIGHT = 48, BYTES = WIDTH * HEIGHT * 4 };
+    char paths[2][512];
     AVFormatContext *out = NULL; // MPEG-TS: the small build of FFmpeg cannot read MPEG-2 without a container
-    CHECK(avformat_alloc_output_context2(&out, NULL, "mpegts", at(path, "late.ts")) >= 0);
+    CHECK(avformat_alloc_output_context2(&out, NULL, "mpegts", at(paths[0], "late.ts")) >= 0);
     AVStream *st = avformat_new_stream(out, NULL);
     CHECK(st != NULL);
     st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
     st->codecpar->codec_id = AV_CODEC_ID_MPEG2VIDEO;
-    st->codecpar->width = st->codecpar->height = 64;
-    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    st->codecpar->width = WIDTH;
+    st->codecpar->height = HEIGHT;
+    CHECK(avio_open(&out->pb, paths[0], AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
     for (int k = 0; k < 4; k++) {
         put_mpeg2(out, kinds[k], k * EACH, EACH);
     }
     EQ(av_write_trailer(out), 0);
     CHECK(avio_closep(&out->pb) >= 0);
     avformat_free_context(out);
-    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, 0, 0, 1}, info[9];
-    int64_t now = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
-    int64_t later = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
-    CHECK(now > 0 && later > 0);
-    uint8_t *want[ALL_OF_THEM], *late[ALL_OF_THEM], *got = malloc(BYTES);
+    lay(paths[0], at(paths[1], "late.mov"), clockwise, SQUARE);
+    uint8_t *flat[ALL_OF_THEM], *want[ALL_OF_THEM], *late[ALL_OF_THEM], *got = malloc(BYTES);
     CHECK(got != NULL);
-    for (int i = 0; i < ALL_OF_THEM; i++) {
-        EQ(pion_ffmpeg_reader_next(now, &want[i], info), BYTES);
-        EQ(pion_ffmpeg_reader_next_late(later, &late[i], info), BYTES);
-        EQ(info[5], 1);
-        if (i >= EACH) { // the kinds do differ, but for the last, which is the first again
-            CHECK((memcmp(want[i], want[i % EACH], BYTES) == 0) == (i >= 3 * EACH));
+    for (int upright = 0; upright < 2; upright++) {
+        int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, upright, 0, 1}, info[9];
+        int64_t now = pion_ffmpeg_reader_open(paths[upright], (int64_t)strlen(paths[upright]), cfg);
+        int64_t later = pion_ffmpeg_reader_open(paths[upright], (int64_t)strlen(paths[upright]), cfg);
+        CHECK(now > 0 && later > 0);
+        for (int i = 0; i < ALL_OF_THEM; i++) {
+            EQ(pion_ffmpeg_reader_next(now, &want[i], info), BYTES);
+            CHECK(info[3] == (upright ? HEIGHT : WIDTH) && info[4] == (upright ? WIDTH : HEIGHT));
+            EQ(pion_ffmpeg_reader_next_late(later, &late[i], info), BYTES);
+            CHECK(info[3] == (upright ? HEIGHT : WIDTH) && info[4] == (upright ? WIDTH : HEIGHT));
+            EQ(info[5], 1); // none goes the long way, over a picture that is turned after it was made
+            if (i >= EACH) { // the kinds do differ, but for the last, which is the first again
+                CHECK((memcmp(want[i], want[i % EACH], BYTES) == 0) == (i >= 3 * EACH));
+            }
+            CHECK(!upright || is_turned(want[i], flat[i], WIDTH, HEIGHT, (turn_t){1, 1, 0}));
         }
-    }
-    for (int i = ALL_OF_THEM - 1; i >= 0; i--) {
-        EQ(pion_ffmpeg_reader_picture(later, late[i], got, BYTES), 0);
-        CHECK(memcmp(got, want[i], BYTES) == 0);
-        pion_ffmpeg_free(want[i]);
+        for (int i = ALL_OF_THEM - 1; i >= 0; i--) {
+            EQ(pion_ffmpeg_reader_picture(later, late[i], got, BYTES), 0);
+            CHECK(memcmp(got, want[i], BYTES) == 0);
+            if (upright) {
+                pion_ffmpeg_free(flat[i]);
+                pion_ffmpeg_free(want[i]);
+            }
+            flat[i] = want[i];
+        }
+        CHECK(pion_ffmpeg_reader_close(now) == 0 && pion_ffmpeg_reader_close(later) == 0 && unlink(paths[upright]) == 0);
     }
     free(got);
-    CHECK(pion_ffmpeg_reader_close(now) == 0 && pion_ffmpeg_reader_close(later) == 0 && unlink(path) == 0);
     printf("ok rgba late hdr\n");
+}
+
+// Photos one after the other, each of which says itself how it is turned: one that is made RGBA later has its own turn, not
+// that of the last one read.
+static void test_rgba_late_turned(void) {
+    static const struct {
+        int orientation; // as EXIF counts them
+        turn_t turn;
+    } rows[] = {{6, {1, 1, 0}}, {1, {0, 0, 0}}, {3, {0, 1, 1}}, {8, {1, 0, 1}}, {6, {1, 1, 0}}};
+    enum { PHOTOS = FF_ARRAY_ELEMS(rows), BYTES = W * H * 4 };
+    if (pion_ffmpeg_has_codec("mjpeg", 5, 1) == 0) {
+        printf("skipped: rgba late turned, no encoder\n");
+        return;
+    }
+    char one[512], path[512];
+    static uint8_t rgba[BYTES];
+    paint(rgba, 2);
+    const int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 2000000, 1};
+    int64_t w = writer(at(one, "one.mjpeg"), NAMES("image2\0\0mjpeg\0\0"), cfg), len = 0;
+    CHECK(w > 0);
+    EQ(pion_ffmpeg_writer_video(w, rgba, BYTES, -1), 1);
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    uint8_t *photo = slurp(one, &len);
+    AVPacket *pkt = av_packet_alloc();
+    AVFormatContext *out = NULL; // Matroska: the small build of FFmpeg cannot read JPEGs without a container
+    CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, "matroska", at(path, "turned.mkv")) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL);
+    st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    st->codecpar->codec_id = AV_CODEC_ID_MJPEG;
+    st->codecpar->width = W;
+    st->codecpar->height = H;
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    for (int i = 0; i < PHOTOS; i++) {
+        const uint8_t exif[] = {0xFF, 0xE1, 0, 34, 'E', 'x', 'i', 'f', 0, 0, 'M', 'M', 0, 42, 0, 0, 0, 8,
+                                0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, (uint8_t)rows[i].orientation, 0, 0, 0, 0, 0, 0};
+        CHECK(av_new_packet(pkt, (int)sizeof(exif) + (int)len) >= 0);
+        memcpy(pkt->data, photo, 2);
+        memcpy(pkt->data + 2, exif, sizeof(exif));
+        memcpy(pkt->data + 2 + sizeof(exif), photo + 2, (size_t)len - 2);
+        pkt->pts = pkt->dts = av_rescale_q(i, (AVRational){1, FPS}, st->time_base);
+        pkt->flags = AV_PKT_FLAG_KEY;
+        EQ(av_write_frame(out, pkt), 0);
+        av_packet_unref(pkt);
+    }
+    EQ(av_write_trailer(out), 0);
+    CHECK(avio_closep(&out->pb) >= 0);
+    avformat_free_context(out);
+    av_packet_free(&pkt);
+    free(photo);
+    uint8_t *flat, *late[PHOTOS], *got = malloc(BYTES);
+    CHECK(got != NULL);
+    int64_t info[9], r = reader(path, 1, 0), upright[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, 1};
+    CHECK(r > 0);
+    EQ(pion_ffmpeg_reader_next(r, &flat, info), BYTES);
+    CHECK(info[3] == W && info[4] == H);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), upright);
+    CHECK(r > 0);
+    for (int i = 0; i < PHOTOS; i++) {
+        EQ(pion_ffmpeg_reader_next_late(r, &late[i], info), BYTES);
+        CHECK(info[5] == 1 && info[3] == (rows[i].turn.swap ? H : W) && info[4] == (rows[i].turn.swap ? W : H));
+    }
+    for (int i = PHOTOS - 1; i >= 0; i--) {
+        EQ(pion_ffmpeg_reader_picture(r, late[i], got, BYTES), 0);
+        CHECK(is_turned(got, flat, W, H, rows[i].turn));
+    }
+    pion_ffmpeg_free(flat);
+    free(got);
+    CHECK(pion_ffmpeg_reader_close(r) == 0 && unlink(path) == 0 && unlink(one) == 0);
+    printf("ok rgba late turned\n");
 }
 
 // The wish for large pages is for whole pages of the picture's own memory, and only for a picture whose memory is new.

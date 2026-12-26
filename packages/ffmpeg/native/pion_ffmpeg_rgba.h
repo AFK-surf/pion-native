@@ -18,6 +18,9 @@
 //
 // Each loop adds whole products of 32 bits and rounds once, so all versions of a loop give the same bits. They are one
 // text: this file includes itself once for each kind of processor. Grey has a colour of 0, which stays 0 all the way.
+//
+// A picture that is shown turned goes out in strips of a few rows, each turned while it is in the cache, so that no whole
+// picture lies in memory twice (`rgba_run`).
 
 #ifndef RGBA_LOOPS
 #ifndef PION_FFMPEG_RGBA_H
@@ -79,6 +82,13 @@ enum { M_Y, M_START, M_RV, M_GU, M_GV, M_BU, M_COUNT };
 
 #define RGBA_SPARE 64 // numbers before and behind each row: what is read past its ends, and written by whole vectors
 
+// How a picture as it is stored becomes one as it is shown: rows become columns first, then it is mirrored.
+typedef struct turn {
+    int swap, flip_x, flip_y;
+} turn_t;
+
+#define RGBA_STRIP 16 // so many rows are made and then turned at once: they are one line of the cache in each row that comes out
+
 // A place where U and V, which lie in one plane, get a plane each, for an swscale that does not take them otherwise.
 typedef struct {
     uint8_t *memory; // NULL: swscale takes the picture as it is
@@ -97,6 +107,7 @@ typedef struct {
     int held[4]; // which row of colour is in each of `u` and `v`; -1: none
     int16_t *y, *u[4], *v[4], *one_u, *one_v, *full_u, *full_v;
     int16_t *memory;
+    uint8_t *strip;         // the rows that are turned next, once there was such a picture
     struct SwsContext *sws; // to another size; NULL: as it is
     apart_t apart;          // before `sws`
     uint8_t *sized[4];
@@ -693,6 +704,7 @@ static void rgba_free(rgba_t **p) {
         apart_free(&(*p)->apart);
         sws_freeContext((*p)->sws);
         av_freep(&(*p)->sized[0]);
+        free((*p)->strip);
         free((*p)->memory);
         tone_drop(&(*p)->tone);
     }
@@ -856,10 +868,9 @@ static void rgba_to_sdr(const rgba_t *c, const int16_t *u, const int16_t *v, uin
     }
 }
 
-// All rows of a picture of the size that comes out; `row` bytes lie between two of `to`.
-static void rgba_run(rgba_t *c, const uint8_t *const *data, const int *stride, uint8_t *to, ptrdiff_t row) {
-    memset(c->held, -1, sizeof(c->held));
-    for (int y = 0; y < c->h; y++) {
+// `n` rows from `y` on of a picture of the size that comes out; `row` bytes lie between two of `to`.
+static void rgba_rows(rgba_t *c, const uint8_t *const *data, const int *stride, int y, int n, uint8_t *to, ptrdiff_t row) {
+    for (int end = y + n; y < end; y++, to += row) {
         const int16_t *u = c->full_u, *v = c->full_v; // of grey: nothing ever wrote them, so they are 0
         if (!c->grey) {
             int first = c->tall ? ((y + 1) >> 1) - 2 : y;
@@ -877,15 +888,134 @@ static void rgba_run(rgba_t *c, const uint8_t *const *data, const int *stride, u
         }
         rgba_fetch(c, data[0] + (ptrdiff_t)stride[0] * y, c->y, c->w);
         if (c->tone != NULL) {
-            rgba_to_sdr(c, u, v, to + row * y);
+            rgba_to_sdr(c, u, v, to);
         } else {
-            c->loops->colour(c->y, u, v, c->m, to + row * y, c->w);
+            c->loops->colour(c->y, u, v, c->m, to, c->w);
         }
     }
 }
 
-// `from_h` rows to `to`, which has 4 bytes for each pixel and nothing between the rows. Negative: an error of FFmpeg's.
-static int rgba_convert(rgba_t *c, const uint8_t *const *data, const int *stride, int from_h, uint8_t *to) {
+// Four rows of four pixels, `stride` bytes apart, as four columns; and four pixels that change places with four others, the
+// first with the last.
+#if defined(RGBA_SSE2)
+#define FOUR(p) _mm_loadu_si128((const __m128i *)(const void *)(p))
+#define PUT_FOUR(p, x) _mm_storeu_si128((__m128i *)(void *)(p), x)
+static inline void rgba_turn4(const uint8_t *from, ptrdiff_t stride, uint8_t *to, ptrdiff_t row) {
+    __m128i a = FOUR(from), b = FOUR(from + stride), c = FOUR(from + stride * 2), d = FOUR(from + stride * 3);
+    __m128i one = _mm_unpacklo_epi32(a, b), two = _mm_unpacklo_epi32(c, d);
+    __m128i three = _mm_unpackhi_epi32(a, b), four = _mm_unpackhi_epi32(c, d);
+    PUT_FOUR(to, _mm_unpacklo_epi64(one, two));
+    PUT_FOUR(to + row, _mm_unpackhi_epi64(one, two));
+    PUT_FOUR(to + row * 2, _mm_unpacklo_epi64(three, four));
+    PUT_FOUR(to + row * 3, _mm_unpackhi_epi64(three, four));
+}
+static inline void rgba_swap4(uint8_t *left, uint8_t *right) {
+    __m128i a = _mm_shuffle_epi32(FOUR(left), 0x1b), b = _mm_shuffle_epi32(FOUR(right), 0x1b);
+    PUT_FOUR(left, b);
+    PUT_FOUR(right, a);
+}
+#undef FOUR
+#undef PUT_FOUR
+#elif defined(RGBA_NEON)
+#define FOUR(p) vreinterpretq_u32_u8(vld1q_u8(p))
+static inline void rgba_turn4(const uint8_t *from, ptrdiff_t stride, uint8_t *to, ptrdiff_t row) {
+    uint32x4_t a = FOUR(from), b = FOUR(from + stride), c = FOUR(from + stride * 2), d = FOUR(from + stride * 3);
+    uint64x2_t one = vreinterpretq_u64_u32(vzip1q_u32(a, b)), two = vreinterpretq_u64_u32(vzip1q_u32(c, d));
+    uint64x2_t three = vreinterpretq_u64_u32(vzip2q_u32(a, b)), four = vreinterpretq_u64_u32(vzip2q_u32(c, d));
+    vst1q_u8(to, vreinterpretq_u8_u64(vzip1q_u64(one, two)));
+    vst1q_u8(to + row, vreinterpretq_u8_u64(vzip2q_u64(one, two)));
+    vst1q_u8(to + row * 2, vreinterpretq_u8_u64(vzip1q_u64(three, four)));
+    vst1q_u8(to + row * 3, vreinterpretq_u8_u64(vzip2q_u64(three, four)));
+}
+static inline void rgba_swap4(uint8_t *left, uint8_t *right) {
+    uint32x4_t a = vrev64q_u32(FOUR(left)), b = vrev64q_u32(FOUR(right));
+    vst1q_u8(left, vreinterpretq_u8_u32(vextq_u32(b, b, 2)));
+    vst1q_u8(right, vreinterpretq_u8_u32(vextq_u32(a, a, 2)));
+}
+#undef FOUR
+#else
+static inline void rgba_turn4(const uint8_t *from, ptrdiff_t stride, uint8_t *to, ptrdiff_t row) {
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            memcpy(to + row * x + y * 4, from + stride * y + x * 4, 4);
+        }
+    }
+}
+static inline void rgba_swap4(uint8_t *left, uint8_t *right) {
+    uint32_t a[4], b[4];
+    memcpy(a, left, sizeof(a));
+    memcpy(b, right, sizeof(b));
+    for (int i = 0; i < 4; i++) {
+        memcpy(left + i * 4, b + 3 - i, 4);
+        memcpy(right + i * 4, a + 3 - i, 4);
+    }
+}
+#endif
+
+// `n` rows of `w` pixels, `stride` bytes apart, as `w` rows of `n` pixels.
+static void rgba_across(const uint8_t *from, ptrdiff_t stride, int w, int n, uint8_t *to, ptrdiff_t row) {
+    int x = 0;
+    for (; x + 4 <= w; x += 4, from += 16, to += row * 4) {
+        int y = 0;
+        for (; y + 4 <= n; y += 4) {
+            rgba_turn4(from + stride * y, stride, to + y * 4, row);
+        }
+        for (; y < n; y++) {
+            for (int k = 0; k < 4; k++) {
+                memcpy(to + row * k + y * 4, from + stride * y + k * 4, 4);
+            }
+        }
+    }
+    for (; x < w; x++, from += 4, to += row) {
+        for (int y = 0; y < n; y++) {
+            memcpy(to + y * 4, from + stride * y, 4);
+        }
+    }
+}
+
+// The last pixel of a row becomes its first.
+static void rgba_mirror(uint8_t *row, int w) {
+    int left = 0, end = w;
+    for (; end - left >= 8; left += 4, end -= 4) {
+        rgba_swap4(row + left * 4, row + end * 4 - 16);
+    }
+    for (; end - left >= 2; left++, end--) {
+        uint32_t one = AV_RN32(row + left * 4), other = AV_RN32(row + end * 4 - 4);
+        AV_WN32(row + left * 4, other);
+        AV_WN32(row + end * 4 - 4, one);
+    }
+}
+
+// A picture of the size that comes out, or gets turned then, to `to`, which has 4 bytes for each pixel and nothing between
+// the rows. 0: no memory.
+static int rgba_run(rgba_t *c, const uint8_t *const *data, const int *stride, turn_t turn, uint8_t *to) {
+    const ptrdiff_t made = (ptrdiff_t)c->w * 4, row = turn.swap ? (ptrdiff_t)c->h * 4 : made;
+    if (turn.swap && c->strip == NULL && (c->strip = malloc((size_t)made * RGBA_STRIP)) == NULL) {
+        return 0;
+    }
+    memset(c->held, -1, sizeof(c->held));
+    for (int y = 0, n; y < c->h; y += n) {
+        n = FFMIN(c->h - y, RGBA_STRIP);
+        if (turn.swap) { // the first rows become the columns on the left, or on the right
+            rgba_rows(c, data, stride, y, n, c->strip, made);
+            const uint8_t *first = turn.flip_x ? c->strip + made * (n - 1) : c->strip;
+            uint8_t *place = to + (ptrdiff_t)(turn.flip_x ? c->h - y - n : y) * 4;
+            rgba_across(first, turn.flip_x ? -made : made, c->w, n, turn.flip_y ? place + row * (c->w - 1) : place,
+                        turn.flip_y ? -row : row);
+        } else {
+            uint8_t *place = to + row * (turn.flip_y ? c->h - 1 - y : y);
+            const ptrdiff_t next = turn.flip_y ? -row : row;
+            rgba_rows(c, data, stride, y, n, place, next);
+            for (int i = 0; turn.flip_x && i < n; i++) { // while they are in the cache
+                rgba_mirror(place + next * i, c->w);
+            }
+        }
+    }
+    return 1;
+}
+
+// `from_h` rows to `to`, turned. Negative: an error of FFmpeg's.
+static int rgba_convert(rgba_t *c, const uint8_t *const *data, const int *stride, int from_h, turn_t turn, uint8_t *to) {
     if (c->sws != NULL) {
         int rc = apart_scale(&c->apart, c->sws, data, stride, from_h, c->sized, c->sized_stride);
         if (rc != c->h) {
@@ -894,8 +1024,7 @@ static int rgba_convert(rgba_t *c, const uint8_t *const *data, const int *stride
         data = (const uint8_t *const *)c->sized;
         stride = c->sized_stride;
     }
-    rgba_run(c, data, stride, to, (ptrdiff_t)c->w * 4);
-    return 0;
+    return rgba_run(c, data, stride, turn, to) ? 0 : AVERROR(ENOMEM);
 }
 
 #endif

@@ -5,6 +5,7 @@
 #endif
 
 #include "pion_ffmpeg.h"
+#include "pion_ffmpeg_build.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1570,6 +1571,72 @@ static void test_encoder(const char *encoder, const char *format) {
     }
 }
 
+// How large ten pictures of 640x360 become, which are hard to make small.
+static int64_t noisy(const char *encoder, const char *options, int64_t bits) {
+    enum { NW = 640, NH = 360 };
+    char path[512], names[256];
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, NW, NH, FPS, 1, bits, 1};
+    int len = snprintf(names, sizeof(names), "mp4%c%c%s%c%c%s", 0, 0, encoder, 0, 0, options);
+    int64_t w = writer(at(path, "noisy.mp4"), names, len + 1, cfg);
+    CHECK(w > 0);
+    static uint8_t rgba[NW * NH * 4];
+    uint32_t dice = 1;
+    for (int i = 0; i < 10; i++) {
+        for (size_t k = 0; k < sizeof(rgba); k++) {
+            dice = dice * 1664525u + 1013904223u;
+            rgba[k] = k % 4 == 3 ? 255 : (uint8_t)(dice >> 24);
+        }
+        EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    FILE *f = fopen(path, "rb");
+    CHECK(f != NULL && fseek(f, 0, SEEK_END) == 0);
+    int64_t size = ftell(f);
+    fclose(f);
+    CHECK(unlink(path) == 0);
+    return size;
+}
+
+// The H.264 encoders that take one number of bits for every size, or a very small one, when nobody says how many: they get
+// some that fit the size. Whatever a caller says of it stands.
+static void test_usual_bits(void) {
+    static const char *const BLIND[] = {"libopenh264", "h264_mf"};
+    for (size_t i = 0; i < sizeof(BLIND) / sizeof(BLIND[0]); i++) {
+        const char *encoder = BLIND[i];
+#if !defined(PION_FFMPEG_BUILD)
+        const char *lib = getenv("PION_FFMPEG_TEST_OPENH264"); // the system's needs Cisco's library, loaded by `test_openh264`
+        if (i == 0 && (lib == NULL || *lib == 0)) {
+            continue;
+        }
+#endif
+        if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
+            continue;
+        }
+        int64_t usual = (int64_t)(8e6 * pow(640.0 * 360 / (1920 * 1080), 0.75) * pow(FPS / 30.0, 0.75));
+        int64_t size = noisy(encoder, "", 0), same = noisy(encoder, "", usual), less = noisy(encoder, "", usual / 4);
+        int64_t said = noisy(encoder, "b=400000", 0);
+        printf("%s: %lld bytes when nothing is said, %lld with %lld bits, %lld with a quarter\n", encoder, (long long)size,
+               (long long)same, (long long)usual, (long long)less);
+        EQ(size, same);
+        CHECK(less < size && said < size);
+    }
+}
+
+// What a build of ours lacks is said with the way to the system's FFmpeg, and only by such a build.
+static void test_elsewhere(void) {
+    const int64_t of[PION_FFMPEG_WCFG_CELLS] = {1, 64, 64, FPS, 1, 0, 1};
+    char path[512], why[512];
+    EQ(writer(at(path, "none.mp4"), NAMES("mp4\0\0libx264_of_another_build\0\0"), of), PION_FFMPEG_E_NO_CODEC);
+    pion_ffmpeg_strerror(PION_FFMPEG_E_NO_CODEC, why, sizeof(why));
+    CHECK(strstr(why, "no encoder libx264_of_another_build") != NULL);
+#if defined(PION_FFMPEG_BUILD) && (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)) || (defined(__APPLE__) && TARGET_OS_OSX))
+    CHECK(strstr(why, "[link.dep.ffmpeg]") != NULL && strstr(why, "prebuilt = \"none\"") != NULL);
+#else
+    CHECK(strstr(why, "prebuilt") == NULL);
+#endif
+}
+
 static int load_openh264(const char *path) { return pion_ffmpeg_load_openh264(path, (int64_t)strlen(path)); }
 
 // PION_FFMPEG_TEST_OPENH264: Cisco's library, for an FFmpeg that takes it.
@@ -1581,6 +1648,10 @@ static void test_openh264(void) {
     const char *copy = getenv("PION_FFMPEG_TEST_OPENH264_COPY");
     EQ(pion_ffmpeg_load_openh264("libopenh264.so", 3), PION_FFMPEG_E_BAD_ARG);
     CHECK(pion_ffmpeg_load_openh264("/nonexistent/libopenh264.so", 27) < 0);
+#if defined(PION_FFMPEG_BUILD) && (defined(__linux__) || defined(_WIN32)) && !defined(__ANDROID__)
+    CHECK(pion_ffmpeg_has_codec("libopenh264", 11, 1)); // ours is inside, so it works before any is loaded
+    test_encoder("libopenh264", "");
+#endif
     if (lib != NULL && *lib != 0) {
         // Before a good one, and after it, when the encoder works whatever is named.
         for (int after = 0; after < 2; after++) {
@@ -9042,6 +9113,8 @@ static const test_t TESTS[] = {
 #endif
     {test_encoders, "encoders", 0},
     {test_openh264, "openh264", 0},
+    {test_usual_bits, "usual bits", 0},
+    {test_elsewhere, "elsewhere", 0},
     {test_refusals, "refusals", 0},
     {test_times, "times", 0},
     {test_far_times, "far times", ONE_THREAD},

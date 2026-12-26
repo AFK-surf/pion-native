@@ -41,6 +41,8 @@
 #endif
 #endif
 
+#include "pion_ffmpeg_build.h"
+
 #include <libavcodec/avcodec.h>
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersink.h>
@@ -732,6 +734,8 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
 static int is_text(const char *s, int64_t len) {
     return s != NULL && len >= 0 && len <= INT32_MAX && memchr(s, 0, (size_t)len + 1u) == s + len;
 }
+
+void PION_FFMPEG_SAME_BUILD(void) {} // pion_ffmpeg_build.h
 
 int32_t pion_ffmpeg_has_codec(const char *name, int64_t len, int32_t encoder) {
     if (!is_text(name, len)) {
@@ -1939,6 +1943,9 @@ static void hear_tee(net_t *n, const char *format, va_list args) {
     va_end(again);
 }
 
+static int may_open(const net_t *n, uint32_t id);
+static int knows_protocol(const char *name);
+
 // Where FFmpeg refuses by itself it says why only in its log.
 static void hear_refusal(const char *format, va_list args) {
     if (strncmp(format, "Protocol '%s' not on whitelist", 30) == 0) {
@@ -1947,6 +1954,15 @@ static void hear_refusal(const char *format, va_list args) {
         const char *name = va_arg(again, const char *);
         va_end(again);
         net_fail(t_net, scheme_named(name, strlen(name)), PION_FFMPEG_E_NET_NOT_ALLOWED);
+    } else if (strncmp(format, "Error when loading first segment '%s'", 37) == 0) {
+        // HLS never comes to the list with a protocol that this build has not got.
+        va_list again;
+        va_copy(again, args);
+        uint32_t id = scheme_of(va_arg(again, const char *));
+        va_end(again);
+        if (id != 0 && !knows_protocol(SCHEMES[id].name)) {
+            net_fail(t_net, id, may_open(t_net, id) ? PION_FFMPEG_E_NET_NO_PROTOCOL : PION_FFMPEG_E_NET_NOT_ALLOWED);
+        }
     } else if (strncmp(format, "Format not on whitelist", 23) == 0) {
         net_fail(t_net, 0, PION_FFMPEG_E_NET_UNGUARDED);
     } else if (t_net->n_outputs != 0) {
@@ -2342,9 +2358,11 @@ static void describe_refusal(int32_t code, char *buf, size_t cap) {
                    "tls_verify=0, or play it with ffmpeg_stream",
                    cap);
     } else if (code == PION_FFMPEG_E_NET_NO_PROTOCOL) {
-        snprintf(buf, cap, "this FFmpeg build has no protocol \"%s\"", name);
+        snprintf(buf, cap, "this FFmpeg build has no protocol \"%s\"%s", name, PION_FFMPEG_ELSEWHERE);
     } else {
-        snprintf(buf, cap, "the protocol \"%s\" is not on the list of those allowed", name);
+        int has = t_told == 0 || knows_protocol(name);
+        snprintf(buf, cap, "the protocol \"%s\" is not on the list of those allowed%s%s", name,
+                 has ? "" : ", and this FFmpeg build has not got it", has ? "" : PION_FFMPEG_ELSEWHERE);
     }
 }
 
@@ -5895,6 +5913,41 @@ static enum AVCodecID usual_codec(const AVFormatContext *fmt, enum AVMediaType t
     return type == AVMEDIA_TYPE_VIDEO ? of->video_codec : of->audio_codec;
 }
 
+#if defined(PION_FFMPEG_BUILD) && defined(_WIN32)
+// Whether Media Foundation encodes H.264 here. Windows Server and the N editions come without that, and only opening it
+// tells. Asked once, since it takes a while; two threads that ask at the same time hear the same.
+static int has_h264_mf(const AVCodec *codec) {
+    static _Atomic int known; // 0: not asked yet, 1: no, 2: yes
+    int now = known;
+    if (now == 0) {
+        AVCodecContext *c = avcodec_alloc_context3(codec);
+        if (c == NULL) {
+            return 0;
+        }
+        c->width = 640;
+        c->height = 480;
+        c->pix_fmt = AV_PIX_FMT_NV12;
+        c->time_base = (AVRational){1, 25};
+        c->framerate = (AVRational){25, 1};
+        c->bit_rate = 1000000;
+        now = known = avcodec_open2(c, codec, NULL) < 0 ? 1 : 2;
+        avcodec_free_context(&c);
+    }
+    return now == 2;
+}
+#endif
+
+// The encoder for a codec when nobody names one: the first that FFmpeg has.
+static const AVCodec *usual_encoder(enum AVCodecID id) {
+    const AVCodec *codec = avcodec_find_encoder(id);
+#if defined(PION_FFMPEG_BUILD) && defined(_WIN32)
+    // Our build has OpenH264 for a Windows without an encoder of its own, and there FFmpeg would always take it.
+    const AVCodec *own = codec != NULL && strcmp(codec->name, "libopenh264") == 0 ? avcodec_find_encoder_by_name("h264_mf") : NULL;
+    codec = own != NULL && has_h264_mf(own) ? own : codec;
+#endif
+    return codec;
+}
+
 // Allocates the context of the named encoder, or of the container's own choice.
 static int32_t new_encoder(writer_t *w, encoder_t *e, enum AVMediaType type, const char *name, enum AVCodecID fallback,
                            const AVCodec **out) {
@@ -5905,7 +5958,7 @@ static int32_t new_encoder(writer_t *w, encoder_t *e, enum AVMediaType type, con
             return PION_FFMPEG_E_BAD_ARG;
         }
     } else if (fallback != AV_CODEC_ID_NONE) {
-        codec = avcodec_find_encoder(fallback);
+        codec = usual_encoder(fallback);
     }
     if (codec == NULL) {
         return no_encoder(name, fallback);
@@ -6323,6 +6376,41 @@ static int32_t say_light(encoder_t *e, const int64_t *light, int in_pictures) {
     return status_of(rc);
 }
 
+// How many bits a second a picture of that size and rate deserves, for encoders whose own default is one number for all
+// of them.
+static int64_t usual_bits(const AVCodec *codec, int width, int height, AVRational rate) {
+    const AVCodecDescriptor *d = avcodec_descriptor_get(codec->id);
+    double fps = rate.num > 0 && rate.den > 0 ? av_q2d(rate) : 25;
+    double much = pow((double)width * height / (1920.0 * 1080.0), 0.75) * pow(fps / 30, 0.75);
+    double each = d != NULL && (d->props & AV_CODEC_PROP_INTRA_ONLY) != 0 ? 60e6
+                  : codec->id == AV_CODEC_ID_H264                         ? 8e6
+                  : codec->id == AV_CODEC_ID_HEVC || codec->id == AV_CODEC_ID_AV1 || codec->id == AV_CODEC_ID_VP9 ? 5e6
+                                                                          : 14e6;
+    return (int64_t)FFMIN(FFMAX(each * much, 200e3), 1e9);
+}
+
+// OpenH264 takes 2 Mbit/s for every size when nobody says anything, and Media Foundation gets 200 kbit/s from FFmpeg.
+static int is_blind(const AVCodec *codec) {
+    return strcmp(codec->name, "libopenh264") == 0 || strcmp(codec->name, "h264_mf") == 0 || strcmp(codec->name, "hevc_mf") == 0;
+}
+
+// Whether the caller, or the encoder's own default, already says how good the pictures get.
+static int is_quality_said(const AVCodec *codec, const AVCodecContext *c, const AVDictionary *options) {
+    static const char *const SAY[] = {"b", "q", "qscale", "global_quality", "crf", "cq", "qp", "cqp", "rc", "qmin", "qmax", "quality",
+                                      "rc_mode", "x264-params", "x265-params", "svtav1-params", "aom-params", "constant_bit_rate"};
+    const AVCodecDescriptor *d = avcodec_descriptor_get(codec->id);
+    int constant = c->bit_rate == 200000 || is_blind(codec) || strstr(codec->name, "_nvenc") != NULL;
+    if (!constant || d == NULL || (d->props & AV_CODEC_PROP_LOSSY) == 0) {
+        return 1;
+    }
+    for (size_t i = 0; i < sizeof(SAY) / sizeof(SAY[0]); i++) {
+        if (av_dict_get(options, SAY[i], NULL, 0) != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // `stats`: the file of the statistics, with two passes.
 static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, const char *pixel_format,
                           const char *options, const char *stats) {
@@ -6392,6 +6480,14 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     c->thread_count = (int)cfg[PION_FFMPEG_WCFG_THREADS];
     if (cfg[PION_FFMPEG_WCFG_VBITRATE] > 0) {
         c->bit_rate = cfg[PION_FFMPEG_WCFG_VBITRATE];
+    } else if (is_blind(codec)) {
+        AVDictionary *said = NULL;
+        st = parse_options(options, &said);
+        c->bit_rate = st == 0 && !is_quality_said(codec, c, said) ? usual_bits(codec, c->width, c->height, c->framerate) : c->bit_rate;
+        av_dict_free(&said);
+        if (st != 0) {
+            return st;
+        }
     }
     int full = 0;
     enum AVPixelFormat plain = plain_format(format, &full);

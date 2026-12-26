@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds the FFmpeg libraries this package can bring along: shared, LGPL 2.1 or later, no network,
-# devices or programs.
+# Builds the FFmpeg libraries this package can bring along: shared, LGPL 2.1 or later, no devices or
+# programs. They reach the network only when a program asks for an address (`open_url`).
 #   sh build.sh <target> <full|slim|slim-av1|full-text|slim-text|slim-text-av1> <out-dir>
 # `-text`: also draws text and subtitles (`drawtext`, `subtitles`, `ass`), with FreeType and libass.
 # `-av1`: also encodes AV1 (`libsvtav1`), with SVT-AV1, as `full` always does. All of them decode it.
@@ -53,14 +53,14 @@ case "$OS" in
     CC="${CROSS}gcc-win32" CXX="${CROSS}g++-win32" SO=dll
     CFLAGS_OS="-D_FORTIFY_SOURCE=0" # MinGW keeps the checked memcpy in a DLL of its own; opus asks for it
     LDFLAGS_OS="-static-libgcc"
-    FF_OS="--target-os=mingw32 --cross-prefix=$CROSS --enable-w32threads --enable-mediafoundation --enable-d3d11va --enable-dxva2"
-    HW_ENCODERS="h264_mf hevc_mf" ;;
+    FF_OS="--target-os=mingw32 --cross-prefix=$CROSS --enable-w32threads --enable-mediafoundation --enable-d3d11va --enable-dxva2 --enable-schannel --enable-libopenh264 --disable-decoder=libopenh264"
+    HW_ENCODERS="h264_mf hevc_mf libopenh264" ;;
   macos)
     apple=arm64
     [ "$ARCH" = aarch64 ] || apple=x86_64
     CFLAGS_OS="-arch $apple -mmacosx-version-min=11.0"
     CC=clang CXX=clang++ SO=dylib LDFLAGS_OS="$CFLAGS_OS -Wl,-rpath,@loader_path"
-    FF_OS="--target-os=darwin --enable-pthreads --enable-videotoolbox --enable-audiotoolbox --install-name-dir=@rpath"
+    FF_OS="--target-os=darwin --enable-pthreads --enable-videotoolbox --enable-audiotoolbox --enable-securetransport --install-name-dir=@rpath"
     HW_ENCODERS="h264_videotoolbox hevc_videotoolbox" ;;
   ios|ios-simulator)
     sdk=iphoneos triple=arm64-apple-ios16.0
@@ -68,7 +68,7 @@ case "$OS" in
     CC="xcrun --sdk $sdk clang -target $triple" CXX="xcrun --sdk $sdk clang++ -target $triple"
     HOST_CC="xcrun --sdk macosx clang" SO=dylib
     LDFLAGS_OS="-Wl,-rpath,@loader_path/.. -Wl,-headerpad_max_install_names"
-    FF_OS="--target-os=darwin --enable-pthreads --enable-videotoolbox --enable-audiotoolbox --install-name-dir=@rpath"
+    FF_OS="--target-os=darwin --enable-pthreads --enable-videotoolbox --enable-audiotoolbox --enable-securetransport --install-name-dir=@rpath"
     HW_ENCODERS="h264_videotoolbox hevc_videotoolbox" ;;
   android)
     # By name, not by path: FFmpeg records its configure line in the libraries.
@@ -270,13 +270,29 @@ build_vaapi() {
   pc libva 1.24.0 "-lpionva -ldl -lpthread"
   pc libva-drm 1.24.0 "-lpionva -ldl -lpthread"
 }
-build_openh264() { # its headers only: the library is Cisco's, and the program's to name
-  s=$(source_of openh264)
+build_openh264() { # the H.264 encoder where the system may have none
+  s=$(source_of openh264); mkdir -p "$WORK/openh264"
+  system=$OS more="-fno-exceptions -fno-rtti -fno-threadsafe-statics -fcheck-new" arch=$ARCH
+  [ "$OS" != windows ] || system=mingw_nt
+  [ "$ARCH" != aarch64 ] || arch=arm64
+  # Other names on Linux, where a program may load Cisco's own (shims/openh264.c).
+  names=""
+  [ "$OS" != linux ] || names="-DWelsCreateSVCEncoder=pion_built_in_create -DWelsDestroySVCEncoder=pion_built_in_destroy -DWelsGetCodecVersionEx=pion_built_in_version -DWelsGetCodecVersion=pion_built_in_get"
+  # Its Makefile adds to CFLAGS and CXXFLAGS of the environment, and takes the rest from the command line.
+  (cd "$WORK/openh264" && CFLAGS="$CFLAGS $names" CXXFLAGS="$more" make -f "$s/Makefile" -j"$JOBS" OS="$system" ARCH="$arch" \
+    CC="$CC" CXX="$CXX" AR="$AR" CFLAGS_OPT=-O3 USE_STACK_PROTECTOR=No libopenh264.a)
   mkdir -p "$D/include/wels"
   cp "$s"/codec/api/wels/*.h "$D/include/wels/"
-  $CC $CFLAGS -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -I"$D/include" -c "$HERE/shims/openh264.c" -o "$WORK/openh264.o"
-  "$AR" rcs "$D/lib/libpionopenh264.a" "$WORK/openh264.o"
-  pc openh264 2.7.0 "-lpionopenh264 -ldl"
+  cp "$WORK/openh264/libopenh264.a" "$D/lib/"
+  $CXX $CFLAGS -std=c++14 $more -Wall -Wextra -Werror -c "$HERE/shims/openh264_cxx.cpp" -o "$WORK/openh264_cxx.o"
+  "$AR" rcs "$D/lib/libpioncxx.a" "$WORK/openh264_cxx.o"
+  shim="" system_libs=""
+  if [ "$OS" = linux ]; then
+    $CC $CFLAGS -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -I"$D/include" -c "$HERE/shims/openh264.c" -o "$WORK/openh264.o"
+    "$AR" rcs "$D/lib/libpionopenh264.a" "$WORK/openh264.o"
+    shim=-lpionopenh264 system_libs="-ldl -lpthread -lm"
+  fi
+  pc openh264 2.7.0 "$shim -lopenh264 -lpioncxx $system_libs"
 }
 
 # What `slim` keeps, beside what these select.
@@ -286,6 +302,7 @@ SLIM_ENCODERS="mpeg4 mpeg2video ffv1 mjpeg png gif aac mp2 flac pcm_s16le pcm_s2
 SLIM_ENCODERS="$SLIM_ENCODERS dvdsub dvbsub"
 SLIM_MUXERS="mp4 mov ipod tgp matroska matroska_audio webm mpegts mp3 wav flac ogg opus gif image2 adts avi null srt ass webvtt h264 hevc rawvideo pcm_s16le dash segment"
 SLIM_DEMUXERS="mov matroska mpegts mp3 wav flac ogg gif image2 image2pipe image_png_pipe image_jpeg_pipe image_webp_pipe image_bmp_pipe aac avi concat hls srt ass webvtt sup vobsub h264 hevc rawvideo pcm_s16le pcm_s24le pcm_f32le pcm_u8"
+SLIM_PROTOCOLS="file http https tls tcp udp rtp rtmp rtmps crypto"
 SLIM_FILTERS="buffer buffersink abuffer abuffersink scale format fps crop pad overlay rotate transpose hflip vflip setpts asetpts trim atrim fade afade setsar setdar colorbalance colorchannelmixer hue lut3d unsharp gblur drawbox concat split asplit null anull aformat aresample volume amix atempo loudnorm highpass lowpass equalizer acompressor alimiter xfade acrossfade thumbnail tile yadif bwdif palettegen paletteuse chromakey colorkey alphamerge color testsrc testsrc2 sine anullsrc hwupload hwdownload curves lut lut1d hstack vstack xstack negate normalize mix amerge pan channelmap adelay apad tpad zoompan loop aloop select aselect settb asettb copy acopy anullsink nullsink interleave ainterleave metadata ametadata psnr movie amovie arnndn exposure colortemperature colorlevels vibrance selectivecolor vignette dynaudnorm silencedetect tonemap"
 # Refused by the package whatever their options, as `hls` is behind `movie`; there so that its refusals are
 # tested on a slim build too.
@@ -300,7 +317,7 @@ configure_ffmpeg() {
   set -- --prefix=/ffmpeg --libdir=/ffmpeg/lib --shlibdir=/ffmpeg/lib --arch="$ARCH" \
     --cc="$CC" --cxx="$CXX" --ar="$AR" --ranlib="$RANLIB" --nm="$NM" --strip="$STRIP" \
     --enable-shared --disable-static --enable-pic --disable-debug --disable-autodetect \
-    --disable-programs --disable-doc --disable-network --disable-avdevice \
+    --disable-programs --disable-doc --enable-network --disable-avdevice \
     --pkg-config=pkg-config --pkg-config-flags=--static \
     --extra-cflags="-I../deps/include $CFLAGS_OS" --extra-ldflags="-L../deps/lib $LDFLAGS_OS" \
     --enable-zlib --enable-libdav1d $FF_OS
@@ -309,11 +326,12 @@ configure_ffmpeg() {
   if [ "$FLAVOR" = full ]; then
     set -- "$@" --enable-libopus --enable-libmp3lame --enable-libvpx
   else
-    set -- "$@" --disable-everything --enable-protocol=file --enable-bsfs --enable-parsers --enable-hwaccels
+    set -- "$@" --disable-everything --enable-bsfs --enable-parsers --enable-hwaccels
     for x in $SLIM_DECODERS; do set -- "$@" --enable-decoder="$x"; done
     for x in $SLIM_ENCODERS $HW_ENCODERS; do set -- "$@" --enable-encoder="$x"; done
     for x in $SLIM_MUXERS; do set -- "$@" --enable-muxer="$x"; done
     for x in $SLIM_DEMUXERS; do set -- "$@" --enable-demuxer="$x"; done
+    for x in $SLIM_PROTOCOLS; do set -- "$@" --enable-protocol="$x"; done
     for x in $SLIM_FILTERS; do set -- "$@" --enable-filter="$x"; done
   fi
   if [ -n "$AV1" ]; then
@@ -338,7 +356,7 @@ step zlib build_zlib
 pids=""
 deps=dav1d
 [ "$FLAVOR" = slim ] || deps="$deps opus lame libvpx"
-[ "$OS" != linux ] || deps="$deps vaapi openh264"
+case "$OS" in linux) deps="$deps vaapi openh264" ;; windows) deps="$deps openh264" ;; esac
 [ -z "$TEXT" ] || deps="$deps text"
 [ -z "$AV1" ] || deps="$deps svtav1"
 for d in $deps; do (step "$d" "build_$d") & pids="$pids $!"; done
@@ -349,6 +367,9 @@ step ffmpeg build_ffmpeg
 P="$OUT/pkg/ffmpeg-$TARGET-$NAME"
 mkdir -p "$P/lib" "$P/licenses"
 cp -R "$WORK/stage/ffmpeg/include" "$P/include"
+# By this the package knows these builds: for what it says when something is missing, and so that a program never links
+# them beside the system's (packages/ffmpeg/native/pion_ffmpeg_build.h).
+printf '// Made by build.sh of packages/ffmpeg/bundled.\n#define PION_FFMPEG_BUILD "%s"\n' "$NAME" >"$P/include/pion_ffmpeg_bundled.h"
 # One file per library, under the name programs load it by, and the plain name for the linker.
 B="$WORK/stage/ffmpeg"
 for lib in avutil swresample swscale avcodec avformat avfilter; do
@@ -408,7 +429,7 @@ needs() {
   esac
 }
 case "$OS" in
-  windows) have='(kernel32|msvcrt|ole32|user32|gdi32|bcrypt|(av|sw)[a-z]*-[0-9]+)\.dll' ;;
+  windows) have='(kernel32|msvcrt|ole32|user32|gdi32|bcrypt|ws2_32|secur32|crypt32|ncrypt|advapi32|shell32|(av|sw)[a-z]*-[0-9]+)\.dll' ;;
   macos|ios*) have='/usr/lib/libSystem\.B\.dylib|/System/Library/Frameworks/[A-Za-z]+\.framework/.*|@rpath/lib(av|sw)[a-z]*\.[a-z0-9/.]*' ;;
   android) have='lib(c|m|dl|android|mediandk|(av|sw)[a-z]*)\.so' ;;
   linux) have='lib(c|m|dl|pthread)\.so\.6|lib(dl|pthread)\.so\.[02]|ld-linux-[a-z0-9-]+\.so\.[12]|lib(av|sw)[a-z]*\.so\.[0-9]+' ;;
@@ -458,8 +479,8 @@ if [ -n "$TEXT" ]; then
 fi
 if [ "$OS" = linux ]; then
   cp "$S/libva/COPYING" "$P/licenses/libva.txt"
-  cp "$S/openh264/LICENSE" "$P/licenses/openh264-headers.txt"
 fi
+case "$OS" in linux|windows) cp "$S/openh264/LICENSE" "$P/licenses/openh264.txt" ;; esac
 if [ "$OS" = windows ]; then
   # Parts of MinGW-w64 and of GCC's runtime are linked into the DLLs.
   mkdir -p "$P/licenses/windows-runtime"

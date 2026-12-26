@@ -5,3 +5,10 @@ version = "0.1.0"
 [dependencies]
 ffmpeg = { path = "../../../ffmpeg" }
 ffmpeg_devices = { path = "../.." }
+
+# On Linux and Windows libavdevice comes from the system, so the rest of FFmpeg has to as well.
+[link.dep.ffmpeg.linux]
+prebuilt = "none"
+
+[link.dep.ffmpeg.windows]
+prebuilt = "none"

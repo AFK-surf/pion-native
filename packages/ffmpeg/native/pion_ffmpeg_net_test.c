@@ -5,6 +5,7 @@
 #endif
 
 #include "pion_ffmpeg.h"
+#include "pion_ffmpeg_build.h"
 
 #include <libavformat/avformat.h>
 #include <libavutil/adler32.h>
@@ -661,6 +662,13 @@ static void test_named(void) {
     if (!HAS("rist")) {
         int64_t r = open_url("rist://127.0.0.1:1", "", "", 1000, 0);
         refuse(r, PION_FFMPEG_E_NET_NO_PROTOCOL, "no protocol \"rist\"");
+    }
+    if (!HAS("https")) { // ours for Linux
+        int64_t r = open_url("https://127.0.0.1:1/film.mp4", "", "", 1000, 0);
+        refuse(r, PION_FFMPEG_E_NET_NO_PROTOCOL, "no protocol \"https\"");
+#if defined(PION_FFMPEG_BUILD) && defined(__linux__) && !defined(__ANDROID__)
+        refuse(r, PION_FFMPEG_E_NET_NO_PROTOCOL, "prebuilt = \"none\"");
+#endif
     }
 }
 

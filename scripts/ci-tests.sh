@@ -154,17 +154,58 @@ run_ffmpeg_player() {
     no_failed "$PIONC" test --json packages/ffmpeg_player
 }
 
-# Who has no FFmpeg is told what to install. The macOS runner has none.
+# Who asks for the system's FFmpeg and has none is told what to install. The macOS runner has none.
 ffmpeg_missing() {
   for dir in /opt/homebrew/include /usr/local/include; do
     [ ! -e "$dir/libavcodec/avcodec.h" ] || { echo "skipped: $dir has FFmpeg"; return 0; }
   done
-  if "$PIONC" build -o "$DIR/ffmpeg-missing" packages/ffmpeg/e2e/docs >"$DIR/missing.out" 2>&1; then
+  if "$PIONC" build -o "$DIR/ffmpeg-missing" packages/ffmpeg/e2e/net >"$DIR/missing.out" 2>&1; then
     echo "built without FFmpeg's headers"
     return 1
   fi
   cat "$DIR/missing.out"
   grep -q "macOS: brew install ffmpeg" "$DIR/missing.out"
+}
+
+# libavdevice is the system's, so a program that uses it beside the FFmpeg that packages/ffmpeg brings along must not link,
+# and the error has to say what to write.
+ffmpeg_twice() {
+  t="$DIR/twice"
+  mkdir -p "$t/src"
+  cat >"$t/pion.toml" <<EOF
+[package]
+name = "twice"
+version = "0.1.0"
+[dependencies]
+ffmpeg = { path = "$PWD/packages/ffmpeg" }
+ffmpeg_devices = { path = "$PWD/packages/ffmpeg_devices" }
+EOF
+  cat >"$t/src/main.pion" <<'EOF'
+import "ffmpeg"
+import "ffmpeg_devices"
+
+pub fn main(world : World) -> Unit {
+  io_println(world, ffmpeg::version() + (if ffmpeg_devices::access(ffmpeg_devices::Kind::Screen) is ffmpeg_devices::Access::Allowed { "" } else { "." }))
+}
+EOF
+  if "$PIONC" build -o "$t/app" "$t" >"$t/out" 2>&1; then
+    echo "a program links two copies of FFmpeg"
+    return 1
+  fi
+  grep "ERROR_two_ffmpegs_write__link_dep_ffmpeg__prebuilt_none" "$t/out" || { cat "$t/out"; return 1; }
+  printf '[link.dep.ffmpeg]\nprebuilt = "none"\n' >>"$t/pion.toml"
+  "$PIONC" build -o "$t/app" "$t"
+}
+
+# pion.toml names the archives of prebuilt.tsv.
+ffmpeg_pinned() {
+  awk -F '\t' '
+    BEGIN { split("linux-x86_64 amd64_sysv linux-arm64 arm64 windows-x86_64 amd64_win macos-arm64 arm64_apple macos-x86_64 amd64_apple", n, " ")
+      for (i = 1; i < 10; i += 2) name[n[i]] = n[i + 1]
+      flavour["full"] = "default"; flavour["slim"] = "slim" }
+    $1 in name && $2 in flavour { print "[prebuilt." flavour[$2] "." name[$1] "]\nurl = \"" $4 "\"\nsha256 = \"" $3 "\"" }
+  ' packages/ffmpeg/bundled/prebuilt.tsv >"$DIR/pinned"
+  sed -n '/^\[prebuilt\./,/^sha256/p' packages/ffmpeg/pion.toml | diff "$DIR/pinned" -
 }
 
 build_rest() {
@@ -366,6 +407,7 @@ start test test_rest
 start aio run_aio
 if with_ffmpeg; then
   start check_ffmpeg check_ffmpeg
+  start ffmpeg_pinned ffmpeg_pinned
 fi
 if ! packages_ready; then
   rc=1
@@ -392,6 +434,7 @@ if with_ffmpeg; then
   start ffmpeg_stream run_ffmpeg_stream
   start ffmpeg_devices no_failed "$PIONC" test --json packages/ffmpeg_devices
   start ffmpeg_player run_ffmpeg_player
+  start ffmpeg_twice ffmpeg_twice
 fi
 finish
 say "formatted, checked and tested, but for what comes last"

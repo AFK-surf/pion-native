@@ -229,12 +229,11 @@ is a cut. The first part cannot have one.
 - **How long the video is stays as it is, and so does the sound**, which is cut. A transition lies around its cut, half of it on either
   side. It takes no more than half of each of the two parts, and gets shorter where that is less: `entersOf(edit, { fpsNum, fpsDen })`
   of `ffmpeg-web/edit.js` says which frames each one really has, for whoever draws them.
-- **The other picture of each frame is what the file has beyond the end of its part.** Where nothing is left there, the first or
-  the last picture stays. So it does where the part beside it goes on in the same file: of a file that was only cut in two, the
-  last picture before the cut becomes the first one behind it.
+- **Nothing that was cut out is seen in it.** Up to the cut the part that comes waits with its first picture, and from there on the one that
+  goes stays with its last. What has the larger share of a frame is always the part that is played, together with its sound.
 - The fades of the two parts at that cut (`fadeOutUs`, `fadeInUs`) do not count; those of the whole video do, also for the white in between.
-- `frame`, `play` and `export` show them, `thumbnails` do not. A device too slow for two pictures at a time shows an older
-  one of the second, or none, and the sound goes on; an export waits for each. On compatible 8-bit limited-range H.264/HEVC video with at most 60% touched, only the transition spans are re-encoded and untouched GOPs copy verbatim (`plan.copy` has `possible: true, patch: true`); otherwise it is not a copy (`plan` says `transition`).
+- `frame`, `play` and `export` show them, `thumbnails` do not. Where a device is too slow for two pictures at a time
+  the second one comes late, and the sound goes on; an export waits for each. On compatible 8-bit limited-range H.264/HEVC video with at most 60% touched, only the transition spans are re-encoded and untouched GOPs copy verbatim (`plan.copy` has `possible: true, patch: true`); otherwise it is not a copy (`plan` says `transition`).
 
 **A picture in the picture**: `over` in an edit is a list of pieces of files that lie on the video, one after the other:
 
@@ -251,7 +250,7 @@ is a cut. The first part cannot have one.
   silent. Two at the same time are a `bad-edit`.
 - It lies on top of transitions and under the images of an export (`overlays`). The fades of the whole video darken it too; `rotate` and `flip` of the whole
   do not turn it.
-- `frame`, `play` and `export` show it, `thumbnails` do not. As with a transition, a device too slow for two pictures at a time
+- `frame`, `play` and `export` show it, `thumbnails` do not. A device too slow for two pictures at a time
   shows an older one, or none, and the sound goes on; an export waits for each. On compatible 8-bit limited-range H.264/HEVC video with at most 60% touched, only the `over` spans are re-encoded and untouched GOPs copy verbatim (`plan.copy` has `possible: true, patch: true`); otherwise it is not a copy (`plan` says `over`).
 - `overBox(box, { width, height })` from `ffmpeg-web/edit.js` says which pixels of the result it covers.
 
@@ -293,7 +292,7 @@ film of a screen:
   moment of the file is seen: in a transition, in a picture in the picture, in the blurred picture in the place of bars, in a still.
 - **First covered, then everything else**, zooms too: seen from nearer by, a cover grows with what it lies on, and nothing comes out at its edges.
 - **Rather too much than too little.** A picture is covered for as long as it is on screen, if a cover holds for any part of that. The first
-  one of a film is there from the start on, also where the sound begins before it. What a transition shows from beyond the end of a part is covered as the part is right there. A cover takes in each pixel of which it has any
+  one of a film is there from the start on, also where the sound begins before it. A cover takes in each pixel of which it has any
   part, a box up to three more on each side, since pictures have their colours by twos, and a `round` one ends within one pixel. Nothing shows through,
   also where it meets an edge of the picture: there a blur goes on with the outermost row or column.
 - The strengths go by the size of the picture and by that of the cover, by whichever is more: so small a text is gone, and so is a face that fills the picture.

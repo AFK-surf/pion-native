@@ -260,12 +260,13 @@ const DISSOLVE = {
   canvas: { width: W, height: H, fps: 25 },
   parts: [{ file: 1, startUs: 0, endUs: 1.2 * S }, { file: 2, startUs: 0.4 * S, endUs: 1.6 * S, enter: { kind: 'dissolve', lengthUs: 0.4 * S } }],
 };
-// Ten frames around the cut, which is at 30: 25 to 34.
-const dissolved = (a, b) => (n) => (n < 25 ? a[n] : n > 34 ? b[n - 20] : mixed(Float32Array.from(a[n]), Float32Array.from(b[n - 20]), (n - 24) / 11));
+// Ten frames around the cut, which is at 30: 25 to 34. Up to there the second film waits with its first picture, and then the first one stays with its last.
+const [playedOfA, playedOfB] = [(n) => Math.min(n, 29), (n) => Math.max(n, 30) - 20];
+const dissolved = (a, b) => (n) => (n < 25 ? a[n] : n > 34 ? b[n - 20] : mixed(Float32Array.from(a[playedOfA(n)]), Float32Array.from(b[playedOfB(n)]), (n - 24) / 11));
 const look = (name, off) => process.env.LOOK && console.log(name, off.map(([n, { mean, most }]) => `${n}:${mean.toFixed(2)}/${most.toFixed(0)}`).join(' '));
 
 for (const by of ['ffmpeg', 'browser', 'decoder']) {
-  test(`a dissolve has the moving pictures of both files, by ${by}`, async () => {
+  test(`a dissolve has what is played of one file and what stays of the other, by ${by}`, async () => {
     const names = by === 'ffmpeg' ? ['a.mp4', 'b.mp4'] : ['a264.mp4', 'b264.mp4'];
     const done = await exported(names, DISSOLVE, `dissolve-${by}.mp4`, by);
     assert.equal(done.fellBack, null);
@@ -305,7 +306,7 @@ test('each kind of transition is what its name says, to the pixel', async () => 
   const names = ['a.mp4', 'b.mp4'];
   const [a, b] = await Promise.all(names.map((name) => frames(name)));
   for (const enter of KINDS) {
-    const wanted = (n) => (n < 25 ? a[n] : n > 34 ? b[n - 20] : joined(a[n], b[n - 20], enter, n - 25, 10));
+    const wanted = (n) => (n < 25 ? a[n] : n > 34 ? b[n - 20] : joined(a[playedOfA(n)], b[playedOfB(n)], enter, n - 25, 10));
     const off = await playedOff(() => onScreen(names, entering(enter), 'ffmpeg', { fromUs: 24 / 25 * S, untilUs: 35 / 25 * S, planes: true }), wanted, isExact, 10);
     look(`${enter.kind} ${enter.from ?? ''}`, off);
     assert.ok(off.length >= 10, `${enter.kind}: ${off.map(([n]) => n)}`);
@@ -371,8 +372,8 @@ const CASES = {
   'one file is cut in two between key pictures': [['a.mp4'], parted([[1, 0.4, 1.2], [1, 1.2, 2.4]])],
   'three pictures are cut out': [['a.mp4'], parted([[1, 0, 1], [1, 1.12, 2.4, { enter: { ...PUSH, lengthUs: 0.5 * S } }]])],
   'two parts of one file change places': [['a.mp4'], parted([[1, 1.6, 2.6], [1, 0.6, 1.6]])],
-  'nothing is left beyond either part': [['a.mp4', 'b.mp4'], parted([[1, 2, 3], [2, 0, 1]])],
-  'half as much is left as it takes': [['a.mp4', 'b.mp4'], parted([[1, 1.92, 2.92], [2, 0.08, 1.08, { enter: PUSH }]])],
+  'the parts begin and end with their files': [['a.mp4', 'b.mp4'], parted([[1, 2, 3], [2, 0, 1]])],
+  'the parts begin and end between two pictures': [['a.mp4', 'b.mp4'], parted([[1, 1.93, 2.94], [2, 0.09, 1.09, { enter: PUSH }]])],
   'one part is slower and one faster': [['a.mp4', 'b.mp4'], parted([[1, 0, 0.6, { speed: 0.5 }], [2, 0.8, 2.4, { speed: 2 }]])],
   'one lies in bars out of focus': [['a.mp4', 'tall.mp4'], parted([[1, 0, 1], [2, 0.4, 1.4, { fit: 'blur' }]])],
   'one lies in black bars': [['tall.mp4', 'b.mp4'], parted([[1, 0, 1, { fit: 'whole' }], [2, 0.4, 1.4, { enter: PUSH }]])],
@@ -383,34 +384,28 @@ const CASES = {
   'the parts have colours, places and lights of their own': [['a.mp4', 'b.mp4'], parted([[1, 0, 1, { look: 'warm', zoom: 2 }], [2, 0.4, 1.4, { brightness: 0.4, tilt: 10, fadeOutUs: 0.8 * S }]])],
 };
 
-/** What is due in each frame of `edit`: parts that are played alone, longer than they are there, and put together. */
+/** What is due in each frame of `edit`: its parts, each played alone, and put together. */
 async function due(files, edit) {
   const { fps, width, height } = edit.canvas;
   const size = { fpsNum: fps, fpsDen: 1, width, height };
   const whole = complete(edit, Object.fromEntries(files.map((_, i) => [i + 1, 3 * S])));
   const enters = entersOf(whole, size);
-  const more = 0.25; // seconds of the result, on either side
   let begin = 0;
   const alone = [];
   for (const [i, { enter, ...part }] of edit.parts.entries()) {
     const speed = part.speed ?? 1;
-    // What the part beside it plays of the same file does not count.
-    const [before, after] = [edit.parts[i - 1], edit.parts[i + 1]];
-    const lead = Math.min(more, (part.startUs - (before?.file === part.file && before.endUs <= part.startUs ? before.endUs : 0)) / S / speed);
-    const tail = Math.min(more, after?.file === part.file && after.startUs >= part.endUs ? (after.startUs - part.endUs) / S / speed : more);
-    const own = { ...part, ...whole.parts[i], enter: null, startUs: part.startUs - lead * speed * S, endUs: part.endUs + tail * speed * S, fadeInUs: 0, fadeOutUs: 0 };
+    const own = { ...part, ...whole.parts[i], enter: null, fadeInUs: 0, fadeOutUs: 0 };
     const frames = Math.round(((own.endUs - own.startUs) / S / speed) * fps);
     const pictures = new Map();
     // What one time leaves out on a busy machine, another has.
-    for (let again = 0, before = -1; again < 8 && pictures.size < frames && pictures.size > before; again++) {
-      before = pictures.size; // some files end earlier
+    for (let again = 0; again < 8 && pictures.size < frames; again++) {
       for (const [n, picture] of await onScreen(files, { canvas: edit.canvas, parts: [own] }, 'ffmpeg', { planes: true })) pictures.set(n, picture);
     }
-    alone.push({ pictures, begin, lead: Math.round(lead * fps), last: Math.max(...pictures.keys()) });
-    begin += Math.round(((part.endUs - part.startUs) / S / speed) * fps);
+    alone.push({ pictures, begin, frames });
+    begin += frames;
   }
-  // Where there is nothing before the file or behind it, the first and the last picture stay.
-  const of = ({ pictures, begin, lead, last }, n) => pictures.get(Math.max(0, Math.min(last, n - begin + lead)));
+  // Before a part begins its first picture is there already, and once it is over the last one stays.
+  const of = ({ pictures, begin, frames }, n) => pictures.get(Math.max(0, Math.min(frames - 1, n - begin)));
   return (n) => {
     const enter = enters.find(({ first, end }) => n >= first && n < end);
     const index = enter?.index ?? alone.findLastIndex((one) => one.begin <= n);
@@ -496,6 +491,72 @@ for (const [what, edit] of [['a transition', entering({ kind: 'push' })], ['a pi
   }
 });
 
+// Pictures of a colour each, which come at uneven times: every one tells which it is.
+const uneven = async (name, off) => {
+  await ffmpeg('-f', 'lavfi', '-i', `nullsrc=s=${W}x${H}:r=25:d=3,geq=lum='${off}+mod(N*67,150)+24*sin(X/20)':cb='96+mod(N*41,64)':cr='96+mod(N*23,64)'`, '-f', 'lavfi', '-i', 'sine=d=3', '-pix_fmt', 'yuv420p',
+    '-c:v', 'mpeg4', '-q:v', '2', '-g', '12', '-c:a', 'aac', join(dir, `${name}-even.mp4`));
+  await exported([`${name}-even.mp4`], { canvas: DISSOLVE.canvas, parts: [{ file: 1, startUs: 0, endUs: 3 * S }] }, `${name}-even264.mp4`, 'browser');
+  // Up to 29 ms late, and each tenth one stays for three.
+  const times = "setts=ts='(floor(N/10)*0.48+mod(N\\,10)*0.04+mod(N*37\\,30)/1000)/TB'";
+  for (const kind of ['', '264']) await ffmpeg('-i', join(dir, `${name}-even${kind}.mp4`), '-c', 'copy', '-bsf:v', times, '-video_track_timescale', '1000', join(dir, `${name}${kind}.mp4`));
+};
+
+test('a transition is made of the pictures that the same edit has without it, also where these are covered and their times uneven', async () => {
+  await uneven('one', 40);
+  await uneven('two', 50);
+  const rounds = Number(process.env.SIDES_ROUNDS) || 3;
+  let seed = Number(process.env.SIDES_SEED) || 1;
+  const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+  const oneOf = (all) => all[Math.floor(random() * all.length)];
+  const ms = (from, until) => 1000 * Math.round((from + random() * (until - from)) * 1000);
+  const size = { fpsNum: 25, fpsDen: 1 };
+  for (let round = 0; round < rounds; round++) {
+    const files = random() < 0.5 ? ['one.mp4'] : ['one.mp4', 'two.mp4'];
+    const parts = [0, 1, 2].map((i) => {
+      const speed = oneOf([0.5, 1, 1, 2, 4]);
+      const length = Math.min(3, (0.5 + random() * 0.7) * speed);
+      const startUs = random() < 0.2 ? 0 : ms(0, 3.4 - length);
+      const enter = i > 0 && { kind: oneOf(['dissolve', 'push', 'wipe']), from: oneOf(['right', 'left', 'top', 'bottom']), lengthUs: ms(0.1, 1) };
+      return { file: 1 + (i % files.length), startUs, endUs: startUs + 1000 * Math.round(length * 1000), speed, ...(random() < 0.3 && { tilt: 5 }), ...(random() < 0.3 && { brightness: 0.2 }), ...(enter && { enter }) };
+    });
+    // Each begins or ends near a cut.
+    const covers = parts.flatMap(({ file, startUs, endUs }, i) => [startUs, endUs].map((us, k) => {
+      const at = Math.max(0, us + ms(-0.1, 0.1));
+      return { file, ...(random() < 0.5 ? { startUs: Math.max(0, at - 3e5), endUs: at + 1000 } : { startUs: at, endUs: at + 3e5 }), x: 0.1 + 0.4 * k, y: 0.1 + 0.25 * i, width: 0.35, height: 0.2, look: 'plain', colour: k ? '#ffffff' : '#000000' };
+    }));
+    const edit = { canvas: DISSOLVE.canvas, parts, covers };
+    const plain = { ...edit, parts: parts.map(({ enter, ...part }) => part) };
+    const enters = entersOf(complete(edit, Object.fromEntries(files.map((_, i) => [i + 1, 3.7 * S]))), size);
+    const numbers = enters.flatMap(({ first, end }) => Array.from({ length: end - first }, (_, k) => first + k));
+    assert.ok(numbers.length > 0);
+    // Up to the cut it is the first picture of the part that comes, and then the last one of the other.
+    const wantedOf = (without) => (n) => {
+      const { first, end, ...enter } = enters.find(({ first, end }) => n >= first && n < end);
+      const cut = (first + end) / 2;
+      return joined(without(Math.min(n, cut - 1)), without(Math.max(n, cut)), enter, n - first, end - first);
+    };
+    const check = (what, shown, wanted, most) => {
+      const off = shown.map(([n, picture]) => [n, apart(picture, wanted(n))]);
+      look(`${round}, ${what}`, off);
+      assert.equal(off.length, numbers.length, what);
+      for (const [n, { mean }] of off) assert.ok(mean < most, `${round}, ${what}, frame ${n}: ${mean}, ${JSON.stringify(edit)}`);
+    };
+    for (const by of ['ffmpeg', 'browser']) {
+      const names = by === 'ffmpeg' ? files : files.map((name) => name.replace('.', '264.'));
+      const [is, without] = [await exported(names, edit, `made-${by}.mp4`, by), await exported(names, plain, `made-plain-${by}.mp4`, by)];
+      assert.deepEqual([is.fellBack, without.fellBack], [null, null]);
+      const [made, bare] = await Promise.all([frames(`made-${by}.mp4`), frames(`made-plain-${by}.mp4`)]);
+      check(`exported by ${by}`, numbers.map((n) => [n, made[n]]), wantedOf((n) => bare[n]), 4); // both have lost a little, each its own
+    }
+    for (const by of ['ffmpeg', 'filters', 'card']) {
+      const names = by === 'ffmpeg' ? files : files.map((name) => name.replace('.', '264.'));
+      const cuts = enters.flatMap(({ first, end }) => Array.from({ length: end - first }, (_, k) => first + k));
+      const bare = new Map(await onScreen(names, plain, by, { numbers: cuts }));
+      check(`single, ${by}`, await onScreen(names, edit, by, { numbers }), wantedOf((n) => bare.get(n)), 2);
+    }
+  }
+});
+
 const ON_CARD = Object.entries(CASES).filter(([, [files]]) => !files.includes('hdr.mkv'));
 
 test('a transition is the same on the graphics card, whatever its parts are', async () => {
@@ -553,7 +614,7 @@ for (const what of ['a transition', 'a picture in the picture']) test(`a second 
   const [names, edit] = [['a264.mp4'], isOver ? { ...parted([[1, 0, 2.4]]), over: [{ file: 1, startUs: 1.6 * S, endUs: 2.2 * S, atUs: 1 * S, box: BOX }] } : parted([[1, 0, 1.2], [1, 1.8, 3]])];
   const a = await frames(names[0]);
   const above = isOver && (await frames(names[0], PIECE, WIDE * HIGH * 1.5));
-  const wanted = isOver ? (n) => (n >= 25 && n < 40 ? laid(a[n], above[n + 15], {}) : a[n]) : (n) => (n < 25 ? a[n] : n > 34 ? a[n + 15] : mixed(Float32Array.from(a[n]), Float32Array.from(a[n + 15]), (n - 24) / 11));
+  const wanted = isOver ? (n) => (n >= 25 && n < 40 ? laid(a[n], above[n + 15], {}) : a[n]) : dissolved(a, a.slice(35)); // the second part begins with picture 45
   const slow = { fault: 'slowly', ms: 150, of: 2 };
   await fail('decoder', 'exporter', slow);
   assert.equal((await exported(names, edit, 'waited.mp4', 'decoder')).fellBack, null);
@@ -952,7 +1013,7 @@ function nearerOff(n, picture) {
   const view = viewAt(NEARER.zooms, (n * S) / 25);
   const t = Math.min(1, Math.max(0, (n - 24) / 11));
   // Of a fainter one the noise of the encoder counts for more. In the middle, two frames show both.
-  const all = [[LIGHT, n, 1 - t], [DARK, n - 20, t]].filter(([, , much]) => much > 0.45).map((dots) => dotsOff(picture, view, ...dots));
+  const all = [[LIGHT, playedOfA(n), 1 - t], [DARK, playedOfB(n), t]].filter(([, , much]) => much > 0.45).map((dots) => dotsOff(picture, view, ...dots));
   const most = all.some((some) => some.length === 0) ? Infinity : Math.max(...all.flat().map((off) => Math.hypot(...off)));
   return { mean: most, most };
 }

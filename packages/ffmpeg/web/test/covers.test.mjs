@@ -11,7 +11,7 @@ import { after, before, test } from 'node:test';
 import { promisify } from 'node:util';
 import { launch } from './chrome.mjs';
 import { serve } from '../serve.mjs';
-import { ENTERS, FROM } from '../src/edit.js';
+import { ENTERS, entersOf, FROM } from '../src/edit.js';
 
 const run = promisify(execFile);
 const ffmpeg = (...args) => run('ffmpeg', ['-v', 'error', '-y', ...args], { encoding: 'buffer', maxBuffer: 1 << 30 });
@@ -648,7 +648,96 @@ test('the first picture of all is covered for as long as it stays, also where a 
   }
 });
 
-test('what a transition shows from beyond a part is covered as the picture at its end is, however long that stays', async () => {
+// What is cut out of these films has a colour that nothing else in them has: the pictures 91 to 136 and 169 to 214 of 306, 30 a second. They
+// begin at whole milliseconds: so the first one that is cut out is there a third of one before the part ends, and the last one goes on
+// for as long when the next part has begun.
+const GONE = [[91, 136], [169, 214]];
+const momentOf = (n) => Math.round((n * S) / 30);
+const cutOut = () => (made.cutOut ??= onceIn('fixtures-cut-out', ['gone-1.mp4', 'gone-2.mp4'], async () => {
+  await Promise.all([[0.01, 0.005], [-0.005, 0.02]].map(([across, down], i) => ffmpeg(
+    '-f', 'lavfi', '-i', `nullsrc=s=320x192:r=30:d=0.03,format=gray,geq=lum='128+60*sin(2*PI*X/64)*cos(2*PI*Y/48)',loop=-1:1,setpts=N/30/TB,scroll=h=${across}:v=${down},trim=duration=10.2,format=gbrp`,
+    '-f', 'lavfi', '-i', 'color=c=0xff00ff:s=320x192:r=30:d=10.2,format=gbrp', '-f', 'lavfi', '-i', 'sine=d=10.2',
+    '-filter_complex', `[0][1]overlay=format=gbrp:enable='${GONE.map(([first, last]) => `between(n,${first},${last})`).join('+')}',scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709[v]`,
+    '-map', '[v]', '-map', '2', '-c:v', 'ffv1', '-c:a', 'flac', join(dir, `gone-${i + 1}.mkv`))));
+  for (const name of ['gone-1', 'gone-2']) {
+    await exported(`${name}.mkv`, {}, 'exact.mp4', { copy: 'never', videoBitRate: 4e6 });
+    await ffmpeg('-i', join(dir, 'exact.mp4'), '-c', 'copy', '-video_track_timescale', '1000', join(dir, `${name}.mp4`));
+  }
+}));
+/** Two parts, the first up to a picture that is cut out and the second from the one behind such on: `[last, first]`, or both to and from one within. The transition takes all of both. */
+const pairOf = ([last, first], kind, seconds, [speed, next], from = 'right') => {
+  const [before, after] = [speed, next].map((speed) => Math.round(Math.max(seconds, 0.2) * speed * S));
+  return [
+    { startUs: momentOf(last) - before, endUs: momentOf(last), speed },
+    { startUs: momentOf(first), endUs: momentOf(first) + after, speed: next, enter: { kind, lengthUs: seconds * S, from } },
+  ];
+};
+const BACK = [169, 137]; // the end of the middle part, and then its beginning
+
+test('a transition shows nothing of what was cut out, however long it is, however fast the parts are and whichever comes first', async () => {
+  await cutOut();
+  const bare = await leftIn('gone-1.mp4');
+  assert.deepEqual(bare.map(({ left }) => left > 0.9), bare.map((_, n) => GONE.some(([first, last]) => n >= first && n <= last)));
+  const ci = Boolean(process.env.COVERS_CI);
+  const pairs = ENTERS.flatMap((kind, i) => [
+    [[91, 137], kind, 0.1, [1, 1]], [BACK, kind, 0.1, [2, 0.5]], [[91, 215], kind, 0.5, [1, 2]], [BACK, kind, 0.5, [1, 1]], [[169, 215], kind, 0.5, [0.5, 1]], [[153, 153], kind, 0.5, [1, 1]],
+    ...(kind === 'black' || kind === 'white' ? [] : [[[91, 215], kind, 3, [1, 1]], [BACK, kind, 3, [0.3, 0.25]]]),
+  ].map((pair, k) => pairOf(...pair, FROM[(i + k) % FROM.length])));
+  const short = pairs.filter(([{ endUs }, { startUs, enter }]) => enter.lengthUs === 0.5 * S && !(ci && /black|white/.test(enter.kind))
+    && ((endUs === momentOf(BACK[0]) && startUs === momentOf(BACK[1])) || (endUs === startUs && enter.kind === 'wipe'))).flat();
+  const canvas = { width: 320, height: 192, fps: 30 };
+  // Each pair of one film, and of two.
+  const films = [
+    ['one film', ['gone-1.mp4'], (parts) => ({ parts })],
+    ['two films', ['gone-1.mp4', 'gone-2.mp4'], (parts) => ({ canvas, parts: parts.map((part, i) => ({ ...part, file: 1 + (Math.ceil(i / 2) % 2) })) })],
+  ];
+  const seen = {}; // in which way how many pictures have any of it
+  const look = (what, all, least) => {
+    said(what, all);
+    assert.ok(all.length >= least, `${what}: ${all.length}`);
+    const of = all.filter(({ left }) => left > 0.03);
+    if (of.length > 0) seen[what] = `${of.length} of ${all.length}, ${JSON.stringify(of.reduce((a, b) => (b.left > a.left ? b : a)))}`;
+  };
+  for (const [what, names, editOf] of films) {
+    const edit = editOf(pairs.flat());
+    // In CI each way has only one of the two.
+    const isOne = names.length === 1;
+    for (const by of ci ? [isOne ? 'browser' : 'inside'] : ['browser', 'inside']) {
+      const data = await page.run(async (by, names, edit) => {
+        const medias = await Promise.all(names.map((name) => open(by, name)));
+        const all = medias.length === 1 ? medias[0] : engines[by].join({ 1: medias[0], 2: medias[1] });
+        return base64((await all.export(edit, { copy: 'never', videoBitRate: 6e6 })).file);
+      }, by, names, edit);
+      await writeFile(join(dir, 'gone-out.mp4'), Buffer.from(data, 'base64'));
+      look(`${what}, exported by ${by}`, (await leftIn('gone-out.mp4')).map((one, n) => ({ n, ...one })), 1500);
+    }
+    const numbers = entersOf(edit, { fpsNum: 30, fpsDen: 1 }).flatMap(({ first, end }) => (ci ? [(first + end) / 2 - 1, (first + end) / 2] : [first, (first + end) / 2 - 1, (first + end) / 2, end - 1]));
+    assert.ok(numbers.length >= 2 * pairs.length, `${numbers.length}`);
+    for (const [by, on] of SEEN) {
+      if (ci && isOne === (by === 'filters')) continue;
+      const shown = await (await on()).run(async (by, names, edit, numbers, short) => {
+        const medias = await Promise.all(names.map((name) => open(by, name)));
+        const film = medias.length === 1 ? medias[0] : engines[by].join({ 1: medias[0], 2: medias[1] });
+        const all = [];
+        for (const n of numbers) all.push({ n, ...left(pixels(await film.frame(((n + 0.5) * 1e6) / 30, { edit, maxWidth: 320, maxHeight: 320 }))) });
+        await film.play(short, { maxWidth: 320, maxHeight: 320, onPicture: (picture, us) => all.push({ played: us, ...left(pixels(picture)) }) }).done;
+        return all;
+      }, by, names, edit, numbers, editOf(short));
+      look(`${what}, single, ${by}`, shown.slice(0, numbers.length), numbers.length);
+      look(`${what}, played, ${by}`, shown.slice(numbers.length), 20);
+    }
+  }
+  // Where the rest of the film is copied, and in a GIF.
+  const enter = { kind: 'dissolve', lengthUs: 0.5 * S };
+  const parts = [{ startUs: 0, endUs: momentOf(91) }, { startUs: momentOf(137), endUs: momentOf(169), enter }, { startUs: momentOf(215), endUs: momentOf(306), enter: { ...enter, kind: 'push' } }];
+  assert.equal((await exported('gone-1.mp4', { parts }, 'gone-out.mp4')).patch, true);
+  await exported('gone-1.mp4', { parts }, 'gone-out.gif', { format: 'gif', longSide: 320, fps: 15 });
+  look('partly copied', (await leftInAll('gone-out.mp4')).map((one, n) => ({ n, ...one })), 200);
+  look('a GIF', (await leftIn('gone-out.gif')).map((one, n) => ({ n, ...one })), 100);
+  assert.deepEqual(seen, {});
+});
+
+test('the picture that stays in a transition is covered as it is in its part, however long the file has it on screen', async () => {
   await odd();
   // The part that comes begins while the third picture is on screen, for which the cover holds that was over before.
   const parts = [{ startUs: 2.5 * S, endUs: 5 * S }, { startUs: 1.5 * S, endUs: 4 * S, enter: { kind: 'dissolve', lengthUs: 1.8 * S } }];
@@ -708,8 +797,8 @@ test('the covers of a picture that is there already can change', async () => {
   }
 });
 
-test('what a transition shows of a film before a part begins and after it ends is covered as the part is there', async () => {
-  // The colours are in every picture, and the covers go no further than what the parts show.
+test('covers that go no further than what the parts show leave nothing bare in a transition between them', async () => {
+  // The colours are in every picture.
   await film('always.mkv', { first: 0, last: 74 });
   await exported('always.mkv', {}, 'always.mp4', { copy: 'never', videoBitRate: 12e6 });
   const ci = Boolean(process.env.COVERS_CI);
@@ -718,7 +807,7 @@ test('what a transition shows of a film before a part begins and after it ends i
       parts: [{ startUs: 0.4 * S, endUs: 1.2 * S, speed }, { startUs: 1.8 * S, endUs: 2.6 * S, enter: { kind: 'dissolve', lengthUs: 0.4 * S } }],
       covers: [coverOf(0, { startUs: 0.4 * S, endUs: 1.2 * S, look: 'plain' }), coverOf(0, { startUs: 1.8 * S, endUs: 2.6 * S, look: 'blur' })],
     };
-    const out = `beyond-${speed}.mp4`;
+    const out = `bare-beyond-${speed}.mp4`;
     await exported('always.mp4', edit, out, { copy: 'never', ...(ci && { shortSide: 240 }), videoBitRate: 8e6 });
     const all = await leftIn(out);
     said(`${name}, exported`, all);

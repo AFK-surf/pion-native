@@ -17,7 +17,7 @@ import { dirtyIntervalsOf, planPatch } from '../src/patch.js';
 import { COPY, CUT, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { copyPictures, transcode } from '../src/transcode.js';
-import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, coversBeyond, cubicOf, editedSize, entersOf, fadedTo, flipped, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
+import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { Duck, DUCK_WARMUP_SPANS_US, heard, Mix, mixFor } from '../src/mix.js';
 import { biquadCoeffs, LOUDNESS_RATE, LoudnessMeter } from '../src/loudness.js';
@@ -1236,35 +1236,44 @@ test('each frame of a transition is one step on', () => {
   assert.deepEqual(steps('dissolve', 'right', 'isLater'), [false, false, false, false, false, true, true, true, true, true]);
 });
 
-test('beside a transition goes what lies beyond the ends of its parts', () => {
-  const beside = (edit, from) => besideOf(edit, JOINED, from).map(({ first, end, part }) => [first, end, part.startUs / S, part.endUs / S]);
-  assert.deepEqual(beside(meeting(DISSOLVE)), [[25, 30, 0.2, 0.4], [30, 35, 1.2, 1.4]]);
-  assert.deepEqual(beside(meeting(DISSOLVE), 27), [[27, 30, 0.28, 0.4], [30, 35, 1.2, 1.4]]);
-  assert.deepEqual(beside(meeting(DISSOLVE), 32), [[32, 35, 1.28, 1.4]]);
+test('beside a transition stays the picture with which its parts begin and end', () => {
+  // Pictures of 40 ms: the one that is there, and the frames that it is for.
+  const beside = (edit, from, pictureUs = 40_000) => besideOf(edit, JOINED, from).map(({ first, end, part }) => {
+    assert.deepEqual([part.endUs - part.startUs, part.untilUs - part.startUs, part.speed, part.fromUs], [(end - first) * 40_000, 1, 1, undefined]);
+    return [first, end, Math.floor(part.startUs / pictureUs)];
+  });
+  assert.deepEqual(beside(meeting(DISSOLVE)), [[25, 30, 10], [30, 35, 29]]);
+  assert.deepEqual(beside(meeting(DISSOLVE), 27), [[27, 30, 10], [30, 35, 29]]);
+  assert.deepEqual(beside(meeting(DISSOLVE), 32), [[32, 35, 29]]);
   assert.deepEqual(beside(meeting(DISSOLVE), 35), []);
-  assert.deepEqual(beside(meeting({ kind: 'black', lengthUs: 0.4 * S })), []);
-  // Before the file begins, and at the speeds of the parts: 0.6 s of the first at half speed are 30 frames too.
-  assert.deepEqual(beside(meeting(DISSOLVE, { startUs: 0.1 * S, speed: 2 }, { endUs: 0.6 * S, speed: 0.5 })), [[25, 30, -0.3, 0.1], [30, 35, 0.6, 0.7]]);
-  // Never what the part beside it plays of the same file, or a film that was only cut in two shows nothing of it.
-  const reach = (first, second) => besideOf(meeting(DISSOLVE, second, first), JOINED).map(({ part }) => [part.startUs, part.fromUs, part.untilUs, part.endUs].map((us) => us && us / S));
-  assert.deepEqual(reach({}, { startUs: 1.2 * S, endUs: 2.4 * S }), [[1, 1.2, 1.200001, 1.2], [1.2, undefined, 1.2, 1.4]]);
-  assert.deepEqual(reach({}, { startUs: 1.3 * S, endUs: 2.5 * S }), [[1.1, 1.2, 1.3, 1.3], [1.2, undefined, 1.3, 1.4]]);
-  assert.deepEqual(reach({}, { startUs: 2 * S, endUs: 3.2 * S }), [[1.8, 1.8, 2, 2], [1.2, undefined, 1.4, 1.4]]);
-  assert.deepEqual(reach({ startUs: 2 * S, endUs: 3.2 * S }, { startUs: 0.8 * S, endUs: 2 * S }), [[0.6, undefined, undefined, 0.8], [3.2, undefined, undefined, 3.4]]);
-  // The fades of a part end with it, those of the whole do not.
+  for (const kind of ['black', 'white']) assert.deepEqual(beside(meeting({ kind, lengthUs: 0.4 * S })), []);
+  // At other speeds it is the last of those that the first frame has, and that of the last one.
+  assert.deepEqual(beside(meeting(DISSOLVE, { startUs: 0.1 * S, speed: 2 }, { endUs: 0.6 * S, speed: 0.5 })), [[25, 30, 3], [30, 35, 14]]);
+  // Never one of those that were cut out, however near they are: here 12 to 14, none, and nothing beyond what is played first or last.
+  assert.deepEqual(beside(meeting(DISSOLVE, { startUs: 0.6 * S, endUs: 1.8 * S }, { endUs: 0.48 * S })).map(([, , n]) => n), [15, 11]);
+  assert.deepEqual(beside(meeting(DISSOLVE, { startUs: 1.2 * S, endUs: 2.4 * S })).map(([, , n]) => n), [30, 29]);
+  assert.deepEqual(beside(meeting(DISSOLVE, { startUs: 0, endUs: 1.2 * S }, { startUs: 7.8 * S, endUs: 9 * S })).map(([, , n]) => n), [0, 224]);
+  // The times of files are rounded: the first picture of the part that comes may begin a little later than it, and the first that was cut out a little
+  // before the end of the other. Neither shows that of what was cut out, as they do not by themselves.
+  for (const off of [-400, 400]) {
+    const edit = meeting(DISSOLVE, { startUs: 2 * S - off, endUs: 3.2 * S }, { endUs: 1.2 * S - off });
+    const [comes, goes] = besideOf(edit, JOINED).map(({ part }) => part.startUs);
+    assert.ok(comes >= 2 * S && comes < 2.04 * S && goes >= 1.16 * S && goes < 1.2 * S, `${off}: ${comes}, ${goes}`);
+    assert.deepEqual([comes, goes], [30, 29].map((number) => shownAt(edit, JOINED, number * 40_000 + 1).us));
+  }
+  // The fades of a part do not darken it, those of the whole do.
   const { fadeOutUs, parts } = besideEdit(meeting(DISSOLVE, { fadeOutUs: S }, { fadeInUs: S }));
   assert.deepEqual([fadeOutUs, ...parts.map((part) => part.fadeInUs + part.fadeOutUs)], [0, 0, 0]);
 
-  // A single one shows the picture that is played there; pictures of 40 ms.
-  const single = (edit, number, duration = 9 * S) => {
-    const at = besideAt(edit, JOINED, number, () => duration);
+  // A single frame has the same one.
+  const single = (edit, number) => {
+    const at = besideAt(edit, JOINED, number);
     return at && at.shown && [at.shown.part.startUs, Math.floor(at.shown.us / 40_000)];
   };
-  assert.deepEqual([24, 25, 29, 30, 34, 35].map((number) => single(meeting(DISSOLVE), number)), [null, [0.4 * S, 5], [0.4 * S, 9], [0, 30], [0, 34], null]);
-  assert.deepEqual([25, 34].map((number) => single(meeting(DISSOLVE, { startUs: 0.1 * S }), number, 1.3 * S)), [[0.1 * S, 0], [0, 32]]);
+  assert.deepEqual([24, 25, 29, 30, 34, 35].map((number) => single(meeting(DISSOLVE), number)), [null, [0.4 * S, 10], [0.4 * S, 10], [0, 29], [0, 29], null]);
   const inOne = meeting(DISSOLVE, { startUs: 1.2 * S, endUs: 2.4 * S });
   assert.deepEqual([25, 29, 30, 34].map((number) => single(inOne, number)), [[1.2 * S, 30], [1.2 * S, 30], [0, 29], [0, 29]]);
-  assert.equal(besideAt(meeting({ kind: 'white', lengthUs: 0.4 * S }), JOINED, 26, () => S).shown, null);
+  for (const kind of ['black', 'white']) for (const number of [26, 33]) assert.equal(besideAt(meeting({ kind, lengthUs: 0.4 * S }), JOINED, number).shown, null);
 });
 
 test('a fade begins with the frame that its part begins with, also where the cut lies in the middle of one', () => {
@@ -3067,40 +3076,13 @@ test('nothing of what a cover has is left in the picture as it is stored, howeve
   }
 });
 
-test('a cover holds for whatever is on screen in any of its time, and in a transition as at the end of the part', () => {
-  const size = { fpsNum: 25, fpsDen: 1 };
+test('a cover holds for whatever is on screen in any of its time', () => {
   const [early, late, other] = [{ ...COVER, startUs: S, endUs: 2 * S }, { ...COVER, startUs: 6 * S, endUs: 6.2 * S }, { ...COVER, startUs: 3 * S, endUs: 4 * S }];
-  const cut = { parts: [{ startUs: 0.5 * S, endUs: 1.9 * S }, { startUs: 6.1 * S, endUs: 8 * S, enter: { kind: 'dissolve', lengthUs: S } }] };
-  const edit = complete({ ...cut, covers: [early, late, other] }, 9 * S);
-  const starts = (covers) => covers.map(({ x, startUs, endUs }) => [x, startUs, endUs]);
+  const edit = complete({ parts: [{ startUs: 0.5 * S, endUs: 1.9 * S }, { startUs: 6.1 * S, endUs: 8 * S }], covers: [early, late, other] }, 9 * S);
   for (const [fromUs, untilUs, n] of [[0, S, 0], [0, S + 1, 1], [2 * S - 1, 3 * S, 1], [2 * S, 3 * S, 0], [2 * S - 1, 3 * S + 1, 2], [0, 9 * S, 3]]) {
     assert.equal(coversAt(edit, edit.parts[0], { fromUs, untilUs }).length, n, `${fromUs} to ${untilUs}`);
   }
   assert.deepEqual(coversAt(complete({}, 9 * S), edit.parts[0], { fromUs: 0, untilUs: S }), []);
-  // The first part ends covered and the second begins so. Whatever comes from behind the one and from before the other is as well,
-  // though the covers are over there or have not begun, and they are as they were for all else.
-  const FAR = Number.MAX_SAFE_INTEGER;
-  const beside = besideOf(edit, size);
-  const asked = [];
-  const withStay = (before, after) => ({ part, beyond }) => starts(coversBeyond(edit, part, beyond, (us) => {
-    asked.push(us);
-    return { fromUs: us - before, untilUs: us + after };
-  }).covers);
-  const due = [
-    [[0.1, S, 2 * S], [0.1, -FAR, 6.2 * S], [0.1, 3 * S, 4 * S]],
-    [[0.1, S, FAR], [0.1, 6 * S, 6.2 * S], [0.1, 3 * S, 4 * S]],
-  ];
-  assert.deepEqual(beside.map(withStay(0, 40_000)), due);
-  const cutAt = (1.4 * S) / 40_000;
-  assert.deepEqual([cutAt - 5, cutAt + 5].map((number) => besideAt(edit, size, number, () => 9 * S).shown).map(withStay(0, 40_000)), due);
-  assert.deepEqual(asked, [6.1 * S, 1.9 * S - 1, 6.1 * S, 1.9 * S - 1]); // the first moment of the one and the last of the other
-  // A picture that stays for long is on screen at the end of a part though its cover is over, or has yet to come.
-  assert.deepEqual(beside.map(withStay(2.2 * S, 1.2 * S)), [
-    [[0.1, S, 2 * S], [0.1, -FAR, 6.2 * S], [0.1, -FAR, 4 * S]],
-    [[0.1, S, FAR], [0.1, 6 * S, 6.2 * S], [0.1, 3 * S, FAR]],
-  ]);
-  // Without covers nobody is asked.
-  assert.ok(besideOf(complete(cut, 9 * S), size).every(({ part, beyond }) => coversBeyond(complete(cut, 9 * S), part, beyond, null) === part));
 });
 
 test('an edit with covers changes the pictures that they lie on, and copies the others', () => {

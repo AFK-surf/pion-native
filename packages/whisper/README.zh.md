@@ -149,7 +149,7 @@
 5. 下载一段声音。`jfk.wav` 是 11 秒的英语演讲：
 
    ```sh
-   curl -fLO --retry 5 https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.9.6/samples/jfk.wav
+   curl -fLO --retry 5 https://cdn.jsdelivr.net/gh/ggml-org/whisper.cpp@96ec4d9823e9d0211944172da35f9f29134af990/samples/jfk.wav
    ```
 
 6. 运行。第一次运行时，`pionc` 还会下载你这个系统用的引擎，也就是编译成库的 whisper.cpp，大约 1 MB，并核对它的 SHA-256；你的程序会下载要用的[模型](#模型)，试用的话 `tiny-q5_1`（32 MB）就够：

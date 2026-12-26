@@ -149,7 +149,7 @@ First, once for each computer:
 5. Load down something to hear. `jfk.wav` is 11 seconds of a speech in English:
 
    ```sh
-   curl -fLO --retry 5 https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.9.6/samples/jfk.wav
+   curl -fLO --retry 5 https://cdn.jsdelivr.net/gh/ggml-org/whisper.cpp@96ec4d9823e9d0211944172da35f9f29134af990/samples/jfk.wav
    ```
 
 6. Run it. The first time, `pionc` loads down the engine for your system, about 1 MB, and the program its [model](#models), 32 MB. `tiny-q5_1` is enough to try:

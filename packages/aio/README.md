@@ -318,8 +318,11 @@ try it:
   for a hundred times as long, then it tries again. On macOS nothing can wait for a file but a thread: a small read and a small
   write are done at once, and go to one of the threads for files (32 at most) for as long as such a call was seen to wait; large
   ones, `sync` and `direct` always do.
-- Every task takes two mappings, of which Linux gives a process 65530 (`vm.max_map_count`): about 32,000 tasks. One too
-  many is refused with `Os(12)`. macOS has no such limit; 20,000 tasks at once were tried there.
+- A task has its stack from its first step to its last, so ten thousand that never wait need one, for all of them. Whoever
+  starts a task may let others go first, once 64 it started have not begun. Every stack takes two mappings, of which Linux
+  gives a process 65530 (`vm.max_map_count`): about 32,000 tasks that have begun. When the system has no memory for another
+  stack, a new task waits for that of one that ends, and until then `concurrent` answers `Os(12)`. macOS has no such limit;
+  20,000 tasks at once were tried there. Stacks that nobody needed for a while go back to the system, all but 64 of a thread.
 - A read or write of a file goes on to its end when its task is canceled, as with threads.
 - If io_uring itself fails, or on macOS the kqueue, the program ends: with io_uring the kernel may still be writing to
   what the tasks gave it, and without a kqueue no task could be told to go on.

@@ -59,7 +59,7 @@ static void fd_told(ring *r, const struct kevent *e, int32_t err) {
 }
 
 /* The kernel takes what is new and says what is there. `wait`: so long until something came, at most, in ns; 0 not at all. */
-static void sched_ask(sched *s, int64_t wait) {
+static void ring_ask(sched *s, int64_t wait) {
   ring *r = &s->r;
   struct kevent ev[TURN];
   s->unasked = 0;

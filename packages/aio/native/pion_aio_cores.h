@@ -335,8 +335,9 @@ static void seat_call(io_t *io, int hire) {
   }
   mu_unlock(&io->lock);
 }
-/* `waits`: this thread does nothing before it waits for `f`, so it is there for it sooner than one that is woken. */
-static void fresh_add(seat *v, fiber *f, int waits) {
+/* How many lie there now. `waits`: this thread does nothing before it waits for `f`, so it is there for it sooner than one
+ * that is woken. */
+static int32_t fresh_add(seat *v, fiber *f, int waits) {
   io_t *io = v->io;
   f->next = NULL;
 #ifdef PION_AIO_TESTING
@@ -348,11 +349,11 @@ static void fresh_add(seat *v, fiber *f, int waits) {
   else v->fresh = f;
   v->fresh_last = f;
   if (f->of->in->root != v) atomic_fetch_add(&f->of->in->root->away, 1);
-  atomic_fetch_add(&v->nfresh, 1);
+  int32_t n = atomic_fetch_add(&v->nfresh, 1) + 1;
   atomic_fetch_add_explicit(&v->moves, 1, memory_order_relaxed);
   atomic_fetch_add(&io->nfresh, 1); /* then look who sleeps; they do it the other way round */
   pthread_mutex_unlock(&v->mu);
-  if (waits) return;
+  if (waits) return 0;
   if (!atomic_load(&io->watched) && (atomic_load(&io->nhired) < atomic_load(&io->cores) - 1 || atomic_load(&io->nidle))) {
 #ifdef PION_AIO_TESTING
     atomic_fetch_add(&g_called, 1);
@@ -360,6 +361,7 @@ static void fresh_add(seat *v, fiber *f, int waits) {
     seat_call(io, 1);
   }
   HANDS(io, -1);
+  return n;
 }
 /* The one with the least to do, where that makes a difference. */
 static seat *seat_for(seat *v, const fiber *f) {

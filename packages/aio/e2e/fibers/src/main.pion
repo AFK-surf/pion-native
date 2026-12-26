@@ -476,10 +476,13 @@ fn crowd(io : aio::Io, w : World, cores : Int) -> Unit {
   for _ in 0..<3 {
     round(10000)
   }
+  // How many had a stack at once is different in every round. Those that nobody needs are given back within two seconds.
+  sleep_ms(w, 2500)
   let was = [used(0), used(1), used(2), used(3), used(4)]
   for _ in 0..<10 {
     round(10000)
   }
+  sleep_ms(w, 2500)
   let now = [used(0), used(1), used(2), used(3), used(4)]
   let said = "KB " + was[0].to_string() + " -> " + now[0].to_string() + ", MB of addresses " + was[1].to_string() + " -> " + now[1].to_string() + ", mappings " + was[2].to_string() + " -> " + now[2].to_string() + ", descriptors " + was[3].to_string() + " -> " + now[3].to_string() + ", threads " + now[4].to_string()
   io_println(w, "  " + said)

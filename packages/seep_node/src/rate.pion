@@ -77,24 +77,25 @@ fn Bucket::set_rate(self : Bucket, rate : Int64) -> Unit {
   self.clamp()
 }
 
-fn Bucket::clamp(self : Bucket) -> Unit {
-  let quarter = self.rate / 4L
-  let most = (if quarter < min_burst { min_burst } else { quarter }) * unit
+fn Bucket::clamped_level(self : Bucket, level : Int64) -> Int64 {
+  let most = (self.rate / 4L).max(min_burst) * unit
   let least = 0L - self.rate * max_debt_s * unit
-  if self.level > most { self.level = most }
-  if self.level < least { self.level = least }
+  level.clamp(least, most)
+}
+
+fn Bucket::clamp(self : Bucket) -> Unit {
+  self.level = self.clamped_level(self.level)
+}
+
+fn Bucket::level_at(self : Bucket, now_us : Int64) -> Int64 {
+  // Ten seconds is longer than any debt lasts.
+  let passed = (now_us - self.at_us.unwrap_or(now_us)).clamp(0L, 10L * unit)
+  self.clamped_level(self.level + self.rate * passed)
 }
 
 fn Bucket::refill(self : Bucket, now_us : Int64) -> Unit {
-  let since = match self.at_us {
-    Some(at) => now_us - at
-    None => 0L
-  }
+  self.level = self.level_at(now_us)
   self.at_us = Some(now_us)
-  // Longer than any debt lasts.
-  let passed = if since < 0L { 0L } else if since > 10L * unit { 10L * unit } else { since }
-  self.level = self.level + self.rate * passed
-  self.clamp()
 }
 
 fn Bucket::spend(self : Bucket, bytes : Int) -> Unit {
@@ -386,6 +387,25 @@ fn Lane::allowed(self : Lane, bucket : Bucket, message : Message, share : Int, n
   self.renew_breath(now_us)
   let floor = if now_us - self.breath_at_us >= breath_us { breath_bytes - self.breath_sent } else { 0 }
   if floor > most { floor } else { most }
+}
+
+///| When queued bytes can move. Allow about 20 ms of tokens to accumulate per wake.
+fn Lane::next_due_us(self : Lane, bucket : Bucket, now_us : Int64) -> Option[Int64] {
+  guard self.size > 0 && self.next() is Some(message) && message.left > 0 else { return None }
+  if !message.is_piece || !bucket.is_limited() || self.size > max_held || bucket.at_us.is_none() {
+    return Some(now_us)
+  }
+  let urgent = self.is_urgent()
+  let debt = if urgent { bucket.rate * max_debt_s * unit } else { 0L }
+  let step = (bucket.rate / 50L).clamp(1L, quantum.to_int64()).to_int()
+  let need = message.left.min(step).to_int64() * unit - bucket.level_at(now_us) - debt
+  let mut due = now_us + (need.max(0L) + bucket.rate - 1L) / bucket.rate
+  let breath_base = if self.breath_sent >= breath_bytes { now_us } else { self.breath_at_us }
+  due = due.min(breath_base + breath_us)
+  if urgent && self.is_incoming {
+    due = due.min(self.urgent_since.unwrap_or(now_us) + patience_us)
+  }
+  Some(due.max(now_us))
 }
 
 ///| The bytes that may leave now, none if there are none. `Lane::moved` says how many did.

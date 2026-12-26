@@ -1327,3 +1327,26 @@ test "registering an inbound peer reuses its connection for another group" (w : 
     "both groups use the same connection")
   for node in [a, b] { node.close(w, now_us()) }
 }
+
+test "an idle hosted group wakes again when its tick budget runs out" (w : World) {
+  let domain = test_domain()
+  let id = make_identity(domain, 6800)
+  let (roster, keys) = make_group(domain, id, make_identity(domain, 6801), 6802)
+  let node = bind_node(w, id, ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, 6803)
+  let mut ticks = 0
+  let host = GroupHost::{
+    handle: fn(_) { false },
+    tick: fn() { ticks = ticks + 1; ticks < 17 },
+    take_events: fn() { [] },
+    caught_up: fn() { () },
+  }
+  let _ = ok(node.add_hosted_group(GroupConfig::{ domain, identity: id, roster, keys }, dstate_sync::SyncStore::new(), host))
+  let now = now_us()
+  ok(node.poll(w, now))
+  expect(ticks == 8 && node.next_timeout_us() == Some(0L), "the first busy poll did not reschedule")
+  ok(node.poll(w, now))
+  expect(ticks == 16 && node.next_timeout_us() == Some(0L), "the second busy poll did not reschedule")
+  ok(node.poll(w, now))
+  expect(ticks == 17 && node.next_timeout_us() is None, "an idle host kept scheduling polls")
+  node.close(w, now)
+}

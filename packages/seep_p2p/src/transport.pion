@@ -12,6 +12,7 @@ let probe_min_interval_us : Int64 = 10000000L
 ///| A call gives one datagram on some systems and a batch on others, so counting calls instead would
 ///| cap a host that polls once per frame at a few hundred KiB/s.
 let max_datagrams_per_poll : Int = 512
+let tx_buffer_bytes : Int = 2048 * udp::BATCH_SIZE
 
 ///| Errors returned by `NetDriver`.
 pub enum NetError {
@@ -106,7 +107,11 @@ pub struct NetDriver {
   priv endpoint : seep_quic::Endpoint
   priv entropy : dyn quic::EntropySource
   priv socket : udp::UdpSocket
+  priv socket_ipv4 : Bool
   priv recv : udp::RecvBuffers
+  priv tx_batch : udp::TxBatch
+  priv tx_buf : Bytes
+  priv tx_pending : Array[udp::Transmit]
   priv monitor : netwatch::NetMonitor
   priv secret : seep_quic::SecretKey
   priv relay_trust : RelayTrustMode
@@ -132,6 +137,7 @@ pub fn NetDriver::bind(
     Ok(s) => s
     Err(_) => return Err(NetError::Bind("failed to bind UDP socket"))
   }
+  let _ = socket.set_apple_fast_path(true)
   let monitor = match netwatch::NetMonitor::open() {
     Ok(m) => m
     Err(_) => {
@@ -139,7 +145,13 @@ pub fn NetDriver::bind(
       return Err(NetError::Bind("failed to open network monitor"))
     }
   }
-  let endpoint = match seep_quic::Endpoint::new(config.endpoint, entropy) {
+  // UDP sets Dont Fragment at bind time. Probe only when the socket could set it.
+  let endpoint_config = if socket.may_fragment() is Ok(false) {
+    config.endpoint
+  } else {
+    seep_quic::EndpointConfig::{ ..config.endpoint, mtu_discovery_limit: 0 }
+  }
+  let endpoint = match seep_quic::Endpoint::new(endpoint_config, entropy) {
     Ok(ep) => ep
     Err(e) => {
       let _ = monitor.close()
@@ -186,7 +198,11 @@ pub fn NetDriver::bind(
     endpoint,
     entropy,
     socket,
+    socket_ipv4: bind_addr.is_ipv4(),
     recv: udp::RecvBuffers::new(32, 2048),
+    tx_batch: udp::TxBatch::new(),
+    tx_buf: Bytes::new(tx_buffer_bytes),
+    tx_pending: [],
     monitor,
     secret: config.endpoint.secret,
     relay_trust: config.relay_trust,
@@ -410,7 +426,7 @@ pub fn NetDriver::poll(self : NetDriver, w : World, now_us : Int64) -> Array[Net
     for i in 0..<count {
       let meta = self.recv.meta(i)
       if meta.truncated { continue }
-      if netaddr::SocketAddr::parse(meta.addr.to_string()) is Some(src) {
+      if net_addr(meta.addr) is Some(src) {
         let ecn = match meta.ecn {
           Some(e) => e.to_bits()
           None => 0
@@ -465,6 +481,33 @@ pub fn NetDriver::poll(self : NetDriver, w : World, now_us : Int64) -> Array[Net
   self.endpoint.flush(now_us)
   self.flush_outputs(w, now_us, events)
   events
+}
+
+///| Flush pending QUIC writes without waiting for the next receive poll.
+pub fn NetDriver::flush_tx(self : NetDriver, w : World, now_us : Int64) -> Array[NetEvent] {
+  let events : Array[NetEvent] = []
+  if !self.closed {
+    self.endpoint.flush(now_us)
+    self.flush_outputs(w, now_us, events)
+  }
+  events
+}
+
+///| Watch the transport socket without handing out a handle that can close it.
+pub fn NetDriver::register_poller(self : NetDriver, poller : udp::UdpPoller, token : Int, events : Int) -> Result[Unit, NetError] {
+  if self.closed { return Err(NetError::Closed) }
+  match poller.add(self.socket, token, events) {
+    Ok(()) => Ok(())
+    Err(e) => Err(NetError::Other(e.message()))
+  }
+}
+
+pub fn NetDriver::unregister_poller(self : NetDriver, poller : udp::UdpPoller) -> Result[Unit, NetError] {
+  if self.closed { return Err(NetError::Closed) }
+  match poller.remove(self.socket) {
+    Ok(()) => Ok(())
+    Err(e) => Err(NetError::Other(e.message()))
+  }
 }
 
 ///| Earliest monotonic microsecond deadline across QUIC, relays, and LAN beacon.
@@ -600,21 +643,58 @@ fn NetDriver::close_conn_streams(self : NetDriver, handle : UInt64, events : Arr
   self.conn_paths.remove(handle)
 }
 
+fn NetDriver::send_pending_udp(self : NetDriver, mut batch : udp::TxBatch) -> Unit {
+  if batch.count() == 0 { return }
+  // Retry only the unsent suffix. A bad destination or an oversized probe must
+  // not prevent the rest of the batch from being attempted.
+  let sent = match self.socket.send_batch(batch, self.tx_buf) {
+    Ok(count) => count
+    Err(udp::UdpError::WouldBlock) => self.tx_pending.length()
+    Err(_) => 0
+  }
+  for i in sent..<self.tx_pending.length() {
+    if self.socket.send(self.tx_pending[i]) is Err(udp::UdpError::WouldBlock) { break }
+  }
+  self.tx_pending.clear()
+  batch.clear()
+}
+
 fn NetDriver::flush_outputs(
   self : NetDriver,
   w : World,
   now_us : Int64,
   events : Array[NetEvent],
 ) -> Unit {
+  let mut batch = self.tx_batch
+  let mut offset = 0
   while self.endpoint.poll_output() is Some(out) {
     match out {
-      seep_quic::Output::Udp(dst, _ecn, payload) =>
-      if !self.udp_blocked {
-        if udp::SocketAddr::parse(dst.to_string()) is Some(udst) {
-          let _ = self.socket.send_to(udst, payload, 0, payload.length())
+      seep_quic::Output::Udp(dst, bits, payload) => {
+        if self.udp_blocked { continue }
+        let mut destination = udp_addr(dst)
+        if self.socket_ipv4 && destination.is_ipv6() {
+          guard destination.ip.to_ipv4_mapped() is Some(ip) else { continue }
+          destination = udp::SocketAddr::new(ip, destination.port)
+        }
+        let ecn = udp::EcnCodepoint::from_bits(bits)
+        let length = payload.length()
+        let packet = udp::Transmit::{ ..udp::Transmit::new(destination, payload), ecn }
+        if batch.count() == udp::BATCH_SIZE || length > self.tx_buf.length() - offset {
+          self.send_pending_udp(mut batch)
+          offset = 0
+        }
+        if length > self.tx_buf.length() {
+          let _ = self.socket.send(packet)
+        } else {
+          payload.blit_to(self.tx_buf, 0, offset, length)
+          let _ = batch.push(destination, offset, length, ecn?=ecn)
+          self.tx_pending.push(packet)
+          offset = offset + length
         }
       }
       seep_quic::Output::Relay(url, dst, payload) => {
+        self.send_pending_udp(mut batch)
+        offset = 0
         if self.relays.get(url) is Some(rc) {
           let _ = rc.send_datagram(now_us, dst, payload, self.entropy)
         } else if !self.closed {
@@ -676,4 +756,5 @@ fn NetDriver::flush_outputs(
       }
     }
   }
+  self.send_pending_udp(mut batch)
 }

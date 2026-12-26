@@ -4,6 +4,28 @@ import "netwatch"
 import "seep_lan"
 import "udp"
 
+fn net_ip(ip : udp::IpAddr) -> netaddr::IpAddr {
+  match ip {
+    udp::IpAddr::V4(bits) => netaddr::IpAddr::V4(netaddr::Ipv4Addr::{ bits: bits.to_int().to_uint() })
+    udp::IpAddr::V6(high, low) => netaddr::IpAddr::V6(netaddr::Ipv6Addr::{ high: high.to_uint64(), low: low.to_uint64() })
+  }
+}
+
+fn udp_ip(ip : netaddr::IpAddr) -> udp::IpAddr {
+  match ip {
+    netaddr::IpAddr::V4(v4) => udp::IpAddr::V4(v4.bits.to_int64())
+    netaddr::IpAddr::V6(v6) => udp::IpAddr::V6(v6.high.to_int64(), v6.low.to_int64())
+  }
+}
+
+fn net_addr(addr : udp::SocketAddr) -> Option[netaddr::SocketAddr] {
+  netaddr::SocketAddr::new(net_ip(addr.ip), addr.port.to_uint())
+}
+
+fn udp_addr(addr : netaddr::SocketAddr) -> udp::SocketAddr {
+  udp::SocketAddr::new(udp_ip(addr.ip()), addr.port().to_int())
+}
+
 let lan_beacon_group : udp::IpAddr = udp::IpAddr::v4(239, 255, 77, 83)
 let lan_beacon_default_port : Int = 41777
 
@@ -37,7 +59,8 @@ fn LanDriver::configure(self : LanDriver, addrs : Array[netaddr::SocketAddr]) ->
   guard self.socket is Some(sock) else { return }
   let next : Array[udp::IpAddr] = []
   for addr in addrs {
-    if udp::IpAddr::parse(addr.ip().to_string()) is Some(ip) && ip.is_ipv4() {
+    let ip = udp_ip(addr.ip())
+    if ip.is_ipv4() {
       if self.joined.contains(ip) || sock.join_multicast_v4(lan_beacon_group, ip).is_ok() {
         next.push(ip)
       }
@@ -77,9 +100,7 @@ fn LanDriver::poll(self : LanDriver, now_ms : Int64, out : Array[seep_lan::Beaco
       for i in 0..<n {
         let meta = self.recv.meta(i)
         if meta.truncated { continue }
-        if netaddr::IpAddr::parse(meta.addr.ip.to_string()) is Some(src_ip) {
-          self.beacon.handle_datagram(now_ms, src_ip, meta.addr.port, self.recv.payload_bytes(i))
-        }
+        self.beacon.handle_datagram(now_ms, net_ip(meta.addr.ip), meta.addr.port, self.recv.payload_bytes(i))
       }
     }
   }
@@ -93,9 +114,8 @@ fn LanDriver::poll(self : LanDriver, now_ms : Int64, out : Array[seep_lan::Beaco
         seep_lan::BeaconTarget::Broadcast => {
           let _ = sock.send_to(mcast_dst, tx.payload, 0, tx.payload.length())
         }
-        seep_lan::BeaconTarget::Unicast(ip, port) =>
-        if udp::IpAddr::parse(ip.to_string()) is Some(uip) {
-          let dst = udp::SocketAddr::new(uip, port)
+        seep_lan::BeaconTarget::Unicast(ip, port) => {
+          let dst = udp::SocketAddr::new(udp_ip(ip), port)
           let _ = sock.send_to(dst, tx.payload, 0, tx.payload.length())
         }
       }
@@ -136,8 +156,17 @@ fn collect_local_addrs(bound : udp::SocketAddr) -> Array[netaddr::SocketAddr] {
         }
       }
     }
-  } else if netaddr::SocketAddr::parse(bound.to_string()) is Some(address) {
+  } else if net_addr(bound) is Some(address) {
     addrs.push(address)
   }
   addrs
+}
+
+test "native and protocol addresses preserve IPv4, IPv6 and mapped IPv6" {
+  for text in ["192.0.2.255:65535", "[2001:db8:abcd:1234:feed:beef:8192:ffff]:443", "[::ffff:192.0.2.255]:1"] {
+    guard netaddr::SocketAddr::parse(text) is Some(addr) else { panic("invalid fixture") }
+    let native = udp_addr(addr)
+    guard net_addr(native) is Some(roundtrip) else { panic("invalid native port") }
+    assert(roundtrip.ip().eq(addr.ip()) && roundtrip.port() == addr.port(), text)
+  }
 }

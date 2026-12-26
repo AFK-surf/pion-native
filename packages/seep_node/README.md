@@ -83,3 +83,9 @@ change at any time, and a connection that moves to another path goes by the limi
   limit below 512 B/s is therefore not kept.
 - A limit for downloads holds back what the engine gets, which then asks for less. What it asked for
   already, at most 16 MiB, arrives as fast as the peer sends it, and waits in memory.
+
+## Changed behaviour
+
+| Version | Before | Now | What to change |
+| --- | --- | --- | --- |
+| 0.1.7 | Outbound data could wait for the next poll. Compaction rebuilt a second in-memory store. | Polls send pending writes before returning, and compaction verifies and writes one snapshot batch at a time. | Event loops can watch the transport with `register_poller` and use `next_timeout_us` for scheduled deadlines. |

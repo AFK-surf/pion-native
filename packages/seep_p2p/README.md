@@ -20,3 +20,9 @@ dependencies.
 
 Drive the network layer via `poll(w, now_us) -> Array[NetEvent]` and
 `apply(w, now_us, cmd) -> Result[Unit, NetError]`.
+
+## Changed behaviour
+
+| Version | Before | Now | What to change |
+| --- | --- | --- | --- |
+| 0.2.5 | QUIC datagrams were sent one at a time. | The driver batches datagrams, forwards ECN and enables the fast UDP path on Apple platforms. | An event loop can use `register_poller` and `unregister_poller` to watch the transport socket. Call `flush_tx` after writes to send without a receive poll. |

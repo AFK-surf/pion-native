@@ -202,7 +202,7 @@ const HEVC_LEVELS = [
  * raw stored dimensions, `latencyMode: 'quality'` (never drops frames to meet realtime VBV caps), inline parameter
  * sets (or HVCC + description normalized to Annex B), and a profile that never exceeds the source's own profile.
  */
-export async function bridgeEncoderFor(stream, config, { fps, bitRate, configs = null }) {
+export async function bridgeEncoderFor(stream, config, { fps, bitRate, minBitRate = 0, configs = null }) {
   if (typeof VideoEncoder === 'undefined') return null;
   const list = configs && configs.length > 0 ? configs : [config];
   if (stream.codec === 'hevc') {
@@ -221,7 +221,7 @@ export async function bridgeEncoderFor(stream, config, { fps, bitRate, configs =
     }
     const level = Math.max(minLevel, srcLevel);
     const levelCap = HEVC_LEVELS.find(([lv]) => lv >= level)?.[3] ?? 60_000_000;
-    const targetBitRate = Math.max(400_000, Math.min(levelCap, Math.round(bitRate * 1.25)));
+    const targetBitRate = Math.max(400_000, Math.min(levelCap, Math.max(Math.round(bitRate * 1.25), Math.round(minBitRate))));
     const candidates = [];
     if (parsed.length === 1 && parsed[0] !== null && srcLevel >= minLevel) candidates.push(parsed[0].codec);
     for (const c of [`hvc1.1.6.L${level}.B0`, `hvc1.1.6.L${level}.90`, `hvc1.1.6.H${level}.B0`]) {
@@ -269,7 +269,7 @@ export async function bridgeEncoderFor(stream, config, { fps, bitRate, configs =
     if (!candidates.includes(c)) candidates.push(c);
   }
   const levelCap = LEVELS.find(([lv]) => lv >= level)?.[3] ?? 50_000_000;
-  const targetBitRate = Math.max(400_000, Math.min(levelCap, Math.round(bitRate * 1.25)));
+  const targetBitRate = Math.max(400_000, Math.min(levelCap, Math.max(Math.round(bitRate * 1.25), Math.round(minBitRate))));
   for (const codec of candidates) {
     const cfg = {
       codec, width: stream.width, height: stream.height, framerate: fps, bitrate: targetBitRate,

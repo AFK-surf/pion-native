@@ -405,7 +405,7 @@ test('non-AAC-LC audio profiles fall back cleanly to audio re-encode while keepi
   assert.deepEqual((await beeps(out.path)).map((ms) => Math.round(ms / 10)), [10, 58, 106]);
 });
 
-test('audio with mid-run timestamp gaps bridges locally and late start / huge jumps fall back with distinct reasons', async () => {
+test('audio with mid-run timestamp gaps bridges locally, late start plans sound encode, and huge jumps fall back with a reason', async () => {
   const decodeMono = async (p) => {
     const { stdout } = await ffmpeg('-i', p, '-vn', '-ac', '1', '-ar', '48000', '-f', 'f32le', '-');
     return new Float32Array(stdout.buffer, stdout.byteOffset, stdout.byteLength / 4);
@@ -458,28 +458,30 @@ test('audio with mid-run timestamp gaps bridges locally and late start / huge ju
     assert.ok(Math.abs(off) <= 11, `mid-run gap drift at ${t}s: ${off.toFixed(2)}ms`);
   }
 
-  // 2. Audio starting +0.15 s after video while part 0 starts at 0: falls back with a specific reason and < 5 ms drift.
+  // 2. Audio starting +0.15 s after video while part 0 starts at 0: plan detects the late start up front
+  //    (sound: 'encode') and exports straight via COPY.PICTURES with fellBack: null and < 5 ms drift.
   await ffmpeg('-i', at('noise-base.mp4'), '-c', 'copy',
     '-bsf:a', 'setts=pts=PTS+7200:dts=PTS+7200',
     at('audio-late.mp4'));
   const lateParts = [[0, 1_440_000], [2_400_000, 3_840_000]];
   const lateCopy = await exported('audio-late.mp4', edit(lateParts));
   const lateFull = await exported('audio-late.mp4', edit(lateParts), { copy: 'never' });
-  assert.deepEqual([lateCopy.copied, lateFull.copied], [true, false]);
-  assert.match(String(lateCopy.fellBack), /first packet starts too late/);
+  assert.deepEqual([lateCopy.plan.copy.possible, lateCopy.plan.copy.sound], [true, 'encode']);
+  assert.deepEqual([lateCopy.copied, lateCopy.sound, lateCopy.fellBack, lateFull.copied], [true, 'encode', null, false]);
   const [lPcm, lfPcm] = [await decodeMono(lateCopy.path), await decodeMono(lateFull.path)];
   for (const t of [0.6, 1.1, 2.0]) {
     const off = lagMs(lfPcm, lPcm, t);
     assert.ok(Math.abs(off) < 5, `late-start audio drift at ${t}s: ${off.toFixed(2)}ms`);
   }
 
-  // 3. Huge (+2.5 s > 2 s cap) mid-run audio jump exceeds local-splice cap and surfaces its own reason in fellBack.
+  // 3. Huge (+2.5 s > 2 s cap) mid-run audio jump exceeds local-splice cap: plan detects it up front
+  //    (sound: 'encode') and exports straight via COPY.PICTURES without fallback.
   await ffmpeg('-i', at('noise-base.mp4'), '-c', 'copy',
     '-bsf:a', 'setts=pts=if(gt(PTS\\,33600)\\,PTS+120000\\,PTS):dts=if(gt(PTS\\,33600)\\,PTS+120000\\,PTS)',
     at('audio-huge-jump.mp4'));
   const hugeCopy = await exported('audio-huge-jump.mp4', edit([[0, 3_600_000]]));
-  assert.equal(hugeCopy.copied, true);
-  assert.match(String(hugeCopy.fellBack), /timestamp jump too large/);
+  assert.deepEqual([hugeCopy.plan.copy.possible, hugeCopy.plan.copy.sound], [true, 'encode']);
+  assert.deepEqual([hugeCopy.copied, hugeCopy.sound, hugeCopy.fellBack], [true, 'encode', null]);
 });
 
 test('an end may lie anywhere that needs no picture after it', async () => {

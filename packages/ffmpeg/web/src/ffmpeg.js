@@ -142,7 +142,7 @@ export class Ffmpeg {
   }
 
   withNumbers(numbers, f) {
-    return this.withBytes(new Uint8Array(BigInt64Array.from(numbers, (n) => BigInt(Math.round(n))).buffer), f);
+    return this.withBytes(new Uint8Array(BigInt64Array.from(numbers, (n) => (typeof n === 'bigint' ? n : BigInt(Math.round(n)))).buffer), f);
   }
 
   /** The buffer that the pointer cell names, copied and freed. */
@@ -204,6 +204,16 @@ export class Ffmpeg {
       error.input ??= o.parts[0].input ?? 0;
       throw error;
     }
+  }
+
+  /** Whether copying the sound of `runs` (`[{ readerIdx, startUs, endUs }]`) across `readers` will succeed in C. */
+  soundPlan(readers, runs, whole = false, byteBudget = -1) {
+    if (readers.length === 0 || runs.length === 0) return false;
+    const handles = readers.map((r) => r.handle);
+    const cells = runs.flatMap(({ readerIdx, startUs, endUs }) => [readerIdx, Math.round(startUs), Math.round(endUs)]);
+    return this.withNumbers(handles, (rp) =>
+      this.withNumbers(cells, (cp) =>
+        this.check(this.core._pion_ffmpeg_web_sound_plan(rp, readers.length, cp, runs.length, Number(whole), BigInt(Math.round(byteBudget)))))) === 1;
   }
 
   /** A GIF of `size` that goes into `output`, see native/pion_ffmpeg_web.h. */
@@ -325,6 +335,13 @@ class Reader {
   bytes(index, startUs, endUs) {
     const { ff } = this;
     const n = Number(ff.core._pion_ffmpeg_web_reader_bytes(this.handle, index, BigInt(Math.round(startUs)), BigInt(Math.round(endUs))));
+    return n < 0 ? null : n;
+  }
+
+  /** Byte size of a keyframe of stream `index` near `atUs` from the container index, or null if unindexed. */
+  keyframeBytes(index, atUs) {
+    const { ff } = this;
+    const n = Number(ff.core._pion_ffmpeg_web_reader_keyframe_bytes(this.handle, index, BigInt(Math.max(0, Math.round(atUs)))));
     return n < 0 ? null : n;
   }
 
@@ -599,6 +616,11 @@ class Job {
     const { ff } = this;
     this.check(ff.core._pion_ffmpeg_web_job_video_frames(this.handle, ff.cells));
     return { bridge: ff.cell(0), copied: ff.cell(1), muxed: ff.cell(2) };
+  }
+
+  /** Whether this copy job kept the input's sound without re-encoding it. */
+  soundCopied() {
+    return this.check(this.ff.core._pion_ffmpeg_web_job_sound_copied(this.handle)) === 1;
   }
 
   positionUs() {

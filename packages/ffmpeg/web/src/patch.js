@@ -2,7 +2,7 @@
 // per-part colour/zoom/tilt/fit/speed) and copies all untouched GOPs verbatim with identical colour tags.
 
 import { bridgeEncoderFor, bridgeRangeMatches, browserError, colorSpaceOf, decoderFor, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
-import { coveredSpans, isHevcBridgeWorthwhile, PICTURES, probeBridgeFullRange, probeHevcBridgeSpeedRatio, sameSar, smartFraming, soundStays, sourcesOf, usedSources, WHY } from './copy.js';
+import { coveredSpans, ENCODED_AUDIO_HEADROOM, estimateEncodedSpanBytes, isHevcBridgeWorthwhile, PICTURES, planSoundCopy, probeBridgeFullRange, probeHevcBridgeSpeedRatio, sameSar, smartFraming, soundStays, sourcesOf, UNINDEXED_COPY_HEADROOM, usedSources, WHY } from './copy.js';
 import { heldBy } from './cover.js';
 import { AUDIO_BIT_RATE, audioFilters, coversOf, editedSize, entersOf, frameStartUs, framesUntil, isSeen, jobParts, jobViews, lengthUs, OTHER_PRIMARIES, outputRate, oversOf, partPicturesStay, videoBitRate, videoFilters } from './edit.js';
 import { COPY, CUT, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, STEP } from './ffmpeg.js';
@@ -315,10 +315,14 @@ export async function planPatch(ff, given, baseRefusal = null) {
       const st = src.info.streams[src.info.video];
       return st.bitRate > 0 ? st.bitRate : (src.blob.size * 8e6) / src.info.durationUs;
     }));
-    const maxBitRate = Math.max(sourceBitRate, videoBitRate(size, true));
+    const fullBitRate = videoBitRate(size, true);
+    // Cap the partial re-encode bitrate floor so low-bitrate clips (e.g. screen recordings) neither inflate
+    // the encoder target nor over-report plan.copy.bytes far above the actual output size.
+    const patchFloor = Math.min(fullBitRate, Math.round(sourceBitRate * 2 + fullBitRate / 4));
     const enc = await bridgeEncoderFor(s0, used[0].config, {
       fps: rate0.fpsNum / rate0.fpsDen,
-      bitRate: maxBitRate,
+      bitRate: sourceBitRate,
+      minBitRate: patchFloor,
       configs: used.map((src) => src.config),
     });
     if (!enc) return no('codec');
@@ -355,7 +359,7 @@ export async function planPatch(ff, given, baseRefusal = null) {
     }
     if (picked !== enc) rememberGoodEncoder(enc, picked);
 
-    const keepSound = sound && sounds.length === 0 && soundStays(given, edit);
+    const keepSound = sound && sounds.length === 0 && soundStays(given, edit) && planSoundCopy(ff, runs, used, readers, joined, false);
     const copySound = !hasOutSound ? 'none' : keepSound ? 'copy' : 'encode';
     let bytes = null;
     let videoBytes = 0;
@@ -366,26 +370,83 @@ export async function planPatch(ff, given, baseRefusal = null) {
       const key = joined ? run.file : undefined;
       const src = byFile.get(key);
       const vb = readers.get(key).bytes(src.info.video, w.inStart, w.inEnd);
-      if (vb === null) { indexed = false; break; }
+      if (vb === null || vb < 0) { indexed = false; break; }
       videoBytes += vb;
     }
+    const encBitRate = picked.bitrate ?? Math.max(Math.round(sourceBitRate * 1.25), patchFloor);
+    let encVideoBytes = 0;
+    for (const span of dirtySpans) {
+      const spanUs = span.outEndUs - span.outStartUs;
+      let spanKf = null;
+      let spanSrcBytes = 0;
+      let spanSrcOk = true;
+      for (const run of runs) {
+        const oStart = Math.max(span.outStartUs, run.outStartUs);
+        const oEnd = Math.min(span.outEndUs, run.outEndUs);
+        if (oEnd <= oStart) continue;
+        const key = joined ? run.file : undefined;
+        const src = byFile.get(key);
+        const reader = readers.get(key);
+        const inStart = run.startUs + Math.round((oStart - run.outStartUs) * run.speed);
+        const inEnd = Math.min(run.endUs, run.startUs + Math.round((oEnd - run.outStartUs) * run.speed));
+        const kf = typeof reader.keyframeBytes === 'function' ? reader.keyframeBytes(src.info.video, inStart) : null;
+        if (kf !== null && kf > 0) spanKf = spanKf === null ? kf : Math.max(spanKf, kf);
+        if (spanSrcOk && inEnd > inStart) {
+          const sb = reader.bytes(src.info.video, inStart, inEnd);
+          if (sb === null || sb < 0) spanSrcOk = false;
+          else spanSrcBytes += Math.round(sb / Math.max(1, run.speed));
+        }
+      }
+      encVideoBytes += estimateEncodedSpanBytes({
+        spanUs,
+        encBitRate,
+        keyBytes: spanKf,
+        srcSpanBytes: spanSrcOk && spanSrcBytes > 0 ? spanSrcBytes : null,
+      });
+    }
     if (indexed) {
-      // (the encoder may take far more than a film of few bits needs, and does not: this is the most that it was seen to take)
-      videoBytes += Math.round((Math.min(picked.bitrate ?? maxBitRate, 2 * sourceBitRate + videoBitRate(size, true) / 4) * encodedUs) / 8e6);
+      videoBytes += encVideoBytes;
       if (copySound === 'copy') {
         for (const run of runs) {
           const key = joined ? run.file : undefined;
           const src = byFile.get(key);
           if (src.info.audio !== null) {
             const ab = readers.get(key).bytes(src.info.audio, run.startUs, run.endUs);
-            if (ab === null) { indexed = false; break; }
+            if (ab === null || ab < 0) { indexed = false; break; }
             audioBytes += ab;
           }
         }
       } else if (copySound === 'encode') {
-        audioBytes = Math.round((AUDIO_BIT_RATE * totalOutUs) / 8e6);
+        audioBytes = Math.round((AUDIO_BIT_RATE * ENCODED_AUDIO_HEADROOM * totalOutUs) / 8e6);
       }
       if (indexed) bytes = videoBytes + audioBytes + 1536;
+    }
+    if (!indexed) {
+      let estCopiedVideo = 0;
+      let estCopiedAudio = 0;
+      for (const w of cleanWindows) {
+        const run = runs[w.runIdx];
+        const key = joined ? run.file : undefined;
+        const src = byFile.get(key);
+        const vst = src.info.streams[src.info.video];
+        const vRate = vst.bitRate > 0 ? vst.bitRate : (src.blob.size * 8e6) / src.info.durationUs;
+        estCopiedVideo += Math.round((vRate * UNINDEXED_COPY_HEADROOM * (w.inEnd - w.inStart)) / 8e6);
+      }
+      if (copySound === 'copy') {
+        for (const run of runs) {
+          const key = joined ? run.file : undefined;
+          const src = byFile.get(key);
+          if (src.info.audio !== null) {
+            const vst = src.info.streams[src.info.video];
+            const ast = src.info.streams[src.info.audio];
+            const aRate = ast.bitRate > 0 ? ast.bitRate : (vst.bitRate > 0 ? AUDIO_BIT_RATE : 0);
+            estCopiedAudio += Math.round((aRate * (run.endUs - run.startUs)) / 8e6);
+          }
+        }
+      } else if (copySound === 'encode') {
+        estCopiedAudio = Math.round((AUDIO_BIT_RATE * ENCODED_AUDIO_HEADROOM * totalOutUs) / 8e6);
+      }
+      bytes = estCopiedVideo + encVideoBytes + estCopiedAudio + 1536;
     }
 
     const srcCs = colorSpaceOf(s0);
@@ -631,7 +692,7 @@ async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, cod
     }
     return writtenCount;
   } catch (error) {
-    if (!signal?.aborted && error?.name !== 'AbortError') {
+    if (!signal?.aborted && error?.name !== 'AbortError' && !error?.fromAudio) {
       if (
         error?.outside === 'decode' ||
         error?.outside === 'encode' ||
@@ -765,29 +826,36 @@ export async function patchExport(ff, { file, plan, output, edit, size, copy, so
       return;
     }
     if (copyDone) return;
-    copying(() => job.setPatchAudioLimit(limitUs));
-    for (;;) {
-      const step = copying(() => job.step());
-      if (audioPipe !== null) await audioPipe.drain(copying);
-      const written = output.settle();
-      if (written) await raceStop(written);
-      const ready = job.settleInputs();
-      if (ready) await raceStop(ready);
-      checkCopy();
-      if (step === STEP.PAUSED) break;
-      if (step === STEP.PART) {
-        runIdx++;
-        if (runIdx < runs.length) {
-          configureRun(runIdx);
-          continue;
+    try {
+      copying(() => job.setPatchAudioLimit(limitUs));
+      for (;;) {
+        const step = copying(() => job.step());
+        if (audioPipe !== null) await audioPipe.drain(copying);
+        const written = output.settle();
+        if (written) await raceStop(written);
+        const ready = job.settleInputs();
+        if (ready) await raceStop(ready);
+        checkCopy();
+        if (step === STEP.PAUSED) break;
+        if (step === STEP.PART) {
+          runIdx++;
+          if (runIdx < runs.length) {
+            configureRun(runIdx);
+            continue;
+          }
+          break;
         }
-        break;
+        if (step === STEP.DONE) {
+          copyDone = true;
+          break;
+        }
+        await breathe();
       }
-      if (step === STEP.DONE) {
-        copyDone = true;
-        break;
-      }
-      await breathe();
+    } catch (error) {
+      // A COPY.PARTS audio-copy refusal during dirty-span interleaving must retry COPY.PICTURES,
+      // not be misclassified as a video copy failure by encodeDirtySpan's catch handler.
+      if (error?.copying && !error.videoCopyFailed) error.fromAudio = true;
+      throw error;
     }
   };
 
@@ -893,7 +961,8 @@ export async function patchExport(ff, { file, plan, output, edit, size, copy, so
       throw Object.assign(browserError('encode', new Error(msg)), { copying: true, videoCopyFailed: true });
     }
     onProgress?.(1);
-    const soundKind = !hasOutSound ? 'none' : copy === COPY.PICTURES ? 'encode' : 'copy';
+    const copiedSound = typeof job.soundCopied === 'function' ? job.soundCopied() : copy !== COPY.PICTURES;
+    const soundKind = !hasOutSound ? 'none' : copiedSound ? 'copy' : 'encode';
     return {
       memoryBytes: Math.max(peak, ff.memoryBytes), decodedBy: null, encodedBy: null, lengthUs: total,
       sound: soundKind,

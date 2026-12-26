@@ -253,7 +253,10 @@ after(async () => {
 
 async function runSingle(name, edit = {}, options = {}) {
   const { data, ...done } = await page.run(async (name, edit, options) => {
-    const media = await engine.open(await bytes(name));
+    const useFault = options.soundPlanBudget !== undefined;
+    const eng = useFault ? faulty() : engine;
+    if (useFault) eng.fail('exporter', { fault: 'sound-plan-budget', bytes: options.soundPlanBudget });
+    const media = await eng.open(await bytes(name));
     const soundMedias = [];
     try {
       const ovs = await Promise.all((options.overlaySpecs ?? []).map(async (s) => ({
@@ -262,7 +265,7 @@ async function runSingle(name, edit = {}, options = {}) {
       })));
       const sounds = [];
       for (const s of options.soundSpecs ?? []) {
-        const sm = await engine.open(await bytes(s.file));
+        const sm = await eng.open(await bytes(s.file));
         soundMedias.push(sm);
         sounds.push({ media: sm, atUs: s.atUs ?? 0, volume: s.volume ?? 0.5 });
       }
@@ -280,6 +283,7 @@ async function runSingle(name, edit = {}, options = {}) {
     } finally {
       for (const sm of soundMedias) await sm.close();
       await media.close();
+      if (useFault) await eng.close();
     }
   }, name, edit, options);
   const outName = `patch-out-${++outSeq}.mp4`;
@@ -1401,4 +1405,319 @@ test('patch export keeps partial re-encode when volume is raised up to 12 with o
   const { stderr } = await run('ffmpeg', ['-i', res.path, '-af', 'volumedetect', '-f', 'null', '-'], { encoding: 'utf8', maxBuffer: 1 << 24 });
   const maxDb = parseFloat(stderr.match(/max_volume:\s*(-?\d+\.\d+)\s*dB/)?.[1] ?? '0');
   assert.ok(maxDb > -6 && maxDb <= 0.1, `volume=10 patch export peak should be boosted and limited: ${maxDb} dB`);
+});
+
+let shortAudioReady = false;
+async function ensureShortAudioClip() {
+  if (shortAudioReady) return;
+  // 40 s 720p25 low-bitrate H.264 (~400 kbps, 2 s closed GOP) whose AAC track ends 6 s early (34 s).
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=25:d=40',
+    '-f', 'lavfi', '-i', 'aevalsrc=0.25*sin(2*PI*440*t):s=48000:c=stereo:d=34',
+    '-vf', 'format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-b:v', '400k', '-maxrate', '450k', '-bufsize', '800k',
+    '-g', '50', '-keyint_min', '50', '-sc_threshold', '0', '-bf', '0',
+    '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+    '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart',
+    at('short-audio-6s.mp4'),
+  );
+  shortAudioReady = true;
+}
+
+test('short-audio clip: moving the audio-short tail to the front and grading it stays a partial re-encode without falling back', async () => {
+  await ensureShortAudioClip();
+  for (const [label, splitUs] of [['tail-34-40', 34 * S], ['tail-32-40', 32 * S]]) {
+    const res = await runSingle('short-audio-6s.mp4', {
+      parts: [
+        { startUs: splitUs, endUs: 40 * S, brightness: 0.15 },
+        { startUs: 0, endUs: splitUs },
+      ],
+    });
+    assert.deepEqual(
+      [res.plan.copy.possible, res.plan.copy.patch, res.plan.copy.sound],
+      [true, true, 'encode'],
+      `${label} plan: ${JSON.stringify(res.plan.copy)}`,
+    );
+    assert.deepEqual(
+      [res.copied, res.patch, res.sound, res.fellBack],
+      [true, true, 'encode', null],
+      `${label} export: copied=${res.copied} patch=${res.patch} sound=${res.sound} fellBack=${res.fellBack} bytes=${res.bytes}`,
+    );
+    assert.ok(
+      res.bytes <= res.plan.copy.bytes,
+      `${label} actual bytes ${res.bytes} exceeded plan.copy.bytes ${res.plan.copy.bytes}`,
+    );
+    const { stderr } = await ffmpeg('-xerror', '-i', res.path, '-f', 'null', '-');
+    assert.equal(stderr.toString(), '', `${label} output had ffmpeg errors: ${stderr.toString()}`);
+    // Verify the moved tail keeps its silence gap and the following 34 s audio arrives at the expected offset.
+    const { stdout: probeOut } = await run('ffprobe', [
+      '-v', 'error', '-show_entries', 'stream=codec_type,duration', '-of', 'json', res.path,
+    ], { encoding: 'utf8' });
+    const streams = JSON.parse(probeOut).streams;
+    const vDur = parseFloat(streams.find((s) => s.codec_type === 'video')?.duration ?? '0');
+    const aDur = parseFloat(streams.find((s) => s.codec_type === 'audio')?.duration ?? '0');
+    assert.ok(Math.abs(vDur - 40) < 0.2, `${label} video duration=${vDur}`);
+    assert.ok(Math.abs(aDur - 40) < 0.3, `${label} audio duration=${aDur}`);
+  }
+  // Plain stream-copy reorder (no grading) also plans sound:'encode' up front and stays copy without fallback.
+  const plain = await runSingle('short-audio-6s.mp4', {
+    parts: [
+      { startUs: 34 * S, endUs: 40 * S },
+      { startUs: 0, endUs: 34 * S },
+    ],
+  });
+  assert.deepEqual(
+    [plain.plan.copy.possible, Boolean(plain.plan.copy.patch), plain.plan.copy.sound],
+    [true, false, 'encode'],
+    `plain-reorder plan: ${JSON.stringify(plain.plan.copy)}`,
+  );
+  assert.deepEqual(
+    [plain.copied, plain.patch, plain.sound, plain.fellBack],
+    [true, false, 'encode', null],
+    `plain-reorder export: copied=${plain.copied} patch=${plain.patch} sound=${plain.sound} fellBack=${plain.fellBack}`,
+  );
+  assert.ok(
+    plain.bytes <= plain.plan.copy.bytes,
+    `plain-reorder actual bytes ${plain.bytes} exceeded plan.copy.bytes ${plain.plan.copy.bytes}`,
+  );
+});
+
+test('short-audio clip: grading only the first 10 s never exceeds plan.copy.bytes under software encoding', async () => {
+  await ensureShortAudioClip();
+  for (const [label, options] of [['default-br', {}], ['capped-800k', { videoBitRate: 800_000 }]]) {
+    const res = await runSingle('short-audio-6s.mp4', {
+      parts: [
+        { startUs: 0, endUs: 10 * S, brightness: 0.15 },
+        { startUs: 10 * S, endUs: 40 * S },
+      ],
+    }, options);
+    assert.deepEqual(
+      [res.plan.copy.possible, res.plan.copy.patch, res.plan.copy.sound],
+      [true, true, 'encode'],
+      `first-10s (${label}) plan: ${JSON.stringify(res.plan.copy)}`,
+    );
+    assert.deepEqual(
+      [res.copied, res.patch, res.sound, res.fellBack],
+      [true, true, 'encode', null],
+      `first-10s (${label}) export: copied=${res.copied} patch=${res.patch} sound=${res.sound} fellBack=${res.fellBack}`,
+    );
+    assert.ok(
+      res.bytes <= res.plan.copy.bytes,
+      `first-10s (${label}) actual bytes ${res.bytes} exceeded plan.copy.bytes ${res.plan.copy.bytes}`,
+    );
+    assert.ok(
+      res.plan.copy.bytes < res.plan.bytes,
+      `first-10s (${label}) partial estimate ${res.plan.copy.bytes} should remain below full estimate ${res.plan.bytes}`,
+    );
+    const { stderr } = await ffmpeg('-xerror', '-i', res.path, '-f', 'null', '-');
+    assert.equal(stderr.toString(), '', `first-10s (${label}) output had ffmpeg errors: ${stderr.toString()}`);
+  }
+});
+
+/** Mulberry32 deterministic PRNG for reproducible randomized plan-vs-export tests. */
+function seededRng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Returns the list of MD5 payload hashes of all audio packets in `path`. */
+async function audioPacketHashes(path) {
+  const { stdout } = await run('ffprobe', [
+    '-v', 'error', '-select_streams', 'a:0', '-show_packets', '-show_data_hash', 'md5',
+    '-show_entries', 'packet=data_hash', '-of', 'csv=p=0', path,
+  ], { encoding: 'utf8', maxBuffer: 1 << 26 });
+  return stdout.trim().split('\n').map((s) => s.trim()).filter(Boolean);
+}
+
+test('plan() matches export() on seeded random edits across odd-audio clips', async () => {
+  // Build 8 small 12 s clips covering every audio-copy edge case (late start, 3 s gap, dense clicks,
+  // AAC-Main profile, unindexed short-audio MKV, MPEG-TS, and mismatched mono/44.1 kHz join).
+  await ffmpeg(
+    '-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=${FPS}:d=12`,
+    '-vf', 'format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '26', '-g', '50', '-keyint_min', '50', '-sc_threshold', '0', '-bf', '2',
+    '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+    at('odd-v.mp4'),
+  );
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'anoisesrc=d=12:r=48000:a=0.3:seed=1:c=pink',
+    '-af', 'tremolo=f=3:d=0.7,lowpass=f=6000', '-ac', '2', '-c:a', 'pcm_s16le', at('odd-n48.wav'),
+  );
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'anoisesrc=d=12:r=44100:a=0.3:seed=2:c=pink',
+    '-af', 'tremolo=f=3:d=0.7,lowpass=f=6000', '-ac', '1', '-c:a', 'pcm_s16le', at('odd-n44m.wav'),
+  );
+  await ffmpeg(
+    '-f', 'lavfi', '-i', "aevalsrc='if(lt(mod(t,0.017),0.0006),0.9*sin(2*PI*3700*t),0)':s=48000:d=12",
+    '-ac', '2', '-c:a', 'pcm_s16le', at('odd-clicks.wav'),
+  );
+  const aacArgs = ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart'];
+  await ffmpeg('-i', at('odd-v.mp4'), '-i', at('odd-n48.wav'), ...aacArgs, at('odd-full.mp4'));
+  await ffmpeg('-i', at('odd-v.mp4'), '-t', '8.2', '-i', at('odd-n48.wav'), ...aacArgs, at('odd-short.mp4'));
+  await ffmpeg('-i', at('odd-v.mp4'), '-itsoffset', (1024 / 48000 + 0.013).toFixed(6), '-i', at('odd-n48.wav'), ...aacArgs, '-t', '12', at('odd-late13.mp4'));
+  await ffmpeg('-i', at('odd-full.mp4'), '-c', 'copy', '-bsf:a', 'setts=pts=if(gt(PTS\\,240000)\\,PTS+144000\\,PTS):dts=if(gt(PTS\\,240000)\\,PTS+144000\\,PTS)', at('odd-gap3.mp4'));
+  await ffmpeg('-i', at('odd-v.mp4'), '-i', at('odd-clicks.wav'), ...aacArgs, at('odd-clicks.mp4'));
+  await ffmpeg('-i', at('odd-v.mp4'), '-i', at('odd-n44m.wav'), ...aacArgs, at('odd-mono44.mp4'));
+  await ffmpeg('-i', at('odd-short.mp4'), '-c', 'copy', at('odd-short.mkv'));
+  await ffmpeg('-i', at('odd-full.mp4'), '-c', 'copy', at('odd-full.mkv'));
+  await ffmpeg('-i', at('odd-full.mp4'), '-c', 'copy', '-movflags', '+frag_keyframe+empty_moov+default_base_moof', at('odd-full.frag.mp4'));
+  await ffmpeg('-i', at('odd-full.mp4'), '-c', 'copy', at('odd-full.ts'));
+  // Indexed MP4 with an 85 ms mid-run audio gap (4 AAC packets dropped at ~6 s): must stay sound:'copy' even under budget=0.
+  await ffmpeg('-i', at('odd-full.mp4'), '-map', '0', '-c', 'copy', '-bsf:a', "noise=drop='between(n\\,280\\,283)'", '-movflags', '+faststart', at('odd-hole85.mp4'));
+  // MKV whose audio runs 1 s past its 12 s video: end_copy() must not mistake the longer audio duration for truncation.
+  await ffmpeg('-f', 'lavfi', '-i', 'anoisesrc=d=13:r=48000:a=0.3:seed=4:c=pink', '-ac', '2', '-c:a', 'pcm_s16le', at('odd-n13.wav'));
+  await ffmpeg('-i', at('odd-v.mp4'), '-i', at('odd-n13.wav'), ...aacArgs, at('odd-longer-sound.mp4'));
+  await ffmpeg('-i', at('odd-longer-sound.mp4'), '-c', 'copy', at('odd-longer-sound.mkv'));
+  // Patch AAC-LC (0x11 0x90) -> AAC-Main (0x09 0x90) in esds to mirror odd-profile streams.
+  const fullBytes = Buffer.from(await readFile(at('odd-full.mp4')));
+  const esdsIdx = fullBytes.indexOf('esds');
+  assert.ok(esdsIdx >= 0, 'odd-full.mp4 must contain esds');
+  const ascIdx = fullBytes.indexOf(Buffer.from([0x11, 0x90]), esdsIdx);
+  assert.ok(ascIdx > esdsIdx && ascIdx - esdsIdx < 64, 'expected 48kHz stereo AAC-LC ASC in esds');
+  fullBytes[ascIdx] = 0x09;
+  await writeFile(at('odd-main.mp4'), fullBytes);
+
+  const hashSets = new Map();
+  const getHashes = async (name) => {
+    const key = name === 'odd-full.ts' || name === 'odd-full.mkv' || name === 'odd-full.frag.mp4' ? 'odd-full.mp4' : name;
+    if (!hashSets.has(key)) hashSets.set(key, new Set(await audioPacketHashes(at(key))));
+    return hashSets.get(key);
+  };
+
+  // Explicit regressions:
+  // 1) Indexed MP4 with an 85 ms mid-run audio gap stays sound:'copy' under both default budget and budget=0.
+  for (const budget of [-1, 0]) {
+    for (const [tag, edit] of [
+      ['cut-head', { parts: [{ startUs: 2 * S, endUs: 12 * S }] }],
+      ['patch-head', { parts: [{ startUs: 0, endUs: 2 * S, brightness: 0.15 }, { startUs: 2 * S, endUs: 12 * S }] }],
+    ]) {
+      const res = await runSingle('odd-hole85.mp4', edit, budget === 0 ? { soundPlanBudget: 0 } : {});
+      assert.deepEqual([res.plan.copy.possible, res.plan.copy.sound], [true, 'copy'], `odd-hole85 ${tag} budget=${budget} plan=${JSON.stringify(res.plan.copy)}`);
+      assert.deepEqual([res.copied, res.sound, res.fellBack], [true, 'copy', null], `odd-hole85 ${tag} budget=${budget} did=${JSON.stringify({ copied: res.copied, sound: res.sound, fellBack: res.fellBack })}`);
+    }
+  }
+  // 2) Unindexed MKV & fragmented MP4 with budget=0 jump to tail cleanly (1024-sample grid snap) and keep sound:'copy'.
+  for (const clip of ['odd-full.mkv', 'odd-full.frag.mp4']) {
+    for (const [tag, edit] of [
+      ['cut-head', { parts: [{ startUs: 2 * S, endUs: 12 * S }] }],
+      ['mid-cut', { parts: [{ startUs: 0, endUs: 4 * S }, { startUs: 8 * S, endUs: 12 * S }] }],
+      ['patch-head', { parts: [{ startUs: 0, endUs: 2 * S, brightness: 0.15 }, { startUs: 2 * S, endUs: 12 * S }] }],
+    ]) {
+      const res = await runSingle(clip, edit, { soundPlanBudget: 0 });
+      assert.deepEqual([res.plan.copy.possible, res.plan.copy.sound], [true, 'copy'], `${clip} ${tag} budget=0 plan=${JSON.stringify(res.plan.copy)}`);
+      assert.deepEqual([res.copied, res.sound, res.fellBack], [true, 'copy', null], `${clip} ${tag} budget=0 export`);
+      const outHashes = await audioPacketHashes(res.path);
+      const srcSet = await getHashes(clip);
+      const matched = outHashes.filter((h) => srcSet.has(h)).length;
+      assert.ok(matched / outHashes.length >= 0.8, `${clip} ${tag} budget=0 matched only ${matched}/${outHashes.length}`);
+    }
+  }
+  // 3) MKV whose audio is 1 s longer than its video copies without false truncation fallback.
+  for (const [tag, edit] of [
+    ['whole', { parts: [{ startUs: 0, endUs: 13 * S }] }],
+    ['cut-head', { parts: [{ startUs: 2 * S, endUs: 13 * S }] }],
+    ['patch-head', { parts: [{ startUs: 0, endUs: 2 * S, brightness: 0.15 }, { startUs: 2 * S, endUs: 13 * S }] }],
+  ]) {
+    const res = await runSingle('odd-longer-sound.mkv', edit, { soundPlanBudget: 0 });
+    assert.deepEqual([res.plan.copy.possible, res.plan.copy.sound], [true, 'copy'], `odd-longer-sound.mkv ${tag} plan=${JSON.stringify(res.plan.copy)}`);
+    assert.deepEqual([res.copied, res.sound, res.fellBack], [true, 'copy', null], `odd-longer-sound.mkv ${tag} export`);
+  }
+
+  const rng = seededRng(0x5152026);
+  const pick = (arr) => arr[Math.floor(rng() * arr.length)];
+  const randInt = (lo, hi) => lo + Math.floor(rng() * (hi - lo + 1));
+
+  // Fixed-seed randomized suite: single-file edits across all odd-audio fixtures (run at BOTH default 16 MiB
+  // budget and budget=0 to force unindexed tail-jump) + 4 multi-file joins.
+  const clips = ['odd-full.mp4', 'odd-full.mkv', 'odd-full.frag.mp4', 'odd-hole85.mp4', 'odd-late13.mp4', 'odd-gap3.mp4', 'odd-clicks.mp4', 'odd-short.mkv', 'odd-full.ts', 'odd-main.mp4', 'odd-mono44.mp4'];
+  const cases = [];
+  for (let i = 0; i < 22; i++) {
+    const clip = i < clips.length ? clips[i] : i < clips.length * 2 ? clips[i - clips.length] : pick(clips);
+    const kind = i < clips.length ? (i % 3) : randInt(0, 3);
+    let edit;
+    if (kind === 0) {
+      // Whole-file copy (exercises COPY_ALL on .ts / odd-main / odd-late13 / odd-gap3).
+      edit = { parts: [{ startUs: 0, endUs: 12 * S }] };
+    } else if (kind === 1) {
+      // Two-part cut/reorder with random keyframe or mid-GOP boundaries.
+      const a0 = pick([0, 2, 4]) * S + pick([0, 400_000]);
+      const a1 = Math.min(12 * S, a0 + randInt(3, 5) * S);
+      const b0 = pick([0, 2, 6, 8]) * S;
+      const b1 = Math.min(12 * S, b0 + randInt(3, 4) * S);
+      edit = { parts: [{ startUs: a0, endUs: a1 }, { startUs: b0, endUs: b1 }] };
+    } else if (kind === 2) {
+      // Partial re-encode (patch): one short graded part + one untouched part.
+      const cut = pick([2, 4]) * S;
+      edit = rng() < 0.5
+        ? { parts: [{ startUs: 0, endUs: cut, brightness: 0.15 }, { startUs: cut, endUs: 12 * S }] }
+        : { parts: [{ startUs: 12 * S - cut, endUs: 12 * S, brightness: 0.15 }, { startUs: 0, endUs: 12 * S - cut }] };
+    } else {
+      // Single interior cut starting at 0 or mid-clip.
+      const s = pick([0, 2 * S, 2_500_000, 4 * S]);
+      const e = Math.min(12 * S, s + randInt(5, 8) * S);
+      edit = { parts: [{ startUs: s, endUs: e }] };
+    }
+    cases.push({ label: `single#${i}:${clip}:k${kind}`, films: [clip], edit, soundPlanBudget: i >= clips.length ? 0 : undefined });
+  }
+  // Multi-file joins: compatible pair, mismatched sample-rate/channel pair, and odd-audio + clean pair.
+  for (const [j, [f1, f2]] of [
+    ['odd-full.mp4', 'odd-full.mp4'],
+    ['odd-full.mp4', 'odd-mono44.mp4'],
+    ['odd-late13.mp4', 'odd-full.mp4'],
+    ['odd-short.mkv', 'odd-full.mp4'],
+  ].entries()) {
+    const cut1 = pick([4, 6]) * S;
+    const cut2 = pick([4, 6]) * S;
+    const grade = j % 2 === 1;
+    cases.push({
+      label: `join#${j}:${f1}+${f2}`,
+      films: [f1, f2],
+      edit: {
+        parts: [
+          { file: 1, startUs: 0, endUs: cut1, ...(grade ? { brightness: 0.12 } : {}) },
+          { file: 2, startUs: 0, endUs: cut2 },
+        ],
+      },
+    });
+  }
+
+  let sawCopy = 0;
+  let sawEncode = 0;
+  let sawPatch = 0;
+  for (const c of cases) {
+    const opts = c.soundPlanBudget !== undefined ? { soundPlanBudget: c.soundPlanBudget } : {};
+    const res = c.films.length === 1 ? await runSingle(c.films[0], c.edit, opts) : await runJoined(c.films, c.edit);
+    const p = res.plan.copy;
+    assert.equal(res.copied, p.possible, `${c.label}: possible=${p.possible} vs copied=${res.copied} (because=${res.because}, fellBack=${res.fellBack})`);
+    assert.equal(res.patch, Boolean(p.patch), `${c.label}: plan.patch=${p.patch} vs export.patch=${res.patch}`);
+    assert.equal(res.sound, p.sound, `${c.label}: plan.sound=${p.sound} vs export.sound=${res.sound} (fellBack=${res.fellBack})`);
+    if (p.possible) {
+      assert.equal(res.encodedUs, p.encodedUs, `${c.label}: encodedUs ${res.encodedUs} vs ${p.encodedUs}`);
+      assert.equal(res.fellBack, null, `${c.label}: unexpected fallback: ${res.fellBack}`);
+      if (p.bytes != null) {
+        const limit = Math.max(Math.round(p.bytes * 1.05), p.bytes + 2048);
+        assert.ok(res.bytes <= limit, `${c.label}: actual ${res.bytes} B exceeded plan.copy.bytes ${p.bytes} B (+5% limit ${limit} B)`);
+      }
+      if (p.patch) sawPatch++;
+      // Verify output audio packets actually match what plan.copy.sound promised.
+      const outHashes = await audioPacketHashes(res.path);
+      assert.ok(outHashes.length > 0, `${c.label}: expected audio packets in output`);
+      const srcSets = await Promise.all(c.films.map(getHashes));
+      const matched = outHashes.filter((h) => srcSets.some((s) => s.has(h))).length;
+      const ratio = matched / outHashes.length;
+      if (p.sound === 'copy') {
+        sawCopy++;
+        assert.ok(ratio >= 0.5, `${c.label}: promised sound='copy' but only ${(ratio * 100).toFixed(1)}% (${matched}/${outHashes.length}) audio packets matched source`);
+      } else if (p.sound === 'encode') {
+        sawEncode++;
+        assert.ok(ratio <= 0.05, `${c.label}: promised sound='encode' but ${(ratio * 100).toFixed(1)}% (${matched}/${outHashes.length}) audio packets matched source`);
+      }
+    }
+  }
+  assert.ok(sawCopy >= 4 && sawEncode >= 6 && sawPatch >= 3, `expected coverage: sawCopy=${sawCopy} sawEncode=${sawEncode} sawPatch=${sawPatch}`);
 });

@@ -129,6 +129,8 @@
 
 右边的写法，以及后面的片段，都要放进一个返回 `Result[.., ffmpeg::FfmpegError]` 的函数里。
 
+`ffmpeg`、`ffprobe`、`ffplay` 的每一个选项在这里怎么写，或者为什么没有：[OPTIONS.zh.md](OPTIONS.zh.md)。
+
 `-filter_complex` 写在 `graph` 里，名字照旧：`[0:v]` 是第一个输入的画面，`[1:a:0]` 是第二个输入的第一条声音。`-map` 对应 `map`，`-vf` 对应 `filter`，`-af` 对应 `audio_filter`；编码器的选项写进 `VideoConfig.options` 和 `AudioConfig.options`，封装格式的选项写进 `WriterConfig.options`。滤镜要读的文件，必须列在 `files` 里，写完整路径。
 
 要显示进度、能中途取消，或者有几个输入和输出：

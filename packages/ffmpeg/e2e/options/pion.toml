@@ -1,0 +1,10 @@
+[package]
+name = "ffmpeg_e2e_options"
+version = "0.1.0"
+
+[dependencies]
+ffmpeg = { path = "../.." }
+
+# The system's FFmpeg, the one of the `ffmpeg` command that `compare.sh` compares with; it needs x264, x265 and libass.
+[link.dep.ffmpeg]
+prebuilt = "none"

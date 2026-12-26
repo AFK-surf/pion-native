@@ -3,6 +3,7 @@
 ///| For `aio` that comment has to say `Errors:` where a `Result` is returned, and `Buffer:` where a `Bytes` or `Buf` goes in
 ///| or out. Every Pion block in a README has to be a piece of a file that CI compiles. README.md and README.zh.md of each
 ///| package have to show the same headings, tables, examples and commands. Only text is read: FFmpeg need not be there.
+///| OPTIONS.md of `ffmpeg` needs a row for every option of the `ffmpeg` command and its sisters (options.pion).
 ///|
 ///|   pionc run packages/aio/e2e/docs                    # from the root of the repository: tells what does not match
 ///|   pionc run packages/aio/e2e/docs -- write           # writes every API.md anew
@@ -666,6 +667,9 @@ pub fn main(world : World) -> Int {
     check_readmes(world, p, "", wrong)
     for dir in p.folders {
       check_readmes(world, p, dir, wrong)
+    }
+    if p.name == "ffmpeg" {
+      check_options(world, p, wrong)
     }
     if wrong.length() == before {
       io_println(world, p.name + " docs: they match the code, " + n.to_string() + " public types, functions and constants")

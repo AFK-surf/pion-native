@@ -129,6 +129,8 @@ What `ffmpeg` does on the command line, and what does the same here. With [the s
 
 The Pion lines, here and below, go into a function that returns `Result[.., ffmpeg::FfmpegError]`.
 
+Every option of `ffmpeg`, `ffprobe` and `ffplay`, one by one, with what to write here or why it is missing: [OPTIONS.md](OPTIONS.md).
+
 `-filter_complex` is `graph`, with the same names: `[0:v]` is the video of the first input, `[1:a:0]` the first sound of the second. `-map` is `map`, `-vf` is `filter`, `-af` is `audio_filter`; options of an encoder go into `VideoConfig.options` and `AudioConfig.options`, those of a container into `WriterConfig.options`. A file that a filter reads has to be listed in `files`, with its full path.
 
 With progress and a way to cancel, and with several inputs and outputs:

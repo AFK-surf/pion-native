@@ -17,6 +17,8 @@
 - `PlaybackStatus`: `Paused | Playing | Buffering | Ended | Failed`.
 - `PlayerState`: snapshot returned by `Player::state()` (`status`, `position_us`, `duration_us`, `buffered_us`, `rate`, `volume`, `audio_track`, `subtitle_track`, `no_audio_device`, `dropped_frames`, `repeated_frames`, `error`).
 - `PictureResult`: `New(ffmpeg::VideoFrame) | Unchanged | Empty`.
+- `Picture`: zero-copy decoded video frame (`pts_us`, `duration_us`, `width`, `height`, `rgba : ImmBytes`).
+- `PictureImmResult`: `New(Picture) | Unchanged | Empty`.
 - `PlayerError`: `BadArg | Closed | NoMedia | Unsupported(String) | Media(ffmpeg::FfmpegError) | Stream(ffmpeg_stream::StreamError) | Audio(String) | Corrupt(Int64, String)`.
 
 ## Opening & Closing
@@ -40,6 +42,7 @@
 ## Polling (All Non-Blocking)
 
 - `Player::picture(self : Player, at_mono_us : Option[Int64] = None) -> PictureResult`
+- `Player::picture_imm(self : Player, at_mono_us : Option[Int64] = None) -> PictureImmResult` — zero-copy `ImmBytes` variant avoiding per-frame RGBA copies on the caller's thread.
 - `Player::subtitle(self : Player) -> Option[ffmpeg::Cue]`
 - `Player::state(self : Player) -> PlayerState`
 

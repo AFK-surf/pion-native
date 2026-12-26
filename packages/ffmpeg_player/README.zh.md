@@ -79,9 +79,9 @@
      let mut sum = 0L
      let mut most = 0L
      while true {
-       match p.picture() {
+       match p.picture_imm() {
          New(f) => {
-           // Here a window hands `f.rgba` (f.width x f.height) to the graphics card.
+           // Here a window hands `f.rgba` (`ImmBytes`, f.width x f.height) to the graphics card.
            let late = p.state().position_us - f.pts_us // how far the sound is ahead of this picture
            if pictures > 0 { // the first one is shown before the sound begins
              sum = sum + late
@@ -158,7 +158,7 @@
 
 ## 用在窗口里
 
-窗口每次画之前调一次 `picture`，拿到 `New` 就把 `f.rgba` 交给显卡。它从不等待，可以直接在窗口自己的线程里调，其他调用也一样。
+窗口每次画之前调一次 `picture_imm`，拿到 `New` 就把 `f.rgba`（零拷贝 `ImmBytes`，省去 4K 画面在主线程整份复制）交给显卡（只有在需要可变 `Bytes` 时才用 `picture`）。它从不等待，可以直接在窗口自己的线程里调，其他调用也一样。
 
 - **来晚的画面会跳过。** 解码或颜色转换跟不上实时播放（或窗口切走一段时间没调 `picture`）时，过期画面会在转 RGBA 前直接跳过；落后超过 300 毫秒时丢弃非参考帧；可跳转的输入（`File` / `Bytes`）落后超过 600 毫秒时会直接跳到当前已到时间的最新关键帧（绝不跳到未来的关键帧，保证声音不断、落后量大致不超过一组关键帧；`Feed` 走非参考帧丢弃加转换前跳过）。跳过的帧计入 `dropped_frames`，片尾最后一张画面始终保留。
 - **数据不够时**，`status` 是 `Buffering`，攒够 150 毫秒（`buffer_high_ms`）就自己接着放。有声音时只看声音缓冲，避免慢解码把声音拖停；纯画面流（`Feed` / `Stream`）缺画面时仍会进入 `Buffering`。

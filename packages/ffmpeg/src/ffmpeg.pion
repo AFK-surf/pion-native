@@ -307,8 +307,9 @@ pub fn has_protocol(name : String) -> Bool {
   rc == 1
 }
 
-/// Loads Cisco's OpenH264 from an absolute path, on Linux with an FFmpeg of `bundled/`; from then on its
-/// encoder `libopenh264` works in this process. `InvalidData` when the file is no OpenH264 of the version
+/// Uses Cisco's own OpenH264, from an absolute path, in place of the one built into the FFmpeg that comes along: that one
+/// has no patent licence from Cisco. On Linux only, and before anything was encoded with it; from then on the encoder
+/// `libopenh264` is Cisco's in this process. `InvalidData` when the file is no OpenH264 of the version
 /// FFmpeg was built for (2.7), even when another one was loaded before. Loading the same file again is fine; a
 /// second OpenH264 is an error, since the encoder would go on using the first. The package neither contains nor
 /// downloads it: see `bundled/README.md` for what Cisco's licence asks of a program that does.
@@ -1635,7 +1636,8 @@ pub struct VideoConfig {
   pub light : Option[Light]
   /// `yuv420p` and the like. Empty: 4:2:0 where the encoder has it, else its first one.
   pub pixel_format : String
-  /// Bits per second. 0 is the encoder's own default, very low for some (`mpeg4`: 200,000).
+  /// Bits per second. 0 is the encoder's own default, very low for some (`mpeg4`: 200,000). `libopenh264`, `h264_mf` and
+  /// `hevc_mf`, whose defaults do not go with the size of the picture, get a rate that does.
   pub bit_rate : Int64
   /// The file that `Writer::measure` wrote for the same pictures and configuration: this is then the second of two
   /// passes. Empty: there is one.

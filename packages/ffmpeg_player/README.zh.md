@@ -35,13 +35,13 @@
 
 ## 从这里开始
 
-先装好这些，每台电脑只要装一次。编译和运行都需要 FFmpeg 的库：
+先装好这些，每台电脑只要装一次。FFmpeg 不用装，包里自带：
 
 | 系统 | 要装什么 |
 | --- | --- |
-| Linux（Debian、Ubuntu） | `sudo apt update && sudo apt install git curl python3 build-essential procps libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev` |
-| macOS，arm64 | `xcode-select --install`，再 `brew install ffmpeg`（[Homebrew](https://brew.sh)） |
-| Windows，x86-64 | [MSYS2](https://www.msys2.org)，再在它的 UCRT64 窗口里运行 `pacman -S git python mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-ffmpeg`。还没有试过 |
+| Linux（Debian、Ubuntu） | `sudo apt update && sudo apt install git curl python3 build-essential procps` |
+| macOS，arm64 | `xcode-select --install` |
+| Windows，x86-64 | [MSYS2](https://www.msys2.org)，再在它的 UCRT64 窗口里运行 `pacman -S git python mingw-w64-ucrt-x86_64-gcc`。还没有试过 |
 
 1. 安装 [Pion](https://github.com/AFK-surf/pion)。它要先编译自己，大约一两分钟：
 
@@ -154,7 +154,7 @@
 
    这几个时间是按播放器自己的时钟算的，没有录下声音来核对。前面可能还有 FFmpeg 打印的 `Cannot load libcuda.so.1`：它找过 NVIDIA 显卡，没找到，就不用显卡解码，不影响播放。在 Mac 上可能会跳过几张画面：程序要求睡 5 毫秒，系统有时会让它睡久得多。真正的窗口不用睡，屏幕每次刷新时来取画面就行。
 
-想让程序自带 FFmpeg，用户什么都不用装：见 `ffmpeg` 的[安装和许可证](../ffmpeg/README.zh.md#安装和许可证)。
+你的用户也什么都不用装：编译出来的程序旁边就放着 FFmpeg，把它们一起发给用户就行。具体怎么发，以及怎么改用系统里的 FFmpeg，见 `ffmpeg` 的[安装和许可证](../ffmpeg/README.zh.md#安装和许可证)。
 
 ## 用在窗口里
 

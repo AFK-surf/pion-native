@@ -33,11 +33,11 @@
 - Wayland 的屏幕：返回 `Unsupported`，绝不会给你黑屏
 - iOS、Android 和浏览器
 - 在 Windows 上快速录屏：见[有多快](#有多快)
-- 在 Linux 和 Windows 上，不能配 [`bundled/`](../ffmpeg/bundled/README.md)（英文）里精简的 FFmpeg，那里面没有 `libavdevice`。macOS 不需要它，所以可以配
+- 在 Linux 和 Windows 上，不能用 `ffmpeg` 包自带的 FFmpeg，那里面没有 `libavdevice`，要用系统里的（见[第 3 步](#从这里开始)）。macOS 不需要它，所以可以用自带的
 
 ## 从这里开始
 
-1. 先装好 [Pion](https://github.com/AFK-surf/pion) 和 FFmpeg 的库。Debian、Ubuntu：`apt install libavdevice-dev libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`。Windows：MSYS2 的 `mingw-w64-ucrt-x86_64-ffmpeg`，或者别的带 `avdevice` 的版本。macOS：`brew install ffmpeg`。怎么装、怎么随程序自带一份，详见[安装和许可证](../ffmpeg/README.zh.md#安装和许可证)。
+1. 先装好 [Pion](https://github.com/AFK-surf/pion)，在 Linux 和 Windows 上还要装 FFmpeg 的库。Debian、Ubuntu：`apt install libavdevice-dev libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`。Windows：MSYS2 的 `mingw-w64-ucrt-x86_64-ffmpeg`，或者别的带 `avdevice` 的版本。macOS：不用再装别的。怎么装、怎么随程序自带一份，详见[安装和许可证](../ffmpeg/README.zh.md#安装和许可证)。
 
 2. 建一个项目，加上这两个包。它们不在默认的包索引里，所以要写明从哪里取：
 
@@ -48,11 +48,17 @@
    pionc add ffmpeg_devices --registry https://github.com/AFK-surf/pion-native.git
    ```
 
-3. 允许它们编译自带的 C 代码：把下面这段加到 `pion.toml` 末尾。不加的话，每次构建都会以 `E_EXTERNAL_NATIVE_DENIED` 结束。
+3. 把下面这段加到 `pion.toml` 末尾。开头两行允许它们编译自带的 C 代码，不加的话，每次构建都会以 `E_EXTERNAL_NATIVE_DENIED` 结束。后面几行让 Linux 和 Windows 用系统里的 FFmpeg，不加的话，在这两个系统上链接不过：
 
    ```toml
    [native]
    allow_deps = ["ffmpeg", "ffmpeg_devices"]
+
+   [link.dep.ffmpeg.linux]
+   prebuilt = "none"
+
+   [link.dep.ffmpeg.windows]
+   prebuilt = "none"
    ```
 
 4. 把下面的程序放进 `src/main.pion`。它把屏幕和麦克风录 10 秒，存成 `screen.mp4`：

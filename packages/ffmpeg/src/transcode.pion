@@ -98,7 +98,7 @@ pub val struct Transcoder {
 /// file says it. A stream that changes its size on the way is scaled to what it began with.
 ///
 /// Without a `bit_rate` or an option for the quality the encoder's own default counts. Where that is one fixed small number
-/// (`mpeg4`, the encoders of graphics cards), the pictures get a rate that goes with their size and number instead.
+/// (`mpeg4`, `libopenh264`, the encoders of systems and graphics cards), the pictures get a rate that goes with their size and number instead.
 ///
 /// Everything that can be refused is refused here, before any file is made. Each output goes to a temporary file beside its
 /// path; once all are complete they take their places, so an output may replace an input. Two outputs with one path are

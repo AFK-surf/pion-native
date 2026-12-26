@@ -83,6 +83,8 @@ extern "C" {
 #define PION_FFMPEG_E_FILTER_OPTION  (-10022) // the filter has no such option
 #define PION_FFMPEG_E_BAD_GRAPH      (-10023) // malformed, or its open ends are not the inputs and one output, or those named
 #define PION_FFMPEG_E_OUTPUT_FULL    (-10024) // take from the other outputs first, or close them
+#define PION_FFMPEG_E_COMMAND_TARGET (-10025) // no filter of the graph has that name, or several have
+#define PION_FFMPEG_E_COMMAND_VALUE  (-10026) // the option cannot have that value, or not while the filter runs
 
 // How streams are marked, and files inside a file. Right after one of these, `strerror` on the same thread says which.
 #define PION_FFMPEG_E_MARK           (-10085) // no disposition, or one that nobody can give
@@ -524,6 +526,12 @@ int64_t pion_ffmpeg_filter_notes(int64_t h, uint8_t **out);
 // there already: it hands all on to FFmpeg's default one. FFmpeg reads that callback without a lock, so open the first
 // such filter before other threads use FFmpeg. If the program puts another one there, "u" with no font. At most 4096 characters are kept, and 256 fonts.
 int64_t pion_ffmpeg_filter_missing(int64_t h, uint8_t **out);
+// Gives an option of a filter another value, from the next frame on that the filter takes. `target` is the filter's name
+// ("volume"), its own in the graph ("music" of "volume@music") or both, and has to be that of one filter alone; `option`
+// one of those that `COMMANDS` lists (else E_FILTER_REFUSED), or "enable" with filters that have it; `value` as in a graph,
+// but not escaped. After an error the filter has the value it had.
+int32_t pion_ffmpeg_filter_command(int64_t h, const char *target, int64_t target_len, const char *option, int64_t option_len,
+                                   const char *value, int64_t value_len);
 int32_t pion_ffmpeg_filter_close(int64_t h);
 
 // ---------------------------------------------------------------------------------------------

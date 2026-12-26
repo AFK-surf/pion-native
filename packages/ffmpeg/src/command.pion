@@ -1,0 +1,45 @@
+///| Changing a filter while its graph runs.
+
+extern "C" fn pion_ffmpeg_filter_command(
+  h : Int64,
+  target : Ptr,
+  target_len : Int64,
+  option : Ptr,
+  option_len : Int64,
+  value : Ptr,
+  value_len : Int64,
+) -> Int
+
+/// Code in `FfmpegError::Other`: no filter of the graph has the name that `Filter::command` was given, or several have.
+pub let COMMAND_TARGET : Int = -10025
+
+/// Code in `FfmpegError::Other`: the option cannot have the value that `Filter::command` was given, or not while the graph runs.
+pub let COMMAND_VALUE : Int = -10026
+
+/// Gives an option of a filter another value while the graph runs: louder, brighter, another text, another place. It holds
+/// for all that the filter does from now on, which begins with the next frame sent once `receive` said `Needs`.
+///
+/// `filter` is its name (`"volume"`), or where the graph has several of them the one it was given there (`"music"` for
+/// `volume@music=0.5`, or `"volume@music"`). `option` and `value` are what the graph would say, but `value` is not escaped:
+/// `f.command("drawtext", "text", "3:05")`. With the option `"enable"`, `"0"` turns a filter off and `"1"` on again, where
+/// FFmpeg lets it have that option at all.
+///
+/// The README lists what can be changed. Anything else is `FilterRefused`: FFmpeg would take more, but some of it ends the
+/// process or goes past its memory. `BadFilterOption` is an option that the filter does not have, `Other(COMMAND_TARGET)` a
+/// filter that is not there or not the only one, `Other(COMMAND_VALUE)` a value that cannot be. After an error the filter
+/// goes on with the value it had.
+pub fn Filter::command(self : Filter, filter : String, option : String, value : String) -> Result[Unit, FfmpegError] {
+  let rc = unsafe {
+    pion_ffmpeg_filter_command(
+      self.handle,
+      filter.as_cstr(),
+      filter.length().to_int64(),
+      option.as_cstr(),
+      option.length().to_int64(),
+      value.as_cstr(),
+      value.length().to_int64(),
+    )
+  }
+  let _ = (filter.length(), option.length(), value.length())
+  status_unit(rc)
+}

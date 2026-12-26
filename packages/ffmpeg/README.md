@@ -30,6 +30,7 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 | Read and write subtitle files | `read_subtitles`, `write_subtitles` |
 | Subtitles in a video that viewers turn on and off | A film that is there: `remux` with a `Track`. One being written: `SubtitlesConfig` |
 | Subtitles or text drawn into the picture | The filters `subtitles` and `drawtext` in a `Filter` |
+| Change the volume, a colour or a text while the film runs | `Filter::command` |
 | Subtitles of a Blu-ray or DVD, which are pictures, drawn into the film | `SubtitleReader`, `Filter::send_subtitle`: a whole program is in [`examples/burn`](examples/burn/src/main.pion) |
 | Those subtitles one by one, as pictures with times | `SubtitleReader` |
 | The closed captions of American television, which lie within the data of the pictures | `read_captions` |
@@ -696,6 +697,98 @@ match s.next()? {
 - **Same as `ffmpeg`**: `ffmpeg -filter_complex overlay` (7.1) gives the same pictures to 1 of 255 steps at the same times, but for three things. It leaves out a subtitle that starts at 0 s in the first picture, it can keep one that ends at the very time of a picture for that picture, and without `eof_action=pass` it adds a picture at the end.
 - **Cost**: other streams are passed over without decoding. Opening a Matroska file of 1 GB (400 s) took 12 ms at most and reading all its 134 subtitles 0.8 to 1.0 s, on a busy 8-core x86_64 Linux machine with the file in memory: the file is read once from end to end.
 - **Limits**: no text comes out of them, that needs a program for character recognition. FFmpeg does not cut PGS pictures where the disc asks for that (rare), so they show whole. A DVB stream that carries several services in one gives them all together, as with `ffmpeg`. An `.idx` needs its `.sub` beside it, so it opens as `File` only. `send_subtitle` leaves out what lies outside the picture; `ffmpeg` leaves out that whole rectangle.
+
+### Changing a filter while it runs (`Filter::command`)
+
+A slider for the brightness, a clock in the corner, music that gets quieter under a voice: `command` gives an option of a filter another value without a new graph.
+
+```pion
+let f = ffmpeg::Filter::open(
+  "eq=brightness=0,drawtext=fontfile=\{ffmpeg::filter_path(font)}:text=0\\:00:x=20:y=20",
+  [ffmpeg::video_input(1280, 720, 30)],
+  files=[font],
+)?
+// Whenever `f.receive()` says `Needs(_)`, so that it holds from the next picture on:
+f.command("eq", "brightness", "0.2")?
+f.command("drawtext", "text", "0:01")? // not escaped
+```
+
+- **From when on**: it holds for every frame that the filter takes after the call. `receive` gives all that is there before it says `Needs`, so a change made then begins with the next frame sent. Filters that collect frames, and `threads`, move that by what they hold.
+- **Which filter**: its name, if the graph has only one of them. Otherwise name it in the graph, `volume@music=0.5`, and say `"music"` or `"volume@music"`. None or several of that name is `Other(COMMAND_TARGET)`.
+- **A value** is what the graph would say, without its escapes. One that cannot be is `Other(COMMAND_VALUE)`, and the filter goes on with the one it had. An option the filter does not have is `BadFilterOption`.
+- **On and off**: `f.command("negate", "enable", "0")`, for all filters that FFmpeg gives `enable` (it skips them then).
+- **Only what is listed here**, else `FilterRefused`. FFmpeg would take more, but with 5.1 to 9.1 some of it ends the process or reads past the end of memory. The size of a picture cannot change, since nobody tells the filters behind; send the frames through a new `Filter` for that.
+- **`drawtext`**: `x`, `y`, `fontsize` and the other numbers have to be plain numbers here, no expressions such as `w/2`, and within limits: `fontsize` 1 to 1000, `borderw` 0 to 100, `alpha` 0 to 1, `x` and `y` up to ±16384, the shadow and `line_spacing` up to ±1000. FFmpeg before 9.1 loses a few hundred bytes with some of the changes, before 6.1 with each: for a text that changes many times a second for hours, `%{pts}` and the like are better.
+- **`atempo`** goes no higher than 2, and one that started higher stays as it is.
+- **`streamselect`, `astreamselect`**: only between inputs of the same size and format.
+- **`curves`**: the points of a colour, not `preset` or a file.
+- **`gblur`**: while `sigma` and `sigmaV` are the same, a change of `sigma` changes both, even if the graph gave both. Set `sigmaV` again after it to keep another one.
+
+<details>
+<summary>What can be changed</summary>
+
+| Sound | Options |
+|---|---|
+| `acompressor`, `sidechaincompress` | `level_in`, `threshold`, `ratio`, `attack`, `release`, `makeup`, `knee`, `mix` |
+| `acrusher` | `level_in`, `level_out`, `bits`, `mix` |
+| `aexciter` | `level_in`, `level_out`, `amount`, `drive`, `blend` |
+| `afftdn` | `noise_reduction`, `noise_floor` |
+| `agate`, `sidechaingate` | `level_in`, `range`, `ratio`, `makeup` |
+| `alimiter` | `level_in`, `level_out`, `limit` |
+| `allpass`, `bandpass`, `bandreject`, `highpass`, `lowpass` | `frequency`, `width`, `mix` |
+| `amix` | `weights` |
+| `asubboost` | `dry`, `wet`, `boost`, `decay`, `feedback`, `cutoff`, `slope` |
+| `atempo` | `tempo` |
+| `bass`, `equalizer`, `highshelf`, `lowshelf`, `tiltshelf`, `treble` | `frequency`, `width`, `gain`, `mix` |
+| `crossfeed` | `strength`, `range`, `slope`, `level_in`, `level_out` |
+| `crystalizer` | `i` |
+| `dialoguenhance` | `original`, `enhance`, `voice` |
+| `extrastereo` | `m` |
+| `stereotools` | `level_in`, `level_out`, `balance_in`, `balance_out`, `slev`, `sbal`, `mlev`, `mpan`, `base` |
+| `stereowiden` | `feedback`, `crossfeed`, `drymix` |
+| `virtualbass` | `strength` |
+| `volume` | `volume` |
+
+| Pictures | Options |
+|---|---|
+| `backgroundkey` | `threshold`, `similarity`, `blend` |
+| `blend` | `all_opacity`, `c0_opacity`, `c1_opacity`, `c2_opacity`, `c3_opacity` |
+| `cas` | `strength` |
+| `chromahold`, `chromakey`, `colorhold`, `colorkey` | `color`, `similarity`, `blend` |
+| `chromashift` | `cbh`, `cbv`, `crh`, `crv` |
+| `colorbalance` | `rs`, `gs`, `bs`, `rm`, `gm`, `bm`, `rh`, `gh`, `bh` |
+| `colorchannelmixer` | `rr`, `rg`, `rb`, `ra`, `gr`, `gg`, `gb`, `ga`, `br`, `bg`, `bb`, `ba`, `ar`, `ag`, `ab`, `aa` |
+| `colorcontrast` | `rc`, `gm`, `by`, `rcw`, `gmw`, `byw`, `pl` |
+| `colorize` | `hue`, `saturation`, `lightness`, `mix` |
+| `colorlevels` | `rimin`, `gimin`, `bimin`, `aimin`, `rimax`, `gimax`, `bimax`, `aimax`, `romin`, `gomin`, `bomin`, `aomin`, `romax`, `gomax`, `bomax`, `aomax` |
+| `colortemperature` | `temperature`, `mix`, `pl` |
+| `crop`, `overlay` | `x`, `y` |
+| `curves` | `master`, `red`, `green`, `blue` |
+| `despill` | `mix`, `expand`, `red`, `green`, `blue`, `brightness` |
+| `drawbox`, `drawgrid` | `x`, `y`, `width`, `height`, `color`, `thickness` |
+| `drawtext` | `text`, `x`, `y`, `alpha`, `fontsize`, `fontcolor`, `boxcolor`, `box`, `bordercolor`, `borderw`, `shadowcolor`, `shadowx`, `shadowy`, `line_spacing` |
+| `eq` | `contrast`, `brightness`, `saturation`, `gamma`, `gamma_r`, `gamma_g`, `gamma_b`, `gamma_weight` |
+| `exposure` | `exposure`, `black` |
+| `gblur` | `sigma`, `sigmaV` |
+| `hsvhold`, `hsvkey` | `hue`, `sat`, `val`, `similarity`, `blend` |
+| `hue` | `h`, `s`, `H`, `b` |
+| `huesaturation` | `hue`, `saturation`, `intensity`, `strength` |
+| `lagfun` | `decay` |
+| `lenscorrection` | `cx`, `cy`, `k1`, `k2` |
+| `lumakey` | `threshold`, `tolerance`, `softness` |
+| `monochrome` | `cb`, `cr`, `size`, `high` |
+| `negate` | `negate_alpha` |
+| `pixelize` | `width`, `height` |
+| `rgbashift` | `rh`, `rv`, `gh`, `gv`, `bh`, `bv`, `ah`, `av` |
+| `rotate` | `angle` |
+| `scroll` | `horizontal`, `vertical` |
+| `shear` | `shx`, `shy` |
+| `streamselect`, `astreamselect` | `map` |
+| `vibrance` | `intensity`, `rbal`, `gbal`, `bbal`, `rlum`, `glum`, `blum` |
+
+Another name of the same option, such as `f` for `frequency`, goes as well. Which filters there are, and which of these options, depends on the FFmpeg that is linked.
+
+</details>
 
 ### Closed captions (`read_captions`)
 

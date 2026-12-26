@@ -2514,6 +2514,7 @@ typedef struct reader {
     int uncut; // the decoders leave the edge that the codec wants cut off to the caller
 
     struct SwsContext *sws;
+    apart_t apart; // before `sws`
     rgba_t *rgba; // in its place, for all that `rgba_can`; one of the two is NULL
     int64_t rgba_made; // counts the changes of `rgba` and `sws`: one lent to a `late_t` comes back only if there was none
     int sws_src_w, sws_src_h, sws_w, sws_h, sws_full;
@@ -2693,6 +2694,7 @@ static void reader_free(reader_t *r) {
     }
     free(r->tone);
     sws_freeContext(r->sws);
+    apart_free(&r->apart);
     rgba_free(&r->rgba);
     free(r);
 }
@@ -4375,6 +4377,7 @@ static int32_t setup_sws(reader_t *r) {
     }
     sws_freeContext(r->sws);
     r->sws = NULL;
+    apart_free(&r->apart);
     rgba_free(&r->rgba);
     r->rgba_made++; // whatever comes now, also a failure: one that is lent is of no use any more
     if (out == AV_PIX_FMT_RGBA && rgba_can(format)) {
@@ -4384,8 +4387,15 @@ static int32_t setup_sws(reader_t *r) {
         }
     } else {
         r->sws = NO_SCALER ? NULL
-                           : sws_getContext(f->width, f->height, format, (int)w, (int)h, out,
-                                            SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, NULL, NULL, NULL);
+                           : apart_open(&r->apart, format, f->width, f->height, (int)w, (int)h, out,
+                                        SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT);
+        if (r->sws == NULL && !sws_isSupportedInput(apart_format(format))) {
+            const char *name = av_get_pix_fmt_name(format);
+            return why_says(AVERROR(ENOSYS),
+                            "FFmpeg %s cannot convert pictures of the pixel format %s: use a newer FFmpeg, which may, or a file "
+                            "with another pixel format, such as yuv420p",
+                            av_version_info(), name != NULL ? name : "?");
+        }
         if (r->sws == NULL) {
             return AVERROR(ENOSYS);
         }
@@ -4494,7 +4504,7 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
     } else {
         uint8_t *planes[4] = {rgba, NULL, NULL, NULL};
         int strides[4] = {row, 0, 0, 0};
-        rc = sws_scale(r->sws, data, r->frame->linesize, 0, r->frame->height, planes, strides);
+        rc = apart_scale(&r->apart, r->sws, data, r->frame->linesize, r->frame->height, planes, strides);
         rc = rc < 0 ? rc : rc == r->sws_h ? 0 : AVERROR_EXTERNAL;
     }
     if (rc < 0) {

@@ -1053,6 +1053,8 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.26.0 | FFmpeg 5.1 读不了 NV16 的画面，8.0 之前读不了 NV20 的画面：`Other(-38)`，只说「Function not implemented」 | 任何尺寸和位深都能读，和用新版 FFmpeg 时一样 | 不用改 |
+| 0.26.0 | 遇到当前 FFmpeg 不会转换的像素格式，`Other(-38)` 的 `message()` 只说「Function not implemented」 | 会写明是哪种格式、哪个版本的 FFmpeg，以及该怎么办 | 不用改 |
 | 0.25.0 | 常见 YUV 格式转成每色 8 位的画面（`Rgba8`）由 swscale 完成：相邻像素反差极大时，个别像素会错得很远；10 位全范围的画面平均偏暗 0.35 级 | 原尺寸时，每个颜色和精确值最多差一级。从 `Reader` 拿 RGBA 画面也快得多：1920 x 1080 的 H.264，连解码在内，每张用的处理器时间从 27.2 毫秒降到 9.9 毫秒（Linux，x86-64），从 10.9 毫秒降到 4.3 毫秒（Apple M5 Pro）。4K（每色 8 位、不用转换 HDR）在六台 Linux 机器上最多比 `ffmpeg` 命令多用 6 % | 不用改，除非程序会把画面和存好的逐字节比较：多数影片会有少量像素差一级 |
 | 0.25.0 | FFmpeg 把错误打印到程序的 stderr，遇到断掉的文件会刷几百行 | 默认不再往 stderr 打印，原因在 `message()` 里（[详见](#具体行为)） | 不用改。想和以前一样，用 `set_log_level(ffmpeg::LogLevel::Error)` |
 | 0.25.0 | 只有 `check_text` 和网络连接会换掉程序自己装的日志回调 | 第一次打开任何东西时就会换掉 | 在那之后再装你自己的 |
@@ -1097,6 +1099,8 @@ fr.close()?
 | Linux | `apt install libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`，或者 `apk add ffmpeg-dev` |
 | macOS | `brew install ffmpeg` |
 | Windows | 在 MSYS2 里运行 `pacman -S mingw-w64-ucrt-x86_64-ffmpeg`，配合 Pion 链接时用的 UCRT64 GCC；运行程序时，它的 `ucrt64/bin` 要在 `PATH` 里 |
+
+有两种像素格式，要 FFmpeg 自己来转换时，需要更高的版本，也就是 `Filter` 或 `Transcoder` 里要缩放或换格式的时候：NV16 要 6.0，NV20 要 8.0。`Reader` 读它们的画面，5.1 就可以。
 
 iOS 和 Android 没有这样的系统库。给它们写的程序，或者不想让用户自己装东西的程序，要自带一份：[`bundled/`](bundled/README.md)（英文）为此构建 LGPL 许可的 FFmpeg，并写明程序要在 `pion.toml` 里加什么、为许可证要做什么。其中的 `-text` 版本还能画字幕和文字（`subtitles`、`drawtext`），大约多 2.5 MB；其他版本没有这些滤镜。系统目录总是最后才找，所以程序自带的那份优先。如果另一个依赖还是带进了主版本号不同的 FFmpeg，那么每次打开都会以 `Other(ffmpeg::LIBRARY_VERSION)` 失败，`message` 会说出是哪个库、两个版本各是多少。
 

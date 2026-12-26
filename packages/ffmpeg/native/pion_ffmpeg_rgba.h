@@ -43,6 +43,13 @@ enum { M_Y, M_START, M_RV, M_GU, M_GV, M_BU, M_COUNT };
 
 #define RGBA_SPARE 64 // numbers before and behind each row: what is read past its ends, and written by whole vectors
 
+// A place where U and V, which lie in one plane, get a plane each, for an swscale that does not take them otherwise.
+typedef struct {
+    uint8_t *memory; // NULL: swscale takes the picture as it is
+    int w, h, bytes; // of a plane of colour, and of a number
+    int stride;
+} apart_t;
+
 typedef struct {
     const rgba_loops_t *loops;
     int w, h, cw, ch, wide, tall; // the picture, its planes of colour, and whether these are half as wide, half as tall
@@ -52,6 +59,7 @@ typedef struct {
     int16_t *y, *u[4], *v[4], *one_u, *one_v, *full_u, *full_v;
     int16_t *memory;
     struct SwsContext *sws; // to another size; NULL: as it is
+    apart_t apart;          // before `sws`
     uint8_t *sized[4];
     int sized_stride[4];
 } rgba_t;
@@ -366,6 +374,11 @@ static int rgba_can(enum AVPixelFormat format) {
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(format);
     const uint64_t odd = AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_ALPHA | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_HWACCEL |
                          AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_FLOAT | AV_PIX_FMT_FLAG_BE;
+#if defined(AV_PIX_FMT_FLAG_XYZ)
+    if (d != NULL && (d->flags & AV_PIX_FMT_FLAG_XYZ) != 0) { // from FFmpeg 9 on there are such planes too (`xyzp12`)
+        return 0;
+    }
+#endif
     if (d == NULL || d->nb_components != 3 || (d->flags & odd) != 0 || (d->flags & AV_PIX_FMT_FLAG_PLANAR) == 0) {
         return 0;
     }
@@ -378,8 +391,77 @@ static int rgba_can(enum AVPixelFormat format) {
            u->plane == 1 && v->plane == 2 - pairs && u->offset + v->offset == pairs * bytes;
 }
 
+// The format with the same numbers in three planes, where swscale does not read them in pairs: NV16 in FFmpeg 5.1, NV20
+// before 8.0. `format` itself where there is no need, or no such format.
+static enum AVPixelFormat apart_format(enum AVPixelFormat format) {
+    if (sws_isSupportedInput(format)) {
+        return format;
+    }
+    switch (format) {
+    case AV_PIX_FMT_NV16: return AV_PIX_FMT_YUV422P;
+    case AV_PIX_FMT_NV20LE: return AV_PIX_FMT_YUV422P10LE;
+    case AV_PIX_FMT_NV20BE: return AV_PIX_FMT_YUV422P10BE;
+    default: return format;
+    }
+}
+
+static void apart_free(apart_t *a) {
+    free(a->memory);
+    a->memory = NULL;
+}
+
+// swscale for pictures of any format that `apart_format` helps it with; `a` is empty. NULL: no memory, or no such format.
+static struct SwsContext *apart_open(apart_t *a, enum AVPixelFormat format, int from_w, int from_h, int w, int h,
+                                     enum AVPixelFormat out, int flags) {
+    enum AVPixelFormat plain = apart_format(format);
+    if (plain != format) {
+        const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(plain);
+        a->bytes = d->comp[0].depth > 8 ? 2 : 1;
+        a->w = AV_CEIL_RSHIFT(from_w, d->log2_chroma_w);
+        a->h = AV_CEIL_RSHIFT(from_h, d->log2_chroma_h);
+        a->stride = FFALIGN(a->w * a->bytes, 64);
+        a->memory = calloc((size_t)a->h * 2 + 1, (size_t)a->stride); // one row more: swscale's SIMD may read past the last
+        if (a->memory == NULL) {
+            return NULL;
+        }
+    }
+    struct SwsContext *sws = sws_getContext(from_w, from_h, plain, w, h, out, flags, NULL, NULL, NULL);
+    if (sws == NULL) {
+        apart_free(a);
+    }
+    return sws;
+}
+
+// As `sws_scale`, for all `from_h` rows.
+static int apart_scale(const apart_t *a, struct SwsContext *sws, const uint8_t *const *data, const int *stride, int from_h,
+                       uint8_t *const *to, const int *to_stride) {
+    if (a->memory == NULL) {
+        return sws_scale(sws, data, stride, 0, from_h, to, to_stride);
+    }
+    uint8_t *u = a->memory, *v = u + (size_t)a->h * (size_t)a->stride;
+    for (int y = 0; y < a->h; y++) {
+        const uint8_t *from = data[1] + (ptrdiff_t)stride[1] * y;
+        uint8_t *to_u = u + (ptrdiff_t)a->stride * y, *to_v = v + (ptrdiff_t)a->stride * y;
+        if (a->bytes == 1) {
+            for (int x = 0; x < a->w; x++) {
+                to_u[x] = from[x * 2];
+                to_v[x] = from[x * 2 + 1];
+            }
+        } else {
+            for (int x = 0; x < a->w; x++) {
+                memcpy(to_u + x * 2, from + x * 4, 2);
+                memcpy(to_v + x * 2, from + x * 4 + 2, 2);
+            }
+        }
+    }
+    const uint8_t *const planes[4] = {data[0], u, v, NULL};
+    const int strides[4] = {stride[0], a->stride, a->stride, 0};
+    return sws_scale(sws, planes, strides, 0, from_h, to, to_stride);
+}
+
 static void rgba_free(rgba_t **p) {
     if (*p != NULL) {
+        apart_free(&(*p)->apart);
         sws_freeContext((*p)->sws);
         av_freep(&(*p)->sized[0]);
         free((*p)->memory);
@@ -482,7 +564,7 @@ static rgba_t *rgba_open(enum AVPixelFormat format, int from_w, int from_h, int 
     if (c == NULL) {
         return NULL;
     }
-    c->sws = sws_getContext(from_w, from_h, format, w, h, sized, SWS_BICUBIC | SWS_ACCURATE_RND, NULL, NULL, NULL);
+    c->sws = apart_open(&c->apart, format, from_w, from_h, w, h, sized, SWS_BICUBIC | SWS_ACCURATE_RND);
     if (c->sws == NULL || av_image_alloc(c->sized, c->sized_stride, w, h, sized, 64) < 0) {
         rgba_free(&c);
         return NULL;
@@ -514,7 +596,7 @@ static void rgba_run(rgba_t *c, const uint8_t *const *data, const int *stride, u
 // `from_h` rows to `to`, which has 4 bytes for each pixel and nothing between the rows. Negative: an error of FFmpeg's.
 static int rgba_convert(rgba_t *c, const uint8_t *const *data, const int *stride, int from_h, uint8_t *to) {
     if (c->sws != NULL) {
-        int rc = sws_scale(c->sws, data, stride, 0, from_h, c->sized, c->sized_stride);
+        int rc = apart_scale(&c->apart, c->sws, data, stride, from_h, c->sized, c->sized_stride);
         if (rc != c->h) {
             return rc < 0 ? rc : AVERROR_EXTERNAL;
         }

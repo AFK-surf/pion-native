@@ -1,0 +1,87 @@
+# The C tests of packages/ffmpeg on Debian 12, whose FFmpeg (5.1) is the oldest that its README promises. The Linux job of
+# ci.yml runs them, with the sanitizers too, on the FFmpeg of its Ubuntu: several versions newer.
+name: ffmpeg-oldest
+
+on:
+  push:
+    branches: [main]
+    paths: ["packages/ffmpeg/native/**", ".github/workflows/ffmpeg-oldest.yml"]
+  pull_request:
+    paths: ["packages/ffmpeg/native/**", ".github/workflows/ffmpeg-oldest.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ffmpeg-oldest-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  oldest:
+    name: FFmpeg 5.1
+    runs-on: ubuntu-latest
+    container: debian:12
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install FFmpeg
+        run: |
+          set -eu
+          echo 'force-unsafe-io' >/etc/dpkg/dpkg.cfg.d/quick # nothing here outlives the job
+          (apt-get update -q && apt-get install -qy --no-install-recommends gcc libc6-dev pkg-config \
+            libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev) >apt.log 2>&1 || { cat apt.log; exit 1; }
+          rm apt.log
+          pkg-config --modversion libavcodec | grep '^59[.]37[.]' # 5.1, or this job says nothing
+
+      # As scripts/c-suite.sh builds the plain variant: only the bridge is optimized.
+      - name: Compile
+        run: |
+          set -eu
+          N=packages/ffmpeg/native
+          LIBS="$(pkg-config --cflags --libs libavfilter libavformat libavcodec libswscale libswresample libavutil) -lm -lpthread -ldl"
+          FLAGS="-std=c11 -Wall -Wextra -Werror -DPION_FFMPEG_TESTING"
+          mkdir "$RUNNER_TEMP/t"
+          gcc $FLAGS -O2 -c "$N/pion_ffmpeg.c" -o "$RUNNER_TEMP/t/bridge.o" $LIBS &
+          bridge=$!
+          gcc $FLAGS -O0 -c "$N/pion_ffmpeg_net_test.c" -o "$RUNNER_TEMP/t/net.o" $LIBS &
+          net=$!
+          gcc $FLAGS -O0 -c "$N/pion_ffmpeg_test.c" -o "$RUNNER_TEMP/t/test.o" $LIBS
+          wait "$bridge"
+          wait "$net"
+          cd "$RUNNER_TEMP/t"
+          gcc bridge.o test.o $LIBS -o test
+          gcc bridge.o net.o $LIBS -o net
+
+      # In parts side by side, each of which takes the next test that no other has.
+      - name: Run
+        run: |
+          cd "$RUNNER_TEMP/t"
+          mkdir shared
+          ./net >net.log 2>&1 &
+          all="net:$!"
+          for part in 1 2 3; do
+            ./test shared >"part$part.log" 2>&1 &
+            all="$all part$part:$!"
+          done
+          failed=0
+          for one in $all; do
+            wait "${one#*:}" || { failed=1; echo "FAIL ${one%:*}"; cat "${one%:*}.log"; }
+          done
+          tail -n 1 ./*.log
+          exit "$failed"
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job oldest duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::oldest took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi

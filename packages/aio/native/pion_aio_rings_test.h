@@ -1,7 +1,7 @@
 /* The rings that threads keep for their next group or batch: few are opened, and none stays for long. A part of
  * `pion_aio_test.c`, Linux only. */
 int32_t pion_aio_test_rings(void), pion_aio_test_rings_kept(void), pion_aio_test_rings_unused(int32_t most),
-    pion_aio_test_give_way(int32_t err), pion_aio_test_watching(void);
+    pion_aio_test_give_way(int32_t err), pion_aio_test_watching(void), pion_aio_test_area_try(void);
 typedef struct { int32_t opened; int64_t at; } rings;
 static rings rings_now(void) {
   int64_t at = now_us();
@@ -487,6 +487,9 @@ static int open_now(void) {
   closedir(d);
   return n;
 }
+/* Registered before the library, so this runs after its fork_before, just before the copy. */
+static int g_area_at_fork;
+static void try_area(void) { g_area_at_fork = pion_aio_test_area_try(); }
 static void test_rings_fork(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 100), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   fjob j = {.io = io, .a = l, .limit = 1};
@@ -503,8 +506,11 @@ static void test_rings_fork(void) {
   int64_t b = pion_aio_batch_open(io, 100, 64);
   CHECK(b > 0);
   int fds = open_now(), kept = pion_aio_test_rings_kept();
+  g_area_at_fork = 0;
   pid_t child = fork();
   CHECK(child >= 0);
+  IS(g_area_at_fork, EBUSY);
+  IS(pion_aio_test_area_try(), 0); /* both threads can use the list again, each in its own process */
   if (!child) {
     alarm(30);
     IS(pion_aio_test_rings_kept(), 0);

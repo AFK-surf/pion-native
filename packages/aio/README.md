@@ -362,12 +362,16 @@ try it:
   write are done at once, and go to one of the threads for files (32 at most) for as long as such a call was seen to wait; large
   ones, `sync` and `direct` always do.
 - A task has its stack from its first step to its last, so ten thousand that never wait need one, for all of them. Whoever
-  starts a task may let others go first, once 64 it started have not begun. Every stack takes two mappings, of which Linux
-  gives a process 65530 (`vm.max_map_count`): about 32,000 tasks that have begun. When the system has no memory for another
-  stack, a new task waits for that of one that ends, and while the thread has none to spare `start` and `concurrent`
-  answer `Os(12)`.
-  macOS has no such limit; 20,000 tasks at once were tried there. Stacks that nobody needed for a while go back to the
-  system, all but 64 of a thread.
+  starts a task may let others go first, once 64 it started have not begun.
+  A thread keeps up to 64 idle stacks once others have gone unused for a while.
+- On Linux, `mprotect` gives each stack a guard at the cost of two memory mappings per stack. After about 16,000 stacks
+  in the process, `Fibers` tries `MADV_GUARD_INSTALL` (Linux 6.13 and later). It protects the same 1 MiB without splitting
+  the mapping. On Linux 7.0 we ran 500,000 tasks waiting on channels at once. Even with very little on each stack, the
+  process and its page tables together took about 5 GiB. A task with a connection also needs two handles.
+- Where the kernel refuses that call, `Fibers` keeps using `mprotect`. With `vm.max_map_count` at 65530, other mappings
+  leave room for about 32,000 stacks. If `start` or `concurrent` reports `Os(12)`, check available memory and that limit.
+  Use fewer tasks at once, raise the mapping limit if appropriate, or use a kernel with the new call. A task already
+  accepted waits for a free stack. On macOS we tried 20,000 tasks at once.
 - A read or write of a file goes on to its end when its task is canceled, as with threads.
 - If io_uring itself fails, or on macOS the kqueue, the program ends: with io_uring the kernel may still be writing to
   what the tasks gave it, and without a kqueue no task could be told to go on.
@@ -781,7 +785,7 @@ C part was compiled, for devices and for the simulator; nothing ever ran there, 
 
 What only `Fibers` has is [above](#fibers-an-experiment).
 
-- `ops` is 1 to 32000 a batch, `tasks` 1 to 32768 an `Io`.
+- `ops` is 1 to 32000 a batch, `tasks` 1 to 1048574 an `Io`. This sets a limit. It reserves no handles or stacks.
 - A process has 1,048,575 handles at most, for everything together: connections, listeners, files, UDP sockets, tasks, batches and
   `Io`s. Each further 65,536 at one time take about 3 MB, and up to 2 MB in each batch that uses them; the memory is not
   given back.

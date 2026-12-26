@@ -21,17 +21,28 @@
 static int watch_begin(void);
 static void rings_forked(void);
 
-/* The child has one thread, and nobody who looks once a second. */
-static void fork_before(void) { pthread_mutex_lock(&g_watch_lock); }
-static void fork_parent(void) { pthread_mutex_unlock(&g_watch_lock); }
+/* The child has one thread, and nobody who looks once a second. It must inherit a whole list of
+ * stack areas too. Only here are both locks held, the one for the areas last. */
+static void fork_before(void) {
+  pthread_mutex_lock(&g_watch_lock);
+#ifdef __linux__
+  pthread_mutex_lock(&g_area_lock);
+#endif
+}
+static void fork_after(void) {
+#ifdef __linux__
+  pthread_mutex_unlock(&g_area_lock);
+#endif
+  pthread_mutex_unlock(&g_watch_lock);
+}
 static void fork_child(void) {
   rings_forked();
   if ((g_watched = t_sched)) t_sched->next = NULL;
   g_watching = 0;
-  pthread_mutex_unlock(&g_watch_lock);
+  fork_after();
 }
 static int g_hears_forks;
-static void forks_begin(void) { g_hears_forks = !pthread_atfork(fork_before, fork_parent, fork_child); }
+static void forks_begin(void) { g_hears_forks = !pthread_atfork(fork_before, fork_after, fork_child); }
 static void hear_forks(void) {
   static pthread_once_t once = PTHREAD_ONCE_INIT;
   pthread_once(&once, forks_begin);
@@ -233,7 +244,12 @@ static void ring_end(sched *s) { ring_keep(&s->r, s->wake_fd, s->armed); }
 
 #ifdef PION_AIO_TESTING
 int32_t pion_aio_test_rings_kept(void), pion_aio_test_rings_unused(int32_t most), pion_aio_test_give_way(int32_t err),
-    pion_aio_test_watching(void);
+    pion_aio_test_watching(void), pion_aio_test_area_try(void);
+int32_t pion_aio_test_area_try(void) {
+  int e = pthread_mutex_trylock(&g_area_lock);
+  if (!e) pthread_mutex_unlock(&g_area_lock);
+  return e;
+}
 int32_t pion_aio_test_rings_kept(void) {
   pthread_mutex_lock(&g_watch_lock);
   int32_t n = g_kept.n;

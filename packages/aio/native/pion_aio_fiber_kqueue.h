@@ -2,10 +2,10 @@
  * of `pion_aio_fiber.h`.
  *
  * So a task waits here and then does it itself, when its turn has come. What it waits for goes to the kernel with the next
- * question (`changes`), once for all who wait for the same (`fds`), and is over by being told (EV_ONESHOT). Nobody takes back
- * what a task has left early: it is told of once, and then there is nobody. The kqueue is also what other threads wake
- * this one with (`poke`), and the times are the thread's own (`timers`). Files, which have nothing to wait for, go to the threads
- * of the `Io` that do the same for its batches. */
+ * question (`changes`), once for all who wait for the same (`fds`), and is over by being told (EV_ONESHOT). What a task has
+ * left early the kernel may still tell of once, and then there is nobody; but it is not asked for that any more (`fd_unasked`).
+ * The kqueue is also what other threads wake this one with (`poke`), and the times are the thread's own (`timers`). Files, which
+ * have nothing to wait for, go to the threads of the `Io` that do the same for its batches. */
 #define MOST_CHANGES (int32_t)(sizeof((ring *)0)->changes / sizeof(struct kevent))
 static unsigned ring_ready(const ring *r) { (void)r; return 0; } /* whatever it told of can go on already */
 
@@ -32,11 +32,24 @@ static void fd_on(ring *r, fiber *f, on_fd *x, int fd, int side) { /* there is r
   } else EV_SET(&r->changes[r->nchanges++], (uintptr_t)fd, side ? EVFILT_WRITE : EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
   *last = x;
 }
+/* Whoever waits for a descriptor keeps it open. So once nobody does the kernel must not be asked for it: another thread may be
+ * closing it, or what has its number by now. `close` first drops what kqueues hold of a descriptor and then waits for whoever
+ * uses it, and what a kqueue is given in between counts as a use. On macOS it then comes back only once that is told of, which
+ * for a listener may be never, and a program with a thread in there does not end even when it is killed. */
+static void fd_unasked(ring *r, int fd, int side) {
+  for (int32_t i = r->nchanges; i-- > 0;)
+    if (r->changes[i].ident == (uintptr_t)fd && (r->changes[i].filter == EVFILT_WRITE) == side) {
+      r->changes[i] = r->changes[--r->nchanges];
+      return;
+    }
+}
 static void fd_off(ring *r, on_fd *x) {
   if (!x->next) return;
   on_fd **last = &r->fds[x->fd][x->side];
-  if (x->next == x) *last = NULL;
-  else {
+  if (x->next == x) {
+    *last = NULL;
+    fd_unasked(r, x->fd, x->side);
+  } else {
     if (*last == x) *last = x->prev;
     x->next->prev = x->prev;
     x->prev->next = x->next;
@@ -76,12 +89,11 @@ static void ring_ask(sched *s, int64_t wait) {
       fprintf(stderr, "aio: kqueue failed: %s\n", strerror(OWN_ERRNO)); /* nobody could be told to go on */
       abort();
     }
-    int32_t all = r->nchanges;
-    r->nchanges = 0;
-    for (int32_t i = 0; i < all; i++) {
+    while (r->nchanges) { /* one by one, and whoever is told of one takes back its other one */
+      struct kevent one = r->changes[--r->nchanges];
       int k;
-      while ((k = kevent(r->fd, &r->changes[i], 1, NULL, 0, NULL)) < 0 && errno == EINTR) {}
-      if (k < 0) fd_told(r, &r->changes[i], -errno);
+      while ((k = kevent(r->fd, &one, 1, NULL, 0, NULL)) < 0 && errno == EINTR) {}
+      if (k < 0) fd_told(r, &one, -errno);
     }
   }
   s->owed = 2 * TURN;
@@ -129,6 +141,15 @@ static AWAY int32_t fiber_poll(int fd, short events, int bell, int64_t deadline)
   if (bell >= 0) fd_on(r, me, &me->w.fds[1], bell, 0);
   return fiber_stop(s, deadline);
 }
+#ifdef PION_AIO_TESTING
+/* Whether the kernel looks after `fd` for this thread, to read; then no longer. */
+int32_t pion_aio_test_looks_after(int fd);
+int32_t pion_aio_test_looks_after(int fd) {
+  struct kevent e;
+  EV_SET(&e, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+  return !kevent(t_sched->r.fd, &e, 1, NULL, 0, NULL);
+}
+#endif
 
 /* ---- Files ----
  * What goes through the system's memory is done at once: a thread for each small read would be several times its work.

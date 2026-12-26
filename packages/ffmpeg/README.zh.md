@@ -30,7 +30,7 @@
 | 把声音调到统一的响度；找出静音、黑屏和镜头切换 | `Filter`，用 `note` 读出测到的结果 |
 | 读写字幕文件 | `read_subtitles`、`write_subtitles` |
 | 把字幕放进视频，观众可以开关 | 现成的视频：`remux` 加一个 `Track`；正在写的新文件：`SubtitlesConfig` |
-| 把字幕或文字画在画面上 | `subtitles`、`drawtext` 滤镜，写进 `transcode` 或 `Filter`。自带的 FFmpeg 没有这两个滤镜，要用[系统里的](#用系统里的-ffmpeg) |
+| 把字幕或文字画在画面上 | `subtitles`、`drawtext` 滤镜，写进 `transcode` 或 `Filter`，并在 `pion.toml` 里加一行 [`prebuilt = "text"`](#带哪一份-ffmpeg) |
 | 处理过程中改音量、颜色或文字 | `Filter::command` |
 | 把蓝光、DVD 的字幕（它们是图片）画到画面上 | `SubtitleReader`、`Filter::send_subtitle`，完整的程序见 [`examples/burn`](examples/burn/src/main.pion) |
 | 把图片字幕一条一条读出来，得到图片和时间 | `SubtitleReader` |
@@ -110,7 +110,7 @@
 
 ## 会用命令行的，照这张表写
 
-左边是 `ffmpeg` 命令，右边是这里的写法。用[系统里的 FFmpeg](#用系统里的-ffmpeg) 时，每一对得到的画面和声音逐字节相同（[怎么检查的](e2e/transcode/compare.sh)）。用自带的那份时，H.264 是例外：`ffmpeg` 命令多半用 x264 来编，而 x264 是 GPL 许可，自带的里面没有，所以同一行得到的影片看起来差不多，但[不是同一个文件](#没有-x264-时的-h264)。下面有三行要用系统里的：写了 `libx264` 的两行，和「把字幕画在画面上」那一行：
+左边是 `ffmpeg` 命令，右边是这里的写法。用[系统里的 FFmpeg](#用系统里的-ffmpeg) 时，每一对得到的画面和声音逐字节相同（[怎么检查的](e2e/transcode/compare.sh)）。用自带的那份时，H.264 是例外：`ffmpeg` 命令多半用 x264 来编，而 x264 是 GPL 许可，自带的里面没有，所以同一行得到的影片看起来差不多，但[不是同一个文件](#没有-x264-时的-h264)。下面有三行要[换一份 FFmpeg](#带哪一份-ffmpeg)，在 `pion.toml` 里加一行就行：「把字幕画在画面上」用 `prebuilt = "text"`，写了 `libx264` 的两行用 `prebuilt = "gpl"`。
 
 | 想做什么 | 命令行 | 用这个包 |
 | --- | --- | --- |
@@ -442,11 +442,11 @@ let even = ffmpeg::Filter::open(
 | 静音 | `silencedetect=noise=-50dB:d=0.5` | `lavfi.silence_start`、`lavfi.silence_end`（加上 `mono=true` 时，后面带 `.1`、`.2` 等） |
 | 黑屏 | `blackdetect=d=0.2` | `lavfi.black_start`、`lavfi.black_end` |
 | 镜头切换 | `scdet=threshold=10` | `lavfi.scd.time` |
-| 黑边（只有 GPL 版本的 FFmpeg 有） | `cropdetect` | `lavfi.cropdetect.w`、`.h`、`.x`、`.y` |
+| 黑边（[GPL 的那份](#带哪一份-ffmpeg)才有） | `cropdetect` | `lavfi.cropdetect.w`、`.h`、`.x`、`.y` |
 
 这四种写的是秒数或像素数。如果静音或黑屏一直持续到结尾，就只有开始，没有结束。`volumedetect` 和 `loudnorm` 只写到 FFmpeg 的日志里，请改用 `astats=metadata=1` 和 `ebur128`。
 
-颜色查找表（LUT，一种调色用的文件）和要画到画面上的字幕都是文件，所以必须在 `files` 里列出来，而且要写绝对路径：
+颜色查找表（LUT，一种调色用的文件）和要画到画面上的字幕（要写 [`prebuilt = "text"`](#带哪一份-ffmpeg)）都是文件，所以必须在 `files` 里列出来，而且要写绝对路径：
 
 ```pion
 let look = ffmpeg::Filter::open(
@@ -553,7 +553,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - `StreamInfo.light` 说明影片有多亮（MaxCLL、MaxFALL）、是在什么样的屏幕上制作的，`VideoConfig.light` 写回同样的内容。请把它传下去，否则电视只能猜。这里不做任何测量：改过亮度，或者画面是程序自己生成的，请填自己的数值，或者填 `None`。
   - Matroska（MKV）、WebM、MP4 和 MOV 会保存它。MPEG-TS 和裸 HEVC 文件只在画面数据里带有它，所以要读出第一张之后，`StreamInfo.light` 才有值；写的时候，要 FFmpeg 7.1 或更高版本，并且编码器会写进画面里（`libx264`、`libx265`、`libsvtav1`）。
 - **两遍编码**，用来得到指定大小的文件：`Writer::measure(stats, video)` 先收一遍全部画面，只把每处有多难编码写进文件 `stats`；再用同样的 `video` 加上 `measured: stats` 写出影片。必须写明编码器和 `bit_rate`。只编一遍要靠猜：在一次后半段更难编码的测试里，`mpeg4` 和 `mpeg2video` 的大小差了约 20%，两遍只差 3%。如果看重的是质量而不是大小，用 `crf` 编一遍效果一样好，时间只要一半。`libx264`、`libx265`、`libvpx`、`libvpx-vp9`、`libaom-av1`、`mpeg4`、`mpeg2video` 和 `mpeg1video` 可以这样做，其他的会拒绝（`NO_PASSES`），硬件编码器也不行。`libx264` 和 `libx265` 会在 `stats` 旁边再写一个文件，所以请单独用一个文件夹，用完删掉。
-- **AV1**：写 `encoder: "libsvtav1"`，选项例如 `options: [("crf", "35"), ("preset", "8")]`。[`bundled/`](bundled/README.md) 里的 `full` 和 `slim-av1` 带这个编码器，多数系统自带的 FFmpeg 也有；`slim` 没有，错误是 `NoCodec`，`message()` 会说该换哪个版本。解码 AV1 则每个版本都可以。都是 1080p、画质相同时，`preset` 8 的文件比 x264 `medium` 小：实拍小 22%，动画片小 36%，两段屏幕录制都不到它的一半。编码速度上，实拍和动画比它快，屏幕录制比它慢（[数字](bundled/README.md#av1)）；录屏别用 10。12 个线程编 1080p 约占 1 GB 内存，加上 `("svtav1-params", "lp=2")` 降到约 490 MB，速度剩不到一半。画面至少要有 4096 个像素（64 x 64，或者 128 x 32），再小就是 `BadArgument`；SVT-AV1 4 以前的版本要求宽和高都不小于 64。`svtav1-params` 里不要用 `resize-*` 和 `superres-*`：在某些尺寸下，编码器会卡死或崩溃（[详情](bundled/README.md#av1)）。
+- **AV1**：写 `encoder: "libsvtav1"`，选项例如 `options: [("crf", "35"), ("preset", "8")]`。这个包带的几份 FFmpeg 里，除了 `slim` 都有这个编码器，多数系统自带的也有；没有的话，错误是 `NoCodec`，`message()` 会说该换哪一份。解码 AV1 则每一份都可以。都是 1080p、画质相同时，`preset` 8 的文件比 x264 `medium` 小：实拍小 22%，动画片小 36%，两段屏幕录制都不到它的一半。编码速度上，实拍和动画比它快，屏幕录制比它慢（[数字](bundled/README.md#av1)）；录屏别用 10。12 个线程编 1080p 约占 1 GB 内存，加上 `("svtav1-params", "lp=2")` 降到约 490 MB，速度剩不到一半。画面至少要有 4096 个像素（64 x 64，或者 128 x 32），再小就是 `BadArgument`；SVT-AV1 4 以前的版本要求宽和高都不小于 64。`svtav1-params` 里不要用 `resize-*` 和 `superres-*`：在某些尺寸下，编码器会卡死或崩溃（[详情](bundled/README.md#av1)）。
 - **声音**默认是 16 位 PCM；写 `sample_format: ffmpeg::SampleFormat::F32` 就是 32 位浮点数。`ReadOptions`、`AudioConfig`、`audio_input` 和 `Filter::open` 里要各自设置，所以全程都要选它。这样，步骤之间超过最大音量的部分不会被削掉，24 位录音里很轻的部分也能保留。最后写成什么由编码器决定：`aac` 接收浮点数，`flac` 得到 24 位，WAV 要超过 16 位就得写明 `pcm_s24le` 或 `pcm_f32le`。
 - **写（`Writer`）**：当前这份 FFmpeg 有的封装格式和编码器都能用（用 `has_encoder` 查）。不写编码器名字，就用这种封装格式常用的那个，具体是哪个要看这份 FFmpeg 是怎么构建的（MP4 里的 H.264 用[哪一个](#没有-x264-时的-h264)）。
   - `write_video` 紧接着上一张，往后放一帧。`write_video_at` 放在离指定时间最近的那一帧；设了 `VideoConfig.variable_rate`，就正好放在那个时间，适合录屏、幻灯片，以及帧率本来就会变的影片。这时每张画面一直显示到下一张为止，最后一张按帧率显示一帧；想让它停留更久，就再写一次。
@@ -561,7 +561,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - `Writer::open` 接收 `WriterConfig`：可以有几条声音轨（封装格式能放几条就放几条，FLV、WAV 等只能放一条）、每条流的标签、封装格式的选项和 `index_first`。`Writer::create` 是只有一条声音轨时的简短写法。
   - 编码器或选项被拒绝时，那个路径上原来的文件不受影响。封装格式自己拒绝的情况，要等原来的文件已经被替换之后才会发现。
 - **标签、章节和封面**：用 `probe` 和 `cover` 读，用 `Metadata` 写。封面是 JPEG 或 PNG，能放进 MP4、M4A、MP3、FLAC 和 Matroska；其他格式（包括 MOV）会拒绝（`COPY_CONTAINER`）。封装格式没有地方放的标签和章节会被丢掉：MP4 只保留它认识的名字（`title`、`artist`、`album`、`date`、`comment`、`genre` 等；加上选项 `movflags=+use_metadata_tags` 就什么名字都行），FLAC 和 MPEG-TS 不保存章节。章节也算进 MP4 的长度：如果章节的结尾晚于画面，文件会变长。
-- **滤镜（`Filter`）**：用 FFmpeg 自己的[滤镜语言](https://ffmpeg.org/ffmpeg-filters.html)（英文）描述一张滤镜图，最多 64 路输入，每路是 RGBA 画面或 PCM 声音；输出是一路画面或声音，也可以在 `outputs` 里起名字，最多 64 路。时间进出都是微秒，所以 `setpts`、`atempo`、`fps` 和 `trim` 会照它们的意思改变时间。有哪些滤镜要看这份 FFmpeg：比如 `eq` 和 `boxblur` 只有 GPL 版本才有，`drawtext` 要有 FreeType，`subtitles` 和 `ass` 要有 libass（没有就是 `NoFilter`）。
+- **滤镜（`Filter`）**：用 FFmpeg 自己的[滤镜语言](https://ffmpeg.org/ffmpeg-filters.html)（英文）描述一张滤镜图，最多 64 路输入，每路是 RGBA 画面或 PCM 声音；输出是一路画面或声音，也可以在 `outputs` 里起名字，最多 64 路。时间进出都是微秒，所以 `setpts`、`atempo`、`fps` 和 `trim` 会照它们的意思改变时间。有哪些滤镜，要看[带的是哪一份](#带哪一份-ffmpeg)：`drawtext`、`subtitles` 和 `ass` 在 `text` 和 `gpl` 里，`eq`、`boxblur` 这些只在 `gpl` 里。用了没有的滤镜，错误是 `NoFilter`，`message()` 会说该写哪一行。
 - **滤镜的多路输出**（`outputs`）：滤镜图里每个没接上的末端都要起名字，而且只起一次（否则 `BadGraph`）。名字的顺序就是 `output`、`receive`、`receive_any` 和 `close_output` 用的编号（编号不存在是 `BadArg`）。只写 `receive()` 就是第一路。`sample_format` 和 `pixels` 对所有输出都有效。
   - `receive_any` 先把任意一路已经出来的给你，然后才要新的输入，所以不会越积越多。`receive(output=n)` 只等那一路，其他几路这期间出来的会先存着，合计最多 256 MiB 的帧。超过就在处理下一张之前返回 `Other(OUTPUT_FULL)`，一张都不会丢：去取走其他几路的，或者调用 `close_output(n)`，然后继续。最后几帧可能稍微超出上限。这里只计算已经出来的帧；滤镜内部攒着的（`reverse`，或者另一路输入落后时的 `overlay`）没有人计算，只有一路输出时也是这样。
   - `close_output` 释放存着的帧，之后再来的也丢掉。它省的是内存，不省计算；例外是某一路输入只通向这个输出：那路输入就此结束，`send` 会返回 `false`。
@@ -614,7 +614,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 
 ### 没有 x264 时的 H.264
 
-平时用 `ffmpeg` 命令，H.264 多半是 x264 编的。x264 是 GPL 许可，带着它发布的程序自己也得是 GPL，所以这个包带的 FFmpeg 里没有它。不写编码器名字时，用的是：
+平时用 `ffmpeg` 命令，H.264 多半是 x264 编的。x264 是 GPL 许可，带着它发布的程序自己也得是 GPL，所以默认带的 FFmpeg 里没有它。你的程序可以是 GPL 的话，写 `prebuilt = "gpl"`，[换成带 x264 的那份](#带哪一份-ffmpeg)：这里的 H.264 也就由 x264 来编，这一节不用再看。其他几份里，不写编码器名字时，用的是：
 
 | 系统 | 编码器 |
 | --- | --- |
@@ -631,9 +631,9 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 | `libopenh264` | 94.2, 1.6 倍 | 90.3, 1.2 倍 | 100.0, 1.8 倍 |
 | `h264_mf` | 92.6, 1.8 倍 | 99.6, 2.7 倍 | 99.9, 1.8 倍 |
 
-也就是说，文件是 x264 的 1.2～2.8 倍大，画质最多比它低 4 分，有时更好。`h264_videotoolbox` 是在 Apple 芯片的 Mac 上测的；Intel 的 Mac 不能按画质来编，会按尺寸和帧率给码率，这种情况没有测过。想自己定码率，就写 `VideoConfig.bit_rate`。想要文件最小，用[系统里的 FFmpeg](#用系统里的-ffmpeg)的 `libx264`，或者用 [AV1](bundled/README.md#av1)（英文），自带的这份里就有：`encoder: "libsvtav1"`。
+也就是说，文件是 x264 的 1.2～2.8 倍大，画质最多比它低 4 分，有时更好。`h264_videotoolbox` 是在 Apple 芯片的 Mac 上测的；Intel 的 Mac 不能按画质来编，会按尺寸和帧率给码率，这种情况没有测过。想自己定码率，就写 `VideoConfig.bit_rate`。想要文件最小，用 [AV1](bundled/README.md#av1)（英文）：`encoder: "libsvtav1"`，除了 `slim`，每一份里都有；你的程序可以是 GPL 的话，也可以用 x264。
 
-**画面最大能多大**：在 Mac 上，宽或高超过 4096 时，编码的不再是芯片，而是苹果的软件编码器，按码率来编，慢一些（试到 7680x4320）。在 Windows 上最大 8192x4320，竖着也行（在 Windows 11、Windows Server 2022 和 2025 上量的，更老的可能小一些）。在 Linux 上，还有系统不带编码器的 Windows 上，像素总数最多和 4096x2304 一样多，竖着也行。更大的，例如 Linux 上的 5K 录屏、8K 影片，会报错，并告诉你怎么办：先缩小，`filter="scale=3840:-2"`；或者改用 AV1，`encoder: "libsvtav1"`（`slim` 里没有）；或者用[系统里的 FFmpeg](#用系统里的-ffmpeg)，x264 没有这个限制。太小的也不行：`libopenh264` 至少要 16x16；`h264_mf` 的宽和高都要超过 32，不够时，报错会叫你改用 `libopenh264`。
+**画面最大能多大**：在 Mac 上，宽或高超过 4096 时，编码的不再是芯片，而是苹果的软件编码器，按码率来编，慢一些（试到 7680x4320）。在 Windows 上最大 8192x4320，竖着也行（在 Windows 11、Windows Server 2022 和 2025 上量的，更老的可能小一些）。在 Linux 上，还有系统不带编码器的 Windows 上，像素总数最多和 4096x2304 一样多，竖着也行。更大的，例如 Linux 上的 5K 录屏、8K 影片，会报错，并告诉你怎么办：先缩小，`filter="scale=3840:-2"`；或者改用 AV1，`encoder: "libsvtav1"`（`slim` 里没有）；或者用 x264，它没有这个限制，写 [`prebuilt = "gpl"`](#带哪一份-ffmpeg) 或者用[系统里的 FFmpeg](#用系统里的-ffmpeg)。太小的也不行：`libopenh264` 至少要 16x16；`h264_mf` 的宽和高都要超过 32，不够时，报错会叫你改用 `libopenh264`。
 
 ### 不重新编码的复制（`Remuxer`、`remux`）
 
@@ -1099,6 +1099,7 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.28.0 | 要往画面上画字（`subtitles`、`ass`、`drawtext`），或者用 x264、x265，得链接系统里的 FFmpeg，或者自己编一份，报错也是这样说的 | 两样都有现成的，写 `prebuilt = "text"` 或 `prebuilt = "gpl"` 就行（[各有什么](#带哪一份-ffmpeg)），报错会说该写哪一行 | 不用改。只为这几样写了 `prebuilt = "none"` 的，可以改成 `"text"`；程序是 GPL 的，可以改成 `"gpl"` |
 | 0.28.0 | 流里写明要裁掉左边或上边的 H.264 和 HEVC 影片，画面不对。VideoToolbox 给的尺寸对、位置错：该裁的还在，右边或下边却少了同样多；VAAPI、Direct3D 11 和 CUDA 给的一点没裁；FFmpeg 自己的解码器在左边最多会留下 62 个像素 | 正好是流里写明的那一块，尺寸和 `info` 说的一样 | 不用改 |
 | 0.27.1 | 在 Mac 上，宽或高超过 4096 的画面（例如 5K 录屏）编不成 H.264，虚拟机里多大的都编不成，报错里有 `Cannot create compression session` | 自动改用苹果的软件编码器，[按码率来编，慢一些](#没有-x264-时的-h264) | 不用改。宁可报错的，写 `options: [("allow_sw", "0")]` |
 | 0.27.1 | 画面的大小超出 H.264 编码器的范围时（Linux 上像素比 4096x2304 多，Windows 上超过 8192x4320，还有太小的），报错是 `Other(..)`，看不出该怎么办 | 报错是 `BadArg`，写明[最大能多大、可以怎么办](#没有-x264-时的-h264) | 按 `Other(..)` 来判断的，改成 `BadArg` |
@@ -1153,22 +1154,34 @@ fr.close()?
 
 ## 安装和许可证
 
-下面这些系统什么都不用装。`pionc build` 第一次会从本仓库的发布页下载 FFmpeg 9.0.3，和包里写死的 SHA-256 核对，再把它的六个库放到你的程序旁边，许可证放在 `licenses/ffmpeg/`。发布程序时把它们一起带上：
+在 Linux、macOS 和 Windows 上什么都不用装。`pionc build` 第一次会从本仓库的发布页下载 FFmpeg 9.0.3，和包里写死的 SHA-256 核对，再把它的六个库放到你的程序旁边，许可证放在 `licenses/ffmpeg/`。发布程序时把它们一起带上。
 
-| 系统 | 下载（括号里是下面说的 `slim`） | 放在程序旁边的 |
-| --- | ---: | ---: |
-| Linux x86-64 | 11.8 MB（4.9） | 34 MB（15） |
-| Linux arm64 | 10.1 MB（4.1） | 27 MB（12） |
-| macOS arm64 | 9.4 MB（3.5） | 28 MB（11） |
-| macOS x86-64 | 12.1 MB（4.6） | 37 MB（15） |
-| Windows x86-64 | 11.5 MB（4.7） | 34 MB（15） |
+### 带哪一份 FFmpeg
 
-想要小一点、只处理常见影片，也不用 RTMP 和 RTSP（[里面有什么，英文](bundled/README.md#what-is-in-it)），在你程序的 `pion.toml` 里加：
+你来选，在你程序的 `pion.toml` 里写一行：
 
 ```toml
 [link.dep.ffmpeg]
-prebuilt = "slim"
+prebuilt = "text"
 ```
+
+| 写什么 | 你的程序可以是什么许可 | 里面有什么 | 谁该用 |
+| --- | --- | --- | --- |
+| 不写 | 什么许可都行，不开源也行（这份 FFmpeg 是 LGPL 2.1 或更高版本） | FFmpeg 自己的解码器和滤镜，只缺属于 GPL 的滤镜。能编 H.264（[不是 x264](#没有-x264-时的-h264)）、H.265（macOS 和 Windows）、AV1、VP8、VP9、Opus、MP3、AAC 等。不能往画面上画字 | 大多数程序 |
+| `prebuilt = "text"` | 什么许可都行，不开源也行（这份是 LGPL 3） | 和上面一样，再加 `subtitles`、`ass`、`drawtext` 三个滤镜 | 要把字幕、标题或文字水印画到画面上的 |
+| `prebuilt = "gpl"` | **带着它发布的程序自己也得是 GPL，要公开源码。**只在自己的机器上跑、不给别人的，不受影响 | 和 `text` 一样，再加 x264、x265，和 FFmpeg 里属于 GPL 的滤镜，例如 `eq`、`boxblur`、`hqdn3d`、`delogo`、`cropdetect` | 本来就是 GPL 的程序，还有只跑在自己服务器上的服务 |
+| `prebuilt = "slim"` | 什么许可都行，不开源也行（和第一份一样，LGPL 2.1 或更高版本） | 只有常见影片用得到的（[清单，英文](bundled/README.md#what-is-in-it)），没有 RTMP、RTSP 和 AV1 编码器。不能往画面上画字 | 体积要小的程序 |
+| `prebuilt = "none"` | 看[系统里的 FFmpeg](#用系统里的-ffmpeg) 是什么许可，Debian 和 Homebrew 的都是 GPL | 看系统里那份编进了什么 | 要在 Linux 上打开 `https` 地址、用 SRT 的，还有在 Linux 和 Windows 上用 `ffmpeg_devices` 录制的 |
+
+要下载多少，放在程序旁边占多少（连许可证），单位都是 MB：
+
+| 系统 | 不写 | `text` | `gpl` | `slim` |
+| --- | ---: | ---: | ---: | ---: |
+| Linux x86-64 | 11.8, 34 | 12.6, 37 | 14.5, 52 | 4.9, 15 |
+| Linux arm64 | 10.1, 27 | 10.9, 30 | 13.0, 38 | 4.1, 12 |
+| macOS arm64 | 9.4, 28 | 10.1, 30 | 11.6, 38 | 3.5, 11 |
+| macOS x86-64 | 12.1, 37 | 13.0, 39 | 14.8, 53 | 4.6, 15 |
+| Windows x86-64 | 11.5, 34 | 12.3, 37 | 14.2, 52 | 4.7, 15 |
 
 ### 下载不下来的时候
 
@@ -1180,11 +1193,11 @@ export PION_PREBUILT_MIRROR=https://gh-proxy.com/
 
 2026 年 12 月 26 日从大陆各试了 46 次，GitHub 通了 35 次，这个镜像通了 45 次。它不是我们的，说不定哪天就没了；但它没法把文件换掉，下载完照样核对 SHA-256。PowerShell 里写成 `$env:PION_PREBUILT_MIRROR = "https://gh-proxy.com/"`。
 
-都不行的话，用别的办法把[你的系统对应的压缩包](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg-bundled-9.0.3-4)拿过来，按完整地址放进一个文件夹。比如文件夹是 `/srv/mirror`：
+都不行的话，用别的办法从[发布页](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg-bundled-9.0.3-5)把你的系统对应的压缩包拿过来，按完整地址放进一个文件夹。名字里是 `-full` 的，就是不写那一行时用的；`-full-text` 是 `text`，`-full-gpl` 是 `gpl`。比如文件夹是 `/srv/mirror`：
 
 ```sh
-mkdir -p /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4
-cp ffmpeg-linux-x86_64-full.tar.xz /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/
+mkdir -p /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-5
+cp ffmpeg-linux-x86_64-full.tar.xz /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-5/
 export PION_PREBUILT_MIRROR=file:///srv/mirror/
 ```
 
@@ -1192,7 +1205,7 @@ export PION_PREBUILT_MIRROR=file:///srv/mirror/
 
 ### 用系统里的 FFmpeg
 
-要用 x264、x265，在 Linux 上打开 `https` 地址，用 SRT，往画面上画字幕和文字（`subtitles`、`drawtext`），或者要用上面那份没有的其他部分，就链接系统里的 FFmpeg，5.1 或更高版本。缺了哪样，错误信息也会这样告诉你。在你程序的 `pion.toml` 里加：
+要在 Linux 上打开 `https` 地址、用 SRT，或者要用上面几份都没有的部分，就链接系统里的 FFmpeg，5.1 或更高版本。缺了哪样，错误信息也会这样告诉你。在你程序的 `pion.toml` 里加：
 
 ```toml
 [link.dep.ffmpeg]
@@ -1213,10 +1226,10 @@ prebuilt = "none"
 
 ### 其他系统，和自己编的 FFmpeg
 
-iOS、Android、Alpine 和其他处理器没有现成的 FFmpeg。程序的 `pion.toml` 里要像上面那样写 `prebuilt = "none"`，否则 `pionc` 会停在 `E_PREBUILT_SELECT`。[`bundled/`](bundled/README.md)（英文）能为 iOS 和 Android 编一份，也写明了还要加什么。其中的 `-text` 版本还能画字幕和文字，大约多 2.5 MB。系统目录总是最后才找，所以程序自带的那份优先。如果另一个依赖还是带进了主版本号不同的 FFmpeg，那么每次打开都会以 `Other(ffmpeg::LIBRARY_VERSION)` 失败，`message` 会说出是哪个库、两个版本各是多少。
+iOS、Android、Alpine 和其他处理器没有现成的 FFmpeg。程序的 `pion.toml` 里要像上面那样写 `prebuilt = "none"`，否则 `pionc` 会停在 `E_PREBUILT_SELECT`。[`bundled/`](bundled/README.md)（英文）能为 iOS 和 Android 编一份，也写明了还要加什么；名字里带 `-text` 的还能画字幕和文字，大约多 2.5 MB。系统目录总是最后才找，所以程序自带的那份优先。如果另一个依赖还是带进了主版本号不同的 FFmpeg，那么每次打开都会以 `Other(ffmpeg::LIBRARY_VERSION)` 失败，`message` 会说出是哪个库、两个版本各是多少。
 
 ### 许可证
 
-这个包是 MIT 许可。它带的 FFmpeg 是 LGPL 2.1 或更高版本：什么许可的程序都可以带着它发布，不开源的也行，只要[做到 LGPL 要求的几件事](bundled/README.md#what-a-program-that-ships-them-has-to-do)（英文），主要是写明用了它、带上 `licenses/`、让那几个库保持单独的文件。系统里的 FFmpeg 如果带了 `libx264` 之类的部分，就是 GPL，Debian 和 Homebrew 的都是；带着那一份发布的程序，自己也得是 GPL。**分发 `-text` 版本时，请按 LGPL 3**：它们包含 FreeType，严格来说，FreeType 的许可证和 LGPL 2.1 不能放在一起（[详细说明，英文](bundled/README.md#text-and-subtitles)）。`license()` 返回当前这份的许可证，对 `-text` 版本它也返回「LGPL version 2.1 or later」，因为 FFmpeg 自己就是这样说的。
+这个包是 MIT 许可。不写那一行时带的 FFmpeg，还有 `slim`，是 LGPL 2.1 或更高版本：什么许可的程序都可以带着它发布，不开源的也行，只要[做到 LGPL 要求的几件事](bundled/README.md#what-a-program-that-ships-them-has-to-do)（英文），主要是写明用了它、带上 `licenses/`、让那几个库保持单独的文件。**`text` 按 LGPL 3 分发**，要做的事一样：它包含 FreeType，严格来说，FreeType 的许可证和 LGPL 2.1 不能放在一起（[详细说明，英文](bundled/README.md#text-and-subtitles)）。**`gpl` 是 GPL 2 或更高版本：带着它发布的程序，整个都得是 GPL，还要给出源码**（[详细说明，英文](bundled/README.md#x264-and-x265)）。系统里的 FFmpeg 如果带了 `libx264` 之类的部分，也是这样，Debian 和 Homebrew 的都是。`license()` 返回当前这份的许可证，对 `text` 它也返回「LGPL version 2.1 or later」，因为 FFmpeg 自己就是这样说的。
 
 这些许可证都不管专利。H.264、H.265 和 AAC 在一些国家有专利，由系统来编码也一样（[详细说明，英文](bundled/README.md#patents-not-legal-advice)）。要拿去做生意，请先找人确认。

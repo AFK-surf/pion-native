@@ -44,7 +44,7 @@ static const char *const BSFS[] = {
 // What went wrong last on this thread, for `strerror` to name the filter, or the input option (`pion_ffmpeg_input.h`).
 static _Thread_local struct {
     int32_t code;
-    char text[480];
+    char text[512]; // with what `elsewhere` says
 } t_bsf;
 
 static int32_t bsf_says(int32_t code, const char *format, ...) {
@@ -78,8 +78,9 @@ static int32_t no_encoder(const char *name, enum AVCodecID id) {
     if (name[0] == 0 && id == AV_CODEC_ID_NONE) {
         return bsf_says(PION_FFMPEG_E_NO_CODEC, "the container has no usual encoder for this stream: name one");
     }
+    const char *usual = id == AV_CODEC_ID_H264 ? "libx264" : id == AV_CODEC_ID_HEVC ? "libx265" : "";
     return bsf_says(PION_FFMPEG_E_NO_CODEC, "this FFmpeg build has no encoder %s%s%s", name[0] != 0 ? "" : "for ",
-                    name[0] != 0 ? bsf_name(name).s : avcodec_get_name(id), PION_FFMPEG_ELSEWHERE);
+                    name[0] != 0 ? bsf_name(name).s : avcodec_get_name(id), elsewhere(name[0] != 0 ? name : usual));
 }
 
 static int bsf_allowed(const char *name) {

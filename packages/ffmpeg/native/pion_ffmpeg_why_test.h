@@ -21,7 +21,7 @@ static void test_why(void) {
     WHY_HAS(graph1("null,movie=/etc/passwd"), PION_FFMPEG_E_FILTER_REFUSED, "filter movie");
     WHY_HAS(graph1("negate=no_such=1"), PION_FFMPEG_E_FILTER_OPTION, "negate has no option 'no_such'");
     WHY_HAS(graph1("metadata=print:file=/tmp/x"), PION_FFMPEG_E_FILTER_REFUSED, "option file of the filter metadata");
-    WHY_HAS(graph1("lut3d=file=/none"), PION_FFMPEG_E_FILTER_REFUSED, "filter lut3d is not allowed");
+    WHY_HAS(graph1("lut3d=file=/none"), PION_FFMPEG_E_FILTER_REFUSED, "filter lut3d reads files, and `files` lists none");
     WHY_HAS(with_file("lut3d=file=/none", path), PION_FFMPEG_E_FILTER_REFUSED, "that is listed");
     WHY_HAS(graph1("[in][b]overlay,split[b][out]"), PION_FFMPEG_E_BAD_GRAPH, "loop");
     WHY_HAS(graph1("scale=w=nonsense"), AVERROR(EINVAL), "nonsense");
@@ -61,11 +61,11 @@ static void test_why(void) {
         CHECK(t > 0);
         const char *format = k == 0 ? "of_another_build" : "", *lacks = k == 0 ? "no container 'of_another_build'" : "with that ending";
         EQ(k == 0 ? writer(other, NAMES("of_another_build\0\0mpeg4\0\0"), w) : writer(other, NAMES("\0\0mpeg4\0\0"), w), AVERROR(EINVAL));
-        lacks_here(AVERROR(EINVAL), lacks);
+        lacks_here(AVERROR(EINVAL), lacks, "none");
         EQ(pion_ffmpeg_remux_open(other, (int64_t)strlen(other), format, (int64_t)strlen(format), PION_FFMPEG_COPY_ALL, NULL, 0, 0), AVERROR(EINVAL));
-        lacks_here(AVERROR(EINVAL), lacks);
+        lacks_here(AVERROR(EINVAL), lacks, "none");
         EQ(tc_output(t, &(tc_out_t){.path = other, .format = format, .video = "mpeg4"}), AVERROR(EINVAL));
-        lacks_here(AVERROR(EINVAL), lacks);
+        lacks_here(AVERROR(EINVAL), lacks, "none");
         EQ(pion_ffmpeg_transcode_close(t), 0);
     }
     at(other, "y2.mp4");

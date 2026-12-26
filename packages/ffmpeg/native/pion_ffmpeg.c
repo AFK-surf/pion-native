@@ -2498,6 +2498,11 @@ typedef struct reader {
     int64_t skip_us;  // after a seek, frames that end by then are dropped; UNKNOWN = none
     int64_t video_skip_us; // video frames ending by then skip fetch/convert; UNKNOWN = none
     int64_t video_skipped; // count of video frames skipped via video_skip_us since last take
+    enum AVDiscard video_discard; // active video decoder skip_frame mode
+    AVFrame *last_skipped; // most recently skipped video frame, emitted at EOF so playback ends on the final frame
+    int has_last_skipped;
+    int64_t last_skipped_pts;
+    int64_t last_skipped_dur;
 
     int may_be_late; // the caller of this call takes a `late_t`
     int want_w, want_h, want_rate, want_channels, want_float, threads, upright, to_sdr, hardware, deep;
@@ -2676,7 +2681,12 @@ static void reader_free(reader_t *r) {
     free(r->mem);
     av_packet_free(&r->pkt);
     av_frame_free(&r->frame);
+    av_frame_free(&r->last_skipped);
     av_frame_free(&r->fetched);
+    if (r->has_last_skipped) {
+        av_frame_unref(r->last_skipped);
+        r->has_last_skipped = 0;
+    }
     free(r->tone);
     sws_freeContext(r->sws);
     rgba_free(&r->rgba);
@@ -2911,7 +2921,12 @@ static int leave_device(reader_t *r) {
     }
     avcodec_free_context(&r->video.ctx);
     r->video.ctx = c;
+    r->video.ctx->skip_frame = r->video_discard;
     av_frame_free(&r->fetched);
+    if (r->has_last_skipped) {
+        av_frame_unref(r->last_skipped);
+        r->has_last_skipped = 0;
+    }
     r->by_device = 0;
     r->catching_up = 1;
     r->kept_next = 0;
@@ -3044,7 +3059,12 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     r->audio[0].index = -1;
     r->skip_us = PION_FFMPEG_UNKNOWN;
     r->video_skip_us = PION_FFMPEG_UNKNOWN;
+    if (r->has_last_skipped) {
+        av_frame_unref(r->last_skipped);
+        r->has_last_skipped = 0;
+    }
     r->video_skipped = 0;
+    r->video_discard = AVDISCARD_DEFAULT;
     r->want_w = (int)cfg[PION_FFMPEG_RCFG_WIDTH];
     r->want_h = (int)cfg[PION_FFMPEG_RCFG_HEIGHT];
     r->want_rate = (int)cfg[PION_FFMPEG_RCFG_RATE];
@@ -4647,7 +4667,23 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
         if (rc == AVERROR_EOF) {
             d->done = 1;
             info[8] = d->index;
-            return d != &r->video ? give_audio(r, d, NULL, d->next_us, out, info) : 0;
+            if (d != &r->video) {
+                return give_audio(r, d, NULL, d->next_us, out, info);
+            }
+            if (r->has_last_skipped) {
+                r->has_last_skipped = 0;
+                av_frame_move_ref(r->frame, r->last_skipped);
+                int f_rc = fetch(r);
+                int64_t n = f_rc == 0 ? give_video(r, r->last_skipped_pts, r->last_skipped_dur, out, info) : 0;
+                av_frame_unref(r->frame);
+                if (n > 0) {
+                    if (r->video_skipped > 0) {
+                        r->video_skipped--;
+                    }
+                    return n;
+                }
+            }
+            return 0;
         }
         if (rc >= 0 && d == &r->video && FAILS_AT_PICTURE(r)) {
             av_frame_unref(r->frame);
@@ -4672,7 +4708,21 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
                          pts < r->video_skip_us && pts + dur <= r->video_skip_us);
         if (skip_late) {
             r->video_skipped++;
+            if (r->last_skipped == NULL) {
+                r->last_skipped = av_frame_alloc();
+            }
+            if (r->last_skipped != NULL) {
+                av_frame_unref(r->last_skipped);
+                av_frame_move_ref(r->last_skipped, r->frame);
+                r->has_last_skipped = 1;
+                r->last_skipped_pts = pts;
+                r->last_skipped_dur = dur;
+            }
         } else if (!skip_seek) {
+            if (d == &r->video && r->has_last_skipped) {
+                av_frame_unref(r->last_skipped);
+                r->has_last_skipped = 0;
+            }
             info[8] = d->index;
             rc = d != &r->video ? 0 : fetch(r);
             if (rc < 0 && leave_device(r)) {
@@ -4986,6 +5036,14 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
     r->kept_gap = r->catching_up = 0;
     r->skip_us = pos_us;
     r->video_skip_us = PION_FFMPEG_UNKNOWN;
+    if (r->has_last_skipped) {
+        av_frame_unref(r->last_skipped);
+        r->has_last_skipped = 0;
+    }
+    r->video_discard = AVDISCARD_DEFAULT;
+    if (r->video.ctx != NULL) {
+        r->video.ctx->skip_frame = AVDISCARD_DEFAULT;
+    }
     NET_LOOK(r);
     rc = (int)NET_LEAVE(r, r->lost != 0 ? r->lost : rc);
     release(s);
@@ -5013,6 +5071,93 @@ int64_t pion_ffmpeg_reader_take_skipped_video(int64_t h) {
     r->video_skipped = 0;
     release(s);
     return n;
+}
+
+int32_t pion_ffmpeg_reader_video_discard(int64_t h, int32_t mode) {
+    enum AVDiscard d;
+    if (mode == PION_FFMPEG_DISCARD_DEFAULT) {
+        d = AVDISCARD_DEFAULT;
+    } else if (mode == PION_FFMPEG_DISCARD_NONREF) {
+        d = AVDISCARD_NONREF;
+    } else if (mode == PION_FFMPEG_DISCARD_NONKEY) {
+        d = AVDISCARD_NONKEY;
+    } else {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    reader_t *r = s->obj;
+    r->video_discard = d;
+    if (r->video.ctx != NULL) {
+        r->video.ctx->skip_frame = d;
+    }
+    release(s);
+    return 0;
+}
+
+int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
+    if (min_pts_us < 0 || min_pts_us > FAR_US) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    reader_t *r = s->obj;
+    if (r->bitmaps != NULL || r->capture != NULL) {
+        release(s);
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    if (r->parts != NULL || r->video.index < 0 || r->fmt->pb == NULL ||
+        (r->fmt->pb->seekable & AVIO_SEEKABLE_NORMAL) == 0) {
+        int32_t lost = r->lost;
+        release(s);
+        return lost != 0 ? lost : 0;
+    }
+    if (r->fmt->duration != AV_NOPTS_VALUE && r->fmt->duration > 0 && min_pts_us >= r->fmt->duration) {
+        release(s);
+        return 0;
+    }
+    NET_ENTER(r);
+    const AVStream *st = r->fmt->streams[r->video.index];
+    int64_t target_us = min_pts_us + r->start_us;
+    int64_t min_st = av_rescale_q_rnd(target_us, AV_TIME_BASE_Q, st->time_base, AV_ROUND_UP);
+    int64_t saved_pos = avio_tell(r->fmt->pb);
+    int rc = avformat_seek_file(r->fmt, r->video.index, min_st, min_st, INT64_MAX, 0);
+    if (rc < 0) {
+        if (saved_pos >= 0) {
+            avio_seek(r->fmt->pb, saved_pos, SEEK_SET);
+        }
+        NET_LOOK(r);
+        int32_t err = (int32_t)NET_LEAVE(r, r->lost);
+        release(s);
+        return err < 0 ? status_of(err) : 0;
+    }
+    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        decoder_t *d = decoder_of(r, (int)i);
+        if (d != NULL) {
+            avcodec_flush_buffers(d->ctx);
+            swr_free(&d->swr);
+            d->done = 0;
+            d->next_us = min_pts_us;
+        }
+    }
+    r->eof = 0;
+    r->cut = r->half = r->lacks = 0;
+    forget_kept(r, r->n_kept);
+    r->kept_gap = r->catching_up = 0;
+    r->skip_us = PION_FFMPEG_UNKNOWN;
+    r->video_skip_us = PION_FFMPEG_UNKNOWN;
+    if (r->has_last_skipped) {
+        av_frame_unref(r->last_skipped);
+        r->has_last_skipped = 0;
+    }
+    NET_LOOK(r);
+    int32_t err = (int32_t)NET_LEAVE(r, r->lost);
+    release(s);
+    return err < 0 ? status_of(err) : 1;
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -579,7 +579,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - 浏览器里没有这个功能。
 - **按需取数据（`Feed`）**：这时 FFmpeg 不连接任何人，所以向谁要数据只由你的程序决定。放在 `Feed` 里的播放列表会被拒绝，和从内存打开时一样：[`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) 用同样的方式播放 HLS 和 DASH。总大小必须事先知道。`Reader::open_feed`、`read_frame` 和 `seek` 会等取数据的线程：绝不要在那个线程上调用它们，也不要在不能等待的线程上调用。如果那个线程没了或卡住了，等到 `timeout_ms`（默认 30 秒）内没有来任何需要的数据，它们就返回 `FEED_TIMEOUT`；只要来了一个需要的字节，就重新计时。调用 `Feed::fail` 之后，会立即返回 `FEED_FAILED`。这类失败绝不会被当成影片结束，而且这个 `Reader` 从此一直是失败状态。浏览器里没有这个功能。
 - **按顺序送数据（`Parts`）**：用于从第一个字节到最后一个字节依次到来、谁也不知道总大小的输入，例如网络流里一段接一段的分片：用 `Parts::give` 送进去，用 `Reader::open_parts` 读（支持 MPEG-TS、分段 MP4、ADTS、MP3，写了 `input` 时还有没有文件头的裸数据）。`give` 从不等待，所以要看着 `Parts::waiting`，别让内存无限增长；每用完一段，`Bell`（用来叫醒等待线程的铃）会响一次。在这种输入上，`seek` 只能往后跳，`info` 也不知道总时长。`ffmpeg_stream` 就是用它做的。
-- **转色前跳过过期画面**：`Reader::set_video_skip_before(Some(min_pts_us))` 会在 GPU 回读、色彩转换与 RGBA 分配之前丢弃结束时间（`pts_us + duration_us`）不晚于 `min_pts_us` 的视频帧，不影响音频，也不破坏参考帧（含 B 帧）。传 `None` 或 `seek` 会清空门槛；`Reader::take_skipped_video()` 返回并清零已跳过的帧数。
+- **转色前跳过过期画面**：`Reader::set_video_skip_before(Some(min_pts_us))` 会在 GPU 回读、色彩转换与 RGBA 分配之前丢弃结束时间（`pts_us + duration_us`）不晚于 `min_pts_us` 的视频帧，不影响音频，也不破坏参考帧（含 B 帧）。传 `None` 或 `seek` 会清空门槛；`Reader::take_skipped_video()` 返回并清零已跳过的帧数。当解码本身慢于实时时，`Reader::set_video_discard(VideoDiscard::NonRef | NonKey)` 可让解码器跳过非参考帧或非关键帧（`seek` 会重置为 `Default`），`Reader::seek_keyframe_after(min_pts_us)` 则直接向前跳到不早于 `min_pts_us` 的首个关键帧而不做逐帧追赶（若无更晚关键帧或输入不可跳转，返回 `Ok(false)` 且不改变当前位置）。
 - **没有的**：把图片形式的字幕（PGS、DVD、DVB）读成文字，因为这里不认图片里的字。它们可以[画到画面上，也可以读成图片](#图片形式的字幕subtitlereader)，还可以原样复制。
 
 ### 从文件到文件（`transcode`、`Transcoder`）

@@ -18,12 +18,12 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - Functions: [`version`](#version), [`license`](#license), [`has_encoder`](#has_encoder), [`has_decoder`](#has_decoder), [`has_protocol`](#has_protocol), [`load_openh264`](#load_openh264), [`set_log_level`](#set_log_level)
 
 - **[Reading: files, bytes, feeds and parts](#reading-files-bytes-feeds-and-parts)**
-  - Types: [`Hdr`](#hdr), [`Hardware`](#hardware), [`SampleFormat`](#sampleformat), [`Pixels`](#pixels), [`Transfer`](#transfer), [`Light`](#light), [`Screen`](#screen), [`ReadOptions`](#readoptions), [`StreamKind`](#streamkind), [`StreamInfo`](#streaminfo), [`ProgramInfo`](#programinfo), [`MediaInfo`](#mediainfo), [`Chapter`](#chapter), [`VideoFrame`](#videoframe), [`AudioFrame`](#audioframe), [`Frame`](#frame), [`Reader`](#reader), [`Network`](#network), [`Cancel`](#cancel), [`Feed`](#feed), [`FeedRange`](#feedrange), [`DeviceSource`](#devicesource), [`CaptureStats`](#capturestats), [`Bell`](#bell), [`Parts`](#parts), [`PartsWaiting`](#partswaiting)
+  - Types: [`Hdr`](#hdr), [`Hardware`](#hardware), [`SampleFormat`](#sampleformat), [`Pixels`](#pixels), [`Transfer`](#transfer), [`Light`](#light), [`Screen`](#screen), [`ReadOptions`](#readoptions), [`StreamKind`](#streamkind), [`StreamInfo`](#streaminfo), [`ProgramInfo`](#programinfo), [`MediaInfo`](#mediainfo), [`Chapter`](#chapter), [`VideoFrame`](#videoframe), [`AudioFrame`](#audioframe), [`Frame`](#frame), [`Reader`](#reader), [`Network`](#network), [`Cancel`](#cancel), [`Feed`](#feed), [`FeedRange`](#feedrange), [`DeviceSource`](#devicesource), [`CaptureStats`](#capturestats), [`Bell`](#bell), [`Parts`](#parts), [`PartsWaiting`](#partswaiting), [`VideoDiscard`](#videodiscard)
   - Functions: [`read_options`](#read_options), [`network`](#network-1), [`cover`](#cover), [`probe`](#probe), [`picture_at`](#picture_at)
   - `ProgramInfo`: [`tag`](#programinfotag)
   - `StreamInfo`: [`tag`](#streaminfotag)
   - `MediaInfo`: [`tag`](#mediainfotag)
-  - `Reader`: [`open`](#readeropen), [`open_bytes`](#readeropen_bytes), [`open_feed`](#readeropen_feed), [`open_url`](#readeropen_url), [`open_parts`](#readeropen_parts), [`open_devices`](#readeropen_devices), [`capture_stats`](#readercapture_stats), [`end_capture`](#readerend_capture), [`clock_us`](#readerclock_us), [`cover`](#readercover), [`info`](#readerinfo), [`read_frame`](#readerread_frame), [`read_from`](#readerread_from), [`uses_hardware`](#readeruses_hardware), [`seek`](#readerseek), [`set_video_skip_before`](#readerset_video_skip_before), [`take_skipped_video`](#readertake_skipped_video), [`close`](#readerclose)
+  - `Reader`: [`open`](#readeropen), [`open_bytes`](#readeropen_bytes), [`open_feed`](#readeropen_feed), [`open_url`](#readeropen_url), [`open_parts`](#readeropen_parts), [`open_devices`](#readeropen_devices), [`capture_stats`](#readercapture_stats), [`end_capture`](#readerend_capture), [`clock_us`](#readerclock_us), [`cover`](#readercover), [`info`](#readerinfo), [`read_frame`](#readerread_frame), [`read_from`](#readerread_from), [`uses_hardware`](#readeruses_hardware), [`seek`](#readerseek), [`set_video_skip_before`](#readerset_video_skip_before), [`take_skipped_video`](#readertake_skipped_video), [`set_video_discard`](#readerset_video_discard), [`seek_keyframe_after`](#readerseek_keyframe_after), [`close`](#readerclose)
   - `Cancel`: [`new`](#cancelnew), [`cancel`](#cancelcancel), [`close`](#cancelclose)
   - `Feed`: [`new`](#feednew), [`next`](#feednext), [`give`](#feedgive), [`fail`](#feedfail), [`close`](#feedclose)
   - `Bell`: [`new`](#bellnew), [`ring`](#bellring), [`wait`](#bellwait), [`now_ms`](#bellnow_ms), [`close`](#bellclose)
@@ -1469,7 +1469,7 @@ Moves to `pos_us` from the start. The next picture is the one shown at that time
 pub fn Reader::set_video_skip_before(self : Reader, min_pts_us : Option[Int64]) -> Result[Unit, FfmpegError]
 ```
 
-Drops decoded video frames whose end (`pts_us + duration_us`) is at or before `min_pts_us` before GPU download and colour conversion; `None` clears the threshold. Audio frames are unaffected, and `seek` clears the threshold.
+Drops decoded video frames whose end (`pts_us + duration_us`) is at or before `min_pts_us` before GPU download and colour conversion; `None` clears the threshold. If the final video frame before EOF was skipped, it is still converted and returned at EOF so playback ends on the last picture. Audio frames are unaffected, and `seek` clears the threshold.
 
 ### `Reader::take_skipped_video`
 
@@ -1478,6 +1478,37 @@ pub fn Reader::take_skipped_video(self : Reader) -> Result[Int64, FfmpegError]
 ```
 
 Returns and resets the number of video frames skipped by `set_video_skip_before` since the last call.
+
+### `VideoDiscard`
+
+```pion
+pub enum VideoDiscard {
+  /// Decode every frame (default).
+  Default
+  /// Skip non-reference frames (e.g. B-frames) without corrupting reference frames.
+  NonRef
+  /// Decode keyframes only.
+  NonKey
+}
+```
+
+Which video frames the decoder itself may skip (`Reader::set_video_discard`).
+
+### `Reader::set_video_discard`
+
+```pion
+pub fn Reader::set_video_discard(self : Reader, mode : VideoDiscard) -> Result[Unit, FfmpegError]
+```
+
+Controls which video frames the decoder skips inside the codec (`AVCodecContext::skip_frame`). `Reader::seek` resets this to `VideoDiscard::Default`.
+
+### `Reader::seek_keyframe_after`
+
+```pion
+pub fn Reader::seek_keyframe_after(self : Reader, min_pts_us : Int64) -> Result[Bool, FfmpegError]
+```
+
+Seeks forward directly to the first video keyframe at or after `min_pts_us`, without frame-accurate catch-up. Returns `Ok(true)` if sought, or `Ok(false)` if no keyframe exists at or after `min_pts_us` or the input is not seekable (leaving position unchanged).
 
 ### `Reader::close`
 

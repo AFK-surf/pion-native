@@ -73,6 +73,8 @@ extern "C" fn pion_ffmpeg_reader_hardware(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_reader_seek(h : Int64, pos_us : Int64) -> Int
 extern "C" fn pion_ffmpeg_reader_skip_video(h : Int64, min_pts_us : Int64) -> Int
 extern "C" fn pion_ffmpeg_reader_take_skipped_video(h : Int64) -> Int64
+extern "C" fn pion_ffmpeg_reader_video_discard(h : Int64, mode : Int) -> Int
+extern "C" fn pion_ffmpeg_reader_seek_keyframe(h : Int64, min_pts_us : Int64) -> Int
 extern "C" fn pion_ffmpeg_writer_open_with(
   extras : Ptr,
   path : Ptr,
@@ -1511,8 +1513,9 @@ pub fn Reader::seek(self : Reader, pos_us : Int64) -> Result[Unit, FfmpegError] 
 }
 
 /// Drops decoded video frames whose end (`pts_us + duration_us`) is at or before `min_pts_us`
-/// before GPU download and colour conversion; `None` clears the threshold. Audio frames are
-/// unaffected, and `seek` clears the threshold.
+/// before GPU download and colour conversion; `None` clears the threshold. If the final video
+/// frame before EOF was skipped, it is still converted and returned at EOF so playback ends on
+/// the last picture. Audio frames are unaffected, and `seek` clears the threshold.
 pub fn Reader::set_video_skip_before(self : Reader, min_pts_us : Option[Int64]) -> Result[Unit, FfmpegError] {
   let v = match min_pts_us {
     Some(us) => if us == UNKNOWN { UNKNOWN + 1L } else { us }
@@ -1526,6 +1529,36 @@ pub fn Reader::set_video_skip_before(self : Reader, min_pts_us : Option[Int64]) 
 pub fn Reader::take_skipped_video(self : Reader) -> Result[Int64, FfmpegError] {
   let n = unsafe { pion_ffmpeg_reader_take_skipped_video(self.handle) }
   if n < 0L { Err(error_from_status(n.to_int())) } else { Ok(n) }
+}
+
+/// Which video frames the decoder itself may skip (`Reader::set_video_discard`).
+#derive(Eq)
+pub enum VideoDiscard {
+  /// Decode every frame (default).
+  Default
+  /// Skip non-reference frames (e.g. B-frames) without corrupting reference frames.
+  NonRef
+  /// Decode keyframes only.
+  NonKey
+}
+
+/// Controls which video frames the decoder skips inside the codec (`AVCodecContext::skip_frame`).
+/// `Reader::seek` resets this to `VideoDiscard::Default`.
+pub fn Reader::set_video_discard(self : Reader, mode : VideoDiscard) -> Result[Unit, FfmpegError] {
+  let m = match mode {
+    VideoDiscard::Default => 0
+    VideoDiscard::NonRef => 1
+    VideoDiscard::NonKey => 2
+  }
+  status_unit(unsafe { pion_ffmpeg_reader_video_discard(self.handle, m) })
+}
+
+/// Seeks forward directly to the first video keyframe at or after `min_pts_us`, without
+/// frame-accurate catch-up. Returns `Ok(true)` if sought, or `Ok(false)` if no keyframe exists at
+/// or after `min_pts_us` or the input is not seekable (leaving position unchanged).
+pub fn Reader::seek_keyframe_after(self : Reader, min_pts_us : Int64) -> Result[Bool, FfmpegError] {
+  let rc = unsafe { pion_ffmpeg_reader_seek_keyframe(self.handle, min_pts_us) }
+  if rc < 0 { Err(error_from_status(rc)) } else { Ok(rc == 1) }
 }
 
 /// Closes the reader; later calls on any copy return `Err(BadHandle)`.

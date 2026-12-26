@@ -356,6 +356,21 @@ int32_t pion_ffmpeg_reader_skip_video(int64_t h, int64_t min_pts_us);
 // since the last call, or a negative error code on an invalid handle.
 int64_t pion_ffmpeg_reader_take_skipped_video(int64_t h);
 
+// Video decoder frame-discard modes for `pion_ffmpeg_reader_video_discard`.
+#define PION_FFMPEG_DISCARD_DEFAULT 0
+#define PION_FFMPEG_DISCARD_NONREF  1
+#define PION_FFMPEG_DISCARD_NONKEY  2
+
+// Controls which video frames the decoder itself skips (`AVCodecContext::skip_frame`).
+// `pion_ffmpeg_reader_seek` resets it to `PION_FFMPEG_DISCARD_DEFAULT`.
+int32_t pion_ffmpeg_reader_video_discard(int64_t h, int32_t mode);
+
+// Seeks forward directly to the first video keyframe at or after `min_pts_us` without
+// frame-accurate catch-up (`skip_us` is cleared). Returns 1 if sought, 0 if no keyframe
+// exists at or after `min_pts_us` or the input is not seekable (leaving position unchanged),
+// or a negative error code.
+int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us);
+
 // Writer configuration cells.
 #define PION_FFMPEG_WCFG_VIDEO     0
 #define PION_FFMPEG_WCFG_WIDTH     1

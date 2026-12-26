@@ -99,9 +99,12 @@ before(async () => {
   await Promise.all(Object.entries(SAMPLES).map(async ([name, text]) => {
     await writeFile(at(`${name}-silent.mp4`), gunzipSync(Buffer.from(text.join(''), 'base64')));
     await ffmpeg('-i', at(`${name}-silent.mp4`), '-i', at('beeps.wav'), '-c:v', 'copy', ...(name.endsWith('265') ? ['-tag:v', 'hvc1'] : []), '-c:a', 'aac', at(`${name}.mp4`));
+    // ADTS does not say how long the run-in is: FFmpeg 9 would write it into the MKV, and the sound would begin before 0.
+    await ffmpeg('-i', at(`${name}.mp4`), '-vn', '-c', 'copy', at(`${name}.aac`));
+    const later = 'setts=pts=PTS+round(1024/48000/TB):dts=DTS+round(1024/48000/TB)';
     for (const ext of ['mkv', 'ts']) {
-      // As FFmpeg makes them, the run-in of the sound puts the pictures 21 ms behind; without it both begin at once.
-      await ffmpeg('-i', at(`${name}.mp4`), '-c', 'copy', at(`${name}-behind.${ext}`));
+      // With the run-in of the sound the pictures are 21 ms behind; without it both begin at once.
+      await ffmpeg('-i', at(`${name}.mp4`), '-i', at(`${name}.aac`), '-map', '0:v', '-map', '1:a', '-c', 'copy', '-bsf:v', later, at(`${name}-behind.${ext}`));
       await ffmpeg('-i', at(`${name}.mp4`), '-c', 'copy', '-bsf:a', 'noise=drop=lt(pts\\,0)', at(`${name}.${ext}`));
     }
   }));
@@ -182,6 +185,12 @@ async function pictures(path) {
   });
 }
 
+/** The hash of each packet of sound. FFmpeg 9 puts what goes with a packet into columns after it. */
+async function soundPackets(path) {
+  const { stdout } = await ffmpeg('-i', path, '-map', '0:a:0', '-c', 'copy', '-f', 'framehash', '-');
+  return stdout.toString().split('\n').filter((line) => line && line[0] !== '#').map((line) => line.split(',')[5].trim());
+}
+
 async function streams(path) {
   const { stdout } = await run('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', path]);
   const { streams, format } = JSON.parse(stdout);
@@ -213,9 +222,7 @@ for (const name of Object.keys(SAMPLES)) {
       const [from, to] = [await streams(at(file)), await streams(out.path)];
       assert.deepEqual([to.video.codec_name, to.audio.codec_name, to.audio.sample_rate], [from.video.codec_name, 'aac', '48000']);
       if (name.endsWith('265')) assert.equal(to.video.codec_tag_string, 'hvc1');
-      const sound = async (path) => (await ffmpeg('-i', path, '-map', '0:a', '-c', 'copy', '-f', 'framehash', '-')).stdout.toString()
-        .split('\n').filter((line) => line && line[0] !== '#').map((line) => line.split(',').at(-1).trim());
-      if (ext !== 'ts') assert.deepEqual(await sound(out.path), await sound(at(file)), `${file}: packets of sound`);
+      if (ext !== 'ts') assert.deepEqual(await soundPackets(out.path), await soundPackets(at(file)), `${file}: packets of sound`);
       assert.deepEqual(await beeps(out.path), await beeps(at(`${name}.mp4`)), file);
     }
   });
@@ -337,12 +344,8 @@ test('smart-cut audio cut dip (<-20 dB vs surrounding) matches full re-encode wi
   assert.ok(sM.maxStep <= fM.maxStep * 1.4 + 0.02, `splice jump: smart=${sM.maxStep.toFixed(4)} vs full=${fM.maxStep.toFixed(4)}`);
 
   // Verify AAC packets outside the cut bridge were genuinely copied verbatim (no silent fallback to full audio re-encode).
-  const audioHashes = async (p) => {
-    const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_data_hash', 'md5', '-show_packets', '-show_entries', 'packet=data_hash', '-of', 'csv=p=0', p]);
-    return stdout.toString().trim().split('\n').filter(Boolean);
-  };
-  const inHashes = new Set(await audioHashes(at('steady.mp4')));
-  const smartHashes = await audioHashes(smart.path);
+  const inHashes = new Set(await soundPackets(at('steady.mp4')));
+  const smartHashes = await soundPackets(smart.path);
   const verbatim = smartHashes.filter((h) => inHashes.has(h)).length;
   assert.ok(verbatim > smartHashes.length * 0.6, `expected verbatim AAC packet copy, got ${verbatim}/${smartHashes.length}`);
 
@@ -351,8 +354,8 @@ test('smart-cut audio cut dip (<-20 dB vs surrounding) matches full re-encode wi
     '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-t', '1.92', at('steady-2112.mp4'));
   const smart2112 = await exported('steady-2112.mp4', edit(parts));
   assert.equal(smart2112.copied, true);
-  const in2112 = new Set(await audioHashes(at('steady-2112.mp4')));
-  const out2112 = await audioHashes(smart2112.path);
+  const in2112 = new Set(await soundPackets(at('steady-2112.mp4')));
+  const out2112 = await soundPackets(smart2112.path);
   const verb2112 = out2112.filter((h) => in2112.has(h)).length;
   assert.ok(verb2112 > out2112.length * 0.6, `expected verbatim AAC copy with 2112-sample priming, got ${verb2112}/${out2112.length}`);
   const s2112 = measureCut(await decodePcm(smart2112.path), cutSample);
@@ -377,7 +380,13 @@ test('smart-cut audio handles percussive transients (short blocks) near cuts cle
 
 test('non-AAC-LC audio profiles fall back cleanly to audio re-encode while keeping copied video', async () => {
   // AAC-Main (audioObjectType=1) and MP3 must never be mixed with AAC-LC bridge packets.
-  await ffmpeg('-i', at('closed264-silent.mp4'), '-i', at('beeps.wav'), '-c:v', 'copy', '-c:a', 'aac', '-profile:a', 'aac_main', at('aac-main.mp4'));
+  // FFmpeg 9 no longer makes AAC-Main. AAC-LC is that without its predictor, so another name in the header is enough.
+  const file = await readFile(at('closed264.mp4'));
+  const config = file.indexOf(Buffer.from([0x11, 0x88]), file.indexOf('esds')); // LC, 48 kHz, one channel
+  assert.ok(config > 0 && config - file.indexOf('esds') < 64);
+  file[config] = 0x09;
+  await writeFile(at('aac-main.mp4'), file);
+  assert.equal((await streams(at('aac-main.mp4'))).audio.profile, 'Main');
   const out = await exported('aac-main.mp4', edit([[0, 480_000], [960_000, END]]));
   assert.equal(out.copied, true);
   const { video, audio } = await streams(out.path);
@@ -390,8 +399,6 @@ test('audio with mid-run timestamp gaps bridges locally and late start / huge ju
     const { stdout } = await ffmpeg('-i', p, '-vn', '-ac', '1', '-ar', '48000', '-f', 'f32le', '-');
     return new Float32Array(stdout.buffer, stdout.byteOffset, stdout.byteLength / 4);
   };
-  const audioHashes = async (p) => (await ffmpeg('-i', p, '-map', '0:a:0', '-c', 'copy', '-f', 'framehash', '-')).stdout.toString()
-    .split('\n').filter((line) => line && line[0] !== '#').map((line) => line.split(',').at(-1).trim());
   const lagMs = (a, b, centerS, winS = 0.25, maxFineMs = 25) => {
     const sr = 48000;
     const c = Math.round(centerS * sr);
@@ -430,8 +437,8 @@ test('audio with mid-run timestamp gaps bridges locally and late start / huge ju
   const gapCopy = await exported('audio-gap.mp4', edit(gapParts));
   const gapFull = await exported('audio-gap.mp4', edit(gapParts), { copy: 'never' });
   assert.deepEqual([gapCopy.copied, gapCopy.fellBack, gapFull.copied], [true, null, false]);
-  const inGap = new Set(await audioHashes(at('audio-gap.mp4')));
-  const outGap = await audioHashes(gapCopy.path);
+  const inGap = new Set(await soundPackets(at('audio-gap.mp4')));
+  const outGap = await soundPackets(gapCopy.path);
   const verbGap = outGap.filter((h) => inGap.has(h)).length;
   assert.ok(verbGap > outGap.length * 0.6, `expected verbatim AAC copy around mid-run gap, got ${verbGap}/${outGap.length}`);
   const [gPcm, gfPcm] = [await decodeMono(gapCopy.path), await decodeMono(gapFull.path)];
@@ -2471,8 +2478,6 @@ test('smart-cut audio seams: keep-to-EOF verbatim tail, Apple/FFmpeg drum long-o
   );
   await ffmpeg('-i', at('drums-apple.mp4'), '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', at('drums-ffmpeg.mp4'));
 
-  const audioHashes = async (p) => (await ffmpeg('-i', p, '-map', '0:a:0', '-c', 'copy', '-f', 'framehash', '-')).stdout.toString()
-    .split('\n').filter((line) => line && line[0] !== '#').map((line) => line.split(',').at(-1).trim());
   const decodeMono = async (p, af = null) => {
     const args = ['-i', p, '-vn', ...(af ? ['-af', af] : []), '-ac', '1', '-ar', '48000', '-f', 'f32le', '-'];
     const { stdout } = await ffmpeg(...args);
@@ -2518,8 +2523,8 @@ test('smart-cut audio seams: keep-to-EOF verbatim tail, Apple/FFmpeg drum long-o
   for (const name of ['drums-apple.mp4', 'drums-ffmpeg.mp4']) {
     const eof = await exported(name, edit([[760_000, 3_840_000]]));
     assert.deepEqual([eof.copied, eof.fellBack], [true, null], `${name} EOF`);
-    const srcH = await audioHashes(at(name));
-    const outH = await audioHashes(eof.path);
+    const srcH = await soundPackets(at(name));
+    const outH = await soundPackets(eof.path);
     assert.deepEqual(outH.slice(-10), srcH.slice(-10), `${name}: last 10 audio packets must be verbatim at EOF`);
   }
 
@@ -2567,8 +2572,8 @@ test('smart-cut audio seams: keep-to-EOF verbatim tail, Apple/FFmpeg drum long-o
     await ffmpeg('-i', at('disc-base.mp4'), '-c', 'copy', '-bsf:a', expr, at(fn));
     const out = await exported(fn, edit([[0, 6_000_000]]));
     assert.deepEqual([out.copied, out.fellBack], [true, null], `${label} must bridge locally without fallback`);
-    const srcH = new Set(await audioHashes(at(fn)));
-    const outH = await audioHashes(out.path);
+    const srcH = new Set(await soundPackets(at(fn)));
+    const outH = await soundPackets(out.path);
     const verb = outH.filter((h) => srcH.has(h)).length;
     assert.ok(verb / outH.length >= 0.80, `${label}: expected >=80% verbatim packets, got ${verb}/${outH.length}`);
     const refPcm = await decodeMono(at(fn), 'aresample=async=1000:min_hard_comp=0.001:first_pts=0');
@@ -2603,8 +2608,8 @@ test('smart-cut audio seams: keep-to-EOF verbatim tail, Apple/FFmpeg drum long-o
   }
   const fragEof = await exported('frag-sidx-24s.mp4', edit([[1_000_000, 24_000_000]]));
   assert.deepEqual([fragEof.copied, fragEof.fellBack], [true, null], 'frag-sidx keep-to-EOF');
-  const fragSrcH = await audioHashes(at('frag-sidx-24s.mp4'));
-  const fragOutH = await audioHashes(fragEof.path);
+  const fragSrcH = await soundPackets(at('frag-sidx-24s.mp4'));
+  const fragOutH = await soundPackets(fragEof.path);
   assert.deepEqual(fragOutH.slice(-10), fragSrcH.slice(-10), 'frag-sidx keep-to-EOF must keep last 10 audio packets verbatim');
 });
 

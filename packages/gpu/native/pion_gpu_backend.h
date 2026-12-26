@@ -97,6 +97,11 @@ int pgb_enter(void *dev);        /* e.g. make the GL context current on this thr
 /* Undoes `pgb_enter`; a status when the thread's previous bindings could not be restored. */
 int pgb_leave(void *dev);
 
+/* The device lock protects a host batch. Check it before entering for anything
+ * that would read (and consume) errors from the preceding submissions. */
+int pgb_in_batch(void *dev);
+int pgb_gles3_batch(void *dev, int begin, char **err);
+
 int pgb_buffer_new(void *dev, int usage, const void *data, size_t len, void **out);
 int pgb_buffer_write(void *dev, void *buf, size_t offset, const void *data, size_t len);
 void pgb_buffer_free(void *dev, void *buf);

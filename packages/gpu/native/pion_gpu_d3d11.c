@@ -483,6 +483,16 @@ void pgb_device_free(void *dev) {
   free(d);
 }
 
+int pgb_in_batch(void *dev) {
+  (void)dev;
+  return 0;
+}
+
+int pgb_gles3_batch(void *dev, int begin, char **err) {
+  (void)dev, (void)begin, (void)err;
+  return PION_GPU_E_UNSUPPORTED;
+}
+
 int pgb_enter(void *dev) {
   (void)dev;
   return PION_GPU_OK;

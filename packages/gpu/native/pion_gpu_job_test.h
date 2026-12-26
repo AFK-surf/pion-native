@@ -659,6 +659,10 @@ static void jt_test_results(const jt_env *e) {
   char *err = NULL;
   int64_t out[8] = {0};
   int32_t bad = 77;
+  if (strcmp(api->backend_name(), "gles3")) {
+    CHECK_EQ(api->gles3_batch_begin(s.dev, NULL), PION_GPU_E_UNSUPPORTED);
+    CHECK_EQ(api->gles3_batch_end(s.dev, NULL), PION_GPU_E_UNSUPPORTED);
+  }
 
   /* A batch whose pipelines carry a color, a uniform block and texture units of their own. */
   const jt_pipe ps[4] = {{JT_SOLID, 1, 0, 1, jt_salt(), 4},
@@ -674,6 +678,11 @@ static void jt_test_results(const jt_env *e) {
   CHECK_EQ(jt_run_on_worker(e, job), PION_GPU_E_INVALID_ARGUMENT); /* once per job */
   CHECK_EQ(jt_finish(e, s.dev, job, out, 3), PION_GPU_E_INVALID_ARGUMENT);
   CHECK_EQ(jt_finish(e, s.dev, job, NULL, 8), PION_GPU_E_INVALID_ARGUMENT);
+  if (!strcmp(api->backend_name(), "gles3")) {
+    CHECK_EQ(api->gles3_batch_begin(s.dev, NULL), PION_GPU_OK);
+    CHECK_EQ(jt_finish(e, s.dev, job, out, 4), PION_GPU_E_UNSUPPORTED);
+    CHECK_EQ(api->gles3_batch_end(s.dev, NULL), PION_GPU_OK);
+  }
   CHECK(out[0] == 0);
   CHECK_EQ(jt_finish(e, s.dev, job, out, 4), 4);
   jt_draw(e, &s, JT_SOLID, out[0], 1, 0, 1);
@@ -740,6 +749,8 @@ static void jt_test_results(const jt_env *e) {
   int64_t own = pion_gpu_device_new(&err);
   drop_err(&err);
   if (own > 0) {
+    CHECK_EQ(api->gles3_batch_begin(own, NULL), PION_GPU_E_UNSUPPORTED);
+    CHECK_EQ(api->gles3_batch_end(own, NULL), PION_GPU_E_UNSUPPORTED);
     CHECK_EQ(api->pipeline_job_new(own, b.p, (int64_t)b.n, &err), PION_GPU_E_UNSUPPORTED);
     drop_err(&err);
     pion_gpu_device_close(own);
@@ -1457,6 +1468,13 @@ static void jt_run(const jt_env *e, const char *self) {
   old.struct_size = (uint32_t)offsetof(pion_gpu_host_api, pipeline_job_new);
   CHECK(PION_GPU_HOST_API_HAS(&old, render_pass_host));
   CHECK(!PION_GPU_HOST_API_HAS(&old, pipeline_job_new));
+  old.struct_size = (uint32_t)(offsetof(pion_gpu_host_api, pipeline_job_drop) +
+                               sizeof old.pipeline_job_drop);
+  CHECK(PION_GPU_HOST_API_HAS(&old, pipeline_job_drop));
+  CHECK(!PION_GPU_HOST_API_HAS(&old, gles3_batch_begin));
+  CHECK(!PION_GPU_HOST_API_HAS(&old, gles3_batch_end));
+  CHECK(PION_GPU_HOST_API_HAS(api, gles3_batch_end));
+  CHECK(api->gles3_batch_begin && api->gles3_batch_end);
 #ifdef PION_GPU_TESTING
   jt_device_thread = JT_SELF();
   pion_gpu_test_set_compile_hook(jt_hook);

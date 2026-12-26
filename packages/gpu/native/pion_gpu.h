@@ -137,6 +137,14 @@ int64_t pion_gpu_device_new(char **err);
 void pion_gpu_device_close(int64_t dev);
 
 int64_t pion_gpu_buffer_new(int64_t dev, int usage, const void *data, int64_t len, char **err);
+/* Inside an adopted GLES3 batch (pion_gpu_host.h), vertex and uniform writes
+ * report driver errors at pion_gpu_gles3_batch_end. An index buffer update
+ * returns PION_GPU_E_UNSUPPORTED before any GL call or change to the CPU copy
+ * or maximum index used for bounds checks. Existing indices remain drawable.
+ * End and check the batch before updating indices through the normal path.
+ * A write leaves GL_COPY_WRITE_BUFFER unbound. End unbinds the array buffer
+ * and each indexed UBO used by the batch (also resetting the generic UBO
+ * binding). Rebind host state as described in pion_gpu_host.h. */
 int pion_gpu_buffer_update(int64_t dev, int64_t buf, int64_t offset, const void *data, int64_t len,
                            char **err);
 void pion_gpu_buffer_destroy(int64_t dev, int64_t buf);

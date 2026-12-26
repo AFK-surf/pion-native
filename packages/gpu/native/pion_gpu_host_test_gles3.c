@@ -27,13 +27,21 @@
  *   5. After `device_close`, the host EGLContext remains current and borrowed host textures
  *      remain valid (`glIsTexture == GL_TRUE`) with intact pixel contents.
  *   6. Pipeline jobs (`pion_gpu_job_test.h`), and the contexts they run and finish in.
- *   7. Compiles and runs cleanly under `-DPION_GPU_HOST_ONLY`. */
+ *   7. Compiles and runs cleanly under `-DPION_GPU_HOST_ONLY`.
+ *   8. Host batches, including deferred driver errors and GL dispatch counts. */
 #if defined(__linux__) || defined(__ANDROID__)
 
 #define _GNU_SOURCE 1
 
 #include "pion_gpu.h"
 #include "pion_gpu_host.h"
+#ifdef PION_GPU_TESTING
+#include "pion_gpu_gles3_test.h"
+
+static int queries(gl_counts c) {
+  return c.get + c.program + c.enabled + c.is_texture + c.error;
+}
+#endif
 
 #include <dlfcn.h>
 #include <math.h>
@@ -925,6 +933,9 @@ static GLuint make_dummy_prog(GLuint *vertex) {
   return p;
 }
 
+static const unsigned char CANARY_RGBA[16] = {
+    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255};
+
 static void canary_setup(host_canary *c) {
   memset(c, 0, sizeof *c);
   GLint align = 256;
@@ -935,10 +946,9 @@ static void canary_setup(host_canary *c) {
   c->ubo3_start = align;
   c->ubo3_size = 64;
 
-  unsigned char px[16] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255};
-  c->draw_tex = make_gl_tex2d(2, 2, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 1, px);
-  c->read_tex = make_gl_tex2d(2, 2, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 1, px);
-  c->tex3 = make_gl_tex2d(2, 2, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 1, px);
+  c->draw_tex = make_gl_tex2d(2, 2, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 1, CANARY_RGBA);
+  c->read_tex = make_gl_tex2d(2, 2, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 1, CANARY_RGBA);
+  c->tex3 = make_gl_tex2d(2, 2, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 1, CANARY_RGBA);
   H.glGenFramebuffers(1, &c->draw_fbo);
   H.glGenFramebuffers(1, &c->read_fbo);
   H.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, c->draw_fbo);
@@ -1639,6 +1649,27 @@ static void test_job_contexts(const jt_env *e, const gl_jobs *c) {
   }
   CHECK_EQ(alive, OWN);
 
+#ifdef PION_GPU_TESTING
+  /* Reaping a dropped job tests ownership with GL queries. Even with work
+   * pending, a pass in a batch must leave that check to the boundary. */
+  job = jt_job(e, s.dev, &red, 1);
+  CHECK_EQ(jt_run_on_worker(e, job), PION_GPU_OK);
+  api->pipeline_job_drop(job);
+  CHECK_EQ(pion_gpu_test_live_jobs(), 1);
+  wb pass = jt_encode_pass(&s, JT_SOLID, out, s.ub);
+  CHECK_EQ(api->gles3_batch_begin(s.dev, NULL), PION_GPU_OK);
+  gl_counts submitted = {0};
+  pion_gpu_test_gles3_record(&submitted);
+  CHECK_EQ(api->render_pass_host(s.dev, s.rt, pass.p, (int64_t)pass.n, NULL, NULL), PION_GPU_OK);
+  pion_gpu_test_gles3_record(NULL);
+  CHECK_EQ(submitted.arrays, 1);
+  CHECK_EQ(queries(submitted), 0);
+  CHECK_EQ(pion_gpu_test_live_jobs(), 1);
+  CHECK_EQ(api->gles3_batch_end(s.dev, NULL), PION_GPU_OK);
+  JT_CHECK_NO_LIVE_JOBS();
+  free(pass.p);
+#endif
+
   /* With the adopted context itself: refused, and neither it nor another job notices. */
   host_canary canary;
   canary_setup(&canary);
@@ -1731,6 +1762,145 @@ static const float TOP_LEFT_XY[12] = {
 };
 
 static int near_u8(int a, int b, int tol) { return abs(a - b) <= tol; }
+
+#ifdef PION_GPU_TESTING
+/* Keep the boundary counts separate. Re-wrap and destroy the same input every
+ * time, upload real data and draw from it. The host's reads go through H. */
+static void test_batch_counts(int64_t dev, int64_t rt, GLuint target, const host_canary *host,
+                              int64_t pipe, int64_t vb, int64_t samp, int batch, int n) {
+  const pion_gpu_host_api *api = pion_gpu_host_api_v1();
+  const pion_gpu_host_texture t = {PION_GPU_HOST_TEXTURE_V1_SIZE, (void *)(uintptr_t)host->tex3,
+                                   2, 2, PION_GPU_FMT_RGBA8_UNORM, 1};
+  gl_counts begin = {0}, wrap = {0}, update = {0}, pass = {0}, destroy = {0}, end = {0};
+  canary_apply(host);
+  if (batch) {
+    pion_gpu_test_gles3_record(&begin);
+    CHECK_EQ(api->gles3_batch_begin(dev, NULL), PION_GPU_OK);
+    CHECK_EQ(begin.program, 2);
+    CHECK_EQ(begin.get, 3);
+    CHECK_EQ(begin.error, 2);
+  }
+  for (int i = 0; i < n; i++) {
+    pion_gpu_test_gles3_record(&wrap);
+    int64_t tex = api->texture_wrap(dev, &t, NULL);
+    CHECK(tex > 0);
+    pion_gpu_test_gles3_record(&update);
+    CHECK_EQ(api->buffer_update(dev, vb, 0, FULL_UV, sizeof FULL_UV, NULL), PION_GPU_OK);
+    wb p = encode_tex_pass(16, 16, 1, pipe, vb, tex, samp);
+    pion_gpu_test_gles3_record(&pass);
+    CHECK_EQ(api->render_pass_host(dev, rt, p.p, (int64_t)p.n, NULL, NULL), PION_GPU_OK);
+    free(p.p);
+    pion_gpu_test_gles3_record(&destroy);
+    api->texture_destroy(dev, tex);
+  }
+  if (batch) {
+    pion_gpu_test_gles3_record(&end);
+    CHECK_EQ(api->gles3_batch_end(dev, NULL), PION_GPU_OK);
+    CHECK_EQ(end.error, 1);
+  }
+  pion_gpu_test_gles3_record(NULL);
+  CHECK_EQ(update.writes, n);
+  CHECK_EQ(pass.arrays, n);
+  int total = queries(wrap) + queries(update) + queries(pass) + queries(destroy);
+  printf("GLES3 %s x%d GL queries: wrap=%d update=%d pass=%d destroy=%d total=%d "
+         "(begin=%d end=%d)\n", batch ? "batch" : "default", n, queries(wrap), queries(update),
+         queries(pass), queries(destroy), total, queries(begin), queries(end));
+  if (batch) {
+    CHECK_EQ(total, 0);
+    CHECK_EQ(wrap.calls, 0);
+    CHECK_EQ(destroy.calls, 0);
+    GLint v = -1;
+    H.glActiveTexture(GL_TEXTURE0);
+    H.glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
+    CHECK_EQ(v, 0);
+    H.glGetIntegerv(GL_SAMPLER_BINDING, &v);
+    CHECK_EQ(v, 0);
+    H.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &v);
+    CHECK_EQ(v, 0);
+    H.glGetIntegerv(GL_COPY_WRITE_BUFFER, &v);
+    CHECK_EQ(v, 0);
+  } else {
+    CHECK_EQ(wrap.get, 2 * n); /* active texture and unit 0 binding, no unpack parameters */
+    CHECK_EQ(wrap.is_texture, n);
+    CHECK_EQ(wrap.error, 3 * n);
+    CHECK_EQ(update.get, n);
+    CHECK_EQ(update.error, 2 * n);
+    CHECK_EQ(pass.program, 2 * n); /* delete and link status of the host program */
+    CHECK_EQ(pass.enabled, (11 + (host->es_minor >= 1)) * n);
+    /* 33 fixed reads, then texture + sampler and UBO name + start + size. */
+    CHECK_EQ(pass.get, (33 + 2 * PION_GPU_MAX_TEXTURE_BINDINGS + 3 * (PION_GPU_MAX_BINDING_SLOT + 1)) * n);
+    CHECK_EQ(pass.error, 2 * n);
+    CHECK_EQ(destroy.error, 2 * n);
+    canary_verify(host);
+  }
+  unsigned char px[16 * 16 * 4];
+  host_read_rgba8(target, 16, 16, px);
+  for (int y = 0; y < 16; y++) {
+    for (int x = 0; x < 16; x++) {
+      CHECK(!memcmp(px + (y * 16 + x) * 4, CANARY_RGBA + (y / 8 * 2 + x / 8) * 4, 4));
+    }
+  }
+}
+#endif
+
+/* The last index is out of bounds. Replacing it would both change the shadow
+ * and shrink its maximum. The old prefix is drawable throughout. */
+static void test_batch_indices(int64_t dev, int64_t rt, GLuint target, int64_t pipe,
+                               int64_t vb, int64_t ub, int wide) {
+  const pion_gpu_host_api *api = pion_gpu_host_api_v1();
+  const uint16_t short_idx[] = {0, 1, 2, 3, 4, 5, 6};
+  const uint32_t long_idx[] = {0, 1, 2, 3, 4, 5, 6};
+  int step = wide ? 4 : 2;
+  int64_t ib = api->buffer_new(dev, wide ? PION_GPU_BUF_INDEX32 : PION_GPU_BUF_INDEX16,
+                               wide ? (const void *)long_idx : (const void *)short_idx, 7 * step, NULL);
+  CHECK(ib > 0);
+  wb p = encode_solid_pass(16, 16, 1, NULL, 0, 1, pipe, vb, ub);
+  /* The pass header is 48 bytes. The draw starts with the pipeline and vertex buffer. */
+  memcpy(p.p + 48 + 16, &ib, 8);
+  memcpy(p.p + 48 + 24, &wide, 4);
+  int32_t first = 1;
+  memcpy(p.p + 48 + 32, &first, 4);
+  uint32_t zero = 0;
+  CHECK_EQ(api->gles3_batch_begin(dev, NULL), PION_GPU_OK);
+#ifdef PION_GPU_TESTING
+  gl_counts c = {0};
+  pion_gpu_test_gles3_record(&c);
+#endif
+  CHECK_EQ(api->buffer_update(dev, ib, 6 * step, &zero, step, NULL), PION_GPU_E_UNSUPPORTED);
+  CHECK_EQ(api->buffer_update(dev, ib, 0, NULL, 0, NULL), PION_GPU_E_UNSUPPORTED);
+  CHECK_EQ(api->buffer_update(dev, ib, 1, &zero, step, NULL), PION_GPU_E_UNSUPPORTED);
+  CHECK_EQ(api->render_pass_host(dev, rt, p.p, (int64_t)p.n, NULL, NULL), PION_GPU_E_INVALID_ARGUMENT);
+#ifdef PION_GPU_TESTING
+  CHECK_EQ(c.calls, 0);
+#endif
+  first = 0;
+  memcpy(p.p + 48 + 32, &first, 4);
+  const float blue[4] = {0, 0, 1, 1};
+  CHECK_EQ(api->buffer_update(dev, ub, 0, blue, sizeof blue, NULL), PION_GPU_OK);
+  CHECK_EQ(api->render_pass_host(dev, rt, p.p, (int64_t)p.n, NULL, NULL), PION_GPU_OK);
+#ifdef PION_GPU_TESTING
+  pion_gpu_test_gles3_record(NULL);
+  CHECK_EQ(queries(c), 0);
+  CHECK_EQ(c.writes, 1);
+  CHECK_EQ(c.elements, 1);
+#endif
+  CHECK_EQ(api->gles3_batch_end(dev, NULL), PION_GPU_OK);
+  GLint binding = -1;
+  H.glGetIntegeri_v(GL_UNIFORM_BUFFER_BINDING, 0, &binding);
+  CHECK_EQ(binding, 0);
+  H.glGetIntegerv(GL_UNIFORM_BUFFER_BINDING, &binding);
+  CHECK_EQ(binding, 0);
+  unsigned char px[16 * 16 * 4];
+  host_read_rgba8(target, 16, 16, px);
+  CHECK(!memcmp(px + (2 * 16 + 2) * 4, (unsigned char[]){0, 0, 255, 255}, 4));
+  first = 1;
+  memcpy(p.p + 48 + 32, &first, 4);
+  CHECK_EQ(api->render_pass_host(dev, rt, p.p, (int64_t)p.n, NULL, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(api->buffer_update(dev, ib, 6 * step, &zero, step, NULL), PION_GPU_OK);
+  CHECK_EQ(api->render_pass_host(dev, rt, p.p, (int64_t)p.n, NULL, NULL), PION_GPU_OK);
+  api->buffer_destroy(dev, ib);
+  free(p.p);
+}
 
 int main(int argc, char **argv) {
   int child = jt_child_index(argc, argv);
@@ -1845,7 +2015,21 @@ int main(int argc, char **argv) {
   hd.context = ctx;
   int64_t dev_null_dpy = pion_gpu_device_adopt(&hd, &err);
   CHECK_HANDLE(dev_null_dpy, "adopt with NULL display", &err);
+#ifdef PION_GPU_TESTING
+  /* A loss reported only after a different error wins, and sticks to this device. */
+  CHECK_EQ(api->gles3_batch_begin(dev_null_dpy, NULL), PION_GPU_OK);
+  gl_counts loss = {0};
+  loss.inject = 0x0505; /* GL_OUT_OF_MEMORY */
+  pion_gpu_test_gles3_record(&loss);
+  (void)pion_gpu_test_gles3_lose_at(2);
+  CHECK_EQ(api->gles3_batch_end(dev_null_dpy, NULL), PION_GPU_E_DEVICE_LOST);
+  pion_gpu_test_gles3_record(NULL);
+  CHECK_EQ(pion_gpu_test_gles3_lose_at(0), 0);
+  CHECK_EQ(api->gles3_batch_begin(dev_null_dpy, NULL), PION_GPU_E_DEVICE_LOST);
+#endif
   pion_gpu_device_close(dev_null_dpy);
+  CHECK_EQ(api->gles3_batch_begin(dev_null_dpy, NULL), PION_GPU_E_INVALID_HANDLE);
+  CHECK_EQ(api->gles3_batch_end(dev_null_dpy, NULL), PION_GPU_E_INVALID_HANDLE);
   CHECK(H.eglGetCurrentContext() == ctx);
 
   /* Adopt with matching display + context. */
@@ -2040,6 +2224,82 @@ int main(int argc, char **argv) {
   CHECK(px[(2 * W + 2) * 4 + 1] == 255);
   CHECK(px[(13 * W + 13) * 4 + 0] == 0 && px[(13 * W + 13) * 4 + 1] == 0 &&
         px[(13 * W + 13) * 4 + 2] == 0);
+  /* Default and batched submissions, both with a hostile initial state. */
+#ifdef PION_GPU_TESTING
+  for (int n = 1; n <= 100; n *= 100) {
+    test_batch_counts(dev, rt1, host_rt1_id, &canary, pipe_tex, vb_uv, samp_n, 0, n);
+    test_batch_counts(dev, rt1, host_rt1_id, &canary, pipe_tex, vb_uv, samp_n, 1, n);
+  }
+#endif
+  for (int wide = 0; wide <= 1; wide++) {
+    canary_apply(&canary);
+    test_batch_indices(dev, rt1, host_rt1_id, pipe_s1, vb_tl, ub, wide);
+  }
+  canary_apply(&canary);
+  CHECK_EQ(api->gles3_batch_end(dev, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(api->gles3_batch_begin(dev, NULL), PION_GPU_OK);
+  CHECK_EQ(api->gles3_batch_begin(dev, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(api->buffer_update(dev, ub, 0, green, sizeof green, NULL), PION_GPU_OK);
+  {
+    pion_gpu_host_texture bad = ht;
+    bad.texture = NULL;
+    CHECK_EQ(api->texture_wrap(dev, &bad, NULL), PION_GPU_E_INVALID_ARGUMENT);
+#if UINTPTR_MAX > UINT32_MAX
+    bad.texture = (void *)((uintptr_t)UINT32_MAX + 1u);
+    CHECK_EQ(api->texture_wrap(dev, &bad, NULL), PION_GPU_E_INVALID_ARGUMENT);
+#endif
+    bad = ht;
+    bad.levels = 0;
+    CHECK_EQ(api->texture_wrap(dev, &bad, NULL), PION_GPU_E_INVALID_ARGUMENT);
+    bad = ht;
+    bad.fmt = PION_GPU_FMT_BGRA8_UNORM;
+    CHECK_EQ(api->texture_wrap(dev, &bad, NULL), PION_GPU_E_UNSUPPORTED);
+    CHECK_EQ(api->buffer_update(dev, ub, 1, green, sizeof green, NULL), PION_GPU_E_INVALID_ARGUMENT);
+    CHECK_EQ(api->render_pass_host(dev, rt1, ps_clear.p, (int64_t)ps_clear.n, ctx, NULL),
+             PION_GPU_E_INVALID_ARGUMENT);
+    /* A real driver error between calls must still be there at end, even
+     * across a failed pass, destruction, an attempted allocation and a draw. */
+    H.glEnable(0xDEADu);
+    int64_t alias = api->texture_wrap(dev, &ht, NULL);
+    CHECK(alias > 0);
+    wb p = encode_tex_pass(W, H_SZ, 1, pipe_tex, vb_uv, alias, samp_n);
+    CHECK_EQ(api->render_pass_host(dev, rt1, p.p, (int64_t)p.n, NULL, NULL), PION_GPU_E_INVALID_ARGUMENT);
+    free(p.p);
+    api->texture_destroy(dev, alias);
+    CHECK_EQ(api->rt_wrap(dev, &ht, PION_GPU_FMT_NONE, 1, NULL), PION_GPU_E_UNSUPPORTED);
+    CHECK_EQ(api->buffer_new(dev, PION_GPU_BUF_UNIFORM, green, sizeof green, NULL), PION_GPU_E_UNSUPPORTED);
+    CHECK_EQ(api->buffer_update(dev, ub, 0, green, sizeof green, NULL), PION_GPU_OK);
+    CHECK_EQ(api->render_pass_host(dev, rt1, ps_clear.p, (int64_t)ps_clear.n, NULL, NULL), PION_GPU_OK);
+    CHECK(H.eglMakeCurrent(dpy, surf, surf, ctx2));
+    CHECK_EQ(api->gles3_batch_end(dev, NULL), PION_GPU_E_DEVICE_LOST);
+    CHECK_EQ(api->buffer_update(dev, ub, 0, green, sizeof green, NULL), PION_GPU_E_DEVICE_LOST);
+    CHECK_EQ(api->texture_wrap(dev, &ht, NULL), PION_GPU_E_DEVICE_LOST);
+    CHECK_EQ(api->render_pass_host(dev, rt1, ps_clear.p, (int64_t)ps_clear.n, NULL, NULL),
+             PION_GPU_E_DEVICE_LOST);
+    CHECK(H.eglMakeCurrent(dpy, surf, surf, ctx));
+    CHECK_EQ(api->gles3_batch_end(dev, &err), PION_GPU_E_IO);
+    CHECK(err && strstr(err, "0x0500")); /* GL_INVALID_ENUM */
+    drop_err(&err);
+    CHECK_EQ(H.glGetError(), GL_NO_ERROR);
+    CHECK_EQ(api->gles3_batch_end(dev, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  }
+#ifdef PION_GPU_TESTING
+  {
+    CHECK_EQ(api->gles3_batch_begin(dev, NULL), PION_GPU_OK);
+    gl_counts c = {0};
+    c.inject = 0x0505; /* GL_OUT_OF_MEMORY */
+    pion_gpu_test_gles3_record(&c);
+    CHECK_EQ(api->buffer_update(dev, ub, 0, green, sizeof green, NULL), PION_GPU_OK);
+    CHECK_EQ(c.error, 0);
+    CHECK_EQ(api->gles3_batch_end(dev, NULL), PION_GPU_E_OUT_OF_MEMORY);
+    pion_gpu_test_gles3_record(NULL);
+    CHECK_EQ(c.error, 2);
+  }
+#endif
+  canary_apply(&canary);
+  CHECK_OK(pion_gpu_render_pass_host(dev, rt1, ps_clear.p, (int64_t)ps_clear.n, NULL, &err),
+           "default pass after a failed batch", &err);
+  canary_verify(&canary);
   /* The VAO holds a live buffer whose name is no longer valid for rebinding. */
   {
     canary_apply(&canary);
@@ -2204,8 +2464,6 @@ int main(int argc, char **argv) {
       H.glDisable(GL_SAMPLE_MASK);
       CHECK_EQ(H.glGetError(), GL_NO_ERROR);
     }
-    free(ps4.p);
-
     int64_t ctex4 = pion_gpu_rt_texture(dev, rt4, &err);
     int64_t dtex4 = pion_gpu_rt_depth_texture(dev, rt4, &err);
     CHECK_HANDLE(ctex4, "rt_texture s4", &err);
@@ -2226,6 +2484,32 @@ int main(int argc, char **argv) {
     host_read_rgba8(host_rt1_id, W, H_SZ, px);
     CHECK(px[(2 * W + 2) * 4 + 1] == 255 && px[(2 * W + 2) * 4 + 0] == 0);
     CHECK(px[(13 * W + 13) * 4 + 0] == 0 && px[(13 * W + 13) * 4 + 1] == 0);
+    /* Two passes without a host reset: scissor the MSAA draw, resolve the
+     * entire target, then sample it in an unscissored pass into another FBO. */
+    canary_apply(&canary);
+    int32_t clip[] = {1, 0, 0, 4, 4};
+    memcpy(ps4.p + ps4.n - sizeof clip, clip, sizeof clip);
+    CHECK_EQ(api->gles3_batch_begin(dev, NULL), PION_GPU_OK);
+    CHECK_EQ(api->render_pass_host(dev, rt4, ps4.p, (int64_t)ps4.n, NULL, NULL), PION_GPU_OK);
+    CHECK_EQ(api->render_pass_host(dev, rt1, ps_sc.p, (int64_t)ps_sc.n, NULL, NULL), PION_GPU_OK);
+    CHECK_EQ(api->gles3_batch_end(dev, NULL), PION_GPU_OK);
+    GLint binding = -1;
+    H.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &binding);
+    CHECK_EQ(binding, 0);
+    H.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &binding);
+    CHECK_EQ(binding, 0);
+    H.glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &binding);
+    CHECK_EQ(binding, 0);
+    CHECK_EQ(H.glIsEnabled(GL_SCISSOR_TEST), GL_FALSE);
+    CHECK_EQ(H.glIsEnabled(GL_BLEND), GL_FALSE);
+    host_read_rgba8(host_rt1_id, W, H_SZ, px);
+    CHECK_EQ(px[(2 * W + 2) * 4 + 1], 255);
+    CHECK_EQ(px[(6 * W + 6) * 4 + 1], 0);
+    memset(ps4.p + ps4.n - sizeof clip, 0, sizeof clip);
+    canary_apply(&canary);
+    CHECK_EQ(api->render_pass_host(dev, rt4, ps4.p, (int64_t)ps4.n, NULL, NULL), PION_GPU_OK);
+    canary_verify(&canary);
+    free(ps4.p);
     free(ps_sc.p);
 
     /* Sample resolved depth texture (raw nearest): top-left z=0 -> depth 0.5 (~128), rest = 1.0 (255). */
@@ -2444,6 +2728,7 @@ int main(int argc, char **argv) {
     H.glGetProgramiv(del_prog, GL_DELETE_STATUS, &del_st);
     CHECK_EQ(cur, (GLint)del_prog);
     CHECK_EQ(del_st, GL_TRUE);
+    CHECK_EQ(api->gles3_batch_begin(dev, NULL), PION_GPU_E_INVALID_ARGUMENT);
     CHECK_EQ(make_solid_pipe(dev, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err),
              PION_GPU_E_INVALID_ARGUMENT);
     drop_err(&err);
@@ -2512,6 +2797,7 @@ int main(int argc, char **argv) {
     H.glGetIntegerv(GL_TRANSFORM_FEEDBACK_ACTIVE, &tf_active);
     H.glGetIntegerv(GL_TRANSFORM_FEEDBACK_PAUSED, &tf_paused);
     CHECK(tf_active == 1 && tf_paused == 0);
+    CHECK_EQ(api->gles3_batch_begin(dev, NULL), PION_GPU_E_INVALID_ARGUMENT);
     CHECK_EQ(make_solid_pipe(dev, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err),
              PION_GPU_E_INVALID_ARGUMENT);
     drop_err(&err);

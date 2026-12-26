@@ -256,9 +256,26 @@ need a link-time dependency on `packages/gpu`.
 
 - **`PION_GPU_HOST_GLES3`** (Linux / Android): adopts the calling thread's current `EGLContext`
   (`host_cmd` stays `NULL`) and draws into host `GL_TEXTURE_2D` textures without `glFinish`,
-  `glReadPixels` or `eglMakeCurrent`. Each pass saves and restores the GL state it changes; the
+  `glReadPixels` or `eglMakeCurrent`. By default each pass saves and restores the GL state it changes. The
   state the host must keep at its defaults, the queries that may not be active and the two
   restoration limits are listed under "GLES3" in `native/pion_gpu_host.h`.
+
+### Submitting several passes on an adopted GLES3 context
+
+A host that can reset its own GL state can avoid synchronous GL queries during submission.
+Check `PION_GPU_HOST_API_HAS(api, gles3_batch_end)` before reading the two optional entries.
+With an older table, keep using the ordinary calls.
+
+1. Prepare targets, buffers, pipelines and samplers. Call `gles3_batch_begin(dev, &err)` with
+   the adopted context current. Keep that context exclusively for the batch.
+2. Check each `render_pass_host`, vertex or uniform `buffer_update` and `texture_wrap` as usual.
+   Each wrapped name must be a live `GL_TEXTURE_2D` matching its descriptor. Wrapping trusts
+   the name and issues no GL commands. Existing index buffers can be drawn. Updating one
+   returns `PION_GPU_E_UNSUPPORTED` to keep the CPU copy used for bounds checks accurate.
+3. Pair every successful begin with `gles3_batch_end(dev, &err)`, including on early exit.
+   Check its result before using any output. It reports GL errors for the whole batch
+   without waiting for completion. Rebind the state your renderer uses, including any cached
+   bindings, before drawing again. See `native/pion_gpu_host.h` for the full contract.
 
 ## Pipeline jobs (v0.9, compiling off the render thread, host ABI)
 
@@ -281,7 +298,8 @@ The four functions are appended to the host table; test for them with
   on GLES3 that is the worker's context and the display.
 - **GLES3: wait before a normal exit.** See below.
 - **GLES3: a job dropped after its `run` counts as a live one** (of 1024) until the device thread has
-  freed what it compiled: up to 8 pipelines in each pass or `finish`, all at the close. Elsewhere
+  freed what it compiled. It frees up to 8 pipelines per ordinary pass, successful
+  `gles3_batch_end` or `finish`, and all remaining pipelines at close. Elsewhere
   `drop` frees it at once.
 
 | | Metal | D3D11 | GLES3 |

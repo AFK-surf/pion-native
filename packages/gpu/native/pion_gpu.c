@@ -392,14 +392,18 @@ static int64_t register_obj(uint32_t di, int kind, void *obj) {
 }
 
 /* Runs with the device lock held and the backend entered. */
-static int dev_enter(pg_device *d) {
+static int dev_enter_mode(pg_device *d, int batch_ok) {
   pg_lock(&d->lock);
-  int rc = pgb_enter(d->bk);
+  int rc = !batch_ok && pgb_in_batch(d->bk) ? PION_GPU_E_UNSUPPORTED : pgb_enter(d->bk);
   if (rc != PION_GPU_OK) {
     pg_unlock(&d->lock);
   }
   return rc;
 }
+
+/* Opt in only for calls that can leave driver errors for the end of a batch. */
+static int dev_enter(pg_device *d) { return dev_enter_mode(d, 0); }
+static int dev_enter_submit(pg_device *d) { return dev_enter_mode(d, 1); }
 
 /* Leaves the backend and unlocks the device; a status when the backend could not restore the
  * thread's previous bindings (the call's own result wins when it already failed). */
@@ -505,7 +509,7 @@ static void destroy_obj(int64_t dev, int64_t h, int kind) {
      * destroy leaves the object live and retryable without leaking backend resources. Never hold
      * `g_table_lock` and `dv->lock` together. */
     pg_unlock(&g_table_lock);
-    int entered = dev_enter(dv);
+    int entered = dev_enter_submit(dv);
     if (entered == PION_GPU_OK) {
       entered = dev_leave(dv);
     }
@@ -756,12 +760,18 @@ int pion_gpu_buffer_update(int64_t dev, int64_t buf, int64_t offset, const void 
   pg_buffer *b = (pg_buffer *)g_slots[bi].obj; /* pinned: stays valid */
   int rc = PION_GPU_OK;
   int isz = index_size(b->usage);
-  if (offset < 0 || len < 0 || offset > b->size || len > b->size - offset || (len > 0 && !data)) {
+  /* Only a confirmed upload may change the shadow used for draw bounds.
+   * Refuse even empty index writes in a batch. Outside, empty writes still
+   * need no current context. Decide and write under the same device lock. */
+  pg_lock(&d->lock);
+  if (isz && pgb_in_batch(d->bk)) {
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "update index buffers outside a GLES3 batch");
+  } else if (offset < 0 || len < 0 || offset > b->size || len > b->size - offset || (len > 0 && !data)) {
     rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "update range is outside the buffer");
   } else if (isz && (offset % isz != 0 || len % isz != 0)) {
     rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "index buffer update is not index-aligned");
   } else if (len > 0) {
-    rc = dev_enter(d);
+    rc = pgb_enter(d->bk);
     if (rc == PION_GPU_OK) {
       rc = pgb_buffer_write(d->bk, b->bk, (size_t)offset, data, (size_t)len);
       if (rc == PION_GPU_OK && isz) {
@@ -769,8 +779,11 @@ int pion_gpu_buffer_update(int64_t dev, int64_t buf, int64_t offset, const void 
         b->max_index = max_index_of(b->shadow, isz, 0, b->size / isz);
       }
       rc = leave_with(d, rc);
+      goto out;
     }
   }
+  pg_unlock(&d->lock);
+out:
   unpin_pair(di, bi);
   return rc;
 }
@@ -2542,7 +2555,7 @@ static int render_pass_common(int64_t dev, int64_t rt, const void *pass, int64_t
              p->vh > target->h - p->vy) {
     rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "viewport must be non-empty and inside the target");
   } else {
-    rc = dev_enter(dv);
+    rc = dev_enter_submit(dv);
     if (rc == PION_GPU_OK) {
       for (int i = 0; rc == PION_GPU_OK && i < ps.n; i++) {
         rc = check_draw(target, &ps.raw[i], &objs[i], &ps.draws[i], err);
@@ -2759,7 +2772,7 @@ int64_t pion_gpu_texture_wrap(int64_t dev, const pion_gpu_host_texture *tex, cha
   t->h = tex->h;
   t->fmt = tex->fmt;
   t->levels = tex->levels;
-  rc = dev_enter(d);
+  rc = dev_enter_submit(d);
   if (rc == PION_GPU_OK) {
     rc = pgb_texture_wrap(d->bk, tex->texture, tex->w, tex->h, tex->fmt, tex->levels, &t->bk, err);
     rc = leave_with(d, (int)rc);
@@ -2865,6 +2878,28 @@ int pion_gpu_render_pass_host(int64_t dev, int64_t rt, const void *pass, int64_t
   return render_pass_common(dev, rt, pass, len, 1, host_cmd, err);
 }
 
+static int gles3_batch(int64_t dev, int begin, char **err) {
+  int64_t di = pin_device(dev);
+  if (di < 0) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj((uint32_t)di);
+  int rc = d->adopted ? dev_enter_submit(d) : PION_GPU_E_UNSUPPORTED;
+  if (rc == PION_GPU_OK) {
+    rc = leave_with(d, pgb_gles3_batch(d->bk, begin, err));
+    if (rc == PION_GPU_OK && !begin) {
+      /* Checking ownership of dropped programs needs GL queries. check_enter
+       * defers that work during the batch, so collect one bounded group here. */
+      reap_dropped((uint32_t)di);
+    }
+  }
+  unpin((uint32_t)di);
+  return rc;
+}
+
+int pion_gpu_gles3_batch_begin(int64_t dev, char **err) { return gles3_batch(dev, 1, err); }
+int pion_gpu_gles3_batch_end(int64_t dev, char **err) { return gles3_batch(dev, 0, err); }
+
 static const pion_gpu_host_api g_host_api_v1 = {
     (uint32_t)sizeof(pion_gpu_host_api),
     PION_GPU_HOST_API_VERSION,
@@ -2895,6 +2930,8 @@ static const pion_gpu_host_api g_host_api_v1 = {
     pion_gpu_pipeline_job_run,
     pion_gpu_pipeline_job_finish,
     pion_gpu_pipeline_job_drop,
+    pion_gpu_gles3_batch_begin,
+    pion_gpu_gles3_batch_end,
 };
 
 const pion_gpu_host_api *pion_gpu_host_api_v1(void) { return &g_host_api_v1; }

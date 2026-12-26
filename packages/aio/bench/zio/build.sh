@@ -10,7 +10,7 @@ from=$PWD here=$(cd "$(dirname "$0")" && pwd); mkdir -p "$1"; out=$(cd "$1" && p
 W=${WORK:-$here/work}; mkdir -p "$W"; W=$(cd "$W" && pwd)
 SUITE=26cd79f ZIO=v0.20.1 ZIO_MAIN=15801c16afac87810e3cecdcbf89214add5adacb XSYNC=f552fb0
 PHOTON=${PHOTON_REF:-8a6a878f6182f9ae0d1cab9a4497bb2ab3e32f9b} GO=${GO_VERSION:-1.27.5} ZIG=${ZIG_VERSION:-0.17.1}
-PION=cdb67f0a341e189b20d0e55d9bb7cae9140f30ed
+PION=e1a7720a4ad6053d246a454209a903cff0bc6c83
 CPU=${ZIG_CPU:-x86_64_v3}   # one build for all machines of a run
 
 get() { # URL DIR z|J: unpacked there, whole or not at all

@@ -72,10 +72,10 @@ let scripted = aio::Fake::new().io() // or a test writes down what happens
 | `Iocp` | the I/O completion port of Windows for batches, and a thread pool for files |
 | `Threads` | a thread for every operation that waits |
 | `Single` | the calling thread alone; nothing runs in the background |
-| `Fibers` | an experiment on Linux: many tasks on one thread, or on several with `cores=`, and io_uring for everything that waits |
+| `Fibers` | an experiment on Linux and macOS: many tasks on one thread, or on several with `cores=`, and io_uring or a kqueue for everything that waits |
 | `Fake` | no kernel, no network, no disk: the test decides what arrives and what finishes first |
 
-Linux has `Uring`, `Epoll` and `Fibers` (x86-64 and arm64), macOS and iOS have `Kqueue`, Windows (10 and later) has `Iocp`, and all of them have
+Linux has `Uring`, `Epoll` and `Fibers` (x86-64 and arm64), macOS has `Kqueue` and `Fibers`, iOS has `Kqueue`, Windows (10 and later) has `Iocp`, and all of them have
 `Threads` and `Single`; asking for one of another system answers `Unsupported`. On Android the package builds and every
 `Io::open` answers that; `Fake::new` panics there and says so. A program cannot plug in an implementation of its own yet.
 
@@ -286,14 +286,14 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
 ```
 
 With this line the server above, not a word of it changed, holds thousands of clients on one thread, and io_uring does all
-its waiting. Every task has a stack of its own. While it waits, others run: in a call of this library, and also in Pion's
+its waiting, on macOS (since 0.11.0) a kqueue. Every task has a stack of its own. While it waits, others run: in a call of this library, and also in Pion's
 own `Channel`, `Mutex`, `scope` and `sleep_ms`. `Auto` never takes it, and it may change or go. What to know before you
 try it:
 
 - **Use 0.9.2 or later.** Up to 0.9.1 a task that waited for a `Channel` with `recv_timeout` could run twice, and the program's
   memory was damaged, when another thread sent to it just as some 255 operations of its thread had not gone to the system yet.
 - **By itself it uses one core**: every task runs on the thread that opened its group. `open(.., cores=4)` lets it use up to
-  four, `cores=0` as many as the process may use, by its affinity and by the limit of its container (`cpu.max`), and the
+  four, `cores=0` as many as the process may use, by its affinity and by the limit of its container (`cpu.max`; on macOS all the machine has), and the
   program stays the same. The threads come when there is work for them and stay until `shutdown`. It is worth it for thousands
   of connections, or where each task computes for more than some 10 to 20 µs; [smaller ones](#more-than-one-core) get slower.
 - **A task that has begun stays on its thread**, also with more than one core. When its turn comes a new one goes where the
@@ -306,22 +306,24 @@ try it:
   tasks those are nobody can tell beforehand, unless there is one core: then it is all of a group.
 - Another task may run wherever yours waits. A `Mutex` keeps them out all the same.
 - A task has 8 MiB of stack, as a thread does, and only what it used takes memory. One that needs more ends the program with
-  a message that says so, unless the program handles `SIGSEGV` itself. A single C function whose own variables take more than
+  a message that says so, unless the program handles `SIGSEGV` (on macOS `SIGBUS`) itself. A single C function whose own variables take more than
   1 MiB may step over the guard below the stack and write into something else, as on any thread.
 - A `Mutex` that somebody took while no `Io` with `Fibers` was open, and still has, is one this library knows nothing of: a
   task that wants it keeps its thread asleep until it is free. Open the `Io` first.
 - Files: a read that the page cache can answer and a write of up to 64 KiB through the cache are done at once, since the ring
   takes some ten times as long for a small write. Everything else waits in the ring. The system may keep a write waiting when
   too much is not on the disk yet; when that kept the thread for more than 1 ms, twice in a row, writes go through the ring
-  for a hundred times as long, then it tries again.
+  for a hundred times as long, then it tries again. On macOS nothing can wait for a file but a thread: a small read and a small
+  write are done at once, and go to one of the threads for files (32 at most) for as long as such a call was seen to wait; large
+  ones, `sync` and `direct` always do.
 - Every task takes two mappings, of which Linux gives a process 65530 (`vm.max_map_count`): about 32,000 tasks. One too
-  many is refused with `Os(12)`.
+  many is refused with `Os(12)`. macOS has no such limit; 20,000 tasks at once were tried there.
 - A read or write of a file goes on to its end when its task is canceled, as with threads.
-- If io_uring itself fails, the program ends: the kernel may still be writing to what the tasks gave it.
+- If io_uring itself fails, on Linux, the program ends: the kernel may still be writing to what the tasks gave it.
 - AddressSanitizer and ThreadSanitizer have to be told of each change of the stack. That is done where the C part is built
   with one of them (GCC's `-fsanitize=address` or `thread`), and nothing is known of other such tools.
-- **It needs `pionc` to link the program.** Pion's own waits come to this library through the linker (`--wrap`, in this package's
-  `pion.toml`). A program that something else links gets `Unsupported` from `open`. In every Linux program with this package,
+- **It needs `pionc` to link the program.** Pion's own waits come to this library through the linker (`--wrap`, on macOS
+  `-interposable`, in this package's `pion.toml`). A program that something else links gets `Unsupported` from `open`. In every Linux program with this package,
   a call of a `Channel` or `Mutex` takes 2 to 4 ns more because of that, also without `Fibers`.
 
 ### What was measured of `Fibers`
@@ -506,7 +508,8 @@ On macOS and iOS, whichever implementation runs:
 - `sync` waits until the drive itself has written the data (`F_FULLFSYNC`), which takes much longer than `fsync`.
 - `direct=true` reads and writes past the cache, but the system may still use what the cache already holds.
 - A block device cannot be opened (`Invalid`).
-- `io.take` and `io.put` hear of a cancel up to 50 ms late, and a `put` that waits for room looks once a millisecond. The same on Windows.
+- Only on iOS, and where something else than `pionc` linked the program: `io.take` and `io.put` hear of a cancel up to 50 ms
+  late, and a `put` that waits for room looks once a millisecond. On Windows that is always so.
 - A listener keeps at most 128 clients waiting, unless the system was told otherwise (`kern.ipc.somaxconn`).
 
 On Windows, whichever implementation runs:
@@ -528,7 +531,7 @@ called `shutdown` on the `Io` it runs in.
 ## Which one runs
 
 `Auto` tries io_uring with a real operation, and takes epoll where the kernel or a container refuses it. Many containers do:
-the rules that Docker and others have for system calls (seccomp) leave io_uring out. `Fibers` cannot be opened there. On Windows
+the rules that Docker and others have for system calls (seccomp) leave io_uring out. On Linux `Fibers` cannot be opened there. On Windows
 it takes `Iocp`, on macOS and iOS `Kqueue`. `io.info()` tells which one runs and why. Asking for `Uring` by name fails instead of quietly taking another. Direct calls are the
 same code on every backend: one thread that waits for one thing gains nothing from io_uring.
 
@@ -602,7 +605,8 @@ the Pion side adds a little to each operation.
 
 On Windows and macOS nothing about speed has been measured at all. What was checked there is that it works: the test suite
 runs on GitHub's Windows Server 2025 and macOS 15 machines, for every change, the C part and a program in Pion on every
-implementation, and ran on a Mac with macOS 27.3. For iOS the
+implementation, and ran on a Mac with macOS 27.3. `Fibers` runs in the same tests on macOS, on
+arm64 alone; for a Mac with an Intel processor it was only compiled. For iOS the
 C part was compiled, for devices and for the simulator; nothing ever ran there, neither on a device nor in the simulator.
 
 ## Limits

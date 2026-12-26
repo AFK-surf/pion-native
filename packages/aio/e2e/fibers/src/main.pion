@@ -557,7 +557,7 @@ pub fn main(world : World) -> Int {
             match what {
               "deep" => deep(100000000)
               "panic" => panic("on purpose")
-              "stall" => nap_in_c(6500)
+              "stall" => nap_in_c(8000) // macOS sleeps longer than it was asked to, so its five seconds take six
               "fits" => deep(100000) // some MB of stack
               _ => panic("unknown: " + what)
             }

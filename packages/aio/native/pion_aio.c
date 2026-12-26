@@ -37,6 +37,7 @@
 #include <sys/uio.h>
 #endif
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include "pion_aio_mac.h" /* the last one: it changes the error numbers */
 #endif
 
@@ -254,7 +255,14 @@ typedef struct {
 } io_t;
 #ifndef _WIN32
 /* Whether its batches have a ring each. */
-static int on_ring(const io_t *io) { return io->mode == PION_AIO_URING || io->mode == PION_AIO_FIBERS; }
+static int on_ring(const io_t *io) {
+#ifdef __linux__
+  return io->mode == PION_AIO_URING || io->mode == PION_AIO_FIBERS;
+#else
+  (void)io;
+  return 0;
+#endif
+}
 #endif
 
 typedef struct worker {
@@ -292,14 +300,16 @@ struct task {
 };
 static _Thread_local task *t_task;
 static _Thread_local group *t_group;
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if (defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)) && (defined(__x86_64__) || defined(__aarch64__))
 #define FIBERS 1
 static _Thread_local sched *t_sched; /* of a thread that is in a group of `PION_AIO_FIBERS` */
 static void fiber_tell(task *t);
 static int32_t fiber_wait_fd(int fd, short events, slot *s, io_t *io, task *t, int64_t deadline);
 static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline);
+#ifndef __APPLE__
 static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline);
-static int32_t fiber_file(int32_t opcode, slot *s, uint8_t *p, int32_t len, int64_t at);
+#endif
+static int32_t fiber_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at);
 static void fiber_turn(void);
 static int waits_linked(void);
 static _Atomic int32_t g_fiber_ios; /* so many Ios have such tasks */
@@ -708,7 +718,9 @@ static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadli
 }
 static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline) {
 #ifdef FIBERS
+#ifndef __APPLE__
   if (t_sched && deadline) return fiber_send(s, t, p, len, deadline);
+#endif
   if (t_sched) fiber_turn();
 #endif
   for (int32_t done = 0; done < len;) {
@@ -754,52 +766,48 @@ static int64_t do_connect(int64_t io, task *t, const struct sockaddr_storage *a,
   return e ? e : h;
 }
 
+/* One call, or -errno. */
+static int32_t file_now(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
+  ssize_t n;
+#ifdef __APPLE__ /* `fsync` leaves it in the drive's own memory there; some file systems know no more than that */
+  if (kind == PION_AIO_SYNC) {
+    do n = fcntl(s->fd, F_FULLFSYNC); while (n < 0 && errno == EINTR);
+    if (n >= 0) return 0;
+  }
+#endif
+  n = kind == PION_AIO_READ ? pread(s->fd, p, (size_t)len, at) : kind == PION_AIO_WRITE ? pwrite(s->fd, p, (size_t)len, at) : fsync(s->fd);
+  return n < 0 ? -errno : (int32_t)n;
+}
+static int32_t file_step(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
+#ifdef FIBERS
+  if (t_sched) return fiber_file(kind, s, p, len, at);
+#endif
+  return file_now(kind, s, p, len, at);
+}
 static int32_t do_read(slot *s, uint8_t *p, int32_t len, int64_t at) {
   int32_t done = 0;
   while (done < len) {
-    ssize_t n;
-#ifdef FIBERS
-    if (t_sched) n = fiber_file(IORING_OP_READ, s, p + done, len - done, at + done);
-    else
-#endif
-      n = pread(s->fd, p + done, (size_t)(len - done), at + done);
-    if (n < 0 && errno == EINTR) continue;
-    if (n < 0) return -errno;
-    done += (int32_t)n;
+    int32_t n = file_step(PION_AIO_READ, s, p + done, len - done, at + done);
+    if (n == -EINTR) continue;
+    if (n < 0) return n;
+    done += n;
     if (n == 0 || (s->direct && (n & 511))) break;
   }
   return done;
 }
 static int32_t do_write(slot *s, const uint8_t *p, int32_t len, int64_t at) {
   for (int32_t done = 0; done < len;) {
-    ssize_t n;
-#ifdef FIBERS
-    if (t_sched) n = fiber_file(IORING_OP_WRITE, s, (uint8_t *)(uintptr_t)(p + done), len - done, at + done);
-    else
-#endif
-      n = pwrite(s->fd, p + done, (size_t)(len - done), at + done);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) return n < 0 ? -errno : -EIO;
-    done += (int32_t)n;
+    int32_t n = file_step(PION_AIO_WRITE, s, (uint8_t *)(uintptr_t)(p + done), len - done, at + done);
+    if (n == -EINTR) continue;
+    if (n <= 0) return n < 0 ? n : -EIO;
+    done += n;
   }
   return 0;
 }
 static int32_t do_sync(slot *s) {
-#ifdef __APPLE__ /* `fsync` leaves it in the drive's own memory there; some file systems know no more than that */
-  int r;
-  do r = fcntl(s->fd, F_FULLFSYNC); while (r < 0 && errno == EINTR);
-  if (r >= 0) return 0;
-#endif
-#ifdef FIBERS
-  if (t_sched) {
-    while (fiber_file(IORING_OP_FSYNC, s, NULL, 0, 0) < 0)
-      if (errno != EINTR) return -errno;
-    return 0;
-  }
-#endif
-  while (fsync(s->fd))
-    if (errno != EINTR) return -errno;
-  return 0;
+  int32_t n;
+  do n = file_step(PION_AIO_SYNC, s, NULL, 0, 0); while (n == -EINTR);
+  return n < 0 ? n : 0;
 }
 
 /* ---- Listening, opening ---- */
@@ -938,6 +946,9 @@ struct op {
   void *obj; /* what Pion has for `target`, counted, see `pion_aio_batch_keep` */
   op *job_next;
   batch *b;
+#ifdef FIBERS
+  struct aside *aside; /* no operation of a batch, but what a task waits for */
+#endif
   task waiter; /* threads: what a cancel wakes */
   struct sockaddr_storage addr;
   socklen_t addr_len;
@@ -1274,6 +1285,9 @@ static int64_t run_op(op *o) {
     default: return do_sync(o->s);
   }
 }
+#ifdef FIBERS
+static void aside_run(struct aside *a);
+#endif
 static void pool_run(io_t *io) {
   mu_lock(&io->lock);
   for (;;) {
@@ -1287,6 +1301,13 @@ static void pool_run(io_t *io) {
     io->jobs = o->job_next;
     io->queued--;
     mu_unlock(&io->lock);
+#ifdef FIBERS
+    if (o->aside) { /* of a task, which goes on: `o` is over with it */
+      aside_run(o->aside);
+      mu_lock(&io->lock);
+      continue;
+    }
+#endif
     int64_t r = run_op(o);
     mu_lock(&io->lock);
     batch *b = o->b;
@@ -1336,14 +1357,11 @@ static int pool_grow(io_t *io) {
   return err;
 }
 #endif
-static void to_pool(batch *b, int32_t i) {
+/* 0, or an errno: then nobody does it. */
+static int32_t pool_add(io_t *io, op *o) {
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_pool_ops, 1);
 #endif
-  io_t *io = b->io;
-  op *o = &b->ops[i];
-  o->waiter = (task){.io = io};
-  atomic_store(&o->waiter.wake_fd, -1);
   o->job_next = NULL;
   int32_t err = 0;
   mu_lock(&io->lock);
@@ -1362,6 +1380,13 @@ static void to_pool(batch *b, int32_t i) {
     cv_one(&io->work);
   }
   mu_unlock(&io->lock);
+  return err;
+}
+static void to_pool(batch *b, int32_t i) {
+  op *o = &b->ops[i];
+  o->waiter = (task){.io = b->io};
+  atomic_store(&o->waiter.wake_fd, -1);
+  int32_t err = pool_add(b->io, o);
   if (err) finish(b, i, -err);
 }
 static void take_over(batch *b) {
@@ -1557,7 +1582,18 @@ static int set_events(batch *b, int most, int64_t left) {
 static int32_t set_step(batch *b, int64_t deadline) {
   int64_t left = deadline == FOREVER ? -1 : deadline == 0 ? 0 : deadline - now_ns();
   if (deadline != FOREVER && left < 0) left = 0;
-  int most = room_for(b), had = b->ndone, n = set_events(b, most, left);
+  int most = room_for(b), had = b->ndone, n;
+#ifdef FIBERS
+  if (t_sched && left) { /* the thread has more to do than this batch */
+    n = set_events(b, most, 0);
+    if (n == 0) {
+      int32_t e = fiber_until(b->ep, deadline);
+      if (e < 0) return e;
+      n = set_events(b, most, 0);
+    }
+  } else
+#endif
+    n = set_events(b, most, left);
   /* Events may say what is known, one for each connection that just sent something: those do not use up the room. */
   for (int k = 0; k < TURN && n == most && b->ndone == had && b->came.first < 0; k++) n = set_events(b, most, 0);
   return n < 0 && errno != EINTR ? -errno : 0;

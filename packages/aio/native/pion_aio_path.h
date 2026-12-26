@@ -207,8 +207,12 @@ static int32_t path_run(void *with) {
   }
 }
 #ifdef FIBERS
+#ifdef __APPLE__
+static int32_t path_fiber(int64_t io, path_job *j) { return fiber_pool(io, path_run, j); }
+#else
 /* What the ring has an operation for; -EINVAL is also what a kernel says that lacks it, and then the other way tells. */
-static int32_t path_fiber(path_job *j) {
+static int32_t path_fiber(int64_t io, path_job *j) {
+  (void)io;
   uint64_t a = (uint64_t)(uintptr_t)j->a.name, b = (uint64_t)(uintptr_t)j->b.name;
   fiber *me = t_sched->cur;
   struct statx sx = {0};
@@ -232,6 +236,7 @@ static int32_t path_fiber(path_job *j) {
   return r == -EINVAL ? fiber_aside(path_run, j) : r;
 }
 #endif
+#endif
 static int32_t path_start(int64_t io, path_job *j, const void *a, int32_t alen, const void *b, int32_t blen) {
   int32_t e = real_io(io);
   if (!e) e = path_of(&j->a, a, alen);
@@ -239,7 +244,7 @@ static int32_t path_start(int64_t io, path_job *j, const void *a, int32_t alen, 
   if (!e && take_cancel(task_in(io))) e = CANCELED;
   if (e) return e;
 #ifdef FIBERS
-  if (t_sched) return path_fiber(j);
+  if (t_sched) return path_fiber(io, j);
 #endif
   return path_run(j);
 }

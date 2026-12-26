@@ -1,7 +1,9 @@
 /* Tasks that are no threads, for the sanitizers above all. A part of `pion_aio_test.c`; what Pion programs see of them is
  * in `e2e/fibers`. Pion's runtime is played by the few lines that follow. */
 #include <fenv.h>
-#include <semaphore.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
@@ -246,17 +248,20 @@ static void cancels_in_full(void) {
 static void sleeps_there(fjob *j) {
   while (!atomic_load(&j->got)) __wrap_pion_sleep_ms(NULL, 1); /* until its name is known */
   pion_aio_test_on_full(cancels_in_full);
-  j->got = pion_aio_sleep(j->io, 3600000);
+  j->got = pion_aio_accept(j->io, j->a, 3600000);
 }
 static void test_fiber_cancel_in_full(int64_t io) {
-  fjob j = {.f = sleeps_there, .io = io};
+  fjob j = {.f = sleeps_there, .io = io, .a = pion_aio_listen(io, "127.0.0.1", 9, 0)};
+  CHECK(j.a > 0);
   IS(pion_aio_group_enter(io), 0);
   fgo(&j);
   g_full_id = j.id;
   j.got = 1;
   pion_aio_group_exit();
   IS(j.got, PION_AIO_E_CANCELED);
+  pion_aio_close(io, j.a);
 }
+#ifdef __linux__ /* elsewhere no wait for others goes through the kernel */
 /* The same with what the task waits for: it goes on at once, and nothing of that wait may stay behind in the ring, or its
  * end wakes the task from something else, or runs it once more when it is over already. */
 static chan g_full_chan = CHAN(1);
@@ -283,6 +288,7 @@ static void test_fiber_woken_in_full(int64_t io) {
   pion_aio_group_exit();
   IS(j.got, 7);
 }
+#endif
 /* The end of a scope waits for its thread, and that for another task: also when the one that waits was canceled. */
 static void *hears(void *p) {
   int64_t v;
@@ -375,7 +381,7 @@ static void test_fiber_batches(int64_t io) {
 }
 static void idle_once(fjob *j) { j->got = pion_aio_sleep(j->io, 1); }
 /* The system gives no more stacks: that is told, and nothing is lost. */
-#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) /* they need the addresses themselves */
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) /* macOS has no such limit, they need the addresses themselves */
 static void test_fiber_no_stack(void) {
   struct rlimit was, few;
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000), t = 0;
@@ -401,11 +407,25 @@ static void test_fiber_no_stack(void) {
 }
 #endif
 /* Whoever cancels a task may come when it, its group and the thread's scheduler are long gone. */
-static sem_t g_at_cancel, g_group_gone;
+typedef struct { pthread_mutex_t mu; pthread_cond_t some; int32_t n; } sema; /* macOS has none without a name */
+#define SEMA {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0}
+static void sema_post(sema *s) {
+  pthread_mutex_lock(&s->mu);
+  s->n++;
+  pthread_cond_signal(&s->some);
+  pthread_mutex_unlock(&s->mu);
+}
+static void sema_wait(sema *s) {
+  pthread_mutex_lock(&s->mu);
+  while (!s->n) pthread_cond_wait(&s->some, &s->mu);
+  s->n--;
+  pthread_mutex_unlock(&s->mu);
+}
+static sema g_at_cancel = SEMA, g_group_gone = SEMA;
 static void too_late(int32_t at) {
   if (at != 2) return;
-  sem_post(&g_at_cancel);
-  sem_wait(&g_group_gone);
+  sema_post(&g_at_cancel);
+  sema_wait(&g_group_gone);
 }
 static void *cancels_late(void *p) { pion_aio_task_cancel(((fjob *)p)->id); return NULL; }
 static void waits_cancel(fjob *j) {
@@ -416,16 +436,15 @@ static void test_fiber_cancel_late(int64_t io) {
   chan c = CHAN(1);
   fjob j = {.f = waits_cancel, .io = io, .in = &c};
   pthread_t t;
-  CHECK(!sem_init(&g_at_cancel, 0, 0) && !sem_init(&g_group_gone, 0, 0));
   pion_aio_test_gap(too_late);
   IS(pion_aio_group_enter(io), 0);
   fgo(&j);
   CHECK(!pthread_create(&t, NULL, cancels_late, &j));
-  sem_wait(&g_at_cancel);
+  sema_wait(&g_at_cancel);
   IS(__wrap_pion_chan_send(&c, 1), 1);
   pion_aio_group_exit();
   pion_aio_test_gap(NULL);
-  sem_post(&g_group_gone);
+  sema_post(&g_group_gone);
   CHECK(!pthread_join(t, NULL));
   IS(j.got, 1);
 }
@@ -434,7 +453,7 @@ static void *held_before(void *p) {
   fjob *j = p;
   int64_t v;
   __wrap_pion_mutex_lock(j->m);
-  sem_post(&g_at_cancel);
+  sema_post(&g_at_cancel);
   IS(__wrap_pion_chan_recv(j->in, &v), 1);
   __wrap_pion_mutex_unlock(j->m);
   return NULL;
@@ -447,7 +466,7 @@ static void test_fiber_held_before(int64_t io) {
   fjob j[3] = {{.in = &c, .m = &m}, {.f = wants, .io = io, .m = &m}, {.f = tells, .io = io, .in = &c}};
   pthread_t t;
   CHECK(!pthread_create(&t, NULL, held_before, j));
-  sem_wait(&g_at_cancel);
+  sema_wait(&g_at_cancel);
   IS(pion_aio_group_enter(io), 0);
   fgo(&j[1]);
   fgo(&j[2]);
@@ -610,6 +629,7 @@ static void test_fiber_files(int64_t io) {
   IS(pion_aio_read_at(io, f, 900, p, 8), 0);
   IS(pion_aio_test_at_once(0), 3); /* what was short is asked once more */
   IS(pion_aio_write_at(io, f, 0, big, sizeof big), 0); /* no small one */
+  IS(pion_aio_sync(io, f), 0); /* never at once: it waits for the disk */
   IS(pion_aio_test_at_once(30), 0);
   for (int i = 0; i < 20; i++) IS(pion_aio_write_at(io, f, 0, "12345678", 8), 0);
   IS(pion_aio_test_at_once(-1), 2); /* the second one was watched: then 3 s for the ring */
@@ -623,6 +643,46 @@ static void test_fiber_files(int64_t io) {
   pion_aio_group_exit();
   pion_aio_close(io, f);
   unlink(path);
+}
+/* Several that wait for the same, and only one is told of each client. */
+static void takes_client(fjob *j) {
+  int64_t c = pion_aio_accept(j->io, j->a, 20000);
+  CHECK(c > 0);
+  pion_aio_close(j->io, c);
+}
+static void test_fiber_same(int64_t io) {
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  fjob j[3];
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 3; i++) { j[i] = (fjob){.f = takes_client, .io = io, .a = l}; fgo(&j[i]); }
+  for (int i = 0; i < 3; i++) {
+    IS(pion_aio_sleep(io, 5), 0);
+    hang_up(raw_to(pion_aio_port(io, l)));
+  }
+  pion_aio_group_exit();
+  pion_aio_close(io, l);
+}
+/* What comes for a wait that ended early keeps the thread awake once at most. */
+static int64_t worked_us(void) {
+  struct timespec t;
+  CHECK(!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t));
+  return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+static void test_fiber_left(int64_t io) {
+  int raw;
+  char x;
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pair(io, l, &raw);
+  IS(pion_aio_group_enter(io), 0);
+  CHECK(pion_aio_recv(io, c, &x, 1, 5) < 0);
+  CHECK(put(raw, "x", 1) == 1);
+  int64_t before = worked_us();
+  IS(pion_aio_sleep(io, 200), 0);
+  CHECK(worked_us() - before < 100000);
+  IS(pion_aio_recv(io, c, &x, 1, 20000), 1);
+  pion_aio_group_exit();
+  pion_aio_close(io, c);
+  pion_aio_close(io, l);
+  hang_up(raw);
 }
 static void test_fiber_fair(int64_t io, int hot) {
   static char much[600];
@@ -650,11 +710,18 @@ const char *__asan_default_options(void);
 const char *__asan_default_options(void) { return "detect_stack_use_after_return=1"; }
 #endif
 static int64_t memory_pages(void) {
+#ifdef __APPLE__
+  struct mach_task_basic_info i;
+  mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+  CHECK(task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&i, &n) == KERN_SUCCESS);
+  return (int64_t)i.virtual_size / sysconf(_SC_PAGESIZE);
+#else
   long all = 0, here = 0;
   FILE *f = fopen("/proc/self/statm", "r");
   CHECK(f && fscanf(f, "%ld %ld", &all, &here) == 2);
   fclose(f);
   return all;
+#endif
 }
 static void uses_stack(fjob *j) {
   volatile char some[256] = {0};
@@ -929,19 +996,23 @@ static void test_fibers(void) {
   test_fiber_full_ring(io);
   test_fiber_pair_at_end(io);
   test_fiber_files(io);
+  test_fiber_same(io);
+  test_fiber_left(io);
   test_fiber_fair(io, 100);
   test_fiber_fair(io, 300);
   test_fiber_late(io);
   test_fiber_channels(io);
   test_fiber_cancels(io);
   test_fiber_cancel_in_full(io);
+#ifdef __linux__
   test_fiber_woken_in_full(io);
+#endif
   test_fiber_calls(io);
   test_fiber_let_go(io);
   test_fiber_scope(io);
   test_fiber_scope_shared(io);
   test_fiber_batches(io);
-#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
   test_fiber_no_stack();
 #endif
   IS(g_held, 0);
@@ -1219,11 +1290,11 @@ static void test_cores_shutdown(void) {
   pion_aio_test_post_gap(0);
 }
 /* A thread's group is over as soon as two others woke both its tasks, and the signal of the first comes late. */
-static void gets(fjob *j) { int64_t v; IS(__wrap_pion_chan_recv(j->in, &v), 1); }
+static void gets_one(fjob *j) { int64_t v; IS(__wrap_pion_chan_recv(j->in, &v), 1); }
 static void *has_two(void *p) {
   fjob *of = p, j[2];
   IS(pion_aio_group_enter(of->io), 0);
-  for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = gets, .io = of->io, .in = &of->in[i]}; fgo(&j[i]); }
+  for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = gets_one, .io = of->io, .in = &of->in[i]}; fgo(&j[i]); }
   pion_aio_group_exit();
   return NULL;
 }
@@ -1575,6 +1646,7 @@ static void test_cores_no_thread(void) {
   IS(on_threads(j, 20, &most), 1);
   IS(pion_aio_shutdown(io), 0);
 }
+#ifdef __linux__
 /* How many cores there are to use: the least of what each container around allows, rounded up. */
 int32_t pion_aio_test_cores(const char *root, const char *path);
 static void limit_in(const char *dir, const char *name, const char *text) {
@@ -1609,6 +1681,7 @@ static void test_cores_usable(void) {
   long n = pion_aio_test_cores(NULL, NULL);
   CHECK(n >= 1 && n <= sysconf(_SC_NPROCESSORS_CONF));
 }
+#endif
 static void test_cores(int32_t cores) {
   g_cores = cores;
   int fds = count_fds();
@@ -1652,7 +1725,9 @@ static void test_cores(int32_t cores) {
   test_fiber_channels(io);
   test_fiber_cancels(io);
   test_fiber_cancel_in_full(io);
+#ifdef __linux__
   test_fiber_woken_in_full(io);
+#endif
   test_fiber_calls(io);
   test_fiber_let_go(io);
   test_fiber_scope(io);
@@ -1669,6 +1744,7 @@ static void test_cores(int32_t cores) {
   IS(pion_aio_test_missed(), 0);
   g_cores = 1;
 }
+#ifdef __linux__
 /* Where io_uring is as old as Linux 5.15 has it. */
 static void test_fibers_old(void) {
   pion_aio_test_old_ring(1);
@@ -1685,3 +1761,4 @@ static void test_fibers_old(void) {
   IS(pion_aio_shutdown(io), 0);
   pion_aio_test_old_ring(0);
 }
+#endif

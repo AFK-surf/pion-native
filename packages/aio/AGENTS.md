@@ -66,7 +66,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 
 ## aio `Fibers`, an experiment (`packages/aio/native/pion_aio_fiber.h`, `pion_aio_waits.h`)
 
-- Linux on x86-64 and arm64; both are parts of `pion_aio.c`, included once.
+- Linux and macOS on x86-64 and arm64; both are parts of `pion_aio.c`, included once. What asks the kernel is in `pion_aio_fiber_uring.h` and `pion_aio_fiber_kqueue.h`, with the same functions in both: everything else is one code, and so are the tests.
 - A task is a stack and never leaves the thread where it began, so that Pion's counts, `#thread_local` and what C libraries keep for a thread stay right without anybody knowing of tasks. Everything else follows from that: a scheduler (`sched`) and its ring belong to one thread, need no lock, and only `posted`, `told` and the `wake_fd` are for others.
 - More than one core (`pion_aio_cores.h`, whose first lines say how): only what has not begun moves, the closure is frozen when it is started since nobody knows yet where it runs, and with one core nothing of it is there (`group.at` is NULL).
 - `io->lock` comes before a seat's `mu`, which is a leaf.
@@ -96,13 +96,22 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - What blocks and is not ours goes to `fiber_aside`, on a thread with the stack every other one has (`io.blocking`, names): the closure is frozen before, since its counts are then touched on two threads.
 - `e2e/fibers` holds what must stay true for Pion programs.
 
+### `Fibers` on macOS
+
+- A kqueue only says that something can be done: a task waits there and then does it itself, as on Linux where `far` is set. All waits are EV_ONESHOT and one for each descriptor and direction, whoever and however many wait (`fd_on`). A wait that ended early is not taken back from the kernel: what comes for it finds nobody.
+- Times are the thread's own (`timers`, a pairing heap inside the fibers, so that a wait never fails for want of memory), and a kqueue is never asked for one.
+- The linker there has no `--wrap`. With `-interposable` each call from one file to another goes through a place that holds the address, and `waits_lead` changes those before `main`. `pion_aio_waits_mark` tells whether the flag was there: without it `Fibers` is `Unsupported`. The real functions are reached through `volatile` pointers alone: a compiler that knows what they hold calls by name, and so leads back into the wrapper for ever, which only an optimized build shows. The C suite has neither (its own runtime has both names), so only the programs in `e2e` try this.
+- The guard below a stack gives SIGBUS. `sigaction` says SA_SIGINFO there for a signal that nobody handles.
+- A call on a file goes to the pool of the `Io` (`fiber_pool`), whose threads are few: never something that may wait for another task.
+- An idle stack is given back with MADV_FREE_REUSABLE and has to be taken with MADV_FREE_REUSE (`lent`), or the system counts it wrongly.
+
 ## aio names, addresses, datagrams (`packages/aio/native/pion_aio_path.h`, `pion_aio_udp.h`)
 
 - parts of `pion_aio.c`, included once; tests in `pion_aio_names_test.h`, which run on every backend.
 - No call on a name can be broken off, so a cancel counts only before it (`path_start`, `lookup`); in a task of `Fibers` the ring does it, and what the ring has no operation for (or the kernel answers `-EINVAL` to) goes to `fiber_aside`.
 - An address crosses to Pion as four numbers, an IPv4 one always as the mapped one, so that `==` holds whichever kind of socket it came from.
 - A datagram may get lost, on macOS on loopback too: tests send again and never count.
-- `io.take` and `io.put` wait on Pion's own `Channel`: `pion_aio_doze` tells a cancel and gives how long the next wait may last, and on Linux the wrappers (`pion_aio_waits.h`) end such a wait, and no other, when the cancel comes. The ordinary `recv` and `send` stay deaf to it: nobody there expects to be told.
+- `io.take` and `io.put` wait on Pion's own `Channel`: `pion_aio_doze` tells a cancel and gives how long the next wait may last, and on Linux and macOS the wrappers (`pion_aio_waits.h`) end such a wait, and no other, when the cancel comes. The ordinary `recv` and `send` stay deaf to it: nobody there expects to be told.
 - `fiber_op` looks for a cancel once more after it is on the list; without that, one that came just before was not heard until the operation ended.
 
 ## aio on Windows (`packages/aio/native/pion_aio_iocp.h`)

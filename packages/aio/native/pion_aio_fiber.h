@@ -122,6 +122,8 @@ struct sched {
   fiber *timers;                /* whose time is over first */
   seat *seats;                  /* one for each Io with more cores that has a group here */
   int64_t switches, enters;
+  int64_t door;                 /* `let_in` clients were taken since this one of the `switches` */
+  int32_t let_in;
   uint32_t as;                  /* whose counts are this thread's now, see `fiber.as` */
   fiber *left;                  /* the one that stopped last, until the next one is on its own stack */
   pthread_mutex_t mu;           /* of `here`, since others may take a task from there (`fiber_pull`). A leaf */
@@ -448,6 +450,13 @@ static void fiber_turn(void) {
   if (!s->ready && !(s->seats && fresh_begin(s))) return;
   fiber_ready(s->cur);
   fiber_park(s);
+}
+/* The same before a client is taken, but not for each: with a crowd at the door every one of them would wait for a turn of all
+ * that are in already. So many may come in a row as may be started in one. */
+static void fiber_door(void) {
+  sched *s = t_sched;
+  if (s->door != s->switches) { s->door = s->switches; s->let_in = 0; }
+  if (++s->let_in > AHEAD) fiber_turn();
 }
 static void op_cancel(fiber *f);
 /* With the thread's `mu` where the task may be taken along (`fiber_pull`): one of the two has it. From here on it stays, since

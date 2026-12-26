@@ -5337,11 +5337,10 @@ static void forget_place(reader_t *r) {
     }
 }
 
-// Whether the video from here on starts with a keyframe shown by `limit`. Consumes packets.
-static int starts_by(reader_t *r, int64_t limit) {
-    const AVStream *st = r->fmt->streams[r->video.index];
+// Whether `st` from here on starts with a keyframe due by `limit`. Consumes packets.
+static int starts_by(reader_t *r, const AVStream *st, int64_t limit) {
     while (av_read_frame(r->fmt, r->pkt) >= 0) {
-        int key = r->pkt->stream_index == r->video.index && (r->pkt->flags & AV_PKT_FLAG_KEY) != 0;
+        int key = r->pkt->stream_index == st->index && (r->pkt->flags & AV_PKT_FLAG_KEY) != 0;
         int64_t t = r->pkt->pts != AV_NOPTS_VALUE ? r->pkt->pts : r->pkt->dts;
         av_packet_unref(r->pkt);
         if (key) {
@@ -5384,51 +5383,80 @@ static int demux_seek(reader_t *r, int64_t ts) {
 // Matroska seeks by one stream, `base` (that of the pictures, or else the first sound): for any time before its first
 // keyframe to that one, and it passes over what the file has before it. So the stream whose first keyframe lies there first
 // has to lead the way to the beginning, and of those in one cluster the one that begins first: then nothing is passed over.
-// NULL: that is `base` itself, and no sound that is decoded: it goes as FFmpeg would by itself.
-static AVStream *lead_of(reader_t *r, AVStream *base) {
-    AVStream *lead = NULL;
-    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
-        AVStream *st = r->fmt->streams[i], *than = lead != NULL ? lead : base;
-        const AVIndexEntry *its = avformat_index_get_entry(st, 0), *best = avformat_index_get_entry(than, 0);
-        if (st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || decoder_of(r, (int)i) == NULL || its == NULL) {
-            continue;
-        }
-        if (st == than || best == NULL || its->pos < best->pos || (its->pos == best->pos && first_key_us(st) < first_key_us(than))) {
+static AVStream *first_in_file(reader_t *r, AVStream *base) {
+    AVStream *lead = base;
+    for (int i = 0; i < r->n_audio; i++) {
+        AVStream *st = r->fmt->streams[r->audio[i].index];
+        const AVIndexEntry *its = avformat_index_get_entry(st, 0), *best = avformat_index_get_entry(lead, 0);
+        if (its != NULL && (best == NULL || its->pos < best->pos || (its->pos == best->pos && first_key_us(st) < first_key_us(lead)))) {
             lead = st;
         }
     }
     return lead;
 }
 
-// Goes to `ts`, or to the beginning if that is no later than the first keyframe of the stream by which Matroska goes: the
-// reader then drops what comes too early.
-static int film_seek(reader_t *r, int64_t ts) {
-    before_seek(r);
-    int index = is_container(r, "matroska") ? av_find_default_stream_index(r->fmt) : -1;
-    AVStream *base = index < 0 ? NULL : r->fmt->streams[index];
-    int known = base != NULL && first_key_us(base) != INT64_MAX;
-    int rc = known ? 0 : demux_seek(r, ts); // in Matroska this also reads the file's index, or looks for what was not met yet
-    int later = base == NULL || (ts > first_key_us(base) && ts > near_us(base->start_time, base->time_base));
-    AVStream *lead = later ? NULL : lead_of(r, base);
-    if (lead != NULL) {
-        int64_t first = avformat_index_get_entry(lead, 0)->timestamp;
-        forget_end(r);
-        rc = avformat_seek_file(r->fmt, lead->index, INT64_MIN, first, first, 0);
-    } else if (known) {
-        rc = demux_seek(r, ts);
+// MP4 and MOV seek by one stream too, and send each other one to the time of the packet that this one goes to: what it has
+// before that is passed over. So here the stream leads whose index starts first, as the demuxer compares them.
+static AVStream *first_in_time(reader_t *r, AVStream *base) {
+    AVStream *lead = base;
+    for (int i = 0; i < r->n_audio; i++) {
+        AVStream *st = r->fmt->streams[r->audio[i].index];
+        const AVIndexEntry *its = avformat_index_get_entry(st, 0), *best = avformat_index_get_entry(lead, 0);
+        if (its != NULL && (best == NULL || av_rescale_q(its->timestamp, st->time_base, lead->time_base) < best->timestamp)) {
+            lead = st;
+        }
     }
-    r->went = later || rc < 0 ? WENT_ELSEWHERE : WENT_BACK;
+    return lead;
+}
+
+// Goes back to where the reader was when it was opened, so that all comes again that came then: sound may begin long before
+// the pictures, by which most demuxers go. `base` is the stream that FFmpeg goes by. <0 = no way there is known, or nothing
+// is lost by the usual one, as no sound is decoded: a copy goes the way of the `ffmpeg` command.
+static int to_beginning(reader_t *r, AVStream *base) {
+    int matroska = is_container(r, "matroska"), mov = is_container(r, "mov"), rc = -1;
+    if (base == NULL || r->n_audio == 0 || r->audio[0].index < 0) {
+        return rc;
+    }
+    forget_end(r);
+    if (matroska || mov) { // a time before all of its index is that of its first entry
+        AVStream *lead = matroska ? first_in_file(r, base) : first_in_time(r, base);
+        rc = avformat_index_get_entry(lead, 0) == NULL ? -1 : avformat_seek_file(r->fmt, lead->index, INT64_MIN, INT64_MIN / 2, INT64_MIN / 2, 0);
+    } else if (is_container(r, "asf")) { // its 0 is the first byte behind the header, whatever the stream
+        rc = avformat_seek_file(r->fmt, base->index, INT64_MIN, 0, 0, 0);
+    } else if ((is_container(r, "mpeg") || is_container(r, "nut")) && r->fmt->pb != NULL &&
+               (r->fmt->pb->seekable & AVIO_SEEKABLE_NORMAL) != 0 && avio_size(r->fmt->pb) > 0) { // else FFmpeg stays, and says nothing
+        rc = avformat_seek_file(r->fmt, -1, 0, 0, 0, AVSEEK_FLAG_BYTE);
+    }
+    r->went = rc < 0 ? WENT_ELSEWHERE : WENT_BACK;
     return rc;
 }
 
-// Puts the demuxer at a keyframe from which the picture shown at `ts` can be decoded. Containers
-// without an index (MPEG-TS) seek to some packet near `ts`, often past the keyframe: look what comes,
-// and go further back until it fits, at last to the first byte.
+// Whether `ts` is no later than the beginning of `base`. Of a stream that FFmpeg did not meet when it opened the file,
+// `start_time` is that of the file, and only an index tells: where the file has one, for elsewhere FFmpeg keeps what it came by.
+static int is_early(const reader_t *r, AVStream *base, int64_t ts) {
+    int64_t first = is_container(r, "matroska") || is_container(r, "mov") ? first_key_us(base) : INT64_MAX;
+    return (base->start_time != AV_NOPTS_VALUE && ts <= near_us(base->start_time, base->time_base)) || (first != INT64_MAX && ts <= first);
+}
+
+// Puts the demuxer where all that is shown and heard at `ts` can be decoded: at the beginning if that is no later than where
+// the stream begins that FFmpeg goes by, else at a keyframe. The reader then drops what comes too early. Containers without
+// an index (MPEG-TS) seek to some packet near `ts`, often past the keyframe: look what comes, and go further back until it
+// fits, at last to the beginning. So it is with the sound of ASF, whose index leads to pictures alone, wanted or not.
 static int go_to(reader_t *r, int64_t ts) {
-    if (r->video.index < 0) {
-        return film_seek(r, ts);
+    before_seek(r);
+    int index = av_find_default_stream_index(r->fmt), rc = -1;
+    AVStream *base = index < 0 ? NULL : r->fmt->streams[index];
+    if (base != NULL && is_container(r, "matroska") && first_key_us(base) == INT64_MAX) {
+        demux_seek(r, ts); // reads the file's index, or looks for what was not met yet
     }
-    const AVStream *st = r->fmt->streams[r->video.index];
+    if (base != NULL && is_early(r, base, ts) && (rc = to_beginning(r, base)) >= 0) {
+        return rc;
+    }
+    const AVStream *st = r->video.index >= 0 ? r->fmt->streams[r->video.index] : is_container(r, "asf") ? base : NULL;
+    if (st == NULL) {
+        rc = demux_seek(r, ts);
+        return rc < 0 && to_beginning(r, base) >= 0 ? 0 : rc;
+    }
     int64_t limit = ts;
     if (st->start_time != AV_NOPTS_VALUE) {
         int64_t first = near_us(st->start_time, st->time_base);
@@ -5437,21 +5465,20 @@ static int go_to(reader_t *r, int64_t ts) {
     for (int64_t back = 0;; back = back == 0 ? 1000000 : back * 2) {
         int at_start = back >= ts - r->start_us;
         int64_t to = at_start ? r->start_us : ts - back;
-        if (film_seek(r, to) >= 0 && starts_by(r, limit)) {
-            return film_seek(r, to);
+        if (demux_seek(r, to) >= 0 && starts_by(r, st, limit)) {
+            r->went = WENT_ELSEWHERE;
+            return demux_seek(r, to);
         }
         if (at_start) {
             break;
         }
     }
-    if ((r->fmt->iformat->flags & AVFMT_NO_BYTE_SEEK) == 0) {
+    rc = to_beginning(r, base);
+    if (rc < 0 && (r->fmt->iformat->flags & AVFMT_NO_BYTE_SEEK) == 0) {
         forget_end(r);
-        int rc = avformat_seek_file(r->fmt, -1, 0, 0, 0, AVSEEK_FLAG_BYTE);
-        if (rc >= 0) {
-            return rc;
-        }
+        rc = avformat_seek_file(r->fmt, -1, 0, 0, 0, AVSEEK_FLAG_BYTE);
     }
-    return film_seek(r, r->start_us);
+    return rc >= 0 ? rc : demux_seek(r, r->start_us);
 }
 
 int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {

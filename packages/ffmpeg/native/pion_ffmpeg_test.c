@@ -7758,9 +7758,9 @@ static void sounds_from(const char *path, int tracks, int64_t to) {
 
 // From its first sound, at `from_us`, up to the first picture, at `until_us`, a film gives the same sound from anywhere,
 // read with its pictures or without.
-static void sounds_alone(const char *path, int64_t from_us, int64_t until_us) {
+static void sounds_alone(const char *path, int64_t from_us, int64_t until_us, int64_t step_us) {
     int64_t with = film(path, 1, 0), without = film(path, 0, 0);
-    for (int64_t at = 0; at <= until_us; at += 50000) {
+    for (int64_t at = 0; at <= until_us; at += step_us) {
         EQ(pion_ffmpeg_reader_seek(with, at), 0);
         EQ(pion_ffmpeg_reader_seek(without, at), 0);
         heard_t a = all_sound(with), b = all_sound(without);
@@ -7774,8 +7774,8 @@ static void sounds_alone(const char *path, int64_t from_us, int64_t until_us) {
 
 // `from` with each stream later by its own `by_us`, or without it (-1). `keys_us`, if any: until then a stream does not say
 // which packets are keyframes, 0 for one that always does (before 7.1 FFmpeg says it of all sound). With `ahead_us` pictures
-// lie that much earlier in the file than they come, and each packet has a cluster of its own. With `delay` that is how many
-// samples the encoder of the sound put before the beginning, as far as the file says.
+// lie that much earlier in the file than they come, and in Matroska each packet has a cluster of its own. With `delay` that is
+// how many samples the encoder of the sound put before the beginning, as far as the file says.
 static void moved(const char *from, const char *to, const int64_t *by_us, const int64_t *keys_us, int64_t ahead_us, int delay) {
     AVFormatContext *in = NULL, *out = NULL;
     AVPacket *pkt = av_packet_alloc();
@@ -7798,7 +7798,9 @@ static void moved(const char *from, const char *to, const int64_t *by_us, const 
             }
         }
     }
-    CHECK(ahead_us == 0 || av_dict_set_int(&options, "cluster_size_limit", 1, 0) >= 0);
+    if (ahead_us != 0 && strcmp(out->oformat->name, "matroska") == 0) {
+        CHECK(av_dict_set_int(&options, "cluster_size_limit", 1, 0) >= 0);
+    }
     CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, &options) >= 0);
     EQ(av_dict_count(options), 0);
     while (av_read_frame(in, pkt) >= 0) {
@@ -7963,6 +7965,40 @@ static void test_delay_unspent(void) {
     }
 }
 
+// Most containers are gone through by their pictures. Where these begin long after the sound, a film has all of that all the
+// same when it is back at its beginning, and from anywhere before its first picture what comes there.
+static void test_delay_late_pictures(void) {
+    static const struct {
+        const char *name, *codecs;
+        int64_t codecs_len, by_us, ahead_us; // so much later than the sound, and decoded so much before they are shown
+        int frames, alone;                   // `alone`: can be sought in without its pictures
+    } FILMS[] = {
+        {"late.mkv", NAMES("\0\0mpeg4\0\0\0" AAC), 7000000, 0, 150, 1}, // so far FFmpeg does not look when it opens a file
+        {"late.mp4", NAMES("\0\0mpeg4\0\0\0" AAC), 1500000, 0, FRAMES, 1},
+        {"late.mov", NAMES("\0\0mpeg2video\0\0\0" AAC), 1500000, 40000, FRAMES, 1},
+        {"late.nut", NAMES("\0\0mpeg4\0\0\0" AAC), 1500000, 0, FRAMES, 1},
+        {"late.ts", NAMES("\0\0mpeg2video\0\0\0" AAC), 1500000, 40000, FRAMES, 1},
+        {"late.mpg", NAMES("\0\0mpeg2video\0\0\0mp2\0"), 1500000, 40000, FRAMES, 0},
+        {"late.asf", NAMES("\0\0mpeg4\0\0\0" AAC), 1500000, 0, FRAMES, 1},
+    };
+    char path[512], late[512];
+    for (size_t i = 0; i < sizeof(FILMS) / sizeof(FILMS[0]); i++) {
+        if (av_guess_format(NULL, FILMS[i].name, NULL) == NULL) {
+            printf("skipped: delay with late pictures, %s, not in this build\n", FILMS[i].name);
+            continue;
+        }
+        make_frames(at(path, "d.mkv"), FILMS[i].codecs, FILMS[i].codecs_len, 4000000, FILMS[i].frames);
+        moved(path, at(late, FILMS[i].name), (const int64_t[]){FILMS[i].by_us, 0}, NULL, FILMS[i].ahead_us, 0);
+        heard_t all = sounds_again(late, 1, 0, 0);
+        CHECK(all.first < 30000 && all.shown == FILMS[i].frames && all.from > FILMS[i].by_us - 100000);
+        if (FILMS[i].alone) {
+            sounds_alone(late, all.first, 1200000, 400000);
+        }
+        EQ(remove(late), 0);
+        EQ(remove(path), 0);
+    }
+}
+
 static void test_delay(void) {
     static const char *const formats[] = {"d.mkv", "d.mp4", "d.mov"};
     // Pictures (or none) and three tracks (or two): the first of them is never the one that begins first.
@@ -7989,7 +8025,7 @@ static void test_delay(void) {
         moved(path, at(late, "alone.mkv"), (const int64_t[]){500000, 0}, NULL, 0, 0);
         int64_t first = sounds_again(late, 1, 0, 0).first;
         CHECK(first < 100000);
-        sounds_alone(late, first, 500000);
+        sounds_alone(late, first, 500000, 50000);
         EQ(remove(late), 0);
         joined(at(late, "late.mkv"), path, (const char *const[]){path}, (const int64_t[]){500000}, 1);
         heard_t whole = sounds_again(late, 1, 0, 0);
@@ -10129,6 +10165,7 @@ static const test_t TESTS[] = {
     {test_delay_of_one, "delay of one", ONE_THREAD},
     {test_delay_of_a_packet, "delay of a packet", ONE_THREAD},
     {test_delay_unspent, "delay unspent", ONE_THREAD},
+    {test_delay_late_pictures, "delay with late pictures", ONE_THREAD},
     {test_no_index, "no index", ONE_THREAD},
     {test_damaged, "damaged", ONE_THREAD},
     {test_hardware, "hardware", ONE_THREAD | HEAVY},

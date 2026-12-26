@@ -102,6 +102,13 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - `test_chinese` looks at the pictures of a real font, which has to be named (`PION_FFMPEG_TEST_FONT`, `PION_FFMPEG_TEST_FONT_NAME`).
 - `shims/va.c` lists the libva functions that not every system has and what FFmpeg does without each: go through it when FFmpeg or that list changes. After a change there run `sh packages/ffmpeg/bundled/test.sh <target> <flavor> <archive>`. No CI job builds it, since that takes longer than 3 minutes: `ffmpeg-windows.yml` downloads the slim Windows archive that `prebuilt.tsv` pins and encodes H.264 through Media Foundation in software, and with a build that has `libavdevice` it reads the screen; the test that asks for an encoder by `PION_FFMPEG_TEST_ENCODER` fails when it is missing.
 
+## FFmpeg pictures as RGBA (`packages/ffmpeg/native/pion_ffmpeg_rgba.h`)
+
+- a part of `pion_ffmpeg.c`, included at its top; tests in `pion_ffmpeg_rgba_test.h`, which compare with the formulas in double precision and with swscale: never slower for a worse picture, nor the other way round.
+- It makes RGBA of 8 bits out of what `rgba_can` says; swscale does the rest, and scales first where the size changes, into 4:4:4 of 16 bits.
+- The loops are written once, at the end of the file, for vectors that the file names before it includes itself: plain C, SSE2, AVX2 (picked at run time by `__builtin_cpu_supports`, never `ifunc`) and NEON. All give the same bytes (`test_rgba_exact`), since sums are exact in 32 bits and each pass rounds once.
+- They write only into the caller's rows, no byte behind them: `Reader` hands over the memory of a `Bytes`. A picture on its way there is a `late_t`, which holds all it needs, since another thread may read on or close meanwhile (`test_rgba_late`). Its converter is lent, and goes back only to its own reader (`owner`) and only if that has asked for no other since (`rgba_made`), not even one it did not get (`test_rgba_late_change`).
+
 ## FFmpeg picture subtitles (`packages/ffmpeg/native/pion_ffmpeg_subs.h`)
 
 - a part of `pion_ffmpeg.c`, included once at its end, with tests in `pion_ffmpeg_subs_test.h` and the Pion side in `src/subs.pion`; a new feature gets files of its own like these, and the main file only the wiring.

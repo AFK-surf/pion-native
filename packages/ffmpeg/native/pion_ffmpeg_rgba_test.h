@@ -1,0 +1,501 @@
+// Tests of `pion_ffmpeg_rgba.h`. A part of `pion_ffmpeg_test.c`, included once, behind its helpers. It has loops of its own
+// (`static`), so that each kind the processor can run is tested and not only the best one.
+
+#include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
+#include <libswscale/swscale.h>
+#define RGBA_PLAIN // the plain loops too
+#include "pion_ffmpeg_rgba.h"
+
+// ---------------------------------------------------------------------------------------------
+// What is exact, in double precision and worked out apart from the code: a cubic curve (-0.6) through the numbers of a
+// plane, each of which lies in the middle of what it stands for; made wider for a smaller picture; edges repeated.
+// ---------------------------------------------------------------------------------------------
+
+static double cubic_at(double d) {
+    const double a = -0.6;
+    d = fabs(d);
+    return d < 1 ? (a + 2) * d * d * d - (a + 3) * d * d + 1 : d < 2 ? a * (d * d * d - 5 * d * d + 8 * d - 4) : 0;
+}
+
+// `lines` rows of `n` numbers, which stand for `span` pixels, as rows of `m` numbers, turned: row `i` has the numbers `i`.
+static double *resized(double *from, int n, double span, int m, int lines) {
+    double *to = malloc(sizeof(double) * (size_t)m * (size_t)lines), wide = FFMAX(1, span / m);
+    CHECK(to != NULL);
+    for (int i = 0; i < m; i++) {
+        double at = (i + 0.5) * span / m - 0.5, all = 0;
+        int first = (int)floor(at - 2 * wide), last = (int)ceil(at + 2 * wide);
+        for (int k = first; k <= last; k++) {
+            all += cubic_at((k - at) / wide);
+        }
+        for (int l = 0; l < lines; l++) {
+            double sum = 0;
+            for (int k = first; k <= last; k++) {
+                sum += cubic_at((k - at) / wide) / all * from[l * n + av_clip(k, 0, n - 1)];
+            }
+            to[i * lines + l] = sum;
+        }
+    }
+    free(from);
+    return to;
+}
+
+typedef struct {
+    enum AVPixelFormat format;
+    int w, h, full, stride[4];
+    const uint8_t *data[4]; // in memory that ends where the last row does
+    uint8_t *memory[4];
+    const int *table;
+} raw_t;
+
+static int raw_number(const raw_t *p, int c, int x, int y) {
+    const AVComponentDescriptor *k = &av_pix_fmt_desc_get(p->format)->comp[c];
+    const uint8_t *at = p->data[k->plane] + (ptrdiff_t)p->stride[k->plane] * y + x * k->step + k->offset;
+    return k->depth > 8 ? AV_RL16(at) >> k->shift : *at;
+}
+
+// The colours of `p` at `w` x `h`, not rounded.
+static double *exact_rgb(const raw_t *p, int w, int h) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(p->format);
+    double *plane[3], *out = malloc(sizeof(double) * 3 * (size_t)w * (size_t)h);
+    CHECK(out != NULL);
+    for (int c = 0; c < 3; c++) {
+        int sx = c ? d->log2_chroma_w : 0, sy = c ? d->log2_chroma_h : 0;
+        int pw = AV_CEIL_RSHIFT(p->w, sx), ph = AV_CEIL_RSHIFT(p->h, sy);
+        plane[c] = malloc(sizeof(double) * (size_t)pw * (size_t)ph);
+        CHECK(plane[c] != NULL);
+        for (int i = 0; i < pw * ph; i++) {
+            plane[c][i] = raw_number(p, c, i % pw, i / pw);
+        }
+        plane[c] = resized(plane[c], pw, (double)p->w / (1 << sx), w, ph);
+        plane[c] = resized(plane[c], ph, (double)p->h / (1 << sy), h, w);
+    }
+    double step = 1 << (d->comp[0].depth - 8), top = (1 << d->comp[0].depth) - 1; // of 8 bits; the largest number
+    double m[4];
+    for (int i = 0; i < 4; i++) {
+        m[i] = p->table[i] / 65536.0 * (p->full ? 224 / top : 1 / step);
+    }
+    for (int i = 0; i < w * h; i++) {
+        double y = p->full ? plane[0][i] * 255 / top : (plane[0][i] / step - 16) * 255 / 219;
+        double u = plane[1][i] - 128 * step, v = plane[2][i] - 128 * step;
+        out[i * 3] = y + v * m[0];
+        out[i * 3 + 1] = y - u * m[2] - v * m[3];
+        out[i * 3 + 2] = y + u * m[1];
+    }
+    for (int c = 0; c < 3; c++) {
+        free(plane[c]);
+    }
+    return out;
+}
+
+typedef struct {
+    double mean;
+    int most;
+} how_far_t;
+
+static how_far_t how_far(const uint8_t *rgba, const double *exact, int pixels) {
+    how_far_t a = {0, 0};
+    for (int i = 0; i < pixels; i++) {
+        EQ(rgba[i * 4 + 3], 255);
+        for (int c = 0; c < 3; c++) {
+            int off = abs(rgba[i * 4 + c] - av_clip_uint8((int)floor(exact[i * 3 + c] + 0.5)));
+            a.mean += off / (3.0 * pixels);
+            a.most = FFMAX(a.most, off);
+        }
+    }
+    return a;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pictures
+// ---------------------------------------------------------------------------------------------
+
+enum { RAW_FILM, RAW_NOISE, RAW_EXTREMES, RAW_KINDS }; // like a film; any number; only the smallest and the largest ones
+
+// Writes number `x`, `y` of component `c`.
+static void raw_put(const raw_t *p, int c, int x, int y, int number) {
+    const AVComponentDescriptor *k = &av_pix_fmt_desc_get(p->format)->comp[c];
+    uint8_t *at = p->memory[k->plane] + (p->data[k->plane] - p->memory[k->plane]);
+    at += (ptrdiff_t)p->stride[k->plane] * y + x * k->step + k->offset;
+    if (k->depth > 8) {
+        AV_WL16(at, number << k->shift);
+    } else {
+        *at = (uint8_t)number;
+    }
+}
+
+// Rows lie `gap` bytes further apart than they are long, and upside down in memory with `down`.
+static raw_t raw_picture(enum AVPixelFormat format, int w, int h, int full, int matrix, int kind, int gap, int down) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(format);
+    raw_t p = {.format = format, .w = w, .h = h, .full = full, .table = sws_getCoefficients(matrix)};
+    uint32_t dice = (uint32_t)(w * 31 + h * 7 + kind + 1);
+    for (int i = 0; i < av_pix_fmt_count_planes(format); i++) {
+        int row = av_image_get_linesize(format, w, i), rows = i ? AV_CEIL_RSHIFT(h, d->log2_chroma_h) : h;
+        int pad = d->comp[0].depth > 8;
+        size_t size = (size_t)(row + gap) * (size_t)(rows - 1) + (size_t)row;
+        p.memory[i] = calloc(1, size + (size_t)pad); // one more, so that numbers of 2 bytes lie at odd addresses
+        CHECK(p.memory[i] != NULL);
+        p.data[i] = p.memory[i] + pad + (down ? (size_t)(row + gap) * (size_t)(rows - 1) : 0);
+        p.stride[i] = down ? -(row + gap) : row + gap;
+    }
+    for (int c = 0; c < 3; c++) {
+        const AVComponentDescriptor *k = &d->comp[c];
+        int pw = c ? AV_CEIL_RSHIFT(w, d->log2_chroma_w) : w, ph = c ? AV_CEIL_RSHIFT(h, d->log2_chroma_h) : h;
+        int step = 1 << (k->depth - 8), low = full ? 0 : 16 * step, high = full ? 256 * step - 1 : (c ? 240 : 235) * step;
+        for (int i = 0; i < pw * ph; i++) {
+            int x = i % pw, y = i / pw;
+            dice = dice * 1664525u + 1013904223u;
+            double part = (dice >> 8) / 16777216.0;
+            if (kind == RAW_FILM) {
+                double wave = 0.25 * sin(x * (0.03 + 0.05 * c) + y * 0.04) + 0.2 * sin(y * 0.3 + c) * cos(x * 0.21);
+                part = 0.5 + wave + (part - 0.5) * 0.04;
+            } else if (kind == RAW_EXTREMES) {
+                part = part < 0.5 ? 0 : 1;
+            }
+            int number = low + (int)(part * (high - low) + 0.5);
+            raw_put(&p, c, x, y, number);
+        }
+    }
+    return p;
+}
+
+static void raw_free(raw_t *p) {
+    for (int i = 0; i < 4; i++) {
+        free(p->memory[i]);
+    }
+}
+
+// By our own loops, `loops` or the best; memory that ends with the picture.
+static uint8_t *by_us(const raw_t *p, int w, int h, const rgba_loops_t *loops) {
+    uint8_t *out = malloc((size_t)w * (size_t)h * 4);
+    rgba_t *c = rgba_open(p->format, p->w, p->h, w, h, p->table, p->full);
+    CHECK(out != NULL && c != NULL);
+    c->loops = loops != NULL ? loops : c->loops;
+    memset(out, 1, (size_t)w * (size_t)h * 4);
+    for (int i = 0; i < 2; i++) { // the second one with what the first left behind
+        EQ(rgba_convert(c, p->data, p->stride, p->h, out), 0);
+    }
+    rgba_free(&c);
+    CHECK(c == NULL);
+    return out;
+}
+
+// By swscale alone, as it was done before.
+static uint8_t *by_swscale(const raw_t *p, int w, int h) {
+    uint8_t *out = malloc((size_t)w * (size_t)h * 4 + 64);
+    struct SwsContext *s = sws_getContext(p->w, p->h, p->format, w, h, AV_PIX_FMT_RGBA,
+                                          SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, NULL, NULL, NULL);
+    CHECK(out != NULL && s != NULL);
+    sws_setColorspaceDetails(s, p->table, p->full, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+    uint8_t *planes[4] = {out, NULL, NULL, NULL};
+    int strides[4] = {w * 4, 0, 0, 0};
+    EQ(sws_scale(s, p->data, p->stride, 0, p->h, planes, strides), h);
+    sws_freeContext(s);
+    return out;
+}
+
+static const enum AVPixelFormat RAW_FORMATS[] = {
+    AV_PIX_FMT_YUV420P,     AV_PIX_FMT_YUV422P,     AV_PIX_FMT_YUV444P,     AV_PIX_FMT_NV12,      AV_PIX_FMT_NV21,
+    AV_PIX_FMT_NV16,        AV_PIX_FMT_NV24,        AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_YUV444P10LE,
+    AV_PIX_FMT_P010LE,      AV_PIX_FMT_P210LE,      AV_PIX_FMT_YUV420P12LE, AV_PIX_FMT_YUV420P16LE, AV_PIX_FMT_P016LE,
+};
+static const int RAW_MATRICES[] = {SWS_CS_ITU601, SWS_CS_ITU709, SWS_CS_BT2020};
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+// The size as it is: no pixel more than one step off, and all processors give the same bytes.
+static void test_rgba_exact(void) {
+    static const int sizes[][2] = {{1, 1}, {2, 1}, {1, 2}, {3, 5}, {16, 2}, {17, 9}, {31, 13}, {64, 8}, {97, 10}};
+    const rgba_loops_t *kinds[3] = {&rgba_loops_plain};
+    int n = 1;
+#if defined(RGBA_SSE2)
+    kinds[n++] = &rgba_loops_sse2;
+#endif
+#if defined(RGBA_AVX2)
+    if (__builtin_cpu_supports("avx2")) {
+        kinds[n++] = &rgba_loops_avx2;
+    }
+#endif
+#if defined(RGBA_NEON)
+    kinds[n++] = &rgba_loops_neon;
+#endif
+    for (size_t f = 0; f < FF_ARRAY_ELEMS(RAW_FORMATS); f++) {
+        CHECK(rgba_can(RAW_FORMATS[f]));
+        for (size_t s = 0; s < FF_ARRAY_ELEMS(sizes); s++) {
+            for (int kind = 0; kind < RAW_KINDS * 2; kind++) {
+                int w = sizes[s][0], h = sizes[s][1], full = kind % 2, matrix = RAW_MATRICES[(f + s + (size_t)kind) % 3];
+                raw_t p = raw_picture(RAW_FORMATS[f], w, h, full, matrix, kind / 2, (int)(s % 3) * 7, (kind + (int)s) % 2);
+                double *exact = exact_rgb(&p, w, h);
+                uint8_t *first = NULL;
+                for (int i = 0; i < n; i++) {
+                    uint8_t *got = by_us(&p, w, h, kinds[i]);
+                    if (i == 0) {
+                        first = got;
+                        CHECK(how_far(got, exact, w * h).most <= 1);
+                    } else {
+                        CHECK(memcmp(got, first, (size_t)w * (size_t)h * 4) == 0);
+                        free(got);
+                    }
+                }
+                free(first);
+                free(exact);
+                raw_free(&p);
+            }
+        }
+    }
+    printf("ok rgba exact\n");
+}
+
+// No worse than swscale did it alone, at the same size and at others.
+static void test_rgba_as_good(void) {
+    static const int sizes[][4] = {{96, 54, 96, 54}, {96, 54, 24, 14}, {96, 54, 65, 37}, {48, 28, 96, 56}};
+    for (size_t s = 0; s < FF_ARRAY_ELEMS(sizes); s++) {
+        double ours = 0, theirs = 0; // of all formats, since one small picture is a matter of chance
+        for (size_t f = 0; f < FF_ARRAY_ELEMS(RAW_FORMATS) * 2; f++) {
+            int full = (int)(f % 2), w = sizes[s][2], h = sizes[s][3];
+            raw_t p = raw_picture(RAW_FORMATS[f / 2], sizes[s][0], sizes[s][1], full, RAW_MATRICES[(f + s) % 3], RAW_FILM, 32, 0);
+            double *exact = exact_rgb(&p, w, h);
+            uint8_t *got = by_us(&p, w, h, NULL), *was = by_swscale(&p, w, h);
+            how_far_t a = how_far(got, exact, w * h), b = how_far(was, exact, w * h);
+            CHECK(a.most <= (s == 0 ? 1 : 2) && a.mean < 0.06); // the scaling is swscale's
+            if (!full) { // where swscale takes the white of 10 bits for 1020, which would make this easy
+                ours += a.mean;
+                theirs += b.mean;
+            }
+            free(got);
+            free(was);
+            free(exact);
+            raw_free(&p);
+        }
+        if (ours > theirs) {
+            fprintf(stderr, "%dx%d to %dx%d: %.4f off, swscale %.4f\n", sizes[s][0], sizes[s][1], sizes[s][2], sizes[s][3],
+                    ours / FF_ARRAY_ELEMS(RAW_FORMATS), theirs / FF_ARRAY_ELEMS(RAW_FORMATS));
+            exit(1);
+        }
+    }
+    printf("ok rgba as good\n");
+}
+
+// Grey stays grey, white is 255 and black 0, in every depth and range.
+static void test_rgba_grey(void) {
+    for (size_t f = 0; f < FF_ARRAY_ELEMS(RAW_FORMATS); f++) {
+        for (int full = 0; full < 2; full++) {
+            const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(RAW_FORMATS[f]);
+            const AVComponentDescriptor *k = &d->comp[0];
+            int numbers = FFMIN(1 << k->depth, 4096), step = (1 << k->depth) / numbers, one = 1 << (k->depth - 8);
+            raw_t p = raw_picture(RAW_FORMATS[f], numbers, 2, full, SWS_CS_ITU709, RAW_FILM, 0, 0);
+            for (int c = 0; c < 3; c++) {
+                int pw = c ? AV_CEIL_RSHIFT(numbers, d->log2_chroma_w) : numbers;
+                int ph = c ? AV_CEIL_RSHIFT(2, d->log2_chroma_h) : 2;
+                for (int i = 0; i < pw * ph; i++) {
+                    int x = i % pw, number = c ? 128 * one : x == numbers - 1 ? (1 << k->depth) - 1 : x * step;
+                    raw_put(&p, c, x, i / pw, number);
+                }
+            }
+            uint8_t *got = by_us(&p, numbers, 2, NULL);
+            for (int x = 0; x < numbers * 2; x++) {
+                int number = raw_number(&p, 0, x % numbers, x / numbers);
+                double want = full ? number * 255.0 / ((1 << k->depth) - 1) : ((double)number / one - 16) * 255 / 219;
+                CHECK(got[x * 4] == got[x * 4 + 1] && got[x * 4] == got[x * 4 + 2]);
+                CHECK(fabs(got[x * 4] - av_clipd(want, 0, 255)) < 0.52);
+            }
+            EQ(got[0], 0);
+            EQ(got[numbers * 4 - 1], 255);
+            EQ(got[numbers * 4 - 4], 255);
+            free(got);
+            raw_free(&p);
+        }
+    }
+    printf("ok rgba grey\n");
+}
+
+// Everything else is left to swscale: other shapes, an alpha, numbers with the high byte first.
+static void test_rgba_left(void) {
+    static const enum AVPixelFormat others[] = {
+        AV_PIX_FMT_NONE,     AV_PIX_FMT_GRAY8,   AV_PIX_FMT_YUV410P,    AV_PIX_FMT_YUV411P,
+        AV_PIX_FMT_YUV440P,  AV_PIX_FMT_YUYV422, AV_PIX_FMT_UYVY422,    AV_PIX_FMT_YUVA420P,
+        AV_PIX_FMT_GBRP,     AV_PIX_FMT_RGB24,   AV_PIX_FMT_GBRP10LE,   AV_PIX_FMT_PAL8,
+        AV_PIX_FMT_P010BE,   AV_PIX_FMT_YUV420P9BE, AV_PIX_FMT_YUV420P10BE, AV_PIX_FMT_VIDEOTOOLBOX,
+    };
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(others); i++) {
+        CHECK(!rgba_can(others[i]));
+    }
+    // Whatever FFmpeg has that is taken: it comes out right.
+    for (const AVPixFmtDescriptor *d = av_pix_fmt_desc_next(NULL); d != NULL; d = av_pix_fmt_desc_next(d)) {
+        enum AVPixelFormat format = av_pix_fmt_desc_get_id(d);
+        if (rgba_can(format)) {
+            raw_t p = raw_picture(format, 21, 7, 0, SWS_CS_ITU709, RAW_NOISE, 3, 0);
+            double *exact = exact_rgb(&p, 21, 7);
+            uint8_t *got = by_us(&p, 21, 7, NULL);
+            CHECK(how_far(got, exact, 21 * 7).most <= 1);
+            free(got);
+            free(exact);
+            raw_free(&p);
+        }
+    }
+    printf("ok rgba left\n");
+}
+
+#if defined(PION_FFMPEG_TESTING)
+void pion_ffmpeg_test_no_scaler(int fails);
+
+// An even grey as JPEG, in one plane or in three (4:2:0): every block is two codes of one bit.
+static void put_jpeg(FILE *f, int w, int h, int planes) {
+    uint8_t b[512] = {0xff, 0xd8, 0xff, 0xdb, 0, 67, 0}, *p = b + 7;
+    memset(p, 1, 64);
+    p += 64;
+    const uint8_t size[] = {0xff, 0xc0, 0, (uint8_t)(8 + 3 * planes), 8, 0, (uint8_t)h, 0, (uint8_t)w, (uint8_t)planes};
+    memcpy(p, size, sizeof(size));
+    p += sizeof(size);
+    for (int i = 0; i < planes; i++) {
+        *p++ = (uint8_t)(i + 1);
+        *p++ = planes == 3 && i == 0 ? 0x22 : 0x11;
+        *p++ = 0;
+    }
+    for (int ac = 0; ac < 2; ac++) { // one code, `0`, for 0: no difference, and the end of the block
+        const uint8_t table[22] = {0xff, 0xc4, 0, 20, (uint8_t)(ac << 4), 1};
+        memcpy(p, table, sizeof(table));
+        p += sizeof(table);
+    }
+    const uint8_t scan[] = {0xff, 0xda, 0, (uint8_t)(6 + 2 * planes), (uint8_t)planes};
+    memcpy(p, scan, sizeof(scan));
+    p += sizeof(scan);
+    for (int i = 0; i < planes; i++) {
+        *p++ = (uint8_t)(i + 1);
+        *p++ = 0;
+    }
+    *p++ = 0;
+    *p++ = 63;
+    *p++ = 0;
+    int blocks = planes == 3 ? w * h / 256 * 6 : w * h / 64;
+    p += (blocks * 2 + 7) / 8;
+    *p++ = 0xff;
+    *p++ = 0xd9;
+    CHECK(p <= b + sizeof(b) && fwrite(b, 1, (size_t)(p - b), f) == (size_t)(p - b));
+}
+
+// What is lent for a picture is not taken back once the reader needed another, not even when it got none.
+static void test_rgba_late_change(void) {
+    char path[512];
+    FILE *f = fopen(at(path, "change.mjpg"), "wb");
+    CHECK(f != NULL);
+    put_jpeg(f, 32, 32, 3);
+    put_jpeg(f, 32, 32, 1);
+    put_jpeg(f, 32, 16, 1);
+    put_jpeg(f, 32, 32, 1);
+    put_jpeg(f, 32, 32, 3);
+    CHECK(fclose(f) == 0);
+    const int size = 32 * 32 * 4;
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 32, 32, 0, 0, 1}, info[9];
+    int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(r > 0);
+    uint8_t *late, *p, *got = malloc((size_t)size);
+    CHECK(got != NULL);
+    EQ(pion_ffmpeg_reader_next_late(r, &late, info), size);
+    EQ(info[5], 1);
+    EQ(pion_ffmpeg_reader_next(r, &p, info), size); // grey: swscale's
+    pion_ffmpeg_free(p);
+    pion_ffmpeg_test_no_scaler(1);
+    CHECK(pion_ffmpeg_reader_next(r, &p, info) < 0);
+    pion_ffmpeg_test_no_scaler(0);
+    EQ(pion_ffmpeg_reader_picture(r, late, got, size), 0);
+    for (int i = 0; i < 2; i++) { // in the format of the second picture again, then in that of the first
+        EQ(pion_ffmpeg_reader_next(r, &p, info), size);
+        for (int k = 0; k < size; k++) {
+            EQ(p[k], k % 4 == 3 ? 255 : 128);
+            EQ(got[k], p[k]);
+        }
+        pion_ffmpeg_free(p);
+    }
+    free(got);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    CHECK(unlink(path) == 0);
+    printf("ok rgba late change\n");
+}
+#else
+static void test_rgba_late_change(void) { printf("skipped: rgba late change, needs PION_FFMPEG_TESTING\n"); }
+#endif
+
+// A picture that is made RGBA later, in the caller's memory, is the same one, whatever happens to the reader meanwhile.
+static void test_rgba_late(void) {
+    char path[512];
+    make(at(path, "late.mkv"), NAMES("matroska\0\0ffv1\0yuv420p\0\0pcm_s16le\0"), 0);
+    for (int upright = 0; upright < 2; upright++) {
+        const int size = W * H * 4;
+        int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, upright};
+        int64_t now = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+        int64_t later = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+        CHECK(now > 0 && later > 0);
+        uint8_t *want[4], *late[4], *got = malloc((size_t)size);
+        CHECK(got != NULL);
+        for (int i = 0; i < 4; i++) {
+            int64_t a[9], b[9];
+            EQ(pion_ffmpeg_reader_next(now, &want[i], a), size);
+            EQ(a[5], 0);
+            EQ(pion_ffmpeg_reader_next_late(later, &late[i], b), size);
+            EQ(b[5], 1);
+            b[5] = 0;
+            CHECK(memcmp(a, b, sizeof(a)) == 0);
+            if (i != 0) { // two at a time, the newer one first
+                EQ(pion_ffmpeg_reader_picture(later, late[i], got, size), 0);
+                CHECK(memcmp(got, want[i], (size_t)size) == 0);
+                if (i == 1) {
+                    EQ(pion_ffmpeg_reader_picture(later, late[0], got, size), 0);
+                    CHECK(memcmp(got, want[0], (size_t)size) == 0);
+                }
+            }
+        }
+        int64_t info[9];
+        EQ(pion_ffmpeg_reader_next_late(later, &late[0], info), size);
+        EQ(pion_ffmpeg_reader_picture(later, late[0], got, size - 1), PION_FFMPEG_E_BAD_ARG);
+        EQ(pion_ffmpeg_reader_next_late(later, &late[0], info), size);
+        EQ(pion_ffmpeg_reader_picture(later, late[0], NULL, size), PION_FFMPEG_E_BAD_ARG);
+        EQ(pion_ffmpeg_reader_picture(later, NULL, got, size), PION_FFMPEG_E_BAD_ARG);
+        EQ(pion_ffmpeg_reader_seek(later, 0), 0);
+        EQ(pion_ffmpeg_reader_next_late(later, &late[0], info), size);
+        EQ(pion_ffmpeg_reader_close(later), 0);
+        EQ(pion_ffmpeg_reader_picture(later, late[0], got, size), 0);
+        CHECK(memcmp(got, want[0], (size_t)size) == 0);
+        for (int i = 0; i < 4; i++) {
+            pion_ffmpeg_free(want[i]);
+        }
+        free(got);
+        EQ(pion_ffmpeg_reader_close(now), 0);
+    }
+    // One that is given to another reader: that one makes the picture, and stays as it was.
+    int64_t small[PION_FFMPEG_RCFG_CELLS] = {1, 0, W / 2, 0, 0, 0, 1}, large[PION_FFMPEG_RCFG_CELLS] = {1, 0, W * 2, 0, 0, 0, 1};
+    int64_t a = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), small), seen[9];
+    int64_t b = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), large);
+    int64_t c = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), small);
+    CHECK(a > 0 && b > 0 && c > 0);
+    uint8_t *of_a, *of_b, *mine, *want_c, *room = malloc(W * 2 * H * 2 * 4);
+    CHECK(room != NULL);
+    EQ(pion_ffmpeg_reader_next_late(a, &of_a, seen), W * H);
+    EQ(pion_ffmpeg_reader_next_late(b, &of_b, seen), W * 2 * H * 2 * 4);
+    EQ(pion_ffmpeg_reader_picture(a, of_b, room, W * 2 * H * 2 * 4), 0);
+    EQ(pion_ffmpeg_reader_next(c, &want_c, seen), W * H);
+    pion_ffmpeg_free(want_c);
+    EQ(pion_ffmpeg_reader_next(a, &mine, seen), W * H);
+    EQ(pion_ffmpeg_reader_next(c, &want_c, seen), W * H);
+    CHECK(memcmp(mine, want_c, W * H) == 0);
+    pion_ffmpeg_free(mine);
+    pion_ffmpeg_free(want_c);
+    EQ(pion_ffmpeg_reader_picture(a, of_a, room, W * H), 0);
+    free(room);
+    CHECK(pion_ffmpeg_reader_close(a) == 0 && pion_ffmpeg_reader_close(b) == 0 && pion_ffmpeg_reader_close(c) == 0);
+    CHECK(unlink(path) == 0);
+    // One that is not made RGBA here, comes as ever.
+    int64_t info[9];
+    uint8_t *p;
+    make(at(path, "now.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
+    int64_t r = reader(path, 1, 0);
+    CHECK(r > 0);
+    EQ(pion_ffmpeg_reader_next_late(r, &p, info), W * H * 4);
+    EQ(info[5], 0);
+    pion_ffmpeg_free(p);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    CHECK(unlink(path) == 0);
+    printf("ok rgba late\n");
+}

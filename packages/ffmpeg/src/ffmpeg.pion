@@ -63,7 +63,8 @@ extern "C" fn pion_ffmpeg_reader_info(h : Int64, info : Ptr, format : Ptr) -> In
 extern "C" fn pion_ffmpeg_reader_light(h : Int64, index : Int, light : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_stream(h : Int64, index : Int, info : Ptr, codec : Ptr, pixel_format : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_stream_detail(h : Int64, index : Int, level : Ptr, names : Ptr) -> Int
-extern "C" fn pion_ffmpeg_reader_next(h : Int64, out : Ptr, info : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_next_late(h : Int64, out : Ptr, info : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_picture(h : Int64, picture : Ptr, to : Ptr, len : Int64) -> Int
 extern "C" fn pion_ffmpeg_reader_tags(h : Int64, index : Int, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_chapters(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_programs(h : Int64, out : Ptr) -> Int64
@@ -1445,6 +1446,10 @@ unsafe fn take_frame(cell : Ptr, n : Int64) -> Frame {
   let data = ptr_read_ptr(cell, 0L)
   let bytes = bytes_from_ptr(data, n.to_int())
   pion_ffmpeg_free(data)
+  frame_of(cell, bytes)
+}
+
+unsafe fn frame_of(cell : Ptr, bytes : Bytes) -> Frame {
   let at = fn(i : Int) -> Int { unsafe { ptr_read_i64(cell, (8 + i * 8).to_int64()) }.to_int() }
   let pts_us = ptr_read_i64(cell, 16L)
   let duration_us = ptr_read_i64(cell, 24L)
@@ -1471,12 +1476,24 @@ pub fn Reader::read_frame(self : Reader) -> Result[Option[Frame], FfmpegError] {
 /// frame.
 pub fn Reader::read_from(self : Reader) -> Result[Option[(Int, Frame)], FfmpegError] {
   let cell = unsafe { ptr_alloc(80L) }
-  let n = unsafe { pion_ffmpeg_reader_next(self.handle, cell, ptr_offset(cell, 8L)) }
+  let n = unsafe { pion_ffmpeg_reader_next_late(self.handle, cell, ptr_offset(cell, 8L)) }
   if n <= 0L {
     unsafe { ptr_free(cell) }
     return if n == 0L { Ok(None) } else { Err(error_from_status(n.to_int())) }
   }
-  let frame = unsafe { take_frame(cell, n) }
+  let late = unsafe { ptr_read_i64(cell, 8L) == 1L && ptr_read_i64(cell, 48L) == 1L }
+  let frame = if late {
+    let bytes = Bytes::new(n.to_int())
+    let rc = unsafe { pion_ffmpeg_reader_picture(self.handle, ptr_read_ptr(cell, 0L), bytes_data_ptr(bytes), n) }
+    let _ = bytes.length()
+    if rc != 0 {
+      unsafe { ptr_free(cell) }
+      return Err(error_from_status(rc))
+    }
+    unsafe { frame_of(cell, bytes) }
+  } else {
+    unsafe { take_frame(cell, n) }
+  }
   let stream = unsafe { ptr_read_i64(cell, 72L) }.to_int()
   unsafe { ptr_free(cell) }
   Ok(Some((stream, frame)))

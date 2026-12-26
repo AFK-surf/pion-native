@@ -30,7 +30,7 @@
 | 把声音调到统一的响度；找出静音、黑屏和镜头切换 | `Filter`，用 `note` 读出测到的结果 |
 | 读写字幕文件 | `read_subtitles`、`write_subtitles` |
 | 把字幕放进视频，观众可以开关 | 现成的视频：`remux` 加一个 `Track`；正在写的新文件：`SubtitlesConfig` |
-| 把字幕或文字画在画面上 | `subtitles`、`drawtext` 滤镜，写进 `transcode` 或 `Filter`，并在 `pion.toml` 里加一行 [`prebuilt = "text"`](#带哪一份-ffmpeg) |
+| 把字幕或文字画在画面上 | `subtitles`、`drawtext` 滤镜，写进 `transcode` 或 `Filter`，并在 `pion.toml` 里加一行 [`prebuilt = "text"`](#带哪一份-ffmpeg)；[字幕用哪个字体](#字幕用哪个字体) |
 | 处理过程中改音量、颜色或文字 | `Filter::command` |
 | 把蓝光、DVD 的字幕（它们是图片）画到画面上 | `SubtitleReader`、`Filter::send_subtitle`，完整的程序见 [`examples/burn`](examples/burn/src/main.pion) |
 | 把图片字幕一条一条读出来，得到图片和时间 | `SubtitleReader` |
@@ -458,33 +458,44 @@ let look = ffmpeg::Filter::open(
 )?
 ```
 
-`text` 和 `gpl` 这两份不带字体，字体从哪来看系统。要接着写的，都写在滤镜 `subtitles=…` 后面：
-
-| | 字体从哪来 | 中文 |
-| --- | --- | --- |
-| Windows | 系统的 | 直接就能画 |
-| macOS | 系统的 | 接着写 `:force_style='FontName=Hiragino Sans GB'`，不然画成方框，有时整行都没有 |
-| Linux | 只有你给的文件夹，按名字找。不给的话，**一个字都不会出现，也不报错**。接着写 `:fontsdir=/usr/share/fonts/truetype/dejavu:force_style='FontName=DejaVu Sans'`，文件夹也要列进 `files` | 换成有中文的字体，例如 Noto Sans CJK SC |
-
-在 macOS 上，只写这台电脑里有的字体：没装、但苹果提供下载的，系统会弹出窗口问要不要下载，有人点了程序才继续。
-
-字体里缺字，FFmpeg 不当成错误：它会画成方框；完全找不到字体时，会把整行都漏掉。所以最后一张画面出来之后，要问一下。三种回答分别是：这个字体缺哪些字；没有这个字体，用到它的行都不在画面里；无法判断：
-
-```pion
-let burnt = ffmpeg::Filter::open(graph, [video], files=[srt, fonts], check_text=true)?
-// ... all pictures through it, as in the example below
-for m in burnt.missing_text()? {
-  match m.what {
-    Characters(text) => io_println(world, "\{m.font} has no \{text}")
-    Everything => io_println(world, "no font \{m.font}: the lines that use it are not in the film")
-    Unknown => io_println(world, "cannot tell what \{m.font} has")
-  }
-}
-```
-
 路径里可能有 `:`、`=`、`'`、`,`、`[`、空格这类在滤镜语言里有特殊含义的字符，`filter_path` 会把它们处理好。
 
 [`examples/transcode`](examples/transcode/src/main.pion) 是带声音的完整流程：文件、解码、滤镜、编码、MP4。
+
+### 字幕用哪个字体
+
+`text` 和 `gpl` 这两份不带字体，用的是系统里装的。字幕要的字体没有、画不出来，或者缺字，就换一个有这些字的，所以中文不用指定字体：
+
+| | 系统里有没有中文字体 |
+| --- | --- |
+| Windows、macOS | 有，直接就能画 |
+| Linux | 装了才有。Debian 和 Ubuntu 上装 `apt install fonts-noto-cjk`，英文、中文、日文、韩文都在里面。精简的容器里往往一个字体都没有 |
+
+一个字体都找不到时，`transcode`、`Transcoder` 和 `Filter` 返回 `Other(ffmpeg::NO_FONT)`，`message()` 里写着该装什么，不会给你一个没有字幕的文件。
+
+- **指定字体**：在 `subtitles=…` 后面接着写 `:force_style='FontName=Noto Sans CJK SC'`。
+- **汉字的写法**：Linux 上没设语言（`LANG`）时，Noto CJK 按日文的写法画汉字，有些字和简体不一样。像上面那样指定字体，或者设 `LANG=zh_CN.UTF-8`，就是简体的写法。
+- **每台机器画出来都一样**：自己带字体。放进一个文件夹，接着写 `:fontsdir=/opt/app/fonts:force_style='FontName=…'`，文件夹也列进 `files`。
+
+哪个字体都没有的字，FFmpeg 不当成错误：它画成方框，或者空着。画完以后可以问是哪些字，也可以问用了哪些字体：
+
+```pion
+let graph = "subtitles=\{ffmpeg::filter_path(srt)}"
+let t = ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [ffmpeg::output("out.mp4", filter=graph)], files=[srt])?
+while !t.step()?.done {
+}
+for m in t.missing_text()? {
+  if m.what is Characters(text) {
+    io_println(world, "no font has \{text}")
+  }
+}
+for f in t.fonts()? {
+  io_println(world, "\{f.asked} was drawn with \{f.used}")
+}
+t.close()?
+```
+
+用 `Filter` 自己处理每一张画面的，打开时写 `check_text=true`，最后一张出来之后问它的 `missing_text()`。
 
 ### 自己处理每一张画面
 
@@ -581,8 +592,10 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - `close_output` 释放存着的帧，之后再来的也丢掉。它省的是内存，不省计算；例外是某一路输入只通向这个输出：那路输入就此结束，`send` 会返回 `false`。
   - 提前结束的输出（`trim`）只结束它自己。滤镜图里有东西出错时，已经出来的帧还能取走，之后每一路都返回同一个错误。
   - 滤镜图自己产生的画面（`movie`、`testsrc`），没有输入可以等。FFmpeg 为某一路找下一帧时，找到之前不会返回；这期间 `movie` 或 `testsrc` 送给另一路的画面，这个包既不计算也不阻止：`movie=a.mkv,split[x][y];[x]select=0[none]` 会把整部电影读进内存。所以请用 `Reader` 读文件，再像其他输入一样用 `send` 送进去；`testsrc`、`color` 之类要写明 `duration`，或者在后面接 `trim`。
-- **字体里没有的字**（`check_text`、`missing_text`）：对 `subtitles` 和 `ass`，依据的是 libass 画字时报告的情况，所以只包括到目前为止的画面里出现过的行；顶替用的字体里有的字也算有。`drawtext` 自己什么都不说，所以是拿你询问时它的文字，去 `fontfile` 里查：不包括 `%{...}` 代表的内容；用 `expansion=strftime` 时，也不包括 `%Y` 之类。`timecode` 按十个数字全都用到来算。没写 `fontfile`（有些系统会自己找一个）、字体的字符表损坏，或者用了 `text_source`，回答都是 `Unknown`（无法判断）。
+- **字体里没有的字**（`Transcoder::missing_text`；`Filter` 要先写 `check_text=true`，再问它的 `missing_text`）：对 `subtitles` 和 `ass`，依据的是 libass 画字时报告的情况，所以只包括到目前为止的画面里出现过的行；顶替用的字体里有的字也算有。`drawtext` 自己什么都不说，所以是拿你询问时它的文字，去 `fontfile` 里查：不包括 `%{...}` 代表的内容；用 `expansion=strftime` 时，也不包括 `%Y` 之类。`timecode` 按十个数字全都用到来算。没写 `fontfile`（有些系统会自己找一个）、字体的字符表损坏，或者用了 `text_source`，回答都是 `Unknown`（无法判断）。
   - 它要靠这个包的日志回调（见上面第一条）；程序换掉过的话，会重新装上。如果滤镜打开之后程序又装上自己的回调，它就被顶掉了：字幕会回答 `Unknown`，也不写字体名。
+  - 写了 `check_text=true` 的 `Filter`，一个字体都没有时不报 `NO_FONT`，而是由 `missing_text` 回答 `Everything`（整行都不在画面里）。
+- **用了哪些字体**（`Transcoder::fonts`、`Filter::fonts`）：`asked` 是字幕要的名字，SRT 没写就是 `Arial`；`used` 是画的时候用的那个，写的是它的 PostScript 名；`file` 是它的文件，字幕自带的、`fontsdir` 里的，还有 Windows 上的，都是空的。一个名字可能有几行：一行画英文，一行画它没有的中文。
 - **字幕**：`read_subtitles` 给出纯文字；如果有样式，`styled` 里还有带 ASS 代码（斜体、颜色、位置）的同一段文字；写的时候会转成目标格式有的样式。这样读出来再写回去，会丢掉 ASS 脚本里的样式表、字体和注释，以及每行里除一个以外的其他字段：要保留它们，就直接复制那条流。
   - SubRip（`.srt`）和 WebVTT（`.vtt`）用空行表示一条字幕结束，所以写的时候会去掉文字里的空行（SubRip 里，只有空格的行也会去掉）。SubRip 没有办法写出字面上的 `<b>`：再读回来会变成粗体。
   - MP4 同一时间只显示一条：几条重叠时，会合成一条，包含所有文字。文件开始之前就出现的字幕，从文件开头算起；那时已经结束的不会给出。文件里只有字幕时，至少要有一条能显示出文字，否则不会产生文件（`COPY_EMPTY`）。
@@ -1150,6 +1163,8 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.31.0 | 用 `text` 和 `gpl` 画中文字幕，要自己找好字体：Linux 上不看系统里的字体，没写 `fontsdir` 就一个字都没有，也不报错；macOS（15、26、27 都试过）画成方框。字幕点名一个这台 Mac 没装、但苹果提供下载的字体时，程序会停下来，等人在弹出的窗口里点一下 | Windows、macOS、Linux 上都用系统里装的字体。要的那种没有、画不出来或者缺字，就换一个有这些字的，不弹窗口（[字幕用哪个字体](#字幕用哪个字体)） | 不用改。以前写的 `fontsdir` 和 `FontName` 照样有效 |
+| 0.31.0 | 一个字体都没有时，`subtitles` 和 `ass` 不画这些字幕，算成功，用系统里的 FFmpeg 也一样 | 返回 `Other(ffmpeg::NO_FONT)`，`message()` 里写着该装什么 | 装一个字体，或者自己带。想要没有字幕的画面，用 `Filter`，写 `check_text=true` |
 | 0.30.0 | `Input` 以前没有 `decoders` 字段，`input` 要传两个参数 | 新增 `Input.decoders`（`-i` 前的 `-c`），`input()` 补上默认值 | 直接写 `Input::{ .. }` 的程序改用 `input()`；调用 `input(format, options)` 的不用动 |
 | 0.30.0 | `VideoConfig` 没有 `rotation` / `mirrored`，`StreamInfo` 没有 `mirrored` | `VideoConfig` 新增两者（供 `encoder = "copy"` 用），并读回 `StreamInfo.mirrored` | 把 `VideoConfig::{ .. }` 写全的程序补上 `rotation: None, mirrored: None`；用 `..video_config()` 的不用动 |
 | 0.30.0 | `VideoConfig` 以前没有 `keyframes` 字段 | 新增 `VideoConfig.keyframes`（`video_config()` 默认 `Keyframes::Auto`） | 把 `VideoConfig` 写全的程序补上 `keyframes: Keyframes::Auto`；用 `..video_config()` 的不用动 |

@@ -118,6 +118,7 @@ extern "C" fn pion_ffmpeg_filter_next_late(h : Int64, index : Int, out : Ptr, in
 extern "C" fn pion_ffmpeg_filter_close_output(h : Int64, index : Int) -> Int
 extern "C" fn pion_ffmpeg_filter_notes(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_filter_missing(h : Int64, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_filter_fonts(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_filter_close(h : Int64) -> Int
 
 let E_BAD_HANDLE : Int = -10001
@@ -1267,23 +1268,30 @@ pub fn Reader::cover(self : Reader) -> Result[Option[Bytes], FfmpegError] {
   Ok(Some(out))
 }
 
-// The names and values that a call put into `cell`, of `n` bytes in all, or its error. Frees both.
-unsafe fn take_pairs(cell : Ptr, n : Int64) -> Result[Array[(String, String)], FfmpegError] {
+// The texts that a call put into `cell`, of `n` bytes in all, or its error. Frees both.
+unsafe fn take_texts(cell : Ptr, n : Int64) -> Result[Array[String], FfmpegError] {
   let text = unsafe { ptr_read_ptr(cell, 0L) }
   unsafe { ptr_free(cell) }
   if n < 0L {
     return Err(error_from_status(n.to_int()))
   }
-  let out : Array[(String, String)] = []
+  let out : Array[String] = []
   let mut at = 0L
   while at < n {
-    let key = unsafe { cstr_to_str(ptr_offset(text, at)) }
-    at = at + key.length().to_int64() + 1L
-    let value = unsafe { cstr_to_str(ptr_offset(text, at)) }
-    at = at + value.length().to_int64() + 1L
-    out.push((key, value))
+    let one = unsafe { cstr_to_str(ptr_offset(text, at)) }
+    at = at + one.length().to_int64() + 1L
+    out.push(one)
   }
   unsafe { pion_ffmpeg_free(text) }
+  Ok(out)
+}
+
+unsafe fn take_pairs(cell : Ptr, n : Int64) -> Result[Array[(String, String)], FfmpegError] {
+  let texts = unsafe { take_texts(cell, n) }?
+  let out : Array[(String, String)] = []
+  for i in 0..<texts.length() / 2 {
+    out.push((texts[2 * i], texts[2 * i + 1]))
+  }
   Ok(out)
 }
 
@@ -2312,6 +2320,16 @@ pub val struct MissingText {
   pub what : Missing
 }
 
+/// A font that `subtitles` or `ass` drew with.
+pub val struct FontUsed {
+  /// The name that the text asks for; `"Arial"` where it names none, as most SRT files.
+  pub asked : String
+  /// The one it got, by its PostScript name: `"ArialMT"`, or whatever stands in for it, as `"NotoSansCJKsc-Regular"`.
+  pub used : String
+  /// The file of that one; `""` when it came out of the subtitles or `fontsdir`, and on Windows.
+  pub file : String
+}
+
 /// A running filter graph with any number of inputs and outputs. Copies share one native graph.
 pub val struct Filter {
   priv handle : Int64
@@ -2356,7 +2374,8 @@ pub fn filter_path(path : String) -> String {
 ///
 /// With `check_text`, `missing_text` tells which characters of `subtitles`, `ass` and `drawtext` are not in the
 /// pictures. That needs this package's log callback, so one that the program has set meanwhile is replaced. FFmpeg reads it
-/// without a lock: set none of your own while other threads use this package.
+/// without a lock: set none of your own while other threads use this package. Without `check_text`, `receive` fails with
+/// `Other(NO_FONT)` where there is no font at all for `subtitles` or `ass`; with it that is `Missing::Everything`.
 pub fn Filter::open(
   graph : String,
   inputs : Array[FilterInput],
@@ -2533,6 +2552,10 @@ pub fn Filter::note(self : Filter, name : String) -> Result[Option[String], Ffmp
 pub fn Filter::missing_text(self : Filter) -> Result[Array[MissingText], FfmpegError] {
   let cell = unsafe { ptr_alloc(8L) }
   let n = unsafe { pion_ffmpeg_filter_missing(self.handle, cell) }
+  unsafe { take_missing(cell, n) }
+}
+
+unsafe fn take_missing(cell : Ptr, n : Int64) -> Result[Array[MissingText], FfmpegError] {
   let out : Array[MissingText] = []
   for pair in (unsafe { take_pairs(cell, n) }?) {
     let (font, what) = pair
@@ -2548,6 +2571,24 @@ pub fn Filter::missing_text(self : Filter) -> Result[Array[MissingText], FfmpegE
         },
       },
     )
+  }
+  Ok(out)
+}
+
+/// Which fonts `subtitles` and `ass` drew with so far, a line for each font that a name got: another one stands in where that
+/// name is not installed, and for characters that it lacks. At most 256; nothing when the program has set a log callback of
+/// its own. It needs no `check_text`.
+pub fn Filter::fonts(self : Filter) -> Result[Array[FontUsed], FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_filter_fonts(self.handle, cell) }
+  unsafe { take_fonts(cell, n) }
+}
+
+unsafe fn take_fonts(cell : Ptr, n : Int64) -> Result[Array[FontUsed], FfmpegError] {
+  let texts = unsafe { take_texts(cell, n) }?
+  let out : Array[FontUsed] = []
+  for i in 0..<texts.length() / 3 {
+    out.push(FontUsed::{ asked: texts[3 * i], used: texts[3 * i + 1], file: texts[3 * i + 2] })
   }
   Ok(out)
 }
@@ -2637,6 +2678,10 @@ pub let NO_PASSES : Int = -10014
 /// Code in `FfmpegError::Other` when `Filter::receive` cannot go on, because more than 256 MiB of frames wait in the
 /// other outputs. Take them, or close those outputs.
 pub let OUTPUT_FULL : Int = -10024
+
+/// Code in `FfmpegError::Other` when `subtitles` or `ass` has text to draw and there is no font at all, where the `ffmpeg`
+/// command makes a film without it and calls that a success. `message` says how to get one.
+pub let NO_FONT : Int = -10027
 
 /// Subtitles that are pictures (PGS, DVD, DVB), or that nothing here can read as text.
 pub let NO_TEXT : Int = -10012

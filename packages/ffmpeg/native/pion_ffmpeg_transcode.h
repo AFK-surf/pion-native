@@ -228,6 +228,8 @@ typedef struct transcode {
     int cut_at;       // the source that breaks off, when that is the reason
     int looked;       // whether one does
     int damage;       // a decoder refused a packet, and no step has said so yet
+    lost_text_t text; // what its filters drew; the filtering thread writes it, under `lock`
+    int draws;        // one of them is libass's
     int filter_ended; // nothing comes behind the items; `status` says why
     why_t why;        // what the filtering thread knows of `status`, for the thread that calls `step`
     int32_t status;
@@ -1333,6 +1335,13 @@ static int32_t build_graph(transcode_t *t, tc_graph_t *g) {
         const AVFilterContext *f = g->graph->filters[k];
         int source = strcmp(f->filter->name, "buffer") == 0 || strcmp(f->filter->name, "abuffer") == 0;
         g->plain &= source || f->nb_outputs == 0 || (f->filter->flags & AVFILTER_FLAG_METADATA_ONLY) != 0;
+        if (strcmp(f->filter->name, "subtitles") == 0 || strcmp(f->filter->name, "ass") == 0) {
+            pion_ffmpeg_lock(&t->lock);
+            t->draws = 1;
+            pion_ffmpeg_unlock(&t->lock);
+        } else if (strcmp(f->filter->name, "drawtext") == 0 && (st = look_up(&t->text, g->graph->filters[k])) != 0) {
+            return st;
+        }
     }
     for (i = 0; i < g->n_outs; i++) {
         fix_lane(g->outs[i], g->sinks[i]);
@@ -1763,13 +1772,16 @@ static int32_t filter_round(transcode_t *t, AVFrame *f) {
 static void filter_thread(transcode_t *t) {
     AVFrame *f = av_frame_alloc();
     int32_t st = f == NULL ? PION_FFMPEG_E_NOMEM : 1;
+    t_lost = &t->text;
     for (int i = 0; st == 1 && i < t->n_graphs; i++) {
         st = t->graphs[i].n_ins > 0 ? 1 : build_graph(t, &t->graphs[i]); // one that makes its own pictures
         st = st == 0 ? 1 : st;
     }
     while (st == 1 && !tc_is_over(t)) {
         st = filter_round(t, f);
+        st = st >= 0 && t->text.none != 0 ? no_font(&t->text) : st;
     }
+    t_lost = NULL;
     av_frame_free(&f);
     pion_ffmpeg_lock(&t->lock);
     t->filter_ended = 1;
@@ -2678,6 +2690,7 @@ static void transcode_free(transcode_t *t) {
     free(t->copies);
     free_files(&t->files);
     free(t->names);
+    lost_clear(&t->text);
     av_packet_free(&t->pkt);
     pion_ffmpeg_cond_free(&t->cond);
     pion_ffmpeg_lock_free(&t->lock);
@@ -3638,6 +3651,7 @@ int64_t pion_ffmpeg_transcode_open(int32_t threads) {
         return st != 0 ? st : PION_FFMPEG_E_NOMEM;
     }
     t->threads = threads;
+    t->text.lock = &t->lock;
     t->wanted = -1;
     if (!pion_ffmpeg_lock_init(&t->lock)) {
         free(t);
@@ -4041,6 +4055,30 @@ int32_t pion_ffmpeg_transcode_stop(int64_t h) {
     unpin(s);
     return 0;
 }
+
+static int64_t give_drawn(int64_t h, int64_t (*give)(const lost_text_t *l, uint8_t **out), uint8_t **out) {
+    if (out == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    pion_ffmpeg_slot_t *s = pin(h, PION_FFMPEG_SLOT_TRANSCODE);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    transcode_t *t = s->obj;
+    int heard = is_heard();
+    pion_ffmpeg_lock(&t->lock);
+    if (t->draws && !heard) {
+        lose(&t->text, LOST_KNOWS, "", 0); // the program took the log for itself
+    }
+    int64_t n = give(&t->text, out);
+    pion_ffmpeg_unlock(&t->lock);
+    unpin(s);
+    return n;
+}
+
+int64_t pion_ffmpeg_transcode_missing(int64_t h, uint8_t **out) { return give_drawn(h, give_lost, out); }
+int64_t pion_ffmpeg_transcode_fonts(int64_t h, uint8_t **out) { return give_drawn(h, give_used, out); }
 
 int32_t pion_ffmpeg_transcode_close(int64_t h) {
     int32_t rc = 0;

@@ -1195,8 +1195,10 @@ test "filters: text that no font has is told when asked for" {
   expect(ok_or_panic(asked.missing_text(), "missing_text").length() == 0, "no text at all")
   let plain = ok_or_panic(Filter::open("null", one), "open")
   expect_err(plain.missing_text(), FfmpegError::BadArg, "it did not say that it would ask")
+  expect(ok_or_panic(plain.fonts(), "fonts").length() == 0, "no text, no font")
   ok_or_panic(plain.close(), "close")
   expect_err(plain.missing_text(), FfmpegError::BadHandle, "closed")
+  expect_err(plain.fonts(), FfmpegError::BadHandle, "closed")
   // U+10ABCD belongs to nobody, so no font has it, and a script that asks for a font nobody has gets another or none.
   let dir = tmp_dir()
   let script = dir + "/s.srt"
@@ -1206,9 +1208,13 @@ test "filters: text that no font has is told when asked for" {
       let drawn = one_through(f, still).rgba != still.rgba
       let missing = ok_or_panic(f.missing_text(), "missing_text")
       expect(missing.length() == 1 && missing[0].font == "No Such Font", "\{missing.length()} fonts")
+      let fonts = ok_or_panic(f.fonts(), "fonts")
       match missing[0].what {
-        Characters(text) => expect(drawn && text == "\u{10ABCD}", text)
-        Everything => expect(!drawn, "no font, but something is drawn")
+        Characters(text) => {
+          expect(drawn && text == "\u{10ABCD}", text)
+          expect(fonts.length() > 0 && fonts[0].asked == "No Such Font" && fonts[0].used != "No Such Font", "the font that stands in")
+        }
+        Everything => expect(!drawn && fonts.length() == 0, "no font, but something is drawn")
         Unknown => panic("unknown")
       }
     }

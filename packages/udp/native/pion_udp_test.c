@@ -1476,16 +1476,19 @@ static void *poller_background_thread(void *unused) {
     CHECK(pion_udp_poller_wait_us(p, ev, 2, 1000000) == 1 && ev[0].events == PION_UDP_EVENT_WAKE,
           "waker ends the wait");
 
-    int timely = 0;
-    for (int i = 0; i < 15; i++) {
-        int64_t start = pion_udp_monotonic_ns();
-        CHECK(pion_udp_poller_wait_us(p, ev, 2, 5000) == 0, "5 ms idle wait");
-        int64_t elapsed = pion_udp_monotonic_ns() - start;
-        CHECK(elapsed >= 5000000LL, "early timeout after %lld ns", (long long)elapsed);
-        timely += elapsed < 22000000LL;
+    // A limit that is not `NOTE_CRITICAL` ends some 13 ms late here. Measured on macOS 15 and 26, alone and beside busy
+    // programs: of 30 waits in a row 25 or more were less than 3 ms late with it, 8 at most without. So it goes on until
+    // 20 of 30 were, however much else the machine has to do.
+    int64_t end = pion_udp_monotonic_ns() + 30000000000LL;
+    for (int i = 0, timely = 0; i % 30 != 0 || timely < 20; i++) {
+        timely = i % 30 == 0 ? 0 : timely;
+        int64_t t0 = pion_udp_monotonic_ns();
+        CHECK(t0 < end, "%d waits, and never 20 of 30 less than 3 ms late", i);
+        CHECK(pion_udp_poller_wait_us(p, ev, 2, 5000) == 0, "nothing comes");
+        int64_t ns = pion_udp_monotonic_ns() - t0;
+        CHECK(ns >= 5000000LL, "too early: %lld ns", (long long)ns);
+        timely += ns < 8000000LL;
     }
-    // Ignore occasional scheduler delays while catching systematic timer coalescing.
-    CHECK(timely >= 8, "only %d of 15 background waits finished within 22 ms", timely);
     CHECK(pion_udp_poller_close(p) == 0, "close poller");
     CHECK(pion_udp_close(tx) == 0 && pion_udp_close(rx) == 0, "close sockets");
     return NULL;

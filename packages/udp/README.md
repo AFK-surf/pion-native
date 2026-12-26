@@ -9,7 +9,7 @@ kernel, behind a safe Pion API. The native layer (`native/pion_udp.{h,c}`, C11) 
 | ECN send / receive | `IP_TOS` / `IPV6_TCLASS` cmsg, `IP_RECVTOS` / `IPV6_RECVTCLASS` | same (1-byte `IPV6_TCLASS` ABI quirk handled) | same (`IP_TOS` as `u8` on FreeBSD; NetBSD sends none) | `IP_ECN` / `IPV6_ECN` |
 | DSCP (process-wide or per send) | DSCP << 2 \| ECN in the same cmsg; `EINVAL` latch for kernels rejecting `IP_TOS` (committed only after the retry succeeds) | same | same | — (no effect) |
 | Strict DSCP (`try_set_dscp`) | yes | macOS yes; iOS `Unsupported` | yes; NetBSD `Unsupported` | `Unsupported` |
-| Waiting on many sockets (`UdpPoller`) + cross-thread wake (`UdpWaker`) | `poll(2)` + pipe | `poll(2)` + pipe | `poll(2)` + pipe | `WSAPoll` + loopback TCP connection |
+| Waiting on many sockets (`UdpPoller`) + cross-thread wake (`UdpWaker`) | `ppoll` + pipe | `kqueue` + pipe | `poll(2)` + pipe | `WSAPoll` + loopback TCP connection |
 | Destination address / interface (`dst_ip`, `interface_index`) | `IP_PKTINFO`, `IPV6_PKTINFO` | `IP_RECVDSTADDR`, `IPV6_PKTINFO` | `IP_RECVDSTADDR`, `IPV6_PKTINFO` | `IP_PKTINFO`, `IPV6_PKTINFO` |
 | Explicit source address (`src_ip`) | `IP_PKTINFO` / `IPV6_PKTINFO` | `IP_PKTINFO` (`sendmsg`), `IP_RECVDSTADDR` (`sendmsg_x`) / `IPV6_PKTINFO` | `IP_SENDSRCADDR` (FreeBSD: only when bound to `0.0.0.0`) | `IP_PKTINFO` / `IPV6_PKTINFO` |
 | No IP fragmentation (`may_fragment`) | `IP_PMTUDISC_PROBE`, `IPV6_PMTUDISC_PROBE`, `IPV6_DONTFRAG` | `IP_DONTFRAG`, `IPV6_DONTFRAG` | `IP_DONTFRAG` (FreeBSD), `IPV6_DONTFRAG` | `IP_DONTFRAGMENT`, `IPV6_DONTFRAG` |
@@ -55,7 +55,7 @@ touch a reused fd. Closed, stale (slot reused) and forged handles return `UdpErr
 slots retire instead of wrapping their generation.
 
 `UdpPoller` and `UdpWaker` (0.1.4) hold the same kind of handle into a table of 256 pollers. A
-poller wait has no 50 ms slices: it sleeps in one `poll(2)` / `WSAPoll` until a socket is ready, its
+poller wait has no 50 ms slices: it sleeps in one system call until a socket is ready, its
 timeout ends, or its wake channel is signalled by `wake`, by a registration change, by the close of
 a registered socket, or by its own close. A socket stays pinned only while a wait is using it, so
 `UdpSocket::close` never waits for more than that wakeup. If the OS keeps refusing the wake signal,
@@ -144,8 +144,9 @@ fn serve(a : udp::UdpSocket, b : udp::UdpSocket) -> Result[Unit, udp::UdpError] 
   `close`, the poller and its wakers return `BadHandle`.
 - `wait_us(timeout_us)` / `wait_into_us(events, timeout_us)` (0.1.6) are `wait` / `wait_into` with the
   limit in microseconds (`-1`: none, `0`: does not wait), never early. Linux and Android keep it with
-  `ppoll`; Apple's systems with `select` below 20 ms, with `poll` in whole milliseconds beyond;
-  Windows rounds it up to whole milliseconds, so there a wait takes at least about 1 ms. How late a
+  `ppoll`; Apple's systems with a timer in a `kqueue`, which is in time for a program in the
+  background too (0.1.10); Windows rounds it up to whole milliseconds, so there a wait takes at
+  least about 1 ms. How late a
   wait ends is up to the system: some virtual machines end every wait below 1 ms after about 1 ms.
 - Shared-port multicast (0.1.7): `UdpSocket::bind_multicast_v4(port)` and
   `UdpSocket::bind_multicast_v6(port)` bind `0.0.0.0:port` or `[::]:port` (forcing

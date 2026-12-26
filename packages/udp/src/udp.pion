@@ -1624,8 +1624,8 @@ pub fn UdpPoller::wait_into(
 }
 
 /// `wait_into` with the limit in microseconds (-1: none), never early. Linux and Android keep it by `ppoll`, Apple's
-/// systems by `select` below 20 ms (`poll` beyond); Windows rounds it up to whole milliseconds, so a wait there takes at
-/// least about 1 ms.
+/// systems by a timer in a kqueue, which is in time for a program in the background too; Windows rounds it up to whole
+/// milliseconds, so a wait there takes at least about 1 ms.
 pub fn UdpPoller::wait_into_us(
   self : UdpPoller,
   out : Array[UdpEvent],

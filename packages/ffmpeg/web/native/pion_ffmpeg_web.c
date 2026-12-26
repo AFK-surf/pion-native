@@ -7194,6 +7194,11 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
     j->joined = cfg[PION_FFMPEG_JCFG_INPUTS] != 0;
     if (j->joined) {
         memcpy(j->inputs, cfg + PION_FFMPEG_JCFG_CELLS, (size_t)j->n_inputs * sizeof(*j->inputs));
+        if (cfg[PION_FFMPEG_JCFG_AUDIO] == 0) {
+            for (int i = 0; i < j->n_inputs; i++) {
+                j->inputs[i] &= ~(int64_t)PION_FFMPEG_INPUT_SOUND;
+            }
+        }
     } else {
         j->inputs[0] = (cfg[PION_FFMPEG_JCFG_DECODE] != 0 ? PION_FFMPEG_INPUT_DECODE : 0) |
                        (cfg[PION_FFMPEG_JCFG_AUDIO] != 0 ? PION_FFMPEG_INPUT_SOUND : 0) |

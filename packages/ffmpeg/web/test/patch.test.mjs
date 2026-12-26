@@ -680,3 +680,67 @@ test('dirty-span browser decode error, encoder reorder, and late keyframe full-r
     assert.equal(rangeMeta[i].color_range, 'tv', `fallback frame ${i} must stay tv range`);
   }
 });
+
+test('joined dirty-span export stays O(1) in WASM memory and interleaves A/V regardless of dirty-span length', async () => {
+  // Build a 120s 320x180 25fps H.264+AAC clip in <50ms by stream-copy looping clip-a.mp4 (12s x 10).
+  await ffmpeg('-stream_loop', '9', '-i', at('clip-a.mp4'), '-c', 'copy', '-movflags', '+faststart', at('long-120s.mp4'));
+  const runJoinedDirty = async (dirtySec) => {
+    const { data, ...done } = await page.run(async (dirtySec) => {
+      const eng = new Engine();
+      const media = await eng.open(await bytes('long-120s.mp4'));
+      const pip = await eng.open(await bytes('pip-small.mp4'));
+      const reel = eng.join({ 1: media, 2: pip });
+      try {
+        const ovs = [{
+          image: await makeBadge('#2266cc', 96, 40),
+          x: 0.05, y: 0.05, width: 0.25, height: 0.18,
+          fromUs: 20 * 1_000_000, untilUs: (20 + dirtySec) * 1_000_000,
+        }];
+        const edit = {
+          canvas: { width: 320, height: 180, fps: 25 },
+          parts: [{ file: 1, startUs: 0, endUs: 120 * 1_000_000 }],
+          over: [{ file: 2, startUs: 0, endUs: 2 * 1_000_000, atUs: 20 * 1_000_000, box: { x: 0.65, y: 0.6, width: 0.3, height: 0.3 } }],
+        };
+        const { file, ...rest } = await reel.export(edit, { copy: 'auto', overlays: ovs });
+        return { ...rest, data: await toBase64(file) };
+      } finally {
+        await reel.close();
+        await pip.close();
+        await media.close();
+        await eng.close();
+      }
+    }, dirtySec);
+    const outName = `patch-mem-${dirtySec}s-${++outSeq}.mp4`;
+    await writeFile(at(outName), Buffer.from(data, 'base64'));
+    return { ...done, path: at(outName) };
+  };
+
+  // Comparing a 4s dirty span vs a 60s dirty span (15x longer) catches any per-second WASM heap accumulation
+  // (such as un-drained joined audio filters or buffered dirty packets).
+  const shortRes = await runJoinedDirty(4);
+  const longRes = await runJoinedDirty(60);
+  assert.deepEqual([shortRes.copied, shortRes.patch, shortRes.fellBack], [true, true, null]);
+  assert.deepEqual([longRes.copied, longRes.patch, longRes.fellBack], [true, true, null]);
+  const deltaMB = (longRes.memoryBytes - shortRes.memoryBytes) / (1024 * 1024);
+  assert.ok(
+    deltaMB <= 16,
+    `60s joined dirty span grew WASM memory by ${deltaMB.toFixed(1)} MB over 4s span (short=${(shortRes.memoryBytes / 1048576).toFixed(1)} MB, long=${(longRes.memoryBytes / 1048576).toFixed(1)} MB)`,
+  );
+
+  // Verify A/V packet interleaving stays bounded across the 60s dirty span.
+  const { stdout } = await run('ffprobe', [
+    '-v', 'error', '-show_packets', '-show_entries', 'packet=codec_type,pts_time,pos', '-of', 'json', longRes.path,
+  ], { maxBuffer: 1 << 28 });
+  const pkts = JSON.parse(stdout).packets.sort((a, b) => Number(a.pos) - Number(b.pos));
+  let lastV = null;
+  let lastA = null;
+  let maxSkew = 0;
+  for (const p of pkts) {
+    const t = Number(p.pts_time);
+    if (!Number.isFinite(t)) continue;
+    if (p.codec_type === 'video') lastV = t;
+    else if (p.codec_type === 'audio') lastA = t;
+    if (lastV !== null && lastA !== null) maxSkew = Math.max(maxSkew, Math.abs(lastV - lastA));
+  }
+  assert.ok(maxSkew <= 2.5, `60s joined dirty span max A/V skew ${maxSkew.toFixed(3)}s > 2.5s`);
+});

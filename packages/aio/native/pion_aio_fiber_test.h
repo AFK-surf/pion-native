@@ -585,14 +585,28 @@ static void rounds(fjob *j) {
     j->got &= rounds_as((int)j->a);
   }
 }
+int32_t pion_aio_test_guest_fp(void);
+/* A task that never waits can pass its stack straight to the next one. Make their controls differ
+ * even if the two guests happen to run one after the other. */
+static void rounds_briefly(fjob *j) {
+  j->got = rounds_as((int)j->a);
+  if (g_cores > 1) {
+    IS(fesetround(FE_TOWARDZERO), 0);
+    CHECK(pion_aio_test_guest_fp());
+  }
+}
 static void *rounding_group(void *p) {
-  fjob *of = p, j[48];
+  enum { N = 96 };
+  fjob *of = p, j[N];
   IS(fesetround((int)of->a), 0);
   IS(pion_aio_group_enter(of->io), 0);
-  for (int i = 0; i < 48; i++) { j[i] = (fjob){.f = rounds, .io = of->io, .a = of->a}; fgo(&j[i]); }
+  for (int i = 0; i < N; i++) {
+    j[i] = (fjob){.f = i & 1 ? rounds_briefly : rounds, .io = of->io, .a = of->a};
+    fgo(&j[i]);
+  }
   pion_aio_group_exit();
   CHECK(rounds_as((int)of->a));
-  for (int i = 0; i < 48; i++) IS(j[i].got, 1);
+  for (int i = 0; i < N; i++) IS(j[i].got, 1);
   return NULL;
 }
 static void outside_rounds(void *p) {
@@ -625,16 +639,14 @@ static void test_fiber_rounding(int64_t io) {
   }
   IS(fesetround(FE_UPWARD), 0);
   FILE *out = tmpfile();
-  g_saved = fdopen(dup(STDERR_FILENO), "w");
-  CHECK(out && g_saved && dup2(fileno(out), STDERR_FILENO) >= 0);
-  g_capture = out;
+  CHECK(out);
+  pion_aio_test_fp_log = out;
   /* Inexact arithmetic changes an exception flag, never a control. */
   IS(feclearexcept(FE_ALL_EXCEPT), 0);
   IS(pion_aio_group_enter(io), 0);
   volatile double one = 1.0, three = 3.0, third = one / three;
   CHECK(third > 0 && fetestexcept(FE_INEXACT));
   pion_aio_group_exit();
-  fflush(stderr);
   IS(ftell(out), 0);
   /* One forgets and waits, one forgets and the next task waits, one leaves without a wait at all. */
   fjob bad[3], next = {.f = after_forgetful, .io = io, .a = (int64_t)(uintptr_t)&bad[1]};
@@ -651,15 +663,12 @@ static void test_fiber_rounding(int64_t io) {
     CHECK(rounds_as(FE_UPWARD));
     IS(bad[i].got, 1);
   }
-  fflush(stderr);
-  IS(dup2(fileno(g_saved), STDERR_FILENO), STDERR_FILENO);
   IS(next.got, 1);
   char line[256];
   rewind(out);
   CHECK(fgets(line, sizeof line, out) && strstr(line, "a task changed the floating-point controls"));
   CHECK(!fgets(line, sizeof line, out)); /* said once, corrected three times */
-  g_capture = NULL;
-  fclose(g_saved);
+  pion_aio_test_fp_log = NULL;
   fclose(out);
   rounding_group(&up);
   /* A thread kept for io.blocking has to change rounding with its caller. */

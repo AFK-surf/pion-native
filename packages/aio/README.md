@@ -320,7 +320,7 @@ try it:
 - **Tasks inherit the caller's floating-point controls**, even when they change threads or use `io.blocking`. If C code
   changes rounding, FTZ/DAZ, exception masks or x87 precision, it must restore them before calling any function in this
   library (including `io.check()`), waiting or returning. Otherwise another task on the thread may use the changed settings
-  until the next check.
+  until the next check. Floating-point exception flags (read with `fetestexcept`) stay with the thread when a task moves.
 - Another task may run wherever yours waits. A `Mutex` keeps them out all the same.
 - A task has 8 MiB of stack, as a thread does, and only what it used takes memory. One that needs more ends the program with
   a message that says so, unless the program handles `SIGSEGV` (on macOS `SIGBUS`) itself. A single C function whose own variables take more than

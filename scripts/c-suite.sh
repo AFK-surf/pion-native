@@ -159,7 +159,11 @@ case " $PKGS " in
         echo "FAIL ffmpeg: its libraries are not installed" >&2
         exit 1
       fi
-      echo "skip ffmpeg: its libraries are not installed"
+      if [ "$OS" = Darwin ] && [ -n "${GITHUB_ACTIONS:-}" ]; then
+        echo "skip ffmpeg: tested with bundled FFmpeg in .github/workflows/ffmpeg-macos.yml"
+      else
+        echo "skip ffmpeg: its libraries are not installed"
+      fi
       PKGS=$(echo " $PKGS " | sed 's/ ffmpeg / /')
     fi ;;
 esac

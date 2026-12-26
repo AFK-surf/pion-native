@@ -729,6 +729,11 @@ test "10-minute virtual-clock A/V sync stays within 40ms" {
         "10m sync exceeded 601s virtual budget (used \{virtual_us}us): pos_us=\{st0.position_us}, buffered_us=\{st0.buffered_us}",
       )
     }
+    let need_video = p.core.with_lock(fn(c) { !c.video_eof && c.video_q.length() < 2 })
+    if need_video {
+      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      continue
+    }
     let clk = ok_str(sink.clock(), "clock 10m")
     if (clk.written_frames - clk.position_frames) < 4000L || steps % 50 == 0 {
       unsafe { pion_ffmpeg_player_sleep_ms(1) }
@@ -751,8 +756,12 @@ test "10-minute virtual-clock A/V sync stays within 40ms" {
     }
   }
   assert_status(p.state(), PlaybackStatus::Ended, "p status")
-  assert_true(shown >= 1000)
-  assert_true(max_drift_us <= 40000L)
+  if shown < 1000 {
+    panic("10m sync shown=\{shown} < 1000 (max_drift_us=\{max_drift_us})")
+  }
+  if max_drift_us > 40000L {
+    panic("10m sync max_drift_us=\{max_drift_us} > 40000 (shown=\{shown})")
+  }
   p.close()
   assert_true(wait_workers_zero(3000))
 }
@@ -1891,6 +1900,7 @@ fn run_timed_audio_ranges(ranges_ms : Array[(Int, Int)], init_reset_us : Option[
       video_q_bytes: 0L,
       video_eof: false,
       video_last_pts_us: 0L,
+      video_last_end_us: 0L,
       audio_q: [],
       audio_q_us: 0L,
       audio_eof: false,
@@ -1898,6 +1908,7 @@ fn run_timed_audio_ranges(ranges_ms : Array[(Int, Int)], init_reset_us : Option[
       audio_written_any: false,
       shown_any: true,
       last_shown_pts_us: 0L,
+      last_video_shown_mono_us: 0L,
       dropped_frames: 0L,
       repeated_frames: 0L,
       preview_frames_queued: 0,
@@ -2045,6 +2056,7 @@ test "real playback audio-content alignment: continuous file, 3s hole, 2s late s
       video_q_bytes: 0L,
       video_eof: false,
       video_last_pts_us: 0L,
+      video_last_end_us: 0L,
       audio_q: [],
       audio_q_us: 0L,
       audio_eof: false,
@@ -2052,6 +2064,7 @@ test "real playback audio-content alignment: continuous file, 3s hole, 2s late s
       audio_written_any: false,
       shown_any: true,
       last_shown_pts_us: 0L,
+      last_video_shown_mono_us: 0L,
       dropped_frames: 0L,
       repeated_frames: 0L,
       preview_frames_queued: 0,
@@ -2348,6 +2361,7 @@ test "audio sink stays paused while seek is in flight" {
     video_q_bytes: 0L,
     video_eof: false,
     video_last_pts_us: 0L,
+    video_last_end_us: 0L,
     audio_q: [],
     audio_q_us: 0L,
     audio_eof: false,
@@ -2355,6 +2369,7 @@ test "audio sink stays paused while seek is in flight" {
     audio_written_any: false,
     shown_any: true,
     last_shown_pts_us: 0L,
+    last_video_shown_mono_us: 0L,
     dropped_frames: 0L,
     repeated_frames: 0L,
     preview_frames_queued: 0,
@@ -2490,4 +2505,549 @@ test "seek past short video (3s video / 90s audio -> 80s) decodes <= 1 GOP and a
   p.close()
   assert_true(wait_workers_zero(2000))
   debug_assert(second_pts >= 300000L && second_pts <= 800000L, "second seek landed near 0.5s, got \{second_pts}")
+}
+
+test "late video skip threshold rules, anti-freeze 250ms, and scoped Buffering" {
+  let bell = match ffmpeg::Bell::new() {
+    Ok(b) => b
+    Err(e) => panic("bell: \{e.message()}")
+  }
+  let make_core = fn(src : PlayerSource, has_a : Bool) -> PlayerCore {
+    PlayerCore::{
+      source: src,
+      config: config_of(player_options()),
+      bell: bell,
+      has_video: true,
+      has_audio: has_a,
+      sample_rate: 48000,
+      channels: 2,
+      duration_us: Some(5000000L),
+      audio_stream_ids: [],
+      subtitle_stream_ids: [],
+      closed: false,
+      user_playing: true,
+      buffering: false,
+      prebuffered: true,
+      ended: false,
+      failed: None,
+      rate: 1.0f,
+      volume: 1.0f,
+      audio_track: None,
+      subtitle_track: None,
+      audio_track_gen: 0L,
+      sub_track_gen: 0L,
+      sub_worker_started: false,
+      cues: [],
+      video_start_us: Some(0L),
+      seek_gen: 0L,
+      pending_seek_us: None,
+      video_seek_gen: 0L,
+      audio_seek_gen: 0L,
+      video_need_show: false,
+      segments: [],
+      audio_drained_to_sys: false,
+      sys_base_mono_us: 1000000L,
+      sys_base_media_us: 500000L,
+      sys_running: true,
+      last_position_us: 500000L,
+      video_q: [],
+      video_q_bytes: 0L,
+      video_eof: false,
+      video_last_pts_us: 400000L,
+      video_last_end_us: 433333L,
+      audio_q: [],
+      audio_q_us: 300000L,
+      audio_eof: !has_a,
+      audio_last_pts_us: 800000L,
+      audio_written_any: has_a,
+      shown_any: true,
+      last_shown_pts_us: 400000L,
+      last_video_shown_mono_us: 1000000L,
+      dropped_frames: 0L,
+      repeated_frames: 0L,
+      preview_frames_queued: 0,
+      refine_aborted: 0,
+      tail_seek_frames: 0,
+      video_reader: None,
+      audio_reader: None,
+    }
+  }
+
+  // 1. Lead-ahead threshold (1x, 2x, 200ms cap)
+  let c = make_core(PlayerSource::File("x"), true)
+  c.audio_drained_to_sys = true
+  // At now = 1_100_000L, sys_clock pos = 500_000 + 100_000 = 600_000L
+  assert_eq(c.video_skip_threshold(None, 1100000L, 80000L, 0L, 33333L), Some(680000L), "lead 1x 80ms")
+  c.rate = 2.0f
+  // At 2x, pos = 500_000 + 200_000 = 700_000L; 80ms * 2 = 160ms
+  assert_eq(c.video_skip_threshold(None, 1100000L, 80000L, 0L, 33333L), Some(860000L), "lead 2x 160ms")
+  // Cap at 200ms even if avg_work_us * rate = 300ms
+  assert_eq(c.video_skip_threshold(None, 1100000L, 150000L, 0L, 33333L), Some(900000L), "lead capped 200ms")
+  c.rate = 1.0f
+  c.audio_drained_to_sys = false
+
+  // 2. Anti-freeze: >= 250ms since last shown frame with empty video_q clears threshold
+  assert_eq(c.video_skip_threshold(None, 1250000L, 80000L, 0L, 33333L), None, "anti-freeze >= 250ms")
+
+  // 3. First frame after open/seek and paused clear threshold
+  c.video_need_show = true
+  assert_eq(c.video_skip_threshold(None, 1100000L, 80000L, 0L, 33333L), None, "video_need_show clears")
+  c.video_need_show = false
+  c.shown_any = false
+  assert_eq(c.video_skip_threshold(None, 1100000L, 80000L, 0L, 33333L), None, "!shown_any clears")
+  c.shown_any = true
+  c.user_playing = false
+  assert_eq(c.video_skip_threshold(None, 1100000L, 80000L, 0L, 33333L), None, "paused clears")
+  c.user_playing = true
+  c.seek_gen = 1L
+  assert_eq(c.video_skip_threshold(None, 1100000L, 80000L, 0L, 33333L), None, "seeking clears")
+  c.video_seek_gen = 1L
+  c.audio_seek_gen = 1L
+
+  // 4. Scoped Buffering relaxation:
+  // (a) A/V with empty video_q and healthy audio_q (300ms) must NOT enter Buffering
+  assert_eq(c.update_buffering(600000L, None, 1100000L), None, "A/V empty video_q healthy audio no Buffering")
+  assert_true(!c.buffering)
+  // (b) A/V with empty audio_q DOES enter Buffering
+  c.audio_q_us = 0L
+  assert_eq(c.update_buffering(600000L, None, 1100000L), Some(true), "A/V empty audio_q enters Buffering")
+  assert_true(c.buffering)
+
+  // (c) Local File/Bytes video-only with empty video_q must NOT enter Buffering
+  let c_loc = make_core(PlayerSource::File("x"), false)
+  assert_eq(c_loc.update_buffering(600000L, None, 1100000L), None, "local video-only no Buffering")
+  assert_true(!c_loc.buffering)
+
+  // (d) Feed video-only with empty video_q MUST enter Buffering
+  let dummy_feed = match ffmpeg::Feed::new(1024L, timeout_ms = 1000) {
+    Ok(f) => f
+    Err(e) => panic("dummy feed: \{e.message()}")
+  }
+  let c_feed = make_core(PlayerSource::Feed(dummy_feed), false)
+  assert_eq(c_feed.update_buffering(600000L, None, 1100000L), Some(true), "Feed video-only enters Buffering")
+  assert_true(c_feed.buffering)
+  let _ = dummy_feed.close()
+
+  // 5. System clock cap in both `clock_us` and `freeze_sys_clock` prevents position from
+  //    overshooting `max(duration_us, video_last_end_us)` (make_core sets duration_us = Some(5_000_000L)).
+  let c_cap = make_core(PlayerSource::File("x"), false)
+  c_cap.sys_base_mono_us = 1000000L
+  c_cap.sys_base_media_us = 4500000L
+  c_cap.video_last_pts_us = 3500000L
+  c_cap.video_last_end_us = 3533333L
+  assert_eq(c_cap.clock_us(None, 11000000L, None), 5000000L, "clock_us clamps to duration")
+  c_cap.freeze_sys_clock(11000000L)
+  assert_eq(c_cap.sys_base_media_us, 5000000L, "freeze_sys_clock clamps to duration")
+  c_cap.sys_running = true
+  c_cap.sys_base_mono_us = 11000000L
+  c_cap.video_last_end_us = 5400000L
+  assert_eq(c_cap.clock_us(None, 21000000L, None), 5400000L, "clock_us respects video_last_end_us > duration")
+
+  let _ = bell.close()
+}
+
+test "reader-level skip wiring, EOF final-frame preservation, and >1s lag keyframe catch-up" {
+  // 4s 25fps A/V clip (keyframes every 1s: 0, 1s, 2s, 3s; 100 frames, last pts ~3.96s).
+  // Cap max_video_queue_bytes=1 so video_q holds at most 2 frames (~80ms), keeping the
+  // video reader near 0.08s while audio buffers 2.5s.
+  let media = make_av_bytes(4, 25, true)
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 3000, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{ ..player_options(), max_video_queue_bytes: 1L, audio_sink: Some(sink) }
+  let p = ok_pl(Player::open_bytes(media, opts), "open catchup")
+  assert_true(wait_first_picture(p, 3000) is Some(_))
+  ok_pl(p.play(), "play catchup")
+  assert_status(wait_status(p, PlaybackStatus::Playing, 5000), PlaybackStatus::Playing, "playing catchup")
+
+  // Wait until audio has >= 2.5s buffered, then advance virtual clock by 2.2s WITHOUT calling picture()
+  // (simulating a minimized window for 2.2s), empty video_q, and verify video_worker catches up
+  // via skip_before / seek_keyframe_after and records dropped_frames BEFORE picture() drops anything.
+  let fill_dl = mono_us() + 5000000L
+  while p.state().buffered_us < 2500000L && mono_us() < fill_dl {
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+  }
+  assert_true(p.state().buffered_us >= 2500000L)
+  // 1. Jump 500ms (< 1s, so seek_keyframe_after does NOT fire — only set_video_skip_before can skip):
+  //    verify video_worker skips frames via set_video_skip_before and reports dropped_frames > 0
+  //    BEFORE picture() is called.
+  p.core.with_lock(fn(c) {
+    c.video_q.clear()
+    c.video_q_bytes = 0L
+    c.dropped_frames = 0L
+  })
+  sink.advance_us(500000L)
+  let _ = p.core.with_lock(fn(c) { c.bell.ring() })
+  let skip_dl = mono_us() + 5000000L
+  let mut skipped_by_reader = false
+  while mono_us() < skip_dl {
+    let (v_pts, drops) = p.core.with_lock(fn(c) { (c.video_last_pts_us, c.dropped_frames) })
+    if v_pts >= 450000L && drops > 0L {
+      skipped_by_reader = true
+      break
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+  }
+  if !skipped_by_reader {
+    let (v_pts, drops) = p.core.with_lock(fn(c) { (c.video_last_pts_us, c.dropped_frames) })
+    panic("video_worker set_video_skip_before did not fire: v_pts=\{v_pts}, drops=\{drops}")
+  }
+
+  // 2. Jump another 1.8s (> 1s lag -> triggers seek_keyframe_after), verify fast catch-up.
+  p.core.with_lock(fn(c) {
+    c.video_q.clear()
+    c.video_q_bytes = 0L
+    c.dropped_frames = 0L
+  })
+  sink.advance_us(1800000L)
+  let _ = p.core.with_lock(fn(c) { c.bell.ring() })
+  let catch_dl = mono_us() + 5000000L
+  let mut caught = false
+  while mono_us() < catch_dl {
+    let (v_pts, drops) = p.core.with_lock(fn(c) { (c.video_last_pts_us, c.dropped_frames) })
+    if v_pts >= 2200000L && drops > 0L {
+      caught = true
+      break
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+  }
+  if !caught {
+    let (v_pts, drops) = p.core.with_lock(fn(c) { (c.video_last_pts_us, c.dropped_frames) })
+    panic("video_worker did not catch up: v_pts=\{v_pts}, drops=\{drops}")
+  }
+
+  // Now play to Ended and verify the final displayed frame is the true last frame (>= 3.85s).
+  let mut last_shown_pts = 0L
+  let eof_dl = mono_us() + 30000000L
+  let mut v_us = 2200000L
+  while mono_us() < eof_dl {
+    let st = p.state()
+    if st.status == PlaybackStatus::Ended {
+      break
+    }
+    if st.status == PlaybackStatus::Playing && v_us < 5000000L {
+      sink.advance_us(20000L)
+      v_us = v_us + 20000L
+    }
+    match p.picture() {
+      PictureResult::New(f) => last_shown_pts = f.pts_us
+      _ => ()
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+  }
+  assert_status(p.state(), PlaybackStatus::Ended, "catchup reached Ended")
+  if last_shown_pts < 3850000L {
+    panic("EOF did not preserve final frame: last_shown_pts=\{last_shown_pts}")
+  }
+  p.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "Feed A/V skips late video without stalling audio into Buffering" {
+  // Exercise `combined_feed_worker`'s `set_video_skip_before` + `take_skipped_video` wiring:
+  // when feed delivery is temporarily slow while audio stays above `buffer_low_ms`, `avg_work_us`
+  // raises the skip lead above the remaining buffer and overdue video frames are skipped at the
+  // reader level without forcing audio into Buffering.
+  let w = 320
+  let h = 240
+  let vcfg = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(w, h, 25),
+    encoder: "mpeg4",
+    bit_rate: 4000000L,
+    options: [("g", "25"), ("bf", "0")],
+  }
+  let acfg = [
+    ffmpeg::AudioConfig::{
+      ..ffmpeg::audio_config(48000, 2),
+      encoder: "aac",
+    },
+  ]
+  let wr = ok_ff(
+    ffmpeg::Writer::open_memory(
+      ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "matroska", video: Some(vcfg), audio: acfg },
+    ),
+    "open feed skip writer",
+  )
+  let pcm = Bytes::new(1920 * 4) // 40ms of 48kHz stereo s16le
+  let pic = Bytes::new(w * h * 4)
+  for fi in 0..<150 {
+    // Non-uniform changing pattern so video packets dominate file size (~15KB/frame vs ~300B AAC).
+    for y in 0..<h {
+      let row = y * w * 4
+      let v = ((fi * 37 + y * 13) & 255).to_byte()
+      let v2 = ((fi * 73 + y * 29) & 255).to_byte()
+      for x in 0..<w {
+        let p = row + x * 4
+        pic[p] = ((v.to_int() ^ (x * 7)) & 255).to_byte()
+        pic[p + 1] = ((v2.to_int() + x * 3) & 255).to_byte()
+        pic[p + 2] = ((fi * 17 + x + y) & 255).to_byte()
+        pic[p + 3] = (255).to_byte()
+      }
+    }
+    let _ = wr.write_video(pic)
+    let _ = wr.write_audio(pcm)
+  }
+  let media = ok_ff(wr.finish_bytes(), "finish feed skip")
+  let _ = wr.close()
+  let total = media.length().to_int64()
+  let imm = media.to_imm()
+  let feed = match ffmpeg::Feed::new(total, timeout_ms = 5000) {
+    Ok(f) => f
+    Err(e) => panic("feed new: \{e.message()}")
+  }
+  let slow_feed = Mutex::new([false])
+  let _ = spawn_worker(fn() -> Unit {
+    while true {
+      match feed.next() {
+        Some(req) => {
+          let slow = slow_feed.with_lock(fn(s) { s[0] })
+          if slow {
+            unsafe { pion_ffmpeg_player_sleep_ms(400) }
+          }
+          let max_len = if slow { req.length.min(4096L) } else { req.length }
+          let off = req.offset.max(0L).min(total).to_int()
+          let end = (req.offset + max_len).max(0L).min(total).to_int()
+          let chunk = Bytes::new((end - off).max(0))
+          if end > off {
+            imm.blit_to(chunk, off, 0, end - off)
+          }
+          let _ = feed.give(req.offset, chunk)
+        }
+        None => break
+      }
+    }
+  })
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 140, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{
+    ..player_options(),
+    buffer_low_ms: 25,
+    buffer_high_ms: 80,
+    max_video_queue_bytes: 1L,
+    audio_sink: Some(sink),
+  }
+  let p = ok_pl(Player::open_feed(feed, opts), "open_feed late skip")
+  assert_true(wait_first_picture(p, 3000) is Some(_))
+  ok_pl(p.play(), "play feed")
+  assert_status(wait_status(p, PlaybackStatus::Playing, 5000), PlaybackStatus::Playing, "feed playing")
+  // Turn on slow feed delivery and quickly drain audio_q down to 0 while keeping sink buffered
+  // at ~55ms (well above buffer_low_ms=25ms so playback stays Playing) until combined_feed_worker
+  // skips late video at the reader level.
+  slow_feed.with_lock(fn(s) { s[0] = true })
+  let feed_skip_dl = mono_us() + 10000000L
+  let mut feed_skipped = false
+  while mono_us() < feed_skip_dl {
+    let st = p.state()
+    if st.dropped_frames > 0L {
+      feed_skipped = true
+      break
+    }
+    assert_status(st, PlaybackStatus::Playing, "feed stays Playing while audio healthy")
+    if st.buffered_us > 55000L && st.buffered_us < 5000000L {
+      sink.advance_us(20000L)
+    }
+    let _ = p.picture()
+    unsafe { pion_ffmpeg_player_sleep_ms(1) }
+  }
+  slow_feed.with_lock(fn(s) { s[0] = false })
+  if !feed_skipped {
+    let st = p.state()
+    let vpts = p.core.with_lock(fn(c) { c.video_last_pts_us })
+    let aq = p.core.with_lock(fn(c) { c.audio_q_us })
+    panic("combined_feed_worker set_video_skip_before did not record dropped_frames: pos=\{st.position_us} buf=\{st.buffered_us} vpts=\{vpts} aq=\{aq}")
+  }
+  assert_status(p.state(), PlaybackStatus::Playing, "feed stays Playing on video lag with healthy audio")
+  advance_until_ended(p, sink, 20000L, 9000000L, 60000, "feed late skip EOF")
+  assert_true(p.state().dropped_frames > 0L)
+  p.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "long-GOP stall recovery does not jump to future keyframe" {
+  // 10s video @ 25fps with GOP 200 (keyframes at 0s and 8.0s).
+  // Advance audio clock past 3.0s while video is around 1.0s (lag > 600ms, next keyframe 5s in the future):
+  // player must catch up through the current GOP to ~3.0s instead of freezing until the 8.0s keyframe.
+  let w = 96
+  let h = 64
+  let fps = 25
+  let vcfg = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(w, h, fps),
+    encoder: "mpeg4",
+    bit_rate: 250000L,
+    options: [("g", "200"), ("bf", "0")],
+  }
+  let acfg = [
+    ffmpeg::AudioConfig::{
+      ..ffmpeg::audio_config(48000, 2),
+      encoder: "aac",
+      bit_rate: 64000L,
+    },
+  ]
+  let wr = ok_ff(
+    ffmpeg::Writer::open_memory(
+      ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "mp4", video: Some(vcfg), audio: acfg },
+    ),
+    "open long-gop writer",
+  )
+  let pcm = Bytes::new(1920 * 4) // 40ms of 48kHz stereo s16le
+  let pic = Bytes::new(w * h * 4)
+  for fi in 0..<250 {
+    let v = ((fi * 7) & 255).to_byte()
+    for i in 0..<(w * h) {
+      pic[i * 4] = v
+      pic[i * 4 + 1] = ((fi * 13) & 255).to_byte()
+      pic[i * 4 + 2] = (255 - v.to_int()).to_byte()
+      pic[i * 4 + 3] = (255).to_byte()
+    }
+    let _ = wr.write_video(pic)
+    let _ = wr.write_audio(pcm)
+  }
+  let data = ok_ff(wr.finish_bytes(), "finish long-gop")
+  let _ = wr.close()
+
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let p = ok_pl(
+    Player::open_bytes(data, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }),
+    "open long-gop bytes",
+  )
+  assert_true(wait_first_picture(p, 3000) is Some(_))
+  ok_pl(p.play(), "play long-gop")
+  assert_status(wait_status(p, PlaybackStatus::Playing, 5000), PlaybackStatus::Playing, "long-gop playing")
+
+  // Play normally to ~1.0s.
+  let dl1 = mono_us() + 10000000L
+  while mono_us() < dl1 {
+    if p.state().position_us >= 1000000L {
+      break
+    }
+    sink.advance_us(20000L)
+    let _ = p.picture()
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+  }
+  // Simulate a 2.5s window stall without calling picture(): advance audio to ~3.5s while video stays near 1s.
+  let dl2 = mono_us() + 15000000L
+  while mono_us() < dl2 {
+    if p.state().position_us >= 3500000L {
+      break
+    }
+    sink.advance_us(20000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+  }
+  // Now resume polling picture() with clock around 3.5s..4.5s (next keyframe is at 8.0s).
+  // We must receive a picture in [3.0s, 5.5s] quickly — NOT jump ahead to 8.0s and freeze.
+  let mut caught_up_pts = -1L
+  let dl3 = mono_us() + 10000000L
+  while mono_us() < dl3 {
+    match p.picture() {
+      PictureResult::New(f) => {
+        if f.pts_us >= 3000000L && f.pts_us <= 5500000L {
+          caught_up_pts = f.pts_us
+          break
+        }
+      }
+      _ => ()
+    }
+    sink.advance_us(10000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+  }
+  debug_assert(caught_up_pts >= 3000000L && caught_up_pts <= 5500000L, "expected catch-up frame in [3.0s, 5.5s], got \{caught_up_pts}")
+  p.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "B-frame long-GOP stall lands on due keyframe (MP4 and MPEG-TS)" {
+  // 14s video @ 25fps, mpeg2video with bf=2 and g=100 (keyframes at 0s, 4.0s, 8.0s, 12.0s).
+  // Seek to 2.5s, play to 3.0s, then stall 2.5s (clock reaches 5.5s):
+  // keyframe #2 (4.0s) is now due while keyframe #3 (8.0s) is in the future.
+  // Level-2 catch-up must land on keyframe #2 (never overshoot to 8.0s due to B-frame DTS < PTS).
+  let formats = ["mp4", "mpegts"]
+  for fmt in formats {
+    let w = 96
+    let h = 64
+    let fps = 25
+    let vcfg = ffmpeg::VideoConfig::{
+      ..ffmpeg::video_config(w, h, fps),
+      encoder: "mpeg2video",
+      bit_rate: 400000L,
+      options: [("g", "100"), ("bf", "2")],
+    }
+    let acfg = [
+      ffmpeg::AudioConfig::{
+        ..ffmpeg::audio_config(48000, 2),
+        encoder: "aac",
+        bit_rate: 64000L,
+      },
+    ]
+    let wr = ok_ff(
+      ffmpeg::Writer::open_memory(
+        ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: fmt, video: Some(vcfg), audio: acfg },
+      ),
+      "open bframe-gop writer (\{fmt})",
+    )
+    let pcm = Bytes::new(1920 * 4) // 40ms @ 48kHz stereo s16le
+    let pic = Bytes::new(w * h * 4)
+    for fi in 0..<350 {
+      let v = ((fi * 7) & 255).to_byte()
+      for i in 0..<(w * h) {
+        pic[i * 4] = v
+        pic[i * 4 + 1] = ((fi * 13) & 255).to_byte()
+        pic[i * 4 + 2] = (255 - v.to_int()).to_byte()
+        pic[i * 4 + 3] = (255).to_byte()
+      }
+      let _ = wr.write_video(pic)
+      let _ = wr.write_audio(pcm)
+    }
+    let data = ok_ff(wr.finish_bytes(), "finish bframe-gop (\{fmt})")
+    let _ = wr.close()
+
+    let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+    let p = ok_pl(
+      Player::open_bytes(data, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }),
+      "open bframe-gop (\{fmt})",
+    )
+    assert_true(wait_first_picture(p, 3000) is Some(_))
+    ok_pl(p.seek(2500000L), "seek 2.5s (\{fmt})")
+    assert_true(wait_first_picture(p, 3000) is Some(_))
+    ok_pl(p.play(), "play bframe-gop (\{fmt})")
+    assert_status(wait_status(p, PlaybackStatus::Playing, 5000), PlaybackStatus::Playing, "playing (\{fmt})")
+
+    // Play to ~3.0s.
+    let dl1 = mono_us() + 10000000L
+    while mono_us() < dl1 {
+      if p.state().position_us >= 3000000L {
+        break
+      }
+      sink.advance_us(20000L)
+      let _ = p.picture()
+      unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    }
+    // Stall without calling picture() until audio clock reaches ~5.5s (4.0s keyframe is due, 8.0s is future).
+    let dl2 = mono_us() + 15000000L
+    while mono_us() < dl2 {
+      if p.state().position_us >= 5500000L {
+        break
+      }
+      sink.advance_us(20000L)
+      unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    }
+    // Resume polling picture(): must land between keyframe #2 (4.0s) and keyframe #3 (8.0s).
+    let mut landed_pts = -1L
+    let dl3 = mono_us() + 10000000L
+    while mono_us() < dl3 {
+      match p.picture() {
+        PictureResult::New(f) => {
+          if f.pts_us >= 3900000L && f.pts_us <= 7500000L {
+            landed_pts = f.pts_us
+            break
+          }
+        }
+        _ => ()
+      }
+      sink.advance_us(10000L)
+      unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    }
+    debug_assert(
+      landed_pts >= 3900000L && landed_pts <= 7500000L,
+      "(\{fmt}) expected catch-up frame between KF2 (4s) and KF3 (8s), got \{landed_pts}",
+    )
+    p.close()
+    assert_true(wait_workers_zero(2000))
+  }
 }

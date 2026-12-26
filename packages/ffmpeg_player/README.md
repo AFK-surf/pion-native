@@ -160,8 +160,8 @@ A program that ships its own FFmpeg, so that its users install nothing: see [Ins
 
 Call `picture` each time the window draws, and hand `f.rgba` to the graphics card when it is `New`. It never waits, so it can be called in the window's own thread. All other calls there are the same.
 
-- **What comes late is left out.** When the window did not draw for a while, `picture` skips to the picture that is due and counts the others in `dropped_frames`.
-- **When data runs short**, `status` is `Buffering`: sound and pictures stop together, and go on by themselves once 150 ms are there (`buffer_high_ms`).
+- **What comes late is left out.** When video decoding or colour conversion is slower than real-time (or the window stopped calling `picture` while hidden), overdue frames are skipped before colour conversion, non-reference frames are discarded when lagging past 300 ms, and seekable inputs (`File` / `Bytes`) jump forward to the latest due keyframe when lagging past 600 ms (never jumping into the future, keeping audio uninterrupted and lag bounded to roughly one GOP; `Feed` uses non-reference discard and pre-conversion skip). Skipped frames are counted in `dropped_frames`, and the final video frame before EOF is always preserved.
+- **When data runs short**, `status` is `Buffering` and resumes once 150 ms are buffered (`buffer_high_ms`). When audio is present, `Buffering` is driven by the audio buffer alone so slow video never stalls sound; streaming video-only (`Feed` / `Stream`) still enters `Buffering` on video underrun.
 - **Jumps**: of many in a row only the last is carried out. Where the pictures that can be decoded alone lie more than 2 seconds apart, a file shows the one before the target at once, and the exact one as soon as it is decoded.
 - **At the end** `status` is `Ended` and the last picture stays. `play` then starts anew.
 - **Without a sound card**, or when it is pulled out, the film goes on in silence at the same speed, and `no_audio_device` is true.

@@ -8583,7 +8583,26 @@ static void test_video_skip_before(void) {
     EQ(pion_ffmpeg_reader_take_skipped_video(h), 0); // take resets counter
     EQ(got_audio_bytes, ref_audio_bytes);            // audio completely untouched
 
-    // 3. Seek clears video_skip_before so frame 0 is returned normally.
+    // 3. When threshold is past EOF, the final video frame is still emitted at EOF
+    //    (with exact PTS and pixels) so playback always rests on the last picture.
+    EQ(pion_ffmpeg_reader_seek(h, 0), 0);
+    EQ(pion_ffmpeg_reader_skip_video(h, ref_pts[ref_v - 1] + 1000000), 0);
+    int eof_v = 0;
+    int64_t eof_pts = -1;
+    while ((got = pion_ffmpeg_reader_next(h, &out, info)) > 0) {
+        if (info[0] == 1) {
+            eof_v++;
+            eof_pts = info[1];
+            EQ(memcmp(out, ref_px[ref_v - 1], got >= 64 ? 64 : (size_t)got), 0);
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    EQ(eof_v, 1);
+    EQ(eof_pts, ref_pts[ref_v - 1]);
+    EQ(pion_ffmpeg_reader_take_skipped_video(h), ref_v - 1);
+
+    // 4. Seek clears video_skip_before so frame 0 is returned normally.
     EQ(pion_ffmpeg_reader_skip_video(h, ref_pts[ref_v - 1] + 1000000), 0);
     EQ(pion_ffmpeg_reader_seek(h, 0), 0);
     int saw_first = 0;
@@ -8642,10 +8661,113 @@ static void test_video_skip_before(void) {
     printf("ok video skip before\n");
 }
 
+static void test_video_decode_catchup(void) {
+    // 1. MP4 with B-frames (mpeg4, bf=2, g=12) — FRAMES (30) frames at 25fps -> keyframes at 0, 480ms, 960ms.
+    char mp4[512], mkv[512];
+    make(at(mp4, "catchup.mp4"), NAMES("mp4\0\0mpeg4\0\0g=12\nbf=2\0aac\0"), 4000000);
+    make(at(mkv, "catchup.mkv"), NAMES("matroska\0\0mpeg4\0\0g=12\nbf=2\0pcm_s16le\0"), 4000000);
+
+    int64_t rcfg[PION_FFMPEG_RCFG_CELLS] = {0};
+    rcfg[PION_FFMPEG_RCFG_VIDEO] = 1;
+    rcfg[PION_FFMPEG_RCFG_THREADS] = 1;
+    uint8_t *out = NULL;
+    int64_t info[9];
+    int64_t got;
+
+    // Reference count (DEFAULT).
+    int64_t rh = pion_ffmpeg_reader_open(mp4, (int64_t)strlen(mp4), rcfg);
+    CHECK(rh > 0);
+    int ref_v = 0;
+    int64_t last_pts = 0;
+    while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+        if (info[0] == 1) {
+            ref_v++;
+            last_pts = info[1];
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    EQ(ref_v, FRAMES);
+    EQ(pion_ffmpeg_reader_close(rh), 0);
+
+    // 2. DISCARD_NONREF skips B-frames (< ref_v, > 0).
+    rh = pion_ffmpeg_reader_open(mp4, (int64_t)strlen(mp4), rcfg);
+    CHECK(rh > 0);
+    EQ(pion_ffmpeg_reader_video_discard(rh, PION_FFMPEG_DISCARD_NONREF), 0);
+    int nonref_v = 0;
+    while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+        if (info[0] == 1) nonref_v++;
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    CHECK(nonref_v > 0 && nonref_v < ref_v);
+
+    // 3. DISCARD_NONKEY decodes keyframes only (< nonref_v, >= 2).
+    EQ(pion_ffmpeg_reader_seek(rh, 0), 0);
+    EQ(pion_ffmpeg_reader_video_discard(rh, PION_FFMPEG_DISCARD_NONKEY), 0);
+    int nonkey_v = 0;
+    while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+        if (info[0] == 1) nonkey_v++;
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    CHECK(nonkey_v >= 2 && nonkey_v < nonref_v);
+
+    // 4. seek resets discard back to DEFAULT -> full ref_v frames again.
+    EQ(pion_ffmpeg_reader_seek(rh, 0), 0);
+    int after_seek_v = 0;
+    while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+        if (info[0] == 1) after_seek_v++;
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    EQ(after_seek_v, ref_v);
+
+    // 5. seek_keyframe(200ms) on MP4 jumps forward directly to a keyframe >= 200ms.
+    EQ(pion_ffmpeg_reader_seek(rh, 0), 0);
+    EQ(pion_ffmpeg_reader_seek_keyframe(rh, 200000), 1);
+    got = pion_ffmpeg_reader_next(rh, &out, info);
+    CHECK(got > 0);
+    EQ(info[0], 1);
+    CHECK(info[1] >= 200000);
+    pion_ffmpeg_free(out);
+
+    // 6. seek_keyframe past last keyframe returns 0 and leaves the reader intact.
+    EQ(pion_ffmpeg_reader_seek_keyframe(rh, last_pts + 500000), 0);
+    got = pion_ffmpeg_reader_next(rh, &out, info);
+    CHECK(got > 0);
+    EQ(info[0], 1);
+    pion_ffmpeg_free(out);
+
+    // 7. Error handling.
+    EQ(pion_ffmpeg_reader_video_discard(rh, -1), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_video_discard(rh, 3), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_video_discard(0, PION_FFMPEG_DISCARD_NONREF), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_reader_seek_keyframe(rh, -1), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_seek_keyframe(0, 200000), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_reader_close(rh), 0);
+
+    // 8. seek_keyframe on MKV jumps forward directly to a keyframe >= 200ms.
+    rh = pion_ffmpeg_reader_open(mkv, (int64_t)strlen(mkv), rcfg);
+    CHECK(rh > 0);
+    EQ(pion_ffmpeg_reader_seek_keyframe(rh, 200000), 1);
+    got = pion_ffmpeg_reader_next(rh, &out, info);
+    CHECK(got > 0);
+    EQ(info[0], 1);
+    CHECK(info[1] >= 200000);
+    pion_ffmpeg_free(out);
+    EQ(pion_ffmpeg_reader_close(rh), 0);
+
+    CHECK(unlink(mp4) == 0);
+    CHECK(unlink(mkv) == 0);
+    printf("ok video decode catchup\n");
+}
+
 // In this order. `made` in `main` is what they leave behind.
 static const test_t TESTS[] = {
     {test_lossless, "lossless", MAKES_FILES},
     {test_video_skip_before, "video skip before", 0},
+    {test_video_decode_catchup, "video decode catchup", 0},
     {test_frame_rate, "frame rate", 0},
     {test_upright, "upright", ONE_THREAD},
     {test_hdr, "hdr", ONE_THREAD},

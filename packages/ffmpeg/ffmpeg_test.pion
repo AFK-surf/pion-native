@@ -2415,3 +2415,67 @@ test "Reader::set_video_skip_before skips late video before conversion without l
   expect(first_pts == 0L, "seek cleared video_skip_before")
   ok_or_panic(r1.close(), "close skip")
 }
+
+test "Reader::set_video_discard and seek_keyframe_after" {
+  // 2s 25fps mpeg4 with B-frames (bf=2, g=12 -> keyframes at 0, 480ms, 960ms, 1440ms, 1920ms).
+  let w = 64
+  let h = 64
+  let vcfg = VideoConfig::{
+    ..video_config(w, h, 25),
+    encoder: "mpeg4",
+    bit_rate: 400000L,
+    options: [("g", "12"), ("bf", "2")],
+  }
+  let cfg = WriterConfig::{ ..writer_config(), format: "matroska", video: Some(vcfg), audio: [] }
+  let wr = ok_or_panic(Writer::open_memory(cfg), "open catchup writer")
+  let pic = Bytes::new(w * h * 4)
+  for f in 0..<50 {
+    for y in 0..<h {
+      for x in 0..<w {
+        let i = (y * w + x) * 4
+        let in_box = x >= (f % 48) && x < (f % 48) + 8 && y >= 24 && y < 32
+        pic[i] = if in_box { 240.to_byte() } else { 40.to_byte() }
+        pic[i + 1] = 100.to_byte()
+        pic[i + 2] = 180.to_byte()
+        pic[i + 3] = 255.to_byte()
+      }
+    }
+    ok_or_panic(wr.write_video(pic), "write_video")
+  }
+  let data = ok_or_panic(wr.finish_bytes(), "finish_bytes")
+  let _ = wr.close()
+
+  let r = ok_or_panic(Reader::open_bytes(data, read_options()), "open catchup reader")
+  ok_or_panic(r.set_video_discard(VideoDiscard::NonRef), "set NonRef")
+  let mut nonref_n = 0
+  while true {
+    match ok_or_panic(r.read_frame(), "nonref read") {
+      Some(Frame::Video(_)) => nonref_n = nonref_n + 1
+      Some(_) => ()
+      None => break
+    }
+  }
+  expect(nonref_n > 0 && nonref_n < 50, "NonRef skips B-frames")
+
+  ok_or_panic(r.seek(0L), "seek 0 resets discard")
+  ok_or_panic(r.set_video_discard(VideoDiscard::NonKey), "set NonKey")
+  let mut nonkey_n = 0
+  while true {
+    match ok_or_panic(r.read_frame(), "nonkey read") {
+      Some(Frame::Video(_)) => nonkey_n = nonkey_n + 1
+      Some(_) => ()
+      None => break
+    }
+  }
+  expect(nonkey_n >= 3 && nonkey_n < nonref_n, "NonKey decodes keyframes only (nonkey=\{nonkey_n}, nonref=\{nonref_n})")
+
+  ok_or_panic(r.seek(0L), "seek 0 for seek_keyframe_after")
+  expect(ok_or_panic(r.seek_keyframe_after(600_000L), "seek_keyframe_after 600ms"), "found keyframe >= 600ms")
+  let kf_pts = match ok_or_panic(r.read_frame(), "read keyframe") {
+    Some(Frame::Video(vf)) => vf.pts_us
+    _ => -1L
+  }
+  expect(kf_pts >= 600_000L, "keyframe pts >= 600ms")
+  expect(!ok_or_panic(r.seek_keyframe_after(3_000_000L), "past end"), "past end returns false")
+  ok_or_panic(r.close(), "close catchup reader")
+}

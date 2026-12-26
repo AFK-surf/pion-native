@@ -1391,17 +1391,11 @@ static void test_fiber_files(int64_t io) {
   fjob j = {.f = ticks, .io = io};
   atomic_store(&g_ticks, 0);
   fgo(&j);
-  pion_aio_test_at_once(0, 0);
-  int n = 0, most = 0;
-  for (int round = 0; round < 50 && most < 200; round++) { /* a write may take long, if only since something else runs */
-    for (int i = 0; i < 100; i++) IS(pion_aio_write_at(io, f, i * 8, "12345678", 8), 0);
-    for (int i = 0; i < 100; i++) { IS(pion_aio_read_at(io, f, i * 8, p, 8), 8); CHECK(!memcmp(p, "12345678", 8)); }
-    n = pion_aio_test_at_once(0, 0);
-    if (n > most) most = n;
-  }
-  IS(most, 200);
+  pion_aio_test_at_once(0, -1); /* however long one takes, it is not said to have waited: while others write, some do */
+  for (int i = 0; i < 100; i++) IS(pion_aio_write_at(io, f, i * 8, "12345678", 8), 0);
+  for (int i = 0; i < 100; i++) { IS(pion_aio_read_at(io, f, i * 8, p, 8), 8); CHECK(!memcmp(p, "12345678", 8)); }
+  IS(pion_aio_test_at_once(0, -1), 200);
   CHECK(atomic_load(&g_ticks) > 0);
-  pion_aio_test_at_once(0, -1); /* none of these waits */
   IS(pion_aio_read_at(io, f, 796, p, 8), 4); /* the end of the file */
   IS(pion_aio_read_at(io, f, 900, p, 8), 0);
   IS(pion_aio_test_at_once(0, 0), 3); /* what was short is asked once more */
@@ -1411,7 +1405,7 @@ static void test_fiber_files(int64_t io) {
   IS(at_once(io, f, 20, 30, 1), 2); /* after a long one the next is watched, and since that waited the ring has them for 3 s */
   IS(at_once(io, f, 20, 2, -1), 20); /* as long, and worked */
   /* What the system says of the two. A machine with too much to do blurs it, so right once is enough. */
-  n = 0;
+  int n = 0;
   for (int round = 0; round < 50 && n != 2; round++) n = at_once(io, f, 5, 30, 0);
   IS(n, 2);
   n = 0;

@@ -975,7 +975,8 @@ int32_t pion_aio_test_asks(int32_t *shown) {
 #endif
   return (int32_t)t_sched->enters;
 }
-/* How many since it was asked last. From now on a write sleeps for `slow` ms, or below 0 it is busy for 2. Whether it waited is
+/* How many since it was asked last. From now on a write sleeps for `slow` ms, or below 0 it is busy for 2, and that is all it
+ * does: a real one may wait for the disk besides, however small, while others have theirs written there. Whether it waited is
  * said by `waited`, above 0 that it did and below that it worked; 0 asks the system, which a machine with too much to do blurs. */
 int32_t pion_aio_test_at_once(int32_t slow, int32_t waited);
 int32_t pion_aio_test_at_once(int32_t slow, int32_t waited) {

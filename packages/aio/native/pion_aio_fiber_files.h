@@ -21,7 +21,7 @@ static int file_at_once(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t 
   int64_t t = now_ns(), most = kind == PION_AIO_READ ? READ_LONG : WRITE_LONG;
   if (s->direct || kind == PION_AIO_SYNC || len > WRITE_SMALL || t < w->write_rest) return 0;
   int64_t busy = t < w->write_watch ? busy_ns() : -1;
-  *n = file_now(kind, s, p, len, at);
+  *n = SLOW_WRITE() ? len : file_now(kind, s, p, len, at); /* none in a test, see `pion_aio_test_at_once` */
   if (SLOW_WRITE() > 0) pause_us(SLOW_WRITE() * 1000);
   if (SLOW_WRITE() < 0) for (int64_t b = busy_ns(); busy_ns() - b < 2 * WRITE_LONG;) {}
   int64_t now = now_ns(), took = now - t;

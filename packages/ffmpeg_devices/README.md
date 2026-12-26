@@ -2,41 +2,65 @@
 
 [中文说明](README.zh.md) · [Every type and function](API.md)
 
-Reads cameras, microphones and the screen with [`ffmpeg`](../ffmpeg): lists what there is, says whether the program may use it, and opens a picture and a sound on one clock. What `open` gives is an ordinary `ffmpeg::Reader`, so everything behind it is the same as for a file: filters, encoding into a file, or sending a live stream.
+Records cameras, microphones and the screen under Linux, Windows and macOS. [`ffmpeg`](../ffmpeg) does the rest.
 
-Under Linux and Windows FFmpeg's `libavdevice` does the reading; under macOS this package reads through the system's AVFoundation itself. It is a package of its own, so that programs which only work on files need not link any of that.
+- **See what there is**: cameras, microphones and screens, by the names that people know.
+- **Permission**: says whether the program may use them, and has macOS ask the person.
+- **Record**: a camera or a screen, a microphone, or a picture and a sound together. The sound does not drift away from the picture, not in long recordings either.
+- **Do with it what you like**: `open` gives an ordinary `ffmpeg::Reader`, so filters, a file or a live stream work as they do for a film.
+- **Say what got lost**: pictures and sound that a slow program or the device left out are counted.
 
-| System | Camera | Microphone | Screen |
-| --- | --- | --- | --- |
-| Linux | V4L2 | PulseAudio, and PipeWire, which answers as PulseAudio does; without either, ALSA | X11 |
-| Windows | DirectShow | DirectShow | GDI |
-| macOS | AVFoundation | AVFoundation | AVFoundation |
+**Before you rely on it:** no camera has been tried yet, and neither has a real microphone. What was tried where: [What was tried on which system](#what-was-tried-on-which-system).
 
-Under macOS the screen is read with `AVCaptureScreenInput`, not with the newer ScreenCaptureKit: no SDK up to macOS 26 marks it as deprecated, and it gives pictures while nothing on the screen changes, too.
+## What to use
 
-**Not supported:** a screen of Wayland (`Unsupported`, never a black picture), iOS, Android, the browser, and, except under macOS, the slim FFmpeg builds of [`bundled/`](../ffmpeg/bundled/README.md), which have no `libavdevice`.
+| To do this | Use |
+| --- | --- |
+| Let the user choose a device | `list` |
+| See whether the program may use it | `access` |
+| Have macOS ask the person | `ask_access` |
+| Record the screen, a camera, a microphone, or two of them together | `open`, then `Reader::read_frame`: a whole program is in [Start](#start) |
+| Record only a part of the screen, or without the mouse pointer | `x`, `y`, `width`, `height` and `cursor` of `DeviceOptions` |
+| Choose size and rate of the pictures, sample rate and channels | `DeviceOptions` |
+| Bring the sound in step with a slow camera | `DeviceOptions.audio_delay_ms` |
+| Save it as a file, or send it as a live stream | `ffmpeg::Writer::open`, `ffmpeg::Writer::open_url`: [`examples/record`](examples/record/src/main.pion) does both |
+| End a recording and keep all of it | `Reader::end_capture`, then read on until `None` |
+| Know whether pictures or sound got lost | `Reader::capture_stats` |
+| Record what the machine plays | Linux: a microphone of the list called a monitor. Elsewhere [`audio_loopback`](../audio_loopback), see [below](#what-the-machine-plays) |
+
+**Not there yet:**
+
+- A screen of Wayland: that is `Unsupported`, never a black picture
+- iOS, Android and the browser
+- Fast recording under Windows: see [How fast](#how-fast)
+- Under Linux and Windows, the slim FFmpeg builds of [`bundled/`](../ffmpeg/bundled/README.md), which have no `libavdevice`. macOS does not need it
 
 ## Start
 
 1. Install [Pion](https://github.com/AFK-surf/pion) and FFmpeg's libraries. Debian, Ubuntu: `apt install libavdevice-dev libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`. Windows: MSYS2's `mingw-w64-ucrt-x86_64-ffmpeg`, or another build that has `avdevice`. macOS: `brew install ffmpeg`. More on that, and on shipping it: [Installing and licence](../ffmpeg/README.md#installing-and-licence).
 
-2. Add both packages to your project:
+2. Make a project and add both packages. They are not in the default index, so say where they are:
 
    ```sh
+   pionc init app
+   cd app
    pionc add ffmpeg --registry https://github.com/AFK-surf/pion-native.git
    pionc add ffmpeg_devices --registry https://github.com/AFK-surf/pion-native.git
    ```
 
-3. Allow their C code, at the end of `pion.toml`:
+3. Allow their C code, at the end of `pion.toml`. Without it every build ends with `E_EXTERNAL_NATIVE_DENIED`:
 
    ```toml
    [native]
    allow_deps = ["ffmpeg", "ffmpeg_devices"]
    ```
 
-4. This records the screen and the microphone into an MP4:
+4. Put this into `src/main.pion`. It records the screen and the microphone into `screen.mp4` for 10 seconds:
 
    ```pion
+   import "ffmpeg"
+   import "ffmpeg_devices"
+
    /// The one the system prefers, else the first.
    fn preferred(kind : ffmpeg_devices::Kind) -> Result[Option[String], ffmpeg::FfmpegError] {
      let mut id : Option[String] = None
@@ -81,9 +105,66 @@ Under macOS the screen is read with `AVCaptureScreenInput`, not with the newer S
      w.finish()?
      w.close()
    }
+
+   /// `None` once the program may use such devices, else why it may not. Under macOS the person is asked first.
+   fn why_not(world : World, kind : ffmpeg_devices::Kind) -> Option[String] {
+     let before = ffmpeg_devices::access(kind)
+     // Of the screen macOS does not tell whether anybody was asked yet: it says `Denied` then, too.
+     if before == ffmpeg_devices::Access::NotAsked || before == ffmpeg_devices::Access::Denied && kind == ffmpeg_devices::Kind::Screen {
+       match ffmpeg_devices::ask_access(kind) {
+         Ok(_) => ()
+         Err(e) => return Some(e.message())
+       }
+     }
+     for _ in 0..<300 {
+       match ffmpeg_devices::access(kind) {
+         Allowed => return None
+         NotAsked => sleep_ms(world, 200) // the question is on the screen: a minute to answer it
+         Denied => return Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message()) // says where to change it
+         Unsupported => return Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE).message())
+       }
+     }
+     Some("nobody answered the question of macOS")
+   }
+
+   pub fn main(world : World) -> Int {
+     for kind in [ffmpeg_devices::Kind::Screen, ffmpeg_devices::Kind::Microphone] {
+       if let Some(why) = why_not(world, kind) {
+         io_eprintln(world, why)
+         return 1
+       }
+     }
+     match record("screen.mp4", 10) {
+       Ok(_) => 0
+       Err(e) => {
+         io_eprintln(world, e.message())
+         1
+       }
+     }
+   }
    ```
 
+5. Run it:
+
+   ```sh
+   pionc run .
+   ```
+
+   Under macOS, the first run makes the system ask whether your terminal may record the screen, and ends with the message that it may not. Say yes, start the terminal anew, since a permission for the screen only counts after that, and run it again. This time macOS asks about the microphone; recording begins once you say yes.
+
 For a live stream take `Writer::open_url` in place of `Writer::open`; the rest stays. [`examples/record`](examples/record/src/main.pion) does both, picks devices by name, and keeps the recording when a device goes away.
+
+## What reads the devices
+
+| System | Camera | Microphone | Screen |
+| --- | --- | --- | --- |
+| Linux | V4L2 | PulseAudio, and PipeWire, which answers as PulseAudio does; without either, ALSA | X11 |
+| Windows | DirectShow | DirectShow | GDI |
+| macOS | AVFoundation | AVFoundation | AVFoundation |
+
+Under Linux and Windows FFmpeg's `libavdevice` does the reading; under macOS this package reads through the system's AVFoundation itself. It is a package of its own, so that programs which only work on files need not link any of that.
+
+Under macOS the screen is read with `AVCaptureScreenInput`, not with the newer ScreenCaptureKit: no SDK up to macOS 26 marks it as deprecated, and it gives pictures while nothing on the screen changes, too.
 
 ## Choosing a device
 
@@ -98,19 +179,7 @@ For a live stream take `Writer::open_url` in place of `Writer::open`; the rest s
 
 `access` asks nobody and shows no window. `open` asks the same first, so a camera or a microphone that is switched off is an error at once, not a black or silent recording.
 
-```pion
-fn why_not(kind : ffmpeg_devices::Kind) -> Option[String] {
-  match ffmpeg_devices::access(kind) {
-    Allowed => None
-    NotAsked => match ffmpeg_devices::ask_access(kind) { // macOS shows its question; look at `access` again later
-      Ok(_) => Some("waiting for an answer")
-      Err(e) => Some(e.message())
-    }
-    Denied => Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message()) // says where to change it
-    Unsupported => Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE).message())
-  }
-}
-```
+The function `why_not` of the program [above](#start) does all that follows: it looks, has macOS ask if nobody was asked yet, waits for the answer, and gives the reason if it is no.
 
 | System | What `Denied` means |
 | --- | --- |
@@ -185,10 +254,26 @@ Windows' GDI is slow. GitHub's test machine, which has no graphics card, gave at
 
 The `ffmpeg` command gave the same there: 30 and 34 in two of these runs, as the package did. **So do not count on 60 a second in 1920x1080 on Windows**; `missing_frames` says how many were left out. A faster way (`ddagrab`, on the graphics card) is planned.
 
-## Tested
+## What was tried on which system
 
+| System | Screen | Microphone | Camera |
+| --- | --- | --- | --- |
+| macOS | On a real Mac (M5 Max), and on GitHub's virtual machines with macOS 15 and 26 | On GitHub's virtual machines only, with BlackHole in place of a microphone | Not tried |
+| Windows | On GitHub's virtual machine only | Not tried | Not tried |
+| Linux | A virtual screen only (`Xvfb`) | A virtual sound card of PulseAudio only | Not tried |
+
+- **A real Mac, by hand:** M5 Max, macOS 27, the screen in 1920x1080 at 30 pictures a second, for 10 seconds. All 302 pictures came, each at most 8 ms after its time, and it took 12 % of one core. Neither sound nor a file was part of it.
+- macOS, in CI: the screen with changing pictures, and that the microphone gives as much sound as time goes by; it hears nothing there. By hand, on GitHub's virtual machines: picture and sound together ([above](#sound-and-picture-stay-together)), and a screen that stands still for 40 seconds, which went on giving 30 pictures a second.
+- Windows, in CI: the screen.
 - Linux, in CI: a screen of `Xvfb` with changing pictures, and a PulseAudio sink with beeps; both are looked for in what `read_frame` gives. By hand: the screen, the sound server and the sink taken away during a recording.
-- Windows, in CI: the screen, on GitHub's machine.
-- macOS, in CI: the screen with changing pictures, and that the microphone gives as much sound as time goes by; it hears nothing there. By hand, on macOS 15 and 26, also on GitHub's virtual machines: picture and sound together (above), and a screen that stands still for 40 seconds, which went on giving 30 pictures a second.
 - Everywhere: made-up devices that drift, stop, hang, come late or give damaged pictures.
-- **Not tried on a real device:** cameras (V4L2, DirectShow, AVFoundation), microphones on Windows and macOS, ALSA, a real display of a Mac (Retina, turned, or more than one), and devices whose name has a colon or Chinese characters. Nobody has answered macOS's questions for permission in a test either. No machine with them was at hand.
+
+**Not tried yet**, since no machine with them was at hand:
+
+- Any camera (V4L2, DirectShow, AVFoundation)
+- A real microphone on any system; under Windows no microphone at all
+- ALSA and PipeWire
+- A display on Linux that is not a virtual one
+- On a Mac: a Retina display, a turned one, more than one, 4K, and 60 pictures a second on a real one
+- Devices whose name has a colon or Chinese characters
+- Somebody answering macOS's questions for permission

@@ -49,22 +49,33 @@ fn record(path : String, seconds : Int) -> Result[Unit, ffmpeg::FfmpegError] {
   w.close()
 }
 
-fn why_not(kind : ffmpeg_devices::Kind) -> Option[String] {
-  match ffmpeg_devices::access(kind) {
-    Allowed => None
-    NotAsked => match ffmpeg_devices::ask_access(kind) { // macOS shows its question; look at `access` again later
-      Ok(_) => Some("waiting for an answer")
-      Err(e) => Some(e.message())
+/// `None` once the program may use such devices, else why it may not. Under macOS the person is asked first.
+fn why_not(world : World, kind : ffmpeg_devices::Kind) -> Option[String] {
+  let before = ffmpeg_devices::access(kind)
+  // Of the screen macOS does not tell whether anybody was asked yet: it says `Denied` then, too.
+  if before == ffmpeg_devices::Access::NotAsked || before == ffmpeg_devices::Access::Denied && kind == ffmpeg_devices::Kind::Screen {
+    match ffmpeg_devices::ask_access(kind) {
+      Ok(_) => ()
+      Err(e) => return Some(e.message())
     }
-    Denied => Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message()) // says where to change it
-    Unsupported => Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE).message())
   }
+  for _ in 0..<300 {
+    match ffmpeg_devices::access(kind) {
+      Allowed => return None
+      NotAsked => sleep_ms(world, 200) // the question is on the screen: a minute to answer it
+      Denied => return Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message()) // says where to change it
+      Unsupported => return Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE).message())
+    }
+  }
+  Some("nobody answered the question of macOS")
 }
 
 pub fn main(world : World) -> Int {
-  if let Some(why) = why_not(ffmpeg_devices::Kind::Screen) {
-    io_eprintln(world, why)
-    return 1
+  for kind in [ffmpeg_devices::Kind::Screen, ffmpeg_devices::Kind::Microphone] {
+    if let Some(why) = why_not(world, kind) {
+      io_eprintln(world, why)
+      return 1
+    }
   }
   match record("screen.mp4", 10) {
     Ok(_) => 0

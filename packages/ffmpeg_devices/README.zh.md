@@ -2,41 +2,65 @@
 
 [English](README.md) · [完整接口清单：每个类型和函数的签名与说明（英文）](API.md)
 
-配合 [`ffmpeg`](../ffmpeg/README.zh.md) 录摄像头、麦克风和屏幕：列出有哪些设备，查程序有没有权限用，把一路画面和一路声音放在同一条时间线上打开。`open` 返回的就是普通的 `ffmpeg::Reader`，后面的事和处理文件完全一样：加滤镜、编码成文件、推直播。
+在 Linux、Windows 和 macOS 上录摄像头、麦克风和屏幕。录到以后的事，交给 [`ffmpeg`](../ffmpeg/README.zh.md)。
 
-在 Linux 和 Windows 上，读设备的是 FFmpeg 的 `libavdevice` 库；在 macOS 上，这个包自己用系统的 AVFoundation 读。单独做成一个包，是为了让只处理文件的程序不必链接这些。
+- **看有什么**：列出摄像头、麦克风和屏幕，带着人能看懂的名字。
+- **管权限**：查程序有没有权限用；在 macOS 上，还能让系统弹窗去问人。
+- **录**：录一个摄像头或屏幕，录一个麦克风，或者画面和声音一起录。录得再久，声音也不会和画面慢慢错开。
+- **录到的随你用**：`open` 返回的就是普通的 `ffmpeg::Reader`，加滤镜、存成文件、推直播，都和处理视频文件一样。
+- **丢了会告诉你**：程序太慢、设备漏给，少了多少画面和声音，都有计数。
 
-| 系统 | 摄像头 | 麦克风 | 屏幕 |
-| --- | --- | --- | --- |
-| Linux | V4L2 | PulseAudio；PipeWire 兼容 PulseAudio，也能用；两个都没有时用 ALSA | X11 |
-| Windows | DirectShow | DirectShow | GDI |
-| macOS | AVFoundation | AVFoundation | AVFoundation |
+**打算正式用之前先看这里：** 摄像头还一次都没试过，真的麦克风也没试过。哪个系统上试过什么，见[哪些平台真机试过](#哪些平台真机试过)。
 
-macOS 上录屏用的是 `AVCaptureScreenInput`，不是更新的 ScreenCaptureKit：到 macOS 26 为止，SDK 都没有把它标为弃用，而且屏幕上没有变化时，它也照样给画面。
+## 想做什么，用哪个
 
-**不支持：** Wayland 的屏幕（返回 `Unsupported`，绝不会给你黑屏）、iOS、Android、浏览器，以及 [`bundled/`](../ffmpeg/bundled/README.md)（英文）里精简的 FFmpeg，那里面没有 `libavdevice`（macOS 不需要它，所以在 macOS 上可以用）。
+| 想做什么 | 用哪个 |
+| --- | --- |
+| 让用户挑一个设备 | `list` |
+| 查程序有没有权限用 | `access` |
+| 让 macOS 弹窗去问人 | `ask_access` |
+| 录屏幕、摄像头、麦克风，或者画面和声音一起录 | `open`，再用 `Reader::read_frame`，完整的程序见[从这里开始](#从这里开始) |
+| 只录屏幕的一部分，或者不录鼠标指针 | `DeviceOptions` 的 `x`、`y`、`width`、`height` 和 `cursor` |
+| 指定画面的尺寸和帧率、声音的采样率和声道数 | `DeviceOptions` |
+| 摄像头比声音慢，把两边对齐 | `DeviceOptions.audio_delay_ms` |
+| 存成文件，或者推直播 | `ffmpeg::Writer::open`、`ffmpeg::Writer::open_url`，两样都有的程序见 [`examples/record`](examples/record/src/main.pion) |
+| 结束录制，一点也不丢 | `Reader::end_capture`，再一直读到 `None` |
+| 查有没有丢画面、丢声音 | `Reader::capture_stats` |
+| 录电脑正在放的声音 | Linux：麦克风列表里叫 monitor 的那个。其他系统：[`audio_loopback`](../audio_loopback)（英文），见[下面](#录电脑正在放的声音) |
+
+**还没有的**：
+
+- Wayland 的屏幕：返回 `Unsupported`，绝不会给你黑屏
+- iOS、Android 和浏览器
+- 在 Windows 上快速录屏：见[有多快](#有多快)
+- 在 Linux 和 Windows 上，不能配 [`bundled/`](../ffmpeg/bundled/README.md)（英文）里精简的 FFmpeg，那里面没有 `libavdevice`。macOS 不需要它，所以可以配
 
 ## 从这里开始
 
 1. 先装好 [Pion](https://github.com/AFK-surf/pion) 和 FFmpeg 的库。Debian、Ubuntu：`apt install libavdevice-dev libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`。Windows：MSYS2 的 `mingw-w64-ucrt-x86_64-ffmpeg`，或者别的带 `avdevice` 的版本。macOS：`brew install ffmpeg`。怎么装、怎么随程序自带一份，详见[安装和许可证](../ffmpeg/README.zh.md#安装和许可证)。
 
-2. 在项目里加上这两个包：
+2. 建一个项目，加上这两个包。它们不在默认的包索引里，所以要写明从哪里取：
 
    ```sh
+   pionc init app
+   cd app
    pionc add ffmpeg --registry https://github.com/AFK-surf/pion-native.git
    pionc add ffmpeg_devices --registry https://github.com/AFK-surf/pion-native.git
    ```
 
-3. 允许它们编译自带的 C 代码，加到 `pion.toml` 末尾：
+3. 允许它们编译自带的 C 代码：把下面这段加到 `pion.toml` 末尾。不加的话，每次构建都会以 `E_EXTERNAL_NATIVE_DENIED` 结束。
 
    ```toml
    [native]
    allow_deps = ["ffmpeg", "ffmpeg_devices"]
    ```
 
-4. 下面这段把屏幕和麦克风录成 MP4：
+4. 把下面的程序放进 `src/main.pion`。它把屏幕和麦克风录 10 秒，存成 `screen.mp4`：
 
    ```pion
+   import "ffmpeg"
+   import "ffmpeg_devices"
+
    /// The one the system prefers, else the first.
    fn preferred(kind : ffmpeg_devices::Kind) -> Result[Option[String], ffmpeg::FfmpegError] {
      let mut id : Option[String] = None
@@ -81,9 +105,66 @@ macOS 上录屏用的是 `AVCaptureScreenInput`，不是更新的 ScreenCaptureK
      w.finish()?
      w.close()
    }
+
+   /// `None` once the program may use such devices, else why it may not. Under macOS the person is asked first.
+   fn why_not(world : World, kind : ffmpeg_devices::Kind) -> Option[String] {
+     let before = ffmpeg_devices::access(kind)
+     // Of the screen macOS does not tell whether anybody was asked yet: it says `Denied` then, too.
+     if before == ffmpeg_devices::Access::NotAsked || before == ffmpeg_devices::Access::Denied && kind == ffmpeg_devices::Kind::Screen {
+       match ffmpeg_devices::ask_access(kind) {
+         Ok(_) => ()
+         Err(e) => return Some(e.message())
+       }
+     }
+     for _ in 0..<300 {
+       match ffmpeg_devices::access(kind) {
+         Allowed => return None
+         NotAsked => sleep_ms(world, 200) // the question is on the screen: a minute to answer it
+         Denied => return Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message()) // says where to change it
+         Unsupported => return Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE).message())
+       }
+     }
+     Some("nobody answered the question of macOS")
+   }
+
+   pub fn main(world : World) -> Int {
+     for kind in [ffmpeg_devices::Kind::Screen, ffmpeg_devices::Kind::Microphone] {
+       if let Some(why) = why_not(world, kind) {
+         io_eprintln(world, why)
+         return 1
+       }
+     }
+     match record("screen.mp4", 10) {
+       Ok(_) => 0
+       Err(e) => {
+         io_eprintln(world, e.message())
+         1
+       }
+     }
+   }
    ```
 
+5. 运行：
+
+   ```sh
+   pionc run .
+   ```
+
+   在 macOS 上，第一次运行时，系统会问能不能让你用的那个终端录屏幕，程序说一声没有权限就结束了。允许以后，重开终端，再运行一次：屏幕的权限要重新启动才生效。这一次系统会问麦克风，允许了就开始录。
+
 要推直播，把 `Writer::open` 换成 `Writer::open_url`，其余不变。[`examples/record`](examples/record/src/main.pion) 两样都会，还能按名字选设备；录到一半设备没了，已经录到的也会保留。
+
+## 靠什么读设备
+
+| 系统 | 摄像头 | 麦克风 | 屏幕 |
+| --- | --- | --- | --- |
+| Linux | V4L2 | PulseAudio；PipeWire 兼容 PulseAudio；两个都没有时用 ALSA | X11 |
+| Windows | DirectShow | DirectShow | GDI |
+| macOS | AVFoundation | AVFoundation | AVFoundation |
+
+在 Linux 和 Windows 上，读设备的是 FFmpeg 的 `libavdevice` 库；在 macOS 上，这个包自己用系统的 AVFoundation 读。单独做成一个包，是为了让只处理文件的程序不必链接这些。
+
+macOS 上录屏用的是 `AVCaptureScreenInput`，不是更新的 ScreenCaptureKit：到 macOS 26 为止，SDK 都没有把它标为弃用，而且屏幕上没有变化时，它也照样给画面。
 
 ## 选设备
 
@@ -98,19 +179,7 @@ macOS 上录屏用的是 `AVCaptureScreenInput`，不是更新的 ScreenCaptureK
 
 `access` 只是查，不弹窗，也不问人。`open` 会先做同样的检查，所以摄像头或麦克风被关掉时，马上就报错，不会录出黑屏或者没有声音的文件。
 
-```pion
-fn why_not(kind : ffmpeg_devices::Kind) -> Option[String] {
-  match ffmpeg_devices::access(kind) {
-    Allowed => None
-    NotAsked => match ffmpeg_devices::ask_access(kind) { // macOS shows its question; look at `access` again later
-      Ok(_) => Some("waiting for an answer")
-      Err(e) => Some(e.message())
-    }
-    Denied => Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message()) // says where to change it
-    Unsupported => Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE).message())
-  }
-}
-```
+[上面](#从这里开始)那个程序里的 `why_not` 把下面这些都做了：先查；没问过就让 macOS 去问，等人回答；不行就说出原因。
 
 | 系统 | `Denied` 是什么意思 |
 | --- | --- |
@@ -185,10 +254,26 @@ Windows 的 GDI 很慢。GitHub 的测试机器没有显卡，跑了几次，最
 
 `ffmpeg` 命令也一样：其中两次是 30 和 34，和这个包相同。**所以在 Windows 上录 1920x1080，不要指望每秒 60 张**；少了多少张，看 `missing_frames`。更快的办法（`ddagrab`，在显卡上做）计划以后加。
 
-## 测过什么
+## 哪些平台真机试过
 
+| 系统 | 屏幕 | 麦克风 | 摄像头 |
+| --- | --- | --- | --- |
+| macOS | 真的 Mac（M5 Max）上试过；GitHub 的虚拟机上也试过，macOS 15 和 26 | 只在 GitHub 的虚拟机上试过，用 BlackHole 代替麦克风 | 没试过 |
+| Windows | 只在 GitHub 的虚拟机上试过 | 没试过 | 没试过 |
+| Linux | 只试过虚拟的屏幕（`Xvfb`） | 只试过 PulseAudio 的虚拟声卡 | 没试过 |
+
+- **真的 Mac，手工测的：** M5 Max，macOS 27，屏幕 1920x1080，每秒 30 张，录 10 秒。302 张一张没丢，每张最多晚 8 毫秒，用了一个 CPU 核的 12%。这次没有录声音，也没有写文件。
+- macOS，在 CI 里：屏幕上不断换画面，再检查麦克风给出的声音和经过的时间一样长；那里的麦克风什么也听不到。在 GitHub 的虚拟机上手工测过：声音和画面对齐（[见上面](#声音和画面对齐)），以及屏幕 40 秒没有变化，它照样每秒给 30 张。
+- Windows，在 CI 里：屏幕。
 - Linux，在 CI 里：`Xvfb` 的屏幕上不断换画面，PulseAudio 里放提示音，再到 `read_frame` 给出的内容里去找这两样。手工测过：录制当中关掉屏幕、关掉声音服务、卸掉虚拟声卡。
-- Windows，在 CI 里：GitHub 那台机器的屏幕。
-- macOS，在 CI 里：屏幕上不断换画面，再检查麦克风给出的声音和经过的时间一样长；那里的麦克风什么也听不到。手工测过（macOS 15 和 26，也是 GitHub 的虚拟机）：声音和画面对齐（见上面），以及屏幕 40 秒没有变化，它照样每秒给 30 张。
 - 所有系统：用假设备模拟时钟不准、中途停止、卡死、来得晚、画面损坏。
-- **没在真设备上试过：** 摄像头（V4L2、DirectShow、AVFoundation）、Windows 和 macOS 的麦克风、ALSA、Mac 的真实显示器（Retina 屏、转了方向的、接了不止一台的），以及名字里带冒号或中文的设备。macOS 询问权限的弹窗，测试里也没有人点过。手边没有这样的机器。
+
+**还没试过的**，因为手边没有这样的机器：
+
+- 任何摄像头（V4L2、DirectShow、AVFoundation）
+- 任何系统上的真麦克风；Windows 上连虚拟的也没试过
+- ALSA 和 PipeWire
+- Linux 上真的显示器
+- Mac 上的 Retina 屏、转了方向的屏、接了不止一台、4K，以及真机上每秒 60 张
+- 名字里带冒号或中文的设备
+- macOS 询问权限的弹窗，还没有人真的点过

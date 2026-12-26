@@ -3051,3 +3051,45 @@ test "B-frame long-GOP stall lands on due keyframe (MP4 and MPEG-TS)" {
     assert_true(wait_workers_zero(2000))
   }
 }
+
+test "picture_imm returns zero-copy ImmBytes matching picture()" {
+  let media = make_encoded_pcm_mkv(1, 1, 10)
+  let s1 = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let p1 = ok_pl(Player::open_bytes(media, PlayerOptions::{ ..player_options(), audio_sink: Some(s1) }), "open p1")
+  let f1 = match wait_first_picture(p1, 2000) {
+    Some(f) => f
+    None => panic("missing first picture from picture()")
+  }
+  p1.close()
+
+  let s2 = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let p2 = ok_pl(Player::open_bytes(media, PlayerOptions::{ ..player_options(), audio_sink: Some(s2) }), "open p2")
+  let mut got : Option[Picture] = None
+  let dl = mono_us() + 2000000L
+  while mono_us() < dl {
+    match p2.picture_imm() {
+      PictureImmResult::New(pic) => {
+        got = Some(pic)
+        break
+      }
+      _ => unsafe { pion_ffmpeg_player_sleep_ms(5) }
+    }
+  }
+  let pic = match got {
+    Some(pic) => pic
+    None => panic("missing first picture from picture_imm()")
+  }
+  assert_eq(pic.pts_us, f1.pts_us)
+  assert_eq(pic.duration_us, f1.duration_us)
+  assert_eq(pic.width, f1.width)
+  assert_eq(pic.height, f1.height)
+  assert_eq(pic.rgba.length(), f1.rgba.length())
+  for i in 0..<f1.rgba.length() {
+    assert_eq(pic.rgba[i], f1.rgba[i])
+  }
+  // Subsequent poll while paused returns Unchanged.
+  assert_true(p2.picture_imm() is PictureImmResult::Unchanged)
+  p2.close()
+  assert_true(p2.picture_imm() is PictureImmResult::Empty)
+  assert_true(wait_workers_zero(2000))
+}

@@ -79,9 +79,9 @@ First, once for each computer. FFmpeg's libraries have to be there to build and 
      let mut sum = 0L
      let mut most = 0L
      while true {
-       match p.picture() {
+       match p.picture_imm() {
          New(f) => {
-           // Here a window hands `f.rgba` (f.width x f.height) to the graphics card.
+           // Here a window hands `f.rgba` (`ImmBytes`, f.width x f.height) to the graphics card.
            let late = p.state().position_us - f.pts_us // how far the sound is ahead of this picture
            if pictures > 0 { // the first one is shown before the sound begins
              sum = sum + late
@@ -158,7 +158,7 @@ A program that ships its own FFmpeg, so that its users install nothing: see [Ins
 
 ## In a window
 
-Call `picture` each time the window draws, and hand `f.rgba` to the graphics card when it is `New`. It never waits, so it can be called in the window's own thread. All other calls there are the same.
+Call `picture_imm` each time the window draws, and hand `f.rgba` (`ImmBytes`, zero-copy from the decode queue) to the graphics card when it is `New` (use `picture` only when a caller needs mutable `Bytes`). It never waits, so it can be called in the window's own thread. All other calls there are the same.
 
 - **What comes late is left out.** When video decoding or colour conversion is slower than real-time (or the window stopped calling `picture` while hidden), overdue frames are skipped before colour conversion, non-reference frames are discarded when lagging past 300 ms, and seekable inputs (`File` / `Bytes`) jump forward to the latest due keyframe when lagging past 600 ms (never jumping into the future, keeping audio uninterrupted and lag bounded to roughly one GOP; `Feed` uses non-reference discard and pre-conversion skip). Skipped frames are counted in `dropped_frames`, and the final video frame before EOF is always preserved.
 - **When data runs short**, `status` is `Buffering` and resumes once 150 ms are buffered (`buffer_high_ms`). When audio is present, `Buffering` is driven by the audio buffer alone so slow video never stalls sound; streaming video-only (`Feed` / `Stream`) still enters `Buffering` on video underrun.

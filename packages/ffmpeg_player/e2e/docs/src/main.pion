@@ -8,9 +8,9 @@ fn play(world : World, path : String) -> Result[Unit, ffmpeg_player::PlayerError
   let mut sum = 0L
   let mut most = 0L
   while true {
-    match p.picture() {
+    match p.picture_imm() {
       New(f) => {
-        // Here a window hands `f.rgba` (f.width x f.height) to the graphics card.
+        // Here a window hands `f.rgba` (`ImmBytes`, f.width x f.height) to the graphics card.
         let late = p.state().position_us - f.pts_us // how far the sound is ahead of this picture
         if pictures > 0 { // the first one is shown before the sound begins
           sum = sum + late

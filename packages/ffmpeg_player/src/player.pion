@@ -74,6 +74,27 @@ pub enum PictureResult {
   Empty
 }
 
+/// Zero-copy decoded video picture returned by `Player::picture_imm()`.
+/// `rgba` is a reference-counted `ImmBytes` handed straight from the decode queue
+/// without copying the frame buffer on the caller's thread.
+pub val struct Picture {
+  pub pts_us : Int64
+  pub duration_us : Int64
+  pub width : Int
+  pub height : Int
+  pub rgba : ImmBytes
+}
+
+/// Result of `Player::picture_imm()`.
+pub enum PictureImmResult {
+  /// A new picture should be displayed now (zero-copy `ImmBytes`).
+  New(Picture)
+  /// Keep showing the previous picture.
+  Unchanged
+  /// No picture has been decoded yet (or the input has no video track).
+  Empty
+}
+
 /// Configuration for opening a `Player`.
 pub val struct PlayerOptions {
   /// Target video dimensions; 0 keeps the source size.
@@ -194,6 +215,16 @@ fn QueuedVideo::to_frame(self : QueuedVideo) -> ffmpeg::VideoFrame {
     width: self.width,
     height: self.height,
     rgba: self.rgba.to_bytes(),
+  }
+}
+
+fn QueuedVideo::to_picture(self : QueuedVideo) -> Picture {
+  Picture::{
+    pts_us: self.pts_us,
+    duration_us: self.duration_us,
+    width: self.width,
+    height: self.height,
+    rgba: self.rgba,
   }
 }
 
@@ -3038,9 +3069,8 @@ pub fn Player::select_subtitles(self : Player, stream_index : Option[Int]) -> Re
   res
 }
 
-/// Poll for the picture to display now (or at `at_mono_us`, e.g. the next vsync).
-/// Never blocks on decoding or I/O.
-pub fn Player::picture(self : Player, at_mono_us : Option[Int64] = None) -> PictureResult {
+/// Internal shared implementation for `Player::picture()` and `Player::picture_imm()`.
+fn Player::pop_picture(self : Player, at_mono_us : Option[Int64]) -> (Int, Option[QueuedVideo]) {
   let clk = match self.sink.clock() {
     Ok(c) => Some(c)
     Err(_) => None
@@ -3122,10 +3152,26 @@ pub fn Player::picture(self : Player, at_mono_us : Option[Int64] = None) -> Pict
   if should_ring {
     let _ = self.bell.ring()
   }
-  match (kind, popped) {
+  (kind, popped)
+}
+
+/// Poll for the picture to display now (or at `at_mono_us`, e.g. the next vsync).
+/// Never blocks on decoding or I/O. Prefer `picture_imm()` to avoid copying `rgba` on the caller's thread.
+pub fn Player::picture(self : Player, at_mono_us : Option[Int64] = None) -> PictureResult {
+  match self.pop_picture(at_mono_us) {
     (2, Some(qv)) => PictureResult::New(qv.to_frame())
     (1, _) => PictureResult::Unchanged
     _ => PictureResult::Empty
+  }
+}
+
+/// Zero-copy variant of `Player::picture()`, returning `Picture` with `rgba : ImmBytes`
+/// directly from the decode queue without a per-frame memcpy. Never blocks on decoding or I/O.
+pub fn Player::picture_imm(self : Player, at_mono_us : Option[Int64] = None) -> PictureImmResult {
+  match self.pop_picture(at_mono_us) {
+    (2, Some(qv)) => PictureImmResult::New(qv.to_picture())
+    (1, _) => PictureImmResult::Unchanged
+    _ => PictureImmResult::Empty
   }
 }
 

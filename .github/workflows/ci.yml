@@ -130,15 +130,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" sh scripts/c-passes.sh
 
-      # It goes on in the background too, once the packages are there; scripts/ci-tests.sh waits for its end.
+      # Zero-apt packages (including udp and aio) start immediately; the rest wait inside c-suite.sh for packages.rc.
       - name: Start the C sanitizer suite
         run: |
           cd "$RUNNER_TEMP/ci-tests"
           (
-            while [ ! -e packages.rc ]; do sleep 0.2; done
-            rc=$(cat packages.rc)
-            [ "$rc" != 0 ] || PION_GPU_REQUIRE_DEVICE=1 PION_AIO_REQUIRE_URING=1 \
+            rc=0
+            PION_GPU_REQUIRE_DEVICE=1 PION_AIO_REQUIRE_URING=1 \
               C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" C_SUITE_UDP_DONE="$RUNNER_TEMP/ci-tests/c-suite-udp.done" \
+              C_SUITE_WAIT_PACKAGES="$RUNNER_TEMP/ci-tests/packages.rc" \
               sh "$GITHUB_WORKSPACE/scripts/c-suite.sh" || rc=$?
             echo "$rc" >c-suite.rc.part
             mv c-suite.rc.part c-suite.rc

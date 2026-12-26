@@ -62,7 +62,7 @@
 
 **还没有的**（标着「在做」的已经在写）：
 
-- 流畅地播放 4K 和 HDR（在做）：放视频用 [`ffmpeg_player`](../ffmpeg_player/README.zh.md)，但 4K 和 HDR 现在放不顺，在修
+- 在 Linux 和 Windows 上流畅地播放 4K 和 HDR（在做）：[`ffmpeg_player`](../ffmpeg_player/README.zh.md#4k-和-hdr画面留在显存里) 现在只有在 macOS 上放得顺
 - 画面全程留在显卡上：解码、缩放、编码之间不拷回内存
 - 其他数据轨：相机记录的位置和传感器数据（GoPro 的 `gpmd`）、KLV。现在既不能读，也不会复制
 

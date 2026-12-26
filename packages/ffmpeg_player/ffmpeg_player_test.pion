@@ -2073,6 +2073,7 @@ fn run_timed_audio_ranges(ranges_ms : Array[(Int, Int)], init_reset_us : Option[
       audio_last_pts_us: 0L,
       audio_written_any: false,
       shown_any: true,
+      shown_on_surface: false,
       last_shown_pts_us: 0L,
       last_video_shown_mono_us: 0L,
       dropped_frames: 0L,
@@ -2233,6 +2234,7 @@ test "real playback audio-content alignment: continuous file, 3s hole, 2s late s
       audio_last_pts_us: 0L,
       audio_written_any: false,
       shown_any: true,
+      shown_on_surface: false,
       last_shown_pts_us: 0L,
       last_video_shown_mono_us: 0L,
       dropped_frames: 0L,
@@ -2297,10 +2299,16 @@ fn ebml_vint(b : Bytes, pos : Int) -> (Int, Int) {
   (v, len)
 }
 
-/// Build an MKV in memory where video starts at 0 s and audio starts at `audio_delay_ms` (e.g. 2000 ms),
-/// by replacing audio SimpleBlocks (`0xA3`, track 2 = `0x82`) before `audio_delay_ms` with EBML Void (`0xEC`).
+/// Build an MKV in memory where video starts at 0 s and audio starts at `audio_delay_ms` (e.g. 2000 ms).
 fn make_late_audio_mkv(audio_delay_ms : Int) -> Bytes {
   let b = make_encoded_pcm_mkv(4, 4, 10)
+  silence_before(b, audio_delay_ms)
+  b
+}
+
+/// Take the audio before `audio_delay_ms` out of the MKV `b`, in place, by replacing audio SimpleBlocks (`0xA3`,
+/// track 2 = `0x82`) with EBML Void (`0xEC`).
+fn silence_before(b : Bytes, audio_delay_ms : Int) -> Unit {
   let n = b.length()
   let mut i = 0
   let mut cluster_ms = 0
@@ -2361,7 +2369,6 @@ fn make_late_audio_mkv(audio_delay_ms : Int) -> Bytes {
     i = i + 1
   }
   assert_true(voided > 50)
-  b
 }
 
 test "late-starting audio (2s) starts at 0s with leading silence on both Bytes and Feed" {
@@ -2540,6 +2547,7 @@ test "audio sink stays paused while seek is in flight" {
     audio_last_pts_us: 0L,
     audio_written_any: false,
     shown_any: true,
+    shown_on_surface: false,
     last_shown_pts_us: 0L,
     last_video_shown_mono_us: 0L,
     dropped_frames: 0L,
@@ -2733,6 +2741,7 @@ test "late video skip threshold rules, anti-freeze 250ms, and scoped Buffering" 
       audio_last_pts_us: 800000L,
       audio_written_any: has_a,
       shown_any: true,
+      shown_on_surface: false,
       last_shown_pts_us: 400000L,
       last_video_shown_mono_us: 1000000L,
       dropped_frames: 0L,

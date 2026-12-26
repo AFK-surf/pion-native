@@ -7,6 +7,8 @@
 ///| - Audio is the master clock (via `AudioClock.position_frames` / `position_at`); video-only
 ///|   inputs fall back to the monotonic system clock.
 ///| - `picture()`, `subtitle()`, `state()`, `seek()`, and `close()` never block on decoding or I/O.
+///| - With `PlayerOptions.surfaces` pictures stay in the memory of the video hardware on their way to the screen
+///|   (`picture_decoded()`), neither copied nor converted.
 
 import "audio_out"
 import "ffmpeg"
@@ -61,6 +63,9 @@ pub val struct PlayerState {
   pub no_audio_device : Bool
   pub dropped_frames : Int64
   pub repeated_frames : Int64
+  /// Whether the picture handed out last had stayed in the memory of the video hardware (`PlayerOptions.surfaces`). `false` for
+  /// one in RGBA, and before the first.
+  pub on_surface : Bool
   pub error : Option[PlayerError]
 }
 
@@ -95,6 +100,19 @@ pub enum PictureImmResult {
   Empty
 }
 
+/// Result of `Player::picture_decoded()`.
+pub enum PictureDecodedResult {
+  /// A new picture to show now, still in the memory of the video hardware. It is the caller's: **close it** once it was
+  /// handed on.
+  Surface(ffmpeg::Surface)
+  /// A new picture to show now that could not stay there, as `picture_imm()` gives it.
+  Rgba(Picture)
+  /// Keep showing the previous picture.
+  Unchanged
+  /// No picture has been decoded yet (or the input has no video track).
+  Empty
+}
+
 /// Configuration for opening a `Player`.
 pub val struct PlayerOptions {
   /// Target video dimensions; 0 keeps the source size.
@@ -104,6 +122,10 @@ pub val struct PlayerOptions {
   pub upright : Bool
   pub hdr : ffmpeg::Hdr
   pub hardware : ffmpeg::Hardware
+  /// Let pictures stay in the memory of the video hardware where they can, for `Player::picture_decoded()`. `upright` and `hdr`
+  /// say nothing about those: they come as the film has them. Not together with `width`, `height` or `Hardware::Off`
+  /// (`BadArg`). Default `false`. A `Stream` gives RGBA either way.
+  pub surfaces : Bool
   /// Output audio sample rate and channel count (0 = source default, fallback 48000 Hz stereo).
   pub sample_rate : Int
   pub channels : Int
@@ -114,6 +136,7 @@ pub val struct PlayerOptions {
   /// Leave `Buffering` once buffered media reaches this (ms) or EOF.
   pub buffer_high_ms : Int
   /// Maximum memory (bytes) for dynamic video queue expansion on single-reader sources (Feed/Stream).
+  /// A picture in the memory of the video hardware counts 3 bytes a pixel, what it takes with 10 bits a colour.
   pub max_video_queue_bytes : Int64
   /// Optional caller-provided `audio_out::AudioOut` (e.g. `AudioOut::open_fake` for tests).
   pub audio_out : Option[audio_out::AudioOut]
@@ -128,6 +151,7 @@ pub fn player_options() -> PlayerOptions {
     upright: true,
     hdr: ffmpeg::Hdr::ToSdr,
     hardware: ffmpeg::Hardware::Auto,
+    surfaces: false,
     sample_rate: 48000,
     channels: 2,
     audio_buffer_ms: 40,
@@ -146,6 +170,7 @@ val struct PlayerConfig {
   upright : Bool
   hdr : ffmpeg::Hdr
   hardware : ffmpeg::Hardware
+  surfaces : Bool
   sample_rate : Int
   channels : Int
   audio_buffer_ms : Int
@@ -161,6 +186,7 @@ fn config_of(o : PlayerOptions) -> PlayerConfig {
     upright: o.upright,
     hdr: o.hdr,
     hardware: o.hardware,
+    surfaces: o.surfaces,
     sample_rate: o.sample_rate,
     channels: o.channels,
     audio_buffer_ms: o.audio_buffer_ms,
@@ -168,6 +194,24 @@ fn config_of(o : PlayerOptions) -> PlayerConfig {
     buffer_high_ms: o.buffer_high_ms,
     max_video_queue_bytes: o.max_video_queue_bytes,
   }
+}
+
+/// What a reader may keep on the card at once: all that `ffmpeg` allows.
+let SURFACES_MOST : Int = 64
+
+/// How many of them wait in the queue; the rest are the program's. Only a `Feed` goes beyond, until it has a second of sound.
+let SURFACES_QUEUED : Int = 32
+
+/// Refuses what cannot go together.
+fn check_options(o : PlayerOptions) -> Result[Unit, PlayerError] {
+  if o.surfaces && (o.width != 0 || o.height != 0 || o.hardware is ffmpeg::Hardware::Off) {
+    return Err(PlayerError::BadArg)
+  }
+  Ok(())
+}
+
+fn surfaces_of(o : PlayerOptions) -> Int {
+  if o.surfaces { SURFACES_MOST } else { 0 }
 }
 
 /// Maps audio device frame numbers from `start_frame` onwards to media time at `rate`.
@@ -185,47 +229,92 @@ enum PlayerSource {
   Stream
 }
 
-/// Queued decoded video frame with its seek generation (Send via ImmBytes).
+/// Queued decoded video frame with its seek generation (Send via ImmBytes). With `surface` it lies in the memory of the video
+/// hardware, `rgba` is empty, and whoever has it last closes it: every way out of the queue is `take_picture` or
+/// `drop_pictures`, and what is not handed on goes through `discard`.
 val struct QueuedVideo {
   pts_us : Int64
   duration_us : Int64
   width : Int
   height : Int
   rgba : ImmBytes
+  surface : Option[ffmpeg::Surface]
+  /// What it takes of `max_video_queue_bytes`.
+  bytes : Int64
   seek_gen : Int64
   is_preview : Bool
 }
 
 fn QueuedVideo::from_frame(vf : ffmpeg::VideoFrame, seek_gen : Int64, is_preview : Bool) -> QueuedVideo {
+  let rgba = vf.rgba.take_imm()
   QueuedVideo::{
     pts_us: vf.pts_us,
     duration_us: vf.duration_us,
     width: vf.width,
     height: vf.height,
-    rgba: vf.rgba.take_imm(),
+    rgba: rgba,
+    surface: None,
+    bytes: rgba.length().to_int64(),
     seek_gen: seek_gen,
     is_preview: is_preview,
   }
 }
 
-fn QueuedVideo::to_frame(self : QueuedVideo) -> ffmpeg::VideoFrame {
-  ffmpeg::VideoFrame::{
+fn QueuedVideo::from_surface(s : ffmpeg::Surface, seek_gen : Int64, is_preview : Bool) -> QueuedVideo {
+  QueuedVideo::{
+    pts_us: s.pts_us,
+    duration_us: s.duration_us,
+    width: s.width,
+    height: s.height,
+    rgba: Bytes::new(0).take_imm(),
+    surface: Some(s),
+    bytes: s.width.to_int64() * s.height.to_int64() * 3L,
+    seek_gen: seek_gen,
+    is_preview: is_preview,
+  }
+}
+
+/// Nobody will see it.
+fn QueuedVideo::discard(self : QueuedVideo) -> Unit {
+  if let Some(s) = self.surface {
+    let _ = s.close()
+  }
+}
+
+/// In RGBA. One on the card is converted here and closed. `None` when that fails.
+fn QueuedVideo::to_frame(self : QueuedVideo) -> Option[ffmpeg::VideoFrame] {
+  if let Some(s) = self.surface {
+    let made = s.rgba()
+    let _ = s.close()
+    return match made {
+      Ok(f) => Some(f)
+      Err(_) => None
+    }
+  }
+  Some(ffmpeg::VideoFrame::{
     pts_us: self.pts_us,
     duration_us: self.duration_us,
     width: self.width,
     height: self.height,
     rgba: self.rgba.to_bytes(),
-  }
+  })
 }
 
-fn QueuedVideo::to_picture(self : QueuedVideo) -> Picture {
-  Picture::{
+/// `to_frame`, without a copy of what is RGBA already.
+fn QueuedVideo::to_picture(self : QueuedVideo) -> Option[Picture] {
+  if self.surface is Some(_) {
+    return match self.to_frame() {
+      Some(f) => QueuedVideo::from_frame(f, self.seek_gen, self.is_preview).to_picture()
+      None => None
+    }
+  }
+  Some(Picture::{
     pts_us: self.pts_us,
     duration_us: self.duration_us,
     width: self.width,
     height: self.height,
     rgba: self.rgba,
-  }
+  })
 }
 
 /// Queued decoded audio frame (Send via ImmBytes; used in single-reader Feed/Stream mode).
@@ -332,6 +421,7 @@ struct PlayerCore {
 
   // Presentation & counters
   mut shown_any : Bool
+  mut shown_on_surface : Bool
   mut last_shown_pts_us : Int64
   mut last_video_shown_mono_us : Int64
   mut dropped_frames : Int64
@@ -476,9 +566,54 @@ fn PlayerCore::clock_us(
   }
 }
 
+fn PlayerCore::queue_picture(self : PlayerCore, q : QueuedVideo) -> Unit {
+  self.video_q.push(q)
+  self.video_q_bytes = self.video_q_bytes + q.bytes
+}
+
+/// Takes the first queued picture out.
+fn PlayerCore::take_picture(self : PlayerCore) -> QueuedVideo {
+  let q = self.video_q.remove(0)
+  self.video_q_bytes = (self.video_q_bytes - q.bytes).max(0L)
+  q
+}
+
+/// Empties the queue.
+fn PlayerCore::drop_pictures(self : PlayerCore) -> Unit {
+  for q in self.video_q {
+    q.discard()
+  }
+  self.video_q.clear()
+  self.video_q_bytes = 0L
+}
+
+/// Where in the queue the last picture lies that is on the card.
+fn PlayerCore::last_surface(self : PlayerCore) -> Option[Int] {
+  let mut i = self.video_q.length() - 1
+  while i >= 0 {
+    if self.video_q[i].surface is Some(_) {
+      return Some(i)
+    }
+    i = i - 1
+  }
+  None
+}
+
+/// How many pictures in the queue are on the card.
+fn PlayerCore::surfaces_queued(self : PlayerCore) -> Int {
+  let mut n = 0
+  for q in self.video_q {
+    if q.surface is Some(_) {
+      n = n + 1
+    }
+  }
+  n
+}
+
 /// Whether the video queue has hit its hard capacity (frame cap or byte cap).
 fn PlayerCore::video_q_at_cap(self : PlayerCore) -> Bool {
-  self.video_q.length() >= 64 || (self.video_q.length() >= 2 && self.video_q_bytes >= self.config.max_video_queue_bytes)
+  let most = if self.config.surfaces { SURFACES_QUEUED } else { 64 }
+  self.video_q.length() >= most || (self.video_q.length() >= 2 && self.video_q_bytes >= self.config.max_video_queue_bytes)
 }
 
 /// Whether the video worker should pause reading ahead.
@@ -1184,13 +1319,13 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
   let mut cached_bytes_kfs : Option[Array[Int64]] = None
   let mut jump_from_pts : Option[Int64] = None
   while true {
-    let (closed, failed, want_seek, q_enough, video_eof) = core.with_lock(fn(c) {
+    let (closed, failed, want_seek, q_enough, video_eof, on_card) = core.with_lock(fn(c) {
       let ws = if c.seek_gen != my_seek_gen {
         Some((c.seek_gen, c.pending_seek_us.unwrap_or(0L)))
       } else {
         None
       }
-      (c.closed, c.failed is Some(_), ws, c.video_q_enough(), c.video_eof)
+      (c.closed, c.failed is Some(_), ws, c.video_q_enough(), c.video_eof, c.surfaces_queued())
     })
     if closed {
       break
@@ -1215,19 +1350,17 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
         if let Ok(Some(kf_us)) = ffmpeg::keyframe_before(ffmpeg::Source::File(path), target_us) {
           if target_us - kf_us > 2000000L {
             if r.seek(kf_us) is Ok(()) {
-              if let Ok(Some(ffmpeg::Frame::Video(kf))) = next_frame(r) {
-                let qkf = QueuedVideo::from_frame(kf, gen, true)
-                let qkf_bytes = qkf.rgba.length().to_int64()
+              if let Ok(Some(Next::Picture(kf))) = next_frame(r, gen) {
                 let still_same = core.with_lock(fn(c) {
                   if c.closed || c.seek_gen != gen {
                     if !c.closed {
                       c.refine_aborted = c.refine_aborted + 1
                     }
+                    kf.discard()
                     return false
                   }
-                  c.video_q.clear()
-                  c.video_q_bytes = qkf_bytes
-                  c.video_q.push(qkf)
+                  c.drop_pictures()
+                  c.queue_picture(QueuedVideo::{ ..kf, is_preview: true })
                   c.video_need_show = true
                   c.preview_frames_queued = c.preview_frames_queued + 1
                   true
@@ -1258,13 +1391,13 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
         Ok(()) => {
           // Read the first frame right away; if target_us is at/past the last frame's PTS
           // (e.g. seek(duration_us)), fall back to the final frame before EOF so the screen updates.
-          let mut first_frame : Option[ffmpeg::VideoFrame] = None
+          let mut first_frame : Option[QueuedVideo] = None
           let mut hit_eof = false
           let mut read_err : Option[ffmpeg::FfmpegError] = None
           let mut tail_aborted = false
           let mut tail_frames = 0
-          match next_frame(r) {
-            Ok(Some(ffmpeg::Frame::Video(vf))) => first_frame = Some(vf)
+          match next_for_jump(core, r, gen) {
+            Ok(Some(Next::Picture(qvf))) => first_frame = Some(qvf)
             Ok(Some(_)) => ()
             Ok(None) => {
               hit_eof = true
@@ -1274,8 +1407,7 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
               let woke_eof = core.with_lock(fn(c) {
                 if !c.closed && c.seek_gen == gen {
                   let was_seeking = c.is_seeking()
-                  c.video_q.clear()
-                  c.video_q_bytes = 0L
+                  c.drop_pictures()
                   c.video_seek_gen = gen
                   c.video_eof = true
                   c.video_need_show = true
@@ -1311,29 +1443,16 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
               }
               if let Some(kf_us) = kf_opt {
                 if !core.with_lock(fn(c) { c.closed || c.seek_gen != gen }) && r.seek(kf_us) is Ok(()) {
-                  let mut last_vf : Option[ffmpeg::VideoFrame] = None
-                  while true {
-                    if core.with_lock(fn(c) { c.closed || c.seek_gen != gen }) {
-                      tail_aborted = true
-                      break
-                    }
-                    match next_frame(r) {
-                      Ok(Some(ffmpeg::Frame::Video(vf))) => {
-                        tail_frames = tail_frames + 1
-                        last_vf = Some(vf)
-                      }
-                      Ok(Some(_)) => ()
-                      _ => break
-                    }
-                  }
-                  if !tail_aborted && last_vf is Some(_) {
-                    first_frame = last_vf
-                  }
+                  let tail = read_tail(core, r, gen)
+                  first_frame = tail.last
+                  tail_frames = tail.read
+                  tail_aborted = tail.aborted
+                  read_err = tail.full
                 } else if core.with_lock(fn(c) { c.closed || c.seek_gen != gen }) {
                   tail_aborted = true
                 }
               }
-              if !tail_aborted && first_frame is None {
+              if !tail_aborted && first_frame is None && read_err is None {
                 let backoffs : Array[Int64] = [1000000L, 5000000L, 30000000L, target_us]
                 for bo in backoffs {
                   if core.with_lock(fn(c) { c.closed || c.seek_gen != gen }) {
@@ -1342,26 +1461,12 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
                   }
                   let try_us = (target_us - bo).max(0L)
                   if r.seek(try_us) is Ok(()) {
-                    let mut last_vf : Option[ffmpeg::VideoFrame] = None
-                    while true {
-                      if core.with_lock(fn(c) { c.closed || c.seek_gen != gen }) {
-                        tail_aborted = true
-                        break
-                      }
-                      match next_frame(r) {
-                        Ok(Some(ffmpeg::Frame::Video(vf))) => {
-                          tail_frames = tail_frames + 1
-                          last_vf = Some(vf)
-                        }
-                        Ok(Some(_)) => ()
-                        _ => break
-                      }
-                    }
-                    if tail_aborted {
-                      break
-                    }
-                    if last_vf is Some(_) {
-                      first_frame = last_vf
+                    let tail = read_tail(core, r, gen)
+                    first_frame = tail.last
+                    tail_frames = tail_frames + tail.read
+                    tail_aborted = tail.aborted
+                    read_err = tail.full
+                    if tail_aborted || first_frame is Some(_) || read_err is Some(_) {
                       break
                     }
                   }
@@ -1377,6 +1482,9 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
             core.with_lock(fn(c) {
               c.tail_seek_frames = c.tail_seek_frames + tail_frames
             })
+            if let Some(qvf) = first_frame {
+              qvf.discard()
+            }
             continue
           }
           let now = sink.now_us()
@@ -1384,22 +1492,19 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
             c.tail_seek_frames = c.tail_seek_frames + tail_frames
             if !c.closed && c.seek_gen == gen {
               let was_seeking = c.is_seeking()
-              c.video_q.clear()
-              c.video_q_bytes = 0L
+              c.drop_pictures()
               c.video_seek_gen = gen
               c.video_eof = hit_eof
               c.video_need_show = true
-              if let Some(vf) = first_frame {
-                let qvf = QueuedVideo::from_frame(vf, gen, false)
+              if let Some(qvf) = first_frame {
                 if c.video_start_us is None {
                   c.video_start_us = Some(qvf.pts_us)
                 }
-                c.video_q_bytes = qvf.rgba.length().to_int64()
-                c.video_q.push(qvf)
+                c.queue_picture(qvf)
                 c.video_last_pts_us = qvf.pts_us
                 c.video_last_end_us = qvf.pts_us + qvf.duration_us.max(0L)
               } else if let Some(e) = read_err {
-                c.failed = Some(PlayerError::Corrupt(target_us, e.message()))
+                c.failed = Some(read_failed(target_us, e))
               }
               if was_seeking && !c.is_seeking() {
                 if c.user_playing && !c.buffering && !c.ended {
@@ -1408,6 +1513,8 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
                 c.sync_sink_paused(sink)
                 return true
               }
+            } else if let Some(qvf) = first_frame {
+              qvf.discard()
             }
             false
           })
@@ -1541,7 +1648,7 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
     }
 
     let read_t0 = mono_us()
-    let read_res = next_frame(r)
+    let read_res = next_frame(r, my_seek_gen)
     let read_dt = (mono_us() - read_t0).max(0L)
     let skipped_n = if skip_active {
       match r.take_skipped_video() {
@@ -1554,17 +1661,16 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
     if skipped_n > 0L {
       let per_dec = ((read_dt - avg_work_us).max(1000L) / skipped_n).min(100000L)
       est_decode_us = if est_decode_us == 0L { per_dec } else { (est_decode_us * 3L + per_dec) / 4L }
-      if read_res is Ok(Some(ffmpeg::Frame::Video(_))) && est_decode_us > 0L {
+      if read_res is Ok(Some(Next::Picture(_))) && est_decode_us > 0L {
         let work_est = (read_dt - skipped_n * est_decode_us).max(1000L)
         avg_work_us = if avg_work_us == 0L { work_est } else { (avg_work_us * 3L + work_est) / 4L }
       }
-    } else if read_res is Ok(Some(ffmpeg::Frame::Video(_))) {
+    } else if read_res is Ok(Some(Next::Picture(_))) {
       avg_work_us = if avg_work_us == 0L { read_dt } else { (avg_work_us * 3L + read_dt) / 4L }
     }
 
     match read_res {
-      Ok(Some(ffmpeg::Frame::Video(vf))) => {
-        let qvf = QueuedVideo::from_frame(vf, my_seek_gen, false)
+      Ok(Some(Next::Picture(qvf))) => {
         if qvf.duration_us > 0L {
           last_frame_dur_us = qvf.duration_us
         }
@@ -1586,8 +1692,7 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
             if c.video_start_us is None {
               c.video_start_us = Some(qvf.pts_us)
             }
-            c.video_q_bytes = c.video_q_bytes + qvf.rgba.length().to_int64()
-            c.video_q.push(qvf)
+            c.queue_picture(qvf)
             c.video_last_pts_us = qvf.pts_us
             c.video_last_end_us = qvf.pts_us + qvf.duration_us.max(0L)
             if was_seeking && !c.is_seeking() {
@@ -1597,6 +1702,8 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
               c.sync_sink_paused(sink)
               return true
             }
+          } else {
+            qvf.discard()
           }
           false
         })
@@ -1636,27 +1743,193 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
         }
       }
       Err(e) => {
-        core.with_lock(fn(c) {
-          if !c.closed && c.seek_gen == my_seek_gen {
-            if skipped_n > 0L {
-              c.dropped_frames = c.dropped_frames + skipped_n
-            }
-            let at = c.video_last_pts_us
-            c.failed = Some(PlayerError::Corrupt(at, e.message()))
+        let wait = core.with_lock(fn(c) {
+          if c.closed || c.seek_gen != my_seek_gen {
+            return false
           }
+          if skipped_n > 0L {
+            c.dropped_frames = c.dropped_frames + skipped_n
+          }
+          if is_card_full(e) && c.when_card_full(on_card, clk_pre, now_pre) is CardFull::Wait {
+            return true
+          }
+          c.failed = Some(read_failed(c.video_last_pts_us, e))
+          false
         })
+        if wait {
+          // The bell rings when the program takes a picture, but not when it closes one.
+          match bell.wait(heard, Some(25L)) {
+            Some(n) => heard = n
+            None => break
+          }
+        }
       }
     }
   }
   let _ = r.close()
 }
 
-// The next frame. A film that breaks off (`INPUT_CUT`) plays as far as it goes and ends there.
-fn next_frame(r : ffmpeg::Reader) -> Result[Option[ffmpeg::Frame], ffmpeg::FfmpegError] {
-  match r.read_frame() {
+/// What a reader gave.
+enum Next {
+  Picture(QueuedVideo)
+  Sound(ffmpeg::AudioFrame)
+}
+
+// The next picture or sound. A film that breaks off (`INPUT_CUT`) plays as far as it goes and ends there.
+fn next_frame(r : ffmpeg::Reader, seek_gen : Int64) -> Result[Option[Next], ffmpeg::FfmpegError] {
+  match r.read_decoded() {
+    Ok(Some(ffmpeg::Decoded::Surface(s))) => Ok(Some(Next::Picture(QueuedVideo::from_surface(s, seek_gen, false))))
+    Ok(Some(ffmpeg::Decoded::Frame(ffmpeg::Frame::Video(vf)))) =>
+    Ok(Some(Next::Picture(QueuedVideo::from_frame(vf, seek_gen, false))))
+    Ok(Some(ffmpeg::Decoded::Frame(ffmpeg::Frame::Audio(af)))) => Ok(Some(Next::Sound(af)))
+    Ok(None) => Ok(None)
     Err(ffmpeg::FfmpegError::Other(code)) if code == ffmpeg::INPUT_CUT => Ok(None)
+    Err(e) => Err(e)
+  }
+}
+
+/// Whether the reader has a picture that it may not give, since `SURFACES_MOST` are on the card. It gives that one once
+/// another was closed.
+fn is_card_full(e : ffmpeg::FfmpegError) -> Bool {
+  match e {
+    ffmpeg::FfmpegError::Other(code) => code == ffmpeg::SURFACES_HELD
+    _ => false
+  }
+}
+
+/// `next_frame` on the way of a jump: when the card is full, the preview goes that the program has not taken yet, since the
+/// exact picture takes its place anyway.
+fn next_for_jump(core : Mutex[PlayerCore], r : ffmpeg::Reader, seek_gen : Int64) -> Result[Option[Next], ffmpeg::FfmpegError] {
+  match next_frame(r, seek_gen) {
+    Err(e) if is_card_full(e) && core.with_lock(fn(c) {
+      let one = c.surfaces_queued() > 0
+      c.drop_pictures()
+      one
+    }) => next_frame(r, seek_gen)
     got => got
   }
+}
+
+/// How a film ends, read for a jump to its end.
+val struct Tail {
+  /// The last picture.
+  last : Option[QueuedVideo]
+  /// How many were read.
+  read : Int
+  /// Another jump came, or the player was closed.
+  aborted : Bool
+  /// The program keeps so many pictures on the card that there is no room for a single one.
+  full : Option[ffmpeg::FfmpegError]
+}
+
+/// Reads on to the end of the film. Damage there ends it as well: the picture before that is the last one.
+fn read_tail(core : Mutex[PlayerCore], r : ffmpeg::Reader, seek_gen : Int64) -> Tail {
+  let mut last : Option[QueuedVideo] = None
+  let mut read = 0
+  while true {
+    if core.with_lock(fn(c) { c.closed || c.seek_gen != seek_gen }) {
+      return Tail::{ last: last, read: read, aborted: true, full: None }
+    }
+    match next_for_jump(core, r, seek_gen) {
+      Ok(Some(Next::Picture(qvf))) => {
+        read = read + 1
+        last = instead_of(last, qvf)
+      }
+      Ok(Some(_)) => ()
+      Err(e) if is_card_full(e) => match last {
+        // A later one waits for room, so this one was not the last.
+        Some(q) => {
+          q.discard()
+          last = None
+        }
+        None => return Tail::{ last: None, read: read, aborted: false, full: Some(e) }
+      }
+      _ => break
+    }
+  }
+  Tail::{ last: last, read: read, aborted: false, full: None }
+}
+
+/// What to do when the card is full (`is_card_full`).
+enum CardFull {
+  /// Go on once the program has taken those in the queue: by then it has closed some, or it holds them all.
+  Wait
+  /// Make the last one in the queue RGBA (`make_room`).
+  Convert
+  /// Give up: the program closes too few.
+  Fail
+}
+
+/// `queued` of the pictures on the card waited in the queue before the reader was asked, and the program has the others.
+///
+/// A `Feed` has one reader for pictures and sound, so without room the sound stops as well. Mostly that does no harm: both
+/// lie side by side in the film, and what is queued lasts until a picture was shown and closed. Only when the sound runs out
+/// while the queue is long do the pictures lie far before their sound, and more of them have to be read than the card may
+/// keep. With a short queue it is the program that has them, and turning the last few into RGBA would hide that for the
+/// rest of the film.
+fn PlayerCore::when_card_full(self : PlayerCore, queued : Int, clk : Option[AudioClock], now_us : Int64) -> CardFull {
+  if queued == 0 {
+    return CardFull::Fail
+  }
+  if self.is_local_source() {
+    return CardFull::Wait
+  }
+  // `Buffering` that only more reading can end: until then no picture is shown.
+  let high_us = self.config.buffer_high_ms.max(self.config.buffer_low_ms).to_int64() * 1000L
+  let stands = self.buffering && match self.buffering_level_us(self.clock_us(clk, now_us, None), clk) {
+    Some(level) => level < high_us
+    None => false
+  }
+  let no_sound = self.has_audio && !self.audio_eof && (stands || self.audio_q_us < 100000L)
+  if no_sound && queued >= SURFACES_QUEUED {
+    CardFull::Convert
+  } else if stands {
+    CardFull::Fail
+  } else {
+    CardFull::Wait
+  }
+}
+
+/// The last picture on the card that waits in the queue becomes RGBA.
+fn make_room(core : Mutex[PlayerCore]) -> Unit {
+  let last = core.with_lock(fn(c) {
+    match c.last_surface() {
+      Some(i) => c.video_q[i].surface
+      None => None
+    }
+  })
+  guard last is Some(s) else { return }
+  // Without the lock, since it takes time. If the window takes the picture meanwhile, that makes room as well.
+  let made = s.rgba()
+  core.with_lock(fn(c) {
+    // Only this thread puts pictures into the queue, so the last one there is still the same one, or it is gone.
+    if let Some(i) = c.last_surface() {
+      let q = c.video_q.remove(i)
+      q.discard()
+      c.video_q_bytes = (c.video_q_bytes - q.bytes).max(0L)
+      match made {
+        Ok(f) => {
+          let rgba = QueuedVideo::from_frame(f, q.seek_gen, q.is_preview)
+          c.video_q.insert(i, rgba)
+          c.video_q_bytes = c.video_q_bytes + rgba.bytes
+        }
+        Err(_) => c.dropped_frames = c.dropped_frames + 1L
+      }
+    }
+  })
+}
+
+/// The later one of two pictures, of which only one is shown.
+fn instead_of(before : Option[QueuedVideo], now : QueuedVideo) -> Option[QueuedVideo] {
+  if let Some(q) = before {
+    q.discard()
+  }
+  Some(now)
+}
+
+/// Why reading ended there: damage, or a program that keeps every picture it is given.
+fn read_failed(at_us : Int64, e : ffmpeg::FfmpegError) -> PlayerError {
+  if is_card_full(e) { PlayerError::Media(e) } else { PlayerError::Corrupt(at_us, e.message()) }
 }
 
 /// Audio worker for File / Bytes (separate reader, runs `atempo` when rate != 1.0).
@@ -1837,8 +2110,8 @@ fn audio_worker_loop(
       continue
     }
 
-    match next_frame(r) {
-      Ok(Some(ffmpeg::Frame::Audio(af))) => {
+    match next_frame(r, my_seek_gen) {
+      Ok(Some(Next::Sound(af))) => {
         let (_, next_ns) = write_timed_audio_frame(
           core,
           bell,
@@ -1907,7 +2180,7 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
   let mut skip_active = false
   let mut discard_mode = ffmpeg::VideoDiscard::Default
   while true {
-    let (closed, failed, want_seek, can_read, both_eof) = core.with_lock(fn(c) {
+    let (closed, failed, want_seek, can_read, both_eof, on_card) = core.with_lock(fn(c) {
       let ws = if c.seek_gen != my_seek_gen {
         Some((c.seek_gen, c.pending_seek_us.unwrap_or(0L)))
       } else {
@@ -1918,7 +2191,7 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
       let a_room = c.audio_q_us < 1000000L
       let cr = (c.has_video && !c.video_eof && v_room) || (c.has_audio && !c.audio_eof && a_room)
       let be = (!c.has_video || c.video_eof) && (!c.has_audio || c.audio_eof)
-      (c.closed, c.failed is Some(_), ws, cr, be)
+      (c.closed, c.failed is Some(_), ws, cr, be, c.surfaces_queued())
     })
     if closed || failed {
       break
@@ -1931,8 +2204,7 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
         Ok(()) => {
           core.with_lock(fn(c) {
             if c.seek_gen == gen {
-              c.video_q.clear()
-              c.video_q_bytes = 0L
+              c.drop_pictures()
               c.audio_q.clear()
               c.audio_q_us = 0L
               c.video_seek_gen = gen
@@ -1997,7 +2269,7 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
       }
     }
     let read_t0 = mono_us()
-    let read_res = next_frame(r)
+    let read_res = next_frame(r, my_seek_gen)
     let read_dt = (mono_us() - read_t0).max(0L)
     let skipped_n = if skip_active {
       match r.take_skipped_video() {
@@ -2010,12 +2282,11 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
     if skipped_n > 0L {
       let per_dec = ((read_dt - avg_work_us).max(1000L) / skipped_n).min(100000L)
       est_decode_us = if est_decode_us == 0L { per_dec } else { (est_decode_us * 3L + per_dec) / 4L }
-    } else if read_res is Ok(Some(ffmpeg::Frame::Video(_))) {
+    } else if read_res is Ok(Some(Next::Picture(_))) {
       avg_work_us = if avg_work_us == 0L { read_dt } else { (avg_work_us * 3L + read_dt) / 4L }
     }
     match read_res {
-      Ok(Some(ffmpeg::Frame::Video(vf))) => {
-        let qvf = QueuedVideo::from_frame(vf, my_seek_gen, false)
+      Ok(Some(Next::Picture(qvf))) => {
         if qvf.duration_us > 0L {
           last_frame_dur_us = qvf.duration_us
         }
@@ -2024,14 +2295,15 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
             if skipped_n > 0L {
               c.dropped_frames = c.dropped_frames + skipped_n
             }
-            c.video_q_bytes = c.video_q_bytes + qvf.rgba.length().to_int64()
-            c.video_q.push(qvf)
+            c.queue_picture(qvf)
             c.video_last_pts_us = qvf.pts_us
             c.video_last_end_us = qvf.pts_us + qvf.duration_us.max(0L)
+          } else {
+            qvf.discard()
           }
         })
       }
-      Ok(Some(ffmpeg::Frame::Audio(af))) => {
+      Ok(Some(Next::Sound(af))) => {
         let qaf = QueuedAudio::from_frame(af, my_seek_gen)
         core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
@@ -2052,14 +2324,6 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
         })
         let _ = bell.ring()
       }
-      Ok(Some(_)) =>
-      if skipped_n > 0L {
-        core.with_lock(fn(c) {
-          if !c.closed && c.seek_gen == my_seek_gen {
-            c.dropped_frames = c.dropped_frames + skipped_n
-          }
-        })
-      }
       Ok(None) => {
         core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
@@ -2073,17 +2337,31 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
         let _ = bell.ring()
       }
       Err(e) => {
-        core.with_lock(fn(c) {
-          if !c.closed && c.seek_gen == my_seek_gen {
-            if skipped_n > 0L {
-              c.dropped_frames = c.dropped_frames + skipped_n
-            }
-            let at = c.video_last_pts_us.max(c.audio_last_pts_us)
-            c.failed = Some(PlayerError::Corrupt(at, e.message()))
+        let todo = core.with_lock(fn(c) {
+          if c.closed || c.seek_gen != my_seek_gen {
+            return None
           }
+          if skipped_n > 0L {
+            c.dropped_frames = c.dropped_frames + skipped_n
+          }
+          let todo = if is_card_full(e) { c.when_card_full(on_card, clk_pre, now_pre) } else { CardFull::Fail }
+          if todo is CardFull::Fail {
+            c.failed = Some(read_failed(c.video_last_pts_us.max(c.audio_last_pts_us), e))
+          }
+          Some(todo)
         })
-        let _ = bell.ring()
-        break
+        match todo {
+          Some(CardFull::Convert) => make_room(core)
+          Some(CardFull::Wait) => match bell.wait(heard, Some(25L)) {
+            Some(n) => heard = n
+            None => break
+          }
+          Some(CardFull::Fail) => {
+            let _ = bell.ring()
+            break
+          }
+          None => ()
+        }
       }
     }
   }
@@ -2140,8 +2418,7 @@ fn combined_stream_worker(
       let _ = stream.seek(target_us)
       core.with_lock(fn(c) {
         if c.seek_gen == gen {
-          c.video_q.clear()
-          c.video_q_bytes = 0L
+          c.drop_pictures()
           c.audio_q.clear()
           c.audio_q_us = 0L
           c.video_seek_gen = gen
@@ -2217,8 +2494,7 @@ fn combined_stream_worker(
             if skipped_n > 0L {
               c.dropped_frames = c.dropped_frames + skipped_n
             }
-            c.video_q_bytes = c.video_q_bytes + qvf.rgba.length().to_int64()
-            c.video_q.push(qvf)
+            c.queue_picture(qvf)
             c.video_last_pts_us = qvf.pts_us
             c.video_last_end_us = qvf.pts_us + qvf.duration_us.max(0L)
           }
@@ -2445,6 +2721,7 @@ fn audio_pump_worker(
 }
 
 fn open_dual_source(source : PlayerSource, options : PlayerOptions) -> Result[Player, PlayerError] {
+  check_options(options)?
   let probe_opts = ffmpeg::ReadOptions::{
     ..ffmpeg::read_options(),
     video: true,
@@ -2516,6 +2793,7 @@ fn open_dual_source(source : PlayerSource, options : PlayerOptions) -> Result[Pl
       upright: options.upright,
       hdr: options.hdr,
       hardware: options.hardware,
+      surfaces: surfaces_of(options),
     }
     match open_reader_for(source, vopts) {
       Ok(r) => Some(r)
@@ -2618,6 +2896,7 @@ fn open_dual_source(source : PlayerSource, options : PlayerOptions) -> Result[Pl
     audio_last_pts_us: 0L,
     audio_written_any: false,
     shown_any: false,
+    shown_on_surface: false,
     last_shown_pts_us: 0L,
     last_video_shown_mono_us: 0L,
     dropped_frames: 0L,
@@ -2695,6 +2974,7 @@ pub fn Player::open_imm(data : ImmBytes, options : PlayerOptions = player_option
 
 /// Open a caller-served `ffmpeg::Feed` for playback (single reader + dynamic video queue expansion).
 pub fn Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_options()) -> Result[Player, PlayerError] {
+  check_options(options)?
   let sr = if options.sample_rate > 0 { options.sample_rate } else { 48000 }
   let ch = if options.channels > 0 { options.channels } else { 2 }
   let ropts = ffmpeg::ReadOptions::{
@@ -2706,6 +2986,7 @@ pub fn Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_o
     upright: options.upright,
     hdr: options.hdr,
     hardware: options.hardware,
+    surfaces: surfaces_of(options),
     sample_rate: sr,
     channels: ch,
     sample_format: ffmpeg::SampleFormat::F32,
@@ -2792,6 +3073,7 @@ pub fn Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_o
     audio_last_pts_us: 0L,
     audio_written_any: false,
     shown_any: false,
+    shown_on_surface: false,
     last_shown_pts_us: 0L,
     last_video_shown_mono_us: 0L,
     dropped_frames: 0L,
@@ -2831,6 +3113,7 @@ pub fn Player::open_stream(
   stream : ffmpeg_stream::Stream,
   options : PlayerOptions = player_options(),
 ) -> Result[Player, PlayerError] {
+  check_options(options)?
   let sr = if options.sample_rate > 0 { options.sample_rate } else { 48000 }
   let ch = if options.channels > 0 { options.channels } else { 2 }
   let sink = open_audio_sink(options, true, sr, ch)?
@@ -2891,6 +3174,7 @@ pub fn Player::open_stream(
     audio_last_pts_us: 0L,
     audio_written_any: false,
     shown_any: false,
+    shown_on_surface: false,
     last_shown_pts_us: 0L,
     last_video_shown_mono_us: 0L,
     dropped_frames: 0L,
@@ -2940,8 +3224,7 @@ pub fn Player::play(self : Player) -> Result[Unit, PlayerError] {
       c.prebuffered = false
       c.video_eof = !c.has_video
       c.audio_eof = !c.has_audio
-      c.video_q.clear()
-      c.video_q_bytes = 0L
+      c.drop_pictures()
       c.audio_q.clear()
       c.audio_q_us = 0L
       c.audio_drained_to_sys = false
@@ -3012,8 +3295,7 @@ pub fn Player::seek(self : Player, pos_us : Int64) -> Result[Unit, PlayerError] 
     c.prebuffered = false
     c.video_eof = !c.has_video
     c.audio_eof = !c.has_audio
-    c.video_q.clear()
-    c.video_q_bytes = 0L
+    c.drop_pictures()
     c.audio_q.clear()
     c.audio_q_us = 0L
     c.audio_drained_to_sys = false
@@ -3152,8 +3434,8 @@ pub fn Player::select_subtitles(self : Player, stream_index : Option[Int]) -> Re
   res
 }
 
-/// Internal shared implementation for `Player::picture()` and `Player::picture_imm()`.
-fn Player::pop_picture(self : Player, at_mono_us : Option[Int64]) -> (Int, Option[QueuedVideo]) {
+/// Internal shared implementation for `Player::picture()`, `Player::picture_imm()` and `Player::picture_decoded()`.
+fn Player::pop_picture(self : Player, at_mono_us : Option[Int64], decoded : Bool = false) -> (Int, Option[QueuedVideo]) {
   let clk = match self.sink.clock() {
     Ok(c) => Some(c)
     Err(_) => None
@@ -3167,8 +3449,7 @@ fn Player::pop_picture(self : Player, at_mono_us : Option[Int64]) -> (Int, Optio
     }
     // Drop stale frames from an earlier seek generation first so buffering/EOF checks stay accurate.
     while !c.video_q.is_empty() && c.video_q[0].seek_gen != c.seek_gen {
-      let old = c.video_q.remove(0)
-      c.video_q_bytes = (c.video_q_bytes - old.rgba.length().to_int64()).max(0L)
+      c.take_picture().discard()
       ring = true
     }
 
@@ -3178,14 +3459,12 @@ fn Player::pop_picture(self : Player, at_mono_us : Option[Int64]) -> (Int, Optio
     // buffering, so an occupied queue of overdue frames can never deadlock `Buffering`.
     if c.user_playing && !c.ended && c.shown_any && !c.video_need_show {
       while c.video_q.length() >= 2 && c.video_q[1].pts_us <= pos_us {
-        let dropped = c.video_q.remove(0)
-        c.video_q_bytes = (c.video_q_bytes - dropped.rgba.length().to_int64()).max(0L)
+        c.take_picture().discard()
         c.dropped_frames = c.dropped_frames + 1L
         ring = true
       }
       if c.buffering && !c.video_q.is_empty() && c.video_q[0].pts_us + c.video_q[0].duration_us.max(16667L) <= pos_us {
-        let dropped = c.video_q.remove(0)
-        c.video_q_bytes = (c.video_q_bytes - dropped.rgba.length().to_int64()).max(0L)
+        c.take_picture().discard()
         c.dropped_frames = c.dropped_frames + 1L
         ring = true
       }
@@ -3209,9 +3488,9 @@ fn Player::pop_picture(self : Player, at_mono_us : Option[Int64]) -> (Int, Optio
 
     // Immediately show first frame or newly landed seek / preview frame.
     if !c.shown_any || c.video_need_show || c.video_q[0].is_preview {
-      let qv = c.video_q.remove(0)
-      c.video_q_bytes = (c.video_q_bytes - qv.rgba.length().to_int64()).max(0L)
+      let qv = c.take_picture()
       c.shown_any = true
+      c.shown_on_surface = decoded && qv.surface is Some(_)
       c.video_need_show = false
       c.last_shown_pts_us = qv.pts_us
       c.last_video_shown_mono_us = now
@@ -3223,8 +3502,8 @@ fn Player::pop_picture(self : Player, at_mono_us : Option[Int64]) -> (Int, Optio
     }
 
     if c.video_q[0].pts_us <= pos_us {
-      let qv = c.video_q.remove(0)
-      c.video_q_bytes = (c.video_q_bytes - qv.rgba.length().to_int64()).max(0L)
+      let qv = c.take_picture()
+      c.shown_on_surface = decoded && qv.surface is Some(_)
       c.last_shown_pts_us = qv.pts_us
       c.last_video_shown_mono_us = now
       return (2, Some(qv), true)
@@ -3240,9 +3519,15 @@ fn Player::pop_picture(self : Player, at_mono_us : Option[Int64]) -> (Int, Optio
 
 /// Poll for the picture to display now (or at `at_mono_us`, e.g. the next vsync).
 /// Never blocks on decoding or I/O. Prefer `picture_imm()` to avoid copying `rgba` on the caller's thread.
+///
+/// With `PlayerOptions.surfaces` use `picture_decoded()`: this one and `picture_imm()` make RGBA of a picture that stayed in the
+/// memory of the video hardware on the caller's thread, 5 to 30 ms for one of 3840 x 2160.
 pub fn Player::picture(self : Player, at_mono_us : Option[Int64] = None) -> PictureResult {
   match self.pop_picture(at_mono_us) {
-    (2, Some(qv)) => PictureResult::New(qv.to_frame())
+    (2, Some(qv)) => match qv.to_frame() {
+      Some(f) => PictureResult::New(f)
+      None => PictureResult::Unchanged
+    }
     (1, _) => PictureResult::Unchanged
     _ => PictureResult::Empty
   }
@@ -3252,9 +3537,32 @@ pub fn Player::picture(self : Player, at_mono_us : Option[Int64] = None) -> Pict
 /// directly from the decode queue without a per-frame memcpy. Never blocks on decoding or I/O.
 pub fn Player::picture_imm(self : Player, at_mono_us : Option[Int64] = None) -> PictureImmResult {
   match self.pop_picture(at_mono_us) {
-    (2, Some(qv)) => PictureImmResult::New(qv.to_picture())
+    (2, Some(qv)) => match qv.to_picture() {
+      Some(f) => PictureImmResult::New(f)
+      None => PictureImmResult::Unchanged
+    }
     (1, _) => PictureImmResult::Unchanged
     _ => PictureImmResult::Empty
+  }
+}
+
+/// `picture_imm()` for `PlayerOptions.surfaces`: a picture that stayed in the memory of the video hardware comes as it is, neither
+/// copied nor converted, for the system's own layer or the graphics card (`Surface::with_pixel_buffer`); any other comes
+/// as RGBA. That can change in the middle of a film. Never blocks on decoding or I/O.
+///
+/// **Close each `Surface`** as soon as it was handed on: with 64 of them open no more can be decoded, and playback ends as
+/// `Failed`. Those that wait in the player are its own to close, also when it is closed.
+pub fn Player::picture_decoded(self : Player, at_mono_us : Option[Int64] = None) -> PictureDecodedResult {
+  match self.pop_picture(at_mono_us, decoded = true) {
+    (2, Some(qv)) => match qv.surface {
+      Some(s) => PictureDecodedResult::Surface(s)
+      None => match qv.to_picture() {
+        Some(f) => PictureDecodedResult::Rgba(f)
+        None => PictureDecodedResult::Unchanged
+      }
+    }
+    (1, _) => PictureDecodedResult::Unchanged
+    _ => PictureDecodedResult::Empty
   }
 }
 
@@ -3298,21 +3606,18 @@ pub fn Player::state(self : Player) -> PlayerState {
   let (st, should_ring) = self.core.with_lock(fn(c) {
     let mut ring = false
     while !c.video_q.is_empty() && c.video_q[0].seek_gen != c.seek_gen {
-      let old = c.video_q.remove(0)
-      c.video_q_bytes = (c.video_q_bytes - old.rgba.length().to_int64()).max(0L)
+      c.take_picture().discard()
       ring = true
     }
     let pos = c.clock_us(clk, now, None)
     if c.buffering && c.user_playing && !c.ended && c.shown_any && !c.video_need_show {
       while c.video_q.length() >= 2 && c.video_q[1].pts_us <= pos {
-        let dropped = c.video_q.remove(0)
-        c.video_q_bytes = (c.video_q_bytes - dropped.rgba.length().to_int64()).max(0L)
+        c.take_picture().discard()
         c.dropped_frames = c.dropped_frames + 1L
         ring = true
       }
       if !c.video_q.is_empty() && c.video_q[0].pts_us + c.video_q[0].duration_us.max(16667L) <= pos {
-        let dropped = c.video_q.remove(0)
-        c.video_q_bytes = (c.video_q_bytes - dropped.rgba.length().to_int64()).max(0L)
+        c.take_picture().discard()
         c.dropped_frames = c.dropped_frames + 1L
         ring = true
       }
@@ -3346,6 +3651,7 @@ pub fn Player::state(self : Player) -> PlayerState {
         no_audio_device: no_dev,
         dropped_frames: c.dropped_frames,
         repeated_frames: c.repeated_frames,
+        on_surface: c.shown_on_surface,
         error: c.failed,
       },
       ring,
@@ -3366,8 +3672,7 @@ pub fn Player::close(self : Player) -> Unit {
     }
     c.closed = true
     c.user_playing = false
-    c.video_q.clear()
-    c.video_q_bytes = 0L
+    c.drop_pictures()
     c.audio_q.clear()
     c.audio_q_us = 0L
     let feed = c.source is PlayerSource::Feed(_)

@@ -4,3 +4,4 @@ version = "0.1.0"
 
 [dependencies]
 ffmpeg_player = { path = "../.." }
+ffmpeg = { path = "../../../ffmpeg" }

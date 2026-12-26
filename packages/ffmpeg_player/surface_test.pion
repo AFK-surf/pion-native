@@ -1,0 +1,520 @@
+///| Tests of `PlayerOptions.surfaces`: pictures that stay in the memory of the video hardware. Only VideoToolbox keeps any there, so
+///| elsewhere all of these come in RGBA, and the film has to play just the same.
+
+import "ffmpeg"
+
+/// A film in H.264 where the system has an encoder for it, and then VideoToolbox decodes it too. Every picture is of a grey
+/// of its own, and one of `gop` can be decoded alone.
+fn film_for_surfaces(pictures : Int, fps : Int = 25, gop : Int = 10) -> Bytes {
+  let config = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "matroska",
+    video: Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(128, 96, fps), bit_rate: 2000000L, options: [("g", "\{gop}"), ("bf", "0")] }),
+    audio: [ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), encoder: "pcm_s16le" }],
+  }
+  let w = ok_ff(ffmpeg::Writer::open_memory(config), "open_memory")
+  let sound = Bytes::new(48000 / fps * 4)
+  for i in 0..<pictures {
+    let picture = Bytes::new(128 * 96 * 4)
+    for k in 0..<picture.length() {
+      picture[k] = if k % 4 == 3 { 255.to_byte() } else { (30 + i * 37 % 190).to_byte() }
+    }
+    ok_ff(w.write_video(picture), "write_video")
+    ok_ff(w.write_audio(sound), "write_audio")
+  }
+  let film = ok_ff(w.finish_bytes(), "finish_bytes")
+  ok_ff(w.close(), "close the writer")
+  film
+}
+
+fn silent_sink() -> FakeAudioOut {
+  FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+}
+
+/// Whether the player's reader decodes on the card, once it has given a picture.
+fn on_hardware(p : Player) -> Bool {
+  match p.core.with_lock(fn(c) { c.video_reader }) {
+    Some(r) => r.uses_hardware()
+    None => false
+  }
+}
+
+/// The next picture. One on the card is the caller's to close.
+fn next_decoded(p : Player, what : String) -> PictureDecodedResult {
+  let deadline = mono_us() + 5000000L
+  while mono_us() < deadline {
+    match p.picture_decoded() {
+      Unchanged | Empty => unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      got => {
+        assert_eq(p.state().on_surface, got is Surface(_), "\{what}: on_surface")
+        return got
+      }
+    }
+  }
+  panic("\{what}: no picture within 5 s (status=\{status_name(p.state().status)})")
+}
+
+fn same_as(got : ffmpeg::VideoFrame, want : ffmpeg::VideoFrame, what : String) -> Unit {
+  assert_eq_i64(got.pts_us, want.pts_us, "\{what}: pts_us")
+  assert_eq_i64(got.duration_us, want.duration_us, "\{what}: duration_us")
+  assert_eq((got.width, got.height), (want.width, want.height), "\{what}: size")
+  assert_eq(got.rgba, want.rgba, "\{what}: colours")
+}
+
+/// How many pictures on the card wait in the queue, and how many the reader counts that were not closed. The worker may have one
+/// between the two, so this waits until they agree with `mine`, the test's own.
+fn assert_held(p : Player, mine : Int, what : String) -> Unit {
+  let deadline = mono_us() + 3000000L
+  let mut said = ""
+  while mono_us() < deadline {
+    let (queued, reader) = p.core.with_lock(fn(c) {
+      let mut n = 0
+      for q in c.video_q {
+        if q.surface is Some(_) {
+          n = n + 1
+        }
+      }
+      (n, c.video_reader)
+    })
+    match reader {
+      Some(r) => match r.surfaces_held() {
+        Ok(n) if n == queued + mine => return
+        Ok(n) => said = "\{n} held, \{queued} of them queued, \{mine} of the test"
+        Err(e) => said = e.message()
+      }
+      None => said = "no reader"
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+  }
+  panic("\{what}: \{said}")
+}
+
+test "surfaces: a film shows the same pictures wherever they lie" {
+  let film = film_for_surfaces(75)
+  let plain = ok_pl(Player::open_bytes(film, PlayerOptions::{ ..player_options(), audio_sink: Some(silent_sink()) }), "open")
+  let p = ok_pl(
+    Player::open_bytes(film, PlayerOptions::{ ..player_options(), audio_sink: Some(silent_sink()), surfaces: true }),
+    "open with surfaces",
+  )
+  assert_eq(p.state().on_surface, false, "before the first picture")
+  for at_ms in [0, 400, 1240, 2960, 720, 3000] {
+    let what = "at \{at_ms} ms"
+    if at_ms > 0 {
+      ok_pl(plain.seek(at_ms.to_int64() * 1000L), "seek")
+      ok_pl(p.seek(at_ms.to_int64() * 1000L), "seek")
+    }
+    let want = match wait_first_picture(plain, 5000) {
+      Some(f) => f
+      None => panic("\{what}: no picture in RGBA")
+    }
+    match next_decoded(p, what) {
+      Surface(s) => {
+        assert_eq(on_hardware(p), true, "\{what}: a picture on the card without one")
+        assert_eq((s.shown_width, s.shown_height), (128, 96), "\{what}: size of a surface")
+        same_as(ok_ff(s.rgba(), "rgba"), want, what)
+        ok_ff(s.close(), "close")
+      }
+      Rgba(f) => {
+        assert_eq(on_hardware(p), false, "\{what}: RGBA though it was decoded on the card")
+        same_as(
+          ffmpeg::VideoFrame::{ pts_us: f.pts_us, duration_us: f.duration_us, width: f.width, height: f.height, rgba: f.rgba.to_bytes() },
+          want,
+          what,
+        )
+      }
+      _ => ()
+    }
+    assert_true(p.picture_decoded() is Unchanged)
+  }
+  // Whoever asks in the old way gets RGBA, whatever the options say.
+  ok_pl(plain.seek(1800000L), "seek")
+  ok_pl(p.seek(1800000L), "seek")
+  match (wait_first_picture(plain, 5000), wait_first_picture(p, 5000)) {
+    (Some(want), Some(got)) => same_as(got, want, "by picture()")
+    _ => panic("no picture by picture()")
+  }
+  assert_eq(p.state().on_surface, false, "after picture()")
+  plain.close()
+  p.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "surfaces: each one that is shown, dropped or left over is closed, and one that a program keeps outlives the player" {
+  let film = film_for_surfaces(100)
+  let sink = silent_sink()
+  let p = ok_pl(Player::open_bytes(film, PlayerOptions::{ ..player_options(), audio_sink: Some(sink), surfaces: true }), "open")
+  let kept : Array[ffmpeg::Surface] = []
+  let mut cards = 0
+  let mut plains = 0
+  if let Surface(s) = next_decoded(p, "first") {
+    kept.push(s)
+  }
+  assert_held(p, kept.length(), "paused at the start")
+  ok_pl(p.play(), "play")
+  // In steps of 0.12 s, so that two pictures of three are dropped, with jumps between them.
+  for jump in [Some(3000000L), Some(400000L), None] {
+    for step in 0..<6 {
+      wait_sink_ready_decoded(p, sink, 200000L, "step \{step}")
+      sink.advance_us(120000L)
+      match next_decoded(p, "step \{step}") {
+        Surface(s) => {
+          cards = cards + 1
+          ok_ff(s.close(), "close")
+        }
+        _ => plains = plains + 1
+      }
+    }
+    assert_held(p, kept.length(), "while it plays")
+    if let Some(us) = jump {
+      ok_pl(p.seek(us), "seek")
+      ok_pl(p.seek(us + 200000L), "seek again at once")
+    }
+  }
+  assert_eq((cards, plains), if on_hardware(p) { (18, 0) } else { (0, 18) }, "\{cards} surfaces, \{plains} in RGBA")
+  let deadline = mono_us() + 30000000L
+  while !(p.state().status is Ended) && mono_us() < deadline {
+    sink.advance_us(100000L)
+    if let Surface(s) = p.picture_decoded() {
+      ok_ff(s.close(), "close")
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(1) }
+  }
+  assert_status(p.state(), PlaybackStatus::Ended, "the end")
+  assert_held(p, kept.length(), "at the end")
+  ok_pl(p.play(), "play it again")
+  assert_held(p, kept.length(), "from the start again")
+  p.close()
+  assert_true(wait_workers_zero(2000))
+  for s in kept {
+    assert_eq(ok_ff(s.rgba(), "rgba after the player was closed").pts_us, s.pts_us, "the same picture")
+    ok_ff(s.close(), "close")
+  }
+}
+
+/// `wait_sink_ready` without a look at the pictures, which would take them.
+fn wait_sink_ready_decoded(p : Player, sink : FakeAudioOut, least_us : Int64, what : String) -> Unit {
+  let deadline = mono_us() + 5000000L
+  while mono_us() < deadline {
+    let st = p.state()
+    let clk = ok_str(sink.clock(), "clock")
+    let all = p.core.with_lock(fn(c) { c.audio_eof })
+    if st.status is Playing && (all || (clk.written_frames - clk.position_frames) * 1000000L >= least_us * 48000L) {
+      return
+    }
+    if let Surface(s) = p.picture_decoded() {
+      ok_ff(s.close(), "close")
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(1) }
+  }
+  panic("\{what}: not ready within 5 s (status=\{status_name(p.state().status)})")
+}
+
+/// Takes `n` pictures by jumps to the first 1.6 s and closes none. An empty list where they come in RGBA.
+fn keep_surfaces(p : Player, n : Int) -> Array[ffmpeg::Surface] {
+  let kept : Array[ffmpeg::Surface] = []
+  while kept.length() < n {
+    ok_pl(p.seek((kept.length() % 40).to_int64() * 40000L), "seek")
+    match next_decoded(p, "with \{kept.length()} kept") {
+      Surface(s) => kept.push(s)
+      _ => break
+    }
+  }
+  kept
+}
+
+/// Opens `film` as a file in memory, or as a `Feed` with all of it at hand.
+fn open_for_surfaces(film : Bytes, as_feed : Bool, sink : FakeAudioOut) -> (Player, Option[ffmpeg::Feed]) {
+  let options = PlayerOptions::{ ..player_options(), audio_sink: Some(sink), surfaces: true }
+  if !as_feed {
+    return (ok_pl(Player::open_bytes(film, options), "open_bytes"), None)
+  }
+  let all = film.to_imm()
+  let feed = ok_ff(ffmpeg::Feed::new(all.length().to_int64()), "Feed::new")
+  feed_all_bg(feed, all)
+  (ok_pl(Player::open_feed(feed, options), "open_feed"), Some(feed))
+}
+
+/// Plays until the film ends or fails, never faster than its pictures are read, and hands each on. Those on the card are the
+/// caller's to close. Also says whether it is decoded on the card: after a failure the reader is gone and cannot be asked.
+fn play_through(p : Player, sink : FakeAudioOut, each : (PictureDecodedResult) -> Unit) -> (PlayerState, Bool) {
+  let deadline = mono_us() + 60000000L
+  let mut began = false
+  let mut hardware = false
+  let mut st = p.state()
+  while !(st.status is Ended || st.status is Failed) && mono_us() < deadline {
+    let got = p.picture_decoded()
+    let is_new = got is Surface(_) || got is Rgba(_)
+    each(got)
+    if is_new && !began {
+      began = true
+      hardware = on_hardware(p)
+      ok_pl(p.play(), "play")
+    }
+    st = p.state()
+    if st.status is Playing && p.core.with_lock(fn(c) { c.video_eof || c.video_q.length() > 0 }) {
+      sink.advance_us(5000L)
+    } else {
+      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+    }
+  }
+  (st, hardware)
+}
+
+test "surfaces: a program that closes none is told so" {
+  let film = film_for_surfaces(50)
+  let p = ok_pl(
+    Player::open_bytes(film, PlayerOptions::{ ..player_options(), audio_sink: Some(silent_sink()), surfaces: true }),
+    "open",
+  )
+  let kept : Array[ffmpeg::Surface] = []
+  let mut tries = 0
+  while tries < SURFACES_MOST + 8 && !(p.state().status is Failed) {
+    tries = tries + 1
+    ok_pl(p.seek((tries % 40).to_int64() * 40000L), "seek")
+    let deadline = mono_us() + 5000000L
+    while mono_us() < deadline && !(p.state().status is Failed) {
+      match p.picture_decoded() {
+        Surface(s) => {
+          kept.push(s)
+          break
+        }
+        Rgba(_) => break
+        _ => unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      }
+    }
+  }
+  if on_hardware(p) {
+    assert_eq(kept.length(), SURFACES_MOST, "kept \{kept.length()}")
+    assert_status(wait_status(p, PlaybackStatus::Failed, 2000), PlaybackStatus::Failed, "with \{kept.length()} kept")
+    assert_true(p.state().error is Some(PlayerError::Media(ffmpeg::FfmpegError::Other(code))) && code == ffmpeg::SURFACES_HELD)
+  } else {
+    assert_eq(kept.length(), 0, "surfaces without hardware")
+    assert_eq(p.state().status is Failed, false, "failed without hardware")
+  }
+  for s in kept {
+    ok_ff(s.close(), "close")
+  }
+  p.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "surfaces: what cannot go with them is refused" {
+  let film = film_for_surfaces(3)
+  let with_them = PlayerOptions::{ ..player_options(), surfaces: true }
+  for o in [
+    PlayerOptions::{ ..with_them, width: 64 },
+    PlayerOptions::{ ..with_them, height: 48 },
+    PlayerOptions::{ ..with_them, hardware: ffmpeg::Hardware::Off },
+  ] {
+    let options = PlayerOptions::{ ..o, audio_sink: Some(silent_sink()) }
+    assert_true(Player::open_bytes(film, options) is Err(PlayerError::BadArg))
+    assert_true(Player::open_imm(film.to_imm(), options) is Err(PlayerError::BadArg))
+    let feed = ok_ff(ffmpeg::Feed::new(film.length().to_int64()), "Feed::new")
+    assert_true(Player::open_feed(feed, options) is Err(PlayerError::BadArg))
+    let _ = feed.close()
+  }
+  assert_true(wait_workers_zero(2000))
+}
+
+test "surfaces: a program that plays on and closes none is told so, and gets no picture in RGBA before" {
+  let film = film_for_surfaces(150)
+  for as_feed in [false, true] {
+    let what = if as_feed { "a feed" } else { "a file" }
+    let sink = silent_sink()
+    let (p, feed) = open_for_surfaces(film, as_feed, sink)
+    let kept : Array[ffmpeg::Surface] = []
+    let mut plains = 0
+    let (st, hardware) = play_through(p, sink, fn(got) {
+      match got {
+        Surface(s) => kept.push(s)
+        Rgba(_) => plains = plains + 1
+        _ => ()
+      }
+    })
+    if hardware {
+      assert_eq(plains, 0, "\{what}: \{plains} in RGBA beside \{kept.length()} surfaces")
+      assert_status(st, PlaybackStatus::Failed, "\{what}: \{kept.length()} kept")
+      assert_true(st.error is Some(PlayerError::Media(ffmpeg::FfmpegError::Other(code))) && code == ffmpeg::SURFACES_HELD)
+      // The sound of a feed runs out with the last few pictures, and then no more are shown.
+      let least = if as_feed { SURFACES_MOST - 8 } else { SURFACES_MOST }
+      assert_msg(kept.length() >= least && kept.length() <= SURFACES_MOST, "\{what}: \{kept.length()} kept")
+    } else {
+      assert_status(st, PlaybackStatus::Ended, what)
+      assert_eq((kept.length(), plains), (0, 150), "\{what} without hardware")
+    }
+    for s in kept {
+      ok_ff(s.close(), "close")
+    }
+    p.close()
+    if let Some(f) = feed {
+      let _ = f.close()
+    }
+    assert_true(wait_workers_zero(2000))
+  }
+}
+
+test "surfaces: a jump finds room though the program keeps all but one" {
+  // Only the first picture can be decoded alone, so a jump by more than 2 s shows that one before the exact one.
+  let path = "/tmp/pion_ffp_surfaces_\{mono_us()}.mkv"
+  let f = ok_ff(ffmpeg::Writer::open(path, ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "matroska",
+    video: Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(128, 96, 25), bit_rate: 2000000L, options: [("g", "100"), ("bf", "0")] }),
+    audio: [],
+  }), "Writer::open")
+  for i in 0..<100 {
+    let picture = Bytes::new(128 * 96 * 4)
+    for k in 0..<picture.length() {
+      picture[k] = if k % 4 == 3 { 255.to_byte() } else { (30 + i * 37 % 190).to_byte() }
+    }
+    ok_ff(f.write_video(picture), "write_video")
+  }
+  ok_ff(f.finish(), "finish")
+  ok_ff(f.close(), "close the writer")
+  let p = ok_pl(Player::open(path, PlayerOptions::{ ..player_options(), audio_sink: Some(silent_sink()), surfaces: true }), "open")
+  let kept = keep_surfaces(p, SURFACES_MOST - 1)
+  for jump in [(3000000L, 3000000L), (3600000000L, 3960000L), (2400000L, 2400000L), (3960000L, 3960000L)] {
+    let (to_us, want_us) = jump
+    let what = "a jump to \{to_us} us with \{kept.length()} kept"
+    ok_pl(p.seek(to_us), "seek")
+    // Not looked at before the exact one is there, so the one before it is still the player's.
+    let deadline = mono_us() + 5000000L
+    while p.core.with_lock(fn(c) { c.video_seek_gen != c.seek_gen || c.video_q.is_empty() }) && p.state().error is None &&
+    mono_us() < deadline {
+      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+    }
+    match next_decoded(p, what) {
+      Surface(s) => {
+        assert_eq_i64(s.pts_us, want_us, what)
+        ok_ff(s.close(), "close")
+      }
+      Rgba(got) => {
+        assert_eq(on_hardware(p), false, "\{what}: in RGBA")
+        assert_eq_i64(got.pts_us, want_us, what)
+      }
+      _ => ()
+    }
+    assert_eq(p.state().status is Failed, false, what)
+  }
+  for s in kept {
+    ok_ff(s.close(), "close")
+  }
+  p.close()
+  assert_true(wait_workers_zero(2000))
+  remove_file(path)
+}
+
+test "surfaces: a feed whose sound lies behind more pictures than may stay on the card plays to its end" {
+  // 5 s of pictures, and sound for the last 0.6 s of them. 110 pictures lie before it, and the decoder keeps a few of those back.
+  let film = film_for_surfaces(125)
+  silence_before(film, 4400)
+  let sink = silent_sink()
+  let (p, feed) = open_for_surfaces(film, true, sink)
+  let mut cards = 0
+  let mut plains = 0
+  let mut last_us = -1L
+  let (st, hardware) = play_through(p, sink, fn(got) {
+    let us = match got {
+      Surface(s) => {
+        cards = cards + 1
+        ok_ff(s.close(), "close")
+        s.pts_us
+      }
+      Rgba(f) => {
+        plains = plains + 1
+        f.pts_us
+      }
+      _ => return
+    }
+    assert_eq_i64(us - last_us, if last_us < 0L { 1L } else { 40000L }, "after the picture at \{last_us}")
+    last_us = us
+  })
+  assert_status(st, PlaybackStatus::Ended, "the end")
+  assert_eq(cards + plains, 125, "\{cards} surfaces and \{plains} in RGBA")
+  if hardware {
+    // Those that the card had no room for before the sound came. The ones after it could wait for room.
+    assert_msg(plains > 0 && plains < 125 - SURFACES_MOST, "\{plains} in RGBA")
+  } else {
+    assert_eq(cards, 0, "surfaces without hardware")
+  }
+  assert_held(p, 0, "at the end")
+  p.close()
+  if let Some(f) = feed {
+    let _ = f.close()
+  }
+  assert_true(wait_workers_zero(2000))
+}
+
+test "surfaces: a feed of 60 pictures a second keeps each on the card" {
+  // Its sound is read a second ahead, and the 60 pictures of that second are nearly all that the card may keep.
+  let film = film_for_surfaces(180, fps = 60)
+  let sink = silent_sink()
+  let (p, feed) = open_for_surfaces(film, true, sink)
+  let mut cards = 0
+  let mut plains = 0
+  let (st, hardware) = play_through(p, sink, fn(got) {
+    match got {
+      Surface(s) => {
+        cards = cards + 1
+        ok_ff(s.close(), "close")
+      }
+      Rgba(_) => plains = plains + 1
+      _ => ()
+    }
+  })
+  assert_status(st, PlaybackStatus::Ended, "the end")
+  assert_eq((cards, plains), if hardware { (180, 0) } else { (0, 180) }, "\{cards} surfaces, \{plains} in RGBA")
+  assert_held(p, 0, "at the end")
+  p.close()
+  if let Some(f) = feed {
+    let _ = f.close()
+  }
+  assert_true(wait_workers_zero(2000))
+}
+
+test "surfaces: what is done when the card is full" {
+  let film = film_for_surfaces(25)
+  let what = fn(todo : CardFull) -> String {
+    match todo {
+      Wait => "wait"
+      Convert => "convert"
+      Fail => "fail"
+    }
+  }
+  for as_feed in [false, true] {
+    let sink = silent_sink()
+    let (p, feed) = open_for_surfaces(film, as_feed, sink)
+    // (queued, sound queued in ms, whether it buffers) and what is to be done for a file and for a feed. It stops to buffer at 150 ms.
+    for row in [
+      (0, 900, false, "fail", "fail"),
+      (1, 900, false, "wait", "wait"),
+      (62, 900, false, "wait", "wait"),
+      (62, 90, false, "wait", "convert"),
+      (32, 0, false, "wait", "convert"),
+      (31, 0, false, "wait", "wait"),
+      (62, 140, true, "wait", "convert"),
+      (31, 140, true, "wait", "fail"),
+      (62, 900, true, "wait", "wait"),
+      (31, 900, true, "wait", "wait"),
+    ] {
+      let (queued, sound_ms, buffers, of_file, of_feed) = row
+      let got = p.core.with_lock(fn(c) {
+        let was = (c.audio_q_us, c.buffering, c.audio_eof)
+        c.audio_q_us = sound_ms.to_int64() * 1000L
+        c.buffering = buffers
+        c.audio_eof = false
+        let todo = c.when_card_full(queued, None, 0L)
+        c.audio_q_us = was.0
+        c.buffering = was.1
+        c.audio_eof = was.2
+        todo
+      })
+      assert_eq(what(got), if as_feed { of_feed } else { of_file }, "\{queued} queued, \{sound_ms} ms of sound, buffering: \{buffers}, feed: \{as_feed}")
+    }
+    p.close()
+    if let Some(f) = feed {
+      let _ = f.close()
+    }
+    assert_true(wait_workers_zero(2000))
+  }
+}

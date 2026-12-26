@@ -1,3 +1,5 @@
+import "ffmpeg"
+
 test "docs: quick start API compiles and handles missing file cleanly" {
   match ffmpeg_player::Player::open("/nonexistent_pion_ffmpeg_player_doc_test.mkv", ffmpeg_player::player_options()) {
     Ok(p) => {
@@ -9,5 +11,73 @@ test "docs: quick start API compiles and handles missing file cleanly" {
         panic("empty error message")
       }
     }
+  }
+}
+
+// Of the example in "4K and HDR: pictures that stay on the graphics card", the parts that a program brings along.
+unsafe fn show(picture : Ptr, turn : Int, mirrored : Bool) -> Unit {
+  if ptr_addr(picture) == 0L || turn % 90 != 0 || mirrored {
+    panic("not a picture to show: turn \{turn}, mirrored \{mirrored}")
+  }
+}
+
+fn upload(rgba : ImmBytes, width : Int, height : Int) -> Unit {
+  if rgba.length() != width * height * 4 {
+    panic("not a whole picture")
+  }
+}
+
+/// Shows what belongs on the screen now: call it each time the window draws. `show` and `upload` are the program's own; the
+/// first is a native function that gives a `CVPixelBufferRef` to the layer.
+fn show_now(p : ffmpeg_player::Player) -> Unit {
+  match p.picture_decoded() {
+    Surface(s) => {
+      let _ = s.with_pixel_buffer(fn(picture) { unsafe { show(picture.ptr(), s.rotation, s.mirrored) } })
+      let _ = s.close() // always, or its memory is never given back
+    }
+    Rgba(f) => upload(f.rgba, f.width, f.height)
+    Unchanged => () // go on showing the last one
+    Empty => () // nothing to show yet
+  }
+}
+
+test "docs: a film with `surfaces` goes through the example to its end" {
+  let film = {
+    let config = ffmpeg::WriterConfig::{
+      ..ffmpeg::writer_config(),
+      format: "matroska",
+      video: Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(128, 96, 25), bit_rate: 1000000L }),
+    }
+    match ffmpeg::Writer::open_memory(config) {
+      Ok(w) => {
+        for _ in 0..<5 {
+          if w.write_video(Bytes::new(128 * 96 * 4)) is Err(e) {
+            panic(e.message())
+          }
+        }
+        let made = w.finish_bytes()
+        let _ = w.close()
+        match made {
+          Ok(b) => b
+          Err(e) => panic(e.message())
+        }
+      }
+      Err(e) => panic(e.message())
+    }
+  }
+  match ffmpeg_player::Player::open_bytes(film, ffmpeg_player::PlayerOptions::{ ..ffmpeg_player::player_options(), surfaces: true }) {
+    Ok(p) => {
+      let _ = p.play()
+      let until = ffmpeg_player::mono_us() + 10000000L
+      while !(p.state().status is Ended) && p.state().error is None && ffmpeg_player::mono_us() < until {
+        show_now(p)
+      }
+      let s = p.state()
+      p.close()
+      if !(s.status is Ended) || s.error is Some(_) {
+        panic("the film did not play to its end")
+      }
+    }
+    Err(e) => panic(e.message())
   }
 }

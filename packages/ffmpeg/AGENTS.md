@@ -184,6 +184,15 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - The decoder makes one cue at most of what it gets at once, so a picture goes in piece by piece, each up to a code that changes the screen. It is never flushed: what is still on at the end, or where the clock is set back, is taken off by the code for that (`cap_wipe`), since FFmpeg guesses an end from the cue before and drops what rolled up.
 - The reference is `movie=..[out+subcc]` of the `ffmpeg` program on a film with one channel.
 
+## FFmpeg filters that go wrong (`packages/ffmpeg/native/pion_ffmpeg_faults.h`)
+
+- a part of `pion_ffmpeg.c`, included before `configure_graph`, which every graph goes through, the transcoder's too; tests in `pion_ffmpeg_faults_test.h`.
+- What goes wrong inside a filter of `ALLOWED` is kept away here: gone around where the picture comes out right, else refused in words. Never with `av_force_cpu_flags`: that is one for the whole process, and other threads have filters open.
+- `extractplanes`, `histogram`, `vectorscope` and `waveform` are asked for their formats before all others (`ask_first`): an answer they give too early lacks a half, and FFmpeg from 7.0 on reads it. A filter that takes its formats from the one in front, and says `EAGAIN` after it has set some of them, belongs on that list. The last three never have a whole answer to some formats: where such a one comes straight from a `buffer` or a `format` (`sure_format`) the graph is refused. `waveform_answers` has its lists by name, since a new format may look like one of them: run `test_half_answers`, which goes through every format, with each new version.
+- `gblur` in x86 assembler needs more columns than it works on at once, and more than one row. `blur_fails` says which sizes go wrong, as a comparison with its C code found them, pixel by pixel, and `check_blur` refuses those.
+- `waveform` of FFmpeg before 6.1 ends the process at a grey picture above 8 bits (`check_grey_waves`).
+- Sizes, and formats that FFmpeg chose, are known only once the graph is made: what rests on them is looked at in `check_made`.
+
 ## FFmpeg filter commands (`packages/ffmpeg/native/pion_ffmpeg_command.h`)
 
 - a part of `pion_ffmpeg.c`, included once at its end; tests in `pion_ffmpeg_command_test.h`, the Pion side in `src/command.pion`.

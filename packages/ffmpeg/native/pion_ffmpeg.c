@@ -52,6 +52,7 @@
 #include <libavutil/avstring.h>
 #include <libavutil/bprint.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/cpu.h>
 #include <libavutil/display.h>
 #include <libavutil/downmix_info.h>
 #include <libavutil/hwcontext.h>
@@ -9804,9 +9805,15 @@ static int32_t check_loops(const AVFilterGraph *graph) {
     return 0;
 }
 
+#include "pion_ffmpeg_faults.h"
+
 // Makes a graph whose ends are all linked ready to run, and looks at the sizes it came to.
 static int32_t configure_graph(AVFilterGraph *graph) {
     int32_t st = check_loops(graph);
+    if (st == 0) {
+        ask_first(graph);
+        st = check_halves(graph);
+    }
     if (st == 0) {
         int rc = WHY(avfilter_graph_config(graph, NULL));
         // `scale` of old versions finds an option it does not know only here.
@@ -9819,6 +9826,9 @@ static int32_t configure_graph(AVFilterGraph *graph) {
             if (link->type == AVMEDIA_TYPE_VIDEO && !size_ok(link->w, link->h)) {
                 st = PION_FFMPEG_E_LIMIT;
             }
+        }
+        if (st == 0) {
+            st = check_made(ctx);
         }
     }
     return st;

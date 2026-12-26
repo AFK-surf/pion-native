@@ -53,14 +53,18 @@ static int make_dir(char *path) { return _mkdir(path); }
 static int make_dir(char *path) { return mkdtemp(path) != NULL ? 0 : -1; }
 #endif
 
+// GCC's names for the sanitizers: Clang before 22, and so Apple's, has none.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__)
+#define __SANITIZE_ADDRESS__ 1
+#endif
+#if __has_feature(thread_sanitizer) && !defined(__SANITIZE_THREAD__)
+#define __SANITIZE_THREAD__ 1
+#endif
+#endif
 #if defined(__SANITIZE_THREAD__)
 #define WITH_TSAN 1
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define WITH_TSAN 1
-#endif
-#endif
-#if !defined(WITH_TSAN)
+#else
 #define WITH_TSAN 0
 #endif
 
@@ -1193,16 +1197,7 @@ static int both_ways_in(const char *path, int deep) {
 static int both_ways(const char *path) { return both_ways_in(path, 0); }
 
 // FFmpeg's threads look like races to a sanitizer that did not see FFmpeg being built.
-#if defined(__SANITIZE_THREAD__)
-#define THREADS 1
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define THREADS 1
-#endif
-#endif
-#if !defined(THREADS)
-#define THREADS 4
-#endif
+#define THREADS (WITH_TSAN ? 1 : 4)
 
 #if defined(PION_FFMPEG_TESTING)
 void pion_ffmpeg_test_device_fails(int picture, int packet, int64_t kept_bytes);

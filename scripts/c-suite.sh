@@ -209,7 +209,7 @@ libs_for() {
 # Defines of a package's C test build: test-only ones (never in its pion.toml), and `PION_OPUS_BUNDLED`.
 defs_for() {
   case "$1" in
-    aio) echo "-DPION_AIO_TESTING" ;;
+    aio) echo "-DPION_AIO_TESTING -DPION_AIO_BUILT_$variant" ;; # `pion_aio_sanitize.h`
     audio_out) echo "-DPION_AUDIO_OUT_TESTING" ;;
     ffmpeg) echo "-DPION_FFMPEG_TESTING" ;;
     fs_ops) echo "-DPION_FS_OPS_TESTING" ;;

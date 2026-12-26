@@ -2012,12 +2012,12 @@ static int take_frames(job_t *j, decoder_t *d) {
     return 0;
 }
 
-static int send(job_t *j, decoder_t *d, const AVPacket *pkt) {
+static int send(job_t *j, decoder_t *d, AVPacket *pkt) {
     if (pkt != NULL && pkt->size <= 0) {
         return 0; // a decoder would take it for the end of the input
     }
     int before = g_ran_out;
-    int rc = avcodec_send_packet(d->ctx, pkt);
+    int rc = pkt != NULL && d == &j->r->audio[0] ? send_sound(j->r, d, pkt) : avcodec_send_packet(d->ctx, pkt);
     int lost = too_large(j, d, before);
     return rc < 0 && rc != AVERROR_EOF && !damaged(rc) && !lost ? rc : take_frames(j, d);
 }
@@ -7082,7 +7082,11 @@ static int job_step(job_t *j, int64_t *info) {
             }
         }
         j->audio_over = past;
-        rc = past ? 0 : j->copy.audio != NULL ? copy_audio(j, p) : send(j, &r->audio[0], p);
+        if (past) {
+            is_first(r, &r->audio[0], p); // or a later part takes the next one for it
+        } else {
+            rc = j->copy.audio != NULL ? copy_audio(j, p) : send(j, &r->audio[0], p);
+        }
     }
     return rc < 0 ? rc : PION_FFMPEG_JOB_MORE;
 }
@@ -8663,7 +8667,7 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t h, uint8_t **out, int64_t *info) {
             r->eof = 1;
             rc = avcodec_send_packet(d->ctx, NULL);
         } else if (rc >= 0) {
-            rc = r->pkt->stream_index == d->index && r->pkt->size > 0 ? avcodec_send_packet(d->ctx, r->pkt) : 0;
+            rc = r->pkt->stream_index == d->index && r->pkt->size > 0 ? send_sound(r, d, r->pkt) : 0;
             av_packet_unref(r->pkt);
         } else {
             n = status_of(rc); // the file, not a packet

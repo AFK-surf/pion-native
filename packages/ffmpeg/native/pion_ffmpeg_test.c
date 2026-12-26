@@ -1894,45 +1894,6 @@ static int picture(int64_t r, int64_t *info, int *grey, uint8_t red[4]) {
     return 1;
 }
 
-// All sound to the end, in bytes, and when the first of it begins.
-static int64_t all_sound(int64_t r, int64_t *first) {
-    int64_t info[15], n = 0, all = 0;
-    uint8_t *out = NULL;
-    *first = -1;
-    while ((n = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
-        if (info[0] == PION_FFMPEG_KIND_AUDIO) {
-            *first = all == 0 ? info[1] : *first;
-            all += n;
-        }
-        pion_ffmpeg_free(out);
-    }
-    EQ(n, 0);
-    return all;
-}
-
-// Back at the beginning a film sounds as it did at first, without what the encoder put before it.
-static void test_delay(void) {
-    static const char *const formats[] = {"d.mkv", "d.mp4", "d.mov"};
-    char path[512];
-    for (int f = 0; f < 3; f++) {
-        make(at(path, formats[f]), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\0aac\0"), 4000000);
-        for (int video = 1; video >= 0; video--) {
-            int64_t r = reader(path, video, 1);
-            CHECK(r > 0);
-            int64_t first = 0, again = 0;
-            int64_t all = all_sound(r, &first);
-            EQ(first, 0);
-            for (int k = 0; k < 2; k++) {
-                EQ(pion_ffmpeg_reader_seek(r, 0), 0);
-                EQ(all_sound(r, &again), all);
-                EQ(again, 0);
-            }
-            EQ(pion_ffmpeg_reader_close(r), 0);
-        }
-        EQ(remove(path), 0);
-    }
-}
-
 static void test_lossy(void) {
     char path[512];
     int64_t info[15];
@@ -7572,6 +7533,384 @@ static int32_t beside(int64_t h, const char *path, int stream, int64_t offset_us
     return pion_ffmpeg_remux_track(h, path, (int64_t)strlen(path), NULL, 0, stream, offset_us, NULL, 0, 0);
 }
 
+typedef struct {
+    int64_t bytes, first; // of the sound of all tracks, and when the first of it begins
+    uint64_t sum;
+    int64_t shown, from; // how many pictures, and when the first of them comes
+} heard_t;
+
+// All sound and all pictures to the end.
+static heard_t all_sound(int64_t r) {
+    heard_t h = {0, INT64_MAX, 0, 0, INT64_MAX};
+    int64_t info[15], n = 0;
+    uint8_t *out = NULL;
+    while ((n = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
+        if (info[0] == PION_FFMPEG_KIND_AUDIO) {
+            h.bytes += n;
+            h.first = info[1] < h.first ? info[1] : h.first;
+            h.sum = h.sum * 31 + sum_of(out, (int)n);
+        } else {
+            h.from = h.shown++ == 0 ? info[1] : h.from;
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(n, 0);
+    return h;
+}
+
+// A film with its pictures or without them, and with its best track of sound (`tracks` 0), the streams 1 and 2, or 0 as well.
+static int64_t film(const char *path, int pictures, int tracks) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS + 3] = {pictures, 1, 0, 0, 0, 0, 1, 0, tracks, [PION_FFMPEG_RCFG_CELLS] = 1, 2, 0};
+    int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(r > 0);
+    return r;
+}
+
+// Back at the beginning a film sounds as it did at first, without what the encoder put before it, also where the sound
+// begins later than the pictures, and shows the same. Answers what comes at first. `unmet`: so many bytes an encoder put before
+// a track which begins later than FFmpeg looks when it opens a file: a new reader that goes past the beginning gives them too.
+static heard_t sounds_again(const char *path, int pictures, int tracks, int64_t unmet) {
+    int64_t r = film(path, pictures, tracks), fresh = film(path, pictures, tracks);
+    heard_t all = all_sound(r);
+    for (int k = 0; k < 3; k++) { // the last time with decoders that have read nothing, which give the same samples
+        EQ(pion_ffmpeg_reader_seek(k < 2 ? r : fresh, 0), 0);
+        heard_t again = all_sound(k < 2 ? r : fresh);
+        EQ(again.bytes, all.bytes);
+        EQ(again.first, all.first);
+        EQ(again.shown, all.shown);
+        EQ(again.from, all.from);
+        CHECK(k < 2 || strstr(path, ".mkv") == NULL || again.sum == all.sum); // FFmpeg passes over the first packet of an MP4
+    }
+    EQ(pion_ffmpeg_reader_close(fresh), 0);
+    // Elsewhere it sounds the same whether anything was read before or not: a decoder that is new leaves nothing out there.
+    fresh = film(path, pictures, tracks);
+    EQ(pion_ffmpeg_reader_seek(r, 1000000), 0);
+    EQ(pion_ffmpeg_reader_seek(fresh, 1000000), 0);
+    heard_t later = all_sound(r), other = all_sound(fresh);
+    int64_t more = other.bytes - later.bytes, sooner = later.first - other.first;
+    CHECK((more == 0 && sooner == 0) || (unmet > 0 && more == unmet && sooner >= 0 && sooner < 25000));
+    EQ(pion_ffmpeg_reader_close(fresh), 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    return all;
+}
+
+// So does a track that FFmpeg meets for the first time at `to`. That is heard at a keyframe, where nothing is dropped: go to
+// the next one, and then to its time.
+static void sounds_from(const char *path, int tracks, int64_t to) {
+    int64_t r = film(path, 1, tracks);
+    all_sound(r);
+    for (int k = 0; k < 2; k++) {
+        int64_t fresh = film(path, 1, tracks);
+        EQ(k == 0 ? pion_ffmpeg_reader_seek_keyframe(r, to) : pion_ffmpeg_reader_seek(r, to), k == 0);
+        EQ(k == 0 ? pion_ffmpeg_reader_seek_keyframe(fresh, to) : pion_ffmpeg_reader_seek(fresh, to), k == 0);
+        heard_t later = all_sound(r), want = all_sound(fresh);
+        EQ(later.bytes, want.bytes);
+        EQ(later.first, want.first);
+        EQ(later.from, want.from);
+        EQ(pion_ffmpeg_reader_close(fresh), 0);
+        to = want.from;
+    }
+    EQ(pion_ffmpeg_reader_close(r), 0);
+}
+
+// From its first sound, at `from_us`, up to the first picture, at `until_us`, a film gives the same sound from anywhere,
+// read with its pictures or without.
+static void sounds_alone(const char *path, int64_t from_us, int64_t until_us) {
+    int64_t with = film(path, 1, 0), without = film(path, 0, 0);
+    for (int64_t at = 0; at <= until_us; at += 50000) {
+        EQ(pion_ffmpeg_reader_seek(with, at), 0);
+        EQ(pion_ffmpeg_reader_seek(without, at), 0);
+        heard_t a = all_sound(with), b = all_sound(without);
+        EQ(a.bytes, b.bytes);
+        EQ(a.first, b.first);
+        CHECK(a.first <= (at > from_us ? at : from_us) + 5000); // Opus leaves out a little more after a seek
+    }
+    EQ(pion_ffmpeg_reader_close(with), 0);
+    EQ(pion_ffmpeg_reader_close(without), 0);
+}
+
+// `from` with each stream later by its own `by_us`, or without it (-1). `keys_us`, if any: until then a stream does not say
+// which packets are keyframes, 0 for one that always does (before 7.1 FFmpeg says it of all sound). With `ahead_us` pictures
+// lie that much earlier in the file than they come, and each packet has a cluster of its own. With `delay` that is how many
+// samples the encoder of the sound put before the beginning, as far as the file says.
+static void moved(const char *from, const char *to, const int64_t *by_us, const int64_t *keys_us, int64_t ahead_us, int delay) {
+    AVFormatContext *in = NULL, *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    AVDictionary *options = NULL;
+    int at[4], n = 0;
+    CHECK(pkt != NULL && avformat_open_input(&in, from, NULL, NULL) >= 0 && avformat_find_stream_info(in, NULL) >= 0);
+    CHECK(in->nb_streams <= 4 && avformat_alloc_output_context2(&out, NULL, NULL, to) >= 0);
+    for (unsigned i = 0; i < in->nb_streams; i++) {
+        at[i] = by_us[i] < 0 ? -1 : n++;
+        AVStream *st = by_us[i] < 0 ? NULL : avformat_new_stream(out, NULL);
+        CHECK(by_us[i] < 0 || (st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[i]->codecpar) >= 0));
+        if (st != NULL) {
+            st->codecpar->codec_tag = 0;
+            st->time_base = in->streams[i]->time_base;
+        }
+        if (st != NULL && delay > 0 && st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            st->codecpar->initial_padding = delay;
+            if (st->codecpar->codec_id == AV_CODEC_ID_OPUS) {
+                AV_WL16(st->codecpar->extradata + 10, delay);
+            }
+        }
+    }
+    CHECK(ahead_us == 0 || av_dict_set_int(&options, "cluster_size_limit", 1, 0) >= 0);
+    CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, &options) >= 0);
+    EQ(av_dict_count(options), 0);
+    while (av_read_frame(in, pkt) >= 0) {
+        int i = pkt->stream_index;
+        if (at[i] < 0) {
+            av_packet_unref(pkt);
+            continue;
+        }
+        const AVStream *st = in->streams[i];
+        int64_t by = av_rescale_q(by_us[i], (AVRational){1, 1000000}, st->time_base);
+        pkt->pts += by;
+        pkt->dts = pkt->pts - (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ? av_rescale_q(ahead_us, (AVRational){1, 1000000}, st->time_base) : 0);
+        av_packet_rescale_ts(pkt, st->time_base, out->streams[at[i]]->time_base);
+        int64_t now_us = av_rescale_q(pkt->pts, out->streams[at[i]]->time_base, (AVRational){1, 1000000});
+        pkt->flags &= keys_us != NULL && keys_us[i] > 0 && now_us < keys_us[i] ? ~AV_PKT_FLAG_KEY : ~0;
+        pkt->stream_index = at[i];
+        pkt->pos = -1;
+        CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+    av_dict_free(&options);
+}
+
+// A copy of the pictures of `pictures` and of the sound of `sounds`, each a track that begins at its own `by_us`.
+static void joined(const char *to, const char *pictures, const char *const sounds[], const int64_t *by_us, int n) {
+    int64_t actual = 0, h = remuxer(to, PION_FFMPEG_COPY_VIDEO);
+    EQ(add(h, pictures, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    for (int i = 0; i < n; i++) {
+        EQ(beside(h, sounds[i], -1, by_us[i]), 0);
+    }
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+}
+
+// `samples` of sound without pictures.
+static void sound_alone(const char *path, const char *names, int64_t names_len, int samples) {
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0};
+    static int16_t pcm[RATE * 2];
+    CHECK(samples <= RATE);
+    sound(pcm, 0, samples);
+    int64_t w = writer(path, names, names_len, cfg);
+    CHECK(w > 0);
+    EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, samples * 4), 0);
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+}
+
+// 10 ms of Opus are one packet, the first and the last: what is to be left out at its end hides nothing of what lies before
+// the beginning.
+static void test_delay_of_one(void) {
+    char path[512];
+    if (avcodec_find_encoder_by_name("opus") == NULL) {
+        printf("skipped: delay of one packet of Opus, no encoder\n");
+        return;
+    }
+    for (int i = 0; i < 2; i++) {
+        sound_alone(at(path, i == 0 ? "one.mkv" : "one.ogg"), NAMES("\0\0\0\0\0opus\0strict=-2"), RATE / 100);
+        int64_t r = film(path, 0, 0);
+        heard_t all = all_sound(r);
+        for (int k = 0; k < 2; k++) {
+            EQ(pion_ffmpeg_reader_seek(r, 0), 0);
+            heard_t again = all_sound(r);
+            EQ(again.first, all.first);
+            // FFmpeg from 8.1 on forgets in Matroska what to leave out at the end, but only when it opens the file.
+            CHECK(again.bytes == all.bytes || (i == 0 && again.bytes == RATE / 100 * 4 && all.bytes == (20 * RATE / 1000 - 120) * 4));
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        EQ(remove(path), 0);
+    }
+}
+
+// What an encoder puts before the beginning may be the whole first packet. The second one then begins where the sound does, and
+// nothing of it is left out: not at first, nor from the beginning again or from right behind it, also when nothing was read.
+static void test_delay_of_a_packet(void) {
+    static const char *const files[] = {"whole.ogg", "whole.mp4", "whole.mkv"};
+    char path[512], names[1400];
+    if (avcodec_find_encoder_by_name("opus") == NULL) {
+        printf("skipped: delay of a whole packet of Opus, no encoder\n");
+        return;
+    }
+    for (int i = 0; i < 3; i++) {
+        sound_alone(at(path, files[i]), NAMES("\0\0\0\0\0opus\0strict=-2\nopus_delay=2.5"), RATE);
+        int64_t r = film(path, 0, 0);
+        heard_t all = all_sound(r);
+        EQ(all.bytes, RATE * 4);
+        for (int k = 0; k < 4; k++) {
+            int64_t fresh = film(path, 0, 0), from = k < 2 ? r : fresh;
+            EQ(pion_ffmpeg_reader_seek(from, k % 2 == 0 ? 0 : 1000), 0);
+            heard_t again = all_sound(from);
+            EQ(again.bytes, all.bytes);
+            EQ(again.first, all.first);
+            EQ(pion_ffmpeg_reader_close(fresh), 0);
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        EQ(remove(path), 0);
+    }
+    if (av_guess_format("hls", NULL, NULL) == NULL || av_find_input_format("hls") == NULL) {
+        return;
+    }
+    // In pieces, whose places FFmpeg counts anew: the first packets of all of them lie at the same one, but only that of the
+    // first piece begins the sound. What comes before it is part of the times here, as this container does not say it.
+    int n = snprintf(names, sizeof(names), "hls%chls_time=0.25\nhls_segment_type=fmp4\nhls_list_size=0\nhls_segment_filename=%s%c%c%c%copus%cstrict=-2\nopus_delay=2.5", 0,
+                     at(path, "whole%d.m4s"), 0, 0, 0, 0, 0);
+    sound_alone(at(path, "whole.m3u8"), names, n + 1, RATE);
+    int64_t r = film(path, 0, 0);
+    heard_t all = all_sound(r);
+    EQ(all.bytes, RATE * 4);
+    EQ(all.first, 2500);
+    EQ(pion_ffmpeg_reader_seek(r, 500000), 0);
+    heard_t later = all_sound(r);
+    // Before 8.0 FFmpeg goes too far there.
+    CHECK(LIBAVFORMAT_VERSION_MAJOR < 62 || (later.first == 500000 && later.bytes == (RATE / 2 + 120) * 4));
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    EQ(remove(path), 0);
+    EQ(remove(at(path, "init.mp4")), 0);
+    for (int i = 0; i < 5; i++) {
+        char piece[32];
+        snprintf(piece, sizeof(piece), "whole%d.m4s", i);
+        remove(at(path, piece)); // four or five, by how the last packet falls
+    }
+}
+
+// A picture may lie behind the first packet of such a sound, when the beginning is longer than that. Whoever has seen it and goes
+// elsewhere then hears there what a new reader does: what was still to be left out is not taken off there.
+static void test_delay_unspent(void) {
+    char path[512], late[512];
+    for (int i = 0; i < 2; i++) {
+        if (i == 0) {
+            make(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0aac\0"), 4000000);
+        } else if (avcodec_find_encoder_by_name("opus") == NULL) {
+            printf("skipped: delay of Opus that is not spent, no encoder\n");
+            break;
+        } else {
+            make(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2\nopus_delay=2.5"), 4000000);
+        }
+        // As Apple's encoder of AAC has it, and libopus.
+        moved(path, at(late, "between.mkv"), (const int64_t[]){0, i == 0 ? 10000 : 1000}, NULL, 0, i == 0 ? 2112 : 312);
+        int64_t to = 1000000;
+        for (int k = 0; k < 2; k++) { // to a keyframe, where nothing is dropped, and then to its time
+            int64_t r = film(late, 1, 0), fresh = film(late, 1, 0), info[15];
+            uint8_t *out = NULL;
+            do { // before 8.1 FFmpeg leaves out nothing of AAC in Matroska, so there some of it comes first
+                CHECK(pion_ffmpeg_reader_next(r, &out, info) > 0);
+                pion_ffmpeg_free(out);
+            } while (info[0] != PION_FFMPEG_KIND_VIDEO);
+            EQ(k == 0 ? pion_ffmpeg_reader_seek_keyframe(r, to) : pion_ffmpeg_reader_seek(r, to), k == 0);
+            EQ(k == 0 ? pion_ffmpeg_reader_seek_keyframe(fresh, to) : pion_ffmpeg_reader_seek(fresh, to), k == 0);
+            heard_t later = all_sound(r), want = all_sound(fresh);
+            EQ(later.bytes, want.bytes);
+            EQ(later.first, want.first);
+            EQ(later.from, want.from);
+            EQ(pion_ffmpeg_reader_close(fresh), 0);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            to = want.from;
+        }
+        EQ(remove(late), 0);
+        EQ(remove(path), 0);
+    }
+}
+
+static void test_delay(void) {
+    static const char *const formats[] = {"d.mkv", "d.mp4", "d.mov"};
+    // Pictures (or none) and three tracks (or two): the first of them is never the one that begins first.
+    static const int64_t begins[][4] = {{1000000, 500000, 0, -1}, {500000, 15000, 0, -1}, {-1, 500000, 15000, 0}};
+    char path[512], late[512], all[512];
+    int64_t actual = 0;
+    for (int i = 0; i < 3; i++) {
+        make(at(path, formats[i]), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\0aac\0"), 4000000);
+        EQ(sounds_again(path, 1, 0, 0).first, 0);
+        EQ(sounds_again(path, 0, 0, 0).first, 0);
+        EQ(remove(path), 0);
+    }
+    for (int i = 0; i < 2; i++) { // Opus' decoder leaves the beginning out by itself, but only once
+        if (i == 0) {
+            make(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0aac\0"), 4000000);
+        } else if (avcodec_find_encoder_by_name("opus") == NULL) {
+            printf("skipped: delay of Opus, no encoder\n");
+            break;
+        } else {
+            make(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2"), 4000000);
+        }
+        sounds_again(path, 0, 0, 0);
+        sounds_again(path, 1, 0, 0);
+        moved(path, at(late, "alone.mkv"), (const int64_t[]){500000, 0}, NULL, 0, 0);
+        int64_t first = sounds_again(late, 1, 0, 0).first;
+        CHECK(first < 100000);
+        sounds_alone(late, first, 500000);
+        EQ(remove(late), 0);
+        joined(at(late, "late.mkv"), path, (const char *const[]){path}, (const int64_t[]){500000}, 1);
+        heard_t whole = sounds_again(late, 1, 0, 0);
+        int64_t r = film(late, 1, 0); // the same from between the first picture and the first sound, also when nothing was read
+        EQ(pion_ffmpeg_reader_seek(r, 100000), 0);
+        EQ(all_sound(r).bytes, whole.bytes);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        first = sounds_again(late, 0, 0, 0).first;
+        CHECK(first > 400000 && first < 600000);
+        EQ(remove(late), 0);
+
+        joined(at(all, "all.mkv"), path, (const char *const[]){path, path, path}, (const int64_t[]){0, 0, 0}, 3);
+        for (size_t k = 0; k < sizeof(begins) / sizeof(begins[0]); k++) {
+            moved(all, at(late, "order.mkv"), begins[k], NULL, 0, 0);
+            CHECK(begins[k][0] < 0 || sounds_again(late, 1, 2, 0).first < 100000);
+            CHECK(sounds_again(late, 0, begins[k][0] < 0 ? 3 : 2, 0).first < 100000);
+            EQ(remove(late), 0);
+        }
+        // The first track has its first keyframe later than it begins: until then the other one is heard.
+        moved(all, at(late, "order.mkv"), (const int64_t[]){0, 0, 0, -1}, (const int64_t[]){0, 300000, 0, 0}, 0, 0);
+        r = film(late, 0, 2);
+        EQ(pion_ffmpeg_reader_seek(r, 100000), 0);
+        CHECK(all_sound(r).first < 130000);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        EQ(remove(late), 0);
+        EQ(remove(all), 0);
+
+        // All pictures lie before the sound in the file, though that begins first: whoever leads the way there by what
+        // begins first passes over them.
+        moved(path, at(late, "apart.mkv"), (const int64_t[]){100000, 0}, NULL, 3000000, 0);
+        CHECK(sounds_again(late, 1, 0, 0).first < 100000);
+        CHECK(sounds_again(late, 0, 0, 0).first < 100000);
+        EQ(remove(late), 0);
+
+        // Pictures that do not say which are keyframes cannot be gone to, but sound can. Sound that does not say it begins
+        // with the pictures, and is not lost.
+        moved(path, at(late, "plain.mkv"), (const int64_t[]){500000, 0}, (const int64_t[]){INT64_MAX, 0}, 0, 0);
+        CHECK(sounds_again(late, 1, 0, 0).first < 100000);
+        moved(path, late, (const int64_t[]){500000, 0}, (const int64_t[]){0, INT64_MAX}, 0, 0);
+        r = film(late, 1, 0);
+        EQ(pion_ffmpeg_reader_seek(r, 0), 0);
+        CHECK(all_sound(r).first < 600000);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        EQ(remove(late), 0);
+
+        // The first track begins later than FFmpeg looks when it opens a file (5 s): it does not know when.
+        int64_t h = remuxer(at(all, "long.mkv"), PION_FFMPEG_COPY_ALL);
+        for (int k = 0; k < 4; k++) {
+            EQ(add(h, path, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        }
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        joined(late, all, (const char *const[]){path, all}, (const int64_t[]){6500000, 0}, 2);
+        int64_t unmet = 4 * (i == 1 ? 120 : LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(62, 8, 102) ? 1024 : 0); // that of AAC only from 8.1 on
+        CHECK(sounds_again(late, 1, 2, unmet).first < 100000);
+        CHECK(sounds_again(late, 0, 2, unmet).first < 100000);
+        CHECK(sounds_again(late, 1, 1, unmet).first > 6400000); // and nothing else of what is read lies before it
+        sounds_from(late, 2, 7000000);
+        EQ(remove(late), 0);
+        EQ(remove(all), 0);
+        EQ(remove(path), 0);
+    }
+}
+
 // The sound `stream` of `o` is that of `sound`, `offset_us` later, and ends where the picture does.
 static void check_beside(const media_t *o, int stream, const media_t *sound, int64_t offset_us) {
     int first = 0, n = count(o, stream), pictures = count(o, 0);
@@ -9561,6 +9900,9 @@ static const test_t TESTS[] = {
     {test_passes, "passes", ONE_THREAD},
     {test_lossy, "lossy", MAKES_FILES},
     {test_delay, "delay", ONE_THREAD},
+    {test_delay_of_one, "delay of one", ONE_THREAD},
+    {test_delay_of_a_packet, "delay of a packet", ONE_THREAD},
+    {test_delay_unspent, "delay unspent", ONE_THREAD},
     {test_no_index, "no index", MAKES_FILES},
     {test_damaged, "damaged", ONE_THREAD},
     {test_hardware, "hardware", 0},

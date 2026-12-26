@@ -2682,7 +2682,7 @@ static int32_t use_stream(transcode_t *t, int source, int index, int decoded) {
         if (s->source == source && s->st->index == index) {
             int32_t st = 0;
             if (decoded && s->ctx == NULL) {
-                st = new_decoder(t->sources[source].r, s->st, 0, &s->ctx);
+                st = new_decoder(t->sources[source].r, s->st, 0, &s->ctx, NULL);
                 s->ended = s->over = 0;
             }
             return st != 0 ? st : i;
@@ -2700,7 +2700,7 @@ static int32_t use_stream(transcode_t *t, int source, int index, int decoded) {
     s->dts = s->next_dts = s->last_pts = s->resample = s->end_pts = AV_NOPTS_VALUE;
     s->tick = (AVRational){1, 1};
     s->ended = s->over = !decoded;
-    int32_t st = decoded ? new_decoder(t->sources[source].r, s->st, 0, &s->ctx) : 0;
+    int32_t st = decoded ? new_decoder(t->sources[source].r, s->st, 0, &s->ctx, NULL) : 0;
     if (st != 0) {
         avcodec_free_context(&s->ctx);
         return st;

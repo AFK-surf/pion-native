@@ -39,7 +39,7 @@ First, once for each computer. FFmpeg comes with the package:
 
 | System | Install |
 | --- | --- |
-| Linux (Debian, Ubuntu) | `sudo apt update && sudo apt install git curl python3 build-essential procps` |
+| Linux (Debian, Ubuntu) | `sudo apt update && sudo apt install git curl python3 build-essential procps xz-utils` |
 | macOS, arm64 | `xcode-select --install` |
 | Windows, x86-64 | [MSYS2](https://www.msys2.org), and in its UCRT64 window `pacman -S git python mingw-w64-ucrt-x86_64-gcc`. Not tried yet |
 

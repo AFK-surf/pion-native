@@ -2802,6 +2802,55 @@ test('sound is read right with more than 2 GiB in use', async () => {
   assert.deepEqual(many, few);
 });
 
+test('every part of an edit has the sound of its place, from its first moment on', async () => {
+  // Before the sound lies what its encoder needs to begin, with `-opus_delay 2.5` a whole packet of it. That is no sound of
+  // the film, but only there: a decoder leaves out as much of whatever it gets first. The tone rises, so each place has its own.
+  // Opus needs 80 ms behind a seek until it sounds as it should, so a part that begins inside of it is compared behind that only.
+  const edits = [[[0, 0.2], [0.5, 1], [0.1, 0.6]], [[0.5, 1], [0, 0.45]]];
+  const sum = (a, b) => a.reduce((all, x, i) => all + x * b[i], 0);
+  for (const [codec, ...more] of [['aac'], ['opus'], ['opus', '-opus_delay', '2.5']]) for (const late of [0, 0.31]) {
+    const name = `${codec}${more.length}-${late}.mkv`;
+    await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=64x64:r=25:d=1', '-itsoffset', `${late}`, '-f', 'lavfi', '-i', 'aevalsrc=0.4*sin(2*PI*(200*t+2000*t*t)):s=48000:d=1',
+      '-c:v', 'mpeg4', '-c:a', codec, ...more, '-strict', '-2', join(dir, name));
+    const film = await waveOf(join(dir, name)); // from its first sound on
+    const waves = await withFfmpeg(name, `(ff, blob, config) => ${JSON.stringify(edits)}.map((edit) => {
+      const parts = edit.map(([from, to]) => ({ startUs: from * 1e6, endUs: to * 1e6, speed: 1 }));
+      const job = ff.openJob(blob, null, { ...config, parts, audio: true, audioFilters: 'aresample=async=1:first_pts=0' });
+      const all = [];
+      for (let sound; (sound = job.pullSound()) !== false;) {
+        while (job.pull());
+        if (sound === null) job.step();
+        else all.push(...sound[0]);
+      }
+      job.close();
+      return all;
+    })`);
+    for (const [i, edit] of edits.entries()) {
+      const wave = Float32Array.from(waves[i]);
+      let begin = 0;
+      for (const [from, to] of edit) {
+        const part = `${name}, ${from} to ${to} s in edit ${i}`;
+        const first = Math.max(from, late);
+        const at = Math.round((begin + first - from) * 48000);
+        // The times of Matroska are whole milliseconds, so the part before may end a little later, and the sound begin sooner.
+        const before = wave.slice(Math.round(begin * 48000) + 72, Math.max(0, Math.min(at, Math.round((begin + to - from) * 48000)) - 48));
+        assert.ok(before.every((x) => x === 0), `${part}: something is heard before the sound`);
+        begin += to - from;
+        for (const later of first >= to ? [] : codec === 'opus' && from > late ? [0.1] : [0, 0.1]) {
+          const its = film.subarray((first - late + later) * 48000, (first - late + later + 0.01) * 48000);
+          let [best, off] = [-1, 0];
+          for (let k = -72; k <= 72; k++) {
+            const heard = wave.subarray(at + later * 48000 + k, at + later * 48000 + k + its.length);
+            const alike = heard.length < its.length ? -1 : sum(its, heard) / Math.sqrt(sum(its, its) * sum(heard, heard) || 1);
+            if (alike > best) [best, off] = [alike, k];
+          }
+          assert.ok(best > 0.9, `${part}: ${later} s behind its first sound it is only ${best} alike, ${off} samples off`);
+        }
+      }
+    }
+  }
+});
+
 test('a stretch of the sound comes with 16000 samples a second, each in its place', async () => {
   await ffmpeg('-i', join(dir, 'beeps.wav'), '-t', '10', '-c:a', 'aac', join(dir, 'beeps.m4a'));
   await ffmpeg('-i', join(dir, 'red.mp4'), '-itsoffset', '1', '-i', join(dir, 'tone.wav'), '-t', '3', '-c:v', 'copy', '-c:a', 'aac', join(dir, 'late-sound.mp4'));

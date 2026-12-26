@@ -7,6 +7,12 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
+#include "pion_aio_sanitize.h"
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/asan_interface.h>
+#elif defined(__SANITIZE_THREAD__)
+#include <sanitizer/tsan_interface.h>
+#endif
 typedef struct {
   pthread_mutex_t mu;
   pthread_cond_t some, room;
@@ -752,6 +758,37 @@ static void test_fiber_fair(int64_t io, int hot) {
 const char *__asan_default_options(void);
 const char *__asan_default_options(void) { return "detect_stack_use_after_return=1"; }
 #endif
+/* For the tools each task has a stack of its own too, and the thread finds its own one again. A tool that nobody tells takes
+ * all of them for one, which gets longer with each stack that is dropped in the middle of its calls. */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+static void *tools_stack(void) {
+#ifdef __SANITIZE_ADDRESS__
+  return __asan_get_current_fake_stack();
+#else
+  return __tsan_get_current_fiber();
+#endif
+}
+static void is_told(fjob *j) {
+  _Atomic int *n = (_Atomic int *)(uintptr_t)j->a;
+  j->got = (int64_t)(uintptr_t)tools_stack();
+  atomic_fetch_add(n, 1);
+  while (atomic_load(n) < 10) IS(pion_aio_sleep(j->io, 1), 0); /* all are there at once */
+  CHECK(j->got == (int64_t)(uintptr_t)tools_stack());
+}
+static void test_fiber_told(int64_t io) {
+  _Atomic int n = 0;
+  fjob j[10];
+  void *own = tools_stack();
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 10; i++) { j[i] = (fjob){.f = is_told, .io = io, .a = (int64_t)(uintptr_t)&n}; fgo(&j[i]); }
+  pion_aio_group_exit();
+  CHECK(own && own == tools_stack());
+  for (int i = 0; i < 10; i++) {
+    CHECK(j[i].got && j[i].got != (int64_t)(uintptr_t)own);
+    for (int k = 0; k < i; k++) CHECK(j[i].got != j[k].got);
+  }
+}
+#endif
 static int64_t memory_pages(void) {
 #ifdef __APPLE__
   struct mach_task_basic_info i;
@@ -1226,6 +1263,9 @@ static void test_fibers(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
   int handles = pion_aio_test_open_handles(), fds = count_fds();
   CHECK(io > 0);
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+  test_fiber_told(io);
+#endif
   lock m = {.mu = PTHREAD_MUTEX_INITIALIZER};
   pthread_t t[3];
   fjob of[3];

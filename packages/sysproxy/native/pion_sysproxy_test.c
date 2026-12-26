@@ -76,6 +76,13 @@ static void test_kde(void) {
 }
 #endif
 
+// Clang before 22 says it this way alone.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer) && !defined(__SANITIZE_THREAD__)
+#define __SANITIZE_THREAD__ 1
+#endif
+#endif
+
 int main(void) {
 #if defined(__linux__) && defined(__SANITIZE_THREAD__)
     // Where GNOME's settings are installed, dconf answers from threads of GLib, which TSan cannot see into: it reports

@@ -416,7 +416,12 @@ static void take_all(int64_t h, int rate, int32_t end, found_t *f) {
 
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || defined(PION_FFMPEG_SHORT) || defined(_WIN32)
 #define SLOW 1 // a tenth of the speed: some cases, and not a minute of them
-#else
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+#define SLOW 1
+#endif
+#endif
+#if !defined(SLOW)
 #define SLOW 0
 #endif
 #define HOUR 3600e6

@@ -97,6 +97,7 @@ struct sched {
   void *alt;                    /* the stack for `out_of_stack` */
   fiber first, *cur;            /* first: what the thread did before, on its own stack */
   fiber none;                   /* `cur` between two tasks */
+  fiber idler;                  /* where the thread waits when a task is over and none can go on: nobody else gets a stack that is slept on */
   fiber *ready, *ready_last, *here;
   fiber *spare;                 /* of tasks that are over */
   fiber *starved, *starved_last; /* they would begin, but the system has no memory for a stack */
@@ -259,19 +260,26 @@ static PLAIN void fiber_go(sched *s, fiber *to, int over) {
 }
 static void ring_ask(sched *s, int64_t wait);
 static void stacks_tidy(sched *s);
+static void stacks_lack(void), stacks_share(sched *s);
+static int starved_next(sched *s) { /* it tries again */
+  fiber *f = s->starved;
+  if (!f) return 0;
+  s->starved = f->next;
+  atomic_fetch_sub(&g_starved, 1);
+  fiber_ready(f);
+  return 1;
+}
 /* `wait`: so long until something came, at most, in ns; 0 not at all. */
 static void sched_ask(sched *s, int64_t wait) {
   if (s->nidle > FIBER_WARM) {
     stacks_tidy(s);
     if (s->nidle > FIBER_WARM && (wait == FOREVER || wait > TIDY_AFTER)) wait = TIDY_AFTER;
   }
-  if (s->starved && (wait == FOREVER || wait > STARVED)) wait = s->idle ? 0 : STARVED;
+  if (s->starved) {
+    if (wait == FOREVER || wait > STARVED) wait = s->idle ? 0 : STARVED;
+  } else if (s->nidle && atomic_load(&g_starved)) stacks_share(s);
   ring_ask(s, wait);
-  fiber *f = s->starved;
-  if (!f) return;
-  s->starved = f->next;
-  atomic_fetch_sub(&g_starved, 1);
-  fiber_ready(f);
+  starved_next(s);
 }
 #ifdef __APPLE__
 static unsigned ring_ready(const ring *r);
@@ -296,8 +304,13 @@ static PLAIN void fiber_next(sched *s, int over) {
     s->cur->waited = 1;
     if (s->cur->of) is_brief(s->cur->of->io, 0);
   }
+  if (s->seats) fresh_begin(s);
+  if (over && !s->ready) {
+    stack_put(s, s->cur->stack);
+    fiber_go(s, &s->idler, 1);
+    return;
+  }
   if (s->seats) {
-    fresh_begin(s);
     if (!s->ready) {
       do sched_idle(s); while (!s->ready && !fresh_begin(s));
       sched_busy(s);
@@ -333,7 +346,7 @@ static PLAIN void fiber_next(sched *s, int over) {
     if (s->starved) s->starved_last->next = f;
     else s->starved = f;
     s->starved_last = f;
-    atomic_fetch_add(&g_starved, 1);
+    if (!atomic_fetch_add(&g_starved, 1)) stacks_lack();
     if (!f->of->in->at) s->nahead++;
   }
   if (over) stack_put(s, s->cur->stack); /* still in use, but nobody takes it before `fiber_go` is through */
@@ -698,6 +711,17 @@ static void stacks_tidy(sched *s) {
   }
   s->unused = s->nidle;
 }
+/* Another thread may keep idle ones, and sleep: it hears of it, and lets go of them. It is there while it is on that list. */
+static void stacks_lack(void) {
+  pthread_mutex_lock(&g_watch_lock);
+  for (sched *s = g_watched; s; s = s->next) if (s != t_sched) poke(s->wake_fd);
+  pthread_mutex_unlock(&g_watch_lock);
+}
+static void stacks_share(sched *s) {
+  stacks_leave(s->idle, s->idle_last, s->nidle);
+  s->idle = NULL;
+  s->nidle = s->unused = 0;
+}
 static void stack_put(sched *s, stack *k) {
   if (s->seats && s->nidle >= 2 * FIBER_WARM) { /* for the thread that lacks them */
     stack *last, *all = stacks_take(&s->idle, FIBER_WARM, &last);
@@ -716,12 +740,7 @@ static void fiber_main(void);
 #define STACK_FLAG MAP_STACK
 #endif
 /* A new one. The room for several is taken at once, twice as many each time; what lies there costs nothing yet. */
-static stack *stack_new(sched *s) {
-#ifdef PION_AIO_TESTING
-  int32_t left = atomic_load(&g_stacks_left);
-  if (!left) return NULL;
-  if (left > 0) atomic_store(&g_stacks_left, left - 1);
-#endif
+static stack *stack_map(sched *s) {
   if (!s->nroom) {
     int32_t n = s->nmade < 1 ? 1 : s->nmade < STACKS_AT_ONCE ? s->nmade : STACKS_AT_ONCE;
     char *m = MAP_FAILED;
@@ -750,6 +769,29 @@ static stack *stack_new(sched *s) {
   k->shadow = __tsan_create_fiber(0);
 #endif
   return k;
+}
+static stack *stack_new(sched *s) {
+#ifdef PION_AIO_TESTING
+  int32_t left = atomic_load(&g_stacks_left);
+  if (!left) return NULL;
+  if (left > 0) atomic_store(&g_stacks_left, left - 1);
+#endif
+  return stack_map(s);
+}
+static void idler_main(void) {
+  fiber_landed();
+  for (;;) fiber_next(t_sched, 0);
+}
+static int idler_new(sched *s) {
+  stack *k = stack_map(s);
+  if (!k) return 0;
+  k->at.ip = (void *)(uintptr_t)idler_main;
+  s->idler.stack = k;
+  s->idler.at = k->at;
+  s->idler.at.fp = fp_now();
+  atomic_store(&s->idler.on, s);
+  MAPPED(-1); /* it is no task's */
+  return 1;
 }
 static stack *stack_get(sched *s) {
   if (!s->idle) {
@@ -810,9 +852,8 @@ static void fiber_main(void) {
   for (;;) fiber_once();
 }
 /* NULL: there is no memory, not for a stack either. A task gets that only when it begins, which it can as soon as another
- * one is over: so the first one needs to be sure of one, and while any has to wait for that no more are taken. */
+ * one is over: so its thread needs to be sure of one that is idle now. */
 static fiber *fiber_new(sched *s) {
-  if (atomic_load_explicit(&g_starved, memory_order_relaxed)) return NULL;
   if (!s->idle) {
     stack *k = stack_get(s);
     if (!k) return NULL;
@@ -822,6 +863,7 @@ static fiber *fiber_new(sched *s) {
   if (f) {
     s->spare = f->next;
     s->nspare--;
+    f->stack = NULL;
     f->shadow = NULL;
   } else if (!(f = calloc(1, sizeof *f))) return NULL;
   atomic_store(&f->on, s);
@@ -862,6 +904,15 @@ static int32_t sched_enter(void) {
     int32_t e = ring_open(&s->r, 256, 8192, 0);
 #endif
     if (e < 0) { close(s->wake_fd); free(s); return e; }
+    if (!idler_new(s)) {
+      if (s->nroom) munmap(s->room, (size_t)s->nroom * FIBER_STACK);
+#ifndef __APPLE__
+      ring_close(&s->r);
+#endif
+      close(s->wake_fd);
+      free(s);
+      return -ENOMEM;
+    }
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, watch_stacks);
     stack_t had;
@@ -893,6 +944,8 @@ static void sched_exit(void) {
   for (sched **at = &g_watched; *at; at = &(*at)->next)
     if (*at == s) { *at = s->next; break; }
   pthread_mutex_unlock(&g_watch_lock);
+  MAPPED(1);
+  stack_free(s->idler.stack);
   stacks_leave(s->idle, s->idle_last, s->nidle); /* the next one to open a group may want them; else `stall_watch` gives them back */
   if (s->nroom) munmap(s->room, (size_t)s->nroom * FIBER_STACK);
   while (atomic_load(&s->posting)) sched_yield(); /* `fiber_post` */

@@ -153,7 +153,7 @@ First, once for each computer. FFmpeg comes with the package:
    there is no sound card here: it played in silence, in the same time
    ```
 
-   The last times are by the player's own clock; nobody recorded the sound. FFmpeg may write `Cannot load libcuda.so.1` before it: it looked for a card of NVIDIA, found none, and decodes without one. On a Mac some pictures may be left out: the system may let a program sleep much longer than the 5 ms it asked for. A window does not sleep, it asks at each refresh of the screen.
+   The last times are by the player's own clock; nobody recorded the sound. FFmpeg may write `Cannot load libcuda.so.1` before it: it looked for a card of NVIDIA, found none, and decodes without one. On a Mac start it from a Terminal, and it shows every picture. What a background service starts, such as a CI job, may leave some out: macOS may then make its sleep of 5 ms longer than 40 ms. A window does not sleep, it asks at each refresh of the screen.
 
 Your users install nothing either: FFmpeg lies beside the program that you build, and both have to be handed on together. How that is done, and how to use the system's FFmpeg instead: see [Installing and licence](../ffmpeg/README.md#installing-and-licence) of `ffmpeg`.
 
@@ -219,7 +219,7 @@ A file and a film in memory are read by two threads, one for the pictures and on
 | System | Tried | Not tried |
 | --- | --- | --- |
 | Linux, x86-64 | The steps of [Start](#start), from an empty Debian 13 to the end of the film, without a sound card. CI runs the tests of the package on a pretended sound device | A real sound card |
-| macOS, arm64 | The same steps with an empty home folder. On a real Mac (M5 Pro, macOS 27) through its own speakers, with FFmpeg not from Homebrew, and on GitHub's macOS 15, a virtual machine: up to 18 of 1253 pictures were late. On the real Mac each of them fell into a wait of 5 ms that the system had made longer than 40 ms. With `surfaces`: the three films [above](#4k-and-hdr-pictures-that-stay-on-the-graphics-card), without a window and in one. A still of the HDR film there is the same at every pixel as in the system's own player | Bluetooth headphones, a screen that can show HDR |
+| macOS, arm64 | The same steps with an empty home folder. On a real Mac (M5 Pro, macOS 27) through its own speakers, with FFmpeg not from Homebrew: from a Terminal it showed all 1253 pictures each time (three runs), at most 7 ms after their sound. Started by a background service at the same moment, it left out 33, 41 and 13 of them, because the system had made waits of 5 ms longer than 40 ms. On GitHub's macOS 15, a virtual machine where a service starts everything, up to 18 were left out. With `surfaces`: the three films [above](#4k-and-hdr-pictures-that-stay-on-the-graphics-card), without a window and in one. A still of the HDR film there is the same at every pixel as in the system's own player | Bluetooth headphones, a screen that can show HDR |
 | Windows, x86-64 | | Everything |
 
 The tests keep sound and pictures within 40 ms of each other for ten minutes of film, in time that is only counted. They cover jumps, changes of speed, gaps in the sound, sound that begins late or ends early, HLS and damaged films. Not tried: hours of playing, and a stream from a real server.

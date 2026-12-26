@@ -41,8 +41,9 @@ pub fn main(world : World) -> Int {
 }
 ```
 
-It takes `pionc`, `git` and a C compiler with its headers (Debian and Ubuntu: `apt install git gcc libc6-dev`). Where `git` is
-missing, `pionc add` says no more than `exit 127`.
+It takes [Pion 0.2.0](https://github.com/AFK-surf/pion/releases/tag/v0.2.0) or later (`pionc --version` tells), `git` and a C compiler with its headers (Debian and
+Ubuntu: `apt install git gcc libc6-dev`). An older `pionc` says that a parameter in `aio.pion` "has non-C-ABI type". Where `git` is missing, `pionc add`
+says no more than `exit 127`.
 
 ```sh
 pionc init --template cli demo
@@ -166,7 +167,7 @@ that had to wait go out together, in one call to the system, so it is also faste
 - When more than 1 MiB of it is left then, nothing can be sent on that connection any more: each `send` fails with
   `Os(32)`. Close it.
 - A `Batch` does not wait for these. Send on a connection with one or the other.
-- With more than one core (after 0.13.0) a message does not wait for a task that computes at the thread of its sender, or of one in
+- With more than one core (since 0.13.1) a message does not wait for a task that computes at the thread of its sender, or of one in
   front of it; only the `send` itself comes back once its thread has time for it. The exceptions: the first one waits until the
   other side has made room, and just then a task begins to compute at its thread; that thread went from one task to the next while
   they waited, and only then came to the one that computes; one in front is no task of this `Io`, or is at a thread that opened
@@ -319,7 +320,7 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
 ```
 
 With this line the server above, not a word of it changed, holds thousands of clients on one thread, and io_uring does all
-its waiting; epoll where io_uring is refused, as in most containers (after 0.13.0; [what is different then](#what-differs)); a kqueue
+its waiting; epoll where io_uring is refused, as in most containers (since 0.13.1; [what is different then](#what-differs)); a kqueue
 on macOS (since 0.11.0), a completion port on [Windows](#fibers-on-windows) (since 0.13.0). Every task has a stack of its own. While it waits, others run: in a call of this library, and also in Pion's
 own `Channel`, `Mutex`, `scope` and `sleep_ms`. `Auto` never takes it, and it may change or go. What to know before you
 try it:
@@ -344,15 +345,14 @@ try it:
   each has its turn in order again. With 500 to 5000 busy connections that gives 3 to 38% more answers a second, and [some come later](#many-busy-connections-on-one-core).
   With `cores=` all take turns in order, as before.
 - **With more than one core a task may change its thread** (since 0.12.0), but only while it waits: in `recv` or `send` for its connection
-  (on macOS in a `send` only while it waits for others that send there, after 0.13.0), in `sleep`, for a `Channel` without a time limit, in `io.take` or `io.put`, or for a lock. When those who are busy happen to be on
+  (on macOS in a `send` only while it waits for others that send there, since 0.13.1), in `sleep`, for a `Channel` without a time limit, in `io.take` or `io.put`, or for a lock. When those who are busy happen to be on
   one core, some of them go on at another. One that another task wakes goes on at the thread of that task, if that one does little after each wake
   (less than some 5 µs), since a word from core to core takes longer; and those who would have to wait there are taken by whichever thread
   has nothing to do. Should whoever woke it compute on for once, that takes some 40 ms at most, on macOS some 60. When its turn comes a new
   task goes where the fewest have begun, unless tasks of late were over without ever waiting; and a thread with nothing to do
   takes one that has not begun from a thread that does not get on. You need not know of it: a task that holds a `Mutex`, or has
   a `Batch` or a group of its own open, stays where it is. Only who writes a binding to a C library that keeps something per
-  thread between two calls, as OpenGL does, puts both, with the wait in between, into `aio::on_one_thread`. A program built with a
-  `pionc` from before 26 December 2026 works, but nothing moves there, and the tasks of a thread share a `#thread_local` value with several cores too.
+  thread between two calls, as OpenGL does, puts both, with the wait in between, into `aio::on_one_thread`.
 - **Whoever does not wait holds up the others on its thread**: a long computation (`io.check()` in it lets them go on), and a C library
   that sleeps, SQLite for instance. Put that into `io.blocking`, which gives it a thread meanwhile. When one task has kept its thread for 5 seconds, a line on stderr says so.
   With more than one core this also holds up a task that waited there and is woken by an ordinary thread, or by a task on a thread that opened another group:
@@ -599,9 +599,6 @@ Processor time for 4 KB of a file, µs (ext4, through the page cache):
 | Write, 32 at a time | 2 | 7.0 | **8.9** | 12.0 |
 | Write, 32 at a time | 2 | 6.8 | **3.0** | 4.9 |
 
-Built with a Pion from before 26 December 2026, a small read takes two to three times as long on an AMD EPYC 7763: large blocks of memory then began
-16 bytes behind the start of a page, and this processor is slow to copy to just that place.
-
 **Where the lead of `zio` with 5000 clients on one core comes from.** The queue at its hand holds 256 tasks. The rest wait in a shared one, from which
 a busy core takes 3 at a time. So it serves the same few clients again and again: fast, since what they need is still in the processor's
 cache, while the others wait. With a queue that holds everybody, so that all take turns, it is slower than `Fibers`, where all did too when this was
@@ -798,7 +795,7 @@ called `shutdown` on the `Io` it runs in.
 ## Which one runs
 
 `Auto` tries io_uring with a real operation, and takes epoll where the kernel or a container refuses it. Many containers do:
-the rules that Docker and others have for system calls (seccomp) leave io_uring out. `Fibers` works there as well, with epoll (after 0.13.0). On Windows
+the rules that Docker and others have for system calls (seccomp) leave io_uring out. `Fibers` works there as well, with epoll (since 0.13.1). On Windows
 `Auto` takes `Iocp`, on macOS and iOS `Kqueue`. `io.info()` tells which one runs and why, and `why_not()` of a backend why it cannot be opened. Asking for `Uring` by name fails instead of quietly taking another. Direct calls are the
 same code on every backend: one thread that waits for one thing gains nothing from io_uring.
 
@@ -915,6 +912,16 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.13.1 | When `Io::start`, `Io::concurrent`, `Io::async` or `Io::all` started a task, it put the closure in an array to pass it to C | C borrows the closure directly. Each task saves one array | Build with [Pion 0.2.0](https://github.com/AFK-surf/pion/releases/tag/v0.2.0) or later (`pionc --version` tells). An older one refuses this version and says that a parameter "has non-C-ABI type". The calls stay the same |
+| 0.13.1 | With `cores=`, a task that waited for what another thread sends could keep its own thread busy with waiting, for up to 20 µs at a time, even while tasks lay there that had not begun. So of a few small tasks that `Io::all` started, the other thread did nearly all, one after the other | Its thread begins those tasks instead. With two cores `Io::all` takes 42 µs instead of 59 for 4 tasks of 12 µs, and 25 instead of 30 for 4 of 5 µs | Nothing |
+| 0.13.1 | With `Fibers`, once tasks of more than 62 threads had waited for a `Channel`, a value for one of them could lie there until another thread had stopped computing | It goes to that task at once, however many threads there are or were | Nothing |
+| 0.13.1 | Where Linux refuses io_uring, as in most containers, `Backend::Fibers` did not open: `Unsupported` | It opens there and waits with epoll, and `io.info()` says why in `reason`. [What is different then](#what-differs) | Nothing. A program that asks for `Fibers` first, and takes another backend where that is refused, now gets `Fibers` there too |
+| 0.13.1 | In the child of a `fork`, a call of `aio` could stand still for ever if another thread of the parent was in the middle of one just then. On Linux the child could take away what a task or a `Batch` of the parent waited for. On macOS it could close a file of its own when it closed something from before the `fork` | What the child opens itself works. Only the parent goes on waiting for what it had begun: a task of the child that would have to wait in a group from before the `fork` ends the child with a message, and a `Batch` from before it gives an error. To close something from before it can still stand still if another thread of the parent was at that very thing just then | Open an `Io` of its own in the child |
+| 0.13.1 | In a program that `launchd` started on macOS, as a service is, `sleep_ms` and `recv_timeout` outside the tasks of `Fibers` ended up to some 150 ms late. With `cores=`, a task that another one woke could wait there for 0.1 to 0.3 s while a thread had nothing to do, when whoever woke it computed on | They end 2 to 12 ms late, `recv_timeout` only from macOS 14.4 on: before that it ends as late as it did. Such a task waits some 40 ms, at most some 60 | Nothing |
+| 0.13.1 | On macOS a `send` failed with `Os(105)` as soon as the system had no memory left for what all programs had sent and nobody had read yet, whatever its time limit. Of more than 64 KiB a part could have gone out by then | It waits until there is some, within its time limit. Only one of more than 64 KiB (on a connection that was full before, more than 2 KiB) may still end with `Os(105)`, and then nothing can be sent on that connection any more | Nothing. Close a connection that answers `Os(105)`, and send at most 64 KiB at once where many peers may not read |
+| 0.13.1 | With `cores=`, where several tasks send on one connection, a message waited for a task that computed at the thread of its sender, or of one in front of it, until that one stopped | It no longer does, with [a few exceptions](#several-tasks-send-on-one-connection). Where 64 tasks send on and on, on four cores, while another one computes for 5 ms at a time, 1.08 million messages go out in a second instead of 0.42 million, and the slowest 1% of the calls to `send` take 0.27 ms instead of 5.0. While no task computes it is 4% fewer | Nothing. On macOS too a task may now be at another thread when `send` returns: who binds a C library that keeps something in the thread between two calls puts both into `aio::on_one_thread` |
+| 0.13.1 | On Linux, threads starting many tasks at once could block one another while setting up stack guards | With several cores, `Fibers` prepares up to 64 stacks together. On four cores 100 pairs of tasks with 100,000 messages between them take 7 to 21% less time, and most of that is saved at their start. The memory mappings of a batch go back together with its last stack, so there may be more of them than the tasks need just then | Nothing |
+| 0.13.1 | With several cores and no memory for another stack, a group could wait forever even after its tasks woke up | The woken tasks get their turns and can give their stacks to those that have yet to begin | Nothing |
 | 0.13.0 | With `Fibers` on macOS, `close` could now and then hang for good in a program with more than one thread, just after a cancel or a time limit had ended a wait for the same connection or listener. Killing the program did not end it either, only the machine's next start | It always comes back | Nothing |
 | 0.13.0 | When several tasks sent on one connection at once without a lock, their messages could get mixed | Each `send` goes out whole, in the order of the calls. After a cancel or a time limit the message may still arrive, and when more than 1 MiB of it is left by then, nothing can be sent there any more ([more](#several-tasks-send-on-one-connection)) | Nothing. A lock that is only there for this can go. Close a connection that answers `Os(32)` |
 | 0.13.0 | With `cores=`, a task that another one woke went on at the thread where it had waited | It goes on at the thread of whoever woke it, or at one that has nothing to do. Two tasks that wake each other take 6% less time for it, 1000 that send to one 62% less | Nothing. A task still changes its thread only while it waits |

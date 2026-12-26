@@ -25,6 +25,7 @@ $q $tone -c:a mp2 in/music.mp3 2>/dev/null || $q $tone -f mp2 in/music.mp3
 printf '1\n00:00:00,500 --> 00:00:02,000\nHello there\n' >/tmp/subs.srt
 $q $film $tone -c:v ffv1 -pix_fmt yuv420p10le -c:a pcm_s16le in/ten-bits.mkv &
 $q $film -c:v ffv1 -pix_fmt yuv444p in/yuv444.mkv &
+$q $film -c:v ffv1 -pix_fmt gray -color_range tv in/grey.mkv &
 $q $film -c:v libx265 -pix_fmt yuv420p10le -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -x265-params \
   "log-level=0:hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400" in/hdr10.mp4 &
 $q $film $tone -vf "select='not(between(n,20,35))*not(eq(mod(n,7),3))',settb=1/1000" -fps_mode vfr -c:v libx264 -c:a aac in/uneven.mkv &
@@ -71,7 +72,7 @@ both() {
   (cd "$1/p" && "$exe" "$2" >../p.log 2>&1) || { echo "$1: the Pion lines FAILED: $(head -3 "$1/p.log")"; return; }
 }
 for row in 1 2 3 4 5 6 7 8 9 10 11 12; do both "row-$row" $row in.mp4; done
-for kind in ten-bits.mkv yuv444.mkv hdr10.mp4 uneven.mkv portrait.mp4 interlaced.ts surround.mkv; do
+for kind in ten-bits.mkv yuv444.mkv grey.mkv hdr10.mp4 uneven.mkv portrait.mp4 interlaced.ts surround.mkv; do
   for row in 1 2; do both "${kind%.*}-$row" $row $kind; done
 done
 for kind in portrait.mp4 interlaced.ts surround.mkv; do
@@ -86,5 +87,5 @@ grep -o '`[^`]*`' "$here/../../README.md" | tr -d '`' | grep -E '^(ffmpeg::(tran
 done >missing
 cat missing
 [ ! -s missing ] || bad=1
-[ $bad = 0 ] && echo "the same: all twelve rows, and seven other kinds of films"
+[ $bad = 0 ] && echo "the same: all twelve rows, and eight other kinds of films"
 exit $bad

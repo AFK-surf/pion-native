@@ -65,7 +65,7 @@ static double *exact_rgb(const raw_t *p, int w, int h) {
         plane[c] = malloc(sizeof(double) * (size_t)pw * (size_t)ph);
         CHECK(plane[c] != NULL);
         for (int i = 0; i < pw * ph; i++) {
-            plane[c][i] = raw_number(p, c, i % pw, i / pw);
+            plane[c][i] = c < d->nb_components ? raw_number(p, c, i % pw, i / pw) : 128 << (d->comp[0].depth - 8); // grey
         }
         plane[c] = resized(plane[c], pw, (double)p->w / (1 << sx), w, ph);
         plane[c] = resized(plane[c], ph, (double)p->h / (1 << sy), h, w);
@@ -190,7 +190,7 @@ static raw_t raw_picture(enum AVPixelFormat format, int w, int h, int full, int 
         p.data[i] = p.memory[i] + pad + (down ? (size_t)(row + gap) * (size_t)(rows - 1) : 0);
         p.stride[i] = down ? -(row + gap) : row + gap;
     }
-    for (int c = 0; c < 3; c++) {
+    for (int c = 0; c < d->nb_components; c++) {
         const AVComponentDescriptor *k = &d->comp[c];
         int pw = c ? AV_CEIL_RSHIFT(w, d->log2_chroma_w) : w, ph = c ? AV_CEIL_RSHIFT(h, d->log2_chroma_h) : h;
         int step = 1 << (k->depth - 8), low = full ? 0 : 16 * step, high = full ? 256 * step - 1 : (c ? 240 : 235) * step;
@@ -262,6 +262,7 @@ static const enum AVPixelFormat RAW_FORMATS[] = {
     AV_PIX_FMT_YUV420P,     AV_PIX_FMT_YUV422P,     AV_PIX_FMT_YUV444P,     AV_PIX_FMT_NV12,      AV_PIX_FMT_NV21,
     AV_PIX_FMT_NV16,        AV_PIX_FMT_NV24,        AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_YUV444P10LE,
     AV_PIX_FMT_P010LE,      AV_PIX_FMT_P210LE,      AV_PIX_FMT_YUV420P12LE, AV_PIX_FMT_YUV420P16LE, AV_PIX_FMT_P016LE,
+    AV_PIX_FMT_GRAY8,
 };
 static const int RAW_MATRICES[] = {SWS_CS_ITU601, SWS_CS_ITU709, SWS_CS_BT2020};
 
@@ -331,7 +332,8 @@ static void test_rgba_as_good(void) {
             uint8_t *got = by_us(&p, w, h, NULL), *was = by_swscale(&p, w, h);
             how_far_t a = how_far(got, exact, w * h);
             CHECK(a.most <= (s == 0 ? 1 : 2) && a.mean < 0.06); // the scaling is swscale's
-            if (!full && was != NULL) { // full: swscale takes the white of 10 bits for 1020, which would make this easy
+            // That would make it easy: swscale takes the white of 10 bits of full range for 1020, and all grey for full.
+            if (!full && was != NULL && !is_grey(p.format)) {
                 ours += a.mean;
                 theirs += how_far(was, exact, w * h).mean;
             }
@@ -351,17 +353,17 @@ static void test_rgba_as_good(void) {
 
 // HDR as SDR: near the formulas, and the same bytes on all processors, for any width (blocks are of RGBA_BLOCK pixels).
 static void test_rgba_tone(void) {
-    static const enum AVPixelFormat formats[] = {AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_P010LE, AV_PIX_FMT_YUV422P10LE,
-                                                 AV_PIX_FMT_YUV444P12LE, AV_PIX_FMT_YUV420P};
+    static const enum AVPixelFormat formats[] = {AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_P010LE,  AV_PIX_FMT_YUV422P10LE,
+                                                 AV_PIX_FMT_YUV444P12LE, AV_PIX_FMT_YUV420P, AV_PIX_FMT_GRAY8};
     static const int widths[] = {1, 7, RGBA_BLOCK, RGBA_BLOCK + 1, RGBA_BLOCK * 2 + 19};
     const rgba_loops_t *kinds[3];
     int n = all_loops(kinds);
-    for (int i = 0; i < 5 * 2 * RAW_KINDS; i++) {
-        int hlg = i % 2, p3 = i % 3 == 0, kind = i / 10, w = widths[(i + kind) % 5], h = 6;
+    for (int i = 0; i < 6 * 2 * RAW_KINDS; i++) {
+        int hlg = i % 2, p3 = i % 3 == 0, kind = i / 12, w = widths[(i + kind) % 5], h = 6;
         tone_t tone = {.transfer = hlg ? AVCOL_TRC_ARIB_STD_B67 : AVCOL_TRC_SMPTE2084,
                        .primaries = p3 ? AVCOL_PRI_SMPTE432 : AVCOL_PRI_BT2020,
                        .peak = hlg || i % 4 == 0 ? 1000 : 4000};
-        raw_t p = raw_picture(formats[i / 2 % 5], w, h, i % 7 == 0, SWS_CS_BT2020, kind, 5, i % 2);
+        raw_t p = raw_picture(formats[i / 2 % 6], w, h, i % 7 == 0, SWS_CS_BT2020, kind, 5, i % 2);
         double *exact = exact_rgb(&p, w, h);
         exact_tone(exact, w * h, hlg, p3, tone.peak);
         uint8_t *first = toned_by_us(&p, w, h, kinds[0], &tone);
@@ -400,7 +402,7 @@ static void test_rgba_grey(void) {
             const AVComponentDescriptor *k = &d->comp[0];
             int numbers = FFMIN(1 << k->depth, 4096), step = (1 << k->depth) / numbers, one = 1 << (k->depth - 8);
             raw_t p = raw_picture(RAW_FORMATS[f], numbers, 2, full, SWS_CS_ITU709, RAW_FILM, 0, 0);
-            for (int c = 0; c < 3; c++) {
+            for (int c = 0; c < d->nb_components; c++) {
                 int pw = c ? AV_CEIL_RSHIFT(numbers, d->log2_chroma_w) : numbers;
                 int ph = c ? AV_CEIL_RSHIFT(2, d->log2_chroma_h) : 2;
                 for (int i = 0; i < pw * ph; i++) {
@@ -428,7 +430,7 @@ static void test_rgba_grey(void) {
 // Everything else is left to swscale: other shapes, an alpha, numbers with the high byte first.
 static void test_rgba_left(void) {
     static const enum AVPixelFormat others[] = {
-        AV_PIX_FMT_NONE,     AV_PIX_FMT_GRAY8,   AV_PIX_FMT_YUV410P,    AV_PIX_FMT_YUV411P,
+        AV_PIX_FMT_NONE,     AV_PIX_FMT_GRAY10LE, AV_PIX_FMT_YUV410P,   AV_PIX_FMT_YUV411P,
         AV_PIX_FMT_YUV440P,  AV_PIX_FMT_YUYV422, AV_PIX_FMT_UYVY422,    AV_PIX_FMT_YUVA420P,
         AV_PIX_FMT_GBRP,     AV_PIX_FMT_RGB24,   AV_PIX_FMT_GBRP10LE,   AV_PIX_FMT_PAL8,
         AV_PIX_FMT_P010BE,   AV_PIX_FMT_YUV420P9BE, AV_PIX_FMT_YUV420P10BE, AV_PIX_FMT_VIDEOTOOLBOX,
@@ -456,11 +458,11 @@ static void test_rgba_left(void) {
     printf("ok rgba left\n");
 }
 
-// The first picture of `data`, raw ones of `format`, at `width` (0: as it is).
-static int64_t raw_read(const uint8_t *data, int64_t len, const char *format, int width, int deep, uint8_t **out) {
+// The first picture of `data`, raw ones of `format`, `w` x `h`, at `width` (0: as it is).
+static int64_t raw_read(const uint8_t *data, int64_t len, const char *format, int w, int h, int width, int deep, uint8_t **out) {
     char list[128];
     int64_t cfg[PION_FFMPEG_RCFG_CELLS + 32], info[9];
-    snprintf(list, sizeof(list), "rawvideo|pixel_format|%s|video_size|%dx%d|framerate|25", format, W, H);
+    snprintf(list, sizeof(list), "rawvideo|pixel_format|%s|video_size|%dx%d|framerate|25", format, w, h);
     memcpy(cfg, say_input(1, 0, list), sizeof(cfg));
     cfg[PION_FFMPEG_RCFG_WIDTH] = width;
     cfg[PION_FFMPEG_RCFG_DEEP] = deep;
@@ -517,9 +519,9 @@ static void test_rgba_pairs(void) {
         for (int kind = 0; kind < 6; kind++) {
             const int width = (const int[]){0, W / 2 - 1, W * 2}[kind / 2];
             uint8_t *got = NULL, *want = NULL;
-            int64_t n = raw_read(data[0], len, av_get_pix_fmt_name(both[f][0]), width, kind % 2, &got);
+            int64_t n = raw_read(data[0], len, av_get_pix_fmt_name(both[f][0]), W, H, width, kind % 2, &got);
             CHECK(n > 0);
-            EQ(raw_read(data[1], len, av_get_pix_fmt_name(both[f][1]), width, kind % 2, &want), n);
+            EQ(raw_read(data[1], len, av_get_pix_fmt_name(both[f][1]), W, H, width, kind % 2, &want), n);
             CHECK(memcmp(got, want, (size_t)n) == 0);
             pion_ffmpeg_free(got);
             pion_ffmpeg_free(want);
@@ -532,7 +534,7 @@ static void test_rgba_pairs(void) {
         int64_t len = (d->flags & AV_PIX_FMT_FLAG_HWACCEL) != 0 ? 0 : av_image_get_buffer_size(format, W, H, 1);
         if (len > 0 && !sws_isSupportedInput(format) && len <= (int64_t)sizeof(any)) {
             uint8_t *got = NULL;
-            int64_t n = raw_read(any, len, d->name, W / 2, 0, &got);
+            int64_t n = raw_read(any, len, d->name, W, H, W / 2, 0, &got);
             CHECK(n > 0 || n == AVERROR(ENOSYS));
             refused += n < 0;
             pion_ffmpeg_free(got);
@@ -541,20 +543,199 @@ static void test_rgba_pairs(void) {
     printf("ok rgba pairs, and %d formats refused\n", refused);
 }
 
+enum { BAR = 16 }; // the pictures of what follows are bars, so many pixels wide
+
+// How far the middle of bar `i` of `bars` is from the colour `r`, `g`, `b`, in steps of 8 bits.
+static double bar_off(const uint8_t *rgba, int w, int h, int deep, int bars, int i, double r, double g, double b) {
+    const double want[4] = {r, g, b, 1};
+    const uint8_t *at = rgba + ((int64_t)(h / 2) * w + (2 * i + 1) * w / (2 * bars)) * (deep ? 8 : 4);
+    double most = 0;
+    for (int k = 0; k < 4; k++) {
+        most = fmax(most, fabs((deep ? AV_RN16(at + k * 2) / 257.0 : at[k]) - 255 * want[k]));
+    }
+    return most;
+}
+
+// The colours of digital cinema, as FFmpeg means them: the light of BT.709 with a gamma of 2.2, as XYZ with one of 2.6.
+static void exact_xyz(const double *rgb, int *xyz) {
+    static const double of[3][3] = {{0.4124564, 0.3575761, 0.1804375}, {0.2126729, 0.7151522, 0.0721750}, {0.0193339, 0.1191920, 0.9503041}};
+    for (int i = 0; i < 3; i++) {
+        double sum = 0;
+        for (int k = 0; k < 3; k++) {
+            sum += of[i][k] * pow(rgb[k], 2.2);
+        }
+        xyz[i] = (int)lrint(4095 * pow(sum, 1 / 2.6));
+    }
+}
+
+// They are no YUV, though they look like it: swscale makes RGB of them by itself, and with the matrix for a picture of 720
+// lines on top green came out as 10 199 20 instead of 26 230 26. Read at both depths and sizes, and written.
+static void test_rgba_xyz(void) {
+    enum { BARS = 8, GREYS = 4, WIDE = BAR * BARS, LINES = 720 };
+    static const double colours[BARS][3] = {{0, 0, 0},       {0.25, 0.25, 0.25}, {0.5, 0.5, 0.5}, {0.95, 0.95, 0.95}, // white has a Z above 1
+                                            {0.9, 0.1, 0.1}, {0.1, 0.9, 0.1},    {0.1, 0.1, 0.9}, {0.8, 0.6, 0.5}};
+    if (!has_demuxer("rawvideo") || !has_muxer("rawvideo")) {
+        return;
+    }
+    static uint8_t film[WIDE * LINES * 6], rgba[WIDE * LINES * 8];
+    char path[512];
+    at(path, "film.xyz");
+    for (int kind = 0; kind < 8; kind++) {
+        const int h = kind % 2 ? LINES : 48, deep = kind / 2 % 2, be = kind / 4;
+        const char *format = be ? "xyz12be" : "xyz12le";
+        int xyz[3] = {0};
+        for (int i = 0; i < WIDE * h; i++) {
+            const double *c = colours[i % WIDE / BAR];
+            if (i % BAR == 0) {
+                exact_xyz(c, xyz);
+            }
+            for (int k = 0; k < 4; k++) {
+                if (deep) {
+                    AV_WN16(rgba + i * 8 + k * 2, (uint16_t)lrint(k == 3 ? 65535 : 65535 * c[k]));
+                } else {
+                    rgba[i * 4 + k] = (uint8_t)lrint(k == 3 ? 255 : 255 * c[k]);
+                }
+                if (k < 3) {
+                    film[i * 6 + k * 2 + be] = (uint8_t)(xyz[k] << 4);
+                    film[i * 6 + k * 2 + !be] = (uint8_t)(xyz[k] >> 4);
+                }
+            }
+        }
+        const int64_t len = (int64_t)WIDE * h * 6;
+        for (int half = 0; half < 2; half++) {
+            uint8_t *got = NULL;
+            EQ(raw_read(film, len, format, WIDE, h, WIDE >> half, deep, &got), (WIDE >> half) * (int64_t)(h >> half) * (deep ? 8 : 4));
+            for (int i = 0; i < BARS; i++) {
+                const double *c = colours[i], most = !deep ? 1.01 : i < GREYS ? 0.4 : 1; // FFmpeg before 9 has rough tables of it
+                CHECK(bar_off(got, WIDE >> half, h >> half, deep, BARS, i, c[0], c[1], c[2]) < most);
+            }
+            pion_ffmpeg_free(got);
+        }
+        char names[64];
+        const int64_t names_len = snprintf(names, sizeof(names), "rawvideo%c%crawvideo%c%s%c", 0, 0, 0, format, 0) + 1;
+        const int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, WIDE, h, FPS, 1, 0, 1, 0, 0, 0, 0, 0, deep};
+        int64_t f = writer(path, names, names_len, cfg), n = 0;
+        CHECK(f > 0);
+        EQ(pion_ffmpeg_writer_video(f, rgba, (int64_t)WIDE * h * (deep ? 8 : 4), -1), 1);
+        CHECK(pion_ffmpeg_writer_finish(f) == 0 && pion_ffmpeg_writer_close(f) == 0);
+        uint8_t *made = slurp(path, &n);
+        EQ(n, len);
+        for (int i = 0; i < BARS * 3; i++) { // numbers of 12 bits; from 8 bits swscale makes a white of 65280 of 65535 first
+            const int64_t number = ((int64_t)(h / 2) * WIDE + i / 3 * BAR + BAR / 2) * 6 + i % 3 * 2;
+            const int off = (be ? AV_RB16(made + number) - AV_RB16(film + number) : AV_RL16(made + number) - AV_RL16(film + number)) / 16;
+            CHECK(abs(off) <= (deep ? 4 : 24));
+        }
+        free(made);
+        CHECK(unlink(path) == 0);
+    }
+    printf("ok rgba xyz\n");
+}
+
+// A film of one grey picture in four bars of 16 pixels, which says `range` of itself; the numbers are of that range, or of
+// full where it says nothing: black, a quarter, half and white, as near as they get. `part` is what each then is.
+static void grey_film(const char *path, enum AVPixelFormat format, enum AVColorRange range, double *part) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(format);
+    const int depth = d->comp[0].depth, limited = range == AVCOL_RANGE_MPEG;
+    const int black = limited ? 16 << (depth - 8) : 0, white = limited ? 235 << (depth - 8) : (1 << depth) - 1;
+    AVFormatContext *out = NULL;
+    AVCodecContext *c = avcodec_alloc_context3(avcodec_find_encoder(AV_CODEC_ID_FFV1));
+    AVFrame *f = av_frame_alloc();
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(c != NULL && f != NULL && pkt != NULL && avformat_alloc_output_context2(&out, NULL, "matroska", path) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL);
+    c->width = f->width = BAR * 4;
+    c->height = f->height = BAR;
+    c->pix_fmt = f->format = format;
+    c->color_range = f->color_range = range;
+    c->time_base = st->time_base = (AVRational){1, 25};
+    c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    c->thread_count = 1;
+    EQ(avcodec_open2(c, NULL, NULL), 0);
+    EQ(avcodec_parameters_from_context(st->codecpar, c), 0);
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    EQ(av_frame_get_buffer(f, 0), 0);
+    for (int i = 0; i < BAR * 4 * BAR; i++) {
+        const int x = i % (BAR * 4), bar = x / BAR, number = black + (int)lrint((white - black) * (bar == 3 ? 1 : bar / 4.0));
+        uint8_t *to = f->data[0] + f->linesize[0] * (i / (BAR * 4)) + x * d->comp[0].step;
+        if (depth > 8) {
+            AV_WL16(to, number);
+        } else {
+            to[0] = (uint8_t)number;
+        }
+        if (d->nb_components == 2) {
+            to[d->comp[1].offset] = 255; // nothing shows through
+        }
+        part[bar] = (double)(number - black) / (white - black);
+    }
+    f->pts = 0;
+    tc_put(out, c, st, f, pkt);
+    tc_put(out, c, st, NULL, pkt);
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avcodec_free_context(&c);
+    av_frame_free(&f);
+    av_packet_free(&pkt);
+}
+
+// A grey film is of limited range if it says so, and else of full, at every depth and size: black is 0 and white 255. What
+// the writer makes is of full range and says so, since HEVC and AV1 that do not count as limited.
+static void test_rgba_grey_film(void) {
+    static const enum AVPixelFormat formats[] = {AV_PIX_FMT_GRAY8, AV_PIX_FMT_GRAY10LE, AV_PIX_FMT_GRAY16LE, AV_PIX_FMT_YA8};
+    static const enum AVColorRange ranges[] = {AVCOL_RANGE_MPEG, AVCOL_RANGE_JPEG, AVCOL_RANGE_UNSPECIFIED};
+    char path[512];
+    at(path, "grey.mkv");
+    for (int i = 0; i < 4 * 3; i++) {
+        double part[4];
+        grey_film(path, formats[i / 3], ranges[i % 3], part);
+        for (int kind = 0; kind < 4; kind++) {
+            const int deep = kind % 2, w = BAR * 4 >> kind / 2, h = BAR >> kind / 2;
+            int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, w, 0, 0, 0, 1}, info[9];
+            cfg[PION_FFMPEG_RCFG_DEEP] = deep;
+            int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+            CHECK(r > 0);
+            uint8_t *got;
+            EQ(pion_ffmpeg_reader_next(r, &got, info), (int64_t)w * h * (deep ? 8 : 4));
+            for (int k = 0; k < 4; k++) {
+                double off = bar_off(got, w, h, deep, 4, k, part[k], part[k], part[k]);
+                CHECK(off < (deep ? 0.02 : 0.52) && (off == 0 || (k != 0 && k != 3)));
+            }
+            pion_ffmpeg_free(got);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+        CHECK(unlink(path) == 0);
+    }
+    for (int deep = 0; deep < 2; deep++) {
+        const int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 0, 1, 0, 0, 0, 0, 0, deep};
+        static uint8_t rgba[W * H * 8];
+        static tc_seen_t seen;
+        int64_t f = deep ? writer(path, NAMES("matroska\0\0ffv1\0gray16le\0"), cfg) : writer(path, NAMES("matroska\0\0ffv1\0gray\0"), cfg);
+        CHECK(f > 0);
+        EQ(pion_ffmpeg_writer_video(f, rgba, W * H * (deep ? 8 : 4), -1), 1);
+        CHECK(pion_ffmpeg_writer_finish(f) == 0 && pion_ffmpeg_writer_close(f) == 0);
+        tc_see(path, &seen);
+        CHECK(seen.n == 1 && seen.format == (deep ? AV_PIX_FMT_GRAY16LE : AV_PIX_FMT_GRAY8) && seen.range == AVCOL_RANGE_JPEG);
+        CHECK(unlink(path) == 0);
+    }
+    printf("ok rgba grey film\n");
+}
+
 #if defined(PION_FFMPEG_TESTING)
 void pion_ffmpeg_test_no_scaler(int fails);
 
-// An even grey as JPEG, in one plane or in three (4:2:0): every block is two codes of one bit.
-static void put_jpeg(FILE *f, int w, int h, int planes) {
+// An even grey as JPEG, whose first plane is larger than those of the colours: twice as wide and tall with 0x22 (4:2:0),
+// twice as tall with 0x12 (4:4:0). Every block is two codes of one bit.
+static void put_jpeg(FILE *f, int w, int h, uint8_t larger) {
     uint8_t b[512] = {0xff, 0xd8, 0xff, 0xdb, 0, 67, 0}, *p = b + 7;
     memset(p, 1, 64);
     p += 64;
-    const uint8_t size[] = {0xff, 0xc0, 0, (uint8_t)(8 + 3 * planes), 8, 0, (uint8_t)h, 0, (uint8_t)w, (uint8_t)planes};
+    const uint8_t size[] = {0xff, 0xc0, 0, 17, 8, 0, (uint8_t)h, 0, (uint8_t)w, 3};
     memcpy(p, size, sizeof(size));
     p += sizeof(size);
-    for (int i = 0; i < planes; i++) {
+    for (int i = 0; i < 3; i++) {
         *p++ = (uint8_t)(i + 1);
-        *p++ = planes == 3 && i == 0 ? 0x22 : 0x11;
+        *p++ = i == 0 ? larger : 0x11;
         *p++ = 0;
     }
     for (int ac = 0; ac < 2; ac++) { // one code, `0`, for 0: no difference, and the end of the block
@@ -562,17 +743,17 @@ static void put_jpeg(FILE *f, int w, int h, int planes) {
         memcpy(p, table, sizeof(table));
         p += sizeof(table);
     }
-    const uint8_t scan[] = {0xff, 0xda, 0, (uint8_t)(6 + 2 * planes), (uint8_t)planes};
+    const uint8_t scan[] = {0xff, 0xda, 0, 12, 3};
     memcpy(p, scan, sizeof(scan));
     p += sizeof(scan);
-    for (int i = 0; i < planes; i++) {
+    for (int i = 0; i < 3; i++) {
         *p++ = (uint8_t)(i + 1);
         *p++ = 0;
     }
     *p++ = 0;
     *p++ = 63;
     *p++ = 0;
-    int blocks = planes == 3 ? w * h / 256 * 6 : w * h / 64;
+    int times = (larger >> 4) * (larger & 15), blocks = w * h / (64 * times) * (times + 2);
     p += (blocks * 2 + 7) / 8;
     *p++ = 0xff;
     *p++ = 0xd9;
@@ -584,11 +765,12 @@ static void test_rgba_late_change(void) {
     char path[512];
     FILE *f = fopen(at(path, "change.mjpg"), "wb");
     CHECK(f != NULL);
-    put_jpeg(f, 32, 32, 3);
-    put_jpeg(f, 32, 32, 1);
-    put_jpeg(f, 32, 16, 1);
-    put_jpeg(f, 32, 32, 1);
-    put_jpeg(f, 32, 32, 3);
+    enum { OURS = 0x22, SWSCALES = 0x12 }; // who makes RGBA of it
+    put_jpeg(f, 32, 32, OURS);
+    put_jpeg(f, 32, 32, SWSCALES);
+    put_jpeg(f, 32, 16, SWSCALES);
+    put_jpeg(f, 32, 32, SWSCALES);
+    put_jpeg(f, 32, 32, OURS);
     CHECK(fclose(f) == 0);
     const int size = 32 * 32 * 4;
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 32, 32, 0, 0, 1}, info[9];
@@ -598,7 +780,7 @@ static void test_rgba_late_change(void) {
     CHECK(got != NULL);
     EQ(pion_ffmpeg_reader_next_late(r, &late, info), size);
     EQ(info[5], 1);
-    EQ(pion_ffmpeg_reader_next(r, &p, info), size); // grey: swscale's
+    EQ(pion_ffmpeg_reader_next(r, &p, info), size);
     pion_ffmpeg_free(p);
     pion_ffmpeg_test_no_scaler(1);
     CHECK(pion_ffmpeg_reader_next(r, &p, info) < 0);

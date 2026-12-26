@@ -1,8 +1,9 @@
 // Decoded pictures of YUV as RGBA with 8 bits, a part of `pion_ffmpeg.c`.
 //
 // swscale has no SIMD for its last step when that is to be exact (colours between the pixels interpolated, sums
-// rounded), so that step is here: 4:2:0, 4:2:2 and 4:4:4 of 8 to 16 bits, in planes or with U and V in one. To another
-// size swscale brings a picture, as 4:4:4 of 16 bits, and the colours are again made here.
+// rounded), so that step is here: 4:2:0, 4:2:2 and 4:4:4 of 8 to 16 bits, in planes or with U and V in one, and grey of 8
+// bits, which swscale takes for full range at its own size, whatever it is told. To another size swscale brings a picture,
+// as 4:4:4 or grey of 16 bits, and the colours are again made here.
 //
 // A row goes through four loops, each over a whole row in memory that stays in the first cache:
 //   fetch   numbers of any depth, as signed numbers around the middle: 256 for a step of 8 bits
@@ -88,6 +89,7 @@ typedef struct {
 typedef struct {
     const rgba_loops_t *loops;
     int w, h, cw, ch, wide, tall; // the picture, its planes of colour, and whether these are half as wide, half as tall
+    int grey;                     // no planes of colour
     int depth, shift, pairs;      // bits; how far a number of 16 bits goes up; 1: U and V in one plane, 2: V first
     int16_t m[M_COUNT];
     int hdr;      // the numbers in `m` are for `tone`
@@ -576,20 +578,37 @@ static const rgba_loops_t *rgba_loops(void) {
 #endif
 }
 
+// The colours of digital cinema, which look like YUV to whoever only counts: swscale makes RGB of them by itself.
+static int is_xyz(enum AVPixelFormat format) {
+#if defined(AV_PIX_FMT_FLAG_XYZ)
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(format);
+    if (d != NULL && (d->flags & AV_PIX_FMT_FLAG_XYZ) != 0) { // from FFmpeg 9 on there are planes of them too (`xyzp12`)
+        return 1;
+    }
+#endif
+    return format == AV_PIX_FMT_XYZ12LE || format == AV_PIX_FMT_XYZ12BE; // FFmpeg 5.1 has no flag for them
+}
+
+// Brightness alone, or with an alpha. FFmpeg takes it for full range unless it is told otherwise, and makes it so.
+static int is_grey(enum AVPixelFormat format) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(format);
+    const uint64_t odd = AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_BITSTREAM |
+                         AV_PIX_FMT_FLAG_FLOAT;
+    return d != NULL && (d->nb_components == 1 || d->nb_components == 2) && (d->flags & odd) == 0;
+}
+
 // Whether pictures of this format can be made RGBA here. The rest is swscale's.
 static int rgba_can(enum AVPixelFormat format) {
 #if defined(__EMSCRIPTEN__)
     return 0; // the page takes no RGBA from a reader, so its build does without
 #endif
+    if (format == AV_PIX_FMT_GRAY8) {
+        return 1;
+    }
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(format);
     const uint64_t odd = AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_ALPHA | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_HWACCEL |
                          AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_FLOAT | AV_PIX_FMT_FLAG_BE;
-#if defined(AV_PIX_FMT_FLAG_XYZ)
-    if (d != NULL && (d->flags & AV_PIX_FMT_FLAG_XYZ) != 0) { // from FFmpeg 9 on there are such planes too (`xyzp12`)
-        return 0;
-    }
-#endif
-    if (d == NULL || d->nb_components != 3 || (d->flags & odd) != 0 || (d->flags & AV_PIX_FMT_FLAG_PLANAR) == 0) {
+    if (d == NULL || is_xyz(format) || d->nb_components != 3 || (d->flags & odd) != 0 || (d->flags & AV_PIX_FMT_FLAG_PLANAR) == 0) {
         return 0;
     }
     const AVComponentDescriptor *y = &d->comp[0], *u = &d->comp[1], *v = &d->comp[2];
@@ -697,6 +716,7 @@ static rgba_t *rgba_new(enum AVPixelFormat format, int w, int h, const int *tabl
     c->tall = d->log2_chroma_h;
     c->cw = AV_CEIL_RSHIFT(w, c->wide);
     c->ch = AV_CEIL_RSHIFT(h, c->tall);
+    c->grey = d->nb_components == 1;
     c->depth = d->comp[0].depth;
     c->shift = 16 - c->depth - d->comp[0].shift;
     c->hdr = hdr;
@@ -777,7 +797,7 @@ static rgba_t *rgba_open(enum AVPixelFormat format, int from_w, int from_h, int 
     if (w == from_w && h == from_h) {
         return rgba_new(format, w, h, table, full, depth, hdr);
     }
-    const enum AVPixelFormat sized = AV_PIX_FMT_YUV444P16LE;
+    const enum AVPixelFormat sized = format == AV_PIX_FMT_GRAY8 ? AV_PIX_FMT_GRAY16LE : AV_PIX_FMT_YUV444P16LE;
     rgba_t *c = rgba_new(sized, w, h, table, full, depth, hdr);
     if (c == NULL) {
         return NULL;
@@ -840,17 +860,21 @@ static void rgba_to_sdr(const rgba_t *c, const int16_t *u, const int16_t *v, uin
 static void rgba_run(rgba_t *c, const uint8_t *const *data, const int *stride, uint8_t *to, ptrdiff_t row) {
     memset(c->held, -1, sizeof(c->held));
     for (int y = 0; y < c->h; y++) {
-        int first = c->tall ? ((y + 1) >> 1) - 2 : y;
-        const int16_t *factors = !c->tall ? RGBA_AS_IT_IS : (y & 1) != 0 ? RGBA_LOWER : RGBA_UPPER;
-        int16_t *rows_u[4], *rows_v[4];
-        for (int i = 0; i < 4; i++) {
-            int at = rgba_hold(c, data, stride, c->tall ? first + i : first);
-            rows_u[i] = c->u[at];
-            rows_v[i] = c->v[at];
+        const int16_t *u = c->full_u, *v = c->full_v; // of grey: nothing ever wrote them, so they are 0
+        if (!c->grey) {
+            int first = c->tall ? ((y + 1) >> 1) - 2 : y;
+            const int16_t *factors = !c->tall ? RGBA_AS_IT_IS : (y & 1) != 0 ? RGBA_LOWER : RGBA_UPPER;
+            int16_t *rows_u[4], *rows_v[4];
+            for (int i = 0; i < 4; i++) {
+                int at = rgba_hold(c, data, stride, c->tall ? first + i : first);
+                rows_u[i] = c->u[at];
+                rows_v[i] = c->v[at];
+            }
+            c->loops->blend(rows_u, factors, c->one_u, c->cw);
+            c->loops->blend(rows_v, factors, c->one_v, c->cw);
+            u = rgba_widen(c, c->one_u, c->full_u);
+            v = rgba_widen(c, c->one_v, c->full_v);
         }
-        c->loops->blend(rows_u, factors, c->one_u, c->cw);
-        c->loops->blend(rows_v, factors, c->one_v, c->cw);
-        const int16_t *u = rgba_widen(c, c->one_u, c->full_u), *v = rgba_widen(c, c->one_v, c->full_v);
         rgba_fetch(c, data[0] + (ptrdiff_t)stride[0] * y, c->y, c->w);
         if (c->tone != NULL) {
             rgba_to_sdr(c, u, v, to + row * y);

@@ -466,64 +466,57 @@ fn value_bytes(value : dstate_sync::CellValue) -> Int {
 ///| Split the state of `store` into batches that rebuild it when they are applied in order: first all live
 ///| births and cells, each birth before its cells, then the dots that are observed but not live. The live
 ///| dots are in no context: a batch that covered one without carrying it would delete it.
-fn snapshot_batches(store : dstate_sync::SyncStore) -> Array[dstate_sync::DeltaBatch] {
-  let batches : Array[dstate_sync::DeltaBatch] = []
+fn visit_snapshot_batches(
+  store : dstate_sync::SyncStore,
+  retired : dstate_sync::DotContext,
+  visit : (dstate_sync::DeltaBatch) -> Result[Unit, NodeError],
+) -> Result[(Int, Int), NodeError] {
   let mut batch = dstate_sync::DeltaBatch::empty()
   let mut size = 0
-  let make_room = fn(bytes : Int) {
+  let mut births = 0
+  let mut cells = 0
+  let make_room = fn(bytes : Int) -> Result[Unit, NodeError] {
     if size > 0 && size + bytes > snapshot_row_bytes {
-      batches.push(batch)
+      visit(batch)?
       batch = dstate_sync::DeltaBatch::empty()
       size = 0
     }
     size = size + bytes
+    Ok(())
   }
   for key in store.sorted_entity_keys() {
     let key_bytes = key.to_bytes().length()
-    for birth in store.all_births(key) {
-      make_room(key_bytes + 48)
+    let entity_births = store.all_births(key)
+    let entity_cells = store.all_cells(key)
+    births = births + entity_births.length()
+    cells = cells + entity_cells.length()
+    for birth in entity_births {
+      make_room(key_bytes + 48)?
       batch.entities.push((key, dstate_sync::EntityLifecycle::live(birth)))
     }
-    for cell in store.all_cells(key) {
-      make_room(key_bytes + cell.field_key.to_bytes().length() + 80 + value_bytes(cell.value))
+    for cell in entity_cells {
+      make_room(key_bytes + cell.field_key.to_bytes().length() + 80 + value_bytes(cell.value))?
       batch.cells.push(cell)
     }
   }
-  // Against its own context a store has nothing to send but its retired dots.
-  let retired = dstate_sync::extract_delta_ctx(store, store.causal_context()).ctx
   for range in retired.ranges() {
     let (actor, first, last) = range
-    make_room(32)
+    make_room(32)?
     let _ = batch.ctx.insert_range(actor, first, last)
   }
-  if size > 0 { batches.push(batch) }
-  batches
+  if size > 0 { visit(batch)? }
+  Ok((births, cells))
 }
 
 ///| Replace the rows of `versions` for `group_id` by a snapshot of `store`, which has to hold everything
-///| that was persisted for the group. All of it happens in one transaction, and only after the snapshot
-///| was found to rebuild `store`. Returns the number of rows written.
+///| persisted for the group. Verify each row and the complete causal coverage before committing.
 pub fn NodeStore::compact_group(self : NodeStore, group_id : Bytes, store : dstate_sync::SyncStore) -> Result[Int, NodeError] {
-  let rows : Array[Bytes] = []
-  let rebuilt = dstate_sync::SyncStore::new()
-  for batch in snapshot_batches(store) {
-    let row = match seep::encode_delta_batch(batch) {
-      Ok(bytes) => bytes
-      Err(e) => return Err(NodeError::Seep(e))
-    }
-    let read = match seep::decode_delta_batch(row) {
-      Ok(decoded) => decoded
-      Err(e) => return Err(NodeError::Seep(e))
-    }
-    if rebuilt.apply_batch_checked(read) is Err(e) {
-      return Err(NodeError::Invalid("the snapshot cannot be applied: " + e.to_string()))
-    }
-    rows.push(row)
-  }
   let context = store.causal_context()
-  if !rebuilt.has_causal_context(context) || rebuilt.live_state_digest() != store.live_state_digest() {
-    return Err(NodeError::Invalid("the snapshot does not rebuild the state"))
-  }
+  let retired = dstate_sync::extract_delta_ctx(store, context).ctx
+  let coverage = dstate_sync::DotContext::new()
+  let mut rows = 0
+  let mut births = 0
+  let mut cells = 0
   self.db.transaction_err(fn(db) -> Result[Unit, NodeError] {
     let run = fn(sql : String, params : sqlite::Params) -> Result[Unit, NodeError] {
       let stmt = sq(db.prepare(sql))?
@@ -533,14 +526,49 @@ pub fn NodeStore::compact_group(self : NodeStore, group_id : Bytes, store : dsta
       Ok(())
     }
     run("DELETE FROM versions WHERE group_id = ?;", sqlite::Params::new().push_blob(group_id.as_view()))?
-    for i in 0..<rows.length() {
+    let (expected_births, expected_cells) = visit_snapshot_batches(store, retired, fn(batch) {
+      let row = match seep::encode_delta_batch(batch) {
+        Ok(value) => value
+        Err(e) => return Err(NodeError::Seep(e))
+      }
+      let read = match seep::decode_delta_batch(row) {
+        Ok(value) => value
+        Err(e) => return Err(NodeError::Seep(e))
+      }
+      let encoded = match seep::encode_delta_batch(read) {
+        Ok(value) => value
+        Err(e) => return Err(NodeError::Seep(e))
+      }
+      if row != encoded {
+        return Err(NodeError::Invalid("the snapshot row did not round-trip"))
+      }
+      births = births + read.entities.length()
+      cells = cells + read.cells.length()
+      for item in read.entities {
+        let (_, life) = item
+        let dot = life.birth_ver.dot()
+        if retired.contains(dot.actor_id, dot.seq) || !coverage.insert_dot(dot.actor_id, dot.seq) {
+          return Err(NodeError::Invalid("invalid live birth in snapshot"))
+        }
+      }
+      for cell in read.cells {
+        let dot = cell.clock.dot()
+        if retired.contains(dot.actor_id, dot.seq) || !coverage.insert_dot(dot.actor_id, dot.seq) {
+          return Err(NodeError::Invalid("invalid live cell in snapshot"))
+        }
+      }
+      let _ = coverage.merge(read.ctx)
+      rows = rows + 1
       run("INSERT INTO versions (group_id, seq, batch) VALUES (?, ?, ?);",
-        sqlite::Params::new().push_blob(group_id.as_view()).push_int(i + 1).push_blob(rows[i].as_view()))?
+        sqlite::Params::new().push_blob(group_id.as_view()).push_int(rows).push_blob(row.as_view()))
+    })?
+    if births != expected_births || cells != expected_cells || !coverage.equals(context) {
+      return Err(NodeError::Invalid("the snapshot does not cover the state"))
     }
     run("UPDATE ctx SET dot_context = ? WHERE group_id = ?;",
       sqlite::Params::new().push_blob(context.encode_binary().as_view()).push_blob(group_id.as_view()))
   }, sq_err)?
-  Ok(rows.length())
+  Ok(rows)
 }
 
 ///| Save a blob's manifest and its packed pages in `blobs` and `manifest_pages`.

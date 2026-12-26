@@ -1,3 +1,4 @@
+import "udp"
 import "netaddr"
 import "seep_quic"
 
@@ -281,14 +282,14 @@ struct Pair {
   mut writes : Int64
 }
 
-fn Pair::new(w : World, seed : Int) -> Pair {
+fn Pair::new(w : World, seed : Int, profile : KeepAliveProfile = KeepAliveProfile::Desktop) -> Pair {
   let domain = test_domain()
   let id_a = make_identity(domain, seed)
   let id_b = make_identity(domain, seed + 10)
   let (roster, keys) = make_group(domain, id_a, id_b, seed + 20)
   let now = now_us()
-  let a = bind_node(w, id_a, ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, seed + 50)
-  let b = bind_node(w, id_b, ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, seed + 51)
+  let a = bind_node(w, id_a, ok(NodeStore::open_in_memory()), [], profile, seed + 50)
+  let b = bind_node(w, id_b, ok(NodeStore::open_in_memory()), [], profile, seed + 51)
   let group = ok(a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now))
   let _ = ok(b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now))
   ok(b.add_peer(w, a.addr(), Some(id_a.device_card().fingerprint()), [group], now))
@@ -431,5 +432,105 @@ test "streams share a low limit evenly" (w : World) {
     guard pair.wait(w, 4L, fn() { pair.has(first) && twin.has(second) }) is Some(_) else { panic("one stream waited for the other") }
     ok(limited.set_rate_limits(PathClass::Lan, RateLimits::unlimited()))
   }
+  pair.close(w)
+}
+
+fn Pair::wait_on_deadlines(
+  self : Pair,
+  w : World,
+  poller : udp::UdpPoller,
+  limit_us : Int64,
+  done : () -> Bool,
+) -> Bool {
+  let end = self.now + limit_us
+  let events : Array[udp::UdpEvent] = []
+  for _ in 0..<30000 {
+    if done() { return true }
+    if self.now >= end { return false }
+    let due = self.a.next_timeout_us().unwrap_or(end).min(self.b.next_timeout_us().unwrap_or(end))
+    if udp_ok(poller.wait_into_us(events, 100L)) == 0 {
+      self.now = self.now.max(due.min(end))
+    }
+    ok(self.a.poll(w, self.now))
+    ok(self.b.poll(w, self.now))
+  }
+  panic("the event loop kept waking without advancing")
+}
+
+test "mobile event loops wake for limited file queues" (w : World) {
+  let pair = Pair::new(w, 3300, profile=KeepAliveProfile::Mobile)
+  let poller = test_poller()
+  ok(pair.a.register_poller(poller, 0, udp::EVENT_READ))
+  ok(pair.b.register_poller(poller, 1, udp::EVENT_READ))
+  ok(pair.b.dial_peer(w, pair.a.id(), pair.now))
+  ok(pair.a.poll(w, pair.now))
+  ok(pair.b.poll(w, pair.now))
+  let warmup = pair.share(w, det_bytes(3301, 1000))
+  expect(pair.wait_on_deadlines(w, poller, 5000000L, fn() { pair.has(warmup) }), "establish the stream")
+  let streams = pair.stream_ids()
+  for upload in [true, false] {
+    let limits = if upload {
+      RateLimits::{ upload: 1000000L, download: 0L }
+    } else {
+      RateLimits::{ upload: 0L, download: 1000000L }
+    }
+    let node = if upload { pair.a } else { pair.b }
+    ok(node.set_rate_limits(PathClass::Lan, limits))
+    let begin = pair.now
+    let blob = pair.share(w, det_bytes(if upload { 3302 } else { 3303 }, 2000000))
+    expect(pair.wait_on_deadlines(w, poller, 3500000L, fn() { pair.has(blob) }),
+      "a 2 MB file stalled at a 1 MB/s limit")
+    expect(pair.now - begin >= 1500000L, "the file bypassed the rate limit")
+    ok(node.set_rate_limits(PathClass::Lan, RateLimits::unlimited()))
+  }
+
+  ok(pair.a.set_rate_limits(PathClass::Lan, RateLimits::{ upload: 1L, download: 0L }))
+  let slow = pair.share(w, det_bytes(3304, 2000000))
+  let sending = fn() {
+    for sid in pair.a.streams_by_id.keys() {
+      if pair.a.streams_by_id.get(sid) is Some(st) && st.tx.begun is Some(msg) && msg.is_piece && msg.left > 0 {
+        return true
+      }
+    }
+    false
+  }
+  expect(pair.wait_on_deadlines(w, poller, 5000000L, sending), "the slow piece never began")
+  let rich = ok(pair.b.put_local_blob(w, pair.group, det_bytes(3305, 1000), pair.now))
+  guard rich.blob_ref() is Ok(reference) else { panic("reference") }
+  ok(pair.b.apply_local_delta(w, pair.group,
+    make_blob_delta(pair.other_actor, 1L, "return-file", "content", reference), pair.now))
+  pair.writes = pair.writes + 1L
+  ok(pair.a.apply_local_delta(w, pair.group,
+    make_text_delta(pair.actor, pair.writes, "urgent-change", "text", "hello"), pair.now))
+  let urgent = fn() {
+    for sid in pair.a.streams_by_id.keys() {
+      if pair.a.streams_by_id.get(sid) is Some(st) && st.tx.is_urgent() { return true }
+    }
+    false
+  }
+  expect(pair.wait_on_deadlines(w, poller, 3000000L, urgent), "the slow piece had no control message behind it")
+  let _ = pair.wait_on_deadlines(w, poller, 22000000L, fn() { false })
+  expect(pair.stream_ids() == streams && pair.a.next_stream_id == 2 && pair.b.next_stream_id == 2,
+    "a control request waiting behind a slow piece reopened the stream")
+  expect(!pair.has(slow), "the slow upload ignored its limit")
+
+  ok(pair.b.set_rate_limits(PathClass::Lan, RateLimits::{ upload: 0L, download: 1L }))
+  ok(pair.a.set_rate_limits(PathClass::Lan, RateLimits::unlimited()))
+  let held = fn() {
+    for sid in pair.b.streams_by_id.keys() {
+      if pair.b.streams_by_id.get(sid) is Some(st) && st.rx.next() is Some(msg) && msg.is_piece && msg.left > 0 {
+        return true
+      }
+    }
+    false
+  }
+  expect(pair.wait_on_deadlines(w, poller, 3000000L, held), "download never queued a piece")
+  let now = pair.now
+  ok(pair.b.set_rate_limits(PathClass::Lan, RateLimits::unlimited()))
+  expect(pair.b.next_timeout_us().unwrap_or(now + 1L) <= now, "lifting the limit did not wake the download")
+  expect(pair.wait_on_deadlines(w, poller, 5000000L, fn() {
+    pair.has(slow) && ok(pair.a.has_complete_blob(pair.group, rich.digest))
+  }), "pending transfers did not drain")
+  poller.close()
   pair.close(w)
 }

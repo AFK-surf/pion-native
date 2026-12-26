@@ -41,12 +41,13 @@ before(async () => {
     file('dark.mp4', dots(DARK, 1), 400),
     file('stays.mp4', `${dots(LIGHT, 0)},fps=2`, 400),
     file('star.mp4', STAR, 400),
+    file('grey.mp4', 'color=c=gray:s=180x320:r=25:d=3', 400),
     ffmpeg('-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=25:d=3`, '-vf', 'scale=out_color_matrix=bt2020:out_range=tv,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc', '-c:v', 'ffv1', '-g', '12', join(dir, 'hdr.mkv')),
   ]);
   server = await serve(0, { '/media/': `${dir}/` });
   chrome = await launch({ args: ['--disable-gpu'] });
   page = await enginePage(chrome);
-  for (const name of ['a', 'b', 'tall', 'film', 'light', 'dark', 'stays', 'star']) {
+  for (const name of ['a', 'b', 'tall', 'film', 'light', 'dark', 'stays', 'star', 'grey']) {
     const data = await page.run(async (name) => {
       const media = await engines.browser.open(await bytes(name));
       const { file } = await media.export({}, { copy: 'never', videoBitRate: 6e6 });
@@ -994,10 +995,13 @@ for (const [what, by, fault, least, healed] of [
   ['a decoder dies', 'filters', { fault: 'dies', after: 5, of: 1 }, 20],
   ['the decoder is slow', 'filters', { fault: 'slowly', ms: 70 }, 5, { ms: 0, of: 0 }],
   ['FFmpeg is slow', 'filters', { fault: 'slow', ms: 120 }, 5, { ms: 0 }],
+  ['what FFmpeg makes comes slowly to the page', 'filters', { fault: 'slow-out', ms: 120 }, 5, { ms: 0 }],
 ]) {
   test(`where ${what}, a zoom shows the piece of the moment with each picture that comes`, async () => {
-    const edit = { canvas: NEARER.canvas, parts: [{ file: 1, startUs: 0, endUs: 1.6 * S }], zooms: NEARER.zooms };
-    for (const [name, isMoving] of [['light264.mp4', true], ['stays264.mp4', false]]) {
+    // Pictures that move on, two a second, and one for all of it.
+    for (const [name, speed] of [['light264.mp4', 1], ['stays264.mp4', 1], ['stays264.mp4', 0.25]]) {
+      const isMoving = name === 'light264.mp4';
+      const edit = { canvas: NEARER.canvas, parts: [{ file: 1, startUs: 0, endUs: 1.6 * speed * S, speed }], zooms: NEARER.zooms };
       const came = new Set();
       for (let again = 0; again < 5 && came.size < least; again++) {
         if (fault.fault === 'gone') await (await cardPage()).run(() => (engines.card.close(), (engines.card = new Engine({ prefer: { draw: 'card' } })), null)); // no worker trusts one for ever
@@ -1012,12 +1016,12 @@ for (const [what, by, fault, least, healed] of [
           last = isMoving ? k + 1 : 0;
           return [n, { mean: isMoving ? n - last : 0, most }];
         });
-        look(`${what}, ${name}: pictures behind, pixels`, off);
-        for (const [n, { most }] of off) assert.ok(most > 0 && most < 0.3, `${name}, frame ${n}: ${most} pixels`);
+        look(`${what}, ${name} at ${speed}: pictures behind, pixels`, off);
+        for (const [n, { most }] of off) assert.ok(most > 0 && most < 0.3, `${name} at ${speed}, frame ${n}: ${most} pixels`);
         for (const [n] of off) came.add(n);
       }
       if (healed) await fail(by, 'player', { fault: fault.fault, ...healed });
-      assert.ok(came.size >= least, `${name}: ${came.size} pictures`);
+      assert.ok(came.size >= least, `${name} at ${speed}: ${came.size} pictures`);
     }
   });
 }
@@ -1042,6 +1046,34 @@ test('a slow zoom goes on evenly from frame to frame, also over a picture that s
   const edit = { canvas: DISSOLVE.canvas, parts: [{ file: 1, startUs: 0, endUs: 0.72 * S, speed: 0.3 }], zooms };
   const numbers = Array.from({ length: 22 }, (_, n) => n);
   for (const by of ['filters', 'card']) evenly(by, await onScreen(['stays264.mp4'], edit, by, { numbers }), zooms);
+});
+
+test('where bars lie beside a picture, its edges go as evenly in a zoom as what is in it', async () => {
+  const zooms = [{ fromUs: 0, untilUs: 2.4 * S, x: 0.06, y: 0.02, width: 0.9, easeUs: 0.8 * S }];
+  const edit = { canvas: DISSOLVE.canvas, parts: [{ file: 1, startUs: 0, endUs: S, fit: 'whole' }], zooms };
+  const numbers = Array.from({ length: 22 }, (_, n) => n);
+  for (const by of ['filters', 'card']) {
+    const shown = await onScreen(['grey264.mp4'], edit, by, { numbers });
+    for (const side of ['left', 'right']) {
+      // How much lighter than the bars it is, so many pixels from that side.
+      const lightAt = (picture, x) => Array.from({ length: H }, (_, y) => picture[y * W + (side === 'left' ? x : W - 1 - x)] - 16).reduce((a, b) => a + b) / H;
+      const edgeAt = (picture, about) => {
+        const at = Math.floor(about);
+        const inside = (lightAt(picture, at + 3) + lightAt(picture, at + 4) + lightAt(picture, at + 5)) / 3;
+        return at + 2 - [-2, -1, 0, 1].reduce((sum, x) => sum + lightAt(picture, at + x) / inside, 0);
+      };
+      const first = Array.from({ length: W / 2 }, (_, x) => x).find((x) => lightAt(shown[0][1], x) > 50); // all is seen there: it lies on a whole one
+      const off = shown.map(([n, picture]) => {
+        const { x, width } = viewAt(zooms, (n * S) / 25);
+        const wanted = side === 'left' ? ((first / W - x) / width) * W : W - (((W - first) / W - x) / width) * W;
+        return edgeAt(picture, wanted) - wanted;
+      });
+      if (process.env.LOOK) console.log(`${by}, ${side} edge from ${first}:`, off.map((v) => v.toFixed(3)).join(' '));
+      assert.ok(first > 100, `${first}`);
+      for (const [n, v] of off.entries()) assert.ok(Math.abs(v) < 0.1, `${by}, ${side} edge in frame ${n}: ${v} pixels`);
+      for (const [n, v] of off.slice(1).entries()) assert.ok(Math.abs(v - off[n]) < 0.05, `${by}, ${side} edge from frame ${n} to the next: ${v - off[n]} pixels too much or too little`);
+    }
+  }
 });
 
 test('from one zoom to the next that meets it, within one part, the picture goes straight and evenly, on the screen as in an export', async () => {

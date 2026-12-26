@@ -1,7 +1,7 @@
 // The making of what plays: an export's pictures and sound, only that they go to the page and no file.
 
 import { cardFor, Painter } from './card.js';
-import { audioFilters, besideOf, frameNumberAt, frameStartUs, jobParts, jobViews, layered, oversOf, SOUND_RATE, videoFilters } from './edit.js';
+import { audioFilters, besideOf, frameNumberAt, frameStartUs, isSameView, jobParts, jobViews, layered, oversOf, SOUND_RATE, videoFilters, viewsOf } from './edit.js';
 import { mixFor } from './mix.js';
 import { AHEAD_US, APART_US, Pace } from './pace.js';
 import { toPicture } from './preview.js';
@@ -97,10 +97,12 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
       if (f !== null || sides === null || !job.waits || !sides.join()) return f;
     }
   };
+  const viewOf = viewsOf(edit, size);
   let saidUs = fromUs;
   let saidHeld = false;
   const move = async () => {
     sides?.lookAhead(playhead.us);
+    let shown = null; // the last frame that the page got from here
     for (let n = 0; !pictures.ended; n++) {
       // One that stays or fades gives many. But a decoder has only so many pictures, and stops until some are drawn: where
       // the sound lies behind them in the file, it would never come. And only pictures farther ahead tell that it has a gap.
@@ -115,7 +117,9 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
         break;
       }
       Object.assign(pictures, { untilUs: Math.max(pictures.untilUs, frameStartUs(size, f.until ?? f.number + 1)), none: false, gap: false });
-      if (n > 0 && pace.skipped && !timeline) continue; // the same again, in the place of those left out
+      // In the place of pictures that were left out comes the one before again, and only a zoom shows another piece of it.
+      if (f.isLeftOut || (shown !== null && pace.skipped && !timeline && isSameView(viewOf(shown), viewOf(f.number)))) continue;
+      shown = f.number;
       const picture = f.picture ?? (await toPicture(ff, f, size, stream));
       say({ picture, atUs: frameStartUs(size, f.number) }, [picture]);
       saidUs = pictures.untilUs;

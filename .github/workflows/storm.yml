@@ -1,0 +1,116 @@
+name: msys2 runtime under load
+on:
+  push:
+    branches: ['try/msys-runtime*']
+permissions: {}
+jobs:
+  storm:
+    name: ${{ matrix.runtime }} (${{ matrix.n }})
+    runs-on: windows-11-arm
+    timeout-minutes: 3
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [stock, 3.6.3-6]
+        n: [1, 2, 3]
+    steps:
+      - name: Shells that get signals while they are at work
+        shell: python
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+        run: |
+          import collections, hashlib, os, shutil, subprocess, tempfile, threading, time, urllib.request
+          BIN = r'C:\msys64\usr\bin'
+          DLL = BIN + r'\msys-2.0.dll'
+          SHA = {'3.6.3-6': '175db3ccb64040363825a3e6c756095f9d279df70d88a190402640a25a29ed4c'}
+          began = time.monotonic()
+          work = tempfile.mkdtemp()
+          version = os.environ['RUNTIME']
+          if version != 'stock':
+              name = 'msys2-runtime-%s-x86_64.pkg.tar.zst' % version
+              data = urllib.request.urlopen('https://repo.msys2.org/msys/x86_64/' + name, timeout=60).read()
+              assert hashlib.sha256(data).hexdigest() == SHA[version]
+              open(work + r'\r.zst', 'wb').write(data)
+              subprocess.run([r'C:\Windows\System32\tar.exe', '-xf', work + r'\r.zst', '-C', work, 'usr/bin/msys-2.0.dll'], check=True)
+              os.replace(DLL, DLL + '.old')
+              shutil.copyfile(work + r'\usr\bin\msys-2.0.dll', DLL)
+              print('runtime put in place after %.1f s' % (time.monotonic() - began))
+          env = dict(os.environ, PATH=BIN + ';' + os.environ['PATH'], MSYSTEM='MSYS', LC_ALL='C')
+          print(subprocess.run([BIN + r'\uname.exe', '-a'], env=env, capture_output=True, text=True).stdout.strip(), os.cpu_count(), 'processors', flush=True)
+          FOR, EACH = 120, 15
+          def put(name, text):
+              with open(work + '\\' + name, 'w', newline='\n') as f:
+                  f.write(text)
+          # A shell that is busy and gets one signal after another.
+          put('busy.sh', '''n=0
+          trap 'n=$((n+1))' USR1
+          echo $$ > "$1.pid"
+          while [ ! -e "$1.stop" ]; do
+            for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do for j in 1 2 3 4 5 6 7 8 9 10; do k=$((i*j)); done; done
+          done
+          trap '' USR1
+          echo $n > "$1.whole"
+          ''')
+          put('send.sh', '''n=0
+          while kill -USR1 $1 2>/dev/null; do n=$((n+1)); [ -e "$2.stop" ] && break; done
+          echo $n > "$2.sent"
+          ''')
+          # What scripts do all the time: the output of one short command after another.
+          put('ask.sh', '''n=0
+          while [ ! -e "$1.stop" ]; do x=$(/usr/bin/true); n=$((n+1)); echo $n > "$1.n"; done
+          echo $n > "$1.whole"
+          ''')
+          lock = threading.Lock()
+          ends, count, number = collections.Counter(), collections.Counter(), [0]
+          deaths = []
+          def read(p):
+              try:
+                  return int(open(p).read())
+              except (OSError, ValueError):
+                  return -1
+          def wait_for(p, end):
+              while read(p) < 0 and time.monotonic() < end:
+                  time.sleep(0.02)
+              return read(p)
+          def run(kind):
+              while time.monotonic() - began < FOR:
+                  with lock:
+                      number[0] += 1
+                      mark = work + r'\m%d' % number[0]
+                  unix = mark.replace('\\', '/')
+                  end = min(time.monotonic() + EACH, began + FOR + 5)
+                  p = subprocess.Popen([BIN + r'\sh.exe', work.replace('\\', '/') + '/' + kind + '.sh', unix], env=env,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  s = None
+                  if kind == 'busy':
+                      pid = wait_for(mark + '.pid', end)
+                      s = subprocess.Popen([BIN + r'\sh.exe', work.replace('\\', '/') + '/send.sh', str(pid), unix], env=env,
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  try:
+                      p.wait(max(0.1, end - time.monotonic()))
+                      early = True
+                  except subprocess.TimeoutExpired:
+                      early = False
+                  open(mark + '.stop', 'w').close()
+                  late = ''
+                  for q in (p, s):
+                      try:
+                          q and q.wait(12)
+                      except subprocess.TimeoutExpired:
+                          late = ', cut off'
+                          subprocess.run(['taskkill', '/F', '/T', '/PID', str(q.pid)], capture_output=True)
+                  whole = os.path.exists(mark + '.whole')
+                  many = read(mark + ('.sent' if kind == 'busy' else '.n'))
+                  with lock:
+                      count[kind] += max(many, 0)
+                      ends['%s exit %#x, %s%s' % (kind, (p.returncode or 0) & 0xffffffff, 'whole' if whole else 'NOT WHOLE', late)] += 1
+                      if not whole:
+                          deaths.append((kind, many, '%#x' % ((p.returncode or 0) & 0xffffffff)))
+          threads = [threading.Thread(target=run, args=(k,)) for k in ['busy'] * 3 + ['ask'] * 6]
+          [t.start() for t in threads]
+          [t.join() for t in threads]
+          print('TOTAL', version, '|', count['busy'], 'signals sent to busy shells |', count['ask'], 'outputs read by asking shells')
+          for k, n in sorted(ends.items()):
+              print('RESULT', version, '|', n, '|', k)
+          for d in deaths[:30]:
+              print('DEATH', version, '|', *d)

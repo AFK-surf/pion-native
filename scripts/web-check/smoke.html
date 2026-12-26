@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>A film is cut, and gets a caption</title>
+<!-- What smoke.mjs opens in WebKit: it sends each file there, where FFmpeg looks at it. -->
+<script type="module">
+  const post = (name, body) => fetch(`${new URLSearchParams(location.search).get('to')}${name}`, { method: 'POST', body: new Blob([body]) });
+  // Where it was, should it never end.
+  const at = (step) => webkit.messageHandlers.log.postMessage(step);
+  try {
+    const { Engine } = await import('/src/engine.js');
+    const engine = new Engine();
+    const tell = {};
+    const make = async (name, media, edit, options) => {
+      at(`the export of ${name}`);
+      const { file, release, decodedBy, encodedBy, copied, fellBack } = await media.export(edit, options);
+      tell[name] = { decodedBy, encodedBy, copied, fellBack };
+      const bytes = await file.arrayBuffer();
+      await release();
+      await post(`${name}.mp4`, bytes);
+      return new Blob([bytes]);
+    };
+    // FFmpeg's own encoders make nothing that a browser decodes, so the film is an export too.
+    at('the first file');
+    const raw = await engine.open(await (await fetch('/check/raw.mp4')).blob());
+    const film = await engine.open(await make('film', raw, {}));
+    await make('cut', film, { parts: [{ startUs: 0.4e6, endUs: 1.2e6 }, { startUs: 2e6, endUs: 2.8e6 }] });
+
+    const canvas = new OffscreenCanvas(320, 60);
+    const c = canvas.getContext('2d');
+    c.fillStyle = 'black';
+    c.fillRect(0, 0, 320, 60);
+    c.fillStyle = 'white';
+    c.font = '40px sans-serif';
+    c.fillText('Caption 字幕', 20, 44);
+    await post('caption.rgba', c.getImageData(0, 0, 320, 60).data);
+    const image = await createImageBitmap(canvas);
+    await make('captioned', film, {}, { overlays: [{ image, x: 160 / 640, y: 280 / 360, width: 320 / 640, height: 60 / 360, fromUs: 1e6, untilUs: 2e6 }] });
+    engine.close();
+    await post('done.json', JSON.stringify(tell));
+  } catch (error) {
+    await post('done.json', JSON.stringify({ error: `${error.reason ?? error.name}: ${error.message}` }));
+  }
+</script>
+</html>

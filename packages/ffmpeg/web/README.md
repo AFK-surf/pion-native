@@ -9,6 +9,7 @@ adjust, export an MP4 or a GIF. Files stay on the device. The engine draws nothi
 sh build.sh          # downloads emscripten and FFmpeg (pinned, checksummed), builds dist/
 node serve.mjs       # http://localhost:8080, a bare test page
 node --test test/*.test.mjs                      # needs Chrome, ffmpeg and ffprobe
+sh ../../../scripts/web-check.sh                 # the same for the last commit, in minutes, and in WebKit on a Mac
 node bench/bench.mjs video.mp4 60 both           # size, load time, export time, memory
 node bench/steps.mjs ../older-web                # whether exports got slower since that version
 ```

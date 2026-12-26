@@ -1728,6 +1728,81 @@ static void test_fiber_among_pairs(int64_t io, int n, int all) {
   pion_aio_test_move_all(0);
   if (g_cores == 1) CHECK(j[n].got > 10); /* else they may all be elsewhere */
 }
+/* The table has room only for this Io and four tasks. Three threads each hold a closed slot when the fourth
+ * opens its task. All four places must still be available to a caller that needs them. */
+int32_t pion_aio_test_saved(void);
+static void took_turn(fjob *j) { j->got++; }
+static void *holds_slot(void *p) {
+  fjob *j = p;
+  IS(pion_aio_group_enter(j->io), 0);
+  fgo(j);
+  IS(pion_aio_check(j->io), 0);
+  IS(j->got, 1);
+  atomic_store(&j->got, 2);
+  UNTIL(atomic_load(&j->got) == 3);
+  pion_aio_group_exit();
+  return NULL;
+}
+static void test_fiber_slots(void) {
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 4);
+  CHECK(io > 0);
+  pthread_t th[3];
+  fjob jobs[3];
+  for (int i = 0; i < 3; i++) {
+    jobs[i] = (fjob){.f = took_turn, .io = io};
+    CHECK(!pthread_create(&th[i], NULL, holds_slot, &jobs[i]));
+  }
+  for (int i = 0; i < 3; i++) { UNTIL(atomic_load(&jobs[i].got) == 2); }
+  IS(pion_aio_test_saved(), 3);
+  IS(pion_aio_group_enter(io), 0);
+  fjob j = {.f = took_turn, .io = io};
+  fgo(&j);
+  pion_aio_test_skip_slots(1 << 20);
+  int all = (1 << 20) - 1;
+  IS(pion_aio_test_open_handles(), all - 3);
+  IS(pion_aio_check(io), 0);
+  IS(j.got, 1);
+  IS(pion_aio_test_saved(), 4);
+  IS(pion_aio_test_open_handles(), all - 4);
+  int64_t old = j.id;
+  fgo(&j);
+  IS(j.id, old + (1 << 20)); /* same slot, next generation */
+  IS(pion_aio_is_open(old), 0);
+  IS(pion_aio_is_open(j.id), 1);
+  pion_aio_task_cancel(old);
+  pion_aio_task_wait(old);
+  IS(j.got, 1);
+  IS(pion_aio_check(io), 0);
+  IS(j.got, 2);
+
+  int64_t other[4];
+  for (int i = 0; i < 4; i++) {
+    other[i] = pion_aio_fake_open(NULL, 0, 1);
+    CHECK(other[i] > 0);
+  }
+  IS(pion_aio_test_saved(), 0);
+  IS(pion_aio_test_open_handles(), all);
+  fbegin(io, &j, fjob_run);
+  IS(j.id, -ENFILE);
+  for (int i = 0; i < 3; i++) {
+    atomic_store(&jobs[i].got, 3);
+    CHECK(!pthread_join(th[i], NULL));
+  }
+  for (int i = 0; i < 4; i++) IS(pion_aio_shutdown(other[i]), 0);
+  fgo(&j);
+  IS(pion_aio_check(io), 0);
+  IS(j.got, 3);
+  IS(pion_aio_test_saved(), 1);
+  IS(pion_aio_sleep(io, 2), 0);
+  IS(pion_aio_test_saved(), 0); /* given back before the thread slept */
+  fgo(&j);
+  pion_aio_group_exit();
+  IS(j.got, 4);
+  IS(pion_aio_test_saved(), 0);
+  IS(pion_aio_test_open_handles(), all - 4);
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_open_handles(), all - 5);
+}
 static void test_fibers(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
   int handles = pion_aio_test_open_handles(), fds = count_fds();

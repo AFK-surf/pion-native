@@ -15,7 +15,7 @@ A film player without a window: it reads, decodes, plays the sound, and says whi
 
 | To do this | Use |
 | --- | --- |
-| Open a film | `Player::open` for a file, `Player::open_bytes` for one in memory |
+| Open a film | `Player::open` for a file, `Player::open_bytes` / `Player::open_imm` for one in memory |
 | Play from the network | `Player::open_stream` for HLS and DASH, `Player::open_feed` for data that your program fetches |
 | Play, pause | `play`, `pause` |
 | Know what to draw now | `picture`: `New` is a new one, `Unchanged` means keep the last one, `Empty` that there is none yet |

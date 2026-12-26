@@ -743,13 +743,10 @@ fn open_reader_for(
       Ok(r) => Ok(r)
       Err(e) => Err(PlayerError::Media(e))
     }
-    Bytes(b) => {
-      let copy = Bytes::new(b.length())
-      b.blit_to(copy, 0, 0, b.length())
-      match ffmpeg::Reader::open_bytes(copy, opts) {
-        Ok(r) => Ok(r)
-        Err(e) => Err(PlayerError::Media(e))
-      }
+    Bytes(b) =>
+    match ffmpeg::Reader::open_imm(b, opts) {
+      Ok(r) => Ok(r)
+      Err(e) => Err(PlayerError::Media(e))
     }
     Feed(f) =>
     match ffmpeg::Reader::open_feed(f, opts) {
@@ -2686,6 +2683,14 @@ pub fn Player::open_bytes(data : Bytes, options : PlayerOptions = player_options
     return Err(PlayerError::BadArg)
   }
   open_dual_source(PlayerSource::Bytes(data.to_imm()), options)
+}
+
+/// Open an immutable in-memory media buffer for playback without copying.
+pub fn Player::open_imm(data : ImmBytes, options : PlayerOptions = player_options()) -> Result[Player, PlayerError] {
+  if data.length() == 0 {
+    return Err(PlayerError::BadArg)
+  }
+  open_dual_source(PlayerSource::Bytes(data), options)
 }
 
 /// Open a caller-served `ffmpeg::Feed` for playback (single reader + dynamic video queue expansion).

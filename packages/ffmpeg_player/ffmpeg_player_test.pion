@@ -3453,3 +3453,25 @@ test "Stream (HLS) skips late video at reader level without stalling audio" {
   p.close()
   assert_true(wait_workers_zero(2000))
 }
+
+test "Player::open_imm plays immutable buffer without copy and refuses empty" {
+  let empty = Bytes::new(0).to_imm()
+  match Player::open_imm(empty, player_options()) {
+    Err(PlayerError::BadArg) => ()
+    _ => panic("expected BadArg for empty ImmBytes")
+  }
+  let media = make_av_bytes(1, 25, true).to_imm()
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }
+  let p = ok_pl(Player::open_imm(media, opts), "Player::open_imm")
+  assert_status(p.state(), PlaybackStatus::Paused, "open_imm paused")
+  let f0 = match wait_first_picture(p, 2000) {
+    Some(f) => f
+    None => panic("open_imm: wait_first_picture timed out")
+  }
+  assert_true(f0.width > 0 && f0.height > 0)
+  ok_pl(p.play(), "open_imm play")
+  let _ = advance_step_wait_due_frame(p, sink, 20000L, 40000L, f0.pts_us, 2000, "open_imm step 0")
+  p.close()
+  assert_true(wait_workers_zero(2000))
+}

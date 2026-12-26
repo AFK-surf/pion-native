@@ -25,6 +25,7 @@
 
 - `Player::open(path : String, options : PlayerOptions = player_options()) -> Result[Player, PlayerError]`
 - `Player::open_bytes(data : Bytes, options : PlayerOptions = player_options()) -> Result[Player, PlayerError]`
+- `Player::open_imm(data : ImmBytes, options : PlayerOptions = player_options()) -> Result[Player, PlayerError]`
 - `Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_options()) -> Result[Player, PlayerError]`
 - `Player::open_stream(stream : ffmpeg_stream::Stream, options : PlayerOptions = player_options()) -> Result[Player, PlayerError]`
 - `Player::close(self : Player) -> Unit` — non-blocking from any thread; stops audio immediately and exits workers promptly.

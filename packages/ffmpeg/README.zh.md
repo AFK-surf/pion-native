@@ -1150,7 +1150,7 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
-| 0.30.0 | 想在指定时间放关键帧只能靠固定帧数近似（`options: [("g", "50")]`） | `VideoConfig.keyframes`（`Keyframes::Every`、`Keyframes::At`、`Keyframes::Source`，`video_config()` 默认 `Keyframes::Auto`）在 `Writer` 和 `Transcoder` 上按成片时间放真 IDR 关键帧 | 用 `video_config()` 的不用改；手写 `VideoConfig` 字面量的补上 `keyframes: Keyframes::Auto` |
+| 0.30.0 | `VideoConfig` 以前没有 `keyframes` 字段 | 新增 `VideoConfig.keyframes`（`video_config()` 默认 `Keyframes::Auto`） | 把 `VideoConfig` 写全的程序补上 `keyframes: Keyframes::Auto`；用 `..video_config()` 的不用动 |
 | 0.29.0 | 要往画面上画字（`subtitles`、`ass`、`drawtext`），或者用 x264、x265，得链接系统里的 FFmpeg，或者自己编一份，报错也是这样说的 | 两样都有现成的，写 `prebuilt = "text"` 或 `prebuilt = "gpl"` 就行（[各有什么](#带哪一份-ffmpeg)），报错会说该写哪一行 | 不用改。只为这几样写了 `prebuilt = "none"` 的，可以改成 `"text"`；程序是 GPL 的，可以改成 `"gpl"` |
 | 0.29.0 | 有的 Windows 自带的 `tar` 不认 xz，比如 Windows Server 2022。在那里第一次编译会报错；`PATH` 里有别的软件带来的 `xz` 时，会一直卡住 | 给 Windows 的压缩包改成 `.tar.gz`，Windows 自带的 `tar` 都认，什么都不用装。要多下 3 MB | 不用改 |
 | 0.29.0 | 有些 SDR 影片只在容器里写了颜色用哪个矩阵，流里没写（HEVC 可能这样）。这时不看容器，按画面高度选常用的那个 | 按容器写的来；HEVC 要 FFmpeg 8.1 或更新的版本，自带的就是。两者不同时颜色会有一点变化，比如高度不到 720、却写着 BT.709 的 | 不用改 |

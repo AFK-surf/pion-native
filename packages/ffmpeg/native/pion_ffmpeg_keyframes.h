@@ -53,7 +53,7 @@ static int kf_is_intra_only(const AVCodec *codec) {
     return desc != NULL && (desc->props & AV_CODEC_PROP_INTRA_ONLY) != 0;
 }
 
-// Encoders known to honour `AVFrame.pict_type = AV_PICTURE_TYPE_I` (with `forced-idr` / `force-key-frames` where needed).
+// Encoders known to honour `AVFrame.pict_type = AV_PICTURE_TYPE_I` (with `forced-idr` / `forced_idr` where needed).
 // Intra-only encoders are always accepted. Any other inter-frame encoder is refused before opening so it never silently
 // ignores the caller's request.
 static int kf_encoder_supported(const AVCodec *codec) {
@@ -64,16 +64,39 @@ static int kf_encoder_supported(const AVCodec *codec) {
         return 1;
     }
     static const char *const KNOWN[] = {
-        "libx264",           "libx264rgb",      "libx265",          "libopenh264",    "libsvtav1",
-        "libaom-av1",        "librav1e",        "libvpx",           "libvpx-vp9",     "mpeg4",
-        "mpeg2video",        "mpeg1video",      "h263",             "h263p",          "flv",
-        "msmpeg4v2",         "msmpeg4",         "wmv1",             "wmv2",           "h261",
-        "rv10",              "rv20",            "libtheora",        "libxvid",        "h264_videotoolbox",
-        "hevc_videotoolbox", "h264_nvenc",      "hevc_nvenc",       "av1_nvenc",      "h264_mf",
-        "hevc_mf",           "av1_mf",          "h264_qsv",         "hevc_qsv",       "av1_qsv",
-        "h264_amf",          "hevc_amf",        "av1_amf",          "h264_vaapi",     "hevc_vaapi",
-        "av1_vaapi",         "vp8_vaapi",       "vp9_vaapi",        "h264_mediacodec","hevc_mediacodec",
-        "vp8_mediacodec",    "vp9_mediacodec",  "av1_mediacodec",
+        // Software encoders verified in tests or FFmpeg source:
+        "libx264", "libx264rgb", "libx265", "libopenh264",
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 0, 0)
+        // libavcodec/libsvtav1.c added AV_PICTURE_TYPE_I -> EB_AV1_KEY_PICTURE in FFmpeg 6.0.
+        "libsvtav1",
+#endif
+        "libaom-av1",        // libavcodec/libaomenc.c: aom_encode -> AOM_EFLAG_FORCE_KF
+        "libvpx",            // libavcodec/libvpxenc.c: vpx_encode -> VPX_EFLAG_FORCE_KF
+        "libvpx-vp9",        // libavcodec/libvpxenc.c: vpx_encode -> VPX_EFLAG_FORCE_KF
+        "libxvid",           // libavcodec/libxvid.c: xvid_encode_frame -> XVID_TYPE_IVOP
+        // libavcodec/mpegvideo_enc.c: select_input_picture checks pict_type == AV_PICTURE_TYPE_I
+        "mpeg4", "mpeg2video", "mpeg1video", "h263", "h263p", "flv", "msmpeg4v2", "msmpeg4", "wmv1", "wmv2", "h261",
+        "rv10", "rv20",
+        // Hardware encoders:
+        "h264_videotoolbox", // libavcodec/videotoolboxenc.c: create_frame_properties -> kVTEncodeFrameOptionKey_ForceKeyFrame
+        "hevc_videotoolbox", // libavcodec/videotoolboxenc.c: create_frame_properties -> kVTEncodeFrameOptionKey_ForceKeyFrame
+        "h264_nvenc",        // libavcodec/nvenc.c: ff_nvenc_encode_frame -> NV_ENC_PIC_FLAG_FORCEIDR (+ forced-idr=1)
+        "hevc_nvenc",        // libavcodec/nvenc.c: ff_nvenc_encode_frame -> NV_ENC_PIC_FLAG_FORCEIDR (+ forced-idr=1)
+        "av1_nvenc",         // libavcodec/nvenc.c: ff_nvenc_encode_frame -> NV_ENC_PIC_FLAG_FORCEIDR (+ forced-idr=1)
+        "h264_mf",           // libavcodec/mfenc.c: mf_send_sample -> CODECAPI_AVEncVideoForceKeyFrame
+        "hevc_mf",           // libavcodec/mfenc.c: mf_send_sample -> CODECAPI_AVEncVideoForceKeyFrame
+        "av1_mf",            // libavcodec/mfenc.c: mf_send_sample -> CODECAPI_AVEncVideoForceKeyFrame
+        "h264_qsv",          // libavcodec/qsvenc.c: set_pict_type -> MFX_FRAMETYPE_IDR (+ forced_idr=1)
+        "hevc_qsv",          // libavcodec/qsvenc.c: set_pict_type -> MFX_FRAMETYPE_IDR (+ forced_idr=1)
+        "av1_qsv",           // libavcodec/qsvenc.c: set_pict_type -> MFX_FRAMETYPE_IDR (+ forced_idr=1)
+        "h264_amf",          // libavcodec/amfenc.c: ff_amf_receive_packet -> AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE (+ forced_idr=1)
+        "hevc_amf",          // libavcodec/amfenc.c: ff_amf_receive_packet -> AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE (+ forced_idr=1)
+        "av1_amf",           // libavcodec/amfenc.c: ff_amf_receive_packet -> AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE (+ forced_idr=1)
+        "h264_vaapi",        // libavcodec/vaapi_encode.c: vaapi_encode_send_frame -> AV_PICTURE_TYPE_I -> IDR
+        "hevc_vaapi",        // libavcodec/vaapi_encode.c: vaapi_encode_send_frame -> AV_PICTURE_TYPE_I -> IDR
+        "av1_vaapi",         // libavcodec/vaapi_encode.c: vaapi_encode_send_frame -> AV_PICTURE_TYPE_I -> keyframe
+        "vp8_vaapi",         // libavcodec/vaapi_encode.c: vaapi_encode_send_frame -> AV_PICTURE_TYPE_I -> keyframe
+        "vp9_vaapi",         // libavcodec/vaapi_encode.c: vaapi_encode_send_frame -> AV_PICTURE_TYPE_I -> keyframe
     };
     for (size_t i = 0; i < sizeof(KNOWN) / sizeof(KNOWN[0]); i++) {
         if (strcmp(codec->name, KNOWN[i]) == 0) {
@@ -91,7 +114,9 @@ static int kf_param_has_key(const char *params, const char *key) {
     for (const char *p = params; *p != 0;) {
         const char *sep = strchr(p, ':');
         size_t len = sep != NULL ? (size_t)(sep - p) : strlen(p);
-        if (len > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+        if ((len == klen && strncmp(p, key, klen) == 0) ||
+            (len > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') ||
+            (len == klen + 3 && strncmp(p, "no-", 3) == 0 && strncmp(p + 3, key, klen) == 0)) {
             return 1;
         }
         p = sep != NULL ? sep + 1 : p + len;
@@ -136,46 +161,8 @@ static int32_t kf_init_state(struct kf_state **out, const void *extras, const AV
     return 0;
 }
 
-// SVT-AV1 < 3.0 ignores AV_PICTURE_TYPE_I unless svtav1-params includes force-key-frames=1; SVT-AV1 >= 3.0 removed
-// that parameter and honours AV_PICTURE_TYPE_I unconditionally. Probe once at runtime so every FFmpeg/SVT-AV1 pairing works.
-static volatile uint64_t g_kf_svt_param = 0; // 0 = unknown, 1 = needs force-key-frames=1, 2 = native
-
-static int kf_svt_needs_param(const AVCodec *codec) {
-    uint64_t cached = a_load64(&g_kf_svt_param);
-    if (cached != 0) {
-        return cached == 1;
-    }
-    int needs = 0;
-    AVCodecContext *c = avcodec_alloc_context3(codec);
-    if (c != NULL) {
-        c->width = 128;
-        c->height = 96;
-        c->pix_fmt = AV_PIX_FMT_YUV420P;
-        c->time_base = (AVRational){1, 25};
-        c->framerate = (AVRational){25, 1};
-        AVDictionary *d = NULL;
-        (void)av_dict_set(&d, "preset", "8", 0);
-        (void)av_dict_set(&d, "svtav1-params", "force-key-frames=1:lp=1", 0);
-        int rc = WHY(avcodec_open2(c, codec, &d));
-        if (rc >= 0) {
-            needs = 1;
-            feed_svt(c);
-        } else if (strstr(t_why.text, "force-key-frames") == NULL) {
-            // Failed for a non-parameter reason; do not cache a wrong negative.
-            av_dict_free(&d);
-            avcodec_free_context(&c);
-            t_why.text[0] = 0;
-            return 0;
-        }
-        av_dict_free(&d);
-        avcodec_free_context(&c);
-        t_why.text[0] = 0;
-        a_store64(&g_kf_svt_param, needs ? 1u : 2u);
-    }
-    return needs;
-}
-
-// Ensures forced frames become true IDR keyframes (not non-IDR I frames) without overriding caller-supplied options.
+// Enables forced-idr=1 where the encoder supports it so forced frames land on random-access/IDR boundaries
+// (matching `ffmpeg -forced-idr 1`), without overriding caller-supplied options.
 static int32_t kf_prepare_encoder(const AVCodec *codec, const char *options, AVDictionary **more) {
     if (codec == NULL || kf_is_intra_only(codec)) {
         return 0;
@@ -203,20 +190,6 @@ static int32_t kf_prepare_encoder(const AVCodec *codec, const char *options, AVD
             st = rc < 0 ? status_of(rc) : 0;
         } else if (av_opt_find(&cls, "forced_idr", NULL, 0, AV_OPT_SEARCH_FAKE_OBJ) != NULL) {
             int rc = av_dict_set(more, "forced_idr", "1", 0);
-            st = rc < 0 ? status_of(rc) : 0;
-        }
-    }
-    if (st == 0 && is_svt(codec)) {
-        int user_svt = kf_dict_has_param(user, "svtav1-params", "force-key-frames") ||
-                       kf_dict_has_param(*more, "svtav1-params", "force-key-frames");
-        if (!user_svt && kf_svt_needs_param(codec)) {
-            const AVDictionaryEntry *cur = av_dict_get(*more, "svtav1-params", NULL, 0);
-            int rc = 0;
-            if (cur != NULL && cur->value != NULL && cur->value[0] != 0) {
-                rc = av_dict_set(more, "svtav1-params", ":force-key-frames=1", AV_DICT_APPEND);
-            } else {
-                rc = av_dict_set(more, "svtav1-params", "force-key-frames=1", 0);
-            }
             st = rc < 0 ? status_of(rc) : 0;
         }
     }

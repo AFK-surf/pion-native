@@ -1859,6 +1859,114 @@ static void test_fiber_slots(void) {
   IS(pion_aio_shutdown(io), 0);
   IS(pion_aio_test_open_handles(), all - 5);
 }
+#define SLOT_OF(h) ((h) & ((1 << 20) - 1))
+/* One thread keeps the slots of its tasks for the next ones and takes them from the end. Another one fills the table, which
+ * takes them back from the front. Where the two meet, one of them has the slot, never both. All in here is relaxed: whether
+ * whoever gets a slot sees what the one before left there, ThreadSanitizer can only tell if the test puts them in no order. */
+enum { SLOTS_LEFT = 50 };
+static _Atomic char g_slot_used[1 << 20];
+static _Atomic int g_slots_full, g_slots_done;
+static void slot_used(int64_t h, char yes) { CHECK(atomic_exchange_explicit(&g_slot_used[SLOT_OF(h)], yes, memory_order_relaxed) != yes); }
+static void uses_slot(fjob *j) { slot_used(j->id, 1); j->got = 1; slot_used(j->id, 0); }
+static void *takes_slots(void *p) {
+  fjob *w = p;
+  int64_t h[SLOTS_LEFT + 1];
+  while (!atomic_load_explicit(&g_slots_done, memory_order_relaxed)) {
+    int n = 0;
+    while ((h[n] = pion_aio_fake_conn(w->io, -1)) > 0) slot_used(h[n++], 1);
+    IS(h[n], -ENFILE);
+    w->a += n;
+    atomic_store_explicit(&g_slots_full, 1, memory_order_relaxed);
+    while (n--) { slot_used(h[n], 0); pion_aio_close(w->io, h[n]); }
+  }
+  return NULL;
+}
+static void test_fiber_slots_taken(void) {
+  pion_aio_test_skip_slots((1 << 20) - SLOTS_LEFT);
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000), mine = 0;
+  fjob w = {.io = pion_aio_fake_open(NULL, 0, 1)}, j[32];
+  CHECK(io > 0 && w.io > 0);
+  atomic_store(&g_slots_full, 0);
+  atomic_store(&g_slots_done, 0);
+  pthread_t t;
+  CHECK(!pthread_create(&t, NULL, takes_slots, &w));
+  UNTIL(atomic_load_explicit(&g_slots_full, memory_order_relaxed)); /* a busy machine lets it wait for its first turn */
+  IS(pion_aio_group_enter(io), 0);
+  for (int64_t until = now_us() + 300000; now_us() < until || !mine;) {
+    for (int i = 0; i < 32; i++) { j[i] = (fjob){.f = uses_slot, .io = io}; fbegin(io, &j[i], fjob_run); }
+    IS(pion_aio_check(io), 0); /* now they are over */
+    for (int i = 0; i < 32; i++) { IS(j[i].got, j[i].id > 0); if (j[i].id < 0) IS(j[i].id, -ENFILE); else mine++; }
+  }
+  atomic_store_explicit(&g_slots_done, 1, memory_order_relaxed);
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_group_exit();
+  if (getenv("SHOW")) fprintf(stderr, "%lld tasks, %lld others in their slots\n", (long long)mine, (long long)w.a);
+  CHECK(mine > 0 && w.a > 0);
+  IS(pion_aio_shutdown(w.io), 0);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* A slot that is left from an earlier task is no way into an Io that ends. */
+static void test_fiber_slots_closing(void) {
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 4);
+  CHECK(io > 0);
+  fjob j = {.f = took_turn, .io = io}, of = {.io = io};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  IS(pion_aio_check(io), 0);
+  IS(pion_aio_test_saved(), 1);
+  pthread_t t;
+  CHECK(!pthread_create(&t, NULL, shuts, &of));
+  UNTIL(pion_aio_check(io) == PION_AIO_E_CLOSED);
+  IS(pion_aio_test_saved(), 1);
+  fbegin(io, &j, fjob_run);
+  IS(j.id, PION_AIO_E_CLOSED);
+  IS(pion_aio_test_saved(), 1); /* it is back */
+  pion_aio_group_exit();
+  CHECK(!pthread_join(t, NULL));
+  IS(j.got, 1);
+}
+/* Tasks of two callers that round in opposite ways start others on the threads they share. So a slot there, and the record
+ * that goes with it, serves both by turns, and each task rounds as whoever started it all the same. */
+static int64_t g_inner;                  /* an Io of one core, whose tasks begin where they were started */
+static _Atomic char g_slot_way[1 << 20]; /* 1 up, 2 down: the last task in it */
+static _Atomic int g_slot_turns;         /* so often that was one of the other caller's */
+static void rounds_in_slot(fjob *j) {
+  j->got = rounds_as((int)j->a);
+  char way = j->a == FE_UPWARD ? 1 : 2, was = atomic_exchange(&g_slot_way[SLOT_OF(j->id)], way);
+  if (was && was != way) atomic_fetch_add(&g_slot_turns, 1);
+}
+static void starts_rounding(fjob *j) {
+  for (int round = 0; round < 8; round++) {
+    fjob k[4];
+    IS(pion_aio_group_enter(g_inner), 0);
+    for (int i = 0; i < 4; i++) { k[i] = (fjob){.f = rounds_in_slot, .io = g_inner, .a = j->a}; fgo(&k[i]); }
+    pion_aio_group_exit();
+    for (int i = 0; i < 4; i++) IS(k[i].got, 1);
+    IS(pion_aio_sleep(j->io, 0), 0); /* then one of the other caller's goes on here */
+    j->got = rounds_as((int)j->a);
+  }
+}
+static void *rounding_starters(void *p) {
+  fjob *of = p, j[16];
+  IS(fesetround((int)of->a), 0);
+  while (atomic_load(&g_slot_turns) < 200) {
+    IS(pion_aio_group_enter(of->io), 0);
+    for (int i = 0; i < 16; i++) { j[i] = (fjob){.f = starts_rounding, .io = of->io, .a = of->a}; fgo(&j[i]); }
+    pion_aio_group_exit();
+    for (int i = 0; i < 16; i++) IS(j[i].got, 1);
+  }
+  return NULL;
+}
+static void test_cores_slot_rounding(int64_t io) {
+  fjob of[2] = {{.io = io, .a = FE_UPWARD}, {.io = io, .a = FE_DOWNWARD}};
+  pthread_t t[2];
+  g_inner = (pion_aio_open)(PION_AIO_FIBERS, 1000, 1);
+  CHECK(g_inner > 0);
+  atomic_store(&g_slot_turns, 0);
+  for (int i = 0; i < 2; i++) CHECK(!pthread_create(&t[i], NULL, rounding_starters, &of[i]));
+  for (int i = 0; i < 2; i++) CHECK(!pthread_join(t[i], NULL));
+  IS(pion_aio_shutdown(g_inner), 0);
+}
 static void test_fibers(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
   int handles = pion_aio_test_open_handles(), fds = count_fds();
@@ -1906,6 +2014,7 @@ static void test_fibers(void) {
 #endif
   RUN(test_fiber_calls(io));
   RUN(test_fiber_let_go(io));
+  RUN(test_fiber_slots_closing());
   RUN(test_fiber_scope(io));
   RUN(test_fiber_scope_shared(io));
   RUN(test_fiber_batches(io));
@@ -3136,6 +3245,7 @@ static void test_cores(int32_t cores) {
   RUN(test_fiber_exit_wake(io));
   RUN(test_fiber_sleep(io));
   RUN(test_fiber_rounding(io));
+  RUN(test_cores_slot_rounding(io));
   RUN(test_fiber_full_ring(io));
   RUN(test_fiber_times(io));
   RUN(test_fiber_time_among_busy(io));

@@ -3479,7 +3479,13 @@ int main(int argc, char **argv) {
 #ifdef __linux__
   SECTION(PION_AIO_EPOLL, "table", RUN(test_table()));
 #endif
-  SECTION(PION_AIO_FAKE, "skip slots", RUN(test_skip_slots_keeps_free())); /* the last two leave hardly any */
+#ifdef FIBERS
+#ifdef __linux__
+  if (io > 0)
+#endif
+    SECTION(PION_AIO_FIBERS, "taken slots", RUN(test_fiber_slots_taken()));
+#endif
+  SECTION(PION_AIO_FAKE, "skip slots", RUN(test_skip_slots_keeps_free())); /* these last ones leave hardly any */
 #ifdef FIBERS
 #ifdef __linux__
   if (io > 0)

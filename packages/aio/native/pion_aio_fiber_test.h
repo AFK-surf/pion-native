@@ -1270,6 +1270,55 @@ static void ends_from_inside(void) {
   int64_t io = atomic_load(&g_ends);
   if (io > 0) atomic_store(&g_ends, pion_aio_shutdown(io));
 }
+/* The group's one place is taken. A refused start leaves the closure with the caller. */
+static void try_another(fjob *j) {
+  fjob next = {.f = ends_soon, .io = j->io, .got = -1};
+  void *cell = &next;
+  IS(pion_aio_group_enter(j->io), 0);
+  IS(pion_aio_start(j->io, (void *)(uintptr_t)fjob_run, &cell), PION_AIO_E_NO_CONCURRENCY);
+  CHECK(cell == &next);
+  pion_aio_group_exit();
+  IS(next.got, -1);
+  j->got = 1;
+}
+static void test_transfer(void) {
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 1);
+  CHECK(io > 0);
+  fjob j = {.f = try_another, .io = io};
+  void *cell = &j;
+  IS(g_held, 0);
+  pion_rc_inc(cell);
+  IS(pion_aio_start(io, (void *)(uintptr_t)fjob_run, &cell), PION_AIO_E_INVALID);
+  CHECK(cell == &j);
+  IS(g_held, 1);
+  IS(pion_aio_group_enter(io), 0);
+  IS(pion_aio_start(io, (void *)(uintptr_t)fjob_run, &cell), 0);
+  CHECK(!cell);
+  pion_aio_group_exit();
+  IS(j.got, 1);
+  IS(g_held, 0);
+  IS(pion_aio_shutdown(io), 0);
+}
+static void shared_job(fjob *j) { j->got++; }
+/* With several cores each group enters multi-threaded mode once, but freezes both closures. */
+static void test_share(int64_t io) {
+  for (int round = 0; round < 2; round++) {
+    unsigned enters = t_enters, freezes = t_freezes;
+    IS(pion_aio_group_enter(io), 0);
+    fjob j = {.f = shared_job, .io = io};
+    void *cell = &j;
+    pion_rc_inc(cell);
+    IS(pion_aio_start(io, (void *)(uintptr_t)fjob_run, &cell), 0);
+    IS(t_enters - enters, g_cores > 1);
+    IS(t_freezes - freezes, g_cores > 1);
+    if (g_cores > 1) IS(t_at_freeze, t_enters);
+    fgo(&j);
+    pion_aio_group_exit();
+    IS(j.got, 2);
+    IS(t_enters - enters, g_cores > 1);
+    IS(t_freezes - freezes, g_cores > 1 ? 2 : 0);
+  }
+}
 static void test_fiber_let_go(int64_t io) {
   fjob j[8];
   pthread_t t;
@@ -2019,6 +2068,8 @@ static void test_fibers(void) {
   RUN(test_fiber_cancel_in_full(io));
 #endif
   RUN(test_fiber_calls(io));
+  RUN(test_transfer());
+  RUN(test_share(io));
   RUN(test_fiber_let_go(io));
   RUN(test_fiber_slots_closing());
   RUN(test_fiber_scope(io));
@@ -3261,6 +3312,8 @@ static void test_cores(int32_t cores) {
   RUN(test_fiber_cancel_in_full(io));
 #endif
   RUN(test_fiber_calls(io));
+  RUN(test_transfer());
+  RUN(test_share(io));
   RUN(test_fiber_let_go(io));
   RUN(test_fiber_scope(io));
   RUN(test_fiber_scope_shared(io));

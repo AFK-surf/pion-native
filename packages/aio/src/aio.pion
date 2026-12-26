@@ -13,6 +13,7 @@ extern "C" fn pion_aio_group_enter(io : Int64) -> Int
 extern "C" fn pion_aio_group_exit() -> Unit
 extern "C" fn pion_aio_group_cancel(io : Int64) -> Int
 extern "C" fn pion_aio_task_start(io : Int64, run : Ptr, cell : Ptr, place : Ptr, waits : Int) -> Int64
+extern "C" fn pion_aio_start(io : Int64, run : Ptr, cell : Ptr) -> Int
 extern "C" fn pion_aio_task_run(f : () -> Unit) -> Unit { f() }
 extern "C" fn pion_aio_task_wait(task : Int64) -> Unit
 extern "C" fn pion_aio_task_cancel(task : Int64) -> Unit
@@ -136,7 +137,7 @@ pub enum IoError {
   TimedOut
   /// The handle was closed on this side, also while the call was under way.
   Closed
-  /// `concurrent` or a `Batch` cannot promise here that things go on side by side.
+  /// `start`, `concurrent` or a `Batch` cannot run this work alongside the rest.
   NoConcurrency
   /// `shutdown` called by one of the tasks that it would have to wait for; nothing else gives it.
   Stuck
@@ -315,10 +316,8 @@ pub fn Io::group[R](self : Io, body : (Option[Scope]) -> R) -> R {
   }
 }
 
-/// Runs `f` as a task of the innermost group, on a thread of its own. The C side starts and ends it: `spawn` ends the program
-/// when the system has no thread left, and a service has to live on. An error: `f` did not run. `waits`: the caller does
-/// nothing before it waits for it, so no other thread has to hear of it.
-fn start[T](io : Int64, move f : () -> T, waits : Bool) -> Result[Future[T], IoError] {
+/// Starts a task with a result. `waits` means the caller will wait for it at once.
+fn with_result[T](io : Int64, move f : () -> T, waits : Bool) -> Result[Future[T], IoError] {
   // C puts the task's own `Future` first (and so knows the order of its fields); what `f` returned comes second, and the task's then holds it.
   let place : Array[Option[Future[T]]] = [None, None]
   // C takes no closure, only the address of a place that holds one.
@@ -331,6 +330,16 @@ fn start[T](io : Int64, move f : () -> T, waits : Bool) -> Result[Future[T], IoE
   let _ = cell.length()
   let _ = handle(r)?
   Ok(taken(place[0]))
+}
+
+/// Runs `f` alongside the caller. The group waits for it and `cancel_group` asks it to stop. There is no `Future`.
+/// Errors: the same as `concurrent` (`NoConcurrency`, `Closed`, `Invalid`, `Os`). On error `f` did not run.
+pub fn Io::start(self : Io, g : Option[Scope], move f : () -> Unit) -> Result[Unit, IoError] {
+  if g is None {
+    return Err(NoConcurrency)
+  }
+  let cell = [f]
+  nothing(unsafe { pion_aio_start(self.h, c_fn_ptr(pion_aio_task_run), array_data_ptr(cell)) })
 }
 
 /// Runs `f` side by side with the caller, or refuses with `NoConcurrency`.
@@ -346,11 +355,11 @@ pub fn Io::concurrent[T : Send](
 fn Io::beside[T : Send](self : Io, g : Option[Scope], waits : Bool, move f : () -> T) -> Result[Future[T], IoError] {
   match g {
     None => Err(NoConcurrency)
-    Some(_) => start(self.h, f, waits)
+    Some(_) => with_result(self.h, f, waits)
   }
 }
 
-/// May run `f` before it returns, or side by side: for work that may wait for the caller, use `concurrent`.
+/// May run `f` before it returns, or side by side. If it may wait for the caller, use `start` or `concurrent`.
 pub fn Io::async[T : Send](self : Io, g : Option[Scope], move f : () -> T) -> Future[T] {
   match self.beside(g, false, f) {
     Ok(t) => t
@@ -1544,7 +1553,7 @@ pub struct Fake {
 }
 
 /// `order`: which batch operations finish first, by number of submission (0, 1, ...); the others follow in
-/// the order they were submitted. Without `w` there are no threads: `concurrent` answers `NoConcurrency`.
+/// the order they were submitted. Without `w` there are no threads. `start` and `concurrent` answer `NoConcurrency`.
 pub fn Fake::new(w? : World, order~ : Array[Int] = [], tasks~ : Int = 64) -> Fake {
   let raw = Bytes::new(order.length() * 4)
   for i, n in order {

@@ -315,6 +315,7 @@ struct group {
   task *owner, *tasks;
   int32_t live, canceled;
   int32_t local; /* on one core all the fibers of this group count as one in live and active */
+  int32_t shared; /* only the owner starts tasks here. The first on several cores puts Pion in multi-threaded mode */
   fiber *waiter; /* fibers: who waits for the group to end */
   seat *at, *root; /* and, with more than one core: whose tasks it starts, and the thread that waits for all of them in the end */
 };
@@ -3058,7 +3059,7 @@ static unsigned __stdcall worker_main(void *w) { worker_run(w); return 0; }
 #else
 static void *worker_main(void *w) { worker_run(w); return NULL; }
 #endif
-int64_t pion_aio_task_start(int64_t h, void *run, const void *cell, void *place, int32_t waits) {
+static int64_t task_start(int64_t h, void *run, const void *cell, void *place, int32_t waits, void **take) {
   void **places = place;
   task *t;
 #ifdef FIBERS
@@ -3071,10 +3072,15 @@ int64_t pion_aio_task_start(int64_t h, void *run, const void *cell, void *place,
       t->is = future_new(r, places, t->in->at != NULL || t_sched->as);
       t->made = places + 1;
     }
-    fiber_start(f, run, *(void *const *)cell, waits);
+    /* From here the task cannot fail to start. It needs one reference through its last step. */
+    void *closure = *(void *const *)cell;
+    if (take) *take = NULL;
+    else pion_rc_inc(closure);
+    fiber_start(f, run, closure, waits);
     return r;
   }
 #endif
+  (void)take;
   (void)waits;
   int64_t r = task_new(h, NULL, 1, &t);
   if (r < 0) return r;
@@ -3118,6 +3124,13 @@ int64_t pion_aio_task_start(int64_t h, void *run, const void *cell, void *place,
   if (!e) { unpin(slot_at(r)); return r; }
   task_over(t, 0); /* takes this pin */
   return e;
+}
+int64_t pion_aio_task_start(int64_t h, void *run, const void *cell, void *place, int32_t waits) {
+  return task_start(h, run, cell, place, waits, NULL);
+}
+int32_t pion_aio_start(int64_t h, void *run, void *cell) {
+  int64_t r = task_start(h, run, cell, NULL, 0, cell);
+  return r < 0 ? (int32_t)r : 0;
 }
 void pion_aio_task_cancel(int64_t h) {
   slot *s = pin(h, K_TASK);

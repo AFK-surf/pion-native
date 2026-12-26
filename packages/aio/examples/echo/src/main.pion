@@ -26,7 +26,7 @@ fn accept_loop(io : aio::Io, l : aio::Listener, g : Option[Scope]) -> aio::IoErr
     match io.accept(l) {
       Ok(c) => {
         // No room for another task: this client is turned away, the others go on.
-        let _ = io.concurrent(g, fn() { echo(io, c) })
+        let _ = io.start(g, fn() { echo(io, c) })
       }
       Err(e) => {
         // Out of descriptors or memory for now; anything else ends the service.

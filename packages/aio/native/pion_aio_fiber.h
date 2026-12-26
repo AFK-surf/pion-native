@@ -1191,16 +1191,18 @@ static void fiber_give(fiber *f, task *t) {
 static void fiber_start(fiber *f, void *run, void *closure, int waits) {
   f->run = (void (*)(void *))(uintptr_t)run;
   f->closure = closure;
-  if (f->of->in->at) {
-    pion_enter_mt();
+  group *g = f->of->in;
+  if (g->at) {
+    if (!g->shared) {
+      pion_enter_mt();
+      g->shared = 1;
+    }
     pion_rc_freeze(closure); /* by now: who takes it from here cannot, while this thread goes on */
-    pion_rc_inc(closure);
-    if (fresh_add(f->of->in->at, f, waits) >= AHEAD) fiber_turn();
+    if (fresh_add(g->at, f, waits) >= AHEAD) fiber_turn();
     return;
   }
   sched *s = f->on;
   if (s->as) pion_rc_freeze(closure); /* the caller's own counts, the new task uses the thread's */
-  pion_rc_inc(closure);
   busy_add(s, 1);
   fiber_ready(f);
   if (++s->nahead >= AHEAD) fiber_turn();

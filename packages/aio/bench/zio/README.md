@@ -15,7 +15,7 @@ python3 table.py run.log                             # all rows, as bench.py pri
 ```
 
 To compare versions of `aio`, name more of them, each with a Pion toolchain of its own if it needs one (a directory or
-a commit of Pion). Each becomes two rows, `NAME-st` (one core) and `NAME-mt` (all cores). A name must not begin with
+a commit of Pion). Each has rows `NAME-st` (one core) and `NAME-mt` (all cores). A name must not begin with
 another runtime's and a dash, as `zio-` or `go-` do: `table.py` tells by that whose row it is.
 
 ```sh
@@ -23,6 +23,9 @@ another runtime's and a dash, as `zio-` or `go-` do: `table.py` tells by that wh
 python3 suite.py tree run.log --rows '^(old|new|zio|go)(-|$)'   # only these rows, which takes less time
 python3 table.py run.log --compact old,new --others zio,go      # side by side, and how much faster new is
 ```
+
+For `sleep`, versions with `Io::start` have two more rows, `NAME-start-st` and `NAME-start-mt`.
+Use `--compact old,new,new-start --others zio,zio-main` to see both calls side by side.
 
 `table.py` takes the logs of several machines at once. A cell is then the median of their medians, but how much faster
 one is than another is worked out within each machine first. So compare versions in one run, not with a table of
@@ -71,7 +74,7 @@ Not everywhere, and not with everybody:
 
 | | |
 |---|---|
-| `sleep` | `aio`, zio and Asio count the tasks that ran. Go, Tokio and Photon only wait for them. |
+| `sleep` | `NAME` calls `io.concurrent` and discards the Future. `NAME-start` calls `io.start`, like zio's group call with no result. Only that call differs. `aio`, zio and Asio count the tasks that ran. Go, Tokio and Photon only wait for them. |
 | `queue_ping_pong` | The number that goes to and fro ends the run: without it a pair waits for ever, and there is no result. `aio` counts too. |
 | `fan_in-cpu`, `fan_out-cpu` | The checksum would be another one. `suite.py` compares it between all rows and leaves out a wrong one. |
 | `fan_in`, `fan_out` | Only with `aio`, which counts. Without work the checksum is 0 for everybody, whatever arrived. |

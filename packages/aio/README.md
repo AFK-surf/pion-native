@@ -97,7 +97,7 @@ fn accept_loop(io : aio::Io, l : aio::Listener, g : Option[Scope]) -> aio::IoErr
     match io.accept(l) {
       Ok(c) => {
         // No room for another task: this client is turned away, the others go on.
-        let _ = io.concurrent(g, fn() { echo(io, c) })
+        let _ = io.start(g, fn() { echo(io, c) })
       }
       Err(e) => {
         // Out of descriptors or memory for now; anything else ends the service.
@@ -134,8 +134,10 @@ back once all of them have ended.
 
 - `group` waits for every task started in it.
 - `async(g, f)` may run `f` at once, before it returns, or side by side.
+- `start(g, f)` runs a task that returns nothing, like `echo` above. The group waits for it. Use `cancel_group(g)` to ask
+  all of them to stop. It can fail to start for the same reasons as `concurrent`.
 - `concurrent(g, f)` runs `f` side by side with you, or answers `NoConcurrency`; `Os(11)` when the system has no thread
-  left (`busy()`). Use it whenever `f` may wait for you.
+  left (`busy()`). Use `start` or `concurrent` whenever `f` may wait for you.
 - `wait(future)` gives what the task returned, as it is and without a `Result` around it; `cancel(future)` asks the task to
   stop first and then gives the same: a task that can fail returns a `Result` itself. A cancel reaches the task as
   `Err(Canceled)` from the next call that waits, once; the task then returns as usual. Only calls on the task's own `Io`
@@ -336,7 +338,8 @@ try it:
 - A task has its stack from its first step to its last, so ten thousand that never wait need one, for all of them. Whoever
   starts a task may let others go first, once 64 it started have not begun. Every stack takes two mappings, of which Linux
   gives a process 65530 (`vm.max_map_count`): about 32,000 tasks that have begun. When the system has no memory for another
-  stack, a new task waits for that of one that ends, and while the thread has none to spare `concurrent` answers `Os(12)`.
+  stack, a new task waits for that of one that ends, and while the thread has none to spare `start` and `concurrent`
+  answer `Os(12)`.
   macOS has no such limit; 20,000 tasks at once were tried there. Stacks that nobody needed for a while go back to the
   system, all but 64 of a thread.
 - A read or write of a file goes on to its end when its task is canceled, as with threads.
@@ -600,7 +603,7 @@ of the releases 0.17.0 and 0.17.1 does not compile on Linux.
 | | `Uring` | `Epoll` | `Kqueue` | `Iocp` | `Threads` | `Single` |
 | --- | --- | --- | --- | --- | --- | --- |
 | `async` | side by side; at once when there is no room | same | same | same | same | always at once |
-| `concurrent` | yes, up to `tasks` | same | same | same | same | always `NoConcurrency` |
+| `start`, `concurrent` | yes, up to `tasks` | same | same | same | same | always `NoConcurrency` |
 | Network operations of a batch | go on together | go on together | go on together | go on together | a thread each; `NoConcurrency` when there is no room | go on together |
 | Files in a batch hold up the rest | no | no | no | no | no | yes |
 | Buffers set aside while a `recv_all` is under way | up to half of them, 256 at most (none with `ops=1`, nor before Linux 6.14); you cannot take these with `buf` before the last `recv_all` has ended | none | none | none | none | none |
@@ -609,7 +612,7 @@ of the releases 0.17.0 and 0.17.1 does not compile on Linux.
 For the rules on floating-point controls and other differences with [`Fibers`](#fibers-an-experiment), see above.
 
 Order, speed and what overtakes what differ everywhere. A program that needs two things to go on at once has to say so
-with `concurrent` or a batch.
+with `start`, `concurrent` or a batch.
 
 System errors carry Linux's numbers on every system (`Os(104)`: reset by the peer), so a program compares them once. What
 has no such number is 20000 plus the system's own.

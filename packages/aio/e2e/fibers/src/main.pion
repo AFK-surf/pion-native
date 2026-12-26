@@ -34,6 +34,30 @@ fn open(w : World, tasks~ : Int = 20000, cores~ : Int = 1) -> aio::Io {
   must(aio::Io::open(w, backend=aio::Backend::Fibers, tasks~, cores~), "open")
 }
 
+/// A task with no result takes one place. The group waits for the last one even without a Future.
+fn starts(w : World, cores : Int) -> Unit {
+  let io = open(w, tasks=1, cores~)
+  let ran = AtomicInt::new(0)
+  io.group(fn(g) {
+    must(
+      io.start(
+        g,
+        fn() {
+          expect(io.sleep(60000L) is Err(aio::IoError::Canceled), "canceled")
+          let _ = ran.fetch_add(1)
+        },
+      ),
+      "start",
+    )
+    expect(io.start(g, fn() { panic("over the limit") }) is Err(aio::IoError::NoConcurrency), "no room")
+    expect(io.concurrent(g, fn() { 2 }) is Err(aio::IoError::NoConcurrency), "the same limit")
+    io.cancel_group(g)
+    must(io.start(g, fn() { let _ = ran.fetch_add(1) }), "start again")
+  })
+  expect(ran.load() == 2, "both ran")
+  must(io.shutdown(), "shutdown")
+}
+
 /// Values that many tasks hold and let go of at different times.
 fn counts(io : aio::Io) -> Unit {
   let words : ImmArray[String] = ImmArray::from_array(["one!", "two!", "three!"])
@@ -79,6 +103,7 @@ fn nested(io : aio::Io, w : World) -> Unit {
         fn() {
           let value = "task " + clock_monotonic_us().to_string()
           one.group(fn(inside) {
+            must(one.start(inside, fn() { expect(value.length() > 5, "inner task has the text") }), "start")
             let inner = must(one.concurrent(inside, fn() { value + "!" }), "inner task")
             expect(one.wait(inner) == value + "!", "a value held by both tasks")
           })
@@ -655,6 +680,7 @@ fn deep(n : Int) -> Int {
 fn all(io : aio::Io, world : World, cores : Int) -> Unit {
   let parts : Array[(String, () -> Unit)] = [
     ("counts", fn() { counts(io) }),
+    ("tasks without a result", fn() { starts(world, cores) }),
     ("channels", fn() { channels(io, world) }),
     ("mutexes", fn() { mutexes(io, world) }),
     ("threads", fn() { threads(io, world) }),

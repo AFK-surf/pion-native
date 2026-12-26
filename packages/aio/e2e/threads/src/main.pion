@@ -47,7 +47,7 @@ fn accept_loop(io : aio::Io, l : aio::Listener, g : Option[Scope]) -> aio::IoErr
   while true {
     match io.accept(l) {
       Ok(c) => {
-        let _ = io.concurrent(g, fn() { echo(io, c) })
+        let _ = io.start(g, fn() { echo(io, c) })
       }
       Err(e) => {
         if !e.busy() || io.sleep(50L) is Err(_) {
@@ -408,9 +408,22 @@ fn tasks(io : aio::Io, w : World) -> Unit {
     let (first, second) = io.cancel(f)
     refused(first, aio::IoError::Canceled, "canceled accept")
     must(second, "a cancel is reported once")
+    let stopped = AtomicInt::new(0)
+    must(
+      io.start(
+        g,
+        fn() {
+          refused(io.sleep(3600000L), aio::IoError::Canceled, "canceled by the group")
+          must(io.check(), "a cancel is reported once")
+          stopped.store(1)
+        },
+      ),
+      "start",
+    )
     let f = must(io.concurrent(g, fn() { io.sleep(3600000L) }), "sleep task")
     io.cancel_group(g)
     refused(io.wait(f), aio::IoError::Canceled, "canceled group")
+    expect(stopped.load() == 1, "cancel_group waited for both tasks")
     expect(io.wait(io.async(g, fn() { 5 })) == 5, "the group can be used again")
   })
 
@@ -468,9 +481,25 @@ fn tasks(io : aio::Io, w : World) -> Unit {
   io.close_listener(l)
 }
 
-/// `Io::all`, also with more items than tasks, and where nothing runs side by side.
-fn everyone(w : World, backend : aio::Backend) -> Unit {
+/// The task limit for `start`, `concurrent` and `all`, also where nothing runs side by side.
+fn everyone(w : World, backend : aio::Backend, other : aio::Io) -> Unit {
   let io = must(aio::Io::open(w, backend~, tasks=3), "open for all")
+  io.group(fn(g) {
+    refused(other.start(g, fn() { panic("ran in the wrong group") }), aio::IoError::Invalid, "another Io")
+    if backend != aio::Backend::Single {
+      let ended = AtomicInt::new(0)
+      for _ in 0..<3 {
+        must(io.start(g, fn() {
+          refused(io.sleep(60000L), aio::IoError::Canceled, "canceled")
+          let _ = ended.fetch_add(1)
+        }), "start")
+      }
+      refused(io.concurrent(g, fn() { 0 }), aio::IoError::NoConcurrency, "no place left")
+      refused(io.start(g, fn() { panic("too many") }), aio::IoError::NoConcurrency, "no place left")
+      io.cancel_group(g)
+      expect(ended.load() == 3, "waited for all three")
+    }
+  })
   let items = []
   for i in 0..<20 {
     items.push(i)
@@ -481,6 +510,13 @@ fn everyone(w : World, backend : aio::Backend) -> Unit {
     expect(got[i] == i * i, "in the order of the items")
   }
   expect(must(io.all([], fn(i : Int) { Ok(i) }), "none").is_empty(), "nothing to do")
+  // A call of all must leave the items in their owner's hands, also under a lock.
+  let jobs = Mutex::new([3, 5])
+  jobs.with_lock(fn(list) {
+    let doubled = must(io.all(list, fn(i) { Ok(i * 2) }), "all under a lock")
+    list.clear()
+    expect(doubled.length() == 2 && doubled[0] == 6 && doubled[1] == 10, "both jobs")
+  })
   // The first error stops those that wait, and those behind them never start.
   let ran = AtomicInt::new(0)
   let t = clock_monotonic_us()
@@ -616,11 +652,12 @@ fn mixed_up(io : aio::Io) -> Unit {
   io.close_listener(l)
 }
 
-/// Run where the system lets no thread start (scripts/ci-tests.sh): `concurrent` says so, `async` works all the same.
+/// Run where the system lets no thread start (scripts/ci-tests.sh): `start` and `concurrent` say so, `async` works all the same.
 fn no_threads(w : World) -> Unit {
   let io = must(aio::Io::open(w), "open")
   for _ in 0..<100 {
     let n = io.group(fn(g) {
+      refused(io.start(g, fn() { panic("a thread started") }), aio::IoError::Os(11), "no thread")
       match io.concurrent(g, fn() { 1 }) {
         Ok(_) => panic("a thread started")
         Err(e) => expect(e == aio::IoError::Os(11) && e.busy(), "no thread: " + e.message())
@@ -922,11 +959,12 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
   files(io, dir + "/" + name)
   names(io, dir + "/names-" + name)
   network(io)
-  everyone(w, backend)
+  everyone(w, backend, io)
   unheld(io, backend != aio::Backend::Single)
   if backend == aio::Backend::Single {
     let r = io.group(fn(g) { io.concurrent(g, fn() { 1 }) is Err(aio::IoError::NoConcurrency) })
     expect(r, "one thread cannot promise side by side")
+    io.group(fn(g) { refused(io.start(g, fn() { panic("ran") }), aio::IoError::NoConcurrency, "start") })
   } else {
     tasks(io, w)
     network_waits(io)
@@ -941,6 +979,7 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
   }
   must(io.shutdown(), "shutdown")
   refused(io.check(), aio::IoError::Closed, "after shutdown")
+  io.group(fn(g) { refused(io.start(g, fn() { panic("ran") }), aio::IoError::Closed, "start after shutdown") })
   io_println(w, name + ": ok, " + ((clock_monotonic_us() - t) / 1000L).to_string() + " ms")
   true
 }

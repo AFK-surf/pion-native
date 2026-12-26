@@ -143,12 +143,14 @@ fn bind_node(
   ent_seed : Int,
   relay_trust : seep_p2p::RelayTrustMode = seep_p2p::RelayTrustMode::WebPki,
   at : String = "127.0.0.1:0",
+  enable_lan : Bool = false,
 ) -> SeepNode {
   let cfg = NodeConfig::{
     ..NodeConfig::new(make_secret_for(id)),
     relays: relays,
     relay_trust: relay_trust,
     profile: profile,
+    enable_lan: enable_lan,
   }
   let bind_addr = match udp::SocketAddr::parse(at) {
     Some(a) => a
@@ -1213,4 +1215,115 @@ test "the same address again, or none, leaves the backoff as it is" (w : World) 
   }
   expect(p.groups.length() == 2, "the second group is there")
   gone.b.close(w, now_us())
+}
+
+test "setting LAN roles is optional and validates roles when enabled" (w : World) {
+  let identity = make_identity(test_domain(), 3200)
+  let valid = seep_lan::BeaconRole::Browse(seep_lan::BeaconMode::PublicNearby, seep_lan::lan_app_tag(Bytes::new(32)))
+  let invalid = seep_lan::BeaconRole::Browse(seep_lan::BeaconMode::GroupPeer, Bytes::new(0))
+  let disabled = bind_node(w, identity, ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, 3201)
+  ok(disabled.set_lan_roles(w, [invalid], now_us()))
+  disabled.close(w, now_us())
+
+  let enabled = bind_node(w, identity, ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, 3202, enable_lan=true)
+  ok(enabled.set_lan_roles(w, [valid], now_us()))
+  guard enabled.set_lan_roles(w, [invalid], now_us()) is Err(NodeError::Net(message)) else {
+    panic("expected the beacon validation error")
+  }
+  expect(message == "invalid LAN beacon roles", "beacon error is forwarded")
+  enabled.close(w, now_us())
+}
+
+test "peer sync follows the current group stream after disconnect and late join" (w : World) {
+  let domain = test_domain()
+  let id_a = make_identity(domain, 3300)
+  let id_b = make_identity(domain, 3310)
+  let id_c = make_identity(domain, 3320)
+  let (roster, keys) = make_group(domain, id_a, id_b, 3330)
+  guard roster.sign_admit(id_a, id_c.device_card(), det_bytes(3350, 32), det_bytes(3340, 32), det_bytes(3351, 32), det_bytes(3352, 32)) is Ok(op) &&
+  roster.apply(op).is_ok() else { panic("admit third member") }
+  let group = roster.group_id()
+  let start = fn(identity : seep::DeviceIdentity, seed : Int) -> SeepNode {
+    let node = bind_node(w, identity, ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, seed)
+    let _ = ok(node.add_group(GroupConfig::{ domain, identity, roster, keys }, now_us()))
+    node
+  }
+  let a = start(id_a, 3360)
+  let b = start(id_b, 3361)
+  let bid = b.id()
+  ok(a.add_peer(w, b.addr(), Some(id_b.device_card().fingerprint()), [group], now_us()))
+  expect(!a.is_peer_synchronized(group, bid), "before first sync")
+  ok(a.apply_local_delta(w, group, make_text_delta(id_a.device_card().actor_id(), 1L, "first", "v", "before restart"), now_us()))
+  expect(poll_pair_until(w, a, b, 5000L, fn() {
+    a.is_peer_synchronized(group, bid) && ok(a.group_projection(group)) == ok(b.group_projection(group))
+  }), "first sync")
+  expect(poll_pair_until(w, a, b, 5000L, fn() { b.is_peer_synchronized(group, a.id()) }), "inbound peer sync")
+  expect(!a.is_peer_synchronized(Bytes::new(0), bid), "unknown group with a synchronized peer")
+  expect(!a.is_peer_synchronized(group, a.id()), "unknown peer in a synchronized group")
+
+  b.close(w, now_us())
+  expect(poll_all_until(w, [a], 5000L, fn() { !a.is_peer_connected(bid) }), "connection closed")
+  expect(!a.is_peer_synchronized(group, bid), "after disconnect")
+
+  let restarted = start(id_b, 3362)
+  ok(restarted.apply_local_delta(w, group, make_text_delta(id_b.device_card().actor_id(), 1L, "second", "v", "after restart"), now_us()))
+  let restart_state = ok(restarted.group_projection(group))
+  expect(ok(a.group_projection(group)) != restart_state, "restart has a different delta")
+  ok(a.add_peer(w, restarted.addr(), Some(id_b.device_card().fingerprint()), [group], now_us()))
+  expect(!a.is_peer_synchronized(group, bid), "before resync")
+  expect(poll_pair_until(w, a, restarted, 5000L, fn() {
+    a.is_peer_synchronized(group, bid) && restarted.is_peer_synchronized(group, a.id()) &&
+    ok(a.group_projection(group)) == ok(restarted.group_projection(group))
+  }), "reconnect syncs both deltas")
+  expect(ok(a.group_projection(group)) != restart_state, "first delta survived the restart")
+
+  let c = start(id_c, 3363)
+  ok(a.add_peer(w, c.addr(), Some(id_c.device_card().fingerprint()), [group], now_us()))
+  expect(a.is_peer_synchronized(group, bid) && !a.is_peer_synchronized(group, c.id()), "late peer has its own sync state")
+  expect(poll_all_until(w, [a, restarted, c], 5000L, fn() {
+    a.is_peer_synchronized(group, c.id()) && c.is_peer_synchronized(group, a.id()) &&
+    ok(a.group_projection(group)) == ok(c.group_projection(group))
+  }), "third peer catches up")
+
+  a.close(w, now_us())
+  let inbound_closed = fn() { !restarted.is_peer_connected(a.id()) && !c.is_peer_connected(a.id()) }
+  expect(poll_all_until(w, [restarted, c], 5000L, inbound_closed), "inbound connections closed")
+  expect(!restarted.is_peer_synchronized(group, a.id()) && !c.is_peer_synchronized(group, a.id()), "inbound sync clears on disconnect")
+  for node in [restarted, c] { node.close(w, now_us()) }
+}
+
+test "registering an inbound peer reuses its connection for another group" (w : World) {
+  let domain = test_domain()
+  let id_a = make_identity(domain, 3400)
+  let id_b = make_identity(domain, 3410)
+  let a = bind_node(w, id_a, ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, 3420)
+  let b = bind_node(w, id_b, ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, 3421)
+  let (r1, k1) = make_group(domain, id_a, id_b, 3430)
+  let (r2, k2) = make_group(domain, id_a, id_b, 3460)
+  let g1 = r1.group_id()
+  let g2 = r2.group_id()
+  for item in [(a, id_a), (b, id_b)] {
+    let (node, identity) = item
+    let _ = ok(node.add_group(GroupConfig::{ domain, identity, roster: r1, keys: k1 }, now_us()))
+    let _ = ok(node.add_group(GroupConfig::{ domain, identity, roster: r2, keys: k2 }, now_us()))
+  }
+  ok(a.add_peer(w, b.addr(), Some(id_b.device_card().fingerprint()), [g1], now_us()))
+  guard b.groups.get(base64::hex_encode(g1)) is Some(first_group) else { panic("missing first group") }
+  expect(poll_pair_until(w, a, b, 5000L, fn() {
+    let streams = b.streams_by_id.keys()
+    streams.length() == 1 && first_group.engine.is_synchronized(streams[0])
+  }), "first group syncs on the inbound side")
+  expect(b.peers.get(a.id().to_hex()).is_none(), "inbound peer is not registered yet")
+  let handles = b.conn_peer.keys()
+  expect(handles.length() == 1, "expected one inbound connection")
+  let inbound = handles[0]
+  ok(b.add_peer(w, a.addr(), Some(id_a.device_card().fingerprint()), [g1, g2], now_us()))
+  expect(b.is_peer_connected(a.id()) && b.peer_path(a.id()).is_some(), "existing connection stays active")
+  expect(b.is_peer_synchronized(g1, a.id()), "first group stays synchronized")
+  guard b.peers.get(a.id().to_hex()) is Some(peer) else { panic("missing peer record") }
+  expect(peer.active_conn == Some(inbound) && peer.dialing_conn.is_none(), "registered the inbound connection")
+  expect(poll_pair_until(w, a, b, 5000L, fn() { b.is_peer_synchronized(g2, a.id()) }), "second group syncs")
+  expect(peer.active_conn == Some(inbound) && peer.dialing_conn.is_none() && b.conn_peer.keys().length() == 1,
+    "both groups use the same connection")
+  for node in [a, b] { node.close(w, now_us()) }
 }

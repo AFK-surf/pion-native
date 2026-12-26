@@ -246,17 +246,35 @@ pub fn SeepNode::addr(self : SeepNode) -> seep_quic::EndpointAddr {
   self.driver.addr()
 }
 
+///| A registered peer can have a pending dial. An unregistered peer only has inbound connections.
+fn SeepNode::active_conn_of(self : SeepNode, peer_id : seep_quic::EndpointId) -> Option[UInt64] {
+  let peer_hex = peer_id.to_hex()
+  if self.peers.get(peer_hex) is Some(peer) { return peer.active_conn }
+  let mut active : Option[UInt64] = None
+  for handle in self.conn_peer.keys() {
+    if self.conn_peer.get(handle) is Some(id) && id.to_hex() == peer_hex && handle >= active.unwrap_or(handle) {
+      active = Some(handle)
+    }
+  }
+  active
+}
+
 ///| Active path kind for the peer's QUIC connection, if connected.
 pub fn SeepNode::peer_path(self : SeepNode, peer_id : seep_quic::EndpointId) -> Option[seep_quic::PathKind] {
-  let k = peer_id.to_hex()
-  match self.peers.get(k) {
-    Some(p) =>
-    match p.active_conn {
-      Some(h) => self.driver.connection_path(h)
-      None => None
-    }
+  match self.active_conn_of(peer_id) {
+    Some(handle) => self.driver.connection_path(handle)
     None => None
   }
+}
+
+///| Replace the LAN beacon roles and schedule discovery. With LAN disabled this is a no-op.
+pub fn SeepNode::set_lan_roles(
+  self : SeepNode,
+  w : World,
+  roles : Array[seep_lan::BeaconRole],
+  now_us : Int64,
+) -> Result[Unit, NodeError] {
+  self.apply_net(w, now_us, seep_p2p::NetCommand::SetLanRoles(roles))
 }
 
 ///| What the LAN beacon found and lost since the last call, in order. The node keeps the last 256
@@ -299,10 +317,20 @@ fn SeepNode::buckets_of(self : SeepNode, st : ActiveStream) -> Buckets {
 
 ///| Whether the node currently has an active QUIC connection to `peer_id`.
 pub fn SeepNode::is_peer_connected(self : SeepNode, peer_id : seep_quic::EndpointId) -> Bool {
-  match self.peers.get(peer_id.to_hex()) {
-    Some(p) => p.active_conn.is_some()
-    None => false
+  self.active_conn_of(peer_id).is_some()
+}
+
+///| Whether the peer's current stream for this group is caught up to its advertised state.
+pub fn SeepNode::is_peer_synchronized(self : SeepNode, group_id : Bytes, peer_id : seep_quic::EndpointId) -> Bool {
+  let ghex = base64::hex_encode(group_id)
+  guard self.groups.get(ghex) is Some(gs) && self.active_conn_of(peer_id) is Some(handle) else { return false }
+  for sid in self.streams_by_id.keys() {
+    if self.streams_by_id.get(sid) is Some(st) && st.conn_handle == handle && st.group_hex == ghex &&
+    gs.engine.is_synchronized(st.stream_id) {
+      return true
+    }
   }
+  false
 }
 
 ///| Apply a raw `NetCommand` to the underlying `NetDriver` (e.g., `SetUdpBlocked`, `TriggerNetworkChange`).
@@ -448,13 +476,14 @@ pub fn SeepNode::add_peer(
       if is_redial { self.reset_peer_backoff(existing, now_us) }
     }
     None => {
+      let active_conn = self.active_conn_of(addr.id)
       let rec = PeerRecord::{
         peer_id: addr.id,
         peer_hex,
         addr,
         expected_fingerprint,
         groups: g_hexes,
-        active_conn: None,
+        active_conn,
         dialing_conn: None,
         backoff_ms: self.reconnect_min_ms,
         next_dial_us: now_us,

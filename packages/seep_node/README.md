@@ -47,6 +47,9 @@ the last call, in order and at most the last 256 events.
 The beacon reports a device once for as long as it stays, so a peer that is added after its device was
 found gets no address from that. Take the address from `take_lan_events` and give it to `add_peer`.
 
+Call `node.set_lan_roles(world, roles, now_us)` to replace the beacon roles and schedule discovery.
+With LAN disabled, the call succeeds without making a change.
+
 ## Reconnecting
 
 A peer that is gone is dialed again after a backoff that doubles with every failure. Two calls cut it
@@ -54,6 +57,10 @@ short: `add_peer` with a new address for a known peer resets the backoff and tak
 the old one, and `dial_peer` dials the address it has at once. The same address again, or none, changes
 neither the backoff nor a dial. `dial_peer` returns `false` for a peer that is unknown, connected or
 being dialed.
+
+Call `node.is_peer_synchronized(group_id, peer_id)` after polling to check whether that peer's
+current group stream has caught up to the state that the peer advertised. It returns false for
+unknown groups or peers, after a disconnect, or while the stream is still catching up.
 
 ## Limits of speed
 

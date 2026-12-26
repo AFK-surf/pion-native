@@ -41,15 +41,27 @@
 
 static const char *g_name = "";
 static int32_t g_cores = 1; /* of `PION_AIO_FIBERS` */
+/* While a test collects a warning, show it and the failure that followed it. */
+static FILE *g_capture, *g_saved;
+static _Noreturn void test_failed(void) {
+  if (g_capture) {
+    char line[256];
+    fflush(stderr);
+    rewind(g_capture);
+    while (fgets(line, sizeof line, g_capture)) fputs(line, g_saved);
+    fflush(g_saved);
+  }
+  abort();
+}
 #define pion_aio_open(backend, tasks) pion_aio_open(backend, tasks, g_cores)
 #define CHECK(x) \
   do { \
-    if (!(x)) { fprintf(stderr, "%s:%d [%s]: %s\n", __FILE__, __LINE__, g_name, #x); abort(); } \
+    if (!(x)) { fprintf(stderr, "%s:%d [%s]: %s\n", __FILE__, __LINE__, g_name, #x); test_failed(); } \
   } while (0)
 #define IS(got, want) \
   do { \
     long long g_ = (long long)(got), w_ = (long long)(want); \
-    if (g_ != w_) { fprintf(stderr, "%s:%d [%s]: %s is %lld, not %lld (last refused: %s)\n", __FILE__, __LINE__, g_name, #got, g_, w_, pion_aio_test_why()); abort(); } \
+    if (g_ != w_) { fprintf(stderr, "%s:%d [%s]: %s is %lld, not %lld (last refused: %s)\n", __FILE__, __LINE__, g_name, #got, g_, w_, pion_aio_test_why()); test_failed(); } \
   } while (0)
 
 #ifdef _WIN32
@@ -99,7 +111,7 @@ static const char *_Atomic g_test;
 static void *watch_over(void *p) {
   for (;; nap(100)) {
     int64_t until = atomic_load(&g_until);
-    if (until && now_us() > until) { fprintf(stderr, "[%s] %s hangs\n", g_name, atomic_load(&g_test)); abort(); }
+    if (until && now_us() > until) { fprintf(stderr, "[%s] %s hangs\n", g_name, atomic_load(&g_test)); test_failed(); }
   }
   return p;
 }

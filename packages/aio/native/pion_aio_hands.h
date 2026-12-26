@@ -12,6 +12,7 @@ typedef struct aside {
   fiber *who;
   int err;
   int32_t r;
+  uint64_t fp; /* the controls of the task waiting for this call */
   hand *leaves; /* the thread that did it and is about to end */
 } aside;
 struct hand {
@@ -88,6 +89,7 @@ static void *hand_main(void *v) {
   h->th = pthread_self(); /* not by who began it: another Io's end may join it before `pthread_create` is back there */
   do {
     aside *a = h->a;
+    if (fp_now() != a->fp) fp_set(a->fp);
     aside_do(a);
     mu_lock(&g_hands_mu);
     int stays = g_hands_ios > 0 && g_hands_rest < HANDS_KEPT;

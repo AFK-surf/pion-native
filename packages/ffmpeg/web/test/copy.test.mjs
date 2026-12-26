@@ -712,14 +712,18 @@ test('the browser plays what was joined', async () => {
   for (const [name, got] of Object.entries(r)) assert.deepEqual(got, [true, 'ended', true, true], name);
 });
 
-test('non-keyframe H.264 smart-cut bridges boundary GOPs, copies interior packets verbatim, has zero hidden frames, and seeks cleanly', async () => {
-  // Build a 3.84 s clip from 2x closed264 (8 closed 12-frame GOPs with B-frames at 25 fps, 480ms per GOP) + steady audio.
+// `smart-h264.mp4`: 3.84 s of 2x closed264 (8 closed 12-frame GOPs with B-frames at 25 fps, 480ms per GOP) + steady audio.
+let smartMade = null;
+const smartFile = () => (smartMade ??= (async () => {
   await ffmpeg('-stream_loop', '1', '-i', at('closed264-silent.mp4'), '-c', 'copy', at('smart-silent.mp4'));
   await ffmpeg('-f', 'lavfi', '-i',
     "aevalsrc='0.35*sin(2*PI*440*t)+0.25*sin(2*PI*660*t)':s=48000:d=3.84",
     at('smart-tone.wav'));
   await ffmpeg('-i', at('smart-silent.mp4'), '-i', at('smart-tone.wav'), '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', at('smart-h264.mp4'));
+})());
 
+test('non-keyframe H.264 smart-cut bridges boundary GOPs, copies interior packets verbatim, has zero hidden frames, and seeks cleanly', async () => {
+  await smartFile();
   // Helper: decode every frame as mean RGB (3 bytes) to verify frame identity even across re-encoded bridge frames.
   const frameRgb = async (p) => {
     const { stdout } = await ffmpeg('-i', p, '-map', '0:v:0', '-fps_mode', 'passthrough', '-vf', 'scale=1:1:flags=area', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-');
@@ -991,6 +995,7 @@ test('non-keyframe smart-cut at sub-frame timestamps produces strictly monotonic
     [1_319_000, 2_454_000],  // 1 ms before 1.32s (frame 33 @ 25fps), 14 ms past 2.44s
     [2_679_000, 3_840_000],  // 1 ms before 2.68s
   ];
+  await smartFile();
   const out = await exported('smart-h264.mp4', edit(subParts));
   assert.deepEqual([out.copied, out.fellBack], [true, null]);
   const remuxPath = at('subframe-remux.mp4');
@@ -1001,6 +1006,7 @@ test('non-keyframe smart-cut at sub-frame timestamps produces strictly monotonic
 });
 
 test('planCopy refuses copy when added sounds, overlays, or raised volume are present', async () => {
+  await smartFile();
   const res = await page.run(async () => {
     const { planCopy } = await import('/src/copy.js');
     const { complete } = await import('/src/edit.js');

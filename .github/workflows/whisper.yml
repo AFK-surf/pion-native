@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  PION_REV: ce25074ccdc9309caaad90f8a4484b7254bcccfe # as in ci.yml
+  PION_REV: 1a85c58f0e4467963332ba776cddb6c969f8e3f6 # as in ci.yml
 
 jobs:
   hear:
@@ -122,9 +122,9 @@ jobs:
           pion-rev: ${{ env.PION_REV }}
           self-test: version
           toolchain-sha256: |
-            linux-x86_64 bba121fa04c6d3bf49461c4743ceb16cc41cf28e6eeb3d4bf960f6078b5ae03f
-            darwin-arm64 da4180dd4d0f5a1b13dd5864ef39b9b6a94df3e074969d9fd4f95977f2e95826
-            windows-x86_64 7bd30944c27715c491a12d60997bfd1a2ebd539dbeb82535e68c9879ec2ee8c2
+            linux-x86_64 1d57b6793a7ae743541e4def480205812295de26641a12f1f47cd442ba558564
+            darwin-arm64 20421dd12ec3a404684be630b33600122ce802cb302b9375a12875bdcac89b08
+            windows-x86_64 7ce53b87d2fb7ae01aa472aa764dd4fe311a456544af41b0e12f951b87c3ba2f
 
       - name: Hear from Pion
         if: matrix.pion

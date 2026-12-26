@@ -42,8 +42,8 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `media.peaks(count, { onProgress, signal })` | a `Float32Array`: the loudest of each stretch of the file, 0 to 1; `no-sound` where it has none |
 | `media.samples({ startUs, endUs, signal })` | a `Float32Array`: the sound of that stretch of the file, at most ten minutes, as what recognizes speech takes it: one channel, 16000 samples a second, silent where there is none; `no-sound` where the file has none, `incomplete` where it breaks off |
 | `media.lengthUs(edit)` | how long the edited video is |
-| `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`, `height`, `lengthUs`, `bytes` (an estimate), `decodedBy` and `encodedBy` (`browser` or `ffmpeg`), `roomBytes`, `copy` (`{ possible: true, bytes, encodedUs }` where `encodedUs` is the microseconds of output timeline re-encoded around non-keyframe cuts, 0 when all pictures copy verbatim; or `{ possible: false, because, at? }`) |
-| `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`, `bytes`, `lengthUs`, `width`, `height`, `ms`, `copied`, `encodedUs`, `decodedBy`, `encodedBy`, `storedIn`, `fellBack` (at what copying or a codec of the browser failed, so that another way was taken, or null), `release()`; one at a time. `copy` defaults to `'auto'` (stream-copies unchanged pictures, smart-cuts non-keyframe H.264 cuts by re-encoding only boundary GOP bridges, and smart-cuts AAC-LC audio when there are no `sounds`, no `overlays` and no `volume` above 1; truncated inputs and bad NAL lengths fall back to re-encoding, while mid-packet payload corruption with intact NAL lengths is only caught on re-encode; `'never'` forces re-encoding, and in `plan` keeps the file from being read for it) |
+| `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`, `height`, `lengthUs`, `bytes` (an estimate), `decodedBy` and `encodedBy` (`browser` or `ffmpeg`), `roomBytes`, `copy` (`{ possible: true, sound, bytes, encodedUs }` where `sound` is `'copy'`, `'encode'`, or `'none'` and `encodedUs` is the microseconds of output timeline re-encoded around non-keyframe cuts, 0 when all pictures copy verbatim; or `{ possible: false, because, sound, at? }`) |
+| `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`, `bytes`, `lengthUs`, `width`, `height`, `ms`, `copied`, `sound` (`'copy'`, `'encode'`, or `'none'`, reflecting the actual audio path taken), `soundBy` (`'browser'`, `'ffmpeg'`, or `null` when sound is copied or absent), `encodedUs`, `decodedBy`, `encodedBy`, `storedIn`, `fellBack` (at what copying or a codec of the browser failed, so that another way was taken, or null), `release()`; one at a time. `copy` defaults to `'auto'` (stream-copies unchanged pictures, smart-cuts non-keyframe H.264 cuts by re-encoding only boundary GOP bridges, smart-cuts untouched AAC-LC audio, and re-encodes only the audio track whenever `sounds`, volume changes, or partial-audio joins require new sound; truncated inputs and bad NAL lengths fall back to re-encoding, while mid-packet payload corruption with intact NAL lengths is only caught on re-encode; `'never'` forces re-encoding, and in `plan` keeps the file from being read for it). Any export that re-encodes audio (including video-only transcodes or lowering volume) uses WebCodecs `AudioEncoder` (48 kHz stereo AAC-LC, with automatic FFmpeg AAC fallback) when supported, while untouched audio copies stay unchanged |
 | `media.plan(edit, { format: 'gif', longSide, fps, … })`, `media.export(edit, { format: 'gif', longSide, fps, overlays, handle, onProgress, signal })` | the same for a GIF, see below |
 | `engine.join({ 1: media, 2: another })` | several files as one, with all calls of a media but `peaks` and `samples`; see below |
 | `media.close()`, `engine.close()` | what is used after that throws `closed` |
@@ -107,8 +107,9 @@ that way. The sound of the export then has two channels at 48 kHz. An error of o
 They are no part of the edit, since files are no plain data.
 
 **What is too loud** is turned down to -3 dB, 5 ms before it comes and slowly up again after it, instead of being clipped:
-where there are `sounds`, and where a `volume` is above 1. The sound of the export has two channels at 48 kHz then, and its
-pictures are encoded (`plan` says `volume` for a copy). Without either the sound is left as loud as it is.
+where there are `sounds`, and where a `volume` is above 1. The sound of the export has two channels at 48 kHz then, while
+unchanged pictures are still stream-copied (`plan` says `copy.possible: true, sound: 'encode'`). Without either the sound
+is left as loud as it is.
 
 **Images on the video**, such as titles: `overlays` is `[{ image, x, y, width, height, fromUs, untilUs }]`, at most 10,000, for
 `plan` and `export`. `image` is an `ImageBitmap`, which stays the page's, or a `Blob` of an image file (a PNG), which takes far less
@@ -211,11 +212,15 @@ still empty.
 
 ## How it works
 
-FFmpeg reads and writes the containers, runs the filters and does the sound. WebCodecs decodes the
+FFmpeg reads and writes the containers and runs the filters. WebCodecs decodes the
 picture and encodes it as H.264 where the browser can; `src/codecs.js` asks it for the very stream.
 Where it cannot, or fails on the way, FFmpeg takes over. **Its MPEG-4 Part 2 pictures play in desktop
 players but not in browsers**: this build has no H.264 encoder, since x264 is GPL. `encodedBy` tells
-which one it was.
+which one it was. Whenever an export re-encodes audio (including video-only transcodes or lowering
+volume, not only `sounds` or `volume` above 1), WebCodecs `AudioEncoder` (`src/sound-encoder.js`)
+encodes 48 kHz stereo AAC-LC where the browser supports it (mono or 44.1 kHz sources become 48 kHz
+stereo), falling back to FFmpeg's `aac` (`twoloop`); `soundBy` tells which one it was, and untouched
+audio copies remain byte-identical.
 
 **Colours**: pictures come out as 8-bit BT.601 or BT.709 with the primaries that the file names, BT.709 where it
 names none. HDR (HLG and PQ) is brought down to BT.709, for the screen and the export alike.

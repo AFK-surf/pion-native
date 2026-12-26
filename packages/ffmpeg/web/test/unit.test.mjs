@@ -18,6 +18,7 @@ import { heard, Mix, mixFor } from '../src/mix.js';
 import { Pace } from '../src/pace.js';
 import { Playback } from '../src/playback.js';
 import { samplesOf, Thinner } from '../src/samples.js';
+import { AAC_FRAME_SAMPLES, extractAudioSpecificConfig, resetSoundEncoderCache, snapAudioBitRate, SoundEncoder, warmSoundEncoder } from '../src/sound-encoder.js';
 import { Timeline } from '../src/timeline.js';
 import { isCutShort, isIndexCutOff } from '../src/whole.js';
 import { serve } from '../serve.mjs';
@@ -1513,4 +1514,417 @@ test('copyPictures completes cleanly and closes its job in finally', async () =>
   assert.equal(finished, 1);
   assert.equal(closed, 1);
   assert.equal(res.lengthUs, 1e6);
+});
+
+test('snapAudioBitRate clamps to Windows Media Foundation AAC-LC tiers and extractAudioSpecificConfig unwraps Safari ESDS', () => {
+  assert.deepEqual(
+    [64_000, 96_000, 110_000, 128_000, 144_000, 160_000, 176_000, 192_000, 320_000, 0, NaN].map(snapAudioBitRate),
+    [96_000, 96_000, 96_000, 128_000, 160_000, 160_000, 192_000, 192_000, 192_000, 160_000, 160_000],
+  );
+  // Chrome 2-byte ASC
+  assert.deepEqual([...extractAudioSpecificConfig(new Uint8Array([0x11, 0x90]))], [0x11, 0x90]);
+  // Safari 39-byte ESDS captured from Safari 27.2 AudioEncoder
+  const safariEsds = Uint8Array.from(
+    '038080802200000004808080144014001800000000000000000005808080021190068080800102'.match(/../g).map((h) => parseInt(h, 16)),
+  );
+  assert.deepEqual([...extractAudioSpecificConfig(safariEsds)], [0x11, 0x90]);
+  // Missing description defaults to 48 kHz stereo AAC-LC ASC (0x11, 0x90); malformed non-null description returns null.
+  assert.deepEqual([...extractAudioSpecificConfig(null)], [0x11, 0x90]);
+  assert.equal(extractAudioSpecificConfig(new Uint8Array([0x03, 0x01])), null);
+  assert.equal(extractAudioSpecificConfig(new Uint8Array(12).fill(0x55)), null);
+});
+
+// Builds a deterministic fake WebCodecs AudioEncoder / AudioDecoder pair with configurable priming and fault injection.
+function fakeAudioWebCodecs({
+  priming = 2112,
+  primings = null,
+  description = new Uint8Array([0x11, 0x90]),
+  supported = true,
+  emitAdts = false,
+  mode = 'ok', // 'ok' | 'no-first-packet' | 'stall-mid-stream' | 'error-throw' | 'error-async' | 'flush-hang'
+  stallAfterPackets = 2,
+} = {}) {
+  let probeCall = 0;
+  let totalEncodersCreated = 0;
+
+  class FakeAudioData {
+    constructor(init) {
+      this.format = init.format;
+      this.sampleRate = init.sampleRate;
+      this.numberOfFrames = init.numberOfFrames;
+      this.numberOfChannels = init.numberOfChannels;
+      this.timestamp = init.timestamp;
+      this._data = new Float32Array(init.data.buffer ? init.data.slice() : init.data);
+      this.closed = false;
+    }
+    copyTo(dest, { planeIndex = 0 } = {}) {
+      const start = planeIndex * this.numberOfFrames;
+      dest.set(this._data.subarray(start, start + this.numberOfFrames));
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  class FakeEncodedAudioChunk {
+    constructor(init) {
+      this.type = init.type;
+      this.timestamp = init.timestamp;
+      this.duration = init.duration;
+      this._bytes = new Uint8Array(init.data);
+      this.byteLength = this._bytes.length;
+    }
+    copyTo(dest) {
+      dest.set(this._bytes);
+    }
+  }
+
+  // Stores encoded float PCM per chunk index in a side map so FakeAudioDecoder can recover the impulse peak.
+  const payloadStore = new Map();
+  let nextPayloadId = 1;
+
+  class FakeAudioEncoder {
+    static async isConfigSupported(cfg) {
+      return { supported, config: cfg };
+    }
+    constructor({ output, error }) {
+      totalEncodersCreated++;
+      this._output = output;
+      this._error = error;
+      this.state = 'unconfigured';
+      this.encodeQueueSize = 0;
+      this.ondequeue = null;
+      this._buf = [];
+      this._emitted = 0;
+      this._priming = primings ? primings[Math.min(probeCall++, primings.length - 1)] : priming;
+      this._primed = false;
+      this._sentMeta = false;
+    }
+    configure(cfg) {
+      this._cfg = cfg;
+      this.state = 'configured';
+    }
+    _makePacket(samples) {
+      const id = nextPayloadId++;
+      payloadStore.set(id, samples);
+      const raw = new Uint8Array(12);
+      new DataView(raw.buffer).setUint32(0, 0x21000000 | (id & 0x00ffffff));
+      if (emitAdts) {
+        const adts = new Uint8Array(7 + raw.length);
+        const len = adts.length;
+        adts[0] = 0xff;
+        adts[1] = 0xf1;
+        adts[2] = 0x4c;
+        adts[3] = 0x80 | ((len >> 11) & 3);
+        adts[4] = (len >> 3) & 0xff;
+        adts[5] = ((len & 7) << 5) | 0x1f;
+        adts[6] = 0xfc;
+        adts.set(raw, 7);
+        return adts;
+      }
+      return raw;
+    }
+    _emitFrames(allowPartial) {
+      while (this._buf.length >= AAC_FRAME_SAMPLES || (allowPartial && this._buf.length > 0)) {
+        if (mode === 'no-first-packet') {
+          this.encodeQueueSize = 1;
+          return;
+        }
+        if (mode === 'stall-mid-stream' && this._emitted >= stallAfterPackets) {
+          this.encodeQueueSize = 1;
+          return;
+        }
+        const slice = new Float32Array(AAC_FRAME_SAMPLES);
+        const take = Math.min(AAC_FRAME_SAMPLES, this._buf.length);
+        for (let i = 0; i < take; i++) slice[i] = this._buf[i];
+        this._buf.splice(0, take);
+        const bytes = this._makePacket(slice);
+        // Deliberately inject Safari-like non-monotonic/jumping chunk timestamps to verify SoundEncoder ignores them.
+        const bogusTs = this._emitted === 3 ? 100_000 : this._emitted * 21_333;
+        const meta = !this._sentMeta
+          ? { decoderConfig: { codec: 'mp4a.40.2', sampleRate: 48_000, numberOfChannels: 2, description } }
+          : undefined;
+        this._sentMeta = true;
+        this._emitted++;
+        this._output(new FakeEncodedAudioChunk({ type: 'key', timestamp: bogusTs, duration: 21_333, data: bytes }), meta);
+      }
+    }
+    encode(ad) {
+      if (mode === 'error-throw') throw new DOMException('hardware encoder init failed', 'EncodingError');
+      if (mode === 'error-async') {
+        this.state = 'closed';
+        queueMicrotask(() => this._error(new DOMException('async encoder fault', 'EncodingError')));
+        return;
+      }
+      if (!this._primed) {
+        this._primed = true;
+        for (let i = 0; i < this._priming; i++) this._buf.push(0);
+      }
+      const ch0 = new Float32Array(ad.numberOfFrames);
+      ad.copyTo(ch0, { planeIndex: 0 });
+      for (let i = 0; i < ch0.length; i++) this._buf.push(ch0[i]);
+      this._emitFrames(false);
+    }
+    async flush() {
+      if (mode === 'flush-hang') return new Promise(() => {});
+      if (mode === 'no-first-packet' || mode === 'stall-mid-stream') return new Promise(() => {});
+      // Emit remaining buffered frames plus one extra trailing pad frame to exercise trailing-frame trimming.
+      this._emitFrames(true);
+      const extra = this._makePacket(new Float32Array(AAC_FRAME_SAMPLES));
+      this._emitted++;
+      this._output(new FakeEncodedAudioChunk({ type: 'key', timestamp: 999_999, duration: 21_333, data: extra }));
+    }
+    close() {
+      this.state = 'closed';
+    }
+  }
+
+  class FakeAudioDecoder {
+    constructor({ output }) {
+      this._output = output;
+      this.state = 'unconfigured';
+    }
+    configure(cfg) {
+      // Mirror Safari's InternalAudioDecoderCocoa, which rejects 39-byte ESDS and requires unwrapped 2-byte ASC.
+      const desc = cfg?.description;
+      if (desc) {
+        const len = desc.byteLength ?? desc.length ?? 0;
+        if (len > 8 || (len > 0 && new Uint8Array(desc.buffer ?? desc, desc.byteOffset ?? 0, len)[0] === 0x03)) {
+          throw new DOMException('InternalAudioDecoderCocoa decoding failed', 'EncodingError');
+        }
+      }
+      this.state = 'configured';
+    }
+    decode(chunk) {
+      const bytes = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(bytes);
+      const id = new DataView(bytes.buffer).getUint32(0) & 0x00ffffff;
+      const samples = payloadStore.get(id) ?? new Float32Array(AAC_FRAME_SAMPLES);
+      const planar = new Float32Array(AAC_FRAME_SAMPLES * 2);
+      planar.set(samples, 0);
+      planar.set(samples, AAC_FRAME_SAMPLES);
+      this._output(new FakeAudioData({
+        format: 'f32-planar', sampleRate: 48_000, numberOfFrames: AAC_FRAME_SAMPLES, numberOfChannels: 2, timestamp: chunk.timestamp, data: planar,
+      }));
+    }
+    async flush() {}
+    close() {
+      this.state = 'closed';
+    }
+  }
+
+  return {
+    AudioEncoderCtor: FakeAudioEncoder,
+    AudioDecoderCtor: FakeAudioDecoder,
+    AudioDataCtor: FakeAudioData,
+    EncodedAudioChunkCtor: FakeEncodedAudioChunk,
+    getCreated: () => totalEncodersCreated,
+  };
+}
+
+test('warmSoundEncoder calibrates priming dynamically with double-probe sanity check and caches per config', async () => {
+  resetSoundEncoderCache();
+  // Safari ESDS with 2112 priming -> accepted and unwrapped to 2-byte ASC, cached on second call.
+  const safariEsds = Uint8Array.from(
+    '038080802200000004808080144014001800000000000000000005808080021190068080800102'.match(/../g).map((h) => parseInt(h, 16)),
+  );
+  const env1 = fakeAudioWebCodecs({ priming: 2112, description: safariEsds });
+  const r1 = await warmSoundEncoder({ ...env1, bitRate: 155_000 });
+  assert.ok(r1 !== null);
+  assert.equal(r1.priming, 2112);
+  assert.equal(r1.bitRate, 160_000);
+  assert.deepEqual([...r1.asc], [0x11, 0x90]);
+  assert.equal(env1.getCreated(), 2); // two probes: 2048 and 3072
+  const r1Cached = await warmSoundEncoder({ ...env1, bitRate: 162_000 }); // snaps to same 160k cache key
+  assert.equal(r1Cached, r1);
+  assert.equal(env1.getCreated(), 2); // cache hit, no re-probe
+
+  // Known runtime primings (Windows Media Foundation = 0, standard 2-frame = 2048) are detected dynamically, not hardcoded.
+  for (const knownPriming of [0, 2048]) {
+    const envKnown = fakeAudioWebCodecs({ priming: knownPriming });
+    const rKnown = await warmSoundEncoder({ ...envKnown, useCache: false });
+    assert.equal(rKnown?.priming, knownPriming);
+  }
+
+  // Priming outside the known AAC-LC set {0, 2048, 2112} -> rejected (null -> falls back to FFmpeg AAC).
+  for (const unknownPriming of [1024, 1600, 4096, 5000]) {
+    const envUnknown = fakeAudioWebCodecs({ priming: unknownPriming });
+    assert.equal(await warmSoundEncoder({ ...envUnknown, useCache: false }), null, `priming ${unknownPriming} must be rejected`);
+  }
+
+  // Non-`11 90` ASC (e.g. 44.1 kHz `12 10`, mono `11 88`, ESDS wrapping `12 10`, or malformed ESDS) -> rejected (null -> FFmpeg).
+  const safariEsds441 = Uint8Array.from(
+    '038080802200000004808080144014001800000000000000000005808080021210068080800102'.match(/../g).map((h) => parseInt(h, 16)),
+  );
+  for (const badDesc of [new Uint8Array([0x12, 0x10]), new Uint8Array([0x11, 0x88]), safariEsds441, new Uint8Array([0x03, 0x01])]) {
+    const envBadAsc = fakeAudioWebCodecs({ priming: 2112, description: badDesc });
+    assert.equal(await warmSoundEncoder({ ...envBadAsc, useCache: false }), null, `unexpected ASC ${[...badDesc]} must be rejected`);
+  }
+
+  // Mismatched two probes -> rejected (null -> falls back to FFmpeg AAC).
+  const envMismatch = fakeAudioWebCodecs({ primings: [0, 2112] });
+  assert.equal(await warmSoundEncoder({ ...envMismatch, useCache: false }), null);
+
+  // ADTS-framed output -> rejected (MP4 muxer requires raw AAC frames).
+  const envAdts = fakeAudioWebCodecs({ priming: 2112, emitAdts: true });
+  assert.equal(await warmSoundEncoder({ ...envAdts, useCache: false }), null);
+
+  // Unsupported config -> rejected.
+  const envNo = fakeAudioWebCodecs({ supported: false });
+  assert.equal(await warmSoundEncoder({ ...envNo, useCache: false }), null);
+
+  // Aborting one caller's signal does not poison the shared cache.
+  resetSoundEncoderCache();
+  const ac = new AbortController();
+  ac.abort(new DOMException('Cancelled.', 'AbortError'));
+  await assert.rejects(() => warmSoundEncoder({ ...fakeAudioWebCodecs({ priming: 2112 }), signal: ac.signal }), { name: 'AbortError' });
+  const afterAbort = await warmSoundEncoder(fakeAudioWebCodecs({ priming: 2112 }));
+  assert.equal(afterAbort?.priming, 2112);
+  resetSoundEncoderCache();
+});
+
+test('SoundEncoder stamps strict 1024-sample PTS grid, clamps trailing duration, and skips excess pad frames', async () => {
+  const env = fakeAudioWebCodecs({ priming: 2112 });
+  const packets = [];
+  const enc = new SoundEncoder({
+    config: { codec: 'mp4a.40.2', sampleRate: 48_000, numberOfChannels: 2, bitrate: 160_000 },
+    priming: 2112,
+    onPacket: (pkt) => packets.push(pkt),
+    ...env,
+  });
+  // Feed 5000 mono samples (unity gain duplicated to stereo); priming=2112 -> total 7112 -> 7 valid frames (last pts = 6*1024 - 2112 = 4032, remaining = 968).
+  await enc.encode([new Float32Array(2500).fill(0.25)]);
+  await enc.encode([new Float32Array(2500).fill(0.25)]);
+  await enc.flush();
+  enc.close();
+
+  assert.equal(packets.length, 7);
+  assert.equal(packets[0].ptsSamples, -2112);
+  for (let i = 0; i < 6; i++) {
+    assert.equal(packets[i].ptsSamples, i * 1024 - 2112);
+    assert.equal(packets[i].durSamples, 1024);
+  }
+  assert.equal(packets[6].ptsSamples, 6 * 1024 - 2112);
+  assert.equal(packets[6].durSamples, 5000 - (6 * 1024 - 2112));
+});
+
+test('SoundEncoder fails cleanly with outside=audio-encode on all four fault modes and preserves AbortError on cancel', async () => {
+  const cfg = { codec: 'mp4a.40.2', sampleRate: 48_000, numberOfChannels: 2, bitrate: 160_000 };
+  const chunk = [new Float32Array(4800), new Float32Array(4800)];
+
+  // 1. Never emits first packet (caught by streaming first-packet watchdog before flush).
+  {
+    const env = fakeAudioWebCodecs({ mode: 'no-first-packet' });
+    const enc = new SoundEncoder({ config: cfg, priming: 2112, onPacket: () => {}, queueCap: 1, firstPacketTimeoutMs: 40, stallTimeoutMs: 40, flushTimeoutMs: 500, ...env });
+    try {
+      await enc.encode(chunk);
+      await assert.rejects(async () => {
+        await enc.encode(chunk);
+        await enc.encode(chunk);
+      }, (err) => err.outside === 'audio-encode' && /no packets/.test(err.message));
+    } finally {
+      enc.close();
+    }
+  }
+
+  // 2. Stalls mid-stream after emitting initial packets.
+  {
+    const env = fakeAudioWebCodecs({ mode: 'stall-mid-stream', stallAfterPackets: 2 });
+    const packets = [];
+    const enc = new SoundEncoder({ config: cfg, priming: 2112, onPacket: (p) => packets.push(p), queueCap: 1, firstPacketTimeoutMs: 40, stallTimeoutMs: 40, flushTimeoutMs: 200, ...env });
+    try {
+      await enc.encode(chunk);
+      await assert.rejects(async () => {
+        await enc.encode(chunk);
+        await enc.flush();
+      }, (err) => err.outside === 'audio-encode' && /stalled/.test(err.message));
+      assert.ok(packets.length >= 1);
+    } finally {
+      enc.close();
+    }
+  }
+
+  // 3a. Synchronous throw from encode().
+  {
+    const env = fakeAudioWebCodecs({ mode: 'error-throw' });
+    const enc = new SoundEncoder({ config: cfg, priming: 2112, onPacket: () => {}, ...env });
+    try {
+      await assert.rejects(() => enc.encode(chunk), (err) => err.outside === 'audio-encode');
+    } finally {
+      enc.close();
+    }
+  }
+
+  // 3b. Asynchronous error callback from AudioEncoder.
+  {
+    const env = fakeAudioWebCodecs({ mode: 'error-async' });
+    const enc = new SoundEncoder({ config: cfg, priming: 2112, onPacket: () => {}, ...env });
+    try {
+      await enc.encode(chunk);
+      await assert.rejects(() => enc.flush(), (err) => err.outside === 'audio-encode');
+    } finally {
+      enc.close();
+    }
+  }
+
+  // 4. flush() hangs forever -> bounded by flushTimeoutMs.
+  {
+    const env = fakeAudioWebCodecs({ mode: 'flush-hang' });
+    const enc = new SoundEncoder({ config: cfg, priming: 2112, onPacket: () => {}, flushTimeoutMs: 40, ...env });
+    try {
+      await enc.encode(chunk);
+      await assert.rejects(() => enc.flush(), (err) => err.outside === 'audio-encode' && /flush timed out/.test(err.message));
+    } finally {
+      enc.close();
+    }
+  }
+
+  // 5. Cancellation during hung flush returns AbortError (NOT audio-encode fallback).
+  {
+    const env = fakeAudioWebCodecs({ mode: 'flush-hang' });
+    const ac = new AbortController();
+    const enc = new SoundEncoder({ config: cfg, priming: 2112, onPacket: () => {}, signal: ac.signal, flushTimeoutMs: 5000, ...env });
+    try {
+      await enc.encode(chunk);
+      setTimeout(() => ac.abort(new DOMException('Cancelled.', 'AbortError')), 25);
+      await assert.rejects(() => enc.flush(), (err) => err.name === 'AbortError' && err.outside === undefined);
+    } finally {
+      enc.close();
+    }
+  }
+
+  // 6. Idle encoder with a 5-second feeder pause (past the default 4s stall timeout) must NOT false-trigger stall fallback.
+  {
+    const base = fakeAudioWebCodecs({ priming: 2112 });
+    // Simulate async queue drain where encodeQueueSize is briefly 1 on return from encode() and drops to 0 via ondequeue.
+    class AsyncDequeueAudioEncoder extends base.AudioEncoderCtor {
+      encode(ad) {
+        this.encodeQueueSize = 1;
+        super.encode(ad);
+        queueMicrotask(() => {
+          this.encodeQueueSize = 0;
+          this.ondequeue?.();
+        });
+      }
+    }
+    const packets = [];
+    const enc = new SoundEncoder({
+      config: cfg,
+      priming: 2112,
+      onPacket: (p) => packets.push(p),
+      AudioEncoderCtor: AsyncDequeueAudioEncoder,
+      AudioDataCtor: base.AudioDataCtor,
+    });
+    try {
+      await enc.encode(chunk);
+      // Pause 5 seconds (exceeding default 4000 ms STALL_TIMEOUT_MS) while encoder queue is drained.
+      await new Promise((r) => setTimeout(r, 5000));
+      await enc.encode(chunk);
+      await enc.flush();
+      assert.equal(enc.failure, null);
+      assert.ok(packets.length >= Math.ceil((chunk[0].length * 2 + 2112) / AAC_FRAME_SAMPLES));
+    } finally {
+      enc.close();
+    }
+  }
 });

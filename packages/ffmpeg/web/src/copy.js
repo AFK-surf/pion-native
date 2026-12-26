@@ -2,7 +2,7 @@
 // Supports both a single file and joined files sharing the same `files` + `parts[{ file, startUs, endUs, ... }]` model.
 
 import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, h264SpsInfo, h264SpsInterlaced, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder } from './codecs.js';
-import { AUDIO_BIT_RATE, editedSize, entering, isRaised, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
+import { AUDIO_BIT_RATE, editedSize, entering, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
 import { CUT, FfmpegError, NO_MEMORY } from './ffmpeg.js';
 import { STALL_TICK_MS, StallWatch } from './stall.js';
 import { breathe } from './transcode.js';
@@ -215,14 +215,16 @@ export function soundStays(infoOrFile, edit) {
   if (!edit.parts.every((part) => part.volume === 1 && part.speed === 1 && part.fadeInUs === 0 && part.fadeOutUs === 0)) return false;
   if (!Array.isArray(infoOrFile?.files)) {
     const info = infoOrFile?.info ?? infoOrFile;
-    return info.audio !== null && SOUNDS.includes(info.streams[info.audio].codec);
+    if (info.audio === null) return false;
+    const codec = info.streams[info.audio].codec;
+    return isWholeFile(infoOrFile, edit) ? SOUNDS.includes(codec) : codec === 'aac';
   }
   const ref = usedSources(infoOrFile, edit);
   if (!ref || ref.used.length === 0) return false;
   const first = ref.used[0].info;
   if (first.audio === null) return false;
   const a0 = first.streams[first.audio];
-  if (ref.used.length === 1) return SOUNDS.includes(a0.codec);
+  if (ref.used.length === 1) return isWholeFile(infoOrFile, edit) ? SOUNDS.includes(a0.codec) : a0.codec === 'aac';
   // Joining multiple files losslessly uses AAC-LC smart-cut and requires matching sample rate & channels.
   if (a0.codec !== 'aac') return false;
   return ref.used.every(({ info }) => {
@@ -246,61 +248,57 @@ export function isWholeFile(infoOrFile, edit) {
 }
 
 /**
- * `{ possible: true, bytes?, smart?, runs?, inputs?, smartDecoders?, smartEncoder? }`, or the first reason why the
- * pictures of this edit have to be encoded anew. Accepts either a single file `{ blob, info, config }` or joined
- * `{ files: [{ number, blob, info, config }] }` sharing the same `edit.parts` list.
+ * `{ possible: true, sound, bytes?, smart?, runs?, inputs?, smartDecoders?, smartEncoder? }`, or the first reason why the
+ * pictures of this edit have to be encoded anew (`sound`: `'copy' | 'encode' | 'none'`). Accepts either a single file
+ * `{ blob, info, config }` or joined `{ files: [{ number, blob, info, config }] }` sharing the same `edit.parts` list.
  */
 export async function planCopy(ff, given) {
   const { prefer = {}, edit, size, sound = true, sounds = [], overlays = [], signal } = given;
-  if (sounds.length > 0) return no('sounds'); // added sound tracks are mixed with the video's own
-  if (overlays.length > 0) return no('overlays'); // overlaid images require re-encoding the pictures
   const ref = usedSources(given, edit);
-  if (!ref || ref.used.length === 0) return no('changed');
+  const hasOwnSound = Boolean(sound && ref?.used.some((src) => src.info.audio !== null));
+  const hasOutSound = sounds.length > 0 || hasOwnSound;
+  const noCopy = (because, more) => no(because, { sound: hasOutSound ? 'encode' : 'none', ...more });
+  if (overlays.length > 0) return noCopy('overlays'); // overlaid images require re-encoding the pictures
+  if (!ref || ref.used.length === 0) return noCopy('changed');
   const { joined, used, byFile, inputOf } = ref;
   const multi = used.length > 1;
-  if (sound && used.some((src) => src.info.audio !== null) && isRaised(edit)) {
-    return no('volume'); // raised volume needs limiting, which copying does not do
-  }
 
   // Validate every referenced source individually (and canvas rate when specified).
   const streamOf = (part) => {
     const info = byFile.get(joined ? part.file : undefined)?.info;
     return info && info.video !== null ? info.streams[info.video] : null;
   };
-  if (entering(edit)) return no('transition');
-  if (!picturesStay(streamOf, edit)) return no('changed');
+  if (entering(edit)) return noCopy('transition');
+  if (!picturesStay(streamOf, edit)) return noCopy('changed');
   for (const src of used) {
     const stream = src.info.video === null ? null : src.info.streams[src.info.video];
-    if (stream === null) return no('codec');
+    if (stream === null) return noCopy('codec');
     const own = editedSize(stream, edit);
     const bitRate = stream.bitRate > 0 ? stream.bitRate : (src.blob.size * 8e6) / src.info.durationUs;
-    if (size.width < own.width || size.height < own.height || size.bitRate < bitRate) return no('changed');
-    if (!PICTURES[stream.codec]?.test(stream.pixelFormat)) return no('codec');
-    if (stream.hdr) return no('hdr');
+    if (size.width < own.width || size.height < own.height || size.bitRate < bitRate) return noCopy('changed');
+    if (!PICTURES[stream.codec]?.test(stream.pixelFormat)) return noCopy('codec');
+    if (stream.hdr) return noCopy('hdr');
     if ((joined || edit.canvas !== null) && (OTHER_PRIMARIES.includes(stream.primaries) || stream.fullRange || (stream.matrix !== 1 && stream.matrix !== 2))) {
-      return no('changed');
+      return noCopy('changed');
     }
   }
   const s0 = used[0].info.streams[used[0].info.video];
   const rate0 = outputRate(s0);
-  if (edit.canvas !== null && Math.abs(edit.canvas.fps - rate0.fpsNum / rate0.fpsDen) > 0.01) return no('changed');
+  if (edit.canvas !== null && Math.abs(edit.canvas.fps - rate0.fpsNum / rate0.fpsDen) > 0.01) return noCopy('changed');
 
   // Multi-file copy requires compatible H.264 streams (same stored dimensions, rotation, SAR, color, and framing)
   // so every copied keyframe can carry its own file's inline SPS/PPS inside one MP4 video track.
   if (multi) {
     const f0 = h264Framing(used[0].config?.description);
-    if (s0.codec !== 'h264' || s0.fullRange || f0 === null) return no('changed');
+    if (s0.codec !== 'h264' || s0.fullRange || f0 === null) return noCopy('changed');
     const t0 = used[0].config?.transfer ?? 2;
-    const anyAudio = used.some((s) => s.info.audio !== null);
-    const allAudio = used.every((s) => s.info.audio !== null);
-    if (sound && anyAudio && !allAudio) return no('changed');
     for (let i = 1; i < used.length; i++) {
       const s = used[i].info.streams[used[i].info.video];
       const f = h264Framing(used[i].config?.description);
       const t = used[i].config?.transfer ?? 2;
-      if (s.codec !== 'h264' || s.fullRange || f !== f0) return no('changed');
-      if (s.width !== s0.width || s.height !== s0.height || s.rotation !== s0.rotation || !sameSar(s, s0)) return no('changed');
-      if (s.matrix !== s0.matrix || s.primaries !== s0.primaries || t !== t0) return no('changed');
+      if (s.codec !== 'h264' || s.fullRange || f !== f0) return noCopy('changed');
+      if (s.width !== s0.width || s.height !== s0.height || s.rotation !== s0.rotation || !sameSar(s, s0)) return noCopy('changed');
+      if (s.matrix !== s0.matrix || s.primaries !== s0.primaries || t !== t0) return noCopy('changed');
     }
   }
 
@@ -322,7 +320,7 @@ export async function planCopy(ff, given) {
         const us = piece[`${edge}Us`];
         const edgeCode = edge === 'end' ? 0 : i === 0 && !multi ? 1 : 2;
         const cut = reader.cut(src.info.video, us, edgeCode);
-        if (WHY[cut.answer]) return no(WHY[cut.answer]);
+        if (WHY[cut.answer]) return noCopy(WHY[cut.answer]);
         pair[edge] = cut;
         if (cut.answer === CUT.NO && firstCutNo === null) {
           const [before, after] = cut.nearest;
@@ -352,7 +350,7 @@ export async function planCopy(ff, given) {
       const framing0 = h264Framing(used[0].config?.description);
       if (s0.codec !== 'h264' || s0.hdr || s0.fullRange || framing0 === null ||
           used.some((src) => h264SpsInterlaced(src.config?.description))) {
-        return firstCutNo !== null ? no('cut', { at: firstCutNo }) : no('codec');
+        return firstCutNo !== null ? noCopy('cut', { at: firstCutNo }) : noCopy('codec');
       }
       const runs = [];
       let copiedUs = 0;
@@ -415,10 +413,10 @@ export async function planCopy(ff, given) {
         }
         outOffsetUs += piece.endUs - piece.startUs;
       }
-      if (copiedUs <= 0) return no('cut', { at: firstCutNo });
+      if (copiedUs <= 0) return noCopy('cut', { at: firstCutNo });
 
       if (hasBridges) {
-        if (prefer.decode === 'ffmpeg' || prefer.encode === 'ffmpeg') return no('cut', { at: firstCutNo });
+        if (prefer.decode === 'ffmpeg' || prefer.encode === 'ffmpeg') return noCopy('cut', { at: firstCutNo });
         const keys = [...bridgedKeys];
         const maxBitRate = Math.max(...used.map((src) => {
           const st = src.info.streams[src.info.video];
@@ -435,7 +433,7 @@ export async function planCopy(ff, given) {
             configs: used.map((src) => src.config),
           }),
         ]);
-        if (decList.some((d) => !d) || !enc) return no('cut', { at: firstCutNo });
+        if (decList.some((d) => !d) || !enc) return noCopy('cut', { at: firstCutNo });
         let picked = null;
         for (let cand = enc; cand !== null; ) {
           try {
@@ -454,7 +452,7 @@ export async function planCopy(ff, given) {
           }
         }
         if (!picked) {
-          return no('cut', firstCutNo !== null ? { at: firstCutNo } : undefined);
+          return noCopy('cut', firstCutNo !== null ? { at: firstCutNo } : undefined);
         }
         if (picked !== enc) rememberGoodEncoder(enc, picked);
         smartDecoders = new Map(keys.map((k, idx) => [k, decList[idx]]));
@@ -465,8 +463,9 @@ export async function planCopy(ff, given) {
 
     // Exact byte estimate from the container index (MP4/MOV) when available.
     let bytes = null;
-    const keepSound = soundStays(given, edit);
-    if (smartRuns === null && !multi && isWholeFile(given, edit) && (used[0].info.audio === null || keepSound)) {
+    const keepSound = sound && sounds.length === 0 && soundStays(given, edit);
+    const copySound = !hasOutSound ? 'none' : keepSound ? 'copy' : 'encode';
+    if (smartRuns === null && !multi && isWholeFile(given, edit) && copySound !== 'encode') {
       bytes = used[0].blob.size;
     } else {
       let videoBytes = 0;
@@ -479,28 +478,27 @@ export async function planCopy(ff, given) {
         const vb = reader.bytes(src.info.video, piece.startUs, piece.endUs);
         if (vb === null) { indexed = false; break; }
         videoBytes += vb;
-        if (src.info.audio !== null && keepSound) {
+        if (src.info.audio !== null && copySound === 'copy') {
           const ab = reader.bytes(src.info.audio, piece.startUs, piece.endUs);
           if (ab === null) { indexed = false; break; }
           audioBytes += ab;
         }
       }
       if (indexed) {
-        const hasAudio = used.some((src) => src.info.audio !== null);
-        if (hasAudio && !keepSound) {
+        if (copySound === 'encode') {
           audioBytes = Math.round((AUDIO_BIT_RATE * lengthUs(edit)) / 8e6);
         }
         bytes = videoBytes + audioBytes + 1536;
       }
     }
-    const out = bytes === null ? { possible: true, encodedUs, inputs: used } : { possible: true, bytes, encodedUs, inputs: used };
+    const out = bytes === null ? { possible: true, sound: copySound, encodedUs, inputs: used } : { possible: true, sound: copySound, bytes, encodedUs, inputs: used };
     if (smartRuns !== null) {
       Object.assign(out, { smart: true, runs: smartRuns, smartDecoders, smartEncoder });
     }
     return out;
   } catch (error) {
     // Damage in the file, which an export may still get past.
-    if (error instanceof FfmpegError && !error.cause && error.code !== NO_MEMORY) return no('times');
+    if (error instanceof FfmpegError && !error.cause && error.code !== NO_MEMORY) return noCopy('times');
     throw error;
   } finally {
     for (const reader of readers.values()) reader.close();

@@ -13,6 +13,7 @@ import { canvasSpace, Joiner } from './join.js';
 import { play } from './play.js';
 import { Preview } from './preview.js';
 import { samplesOf } from './samples.js';
+import { warmSoundEncoder } from './sound-encoder.js';
 import { breathe, copyPictures, inputsOf, madeBy, outsideEncoder, transcode } from './transcode.js';
 import { isCutShort, isIndexCutOff } from './whole.js';
 
@@ -247,6 +248,12 @@ const ops = {
     return { version: ff.version(), license: ff.license() };
   },
 
+  /** Runs the one-time AudioEncoder priming calibration in idle time without loading FFmpeg WASM. */
+  async warmSound({ prefer = {}, signal } = {}) {
+    if (prefer.encode === 'ffmpeg') return false;
+    return (await warmSoundEncoder({ signal })) !== null;
+  },
+
   async open({ blob, prefer, signal }) {
     const { info, decodable, config } = await outliving(async () => probe(await ffmpeg(), blob, signal));
     if (info.video !== null && !decodable.video && prefer.decode !== 'ffmpeg') {
@@ -326,8 +333,9 @@ const ops = {
 
   async plan({ file, edit, size, format, sound = true, sounds = [], overlays = [], copy: wanted, signal }) {
     const { inputs } = await inputsFor(file, edit);
+    const hasOutSound = format !== 'gif' && (sounds.length > 0 || (sound && sourcesOf(file).some((s) => s.info.audio !== null)));
     const raw = wanted === 'never'
-      ? { possible: false, because: 'never' }
+      ? { possible: false, because: 'never', sound: hasOutSound ? 'encode' : 'none' }
       : await outliving(async () => planCopy(await ffmpeg(), { ...file, edit: complete(edit, durations(file)), size, sound, sounds, overlays, signal }));
     const { runs, inputs: copyInputs, smartDecoders, smartEncoder, ...copy } = raw;
     return { ...madeBy(inputs, format === 'gif' ? null : await outsideEncoder(size, file.prefer)), copy };
@@ -360,28 +368,48 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
   const edit = complete(given, durations(file));
   let fellBack = null;
   // First without encoding anything (whole file or multi-part cut, with H.264 GOP bridges when cuts are non-keyframe),
-  // then with new sound, and only then with new pictures.
+  // then with new sound (WebCodecs AudioEncoder with FFmpeg AAC fallback), and only then with new pictures.
   const copyPlan = copy === 'auto' ? await planCopy(ff, { ...file, edit, size, sound, sounds, overlays, signal }) : { possible: false };
   const can = copyPlan.possible;
-  const lossless = can && sound && soundStays(file, edit) ? [!copyPlan.smart && isWholeFile(file, edit) ? COPY.ALL : COPY.PARTS] : [];
-  for (const what of can ? [...lossless, COPY.PICTURES] : []) {
-    signal.throwIfAborted();
-    const output = await openOutput(handle, name, sink, format);
-    try {
-      const done = await copyPictures(ff, {
-        blob: file.blob, info: file.info, inputs: copyPlan.inputs ?? null, output, edit, size, copy: what, sound,
-        smartRuns: copyPlan.runs ?? null, smartDecoders: copyPlan.smartDecoders ?? null, smartEncoder: copyPlan.smartEncoder ?? null,
-        signal,
-        onProgress: (progress) => tell({ progress, bytes: output.size, decodedBy: null, encodedBy: null }),
-      });
-      const made = await output.close();
-      return { ...done, copied: true, encodedUs: copyPlan.encodedUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
-    } catch (error) {
-      await output.abort();
+  const lossless = can && sound && sounds.length === 0 && soundStays(file, edit) ? [!copyPlan.smart && isWholeFile(file, edit) ? COPY.ALL : COPY.PARTS] : [];
+  let audioInfo = file.prefer?.encode === 'ffmpeg' ? null : undefined;
+  const getAudioInfo = async () => {
+    if (audioInfo !== undefined) return audioInfo;
+    audioInfo = await warmSoundEncoder({ signal });
+    return audioInfo;
+  };
+  copyLoop: for (const what of can ? [...lossless, COPY.PICTURES] : []) {
+    const copySources = copyPlan.inputs ?? sourcesOf(file);
+    const copyHasOutSound = what === COPY.PICTURES && (sounds.length > 0 || (sound && copySources.some((s) => s.info.audio !== null)));
+    let retryAudio = true;
+    while (retryAudio) {
+      retryAudio = false;
       signal.throwIfAborted();
-      if (!error.copying) throw error;
-      fellBack = error.message;
-      if (error.videoCopyFailed) break;
+      const useSoundEnc = copyHasOutSound ? await getAudioInfo() : null;
+      const output = await openOutput(handle, name, sink, format);
+      try {
+        const done = await copyPictures(ff, {
+          blob: file.blob, info: file.info, inputs: copyPlan.inputs ?? null, output, edit, size, copy: what, sound, sounds,
+          soundEncoder: useSoundEnc,
+          smartRuns: copyPlan.runs ?? null, smartDecoders: copyPlan.smartDecoders ?? null, smartEncoder: copyPlan.smartEncoder ?? null,
+          signal,
+          onProgress: (progress) => tell({ progress, bytes: output.size, decodedBy: null, encodedBy: null }),
+        });
+        const made = await output.close();
+        return { ...done, copied: true, encodedUs: copyPlan.encodedUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
+      } catch (error) {
+        await output.abort();
+        signal.throwIfAborted();
+        if (error.outside === 'audio-encode' && audioInfo !== null) {
+          fellBack = error.message;
+          audioInfo = null;
+          retryAudio = true;
+          continue;
+        }
+        if (!error.copying) throw error;
+        fellBack = error.message;
+        if (error.videoCopyFailed) break copyLoop;
+      }
     }
   }
   const isGif = format === 'gif';
@@ -389,12 +417,14 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
   const { inputs } = how;
   let encoder = isGif || inputs[0].stream === null ? null : await outsideEncoder(size, file.prefer);
   let firstBroken = null;
+  const transcodeHasOutSound = !isGif && (sounds.length > 0 || (sound && inputs.some((one) => one.info.audio !== null)));
   for (;;) {
     signal.throwIfAborted();
+    const useSoundEnc = transcodeHasOutSound ? await getAudioInfo() : null;
     const output = await openOutput(handle, name, sink, format);
     try {
       const done = await naming(how, () => (isGif ? makeGif : transcode)(ff, {
-        ...how, output, edit, size, sound, sounds, overlays, encoder, signal,
+        ...how, output, edit, size, sound, sounds, soundEncoder: useSoundEnc, overlays, encoder, signal,
         onProgress: (progress) => tell({ progress, bytes: output.size, ...madeBy(inputs, encoder) }),
       }));
       const made = await output.close();
@@ -412,7 +442,8 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
           firstBroken ??= encoder;
         }
         encoder = await nextEncoder(encoder);
-      } else throw error;
+      } else if (error.outside === 'audio-encode' && audioInfo !== null) audioInfo = null;
+      else throw error;
       fellBack = error.message;
     }
   }

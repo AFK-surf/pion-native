@@ -592,3 +592,208 @@ if (typeof VideoEncoder !== 'undefined') {
     }
   };
 }
+
+// `audio-encoder`: injects WebCodecs AudioEncoder failures inside the worker (even on Linux where native AAC
+// `isConfigSupported` returns false, by letting calibration succeed with a minimal fake encoder and then firing
+// the fault on the actual export encode). Modes: 'error' | 'silent' | 'stall' | 'flush-hang' | 'unsupported'.
+{
+  const RealAudioEncoder = typeof AudioEncoder === 'undefined' ? null : AudioEncoder;
+  const RealAudioDecoder = typeof AudioDecoder === 'undefined' ? null : AudioDecoder;
+  const FakeAudioData = typeof AudioData === 'undefined' ? null : AudioData;
+
+  const isRealSupported = async (cfg) => {
+    if (!RealAudioEncoder) return { supported: false, config: cfg };
+    return RealAudioEncoder.isConfigSupported(cfg);
+  };
+
+  // Minimal 2-byte ASC (48 kHz stereo AAC-LC) + deterministic fake chunk carrying PCM peak index for probe calibration.
+  const FAKE_ASC = new Uint8Array([0x11, 0x90]);
+  const FAKE_PRIMING = 2048;
+  let nativeAacSupported = null;
+
+  class FaultAudioEncoder {
+    state = 'unconfigured';
+    encodeQueueSize = 0;
+    ondequeue = null;
+
+    static async isConfigSupported(cfg) {
+      const fault = armed.get('audio-encoder');
+      if (fault?.mode === 'unsupported') return { supported: false, config: cfg };
+      const real = await isRealSupported(cfg);
+      if (cfg?.codec === 'mp4a.40.2') nativeAacSupported = Boolean(real?.supported);
+      if (real?.supported) return real;
+      if (fault && cfg?.codec === 'mp4a.40.2') return { supported: true, config: cfg };
+      return real;
+    }
+
+    constructor({ output, error }) {
+      this._output = output;
+      this._error = error;
+      this._real = null;
+      this._useFake = false;
+      this._fed = 0;
+      this._emitted = 0;
+      this._probePeak = -1;
+      this._fault = null;
+    }
+
+    configure(cfg) {
+      this.state = 'configured';
+      const fault = armed.get('audio-encoder');
+      this._useFake = false;
+      this._fault = null;
+      if (RealAudioEncoder && !(cfg?.codec === 'mp4a.40.2' && nativeAacSupported === false)) {
+        try {
+          this._real = new RealAudioEncoder({
+            output: (chunk, meta) => this._onRealChunk(chunk, meta),
+            error: (err) => this._error(err),
+          });
+          this._real.ondequeue = () => {
+            this.encodeQueueSize = this._real?.encodeQueueSize ?? 0;
+            this.ondequeue?.();
+          };
+          this._real.configure(cfg);
+        } catch {
+          this._real = null;
+          this._useFake = true;
+        }
+      } else {
+        this._useFake = true;
+      }
+      if (fault && fault.skipProbes > 0) {
+        fault.skipProbes--;
+      } else if (fault) {
+        this._fault = fault.always ? fault : take('audio-encoder');
+        if (this._fault.mode === 'error' && this._fault.after === 0) {
+          this.state = 'closed';
+          this._real?.close();
+          this._real = null;
+          throw new DOMException('AudioEncoder configure failed.', 'NotSupportedError');
+        }
+      }
+    }
+
+    _onRealChunk(chunk, meta) {
+      this._emitted++;
+      if (this._fault?.mode === 'silent') return;
+      if (this._fault?.mode === 'stall' && this._emitted > (this._fault.after ?? 2)) return;
+      if (this._fault?.mode === 'error' && this._emitted === (this._fault.after ?? 2)) {
+        this.close();
+        this._error(new DOMException('AudioEncoder async error.', 'EncodingError'));
+        return;
+      }
+      this._output(chunk, meta);
+    }
+
+    encode(ad) {
+      if (this.state !== 'configured') throw new DOMException('Not configured', 'InvalidStateError');
+      if (this._real && !this._useFake) {
+        if (this._fault?.mode === 'silent') {
+          this.encodeQueueSize++;
+          return;
+        }
+        this._real.encode(ad);
+        this.encodeQueueSize = this._real.encodeQueueSize;
+        return;
+      }
+      // Fake encoder path (used on Linux where native AAC is absent, only while `audio-encoder` fault is armed).
+      const n = ad.numberOfFrames;
+      const buf = new Float32Array(n);
+      ad.copyTo(buf, { planeIndex: 0, format: 'f32-planar' });
+      for (let i = 0; i < n; i++) {
+        if (Math.abs(buf[i]) > 0.5 && this._probePeak < 0) this._probePeak = this._fed + i;
+      }
+      this._fed += n;
+      if (this._fault?.mode === 'silent') {
+        this.encodeQueueSize++;
+        return;
+      }
+      if (this._fault?.mode === 'error' && this._emitted >= (this._fault.after ?? 1)) {
+        queueMicrotask(() => {
+          if (this.state !== 'closed') {
+            this.close();
+            this._error(new DOMException('AudioEncoder async error.', 'EncodingError'));
+          }
+        });
+        return;
+      }
+      if (this._fault?.mode === 'stall' && this._emitted >= (this._fault.after ?? 2)) {
+        this.encodeQueueSize++;
+        return;
+      }
+      while ((this._emitted + 1) * 1024 <= this._fed + FAKE_PRIMING) {
+        const idx = this._emitted++;
+        const payload = new Uint8Array(8);
+        new DataView(payload.buffer).setInt32(0, idx, true);
+        new DataView(payload.buffer).setInt32(4, this._probePeak, true);
+        const meta = idx === 0 ? { decoderConfig: { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, description: FAKE_ASC } } : undefined;
+        const ts = Math.round((idx * 1024 * 1e6) / 48000);
+        queueMicrotask(() => {
+          if (this.state === 'closed') return;
+          this._output({
+            type: 'key', timestamp: ts, duration: 21333, byteLength: payload.length,
+            copyTo: (dst) => new Uint8Array(dst.buffer ?? dst, dst.byteOffset ?? 0, dst.byteLength).set(payload),
+          }, meta);
+        });
+      }
+    }
+
+    async flush() {
+      if (this._fault?.mode === 'flush-hang') return new Promise(() => {});
+      if (this._real && !this._useFake) return this._real.flush();
+      await new Promise((r) => setTimeout(r, 0));
+    }
+
+    close() {
+      this.state = 'closed';
+      if (this._real && this._real.state !== 'closed') this._real.close();
+      this._real = null;
+    }
+  }
+
+  // Pair fake decoder for calibration when FakeAudioEncoder was used on Linux.
+  if (RealAudioDecoder && FakeAudioData) {
+    self.AudioDecoder = class extends RealAudioDecoder {
+      constructor({ output, error }) {
+        super({ output, error });
+        this._out = output;
+        this._fake = false;
+        this._frames = 0;
+      }
+      configure(cfg) {
+        if (armed.has('audio-encoder') && cfg?.codec === 'mp4a.40.2' && nativeAacSupported === false) {
+          this._fake = true;
+          return;
+        }
+        return super.configure(cfg);
+      }
+      decode(chunk) {
+        if (!this._fake) return super.decode(chunk);
+        const bytes = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(bytes);
+        const dv = new DataView(bytes.buffer);
+        const idx = dv.getInt32(0, true);
+        const peak = dv.getInt32(4, true);
+        const pcm = new Float32Array(1024 * 2);
+        const target = peak >= 0 ? peak + FAKE_PRIMING : -1;
+        const start = idx * 1024;
+        if (target >= start && target < start + 1024) {
+          pcm[target - start] = 0.8;
+          pcm[1024 + target - start] = 0.8;
+        }
+        this._frames++;
+        queueMicrotask(() => {
+          this._out(new FakeAudioData({
+            format: 'f32-planar', sampleRate: 48000, numberOfFrames: 1024, numberOfChannels: 2,
+            timestamp: chunk.timestamp, data: pcm,
+          }));
+        });
+      }
+      async flush() {
+        if (!this._fake) return super.flush();
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    };
+  }
+  if (RealAudioEncoder) self.AudioEncoder = FaultAudioEncoder;
+}

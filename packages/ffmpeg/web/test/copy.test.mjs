@@ -474,7 +474,7 @@ test('an end may lie anywhere that needs no picture after it', async () => {
       assert.equal(copy.possible, true, name);
       continue;
     }
-    assert.deepEqual(copy, { possible: false, because: 'cut', at: { part: 0, edge: 'end', us, nearest } }, name);
+    assert.deepEqual(copy, { possible: false, because: 'cut', sound: 'encode', at: { part: 0, edge: 'end', us, nearest } }, name);
     for (const end of nearest) {
       const out = await exported(`${name}.mp4`, edit([[0, end]]));
       assert.equal(out.copied, true, `${name} until ${end}`);
@@ -497,12 +497,12 @@ test('the first part may start at an open group of HEVC, others and H.264 may no
   assert.equal(out.copied, true);
   await shows(out.path, await expected('open265', [[480_000, END]]), 'without the three that need what is cut away');
   assert.deepEqual(await plan('open265.mp4', edit([[0, 360_000], [480_000, END]])),
-    { possible: false, because: 'cut', at: { part: 1, edge: 'start', us: 480_000, nearest: [0, null] } });
+    { possible: false, because: 'cut', sound: 'encode', at: { part: 1, edge: 'start', us: 480_000, nearest: [0, null] } });
   // Open-GOP HEVC (CRA with RASL) at non-zero cut never smart-cuts.
   assert.deepEqual(await plan('open265.mp4', edit([[100_000, 900_000]])),
-    { possible: false, because: 'cut', at: { part: 0, edge: 'start', us: 100_000, nearest: [0, 480_000] } });
+    { possible: false, because: 'cut', sound: 'encode', at: { part: 0, edge: 'start', us: 100_000, nearest: [0, 480_000] } });
   assert.deepEqual(await plan('open264.mp4', edit([[480_000, END]])),
-    { possible: false, because: 'cut', at: { part: 0, edge: 'start', us: 480_000, nearest: [0, null] } });
+    { possible: false, because: 'cut', sound: 'encode', at: { part: 0, edge: 'start', us: 480_000, nearest: [0, null] } });
 });
 
 test('a matching canvas or single-file reel copies, while a differing canvas encodes anew', async () => {
@@ -511,8 +511,8 @@ test('a matching canvas or single-file reel copies, while a differing canvas enc
   const diffFps = { width: 64, height: 64, fps: 30 };
   assert.equal((await plan('closed264.mp4')).possible, true);
   assert.equal((await plan('closed264.mp4', { canvas: sameCanvas })).possible, true);
-  assert.deepEqual(await plan('closed264.mp4', { canvas: diffSize }), { possible: false, because: 'changed' });
-  assert.deepEqual(await plan('closed264.mp4', { canvas: diffFps }), { possible: false, because: 'changed' });
+  assert.deepEqual(await plan('closed264.mp4', { canvas: diffSize }), { possible: false, because: 'changed', sound: 'encode' });
+  assert.deepEqual(await plan('closed264.mp4', { canvas: diffFps }), { possible: false, because: 'changed', sound: 'encode' });
   const r = await page.run(async () => {
     const media = await load('closed264.mp4');
     const reel = engine.join({ 1: media });
@@ -533,14 +533,14 @@ test('a matching canvas or single-file reel copies, while a differing canvas enc
   });
   assert.deepEqual(
     { ...r, sameBytes: r.sameBytes > 0 },
-    { samePossible: true, sameBytes: true, sameCopied: true, sameLen: 19, sameFell: null, diffCopy: { possible: false, because: 'changed' }, diffCopied: false, diffLen: 19, diffFell: null },
+    { samePossible: true, sameBytes: true, sameCopied: true, sameLen: 19, sameFell: null, diffCopy: { possible: false, because: 'changed', sound: 'encode' }, diffCopied: false, diffLen: 19, diffFell: null },
   );
 });
 
 test('a cut elsewhere says where it would do', async () => {
   for (const name of ['closed265.mkv', 'closed265.ts']) {
     assert.deepEqual(await plan(name, edit([[0, 480_000], [700_000, END]])),
-      { possible: false, because: 'cut', at: { part: 1, edge: 'start', us: 700_000, nearest: [480_000, 960_000] } }, name);
+      { possible: false, because: 'cut', sound: 'encode', at: { part: 1, edge: 'start', us: 700_000, nearest: [480_000, 960_000] } }, name);
     assert.equal((await plan(name, edit([[0, 480_000], [960_000, END]]))).possible, true, name);
   }
   // MPEG-TS H.264 with Annex B packets also smart-cuts across non-keyframe boundaries.
@@ -551,7 +551,7 @@ test('a cut elsewhere says where it would do', async () => {
   assert.equal((await plan('closed265.mp4', edit([[0, 200_000], [200_000, 480_000], [500_000, END]]))).at.part, 2);
   // A cut with no interior clean keyframe (all within one GOP) still refuses copy and encodes cleanly.
   assert.deepEqual(await plan('closed264.mp4', edit([[100_000, 400_000]])),
-    { possible: false, because: 'cut', at: { part: 0, edge: 'start', us: 100_000, nearest: [0, null] } });
+    { possible: false, because: 'cut', sound: 'encode', at: { part: 0, edge: 'start', us: 100_000, nearest: [0, null] } });
   const out = await exported('closed264.mp4', edit([[100_000, 400_000]]));
   assert.deepEqual([out.copied, out.fellBack, out.encodedBy], [false, null, 'browser']);
 });
@@ -603,11 +603,11 @@ test('what alters a picture, and files that do not allow it', async () => {
   for (const change of [
     { rotate: 1 }, { flip: true }, { zoom: 1.2 }, { tilt: 1 }, { aspect: 0.5 }, ...['whole', 'blur'].map((fit) => ({ aspect: 0.5, ...edit([[0, END, { fit }]]) })), { fadeInUs: 1000 }, { fadeOutUs: 1000 }, { look: 'mono' }, { brightness: 0.1 },
     { saturation: 0.9 }, edit([[0, END, { speed: 2 }]]), edit([[0, END, { contrast: 1.1 }]]), edit([[0, END, { fadeOutUs: 1 }]]),
-  ]) assert.deepEqual(await plan('closed264.mp4', change), { possible: false, because: 'changed' }, JSON.stringify(change));
+  ]) assert.deepEqual(await plan('closed264.mp4', change), { possible: false, because: 'changed', sound: 'encode' }, JSON.stringify(change));
   assert.equal((await plan('closed264.mp4', {}, { shortSide: 32 })).because, 'changed');
   assert.equal((await plan('closed264.mp4', edit([[0, END, { fit: 'blur' }]]))).possible, true); // of the same shape there is nothing beside it
   assert.equal((await plan('closed264.mp4', {}, { videoBitRate: 2000 })).because, 'changed');
-  // With sounds under the video its own is mixed with them, which copying does not do.
+  // With sounds under the video or raised volume, pictures are still copied verbatim while sound is re-encoded.
   const mixed = await page.run(async () => {
     const [video, sound] = [await load('closed264.mp4'), await load('beeps.wav')];
     const more = { sounds: [{ media: sound }] };
@@ -615,15 +615,17 @@ test('what alters a picture, and files that do not allow it', async () => {
     const done = await video.export({}, more);
     await done.release();
     for (const media of [video, sound]) await media.close();
-    return { copy, copied: done.copied };
+    return { copy: { possible: copy.possible, sound: copy.sound }, copied: done.copied, sound: done.sound };
   });
-  assert.deepEqual(mixed, { copy: { possible: false, because: 'sounds' }, copied: false });
-  // So it is where its own is made louder; a file without any has nothing that could be too loud.
+  assert.deepEqual(mixed, { copy: { possible: true, sound: 'encode' }, copied: true, sound: 'encode' });
   for (const louder of [{ volume: 1.5 }, edit([[0, END, { volume: 2 }]])]) {
-    assert.deepEqual(await plan('closed264.mp4', louder), { possible: false, because: 'volume' });
-    assert.equal((await exported('closed264.mp4', louder)).copied, false);
+    const p = await plan('closed264.mp4', louder);
+    assert.deepEqual({ possible: p.possible, sound: p.sound }, { possible: true, sound: 'encode' });
+    const exp = await exported('closed264.mp4', louder);
+    assert.deepEqual({ copied: exp.copied, sound: exp.sound }, { copied: true, sound: 'encode' });
   }
-  assert.equal((await plan('closed264-silent.mp4', { volume: 1.5 })).possible, true);
+  const silentLouder = await plan('closed264-silent.mp4', { volume: 1.5 });
+  assert.deepEqual({ possible: silentLouder.possible, sound: silentLouder.sound }, { possible: true, sound: 'none' });
   // Nor does it with an image on them.
   const titled = await page.run(async () => {
     const video = await load('closed264.mp4');
@@ -637,7 +639,7 @@ test('what alters a picture, and files that do not allow it', async () => {
     await video.close();
     return { copy, copied: done.copied, unseen: unseen.copied };
   });
-  assert.deepEqual(titled, { copy: { possible: false, because: 'overlays' }, copied: false, unseen: true });
+  assert.deepEqual(titled, { copy: { possible: false, because: 'overlays', sound: 'encode' }, copied: false, unseen: true });
   for (const same of [{ volume: 0.5 }, { aspect: 1 }, { rotate: 4 }]) assert.equal((await plan('closed264.mp4', same)).possible, true, JSON.stringify(same));
   assert.equal((await plan('closed264.mp4', {}, { shortSide: 720, videoBitRate: 1e8 })).possible, true);
 
@@ -646,16 +648,16 @@ test('what alters a picture, and files that do not allow it', async () => {
     '-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc', at('hdr.mp4'));
   await ffmpeg('-i', at('beeps.wav'), '-itsoffset', '0.2', '-i', at('closed264-silent.mp4'), '-map', '1:v', '-map', '0:a', '-c:v', 'copy', '-c:a', 'aac', at('late.mp4'));
   await ffmpeg('-ss', '0.7', '-i', at('closed264-silent.mp4'), '-c', 'copy', at('hidden.mp4')); // the cut of a player, which keeps what is before
-  for (const [name, because] of [['mpeg4.mp4', 'codec'], ['hdr.mp4', 'hdr'], ['late.mp4', 'late-picture'], ['hidden.mp4', 'hidden']]) {
-    assert.deepEqual(await plan(name), { possible: false, because }, name);
+  for (const [name, because, sound] of [['mpeg4.mp4', 'codec', 'encode'], ['hdr.mp4', 'hdr', 'encode'], ['late.mp4', 'late-picture', 'encode'], ['hidden.mp4', 'hidden', 'none']]) {
+    assert.deepEqual(await plan(name), { possible: false, because, sound }, name);
     assert.equal((await exported(name)).copied, false, name);
   }
   // A sound of its own is no reason, whatever its codec.
   await ffmpeg('-i', at('closed264.mp4'), '-c:v', 'copy', '-c:a', 'pcm_s16le', at('pcm.mkv'));
   const pcm = await exported('pcm.mkv');
-  assert.deepEqual([pcm.copied, (await streams(pcm.path)).audio.codec_name], [true, 'aac']);
+  assert.deepEqual([pcm.copied, pcm.sound, (await streams(pcm.path)).audio.codec_name], [true, 'encode', 'aac']);
   assert.equal((await exported('closed264.mp4', {}, { copy: 'never' })).copied, false);
-  assert.deepEqual(await plan('closed264.mp4', {}, { copy: 'never' }), { possible: false, because: 'never' });
+  assert.deepEqual(await plan('closed264.mp4', {}, { copy: 'never' }), { possible: false, because: 'never', sound: 'encode' });
   await assert.rejects(plan('closed264.mp4', {}, { copy: 'maybe' }), /copy/);
   const silent = await exported('closed264-silent.mp4');
   assert.deepEqual([silent.copied, (await streams(silent.path)).audio], [true, undefined]);
@@ -949,13 +951,13 @@ test('joined H.264 files via engine.join smart-cut non-keyframe boundaries and f
   assert.deepEqual([res.copied, res.fellBack, res.lengthUs, res.state], [true, null, 3_680_000, 'ended']);
   assert.ok(Math.abs(res.duration - 3.68) < 0.08 && res.frames > 40, JSON.stringify({ duration: res.duration, frames: res.frames }));
   assert.deepEqual([res.plan2.possible, res.plan2.smart, res.copied2, res.fellBack2, res.lengthUs2], [true, true, true, null, 2_480_000]);
-  assert.deepEqual(res.widePlan, { possible: false, because: 'changed' });
+  assert.deepEqual(res.widePlan, { possible: false, because: 'changed', sound: 'encode' });
   assert.deepEqual([res.wideCopied, res.wideFell], [false, null]);
-  assert.deepEqual(res.hevcPlan, { possible: false, because: 'changed' });
-  assert.deepEqual(res.fitPlan, { possible: false, because: 'changed' });
+  assert.deepEqual(res.hevcPlan, { possible: false, because: 'changed', sound: 'encode' });
+  assert.deepEqual(res.fitPlan, { possible: false, because: 'changed', sound: 'encode' });
   assert.equal(res.sameShape, true); // there are no bars then
-  assert.deepEqual(res.speedPlan, { possible: false, because: 'changed' });
-  assert.deepEqual(res.lookPlan, { possible: false, because: 'changed' });
+  assert.deepEqual(res.speedPlan, { possible: false, because: 'changed', sound: 'encode' });
+  assert.deepEqual(res.lookPlan, { possible: false, because: 'changed', sound: 'encode' });
 
   const outPath = at('joined-smart.mp4');
   await writeFile(outPath, Buffer.from(res.bytes));
@@ -1005,45 +1007,41 @@ test('non-keyframe smart-cut at sub-frame timestamps produces strictly monotonic
   assert.equal(dErr.toString(), '');
 });
 
-test('planCopy refuses copy when added sounds, overlays, or raised volume are present', async () => {
+test('planCopy allows picture copy with added sounds or raised volume, and still refuses overlays', async () => {
   await smartFile();
   const res = await page.run(async () => {
     const { planCopy } = await import('/src/copy.js');
     const { complete } = await import('/src/edit.js');
-    const m = await load('smart-h264.mp4');
+    const [m, bgm] = [await load('smart-h264.mp4'), await load('beeps.wav')];
+    const reel = engine.join({ 1: m, 2: m });
     try {
       const f = m.file;
       const singleEdit = complete({ parts: [{ startUs: 0, endUs: m.durationUs }] }, m.durationUs);
       const size = m.size(singleEdit, 0);
-      const withSounds = await planCopy(null, { ...f, edit: singleEdit, size, sounds: [{ atUs: 0 }] });
       const withOverlays = await planCopy(null, { ...f, edit: singleEdit, size, overlays: [{ atUs: 0 }] });
-      const withRaised = await planCopy(null, {
-        ...f, edit: complete({ parts: [{ startUs: 0, endUs: m.durationUs }], volume: 1.5 }, m.durationUs), size, sound: true,
-      });
+      const withSounds = (await m.plan({}, { sounds: [{ media: bgm }] })).copy;
+      const withRaised = (await m.plan({ volume: 1.5 })).copy;
       const joinedFiles = [{ number: 1, ...f }, { number: 2, ...f }];
       const joinedEdit = complete({
         canvas: { width: size.width, height: size.height, fps: size.fpsNum / size.fpsDen },
         parts: [{ file: 1, startUs: 0, endUs: 960_000 }, { file: 2, startUs: 120_000, endUs: 960_000 }],
       }, { 1: m.durationUs, 2: m.durationUs });
-      const joinSounds = await planCopy(null, { files: joinedFiles, edit: joinedEdit, size, sounds: [{ atUs: 0 }] });
       const joinOverlays = await planCopy(null, { files: joinedFiles, edit: joinedEdit, size, overlays: [{ atUs: 0 }] });
-      const joinRaised = await planCopy(null, {
-        files: joinedFiles,
-        edit: { ...joinedEdit, parts: [{ ...joinedEdit.parts[0], volume: 1.5 }, joinedEdit.parts[1]] },
-        size,
-        sound: true,
-      });
+      const joinSounds = (await reel.plan(joinedEdit, { sounds: [{ media: bgm }] })).copy;
+      const joinRaised = (await reel.plan({ ...joinedEdit, parts: [{ ...joinedEdit.parts[0], volume: 1.5 }, joinedEdit.parts[1]] })).copy;
       return { withSounds, withOverlays, withRaised, joinSounds, joinOverlays, joinRaised };
     } finally {
+      await reel.close();
       await m.close();
+      await bgm.close();
     }
   });
-  assert.deepEqual(res.withSounds, { possible: false, because: 'sounds' });
-  assert.deepEqual(res.withOverlays, { possible: false, because: 'overlays' });
-  assert.deepEqual(res.withRaised, { possible: false, because: 'volume' });
-  assert.deepEqual(res.joinSounds, { possible: false, because: 'sounds' });
-  assert.deepEqual(res.joinOverlays, { possible: false, because: 'overlays' });
-  assert.deepEqual(res.joinRaised, { possible: false, because: 'volume' });
+  assert.deepEqual([res.withSounds.possible, res.withSounds.sound], [true, 'encode']);
+  assert.deepEqual(res.withOverlays, { possible: false, because: 'overlays', sound: 'encode' });
+  assert.deepEqual([res.withRaised.possible, res.withRaised.sound], [true, 'encode']);
+  assert.deepEqual([res.joinSounds.possible, res.joinSounds.sound], [true, 'encode']);
+  assert.deepEqual(res.joinOverlays, { possible: false, because: 'overlays', sound: 'encode' });
+  assert.deepEqual([res.joinRaised.possible, res.joinRaised.sound], [true, 'encode']);
 });
 
 // --- Burned-in frame-number barcode helpers (font-free, deterministic across all OSes and encoders) ---
@@ -2608,4 +2606,298 @@ test('smart-cut audio seams: keep-to-EOF verbatim tail, Apple/FFmpeg drum long-o
   const fragSrcH = await audioHashes(at('frag-sidx-24s.mp4'));
   const fragOutH = await audioHashes(fragEof.path);
   assert.deepEqual(fragOutH.slice(-10), fragSrcH.slice(-10), 'frag-sidx keep-to-EOF must keep last 10 audio packets verbatim');
+});
+
+async function pcmFloat48k(path) {
+  const { stdout } = await ffmpeg('-i', path, '-ac', '2', '-ar', '48000', '-f', 'f32le', '-');
+  return new Float32Array(stdout.buffer, stdout.byteOffset, stdout.byteLength >> 2);
+}
+
+function rmsDb(pcm, startSec, endSec) {
+  const s0 = Math.max(0, Math.floor(startSec * 48000) * 2);
+  const s1 = Math.min(pcm.length, Math.floor(endSec * 48000) * 2);
+  let sum = 0;
+  for (let i = s0; i < s1; i++) sum += pcm[i] * pcm[i];
+  const rms = Math.sqrt(sum / Math.max(1, s1 - s0));
+  return 20 * Math.log10(Math.max(rms, 1e-9));
+}
+
+function burstCentersMs(pcm, threshold = 0.08) {
+  const step = 48; // 1 ms
+  const out = [];
+  let inBurst = false;
+  let startMs = 0;
+  for (let ms = 0; ms * step * 2 < pcm.length; ms++) {
+    let peak = 0;
+    const base = ms * step * 2;
+    for (let i = 0; i < step * 2 && base + i < pcm.length; i++) peak = Math.max(peak, Math.abs(pcm[base + i]));
+    if (!inBurst && peak >= threshold) {
+      inBurst = true;
+      startMs = ms;
+    } else if (inBurst && peak < threshold * 0.4) {
+      if (ms - startMs >= 10) out.push((startMs + ms) / 2);
+      inBurst = false;
+    }
+  }
+  if (inBurst) out.push((startMs + Math.floor(pcm.length / (step * 2))) / 2);
+  return out;
+}
+
+test('copy pictures with sound re-encode: music, volume, fades, multi-track, silent+music, and partial-audio join', async () => {
+  await ffmpeg('-f', 'lavfi', '-i', 'sine=f=330:r=48000:d=2.2', '-c:a', 'pcm_s16le', at('bgm-330.wav'));
+  await ffmpeg('-f', 'lavfi', '-i', 'sine=f=660:r=48000:d=1.2', '-c:a', 'pcm_s16le', at('bgm-660.wav'));
+  const origFrames = await expected('closed264', [[0, END]]);
+
+  const r = await page.run(async () => {
+    const [vid, silent, bg1, bg2] = await Promise.all([
+      load('closed264.mp4'), load('closed264-silent.mp4'), load('bgm-330.wav'), load('bgm-660.wav'),
+    ]);
+    const ffEng = new Engine({ prefer: { encode: 'ffmpeg' } });
+    const [ffVid, ffBg1] = await Promise.all([ffEng.open(await bytes('closed264.mp4')), ffEng.open(await bytes('bgm-330.wav'))]);
+    const reel = engine.join({ 1: silent, 2: vid });
+    try {
+      const hasBrowserAac = typeof AudioEncoder === 'function' && Boolean(
+        await AudioEncoder.isConfigSupported({ codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 160000 })
+          .then((x) => x?.supported)
+          .catch(() => false),
+      );
+      const save = async (exp) => {
+        const buf = Array.from(new Uint8Array(await exp.file.arrayBuffer()));
+        await exp.release();
+        return { copied: exp.copied, sound: exp.sound, soundBy: exp.soundBy, fellBack: exp.fellBack, lengthUs: exp.lengthUs, buf };
+      };
+      const musicOpts = { sounds: [{ media: bg1, volume: 0.4, fadeInUs: 300_000, fadeOutUs: 300_000 }], sink: 'memory' };
+      const pMusic = (await vid.plan({}, musicOpts)).copy;
+      const eMusic = await save(await vid.export({}, musicOpts));
+      const eMusicFf = await save(await ffVid.export({}, { sounds: [{ media: ffBg1, volume: 0.4, fadeInUs: 300_000, fadeOutUs: 300_000 }], sink: 'memory' }));
+
+      const eRaised = await save(await vid.export({ volume: 1.8 }, { sink: 'memory' }));
+      const eRaisedFf = await save(await ffVid.export({ volume: 1.8 }, { sink: 'memory' }));
+
+      const eMute = await save(await vid.export({ volume: 0 }, { sink: 'memory' }));
+      const eMulti = await save(await vid.export({}, {
+        sounds: [{ media: bg1, volume: 0.3 }, { media: bg2, atUs: 400_000, volume: 0.3 }],
+        sink: 'memory',
+      }));
+      const pSilentMusic = (await silent.plan({}, { sounds: [{ media: bg1, volume: 0.5, fadeInUs: 300_000, fadeOutUs: 300_000 }] })).copy;
+      const eSilentMusic = await save(await silent.export({}, { sounds: [{ media: bg1, volume: 0.5, fadeInUs: 300_000, fadeOutUs: 300_000 }], sink: 'memory' }));
+
+      const joinEdit = { parts: [{ file: 1, startUs: 0, endUs: 960_000 }, { file: 2, startUs: 0, endUs: 960_000 }] };
+      const pPartial = (await reel.plan(joinEdit)).copy;
+      const ePartial = await save(await reel.export(joinEdit, { sink: 'memory' }));
+      const ePartialMusic = await save(await reel.export(joinEdit, { sounds: [{ media: bg1, volume: 0.25 }], sink: 'memory' }));
+
+      const pUntouched = (await vid.plan()).copy;
+      const eUntouched = await save(await vid.export({}, { sink: 'memory' }));
+      const pSilent = (await silent.plan()).copy;
+      const eSilent = await save(await silent.export({}, { sink: 'memory' }));
+
+      return {
+        hasBrowserAac, pMusic, eMusic, eMusicFf, eRaised, eRaisedFf, eMute, eMulti,
+        pSilentMusic, eSilentMusic, pPartial, ePartial, ePartialMusic,
+        pUntouched, eUntouched, pSilent, eSilent,
+      };
+    } finally {
+      await reel.close();
+      await Promise.all([vid, silent, bg1, bg2, ffVid, ffBg1].map((m) => m.close()));
+      ffEng.close();
+    }
+  });
+
+  // 1. Copy + music with fades: copied pictures, sound='encode', soundBy matches platform, exact frame match, loudness & fade parity vs FFmpeg.
+  const wantSoundBy = r.hasBrowserAac ? 'browser' : 'ffmpeg';
+  assert.deepEqual([r.pMusic.possible, r.pMusic.sound, r.eMusic.copied, r.eMusic.sound, r.eMusic.soundBy, r.eMusic.fellBack], [true, 'encode', true, 'encode', wantSoundBy, null]);
+  assert.deepEqual([r.eMusicFf.copied, r.eMusicFf.sound, r.eMusicFf.soundBy, r.eMusicFf.fellBack], [true, 'encode', 'ffmpeg', null]);
+  await writeFile(at('sa-music.mp4'), Buffer.from(r.eMusic.buf));
+  await writeFile(at('sa-music-ff.mp4'), Buffer.from(r.eMusicFf.buf));
+  await shows(at('sa-music.mp4'), origFrames, 'copy+music keeps verbatim pictures');
+  assert.equal((await ffmpeg('-xerror', '-i', at('sa-music.mp4'), '-f', 'null', '-')).stderr.toString(), '');
+  const [pcmMusic, pcmMusicFf] = await Promise.all([pcmFloat48k(at('sa-music.mp4')), pcmFloat48k(at('sa-music-ff.mp4'))]);
+  assert.ok(Math.abs(pcmMusic.length - pcmMusicFf.length) / (48000 * 2) < 0.05, 'music duration parity');
+  assert.ok(Math.abs(rmsDb(pcmMusic, 0.35, 1.55) - rmsDb(pcmMusicFf, 0.35, 1.55)) <= 0.2, 'music loudness parity <= 0.2 dB');
+
+  // 2. Raised volume (1.8x) + fadeIn: copied pictures, sound='encode', soundBy matches platform, parity vs FFmpeg.
+  assert.deepEqual([r.eRaised.copied, r.eRaised.sound, r.eRaised.soundBy, r.eRaised.fellBack], [true, 'encode', wantSoundBy, null]);
+  assert.equal(r.eRaisedFf.soundBy, 'ffmpeg');
+  await writeFile(at('sa-raised.mp4'), Buffer.from(r.eRaised.buf));
+  await writeFile(at('sa-raised-ff.mp4'), Buffer.from(r.eRaisedFf.buf));
+  await shows(at('sa-raised.mp4'), origFrames, 'copy+raised volume keeps verbatim pictures');
+  const [pcmRaised, pcmRaisedFf] = await Promise.all([pcmFloat48k(at('sa-raised.mp4')), pcmFloat48k(at('sa-raised-ff.mp4'))]);
+  assert.ok(Math.abs(rmsDb(pcmRaised, 0.05, 1.85) - rmsDb(pcmRaisedFf, 0.05, 1.85)) <= 0.2, 'raised volume loudness parity <= 0.2 dB');
+
+  // 3. Muted (volume: 0): copied pictures, silent audio stream.
+  assert.deepEqual([r.eMute.copied, r.eMute.sound, r.eMute.fellBack], [true, 'encode', null]);
+  await writeFile(at('sa-mute.mp4'), Buffer.from(r.eMute.buf));
+  const pcmMute = await pcmFloat48k(at('sa-mute.mp4'));
+  assert.ok(rmsDb(pcmMute, 0, 1.9) < -60, `muted track should be silent, got ${rmsDb(pcmMute, 0, 1.9).toFixed(1)} dB`);
+
+  // 4. Multi-track overlapping sounds + silent video + music.
+  assert.deepEqual([r.eMulti.copied, r.eMulti.sound, r.eMulti.fellBack], [true, 'encode', null]);
+  assert.deepEqual([r.pSilentMusic.possible, r.pSilentMusic.sound, r.eSilentMusic.copied, r.eSilentMusic.sound], [true, 'encode', true, 'encode']);
+  await writeFile(at('sa-silent-music.mp4'), Buffer.from(r.eSilentMusic.buf));
+  assert.equal((await streams(at('sa-silent-music.mp4'))).audio.codec_name, 'aac');
+  const pcmSilentMusic = await pcmFloat48k(at('sa-silent-music.mp4'));
+  const silentMusicRms = rmsDb(pcmSilentMusic, 0.4, 1.5);
+  assert.ok(silentMusicRms > -32 && silentMusicRms < -22, `silent video + music carries audible audio (~-27 dB), got ${silentMusicRms.toFixed(1)} dB`);
+  assert.ok(rmsDb(pcmSilentMusic, 0.02, 0.12) < rmsDb(pcmSilentMusic, 0.6, 1.2) - 4, 'fadeIn curve present');
+  assert.ok(rmsDb(pcmSilentMusic, 1.78, 1.9) < rmsDb(pcmSilentMusic, 0.6, 1.2) - 4, 'fadeOut curve present');
+
+  // 5. Partial-audio join (silent clip + audio clip), both alone and with music.
+  assert.deepEqual([r.pPartial.possible, r.pPartial.sound, r.ePartial.copied, r.ePartial.sound, r.ePartial.fellBack], [true, 'encode', true, 'encode', null]);
+  assert.deepEqual([r.ePartialMusic.copied, r.ePartialMusic.sound, r.ePartialMusic.fellBack], [true, 'encode', null]);
+  await writeFile(at('sa-partial.mp4'), Buffer.from(r.ePartial.buf));
+  await writeFile(at('sa-partial-music.mp4'), Buffer.from(r.ePartialMusic.buf));
+  assert.equal((await pictures(at('sa-partial.mp4'))).length, 48);
+  assert.equal((await pictures(at('sa-partial-music.mp4'))).length, 48);
+  const pcmPartial = await pcmFloat48k(at('sa-partial.mp4'));
+  assert.ok(rmsDb(pcmPartial, 0.05, 0.9) < -50, 'silent half of partial join stays silent');
+  assert.ok(rmsDb(pcmPartial, 1.0, 1.9) > -35, 'audible half of partial join keeps sound');
+
+  // 6. Untouched audio -> 'copy' (soundBy: null), untouched silent -> 'none' (soundBy: null).
+  assert.deepEqual([r.pUntouched.sound, r.eUntouched.sound, r.eUntouched.soundBy], ['copy', 'copy', null]);
+  assert.deepEqual([r.pSilent.sound, r.eSilent.sound, r.eSilent.soundBy], ['none', 'none', null]);
+});
+
+test('non-keyframe smart-cut + music and 2-file join + music stay A/V synced within 20 ms', async () => {
+  // 2.4s 25fps H.264 clip (GOP=12 = 480ms) with white flashes & 1 kHz 50ms bursts at 0.24s, 1.20s, 2.04s.
+  const vf = "color=c=black:s=64x64:r=25:d=2.4,drawbox=x=0:y=0:w=64:h=64:color=white:t=fill:enable='between(t,0.23,0.29)+between(t,1.19,1.25)+between(t,2.03,2.09)'";
+  const af = "aevalsrc='if(between(t,0.24,0.29)+between(t,1.20,1.25)+between(t,2.04,2.09),0.7*sin(2*PI*1000*t),0)':s=48000:d=2.4";
+  await ffmpeg(
+    '-f', 'lavfi', '-i', vf, '-f', 'lavfi', '-i', af,
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '12', '-keyint_min', '12', '-sc_threshold', '0', '-bf', '0',
+    '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+    '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', at('sync-src.mp4'),
+  );
+  await ffmpeg('-f', 'lavfi', '-i', 'sine=f=220:r=48000:d=5.0,volume=0.02', '-c:a', 'pcm_s16le', at('sync-quiet-bgm.wav'));
+
+  const r = await page.run(async () => {
+    const [src, bgm] = [await load('sync-src.mp4'), await load('sync-quiet-bgm.wav')];
+    const reel = engine.join({ 1: src, 2: src });
+    try {
+      const save = async (exp) => {
+        const buf = Array.from(new Uint8Array(await exp.file.arrayBuffer()));
+        await exp.release();
+        return { copied: exp.copied, sound: exp.sound, fellBack: exp.fellBack, buf };
+      };
+      const full = await save(await src.export({}, { sounds: [{ media: bgm, volume: 0.5 }], sink: 'memory' }));
+      const smartCut = await save(await src.export({ parts: [{ startUs: 160_000, endUs: 2_280_000 }] }, { sounds: [{ media: bgm, volume: 0.5 }], sink: 'memory' }));
+      const joined = await save(await reel.export({
+        parts: [{ file: 1, startUs: 0, endUs: 1_440_000 }, { file: 2, startUs: 0, endUs: 1_440_000 }],
+      }, { sounds: [{ media: bgm, volume: 0.5 }], sink: 'memory' }));
+      return { full, smartCut, joined };
+    } finally {
+      await reel.close();
+      await src.close();
+      await bgm.close();
+    }
+  });
+
+  assert.deepEqual([r.full.copied, r.full.sound, r.full.fellBack], [true, 'encode', null]);
+  assert.deepEqual([r.smartCut.copied, r.smartCut.sound, r.smartCut.fellBack], [true, 'encode', null]);
+  assert.deepEqual([r.joined.copied, r.joined.sound, r.joined.fellBack], [true, 'encode', null]);
+
+  const checkSync = async (name, buf, expectedMs, tolMs) => {
+    const p = at(name);
+    await writeFile(p, Buffer.from(buf));
+    const centers = burstCentersMs(await pcmFloat48k(p), 0.15);
+    assert.equal(centers.length, expectedMs.length, `${name}: expected ${expectedMs.length} bursts, got ${JSON.stringify(centers)}`);
+    for (let i = 0; i < expectedMs.length; i++) {
+      const err = Math.abs(centers[i] - expectedMs[i]);
+      assert.ok(err <= tolMs, `${name} burst #${i}: got ${centers[i].toFixed(1)} ms vs expected ${expectedMs[i]} ms (err ${err.toFixed(1)} ms > ${tolMs} ms)`);
+    }
+  };
+  await checkSync('sync-full.mp4', r.full.buf, [265, 1225, 2065], 10);
+  await checkSync('sync-smart.mp4', r.smartCut.buf, [105, 1065, 1905], 20);
+  await checkSync('sync-join.mp4', r.joined.buf, [265, 1225, 1705, 2665], 20);
+});
+
+test('worker AudioEncoder faults fall back to FFmpeg AAC while preserving picture copy, and cancel leaves no stale state', async () => {
+  await ffmpeg('-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=2.2', '-c:a', 'pcm_s16le', at('fault-bgm.wav'));
+  const origFrames = await expected('closed264', [[0, END]]);
+
+  const r = await page.run(async () => {
+    const own = faulty();
+    try {
+      // Arm BEFORE own.open() so warmSound calibration runs under the fault harness (even on Linux where native AAC is absent).
+      own.fail('exporter', { fault: 'audio-encoder', mode: 'error', after: 0, skipProbes: 2 });
+      const [vid, bgm] = [await own.open(await bytes('closed264.mp4')), await own.open(await bytes('fault-bgm.wav'))];
+      try {
+        // 1. Copy + music with AudioEncoder configure error: MUST stay copied:true via FFmpeg AAC fallback.
+        const copyFallback = await vid.export({}, { sounds: [{ media: bgm, volume: 0.4 }], sink: 'memory' });
+        const copyBytes = Array.from(new Uint8Array(await copyFallback.file.arrayBuffer()));
+        await copyFallback.release();
+
+        // 2. Transcode + music with AudioEncoder async error: falls back to FFmpeg AAC cleanly.
+        own.fail('exporter', { fault: 'audio-encoder', mode: 'error', after: 1, skipProbes: 0 });
+        const transFallback = await vid.export({ brightness: 0.1 }, { sounds: [{ media: bgm, volume: 0.4 }], sink: 'memory' });
+        const transBytes = Array.from(new Uint8Array(await transFallback.file.arrayBuffer()));
+        await transFallback.release();
+
+        // 3. Cancel during copy + music export, then immediately export again on the normal engine.
+        const [vid2, bgm2] = [await load('closed264.mp4'), await load('fault-bgm.wav')];
+        try {
+          const beforeCancel = await storedFiles();
+          const ac = new AbortController();
+          const cancelPromise = vid2.export({}, {
+            sounds: [{ media: bgm2, volume: 0.4 }],
+            onProgress: () => ac.abort(),
+            signal: ac.signal,
+          });
+          ac.abort();
+          let cancelReason = null;
+          try {
+            const unexpected = await cancelPromise;
+            await unexpected.release();
+          } catch (err) {
+            cancelReason = err.reason ?? err.name;
+          }
+          const afterCancel = await storedFiles();
+
+          const afterReuse = await vid2.export({}, { sounds: [{ media: bgm2, volume: 0.4 }], sink: 'memory' });
+          const reuseBytes = Array.from(new Uint8Array(await afterReuse.file.arrayBuffer()));
+          await afterReuse.release();
+
+          return {
+            copyFallback: { copied: copyFallback.copied, sound: copyFallback.sound, soundBy: copyFallback.soundBy, fellBack: copyFallback.fellBack },
+            copyBytes,
+            transFallback: { copied: transFallback.copied, sound: transFallback.sound, soundBy: transFallback.soundBy, fellBack: transFallback.fellBack },
+            transBytes,
+            cancelReason,
+            leakedCount: afterCancel - beforeCancel,
+            afterReuse: { copied: afterReuse.copied, sound: afterReuse.sound, fellBack: afterReuse.fellBack },
+            reuseBytes,
+          };
+        } finally {
+          await vid2.close();
+          await bgm2.close();
+        }
+      } finally {
+        await vid.close();
+        await bgm.close();
+      }
+    } finally {
+      own.close();
+    }
+  });
+
+  assert.equal(r.copyFallback.copied, true, 'AudioEncoder fault must keep picture copy');
+  assert.equal(r.copyFallback.sound, 'encode');
+  assert.equal(r.copyFallback.soundBy, 'ffmpeg');
+  assert.ok(r.copyFallback.fellBack, 'AudioEncoder fault must record fellBack');
+  await writeFile(at('fault-copy.mp4'), Buffer.from(r.copyBytes));
+  await shows(at('fault-copy.mp4'), origFrames, 'fault fallback keeps verbatim pictures');
+  assert.equal((await ffmpeg('-xerror', '-i', at('fault-copy.mp4'), '-f', 'null', '-')).stderr.toString(), '');
+
+  assert.equal(r.transFallback.copied, false);
+  assert.equal(r.transFallback.sound, 'encode');
+  assert.equal(r.transFallback.soundBy, 'ffmpeg');
+  assert.ok(r.transFallback.fellBack);
+  await writeFile(at('fault-trans.mp4'), Buffer.from(r.transBytes));
+  assert.equal((await ffmpeg('-xerror', '-i', at('fault-trans.mp4'), '-f', 'null', '-')).stderr.toString(), '');
+
+  assert.equal(r.cancelReason, 'cancelled');
+  assert.equal(r.leakedCount, 0);
+  assert.deepEqual(r.afterReuse, { copied: true, sound: 'encode', fellBack: null });
+  await writeFile(at('fault-reuse.mp4'), Buffer.from(r.reuseBytes));
+  await shows(at('fault-reuse.mp4'), origFrames, 'post-cancel reuse keeps verbatim pictures');
 });

@@ -118,6 +118,7 @@ export class Engine {
   /** Loads FFmpeg ahead of the first file: `{ version, license }`. */
   async load() {
     if (this.closed) throw closed('engine');
+    if (this.prefer.encode !== 'ffmpeg') this.exporter.call('warmSound', { prefer: this.prefer }).catch(() => {});
     return this.screen.call('load');
   }
 
@@ -131,6 +132,7 @@ export class Engine {
     if (this.closed) throw closed('engine');
     const draws = info.video === null ? null : { stream: info.streams[info.video], prefer: this.prefer };
     this.player.call('load', { draws }).catch(() => {}); // so that the first play starts at once; an error shows then
+    if (this.prefer.encode !== 'ffmpeg') this.exporter.call('warmSound', { prefer: this.prefer }).catch(() => {});
     return new Media(this, ++this.last, blob, info, decodable, config);
   }
 
@@ -414,8 +416,8 @@ class Media {
    * possible; `copy: 'never'` encodes them all the same.
    * With `format: 'gif'` it is a GIF instead, which shows for ever and has no sound; `sounds` are left out. `longSide` (480)
    * limits its size and `fps` (12) says how many pictures a second it has; the options before are not for it.
-   * Gives `{ file, bytes, lengthUs, width, height, ms, copied, decodedBy, encodedBy, storedIn, fellBack, release }`,
-   * the two `By` null for pictures that are `copied`.
+   * Gives `{ file, bytes, lengthUs, width, height, ms, copied, sound, soundBy, decodedBy, encodedBy, storedIn, fellBack, release }`,
+   * `decodedBy` and `encodedBy` null for pictures that are `copied`, and `soundBy` (`'browser'`, `'ffmpeg'`, or null when sound is copied or absent).
    * `file` is good until a later export is done; `release()` removes it sooner. An export that fails or is
    * cancelled leaves nothing behind and takes nothing away. An engine makes one at a time.
    */

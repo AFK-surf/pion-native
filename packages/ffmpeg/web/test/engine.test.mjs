@@ -2521,7 +2521,7 @@ test('sound that changes its channels and its rate on the way', async () => {
   const cut = { parts: [{ startUs: S, endUs: 5 * S, speed: 2 }, { startUs: 6.5 * S, endUs: 7.5 * S }, { startUs: 2.5 * S, endUs: 3.5 * S }] };
   for (const name of ['sounds.ts', 'sounds-from-one.ts']) {
     const resampled = async (path) => {
-      const { stdout } = await ffmpeg('-i', path, '-ac', '1', '-ar', '48000', '-f', 'f32le', '-');
+      const { stdout } = await ffmpeg('-i', path, '-af', 'pan=mono|c0=c0', '-ar', '48000', '-f', 'f32le', '-');
       return new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + stdout.length));
     };
     const whole = await exported(name, `${name}.mp4`, {});

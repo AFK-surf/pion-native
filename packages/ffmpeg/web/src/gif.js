@@ -65,7 +65,7 @@ export async function makeGif(ff, { output, edit, size, overlays = [], signal, o
     await round((done) => SHARE + done * (1 - SHARE));
     gif.finish(total);
     onProgress?.(1);
-    return { memoryBytes: Math.max(peak, ff.memoryBytes), ...madeBy(from.inputs, null), lengthUs: total };
+    return { memoryBytes: Math.max(peak, ff.memoryBytes), ...madeBy(from.inputs, null), lengthUs: total, sound: 'none', soundBy: null };
   } finally {
     letGo();
     gif?.close();

@@ -19,7 +19,7 @@ env:
 
 jobs:
   main-reuse:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 1
     permissions:
@@ -36,15 +36,20 @@ jobs:
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       - id: apt
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: sh scripts/ci-apt.sh missing
 
       - id: reuse
         env:
           GH_TOKEN: ${{ github.token }}
           DEB_KEY: ${{ steps.apt.outputs.key }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_FORCE_MACOS: ${{ contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
         run: |
           out=$(mktemp)
           if GITHUB_OUTPUT="$out" timeout 40s python3 -B scripts/main_reuse.py; then
@@ -272,7 +277,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/c-suite-passed"
           tar -cf "$RUNNER_TEMP/passed.tar" -C "$RUNNER_TEMP/c-suite-passed" .
-          printf '%s\n' "$(git rev-parse 'HEAD^{tree}')" "$C_PASSED_KEY" "$CAS_KEY" "$GIT_KEY" > "$RUNNER_TEMP/reuse.txt"
+          SCOPE=$(python3 -B scripts/main_reuse.py --scope ci-linux)
+          printf '%s\n' "$(git rev-parse 'HEAD^{tree}')" "$C_PASSED_KEY" "$CAS_KEY" "$GIT_KEY" "$SCOPE" > "$RUNNER_TEMP/reuse.txt"
 
       - name: Keep the C suite passes
         if: "always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
@@ -496,7 +502,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/c-suite-passed"
           tar -cf "$RUNNER_TEMP/passed.tar" -C "$RUNNER_TEMP/c-suite-passed" .
-          printf '%s\n' "$(git rev-parse 'HEAD^{tree}')" "$C_PASSED_KEY" "$CAS_KEY" "$GIT_KEY" > "$RUNNER_TEMP/reuse.txt"
+          SCOPE=$(python3 -B scripts/main_reuse.py --scope ci-macos)
+          printf '%s\n' "$(git rev-parse 'HEAD^{tree}')" "$C_PASSED_KEY" "$CAS_KEY" "$GIT_KEY" "$SCOPE" > "$RUNNER_TEMP/reuse.txt"
 
       - name: Keep the C suite passes
         if: "always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
@@ -623,7 +630,13 @@ jobs:
           TAR_OUT=$(cygpath -u "$RUNNER_TEMP/passed.tar")
           mkdir -p "$PASSED"
           /usr/bin/tar -cf "$TAR_OUT" -C "$PASSED" .
-          printf '%s\n' "$(git rev-parse 'HEAD^{tree}')" "$C_PASSED_KEY" "" "" > "$(dirname "$TAR_OUT")/reuse.txt"
+          PY=$(command -v python || command -v python3)
+          SCOPE=$("$PY" -B scripts/main_reuse.py --scope ci-windows | tr -d '\r')
+          if [ -n "$SCOPE" ]; then
+            printf '%s\n' "$(git rev-parse 'HEAD^{tree}')" "$C_PASSED_KEY" "" "" "$SCOPE" > "$(dirname "$TAR_OUT")/reuse.txt"
+          else
+            printf '%s\n' "$(git rev-parse 'HEAD^{tree}')" "$C_PASSED_KEY" "" "" > "$(dirname "$TAR_OUT")/reuse.txt"
+          fi
 
       - name: Keep the C suite passes
         if: "always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"

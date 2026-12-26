@@ -11,14 +11,24 @@ on:
       - "packages/ffmpeg_player/**"
       - "packages/ffmpeg_stream/**"
       - "packages/ffmpeg_devices/**"
+      - "packages/audio_out/**"
+      - "packages/fs_ops/**"
       - ".github/workflows/ffmpeg-macos.yml"
+      - "!packages/ffmpeg/web/**"
+      - "!packages/ffmpeg/bench/**"
+      - "!**/*.md"
   pull_request:
     paths:
       - "packages/ffmpeg/**"
       - "packages/ffmpeg_player/**"
       - "packages/ffmpeg_stream/**"
       - "packages/ffmpeg_devices/**"
+      - "packages/audio_out/**"
+      - "packages/fs_ops/**"
       - ".github/workflows/ffmpeg-macos.yml"
+      - "!packages/ffmpeg/web/**"
+      - "!packages/ffmpeg/bench/**"
+      - "!**/*.md"
   workflow_dispatch:
 
 permissions:
@@ -30,13 +40,51 @@ concurrency:
 
 env:
   # Pinned AFK-surf/pion compiler revision (kept in step with ci.yml).
-  PION_REV: b0c6c09c006da5fcb7d11fd93f533542337ca038
+  PION_REV: cdb67f0a341e189b20d0e55d9bb7cae9140f30ed
   # Maximum allowed skipped C tests on macos-15 with bundled `macos-arm64 full`.
   # Failing when this grows prevents tests from silently disappearing.
   MAX_C_SKIPS: "7"
 
 jobs:
+  main-reuse:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      skip_macos: ${{ steps.reuse.outputs.skip_macos }}
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          out=$(mktemp)
+          if GITHUB_OUTPUT="$out" timeout 40s python3 -B scripts/main_reuse.py --workflow ffmpeg-macos; then
+            cat "$out" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job main-reuse duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::main-reuse took ${ELAPSED}s (target <= 60s, hard timeout 60s)"
+          fi
+
   macos:
+    needs: main-reuse
+    if: ${{ !cancelled() && (needs.main-reuse.result != 'success' || needs.main-reuse.outputs.skip_macos != 'true') }}
     name: FFmpeg on macOS ARM64
     runs-on: macos-15
     timeout-minutes: 3
@@ -129,19 +177,43 @@ jobs:
           toolchain-dir: ${{ runner.temp }}/pion-out
           self-test: version
           toolchain-sha256: |
-            linux-x86_64 a52c7c6f837974c71af2c58c68ddacc86de9c5b19bc29ce1ce842c8fccc25d51
-            darwin-arm64 f1e916b5ac6656c0dc75f18ca600de323d59a590124af22bd4808e526a22fba6
+            linux-x86_64 3f8474761f40df031f88d182cdbf3c877a73644ef5add49f222447f693e91382
+            darwin-arm64 a80de6df9828be23f0090190f1e401d8518688fa5ca6ce9fbb0f116d6bc88c87
+
+      - name: Set up pionc
+        run: |
+          set -eu
+          test -f "$PION_OUT/bin/pionc"
+          test -f "$PION_OUT/bin/qbe"
+          test -f "$PION_OUT/lib/libpionrt.a"
+          test -f "$PION_OUT/lib/libpionrt_simd.a"
+          test -d "$PION_OUT/std" || test -d "$PION_OUT/share/pion/std"
+          "$PION_OUT/bin/pionc" --version
+          {
+            echo "PIONC=$PION_OUT/bin/pionc"
+            echo "PION_QBE=$PION_OUT/bin/qbe"
+            echo "PION_RT_LIB=$PION_OUT/lib/libpionrt.a"
+            echo "PION_RT_SIMD_LIB=$PION_OUT/lib/libpionrt_simd.a"
+            echo "PION_SRC=$PION_OUT"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore Pion CAS
+        id: pion-cache
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        with:
+          mode: restore
+          pionc: ${{ env.PIONC }}
+          rt-lib: ${{ env.PION_RT_LIB }}
+          slot: macos
+          prefix: pion-native
+          refresh-hours: '4'
+          locks: pion.lock
+          cas-dir: ${{ runner.temp }}/pion-cas
+          git-dir: ${{ runner.temp }}/pion-git
 
       - name: Run Pion tests (ffmpeg, ffmpeg_player, ffmpeg_stream)
-        env:
-          PION_CACHE_DIR: ${{ runner.temp }}/pion-cache
         run: |
           set -euo pipefail
-          PIONC="$PION_OUT/bin/pionc"
-          if [ ! -x "$PIONC" ]; then
-            echo "FAIL: prebuilt pionc not found at $PIONC" >&2
-            exit 1
-          fi
           for pkg in packages/ffmpeg packages/ffmpeg_player packages/ffmpeg_stream; do
             T0=$(date +%s)
             echo "=== pionc test $pkg ==="
@@ -149,6 +221,36 @@ jobs:
             T1=$(date +%s)
             echo "$pkg took $((T1 - T0))s (total elapsed $((T1 - JOB_START_EPOCH))s)"
           done
+
+      - name: Verify missing system FFmpeg diagnostic
+        run: |
+          set -eu
+          for dir in /opt/homebrew/include /usr/local/include; do
+            [ ! -e "$dir/libavcodec/avcodec.h" ] || { echo "skipped: $dir has FFmpeg"; exit 0; }
+          done
+          if "$PIONC" build -o "$RUNNER_TEMP/ffmpeg-missing" packages/ffmpeg/e2e/net >"$RUNNER_TEMP/missing.out" 2>&1; then
+            echo "built without FFmpeg's headers"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/missing.out"
+          grep -q "macOS: brew install ffmpeg" "$RUNNER_TEMP/missing.out"
+
+      - name: Record reuse proof
+        if: "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        continue-on-error: true
+        timeout-minutes: 1
+        run: python3 -B scripts/main_reuse.py --scope ffmpeg-macos > "$RUNNER_TEMP/reuse.txt"
+
+      - name: Keep reuse proof
+        if: "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reuse-ffmpeg-macos-pr${{ github.event.pull_request.number }}
+          path: ${{ runner.temp }}/reuse.txt
+          retention-days: 7
+          overwrite: true
 
       - name: Check 60s duration target
         if: always()

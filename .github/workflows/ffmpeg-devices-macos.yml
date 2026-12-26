@@ -1,0 +1,144 @@
+# Reads the macOS screen and microphone through AVFoundation against the pinned bundled FFmpeg
+# (`packages/ffmpeg/bundled/prebuilt.tsv`, `macos-arm64 full`), without installing Homebrew's FFmpeg.
+name: ffmpeg-devices-macos
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/ffmpeg_devices/native/**"
+      - "packages/ffmpeg/native/pion_ffmpeg.c"
+      - "packages/ffmpeg/native/*.h"
+      - "packages/ffmpeg/bundled/fetch.sh"
+      - "packages/ffmpeg/bundled/prebuilt.tsv"
+      - ".github/workflows/ffmpeg-devices-macos.yml"
+      - "!packages/ffmpeg/native/*_test.h"
+      - "!packages/ffmpeg/native/pion_ffmpeg_fake.h"
+  pull_request:
+    paths:
+      - "packages/ffmpeg_devices/native/**"
+      - "packages/ffmpeg/native/pion_ffmpeg.c"
+      - "packages/ffmpeg/native/*.h"
+      - "packages/ffmpeg/bundled/fetch.sh"
+      - "packages/ffmpeg/bundled/prebuilt.tsv"
+      - ".github/workflows/ffmpeg-devices-macos.yml"
+      - "!packages/ffmpeg/native/*_test.h"
+      - "!packages/ffmpeg/native/pion_ffmpeg_fake.h"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ffmpeg-devices-macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  main-reuse:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      skip_macos: ${{ steps.reuse.outputs.skip_macos }}
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          out=$(mktemp)
+          if GITHUB_OUTPUT="$out" timeout 40s python3 -B scripts/main_reuse.py --workflow ffmpeg-devices-macos; then
+            cat "$out" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job main-reuse duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::main-reuse took ${ELAPSED}s (target <= 60s, hard timeout 60s)"
+          fi
+
+  devices-macos:
+    needs: main-reuse
+    if: ${{ !cancelled() && (needs.main-reuse.result != 'success' || needs.main-reuse.outputs.skip_macos != 'true') }}
+    name: Screen and microphone through AVFoundation
+    runs-on: macos-15
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch the pinned bundled FFmpeg
+        run: sh packages/ffmpeg/bundled/fetch.sh macos-arm64 full "$RUNNER_TEMP/ff"
+
+      - name: Compile
+        run: |
+          set -eu
+          FF="$RUNNER_TEMP/ff"
+          B="$RUNNER_TEMP/devices-build"
+          mkdir -p "$B"
+          A=packages/ffmpeg/native D=packages/ffmpeg_devices/native
+          FLAGS="-O2 -Wall -Wextra -Werror -I$FF/include"
+          clang -std=c11 $FLAGS -c "$A/pion_ffmpeg.c" -o "$B/ffmpeg.o" &
+          bridge=$!
+          clang -std=c11 $FLAGS -c "$D/pion_ffmpeg_devices.c" -o "$B/devices.o"
+          clang -std=c11 $FLAGS -c "$D/pion_ffmpeg_devices_test.c" -o "$B/test.o"
+          clang -fobjc-arc $FLAGS -c "$D/pion_ffmpeg_devices_mac.m" -o "$B/mac.o"
+          clang -fobjc-arc $FLAGS -c "$D/pion_ffmpeg_devices_test_mac.m" -o "$B/test_mac.o"
+          wait "$bridge"
+          clang "$B"/*.o -L"$FF/lib" -Wl,-rpath,"$FF/lib" \
+            -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil \
+            -framework AVFoundation -framework Accelerate -framework AppKit -framework CoreAudio -framework CoreGraphics -framework CoreMedia \
+            -framework CoreVideo -framework Foundation -framework QuartzCore -o "$RUNNER_TEMP/devices"
+          if otool -L "$RUNNER_TEMP/devices" | grep -E 'libav|libsw' | grep -v '@rpath/'; then
+            echo "FAIL: devices binary links an FFmpeg library outside @rpath" >&2
+            exit 1
+          fi
+
+      - name: Read the screen and the microphone
+        env:
+          PION_FFMPEG_DEVICES_REQUIRE: screen,sound
+          PION_FFMPEG_DEVICES_SECONDS: 6
+        run: '"$RUNNER_TEMP/devices"'
+
+      - name: Record reuse proof
+        if: "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        continue-on-error: true
+        timeout-minutes: 1
+        run: python3 -B scripts/main_reuse.py --scope ffmpeg-devices-macos > "$RUNNER_TEMP/reuse.txt"
+
+      - name: Keep reuse proof
+        if: "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reuse-ffmpeg-devices-macos-pr${{ github.event.pull_request.number }}
+          path: ${{ runner.temp }}/reuse.txt
+          retention-days: 7
+          overwrite: true
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job devices-macos duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::devices-macos took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi

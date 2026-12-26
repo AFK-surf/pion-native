@@ -607,7 +607,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - ASS 的时间精确到 10 毫秒，SubRip 和 WebVTT 精确到 1 毫秒。文字必须是 UTF-8（或者带字节顺序标记的 UTF-16），否则是 `InvalidData`。藏在画面数据里的隐藏字幕（closed captions）用 [`read_captions`](#隐藏字幕read_captions) 读。
 - **ASS 脚本的颜色**：从 FFmpeg 8 开始，如果脚本的 `[Script Info]` 里没有 `YCbCr Matrix: None`，`subtitles` 和 `ass` 会按「有限范围」给文字上色，在 RGBA 画面上也一样：白色变成 235，黑色变成 16。解决办法是在滤镜前面加 `format=yuv444p,`，或者把那一行写进脚本。SRT 文件不受影响。
 - **硬件编码**：`h264_videotoolbox`、`h264_mf` 之类和普通编码器一样接收画面。在 Windows 上，不写名字时会先试着打开一次 `h264_mf`，打不开就换成 `libopenh264`。在 Mac 上，芯片编不了的 H.264 会自动改用苹果的软件编码器，写了 `h264_videotoolbox` 也一样：宽或高超过 4096 时；机器没有编码芯片时（例如虚拟机）；芯片没有空位时，它同时只编大约 30 部片子，所有程序加在一起算。它慢一些，不认画质，只认码率。不想用它，就写 `options: [("allow_sw", "0")]`，这样的画面就会报错。HEVC 要写 `options: [("allow_sw", "1")]` 才会改用它，不写就是这个报错。只接收显存里画面的编码器（`h264_vaapi`），会由这个包把画面复制到系统默认的设备上；没有这样的设备时，`Writer::create` 失败。`h264_nvenc` 和 `hevc_nvenc`（8 位和 10 位）在 Tesla T4 上测过。VAAPI 编码还没有在真实设备上试过。
-- **硬件解码**：在 `ReadOptions` 里写 `hardware: ffmpeg::Hardware::Auto`，如果有 VideoToolbox、VAAPI、Direct3D 11 或 CUDA 设备，而且 FFmpeg 能用它解这条流，就交给它，否则用 FFmpeg 自己的解码器；`Reader::uses_hardware` 说明实际用的是哪种。
+- **硬件解码**：在 `ReadOptions` 里写 `hardware: ffmpeg::Hardware::Auto`，如果有 VideoToolbox、VAAPI、Direct3D 11 或 CUDA 设备，而且 FFmpeg 能用它解这条流，就交给它，否则用 FFmpeg 自己的解码器；`Reader::uses_hardware` 说明是不是芯片或显卡在解：用 FFmpeg 自己的解码器时是 `false`；Mac 上没有芯片能解 HEVC 时（例如在虚拟机里），VideoToolbox 会改用苹果的软件来解，这时也是 `false`。
   - 少数 H.264 和 HEVC 影片的流里写明要裁掉画面的左边或上边。在苹果系统上，这种影片用 FFmpeg 自己的解码器，因为 VideoToolbox 给出的画面裁错了位置。
   - 在 Mac 上，开放 GOP 的 H.264 每次跳转都要重开 VideoToolbox 解码器，以免旧参考画面弄坏新画面（1080p 约 46 毫秒、4K 约 146 毫秒）；软件解码跳得快得多（约 3.8 / 16 毫秒），需要拖动找画面时不要开 `hardware`。
   - 设备在影片中途出错时，FFmpeg 自己的解码器从上一个关键帧接手，一直用到影片结束：画面不缺也不重复，只是下一张要多等一会儿，相当于从那个关键帧重新解码过来。为此 `Reader` 会保留从上一个关键帧起的数据包，最多 64 MiB；两个关键帧之间超过这个量时，`Reader::read_frame` 会返回设备的错误。
@@ -636,7 +636,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **硬件端到端转码**：在 `Clip` 上写 `hardware: ffmpeg::Hardware::Auto`（或在 `transcode` 上写 `hardware=ffmpeg::Hardware::Auto`），并在 `VideoConfig.encoder` 写明硬件编码器——例如：
   - Mac：`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "hevc_videotoolbox" }), hardware=ffmpeg::Hardware::Auto)`
   - NVIDIA（Linux 上需用[系统里的 FFmpeg](#用系统里的-ffmpeg) `prebuilt = "none"`，自带的 Linux 包只含 VAAPI、不含 CUDA/NVENC）：`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width=1920, height=1080), encoder: "h264_nvenc", pixel_format: "nv12" }), hardware=ffmpeg::Hardware::Auto)`
-  解码器和编码器在同一张卡上、且没有用户滤镜、旋转、裁剪或色彩转换时，画面直接留在显存里不经过内存来回拷贝（NVIDIA 的 `scale_cuda` 与 Linux 的 `scale_vaapi` 也在显存内缩放；Mac 改尺寸时会取回内存走软缩放，保证像素偏移 `< 0.1 px`）。在 Mac（M5 Max）上开启 `Hardware::Auto` 可省 66%–95% 处理器时间：同尺寸 4K H.264 → 4K HEVC 耗时基本持平（1.04 倍），4K 10 位 HEVC 缩到 1080p H.264 反而快 1.75 倍，但 1080p H.264 缩到 720p H.264 因需取回内存软缩放，用时会多 41%（802 → 570 fps），因此默认仍为 `Hardware::Off`。硬件解码中途出错时自动无缝退回软解，成片帧数、时间戳和画面不变。`Transcoder::hardware()` 返回 `{ decode, scale, encode, zero_copy }`。
+  解码器和编码器在同一张卡上、且没有用户滤镜、旋转、裁剪或色彩转换时，画面直接留在显存里不经过内存来回拷贝（NVIDIA 的 `scale_cuda` 与 Linux 的 `scale_vaapi` 也在显存内缩放；Mac 改尺寸时会取回内存走软缩放，保证像素偏移 `< 0.1 px`）。在 Mac（M5 Max）上开启 `Hardware::Auto` 可省 66%–95% 处理器时间：同尺寸 4K H.264 → 4K HEVC 耗时基本持平（1.04 倍），4K 10 位 HEVC 缩到 1080p H.264 反而快 1.75 倍，但 1080p H.264 缩到 720p H.264 因需取回内存软缩放，用时会多 41%（802 → 570 fps），因此默认仍为 `Hardware::Off`。硬件解码中途出错时自动无缝退回软解，成片帧数、时间戳和画面不变。`Transcoder::hardware()` 返回 `{ decode, scale, encode, zero_copy }`。`decode` 和 `encode` 说的是实际由谁来做，和解码器、编码器叫什么名字无关：芯片做不了、改由苹果软件来做的，都是 `false`；Windows 上的 `h264_mf` 是微软的软件编码器，所以 `encode` 是 `false`。写 `options: [("hw_encoding", "1")]`，`h264_mf` 就用显卡来编，没有能用的显卡会报错；这一项还没有在有显卡的 Windows 上试过。
 - **选哪条流**：不写 `map` 时，和 `ffmpeg` 一样，选画面最大的视频和声道最多的声音。
 - **画质**：没写 `bit_rate`，也没写编码器的画质选项时，和 `ffmpeg` 一样用编码器自己的默认值。`mpeg4`、`libopenh264`，还有系统和显卡的编码器，默认值都是不管多大尺寸用同一个很小的码率；对它们，这里按尺寸和帧率给一个合适的码率，或者按画质来编（见 [H.264](#没有-x264-时的-h264)）。
 - **没有这个编码器**：没写 `encoder` 时，用 FFmpeg 给这种容器选的编码器；这份 FFmpeg 里没有它，就返回 `NoCodec`。自带的 FFmpeg 里没有容器默认的编码器时，会改用 H.264 和 AAC，例如用精简版写 Matroska 的声音。
@@ -671,7 +671,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 
 也就是说，文件是 x264 的 1.2～2.8 倍大，画质最多比它低 4 分，有时更好。`h264_videotoolbox` 是在 Apple 芯片的 Mac 上测的；Intel 的 Mac 不能按画质来编，会按尺寸和帧率给码率，这种情况没有测过。想自己定码率，就写 `VideoConfig.bit_rate`。想要文件最小，用 [AV1](bundled/README.md#av1)（英文）：`encoder: "libsvtav1"`，除了 `slim`，每一份里都有；你的程序可以是 GPL 的话，也可以用 x264。
 
-**画面最大能多大**：在 Mac 上，宽或高超过 4096 时，编码的不再是芯片，而是苹果的软件编码器，按码率来编，慢一些（试到 7680x4320）。在 Windows 上最大 8192x4320，竖着也行（在 Windows 11、Windows Server 2022 和 2025 上量的，更老的可能小一些）。在 Linux 上，还有系统不带编码器的 Windows 上，像素总数最多和 4096x2304 一样多，竖着也行。更大的，例如 Linux 上的 5K 录屏、8K 影片，会报错，并告诉你怎么办：先缩小，`filter="scale=3840:-2"`；或者改用 AV1，`encoder: "libsvtav1"`（`slim` 里没有）；或者用 x264，它没有这个限制，写 [`prebuilt = "gpl"`](#带哪一份-ffmpeg) 或者用[系统里的 FFmpeg](#用系统里的-ffmpeg)。太小的也不行：`libopenh264` 至少要 16x16；`h264_mf` 的宽和高都要超过 32，不够时，报错会叫你改用 `libopenh264`。
+**画面最大能多大**：在 Mac 上，宽或高超过 4096 时，编码的不再是芯片，而是苹果的软件编码器，按码率来编，慢一些（试到 7680x4320）。编成 HEVC 时，芯片收得下这么大的画面，写 `encoder: "hevc_videotoolbox"`：3 秒 5120x2880、每秒 60 张的画面，这样编用了 4 秒；用苹果的软件编成 H.264，用了 22 秒和 27 秒；用 x264 的默认设置，用了 15 秒和 14 秒（在一台同时忙着别的事的 M5 Pro 上各试两次）。在 Windows 上最大 8192x4320，竖着也行（在 Windows 11、Windows Server 2022 和 2025 上量的，更老的可能小一些）。在 Linux 上，还有系统不带编码器的 Windows 上，像素总数最多和 4096x2304 一样多，竖着也行。更大的，例如 Linux 上的 5K 录屏、8K 影片，会报错，并告诉你怎么办：先缩小，`filter="scale=3840:-2"`；或者改用 AV1，`encoder: "libsvtav1"`（`slim` 里没有）；或者用 x264，它没有这个限制，写 [`prebuilt = "gpl"`](#带哪一份-ffmpeg) 或者用[系统里的 FFmpeg](#用系统里的-ffmpeg)。太小的也不行：`libopenh264` 至少要 16x16；`h264_mf` 的宽和高都要超过 32，不够时，报错会叫你改用 `libopenh264`。
 
 ### 不重新编码的复制（`Remuxer`、`remux`）
 
@@ -1090,7 +1090,7 @@ while let Some(decoded) = r.read_decoded()? {
 r.close()?
 ```
 
-- **哪里能用**：macOS 和 iOS，走 VideoToolbox。iOS 上能编译，还没在真机上试过。其他系统上的画面、FFmpeg 自己解码的画面，还有流里写明要裁掉左边或上边的影片，给的都是 `Frame`，也就是 `read_frame` 那样的 RGBA。影片中途也可能从一种变成另一种，比如硬件出了错，所以两种都要处理。
+- **哪里能用**：macOS 和 iOS，走 VideoToolbox。iOS 上能编译，还没在真机上试过。其他系统上的画面、FFmpeg 自己解码的画面，还有流里写明要裁掉左边或上边的影片，给的都是 `Frame`，也就是 `read_frame` 那样的 RGBA。影片中途也可能从一种变成另一种，比如硬件出了错，所以两种都要处理。给的是哪一种，只看 `read_decoded`，别看 `Reader::uses_hardware`：Mac 上的虚拟机里解 HEVC 的是苹果的软件，给的也是 `Surface`。
 - **怎么摆正**：`Surface` 是影片里存的样子，手机拍的往往是躺着存的。显示时，`mirrored` 为真就先左右翻转，再顺时针转 `rotation` 度，缩放到 `shown_width` x `shown_height`（像素不是正方形的影片，比例也就对了）。这些交给图层或着色器做，几乎不花时间。`upright` 和 `hdr` 只管 RGBA：打开 `upright`，`Frame` 拿到就能显示，只剩 `Surface` 要自己转。
 - **颜色**就写在这个对象上，系统会去那里找（`kCVImageBufferTransferFunctionKey` 等，HDR 还写明画面有多亮），只有容器写了颜色的影片也一样；其中 HEVC 要 FFmpeg 8.1 或更新的版本，自带的就是。哪里都没写的按 BT.709，矩阵和转 RGBA 时用的一样。
 - **名额**：同时最多拿着 `surfaces` 张，这个数最大是 64。从 `read_decoded` 给出来到 `close`，每张都占一个，不管还有谁在用。拿满了，`read_decoded` 返回 `Other(SURFACES_HELD)`，不会悄悄换成 RGBA：关掉一张再调一次，什么都不会丢。排在这张画面后面的声音也要跟着等，所以请比「正在显示的加上备好的」多留一两张。

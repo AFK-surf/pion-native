@@ -343,8 +343,15 @@ test "hardware transcode and Transcoder::hardware" {
   let t_on = ok_or_panic(Transcoder::open([hw_clip], [output(out_on, config=ocfg)]), "open on")
   let _ = ok_or_panic(all_steps(t_on), "steps on")
   let hw_on = ok_or_panic(t_on.hardware(), "hw on")
-  if enc == "h264_videotoolbox" {
-    expect(hw_on.decode && hw_on.encode && hw_on.zero_copy && !hw_on.scale, "videotoolbox zero-copy")
+  expect(hw_on.encode == hw_off.encode, "who encodes does not depend on who decodes")
+  if enc == "h264_videotoolbox" { // a virtual machine may have no chip for either
+    let r = ok_or_panic(Reader::open(from, ReadOptions::{ ..read_options(), hardware: Hardware::Auto }), "reader")
+    let _ = ok_or_panic(r.read_frame(), "picture")
+    expect(hw_on.decode == r.uses_hardware() && !hw_on.scale, "decoded as for a reader")
+    ok_or_panic(r.close(), "close reader")
+    expect(hw_on.zero_copy == (hw_on.decode && hw_on.encode), "videotoolbox zero-copy")
+  } else {
+    expect(!hw_on.encode && !hw_on.zero_copy, "software encodes")
   }
   ok_or_panic(t_on.close(), "close on")
 

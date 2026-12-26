@@ -9392,6 +9392,27 @@ static void test_local_only(void) {
     printf("ok files that would connect%s\n", scripts ? " or run" : "");
 }
 
+#if defined(__APPLE__) && TARGET_OS_OSX
+#include <VideoToolbox/VideoToolbox.h>
+#include <dlfcn.h>
+
+// Whether the chip of this Mac decodes films of a codec at all, by the word of the system. FFmpeg's libraries have VideoToolbox
+// loaded.
+static int vt_decodes(CMVideoCodecType codec) {
+    __typeof__(&VTIsHardwareDecodeSupported) asked;
+    void *found = dlsym(RTLD_DEFAULT, "VTIsHardwareDecodeSupported");
+    CHECK(found != NULL);
+    memcpy(&asked, &found, sizeof(asked));
+    return asked(codec) ? 1 : 0;
+}
+
+// Whether this is a Mac without a chip for H.264, or with `hevc` for HEVC, as a virtual one is. It has the device all the same:
+// that takes no H.264 then, and has Apple's software decode HEVC.
+static int lacks_chip(int hevc) { return !vt_decodes(hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264); }
+#else
+#define lacks_chip(hevc) 0
+#endif
+
 #include "pion_ffmpeg_bsf_test.h"
 #include "pion_ffmpeg_surface_test.h"
 #include "pion_ffmpeg_captions_test.h"
@@ -9404,11 +9425,11 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_streams_test.h"
 #include "pion_ffmpeg_tag_test.h"
 #include "pion_ffmpeg_display_test.h"
-#include "pion_ffmpeg_hw_tc_test.h"
 #include "pion_ffmpeg_packets_test.h"
 #include "pion_ffmpeg_av1_test.h"
 #include "pion_ffmpeg_opengop_test.h"
 #include "pion_ffmpeg_transcode_test.h"
+#include "pion_ffmpeg_hw_tc_test.h"
 #include "pion_ffmpeg_why_test.h"
 #include "pion_ffmpeg_crew_test.h"
 #include "pion_ffmpeg_rgba_test.h"
@@ -10278,6 +10299,10 @@ static const test_t TESTS[] = {
     {test_display_matrix, "display matrix", 0},
     {test_fonts, "fonts", 0},
     {test_transcode_hardware, "transcode hardware", 0},
+    {test_who_encodes, "who encodes", 0},
+#if defined(__APPLE__) && TARGET_OS_OSX
+    {test_who_decodes, "who decodes", 0},
+#endif
 #if defined(PION_FFMPEG_TESTING)
     {test_signs, "signs", ONE_THREAD},
 #endif

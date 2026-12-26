@@ -192,7 +192,7 @@ static int32_t bsf_parse(const char *text, int most, bsf_chain_t **out) {
     return st;
 }
 
-// Reads the beginning of a sequence parameter set, without its `00 00 03`.
+// Reads the beginning of a sequence parameter set, without the 3 of its `00 00 03`.
 typedef struct bsf_bits {
     uint8_t at[1024];
     int n, pos; // bits
@@ -221,8 +221,11 @@ static uint32_t bsf_ue(bsf_bits_t *b) { // `se` takes the same bits
 
 static void bsf_load(bsf_bits_t *b, const uint8_t *p, size_t n) {
     int zeros = 0;
-    memset(b, 0, sizeof(*b));
+    b->n = b->pos = b->short_ = 0;
     for (size_t i = 0; i < n && b->n < (int)sizeof(b->at); i++) {
+        if (zeros >= 2 && p[i] < 3) {
+            break; // the next start code
+        }
         if (zeros >= 2 && p[i] == 3) {
             zeros = 0;
             continue;
@@ -233,21 +236,24 @@ static void bsf_load(bsf_bits_t *b, const uint8_t *p, size_t n) {
     b->n *= 8;
 }
 
-// Both: how large the coded picture is and what is cut off, in units of the chroma.
-static int bsf_cut(bsf_bits_t *b, uint32_t w, uint32_t h, uint32_t unit_x, uint32_t unit_y, int64_t size[2]) {
+// Both: how large the coded picture is and what is cut off, in units of the chroma. `shown`: how wide and how high the
+// rest is, and how far from the left and from the top it begins.
+static int bsf_cut(bsf_bits_t *b, uint32_t w, uint32_t h, uint32_t unit_x, uint32_t unit_y, int64_t shown[4]) {
     int64_t cut[4] = {0, 0, 0, 0};
     if (bsf_u(b, 1)) {
         for (int i = 0; i < 4; i++) {
             cut[i] = bsf_ue(b);
         }
     }
-    size[0] = (int64_t)w - (cut[0] + cut[1]) * unit_x;
-    size[1] = (int64_t)h - (cut[2] + cut[3]) * unit_y;
-    return !b->short_ && w <= 65536 && h <= 65536 && size[0] > 0 && size[1] > 0;
+    shown[0] = (int64_t)w - (cut[0] + cut[1]) * unit_x;
+    shown[1] = (int64_t)h - (cut[2] + cut[3]) * unit_y;
+    shown[2] = cut[0] * unit_x;
+    shown[3] = cut[2] * unit_y;
+    return !b->short_ && w <= 65536 && h <= 65536 && shown[0] > 0 && shown[1] > 0;
 }
 
 // ITU-T H.264, 7.3.2.1.1.
-static int bsf_h264_size(bsf_bits_t *b, int64_t size[2]) {
+static int bsf_h264_shown(bsf_bits_t *b, int64_t shown[4]) {
     static const uint8_t HIGH[] = {100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135};
     bsf_u(b, 8);
     uint32_t profile = bsf_u(b, 8), chroma = 1, separate = 0;
@@ -290,11 +296,11 @@ static int bsf_h264_size(bsf_bits_t *b, int64_t size[2]) {
     }
     int grey = chroma == 0 || separate;
     return bsf_cut(b, (w + 1) * 16, (h + 1) * 16 * (2 - frames), !grey && chroma < 3 ? 2 : 1,
-                   (!grey && chroma < 2 ? 2 : 1) * (2 - frames), size);
+                   (!grey && chroma < 2 ? 2 : 1) * (2 - frames), shown);
 }
 
 // ITU-T H.265, 7.3.2.2.1.
-static int bsf_hevc_size(bsf_bits_t *b, int64_t size[2]) {
+static int bsf_hevc_shown(bsf_bits_t *b, int64_t shown[4]) {
     bsf_u(b, 16 + 4);
     uint32_t layers = bsf_u(b, 3), there[8];
     bsf_u(b, 1);
@@ -314,51 +320,98 @@ static int bsf_hevc_size(bsf_bits_t *b, int64_t size[2]) {
     uint32_t separate = chroma == 3 ? bsf_u(b, 1) : 0;
     uint32_t w = bsf_ue(b), h = bsf_ue(b);
     int grey = chroma == 0 || separate;
-    return chroma <= 3 && bsf_cut(b, w, h, !grey && chroma < 3 ? 2 : 1, !grey && chroma < 2 ? 2 : 1, size);
+    return chroma <= 3 && bsf_cut(b, w, h, !grey && chroma < 3 ? 2 : 1, !grey && chroma < 2 ? 2 : 1, shown);
 }
 
-// How large the pictures are that a decoder gives, by the codec headers of `par`.
-static int bsf_size(const AVCodecParameters *par, int64_t size[2]) {
-    int hevc = par->codec_id == AV_CODEC_ID_HEVC;
-    const uint8_t *p = par->extradata, *end = p + (p != NULL ? par->extradata_size : 0);
-    size_t head = hevc ? 23 : 6; // of `hvcC` and `avcC`, up to the first length (HEVC: the first kind)
-    int boxed = end - p > (ptrdiff_t)head && p[0] == 1, kinds = boxed ? hevc ? p[22] : 1 : 0, sets = boxed && !hevc ? p[5] & 31 : 0;
-    bsf_bits_t b;
-    if (p == NULL) {
-        return 0;
-    }
-    if (boxed) {
-        p += head;
-        for (; kinds > 0; kinds--) {
-            if (hevc) {
-                if (end - p < 3) {
-                    return 0;
-                }
-                sets = AV_RB16(p + 1);
-                p += 3;
+// What is shown of the coded picture (`shown` as in `bsf_cut`), by the first sequence parameter set of the `n` bytes at `p`
+// that makes sense; with `inside` by the first that has it begin inside, since there may be several, and only the slices
+// say which one counts. 0 = there is none before the first slice. `prefix`: how many bytes of length are before each unit,
+// 0 = there are start codes.
+static int bsf_shown(int hevc, int prefix, const uint8_t *p, int64_t n, int inside, int64_t shown[4]) {
+    const uint8_t *end = p + n;
+    for (int64_t len = 0; end - p > prefix + 1; p += len) {
+        if (prefix > 0) {
+            len = 0;
+            for (int i = 0; i < prefix; i++) {
+                len = len << 8 | *p++;
             }
-            for (; sets > 0; sets--) {
-                if (end - p < 2 || end - p - 2 < AV_RB16(p)) {
-                    return 0;
-                }
-                int n = AV_RB16(p);
-                p += 2;
-                if (n > 0 && (hevc ? (p[0] >> 1 & 63) == 33 : (p[0] & 31) == 7)) {
-                    bsf_load(&b, p, (size_t)n);
-                    return hevc ? bsf_hevc_size(&b, size) : bsf_h264_size(&b, size);
-                }
-                p += n;
+            if (len > end - p) {
+                return 0;
+            }
+        } else {
+            while (end - p > 4 && AV_RB24(p) != 1) {
+                p++;
+            }
+            if (end - p <= 4) {
+                return 0;
+            }
+            p += 3;
+        }
+        int64_t size = prefix > 0 ? len : end - p; // with start codes what follows too
+        if (size < 2) {
+            continue;
+        }
+        int kind = hevc ? AV_RB16(p) >> 3 & 0xfff : p[0] & 31; // HEVC: with the layer, 0 for what everybody shows
+        if (kind == (hevc ? 33 << 6 : 7)) {
+            bsf_bits_t b;
+            bsf_load(&b, p, (size_t)size);
+            if ((hevc ? bsf_hevc_shown(&b, shown) : bsf_h264_shown(&b, shown)) && (!inside || shown[2] > 0 || shown[3] > 0)) {
+                return 1;
             }
         }
-        return 0;
-    }
-    for (; end - p > 4; p++) {
-        if (p[0] == 0 && p[1] == 0 && p[2] == 1 && (hevc ? (p[3] >> 1 & 63) == 33 : (p[3] & 31) == 7)) {
-            bsf_load(&b, p + 3, (size_t)(end - p - 3)); // more than it: nothing here reads to its end
-            return hevc ? bsf_hevc_size(&b, size) : bsf_h264_size(&b, size);
+        if (hevc ? kind < 32 << 6 : kind >= 1 && kind <= 5) {
+            return 0;
         }
     }
     return 0;
+}
+
+// The same by a codec header of `n` bytes, in the form of MP4 (`avcC`, `hvcC`) or with start codes.
+static int bsf_header_shown(int hevc, const uint8_t *p, int64_t n, int inside, int64_t shown[4]) {
+    int64_t head = hevc ? 23 : 6; // up to the first length (HEVC: the first kind)
+    if (p == NULL || n <= head || (hevc ? p[0] == 0 && p[1] == 0 && p[2] <= 1 : p[0] != 1)) { // as in `unit_prefix`
+        return p != NULL && bsf_shown(hevc, 0, p, n, inside, shown);
+    }
+    const uint8_t *end = p + n;
+    int kinds = hevc ? p[22] : 1, sets = hevc ? 0 : p[5] & 31;
+    p += head;
+    for (; kinds > 0; kinds--) {
+        if (hevc) {
+            if (end - p < 3) {
+                return 0;
+            }
+            sets = AV_RB16(p + 1);
+            p += 3;
+        }
+        for (; sets > 0; sets--) {
+            if (end - p < 2 || end - p - 2 < AV_RB16(p)) {
+                return 0;
+            }
+            int len = 2 + AV_RB16(p);
+            if (bsf_shown(hevc, 2, p, len, inside, shown)) {
+                return 1;
+            }
+            p += len;
+        }
+    }
+    return 0;
+}
+
+// Whether what is shown begins inside the coded picture, since the stream cuts something off at the left or at the top:
+// by any of the headers that `pkt` brings, or with NULL of those of the stream.
+static int begins_inside(const AVCodecParameters *par, const AVPacket *pkt) {
+    int hevc = par->codec_id == AV_CODEC_ID_HEVC;
+    int64_t shown[4];
+    if (!hevc && par->codec_id != AV_CODEC_ID_H264) {
+        return 0;
+    }
+    if (pkt == NULL) {
+        return bsf_header_shown(hevc, par->extradata, par->extradata_size, 1, shown);
+    }
+    size_t n = 0;
+    const uint8_t *head = av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, &n);
+    return (pkt->size > 0 && bsf_shown(hevc, unit_prefix(par), pkt->data, pkt->size, 1, shown)) ||
+           bsf_header_shown(hevc, head, (int64_t)n, 1, shown);
 }
 
 // What a `*_metadata` filter writes into the stream, for the container to say too: FFmpeg leaves that as it was, and
@@ -419,13 +472,13 @@ static int32_t bsf_labels(bsf_chain_t *c, const AVBSFContext *f) {
     static const char *const SIZES[] = {"crop_left", "crop_right", "crop_top", "crop_bottom", "width", "height"};
     for (int i = 0; h26x && i < 6; i++) {
         if (bsf_number(f, SIZES[i], &v)) {
-            int64_t size[2];
-            if (!bsf_size(par, size)) {
+            int64_t shown[4]; // it is of H.264 or HEVC
+            if (!bsf_header_shown(par->codec_id == AV_CODEC_ID_HEVC, par->extradata, par->extradata_size, 0, shown)) {
                 return bsf_says(PION_FFMPEG_E_BSF_STREAM,
                                 "the bitstream filter %s cannot crop this stream: its headers do not say how large it is", f->filter->name);
             }
-            par->width = (int)size[0];
-            par->height = (int)size[1];
+            par->width = (int)shown[0];
+            par->height = (int)shown[1];
             break;
         }
     }

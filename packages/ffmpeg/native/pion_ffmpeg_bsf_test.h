@@ -1,7 +1,7 @@
 // Tests of `pion_ffmpeg_bsf.h`. A part of `pion_ffmpeg_test.c`, included once, behind its helpers.
 //
-// Three pictures of FFmpeg's `testsrc2`, 60x50 out of 64x64 and 64x56, made with x264 and x265: FFmpeg itself has no encoder for
-// these two. The H.264 has one SEI message of its own.
+// Three pictures of FFmpeg's `testsrc2`, 60x50 out of 64x64, made with x264 and x265: FFmpeg itself has no encoder for these
+// two. The H.264 has one SEI message of its own. No smaller HEVC: of 64x56 VideoToolbox makes other colours than FFmpeg.
 #include <libavutil/time.h>
 
 static const char TINY_H264[] =
@@ -11,11 +11,16 @@ static const char TINY_H264[] =
     "da3150669e89778c5c64d5aa37feb1cb6e2e645e0b7e4d3d11ec732287d19aa200b8351fb75dffc1000001060513086f3693b7b34f2c9653"
     "21492feee5b86869008000000001419a3b119f7b4000000001419a57e10c994c233f7b41";
 static const char TINY_HEVC[] =
-    "0000000140010c01ffff01600000030090000003000003001e9680900000000142010101600000030090000003000003001ea020839dc996"
-    "5ab932bc05a02000000300200000030321000000014401c173d0890000012801af0618fc05ae40419b1fe2448a3c00740971aa35a4ff7674"
-    "3493c23800590fb67989cdbca881c08b6da2d52b1c73d74c47908adfb8d6408a8ff78b8a4af25c5b78ff8c904668b57c6a2ef31f6a9ec6a8"
-    "89aa807f27a64236a36a8dab3a63032ce295c1f18844b2d41ea8197ac98ff2ff38a172da6e62bdece7b8e06fde418a625f603a0000000102"
-    "01d0097e10c60c30faff64000000010201d011ffd443060c10faff64";
+    "0000000140010c01ffff01600000030090000003000003001eba02400000000142010101600000030090000003000003001ea02081077119"
+    "6ea4932bc05a020000030002000003003210000000014401c171a1120000012801af0418da58fb133856e57230aa7145da778cab8d748b50"
+    "e0cb060c59aeb6f85bf0680f2c38cd6691d5d750bdd0286c9d5153a361b5d0c351d0ba191bef3ed119791f6801e0f1afe8531e1b6246a1a2"
+    "78abfbce4e853a8f197b75723785b16da419c775499e839d75bf2c9100720ea39945367d7feb1452f67fee13914dbd140030d087f8acf381"
+    "99ceadd7a3f4589a7dab81181bcf87178e9b5c783d3c0464581ec2ccf8931fd8734da7d1f50ca594190bad9780eacbb89061fc7040101aeb"
+    "ee2db43796bb2cf2ae2e07f122e60789fbe8d8005e0ea7141af84d5ea9acb1e4865943b8ff1ae542e54616b11e41f99af6e4c0af0f2244b2"
+    "7f6d626eeb2fcd767202b93e4aa41a34ef4805dbc2cba62356e3d0ca1794cd72a206de8be400ac3ec05c6a9bc6c3a07336b6d91bcf5e3b5d"
+    "799e3a4e26137961b686069415506b71940c462c1521caa7bd181afdada936d2f6dd1bba4c5717eb238458f2c1f47c100c42be3ef7cde719"
+    "50aa867c927b1040d9e2c928c16e8a935d247aff9273c9ee839c725d8c7a13532d336d79995788cef2ff000000010201d0097e111826c0d3"
+    "dd7b30f20a8f18000000010201d011ff84318264d68c11672fd068";
 
 #include <libavcodec/bsf.h>
 
@@ -582,7 +587,6 @@ static void test_bsf_labels(void) {
     char from[512], to[512];
     for (int hevc = 0; hevc < 2; hevc++) {
         const char *name = hevc ? "hevc_metadata" : "h264_metadata";
-        int coded = hevc ? 56 : 64; // lines
         char colours[160], range[96], cropped[96], one[96], wide[96], both[160], twice[200];
         snprintf(colours, sizeof(colours), "%s=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9:video_full_range_flag=1", name);
         snprintf(range, sizeof(range), "%s=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1", name);
@@ -593,8 +597,8 @@ static void test_bsf_labels(void) {
         snprintf(twice, sizeof(twice), "%s=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9,%s=colour_primaries=1:transfer_characteristics=1", name, name);
         const label_t labels[] = {
             {colours, 9, 16, 9, AVCOL_RANGE_JPEG, 60, 50, 1, 1}, {range, 1, 1, 1, AVCOL_RANGE_MPEG, 60, 50, 1, 1},
-            {cropped, 2, 2, 2, -1, 40, coded - 24, 1, 1},                {one, 2, 2, 2, -1, 60, 40, 1, 1},
-            {wide, 2, 2, 2, -1, 60, 50, 4, 3},                   {both, 2, 2, 2, -1, 64, coded, 2, 1},
+            {cropped, 2, 2, 2, -1, 40, 40, 1, 1},                {one, 2, 2, 2, -1, 60, 40, 1, 1},
+            {wide, 2, 2, 2, -1, 60, 50, 4, 3},                   {both, 2, 2, 2, -1, 64, 64, 2, 1},
             {twice, 1, 1, 9, AVCOL_RANGE_MPEG, 60, 50, 1, 1},
         };
         make_tiny(at(from, "tiny.mp4"), hevc, 1, 0, 12800);
@@ -632,6 +636,265 @@ static void test_bsf_labels(void) {
     avcodec_parameters_free(&par);
     printf("ok bitstream filter labels\n");
 }
+
+#if defined(PION_FFMPEG_TESTING)
+// All pictures of a film that has only a few, how large they were to be, and whether its reader had a device at first and
+// at the end.
+enum { GROUPS = 4, SHOWN = 3 * GROUPS }; // fewer packets FFmpeg would not take for an MPEG-TS
+typedef struct seen {
+    int n, w[2 * SHOWN], h[2 * SHOWN], said_w, said_h, first, last;
+    uint8_t *rgba[2 * SHOWN];
+} seen_t;
+
+static void look_at(const char *path, int device, int threads, seen_t *s) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, threads}, info[15], got = 0;
+    char codec[PION_FFMPEG_NAME_CAP], format[PION_FFMPEG_NAME_CAP];
+    cfg[PION_FFMPEG_RCFG_HARDWARE] = device;
+    memset(s, 0, sizeof(*s));
+    if (device) {
+        pion_ffmpeg_test_device_fails(1 << 30, -1, 0); // a pretended one, if there is no other
+    }
+    int64_t h = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(h > 0);
+    EQ(pion_ffmpeg_reader_stream(h, 0, info, codec, format), 0);
+    s->said_w = (int)info[1];
+    s->said_h = (int)info[2];
+    s->first = pion_ffmpeg_test_has_device(h);
+    while (s->n < 2 * SHOWN && (got = pion_ffmpeg_reader_next(h, &s->rgba[s->n], info)) > 0) {
+        s->w[s->n] = (int)info[3];
+        s->h[s->n] = (int)info[4];
+        EQ(got, info[3] * info[4] * 4);
+        s->n++;
+    }
+    s->last = pion_ffmpeg_test_has_device(h);
+    EQ(s->n == 2 * SHOWN ? pion_ffmpeg_reader_next(h, &(uint8_t *){NULL}, info) : got, 0); // and no more
+    pion_ffmpeg_test_device_fails(-1, -1, 0);
+    EQ(pion_ffmpeg_reader_close(h), 0);
+}
+
+static void unsee(seen_t *s) {
+    for (int i = 0; i < s->n; i++) {
+        pion_ffmpeg_free(s->rgba[i]);
+    }
+}
+
+// Picture `at` of `s` is picture `of` of `whole` without the edges `cut`: left, right, top, bottom. Four pixels at each
+// edge are not compared: into their colours goes what lies beyond it, which only `whole` has.
+static void is_part(const seen_t *s, int at, const seen_t *whole, int of, const int cut[4]) {
+    int w = whole->w[of] - cut[0] - cut[1], h = whole->h[of] - cut[2] - cut[3];
+    EQ(s->w[at], w);
+    EQ(s->h[at], h);
+    for (int y = 4; y < h - 4; y++) {
+        const uint8_t *is = s->rgba[at] + (y * w + 4) * 4;
+        const uint8_t *want = whole->rgba[of] + ((y + cut[2]) * whole->w[of] + cut[0] + 4) * 4;
+        CHECK(memcmp(is, want, (size_t)(w - 8) * 4) == 0);
+    }
+}
+
+static void cut_edges(const char *from, const char *to, int hevc, const int cut[4]) {
+    char filter[128];
+    snprintf(filter, sizeof(filter), "%s_metadata=crop_left=%d:crop_right=%d:crop_top=%d:crop_bottom=%d", hevc ? "hevc" : "h264",
+             cut[0], cut[1], cut[2], cut[3]);
+    EQ(copy_with(from, to, PION_FFMPEG_COPY_ALL, "v", filter), 0);
+}
+
+// A film may bring several sequence parameter sets, and its slices say which one counts. These are number 1, which none of
+// them asks for, and cut nothing off.
+static const uint8_t SPARE_H264[] = {0x67, 0x64, 0x00, 0x0a, 0x4b, 0x2d, 0x08, 0x4c, 0x80};
+static const uint8_t SPARE_HEVC[] = {0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+                                     0x00, 0x03, 0x00, 0x1e, 0x48, 0x08, 0x20, 0x41, 0x65, 0xae, 0xaf, 0x08, 0x20};
+
+// The MP4 `from` as another one, with a spare set in front of its own; of HEVC one for `layer`.
+static void add_spare(const char *from, const char *to, int hevc, int layer) {
+    AVFormatContext *in = NULL, *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_open_input(&in, from, NULL, NULL) >= 0);
+    CHECK(avformat_alloc_output_context2(&out, NULL, NULL, to) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[0]->codecpar) >= 0);
+    st->codecpar->codec_tag = 0;
+    st->time_base = in->streams[0]->time_base;
+    const uint8_t *was = st->codecpar->extradata, *unit = hevc ? SPARE_HEVC : SPARE_H264;
+    int n = hevc ? sizeof(SPARE_HEVC) : sizeof(SPARE_H264), at = hevc ? 23 : 6, count = at - 1;
+    if (hevc) { // behind the VPS, without which FFmpeg 5.1 reads no other set
+        CHECK((was[at] & 63) == 32 && AV_RB16(was + at + 1) == 1);
+        at += 5 + AV_RB16(was + at + 3);
+    }
+    int size = at;
+    uint8_t *head = av_mallocz((size_t)(st->codecpar->extradata_size + n + 5 + AV_INPUT_BUFFER_PADDING_SIZE));
+    CHECK(head != NULL && was[0] == 1 && st->codecpar->extradata_size > at);
+    memcpy(head, was, (size_t)at);
+    head[count]++; // `avcC`: how many sets, `hvcC`: how many kinds of them
+    if (hevc) {
+        head[size] = 33;
+        head[size + 2] = 1;
+        size += 3;
+    }
+    head[size + 1] = (uint8_t)n;
+    memcpy(head + size + 2, unit, (size_t)n);
+    head[size + 3] = (uint8_t)(head[size + 3] | layer << 3);
+    size += 2 + n;
+    memcpy(head + size, was + at, (size_t)(st->codecpar->extradata_size - at));
+    av_freep(&st->codecpar->extradata);
+    st->codecpar->extradata = head;
+    st->codecpar->extradata_size += size - at;
+    CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    while (av_read_frame(in, pkt) >= 0) {
+        av_packet_rescale_ts(pkt, in->streams[0]->time_base, st->time_base);
+        pkt->pos = -1;
+        CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+}
+
+// H.264 `a` and behind it `b`, as FLV: there the header of `b` is a packet of its own, and in the stream is only a spare one.
+static void join_as_flv(const char *to, const char *a, const char *b) {
+    AVFormatContext *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, NULL, to) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL);
+    for (int i = 0, n = 0; i < 2; i++) {
+        AVFormatContext *in = NULL;
+        CHECK(avformat_open_input(&in, i == 0 ? a : b, NULL, NULL) >= 0);
+        const AVCodecParameters *par = in->streams[0]->codecpar;
+        if (i == 0) {
+            CHECK(avcodec_parameters_copy(st->codecpar, par) >= 0);
+            st->codecpar->codec_tag = 0;
+            CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+        }
+        for (int first = i; av_read_frame(in, pkt) >= 0; first = 0) {
+            if (first) {
+                uint8_t *head = av_packet_new_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, (size_t)par->extradata_size);
+                CHECK(head != NULL);
+                memcpy(head, par->extradata, (size_t)par->extradata_size);
+                int size = pkt->size, more = 4 + (int)sizeof(SPARE_H264);
+                CHECK(av_grow_packet(pkt, more) >= 0);
+                memmove(pkt->data + more, pkt->data, (size_t)size);
+                AV_WB32(pkt->data, sizeof(SPARE_H264));
+                memcpy(pkt->data + 4, SPARE_H264, sizeof(SPARE_H264));
+            }
+            pkt->pts = pkt->dts = av_rescale_q(n++, (AVRational){1, 25}, st->time_base);
+            pkt->duration = av_rescale_q(1, (AVRational){1, 25}, st->time_base);
+            pkt->pos = -1;
+            CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        }
+        avformat_close_input(&in);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    av_packet_free(&pkt);
+}
+
+static void join_bytes(const char *to, const char *a, const char *b) {
+    FILE *f = fopen(to, "wb");
+    CHECK(f != NULL);
+    for (int i = 0; i < 2; i++) {
+        int64_t len = 0;
+        uint8_t *bytes = slurp(i == 0 ? a : b, &len);
+        CHECK(fwrite(bytes, 1, (size_t)len, f) == (size_t)len);
+        free(bytes);
+    }
+    CHECK(fclose(f) == 0);
+}
+
+// H.264 and HEVC may tell to leave out some of the coded picture, not only at the right and at the bottom. All of it is
+// left out, by a device too, and one that begins at the corner all the same gets no such film, or not from there on
+// where that changes on the way.
+static void test_cut_edges(void) {
+    static const int none[4] = {0, 0, 0, 0}, inside[4] = {6, 10, 4, 8};
+    static const int cuts[][4] = {{0, 4, 0, 14}, {2, 0, 0, 0}, {34, 0, 0, 0}, {0, 0, 2, 0}, {0, 0, 14, 10}, {6, 10, 4, 8}};
+    char tiny[512], whole[512], cut[512], joined[512];
+    for (int hevc = 0; hevc < 2; hevc++) {
+        make_tiny(at(tiny, "tiny.mp4"), hevc, GROUPS, 0, 12800);
+        for (int ts = 0; ts < 2; ts++) { // where the headers are before each keyframe
+            cut_edges(tiny, at(whole, ts ? "whole.ts" : "whole.mp4"), hevc, none);
+            at(cut, ts ? "cut.ts" : "cut.mp4");
+            seen_t all, s;
+            look_at(whole, 0, 1, &all);
+            EQ(all.n, SHOWN);
+            EQ(all.w[0], 64);
+            EQ(all.h[0], 64);
+            look_at(whole, 1, 1, &s);
+            int kind = s.first;
+            CHECK(kind != 0 && s.last == kind);
+            EQ(s.n, SHOWN);
+            for (int i = 0; i < SHOWN; i++) {
+                is_part(&s, i, &all, i, none);
+            }
+            unsee(&s);
+            for (size_t c = 0; c < sizeof(cuts) / sizeof(cuts[0]); c++) {
+                cut_edges(tiny, cut, hevc, cuts[c]);
+                for (int device = 0; device < 2; device++) {
+                    look_at(cut, device, 1, &s);
+                    EQ(s.first, !device || (kind == 1 && (cuts[c][0] > 0 || cuts[c][2] > 0)) ? 0 : kind);
+                    EQ(s.last, s.first);
+                    EQ(s.n, SHOWN);
+                    CHECK(s.said_w == s.w[0] && s.said_h == s.h[0]);
+                    for (int i = 0; i < SHOWN; i++) {
+                        is_part(&s, i, &all, i, cuts[c]);
+                    }
+                    unsee(&s);
+                }
+            }
+            for (int layer = 0; layer <= hevc; layer++) { // whatever the first set says
+                char mp4[512], spare[512];
+                cut_edges(tiny, at(mp4, "cut.mp4"), hevc, inside);
+                add_spare(mp4, at(spare, "spare.mp4"), hevc, layer);
+                if (ts) {
+                    EQ(copy_with(at(mp4, "spare.mp4"), at(spare, "spare.ts"), PION_FFMPEG_COPY_ALL, "v", "null"), 0);
+                }
+                look_at(spare, 1, 1, &s);
+                EQ(s.first, kind == 1 ? 0 : kind);
+                EQ(s.n, SHOWN);
+                for (int i = 0; i < SHOWN; i++) {
+                    is_part(&s, i, &all, i, inside);
+                }
+                unsee(&s);
+                cut_edges(spare, cut, hevc, inside); // which the filter does not take for the film's either
+                look_at(cut, 0, 1, &s);
+                CHECK(s.n == SHOWN && s.said_w == s.w[0] && s.said_h == s.h[0]);
+                is_part(&s, 0, &all, 0, inside);
+                unsee(&s);
+                CHECK(unlink(spare) == 0 && (!ts || unlink(mp4) == 0));
+            }
+            cut_edges(tiny, cut, hevc, inside);
+            if (ts) {
+                join_bytes(at(joined, "joined.ts"), whole, cut);
+            } else if (!hevc && av_guess_format("flv", NULL, NULL) != NULL) {
+                join_as_flv(at(joined, "joined.flv"), whole, cut);
+            } else {
+                unsee(&all);
+                continue;
+            }
+            for (int device = 0; device < 2; device++) {
+                for (int several = 0; several < 2; several++) { // then pictures come packets later
+                    look_at(joined, device, several ? THREADS : 1, &s);
+                    EQ(s.first, device ? kind : 0);
+                    EQ(s.last, kind == 1 ? 0 : s.first);
+                    EQ(s.n, 2 * SHOWN);
+                    for (int i = 0; i < 2 * SHOWN; i++) {
+                        is_part(&s, i, &all, i % SHOWN, i < SHOWN ? none : inside);
+                    }
+                    unsee(&s);
+                }
+            }
+            unsee(&all);
+            CHECK(unlink(joined) == 0);
+        }
+    }
+    static const char *const made[] = {"tiny.mp4", "whole.mp4", "whole.ts", "cut.mp4", "cut.ts"};
+    for (size_t i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
+        CHECK(unlink(at(tiny, made[i])) == 0);
+    }
+    printf("ok edges cut off\n");
+}
+#endif
 
 // A file whose only stream says it is `id`, with five packets that hold nothing.
 static void make_of(const char *to, enum AVCodecID id, int w, int h) {

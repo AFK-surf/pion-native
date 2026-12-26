@@ -87,14 +87,18 @@ static void *reads_parts(void *p) {
   return NULL;
 }
 static int64_t s_pair(int64_t io, int64_t l, other_side *o, unsigned moods) {
-  int small = 8 << 10;
+  int small = 8 << 10, room = 0;
   int64_t c;
   memset(o, 0, sizeof *o);
   o->moods = moods;
-  c = pair(io, l, &o->fd);
-  o->from = pion_aio_test_fd(c);
   /* Most of what goes out has to wait. Not so on the other side: with less room there than one packet of loopback has Linux
-   * waits 200 ms before it sends the next. */
+   * waits 200 ms before it sends the next. But Windows Server 2022 now and then takes all of `HUGE_PART` there though nobody
+   * reads, and then nobody has to wait behind it. */
+#ifdef _WIN32
+  room = 64 << 10;
+#endif
+  c = pair_with(io, l, &o->fd, room);
+  o->from = pion_aio_test_fd(c);
   CHECK(!setsockopt(o->from, SOL_SOCKET, SO_SNDBUF, (void *)&small, sizeof small));
   CHECK(!pthread_create(&o->t, NULL, reads_parts, o));
   return c;

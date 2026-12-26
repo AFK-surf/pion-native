@@ -719,10 +719,12 @@ static int64_t io_open(int tasks) {
   IS(pion_aio_backend(io), g_mode);
   return io;
 }
-/* A connection of the Io, and the raw socket at its other end. */
-static int raw_to(int port) {
+/* A connection of the Io, and the raw socket at its other end. `room`: so many bytes the system keeps there for whoever does not
+ * read, 0: as many as it likes. That is said before the connect: behind it Windows Server 2022 stays with the 2 MB it began with. */
+static int raw_with(int port, int room) {
   int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
   struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  if (room) CHECK(!setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&room, sizeof room));
   int rc = connect(fd, (struct sockaddr *)&a, sizeof a);
 #ifdef _WIN32
   if (rc && WSAGetLastError() == WSAENOBUFS) rc = connect(fd, (struct sockaddr *)&a, sizeof a); /* see `bind_port` */
@@ -732,6 +734,7 @@ static int raw_to(int port) {
   CHECK(!setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (void *)&one, sizeof one));
   return fd;
 }
+static int raw_to(int port) { return raw_with(port, 0); }
 /* The other end has what was put into each of these, and the listener the client. A `connect` is over before that: on macOS and Windows a
  * thread of the system carries over what goes to this machine itself, a little later. Red when it takes longer than 5 s. */
 static void are_through(const int *fd, int n) {
@@ -776,13 +779,14 @@ static int port_of(int fd, int other) { /* of this end, or of the other one */
 }
 /* A client that some test before this one left at the door would come in here, and `raw` in the next test, and so on: eight
  * others were red for one that did. */
-static int64_t pair(int64_t io, int64_t l, int *raw) {
-  *raw = raw_to(pion_aio_port(io, l));
+static int64_t pair_with(int64_t io, int64_t l, int *raw, int room) {
+  *raw = raw_with(pion_aio_port(io, l), room);
   int64_t c = pion_aio_accept(io, l, 5000);
   CHECK(c > 0);
   IS(port_of(pion_aio_test_fd(c), 1), port_of(*raw, 0));
   return c;
 }
+static int64_t pair(int64_t io, int64_t l, int *raw) { return pair_with(io, l, raw, 0); }
 /* The system knows the socket as a connected one. Windows learns that only when it is told, if it was made by an
  * overlapped accept or connect. */
 static void is_connected(int64_t c) {
@@ -3102,9 +3106,8 @@ static void test_reset_under_sends(int64_t io, int64_t l) {
   enum { SENDS = 48 };
   int64_t b = pion_aio_batch_open(io, SENDS, 1 << 20);
   int raw, few = 1 << 14;
-  int64_t c = pair(io, l, &raw);
+  int64_t c = pair_with(io, l, &raw, few);
   pion_aio_done d;
-  IS(setsockopt(raw, SOL_SOCKET, SO_RCVBUF, (void *)&few, sizeof few), 0);
 #ifdef _WIN32
   few = 0; /* it takes all of a part while there is any room */
 #endif

@@ -128,8 +128,8 @@ static int64_t write_url(const char *url, const char *protocols, const char *opt
     return pion_ffmpeg_writer_open_url(url, (int64_t)strlen(url), p.text, p.len, timeout_ms, cancel, names, names_len, WCFG,
                                        NULL, 0, (int64_t[2]){0}, NULL, 0);
 }
-// How long a server that fell silent is waited for. The same limit holds while it still answers, so with ThreadSanitizer, on
-// a machine with much else to do, 600 ms were too few for that.
+// How long a server that fell silent is waited for. The same limit holds while it still answers, so on a machine with much
+// else to do it can be too short for that, with ThreadSanitizer sooner than without: `is_too_short`.
 #if defined(__SANITIZE_THREAD__)
 #define SILENT_MS 1500
 #elif defined(__has_feature)
@@ -140,6 +140,17 @@ static int64_t write_url(const char *url, const char *protocols, const char *opt
 #if !defined(SILENT_MS)
 #define SILENT_MS 600
 #endif
+
+// Whether the limit was over before the server fell silent, when more than `least_us` of the film had come. Then again, with
+// twice the time.
+static int is_too_short(int64_t rc, int64_t came_us, int64_t least_us, int *limit) {
+    if (rc != PION_FFMPEG_E_NET_TIMEOUT || came_us > least_us || *limit > 5000) {
+        return 0;
+    }
+    printf("   not even opened and read within %d ms\n", *limit);
+    *limit *= 2;
+    return 1;
+}
 
 #define NAMES(s) s, (int64_t)sizeof(s) // the literal's own NUL is the last one
 #define FLV "\0\0flv\0\0\0aac\0"
@@ -1804,12 +1815,17 @@ static void test_copy_breaks(void) {
     for (int k = 0; k < (g_flv != NULL ? 8 : 6); k++) {
         int is_silent = k % 2 == 0 && k < 6, is_kept = k < 4 || k == 6;
         const char *name = k < 2 ? "broken.mp4" : k < 6 ? "broken.ts" : "broken.flv";
-        int64_t m = copy_to(at(p, name)), since = now_ms();
-        EQ(k >= 6 ? copy_from(m, url("http", "half.flv"), "", "", 5000, 0)
-                  : copy_once(m, is_silent ? "stall" : "half", is_silent ? SILENT_MS : 5000), 0);
-        int32_t rc = copy_all(m, info), again = 0;
+        int64_t m = 0, since = 0;
+        int32_t rc = 0, again = 0;
+        int limit = is_silent ? SILENT_MS : 5000;
+        do {
+            EQ(m == 0 ? 0 : pion_ffmpeg_remux_close(m), 0);
+            m = copy_to(at(p, name)), since = now_ms(), info[0] = 0;
+            rc = k >= 6 ? copy_from(m, url("http", "half.flv"), "", "", 5000, 0) : copy_once(m, is_silent ? "stall" : "half", limit);
+            rc = rc == 0 ? copy_all(m, info) : rc;
+        } while (is_silent && is_too_short(rc, info[0], 500000, &limit));
         CHECK(is_silent ? rc == PION_FFMPEG_E_NET_TIMEOUT : rc < 0);
-        CHECK(!is_silent || (now_ms() - since >= SILENT_MS - 50 && now_ms() - since < 10000));
+        CHECK(!is_silent || (now_ms() - since >= limit - 50 && now_ms() - since < limit + 10000));
         CHECK(info[0] > 500000);
         CHECK(access(p, F_OK) != 0); // it has its name only once it is whole
         EQ(pion_ffmpeg_remux_step(m, 0, info), rc);
@@ -2249,11 +2265,19 @@ static void test_copy_quiet(void) {
     }
     int64_t info[3];
     int32_t rc;
-    int64_t outlet = pion_ffmpeg_outlet_new(INT64_C(1) << 22, 1000), before[2], len = 0, end = 0;
-    int64_t m = pion_ffmpeg_remux_open_outlet(outlet, "mpegts", 6, PION_FFMPEG_COPY_ALL, NULL, 0);
-    OPEN(m);
-    EQ(copy_from(m, url("http", "quiet.flv"), "", "", SILENT_MS, 0), 0);
-    EQ(copy_all(m, info), PION_FFMPEG_E_NET_TIMEOUT);
+    int64_t outlet = 0, m = 0, before[2], len = 0, end = 0;
+    int limit = SILENT_MS;
+    do {
+        EQ(m == 0 ? 0 : pion_ffmpeg_remux_close(m), 0);
+        EQ(m == 0 ? 0 : pion_ffmpeg_outlet_close(outlet), 0);
+        outlet = pion_ffmpeg_outlet_new(INT64_C(1) << 22, 1000);
+        m = pion_ffmpeg_remux_open_outlet(outlet, "mpegts", 6, PION_FFMPEG_COPY_ALL, NULL, 0);
+        OPEN(m);
+        info[0] = 0;
+        rc = copy_from(m, url("http", "quiet.flv"), "", "", limit, 0);
+        rc = rc == 0 ? copy_all(m, info) : rc;
+    } while (is_too_short(rc, info[0], 1500000, &limit));
+    EQ(rc, PION_FFMPEG_E_NET_TIMEOUT);
     EQ(pion_ffmpeg_outlet_waiting(outlet, before), 0);
     EQ(pion_ffmpeg_remux_stop(m), 0);
     while ((rc = pion_ffmpeg_remux_step(m, 0, info)) == 1) {
@@ -2265,13 +2289,17 @@ static void test_copy_quiet(void) {
     CHECK(before[1] > len / 2);
     EQ(pion_ffmpeg_outlet_close(outlet), 0);
     char p[512];
-    m = copy_to(at(p, "quiet.ts"));
-    EQ(copy_from(m, url("http", "quiet.flv"), "", "", SILENT_MS, 0), 0);
-    EQ(pion_ffmpeg_remux_start(m), 0);
+    m = 0;
     int64_t some = 0;
-    while ((rc = pion_ffmpeg_remux_step(m, 0, info)) == 1) {
-        some = info[2];
-    }
+    do {
+        EQ(m == 0 ? 0 : pion_ffmpeg_remux_close(m), 0);
+        m = copy_to(at(p, "quiet.ts")), info[0] = 0;
+        rc = copy_from(m, url("http", "quiet.flv"), "", "", limit, 0);
+        rc = rc == 0 ? pion_ffmpeg_remux_start(m) : rc;
+        while (rc >= 0 && (rc = pion_ffmpeg_remux_step(m, 0, info)) == 1) {
+            some = info[2];
+        }
+    } while (is_too_short(rc, info[0], 1500000, &limit));
     EQ(rc, PION_FFMPEG_E_NET_TIMEOUT);
     CHECK(some > len / 2);
     EQ(pion_ffmpeg_remux_close(m), 0);
@@ -2530,12 +2558,18 @@ static void test_turn_breaks(void) {
     int64_t info[4];
     for (int k = 0; k < 16; k++) {
         int is_silent = k % 2 == 0, is_kept = k < 8, copied = k / 2 % 4;
-        int64_t t = turn_to(at(p, "broken.mkv"), 0, copied), since = now_ms();
-        EQ(turn_from(t, url("http", is_silent ? "stall" : "half"), 0, is_silent ? SILENT_MS : 5000, 1), 0);
-        int32_t rc = turn_start(t, info);
+        int64_t t = 0, since = 0;
+        int32_t rc = 0;
+        int limit = is_silent ? SILENT_MS : 5000;
+        do {
+            EQ(t == 0 ? 0 : pion_ffmpeg_transcode_close(t), 0);
+            t = turn_to(at(p, "broken.mkv"), 0, copied), since = now_ms(), info[0] = 0;
+            rc = turn_from(t, url("http", is_silent ? "stall" : "half"), 0, limit, 1);
+            rc = rc == 0 ? turn_start(t, info) : rc;
+        } while (is_silent && is_too_short(rc, info[0], 1000000, &limit));
         CHECK(is_silent ? rc == PION_FFMPEG_E_NET_TIMEOUT : rc < 0);
         says(rc, is_silent ? "in time" : "");
-        CHECK(!is_silent || (now_ms() - since >= SILENT_MS - 50 && now_ms() - since < 10000));
+        CHECK(!is_silent || (now_ms() - since >= limit - 50 && now_ms() - since < limit + 10000));
         CHECK(info[0] > 1000000);
         CHECK(access(p, F_OK) != 0);
         EQ(pion_ffmpeg_transcode_step(t, 0, info), rc);

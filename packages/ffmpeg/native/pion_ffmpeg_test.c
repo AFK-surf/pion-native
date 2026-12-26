@@ -1606,6 +1606,25 @@ static void noisy_film(const char *path, const char *format, const char *encoder
     EQ(pion_ffmpeg_writer_close(w), 0);
 }
 
+// FFmpeg lists the encoder of Media Foundation on every Windows, also where that is not there (Windows Server, the N editions,
+// Wine). Asked with a bit rate, so that nothing of ours can be what keeps it from opening.
+static int has_mf(void) {
+    char path[512], why[128];
+    if (!pion_ffmpeg_has_codec("h264_mf", 7, 1)) {
+        return 0;
+    }
+    int64_t w = writer(at(path, "mf.mp4"), NAMES("mp4\0\0h264_mf\0\0"),
+                       (int64_t[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS]){1, 640, 360, FPS, 1, 2000000, 1});
+    if (w > 0) {
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        CHECK(unlink(path) == 0);
+        return 1;
+    }
+    pion_ffmpeg_strerror((int32_t)w, why, sizeof(why));
+    printf("skipped: h264_mf cannot run here (%s)\n", why);
+    return 0;
+}
+
 static int64_t size_and_gone(const char *path) {
     FILE *f = fopen(path, "rb");
     CHECK(f != NULL && fseek(f, 0, SEEK_END) == 0);
@@ -1653,7 +1672,7 @@ static void test_usual_bits(void) {
             continue;
         }
 #endif
-        if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1) || (i == 3 && !is_chip)) {
+        if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1) || (i == 1 && !has_mf()) || (i == 3 && !is_chip)) {
             continue;
         }
         int64_t usual = (int64_t)(BLIND[i].much * pow(640.0 * 360 / (1920 * 1080), 0.75) * pow(FPS / 30.0, 0.75));

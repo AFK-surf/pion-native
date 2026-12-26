@@ -17,6 +17,7 @@ It plays recordings and [live streams](#live-streams). `Stream::open` takes the 
 | Try again, or leave a segment out, when something cannot be fetched | `Stream::fail` |
 | Go to another time, or back to live | `Stream::seek` |
 | See which qualities and sounds there are, and change them | `Stream::info`, `pick_quality`, `pick_sound` |
+| Skip late video frames without interrupting sound | `StreamReader::set_video_skip_before`, `take_skipped_video`, `set_video_discard` |
 | Save a stream as a file, or a picture of it | Give the pictures and the sound to `Writer` or `encode_image` of [`ffmpeg`](../ffmpeg) (encodes again) |
 | Make HLS or DASH | Not this package: `Writer::open` of [`ffmpeg`](../ffmpeg) writes them into a local folder |
 

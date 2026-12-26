@@ -17,6 +17,7 @@
 | 有东西取不到时重试，或者跳过一段 | `Stream::fail` |
 | 跳到某个时间，回到直播的最新位置 | `Stream::seek` |
 | 看有哪些清晰度和声音，并切换 | `Stream::info`、`pick_quality`、`pick_sound` |
+| 画面落后时跳过过时帧，不断声音 | `StreamReader::set_video_skip_before`、`take_skipped_video`、`set_video_discard` |
 | 把流保存成文件，或者截图 | 把画面和声音交给 [`ffmpeg`](../ffmpeg/README.zh.md) 的 `Writer` 或 `encode_image`（会重新编码） |
 | 自己生成 HLS 或 DASH | 不是这个包：用 [`ffmpeg`](../ffmpeg/README.zh.md) 的 `Writer::open` 写到本地文件夹 |
 

@@ -4,6 +4,7 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #endif
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
@@ -908,6 +909,94 @@ static void test_fiber_fair(int64_t io, int hot) {
   pion_aio_close(io, l);
   CHECK(atomic_load(&g_before) <= 6 * hot);
 }
+/* Starts `all`, the first `n` of which sleep for `g_nap` ms, and lets nobody go on until the time of these is over for `late` ms.
+ * On a slow machine the first may be awake before the last one sleeps: then once more, for longer. */
+static int g_nap;
+static _Atomic int g_asleep;
+static int64_t g_since;
+static int32_t naps_for(fjob *j) {
+  atomic_fetch_add(&g_asleep, 1);
+  return pion_aio_sleep(j->io, g_nap);
+}
+static void nap_together(int64_t io, fjob *j, int all, int n, int late) {
+  int soon = 1;
+  for (g_nap = 5; soon; g_nap *= 4) {
+    atomic_store(&g_eaten, 0);
+    atomic_store(&g_asleep, 0);
+    int64_t since = now_us();
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < all; i++) fgo(&j[i]);
+    while (atomic_load(&g_asleep) < n) IS(pion_aio_check(io), 0);
+    IS(pion_aio_check(io), 0); /* a sleep begins with a turn for the others */
+    soon = now_us() - since >= g_nap * 1000;
+    usleep((useconds_t)(g_nap + late) * 1000);
+    g_since = pion_aio_test_switches();
+    pion_aio_group_exit();
+  }
+}
+/* Many whose time is over at once, and one for whom something comes as the first of them goes on: how often they go first. */
+static int g_there;
+static void rises(fjob *j) {
+  char x = 'x';
+  if (j->nth < 0) {
+    IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
+    atomic_store(&g_before, atomic_load(&g_eaten));
+    return;
+  }
+  IS(naps_for(j), 0);
+  if (!atomic_fetch_add(&g_eaten, 1)) {
+    CHECK(put(g_peer, "x", 1) == 1);
+    CHECK(poll(&(struct pollfd){.fd = g_there, .events = POLLIN}, 1, 20000) == 1); /* macOS brings it a little later */
+  }
+  IS(pion_aio_send(j->io, j->a, &x, 1, 20000), 0); /* as an answer: over at once, and yet the ring tells of it like of any other */
+  atomic_fetch_add(&g_eaten, 1);
+}
+static void test_fiber_fair_times(int64_t io) {
+  enum { MANY = 300 };
+  static fjob j[MANY + 1];
+  static int raw[MANY + 1];
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  for (int i = 0; i <= MANY; i++) j[i] = (fjob){.f = rises, .io = io, .a = pair(io, l, &raw[i]), .nth = i < MANY ? i : -1};
+  g_peer = raw[MANY];
+  g_there = pion_aio_test_fd(j[MANY].a);
+  pion_aio_test_late(INT64_C(60000000000)); /* a machine with too much to do makes all of them that late by itself */
+  nap_together(io, j, MANY + 1, MANY, 2);
+  pion_aio_test_late(0);
+  if (getenv("SHOW")) fprintf(stderr, "%d at once: %d before\n", MANY, atomic_load(&g_before));
+  for (int i = 0; i <= MANY; i++) { pion_aio_close(io, j[i].a); hang_up(raw[i]); }
+  pion_aio_close(io, l);
+  CHECK(atomic_load(&g_before) <= MANY / 2);
+}
+/* Many whose time was over long ago, among others that always can go on, so that the ring is asked seldom: how many turns there
+ * are until the last of them had its own. If only some went on with each question, that would be twelve for each. */
+static void eats_on(fjob *j) {
+  char x;
+  while (atomic_load(&g_eaten) < j->nth) IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
+}
+static void turns_on(fjob *j) {
+  while (atomic_load(&g_eaten) < j->nth) IS(pion_aio_check(j->io), 0);
+}
+static void rises_late(fjob *j) {
+  IS(naps_for(j), 0);
+  if (atomic_fetch_add(&g_eaten, 1) + 1 == j->nth) atomic_store(&g_before, (int)(pion_aio_test_switches() - g_since));
+}
+static void test_fiber_fair_late(int64_t io) {
+  enum { MANY = 300, HOT = 100, BUSY = 40 };
+  static char much[2000];
+  static fjob j[MANY + HOT + BUSY];
+  static int raw[HOT];
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  for (int i = 0; i < MANY + HOT + BUSY; i++) j[i] = (fjob){.f = i < MANY ? rises_late : i < MANY + HOT ? eats_on : turns_on, .io = io, .nth = MANY};
+  for (int i = 0; i < HOT; i++) {
+    j[MANY + i].a = pair(io, l, &raw[i]);
+    CHECK(put(raw[i], much, sizeof much) == sizeof much);
+  }
+  nap_together(io, j, MANY + HOT + BUSY, MANY, 100);
+  if (getenv("SHOW")) fprintf(stderr, "%d late: %d turns until the last\n", MANY, atomic_load(&g_before));
+  for (int i = 0; i < HOT; i++) { pion_aio_close(io, j[MANY + i].a); hang_up(raw[i]); }
+  pion_aio_close(io, l);
+  CHECK(atomic_load(&g_before) <= 4 * MANY);
+}
 /* What a tool keeps for a stack goes with it: AddressSanitizer has some 2 MB for each (`detect_stack_use_after_return`). */
 #ifdef __SANITIZE_ADDRESS__
 const char *__asan_default_options(void);
@@ -1516,6 +1605,8 @@ static void test_fibers(void) {
   RUN(test_fiber_left(io));
   RUN(test_fiber_fair(io, 100));
   RUN(test_fiber_fair(io, 300));
+  RUN(test_fiber_fair_times(io));
+  RUN(test_fiber_fair_late(io));
   RUN(test_fiber_channels(io));
   RUN(test_fiber_among_pairs(io, 2, 0));
   RUN(test_fiber_among_pairs(io, 16, 0));
@@ -2559,6 +2650,65 @@ static void test_cores_set(int64_t io) {
   fgo(&j[0]);
   pion_aio_group_exit();
 }
+/* Many that sleep until the same moment again and again and compute in between, at first all of them at one thread. It lets only
+ * some of them go on at once, but enough that it has some to give away: so they come to all threads, and to none more than make
+ * it even. Where a thread does not get its turn others rightly get more, so on a busy machine not each time. */
+#define NAPPERS 128
+static struct { chan *hold[2]; _Atomic int held, over; } g_naps;
+static void holds_place(fjob *j) {
+  int64_t v;
+  chan *c = g_naps.hold[this_thread() != j->a];
+  atomic_fetch_add(&g_naps.held, 1);
+  IS(__wrap_pion_chan_recv(c, &v), 0);
+}
+static void naps_again(fjob *j) {
+  while (!atomic_load(&g_naps.over)) {
+    IS(pion_aio_sleep(j->io, 1), 0);
+    j->got = this_thread();
+    for (int64_t end = now_us() + 60; now_us() < end;) {}
+  }
+}
+static void test_cores_crowd(int64_t io) {
+  static fjob k[NAPPERS * 5], j[NAPPERS];
+  int64_t first = this_thread(), at[NAPPERS];
+  int even = 0, elsewhere = NAPPERS, places = NAPPERS * 5 / 4 * g_cores;
+  CHECK(places <= (int)(sizeof k / sizeof *k));
+  for (int round = 0; round < 10 && (!even || elsewhere > NAPPERS * 5 / 8); round++) {
+    atomic_store(&g_naps.held, 0);
+    atomic_store(&g_naps.over, 0);
+    for (int i = 0; i < 2; i++) g_naps.hold[i] = CHAN(1);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < places; i++) { k[i] = (fjob){.f = holds_place, .io = io, .a = first}; fgo(&k[i]); }
+    while (atomic_load(&g_naps.held) < places) IS(pion_aio_sleep(io, 1), 0);
+    __wrap_pion_chan_close(g_naps.hold[0]); /* now each other thread has more tasks than will be here, so all of these begin here */
+    IS(pion_aio_sleep(io, 1), 0);
+    for (int i = 0; i < NAPPERS; i++) { j[i] = (fjob){.f = naps_again, .io = io}; fgo(&j[i]); }
+    for (int i = 0; i < NAPPERS; i++) while (!j[i].got) IS(pion_aio_sleep(io, 1), 0);
+    __wrap_pion_chan_close(g_naps.hold[1]);
+    even = elsewhere = 0;
+    for (int64_t from = now_us(), now = from, was = 0; now - from < 2000000 && (!was || now - was < 100000);) {
+      int threads = 0, most = 0;
+      IS(pion_aio_sleep(io, 2), 0);
+      now = now_us();
+      for (int i = 0; i < NAPPERS; i++) at[i] = j[i].got;
+      for (int i = 0; i < NAPPERS; i++) {
+        int n = 0, before = 0;
+        for (int m = 0; m < NAPPERS; m++) if (at[m] == at[i]) { n++; before += m < i; }
+        threads += !before;
+        if (n > most) most = n;
+        if (n > elsewhere && at[i] != first) elsewhere = n;
+      }
+      if (was || threads != g_cores || most > NAPPERS / g_cores * 3 / 2) continue;
+      was = now;
+      even = (int)(now - from);
+    }
+    atomic_store(&g_naps.over, 1);
+    pion_aio_group_exit();
+    for (int i = 0; i < 2; i++) pion_rc_dec(g_naps.hold[i]);
+    if (getenv("SHOW")) fprintf(stderr, "%d at one of %d threads: even after %d us, at most %d at another one\n", NAPPERS, g_cores, even, elsewhere);
+  }
+  CHECK(even && elsewhere <= NAPPERS * 5 / 8);
+}
 #ifdef __linux__
 /* How many cores there are to use: the least of what each container around allows, rounded up. */
 int32_t pion_aio_test_cores(const char *root, const char *path);
@@ -2627,6 +2777,7 @@ static void test_cores(int32_t cores) {
   RUN(test_cores_pull_canceled(io));
   RUN(test_cores_set(io));
   RUN(test_cores_apart(io));
+  RUN(test_cores_crowd(io));
   RUN(test_fiber_among_pairs(io, 2, 0));
   RUN(test_fiber_among_pairs(io, 16, 1));
   RUN(test_cores_two(io));

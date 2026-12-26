@@ -151,6 +151,7 @@ int32_t pion_aio_test_fd(int64_t h); /* the descriptor behind a handle that is o
 void pion_aio_test_no_thread(void);
 void pion_aio_test_threads_left(int32_t n);
 void pion_aio_test_post_gap(int32_t us); /* so long after a wake of `Fibers` is on the list comes its signal */
+void pion_aio_test_late(int64_t ns); /* how late whoever slept has to be to go on in any case with `Fibers`; 0 is as without a test */
 void pion_aio_test_full(int32_t full);
 void pion_aio_test_skip_slots(int32_t to); /* no new handle gets a slot below `to` */
 int32_t pion_aio_test_parked(int64_t io);

@@ -63,7 +63,8 @@ static void ring_ask(sched *s, int64_t wait) {
   }
   if (!s->timers) return;
   int64_t now = now_ns();
-  for (fiber *f; (f = s->timers) && f->lim.until <= now;) {
+  fiber *f;
+  for (int left = timer_turn((int32_t)told); (f = timer_over(s, now, left)); left--) {
     timer_off(s, f); /* the kernel takes it back with the next question, and only then the task goes on */
     op_cancel(f);
   }

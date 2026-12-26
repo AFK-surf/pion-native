@@ -47,6 +47,25 @@ static void timer_off(sched *s, fiber *f) {
   }
   f->lim.until = 0;
 }
+/* So many of those whose time is over go on now, when the kernel told of `told`: what that left of the turn, at least half a one.
+ * All at once they would stay in step from then on, and what is new would wait each time until the last of them has stopped.
+ * With fewer they would not keep up, since the ring tells twice of most requests, of the question and of the answer: thousands
+ * would then wait here, whose question was read long ago, and not in the kernel (see `room_for`). */
+static int timer_turn(int32_t told) { return told < TURN / 2 ? TURN - told : TURN / 2; }
+/* The next of them, while `left` more may. Whoever is later than `LATE` may in any case: with enough others that can always go
+ * on, a thousand switches lie between two questions, and thousands that slept until the same moment would need a second. */
+#define LATE 50000000 /* ns */
+#ifdef PION_AIO_TESTING
+static _Atomic int64_t g_late = LATE;
+void pion_aio_test_late(int64_t ns) { atomic_store(&g_late, ns ? ns : LATE); }
+#define TOO_LATE() atomic_load(&g_late)
+#else
+#define TOO_LATE() LATE
+#endif
+static fiber *timer_over(const sched *s, int64_t now, int left) {
+  fiber *f = s->timers;
+  return f && f->lim.until <= (left > 0 ? now : now - TOO_LATE()) ? f : NULL;
+}
 /* How long the thread may sleep, which wants to for `wait` at most: never a year at once, since the kernel adds that to the
  * time it is and gets below 0; who asked asks again. */
 static int64_t timer_wait(const sched *s, int64_t wait) {

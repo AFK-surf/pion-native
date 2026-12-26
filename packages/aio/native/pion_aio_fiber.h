@@ -300,12 +300,18 @@ static void fp_set(uint64_t v) {
   __asm__ volatile("ldmxcsr %0\n\tfldcw %1" : : "m"(sse), "m"(x87));
 #endif
 }
+#ifdef PION_AIO_TESTING
+extern _Thread_local FILE *pion_aio_test_fp_log;
+#define FP_LOG (pion_aio_test_fp_log ? pion_aio_test_fp_log : stderr)
+#else
+#define FP_LOG stderr
+#endif
 static void fp_check(const sched *s) {
   if (fp_now() == s->fp) return;
   fp_set(s->fp);
   static atomic_flag said = ATOMIC_FLAG_INIT;
   if (!atomic_flag_test_and_set(&said))
-    fputs("aio: a task changed the floating-point controls of its thread. Restore them before calling aio, waiting or returning.\n", stderr);
+    fputs("aio: a task changed the floating-point controls of its thread. Restore them before calling aio, waiting or returning.\n", FP_LOG);
 }
 static void fiber_ready(fiber *f) {
   sched *s = f->on;
@@ -663,6 +669,15 @@ int32_t pion_aio_test_switches(void);
 int32_t pion_aio_test_switches(void) { return (int32_t)t_sched->switches; }
 int32_t pion_aio_test_ready(void); /* and how many can go on */
 int32_t pion_aio_test_ready(void) { return t_sched->nready; }
+/* As if the current task came from a guest with these controls. The idler must leave them alone. */
+int32_t pion_aio_test_guest_fp(void);
+int32_t pion_aio_test_guest_fp(void) {
+  sched *s = t_sched;
+  uint64_t before = fp_now();
+  s->fp = s->cur->fp = before;
+  fp_of(s, &s->idler);
+  return s->fp == before && fp_now() == before;
+}
 int32_t pion_aio_test_asks(int32_t *shown); /* how often the kernel was asked, and whether it shows when that is worth it */
 int32_t pion_aio_test_asks(int32_t *shown) {
 #ifdef __linux__

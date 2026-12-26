@@ -42,15 +42,15 @@
 
 static const char *g_name = "";
 static int32_t g_cores = 1; /* of `PION_AIO_FIBERS` */
-/* While a test collects a warning, show it and the failure that followed it. */
-static FILE *g_capture, *g_saved;
+/* Collect only the warning under test. Sanitizers and other threads still have stderr. */
+_Thread_local FILE *pion_aio_test_fp_log;
 static _Noreturn void test_failed(void) {
-  if (g_capture) {
+  FILE *out = pion_aio_test_fp_log;
+  if (out) {
     char line[256];
+    rewind(out);
+    while (fgets(line, sizeof line, out)) fputs(line, stderr);
     fflush(stderr);
-    rewind(g_capture);
-    while (fgets(line, sizeof line, g_capture)) fputs(line, g_saved);
-    fflush(g_saved);
   }
   abort();
 }

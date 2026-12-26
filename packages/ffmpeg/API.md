@@ -23,7 +23,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `ProgramInfo`: [`tag`](#programinfotag)
   - `StreamInfo`: [`tag`](#streaminfotag)
   - `MediaInfo`: [`tag`](#mediainfotag)
-  - `Reader`: [`open`](#readeropen), [`open_bytes`](#readeropen_bytes), [`open_feed`](#readeropen_feed), [`open_url`](#readeropen_url), [`open_parts`](#readeropen_parts), [`open_devices`](#readeropen_devices), [`capture_stats`](#readercapture_stats), [`end_capture`](#readerend_capture), [`clock_us`](#readerclock_us), [`cover`](#readercover), [`info`](#readerinfo), [`read_frame`](#readerread_frame), [`read_from`](#readerread_from), [`uses_hardware`](#readeruses_hardware), [`seek`](#readerseek), [`set_video_skip_before`](#readerset_video_skip_before), [`take_skipped_video`](#readertake_skipped_video), [`set_video_discard`](#readerset_video_discard), [`seek_keyframe_after`](#readerseek_keyframe_after), [`close`](#readerclose)
+  - `Reader`: [`open`](#readeropen), [`open_bytes`](#readeropen_bytes), [`open_imm`](#readeropen_imm), [`open_feed`](#readeropen_feed), [`open_url`](#readeropen_url), [`open_parts`](#readeropen_parts), [`open_devices`](#readeropen_devices), [`capture_stats`](#readercapture_stats), [`end_capture`](#readerend_capture), [`clock_us`](#readerclock_us), [`cover`](#readercover), [`info`](#readerinfo), [`read_frame`](#readerread_frame), [`read_from`](#readerread_from), [`uses_hardware`](#readeruses_hardware), [`seek`](#readerseek), [`set_video_skip_before`](#readerset_video_skip_before), [`take_skipped_video`](#readertake_skipped_video), [`set_video_discard`](#readerset_video_discard), [`seek_keyframe_after`](#readerseek_keyframe_after), [`close`](#readerclose)
   - `Cancel`: [`new`](#cancelnew), [`cancel`](#cancelcancel), [`close`](#cancelclose)
   - `Feed`: [`new`](#feednew), [`next`](#feednext), [`give`](#feedgive), [`fail`](#feedfail), [`close`](#feedclose)
   - `Bell`: [`new`](#bellnew), [`ring`](#bellring), [`wait`](#bellwait), [`now_ms`](#bellnow_ms), [`close`](#bellclose)
@@ -1046,7 +1046,15 @@ Opens the file at `path` and the decoders `options` asks for. A stream that the 
 pub fn Reader::open_bytes(data : Bytes, options : ReadOptions) -> Result[Reader, FfmpegError]
 ```
 
-`open` on a copy of `data`.
+`open` on a copy of `data`, for a film in memory that the program may still change. For one that stays as it is there is `open_imm`, which copies nothing.
+
+### `Reader::open_imm`
+
+```pion
+pub fn Reader::open_imm(into data : ImmBytesView, options : ReadOptions) -> Result[Reader, FfmpegError]
+```
+
+`open` on a film in memory that stays as it is, without a copy: an `ImmBytes`, or a piece of one (`view`). The reader keeps the whole `ImmBytes` until it is closed, also when it reads only a piece. `Bytes::take_imm` makes an `ImmBytes`, and copies when anything else still holds the `Bytes`, such as the `Result` that it came in: so take it within the `match`.
 
 ### `Reader::open_feed`
 

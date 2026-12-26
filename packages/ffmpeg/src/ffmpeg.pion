@@ -23,6 +23,7 @@ extern "C" fn pion_ffmpeg_load_openh264(path : Ptr, len : Int64) -> Int
 extern "C" fn pion_ffmpeg_free(p : Ptr) -> Unit
 extern "C" fn pion_ffmpeg_reader_open(path : Ptr, path_len : Int64, cfg : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_open_bytes(data : Ptr, len : Int64, cfg : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_open_imm(views : Ptr, cfg : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_open_feed(feed : Int64, cfg : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_open_url(
   url : Ptr,
@@ -710,11 +711,25 @@ pub fn Reader::open(path : String, options : ReadOptions) -> Result[Reader, Ffmp
   reader_from(h)
 }
 
-/// `open` on a copy of `data`.
+/// `open` on a copy of `data`, for a film in memory that the program may still change. For one that stays as it is
+/// there is `open_imm`, which copies nothing.
 pub fn Reader::open_bytes(data : Bytes, options : ReadOptions) -> Result[Reader, FfmpegError] {
   let cfg = read_cells(options)?
   let h = unsafe { pion_ffmpeg_reader_open_bytes(bytes_data_ptr(data), data.length().to_int64(), cfg) }
   let _ = data.length()
+  unsafe { ptr_free(cfg) }
+  reader_from(h)
+}
+
+/// `open` on a film in memory that stays as it is, without a copy: an `ImmBytes`, or a piece of one (`view`). The
+/// reader keeps the whole `ImmBytes` until it is closed, also when it reads only a piece. `Bytes::take_imm` makes an
+/// `ImmBytes`, and copies when anything else still holds the `Bytes`, such as the `Result` that it came in: so take it
+/// within the `match`.
+pub fn Reader::open_imm(into data : ImmBytesView, options : ReadOptions) -> Result[Reader, FfmpegError] {
+  let cfg = read_cells(options)?
+  let views = [data]
+  let h = unsafe { pion_ffmpeg_reader_open_imm(array_data_ptr(views), cfg) }
+  let _ = views.length()
   unsafe { ptr_free(cfg) }
   reader_from(h)
 }

@@ -8826,6 +8826,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_transcode_test.h"
 #include "pion_ffmpeg_why_test.h"
 #include "pion_ffmpeg_rgba_test.h"
+#include "pion_ffmpeg_imm_test.h"
 
 static void test_encoders(void) {
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
@@ -9501,6 +9502,10 @@ static const test_t TESTS[] = {
     {test_far_times, "far times", ONE_THREAD},
     {test_race, "race", 0},
     {test_feed, "feed", HEAVY},
+    {test_imm, "imm", ONE_THREAD},
+    {test_imm_refused, "imm refused", ONE_THREAD},
+    {test_imm_untold, "imm untold", ONE_THREAD},
+    {test_imm_close, "imm close", 0},
     {test_late_meanwhile, "late meanwhile", 0},
     {test_local_only, "local only", 0},
     {test_parts, "parts", 0},
@@ -9590,6 +9595,7 @@ static const test_t TESTS[] = {
     {test_inspect_packets_and_frames, "inspect packets and frames", 0},
     {test_inspect_wide_and_sparse, "inspect wide and sparse", 0},
     {test_inspect_corrupt_and_long, "inspect corrupt and long", 0},
+    {test_inspect_again, "inspect opened again", 0},
     {test_inspect_race, "inspect race", 0},
     {test_inspect_regressions_and_data, "inspect regressions and data", 0},
     {test_av1_decode, "av1 decode", 0},
@@ -9649,7 +9655,7 @@ int main(int argc, char **argv) {
                                        "step.mp4", "pgs.mkv", "pic.mkv", "pic.sup", "pic.ts", "pic.sub", "pic.idx",
                                        "insp_b.mp4", "insp_b_corrupt.mp4", "insp_b_race.mp4", "insp_b_reg.mp4",
                                        "insp_hdr.mkv", "insp_il.ts", "insp_skew.mkv", "insp_skew_corrupt.mkv",
-                                       "insp_bad.mp4", "insp_1h.mkv", "insp_disc.mp4"};
+                                       "insp_bad.mp4", "insp_1h.mkv", "insp_disc.mp4", "insp_again.mkv"};
     char path[512];
     for (size_t i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
         unlink(at(path, made[i]));

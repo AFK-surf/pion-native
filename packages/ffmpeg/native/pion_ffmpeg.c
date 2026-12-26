@@ -2477,9 +2477,11 @@ typedef struct reader {
     int32_t lost;    // why the feed or the connection gave no more when something was needed: later calls say it again
     struct net *net; // a connection of FFmpeg's own; NULL = none
     struct capture *capture; // devices in place of a demuxer: `fmt` then only says what they give
-    uint8_t *mem;
+    const uint8_t *mem;
     int64_t mem_len;
     int64_t mem_pos;
+    void (*let_go)(void *); // called with `keeper` once the reader is over; NULL: `mem` is somebody's who outlives it
+    void *keeper;
     input_t *input;       // what the caller says of the input, or NULL
     int64_t unit;         // bytes of each picture (or sample of all channels) when the input has nothing else; 0: it has
     int64_t cut;          // how many are left behind the last whole one
@@ -2704,7 +2706,6 @@ static void reader_free(reader_t *r) {
 #if !defined(__EMSCRIPTEN__)
     net_free(r->net);
 #endif
-    free(r->mem);
     av_packet_free(&r->pkt);
     av_frame_free(&r->frame);
     av_frame_free(&r->last_skipped);
@@ -2718,6 +2719,9 @@ static void reader_free(reader_t *r) {
     apart_free(&r->apart);
     av_buffer_pool_uninit(&r->blocks); // a picture that the caller still has keeps its own
     rgba_free(&r->rgba);
+    if (r->let_go != NULL) {
+        r->let_go(r->keeper);
+    }
     free(r);
 }
 
@@ -3310,30 +3314,53 @@ int64_t pion_ffmpeg_reader_open(const char *path, int64_t path_len, const int64_
     return publish_reader(r, st);
 }
 
-int64_t pion_ffmpeg_reader_open_bytes(const uint8_t *data, int64_t len, const int64_t *cfg) {
+static int32_t check_bytes(const uint8_t *data, int64_t len, const int64_t *cfg) {
     int32_t st = check_reader_cfg(cfg);
-    if (st != 0) {
-        return st;
+    if (st == 0 && (data == NULL || len <= 0 || (uint64_t)len > SIZE_MAX)) {
+        st = PION_FFMPEG_E_BAD_ARG;
     }
-    if (data == NULL || len <= 0 || (uint64_t)len > SIZE_MAX) {
-        return PION_FFMPEG_E_BAD_ARG;
-    }
-    st = begin();
-    if (st != 0) {
-        return st;
-    }
-    reader_t *r = calloc(1, sizeof(*r));
+    return st != 0 ? st : begin();
+}
+
+int64_t pion_ffmpeg_reader_open_kept(const uint8_t *data, int64_t len, const int64_t *cfg, void (*let_go)(void *),
+                                     void *keeper) {
+    int32_t st = check_bytes(data, len, cfg);
+    reader_t *r = st == 0 ? calloc(1, sizeof(*r)) : NULL;
     if (r == NULL) {
-        return PION_FFMPEG_E_NOMEM;
+        if (let_go != NULL) {
+            let_go(keeper);
+        }
+        return st != 0 ? st : PION_FFMPEG_E_NOMEM;
     }
-    r->mem = malloc((size_t)len);
-    if (r->mem == NULL) {
-        free(r);
-        return PION_FFMPEG_E_NOMEM;
-    }
-    memcpy(r->mem, data, (size_t)len);
+    r->mem = data;
     r->mem_len = len;
+    r->let_go = let_go;
+    r->keeper = keeper;
     return publish_reader(r, reader_start(r, NULL, cfg));
+}
+
+// What `r` reads becomes a copy of `data`, its own.
+static int32_t read_copy(reader_t *r, const uint8_t *data, int64_t len) {
+    uint8_t *copy = malloc((size_t)len);
+    if (copy == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    memcpy(copy, data, (size_t)len);
+    r->mem = copy;
+    r->mem_len = len;
+    r->let_go = free;
+    r->keeper = copy;
+    return 0;
+}
+
+int64_t pion_ffmpeg_reader_open_bytes(const uint8_t *data, int64_t len, const int64_t *cfg) {
+    int32_t st = check_bytes(data, len, cfg);
+    reader_t *r = st == 0 ? calloc(1, sizeof(*r)) : NULL;
+    if (r == NULL) {
+        return st != 0 ? st : PION_FFMPEG_E_NOMEM;
+    }
+    st = read_copy(r, data, len);
+    return publish_reader(r, st == 0 ? reader_start(r, NULL, cfg) : st);
 }
 
 #if !defined(__EMSCRIPTEN__)
@@ -10469,11 +10496,8 @@ static int close_output(remux_t *m) {
 }
 
 static void close_source(reader_t **r) {
-    if (*r != NULL) {
-        (*r)->mem = NULL; // the clip's
-        reader_free(*r);
-        *r = NULL;
-    }
+    reader_free(*r);
+    *r = NULL;
 }
 
 static void close_input(remux_t *m) {
@@ -10539,8 +10563,8 @@ static int32_t start_source(reader_t *r, const char *url) {
     return st;
 }
 
-// `mem` stays the caller's. `input`: what the caller says of it, or NULL.
-static int32_t open_source_as(const char *url, uint8_t *mem, int64_t mem_len, input_t *input, int by_command, reader_t **out) {
+// `mem` stays the caller's, who frees it after the reader. `input`: what the caller says of it, or NULL.
+static int32_t open_source_as(const char *url, const uint8_t *mem, int64_t mem_len, input_t *input, int by_command, reader_t **out) {
     reader_t *r = calloc(1, sizeof(*r));
     if (r == NULL) {
         return PION_FFMPEG_E_NOMEM;
@@ -10555,7 +10579,6 @@ static int32_t open_source_as(const char *url, uint8_t *mem, int64_t mem_len, in
 #endif
     int32_t st = start_source(r, url);
     if (st != 0) {
-        r->mem = NULL;
         reader_free(r);
         return st;
     }
@@ -10563,7 +10586,7 @@ static int32_t open_source_as(const char *url, uint8_t *mem, int64_t mem_len, in
     return 0;
 }
 
-static int32_t open_source(const char *url, uint8_t *mem, int64_t mem_len, input_t *input, reader_t **out) {
+static int32_t open_source(const char *url, const uint8_t *mem, int64_t mem_len, input_t *input, reader_t **out) {
     return open_source_as(url, mem, mem_len, input, 0, out);
 }
 

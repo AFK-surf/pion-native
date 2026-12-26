@@ -173,6 +173,11 @@ void pion_ffmpeg_free(void *p);
 int64_t pion_ffmpeg_reader_open(const char *path, int64_t path_len, const int64_t *cfg);
 int64_t pion_ffmpeg_reader_open_bytes(const uint8_t *data, int64_t len, const int64_t *cfg);
 
+// `open_bytes` without the copy: `data` has to stay as it is until `let_go(keeper)`. That comes once, whatever this answers:
+// here if nothing was opened, else when the reader is closed, on the thread that closes it. NULL: nobody has to be told, since
+// `data` outlives the reader.
+int64_t pion_ffmpeg_reader_open_kept(const uint8_t *data, int64_t len, const int64_t *cfg, void (*let_go)(void *), void *keeper);
+
 // A feed: an input of `size` bytes that the caller fetches from wherever it is, in the ranges its one reader asks
 // for. FFmpeg connects to nobody. The reader's calls (`open_feed`, `next`, `seek`) wait for what
 // they need, so another thread has to serve the feed, from before `open_feed` until `feed_next` answers 0. No wait

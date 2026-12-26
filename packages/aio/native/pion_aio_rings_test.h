@@ -284,8 +284,12 @@ static void test_rings_give_way(int mode) {
   pthread_t t;
   g_busy.io = io;
   g_busy.c = pair(io, l, &g_busy.fd);
+  /* Keep the first send at the head of the line. Its 1 MiB cannot fit in the two buffers, and nobody reads. */
+  int small = 1;
+  CHECK(!setsockopt(g_busy.fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof small));
+  CHECK(!setsockopt(pion_aio_test_fd(g_busy.c), SOL_SOCKET, SO_SNDBUF, &small, sizeof small));
   CHECK(!pthread_create(&t, NULL, keeps_sending, NULL));
-  UNTIL(pion_aio_send(io, g_busy.c, "a", 1, 5) == PION_AIO_E_TIMED_OUT);
+  UNTIL(pion_aio_test_send_line(g_busy.c) == S_ONE);
   two_begin(&j);
   for (int i = 0; i < 3 * WANTS; i++) {
     int what = i / 3, kept = i % 3 != 2, spare = i % 3 == 1;

@@ -219,19 +219,19 @@ static int32_t extras_attach(extras_t *x, AVDictionary **tags, const uint8_t *da
 }
 
 // Keeps the attachment `st` of an input for the output. 1: it is none that can be written again.
-static int32_t files_take(remux_t *m, const AVStream *st, int source) {
+static int32_t files_take(const AVOutputFormat *of, extras_t **extras, const AVStream *st, int source) {
     const AVCodecParameters *par = st->codecpar;
-    if (par->codec_type != AVMEDIA_TYPE_ATTACHMENT || par->extradata_size <= 0 || !holds_files(m->fmt->oformat) ||
+    if (par->codec_type != AVMEDIA_TYPE_ATTACHMENT || par->extradata_size <= 0 || !holds_files(of) ||
         av_dict_get(st->metadata, "filename", NULL, 0) == NULL || av_dict_get(st->metadata, "mimetype", NULL, 0) == NULL) {
         return 1;
     }
-    if (m->extras == NULL && (m->extras = calloc(1, sizeof(*m->extras))) == NULL) {
+    if (*extras == NULL && (*extras = calloc(1, sizeof(**extras))) == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
     AVDictionary *tags = NULL;
     int rc = av_dict_copy(&tags, st->metadata, 0);
     int32_t status = rc < 0 ? PION_FFMPEG_E_NOMEM
-                            : extras_attach(m->extras, &tags, par->extradata, par->extradata_size, par->codec_id, source);
+                            : extras_attach(*extras, &tags, par->extradata, par->extradata_size, par->codec_id, source);
     av_dict_free(&tags);
     return status;
 }
@@ -240,7 +240,7 @@ static int32_t files_take(remux_t *m, const AVStream *st, int source) {
 static int32_t files_from(remux_t *m, const reader_t *r, int first) {
     int32_t st = 0;
     for (unsigned i = 0; m->which == PION_FFMPEG_COPY_ALL && st >= 0 && i < r->fmt->nb_streams; i++) {
-        st = files_take(m, r->fmt->streams[i], first ? (int)i : -1);
+        st = files_take(m->fmt->oformat, &m->extras, r->fmt->streams[i], first ? (int)i : -1);
     }
     return st < 0 ? st : 0;
 }

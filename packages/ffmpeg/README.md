@@ -17,6 +17,7 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 | --- | --- |
 | See what is in a file: length, size, codecs, its sound and subtitles | `probe` |
 | Transcode: another codec, size or bit rate (encodes again, which costs some quality as a rule) | `transcode`, or `Transcoder` for several inputs and outputs, progress and cancelling: [Commands that you know](#commands-that-you-know) |
+| Encode only the pictures, or only the sound, and keep the other without loss | `transcode` with the encoder `"copy"` for what stays |
 | Another container, without encoding | `remux` |
 | Cut, or join several pieces, without encoding (starts at keyframes only) | `remux` with a `Clip` for each; `Remuxer` to show progress and to cancel |
 | Cut at an exact picture, and really remove what comes before | `transcode` with `start_us` and `end_us`: encodes again |
@@ -122,6 +123,8 @@ What `ffmpeg` does on the command line, and what does the same here. Each pair g
 | A size that you say, in two passes | `ffmpeg -i in.mp4 -c:v libx264 -b:v 1M -pass 1 -an -f mp4 /dev/null`<br>`ffmpeg -i in.mp4 -c:v libx264 -b:v 1M -pass 2 out.mp4` | `let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", bit_rate: 1000000L }`<br>`ffmpeg::measure("in.mp4", "stats.log", video)?`<br>`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..video, measured: "stats.log" }))` |
 | Two files from one, decoded once | `ffmpeg -i in.mp4 -vf scale=-2:720 big.mp4 -vf scale=-2:360 small.mp4` | `let big = ffmpeg::output("big.mp4", filter="scale=-2:720")`<br>`let small = ffmpeg::output("small.mp4", filter="scale=-2:360")`<br>`ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [big, small])?.run()` |
 | Only the sound | `ffmpeg -i in.mp4 -vn out.m4a` | `ffmpeg::transcode("in.mp4", "out.m4a", map=["0:a"])` |
+| Smaller, with the sound as it is | `ffmpeg -i in.mp4 -vf scale=-2:720 -c:a copy out.mp4` | `let same = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(), encoder: "copy" }`<br>`ffmpeg::transcode("in.mp4", "out.mp4", filter="scale=-2:720", audio=Some(same))` |
+| Even loudness, with the pictures as they are | `ffmpeg -i in.mp4 -c:v copy -af loudnorm out.mp4` | `let kept = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "copy" }`<br>`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(kept), audio_filter="loudnorm")` |
 
 The Pion lines, here and below, go into a function that returns `Result[.., ffmpeg::FfmpegError]`.
 
@@ -551,7 +554,9 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 ### Films from films (`transcode`, `Transcoder`)
 
 - **What stays**: size, frame rate, also an uneven one, depth of colour and 4:2:2 or 4:4:4 where the encoder takes them, colour marks and HDR10, interlacing, the shape of pixels that are not square, the layout of the channels, languages, tags and chapters. Only the turn of a phone is taken away, since the pictures are turned. A tag with the place of a recording (`location`) stays too: `keep_metadata: false` in `Output` leaves all of them out.
-- **What is left out**: subtitles, covers, attachments and other data of the inputs, and streams are not copied here, only encoded. Outputs of many files (`hls`, `dash`) are `BadArg`: use a `Writer`. Nothing is done on a graphics card but encoding.
+- **Streams as they are**: the encoder `"copy"`, for the video, for the sound or for one track of it, hands them on without loss while the others are encoded. A size, a rate, options or a filter for such a stream are `BadArg`, and `COPY_CONTAINER` says that the format has no place for its codec. When pictures are copied, a cut can only start at a keyframe, as with `remux`: the whole film then starts at the one before `start_us`. `hide_before_start` in the `Clip` has players begin at the moment asked for all the same (MP4 and MOV); what is hidden is still in the file.
+- **Subtitles, cover, attachments**: without `map` the first subtitles that the format can hold go along with the pictures, converted if need be; in Matroska and WebM they go along with sound alone too, as with `ffmpeg`. None do where the output has some in its own `config`, comes from joined films (`concat`) or goes into an `Outlet`. With a `map`, name them (`"0:s"`). The cover goes along where the format has one, attached fonts together with ASS subtitles. `keep_metadata: false` leaves cover and attachments out.
+- **What is left out**: other data of the inputs. Outputs of many files (`hls`, `dash`) are `BadArg`: use a `Writer`. Nothing is done on a graphics card but encoding.
 - **Which streams**: without `map`, the largest video and the sound with the most channels, as `ffmpeg` takes them.
 - **Quality**: without a `bit_rate` or an option of the encoder its own default counts, as with `ffmpeg`. `mpeg4` and the encoders of graphics cards would take one small rate for every size; these get one that goes with the size and the frame rate.
 - **Encoders that are not there**: without `encoder` it takes what FFmpeg prefers for that container, and `NoCodec` says that this build lacks it. The slim build has none of those for sound in Matroska: name one, `aac` for example.
@@ -560,7 +565,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **Files**: each output is written beside its path and takes its place once all are whole. After an error, `close` or a full disk nothing is left, and a file that was there stays as it was; so with the statistics of `Transcoder::measure`. An output for which nothing came, for instance since its filter took all away, is an error too (`COPY_EMPTY`), and then none is kept. `stop` ends the film where it is, as a whole file.
 - **Damage**: `step` gives `InvalidData` once a decoder refuses a piece; call it again to go on without that piece, as the `ffmpeg` command does. `transcode` and `run` end there. What the decoders hide, and a file that ends too early, are no error: compare `copied_us` with `total_us`. Several damaged pieces close together may be told as one. What comes before the first whole picture of a recording is passed over.
 - **Work and memory**: it reads and filters on two threads of its own, and encodes in `step`. Eight pictures at most wait before the filters and eight before the encoders, however long the film is. While nobody calls `step` nothing goes on.
-- **Not the same as `ffmpeg`** in two things: MP4 marks of the input (`major_brand`) are not copied into a Matroska file, and a piece of sound cut out of MPEG-TS is exact to the last bit, where the command is off by one now and then. The files were compared byte by byte with FFmpeg 7.1. With 6.1, 8.0 and 9.1 every packet and every time was the same too; only the FLAC packets of the 9.1 command are shorter.
+- **Not the same as `ffmpeg`** in three things: subtitles go into MP4 and MOV by themselves, where the command wants `-c:s mov_text`, MP4 marks of the input (`major_brand`) are not copied into a Matroska file, and a piece of sound cut out of MPEG-TS is exact to the last bit, where the command is off by one now and then. The files were compared byte by byte with FFmpeg 7.1. With 6.1, 8.0 and 9.1 every packet and every time was the same too; only the FLAC packets of the 9.1 command are shorter.
 - Not in the browser.
 
 ### Copying without encoding (`Remuxer`, `remux`)

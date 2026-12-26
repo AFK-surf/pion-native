@@ -2362,6 +2362,7 @@ typedef struct reader {
     int64_t video_skipped; // count of video frames skipped via video_skip_us since last take
 
     int want_w, want_h, want_rate, want_channels, want_float, threads, upright, to_sdr, hardware, deep;
+    int by_command; // opens an MPEG-TS as the `ffmpeg` command does, which looks for the streams of every programme
     int uncut; // the decoders leave the edge that the codec wants cut off to the caller
 
     struct SwsContext *sws;
@@ -3008,11 +3009,16 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     }
 #if !defined(__EMSCRIPTEN__)
     rc = rc >= 0 ? input_options(r, &opts) : rc;
+    int scans = rc >= 0 && r->by_command && av_dict_get(opts, "scan_all_pmts", NULL, 0) == NULL;
+    rc = scans ? av_dict_set(&opts, "scan_all_pmts", "1", 0) : rc;
 #endif
     if (rc >= 0) {
         rc = open_format(&r->fmt, url, format, without, &opts);
     }
 #if !defined(__EMSCRIPTEN__)
+    if (scans) {
+        av_dict_set(&opts, "scan_all_pmts", NULL, 0); // left over by every other format
+    }
     said = rc >= 0 ? input_opened(r, opts) : 0;
     int left = av_dict_count(opts);
 #endif
@@ -5628,7 +5634,8 @@ static int32_t set_pass(encoder_t *e, const AVCodec *codec, int pass, const char
         char *escaped = NULL;
         rc = av_escape(&escaped, path, ":", AV_ESCAPE_MODE_BACKSLASH, 0);
         const AVDictionaryEntry *own = av_dict_get(*more, "x265-params", NULL, AV_DICT_MATCH_CASE);
-        char *params = rc < 0 ? NULL : av_asprintf("%s%spass=%d:stats=%s", own != NULL ? own->value : "", own != NULL ? ":" : "", pass, escaped);
+        const char *before = own != NULL ? own->value : "";
+        char *params = rc < 0 ? NULL : av_asprintf("%s%spass=%d:stats=%s", before, before[0] != 0 ? ":" : "", pass, escaped);
         av_free(escaped);
         rc = rc < 0 ? rc : params == NULL ? AVERROR(ENOMEM) : av_dict_set(more, "x265-params", params, AV_DICT_DONT_STRDUP_VAL);
     }
@@ -9518,7 +9525,7 @@ static int32_t bsf_check(const remux_t *m);
 static int bsf_put(remux_t *m, lane_t *lane, AVPacket *pkt);
 static int bsf_finish(remux_t *m);
 static void extras_free(extras_t **extras);
-static int32_t files_take(remux_t *m, const AVStream *st, int source);
+static int32_t files_take(const AVOutputFormat *of, extras_t **extras, const AVStream *st, int source);
 static int32_t files_from(remux_t *m, const reader_t *r, int first);
 static int files_source(const extras_t *x, int index);
 static int clocks_move(remux_t *m, const reader_t *r, int64_t at_us);
@@ -9706,13 +9713,14 @@ static int32_t start_source(reader_t *r, const char *url) {
 }
 
 // `mem` stays the caller's. `input`: what the caller says of it, or NULL.
-static int32_t open_source(const char *url, uint8_t *mem, int64_t mem_len, input_t *input, reader_t **out) {
+static int32_t open_source_as(const char *url, uint8_t *mem, int64_t mem_len, input_t *input, int by_command, reader_t **out) {
     reader_t *r = calloc(1, sizeof(*r));
     if (r == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
     r->mem = mem;
     r->mem_len = mem_len;
+    r->by_command = by_command;
 #if !defined(__EMSCRIPTEN__)
     r->input = input_keep(input);
 #else
@@ -9726,6 +9734,10 @@ static int32_t open_source(const char *url, uint8_t *mem, int64_t mem_len, input
     }
     *out = r;
     return 0;
+}
+
+static int32_t open_source(const char *url, uint8_t *mem, int64_t mem_len, input_t *input, reader_t **out) {
+    return open_source_as(url, mem, mem_len, input, 0, out);
 }
 
 // The demuxer reports a failed read as the end of the file.
@@ -10073,11 +10085,8 @@ static int32_t choose_cues(const AVFormatContext *in, int32_t stream, int *found
     }
 }
 
-// Adds what a decoded cue says to `texts`: 1, or 0 when it shows no text.
-static int add_cue(const AVSubtitle *sub, enum AVCodecID id, AVBPrint *texts) {
-    AVBPrint line, plain;
-    av_bprint_init(&line, 0, INT32_MAX);
-    av_bprint_init(&plain, 0, INT32_MAX);
+// The lines of a decoded cue, one text in FFmpeg's own form.
+static void cue_text(const AVSubtitle *sub, enum AVCodecID id, AVBPrint *line) {
     for (unsigned i = 0; i < sub->num_rects; i++) {
         const char *text = sub->rects[i]->ass;
         for (int field = 0; text != NULL && field < 8; field++) { // the event's other fields
@@ -10085,14 +10094,22 @@ static int add_cue(const AVSubtitle *sub, enum AVCodecID id, AVBPrint *texts) {
             text = text == NULL ? NULL : text + 1;
         }
         if (text != NULL) {
-            av_bprintf(&line, line.len == 0 ? "" : "\\N");
+            av_bprintf(line, line->len == 0 ? "" : "\\N");
             if (id == AV_CODEC_ID_ASS || id == AV_CODEC_ID_SSA) {
-                script_text(&line, text);
+                script_text(line, text);
             } else {
-                decoded_text(&line, text, id == AV_CODEC_ID_WEBVTT);
+                decoded_text(line, text, id == AV_CODEC_ID_WEBVTT);
             }
         }
     }
+}
+
+// Adds what a decoded cue says to `texts`: 1, or 0 when it shows no text.
+static int add_cue(const AVSubtitle *sub, enum AVCodecID id, AVBPrint *texts) {
+    AVBPrint line, plain;
+    av_bprint_init(&line, 0, INT32_MAX);
+    av_bprint_init(&plain, 0, INT32_MAX);
+    cue_text(sub, id, &line);
     put_plain(&plain, line.str);
     int shows = plain.str[strspn(plain.str, " \n\t")] != 0;
     if (shows) {
@@ -10354,7 +10371,9 @@ static int copy_params(AVStream *to, const AVStream *from) {
         }
     }
 #endif
-    to->sample_aspect_ratio = from->sample_aspect_ratio;
+    // Muxers look here, some demuxers write only there.
+    AVRational shape = from->sample_aspect_ratio.num != 0 ? from->sample_aspect_ratio : from->codecpar->sample_aspect_ratio;
+    to->sample_aspect_ratio = to->codecpar->sample_aspect_ratio = shape;
     return rc;
 }
 
@@ -10432,6 +10451,16 @@ static int32_t add_lane(remux_t *m, const reader_t *r, int index, bsf_chain_t **
     return rc < 0 ? status_of(rc) : 0;
 }
 
+// Whether a container takes pictures, sound or subtitles of this codec: 1, 0.
+static int takes_codec(const AVOutputFormat *of, enum AVMediaType type, enum AVCodecID id) {
+    int takes = avformat_query_codec(of, id, FF_COMPLIANCE_NORMAL); // below 0: it does not know
+    if (type != AVMEDIA_TYPE_SUBTITLE) {
+        return takes != 0;
+    }
+    // MPEG-TS writes any subtitles, but as private data that nothing reads, except for its own.
+    return takes > 0 || (av_match_name("mpegts", of->name) && (id == AV_CODEC_ID_DVB_SUBTITLE || id == AV_CODEC_ID_DVB_TELETEXT));
+}
+
 // Whether the output container takes the stream, or what the filters make of it: 1, 0.
 static int container_takes(const remux_t *m, const AVStream *st, const bsf_chain_t *bsf) {
     const AVOutputFormat *of = m->fmt->oformat;
@@ -10442,13 +10471,7 @@ static int container_takes(const remux_t *m, const AVStream *st, const bsf_chain
                (place == COVER_PACKET ||
                 (place == COVER_ATTACHMENT && (id == AV_CODEC_ID_MJPEG || id == AV_CODEC_ID_PNG)));
     }
-    enum AVCodecID id = bsf_codec(bsf, st);
-    int takes = avformat_query_codec(of, id, FF_COMPLIANCE_NORMAL); // below 0: it does not know
-    if (st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE) {
-        return takes != 0;
-    }
-    // MPEG-TS writes any subtitles, but as private data that nothing reads, except for its own.
-    return takes > 0 || (av_match_name("mpegts", of->name) && (id == AV_CODEC_ID_DVB_SUBTITLE || id == AV_CODEC_ID_DVB_TELETEXT));
+    return takes_codec(of, st->codecpar->codec_type, bsf_codec(bsf, st));
 }
 
 // Makes the output's streams from the first input's.
@@ -10483,7 +10506,7 @@ static int32_t choose_streams(remux_t *m, const reader_t *r) {
             continue;
         }
         if (type == AVMEDIA_TYPE_ATTACHMENT) { // named by its number
-            int32_t rc = files_take(m, st, i);
+            int32_t rc = files_take(m->fmt->oformat, &m->extras, st, i);
             if (rc != 0) {
                 return rc < 0 ? rc : PION_FFMPEG_E_CONTAINER;
             }
@@ -11219,10 +11242,10 @@ static int32_t begin_clip(remux_t *m) {
 
 // MPEG streams have no place for codec headers but the packets. FFmpeg puts H.264's, HEVC's and AAC's
 // there by itself, but not those of MPEG-4 Part 2.
-static int headers_in_band(const remux_t *m, const AVStream *out, AVPacket *pkt) {
+static int headers_in_band(const AVOutputFormat *of, const AVStream *out, AVPacket *pkt) {
     const AVCodecParameters *par = out->codecpar;
     if (par->codec_id != AV_CODEC_ID_MPEG4 || (pkt->flags & AV_PKT_FLAG_KEY) == 0 || par->extradata_size <= 0 ||
-        !(av_match_name("mpegts", m->fmt->oformat->name) || av_match_name("m4v", m->fmt->oformat->name)) ||
+        !(av_match_name("mpegts", of->name) || av_match_name("m4v", of->name)) ||
         (pkt->size >= par->extradata_size && memcmp(pkt->data, par->extradata, (size_t)par->extradata_size) == 0)) {
         return 0;
     }
@@ -11252,7 +11275,7 @@ static int rides(const remux_t *m, const lane_t *lane) {
 static int write_packet(remux_t *m, int stream, AVPacket *pkt) {
     pkt->stream_index = stream;
     pkt->pos = -1;
-    int rc = headers_in_band(m, m->fmt->streams[stream], pkt);
+    int rc = headers_in_band(m->fmt->oformat, m->fmt->streams[stream], pkt);
     if (rc >= 0) {
         rc = av_interleaved_write_frame(m->fmt, pkt); // takes the packet, also when it fails
     }

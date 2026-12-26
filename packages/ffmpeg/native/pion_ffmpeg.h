@@ -657,7 +657,7 @@ int64_t pion_ffmpeg_transcode_open(int32_t threads);
 // The next input, as `remux_add` takes one, but its start and end are kept to the picture and the sample. `input`: as for
 // `reader_open_with`.
 int32_t pion_ffmpeg_transcode_input(int64_t h, const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
-                                    int64_t start_us, int64_t end_us, const char *input, int64_t input_len);
+                                    int64_t start_us, int64_t end_us, int32_t hide, const char *input, int64_t input_len);
 // The next output: a file, an outlet, or with WCFG_PASS 1 neither. `names`, `cfg` and the description (`text` to
 // `cover_len`) are the writer's, with these differences: a size, rate or channel count of 0 is the input's, one track
 // stands for all sound that has none of its own, and what tells of the caller's samples (DEEP, TRANSFER, the light, FLOAT)

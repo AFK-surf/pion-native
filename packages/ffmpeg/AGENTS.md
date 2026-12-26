@@ -237,4 +237,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - `close` leaves the freeing to a thread, since an encoder takes its time; tests wait for those with `tc_settle`.
 - A decoder that refuses a packet is damage (`is_damage`), told once by `step`, and the film goes on when it is called again; everything else ends all outputs.
 - A setting that this way cannot honour is `BAD_ARG`, never left out.
+- A stream with the encoder `copy` is read on the reading thread and goes past the filters, but the order in which packets are written is still told by their times alone. When pictures are copied the whole clip starts at their keyframe, the streams that are encoded too.
+- What is copied is written only as far as the encoders are (`is_copy_due`), so that `stop` ends all streams at one time, and `step` tells of no progress before there is a file to keep.
+- Which subtitles go along, and in which format, is the command's own rule (`fftools`), so read it again with a new version; only into MP4 and MOV they go unasked. The streams of an output may come in any order (a graph's first), so look at the kind of each. They never decide when an output is over.
 - ThreadSanitizer cannot see inside FFmpeg: `__tsan_default_suppressions` leaves out races with one side in its libraries only.

@@ -2925,6 +2925,10 @@ pub struct Output {
   /// takes them. One `AudioConfig` stands for all tracks that have none of their own. A setting for a stream that the output
   /// has not is `NoStream`.
   ///
+  /// The encoder `"copy"` hands a stream on as it is, without loss and with next to no work, while others are encoded:
+  /// `audio_config()` with it is `-c:a copy`. Nothing else can be set for that stream, and no filter or graph can reach it
+  /// (`BadArg`); `COPY_CONTAINER` when the format has no place for its codec.
+  ///
   /// What tells a `Writer` about the program's pictures and samples is `BadArg` here, since the input says it: `pixels`,
   /// `transfer`, `light` and `sample_format`.
   pub config : WriterConfig
@@ -2984,11 +2988,13 @@ Prepares `outputs` from `inputs`; `step` does the work. This is the `ffmpeg` com
 
 The graph names what it takes `[0:v]`, `[1:a:0]` and so on, and what it gives as it likes: each of its outputs has to go into exactly one file, by its name in `Output.map`. Clips are joined by its `concat`: `"[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1"`. The rules for filters and `files` are those of `Filter::open`.
 
-A clip starts and ends at the very picture and sample here, whatever its keyframes. `Clip.hide_before_start` is `BadArg`. Pictures are turned upright; pixels that are not square stay so, and the file says it. A stream that changes its size on the way is scaled to what it began with.
+A clip starts and ends at the very picture and sample here, whatever its keyframes. Only where its pictures are copied it starts at the keyframe before, with all its streams. `Clip.hide_before_start` then has players begin at the moment asked for, in MP4 and MOV; it is `BadArg` when no stream is copied. Pictures are turned upright, those that are copied only by what the file says; pixels that are not square stay so, and the file says it. A stream that changes its size on the way is scaled to what it began with.
 
 Without a `bit_rate` or an option for the quality the encoder's own default counts. Where that is one fixed small number (`mpeg4`, the encoders of graphics cards), the pictures get a rate that goes with their size and number instead.
 
-Everything that can be refused is refused here, before any file is made. Each output goes to a temporary file beside its path; once all are complete they take their places, so an output may replace an input. Subtitles, covers and attachments of the inputs are left out. Two outputs with one path are `BadArg`, and so are formats of many files (`hls`, `dash`).
+Everything that can be refused is refused here, before any file is made. Each output goes to a temporary file beside its path; once all are complete they take their places, so an output may replace an input. Two outputs with one path are `BadArg`, and so are formats of many files (`hls`, `dash`).
+
+Subtitles go along as `ffmpeg` has them do: with a `map` those it names, without one the first that the container can hold, converted if need be; not then for an output with subtitles of its own, from a `concat` or into an outlet. So do the cover and, with ASS subtitles, the attachments, unless `keep_metadata` is `false`.
 
 `threads` is for the graph and for each decoder; `WriterConfig.threads` for the encoders and `Output.filter`.
 

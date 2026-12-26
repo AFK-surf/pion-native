@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs each command of the table in README.md and the Pion lines beside it, and compares what they make: every packet,
-# every time and all that the files say of their streams. Then the first two rows again with films of other kinds.
+# every time and all that the files say of their streams. Then the first two rows again with films of other kinds, and the last two with some.
 #
 #   sh packages/ffmpeg/e2e/transcode/compare.sh    # wants pionc, and `ffmpeg` and `ffprobe` of the FFmpeg that it links
 #
@@ -70,18 +70,21 @@ both() {
   (cd "$1/c" && sh -e ../run >../c.log 2>&1) || { echo "$1: the command FAILED: $(head -3 "$1/c.log")"; return; }
   (cd "$1/p" && "$exe" "$2" >../p.log 2>&1) || { echo "$1: the Pion lines FAILED: $(head -3 "$1/p.log")"; return; }
 }
-for row in 1 2 3 4 5 6 7 8 9 10; do both "row-$row" $row in.mp4; done
+for row in 1 2 3 4 5 6 7 8 9 10 11 12; do both "row-$row" $row in.mp4; done
 for kind in ten-bits.mkv yuv444.mkv hdr10.mp4 uneven.mkv portrait.mp4 interlaced.ts surround.mkv; do
   for row in 1 2; do both "${kind%.*}-$row" $row $kind; done
 done
-for d in row-* *-1 *-2; do [ -d "$d/p" ] && [ ! -e "$d/seen" ] && : >"$d/seen" && compare "$d"; done
+for kind in portrait.mp4 interlaced.ts surround.mkv; do
+  for row in 11 12; do both "${kind%.*}-$row" $row $kind; done
+done
+for d in row-* *-1 *-2 *-11 *-12; do [ -d "$d/p" ] && [ ! -e "$d/seen" ] && : >"$d/seen" && compare "$d"; done
 rows=$(ls -d row-* | wc -l)
-[ "$rows" = 10 ] || bad=1
+[ "$rows" = 12 ] || bad=1
 # What is shown is what was run.
-grep -o '`[^`]*`' "$here/../../README.md" | tr -d '`' | grep -E '^(ffmpeg::(transcode|measure|Transcoder)|let (clips|graph|video|big|small) )' | while read -r line; do
+grep -o '`[^`]*`' "$here/../../README.md" | tr -d '`' | grep -E '^(ffmpeg::(transcode|measure|Transcoder)|let (clips|graph|video|big|small|same|kept) )' | while read -r line; do
   grep -qF -- "$line" "$here/src/main.pion" || echo "not in main.pion: $line"
 done >missing
 cat missing
 [ ! -s missing ] || bad=1
-[ $bad = 0 ] && echo "the same: all ten rows, and seven other kinds of films"
+[ $bad = 0 ] && echo "the same: all twelve rows, and seven other kinds of films"
 exit $bad

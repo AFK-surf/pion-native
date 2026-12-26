@@ -31,6 +31,8 @@ const DEFAULT_NPM_ENV = {
   npm_config_audit: 'false',
   npm_config_fund: 'false',
   npm_config_update_notifier: 'false',
+  npm_config_prefer_offline: 'true',
+  npm_config_package_lock: 'false',
 };
 const isUnknownWebDriverError = (error) => error?.webdriverError === 'unknown error';
 const isHostedSafariJob = () =>

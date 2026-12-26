@@ -50,7 +50,7 @@ node node_modules/ffmpeg-web/serve.mjs .
 </script>
 ```
 
-要下载的只有这个包，2.8 MB。下载完以后，用脚本照上面的命令跑、选一个视频，大约一秒就看到第一帧（Linux 上的 Chrome，Mac 上的 Chrome 和 Safari 都试过）。访问网页的人要加载 2.6 MB（服务器开了压缩）或 8.2 MB（没开）。
+要下载的只有这个包，2.9 MB。下载完以后，用脚本照上面的命令跑、选一个视频，大约一秒就看到第一帧（Linux 上的 Chrome，Mac 上的 Chrome 和 Safari 都试过）。访问网页的人要加载 2.7 MB（服务器开了压缩）或 8.5 MB（没开）。
 
 - **这个包**在本仓库的 [release](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg_web-v0.2.0) 里，不在 npm 的仓库里。那里的 `.zip` 内容相同，给不用 npm 的网页：`src/` 和 `dist/` 必须相邻，而且和网页同源（协议、域名和端口都相同）。
 - **在哪里能用**：引擎用到的功能，浏览器只在 `https:` 和 `localhost` 上开放，双击打开的本地文件不行。不需要特殊的响应头（不用 `COOP`、`COEP`）；如果网页设了内容安全策略（CSP），`script-src` 里要有 `'wasm-unsafe-eval'`。

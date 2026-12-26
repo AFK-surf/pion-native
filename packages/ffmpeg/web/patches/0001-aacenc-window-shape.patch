@@ -2,39 +2,50 @@ FFmpeg-Version: 8.1.4
 Modified-Files: libavcodec/aacenc.h, libavcodec/aacenc.c
 Modified-Date: 2026-12-25
 License: LGPL-2.1-or-later
-Reason: Add -aac_window_shape option (-1=auto, 0=sine, 1=kbd) to the native AAC
-  encoder so audio splice-zone re-encoding matches the original stream's MDCT
-  window shape across cut boundaries without re-encoding the whole audio track.
-  Default -1 leaves encoding output byte-for-byte identical to unpatched FFmpeg.
+Reason: Add -aac_window_shape (-1=auto, 0=sine, 1=kbd) and -aac_window_long_only
+  (0=auto, 1=ONLY_LONG_SEQUENCE) options to the native AAC encoder so audio
+  splice-zone re-encoding matches the original stream's MDCT window sequence and
+  shape across cut boundaries without re-encoding the whole audio track.
+  Defaults (-1, 0) leave encoding output byte-for-byte identical to unpatched FFmpeg.
 
 --- a/libavcodec/aacenc.h
 +++ b/libavcodec/aacenc.h
-@@ -69,6 +69,8 @@ typedef struct AACEncOptions {
+@@ -69,6 +69,9 @@ typedef struct AACEncOptions {
      int pce;
      int mid_side;
      int intensity_stereo;
-+    /* Modified 2026-12-25: add aac_window_shape option for splice-boundary MDCT matching. */
++    /* Modified 2026-12-25: add aac_window_shape and aac_window_long_only for splice-boundary MDCT matching. */
 +    int window_shape;
++    int long_only;
  } AACEncOptions;
  
  /**
 --- a/libavcodec/aacenc.c
 +++ b/libavcodec/aacenc.c
-@@ -881,6 +881,9 @@ static int aac_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
+@@ -881,6 +881,17 @@ static int aac_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
              } else {
                  wi[ch] = s->psy.model->window(&s->psy, samples2, la, s->cur_channel,
                                                ics->window_sequence[0]);
-+                /* Modified 2026-12-25: allow forcing MDCT window shape (-1=auto, 0=sine, 1=kbd). */
++                /* Modified 2026-12-25: allow forcing ONLY_LONG_SEQUENCE and MDCT window shape for splice matching. */
++                if (s->options.long_only) {
++                    wi[ch].window_type[0] = wi[ch].window_type[1] = ONLY_LONG_SEQUENCE;
++                    wi[ch].num_windows    = 1;
++                    wi[ch].grouping[0]    = 1;
++                    wi[ch].clipping[0]    = 0;
++                    if (s->options.window_shape < 0)
++                        wi[ch].window_shape = 1;
++                }
 +                if (s->options.window_shape >= 0)
 +                    wi[ch].window_shape = s->options.window_shape;
              }
              ics->window_sequence[1] = ics->window_sequence[0];
              ics->window_sequence[0] = wi[ch].window_type[0];
-@@ -1310,6 +1313,7 @@ static const AVOption aacenc_options[] = {
+@@ -1310,6 +1321,8 @@ static const AVOption aacenc_options[] = {
      {"aac_pns", "Perceptual noise substitution", offsetof(AACEncContext, options.pns), AV_OPT_TYPE_BOOL, {.i64 = 1}, -1, 1, AACENC_FLAGS},
      {"aac_tns", "Temporal noise shaping", offsetof(AACEncContext, options.tns), AV_OPT_TYPE_BOOL, {.i64 = 1}, -1, 1, AACENC_FLAGS},
      {"aac_pce", "Forces the use of PCEs", offsetof(AACEncContext, options.pce), AV_OPT_TYPE_BOOL, {.i64 = 0}, -1, 1, AACENC_FLAGS},
 +    {"aac_window_shape", "Force AAC window shape (-1=auto, 0=sine, 1=kbd)", offsetof(AACEncContext, options.window_shape), AV_OPT_TYPE_INT, {.i64 = -1}, -1, 1, AACENC_FLAGS},
++    {"aac_window_long_only", "Force ONLY_LONG_SEQUENCE windows (0=auto, 1=long-only)", offsetof(AACEncContext, options.long_only), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, AACENC_FLAGS},
      FF_AAC_PROFILE_OPTS
      {NULL}
  };

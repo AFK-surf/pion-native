@@ -6,6 +6,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { launch } from './chrome.mjs';
@@ -384,27 +385,29 @@ test('non-AAC-LC audio profiles fall back cleanly to audio re-encode while keepi
   assert.deepEqual((await beeps(out.path)).map((ms) => Math.round(ms / 10)), [10, 58, 106]);
 });
 
-test('audio with mid-run timestamp gaps or late start falls back cleanly with zero A/V drift', async () => {
+test('audio with mid-run timestamp gaps bridges locally and late start / huge jumps fall back with distinct reasons', async () => {
   const decodeMono = async (p) => {
     const { stdout } = await ffmpeg('-i', p, '-vn', '-ac', '1', '-ar', '48000', '-f', 'f32le', '-');
     return new Float32Array(stdout.buffer, stdout.byteOffset, stdout.byteLength / 4);
   };
-  const lagMs = (a, b, centerS, winS = 0.25, maxLagS = 0.6) => {
+  const audioHashes = async (p) => (await ffmpeg('-i', p, '-map', '0:a:0', '-c', 'copy', '-f', 'framehash', '-')).stdout.toString()
+    .split('\n').filter((line) => line && line[0] !== '#').map((line) => line.split(',').at(-1).trim());
+  const lagMs = (a, b, centerS, winS = 0.25, maxFineMs = 25) => {
     const sr = 48000;
     const c = Math.round(centerS * sr);
     const half = Math.round((winS * sr) / 2);
-    const maxL = Math.round(maxLagS * sr);
+    const maxL = Math.round((maxFineMs * sr) / 1000);
     let bestLag = 0, bestCorr = -Infinity;
-    for (let lag = -maxL; lag <= maxL; lag += 24) { // 0.5 ms coarse
+    for (let lag = -maxL; lag <= maxL; lag++) {
       let s = 0;
-      for (let i = -half; i < half; i += 4) {
+      for (let i = -half; i < half; i += 8) {
         const ia = c + i, ib = c + i + lag;
         if (ia >= 0 && ia < a.length && ib >= 0 && ib < b.length) s += a[ia] * b[ib];
       }
       if (s > bestCorr) { bestCorr = s; bestLag = lag; }
     }
     let fineLag = bestLag, fineCorr = -Infinity;
-    for (let lag = bestLag - 24; lag <= bestLag + 24; lag++) {
+    for (let lag = bestLag - 4; lag <= bestLag + 4; lag++) {
       let s = 0;
       for (let i = -half; i < half; i++) {
         const ia = c + i, ib = c + i + lag;
@@ -415,9 +418,10 @@ test('audio with mid-run timestamp gaps or late start falls back cleanly with ze
     return (fineLag * 1000) / sr;
   };
 
-  // 1. Mid-run +0.40 s gap inside part 0 (at 0.70 s of a 3.84 s clip): audio after the gap must stay aligned.
+  // 1. Mid-run +0.40 s gap inside part 0 (at 0.70 s of a 3.84 s clip): smart-cuts across the gap as a local seam,
+  //    copying both sides verbatim with <= half-frame (10.67 ms) A/V quantization and zero cumulative drift.
   await ffmpeg('-stream_loop', '1', '-i', at('closed264-silent.mp4'), '-c', 'copy', at('gap-silent.mp4'));
-  await ffmpeg('-f', 'lavfi', '-i', 'anoisesrc=d=3.84:r=48000:a=0.4:seed=7', '-c:a', 'pcm_s16le', at('noise.wav'));
+  await ffmpeg('-f', 'lavfi', '-i', 'anoisesrc=d=3.84:r=48000:a=0.4:seed=7', '-af', 'lowpass=f=2500', '-c:a', 'pcm_s16le', at('noise.wav'));
   await ffmpeg('-i', at('gap-silent.mp4'), '-i', at('noise.wav'), '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', at('noise-base.mp4'));
   await ffmpeg('-i', at('noise-base.mp4'), '-c', 'copy',
     '-bsf:a', 'setts=pts=if(gt(PTS\\,33600)\\,PTS+19200\\,PTS):dts=if(gt(PTS\\,33600)\\,PTS+19200\\,PTS)',
@@ -425,14 +429,18 @@ test('audio with mid-run timestamp gaps or late start falls back cleanly with ze
   const gapParts = [[0, 1_920_000], [2_400_000, 3_840_000]];
   const gapCopy = await exported('audio-gap.mp4', edit(gapParts));
   const gapFull = await exported('audio-gap.mp4', edit(gapParts), { copy: 'never' });
-  assert.deepEqual([gapCopy.copied, gapFull.copied], [true, false]);
+  assert.deepEqual([gapCopy.copied, gapCopy.fellBack, gapFull.copied], [true, null, false]);
+  const inGap = new Set(await audioHashes(at('audio-gap.mp4')));
+  const outGap = await audioHashes(gapCopy.path);
+  const verbGap = outGap.filter((h) => inGap.has(h)).length;
+  assert.ok(verbGap > outGap.length * 0.6, `expected verbatim AAC copy around mid-run gap, got ${verbGap}/${outGap.length}`);
   const [gPcm, gfPcm] = [await decodeMono(gapCopy.path), await decodeMono(gapFull.path)];
   for (const t of [0.3, 1.5, 2.7]) {
     const off = lagMs(gfPcm, gPcm, t);
-    assert.ok(Math.abs(off) < 5, `mid-run gap drift at ${t}s: ${off.toFixed(2)}ms`);
+    assert.ok(Math.abs(off) <= 11, `mid-run gap drift at ${t}s: ${off.toFixed(2)}ms`);
   }
 
-  // 2. Audio starting +0.15 s after video while part 0 starts at 0: part 0 audio must not shift early.
+  // 2. Audio starting +0.15 s after video while part 0 starts at 0: falls back with a specific reason and < 5 ms drift.
   await ffmpeg('-i', at('noise-base.mp4'), '-c', 'copy',
     '-bsf:a', 'setts=pts=PTS+7200:dts=PTS+7200',
     at('audio-late.mp4'));
@@ -440,11 +448,20 @@ test('audio with mid-run timestamp gaps or late start falls back cleanly with ze
   const lateCopy = await exported('audio-late.mp4', edit(lateParts));
   const lateFull = await exported('audio-late.mp4', edit(lateParts), { copy: 'never' });
   assert.deepEqual([lateCopy.copied, lateFull.copied], [true, false]);
+  assert.match(String(lateCopy.fellBack), /first packet starts too late/);
   const [lPcm, lfPcm] = [await decodeMono(lateCopy.path), await decodeMono(lateFull.path)];
   for (const t of [0.6, 1.1, 2.0]) {
     const off = lagMs(lfPcm, lPcm, t);
     assert.ok(Math.abs(off) < 5, `late-start audio drift at ${t}s: ${off.toFixed(2)}ms`);
   }
+
+  // 3. Huge (+2.5 s > 2 s cap) mid-run audio jump exceeds local-splice cap and surfaces its own reason in fellBack.
+  await ffmpeg('-i', at('noise-base.mp4'), '-c', 'copy',
+    '-bsf:a', 'setts=pts=if(gt(PTS\\,33600)\\,PTS+120000\\,PTS):dts=if(gt(PTS\\,33600)\\,PTS+120000\\,PTS)',
+    at('audio-huge-jump.mp4'));
+  const hugeCopy = await exported('audio-huge-jump.mp4', edit([[0, 3_600_000]]));
+  assert.equal(hugeCopy.copied, true);
+  assert.match(String(hugeCopy.fellBack), /timestamp jump too large/);
 });
 
 test('an end may lie anywhere that needs no picture after it', async () => {
@@ -2346,4 +2363,243 @@ test('probeBridgeFullRange does not cache a transient encoder failure', async ()
   assert.equal(r.first.because, 'cut');
   assert.equal(r.second.possible, true);
   assert.ok(r.second.encodedUs > 0);
+});
+
+test('joined-export re-cut preserves exact FFmpeg decoded frame count across inline SPS reorder changes', async () => {
+  // Three shortest joined-export pairs where segment 1 has 0 reorder (avcC SPS) and segment 2 carries an
+  // inline SPS with B-frame reordering (no VUI / bf=3 / bf=2). Re-cutting the joined export as a single file
+  // must scan inline SPS reorder bounds so FFmpeg decodes every packet without -strict strict.
+  const mk = (name, fps, x264) => ffmpeg(
+    '-f', 'lavfi', '-i', `testsrc2=s=160x90:r=${fps}:d=2.4`,
+    '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=2.4',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '24', '-keyint_min', '24', '-sc_threshold', '0',
+    '-preset', 'ultrafast', ...x264,
+    '-c:a', 'aac', '-b:a', '128k', at(name),
+  );
+  await Promise.all([
+    mk('rc-nobnv.mp4', '30', ['-bf', '0', '-x264-params', 'vui=0:pic_order_cnt_type=2']),
+    mk('rc-novui.mp4', '30', ['-bf', '2', '-x264-params', 'b-pyramid=strict:vui=0']),
+    mk('rc-b0-2997.mp4', '30000/1001', ['-bf', '0']),
+    mk('rc-b3-2997.mp4', '30000/1001', ['-bf', '3', '-x264-params', 'b-pyramid=strict']),
+    mk('rc-x0.mp4', '30', ['-bf', '0', '-profile:v', 'main']),
+    mk('rc-x2.mp4', '30', ['-bf', '2', '-x264-params', 'b-pyramid=normal', '-profile:v', 'high']),
+  ]);
+  const countPktsAndDecoded = async (path) => {
+    const { stdout: pOut } = await run('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0', '-count_packets', '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', path,
+    ]);
+    const pkts = Number(pOut.trim().replace(/,/g, ''));
+    const { stdout: dOut } = await ffmpeg('-i', path, '-map', '0:v:0', '-fps_mode', 'passthrough', '-f', 'framemd5', '-');
+    const decoded = dOut.toString().split('\n').filter((l) => l && !l.startsWith('#')).length;
+    const { stdout: sOut } = await ffmpeg('-strict', 'strict', '-i', path, '-map', '0:v:0', '-fps_mode', 'passthrough', '-f', 'framemd5', '-');
+    const decodedStrict = sOut.toString().split('\n').filter((l) => l && !l.startsWith('#')).length;
+    return { pkts, decoded, decodedStrict };
+  };
+
+  const pairs = [
+    { name: 'nobnv+novui', a: 'rc-nobnv.mp4', b: 'rc-novui.mp4', fps: 30 },
+    { name: 'base2997+b3', a: 'rc-b0-2997.mp4', b: 'rc-b3-2997.mp4', fps: 30000 / 1001 },
+    { name: 'x0+x2', a: 'rc-x0.mp4', b: 'rc-x2.mp4', fps: 30 },
+  ];
+  for (const pair of pairs) {
+    const res = await page.run(async ({ a, b, fps }) => {
+      const [ma, mb] = await Promise.all([
+        window.engine.open(await bytes(a)),
+        window.engine.open(await bytes(b)),
+      ]);
+      const joined = window.engine.join({ 1: ma, 2: mb });
+      try {
+        const exp1 = await joined.export({
+          canvas: { width: 160, height: 90, fps },
+          parts: [
+            { file: 1, startUs: 0, endUs: 1_900_000 },
+            { file: 2, startUs: 200_000, endUs: 2_200_000 },
+          ],
+        }, { sink: 'memory', copy: 'auto' });
+        const joinedBlob = exp1.file;
+        const m2 = await window.engine.open(joinedBlob);
+        try {
+          const exp2 = await m2.export({
+            parts: [
+              { startUs: 250_000, endUs: 1_350_000 },
+              { startUs: 1_550_000, endUs: 3_550_000 },
+            ],
+          }, { sink: 'memory', copy: 'auto' });
+          const outBytes = Array.from(new Uint8Array(await exp2.file.arrayBuffer()));
+          const info = {
+            joinCopied: exp1.copied,
+            recutCopied: exp2.copied,
+            recutFellBack: exp2.fellBack ?? null,
+            outBytes,
+          };
+          await exp2.release?.();
+          return info;
+        } finally {
+          await m2.close();
+          await exp1.release?.();
+        }
+      } finally {
+        await joined.close();
+        await ma.close();
+        await mb.close();
+      }
+    }, pair);
+
+    assert.equal(res.joinCopied, true, `${pair.name}: initial join must copy`);
+    assert.equal(res.recutCopied, true, `${pair.name}: re-cut must copy`);
+    assert.equal(res.recutFellBack, null, `${pair.name}: unexpected fallback ${res.recutFellBack}`);
+    const outPath = at(`recut-${pair.name.replace('+', '-')}.mp4`);
+    await writeFile(outPath, Buffer.from(res.outBytes));
+    const { pkts, decoded, decodedStrict } = await countPktsAndDecoded(outPath);
+    assert.ok(pkts > 60, `${pair.name}: expected >60 packets, got ${pkts}`);
+    assert.equal(decoded, pkts, `${pair.name}: FFmpeg dropped frames (${decoded} decoded vs ${pkts} packets, strict=${decodedStrict})`);
+    assert.equal(decoded, decodedStrict, `${pair.name}: default decode (${decoded}) != strict decode (${decodedStrict})`);
+  }
+});
+
+test('smart-cut audio seams: keep-to-EOF verbatim tail, Apple/FFmpeg drum long-only retry within +3 dB, and +-257 sample jumps', async () => {
+  const appleM4a = fileURLToPath(new URL('./fixtures/drums-apple.m4a', import.meta.url));
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=30:d=3.84',
+    '-i', appleM4a,
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '30', '-keyint_min', '30', '-sc_threshold', '0', '-bf', '0', '-preset', 'ultrafast',
+    '-c:a', 'copy', '-shortest', at('drums-apple.mp4'),
+  );
+  await ffmpeg('-i', at('drums-apple.mp4'), '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', at('drums-ffmpeg.mp4'));
+
+  const audioHashes = async (p) => (await ffmpeg('-i', p, '-map', '0:a:0', '-c', 'copy', '-f', 'framehash', '-')).stdout.toString()
+    .split('\n').filter((line) => line && line[0] !== '#').map((line) => line.split(',').at(-1).trim());
+  const decodeMono = async (p, af = null) => {
+    const args = ['-i', p, '-vn', ...(af ? ['-af', af] : []), '-ac', '1', '-ar', '48000', '-f', 'f32le', '-'];
+    const { stdout } = await ffmpeg(...args);
+    return new Float32Array(stdout.buffer, stdout.byteOffset, stdout.byteLength / 4);
+  };
+  const bestShift = (ref, cand, refStart, candStart, len, maxShift = 512) => {
+    let best = 0, bc = -Infinity;
+    for (let sh = -maxShift; sh <= maxShift; sh++) {
+      let s = 0;
+      for (let i = 0; i < len; i += 4) {
+        const ir = refStart + i, ic = candStart + i + sh;
+        if (ir >= 0 && ir < ref.length && ic >= 0 && ic < cand.length) s += ref[ir] * cand[ic];
+      }
+      if (s > bc) { bc = s; best = sh; }
+    }
+    let fine = best, be = Infinity;
+    for (let sh = best - 4; sh <= best + 4; sh++) {
+      let e = 0, n = 0;
+      for (let i = 0; i < len; i++) {
+        const ir = refStart + i, ic = candStart + i + sh;
+        if (ir >= 0 && ir < ref.length && ic >= 0 && ic < cand.length) {
+          const d = ref[ir] - cand[ic];
+          e += d * d; n++;
+        }
+      }
+      if (n > 0 && e / n < be) { be = e / n; fine = sh; }
+    }
+    return fine;
+  };
+  const rmsRange = (a, as, b, bs, len) => {
+    let s = 0, n = 0;
+    for (let i = 0; i < len; i++) {
+      const ia = as + i, ib = bs + i;
+      if (ia >= 0 && ia < a.length && ib >= 0 && ib < b.length) {
+        const d = a[ia] - b[ib];
+        s += d * d; n++;
+      }
+    }
+    return n > 0 ? Math.sqrt(s / n) : 0;
+  };
+
+  // 1. Keep-to-EOF copies the final packets verbatim (zero tail bridge re-encode) on both Apple and FFmpeg AAC.
+  for (const name of ['drums-apple.mp4', 'drums-ffmpeg.mp4']) {
+    const eof = await exported(name, edit([[760_000, 3_840_000]]));
+    assert.deepEqual([eof.copied, eof.fellBack], [true, null], `${name} EOF`);
+    const srcH = await audioHashes(at(name));
+    const outH = await audioHashes(eof.path);
+    assert.deepEqual(outH.slice(-10), srcH.slice(-10), `${name}: last 10 audio packets must be verbatim at EOF`);
+  }
+
+  // 2. Cuts right across sharp drum transients (including cuts triggering aac_window_long_only=1) never fall back
+  //    to full audio re-encode and stay within +3 dB of full-reencode neighbor RMS error.
+  for (const [name, cutUs, p2Us] of [
+    ['drums-apple.mp4', 1_450_000, 2_250_000],
+    ['drums-apple.mp4', 1_510_000, 2_310_000],
+    ['drums-ffmpeg.mp4', 1_450_000, 2_250_000],
+    ['drums-ffmpeg.mp4', 1_510_000, 2_310_000],
+  ]) {
+    const parts = [[0, cutUs], [p2Us, 3_840_000]];
+    const sm = await exported(name, edit(parts));
+    const fu = await exported(name, edit(parts), { copy: 'never' });
+    assert.deepEqual([sm.copied, sm.fellBack], [true, null], `${name} @ ${cutUs}`);
+    const [srcPcm, smPcm, fuPcm] = await Promise.all([decodeMono(at(name)), decodeMono(sm.path), decodeMono(fu.path)]);
+    const sr = 48000, cutS = cutUs / 1e6, p2S = p2Us / 1e6;
+    const shSmL = bestShift(srcPcm, smPcm, Math.round((cutS - 0.6) * sr), Math.round((cutS - 0.6) * sr), 16000, 128);
+    const shFuL = bestShift(srcPcm, fuPcm, Math.round((cutS - 0.6) * sr), Math.round((cutS - 0.6) * sr), 16000, 128);
+    const shSmR = bestShift(srcPcm, smPcm, Math.round((p2S + 0.35) * sr), Math.round((cutS + 0.35) * sr), 16000, 512);
+    const shFuR = bestShift(srcPcm, fuPcm, Math.round((p2S + 0.35) * sr), Math.round((cutS + 0.35) * sr), 16000, 512);
+    const smL = rmsRange(srcPcm, Math.round((cutS - 0.12) * sr), smPcm, Math.round((cutS - 0.12) * sr) + shSmL, Math.round(0.105 * sr));
+    const smR = rmsRange(srcPcm, Math.round((p2S + 0.015) * sr), smPcm, Math.round((cutS + 0.015) * sr) + shSmR, Math.round(0.105 * sr));
+    const smBridge = Math.sqrt((smL * smL + smR * smR) / 2);
+    const fuL = rmsRange(srcPcm, Math.round((cutS - 0.12) * sr), fuPcm, Math.round((cutS - 0.12) * sr) + shFuL, Math.round(0.105 * sr));
+    const fuR = rmsRange(srcPcm, Math.round((p2S + 0.015) * sr), fuPcm, Math.round((cutS + 0.015) * sr) + shFuR, Math.round(0.105 * sr));
+    const fuBridge = Math.sqrt((fuL * fuL + fuR * fuR) / 2);
+    const db = 20 * Math.log10(Math.max(1e-7, smBridge) / Math.max(1e-7, fuBridge));
+    assert.ok(db <= 3.0, `${name} @ ${cutUs}: seam RMS ${smBridge.toFixed(5)} vs full-reencode ${fuBridge.toFixed(5)} (${db.toFixed(2)} dB > +3 dB)`);
+  }
+
+  // 3. Periodic +-257-sample mid-run timestamp discontinuities splice locally (copying >= 80% packets verbatim)
+  //    and track container PTS within half an AAC frame (<= 11 ms) with zero cumulative drift.
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=30:d=7.0',
+    '-f', 'lavfi', '-i', 'anoisesrc=d=7.0:r=48000:a=0.4:seed=23', '-af', 'lowpass=f=2000',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '30', '-keyint_min', '30', '-sc_threshold', '0', '-bf', '0', '-preset', 'ultrafast',
+    '-c:a', 'aac', '-b:a', '128k', at('disc-base.mp4'),
+  );
+  for (const [label, expr] of [
+    ['pos257', 'setts=pts=PTS+257*floor(N/48):dts=DTS+257*floor(N/48)'],
+    ['neg257', 'setts=pts=PTS-257*floor(N/48):dts=DTS-257*floor(N/48)'],
+  ]) {
+    const fn = `disc-${label}.mp4`;
+    await ffmpeg('-i', at('disc-base.mp4'), '-c', 'copy', '-bsf:a', expr, at(fn));
+    const out = await exported(fn, edit([[0, 6_000_000]]));
+    assert.deepEqual([out.copied, out.fellBack], [true, null], `${label} must bridge locally without fallback`);
+    const srcH = new Set(await audioHashes(at(fn)));
+    const outH = await audioHashes(out.path);
+    const verb = outH.filter((h) => srcH.has(h)).length;
+    assert.ok(verb / outH.length >= 0.80, `${label}: expected >=80% verbatim packets, got ${verb}/${outH.length}`);
+    const refPcm = await decodeMono(at(fn), 'aresample=async=1000:min_hard_comp=0.001:first_pts=0');
+    const outPcm = await decodeMono(out.path);
+    for (const t of [1.5, 3.5, 5.2]) {
+      const sh = bestShift(refPcm, outPcm, Math.round(t * 48000), Math.round(t * 48000), 12000, 1500);
+      const ms = (Math.abs(sh) * 1000) / 48000;
+      assert.ok(ms <= 11.0, `${label} drift at ${t}s: ${ms.toFixed(2)}ms (${sh} samples)`);
+    }
+  }
+
+  // 4. Fragmented MP4 with global_sidx (partial initial sample index): early cuts MUST NOT trigger copy_to_eof
+  //    or leak trailing audio beyond the requested cut end, while a true keep-to-EOF cut still copies tail verbatim.
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=30:d=24',
+    '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=24',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '45', '-keyint_min', '45', '-sc_threshold', '0', '-bf', '0', '-preset', 'ultrafast',
+    '-c:a', 'aac', '-b:a', '128k',
+    '-movflags', 'frag_keyframe+empty_moov+default_base_moof+global_sidx',
+    at('frag-sidx-24s.mp4'),
+  );
+  for (const [label, parts, wantS] of [
+    ['frag-sidx [0,1.51s]', [[0, 1_510_000]], 1.51],
+    ['frag-sidx [0,2.12s]', [[0, 2_120_000]], 2.12],
+    ['frag-sidx join [0,1s]+[0.5,2.0s]', [[0, 1_000_000], [500_000, 2_000_000]], 2.5],
+  ]) {
+    const out = await exported('frag-sidx-24s.mp4', edit(parts));
+    assert.deepEqual([out.copied, out.fellBack], [true, null], label);
+    const info = await streams(out.path);
+    const aDur = Number(info.audio.duration);
+    assert.ok(Math.abs(aDur - wantS) < 0.15, `${label}: leaked audio duration ${aDur.toFixed(3)}s (want ~${wantS.toFixed(3)}s)`);
+  }
+  const fragEof = await exported('frag-sidx-24s.mp4', edit([[1_000_000, 24_000_000]]));
+  assert.deepEqual([fragEof.copied, fragEof.fellBack], [true, null], 'frag-sidx keep-to-EOF');
+  const fragSrcH = await audioHashes(at('frag-sidx-24s.mp4'));
+  const fragOutH = await audioHashes(fragEof.path);
+  assert.deepEqual(fragOutH.slice(-10), fragSrcH.slice(-10), 'frag-sidx keep-to-EOF must keep last 10 audio packets verbatim');
 });

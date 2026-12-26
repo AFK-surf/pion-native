@@ -14,6 +14,7 @@ export const NO_PICTURE = -10101; // the engine's own, beyond those of the bridg
 export const NO_SOUND = -10102;
 export const FRAME_COUNT = -10103;
 export const NO_MEMORY = -10009;
+export const JOIN_OPEN = -10038;
 export const CUT_SHORT = -10061;
 const IO_ERROR = -29;
 const READER_CELLS = 32; // of numbers for a reader; the core checks that it takes no more
@@ -119,6 +120,8 @@ class Ffmpeg {
     let message;
     if (code === FRAME_COUNT) {
       message = 'output video frame count did not match input';
+    } else if (code === JOIN_OPEN && this.core._pion_ffmpeg_web_last_why && this.core._pion_ffmpeg_web_last_why(this.cells, 160) > 0) {
+      message = this.text(this.cells);
     } else {
       this.core._pion_ffmpeg_strerror(code, this.cells, 256n);
       message = this.text(this.cells);

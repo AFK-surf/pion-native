@@ -62,12 +62,16 @@ struct fiber {
   int lone;
 #endif
   fiber *next;    /* ready ones or idle ones */
+  int64_t since;  /* it can go on since then, see `pion_aio_fiber_turns.h` */
+  int64_t due;    /* 0, or its time was over then: `since`, however late the thread saw it */
+  int64_t crew;   /* the one it was in last, 0: none yet */
+  int32_t amid;   /* the wait is for its own work (an answer to be sent, a file), not for something new */
   fiber *posted;  /* woken by another thread */
   fiber *before, *behind; /* `here`: those that run a task on this thread */
   int32_t res, in_ring; /* in_ring: 1 the kernel tells when it goes on, ONLY_TIME it waits for `lim` alone */
   limit lim;
   int32_t queued;
-  int32_t led;    /* its turn did not come from the queue, or it has begun a new count: see `fiber_first` */
+  int32_t led;    /* its turn did not come from a line, or it has begun a new count: see `goes_first`; `FIRST` it goes in front now */
   int32_t waited; /* the task has given up its turn once */
   int32_t firm;   /* what it waits for runs to its end, also when the task is canceled */
   stack *stack;   /* NULL: it has not begun, or it is a thread's own */
@@ -82,7 +86,7 @@ struct sched {
   int32_t groups, unasked;
   int32_t nahead;               /* started here, only for here, and not begun */
   int32_t nready, owed;         /* so many can go on; so many do before the ring has to be asked again */
-  int32_t nled;                 /* so many went in front since one had its turn from the queue */
+  int32_t nled;                 /* so many went in front since one had its turn from a line */
   int64_t write_rest, write_watch; /* no write is done at once before the first, see `file_at_once` */
   int32_t far;                  /* the kernel tells of more at once than a turn has room for */
   _Atomic(fiber *) posted;
@@ -107,6 +111,10 @@ struct sched {
   int64_t tidied;
   char *room;                   /* and `nroom` places for more */
   int32_t nroom, nmade;
+  fiber *crew, *crew_last;      /* see `pion_aio_fiber_turns.h` */
+  int64_t now, crew_until;      /* now: when the ring was asked last */
+  int64_t nth;                  /* which crew it is, from 1 on */
+  int32_t crewed, turns;        /* there is one; so many turns it had */
   fiber *timers;                /* whose time is over first */
   seat *seats;                  /* one for each Io with more cores that has a group here */
   int64_t switches, enters;
@@ -126,6 +134,7 @@ struct sched {
                               * then need the memory of these, and that lies in the cache */
 #define STARVED 10000000     /* ns until a task tries again to get a stack */
 #define ONLY_TIME 2
+#define FIRST 2
 #define UD_BELL 1 /* 0: nobody asks; else the fiber */
 
 /* The compiler keeps what it still needs on the stack, since every register is told to be lost. GCC would else look into
@@ -193,17 +202,7 @@ static void fp_set(uint64_t v) {
   __asm__ volatile("ldmxcsr %0\n\tfldcw %1" : : "m"(sse), "m"(x87));
 #endif
 }
-static void fiber_ready(fiber *f) {
-  sched *s = f->on;
-  if (f->queued) return;
-  f->queued = 1;
-  f->led = 0;
-  s->nready++;
-  f->next = NULL;
-  if (s->ready) s->ready_last->next = f;
-  else s->ready = f;
-  s->ready_last = f;
-}
+#include "pion_aio_fiber_turns.h"
 /* A stack that was idle may come back on another thread. These are no part of whoever calls them: the compiler would keep
  * where a thread's own things are, from before. */
 static JUMP void fiber_landed(void) {
@@ -292,7 +291,7 @@ static void sched_busy(sched *s);
  * it told of last, it is asked: whoever answers fast would else go round and round. */
 static int has_enough(sched *s) { return s->nready + (int32_t)ring_ready(&s->r) >= TURN && s->owed > 0; }
 static void sched_look(sched *s) {
-  if (++s->unasked >= TURN && !has_enough(s)) sched_ask(s, 0);
+  if (++s->unasked >= TURN && (s->crewed || !has_enough(s))) sched_ask(s, 0);
 }
 static void is_brief(io_t *io, int32_t yes) {
   if (atomic_load_explicit(&io->brief, memory_order_relaxed) != yes) atomic_store_explicit(&io->brief, yes, memory_order_relaxed);
@@ -310,25 +309,22 @@ static PLAIN void fiber_next(sched *s, int over) {
     if (s->cur->of) is_brief(s->cur->of->io, 0);
   }
   if (s->seats) fresh_begin(s);
-  if (over && !s->ready) {
+  if (over && !s->nready) {
     stack_put(s, s->cur->stack);
     fiber_begins(&s->idler);
     fiber_go(s, &s->idler, 1);
     return;
   }
   if (s->seats) {
-    if (!s->ready) {
-      do sched_idle(s); while (!s->ready && !fresh_begin(s));
+    if (!s->nready) {
+      do sched_idle(s); while (!s->nready && !fresh_begin(s));
       sched_busy(s);
     }
   }
   fiber *f;
   for (;;) {
-    while (!s->ready) sched_ask(s, FOREVER);
-    f = s->ready;
-    s->ready = f->next;
-    f->queued = 0;
-    s->nready--;
+    while (!s->nready) sched_ask(s, FOREVER);
+    f = ready_take(s);
     if (s->owed > 0) s->owed--;
     if (!f->run) break;
     if (!f->of->in->at) s->nahead--;
@@ -361,9 +357,16 @@ static void fiber_park(sched *s) { fiber_next(s, 0); }
 static void fiber_turn(void) {
   sched *s = t_sched;
   sched_look(s);
-  if (!s->ready && !(s->seats && fresh_begin(s))) return;
+  if (!s->nready && !(s->seats && fresh_begin(s))) return;
   fiber_ready(s->cur);
   fiber_park(s);
+}
+/* The same with something of its own left to do (`amid`), an answer to be sent or what came of a file. */
+static void fiber_turn_amid(void) {
+  fiber *me = t_sched->cur;
+  me->amid = 1;
+  fiber_turn();
+  me->amid = 0;
 }
 static void op_cancel(fiber *f);
 static void fiber_cancel(fiber *f) {
@@ -375,27 +378,11 @@ static void fiber_resume(fiber *f) {
 }
 /* The same for one that the running task wakes, but it goes on as soon as that one stops, in front of all others: what it is
  * told of is still at hand, and a task that has begun gets done before the next one begins, which would only take its place in
- * the same queue and a stack for it. Those that wake each other would keep all others out like that, so at most so many go in
- * front for each turn that somebody has from the queue: of `n` that can go on each has its own within `n * (IN_A_ROW + 1)`
- * switches. */
-#ifndef IN_A_ROW
-#define IN_A_ROW TURN
-#endif
+ * the same queue and a stack for it. For how many of them see `goes_first`. */
 static void fiber_first(fiber *f) {
-  sched *s = t_sched;
-  fiber *last = s->ready ? s->ready_last : NULL;
   if (f->queued) return;
+  f->led = goes_first(t_sched) ? FIRST : 0;
   fiber_resume(f);
-  if (!s->cur->led) { /* it had its turn from the queue, and that counts once, however many it wakes */
-    s->cur->led = 1;
-    s->nled = 0;
-  }
-  if (!last || ++s->nled > IN_A_ROW) return;
-  f->led = 1;
-  last->next = NULL;
-  s->ready_last = last;
-  f->next = s->ready;
-  s->ready = f;
 }
 static void fiber_post(sched *s, fiber *f) {
   atomic_fetch_add(&s->posting, 1); /* once it is on the list that thread may go on, and be over, before it was woken */
@@ -499,7 +486,7 @@ static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t dea
     if (take_cancel(t)) return CANCELED;
     int32_t n;
 #ifndef __APPLE__
-    if (!t_sched->far) n = fiber_op(IORING_OP_RECV, s->fd, (uint64_t)(uintptr_t)p, (uint32_t)len, 0, 0, deadline);
+    if (!t_sched->far || in_crew(t_sched, t_sched->cur)) n = fiber_op(IORING_OP_RECV, s->fd, (uint64_t)(uintptr_t)p, (uint32_t)len, 0, 0, deadline);
     else
 #endif
     { /* the kernel only waits, and it is read when its turn has come */
@@ -531,6 +518,7 @@ static int32_t fiber_aside(int32_t (*f)(void *), void *with) {
 #endif
   aside a = {.f = f, .with = with, .who = t_sched->cur};
   if (hand_take(&a)) return f(with);
+  a.who->amid = 1;
   fiber_park(t_sched); /* a cancel does not end it */
   if (a.leaves) hands_join(a.leaves);
   OWN_ERRNO = a.err;
@@ -550,8 +538,10 @@ static int32_t fiber_pool(int64_t io, int32_t (*f)(void *), void *with) {
   if (!s) return CLOSED;
   aside a = {.f = f, .with = with, .who = t_sched->cur};
   op o = {.aside = &a};
+  a.who->amid = 1;
   if (pool_add(s->p, &o)) a.r = f(with);
   else fiber_park(t_sched);
+  a.who->amid = 0;
   unpin(s);
   return a.r;
 }
@@ -942,6 +932,7 @@ static int32_t sched_enter(void) {
     if (!sigaltstack(NULL, &had) && (had.ss_flags & SS_DISABLE) && (s->alt = malloc(ALT_STACK)))
       sigaltstack(&(stack_t){.ss_sp = s->alt, .ss_size = ALT_STACK}, NULL);
     s->cur = &s->first;
+    s->now = now_ns();
     atomic_store(&s->first.on, s);
 #if defined(__SANITIZE_THREAD__)
     s->first.shadow = __tsan_get_current_fiber();

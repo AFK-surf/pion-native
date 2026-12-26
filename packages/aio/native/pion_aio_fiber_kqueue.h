@@ -63,7 +63,7 @@ static void ring_ask(sched *s, int64_t wait) {
   ring *r = &s->r;
   struct kevent ev[TURN];
   s->unasked = 0;
-  if (has_enough(s) && r->nchanges + 2 <= MOST_CHANGES) return;
+  if (!s->crewed && has_enough(s) && r->nchanges + 2 <= MOST_CHANGES) return;
   wait = timer_wait(s, wait);
   struct timespec ts = {.tv_sec = wait / 1000000000, .tv_nsec = wait % 1000000000};
   if (wait) atomic_store_explicit(&s->asleep, 1, memory_order_relaxed);
@@ -85,13 +85,15 @@ static void ring_ask(sched *s, int64_t wait) {
     }
   }
   s->owed = 2 * TURN;
-  for (int i = 0; i < n; i++) {
-    if (ev[i].filter == EVFILT_USER) sched_heard(s);
-    else fd_told(r, &ev[i], ev[i].flags & EV_ERROR ? -linux_error((int)ev[i].data) : 0);
+  if (has_many(s) || s->crewed || s->timers) s->now = now_ns(); /* nobody else needs it */
+  while (n > 0) {
+    for (int i = 0; i < n; i++) {
+      if (ev[i].filter == EVFILT_USER) sched_heard(s);
+      else fd_told(r, &ev[i], ev[i].flags & EV_ERROR ? -linux_error((int)ev[i].data) : 0);
+    }
+    n = n == TURN && has_many(s) ? kevent(r->fd, NULL, 0, ev, TURN, &(struct timespec){0}) : 0;
   }
-  if (!s->timers) return;
-  int64_t now = now_ns();
-  while (s->timers && s->timers->lim.until <= now) fiber_got(s->timers, -ECANCELED);
+  for (fiber *f; (f = timer_due(s));) fiber_got(f, -ECANCELED);
 }
 
 static int32_t fiber_stop(sched *s, int64_t deadline) {
@@ -117,7 +119,8 @@ static int32_t fiber_poll(int fd, short events, int bell, int64_t deadline) {
   /* A cancel from another thread that was told of up there found nothing of this task under way. A wake cannot have come:
    * whoever waits for others stops in `fiber_stop` alone, and never asks before. */
   if (asked && !me->firm && me->of && (atomic_load(&me->of->cancel) == 1 || atomic_load(&me->of->io->closing))) return -ECANCELED;
-  fd_on(r, me, &me->w.fds[0], fd, (events & POLLOUT) != 0);
+  me->amid = (events & POLLOUT) != 0;
+  fd_on(r, me, &me->w.fds[0], fd, me->amid);
   if (bell >= 0) fd_on(r, me, &me->w.fds[1], bell, 0);
   return fiber_stop(s, deadline);
 }
@@ -162,6 +165,6 @@ static int32_t fiber_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_
   if (!file_at_once(kind, s, p, len, at, &n))
     return fiber_pool(atomic_load(&s->owner), file_run, &(file_job){.kind = kind, .len = len, .s = s, .p = p, .at = at});
   AT_ONCE();
-  fiber_turn();
+  fiber_turn_amid();
   return n;
 }

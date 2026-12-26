@@ -677,7 +677,8 @@ static void test_chan_turns(int64_t io) {
   pion_rc_dec(c);
 }
 /* One hands work to others and takes their answers, again and again, and each wake goes in front. Those that only stand by in
- * the queue have their turn all the same: of `n` that can go on each within `n * (IN_A_ROW + 1)` switches. */
+ * the queue have their turn all the same: of `n` that can go on each within `n * (IN_A_ROW + 1)` switches, or with crews within
+ * a few ms for each crew, where that is longer. */
 enum {
   HELPERS = 100, ROW = 32, /* `IN_A_ROW` */
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
@@ -686,7 +687,7 @@ enum {
   OTHERS = 900
 #endif
 };
-static struct { chan *to[HELPERS], *back; int helpers, rounds, over, turns, late; } g_work;
+static struct { chan *to[HELPERS], *back; int helpers, rounds, crews, over, turns, late; } g_work;
 static void gives_work(fjob *j) {
   int64_t v;
   for (int i = 0; i < g_work.rounds; i++) {
@@ -700,19 +701,22 @@ static void gives_work(fjob *j) {
 static void stands_by(fjob *j) {
   for (; !g_work.over; g_work.turns++) {
     int32_t n = pion_aio_test_ready() + 1, from = pion_aio_test_switches();
+    int64_t since = g_work.crews ? worked_us() : 0;
     IS(pion_aio_check(j->io), 0);
-    int32_t took = pion_aio_test_switches() - from;
-    if (took > n * (ROW + 1) && !g_work.late++) fprintf(stderr, "one of %d that could go on waited for %d switches\n", n, took);
+    int32_t took = pion_aio_test_switches() - from, us = g_work.crews ? (int32_t)(worked_us() - since) : 0;
+    if (took > n * (ROW + 1) && (!g_work.crews || us > 75000) && !g_work.late++) fprintf(stderr, "one of %d that could go on waited for %d switches, %d us\n", n, took, us);
   }
 }
 static void test_chan_stands_by(int64_t io) {
   static fjob j[HELPERS + OTHERS];
-  static const struct { int helpers, shared, others, rounds; } ways[] = {{1, 0, OTHERS, 33 * OTHERS}, {2, 0, 1, 1000}, {2, 1, 1, 1000}, {HELPERS, 0, 1, 20}};
-  for (int way = 0; way < 4; way++) {
+  static const struct { int helpers, shared, others, rounds, crews; } ways[] = {{1, 0, OTHERS, 33 * OTHERS, 0}, {2, 0, 1, 1000, 0}, {2, 1, 1, 1000, 0}, {HELPERS, 0, 1, 20, 0}, {1, 0, OTHERS, 4 * OTHERS, 1}};
+  for (int way = 0; way < 5; way++) {
     int n = 0, helpers = ways[way].helpers;
     fjob first = {.f = gives_work, .io = io};
     g_work.helpers = helpers;
     g_work.rounds = ways[way].rounds;
+    g_work.crews = ways[way].crews;
+    pion_aio_test_turns(g_work.crews ? 100 : 1 << 30, 0);
     g_work.over = g_work.turns = g_work.late = 0;
     g_work.back = CHAN(1);
     for (int k = 0; k < helpers; k++) g_work.to[k] = k && ways[way].shared ? g_work.to[0] : CHAN(1);
@@ -725,6 +729,7 @@ static void test_chan_stands_by(int64_t io) {
     IS(first.got, 1);
     CHECK(g_work.turns > ways[way].others);
     IS(g_work.late, 0);
+    pion_aio_test_turns(0, 0);
     pion_rc_dec(g_work.back);
     for (int k = 0; k < (ways[way].shared ? 1 : helpers); k++) pion_rc_dec(g_work.to[k]);
   }

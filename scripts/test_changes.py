@@ -87,11 +87,11 @@ class Changes(unittest.TestCase):
             with self.subTest(text):
                 self.write({A: text})
                 self.expect(["--check"], f"file={A}.*{error}")
-        self.write({A: GOOD, "packages/a/changes/b": GOOD})
-        self.expect(["--check"], "file=packages/a/changes/b::.*<name>.md")
+        self.write({A: GOOD, "packages/a/changes/b": GOOD, "packages/a/changes/c.md/d.md": GOOD})
+        self.expect(["--check"], *[f"file=packages/a/changes/{name}::.*<name>.md" for name in ("b", "c.md")])
 
     def test_a_release_makes_rows_of_the_files(self):
-        self.write({A: GOOD, B: GOOD.replace("It", "That")})
+        self.write({A: GOOD.replace("\n", "  \n"), B: GOOD.replace("It", "That")})
         before = self.all()
         self.expect(["a"], "file=packages/a/pion.toml::0.1.0 is out already")
         self.assertEqual(self.all(), before)

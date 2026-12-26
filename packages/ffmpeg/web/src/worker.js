@@ -3,10 +3,11 @@
 
 import { cardFor } from './card.js';
 import { isWholeFile, planCopy, soundStays } from './copy.js';
-import { COPY, CUT_SHORT, EOF, FfmpegError, INVALID_DATA, loadFfmpeg, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
+import { COPY, CUT_SHORT, EOF, FfmpegError, INVALID_DATA, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
+import { loadFfmpeg } from './load.js';
 import { openOutput } from './files.js';
 import { besideAt, besideEdit, canvasOf, complete, editedSize, fadedTo, fitInside, joinOf, outputRate, shownAt } from './edit.js';
-import { decoderFor, nextEncoder } from './codecs.js';
+import { decoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder } from './codecs.js';
 import { canvasSpace, Joiner } from './join.js';
 import { play } from './play.js';
 import { Preview } from './preview.js';
@@ -385,6 +386,7 @@ async function exported({ file, edit: given, size, copy, sound, sounds = [], ove
   const how = await inputsOf(sourcesOf(file), edit, file.prefer);
   const { inputs } = how;
   let encoder = inputs[0].stream === null ? null : await outsideEncoder(size, file.prefer);
+  let firstBroken = null;
   for (;;) {
     signal.throwIfAborted();
     const output = await openOutput(handle, name, sink);
@@ -394,6 +396,7 @@ async function exported({ file, edit: given, size, copy, sound, sounds = [], ove
         onProgress: (progress) => tell({ progress, ...madeBy(inputs, encoder) }),
       }));
       const made = await output.close();
+      if (firstBroken !== null && encoder !== null) rememberGoodEncoder(firstBroken, encoder);
       return { ...done, copied: false, encodedUs: done.lengthUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
     } catch (error) {
       await output.abort();
@@ -401,8 +404,13 @@ async function exported({ file, edit: given, size, copy, sound, sounds = [], ove
       // The browser said it can and then could not: once more with FFmpeg in its place, for that file.
       const failed = error.input === undefined ? inputs : [inputs[error.input]];
       if (error.outside === 'decode' && failed.some((one) => one.decoder !== null)) for (const one of failed) one.decoder = null;
-      else if (error.outside === 'encode' && encoder !== null) encoder = await nextEncoder(encoder);
-      else throw error;
+      else if (error.outside === 'encode' && encoder !== null) {
+        if (error.stalled) {
+          rememberBrokenEncoder(encoder);
+          firstBroken ??= encoder;
+        }
+        encoder = await nextEncoder(encoder);
+      } else throw error;
       fellBack = error.message;
     }
   }

@@ -1,9 +1,10 @@
 // Exports that do not encode the pictures anew: whether an edit allows it, and how its parts go into the file.
 // Supports both a single file and joined files sharing the same `files` + `parts[{ file, startUs, endUs, ... }]` model.
 
-import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, h264SpsInfo, h264SpsInterlaced } from './codecs.js';
+import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, h264SpsInfo, h264SpsInterlaced, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder } from './codecs.js';
 import { AUDIO_BIT_RATE, editedSize, entering, isRaised, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
 import { CUT, FfmpegError, NO_MEMORY } from './ffmpeg.js';
+import { STALL_TICK_MS, StallWatch } from './stall.js';
 import { breathe } from './transcode.js';
 
 // What browsers play and MP4 holds, with the pixel formats that decoders of browsers take.
@@ -103,24 +104,48 @@ async function probeBridgeFullRange(ff, encoderCfg, sourceFullRange, signal) {
     framerate: 30,
     avc: { format: 'annexb' },
   };
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    if (signal?.aborted) return reject(signal.reason);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+  aborted.catch(() => {});
   const encodeOne = async (vf) => {
     let keyBytes = null;
     let failed = false;
+    const watch = new StallWatch();
+    let stallTimer = null;
+    let onStall;
+    const stalled = new Promise((_, reject) => { onStall = reject; });
+    stalled.catch(() => {});
     const enc = new VideoEncoder({
       output: (chunk) => {
         if (keyBytes === null && chunk.type === 'key') {
           keyBytes = new Uint8Array(chunk.byteLength);
           chunk.copyTo(keyBytes);
         }
+        watch.out(enc.encodeQueueSize, performance.now());
       },
       error: () => { failed = true; },
     });
     try {
       enc.configure(cfg);
       enc.encode(vf, { keyFrame: true });
-      await enc.flush();
+      watch.fed(enc.encodeQueueSize, performance.now());
+      watch.flushing(enc.encodeQueueSize, performance.now());
+      stallTimer = setInterval(() => {
+        if (watch.tick(enc.encodeQueueSize, performance.now())) {
+          clearInterval(stallTimer);
+          stallTimer = null;
+          rememberBrokenEncoder(encoderCfg);
+          onStall(Object.assign(new Error('bridge probe encoder stalled'), { stalled: true }));
+        }
+      }, STALL_TICK_MS);
+      await Promise.race([enc.flush(), aborted, stalled]);
       return !failed ? keyBytes : null;
     } finally {
+      if (stallTimer !== null) clearInterval(stallTimer);
       if (enc.state !== 'closed') enc.close();
     }
   };
@@ -161,7 +186,7 @@ async function probeBridgeFullRange(ff, encoderCfg, sourceFullRange, signal) {
       colorSpace: { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: Boolean(sourceFullRange) },
     });
     dec.decode(new EncodedVideoChunk({ type: 'key', timestamp: 0, duration: 33_333, data: seedBytes }));
-    await dec.flush();
+    await Promise.race([dec.flush(), aborted]);
     signal?.throwIfAborted();
     if (decFailed || decoded === null) return false;
     const roundTripBytes = await encodeOne(decoded);
@@ -170,10 +195,12 @@ async function probeBridgeFullRange(ff, encoderCfg, sourceFullRange, signal) {
     const ok = bridgeRangeMatches(h264SpsInfo(roundTripBytes), sourceFullRange);
     cache.set(key, ok);
     return ok;
-  } catch {
+  } catch (err) {
     if (signal?.aborted) throw signal.reason;
+    if (err?.stalled) throw err;
     return false;
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     frame?.close();
     decoded?.close();
     if (dec !== null && dec.state !== 'closed') dec.close();
@@ -409,11 +436,29 @@ export async function planCopy(ff, given) {
           }),
         ]);
         if (decList.some((d) => !d) || !enc) return no('cut', { at: firstCutNo });
-        if (!(await probeBridgeFullRange(ff, enc, Boolean(s0.fullRange), signal))) {
+        let picked = null;
+        for (let cand = enc; cand !== null; ) {
+          try {
+            if (await probeBridgeFullRange(ff, cand, Boolean(s0.fullRange), signal)) {
+              picked = cand;
+              break;
+            }
+            break;
+          } catch (err) {
+            if (err?.stalled) {
+              rememberBrokenEncoder(cand);
+              cand = await nextEncoder(cand);
+              continue;
+            }
+            throw err;
+          }
+        }
+        if (!picked) {
           return no('cut', firstCutNo !== null ? { at: firstCutNo } : undefined);
         }
+        if (picked !== enc) rememberGoodEncoder(enc, picked);
         smartDecoders = new Map(keys.map((k, idx) => [k, decList[idx]]));
-        smartEncoder = enc;
+        smartEncoder = picked;
       }
       smartRuns = runs;
     }

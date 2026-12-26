@@ -1,7 +1,6 @@
 // The Wasm bridge as JavaScript objects: `Reader` has the methods, options and errors of the Pion package,
 // and `Job` is the transcoder of the browser build.
 
-import createCore from '../dist/ffmpeg-core.mjs';
 import { FROM } from './edit.js';
 import { inputFile, mountFiles } from './files.js';
 
@@ -42,11 +41,7 @@ export class CrashError extends Error {
   }
 }
 
-export async function loadFfmpeg(options = {}) {
-  return new Ffmpeg(await createCore(options));
-}
-
-class Ffmpeg {
+export class Ffmpeg {
   crash = null; // what ended it
 
   constructor(core) {

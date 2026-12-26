@@ -8,7 +8,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, h264SpsInfo, nextEncoder } from '../src/codecs.js';
+import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, encoderFor, h264SpsInfo, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders } from '../src/codecs.js';
+import { COPY, STEP } from '../src/ffmpeg.js';
+import { StallWatch } from '../src/stall.js';
+import { copyPictures, transcode } from '../src/transcode.js';
 import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, entersOf, fadedTo, isSeen, jobParts, joinOf, LOOKS, overlayBox, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, uprightSize, videoFilters } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { heard, Mix, mixFor } from '../src/mix.js';
@@ -1143,4 +1146,311 @@ test('reading samples ends when it is told to, and lets go of what it read from'
   const reads = samplesOf({ openJob: () => job }, { blob: null }, { startUs: 0, endUs: 1e6, signal: stop.signal, breathe: async () => stop.abort(new Error('enough')) });
   await assert.rejects(reads, /enough/);
   assert.equal(closed, 1);
+});
+
+test('StallWatch detects stalled encoders while ignoring slow progress and background gaps', () => {
+  // Under 8 fed frames, does not stall until flushing.
+  const w1 = new StallWatch();
+  for (let i = 0; i < 7; i++) w1.fed(i + 1, i * 100);
+  for (let t = 1000; t <= 10_000; t += 500) assert.equal(w1.tick(7, t), false);
+  w1.flushing(7, 10_500);
+  for (let t = 11_000; t <= 14_000; t += 500) assert.equal(w1.tick(7, t), false);
+  assert.equal(w1.tick(7, 14_500), true);
+
+  // Queue full (>= 8) with no output for 4s of active time -> stalled; queue drop resets clock.
+  const w2 = new StallWatch();
+  for (let i = 0; i < 9; i++) w2.fed(i + 1, 0);
+  for (let t = 500; t <= 3500; t += 500) assert.equal(w2.tick(9, t), false);
+  // Queue drops from 9 to 8 -> resets clock, then stalls 4s later while still >= 8.
+  assert.equal(w2.tick(8, 4000), false);
+  assert.equal(w2.stalled, false);
+  for (let t = 4500; t <= 7500; t += 500) assert.equal(w2.tick(8, t), false);
+  assert.equal(w2.tick(8, 8000), true);
+
+  // Slow input (e.g. decoder seeking across a long GOP): fed 30, emitted 28, queue empty, 6s idle -> MUST NOT stall.
+  const wSlow = new StallWatch();
+  for (let i = 0; i < 30; i++) wSlow.fed(1, i * 10);
+  for (let i = 0; i < 28; i++) wSlow.out(0, 300 + i * 10);
+  for (let t = 1000; t <= 7000; t += 500) assert.equal(wSlow.tick(0, t), false);
+  assert.equal(wSlow.stalled, false);
+
+  // Broken encoder that drains encodeQueueSize to 0 without emitting (>= 30 unemitted) -> stalls at 4s.
+  const wDrain = new StallWatch();
+  for (let i = 0; i < 30; i++) wDrain.fed(0, 0);
+  for (let t = 500; t <= 3500; t += 500) assert.equal(wDrain.tick(0, t), false);
+  assert.equal(wDrain.tick(0, 4000), true);
+
+  // Flushing hangs even after all frames were already emitted -> still stalls at 4s.
+  const wFlushAll = new StallWatch();
+  for (let i = 0; i < 4; i++) {
+    wFlushAll.fed(1, i * 10);
+    wFlushAll.out(0, i * 10 + 5);
+  }
+  wFlushAll.flushing(0, 100);
+  for (let t = 600; t <= 3600; t += 500) assert.equal(wFlushAll.tick(0, t), false);
+  assert.equal(wFlushAll.tick(0, 4100), true);
+
+  // Background gap (> 1.5s between ticks, e.g. 20s) resets clock from scratch.
+  const w3 = new StallWatch();
+  for (let i = 0; i < 8; i++) w3.fed(i + 1, 0);
+  for (let t = 500; t <= 3500; t += 500) assert.equal(w3.tick(8, t), false);
+  assert.equal(w3.tick(8, 23_500), false);
+  assert.equal(w3.stalled, false);
+  for (let t = 24_000; t <= 27_000; t += 500) assert.equal(w3.tick(8, t), false);
+  assert.equal(w3.tick(8, 27_500), true);
+});
+
+test('transcode switches encoder on stall and remembers working config across exports', async () => {
+  const prevVE = globalThis.VideoEncoder;
+  const prevVF = globalThis.VideoFrame;
+  resetBrokenEncoders();
+
+  class FakeVideoFrame {
+    constructor(data, init) {
+      this.timestamp = init.timestamp;
+      this.duration = init.duration;
+      this.closed = false;
+    }
+    close() { this.closed = true; }
+  }
+
+  const makeMockFf = (frameCount) => {
+    const w = 320;
+    const h = 180;
+    const heap = new Uint8Array((w * h * 3) / 2);
+    const planes = [
+      { offset: 0, stride: w },
+      { offset: w * h, stride: w / 2 },
+      { offset: w * h + (w * h) / 4, stride: w / 2 },
+    ];
+    return {
+      memoryBytes: 1024,
+      heap,
+      openJob() {
+        let stepped = 0;
+        let pulled = 0;
+        const written = [];
+        return {
+          overlay() {},
+          step() { return stepped++ === 0 ? STEP.MORE : STEP.DONE; },
+          pull() {
+            if (pulled < frameCount) return { number: pulled++, planes, matrix: 1 };
+            return false;
+          },
+          writePacket(bytes, number, key) { written.push({ bytes, number, key }); },
+          positionUs() { return (written.length / Math.max(1, frameCount)) * 1e6; },
+          finish() {
+            if (written.length !== frameCount) throw new Error(`expected ${frameCount}, got ${written.length}`);
+          },
+          close() {},
+        };
+      },
+    };
+  };
+
+  const runWithRetry = async ({ frameCount, stallOpts }) => {
+    const size = { width: 320, height: 180, fpsNum: 30, fpsDen: 1 };
+    const edit = complete({ parts: [{ startUs: 0, endUs: 1e6 }] }, 1e6);
+    const inputs = [{ blob: null, info: { video: 0, missing: null, streams: [{ width: 320, height: 180, primaries: 1, matrix: 1 }] }, stream: { width: 320, height: 180, primaries: 1, matrix: 1 }, decoder: null, sound: false, number: 1 }];
+    let encoder = await encoderFor({ width: 320, height: 180, fps: 30, bitRate: 1_000_000 });
+    let firstBroken = null;
+    const tried = [];
+    let stalledCount = 0;
+    for (;;) {
+      tried.push(encoder?.codec ?? 'ffmpeg');
+      const ff = makeMockFf(frameCount);
+      const output = { settle: () => null };
+      try {
+        const res = await transcode(ff, {
+          inputs, ofPart: () => 0, joined: false, stream: inputs[0].stream, output, edit, size, encoder, sound: false, stall: stallOpts,
+        });
+        if (firstBroken !== null && encoder !== null) rememberGoodEncoder(firstBroken, encoder);
+        return { res, tried, stalledCount };
+      } catch (error) {
+        if (error.outside === 'encode' && encoder !== null) {
+          if (error.stalled) {
+            stalledCount++;
+            rememberBrokenEncoder(encoder);
+            firstBroken ??= encoder;
+          }
+          encoder = await nextEncoder(encoder);
+          continue;
+        }
+        throw error;
+      }
+    }
+  };
+
+  let mode = 'none';
+  let clockMs = 0;
+  let configured = [];
+  let closedCount = 0;
+
+  class FakeVideoEncoder {
+    static async isConfigSupported(cfg) {
+      return { supported: /^avc1\.(6400|4d00|42e0)/.test(cfg.codec) };
+    }
+    constructor({ output, error }) {
+      this._output = output;
+      this._error = error;
+      this.state = 'unconfigured';
+      this.encodeQueueSize = 0;
+      this._fed = 0;
+      this._timers = [];
+    }
+    configure(cfg) {
+      this.cfg = cfg;
+      this.state = 'configured';
+      configured.push(cfg.codec);
+    }
+    _emit(ts, key) {
+      if (this.state === 'closed') return;
+      this.encodeQueueSize = Math.max(0, this.encodeQueueSize - 1);
+      this._output({
+        byteLength: 4,
+        timestamp: ts,
+        type: key ? 'key' : 'delta',
+        copyTo: (dst) => dst.set([0, 0, 0, 1]),
+      });
+      this.ondequeue?.();
+    }
+    encode(frame, { keyFrame }) {
+      const ts = frame.timestamp;
+      this._fed++;
+      this.encodeQueueSize++;
+      const isHigh = this.cfg.codec.startsWith('avc1.6400');
+      if (isHigh && mode === 'zero-output') return;
+      if (isHigh && mode === 'half-stall') {
+        if (this._fed <= 4) queueMicrotask(() => this._emit(ts, keyFrame));
+        return;
+      }
+      if (isHigh && mode === 'flush-hang') return;
+      if (mode === 'slow') {
+        const t = setTimeout(() => this._emit(ts, keyFrame), 25);
+        this._timers.push(t);
+        return;
+      }
+      if (mode === 'background-gap') {
+        const t = setTimeout(() => this._emit(ts, keyFrame), 45);
+        this._timers.push(t);
+        return;
+      }
+      queueMicrotask(() => this._emit(ts, keyFrame));
+    }
+    flush() {
+      const isHigh = this.cfg.codec.startsWith('avc1.6400');
+      if (isHigh && (mode === 'zero-output' || mode === 'half-stall' || mode === 'flush-hang')) {
+        return new Promise(() => {}); // hangs forever
+      }
+      return new Promise((resolve) => {
+        const check = () => {
+          if (this.state === 'closed' || this.encodeQueueSize === 0) resolve();
+          else setTimeout(check, 5);
+        };
+        check();
+      });
+    }
+    close() {
+      this.state = 'closed';
+      closedCount++;
+      for (const t of this._timers) clearTimeout(t);
+      this._timers = [];
+    }
+  }
+
+  globalThis.VideoEncoder = FakeVideoEncoder;
+  globalThis.VideoFrame = FakeVideoFrame;
+  try {
+    // 1) Zero output -> stalls, closes broken High encoder, switches to Baseline + quality, succeeds.
+    resetBrokenEncoders();
+    configured = [];
+    closedCount = 0;
+    mode = 'zero-output';
+    const r1 = await runWithRetry({ frameCount: 12, stallOpts: { tickMs: 15, limitMs: 60, gapMs: 200 } });
+    assert.equal(r1.res.encodedBy, 'browser');
+    assert.equal(r1.stalledCount, 1);
+    assert.equal(r1.tried.length, 2);
+    assert.match(r1.tried[0], /^avc1\.6400/);
+    assert.match(r1.tried[1], /^avc1\.42e0/);
+    assert.ok(closedCount >= 2, 'broken encoder must be closed');
+
+    // 6) Second export remembers broken High and starts directly with Baseline + quality.
+    const r6 = await runWithRetry({ frameCount: 12, stallOpts: { tickMs: 15, limitMs: 60, gapMs: 200 } });
+    assert.equal(r6.stalledCount, 0);
+    assert.equal(r6.tried.length, 1);
+    assert.match(r6.tried[0], /^avc1\.42e0/);
+
+    // 2) Emits half then stops -> stalls, switches to Baseline + quality, succeeds cleanly.
+    resetBrokenEncoders();
+    mode = 'half-stall';
+    const r2 = await runWithRetry({ frameCount: 16, stallOpts: { tickMs: 15, limitMs: 60, gapMs: 200 } });
+    assert.equal(r2.stalledCount, 1);
+    assert.equal(r2.tried.length, 2);
+    assert.match(r2.tried[1], /^avc1\.42e0/);
+
+    // 3) Slow but steady output -> must NOT switch encoder.
+    resetBrokenEncoders();
+    mode = 'slow';
+    const r3 = await runWithRetry({ frameCount: 12, stallOpts: { tickMs: 15, limitMs: 120, gapMs: 200 } });
+    assert.equal(r3.stalledCount, 0);
+    assert.equal(r3.tried.length, 1);
+    assert.match(r3.tried[0], /^avc1\.6400/);
+
+    // 4) Backgrounded for 20s then resumes -> gap resets stall timer, must NOT switch encoder.
+    resetBrokenEncoders();
+    mode = 'background-gap';
+    clockMs = 0;
+    let ticks = 0;
+    const fakeNow = () => {
+      ticks++;
+      if (ticks === 4) clockMs += 20_000; // simulate 20s background sleep
+      else clockMs += 20;
+      return clockMs;
+    };
+    const r4 = await runWithRetry({ frameCount: 10, stallOpts: { tickMs: 15, limitMs: 120, gapMs: 1500, now: fakeNow } });
+    assert.equal(r4.stalledCount, 0);
+    assert.equal(r4.tried.length, 1);
+    assert.match(r4.tried[0], /^avc1\.6400/);
+
+    // 5) Fewer than 8 frames fed, flush() never returns -> stalls during flush and switches to Baseline.
+    resetBrokenEncoders();
+    mode = 'flush-hang';
+    const r5 = await runWithRetry({ frameCount: 4, stallOpts: { tickMs: 15, limitMs: 60, gapMs: 200 } });
+    assert.equal(r5.stalledCount, 1);
+    assert.equal(r5.tried.length, 2);
+    assert.match(r5.tried[0], /^avc1\.6400/);
+    assert.match(r5.tried[1], /^avc1\.42e0/);
+  } finally {
+    resetBrokenEncoders();
+    globalThis.VideoEncoder = prevVE;
+    globalThis.VideoFrame = prevVF;
+  }
+});
+
+test('copyPictures completes cleanly and closes its job in finally', async () => {
+  let closed = 0;
+  let finished = 0;
+  const ff = {
+    memoryBytes: 2048,
+    openJob() {
+      return {
+        enablePrefetch() {},
+        step() { return STEP.DONE; },
+        settleInputs() { return null; },
+        finish() { finished++; },
+        videoFrames() { return { bridge: 0, copied: 30, muxed: 30 }; },
+        close() { closed++; },
+      };
+    },
+  };
+  const info = { video: 0, audio: null, missing: null, durationUs: 1e6, streams: [{ width: 320, height: 180, fpsNum: 30, fpsDen: 1, primaries: 1, matrix: 1 }] };
+  const edit = complete({ parts: [{ startUs: 0, endUs: 1e6 }] }, 1e6);
+  const res = await copyPictures(ff, {
+    blob: null, info, output: { settle: () => null }, edit,
+    size: { width: 320, height: 180, fpsNum: 30, fpsDen: 1 },
+    copy: COPY.ALL, sound: false,
+  });
+  assert.equal(finished, 1);
+  assert.equal(closed, 1);
+  assert.equal(res.lengthUs, 1e6);
 });

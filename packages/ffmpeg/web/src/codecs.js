@@ -87,6 +87,42 @@ const LEVELS = [
 
 const encodes = async (config) => (await VideoEncoder.isConfigSupported(config).catch(() => null))?.supported ?? false;
 
+const brokenEncoders = new Set();
+const preferredEncoders = new Map();
+
+/** Key identifying an H.264 encoder profile, acceleration, and latency configuration within this page. */
+export function encoderKey(config) {
+  if (!config?.codec) return '';
+  const family = /^avc1\.[0-9a-f]{4}/i.test(config.codec) ? config.codec.slice(0, 9).toLowerCase() : config.codec.toLowerCase();
+  return `${family}|${config.hardwareAcceleration ?? 'no-preference'}|${config.latencyMode ?? 'quality'}`;
+}
+
+/** Remember an encoder configuration that stalled or failed so later exports skip it immediately. */
+export function rememberBrokenEncoder(config) {
+  const key = encoderKey(config);
+  if (key) brokenEncoders.add(key);
+}
+
+/** Remember which working encoder configuration succeeded after `broken` failed. */
+export function rememberGoodEncoder(broken, good) {
+  const key = encoderKey(broken);
+  if (!key || !good?.codec) return;
+  const m = /^avc1\.([0-9a-f]{4})/i.exec(good.codec);
+  preferredEncoders.set(key, {
+    profile: m ? m[1].toLowerCase() : null,
+    hardwareAcceleration: good.hardwareAcceleration,
+  });
+}
+
+export function isBrokenEncoder(config) {
+  return brokenEncoders.has(encoderKey(config));
+}
+
+export function resetBrokenEncoders() {
+  brokenEncoders.clear();
+  preferredEncoders.clear();
+}
+
 /** `config` in the Baseline profile, whose pictures are encoded in the order they are shown; null when it is, or cannot be. */
 export async function simplerEncoder(config) {
   const simpler = { ...config, codec: config.codec.replace(/^avc1\...../, 'avc1.42e0') };
@@ -94,17 +130,17 @@ export async function simplerEncoder(config) {
 }
 
 /**
- * Next H.264 WebCodecs encoder configuration to try after an encoder ordering or frame-integrity failure:
+ * Next H.264 WebCodecs encoder configuration to try after an encoder ordering, stall, or frame-integrity failure:
  * Baseline first, then `hardwareAcceleration: 'prefer-software'`, and null once exhausted (falling back to FFmpeg).
  */
 export async function nextEncoder(config) {
   const simpler = await simplerEncoder(config);
-  if (simpler !== null) return simpler;
+  if (simpler !== null && !isBrokenEncoder(simpler)) return simpler;
   if (config.hardwareAcceleration === 'prefer-software') return null;
   const base = config.codec.replace(/^avc1\...../, 'avc1.42e0');
   for (const codec of base !== config.codec ? [base, config.codec] : [config.codec]) {
     const sw = { ...config, codec, hardwareAcceleration: 'prefer-software' };
-    if (await encodes(sw)) return sw;
+    if (!isBrokenEncoder(sw) && (await encodes(sw))) return sw;
   }
   return null;
 }
@@ -120,8 +156,26 @@ export async function encoderFor({ width, height, fps, bitRate }) {
       codec: `avc1.${profile}${hex(level)}`, width, height, framerate: fps, bitrate: bitRate,
       latencyMode: 'quality', avc: { format: 'annexb' }, // FFmpeg's muxer makes the MP4 form of it
     };
+    const key = encoderKey(config);
+    if (brokenEncoders.has(key)) {
+      const pref = preferredEncoders.get(key);
+      if (pref?.profile) {
+        const jumped = {
+          ...config,
+          codec: `avc1.${pref.profile}${hex(level)}`,
+          ...(pref.hardwareAcceleration ? { hardwareAcceleration: pref.hardwareAcceleration } : {}),
+        };
+        if (!isBrokenEncoder(jumped) && (await encodes(jumped))) return jumped;
+      }
+      continue;
+    }
     if (await encodes(config)) return config;
   }
+  const sw = {
+    codec: `avc1.42e0${hex(level)}`, width, height, framerate: fps, bitrate: bitRate,
+    latencyMode: 'quality', hardwareAcceleration: 'prefer-software', avc: { format: 'annexb' },
+  };
+  if (!isBrokenEncoder(sw) && (await encodes(sw))) return sw;
   return null;
 }
 
@@ -160,7 +214,7 @@ export async function bridgeEncoderFor(stream, config, { fps, bitRate, configs =
       codec, width: stream.width, height: stream.height, framerate: fps, bitrate: targetBitRate,
       latencyMode: 'quality', avc: { format: 'annexb' },
     };
-    if (await encodes(cfg)) return cfg;
+    if (!isBrokenEncoder(cfg) && (await encodes(cfg))) return cfg;
   }
   return null;
 }

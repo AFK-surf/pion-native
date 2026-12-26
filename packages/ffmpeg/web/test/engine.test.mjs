@@ -2083,7 +2083,7 @@ test('the clock does not stop where the sound has a hole or ends, whoever makes 
 /** What `work(ff, blob, config, code)` gives in a worker with nothing but FFmpeg, where `code` is what a bare call answers. */
 const withFfmpeg = (name, work, { START = 0 } = {}) => page.run(async (name, work, START) => {
   const code = `
-    import { loadFfmpeg } from '${location.origin}/src/ffmpeg.js';
+    import { loadFfmpeg } from '${location.origin}/src/load.js';
     onunhandledrejection = ({ reason }) => { throw reason; };
     const START = ${START};
     const config = {
@@ -3292,7 +3292,7 @@ test('colourTables matches FFmpeg lutyuv byte for byte', async () => {
   const r = await page.run(async () => {
     const blob = await bytes('h264.mp4');
     const code = `
-      import { loadFfmpeg } from '${location.origin}/src/ffmpeg.js';
+      import { loadFfmpeg } from '${location.origin}/src/load.js';
       import { colourFilter, colourTables, complete, LOOKS } from '${location.origin}/src/edit.js';
       onmessage = async ({ data: blob }) => {
         try {

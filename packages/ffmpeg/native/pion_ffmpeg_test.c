@@ -1206,6 +1206,7 @@ static int both_ways(const char *path) { return both_ways_in(path, 0); }
 #if defined(PION_FFMPEG_TESTING)
 void pion_ffmpeg_test_device_fails(int picture, int packet, int64_t kept_bytes);
 int pion_ffmpeg_test_has_device(int64_t h);
+void pion_ffmpeg_test_told(int64_t h, const char *option, int64_t told[4]);
 
 // What a reader gives: the time of everything, and of a picture what is on it and how bright it is (16 = one step).
 enum { MOST = 400 };
@@ -1581,8 +1582,6 @@ static void test_encoder(const char *encoder, const char *format) {
     }
 }
 
-static int g_apple_calm = 1; // 16 where Apple's software encodes: see `noisy_film`
-
 // Ten pictures of 640x360 that are hard to make small.
 static void noisy_film(const char *path, const char *format, const char *encoder, const char *options, int64_t bits) {
     enum { NW = 640, NH = 360 };
@@ -1593,8 +1592,7 @@ static void noisy_film(const char *path, const char *format, const char *encoder
     CHECK(w > 0);
     static uint8_t rgba[NW * NH * 4];
     uint32_t dice = 1;
-    // Of the most noise an encoder in software makes as much with any number of bits.
-    int calm = strcmp(encoder, "libopenh264") == 0 ? 4 : strcmp(encoder, "h264_videotoolbox") == 0 ? g_apple_calm : 1;
+    int calm = strcmp(encoder, "libopenh264") == 0 ? 4 : 1; // of the most noise it makes as much with any number of bits
     for (int i = 0; i < 10; i++) {
         for (size_t k = 0; k < sizeof(rgba); k++) {
             dice = dice * 1664525u + 1013904223u;
@@ -1621,71 +1619,96 @@ static int64_t noisy(const char *encoder, const char *options, int64_t bits) {
     return size_and_gone(path);
 }
 
+#if defined(PION_FFMPEG_TESTING)
+// A film of 640x360 that has only begun, with this encoder; 0 where it cannot work.
+static int64_t begun(const char *encoder, const char *options, int64_t bits, char path[512]) {
+    char names[256];
+    const int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, 640, 360, FPS, 1, bits, 1};
+    int len = snprintf(names, sizeof(names), "mp4%c%c%s%c%c%s", 0, 0, encoder, 0, 0, options);
+    int64_t w = writer(at(path, "begun.mp4"), names, len + 1, cfg);
+    return w > 0 ? w : 0;
+}
+
+static void end_begun(int64_t w, const char *path) {
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    CHECK(unlink(path) == 0);
+}
+
 // Whether an encoder that this build has can work on this machine. `encoder_in` says so where one cannot.
-static int is_at_hand(const char *encoder) {
-    char path[512], names[64] = "mp4";
-    int len = 5 + snprintf(names + 5, sizeof(names) - 5, "%s", encoder) + 2;
-    int64_t w = writer(at(path, "opens.mp4"), names, len, (int64_t[PION_FFMPEG_WCFG_CELLS]){1, 640, 360, FPS, 1, 0, 1});
+static int is_at_hand(const char *encoder, const char *options) {
+    char path[512];
+    int64_t w = begun(encoder, options, 0, path);
     if (w > 0) {
-        EQ(pion_ffmpeg_writer_close(w), 0);
-        CHECK(unlink(path) == 0);
+        end_begun(w, path);
     }
     return w > 0;
 }
+#endif
 
-// The H.264 encoders that take one number of bits for every size, or a very small one, when nobody says how many: they get
-// some that fit the size. Whatever a caller says of it stands.
+// The encoders that take one number of bits for every size, or a very small one, when nobody says how many: they get some
+// that fit the size. Whatever a caller says of it stands.
 static void test_usual_bits(void) {
-    const char *vt = "";
-#if defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__)
-    char path[512];
-    int64_t chip = writer(at(path, "chip.mp4"), NAMES("mp4\0\0h264_videotoolbox\0\0allow_sw=0"),
-                          (int64_t[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS]){1, 640, 360, FPS, 1, 0, 1});
-    int is_chip = chip > 0; // a virtual machine may have none, and Apple's software knows no quality
-    if (is_chip) {
-        vt = "flags=+qscale\nglobal_quality=7670"; // 65
-        EQ(pion_ffmpeg_writer_close(chip), 0);
-        CHECK(unlink(path) == 0);
-    } else {
-        g_apple_calm = 16;
-    }
-#endif
-    const struct {
-        const char *encoder, *options;
-        double much;
-    } BLIND[] = {{"libopenh264", "qmin=24", 20e6}, {"h264_mf", "rate_control=quality\nquality=65", 20e6},
-                 {"h264_videotoolbox", vt, 14e6}, {"hevc_videotoolbox", vt, 5e6}};
-    for (size_t i = 0; i < sizeof(BLIND) / sizeof(BLIND[0]); i++) {
-        const char *encoder = BLIND[i].encoder;
+    const double small = pow(640.0 * 360 / (1920 * 1080), 0.75) * pow(FPS / 30.0, 0.75); // beside 1920x1080 at 30 a second
 #if !defined(PION_FFMPEG_BUILD)
-        const char *lib = getenv("PION_FFMPEG_TEST_OPENH264"); // the system's needs Cisco's library, loaded by `test_openh264`
-        if (i == 0 && (lib == NULL || *lib == 0)) {
-            continue;
-        }
+    const char *lib = getenv("PION_FFMPEG_TEST_OPENH264"); // the system's needs Cisco's library, loaded by `test_openh264`
+    int has_openh264 = lib != NULL && *lib != 0;
+#else
+    int has_openh264 = 1;
 #endif
-        if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1) || (i == 3 && !is_at_hand(encoder))) {
+#if defined(PION_FFMPEG_TESTING)
+    // What the encoder is told, and not how large the file gets: while other programs use the chip of a Mac too, it makes
+    // half as many bytes of the same film, or a quarter more.
+    int by_chip = 0, quality = 0;
+#if defined(__APPLE__) && TARGET_OS_OSX
+    by_chip = is_at_hand("h264_videotoolbox", "allow_sw=0"); // a virtual machine may have none
+#if defined(__aarch64__)
+    quality = by_chip ? 65 * FF_QP2LAMBDA : 0; // Apple's software knows none
+#endif
+#endif
+    // `own`: an option that only this encoder has, which is `ours` when nobody says how good, else `theirs`.
+    const struct {
+        const char *encoder, *own;
+        double bits;
+        int quality, qmin, ours, theirs;
+    } TOLD[] = {{"libopenh264", NULL, 20e6, 0, 24, -1, -1},
+                {"h264_mf", "quality", 20e6, 0, 0, 65, -1},
+                {"h264_videotoolbox", "allow_sw", 14e6, quality, 0, !by_chip, !by_chip},
+                {"hevc_videotoolbox", "allow_sw", 5e6, quality, 0, 0, 0}};
+    for (size_t i = 0; i < sizeof(TOLD) / sizeof(TOLD[0]); i++) {
+        const char *encoder = TOLD[i].encoder;
+        if ((i == 0 && !has_openh264) || !pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1) ||
+            (i == 3 && !is_at_hand(encoder, ""))) {
             continue; // the chip of a Mac may not do HEVC, and does not for an Intel program on Apple's processor
         }
-        int64_t usual = (int64_t)(BLIND[i].much * pow(640.0 * 360 / (1920 * 1080), 0.75) * pow(FPS / 30.0, 0.75));
-        // While other programs use the chip of a Mac too, it makes half as many bytes of the same film, or a quarter more, but some
-        // numbers come again and again. So it gets some rounds, and any two of them may be the ones that are alike.
-        enum { ROUNDS = 12 };
-        int64_t size[ROUNDS], same[ROUNDS], less = INT64_MAX, said = INT64_MAX;
-        int is_right = 0;
-        for (int n = 0; n < (i < 2 ? 1 : ROUNDS) && !is_right; n++) {
-            size[n] = noisy(encoder, "", 0);
-            same[n] = noisy(encoder, BLIND[i].options, usual);
-            int64_t less2 = noisy(encoder, "", usual / 16), said2 = noisy(encoder, "b=400000", 0);
-            less = FFMIN(less, less2);
-            said = FFMIN(said, said2);
-            for (int k = 0; k < (n + 1) * (n + 1); k++) {
-                int64_t one = size[k / (n + 1)], other = same[k % (n + 1)];
-                is_right |= llabs(one - other) <= (i < 2 ? 0 : other / 50) && less < one && said < one;
-            }
-            printf("%s: %lld bytes when nothing is said, %lld with %lld bits, %lld with a sixteenth, %lld with 400000\n", encoder,
-                   (long long)size[n], (long long)same[n], (long long)usual, (long long)less, (long long)said);
+        const int64_t usual = (int64_t)(TOLD[i].bits * small), bits[] = {0, usual / 16, 0}, want[] = {usual, usual / 16, 400000};
+        for (int k = 0; k < 3; k++) { // nothing is said; a `bit_rate`; the encoder's own word for it
+            char path[512];
+            int64_t told[4], w = begun(encoder, k == 2 ? "b=400000" : "", bits[k], path);
+            CHECK(w > 0);
+            pion_ffmpeg_test_told(w, TOLD[i].own, told);
+            end_begun(w, path);
+            printf("%s: told %lld bits, quality %lld, qmin %lld, %s %lld\n", encoder, (long long)told[0], (long long)told[1],
+                   (long long)told[2], TOLD[i].own != NULL ? TOLD[i].own : "none", (long long)told[3]);
+            EQ(told[0], want[k]);
+            EQ(told[1], k == 0 ? TOLD[i].quality : 0);
+            CHECK(TOLD[i].qmin == 0 || (told[2] == TOLD[i].qmin) == (k == 0));
+            EQ(told[3], k == 0 ? TOLD[i].ours : TOLD[i].theirs);
         }
-        CHECK(is_right);
+    }
+#endif
+    // What comes of it, with the two that make the same file every time.
+    static const char *const FILES[][2] = {{"libopenh264", "qmin=24"}, {"h264_mf", "rate_control=quality\nquality=65"}};
+    for (size_t i = 0; i < sizeof(FILES) / sizeof(FILES[0]); i++) {
+        const char *encoder = FILES[i][0];
+        if ((i == 0 && !has_openh264) || !pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
+            continue;
+        }
+        int64_t usual = (int64_t)(20e6 * small), size = noisy(encoder, "", 0), same = noisy(encoder, FILES[i][1], usual);
+        int64_t less = noisy(encoder, "", usual / 16), said = noisy(encoder, "b=400000", 0);
+        printf("%s: %lld bytes when nothing is said, %lld with %lld bits, %lld with a sixteenth, %lld with 400000\n", encoder,
+               (long long)size, (long long)same, (long long)usual, (long long)less, (long long)said);
+        EQ(size, same);
+        CHECK(less < size && said < size);
     }
 }
 
@@ -1803,8 +1826,12 @@ static void test_elsewhere(void) {
     EQ(writer(at(path, "none.mp4"), NAMES("mp4\0\0libx264_of_another_build\0\0"), of), PION_FFMPEG_E_NO_CODEC);
     lacks_here(PION_FFMPEG_E_NO_CODEC, "no encoder libx264_of_another_build", "none");
     static const char *const WITH_TEXT[] = {PION_FFMPEG_TEXT_HAS}, *const WITH_GPL[] = {PION_FFMPEG_GPL_HAS};
-    int is_gpl = strstr(avutil_license(), "LGPL") == NULL; // Debian's and Homebrew's too
-    lacks_these(WITH_TEXT, FF_ARRAY_ELEMS(WITH_TEXT), "text", is_gpl);
+    int is_gpl = 0, has_text = 0;
+#if defined(PION_FFMPEG_BUILD) // which of them the system's has, GPL or not, is for others to say
+    is_gpl = strstr(avutil_license(), "LGPL") == NULL;
+    has_text = is_gpl || avfilter_get_by_name(WITH_TEXT[0]) != NULL;
+#endif
+    lacks_these(WITH_TEXT, FF_ARRAY_ELEMS(WITH_TEXT), "text", has_text);
     lacks_these(WITH_GPL, FF_ARRAY_ELEMS(WITH_GPL), "gpl", is_gpl);
 }
 
@@ -8697,15 +8724,17 @@ static void test_missing_unheard(const char *fonts) {
     CHECK(file != NULL && fputs("1\n00:00:00,000 --> 00:00:01,000\nA\n", file) >= 0 && fclose(file) == 0);
     snprintf(quoted_script, sizeof(quoted_script), "%s", quoted(script));
     int len = snprintf(names, sizeof(names), "subtitles=%s:fontsdir=%s%cin%c%s%c%s", quoted_script, quoted(fonts), 0, 0, script, 0, fonts) + 1;
-    for (int round = 0; round < 2; round++) { // the next one to open is heard again
+    for (int round = 0; round < 3; round++) { // the next one to open is heard again
         int64_t f = pion_ffmpeg_filter_open(names, len, cfg);
         CHECK(f > 0);
         EQ(pion_ffmpeg_filter_missing(f, &out), 0);
         pion_ffmpeg_free(out);
-        av_log_set_callback(av_log_default_callback);
-        EQ(pion_ffmpeg_filter_missing(f, &out), 3);
-        CHECK(memcmp(out, "\0u", 3) == 0);
-        pion_ffmpeg_free(out);
+        if (round < 2) { // the last one leaves the bridge's in place, which later tests need (`test_why`)
+            av_log_set_callback(av_log_default_callback);
+            EQ(pion_ffmpeg_filter_missing(f, &out), 3);
+            CHECK(memcmp(out, "\0u", 3) == 0);
+            pion_ffmpeg_free(out);
+        }
         EQ(pion_ffmpeg_filter_close(f), 0);
     }
     CHECK(unlink(script) == 0);

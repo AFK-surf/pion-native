@@ -6745,6 +6745,28 @@ static void or_in_software(AVCodecContext *c, const AVCodec *codec, int is_usual
 #endif
 }
 
+#if defined(PION_FFMPEG_TESTING)
+// What an open writer's encoder of pictures was told of how good they get: bits a second, a quality in units of
+// FF_QP2LAMBDA (0 = none), and the finest `qmin`. Then the value of an option of its own (`option`, NULL = none), -1 where
+// it has none of that name.
+void pion_ffmpeg_test_told(int64_t h, const char *option, int64_t told[4]) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_WRITER);
+    const AVCodecContext *c = s != NULL ? ((const writer_t *)s->obj)->video.ctx : NULL;
+    memset(told, 0xff, 4 * sizeof(*told));
+    if (c != NULL) {
+        told[0] = c->bit_rate;
+        told[1] = (c->flags & AV_CODEC_FLAG_QSCALE) != 0 ? c->global_quality : 0;
+        told[2] = c->qmin;
+        if (option != NULL) {
+            (void)av_opt_get_int(c->priv_data, option, 0, &told[3]);
+        }
+    }
+    if (s != NULL) {
+        release(s);
+    }
+}
+#endif
+
 // `stats`: the file of the statistics, with two passes.
 static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, const char *pixel_format,
                           const char *options, const char *stats) {

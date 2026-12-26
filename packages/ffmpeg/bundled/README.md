@@ -10,7 +10,7 @@ Builds of FFmpeg 9.0.3 that a program ships, so that its users install nothing. 
 | --- | --- | --- | --- | --- |
 | Linux x86_64, arm64 (glibc 2.31 or later); macOS arm64, x86_64 (11 or later); Windows x86_64 | `full` | `full-text` | `full-gpl` | `slim` |
 
-`pionc` downloads the archive, compares it with the SHA-256 in [`pion.toml`](../pion.toml), and puts the libraries beside the program and the licences into `licenses/ffmpeg/`. `prebuilt.tsv` lists the same archives, with the commit and the compiler they were built with.
+`pionc` downloads the archive, compares it with the SHA-256 in [`pion.toml`](../pion.toml), and puts the libraries beside the program and the licences into `licenses/ffmpeg/`. `prebuilt.tsv` lists the same archives, with the commit and the compiler they were built with. Those for Windows are `.tar.gz`, about 30% larger than the `.tar.xz` that all others are: `pionc` unpacks with the `tar` of the system, and that of Windows Server 2022 reads gzip and no xz.
 
 For iOS, Android and the other flavours below, or a build of your own, build it as [described](#build) and unpack it with `FFMPEG_ARCHIVE=<archive> sh bundled/fetch.sh <target> <flavour> ffmpeg-libs`. Then in the program's own `pion.toml` (a whole one: [`e2e/bundled/pion.toml`](../e2e/bundled/pion.toml)):
 
@@ -88,7 +88,7 @@ What it adds, in KB (1024 bytes), to the six libraries and to the packed archive
 | macOS arm64, `full` | 24,773 | 27,859 | +3,086 (+12%) | +978 |
 | Android arm64, `slim` | 11,177 | 14,459 | +3,282 (+29%) | +1,158 |
 
-That is why `slim` goes without.
+That is why `slim` goes without. For Windows the packed archive is a `.tar.xz` here, and in the table [below](#text-and-subtitles) too; in the `.tar.gz` that it is now, the same takes about a third more.
 
 How it compares, with one real clip (`tractor_1080p25`, 1920x1080, 690 pictures) on 12 threads of an Intel Xeon at 2.2 GHz under Linux. x264 and x265 are GPL and only in `full-gpl`; they are here to compare with. The quality is VMAF 95 for all, sizes and speeds there interpolated between four values of `crf`; one core and memory were measured at `crf` 35 for AV1, 23 for x264 and 26 for x265.
 
@@ -200,7 +200,7 @@ What it has more than `full-text`, in KB (1024 bytes):
 | Linux arm64 | 30,270 | 38,324 | +8,054 (+27%) | +2,142 |
 | macOS arm64 | 30,413 | 38,305 | +7,892 (+26%) | +1,528 |
 | macOS x86_64 | 39,898 | 54,507 | +14,609 (+37%) | +1,851 |
-| Windows x86_64 | 37,209 | 52,839 | +15,630 (+42%) | +1,915 |
+| Windows x86_64 | 37,209 | 52,839 | +15,630 (+42%) | +3,228 |
 
 | Library | Version | Licence |
 | --- | --- | --- |

@@ -66,7 +66,7 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 
 ## Start
 
-1. Install [Pion](https://github.com/AFK-surf/pion). FFmpeg needs no installing on Linux, macOS and Windows: the first build downloads it (9 to 12 MB) and puts its libraries beside your program ([when that does not come through](#when-the-download-does-not-come-through)). The system's FFmpeg instead, a smaller one, iOS and Android: [Installing and licence](#installing-and-licence).
+1. Install [Pion](https://github.com/AFK-surf/pion). FFmpeg needs no installing on Linux, macOS and Windows: the first build downloads it (9 to 15 MB) and puts its libraries beside your program ([when that does not come through](#when-the-download-does-not-come-through)). The system's FFmpeg instead, a smaller one, iOS and Android: [Installing and licence](#installing-and-licence).
 
 2. Make a project and add the package. It is not in the default index, so name this one:
 
@@ -1062,6 +1062,7 @@ What a program written for an older version may notice, and what to do about it.
 | --- | --- | --- | --- |
 | 0.28.0 | To draw text on pictures (`subtitles`, `ass`, `drawtext`) or to encode with x264 or x265, a program had to link the system's FFmpeg or a build of its own, and the errors said so | Both come along ready made, by the line `prebuilt = "text"` or `prebuilt = "gpl"` ([which has what](#which-ffmpeg-comes-along)), and the errors say which line | Nothing. Who wrote `prebuilt = "none"` for these alone can write `"text"` now, or `"gpl"` if the program is GPL |
 | 0.28.0 | H.264 and HEVC whose stream cuts something off at the left or the top came wrong. VideoToolbox gave the right size but the wrong part: what was to be cut off was there, and as much was missing at the right or the bottom. From VAAPI, Direct3D 11 and CUDA all of it was still there, and from FFmpeg's own decoder up to 62 pixels at the left | The part that the stream says, in the size that `info` says | Nothing |
+| 0.28.0 | On a Windows whose own `tar` cannot read xz, such as Windows Server 2022, the first build ended with an error, or stood still where some other program had put an `xz` into the `PATH` | The archives for Windows are `.tar.gz`, which every `tar` of Windows reads, and there is nothing to install. The download is 3 MB larger | Nothing |
 | 0.27.1 | On a Mac, pictures wider or taller than 4096 (a screen recorded in 5K) did not become H.264, nor did any in a virtual machine; the error says `Cannot create compression session` | Apple's software encodes them, [by a bit rate and more slowly](#h264-without-x264) | Nothing. Who would rather have the error writes `options: [("allow_sw", "0")]` |
 | 0.27.1 | Pictures of a size that the encoder of H.264 does not take (on Linux more pixels than 4096x2304, on Windows larger than 8192x4320, and tiny ones) were `Other(..)`, which did not say what to do | It is `BadArg` and says [how large they may be, and the ways out](#h264-without-x264) | A program that looks for `Other(..)` looks for `BadArg` |
 | 0.27.0 | A program linked the system's FFmpeg, which had to be installed | On Linux (x86-64, arm64), macOS and Windows it gets one that comes along, LGPL and without x264: H.264 comes from another encoder, so the same line makes [another file](#h264-without-x264); `libx264`, `libx265`, SRT, `subtitles`, `drawtext` and, on Linux, `https` are missing. The first build downloads it (9 to 12 MB, so it needs the network), and `pionc build` puts six libraries (28 to 37 MB, `slim` 11 to 15) and `licenses/ffmpeg/` beside the program; a file of the same name there that it did not write stops it with `E_PREBUILT_FETCH` | Nothing, if that is fine, but ship the libraries [with the program](#installing-and-licence). For the system's FFmpeg as before, or one of your own, add `[link.dep.ffmpeg]` with `prebuilt = "none"` to the program's `pion.toml` ([how](#the-systems-ffmpeg)) |
@@ -1142,7 +1143,7 @@ In MB, what is downloaded and what then lies beside your program, licences inclu
 | Linux arm64 | 10.1, 27 | 10.9, 30 | 13.0, 38 | 4.1, 12 |
 | macOS arm64 | 9.4, 28 | 10.1, 30 | 11.6, 38 | 3.5, 11 |
 | macOS x86-64 | 12.1, 37 | 13.0, 39 | 14.8, 53 | 4.6, 15 |
-| Windows x86-64 | 11.5, 34 | 12.3, 37 | 14.2, 52 | 4.7, 15 |
+| Windows x86-64 | 14.8, 34 | 15.8, 37 | 19.0, 52 | 6.1, 15 |
 
 ### When the download does not come through
 
@@ -1154,11 +1155,11 @@ export PION_PREBUILT_MIRROR=https://gh-proxy.com/
 
 On 26 December 2026 GitHub answered 35 of 46 requests from there, and this mirror 45. It is not ours and may go away, but it cannot pass off another file: the SHA-256 is compared all the same. In PowerShell the line is `$env:PION_PREBUILT_MIRROR = "https://gh-proxy.com/"`.
 
-Where neither helps, bring the archive of your system from [the release](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg-bundled-9.0.3-5) there some other way, and put it into a folder under its whole address. The one with `-full` in its name is what you get without a line, `-full-text` is `text`, and `-full-gpl` is `gpl`. With `/srv/mirror` as that folder:
+Where neither helps, bring the archive of your system from [the release](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg-bundled-9.0.3-6) there some other way, and put it into a folder under its whole address. The one with `-full` in its name is what you get without a line, `-full-text` is `text`, and `-full-gpl` is `gpl`. With `/srv/mirror` as that folder:
 
 ```sh
-mkdir -p /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-5
-cp ffmpeg-linux-x86_64-full.tar.xz /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-5/
+mkdir -p /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6
+cp ffmpeg-linux-x86_64-full.tar.xz /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/
 export PION_PREBUILT_MIRROR=file:///srv/mirror/
 ```
 

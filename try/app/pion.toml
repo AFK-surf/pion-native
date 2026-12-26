@@ -1,0 +1,9 @@
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ffmpeg = { path = "../../packages/ffmpeg" }
+
+[link.dep.ffmpeg]
+prebuilt = "FLAVOUR"

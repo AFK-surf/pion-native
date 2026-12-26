@@ -1,0 +1,35 @@
+# Not for main: the archives of ffmpeg-bundled-9.0.3-6 on Windows Server 2022 and 2025, without any xz in reach
+name: try-text-gpl
+on:
+  push:
+    branches: [try/text-gpl]
+permissions:
+  contents: read
+jobs:
+  flavours:
+    strategy: { fail-fast: false, matrix: { os: [windows-2022], f: [full default, full-text text, full-gpl gpl, slim slim], include: [{ os: windows-2025, f: full-gpl gpl }] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 3
+    defaults: { run: { shell: bash } }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
+      - run: |
+          export PATH="/c/msys64/ucrt64/bin:/c/msys64/mingw64/bin:$PATH"
+          type -ap xz | sort -u | while read -r x; do mv "$x" "$x.off"; done; hash -r; ! type -a xz
+          curl -sfSL --retry 5 -o p.zip https://github.com/AFK-surf/pion/releases/download/ci-toolchains-c/pion-cdb67f0a341e189b20d0e55d9bb7cae9140f30ed-windows-x86_64.zip
+          echo "7eab53a8c5992511702fb7fb3a1157288ce90d2109e7ecd7043fd37911777c2c  p.zip" | sha256sum -c && /c/Windows/System32/tar.exe -xf p.zip && mv pion-0.1.0-* pionc
+          sh try/run.sh windows-x86_64 ${{ matrix.f }} "$(cygpath -m "$PWD/pionc/bin/pionc.exe")"
+  walk:
+    runs-on: windows-2022
+    timeout-minutes: 3
+    defaults: { run: { shell: bash } }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
+      - run: |
+          export PATH="/c/msys64/ucrt64/bin:$PATH"
+          type -ap xz | sort -u | while read -r x; do mv "$x" "$x.off"; done; hash -r; ! type -a xz
+          bash try/win.sh

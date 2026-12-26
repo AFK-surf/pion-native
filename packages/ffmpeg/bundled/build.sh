@@ -568,11 +568,13 @@ fi
 } >"$P/licenses/BUILD.txt"
 cd "$OUT/pkg"
 find "ffmpeg-$TARGET-$NAME" \( -type f -o -type l \) | LC_ALL=C sort >"$WORK/files"
+# Windows' own tar, with which pionc unpacks there, reads gzip in every version, but xz only in newer ones.
+if [ "$OS" = windows ]; then packer="gzip -9n" end=gz; else packer=xz end=xz; fi
 if tar --version | grep -q GNU; then
   tar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --mode='u=rwX,go=rX' \
-    -cJf "$OUT/ffmpeg-$TARGET-$NAME.tar.xz" -T "$WORK/files"
-else
+    -I "$packer" -cf "$OUT/ffmpeg-$TARGET-$NAME.tar.$end" -T "$WORK/files"
+else # on a Mac, for Apple's systems
   xargs touch -h -t 202611280000 <"$WORK/files"
-  tar --no-mac-metadata --uid 0 --gid 0 --numeric-owner -cJf "$OUT/ffmpeg-$TARGET-$NAME.tar.xz" -T "$WORK/files"
+  tar --no-mac-metadata --uid 0 --gid 0 --numeric-owner -cJf "$OUT/ffmpeg-$TARGET-$NAME.tar.$end" -T "$WORK/files"
 fi
-sha "$OUT/ffmpeg-$TARGET-$NAME.tar.xz"
+sha "$OUT/ffmpeg-$TARGET-$NAME.tar.$end"

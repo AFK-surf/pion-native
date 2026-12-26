@@ -1,0 +1,48 @@
+// Draws Chinese subtitles on a black film, or says why not: with the FFmpeg that `prebuilt` in pion.toml names.
+import "ffmpeg"
+
+fn ok[T](r : Result[T, ffmpeg::FfmpegError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+pub fn main(world : World) -> Unit {
+  io_println(world, "FFmpeg \{ffmpeg::version()}, \{ffmpeg::license()}, libx264 \{ffmpeg::has_encoder("libx264")}, libx265 \{ffmpeg::has_encoder("libx265")}")
+  let black = Bytes::new(320 * 240 * 4)
+  for p in 0..<(320 * 240) {
+    black[p * 4 + 3] = (255).to_byte()
+  }
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(320, 240, 25), encoder: "mpeg4" }
+  let w = ok(ffmpeg::Writer::create("in.mp4", Some(video), None), "create")
+  for i in 0..<50 {
+    let _ = i
+    ok(w.write_video(black), "write_video")
+  }
+  ok(w.finish(), "finish")
+  ok(w.close(), "close")
+  ok(ffmpeg::write_subtitles("s.srt", [ffmpeg::cue(0L, 2000000L, "字幕和文字")]), "write_subtitles")
+  let fonts = env_get(world, "FONTS").unwrap_or("")
+  let name = env_get(world, "FONT_NAME").unwrap_or("")
+  let srt = env_get(world, "WORK").unwrap_or("") + "/s.srt"
+  let graph = "subtitles=\{ffmpeg::filter_path(srt)}:fontsdir=\{ffmpeg::filter_path(fonts)}:force_style='FontName=\{name}'"
+  match ffmpeg::transcode("in.mp4", "out.mp4", filter=graph, files=[srt, fonts]) {
+    Err(e) => io_println(world, "REFUSED: " + e.message())
+    Ok(_) => {
+      let mut lit = 0
+      match ok(ffmpeg::picture_at("out.mp4", 1000000L), "picture_at") {
+        Some(f) => {
+          for p in 0..<(320 * 240) {
+            if f.rgba[p * 4].to_int() > 128 {
+              lit = lit + 1
+            }
+          }
+        }
+        None => panic("no picture")
+      }
+      let info = ok(ffmpeg::probe("out.mp4"), "probe")
+      io_println(world, "DRAWN: \{lit} light pixels, \{info.streams[0].codec}")
+    }
+  }
+}

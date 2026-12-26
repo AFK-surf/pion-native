@@ -66,7 +66,7 @@
 
 ## 从这里开始
 
-1. 装好 [Pion](https://github.com/AFK-surf/pion)。在 Linux、macOS 和 Windows 上不用装 FFmpeg：第一次编译时会自动下载（9～12 MB），把库放在你的程序旁边（[下载不下来的时候](#下载不下来的时候)）。想改用系统里的 FFmpeg、想要小一点的，或者给 iOS、Android 写程序，见[安装和许可证](#安装和许可证)。
+1. 装好 [Pion](https://github.com/AFK-surf/pion)。在 Linux、macOS 和 Windows 上不用装 FFmpeg：第一次编译时会自动下载（9～15 MB），把库放在你的程序旁边（[下载不下来的时候](#下载不下来的时候)）。想改用系统里的 FFmpeg、想要小一点的，或者给 iOS、Android 写程序，见[安装和许可证](#安装和许可证)。
 
 2. 建一个项目，加上这个包。它不在默认的包索引里，所以要写明从哪里取：
 
@@ -1103,6 +1103,7 @@ fr.close()?
 | --- | --- | --- | --- |
 | 0.28.0 | 要往画面上画字（`subtitles`、`ass`、`drawtext`），或者用 x264、x265，得链接系统里的 FFmpeg，或者自己编一份，报错也是这样说的 | 两样都有现成的，写 `prebuilt = "text"` 或 `prebuilt = "gpl"` 就行（[各有什么](#带哪一份-ffmpeg)），报错会说该写哪一行 | 不用改。只为这几样写了 `prebuilt = "none"` 的，可以改成 `"text"`；程序是 GPL 的，可以改成 `"gpl"` |
 | 0.28.0 | 流里写明要裁掉左边或上边的 H.264 和 HEVC 影片，画面不对。VideoToolbox 给的尺寸对、位置错：该裁的还在，右边或下边却少了同样多；VAAPI、Direct3D 11 和 CUDA 给的一点没裁；FFmpeg 自己的解码器在左边最多会留下 62 个像素 | 正好是流里写明的那一块，尺寸和 `info` 说的一样 | 不用改 |
+| 0.28.0 | 有的 Windows 自带的 `tar` 不认 xz，比如 Windows Server 2022。在那里第一次编译会报错；`PATH` 里有别的软件带来的 `xz` 时，会一直卡住 | 给 Windows 的压缩包改成 `.tar.gz`，Windows 自带的 `tar` 都认，什么都不用装。要多下 3 MB | 不用改 |
 | 0.27.1 | 在 Mac 上，宽或高超过 4096 的画面（例如 5K 录屏）编不成 H.264，虚拟机里多大的都编不成，报错里有 `Cannot create compression session` | 自动改用苹果的软件编码器，[按码率来编，慢一些](#没有-x264-时的-h264) | 不用改。宁可报错的，写 `options: [("allow_sw", "0")]` |
 | 0.27.1 | 画面的大小超出 H.264 编码器的范围时（Linux 上像素比 4096x2304 多，Windows 上超过 8192x4320，还有太小的），报错是 `Other(..)`，看不出该怎么办 | 报错是 `BadArg`，写明[最大能多大、可以怎么办](#没有-x264-时的-h264) | 按 `Other(..)` 来判断的，改成 `BadArg` |
 | 0.27.0 | 链接系统里的 FFmpeg，要自己先装 | 在 Linux（x86-64、arm64）、macOS 和 Windows 上改用自带的一份。它是 LGPL 许可，H.264 由别的编码器来编，同一行代码得到的[文件会不一样](#没有-x264-时的-h264)；也没有 `libx264`、`libx265`、SRT、`subtitles`、`drawtext`，Linux 上还没有 `https`。第一次编译要联网下载它（9～12 MB）；`pionc build` 会在程序旁边放六个库（28～37 MB，`slim` 是 11～15 MB）和 `licenses/ffmpeg/`，那里要是已有同名而不是它写的文件，就停在 `E_PREBUILT_FETCH` | 能接受就不用改，只是发布时要[带上这些库](#安装和许可证)。想和以前一样用系统里的，或者用自己编的，在程序的 `pion.toml` 里加 `[link.dep.ffmpeg]` 和 `prebuilt = "none"`（[怎么写](#用系统里的-ffmpeg)） |
@@ -1183,7 +1184,7 @@ prebuilt = "text"
 | Linux arm64 | 10.1, 27 | 10.9, 30 | 13.0, 38 | 4.1, 12 |
 | macOS arm64 | 9.4, 28 | 10.1, 30 | 11.6, 38 | 3.5, 11 |
 | macOS x86-64 | 12.1, 37 | 13.0, 39 | 14.8, 53 | 4.6, 15 |
-| Windows x86-64 | 11.5, 34 | 12.3, 37 | 14.2, 52 | 4.7, 15 |
+| Windows x86-64 | 14.8, 34 | 15.8, 37 | 19.0, 52 | 6.1, 15 |
 
 ### 下载不下来的时候
 
@@ -1195,11 +1196,11 @@ export PION_PREBUILT_MIRROR=https://gh-proxy.com/
 
 2026 年 12 月 26 日从大陆各试了 46 次，GitHub 通了 35 次，这个镜像通了 45 次。它不是我们的，说不定哪天就没了；但它没法把文件换掉，下载完照样核对 SHA-256。PowerShell 里写成 `$env:PION_PREBUILT_MIRROR = "https://gh-proxy.com/"`。
 
-都不行的话，用别的办法从[发布页](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg-bundled-9.0.3-5)把你的系统对应的压缩包拿过来，按完整地址放进一个文件夹。名字里是 `-full` 的，就是不写那一行时用的；`-full-text` 是 `text`，`-full-gpl` 是 `gpl`。比如文件夹是 `/srv/mirror`：
+都不行的话，用别的办法从[发布页](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg-bundled-9.0.3-6)把你的系统对应的压缩包拿过来，按完整地址放进一个文件夹。名字里是 `-full` 的，就是不写那一行时用的；`-full-text` 是 `text`，`-full-gpl` 是 `gpl`。比如文件夹是 `/srv/mirror`：
 
 ```sh
-mkdir -p /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-5
-cp ffmpeg-linux-x86_64-full.tar.xz /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-5/
+mkdir -p /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6
+cp ffmpeg-linux-x86_64-full.tar.xz /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/
 export PION_PREBUILT_MIRROR=file:///srv/mirror/
 ```
 

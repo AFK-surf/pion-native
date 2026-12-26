@@ -30,7 +30,7 @@ typedef struct behind {
     double light;
     int own;         // the picture is that in the frame, not the second input
     AVFrame *got[2]; // that wait for each other
-    float *small;    // columns * rows
+    float *small;    // columns * rows of Y, then of U and of V
     float *before;   // so many times as wide and as high
     float *tmp;      // columns * rows * BEHIND_BEFORE
     uint32_t *sums;  // as wide as the picture
@@ -97,8 +97,8 @@ static void spline_down(float *out, int put, const float *v, int step, int next,
     }
 }
 
-// Makes one plane as small as `s->small`.
-static void behind_shrink(behind_t *s, const uint8_t *src, ptrdiff_t stride, int width, int height) {
+// Makes one plane as small as `small`.
+static void behind_shrink(behind_t *s, float *small, const uint8_t *src, ptrdiff_t stride, int width, int height) {
     const int columns = FFMIN(width, s->columns * BEHIND_BEFORE);
     const int rows = FFMIN(height, s->rows * BEHIND_BEFORE);
     for (int r = 0; r < rows; r++) {
@@ -129,7 +129,7 @@ static void behind_shrink(behind_t *s, const uint8_t *src, ptrdiff_t stride, int
         spline_down(s->tmp + c, s->columns, s->before, 1, columns, rows, c, columns, s->columns);
     }
     for (int r = 0; r < s->rows; r++) {
-        spline_down(s->small + (size_t)r * s->columns, 1, s->tmp, s->columns, 1, s->columns, r, rows, s->rows);
+        spline_down(small + (size_t)r * s->columns, 1, s->tmp, s->columns, 1, s->columns, r, rows, s->rows);
     }
 }
 
@@ -160,14 +160,39 @@ static void behind_mix(uint8_t *out, const int16_t *const l[4], const int16_t w[
     }
 }
 
+// Cuts off what is no colour, as a screen does and so the graphics card, before the light is taken: a red of 274 of 255 with
+// four fifths of its light would else be as bright as one of 219, and not of 204. Many a file has such, whose matrix is
+// another one than it says.
+static void behind_cut(behind_t *s, enum AVColorSpace matrix) {
+    const AVLumaCoefficients *of = av_csp_luma_coeffs_from_avcsp(matrix);
+    if (of == NULL) {
+        return;
+    }
+    const float kr = (float)av_q2d(of->cr), kg = (float)av_q2d(of->cg), kb = (float)av_q2d(of->cb);
+    const int count = s->columns * s->rows;
+    float *y = s->small, *u = y + count, *v = u + count;
+    for (int i = 0; i < count; i++) {
+        const float light = (y[i] - 16) / 219;
+        const float red = light + 2 * (1 - kr) * (v[i] - 128) / 224, blue = light + 2 * (1 - kb) * (u[i] - 128) / 224;
+        const float green = (light - kr * red - kb * blue) / kg;
+        const float r = av_clipf(red, 0, 1), g = av_clipf(green, 0, 1), b = av_clipf(blue, 0, 1);
+        if (r != red || g != green || b != blue) {
+            const float is = kr * r + kg * g + kb * b;
+            y[i] = 16 + 219 * is;
+            u[i] = 128 + 224 * (b - is) / (2 * (1 - kb));
+            v[i] = 128 + 224 * (r - is) / (2 * (1 - kr));
+        }
+    }
+}
+
 // Paints one plane of the frame, `sub` times smaller than it (as a shift), out of the same one of the picture.
-static void behind_plane(behind_t *s, uint8_t *dst, ptrdiff_t stride, int width, int height, int sub, int black) {
+static void behind_plane(behind_t *s, const float *plane, uint8_t *dst, ptrdiff_t stride, int width, int height, int sub, int black) {
     const int left = s->x >> sub, right = (s->x + s->w) >> sub, top = s->y >> sub, bottom = (s->y + s->h) >> sub;
     for (int x = 0; x < width; x++) {
         s->along[x] = taps_of((s->left + s->across * (x + 0.5) / width) * s->columns - 0.5);
     }
     for (int r = 0; r < s->rows; r++) {
-        const float *small = s->small + (size_t)r * s->columns;
+        const float *small = plane + (size_t)r * s->columns;
         int16_t *line = s->lines + (size_t)r * width;
         for (int x = 0; x < width; x++) {
             const taps_t *f = &s->along[x];
@@ -207,14 +232,19 @@ static int behind_paint(behind_t *s, AVFrame *f, const AVFrame *picture) {
             return AVERROR(ENOMEM);
         }
     }
+    const size_t count = (size_t)s->columns * s->rows;
     for (int p = 0; p < 3; p++) {
         const int sub = p > 0;
         if (picture == NULL) {
-            behind_shrink(s, f->data[p] + (s->y >> sub) * (ptrdiff_t)f->linesize[p] + (s->x >> sub), f->linesize[p], s->w >> sub, s->h >> sub);
+            behind_shrink(s, s->small + p * count, f->data[p] + (s->y >> sub) * (ptrdiff_t)f->linesize[p] + (s->x >> sub), f->linesize[p], s->w >> sub, s->h >> sub);
         } else {
-            behind_shrink(s, picture->data[p], picture->linesize[p], AV_CEIL_RSHIFT(width, sub), AV_CEIL_RSHIFT(picture->height, sub));
+            behind_shrink(s, s->small + p * count, picture->data[p], picture->linesize[p], AV_CEIL_RSHIFT(width, sub), AV_CEIL_RSHIFT(picture->height, sub));
         }
-        behind_plane(s, f->data[p], f->linesize[p], f->width >> sub, f->height >> sub, sub, sub ? 128 : 16);
+    }
+    behind_cut(s, f->colorspace);
+    for (int p = 0; p < 3; p++) {
+        const int sub = p > 0;
+        behind_plane(s, s->small + p * count, f->data[p], f->linesize[p], f->width >> sub, f->height >> sub, sub, sub ? 128 : 16);
     }
     return 0;
 }
@@ -278,7 +308,7 @@ static int behind_config(AVFilterLink *out) {
     out->h = in->h;
     out->sample_aspect_ratio = in->sample_aspect_ratio;
     out->time_base = in->time_base;
-    s->small = av_malloc_array((size_t)s->columns * s->rows, sizeof(*s->small));
+    s->small = av_malloc_array((size_t)s->columns * s->rows, 3 * sizeof(*s->small));
     s->before = av_malloc_array((size_t)s->columns * s->rows * BEHIND_BEFORE * BEHIND_BEFORE, sizeof(*s->before));
     s->tmp = av_malloc_array((size_t)s->columns * s->rows * BEHIND_BEFORE, sizeof(*s->tmp));
     s->lines = av_malloc_array((size_t)s->rows * in->w, sizeof(*s->lines));

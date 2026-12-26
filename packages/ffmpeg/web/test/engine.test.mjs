@@ -4596,7 +4596,7 @@ test('joined files can be added to, give small pictures, and say which one an er
     const out = {};
     out.refused = [
       await why(() => engine.join({})), await why(() => reel.add(4, c)), await why(() => reel.add(5, sound)), await why(() => reel.add(5, {})), await why(() => reel.add(5, reel)),
-      await why(() => reel.lengthUs({ parts: [{ file: 9, startUs: 0, endUs: 1e6 }] })), await why(() => reel.peaks(10)), await why(() => reel.samples()),
+      await why(() => reel.lengthUs({ parts: [{ file: 9, startUs: 0, endUs: 1e6 }] })), await why(() => reel.peaks(10)), await why(() => reel.loudness()), await why(() => reel.samples()),
     ];
     reel.add(9, c);
     // Without a canvas it is that of the first part.
@@ -4622,10 +4622,170 @@ test('joined files can be added to, give small pictures, and say which one an er
     engine.close();
     return out;
   }, names);
-  assert.deepEqual(r.refused, [['bad-edit', null], ['bad-edit', 4], ['no-picture', 5], ['bad-edit', 5], ['bad-edit', 5], ['bad-edit', null], ['failed', null], ['failed', null]]);
+  assert.deepEqual(r.refused, [['bad-edit', null], ['bad-edit', 4], ['no-picture', 5], ['bad-edit', 5], ['bad-edit', 5], ['bad-edit', null], ['failed', null], ['failed', null], ['failed', null]]);
   assert.deepEqual(r.size, [[360, 640, 60, 2 * S], [640, 360, 25, r.size[1][3]]]);
   assert.deepEqual(r.small, [[0, 160, 90], [1, 160, 90], [2, 160, 90]]);
   assert.deepEqual(r.closed, Array(3).fill(['closed', 4]));
   assert.deepEqual([r.alone, r.again, r.strip], [[640, 'ended', ['closed', 4]], 640, ['cancelled', null]]);
   assert.deepEqual([r.over, r.others], [['closed', null], 640]);
+});
+
+test('loudness() matches FFmpeg ebur128 within 0.5 LUFS, normalizes exports to -16 LUFS, and matches play() limiter at volume 10', async () => {
+  await browserFile();
+  const cases = [
+    ['lufs-speech.m4a', 'ebur128=framelog=quiet:dualmono=true', ['-f', 'lavfi', '-i', 'anoisesrc=d=3:c=pink:r=48000:a=0.4,bandpass=f=800:w=1200:width_type=h,tremolo=f=3.5:d=0.9', '-ac', '1', '-ar', '48000', '-c:a', 'aac']],
+    ['lufs-music.m4a', 'ebur128=framelog=quiet', ['-f', 'lavfi', '-i', 'sine=f=110:d=3:r=48000', '-f', 'lavfi', '-i', 'sine=f=3500:d=3:r=48000', '-f', 'lavfi', '-i', 'anoisesrc=d=3:c=white:r=48000:a=0.05', '-filter_complex', '[0:a]volume=0.25[a];[1:a]volume=0.12[b];[a][b][2:a]amix=inputs=3:normalize=0,pan=stereo|c0=c0|c1=0.8*c0[out]', '-map', '[out]', '-ar', '48000', '-c:a', 'aac']],
+    ['lufs-bright44.m4a', 'ebur128=framelog=quiet', ['-f', 'lavfi', '-i', 'anoisesrc=d=3:c=white:r=44100:a=0.12:s=1', '-f', 'lavfi', '-i', 'anoisesrc=d=3:c=white:r=44100:a=0.12:s=2', '-filter_complex', '[0:a][1:a]amerge=inputs=2,highpass=f=3000[out]', '-map', '[out]', '-ar', '44100', '-c:a', 'aac']],
+    ['lufs-live.m4a', 'ebur128=framelog=quiet', ['-f', 'lavfi', '-i', 'anoisesrc=d=4:c=pink:r=48000:a=0.3:s=7', '-f', 'lavfi', '-i', 'anoisesrc=d=4:c=pink:r=48000:a=0.3:s=9', '-filter_complex', '[0:a][1:a]amerge=inputs=2,volume=volume=\'if(lt(mod(t,2),0.6),0.05,0.8)\':eval=frame[out]', '-map', '[out]', '-ar', '48000', '-c:a', 'aac']],
+    ['lufs-51.m4a', 'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,ebur128=framelog=quiet', ['-f', 'lavfi', '-i', 'sine=f=440:d=3:r=48000', '-f', 'lavfi', '-i', 'sine=f=880:d=3:r=48000', '-f', 'lavfi', '-i', 'sine=f=60:d=3:r=48000', '-f', 'lavfi', '-i', 'anoisesrc=d=3:c=pink:r=48000:a=0.2:s=3', '-f', 'lavfi', '-i', 'anoisesrc=d=3:c=pink:r=48000:a=0.2:s=4', '-filter_complex', '[0:a]volume=0.15[fl];[1:a]volume=0.15[fr];[0:a]volume=0.1[fc];[2:a]volume=0.8[lfe];[3:a]volume=0.25[bl];[4:a]volume=0.25[br];[fl][fr][fc][lfe][bl][br]join=inputs=6:channel_layout=5.1[out]', '-map', '[out]', '-ar', '48000', '-c:a', 'aac']],
+    ['lufs-22k.m4a', 'ebur128=framelog=quiet:dualmono=true', ['-f', 'lavfi', '-i', 'anoisesrc=d=3:c=pink:r=22050:a=0.2', '-ac', '1', '-ar', '22050', '-c:a', 'aac']],
+    ['lufs-lead-sil.m4a', 'ebur128=framelog=quiet', ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo:d=3', '-f', 'lavfi', '-i', 'sine=f=1000:d=2:r=48000', '-filter_complex', '[1:a]volume=0.2,pan=stereo|c0=c0|c1=c0[s];[0:a][s]concat=n=2:v=0:a=1[out]', '-map', '[out]', '-ar', '48000', '-c:a', 'aac']],
+    ['lufs-quiet.m4a', 'ebur128=framelog=quiet', ['-f', 'lavfi', '-i', 'anoisesrc=d=3:c=pink:r=48000:a=0.015', '-ac', '2', '-ar', '48000', '-c:a', 'aac']],
+    ['lufs-bass.m4a', 'ebur128=framelog=quiet', ['-f', 'lavfi', '-i', 'sine=f=60:d=3:r=48000', '-f', 'lavfi', '-i', 'sine=f=200:d=3:r=48000', '-filter_complex', '[0:a]volume=0.5[a];[1:a]volume=0.2[b];[a][b]amix=inputs=2:normalize=0,pan=stereo|c0=c0|c1=c0[out]', '-map', '[out]', '-ar', '48000', '-c:a', 'aac']],
+    ['lufs-pan-l.m4a', 'ebur128=framelog=quiet', ['-f', 'lavfi', '-i', 'sine=f=1000:d=3:r=48000', '-filter_complex', '[0:a]volume=0.25,pan=stereo|c0=c0|c1=0*c0[out]', '-map', '[out]', '-ar', '48000', '-c:a', 'aac']],
+    ['lufs-short.m4a', 'ebur128=framelog=quiet', ['-f', 'lavfi', '-i', 'sine=f=1000:d=0.3:r=48000', '-ac', '2', '-ar', '48000', '-c:a', 'aac']],
+    ['lufs-silent.m4a', 'ebur128=framelog=quiet', ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo:d=2', '-ar', '48000', '-c:a', 'aac']],
+  ];
+  const measureEbur = async (file, af = 'ebur128=framelog=quiet') => {
+    const { stderr } = await run('ffmpeg', ['-i', file, '-af', af, '-f', 'null', '-'], { encoding: 'utf8', maxBuffer: 1 << 24 });
+    const m = stderr.match(/I:\s+(-?\d+\.\d+)\s+LUFS/);
+    const v = m ? parseFloat(m[1]) : null;
+    return v !== null && v <= -70 ? null : v;
+  };
+  const refs = {};
+  for (const [name, af, args] of cases) {
+    const file = join(dir, name);
+    await ffmpeg(...args, file);
+    refs[name] = await measureEbur(file, af);
+  }
+
+  // End-to-end normalization inputs: H.264 video + audio at levels that land at -16 LUFS without hitting the -3 dB limiter.
+  const e2eClips = [
+    ['lufs-e2e-mono.mp4', ['-i', join(dir, 'h264.mp4'), '-t', '3', '-f', 'lavfi', '-i', 'anoisesrc=d=3:c=pink:r=48000:a=0.22,highpass=f=200,lowpass=f=3000', '-map', '0:v', '-map', '1:a', '-c:v', 'copy', '-ac', '1', '-ar', '48000', '-c:a', 'aac']],
+    ['lufs-e2e-stereo.mp4', ['-i', join(dir, 'h264.mp4'), '-t', '3', '-f', 'lavfi', '-i', 'sine=f=110:d=3:r=48000', '-f', 'lavfi', '-i', 'sine=f=3500:d=3:r=48000', '-f', 'lavfi', '-i', 'anoisesrc=d=3:c=pink:r=48000:a=0.10', '-filter_complex', '[1:a]volume=0.15[a];[2:a]volume=0.08[b];[a][b][3:a]amix=inputs=3:normalize=0,pan=stereo|c0=c0|c1=0.8*c0[out]', '-map', '0:v', '-map', '[out]', '-c:v', 'copy', '-ar', '48000', '-c:a', 'aac']],
+    ['lufs-e2e-51.mp4', ['-i', join(dir, 'h264.mp4'), '-t', '3', '-f', 'lavfi', '-i', 'sine=f=440:d=3:r=48000', '-f', 'lavfi', '-i', 'sine=f=880:d=3:r=48000', '-f', 'lavfi', '-i', 'sine=f=60:d=3:r=48000', '-f', 'lavfi', '-i', 'sine=f=330:d=3:r=48000', '-f', 'lavfi', '-i', 'sine=f=550:d=3:r=48000', '-filter_complex', '[1:a]volume=0.12[fl];[2:a]volume=0.12[fr];[1:a]volume=0.10[fc];[3:a]volume=0.5[lfe];[4:a]volume=0.30[bl];[5:a]volume=0.30[br];[fl][fr][fc][lfe][bl][br]join=inputs=6:channel_layout=5.1[out]', '-map', '0:v', '-map', '[out]', '-c:v', 'copy', '-ar', '48000', '-c:a', 'aac']],
+    ['lufs-e2e-44k.mp4', ['-i', join(dir, 'h264.mp4'), '-t', '3', '-f', 'lavfi', '-i', 'anoisesrc=d=3:c=pink:r=44100:a=0.22:s=1', '-f', 'lavfi', '-i', 'anoisesrc=d=3:c=pink:r=44100:a=0.22:s=2', '-filter_complex', '[1:a][2:a]amerge=inputs=2[out]', '-map', '0:v', '-map', '[out]', '-c:v', 'copy', '-ar', '44100', '-c:a', 'aac']],
+  ];
+  for (const [name, args] of e2eClips) await ffmpeg(...args, join(dir, name));
+
+  const names = cases.map(([name]) => name);
+  const e2eNames = e2eClips.map(([name]) => name);
+  const res = await page.run(async (names, e2eNames) => {
+    const engine = new Engine();
+    const got = {};
+    for (const name of names) {
+      const m = await engine.open(await bytes(name));
+      got[name] = await m.loudness();
+      await m.close();
+    }
+    // Video without audio returns null (never throws no-sound).
+    const mute = await engine.open(await bytes('silent.mp4'));
+    const muteLufs = await mute.loudness();
+    await mute.close();
+
+    // peaks() returns Float32Array unchanged (including count 0) and populates loudness() cache; concurrent calls reuse one pass.
+    const m1 = await engine.open(await bytes('lufs-music.m4a'));
+    const p0 = await m1.peaks(0);
+    const p1 = await m1.peaks(16);
+    const t0 = performance.now();
+    const lAfterPeaks = await m1.loudness();
+    const cachedMs = performance.now() - t0;
+    await m1.close();
+    const closedReason = await why(() => m1.loudness());
+
+    const m2 = await engine.open(await bytes('lufs-music.m4a'));
+    const [p2, lConcurrent] = await Promise.all([m2.peaks(16), m2.loudness()]);
+    await m2.close();
+
+    const m3 = await engine.open(await bytes('lufs-music.m4a'));
+    const [lDualA, lDualB] = await Promise.all([m3.loudness(), m3.loudness()]);
+    await m3.close();
+
+    // End-to-end normalization to -16 LUFS on both copy:'auto' (audio-only re-encode) and copy:'never' (full transcode).
+    const e2e = [];
+    for (const name of e2eNames) {
+      const m = await engine.open(await bytes(name));
+      const lufs = await m.loudness();
+      const volume = 10 ** ((-16 - lufs) / 20);
+      for (const copy of ['auto', 'never']) {
+        const exp = await m.export({ volume }, { copy });
+        const bytesOut = [...new Uint8Array(await exp.file.arrayBuffer())];
+        exp.release();
+        e2e.push({ name, copy, lufs, volume, copied: exp.copied, sound: exp.sound, bytesOut });
+      }
+      await m.close();
+    }
+
+    // volume: 12 stays on copy-video + encode-audio path with limiter.
+    const v = await engine.open(await bytes('h264.mp4'));
+    const plan = await v.plan({ volume: 12 });
+    const exp = await v.export({ volume: 12 }, { copy: 'auto' });
+    const saved = new Uint8Array(await exp.file.arrayBuffer());
+    exp.release();
+    await v.close();
+    engine.close();
+    return {
+      got, muteLufs, isF32: p0 instanceof Float32Array && p0.length === 0 && p1 instanceof Float32Array && p2 instanceof Float32Array, len: p1.length,
+      lAfterPeaks, lConcurrent, lDualA, lDualB, cachedMs, closedReason, e2e,
+      planCopy: plan.copy, expCopied: exp.copied, expSound: exp.sound, expFellBack: exp.fellBack, expBecause: exp.because, saved: [...saved],
+    };
+  }, names, e2eNames);
+
+  for (const name of names) {
+    const want = refs[name];
+    const actual = res.got[name];
+    if (want === null) {
+      assert.equal(actual, null, `${name}: expected null, got ${actual}`);
+    } else {
+      assert.ok(typeof actual === 'number' && Math.abs(actual - want) <= 0.5, `${name}: got ${actual}, ebur128 ${want}, diff ${(actual - want).toFixed(2)}`);
+    }
+  }
+  assert.equal(res.muteLufs, null);
+  assert.equal(res.isF32, true);
+  assert.equal(res.len, 16);
+  assert.equal(res.lAfterPeaks, res.got['lufs-music.m4a']);
+  assert.equal(res.lConcurrent, res.got['lufs-music.m4a']);
+  assert.equal(res.lDualA, res.got['lufs-music.m4a']);
+  assert.equal(res.lDualB, res.got['lufs-music.m4a']);
+  assert.ok(res.cachedMs < 20, `cached loudness() should be instant, took ${res.cachedMs} ms`);
+  assert.equal(res.closedReason, 'closed');
+
+  for (const row of res.e2e) {
+    assert.equal(row.copied, row.copy === 'auto', `${row.name} (${row.copy}): copied=${row.copied}`);
+    assert.equal(row.sound, 'encode', `${row.name} (${row.copy}): sound=${row.sound}`);
+    const outPath = join(dir, `e2e-${row.copy}-${row.name}`);
+    await writeFile(outPath, Uint8Array.from(row.bytesOut));
+    const outLufs = await measureEbur(outPath);
+    assert.ok(outLufs !== null && Math.abs(outLufs - -16) <= 1.0, `${row.name} (${row.copy}): measured=${row.lufs.toFixed(2)} vol=${row.volume.toFixed(3)} -> export=${outLufs}`);
+  }
+
+  assert.equal(res.planCopy.possible, true);
+  assert.equal(res.planCopy.sound, 'encode');
+  assert.equal(res.expCopied, true, `expCopied=false because=${res.expBecause} fellBack=${res.expFellBack}`);
+  assert.equal(res.expSound, 'encode');
+  const outMp4 = join(dir, 'vol12-copy.mp4');
+  await writeFile(outMp4, Uint8Array.from(res.saved));
+  const { stderr: peakOut } = await run('ffmpeg', ['-i', outMp4, '-af', 'volumedetect', '-f', 'null', '-'], { encoding: 'utf8', maxBuffer: 1 << 24 });
+  const maxDb = parseFloat(peakOut.match(/max_volume:\s*(-?\d+\.\d+)\s*dB/)?.[1] ?? '0');
+  assert.ok(maxDb > -6 && maxDb <= 0.1, `volume=12 copy export peak should be boosted and limited: ${maxDb} dB`);
+
+  // Preview play() at volume: 10 applies the same -3 dB limiter as export (within 0.5 dB RMS).
+  const vol10Edit = { parts: [{ startUs: 0, endUs: 2 * S }], volume: 10 };
+  const [playVol10, expVol10] = [
+    await played('mpeg4.mp4', vol10Edit),
+    await exported('mpeg4.mp4', 'vol10-play-match.mp4', vol10Edit),
+  ];
+  const [playSides, expSides] = [await sidesOf(playVol10), await sidesOf(expVol10)];
+  const rmsDb = (w) => {
+    const slice = w.subarray(Math.round(0.3 * 48000), Math.round(1.7 * 48000));
+    let s = 0;
+    for (let i = 0; i < slice.length; i++) s += slice[i] * slice[i];
+    return 10 * Math.log10(s / slice.length);
+  };
+  for (let ch = 0; ch < 2; ch++) {
+    const pPeak = playSides[ch].reduce((m, x) => Math.max(m, Math.abs(x)), 0);
+    assert.ok(pPeak > 0.65 && pPeak < 0.708, `play volume=10 ch${ch} peak should be limited near -3 dBFS: ${pPeak}`);
+    const diffDb = Math.abs(rmsDb(playSides[ch]) - rmsDb(expSides[ch]));
+    assert.ok(diffDb <= 0.5, `play vs export volume=10 ch${ch} diff ${diffDb.toFixed(2)} dB > 0.5 dB`);
+  }
 });

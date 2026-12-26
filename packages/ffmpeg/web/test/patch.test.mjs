@@ -1387,3 +1387,18 @@ test('mirrored display matrix: upright rotation flips 90/270, refuses patch, and
   assert.equal(res.pj.possible, false, `mixed mirrored join must refuse copy: ${JSON.stringify(res.pj)}`);
   assert.equal(res.pj.because, 'changed', `mixed mirrored join refusal reason: ${JSON.stringify(res.pj)}`);
 });
+
+test('patch export keeps partial re-encode when volume is raised up to 12 with overlays', async () => {
+  const edit = { volume: 10 };
+  const overlaySpecs = [{ color: '#ff3300', w: 96, h: 36, x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 2 * S, untilUs: 4 * S }];
+  const res = await runSingle('clip-a.mp4', edit, { overlaySpecs });
+  assert.equal(res.plan.copy.possible, true, JSON.stringify(res.plan.copy));
+  assert.equal(res.plan.copy.patch, true, JSON.stringify(res.plan.copy));
+  assert.equal(res.plan.copy.sound, 'encode', JSON.stringify(res.plan.copy));
+  assert.equal(res.copied, true);
+  assert.equal(res.patch, true);
+  assert.equal(res.sound, 'encode');
+  const { stderr } = await run('ffmpeg', ['-i', res.path, '-af', 'volumedetect', '-f', 'null', '-'], { encoding: 'utf8', maxBuffer: 1 << 24 });
+  const maxDb = parseFloat(stderr.match(/max_volume:\s*(-?\d+\.\d+)\s*dB/)?.[1] ?? '0');
+  assert.ok(maxDb > -6 && maxDb <= 0.1, `volume=10 patch export peak should be boosted and limited: ${maxDb} dB`);
+});

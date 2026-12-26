@@ -11,6 +11,9 @@
 # needs none of them begins before that. PIONC is the compiler. Exits non-zero if anything fails, the C suite included,
 # and prints every log.
 #
+# CI_CC (Linux) is a directory with C that was compiled before (scripts/ci-cc.sh): what is in there is not compiled again,
+# and what several programs want at the same time is compiled once.
+#
 # Some runs wait until what would disturb them has ended, and only their builds overlap earlier work:
 # - UDP_PKGS (`udp`, `seep_p2p`, `seep_node`): the udp C test floods the loopback interface, and macOS then silently
 #   drops datagrams of other processes (see `run_test` in c-suite.sh). They wait for all other tests and for that one
@@ -346,9 +349,10 @@ aio_fibers() {
 
 # What Android links has every function that the package calls.
 aio_none() {
-  cc -std=c11 -O2 -Wall -Wextra -Werror -c packages/aio/native/pion_aio_none.c -o "$DIR/aio_none.o" || return 1
+  cc -std=c11 -O2 -Wall -Wextra -Werror -c packages/aio/native/pion_aio_none.c -o "$DIR/aio_none.o" &&
+    nm "$DIR/aio_none.o" >"$DIR/aio_none.names" || return 1
   for f in $(sed -n '/}$/!s/^extern "C" fn \(pion_aio_[a-z_]*\)(.*/\1/p' packages/aio/src/aio.pion); do
-    nm "$DIR/aio_none.o" | grep -q " T _*$f\$" || { echo "pion_aio_none.c lacks $f"; return 1; }
+    grep -q " T _*$f\$" "$DIR/aio_none.names" || { echo "pion_aio_none.c lacks $f"; return 1; }
   done
 }
 
@@ -417,6 +421,18 @@ flags() { # option package..: the option once for each
 
 rc=0
 jobs=""
+if [ -n "${CI_CC:-}" ]; then
+  CI_CC_REAL=$(command -v cc)
+  export CI_CC CI_CC_REAL
+  if sh scripts/ci-cc.sh setup "$CI_CC"; then
+    PATH="$PWD/scripts/ci-cc:$PATH"
+    export PATH
+    start ci_cc sh scripts/ci-cc-test.sh "$CI_CC/keep/ccache"
+  else
+    say "all C is compiled"
+    CI_CC=""
+  fi
+fi
 start fmt check_fmt
 start check check
 start docs "$PIONC" run packages/aio/e2e/docs # aio, audio_out, whisper and the packages of FFmpeg: only text, so no FFmpeg is needed
@@ -510,5 +526,6 @@ if [ "$rc" -eq 0 ] && [ -n "$DEVICES_KEY" ] && [ -z "$DEVICES_SAME" ]; then
   echo "$DEVICES_KEY $(date +%s) run ${GITHUB_RUN_ID:-local}" >"$record"
   mv -f "$record" "$C_SUITE_PASSED/$DEVICES_KEY"
 fi
+[ -z "${CI_CC:-}" ] || sh scripts/ci-cc.sh told "$CI_CC"
 say "all done"
 exit "$rc"

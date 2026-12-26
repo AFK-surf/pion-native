@@ -1,0 +1,29 @@
+#!/bin/sh
+# `cc` for what scripts/ci-tests.sh runs on the Linux CI job: an object that was made before is taken instead of compiled
+# (scripts/ci-cc.sh says how it is found, and sets CI_CC and CI_CC_REAL).
+set -eu
+
+# `native` means the processor of this very machine, and the next one may have another.
+case " $* " in
+  *=native*) exec "$CI_CC_REAL" "$@" ;;
+  *" -c "*) ;;
+  *) exec "$CI_CC_REAL" "$@" ;;
+esac
+
+# Several programs may want the same object at the same time: one compiles it, and the others wait and find it then. The same
+# is what differs only in where it is to be written.
+lock=$(
+  skip=""
+  for arg in "$@"; do
+    if [ -n "$skip" ]; then
+      skip=""
+      continue
+    fi
+    case "$arg" in
+      -o | -MF | -MT | -MQ) skip=1 ;;
+      *) printf '%s\n' "$arg" ;;
+    esac
+  done | sha256sum
+)
+export CCACHE_CONFIGPATH="$CI_CC/ccache.conf"
+exec flock "$CI_CC/lock/${lock%% *}" "$CI_CC/keep/ccache" "$CI_CC_REAL" "$@"

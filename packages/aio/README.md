@@ -298,6 +298,13 @@ try it:
   four, `cores=0` as many as the process may use, by its affinity and by the limit of its container (`cpu.max`; on macOS all the machine has), and the
   program stays the same. The threads come when there is work for them and stay until `shutdown`. It is worth it for thousands
   of connections, or where each task computes for more than some 10 to 20 µs; [smaller ones](#more-than-one-core) get slower.
+- **With many tasks that can go on, groups of them take turns**. While fewer than 128 can go on at once on a thread, each
+  goes on in the order in which they became ready, as before. From there on 64 go on again and again for a while, then the next 64: what they need is
+  still in the processor's cache, and a server with 5000 busy clients gives about a third more answers. The price: most answers come
+  within a millisecond, but one request in six or so waits for a whole round, which is up to 0.3 s; with 500 clients it is 10 ms. Nobody waits longer than 0.3 s as long as the core
+  can serve everybody once in that time; with 30,000 clients who never pause the longest wait was half a second. On average a
+  request waits less than before, since more are answered. Where the core is not busy nothing changes. Whoever needs every answer within a few milliseconds has to leave
+  the core room, or use more of them.
 - **A task that has begun stays on its thread**, also with more than one core. When its turn comes a new one goes where the
   fewest have begun, unless tasks of late were over without ever waiting; and a thread with nothing to do takes one that has
   not begun from a thread that does not get on. So the connections of a server spread evenly, but not by how busy each one
@@ -340,32 +347,55 @@ try it:
 ### What was measured of `Fibers`
 
 On Linux only, as [below](#what-was-measured): three idle machines of GitHub (ext4) for each of two kernels, one core for the server
-unless a row says two, everything on the loopback, medians of nine rounds. The same echo server, written in Pion, on `Fibers`, on `Threads` and as a `Batch`, and
+unless a row says two, everything on the loopback, medians of nine rounds, those of `Fibers` and `zio` of 14 or more. The same echo server, written in Pion, on `Fibers`, on `Threads` and as a `Batch`, and
 one written in Zig. The clock starts when all clients were taken and answered once. Processor time for one answer, against
 a loop over epoll by hand in C; clients that answer at once keep the core busy, in the last two rows they send 40,000
-messages a second:
+messages a second. The numbers of `Fibers` are of 26 December 2026, on the same kinds of machines, the others from before:
 
 | Connections | Linux | `Fibers` | `Threads` | `Batch`, `recv`, `Uring` | Zig 0.17.1 `Threaded` | Zig 0.18-dev `Evented` |
 | --- | --- | --- | --- | --- | --- | --- |
-| 100 | 7.0 | 10% less | **75% more** | the same | **45% more** | **19% more** |
-| 100 | 6.8 | 7% less | **79% more** | 3% less | **77% more** | 8% more |
-| 5000 | 7.0 | 7% more | **80% more** | the same | **56% more** | **51% more** |
-| 5000 | 6.8 | 7% more | **56% more** | 6% more | **39% more** | **33% more** |
-| 5000, not busy all the time | 7.0 | **15% more** | **57% more** | **12% more** | **39% more** | **21% more** |
-| 5000, not busy all the time | 6.8 | 1% more | **56% more** | 7% more | **45% more** | **12% more** |
+| 100 | 7.0 | the same | **75% more** | the same | **45% more** | **19% more** |
+| 100 | 6.8 | the same | **79% more** | 3% less | **77% more** | 8% more |
+| 5000 | 7.0 | **20% less** | **80% more** | the same | **56% more** | **51% more** |
+| 5000 | 6.8 | **14% less** | **56% more** | 6% more | **39% more** | **33% more** |
+| 5000, not busy all the time | 7.0 | 7% more | **57% more** | **12% more** | **39% more** | **21% more** |
+| 5000, not busy all the time | 6.8 | the same | **56% more** | 7% more | **45% more** | **12% more** |
 
 With 5000 clients who talk without a pause:
 
-| 5000 connections | Linux | By hand | `Fibers` | `Threads` | `Batch`, `recv`, `Uring` | Zig 0.17.1 `Threaded` | Zig 0.18-dev `Evented` |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| One core, answers a second | 7.0 | 99,000 | 92,000 | 55,000 | 98,000 | 63,000 | 64,000 |
-| One core, answers a second | 6.8 | 81,000 | 75,000 | 52,000 | 76,000 | 58,000 | 59,000 |
-| One core, the slowest 1% | 7.0 | 52 ms | 56 ms | 180 ms | 52 ms | 181 ms | 81 ms |
-| One core, the slowest 1% | 6.8 | 63 ms | 68 ms | 222 ms | 67 ms | 1201 ms | 88 ms |
-| Two cores, answers a second | 7.0 |  | 176,000 with `cores=2` | 96,000 |  | 107,000 | 112,000 |
-| Two cores, answers a second | 6.8 |  | 209,000 with `cores=2` | 115,000 |  | 127,000 | 161,000 |
-| Memory, page tables too | 7.0 | 2 MB | 65 MB | 113 MB | 29 MB | 1332 MB | 80 MB |
-| Memory, page tables too | 6.8 | 2 MB | 65 MB | 113 MB | 29 MB | 1332 MB | 80 MB |
+| 5000 connections | Linux | By hand | `Fibers` | Zig 0.18-dev `Evented` | `zio` |
+| --- | --- | --- | --- | --- | --- |
+| One core, answers a second | 7.0 | 74,000 | 100,000 | 57,000 | 93,000 |
+| One core, answers a second | 6.8 | 87,000 | 107,000 | 62,000 | 102,000 |
+| One core, half of the answers take at most | 7.0 | 67 ms | 0.63 ms | 90 ms | 1.9 ms |
+| One core, half of the answers take at most | 6.8 | 61 ms | 0.59 ms | 81 ms | 1.7 ms |
+| One core, the slowest 1% | 7.0 | 71 ms | 290 ms | 94 ms | 328 ms |
+| One core, the slowest 1% | 6.8 | 70 ms | 290 ms | 91 ms | 328 ms |
+| One core, the longest wait | 7.0 | 72 ms | 291 ms | 94 ms | 1117 ms |
+| One core, the longest wait | 6.8 | 71 ms | 291 ms | 92 ms | 970 ms |
+| Two cores, answers a second | 7.0 |  | 196,000 | 108,000 | 207,000 |
+| Two cores, answers a second | 6.8 |  | 168,000 | 158,000 | 161,000 |
+| Two cores, half of the answers take at most | 7.0 |  | 25 ms | 48 ms | 2.1 ms |
+| Two cores, half of the answers take at most | 6.8 |  | 30 ms | 37 ms | 28 ms |
+| Two cores, the slowest 1% | 7.0 |  | 135 ms | 78 ms | 159 ms |
+| Two cores, the slowest 1% | 6.8 |  | 34 ms | 59 ms | 47 ms |
+| Two cores, the longest wait | 7.0 |  | 159 ms | 81 ms | 468 ms |
+| Two cores, the longest wait | 6.8 |  | 37 ms | 65 ms | 153 ms |
+| Memory, page tables too | 7.0 | 2 MB | 66 MB | 80 MB | 64 MB |
+| Memory, page tables too | 6.8 | 2 MB | 66 MB | 80 MB | 64 MB |
+
+The others, measured before that on other machines of the same kinds, so compare with the loop by hand of their own row:
+
+| 5000 connections | Linux | By hand | `Threads` | `Batch`, `recv`, `Uring` | Zig 0.17.1 `Threaded` |
+| --- | --- | --- | --- | --- | --- |
+| One core, answers a second | 7.0 | 99,000 | 55,000 | 98,000 | 63,000 |
+| One core, answers a second | 6.8 | 81,000 | 52,000 | 76,000 | 58,000 |
+| One core, the slowest 1% | 7.0 | 52 ms | 180 ms | 52 ms | 181 ms |
+| One core, the slowest 1% | 6.8 | 63 ms | 222 ms | 67 ms | 1201 ms |
+| Two cores, answers a second | 7.0 |  | 96,000 |  | 107,000 |
+| Two cores, answers a second | 6.8 |  | 115,000 |  | 127,000 |
+| Memory, page tables too | 7.0 | 2 MB | 113 MB | 29 MB | 1332 MB |
+| Memory, page tables too | 6.8 | 2 MB | 113 MB | 29 MB | 1332 MB |
 
 Another machine gave other numbers in places, for the memory of Zig's `Evented` and for `Threads` above all: [see there](#one-more-machine).
 
@@ -388,23 +418,23 @@ Processor time for 4 KB of a file on ext4, through the page cache unless it says
 
 #### More than one core
 
-The same server with `cores=2` and Zig 0.18-dev `Evented` on the same two cores, answers a second, medians of 30 rounds and
-more on three machines for each kernel. Compare within a row only, since not all of them come from the same machines:
+The same server with `cores=2` and Zig 0.18-dev `Evented` on the same two cores, answers a second, medians of 22 rounds
+on two machines for each kernel. The last column is the median of what each round gave, so it can differ from what the two numbers before it say:
 
-| Clients | Who talks | Linux | `Fibers` | Zig 0.18-dev `Evented` | |
+| Clients | Who talks | Linux | `Fibers` | Zig 0.18-dev `Evented` |  |
 | --- | --- | --- | --- | --- | --- |
-| 100 | all | 7.0 | 270,000 | 248,000 | 9% more |
-| 100 | all | 6.8 | 309,000 | 276,000 | 7% more |
-| 100 | half of them, drawn at random | 7.0 | 271,000 | 252,000 | 10% more |
-| 100 | half of them, drawn at random | 6.8 | 239,000 | 235,000 | 3% more |
-| 100 | half of them, all on one core | 7.0 | 168,000 | 248,000 | **32% less** |
-| 100 | half of them, all on one core | 6.8 | 152,000 | 235,000 | **33% less** |
-| 5000 | all | 7.0 | 176,000 | 112,000 | 49% more |
-| 5000 | all | 6.8 | 209,000 | 161,000 | 28% more |
-| 5000 | half of them, drawn at random | 7.0 | 218,000 | 193,000 | 12% more |
-| 5000 | half of them, drawn at random | 6.8 | 168,000 | 159,000 | 10% more |
-| 5000 | half of them, all on one core | 7.0 | 134,000 | 199,000 | **33% less** |
-| 5000 | half of them, all on one core | 6.8 | 107,000 | 162,000 | **35% less** |
+| 100 | all | 7.0 | 270,000 | 199,000 | **10% more** |
+| 100 | all | 6.8 | 208,000 | 234,000 | 2% more |
+| 100 | half of them, drawn at random | 7.0 | 207,000 | 201,000 | 9% more |
+| 100 | half of them, drawn at random | 6.8 | 244,000 | 232,000 | 4% more |
+| 100 | half of them, all on one core | 7.0 | 133,000 | 200,000 | **40% less** |
+| 100 | half of them, all on one core | 6.8 | 151,000 | 234,000 | **31% less** |
+| 5000 | all | 7.0 | 196,000 | 108,000 | **59% more** |
+| 5000 | all | 6.8 | 168,000 | 158,000 | **49% more** |
+| 5000 | half of them, drawn at random | 7.0 | 176,000 | 147,000 | **22% more** |
+| 5000 | half of them, drawn at random | 6.8 | 223,000 | 191,000 | **15% more** |
+| 5000 | half of them, all on one core | 7.0 | 151,000 | 149,000 | **18% less** |
+| 5000 | half of them, all on one core | 6.8 | 126,000 | 183,000 | **22% less** |
 
 Half of them, all on one core, is the worst there is: a task that has begun stays where it is, so one core does all the work and
 the other sleeps. Zig moves tasks. Drawn at random is what a program sees as a rule. Where a few clients make most of the work,
@@ -437,31 +467,31 @@ while you compute yourself goes to another core: 20 ms there and 20 ms here take
 #### Against zio
 
 [zio](https://github.com/lalinsky/zio) is another `std.Io` written in Zig, here its release 0.20.1 built with Zig 0.17.1. Pinned means
-`.scheduling = .pinned`: a task that has begun stays on its thread, as with `Fibers`. The rest is what zio does by default. Measured as above, 18 or 36 rounds
+`.scheduling = .pinned`: a task that has begun stays on its thread, as with `Fibers`. The rest is what zio does by default. Measured as above, 22 to 136 rounds
 for each number; answers a second against `Fibers` in the same round, and "the same" where the rounds do not tell which is faster. Measured on 26 December 2026.
 
 | Cores | Clients | Who talks | Linux | `zio` | `zio`, pinned | The slowest 1%: `Fibers` | `zio` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 100 | all | 7.0 | the same | the same | 0.84 ms | 0.85 ms |
-| 1 | 100 | all | 6.8 | **16% more** | **13% more** | 1.2 ms | 1.12 ms |
-| 1 | 100 | half of them, drawn at random | 7.0 | **10% more** | 8% more | 0.4 ms | 0.37 ms |
-| 1 | 100 | half of them, drawn at random | 6.8 | 4% more | 9% more | 0.54 ms | 0.52 ms |
-| 1 | 5000 | all | 7.0 | **27% more** | 19% less | 64 ms | 326 ms |
-| 1 | 5000 | all | 6.8 | **25% more** | 7% less | 83 ms | 481 ms |
-| 1 | 5000 | half of them, drawn at random | 7.0 | **25% more** | 3% less | 34 ms | 158 ms |
-| 1 | 5000 | half of them, drawn at random | 6.8 | **19% more** | 15% less | 41 ms | 232 ms |
-| 2 | 100 | all | 7.0 | the same | 2% more | 0.59 ms | 0.53 ms |
-| 2 | 100 | all | 6.8 | the same | 1% more | 1.04 ms | 0.98 ms |
-| 2 | 100 | half of them, drawn at random | 7.0 | the same | 1% more | 0.31 ms | 0.27 ms |
-| 2 | 100 | half of them, drawn at random | 6.8 | the same | the same | 0.54 ms | 0.51 ms |
-| 2 | 100 | half of them, all on one core | 7.0 | **60% more** | 7% more | 0.33 ms | 0.3 ms |
-| 2 | 100 | half of them, all on one core | 6.8 | **40% more** | 3% less | 0.5 ms | 0.64 ms |
-| 2 | 5000 | all | 7.0 | the same | 9% less | 29 ms | 115 ms |
-| 2 | 5000 | all | 6.8 | 3% more | the same | 42 ms | 43 ms |
-| 2 | 5000 | half of them, drawn at random | 7.0 | **15% more** | 4% less | 14 ms | 74 ms |
-| 2 | 5000 | half of them, drawn at random | 6.8 | 4% more | 4% more | 18 ms | 93 ms |
-| 2 | 5000 | half of them, all on one core | 7.0 | **96% more** | 2% more | 22 ms | 74 ms |
-| 2 | 5000 | half of them, all on one core | 6.8 | **63% more** | 6% more | 26 ms | 29 ms |
+| 1 | 100 | all | 7.0 | the same | 4% more | 1.1 ms | 1.1 ms |
+| 1 | 100 | all | 6.8 | 9% more | the same | 1.0 ms | 0.94 ms |
+| 1 | 100 | half of them, drawn at random | 7.0 | 5% more | 8% more | 0.53 ms | 0.47 ms |
+| 1 | 100 | half of them, drawn at random | 6.8 | **11% more** | 9% more | 0.50 ms | 0.48 ms |
+| 1 | 5000 | all | 7.0 | 7% less | **38% less** | 290 ms | 328 ms |
+| 1 | 5000 | all | 6.8 | 5% less | **30% less** | 290 ms | 328 ms |
+| 1 | 5000 | half of them, drawn at random | 7.0 | 8% less | **35% less** | 159 ms | 231 ms |
+| 1 | 5000 | half of them, drawn at random | 6.8 | 4% less | **34% less** | 159 ms | 195 ms |
+| 2 | 100 | all | 7.0 | 1% more | 3% more | 0.55 ms | 0.56 ms |
+| 2 | 100 | all | 6.8 | the same | 4% more | 0.93 ms | 0.89 ms |
+| 2 | 100 | half of them, drawn at random | 7.0 | the same | 3% more | 0.33 ms | 0.37 ms |
+| 2 | 100 | half of them, drawn at random | 6.8 | the same | 1% more | 0.38 ms | 0.39 ms |
+| 2 | 100 | half of them, all on one core | 7.0 | **74% more** | 9% more | 0.43 ms | 0.46 ms |
+| 2 | 100 | half of them, all on one core | 6.8 | **40% more** | the same | 0.39 ms | 0.45 ms |
+| 2 | 5000 | all | 7.0 | 5% less | **17% less** | 135 ms | 159 ms |
+| 2 | 5000 | all | 6.8 | 5% less | **11% less** | 34 ms | 47 ms |
+| 2 | 5000 | half of them, drawn at random | 7.0 | 4% more | **11% less** | 77 ms | 84 ms |
+| 2 | 5000 | half of them, drawn at random | 6.8 | the same | the same | 70 ms | 74 ms |
+| 2 | 5000 | half of them, all on one core | 7.0 | **46% more** | **17% less** | 154 ms | 75 ms |
+| 2 | 5000 | half of them, all on one core | 6.8 | **47% more** | 7% less | 151 ms | 31 ms |
 
 Processor time for 4 KB of a file, µs (ext4, through the page cache):
 
@@ -487,32 +517,49 @@ Processor time for 4 KB of a file, µs (ext4, through the page cache):
 Built with a Pion from before 26 December 2026, a small read takes two to three times as long on an AMD EPYC 7763: large blocks of memory then began
 16 bytes behind the start of a page, and this processor is slow to copy to just that place.
 
-**Where the lead of `zio` with 5000 clients on one core comes from.** The queue at its hand holds 256 tasks. The rest wait in a shared one, from which
-a busy core takes 3 at a time. So it serves the same few clients again and again: fast, since what they need is still in the processor's
-cache, while the others wait. With a queue that holds everybody, so that all take turns, it is slower than `Fibers`. Here with clients that wait
-a little after an answer before they send again:
+**Many clients on one core.** Both serve a group of clients again and again before the next one gets its turn: fast, since what they need is still in the
+processor's cache. `zio` has a queue of 256 tasks at hand, and the rest wait in a shared one from which a busy core takes 3 at a time; `Fibers` lets 64 go on and
+sees to it that the whole round takes no more than 0.3 s. So the longest wait is a third of `zio`'s, or less. Here with 5000 clients that wait a little after an answer before they send again:
 
-| Sends again after | Linux | `zio` | `zio` taking turns | The slowest 1%: `Fibers` | `zio` | The longest wait: `Fibers` | `zio` |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| at once | 7.0 | **26% more** | 18% less | 64 ms | 326 ms | 65 ms | 960 ms |
-| at once | 6.8 | **19% more** | 8% less | 57 ms | 326 ms | 58 ms | 961 ms |
-| 0.2 ms | 7.0 | **27% more** | 27% less | 54 ms | 324 ms | 55 ms | 806 ms |
-| 0.2 ms | 6.8 | 9% more | 3% less | 43 ms | 324 ms | 44 ms | 810 ms |
-| 1 ms | 7.0 | **13% more** | 28% less | 53 ms | 336 ms | 54 ms | 834 ms |
-| 1 ms | 6.8 | 5% more | 6% less | 44 ms | 245 ms | 45 ms | 644 ms |
-| 5 ms | 7.0 | 3% more | 25% less | 50 ms | 318 ms | 51 ms | 817 ms |
-| 5 ms | 6.8 | 6% less | 7% less | 41 ms | 296 ms | 45 ms | 753 ms |
+| Sends again after | Linux | `zio` | Half of the answers take at most: `Fibers` | `zio` | The slowest 1%: `Fibers` | `zio` | The longest wait: `Fibers` | `zio` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| at once | 7.0 | 7% less | 0.63 ms | 1.9 ms | 290 ms | 328 ms | 291 ms | 1117 ms |
+| at once | 6.8 | 5% less | 0.59 ms | 1.7 ms | 290 ms | 328 ms | 291 ms | 970 ms |
+| 0.2 ms | 7.0 | 10% less | 0.26 ms | 1.3 ms | 290 ms | 324 ms | 291 ms | 959 ms |
+| 0.2 ms | 6.8 | **11% less** | 0.23 ms | 1.1 ms | 288 ms | 323 ms | 291 ms | 805 ms |
+| 1 ms | 7.0 | **10% less** | 0.46 ms | 0.75 ms | 286 ms | 336 ms | 291 ms | 970 ms |
+| 1 ms | 6.8 | **13% less** | 0.46 ms | 0.70 ms | 287 ms | 284 ms | 290 ms | 772 ms |
+| 5 ms | 7.0 | **11% less** | 0.46 ms | 0.87 ms | 267 ms | 323 ms | 291 ms | 952 ms |
+| 5 ms | 6.8 | **12% less** | 0.59 ms | 0.77 ms | 263 ms | 314 ms | 290 ms | 791 ms |
 
-- **With a busy core and clients that send again within 1 ms, `zio` gives 5 to 27% more answers a second.**
-- **The slowest 1% then wait 5 to 8 times as long, and the longest wait comes close to a second.**
-- **When the core is not busy it takes 5 to 8% more processor time for an answer**, and both answer 99% of the messages within 1 ms:
+And with other numbers of clients, who send again at once. 30,000 cannot all be served within 0.3 s: everybody gets a turn all the same, so the whole round takes longer. With 500 about half of the
+answers come within a millisecond and the others after a whole round, so what half of them take at most is one or the other.
 
-| 5000 clients, one core, messages a second in all | Linux | `Fibers`, one answer | `zio` | `zio`, pinned |
-| --- | --- | --- | --- | --- |
-| 30,000 | 7.0 | 18.2 µs | 6% more | 6% more |
-| 30,000 | 6.8 | 12.4 µs | 7% more | 8% more |
-| 50,000 | 7.0 | 16.9 µs | 5% more | 6% more |
-| 50,000 | 6.8 | 11.1 µs | 6% more | 5% more |
+| Clients | Linux | `zio` | Half of the answers take at most: `Fibers` | `zio` | The longest wait: `Fibers` | `zio` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 500 | 7.0 | 7% less | 8.2 ms | 2.1 ms | 10 ms | 83 ms |
+| 500 | 6.8 | 7% less | 0.66 ms | 1.6 ms | 9 ms | 70 ms |
+| 1000 | 7.0 | 5% less | 0.78 ms | 2.2 ms | 34 ms | 194 ms |
+| 1000 | 6.8 | 4% less | 0.57 ms | 1.7 ms | 33 ms | 164 ms |
+| 2000 | 7.0 | 6% less | 0.79 ms | 2.4 ms | 130 ms | 422 ms |
+| 2000 | 6.8 | 7% less | 0.57 ms | 1.8 ms | 129 ms | 365 ms |
+| 10000 | 7.0 | the same | 0.65 ms | 1.7 ms | 291 ms | 1955 ms |
+| 10000 | 6.8 | the same | 0.64 ms | 1.7 ms | 291 ms | 1960 ms |
+| 30000 | 7.0 | **13% more** | 449 ms | 1.6 ms | 471 ms | 4162 ms |
+| 30000 | 6.8 | **15% more** | 429 ms | 1.6 ms | 456 ms | 4077 ms |
+
+- **With 5000 busy clients on one core `Fibers` gives more answers a second than `zio`**, and nobody waits longer than 0.3 s, where `zio` lets some wait for nearly a second.
+- **With 30,000 it is the other way round**: `zio` gives more, and lets some wait for 4 s, `Fibers` for half a second.
+- **When the core is not busy `zio` takes 6 to 8% more processor time for an answer**, and there is next to no wait with either:
+
+| 5000 clients, one core, messages a second in all | Linux | `Fibers`, one answer | `zio` |
+| --- | --- | --- | --- |
+| 30,000 | 7.0 | 18.2 µs | 7% more |
+| 30,000 | 6.8 | 15.1 µs | 7% more |
+| 40,000 | 7.0 | 18.1 µs | 8% more |
+| 40,000 | 6.8 | 15.0 µs | 6% more |
+| 50,000 | 7.0 | 16.0 µs | 7% more |
+| 50,000 | 6.8 | 13.6 µs | 7% more |
 
 #### One more machine
 
@@ -550,16 +597,17 @@ Processor time for 4 KB of a file through the page cache, µs: btrfs does far mo
 
 Where it loses:
 
-- **More than one core, when those who talk happen to be on one of them**: a third to a half fewer answers than Zig's `Evented`, as in
-  [the table](#more-than-one-core) and on [the other machine](#one-more-machine). Small tasks take longer with several cores than with one.
-- **Against zio**: a third to a half fewer answers when those who talk are on one of two cores; 16 to 21% fewer with 5000 busy clients on one core, where
-  zio lets some of them wait far longer; up to 14% fewer with 100 clients on one core. See [the tables](#against-zio).
-- **Against a loop by hand** it takes some 7% more with 5000 busy clients, up to 15% more when they are not busy, and
-  some 13 KB for each client where that takes nothing.
+- **More than one core, when those who talk happen to be on one of them**: a fifth to two fifths fewer answers than Zig's `Evented` in
+  [the table](#more-than-one-core), half as many on [the other machine](#one-more-machine). Small tasks take longer with several cores than with one.
+- **Against zio**: 29 to 43% fewer answers when those who talk are on one of two cores, and with 5000 clients the slowest 1% then wait two to five times
+  as long; up to 10% fewer with 100 clients on one core; 11 to 13% fewer with 30,000 busy ones. See [the tables](#against-zio).
+- **The slowest answers with many busy clients**: up to 0.3 s, where a loop by hand that serves everybody in turn takes some 70 ms for 5000 clients. See
+  [what groups cost](#fibers-an-experiment).
+- **Against a loop by hand** that serves everybody in turn it takes up to 7% more processor time when the core is not busy, and some 13 KB for each
+  client where that takes nothing. With 5000 busy clients it takes less, since groups of them take turns.
 - **One small read from memory** costs 0.2 to 0.3 µs more than `pread`, which is a sixth on Linux 6.8 and two fifths
   on 7.0.
-- One round differs from the next by 10 to 20%, so a few percent mean nothing. On Linux 6.8 the 7% more with 5000 busy clients
-  are the middle of rounds from 10% less to 59% more; the three machines by themselves gave 6, 6 and 24% more.
+- One round differs from the next by 10 to 20%, so a few percent mean nothing.
 
 Zig's `Evented` of the development version 0.18.0-dev.2015 cannot listen yet; an ordinary thread took the clients for it. That
 of the releases 0.17.0 and 0.17.1 does not compile on Linux.

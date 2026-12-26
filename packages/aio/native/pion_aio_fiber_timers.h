@@ -47,6 +47,14 @@ static void timer_off(sched *s, fiber *f) {
   }
   f->lim.until = 0;
 }
+/* The next one whose time is over: it is no longer in there, and has waited since then. */
+static fiber *timer_due(sched *s) {
+  fiber *f = s->timers;
+  if (!f || f->lim.until > s->now) return NULL;
+  f->due = f->lim.until;
+  timer_off(s, f);
+  return f;
+}
 /* How long the thread may sleep, which wants to for `wait` at most: never a year at once, since the kernel adds that to the
  * time it is and gets below 0; who asked asks again. */
 static int64_t timer_wait(const sched *s, int64_t wait) {

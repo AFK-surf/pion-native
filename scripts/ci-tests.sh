@@ -6,10 +6,10 @@
 #
 # <dir>/c-suite.log is the output of the C suite and <dir>/c-suite.rc its exit status, written once it has ended. When
 # the caller sets C_SUITE_UDP_DONE=<dir>/c-suite-udp.done for scripts/c-suite.sh, that marker is written once the udp C
-# test is skipped or done. On Linux the packages of the system are still being installed (<dir>/packages.log), which the
-# C suite waits for too; <dir>/packages.want names them, and <dir>/packages.rc is written once they are there. Only what
-# needs none of them begins before that. PIONC is the compiler. Exits non-zero if anything fails, the C suite included,
-# and prints every log.
+# test is skipped or done. On Linux the packages of the system are still being installed (<dir>/packages.log):
+# <dir>/packages.want names them, and <dir>/packages.rc is written once they are there. scripts/c-suite.sh receives
+# C_SUITE_WAIT_PACKAGES=<dir>/packages.rc so zero-apt packages (including udp and aio) start immediately while the rest
+# wait for packages.rc. PIONC is the compiler. Exits non-zero if anything fails, the C suite included, and prints every log.
 #
 # Some runs wait until what would disturb them has ended, and only their builds overlap earlier work:
 # - UDP_PKGS (`udp`, `seep_p2p`, `seep_node`): the udp C test floods the loopback interface, and macOS then silently
@@ -427,9 +427,33 @@ if with_ffmpeg; then
   start check_ffmpeg check_ffmpeg
   start ffmpeg_pinned ffmpeg_pinned
 fi
+wait_c_suite() {
+  [ -e "$DIR/c-suite.log" ] || [ -e "$DIR/c-suite.rc" ] || return 0
+  echo "== C suite"
+  shown=0
+  while :; do
+    ended=$(ls "$DIR/c-suite.rc" 2>/dev/null || true)
+    if [ -e "$DIR/c-suite.log" ]; then
+      size=$(($(wc -c <"$DIR/c-suite.log")))
+      if [ "$size" -gt "$shown" ]; then
+        tail -c "+$((shown + 1))" "$DIR/c-suite.log" | head -c "$((size - shown))"
+        shown=$size
+      fi
+    fi
+    if [ -n "$ended" ]; then break; fi
+    sleep 0.2
+  done
+  if [ "$(cat "$DIR/c-suite.rc")" != 0 ]; then
+    say "FAIL: C suite"
+    rc=1
+  fi
+  say "C suite ended"
+}
+
 if ! packages_ready; then
   rc=1
   finish
+  wait_c_suite
   exit 1
 fi
 say "the system's packages are there"
@@ -468,23 +492,7 @@ if [ "$rc" -eq 0 ]; then
   fi
 fi
 
-echo "== C suite"
-shown=0
-while :; do
-  ended=$(ls "$DIR/c-suite.rc" 2>/dev/null || true)
-  size=$(($(wc -c <"$DIR/c-suite.log")))
-  if [ "$size" -gt "$shown" ]; then
-    tail -c "+$((shown + 1))" "$DIR/c-suite.log" | head -c "$((size - shown))"
-    shown=$size
-  fi
-  if [ -n "$ended" ]; then break; fi
-  sleep 0.2
-done
-if [ "$(cat "$DIR/c-suite.rc")" != 0 ]; then
-  say "FAIL: C suite"
-  rc=1
-fi
-say "C suite ended"
+wait_c_suite
 finish # of UDP_PKGS: they outlast a C suite that passed before, and would disturb what comes now
 [ "$rc" -eq 0 ] || exit 1
 

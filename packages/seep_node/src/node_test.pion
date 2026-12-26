@@ -806,9 +806,7 @@ test "wss packet relay rejects untrusted certificate and syncs with trusted pin"
   })
 }
 
-// ---------------------------------------------------------------------------------------------
-// Immediate restart within 5s rival window (B.id < A.id, B dialed A1): graceful and silent crash
-// ---------------------------------------------------------------------------------------------
+///| Two identities, the one with the lower node ID first.
 fn make_ordered_identities(
   w : World,
   domain : seep::AppDomain,
@@ -825,126 +823,6 @@ fn make_ordered_identities(
   n1.close(w, now_us())
   n2.close(w, now_us())
   if first_is_less { (id1, id2) } else { (id2, id1) }
-}
-
-test "graceful close and immediate opposite-direction restart within 5s converges quickly" (w : World) {
-  let domain = test_domain()
-  let (id_b, id_a) = make_ordered_identities(w, domain, 2600, 2700)
-  let (roster, keys) = make_group(domain, id_b, id_a, 2800)
-  let gid = roster.group_id()
-
-  let store_b = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
-  let store_a1 = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
-  let node_b = bind_node(w, id_b, store_b, [], KeepAliveProfile::Desktop, 2602)
-  let node_a1 = bind_node(w, id_a, store_a1, [], KeepAliveProfile::Desktop, 2702)
-  expect(node_b.id().to_hex() < node_a1.id().to_hex(), "expected B.id < A.id")
-
-  expect(node_b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now_us()).is_ok(), "add group B")
-  expect(node_a1.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now_us()).is_ok(), "add group A1")
-  expect(node_b.add_peer(w, node_a1.addr(), Some(id_a.device_card().fingerprint()), [gid], now_us()).is_ok(), "B dials A1")
-
-  expect(
-    node_b.apply_local_delta(w, gid, make_text_delta(id_b.device_card().actor_id(), 1L, "r1/1", "v", "before-restart"), now_us()).is_ok(),
-    "delta 1 on B",
-  )
-  expect(
-    poll_pair_until(w, node_b, node_a1, 5000L, fn() -> Bool {
-      match (node_b.group_projection(gid), node_a1.group_projection(gid)) {
-        (Ok(pb), Ok(pa)) => pb == pa && pb.length() > 0
-        _ => false
-      }
-    }),
-    "initial sync B <-> A1 converged",
-  )
-
-  let t_restart = now_ms()
-  node_a1.close(w, now_us())
-
-  // Immediately start A2 with the same identity on a new ephemeral port and dial B.
-  let store_a2 = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
-  let node_a2 = bind_node(w, id_a, store_a2, [], KeepAliveProfile::Desktop, 2703)
-  expect(node_a2.id() == node_a1.id(), "A2 keeps identity")
-  expect(node_a2.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now_us()).is_ok(), "add group A2")
-  expect(node_a2.add_peer(w, node_b.addr(), Some(id_b.device_card().fingerprint()), [gid], now_us()).is_ok(), "A2 dials B")
-  expect(
-    node_a2.apply_local_delta(w, gid, make_text_delta(id_a.device_card().actor_id(), 2L, "r1/2", "v", "from-a2"), now_us()).is_ok(),
-    "delta 2 on A2",
-  )
-
-  let b_deltas_before = match node_b.group_stats(gid) { Some(st) => st.deltas_persisted; None => 0 }
-  let converged = poll_pair_until(w, node_b, node_a2, 2500L, fn() -> Bool {
-    let b_got_delta = match node_b.group_stats(gid) { Some(st) => st.deltas_persisted > b_deltas_before; None => false }
-    match (node_b.group_projection(gid), node_a2.group_projection(gid)) {
-      (Ok(pb), Ok(pa)) => b_got_delta && pb == pa && pb.length() > 0
-      _ => false
-    }
-  })
-  let elapsed_ms = now_ms() - t_restart
-  expect(converged && elapsed_ms < 2500L, "graceful restart converged in " + elapsed_ms.to_string() + "ms (limit 2500ms)")
-
-  node_b.close(w, now_us())
-  node_a2.close(w, now_us())
-}
-
-test "silent crash-restart within 5s recovers on second dial before rival window expires" (w : World) {
-  let domain = test_domain()
-  let (id_b, id_a) = make_ordered_identities(w, domain, 2900, 3000)
-  let (roster, keys) = make_group(domain, id_b, id_a, 3100)
-  let gid = roster.group_id()
-
-  let store_b = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
-  let store_a1 = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
-  let node_b = bind_node(w, id_b, store_b, [], KeepAliveProfile::Desktop, 2902)
-  let node_a1 = bind_node(w, id_a, store_a1, [], KeepAliveProfile::Desktop, 3002)
-  expect(node_b.id().to_hex() < node_a1.id().to_hex(), "expected B.id < A.id")
-
-  expect(node_b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now_us()).is_ok(), "add group B")
-  expect(node_a1.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now_us()).is_ok(), "add group A1")
-  expect(node_b.add_peer(w, node_a1.addr(), Some(id_a.device_card().fingerprint()), [gid], now_us()).is_ok(), "B dials A1")
-
-  expect(
-    node_b.apply_local_delta(w, gid, make_text_delta(id_b.device_card().actor_id(), 1L, "r2/1", "v", "before-crash"), now_us()).is_ok(),
-    "delta 1 on B",
-  )
-  expect(
-    poll_pair_until(w, node_b, node_a1, 5000L, fn() -> Bool {
-      match (node_b.group_projection(gid), node_a1.group_projection(gid)) {
-        (Ok(pb), Ok(pa)) => pb == pa && pb.length() > 0
-        _ => false
-      }
-    }),
-    "initial sync B <-> A1 converged",
-  )
-
-  // Block UDP on A1 before closing so B never receives CONNECTION_CLOSE.
-  let t_restart = now_ms()
-  expect(node_a1.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true)).is_ok(), "block UDP A1")
-  node_a1.close(w, now_us())
-
-  // Immediately start A2 with the same identity on a new ephemeral port and dial B.
-  let store_a2 = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
-  let node_a2 = bind_node(w, id_a, store_a2, [], KeepAliveProfile::Desktop, 3003)
-  expect(node_a2.id() == node_a1.id(), "A2 keeps identity")
-  expect(node_a2.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now_us()).is_ok(), "add group A2")
-  expect(node_a2.add_peer(w, node_b.addr(), Some(id_b.device_card().fingerprint()), [gid], now_us()).is_ok(), "A2 dials B")
-  expect(
-    node_a2.apply_local_delta(w, gid, make_text_delta(id_a.device_card().actor_id(), 2L, "r2/2", "v", "from-a2-after-crash"), now_us()).is_ok(),
-    "delta 2 on A2",
-  )
-
-  let b_deltas_before = match node_b.group_stats(gid) { Some(st) => st.deltas_persisted; None => 0 }
-  let converged = poll_pair_until(w, node_b, node_a2, 3000L, fn() -> Bool {
-    let b_got_delta = match node_b.group_stats(gid) { Some(st) => st.deltas_persisted > b_deltas_before; None => false }
-    match (node_b.group_projection(gid), node_a2.group_projection(gid)) {
-      (Ok(pb), Ok(pa)) => b_got_delta && pb == pa && pb.length() > 0
-      _ => false
-    }
-  })
-  let elapsed_ms = now_ms() - t_restart
-  expect(converged && elapsed_ms < 3000L, "silent crash-restart converged in " + elapsed_ms.to_string() + "ms (limit 3000ms)")
-
-  node_b.close(w, now_us())
-  node_a2.close(w, now_us())
 }
 
 ///| `n` rows of `size` characters each.

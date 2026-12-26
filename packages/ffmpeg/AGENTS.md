@@ -132,6 +132,15 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - They write only into the caller's rows, no byte behind them: `Reader` hands over the memory of a `Bytes`. A picture on its way there is a `late_t`, which holds all it needs, since another thread may read on or close meanwhile (`test_rgba_late`). Its converter is lent, and goes back only to its own reader (`owner`) and only if that has asked for no other since (`rgba_made`), not even one it did not get (`test_rgba_late_change`).
 - The memory of a picture is the caller's alone: `Reader` never keeps a reference to one it gave out, or `take_imm` would copy it and a count be changed by two threads. Above 16 MiB, where the runtime does not keep blocks, `ask_for_large_pages` makes new memory cheap on Linux.
 
+## FFmpeg filter graphs that end in YUV (`packages/ffmpeg/native/pion_ffmpeg_yuv.h`)
+
+- a part of `pion_ffmpeg.c`, included behind `filter_free`; tests in `pion_ffmpeg_yuv_test.h`.
+- The `scale` with which FFmpeg makes RGBA of what `overlay` and others give has no SIMD for our flags and took longer than all the rest of the graph. So a graph that ends in YUV hands that out, and `late_give` makes RGBA of it with the loops of `pion_ffmpeg_rgba.h` (`yuv_loops`, `yuva_convert`).
+- FFmpeg settles the format of each filter by the whole graph, its end too. So the graph is opened with an end in RGBA first, as ever, then once more with one in YUV, and that one is taken only where every filter of the description came to the same (`graphs_agree`). What a new FFmpeg lets filters settle between them belongs in `links_agree`, as `alpha_mode` did.
+- So whatever a graph opens is opened twice: nothing in `filter_start` may leave a trace, nor take what is there only once.
+- RGBA of 16 bits, and a picture with half a colour at its edge, stay with FFmpeg's `scale` (`yuv_before`). So do pictures that a filter on the way gives another size or format than the first (`put_yuv_end`, `test_yuv_changes`).
+- The measure is FFmpeg's own end, which the tests ask for with `pion_ffmpeg_test_end_in_rgba`: `test_yuv_same` holds hundreds of graphs against it. How far apart they may be, and why, stands at the head of the file. A new difference is a fault until it is explained there.
+
 ## FFmpeg pictures that stay in a device's memory (`packages/ffmpeg/native/pion_ffmpeg_surface.h`)
 
 - slot kind 14, a part of `pion_ffmpeg.c`, included once at its end but not in the browser's build; tests in `pion_ffmpeg_surface_test.h`, the Pion side in `src/surface.pion`.

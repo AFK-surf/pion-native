@@ -4571,8 +4571,8 @@ static void turn_picture(const uint8_t *from, int w, int h, turn_t turn, uint8_t
 // A picture or a block of sound on its way right into the memory of the caller. It has all it needs for that, so another
 // thread may go on with the reader or the graph meanwhile, or close it.
 typedef struct {
-    AVFrame *frame; // sound or RGBA; with `rgba` a picture as it was decoded
-    rgba_t *rgba;   // lent by the reader
+    AVFrame *frame; // sound or RGBA; with `rgba` a picture as it was decoded, or as a graph gives it
+    rgba_t *rgba;   // lent by the reader; of a graph's picture its own
     turn_t turn;
     int64_t size;  // of what the caller gets
     int64_t owner; // the handle of the reader
@@ -4603,12 +4603,18 @@ static int is_turned(turn_t turn) {
     return turn.swap || turn.flip_x || turn.flip_y;
 }
 
+static void yuva_convert(rgba_t *c, const AVFrame *f, uint8_t *to);
+
 static int late_give(const late_t *l, uint8_t *to, int64_t len) {
     const AVFrame *f = l->frame;
     if (to == NULL || len != l->size) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     ask_for_large_pages(to, (size_t)len);
+    if (l->rgba != NULL && (av_pix_fmt_desc_get(f->format)->flags & AV_PIX_FMT_FLAG_ALPHA) != 0) {
+        yuva_convert(l->rgba, f, to);
+        return 0;
+    }
     if (l->rgba != NULL) {
         return rgba_convert(l->rgba, (const uint8_t *const *)f->data, f->linesize, f->height, l->turn, to);
     }
@@ -9500,6 +9506,8 @@ typedef struct held_frame {
 typedef struct filter_output {
     AVFilterContext *sink;
     int kind;        // of what comes out
+    int format;      // of its pictures or its sound
+    int in_yuv;      // these pictures become RGBA only behind the graph (`pion_ffmpeg_yuv.h`)
     int64_t next_us; // where the next frame starts if it does not say
     uint64_t feeds;  // the inputs it is made of, a bit for each
     uint64_t shares; // the other outputs that share a filter upstream with it, a bit for each
@@ -9518,6 +9526,8 @@ static int32_t send_clear(struct filter *f, filter_input_t *in, int64_t next_us)
 
 typedef struct filter {
     AVFilterGraph *graph;
+    unsigned described; // so many of its filters are those of the description, and the inputs
+    unsigned linked;    // and so many with the ends; the others FFmpeg put between them
     AVFrame *frame;
     int is_float;    // sound that comes out does
     int deep;        // pictures that do have 16 bits a colour
@@ -9569,6 +9579,8 @@ static void filter_free(filter_t *f) {
         free(f);
     }
 }
+
+#include "pion_ffmpeg_yuv.h"
 
 static int32_t check_filter_cfg(const int64_t *cfg) {
     if (cfg == NULL || cfg[PION_FFMPEG_FCFG_INPUTS] < 0 || cfg[PION_FFMPEG_FCFG_INPUTS] > PION_FFMPEG_MAX_INPUTS ||
@@ -9663,14 +9675,17 @@ static int32_t open_inputs(filter_t *f, const char *labels, const int64_t *cfg, 
     return *ins != NULL ? PION_FFMPEG_E_BAD_GRAPH : 0;
 }
 
-// One output, as RGBA or samples of the format asked for.
+// One output, as RGBA (or YUV, where `end_in_yuv` says so) or samples of the format asked for.
 static int32_t open_output(filter_t *f, filter_output_t *o, const AVFilterInOut *out) {
     int video = avfilter_pad_get_type(out->filter_ctx->output_pads, out->pad_idx) == AVMEDIA_TYPE_VIDEO;
     AVFilterContext *format = NULL;
     o->kind = video ? PION_FFMPEG_KIND_VIDEO : PION_FFMPEG_KIND_AUDIO;
+    if (!o->in_yuv) {
+        o->format = video ? (int)rgba_of(f->deep) : (int)format_of(f->is_float);
+    }
     char want[64];
     snprintf(want, sizeof(want), video ? "pix_fmts=%s" : "sample_fmts=%s",
-             video ? av_get_pix_fmt_name(rgba_of(f->deep)) : av_get_sample_fmt_name(format_of(f->is_float)));
+             video ? av_get_pix_fmt_name(o->format) : av_get_sample_fmt_name(o->format));
     int rc = avfilter_graph_create_filter(&format, avfilter_get_by_name(video ? "format" : "aformat"), "convert", want, NULL,
                                           f->graph);
     if (rc >= 0) {
@@ -9679,6 +9694,9 @@ static int32_t open_output(filter_t *f, filter_output_t *o, const AVFilterInOut 
     }
     if (rc >= 0) {
         rc = avfilter_link(out->filter_ctx, (unsigned)out->pad_idx, format, 0);
+    }
+    if (rc >= 0 && o->in_yuv) {
+        rc = put_yuv_end(f->graph, o->format, &format);
     }
     if (rc >= 0) {
         rc = avfilter_link(format, 0, o->sink, 0);
@@ -9826,7 +9844,7 @@ static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg, 
     }
     f->graph->nb_threads = (int)cfg[PION_FFMPEG_FCFG_THREADS];
     // For the conversions FFmpeg puts between filters, as the reader and the writer convert.
-    f->graph->scale_sws_opts = av_strdup("flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp");
+    f->graph->scale_sws_opts = av_strdup(SCALE_OPTIONS);
     if (f->graph->scale_sws_opts == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
@@ -9848,9 +9866,11 @@ static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg, 
     if (st == 0) {
         st = open_inputs(f, labels, cfg, &ins);
     }
+    f->described = f->graph->nb_filters;
     if (st == 0) {
         st = open_outputs(f, out_names, outputs, &outs);
     }
+    f->linked = f->graph->nb_filters;
     avfilter_inout_free(&ins);
     avfilter_inout_free(&outs);
     st = st == 0 ? configure_graph(f->graph) : st;
@@ -9899,6 +9919,7 @@ int64_t pion_ffmpeg_filter_open_outputs(const char *names, int64_t names_len, co
     }
     t_lost = f->lost;
     st = filter_start(f, names, cfg, outputs);
+    f = st == 0 ? end_in_yuv(f, names, cfg, outputs) : f;
     t_lost = NULL;
     int64_t h = st == 0 ? publish(f, PION_FFMPEG_SLOT_FILTER) : st;
     if (h <= 0) {
@@ -10162,7 +10183,7 @@ static int64_t give_filtered(const filter_t *f, filter_output_t *o, AVFrame *fra
     info[0] = o->kind;
     info[1] = frame->pts == AV_NOPTS_VALUE ? o->next_us : near_us(frame->pts, tb);
     if (o->kind == PION_FFMPEG_KIND_VIDEO) {
-        if (frame->format != rgba_of(f->deep)) {
+        if (frame->format != o->format) {
             return AVERROR_EXTERNAL;
         }
         if (!size_ok(frame->width, frame->height)) {
@@ -10178,7 +10199,7 @@ static int64_t give_filtered(const filter_t *f, filter_output_t *o, AVFrame *fra
         size = (int64_t)frame->width * frame->height * pixel_of(f->deep);
     } else {
         int channels = frame->ch_layout.nb_channels;
-        if (frame->format != format_of(f->is_float) || channels <= 0 || frame->sample_rate <= 0 || frame->nb_samples <= 0) {
+        if (frame->format != o->format || channels <= 0 || frame->sample_rate <= 0 || frame->nb_samples <= 0) {
             return AVERROR_EXTERNAL;
         }
         info[2] = av_rescale(frame->nb_samples, 1000000, frame->sample_rate);
@@ -10191,6 +10212,10 @@ static int64_t give_filtered(const filter_t *f, filter_output_t *o, AVFrame *fra
         return PION_FFMPEG_E_LIMIT;
     }
     late_t *l = late_new(size);
+    if (l != NULL && o->in_yuv && (l->rgba = yuv_loops(frame)) == NULL) {
+        late_free(l);
+        l = NULL;
+    }
     if (l == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }

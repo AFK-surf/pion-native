@@ -6594,7 +6594,8 @@ static void join_gap(const char *a, int64_t a_end, const char *next, int sound_o
     int subs = (int)o->f->nb_streams - 1;
     int n = count(o, subs);
     const pkt_t *p = &o->p[nth(o, subs, 0)];
-    int64_t at_next = o->p[nth(o, subs, n - 2)].pts; // it has two
+    const int second = nth(o, subs, n - 2); // it has two
+    int64_t at_next = second < 0 ? PION_FFMPEG_UNKNOWN : o->p[second].pts;
     if (n != 2 + (kept > 0) || !near((int)at_next, (int)length + 1000000, 60000) || (kept > 0 && !near((int)p->dur, (int)kept, 60000))) {
         fprintf(stderr, "%s: %d subtitles, the first from %lld us for %lld us, the next clip's at %lld us\n", what, n, (long long)p->pts,
                 (long long)p->dur, (long long)at_next);
@@ -8432,15 +8433,19 @@ static void write_font(const char *path, int format, int in_collection) {
     CHECK(to != NULL && fwrite(f.b, 1, (size_t)f.n, to) == (size_t)f.n && fwrite(t.b, 1, (size_t)t.n, to) == (size_t)t.n && fclose(to) == 0);
 }
 
-// What `text` draws on a black picture, in light pixels, and in `said` what is missing: font, "|", what, ";" for each.
 static const char *g_goes; // a file that is deleted once the filter is open
 
-static int missing_of(const char *text, const char *script, const char *fonts, const char *font, char *said, size_t cap) {
+static int64_t missing_graph(const char *text, const char *script, const char *fonts, const char *font) {
     static const int64_t cfg[] = {1, 1, 3, PION_FFMPEG_CHECK_TEXT, PION_FFMPEG_KIND_VIDEO, TW, TH, FPS, 1, 0, 0, 0};
-    static uint8_t rgba[TW * TH * 4];
     char names[4096];
     int len = snprintf(names, sizeof(names), "%s%cin%c%s%c%s%c%s", text, 0, 0, script, 0, fonts, 0, font) + 1;
-    int64_t f = pion_ffmpeg_filter_open(names, len, cfg), info[9];
+    return pion_ffmpeg_filter_open(names, len, cfg);
+}
+
+// What `text` draws on a black picture, in light pixels, and in `said` what is missing: font, "|", what, ";" for each.
+static int missing_of(const char *text, const char *script, const char *fonts, const char *font, char *said, size_t cap) {
+    static uint8_t rgba[TW * TH * 4];
+    int64_t f = missing_graph(text, script, fonts, font), info[9];
     uint8_t *out = NULL;
     int light = 0;
     if (f <= 0) {
@@ -8905,6 +8910,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_transcode_test.h"
 #include "pion_ffmpeg_why_test.h"
 #include "pion_ffmpeg_rgba_test.h"
+#include "pion_ffmpeg_yuv_test.h"
 #include "pion_ffmpeg_imm_test.h"
 #include "pion_ffmpeg_list_test.h"
 #include "pion_ffmpeg_keyframes_test.h"
@@ -9556,6 +9562,15 @@ static const test_t TESTS[] = {
     {test_rgba_late_change, "rgba late change", ONE_THREAD},
     {test_rgba_late_hdr, "rgba late hdr", ONE_THREAD},
     {test_rgba_late_turned, "rgba late turned", ONE_THREAD},
+    {test_yuv_ends, "yuv ends", ONE_THREAD},
+    {test_yuv_same, "yuv same", ONE_THREAD},
+    {test_yuv_late, "yuv late", ONE_THREAD},
+    {test_yuv_changes, "yuv changes", ONE_THREAD},
+    {test_yuv_missing, "yuv missing", ONE_THREAD},
+    {test_overlay_clear, "overlay clear", ONE_THREAD},
+    {test_overlay_outside, "overlay outside", ONE_THREAD},
+    {test_overlay_odd, "overlay odd", ONE_THREAD},
+    {test_overlay_deep, "overlay deep", ONE_THREAD},
     {test_hdr, "hdr", ONE_THREAD},
     {test_deep_color, "deep color", ONE_THREAD},
     {test_light, "light", ONE_THREAD},

@@ -3521,7 +3521,20 @@ int main(int argc, char **argv) {
     return 0;
   }
 #endif
+#ifdef __linux__
+  if (argc == 2 && !strcmp(argv[1], "--areas")) {
+#ifdef FIBERS
+    g_name = "stack areas";
+    g_mode = PION_AIO_FIBERS;
+    RUN(test_areas());
+#endif
+    return 0;
+  }
+#endif
   if (argc > 1) g_shared = argv[1];
+#if defined(__linux__) && defined(FIBERS)
+  SECTION(PION_AIO_FIBERS, "guards", RUN(test_fiber_guards(0))); /* before schedulers keep stacks */
+#endif
   SECTION(PION_AIO_FAKE, "fake", RUN(test_why_not()); test_fakes());
   pion_aio_test_skip_slots(65530); /* all that follows has handles on both sides of where the tables grow */
 #ifndef _WIN32

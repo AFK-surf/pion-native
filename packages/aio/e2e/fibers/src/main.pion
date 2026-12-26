@@ -627,8 +627,8 @@ fn ends(io : aio::Io, w : World, cores : Int) -> Unit {
 }
 
 /// Ten thousand at once, again and again: nothing may stay behind.
-fn crowd(io : aio::Io, w : World, cores : Int) -> Unit {
-  let round = fn(n : Int) {
+fn crowd(w : World, cores : Int) -> Unit {
+  let round = fn(io : aio::Io, n : Int) {
     io.group(fn(g) {
       let all = []
       for i in 0..<n {
@@ -650,22 +650,50 @@ fn crowd(io : aio::Io, w : World, cores : Int) -> Unit {
       expect(sum == n.to_int64() * (n.to_int64() - 1L) / 2L, "every one of them")
     })
   }
-  for _ in 0..<3 {
-    round(10000)
+  // One kept stack can hold a whole area of 64. Close the workers before both counts
+  // so that even the last stack can go back when the watcher looks twice.
+  let burst = fn(times : Int) {
+    let io = open(w, cores~)
+    for _ in 0..<times {
+      round(io, 10000)
+    }
+    must(io.shutdown(), "shutdown")
+    if used(5) == 1L {
+      // Winsock has a thread of its own even after shutdown.
+      sleep_ms(w, 2500)
+    } else {
+      // The watcher leaves after giving back the last idle stack.
+      let until = clock_monotonic_us() + 10000000L
+      while used(4) != 1L && clock_monotonic_us() < until {
+        sleep_ms(w, 100)
+      }
+      let left = used(4)
+      expect(left == 1L, "threads after shutdown: " + left.to_string())
+    }
   }
-  // How many had a stack at once is different in every round. Those that nobody needs are given back within two seconds.
-  sleep_ms(w, 2500)
-  let was = [used(0), used(1), used(2), used(3), used(4)]
-  for _ in 0..<10 {
-    round(10000)
+  let measure = fn() {
+    let values = [used(0), used(1), used(2), used(3), used(4)]
+    for v in values {
+      expect(v >= 0L, "counting resources")
+    }
+    values
   }
-  sleep_ms(w, 2500)
-  let now = [used(0), used(1), used(2), used(3), used(4)]
-  let said = "KB " + was[0].to_string() + " -> " + now[0].to_string() + ", MB of addresses " + was[1].to_string() + " -> " + now[1].to_string() + ", mappings " + was[2].to_string() + " -> " + now[2].to_string() + ", descriptors " + was[3].to_string() + " -> " + now[3].to_string() + ", threads " + now[4].to_string()
-  io_println(w, "  " + said)
-  // Which thread keeps how many stacks for later differs from round to round: up to 128 each, of 8 MiB and two mappings.
-  let kept = if cores > 1 { cores.to_int64() * 128L } else { 0L }
-  expect(now[0] < was[0] + 3000L + kept * 8L && now[1] < was[1] + 100L + kept * 8L && now[2] < was[2] + 20L + kept * 2L && now[3] == was[3] && now[4] == was[4], "something stayed: " + said)
+  burst(3)
+  let was = measure()
+  burst(10)
+  let mut now = measure()
+  let fits = fn(a : Array[Int64]) {
+    a[0] < was[0] + 3000L && a[1] < was[1] + 100L && a[2] < was[2] + 20L && a[3] == was[3] && a[4] == was[4]
+  }
+  // A slow kernel may still be unmapping the stacks.
+  let until = clock_monotonic_us() + 10000000L
+  while !fits(now) && clock_monotonic_us() < until {
+    sleep_ms(w, 100)
+    now = measure()
+  }
+  let said = "KB " + was[0].to_string() + " -> " + now[0].to_string() + ", MB of addresses " + was[1].to_string() + " -> " + now[1].to_string() + ", mappings " + was[2].to_string() + " -> " + now[2].to_string() + ", descriptors " + was[3].to_string() + " -> " + now[3].to_string() + ", threads " + was[4].to_string() + " -> " + now[4].to_string()
+  io_println(w, "crowd: " + said)
+  expect(fits(now), "something stayed: " + said)
 }
 
 fn deep(n : Int) -> Int {
@@ -685,7 +713,6 @@ fn all(io : aio::Io, world : World, cores : Int) -> Unit {
     ("mutexes", fn() { mutexes(io, world) }),
     ("threads", fn() { threads(io, world) }),
     ("ends", fn() { ends(io, world, cores) }),
-    ("crowd", fn() { crowd(io, world, cores) }),
   ]
   if cores == 1 {
     parts.push(("thread-local values", fn() { locals(io, world) }))
@@ -757,11 +784,13 @@ pub fn main(world : World) -> Int {
   all(io, world, 1)
   must(io.shutdown(), "shutdown")
   expect(aio::Backend::Fibers.why_not() == "", "nothing speaks against them")
+  crowd(world, 1)
   for cores in if used(5) == 1L { [] } else { [2, 5] } {
     let io = open(world, cores~)
     io_println(world, "with " + cores.to_string() + " cores:")
     all(io, world, cores)
     must(io.shutdown(), "shutdown")
+    crowd(world, cores)
   }
   unasked(world)
   for cores in [-1, 1025] {

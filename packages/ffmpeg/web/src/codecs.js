@@ -789,6 +789,9 @@ export function browserError(where, error) {
   return Object.assign(new Error(`${where}: ${error.message}`, { cause: error }), { outside: where });
 }
 
+/** The formats of pictures of which the browser made RGB, as Firefox does with all. */
+export const RGB = /^(RGB|BGR)/;
+
 /**
  * Whether `picture` is RGB that the browser made of what is in the file, as Firefox does with all. It throws where FFmpeg
  * has to decode instead. HDR in 8 bits: skies get bands, where FFmpeg keeps the 10 bits. Of others Firefox goes by BT.709
@@ -796,7 +799,7 @@ export function browserError(where, error) {
  * BT.709, by its name or, without one, from 720 lines on; in others red turns orange, and more so with each export.
  */
 export function isMadeRgb({ format, visibleRect }, { hdr, matrix, onlyBrowser }) {
-  if (!/^(RGB|BGR)/.test(format)) return false;
+  if (!RGB.test(format)) return false;
   if (!onlyBrowser && hdr) throw browserError('decode', new Error('HDR in 8-bit RGB'));
   if (!onlyBrowser && (matrix === 2 ? visibleRect.height < 720 : matrix !== 1)) throw browserError('decode', new Error('RGB of colours it may have guessed'));
   return true;

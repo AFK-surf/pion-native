@@ -1,7 +1,7 @@
 // Exports that do not encode the pictures anew: whether an edit allows it, and how its parts go into the file.
 // Supports both a single file and joined files sharing the same `files` + `parts[{ file, startUs, endUs, ... }]` model.
 
-import { bridgeEncoderFor, bridgeRangeMatches, colorSpaceOf, decoderFor, encoderFor, encoderKey, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
+import { bridgeEncoderFor, bridgeRangeMatches, colorSpaceOf, decoderFor, encoderFor, encoderKey, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, RGB, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
 import { AUDIO_BIT_RATE, editedSize, entering, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
 import { CUT, FfmpegError, NO_MEMORY } from './ffmpeg.js';
 import { STALL_TICK_MS, StallWatch } from './stall.js';
@@ -94,7 +94,8 @@ export const smartFraming = (codec, description) => (codec === 'hevc' ? hevcFram
  * Returns:
  * - `'browser'` when both `VideoEncoder` and `VideoDecoder` preserve the source range (Chrome);
  * - `'ffmpeg'` when `VideoEncoder` preserves range on I420 input but `VideoDecoder` alters range (e.g. Safari's
- *   `VideoDecoder` converting limited-range H.264/HEVC to full-range NV12) or browser decode is unavailable/disabled;
+ *   `VideoDecoder` converting limited-range H.264/HEVC to full-range NV12) or gives RGB (Firefox, whose encoder makes
+ *   YUV of it by BT.709 or by BT.601, depending on the system), or browser decode is unavailable/disabled;
  * - `false` when `VideoEncoder` itself cannot preserve the source range (caller falls back to full re-encode).
  */
 export async function probeBridgeFullRange(ff, codec, encoderCfg, stream, decoderCfg, preferDecode, signal) {
@@ -225,7 +226,7 @@ export async function probeBridgeFullRange(ff, codec, encoderCfg, stream, decode
       cache.set(decKey, false);
       return 'ffmpeg';
     }
-    if (Boolean(decoded.colorSpace?.fullRange) !== sourceFullRange) {
+    if (Boolean(decoded.colorSpace?.fullRange) !== sourceFullRange || RGB.test(decoded.format)) {
       cache.set(decKey, false);
       return 'ffmpeg';
     }

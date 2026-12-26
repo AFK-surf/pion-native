@@ -7,7 +7,7 @@
 // the one of README.md, from GitHub. Needs npm, and Chrome (CHROME names it) or Safari with
 // "Allow remote automation" (`safaridriver --enable`).
 
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -20,6 +20,23 @@ const { values: options, positionals: [film] } = parseArgs({
   options: { package: { type: 'string' }, browser: { type: 'string', default: 'chrome' }, with: { type: 'string', default: 'none' } },
 });
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const withTimeout = (promise, ms, fallback = false) => {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((done) => { timer = setTimeout(() => done(fallback), ms); }),
+  ]).finally(() => clearTimeout(timer));
+};
+const DEFAULT_NPM_ENV = {
+  npm_config_audit: 'false',
+  npm_config_fund: 'false',
+  npm_config_update_notifier: 'false',
+};
+const isHostedSafariJob = () =>
+  process.env.GITHUB_ACTIONS === 'true' &&
+  process.env.RUNNER_ENVIRONMENT === 'github-hosted' &&
+  process.env.GITHUB_JOB === 'readme-safari' &&
+  process.env.CI === 'true';
 const freePort = () => new Promise((done) => {
   const server = createServer().listen(0, '127.0.0.1', () => {
     const { port } = server.address();
@@ -38,44 +55,110 @@ async function until(what, ask, ms = 60_000) {
 const children = new Set();
 /** A command as somebody types it, in a group of its own, since npx and sh start others. */
 function start(command, cwd, env = {}) {
-  const child = spawn('sh', ['-ec', command], { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'inherit', 'inherit'], detached: true });
+  const childEnv = { ...process.env, ...env };
+  const definedKeys = new Set(Object.keys(childEnv).map((key) => key.toLowerCase()));
+  for (const [key, value] of Object.entries(DEFAULT_NPM_ENV)) {
+    if (!definedKeys.has(key)) childEnv[key] = value;
+  }
+  const child = spawn('sh', ['-ec', command], {
+    cwd,
+    env: childEnv,
+    stdio: ['ignore', 'inherit', 'inherit'],
+    detached: true,
+  });
   children.add(child);
   child.ended = new Promise((done) => child.on('exit', (code) => (children.delete(child), done(code))));
   return child;
 }
-const stop = ({ pid }) => {
+const signalGroup = ({ pid }, signal) => {
   if (!Number.isInteger(pid) || pid <= 1) return;
   // Gone by itself: macOS says EPERM of a group whose last process has ended and is not waited for yet.
-  try { process.kill(-pid); } catch (error) { if (!['ESRCH', 'EPERM'].includes(error.code)) throw error; }
+  try { process.kill(-pid, signal); } catch (error) { if (!['ESRCH', 'EPERM'].includes(error.code)) throw error; }
 };
+async function stopAndWait(child, ms = 5_000) {
+  if (!children.has(child)) {
+    await child.ended;
+    return;
+  }
+  signalGroup(child, 'SIGTERM');
+  if (!await withTimeout(child.ended.then(() => true), ms, false)) {
+    signalGroup(child, 'SIGKILL');
+    await withTimeout(child.ended.then(() => true), 2_000, false);
+  }
+}
 async function run(command, cwd) {
   const code = await start(command, cwd).ended;
   if (code !== 0) throw new Error(`${command}: ended with ${code}`);
 }
 
+const quitSafari = () => new Promise((done) => {
+  execFile('osascript', ['-e', 'tell application "Safari" to quit'], { timeout: 5_000, killSignal: 'SIGKILL' }, (error, _stdout, stderr) => {
+    if (error) console.error('Failed to quit Safari:', error.killed ? 'timed out after 5 s' : (stderr?.trim() || error.message));
+    done();
+  });
+});
+
 /** Safari by WebDriver, with as much of a page as chrome.mjs gives that is needed here. */
-async function safari(tries = 3) {
+async function safari(tries = 3, signal) {
+  if (signal?.aborted) throw signal.reason ?? new Error('aborted');
   const port = await freePort();
   const driver = start(`exec safaridriver -p ${port}`);
-  const ask = async (method, path, body) => {
-    const response = await fetch(`http://localhost:${port}${path}`, { method, body: body && JSON.stringify(body), headers: { 'content-type': 'application/json' } });
+  const ask = async (method, path, body, { timeoutMs = 70_000, useSignal = true } = {}) => {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const reqSignal = signal && useSignal ? AbortSignal.any([signal, timeout]) : timeout;
+    const response = await fetch(`http://localhost:${port}${path}`, {
+      method,
+      body: body && JSON.stringify(body),
+      headers: { 'content-type': 'application/json' },
+      signal: reqSignal,
+    });
     const { value } = await response.json();
     if (!response.ok) throw new Error(`${value.error}: ${value.message}`);
     return value;
   };
-  await until('safaridriver', () => ask('GET', '/status').catch(() => null), 20_000);
+  try {
+    await until('safaridriver', () => {
+      if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+      return ask('GET', '/status', undefined, { timeoutMs: 5_000 }).catch((error) => {
+        if (signal?.aborted) throw error;
+        return null;
+      });
+    }, 20_000);
+  } catch (error) {
+    await stopAndWait(driver);
+    throw error;
+  }
   let session;
   try {
-    session = await ask('POST', '/session', { capabilities: { alwaysMatch: { browserName: 'safari' } } });
+    session = await ask('POST', '/session', { capabilities: { alwaysMatch: { browserName: 'safari' } } }, { timeoutMs: 30_000 });
   } catch (error) { // the first start on a new machine may take Safari longer than its driver waits
+    if (signal?.aborted) {
+      await stopAndWait(driver);
+      throw error;
+    }
     console.error('Safari did not start:', error);
-    stop(driver);
-    if (tries > 1) return safari(tries - 1);
+    await stopAndWait(driver);
+    if (tries > 1) return safari(tries - 1, signal);
     throw error;
   }
   const { sessionId, capabilities } = session;
   const at = `/session/${sessionId}`;
-  await ask('POST', `${at}/timeouts`, { script: 60_000 });
+  const close = async () => {
+    try {
+      await ask('DELETE', at, undefined, { timeoutMs: 5_000, useSignal: false });
+    } catch (error) {
+      console.error('Safari session close failed:', error);
+    } finally {
+      await stopAndWait(driver);
+      if (isHostedSafariJob()) await quitSafari();
+    }
+  };
+  try {
+    await ask('POST', `${at}/timeouts`, { script: 60_000 });
+  } catch (error) {
+    await close();
+    throw error;
+  }
   const element = async (id) => Object.values(await ask('POST', `${at}/element`, { using: 'css selector', value: `#${id}` }))[0];
   const choose = async (id, path) => ask('POST', `${at}/element/${await element(id)}/value`, { text: path });
   const run = async (f, ...values) => {
@@ -85,32 +168,42 @@ async function safari(tries = 3) {
     if (error) throw new Error(error);
     return value;
   };
+  let driverCanRead;
+  const encoded = new Map();
   return {
     version: `Safari ${capabilities.browserVersion}`,
     open: (url) => ask('POST', `${at}/url`, { url }),
     // A file chosen in Safari's dialog can be read; one that a driver chose may be kept from every page by Safari's sandbox.
     // Where a page without this package cannot read it either, the same bytes are given as a file made in the page.
     pick: async (id, path) => {
-      await run(() => document.body.append(Object.assign(document.createElement('input'), { type: 'file', id: 'probe' })));
-      await choose('probe', path);
-      const refused = await run(async () => {
-        const probe = document.getElementById('probe');
-        const why = await probe.files[0].slice(0, 16).arrayBuffer().then(() => '', String);
-        probe.remove();
-        return why;
-      });
-      console.log(refused ? `the driver's file cannot be read by any page (${refused}): given as bytes` : "the driver's file can be read");
-      if (!refused) return choose(id, path);
-      await run((name, text) => {
+      if (driverCanRead === undefined) {
+        await run(() => document.body.append(Object.assign(document.createElement('input'), { type: 'file', id: 'probe' })));
+        await choose('probe', path);
+        const refused = await run(async () => {
+          const probe = document.getElementById('probe');
+          const why = await probe.files[0].slice(0, 16).arrayBuffer().then(() => '', String);
+          probe.remove();
+          return why;
+        });
+        driverCanRead = !refused;
+        console.log(refused ? `the driver's file cannot be read by any page (${refused}): given as bytes` : "the driver's file can be read");
+      }
+      if (driverCanRead) return choose(id, path);
+      let text = encoded.get(path);
+      if (text === undefined) {
+        text = (await readFile(path)).toString('base64');
+        encoded.set(path, text);
+      }
+      await run((name, data) => {
         const input = document.getElementById(name), files = new DataTransfer();
-        files.items.add(new File([Uint8Array.from(atob(text), (c) => c.charCodeAt(0))], 'film.mp4', { type: 'video/mp4' }));
+        files.items.add(new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], 'film.mp4', { type: 'video/mp4' }));
         input.files = files.files;
         input.dispatchEvent(new Event('change'));
-      }, id, (await readFile(path)).toString('base64'));
+      }, id, text);
     },
     click: async (id) => ask('POST', `${at}/element/${await element(id)}/click`, {}),
     run,
-    close: () => ask('DELETE', at),
+    close,
   };
 }
 
@@ -187,17 +280,25 @@ async function walk(way, url, from) {
 
 const dir = await mkdtemp(join(tmpdir(), 'ffmpeg-web-install-'));
 let browser;
+let startingBrowser;
+const startAbort = new AbortController();
 try {
   const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
   const blocks = [...readme.matchAll(/^```(\w+)\n(.*?)^```$/gms)].map(([, language, text]) => ({ language, text }));
   const block = (language, part) => blocks.find((one) => one.language === language && one.text.includes(part)).text;
-  browser = await (options.browser === 'safari' ? safari() : chrome());
-
-  let from = performance.now();
   let quick = block('sh', 'serve.mjs .');
   if (options.package) quick = quick.replace(/https:\S+\.tgz/, resolve(options.package));
   const folder = join(dir, /^mkdir (\S+)/m.exec(quick)[1]);
-  await run(quick.replace(/^node .*$/m, ''), dir);
+  let from = performance.now();
+  if (options.browser === 'safari') {
+    const quickRun = run(quick.replace(/^node .*$/m, ''), dir);
+    quickRun.catch(() => startAbort.abort());
+    startingBrowser = safari(3, startAbort.signal);
+    [browser] = await Promise.all([startingBrowser, quickRun]);
+  } else {
+    await run(quick.replace(/^node .*$/m, ''), dir);
+    browser = await chrome();
+  }
   const [install, dev] = block('sh', 'npx vite').trim().split('\n').map((line) => line.replace(/ *#.*/, ''));
   let isInstalled = false;
   for (const way of options.with.split(',')) {
@@ -212,8 +313,7 @@ try {
     const server = way === 'none' ? start(/^node .*$/m.exec(quick)[0], folder, { PORT: String(port) })
       : start(`${way === 'vite' ? dev : 'npx vite preview'} --port ${port} --strictPort`, folder);
     await walk(way, `http://localhost:${port}/`, from);
-    stop(server);
-    await server.ended;
+    await stopAndWait(server);
     from = performance.now();
   }
 } catch (error) {
@@ -224,9 +324,12 @@ try {
   }).catch(String));
   throw error;
 } finally {
-  await browser?.close().catch(() => {});
+  startAbort.abort();
+  if (!browser && startingBrowser) {
+    browser = await startingBrowser.catch(() => null);
+  }
+  await browser?.close().catch((error) => console.error('Browser close failed:', error));
   const left = [...children];
-  left.forEach(stop);
-  await Promise.all(left.map(({ ended }) => ended));
+  await Promise.all(left.map((child) => stopAndWait(child)));
   await rm(dir, { recursive: true, force: true, maxRetries: 5 });
 }

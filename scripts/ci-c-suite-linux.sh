@@ -470,23 +470,19 @@ publish_udp_done() {
   fi
 }
 
+# Publishes each record that Wave 1 made itself, once. Never one it was given, which Wave 2 may have pruned as expired.
+# This looks at hundreds of them five times a second, so it starts no process for those it leaves alone.
 sync_passed() {
   [ -n "$ORIG_PASSED" ] || return 0
-  [ -d "$WORK/w1-passed" ] || return 0
-  mkdir -p "$ORIG_PASSED"
   for f in "$WORK/w1-passed"/*; do
-    [ -f "$f" ] || continue
+    # shellcheck disable=SC3013 # dash has it
+    [ "$f" -nt "$WORK/w1-given" ] || continue
     base=${f##*/}
-    # Never resurrect pre-existing entries that Wave 2 may have pruned as expired.
-    if [ -f "$WORK/preexisting/$base" ] && cmp -s "$f" "$WORK/preexisting/$base"; then
-      continue
-    fi
-    if [ -f "$ORIG_PASSED/$base" ] && cmp -s "$f" "$ORIG_PASSED/$base"; then
-      continue
-    fi
+    [ ! -e "$WORK/w1-synced/$base" ] || continue
+    mkdir -p "$ORIG_PASSED"
     tmp_rec=$(mktemp "${ORIG_PASSED}.XXXXXX") || return 1
     if cp "$f" "$tmp_rec" && mv -f "$tmp_rec" "$ORIG_PASSED/$base"; then
-      :
+      : >"$WORK/w1-synced/$base"
     else
       rm -f "$tmp_rec"
       return 1
@@ -537,15 +533,11 @@ EOF
   w1_passed=""
   if [ -n "$ORIG_PASSED" ]; then
     w1_passed="$WORK/w1-passed"
-    mkdir -p "$w1_passed" "$WORK/preexisting"
+    mkdir -p "$w1_passed" "$WORK/w1-synced"
     if [ -d "$ORIG_PASSED" ]; then
-      for f in "$ORIG_PASSED"/*; do
-        [ -f "$f" ] || continue
-        base=${f##*/}
-        cp "$f" "$w1_passed/$base"
-        cp "$f" "$WORK/preexisting/$base"
-      done
+      cp -R "$ORIG_PASSED/." "$w1_passed/"
     fi
+    : >"$WORK/w1-given" # what Wave 1 records itself is newer
   fi
   # shellcheck disable=SC2086 # word-split validated package names
   TMPDIR="$WORK/t1" CI_C_SUITE_WAVE_TAG="$W1_TAG" PATH="$WORK/w1-bin:$PATH" \

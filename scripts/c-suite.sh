@@ -790,25 +790,27 @@ pkg_env() {
 passed_key() { # pkg
   (
     cd "$ROOT/packages/$1"
-    cat "$WORK/env.sum" "$WORK/script"
+    cat "$WORK/env.sum" "$WORK/$1.script"
     pkg_env "$1"
     find native -type f | LC_ALL=C sort | tr '\n' '\0' | xargs -0 shasum -a 256
   ) | shasum -a 256 | cut -d ' ' -f 1
 }
 
-# Whether a file is the whole record of a pass (see `record_passed`) under its own name, made in the last 14 days. Five
-# minutes ahead is another machine's clock, more is no date.
+# Whether a file is the whole record of a pass (see `record_passed`) under its own name, made in the last 14 days before
+# `now`. Five minutes ahead is another machine's clock, more is no date. It starts no process: there is a record for each
+# pass of two weeks, and nothing is compiled before this.
 pass_holds() { # file
   read -r key at run id <"$1" || return 1
   [ "$key" = "${1##*/}" ] && [ "$run" = run ] && [ -n "$id" ] || return 1
   case "$at" in ''|*[!0-9]*|0*|???????????*) return 1 ;; esac
-  age=$(($(date +%s) - at))
+  age=$((now - at))
   [ "$age" -ge -300 ] && [ "$age" -lt 1209600 ]
 }
 
 # Drops from PKGS every package with a recorded pass, and lists the keys to record in $WORK/keys.
 reuse_passed() {
   mkdir -p "$C_SUITE_PASSED"
+  now=$(date +%s)
   for file in "$C_SUITE_PASSED"/*; do
     if [ -f "$file" ] && ! pass_holds "$file"; then rm -f "$file"; fi
   done
@@ -816,8 +818,12 @@ reuse_passed() {
   : >"$WORK/keys"
   left=""
   for pkg in $PKGS; do
-    script_for "$pkg" >"$WORK/script" || exit 2
-    key="$pkg-$(passed_key "$pkg")"
+    { script_for "$pkg" >"$WORK/$pkg.script" && passed_key "$pkg" >"$WORK/$pkg.key"; } &
+  done
+  wait
+  for pkg in $PKGS; do
+    read -r key <"$WORK/$pkg.key" || exit 2
+    key="$pkg-$key"
     if [ -f "$C_SUITE_PASSED/$key" ]; then
       echo "same $pkg: passed before on the same inputs ($(cut -d ' ' -f 3- "$C_SUITE_PASSED/$key"))"
     else

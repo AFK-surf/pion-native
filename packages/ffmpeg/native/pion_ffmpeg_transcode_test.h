@@ -863,6 +863,22 @@ static void test_transcode_graph(void) {
     tc_see(out[2], &s);
     CHECK(s.n == 10 && s.streams == 1 && s.level[0] > 10);
 
+    // A relative path stays the file that it was at the start: the graph is built later, on another thread.
+    char here[1024];
+    static const char listed[] = "[0:v]lut3d=t.cube[v]\0t.cube";
+    write_opposite(at(more, "t.cube"));
+    h = pion_ffmpeg_transcode_open(1);
+    EQ(tc_output(h, &(tc_out_t){.path = out[0], .video = "ffv1", .maps = {"[v]"}}), 0);
+    EQ(tc_input(h, a, 0, 0), 0);
+    CHECK(getcwd(here, sizeof(here)) != NULL && chdir(g_dir) == 0);
+    EQ(pion_ffmpeg_transcode_start(h, listed, sizeof(listed), 1), 0);
+    CHECK(chdir(here) == 0);
+    EQ(tc_steps(h, info), 0);
+    EQ(pion_ffmpeg_transcode_close(h), 0);
+    tc_see(out[0], &s);
+    CHECK(s.n == 10 && s.level[0] > 10);
+    CHECK(unlink(more) == 0);
+
     // Pictures out of nothing, as long as the sound.
     h = pion_ffmpeg_transcode_open(1);
     EQ(tc_output(h, &(tc_out_t){.path = out[0], .video = "ffv1", .audio = "pcm_s16le", .maps = {"[c]", "0:a"}}), 0);

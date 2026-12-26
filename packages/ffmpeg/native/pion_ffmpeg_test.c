@@ -48,6 +48,8 @@
 #include <direct.h>
 #include <io.h>
 #define rmdir _rmdir
+#define chdir _chdir
+#define getcwd _getcwd
 static int make_dir(char *path) { return _mkdir(path); }
 #else
 #include <arpa/inet.h>
@@ -2834,12 +2836,10 @@ static void test_filter(void) {
     EQ(pion_ffmpeg_filter_open(NAMES("null\0in"), NULL), PION_FFMPEG_E_BAD_ARG);
     cfg[2] = 1;
     EQ(pion_ffmpeg_filter_open(NAMES("null\0in"), cfg), PION_FFMPEG_E_BAD_ARG); // no path
-    EQ(pion_ffmpeg_filter_open(NAMES("null\0in\0relative"), cfg), PION_FFMPEG_E_BAD_ARG);
-#if defined(_WIN32)
-    EQ(pion_ffmpeg_filter_open(NAMES("null\0in\0/no/such/file"), cfg), PION_FFMPEG_E_BAD_ARG); // on which drive
-    EQ(pion_ffmpeg_filter_open(NAMES("null\0in\0C:/no/such/file"), cfg), AVERROR(ENOENT));
-#else
+    EQ(pion_ffmpeg_filter_open(NAMES("null\0in\0no/such/file"), cfg), AVERROR(ENOENT));
     EQ(pion_ffmpeg_filter_open(NAMES("null\0in\0/no/such/file"), cfg), AVERROR(ENOENT));
+#if defined(_WIN32)
+    EQ(pion_ffmpeg_filter_open(NAMES("null\0in\0C:/no/such/file"), cfg), AVERROR(ENOENT));
 #endif
     cfg[2] = PION_FFMPEG_MAX_FILES + 1;
     EQ(pion_ffmpeg_filter_open(NAMES("null\0in"), cfg), PION_FFMPEG_E_BAD_ARG);
@@ -3001,6 +3001,12 @@ static void test_float_sound(void) {
     }
 }
 
+// A table that turns every colour into its opposite.
+static void write_opposite(const char *path) {
+    FILE *f = fopen(path, "w");
+    CHECK(f != NULL && fputs("LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n", f) >= 0 && fclose(f) == 0);
+}
+
 static void test_filter_files(void) {
     char text[1024], path[512];
     void *it = NULL;
@@ -3010,9 +3016,7 @@ static void test_filter_files(void) {
     char listed[600] = "in";
     at(listed + 3, "listed.cube");
     int64_t listed_len = 3 + (int64_t)strlen(listed + 3) + 1;
-    FILE *made = fopen(listed + 3, "w");
-    CHECK(made != NULL && fputs("LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n", made) >= 0);
-    CHECK(fclose(made) == 0);
+    write_opposite(listed + 3);
     at(path, "touched");
     while ((filter = av_filter_iterate(&it)) != NULL) {
         // A filter takes from the same text its own options, those of what it works with (libswscale's for
@@ -3057,6 +3061,41 @@ static int64_t with_file(const char *text, const char *path) {
     char names[600] = "in";
     snprintf(names + 3, sizeof(names) - 3, "%s", path);
     return graph(text, names, 3 + (int64_t)strlen(path) + 1, cfg);
+}
+
+// A relative path starts at the folder that the program is in, in the list as in the graph.
+static void test_filter_relative(void) {
+    static const char *const files[] = {"r.cube", "./r.cube", ".//r.cube"}, *const others[] = {"r.table", "./r.table", "..", "r.cub", ""};
+    char here[1024], full[512], other[512], text[1024];
+    CHECK(getcwd(here, sizeof(here)) != NULL && chdir(g_dir) == 0);
+    write_opposite(at(full, "r.cube"));
+    write_opposite(at(other, "r.table"));
+    for (int i = 0; i < 4; i++) {
+        const char *listed = i < 3 ? files[i] : full;
+        for (int k = 0; k < 4; k++) {
+            snprintf(text, sizeof(text), "lut3d=%s", quoted(k < 3 ? files[k] : full));
+            int64_t f = with_file(text, listed);
+            CHECK(f > 0);
+            EQ(pion_ffmpeg_filter_close(f), 0);
+        }
+        for (size_t k = 0; k < sizeof(others) / sizeof(others[0]); k++) {
+            snprintf(text, sizeof(text), "lut3d=file=%s", others[k]);
+            EQ(with_file(text, listed), PION_FFMPEG_E_FILTER_REFUSED);
+        }
+    }
+#if !defined(_WIN32)
+    // `lut3d` goes by how a name ends, and that is the one of the link.
+    char link[512];
+    CHECK(symlink("r.table", at(link, "s.cube")) == 0);
+    int64_t linked = with_file("lut3d=./s.cube", "s.cube");
+    CHECK(linked > 0);
+    EQ(pion_ffmpeg_filter_close(linked), 0);
+    CHECK(unlink(link) == 0);
+#endif
+    CHECK(chdir(here) == 0);
+    EQ(with_file("null", "r.cube"), AVERROR(ENOENT));
+    EQ(with_file("null", ""), PION_FFMPEG_E_BAD_ARG);
+    CHECK(unlink(full) == 0 && unlink(other) == 0);
 }
 
 // Only files and folders can be listed: opening a pipe that nobody writes to would wait for ever.
@@ -10068,6 +10107,7 @@ static const test_t TESTS[] = {
     {test_float_sound, "float sound", ONE_THREAD},
     {test_filter_files, "filter files", 0},
     {test_filter_listed, "filter listed", 0},
+    {test_filter_relative, "filter relative", 0},
     {test_chinese, "chinese", 0},
     {test_missing, "missing", ONE_THREAD | HEAVY},
     {test_filter_model, "filter model", ONE_THREAD},

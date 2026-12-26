@@ -120,7 +120,7 @@
 | 缩小，并指定编码器和画质 | `ffmpeg -i in.mp4 -vf scale=-2:720 -c:v libx264 -crf 20 out.mp4` | `let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", options: [("crf", "20")] }`<br>`ffmpeg::transcode("in.mp4", "out.mp4", filter="scale=-2:720", video=Some(video))` |
 | 截一段，准确到某一张画面 | `ffmpeg -ss 1.5 -to 3 -i in.mp4 out.mp4` | `ffmpeg::transcode("in.mp4", "out.mp4", start_us=1500000L, end_us=Some(3000000L))` |
 | 把两段接起来 | `ffmpeg -i a.mp4 -i b.mp4 -filter_complex "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1" out.mp4` | `let clips = [ffmpeg::clip("a.mp4"), ffmpeg::clip("b.mp4")]`<br>`let graph = "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1"`<br>`ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4")], graph=graph)?.run()` |
-| 把字幕画在画面上 | `ffmpeg -i in.mp4 -vf subtitles=/tmp/subs.srt out.mp4` | `ffmpeg::transcode("in.mp4", "out.mp4", filter="subtitles=/tmp/subs.srt", files=["/tmp/subs.srt"])` |
+| 把字幕画在画面上 | `ffmpeg -i in.mp4 -vf subtitles=subs.srt out.mp4` | `ffmpeg::transcode("in.mp4", "out.mp4", filter="subtitles=subs.srt", files=["subs.srt"])` |
 | 换声音 | `ffmpeg -i in.mp4 -i music.mp3 -map 0:v -map 1:a out.mp4` | `let clips = [ffmpeg::clip("in.mp4"), ffmpeg::clip("music.mp3")]`<br>`ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4", map=["0:v", "1:a"])])?.run()` |
 | 做动图，每张画面各选最合适的 256 种颜色 | `ffmpeg -i in.mp4 -vf "fps=10,scale=320:-2,format=rgba,split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1" out.gif` | `ffmpeg::transcode("in.mp4", "out.gif", filter="fps=10,scale=320:-2")` |
 | 指定大小，编码两遍 | `ffmpeg -i in.mp4 -c:v libx264 -b:v 1M -pass 1 -an -f mp4 /dev/null`<br>`ffmpeg -i in.mp4 -c:v libx264 -b:v 1M -pass 2 out.mp4` | `let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", bit_rate: 1000000L }`<br>`ffmpeg::measure("in.mp4", "stats.log", video)?`<br>`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..video, measured: "stats.log" }))` |
@@ -448,17 +448,17 @@ let even = ffmpeg::Filter::open(
 
 这四种写的是秒数或像素数。如果静音或黑屏一直持续到结尾，就只有开始，没有结束。`volumedetect` 和 `loudnorm` 只写到 FFmpeg 的日志里，请改用 `astats=metadata=1` 和 `ebur128`。
 
-颜色查找表（LUT，一种调色用的文件）和要画到画面上的字幕（要写 [`prebuilt = "text"`](#带哪一份-ffmpeg)）都是文件，所以必须在 `files` 里列出来，而且要写绝对路径：
+颜色查找表（LUT，一种调色用的文件）和要画到画面上的字幕（要写 [`prebuilt = "text"`](#带哪一份-ffmpeg)）都是文件，所以必须在 `files` 里列出来：
 
 ```pion
 let look = ffmpeg::Filter::open(
   "lut3d=\{ffmpeg::filter_path(cube)},subtitles=\{ffmpeg::filter_path(srt)}",
   [ffmpeg::video_input(1920, 1080, 30)],
-  files=[cube, srt], // absolute paths
+  files=[cube, srt],
 )?
 ```
 
-路径里可能有 `:`、`=`、`'`、`,`、`[`、空格这类在滤镜语言里有特殊含义的字符，`filter_path` 会把它们处理好。
+路径里可能有 `:`、`=`、`'`、`,`、`[`、空格这类在滤镜语言里有特殊含义的字符，`filter_path` 会把它们处理好。相对路径也能写，`files` 里和滤镜图里都从打开滤镜时程序所在的文件夹算起。
 
 [`examples/transcode`](examples/transcode/src/main.pion) 是带声音的完整流程：文件、解码、滤镜、编码、MP4。
 
@@ -1132,11 +1132,11 @@ fr.close()?
 - FFmpeg 8.0 之前，要从一个地址打开 DASH 清单，`protocols=["file", "http", "https", "tls", "tcp"]` 必须写全，还要写 `("tls_verify", "0")`，否则返回 `NET_UNGUARDED`：对于清单里写的地址，那些版本不会遵守比这更严的限制。`ffmpeg_stream` 没有这个问题。
 - FFmpeg 8.0 之前的版本，完全不打开 DASH 清单（`.mpd`）（`DASH_REFUSED`）：其中有些版本会去连接清单里写的任何地址。请用 [`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) 播放。这个包 0.11.0 之前的版本会打开它们；所以配上 FFmpeg 5.1.0 到 5.1.6、6.0.0 到 6.0.1、6.1.0 到 6.1.2、7.0.0 到 7.0.2 和 7.1.0 时，陌生人给的文件能让程序去连接任意地址，包括内网里的。Ubuntu 24.04 带的就是其中之一（6.1.1）。浏览器版本不受影响。
 - AviSynth 脚本（`.avs`）一律不打开（`SCRIPT_REFUSED`）：FFmpeg 会执行它们，而脚本能加载程序库。只有带 AviSynth 构建的 FFmpeg 才认识这种文件，很多现成的 Windows 版本就是；这个包 0.11.0 之前没有拦住它们。
-- 滤镜图只能读调用者在 `Filter::open(.., files=[..])` 里用绝对路径列出的文件，不列就一个都不能读。只允许已知的滤镜，不管用什么写法；每一个都在它的代码运行之前检查。其余的都是 `FilterRefused`：
+- 滤镜图只能读调用者在 `Filter::open(.., files=[..])` 里列出的文件，不列就一个都不能读。只允许已知的滤镜，不管用什么写法；每一个都在它的代码运行之前检查。其余的都是 `FilterRefused`：
 
   | 滤镜图里写了什么 | |
   | --- | --- |
-  | `lut3d`、`lut1d`、`subtitles`、`ass`、`movie`、`amovie`、`arnndn`；`drawtext` 的 `fontfile` 和 `textfile`，`curves` 和 `selectivecolor` 的 `psfile`，等等 | 只能是列出的文件。比较之前会先把 `.`、`..` 和链接解析掉，FFmpeg 拿到的是列表里的路径，不是滤镜图里的 |
+  | `lut3d`、`lut1d`、`subtitles`、`ass`、`movie`、`amovie`、`arnndn`；`drawtext` 的 `fontfile` 和 `textfile`，`curves` 和 `selectivecolor` 的 `psfile`，等等 | 只能是列出的文件。比较之前会先把相对路径、`.`、`..` 和链接解析掉，FFmpeg 拿到的是列表里那个文件的绝对路径，不是滤镜图里写的 |
   | `subtitles` 和 `ass` 的 `fontsdir` | 同上，但列出的是文件夹。里面的每个文件都会读 |
   | 给 `movie` 或 `subtitles` 的文件又引用别的文件（HLS、DASH、拼接列表、图片序列）；网址；`movie` 的 `format_name` 和 `format_opts` | 绝不允许 |
   | 写明要写入某个文件的选项：`psnr` 的 `stats_file`、`metadata` 的 `file`、`curves` 的 `plot` 等 | 绝不允许 |
@@ -1165,6 +1165,7 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.33.0 | `files` 里只能写绝对路径，写相对路径会报 `BadArg`，`message()` 也不说原因 | 相对路径也能写，从打开滤镜时程序所在的文件夹算起（[详情](#安全)）。列出的文件不存在或者不能用时，`message()` 会写明是哪一个；写的是相对路径，还会写出它指向哪里 | 不用改 |
 | 0.32.0 | Matroska（MKV、WebM）在 `seek(0)` 之后，声音和刚打开时不一样。声音比画面先开始时，会少掉第一张画面之前的那一段：Opus 少 13.5 毫秒，画面开始得越晚少得越多。不读画面、同时读几条音轨时，会少掉第一条开始之前其他音轨的声音。只读声音的 Opus，开头会多出编码器垫在前面的那一段（libopus 是 6.5 毫秒）；用 FFmpeg 8.1 及以后的版本时，凡是比画面晚开始的声音也会这样（AAC 是 21 毫秒）。这些版本还会让 AAC 开头的 12 毫秒出错 | 和刚打开时的声音相同，除非画面比声音晚约 5 秒以上才开始 | 不用改 |
 | 0.32.0 | 刚打开、声音还没读到过就 `seek`，声音会晚一点才开始。Opus 用哪个版本都会晚，晚的正是编码器垫在开头前面的那一段（libopus 是 6.5 毫秒）；AAC 用 FFmpeg 9.0（自带的就是这一版）时最多晚 21 毫秒，从 Matroska 里读时，用 8.1 也一样 | 和读过之后再 `seek` 的起点相同。只有一种例外：某条音轨比别的晚约 5 秒以上才开始，而这次 `seek` 或 `seek_keyframe` 去的位置在它之前，那么它的开头会多出编码器垫的那一段，最多 21 毫秒 | 不用改 |
 | 0.31.0 | 索引在末尾的 MP4，从不能只取一部分的服务器或者管道里读：`Reader` 和 `Remuxer` 报 `Other(-5)`（`Input/output error`），`Transcoder` 报 `InvalidData`；画面是 H.263 或 MPEG-4 Part 2 的，`Remuxer` 报 `Other(-22)`，`Transcoder` 报 `NoStream` | 报 `Other(INDEX_LAST)`，错误信息写明原因和办法（[详情](#具体行为)）；报过之后再 `seek` 也是这个错误，以前会成功 | 不用改 |

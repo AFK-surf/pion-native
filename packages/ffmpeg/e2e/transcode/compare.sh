@@ -8,8 +8,7 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
-[ ! -e /tmp/subs.srt ] || { echo "/tmp/subs.srt is there already"; exit 1; } # the table names it so: `files` wants full paths
-trap 'rm -rf "$dir" /tmp/subs.srt' EXIT
+trap 'rm -rf "$dir"' EXIT
 exe=${EXE:-$dir/exe}
 [ -n "${EXE:-}" ] || "${PIONC:-pionc}" build -o "$exe" "$here"
 cd "$dir"
@@ -22,7 +21,7 @@ tone="-f lavfi -i sine=f=440:d=4:r=44100"
 $q $film $tone -c:v mpeg4 -b:v 2M -bf 2 -c:a aac -ac 2 -metadata title=Film -metadata:s:a:0 language=deu in/in.mp4
 $q -f lavfi -i testsrc=s=640x360:r=30:d=2 -f lavfi -i sine=f=880:d=2:r=44100 -c:v mpeg4 -c:a aac -ac 2 in/b.mp4
 $q $tone -c:a mp2 in/music.mp3 2>/dev/null || $q $tone -f mp2 in/music.mp3
-printf '1\n00:00:00,500 --> 00:00:02,000\nHello there\n' >/tmp/subs.srt
+printf '1\n00:00:00,500 --> 00:00:02,000\nHello there\n' >in/subs.srt
 $q $film $tone -c:v ffv1 -pix_fmt yuv420p10le -c:a pcm_s16le in/ten-bits.mkv &
 $q $film -c:v ffv1 -pix_fmt yuv444p in/yuv444.mkv &
 $q $film -c:v ffv1 -pix_fmt gray -color_range tv in/grey.mkv &
@@ -62,7 +61,7 @@ compare() {
 both() {
   mkdir -p "$1/c" "$1/p"
   for s in c p; do
-    ln -s "$dir/in/b.mp4" "$dir/in/music.mp3" "$1/$s/"
+    ln -s "$dir/in/b.mp4" "$dir/in/music.mp3" "$dir/in/subs.srt" "$1/$s/"
     for n in in.mp4 in.mov a.mp4; do ln -s "$dir/in/$3" "$1/$s/$n"; done
   done
   # The commands of the row, each between backquotes in its second cell.

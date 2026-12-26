@@ -22,7 +22,11 @@ static void test_why(void) {
     WHY_HAS(graph1("negate=no_such=1"), PION_FFMPEG_E_FILTER_OPTION, "negate has no option 'no_such'");
     WHY_HAS(graph1("metadata=print:file=/tmp/x"), PION_FFMPEG_E_FILTER_REFUSED, "option file of the filter metadata");
     WHY_HAS(graph1("lut3d=file=/none"), PION_FFMPEG_E_FILTER_REFUSED, "filter lut3d reads files, and `files` lists none");
-    WHY_HAS(with_file("lut3d=file=/none", path), PION_FFMPEG_E_FILTER_REFUSED, "that is listed");
+    WHY_HAS(with_file("lut3d=file=/none", path), PION_FFMPEG_E_FILTER_REFUSED, "names '/none', which `files` does not list");
+    WHY_HAS(with_file("lut3d=C:/a.cube", path), PION_FFMPEG_E_FILTER_REFUSED, "names 'C', which `files` does not list (`filter_path`");
+    WHY_HAS(with_file("lut3d=.", "."), PION_FFMPEG_E_FILTER_REFUSED, "names '.', which is a folder");
+    WHY_HAS(with_file("null", "none.cube"), AVERROR(ENOENT), "`files` lists 'none.cube', here '");
+    WHY_HAS(with_file("null", at(other, "none.cube")), AVERROR(ENOENT), "none.cube'");
     WHY_HAS(graph1("[in][b]overlay,split[b][out]"), PION_FFMPEG_E_BAD_GRAPH, "loop");
     WHY_HAS(graph1("scale=w=nonsense"), AVERROR(EINVAL), "nonsense");
     WHY_HAS(graph1("crop=6400:10"), AVERROR(EINVAL), "crop: ");

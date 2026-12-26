@@ -17,7 +17,7 @@ fn run(row : String) -> Result[Unit, ffmpeg::FfmpegError] {
       let graph = "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1"
       ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4")], graph=graph)?.run()
     }
-    "5" => ffmpeg::transcode("in.mp4", "out.mp4", filter="subtitles=/tmp/subs.srt", files=["/tmp/subs.srt"])
+    "5" => ffmpeg::transcode("in.mp4", "out.mp4", filter="subtitles=subs.srt", files=["subs.srt"])
     "6" => {
       let clips = [ffmpeg::clip("in.mp4"), ffmpeg::clip("music.mp3")]
       ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4", map=["0:v", "1:a"])])?.run()

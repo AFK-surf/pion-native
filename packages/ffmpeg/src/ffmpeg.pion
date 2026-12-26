@@ -233,8 +233,8 @@ pub fn FfmpegError::status(self : FfmpegError) -> Int {
   }
 }
 
-/// Human-readable description. Of a refused connection it names the protocol, as long as that was the last one refused
-/// on this thread.
+/// What went wrong, in words, with FFmpeg's own reason where it gave one: ask on the thread that got the error, before the
+/// next call. Of a refused connection it names the protocol, as long as that was the last one refused on this thread.
 pub fn FfmpegError::message(self : FfmpegError) -> String {
   let buf = unsafe { ptr_alloc(512L) }
   unsafe { pion_ffmpeg_strerror(self.status(), buf, 512L) }
@@ -325,8 +325,9 @@ pub enum LogLevel {
   Debug
 }
 
-/// Sets what FFmpeg prints to stderr, for the whole process. Until the first call, opening a reader
-/// or a writer sets `Error`.
+/// Sets what FFmpeg prints to stderr, for the whole process. Until the first call it is `Quiet`: what went wrong is in the
+/// error, and `FfmpegError::message` has FFmpeg's own words for it. Some encoders (SVT-AV1, x265) print by themselves,
+/// whatever is set here.
 pub fn set_log_level(level : LogLevel) -> Unit {
   unsafe { pion_ffmpeg_set_log_level(
     match level {
@@ -2244,9 +2245,8 @@ pub fn filter_path(path : String) -> String {
 /// text.
 ///
 /// With `check_text`, `missing_text` tells which characters of `subtitles`, `ass` and `drawtext` are not in the
-/// pictures. FFmpeg has one log callback for the whole process, and this puts one there that hands all on to
-/// FFmpeg's own; a callback that other code of the program had set is gone then. FFmpeg reads it without a lock, so
-/// open the first such filter before other threads use this package.
+/// pictures. That needs this package's log callback, so one that the program has set meanwhile is replaced. FFmpeg reads it
+/// without a lock: set none of your own while other threads use this package.
 pub fn Filter::open(
   graph : String,
   inputs : Array[FilterInput],

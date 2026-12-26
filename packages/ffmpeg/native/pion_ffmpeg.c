@@ -305,10 +305,13 @@ static pion_ffmpeg_slot_t *pin(int64_t h, uint32_t kind) {
 }
 
 // Pins the handle, then takes its `conn_lock`.
+static void forget_why(void);
+
 static pion_ffmpeg_slot_t *acquire(int64_t h, uint32_t kind) {
     pion_ffmpeg_slot_t *s = pin(h, kind);
     if (s != NULL) {
         pion_ffmpeg_lock(&s->conn_lock);
+        forget_why();
     }
     return s;
 }
@@ -403,14 +406,147 @@ static int64_t near_us(int64_t ts, AVRational tb) {
     return t == INT64_MIN ? (ts < 0 ? -FAR_US : FAR_US) : clamp_us(t); // INT64_MIN: does not fit
 }
 
-// 0: nobody chose a log level yet. FFmpeg's own default prints encoder statistics to stderr.
+// 0: nobody chose a log level yet. FFmpeg's own default prints a lot to the program's stderr. Nothing is lost without:
+// what went wrong is in the status, and in `t_why`.
 static volatile uint64_t g_log_chosen = 0;
+static volatile uint64_t g_log_heard = 0; // `hear_log` was put in place
+
+static void listen_to_log(void);
 
 static void default_log_level(void) {
     uint64_t expected = 0;
     if (a_load64(&g_log_chosen) == 0 && a_cas64(&g_log_chosen, &expected, 1u)) {
-        av_log_set_level(AV_LOG_ERROR);
+        av_log_set_level(AV_LOG_QUIET);
     }
+    if (a_load64(&g_log_heard) == 0) { // only once: a program that sets a callback of its own afterwards keeps it
+        listen_to_log();
+        a_store64(&g_log_heard, 1u);
+    }
+}
+
+// Why the last call of this thread failed, where its status alone does not say it: a sentence of our own, or the first
+// error that FFmpeg logged meanwhile, which stands behind what the status means. Forgotten with the next call.
+typedef struct why {
+    int32_t code; // 0: nothing
+    int own;
+    int listens;  // `hear_log` writes down what comes
+    int whole;    // the line is over; FFmpeg may log one in pieces
+    char text[240];
+} why_t;
+
+static _Thread_local why_t t_why;
+
+static void why_begin(void) {
+    t_why.code = t_why.own = t_why.whole = 0;
+    t_why.text[0] = 0;
+    t_why.listens = 1;
+}
+
+// `code`: what the call answers, if not `rc`.
+static int why_end(int rc, int32_t code) {
+    t_why.listens = 0;
+    if (!t_why.own) {
+        t_why.code = rc < 0 && t_why.text[0] != 0 ? code : 0;
+    }
+    return rc;
+}
+
+static int32_t status_of(int err) { return err == AVERROR(ENOMEM) ? PION_FFMPEG_E_NOMEM : err; }
+
+static int why_ended(int rc) { return why_end(rc, status_of(rc)); }
+
+// The value of `call`, one of FFmpeg's.
+#define WHY(call) (why_begin(), why_ended(call))
+
+static void forget_why(void) { t_why.code = 0; }
+
+static int32_t why_says(int32_t code, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    vsnprintf(t_why.text, sizeof(t_why.text), format, args);
+    va_end(args);
+    t_why.code = code;
+    t_why.own = 1;
+    return code;
+}
+
+// The same reason for the status that the bridge gives in place of FFmpeg's.
+static int32_t why_is(int32_t code) {
+    t_why.code = t_why.text[0] != 0 ? code : 0;
+    return code;
+}
+
+// The beginning of `s`, whole characters only.
+typedef struct bsf_name {
+    char s[52];
+} bsf_name_t;
+
+static bsf_name_t bsf_name(const char *s) {
+    bsf_name_t n;
+    size_t len = strlen(s), most = sizeof(n.s) - 4;
+    int cut = len > most;
+    if (cut) {
+        for (len = most; len > 0 && ((unsigned char)s[len] & 0xC0) == 0x80; len--) {
+        }
+    }
+    memcpy(n.s, s, len);
+    memcpy(n.s + len, "...", 4);
+    n.s[cut ? len + 3 : len] = 0;
+    return n;
+}
+
+// BAD_OPTION for what is left in `dict`, which `of` did not take.
+static int32_t unknown_option(const char *of, const AVDictionary *dict) {
+    return why_says(PION_FFMPEG_E_BAD_OPTION, "%s has no option '%s'", of,
+                    bsf_name(av_dict_get(dict, "", NULL, AV_DICT_IGNORE_SUFFIX)->key).s);
+}
+
+// Takes one line of the log, or a piece of one.
+static void why_hear(void *from, int level, const char *format, va_list args) {
+    if (!t_why.listens || t_why.own || t_why.whole || (level & 0xff) > AV_LOG_ERROR) {
+        return;
+    }
+    size_t n = strlen(t_why.text);
+    const AVClass *class = from != NULL ? *(const AVClass *const *)from : NULL;
+    if (n == 0 && class != NULL && class->item_name != NULL) {
+        snprintf(t_why.text, sizeof(t_why.text), "%s: ", class->item_name(from));
+        n = strlen(t_why.text);
+    }
+    va_list again;
+    va_copy(again, args);
+    vsnprintf(t_why.text + n, sizeof(t_why.text) - n, format, again);
+    va_end(again);
+    char *end = strchr(t_why.text + n, '\n');
+    if (end != NULL) {
+        *end = 0;
+        t_why.whole = 1;
+    }
+}
+
+static int why(int32_t code, const char *means, char *buf, size_t cap) {
+    if (code == 0 || t_why.code != code) {
+        return 0;
+    }
+    char other[128];
+    if (t_why.own) {
+        av_strlcpy(buf, t_why.text, cap);
+    } else {
+        if (means == NULL) {
+            av_strerror(code, other, sizeof(other));
+            means = other;
+        }
+        snprintf(buf, cap, "%s: %s", means, t_why.text);
+    }
+    // A file's own bytes may stand in there, and the end may be cut off.
+    for (const uint8_t *p = (const uint8_t *)buf, *end = p + strlen(buf); p < end;) {
+        const uint8_t *from = p;
+        int32_t c;
+        if (av_utf8_decode(&c, &p, end, 0) < 0) {
+            p = p > from ? p : from + 1;
+            memset(buf + (from - (const uint8_t *)buf), '?', (size_t)(p - from));
+        }
+    }
+    return 1;
 }
 
 // A program can end up with other libraries than the ones its headers belong to: some dependency's search path
@@ -458,6 +594,7 @@ static int32_t begin(void) {
         return PION_FFMPEG_E_VERSION;
     }
     default_log_level();
+    t_why.code = 0;
     return 0;
 }
 
@@ -569,7 +706,7 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_NET_CANCELLED: own = "opening was cancelled"; break;
     default: break;
     }
-    if (bsf_why(code, buf, (size_t)cap)) {
+    if (bsf_why(code, buf, (size_t)cap) || why(code, own, buf, (size_t)cap)) {
         return;
     }
 #if !defined(__EMSCRIPTEN__)
@@ -591,8 +728,6 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
         av_strerror(code, buf, (size_t)cap); // always fills `buf`
     }
 }
-
-static int32_t status_of(int err) { return err == AVERROR(ENOMEM) ? PION_FFMPEG_E_NOMEM : err; }
 
 // Whether `s` is a C string of exactly `len` bytes.
 static int is_text(const char *s, int64_t len) {
@@ -2210,8 +2345,6 @@ static void describe_refusal(int32_t code, char *buf, size_t cap) {
     }
 }
 
-static void listen_to_log(void);
-
 // `text` holds two strings: the protocols and the options.
 static int32_t net_new(const char *url, int64_t url_len, const char *text, int64_t text_len, int32_t timeout_ms,
                        int64_t cancel, int tee, net_t **out) {
@@ -2336,6 +2469,10 @@ typedef struct reader {
     int half;             // a packet that is cut short was left out (pion_ffmpeg_cut.h); `half_us` is its time
     int64_t half_us;
     int lacks;            // the index was seen to know of packets behind the end: no need to look again before a seek
+    struct place {        // of a packet in the input, for the first 64 streams each
+        int64_t pos, size;
+    } given[64], last[64]; // the last whole one that came, and the last whole one that is there (`is_all_given`)
+    int64_t last_size;    // how long the input was when `last` was looked up; 0: not yet
     uint64_t unread;      // a bit for each of the first 64 streams whose packets a copy passes over
     uint8_t head[256];    // the first bytes, as far as they were seen
     int n_head;
@@ -2379,6 +2516,7 @@ typedef struct reader {
 // pion_ffmpeg_cut.h
 static void cut_learn(reader_t *r, int64_t at, const uint8_t *p, int n);
 static int read_whole(reader_t *r, AVPacket *pkt);
+static void forget_end(reader_t *r);
 #if !defined(__EMSCRIPTEN__) // where the end of the bytes is still the end of the film
 static int breaks_off(reader_t *r, int64_t end_us);
 static int lacks_all(const reader_t *r, int stream, int64_t end_us);
@@ -2680,7 +2818,7 @@ static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecC
     if (offered != 0) {
         return offered;
     }
-    rc = avcodec_open2(c, codec, NULL);
+    rc = WHY(avcodec_open2(c, codec, NULL));
     return rc < 0 ? status_of(rc) : 0;
 }
 
@@ -3013,7 +3151,7 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     rc = scans ? av_dict_set(&opts, "scan_all_pmts", "1", 0) : rc;
 #endif
     if (rc >= 0) {
-        rc = open_format(&r->fmt, url, format, without, &opts);
+        rc = WHY(open_format(&r->fmt, url, format, without, &opts));
     }
 #if !defined(__EMSCRIPTEN__)
     if (scans) {
@@ -3042,7 +3180,7 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     }
 #endif
     if (rc >= 0) {
-        rc = avformat_find_stream_info(r->fmt, NULL);
+        rc = WHY(avformat_find_stream_info(r->fmt, NULL));
         NET_LOOK(r); // it may have gone to the end of the file and back
     }
     if (rc < 0) {
@@ -4645,7 +4783,7 @@ static int starts_by(reader_t *r, int64_t limit) {
 }
 
 static int demux_seek(reader_t *r, int64_t ts) {
-    r->cut = r->half = r->lacks = 0;
+    forget_end(r);
     return avformat_seek_file(r->fmt, -1, INT64_MIN, ts, ts, 0);
 }
 
@@ -4673,7 +4811,7 @@ static int go_to(reader_t *r, int64_t ts) {
         }
     }
     if ((r->fmt->iformat->flags & AVFMT_NO_BYTE_SEEK) == 0) {
-        r->cut = r->half = r->lacks = 0;
+        forget_end(r);
         int rc = avformat_seek_file(r->fmt, -1, 0, 0, 0, AVSEEK_FLAG_BYTE);
         if (rc >= 0) {
             return rc;
@@ -5473,10 +5611,11 @@ static int32_t open_context(AVCodecContext *c, const AVCodec *codec, const char 
         st = st == 0 && rc < 0 ? status_of(rc) : st;
     }
     if (st == 0) {
-        int rc = avcodec_open2(c, codec, &dict);
-        if (rc == AVERROR_OPTION_NOT_FOUND || (rc >= 0 && av_dict_count(dict) != 0) ||
-            (rc == AVERROR(EINVAL) && is_svt(codec) && is_list_wrong(c, codec, &all))) {
-            st = PION_FFMPEG_E_BAD_OPTION;
+        int rc = WHY(avcodec_open2(c, codec, &dict));
+        if (rc >= 0 && av_dict_count(dict) != 0) {
+            st = unknown_option(codec->name, dict);
+        } else if (rc == AVERROR_OPTION_NOT_FOUND || (rc == AVERROR(EINVAL) && is_svt(codec) && is_list_wrong(c, codec, &all))) {
+            st = why_is(PION_FFMPEG_E_BAD_OPTION);
         } else if (rc < 0) {
             st = status_of(rc);
         }
@@ -6229,7 +6368,7 @@ static int write_cover(AVFormatContext *fmt, int index, AVPacket *pkt) {
     pkt->pts = pkt->dts = 0;
     pkt->duration = 0;
     pkt->pos = -1;
-    return av_interleaved_write_frame(fmt, pkt);
+    return WHY(av_interleaved_write_frame(fmt, pkt));
 }
 
 // Puts tags and chapters into the output's description, before its header, and the picture into `*cover`, for
@@ -6297,11 +6436,11 @@ static int32_t set_container(AVFormatContext *fmt, const char *options, int inde
     AVDictionary *dict = NULL;
     int32_t st = parse_options(options, &dict);
     if (st == 0) {
-        int rc = av_opt_set_dict2(fmt, &dict, AV_OPT_SEARCH_CHILDREN);
+        int rc = WHY(av_opt_set_dict2(fmt, &dict, AV_OPT_SEARCH_CHILDREN));
         if (rc >= 0 && index_first) {
             rc = av_opt_set(fmt->priv_data, "movflags", "+faststart", 0);
         }
-        st = rc < 0 ? status_of(rc) : av_dict_count(dict) != 0 ? PION_FFMPEG_E_BAD_OPTION : 0;
+        st = rc < 0 ? status_of(rc) : av_dict_count(dict) != 0 ? unknown_option(fmt->oformat->name, dict) : 0;
     }
     if (st == 0 && in_memory && is_mov(fmt->oformat) && strcmp(fmt->oformat->name, "ismv") != 0 &&
         av_opt_flag_is_set(fmt->priv_data, "movflags", "faststart")) {
@@ -6483,7 +6622,7 @@ static int write_cues(writer_t *w, int64_t until_us) {
             pkt->pts = pkt->dts = av_rescale_q(pkt->pts, US, s->st->time_base);
             pkt->duration = FFMAX(end - pkt->pts, 1);
             pkt->stream_index = s->st->index;
-            rc = or_lost(w, av_interleaved_write_frame(w->fmt, pkt), 0);
+            rc = or_lost(w, WHY(av_interleaved_write_frame(w->fmt, pkt)), 0);
         }
     }
     return rc;
@@ -6635,7 +6774,7 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
         watch_pieces(w);
     }
     if (rc >= 0) {
-        rc = or_lost(w, avformat_write_header(w->fmt, NULL), 0);
+        rc = or_lost(w, WHY(avformat_write_header(w->fmt, NULL)), 0);
         w->tee_open = rc >= 0 && strcmp(of->name, "tee") == 0;
     }
     if (rc >= 0 && w->cover != NULL) {
@@ -6778,7 +6917,7 @@ static int encode(writer_t *w, encoder_t *e, const AVFrame *frame) {
             break;
         }
         NET_WIND(w);
-        rc = or_lost(w, av_interleaved_write_frame(w->fmt, w->pkt), 0); // takes the packet, also when it fails
+        rc = or_lost(w, WHY(av_interleaved_write_frame(w->fmt, w->pkt)), 0); // takes the packet, also when it fails
     }
     return rc;
 }
@@ -7053,7 +7192,7 @@ int32_t pion_ffmpeg_writer_finish(int64_t h) {
         } else if (rc >= 0) {
             NET_WIND(w);
             w->tee_open = 0;
-            rc = or_lost(w, av_write_trailer(w->fmt), 1);
+            rc = or_lost(w, WHY(av_write_trailer(w->fmt)), 1);
         }
         int closed = end_output(w);
         rc = (int)NET_LEAVE(w, rc < 0 ? rc : closed);
@@ -7668,11 +7807,12 @@ static int32_t parse_filter_options(const AVFilter *filter, const char *args, co
                                             : 0;
             char *copy = st == 0 ? av_strdup(path) : NULL;
             if (copy == NULL) {
-                av_log(NULL, AV_LOG_ERROR, "filter option '%s' of '%s' %s\n", key, filter->name,
-                       path == NULL ? "is not allowed" : "names a file that cannot be used");
+                st = why_says(st != 0 ? st : PION_FFMPEG_E_NOMEM, "the option %s of the filter %s %s", bsf_name(key).s, filter->name,
+                              path != NULL ? "names a file that cannot be used"
+                              : use == USE_NEVER ? "is not allowed" : "may only name a file that is listed");
                 av_free(key);
                 av_free(value);
-                return st != 0 ? st : PION_FFMPEG_E_NOMEM;
+                return st;
             }
             av_free(value);
             value = copy;
@@ -7698,11 +7838,11 @@ static int32_t new_filter(AVFilterGraph *graph, char *name, const char *args, co
     const AVFilter *filter = avfilter_get_by_name(name);
     if (!filter_allowed(filter != NULL ? filter->name : name, files)) {
         int known = filter != NULL;
-        av_log(NULL, AV_LOG_ERROR, "filter '%s' is %s\n", name, known ? "not allowed" : "not known");
-        return known ? PION_FFMPEG_E_FILTER_REFUSED : PION_FFMPEG_E_NO_FILTER;
+        return known ? why_says(PION_FFMPEG_E_FILTER_REFUSED, "the filter %s is not allowed", bsf_name(name).s)
+                     : why_says(PION_FFMPEG_E_NO_FILTER, "no filter has the name '%s'", bsf_name(name).s);
     }
     if (filter == NULL) {
-        return PION_FFMPEG_E_NO_FILTER;
+        return why_says(PION_FFMPEG_E_NO_FILTER, "this FFmpeg build has no filter %s", bsf_name(name).s);
     }
     AVDictionary *dict = NULL;
     int32_t st = parse_filter_options(filter, args, files, &dict);
@@ -7713,9 +7853,12 @@ static int32_t new_filter(AVFilterGraph *graph, char *name, const char *args, co
     }
     if (st == 0) {
         *out = avfilter_graph_alloc_filter(graph, filter, at != NULL && at[1] != 0 ? at + 1 : name);
-        st = *out == NULL ? PION_FFMPEG_E_NOMEM : status_of(avfilter_init_dict(*out, &dict));
-        if (st == AVERROR_OPTION_NOT_FOUND || (st >= 0 && av_dict_count(dict) != 0)) {
-            st = PION_FFMPEG_E_FILTER_OPTION;
+        st = *out == NULL ? PION_FFMPEG_E_NOMEM : status_of(WHY(avfilter_init_dict(*out, &dict)));
+        if (st >= 0 && av_dict_count(dict) != 0) {
+            st = why_says(PION_FFMPEG_E_FILTER_OPTION, "the filter %s has no option '%s'", filter->name,
+                          bsf_name(av_dict_get(dict, "", NULL, AV_DICT_IGNORE_SUFFIX)->key).s);
+        } else if (st == AVERROR_OPTION_NOT_FOUND) {
+            st = why_is(PION_FFMPEG_E_FILTER_OPTION);
         }
     }
     av_dict_free(&dict);
@@ -8073,6 +8216,7 @@ static void hear_log(void *from, int level, const char *format, va_list args) {
         }
     }
 #endif
+    why_hear(from, level, format, args);
     if (t_lost != NULL && from != NULL) {
         int filter = *(const AVClass *const *)from == avfilter_get_class();
         const char *name = filter ? ((const AVFilterContext *)from)->filter->name : "";
@@ -8683,8 +8827,7 @@ static int32_t check_loops(const AVFilterGraph *graph) {
     }
     free(waits);
     if (placed < n) {
-        av_log(NULL, AV_LOG_ERROR, "the filter graph has a loop\n");
-        return PION_FFMPEG_E_BAD_GRAPH;
+        return why_says(PION_FFMPEG_E_BAD_GRAPH, "the filter graph has a loop");
     }
     return 0;
 }
@@ -8693,9 +8836,9 @@ static int32_t check_loops(const AVFilterGraph *graph) {
 static int32_t configure_graph(AVFilterGraph *graph) {
     int32_t st = check_loops(graph);
     if (st == 0) {
-        int rc = avfilter_graph_config(graph, NULL);
+        int rc = WHY(avfilter_graph_config(graph, NULL));
         // `scale` of old versions finds an option it does not know only here.
-        st = rc == AVERROR_OPTION_NOT_FOUND ? PION_FFMPEG_E_FILTER_OPTION : rc < 0 ? status_of(rc) : 0;
+        st = rc == AVERROR_OPTION_NOT_FOUND ? why_is(PION_FFMPEG_E_FILTER_OPTION) : rc < 0 ? status_of(rc) : 0;
     }
     for (unsigned i = 0; st == 0 && i < graph->nb_filters; i++) {
         const AVFilterContext *ctx = graph->filters[i];
@@ -11161,7 +11304,7 @@ static int32_t remux_start(remux_t *m) {
     int is_later = is_mov(m->fmt->oformat) && m->outlet == NULL && !m->has_options;
     m->fmt->nb_chapters = is_later ? 0 : n_chapters;
     if (rc >= 0) {
-        rc = avformat_write_header(m->fmt, &opts);
+        rc = WHY(avformat_write_header(m->fmt, &opts));
     }
     m->fmt->nb_chapters = n_chapters;
     av_dict_free(&opts);
@@ -11286,7 +11429,7 @@ static int write_packet(remux_t *m, int stream, AVPacket *pkt) {
     pkt->pos = -1;
     int rc = headers_in_band(m->fmt->oformat, m->fmt->streams[stream], pkt);
     if (rc >= 0) {
-        rc = av_interleaved_write_frame(m->fmt, pkt); // takes the packet, also when it fails
+        rc = WHY(av_interleaved_write_frame(m->fmt, pkt)); // takes the packet, also when it fails
     }
     if (rc >= 0 && m->fmt->pb->error < 0) {
         rc = m->fmt->pb->error;
@@ -11738,7 +11881,7 @@ static int finish_file(remux_t *m) {
         cut_chapters(m->fmt, m->shown_us);
     }
     m->ending = 1;
-    rc = av_write_trailer(m->fmt);
+    rc = WHY(av_write_trailer(m->fmt));
     if (m->outlet != NULL) {
         m->bytes = avio_tell(m->fmt->pb);
         int last = outlet_flush(m->fmt);

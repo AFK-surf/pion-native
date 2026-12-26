@@ -113,6 +113,45 @@ static void cut_learn(reader_t *r, int64_t at, const uint8_t *p, int n) {
     }
 }
 
+// The demuxer was put elsewhere: what is known of the end counts no more.
+static void forget_end(reader_t *r) {
+    r->cut = r->half = r->lacks = 0;
+    r->last_size = 0;
+    memset(r->given, 0, sizeof(r->given));
+}
+
+// Whether each stream that is read gave the last whole packet that the index knows of, or has none. Then all that is left
+// is behind the end, and to ask for it one by one costs a seek each, over the network a request. Sound may lie behind the
+// pictures or before them, so the first packet that is missing tells nothing of the other streams.
+static int is_all_given(reader_t *r) {
+    int64_t size = cut_size(r->fmt->pb);
+    int n = (int)r->fmt->nb_streams;
+    if (size <= 0) {
+        return 0;
+    }
+    if (r->last_size != size) {
+        for (int i = 0; i < n && i < 64; i++) {
+            AVStream *st = r->fmt->streams[i];
+            int j = avformat_index_get_entries_count(st) - 1;
+            while (j >= 0 && is_beyond(r, st, j, size, PION_FFMPEG_UNKNOWN)) {
+                j--;
+            }
+            const AVIndexEntry *e = j >= 0 ? avformat_index_get_entry(st, j) : NULL;
+            r->last[i] = e != NULL ? (struct place){e->pos, e->size} : (struct place){-1, 0};
+        }
+        r->last_size = size;
+    }
+    for (int i = 0; i < n; i++) {
+        if (avformat_index_get_entries_count(r->fmt->streams[i]) == 0 || is_unread(r, i)) {
+            continue;
+        }
+        if (i >= 64 || (r->last[i].pos >= 0 && (r->given[i].pos != r->last[i].pos || r->given[i].size != r->last[i].size))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 // `input_read`, but whole packets only: AVERROR_EOF comes where the input ends or breaks off, and `breaks_off` says which.
 static int read_whole(reader_t *r, AVPacket *pkt) {
     for (int64_t left = -1;;) { // so many packets are passed over at most
@@ -125,6 +164,9 @@ static int read_whole(reader_t *r, AVPacket *pkt) {
         int ran_out = rc == AVERROR_EOF || (rc == AVERROR_INVALIDDATA && r->fmt->pb != NULL && r->fmt->pb->eof_reached);
         if (ran_out && r->lost == 0 && is_container(r, "mp4")) {
             r->lacks = r->lacks || lacks_packet(r, cut_size(r->fmt->pb), 0, PION_FFMPEG_UNKNOWN);
+            if (r->lacks && is_all_given(r)) {
+                return AVERROR_EOF;
+            }
             if (left < 0) {
                 left = 0;
                 for (unsigned i = 0; i < r->fmt->nb_streams && r->lacks; i++) {
@@ -139,6 +181,9 @@ static int read_whole(reader_t *r, AVPacket *pkt) {
         // Only where a container says how long each packet is: a WAV or MPEG-TS that is whole may end like that too.
         if (rc < 0 || (pkt->flags & AV_PKT_FLAG_CORRUPT) == 0 || r->fmt->pb == NULL || !r->fmt->pb->eof_reached ||
             !(is_container(r, "mp4") || is_container(r, "matroska") || is_container(r, "avi") || is_container(r, "flv"))) {
+            if (rc >= 0 && pkt->stream_index < 64) {
+                r->given[pkt->stream_index] = (struct place){pkt->pos, pkt->size};
+            }
             return rc;
         }
         if (!is_unread(r, pkt->stream_index)) {

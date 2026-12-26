@@ -1236,6 +1236,16 @@ test "filters: mistakes" {
   let graph = FfmpegError::BadGraph
   expect_err(Filter::open("no_such_filter", one), FfmpegError::NoFilter, "an unknown filter")
   expect_err(Filter::open("scale=32:24:no_such=1", one), FfmpegError::BadFilterOption, "an unknown option")
+  // Nothing is printed, so the error says it.
+  for bad in [("negate=no_such=1", "the filter negate has no option 'no_such'"), ("crop=6400:10", "crop: "), ("movie=/etc/passwd", "filter movie")] {
+    match Filter::open(bad.0, one) {
+      Ok(_) => panic("opened: " + bad.0)
+      Err(e) => {
+        let said = e.message()
+        expect(said.contains(bad.1), bad.0 + ": " + said)
+      }
+    }
+  }
   for text in ["overlay", "split", "null[a];null[b]", "null[", "null]", "null,", "[in][x]null", "[in]null;[in]null", "null;", "[]null"] {
     match Filter::open(text, one) {
       Ok(_) => panic(text + ": opened")

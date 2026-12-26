@@ -169,7 +169,7 @@ The native status code of this error.
 pub fn FfmpegError::message(self : FfmpegError) -> String
 ```
 
-Human-readable description. Of a refused connection it names the protocol, as long as that was the last one refused on this thread.
+What went wrong, in words, with FFmpeg's own reason where it gave one: ask on the thread that got the error, before the next call. Of a refused connection it names the protocol, as long as that was the last one refused on this thread.
 
 ## Codes in `FfmpegError::Other`
 
@@ -693,7 +693,7 @@ What FFmpeg prints to stderr.
 pub fn set_log_level(level : LogLevel) -> Unit
 ```
 
-Sets what FFmpeg prints to stderr, for the whole process. Until the first call, opening a reader or a writer sets `Error`.
+Sets what FFmpeg prints to stderr, for the whole process. Until the first call it is `Quiet`: what went wrong is in the error, and `FfmpegError::message` has FFmpeg's own words for it. Some encoders (SVT-AV1, x265) print by themselves, whatever is set here.
 
 ## Reading: files, bytes, feeds and parts
 
@@ -1981,7 +1981,7 @@ For several outputs, at most 64, name them all in `outputs`, by their labels in 
 
 The graph may read the files whose absolute paths are in `files`, and no others: `lut3d`, `subtitles`, `ass`, `movie`, `arnndn`, `fontfile` of `drawtext`. Write a path into it with `filter_path`. Only regular files, and folders for `fontsdir`, can be listed (`BadArg`), and nobody you do not trust may be able to change or replace them while the filter is open. Without the list these are refused (`FilterRefused`), and so are always filters that write files or open devices or libraries; the README has them all. That is all it guards against: a graph may still take any time and memory it likes, so put numbers of strangers into one, never their text.
 
-With `check_text`, `missing_text` tells which characters of `subtitles`, `ass` and `drawtext` are not in the pictures. FFmpeg has one log callback for the whole process, and this puts one there that hands all on to FFmpeg's own; a callback that other code of the program had set is gone then. FFmpeg reads it without a lock, so open the first such filter before other threads use this package.
+With `check_text`, `missing_text` tells which characters of `subtitles`, `ass` and `drawtext` are not in the pictures. That needs this package's log callback, so one that the program has set meanwhile is replaced. FFmpeg reads it without a lock: set none of your own while other threads use this package.
 
 ### `Filter::output`
 

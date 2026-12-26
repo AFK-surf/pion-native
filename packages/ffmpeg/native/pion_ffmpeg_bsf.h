@@ -64,25 +64,6 @@ static int bsf_why(int32_t code, char *buf, size_t cap) {
     return 1;
 }
 
-// The beginning of `s`, whole characters only.
-typedef struct bsf_name {
-    char s[52];
-} bsf_name_t;
-
-static bsf_name_t bsf_name(const char *s) {
-    bsf_name_t n;
-    size_t len = strlen(s), most = sizeof(n.s) - 4;
-    int cut = len > most;
-    if (cut) {
-        for (len = most; len > 0 && ((unsigned char)s[len] & 0xC0) == 0x80; len--) {
-        }
-    }
-    memcpy(n.s, s, len);
-    memcpy(n.s + len, "...", 4);
-    n.s[cut ? len + 3 : len] = 0;
-    return n;
-}
-
 // NO_CODEC, always by one of these two, so that `strerror` never names the one of an earlier failure.
 static int32_t no_decoder(enum AVCodecID id) {
     return bsf_says(PION_FFMPEG_E_NO_CODEC, "this FFmpeg build has no decoder for %s", avcodec_get_name(id));

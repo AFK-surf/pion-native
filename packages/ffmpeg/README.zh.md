@@ -528,6 +528,9 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 
 ## 具体行为
 
+- **错误，以及默认不打印**：出了什么问题都在错误里，`message()` 用一句话说明；FFmpeg 自己给了原因的，会接在错误种类后面，例如 `Invalid argument: crop: Invalid too big or non positive size for width '6400' or height '10'`。请在得到错误的那个线程上、下一次调用之前问。FFmpeg 自己默认不往 stderr 打印任何东西；查问题时用 `set_log_level(ffmpeg::LogLevel::Error)`，就能看到它说的全部错误。
+  - 有两个编码器会绕过 FFmpeg 自己打印：`libx265` 加选项 `x265-params=log-level=none` 就安静了，`libsvtav1` 要在环境变量里设 `SVT_LOG=0`。
+  - FFmpeg 整个进程只有一个日志回调函数。这个包第一次打开东西时会装上自己的，并把所有日志继续转给 FFmpeg 自带的那个；程序在那之前装过的会被换掉。FFmpeg 读取这个回调时不加锁，所以如果程序里还有别的代码在其他线程上用 FFmpeg，请先用这个包打开一次东西。程序在那之后装上的回调会保留，只是 `message()` 里就没有 FFmpeg 给的原因了。
 - **读（`Reader`）**：`Reader::open`（文件）或 `open_bytes`（会复制一份字节）解码最合适的一条视频流和一条声音流；也可以只要其中一种，或者用 `video_stream` 和 `audio_streams` 指定（声音最多 32 条）。指定的流不存在时返回 `NoStream`。各帧按文件里存放的顺序给出，时间从文件开头算起。`seek` 可以跳到任意时间，不限于关键帧：下一张就是那个时刻正在显示的画面。
 - **画面**是 RGBA，按视频流自己写明的颜色矩阵和数值范围换算；没写的话，高 720 像素及以上按 BT.709，以下按 BT.601。HDR（PQ 和 HLG 两种）默认转成 SDR，适合 sRGB 屏幕：约 100 cd/m² 以内亮度不变，HDR 的白色（203 cd/m²）落在最大亮度的 90%，更亮的部分压进剩下的 10%，SDR 没有的颜色会变淡。峰值亮度用文件里写的，没写就按 1,000 cd/m²。
   - 在 `ReadOptions` 里写 `hdr: ffmpeg::Hdr::Keep`，得到的是原样存储的颜色，和 0.5.0 之前的所有版本一样，适合自己做转换的程序。`StreamInfo.hdr` 说明源文件是不是 HDR。
@@ -555,7 +558,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - 提前结束的输出（`trim`）只结束它自己。滤镜图里有东西出错时，已经出来的帧还能取走，之后每一路都返回同一个错误。
   - 滤镜图自己产生的画面（`movie`、`testsrc`），没有输入可以等。FFmpeg 为某一路找下一帧时，找到之前不会返回；这期间 `movie` 或 `testsrc` 送给另一路的画面，这个包既不计算也不阻止：`movie=a.mkv,split[x][y];[x]select=0[none]` 会把整部电影读进内存。所以请用 `Reader` 读文件，再像其他输入一样用 `send` 送进去；`testsrc`、`color` 之类要写明 `duration`，或者在后面接 `trim`。
 - **字体里没有的字**（`check_text`、`missing_text`）：对 `subtitles` 和 `ass`，依据的是 libass 画字时报告的情况，所以只包括到目前为止的画面里出现过的行；顶替用的字体里有的字也算有。`drawtext` 自己什么都不说，所以是拿你询问时它的文字，去 `fontfile` 里查：不包括 `%{...}` 代表的内容；用 `expansion=strftime` 时，也不包括 `%Y` 之类。`timecode` 按十个数字全都用到来算。没写 `fontfile`（有些系统会自己找一个）、字体的字符表损坏，或者用了 `text_source`，回答都是 `Unknown`（无法判断）。
-  - FFmpeg 整个进程只有一个日志回调函数。`check_text` 会把自己的装上去（已经装过就不再装），并把所有日志继续转给 FFmpeg 自带的那个；程序自己先装过的会被换掉。FFmpeg 读取这个回调时不加锁，所以请在其他线程开始用 FFmpeg 之前，先打开第一个这样的滤镜。如果程序之后又装上自己的回调，它就被顶掉了：字幕会回答 `Unknown`，也不写字体名。
+  - 它要靠这个包的日志回调（见上面第一条）；程序换掉过的话，会重新装上。如果滤镜打开之后程序又装上自己的回调，它就被顶掉了：字幕会回答 `Unknown`，也不写字体名。
 - **字幕**：`read_subtitles` 给出纯文字；如果有样式，`styled` 里还有带 ASS 代码（斜体、颜色、位置）的同一段文字；写的时候会转成目标格式有的样式。这样读出来再写回去，会丢掉 ASS 脚本里的样式表、字体和注释，以及每行里除一个以外的其他字段：要保留它们，就直接复制那条流。
   - SubRip（`.srt`）和 WebVTT（`.vtt`）用空行表示一条字幕结束，所以写的时候会去掉文字里的空行（SubRip 里，只有空格的行也会去掉）。SubRip 没有办法写出字面上的 `<b>`：再读回来会变成粗体。
   - MP4 同一时间只显示一条：几条重叠时，会合成一条，包含所有文字。文件开始之前就出现的字幕，从文件开头算起；那时已经结束的不会给出。文件里只有字幕时，至少要有一条能显示出文字，否则不会产生文件（`COPY_EMPTY`）。
@@ -1049,6 +1052,8 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.25.0 | FFmpeg 把错误打印到程序的 stderr，遇到断掉的文件会刷几百行 | 默认不再往 stderr 打印，原因在 `message()` 里（[详见](#具体行为)） | 不用改。想和以前一样，用 `set_log_level(ffmpeg::LogLevel::Error)` |
+| 0.25.0 | 只有 `check_text` 和网络连接会换掉程序自己装的日志回调 | 第一次打开任何东西时就会换掉 | 在那之后再装你自己的 |
 | 0.24.0 | MP4、MOV、Matroska、AVI、FLV 文件断掉时，`Reader` 在断点返回 `None`，前面有时还会多一张花掉的画面 | 给完所有完整的内容后返回 `Err(Other(INPUT_CUT))`（[哪些文件看得出来](#断掉的文件input_cutkeep_cut)） | 想和以前一样当成结尾，就把这个错误当 `None` 处理 |
 | 0.24.0 | `picture_at` 要的画面在断点之后时返回 `None` | 返回 `Err(Other(INPUT_CUT))` | 同上 |
 | 0.24.0 | `remux` 和 `Remuxer` 把这种文件复制成一部较短的影片，末尾还带半个数据包，并且算作成功 | 报 `INPUT_CUT`，不留下文件 | 想留下能读的部分，用 `remux_keep_cut` 或 `Remuxer::create(.., keep_cut=true)`，它们也会告诉你后面丢了一段 |

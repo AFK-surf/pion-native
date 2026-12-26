@@ -127,13 +127,13 @@ static AVFilterContext *find_target(const AVFilterGraph *graph, const char *targ
                                   strcmp(name, at + 1) == 0
                             : strcmp(kind, target) == 0 || strcmp(name, target) == 0;
         if (is && found != NULL) {
-            av_log(NULL, AV_LOG_ERROR, "more than one filter is '%s'\n", target);
+            why_says(PION_FFMPEG_E_COMMAND_TARGET, "more than one filter of the graph is '%s'", bsf_name(target).s);
             return NULL;
         }
         found = is ? ctx : found;
     }
     if (found == NULL) {
-        av_log(NULL, AV_LOG_ERROR, "no filter is '%s'\n", target);
+        why_says(PION_FFMPEG_E_COMMAND_TARGET, "no filter of the graph is '%s'", bsf_name(target).s);
     }
     return found;
 }
@@ -320,8 +320,8 @@ static int32_t change_option(filter_t *f, AVFilterContext *ctx, const char *opti
         return PION_FFMPEG_E_FILTER_OPTION;
     }
     if (!may_change(ctx, o->offset)) {
-        av_log(NULL, AV_LOG_ERROR, "option '%s' of '%s' cannot be changed while the graph runs\n", option, ctx->filter->name);
-        return PION_FFMPEG_E_FILTER_REFUSED;
+        return why_says(PION_FFMPEG_E_FILTER_REFUSED, "the option %s of the filter %s cannot be changed while it runs", o->name,
+                        ctx->filter->name);
     }
     int rc = check_change(ctx, o, value);
     if (rc < 0) {

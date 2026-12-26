@@ -320,12 +320,15 @@ sqlite_link() {
 # }}}
 
 # {{{ ffmpeg
-# The tests of one build in three parts side by side, each of which takes the next test that no other has: a test alone
-# may take 10 s. It passes when all of them do.
+# The tests of one build in parts side by side (three normally, four for asan which also runs every ONE_THREAD test),
+# each taking the next test that no other has: a test alone may take 10 s. It passes when all of them do.
 ffmpeg_parts() { # command...
   mkdir "$bin.shared" || return 1
+  parts="1 2 3"
+  if [ "$variant" = asan ]; then parts="1 2 3 4"; fi
   part_pids=""
-  for part in 1 2 3; do
+  # shellcheck disable=SC2086 # word-split part list on purpose
+  for part in $parts; do
     "$@" "$bin.shared" >"$log.$part" 2>&1 &
     part_pids="$part_pids $!"
   done
@@ -333,7 +336,8 @@ ffmpeg_parts() { # command...
   for pid in $part_pids; do
     wait "$pid" || parts_rc=1
   done
-  cat "$log.1" "$log.2" "$log.3"
+  # shellcheck disable=SC2086 # word-split part list on purpose
+  for part in $parts; do cat "$log.$part"; done
   return "$parts_rc"
 }
 

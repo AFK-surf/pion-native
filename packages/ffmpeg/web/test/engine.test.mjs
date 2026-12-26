@@ -2492,16 +2492,16 @@ test('a sound that cannot be is refused, and one that is gone is told apart from
     };
     const good = { media: sound };
     const out = [
-      await why(good, {}), await why({ media: silent }), await why({ ...good, volume: 5 }), await why({ ...good, startUs: 11e6 }), await why({ ...good, speed: 2 }), await why(null), await why(good, null),
+      await why(good, {}), await why({ media: silent }), await why({ ...good, volume: 13 }), await why({ ...good, startUs: 11e6 }), await why({ ...good, speed: 2 }), await why(null), await why(good, null),
     ];
     const plans = [await silent.plan(), await silent.plan({}, { sounds: [good] })];
     out.push(plans[1].bytes - plans[0].bytes === 40_000); // 2 s of 160 kbit/s
     sound.blob = new Blob(['This is no sound any more.']);
     out.push(await why({ ...good, atUs: 1e6 }));
     await sound.close();
-    out.push(await why({ ...good, volume: 5 }));
+    out.push(await why({ ...good, volume: 13 }));
     for (const media of [video, silent]) await media.close();
-    out.push(await why({ ...good, volume: 5 }));
+    out.push(await why({ ...good, volume: 13 }));
     return out;
   });
   assert.deepEqual(r.slice(0, 8), ['bad-edit 1', 'no-sound 0', 'bad-edit 0', 'bad-edit 0', 'bad-edit 0', 'bad-edit 0', 'bad-edit 1', true]);

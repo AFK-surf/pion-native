@@ -669,6 +669,230 @@ static void test_send_stack_gone(int64_t io, int64_t l) {
   IS(w->o.n, N + 1);
   free(w);
 }
+
+/* ---- No memory ----
+ * A Mac on which many peers do not read has none left for what others send, and nothing tells when that is over. */
+static int32_t s_tried(void) { return 1000 - pion_aio_test_no_memory(1000); }
+static _Atomic int g_none_yet;
+static int64_t none_for_all(int32_t at, int64_t n) { /* nor for the first call with the parts of several, and once more after it */
+  if (at == 1 && !g_none_yet++) pion_aio_test_no_memory(2);
+  return n;
+}
+static void test_send_no_memory(int64_t io, int64_t l, int kind) {
+#ifdef __linux__
+  if (kind == FIBER) return; /* no `send` of its own */
+#endif
+  a_line *w = calloc(1, sizeof *w);
+  sends *s = w->s;
+  s_line(w, io, l, kind, 3);
+  w->o.reads = EVER;
+  s_enter(io, kind);
+  s->len = 100;
+  /* It is tried again after 1, 2, 4, 8 and 16 ms. */
+  int64_t at = now_us();
+  pion_aio_test_no_memory(5);
+  s_go(s);
+  s_wait(s);
+  CHECK(now_us() - at >= 31000);
+  IS(pion_aio_test_no_memory(1000), 0);
+  IS(s->got, 0);
+  /* Until the limit, a cancel or a close. */
+  s->who = 4;
+  s->ms = 0;
+  s_once(s);
+  IS(s->got, PION_AIO_E_TIMED_OUT);
+  IS(s_tried(), 1);
+  s->ms = 10;
+  at = now_us();
+  s->over = 0;
+  s_go(s);
+  s_wait(s);
+  CHECK(now_us() - at >= 10000);
+  IS(s->got, PION_AIO_E_TIMED_OUT);
+  CHECK(s_tried() <= 5);
+  if (kind != PLAIN) {
+    s->ms = -1;
+    s->over = 0;
+    s_go(s);
+    for (int32_t n = 0; n < 4; n += s_tried()) IS(pion_aio_sleep(io, 1), 0);
+    pion_aio_task_cancel(s->id);
+    s_wait(s);
+    IS(s->got, PION_AIO_E_CANCELED);
+    IS(s->next, 0); /* told once */
+  }
+  /* The others wait behind it, and one of them goes when its own time is over. */
+  pion_aio_test_no_memory(-1);
+  g_none_yet = 0;
+  s->ms = s->got = -1;
+  s->over = 0;
+  w->s[2].ms = 5;
+  for (int i = 0; i < 4; i++) {
+    int64_t came = s_count(S_CAME);
+    s_go(&s[i]);
+    if (i) TILL(s_count(S_CAME) > came);
+    else TILL(pion_aio_test_send_line(w->c) == S_ONE);
+  }
+  s_wait(&s[2]);
+  IS(s[2].got, PION_AIO_E_TIMED_OUT);
+  pion_aio_test_send_gap(none_for_all);
+  pion_aio_test_no_memory(0);
+  for (int i = 0; i < 4; i++) if (i != 2) { s_wait(&s[i]); IS(s[i].got, 0); }
+  pion_aio_test_send_gap(NULL);
+  IS(pion_aio_test_no_memory(-1), 0);
+  IS(g_none_yet, 1);
+  s->over = 0;
+  s_go(s);
+  TILL(pion_aio_test_send_line(w->c) == S_ONE);
+  pion_aio_close(io, w->c);
+  s_wait(s);
+  IS(s->got, PION_AIO_E_CLOSED);
+  pion_aio_test_no_memory(0);
+  s_leave(kind);
+  s_end(io, w->c, &w->o);
+  CHECK(!w->o.broken && !w->o.half);
+  static const uint8_t order[] = {0, 4, 1, 3};
+  IS(w->o.n, 4);
+  for (int i = 0; i < 4; i++) IS(w->o.order[i], order[i]);
+  CHECK(pion_aio_test_chains(0) > 0);
+  free(w);
+}
+/* However long there is none, it is tried every 64 ms. */
+static void test_send_no_memory_long(int64_t io, int64_t l) {
+  other_side o;
+  sends s = {.io = io, .c = s_pair(io, l, &o, 0)};
+  int64_t at = now_us();
+  o.reads = EVER;
+  pion_aio_test_no_memory(12);
+  IS(s_send(&s, 0, 100, -1), 0);
+  at = now_us() - at;
+  CHECK(at >= 127000 + 5 * 64000 && at < 4095000);
+  s_end(io, s.c, &o);
+  IS(o.n, 1);
+  pion_aio_test_chains(0);
+}
+/* When the system has no memory amid something large, a part of that may have gone, and nobody can tell how much. So the call fails,
+ * and nothing goes out there any more: what came next would stand behind a half, or be there twice. From then on it is given no more
+ * than it takes whole or not at all, until it had memory for all of 512 MB. */
+enum { S_ONCE = 64 << 10, S_MUCH = 200 << 10, S_CALM = 512 << 20 };
+static void s_halves(int64_t io, int64_t l, other_side *o, sends *s) {
+  s->c = s_pair(io, l, o, 0);
+  o->reads = EVER;
+  s->len = S_MUCH;
+  s->over = 0;
+  IS(pion_aio_test_no_memory_behind(S_ONCE), 0);
+  s_go(s);
+  s_wait(s);
+  IS(s->got, -ENOBUFS);
+  IS(pion_aio_test_no_memory_behind(0), 0);
+  IS(pion_aio_send(io, s->c, "x", 1, -1), -EPIPE);
+  s_end(io, s->c, o);
+  IS(o->bytes, S_ONCE);
+  CHECK(o->half && !o->broken);
+}
+static void test_send_half(int64_t io, int64_t l, int kind) {
+#ifdef __linux__
+  if (kind == FIBER) return;
+#endif
+  other_side o;
+  sends s = {.f = s_once, .io = io, .ms = -1, .kind = kind};
+  s_enter(io, kind);
+  s_halves(io, l, &o, &s);
+  IS(pion_aio_test_chains(S_CALM), S_CALM);
+  s.c = s_pair(io, l, &o, 0);
+  o.reads = EVER;
+  s.over = 0;
+  int64_t at = now_us();
+  pion_aio_test_no_memory(3);
+  s_go(&s);
+  s_wait(&s);
+  IS(s.got, 0);
+  CHECK(now_us() - at >= 7000);
+  IS(pion_aio_test_chains(S_CALM), S_CALM - S_MUCH);
+  pion_aio_test_no_memory_behind(S_ONCE); /* nothing larger is given to it */
+  s.who = 1;
+  s.over = 0;
+  s_go(&s);
+  s_wait(&s);
+  IS(s.got, 0);
+  IS(pion_aio_test_no_memory_behind(0), S_ONCE);
+  IS(pion_aio_test_chains(S_MUCH), S_CALM - S_MUCH);
+  s.who = 2;
+  s.over = 0;
+  s_go(&s);
+  s_wait(&s);
+  IS(s.got, 0);
+  s_end(io, s.c, &o);
+  IS(o.n, 3);
+  CHECK(!o.broken && !o.half);
+  IS(pion_aio_test_chains(1), 0); /* that was enough */
+  pion_aio_test_chains(0);
+  s_halves(io, l, &o, &s);
+  CHECK(pion_aio_test_chains(0) > 0);
+  s_leave(kind);
+}
+/* The same with the parts of several in one call: all of them hear of it. */
+static int64_t none_behind(int32_t at, int64_t n) {
+  if (at == 1) pion_aio_test_no_memory_behind(S_ONCE);
+  return n;
+}
+static void test_send_half_together(int64_t io, int64_t l, int kind) {
+#ifdef __linux__
+  if (kind == FIBER) return;
+#endif
+  a_line *w = calloc(1, sizeof *w);
+  s_line(w, io, l, kind, 4);
+  for (int i = 1; i <= 4; i++) w->s[i].len = 30000;
+  s_line_goes(w);
+  pion_aio_test_send_gap(none_behind);
+  w->o.reads = EVER;
+  s_line_ends(w);
+  pion_aio_test_send_gap(NULL);
+  IS(pion_aio_test_no_memory_behind(0), 0);
+  CHECK(pion_aio_test_chains(0) > 0);
+  for (int i = 0; i <= 4; i++) IS(w->s[i].got, i ? -ENOBUFS : 0);
+  s_end(io, w->c, &w->o);
+  IS(w->o.bytes, HUGE_PART + S_ONCE);
+  IS(w->o.n, 3);
+  CHECK(w->o.half && !w->o.broken);
+  free(w);
+}
+#ifdef __APPLE__
+/* What the system is told of a connection, and when: it takes all or nothing of up to 64 KB, but only while it had room for all. */
+static int32_t s_whole(int64_t c) {
+  int32_t n;
+  CHECK(!getsockopt(pion_aio_test_fd(c), SOL_SOCKET, SO_SNDLOWAT, &n, &(socklen_t){sizeof n}));
+  return n;
+}
+static void test_send_whole(int64_t io, int64_t l) {
+  static uint8_t p[S_MUCH];
+  int raw;
+  int64_t c = pair(io, l, &raw);
+  IS(pion_aio_send(io, c, p, 2048, -1), 0);
+  IS(pion_aio_send(io, c, p, S_ONCE + 1, 0), 0);
+  IS(s_whole(c), 2048);
+  pion_aio_test_no_memory(1);
+  IS(pion_aio_send(io, c, p, 2049, -1), 0);
+  IS(s_whole(c), S_ONCE);
+  ssize_t went; /* what all of this rests on: up to so much the system never takes a part */
+  while ((went = send(pion_aio_test_fd(c), p, S_ONCE, 0)) == S_ONCE) {}
+  CHECK(went < 0 && errno == EAGAIN);
+  for (int i = 0; i < 2; i++) { /* the second time it is full from the beginning */
+    int32_t r;
+    while (!(r = pion_aio_send(io, c, p, S_ONCE, 0))) {}
+    IS(r, PION_AIO_E_TIMED_OUT);
+    IS(s_whole(c), 2048);
+  }
+  pion_aio_test_no_memory(1);
+  IS(pion_aio_send(io, c, p, 2048, 0), PION_AIO_E_TIMED_OUT); /* nothing went, so it only waits */
+  CHECK(pion_aio_test_chains(0) > 0);
+  pion_aio_test_no_memory(1);
+  IS(pion_aio_send(io, c, p, 2049, -1), -ENOBUFS);
+  IS(pion_aio_send(io, c, p, 1, -1), -EPIPE);
+  CHECK(pion_aio_test_chains(0) > 0);
+  hang_up(raw);
+  pion_aio_close(io, c);
+}
+#endif
 #endif
 
 /* ---- Everything at once ---- */
@@ -779,6 +1003,13 @@ static void test_sends(int64_t io, int kind) {
   RUN(test_send_tries(io, l, kind));
 #ifndef _WIN32
   if (kind == PLAIN) RUN(test_send_stack_gone(io, l));
+  RUN(test_send_no_memory(io, l, kind));
+  RUN(test_send_half(io, l, kind));
+  RUN(test_send_half_together(io, l, kind));
+  if (kind == PLAIN && g_mode == PION_AIO_THREADS) RUN(test_send_no_memory_long(io, l));
+#ifdef __APPLE__
+  if (kind == PLAIN) RUN(test_send_whole(io, l));
+#endif
 #endif
   RUN(test_send_many(io, l, kind));
   if (kind == FIBER) RUN(test_send_many(io, l, MIXED));

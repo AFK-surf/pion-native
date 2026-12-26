@@ -235,21 +235,15 @@ static int32_t udp_recv(slot *s, task *t, uint8_t *p, int32_t len, struct sockad
 }
 #else
 static int32_t udp_send(slot *s, task *t, const uint8_t *p, int32_t len, const struct sockaddr *a, socklen_t alen, int64_t deadline) {
-  for (;;) {
+  for (int32_t pause = 1;;) {
     if (take_cancel(t)) return CANCELED;
-    if (sendto(s->fd, p, (size_t)len, SEND_FLAGS, a, alen) >= 0) return 0;
-    int e = errno;
+    int32_t n = no_memory(-1, NULL, 0) ? NO_MEMORY : sendto(s->fd, p, (size_t)len, SEND_FLAGS, a, alen) < 0 ? send_failed() : 0;
+    if (!n) return 0;
     if (is_closing(s)) return CLOSED;
-    if (e == EINTR) continue;
-#ifdef __APPLE__
-    if (e == ENOBUFS) { /* its queue is full, and nothing tells when there is room */
-      int32_t w = deadline == 0 ? TIMED_OUT : wait_fd(-1, 0, NULL, NULL, t, deadline < now_ns() + 1000000 ? deadline : now_ns() + 1000000);
-      if (w && (w != TIMED_OUT || (deadline != FOREVER && now_ns() >= deadline))) return w;
-      continue;
-    }
-#endif
-    if (e != EAGAIN) return -e;
-    int32_t w = wait_fd(s->fd, POLLOUT, s, NULL, t, deadline);
+    if (n == -EINTR) continue;
+    /* macOS says that it has no memory for the full queue of a network card too. libuv tries that again later, Go hands it up. Whoever
+     * calls this has said how long it may take, so it waits as for a full buffer. */
+    int32_t w = n == -EAGAIN ? wait_fd(s->fd, POLLOUT, s, NULL, t, deadline) : n == NO_MEMORY ? until_memory(s, t, &pause, deadline) : n;
     if (w) return w;
   }
 }

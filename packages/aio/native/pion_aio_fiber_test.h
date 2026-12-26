@@ -2867,6 +2867,10 @@ static void all_calls(fjob *j) {
   udp_calls(j->io);
   j->got = 1;
 }
+static void no_memory_for_it(fjob *j) {
+  udp_no_memory(j->io);
+  j->got = 1;
+}
 static void waits_for_datagram(fjob *j) {
   char p[8];
   from_t who;
@@ -2924,11 +2928,13 @@ static void test_fiber_calls(int64_t io) {
   for (int i = 0; i < 4; i++) fgo(&j[i]);
   pion_aio_group_exit();
   for (int i = 0; i < 3; i++) IS(j[i].got, 1);
-  j[0] = (fjob){.f = lists_aside, .io = io};
-  IS(pion_aio_group_enter(io), 0);
-  fgo(&j[0]);
-  pion_aio_group_exit();
-  CHECK(j[0].got > 0);
+  for (int i = 0; i < 2; i++) {
+    j[0] = (fjob){.f = i ? no_memory_for_it : lists_aside, .io = io};
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&j[0]);
+    pion_aio_group_exit();
+    CHECK(j[0].got > 0);
+  }
   test_fiber_names_whole(io);
   for (int i = 0; i < 20; i++) {
     int64_t s = udp_at(io, "127.0.0.1", a);

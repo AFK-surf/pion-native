@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """The tables, from the logs of suite.py: one log for each machine (the log of a GitHub job will do).
 
-    table.py LOG... [--against NAME] [--name OLD=NEW] [--only REGEX] [--zh]
+    table.py LOG... [--compact NAME] [--against NAME] [--name OLD=NEW] [--only REGEX] [--zh]
 
 A cell is the median of the machines' medians, ± the median of their standard deviations over the rounds, as bench.py
 computes them. "Faster than" is worked out within each machine first; then the median of the machines is taken.
+With --compact each other runtime has one column, the best of its rows. NAME is always the one in the logs, also with
+--name. `threaded`, the threads of Zig's own library, stands only in the full tables.
 """
 import argparse, json, re, statistics as st, sys
 from collections import defaultdict
@@ -82,6 +84,9 @@ def ratio(b, c, us, es): # how many times faster `us` is than the best of `es`, 
         xs = [st.median(data[b, c, e][mach]) for e in es if data.get((b, c, e), {}).get(mach)]
         if v and xs: rs.append(st.median(v) / max(xs) if net else min(xs) / st.median(v))
     return st.median(rs) if rs else None
+def trouble():
+    if wrong: print("\nWRONG CHECKSUMS:", wrong)
+    if failed: print("\nno result:", {f"{b} {c} {e}": n for (b, c, e), n in failed.items()})
 if a.compact:
     print("| | | " + " | ".join([shown(a.compact + "-x")[:-2]] + FAMILIES) + (" | 比 zio | 比最快的 |" if a.zh else " | to zio | to the fastest |"))
     print("|" + "---|" * (len(FAMILIES) + 5))
@@ -97,6 +102,7 @@ if a.compact:
                 r = ratio(b, c, us, es)
                 row.append("—" if r is None else f"{r:.2f}")
             print(f"| {c} | {({'st': '单核', 'mt': '多核'} if a.zh else {'st': 'one core', 'mt': 'all cores'})[m]} | " + " | ".join(row) + " |")
+    trouble()
     sys.exit()
 print(f"{len(a.logs)} logs, " + "; ".join(sorted({f'{m["cpu"][0]}, {m["cores"]} cores, Linux {m["kernel"]}' for m in machines.values()})))
 for b in ("sleep", "queue_ping_pong", "worker_pool"):
@@ -113,5 +119,4 @@ if a.against:
         for m in ("st", "mt"):
             rs = [ratio(b, c, f"{a.against}-{m}", rivals(b, m, f)) for f in fams]
             if any(rs): print(f"| {b} {c} | {m} | " + " | ".join(f"{r:.2f}" if r else "—" for r in rs) + " |")
-if wrong: print("\nWRONG CHECKSUMS:", wrong)
-if failed: print("\nno result:", {f"{b} {c} {e}": n for (b, c, e), n in failed.items()})
+trouble()

@@ -1,5 +1,6 @@
 ///| Counterpart of zio-benchmarks' `worker_pool`: `--num-producers` tasks put `--num-items` numbers into one queue of
-///| 256 places, `--num-consumers` tasks take them out and hash each `--work` times.
+///| 256 places, `--num-consumers` tasks take them out and hash each `--work` times. Without work the checksum is always 0,
+///| so what arrived is counted as well.
 
 import "aio"
 
@@ -27,11 +28,14 @@ fn producer(io : aio::Io, ch : Channel[UInt64], from : Int, to : Int, left : Ato
   }
 }
 
-fn consumer(io : aio::Io, ch : Channel[UInt64], times : Int) -> UInt64 {
+fn consumer(io : aio::Io, ch : Channel[UInt64], times : Int, arrived : AtomicInt) -> UInt64 {
   let mut acc = 0UL
+  let mut n = 0
   while io.take(ch) is Ok(Some(item)) {
     acc = acc ^ work(item, times)
+    n = n + 1
   }
+  let _ = arrived.fetch_add(n)
   acc
 }
 
@@ -48,12 +52,13 @@ fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
   let io = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=producers + consumers, cores=cores(args))?
   let ch : Channel[UInt64] = Channel::new(PLACES)
   let left = AtomicInt::new(producers)
+  let arrived = AtomicInt::new(0)
 
   let start = clock_monotonic_us()
   let sum = io.group(fn(g) -> Result[UInt64, aio::IoError] {
     let results : Array[aio::Future[UInt64]] = []
     for _ in 0..<consumers {
-      results.push(io.concurrent(g, fn() { consumer(io, ch, times) })?)
+      results.push(io.concurrent(g, fn() { consumer(io, ch, times, arrived) })?)
     }
     for p in 0..<producers {
       let from = p * items / producers
@@ -68,6 +73,9 @@ fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
   })?
   let took = clock_monotonic_us() - start
 
+  if arrived.load() != items {
+    panic("only " + arrived.load().to_string() + " items")
+  }
   let rate = items.to_int64() * 1000000L / took.max(1L)
   io_println(
     world,

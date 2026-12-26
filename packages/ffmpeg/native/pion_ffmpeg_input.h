@@ -501,11 +501,14 @@ static int32_t input_apply_decoders(reader_t *r, int final) {
         }
     }
     for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        AVStream *st = r->fmt->streams[i];
+        if (!final && st->codecpar->codec_type == AVMEDIA_TYPE_UNKNOWN) {
+            continue;
+        }
         int k = input_dec_rule(in, r->fmt, i);
         if (k < 0) {
             continue;
         }
-        AVStream *st = r->fmt->streams[i];
         const AVCodec *codec = in->dec_codec[k];
         if (codec->type != st->codecpar->codec_type) {
             const char *got = av_get_media_type_string(codec->type);
@@ -532,6 +535,14 @@ static const AVCodec *input_decoder_for(const reader_t *r, const AVStream *st) {
 }
 
 static int32_t input_decode_err(const reader_t *r, const AVStream *st, const AVCodec *codec, int32_t status) {
+    if (status == PION_FFMPEG_E_NOMEM || status == PION_FFMPEG_E_INPUT_CUT || status == PION_FFMPEG_E_LIMIT ||
+        status == PION_FFMPEG_E_STATE || status == PION_FFMPEG_E_NET_TIMEOUT || status == PION_FFMPEG_E_NET_CANCELLED ||
+        status == PION_FFMPEG_E_NET_NO_PROTOCOL || status == PION_FFMPEG_E_NET_NOT_ALLOWED ||
+        status == PION_FFMPEG_E_NET_UNVERIFIED || status == PION_FFMPEG_E_NET_UNGUARDED ||
+        status == PION_FFMPEG_E_FEED_TIMEOUT || status == PION_FFMPEG_E_FEED_FAILED ||
+        status == PION_FFMPEG_E_FEED_CLOSED || status == AVERROR(EIO) || status == AVERROR_EXIT) {
+        return status;
+    }
     if (r == NULL || r->orig_codecs == NULL || st == NULL || st->index < 0 || (unsigned)st->index >= r->n_orig_codecs) {
         return status;
     }

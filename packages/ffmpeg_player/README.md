@@ -152,7 +152,7 @@ First, once for each computer. FFmpeg's libraries have to be there to build and 
    there is no sound card here: it played in silence, in the same time
    ```
 
-   The last times are by the player's own clock; nobody recorded the sound. FFmpeg may write `Cannot load libcuda.so.1` before it: it looked for a card of NVIDIA, found none, and decodes without one.
+   The last times are by the player's own clock; nobody recorded the sound. FFmpeg may write `Cannot load libcuda.so.1` before it: it looked for a card of NVIDIA, found none, and decodes without one. On a Mac some pictures may be left out: the system may let a program sleep much longer than the 5 ms it asked for. A window does not sleep, it asks at each refresh of the screen.
 
 A program that ships its own FFmpeg, so that its users install nothing: see [Installing and licence](../ffmpeg/README.md#installing-and-licence) of `ffmpeg`.
 
@@ -179,7 +179,7 @@ A file and a film in memory are read by two threads, one for the pictures and on
 | System | Tried | Not tried |
 | --- | --- | --- |
 | Linux, x86-64 | The steps of [Start](#start), from an empty Debian 13 to the end of the film, without a sound card. CI runs the tests of the package on a pretended sound device | A real sound card |
-| macOS, arm64 | The same steps with an empty home folder, on GitHub's macOS 15, a virtual machine: up to 6 of 1253 pictures came too late | Bluetooth headphones |
+| macOS, arm64 | The same steps with an empty home folder. On a real Mac (M5 Pro, macOS 27) through its own speakers, with FFmpeg not from Homebrew, and on GitHub's macOS 15, a virtual machine: up to 18 of 1253 pictures were late. On the real Mac each of them fell into a wait of 5 ms that the system had made longer than 40 ms | Bluetooth headphones |
 | Windows, x86-64 | | Everything |
 
 The tests keep sound and pictures within 40 ms of each other for ten minutes of film, in time that is only counted. They cover jumps, changes of speed, gaps in the sound, sound that begins late or ends early, HLS and damaged films. Not tried: a film in 4K or HDR, hours of playing, a stream from a real server, and a real window.

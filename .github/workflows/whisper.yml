@@ -57,10 +57,12 @@ jobs:
           sh packages/whisper/engine/fetch.sh test voice
           wait $!
           ls -l whisper-libs/lib voice
-          # pionc takes the engine that pion.toml names: the same one.
-          awk -F '\t' -v t="$TARGET" '$1 == t { print "url = \"" $3 "\"\nsha256 = \"" $2 "\"" }' packages/whisper/engine/prebuilt.tsv >pinned
-          grep -qxFf <(sed -n 1p pinned) packages/whisper/pion.toml
-          grep -qxFf <(sed -n 2p pinned) packages/whisper/pion.toml
+          # pionc takes the engine that pion.toml names. It has to be the one of prebuilt.tsv, for each system but iOS.
+          cd packages/whisper
+          awk -F '\t' '
+            BEGIN { split("linux-x86_64 amd64_sysv linux-arm64 arm64 windows-x86_64 amd64_win android-arm64 android_arm64 macos-arm64 arm64_apple", n, " "); for (i = 1; i < 10; i += 2) name[n[i]] = n[i + 1] }
+            $1 in name { print "[prebuilt.default." name[$1] "]\nurl = \"" $3 "\"\nsha256 = \"" $2 "\"" }' engine/prebuilt.tsv >"$RUNNER_TEMP/pinned"
+          sed -n '/^\[prebuilt\./,/^sha256/p' pion.toml | diff "$RUNNER_TEMP/pinned" -
 
       - name: Start the C tests
         run: |

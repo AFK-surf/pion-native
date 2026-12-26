@@ -1,17 +1,18 @@
-// The second picture of each frame in a transition comes from a `Side`: a job and a decoder of its own, opened shortly
-// before and closed behind its last frame. An export waits for each of its pictures. What plays never does, nor lets a
+// The second picture of each frame in a transition, and the picture in the picture, come from a `Side`: a job and a decoder of
+// its own, opened shortly before and closed behind its last frame. An export waits for each of its pictures. What plays never does, nor lets a
 // side go before the sound or the first picture. What everything here keeps to:
-// - which frames, which pictures and how much of each is said once, in `edit.js` (`entersOf`, `besideOf`, `joinOf`);
-// - they are put together in two places only, `join_held` in C and `join.js`, by the same numbers, and before the images.
+// - which frames, which pictures and how much of each is said once, in `edit.js` (`entersOf`, `besideOf`, `joinOf`, `oversOf`);
+// - they are put together in two places only, `join_held` and `cover_held` in C and `join.js`, by the same numbers: first a
+//   transition, then the picture in the picture, then the images.
 
 import { Painter } from './card.js';
 import { FfmpegError, NO_PICTURE } from './ffmpeg.js';
-import { besideEdit, besideOf, entersOf, fadedTo, framesUntil, frameStartUs, jobParts, joinOf, videoFilters } from './edit.js';
+import { besideEdit, besideOf, entersOf, fadedTo, framesUntil, frameStartUs, jobParts, joinOf, oversOf, videoFilters } from './edit.js';
 import { canvasSpace, Joiner } from './join.js';
 import { framesOf, Timeline } from './timeline.js';
 import { jobInputs, Pump } from './transcode.js';
 
-/** The pictures of one stretch (see `besideOf`), in the numbers of the frames that they are for. */
+/** The pictures of one stretch (see `besideOf` and `oversOf`), in the numbers of the frames that they are for. */
 class Side {
   wanted = -1; // the last frame that was asked for
   number = -1; // up to which frame the picture that came last is shown
@@ -21,17 +22,16 @@ class Side {
   error = null;
 
   /** `keep`: takes on what the job gave last. With a `card` the pictures never go through the filters, and `paint` gives them. */
-  constructor(ff, { first, end, part }, { input, index, joined, edit, size, scaler, signal, bell, card = null, giveWay = null, keep = null }) {
-    const own = besideEdit(edit);
-    Object.assign(this, { ff, first, end, index, bell, keep, size, edit: own, stream: input.stream });
-    this.parts = jobParts(input.stream, { ...own, parts: [part] }, size, { scaler });
+  constructor(ff, { first, end, part, edit, size }, { input, index, joined, scaler, signal, bell, card = null, giveWay = null, keep = null }) {
+    Object.assign(this, { ff, first, end, index, bell, keep, size, edit, stream: input.stream });
+    this.parts = jobParts(input.stream, { ...edit, parts: [part] }, size, { scaler });
     this.isInside = input.decoder === null;
     this.job = ff.openJob(jobInputs([{ ...input, sound: false }]), null, {
       parts: this.parts, joined, video: true, audio: false, encodeOutside: true,
       width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
-      videoFilters: videoFilters(own, size, { fromNumber: first }), audioFilters: '',
+      videoFilters: videoFilters(edit, size, { fromNumber: first }), audioFilters: '',
     });
-    this.timeline = card && new Timeline({ parts: this.parts, edit: own, size, fromNumber: first });
+    this.timeline = card && new Timeline({ parts: this.parts, edit, size, fromNumber: first });
     this.painter = card && new Painter(card);
     const frameOf = framesOf(this.parts, size);
     this.pump = new Pump(ff, this.job, {
@@ -121,8 +121,8 @@ class Side {
 // cannot wait while a decoder comes from a key picture seconds before.
 const AHEAD_US = 1_000_000;
 const PLAY_AHEAD_US = 3_000_000;
-// At most the two of a cut.
-const MOST_OPEN = 2;
+// At most the two of a cut, and one that lies on them.
+const MOST_OPEN = 3;
 
 /**
  * All of them for a job. `inputs`, `ofPart` and `joined` are as `inputsOf` gives them; the `bell` rings when one has come.
@@ -137,9 +137,18 @@ export class Sides {
   constructor(ff, { inputs, ofPart, joined, stream, edit, size, signal, bell, fromNumber = 0, played = null }) {
     Object.assign(this, { ff, inputs, ofPart, joined, edit, size, signal, bell, played });
     this.enters = entersOf(edit, size).filter(({ end }) => end > fromNumber);
-    this.stretches = besideOf(edit, size, fromNumber);
-    this.number = this.enters.length === 0 ? null : Math.max(this.enters[0].first, fromNumber); // the frame that is joined next
+    const beside = besideEdit(edit);
+    this.whole = beside; // which has the fades of the whole alone
+    this.stretches = besideOf(edit, size, fromNumber).map((stretch) => ({ ...stretch, edit: beside, size }));
+    this.overs = oversOf(edit, size, fromNumber);
+    this.number = this.nextFrom(fromNumber); // the frame that is joined next
     this.joiner = played?.card ? new Joiner(size, canvasSpace(stream, joined)) : null;
+  }
+
+  /** The first frame from `number` on that is made of more than one picture, or null. */
+  nextFrom(number) {
+    const next = [...this.enters, ...this.overs].reduce((least, { first, end }) => (end > number ? Math.min(least, Math.max(first, number)) : least), Infinity);
+    return next === Infinity ? null : next;
   }
 
   /** Has the filters of `job` wait for the first of them. */
@@ -148,9 +157,9 @@ export class Sides {
     if (this.number !== null) job.join(null, null, this.number);
   }
 
-  /** Whether frame `number` is made of two pictures, or of one and a colour. */
+  /** Whether frame `number` is made of more than one picture, or of one and a colour. */
   isJoined(number) {
-    return this.enters.some(({ first, end }) => number >= first && number < end);
+    return [this.enters, this.overs].some((all) => all.some(({ first, end }) => number >= first && number < end));
   }
 
   /** Has the picture for frame `number` made; whether it is there. */
@@ -160,10 +169,10 @@ export class Sides {
     try {
       let side = this.open.get(stretch);
       if (side === undefined) {
-        const { ff, inputs, joined, edit, size, signal, bell, played } = this;
+        const { ff, inputs, joined, signal, bell, played } = this;
         const { card = null, scaler, giveWay = null } = played ?? {};
-        const keep = played !== null && card === null ? (job) => this.job.keep(job) : null;
-        side = new Side(ff, stretch, { input: inputs[index], index, joined, edit, size, scaler, signal, bell, card, giveWay, keep });
+        const keep = played !== null && card === null ? (job) => (stretch.how ? this.job.keepAbove(job) : this.job.keep(job)) : null;
+        side = new Side(ff, stretch, { input: inputs[index], index, joined, scaler, signal, bell, card, giveWay, keep });
         this.open.set(stretch, side);
       }
       return side.at(number);
@@ -193,22 +202,37 @@ export class Sides {
   /** Lets go of what only frames before `number` needed. */
   pass(number) {
     while (this.enters.length > 0 && this.enters[0].end <= number) this.enters.shift();
-    while (this.stretches.length > 0 && this.stretches[0].end <= number) this.leave(this.stretches.shift());
+    for (const all of [this.stretches, this.overs]) while (all.length > 0 && all[0].end <= number) this.leave(all.shift());
   }
 
   /** Opens what is needed soon, where the result is made or played up to `us`. */
   lookAhead(us) {
     const until = framesUntil(this.size, us + (this.played ? PLAY_AHEAD_US : AHEAD_US));
-    for (const stretch of this.stretches.slice(0, MOST_OPEN)) {
-      if (stretch.first <= until && !this.open.has(stretch) && this.open.size + this.closing.size < MOST_OPEN) this.at(stretch, stretch.first);
+    const most = this.overs.length > 0 ? MOST_OPEN : MOST_OPEN - 1;
+    for (const stretch of [...this.stretches.slice(0, 2), ...this.overs.slice(0, 2)].sort((a, b) => a.first - b.first)) {
+      if (stretch.first <= until && !this.open.has(stretch) && this.open.size + this.closing.size < most) this.at(stretch, stretch.first);
     }
   }
 
-  /** `{ how, side }` for frame `number`, `how` as `joinOf` gives it: null where it is shown alone. `side` is null for a colour. Null while it is waited for. */
+  /**
+   * `{ how, side, over, light }` for frame `number`, `how` as `joinOf` gives it: null where there is no transition. `side` is null
+   * for a colour. `over` is what lies on it, or null, and that has as much `light` as a fade of the whole leaves. Null while one
+   * of them is waited for.
+   */
   take(number) {
-    const taken = this.find(number);
-    this.isWaiting = taken === null;
-    return taken;
+    const [joined, over] = [this.find(number), this.findOver(number)]; // both, so that both are made meanwhile
+    this.isWaiting = joined === null || over === undefined;
+    return this.isWaiting ? null : { ...joined, over, light: over && fadedTo(this.whole, this.size, number) };
+  }
+
+  /** The picture that lies on frame `number`: null for none, undefined while it is waited for. */
+  findOver(number) {
+    const [stretch] = this.overs;
+    if (stretch === undefined || number < stretch.first) return null;
+    const isThere = this.at(stretch, number);
+    if (!isThere && !stretch.isLost && (this.played === null || this.played.isPatient(number))) return undefined;
+    const side = this.open.get(stretch) ?? null;
+    return isThere || side?.isKept ? Object.assign(side, { isThere, how: stretch.how }) : null;
   }
 
   find(number) {
@@ -228,44 +252,46 @@ export class Sides {
   /** After frame `number`: has the one for the next made. */
   goOn(number) {
     this.pass(number + 1);
-    const [stretch] = this.stretches;
-    if (stretch !== undefined && this.isJoined(number + 1)) this.at(stretch, number + 1);
+    for (const [stretch] of [this.stretches, this.overs]) {
+      if (stretch !== undefined && number + 1 >= stretch.first) this.at(stretch, number + 1);
+    }
   }
 
-  /** Joins the picture that waits in the filters of the job with the other one of its frame; false while that is not there. */
+  /** Joins the picture that waits in the filters of the job with the others of its frame; false while they are not there. */
   join() {
     const { number, job } = this;
     const taken = this.take(number);
     if (taken === null) return false;
-    const { how, side } = taken;
-    const [enter, another] = this.enters;
-    const next = number + 1 < enter.end ? number + 1 : (another?.first ?? null);
-    // The job keeps the one before for as long as the frames follow each other.
+    const { how, side, over, light } = taken;
+    const next = this.nextFrom(number + 1);
+    if (over !== null) job.cover(over.isThere ? over.job : null, { ...over.how, light });
+    // The job keeps those before for as long as the frames follow each other.
     job.join(side?.isThere ? side.job : null, how, next);
-    if (side !== null) side.isKept = this.played !== null;
+    for (const one of [side, over]) if (one !== null) one.isKept = this.played !== null;
     this.number = next;
     this.goOn(number);
     return true;
   }
 
-  /** Frame `number` by the graphics card, of which `paint` draws what is played; null while the other picture is not there. */
+  /** Frame `number` by the graphics card, of which `paint` draws what is played; null while another picture of it is not there. */
   draw(number, paint) {
     this.pass(number);
     const taken = this.take(number);
     if (taken === null) return null;
-    const { how, side } = taken;
-    const picture = paint();
-    if (how === null) return picture;
-    let beside = null;
-    try {
-      beside = side?.paint(number) ?? null;
-    } catch (error) {
-      picture.close();
-      throw error;
-    }
-    const joined = this.joiner.join(picture, beside, how);
+    const { how, side, over, light } = taken;
+    let picture = paint();
+    const besides = (one) => {
+      try {
+        return one?.paint(number) ?? null;
+      } catch (error) {
+        picture.close();
+        throw error;
+      }
+    };
+    if (how !== null) picture = this.joiner.join(picture, besides(side), how);
+    if (over !== null) picture = this.joiner.cover(picture, besides(over), { ...over.how, light });
     this.goOn(number);
-    return joined;
+    return picture;
   }
 
   async close() {

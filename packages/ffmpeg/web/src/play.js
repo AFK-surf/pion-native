@@ -1,7 +1,7 @@
 // The making of what plays: an export's pictures and sound, only that they go to the page and no file.
 
 import { cardFor, Painter } from './card.js';
-import { audioFilters, besideOf, entering, frameNumberAt, frameStartUs, jobParts, SOUND_RATE, videoFilters } from './edit.js';
+import { audioFilters, besideOf, frameNumberAt, frameStartUs, jobParts, layered, oversOf, SOUND_RATE, videoFilters } from './edit.js';
 import { mixFor } from './mix.js';
 import { AHEAD_US, APART_US, Pace } from './pace.js';
 import { toPicture } from './preview.js';
@@ -31,8 +31,8 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
   const parts = jobParts((part) => inputs[ofPart(part)].stream, edit, size, { fromUs, scaler: SCALER, input: ofPart });
   const isOutside = inputs[parts[0].input].decoder !== null;
   // All of it or nothing: what the card cannot do of one file goes through the filters, and so does the rest. Of a transition
-  // that began before `fromNumber`, one file may be there only beside what is played.
-  const beside = stream === null ? [] : besideOf(edit, size, fromNumber).map(({ part }) => ofPart(part));
+  // that began before `fromNumber`, one file may be there only beside what is played, and so may one that lies on it.
+  const beside = stream === null ? [] : [...besideOf(edit, size, fromNumber), ...oversOf(edit, size, fromNumber)].map(({ part }) => ofPart(part));
   const used = [...new Set([...parts.map((part) => part.input), ...beside])].map((i) => inputs[i]);
   const isDrawn = prefer.draw !== 'ffmpeg' && used.every((one) => one.decoder !== null && cardFor(one.stream, prefer) !== null);
   const card = isDrawn ? cardFor(used[0].stream, prefer) : null;
@@ -179,7 +179,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
   const pump = new Pump(ff, job, { inputs, parts, fps: size.fpsNum / size.fpsDen, signal, move, pace, timeline, card });
   playhead.bell = pump.bell;
   try {
-    if (stream !== null && entering(edit)) {
+    if (stream !== null && layered(edit)) {
       sides = new Sides(ff, { inputs, ofPart, joined, stream, edit, size, signal, bell: pump.bell, fromNumber, played: { card, scaler: SCALER, giveWay, isPatient } });
       if (card === null) sides.begin(job);
     }

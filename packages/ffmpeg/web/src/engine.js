@@ -502,8 +502,8 @@ class Reel extends Media {
   }
 
   given(edit) {
-    const { parts } = checked(() => complete(edit, this.durationUs));
-    for (const { file } of parts) {
+    const { parts, over } = checked(() => complete(edit, this.durationUs));
+    for (const { file } of [...parts, ...(over ?? [])]) {
       if (this.files.get(file).closing !== null) throw new EngineError({ reason: 'closed', message: `file ${file}: The file is closed.`, file });
     }
     if ((edit.canvas ?? null) !== null) return edit;
@@ -517,8 +517,8 @@ class Reel extends Media {
     return parts.some(({ file }) => this.files.get(file).hasSound());
   }
 
-  uses(media, { parts }) {
-    return media === this || parts.some(({ file }) => this.files.get(file) === media);
+  uses(media, { parts, over }) {
+    return media === this || [...parts, ...(over ?? [])].some(({ file }) => this.files.get(file) === media);
   }
 
   /** Also for files that are closed, since their lengths are known. */

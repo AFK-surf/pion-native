@@ -6,7 +6,7 @@ import { isWholeFile, planCopy, soundStays } from './copy.js';
 import { COPY, CUT_SHORT, EOF, FfmpegError, INVALID_DATA, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
 import { loadFfmpeg } from './load.js';
 import { openOutput } from './files.js';
-import { besideAt, besideEdit, canvasOf, complete, editedSize, fadedTo, fitInside, joinOf, outputRate, shownAt } from './edit.js';
+import { besideAt, besideEdit, canvasOf, complete, editedSize, fadedTo, fitInside, joinOf, outputRate, overAt, shownAt } from './edit.js';
 import { decoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder } from './codecs.js';
 import { makeGif } from './gif.js';
 import { canvasSpace, Joiner } from './join.js';
@@ -141,7 +141,7 @@ async function lengthOf(ff, blob, signal) {
 /** The files that a call is about: one, or those that are joined. */
 const sourcesOf = (file) => file.files ?? [file];
 /** Those of them that its edit takes something of: the others may be closed meanwhile. */
-const takenBy = ({ file, edit }) => (file.files && edit?.parts ? file.files.filter(({ number }) => edit.parts.some((part) => part.file === number)) : sourcesOf(file));
+const takenBy = ({ file, edit }) => (file.files && edit?.parts ? file.files.filter(({ number }) => [...edit.parts, ...(edit.over ?? [])].some((part) => part.file === number)) : sourcesOf(file));
 const durations = (file) => (file.files ? Object.fromEntries(file.files.map(({ number, info }) => [number, info.durationUs])) : file.info.durationUs);
 
 const letGo = (opening) => opening?.then((p) => p.close(), () => {});
@@ -184,29 +184,39 @@ async function picture(file, use, { atUs, edit, maxWidth, maxHeight, near, signa
   const shown = shownAt(all, size, atUs);
   const of = (what) => single(file, { near, size, signal, ...what });
   const beside = use === 'frames' ? besideAt(all, size, shown.number, ({ file: number }) => sources.find((one) => file.files === undefined || one.number === number).info.durationUs) : null;
-  if (beside === null) return of({ use, edit: all, shown });
-  // In a transition: two pictures at once, each by a Preview of its own, or the two would undo what the other has ready.
-  const [played, other] = await Promise.allSettled([
+  const over = use === 'frames' ? overAt(all, size, shown.number) : null;
+  if (beside === null && over === null) return of({ use, edit: all, shown });
+  // All at once, each by a Preview of its own, or they would undo what the others have ready.
+  const made = await Promise.allSettled([
     of({ use, edit: all, shown }),
-    beside.shown === null ? null : of({ use: 'frames beside', edit: besideEdit(all), shown: beside.shown }),
+    beside === null || beside.shown === null ? null : of({ use: 'frames beside', edit: besideEdit(all), shown: beside.shown }),
+    over && of({ use: 'frames over', edit: over.edit, size: over.size, shown: over.shown }),
   ]);
-  const failed = [played, other].find(({ status }) => status === 'rejected');
-  if (failed !== undefined || played.value === null) {
-    played.value?.close();
-    other.value?.close();
+  const failed = made.find(({ status }) => status === 'rejected');
+  const [played, other, above] = made.map(({ value = null }) => value);
+  if (failed !== undefined || played === null) {
+    for (const one of [played, other, above]) one?.close();
     if (failed !== undefined) throw failed.reason;
     return null;
   }
-  if (beside.shown !== null && other.value === null) return played.value;
-  const how = joinOf(beside.enter, shown.number, size, fadedTo(all, size, shown.number));
-  return new Joiner(size, canvasSpace(streams[video], all.canvas !== null)).join(played.value, other.value, how);
+  const joiner = new Joiner(size, canvasSpace(streams[video], all.canvas !== null));
+  let done = played;
+  try {
+    if (beside !== null && (beside.shown === null || other !== null)) {
+      done = joiner.join(done, other, joinOf(beside.enter, shown.number, size, fadedTo(all, size, shown.number)));
+    }
+  } catch (error) {
+    above?.close();
+    throw error;
+  }
+  return above === null ? done : joiner.cover(done, above, { ...over.how, light: fadedTo(besideEdit(all), size, shown.number) });
 }
 
 /** One picture of one file: `shown` as `shownAt` gives it, for that `use`. */
 function single(file, { use, edit, size, shown, near, signal }) {
   const source = sourcesOf(file).find((one) => file.files === undefined || one.number === shown.part.file);
   const { media } = source;
-  const isBeside = use === 'frames beside';
+  const isBeside = use === 'frames beside' || use === 'frames over';
   const joined = edit.canvas !== null;
   if (joined) use += ' joined';
   if (!open.has(media)) open.set(media, {});
@@ -226,7 +236,7 @@ function single(file, { use, edit, size, shown, near, signal }) {
     };
     const opening = (m[use] ??= ffmpeg().then(async (ff) => {
       const preview = await Preview.open(ff, source, { joined, prefer: file.prefer });
-      // Transitions are short: once nobody looks at one, all that was for it goes.
+      // Once nobody looks at a transition, or at what lies on a picture, all that was for it goes.
       return Object.assign(preview, { onRest: isBeside ? letGoOf : () => closeAlone(media) });
     }));
     try {

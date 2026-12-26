@@ -160,12 +160,31 @@ is a cut. The first part cannot have one.
 - `frame`, `play` and `export` show them, `thumbnails` do not. A device too slow for two pictures at a time shows an older
   one of the second, or none, and the sound goes on; an export waits for each. It is never a copy (`plan` says `transition`).
 
+**A picture in the picture**: `over` in an edit is a list of pieces of files that lie on the video, one after the other:
+
+| Field | Values |
+| --- | --- |
+| `file`, `startUs`, `endUs`, `speed` | as in `parts`. `file` may be left out where there is only one |
+| `atUs` | when it begins, in the time of the edited video |
+| `box` | `{ x, y, width, height }`, where it lies, in shares of the result, inside of it. The piece is cut to that shape around its middle |
+| `radius` | of its corners, in shares of the shorter side of the box: 0 (as without it) to 0.5 |
+| `opacity` | 0 to 1 (as without it) |
+| `look`, `zoom`, `center`, `tilt` and the others that a part can have | of the piece alone. What is left out changes nothing, whatever the edit has |
+
+- **It changes neither how long the video is nor its sound**: what goes on beyond the end is cut off there, and the piece is
+  silent. Two at the same time are a `bad-edit`.
+- It lies on top of transitions and under the images of an export (`overlays`). The fades of the whole video darken it too; `rotate` and `flip` of the whole
+  do not turn it.
+- `frame`, `play` and `export` show it, `thumbnails` do not. As with a transition, a device too slow for two pictures at a time
+  shows an older one, or none, and the sound goes on; an export waits for each. It is never a copy (`plan` says `over`).
+- `overBox(box, { width, height })` in `src/edit.js` says which pixels of the result it covers.
+
 **Errors** are `EngineError`s with a `reason`: `cancelled`, `closed` (the file or the engine), `busy` (an export is
 not done yet), `not-a-video`, `no-decoder`, `no-picture` (the file has none, or none that is whole), `no-sound` (likewise), `bad-edit`,
 `no-space`, `file-gone`, `incomplete` (see below), `out-of-memory`, `failed`. An edit with a field, a number or a type that is not in the
 tables is a `bad-edit`; nothing is guessed.
 
-**A GIF** shows everything an MP4 of the edit would, transitions too, without the sound (`sounds` may be given and are left out), and begins
+**A GIF** shows everything an MP4 of the edit would, transitions and pictures in the picture too, without the sound (`sounds` may be given and are left out), and begins
 anew for ever. `longSide` is that of the picture, 16 to 1080, 480 where it is left out; none gets larger than the edited video. `fps` is 1 to 50, or
 12. `shortSide`, `videoBitRate` and `copy` belong to an MP4 and are a `bad-edit` here, as `longSide` and `fps` are there; `FORMATS` in
 `src/engine.js` lists what this engine can make. `encodedBy` is always `ffmpeg` and `copied` false. How large a GIF gets depends on what

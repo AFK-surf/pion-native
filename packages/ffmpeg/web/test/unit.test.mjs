@@ -12,7 +12,7 @@ import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, encoderFor, h264SpsIn
 import { COPY, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { copyPictures, transcode } from '../src/transcode.js';
-import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, entersOf, fadedTo, framesUntil, gifSize, isSeen, jobParts, joinOf, LOOKS, overlayBox, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, uprightSize, videoFilters, withPicture } from '../src/edit.js';
+import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, entersOf, fadedTo, framesUntil, gifSize, isSeen, jobParts, joinOf, LOOKS, overAt, overBox, overlayBox, oversOf, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, uprightSize, videoFilters, withPicture } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { heard, Mix, mixFor } from '../src/mix.js';
 import { Pace } from '../src/pace.js';
@@ -1927,4 +1927,59 @@ test('SoundEncoder fails cleanly with outside=audio-encode on all four fault mod
       enc.close();
     }
   }
+});
+
+const PIECE = { startUs: 0, endUs: S, atUs: S, box: { x: 0.5, y: 0.1, width: 0.4, height: 0.4 } };
+const lying = (over, edit = {}) => complete({ over, ...edit }, 10 * S);
+
+test('a picture in the picture that cannot be is refused, and what it leaves out changes nothing', () => {
+  const [{ box }, bare] = [PIECE, (({ box, ...rest }) => rest)(PIECE)];
+  for (const [over, name] of [
+    [{}, 'over'], ['all', 'over'], [[null], 'over[0]'], [[1], 'over[0]'], [[{}], 'over[0]'], [[bare], 'over[0].box'], [[{ ...PIECE, box: null }], 'over[0].box'],
+    [[{ ...PIECE, startUs: NaN }], 'over[0]'], [[{ ...PIECE, endUs: 0 }], 'over[0]'], [[{ ...PIECE, startUs: 11 * S, endUs: 12 * S }], 'over[0]'],
+    [[{ ...PIECE, atUs: -1 }], 'over[0].atUs'], [[{ ...PIECE, atUs: '1' }], 'over[0].atUs'], [[{ ...PIECE, atUs: Infinity }], 'over[0].atUs'], [[{ ...PIECE, atUs: undefined }], 'over[0].atUs'],
+    ...[{ x: -0.1 }, { x: 0.7 }, { width: 0 }, { width: NaN }, { height: 1 }, { y: '0' }, { z: 1 }].map((off) => [[{ ...PIECE, box: { ...box, ...off } }], 'over[0].box']),
+    ...[-0.1, 0.51, NaN, '0'].map((radius) => [[{ ...PIECE, radius }], 'over[0].radius']), ...[-0.1, 1.1, NaN, true].map((opacity) => [[{ ...PIECE, opacity }], 'over[0].opacity']),
+    [[{ ...PIECE, speed: 0 }], 'over[0].speed'], [[{ ...PIECE, file: 1 }], 'over[0].file'], [[{ ...PIECE, zoom: 99 }], 'over[0].zoom'], [[{ ...PIECE, look: 'toString' }], 'over[0].look'],
+    [[{ ...PIECE, fadeInUs: 1 }], 'over[0].fadeInUs'], [[{ ...PIECE, enter: null }], 'over[0].enter'], [[{ ...PIECE, fit: 'whole' }], 'over[0].fit'],
+    [[PIECE, { ...PIECE, atUs: 1.9 * S }], 'over'], [[{ ...PIECE, speed: 0.5 }, { ...PIECE, atUs: 2.5 * S }], 'over'],
+  ]) assert.throws(() => lying(over), { name: 'RangeError', message: `edit.${name} is not possible` }, JSON.stringify(over));
+  assert.equal(lying([]).over, null);
+  assert.equal(lying(null).over, null);
+  const [first, second] = lying([{ ...PIECE, atUs: 2 * S, endUs: 99 * S }, PIECE], { zoom: 2, look: 'warm' }).over;
+  assert.deepEqual([first.atUs, second.atUs, second.endUs], [S, 2 * S, 10 * S]); // in their order, and no longer than the file
+  assert.deepEqual([first.zoom, first.look, first.radius, first.opacity, first.speed], [1, 'none', 0, 1, 1]);
+  const joined = (file) => complete({ canvas: { width: 320, height: 180, fps: 25 }, parts: [{ file: 1, startUs: 0, endUs: S }], over: [{ ...PIECE, file }] }, { 1: 2 * S, 7: 0.5 * S });
+  assert.deepEqual([joined(7).over[0].file, joined(7).over[0].endUs], [7, 0.5 * S]);
+  for (const file of [2, undefined, '7']) assert.throws(() => joined(file), { name: 'RangeError', message: 'edit.over[0].file is not possible' });
+});
+
+test('a picture in the picture has even places and sizes, all of it inside', () => {
+  const size = { width: 1920, height: 1080 };
+  assert.deepEqual(overBox({ x: 0, y: 0, width: 1, height: 1 }, size), { left: 0, top: 0, width: 1920, height: 1080 });
+  assert.deepEqual(overBox({ x: 0.6, y: 0.1, width: 0.35, height: 0.5 }, { width: 320, height: 180 }), { left: 192, top: 18, width: 112, height: 90 });
+  for (let i = 0; i < 500; i++) {
+    const [x, y] = [(i * 0.37) % 1, (i * 0.73) % 1];
+    const { left, top, width, height } = overBox({ x, y, width: Math.max(1e-6, (1 - x) * ((i % 7) / 6)), height: 1 - y }, { width: 322, height: 182 });
+    assert.ok([left, top, width, height].every((n) => n % 2 === 0) && width >= 2 && height >= 2 && left >= 0 && top >= 0 && left + width <= 322 && top + height <= 182, `${i}`);
+    assert.equal(top + height, 182);
+  }
+});
+
+test('a picture in the picture lies on the frames that begin while it is there, and has their moments', () => {
+  const size = { width: 320, height: 180, fpsNum: 25, fpsDen: 1 };
+  const places = (over, edit, from) => oversOf(lying(over, edit), size, from).map(({ first, end, part }) => [first, end, part.startUs, part.endUs]);
+  assert.deepEqual(places([PIECE]), [[25, 50, 0, S]]);
+  assert.deepEqual(places([PIECE], {}, 30), [[30, 50, 0.2 * S, S]]);
+  assert.deepEqual(places([PIECE], {}, 50), []);
+  assert.deepEqual(places([{ ...PIECE, speed: 2 }]), [[25, 38, 0, 1.04 * S]]);
+  assert.deepEqual(places([PIECE], { parts: [{ startUs: 0, endUs: 1.5 * S }] }), [[25, 38, 0, 0.52 * S]]); // cut off with the film
+  assert.deepEqual(places([PIECE], { parts: [{ startUs: 0, endUs: 0.5 * S }] }), []);
+  assert.deepEqual(places([PIECE, { ...PIECE, atUs: 2 * S }]), [[25, 50, 0, S], [50, 75, 0, S]]); // no frame has both, or none
+  const edit = lying([{ ...PIECE, startUs: 4 * S, endUs: 5 * S, radius: 0.5, opacity: 0.5 }]);
+  assert.equal(overAt(edit, size, 24), null);
+  assert.equal(overAt(edit, size, 50), null);
+  assert.deepEqual([25, 49].map((n) => Math.floor((overAt(edit, size, n).shown.us - 4 * S) / 40_000)), [0, 24]);
+  assert.deepEqual(overAt(edit, size, 30).how, { box: { left: 160, top: 18, width: 128, height: 72 }, radius: 36, opacity: 0.5 });
+  assert.equal(picturesStay({ width: 320, height: 180 }, lying([PIECE])), false);
 });

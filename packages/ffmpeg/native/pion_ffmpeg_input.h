@@ -104,7 +104,17 @@ struct input {
     const char *name[INPUT_MOST], *value[INPUT_MOST];
     int n;
     int channels;      // 0: not given
+    int copied;        // for a copy, which can keep what is whole: `keep_cut`
+    int keep_cut;
 };
+
+// It is for a copy, which with `keep_cut` takes data that ends within a picture as well.
+static void input_copied(input_t *in, int keep_cut) {
+    if (in != NULL) {
+        in->copied = 1;
+        in->keep_cut = keep_cut;
+    }
+}
 
 static input_t *input_keep(input_t *in) {
     if (in != NULL) {
@@ -429,8 +439,8 @@ static int input_options(const reader_t *r, AVDictionary **opts) {
 static int32_t input_cut(const reader_t *r, int64_t rest) {
     const char *what = input_is_pcm(r->fmt->iformat) ? "sample of all channels" : "picture";
     return rest == 0 ? bsf_says(PION_FFMPEG_E_INPUT_CUT, "the input is empty: there is not one %s", what)
-                     : bsf_says(PION_FFMPEG_E_INPUT_CUT, "the input ends within a %s: %" PRId64 " bytes are left, and each takes %" PRId64, what,
-                                rest, r->unit);
+                     : bsf_says(PION_FFMPEG_E_INPUT_CUT, "the input ends within a %s: %" PRId64 " bytes are left, and each takes %" PRId64 "%s",
+                                what, rest, r->unit, r->input != NULL && r->input->copied ? CUT_KEEP : "");
 }
 
 // Once the input is open. `left` are the options that FFmpeg had no use for.
@@ -455,7 +465,7 @@ static int32_t input_opened(reader_t *r, const AVDictionary *left) {
     // With data that only goes forward nobody knows yet how much it is: see input_read.
     if (r->unit > 0 && r->fmt->pb != NULL && (r->fmt->pb->seekable & AVIO_SEEKABLE_NORMAL) != 0) {
         int64_t size = avio_size(r->fmt->pb), skip = r->fmt->skip_initial_bytes;
-        if (size >= 0 && (size <= skip || (size - skip) % r->unit != 0)) {
+        if (size >= 0 && (size <= skip || ((size - skip) % r->unit != 0 && (in == NULL || !in->keep_cut)))) {
             return input_cut(r, size <= skip ? 0 : (size - skip) % r->unit);
         }
         r->units = 1;

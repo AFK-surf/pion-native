@@ -278,6 +278,10 @@ while true {
   }
 }
 m.close()?
+
+// A recording that broke off (a crash, an empty battery): what can be read of it, in a whole file
+let saved = ffmpeg::remux_keep_cut("saved.mp4", [ffmpeg::clip("broken.mkv")])?
+let is_short = saved.cut // its end is missing
 ```
 
 With streams of other files beside those of the clips:
@@ -572,6 +576,28 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **Refused**: raw H.264 and AVI with B-frames, whose packets have no times (`COPY_NO_TIMES`); part of a FLAC stream in a `.flac` file, whose frames are numbered (`COPY_CONTAINER`: use `.mka` or `.mp4`); a file whose streams lie so far apart that more than 64 MiB would have to wait in memory for the end of the picture (`Limit`; the file itself may be fine).
 - **Index of an MP4**: at the end, as FFmpeg does by default, so a web page has to ask for the end of the file before it can play. `index_first` puts it at the beginning: the file is then written twice, the second time in the last `step`, which can take as long as copying it (a `close` stops that too). MP4 and MOV only (`COPY_MP4_ONLY`).
 
+### Files that break off (`INPUT_CUT`, `keep_cut`)
+
+A program crashed while it recorded, a battery ran out, a download ended early: the file lacks its end. FFmpeg takes that place for the end of the film and says nothing. Here all three ways to read it say `Other(INPUT_CUT)`:
+
+- **`Reader`** first gives every picture and all sound that is whole, then `INPUT_CUT` in place of `None`, and again at each further call. After a `seek` back it reads on as before. A packet that is only half there is left out: FFmpeg would decode it to a damaged picture.
+- **`remux` and `Remuxer`** fail with `INPUT_CUT` and write nothing; `message()` says which clip or track it is.
+- **`remux_keep_cut`**, or `Remuxer::create(.., keep_cut=true)`, copies up to the last whole packet and finishes the file as ever. `Remuxed.cut` and `CopyProgress.cut` then say that something is missing. Chapters behind that place are left out. Of joined clips each goes as far as it can, and the next one follows.
+- **Only what is needed counts**: a clip that ends before that place is copied without an error, and so is the sound alone when only pictures are missing.
+- **`Transcoder` and `transcode`** do not tell it: compare `copied_us` with `total_us`.
+
+| Format | When it is known |
+| --- | --- |
+| MP4, MOV with the index at the beginning (`index_first`), Matroska and WebM that say how long they are | Always |
+| MP4 and MOV in fragments | When it breaks off within the data of a fragment. Between two fragments, or within the description of the next one, it looks like a whole file; in the latter case FFmpeg 9.1 may not open it at all (`InvalidData`) |
+| AVI, FLV | When it breaks off within a packet |
+| Raw pictures and samples (`raw_video`, `raw_audio`) | When it breaks off within a picture or sample |
+| MPEG-TS, Matroska written as it was recorded (no length in it), MP3, AAC, FLAC, Ogg, WAV | Never: it looks like a shorter film that is whole |
+
+An MP4 or MOV with its index at the end, which is the usual place, cannot be opened at all once that is lost, and `keep_cut` cannot help. For recordings that must outlive a crash, write Matroska, or MP4 in fragments (`movflags=+frag_keyframe`).
+
+With an address (`Remuxer::open_url`) there is no `keep_cut`: a film that is broken off on the server fails the `step` like a connection that breaks ([below](#copying-what-an-address-gives-remuxeropen_url)), and `stop` keeps what came. It is read forward only, so there Matroska is one that nobody can tell.
+
 ### Copying what an address gives (`Remuxer::open_url`)
 
 - **One input**, asked once and read as it comes: no joining, no `Clip` and no `Track`. It goes to a file or into an `Outlet` (`CopyTo`). What holds for `Reader::open_url` holds here: whose addresses to trust, `network`, the errors.
@@ -693,7 +719,7 @@ let row = ffmpeg::Reader::open("shot%04d.png", ffmpeg::ReadOptions::{ ..ffmpeg::
 ```
 
 - **Without a header** (`rawvideo` and the bare PCM formats) size, pixel format and frame rate, or sample rate and channels, have to be given: FFmpeg would take 25 pictures a second or 44,100 Hz without a word, here it is `INPUT_OPTION`. Rows are read without a gap between them. What is wrong but fits the length cannot be found: such data has nothing to compare it with.
-- **Data that is not whole** is an error, `INPUT_CUT`, where FFmpeg makes a short packet of the rest: of a file, bytes or a `Feed`, whose length is known, when it is opened; of `Parts` or a pipe only at the end, behind all pictures and samples that are whole.
+- **Data that is not whole** is an error, `INPUT_CUT`, where FFmpeg makes a short packet of the rest: of a file, bytes or a `Feed`, whose length is known, when it is opened; of `Parts` or a pipe only at the end, behind all pictures and samples that are whole. A copy with `keep_cut` takes it all the same, up to the last whole one.
 - **Every option is checked before anything is opened**: one that no format has, that this format does not have, that is there twice or cannot have that value is `INPUT_OPTION`; a format this FFmpeg does not have, or that cannot read from this source, `INPUT_FORMAT`. All are `Other`, and `message()` names the option.
 - **Numbered pictures** go from the first number, which has to be within `start_number` and the four behind it (`start_number_range`), up to the next one that is missing: a gap in the row is its end. A picture that is there when the row is counted and gone when its turn comes is an error. No `glob`, and no times by the date of the files (`ts_from_file`).
 - **With `open_url` of `Reader` and `Remuxer`** each option has one place: what is about the data goes into `input`, what is about the connection into `network(options=..)`, which are the options of the protocol, those of RTSP, and how a playlist is fetched (`http_persistent`, `allowed_extensions`). In the wrong place it is an error that names the right one, and what is refused below is refused there too. The formats `rtsp`, `rtp` and `sdp` come from the address, never from `input`.
@@ -978,6 +1004,10 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.24.0 | `Reader` ended with `None` where an MP4, MOV, Matroska, AVI or FLV file breaks off, sometimes behind a damaged picture | It ends with `Err(Other(INPUT_CUT))`, behind everything that is whole ([which files](#files-that-break-off-input_cut-keep_cut)) | To take it for the end as before, treat that error like `None` |
+| 0.24.0 | `picture_at` gave `None` behind the place where such a file breaks off | `Err(Other(INPUT_CUT))` | The same |
+| 0.24.0 | `remux` and `Remuxer` made a shorter film of such a file and called it a success, with half a packet at its end | They fail with `INPUT_CUT` and write nothing | To keep what is there: `remux_keep_cut`, or `Remuxer::create(.., keep_cut=true)`, which also say that something is missing |
+| 0.24.0 | `Remuxer::open_url` ended with `done` where an MP4, MOV, AVI or FLV file on the server is itself broken off | `step` fails with `INPUT_CUT` | `stop`, then `step` until `done`, keeps what came, as after a connection that breaks |
 | 0.21.1 | An indexed constant-rate video with a few uneven frame intervals (such as at splice seams) could report a multiple of its true frame rate (60, 120 or 240 fps instead of 30) | When `av_guess_frame_rate` exceeds `avg_frame_rate` by more than 25% on a stream with a full packet index and at least 90% of intervals lie within ±10% of the median, `Reader::info` and frame durations report the inverse mean of those intervals (genuine variable-rate clips and unindexed streams stay unchanged) | Nothing |
 | 0.20.0 | `Remuxer` left out pictures without a word where the clock of an MPEG-TS file was set back by less than a second, to before the clip began, between two keyframes: all of them up to the next keyframe | They are all there. Files whose clock only goes forward are copied as before | Nothing |
 | 0.19.0 | Copying from Matroska into Matroska left the attached files (fonts) out | They go along with `Streams::All`, so the new file is larger by them, and has more streams | Nothing. Without them: `Streams::Only` with the streams wanted |

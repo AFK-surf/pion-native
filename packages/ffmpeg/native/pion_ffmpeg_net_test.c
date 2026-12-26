@@ -431,6 +431,22 @@ static void *serve(void *arg) {
                 hang(c.fd);
             }
             av_free(file);
+        } else if (strcmp(path, "/broken.any") == 0) { // what the server has is broken off: it knows of no more
+            pthread_mutex_lock(&g_file.lock);
+            int64_t len = g_file.some, at = range == NULL ? 0 : strtoll(range + 13, NULL, 10);
+            uint8_t *file = av_memdup(g_file.data, (size_t)len);
+            pthread_mutex_unlock(&g_file.lock);
+            if (at >= len) {
+                snprintf(a, sizeof(a), "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%lld\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", (long long)len);
+                say(c.fd, a);
+            } else {
+                snprintf(a, sizeof(a), "HTTP/1.1 %s\r\nAccept-Ranges: bytes\r\nContent-Length: %lld\r\nContent-Range: bytes %lld-%lld/%lld\r\nConnection: close\r\n\r\n",
+                         range == NULL ? "200 OK" : "206 Partial Content", (long long)(len - at), (long long)at, (long long)len - 1, (long long)len);
+                if (file != NULL && say(c.fd, a) == 0) {
+                    send_all(c.fd, file + at, len - at);
+                }
+            }
+            av_free(file);
         } else if (strcmp(path, "/garbage") == 0) {
             say(c.fd, "\xff\xfe\r\n\r\n$$$$\r\nContent-Length: -5\r\n\r\nnothing at all");
         } else {
@@ -1456,12 +1472,17 @@ static int32_t copy_from(int64_t m, const char *from, const char *protocols, con
     return pion_ffmpeg_remux_add_url(m, from, (int64_t)strlen(from), p.text, p.len, timeout_ms, cancel);
 }
 
-static int32_t copy_all(int64_t m, int64_t *info) {
-    int32_t rc = pion_ffmpeg_remux_start(m);
-    while (rc == 0 && (rc = pion_ffmpeg_remux_step(m, 1000, info)) == 1) {
-        rc = 0;
+static int32_t copy_rest(int64_t m, int64_t *info) {
+    int32_t rc = 1;
+    while (rc == 1) {
+        rc = pion_ffmpeg_remux_step(m, 1000, info);
     }
     return rc;
+}
+
+static int32_t copy_all(int64_t m, int64_t *info) {
+    int32_t rc = pion_ffmpeg_remux_start(m);
+    return rc == 0 ? copy_rest(m, info) : rc;
 }
 
 // Pictures from `*first` on, each the next one of the film, and in its place.
@@ -1806,6 +1827,55 @@ static void give_file(const char *path, int part) {
     g_file.len = len;
     g_file.some = len * part / 8;
     pthread_mutex_unlock(&g_file.lock);
+}
+
+// A file that was broken off before it came to the server: nothing is wrong with the connection. It is read and copied
+// like one on the disk.
+static void test_broken(void) {
+    static const struct {
+        const char *name, *names;
+        int64_t len;
+    } all[] = {{"i.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0aac\0")}, {"i.mkv", NAMES("matroska\0\0mpeg4\0\0g=12\n\0aac\0")}};
+    char p[512], to[512];
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(all); i++) {
+        int64_t w = write_file(at(p, all[i].name), all[i].names, all[i].len);
+        OPEN(w);
+        put_film(w);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        for (int part = 5; part <= 8; part += 3) {
+            give_file(p, part);
+            int64_t end = 0, r = open_url(url("http", "broken.any"), "", "", 10000, 0);
+            OPEN(r);
+            int n = read_all(r, &end);
+            CHECK(part == 8 ? n == FRAMES : n > 0 && n < FRAMES);
+            EQ(end, part == 8 ? 0 : PION_FFMPEG_E_INPUT_CUT);
+            EQ(pion_ffmpeg_reader_seek(r, 0), 0);
+            EQ(read_all(r, &end), n);
+            EQ(end, part == 8 ? 0 : PION_FFMPEG_E_INPUT_CUT);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            for (int keep = 0; keep < 2; keep++) {
+                int64_t info[3], m = copy_to(at(to, "to.mkv"));
+                EQ(copy_from(m, url("http", "broken.any"), "", "", 10000, 0), 0);
+                // It is read forward only, so of Matroska nobody knows. `stop` keeps what came, as when a connection breaks.
+                int is_told = part < 8 && i == 0;
+                int32_t rc = copy_all(m, info);
+                EQ(rc, is_told ? PION_FFMPEG_E_INPUT_CUT : 0);
+                if (is_told) {
+                    says(rc, "`stop`");
+                    EQ(pion_ffmpeg_remux_step(m, 0, info), rc);
+                }
+                if (is_told && keep) {
+                    EQ(pion_ffmpeg_remux_stop(m), 0);
+                    EQ(copy_rest(m, info), 0);
+                }
+                EQ(pion_ffmpeg_remux_was_cut(m), is_told);
+                EQ(pion_ffmpeg_remux_close(m), 0);
+                CHECK((access(to, F_OK) == 0) == (!is_told || keep));
+                unlink(to);
+            }
+        }
+        EQ(unlink(p), 0);
+    }
 }
 
 // FLAC says in front how long it is. Of a copy nobody knows that beforehand, so it says so, and not the length of the whole.
@@ -2192,6 +2262,7 @@ int main(void) {
     RUN(test_copy_left);
     RUN(test_copy_pictures_late);
     RUN(test_copy_refused);
+    RUN(test_broken);
     RUN(test_copy_flac);
     RUN(test_copy_about);
     RUN(test_copy_extras);

@@ -146,6 +146,10 @@ pub fn copies() -> Result[Unit, ffmpeg::FfmpegError] {
     }
   }
   m.close()?
+
+  // A recording that broke off (a crash, an empty battery): what can be read of it, in a whole file
+  let saved = ffmpeg::remux_keep_cut("saved.mp4", [ffmpeg::clip("broken.mkv")])?
+  let is_short = saved.cut // its end is missing
   Ok(())
 }
 

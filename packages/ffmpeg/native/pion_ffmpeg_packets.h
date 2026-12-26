@@ -374,7 +374,7 @@ int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8
             } else if (stream >= 0 && r->fmt->streams[stream]->time_base.num > 0) {
                 // Seek directly on the requested non-video stream so containers like FLV do not
                 // seek on an earlier-ending default video stream (works across FFmpeg 5.1..9.1).
-                r->cut = 0;
+                r->cut = r->half = r->lacks = 0;
                 int64_t s_ts = av_rescale_q(target, AV_TIME_BASE_Q, r->fmt->streams[stream]->time_base);
                 s_rc = avformat_seek_file(r->fmt, stream, INT64_MIN, s_ts, s_ts, 0);
             } else {
@@ -615,111 +615,14 @@ int32_t pion_ffmpeg_inspect_counts(int64_t h, int64_t *packets, int64_t *frames)
     return 0;
 }
 
-static int ebml_vint(const uint8_t *buf, size_t len, size_t *pos, uint64_t *val, int *unknown) {
-    if (*pos >= len) {
-        return 0;
-    }
-    uint8_t b = buf[*pos];
-    if (b == 0) {
-        return 0;
-    }
-    int n = 1;
-    uint8_t mask = 0x80;
-    while ((b & mask) == 0) {
-        mask >>= 1;
-        n++;
-    }
-    if (*pos + (size_t)n > len) {
-        return 0;
-    }
-    uint64_t v = (uint64_t)(b & (mask - 1));
-    for (int i = 1; i < n; i++) {
-        v = (v << 8) | buf[*pos + (size_t)i];
-    }
-    *pos += (size_t)n;
-    *val = v;
-    *unknown = (v == ((1ULL << (7 * n)) - 1));
-    return 1;
-}
-
-static int mkv_truncated(AVFormatContext *fmt) {
-    if (fmt->pb == NULL || !(fmt->pb->seekable & AVIO_SEEKABLE_NORMAL) || fmt->iformat == NULL ||
-        fmt->iformat->name == NULL || strstr(fmt->iformat->name, "matroska") == NULL) {
-        return 0;
-    }
-    int64_t fsize = avio_size(fmt->pb);
-    if (fsize <= 12) {
-        return 0;
-    }
-    int64_t saved = avio_tell(fmt->pb);
-    uint8_t head[12];
-    if (avio_seek(fmt->pb, 0, SEEK_SET) < 0 || avio_read(fmt->pb, head, 12) != 12) {
-        (void)avio_seek(fmt->pb, saved, SEEK_SET);
-        return 0;
-    }
-    if (head[0] != 0x1Au || head[1] != 0x45u || head[2] != 0xDFu || head[3] != 0xA3u) {
-        (void)avio_seek(fmt->pb, saved, SEEK_SET);
-        return 0;
-    }
-    size_t pos = 4;
-    uint64_t ebml_sz = 0;
-    int unk = 0;
-    if (!ebml_vint(head, 12, &pos, &ebml_sz, &unk) || unk || pos > (uint64_t)fsize ||
-        ebml_sz > (uint64_t)fsize - pos) {
-        (void)avio_seek(fmt->pb, saved, SEEK_SET);
-        return 0;
-    }
-    int64_t seg_pos = (int64_t)(pos + ebml_sz);
-    uint8_t seg[12];
-    int got = 0;
-    if (seg_pos < 0 || seg_pos + 5 > fsize || avio_seek(fmt->pb, seg_pos, SEEK_SET) < 0 ||
-        (got = avio_read(fmt->pb, seg, 12)) < 5) {
-        (void)avio_seek(fmt->pb, saved, SEEK_SET);
-        return 0;
-    }
-    (void)avio_seek(fmt->pb, saved, SEEK_SET);
-    if (seg[0] != 0x18u || seg[1] != 0x53u || seg[2] != 0x80u || seg[3] != 0x67u) {
-        return 0;
-    }
-    size_t sp = 4;
-    uint64_t seg_sz = 0;
-    if (!ebml_vint(seg, (size_t)got, &sp, &seg_sz, &unk) || unk) {
-        return 0;
-    }
-    uint64_t seg_data = (uint64_t)seg_pos + sp;
-    return seg_data > (uint64_t)fsize || seg_sz > (uint64_t)fsize - seg_data;
-}
-
-// Checks whether any demuxer index entry points past the end of the file (e.g. truncated MP4/MOV/AVI/MKV).
-static int index_truncated(AVFormatContext *fmt) {
-    if (fmt->pb == NULL || !(fmt->pb->seekable & AVIO_SEEKABLE_NORMAL)) {
-        return 0;
-    }
-    int64_t fsize = avio_size(fmt->pb);
-    if (fsize <= 0) {
-        return 0;
-    }
-    for (unsigned i = 0; i < fmt->nb_streams; i++) {
-        AVStream *st = fmt->streams[i];
-        int n = avformat_index_get_entries_count(st);
-        for (int j = 0; j < n; j++) {
-            const AVIndexEntry *e = avformat_index_get_entry(st, j);
-            if (e != NULL && e->pos >= 0 && e->size >= 0 &&
-                ((uint64_t)e->pos > (uint64_t)fsize || (uint64_t)e->size > (uint64_t)fsize - (uint64_t)e->pos)) {
-                return 1;
-            }
-        }
-    }
-    return 0;
-}
-
 // Checks whether a natural EOF happened before a container's declared end (truncated MP4/MOV/MKV or I/O error).
 static int32_t inspect_check_eof(const inspect_t *in) {
     if (in->r->fmt->pb != NULL && in->r->fmt->pb->error < 0) {
         return status_of(in->r->fmt->pb->error);
     }
-    if (index_truncated(in->r->fmt) || mkv_truncated(in->r->fmt)) {
-        return PION_FFMPEG_E_INPUT_CUT;
+    int64_t size = cut_size(in->r->fmt->pb);
+    if (lacks_packet(in->r, size, 0, PION_FFMPEG_UNKNOWN) || lacks_cluster(in->r, size)) {
+        return cut_says(in->r, NULL);
     }
     return 0;
 }

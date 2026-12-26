@@ -364,6 +364,8 @@ fn StreamReader::pull(self : StreamReader, n : Int) -> Pulled {
         }
       }
       Ok(None) => self.drop_play(n)
+      // A segment that lacks its end: the next one goes on.
+      Err(ffmpeg::FfmpegError::Other(code)) if code == ffmpeg::INPUT_CUT => self.drop_play(n)
       Err(e) => return Pulled::Broken(self.picture_end_us.max(self.sound_end_us), self.error_of(e))
     }
   }

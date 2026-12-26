@@ -549,7 +549,7 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_INPUT_REFUSED: own = "an input format or option that is not allowed"; break;
     case PION_FFMPEG_E_INPUT_OPTION: own = "an input option that the format does not have, a value it cannot be, or one that is missing"; break;
     case PION_FFMPEG_E_INPUT_FORMAT: own = "this FFmpeg build has no such input format, or not for this source"; break;
-    case PION_FFMPEG_E_INPUT_CUT: own = "the input ends within a picture or sample, or is empty"; break;
+    case PION_FFMPEG_E_INPUT_CUT: own = "the input breaks off before its end, or is empty"; break;
     case PION_FFMPEG_E_CONTAINER: own = "the output container cannot hold a chosen stream"; break;
     case PION_FFMPEG_E_EMPTY: own = "nothing to write: no packet lies in the range, or no subtitle shows any text"; break;
     case PION_FFMPEG_E_NO_TIMES: own = "the input's packets lack the times a copy needs"; break;
@@ -2333,6 +2333,12 @@ typedef struct reader {
     int64_t unit;         // bytes of each picture (or sample of all channels) when the input has nothing else; 0: it has
     int64_t cut;          // how many are left behind the last whole one
     int units;            // there was a whole one
+    int half;             // a packet that is cut short was left out (pion_ffmpeg_cut.h); `half_us` is its time
+    int64_t half_us;
+    int lacks;            // the index was seen to know of packets behind the end: no need to look again before a seek
+    uint64_t unread;      // a bit for each of the first 64 streams whose packets a copy passes over
+    uint8_t head[256];    // the first bytes, as far as they were seen
+    int n_head;
     AVPacket *pkt;
     AVFrame *frame;
     AVFrame *fetched; // a picture out of a device's memory; NULL = decoded in software only
@@ -2367,6 +2373,16 @@ typedef struct reader {
     struct bitmaps *bitmaps; // it reads subtitles that are pictures, and nothing else
 } reader_t;
 
+// pion_ffmpeg_cut.h
+static void cut_learn(reader_t *r, int64_t at, const uint8_t *p, int n);
+static int read_whole(reader_t *r, AVPacket *pkt);
+#if !defined(__EMSCRIPTEN__) // where the end of the bytes is still the end of the film
+static int breaks_off(reader_t *r, int64_t end_us);
+static int lacks_all(const reader_t *r, int stream, int64_t end_us);
+#endif
+static int32_t cut_says(reader_t *r, const char *copied);
+#define CUT_KEEP "; with `keep_cut` the copy keeps what can be read of it"
+
 static int mem_read(void *opaque, uint8_t *buf, int size) {
     reader_t *r = opaque;
     int64_t n = r->mem_len - r->mem_pos;
@@ -2377,6 +2393,7 @@ static int mem_read(void *opaque, uint8_t *buf, int size) {
         n = size;
     }
     memcpy(buf, r->mem + r->mem_pos, (size_t)n);
+    cut_learn(r, r->mem_pos, buf, (int)n);
     r->mem_pos += n;
     return (int)n;
 }
@@ -2391,7 +2408,9 @@ static int64_t mem_seek(void *opaque, int64_t offset, int whence) {
     case SEEK_END: base = r->mem_len; break;
     default: return AVERROR(EINVAL);
     }
-    if (offset < -base || offset > r->mem_len - base) {
+    // Behind the end there is nothing to read, but it can be gone to, as in a file: where it cannot, the MP4 demuxer asks for
+    // the same packet again and again.
+    if (offset < -base || offset > INT64_MAX - base) {
         return AVERROR(EINVAL);
     }
     r->mem_pos = base + offset;
@@ -2412,6 +2431,7 @@ static int feed_read(void *opaque, uint8_t *buf, int size) {
         r->lost = n;
         return AVERROR(EIO);
     }
+    cut_learn(r, r->mem_pos, buf, n);
     r->mem_pos += n;
     return n;
 }
@@ -2420,6 +2440,7 @@ static int parts_read(void *opaque, uint8_t *buf, int size) {
     reader_t *r = opaque;
     int n = r->lost != 0 ? r->lost : parts_get(r->parts, buf, size);
     r->lost = n < 0 ? n : 0;
+    cut_learn(r, r->n_head, buf, n); // they come in order
     return n < 0 ? AVERROR(EIO) : n == 0 ? AVERROR_EOF : n;
 }
 #endif
@@ -2456,6 +2477,7 @@ static void forget_kept(reader_t *r, int n) {
 static int32_t input_learn(const char *text, int64_t len, input_t **out);
 static input_t *input_keep(input_t *in);
 static void input_drop(input_t **in);
+static void input_copied(input_t *in, int keep_cut);
 static int32_t input_choose(const reader_t *r, const char *url, const AVInputFormat **format);
 static int input_options(const reader_t *r, AVDictionary **opts);
 static int32_t input_opened(reader_t *r, const AVDictionary *left);
@@ -2464,6 +2486,8 @@ static int input_read(reader_t *r, AVPacket *pkt);
 #else
 static int input_read(reader_t *r, AVPacket *pkt) { return av_read_frame(r->fmt, pkt); }
 static void input_drop(input_t **in) { *in = NULL; }
+static int32_t input_cut(const reader_t *r, int64_t rest) { return (void)r, (void)rest, PION_FFMPEG_E_INPUT_CUT; }
+static void input_copied(input_t *in, int keep_cut) { (void)in, (void)keep_cut; }
 #endif
 
 static void reader_free(reader_t *r) {
@@ -2938,6 +2962,11 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
             av_free(buffer);
             return PION_FFMPEG_E_NOMEM;
         }
+#if !defined(__EMSCRIPTEN__)
+        // FFmpeg goes back a little within its buffer, also where the input itself cannot. By this it puts small pieces
+        // one behind the other there, in place of each over the last one.
+        r->io->max_packet_size = r->parts != NULL ? 1024 : 0;
+#endif
         r->fmt->pb = r->io;
         r->fmt->flags |= AVFMT_FLAG_CUSTOM_IO; // `avformat_close_input` leaves it alone, also when nothing was opened
     }
@@ -4492,6 +4521,11 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
         }
         if (r->eof) {
             // Told to drain, a decoder only ever has a frame or its end.
+#if !defined(__EMSCRIPTEN__)
+            if (over && breaks_off(r, PION_FFMPEG_UNKNOWN)) {
+                return cut_says(r, NULL);
+            }
+#endif
             return over ? 0 : AVERROR_BUG;
         }
         int rc = 0;
@@ -4504,7 +4538,7 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
         } else
 #endif
         {
-            rc = input_read(r, r->pkt);
+            rc = read_whole(r, r->pkt);
         }
         if (lost_in(r, rc) != 0) {
             av_packet_unref(r->pkt);
@@ -4596,7 +4630,7 @@ static int starts_by(reader_t *r, int64_t limit) {
 }
 
 static int demux_seek(reader_t *r, int64_t ts) {
-    r->cut = 0;
+    r->cut = r->half = r->lacks = 0;
     return avformat_seek_file(r->fmt, -1, INT64_MIN, ts, ts, 0);
 }
 
@@ -4624,6 +4658,7 @@ static int go_to(reader_t *r, int64_t ts) {
         }
     }
     if ((r->fmt->iformat->flags & AVFMT_NO_BYTE_SEEK) == 0) {
+        r->cut = r->half = r->lacks = 0;
         int rc = avformat_seek_file(r->fmt, -1, 0, 0, 0, AVSEEK_FLAG_BYTE);
         if (rc >= 0) {
             return rc;
@@ -9374,6 +9409,8 @@ typedef struct track {
     int64_t at_us; // where it lies in the output
     int64_t offset_us;
     int64_t wrote;
+    int cut;        // it broke off, at `end_us`
+    int64_t end_us; // of the last one
 } track_t;
 
 typedef struct remux {
@@ -9395,6 +9432,8 @@ typedef struct remux {
     clip_t *clips;
     int n_clips;
     int header, over, complete;
+    int keep_cut;    // an input that breaks off is copied as far as it goes
+    int was_cut;     // there was one
     int own;         // the caller says what the file says of itself, not the inputs
     bsf_rules_t *bsf;
     extras_t *extras; // what goes in behind the tracks
@@ -9430,6 +9469,9 @@ typedef struct remux {
 // An address as the input: pion_ffmpeg_live.h, at the end.
 static int live_next(remux_t *m, AVPacket *pkt);
 static int32_t live_lost(remux_t *m);
+#if !defined(__EMSCRIPTEN__)
+static int32_t live_cut(remux_t *m);
+#endif
 static void live_close(remux_t *m);
 
 // Bitstream filters: pion_ffmpeg_bsf.h, at the end.
@@ -9653,13 +9695,15 @@ static int32_t open_source(const char *url, uint8_t *mem, int64_t mem_len, input
 }
 
 // The demuxer reports a failed read as the end of the file.
-static int next_packet(reader_t *r, AVPacket *pkt) {
-    int rc = input_read(r, pkt);
-    if (rc == AVERROR_EOF && r->fmt->pb != NULL && r->fmt->pb->error < 0 && r->fmt->pb->error != AVERROR_EOF) {
-        rc = r->fmt->pb->error;
-    }
-    return rc;
+static int failed_read(const reader_t *r, int rc) {
+    const AVIOContext *pb = r->fmt->pb;
+    return rc == AVERROR_EOF && pb != NULL && pb->error < 0 && pb->error != AVERROR_EOF ? pb->error : rc;
 }
+
+static int next_packet(reader_t *r, AVPacket *pkt) { return failed_read(r, input_read(r, pkt)); }
+
+// The same without a packet that is cut short: for whoever copies or decodes them, see pion_ffmpeg_cut.h.
+static int next_whole(reader_t *r, AVPacket *pkt) { return failed_read(r, read_whole(r, pkt)); }
 
 // Whether a time of `st` is beyond what this can calculate with.
 static int is_far_ts(int64_t ts, const AVStream *st) {
@@ -9846,7 +9890,7 @@ static int find_start(reader_t *r, AVPacket *pkt, int stream, int64_t at_us, int
     if (rc < 0) {
         return rc;
     }
-    while ((rc = next_packet(r, pkt)) >= 0) {
+    while ((rc = next_whole(r, pkt)) >= 0) {
         int64_t ts = shown_at(pkt);
         int64_t t = ts == AV_NOPTS_VALUE ? 0 : rel_us(r, st, ts);
         // A picture without a dts says nothing about those that follow: B-frames before it may.
@@ -10494,6 +10538,8 @@ static int32_t check_join(const AVStream *a, const AVStream *b) {
 }
 
 // Points every lane at its stream of `r`, and leaves all others unread.
+static uint64_t stream_bit(int index) { return index < 64 ? UINT64_C(1) << index : 0; }
+
 static int32_t map_streams(remux_t *m, reader_t *r) {
     for (int i = 0; i < m->n_lanes; i++) {
         lane_t *lane = &m->lanes[i];
@@ -10517,9 +10563,11 @@ static int32_t map_streams(remux_t *m, reader_t *r) {
             return rc;
         }
     }
+    r->unread = UINT64_MAX;
     for (int i = 0; i < m->n_lanes; i++) {
         if (m->lanes[i].in >= 0) {
             r->fmt->streams[m->lanes[i].in]->discard = AVDISCARD_DEFAULT;
+            r->unread &= ~stream_bit(m->lanes[i].in);
         }
     }
     return 0;
@@ -10624,7 +10672,7 @@ static int read_stop(remux_t *m, reader_t *r, const clip_t *c, int64_t *stop) {
         if ((a_load64(&m->slot->state) & PION_FFMPEG_ST_CLOSING) != 0) {
             return AVERROR_EXIT;
         }
-        rc = next_packet(r, m->pkt);
+        rc = next_whole(r, m->pkt);
         if (rc < 0) {
             break;
         }
@@ -10709,6 +10757,10 @@ static int32_t find_stop(remux_t *m, clip_t *c, int beside) {
 // Whether the output can begin with pictures that players are told to skip.
 static int can_hide(const remux_t *m) { return m->outlet == NULL && is_mp4(m->fmt->oformat); }
 
+#if !defined(__EMSCRIPTEN__)
+static int cut_found(remux_t *m, reader_t *r, const char *what, int index);
+#endif
+
 static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
     reader_t *r = NULL;
     int32_t st = open_source(c->url, c->mem, c->mem_len, c->input, &r);
@@ -10734,11 +10786,25 @@ static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
         st = PION_FFMPEG_E_EMPTY;
     }
     c->whole_start = start_us <= 0;
+#if !defined(__EMSCRIPTEN__)
+    for (int i = 0; i < m->n_lanes && st == 0; i++) { // without its first packet a stream is not known well enough for a header
+        if (!m->lanes[i].cover && lacks_all(r, m->lanes[i].in, c->end_us)) {
+            int cut = cut_found(m, r, "clip", m->n_clips);
+            st = cut < 0 ? cut : i == m->primary ? PION_FFMPEG_E_EMPTY : 0;
+        }
+    }
+#endif
     if (st == 0 && !c->whole_start) {
         rc = find_start(r, m->pkt, m->lanes[m->primary].in, start_us, 0, &c->start_us, &clean);
         if (rc == 0 || (rc > 0 && c->end_us != PION_FFMPEG_UNKNOWN && c->start_us >= c->end_us)) {
             st = PION_FFMPEG_E_EMPTY;
         }
+#if !defined(__EMSCRIPTEN__)
+        if (rc == 0 && breaks_off(r, c->end_us)) {
+            int cut = cut_found(m, r, "clip", m->n_clips);
+            st = cut < 0 ? cut : st;
+        }
+#endif
         c->zero_us = c->start_us;
         if (rc > 0 && st == 0 && c->hide && start_us > c->start_us) {
             c->zero_us = start_us;
@@ -10810,6 +10876,7 @@ int32_t pion_ffmpeg_remux_add(int64_t h, const char *path, int64_t path_len, con
     if (st == 0) {
         clip_t c = {0};
         c.end_us = end_us;
+        input_copied(m->input, m->keep_cut);
         c.input = m->input; // its own from here on
         m->input = NULL;
         c.hide = (flags & PION_FFMPEG_CLIP_HIDE) != 0;
@@ -10847,6 +10914,7 @@ static int32_t track_open(remux_t *m, track_t *t, const char *url, int64_t mem_l
     if (t->pkt == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
+    input_copied(m->input, m->keep_cut);
     int32_t st = open_source(url, t->mem, mem_len, m->input, &t->in);
     if (st != 0) {
         return st;
@@ -11468,9 +11536,13 @@ static int end_clip(remux_t *m, clip_t *c) {
 // Reads the next packet of a track, and drops what lies before the output's beginning.
 static int track_read(track_t *t) {
     const AVStream *in = t->in->fmt->streams[t->lane.in];
-    int rc = next_packet(t->in, t->pkt);
+    t->in->unread = ~stream_bit(t->lane.in);
+    int rc = next_whole(t->in, t->pkt);
     if (rc < 0) {
         t->over = 1;
+#if !defined(__EMSCRIPTEN__)
+        t->cut = rc == AVERROR_EOF && breaks_off(t->in, PION_FFMPEG_UNKNOWN);
+#endif
         return rc == AVERROR_EOF ? 0 : rc;
     }
     if (t->pkt->stream_index != t->lane.in) {
@@ -11487,6 +11559,7 @@ static int track_read(track_t *t) {
     }
     t->at_us = rel_us(t->in, in, ts) + t->offset_us;
     int64_t end = t->at_us + near_us(t->pkt->duration, in->time_base);
+    t->end_us = end;
     int words = in->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
     if (t->at_us < 0 && end <= 0 && (words || t->offset_us < 0)) { // a decoder needs the sound before a file's start
         av_packet_unref(t->pkt);
@@ -11520,9 +11593,28 @@ static int64_t output_end(const remux_t *m) {
 
 // Takes one packet of a track on, if one is behind the clips. 1 = there was one, 0 or an error. What the clips
 // show so far is all there is to lie beside: it also ends the tracks where the last clip ends.
+#if !defined(__EMSCRIPTEN__)
+// An input of the copy breaks off: this ends the copy, or with `keep_cut` is only told once it is done.
+static int cut_found(remux_t *m, reader_t *r, const char *what, int index) {
+    char name[32];
+    snprintf(name, sizeof(name), "%s %d", what, index + 1);
+    m->was_cut = 1;
+    return m->keep_cut ? 0 : cut_says(r, name);
+}
+#endif
+
 static int track_one(remux_t *m) {
     for (int i = 0; i < m->n_tracks; i++) {
         track_t *t = &m->tracks[i];
+#if !defined(__EMSCRIPTEN__)
+        if (t->cut && t->end_us < m->shown_us) { // the film goes on where it breaks off
+            t->cut = 0;
+            int rc = cut_found(m, t->in, "track", i);
+            if (rc < 0) {
+                return rc;
+            }
+        }
+#endif
         if (t->over) {
             continue;
         }
@@ -11560,7 +11652,6 @@ static int stop_here(remux_t *m) {
         return any ? rc : PION_FFMPEG_E_EMPTY;
     }
     m->clip = m->n_clips;
-    // MP4 writes them at the end, see `remux_start`; other formats have written them.
     cut_chapters(m->fmt, m->shown_us);
     return 1;
 }
@@ -11576,6 +11667,9 @@ static int finish_file(remux_t *m) {
     int rc = bsf_finish(m);
     if (rc < 0) {
         return rc;
+    }
+    if (m->was_cut) {
+        cut_chapters(m->fmt, m->shown_us);
     }
     m->ending = 1;
     rc = av_write_trailer(m->fmt);
@@ -11621,7 +11715,7 @@ static int remux_one(remux_t *m) {
         return rc;
     }
     clip_t *c = &m->clips[m->clip];
-    rc = m->live ? live_next(m, m->pkt) : next_packet(m->in, m->pkt);
+    rc = m->live ? live_next(m, m->pkt) : next_whole(m->in, m->pkt);
     if (m->live && rc == AVERROR(EAGAIN)) {
         return 1;
     }
@@ -11646,6 +11740,12 @@ static int remux_one(remux_t *m) {
         }
         av_packet_unref(m->pkt);
     }
+#if !defined(__EMSCRIPTEN__)
+    // Also where one stream went on past the end of the clip while another is missing.
+    if (over && breaks_off(m->in, c->end_us) && (rc = m->live ? live_cut(m) : cut_found(m, m->in, "clip", m->clip)) < 0) {
+        return rc;
+    }
+#endif
     int done = 1;
     for (int i = 0; i < m->n_lanes; i++) {
         // Subtitles are rare: they do not keep a clip open.
@@ -11739,6 +11839,7 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 #if !defined(__EMSCRIPTEN__)
 #include "pion_ffmpeg_input.h"
 #endif
+#include "pion_ffmpeg_cut.h"
 #include "pion_ffmpeg_subs.h" // subtitles that are pictures
 #include "pion_ffmpeg_outlet.h"
 #include "pion_ffmpeg_live.h"

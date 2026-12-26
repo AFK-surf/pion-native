@@ -43,9 +43,10 @@ pub fn Remuxer::create_outlet(
   dispositions : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
+  keep_cut : Bool = false,
 ) -> Result[Remuxer, FfmpegError] {
   let h = open_copy(CopyTo::Outlet(outlet), format, streams, false)?
-  copy_clips(h, clips, tracks, metadata, bsf, dispositions, attachments, options)
+  copy_clips(h, clips, tracks, metadata, bsf, dispositions, attachments, options, keep_cut)
 }
 
 /// Copies what an address gives, without decoding it: a camera into a file, or on into a page. `network` and the errors
@@ -56,7 +57,8 @@ pub fn Remuxer::create_outlet(
 /// that comes, at time 0; pictures before it are left out. A timecode stays as the server says it, since the output
 /// begins before that keyframe is known. Each `step` waits for the other side for up to
 /// `Network.timeout_ms`. When a step fails because the connection broke or nothing came, what was copied is not lost:
-/// `stop`, and the steps after it finish the output. `close` instead removes it.
+/// `stop`, and the steps after it finish the output. `close` instead removes it. The same holds for a film that is itself
+/// broken off on the server (`INPUT_CUT`).
 pub fn Remuxer::open_url(
   url : String,
   to : CopyTo,

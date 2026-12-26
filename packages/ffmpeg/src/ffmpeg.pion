@@ -1455,7 +1455,8 @@ unsafe fn take_frame(cell : Ptr, n : Int64) -> Frame {
 }
 
 /// Decodes the next frame, video and audio as they come in the input; `None` at the end. After
-/// `InvalidData` the next call goes on behind the damage.
+/// `InvalidData` the next call goes on behind the damage. An input that breaks off ends with `Other(INPUT_CUT)` instead of
+/// `None`, behind all that is whole.
 pub fn Reader::read_frame(self : Reader) -> Result[Option[Frame], FfmpegError] {
   match self.read_from()? {
     Some((_, frame)) => Ok(Some(frame))
@@ -2647,6 +2648,8 @@ pub val struct CopyProgress {
   /// An estimate until `done`.
   pub total_us : Int64
   pub bytes_written : Int64
+  /// With `keep_cut`: an input broke off, and what it lacks is missing in the new file too. Known for certain once `done`.
+  pub cut : Bool
 }
 
 /// A new file made of packets copied from others, without decoding them. Copies share one native
@@ -2718,6 +2721,10 @@ fn or_unknown(v : Option[Int64]) -> Int64 {
 ///
 /// `options` are the container's, as in `WriterConfig`: `[("movflags", "+frag_keyframe")]`.
 ///
+/// An input that breaks off before its end makes `step`, or `create` where nothing of it can be copied, fail with
+/// `INPUT_CUT`, and nothing is written. With `keep_cut` it is copied up to its last whole packet instead, the file is
+/// finished as ever, and `CopyProgress.cut` says so.
+///
 /// The data goes to a temporary file beside `path`, which takes its place only once complete: until
 /// then, and after a failure or an early `close`, whatever was at `path` is untouched.
 pub fn Remuxer::create(
@@ -2732,9 +2739,10 @@ pub fn Remuxer::create(
   dispositions : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
+  keep_cut : Bool = false,
 ) -> Result[Remuxer, FfmpegError] {
   let h = open_copy(CopyTo::File(path), format, streams, index_first)?
-  copy_clips(h, clips, tracks, metadata, bsf, dispositions, attachments, options)
+  copy_clips(h, clips, tracks, metadata, bsf, dispositions, attachments, options, keep_cut)
 }
 
 fn open_copy(to : CopyTo, format : String, streams : Streams, index_first : Bool) -> Result[Int64, FfmpegError] {
@@ -2838,10 +2846,14 @@ fn copy_clips(
   dispositions : Array[(String, String)],
   attachments : Array[Attachment],
   options : Array[(String, String)],
+  keep_cut : Bool,
 ) -> Result[Remuxer, FfmpegError] {
   let starts : Array[Int64] = []
   let actual = unsafe { ptr_alloc(8L) }
   let mut rc = describe_copy(h, metadata, bsf, options)
+  if rc == 0 {
+    rc = keep_cut_of(h, keep_cut)
+  }
   for c in clips {
     if rc == 0 {
       rc = give_input(h, c.input)
@@ -2936,6 +2948,7 @@ pub fn Remuxer::step(self : Remuxer, budget_ms : Int = 50) -> Result[CopyProgres
         copied_us: unsafe { ptr_read_i64(info, 0L) },
         total_us: unsafe { ptr_read_i64(info, 8L) },
         bytes_written: unsafe { ptr_read_i64(info, 16L) },
+        cut: unsafe { pion_ffmpeg_remux_was_cut(self.handle) } == 1,
       },
     )
   }
@@ -2976,21 +2989,21 @@ pub fn remux(
     attachments=attachments,
     options=options,
   )?
-  let mut out : Result[Array[Int64], FfmpegError] = Ok(m.starts)
-  let mut open = true
-  while open {
-    match m.step(budget_ms=1000) {
-      Ok(p) => {
-        open = !p.done
-      }
-      Err(e) => {
-        out = Err(e)
-        open = false
-      }
+  let last = m.run_out()
+  let _ = m.close()
+  let _ = last?
+  Ok(m.starts)
+}
+
+// Steps until it is done.
+fn Remuxer::run_out(self : Remuxer) -> Result[CopyProgress, FfmpegError] {
+  while true {
+    let p = self.step(budget_ms=1000)?
+    if p.done {
+      return Ok(p)
     }
   }
-  let _ = m.close()
-  out
+  Err(FfmpegError::BadArg)
 }
 
 /// The text of subtitles: `stream` is a `StreamInfo.index`; `None` is the default one, or the first that is text.

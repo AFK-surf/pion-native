@@ -263,6 +263,7 @@ let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(vide
 3. 让播放器从 5.5 秒开始放，适合网页。从那个关键帧到 5.5 秒之间的画面仍然在文件里，见下文。
 4. 列出关键帧。
 5. 把几段接起来，并显示进度；在 `done` 之前调用 `close` 就是取消。
+6. 录像中途断了（程序崩溃、没电），把还能读的部分存成一个完整的文件；`cut` 表示后面丢了一段。
 
 ```pion
 // Another container; only the sound
@@ -286,6 +287,10 @@ while true {
   }
 }
 m.close()?
+
+// A recording that broke off (a crash, an empty battery): what can be read of it, in a whole file
+let saved = ffmpeg::remux_keep_cut("saved.mp4", [ffmpeg::clip("broken.mkv")])?
+let is_short = saved.cut // its end is missing
 ```
 
 除了片段自己的流，还可以加进其他文件的流。下面先是用另一段音乐代替原来的声音，从第 2 秒开始；然后是再加一种语言和字幕：
@@ -603,6 +608,28 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **会拒绝的**：带 B 帧的裸 H.264 和 AVI，它们的数据包没有时间（`COPY_NO_TIMES`）；把 FLAC 流的一部分写成 `.flac` 文件，因为它的帧带编号（`COPY_CONTAINER`：改用 `.mka` 或 `.mp4`）；各条流在文件里离得太远，要在内存里等超过 64 MiB 才能等到对应画面的文件（`Limit`；文件本身可能没有问题）。
 - **MP4 的索引**：默认放在末尾，和 FFmpeg 一样，所以网页要先去取文件末尾才能播放。`index_first` 把它放到开头：为此文件会写两遍，第二遍在最后一次 `step` 里进行，可能和复制整个文件一样久（这时调用 `close` 也能停下）。只有 MP4 和 MOV 可以（否则 `COPY_MP4_ONLY`）。
 
+### 断掉的文件（`INPUT_CUT`、`keep_cut`）
+
+录像时程序崩溃、没电，或者下载中断，文件就会少掉后面一截。FFmpeg 会把断开的地方当成影片的结尾，什么也不说。这里三种读法都会报 `Other(INPUT_CUT)`：
+
+- **`Reader`** 先给出所有完整的画面和声音，然后用 `INPUT_CUT` 代替 `None`，之后每次调用都一样；往回 `seek` 以后，可以照常再读。只剩一半的数据包会去掉，因为 FFmpeg 会把它解成一张花掉的画面。
+- **`remux` 和 `Remuxer`** 报 `INPUT_CUT`，不留下任何文件；`message()` 会说明是哪个片段或哪条外加的流。
+- **`remux_keep_cut`**，或者 `Remuxer::create(.., keep_cut=true)`，会复制到最后一个完整的数据包，再正常收尾。这时 `Remuxed.cut` 和 `CopyProgress.cut` 会告诉你后面丢了一段。断点之后的章节会去掉。拼接时，每个片段能复制多少就复制多少，后一个接着往下排。
+- **只看用得到的部分**：在断点之前就结束的片段照常复制，不报错；只缺画面时，单独复制声音也不报错。
+- **`Transcoder` 和 `transcode`** 不会说：请比较 `copied_us` 和 `total_us`。
+
+| 格式 | 什么时候看得出来 |
+| --- | --- |
+| 索引在开头的 MP4、MOV（`index_first`），写明了总长度的 Matroska、WebM | 总能看出来 |
+| 分片的 MP4、MOV | 断在某一片的数据中间时。断在两片之间，或者断在下一片的说明里，看起来就是完整的文件；后一种情况，FFmpeg 9.1 可能根本打不开（`InvalidData`） |
+| AVI、FLV | 断在一个数据包中间时 |
+| 裸画面和裸声音（`raw_video`、`raw_audio`） | 断在一张画面或一个采样中间时 |
+| MPEG-TS、边录边写的 Matroska（没写总长度）、MP3、AAC、FLAC、Ogg、WAV | 看不出来：它和一部完整但较短的影片一模一样 |
+
+MP4 和 MOV 的索引通常在末尾。丢了索引，文件就完全打不开，`keep_cut` 也救不了。录像如果要经得起崩溃，请写成 Matroska，或者分片的 MP4（`movflags=+frag_keyframe`）。
+
+网络地址（`Remuxer::open_url`）没有 `keep_cut`：服务器上的文件本身断了，`step` 会失败，和连接断开时一样（见[下一节](#复制一个地址里的内容remuxeropen_url)），调用 `stop` 就能留下已经收到的部分。它只会从头往后读，所以这时 Matroska 看不出断没断。
+
 ### 复制一个地址里的内容（`Remuxer::open_url`）
 
 - **只有一个输入**，只连接一次，来什么就读什么：不能拼接，也没有 `Clip` 和 `Track`。可以写到文件，也可以送进 `Outlet`（`CopyTo`）。`Reader::open_url` 的规矩这里都适用：哪些地址可以信任、`network` 怎么设、有哪些错误。
@@ -730,7 +757,7 @@ let row = ffmpeg::Reader::open("shot%04d.png", ffmpeg::ReadOptions::{ ..ffmpeg::
 ```
 
 - **没有文件头的数据**（`rawvideo` 和各种裸 PCM 格式）：必须写明尺寸、像素格式和帧率，或者采样率和声道数。不写的话，FFmpeg 会不作声地按每秒 25 帧或 44,100 Hz 处理，这里则是 `INPUT_OPTION`。读的时候，行与行之间没有空隙。写错了但长度刚好对得上，就查不出来：这种数据里没有东西可以核对。
-- **数据不完整**是错误（`INPUT_CUT`），FFmpeg 则会把剩下的一截做成一个短的数据包。文件、字节和 `Feed` 知道总长度，打开时就会报告；`Parts` 和管道要到最后才知道，会先给出所有完整的画面和声音，再报告。
+- **数据不完整**是错误（`INPUT_CUT`），FFmpeg 则会把剩下的一截做成一个短的数据包。文件、字节和 `Feed` 知道总长度，打开时就会报告；`Parts` 和管道要到最后才知道，会先给出所有完整的画面和声音，再报告。复制时加上 `keep_cut` 就照样接受，复制到最后一份完整的为止。
 - **选项都在打开之前检查**：哪种格式都没有的、这种格式没有的、写了两遍的、不能取这个值的，都是 `INPUT_OPTION`；当前这份 FFmpeg 没有的格式，或者不能从这种来源读的格式，是 `INPUT_FORMAT`。它们都是 `Other`，`message()` 会说出是哪个选项。
 - **编了号的图片**从第一个号码读起，这个号码要在 `start_number` 和它后面的四个之内（范围由 `start_number_range` 定），一直读到缺了的那个号码为止：中间断了，就到此结束。清点时还在、轮到它时却没了的图片是错误。不支持 `glob`，也不能用文件日期当时间（`ts_from_file`）。
 - **用 `Reader` 或 `Remuxer` 的 `open_url` 时**，每个选项只有一个位置：和数据有关的写进 `input`；和连接有关的写进 `network(options=..)`，也就是协议的选项、RTSP 的选项，以及怎么取播放列表（`http_persistent`、`allowed_extensions`）。写错了位置就是错误，会说出该写在哪里；下面列出的不允许的选项，写在那里同样不允许。`rtsp`、`rtp` 和 `sdp` 这几种格式由地址决定，不能写在 `input` 里。
@@ -1015,6 +1042,10 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.24.0 | MP4、MOV、Matroska、AVI、FLV 文件断掉时，`Reader` 在断点返回 `None`，前面有时还会多一张花掉的画面 | 给完所有完整的内容后返回 `Err(Other(INPUT_CUT))`（[哪些文件看得出来](#断掉的文件input_cutkeep_cut)） | 想和以前一样当成结尾，就把这个错误当 `None` 处理 |
+| 0.24.0 | `picture_at` 要的画面在断点之后时返回 `None` | 返回 `Err(Other(INPUT_CUT))` | 同上 |
+| 0.24.0 | `remux` 和 `Remuxer` 把这种文件复制成一部较短的影片，末尾还带半个数据包，并且算作成功 | 报 `INPUT_CUT`，不留下文件 | 想留下能读的部分，用 `remux_keep_cut` 或 `Remuxer::create(.., keep_cut=true)`，它们也会告诉你后面丢了一段 |
+| 0.24.0 | 服务器上的 MP4、MOV、AVI、FLV 文件本身断了时，`Remuxer::open_url` 照样以 `done` 结束 | `step` 报 `INPUT_CUT` | 先调用 `stop`，再一直 `step` 到 `done`，就能留下已经收到的部分，和连接断开时一样 |
 | 0.21.1 | 有完整索引的基本匀速视频如果个别帧间隔不齐（例如剪口拼接处），可能会报出真实帧率的几倍（30 帧报成 60、120 或 240 帧） | 当 `av_guess_frame_rate` 高出 `avg_frame_rate` 25% 以上、流有完整包索引且至少 90% 的帧间隔落在中位数 ±10% 以内时，`Reader::info` 和帧时长改用这些间隔平均值的倒数（真变速视频与无完整索引的封装不变） | 不用改 |
 | 0.20.0 | 如果 MPEG-TS 文件的时钟在两个关键帧之间回拨不到一秒，而且拨到了片段开头之前，`Remuxer` 会丢掉从那里到下一个关键帧的画面，而且不告诉任何人 | 画面一张不少。时钟一直往前走的文件，复制结果和以前一样 | 不用改 |
 | 0.19.0 | 从 Matroska 复制到 Matroska 时，附件（字体）会丢掉 | 用 `Streams::All` 时会带过去，所以新文件会大一些，流也多几条 | 不用改；不想要就用 `Streams::Only` 列出要的流 |

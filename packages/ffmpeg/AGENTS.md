@@ -48,6 +48,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - Calls on a feed only pin it, since `feed_next` waits in there; so `feed_close` and `reader_close` end the feed before they drain.
 - The reader waits in `feed_get` alone, never without the timeout; what it could not get is kept in `lost`, and every call that reads has to look there before it believes FFmpeg, whose demuxers take a failed read for the end.
 - Parts (`parts_t`, slot kind 7) are the same for bytes that only go forward, in pieces: nothing is asked for, and the lock is that of their bell (`bell_t`, kind 6), a leaf too, which several parts and the threads that serve them share. `parts_close`, `bell_close` and `reader_close` end the wait before they drain.
+- FFmpeg's demuxers go back a few bytes also in an input that cannot seek, within its buffer: for parts this has a `max_packet_size`, or a piece that ends within the description of an MP4 loses it.
 - Every limit counts by `now_us`, never by `av_gettime_relative`: that is the time of day in an FFmpeg built without `clock_gettime`, as ours for Windows is, and somebody may set it.
 - A bell counts its rings and a wait names the count it has heard, so none is lost between two waits.
 - `examples/remote` connects to the address it has checked, never to the name again: keep that.
@@ -150,7 +151,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 
 ## FFmpeg packets (`packages/ffmpeg/native/pion_ffmpeg_packets.h`)
 
-- slot kind 9 (`PION_FFMPEG_SLOT_INSPECT`), included at the end of `pion_ffmpeg.c`; streaming `PacketReader` and `FrameReader` with constant memory, per-stream `end_us` DTS cutoff, `AV_EF_EXPLODE` set before `avcodec_open2` (deferred on mid-file seek and MPEG-TS), and container truncation checks (`index_truncated`, `mkv_truncated`).
+- slot kind 9 (`PION_FFMPEG_SLOT_INSPECT`), included at the end of `pion_ffmpeg.c`; streaming `PacketReader` and `FrameReader` with constant memory, per-stream `end_us` DTS cutoff, `AV_EF_EXPLODE` set before `avcodec_open2` (deferred on mid-file seek and MPEG-TS), and the checks for a file that breaks off that all share (`lacks_packet`, `lacks_cluster` in `pion_ffmpeg_cut.h`).
 
 ## FFmpeg remuxer (`packages/ffmpeg`)
 
@@ -201,8 +202,21 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - Each is tried on an object of its own (`input_try`) before anything is opened, and what `avformat_open_input` leaves over is an error (`input_opened`).
 - With `open_url` an option has one place: `input_of_network` sends what the table allows back from the network's options to the input, unless a protocol on the list has it too, and refuses what the table refuses.
 - `input_t` is counted, under the lock of its holder, since a remuxer opens an input again.
-- `INPUT_CUT` is the package's word for a file that is not whole: with a known length it is found at opening (`input_opened`), else behind the last whole packet (`input_read`).
+- `INPUT_CUT` is the package's word for a file that is not whole. Of data without a header it is found at opening when the length is known (`input_opened`), else behind the last whole packet (`input_read`); of everything else see the next section.
 - Muxers that open their own files (`AVFMT_NOFILE`) get `open_piece` and `close_piece` (`watch_pieces`, in `pion_ffmpeg_pieces.h`), and every call of FFmpeg that writes goes through `or_lost`: `hls` and `dash` drop the error of a piece, opening the last one too, and a full disk must not look like a finished film (`test_input_full`). They only log when a file written as `<name>.tmp` cannot be renamed, so one that is closed and still there afterwards counts as lost (`pieces_left`).
+
+## FFmpeg inputs that break off (`packages/ffmpeg/native/pion_ffmpeg_cut.h`)
+
+- a part of `pion_ffmpeg.c`, included once at its end; tests in `pion_ffmpeg_cut_test.h`, the Pion side in `src/cut.pion`.
+- The reader, the copy and whatever else decodes or copies packets have to say the same of the same file: they read with `read_whole` or `next_whole`, never with `next_packet`, take AVERROR_EOF for the end, and then ask `breaks_off` whether it was one, and `cut_says` for the words.
+- `next_packet` still gives half a packet, for those who look at a file (`PacketReader`, captions, keyframes).
+- Ask with the end of what is wanted: a clip or track that lacks nothing is no error. A clip that has nothing to copy for that reason says so too (`remux_add`), not `COPY_EMPTY`, unless `keep_cut` is on. Of a track beside the clips that is known only once the clips went on past it (`track_one`).
+- A copy reads all streams of its inputs, so those it passes over are in `unread` (`map_streams`, `track_read`): sound alone may be whole where the pictures are not.
+- To the MP4 demuxer each packet behind the end is `AVERROR_EOF`, and it has passed over it then: that is not the end yet. `read_whole` goes on, since sound may be there where pictures due earlier are not. Going to a place behind the end must succeed, as in a file and with HTTP (`mem_seek`), or the demuxer stays at that packet for ever. Some versions call it `AVERROR_INVALIDDATA` where the input cannot be gone to but is read on to the end (parts), which `eof_reached` tells from damage: that stays an error.
+- `pion_ffmpeg_cut.h` is in the browser's build too, where only the packet reader says `INPUT_CUT` (the engine there has its own words for it, `CUT_SHORT`); `scripts/c-suite.sh` compiles that with `-D__EMSCRIPTEN__`.
+- Without an index or a length in the file nothing is concluded, and a half packet counts only in containers that say how long each packet is: a streamed WAV or an MPEG-TS that is whole ends like that too. A film that is whole must never be called broken, since the copy would then refuse it.
+- A copy of an address has no `keep_cut`, since `stop` keeps what came after any error of the input (`live_cut`); nothing may go back in it, so there Matroska is not told.
+- The length that a Matroska file gives is read from its first bytes. From a feed, parts or memory they are kept as they go by (`cut_learn`): a program need not have them any more at the end, and parts cannot go back.
 
 ## FFmpeg marks, attachments and timecode (`packages/ffmpeg/native/pion_ffmpeg_streams.h`)
 

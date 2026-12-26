@@ -5,6 +5,13 @@
  * what all of them have to the system in one call and tells those whose part went. When its own did, it goes, and the next
  * one leads. So nobody works for the others for longer than for itself, and each is woken once.
  *
+ * All behind the one that leads next wait until that one goes on. With several cores somebody may compute at its thread by
+ * then, for as long as it likes. So it goes on there only if that thread has nothing to do or comes to it soon, and else at
+ * another one (`call_next`). One that cannot move waits for its thread all the same, and so do those behind it: one with a
+ * limit or a group of its own, one that `stays`, one that is called by somebody who may not run it (`may_run`), a thread
+ * without tasks for example, and all where tasks never move (one core, an older runtime). And one that leads and waits until
+ * the peer has made room, since its thread alone is told of that.
+ *
  * Whoever waits until the peer has made room has its own part with the system and no other. Those of others go there only in
  * a call that does not wait (`send_now`). So one that is in the line can leave it at once, for a cancel or a limit, and none
  * leaves while the system still reads what belongs to it.
@@ -30,10 +37,12 @@ typedef struct sending {
 #ifdef FIBERS
   fiber *f;                      /* NULL: a thread */
   int32_t posted;                /* another thread woke it */
+  _Atomic int64_t beat;          /* its thread had changed tasks so often when it stopped */
 #endif
 } sending;
-#ifndef AWAY
-#define AWAY __attribute__((noinline)) /* there only threads wait, and they stay what they are */
+#ifndef FIBERS /* there only threads wait, and they stay what they are */
+#define AWAY __attribute__((noinline))
+#define INSIDE(n) ((void)0)
 #endif
 #ifdef _WIN32
 typedef WSABUF part;
@@ -84,12 +93,17 @@ int32_t pion_aio_test_send_line(int64_t h) { return (uintptr_t)slot_at(h) % SLOT
 #endif
 
 /* ---- The line ---- */
-static mu g_lines[64] = {[0 ... 63] = MU_INIT}; /* leaves: nothing is locked under one, and no call under it waits */
+static mu g_lines[64] = {[0 ... 63] = MU_INIT}; /* under one only the `mu` of a thread is locked, and no call there waits */
 static mu *line_lock(const slot *s) {
   mu *l = &g_lines[((uintptr_t)s >> 4) * 0x9E3779B97F4A7C15u >> 58];
   SEND_COUNT(LOCKS, 1);
   mu_lock(l);
+  INSIDE(1);
   return l;
+}
+static void line_unlock(mu *l) {
+  INSIDE(-1);
+  mu_unlock(l);
 }
 static void line_in(slot *s, sending *x, int front) {
   sending *f = s->first;
@@ -123,6 +137,8 @@ typedef struct {
   sending *told, **end; /* out of the line, by `next` */
   sending *leads;
 #ifdef FIBERS
+  sched *left_at;       /* the one that leads next goes on at this thread, which has to hear of it, */
+  int32_t due;          /* or lies where others may take it, and one of those has to: see `seats_due` */
   int32_t n;
   struct { sched *s; fiber *first, *last; } to[NEWS_FOR];
 #endif
@@ -131,7 +147,8 @@ static void news_none(news *w) {
   w->told = w->leads = NULL;
   w->end = &w->told;
 #ifdef FIBERS
-  w->n = 0;
+  w->left_at = NULL;
+  w->n = w->due = 0;
 #endif
 }
 #ifdef FIBERS
@@ -151,13 +168,16 @@ static void news_post(news *w) {
   w->n -= quiet;
 }
 static void news_signal(news *w) {
-  if (!w->n) return;
+  if (!w->n && !w->left_at) return;
+  int64_t from = t_sched ? now_ns() : 0;
   POST_GAP();
   for (int32_t i = 0; i < w->n; i++) {
     sched_poke(w->to[i].s);
     atomic_fetch_sub(&w->to[i].s->posting, 1);
   }
   w->n = 0;
+  if (w->left_at) fiber_told(w->left_at);
+  if (from) told_since(from);
 }
 static void call_fiber(news *w, sending *x) {
   fiber *f = x->f;
@@ -190,18 +210,51 @@ static void call_up(news *w, sending *x) {
   (void)w;
   poke(x->fd); /* before `at`, as all of this: behind that its descriptor may be another one */
 }
+#ifdef FIBERS
+/* Whether that thread comes soon to this one of its own, which waits there: it has changed tasks since this one stopped, and since
+ * it had nothing to do last, so they do not stay for long. Of the first one behind either nothing is known. Should one begin to
+ * stay just then, this one waits for it. */
+static int is_soon(int64_t beat, int64_t stopped, uint32_t rested) {
+  uint32_t turns = (uint32_t)beat - rested;
+  return beat - stopped > 1 && turns > 1 && turns < 0xf0000000; /* above that `rested` is the newer one: it has just begun again */
+}
+static int comes_soon(const sched *home, const sending *x) {
+  int64_t beat = atomic_load(&home->beat); /* first, so that `rested` is no older */
+  return is_soon(beat, atomic_load_explicit(&x->beat, memory_order_relaxed), atomic_load_explicit(&home->rested, memory_order_relaxed));
+}
+#ifdef PION_AIO_TESTING
+int32_t pion_aio_test_is_soon(int64_t beat, int64_t stopped, uint32_t rested);
+int32_t pion_aio_test_is_soon(int64_t beat, int64_t stopped, uint32_t rested) { return is_soon(beat, stopped, rested); }
+#endif
+/* The one that leads next. It goes on at its own thread if that has nothing to do or comes to it soon. Else somebody may compute
+ * there, and it goes on at this one, or where there is time, as if it had waited for a `Channel` (`fiber_along`). To take it along
+ * each time would do as well, but took a key-value server 0.8% of its answers. One that is left at a thread that `rests` has
+ * nothing to take back behind its wait (`posted`): that thread takes all that came before a task goes on there (`sched_rests`). */
+static void call_next(news *w, sending *x) {
+  fiber *f = x->f;
+  io_t *call = NULL;
+  sched *home = f ? atomic_load(&f->on) : NULL;
+  int how = !f || home == t_sched ? NOT_ALONG : fiber_leave(f);
+  if (how == NOT_ALONG && f && (home == t_sched || !comes_soon(home, x))) how = fiber_along(f, &call, 0);
+  if (call) { seat_due(t_sched, call); w->due = 1; }
+  if (how == NOT_ALONG) call_up(w, x);
+  if (how == TO_TELL) w->left_at = home;
+}
+#else
+#define call_next call_up
+#endif
 static void told(slot *s, sending *x, int32_t res, news *w) {
   line_out(s, x);
   x->res = res;
   *w->end = x;
   w->end = &x->next;
 }
-/* Lets go of the lock. The one that leads next comes last: those that go on before it may be back with more by then, which it
- * takes along. */
+/* Lets go of the lock. The one that leads next comes behind those of the same thread that were told: they may be back with more
+ * by then, which it takes along. (`news_post` puts them in front of it.) */
 static void tell(mu *l, news *w) {
   *w->end = NULL;
   for (sending *x = w->told; x; x = x->next) call_up(w, x);
-  if (w->leads) call_up(w, w->leads);
+  if (w->leads) call_next(w, w->leads);
   news_post(w);
   for (sending *x = w->told, *next; x; x = next) {
     next = x->next;
@@ -211,9 +264,12 @@ static void tell(mu *l, news *w) {
     SEND_COUNT(CALLED, 1);
     atomic_store_explicit(&w->leads->at, LEADS, memory_order_release);
   }
-  mu_unlock(l);
+  line_unlock(l);
   if (w->told) send_gap(3, 0);
   news_signal(w);
+#ifdef FIBERS
+  if (w->due) seats_due(t_sched);
+#endif
 }
 
 /* ---- With the lead ---- */
@@ -331,7 +387,7 @@ static AWAY int32_t lead(slot *s, task *t, sending *me, int64_t deadline) {
     mu *l = line_lock(s);
     sending *x = s->first;
     int32_t n = gather(x, me, v);
-    mu_unlock(l);
+    line_unlock(l);
     if (n > 1) {
       x = share_out(s, me, n, send_now(s, v, n));
       if (!x) return me->res;
@@ -339,7 +395,7 @@ static AWAY int32_t lead(slot *s, task *t, sending *me, int64_t deadline) {
     if ((r = send_alone(s, t, x, deadline)) || x == me) break;
     l = line_lock(s);
     line_out(s, x);
-    mu_unlock(l);
+    line_unlock(l);
     free(x);
   }
   lead_on(s, me, r);
@@ -347,11 +403,13 @@ static AWAY int32_t lead(slot *s, task *t, sending *me, int64_t deadline) {
 }
 
 /* ---- In the line ---- */
-/* Until it is woken, was canceled or its time is over: whether its descriptor told of something. */
-static int line_sleep(const sending *me, int64_t deadline) {
+/* Until it is woken, was canceled or its time is over: whether its descriptor told of something. A task may be at another thread
+ * behind that, but not one with a limit, of which its own thread alone knows. */
+static AWAY int line_sleep(sending *me, int64_t deadline) {
 #ifdef FIBERS
   if (me->f) {
-    if (me->goes) fiber_park(t_sched);
+    atomic_store_explicit(&me->beat, atomic_load_explicit(&t_sched->beat, memory_order_relaxed), memory_order_relaxed);
+    if (me->goes || deadline == FOREVER) fiber_wait(me->f, !me->goes);
     else fiber_sleep(deadline);
     return 0;
   }
@@ -365,6 +423,13 @@ static int line_sleep(const sending *me, int64_t deadline) {
   if (heard) drain(me->fd);
   return heard;
 }
+#ifdef FIBERS
+/* Something else may have ended the wait at the same moment: nothing of this one may reach the next. */
+static AWAY void line_left(const sending *me) {
+  sched *s = atomic_load(&me->f->on); /* this thread, whichever it is by now */
+  if (atomic_load(&s->posted)) sched_posted(s, me->f);
+}
+#endif
 /* LEADS, or TOLD: it is out of the line, and `res` is what its call answers. */
 static AWAY int32_t line_wait(slot *s, task *t, sending *me, int64_t deadline) {
   int32_t at;
@@ -384,15 +449,14 @@ static AWAY int32_t line_wait(slot *s, task *t, sending *me, int64_t deadline) {
         me->res = e;
         at = TOLD;
       }
-      mu_unlock(l);
+      line_unlock(l);
       if (at >= LEADS) break;
     }
     heard = line_sleep(me, deadline);
     slept = 1;
   }
 #ifdef FIBERS
-  /* Something else may have ended the wait at the same moment: nothing of this one may reach the next. */
-  if (me->posted && atomic_load(&t_sched->posted)) sched_posted(t_sched, me->f);
+  if (me->posted) line_left(me);
   if (me->f) heard = 1;
 #endif
   if (!heard) drain(me->fd);
@@ -415,7 +479,7 @@ static AWAY int32_t send_behind(slot *s, task *t, const uint8_t *p, int32_t len,
   int32_t at = was == LINE_FREE || was == LINE_LEFT ? LEADS : IN_LINE;
   if (at == LEADS || deadline) line_in(s, &me, 0);
   if (at == IN_LINE && deadline) SEND_COUNT(CAME, 1);
-  mu_unlock(l);
+  line_unlock(l);
   if (at == IN_LINE && !deadline) {
     if (!(r = why_go(s, t, FOREVER, 1))) r = TIMED_OUT;
   } else {

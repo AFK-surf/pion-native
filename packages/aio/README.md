@@ -166,6 +166,12 @@ that had to wait go out together, in one call to the system, so it is also faste
 - When more than 1 MiB of it is left then, nothing can be sent on that connection any more: each `send` fails with
   `Os(32)`. Close it.
 - A `Batch` does not wait for these. Send on a connection with one or the other.
+- With more than one core (after 0.13.0) a message does not wait for a task that computes at the thread of its sender, or of one in
+  front of it; only the `send` itself comes back once its thread has time for it. The exceptions: the first one waits until the
+  other side has made room, and just then a task begins to compute at its thread; that thread went from one task to the next while
+  they waited, and only then came to the one that computes; one in front is no task of this `Io`, or is at a thread that opened
+  another group; or the sender or one in front cannot [change its thread](#fibers-an-experiment), since it has a time limit, holds a
+  `Mutex`, has a `Batch` or a group of its own open, or is in `aio::on_one_thread`.
 
 | µs for each `send` on one connection, Linux | `io.lock` around it, 0.12.1 | 0.13.0 |
 | --- | --- | --- |
@@ -338,7 +344,7 @@ try it:
   each has its turn in order again. With 500 to 5000 busy connections that gives 3 to 38% more answers a second, and [some come later](#many-busy-connections-on-one-core).
   With `cores=` all take turns in order, as before.
 - **With more than one core a task may change its thread** (since 0.12.0), but only while it waits: in `recv` or `send` for its connection
-  (on macOS in `recv`), in `sleep`, for a `Channel` without a time limit, in `io.take` or `io.put`, or for a lock. When those who are busy happen to be on
+  (on macOS in a `send` only while it waits for others that send there, after 0.13.0), in `sleep`, for a `Channel` without a time limit, in `io.take` or `io.put`, or for a lock. When those who are busy happen to be on
   one core, some of them go on at another. One that another task wakes goes on at the thread of that task, if that one does little after each wake
   (less than some 5 µs), since a word from core to core takes longer; and those who would have to wait there are taken by whichever thread
   has nothing to do. Should whoever woke it compute on for once, that takes some 40 ms at most. When its turn comes a new

@@ -3340,6 +3340,9 @@ static void test_fiber_gives_back(void) {
   if (getenv("SHOW")) fprintf(stderr, "%d handles, %d threads (%d before), %lld KB more\n", count_fds(), count_threads(), threads, (long long)(memory_taken() - memory) / 1024);
   CHECK(memory_taken() - memory < MUCH);
 }
+/* in `pion_aio_led_test.h` */
+static void test_led_guests(int64_t io);
+static void test_led_again(int64_t io);
 static void test_fibers(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
   int handles = pion_aio_test_open_handles();
@@ -3438,6 +3441,8 @@ static void test_fibers(void) {
   test_sends(io, FIBER);
   RUN(test_fiber_short(io));
   RUN(test_fiber_no_room(io));
+  RUN(test_led_guests(io));
+  RUN(test_led_again(io));
   RUN(test_fiber_no_stack());
   IS(g_held, 0);
   IS(pion_aio_test_owned(), 0);
@@ -4868,6 +4873,7 @@ static int has_any(const char *kind) { /* whether this program has a descriptor 
   return any;
 }
 #endif
+#include "pion_aio_led_test.h"
 #ifdef _WIN32
 __attribute__((unused)) /* one core there so far */
 #endif
@@ -4951,6 +4957,7 @@ static void test_cores(int32_t cores) {
   RUN(test_fiber_batches(io));
   RUN(test_fiber_batch_alone(io));
   test_sends(io, FIBER);
+  test_led(io);
   RUN(test_soft(io));
   RUN(test_chan_answers(io));
   RUN(test_cores_stacks(io));

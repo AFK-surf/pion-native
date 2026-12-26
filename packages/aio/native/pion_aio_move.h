@@ -6,14 +6,14 @@
  * that it moved. An older runtime has no such tids, and then no task moves.
  *
  * Only one that waits goes, and only where the wait says so (`roams`). 1: in `fiber_recv`, `fiber_send` or `fiber_nap`, since
- * nothing but the kernel can end those. 2: in `fiber_wait`, for a `Channel` or a lock, which another task ends. It is given
- * away only once the wait is over: then no other thread knows of it, and it is in no list but that of those that can go on.
- * With 2 whoever wakes it may take it along at once (`fiber_fetch`). Never one that
- * has a group open, whose tasks are at this thread, nor one that `stays`: it has a Pion `Mutex`, which the thread has to
- * unlock that locked it, or a batch, whose ring is the thread's, or it asked for it (`pion_aio_stay`). What a compiler may
- * keep of a thread across a call (where its own things are, that of `errno` too) must not be kept across those waits. So a
- * function that waits like that, and each one that calls it, uses such a thing behind the wait only through one that is
- * `AWAY`; what is inline (`QUICK`) becomes a part of its caller and will not do. The same holds for `call`, behind them.
+ * nothing but the kernel can end those. 2: in `fiber_wait`, for a `Channel`, a lock or the line of a `send`, which another task
+ * ends. It is given away only once the wait is over: then no other thread knows of it, and it is in no list but that of those
+ * that can go on. With 2 whoever wakes it may take it along at once (`fiber_fetch`). Never one that has a group open, whose
+ * tasks are at this thread, nor one that `stays`: it has a Pion `Mutex`, which the thread has to unlock that locked it, or a
+ * batch, whose ring is the thread's, or it asked for it (`pion_aio_stay`). What a compiler may keep of a thread across a call
+ * (where its own things are, that of `errno` too) must not be kept across those waits. So a function that waits like that, and
+ * each one that calls it, uses such a thing behind the wait only through one that is `AWAY`; what is inline (`QUICK`) becomes a
+ * part of its caller and will not do. The same holds for `call`, behind them.
  *
  * Who gives how many to whom: one round is how long a thread takes to come back to the same task (`lap`), and that is what a
  * client waits for. Each thread that never has nothing to do measures its own: the time that passed, divided by how often
@@ -81,6 +81,11 @@ static void fiber_arrived(sched *s, fiber *f) {
  *
  * Whoever wakes one has taken it out of what it waited in, so nobody else does. It has no time in its thread's heap and
  * nothing in its ring (`roams`), and with `loose` it is off its stack. So all that its thread still knows of it is `here`. */
+static int left_there(sched *from, fiber *f) { /* with the `mu` of that thread, which `rests` */
+  int how = fiber_list(from, f) ? TO_TELL : IS_TOLD;
+  still_rests(from);
+  return how;
+}
 static __attribute__((noinline)) int fiber_fetch(sched *s, fiber *f, io_t **call, int calm) {
   sched *from = f->on;
   int quick = is_quick(s) || MOVE_ALL(), how = NOT_ALONG;
@@ -92,10 +97,8 @@ static __attribute__((noinline)) int fiber_fetch(sched *s, fiber *f, io_t **call
   POST_GAP();
   pthread_mutex_lock(&from->mu);
   if (!atomic_load_explicit(&f->loose, memory_order_relaxed)) {} /* a cancel was first, and it goes on there */
-  else if (!quick && !calm && atomic_load(&from->rests)) {
-    how = fiber_list(from, f) ? TO_TELL : IS_TOLD;
-    still_rests(from);
-  } else {
+  else if (!quick && !calm && atomic_load(&from->rests)) how = left_there(from, f);
+  else {
     here_left(from, f);
     atomic_store_explicit(&f->loose, 0, memory_order_relaxed);
     f->in_ring = 0;
@@ -124,6 +127,17 @@ QUICK int fiber_along(fiber *f, io_t **call, int calm) {
   f->in_ring = 0;
   *call = soon_over(s, f, calm);
   return ALONG;
+}
+/* `f` is not to come along if its own thread has nothing to do, even with a quick one: then it goes on there. NOT_ALONG: that
+ * thread does have something to do, or `f` cannot move. */
+static int fiber_leave(fiber *f) {
+  sched *from = f->on;
+  int how = NOT_ALONG;
+  if (!atomic_load_explicit(&f->loose, memory_order_acquire) || !atomic_load(&from->rests)) return how;
+  pthread_mutex_lock(&from->mu);
+  if (atomic_load(&from->rests)) how = left_there(from, f);
+  pthread_mutex_unlock(&from->mu);
+  return how;
 }
 /* The running one can go on already, but its stack is in use still.
  * The thread it goes to may be over by now, and its Io too: but not while a task of that Io is here which may go there. */

@@ -183,6 +183,7 @@ struct sched {
   uint64_t fp;                  /* the controls that the current task must put back */
   int64_t write_rest, write_watch; /* no write is done at once before the first, see `file_at_once` */
   int32_t far;                  /* the kernel tells of more at once than a turn has room for, or there is no ring: a task does itself what it waited for */
+  _Atomic uint32_t rested;      /* the lower half of `beat` when it last had nothing to do */
   _Atomic(fiber *) posted;
   _Atomic int32_t posting;      /* threads that still use this one's `wake_fd` for that */
   _Atomic int32_t told;         /* another thread canceled something here */

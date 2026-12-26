@@ -753,10 +753,13 @@ static void test_send_many(int64_t io, int64_t l, int kind) {
   CHECK(red); /* this test does see it */
 }
 
-static void test_sends(int64_t io, int kind) {
+static int64_t s_listen(int64_t io) { /* and there is something to send */
   unsigned x = 1;
   for (int i = 0; i < PERIOD; i++) g_bytes[i] = g_bytes[i + PERIOD] = (uint8_t)(s_any(&x, 1 << 16) >> 3);
-  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  return pion_aio_listen(io, "127.0.0.1", 9, 0);
+}
+static void test_sends(int64_t io, int kind) {
+  int64_t l = s_listen(io);
   CHECK(l > 0);
   RUN(test_send_alone(io, l, kind));
   RUN(test_send_together(io, l, kind));

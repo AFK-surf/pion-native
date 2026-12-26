@@ -376,11 +376,12 @@ void pion_aio_test_rob(int32_t yes) { atomic_store(&g_rob, yes); }
 static _Atomic int64_t g_guest_looks; /* so many times a guest that may not take what was woken went on looking */
 int64_t pion_aio_test_guest_looks(void);
 int64_t pion_aio_test_guest_looks(void) { return atomic_load(&g_guest_looks); }
-static _Thread_local int32_t t_inside; /* this thread is in a channel, or has a shard's lock */
-#define INSIDE(n) ((void)(t_inside += (n)))
-static void not_inside(void) {
+static _Thread_local int32_t t_inside; /* this thread is in a channel, or has the lock of a shard or of a line */
+static AWAY void inside(int32_t n) { t_inside += n; } /* what locks may stand behind a wait: `pion_aio_move.h` */
+#define INSIDE(n) inside(n)
+static AWAY void not_inside(void) {
   if (!t_inside) return;
-  fprintf(stderr, "aio: another thread of an Io is called with the lock of a channel\n");
+  fprintf(stderr, "aio: another thread of an Io is called with a lock that it may need\n");
   abort();
 }
 #else
@@ -550,6 +551,7 @@ static void posted_lay(sched *s, fiber *f) {
  * leaves it there in one go, with `mu`. */
 static void sched_rests(sched *s, int yes) {
   if (yes) { atomic_store_explicit(&s->rests, 1, memory_order_release); return; }
+  atomic_store_explicit(&s->rested, (uint32_t)s->switches, memory_order_relaxed);
   if (!s->talks) atomic_store(&s->rests, 0);
   else {
     pthread_mutex_lock(&s->mu);

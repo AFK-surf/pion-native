@@ -2853,7 +2853,7 @@ typedef struct mcast_race_shared {
 
 typedef struct mcast_race_ctx {
     mcast_race_shared_t *shared;
-    int64_t ops;
+    int64_t ops; // atomic
     int id;
 } mcast_race_ctx_t;
 
@@ -2888,13 +2888,22 @@ static void *mcast_race_worker(void *raw) {
             rc = pion_udp_send(s, 4, 0, group, port, 0, -1, 0, 0, 0, 0, -1, msg, 1);
             break;
         }
-        ctx->ops++;
+        __atomic_fetch_add(&ctx->ops, 1, __ATOMIC_RELEASE);
         CHECK(rc != PION_UDP_E_OS_BASE - TEST_EBADF && rc != PION_UDP_E_OS_BASE - TEST_ENOTSOCK,
               "unexpected fd-reuse/close race rc=%d (worker=%d)", rc, ctx->id);
         CHECK(rc == 0 || rc == PION_UDP_E_BAD_HANDLE || rc == PION_UDP_E_WOULD_BLOCK || rc <= PION_UDP_E_OS_BASE,
               "unexpected mcast race rc=%d (worker=%d)", rc, ctx->id);
     }
     return NULL;
+}
+
+static int mcast_race_all_began(mcast_race_ctx_t *ctxs) {
+    for (int i = 0; i < 5; i++) {
+        if (__atomic_load_n(&ctxs[i].ops, __ATOMIC_ACQUIRE) == 0) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static void test_multicast_concurrent_close(void) {
@@ -2923,7 +2932,8 @@ static void test_multicast_concurrent_close(void) {
         CHECK(pion_udp_set_multicast_loop_v4(s, 0) == 0, "race set_loop failed");
         __atomic_store_n(&sh.port, local_addr(s).port, __ATOMIC_RELEASE);
         __atomic_store_n(&sh.sock, s, __ATOMIC_RELEASE);
-        for (int y = 0; y < 8; y++) {
+        // The first socket stays until each worker has used it: on a busy machine one may get no turn in all the rounds.
+        for (int y = 0; y < 8 || !mcast_race_all_began(ctxs); y++) {
             sched_yield();
         }
         __atomic_store_n(&sh.sock, 0, __ATOMIC_RELEASE);
@@ -2932,7 +2942,6 @@ static void test_multicast_concurrent_close(void) {
     __atomic_store_n(&sh.stop, 1, __ATOMIC_RELEASE);
     for (int i = 0; i < 5; i++) {
         pthread_join(th[i], NULL);
-        CHECK(ctxs[i].ops > 0, "race worker %d executed 0 operations", i);
     }
 }
 

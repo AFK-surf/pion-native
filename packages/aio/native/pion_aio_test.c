@@ -3145,10 +3145,21 @@ static void test_skip_slots_keeps_free(void) {
   IS(pion_aio_shutdown(io), 0);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   pthread_t watcher;
   CHECK(!pthread_create(&watcher, NULL, watch_over, NULL));
+#ifdef _WIN32
+  if (argc > 1) { /* the one that needs the ports of the machine for itself: PION_SKIP_LAST_PORT leaves it out below */
+    CHECK(!strcmp(argv[1], "last_port"));
+    g_mode = PION_AIO_IOCP;
+    g_name = "last port";
+    RUN(test_last_port());
+    printf("last port ok\n");
+    return 0;
+  }
+#endif
+  (void)argc, (void)argv;
   RUN(test_fake());
   for (unsigned seed = 1; seed <= 20; seed++) RUN(test_fake_random(seed));
   g_name = "fake";
@@ -3201,7 +3212,7 @@ int main(void) {
   g_name = "lost port";
   RUN(test_lost_port());
   g_name = "last port";
-  RUN(test_last_port());
+  if (!getenv("PION_SKIP_LAST_PORT")) RUN(test_last_port());
 #else
   g_name = "kqueue";
   IS(linux_error(11), 35); /* EDEADLK, which Linux numbers like EAGAIN here */

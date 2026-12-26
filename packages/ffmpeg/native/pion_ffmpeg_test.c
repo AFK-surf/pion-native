@@ -1593,6 +1593,43 @@ static int picture(int64_t r, int64_t *info, int *grey, uint8_t red[4]) {
     return 1;
 }
 
+// All sound to the end, in bytes, and when the first of it begins.
+static int64_t all_sound(int64_t r, int64_t *first) {
+    int64_t info[15], n = 0, all = 0;
+    uint8_t *out = NULL;
+    *first = -1;
+    while ((n = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
+        if (info[0] == PION_FFMPEG_KIND_AUDIO) {
+            *first = all == 0 ? info[1] : *first;
+            all += n;
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(n, 0);
+    return all;
+}
+
+// Back at the beginning a film sounds as it did at first, without what the encoder put before it.
+static void test_delay(void) {
+    static const char *const formats[] = {"d.mkv", "d.mp4", "d.mov"};
+    char path[512];
+    for (int i = 0; i < 6; i++) {
+        make(at(path, formats[i % 3]), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\0aac\0"), 4000000);
+        int64_t r = reader(path, i < 3, 1);
+        CHECK(r > 0);
+        int64_t first = 0, again = 0;
+        int64_t all = all_sound(r, &first);
+        EQ(first, 0);
+        for (int k = 0; k < 2; k++) {
+            EQ(pion_ffmpeg_reader_seek(r, 0), 0);
+            EQ(all_sound(r, &again), all);
+            EQ(again, 0);
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        EQ(remove(path), 0);
+    }
+}
+
 static void test_lossy(void) {
     char path[512];
     int64_t info[15];
@@ -8672,6 +8709,7 @@ static const test_t TESTS[] = {
     {test_light, "light", ONE_THREAD},
     {test_passes, "passes", ONE_THREAD},
     {test_lossy, "lossy", MAKES_FILES},
+    {test_delay, "delay", 0},
     {test_no_index, "no index", MAKES_FILES},
     {test_damaged, "damaged", ONE_THREAD},
     {test_hardware, "hardware", 0},

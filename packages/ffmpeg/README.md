@@ -1014,6 +1014,8 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.26.0 | Pictures in NV16 with FFmpeg 5.1, and in NV20 with any before 8.0, could not be read: `Other(-38)`, "Function not implemented" | They come at every size and depth, as with a newer FFmpeg | Nothing |
+| 0.26.0 | For a pixel format that the FFmpeg in use cannot convert, `message()` of that `Other(-38)` said "Function not implemented" | It names the format and the version of FFmpeg, and what to do | Nothing |
 | 0.25.0 | Pictures of 8 bits a colour (`Rgba8`) from the usual YUV formats were made by swscale: single pixels were far off where neighbours differ sharply, and 10-bit pictures of the full range were 0.35 of a step too dark on average | Each colour is within one step of the exact value at the size of the video, and a `Reader` that gives RGBA takes far less processor time: 9.9 ms a picture instead of 27.2 (Linux, x86-64), 4.3 instead of 10.9 (Apple M5 Pro), decoding included, for H.264 of 1920 x 1080. In 4K (8 bits, no HDR to convert) a picture takes at most 6 % more than with the `ffmpeg` command, on six Linux machines | Nothing, unless a program compares pictures with stored ones byte for byte: most films differ by one step in a few pixels |
 | 0.25.0 | FFmpeg printed its errors to the program's stderr, for a file that breaks off hundreds of lines | It prints nothing by itself, and `message()` has the reason ([more](#behaviour)) | Nothing. `set_log_level(ffmpeg::LogLevel::Error)` for the old way |
 | 0.25.0 | Only `check_text` and connections replaced a log callback that the program had set | The first call that opens something does | Set yours after that call |
@@ -1058,6 +1060,8 @@ FFmpeg 5.1 or later, as shared libraries of the system:
 | Linux | `apt install libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`, `apk add ffmpeg-dev` |
 | macOS | `brew install ffmpeg` |
 | Windows | `pacman -S mingw-w64-ucrt-x86_64-ffmpeg` in MSYS2, with the UCRT64 GCC that Pion links with; its `ucrt64/bin` on `PATH` to run |
+
+Two pixel formats need a later one where FFmpeg itself has to convert them, so in a `Filter` or a `Transcoder` that scales or changes the format: NV16 needs 6.0, NV20 needs 8.0. `Reader` gives their pictures with 5.1 too.
 
 iOS and Android have no such libraries. A program for them, or one that should not ask its users to install anything, ships its own: [`bundled/`](bundled/README.md) builds FFmpeg under the LGPL for that, and says what the program has to add to its `pion.toml` and do for the licence. Its `-text` builds can also draw subtitles and text (`subtitles`, `drawtext`), about 2.5 MB more; the others lack those filters. The system's directories are searched last, so the program's own copy wins. Should another dependency bring in an FFmpeg of another major version all the same, every open fails with `Other(ffmpeg::LIBRARY_VERSION)`, whose `message` names the library and both versions.
 

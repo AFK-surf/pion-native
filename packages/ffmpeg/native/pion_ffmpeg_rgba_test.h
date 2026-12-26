@@ -180,8 +180,11 @@ static uint8_t *by_us(const raw_t *p, int w, int h, const rgba_loops_t *loops) {
     return out;
 }
 
-// By swscale alone, as it was done before.
+// By swscale alone, as it was done before. NULL: this one does not read the format (NV16 in FFmpeg 5.1).
 static uint8_t *by_swscale(const raw_t *p, int w, int h) {
+    if (!sws_isSupportedInput(p->format)) {
+        return NULL;
+    }
     uint8_t *out = malloc((size_t)w * (size_t)h * 4 + 64);
     struct SwsContext *s = sws_getContext(p->w, p->h, p->format, w, h, AV_PIX_FMT_RGBA,
                                           SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, NULL, NULL, NULL);
@@ -258,11 +261,11 @@ static void test_rgba_as_good(void) {
             raw_t p = raw_picture(RAW_FORMATS[f / 2], sizes[s][0], sizes[s][1], full, RAW_MATRICES[(f + s) % 3], RAW_FILM, 32, 0);
             double *exact = exact_rgb(&p, w, h);
             uint8_t *got = by_us(&p, w, h, NULL), *was = by_swscale(&p, w, h);
-            how_far_t a = how_far(got, exact, w * h), b = how_far(was, exact, w * h);
+            how_far_t a = how_far(got, exact, w * h);
             CHECK(a.most <= (s == 0 ? 1 : 2) && a.mean < 0.06); // the scaling is swscale's
-            if (!full) { // where swscale takes the white of 10 bits for 1020, which would make this easy
+            if (!full && was != NULL) { // full: swscale takes the white of 10 bits for 1020, which would make this easy
                 ours += a.mean;
-                theirs += b.mean;
+                theirs += how_far(was, exact, w * h).mean;
             }
             free(got);
             free(was);
@@ -326,16 +329,105 @@ static void test_rgba_left(void) {
     for (const AVPixFmtDescriptor *d = av_pix_fmt_desc_next(NULL); d != NULL; d = av_pix_fmt_desc_next(d)) {
         enum AVPixelFormat format = av_pix_fmt_desc_get_id(d);
         if (rgba_can(format)) {
-            raw_t p = raw_picture(format, 21, 7, 0, SWS_CS_ITU709, RAW_NOISE, 3, 0);
-            double *exact = exact_rgb(&p, 21, 7);
-            uint8_t *got = by_us(&p, 21, 7, NULL);
-            CHECK(how_far(got, exact, 21 * 7).most <= 1);
-            free(got);
-            free(exact);
-            raw_free(&p);
+            int sizes = strncmp(d->name, "yuvj", 4) == 0 ? 1 : 2; // the reader gives those by their plain name
+            for (int larger = 0; larger < sizes; larger++) { // larger: swscale has to read it too
+                int w = larger ? 96 : 21, h = larger ? 56 : 7;
+                raw_t p = raw_picture(format, larger ? 48 : 21, larger ? 28 : 7, 0, SWS_CS_ITU709, larger ? RAW_FILM : RAW_NOISE, 3, 0);
+                double *exact = exact_rgb(&p, w, h);
+                uint8_t *got = by_us(&p, w, h, NULL);
+                CHECK(how_far(got, exact, w * h).most <= 1 + larger);
+                free(got);
+                free(exact);
+                raw_free(&p);
+            }
         }
     }
     printf("ok rgba left\n");
+}
+
+// The first picture of `data`, raw ones of `format`, at `width` (0: as it is).
+static int64_t raw_read(const uint8_t *data, int64_t len, const char *format, int width, int deep, uint8_t **out) {
+    char list[128];
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS + 32], info[9];
+    snprintf(list, sizeof(list), "rawvideo|pixel_format|%s|video_size|%dx%d|framerate|25", format, W, H);
+    memcpy(cfg, say_input(1, 0, list), sizeof(cfg));
+    cfg[PION_FFMPEG_RCFG_WIDTH] = width;
+    cfg[PION_FFMPEG_RCFG_DEEP] = deep;
+    int64_t r = pion_ffmpeg_reader_open_bytes(data, len, cfg);
+    CHECK(r > 0);
+    int64_t got = pion_ffmpeg_reader_next(r, out, info);
+    if (got < 0) {
+        char said[256];
+        pion_ffmpeg_strerror((int32_t)got, said, sizeof(said)); // what it says is of this thread's last call
+        CHECK(strstr(said, format) != NULL && strstr(said, av_version_info()) != NULL);
+        CHECK(strstr(said, "such as yuv420p") != NULL); // what to do, to its last word
+    }
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    return got;
+}
+
+// Pictures with U and V in one plane, at any size and depth: the same as with the numbers in three planes, also where
+// swscale reads no pairs (NV16 in FFmpeg 5.1, NV20 before 8.0). What it cannot read at all is named.
+static void test_rgba_pairs(void) {
+    if (!has_demuxer("rawvideo")) {
+        return;
+    }
+    static const enum AVPixelFormat both[][2] = {
+        {AV_PIX_FMT_NV16, AV_PIX_FMT_YUV422P},       {AV_PIX_FMT_NV20LE, AV_PIX_FMT_YUV422P10LE},
+        {AV_PIX_FMT_NV20BE, AV_PIX_FMT_YUV422P10BE}, {AV_PIX_FMT_NV24, AV_PIX_FMT_YUV444P},
+    };
+    enum { LEN = W * H * 2 * 3 };
+    static uint8_t data[2][LEN + 64];
+    for (size_t f = 0; f < FF_ARRAY_ELEMS(both); f++) {
+        int64_t len = 0;
+        for (int k = 0; k < 2; k++) {
+            const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(both[f][k]);
+            uint8_t *planes[4];
+            int strides[4];
+            len = av_image_get_buffer_size(both[f][k], W, H, 1);
+            CHECK(len > 0 && len <= LEN && av_image_fill_arrays(planes, strides, data[k], both[f][k], W, H, 1) == len);
+            for (int i = 0; i < 3 * W * H; i++) {
+                int c = i / (W * H), x = i % W, y = i / W % H;
+                if (c > 0 && x >= AV_CEIL_RSHIFT(W, d->log2_chroma_w)) {
+                    continue;
+                }
+                const AVComponentDescriptor *to = &d->comp[c];
+                uint8_t *at = planes[to->plane] + (ptrdiff_t)strides[to->plane] * y + x * to->step + to->offset;
+                int number = 64 + (x * (c + 2) + y * 3 + c * 40) % 128;
+                if (to->depth == 8) {
+                    *at = (uint8_t)number;
+                } else if ((d->flags & AV_PIX_FMT_FLAG_BE) != 0) {
+                    AV_WB16(at, number * 4 + 1);
+                } else {
+                    AV_WL16(at, number * 4 + 1);
+                }
+            }
+        }
+        for (int kind = 0; kind < 6; kind++) {
+            const int width = (const int[]){0, W / 2 - 1, W * 2}[kind / 2];
+            uint8_t *got = NULL, *want = NULL;
+            int64_t n = raw_read(data[0], len, av_get_pix_fmt_name(both[f][0]), width, kind % 2, &got);
+            CHECK(n > 0);
+            EQ(raw_read(data[1], len, av_get_pix_fmt_name(both[f][1]), width, kind % 2, &want), n);
+            CHECK(memcmp(got, want, (size_t)n) == 0);
+            pion_ffmpeg_free(got);
+            pion_ffmpeg_free(want);
+        }
+    }
+    int refused = 0;
+    static uint8_t any[W * H * 32];
+    for (const AVPixFmtDescriptor *d = av_pix_fmt_desc_next(NULL); d != NULL; d = av_pix_fmt_desc_next(d)) {
+        enum AVPixelFormat format = av_pix_fmt_desc_get_id(d);
+        int64_t len = (d->flags & AV_PIX_FMT_FLAG_HWACCEL) != 0 ? 0 : av_image_get_buffer_size(format, W, H, 1);
+        if (len > 0 && !sws_isSupportedInput(format) && len <= (int64_t)sizeof(any)) {
+            uint8_t *got = NULL;
+            int64_t n = raw_read(any, len, d->name, W / 2, 0, &got);
+            CHECK(n > 0 || n == AVERROR(ENOSYS));
+            refused += n < 0;
+            pion_ffmpeg_free(got);
+        }
+    }
+    printf("ok rgba pairs, and %d formats refused\n", refused);
 }
 
 #if defined(PION_FFMPEG_TESTING)

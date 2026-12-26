@@ -23,6 +23,10 @@ enum {
   PION_AIO_READ, PION_AIO_WRITE, PION_AIO_SYNC, PION_AIO_TIMER, PION_AIO_RECV_ALL
 };
 
+enum {
+  PION_AIO_DELETE_FILE = 1, PION_AIO_DELETE_DIR, PION_AIO_RENAME, PION_AIO_MAKE_DIR, PION_AIO_MAKE_DIRS, PION_AIO_STAT, PION_AIO_LIST
+};
+
 /* One completion, as `pion_aio_batch_wait` writes it. `made` is the new connection of accept / connect, `obj` the object
  * of `target` for `pion_aio_give`, or 0. */
 typedef struct {
@@ -48,6 +52,7 @@ void pion_aio_task_begin(int64_t task);
 void pion_aio_task_end(void);
 void pion_aio_task_cancel(int64_t task);
 int32_t pion_aio_check(int64_t io);
+int64_t pion_aio_doze(int64_t io);
 int32_t pion_aio_sleep(int64_t io, int64_t ms);
 
 int64_t pion_aio_listen(int64_t io, const void *host, int32_t host_len, int32_t port);
@@ -62,6 +67,21 @@ int64_t pion_aio_size(int64_t io, int64_t file);
 int32_t pion_aio_read_at(int64_t io, int64_t file, int64_t at, void *into, int32_t len);
 int32_t pion_aio_write_at(int64_t io, int64_t file, int64_t at, const void *data, int32_t len);
 int32_t pion_aio_sync(int64_t io, int64_t file);
+/* `out` of STAT: kind (0 file, 1 directory, 2 link, 3 other), size, and in nanoseconds since 1970 when it was modified, changed
+ * and accessed, inode, links; 7 numbers of 8 bytes. `b` is the new name of RENAME. */
+int32_t pion_aio_path(int64_t io, int32_t op, const void *a, int32_t a_len, const void *b, int32_t b_len, int32_t follow, void *out);
+int32_t pion_aio_stat(int64_t io, int64_t file, void *out);
+/* For each name the kind, its length in 4 bytes and the name. `out` gets the length of all or an error. */
+void *pion_aio_list_dir(int64_t io, const void *path, int32_t len, void *out);
+void pion_aio_free(void *p);
+/* An address is 4 numbers of 8 bytes, see `pion_aio_udp.h`. */
+int32_t pion_aio_lookup(int64_t io, const void *host, int32_t host_len, int32_t port, int32_t names, void *out, int32_t max);
+int32_t pion_aio_addr_text(const void *addr, void *out, int32_t cap);
+int32_t pion_aio_addr(int64_t io, int64_t handle, int32_t peer, void *out);
+int32_t pion_aio_shutdown_send(int64_t io, int64_t conn);
+int64_t pion_aio_udp_open(int64_t io, const void *host, int32_t host_len, int32_t port);
+int32_t pion_aio_send_to(int64_t io, int64_t socket, const void *data, int32_t len, const void *to, int64_t timeout_ms);
+int32_t pion_aio_receive_from(int64_t io, int64_t socket, void *into, int32_t len, void *out, int64_t timeout_ms);
 void pion_aio_close(int64_t io, int64_t handle);
 /* Writes Pion's object for a new handle to `out`, a free place of an `Array[Option[..]]`; it closes the handle when the last
  * reference to it goes. Once for each handle. `give`: the same for an object that came with a completion. */

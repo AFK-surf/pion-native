@@ -515,7 +515,15 @@ static void *aside_main(void *v) {
   poke(a->over);
   return NULL;
 }
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_asides;
+int32_t pion_aio_test_asides(void);
+int32_t pion_aio_test_asides(void) { return atomic_load(&g_asides); }
+#endif
 static int32_t fiber_aside(int32_t (*f)(void *), void *with) {
+#ifdef PION_AIO_TESTING
+  atomic_fetch_add(&g_asides, 1);
+#endif
   aside a = {.f = f, .with = with, .over = wake_new()};
   pthread_t th;
   pthread_attr_t how;

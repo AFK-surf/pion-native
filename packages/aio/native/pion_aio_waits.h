@@ -9,8 +9,8 @@ enum { TO_RECV, TO_SEND, TO_LOCK };
 typedef struct parked {
   struct parked *next;
   const void *at;
-  fiber *f;
-  int32_t what, woken;
+  fiber *f; /* NULL: a thread, which waits on `fd` */
+  int32_t what, woken, fd;
 } parked;
 typedef struct owned { /* a `Mutex` that somebody has or is about to get, or a scope with threads */
   struct owned *next;
@@ -51,7 +51,7 @@ static shard *shard_of(const void *at) { return &g_shards[((uintptr_t)at >> 4) *
 static const void *who(void) { return t_sched && t_sched->cur != &t_sched->first ? (const void *)t_sched->cur : &t_me; }
 
 static void park_on(shard *h, parked *p, const void *at, int32_t what) { /* with the shard's lock */
-  *p = (parked){.at = at, .f = t_sched->cur, .what = what};
+  *p = (parked){.at = at, .f = t_sched ? t_sched->cur : NULL, .what = what, .fd = -1};
   parked **end = &h->first;
   while (*end) end = &(*end)->next;
   *end = p;
@@ -68,7 +68,7 @@ static int park_off(shard *h, parked *p) {
     }
   int32_t woken = p->woken;
   pthread_mutex_unlock(&h->mu);
-  if (woken) sched_posted(t_sched, p->f); /* nothing of this wait may reach the next one */
+  if (woken && p->f) sched_posted(t_sched, p->f); /* nothing of this wait may reach the next one */
   return woken;
 }
 /* The one that waits longest, or all of them. The poke is under the lock, so that the thread is still there. */
@@ -80,7 +80,8 @@ static void wake_first(const void *at, int32_t what, int all) {
     *pp = p->next;
     atomic_fetch_sub(&g_parked, 1);
     p->woken = 1;
-    fiber_wake(p->f);
+    if (p->f) fiber_wake(p->f);
+    else poke(p->fd);
     if (!all) break;
   }
   pthread_mutex_unlock(&h->mu);
@@ -91,7 +92,48 @@ QUICK void wake_parked(const void *at, int32_t what, int all) {
   if (atomic_load(&g_parked)) wake_first(at, what, all);
 }
 
-/* ---- Channels ---- */
+/* ---- Channels ----
+ * `io.take` and `io.put` say with `pion_aio_doze`, right before they ask the channel, that this one wait may end when their
+ * task is canceled. It then answers as if the time were over, and they look why. */
+static _Thread_local task *t_soft; /* that task, until the call right behind */
+static task *soft_task(void) {
+  task *t = t_soft;
+  t_soft = NULL; /* others may run on this thread before the wait is over */
+  return t;
+}
+static int soft_over(task *t) { return atomic_load(&t->cancel) == 1 || atomic_load(&t->io->closing); }
+static int32_t soft_ask(void *ch, int32_t what, int64_t *out, int64_t v) {
+  return what == TO_RECV ? __real_pion_chan_recv_timeout(ch, 0, out) : __real_pion_chan_try_send(ch, v);
+}
+static int32_t soft_call(task *t, void *ch, int32_t what, int64_t *out, int64_t v) {
+  shard *h = shard_of(ch);
+  for (;;) {
+    int32_t r = soft_ask(ch, what, out, v);
+    if (r < 0) {
+      parked p;
+      int fd = t_sched ? -1 : wake_fd_of(t);
+      gap(0);
+      pthread_mutex_lock(&h->mu);
+      park_on(h, &p, ch, what);
+      p.fd = fd;
+      pthread_mutex_unlock(&h->mu);
+      r = soft_ask(ch, what, out, v);
+      gap(1);
+      int over = 0;
+      if (r < 0 && !(over = soft_over(t))) {
+        struct pollfd wake = {.fd = fd, .events = POLLIN};
+        if (t_sched) fiber_op(IORING_OP_TIMEOUT, -1, 0, 0, 0, 0, FOREVER);
+        else if (poll(&wake, 1, fd < 0 ? 20 : -1) > 0) drain(fd); /* no descriptor left: it looks now and then */
+        over = soft_over(t);
+      }
+      if (park_off(h, &p) && (r >= 0 || over)) wake_parked(ch, what, 0); /* the next one may use it */
+      if (r < 0 && over) return r;
+      if (r < 0) continue;
+    }
+    if (r > 0) wake_parked(ch, what == TO_RECV ? TO_SEND : TO_RECV, 0);
+    return r;
+  }
+}
 int32_t __wrap_pion_chan_send(void *ch, int64_t v) {
   if (!t_sched) {
     int32_t r = __real_pion_chan_send(ch, v);
@@ -118,6 +160,7 @@ int32_t __wrap_pion_chan_send(void *ch, int64_t v) {
   }
 }
 int32_t __wrap_pion_chan_try_send(void *ch, int64_t v) {
+  if (t_soft) return soft_call(soft_task(), ch, TO_SEND, NULL, v);
   int32_t r = __real_pion_chan_try_send(ch, v);
   if (r > 0) wake_parked(ch, TO_RECV, 0);
   else if (r < 0 && t_sched) fiber_turn(); /* it may be asked again and again */
@@ -152,6 +195,7 @@ static int32_t chan_recv(void *ch, int64_t ms, int64_t *out) {
   }
 }
 int32_t __wrap_pion_chan_recv_timeout(void *ch, int64_t ms, int64_t *out) {
+  if (t_soft) return soft_call(soft_task(), ch, TO_RECV, out, 0);
   if (t_sched && ms > 0) return chan_recv(ch, ms, out);
   int32_t r = __real_pion_chan_recv_timeout(ch, ms, out);
   if (r > 0) wake_parked(ch, TO_SEND, 0);

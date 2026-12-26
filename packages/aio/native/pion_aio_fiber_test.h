@@ -758,6 +758,158 @@ static void test_fiber_let_go(int64_t io) {
   IS(pion_aio_shutdown(one), 0);
   atomic_store(&g_on_dec, NULL);
 }
+
+/* ---- `io.take` and `io.put`, with tasks of every kind ---- */
+static int64_t soft(int64_t io, chan *c, int sends, int64_t *v) {
+  for (;;) {
+    int64_t ms = pion_aio_doze(io);
+    if (ms < 0) return ms;
+    IS(ms, INT64_MAX);
+    int32_t r = sends ? __wrap_pion_chan_try_send(c, *v) : __wrap_pion_chan_recv_timeout(c, ms, v);
+    if (r >= 0) return r;
+  }
+}
+static void softly(fjob *j) { int64_t v = 7; j->got = soft(j->io, j->in, j->limit, &v); }
+static void test_soft_handed_on(int64_t io, int sends) {
+  chan c = CHAN(1);
+  fjob j[2] = {{.f = softly, .io = io, .in = &c, .limit = sends, .got = 2}, {.f = softly, .io = io, .in = &c, .limit = sends}};
+  int64_t v;
+  if (sends) IS(chan_put(&c, 1, 0), 1);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 2; i++) {
+    fgo(&j[i]);
+    IS(pion_aio_sleep(io, 2), 0);
+  }
+  /* The first is told of a cancel and is the one that the channel wakes: that wake is the second one's. */
+  pion_aio_task_cancel(j[0].id);
+  IS(sends ? __wrap_pion_chan_recv(&c, &v) : __wrap_pion_chan_send(&c, 7), 1);
+  while (j[0].got == 2) IS(pion_aio_sleep(io, 1), 0);
+  if (j[0].got == 1) IS(sends ? __wrap_pion_chan_recv(&c, &v) : __wrap_pion_chan_send(&c, 7), 1); /* it was faster */
+  else IS(j[0].got, PION_AIO_E_CANCELED);
+  pion_aio_group_exit();
+  IS(j[1].got, 1);
+  IS(c.n, sends);
+}
+static void *shuts_soon(void *p) { nap(5); IS(pion_aio_shutdown(*(int64_t *)p), 0); return NULL; }
+/* A cancel right between the look and the wait, before there is anything that could wake the task. */
+static void dozes_too_late(fjob *j) {
+  int64_t v;
+  IS(pion_aio_doze(j->io), INT64_MAX);
+  pion_aio_task_cancel(j->id);
+  CHECK(__wrap_pion_chan_recv_timeout(j->in, INT64_MAX, &v) < 0);
+  j->got = pion_aio_doze(j->io);
+}
+static void test_soft(int64_t io) {
+  for (int round = 0; round < 40; round++) test_soft_handed_on(io, round & 1);
+  /* Nobody sends: the end of the `Io` ends the wait, and so does that of the channel. */
+  chan c = CHAN(1);
+  fjob late = {.f = dozes_too_late, .io = io, .in = &c};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&late);
+  pion_aio_group_exit();
+  IS(late.got, PION_AIO_E_CANCELED);
+  int64_t other = io_open(4);
+  fjob j = {.f = softly, .io = other, .in = &c};
+  pthread_t t;
+  IS(pion_aio_group_enter(other), 0);
+  fgo(&j);
+  CHECK(!pthread_create(&t, NULL, shuts_soon, &other));
+  pion_aio_group_exit();
+  CHECK(!pthread_join(t, NULL));
+  CHECK(j.got == PION_AIO_E_CANCELED || j.got == PION_AIO_E_CLOSED);
+  j = (fjob){.f = softly, .io = io, .in = &c};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  IS(pion_aio_sleep(io, 2), 0);
+  __wrap_pion_chan_close(&c);
+  pion_aio_group_exit();
+  IS(j.got, 0);
+}
+
+/* The calls for names and datagrams from tasks, where nothing may hold up the others of the thread. */
+static void all_calls(fjob *j) {
+  names_calls(j->io);
+  address_calls(j->io);
+  udp_calls(j->io);
+  j->got = 1;
+}
+static void waits_for_datagram(fjob *j) {
+  char p[8];
+  from_t who;
+  j->got = pion_aio_receive_from(j->io, j->a, p, 8, &who, -1);
+}
+/* What runs outside waits for a task of this very thread. */
+static _Atomic int g_asked, g_answered;
+static void outside_waits(void *p) {
+  for (int i = 0; i < 10000 && !g_answered; i++) { g_asked = 1; nap(1); }
+  *(int64_t *)p = g_answered;
+}
+static void asks_outside(fjob *j) {
+  int64_t got = 0;
+  void *cell = &got;
+  pion_aio_blocking((void *)(uintptr_t)outside_waits, &cell);
+  j->got = got;
+}
+static void answers(fjob *j) {
+  while (!g_asked) IS(pion_aio_sleep(j->io, 1), 0);
+  g_answered = 1;
+}
+int32_t pion_aio_test_asides(void);
+static void lists_aside(fjob *j) {
+  int32_t before = pion_aio_test_asides();
+  int kind;
+  j->got = count_names(j->io, ".", "", &kind);
+  IS(pion_aio_test_asides(), before + 1); /* the ring cannot list a directory */
+}
+/* Once a change of names has begun it is not broken off, so a cancel never hides that it was made. */
+static void makes_dir(fjob *j) {
+  while (j->got == 0) {
+    char name[320];
+    snprintf(name, sizeof name, "%s.%d", g_path, j->nth);
+    int32_t e = on_path(j->io, PION_AIO_MAKE_DIR, name, "", NULL);
+    if (e == 0) IS(rmdir(name), 0);
+    else j->got = e;
+  }
+}
+static void test_fiber_names_whole(int64_t io) {
+  for (int i = 0; i < 40; i++) {
+    fjob j[8];
+    IS(pion_aio_group_enter(io), 0);
+    for (int k = 0; k < 8; k++) { j[k] = (fjob){.f = makes_dir, .io = io, .nth = k}; fgo(&j[k]); }
+    IS(pion_aio_sleep(io, 1), 0);
+    for (int k = 0; k < 8; k++) pion_aio_task_cancel(j[k].id);
+    pion_aio_group_exit();
+    for (int k = 0; k < 8; k++) IS(j[k].got, PION_AIO_E_CANCELED);
+  }
+}
+static void test_fiber_calls(int64_t io) {
+  int64_t a[4];
+  fjob j[4] = {{.f = all_calls, .io = io}, {.f = all_calls, .io = io}, {.f = asks_outside, .io = io}, {.f = answers, .io = io}};
+  g_asked = g_answered = 0;
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 4; i++) fgo(&j[i]);
+  pion_aio_group_exit();
+  for (int i = 0; i < 3; i++) IS(j[i].got, 1);
+  j[0] = (fjob){.f = lists_aside, .io = io};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j[0]);
+  pion_aio_group_exit();
+  CHECK(j[0].got > 0);
+  test_fiber_names_whole(io);
+  for (int i = 0; i < 20; i++) {
+    int64_t s = udp_at(io, "127.0.0.1", a);
+    fjob w = {.f = waits_for_datagram, .io = io, .a = s};
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&w);
+    if (i & 2) IS(pion_aio_sleep(io, 1), 0);
+    if (i & 1) pion_aio_task_cancel(w.id);
+    else pion_aio_close(io, s);
+    pion_aio_group_exit();
+    IS(w.got, i & 1 ? PION_AIO_E_CANCELED : PION_AIO_E_CLOSED);
+    pion_aio_close(io, s);
+  }
+}
+
 static void test_fibers(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
   int handles = pion_aio_test_open_handles(), fds = count_fds();
@@ -784,6 +936,7 @@ static void test_fibers(void) {
   test_fiber_cancels(io);
   test_fiber_cancel_in_full(io);
   test_fiber_woken_in_full(io);
+  test_fiber_calls(io);
   test_fiber_let_go(io);
   test_fiber_scope(io);
   test_fiber_scope_shared(io);
@@ -1500,10 +1653,12 @@ static void test_cores(int32_t cores) {
   test_fiber_cancels(io);
   test_fiber_cancel_in_full(io);
   test_fiber_woken_in_full(io);
+  test_fiber_calls(io);
   test_fiber_let_go(io);
   test_fiber_scope(io);
   test_fiber_scope_shared(io);
   test_fiber_batches(io);
+  test_soft(io);
   test_cores_stacks(io);
   IS(g_held, 0);
   IS(pion_aio_test_owned(), 0);
@@ -1526,6 +1681,7 @@ static void test_fibers_old(void) {
   test_fiber_pair_at_end(io);
   test_fiber_late(io);
   test_fiber_batches(io);
+  test_fiber_calls(io);
   IS(pion_aio_shutdown(io), 0);
   pion_aio_test_old_ring(0);
 }

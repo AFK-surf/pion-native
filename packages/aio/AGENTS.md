@@ -96,6 +96,15 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - What blocks and is not ours goes to `fiber_aside`, on a thread with the stack every other one has (`io.blocking`, names): the closure is frozen before, since its counts are then touched on two threads.
 - `e2e/fibers` holds what must stay true for Pion programs.
 
+## aio names, addresses, datagrams (`packages/aio/native/pion_aio_path.h`, `pion_aio_udp.h`)
+
+- parts of `pion_aio.c`, included once; tests in `pion_aio_names_test.h`, which run on every backend.
+- No call on a name can be broken off, so a cancel counts only before it (`path_start`, `lookup`); in a task of `Fibers` the ring does it, and what the ring has no operation for (or the kernel answers `-EINVAL` to) goes to `fiber_aside`.
+- An address crosses to Pion as four numbers, an IPv4 one always as the mapped one, so that `==` holds whichever kind of socket it came from.
+- A datagram may get lost, on macOS on loopback too: tests send again and never count.
+- `io.take` and `io.put` wait on Pion's own `Channel`: `pion_aio_doze` tells a cancel and gives how long the next wait may last, and on Linux the wrappers (`pion_aio_waits.h`) end such a wait, and no other, when the cancel comes. The ordinary `recv` and `send` stay deaf to it: nobody there expects to be told.
+- `fiber_op` looks for a cancel once more after it is on the list; without that, one that came just before was not heard until the operation ended.
+
 ## aio on Windows (`packages/aio/native/pion_aio_iocp.h`)
 
 - a part of `pion_aio.c`, included once; `pion_aio_win.h` holds the headers, locks and error numbers, which are Linux's (the C runtime of Windows has others).
@@ -108,7 +117,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - Reads with `direct` go to the port; everything else on files goes to the pool, since Windows may block in the call that starts it.
 - Never `SO_REUSEADDR` there (it lets two listen on one port).
 - wine runs the suite and the e2e well enough to work on it; the word that counts is the Windows CI job's.
-- The test counts every handle of the process, so it uses no lock or thread of winpthreads (each lock opens an event at the first contention and never closes it), and leaves out what comes from `CreateEventA`, which is libgcc's: so the library itself must call `CreateEventW` alone.
+- The test counts every handle of the process, so it uses no lock or thread of winpthreads (each lock opens an event at the first contention and never closes it), and leaves out what comes from `CreateEventA`, which is libgcc's, and what WS2_32.dll makes for itself (`leave_out_ws2`): the lock inside `closesocket` makes one event for the whole program the first time a thread waits there, and keeps it. So the library itself must call `CreateEventW` alone, and never `WSACreateEvent`.
 
 ## aio on macOS and iOS
 

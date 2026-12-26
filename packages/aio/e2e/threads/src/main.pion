@@ -648,6 +648,262 @@ fn faked(w : World) -> Unit {
   must(io.shutdown(), "shutdown")
 }
 
+fn os[T](r : Result[T, aio::IoError], code : Int, what : String) -> Unit {
+  match r {
+    Err(aio::IoError::Os(n)) if n == code => ()
+    Err(e) => panic(what + ": " + e.message())
+    Ok(_) => panic(what + ": it went well")
+  }
+}
+
+// Delete, rename, make, list, look at.
+fn names(io : aio::Io, dir : String) -> Unit {
+  must(io.create_dir(dir), "create_dir")
+  os(io.create_dir(dir), 17, "create_dir twice")
+  os(io.create_dir(dir + "/a/b"), 2, "create_dir without a parent")
+  must(io.create_dir_path(dir + "/a//b/ü"), "create_dir_path")
+  must(io.create_dir_path(dir + "/a/b/ü/"), "create_dir_path again")
+  let f = must(io.open_file(dir + "/one", write=true), "one")
+  must(io.write_at(f, 0L, "12345".to_bytes()), "write one")
+  let st = must(io.stat(f), "stat")
+  expect(st.kind == aio::Kind::Plain && st.size == 5L && st.modified > 1700000000000000000L, "what a file is")
+  expect(must(io.stat_file(dir + "/one"), "stat_file") == must(io.stat(f), "stat again"), "the same by name")
+  expect(must(io.stat_file(dir + "/a"), "stat a").kind == aio::Kind::Directory, "a directory")
+  os(io.stat_file(dir + "/none"), 2, "stat_file of nothing")
+  os(io.create_dir_path(dir + "/one/x"), 20, "a file on the way")
+  os(io.delete_file(dir + "/a"), 21, "delete_file of a directory")
+  os(io.delete_dir(dir + "/a"), 39, "delete_dir with something in it")
+  os(io.delete_dir(dir + "/one"), 20, "delete_dir of a file")
+  os(io.delete_file(dir + "/none"), 2, "delete_file of nothing")
+  let all = must(io.list_dir(dir), "list_dir")
+  expect(all.length() == 2, "two names")
+  for e in all {
+    expect(
+      e == aio::DirEntry::{ name: "a", kind: aio::Kind::Directory } || e == aio::DirEntry::{ name: "one", kind: aio::Kind::Plain },
+      "what is listed: " + e.name,
+    )
+  }
+  expect(must(io.list_dir(dir + "/a/b"), "list b")[0].name == "ü", "a name that is not ASCII")
+  expect(must(io.list_dir(dir + "/a/b/ü"), "list ü").length() == 0, "an empty directory")
+  os(io.list_dir(dir + "/one"), 20, "list_dir of a file")
+  os(io.list_dir(dir + "/none"), 2, "list_dir of nothing")
+  // Over one that is there and open.
+  let old = must(io.open_file(dir + "/two", write=true), "two")
+  io.close_file(old)
+  io.close_file(f)
+  must(io.rename(dir + "/one", dir + "/two"), "rename")
+  os(io.stat_file(dir + "/one"), 2, "the old name")
+  expect(must(io.stat_file(dir + "/two"), "the new name").size == 5L, "the new name")
+  os(io.rename(dir + "/one", dir + "/two"), 2, "rename of nothing")
+  refused(io.rename(dir + "/two", ""), aio::IoError::Invalid, "rename to nothing")
+  refused(io.delete_file("a\u{0}b"), aio::IoError::Invalid, "a zero in a name")
+  // Thousands, which a system gives in pieces.
+  for i in 0..<3000 {
+    io.close_file(must(io.open_file(dir + "/a/a-name-of-some-length-" + i.to_string(), write=true), "many"))
+  }
+  let many = must(io.list_dir(dir + "/a"), "list many")
+  expect(many.length() == 3001, "3001 names")
+  for e in many {
+    if e.kind == aio::Kind::Plain {
+      must(io.delete_file(dir + "/a/" + e.name), "delete many")
+    }
+  }
+  must(io.delete_file(dir + "/two"), "delete two")
+  for d in ["/a/b/ü", "/a/b", "/a", ""] {
+    must(io.delete_dir(dir + d), "delete_dir" + d)
+  }
+}
+
+// Addresses, half a close, datagrams.
+fn network(io : aio::Io) -> Unit {
+  let four = must(aio::Address::parse("127.0.0.1", 80), "parse")
+  expect(four.to_string() == "127.0.0.1:80" && !four.is_ipv6(), four.to_string())
+  let six = must(aio::Address::parse("2001:DB8:0:0::1", 65535), "parse six")
+  expect(six.to_string() == "[2001:db8::1]:65535" && six.is_ipv6(), six.to_string())
+  expect(must(aio::Address::parse("::ffff:127.0.0.1", 80), "mapped") == four, "the same address")
+  refused(aio::Address::parse("localhost", 80), aio::IoError::Invalid, "a name is no address")
+  refused(aio::Address::parse("127.0.0.1", 65536), aio::IoError::Invalid, "no port")
+  expect(must(io.lookup("127.0.0.1", 80), "lookup") == [four], "lookup of an address")
+  expect(must(io.lookup("localhost", 80), "localhost").length() >= 1, "lookup of a name")
+
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  let c = must(io.connect("127.0.0.1", must(io.port(l), "port")), "connect")
+  let s = must(io.accept(l), "accept")
+  expect(must(io.peer_address(c), "peer") == must(io.local_address(s), "local"), "both ends of one")
+  expect(must(io.peer_address(s), "peer s") == must(io.local_address(c), "local c"), "both ends of the other")
+  expect(must(io.peer_address(c), "peer").port() == must(io.port(l), "port"), "its port")
+  must(io.send(c, "question".to_bytes()), "send")
+  must(io.shutdown_send(c), "shutdown_send")
+  let room = Bytes::new(64)
+  let mut got = 0
+  while must(io.recv(s, room, from=got), "recv") is n && n > 0 {
+    got = got + n
+  }
+  expect(got == 8, "all that was sent")
+  must(io.send(s, "answer".to_bytes()), "the other way is open")
+  expect(must(io.recv(c, room), "the answer") == 6, "the answer")
+  os(io.send(c, "more".to_bytes()), 32, "send after shutdown_send")
+
+  let a = must(io.bind("127.0.0.1", 0), "bind")
+  let b = must(io.bind("::", 0), "bind six")
+  let at_a = must(io.socket_address(a), "address a")
+  let at_b = must(aio::Address::parse("127.0.0.1", must(io.socket_address(b), "address b").port()), "address b")
+  os(io.bind("127.0.0.1", at_a.port()), 98, "the port is taken")
+  refused(io.receive_from(a, room, timeout_ms=0L), aio::IoError::TimedOut, "nothing there")
+  refused(io.receive_from(a, room, timeout_ms=20L), aio::IoError::TimedOut, "nothing comes")
+  must(io.send_to(a, at_b, "hello".to_bytes()), "send_to")
+  let d = must(io.receive_from(b, room), "receive_from")
+  expect(d == aio::Datagram::{ len: 5, from: at_a, cut: false } && room.slice(0, 5).to_string() == "hello", "a datagram")
+  must(io.send_to(b, d.from, Bytes::new(0)), "an empty one")
+  expect(must(io.receive_from(a, room), "empty") == aio::Datagram::{ len: 0, from: at_b, cut: false }, "an empty one came")
+  must(io.send_to(b, at_a, Bytes::new(1000)), "a long one")
+  must(io.send_to(b, at_a, "xyz".to_bytes(), from=1), "a part")
+  expect(must(io.receive_from(a, room, from=60), "cut") == aio::Datagram::{ len: 4, from: at_b, cut: true }, "cut")
+  expect(must(io.receive_from(a, room), "a part").len == 2, "the rest of the long one is gone")
+  os(io.send_to(a, at_b, Bytes::new(70000)), 90, "too long")
+  os(io.send_to(a, six, Bytes::new(1)), 97, "an IPv6 address on a socket of IPv4")
+  // To a port where nobody is: the socket goes on.
+  let gone = must(io.bind("127.0.0.1", 0), "gone")
+  let at_gone = must(io.socket_address(gone), "gone")
+  io.close_socket(gone)
+  refused(io.send_to(gone, at_a, Bytes::new(1)), aio::IoError::Closed, "a closed socket")
+  must(io.send_to(a, at_gone, Bytes::new(1)), "to nobody")
+  refused(io.receive_from(a, room, timeout_ms=20L), aio::IoError::TimedOut, "nobody answers")
+}
+
+// A wait for a datagram ends when somebody cancels it, or closes the socket.
+fn network_waits(io : aio::Io) -> Unit {
+  let s = must(io.bind("127.0.0.1", 0), "bind")
+  io.group(fn(g) {
+    let one = must(io.concurrent(g, fn() { io.receive_from(s, Bytes::new(8)) }), "concurrent")
+    let _ = io.sleep(20L)
+    refused(io.cancel(one), aio::IoError::Canceled, "canceled")
+    let two = must(io.concurrent(g, fn() { io.receive_from(s, Bytes::new(8)) }), "concurrent")
+    let _ = io.sleep(20L)
+    io.close_socket(s)
+    refused(io.wait(two), aio::IoError::Closed, "closed meanwhile")
+  })
+}
+
+// Channels and a lock whose waits a cancel ends.
+fn queues(io : aio::Io) -> Unit {
+  let some : Channel[String] = Channel::new(1)
+  expect(must(io.put(some, "one"), "put"), "put into an open one")
+  expect(must(io.take(some), "take") == Some("one"), "take")
+  let l = aio::Lock::new(0)
+  io.group(fn(g) {
+    let taker = must(io.concurrent(g, fn() { io.take(some) }), "concurrent")
+    let _ = io.sleep(20L)
+    refused(io.cancel(taker), aio::IoError::Canceled, "take, canceled")
+    expect(some.send("two"), "send")
+    let putter = must(io.concurrent(g, fn() { io.put(some, "three") }), "concurrent")
+    let _ = io.sleep(20L)
+    refused(io.cancel(putter), aio::IoError::Canceled, "put, canceled")
+    // Whoever took, and whoever had no room, goes on once there is something for it.
+    let again = must(io.concurrent(g, fn() { io.put(some, "four") }), "concurrent")
+    let _ = io.sleep(5L)
+    expect(some.recv() == Some("two") && must(io.wait(again), "put four"), "room came")
+    expect(must(io.take(some), "take four") == Some("four"), "what was canceled is not there")
+    let late = must(io.concurrent(g, fn() { io.take(some) }), "concurrent")
+    let _ = io.sleep(5L)
+    expect(some.send("five"), "send five")
+    expect(must(io.wait(late), "take five") == Some("five"), "a value came")
+
+    // One has it, one that waits is canceled, and it is free afterwards.
+    let has : Channel[Unit] = Channel::new(1)
+    let go : Channel[Unit] = Channel::new(1)
+    let one = must(
+      io.concurrent(
+        g,
+        fn() {
+          io.lock(
+            l,
+            fn(v) {
+              let _ = has.send(())
+              let _ = go.recv()
+              (v + 1, v)
+            },
+          )
+        },
+      ),
+      "concurrent",
+    )
+    let _ = has.recv()
+    let two = must(io.concurrent(g, fn() { io.lock(l, fn(v) { (v + 100, ()) }) }), "concurrent")
+    let _ = io.sleep(20L)
+    refused(io.cancel(two), aio::IoError::Canceled, "lock, canceled")
+    let _ = go.send(())
+    expect(must(io.wait(one), "lock") == 0, "what it was")
+    let many : Array[aio::Future[Result[Unit, aio::IoError]]] = []
+    for _ in 0..<8 {
+      many.push(
+        must(
+          io.concurrent(
+            g,
+            fn() {
+              for _ in 0..<200 {
+                io.lock(l, fn(v) { (v + 1, ()) })?
+              }
+              Ok(())
+            },
+          ),
+          "concurrent",
+        ),
+      )
+    }
+    for f in many {
+      must(io.wait(f), "many")
+    }
+    expect(must(io.lock(l, fn(v) { (v, v) }), "the end") == 1601, "nothing was lost")
+
+    // Takers come and go by a cancel while others send: each value comes out once.
+    let ch : Channel[Int] = Channel::new(2)
+    let steady : Array[aio::Future[Int]] = []
+    for _ in 0..<2 {
+      steady.push(
+        must(
+          io.concurrent(
+            g,
+            fn() {
+              let mut sum = 0
+              while io.take(ch) is Ok(Some(v)) {
+                sum = sum + v
+              }
+              sum
+            },
+          ),
+          "concurrent",
+        ),
+      )
+    }
+    let from = must(
+      io.concurrent(
+        g,
+        fn() {
+          for i in 0..<2000 {
+            must(io.put(ch, i), "put many")
+          }
+        },
+      ),
+      "concurrent",
+    )
+    let mut sum = 0
+    for _ in 0..<40 {
+      let brief = must(io.concurrent(g, fn() { io.take(ch) }), "concurrent")
+      if io.cancel(brief) is Ok(Some(v)) {
+        sum = sum + v
+      }
+    }
+    io.wait(from)
+    ch.close()
+    for f in steady {
+      sum = sum + io.wait(f)
+    }
+    expect(sum == 1999000, "each value once: " + sum.to_string())
+    expect(must(io.take(ch), "closed") is None && !must(io.put(ch, 1), "closed"), "a closed one")
+  })
+}
+
 fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
   let io = match aio::Io::open(w, backend~) {
     Ok(io) => io
@@ -664,6 +920,8 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
   alone(io)
   mixed_up(io)
   files(io, dir + "/" + name)
+  names(io, dir + "/names-" + name)
+  network(io)
   everyone(w, backend)
   unheld(io, backend != aio::Backend::Single)
   if backend == aio::Backend::Single {
@@ -671,6 +929,15 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
     expect(r, "one thread cannot promise side by side")
   } else {
     tasks(io, w)
+    network_waits(io)
+    queues(io)
+    if backend == aio::Backend::Fibers {
+      io.group(fn(g) {
+        io.wait(must(io.concurrent(g, fn() { names(io, dir + "/names-in-a-task") }), "concurrent"))
+        io.wait(must(io.concurrent(g, fn() { network(io) }), "concurrent"))
+        io.wait(must(io.concurrent(g, fn() { queues(io) }), "concurrent"))
+      })
+    }
   }
   must(io.shutdown(), "shutdown")
   refused(io.check(), aio::IoError::Closed, "after shutdown")

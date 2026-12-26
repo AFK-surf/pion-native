@@ -17,6 +17,8 @@
 
 /* A program reads the same numbers everywhere, Linux's; the C runtime of Windows has others for most of these. */
 #undef ENAMETOOLONG
+#undef ENOTEMPTY
+#undef EMSGSIZE
 #undef ENETDOWN
 #undef ENETUNREACH
 #undef ECONNABORTED
@@ -31,6 +33,8 @@
 #undef EAFNOSUPPORT
 #undef ECANCELED
 #define ENAMETOOLONG 36
+#define ENOTEMPTY 39
+#define EMSGSIZE 90
 #define EAFNOSUPPORT 97
 #define EADDRINUSE 98
 #define EADDRNOTAVAIL 99

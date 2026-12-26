@@ -133,6 +133,65 @@ let sizes = io.all(files, fn(f) { io.size(f) })?
 
 **目前每个任务就是一个线程**，`Fibers` 除外。`tasks~` 限制同时运行多少个，不写就是 1024：来 2000 个客户，上面那个服务器会拒绝 976 个，除非打开 `Io` 时把它写大。要同时服务几千个连接，请用批量操作。
 
+## 按名字操作文件
+
+```pion
+pub fn save(io : aio::Io, dir : String, data : Bytes) -> Result[Unit, aio::IoError] {
+  io.create_dir_path(dir)?
+  let f = io.open_file(dir + "/state.new", write=true, truncate=true)?
+  io.write_at(f, 0L, data)?
+  io.sync(f)?
+  io.close_file(f)
+  io.rename(dir + "/state.new", dir + "/state")
+}
+```
+
+`delete_file`、`delete_dir`、`rename`、`create_dir`、`create_dir_path`（连同上级目录一起建）、`stat_file` 和 `list_dir` 都收一个路径：绝对路径，或从程序运行的目录算起。`stat(f)` 查的是已经打开的文件。这些操作一旦开始，取消就打断不了。用 `Fibers` 时，它们不会耽误别的任务。
+
+## 地址和 UDP
+
+- `peer_address(c)` 和 `local_address(c)` 告诉你连接两头的地址。`Address` 有 `host()`、`port()` 和 `to_string()`（`[::1]:80`），两个地址可以用 `==` 比。`Address::parse` 读写好的地址，`lookup` 查一个名字的所有地址。
+- `shutdown_send(c)` 只关发送这一边：对方会读到结束，它的回答你照样收得到。
+
+UDP 用 `Socket`：
+
+```pion
+pub fn answer(io : aio::Io, port : Int) -> aio::IoError {
+  let s = match io.bind("::", port) {
+    Ok(s) => s
+    Err(e) => return e
+  }
+  let buf = Bytes::new(2048)
+  while true {
+    match io.receive_from(s, buf) {
+      Ok(d) => {
+        let _ = io.send_to(s, d.from, buf, len=d.len)
+      }
+      Err(e) => return e
+    }
+  }
+  aio::IoError::Closed
+}
+```
+
+一个数据报要么整个到，要么不到；`cut` 为真，说明它比缓冲区长，多出的部分丢了。`Batch` 还不能收发数据报。
+
+## 等别的任务
+
+**要能被取消，就用 `io` 上这几个：** `io.take(channel)`、`io.put(channel, value)` 和 `io.lock(lock, f)`。它们和别的调用一样，被取消时返回 `Err(Canceled)`。`Channel` 自己的 `recv`、`send` 和 `Mutex` 不知道有取消这回事，会一直等下去。
+
+```pion
+pub fn count_up(io : aio::Io, names : Channel[String], total : aio::Lock[Int64]) -> Result[Unit, aio::IoError] {
+  while io.take(names)? is Some(name) {
+    let size = io.stat_file(name)?.size
+    io.lock(total, fn(t) { (t + size, ()) })?
+  }
+  Ok(())
+}
+```
+
+`Channel` 就是 Pion 自己的，别人可以同时用它的 `recv` 和 `send`。`Lock` 是这个库的：它保护的值就放在里面，`f` 拿到这个值，返回新的值和 `io.lock` 要返回的东西。
+
 ## 批量操作
 
 一个线程里同时进行很多操作。缓冲区归这一批所有：交出去之后你手里的值就作废，事件会把它带回来，操作失败时也一样。
@@ -365,6 +424,7 @@ Zig 的 `Evented` 用的是开发版 0.18.0-dev.2015。它还不能监听端口�
 - `sync` 会等到硬盘自己真正写完（`F_FULLFSYNC`），比 `fsync` 慢得多。
 - `direct=true` 读写时绕过缓存，但缓存里已有的数据，系统仍可能拿来用。
 - 不能打开块设备（返回 `Invalid`）。
+- `io.take` 和 `io.put` 最多晚 50 毫秒才知道被取消；`put` 在等空位时，每毫秒看一次。Windows 上也是这样。
 - 除非改过系统设置（`kern.ipc.somaxconn`），一个监听最多让 128 个客户排队。
 
 在 Windows 上，不管用哪种实现：
@@ -373,6 +433,7 @@ Zig 的 `Evented` 用的是开发版 0.18.0-dev.2015。它还不能监听端口�
 - 连接断开之后，Linux 上 `send` 报 `Os(32)` 的地方，这里可能报 `Os(104)` 或 `Os(103)`。
 - 超时最多会晚一个时钟周期（约 16 毫秒，除非程序向系统要了更细的）。
 - `sync` 要求文件是以可写方式打开的，否则返回 `Os(9)`。
+- `rename` 从不替换目录，空的也不行；要被替换的文件如果有人开着，也可能被拒绝：都返回 `Os(13)`。路径超过 259 个字符时，要先打开 Windows 自己的长路径设置。
 - 一个端口只能有一个监听：第二个会被拒绝，不会和第一个并存。文件打开期间，别人仍可读、写、改名和删除它，和 Linux 一样。
 
 **这个库不猜测死锁。** 两个互相等待的任务会一直等下去，除非你设了超时：`Io` 无法知道别的线程会不会叫醒它们。`Stuck` 只有一个意思：任务对自己所在的 `Io` 调用了 `shutdown`。
@@ -446,17 +507,15 @@ Windows 和 macOS 的速度完全没有测过，只检查过能正确工作：�
 只有 `Fibers` 才有的限制写在[上面](#fibers试验)。
 
 - 每批的 `ops` 是 1 到 32000，每个 `Io` 的 `tasks` 是 1 到 32768。
-- 整个进程最多 1048575 个句柄，连接、监听、文件、任务、批和 `Io` 都算在内；有自己任务的连接占两个。同时打开的每多 65536 个，要多占约 3 MB 内存，用到它们的每个批再多占最多 2 MB，之后不会还给系统。用完之后，任何要打开东西的调用都返回 `Os(23)`（`busy()` 为真），新客户留在监听的队列里等，不会被接进来又立刻断开；只有当时已经挂在批里的 `accept` 接到的客户会丢。
-- 目前还查不到对方的地址，也不能只关闭连接的发送方向。
+- 整个进程最多 1048575 个句柄，连接、监听、文件、UDP 套接字、任务、批和 `Io` 都算在内；有自己任务的连接占两个。同时打开的每多 65536 个，要多占约 3 MB 内存，用到它们的每个批再多占最多 2 MB，之后不会还给系统。用完之后，任何要打开东西的调用都返回 `Os(23)`（`busy()` 为真），新客户留在监听的队列里等，不会被接进来又立刻断开；只有当时已经挂在批里的 `accept` 接到的客户会丢。
 - 直接调用有 `timeout_ms`；批量里的单个操作没有超时，请用 `timer` 加 `cancel`。
-- 取消任务或关闭 `Io`，只能叫醒正在等这个库的调用；任务如果在等自己的 `Channel` 或 `Mutex`，叫不醒（`Fibers` 也一样）。要叫醒它，就关掉那个 `Channel`；或者分段等：用 `recv_timeout`，每次醒来调用 `io.check()`，它会告诉你有没有被取消。
+- 取消任务或关闭 `Io`，只能叫醒正在等这个库的调用；任务如果在等 `Channel` 自己的 `recv`、`send` 或 `Mutex`，叫不醒（`Fibers` 也一样）。要能叫醒，就用 [`io.take`、`io.put` 和 `io.lock`](#等别的任务)。
 - `Io` 和 `Batch` 不会自己关，因为关它们可能要等：请写 `io.shutdown()`、`b.close()`。还放在全局变量里、还在用的列表里，或还有一个不结束的任务拿着的连接，也会一直开着。`match` 看过的值会留到函数返回，在循环里则留到这一轮结束；要它早点关，就单独写一个函数，或手动关。
-- `Batch` 只属于打开它的那个线程。`Io`、`Conn`、`Listener` 和 `File` 可以交给任何线程。
+- `Batch` 只属于打开它的那个线程。`Io`、`Conn`、`Listener`、`File`、`Socket`、`Address` 和 `Lock` 可以交给任何线程。
 - 一个调用正在用某个 `Bytes` 时，不要让别的线程去改它，比如通过全局变量。常见的写法编译器会拦住，这一种拦不住。
-- `Io::connect` 用系统的解析器查名字，这一步既不能取消，也不受超时限制。`Batch::connect` 只接受地址。
+- `Io::connect`、`lookup` 和 `bind` 用系统的解析器查名字，这一步既不能取消，也不受超时限制。`Batch::connect` 只接受地址。
 - 用 `direct=true`（绕过页缓存）时，位置和长度都要是 512 字节的整数倍（有些硬盘要 4096），否则返回 `Invalid`。你自己的 `Bytes` 放在内存哪里都行，没有对齐时库会分段复制，每段最多 1 MiB。批量的缓冲区只要不小于 512 字节就总是对齐的，不管 `buf_size` 是多少。
 - 等待中的任务会占一个 `eventfd`（`Fibers` 不占；macOS 上是一个 kqueue，Windows 上是一个事件），所以每个有任务的连接要按两个描述符算。macOS 上每个监听也会多占一个。
-- 在 Windows 上，极少数时候关掉 `Io` 后会多留一个系统句柄，直到程序结束：测试跑了约 460 次，出现过 1 次，用的是 `Threads`。原因还没查清，正在查。
 - 如果 io_uring 本身在一批操作进行中坏了，`wait` 会先交出已经完成的，之后每次都返回那个错误：关掉这一批，另开一批。
 
 ## 测试

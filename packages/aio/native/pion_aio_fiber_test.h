@@ -3523,7 +3523,9 @@ static void takes_turns(fjob *j) {
   IS(__wrap_pion_tl_get(&key, own_plain, 0), was);
   j->a = v;
 }
-/* Two that wake each other and then go on for long: each has a thread of its own, wherever they began, and stays there. */
+/* Two that wake each other and then go on for long: each has a thread of its own, wherever they began, and stays there. So do
+ * those that send on one connection in between (`a`), once they are apart: how long one waits there for the others, and whom it
+ * wakes there, says nothing of how long it computes. */
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
 #define LONG_ENOUGH 500 /* us: more than twice `QUICK_NS` */
 #else
@@ -3534,86 +3536,52 @@ static void goes_on_after(fjob *j) {
   int64_t v = 1, on = 1;
   for (int apart = 0; on && v; apart += atomic_load(&g_side[0]) != atomic_load(&g_side[1])) {
     atomic_store(&g_side[j->nth], this_thread());
-    on = j->nth || apart < j->limit; /* the first one says when it is over */
+    on = j->nth || apart < j->limit || (j->a && j->waits < j->limit); /* the first one says when it is over */
     IS(__wrap_pion_chan_send(j->out, on), 1);
     for (int64_t end = now_us() + LONG_ENOUGH; now_us() < end;) {}
+    if (j->a && apart) {
+      j->waits += pion_aio_test_send_line(j->a) != 0; /* somebody sends */
+      IS(pion_aio_send(j->io, j->a, "a", 1, -1), 0);
+    }
     IS(__wrap_pion_chan_recv(j->in, &v), 1);
   }
 }
-static void test_cores_apart(int64_t io) {
+static void stay_apart(int64_t io, int64_t conn) {
   int64_t pulled = pion_aio_test_pulled();
   fjob j[2];
   chan *c[2] = {CHAN(2), CHAN(2)}; /* neither ever waits for room */
   IS(pion_aio_group_enter(io), 0);
-  for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = goes_on_after, .io = io, .in = c[i], .out = c[i ^ 1], .nth = i, .limit = 40}; fgo(&j[i]); }
+  for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = goes_on_after, .io = io, .a = conn, .in = c[i], .out = c[i ^ 1], .nth = i, .limit = 40}; fgo(&j[i]); }
   pion_aio_group_exit();
   IS(pion_aio_test_pulled(), pulled);
   for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
 }
-/* Those that compute, send on one connection and then say that they are ready do little after that wake, so whoever gives them
- * work may come along to each of them. But they are not all in one place for that, and in each other's way: at one thread no two
- * of them would ever compute at the same moment. */
-enum { SHARERS = 3 };
-static struct { int64_t c; int fd; chan *in[SHARERS], *out; _Atomic int over, now, beside; } g_sharers;
+static void test_cores_apart(int64_t io) { stay_apart(io, 0); }
+static struct { int64_t io, c; int fd; _Atomic int over; } g_sharers;
 static void *reads_it_all(void *p) {
   static char x[1 << 16];
   while (get(g_sharers.fd, x, sizeof x) > 0) {}
   return p;
 }
-static void keeps_it_busy(fjob *j) {
-  static uint8_t p[1 << 16];
-  while (!g_sharers.over) IS(pion_aio_send(j->io, g_sharers.c, p, sizeof p, -1), 0);
-}
-static void computes_then_sends(fjob *j) {
-  int64_t v;
-  while (__wrap_pion_chan_recv(g_sharers.in[j->nth], &v) > 0) {
-    if (atomic_fetch_add(&g_sharers.now, 1)) atomic_fetch_add(&g_sharers.beside, 1);
-    for (int64_t end = now_us() + LONG_ENOUGH; now_us() < end;) {}
-    atomic_fetch_sub(&g_sharers.now, 1);
-    IS(pion_aio_send(j->io, g_sharers.c, "a", 1, -1), 0);
-    IS(__wrap_pion_chan_send(g_sharers.out, j->nth), 1);
-  }
-}
-static void gives_them_work(fjob *j) {
-  int64_t who;
-  for (int i = 0; i < j->limit + SHARERS; i++) {
-    if (i < SHARERS) who = i;
-    else IS(__wrap_pion_chan_recv(g_sharers.out, &who), 1);
-    if (i < j->limit) IS(__wrap_pion_chan_send(g_sharers.in[who], 0), 1);
-    else __wrap_pion_chan_close(g_sharers.in[who]);
-  }
-  g_sharers.over = 1;
-}
-static int sends_apart(int64_t io, int64_t *waited) { /* how many of 120 times one began while another one computed */
-  static void (*const does[])(fjob *) = {computes_then_sends, computes_then_sends, computes_then_sends, keeps_it_busy, gives_them_work};
-  int64_t came = s_count(S_CAME), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
-  int small = 8 << 10;
-  fjob j[SHARERS + 2];
-  pthread_t t;
-  g_sharers.over = g_sharers.beside = 0;
-  g_sharers.c = pair(io, l, &g_sharers.fd);
-  CHECK(!setsockopt(pion_aio_test_fd(g_sharers.c), SOL_SOCKET, SO_SNDBUF, &small, sizeof small) && !pthread_create(&t, NULL, reads_it_all, NULL));
-  g_sharers.out = CHAN(SHARERS); /* nobody waits there after having computed, and looks quick for that */
-  for (int i = 0; i < SHARERS; i++) g_sharers.in[i] = CHAN(1);
-  IS(pion_aio_group_enter(io), 0);
-  for (int i = 0; i < SHARERS + 2; i++) { j[i] = (fjob){.f = does[i], .io = io, .nth = i, .limit = 120}; fgo(&j[i]); }
-  pion_aio_group_exit();
-  if (s_count(S_CAME) - came > *waited) *waited = s_count(S_CAME) - came;
-  pion_aio_close(io, g_sharers.c);
-  CHECK(!pthread_join(t, NULL));
-  hang_up(g_sharers.fd);
-  pion_aio_close(io, l);
-  for (int i = 0; i < SHARERS; i++) pion_rc_dec(g_sharers.in[i]);
-  pion_rc_dec(g_sharers.out);
-  return g_sharers.beside;
+static void *keeps_it_busy(void *p) { /* no task: beside one a thread has something to do, and what is woken there goes elsewhere */
+  static uint8_t x[1 << 16];
+  while (!g_sharers.over) IS(pion_aio_send(g_sharers.io, g_sharers.c, x, sizeof x, -1), 0);
+  return p;
 }
 static void test_cores_apart_sending(int64_t io) {
-  int64_t from = now_us(), waited = 0; /* for each other, on that connection */
-  int most = 0;
-  for (int rounds = 0, n; (most < 10 || waited <= 30) && (rounds < 30 || now_us() - from < 3000000); rounds++)
-    if ((n = sends_apart(io, &waited)) > most) most = n;
-  CHECK(waited > 30);
-  CHECK(most >= 10);
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  pthread_t t[2];
+  g_sharers.io = io;
+  g_sharers.over = 0;
+  g_sharers.c = pair(io, l, &g_sharers.fd);
+  CHECK(!pthread_create(&t[0], NULL, reads_it_all, NULL) && !pthread_create(&t[1], NULL, keeps_it_busy, NULL));
+  stay_apart(io, g_sharers.c);
+  g_sharers.over = 1;
+  CHECK(!pthread_join(t[1], NULL));
+  pion_aio_close(io, g_sharers.c);
+  CHECK(!pthread_join(t[0], NULL));
+  hang_up(g_sharers.fd);
+  pion_aio_close(io, l);
 }
 void pion_aio_test_rob(int32_t yes);
 /* A cancel and what is waited for come at the same moment, and with that a wake that would take the task along: nothing that

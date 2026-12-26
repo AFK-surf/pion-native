@@ -347,6 +347,9 @@ void __wrap_pion_sleep_ms(void *w, int32_t ms) {
   if (!t_sched) { /* as the runtime does it */
 #ifdef _WIN32
     if (ms > 0) Sleep((DWORD)ms);
+#elif defined(__APPLE__) /* or rather as it means to, see `poll_until` */
+    int64_t until = now_ns() + (ms > 0 ? ms * INT64_C(1000000) : 0);
+    while (ms > 0 && poll_until(NULL, 0, until) < 0 && errno == EINTR) {}
 #else
     struct timespec t = {ms / 1000, ms % 1000 * 1000000L};
     while (ms > 0 && nanosleep(&t, &t) && errno == EINTR) {}

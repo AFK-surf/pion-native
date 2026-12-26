@@ -2732,6 +2732,27 @@ static void test_fiber_crowd(int64_t io) {
   pion_rc_dec(c);
 }
 #include "pion_aio_chan_test.h"
+#ifdef __APPLE__
+/* Nobody whose sleep somebody waits for sleeps in what may end late there (`poll_until`), a thread as little as a task. The clock
+ * would not tell: now and then that ends in time too. */
+static int32_t sleeps_in_each(int64_t io, chan *none) {
+  int32_t late = pion_aio_test_late_sleeps();
+  int64_t v, from = now_us();
+  IS(pion_aio_sleep(io, 2), 0);
+  __wrap_pion_sleep_ms(NULL, 2);
+  IS(__wrap_pion_chan_recv_timeout(none, 2, &v), -1);
+  CHECK(now_us() - from >= 6000);
+  return pion_aio_test_late_sleeps() - late;
+}
+static void test_in_time(int64_t io) {
+  chan *none = CHAN(1);
+  if (pion_aio_test_words(1)) IS(sleeps_in_each(io, none), 0);
+  IS(pion_aio_group_enter(io), 0);
+  IS(sleeps_in_each(io, none), 0);
+  pion_aio_group_exit();
+  pion_rc_dec(none);
+}
+#endif
 /* A crowd at the door: for each client one task looks, not all. The first one, which asks the system, leaves early, and so do
  * others: whoever is next takes over. */
 static void at_door(fjob *j) {
@@ -3374,6 +3395,9 @@ static void test_fibers(void) {
   RUN(test_fiber_held_before(io));
   RUN(test_fiber_held_across(io));
   RUN(test_fiber_sleep(io));
+#ifdef __APPLE__
+  RUN(test_in_time(io));
+#endif
   RUN(test_fiber_rounding(io));
   RUN(test_fiber_full_ring(io));
   RUN(test_fiber_times(io));

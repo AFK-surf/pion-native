@@ -1272,6 +1272,8 @@ static struct {
   int64_t first; /* at which of these it called whoever sleeps for the first time, 0: never */
   int64_t calls; /* so often it did that */
   int64_t nap;   /* so long it was to its next look at most, in ns */
+  int64_t naps;  /* so often it slept until then */
+  int64_t late;  /* and so often of these in what may end late */
 } g_soon;
 void pion_aio_test_soon(int64_t *out);
 void pion_aio_test_soon(int64_t *out) {
@@ -1290,19 +1292,31 @@ static void soon_looked(int called) {
   g_soon.calls += called;
   if (called && !g_soon.first) g_soon.first = g_soon.saw;
 }
+static void soon_slept(int64_t nap, int32_t late) {
+  if (nap > g_soon.nap) g_soon.nap = nap;
+  g_soon.naps++;
+  g_soon.late += late;
+}
 #else
 #define LOOK_NOW() 0
 #define LOOKS_NOW() ((void)0)
 #define SECOND() 1000000000
 #endif
-/* With `g_watch_lock`: until then, or until something changed. */
-static void watch_until(int64_t at) {
+/* With `g_watch_lock`: until then, or until something changed. `soon`: only until its next look, which on macOS it does not
+ * sleep past (`poll_until`). There nobody can call it meanwhile, and nobody needs to: that it has to look so often is what it would
+ * be called for, and a test waits for those 20 ms. When it goes on too early it asks for the time again before it looks. */
+static void watch_until(int64_t at, int soon) {
+  (void)soon;
 #ifdef _WIN32
   int64_t left = at - now_ns();
   if (left > 0) cv_wait_ms(&g_watch_call, &g_watch_lock, (DWORD)(left / 1000000) + 1);
 #elif defined(__APPLE__)
   int64_t left = at - now_ns();
-  if (left > 0) pthread_cond_timedwait_relative_np(&g_watch_call, &g_watch_lock, &(struct timespec){(time_t)(left / 1000000000), (long)(left % 1000000000)});
+  if (soon) {
+    pthread_mutex_unlock(&g_watch_lock);
+    poll_until(NULL, 0, at);
+    pthread_mutex_lock(&g_watch_lock);
+  } else if (left > 0) pthread_cond_timedwait_relative_np(&g_watch_call, &g_watch_lock, &(struct timespec){(time_t)(left / 1000000000), (long)(left % 1000000000)});
 #else
   pthread_cond_timedwait(&g_watch_call, &g_watch_lock, &(struct timespec){.tv_sec = (time_t)(at / 1000000000), .tv_nsec = (long)(at % 1000000000)});
 #endif
@@ -1336,9 +1350,12 @@ static void *stall_watch(void *v) {
       int soon = atomic_load(&g_brisk);
       int64_t at = soon && next < end ? next : end;
 #ifdef PION_AIO_TESTING
-      if (soon && at - now > g_soon.nap) g_soon.nap = at - now;
+      int32_t late = pion_aio_test_late_sleeps();
 #endif
-      watch_until(at);
+      watch_until(at, soon);
+#ifdef PION_AIO_TESTING
+      if (soon) soon_slept(at - now, pion_aio_test_late_sleeps() - late);
+#endif
     }
     LOOKS_NOW();
     for (sched *s = g_watched; s; s = s->next) {

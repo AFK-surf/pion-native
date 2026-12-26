@@ -14,6 +14,7 @@
  * keep others from what they could do now. So the tasks of one thread are a party, all plain threads are one, the parties
  * are a ring, and whether there is anybody to wake is one look at two words, however many wait. */
 #ifdef __APPLE__
+#include <dlfcn.h>
 #include <os/lock.h>
 #elif defined(__linux__)
 #include <linux/futex.h>
@@ -36,16 +37,34 @@ typedef struct waiter { /* on the stack of the one that waits */
 #endif
 } waiter;
 #define CELLS 16 /* so many values lie in the channel itself */
-/* The lock of a channel, taken twice for each value: a `pthread_mutex_t` is a call that first asks of which kind it is. */
-#ifdef __APPLE__
-typedef os_unfair_lock lock;
-static void lock_new(lock *l) { *l = OS_UNFAIR_LOCK_INIT; }
-QUICK void lock_take(lock *l) { os_unfair_lock_lock(l); }
-QUICK void lock_leave(lock *l) { os_unfair_lock_unlock(l); }
-#else
-typedef _Atomic int32_t lock; /* 0: free, 1: taken, 2: and somebody may sleep for it */
 /* Sleeps while `at` holds `is`, until it is called or `until`: it may also wake for nothing. */
-#ifdef _WIN32
+#ifdef __APPLE__
+/* Only from macOS 14.4 on is there a call for that. Found by name, since the program may be built with an older SDK, or run on
+ * an older system. */
+static struct {
+  int (*wait)(void *at, uint64_t is, size_t size, uint32_t how, uint32_t clock, uint64_t ns); /* `os_sync_wait_on_address_with_timeout` */
+  int (*call)(void *at, size_t size, uint32_t how);                                             /* `os_sync_wake_by_address_any` */
+} g_mac;
+static __attribute__((constructor)) void words_begin(void) {
+  void *wait = dlsym(RTLD_DEFAULT, "os_sync_wait_on_address_with_timeout"), *call = dlsym(RTLD_DEFAULT, "os_sync_wake_by_address_any");
+  if (!wait || !call) return;
+  memcpy(&g_mac.wait, &wait, sizeof wait);
+  memcpy(&g_mac.call, &call, sizeof call);
+}
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_no_words;
+int32_t pion_aio_test_words(int32_t on); /* 0: as before macOS 14.4. Whether there are any */
+int32_t pion_aio_test_words(int32_t on) { atomic_store(&g_no_words, !on); return g_mac.call != NULL; }
+#define HAS_WORDS() (g_mac.call && !atomic_load(&g_no_words))
+#else
+#define HAS_WORDS() (g_mac.call != NULL)
+#endif
+static void word_wait(_Atomic int32_t *at, int32_t is, int64_t until) {
+  int64_t left = until == FOREVER ? INT64_MAX / 4 : until - now_ns(); /* that is 73 years */
+  if (left > 0) g_mac.wait((void *)at, (uint32_t)is, sizeof is, 0, 32 /* `OS_CLOCK_MACH_ABSOLUTE_TIME` */, (uint64_t)left);
+}
+static void word_call(_Atomic int32_t *at) { g_mac.call((void *)at, sizeof *at, 0); }
+#elif defined(_WIN32)
 static void word_wait(_Atomic int32_t *at, int32_t is, int64_t until) { g_win.wait(at, &is, sizeof is, until == FOREVER ? INFINITE : ms_until(until)); }
 static void word_call(_Atomic int32_t *at) { g_win.call(at); }
 #else
@@ -59,6 +78,14 @@ static void word_wait(_Atomic int32_t *at, int32_t is, int64_t until) {
 }
 static void word_call(_Atomic int32_t *at) { syscall(SYS_futex, at, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
 #endif
+/* The lock of a channel, taken twice for each value: a `pthread_mutex_t` is a call that first asks of which kind it is. */
+#ifdef __APPLE__
+typedef os_unfair_lock lock;
+static void lock_new(lock *l) { *l = OS_UNFAIR_LOCK_INIT; }
+QUICK void lock_take(lock *l) { os_unfair_lock_lock(l); }
+QUICK void lock_leave(lock *l) { os_unfair_lock_unlock(l); }
+#else
+typedef _Atomic int32_t lock; /* 0: free, 1: taken, 2: and somebody may sleep for it */
 static void lock_new(lock *l) { atomic_init(l, 0); }
 static __attribute__((noinline)) void lock_wait(lock *l) {
   while (atomic_exchange_explicit(l, 2, memory_order_acquire)) word_wait(l, 2, FOREVER);
@@ -218,8 +245,9 @@ QUICK int64_t take_out(channel *c) {
 
 /* ---- Waking ---- */
 #ifdef __APPLE__
-/* No system call there waits for a word. A thread borrows one of these to sleep in, and none is ever freed: whoever wakes it
- * may still be at it when its next one already sleeps there, which then looks once in vain. */
+/* Where no call waits for a word (`HAS_WORDS`) a thread borrows one of these to sleep in, and none is ever freed: whoever wakes it
+ * may still be at it when its next one already sleeps there, which then looks once in vain. Whoever sleeps there for so long at
+ * most may go on late, see `poll_until`. */
 typedef struct bed {
   struct bed *next;
   pthread_mutex_t mu;
@@ -244,16 +272,12 @@ static void bed_leave(bed *b) {
   g_beds = b;
   pthread_mutex_unlock(&g_beds_lock);
 }
-typedef bed *thread_at;
-#define THREAD_AT(w) ((w)->bed)
-#define lie_down(w, sleeps) ((w)->bed = (sleeps) ? bed_take() : NULL)
-#define get_up(w) ((w)->bed ? bed_leave((w)->bed) : (void)0)
-static void thread_wake(bed *b) {
+static void bed_call(bed *b) {
   pthread_mutex_lock(&b->mu); /* it has looked before this, and sleeps, or looks behind it */
   pthread_cond_broadcast(&b->cv);
   pthread_mutex_unlock(&b->mu);
 }
-static void thread_sleep(waiter *w, int64_t until) {
+static void bed_sleep(waiter *w, int64_t until) {
   bed *b = w->bed;
   pthread_mutex_lock(&b->mu);
   while (atomic_load_explicit(&w->got, memory_order_acquire) == WAITING) {
@@ -264,17 +288,34 @@ static void thread_sleep(waiter *w, int64_t until) {
   }
   pthread_mutex_unlock(&b->mu);
 }
+#define lie_down(w, sleeps) ((w)->bed = (sleeps) && !HAS_WORDS() ? bed_take() : NULL)
+#define get_up(w) ((w)->bed ? bed_leave((w)->bed) : (void)0)
 #else
-/* Only the address goes to the kernel, which does not look there: if its thread is gone by then, at worst somebody else who
- * waits at the same place looks once in vain. */
-typedef _Atomic int32_t *thread_at;
-#define THREAD_AT(w) (&(w)->got)
 #define lie_down(w, sleeps) ((void)(sleeps))
 #define get_up(w) ((void)0)
-static void thread_wake(_Atomic int32_t *at) { word_call(at); }
-/* Keep the compiler from working out seconds and nanoseconds in a task that never calls this. */
-static __attribute__((noinline)) void thread_sleep(waiter *w, int64_t until) { word_wait(&w->got, WAITING, until); }
 #endif
+/* Only the address goes to the kernel, which does not look there: if its thread is gone by then, at worst somebody else who
+ * waits at the same place looks once in vain. */
+typedef void *thread_at;
+static thread_at thread_of(waiter *w) {
+#ifdef __APPLE__
+  if (w->bed) return w->bed;
+#endif
+  return (void *)&w->got;
+}
+static void thread_wake(thread_at at) {
+#ifdef __APPLE__
+  if (!HAS_WORDS()) { bed_call(at); return; }
+#endif
+  word_call(at);
+}
+/* Keep the compiler from working out seconds and nanoseconds in a task that never calls this. */
+static __attribute__((noinline)) void thread_sleep(waiter *w, int64_t until) {
+#ifdef __APPLE__
+  if (w->bed) { bed_sleep(w, until); return; }
+#endif
+  word_wait(&w->got, WAITING, until);
+}
 /* What is left to do for a woken one once the lock is free: a call of the system. Where several are woken in one go (`close`,
  * a drain) only the last one's waits that long. */
 typedef struct {
@@ -325,7 +366,7 @@ static __attribute__((noinline)) void wake_far(waiter *w, int32_t got, bell *b) 
     if (w->fd >= 0) poke(w->fd);
     else {
       if (b->thread) ring_now(b);
-      b->thread = THREAD_AT(w);
+      b->thread = thread_of(w);
       b->due = 1;
     }
   } else if ((how = fiber_along(f, &call, b->calm)) == ALONG) { /* it goes on here, or where there is time */

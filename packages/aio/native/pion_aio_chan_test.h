@@ -103,7 +103,8 @@ static void test_chan_objects(void) {
   IS(g_things, 0);
   pion_rc_dec(c);
 }
-/* Only the first of those that wait is called, and it calls the next: each has to get its own. */
+/* Only the first of those that wait is called, and it calls the next: each has to get its own, also one that waits for so long at
+ * most. */
 static void test_chan_called_in_turn(void) {
   enum { SOME = 3 };
   chan *c = CHAN(SOME);
@@ -111,11 +112,25 @@ static void test_chan_called_in_turn(void) {
   pthread_t t[SOME];
   int64_t sum = 0;
   watch_waits();
-  for (int i = 0; i < SOME; i++) { a[i] = (call){.c = c}; CHECK(!pthread_create(&t[i], NULL, takes_one, &a[i])); }
+  for (int i = 0; i < SOME; i++) { a[i] = (call){.c = c, .ms = i & 1 ? 3600000 : 0}; CHECK(!pthread_create(&t[i], NULL, takes_one, &a[i])); }
   until_waits(SOME);
   for (int i = 0; i < SOME; i++) IS(__wrap_pion_chan_send(c, 10 << i), 1);
   for (int i = 0; i < SOME; i++) { CHECK(!pthread_join(t[i], NULL)); IS(a[i].r, 1); sum += a[i].v; }
   IS(sum, 70);
+  pion_rc_dec(c);
+}
+/* A thread that waits sleeps, with a limit and without: it does not go round and round. */
+static void test_chan_sleeps(void) {
+  chan *c = CHAN(1);
+  call a[2] = {{.c = c}, {.c = c, .ms = 3600000}};
+  pthread_t t[2];
+  watch_waits();
+  for (int i = 0; i < 2; i++) CHECK(!pthread_create(&t[i], NULL, takes_one, &a[i]));
+  until_parks(2);
+  nap(20);
+  CHECK(g_parks < 10); /* one may wake for nothing now and then */
+  for (int i = 0; i < 2; i++) IS(__wrap_pion_chan_send(c, 7), 1);
+  for (int i = 0; i < 2; i++) { CHECK(!pthread_join(t[i], NULL)); IS(a[i].v, 7); }
   pion_rc_dec(c);
 }
 /* It takes what lies there, not what the others bring once there is room, and as many of those then come in. */
@@ -202,7 +217,7 @@ static void test_chan_stack_gone(void) {
   pthread_attr_destroy(&at);
   pion_rc_dec(c);
 }
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 static void is_signaled(int sig) { (void)sig; }
 static void test_chan_signal(void) { /* one that ends the sleep of a thread does not end its wait */
   chan *c = CHAN(1);
@@ -1141,21 +1156,42 @@ static void test_chan_batch(int64_t io, int sends) {
     pion_rc_dec(g_many.c[k]);
   }
 }
+#ifdef __APPLE__
+int32_t pion_aio_test_late_sleeps(void), pion_aio_test_words(int32_t on);
+static int g_in_words; /* whether a thread sleeps in the word that it waits for, and not in a condition, as before macOS 14.4 */
+#endif
 static void test_chan_alone(void) {
   RUN(test_chan_order());
   RUN(test_chan_objects());
   RUN(test_chan_called_in_turn());
+  RUN(test_chan_sleeps());
   RUN(test_chan_drain());
   RUN(test_chan_stack_gone());
   RUN(test_chan_idle());
 #ifdef __linux__
   RUN(test_chan_signal());
+#elif defined(__APPLE__)
+  if (g_in_words) RUN(test_chan_signal());
 #endif
 #if !defined(__SANITIZE_THREAD__) && !defined(_WIN32)
   RUN(test_chan_ends());
 #endif
   pion_aio_test_gap(NULL);
 }
+#ifdef __APPLE__
+/* As before macOS 14.4: there a thread that waits for so long at most may go on late, but is woken all the same. */
+static void test_chan_in_beds(void) {
+  chan *none = CHAN(1);
+  int64_t v;
+  int32_t late = pion_aio_test_late_sleeps();
+  pion_aio_test_words(g_in_words = 0);
+  IS(__wrap_pion_chan_recv_timeout(none, 2, &v), -1);
+  CHECK(pion_aio_test_late_sleeps() > late);
+  pion_rc_dec(none);
+  test_chan_alone();
+  g_in_words = pion_aio_test_words(1);
+}
+#endif
 static void test_chan(int64_t io) {
   RUN(test_chan_own_object(io));
   RUN(test_chan_buffered(io));

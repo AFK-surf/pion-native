@@ -3109,6 +3109,8 @@ test('what the graphics card draws looks as FFmpeg makes it, and is never copied
     [{ fadeInUs: 2e6 }, 0.52e6], [{ fadeOutUs: 1e6 }, 5.6e6],
     // Fades that begin and end between two frames, and one shorter than a frame.
     [{ fadeOutUs: 1e5 }, 5.9e6], [{ fadeOutUs: 1e5 }, 5.94e6], [{ fadeInUs: 1e4 }, 0], [{ fadeInUs: 1e4 }, 0.04e6],
+    // What the colours make brighter than white is not cut off before it fades.
+    [{ brightness: 0.3, fadeInUs: 2e6 }], [{ saturation: 1.5, fadeInUs: 2e6 }], [{ look: 'warm', fadeInUs: 2e6 }],
   ].map(([edit, us = 1.5e6]) => ({ edit, us }));
   const r = await runWithCard(async (cases) => {
     const out = [];

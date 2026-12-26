@@ -1,0 +1,44 @@
+[package]
+name = "aio"
+version = "0.12.0"
+license = "MIT"
+description = "One IO interface for sockets, files and tasks over io_uring, epoll, kqueue, IOCP, threads or a single thread, with a scripted fake for tests"
+
+[dependencies]
+
+[link.linux]
+c_sources = ["native/pion_aio.c"]
+libs = ["pthread"]
+# What Pion waits with goes through `native/pion_aio_waits.h`, for `Backend::Fibers`.
+flags = [
+  "-Wl,--wrap=pion_chan_new",
+  "-Wl,--wrap=pion_chan_send",
+  "-Wl,--wrap=pion_chan_try_send",
+  "-Wl,--wrap=pion_chan_recv",
+  "-Wl,--wrap=pion_chan_recv_timeout",
+  "-Wl,--wrap=pion_chan_try_drain",
+  "-Wl,--wrap=pion_chan_close",
+  "-Wl,--wrap=pion_mutex_lock",
+  "-Wl,--wrap=pion_mutex_set",
+  "-Wl,--wrap=pion_mutex_set_and_unlock",
+  "-Wl,--wrap=pion_mutex_unlock",
+  "-Wl,--wrap=pion_scope_spawn",
+  "-Wl,--wrap=pion_scope_end",
+  "-Wl,--wrap=pion_sleep_ms",
+  "-Wl,--wrap=pion_tl_get",
+]
+
+[link.macos]
+c_sources = ["native/pion_aio.c"]
+# The same for the linker of macOS, see `waits_lead` there.
+flags = ["-Wl,-interposable"]
+
+[link.ios]
+c_sources = ["native/pion_aio.c"]
+
+[link.android]
+c_sources = ["native/pion_aio_none.c"]
+
+[link.windows]
+c_sources = ["native/pion_aio.c"]
+libs = ["ws2_32"]

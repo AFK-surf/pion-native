@@ -1,0 +1,593 @@
+///| Tasks that are no threads (`Backend::Fibers`): what holds for threads by itself and has to hold here too. With an
+///| argument it does something wrong on purpose: `deep`, `panic`, `stall`. `scripts/ci-tests.sh` looks at how that ends.
+
+import "aio"
+
+extern "C" fn foreign_count() -> Int
+extern "C" fn foreign_nap(ms : Int) -> Int
+extern "C" fn foreign_use(what : Int) -> Int64
+
+#thread_local
+let MINE : AtomicInt = AtomicInt::new(0)
+
+fn count() -> Int { unsafe { foreign_count() } }
+
+fn nap_in_c(ms : Int) -> Int { unsafe { foreign_nap(ms) } }
+
+fn used(what : Int) -> Int64 { unsafe { foreign_use(what) } }
+
+fn must[T](r : Result[T, aio::IoError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn expect(ok : Bool, what : String) -> Unit {
+  if !ok {
+    panic(what)
+  }
+}
+
+fn open(w : World, tasks~ : Int = 20000, cores~ : Int = 1) -> aio::Io {
+  must(aio::Io::open(w, backend=aio::Backend::Fibers, tasks~, cores~), "open")
+}
+
+/// Values that many tasks hold and let go of at different times.
+fn counts(io : aio::Io) -> Unit {
+  let words : ImmArray[String] = ImmArray::from_array(["one!", "two!", "three!"])
+  let text = "shared " + words.length().to_string()
+  for _ in 0..<20 {
+    let sum = io.group(fn(g) {
+      let all = []
+      for i in 0..<200 {
+        all.push(must(
+          io.concurrent(
+            g,
+            fn() {
+              let mine = words
+              let own = text + i.to_string()
+              must(io.sleep((i % 7).to_int64()), "sleep")
+              let other = mine[i % 3] + own
+              must(io.sleep((i % 3).to_int64()), "sleep")
+              expect(other == words[i % 3] + "shared 3" + i.to_string(), "a value of a task")
+              ImmArray::from_array([own, other])
+            },
+          ),
+          "task",
+        ))
+      }
+      let mut sum = 0
+      for f in all {
+        sum = sum + io.wait(f).length()
+      }
+      sum
+    })
+    expect(sum == 400, "what tasks give back")
+  }
+  expect(words[0] + words[1] + words[2] + text == "one!two!three!shared 3", "still whole")
+}
+
+/// With one core all of them are on one thread, which is that of the group: Pion's thread-local values and those of C are the same for all.
+fn locals(io : aio::Io, w : World) -> Unit {
+  let before = count()
+  let was = MINE.load()
+  io.group(fn(g) {
+    let all = []
+    for _ in 0..<50 {
+      all.push(must(
+        io.concurrent(
+          g,
+          fn() {
+            let _ = count()
+            let _ = MINE.fetch_add(1)
+            must(io.sleep(1L), "sleep")
+            let _ = count()
+            let _ = MINE.fetch_add(1)
+          },
+        ),
+        "task",
+      ))
+    }
+    for f in all {
+      io.wait(f)
+    }
+  })
+  expect(count() == before + 101, "C's own for this thread")
+  expect(MINE.load() == was + 100, "Pion's own for this thread")
+  scope(w, fn(s) { spawn(s, fn() { expect(count() == 1 && MINE.load() == 0, "another thread has others") }) })
+}
+
+/// Channels between tasks of one thread, full ones, and those of other threads.
+fn channels(io : aio::Io, w : World) -> Unit {
+  let there : Channel[Int] = Channel::new(1)
+  let back : Channel[Int] = Channel::new(1)
+  let done = io.group(fn(g) {
+    let echo = must(
+      io.concurrent(
+        g,
+        fn() {
+          let mut n = 0
+          while there.recv() is Some(v) {
+            let _ = back.send(v + 1)
+            n = n + 1
+          }
+          n
+        },
+      ),
+      "echo",
+    )
+    for i in 0..<1000 {
+      let _ = there.send(i)
+      expect(back.recv() == Some(i + 1), "comes back")
+    }
+    there.close()
+    io.wait(echo)
+  })
+  expect(done == 1000, "until it was closed")
+
+  // Many on both ends of a narrow one, half of the senders on threads.
+  let narrow : Channel[Int] = Channel::new(2)
+  let sum = AtomicInt::new(0)
+  scope(w, fn(s) {
+    for _ in 0..<4 {
+      spawn(s, fn() {
+        for i in 1..=500 {
+          let _ = narrow.send(i)
+        }
+      })
+    }
+    io.group(fn(g) {
+      let senders = []
+      let takers = []
+      for _ in 0..<10 {
+        takers.push(must(
+          io.concurrent(
+            g,
+            fn() {
+              while narrow.recv() is Some(v) {
+                let _ = sum.fetch_add(v)
+              }
+            },
+          ),
+          "taker",
+        ))
+      }
+      for _ in 0..<4 {
+        senders.push(must(
+          io.concurrent(
+            g,
+            fn() {
+              for i in 1..=500 {
+                let _ = narrow.send(i)
+              }
+            },
+          ),
+          "sender",
+        ))
+      }
+      for f in senders {
+        io.wait(f)
+      }
+      while sum.load() < 8 * 125250 {
+        must(io.sleep(1L), "sleep")
+      }
+      narrow.close()
+      for f in takers {
+        io.wait(f)
+      }
+    })
+  })
+  expect(sum.load() == 8 * 125250, "nothing lost, nothing twice: " + sum.load().to_string())
+
+  // A limit of time, with others at work meanwhile.
+  let never : Channel[Int] = Channel::new(1)
+  io.group(fn(g) {
+    let f = must(io.concurrent(g, fn() { never.recv_timeout(50L) is Err(_) }), "timed")
+    let late = must(
+      io.concurrent(
+        g,
+        fn() {
+          let mut n = 0
+          while never.recv_timeout(5000L) is Ok(Some(v)) && v > 0 {
+            n = n + v
+          }
+          n
+        },
+      ),
+      "woken before",
+    )
+    expect(io.wait(f), "the time was over")
+    let _ = never.send(3)
+    let _ = never.send(0)
+    expect(io.wait(late) == 3, "woken before its time")
+  })
+}
+
+fn step(io : aio::Io, m : Mutex[Int], inside : AtomicInt) -> Unit {
+  m.with_lock(fn(v) {
+    expect(inside.fetch_add(1) == 0, "alone in there")
+    let _ = io.sleep(0L)
+    if v % 50 == 0 {
+      let _ = io.sleep(1L)
+    }
+    m.set(v + 1)
+    let _ = inside.fetch_add(-1)
+  })
+}
+
+/// A `Mutex` keeps tasks of one thread apart, also while the one that has it waits for something.
+fn mutexes(io : aio::Io, w : World) -> Unit {
+  let m = Mutex::new(0)
+  let inside = AtomicInt::new(0)
+  scope(w, fn(s) {
+    spawn(s, fn() {
+      for _ in 0..<100 {
+        step(io, m, inside)
+      }
+    })
+    io.group(fn(g) {
+      for _ in 0..<20 {
+        let _ = must(
+          io.concurrent(
+            g,
+            fn() {
+              for _ in 0..<20 {
+                step(io, m, inside)
+              }
+            },
+          ),
+          "task",
+        )
+      }
+    })
+  })
+  expect(m.with_lock(fn(v) { v }) == 500, "every one counted")
+
+  // Set from outside while another task has it: after that one is done.
+  io.group(fn(g) {
+    let started : Channel[Unit] = Channel::new(1)
+    let f = must(
+      io.concurrent(
+        g,
+        fn() {
+          m.with_lock(fn(v) {
+            let _ = started.send(())
+            let _ = io.sleep(20L)
+            let _ = inside.fetch_add(v)
+          })
+        },
+      ),
+      "holder",
+    )
+    let _ = started.recv()
+    expect(inside.load() == 0, "still in there")
+    m.set(7)
+    expect(inside.load() == 500, "it was let finish")
+    io.wait(f)
+  })
+  expect(m.with_lock(fn(v) { v }) == 7, "set afterwards")
+}
+
+/// What ends only when a thread does, and sleeping the way of the language.
+fn threads(io : aio::Io, w : World) -> Unit {
+  let n = io.group(fn(g) {
+    let word : Channel[Int] = Channel::new(1)
+    let f = must(
+      io.concurrent(
+        g,
+        fn() {
+          let heard = AtomicInt::new(0)
+          scope(w, fn(s) { spawn(s, fn() { heard.store(word.recv().unwrap_or(0)) }) })
+          heard.load()
+        },
+      ),
+      "a scope in a task",
+    )
+    sleep_ms(w, 5)
+    let _ = word.send(42) // the thread waits for this one, and that task for the thread
+    io.wait(f)
+  })
+  expect(n == 42, "a scope that ends")
+
+  // Groups on many threads at once, whose tasks meet.
+  let sum = AtomicInt::new(0)
+  let ring : Array[Channel[Int]] = []
+  for _ in 0..<4 {
+    ring.push(Channel::new(1))
+  }
+  let all : ImmArray[Channel[Int]] = ImmArray::from_array(ring)
+  scope(w, fn(s) {
+    for id in 0..<4 {
+      spawn(s, fn() {
+        io.group(fn(g) {
+          for _ in 0..<25 {
+            let _ = must(
+              io.concurrent(
+                g,
+                fn() {
+                  for i in 0..<40 {
+                    let _ = all[(id + 1) % 4].send(i)
+                    let _ = sum.fetch_add(all[id].recv().unwrap_or(0))
+                  }
+                },
+              ),
+              "task",
+            )
+          }
+        })
+      })
+    }
+  })
+  expect(sum.load() == 4 * 25 * 780, "all arrived: " + sum.load().to_string())
+  let took = clock_monotonic_us()
+  let r = io.group(fn(g) {
+    let nap = must(io.concurrent(g, fn() { nap_in_c(100) }), "nap")
+    let other = must(io.concurrent(g, fn() { io.sleep(1L) is Ok(_) }), "other")
+    io.wait(nap) + if io.wait(other) { 1 } else { 0 }
+  })
+  expect(r == 101 && clock_monotonic_us() - took >= 100000L, "C that sleeps: late, but right")
+  // In `blocking` it holds up nobody, whoever calls it: a task, or the body of the group.
+  for by_task in [true, false] {
+    let over = AtomicInt::new(0)
+    let word = "kept"
+    let r = io.group(fn(g) {
+      let other = must(io.concurrent(g, fn() { let _ = io.sleep(1L); over.load() }), "other")
+      let said = if by_task {
+        must(io.wait(must(io.concurrent(g, fn() { io.blocking(fn() { let _ = nap_in_c(300); over.store(1); word + "!" }) }), "long")), "blocking")
+      } else { must(io.blocking(fn() { let _ = nap_in_c(300); over.store(1); word + "!" }), "blocking") }
+      (said, io.wait(other))
+    })
+    expect(r.0 == "kept!" && r.1 == 0, "blocking holds up nobody")
+  }
+}
+
+fn wait_in(io : aio::Io, l : aio::Listener, port : Int, what : Int) -> Result[Unit, aio::IoError] {
+  match what {
+    0 => io.sleep(3600000L)
+    1 => {
+      io.close(io.accept(l)?)
+      Ok(())
+    }
+    2 => {
+      let b = io.batch(ops=2)?
+      let _ = b.timer(3600000L)?
+      let r = b.wait()
+      b.close()
+      let _ = r?
+      Ok(())
+    }
+    _ => {
+      let c = io.connect("localhost", port)?
+      let r = io.recv(c, Bytes::new(8))
+      io.close(c)
+      let _ = r?
+      Ok(())
+    }
+  }
+}
+
+/// Whatever a task waits in, a cancel ends it; and a close from another thread ends what waits on that handle.
+fn ends(io : aio::Io, w : World, cores : Int) -> Unit {
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  let port = must(io.port(l), "port")
+  let is_over = fn(r : Result[Unit, aio::IoError]) -> Bool { r is Err(aio::IoError::Canceled) }
+  for early in [true, false] {
+    io.group(fn(g) {
+      let all = []
+      for i in 0..<300 {
+        all.push(must(
+          io.concurrent(
+            g,
+            fn() {
+              let r = wait_in(io, l, port, i % 4)
+              (r, io.check())
+            },
+          ),
+          "task",
+        ))
+      }
+      if !early {
+        must(io.sleep(50L), "let them wait")
+      }
+      for i in 0..<300 {
+        let (first, second) = io.cancel(all[i])
+        // Of the clients some were let in, and heard the other end go away.
+        expect(is_over(first) || (i % 4 == 1 && first is Ok(_)) || (i % 4 == 3 && first is Ok(_)), "canceled")
+        expect(second is Ok(_) || (i % 4 == 1 || i % 4 == 3), "told once")
+      }
+    })
+  }
+  io.close_listener(l) // clients from above still wait at that one
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  scope(w, fn(s) {
+    let waits : Channel[Unit] = Channel::new(1)
+    spawn(s, fn() {
+      let _ = waits.recv()
+      sleep_ms(w, 20)
+      io.close_listener(l)
+    })
+    io.group(fn(g) {
+      let all = []
+      for _ in 0..<50 {
+        all.push(must(io.concurrent(g, fn() { io.accept(l) is Err(aio::IoError::Closed) }), "accept"))
+      }
+      let _ = waits.send(())
+      for f in all {
+        expect(io.wait(f), "closed by another thread")
+      }
+    })
+  })
+  // The end of the whole, by another thread while tasks wait, and by the one whose tasks they are.
+  for own in [false, true] {
+    let io = open(w, cores~)
+    scope(w, fn(s) {
+      let waits : Channel[Unit] = Channel::new(1)
+      if !own {
+        spawn(s, fn() {
+          let _ = waits.recv()
+          must(io.shutdown(), "shutdown by a thread")
+        })
+      }
+      io.group(fn(g) {
+        let all = []
+        for _ in 0..<50 {
+          all.push(must(io.concurrent(g, fn() { io.sleep(3600000L) is Err(_) }), "sleep"))
+        }
+        must(io.sleep(5L), "sleep")
+        if own {
+          must(io.shutdown(), "shutdown by its own")
+        } else {
+          let _ = waits.send(())
+        }
+        for f in all {
+          expect(io.wait(f), "ended")
+        }
+      })
+    })
+    expect(io.check() is Err(aio::IoError::Closed), "over")
+  }
+}
+
+/// Ten thousand at once, again and again: nothing may stay behind.
+fn crowd(io : aio::Io, w : World, cores : Int) -> Unit {
+  let round = fn(n : Int) {
+    io.group(fn(g) {
+      let all = []
+      for i in 0..<n {
+        all.push(must(
+          io.concurrent(
+            g,
+            fn() {
+              must(io.sleep(1L), "sleep")
+              i
+            },
+          ),
+          "one of many",
+        ))
+      }
+      let mut sum = 0L
+      for f in all {
+        sum = sum + io.wait(f).to_int64()
+      }
+      expect(sum == n.to_int64() * (n.to_int64() - 1L) / 2L, "every one of them")
+    })
+  }
+  for _ in 0..<3 {
+    round(10000)
+  }
+  // How many had a stack at once is different in every round. Those that nobody needs are given back within two seconds.
+  sleep_ms(w, 2500)
+  let was = [used(0), used(1), used(2), used(3), used(4)]
+  for _ in 0..<10 {
+    round(10000)
+  }
+  sleep_ms(w, 2500)
+  let now = [used(0), used(1), used(2), used(3), used(4)]
+  let said = "KB " + was[0].to_string() + " -> " + now[0].to_string() + ", MB of addresses " + was[1].to_string() + " -> " + now[1].to_string() + ", mappings " + was[2].to_string() + " -> " + now[2].to_string() + ", descriptors " + was[3].to_string() + " -> " + now[3].to_string() + ", threads " + now[4].to_string()
+  io_println(w, "  " + said)
+  // Which thread keeps how many stacks for later differs from round to round: up to 128 each, of 8 MiB and two mappings.
+  let kept = if cores > 1 { cores.to_int64() * 128L } else { 0L }
+  expect(now[0] < was[0] + 3000L + kept * 8L && now[1] < was[1] + 100L + kept * 8L && now[2] < was[2] + 20L + kept * 2L && now[3] == was[3] && now[4] == was[4], "something stayed: " + said)
+}
+
+fn deep(n : Int) -> Int {
+  if n == 0 {
+    0
+  } else {
+    let more = deep(n - 1)
+    more + n % 3
+  }
+}
+
+fn all(io : aio::Io, world : World, cores : Int) -> Unit {
+  let parts : Array[(String, () -> Unit)] = [
+    ("counts", fn() { counts(io) }),
+    ("channels", fn() { channels(io, world) }),
+    ("mutexes", fn() { mutexes(io, world) }),
+    ("threads", fn() { threads(io, world) }),
+    ("ends", fn() { ends(io, world, cores) }),
+    ("crowd", fn() { crowd(io, world, cores) }),
+  ]
+  if cores == 1 {
+    parts.push(("thread-local values", fn() { locals(io, world) }))
+  }
+  for p in parts {
+    let (name, f) = p
+    let t = clock_monotonic_us()
+    f()
+    io_println(world, name + ": ok, " + ((clock_monotonic_us() - t) / 1000L).to_string() + " ms")
+  }
+}
+
+/// Whoever asks for no more has one thread, on which all tasks run.
+fn unasked(world : World) -> Unit {
+  let io = must(aio::Io::open(world, backend=aio::Backend::Fibers), "open")
+  MINE.store(77)
+  io.group(fn(g) {
+    for _ in 0..<200 {
+      let _ = must(
+        io.concurrent(
+          g,
+          fn() {
+            must(io.sleep(1L), "sleep")
+            expect(MINE.load() == 77, "a task on another thread, and nobody asked for one")
+          },
+        ),
+        "task",
+      )
+    }
+  })
+  must(io.shutdown(), "shutdown")
+}
+
+pub fn main(world : World) -> Int {
+  let io = match aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores=1) {
+    Ok(io) => io
+    Err(e) => {
+      io_println(world, "fibers: left out, " + e.message())
+      return if e == aio::IoError::Unsupported { 0 } else { 1 }
+    }
+  }
+  let what = env_get(world, "PION_AIO_FIBERS_DO").unwrap_or("")
+  if what != "" {
+    io.group(fn(g) {
+      let other = must(io.concurrent(g, fn() { io.sleep(1L) is Ok(_) }), "other")
+      let f = must(
+        io.concurrent(
+          g,
+          fn() {
+            match what {
+              "deep" => deep(100000000)
+              "panic" => panic("on purpose")
+              "stall" => nap_in_c(8000) // macOS sleeps longer than it was asked to, so its five seconds take six
+              "fits" => deep(100000) // some MB of stack
+              _ => panic("unknown: " + what)
+            }
+          },
+        ),
+        "task",
+      )
+      io_println(world, what + ": " + io.wait(f).to_string())
+      expect(io.wait(other), "the others")
+    })
+    return 0
+  }
+  all(io, world, 1)
+  must(io.shutdown(), "shutdown")
+  for cores in [2, 5] {
+    let io = open(world, cores~)
+    io_println(world, "with " + cores.to_string() + " cores:")
+    all(io, world, cores)
+    must(io.shutdown(), "shutdown")
+  }
+  unasked(world)
+  for cores in [-1, 1025] {
+    expect(aio::Io::open(world, backend=aio::Backend::Fibers, cores~) is Err(aio::IoError::Invalid), "so many cores")
+  }
+  must(
+    must(aio::Io::open(world, backend=aio::Backend::Fibers, cores=0), "as many as there are").shutdown(),
+    "shutdown",
+  )
+  0
+}

@@ -1,0 +1,474 @@
+///| An HTTP/1.1 server on `aio`: one task for each connection, written as straight code. While it waits for bytes, for a
+///| timer or for room to send, the others on its thread go on (`Backend::Fibers`, on as many threads as the container has
+///| processors). Heads and chunk sizes are parsed by `http1`; what a request means and what it is answered is here.
+///|
+///|   GET, POST /baseline11?a=&b=   the sum of a, b and the number in the body
+///|   GET       /delay/{ms}         ms, once that many milliseconds have passed
+
+import "aio"
+import "http1"
+
+let PORT : Int = 8080
+
+/// What a connection reads into at first. It grows for a larger request and is not given back before the connection ends.
+let ROOM : Int = 2048
+
+/// The largest request, head and body together.
+let LARGEST : Int = 65536
+
+/// When this much is written, it is sent before the next request of the same read is answered.
+let FULL : Int = 8192
+
+/// The longest answer there is, with its head.
+let ANSWER : Int = 256
+
+struct Client {
+  io : aio::Io
+  conn : aio::Conn
+  mut inp : Bytes
+  mut from : Int // the first byte not yet used
+  mut end : Int // behind the last byte that came
+  out : Bytes
+  mut len : Int
+  head : http1::HeadSpans
+  limits : http1::Limits
+}
+
+/// What came of looking for a request in what was read.
+enum Step {
+  Answered // written to `out`, and the connection goes on
+  Last // written to `out`, and the connection ends behind it
+  More // the request is not whole yet
+  Gone // the peer is not there any more
+}
+
+/// A body: where the request ends and the number that was in it.
+enum Body {
+  Whole(Int, Int64)
+  Short
+  Bad
+}
+
+fn Client::text(self : Client, s : String) -> Unit {
+  let n = s.length()
+  self.out.copy_from_string(self.len, s, 0, n)
+  self.len = self.len + n
+}
+
+fn digits(n : Int64) -> Int {
+  let mut left = n / 10L
+  let mut many = 1
+  while left != 0L {
+    left = left / 10L
+    many = many + 1
+  }
+  many
+}
+
+fn Client::number(self : Client, n : Int64) -> Unit {
+  let many = digits(n)
+  let mut at = self.len
+  if n < 0L {
+    self.out[at] = b'-'
+    at = at + 1
+  }
+  let mut left = n
+  for i in 0..<many {
+    let d = (left % 10L).to_int()
+    self.out[at + many - 1 - i] = (48 + (if d < 0 { -d } else { d })).to_byte()
+    left = left / 10L
+  }
+  self.len = at + many
+}
+
+fn Client::answer(self : Client, n : Int64, keep : Bool) -> Unit {
+  self.text("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ")
+  self.number((digits(n) + (if n < 0L { 1 } else { 0 })).to_int64())
+  self.text(if keep { "\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" })
+  self.number(n)
+}
+
+/// An answer without a number: `status` is the code and its words.
+fn Client::refuse(self : Client, status : String, keep : Bool) -> Step {
+  self.text("HTTP/1.1 ")
+  self.text(status)
+  self.text("\r\nContent-Length: 0\r\n")
+  self.text(if keep { "\r\n" } else { "Connection: close\r\n\r\n" })
+  if keep { Step::Answered } else { Step::Last }
+}
+
+fn Client::flush(self : Client) -> Bool {
+  let n = self.len
+  self.len = 0
+  n == 0 || self.io.send(self.conn, self.out, len=n) is Ok(_)
+}
+
+fn is_space(b : Int) -> Bool {
+  b == 32 || b == 9 || b == 13 || b == 10
+}
+
+/// The decimal number in `b[from..to)`, with space around it or a sign before it. None: something else, or too large.
+fn number_in(b : Bytes, from : Int, to : Int) -> Option[Int64] {
+  let mut i = from
+  let mut end = to
+  while i < end && is_space(b[i].to_int()) {
+    i = i + 1
+  }
+  while end > i && is_space(b[end - 1].to_int()) {
+    end = end - 1
+  }
+  let minus = i < end && b[i] == b'-'
+  if minus {
+    i = i + 1
+  }
+  if i >= end || end - i > 18 {
+    return None
+  }
+  let mut n = 0L
+  while i < end {
+    let d = b[i].to_int() - 48
+    if d < 0 || d > 9 {
+      return None
+    }
+    n = n * 10L + d.to_int64()
+    i = i + 1
+  }
+  Some(if minus { -n } else { n })
+}
+
+fn same(b : Bytes, from : Int, to : Int, s : String) -> Bool {
+  let n = s.length()
+  if to - from != n {
+    return false
+  }
+  for i in 0..<n {
+    if b[from + i].to_int() != s.code_unit_at(i) {
+      return false
+    }
+  }
+  true
+}
+
+fn find(b : Bytes, from : Int, to : Int, what : Byte) -> Int {
+  let mut i = from
+  while i < to && b[i] != what {
+    i = i + 1
+  }
+  i
+}
+
+/// The sum of the parameters `a` and `b` of a query; one that is missing counts as 0. None: one is not a number.
+fn sum_of_query(b : Bytes, from : Int, to : Int) -> Option[Int64] {
+  let mut sum = 0L
+  let mut at = from
+  while at < to {
+    let end = find(b, at, to, b'&')
+    let eq = find(b, at, end, b'=')
+    if same(b, at, eq, "a") || same(b, at, eq, "b") {
+      match number_in(b, eq + 1, end) {
+        Some(n) => sum = sum + n
+        None => return None
+      }
+    }
+    at = end + 1
+  }
+  Some(sum)
+}
+
+/// Whether the header `Connection` names `what`, given in lower case, in its list.
+fn Client::connection_says(self : Client, what : String) -> Bool {
+  let h = self.head.find_header(self.inp, "connection")
+  if h < 0 {
+    return false
+  }
+  let (from, to) = self.head.header_value_range(h)
+  let b = self.inp
+  let mut at = from
+  while at < to {
+    let next = find(b, at, to, b',')
+    let mut s = at
+    let mut e = next
+    while s < e && is_space(b[s].to_int()) {
+      s = s + 1
+    }
+    while e > s && is_space(b[e - 1].to_int()) {
+      e = e - 1
+    }
+    if e - s == what.length() {
+      let mut i = 0
+      while i < e - s && (b[s + i].to_int() | 32) == what.code_unit_at(i) {
+        i = i + 1
+      }
+      if i == e - s {
+        return true
+      }
+    }
+    at = next + 1
+  }
+  false
+}
+
+/// The body that begins at `at`, moved together in place when it came in chunks. An empty one counts as 0.
+fn Client::body(self : Client, at : Int) -> Body {
+  match self.head.framing() {
+    http1::Framing::None => Body::Whole(at, 0L)
+    http1::Framing::ContentLength(n) => {
+      if n > LARGEST.to_int64() {
+        return Body::Bad
+      }
+      let to = at + n.to_int()
+      if to > self.end {
+        Body::Short
+      } else if n == 0L {
+        Body::Whole(at, 0L)
+      } else {
+        match number_in(self.inp, at, to) {
+          Some(v) => Body::Whole(to, v)
+          None => Body::Bad
+        }
+      }
+    }
+    http1::Framing::Chunked => self.chunks(at)
+  }
+}
+
+fn Client::chunks(self : Client, start : Int) -> Body {
+  // Walked twice: nothing may be moved before all of it is here, since a request that is not whole is read again.
+  let b = self.inp
+  let mut at = start
+  let mut size = -1
+  let mut only = (0, 0) // the one chunk there is as a rule
+  let mut many = 0
+  while size != 0 {
+    match http1::parse_chunk_size_with_limits(b, at, self.end, self.limits) {
+      Ok(http1::ParseStatus::Complete(n, used)) => {
+        if n > LARGEST.to_int64() {
+          return Body::Bad
+        }
+        size = n.to_int()
+        at = at + used
+      }
+      Ok(http1::ParseStatus::Partial) => return Body::Short
+      Err(_) => return Body::Bad
+    }
+    if size > 0 {
+      if at + size + 2 > self.end {
+        return Body::Short
+      }
+      if b[at + size] != b'\r' || b[at + size + 1] != b'\n' {
+        return Body::Bad
+      }
+      only = (at, at + size)
+      many = many + 1
+      at = at + size + 2
+    }
+  }
+  // Trailers are read over, up to the empty line.
+  while true {
+    let line = find(b, at, self.end, b'\n')
+    if line >= self.end {
+      return Body::Short
+    }
+    let empty = line == at + 1 && b[at] == b'\r'
+    if line == at || b[line - 1] != b'\r' {
+      return Body::Bad
+    }
+    at = line + 1
+    if empty {
+      break
+    }
+  }
+  let n = if many == 0 {
+    Some(0L)
+  } else if many == 1 {
+    number_in(b, only.0, only.1)
+  } else {
+    let to = self.join(start)
+    number_in(b, start, to)
+  }
+  match n {
+    Some(v) => Body::Whole(at, v)
+    None => Body::Bad
+  }
+}
+
+/// Moves the chunks of a whole body to its start, over their own sizes, and gives where they end then.
+fn Client::join(self : Client, start : Int) -> Int {
+  let b = self.inp
+  let mut at = start
+  let mut to = start
+  while http1::parse_chunk_size_with_limits(b, at, self.end, self.limits) is Ok(http1::ParseStatus::Complete(n, used)) && n > 0L {
+    let size = n.to_int()
+    b.blit_to(b, at + used, to, size)
+    to = to + size
+    at = at + used + size + 2
+  }
+  to
+}
+
+/// Answers the first request of what was read, if it is whole.
+fn Client::step(self : Client) -> Step {
+  if self.from >= self.end {
+    return Step::More
+  }
+  let b = self.inp
+  let head = self.head
+  let after = match http1::parse_request_spans(b, self.from, self.end, self.limits, head) {
+    Ok(http1::ParseStatus::Complete(_, used)) => self.from + used
+    Ok(http1::ParseStatus::Partial) => return Step::More
+    Err(_) => return self.refuse("400 Bad Request", false)
+  }
+  let keep = match head.version() {
+    http1::Version::Http11 => !self.connection_says("close")
+    http1::Version::Http10 => false
+  }
+  let (from, to) = head.path_range()
+  let path = find(b, from, to, b'?')
+  let (m, mend) = head.method_range()
+  let get = same(b, m, mend, "GET")
+  // Where the request asks for goes first: a body of chunks is moved together, which leaves the head alone.
+  let (next, sent) = match self.body(after) {
+    Body::Whole(next, n) => (next, n)
+    Body::Short => return Step::More
+    Body::Bad => return self.refuse("400 Bad Request", false)
+  }
+  self.from = next
+  if same(b, from, path, "/baseline11") {
+    if !get && !same(b, m, mend, "POST") {
+      return self.refuse("405 Method Not Allowed", keep)
+    }
+    match sum_of_query(b, path + 1, to) {
+      Some(sum) => self.answer(sum + sent, keep)
+      None => return self.refuse("400 Bad Request", keep)
+    }
+  } else if path - from > 7 && same(b, from, from + 7, "/delay/") {
+    if !get {
+      return self.refuse("405 Method Not Allowed", keep)
+    }
+    match number_in(b, from + 7, path) {
+      Some(ms) if ms >= 0L => {
+        if ms > 0L && (!self.flush() || self.io.sleep(ms) is Err(_)) {
+          return Step::Gone
+        }
+        self.answer(ms, keep)
+      }
+      _ => return self.refuse("400 Bad Request", keep)
+    }
+  } else if path - from > 8 && same(b, from, from + 8, "/thrice/") {
+    match number_in(b, from + 8, path) {
+      Some(ms) if ms > 0L => {
+        if !self.flush() || self.io.sleep(ms) is Err(_) || self.io.sleep(ms) is Err(_) || self.io.sleep(ms) is Err(_) {
+          return Step::Gone
+        }
+        self.answer(ms, keep)
+      }
+      _ => return self.refuse("400 Bad Request", keep)
+    }
+  } else {
+    return self.refuse("404 Not Found", keep)
+  }
+  if keep { Step::Answered } else { Step::Last }
+}
+
+/// Reads more behind what is there already. False: the peer has finished, or the request is too large.
+fn Client::more(self : Client) -> Bool {
+  if self.from == self.end {
+    self.from = 0
+    self.end = 0
+  } else if self.end == self.inp.length() {
+    let left = self.end - self.from
+    if left >= LARGEST {
+      let _ = self.refuse("413 Content Too Large", false)
+      let _ = self.flush()
+      return false
+    }
+    // At least half of it is free afterwards.
+    let into = if left * 2 > self.inp.length() { Bytes::new(self.inp.length() * 2) } else { self.inp }
+    self.inp.blit_to(into, self.from, 0, left)
+    self.inp = into
+    self.from = 0
+    self.end = left
+  }
+  match self.io.recv(self.conn, self.inp, from=self.end) {
+    Ok(n) if n > 0 => {
+      self.end = self.end + n
+      true
+    }
+    _ => false
+  }
+}
+
+fn serve(io : aio::Io, conn : aio::Conn) -> Unit {
+  let c = Client::{
+    io,
+    conn,
+    inp: Bytes::new(ROOM),
+    from: 0,
+    end: 0,
+    out: Bytes::new(FULL + ANSWER),
+    len: 0,
+    head: http1::HeadSpans::new(),
+    limits: http1::Limits::default(),
+  }
+  while c.more() {
+    let mut go = true
+    while go {
+      match c.step() {
+        Step::Answered => {
+          if c.len >= FULL && !c.flush() {
+            return
+          }
+        }
+        Step::More => go = false
+        Step::Last => {
+          let _ = c.flush()
+          return
+        }
+        Step::Gone => return
+      }
+    }
+    if !c.flush() {
+      return
+    }
+  }
+}
+
+fn doors(io : aio::Io, l : aio::Listener) -> aio::IoError {
+  io.group(fn(g) {
+    while true {
+      match io.accept(l) {
+        Ok(c) => {
+          // No room for another task: this client is turned away, the others go on.
+          let _ = io.concurrent(g, fn() { serve(io, c) })
+        }
+        Err(e) => {
+          // Out of descriptors or memory for now; anything else ends the service.
+          if !e.busy() || io.sleep(50L) is Err(_) {
+            io.cancel_group(g)
+            return e
+          }
+        }
+      }
+    }
+    aio::IoError::Closed
+  })
+}
+
+fn run(w : World) -> Result[Unit, aio::IoError] {
+  let io = aio::Io::open(w, backend=aio::Backend::Fibers, tasks=32768, cores=0)?
+  let l = io.listen("0.0.0.0", PORT)?
+  io_println(w, "listening on " + PORT.to_string())
+  let why = doors(io, l)
+  io_println(w, "stopped: " + why.message())
+  io.shutdown()
+}
+
+pub fn main(world : World) -> Int {
+  match run(world) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "pion-aio: " + e.message())
+      1
+    }
+  }
+}

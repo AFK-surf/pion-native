@@ -1,6 +1,7 @@
 # Builds FFmpeg for the browser (packages/ffmpeg/web), packs it as `npm install` takes it, and does with that package what its
 # README says, in Chrome and in Safari. On main it is then released, where the version in package.json has no release yet: so
-# a release is a pull request that raises that version. The tests of the engine itself are not run here (scripts/web-check.sh).
+# a release is a pull request that raises that version. Of the tests of the engine itself only one file runs here, since the
+# others take too long for a job: scripts/web-check.sh runs them all.
 name: ffmpeg-web
 
 on:
@@ -12,6 +13,7 @@ on:
       - "packages/ffmpeg/native/pion_ffmpeg.c"
       - "packages/ffmpeg/native/*.h"
       - ".github/workflows/ffmpeg-web.yml"
+      - "scripts/web-check/**"
       - "!packages/ffmpeg/native/*_test.h"
       - "!packages/ffmpeg/native/pion_ffmpeg_fake.h"
   pull_request:
@@ -21,6 +23,7 @@ on:
       - "packages/ffmpeg/native/pion_ffmpeg.c"
       - "packages/ffmpeg/native/*.h"
       - ".github/workflows/ffmpeg-web.yml"
+      - "scripts/web-check/**"
       - "!packages/ffmpeg/native/*_test.h"
       - "!packages/ffmpeg/native/pion_ffmpeg_fake.h"
   workflow_dispatch:
@@ -210,6 +213,42 @@ jobs:
             echo "::warning title=CI duration > 60s::ffmpeg-web readme-chrome took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi
 
+  # What an export makes anew in a film that it otherwise copies. `unit.test.mjs` runs in ci.yml.
+  tests-chrome:
+    name: Tests of patches in chrome
+    needs: pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-web
+          path: got
+
+      - name: Run patch.test.mjs
+        run: |
+          set -euo pipefail
+          (sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends ffmpeg) >"$RUNNER_TEMP/apt.log" 2>&1 || { cat "$RUNNER_TEMP/apt.log"; exit 1; }
+          tar xzf got/ffmpeg-web-*.tgz -C packages/ffmpeg/web --strip-components=1 package/dist
+          mkdir "$RUNNER_TEMP/run"
+          CHROME=google-chrome node scripts/web-check/run.mjs "$(git rev-parse --short HEAD)" "$JOB_START_EPOCH" packages/ffmpeg/web "$RUNNER_TEMP/run" patch:3
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job tests-chrome duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::ffmpeg-web tests-chrome took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
   # On GitHub's ARM Macs Safari fails to read back any canvas that it drew a bitmap or a video frame on, also without
   # anything of ours: InvalidStateError. The Intel ones have no WebGL, and there it draws.
   readme-safari:
@@ -281,8 +320,8 @@ jobs:
 
   release:
     name: Release a new version
-    needs: [readme-chrome, readme-safari]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.readme-chrome.result == 'success' && needs.readme-safari.result == 'success' }}
+    needs: [readme-chrome, readme-safari, tests-chrome]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.readme-chrome.result == 'success' && needs.readme-safari.result == 'success' && needs.tests-chrome.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:

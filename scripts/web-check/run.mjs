@@ -1,5 +1,5 @@
-// node run.mjs <commit> <when it began> <web> <run>: the tests of the engine that was built in <web>, side by side. Its last
-// line is the result; web-check.sh says how to call it.
+// node run.mjs <commit> <when it began> <web> <run> [<file>:<processes>..]: the tests of the engine that was built in <web>, side
+// by side: all, or those of the files named, `patch:3` for one. Its last line is the result; web-check.sh says how to call it.
 
 import { execFile, spawn } from 'node:child_process';
 import { createWriteStream, existsSync, readFileSync, readdirSync } from 'node:fs';
@@ -10,7 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { smoke, webkit, webkitVersion } from './smoke.mjs';
 
-const [commit, began, web, dir] = process.argv.slice(2);
+const [commit, began, web, dir, ...named] = process.argv.slice(2);
+const only = named.map((one) => one.split(':'));
 const LIMIT_MS = 15 * 60_000;
 const cores = availableParallelism();
 const load = loadavg()[0];
@@ -20,7 +21,8 @@ const share = fileURLToPath(new URL('share.mjs', import.meta.url));
 // up to 14 GB.
 const many = cores >= 12 && totalmem() > 16 * 2 ** 30;
 const PROCESSES = { engine: many ? 4 : 2, copy: many ? 2 : 1, sides: many ? 2 : 1, gif: many ? 2 : 1 };
-const FILES = readdirSync(join(web, 'test')).filter((name) => name.endsWith('.test.mjs')).map((name) => name.slice(0, -'.test.mjs'.length)).sort();
+for (const [file, processes = 1] of only) PROCESSES[file] = Number(processes);
+const FILES = only.length > 0 ? only.map(([file]) => file) : readdirSync(join(web, 'test')).filter((name) => name.endsWith('.test.mjs')).map((name) => name.slice(0, -'.test.mjs'.length)).sort();
 
 const children = new Set();
 let webview;

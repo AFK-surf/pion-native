@@ -2081,6 +2081,7 @@ fn run_timed_audio_ranges(ranges_ms : Array[(Int, Int)], init_reset_us : Option[
       preview_frames_queued: 0,
       refine_aborted: 0,
       tail_seek_frames: 0,
+      work_us: 0L,
       video_reader: None,
       audio_reader: None,
     },
@@ -2242,6 +2243,7 @@ test "real playback audio-content alignment: continuous file, 3s hole, 2s late s
       preview_frames_queued: 0,
       refine_aborted: 0,
       tail_seek_frames: 0,
+      work_us: 0L,
       video_reader: None,
       audio_reader: None,
     },
@@ -2555,6 +2557,7 @@ test "audio sink stays paused while seek is in flight" {
     preview_frames_queued: 0,
     refine_aborted: 0,
     tail_seek_frames: 0,
+    work_us: 0L,
     video_reader: None,
     audio_reader: None,
   }
@@ -2749,6 +2752,7 @@ test "late video skip threshold rules, anti-freeze 250ms, and scoped Buffering" 
       preview_frames_queued: 0,
       refine_aborted: 0,
       tail_seek_frames: 0,
+      work_us: 0L,
       video_reader: None,
       audio_reader: None,
     }
@@ -2825,6 +2829,102 @@ test "late video skip threshold rules, anti-freeze 250ms, and scoped Buffering" 
   assert_eq(c_cap.clock_us(None, 21000000L, None), 5400000L, "clock_us respects video_last_end_us > duration")
 
   let _ = bell.close()
+}
+
+/// A film of three pictures of 40 ms, each of which can be decoded alone. The player keeps more than that, so it reads all of them
+/// while it is paused, and then it waits. `how`: 0 = a file in memory, 1 = a `Feed`, 2 = a stream.
+fn open_three_pictures(how : Int) -> Player {
+  let config = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "mpegts",
+    video: Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(64, 48, 25), encoder: "mpeg2video", options: [("g", "1"), ("bf", "0")] }),
+  }
+  let w = ok_ff(ffmpeg::Writer::open_memory(config), "open_memory")
+  // Noise, since FFmpeg does not take a few packets for MPEG-TS, and three black pictures are no more than that.
+  let picture = Bytes::new(64 * 48 * 4)
+  for k in 0..<picture.length() {
+    picture[k] = (k * k % 251).to_byte()
+  }
+  for _ in 0..<3 {
+    ok_ff(w.write_video(picture), "write_video")
+  }
+  let film = ok_ff(w.finish_bytes(), "finish_bytes").to_imm()
+  ok_ff(w.close(), "close the writer")
+  let options = PlayerOptions::{ ..player_options(), audio_sink: Some(silent_sink()) }
+  match how {
+    0 => ok_pl(Player::open_imm(film, options), "open_imm")
+    1 => {
+      let feed = ok_ff(ffmpeg::Feed::new(film.length().to_int64()), "Feed::new")
+      feed_all_bg(feed, film)
+      ok_pl(Player::open_feed(feed, options), "open_feed")
+    }
+    _ => {
+      let list = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.12,\nfilm.ts\n#EXT-X-ENDLIST\n"
+      let stream = match ffmpeg_stream::Stream::open("https://example.com/film.m3u8", ffmpeg_stream::stream_options()) {
+        Ok(s) => s
+        Err(e) => panic("Stream::open: \{e.message()}")
+      }
+      let asked = stream
+      let _ = spawn_worker(fn() -> Unit {
+        while true {
+          match asked.next() {
+            Some(ask) => {
+              let _ = asked.give(ask.id, if ask.url.ends_with(".m3u8") { list.to_bytes() } else { film.to_bytes() })
+              asked.done(ask.id)
+            }
+            None => break
+          }
+        }
+      })
+      ok_pl(Player::open_stream(stream, options), "open_stream")
+    }
+  }
+}
+
+/// Waits until the player has read its film to the end. How many pictures it has, and how long one takes, as its reader knows it.
+fn when_read_out(p : Player, what : String) -> (Int, Int64) {
+  let deadline = mono_us() + 5000000L
+  while !p.core.with_lock(fn(c) { c.video_eof }) {
+    if mono_us() >= deadline {
+      panic("\{what}: not read to its end within 5 s (status=\{status_name(p.state().status)})")
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(1) }
+  }
+  p.core.with_lock(fn(c) { (c.video_q.length(), c.work_us) })
+}
+
+test "how long the first picture took says nothing of the next ones" {
+  // Opening a decoder on the card took some 70 ms in 4K. Counted in, the reader passed over the next four pictures at 60 a second,
+  // since those would have been over by then.
+  let work = Work::new()
+  work.add(70000L)
+  assert_eq_i64(work.us, 0L, "the first picture alone")
+  work.add(8000L)
+  assert_eq_i64(work.us, 8000L, "the second one")
+  work.add(12000L)
+  assert_eq_i64(work.us, 9000L, "a quarter of the third one")
+  work.first = true
+  work.add(900000L)
+  assert_eq_i64(work.us, 9000L, "the first one behind a jump")
+  work.add(5000L)
+  assert_eq_i64(work.us, 8000L, "the one behind that")
+
+  // Each of the three workers has to say when a picture is the first one: behind a jump to the last picture it reads that one alone.
+  // The one for files reads what a jump leads to apart from the others.
+  for how in 0..<3 {
+    let what = ["a file", "a feed", "a stream"][how]
+    let p = open_three_pictures(how)
+    let (n, before) = when_read_out(p, what)
+    assert_eq(n, 3, "\{what}: \{n} pictures")
+    assert_true(before > 0L)
+    let last = p.core.with_lock(fn(c) { c.video_last_pts_us })
+    ok_pl(p.seek(last), "seek")
+    let (left, after) = when_read_out(p, "\{what}, behind a jump")
+    assert_eq(left, 1, "\{what}: \{left} pictures behind a jump to the last one")
+    assert_eq_i64(after, before, "\{what}: how long a picture takes, behind a jump")
+    p.close()
+  }
+  assert_true(wait_workers_zero(2000))
 }
 
 test "reader-level skip wiring, EOF final-frame preservation, and >1s lag keyframe catch-up" {

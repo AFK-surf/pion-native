@@ -733,7 +733,7 @@ typedef struct {
 } lookup;
 static int32_t look_up(void *v) {
   lookup *l = v;
-  return getaddrinfo(l->name, l->service, l->hints, l->out);
+  return ask_names(l->name, l->service, l->hints, l->out);
 }
 static int fiber_lookup(const char *name, const char *service, const struct addrinfo *hints, struct addrinfo **out) {
   return fiber_aside(look_up, &(lookup){name, service, hints, out});
@@ -775,9 +775,16 @@ static void watch_stacks(void) {
 #endif
 static pthread_mutex_t g_watch_lock = PTHREAD_MUTEX_INITIALIZER;
 static sched *g_watched;
+static int g_watching; /* there is such a thread: while it has something to look at. `g_watch_lock`, as all of that */
 static _Atomic int32_t g_stalls;
+/* Of nobody: tasks may begin on one thread and end on another, and a thread may need some again. */
+static struct {
+  stack *all;
+  int32_t n, unused; /* so many nobody needed since `stall_watch` looked last */
+} g_stacks;
 static stack *stacks_unused(void);
 static void stacks_free(stack *k);
+#include "pion_aio_rings.h"
 #ifdef PION_AIO_TESTING
 /* Whoever waits for what that thread does lets it look now. */
 static _Atomic int g_look_now;
@@ -789,7 +796,7 @@ static void watch_rest(void) { nanosleep(&(struct timespec){.tv_sec = 1}, NULL);
 #endif
 static void *stall_watch(void *v) {
   (void)v;
-  for (;;) {
+  for (int more = 1; more;) {
     watch_rest();
     pthread_mutex_lock(&g_watch_lock);
     for (sched *s = g_watched; s; s = s->next) {
@@ -803,29 +810,33 @@ static void *stall_watch(void *v) {
               "this library, or computes without `io.check()`. Put that into `io.blocking`.\n", FIBER_STALL, busy - 1);
     }
     stack *rest = stacks_unused();
+    rings_look();
+    more = g_watching = g_watched || g_stacks.n || rings_left();
     pthread_mutex_unlock(&g_watch_lock);
     stacks_free(rest);
   }
   return NULL;
 }
-static void watch_begin(void) {
+/* With `g_watch_lock`, by whoever has something for it to look at. 0: the system has no thread for that. */
+static int watch_begin(void) {
   pthread_t th;
   pthread_attr_t a;
-  if (pthread_attr_init(&a)) return;
+  sigset_t all, had;
+  if (g_watching) return 1;
+  if (pthread_attr_init(&a)) return 0;
   pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&a, 128 << 10);
-  if (pthread_create(&th, &a, stall_watch, NULL)) {} /* then nobody says it */
+  sigfillset(&all);
+  pthread_sigmask(SIG_SETMASK, &all, &had); /* the program's signals are for its own threads */
+  g_watching = !pthread_create(&th, &a, stall_watch, NULL);
+  pthread_sigmask(SIG_SETMASK, &had, NULL);
   pthread_attr_destroy(&a);
+  return g_watching;
 }
 
 /* ---- Tasks ---- */
 static int32_t fresh_add(seat *v, fiber *f, int waits);
 static void task_gone(group *g);
-/* Of nobody, under `g_watch_lock`: tasks may begin on one thread and end on another, and a thread may need some again. */
-static struct {
-  stack *all;
-  int32_t n, unused; /* so many nobody needed since `stall_watch` looked last */
-} g_stacks;
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_mapped, g_stacks_left = -1; /* how many there are; how many more the system has, -1: no limit */
 int32_t pion_aio_test_stacks(int32_t of_nobody), pion_aio_test_stacks_left(int32_t n);
@@ -870,6 +881,7 @@ static stack *stacks_take(stack **from, int32_t n, stack **last) { /* the first 
 static void stacks_leave(stack *all, stack *last, int32_t n) { /* to nobody */
   if (!all) return;
   pthread_mutex_lock(&g_watch_lock);
+  watch_begin();
   last->next = g_stacks.all;
   g_stacks.all = all;
   g_stacks.n += n;
@@ -956,13 +968,17 @@ static stack *stack_map(sched *s) {
 #endif
   return k;
 }
-static stack *stack_new(sched *s) {
+static stack *stack_try(sched *s) {
 #ifdef PION_AIO_TESTING
   int32_t left = atomic_load(&g_stacks_left);
   if (!left) return NULL;
   if (left > 0) atomic_store(&g_stacks_left, left - 1);
 #endif
   return stack_map(s);
+}
+static stack *stack_new(sched *s) {
+  stack *k = stack_try(s);
+  return !k && rings_give_way(ENOMEM) ? stack_try(s) : k;
 }
 /* A thread that opens groups all the time takes the one again that it, or another, left: made anew each time, those of
  * ThreadSanitizer end the program sooner or later. */
@@ -978,7 +994,7 @@ static int idler_new(sched *s) {
   if (k) { g_idlers.all = k->next; g_idlers.n--; }
   pthread_mutex_unlock(&g_watch_lock);
   if (!k) {
-    if (!(k = stack_map(s))) return 0;
+    if (!(k = stack_map(s)) && !(rings_give_way(ENOMEM) && (k = stack_map(s)))) return 0;
     k->at.ip = (void *)(uintptr_t)idler_main;
     MAPPED(-1); /* it is no task's */
   }
@@ -1102,20 +1118,11 @@ static int32_t sched_enter(void) {
   sched *s = t_sched;
   if (!s) {
     if (!(s = calloc(1, sizeof *s))) return -ENOMEM;
-    if ((s->wake_fd = wake_new()) < 0) { int32_t e = s->wake_fd; free(s); return e; }
-#ifdef __APPLE__
-    int32_t e = 0;
-    s->r.fd = s->wake_fd;
-#else
-    int32_t e = ring_open(&s->r, ROOM(256), ROOM(8192), OF_TASKS);
-#endif
-    if (e < 0) { close(s->wake_fd); free(s); return e; }
+    int32_t e = ring_begin(s);
+    if (e < 0) { free(s); return e; }
     if (!idler_new(s)) {
       if (s->nroom) munmap(s->room, (size_t)s->nroom * FIBER_STACK);
-#ifndef __APPLE__
-      ring_close(&s->r);
-#endif
-      close(s->wake_fd);
+      ring_end(s);
       free(s);
       return -ENOMEM;
     }
@@ -1130,9 +1137,8 @@ static int32_t sched_enter(void) {
 #if defined(__SANITIZE_THREAD__)
     s->first.shadow = __tsan_get_current_fiber();
 #endif
-    static pthread_once_t watched = PTHREAD_ONCE_INIT;
-    pthread_once(&watched, watch_begin);
     pthread_mutex_lock(&g_watch_lock);
+    watch_begin(); /* else nobody says who holds up the others */
     s->next = g_watched;
     g_watched = s;
     pthread_mutex_unlock(&g_watch_lock);
@@ -1157,12 +1163,7 @@ static void sched_exit(void) {
   while (atomic_load(&s->posting)) sched_yield(); /* `fiber_post` */
   if (s->alt) sigaltstack(&(stack_t){.ss_flags = SS_DISABLE}, NULL);
   free(s->alt);
-#ifdef __APPLE__
-  free(s->r.fds);
-#else
-  ring_close(&s->r);
-#endif
-  close(s->wake_fd);
+  ring_end(s);
   for (fiber *f = s->spare, *next; f; f = next) { next = f->next; free(f); }
   t_sched = NULL;
   pthread_mutex_destroy(&s->mu);

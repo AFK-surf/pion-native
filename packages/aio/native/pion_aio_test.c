@@ -28,6 +28,7 @@
 #include <linux/filter.h>
 #include <linux/io_uring.h>
 #include <linux/seccomp.h>
+#include <semaphore.h>
 #include <stddef.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -665,6 +666,7 @@ static void no_wait(int fd) {
 #define SHUT_WR SD_SEND
 #else
 static int count_fds(void) {
+  pion_aio_test_rings_back();
   DIR *d = opendir("/dev/fd");
   int n = 0;
   while (readdir(d)) n++;
@@ -1450,7 +1452,8 @@ static void test_kernel_answers(void) {
   hang_up(raw);
   IS(pion_aio_shutdown(io), 0);
 }
-/* From now on the kernel takes nothing from the one ring there is. */
+/* From now on the kernel takes nothing from the one ring there is: that of a batch which was opened behind
+ * `pion_aio_test_rings_back`, so that no other is kept and it did not get one with more room than it has to have. */
 static void end_ring(void) {
   int ring = -1, null = open("/dev/null", O_RDWR | O_CLOEXEC);
   for (int fd = 3; fd < 1024 && ring < 0; fd++) {
@@ -1464,6 +1467,7 @@ static void end_ring(void) {
 }
 /* The ring is lost under a batch: whoever waits is told, nothing hangs, no descriptor is lost and the handle is over. */
 static void test_lost_ring(void) {
+  pion_aio_test_rings_back();
   int64_t io = io_open(4), b = pion_aio_batch_open(io, 6, 1), o[3];
   end_ring();
   /* Room for 8: one waits for wake-ups, 3 connect, 3 cancel them, one more connects. Then there is none, for good. */
@@ -1498,6 +1502,7 @@ static void test_table(void) {
 }
 /* What was parked in a batch that is closed with a lost ring is not looked for any more. */
 static void test_lost_parked(void) {
+  pion_aio_test_rings_back();
   int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0), b = pion_aio_batch_open(io, 1, 8);
   int raw;
   int64_t c = pair(io, l, &raw);
@@ -3024,6 +3029,7 @@ static void test_far_told_late(int64_t io, int64_t l) {
 /* The ring takes no more waits: who asks for one is told, not left to wait. */
 static void test_far_broken(int64_t io, int64_t l) {
   int raw[6];
+  pion_aio_test_rings_back();
   int64_t c[6], o[6], b = far_batch(io, 6);
   for (int i = 0; i < 6; i++) c[i] = pair(io, l, &raw[i]);
   end_ring();
@@ -3074,6 +3080,9 @@ static void test_far(void) {
 #include "pion_aio_names_test.h"
 #if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
 #include "pion_aio_fiber_test.h"
+#ifdef __linux__
+#include "pion_aio_rings_test.h"
+#endif
 #define FIBERS 1
 #endif
 static void test_backend(void) {
@@ -3414,6 +3423,7 @@ int main(int argc, char **argv) {
     SECTION(PION_AIO_FIBERS, "fibers", test_backend());
     SECTION(PION_AIO_FIBERS, "fibers", test_kernels());
     SECTION(PION_AIO_URING, "old fibers", RUN(test_cores_usable()); RUN(test_fibers_old()));
+    SECTION(PION_AIO_FIBERS, "rings", test_rings());
 #endif
     SECTION(PION_AIO_URING, "uring", test_backend());
     SECTION(PION_AIO_URING, "uring", test_kernels());

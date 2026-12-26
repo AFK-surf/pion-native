@@ -313,7 +313,7 @@ static void test_fiber_batches(int64_t io) {
 static void idle_once(fjob *j) { j->got = pion_aio_sleep(j->io, 1); }
 /* A task has a stack from its first step to its last: those that wait to begin have none, and what never waits needs one
  * for all. */
-int32_t pion_aio_test_stacks(int32_t of_nobody), pion_aio_test_stacks_left(int32_t n);
+int32_t pion_aio_test_stacks(int32_t of_nobody), pion_aio_test_stacks_left(int32_t n), pion_aio_test_rings_kept(void);
 void pion_aio_test_look(void);
 /* No thread has any, and those of nobody go: the watch gives them back once it found them unused twice. */
 static void no_stacks(void) { for (; pion_aio_test_stacks(0); usleep(1000)) pion_aio_test_look(); }
@@ -386,9 +386,15 @@ static void test_fiber_no_stack(void) {
   int handles = pion_aio_test_open_handles();
   IS(pion_aio_group_enter(io), 0);
   pion_aio_test_stacks_left(0);
+#ifdef __linux__
+  pion_aio_batch_close(pion_aio_batch_open(io, 4, 64)); /* the thread keeps its ring, but not when memory is short */
+#endif
   j[0] = (fjob){.f = idle_once, .io = io};
   fbegin(j[0].io, &j[0], fjob_run);
   IS(j[0].id, -ENOMEM); /* the first one is told */
+#ifdef __linux__
+  IS(pion_aio_test_rings_kept(), 0);
+#endif
   IS(pion_aio_test_open_handles(), handles);
   pion_aio_test_stacks_left(3);
   for (int i = 0; i < 60; i++) { j[i] = (fjob){.f = idle_once, .io = io, .got = 1}; fgo(&j[i]); }

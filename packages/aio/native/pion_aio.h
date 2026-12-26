@@ -131,6 +131,7 @@ void pion_aio_test_uring_answer(int32_t res);
 /* `wait` finds the ring failed, once: the kernel itself is fine again at once. */
 void pion_aio_test_lose_ring(void);
 void pion_aio_test_old_ring(int32_t old); /* rings are opened as Linux 5.15 has them */
+void pion_aio_test_rings_back(void); /* closes the rings that threads keep for their next group or batch */
 /* `f` runs once, when the next client has come and before the library looks whether the listener is still open. Unless
  * it gives 0, Windows is taken to answer that when it is told which listener the client came from. */
 void pion_aio_test_on_client(int32_t (*f)(void));

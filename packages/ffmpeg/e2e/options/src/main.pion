@@ -1,0 +1,545 @@
+///| What OPTIONS.md shows, each beside the command that does the same. `compare.sh` runs both and compares what they make.
+///|
+///|   pionc run packages/ffmpeg/e2e/options -- -ss    # in a folder with the inputs
+
+import "ffmpeg"
+
+fn writer(video : Option[ffmpeg::VideoConfig], audio : Array[ffmpeg::AudioConfig]) -> ffmpeg::WriterConfig {
+  ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video, audio }
+}
+
+fn run(world : World, option : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  match option {
+    // -version: ffmpeg -version | sed -n '1s/ffmpeg version \([^ ]*\).*/\1/p'
+    "-version" => io_println(world, ffmpeg::version())
+    // -encoders -decoders -codecs: ffmpeg -encoders | awk '$2 == "aac" { print $2 }'; ffmpeg -decoders | awk '$2 == "aac" { print $2 }'
+    "-encoders" => {
+      if ffmpeg::has_encoder("aac") {
+        io_println(world, "aac")
+      }
+      if ffmpeg::has_decoder("aac") {
+        io_println(world, "aac")
+      }
+    }
+    // -protocols -bsfs: ffmpeg -protocols | grep -m1 -o https; ffmpeg -bsfs | grep h264_metadata
+    "-protocols" => {
+      if ffmpeg::has_protocol("https") {
+        io_println(world, "https")
+      }
+      if ffmpeg::has_bsf("h264_metadata") {
+        io_println(world, "h264_metadata")
+      }
+    }
+    // -f: ffmpeg -i in.mp4 -f matroska out.dat
+    "-f" => {
+      let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "matroska" }
+      ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [ffmpeg::output("out.dat", config=config)])?.run()?
+    }
+    // -f before -i: ffmpeg -f rawvideo -pixel_format yuv420p -video_size 640x360 -framerate 25 -i in.yuv out.mp4
+    "-f-in" => {
+      let raw = ffmpeg::Clip::{ ..ffmpeg::clip("in.yuv"), input: Some(ffmpeg::raw_video("yuv420p", 640, 360, 25)) }
+      ffmpeg::Transcoder::open([raw], [ffmpeg::output("out.mp4")])?.run()?
+    }
+    // -c -codec: ffmpeg -i in.mp4 -c copy out.mkv
+    "-c" => {
+      let _ = ffmpeg::remux("out.mkv", [ffmpeg::clip("in.mp4")])?
+    }
+    // -vcodec -acodec: ffmpeg -i in.mp4 -c:v libx265 -c:a libmp3lame out.mkv
+    "-vcodec" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx265" }
+      let audio = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(), encoder: "libmp3lame" }
+      ffmpeg::transcode("in.mp4", "out.mkv", video=Some(video), audio=Some(audio))?
+    }
+    // -ss: ffmpeg -ss 1.5 -i in.mp4 out.mp4
+    "-ss" => ffmpeg::transcode("in.mp4", "out.mp4", start_us=1500000L)?
+    // -t: ffmpeg -t 2 -i in.mp4 out.mp4
+    "-t" => ffmpeg::transcode("in.mp4", "out.mp4", end_us=Some(2000000L))?
+    // -to: ffmpeg -ss 1 -to 3 -i in.mp4 out.mp4
+    "-to" => ffmpeg::transcode("in.mp4", "out.mp4", start_us=1000000L, end_us=Some(3000000L))?
+    // -sseof: ffmpeg -sseof -1.5 -i in.mp4 out.mp4
+    "-sseof" => {
+      let length = ffmpeg::probe("in.mp4")?.duration_us.unwrap_or(0L)
+      ffmpeg::transcode("in.mp4", "out.mp4", start_us=length - 1500000L)?
+    }
+    // -timestamp: ffmpeg -i in.mp4 -timestamp 2026-01-02T03:04:05Z out.mp4
+    "-timestamp" => {
+      let when = ffmpeg::Metadata::{ ..ffmpeg::metadata(), tags: [("creation_time", "2026-01-02T03:04:05Z")] }
+      let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), metadata: when }
+      ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [ffmpeg::output("out.mp4", config=config)])?.run()?
+    }
+    // -metadata: ffmpeg -i in.mp4 -metadata title=Walk -metadata:s:a:0 language=fra out.mp4
+    "-metadata" => {
+      let french = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(), tags: [("language", "fra")] }
+      let title = ffmpeg::Metadata::{ ..ffmpeg::metadata(), tags: [("title", "Walk")] }
+      let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), audio: [french], metadata: title }
+      ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [ffmpeg::output("out.mp4", config=config)])?.run()?
+    }
+    // -map_metadata: ffmpeg -i in.mp4 -map_metadata -1 -map_chapters -1 out.mp4
+    "-map_metadata" => {
+      let bare = ffmpeg::Output::{ ..ffmpeg::output("out.mp4"), keep_metadata: false }
+      ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [bare])?.run()?
+    }
+    // -map_chapters -map_metadata from another: ffmpeg -i in.mp4 -i b.mp4 -map 0 -map_metadata 1 -map_chapters 1 -c copy out.mp4
+    "-map_metadata-other" => {
+      let b = ffmpeg::probe("b.mp4")?
+      let from = ffmpeg::Metadata::{ tags: b.tags, chapters: b.chapters, cover: None }
+      let _ = ffmpeg::remux("out.mp4", [ffmpeg::clip("in.mp4")], metadata=Some(from))?
+    }
+    // -map: ffmpeg -i in.mp4 -i music.mp3 -map 0:v -map 1:a out.mp4
+    "-map" => {
+      let clips = [ffmpeg::clip("in.mp4"), ffmpeg::clip("music.mp3")]
+      ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4", map=["0:v", "1:a"])])?.run()?
+    }
+    // -map_channel: ffmpeg -i in.mp4 -af 'pan=mono|c0=c1' out.mp4
+    "-map_channel" => ffmpeg::transcode("in.mp4", "out.mp4", audio_filter="pan=mono|c0=c1")?
+    // -vol: ffmpeg -i in.mp4 -af volume=0.5 out.mp4
+    "-vol" => ffmpeg::transcode("in.mp4", "out.mp4", audio_filter="volume=0.5")?
+    // -frames -vframes: ffmpeg -i in.mp4 -frames:v 30 out.mp4
+    "-frames" => ffmpeg::transcode("in.mp4", "out.mp4", end_us=Some(1000000L))?
+    // -aframes: ffmpeg -i in.mp4 -vn -aframes 50 out.m4a
+    "-aframes" => ffmpeg::transcode("in.mp4", "out.m4a", audio_filter="atrim=end_sample=51200", map=["0:a"])?
+    // -vf -filter: ffmpeg -i in.mp4 -vf hflip out.mp4
+    "-vf" => ffmpeg::transcode("in.mp4", "out.mp4", filter="hflip")?
+    // -af: ffmpeg -i in.mp4 -af atempo=1.25 out.mp4
+    "-af" => ffmpeg::transcode("in.mp4", "out.mp4", audio_filter="atempo=1.25")?
+    // -filter_complex -lavfi: ffmpeg -i in.mp4 -i b.mp4 -filter_complex '[0:v][1:v]hstack[v]' -map '[v]' -map 0:a out.mp4
+    "-filter_complex" => {
+      let clips = [ffmpeg::clip("in.mp4"), ffmpeg::clip("b.mp4")]
+      ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4", map=["[v]", "0:a"])], graph="[0:v][1:v]hstack[v]")?.run()?
+    }
+    // -disposition: ffmpeg -i two.mkv -map 0 -c copy -disposition:a:1 comment -disposition:a:0 default out.mkv
+    "-disposition" => {
+      let _ = ffmpeg::remux("out.mkv", [ffmpeg::clip("two.mkv")], dispositions=[("a:0", "default"), ("a:1", "comment")])?
+    }
+    // -itsoffset: ffmpeg -i in.mp4 -itsoffset 0.5 -i music.mp3 -map 0:v -map 1:a -c copy -t 4 out.mp4
+    "-itsoffset" => {
+      let later = ffmpeg::Track::{ ..ffmpeg::track("music.mp3"), offset_us: 500000L }
+      let _ = ffmpeg::remux("out.mp4", [ffmpeg::clip("in.mp4")], streams=ffmpeg::Streams::Video, tracks=[later])?
+    }
+    // -itsscale: ffmpeg -itsscale 2 -i in.mp4 -map 0:v -c copy out.mp4
+    "-itsscale" => {
+      let film = [ffmpeg::clip("in.mp4")]
+      let _ = ffmpeg::remux("out.mp4", film, streams=ffmpeg::Streams::Video, bsf=[("v", "setts=pts=2*PTS:dts=2*DTS:duration=2*DURATION")])?
+    }
+    // -shortest: ffmpeg -i in.mp4 -i long.mp3 -map 0:v -map 1:a -shortest out.mp4
+    "-shortest" => {
+      let end_us = ffmpeg::probe("in.mp4")?.duration_us
+      let clips = [ffmpeg::clip("in.mp4"), ffmpeg::Clip::{ ..ffmpeg::clip("long.mp3"), end_us }]
+      ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4", map=["0:v", "1:a"])])?.run()?
+    }
+    // -shortest copy: ffmpeg -i in.mp4 -i long.mp3 -map 0:v -map 1:a -c copy -shortest out.mp4
+    "-shortest-copy" => {
+      let _ = ffmpeg::remux("out.mp4", [ffmpeg::clip("in.mp4")], streams=ffmpeg::Streams::Video, tracks=[ffmpeg::track("long.mp3")])?
+    }
+    // -bitexact: ffmpeg -i in.mp4 -c:v mpeg4 -b:v 1M -bitexact out.mkv
+    "-bitexact" => {
+      let exact = [("flags", "+bitexact")]
+      let config = ffmpeg::WriterConfig::{
+        ..writer(
+          Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "mpeg4", bit_rate: 1000000L, options: exact }),
+          [ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(), options: exact }],
+        ),
+        options: [("fflags", "+bitexact")],
+      }
+      ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [ffmpeg::output("out.mkv", config=config)])?.run()?
+    }
+    // -q -qscale: ffmpeg -i in.mp4 -c:v mpeg4 -q:v 3 -c:a libmp3lame -q:a 2 out.mkv
+    "-q" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "mpeg4", options: [("flags", "+qscale"), ("global_quality", "354")] }
+      let audio = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(), encoder: "libmp3lame", options: [("flags", "+qscale"), ("global_quality", "236")] }
+      ffmpeg::transcode("in.mp4", "out.mkv", video=Some(video), audio=Some(audio))?
+    }
+    // -profile: ffmpeg -i in.mp4 -c:v libx264 -profile:v baseline out.mp4
+    "-profile" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", options: [("profile", "baseline")] }
+      ffmpeg::transcode("in.mp4", "out.mp4", video=Some(video))?
+    }
+    // -attach: ffmpeg -i in.mp4 -attach font.ttf -metadata:s:t:0 mimetype=font/ttf -c copy out.mkv
+    "-attach" => {
+      let font = ffmpeg::attachment("font.ttf", fs_read_bytes(world, "font.ttf").unwrap_or(Bytes::new(0)), mime="font/ttf")
+      let _ = ffmpeg::remux("out.mkv", [ffmpeg::clip("in.mp4")], attachments=[font])?
+    }
+    // -dump_attachment: ffmpeg -dump_attachment:t:0 out.ttf -i two.mkv -f null -
+    "-dump_attachment" => {
+      let source = ffmpeg::Source::File("two.mkv")
+      for a in ffmpeg::attachments(source)? {
+        let _ = fs_write_bytes(world, "out.ttf", ffmpeg::read_attachment(source, a.index)?)
+      }
+    }
+    // -stream_loop: ffmpeg -stream_loop 2 -i in.mp4 out.mp4
+    "-stream_loop" => {
+      let c = ffmpeg::clip("in.mp4")
+      ffmpeg::Transcoder::open([c, c, c], [ffmpeg::output("out.mp4")], graph="[0:v][0:a][1:v][1:a][2:v][2:a]concat=n=3:v=1:a=1")?.run()?
+    }
+    // -stream_loop copy: ffmpeg -stream_loop 2 -i in.mp4 -c copy out.mp4
+    "-stream_loop-copy" => {
+      let c = ffmpeg::clip("in.mp4")
+      let _ = ffmpeg::remux("out.mp4", [c, c, c])?
+    }
+    // -bits_per_raw_sample: ffmpeg -i in.wav -c:a flac -sample_fmt s32 -bits_per_raw_sample 24 out.flac
+    "-bits_per_raw_sample" => {
+      let audio = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(), encoder: "flac", options: [("bits_per_raw_sample", "24")] }
+      ffmpeg::transcode("in.wav", "out.flac", audio_filter="aformat=sample_fmts=s32", audio=Some(audio))?
+    }
+    // -muxdelay: ffmpeg -i in.mp4 -b:v 2M -muxdelay 0.2 out.ts
+    "-muxdelay" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), bit_rate: 2000000L }
+      let config = ffmpeg::WriterConfig::{ ..writer(Some(video), []), options: [("max_delay", "200000")] }
+      ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [ffmpeg::output("out.ts", config=config)])?.run()?
+    }
+    // -muxpreload: ffmpeg -i in.mp4 -b:v 2M -muxpreload 0.1 out.mpg
+    "-muxpreload" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), bit_rate: 2000000L }
+      let config = ffmpeg::WriterConfig::{ ..writer(Some(video), []), options: [("preload", "100000")] }
+      ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [ffmpeg::output("out.mpg", config=config)])?.run()?
+    }
+    // -bsf: ffmpeg -i x264.mp4 -c copy -bsf:v h264_metadata=level=4.2 out.mp4
+    "-bsf" => {
+      let _ = ffmpeg::remux("out.mp4", [ffmpeg::clip("x264.mp4")], bsf=[("v", "h264_metadata=level=4.2")])?
+    }
+    // -r: ffmpeg -i in.mp4 -r 10 out.mp4
+    "-r" => ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::video_config(fps=10)))?
+    // -r before -i: ffmpeg -r 60 -i in.mp4 -an out.mp4
+    "-r-in" => ffmpeg::transcode("in.mp4", "out.mp4", filter="settb=1/60,setpts=N", video=Some(ffmpeg::video_config(fps=60)), map=["0:v"])?
+    // -fpsmax: ffmpeg -i in.mp4 -fpsmax 24 out.mp4
+    "-fpsmax" => {
+      let film = ffmpeg::probe("in.mp4")?.streams[0]
+      let fps = if film.fps_num > 24 * film.fps_den { 24 } else { 0 }
+      ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::video_config(fps=fps)))?
+    }
+    // -s: ffmpeg -i in.mp4 -s 320x180 out.mp4
+    "-s" => ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::video_config(width=320, height=180)))?
+    // -aspect: ffmpeg -i in.mp4 -aspect 4:3 out.mp4
+    "-aspect" => ffmpeg::transcode("in.mp4", "out.mp4", filter="setdar=4/3")?
+    // -vn: ffmpeg -i in.mp4 -vn out.m4a
+    "-vn" => ffmpeg::transcode("in.mp4", "out.m4a", map=["0:a"])?
+    // -an: ffmpeg -i in.mp4 -an out.mp4
+    "-an" => ffmpeg::transcode("in.mp4", "out.mp4", map=["0:v"])?
+    // -sn: ffmpeg -i two.mkv -sn out.mkv
+    "-sn" => ffmpeg::transcode("two.mkv", "out.mkv", map=["0:v", "0:a:0"])?
+    // -timecode: ffmpeg -i in.mp4 -timecode 01:00:00:00 out.mov
+    "-timecode" => {
+      let start = ffmpeg::Metadata::{ ..ffmpeg::metadata(), tags: [("timecode", "01:00:00:00")] }
+      let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), metadata: start }
+      ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [ffmpeg::output("out.mov", config=config)])?.run()?
+    }
+    // -b -ab: ffmpeg -i in.mp4 -b:v 500k -b:a 96k out.mp4
+    "-b" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), bit_rate: 500000L }
+      let audio = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(), bit_rate: 96000L }
+      ffmpeg::transcode("in.mp4", "out.mp4", video=Some(video), audio=Some(audio))?
+    }
+    // -pix_fmt: ffmpeg -i in.mp4 -pix_fmt yuv422p out.mp4
+    "-pix_fmt" => ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), pixel_format: "yuv422p" }))?
+    // -top: ffmpeg -i in.mp4 -vf setfield=tff -c:v mpeg2video -b:v 3M out.mkv
+    "-top" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "mpeg2video", bit_rate: 3000000L }
+      ffmpeg::transcode("in.mp4", "out.mkv", filter="setfield=tff", video=Some(video))?
+    }
+    // -fps_mode -vsync: ffmpeg -i uneven.mkv -fps_mode vfr out.mkv
+    "-fps_mode" => ffmpeg::transcode("uneven.mkv", "out.mkv", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), variable_rate: true }))?
+    // -fps_mode cfr: ffmpeg -i uneven.mkv -fps_mode cfr out.mkv
+    "-fps_mode-cfr" => ffmpeg::transcode("uneven.mkv", "out.mkv", video=Some(ffmpeg::video_config(fps=30)))?
+    // -async: ffmpeg -i gap.mkv -af aresample=async=1 out.m4a
+    "-async" => ffmpeg::transcode("gap.mkv", "out.m4a", audio_filter="aresample=async=1", map=["0:a"])?
+    // -apad: ffmpeg -i short.mp4 -af apad=whole_dur=4 out.mp4
+    "-apad" => ffmpeg::transcode("short.mp4", "out.mp4", audio_filter="apad=whole_dur=4")?
+    // -ar -ac: ffmpeg -i in.mp4 -ar 22050 -ac 1 out.wav
+    "-ar" => ffmpeg::transcode("in.mp4", "out.wav", audio=Some(ffmpeg::audio_config(sample_rate=22050, channels=1)), map=["0:a"])?
+    // -sample_fmt: ffmpeg -i in.wav -c:a flac -sample_fmt s32 out.flac
+    "-sample_fmt" => ffmpeg::transcode("in.wav", "out.flac", audio_filter="aformat=sample_fmts=s32")?
+    // -channel_layout -ch_layout: ffmpeg -i surround.mkv -vn -channel_layout stereo out.wav
+    "-channel_layout" => ffmpeg::transcode("surround.mkv", "out.wav", audio_filter="aformat=channel_layouts=stereo", map=["0:a"])?
+    // -target: ffmpeg -i in.mp4 -target pal-dvd out.mpg
+    "-target" => {
+      let video = ffmpeg::VideoConfig::{
+        ..ffmpeg::video_config(width=720, height=576, fps=25),
+        encoder: "mpeg2video",
+        pixel_format: "yuv420p",
+        bit_rate: 6000000L,
+        options: [("g", "15"), ("maxrate", "9000000"), ("minrate", "0"), ("bufsize", "1835008")],
+      }
+      let audio = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(sample_rate=48000), encoder: "ac3", bit_rate: 448000L }
+      let config = ffmpeg::WriterConfig::{
+        ..writer(Some(video), [audio]),
+        format: "dvd",
+        options: [("packetsize", "2048"), ("muxrate", "10080000")],
+      }
+      ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [ffmpeg::output("out.mpg", config=config)])?.run()?
+    }
+    // -copyts: ffmpeg -copyts -ss 1 -i in.mp4 out.mkv
+    "-copyts" => {
+      let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), options: [("output_ts_offset", "1")] }
+      let late = ffmpeg::Clip::{ ..ffmpeg::clip("in.mp4"), start_us: 1000000L }
+      ffmpeg::Transcoder::open([late], [ffmpeg::output("out.mkv", config=config)])?.run()?
+    }
+    // -scodec: ffmpeg -i two.mkv -map 0:s -c:s webvtt out.vtt
+    "-scodec" => ffmpeg::write_subtitles("out.vtt", ffmpeg::read_subtitles(ffmpeg::Source::File("two.mkv"))?)?
+    // -fs: ffmpeg -i in.mp4 -c:v mpeg4 -b:v 1M -fs 200000 out.mkv
+    "-fs" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "mpeg4", bit_rate: 1000000L }
+      let t = ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [ffmpeg::output("out.mkv", config=writer(Some(video), []))])?
+      while true {
+        let p = t.step(budget_ms=1)?
+        if p.done {
+          break
+        }
+        if p.bytes_written > 200000L {
+          t.stop()?
+        }
+      }
+      t.close()?
+    }
+    // -pass -passlogfile: ffmpeg -i in.mp4 -an -c:v libx264 -b:v 400k -pass 1 -passlogfile two -f mp4 /dev/null && ffmpeg -i in.mp4 -c:v libx264 -b:v 400k -pass 2 -passlogfile two out.mp4
+    "-pass" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", bit_rate: 400000L }
+      ffmpeg::measure("in.mp4", "two.log", video)?
+      ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..video, measured: "two.log" }))?
+    }
+    // -g -preset: ffmpeg -i in.mp4 -c:v libx264 -g 50 -preset slow out.mp4
+    "-g" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", options: [("g", "50"), ("preset", "slow")] }
+      ffmpeg::transcode("in.mp4", "out.mp4", video=Some(video))?
+    }
+    // -accurate_seek: ffmpeg -noaccurate_seek -ss 1.5 -i in.mp4 out.mp4
+    "-accurate_seek" => {
+      let start_us = ffmpeg::keyframe_before(ffmpeg::Source::File("in.mp4"), 1500000L)?.unwrap_or(0L)
+      ffmpeg::transcode("in.mp4", "out.mp4", start_us=start_us)?
+    }
+    // -seek_timestamp: ffmpeg -seek_timestamp 1 -ss 11.5 -i clock.ts out.mp4
+    "-seek_timestamp" => {
+      let packets = ffmpeg::PacketReader::open(ffmpeg::Source::File("clock.ts"))?
+      let clock_us = packets.clock_us()?
+      packets.close()?
+      ffmpeg::transcode("clock.ts", "out.mp4", start_us=11500000L - clock_us)?
+    }
+    // -autorotate: ffmpeg -i turned.mp4 out.mp4
+    "-autorotate" => ffmpeg::transcode("turned.mp4", "out.mp4")?
+    // -mastering_display -content_light: ffmpeg -i hdr.mkv -c:v libx265 out.mkv
+    "-mastering_display" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx265" }
+      ffmpeg::transcode("hdr.mkv", "out.mkv", video=Some(video))?
+    }
+    // -xerror: ffmpeg -xerror -i broken.mp4 -f null - || echo failed
+    "-xerror" =>
+    if ffmpeg::transcode("broken.mp4", "never.mp4") is Err(_) {
+      io_println(world, "failed")
+    }
+    // -abort_on: ffmpeg -abort_on empty_output -ss 100 -i in.mp4 -f null - || echo failed
+    "-abort_on" =>
+    if ffmpeg::transcode("in.mp4", "never.mp4", start_us=100000000L) is Err(_) {
+      io_println(world, "failed")
+    }
+    // -streamid: ffmpeg -i in.mp4 -b:v 2M -streamid 0:300 -streamid 1:301 out.ts
+    "-streamid" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), bit_rate: 2000000L }
+      let config = ffmpeg::WriterConfig::{ ..writer(Some(video), []), options: [("mpegts_start_pid", "300")] }
+      ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [ffmpeg::output("out.ts", config=config)])?.run()?
+    }
+    // -time_base: ffmpeg -i in.mp4 -time_base:v 1:90000 out.mp4
+    "-time_base" => {
+      let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), options: [("video_track_timescale", "90000")] }
+      ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [ffmpeg::output("out.mp4", config=config)])?.run()?
+    }
+    // -filter_script: ffmpeg -i in.mp4 -filter_script:v graph.txt out.mp4
+    "-filter_script" => {
+      let filter = fs_read(world, "graph.txt").unwrap_or("null")
+      ffmpeg::transcode("in.mp4", "out.mp4", filter=filter)?
+    }
+    // -re: ffmpeg -re -i in.mp4 -c copy out.mkv
+    "-re" => {
+      let begin = clock_now_ms(world)
+      let copy = ffmpeg::Remuxer::create("out.mkv", [ffmpeg::clip("in.mp4")])?
+      while true {
+        let p = copy.step(budget_ms=1)?
+        if p.done {
+          break
+        }
+        while p.copied_us > (clock_now_ms(world) - begin) * 1000L {
+          sleep_ms(world, 5)
+        }
+      }
+      copy.close()?
+    }
+    _ => return look(world, option)
+  }
+  Ok(())
+}
+
+/// What `ffprobe` tells of a file.
+fn look(world : World, option : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  let film = ffmpeg::Source::File("in.mp4")
+  match option {
+    // -show_format: ffprobe -show_entries format=format_name,duration,bit_rate:format_tags=title -of default=nw=1:nk=1 in.mp4
+    "-show_format" => {
+      let info = ffmpeg::probe("in.mp4")?
+      io_println(world, info.format)
+      io_println(world, time_of(info.duration_us))
+      io_println(world, "\{info.bit_rate}")
+      io_println(world, info.tag("title").unwrap_or(""))
+    }
+    // -show_streams: ffprobe -show_entries stream=index,codec_name,width,height,pix_fmt,sample_rate,channels -of csv=p=0 in.mp4
+    "-show_streams" => {
+      for s in ffmpeg::probe("in.mp4")?.streams {
+        let more = if s.width > 0 { "\{s.width},\{s.height},\{s.pixel_format}" } else { "\{s.sample_rate},\{s.channels}" }
+        io_println(world, "\{s.index},\{s.codec},\{more}")
+      }
+    }
+    // -f: ffprobe -f rawvideo -pixel_format yuv420p -video_size 640x360 -framerate 25 -show_entries stream=codec_name,width,height,pix_fmt,duration -of csv=p=0 in.yuv
+    "-f-probe" => {
+      let options = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), input: Some(ffmpeg::raw_video("yuv420p", 640, 360, 25)) }
+      let info = ffmpeg::Reader::open("in.yuv", options)?.info()?
+      let s = info.streams[0]
+      io_println(world, "\{s.codec},\{s.width},\{s.height},\{s.pixel_format},\{time_of(info.duration_us)}")
+    }
+    // -show_chapters: ffprobe -show_entries chapter=start_time,end_time:chapter_tags=title -of csv=p=0 parts.mkv
+    "-show_chapters" => {
+      for c in ffmpeg::probe("parts.mkv")?.chapters {
+        io_println(world, "\{seconds(c.start_us)},\{seconds(c.end_us)},\{c.title}")
+      }
+    }
+    // -show_programs: ffprobe -show_entries program=program_id,program_num,nb_streams:program_tags=service_name -of csv=p=0 clock.ts | sed 's/,$//;/./!d'
+    "-show_programs" => {
+      for p in ffmpeg::probe("clock.ts")?.programs {
+        let name = p.tag("service_name").unwrap_or("")
+        io_println(world, "\{p.id},\{p.program_num},\{p.streams.length()},\{name}")
+      }
+    }
+    // -show_packets: ffprobe -show_entries packet=stream_index,pts_time,dts_time,duration_time,size,flags -of csv=p=0 in.mp4 | sed 's/,$//'
+    "-show_packets" => {
+      let packets = ffmpeg::PacketReader::open(film)?
+      while packets.next()? is Some(p) {
+        let flags = (if p.keyframe { "K" } else { "_" }) + (if p.discard { "D" } else { "_" }) + (if p.corrupt { "C" } else { "_" })
+        io_println(world, "\{p.stream},\{time_of(p.pts_us)},\{time_of(p.dts_us)},\{time_of(p.duration_us)},\{p.size},\{flags}")
+      }
+      packets.close()?
+    }
+    // -show_frames -select_streams: ffprobe -select_streams v -show_entries frame=key_frame,pts_time,duration_time,width,height,pix_fmt,pict_type -of csv=p=0 in.mp4
+    "-show_frames" => {
+      let frames = ffmpeg::FrameReader::open(film, stream=Some(0))?
+      while frames.next()? is Some(f) {
+        let key = if f.keyframe { 1 } else { 0 }
+        io_println(world, "\{key},\{time_of(f.pts_us)},\{time_of(f.duration_us)},\{f.width},\{f.height},\{f.format},\{letter(f.pict_type)}")
+      }
+      frames.close()?
+    }
+    // -read_intervals: ffprobe -select_streams v -read_intervals 1%2 -show_entries packet=pts_time -of csv=p=0 in.mp4
+    "-read_intervals" => {
+      let packets = ffmpeg::PacketReader::open(film, stream=Some(0), start_us=Some(1000000L), end_us=Some(2000000L))?
+      while packets.next()? is Some(p) {
+        io_println(world, time_of(p.pts_us))
+      }
+      packets.close()?
+    }
+    // -count_frames -count_packets: ffprobe -count_frames -count_packets -select_streams v -show_entries stream=nb_read_frames,nb_read_packets -of csv=p=0 in.mp4
+    "-count_frames" => {
+      let frames = ffmpeg::FrameReader::open(film, stream=Some(0))?
+      while frames.next()? is Some(_) {
+      }
+      let packets = ffmpeg::PacketReader::open(film, stream=Some(0))?
+      let mut n = 0
+      while packets.next()? is Some(_) {
+        n = n + 1
+      }
+      io_println(world, "\{frames.frames_read()?},\{n}")
+    }
+    // -show_data -show_data_hash: ffprobe -select_streams v -show_data_hash adler32 -show_entries packet=data_hash -of csv=p=0 in.mp4
+    "-show_data" => {
+      let packets = ffmpeg::PacketReader::open(film, stream=Some(0), data=true)?
+      while packets.next()? is Some(p) {
+        io_println(world, "adler32:" + adler32(p.data))
+      }
+      packets.close()?
+    }
+    // -show_error: ffprobe -show_error -show_entries error=string -of csv=p=0 absent.mp4 || :
+    "-show_error" =>
+    if ffmpeg::probe("absent.mp4") is Err(e) {
+      io_println(world, e.message())
+    }
+    // -show_program_version -show_library_versions -show_versions: ffprobe -show_program_version -show_entries program_version=version -of csv=p=0
+    "-show_program_version" => io_println(world, ffmpeg::version())
+    _ => return others(world)
+  }
+  Ok(())
+}
+
+/// Lines of the table that no command is compared with.
+fn others(world : World) -> Result[Unit, ffmpeg::FfmpegError] {
+  io_println(world, ffmpeg::license())
+  ffmpeg::transcode("in.mp4", "slow.mp4", filter="setpts=2*PTS", audio_filter="atempo=0.5")?
+  ffmpeg::transcode("in.mp4", "later.mp4", audio_filter="adelay=500:all=1")?
+  ffmpeg::transcode("in.mp4", "turned.mp4", filter="transpose=1")?
+  ffmpeg::transcode("in.mp4", "flipped.mp4", filter="vflip")?
+  ffmpeg::transcode("in.mp4", "framed.mp4", filter="pad=iw+40:ih+40:20:20:color=0x336699")?
+  let waves = ffmpeg::output("waves.mp4", map=["[v]", "0:a"])
+  ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [waves], graph="[0:a]showwaves=s=640x360:r=30[v]", threads=2)?.run()?
+  let colours = ffmpeg::output("spectrum.mp4", map=["[v]", "0:a"])
+  ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [colours], graph="[0:a]showspectrum=s=640x360[v]")?.run()?
+  let cues = ffmpeg::read_subtitles(ffmpeg::Source::File("two.mkv"))?
+  let subtitles = ffmpeg::SubtitlesConfig::{ ..ffmpeg::subtitles_config(cues), encoder: "webvtt" }
+  let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), subtitles: [subtitles] }
+  ffmpeg::Writer::open("titles.vtt", config)?.finish()
+}
+
+/// `1.500000`, as `ffprobe` writes a time.
+fn seconds(us : Int64) -> String {
+  let sign = if us < 0L { "-" } else { "" }
+  let n = if us < 0L { -us } else { us }
+  let part = "\{1000000L + n % 1000000L}"
+  "\{sign}\{n / 1000000L}.\{part.slice(1, 7)}"
+}
+
+fn time_of(us : Option[Int64]) -> String {
+  match us {
+    Some(t) => seconds(t)
+    None => "N/A"
+  }
+}
+
+/// The checksum of zlib, as `ffprobe` writes it.
+fn adler32(data : Bytes) -> String {
+  let mut a = 1
+  let mut b = 0
+  let mut i = 0
+  while i < data.length() {
+    a = (a + data[i].to_int()) % 65521
+    b = (b + a) % 65521
+    i = i + 1
+  }
+  hex(b) + hex(a)
+}
+
+/// Four digits.
+fn hex(n : Int) -> String {
+  let digits = "0123456789abcdef"
+  let mut text = ""
+  for shift in [12, 8, 4, 0] {
+    let d = (n >> shift) & 15
+    text = text + digits.slice(d, d + 1)
+  }
+  text
+}
+
+fn letter(kind : ffmpeg::PictureType) -> String {
+  match kind {
+    ffmpeg::PictureType::I => "I"
+    ffmpeg::PictureType::P => "P"
+    ffmpeg::PictureType::B => "B"
+    _ => "?"
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() != 2 {
+    io_eprintln(world, "usage: app OPTION")
+    return 2
+  }
+  match run(world, args[1]) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "failed: " + e.message())
+      1
+    }
+  }
+}

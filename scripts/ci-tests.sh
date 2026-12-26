@@ -129,8 +129,8 @@ check() {
 check_ffmpeg() {
   for dir in packages/ffmpeg packages/ffmpeg/examples/transcode packages/ffmpeg/examples/cut \
     packages/ffmpeg/examples/outputs packages/ffmpeg/examples/pieces packages/ffmpeg/examples/burn \
-    packages/ffmpeg/examples/live packages/ffmpeg/e2e/docs packages/ffmpeg_stream packages/ffmpeg_stream/e2e/docs \
-    packages/ffmpeg_devices packages/ffmpeg_devices/e2e/docs packages/ffmpeg_devices/examples/record \
+    packages/ffmpeg/examples/live packages/ffmpeg/e2e/docs packages/ffmpeg/e2e/options packages/ffmpeg_stream \
+    packages/ffmpeg_stream/e2e/docs packages/ffmpeg_devices packages/ffmpeg_devices/e2e/docs packages/ffmpeg_devices/examples/record \
     packages/whisper/e2e/docs examples/player; do
     ok_json "$PIONC" check --json "$dir" || return 1
   done
@@ -213,6 +213,16 @@ ffmpeg_pinned() {
   sed -n '/^\[prebuilt\./,/^sha256/p' packages/ffmpeg/pion.toml | diff "$DIR/pinned" - || return 1
   grep -ho 'ffmpeg-bundled-[0-9.]*-[0-9]*' packages/ffmpeg/README*.md packages/ffmpeg/bundled/prebuilt.tsv | sort -u >"$DIR/releases"
   [ "$(wc -l <"$DIR/releases")" -eq 1 ] || { echo "more than one release is named:"; cat "$DIR/releases"; return 1; }
+}
+
+# `docs` sees to it that packages/ffmpeg/OPTIONS.md has a row for each option that e2e/options/lists knows. The FFmpeg of this
+# system is another one, which may have more.
+ffmpeg_options() {
+  dir=packages/ffmpeg/e2e/options
+  sh "$dir/lists.sh" >"$DIR/options"
+  [ "$(wc -l <"$DIR/options")" -gt 300 ] || { echo "ffmpeg, ffprobe and ffplay do not tell their options"; return 1; }
+  LC_ALL=C sort -u "$dir"/lists/* | LC_ALL=C comm -13 - "$DIR/options" >"$DIR/options.new"
+  [ ! -s "$DIR/options.new" ] || { echo "$dir/lists does not know, nor does OPTIONS.md:"; cat "$DIR/options.new"; return 1; }
 }
 
 build_rest() {
@@ -441,6 +451,7 @@ if with_ffmpeg; then
   start ffmpeg_stream run_ffmpeg_stream
   start ffmpeg_devices run_ffmpeg_devices
   start ffmpeg_player run_ffmpeg_player
+  start ffmpeg_options ffmpeg_options
 fi
 finish
 say "formatted, checked and tested, but for what comes last"

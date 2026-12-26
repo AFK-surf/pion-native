@@ -18,6 +18,8 @@ missing() {
   pkg-config --exists libzstd || need libzstd-dev
   pkg-config --exists libavfilter libavformat libswscale libswresample ||
     need libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev
+  # The options of the program, for packages/ffmpeg/OPTIONS.md.
+  command -v ffmpeg >/dev/null || need ffmpeg
   # ffmpeg_devices: a screen and a sound server for scripts/devices-test.sh.
   pkg-config --exists libavdevice || need libavdevice-dev
   command -v Xvfb >/dev/null || need xvfb

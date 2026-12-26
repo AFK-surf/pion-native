@@ -1486,9 +1486,9 @@ pub enum VideoDiscard {
   /// Decode every frame (default).
   Default
   /// Skip non-reference frames (e.g. B-frames) without corrupting reference frames.
+  /// VP9 and AV1 have almost no non-reference frames, so this saves little or nothing there; use
+  /// `Reader::seek_keyframe_after` directly to catch up on those codecs.
   NonRef
-  /// Decode keyframes only.
-  NonKey
 }
 ```
 
@@ -1500,7 +1500,7 @@ Which video frames the decoder itself may skip (`Reader::set_video_discard`).
 pub fn Reader::set_video_discard(self : Reader, mode : VideoDiscard) -> Result[Unit, FfmpegError]
 ```
 
-Controls which video frames the decoder skips inside the codec (`AVCodecContext::skip_frame`). `Reader::seek` resets this to `VideoDiscard::Default`.
+Controls which video frames the decoder skips inside the codec (`AVCodecContext::skip_frame`). Some codecs (for example VP9 and AV1) have almost no non-reference frames, so `NonRef` saves little or nothing there; use `Reader::seek_keyframe_after` directly. `Reader::seek` resets this to `VideoDiscard::Default`.
 
 ### `Reader::seek_keyframe_after`
 

@@ -359,7 +359,6 @@ int64_t pion_ffmpeg_reader_take_skipped_video(int64_t h);
 // Video decoder frame-discard modes for `pion_ffmpeg_reader_video_discard`.
 #define PION_FFMPEG_DISCARD_DEFAULT 0
 #define PION_FFMPEG_DISCARD_NONREF  1
-#define PION_FFMPEG_DISCARD_NONKEY  2
 
 // Controls which video frames the decoder itself skips (`AVCodecContext::skip_frame`).
 // `pion_ffmpeg_reader_seek` resets it to `PION_FFMPEG_DISCARD_DEFAULT`.

@@ -3421,9 +3421,11 @@ int main(int argc, char **argv) {
     SECTION(PION_AIO_URING, "2 cores", RUN(test_cores(2)));
     SECTION(PION_AIO_URING, "4 cores", RUN(test_cores(4)));
     SECTION(PION_AIO_FIBERS, "fibers", test_backend());
+    /* Before every `test_kernels`: what is kept goes with the last `Io`, and there two stay for ever (`test_far_broken`,
+     * `test_lost_ring`), since the kernel may still write into a batch whose ring broke. */
+    SECTION(PION_AIO_FIBERS, "rings", test_rings());
     SECTION(PION_AIO_FIBERS, "fibers", test_kernels());
     SECTION(PION_AIO_URING, "old fibers", RUN(test_cores_usable()); RUN(test_fibers_old()));
-    SECTION(PION_AIO_FIBERS, "rings", test_rings());
 #endif
     SECTION(PION_AIO_URING, "uring", test_backend());
     SECTION(PION_AIO_URING, "uring", test_kernels());

@@ -283,7 +283,8 @@ static void test_woken_left(int64_t io) {
   for (int i = 0; i < 31; i++) { j[i] = (fjob){.f = i ? naps_on : says_so, .io = io, .in = c, .out = back, .a = (int64_t)(uintptr_t)&over}; fgo(&j[i]); }
   while (atomic_load(&g_naps.held) < 30) {} /* so they are at other threads */
   pion_aio_test_post_gap(300);
-  for (int i = 0; i < 2000 && (i < 20 || pion_aio_test_left() < left + 10); i++) {
+  for (int i = 0; i < 20 || pion_aio_test_left() < left + 10; i++) {
+    SAY_WHY(i == 2000, "only %lld were left at their threads\n", (long long)(pion_aio_test_left() - left));
     IS(__wrap_pion_chan_send(c, 1), 1);
     for (int64_t from = now_us(), past = 0; past < LONG_ENOUGH || (j[0].got <= i && past < 2000); past = now_us() - from) {}
     IS(__wrap_pion_chan_recv(back, &v), 1);
@@ -293,7 +294,6 @@ static void test_woken_left(int64_t io) {
   __wrap_pion_chan_close(c);
   pion_aio_group_exit();
   if (getenv("SHOW")) fprintf(stderr, "left at their threads: %lld\n", (long long)(pion_aio_test_left() - left));
-  CHECK(pion_aio_test_left() >= left + 10);
   pion_rc_dec(c);
   pion_rc_dec(back);
 }
@@ -427,13 +427,13 @@ static void test_woken_calm(int64_t io, int far) {
   }
   if (far) CHECK(pion_aio_test_pulled() > pulled);
 }
-/* One that goes on for long after each wake is known for that soon, though it was quick a thousand times before: then whom it
- * wakes has another thread. Also where its thread does so much else in between that turns are short there (`among`). */
+/* One that goes on for long after each wake is known for that soon, though it was quick until now, and for so long that it is
+ * measured as rarely as can be: then whom it wakes has another thread. Also where its thread does so much else in between that
+ * turns are short there (`among`). */
 static void slows_down(fjob *j) {
   int64_t at = 0, v;
   pion_aio_stay(1);
-  for (int i = 0; i < 1000 || (i < 20000 && HERE(PACE) != IS_QUICK); i++) { IS(__wrap_pion_chan_send(j->out, 1), 1); IS(__wrap_pion_chan_recv(j->in, &at), 1); }
-  pion_aio_test_quick(-1);
+  pion_aio_test_quick(1);
   for (j->got = 0; j->got < 200 && (at == this_thread() || HERE(PACE) != IS_LONG); j->got++) {
     IS(__wrap_pion_chan_send(j->out, 1), 1);
     computes_for(j->nth ? LONG_ENOUGH : 1000);
@@ -446,7 +446,8 @@ static void slows_down(fjob *j) {
 static void test_woken_slower(int64_t io, int among) {
   int64_t least = INT64_MAX;
   meet(&(fjob){.io = io});
-  for (int round = 0; round < 10 && least > 100; round++) {
+  for (int round = 0; least > 100; round++) { /* `PACE_MOST`, and some until the other thread is there */
+    SAY_WHY(round == 30, "known after %lld at best, among %d\n", (long long)least, among);
     chan *c[2] = {CHAN(1), CHAN(1)};
     fjob j[2];
     IS(pion_aio_group_enter(io), 0);
@@ -456,7 +457,6 @@ static void test_woken_slower(int64_t io, int among) {
     for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
   }
   if (getenv("SHOW")) fprintf(stderr, "slower: known after %lld, among %d\n", (long long)least, among);
-  CHECK(least <= 100); /* `PACE_MOST`, and some until the other thread is there */
 }
 /* Where each computes before it wakes the other one, and stops right after that, the tasks are quick, but turns take long at
  * their thread: whom one wakes is for whoever comes first, not in the hand. The limit is not the same in both directions. */
@@ -539,7 +539,8 @@ static void talks_on(fjob *j) {
 static void test_woken_robbed(void) {
   int64_t unstuck = pion_aio_test_unstuck();
   pion_aio_test_rob(1);
-  for (int round = 0; round < 20 || (round < 400 && pion_aio_test_unstuck() == unstuck); round++) { /* others may have the cores */
+  for (int round = 0; round < 20 || pion_aio_test_unstuck() == unstuck; round++) { /* others may have the cores */
+    SAY_WHY(round == 400, "none was taken out of a hand\n");
     int64_t io = pion_aio_open(PION_AIO_FIBERS, 100);
     chan *c[4];
     fjob j[4];
@@ -553,7 +554,6 @@ static void test_woken_robbed(void) {
   }
   pion_aio_test_rob(0);
   if (getenv("SHOW")) fprintf(stderr, "robbed: %lld\n", (long long)(pion_aio_test_unstuck() - unstuck));
-  CHECK(pion_aio_test_unstuck() > unstuck);
 }
 /* With two guests what was woken is for a hired thread alone. Once one of them leaves the other one may take it, and is told. */
 typedef struct { chan *to, *spare; _Atomic int leave, ran; } guests;

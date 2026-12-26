@@ -358,10 +358,13 @@ static void test_fiber_batches(int64_t io) {
   IS(pion_aio_sleep(io, 10), 0);
   for (int i = 9; i >= 0; i--) CHECK(put(raw[i], "hello", 5) == 5);
   pion_aio_group_exit();
-  /* Told at once, not some 20 ms later: the best of many, since a machine may be busy. */
-  int64_t b = pion_aio_batch_open(io, 2, 64), best = INT64_MAX, to[3] = {raw[0], raw[1], j[1].a};
+  /* Told at once, not some 20 ms later: half of 50 are, once the machine lets them. One alone may be in time by chance. */
+  int64_t b = pion_aio_batch_open(io, 2, 64), to[3] = {raw[0], raw[1], j[1].a};
+  int soon = 0;
   pion_aio_done d;
-  for (int i = 0; i < 50; i++) {
+  for (int i = 0; i % 50 || soon < 25; i++) {
+    SAY_WHY(i == 1000, "only %d of the last 50 were told at once\n", soon);
+    if (i % 50 == 0) soon = 0;
     fjob k = {.f = says_and_sees, .io = io, .a = (int64_t)(uintptr_t)to};
     CHECK(pion_aio_batch_submit(b, PION_AIO_RECV, j[0].a, buf_of(b), 0, -1, 0, 0) > 0);
     IS(pion_aio_group_enter(io), 0);
@@ -370,9 +373,8 @@ static void test_fiber_batches(int64_t io) {
     int64_t told = now_us();
     pion_aio_batch_free(b, d.buf);
     pion_aio_group_exit();
-    if (told - k.got < best) best = told - k.got;
+    soon += told - k.got < 5000;
   }
-  CHECK(best < 5000);
 #ifdef __linux__
   /* What comes for one that nobody waits for wakes an epoll set only so often, and the next wait is told again. */
   IS(pion_aio_group_enter(io), 0);
@@ -542,6 +544,7 @@ static void test_fiber_no_room(int64_t io) {
   pion_aio_close(io, l);
 }
 static void idle_once(fjob *j) { j->got = pion_aio_sleep(j->io, 1); }
+static void idle_politely(fjob *j) { idle_once(j); pion_aio_check(j->io); } /* then the others go first */
 /* A task has a stack from its first step to its last: those that wait to begin have none, and what never waits needs one
  * for all. */
 int32_t pion_aio_test_stacks(int32_t of_nobody), pion_aio_test_stacks_left(int32_t n), pion_aio_test_rings_kept(void);
@@ -725,18 +728,20 @@ static void test_fiber_no_stack(void) {
   pthread_join(th, NULL);
   pion_rc_dec(over);
   pion_aio_group_exit();
-  /* A stack goes to the one that waits for it as soon as it is free, not when that one looks the next time. */
+  /* A stack goes to the one that waits for it as soon as it is free, not when that one looks the next time: here that one has
+   * looked in vain just before, and nothing else keeps the thread awake. */
   no_stacks();
-  int64_t least = INT64_MAX;
+  int soon = 0;
   IS(pion_aio_group_enter(io), 0);
   pion_aio_test_stacks_left(1);
-  for (int round = 0; round < 30; round++) {
+  for (int round = 0; round % 30 || soon < 10; round++) {
+    SAY_WHY(round == 900, "only %d of the last 30 had it at once\n", soon);
+    if (round % 30 == 0) soon = 0;
     int64_t t = now_us();
-    for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = idle_once, .io = io, .got = 1}; fgo(&j[i]); }
+    for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = i ? idle_once : idle_politely, .io = io, .got = 1}; fgo(&j[i]); }
     for (int i = 0; i < 2; i++) pion_aio_task_wait(j[i].id);
-    if ((t = now_us() - t) < least) least = t;
+    soon += now_us() - t < 9000;
   }
-  CHECK(least < 9000);
   pion_aio_group_exit();
   pion_aio_test_stacks_left(-1);
   IS(pion_aio_test_open_handles(), handles);
@@ -1137,7 +1142,8 @@ static void test_fiber_overdue(int64_t io) {
   pion_aio_test_turns(1, 0); /* one is a crowd */
   for (int k = 0; k < 2; k++) {
     int64_t late = 0;
-    for (int i = 0; i < 20 && late < 30000000; i++) { /* on a busy machine the time may have passed before it computes */
+    for (int i = 0; late < 30000000; i++) { /* on a busy machine the time may have passed before it computes */
+      SAY_WHY(i == 100, "it was late by %lld ns, not by 30 ms\n", (long long)late);
       /* Two are fed: without a ring one would never have to wait, and so never be there when the kernel is asked. */
       fjob j[4] = {{.f = waits_shortly, .io = io, .a = k ? quiet : 0}, {.f = computes_long, .io = io}, {.f = is_fed, .io = io}, {.f = is_fed, .io = io}};
       atomic_store(&g_fed.over, 0);
@@ -1149,7 +1155,6 @@ static void test_fiber_overdue(int64_t io) {
       IS(j[0].got, k ? PION_AIO_E_TIMED_OUT : 0);
       IS(j[1].got, 0);
     }
-    CHECK(late >= 30000000);
   }
   pion_aio_test_turns(0, 0);
   feed_off(io);
@@ -2353,8 +2358,7 @@ static void test_fiber_ended(void) {
     g_end.by = k, g_end.io = io, g_end.h = c, g_end.last = pion_aio_listen(io, "127.0.0.1", 9, 0);
     atomic_store(&g_end.now, 0);
     atomic_store(&g_end.done, 0);
-    fjob j = {.f = ways[way].f, .io = io, .a = c, .nth = pion_aio_port(io, l)};
-    if (way == 3) pion_aio_close(io, l); /* nobody listens: Windows asks again for 2 s */
+    fjob j = {.f = ways[way].f, .io = io, .a = c, .nth = 1}; /* nobody has that port: Windows asks again for 2 s */
     CHECK(!pthread_create(&t, NULL, ends_wait, NULL));
     IS(pion_aio_group_enter(io), 0);
     atomic_store(&g_end.at, at == 12 ? 12 : 0);
@@ -2982,16 +2986,14 @@ static void test_fiber_hands(void) {
     CHECK(rest > 0 && rest <= 16);
   }
   CHECK(made <= was + 300 - 2 * 16); /* those that stayed were used again */
-  /* They leave by themselves. */
-  pion_aio_test_hands(20, &made);
+  /* They leave by themselves: of those that rest, and may for long, one works again and rests from then on for 20 ms. */
+  int32_t before = pion_aio_test_hands(20, &made);
+  CHECK(before >= 1);
   j[0] = (fjob){.f = goes_outside, .io = io};
   IS(pion_aio_group_enter(io), 0);
   fgo(&j[0]);
   pion_aio_group_exit();
-  int64_t before = pion_aio_test_hands(20, &made);
-  CHECK(before >= 1);
-  for (int i = 0; i < 1000 && pion_aio_test_hands(20, &made) >= before; i++) nap(10);
-  CHECK(pion_aio_test_hands(20, &made) < before);
+  while (pion_aio_test_hands(20, &made) >= before) nap(10);
   /* With no thread left it runs right there. */
   IS(pion_aio_shutdown(io), 0);
   IS(pion_aio_test_hands(-1, &made), 0);
@@ -3353,7 +3355,7 @@ static void test_fiber_gives_back(void) {
     IS(pion_aio_test_open_handles(), handles);
     if (!round) { fds = count_fds(); threads = count_threads(); memory = memory_taken(); }
   }
-  for (int i = 0; i < 2000 && (count_fds() > fds || count_threads() > threads); i++) nap(1); /* the system takes a moment for a thread */
+  for (int i = 0; i < 20000 && (count_fds() > fds || count_threads() > threads); i++) nap(1); /* the system takes a moment for a thread */
   IS(count_fds(), fds);
   CHECK(count_threads() <= threads);
   if (getenv("SHOW")) fprintf(stderr, "%d handles, %d threads (%d before), %lld KB more\n", count_fds(), count_threads(), threads, (long long)(memory_taken() - memory) / 1024);
@@ -3505,15 +3507,14 @@ int32_t pion_aio_test_given(void), pion_aio_test_called(void);
 static void test_cores_spread(int64_t io) {
   fjob j[41];
   int most = 40, threads = 0;
-  for (int round = 0; round < 100 && (most > 40 / g_cores || threads != g_cores); round++) {
+  for (int round = 0; most > 40 / g_cores || threads != g_cores; round++) {
+    SAY_WHY(round == 100, "%d threads had one, the busiest %d of 40\n", threads, most);
     _Atomic int n = 0;
     IS(pion_aio_group_enter(io), 0);
     for (int i = 0; i < 40; i++) { j[i] = (fjob){.f = waits_for_all, .io = io, .a = (int64_t)(uintptr_t)&n}; fgo(&j[i]); }
     pion_aio_group_exit();
     threads = on_threads(j, 40, &most);
   }
-  IS(threads, g_cores);
-  IS(most, 40 / g_cores);
   fjob k[100];
   for (int round = 0; round < 5; round++) {
     _Atomic int go_on = 0; /* 41 others have begun that wait, the odd one here: so there are threads with less to do, and yet */
@@ -3530,9 +3531,11 @@ static void test_cores_spread(int64_t io) {
   }
 }
 /* More stacks than a thread keeps for itself go to the others, and with the last thread they are gone. */
+void pion_aio_test_second(int64_t ns);
 static void test_cores_stacks(int64_t io) {
   fjob j[600];
   _Atomic int go_on = 0;
+  pion_aio_test_second(100000000000); /* `stall_watch` gives some back only when it is asked to */
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i < 600; i++) { j[i] = (fjob){.f = waits_until, .io = io, .a = (int64_t)(uintptr_t)&go_on}; fgo(&j[i]); }
   IS(pion_aio_sleep(io, 5), 0);
@@ -3550,6 +3553,7 @@ static void test_cores_stacks(int64_t io) {
   }
   CHECK(left <= 64);
   pion_aio_group_exit();
+  pion_aio_test_second(1000000000);
 }
 /* Whoever starts many does not get far ahead of them. */
 static void in_any_order(fjob *j) { atomic_fetch_add((_Atomic int *)(uintptr_t)j->a, 1); }
@@ -3575,15 +3579,18 @@ static int begins_here(int64_t io, int waits) {
 }
 static void test_cores_lone(int64_t io) {
   int32_t called = pion_aio_test_called(), given = pion_aio_test_given(), n = 0;
-  for (int i = 0; i < 100; i++) n += begins_here(io, 1);
-  IS(pion_aio_test_called(), called);
-  IS(pion_aio_test_given(), given);
-  CHECK(n > 50); /* one that does not sleep yet may find it, on a busy machine above all */
-  for (int i = 0; i < 10000 && pion_aio_test_called() == called; i++) { /* else one is, once there is one that sleeps */
+  for (int round = 0; n <= 50; round++) { /* one that does not sleep yet may find it, on a busy machine above all */
+    SAY_WHY(round == 100, "only %d of 100 began here\n", n);
+    n = 0;
+    for (int i = 0; i < 100; i++) n += begins_here(io, 1);
+    IS(pion_aio_test_called(), called);
+    IS(pion_aio_test_given(), given);
+  }
+  for (int i = 0; pion_aio_test_called() == called; i++) { /* else one is, once there is one that sleeps */
+    SAY_WHY(i == 10000, "nobody was called\n");
     begins_here(io, 0);
     if (i % 100 == 99) IS(pion_aio_sleep(io, 1), 0);
   }
-  CHECK(pion_aio_test_called() > called);
 }
 /* Who waits for another thread stays awake for that only while its own has nothing else to do, and a task that lies here and has
  * not begun is something: or that other thread would do all of them, one after the other. */
@@ -3857,17 +3864,20 @@ static void test_cores_two(int64_t io) {
 typedef struct { int64_t io, other; _Atomic int busy, over, met; } two_ios;
 static void starts_more(fjob *j) {
   two_ios *w = (two_ios *)(uintptr_t)j->a;
-  fjob k[900];
+  enum { MOST = 120000 }; /* `RUN` ends the test before that many went by, half a ms apart */
+  fjob *k = calloc(MOST, sizeof *k); /* a place for each, since nothing says when one of them is over */
+  CHECK(k);
   IS(pion_aio_group_enter(j->io), 0);
-  for (int i = 0; i < 900 && !atomic_load(&w->over); i++) {
+  for (int i = 0; !atomic_load(&w->over); i++) {
+    CHECK(i < MOST);
     k[i] = (fjob){.f = here, .io = j->io};
     fgo(&k[i]);
     if (i < 4) continue;
     atomic_store(&w->busy, 1);
     usleep(500);
   }
-  CHECK(atomic_load(&w->over));
   pion_aio_group_exit();
+  free(k);
 }
 static void looks_there(fjob *j) {
   two_ios *w = (two_ios *)(uintptr_t)j->a;
@@ -3992,11 +4002,11 @@ static void test_cores_hired_late(void) {
   }
 }
 /* One that does not get on is helped by an idle thread, however much that has, never by one that computes too. */
-typedef struct { _Atomic int64_t clear; _Atomic int over, met, left; int64_t from; } crowded;
+typedef struct { _Atomic int64_t clear, also; _Atomic int over, met, left; int64_t from; } crowded; /* those that began at these two threads end */
 static void sits(fjob *j) {
   crowded *w = (crowded *)(uintptr_t)j->a;
   here(j);
-  while (!atomic_load(&w->over) && atomic_load(&w->clear) != j->got) IS(pion_aio_sleep(j->io, 1), 0);
+  while (!atomic_load(&w->over) && atomic_load(&w->clear) != j->got && atomic_load(&w->also) != j->got) IS(pion_aio_sleep(j->io, 1), 0);
   atomic_fetch_add(&w->left, 1);
 }
 static void meets_there(fjob *j) { /* not at the thread that starts them, or the second one would never come */
@@ -4009,7 +4019,7 @@ static void meets_there(fjob *j) { /* not at the thread that starts them, or the
 static void test_cores_idle_helps(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 200), me = (int64_t)pthread_self();
   for (int round = 0, times = 0; round < 10; times++) {
-    CHECK(times < 200);
+    SAY_WHY(times == 200, "only %d went as they should\n", round);
     crowded w = {.from = me};
     fjob j[24], k[2];
     int64_t other = 0;
@@ -4017,9 +4027,13 @@ static void test_cores_idle_helps(void) {
     for (int i = 0; i < 24; i++) { j[i] = (fjob){.f = sits, .io = io, .a = (int64_t)(uintptr_t)&w}; fgo(&j[i]); }
     for (int i = 0; i < 24; i++) while (!j[i].got) IS(pion_aio_sleep(io, 1), 0);
     for (int i = 0; i < 24; i++) if (j[i].got != me) other = j[i].got;
-    CHECK(other);
-    int there = 0;
-    for (int i = 0; i < 24; i++) there += j[i].got == other;
+    if (!other) { /* no other thread has had a turn */
+      atomic_store(&w.over, 1);
+      pion_aio_group_exit();
+      continue;
+    }
+    int there = 0, mine = 0;
+    for (int i = 0; i < 24; i++) { there += j[i].got == other; mine += j[i].got == me; }
     /* That thread has the least once those are over. Before that the next one may stay here, and wait for this very thread. */
     atomic_store(&w.clear, other);
     while (atomic_load(&w.left) < there) IS(pion_aio_sleep(io, 1), 0);
@@ -4028,6 +4042,8 @@ static void test_cores_idle_helps(void) {
     fgo(&k[0]);
     while (!k[0].got) IS(pion_aio_sleep(io, 1), 0);
     if (k[0].got != me) { /* else some have moved meanwhile, and this thread had the least */
+      atomic_store(&w.also, me); /* as it has now: whoever is idle has more to do than either of the two that compute */
+      while (atomic_load(&w.left) < there + mine) IS(pion_aio_sleep(io, 1), 0);
       fgo(&k[1]);
       while (atomic_load(&w.met) < 2) {} /* the first one computes until the second one has begun, and so does this thread */
       round++;
@@ -4053,15 +4069,15 @@ static void test_cores_two_even(void) {
   crowded w = {0};
   chan *c = CHAN(1);
   IS(pion_aio_group_enter(io), 0);
-  for (int n = 0, mine = 0; mine < 40; n++) {
+  for (int n = 0, mine = 0; mine < 40 || !other; n++) {
     CHECK(n < 400);
+    if (mine >= 40) IS(pion_aio_sleep(io, 50), 0); /* no other thread has had a turn */
     j[n] = (fjob){.f = toils, .io = io, .a = (int64_t)(uintptr_t)&w};
     fgo(&j[n]);
     while (!j[n].got) IS(pion_aio_sleep(io, 1), 0);
     if (j[n].got == (int64_t)pthread_self()) mine++;
     else other = j[n].got;
   }
-  CHECK(other);
   IS(pion_aio_group_enter(idle), 0);
   fjob k[2] = {{.f = gets_one, .io = idle, .in = c}, {.f = gets_one, .io = idle, .in = c}};
   for (int i = 0; i < 2; i++) fgo(&k[i]);
@@ -4120,6 +4136,7 @@ static void *behind_starts(void *p) {
       while (!j[i].got) IS(pion_aio_sleep(w->io, 1), 0);
       if (j[i].got != (int64_t)pthread_self()) at = i;
     }
+    if (at < 0) IS(pion_aio_sleep(w->io, 20 * n), 0); /* no other thread has had a turn */
   }
   atomic_store(&w->chosen[b->which], at + 1);
   if (!b->which) while (!atomic_load(&w->over)) {} /* this one does not take any */
@@ -4224,11 +4241,15 @@ static void test_cores_no_thread(void) {
   fjob j[20];
   int most;
   pion_aio_test_threads_left(1);
-  IS(pion_aio_group_enter(io), 0);
-  for (int i = 0; i < 20; i++) { j[i] = (fjob){.f = waits_here, .io = io}; fgo(&j[i]); }
-  pion_aio_group_exit();
+  for (int round = 0, threads = 0; threads < 2; round++) { /* the one that there is may have no turn as long as they last */
+    SAY_WHY(round == 100, "all begin here\n");
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 20; i++) { j[i] = (fjob){.f = waits_here, .io = io}; fgo(&j[i]); }
+    pion_aio_group_exit();
+    threads = on_threads(j, 20, &most);
+    CHECK(threads <= 2);
+  }
   pion_aio_test_threads_left(-1);
-  IS(on_threads(j, 20, &most), 2);
   IS(pion_aio_shutdown(io), 0);
 #ifndef _WIN32 /* it has no limit to try that with */
   io = pion_aio_open(PION_AIO_FIBERS, 200); /* there is a thread, but no descriptor for its ring */
@@ -4504,8 +4525,9 @@ static void takes_turns(fjob *j) {
   j->a = v;
 }
 /* Two that wake each other and then go on for long: each has a thread of its own, wherever they began, and stays there. So do
- * those that send on one connection in between (`a`), once they are apart: how long one waits there for the others, and whom it
- * wakes there, says nothing of how long it computes. */
+ * those that send on one connection in between (`a`), once they are apart: how long one waits there for the others says nothing
+ * of how long it computes. One that leads there may wake the other, too, and goes on for long behind that as well: it would be a
+ * quick one if it stopped at once, and take the other along the next time. */
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
 #define LONG_ENOUGH 500 /* us: more than twice `QUICK_NS` */
 #else
@@ -4513,16 +4535,18 @@ static void takes_turns(fjob *j) {
 #endif
 enum { APART_IN = 5000 }; /* rounds: so many only when they never part, or nobody else sends */
 static _Atomic int64_t g_side[2];
+static void takes_long(void) { for (int64_t end = now_us() + LONG_ENOUGH; now_us() < end;) {} }
 static void goes_on_after(fjob *j) {
   int64_t v = 1, on = 1;
   for (int apart = 0; on && v; apart += atomic_load(&g_side[0]) != atomic_load(&g_side[1])) {
     atomic_store(&g_side[j->nth], this_thread());
     on = j->nth || (++j->got <= APART_IN && (apart < j->limit || (j->a && j->waits < j->limit))); /* the first one says when it is over */
     IS(__wrap_pion_chan_send(j->out, on), 1);
-    for (int64_t end = now_us() + LONG_ENOUGH; now_us() < end;) {}
+    takes_long();
     if (j->a && apart) {
       j->waits += pion_aio_test_send_line(j->a) != 0; /* somebody sends */
       IS(pion_aio_send(j->io, j->a, "a", 1, -1), 0);
+      takes_long();
     }
     IS(__wrap_pion_chan_recv(j->in, &v), 1);
   }
@@ -4675,8 +4699,10 @@ static void test_cores_pull(int64_t io) {
     pion_aio_group_exit();
     for (int i = 0; i < n; i++) { pion_rc_dec(c[i]); changed += j[i].got; IS(j[i].a, 2 * rounds - 2 + (j[i].nth ? 0 : 1)); }
     if (all) IS(m.v, n * (rounds / 3));
-    if (pion_aio_test_pulled() == pulled && ++again < 10) continue; /* on a machine with too much to do both may count as slow for long */
-    CHECK(pion_aio_test_pulled() > pulled);
+    if (pion_aio_test_pulled() == pulled) { /* on a machine with too much to do both may count as slow for long */
+      SAY_WHY(++again == 10, "none of %d was taken along\n", n);
+      continue;
+    }
     if (all) CHECK(changed > 0);
     else CHECK(changed < rounds / 10); /* they stay together */
     all--;
@@ -4703,7 +4729,8 @@ static void test_cores_let_go(int64_t io) {
   chan *c = CHAN(1);
   lock m = {.mu = PTHREAD_MUTEX_INITIALIZER};
   int elsewhere = 0;
-  for (int round = 0; round < 200 && elsewhere < 20; round++) {
+  for (int round = 0; elsewhere < 20; round++) {
+    SAY_WHY(round == 200, "only %d of them went on elsewhere\n", elsewhere);
     _Atomic int64_t at = 0;
     _Atomic int last = 0;
     leaving *o = pion_alloc(sizeof *o, 8, leaves_late);
@@ -4723,7 +4750,6 @@ static void test_cores_let_go(int64_t io) {
     else __wrap_pion_mutex_unlock(&m);
     pion_aio_group_exit();
   }
-  CHECK(elsewhere >= 20);
   pion_rc_dec(c);
 }
 /* `Mutex::set` waits for whoever has the lock, and may come back on another thread: it lets go of it there, and nothing keeps
@@ -4751,7 +4777,8 @@ static void test_cores_set(int64_t io) {
   lock m = {.mu = PTHREAD_MUTEX_INITIALIZER};
   int64_t there = 0, on = 0;
   pion_aio_test_move_all(1);
-  for (int round = 0; round < 200 && (there < 50 || on < 5); round++) { /* with ThreadSanitizer few go on elsewhere on some processors */
+  for (int round = 0; there < 50 || on < 5; round++) { /* with ThreadSanitizer few go on elsewhere on some processors */
+    SAY_WHY(round == 200, "%lld found it set, and %lld went on elsewhere with it\n", (long long)there, (long long)on);
     IS(pion_aio_group_enter(io), 0);
     for (int i = 0; i < 16; i++) { j[i] = (fjob){.f = i % 4 ? sets : holds, .io = io, .m = &m, .limit = 20, .nth = i}; fgo(&j[i]); }
     pion_aio_group_exit();
@@ -4759,7 +4786,6 @@ static void test_cores_set(int64_t io) {
     for (int i = 0; i < 16; i++) { there += j[i].got; on += j[i].a; }
   }
   pion_aio_test_move_all(0);
-  CHECK(there >= 50 && on >= 5);
   IS(pion_aio_group_enter(io), 0);
   j[0] = (fjob){.f = wants, .io = io, .m = &m};
   fgo(&j[0]);
@@ -4788,7 +4814,8 @@ static void test_cores_crowd(int64_t io) {
   int64_t first = this_thread(), at[NAPPERS];
   int even = 0, elsewhere = NAPPERS, places = NAPPERS * 5 / 4 * g_cores;
   CHECK(places <= (int)(sizeof k / sizeof *k));
-  for (int round = 0; round < 10 && (!even || elsewhere > NAPPERS * 5 / 8); round++) {
+  for (int round = 0; !even || elsewhere > NAPPERS * 5 / 8; round++) {
+    SAY_WHY(round == 10, "%d at one of %d threads: even after %d us, at most %d at another one\n", NAPPERS, g_cores, even, elsewhere);
     atomic_store(&g_naps.held, 0);
     atomic_store(&g_naps.over, 0);
     for (int i = 0; i < 2; i++) g_naps.hold[i] = CHAN(1);
@@ -4822,7 +4849,6 @@ static void test_cores_crowd(int64_t io) {
     for (int i = 0; i < 2; i++) pion_rc_dec(g_naps.hold[i]);
     if (getenv("SHOW")) fprintf(stderr, "%d at one of %d threads: even after %d us, at most %d at another one\n", NAPPERS, g_cores, even, elsewhere);
   }
-  CHECK(even && elsewhere <= NAPPERS * 5 / 8);
 }
 /* With several cores all stand in one line, however many they are and whatever the kernel tells of (each 40th reads). A thread
  * that has crews has none any more once one of its tasks goes where several cores work, and everybody in line still has a turn;

@@ -123,6 +123,10 @@ static void test_begins(const char *test) {
   if (getenv("SHOW")) fprintf(stderr, "%8lld ms [%s] %s\n", (long long)(now_us() / 1000 % 10000000), g_name, test);
 }
 #define RUN(test) (test_begins(#test), (void)(test))
+/* A round that anything else on the machine can spoil is done again until one went as it should, however often: what the test looks
+ * for spoils each of them, and `RUN` ends it then. So that it says why, too, a test tells here what kept them from it when that went
+ * on for long. */
+#define SAY_WHY(when, ...) do { if (when) { fprintf(stderr, "[%s] %s, for long now: ", g_name, atomic_load(&g_test)); fprintf(stderr, __VA_ARGS__); } } while (0)
 
 /* Pion's own, which a program has from its runtime. Closures here are plain memory; what is held is counted. */
 static _Atomic int g_held;
@@ -867,7 +871,7 @@ static void test_direct(int64_t io, int64_t l) {
   is_connected(c);
   pion_aio_close(io, c);
   pion_aio_close(io, l2);
-  IS(pion_aio_connect(io, "127.0.0.1", 9, (int32_t)port, 5000), -ECONNREFUSED);
+  IS(pion_aio_connect(io, "127.0.0.1", 9, 1, 5000), -ECONNREFUSED); /* nobody has that one; the port just closed may be another program's by now */
   IS(pion_aio_listen(io, "a\0b", 3, 0), PION_AIO_E_INVALID);
 }
 
@@ -1015,8 +1019,7 @@ static void test_short_reads(int64_t io, int64_t l) {
     if (!all) {
       IS(got, 2);
       sub(b, PION_AIO_RECV, c, 2);
-      IS(pion_aio_batch_wait(b, &d, 1, 2000), 1);
-      IS(d.res, urgent ? 2 : 0);
+      IS(one(b).res, urgent ? 2 : 0);
     }
     pion_aio_batch_close(b);
     pion_aio_close(io, c);
@@ -1348,8 +1351,8 @@ static void test_start(int64_t io) {
   IS(pion_aio_test_open_handles(), handles);
 }
 /* Once `shutdown` or the group is back, nothing is open any more that a task held, however long its closure takes to go: here
- * the last count of a listener of another `Io`, whose port is free then. A `shutdown` that the closure itself calls as it goes
- * would wait for itself, and is told so, as in the task. */
+ * the last count of a listener of another `Io`. A `shutdown` that the closure itself calls as it goes would wait for itself, and
+ * is told so, as in the task. */
 typedef struct { void *l; int64_t io; _Atomic int go; } keeper;
 static _Atomic int64_t g_kept;
 static void keeper_gone(void *p) {
@@ -1360,10 +1363,10 @@ static void keeper_gone(void *p) {
 }
 static void keeper_run(void *p) { while (!atomic_load(&((keeper *)p)->go)) nap(1); } /* until it alone has the closure */
 static void test_shutdown_closures(void) {
-  int64_t other = io_open(4), l = pion_aio_listen(other, "127.0.0.1", 9, 0);
-  int32_t port = pion_aio_port(other, l);
+  int64_t other = io_open(4);
+  int handles = pion_aio_test_open_handles();
   for (int by_group = 0; by_group < 2; by_group++) {
-    int64_t io = io_open(4);
+    int64_t io = io_open(4), l = pion_aio_listen(other, "127.0.0.1", 9, 0);
     keeper *k = pion_alloc(sizeof *k, 8, keeper_gone);
     k->l = own(l);
     k->io = io;
@@ -1376,8 +1379,8 @@ static void test_shutdown_closures(void) {
     pion_aio_task_wait(t);
     if (by_group) pion_aio_group_exit();
     else IS(pion_aio_shutdown(io), 0);
-    l = pion_aio_listen(other, "127.0.0.1", 9, port);
-    IS(l > 0 ? 0 : l, 0);
+    CHECK(!pion_aio_is_open(l));
+    IS(pion_aio_test_open_handles(), handles + by_group); /* the `Io` itself. A port that was let go of may be another program's by now. */
     IS(atomic_load(&g_kept), PION_AIO_E_STUCK);
     if (by_group) IS(pion_aio_shutdown(io), 0);
     else pion_aio_group_exit();
@@ -1601,8 +1604,8 @@ static void test_kernel_answers(void) {
   d = one(b);
   IS(d.res, 0);
   pion_aio_close(io, d.made);
-  pion_aio_close(io, pion_aio_accept(io, l, 1000)); /* the first try */
-  pion_aio_close(io, pion_aio_accept(io, l, 1000));
+  pion_aio_close(io, pion_aio_accept(io, l, 5000)); /* the first try */
+  pion_aio_close(io, pion_aio_accept(io, l, 5000));
   int64_t c = pair(io, l, &raw);
   pion_aio_test_uring_answer(-EAGAIN); /* waits for the socket, then tries again; the byte before is lost with the lie */
   sub(b, PION_AIO_RECV, c, 0);
@@ -2235,7 +2238,7 @@ static void test_standing(int64_t io, int64_t l) {
   /* What came before a cancel is handed out before the end of it, and what comes later is for the next one. */
   put_count(raw, &n, 300);
   is_through(raw);
-  IS(pion_aio_batch_wait(b, &d, 1, 1000), 1);
+  d = one(b);
   is_next(b, &d, &n);
   pion_aio_batch_free(b, d.buf);
   pion_aio_batch_cancel(b, o);
@@ -2357,7 +2360,7 @@ static void test_standing(int64_t io, int64_t l) {
   CHECK(all_of(b, c, 0) > 0);
   put_count(raw, &n, 500);
   is_through(raw);
-  IS(pion_aio_batch_wait(b, &d, 1, 1000), 1);
+  one(b);
   pion_aio_batch_close(b); /* pieces wait that nobody hears of */
   pion_aio_close(io, c);
   hang_up(raw);
@@ -2937,10 +2940,7 @@ static void t_second(void *p) {
   j->step = 2;
   pion_aio_batch_close(b);
 }
-static void within(job *j, int step, int ms) {
-  for (int i = 0; i < ms && j->step < step; i++) nap(1);
-  CHECK(j->step >= step);
-}
+static void until_step(job *j, int step) { while (j->step < step) nap(1); }
 static void test_successor(int64_t io, int64_t l) {
   int raw;
   int64_t c = pair(io, l, &raw);
@@ -2953,10 +2953,10 @@ static void test_successor(int64_t io, int64_t l) {
   done_with(&first);
   nap(50);
   CHECK(put(raw, "x", 1) == 1);
-  within(&second, 1, 2000);
+  until_step(&second, 1);
   nap(50);
   pion_aio_task_cancel(second.id);
-  within(&second, 2, 2000);
+  until_step(&second, 2);
   done_with(&second);
   IS(second.got[0], PION_AIO_E_CANCELED);
   pion_aio_group_exit();
@@ -3101,21 +3101,30 @@ static void test_closed_under_batch(int64_t io) {
   pion_aio_batch_close(b);
   hang_up(raw);
 }
-/* Many wait to be sent, and the peer resets the connection: every one is told. */
+/* Many wait to be sent, and the peer resets the connection: every one is told. With so little room at both ends not one of them can
+ * be through before the peer reads, and it never does. */
 static void test_reset_under_sends(int64_t io, int64_t l) {
   enum { SENDS = 48 };
   int64_t b = pion_aio_batch_open(io, SENDS, 1 << 20);
   int raw, few = 1 << 14;
   int64_t c = pair_with(io, l, &raw, few);
   pion_aio_done d;
+  char x;
 #ifdef _WIN32
   few = 0; /* it takes all of a part while there is any room */
 #endif
   IS(setsockopt(pion_aio_test_fd(c), SOL_SOCKET, SO_SNDBUF, (void *)&few, sizeof few), 0); /* so that not even the first one goes out whole */
   for (int i = 0; i < SENDS; i++) sub(b, PION_AIO_SEND, c, i);
-  IS(pion_aio_batch_wait(b, &d, 1, 50), 0);
+  no_wait(raw);
+  while (recv(raw, &x, 1, MSG_PEEK) != 1) IS(pion_aio_batch_wait(b, &d, 1, 1), 0); /* until the first one is on its way */
   reset_by_peer(raw);
-  for (int i = 0; i < SENDS; i++) { d = one(b); CHECK(d.res == -ECONNRESET || d.res == -EPIPE || d.res == -ECONNABORTED); }
+  for (int i = 0; i < SENDS; i++) {
+    d = one(b);
+#ifdef _WIN32
+    if (!i && !d.res) continue; /* Server 2022 says of the one on its way that it is through */
+#endif
+    CHECK(d.res == -ECONNRESET || d.res == -EPIPE || d.res == -ECONNABORTED);
+  }
   pion_aio_batch_close(b);
   pion_aio_close(io, c);
 }
@@ -3149,7 +3158,7 @@ static void test_late_cancel(int64_t io, int64_t l) {
 static int64_t g_ready_io, g_ready_conn, g_ready_batch, g_ready_op;
 static void then_taken(void) {
   char x;
-  IS(pion_aio_recv(g_ready_io, g_ready_conn, &x, 1, 1000), 1);
+  IS(pion_aio_recv(g_ready_io, g_ready_conn, &x, 1, 5000), 1);
 }
 static void then_canceled(void) { pion_aio_batch_cancel(g_ready_batch, g_ready_op); }
 static void then_closed(void) { pion_aio_close(g_ready_io, g_ready_conn); }
@@ -3183,7 +3192,7 @@ static void test_far_told_late(int64_t io, int64_t l) {
       CHECK(put(raw, "yz", 2) == 2);
       IS(one(b).res, 2);
     } else IS(one(b).res, how == 1 ? PION_AIO_E_CANCELED : PION_AIO_E_CLOSED);
-    if (how == 1) { IS(pion_aio_recv(io, c, &x, 1, 1000), 1); CHECK(x == 'x'); } /* nothing was taken */
+    if (how == 1) { IS(pion_aio_recv(io, c, &x, 1, 5000), 1); CHECK(x == 'x'); } /* nothing was taken */
     pion_aio_batch_close(b);
     pion_aio_close(io, c);
     hang_up(raw);

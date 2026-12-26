@@ -45,7 +45,7 @@ try {
     own.exporter.start();
     window.Worker = Real;
     const media = await own.open(await (await fetch(`/media/${film}`)).blob());
-    const done = await media.export(edit);
+    const done = await media.export(edit, { copy: 'never' }); // or no picture is touched
     const ms = await new Promise((resolve) => {
       own.exporter.worker.addEventListener('message', ({ data }) => data.fault === 'counts' && resolve(data.ffmpegMs));
       own.exporter.worker.postMessage({ fault: 'counts' });

@@ -329,6 +329,36 @@ test('the sound goes on when the pictures do not keep up, and stops only where i
   makes[0].resolve();
 });
 
+test('a picture is not shown again, nor one before it, when FFmpeg goes on in the place of the browser', async () => {
+  for (const outside of ['decode', 'draw']) {
+    const { context, makes, shown, playback, give, soon } = playing();
+    let closed = 0;
+    const picture = { close: () => closed++ };
+    const pictures = (...numbers) => numbers.forEach((n) => makes.at(-1).onProgress({ picture, atUs: n * 40000, picturesUntilUs: 0.4 * S, soundUntilUs: 0.4 * S }));
+    give(0, 0.4, { picture, atUs: 0 });
+    await soon();
+    pictures(1, 2);
+    context.currentTime = 0.1; // in the middle of the third
+    playback.tick();
+    assert.deepEqual(shown, [0, 80000]);
+    context.currentTime = 0.075; // as if it had been shown a little early
+    makes[0].reject(Object.assign(new Error('it died'), { outside }));
+    await soon();
+    assert.deepEqual([makes.length, makes[1].fromUs, makes[1].without], [2, 40000, [outside]]);
+    closed = 0;
+    give(0.04, 0.4);
+    pictures(1, 2, 3);
+    await soon();
+    for (const at of [0.075, 0.1, 0.13, 0.17]) {
+      context.currentTime = at + 0.03;
+      playback.tick();
+    }
+    assert.deepEqual(shown, outside === 'draw' ? [0, 80000, 80000, 120000] : [0, 80000, 120000]);
+    assert.equal(closed, outside === 'draw' ? 1 : 2);
+    playback.stop();
+  }
+});
+
 test('the last picture is waited for at the end, though not for ever', async (t) => {
   let ms = 5000;
   t.mock.method(performance, 'now', () => ms);

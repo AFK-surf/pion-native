@@ -177,6 +177,19 @@ before(async () => {
   await page.until(() => window.ready);
   await page.run(() => {
     window.bytes = async (name) => (await fetch(`/media/${name}`)).blob();
+    window.faulty = (prefer) => {
+      const [eng, Real] = [new Engine({ prefer }), Worker];
+      window.Worker = class extends Real {
+        constructor(url, options) {
+          super(String(url).replace('/src/worker.js', '/test/worker.js'), options);
+        }
+      };
+      for (const who of ['screen', 'player', 'exporter']) eng[who].start();
+      window.Worker = Real;
+      return Object.assign(eng, {
+        fail: (who, fault) => eng[who].worker.postMessage(fault),
+      });
+    };
     window.toBase64 = (blob) => new Promise((resolve) => {
       const r = new FileReader();
       r.onload = () => resolve(r.result.slice(r.result.indexOf(',') + 1));
@@ -582,4 +595,88 @@ test('8-bit unrecognized color matrix (BT.2020 matrix=9) refuses patch with beca
   });
   assert.equal(res.planCopy.possible, false, `BT.2020 8-bit must refuse patch, got ${JSON.stringify(res)}`);
   assert.equal(res.planCopy.because, 'changed', `BT.2020 8-bit refusal reason, got ${JSON.stringify(res)}`);
+});
+
+test('sub-frame overlay bounds align to frame grid without duplicating boundary frames', async () => {
+  // 25fps (40ms grid): [8.49s, 10.49s) affects frames 213 (8.52s) .. 262 (10.48s), NOT frame 212 (8.48s) or 263 (10.52s).
+  const overlaySpecs = [{ color: '#cc44aa', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 8_490_000, untilUs: 10_490_000 }];
+  const patched = await runSingle('clip-a.mp4', {}, { overlaySpecs });
+  // Pass canvas so full re-encode stays in BT.709 (matching clip-a.mp4 and patched) instead of SD BT.601.
+  const full = await runSingle('clip-a.mp4', { canvas: { width: W, height: H, fps: FPS } }, { overlaySpecs, copy: 'never', videoBitRate: 8e6 });
+  assert.deepEqual([patched.plan.copy.possible, patched.plan.copy.patch, patched.copied, patched.fellBack], [true, true, true, null]);
+  const [srcA, got, ref, meta] = await Promise.all([
+    rawFrames(at('clip-a.mp4')),
+    rawFrames(patched.path),
+    rawFrames(full.path),
+    frameMeta(patched.path),
+  ]);
+  assert.equal(got.length, 300, 'exact 300 frames without boundary duplication');
+  assert.equal(sha256(got[212]), sha256(srcA[212]), 'frame 212 (8.48s) must be untouched and not duplicated');
+  assert.notEqual(sha256(got[212]), sha256(got[213]), 'frame 213 (8.52s) must not duplicate frame 212');
+  for (let i = 0; i < 213; i++) {
+    assert.equal(sha256(got[i]), sha256(srcA[i]), `clean frame ${i} before 8.52s must be byte-identical`);
+  }
+  assert.ok(psnr(got[213], srcA[213]) < 30, 'frame 213 (8.52s) must carry the overlay');
+  assert.ok(psnr(got[262], srcA[262]) < 30, 'frame 262 (10.48s) must carry the overlay');
+  assert.ok(psnr(got[263], srcA[263]) >= 40, 'frame 263 (10.52s) must not carry the overlay');
+  let minPsnr = Infinity;
+  for (let i = 213; i < 263; i++) {
+    const p = psnr(got[i], ref[i]);
+    if (p < minPsnr) minPsnr = p;
+  }
+  assert.ok(minPsnr >= 40, `sub-frame overlay modified frames min PSNR ${minPsnr.toFixed(2)} dB < 40 dB`);
+  for (let i = 0; i < meta.length; i++) {
+    assert.ok(Math.abs(Number(meta[i].pts_time) - i / FPS) <= 0.002, `frame ${i} pts=${meta[i].pts_time}`);
+    assert.equal(meta[i].color_space, meta[0].color_space, `frame ${i} color_space mismatch`);
+  }
+});
+
+test('dirty-span browser decode error, encoder reorder, and late keyframe full-range fall back cleanly to full re-encode', async () => {
+  const runFault = async (fault, overlaySpec) => {
+    const { data, ...rest } = await page.run(async (fault, s) => {
+      const eng = faulty();
+      const media = await eng.open(await bytes('clip-a.mp4'));
+      try {
+        const ovs = [{
+          image: await makeBadge(s.color, 96, 40),
+          x: s.x, y: s.y, width: s.width, height: s.height, fromUs: s.fromUs, untilUs: s.untilUs,
+        }];
+        eng.fail('exporter', fault);
+        const res = await media.export({}, { overlays: ovs });
+        const { file, ...info } = res;
+        return { ...info, data: await toBase64(file) };
+      } finally {
+        await media.close();
+        await eng.close();
+      }
+    }, fault, overlaySpec);
+    const outName = `patch-fault-${++outSeq}.mp4`;
+    await writeFile(at(outName), Buffer.from(data, 'base64'));
+    return { ...rest, path: at(outName) };
+  };
+
+  const ov2s = { color: '#cc2222', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 2 * S, untilUs: 4 * S };
+  const ov6s = { color: '#2288cc', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 2 * S, untilUs: 8 * S };
+
+  // 1. P0: Browser VideoDecoder error during dirty span falls back to full re-encode (with FFmpeg decode).
+  const decErr = await runFault({ fault: 'dies', after: 5 }, ov2s);
+  assert.equal(decErr.copied, false, `decode error should fall back, got ${JSON.stringify(decErr)}`);
+  assert.ok(decErr.fellBack, `decode error must populate fellBack: ${JSON.stringify(decErr)}`);
+  assert.equal((await rawFrames(decErr.path)).length, 300);
+
+  // 2. P1: Encoder reordering chunks during dirty span is caught by chunk.timestamp check and falls back.
+  const reord = await runFault({ fault: 'reorder', always: true }, ov2s);
+  assert.equal(reord.copied, false, `reorder fault should fall back, got ${JSON.stringify(reord)}`);
+  assert.ok(reord.fellBack, `reorder fault must populate fellBack: ${JSON.stringify(reord)}`);
+  assert.equal((await rawFrames(reord.path)).length, 300);
+
+  // 3. P2: Encoder switching to full-range (pc) on keyframe #3 (2nd keyframe of 6s dirty span, after 1 probe keyframe).
+  const range3 = await runFault({ fault: 'range', fullRange: true, at: 3 }, ov6s);
+  assert.equal(range3.copied, false, `late full-range keyframe should fall back, got ${JSON.stringify(range3)}`);
+  assert.ok(range3.fellBack, `late full-range keyframe must populate fellBack: ${JSON.stringify(range3)}`);
+  const [rangeFrames, rangeMeta] = await Promise.all([rawFrames(range3.path), frameMeta(range3.path)]);
+  assert.equal(rangeFrames.length, 300);
+  for (let i = 0; i < rangeMeta.length; i++) {
+    assert.equal(rangeMeta[i].color_range, 'tv', `fallback frame ${i} must stay tv range`);
+  }
 });

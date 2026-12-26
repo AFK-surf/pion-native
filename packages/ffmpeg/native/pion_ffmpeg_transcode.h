@@ -657,7 +657,8 @@ static int tc_read(transcode_t *t, tc_source_t *c) {
     if (st < 0) {
         av_packet_unref(t->pkt);
     }
-    if (st < 0 && st != AVERROR_EOF && st != AVERROR(EAGAIN) && st != AVERROR_EXIT && status_of((int)st) != PION_FFMPEG_E_NOMEM) {
+    if (st < 0 && st != AVERROR_EOF && st != AVERROR(EAGAIN) && st != AVERROR_EXIT && status_of((int)st) != PION_FFMPEG_E_NOMEM &&
+        st != PION_FFMPEG_E_INDEX_LAST) { // of which nothing came nor ever will
         pion_ffmpeg_lock(&t->lock);
         t->cut = t->cut != 0 ? t->cut : st == AVERROR_INVALIDDATA ? AVERROR(EIO) : (int32_t)st; // the former is damage, behind which it goes on
         pion_ffmpeg_unlock(&t->lock);

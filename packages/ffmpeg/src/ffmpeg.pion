@@ -2634,6 +2634,12 @@ pub let NET_UNVERIFIED : Int = -10065
 /// This FFmpeg would open what a playlist of this kind names without asking the list; `message` says what to do.
 pub let NET_UNGUARDED : Int = -10066
 
+/// Code in `FfmpegError::Other` of an MP4 or MOV whose index lies at its end, where the input cannot go back from there: a
+/// server that gives no ranges (`python3 -m http.server` is one), a pipe, `Parts`. It opens and `info` is right, but the
+/// pictures and the sound went by before the index came, so whatever reads them fails with this. Download the file first,
+/// or have the index put in front: `index_first` here, `-movflags +faststart` with the `ffmpeg` command.
+pub let INDEX_LAST : Int = -10070
+
 /// Code in `FfmpegError::Other` of a writer to `tee`, one of whose outputs failed, when it was opened or later.
 /// `message` says which one and why, without the name, the password or the key of a stream in its address.
 pub let OUTPUT_FAILED : Int = -10069

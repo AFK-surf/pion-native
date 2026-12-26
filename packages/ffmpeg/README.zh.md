@@ -586,6 +586,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **网络**（`open_url`）：只有 `Reader`、`Writer`、`Remuxer` 和 `Transcoder` 的 `open_url` 会去连接别人。它们只用一份名单里的协议，播放列表、跳转或 `tee`（同时写到几个地方的格式）指向别处时也一样。不写名单，就由地址决定：比如 `https` 的地址绝不会转到 `http`。
   - 每个要等对方的调用，超过 `timeout_ms`（默认 10 秒，0 表示一直等）就放弃，返回 `NET_TIMEOUT`。还在打开时，别的线程可以用 `Cancel` 中止；打开之后用 `close`。
   - 连接断了，碰上的那次调用会报错，之后的每次调用也都报错，绝不会当成影片结束。有两种协议分不清是正常结束还是断了：等着别人推 RTMP 过来的 `Reader`，对方推完时得到 `Other(-5)`；SRT 结束时也是一个错误。这时最后几张画面可能会缺。用 SRT 和 UDP 发送时，`Writer` 在 `close` 之前刚发出的内容可能会丢。
+  - MP4 和 MOV 的索引一般在文件末尾。有的服务器不能只取文件的一部分（不支持 HTTP Range，例如 `python3 -m http.server`），只会从头往后发，等索引来的时候，画面和声音已经过去了：影片能打开，`info` 也对，但一读就报 `Other(INDEX_LAST)`。先把文件下载下来再读，或者让索引排在开头：这里用 `index_first`，`ffmpeg` 命令用 `-movflags +faststart`。
   - 服务器让跳转到别的地址时，只在名单允许的协议内跟过去。FFmpeg 8.1 之前，从 `https` 跳到 `http` 虽然会被拒绝，但那时已经向 `http` 地址发过请求了。
   - 写到 `tee` 时，只要有一路输出失败，不管是一开始还是中途，整个 `Writer` 就以 `OUTPUT_FAILED` 失败，错误信息里写明是哪一路、为什么。允许某一路失败，就在它前面写 `[onfail=ignore]`：其他几路会继续；它只是卡住时也一样，等过了 `timeout_ms` 就继续。全部失败时，`Writer` 也会失败。
   - 错误信息，以及 FFmpeg 在这些调用期间写的日志，提到地址时只写主机名：没有密码，也没有推流密钥。
@@ -655,7 +656,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **会丢失的**：其他封装格式里的封面、其他数据轨（时间码会保留，[见下文](#标记附件和时间码dispositionsattachments)）、Matroska 以外的附件、输出格式没有地方放的标签（QuickTime 自己的那些，`com.apple.*`），以及除第一个以外所有片段的标签和封面。写了 `metadata=Some(..)`，文件原来关于自己的说明就一点都不留，但每条流保留自己的标签。如果某个片段的文件没有确切写明总长度（Matroska 里的直播录像、某些 MPEG-TS），它后面那些片段的章节也会丢：写的时候还不知道该放在哪里。Matroska 的时间会四舍五入到毫秒。FFmpeg 5.1 不会把旋转写进 Matroska（6.1 会）。
 - **原来就藏着的开头**：MP4 编辑列表藏起来的画面，如果输出是 MP4 或 MOV，而且它们排在最前面，就继续藏着。其他情况下会显示出来，这种片段的 `starts` 小于 0。有多段编辑的影片也是这样：各段之间的内容会被复制，也会显示出来，因为只有开头能藏。想得到和播放器里完全一样的内容，就解码后重新编码。
 - **会拒绝的**：带 B 帧的裸 H.264 和 AVI，它们的数据包没有时间（`COPY_NO_TIMES`）；把 FLAC 流的一部分写成 `.flac` 文件，因为它的帧带编号（`COPY_CONTAINER`：改用 `.mka` 或 `.mp4`）；各条流在文件里离得太远，要在内存里等超过 64 MiB 才能等到对应画面的文件（`Limit`；文件本身可能没有问题）。
-- **MP4 的索引**：默认放在末尾，和 FFmpeg 一样，所以网页要先去取文件末尾才能播放。`index_first` 把它放到开头：为此文件会写两遍，第二遍在最后一次 `step` 里进行，可能和复制整个文件一样久（这时调用 `close` 也能停下）。只有 MP4 和 MOV 可以（否则 `COPY_MP4_ONLY`）。
+- **MP4 的索引**：默认放在末尾，和 FFmpeg 一样，所以网页要先去取文件末尾才能播放；服务器不能只取一部分时，`open_url` 就读不了（`INDEX_LAST`）。`index_first` 把它放到开头：为此文件会写两遍，第二遍在最后一次 `step` 里进行，可能和复制整个文件一样久（这时调用 `close` 也能停下）。只有 MP4 和 MOV 可以（否则 `COPY_MP4_ONLY`）。
 
 ### 断掉的文件（`INPUT_CUT`、`keep_cut`）
 
@@ -1104,6 +1105,7 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.29.0 | 索引在末尾的 MP4，从不能只取一部分的服务器或者管道里读：`Reader` 和 `Remuxer` 报 `Other(-5)`（`Input/output error`），`Transcoder` 报 `InvalidData` | 报 `Other(INDEX_LAST)`，错误信息写明原因和办法（[详情](#具体行为)）；报过之后再 `seek` 也是这个错误，以前会成功 | 不用改 |
 | 0.28.0 | 流里写明要裁掉左边或上边的 H.264 和 HEVC 影片，画面不对。VideoToolbox 给的尺寸对、位置错：该裁的还在，右边或下边却少了同样多；VAAPI、Direct3D 11 和 CUDA 给的一点没裁；FFmpeg 自己的解码器在左边最多会留下 62 个像素 | 正好是流里写明的那一块，尺寸和 `info` 说的一样 | 不用改 |
 | 0.27.1 | 在 Mac 上，宽或高超过 4096 的画面（例如 5K 录屏）编不成 H.264，虚拟机里多大的都编不成，报错里有 `Cannot create compression session` | 自动改用苹果的软件编码器，[按码率来编，慢一些](#没有-x264-时的-h264) | 不用改。宁可报错的，写 `options: [("allow_sw", "0")]` |
 | 0.27.1 | 画面的大小超出 H.264 编码器的范围时（Linux 上像素比 4096x2304 多，Windows 上超过 8192x4320，还有太小的），报错是 `Other(..)`，看不出该怎么办 | 报错是 `BadArg`，写明[最大能多大、可以怎么办](#没有-x264-时的-h264) | 按 `Other(..)` 来判断的，改成 `BadArg` |

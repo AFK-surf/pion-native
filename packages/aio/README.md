@@ -322,8 +322,8 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
 With this line the server above, not a word of it changed, holds thousands of clients on one thread, and io_uring does all
 its waiting; epoll where io_uring is refused, as in most containers (since 0.13.1; [what is different then](#what-differs)); a kqueue
 on macOS (since 0.11.0), a completion port on [Windows](#fibers-on-windows) (since 0.13.0). Every task has a stack of its own. While it waits, others run: in a call of this library, and also in Pion's
-own `Channel`, `Mutex`, `scope` and `sleep_ms`. `Auto` never takes it, and it may change or go. What to know before you
-try it:
+own `Channel`, `Mutex`, `scope` and `sleep_ms`. `Auto` takes it only where [`PION_AIO_TASKS`](#pion_aio_tasks) says so, and it may
+change or go. What to know before you try it:
 
 - **Use 0.13.0 or later.** Before that, on macOS, a `close` could now and then hang for good in a program with more than one
   thread, just after a cancel or a time limit had ended a wait for the same connection or listener. Killing such a program does
@@ -801,6 +801,30 @@ same code on every backend: one thread that waits for one thing gains nothing fr
 
 `Auto` prefers io_uring because many `direct` reads at once cost a fraction of what they cost with epoll and threads, and
 because it serves standing receives for the least processor time.
+
+### `PION_AIO_TASKS`
+
+Whoever runs a program can say what its tasks are to be, with this environment variable (after 0.13.1). It is there to try
+[`Fibers`](#fibers-an-experiment), and to get away from them at once when something goes wrong, without a change to the program:
+
+```sh
+PION_AIO_TASKS=fibers ./server
+```
+
+| `PION_AIO_TASKS` | What `Auto` takes | How `io.info().reason` begins |
+| --- | --- | --- |
+| `fibers` | `Fibers`, on one core unless the program says `cores` | `PION_AIO_TASKS=fibers` |
+| `fibers`, and this program cannot have them | the same as without the variable | `PION_AIO_TASKS=fibers, but`, then why |
+| `threads` | the same as without the variable. Should a later version choose `Fibers` by itself, this keeps it from that | `PION_AIO_TASKS=threads` |
+| anything else | the same as without the variable | `PION_AIO_TASKS is "fibres", neither` and so on |
+
+- Only `Auto` looks at it, each time that a program opens an `Io`. One that names its backend gets that.
+- It says what a task is and nothing else: whether io_uring or epoll serves the network is found out as ever.
+- `open` never fails for it. In the second and the last case one line on stderr tells what runs instead, once in a process:
+
+```text
+aio: PION_AIO_TASKS is "fibres", neither `fibers` nor `threads`. So `Auto` took `Uring`, where each task has a thread
+```
 
 ### What was measured
 

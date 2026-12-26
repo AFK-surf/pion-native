@@ -444,16 +444,12 @@ static void fp_set(uint64_t v) {
 static atomic_flag g_fp_said = ATOMIC_FLAG_INIT;
 #ifdef PION_AIO_TESTING
 void pion_aio_test_fp_unsaid(void) { atomic_flag_clear(&g_fp_said); }
-extern _Thread_local FILE *pion_aio_test_fp_log;
-#define FP_LOG (pion_aio_test_fp_log ? pion_aio_test_fp_log : stderr)
-#else
-#define FP_LOG stderr
 #endif
 static void fp_check(const sched *s) {
   if (fp_now() == s->fp) return;
   fp_set(s->fp);
   if (!atomic_flag_test_and_set(&g_fp_said))
-    fputs("aio: a task changed the floating-point controls of its thread. Restore them before calling aio, waiting or returning.\n", FP_LOG);
+    fputs("aio: a task changed the floating-point controls of its thread. Restore them before calling aio, waiting or returning.\n", SAY_TO);
 }
 #include "pion_aio_fiber_turns.h"
 static void fiber_ready(fiber *f) {

@@ -10,7 +10,7 @@ How they work together, what every implementation guarantees and what differs: [
 
 ```pion
 pub enum Backend {
-  /// The library chooses; `Io::info` tells what and why.
+  /// The library chooses; `Io::info` tells what and why. Whoever runs the program has a say in it: with the environment variable `PION_AIO_TASKS` set to `fibers` it takes `Fibers` where the program can have them, with `threads` it never does. The README tells more ("Which one runs").
   Auto
   /// Linux io_uring for batches. Opening fails where the system refuses it.
   Uring
@@ -44,7 +44,7 @@ pub struct Info {
 }
 ```
 
-What an `Io` works with, as `Io::info` tells it, and why that is not io_uring: with `Auto` "io_uring_setup: Operation not permitted", with `Fibers` "epoll, since io_uring_setup: Operation not permitted".
+What an `Io` works with, as `Io::info` tells it, and why that is not io_uring: with `Auto` "io_uring_setup: Operation not permitted", with `Fibers` "epoll, since io_uring_setup: Operation not permitted". Where `Auto` went by `PION_AIO_TASKS` that stands first, and what came of it: "PION_AIO_TASKS=fibers; epoll, since io_uring_setup: Operation not permitted".
 
 ### `IoError`
 
@@ -105,7 +105,7 @@ The interface itself. Immutable and `Send`: hand it to any function or task.
 pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024, cores~ : Int = 1) -> Result[Io, IoError]
 ```
 
-Opens an implementation. `Auto` takes io_uring where it works, else epoll; `Kqueue` on macOS and iOS, `Iocp` on Windows. On Linux `Fibers` chooses in the same way. With epoll, what comes from the network is seen up to 10 µs later while other tasks keep the thread busy. `tasks`: how many may run at once, 1 to 1048574. Each task needs a free handle. The limit reserves no memory. `cores`: on how many threads `Fibers` runs them, 1 to 1024; 0 is as many as the program may use (its CPU affinity and the limit of its container, rounded up). The others take no notice of it, and on Windows `Fibers` does not yet: there it is one. With more than one, a task that another one woke through a `Channel` or a lock waits some 40 ms at most, on macOS some 60, while one of the threads that this `Io` started has nothing to do, even if whoever woke it computes on and on. Not so, until that one stops, for a task that has to stay at its thread (one with a group, a `Batch` or a `Mutex` of its own, or in `recv_timeout`), nor for those behind it that wait for the same `Channel` at the same thread. Tasks that `send` on one connection wait as little for one that computes; the README names the exceptions.
+Opens an implementation. `Auto` takes io_uring where it works, else epoll; `Kqueue` on macOS and iOS, `Iocp` on Windows. Each time it looks at the environment variable `PION_AIO_TASKS` first, and nothing that stands there lets it fail. On Linux `Fibers` chooses in the same way. With epoll, what comes from the network is seen up to 10 µs later while other tasks keep the thread busy. `tasks`: how many may run at once, 1 to 1048574. Each task needs a free handle. The limit reserves no memory. `cores`: on how many threads `Fibers` runs them, 1 to 1024; 0 is as many as the program may use (its CPU affinity and the limit of its container, rounded up). The others take no notice of it, and on Windows `Fibers` does not yet: there it is one. With more than one, a task that another one woke through a `Channel` or a lock waits some 40 ms at most, on macOS some 60, while one of the threads that this `Io` started has nothing to do, even if whoever woke it computes on and on. Not so, until that one stops, for a task that has to stay at its thread (one with a group, a `Batch` or a `Mutex` of its own, or in `recv_timeout`), nor for those behind it that wait for the same `Channel` at the same thread. Tasks that `send` on one connection wait as little for one that computes; the README names the exceptions.
 
 - **Errors**: `Invalid` (`tasks` or `cores` out of range, or `Scripted`), `Unsupported` (one of another system; on Android every one), `Os` (the system refuses it: no io_uring, descriptors or memory).
 
@@ -123,7 +123,7 @@ Why `Io::open` fails for it here, in English for a log: another system's, a flag
 pub fn Io::info(self : Io) -> Info
 ```
 
-Which implementation runs, and why it is not io_uring where `Auto` or `Fibers` could not take that.
+Which implementation runs, and why it is not io_uring where `Auto` or `Fibers` could not take that. Also what came of `PION_AIO_TASKS`, where `Auto` found it.
 
 ### `Io::shutdown`
 

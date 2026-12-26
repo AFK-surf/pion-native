@@ -58,9 +58,9 @@
 static const char *g_name = "";
 static int32_t g_cores = 1; /* of `PION_AIO_FIBERS` */
 /* Collect only the warning under test. Sanitizers and other threads still have stderr. */
-_Thread_local FILE *pion_aio_test_fp_log;
+_Thread_local FILE *pion_aio_test_log;
 static _Noreturn void test_failed(void) {
-  FILE *out = pion_aio_test_fp_log;
+  FILE *out = pion_aio_test_log;
   if (out) {
     char line[256];
     rewind(out);
@@ -3745,6 +3745,148 @@ static void test_why_not(void) {
   }
   IS(pion_aio_why_not(PION_AIO_FAKE, why, 5), 5); /* no more than fits */
 }
+/* ---- What PION_AIO_TASKS says ---- */
+static void say_tasks(const char *is) { /* NULL: nothing is there */
+#ifdef _WIN32
+  CHECK(SetEnvironmentVariableA("PION_AIO_TASKS", is) || GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+#else
+  CHECK(!(is ? setenv("PION_AIO_TASKS", is, 1) : unsetenv("PION_AIO_TASKS")));
+#endif
+}
+static void where_run(void *p) { *(int64_t *)p = (int64_t)pthread_self(); }
+/* What an `Io` is that was asked for so, what it says of that, and where its tasks are. */
+static void gives(int32_t asked, int32_t mode, const char *why) {
+  char p[300];
+  int64_t at = 0, io = pion_aio_open(asked, 4);
+  CHECK(io > 0);
+  p[pion_aio_reason(io, p, sizeof p - 1)] = 0;
+  if (pion_aio_backend(io) != mode || strcmp(p, why)) {
+    fprintf(stderr, "[%s] backend %d is %d, \"%s\", not %d, \"%s\"\n", g_name, asked, pion_aio_backend(io), p, mode, why);
+    test_failed();
+  }
+  if (mode != PION_AIO_SINGLE) { /* which has no tasks */
+    IS(pion_aio_group_enter(io), 0);
+    CHECK(pion_aio_task_start(io, (void *)(uintptr_t)where_run, &at, NULL, 0) > 0);
+    pion_aio_group_exit();
+    IS(at == (int64_t)pthread_self(), mode == PION_AIO_FIBERS);
+  }
+  IS(pion_aio_shutdown(io), 0);
+}
+/* `Auto` goes by it and says in `Io::info` what came of it; when that is not what it says, once in a process on stderr too. It opens
+ * all the same, and who asks for one by its name gets that. */
+static void test_tasks_said(void) {
+  static char big[3000];
+  memset(big, 'x', sizeof big - 1);
+  static const struct { const char *is, *shown; } wrong[] = {
+      {"Fibers", "Fibers"},
+      {"fibers ", "fibers "},
+      {"1", "1"},
+      {"threads\n\x1b[2J\xc3\xa9", "threads??[2J??"},
+      {"012345678901234567890123456789012345678", "012345678901234567890123456789012345678"},
+      {"0123456789012345678901234567890123456789", "012345678901234567890123456789012345..."},
+#ifdef _WIN32
+      {big, "..."},
+#else
+      {big, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..."},
+#endif
+  };
+  char no[100] = "", lacks[200], why[400], first[500], line[500];
+  int32_t threads = PION_AIO_KQUEUE;
+  const char *name = "Kqueue";
+#ifdef __linux__
+  no[pion_aio_why_not(PION_AIO_URING, no, sizeof no - 1)] = 0; /* why there is no ring */
+  threads = *no ? PION_AIO_EPOLL : PION_AIO_URING;
+  name = *no ? "Epoll" : "Uring";
+#elif defined(_WIN32)
+  threads = PION_AIO_IOCP;
+  name = "Iocp";
+#endif
+  const char *and = *no ? "; " : "", *since = *no ? "epoll, since " : "";
+  lacks[pion_aio_why_not(PION_AIO_FIBERS, lacks, sizeof lacks - 1)] = 0;
+  FILE *out = tmpfile();
+  CHECK(out);
+  pion_aio_test_log = out;
+  pion_aio_test_unmet_unsaid(); /* this may run here a second time */
+  for (int i = 0; i < 2; i++) { say_tasks(i ? "" : NULL); gives(PION_AIO_AUTO, threads, no); }
+  say_tasks("threads");
+  snprintf(why, sizeof why, "PION_AIO_TASKS=threads%s%s", and, no);
+  gives(PION_AIO_AUTO, threads, why);
+  say_tasks("fibers");
+  snprintf(why, sizeof why, "PION_AIO_TASKS=fibers%s%s%s", and, since, no);
+  if (!*lacks) gives(PION_AIO_AUTO, PION_AIO_FIBERS, why);
+  IS(ftell(out), 0); /* it is as it says */
+  for (int i = *lacks ? 0 : 1; i < 2; i++) {
+    pion_aio_test_no_fibers(i);
+    snprintf(why, sizeof why, "PION_AIO_TASKS=fibers, but %s%s%s", i ? "a test has it so" : lacks, and, no);
+    if (!ftell(out)) snprintf(first, sizeof first, "aio: %s. So `Auto` took `%s`, where each task has a thread\n", why, name);
+    gives(PION_AIO_AUTO, threads, why);
+    IS(pion_aio_open(PION_AIO_FIBERS, 1), PION_AIO_E_UNSUPPORTED);
+  }
+  pion_aio_test_no_fibers(0);
+  for (size_t i = 0; i < sizeof wrong / sizeof *wrong; i++) {
+    say_tasks(wrong[i].is);
+    snprintf(why, sizeof why, "PION_AIO_TASKS is \"%s\", neither `fibers` nor `threads`%s%s", wrong[i].shown, and, no);
+    gives(PION_AIO_AUTO, threads, why);
+  }
+  snprintf(why, sizeof why, "%s%s", since, no);
+  for (int i = 0; i < 3; i++) {
+    say_tasks(i ? i == 1 ? "threads" : "wrong" : "fibers");
+    for (int32_t mode = PION_AIO_AUTO + 1; mode <= PION_AIO_FIBERS; mode++)
+      if (!pion_aio_why_not(mode, line, sizeof line)) gives(mode, mode, mode == PION_AIO_FIBERS ? why : "");
+  }
+  say_tasks(NULL);
+  pion_aio_test_log = NULL;
+  rewind(out);
+  CHECK(fgets(line, sizeof line, out) && !strcmp(line, first));
+  CHECK(!fgets(line, sizeof line, out));
+  fclose(out);
+#ifdef FIBERS
+  no_stacks(); /* the thread that gives them back is there as long as there are any: on Windows the next section would count its handle */
+#endif
+}
+#ifndef _WIN32
+static atomic_int g_piped;
+static void piped(int sig) { (void)sig; g_piped++; }
+/* Nobody reads stderr any more: that line ends no program with a `SIGPIPE`, and leaves it all others. */
+static void test_tasks_said_to_nobody(void) {
+  int gone[2];
+  sigset_t pipes, had, due;
+  sigemptyset(&pipes);
+  sigaddset(&pipes, SIGPIPE);
+  CHECK(!pipe(gone) && !close(gone[0]));
+  FILE *out = fdopen(gone[1], "w");
+  CHECK(out && !setvbuf(out, NULL, _IONBF, 0)); /* as stderr is */
+  void (*was)(int) = signal(SIGPIPE, piped);
+  g_piped = 0;
+  say_tasks("wrong");
+  for (int i = 0; i < 3; i++) { /* the program lets them in, keeps them out, and has kept one out already */
+    if (i == 1) IS(pthread_sigmask(SIG_BLOCK, &pipes, &had), 0);
+    if (i == 2) IS(raise(SIGPIPE), 0);
+    clearerr(out);
+    pion_aio_test_log = out;
+    pion_aio_test_unmet_unsaid();
+    int64_t io = pion_aio_open(PION_AIO_AUTO, 1);
+    CHECK(io > 0);
+    IS(pion_aio_shutdown(io), 0);
+    pion_aio_test_log = NULL;
+    CHECK(ferror(out)); /* it was said */
+    IS(sigpending(&due), 0);
+    IS(sigismember(&due, SIGPIPE), i == 2);
+    IS(g_piped, 0);
+  }
+  say_tasks(NULL);
+  IS(pthread_sigmask(SIG_SETMASK, &had, NULL), 0);
+  for (int i = 0; i < 500 && g_piped < 1; i++) nap(10);
+  IS(g_piped, 1);
+  IS(write(gone[1], "", 1), -1); /* what the program itself writes there is as before */
+  for (int i = 0; i < 500 && g_piped < 2; i++) nap(10);
+  IS(g_piped, 2);
+  CHECK(signal(SIGPIPE, was) == piped);
+  fclose(out);
+}
+#else
+#define test_tasks_said_to_nobody() ((void)0) /* it has no such signal */
+#endif
 /* PION_AIO_ONLY=fibers, for whoever works on them: the sections of that name alone. */
 static int is_asked(const char *name) { const char *only = getenv("PION_AIO_ONLY"); return !only || !strcmp(only, name); }
 #define SECTION(mode, name, what) do { if (is_asked(name) && is_mine(__LINE__)) { g_mode = mode; g_name = name; what; } } while (0)
@@ -3783,7 +3925,7 @@ int main(int argc, char **argv) {
 #if defined(__linux__) && defined(FIBERS)
   SECTION(PION_AIO_FIBERS, "guards", RUN(test_fiber_guards(0))); /* before schedulers keep stacks */
 #endif
-  SECTION(PION_AIO_FAKE, "fake", RUN(test_why_not()); test_fakes());
+  SECTION(PION_AIO_FAKE, "fake", RUN(test_why_not()); RUN(test_tasks_said()); RUN(test_tasks_said_to_nobody()); test_fakes());
   pion_aio_test_skip_slots(65530); /* all that follows has handles on both sides of where the tables grow */
 #ifndef _WIN32
   snprintf(g_path, sizeof g_path, "/tmp/pion_aio_test_XXXXXX");
@@ -3818,7 +3960,7 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_EPOLL, "fibers on epoll", without_ring(RUN(test_fibers())));
   SECTION(PION_AIO_EPOLL, "2 cores on epoll", without_ring(RUN(test_cores(2))));
   SECTION(PION_AIO_EPOLL, "4 cores on epoll", without_ring(RUN(test_cores(4))));
-  SECTION(PION_AIO_FIBERS, "fibers on epoll", without_ring(RUN(test_why_not()); test_backend()));
+  SECTION(PION_AIO_FIBERS, "fibers on epoll", without_ring(RUN(test_why_not()); RUN(test_tasks_said()); test_backend()));
   SECTION(PION_AIO_EPOLL, "old fibers on epoll", without_ring(RUN(test_fibers_old())));
   SECTION(PION_AIO_FIBERS, "fork on epoll", without_ring(test_forks()));
 #if !defined(__SANITIZE_THREAD__)

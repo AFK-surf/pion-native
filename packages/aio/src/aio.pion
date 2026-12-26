@@ -101,7 +101,7 @@ let MOST_AT_ONCE : Int = 32
 /// How an `Io` does its work. The rest of a program never needs to know.
 #derive(Eq)
 pub enum Backend {
-  /// The library chooses; `Io::info` tells what and why.
+  /// The library chooses; `Io::info` tells what and why. Whoever runs the program has a say in it: with the environment variable `PION_AIO_TASKS` set to `fibers` it takes `Fibers` where the program can have them, with `threads` it never does. The README tells more ("Which one runs").
   Auto
   /// Linux io_uring for batches. Opening fails where the system refuses it.
   Uring
@@ -123,7 +123,7 @@ pub enum Backend {
   Scripted
 }
 
-/// What an `Io` works with, as `Io::info` tells it, and why that is not io_uring: with `Auto` "io_uring_setup: Operation not permitted", with `Fibers` "epoll, since io_uring_setup: Operation not permitted".
+/// What an `Io` works with, as `Io::info` tells it, and why that is not io_uring: with `Auto` "io_uring_setup: Operation not permitted", with `Fibers` "epoll, since io_uring_setup: Operation not permitted". Where `Auto` went by `PION_AIO_TASKS` that stands first, and what came of it: "PION_AIO_TASKS=fibers; epoll, since io_uring_setup: Operation not permitted".
 pub struct Info {
   pub backend : Backend
   pub reason : String
@@ -243,7 +243,8 @@ pub struct Io {
   priv w : Option[World]
 }
 
-/// Opens an implementation. `Auto` takes io_uring where it works, else epoll; `Kqueue` on macOS and iOS, `Iocp` on Windows.
+/// Opens an implementation. `Auto` takes io_uring where it works, else epoll; `Kqueue` on macOS and iOS, `Iocp` on Windows. Each time
+/// it looks at the environment variable `PION_AIO_TASKS` first, and nothing that stands there lets it fail.
 /// On Linux `Fibers` chooses in the same way. With epoll, what comes from the network is seen up to 10 µs later while other tasks keep the thread busy.
 /// `tasks`: how many may run at once, 1 to 1048574. Each task needs a free handle. The limit reserves no memory.
 /// `cores`: on how many threads `Fibers` runs them, 1 to 1024; 0 is as many as
@@ -282,10 +283,10 @@ pub fn Backend::why_not(self : Backend) -> String {
   text.slice(0, n).to_string()
 }
 
-/// Which implementation runs, and why it is not io_uring where `Auto` or `Fibers` could not take that.
+/// Which implementation runs, and why it is not io_uring where `Auto` or `Fibers` could not take that. Also what came of `PION_AIO_TASKS`, where `Auto` found it.
 pub fn Io::info(self : Io) -> Info {
-  let text = Bytes::new(96)
-  let n = unsafe { pion_aio_reason(self.h, bytes_data_ptr(text), 96) }
+  let text = Bytes::new(224)
+  let n = unsafe { pion_aio_reason(self.h, bytes_data_ptr(text), 224) }
   let _ = text.length()
   let backend = match unsafe { pion_aio_backend(self.h) } {
     1 => Uring

@@ -10,3 +10,15 @@ grep "needs more stack" "$f.deep" || { cat "$f.deep"; exit 1; }
 if (ulimit -c 0; PION_AIO_FIBERS_DO=panic "$f" >"$f.panic" 2>&1); then echo "panic: did not end"; exit 1; fi
 grep "on purpose" "$f.panic" || { cat "$f.panic"; exit 1; }
 wait "$stall" && grep "held up its thread" "$f.stall" || { cat "$f.stall"; exit 1; }
+# What PION_AIO_TASKS does to a program that leaves the choice to the library. Both of its `Io`s tell what came of it, and stderr tells it
+# once when that is not what was asked for.
+said() { # value, how both lines begin, how many name the variable, how often stderr tells
+  PION_AIO_TASKS=$1 PION_AIO_FIBERS_DO=auto "$f" >"$f.said" 2>"$f.told" && [ "$(grep -c "^$2" "$f.said")" = 2 ] &&
+    [ "$(grep -c PION_AIO_TASKS "$f.said")" = "$3" ] && [ "$(grep -c "^aio: PION_AIO_TASKS" "$f.told")" = "$4" ] ||
+    { echo "PION_AIO_TASKS=$1:"; cat "$f.said" "$f.told"; exit 1; }
+  sed 1d "$f.said"
+}
+said fibers "fibers: PION_AIO_TASKS=fibers" 2 0
+said threads "threads: PION_AIO_TASKS=threads" 2 0
+said fibres 'threads: PION_AIO_TASKS is "fibres", ' 2 1
+said "" "threads: " 0 0

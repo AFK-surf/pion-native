@@ -117,9 +117,9 @@ static const char *waits_lack(void) {
 #endif
   if (waits_linked()) return "";
 #ifdef __APPLE__
-  return "it was linked without `-interposable`, or for a macOS before 12 without `-bind_at_load`";
+  return "this program was linked without `-interposable`, or for a macOS before 12 without `-bind_at_load`";
 #else
-  return "it was linked without the `--wrap` flags of aio's `pion.toml`";
+  return "this program was linked without the `--wrap` flags of aio's `pion.toml`";
 #endif
 }
 

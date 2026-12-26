@@ -275,7 +275,7 @@ aio::Event::Sent(c, buf, sent) => {
 let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
 ```
 
-打开时写成这样，上面那个服务器一个字都不用改，就能用一个线程服务几千个客户，所有等待都交给 io_uring；不让用 io_uring 的地方（大多数容器都是这样）交给 epoll（0.13.1 起，[有几处不同](#哪些地方不一样)）；在 macOS 上（0.11.0 起）交给 kqueue，在 [Windows](#windows-上的-fibers) 上（0.13.0 起）交给完成端口。每个任务有自己的栈。它等待时别的任务接着跑：等这个库的调用时是这样，等 Pion 自己的 `Channel`、`Mutex`、`scope` 和 `sleep_ms` 时也是这样。`Auto` 不会选它，以后它可能改动或取消。试用之前要知道：
+打开时写成这样，上面那个服务器一个字都不用改，就能用一个线程服务几千个客户，所有等待都交给 io_uring；不让用 io_uring 的地方（大多数容器都是这样）交给 epoll（0.13.1 起，[有几处不同](#哪些地方不一样)）；在 macOS 上（0.11.0 起）交给 kqueue，在 [Windows](#windows-上的-fibers) 上（0.13.0 起）交给完成端口。每个任务有自己的栈。它等待时别的任务接着跑：等这个库的调用时是这样，等 Pion 自己的 `Channel`、`Mutex`、`scope` 和 `sleep_ms` 时也是这样。只有环境变量 [`PION_AIO_TASKS`](#pion_aio_tasks) 要求时，`Auto` 才会选它；以后它可能改动或取消。试用之前要知道：
 
 - **请用 0.13.0 或更新的版本。** 在这之前，macOS 上的程序只要不止一个线程，就可能偶尔卡死在 `close` 里：有任务在等同一条连接或同一个监听口，刚刚被取消，或者刚到时限。这样的程序杀也杀不掉，要重启机器才会消失。
 - 0.12.0 有个舍入错误。如果有线程改过浮点数的舍入方式，`Fibers` 用多个核时，任务可能按别的线程的舍入方式计算，结果差了最后一位，却没有报错。调用 `io.blocking` 时，即使只用一个核也可能遇到这个问题。从 0.12.1 起，任务沿用启动它的调用方的舍入方式。程序和它用的库都没改过舍入方式，就不受这个错误影响。
@@ -619,6 +619,29 @@ Linux 上的 `Fibers`，这张表里看 `Uring` 那一列；内核或容器不�
 `Auto` 会用一个真实操作试一下 io_uring，内核或容器不允许就改用 epoll。不允许的容器很多：Docker 等自带的系统调用规则（seccomp）就不放行 io_uring。`Fibers` 在那里也能用，走的是 epoll（0.13.1 起）。`Auto` 在 Windows 上用 `Iocp`，在 macOS 和 iOS 上用 `Kqueue`。`io.info()` 会告诉你用的是哪种、为什么；某种实现为什么打不开，问它的 `why_not()`。点名要 `Uring` 而用不了时会直接失败，不会悄悄换成别的。直接调用在每种实现上都是同一段代码：一个线程只等一件事，用 io_uring 没有好处。
 
 `Auto` 优先选 io_uring，是因为同时做很多 `direct` 读时，它的开销只有 epoll 加线程的几分之一；而服务网络连接时，持续接收配 io_uring 最省处理器。
+
+### `PION_AIO_TASKS`
+
+运行程序的人可以用这个环境变量决定任务是什么（0.13.1 之后的版本）。这是给试用和救急的，不用改程序：想试 [`Fibers`](#fibers试验) 时设上，出了问题马上退回线程。
+
+```sh
+PION_AIO_TASKS=fibers ./server
+```
+
+| `PION_AIO_TASKS` | `Auto` 选什么 | `io.info().reason` 怎么开头 |
+| --- | --- | --- |
+| `fibers` | `Fibers`；程序没写 `cores` 时只用一个核 | `PION_AIO_TASKS=fibers` |
+| `fibers`，但这个程序用不了 | 和没设时一样 | `PION_AIO_TASKS=fibers, but`，后面是原因 |
+| `threads` | 和没设时一样。以后的版本如果会自己选 `Fibers`，设了它就不会选 | `PION_AIO_TASKS=threads` |
+| 其他任何值 | 和没设时一样 | `PION_AIO_TASKS is "fibres", neither` 等等 |
+
+- 只有 `Auto` 会看它，程序每次打开 `Io` 都看一次。程序点名要的是哪一种，就还是哪一种。
+- 它只管任务是什么，不管网络用哪一套：用 io_uring 还是 epoll，仍照上面说的办法定。
+- `open` 不会因为它而失败。表里第二种和最后一种情况，会在标准错误上说一句实际用的是哪一种，每个进程只说一次：
+
+```text
+aio: PION_AIO_TASKS is "fibres", neither `fibers` nor `threads`. So `Auto` took `Uring`, where each task has a thread
+```
 
 ### 测过什么
 

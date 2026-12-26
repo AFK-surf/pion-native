@@ -1,0 +1,12 @@
+import "mid"
+
+pub fn main(w : World) -> Int {
+  let _ = w
+  let d = mid::empty()
+  if !d.is_empty() {
+    return 1
+  }
+  // A call in another package left the value ours to move, even though that package imports aio.
+  let shared = Mutex::new(move d)
+  if shared.with_lock(fn(d) { d.is_empty() }) { 0 } else { 1 }
+}

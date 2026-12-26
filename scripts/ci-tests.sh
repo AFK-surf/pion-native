@@ -328,6 +328,7 @@ record_screen() { # the screen, the file
 run_aio() {
   "$PIONC" run packages/aio/examples/hello &&
     PION_AIO_REQUIRE_URING=1 "$PIONC" run packages/aio/e2e/threads &&
+    "$PIONC" check --json packages/aio/e2e/other_package/app &&
     aio_none || return 1
   # Where the system lets no thread start. Linux alone counts threads there.
   if [ "$(uname -s)" = Linux ]; then
@@ -344,12 +345,14 @@ aio_fibers() {
     sh packages/aio/e2e/fibers/run.sh "$DIR/e2e-fibers"
 }
 
-# What Android links has every function that the package calls.
+# What Android links has every function that the package calls. A refused start must leave the closure alone.
 aio_none() {
   cc -std=c11 -O2 -Wall -Wextra -Werror -c packages/aio/native/pion_aio_none.c -o "$DIR/aio_none.o" || return 1
   for f in $(sed -n '/}$/!s/^extern "C" fn \(pion_aio_[a-z_]*\)(.*/\1/p' packages/aio/src/aio.pion); do
     nm "$DIR/aio_none.o" | grep -q " T _*$f\$" || { echo "pion_aio_none.c lacks $f"; return 1; }
   done
+  cc -std=c11 -O2 -Wall -Wextra -Werror packages/aio/native/pion_aio_none_test.c "$DIR/aio_none.o" -o "$DIR/aio_none" &&
+    "$DIR/aio_none"
 }
 
 # `--isolate` gives each test a process, and they then run side by side: one of seep_node's is idle for 10 s.

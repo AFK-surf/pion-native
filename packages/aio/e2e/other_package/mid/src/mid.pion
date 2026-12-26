@@ -1,0 +1,19 @@
+///| A package that uses aio and wraps a C pointer. No call here keeps the pointer.
+
+import "aio"
+
+pub struct Decoder {
+  priv p : Ptr
+}
+
+pub fn empty() -> Decoder {
+  Decoder::{ p: ptr_null() }
+}
+
+pub fn Decoder::is_empty(self : Decoder) -> Bool {
+  self.p == ptr_null()
+}
+
+pub fn ready(io : aio::Io) -> Bool {
+  io.check() is Ok(_)
+}

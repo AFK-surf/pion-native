@@ -51,6 +51,9 @@ typedef struct stack {
   char *low;      /* its guard, and above that `FIBER_ROOM` */
   void *shadow;   /* of ThreadSanitizer */
   uint32_t tid;   /* in Pion's runtime, of the tasks that have it, one after the other; 0: none of them needed one */
+#ifdef __linux__
+  struct area *area; /* NULL for a guard made with mprotect */
+#endif
 } stack;
 struct fiber {
   place at;
@@ -911,6 +914,9 @@ static void watch_stacks(void) {
 #define FIBER_STALL 5
 #endif
 static pthread_mutex_t g_watch_lock = PTHREAD_MUTEX_INITIALIZER;
+#ifdef __linux__
+static pthread_mutex_t g_area_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 static sched *g_watched;
 static int g_watching; /* there is such a thread: while it has something to look at. `g_watch_lock`, as all of that */
 static _Atomic int32_t g_stalls;
@@ -989,6 +995,92 @@ int32_t pion_aio_test_stacks_left(int32_t n) { return atomic_exchange(&g_stacks_
 #else
 #define MAPPED(n) ((void)0)
 #endif
+#ifdef __APPLE__
+#define STACK_FLAG 0
+#else
+#define STACK_FLAG MAP_STACK
+#endif
+static char *stack_room(int32_t *n) {
+  char *m;
+  while ((m = mmap(NULL, (size_t)*n * FIBER_STACK, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | STACK_FLAG, -1, 0)) == MAP_FAILED)
+    if (!(*n /= 2)) return NULL;
+#ifndef __APPLE__
+  madvise(m, (size_t)*n * FIBER_STACK, MADV_NOHUGEPAGE); /* else each one could take 2 MiB */
+#endif
+  return m;
+}
+
+#ifdef __linux__
+/* mprotect costs less but needs two mappings per stack. Leave half of the usual 65530 to the rest of the
+ * program. Since Linux 6.13 the kernel can mark the pages themselves, with no split in the mapping. */
+#ifndef MADV_GUARD_INSTALL
+#define MADV_GUARD_INSTALL 102
+#endif
+#define FIRST_STACKS 16000
+_Static_assert(STACKS_AT_ONCE > 0 && STACKS_AT_ONCE <= 64, "one bit per stack");
+static _Atomic int32_t g_protected, g_no_guards;
+
+/* Returning every other stack with munmap would again cut the mapping into as many pieces. Give back
+ * whole areas only. Until then others can take any free place, even after the thread that made it left. */
+typedef struct area {
+  struct area *next, **link; /* on this list while it has room */
+  char *low;
+  int32_t n;
+  uint64_t free;
+} area;
+static area *g_areas;
+static void area_add(area *a) {
+  if ((a->next = g_areas)) a->next->link = &a->next;
+  a->link = &g_areas;
+  g_areas = a;
+}
+static void area_remove(area *a) {
+  *a->link = a->next;
+  if (a->next) a->next->link = a->link;
+}
+static uint64_t area_all(area *a) { return UINT64_MAX >> (64 - a->n); }
+static void area_back(area *a, char *m) {
+  pthread_mutex_lock(&g_area_lock);
+  if (!a->free) area_add(a);
+  a->free |= UINT64_C(1) << ((size_t)(m - a->low) / FIBER_STACK);
+  int gone = a->free == area_all(a);
+  if (gone) area_remove(a);
+  pthread_mutex_unlock(&g_area_lock);
+  if (gone) {
+    if (!munmap(a->low, (size_t)a->n * FIBER_STACK)) { free(a); return; }
+    /* Even taking out a whole area can split a mapping at the limit. Keep it usable in that case. */
+    pthread_mutex_lock(&g_area_lock);
+    area_add(a);
+    pthread_mutex_unlock(&g_area_lock);
+  }
+}
+static char *area_stack(area **from) {
+  if (atomic_load_explicit(&g_no_guards, memory_order_relaxed)) return NULL;
+  pthread_mutex_lock(&g_area_lock);
+  area *a = g_areas;
+  if (!a) {
+    pthread_mutex_unlock(&g_area_lock);
+    if (!(a = malloc(sizeof *a))) return NULL;
+    a->n = STACKS_AT_ONCE;
+    if (!(a->low = stack_room(&a->n))) { free(a); return NULL; }
+    a->free = area_all(a);
+    pthread_mutex_lock(&g_area_lock);
+    area_add(a);
+  }
+  char *m = a->low + (size_t)__builtin_ctzll(a->free) * FIBER_STACK;
+  if (!(a->free &= a->free - 1)) area_remove(a);
+  pthread_mutex_unlock(&g_area_lock);
+  if (madvise(m, FIBER_GUARD, MADV_GUARD_INSTALL)) {
+    if (errno == EINVAL || errno == ENOSYS) atomic_store(&g_no_guards, 1);
+    area_back(a, m);
+    return NULL;
+  }
+  *from = a;
+  return m;
+}
+#endif
+
 static void tid_back(uint32_t tid);
 static void own_drop(fiber *f);
 static void stack_free(stack *k) {
@@ -1000,7 +1092,18 @@ static void stack_free(stack *k) {
 #if defined(__SANITIZE_ADDRESS__)
   __asan_unpoison_memory_region(low, FIBER_STACK); /* it ends in the middle; GCC 11 keeps that for the next `mmap` */
 #endif
+#ifdef __linux__
+  area *a = k->area;
+  if (a) {
+    madvise(low + FIBER_GUARD, FIBER_ROOM, MADV_DONTNEED);
+    area_back(a, low);
+  } else {
+    munmap(low, FIBER_STACK);
+    atomic_fetch_sub_explicit(&g_protected, 1, memory_order_relaxed);
+  }
+#else
   munmap(low, FIBER_STACK);
+#endif
   MAPPED(-1);
 }
 static void stacks_free(stack *k) {
@@ -1069,31 +1172,38 @@ static void stack_put(sched *s, stack *k) {
   s->idle = k;
 }
 static void fiber_main(void);
-#ifdef __APPLE__
-#define STACK_FLAG 0
-#else
-#define STACK_FLAG MAP_STACK
-#endif
 /* A new one. The room for several is taken at once, twice as many each time; what lies there costs nothing yet. */
-static stack *stack_map(sched *s) {
+static char *protected_stack(sched *s) {
   if (!s->nroom) {
     int32_t n = s->nmade < 1 ? 1 : s->nmade < STACKS_AT_ONCE ? s->nmade : STACKS_AT_ONCE;
-    char *m = MAP_FAILED;
-    for (; n > 0 && m == MAP_FAILED; n = m == MAP_FAILED ? n / 2 : n)
-      m = mmap(NULL, (size_t)n * FIBER_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | STACK_FLAG, -1, 0);
-    if (m == MAP_FAILED) return NULL;
-#ifndef __APPLE__
-    madvise(m, (size_t)n * FIBER_STACK, MADV_NOHUGEPAGE); /* else each one could take 2 MiB */
-#endif
-    s->room = m;
+    if (!(s->room = stack_room(&n))) return NULL;
     s->nroom = n;
   }
   char *m = s->room + (size_t)(s->nroom - 1) * FIBER_STACK; /* from above */
   if (mprotect(m, FIBER_GUARD, PROT_NONE)) return NULL;
   s->nroom--;
+#ifdef __linux__
+  atomic_fetch_add_explicit(&g_protected, 1, memory_order_relaxed);
+#endif
+  return m;
+}
+static stack *stack_map(sched *s) {
+#ifdef __linux__
+  area *a = NULL;
+  int first = atomic_load_explicit(&g_protected, memory_order_relaxed) < FIRST_STACKS;
+  char *m = first ? protected_stack(s) : area_stack(&a);
+  if (!m) m = first ? area_stack(&a) : protected_stack(s);
+#else
+  char *m = protected_stack(s);
+#endif
+  if (!m) return NULL;
   s->nmade++;
   MAPPED(1);
   stack *k = (stack *)(void *)(m + FIBER_STACK - ((sizeof(stack) + 63) & ~(size_t)63));
+#ifdef __linux__
+  k->area = a;
+  k->tid = 0;
+#endif
   k->low = m;
   void **top = (void **)(void *)k - 2;
 #ifdef __x86_64__
@@ -1110,6 +1220,23 @@ static stack *stack_map(sched *s) {
 #endif
   return k;
 }
+#if defined(PION_AIO_TESTING) && defined(__linux__)
+/* Try the first stack and the ones after FIRST_STACKS without mapping 144 GB in each test.
+ * An empty scheduler asks for just one ordinary stack and has no room left over. */
+void *pion_aio_test_map(int many, int old, char **low, int *light);
+void pion_aio_test_unmap(void *p);
+void *pion_aio_test_map(int many, int old, char **low, int *light) {
+  sched s = {0};
+  if (many) atomic_fetch_add(&g_protected, FIRST_STACKS);
+  int was = old ? atomic_exchange(&g_no_guards, 1) : 0;
+  stack *k = stack_map(&s);
+  if (old) atomic_store(&g_no_guards, was);
+  if (many) atomic_fetch_sub(&g_protected, FIRST_STACKS);
+  if (k) { *low = k->low; *light = k->area != NULL; }
+  return k;
+}
+void pion_aio_test_unmap(void *p) { stack_free(p); }
+#endif
 static stack *stack_try(sched *s) {
 #ifdef PION_AIO_TESTING
   int32_t left = atomic_load(&g_stacks_left);

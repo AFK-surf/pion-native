@@ -326,6 +326,49 @@ static void no_stacks(void) { for (; pion_aio_test_stacks(0); usleep(1000)) pion
 static int g_order;
 static void in_order(fjob *j) { j->got = ++g_order; }
 static void sleeps_long(fjob *j), waits_until(fjob *j);
+#ifdef __linux__
+void *pion_aio_test_map(int many, int old, char **low, int *light);
+void pion_aio_test_unmap(void *p);
+/* Read the ends of the guard through a pipe. A direct access would end the test program. */
+static void test_fiber_guards(void) {
+  enum { width = 1 << 20, n = 64 };
+  int fd[2], light;
+  CHECK(!pipe(fd));
+  char *probe = mmap(NULL, width, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+  CHECK(probe != MAP_FAILED);
+  int available = !madvise(probe, width, 102); /* MADV_GUARD_INSTALL */
+  CHECK(!munmap(probe, width));
+  char *low[n], *was[n];
+  void *k[n];
+  for (int pass = 0; pass < 3; pass++) { /* first stacks, old kernel, then whatever this kernel has */
+    for (int i = 0; i < n; i++) {
+      k[i] = pion_aio_test_map(pass != 0, pass == 1, &low[i], &light);
+      CHECK(k[i]);
+      IS(light, pass == 2 && available);
+      CHECK(syscall(SYS_write, fd[1], low[i], 1) == -1 && errno == EFAULT);
+      CHECK(syscall(SYS_write, fd[1], low[i] + width - 1, 1) == -1 && errno == EFAULT);
+      low[i][width] = (char)(i + 1);
+      was[i] = low[i];
+    }
+    /* Give back every second one. A hole in a shared area is reusable, with its guard in place. */
+    for (int i = 0; i < n; i += 2) pion_aio_test_unmap(k[i]);
+    for (int i = 0; i < n; i += 2) {
+      k[i] = pion_aio_test_map(pass != 0, pass == 1, &low[i], &light);
+      CHECK(k[i]);
+      IS(light, pass == 2 && available);
+      if (light) CHECK(low[i] == was[i]);
+      CHECK(syscall(SYS_write, fd[1], low[i] + width - 1, 1) == -1 && errno == EFAULT);
+      IS(low[i][width], 0);
+    }
+    for (int i = 0; i < n; i++) {
+      if (i & 1) IS(low[i][width], i + 1);
+      pion_aio_test_unmap(k[i]);
+    }
+  }
+  close(fd[0]);
+  close(fd[1]);
+}
+#endif
 static void test_fiber_stacks(int64_t io) {
   static fjob j[1000];
   IS(pion_aio_group_enter(io), 0);
@@ -2544,6 +2587,9 @@ static void test_fibers(void) {
   for (int i = 0; i < 3; i++) CHECK(!pthread_join(t[i], NULL));
   IS(m.v, of[0].got + of[1].got + of[2].got);
   RUN(test_fiber_memory(io));
+#ifdef __linux__
+  RUN(test_fiber_guards());
+#endif
   RUN(test_fiber_stacks(io));
   RUN(test_fiber_cancel_late(io));
   RUN(test_fiber_held_before(io));

@@ -3185,9 +3185,17 @@ static void test_far(void) {
 #endif
 #define FIBERS 1
 #endif
+/* Slot zero is unused and the Io itself takes one. Opening it reserves no place in advance. */
+static void test_task_limit(void) {
+  IS(pion_aio_open(g_mode, 0), PION_AIO_E_INVALID);
+  IS(pion_aio_open(g_mode, (1 << 20) - 1), PION_AIO_E_INVALID);
+  int64_t io = io_open((1 << 20) - 2);
+  IS(pion_aio_shutdown(io), 0);
+}
 static void test_backend(void) {
   const int mode = g_mode;
   int fds = count_fds(), handles = pion_aio_test_open_handles();
+  RUN(test_task_limit());
   int64_t io = io_open(64), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   CHECK(l > 0);
   RUN(test_direct(io, l));
@@ -3491,6 +3499,9 @@ int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
 #ifdef _WIN32
   leave_out_ws2();
+#endif
+#if defined(__linux__) && defined(FIBERS)
+  CHECK(!pthread_atfork(try_area, NULL, NULL));
 #endif
   pthread_t watcher;
   CHECK(!pthread_create(&watcher, NULL, watch_over, NULL));

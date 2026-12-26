@@ -2578,7 +2578,8 @@ static int64_t io_new(int32_t mode, int32_t tasks, int32_t cores, const char *re
   return h;
 }
 int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
-  if (tasks < 1 || tasks > 32768 || cores < 0 || cores > 1024) return INVALID;
+  /* A task needs a handle. Slot zero and one for the Io itself are already spoken for. */
+  if (tasks < 1 || tasks > SLOTS - 2 || cores < 0 || cores > 1024) return INVALID;
   int32_t e = backend_refuses(backend);
   if (e) return e;
   char why[96] = "";

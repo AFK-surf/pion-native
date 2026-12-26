@@ -18,6 +18,10 @@ import { MEMORY_LIMIT, reserve } from './files.js';
 import { heard } from './mix.js';
 import { Playback } from './playback.js';
 import { mayBreakOff } from './whole.js';
+import { viewAt } from './zoom.js';
+
+// Which piece of the frame is seen when, for a page that shows where a zoom is: with these very numbers the pictures are made.
+export { viewAt };
 
 const MAX_SAMPLES_US = 600e6; // 38 MB of samples
 

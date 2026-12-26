@@ -4,7 +4,7 @@
 import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
 import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, normalizeBridgeChunk, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
 import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
-import { AUDIO_BIT_RATE, audioFilters, jobParts, layered, lengthUs, OTHER_PRIMARIES, outputRate, overlayBox, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, jobParts, jobViews, layered, lengthUs, OTHER_PRIMARIES, outputRate, overlayBox, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US } from './pace.js';
 import { framesOf } from './timeline.js';
 import { mixFor } from './mix.js';
@@ -420,7 +420,9 @@ export class Pump {
         await this.bell.wait();
         continue;
       }
-      const picture = pace ? pace.pick(this.pictures, rest, this.dec?.waiting ?? 0) : this.timeline?.isFull ? null : this.next(rest);
+      // What plays never gets that far ahead of its clock.
+      const isFull = !pace && (this.timeline ?? this.job).isFull;
+      const picture = pace ? pace.pick(this.pictures, rest, this.dec?.waiting ?? 0) : isFull ? null : this.next(rest);
       if (picture !== null) {
         const began = performance.now();
         if (this.timeline) this.timeline.push(picture);
@@ -440,6 +442,7 @@ export class Pump {
         continue;
       }
       let room = await this.move();
+      if (isFull && !this.timeline && !this.job.isFull) continue; // nothing else rings for the pictures that had to wait
       // A decoder that has nothing left to do gives no more by itself.
       if (!room && (this.dec?.waiting ?? 0) === 0) room = pace?.lacksPictures() ?? false;
       if (room && this.pictures.length <= (rest === 'one' ? 0 : (pace ?? this).kept) && (this.dec?.waiting ?? 0) < 12) return;
@@ -1413,7 +1416,7 @@ export function openExport(ff, { inputs, ofPart, joined, stream, edit, size }, o
     {
       parts, joined, video: stream !== null, audio: false, encodeOutside: true,
       width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
-      videoFilters: stream === null ? '' : videoFilters(edit, size), audioFilters: '', ...more,
+      videoFilters: stream === null ? '' : videoFilters(edit, size), views: stream === null ? [] : jobViews(edit, size), audioFilters: '', ...more,
     },
   );
   return { job, parts };

@@ -16,7 +16,7 @@
 // export: pion_ffmpeg_web_reader_seek_video pion_ffmpeg_web_reader_video
 // export: pion_ffmpeg_web_reader_cut pion_ffmpeg_web_reader_bytes
 // export: pion_ffmpeg_web_reader_config pion_ffmpeg_web_reader_scan pion_ffmpeg_web_job_open pion_ffmpeg_web_job_restart
-// export: pion_ffmpeg_web_job_step pion_ffmpeg_web_job_hurry
+// export: pion_ffmpeg_web_job_step pion_ffmpeg_web_job_hurry pion_ffmpeg_web_job_views pion_ffmpeg_web_job_waiting
 // export: pion_ffmpeg_web_job_frame pion_ffmpeg_web_job_push pion_ffmpeg_web_job_push_end
 // export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_push_sound pion_ffmpeg_web_job_packet
 // export: pion_ffmpeg_web_job_audio_packet
@@ -117,7 +117,7 @@ int32_t pion_ffmpeg_web_reader_video(int64_t reader, int64_t cut_end_us, int64_t
 
 #define PION_FFMPEG_JOB_MAX_PARTS 10000
 #define PION_FFMPEG_JOB_MOST_BEFORE_US 60000000 // so far ahead of its input may a part begin: its first picture stands in
-#define PION_FFMPEG_PART_CELLS 10
+#define PION_FFMPEG_PART_CELLS 11
 #define PION_FFMPEG_JOB_MIN_SPEED 62500    // 1/16, in millionths
 #define PION_FFMPEG_JOB_MAX_SPEED 16000000
 #define PION_FFMPEG_JOB_SOUND_RATE 48000 // of what the caller pulls and pushes
@@ -136,6 +136,7 @@ int32_t pion_ffmpeg_web_reader_video(int64_t reader, int64_t cut_end_us, int64_t
 // its height) with 48 kHz stereo sound, of which PION_FFMPEG_JCFG_AUDIO says whether there is any; parts without are silent.
 // The eighth number is a string like the fifth: what the pictures of the part go through after those filters. Those of joined
 // files are BT.709 from there on, so what changes colours belongs there.
+// The eleventh number is one more like the fifth, for the frames of which only a piece is seen, see pion_ffmpeg_web_job_views.
 // An empty output path makes a preview: the caller pulls the pictures and the sound, and there is
 // nothing to finish. It needs PION_FFMPEG_JCFG_ENCODE.
 int64_t pion_ffmpeg_web_job_open(const char *texts, int64_t texts_len, const int64_t *parts, int32_t n_parts,
@@ -145,6 +146,16 @@ int64_t pion_ffmpeg_web_job_open(const char *texts, int64_t texts_len, const int
 // With `near_ok` the key picture ahead of the first part stands in for its first one, which is quicker.
 int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_len, const int64_t *parts,
                                     int32_t n_parts, int32_t near_ok);
+
+// Only a piece is seen of some frames, as large as all of a frame. `views` holds `n` times five numbers, in the order of the frames:
+// from which one on and up to which one, and of the piece the left and the top side and the width, in shares of the frame. These
+// frames are made with the filters that the eleventh number of their part names, of which `view` and `behind` are told the piece, and so one by
+// one: a picture waits until the next one comes, which says in how many it is shown. For that they are counted as the `fps`
+// filter does, with which the filters for all parts have to begin, for pictures that begin `later_us` later.
+// To be called before the first step.
+int32_t pion_ffmpeg_web_job_views(int64_t h, const double *views, int32_t n, int64_t later_us);
+// How many pictures wait for that, or for `pull`, which makes their frames. They are as large as the file has them.
+int32_t pion_ffmpeg_web_job_waiting(int64_t h);
 
 // Reads one packet and does everything FFmpeg can do with it. The caller pulls (when it encodes)
 // before each step, so that no more than a few pictures wait. For PION_FFMPEG_JOB_PACKET, info[7]:
@@ -169,8 +180,9 @@ int32_t pion_ffmpeg_web_job_push_end(int64_t h);
 
 // The next filtered picture for the caller's encoder, yuv420p: 1 with info[8]: planes and strides as
 // above in 0..5, frame number in 6, matrix in 7; 0 when more input is needed; AVERROR_EOF at the end.
-// It stays valid until the next pull.
-int32_t pion_ffmpeg_web_job_pull(int64_t h, int64_t *info);
+// It stays valid until the next pull. `due`: a preview that has no time for every frame needs none before that one; of each picture
+// that waits (see pion_ffmpeg_web_job_views) one is made all the same.
+int32_t pion_ffmpeg_web_job_pull(int64_t h, int64_t due, int64_t *info);
 // The next filtered sound of a preview or with PION_FFMPEG_JCFG_MIX, as `pull`: 1 with info[4]: the 32-bit float samples of the first
 // and of the second channel, how many each has, and the number of channels (as in an export: one stays
 // one, more than two become two), at PION_FFMPEG_JOB_SOUND_RATE. No gap comes between two calls. It stays valid until the next one.

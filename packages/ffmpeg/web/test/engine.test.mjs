@@ -2221,7 +2221,8 @@ test('handles of another kind are no jobs, nor jobs something else', async () =>
       restart: () => c._pion_ffmpeg_web_job_restart(h, p, 1n, p, 1, 0), step: () => c._pion_ffmpeg_web_job_step(h, p),
       frame: () => { ff.heap.set([110, 118, 49, 50, 0], p); return c._pion_ffmpeg_web_job_frame(h, p, 4n, 2, 2, p); }, // nv12
       push: () => c._pion_ffmpeg_web_job_push(h, 0n, 0n, 1, 0, 2, 2),
-      pushEnd: () => c._pion_ffmpeg_web_job_push_end(h), pull: () => c._pion_ffmpeg_web_job_pull(h, p),
+      pushEnd: () => c._pion_ffmpeg_web_job_push_end(h), pull: () => c._pion_ffmpeg_web_job_pull(h, 0n, p),
+      views: () => c._pion_ffmpeg_web_job_views(h, p, 1, 0n), waiting: () => c._pion_ffmpeg_web_job_waiting(h),
       pullSound: () => c._pion_ffmpeg_web_job_pull_sound(h, p), pushSound: () => c._pion_ffmpeg_web_job_push_sound(h, p, 1), packet: () => c._pion_ffmpeg_web_job_packet(h, p, 1n, 0n, 0),
       position: () => c._pion_ffmpeg_web_job_position(h), finish: () => c._pion_ffmpeg_web_job_finish(h), close: () => c._pion_ffmpeg_web_job_close(h),
       readsJob: () => c._pion_ffmpeg_reader_info(job.handle, p, p + 136), scansJob: () => c._pion_ffmpeg_web_reader_scan(job.handle, p),
@@ -2234,7 +2235,7 @@ test('handles of another kind are no jobs, nor jobs something else', async () =>
     out.good = reader.info().streams.length > 0 && job.step() >= 0;
     return out;
   });
-  assert.ok(good && Object.keys(calls).length === 20);
+  assert.ok(good && Object.keys(calls).length === 22);
   for (const [name, code] of Object.entries(calls)) assert.equal(code, -10001, name);
 });
 
@@ -3099,6 +3100,9 @@ const runWithCard = async (f, ...values) => {
   return (await withCard).page.run(f, ...values);
 };
 
+/** From 0.5 s to 2.5 s of a video, there after 0.6 s. */
+const NEARER = { fromUs: 0.5 * S, untilUs: 2.5 * S, x: 0.45, y: 0.1, width: 0.35 };
+
 test('what the graphics card draws looks as FFmpeg makes it, and is never copied', async () => {
   await browserFile();
   const two = { parts: [{ startUs: 0, endUs: 2e6 }, { startUs: 4e6, endUs: 5e6, look: 'warm', zoom: 1.5 }] };
@@ -3111,6 +3115,9 @@ test('what the graphics card draws looks as FFmpeg makes it, and is never copied
     [{ fadeOutUs: 1e5 }, 5.9e6], [{ fadeOutUs: 1e5 }, 5.94e6], [{ fadeInUs: 1e4 }, 0], [{ fadeInUs: 1e4 }, 0.04e6],
     // What the colours make brighter than white is not cut off before it fades.
     [{ brightness: 0.3, fadeInUs: 2e6 }], [{ saturation: 1.5, fadeInUs: 2e6 }], [{ look: 'warm', fadeInUs: 2e6 }],
+    // On the way to a piece of the frame, there, and with all that changes what the frame shows.
+    ...[{}, { rotate: 1, flip: true }, { aspect: 9 / 16, zoom: 1.5, center: { x: 0.2, y: 0.9 } }, { tilt: 12, aspect: 1 }, { look: 'warm', fadeInUs: 2e6 }]
+      .flatMap((more) => [[{ ...more, zooms: [NEARER] }, 0.9e6], [{ ...more, zooms: [NEARER] }, 1.5e6]]),
   ].map(([edit, us = 1.5e6]) => ({ edit, us }));
   const r = await runWithCard(async (cases) => {
     const out = [];
@@ -3274,7 +3281,8 @@ test('HDR without a format is drawn by the graphics card, among other files too,
       const reel = engine.join({ 1: plain, 2: hdr });
       const own = { file: 2, startUs: 0, endUs: 4e5 };
       const parts = [{ file: 1, startUs: 0, endUs: 4e5 }, ...looks.map((look) => ({ ...own, ...look })), { file: 1, startUs: 4e5, endUs: 8e5 }];
-      const edit = { canvas: { width: 640, height: 360, fps: 25 }, parts, fadeOutUs: 2e5 };
+      const zooms = [{ fromUs: 8e5, untilUs: 12e5, x: 0.4, y: 0.3, width: 0.5, easeUs: 1e5 }];
+      const edit = { canvas: { width: 640, height: 360, fps: 25 }, parts, fadeOutUs: 2e5, zooms };
       const read = async (picture) => new Uint8Array(await pixels(picture).arrayBuffer());
       const stills = [];
       for (const us of [2e5, 6e5, 10e5, 14e5, 18e5]) stills.push(await read(await reel.frame(us, { edit })));
@@ -3907,6 +3915,7 @@ test('joined files are drawn on the graphics card as FFmpeg makes them, with the
     [part(2, { fit: 'whole' })], [part(2, { fit: 'whole', look: 'fade' })], [part(1, { fit: 'whole' }), { aspect: 1 }], [part(2, { fit: 'whole', zoom: 1.3, center: { x: 0.3, y: 0.6 } })],
     [part(2, { fit: 'whole', tilt: 9 })], [part(2, { fit: 'whole' }), { rotate: 1 }], [part(1, { fit: 'whole' }), { rotate: 1, flip: true }], [part(2, { fit: 'whole', zoom: 5, center: { x: 0, y: 0.5 } })],
     [part(1, { look: 'warm' })], [part(3, { look: 'film', saturation: 1.6 })],
+    ...[part(1), part(2, { fit: 'whole' }), part(2, { fit: 'whole', tilt: 9 }), part(3, { zoom: 1.3 })].map((one) => [one, { zooms: [{ ...NEARER, easeUs: 1e6 }] }]),
   ].map(([one, more]) => ({ canvas: { width: 640, height: 360, fps: 30 }, parts: [part(3), one], ...more }));
   const r = await runWithCard(async (names, cases) => {
     const engines = ['card', 'ffmpeg'].map((draw) => faulty({ draw }));
@@ -3946,9 +3955,11 @@ test('a blurred picture lies behind one of another shape, the same on the graphi
   await exported('hd-mpeg4.mp4', 'hd.mp4', {});
   const names = ['h264.mp4', 'tall60-h264.mp4', 'hd.mp4', 'pal.mp4', 'hlg.webm'];
   const [lying, standing] = [{ width: 640, height: 360, fps: 25 }, { width: 360, height: 640, fps: 25 }];
+  const seenFrom = (x, y, width) => ({ zooms: [{ fromUs: 0, untilUs: 0.8 * S, x, y, width }] });
   const cases = [
     [lying, 2], [standing, 1], [standing, 3], [standing, 4], [standing, 5], [lying, 2, {}, { rotate: 1, flip: true }], [standing, 1, {}, { rotate: 3 }], [standing, 1, { zoom: 1.5, center: { x: 0.3, y: 0.5 } }],
     [lying, 2, { tilt: 10 }], [standing, 3, { tilt: -10, zoom: 1.2 }], [standing, 3, { look: 'film', saturation: 1.5 }], [standing, 3, { zoom: 4, center: { x: 0.4, y: 0 } }],
+    [lying, 2, {}, seenFrom(0.1, 0.4, 0.6)], [standing, 1, {}, seenFrom(0.2, 0.1, 0.5)], [standing, 3, { tilt: -10 }, { rotate: 2, ...seenFrom(0.3, 0.2, 0.7) }], [standing, 5, {}, seenFrom(0, 0.1, 0.6)],
   ].map(([canvas, file, own, more]) => ({ canvas, parts: [{ file, startUs: 0, endUs: 0.8 * S, fit: 'blur', ...own }], ...more }));
   const r = await runWithCard(async (names, cases) => {
     const read = async (picture) => new Uint8Array(await pixels(picture).arrayBuffer());

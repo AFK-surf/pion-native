@@ -1,7 +1,7 @@
 // The making of what plays: an export's pictures and sound, only that they go to the page and no file.
 
 import { cardFor, Painter } from './card.js';
-import { audioFilters, besideOf, frameNumberAt, frameStartUs, jobParts, layered, oversOf, SOUND_RATE, videoFilters } from './edit.js';
+import { audioFilters, besideOf, frameNumberAt, frameStartUs, jobParts, jobViews, layered, oversOf, SOUND_RATE, videoFilters } from './edit.js';
 import { mixFor } from './mix.js';
 import { AHEAD_US, APART_US, Pace } from './pace.js';
 import { toPicture } from './preview.js';
@@ -44,6 +44,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     parts, joined, video: stream !== null, audio: hasSound, encodeOutside: true,
     width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
     videoFilters: stream === null ? '' : videoFilters(edit, size, { fromNumber }), audioFilters: audioFilters(edit, fromUs),
+    views: stream === null || card !== null ? [] : jobViews(edit, size, fromNumber),
   });
   const pictures = { untilUs: stream === null ? Infinity : fromUs, ended: stream === null, none: true, gap: false };
   const mix = mixFor(ff, sounds.map((one) => ({ ...one, cutShort: false })), edit, hasSound, fromUs); // what is there of them, as of the video
@@ -73,17 +74,18 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
   const pace = stream === null ? null : new Pace({ job, parts, fromUs, playhead, made: { pictures, sound, soundUntil }, hasRoom, lacksPictures, isOutside });
   const say = (what, move) => tell({ ...what, picturesUntilUs: until(pictures, sound), soundUntilUs: until(sound, pictures), held: (saidHeld = pace?.held ?? false) }, move);
 
+  const due = () => (playhead.moving ? frameNumberAt(size, playhead.us) : 0); // no frame before it is of use
   // The next picture, as `job.pull` gives those of the filters.
   const draw = () => {
     if (card.isBusy) return null;
-    const next = halfDone ?? timeline.take(playhead.moving ? frameNumberAt(size, playhead.us) : 0);
+    const next = halfDone ?? timeline.take(due());
     if (next === null) return timeline.isDone ? false : null;
-    const { picture, isNew, part, number, until, light } = next;
+    const { picture, isNew, part, number, until, light, view } = next;
     if (isNew && halfDone === null) {
       painter.load(picture, inputs[parts[part].input].stream);
       picture.close(); // the decoder has only a few
     }
-    const paint = () => painter.paint(edit, parts[part].of, size, light);
+    const paint = () => painter.paint(edit, parts[part].of, size, light, { view });
     const drawn = sides === null ? paint() : sides.draw(number, paint);
     halfDone = drawn === null ? next : null;
     return drawn && { number, until, picture: drawn };
@@ -91,7 +93,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
   let halfDone = null; // what `timeline` gave, while the second picture is not there
   const pull = () => {
     for (;;) {
-      const f = job.pull();
+      const f = job.pull(Math.max(0, due() - fromNumber));
       if (f !== null || sides === null || !job.waits || !sides.join()) return f;
     }
   };

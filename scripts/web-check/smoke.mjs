@@ -1,5 +1,6 @@
-// Cuts a film and puts a caption on it in WebKit, and looks at what comes out with FFmpeg: the length, the number of pictures,
-// and whether each is the one that belongs there. It is the WebKit of macOS in a window of its own, not the Safari app.
+// Cuts a film and puts a caption on it in WebKit, exports two like those of phones, and looks at what comes out with FFmpeg: the
+// length, the number of pictures, and whether each is the one that belongs there. It is the WebKit of macOS in a window of its own,
+// not the Safari app.
 
 import { execFile, spawn } from 'node:child_process';
 import { openSync, readFileSync } from 'node:fs';
@@ -8,16 +9,46 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { gunzipSync } from 'node:zlib';
 
 const run = promisify(execFile);
 const here = fileURLToPath(new URL('.', import.meta.url));
 const [W, H, FPS] = [640, 360, 25];
 const LIMIT_MS = 60_000;
 
-async function pictures(path) {
-  const { stdout } = await run('ffmpeg', ['-v', 'error', '-i', path, '-an', '-fps_mode', 'passthrough', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'], { encoding: 'buffer', maxBuffer: 1 << 28 });
-  return Array.from({ length: stdout.length / (W * H * 3) }, (_, i) => stdout.subarray(i * W * H * 3, (i + 1) * W * H * 3));
+// Two films whose pictures are stored in another order than they are shown, each lighter than the one before: what a decoder gives in
+// a wrong place shows. FFmpeg has no encoder of its own that makes them.
+const FILMS = {
+  // In HEVC (x265), with 60 pictures a second in two layers of time. As in a phone's, only for both layers together it says how far the
+  // two orders are apart.
+  phone: [
+    'H4sIAAAAAAAC/71TT0gUURh/M6O4hpWtq02wxAiuWKikpKeCxURW8FDBJiyCO7tvFgdn3G1mXCyw1k5CF9MMOrWJRUUURd4KSjx1ybrUwYMrBB0jiIxatu+bnXXf7pp06jHfvPf9eb/v3/sIId6YdS',
+    'mhmnGdEJ7gDtStJ052EUJcMUNRCOEMncoW8GIb99TXEP55jc9lp35tHhdD6ynp4Z3PvaBz89x68+DWfDhE7/m3xU8rNSmQ7ue5zf7FqUjtiYUBvhMEB6r4zZbsleuNg6mFJn4JTUASW8kOtC04Ag8g',
+    '+eeD028Donik9uwO1kHAWvUFRy/OLr9m0O5///ih/VyrcxklWx3DP8SlIQYu/Dw4vLE8M3N7bpGFy/T5zg9vlASXaUW4IAOXiSDcIxYu5cA9K4NbteGOsXAV0WVKo2sAuNlXwel3qTWmblWjejyeBL',
+    'WmJ8coKVnCF+hIO+EIfsXFlVqV836y5+IB94llyONwHrHGbZ9CJRr4JXv72dVvGihksy0KtUzYvYpmWsUbiMs7d4VWnaoyHCSdlud+Ch8aCa7ZTMcY1YyCJqlShbW8AHw8IE9QTUEb/r2uTsSwfUnd',
+    'BmXDbKF5nZcaSoxJo27S0KT8mb9hWhENjg2mZVImcGEsGe36Sykw8RAJwB4oWNQNycmopKmRqe7ent0aIeZy8L8KqGc4LgzHuXziX8nv7PY2vBchDX68fq6Oz+XQQEALAT8ozuLNx+nAXTDo7OP4Cm',
+    '3aI8nflMZbg90vqx+4XC4J5fCrmVmCKzX93BvjRQQbti+mKpqdTX1CNhNOakieiGU4ffOtFEI2LbunhRK4nUp4oFSsHOmoSS3EI1J9vSiWEJYrWkRyO4V3bleTUn6nAf9Jb8u9kFG0LCMnTjICustM',
+    'I1HuBWoCOuTwuIs49A7v/gf+cL6S0TjjF6fw9CS1cEp6dMXecTWzEwFTZMiJhMa+LpcKY/cH7rBWYfUFAAA=',
+  ],
+  // In H.264 (x264), and its first six pictures were cut off without encoding it anew: they are still there, with times below 0.
+  trimmed: [
+    'H4sIAAAAAAAC/2NgYFBIK6ksyCzOz2VgYGIA0UBslFiWbJhbYGLIwMDAkVaUmsrAwJiSm5JYAuTrp3a0MJj///d97f1G332todm7wi22nF49xcQ28Pvng7FZWfpH55z8l9qwoLuBqYor8SdQi4DjLJ',
+    'XkB3VMB3n//9uq1SBnABTjdJznVNFaz+DpCOIwzksscapnyHCAcJKzQByQjKTjrAzvFU4CUYof7BkzmT+IMSjOB5sBchq347w2V0Ed7f9wU5aWwDQCOcuzYEYCTVkDMiUaZEoh0JQGqCkGEFNOuYoi',
+    'm/IS2S2vkU35gGZK/L+V0xieNYJNmc+HYsp8XSS3zNeHmyLhONsQZgq7gD1bg6I92JAGBgYW1tz8/DKgmpzcsowUBhTA/AIYB+sZGBlACAEYUVWh8x0Y8AImoLkhJUWJ2UB2TEk22E5mTNOA9jLgtw',
+    'ervQuAOArMVUlNKSkG0jKpOcUlCB2M6xgY+IwhepnO5KZkJgIZCrkp6H63ARnBEHoEzNHNSMkpgsmUZaakIqsMA/LzPRLzUnJSQWqYynMz89KADJGyXLChyM5USYHIyaQUpaYheYOntChHAcJmMi8u',
+    'ScoBsq8XlxSnIKk5DsogOIIC5PEoBg8g7YFTBTqQ+P8fSFoBTXVmTGHg/v+QQTYdSK+56dT700BsgYKCBihiOIAE44OKhT4bGBnYMl4/6Nmk8/fHD5B+4eT8nKK85JwKoF2MEPsEChKLC6CWg7BIUk',
+    'kRNOyFFCCYQaK4BBwvMEcKgZMEUC3Qu8jiILwgGaFWCCLGApXnYkDlw/Qx0UkeLC4DdHMympuh7mSIAcpVIQU3SNwY5E8g5kXCskDMTwJfBhJWyflI9oKKFNvSlBJQWjbNTQXTIKCInG6Bab0osaAg',
+    'BzkNcGQCMwcAjk0j0pEFAAA=',
+  ],
+};
+
+async function pictures(path, size = W * H * 3, ...how) {
+  const { stdout } = await run('ffmpeg', ['-v', 'error', '-i', path, '-an', '-fps_mode', 'passthrough', '-pix_fmt', 'rgb24', ...how, '-f', 'rawvideo', '-'], { encoding: 'buffer', maxBuffer: 1 << 28 });
+  return Array.from({ length: stdout.length / size }, (_, i) => stdout.subarray(i * size, (i + 1) * size));
 }
+
+/** How light each picture is, of 255. */
+const lights = async (path) => (await pictures(path, 1, '-vf', 'scale=1:1:flags=area', '-pix_fmt', 'gray')).map(([light]) => light);
 
 async function seconds(path) {
   const { stdout } = await run('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_name,duration', '-of', 'json', path]);
@@ -52,6 +83,7 @@ export async function smoke(web, dir, open) {
   const raw = join(dir, 'raw.mp4');
   await run('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=${FPS}:d=3`, '-f', 'lavfi', '-i', 'sine=d=3:r=48000', '-c:v', 'mpeg4', '-q:v', '2', '-c:a', 'aac', raw]);
   await writeFile(join(dir, 'smoke.html'), await readFile(join(here, 'smoke.html')));
+  for (const [name, text] of Object.entries(FILMS)) await writeFile(join(dir, `${name}-film.mp4`), gunzipSync(Buffer.from(text.join(''), 'base64')));
   const { serve } = await import(pathToFileURL(join(web, 'serve.mjs')));
   const server = await serve(0, { '/check/': `${dir}/` });
   let child;
@@ -78,7 +110,7 @@ export async function smoke(web, dir, open) {
       });
     });
     if (told.error) throw new Error(told.error);
-    const ms = Math.round((performance.now() - from) / 2);
+    const ms = Math.round((performance.now() - from) / 4);
     const [film, cut, captioned] = await Promise.all(['film', 'cut', 'captioned'].map((name) => pictures(join(dir, `${name}.mp4`))));
     const caption = await readFile(join(dir, 'caption.rgba'));
 
@@ -100,12 +132,24 @@ export async function smoke(web, dir, open) {
       if (box > 10) captions.push(`picture ${i}: ${isOn ? 'the caption' : 'where no caption is to be, it'} is ${box.toFixed(1)} off`);
       if (rest > 6) captions.push(`picture ${i}: beside the caption it is ${rest.toFixed(1)} off`);
     }
+    const [phone, trimmed] = await Promise.all(Object.keys(FILMS).map(async (name) => {
+      const [made, wanted] = await Promise.all([lights(join(dir, `${name}.mp4`)), lights(join(dir, `${name}-film.mp4`))]);
+      return made.length === wanted.length && made.every((light, i) => Math.abs(light - wanted[i]) <= 4) ? [] : [`its pictures are ${made.join(' ')} light, not ${wanted.join(' ')}`];
+    }));
+
+    // What is only cut is not made anew, but for a few pictures at the cuts.
     const byWhom = (name) => {
       const { decodedBy, encodedBy, copied, fellBack } = told[name];
-      const wrong = decodedBy !== 'browser' || (encodedBy !== 'browser' && !copied) || fellBack ? [`decoded by ${decodedBy}, encoded by ${encodedBy}, fell back at ${fellBack}`] : [];
-      return [`decoded by the ${decodedBy}, ${copied ? 'copied' : `encoded by the ${encodedBy}`}`, wrong];
+      const how = copied ? 'copied' : `decoded by ${decodedBy}, encoded by ${encodedBy}`;
+      const isRight = !fellBack && (name === 'cut' ? copied : decodedBy === 'browser' && encodedBy === 'browser');
+      return [how, isRight ? [] : [`${how}, fell back at ${fellBack}`]];
     };
-    return [['cut', 'a film that is only cut', cuts], ['captioned', 'a film with a caption', captions]].map(([key, name, wrong], n) => {
+    return [
+      ['cut', 'a film that is only cut', cuts],
+      ['captioned', 'a film with a caption', captions],
+      ['phone', 'a film with layers of time', phone],
+      ['trimmed', 'a film whose beginning was cut off', trimmed],
+    ].map(([key, name, wrong], n) => {
       const [how, bad] = byWhom(key);
       const all = [...bad, ...wrong];
       return { n, name: `${name} (${how})`, ms, ...(all.length ? { is: 'failed', message: all.slice(0, 4).join('\n') + (all.length > 4 ? `\nand ${all.length - 4} more` : '') } : { is: 'passed' }) };

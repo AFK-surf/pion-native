@@ -1,6 +1,6 @@
 #!/bin/sh
 # Checks FFmpeg in the browser (packages/ffmpeg/web) at one commit, which CI does not: builds the engine, runs its tests in
-# Chrome, on a Mac also cuts and captions a film in WebKit, and ends in one line for the pull request.
+# Chrome, on a Mac also makes a few films in WebKit, and ends in one line for the pull request.
 #
 #   sh scripts/web-check.sh [commit]     HEAD without one; what is not committed is not in it
 #

@@ -83,7 +83,7 @@ async function whole(file, processes) {
 
 async function inWebKit() {
   const from = Date.now();
-  const none = (error) => ({ file: 'WebKit', count: 2, tests: [], troubles: [error.message], seconds: (Date.now() - from) / 1000 });
+  const none = (error) => ({ file: 'WebKit', count: 4, tests: [], troubles: [error.message], seconds: (Date.now() - from) / 1000 });
   try {
     const open = await webkit(dir);
     const tests = await smoke(web, join(dir, 'smoke'), (url) => (webview = open(url)));

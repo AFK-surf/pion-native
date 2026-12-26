@@ -244,13 +244,15 @@ class Media {
   /**
    * The picture `atUs` into the edited video (without an edit: into the file), as an ImageBitmap no
    * larger than the box. A call overtakes the one before it, which then gives null.
+   * `quick`, for while somebody drags the edge of a picture in the picture: that one is the last picture of it made
+   * larger or smaller, not made anew from the film. Ask once without it when they let go.
    */
-  async frame(atUs, { edit = {}, maxWidth = 1280, maxHeight = 1280 } = {}) {
+  async frame(atUs, { edit = {}, maxWidth = 1280, maxHeight = 1280, quick = false } = {}) {
     this.check(true);
     this.asked?.abort();
     const { signal } = (this.asked = new AbortController());
     try {
-      return await this.ask('frame', { atUs, edit: this.given(edit), maxWidth, maxHeight }, { signal });
+      return await this.ask('frame', { atUs, edit: this.given(edit), maxWidth, maxHeight, quick }, { signal });
     } catch (error) {
       if (signal.aborted) return null;
       throw error;

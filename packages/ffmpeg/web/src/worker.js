@@ -26,6 +26,7 @@ let loading = null;
 const open = new Map(); // media -> what works on it: a Preview for each use
 const MOST_JOINED = 4; // Previews of joined files at once: each may hold a decoder
 let joinedOnes = []; // { media, use, reel }, the last used last
+const laid = new Map(); // media, joined ones too -> `Laid`, while the last single picture of it has another one lying on it
 const running = new Map(); // id -> { abort, medias }
 const playheads = new Map(); // playback -> { us, moving, bell }
 
@@ -144,6 +145,20 @@ const sourcesOf = (file) => file.files ?? [file];
 const takenBy = ({ file, edit }) => (file.files && edit?.parts ? file.files.filter(({ number }) => [...edit.parts, ...(edit.over ?? [])].some((part) => part.file === number)) : sourcesOf(file));
 const durations = (file) => (file.files ? Object.fromEntries(file.files.map(({ number, info }) => [number, info.durationUs])) : file.info.durationUs);
 
+/** Of a file, or of those that are joined, the one that `shown` is of. */
+const sourceOf = (file, shown) => sourcesOf(file).find((one) => file.files === undefined || one.number === shown.part.file);
+/** The Preview for that use: among joined files a picture is another one than alone. */
+const useOf = (use, edit) => (edit.canvas === null ? use : `${use} joined`);
+
+/** What all of them give; where one fails, the pictures of the others are closed. */
+async function allOf(pictures) {
+  const made = await Promise.allSettled(pictures);
+  const failed = made.find(({ status }) => status === 'rejected');
+  if (failed === undefined) return made.map(({ value }) => value);
+  for (const { value } of made) value?.close();
+  throw failed.reason;
+}
+
 const letGo = (opening) => opening?.then((p) => p.close(), () => {});
 
 /** Notes that a file is in use by those joined as `reel`, and lets go of the one that was not for longest. */
@@ -161,6 +176,8 @@ function noteJoined(media, use, reel) {
 function closeAlone(media) {
   const m = open.get(media);
   if (!joinedOnes.some((one) => one.media === media)) return;
+  // With a canvas of its own a file is shown as joined ones are, so what lies on it then is not that of the file alone.
+  if (laid.get(media)?.of.use === 'frames over') layOn({ media }, null);
   for (const use of ['frames', 'thumbs']) {
     const opening = m?.[use];
     opening?.then((p) => {
@@ -172,10 +189,67 @@ function closeAlone(media) {
 }
 
 /**
+ * What a picture in the picture was put together from: whoever moves it asks for the same two again and again, and only
+ * where it lies is new. `below` and `above` are `{ key, bitmap }` or null; `above` has `what` too, its key at any size.
+ */
+class Laid {
+  below = null;
+  above = null;
+  joiner = null;
+
+  /** `of`: `{ media, use }` of the Preview that lies on top; `medias`: of all files that it may be made of. */
+  of = null;
+  medias = [];
+
+  keep(which, bitmap, about) {
+    this[which]?.bitmap.close();
+    this[which] = { ...about, bitmap };
+  }
+
+  /** Forgets the pictures, as when the graphics card, which may have held them, has gone. */
+  clear() {
+    for (const which of ['below', 'above']) {
+      this[which]?.bitmap.close();
+      this[which] = null;
+    }
+    this.joiner = null;
+  }
+}
+
+/** Notes what lies on the last single picture of `file`, or null; what lay there before is closed, once nobody asks for it. */
+function layOn(file, of) {
+  const before = laid.get(file.media);
+  const lay = before?.of ?? null;
+  if (of === null) {
+    before?.clear();
+    laid.delete(file.media);
+  } else {
+    if (before === undefined) laid.set(file.media, new Laid());
+    // Every time: files may have been added to joined ones.
+    Object.assign(laid.get(file.media), { of, medias: [file.media, ...sourcesOf(file).map(({ media }) => media)] });
+  }
+  if (lay !== null && !isLaid(lay)) closeResting(lay);
+}
+
+const isLaid = ({ media, use }) => [...laid.values()].some(({ of }) => of.media === media && of.use === use);
+
+/** Closes that Preview, unless somebody still asks for its pictures. */
+function closeResting({ media, use }) {
+  const m = open.get(media);
+  const opening = m?.[use];
+  opening?.then((p) => {
+    if (!p.isResting || m[use] !== opening || isLaid({ media, use })) return;
+    m[use] = undefined;
+    joinedOnes = joinedOnes.filter((one) => one.media !== media || one.use !== use);
+    letGo(opening);
+  }, () => {});
+}
+
+/**
  * The picture `atUs` into the edited video, no larger than the box. One job per file and use, so that a strip of small
  * pictures and the large one do not wait for each other.
  */
-async function picture(file, use, { atUs, edit, maxWidth, maxHeight, near, signal }) {
+async function picture(file, use, { atUs, edit, maxWidth, maxHeight, near, quick = false, signal }) {
   const all = complete(edit, durations(file));
   const sources = sourcesOf(file);
   const { info: { streams, video } } = sources[0];
@@ -185,40 +259,66 @@ async function picture(file, use, { atUs, edit, maxWidth, maxHeight, near, signa
   const of = (what) => single(file, { near, size, signal, ...what });
   const beside = use === 'frames' ? besideAt(all, size, shown.number, ({ file: number }) => sources.find((one) => file.files === undefined || one.number === number).info.durationUs) : null;
   const over = use === 'frames' ? overAt(all, size, shown.number) : null;
-  if (beside === null && over === null) return of({ use, edit: all, shown });
-  // All at once, each by a Preview of its own, or they would undo what the others have ready.
-  const made = await Promise.allSettled([
-    of({ use, edit: all, shown }),
-    beside === null || beside.shown === null ? null : of({ use: 'frames beside', edit: besideEdit(all), shown: beside.shown }),
-    over && of({ use: 'frames over', edit: over.edit, size: over.size, shown: over.shown }),
-  ]);
-  const failed = made.find(({ status }) => status === 'rejected');
-  const [played, other, above] = made.map(({ value = null }) => value);
-  if (failed !== undefined || played === null) {
-    for (const one of [played, other, above]) one?.close();
-    if (failed !== undefined) throw failed.reason;
-    return null;
-  }
-  const joiner = new Joiner(size, canvasSpace(streams[video], all.canvas !== null));
-  let done = played;
-  try {
-    if (beside !== null && (beside.shown === null || other !== null)) {
-      done = joiner.join(done, other, joinOf(beside.enter, shown.number, size, fadedTo(all, size, shown.number)));
+  const top = over && { media: sourceOf(file, over.shown).media, use: useOf('frames over', over.edit) };
+  if (use === 'frames') layOn(file, top);
+  const space = canvasSpace(streams[video], all.canvas !== null);
+  /** What is played there, with what a transition puts beside it. */
+  const below = async () => {
+    if (beside === null) return of({ use, edit: all, shown });
+    // Both at once, each by a Preview of its own, or they would undo what the other has ready.
+    const [played, other] = await allOf([
+      of({ use, edit: all, shown }),
+      beside.shown === null ? null : of({ use: 'frames beside', edit: besideEdit(all), shown: beside.shown }),
+    ]);
+    if (played === null || (beside.shown !== null && other === null)) {
+      other?.close();
+      return played;
     }
-  } catch (error) {
-    above?.close();
-    throw error;
+    return new Joiner(size, space).join(played, other, joinOf(beside.enter, shown.number, size, fadedTo(all, size, shown.number)));
+  };
+  if (over === null) return below();
+  const how = { ...over.how, light: fadedTo(besideEdit(all), size, shown.number) };
+  // Of what lies there only its size makes another picture, not the place, the corners and how much of it is seen.
+  const own = { ...over.shown.part, box: null, radius: null, opacity: null };
+  const what = JSON.stringify([{ ...over.edit, parts: null, canvas: over.edit.canvas !== null, aspect: null }, { ...over.shown, part: own }]);
+  const about = { below: { key: JSON.stringify([{ ...all, over: null }, size, shown]) }, above: { key: JSON.stringify([what, over.edit.canvas, over.edit.aspect, over.size]), what } };
+  const above = () => of({ use: 'frames over', edit: over.edit, size: over.size, shown: over.shown });
+  for (let isAgain = false; ; ) {
+    const kept = laid.get(file.media);
+    // `quick` takes what lies there at another size too, if only its shape is the same, to within the rounding to even pixels.
+    const isLike = (one) => one?.what === what && Math.abs(one.bitmap.width * over.size.height - one.bitmap.height * over.size.width) <= 2 * (one.bitmap.width + one.bitmap.height + over.size.width + over.size.height);
+    const isKept = (which) => kept?.[which]?.key === about[which].key || (quick && which === 'above' && isLike(kept?.above));
+    const made = await allOf([isKept('below') ? undefined : below(), isKept('above') ? undefined : above()]);
+    // Another call may have come meanwhile, with other pictures to keep, or the file may be closed.
+    if (signal.aborted || laid.get(file.media) !== kept || kept === undefined || ['below', 'above'].some((which, i) => made[i] === undefined && !isKept(which))) {
+      for (const one of made) one?.close();
+      signal.throwIfAborted();
+      if (laid.get(file.media) === undefined) layOn(file, top);
+      continue;
+    }
+    if (made[0] === null || made[1] === null) { // nothing to lie on, or nothing that lies there
+      made[1]?.close();
+      return made[0] === undefined ? below() : made[0];
+    }
+    for (const [i, which] of ['below', 'above'].entries()) if (made[i]) kept.keep(which, made[i], about[which]);
+    if (!kept.joiner || kept.joiner.width !== size.width || kept.joiner.height !== size.height || kept.joiner.colorSpace !== space) kept.joiner = new Joiner(size, space, () => kept.clear());
+    try {
+      return kept.joiner.cover(kept.below.bitmap, kept.above.bitmap, how, { keep: true });
+    } catch (error) {
+      kept.clear();
+      if (isAgain) throw error; // the first time a picture or the canvas may have been of before the card went
+      isAgain = true;
+    }
   }
-  return above === null ? done : joiner.cover(done, above, { ...over.how, light: fadedTo(besideEdit(all), size, shown.number) });
 }
 
 /** One picture of one file: `shown` as `shownAt` gives it, for that `use`. */
 function single(file, { use, edit, size, shown, near, signal }) {
-  const source = sourcesOf(file).find((one) => file.files === undefined || one.number === shown.part.file);
+  const source = sourceOf(file, shown);
   const { media } = source;
-  const isBeside = use === 'frames beside' || use === 'frames over';
+  const [isBeside, isOver] = [use === 'frames beside', use === 'frames over'];
   const joined = edit.canvas !== null;
-  if (joined) use += ' joined';
+  use = useOf(use, edit);
   if (!open.has(media)) open.set(media, {});
   const m = open.get(media);
   return outliving(async () => {
@@ -236,8 +336,9 @@ function single(file, { use, edit, size, shown, near, signal }) {
     };
     const opening = (m[use] ??= ffmpeg().then(async (ff) => {
       const preview = await Preview.open(ff, source, { joined, prefer: file.prefer });
-      // Once nobody looks at a transition, or at what lies on a picture, all that was for it goes.
-      return Object.assign(preview, { onRest: isBeside ? letGoOf : () => closeAlone(media) });
+      // Once nobody looks at a transition all that was for it goes, and so does what lies on a picture once none is shown
+      // with it: until then somebody may make it smaller or larger, for which its picture is there.
+      return Object.assign(preview, { onRest: isBeside ? letGoOf : isOver ? () => closeResting({ media, use }) : () => closeAlone(media) });
     }));
     try {
       return await (await opening).picture({ edit, size, shown, near, signal });
@@ -278,6 +379,7 @@ const ops = {
     for (const call of running.values()) {
       if (call.medias.includes(media)) call.abort.abort(new DOMException('The file is closed.', 'AbortError'));
     }
+    for (const [of, { medias }] of laid) if (medias.includes(media)) layOn({ media: of }, null);
     // Of joined ones, what was made of their files for them.
     const made = joinedOnes.filter((one) => one.reel === media).map((one) => [open.get(one.media), one.use]);
     joinedOnes = joinedOnes.filter((one) => one.media !== media && one.reel !== media);
@@ -498,6 +600,7 @@ onmessage = async ({ data: { id, op, ...message } }) => {
     return;
   }
   if (op === 'rest') {
+    for (const media of [...laid.keys()]) layOn({ media }, null);
     for (const m of open.values()) for (const opening of Object.values(m)) opening?.then((p) => p.rest(), () => {});
     return;
   }

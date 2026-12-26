@@ -996,6 +996,27 @@ void pion_whisper_test_sha256(const void *p, int64_t n, int32_t plain, char *hex
     pw_sha_hex(&s, hex65);
 }
 
+int32_t pion_whisper_test_sha256_upper(void) {
+#if defined(PW_SHA_FAST) && defined(__AVX__)
+#define USE_UPPER() __asm__ volatile("vcmptrueps %%ymm15, %%ymm15, %%ymm15" ::: "xmm15")
+#define UPPER_IN_USE() ((int32_t)(_xgetbv(1) >> 2 & 1))
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (pw_sha_has_fast() && __get_cpuid_count(13, 1, &a, &b, &c, &d) && (a & 4) != 0) { // there is _xgetbv(1)
+        uint32_t h[8] = {0};
+        const uint8_t block[64] = {0};
+        USE_UPPER();
+        const int32_t used = UPPER_IN_USE();
+        _mm256_zeroupper();
+        if (used && !UPPER_IN_USE()) { // and it tells one from the other
+            USE_UPPER();
+            pw_sha_fast(h, block, 1);
+            return UPPER_IN_USE();
+        }
+    }
+#endif
+    return -1;
+}
+
 int64_t pion_whisper_test_simplify(const char *in, char *out, int64_t cap) {
     char *clean = clean_text(in, 1);
     const int64_t n = clean != NULL ? (int64_t)strlen(clean) : -1;

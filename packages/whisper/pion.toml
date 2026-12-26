@@ -11,7 +11,7 @@ ioerr = { std = true }
 os = { std = true }
 
 # -O2, since every byte of a model is hashed before the engine gets any, and a model has up to 3 GB. Where a package names
-# no level, `pionc` builds its C with none (`--release`: for size). A Xeon 8573C then took 3.7 s for each 32 MB, not 0.02.
+# no level, `pionc` builds its C with none, which takes four times as long (`--release`: for size).
 [link.linux]
 c_sources = ["native/pion_whisper.c"]
 cc_flags = ["-O2"]

@@ -347,6 +347,8 @@ pub fn NetDriver::apply(
     NetCommand::CloseConnection(handle, code, reason) => {
       self.endpoint.close(now_us, handle, code, reason)
       self.endpoint.flush(now_us)
+      self.conn_streams.remove(handle)
+      self.conn_paths.remove(handle)
       Ok(())
     }
     NetCommand::SetRelays(urls) => self.set_relays(w, now_us, urls)
@@ -485,6 +487,11 @@ pub fn NetDriver::next_timeout_us(self : NetDriver) -> Option[Int64] {
 pub fn NetDriver::close(self : NetDriver, w : World, now_us : Int64) -> Unit {
   if self.closed { return }
   self.closed = true
+  self.endpoint.close_all(now_us, 0UL, "shutdown")
+  self.endpoint.flush(now_us)
+  self.flush_outputs(w, now_us, [])
+  self.conn_streams.clear()
+  self.conn_paths.clear()
   for url in self.relays.keys() {
     if self.relays.get(url) is Some(rc) {
       let _ = rc.close_socket(now_us, false, self.entropy)
@@ -604,7 +611,7 @@ fn NetDriver::flush_outputs(
       seep_quic::Output::Relay(url, dst, payload) => {
         if self.relays.get(url) is Some(rc) {
           let _ = rc.send_datagram(now_us, dst, payload, self.entropy)
-        } else {
+        } else if !self.closed {
           // Lazily open a relay connection if requested by an incoming peer's relay URL.
           if RelayWsConn::new(url, self.secret, self.relay_trust, now_us) is Some(rc) {
             self.relays.set(url, rc)

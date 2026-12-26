@@ -173,6 +173,7 @@ test "seep_p2p silent peer drop emits StreamClosed and allows opposite-direction
   let _ = a.poll(w, now_ms() * 1000L)
 
   // Peer B vanishes silently (no CONNECTION_CLOSE sent).
+  let _ = b1.apply(w, now_ms() * 1000L, NetCommand::SetUdpBlocked(true))
   b1.close(w, now_ms() * 1000L)
 
   // Peer A must report StreamClosed and ConnectionClosed in finite time.
@@ -263,4 +264,128 @@ test "seep_p2p UDP public address probe populates observed addresses" (w : World
   expect(observed, "UDP public address probe populated observed_addrs")
   let _ = probe_sock.close()
   driver.close(w, now_us)
+}
+
+fn verify_graceful_close_restart(w : World, dialer_seed : Int, acceptor_seed : Int, label : String) -> Unit {
+  let mut now_us = now_ms() * 1000L
+  let peer1 = make_driver(w, dialer_seed, now_us, idle_ms=30000L, keep_alive_ms=500L)
+  let peer2_a = make_driver(w, acceptor_seed, now_us, idle_ms=30000L, keep_alive_ms=500L)
+
+  let h_12 = match peer1.connect(w, now_us, peer2_a.addr(), "seep/5") {
+    Ok(h) => h
+    Err(e) => panic(label + " connect: " + e.to_string())
+  }
+  let mut p1_conn = false
+  let mut p2_conn = false
+  let dl1 = now_ms() + 4000L
+  while !(p1_conn && p2_conn) && now_ms() < dl1 {
+    now_us = now_ms() * 1000L
+    for ev in peer1.poll(w, now_us) {
+      if ev is NetEvent::Connected(h, peer, _) && h == h_12 && peer == peer2_a.id() { p1_conn = true }
+    }
+    for ev in peer2_a.poll(w, now_us) {
+      if ev is NetEvent::Connected(_, peer, _) && peer == peer1.id() { p2_conn = true }
+    }
+    sleep_ms(w, 2)
+  }
+  expect(p1_conn && p2_conn, label + ": initial connection established")
+
+  // Graceful close must transmit CONNECTION_CLOSE promptly (well below 30s idle timeout).
+  let close_t0 = now_ms()
+  peer2_a.close(w, now_ms() * 1000L)
+
+  let mut saw_shutdown = false
+  let dl_close = close_t0 + 1500L
+  while !saw_shutdown && now_ms() < dl_close {
+    now_us = now_ms() * 1000L
+    for ev in peer1.poll(w, now_us) {
+      if ev is NetEvent::ConnectionClosed(h, code, reason) && h == h_12 && code == 0UL && reason == "shutdown" {
+        saw_shutdown = true
+      }
+    }
+    sleep_ms(w, 2)
+  }
+  expect(saw_shutdown, label + ": peer1 received immediate ConnectionClosed(0, shutdown) within 1500ms")
+
+  // Immediately restart peer2 on a new ephemeral port with the same identity and dial peer1.
+  now_us = now_ms() * 1000L
+  let peer2_b = make_driver(w, acceptor_seed, now_us, idle_ms=30000L, keep_alive_ms=500L)
+  expect(peer2_b.id() == peer2_a.id(), label + ": restarted peer keeps identity")
+  let h_21 = match peer2_b.connect(w, now_us, peer1.addr(), "seep/5") {
+    Ok(h) => h
+    Err(e) => panic(label + " reconnect: " + e.to_string())
+  }
+
+  let mut p1_reconn = false
+  let mut p2_reconn = false
+  let mut churn_events = 0
+  let dl_reconn = now_ms() + 2500L
+  while !(p1_reconn && p2_reconn) && now_ms() < dl_reconn {
+    now_us = now_ms() * 1000L
+    for ev in peer1.poll(w, now_us) {
+      match ev {
+        NetEvent::Connected(_, peer, _) => if peer == peer2_b.id() { p1_reconn = true }
+        NetEvent::Superseded(_, _) | NetEvent::ConnectionClosed(_, _, _) => churn_events = churn_events + 1
+        _ => ()
+      }
+    }
+    for ev in peer2_b.poll(w, now_us) {
+      match ev {
+        NetEvent::Connected(h, peer, _) => if h == h_21 && peer == peer1.id() { p2_reconn = true }
+        NetEvent::Superseded(_, _) | NetEvent::ConnectionClosed(_, _, _) => churn_events = churn_events + 1
+        _ => ()
+      }
+    }
+    sleep_ms(w, 2)
+  }
+  expect(p1_reconn && p2_reconn, label + ": immediate opposite-direction restart connected on first attempt")
+  expect(churn_events == 0, label + ": zero Superseded/ConnectionClosed churn during reconnect")
+
+  // Exchange stream data cleanly over the new connection.
+  let sid = match peer2_b.open_stream(h_21, true) {
+    Ok(s) => s
+    Err(e) => panic(label + " open_stream: " + e.to_string())
+  }
+  let msg = "after-graceful-close".to_bytes()
+  expect(peer2_b.write_stream(h_21, sid, msg, false).is_ok(), label + ": write stream")
+
+  let mut echoed = false
+  let dl_echo = now_ms() + 2500L
+  while !echoed && now_ms() < dl_echo {
+    now_us = now_ms() * 1000L
+    for ev in peer1.poll(w, now_us) {
+      match ev {
+        NetEvent::StreamData(h, s, data, _) =>
+        if data == msg {
+          expect(peer1.write_stream(h, s, data, false).is_ok(), label + ": echo stream")
+        }
+        NetEvent::Superseded(_, _) | NetEvent::ConnectionClosed(_, _, _) => churn_events = churn_events + 1
+        _ => ()
+      }
+    }
+    for ev in peer2_b.poll(w, now_us) {
+      match ev {
+        NetEvent::StreamData(h, s, data, _) => if h == h_21 && s == sid && data == msg { echoed = true }
+        NetEvent::Superseded(_, _) | NetEvent::ConnectionClosed(_, _, _) => churn_events = churn_events + 1
+        _ => ()
+      }
+    }
+    sleep_ms(w, 2)
+  }
+  expect(echoed, label + ": stream echo succeeded after graceful restart")
+  expect(churn_events == 0, label + ": zero Superseded/ConnectionClosed churn during stream echo")
+  peer1.close(w, now_ms() * 1000L)
+  peer2_b.close(w, now_ms() * 1000L)
+}
+
+test "seep_p2p graceful close sends CONNECTION_CLOSE and allows immediate opposite-direction restart for both key orders" (w : World) {
+  let probe_t = now_ms() * 1000L
+  let d1 = make_driver(w, 31, probe_t)
+  let d2 = make_driver(w, 32, probe_t)
+  let (lo_seed, hi_seed) = if d1.id().to_hex() < d2.id().to_hex() { (31, 32) } else { (32, 31) }
+  d1.close(w, probe_t)
+  d2.close(w, probe_t)
+
+  verify_graceful_close_restart(w, lo_seed, hi_seed, "lo-dials-hi")
+  verify_graceful_close_restart(w, hi_seed, lo_seed, "hi-dials-lo")
 }

@@ -155,6 +155,7 @@ typedef struct attached {
 struct extras {
     bsf_rules_t *marks;
     bsf_rules_t *tags; // stream codec tags (-tag / -vtag / -atag / -stag)
+    struct kf_spec *kf;
     attached_t *files;
     int n;
     int64_t bytes;
@@ -176,6 +177,7 @@ static void extras_free(extras_t **extras) {
         free(x->files);
         bsf_forget(&x->marks);
         bsf_forget(&x->tags);
+        kf_spec_free(&x->kf);
     }
     free(x);
     *extras = NULL;
@@ -493,6 +495,10 @@ int32_t pion_ffmpeg_extras_attach(void *extras, const char *name, int64_t name_l
 int32_t pion_ffmpeg_remux_extras(int64_t h, void *extras) {
     extras_t *x = extras;
     if (x == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    if (kf_has_spec(x)) {
+        extras_free(&x);
         return PION_FFMPEG_E_BAD_ARG;
     }
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_REMUX);

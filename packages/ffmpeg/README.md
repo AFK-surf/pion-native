@@ -822,7 +822,7 @@ let hls = ffmpeg::WriterConfig::{
 let w = ffmpeg::Writer::open("out/film.m3u8", hls)?
 ```
 
-- The folder has to be there. A piece can only begin with a keyframe, so give the encoder their distance.
+- The folder has to be there. A piece can only begin with a keyframe, so give the encoder their distance — or set `keyframes: Keyframes::Every(6_000_000L)`. If `Every` and `hls_time` / `seg_duration` do not divide evenly, FFmpeg's muxer still waits for the next keyframe at or after the segment duration: the muxer sets the minimum length and `Every` decides where cuts can land.
 - **Every piece counts**: one that could not be opened, written or closed (a full disk, say) is an error of the next `write_*` or of `finish`. So is one that is whole but could not be renamed (`hls_flags=temp_file` and others write `<name>.tmp` first), at the latest in `finish`: a playlist gets another chance with each piece. FFmpeg's `hls` and `dash` themselves go on without a word; with their option `ignore_io_errors` that is so here too. Pieces that are there already stay.
 - In pieces of MPEG-TS, use H.264, HEVC or MPEG-2. `mpeg4` needs `hls_segment_type=fmp4`: FFmpeg leaves its headers out of the `.ts` files, and nothing plays them.
 - Reading a playlist, FFmpeg goes on behind a piece that is missing, with a line in its log; only when none can be opened is it an error. And its `dash` reader finds the pieces of a relative path only when that has no folder in it: give the whole path.
@@ -1109,6 +1109,7 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.30.0 | Forced keyframes could only be approximated with a fixed GOP length (`options: [("g", "50")]`) | `VideoConfig.keyframes` (`Keyframes::Every`, `Keyframes::At`, `Keyframes::Source`, default `Keyframes::Auto` in `video_config()`) places true IDR keyframes on the output timeline across `Writer` and `Transcoder` | Nothing if you use `video_config()`. If you build a `VideoConfig` literal by hand, add `keyframes: Keyframes::Auto` |
 | 0.29.0 | To draw text on pictures (`subtitles`, `ass`, `drawtext`) or to encode with x264 or x265, a program had to link the system's FFmpeg or a build of its own, and the errors said so | Both come along ready made, by the line `prebuilt = "text"` or `prebuilt = "gpl"` ([which has what](#which-ffmpeg-comes-along)), and the errors say which line | Nothing. Who wrote `prebuilt = "none"` for these alone can write `"text"` now, or `"gpl"` if the program is GPL |
 | 0.29.0 | On a Windows whose own `tar` cannot read xz, such as Windows Server 2022, the first build ended with an error, or stood still where some other program had put an `xz` into the `PATH` | The archives for Windows are `.tar.gz`, which every `tar` of Windows reads, and there is nothing to install. The download is 3 MB larger | Nothing |
 | 0.29.0 | When only the container said with which matrix the colours of an SDR film are made, and not the stream, as can be with HEVC, pictures were made with the usual one for their height | They are made with the container's; for HEVC that takes FFmpeg 8.1 or later, such as the one that comes along. Colours change a little where the two differ, as for BT.709 below 720 lines | Nothing |

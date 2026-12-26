@@ -98,6 +98,11 @@ fn run(world : World, option : String) -> Result[Unit, ffmpeg::FfmpegError] {
       let audio = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(), encoder: "libmp3lame" }
       ffmpeg::transcode("in.mp4", "out.mkv", video=Some(video), audio=Some(audio))?
     }
+    // -force_key_frames: ffmpeg -i in.mp4 -c:v mpeg4 -b:v 500000 -g 250 -force_key_frames 1,2.5 out.mp4
+    "-force_key_frames" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "mpeg4", bit_rate: 500000L, options: [("g", "250")], keyframes: ffmpeg::Keyframes::At([1000000L, 2500000L]) }
+      ffmpeg::transcode("in.mp4", "out.mp4", video=Some(video))?
+    }
     // -ss: ffmpeg -ss 1.5 -i in.mp4 out.mp4
     "-ss" => ffmpeg::transcode("in.mp4", "out.mp4", start_us=1500000L)?
     // -t: ffmpeg -t 2 -i in.mp4 out.mp4

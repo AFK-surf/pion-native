@@ -81,7 +81,7 @@ The lines are pieces of [one program](e2e/options/src/main.pion), each with its 
 | `-profile` | The profile of the codec | `options: [("profile", "baseline")]` in [`VideoConfig`](API.md#videoconfig) | passed on |
 | `-pass` | Encodes in two passes | `ffmpeg::measure("in.mp4", "two.log", video)`, then the same `video` with `measured: "two.log"` | yes, compared |
 | `-passlogfile` | Where the first pass keeps its numbers | The second argument of [`measure`](API.md#measure) | yes, compared |
-| `-force_key_frames` | Keyframes at the times given | Only at a fixed distance: `("g", "50")` in `options` | not yet (worth it) |
+| `-force_key_frames` | Keyframes at the times given | `keyframes` in [`VideoConfig`](API.md#videoconfig) with [`Keyframes`](API.md#keyframes): `Keyframes::Every`, `Keyframes::At([1000000L, 2500000L])` or `Keyframes::Source` | yes, compared |
 | `-rc_override` | Another quality for some stretches | Encode the stretches apart and join them with [`remux`](API.md#remux) | not yet (not planned) |
 | `-intra_matrix` | Another table of quantizers for MPEG-2 and MPEG-4 | Hardly ever needed | not yet (not planned) |
 | `-inter_matrix` | The same for pictures made from others | Hardly ever needed | not yet (not planned) |

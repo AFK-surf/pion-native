@@ -872,6 +872,16 @@ int32_t pion_ffmpeg_inspect_next_frame_ex(int64_t h, int64_t *info, char *names,
                                           uint8_t **out_side, int64_t *out_side_count);
 int32_t pion_ffmpeg_inspect_close(int64_t h);
 
+// Forced keyframes (-force_key_frames) on Writer / Transcoder video outputs.
+#define PION_FFMPEG_KF_AUTO 0
+#define PION_FFMPEG_KF_EVERY 1
+#define PION_FFMPEG_KF_AT 2
+#define PION_FFMPEG_KF_SOURCE 3
+#define PION_FFMPEG_MAX_KEYFRAMES 65536
+
+int32_t pion_ffmpeg_extras_keyframes(void *extras, int32_t mode, int64_t interval_us, const int64_t *times_us,
+                                     int64_t n_times);
+
 #ifdef __cplusplus
 }
 #endif

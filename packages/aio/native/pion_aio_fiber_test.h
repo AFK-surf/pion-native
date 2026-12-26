@@ -936,6 +936,62 @@ static void test_soft(int64_t io) {
   IS(j.got, 0);
 }
 
+/* Many wait for the same: the one that waits longest gets it, whoever left before, and nobody has to go past the others. */
+#define CROWD 300
+int64_t pion_aio_test_passed(void);
+static _Atomic int64_t g_came;
+static void in_crowd(fjob *j) {
+  int64_t v = -1;
+  if (j->limit) IS(__wrap_pion_chan_recv_timeout(j->in, 1, &v), -1);
+  else IS(__wrap_pion_chan_recv(j->in, &v), 1);
+  j->got = j->limit ? v : g_came++;
+}
+static void to_crowd(fjob *j) { IS(__wrap_pion_chan_send(j->in, j->a), 1); }
+static void test_fiber_crowd(int64_t io) {
+  static fjob j[CROWD];
+  static chan own[CROWD];
+  chan c = CHAN(1);
+  int64_t passed = pion_aio_test_passed(), v;
+  int32_t leaves = 0;
+  g_came = 0;
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < CROWD; i++) {
+    /* The first, the last, one alone in the middle and two in a row leave. */
+    int limit = !i || i == CROWD - 1 || i == 100 || i == 200 || i == 201;
+    leaves += limit;
+    j[i] = (fjob){.f = in_crowd, .io = io, .in = &c, .limit = limit};
+    fgo(&j[i]);
+  }
+  for (int i = 0; i < CROWD; i++)
+    while (j[i].limit && j[i].got != -1) IS(pion_aio_sleep(io, 1), 0);
+  for (int i = leaves; i < CROWD; i++) IS(__wrap_pion_chan_send(&c, i), 1);
+  pion_aio_group_exit();
+  for (int i = 0, n = 0; i < CROWD; i++)
+    if (!j[i].limit) IS(j[i].got, n++);
+  /* The same with those that send. */
+  IS(__wrap_pion_chan_send(&c, -1), 1);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < CROWD; i++) {
+    j[i] = (fjob){.f = to_crowd, .io = io, .in = &c, .a = i};
+    fgo(&j[i]);
+  }
+  IS(pion_aio_sleep(io, 1), 0);
+  for (int i = -1; i < CROWD; i++) { IS(__wrap_pion_chan_recv(&c, &v), 1); IS(v, i); }
+  pion_aio_group_exit();
+  /* Each for one of its own. */
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < CROWD; i++) {
+    own[i] = (chan)CHAN(1);
+    j[i] = (fjob){.f = in_crowd, .io = io, .in = &own[i]};
+    fgo(&j[i]);
+  }
+  IS(pion_aio_sleep(io, 1), 0);
+  for (int i = CROWD; i-- > 0;) IS(__wrap_pion_chan_send(&own[i], i), 1);
+  pion_aio_group_exit();
+  passed = pion_aio_test_passed() - passed;
+  if (passed >= CROWD) fprintf(stderr, "went past %lld that wait for something else\n", (long long)passed);
+  CHECK(passed < CROWD);
+}
 /* The calls for names and datagrams from tasks, where nothing may hold up the others of the thread. */
 static void all_calls(fjob *j) {
   names_calls(j->io);
@@ -1120,6 +1176,7 @@ static void test_fibers(void) {
   test_fiber_fair(io, 300);
   test_fiber_late(io);
   test_fiber_channels(io);
+  test_fiber_crowd(io);
   test_fiber_cancels(io);
 #ifdef __APPLE__
   test_fiber_cancel_in_full(io);

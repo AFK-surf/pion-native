@@ -5,9 +5,11 @@
  * neither the compiler nor the runtime knows of it. A thread that has no such tasks goes on to the real one. On one that has, the real one is only asked
  * what can be answered at once; if it cannot, the task stops and others go on. */
 #define SHARDS 64
+#define QUEUES 64 /* lists in each */
 enum { TO_RECV, TO_SEND, TO_LOCK };
-typedef struct parked {
-  struct parked *next;
+typedef struct parked { /* on the stack of the one that waits */
+  struct parked *next, *before; /* a ring of all that wait for the same: the first one's `before` is the last */
+  struct parked *beside;        /* of the first one: the first one of the next ring */
   const void *at;
   fiber *f; /* NULL: a thread, which waits on `fd` */
   int32_t what, woken, fd;
@@ -18,7 +20,7 @@ typedef struct owned { /* a `Mutex` that somebody has or is about to get, or a s
 } owned;
 typedef struct {
   pthread_mutex_t mu; /* a leaf */
-  parked *first;
+  parked *first[QUEUES];
   owned *owned, *spare;
 } shard;
 static shard g_shards[SHARDS] = {[0 ... SHARDS - 1] = {.mu = PTHREAD_MUTEX_INITIALIZER}};
@@ -95,23 +97,48 @@ static shard *shard_of(const void *at) { return &g_shards[((uintptr_t)at >> 4) *
 /* The stack a thread came with is the same one in a group and outside of it. */
 static const void *who(void) { return t_sched && t_sched->cur != &t_sched->first ? (const void *)t_sched->cur : &t_me; }
 
+#ifdef PION_AIO_TESTING
+static _Atomic int64_t g_passed; /* so many were gone past to find a ring */
+int64_t pion_aio_test_passed(void);
+int64_t pion_aio_test_passed(void) { return atomic_load(&g_passed); }
+#define PASSED() atomic_fetch_add(&g_passed, 1)
+#else
+#define PASSED() ((void)0)
+#endif
+/* With the shard's lock: where the ring of those hangs, or belongs. However many wait for the same, nobody goes past them:
+ * each one lies on another stack, and a thousand steps from one to the next take 0.1 ms. */
+static parked **ring_at(shard *h, const void *at, int32_t what) {
+  parked **r = &h->first[((((uintptr_t)at >> 4) * 0x9E3779B97F4A7C15u >> 52) + (unsigned)what) & (QUEUES - 1)];
+  while (*r && ((*r)->at != at || (*r)->what != what)) {
+    r = &(*r)->beside;
+    PASSED();
+  }
+  return r;
+}
+static void ring_drop(parked **r, parked *p) {
+  atomic_fetch_sub(&g_parked, 1);
+  if (p->next == p) { *r = p->beside; return; }
+  p->before->next = p->next;
+  p->next->before = p->before;
+  if (*r != p) return;
+  p->next->beside = p->beside;
+  *r = p->next;
+}
 static void park_on(shard *h, parked *p, const void *at, int32_t what) { /* with the shard's lock */
-  *p = (parked){.at = at, .f = t_sched ? t_sched->cur : NULL, .what = what, .fd = -1};
-  parked **end = &h->first;
-  while (*end) end = &(*end)->next;
-  *end = p;
+  parked **r = ring_at(h, at, what), *first = *r;
+  *p = (parked){.next = p, .before = p, .at = at, .f = t_sched ? t_sched->cur : NULL, .what = what, .fd = -1};
+  if (first) {
+    p->next = first;
+    p->before = first->before;
+    first->before = first->before->next = p;
+  } else *r = p;
   atomic_fetch_add(&g_parked, 1);
 }
 /* Whether somebody woke it: then it has to use that, or tell the next one. */
 static int park_off(shard *h, parked *p) {
   pthread_mutex_lock(&h->mu);
-  for (parked **at = &h->first; *at; at = &(*at)->next)
-    if (*at == p) {
-      *at = p->next;
-      atomic_fetch_sub(&g_parked, 1);
-      break;
-    }
   int32_t woken = p->woken;
+  if (!woken) ring_drop(ring_at(h, p->at, p->what), p);
   pthread_mutex_unlock(&h->mu);
   if (woken && p->f) sched_posted(t_sched, p->f); /* nothing of this wait may reach the next one */
   return woken;
@@ -120,14 +147,15 @@ static int park_off(shard *h, parked *p) {
 static void wake_first(const void *at, int32_t what, int all) {
   shard *h = shard_of(at);
   pthread_mutex_lock(&h->mu);
-  for (parked **pp = &h->first, *p; (p = *pp);) {
-    if (p->at != at || p->what != what) { pp = &p->next; continue; }
-    *pp = p->next;
-    atomic_fetch_sub(&g_parked, 1);
+  parked **r = ring_at(h, at, what), *p = *r;
+  for (int more = p != NULL; more;) {
+    parked *next = p->next;
+    more = all && next != p;
+    ring_drop(r, p);
     p->woken = 1;
     if (p->f) fiber_wake(p->f);
     else poke(p->fd);
-    if (!all) break;
+    p = next;
   }
   pthread_mutex_unlock(&h->mu);
 }

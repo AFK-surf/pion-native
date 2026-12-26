@@ -89,6 +89,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - What Pion itself waits with comes here by `--wrap` in `pion.toml`: the names there, the `REAL` list and those of `pion_aio_fiber_test.h` are one list, to be checked against `pion_rt.h` whenever the toolchain is raised.
 - A `__real_` name is weak and brings nothing into the program, so only functions of the runtime's `pion_rt.o` may be asked that way (`e2e/least`).
 - The wrappers ask the real function only for what it can answer at once, look again after they are on the list (`park_on`), and pass a wake on that they did not use.
+- Nothing may walk past those that wait for the same: each lies on a stack of its own, so a thousand of them took 0.2 ms for each message of a `Channel`. All that wait for one thing are a ring (`ring_at`), and `test_fiber_crowd` counts who was gone past.
 - The runtime knows a `Mutex`'s owner by its thread, so who has one is written down before it is asked (`mutex_claim`), by every thread while an `Io` with `Fibers` is open (`g_fiber_ios`).
 - `t->fib` is cleared under `io->lock` before a group's fibers go, since a cancel from another thread may come late.
 - A ring that is waited for inside another one must not have DEFER_TASKRUN (`watched` in `ring_open`; `test_fiber_batches`).

@@ -1983,3 +1983,14 @@ test('a picture in the picture lies on the frames that begin while it is there, 
   assert.deepEqual(overAt(edit, size, 30).how, { box: { left: 160, top: 18, width: 128, height: 72 }, radius: 36, opacity: 0.5 });
   assert.equal(picturesStay({ width: 320, height: 180 }, lying([PIECE])), false);
 });
+
+test('both READMEs show the example as it is, and the version that package.json names', () => {
+  const read = (name) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
+  const { name, version } = JSON.parse(read('package.json'));
+  for (const readme of ['README.md', 'README.zh.md'].map(read)) {
+    assert.equal(/^```html\n(.*?)^```$/ms.exec(readme)[1], read('example/index.html'));
+    assert.ok(readme.includes(`/releases/download/ffmpeg_web-v${version}/${name}-${version}.tgz\n`));
+    assert.deepEqual([...new Set(readme.match(/ffmpeg_web-v[\d.]+\d/g))], [`ffmpeg_web-v${version}`]);
+    assert.ok(readme.includes(`ffmpeg-${/^FFMPEG_VERSION=(.*)$/m.exec(read('build.sh'))[1]}.tar.xz`));
+  }
+});

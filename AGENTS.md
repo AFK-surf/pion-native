@@ -80,6 +80,7 @@ scripts/devices-test.sh          # Runs a command with an Xvfb screen and a Puls
 scripts/web-check.sh             # Builds the browser's engine at a commit and runs its tests in Chrome, on a Mac a film in WebKit too (never in CI; web-check/ holds its parts)
 scripts/c-suite.sh               # All packages' C11 tests: -O2 -Werror, ASan+UBSan, TSan, in parallel
 .github/workflows/whisper.yml    # Hears with a real model on Linux, macOS and Windows when `packages/whisper` changes
+.github/workflows/ffmpeg-web.yml # Builds the browser's package, follows its README in Chrome and Safari, and releases a new version of it from `main`
 .github/workflows/ci.yml         # Ubuntu + macOS + Windows CI (<= 60s target, 3m hard cap; Windows runs gpu + sqlite + opus + tcp + aio C tests, the udp poller & multicast C tests, and aio from Pion)
 ```
 

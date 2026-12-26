@@ -190,6 +190,13 @@ link() {
     -sEXPORTED_FUNCTIONS="[$EXPORTS,\"_malloc\",\"_free\"]" -sEXPORTED_RUNTIME_METHODS=FS,HEAPU8,HEAP32,HEAP64 \
     ${LINK_FLAGS:-}
   mv "$BUILD/link-$VARIANT/ffmpeg-core.mjs" "$BUILD/link-$VARIANT/ffmpeg-core.wasm" "$DIST/"
+  # The licences of what is in there: FFmpeg, and what emscripten adds.
+  mkdir -p "$DIST/licenses"
+  E=$BUILD/emsdk/upstream/emscripten
+  cp "$BUILD/ffmpeg-$FFMPEG_VERSION/COPYING.LGPLv2.1" "$DIST/licenses/ffmpeg-LGPL-2.1.txt"
+  cp "$E/LICENSE" "$DIST/licenses/emscripten.txt"
+  cp "$E/system/lib/libc/musl/COPYRIGHT" "$DIST/licenses/musl.txt"
+  cp "$E/system/lib/compiler-rt/LICENSE.TXT" "$DIST/licenses/compiler-rt.txt"
   ls -l "$DIST/ffmpeg-core.mjs" "$DIST/ffmpeg-core.wasm"
 }
 

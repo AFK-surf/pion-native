@@ -4,21 +4,84 @@
 
 把 FFmpeg 编译成 WebAssembly（浏览器能直接运行的二进制程序），再加上一个引擎：打开本地文件、显示画面、剪辑、拼接、调整、导出 MP4 或 GIF 动图。文件不离开用户的设备。引擎不带任何界面，长什么样由网页自己决定。
 
+## 开始
+
+需要 [Node.js](https://nodejs.org) 20 或更高版本：
+
 ```sh
-sh build.sh          # 下载 emscripten 和 FFmpeg（版本固定，核对校验和），生成 dist/
-node serve.mjs       # http://localhost:8080，一个很简单的测试页
-node --test test/*.test.mjs                      # 需要 Chrome、ffmpeg 和 ffprobe
-sh ../../../scripts/web-check.sh                 # 对最近一次提交做同样的检查，只要几分钟；在 Mac 上还会跑 WebKit
-node bench/bench.mjs video.mp4 60 both           # 体积、加载时间、导出时间、内存
-node bench/steps.mjs ../older-web                # 和那个版本相比，导出有没有变慢
+mkdir cutter && cd cutter
+npm install https://github.com/AFK-surf/pion-native/releases/download/ffmpeg_web-v0.1.0/ffmpeg-web-0.1.0.tgz
+cp node_modules/ffmpeg-web/example/index.html .
+node node_modules/ffmpeg-web/serve.mjs .
 ```
 
-网页只需要 `dist/` 和 `src/` 两个文件夹，放在同一个源（协议、域名和端口都相同）下，彼此相邻。
+打开 <http://localhost:8080>，选一个视频，就会看到它的第一张画面。**Play** 播放，**Cut out the middle** 剪掉中间三分之一，**Export MP4** 导出，完成后给出保存的链接。`index.html` 的全部内容就是这些：
+
+```html
+<!doctype html><meta charset="utf-8">
+<input type="file" id="pick" accept="video/*"> <button id="play">Play</button>
+<button id="cut">Cut out the middle</button> <button id="save">Export MP4</button>
+<p id="say">Choose a video.</p> <canvas id="screen"></canvas>
+<script type="module">
+  import { Engine } from './node_modules/ffmpeg-web/src/engine.js';
+  const [pick, play, cut, save, say, screen] = ['pick', 'play', 'cut', 'save', 'say', 'screen'].map((id) => document.getElementById(id));
+  const engine = new Engine();
+  let media, edit;
+  const draw = (picture, atUs, { width, height } = picture) => {
+    Object.assign(screen, { width, height }).getContext('2d').drawImage(picture, 0, 0);
+    picture.close(); // else the memory for pictures runs out
+  };
+  const show = async (...parts) => {
+    edit = { parts };
+    say.textContent = `${(media.lengthUs(edit) / 1e6).toFixed(1)} seconds`;
+    draw(await media.frame(0, { edit, maxWidth: 640 }));
+  };
+  pick.onchange = async () => {
+    media = await engine.open(pick.files[0]);
+    await show({ startUs: 0, endUs: media.durationUs });
+  };
+  play.onclick = () => media.play(edit, { maxWidth: 640, onPicture: draw }).done;
+  cut.onclick = () => show({ startUs: 0, endUs: media.durationUs / 3 }, { startUs: (media.durationUs / 3) * 2, endUs: media.durationUs });
+  save.onclick = async () => {
+    const { file } = await media.export(edit, { onProgress: ({ progress }) => (say.textContent = `${Math.round(progress * 100)} %`) });
+    say.innerHTML = `<a href="${URL.createObjectURL(file)}" download="cut.mp4">Save cut.mp4</a>`;
+  };
+  window.onunhandledrejection = ({ reason }) => (say.textContent = reason.message);
+</script>
+```
+
+要下载的只有这个包，2.8 MB。下载完以后，用脚本照上面的命令跑、选一个视频，大约一秒就看到第一帧（Linux 上的 Chrome，Mac 上的 Chrome 和 Safari 都试过）。访问网页的人要加载 2.6 MB（服务器开了压缩）或 8.2 MB（没开）。
+
+- **这个包**在本仓库的 [release](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg_web-v0.1.0) 里，不在 npm 的仓库里。那里的 `.zip` 内容相同，给不用 npm 的网页：`src/` 和 `dist/` 必须相邻，而且和网页同源（协议、域名和端口都相同）。
+- **在哪里能用**：引擎用到的功能，浏览器只在 `https:` 和 `localhost` 上开放，双击打开的本地文件不行。不需要特殊的响应头（不用 `COOP`、`COEP`）；如果网页设了内容安全策略（CSP），`script-src` 里要有 `'wasm-unsafe-eval'`。
+- **还没有 TypeScript 的类型声明。**
+
+### 配合 Vite
+
+把 `index.html` 里那一行改成 `import { Engine } from 'ffmpeg-web';` 就行，不需要任何配置。
+
+```sh
+npm install --save-dev vite
+npx vite         # http://localhost:5173，代替 serve.mjs
+npx vite build   # 生成到 dist/，放到任何网页服务器上都行
+```
+
+以上用 Vite 8.4 试过。**Vite 7 和更早的版本**在 `npx vite` 下会报 “The worker did not start.”（`build` 出来的没有这个问题），要加一个 `vite.config.mjs`，让它不要改动这个包：
+
+```js
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+  optimizeDeps: { exclude: ['ffmpeg-web'] },
+});
+```
+
+其他打包工具（包括 webpack）没有试过。
 
 ## 用法
 
 ```js
-import { Engine } from './src/engine.js';
+import { Engine } from 'ffmpeg-web';
 
 const engine = new Engine();
 const media = await engine.open(file); // a File or Blob
@@ -84,7 +147,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 
 **在视频上叠图片**，比如标题：`overlays` 是 `[{ image, x, y, width, height, fromUs, untilUs }]`，最多 10,000 个，用于 `plan` 和 `export`。`image` 是一个 `ImageBitmap`，仍然归网页所有；也可以是图片文件（PNG）的 `Blob`，像字幕那样有几百个时，占的内存少得多；位置按画面的比例写（0 到 1，可以伸出边缘，超出的部分剪掉）；时间是剪辑后视频的时间，不包含 `untilUs` 那一刻。都不写，就是从头到尾盖住整个画面。后面的叠在前面的上面。图片的像素数和它盖住的区域正好一样时，会原样放上去，所以网页应该按 `plan` 给的 `width` 和 `height` 来画标题，边缘对齐整数像素；不一样的会放大或缩小。**网页要自己显示同样的图片**，放在 `frame` 和 `play` 的画面上方：这样拖动图片时，不用每一步都重新取画面。视频的淡入淡出不影响它们。完全看不到的图片（在画面外，或者在视频结束后才开始）会略过。
 
-`src/edit.js` 里的 `turned(edit, quarters)` 和 `flipped(edit)` 返回一个新的剪辑，画面按用户看到的样子旋转或翻转，各段的设置也一起处理，可以直接给旋转、翻转按钮用。
+`ffmpeg-web/edit.js` 里的 `turned(edit, quarters)` 和 `flipped(edit)` 返回一个新的剪辑，画面按用户看到的样子旋转或翻转，各段的设置也一起处理，可以直接给旋转、翻转按钮用。
 
 **一个剪辑用几个文件**：`engine.join` 按网页自己选的编号接收 media；在它返回的对象上调用 `add(number, media)` 可以再加一个。每个文件都必须有画面（否则报 `no-picture`）。关闭它不会关闭那些 media；关闭某个 media，会结束正在用它的东西。下面这些字段是给它用的；`canvas` 和 `fit` 对单个文件也能用：
 
@@ -104,7 +167,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `lengthUs` | 0.1 到 3 秒 |
 | `from` | `push` 和 `wipe` 从哪边来：`right`（不写就是它）、`left`、`top`、`bottom`；写在其他几种里不起作用 |
 
-- **视频的总长不变，声音也不变**，声音仍是直接切换。转场以切口为中心，两边各占一半。它在前后两段里各自最多占一半，不够长就自动缩短：`src/edit.js` 里的 `entersOf(edit, { fpsNum, fpsDen })` 会说出每个转场实际占哪些帧，要在界面上画出来时就用它。
+- **视频的总长不变，声音也不变**，声音仍是直接切换。转场以切口为中心，两边各占一半。它在前后两段里各自最多占一半，不够长就自动缩短：`ffmpeg-web/edit.js` 里的 `entersOf(edit, { fpsNum, fpsDen })` 会说出每个转场实际占哪些帧，要在界面上画出来时就用它。
 - **每一帧的另一个画面，取自文件里片段两头之外的内容。** 那边没有内容了，就停在第一张或最后一张。旁边那一段在同一个文件里接着放时，也是这样：一个文件只是切成两段的话，就是切口前的最后一张变成切口后的第一张。
 - 这个切口上两段自己的淡出和淡入（`fadeOutUs`、`fadeInUs`）不起作用，整个视频的淡入淡出照常，转场中间的白色也跟着变暗。
 - `frame`、`play` 和 `export` 都有转场，`thumbnails` 没有。设备太慢、来不及同时做两个画面时，播放会用第二个画面稍早的一张，或者先不显示它，声音不停；导出则每一张都等。有转场的导出不会原样复制（`plan` 会说 `transition`）。
@@ -123,11 +186,11 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 - **视频的总长不变，声音也不变**：超出结尾的部分会被剪掉，盖上去的片段没有声音。两个片段时间重叠会报 `bad-edit`。
 - 它盖在转场上面，导出时加的图片（`overlays`）又盖在它上面。整个视频淡入淡出时它也跟着变暗；整个视频的 `rotate` 和 `flip` 不会转动它。
 - `frame`、`play` 和 `export` 都有它，`thumbnails` 没有。和转场一样，设备太慢、来不及同时做两个画面时，播放会用稍早的一张，或者先不显示，声音不停；导出则每一张都等。有画中画的导出不会原样复制（`plan` 会说 `over`）。
-- 它实际盖住成片的哪些像素，用 `src/edit.js` 里的 `overBox(box, { width, height })` 算。
+- 它实际盖住成片的哪些像素，用 `ffmpeg-web/edit.js` 里的 `overBox(box, { width, height })` 算。
 
 **错误**都是带 `reason` 的 `EngineError`：`cancelled`、`closed`（文件或引擎已经关闭）、`busy`（上一个导出还没完成）、`not-a-video`、`no-decoder`、`no-picture`（文件里没有画面，或者没有一张完整的）、`no-sound`（声音同理）、`bad-edit`、`no-space`、`file-gone`、`incomplete`（见下文）、`out-of-memory`、`failed`。剪辑里如果有表格中没有的字段、数值或类型，就是 `bad-edit`；引擎不会去猜。
 
-**GIF 动图**里的画面和导出成 MP4 时一样，转场和画中画也在，只是没有声音（给了 `sounds` 也不报错，直接不用），放完自动从头再放，一直循环。`longSide` 是长边的像素数，16 到 1080，不写就是 480，不会比剪辑后的视频更大；`fps` 是每秒几张，1 到 50，不写就是 12。`shortSide`、`videoBitRate` 和 `copy` 只用于 MP4，写在这里会报 `bad-edit`；反过来，MP4 也不接受 `longSide` 和 `fps`。这个引擎能做哪些格式，看 `src/engine.js` 里的 `FORMATS`。`encodedBy` 总是 `ffmpeg`，`copied` 总是 false。GIF 有多大，要看画面里动的东西有多少，事先算不准，所以 `plan` 给的 `bytes` 是 null；导出时 `onProgress({ progress, bytes })` 会告诉你已经写了多少。前面将近一半的时间里它是 0：所有画面共用 256 种颜色，FFmpeg 要先看完整个视频选好颜色，才开始写第一张。GIF 的时间以百分之一秒为单位，所以每秒 12 张时，每张停 8 或 9 个单位；误差不会越积越多，总长度最多差百分之一秒。视频短得不够一张画面时，也会有一张。不管视频多长，内存里同时只有一张画面，另外记着每种颜色出现过多少次：前 65,536 种颜色逐一记，之后再出现的，和已有颜色只差最后一位的就算作同一种，所以这份记录再大也就约 120 MB，那得是满屏噪点的视频。画面中途和导出 MP4 时一样要过一道 4:2:0，所以大片纯色的视频，做出来可能比直接用 `ffmpeg` 命令大一成左右。文件写到哪里，和 MP4 一样。
+**GIF 动图**里的画面和导出成 MP4 时一样，转场和画中画也在，只是没有声音（给了 `sounds` 也不报错，直接不用），放完自动从头再放，一直循环。`longSide` 是长边的像素数，16 到 1080，不写就是 480，不会比剪辑后的视频更大；`fps` 是每秒几张，1 到 50，不写就是 12。`shortSide`、`videoBitRate` 和 `copy` 只用于 MP4，写在这里会报 `bad-edit`；反过来，MP4 也不接受 `longSide` 和 `fps`。这个引擎能做哪些格式，看 `ffmpeg-web` 里的 `FORMATS`。`encodedBy` 总是 `ffmpeg`，`copied` 总是 false。GIF 有多大，要看画面里动的东西有多少，事先算不准，所以 `plan` 给的 `bytes` 是 null；导出时 `onProgress({ progress, bytes })` 会告诉你已经写了多少。前面将近一半的时间里它是 0：所有画面共用 256 种颜色，FFmpeg 要先看完整个视频选好颜色，才开始写第一张。GIF 的时间以百分之一秒为单位，所以每秒 12 张时，每张停 8 或 9 个单位；误差不会越积越多，总长度最多差百分之一秒。视频短得不够一张画面时，也会有一张。不管视频多长，内存里同时只有一张画面，另外记着每种颜色出现过多少次：前 65,536 种颜色逐一记，之后再出现的，和已有颜色只差最后一位的就算作同一种，所以这份记录再大也就约 120 MB，那得是满屏噪点的视频。画面中途和导出 MP4 时一样要过一道 4:2:0，所以大片纯色的视频，做出来可能比直接用 `ffmpeg` 命令大一成左右。文件写到哪里，和 MP4 一样。
 
 **后面缺了一截的文件**，比如没下载完的：文件完整时 `media.missing` 是 null，否则是 `{ fromUs, lengthUs }`。
 
@@ -188,6 +251,27 @@ FFmpeg 负责读写封装格式和运行滤镜。只要浏览器做得到，就�
 - 文件的声音里如果有很长一段空白（根本没有数据包），会在内存里一次做出整段静音：30 分钟大约要 1 GB，60 分钟大约 2 GB，再长就可能以 `out-of-memory` 结束。
 - 如果每一段都有淡入淡出（`fadeInUs`、`fadeOutUs`），超过大约 500 段就会失败：每个淡入或淡出是一个滤镜，而滤镜的数量有上限。
 
+## 自己编译
+
+在这个仓库的一份检出里，需要 curl、tar、xz、patch、make 和 Python 3：
+
+```sh
+sh build.sh          # 下载 emscripten 和 FFmpeg（版本固定，核对校验和），生成 dist/
+python3 pack.py out  # 生成 release 里的文件：.tgz、.zip 和校验和
+node serve.mjs       # http://localhost:8080，一个很简单的测试页
+node --test test/*.test.mjs                      # 需要 Chrome、ffmpeg 和 ffprobe
+sh ../../../scripts/web-check.sh                 # 对最近一次提交做同样的检查，只要几分钟；在 Mac 上还会跑 WebKit
+node test/install.mjs video.mp4 --package out/ffmpeg-web-*.tgz   # 在 Chrome 里照“开始”一节做一遍
+node bench/bench.mjs video.mp4 60 both           # 体积、加载时间、导出时间、内存
+node bench/steps.mjs ../older-web                # 和那个版本相比，导出有没有变慢
+```
+
 ## 许可证
 
-`build.sh` 配置 FFmpeg 时没有用 `--enable-gpl`，也没有用外部的库：许可是 LGPL 2.1 或更高版本。网页如果带着 `dist/` 发布，就必须说明自己使用了 LGPL 许可的 FFmpeg，以及源码在哪里。源码是 <https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz>、`patches/` 里的补丁（每个都写明了改动的文件、日期、原因和对应的 FFmpeg 准确版本），以及 `build.sh`。
+这个包自己的代码是 MIT 许可（`LICENSE`）。**`dist/ffmpeg-core.wasm` 里有 FFmpeg，许可是 LGPL 2.1 或更高版本**（`dist/licenses/ffmpeg-LGPL-2.1.txt`）：`build.sh` 配置它时没有用 `--enable-gpl`，也没有用外部的库。`dist/licenses/` 里的其他文件，是 emscripten 加进去的部分的许可。
+
+网页如果带着 `dist/` 发布，就必须说明自己使用了 LGPL 许可的 FFmpeg，附上这份许可的全文，并说明源码在哪里，让任何人都能编译一个改过的 FFmpeg 来替换它：
+
+- FFmpeg 本身：<https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz>，在这个包的 [release](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg_web-v0.1.0) 里也有一份。
+- 改了什么：`patches/`，每个补丁都写明了改动的文件、日期、原因和对应的 FFmpeg 准确版本。
+- `ffmpeg-core.wasm` 的其余部分和编译方法：[发布标签](https://github.com/AFK-surf/pion-native/tree/ffmpeg_web-v0.1.0/packages/ffmpeg/web)下的 `build.sh` 和 `native/`。

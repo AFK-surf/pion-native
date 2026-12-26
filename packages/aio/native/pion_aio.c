@@ -119,8 +119,11 @@ static int32_t g_free = -1, g_used = 1;                          /* slot 0 stays
 #ifdef PION_AIO_TESTING
 static int32_t g_nfree; /* how many there are from `g_free` on */
 #define FREED(n) (g_nfree += (n))
+static int32_t g_sweep_from = 1; /* nothing is open in a slot before it, all that `pion_aio_test_skip_slots` left out */
+#define SWEEP_FROM g_sweep_from
 #else
 #define FREED(n) ((void)0)
+#define SWEEP_FROM 1
 #endif
 static void destroy(slot *s);
 static void close_handle(int64_t h);
@@ -2534,9 +2537,9 @@ int32_t pion_aio_shutdown(int64_t h) {
   mu_unlock(&io->lock);
   mu_lock(&g_table_lock);
   s->over = 1; /* from here on nobody gets a new handle of this Io */
-  int32_t used = g_used;
+  int32_t first = SWEEP_FROM, used = g_used;
   mu_unlock(&g_table_lock);
-  for (int32_t i = 1; atomic_load(&s->has) > 0 && i < used; i++) { /* the table never shrinks, so nobody goes on for nothing */
+  for (int32_t i = first; atomic_load(&s->has) > 0 && i < used; i++) { /* the table never shrinks, so nobody goes on for nothing */
     PASSED();
     const slot *o = slot_at(i);
     uint64_t v = atomic_load(&o->state); /* first: closing checks that the owner was of this generation */
@@ -3627,6 +3630,7 @@ void pion_aio_test_no_thread(void) { atomic_store(&g_no_thread, 1); }
 void pion_aio_test_threads_left(int32_t n) { atomic_store(&g_threads_left, n); }
 void pion_aio_test_full(int32_t full) { atomic_store(&g_full, full); }
 void pion_aio_test_skip_slots(int32_t to) {
+  int open = pion_aio_test_open_handles(); /* then a `shutdown` still has to look for it there */
   mu_lock(&g_table_lock);
   int32_t keep = -1;
   for (int32_t i = g_free; i >= 0; ) {
@@ -3639,6 +3643,7 @@ void pion_aio_test_skip_slots(int32_t to) {
   g_free = -1;
   for (; g_used < to; g_used++) if (!has_slot()) abort();
   g_free = keep;
+  if (!open) g_sweep_from = to;
   mu_unlock(&g_table_lock);
 }
 int32_t pion_aio_test_parked(int64_t io) { return atomic_load(&((io_t *)slot_at(io)->p)->nparked); }

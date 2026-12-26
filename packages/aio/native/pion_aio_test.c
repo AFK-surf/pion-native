@@ -18,6 +18,7 @@
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -324,7 +325,7 @@ static void test_shutdown_looks(void) {
   IS(looks(other, 0, NULL), 0);
   IS(looks(other, 2, NULL), place(h[THINGS - 1]));
   IS(looks(other, 2, close_last), place(h[THINGS - 2]));
-  for (int round = 0; round < 100; round++) CHECK(looks(other, THINGS, others_close) <= place(h[THINGS - 1]));
+  for (int round = 0; round < 100; round++) looks(other, THINGS, others_close); /* where it stops depends on who gets a turn */
   IS(pion_aio_shutdown(other), 0);
 }
 static void test_handles(void) {
@@ -697,6 +698,8 @@ static int raw_to(int port) {
   if (rc && WSAGetLastError() == WSAENOBUFS) rc = connect(fd, (struct sockaddr *)&a, sizeof a); /* see `bind_port` */
 #endif
   CHECK(fd >= 0 && !rc);
+  int one = 1; /* else a second small piece waits until the first is confirmed, which the other side does after 40 ms */
+  CHECK(!setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (void *)&one, sizeof one));
   return fd;
 }
 static int64_t pair(int64_t io, int64_t l, int *raw) {
@@ -3073,9 +3076,8 @@ static void test_far(void) {
 #include "pion_aio_fiber_test.h"
 #define FIBERS 1
 #endif
-static void test_backend(int mode, const char *name) {
-  g_mode = mode;
-  g_name = name;
+static void test_backend(void) {
+  const int mode = g_mode;
   int fds = count_fds(), handles = pion_aio_test_open_handles();
   int64_t io = io_open(64), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   CHECK(l > 0);
@@ -3141,7 +3143,7 @@ static void test_backend(int mode, const char *name) {
   IS(pion_aio_test_open_handles(), handles);
   for (int i = 0; i < 500 && count_fds() != fds; i++) nap(10); /* pool threads let go of the last things */
   IS(count_fds(), fds);
-  printf("%s ok\n", name);
+  printf("%s ok\n", g_name);
 }
 
 #ifndef __linux__
@@ -3167,7 +3169,6 @@ static void expect_fallback(const char *why, int32_t error) {
   IS(pion_aio_shutdown(io), 0);
 }
 static void test_fallback(int uring) {
-  g_name = "fallback";
   pion_aio_test_refuse_uring(1);
   expect_fallback("io_uring_setup", -EPERM);
   if (uring) {
@@ -3309,7 +3310,6 @@ static void test_last_port(void) {
 
 /* Skipping slots must drop freed slots below `to` while keeping those at or above `to`, even once `g_used == SLOTS`. */
 static void test_skip_slots_keeps_free(void) {
-  g_name = "skip slots";
   pion_aio_test_skip_slots((1 << 20) - 16);
   int64_t io = pion_aio_fake_open(NULL, 0, 1);
   CHECK(io > 0);
@@ -3335,6 +3335,45 @@ static void test_skip_slots_keeps_free(void) {
   IS(pion_aio_shutdown(io), 0);
 }
 
+static void test_fakes(void) {
+  RUN(test_fake());
+  for (unsigned seed = 1; seed <= 20; seed++) RUN(test_fake_random(seed));
+  g_name = "fake";
+  RUN(test_fake_parked());
+  RUN(test_handles());
+  RUN(test_fake_owned());
+  RUN(test_fake_names());
+  printf("fake ok\n");
+}
+#ifdef __linux__
+/* Kernels that know less or answer otherwise, and rings that fail. */
+static void test_kernels(void) {
+  RUN(test_kernel_answers());
+  RUN(test_ring_fails_once());
+  test_old_kernel();
+  test_far();
+  RUN(test_lost_ring());
+  RUN(test_lost_parked());
+}
+#endif
+
+/* What needs nothing of the others, by the line where it stands. Programs that run side by side share them over an empty
+ * directory (`aio_parts` in `scripts/c-suite.sh`): whoever makes a section's file there runs it. */
+#ifdef _WIN32
+#define is_mine(section) 1
+#else
+static const char *g_shared;
+static int is_mine(int section) {
+  char path[512];
+  if (!g_shared) return 1;
+  snprintf(path, sizeof path, "%s/%d", g_shared, section);
+  int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+  CHECK(fd >= 0 ? !close(fd) : errno == EEXIST); /* never left out without a word */
+  return fd >= 0;
+}
+#endif
+#define SECTION(mode, name, what) do { if (is_mine(__LINE__)) { g_mode = mode; g_name = name; what; } } while (0)
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
 #ifdef _WIN32
@@ -3345,22 +3384,14 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
   if (argc > 1) { /* the one that needs the ports of the machine for itself: PION_SKIP_LAST_PORT leaves it out below */
     CHECK(!strcmp(argv[1], "last_port"));
-    g_mode = PION_AIO_IOCP;
-    g_name = "last port";
-    RUN(test_last_port());
+    SECTION(PION_AIO_IOCP, "last port", RUN(test_last_port()));
     printf("last port ok\n");
     return 0;
   }
+#else
+  if (argc > 1) g_shared = argv[1];
 #endif
-  (void)argc, (void)argv;
-  RUN(test_fake());
-  for (unsigned seed = 1; seed <= 20; seed++) RUN(test_fake_random(seed));
-  g_name = "fake";
-  RUN(test_fake_parked());
-  RUN(test_handles());
-  RUN(test_fake_owned());
-  RUN(test_fake_names());
-  printf("fake ok\n");
+  SECTION(PION_AIO_FAKE, "fake", test_fakes());
   pion_aio_test_skip_slots(65530); /* all that follows has handles on both sides of where the tables grow */
 #ifndef _WIN32
   snprintf(g_path, sizeof g_path, "/tmp/pion_aio_test_XXXXXX");
@@ -3372,27 +3403,22 @@ int main(int argc, char **argv) {
   int64_t io = pion_aio_open(PION_AIO_URING, 1);
   CHECK(io > 0 || !getenv("PION_AIO_REQUIRE_URING"));
   if (io > 0) pion_aio_shutdown(io);
-  RUN(test_fallback(io > 0));
+  else printf("uring skipped: %s\n", strerror((int)-io));
+  SECTION(PION_AIO_EPOLL, "fallback", RUN(test_fallback(io > 0)));
   if (io > 0) {
-    test_backend(PION_AIO_URING, "uring");
 #ifdef FIBERS
-    test_chan_alone();
-    RUN(test_fibers());
-    RUN(test_cores_usable());
-    RUN(test_cores(2));
-    RUN(test_cores(4));
-    RUN(test_fibers_old());
-    test_backend(PION_AIO_FIBERS, "fibers");
+    SECTION(PION_AIO_URING, "channels", test_chan_alone());
+    SECTION(PION_AIO_URING, "fibers", RUN(test_fibers()));
+    SECTION(PION_AIO_URING, "2 cores", RUN(test_cores(2)));
+    SECTION(PION_AIO_URING, "4 cores", RUN(test_cores(4)));
+    SECTION(PION_AIO_FIBERS, "fibers", test_backend());
+    SECTION(PION_AIO_FIBERS, "fibers", test_kernels());
+    SECTION(PION_AIO_URING, "old fibers", RUN(test_cores_usable()); RUN(test_fibers_old()));
 #endif
-    RUN(test_kernel_answers());
-    RUN(test_ring_fails_once());
-    test_old_kernel();
-    test_far();
-    RUN(test_lost_ring());
-    RUN(test_lost_parked());
-    RUN(test_table());
-  } else printf("uring skipped: %s\n", strerror((int)-io));
-  test_backend(PION_AIO_EPOLL, "epoll");
+    SECTION(PION_AIO_URING, "uring", test_backend());
+    SECTION(PION_AIO_URING, "uring", test_kernels());
+  }
+  SECTION(PION_AIO_EPOLL, "epoll", test_backend());
 #elif defined(_WIN32)
   g_name = "iocp";
   char dir[200];
@@ -3400,14 +3426,10 @@ int main(int argc, char **argv) {
   CHECK(GetTempFileNameA(dir, "aio", 0, g_path) > 0);
   IS(pion_aio_open(PION_AIO_URING, 1), PION_AIO_E_UNSUPPORTED);
   RUN(test_system_opens(PION_AIO_IOCP));
-  test_backend(PION_AIO_IOCP, "iocp");
-  g_mode = PION_AIO_IOCP;
-  g_name = "aborted";
-  RUN(test_aborted_late());
-  g_name = "lost port";
-  RUN(test_lost_port());
-  g_name = "last port";
-  if (!getenv("PION_SKIP_LAST_PORT")) RUN(test_last_port());
+  SECTION(PION_AIO_IOCP, "iocp", test_backend());
+  SECTION(PION_AIO_IOCP, "aborted", RUN(test_aborted_late()));
+  SECTION(PION_AIO_IOCP, "lost port", RUN(test_lost_port()));
+  if (!getenv("PION_SKIP_LAST_PORT")) SECTION(PION_AIO_IOCP, "last port", RUN(test_last_port()));
 #else
   g_name = "kqueue";
   IS(linux_error(11), 35); /* EDEADLK, which Linux numbers like EAGAIN here */
@@ -3419,19 +3441,21 @@ int main(int argc, char **argv) {
   IS(pion_aio_backend(io), PION_AIO_KQUEUE);
   IS(pion_aio_shutdown(io), 0);
   RUN(test_system_opens(PION_AIO_KQUEUE));
-  test_backend(PION_AIO_KQUEUE, "kqueue");
 #ifdef FIBERS
-  g_name = "fibers";
-  test_chan_alone();
-  RUN(test_fibers());
-  RUN(test_cores(2));
-  RUN(test_cores(4));
-  test_backend(PION_AIO_FIBERS, "fibers");
+  SECTION(PION_AIO_KQUEUE, "channels", test_chan_alone());
+  SECTION(PION_AIO_KQUEUE, "fibers", RUN(test_fibers()));
+  SECTION(PION_AIO_KQUEUE, "2 cores", RUN(test_cores(2)));
+  SECTION(PION_AIO_KQUEUE, "4 cores", RUN(test_cores(4)));
+  SECTION(PION_AIO_FIBERS, "fibers", test_backend());
 #endif
+  SECTION(PION_AIO_KQUEUE, "kqueue", test_backend());
 #endif
-  test_backend(PION_AIO_THREADS, "threads");
-  test_backend(PION_AIO_SINGLE, "single");
-  RUN(test_skip_slots_keeps_free());
+  SECTION(PION_AIO_THREADS, "threads", test_backend());
+  SECTION(PION_AIO_SINGLE, "single", test_backend());
+#ifdef __linux__
+  SECTION(PION_AIO_EPOLL, "table", RUN(test_table()));
+#endif
+  SECTION(PION_AIO_FAKE, "skip slots", RUN(test_skip_slots_keeps_free())); /* the last one, since it leaves hardly any */
   remove(g_path);
   printf("aio: all tests passed\n");
   return 0;

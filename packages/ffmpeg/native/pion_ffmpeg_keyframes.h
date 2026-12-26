@@ -136,6 +136,45 @@ static int32_t kf_init_state(struct kf_state **out, const void *extras, const AV
     return 0;
 }
 
+// SVT-AV1 < 3.0 ignores AV_PICTURE_TYPE_I unless svtav1-params includes force-key-frames=1; SVT-AV1 >= 3.0 removed
+// that parameter and honours AV_PICTURE_TYPE_I unconditionally. Probe once at runtime so every FFmpeg/SVT-AV1 pairing works.
+static volatile uint64_t g_kf_svt_param = 0; // 0 = unknown, 1 = needs force-key-frames=1, 2 = native
+
+static int kf_svt_needs_param(const AVCodec *codec) {
+    uint64_t cached = a_load64(&g_kf_svt_param);
+    if (cached != 0) {
+        return cached == 1;
+    }
+    int needs = 0;
+    AVCodecContext *c = avcodec_alloc_context3(codec);
+    if (c != NULL) {
+        c->width = 128;
+        c->height = 96;
+        c->pix_fmt = AV_PIX_FMT_YUV420P;
+        c->time_base = (AVRational){1, 25};
+        c->framerate = (AVRational){25, 1};
+        AVDictionary *d = NULL;
+        (void)av_dict_set(&d, "preset", "8", 0);
+        (void)av_dict_set(&d, "svtav1-params", "force-key-frames=1:lp=1", 0);
+        int rc = WHY(avcodec_open2(c, codec, &d));
+        if (rc >= 0) {
+            needs = 1;
+            feed_svt(c);
+        } else if (strstr(t_why.text, "force-key-frames") == NULL) {
+            // Failed for a non-parameter reason; do not cache a wrong negative.
+            av_dict_free(&d);
+            avcodec_free_context(&c);
+            t_why.text[0] = 0;
+            return 0;
+        }
+        av_dict_free(&d);
+        avcodec_free_context(&c);
+        t_why.text[0] = 0;
+        a_store64(&g_kf_svt_param, needs ? 1u : 2u);
+    }
+    return needs;
+}
+
 // Ensures forced frames become true IDR keyframes (not non-IDR I frames) without overriding caller-supplied options.
 static int32_t kf_prepare_encoder(const AVCodec *codec, const char *options, AVDictionary **more) {
     if (codec == NULL || kf_is_intra_only(codec)) {
@@ -164,6 +203,20 @@ static int32_t kf_prepare_encoder(const AVCodec *codec, const char *options, AVD
             st = rc < 0 ? status_of(rc) : 0;
         } else if (av_opt_find(&cls, "forced_idr", NULL, 0, AV_OPT_SEARCH_FAKE_OBJ) != NULL) {
             int rc = av_dict_set(more, "forced_idr", "1", 0);
+            st = rc < 0 ? status_of(rc) : 0;
+        }
+    }
+    if (st == 0 && is_svt(codec)) {
+        int user_svt = kf_dict_has_param(user, "svtav1-params", "force-key-frames") ||
+                       kf_dict_has_param(*more, "svtav1-params", "force-key-frames");
+        if (!user_svt && kf_svt_needs_param(codec)) {
+            const AVDictionaryEntry *cur = av_dict_get(*more, "svtav1-params", NULL, 0);
+            int rc = 0;
+            if (cur != NULL && cur->value != NULL && cur->value[0] != 0) {
+                rc = av_dict_set(more, "svtav1-params", ":force-key-frames=1", AV_DICT_APPEND);
+            } else {
+                rc = av_dict_set(more, "svtav1-params", "force-key-frames=1", 0);
+            }
             st = rc < 0 ? status_of(rc) : 0;
         }
     }

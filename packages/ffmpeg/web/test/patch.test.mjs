@@ -1070,6 +1070,39 @@ test('0-B-frame stream without VUI bitstream_restriction (VideoToolbox-like) kee
     u(1); ue(); ue(); ue(); ue();
     return ue(); // max_num_reorder_frames
   };
+  // max_num_reorder_frames of every SPS that lies in a keyframe of `path`, null where one does not say it.
+  const saidReorders = async (path) => {
+    const { stdout } = await run('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0', '-show_data', '-show_entries', 'packet=flags,data', '-of', 'json', path,
+    ], { maxBuffer: 1 << 28 });
+    const keyPkts = (JSON.parse(stdout).packets ?? []).filter((p) => String(p.flags || '').includes('K'));
+    assert.ok(keyPkts.length >= 3, `expected >= 3 keyframes in joined output, got ${keyPkts.length}`);
+    const reorders = [];
+    for (let ki = 0; ki < keyPkts.length; ki++) {
+      const hex = String(keyPkts[ki].data || '')
+        .split('\n')
+        .map((line) => {
+          const m = line.match(/^[0-9a-f]+:\s+([0-9a-f ]+?)\s{2}/i);
+          return m ? m[1].replace(/\s+/g, '') : '';
+        })
+        .join('');
+      const pkt = Buffer.from(hex, 'hex');
+      let off = 0;
+      const found = [];
+      while (off + 4 <= pkt.length) {
+        const nl = pkt.readUInt32BE(off);
+        off += 4;
+        if (nl === 0 || off + nl > pkt.length) break;
+        const nt = pkt[off] & 0x1f;
+        if (nt >= 1 && nt <= 5) break;
+        if (nt === 7) found.push(parseSpsReorder(pkt.subarray(off, off + nl)));
+        off += nl;
+      }
+      if (ki === 0) assert.ok(found.length >= 1, 'first joined keyframe must carry a levelled leading SPS');
+      reorders.push(...found);
+    }
+    return reorders;
+  };
   await ffmpeg(
     '-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=${FPS}:d=6`,
     '-f', 'lavfi', '-i', 'aevalsrc=0.2*sin(2*PI*t*660):s=48000:d=6',
@@ -1090,36 +1123,62 @@ test('0-B-frame stream without VUI bitstream_restriction (VideoToolbox-like) kee
     overlaySpecs: [{ color: '#cc3322', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: S, untilUs: 1_800_000 }],
   });
   assert.deepEqual([joined.copied, joined.patch, joined.fellBack], [true, true, null], `joined failed: ${JSON.stringify(joined)}`);
-  const { stdout: pktsOut } = await run('ffprobe', [
-    '-v', 'error', '-select_streams', 'v:0', '-show_data', '-show_entries', 'packet=flags,data', '-of', 'json', joined.path,
-  ], { maxBuffer: 1 << 27 });
-  const keyPkts = (JSON.parse(pktsOut).packets ?? []).filter((p) => String(p.flags || '').includes('K'));
-  assert.ok(keyPkts.length >= 3, `expected >= 3 keyframes in joined output, got ${keyPkts.length}`);
-  const reorders = [];
-  for (let ki = 0; ki < keyPkts.length; ki++) {
-    const kp = keyPkts[ki];
-    const hex = String(kp.data || '')
-      .split('\n')
-      .map((line) => {
-        const m = line.match(/^[0-9a-f]+:\s+([0-9a-f ]+?)\s{2}/i);
-        return m ? m[1].replace(/\s+/g, '') : '';
-      })
-      .join('');
-    const pkt = Buffer.from(hex, 'hex');
-    let off = 0;
-    const found = [];
-    while (off + 4 <= pkt.length) {
-      const nl = pkt.readUInt32BE(off);
-      off += 4;
-      if (nl === 0 || off + nl > pkt.length) break;
-      const nt = pkt[off] & 0x1f;
-      if (nt >= 1 && nt <= 5) break;
-      if (nt === 7) found.push(parseSpsReorder(pkt.subarray(off, off + nl)));
-      off += nl;
-    }
-    if (ki === 0) assert.ok(found.length >= 1, 'first joined keyframe must carry a levelled leading SPS');
-    for (const r of found) reorders.push(r);
-  }
+  const reorders = await saidReorders(joined.path);
   assert.ok(reorders.length >= 3 && reorders.every((r) => r !== null && r >= 1 && r === reorders[0]),
     `joined keyframe SPS max_num_reorder_frames must all match (>= 1), got ${JSON.stringify(reorders)}`);
+
+  // 4. The same join with a clip whose B-frames, two deep, begin late. An MPEG-TS, FLV, Matroska or fragmented MP4 has no
+  // table of all times: FFmpeg guesses the depth from the first few pictures, here 0, and a decoder without hardware drops
+  // every picture that comes later than the SPS says.
+  const lateBFrames = async (name, from, seconds) => {
+    await ffmpeg(
+      '-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=${FPS}:d=${seconds}`,
+      '-f', 'lavfi', '-i', `aevalsrc=0.2*sin(2*PI*t*550):s=48000:d=${seconds}`,
+      '-vf', 'setsar=0,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '22', '-bf', '3',
+      '-x264-params', 'keyint=50:min-keyint=1:scenecut=0:b-adapt=0:b-pyramid=normal',
+      '-force_key_frames', `expr:lt(t,${from})*not(mod(n,2))`, // no room for B-frames before that
+      '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+      '-c:a', 'aac', '-b:a', '128k', '-shortest', at(`${name}-raw.mp4`),
+    );
+    await stripBr(at(`${name}-raw.mp4`), at(`${name}.mp4`));
+  };
+  const containers = {
+    mp4: ['mp4'], ts: ['ts'], flv: ['flv'], mkv: ['mkv'], fragments: ['mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof'],
+  };
+  const joinedIn = async (container, name, seconds) => {
+    const [end, ...how] = containers[container];
+    const files = await Promise.all(['vt-like-nobr', name].map(async (one) => {
+      const copy = `${one}-${container}.${end}`;
+      await ffmpeg('-i', at(`${one}.mp4`), '-c', 'copy', ...how, at(copy));
+      return copy;
+    }));
+    return runJoined(files, {
+      canvas: { width: W, height: H, fps: FPS },
+      parts: [
+        { file: 1, startUs: 0, endUs: 2 * S },
+        { file: 2, startUs: 0, endUs: seconds * S },
+      ],
+    }, { copy: 'auto' });
+  };
+  await lateBFrames('late-b', 1, 5);
+  for (const container of Object.keys(containers)) {
+    const late = await joinedIn(container, 'late-b', 4);
+    // FFmpeg writes no edit list into such fragments: there the pictures begin one and two later than the sound.
+    assert.equal((await rawFrames(late.path)).length, container === 'fragments' ? 147 : 150, `${container}: pictures`);
+    if (container === 'mkv') {
+      // Matroska has no dts, and those that FFmpeg makes up for a depth of 0 are no use: encoded whole.
+      assert.deepEqual([late.copied, late.fellBack], [false, "the input's packets lack the times a copy needs"], `mkv: ${JSON.stringify(late)}`);
+      continue;
+    }
+    assert.deepEqual([late.copied, late.fellBack], [true, null], `${container}: ${JSON.stringify(late)}`);
+    const said = await saidReorders(late.path);
+    assert.ok(said.every((r) => r === 2), `${container}: every SPS must say 2, got ${JSON.stringify(said)}`);
+  }
+
+  // 5. B-frames that begin behind what is read beforehand: a joined copy would already have said less, so it is encoded whole.
+  await lateBFrames('far-b', 25, 28);
+  const far = await joinedIn('ts', 'far-b', 28);
+  assert.deepEqual([far.copied, /further out of order/.test(far.fellBack)], [false, true], `far-b: ${JSON.stringify(far)}`);
+  assert.equal((await rawFrames(far.path)).length, 750, 'far-b: pictures');
 });

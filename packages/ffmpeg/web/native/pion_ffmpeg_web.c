@@ -1753,9 +1753,14 @@ static int shape_next(job_t *j) {
     if (s == NULL || s->end == INT64_MAX) {
         return 0;
     }
-    // In the place of those that are left out the `fps` filter gives the picture before them, all before it is asked for more.
-    j->left_from = s->next;
-    j->left_until = s->next = FFMAX(s->next, FFMIN(j->due, s->end - 1));
+    // In the place of those that are left out the `fps` filter gives the picture before them, or at the very start the one behind
+    // them, once it has one more: so it may not have given all of the last ones yet.
+    const int64_t next = FFMAX(s->next, FFMIN(j->due, s->end - 1));
+    if (next > s->next) {
+        j->left_from = j->n_filtered < j->left_until ? j->left_from : s->next;
+        j->left_until = next;
+    }
+    s->next = next;
     const piece_t *p = piece_from(j, s->next);
     const int is_near = p != NULL && p->first <= s->next;
     const int64_t end = p == NULL ? s->end : FFMIN(s->end, is_near ? p->end : p->first);

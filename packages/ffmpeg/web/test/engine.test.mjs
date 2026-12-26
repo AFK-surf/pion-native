@@ -2076,14 +2076,14 @@ test('where frames come too late, few are made, each of its own moment, and of t
     const stream = reader.info().streams.find(({ kind }) => kind === 'video');
     reader.close();
     const size = { width: 320, height: 180, fpsNum: 25, fpsDen: 1 };
-    return [[null, 0, 8], [ZOOMS, 0, 8], [ZOOMS, 25, 8], [ZOOMS, 0, 1], [ZOOMS, 0, 8, 40, 50]].map(([zooms, fromNumber, slow, first = null, last]) => {
+    return [[null, 0, 8], [ZOOMS, 0, 8], [ZOOMS, 25, 8], [ZOOMS, 0, 1], [ZOOMS, 0, 8, 40, 50], [ZOOMS, 0, 8, null, null, 5]].map(([zooms, fromNumber, slow, first = null, last, late = 0]) => {
       const edit = complete({ zooms }, 4e6);
       const job = ff.openJob(blob, null, {
         ...config, ...size, parts: jobParts(stream, edit, size, { fromUs: fromNumber * 4e4 }), videoFilters: videoFilters(edit, size, { fromNumber }), views: jobViews(edit, size, fromNumber),
       });
       const viewOf = viewsOf(edit, size);
       // Each that is made takes the time of `slow` frames, and those from `first` to `last` wait for whoever joins them with others.
-      let [due, next] = [fromNumber, first];
+      let [due, next] = [fromNumber + late, first]; // the first may be asked for late as well
       const given = [];
       const pull = () => {
         for (let f; (f = job.pull(due - fromNumber)) || job.waits; ) {
@@ -2104,9 +2104,9 @@ test('where frames come too late, few are made, each of its own moment, and of t
       return given;
     });
   }, { ZOOMS: [{ fromUs: 0, untilUs: 4e6, x: 0.75, y: 0, width: 0.25 }] });
-  const [plain, near, later, quick, joined] = all;
+  const [plain, near, later, quick, joined, late] = all;
   // Eight pictures stay for 12 or 13 frames each. Of all that show the same piece one is made, which then is there for each of them.
-  for (const [what, given, from, least, most] of [['plain', plain, 0, 100, 100], ['near', near, 0, 8, 40], ['later', later, 25, 6, 40], ['joined', joined, 0, 8, 40], ['quick', quick, 0, 60, 100]]) {
+  for (const [what, given, from, least, most] of [['plain', plain, 0, 100, 100], ['near', near, 0, 8, 40], ['later', later, 25, 6, 40], ['joined', joined, 0, 8, 40], ['quick', quick, 0, 60, 100], ['late', late, 0, 8, 40]]) {
     const made = given.filter(({ isLeftOut }) => !isLeftOut);
     if (process.env.LOOK) console.log(what, made.map(({ number, due }) => `${number} for ${due}`).join(', '));
     assert.deepEqual(given.map(({ number }) => number), Array.from({ length: 100 - from }, (_, n) => from + n), what);

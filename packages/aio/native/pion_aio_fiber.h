@@ -87,6 +87,17 @@ struct fiber {
   waits_for w;
 #endif
 };
+#define AHEAD 64             /* whoever started so many that have not begun lets them go first: ten thousand that are over soon
+                              * then need the memory of these, and that lies in the cache */
+/* A thread keeps the records and slots of up to AHEAD tasks, enough for the next ones that end without waiting.
+ * Each such slot is closed and has no pins. Only the thread uses n and listed. The list is under g_table_lock.
+ * Either the thread takes a slot back or the table does when full. Whoever gets it in the exchange owns it. */
+typedef struct saved_tasks {
+  struct saved_tasks *next, **link;
+  int n, listed;
+  slot *_Atomic kept[AHEAD];
+} saved_tasks;
+
 struct sched {
   ring r;
   int wake_fd, armed;
@@ -140,7 +151,56 @@ struct sched {
     _Atomic int64_t ns, told, given; /* a round, 0: it has time left; when that was measured; when somebody gave it tasks */
     _Atomic int32_t used;       /* of its time, in 1/1024 */
   } lap;
+  saved_tasks saved;
 };
+static saved_tasks *g_saved; /* under the table's lock */
+static void slots_back(saved_tasks *a, int n) {
+  for (int i = 0; i < n; i++) {
+    slot *s = atomic_exchange(&a->kept[i], NULL);
+    if (!s) continue;
+    free(s->p);
+    s->p = NULL;
+    atomic_store(&s->owner, 0);
+    s->next_free = g_free;
+    g_free = s->at;
+    FREED(1);
+  }
+}
+static int slots_find(void) {
+  for (saved_tasks *a = g_saved; a && g_free < 0; a = a->next) slots_back(a, AHEAD);
+  return g_free >= 0;
+}
+
+static slot *task_take(saved_tasks *a) {
+  while (a->n) {
+    slot *s = atomic_exchange_explicit(&a->kept[--a->n], NULL, memory_order_acquire);
+    if (s) return s;
+  }
+  return NULL;
+}
+static void task_keep(saved_tasks *a, slot *s) {
+  if (!a->listed) {
+    a->listed = 1;
+    mu_lock(&g_table_lock);
+    a->link = &g_saved;
+    if ((a->next = g_saved)) a->next->link = &a->next;
+    g_saved = a;
+    mu_unlock(&g_table_lock);
+  }
+  atomic_store_explicit(&a->kept[a->n++], s, memory_order_release);
+}
+static void tasks_back(saved_tasks *a) {
+  if (!a->listed) return;
+  a->listed = 0;
+  mu_lock(&g_table_lock);
+  slots_back(a, a->n);
+  a->n = 0;
+  *a->link = a->next;
+  if (a->next) a->next->link = a->link;
+  a->link = NULL;
+  mu_unlock(&g_table_lock);
+}
+
 /* Of Pion's runtime. One that does not have them yet gets these, and then no task moves. */
 extern uint64_t pion_rc_new_tid(void);
 extern void pion_rc_set_tid(uint64_t tid);
@@ -165,8 +225,6 @@ static uint64_t own_get(struct fiber *f, uint32_t *of, uint64_t (*init)(void), i
 #define TIDY_NEXT 10000000   /* some every so often, */
 #define TIDY_MOST 128        /* since each takes a microsecond or more */
 #define SPARE 1024           /* so many of the small parts of a task are kept */
-#define AHEAD 64             /* whoever started so many that have not begun lets them go first: ten thousand that are over soon
-                              * then need the memory of these, and that lies in the cache */
 #define STARVED 10000000     /* ns until a task tries again to get a stack */
 #define ONLY_TIME 2
 #define UD_BELL 1 /* 0: nobody asks; else the fiber */
@@ -353,6 +411,7 @@ static void sched_ask(sched *s, int64_t wait) {
   if (s->starved) {
     if (wait == FOREVER || wait > STARVED) wait = s->idle ? 0 : STARVED;
   } else if (s->nidle && atomic_load(&g_starved)) stacks_share(s);
+  if (wait) tasks_back(&s->saved);
   fp_check(s);
   ring_ask(s, wait);
   starved_next(s);
@@ -1004,6 +1063,7 @@ static int idler_new(sched *s) {
   return 1;
 }
 static void idler_leave(sched *s) {
+  tasks_back(&s->saved);
   fp_check(s); /* a short group may never have asked the ring */
   stack *k = s->idler.stack;
   pthread_mutex_lock(&g_watch_lock);
@@ -1096,8 +1156,8 @@ static void fiber_give(fiber *f, task *t) {
   f->since = t->in->at != NULL; /* 1, long ago: nothing is known of it yet */
   t->fib = f;
 }
-/* It begins when the caller waits next, or somewhere else before that. Where it can only begin on this thread, the counts
- * of its closure stay this thread's own. */
+/* It begins when the caller waits next, or somewhere else before that. Even on this thread, a task of another Io
+ * with several cores has counts of its own. */
 static void fiber_start(fiber *f, void *run, void *closure, int waits) {
   f->run = (void (*)(void *))(uintptr_t)run;
   f->closure = closure;
@@ -1108,8 +1168,9 @@ static void fiber_start(fiber *f, void *run, void *closure, int waits) {
     if (fresh_add(f->of->in->at, f, waits) >= AHEAD) fiber_turn();
     return;
   }
-  pion_rc_inc(closure);
   sched *s = f->on;
+  if (s->as) pion_rc_freeze(closure); /* the caller's own counts, the new task uses the thread's */
+  pion_rc_inc(closure);
   busy_add(s, 1);
   fiber_ready(f);
   if (++s->nahead >= AHEAD) fiber_turn();

@@ -114,7 +114,7 @@ pub enum Backend {
   /// The calling thread alone: nothing runs in the background.
   Single
   /// An experiment, on Linux and macOS (x86-64 and arm64): tasks that are no threads, and io_uring or a kqueue for direct calls too. Read what the README says of it first.
-  /// C code that changes how numbers are rounded must put it back before it waits or returns, or other tasks on the thread may use the wrong rounding until the thread checks for work and puts it back.
+  /// Each task uses the rounding mode of the thread it runs on. C code that changes how numbers are rounded must put it back before it waits or returns, or other tasks on the thread may use the wrong rounding until the thread checks for work and puts it back.
   Fibers
   /// `Fake`. `Io::info` tells it; only `Fake::new` opens one.
   Scripted

@@ -1035,6 +1035,7 @@ struct batch {
   int32_t woken, sleeping;
 #else
   pthread_t thread;
+  struct fiber *keeps; /* the task that made it stays at its thread while the batch is open */
 #endif
   /* `nops` buffers, and `nops` operations without one: so whoever holds a buffer can always start something with it. */
   int32_t nops, nslots, nplain, buf_size, nfree_bufs, timers, pending;
@@ -2306,10 +2307,14 @@ static void destroy(slot *s) {
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_post_gap; /* so many us pass between a wake on the list and its signal */
 void pion_aio_test_post_gap(int32_t us) { atomic_store(&g_post_gap, us); }
+#define POST_GAP() (atomic_load(&g_post_gap) ? (void)usleep((useconds_t)atomic_load(&g_post_gap)) : (void)0)
+#else
+#define POST_GAP() ((void)0)
 #endif
 #include "pion_aio_fiber.h"
 #include "pion_aio_cores.h"
 #include "pion_aio_waits.h"
+#include "pion_aio_move.h"
 #include "pion_aio_chan.h"
 #endif
 
@@ -2538,6 +2543,13 @@ void pion_aio_blocking(void *run, const void *cell) {
   }
 #endif
   ((void (*)(void *))(uintptr_t)run)(closure);
+}
+void pion_aio_stay(int32_t more) {
+#ifdef FIBERS
+  if (t_sched) t_sched->cur->stays += more;
+#else
+  (void)more;
+#endif
 }
 int32_t pion_aio_group_enter(int64_t h) {
   slot *s = pin(h, K_IO);
@@ -2906,9 +2918,15 @@ int32_t pion_aio_sleep(int64_t h, int64_t ms) {
     /* A thread that is no task has nothing to wake it when the Io closes: it looks now and then. */
     int64_t end = deadline_of(ms);
     task *t = task_in(h);
+#ifdef FIBERS
+    int fib = t && t_sched;
+#else
+#define fib 0
+#define fiber_nap(...) 0
+#endif
     do {
       int64_t slice = t ? FOREVER : now_ns() + 50000000;
-      r = rest(io, t, end < slice ? end : slice);
+      r = fib ? fiber_nap(io, t, end) : rest(io, t, end < slice ? end : slice);
     } while (r == TIMED_OUT && end != 0 && now_ns() < end);
     if (r == TIMED_OUT) r = 0;
   }
@@ -3152,6 +3170,9 @@ int64_t pion_aio_batch_open(int64_t h, int32_t ops, int32_t buf_size) {
       b->next = io->batches;
       if (b->next) b->next->prev = b;
       io->batches = b;
+#ifdef FIBERS
+      if (t_sched) (b->keeps = t_sched->cur)->stays++; /* a batch is its thread's */
+#endif
     }
     mu_unlock(&io->lock);
   }
@@ -3419,6 +3440,9 @@ void pion_aio_batch_close(int64_t h) {
   else io->batches = b->next;
   if (b->next) b->next->prev = b->prev;
   mu_unlock(&io->lock);
+#ifdef FIBERS
+  if (t_sched && b->keeps == t_sched->cur) b->keeps->stays--;
+#endif
   close_handle(h);
   /* With something still under way the kernel may write into the buffers: this pin stays for ever, and them with it. */
   if (b->pending == 0) unpin(s);

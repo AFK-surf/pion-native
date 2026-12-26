@@ -101,8 +101,8 @@ static int32_t fiber_stop(sched *s, int64_t deadline) {
   fiber_park(s);
   return me->res;
 }
-static int32_t fiber_sleep(int64_t deadline) { return fiber_stop(t_sched, deadline); }
-static int32_t fiber_poll(int fd, short events, int bell, int64_t deadline) {
+static AWAY int32_t fiber_sleep(int64_t deadline) { return fiber_stop(t_sched, deadline); }
+static AWAY int32_t fiber_poll(int fd, short events, int bell, int64_t deadline) {
   sched *s = t_sched;
   ring *r = &s->r;
   fiber *me = s->cur;

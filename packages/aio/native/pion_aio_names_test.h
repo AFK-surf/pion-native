@@ -141,10 +141,12 @@ static void names_calls(int64_t io) {
   IS(on_path(io, PION_AIO_DELETE_DIR, base, "", NULL), 0);
   IS(kind_at(io, base, 1), -ENOENT);
 
-  char huge[4097] = {0}; /* not one for all: two tasks may be here at the same time, on two threads */
-  memset(huge, 'x', sizeof huge - 1);
+  char *huge = calloc(1, 4097); /* a stack here may be small, and others do the same at once */
+  CHECK(huge);
+  memset(huge, 'x', 4096);
   IS(on_path(io, PION_AIO_MAKE_DIR, huge, "", NULL), -ENAMETOOLONG);
   IS(on_path(io, PION_AIO_RENAME, base, huge, NULL), -ENAMETOOLONG);
+  free(huge);
   IS(on_path(io, PION_AIO_MAKE_DIR, "", "", NULL), PION_AIO_E_INVALID);
   IS(on_path(io, PION_AIO_RENAME, base, "", NULL), PION_AIO_E_INVALID);
   IS(pion_aio_path(io, PION_AIO_DELETE_FILE, "a\0b", 3, "", 0, 0, NULL), PION_AIO_E_INVALID);

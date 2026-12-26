@@ -45,7 +45,8 @@ CHANNELS(OWN)
   REAL(void, mutex_set_and_unlock, void *, int64_t) \
   REAL(void, mutex_unlock, void *) \
   REAL(void, scope_spawn, void *, void (*)(void *), void *) \
-  REAL(void, scope_end, void *)
+  REAL(void, scope_end, void *) \
+  REAL(uint64_t, tl_get, uint32_t *, uint64_t (*)(void), int32_t)
 #if !defined(__APPLE__) || defined(PION_AIO_TESTING)
 /* Weak: a program linked without the flags has none, and gets no `Fibers`. A weak name brings no member of the runtime's
  * library into the program, so only those of `pion_rt.o` may be here, which is always in it. `pion_sleep_ms` is not. */
@@ -101,6 +102,24 @@ __attribute__((constructor)) static void waits_lead(void) {
 }
 #endif
 
+/* Its waits are short, so whoever wakes it takes it along (`fiber_pull`), if it sleeps. */
+static int may_come(const fiber *me) { return me->quick && me->as && !me->stays && !t_group; }
+/* Waits until another task or thread wakes this one, or, with `soft`, a cancel; it may come back on another thread. */
+static void waits_now(fiber *me) {
+  if (!me->since) return;
+  me->quick = now_ns() - me->since < QUICK_NS;
+  me->since = 0;
+}
+static AWAY void fiber_wait(fiber *me, int soft) {
+  waits_now(me);
+  me->g = t_group;
+  me->roams = 2;
+  if (soft) me->in_ring = ONLY_TIME;
+  fiber_park(atomic_load(&me->on));
+  me->roams = 0;
+  if (me->since < 0) me->since = now_ns();
+  atomic_store_explicit(&me->loose, 0, memory_order_relaxed); /* a wake may have come before it was `left` */
+}
 static shard *shard_of(const void *at) { return &g_shards[((uintptr_t)at >> 4) * 0x9E3779B97F4A7C15u >> 58]; }
 /* The stack a thread came with is the same one in a group and outside of it. */
 static const void *who(void) { return t_sched && t_sched->cur != &t_sched->first ? (const void *)t_sched->cur : &t_me; }
@@ -124,7 +143,7 @@ static void ring_drop(parked **r, parked *p) {
   p->next->beside = p->beside;
   *r = p->next;
 }
-static void park_on(shard *h, parked *p, const void *at, int32_t what) { /* with the shard's lock */
+static AWAY void park_on(shard *h, parked *p, const void *at, int32_t what) { /* with the shard's lock */
   parked **r = ring_at(h, at, what), *first = *r;
   *p = (parked){.next = p, .before = p, .at = at, .f = t_sched->cur, .what = what};
   if (first) {
@@ -135,12 +154,12 @@ static void park_on(shard *h, parked *p, const void *at, int32_t what) { /* with
   atomic_fetch_add(&g_parked, 1);
 }
 /* Whether somebody woke it: then it has to use that, or tell the next one. */
-static int park_off(shard *h, parked *p) {
+static AWAY int park_off(shard *h, parked *p) {
   pthread_mutex_lock(&h->mu);
   int32_t woken = p->woken;
   if (!woken) ring_drop(ring_at(h, p->at, p->what), p);
   pthread_mutex_unlock(&h->mu);
-  if (woken) sched_posted(t_sched, p->f); /* nothing of this wait may reach the next one */
+  if (woken && p->f) sched_posted(atomic_load(&p->f->on), p->f); /* nothing of this wait may reach the next one */
   return woken;
 }
 /* The one that waits longest. */
@@ -152,7 +171,7 @@ static int wake_from(shard *h, const void *at, int32_t what) { /* 0: there was n
   fiber_wake(p->f);
   return 1;
 }
-static void wake_first(const void *at, int32_t what) {
+static AWAY void wake_first(const void *at, int32_t what) {
   shard *h = shard_of(at);
   pthread_mutex_lock(&h->mu);
   wake_from(h, at, what);
@@ -239,27 +258,34 @@ static int owned_by(const void *at, const void *by) {
   pthread_mutex_unlock(&h->mu);
   return r;
 }
-/* Afterwards this is written down as the one that has it, or is next. */
-static void mutex_claim(void *m) {
+/* Afterwards this is written down as the one that has it, or is next. It may be on another thread then. */
+static AWAY void mutex_claim(void *m) {
   shard *h = shard_of(m);
   const void *me = who();
+  fiber *f = t_sched ? t_sched->cur : NULL; /* asked once: it may come back on another thread */
   for (;;) {
     parked p;
     pthread_mutex_lock(&h->mu);
-    if (!t_sched || owned_find(h, m, me, 1) || !owned_find(h, m, me, 0)) {
-      if (!owned_find(h, m, me, 1)) owned_add(h, m, me); /* else the real one says what is wrong */
+    if (!f || owned_find(h, m, me, 1) || !owned_find(h, m, me, 0)) {
+      if (!owned_find(h, m, me, 1)) { /* else the real one says what is wrong */
+        owned_add(h, m, me);
+        if (f) f->stays++; /* the thread that locks it has to unlock it */
+      }
       pthread_mutex_unlock(&h->mu);
       return;
     }
     park_on(h, &p, m, TO_LOCK);
     pthread_mutex_unlock(&h->mu);
-    fiber_park(t_sched);
+    fiber_wait(f, 0);
     park_off(h, &p);
   }
 }
 QUICK void mutex_left(void *m) {
-  if (atomic_load(&g_owned) && owned_take(m, who())) wake_parked(m, TO_LOCK);
+  if (!atomic_load(&g_owned) || !owned_take(m, who())) return;
+  if (t_sched) t_sched->cur->stays--;
+  wake_parked(m, TO_LOCK);
 }
+static AWAY void mutex_left_away(void *m) { mutex_left(m); } /* the same behind a wait */
 int64_t __wrap_pion_mutex_lock(void *m) {
   if (atomic_load(&g_fiber_ios)) mutex_claim(m);
   return __real_pion_mutex_lock(m);
@@ -276,7 +302,13 @@ void __wrap_pion_mutex_set(void *m, int64_t v) {
   int brief = t_sched && !owned_by(m, who());
   if (brief) mutex_claim(m);
   __real_pion_mutex_set(m, v);
-  if (brief) mutex_left(m);
+  if (brief) mutex_left_away(m);
+}
+
+/* ---- `#thread_local` ---- A task that may change its thread has its own, see `pion_aio_move.h`. */
+uint64_t __wrap_pion_tl_get(uint32_t *id, uint64_t (*init)(void), int32_t obj) {
+  if (t_sched && t_sched->cur->as) return own_get(t_sched->cur, id, init, obj);
+  return __real_pion_tl_get(id, init, obj);
 }
 
 /* ---- The end of a scope, sleeping ---- */

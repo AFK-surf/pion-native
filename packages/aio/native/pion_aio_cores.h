@@ -2,8 +2,8 @@
  *
  * Each thread that runs tasks of an Io has a `seat` there: whoever has a group open in it (a guest), and the threads the Io
  * hires, at most one less than it may use cores. A task may run on a hired thread or on the guest that waits for it in the
- * end (`group.root`): nobody else's thread would stay for it. Once it has begun it never moves, since what it holds may be
- * its thread's. Until then it lies at the seat where it was started (`fresh`), and there are two ways from there:
+ * end (`group.root`): nobody else's thread would stay for it. Once it has begun it moves only as
+ * `pion_aio_move.h` says. Until then it lies at the seat where it was started (`fresh`), and there are two ways from there:
  *
  * - When its turn comes, that thread gives it to another one that has less to do, by the number of tasks that have begun
  *   (`seat_for`). So clients spread, however little each of them does at first. But not while the tasks here are over
@@ -363,11 +363,12 @@ static int32_t fresh_add(seat *v, fiber *f, int waits) {
   HANDS(io, -1);
   return n;
 }
-/* The one with the least to do, where that makes a difference. */
+/* The one with the least to do, where that makes a difference: not for the only one here beside whoever started it, who may
+ * well wait for it. */
 static seat *seat_for(seat *v, const fiber *f) {
   io_t *io = v->io;
-  int32_t least = atomic_load_explicit(&v->on->busy, memory_order_relaxed) - 1;
-  if (least < 1 || atomic_load_explicit(&io->brief, memory_order_relaxed)) return v;
+  int32_t least = atomic_load_explicit(&v->on->busy, memory_order_relaxed);
+  if (least < 2 || atomic_load_explicit(&io->brief, memory_order_relaxed)) return v;
   int32_t n = atomic_load(&io->nhired);
   seat *best = v;
   for (int32_t i = -1; i < n; i++) {
@@ -457,13 +458,9 @@ static void sched_idle(sched *s) {
       mu_unlock(&io->lock);
       if (!mine) continue;
     }
-#ifdef PION_AIO_TESTING
-    if (atomic_load(&g_post_gap)) usleep((useconds_t)atomic_load(&g_post_gap)); /* it looks late */
-#endif
+    POST_GAP(); /* it looks late */
     if (seat_look(v)) return;
-#ifdef PION_AIO_TESTING
-    if (atomic_load(&g_post_gap)) usleep((useconds_t)atomic_load(&g_post_gap)); /* and is late to say that it stops */
-#endif
+    POST_GAP(); /* and is late to say that it stops */
     mu_lock(&io->lock);
     int more = seat_sees(v);
     HANDS(io, 1);

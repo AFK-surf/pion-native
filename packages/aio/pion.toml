@@ -25,6 +25,7 @@ flags = [
   "-Wl,--wrap=pion_scope_spawn",
   "-Wl,--wrap=pion_scope_end",
   "-Wl,--wrap=pion_sleep_ms",
+  "-Wl,--wrap=pion_tl_get",
 ]
 
 [link.macos]

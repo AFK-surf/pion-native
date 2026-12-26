@@ -28,6 +28,7 @@ extern "C" fn pion_aio_send(io : Int64, conn : Int64, data : Ptr, len : Int, tim
 extern "C" fn pion_aio_open_file(io : Int64, path : Ptr, path_len : Int, direct : Int, write : Int) -> Int64
 extern "C" fn pion_aio_size(io : Int64, file : Int64) -> Int64
 extern "C" fn pion_aio_blocking(run : Ptr, cell : Ptr) -> Unit
+extern "C" fn pion_aio_stay(more : Int) -> Unit
 extern "C" fn pion_aio_read_at(io : Int64, file : Int64, at : Int64, into : Ptr, len : Int) -> Int
 extern "C" fn pion_aio_write_at(io : Int64, file : Int64, at : Int64, data : Ptr, len : Int) -> Int
 extern "C" fn pion_aio_sync(io : Int64, file : Int64) -> Int
@@ -533,6 +534,18 @@ pub fn Io::blocking[T : Send](self : Io, move f : () -> T) -> Result[T, IoError]
     Some(v) => Ok(v)
     None => panic("aio: the call ended without a result")
   }
+}
+
+/// Runs `f` with the whole of it at one thread. Only for who writes a binding to a C library that keeps something per thread
+/// from one call to the next, when a task waits in between: what is current (OpenGL, EGL), a set-up or a pool per thread
+/// (COM, autorelease pools), a lock the same thread has to unlock. With `Fibers` and more than one core a task may otherwise go
+/// on at another thread after it waited. Other tasks may still run at that thread while `f` waits, so
+/// make current again what they may change. Without `Fibers` it only calls `f`.
+pub fn on_one_thread[T](f : () -> T) -> T {
+  unsafe { pion_aio_stay(1) }
+  let r = f()
+  unsafe { pion_aio_stay(-1) }
+  r
 }
 
 // ---- Direct calls ----

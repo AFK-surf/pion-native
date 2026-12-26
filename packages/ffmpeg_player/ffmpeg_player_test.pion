@@ -2862,8 +2862,11 @@ test "Feed A/V skips late video without stalling audio into Buffering" {
 
 test "long-GOP stall recovery does not jump to future keyframe" {
   // 10s video @ 25fps with GOP 200 (keyframes at 0s and 8.0s).
-  // Advance audio clock past 3.0s while video is around 1.0s (lag > 600ms, next keyframe 5s in the future):
-  // player must catch up through the current GOP to ~3.0s instead of freezing until the 8.0s keyframe.
+  // Cap max_video_queue_bytes=1 so video_worker stays near current playback time (~1.0s)
+  // instead of pre-decoding the whole 10s clip into video_q.
+  // Jump audio clock in one step to ~3.5s (lag ~2.5s > 600ms, next keyframe 4.5s in the future)
+  // and keep the clock FROZEN at ~3.5s: player must catch up through the current GOP and
+  // deliver a frame in [3.0s, 4.2s] — NEVER jump ahead to the 8.0s keyframe and freeze.
   let w = 96
   let h = 64
   let fps = 25
@@ -2871,7 +2874,7 @@ test "long-GOP stall recovery does not jump to future keyframe" {
     ..ffmpeg::video_config(w, h, fps),
     encoder: "mpeg4",
     bit_rate: 250000L,
-    options: [("g", "200"), ("bf", "0")],
+    options: [("g", "200"), ("bf", "0"), ("sc_threshold", "1000000000")],
   }
   let acfg = [
     ffmpeg::AudioConfig::{
@@ -2889,11 +2892,12 @@ test "long-GOP stall recovery does not jump to future keyframe" {
   let pcm = Bytes::new(1920 * 4) // 40ms of 48kHz stereo s16le
   let pic = Bytes::new(w * h * 4)
   for fi in 0..<250 {
-    let v = ((fi * 7) & 255).to_byte()
+    // Smooth non-wrapping ramp so the encoder does not insert extra scene-cut keyframes.
+    let v = (20 + fi / 2).to_byte()
     for i in 0..<(w * h) {
       pic[i * 4] = v
-      pic[i * 4 + 1] = ((fi * 13) & 255).to_byte()
-      pic[i * 4 + 2] = (255 - v.to_int()).to_byte()
+      pic[i * 4 + 1] = (200 - fi / 2).to_byte()
+      pic[i * 4 + 2] = (128).to_byte()
       pic[i * 4 + 3] = (255).to_byte()
     }
     let _ = wr.write_video(pic)
@@ -2901,15 +2905,30 @@ test "long-GOP stall recovery does not jump to future keyframe" {
   }
   let data = ok_ff(wr.finish_bytes(), "finish long-gop")
   let _ = wr.close()
+  let kfs_a = ok_ff(ffmpeg::keyframes(ffmpeg::Source::Data(data)), "keyframes long-gop")
+  for k in kfs_a {
+    if k > 500000L && k < 7000000L {
+      panic("long-gop test clip has unexpected mid-GOP keyframe at \{k}")
+    }
+  }
 
-  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
-  let p = ok_pl(
-    Player::open_bytes(data, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }),
-    "open long-gop bytes",
-  )
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 5000, latency_ms = 20, virtual_clock = true)
+  let opts = PlayerOptions::{
+    ..player_options(),
+    max_video_queue_bytes: 1L,
+    audio_sink: Some(sink),
+  }
+  let p = ok_pl(Player::open_bytes(data, opts), "open long-gop bytes")
   assert_true(wait_first_picture(p, 3000) is Some(_))
   ok_pl(p.play(), "play long-gop")
   assert_status(wait_status(p, PlaybackStatus::Playing, 5000), PlaybackStatus::Playing, "long-gop playing")
+
+  // Wait for audio to buffer >= 4.0s so a 2.5s clock jump stays in Playing.
+  let fill_dl = mono_us() + 5000000L
+  while p.state().buffered_us < 4000000L && mono_us() < fill_dl {
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+  }
+  assert_true(p.state().buffered_us >= 4000000L)
 
   // Play normally to ~1.0s.
   let dl1 = mono_us() + 10000000L
@@ -2921,42 +2940,54 @@ test "long-GOP stall recovery does not jump to future keyframe" {
     let _ = p.picture()
     unsafe { pion_ffmpeg_player_sleep_ms(2) }
   }
-  // Simulate a 2.5s window stall without calling picture(): advance audio to ~3.5s while video stays near 1s.
-  let dl2 = mono_us() + 15000000L
-  while mono_us() < dl2 {
-    if p.state().position_us >= 3500000L {
-      break
-    }
-    sink.advance_us(20000L)
-    unsafe { pion_ffmpeg_player_sleep_ms(2) }
-  }
-  // Now resume polling picture() with clock around 3.5s..4.5s (next keyframe is at 8.0s).
-  // We must receive a picture in [3.0s, 5.5s] quickly — NOT jump ahead to 8.0s and freeze.
+  let v_before = p.core.with_lock(fn(c) { c.video_last_pts_us })
+  assert_true(v_before < 1600000L)
+
+  // Clear video_q and jump audio clock by 2.5s in ONE step (clock ~3.5s, lag ~2.5s > 600ms).
+  // Keep sink FROZEN at ~3.5s while waiting for picture() to deliver a caught-up frame.
+  p.core.with_lock(fn(c) {
+    c.video_q.clear()
+    c.video_q_bytes = 0L
+  })
+  sink.advance_us(2500000L)
+  let _ = p.core.with_lock(fn(c) { c.bell.ring() })
+
   let mut caught_up_pts = -1L
-  let dl3 = mono_us() + 10000000L
+  let mut extra_adv = 0L
+  let dl3 = mono_us() + 5000000L
   while mono_us() < dl3 {
     match p.picture() {
       PictureResult::New(f) => {
-        if f.pts_us >= 3000000L && f.pts_us <= 5500000L {
+        if f.pts_us >= 3000000L && f.pts_us <= 4500000L {
           caught_up_pts = f.pts_us
           break
         }
       }
       _ => ()
     }
-    sink.advance_us(10000L)
+    if extra_adv < 400000L {
+      sink.advance_us(20000L)
+      extra_adv = extra_adv + 20000L
+    }
     unsafe { pion_ffmpeg_player_sleep_ms(2) }
   }
-  debug_assert(caught_up_pts >= 3000000L && caught_up_pts <= 5500000L, "expected catch-up frame in [3.0s, 5.5s], got \{caught_up_pts}")
+  let v_after = p.core.with_lock(fn(c) { c.video_last_pts_us })
+  debug_assert(
+    caught_up_pts >= 3000000L && caught_up_pts <= 4500000L && v_after < 5500000L,
+    "expected catch-up frame in [3.0s, 4.5s] before 8.0s KF, got pts=\{caught_up_pts}, video_last_pts=\{v_after}",
+  )
   p.close()
   assert_true(wait_workers_zero(2000))
 }
 
 test "B-frame long-GOP stall lands on due keyframe (MP4 and MPEG-TS)" {
   // 14s video @ 25fps, mpeg2video with bf=2 and g=100 (keyframes at 0s, 4.0s, 8.0s, 12.0s).
-  // Seek to 2.5s, play to 3.0s, then stall 2.5s (clock reaches 5.5s):
-  // keyframe #2 (4.0s) is now due while keyframe #3 (8.0s) is in the future.
-  // Level-2 catch-up must land on keyframe #2 (never overshoot to 8.0s due to B-frame DTS < PTS).
+  // Cap max_video_queue_bytes=1 so video_worker stays near ~3.0s.
+  // Jump audio clock in ONE step to ~5.5s (lag ~2.5s > 600ms; KF2 at 4.0s is due, KF3 at 8.0s is future)
+  // and keep the clock FROZEN at ~5.5s:
+  // - Level-2 catch-up must land on KF2 (4.0s) and deliver a frame around ~5.5s while clock stays at ~5.5s.
+  // - If seek overshoots KF2 to KF3 (8.0s) due to B-frame DTS < PTS, video_last_pts_us jumps to >= 7.9s
+  //   and picture() at frozen clock ~5.5s never delivers a frame in [3.9s, 6.2s].
   let formats = ["mp4", "mpegts"]
   for fmt in formats {
     let w = 96
@@ -2966,7 +2997,7 @@ test "B-frame long-GOP stall lands on due keyframe (MP4 and MPEG-TS)" {
       ..ffmpeg::video_config(w, h, fps),
       encoder: "mpeg2video",
       bit_rate: 400000L,
-      options: [("g", "100"), ("bf", "2")],
+      options: [("g", "100"), ("bf", "2"), ("sc_threshold", "1000000000")],
     }
     let acfg = [
       ffmpeg::AudioConfig::{
@@ -2984,11 +3015,12 @@ test "B-frame long-GOP stall lands on due keyframe (MP4 and MPEG-TS)" {
     let pcm = Bytes::new(1920 * 4) // 40ms @ 48kHz stereo s16le
     let pic = Bytes::new(w * h * 4)
     for fi in 0..<350 {
-      let v = ((fi * 7) & 255).to_byte()
+      // Smooth non-wrapping ramp so keyframes land strictly on the 4.0s GOP boundary.
+      let v = (20 + fi / 2).to_byte()
       for i in 0..<(w * h) {
         pic[i * 4] = v
-        pic[i * 4 + 1] = ((fi * 13) & 255).to_byte()
-        pic[i * 4 + 2] = (255 - v.to_int()).to_byte()
+        pic[i * 4 + 1] = (220 - fi / 2).to_byte()
+        pic[i * 4 + 2] = (128).to_byte()
         pic[i * 4 + 3] = (255).to_byte()
       }
       let _ = wr.write_video(pic)
@@ -2996,17 +3028,37 @@ test "B-frame long-GOP stall lands on due keyframe (MP4 and MPEG-TS)" {
     }
     let data = ok_ff(wr.finish_bytes(), "finish bframe-gop (\{fmt})")
     let _ = wr.close()
+    let kfs_b = ok_ff(ffmpeg::keyframes(ffmpeg::Source::Data(data)), "keyframes bframe-gop (\{fmt})")
+    let mut has_kf2 = false
+    for k in kfs_b {
+      if k >= 3800000L && k <= 4300000L {
+        has_kf2 = true
+      }
+      if k > 4500000L && k < 7500000L {
+        panic("(\{fmt}) bframe-gop test clip has unexpected mid-GOP keyframe at \{k}")
+      }
+    }
+    debug_assert(has_kf2, "(\{fmt}) expected keyframe near 4.0s")
 
-    let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
-    let p = ok_pl(
-      Player::open_bytes(data, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }),
-      "open bframe-gop (\{fmt})",
-    )
+    let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 5000, latency_ms = 20, virtual_clock = true)
+    let opts = PlayerOptions::{
+      ..player_options(),
+      max_video_queue_bytes: 1L,
+      audio_sink: Some(sink),
+    }
+    let p = ok_pl(Player::open_bytes(data, opts), "open bframe-gop (\{fmt})")
     assert_true(wait_first_picture(p, 3000) is Some(_))
     ok_pl(p.seek(2500000L), "seek 2.5s (\{fmt})")
     assert_true(wait_first_picture(p, 3000) is Some(_))
     ok_pl(p.play(), "play bframe-gop (\{fmt})")
     assert_status(wait_status(p, PlaybackStatus::Playing, 5000), PlaybackStatus::Playing, "playing (\{fmt})")
+
+    // Wait for audio to buffer >= 4.0s so a 2.5s clock jump stays in Playing.
+    let fill_dl = mono_us() + 5000000L
+    while p.state().buffered_us < 4000000L && mono_us() < fill_dl {
+      unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    }
+    assert_true(p.state().buffered_us >= 4000000L)
 
     // Play to ~3.0s.
     let dl1 = mono_us() + 10000000L
@@ -3018,34 +3070,41 @@ test "B-frame long-GOP stall lands on due keyframe (MP4 and MPEG-TS)" {
       let _ = p.picture()
       unsafe { pion_ffmpeg_player_sleep_ms(2) }
     }
-    // Stall without calling picture() until audio clock reaches ~5.5s (4.0s keyframe is due, 8.0s is future).
-    let dl2 = mono_us() + 15000000L
-    while mono_us() < dl2 {
-      if p.state().position_us >= 5500000L {
-        break
-      }
-      sink.advance_us(20000L)
-      unsafe { pion_ffmpeg_player_sleep_ms(2) }
-    }
-    // Resume polling picture(): must land between keyframe #2 (4.0s) and keyframe #3 (8.0s).
+    let v_before = p.core.with_lock(fn(c) { c.video_last_pts_us })
+    assert_true(v_before < 3600000L)
+
+    // Clear video_q and jump audio clock by 2.5s in ONE step (clock ~5.5s, lag ~2.5s > 600ms).
+    // Keep sink FROZEN at ~5.5s: must land on KF2 (4.0s) and deliver ~5.5s, NOT overshoot to KF3 (8.0s).
+    p.core.with_lock(fn(c) {
+      c.video_q.clear()
+      c.video_q_bytes = 0L
+    })
+    sink.advance_us(2500000L)
+    let _ = p.core.with_lock(fn(c) { c.bell.ring() })
+
     let mut landed_pts = -1L
-    let dl3 = mono_us() + 10000000L
+    let mut extra_adv = 0L
+    let dl3 = mono_us() + 5000000L
     while mono_us() < dl3 {
       match p.picture() {
         PictureResult::New(f) => {
-          if f.pts_us >= 3900000L && f.pts_us <= 7500000L {
+          if f.pts_us >= 3900000L && f.pts_us <= 6500000L {
             landed_pts = f.pts_us
             break
           }
         }
         _ => ()
       }
-      sink.advance_us(10000L)
+      if extra_adv < 400000L {
+        sink.advance_us(20000L)
+        extra_adv = extra_adv + 20000L
+      }
       unsafe { pion_ffmpeg_player_sleep_ms(2) }
     }
+    let v_after = p.core.with_lock(fn(c) { c.video_last_pts_us })
     debug_assert(
-      landed_pts >= 3900000L && landed_pts <= 7500000L,
-      "(\{fmt}) expected catch-up frame between KF2 (4s) and KF3 (8s), got \{landed_pts}",
+      landed_pts >= 3900000L && landed_pts <= 6500000L && v_after < 7500000L,
+      "(\{fmt}) expected catch-up frame in [3.9s, 6.5s] before 8.0s KF, got pts=\{landed_pts}, video_last_pts=\{v_after}",
     )
     p.close()
     assert_true(wait_workers_zero(2000))

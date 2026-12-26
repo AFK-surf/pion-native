@@ -90,6 +90,8 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - A `__real_` name is weak and brings nothing into the program, so only functions of the runtime's `pion_rt.o` may be asked that way (`e2e/least`).
 - The wrappers ask the real function only for what it can answer at once, look again after they are on the list (`park_on`), and pass a wake on that they did not use.
 - Nothing may walk past those that wait for the same: each lies on a stack of its own, so a thousand of them took 0.2 ms for each message of a `Channel`. All that wait for one thing are a ring (`ring_at`), and `test_fiber_crowd` counts who was gone past.
+- Of the tasks that wait for a client of one listener only one asks the system (`asked`, `turn_wait`): it would wake all of them for each client. Whoever leaves with the turn hands it on, whatever became of it (`turn_over`; `test_fiber_door`).
+- A task knows the groups it has open (`open`, `outer`), so a cancel never looks through those of others (`test_fiber_nested_cancel`).
 - The runtime knows a `Mutex`'s owner by its thread, so who has one is written down before it is asked (`mutex_claim`), by every thread while an `Io` with `Fibers` is open (`g_fiber_ios`).
 - `t->fib` is cleared under `io->lock` before a group's fibers go, since a cancel from another thread may come late.
 - A ring that is waited for inside another one must not have DEFER_TASKRUN (`watched` in `ring_open`; `test_fiber_batches`).

@@ -992,6 +992,79 @@ static void test_fiber_crowd(int64_t io) {
   if (passed >= CROWD) fprintf(stderr, "went past %lld that wait for something else\n", (long long)passed);
   CHECK(passed < CROWD);
 }
+/* A crowd at the door: for each client one task looks, not all. The first one, which asks the system, leaves early, and so do
+ * others: whoever is next takes over. */
+static void at_door(fjob *j) {
+  int64_t c = pion_aio_accept(j->io, j->a, j->limit ? 1 : -1);
+  if (c > 0) { pion_aio_close(j->io, c); g_came++; }
+  j->got = c;
+}
+static void test_fiber_door(int64_t io) {
+  static fjob j[CROWD];
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  int raw[40], port = pion_aio_port(io, l);
+  g_came = 0;
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < CROWD; i++) {
+    j[i] = (fjob){.f = at_door, .io = io, .a = l, .limit = !i || i == 100};
+    fgo(&j[i]);
+  }
+  while (!j[0].got || !j[100].got) IS(pion_aio_sleep(io, 1), 0);
+  IS(j[0].got, PION_AIO_E_TIMED_OUT);
+  IS(j[100].got, PION_AIO_E_TIMED_OUT);
+  pion_aio_task_cancel(j[1].id); /* it asks now */
+  pion_aio_task_cancel(j[200].id);
+  while (!j[1].got || !j[200].got) IS(pion_aio_sleep(io, 1), 0);
+  IS(j[1].got, PION_AIO_E_CANCELED);
+  IS(j[200].got, PION_AIO_E_CANCELED);
+  int64_t passed = pion_aio_test_passed();
+  for (int i = 0; i < 40; i++) {
+    raw[i] = raw_to(port);
+    if (i % 4) continue; /* some come together */
+    while (g_came <= i) IS(pion_aio_sleep(io, 1), 0);
+  }
+  while (g_came < 40) IS(pion_aio_sleep(io, 1), 0);
+  for (int i = 0; i < 40; i++) close(raw[i]);
+  passed = pion_aio_test_passed() - passed;
+  if (passed > 3 * 40) fprintf(stderr, "looked %lld times\n", (long long)passed);
+  CHECK(passed <= 3 * 40);
+  pion_aio_close(io, l);
+  pion_aio_group_exit();
+  int closed = 0;
+  for (int i = 0; i < CROWD; i++) closed += j[i].got == PION_AIO_E_CLOSED;
+  IS(closed, CROWD - 40 - 4);
+}
+/* Each has a group of its own: a cancel of all goes to those of the task it is for. */
+static void naps_long(fjob *j) { j->got = pion_aio_sleep(j->io, 1000000); }
+static void has_group(fjob *j) {
+  fjob k[2] = {{.f = naps_long, .io = j->io}, {.f = naps_long, .io = j->io}};
+  IS(pion_aio_group_enter(j->io), 0);
+  fgo(&k[0]);
+  IS(pion_aio_group_enter(j->io), 0); /* and one in that */
+  fgo(&k[1]);
+  g_came++;
+  pion_aio_group_exit();
+  pion_aio_group_exit();
+  IS(k[0].got, PION_AIO_E_CANCELED);
+  IS(k[1].got, PION_AIO_E_CANCELED);
+  IS(pion_aio_group_enter(j->io), 0); /* one that it opens and leaves again is its own no more */
+  pion_aio_group_exit();
+  j->got = 1;
+}
+static void test_fiber_nested_cancel(int64_t io) {
+  static fjob j[CROWD];
+  g_came = 0;
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < CROWD; i++) { j[i] = (fjob){.f = has_group, .io = io}; fgo(&j[i]); }
+  while (g_came < CROWD) IS(pion_aio_sleep(io, 1), 0);
+  int64_t passed = pion_aio_test_passed();
+  IS(pion_aio_group_cancel(io), 0);
+  passed = pion_aio_test_passed() - passed;
+  if (passed > 3 * CROWD) fprintf(stderr, "went past %lld groups\n", (long long)passed);
+  CHECK(passed <= 3 * CROWD);
+  pion_aio_group_exit();
+  for (int i = 0; i < CROWD; i++) IS(j[i].got, 1);
+}
 /* The calls for names and datagrams from tasks, where nothing may hold up the others of the thread. */
 static void all_calls(fjob *j) {
   names_calls(j->io);
@@ -1177,6 +1250,8 @@ static void test_fibers(void) {
   test_fiber_late(io);
   test_fiber_channels(io);
   test_fiber_crowd(io);
+  test_fiber_door(io);
+  test_fiber_nested_cancel(io);
   test_fiber_cancels(io);
 #ifdef __APPLE__
   test_fiber_cancel_in_full(io);

@@ -88,6 +88,7 @@ typedef struct {
   _Atomic int32_t kind;
   int32_t fd, next_free, at; /* at: which slot this is */
   uint8_t direct, six, over; /* six: an IPv6 listener; over: an Io that takes no new handles, under the table's lock */
+  uint8_t asked;             /* a listener: see `turn_wait` */
   void *p; /* an io, task, batch or fake object */
 #ifdef __APPLE__
   _Atomic int32_t bell; /* of a listener, rung by its close: `shutdown` wakes nobody who waits for clients there */
@@ -104,6 +105,14 @@ static slot *slot_at(int64_t h) {
 static _Atomic int32_t g_full;
 static void (*_Atomic g_on_sweep)(void);
 void pion_aio_test_on_sweep(void (*f)(void)) { atomic_store(&g_on_sweep, f); }
+#endif
+#ifdef PION_AIO_TESTING
+static _Atomic int64_t g_passed; /* steps that must not grow with how many wait: past others, or in vain */
+int64_t pion_aio_test_passed(void);
+int64_t pion_aio_test_passed(void) { return atomic_load(&g_passed); }
+#define PASSED() atomic_fetch_add(&g_passed, 1)
+#else
+#define PASSED() ((void)0)
 #endif
 static mu g_table_lock = MU_INIT; /* a leaf: nothing is locked under it */
 static int32_t g_free = -1, g_used = 1;                          /* slot 0 stays unused, so 0 is no handle */
@@ -153,7 +162,7 @@ static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned p
     uint64_t gen = (atomic_load(&s->state) >> GEN_AT) + 1;
     s->fd = fd;
     s->p = p;
-    s->direct = s->six = s->over = 0;
+    s->direct = s->six = s->over = s->asked = 0;
 #ifdef __APPLE__
     atomic_store(&s->bell, -1);
 #endif
@@ -280,6 +289,7 @@ typedef struct worker {
 struct group {
   worker *workers;
   group *next, *prev, *below; /* the Io's list; the group opened before this one on the same thread */
+  group *outer;               /* the one its owner had open already */
   io_t *io;
   task *owner, *tasks;
   int32_t live, canceled;
@@ -289,7 +299,7 @@ struct group {
 struct task {
   task *next, *prev;
   io_t *io;
-  group *in;
+  group *in, *open; /* `open`: the innermost of its own */
   int64_t self;
   _Atomic int32_t cancel;  /* 0 no, 1 asked for, 2 reported */
   _Atomic int32_t wake_fd; /* made when it first has to wait */
@@ -312,6 +322,8 @@ static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64
 static int32_t fiber_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at);
 static void fiber_turn(void);
 static int waits_linked(void);
+static int32_t turn_wait(slot *s, task *t, int64_t deadline);
+static void turn_over(slot *s);
 static _Atomic int32_t g_fiber_ios; /* so many Ios have such tasks */
 #ifdef PION_AIO_TESTING
 /* 0: a task is about to go on the list of a wait, 1: about to stop; 2: somebody is about to cancel one. What others do right
@@ -411,8 +423,10 @@ static void cancel_task(task *t) {
     if (t->waits_in) wake_batch(t->waits_in);
 #endif
   }
-  for (group *g = t->io->groups; g; g = g->next)
-    if (g->owner == t) cancel_group_tasks(g);
+  for (group *g = t->open; g; g = g->outer) {
+    PASSED();
+    cancel_group_tasks(g);
+  }
 }
 static void cancel_group_tasks(group *g) {
   g->canceled = 1;
@@ -670,10 +684,8 @@ static int64_t conn_new(int64_t io, int fd) {
   if (h < 0) close(fd);
   return h;
 }
-static int64_t do_accept(slot *s, task *t, int64_t deadline) {
-#ifdef FIBERS
-  if (t_sched) fiber_turn(); /* with many clients this never waits */
-#endif
+static int64_t accept_next(slot *s, task *t, int64_t deadline, int *mine) {
+  (void)mine;
   for (;;) {
     if (take_cancel(t)) return CANCELED;
     if (table_full()) return is_closing(s) ? CLOSED : -ENFILE;
@@ -686,9 +698,30 @@ static int64_t do_accept(slot *s, task *t, int64_t deadline) {
     if (fd >= 0) return conn_new(atomic_load(&s->owner), fd);
     if (client_gone(errno)) continue;
     if (errno != EAGAIN) return -errno;
+#ifdef FIBERS
+    if (t_sched && deadline && !*mine) {
+      int32_t r = turn_wait(s, t, deadline);
+      if (r) return r;
+      *mine = 1;
+      continue; /* somebody may have come meanwhile */
+    }
+    PASSED();
+#endif
     int32_t e = wait_fd(s->fd, POLLIN, s, NULL, t, deadline);
     if (e) return e;
   }
+}
+/* Of the tasks that wait for a client of this listener only one asks the system: it would wake all of them for each. */
+static int64_t do_accept(slot *s, task *t, int64_t deadline) {
+  int mine = 0;
+#ifdef FIBERS
+  if (t_sched) fiber_turn(); /* with many clients this never waits */
+#endif
+  int64_t r = accept_next(s, t, deadline, &mine);
+#ifdef FIBERS
+  if (mine) turn_over(s); /* whatever came of it: the next one looks for itself */
+#endif
+  return r;
 }
 /* What is there; -EAGAIN: nothing. */
 static int32_t recv_now(int fd, uint8_t *p, int32_t len) {
@@ -2517,6 +2550,7 @@ int32_t pion_aio_group_enter(int64_t h) {
   g->next = io->groups;
   if (g->next) g->next->prev = g;
   io->groups = g;
+  if (g->owner) { g->outer = g->owner->open; g->owner->open = g; }
 #ifdef FIBERS
   if (spare) seat_take(g, spare);
 #endif
@@ -2560,6 +2594,7 @@ void pion_aio_group_exit(void) {
   if (g->prev) g->prev->next = g->next;
   else io->groups = g->next;
   if (g->next) g->next->prev = g->prev;
+  if (g->owner) g->owner->open = g->outer;
 #ifdef FIBERS
   if (g->at) seat_leave(g);
 #endif

@@ -1298,6 +1298,60 @@ static void test_start(int64_t io) {
   IS(g_held, 0);
   IS(pion_aio_test_open_handles(), handles);
 }
+/* Once `shutdown` or the group is back, nothing is open any more that a task held, however long its closure takes to go: here
+ * the last count of a listener of another `Io`, whose port is free then. A `shutdown` that the closure itself calls as it goes
+ * would wait for itself, and is told so, as in the task. */
+typedef struct { void *l; int64_t io; _Atomic int go; } keeper;
+static _Atomic int64_t g_kept;
+static void keeper_gone(void *p) {
+  keeper *k = p;
+  nap(20);
+  atomic_store(&g_kept, pion_aio_shutdown(k->io));
+  pion_rc_dec(k->l);
+}
+static void keeper_run(void *p) { while (!atomic_load(&((keeper *)p)->go)) nap(1); } /* until it alone has the closure */
+static void test_shutdown_closures(void) {
+  int64_t other = io_open(4), l = pion_aio_listen(other, "127.0.0.1", 9, 0);
+  int32_t port = pion_aio_port(other, l);
+  for (int by_group = 0; by_group < 2; by_group++) {
+    int64_t io = io_open(4);
+    keeper *k = pion_alloc(sizeof *k, 8, keeper_gone);
+    k->l = own(l);
+    k->io = io;
+    void *cell = k;
+    atomic_store(&g_kept, 0);
+    IS(pion_aio_group_enter(io), 0);
+    int64_t t = pion_aio_task_start(io, (void *)(uintptr_t)keeper_run, &cell, NULL, 0);
+    CHECK(t > 0);
+    pion_rc_dec(k);
+    atomic_store(&k->go, 1);
+    pion_aio_task_wait(t);
+    if (by_group) pion_aio_group_exit();
+    else IS(pion_aio_shutdown(io), 0);
+    l = pion_aio_listen(other, "127.0.0.1", 9, port);
+    IS(l > 0 ? 0 : l, 0);
+    IS(atomic_load(&g_kept), PION_AIO_E_STUCK);
+    if (by_group) IS(pion_aio_shutdown(io), 0);
+    else pion_aio_group_exit();
+  }
+  IS(pion_aio_shutdown(other), 0);
+}
+/* A task that is over makes room for the next one at once: whoever waited for it finds that, whatever its closure still does. */
+static void slowly_gone(void *p) { (void)p; nap(1); }
+static void nothing_run(void *p) { (void)p; }
+static void test_room_behind(void) {
+  int64_t io = io_open(1);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 50; i++) {
+    void *cell = pion_alloc(8, 8, slowly_gone);
+    int64_t t = pion_aio_task_start(io, (void *)(uintptr_t)nothing_run, &cell, NULL, 0);
+    IS(t > 0 ? 0 : t, 0);
+    pion_rc_dec(cell);
+    pion_aio_task_wait(t);
+  }
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(io), 0);
+}
 /* What a task returned is there for everybody who waited for its end, whatever they are, and goes with the last `Future`. */
 static _Atomic int g_gone;
 static void gone(void *o) { (void)o; g_gone++; }
@@ -3180,6 +3234,8 @@ static void test_backend(void) {
   RUN(test_close_own());
   RUN(test_owned());
   if (mode != PION_AIO_SINGLE) {
+    RUN(test_shutdown_closures());
+    RUN(test_room_behind());
     RUN(test_stubborn());
     RUN(test_other_io());
   }

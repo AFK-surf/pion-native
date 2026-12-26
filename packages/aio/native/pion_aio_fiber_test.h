@@ -2649,55 +2649,138 @@ static void takes_turns(fjob *j) {
   IS(__wrap_pion_tl_get(&key, own_plain, 0), was);
   j->a = v;
 }
-/* Those that compute between two waits stay apart, also when only one of them does, each with a core of its own, and of those that all wait for one no more
- * come to it than make both threads even. */
-#define LONG_ENOUGH 1500 /* us: longer than `QUICK_NS`, with ThreadSanitizer too */
-static void computes_between(fjob *j) {
-  int64_t v;
-  if (!j->nth) IS(__wrap_pion_chan_send(j->out, 0), 1);
-  for (int i = 0; i < j->limit; i++) {
+/* Two that wake each other and then go on for long: each has a thread of its own, wherever they began, and stays there. */
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+#define LONG_ENOUGH 500 /* us: more than twice `QUICK_NS` */
+#else
+#define LONG_ENOUGH 20
+#endif
+static _Atomic int64_t g_side[2];
+static void goes_on_after(fjob *j) {
+  int64_t v = 1, on = 1;
+  for (int apart = 0; on && v; apart += atomic_load(&g_side[0]) != atomic_load(&g_side[1])) {
+    atomic_store(&g_side[j->nth], this_thread());
+    on = j->nth || apart < j->limit; /* the first one says when it is over */
+    IS(__wrap_pion_chan_send(j->out, on), 1);
+    for (int64_t end = now_us() + LONG_ENOUGH; now_us() < end;) {}
     IS(__wrap_pion_chan_recv(j->in, &v), 1);
-    for (int64_t end = now_us() + LONG_ENOUGH; (j->a || j->nth) && now_us() < end;) {}
-    if (i + 1 < j->limit || j->nth) IS(__wrap_pion_chan_send(j->out, 0), 1);
   }
-}
-#define ROUND_IT 24
-static chan *g_round[ROUND_IT + 1];
-static _Atomic int64_t g_round_at[ROUND_IT];
-static void answers_it(fjob *j) {
-  int64_t v;
-  while (__wrap_pion_chan_recv(g_round[j->nth], &v) > 0) {
-    atomic_store(&g_round_at[j->nth], this_thread());
-    IS(__wrap_pion_chan_send(g_round[ROUND_IT], v), 1);
-  }
-}
-static void asks_all_round(fjob *j) {
-  int64_t v;
-  for (int i = 0; i < j->limit; i++) {
-    int with = 1;
-    for (int k = 0; k < ROUND_IT; k++) { IS(__wrap_pion_chan_send(g_round[k], i), 1); IS(__wrap_pion_chan_recv(g_round[ROUND_IT], &v), 1); }
-    for (int k = 0; k < ROUND_IT; k++) with += atomic_load(&g_round_at[k]) == this_thread();
-    if (with > j->got) j->got = with;
-  }
-  for (int k = 0; k < ROUND_IT; k++) __wrap_pion_chan_close(g_round[k]);
 }
 static void test_cores_apart(int64_t io) {
   int64_t pulled = pion_aio_test_pulled();
-  fjob j[ROUND_IT + 1];
-  chan *c[2] = {CHAN(1), CHAN(1)};
-  for (int both = 0; both < 2; both++) {
-    IS(pion_aio_group_enter(io), 0);
-    for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = computes_between, .io = io, .in = c[i], .out = c[i ^ 1], .nth = i, .limit = 40, .a = both}; fgo(&j[i]); }
-    pion_aio_group_exit();
-  }
+  fjob j[2];
+  chan *c[2] = {CHAN(2), CHAN(2)}; /* neither ever waits for room */
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = goes_on_after, .io = io, .in = c[i], .out = c[i ^ 1], .nth = i, .limit = 40}; fgo(&j[i]); }
+  pion_aio_group_exit();
   IS(pion_aio_test_pulled(), pulled);
   for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
-  for (int i = 0; i <= ROUND_IT; i++) g_round[i] = CHAN(1);
+}
+/* One that was woken need not wait for a waker that computes while another thread has nothing to do. Where turns take long it
+ * goes there at once (`LONG`, or `BY_LOCK`), else as soon as the waker uses a channel again, or wakes another one. */
+enum { LONG, BY_LOCK, AGAIN, ONE_MORE, WAYS };
+int32_t pion_aio_test_idle(int32_t *pace); /* threads of this Io with nothing to do; and what is known of this task: 1 it is quick, 2 it is not */
+typedef struct { chan *to[2], *there, *back; lock m; int way, alone; _Atomic int wait, ran; } waker;
+static void is_woken(fjob *j) {
+  waker *w = (waker *)(uintptr_t)j->a;
+  int64_t v;
+  atomic_fetch_add(&w->wait, 1);
+  if (w->way == BY_LOCK) { __wrap_pion_mutex_lock(&w->m); __wrap_pion_mutex_unlock(&w->m); }
+  else IS(__wrap_pion_chan_recv(w->to[j->nth], &v), 1);
+  j->got = this_thread();
+  if (w->way == BY_LOCK || !j->nth) atomic_store(&w->ran, 1);
+}
+static void says_so(fjob *j) {
+  waker *w = (waker *)(uintptr_t)j->a;
+  int64_t v;
+  while (__wrap_pion_chan_recv(w->there, &v) > 0) IS(__wrap_pion_chan_send(w->back, v), 1);
+}
+static void wakes_one(fjob *j) {
+  waker *w = (waker *)(uintptr_t)j->a;
+  int32_t pace = 0, quick = w->way >= AGAIN;
+  int64_t v;
+  pion_aio_stay(1);
+  if (w->way == BY_LOCK) __wrap_pion_mutex_lock(&w->m);
+  j->got = this_thread();
+  while (atomic_load(&w->wait) < 2) IS(pion_aio_sleep(j->io, 1), 0);
+  while (!pion_aio_test_idle(&pace) || pace != (quick ? 1 : 2)) {
+    IS(__wrap_pion_chan_send(w->there, 0), 1);
+    for (int64_t end = now_us() + LONG_ENOUGH; !quick && now_us() < end;) {}
+    IS(__wrap_pion_chan_recv(w->back, &v), 1);
+  }
+  if (w->way == BY_LOCK) __wrap_pion_mutex_unlock(&w->m);
+  else IS(__wrap_pion_chan_send(w->to[0], 1), 1);
+  if (w->way == AGAIN) IS(__wrap_pion_chan_send(w->back, 1), 1);
+  if (w->way == ONE_MORE) IS(__wrap_pion_chan_send(w->to[1], 1), 1);
+  for (int64_t end = now_us() + 5000; !atomic_load(&w->ran) && (!w->alone || now_us() < end);) {}
+  if (w->way == LONG || w->way == AGAIN) IS(__wrap_pion_chan_send(w->to[1], 1), 1);
+  if (w->way == AGAIN) IS(__wrap_pion_chan_recv(w->back, &v), 1);
+  __wrap_pion_chan_close(w->there);
+  pion_aio_stay(-1);
+}
+static void wakes_in(int64_t io, int way, int alone) {
+  waker w = {.to = {CHAN(1), CHAN(1)}, .there = CHAN(1), .back = CHAN(1), .m = {.mu = PTHREAD_MUTEX_INITIALIZER}, .way = way, .alone = alone};
+  fjob j[4];
   IS(pion_aio_group_enter(io), 0);
-  for (int i = 0; i <= ROUND_IT; i++) { j[i] = (fjob){.f = i < ROUND_IT ? answers_it : asks_all_round, .io = io, .nth = i, .limit = 500}; fgo(&j[i]); }
+  for (int i = 0; i < 4; i++) {
+    j[i] = (fjob){.f = !i ? wakes_one : i < 3 ? is_woken : says_so, .io = io, .a = (int64_t)(uintptr_t)&w, .nth = i - 1};
+    fgo(&j[i]);
+    while (!alone && !j[0].got) {} /* on a hired thread, and there it stays: so this one has to help it, too */
+  }
   pion_aio_group_exit();
-  CHECK(j[ROUND_IT].got <= (ROUND_IT + 1) / 2 + 4);
-  for (int i = 0; i <= ROUND_IT; i++) pion_rc_dec(g_round[i]);
+  for (int i = 0; alone && i < 3; i++) IS(j[i].got, this_thread());
+  for (int i = 0; i < 2; i++) pion_rc_dec(w.to[i]);
+  pion_rc_dec(w.there);
+  pion_rc_dec(w.back);
+}
+static void *sits_by(void *p) {
+  fjob *of = p, j = {.f = gets_one, .io = of->io, .in = of->in};
+  IS(pion_aio_group_enter(of->io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  return NULL;
+}
+static void test_cores_woken(int64_t io) {
+  meet(&(fjob){.io = io}); /* so there are all threads */
+  for (int round = 0; round < 3; round++) for (int way = 0; way < WAYS; way++) wakes_in(io, way, 0);
+  /* What a guest's task woke is for that guest or a hired thread. The other guest has nothing to do and leaves it there. */
+  int64_t own = pion_aio_open(PION_AIO_FIBERS, 200);
+  fjob of = {.io = own, .in = CHAN(1)};
+  pthread_t t;
+  pion_aio_test_threads_left(0);
+  CHECK(!pthread_create(&t, NULL, sits_by, &of));
+  for (int way = 0; way < WAYS; way++) wakes_in(own, way, 1);
+  IS(__wrap_pion_chan_send(of.in, 1), 1);
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_threads_left(-1);
+  pion_rc_dec(of.in);
+  IS(pion_aio_shutdown(own), 0);
+}
+static struct { chan *hold[2]; _Atomic int held, over; } g_naps;
+/* Many that are woken at once go on at all threads, since each that has got some calls the next one, and none is lost though
+ * there is not enough room for them. */
+#define MANY_WOKEN 600
+static void meets_woken(fjob *j) {
+  int64_t v;
+  atomic_fetch_add(&g_naps.held, 1);
+  IS(__wrap_pion_chan_recv(j->in, &v), 0);
+  meets(j);
+}
+static void test_cores_woken_many(int64_t io) {
+  static fjob j[MANY_WOKEN];
+  meet(&(fjob){.io = io});
+  for (int round = 0; round < 5; round++) {
+    _Atomic int n = 0;
+    chan *c = CHAN(1);
+    atomic_store(&g_naps.held, 0);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < MANY_WOKEN; i++) { j[i] = (fjob){.f = meets_woken, .io = io, .in = c, .a = (int64_t)(uintptr_t)&n, .limit = g_cores}; fgo(&j[i]); }
+    while (atomic_load(&g_naps.held) < MANY_WOKEN) IS(pion_aio_sleep(io, 1), 0);
+    __wrap_pion_chan_close(c);
+    pion_aio_group_exit();
+    IS(n, MANY_WOKEN);
+    pion_rc_dec(c);
+  }
 }
 /* A cancel and what is waited for come at the same moment, and with that a wake that would take the task along: nothing that
  * was sent is lost or comes twice, and the cancel is told once. */
@@ -2866,7 +2949,6 @@ static void test_cores_set(int64_t io) {
  * some of them go on at once, but enough that it has some to give away: so they come to all threads, and to none more than make
  * it even. Where a thread does not get its turn others rightly get more, so on a busy machine not each time. */
 #define NAPPERS 128
-static struct { chan *hold[2]; _Atomic int held, over; } g_naps;
 static void holds_place(fjob *j) {
   int64_t v;
   chan *c = g_naps.hold[this_thread() != j->a];
@@ -2990,6 +3072,8 @@ static void test_cores(int32_t cores) {
   RUN(test_cores_let_go(io));
   RUN(test_cores_set(io));
   RUN(test_cores_apart(io));
+  RUN(test_cores_woken(io));
+  RUN(test_cores_woken_many(io));
   RUN(test_cores_crowd(io));
   RUN(test_fiber_among_pairs(io, 2, 0));
   RUN(test_fiber_among_pairs(io, 16, 1));

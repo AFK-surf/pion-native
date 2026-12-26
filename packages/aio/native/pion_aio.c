@@ -266,6 +266,8 @@ typedef struct {
   seat *seats;     /* one for each that does */
   seat *_Atomic *hired; /* those of its own, `cores` - 1 places */
   _Atomic int32_t nhired, nfresh, nidle, watched;
+  _Atomic int32_t laid; /* 0: nothing lies in the ring of any seat, see `woken_sees` */
+  _Atomic int32_t guests; /* so many of the seats are no hired thread's. Changes under the lock */
   int32_t hiring; /* 2: and somebody else wanted one meanwhile */
 #ifdef PION_AIO_TESTING
   _Atomic int32_t hands;

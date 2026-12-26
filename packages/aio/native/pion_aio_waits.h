@@ -102,22 +102,13 @@ __attribute__((constructor)) static void waits_lead(void) {
 }
 #endif
 
-/* Its waits are short, so whoever wakes it takes it along (`fiber_pull`), if it sleeps. */
-static int may_come(const fiber *me) { return me->quick && me->as && !me->stays && !t_group; }
 /* Waits until another task or thread wakes this one, or, with `soft`, a cancel; it may come back on another thread. */
-static void waits_now(fiber *me) {
-  if (!me->since) return;
-  me->quick = now_ns() - me->since < QUICK_NS;
-  me->since = 0;
-}
 static AWAY void fiber_wait(fiber *me, int soft) {
-  waits_now(me);
   me->g = t_group;
   me->roams = 2;
   if (soft) me->in_ring = ONLY_TIME;
   fiber_park(atomic_load(&me->on));
   me->roams = 0;
-  if (me->since < 0) me->since = now_ns();
   atomic_store_explicit(&me->loose, 0, memory_order_relaxed); /* a wake may have come before it was `left` */
 }
 static shard *shard_of(const void *at) { return &g_shards[((uintptr_t)at >> 4) * 0x9E3779B97F4A7C15u >> 58]; }
@@ -163,19 +154,21 @@ static AWAY int park_off(shard *h, parked *p) {
   return woken;
 }
 /* The one that waits longest. */
-static int wake_from(shard *h, const void *at, int32_t what) { /* 0: there was none */
+static int wake_from(shard *h, const void *at, int32_t what, io_t **call) { /* 0: there was none. `call`: for `seats_told`, without the lock */
   parked **r = ring_at(h, at, what), *p = *r;
   if (!p) return 0;
   ring_drop(r, p);
   p->woken = 1;
-  fiber_wake(p->f);
+  *call = fiber_wake(p->f);
   return 1;
 }
 static AWAY void wake_first(const void *at, int32_t what) {
   shard *h = shard_of(at);
+  io_t *call = NULL;
   pthread_mutex_lock(&h->mu);
-  wake_from(h, at, what);
+  wake_from(h, at, what, &call);
   pthread_mutex_unlock(&h->mu);
+  seats_told(call);
 }
 /* Inline, like all that a program without such tasks goes through: it pays for these looks. */
 #define QUICK static inline __attribute__((always_inline)) /* pionc builds with -Os, which inlines little */
@@ -207,9 +200,11 @@ static int32_t turn_wait(slot *s, task *t, int64_t deadline) { /* 0: it is this 
 }
 static void turn_over(slot *s) {
   shard *h = shard_of(s);
+  io_t *call = NULL;
   pthread_mutex_lock(&h->mu);
-  s->asked = (uint8_t)wake_from(h, s, TO_ACCEPT);
+  s->asked = (uint8_t)wake_from(h, s, TO_ACCEPT, &call);
   pthread_mutex_unlock(&h->mu);
+  seats_told(call);
 }
 
 /* ---- Mutexes ----

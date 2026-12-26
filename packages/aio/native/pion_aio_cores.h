@@ -21,6 +21,8 @@
  * Locks: the Io's, then a seat's `mu`, which is a leaf. */
 #include <sched.h>
 
+#define WOKEN 256 /* what finds no room there waits behind the others of its thread */
+#define APART 128 /* bytes, or two threads get in each other's way */
 struct seat {
   seat *next;   /* of the Io, under its lock */
   seat *beside; /* of the thread, whose business that is */
@@ -36,11 +38,32 @@ struct seat {
   _Atomic int32_t nfresh;
   _Atomic int32_t away; /* of the tasks that wait to begin at other seats, those for which this one waits in the end */
   _Atomic uint32_t moves; /* one for each that was put here or that this thread took from here */
+  int32_t vain; /* so often it looked and there was nothing, since it last took something that was woken */
+  int32_t turn;
   uint32_t seen; /* these three are of whoever looks */
   int32_t slow;
   int64_t seen_at, moved_at;
+  const fiber *kept;   /* and these: what was in the hand of its thread, at which `beat`, since when */
+  int64_t kept_beat, kept_at;
+  /* What was woken here and would have to wait, for whoever comes first. Only this thread puts one in, at `tail`; it and all
+   * others take them out, at `head`. */
+  _Alignas(APART) _Atomic uint32_t head;
+  _Alignas(APART) _Atomic uint32_t tail;
+  _Atomic(fiber *) woken[WOKEN];
 };
 #define LOOK 50000 /* ns between two looks */
+#ifndef ST_STAY
+#define ST_STAY 3
+#endif
+#ifndef ST_STEP
+#define ST_STEP(v) LOOK
+#endif
+#ifndef ST_CALLS
+#define ST_CALLS 4
+#endif
+#ifndef ST_LAY
+#define ST_LAY 0
+#endif
 #define LOOK_ANYWAY 5000000 /* a backstop: nobody sleeps longer than that while anything lies there, whoever looks */
 #define STUCK_FOR 5000000 /* so long nothing went on there: then also a thread that has more to do than that one takes a task */
 #define BRIEF 5000 /* a thread that gets on faster than that with each of its tasks needs no help */
@@ -201,6 +224,7 @@ static void *hired_main(void *p) {
     int32_t n = atomic_load(&io->nhired);
     v->on = t_sched;
     v->on->seats = v;
+    atomic_store(&v->on->seated, 1);
     v->next = io->seats; /* now, not by who hired it: it may sleep before that one goes on, and has to be found then */
     io->seats = v;
     atomic_store(&io->hired[n], v);
@@ -214,8 +238,9 @@ static void *hired_main(void *p) {
   return NULL;
 }
 static seat *seat_new(io_t *io) {
-  seat *v = calloc(1, sizeof *v);
-  if (!v) return NULL;
+  void *at;
+  if (posix_memalign(&at, APART, sizeof(seat))) return NULL;
+  seat *v = memset(at, 0, sizeof *v);
   v->io = io;
   pthread_mutex_init(&v->mu, NULL);
   pthread_cond_init(&v->begun, NULL);
@@ -262,13 +287,13 @@ static void seats_dismiss(io_t *io) {
   mu_unlock(&io->lock);
   for (int32_t i = 0; i < atomic_load(&io->nhired); i++) {
     seat *v = atomic_load(&io->hired[i]);
-    fiber_post(v->on, &v->on->first);
-    pthread_join(v->thread, NULL);
-    mu_lock(&io->lock);
+    mu_lock(&io->lock); /* first: the others may still look what that thread has in its hand */
     seat **at = &io->seats;
     while (*at != v) at = &(*at)->next;
     *at = v->next;
     mu_unlock(&io->lock);
+    fiber_post(v->on, &v->on->first);
+    pthread_join(v->thread, NULL);
     seat_free(v);
   }
   atomic_store(&io->nhired, 0);
@@ -285,8 +310,10 @@ static void seat_take(group *g, seat *spare) {
     v->on = t_sched;
     v->beside = t_sched->seats;
     t_sched->seats = v;
+    atomic_store(&t_sched->seated, 1);
     v->next = io->seats;
     io->seats = v;
+    atomic_fetch_add(&io->guests, 1);
   }
   if (!v->hired) v->groups++;
   g->at = v;
@@ -302,12 +329,188 @@ static void seat_leave(group *g) {
   *at = v->next;
   for (at = &t_sched->seats; *at != v; at = &(*at)->beside) {}
   *at = v->beside;
+  atomic_store(&t_sched->seated, t_sched->seats != NULL);
+  atomic_fetch_sub(&g->io->guests, 1);
   seat_free(v);
+}
+
+/* ---- What was woken ----
+ * Whoever wakes a task that may move takes it along (`fiber_along`), and there it goes on next: it is the `hand` of its thread.
+ * Nobody else gets at that one, so two that only talk to each other need no locked instruction. It goes from there into the
+ * ring of the seat, from which whoever has nothing to do takes half:
+ *
+ * - when the running task wakes one more: the one before it goes there;
+ * - when the running task uses a `Channel` again and does not have to wait: so it goes on, and may do so for long (`soon_on`);
+ * - at once, if turns take long at this thread (`brief`) and another one has nothing to do.
+ *
+ * So one that was woken waits at most until the running task waits, gives up its turn or uses a `Channel`. With one core it is
+ * the same, and more is not promised: to take it out of the hand another thread would need a locked instruction from this
+ * one at each wake, and that costs two such tasks a fifth of all they do. */
+#ifdef PION_AIO_TESTING
+static _Atomic int64_t g_taken; /* tasks that a thread with nothing to do took from another one's ring */
+static _Atomic int64_t g_unstuck;  /* and so many from its hand, since what woke them did not stop */
+int64_t pion_aio_test_unstuck(void);
+int64_t pion_aio_test_unstuck(void) { return atomic_load(&g_unstuck); }
+int64_t pion_aio_test_taken(void);
+int64_t pion_aio_test_taken(void) { return atomic_load(&g_taken); }
+int32_t pion_aio_test_idle(int32_t *pace);
+int32_t pion_aio_test_idle(int32_t *pace) {
+  *pace = t_sched->slow ? LONG_ONE : t_sched->cur->pace;
+  return atomic_load(&t_sched->seats->io->nidle);
+}
+#endif
+static int woken_room(const seat *v) { /* at this thread's own */
+  return atomic_load_explicit(&v->tail, memory_order_relaxed) - atomic_load_explicit(&v->head, memory_order_acquire) < WOKEN;
+}
+static seat *seat_in(const sched *s, const io_t *io) {
+  seat *v = s->seats;
+  while (v && v->io != io) v = v->beside;
+  return v;
+}
+static int woken_put(seat *v, fiber *f) { /* its thread does. 0: there is no room */
+  uint32_t t = atomic_load_explicit(&v->tail, memory_order_relaxed);
+  if (!woken_room(v)) return 0;
+  atomic_store_explicit(&v->woken[t % WOKEN], f, memory_order_relaxed);
+  atomic_store(&v->tail, t + 1); /* then look who sleeps; they do it the other way round */
+  if (!atomic_load(&v->io->laid)) atomic_store(&v->io->laid, 1);
+  return 1;
+}
+static fiber *woken_get(seat *v) { /* its thread does, too */
+  uint32_t t = atomic_load_explicit(&v->tail, memory_order_relaxed), h = atomic_load_explicit(&v->head, memory_order_acquire);
+  while (h != t) {
+    fiber *f = atomic_load_explicit(&v->woken[h % WOKEN], memory_order_relaxed);
+    if (atomic_compare_exchange_weak(&v->head, &h, h + 1)) return f;
+  }
+  return NULL;
+}
+static int32_t woken_half(seat *v, fiber **out) { /* another one does */
+  for (;;) {
+    uint32_t h = atomic_load(&v->head), n = atomic_load(&v->tail) - h;
+    n -= n / 2;
+    if (n > WOKEN / 2) continue; /* these two do not belong together */
+    for (uint32_t i = 0; i < n; i++) out[i] = atomic_load_explicit(&v->woken[(h + i) % WOKEN], memory_order_relaxed);
+    if (!n || atomic_compare_exchange_strong(&v->head, &h, h + n)) return (int32_t)n;
+  }
+}
+static int32_t woken_here(const sched *s) {
+  uint32_t n = 0;
+  for (const seat *v = s->seats; v; v = v->beside)
+    n += atomic_load_explicit(&v->tail, memory_order_relaxed) - atomic_load_explicit(&v->head, memory_order_relaxed);
+  return (int32_t)n;
+}
+/* All that lies in a ring belongs to one guest or another, so a guest takes some only while it is the only one. */
+static int takes_woken(const seat *w) { return w->hired || atomic_load(&w->io->guests) == 1; }
+/* With the Io's lock: whether something lies in the ring of another seat that `w` may run. */
+static int woken_sees(const seat *w) {
+  if (!atomic_load(&w->io->laid) || !takes_woken(w)) return 0;
+  for (const seat *v = w->io->seats; v; v = v->next)
+    if (v != w && atomic_load(&v->tail) != atomic_load(&v->head)) return 1;
+  return 0;
+}
+/* A task of this thread's that can go on, for whoever comes first. What comes back is for `seats_told`. */
+static __attribute__((noinline)) io_t *woken_lay(sched *s, fiber *f) {
+  seat *v = seat_in(s, f->of->io);
+  io_t *io = v->io;
+  HANDS(io, 1);
+  if (!woken_put(v, f)) fiber_ready(f);
+  else if (!atomic_load(&io->watched) && atomic_load(&io->nidle)) return io;
+  HANDS(io, -1);
+  return NULL;
+}
+/* So many turns are over: what one takes here, for `is_quick`. To read the clock at each would cost more than what this decides
+ * about. The time that nobody ran is not counted. */
+static void turns_over(sched *s, int64_t now) {
+  int64_t turns = s->switches - s->turns_at, took = s->turns_from ? now - s->turns_from - s->slept : 0;
+  if (turns <= 0) return;
+  s->slow = took >= turns * QUICK_NS;
+  atomic_store_explicit(&s->turn, (int32_t)(took / turns < 1000000 ? took / turns : 1000000), memory_order_relaxed);
+  s->share_at = s->switches + (turns < 32 ? 2 * turns : 64); /* soon, at first */
+  s->turns_at = s->switches;
+  s->turns_from = now;
+  s->slept = 0;
+}
+/* The running task looked on since then, instead of a stop: that is none of its own time, but a turn is over. */
+static void looked_on(int64_t from) {
+  sched *s = t_sched;
+  if (!s || !s->seats) return;
+  int64_t now = now_ns();
+  s->slept += now - from;
+  same_turn(s);
+  if (s->switches >= s->share_at) turns_over(s, now);
+}
+/* The running task woke somebody, with several cores: see `pace_of`. */
+static void pace_from(sched *s) {
+  if (s->cur->due > 0) s->cur->due--;
+  else if (!s->since) { s->since = now_ns(); s->calls = 0; }
+  else if (++s->calls >= ST_CALLS) pace_of(s);
+}
+static int is_quick(const sched *s) { return s->cur->pace == QUICK_ONE && !s->slow; }
+static io_t *soon_put(sched *s, fiber *f) {
+  if (MOVE_ALL() || s->seats->beside) return woken_lay(s, f); /* with several Ios nobody else could tell whose it is */
+  fiber *had = soon_take(s);
+  atomic_store_explicit(&s->soon, f, memory_order_release);
+  return had ? woken_lay(s, had) : NULL;
+}
+/* The running task woke `f`, which is this thread's by now. The same comes back. */
+static __attribute__((noinline)) io_t *soon_over(sched *s, fiber *f) {
+  int32_t pace = s->slow ? LONG_ONE : s->cur->pace;
+  pace_from(s);
+  return pace == LONG_ONE ? woken_lay(s, f) : soon_put(s, f);
+}
+/* The most frequent case. */
+static inline __attribute__((always_inline)) int soon_quick(const sched *s) { return s->cur->due > 0 && !s->slow && !soon_of(s) && !MOVE_ALL(); }
+static inline __attribute__((always_inline)) void soon_quickly(sched *s, fiber *f) { /* it is this thread's, and `loose` */
+  atomic_store_explicit(&f->loose, 0, memory_order_relaxed);
+  f->in_ring = 0;
+  s->cur->due--;
+  atomic_store_explicit(&s->soon, f, memory_order_release);
+}
+static void seats_told(io_t *io);
+/* The running task goes on after a call that did not wait and woke nobody. */
+static __attribute__((noinline)) void soon_on(sched *s) {
+  if (s->since && ++s->calls >= ST_CALLS) pace_of(s);
+  fiber *f = soon_take(s);
+  if (f) seats_told(woken_lay(s, f));
+}
+static inline __attribute__((always_inline)) void went_on(void) {
+  sched *s = t_sched;
+  if (s && __builtin_expect(soon_of(s) || s->since, 0)) soon_on(s);
+}
+/* What goes on next, but for one in the hand, see `fiber_next`: that one comes here only when so many went before the others.
+ * What lies in the ring stays there, for everybody, until its turn has come: that is each other time, or when there is nothing
+ * else. 0: there is nothing. */
+static int sched_next(sched *s) {
+  fiber *f = soon_take(s);
+  if (f) {
+    if (s->ready || woken_here(s)) seats_told(woken_lay(s, f));
+    else fiber_ready(f);
+  }
+  fresh_begin(s);
+  if (s->ready && (s->odd = !s->odd)) return 1;
+  for (seat *v = s->seats; v; v = v->beside)
+    if ((f = woken_get(v))) fiber_front(s, f);
+  return s->ready != NULL;
+}
+/* A task that another thread woke, and that thread here had something to do by then. */
+static void posted_lay(sched *s, fiber *f) {
+  atomic_store_explicit(&f->loose, 0, memory_order_relaxed);
+  f->in_ring = 0;
+  seats_told(woken_lay(s, f));
+}
+/* From here on whoever wakes a task of this thread may leave it here, or no longer: see `fiber_fetch`. */
+static void sched_rests(sched *s, int yes) {
+  pthread_mutex_lock(&s->mu);
+  atomic_store(&s->rests, yes);
+  pthread_mutex_unlock(&s->mu);
+  if (yes) return;
+  if (atomic_load(&s->posted)) sched_posted(s, NULL); /* what came last */
+  if (!atomic_load(&g_brisk)) watch_briskly();
 }
 
 /* ---- Where a task begins ---- */
 /* With the Io's lock: whether something lies at another seat that `w` may run. */
 static int seat_sees(const seat *w) {
+  if (woken_sees(w)) return 1;
   if (!w->hired) return atomic_load(&w->away) > 0;
   for (const seat *v = w->io->seats; v; v = v->next)
     if (v != w && atomic_load(&v->nfresh)) return 1;
@@ -317,13 +520,13 @@ static int seat_sees(const seat *w) {
  * looks by itself. Only one that was found is said to look: whoever starts a task meanwhile believes it. */
 static void seat_call(io_t *io, int hire) {
   mu_lock(&io->lock);
-  for (int again = 1; again && atomic_load(&io->nfresh) && !atomic_load(&io->watched);) {
+  for (int again = 1; again && (atomic_load(&io->nfresh) || atomic_load(&io->laid)) && !atomic_load(&io->watched);) {
     int32_t sleeps = 1;
     seat *v = io->seats;
     while (v && (atomic_load(&v->idle) != 1 || !seat_sees(v))) v = v->next;
     again = 0;
     if (!v) {
-      if (hire) seat_hire(io, &again);
+      if (hire && atomic_load(&io->nfresh)) seat_hire(io, &again);
       continue;
     }
     atomic_store(&io->watched, 1); /* first: it may stop at once */
@@ -334,6 +537,20 @@ static void seat_call(io_t *io, int hire) {
     }
   }
   mu_unlock(&io->lock);
+}
+/* A call of the system to tell another thread of something: that is no part of what the running task does by itself. */
+static void told_since(int64_t from) {
+  sched *s = t_sched;
+  int64_t took = now_ns() - from;
+  s->slept += took;
+  if (s->since) s->since += took;
+}
+static void seats_told(io_t *io) {
+  if (!io) return;
+  int64_t from = now_ns();
+  seat_call(io, 0);
+  told_since(from);
+  HANDS(io, -1); /* `woken_lay` */
 }
 /* How many lie there now. `waits`: this thread does nothing before it waits for `f`, so it is there for it sooner than one
  * that is woken. */
@@ -439,42 +656,133 @@ static int seat_look(seat *w) {
   mu_unlock(&io->lock);
   return f && to == w;
 }
+/* With the Io's lock: what a thread has in its hand, though the task that woke it has not stopped since the last look. The one
+ * that has several Ios keeps nothing there (`soon_put`), but may just have begun with that. */
+static fiber *soon_look(seat *w) {
+  int64_t now = now_ns();
+  for (seat *v = w->io->seats; v; v = v->next) {
+    if (v == w) continue;
+    int64_t beat = atomic_load_explicit(&v->on->beat, memory_order_relaxed);
+    fiber *f = atomic_load(&v->on->soon);
+    if (f != v->kept || beat != v->kept_beat) {
+      v->kept = f;
+      v->kept_beat = beat;
+      v->kept_at = now;
+    } else if (f && now - v->kept_at >= LOOK && atomic_compare_exchange_strong(&v->on->soon, &f, NULL)) {
+      v->kept = NULL;
+      if (f->of->io == w->io) return f;
+      fiber_post(v->on, f);
+    }
+  }
+  return NULL;
+}
+/* Takes half of what lies at one of the others. 1: something can go on here now. Only who looks (`watched`) and may take it
+ * puts `laid` down: it sees to all that is left when it stops. */
+static int woken_look(seat *w) {
+  io_t *io = w->io;
+  sched *me = w->on, *from = NULL;
+  fiber *got[WOKEN / 2];
+  int32_t n = 0;
+  if (!takes_woken(w)) return 0;
+  mu_lock(&io->lock);
+  if (takes_woken(w) && atomic_load(&io->laid)) {
+    atomic_store(&io->laid, 0); /* first: whoever puts one in looks at it afterwards */
+    for (seat *v = io->seats; v && !n; v = v->next)
+      if (v != w && (n = woken_half(v, got))) from = v->on;
+    for (const seat *v = io->seats; v; v = v->next)
+      if (atomic_load(&v->tail) != atomic_load(&v->head)) { atomic_store(&io->laid, 1); break; }
+  }
+  if (!n && takes_woken(w) && (got[0] = soon_look(w))) {
+    from = atomic_load(&got[0]->on);
+    n = 1;
+#ifdef PION_AIO_TESTING
+    atomic_fetch_add(&g_unstuck, 1);
+#endif
+  }
+  if (n) {
+    w->turn = atomic_load_explicit(&from->turn, memory_order_relaxed);
+    POST_GAP();
+    pthread_mutex_lock(&from->mu);
+    for (int32_t i = 0; i < n; i++) {
+      here_left(from, got[i]);
+      atomic_store(&got[i]->on, me); /* before the task looks whether it was canceled, see `fiber_tell` */
+    }
+    pthread_mutex_unlock(&from->mu);
+    atomic_fetch_sub_explicit(&from->busy, n, memory_order_relaxed);
+    atomic_fetch_add_explicit(&me->busy, n, memory_order_relaxed);
+#ifdef PION_AIO_TESTING
+    atomic_fetch_add(&g_taken, n);
+#endif
+  }
+  mu_unlock(&io->lock);
+  for (int32_t i = 0; i < n; i++) {
+    got[i]->nth = 0;
+    here_add(me, got[i]);
+    if (!i || !woken_put(w, got[i])) fiber_ready(got[i]);
+  }
+  return n > 0;
+}
+/* With the Io's lock: a guest looks, for tasks of its own, and may not take what was woken. A hired thread with nothing to do
+ * looks from here on, for both. */
+static int watch_pass(seat *v) {
+  for (seat *x = v->io->seats; x; x = x->next) {
+    int32_t sleeps = 1;
+    if (!x->hired || !woken_sees(x) || !atomic_compare_exchange_strong(&x->idle, &sleeps, 2)) continue;
+    atomic_store(&v->idle, 1);
+    poke(x->on->wake_fd);
+    return 1;
+  }
+  return 0;
+}
 /* Nothing can go on: once, until something came or it is time to look again. A thread may have seats of several Ios, and be
- * the one that looks in each: none of them may wait for another. */
+ * the one that looks in each: none of them may wait for another. Who took something that was woken stays at it for a while,
+ * since more of it is likely to come, and whoever puts it there then need not call anybody. */
 static void sched_idle(sched *s) {
   int64_t wait = FOREVER;
+  if (atomic_load(&s->find) && atomic_exchange(&s->find, 0))
+    for (seat *v = s->seats; v; v = v->beside) v->vain = 0;
   for (seat *v = s->seats; v; v = v->beside) {
     int32_t was = 0, none = 0;
     io_t *io = v->io;
     if (atomic_compare_exchange_strong(&v->idle, &was, 1)) atomic_fetch_add(&io->nidle, 1);
     if (was != 2) {
-      if (!atomic_load(&io->nfresh)) continue;
+      int woken = atomic_load(&io->laid) && takes_woken(v);
+      if (!woken && !atomic_load(&io->nfresh) && v->vain >= ST_STAY) continue;
       mu_lock(&io->lock);
 #ifdef PION_AIO_TESTING
       if (was && !atomic_load(&io->watched) && seat_sees(v) && !atomic_load(&io->hands)) atomic_fetch_add(&g_missed, 1);
 #endif
-      int mine = seat_sees(v) && atomic_compare_exchange_strong(&io->watched, &none, 1);
+      int mine = (woken || seat_sees(v) || v->vain < ST_STAY) && atomic_compare_exchange_strong(&io->watched, &none, 1);
       if (mine) atomic_store(&v->idle, 2);
       mu_unlock(&io->lock);
       if (!mine) continue;
     }
     POST_GAP(); /* it looks late */
+    if (woken_look(v)) { v->vain = 0; return; }
     if (seat_look(v)) return;
     POST_GAP(); /* and is late to say that it stops */
     mu_lock(&io->lock);
-    int more = seat_sees(v);
+    int more = seat_sees(v), passed = atomic_load(&io->laid) && !takes_woken(v) && watch_pass(v);
+    int64_t next = LOOK;
+    if (passed) more = 0;
+    else if (!more && v->vain < ST_STAY && atomic_load(&io->nidle) < atomic_load(&io->nhired) + atomic_load(&io->guests)) {
+      more = 1;
+      next = ST_STEP(v);
+      if (next > LOOK) next = LOOK;
+      v->vain++;
+    }
     HANDS(io, 1);
-    if (!more) {
+    if (!more && !passed) {
       atomic_store(&v->idle, 1);
       atomic_store(&io->watched, 0);
     }
     mu_unlock(&io->lock);
-    if (more) wait = LOOK;
-    else if (atomic_load(&io->nfresh)) seat_call(io, 1); /* who added that may have seen that somebody looks */
+    if (more) wait = next < wait ? next : wait;
+    else if (!passed && (atomic_load(&io->nfresh) || atomic_load(&io->laid))) seat_call(io, 1); /* who added that may have seen that somebody looks */
     HANDS(io, -1);
   }
   for (seat *v = s->seats; v && wait == FOREVER; v = v->beside)
-    if (atomic_load(&v->io->nfresh)) wait = LOOK_ANYWAY;
+    if (atomic_load(&v->io->nfresh) || (atomic_load(&v->io->laid) && takes_woken(v))) wait = LOOK_ANYWAY;
   sched_ask(s, wait);
 }
 /* It has something to do again. */
@@ -485,7 +793,7 @@ static void sched_busy(sched *s) {
     if (was != 2) continue;
     HANDS(v->io, 1);
     atomic_store(&v->io->watched, 0);
-    if (atomic_load(&v->io->nfresh)) seat_call(v->io, 1); /* somebody else goes on with that */
+    if (atomic_load(&v->io->nfresh) || atomic_load(&v->io->laid)) seat_call(v->io, 1); /* somebody else goes on with that */
     HANDS(v->io, -1);
   }
 }

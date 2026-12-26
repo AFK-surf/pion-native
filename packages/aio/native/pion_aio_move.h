@@ -8,7 +8,7 @@
  * Only one that waits goes, and only where the wait says so (`roams`). 1: in `fiber_recv`, `fiber_send` or `fiber_nap`, since
  * nothing but the kernel can end those. 2: in `fiber_wait`, for a `Channel` or a lock, which another task ends. It is given
  * away only once the wait is over: then no other thread knows of it, and it is in no list but that of those that can go on.
- * With 2 whoever wakes it may also take it along at once (`fiber_pull`). Never one that
+ * With 2 whoever wakes it takes it along at once (`fiber_along`). Never one that
  * has a group open, whose tasks are at this thread, nor one that `stays`: it has a Pion `Mutex`, which the thread has to
  * unlock that locked it, or a batch, whose ring is the thread's, or it asked for it (`pion_aio_stay`). What a compiler may
  * keep of a thread across a call (where its own things are, that of `errno` too) must not be kept across those waits. So a
@@ -56,43 +56,55 @@ static void fiber_arrived(sched *s, fiber *f) {
   here_add(s, f);
   s->lap.since = 0; /* with more to do than what it measured so far */
 }
-/* `f` waits at another thread, and a task of this one wakes it: 1, it goes on here, behind it. That saves both threads from
- * telling each other each time, which takes several times as long as all that two such tasks do in between. Only when both
- * waited again soon after they had last been told of each other like that: whoever computes for longer is better off with a
- * core for each. And only while there are not more here than there, or hardly: else all that wait for one would gather
- * around it.
+/* `f` waits at another thread, and a task of this one wakes it: 1, it goes on here. So two that talk to each other are at one
+ * thread from then on, and none has to be told of anything, which takes several times as long as all that such two do in
+ * between. Where that would be too many for one thread those with nothing to do take some again (`woken_look`). Not if the one
+ * that wakes it goes on for long after that, or did not show yet that it does not: both are better off with a core for each,
+ * and nobody waits here for longer than he would there.
  *
  * Whoever wakes one has taken it out of what it waited in, so nobody else does. It has no time in its thread's heap and
  * nothing in its ring (`roams`), and with `loose` it is off its stack. So all that its thread still knows of it is `here`. */
-static int fiber_pull(fiber *f) {
-  sched *s = t_sched, *from = f->on;
-  if (!s || !s->seats || !f->as) return 0;
-  if (!atomic_load_explicit(&f->loose, memory_order_acquire)) return 0; /* it may still run */
-  seat *v = s->seats;
-  while (v && v->io != f->of->io) v = v->beside;
-  if (!v || !may_run(v, f)) return 0;
-  int32_t more = atomic_load_explicit(&s->busy, memory_order_relaxed) - atomic_load_explicit(&from->busy, memory_order_relaxed);
+static __attribute__((noinline)) int fiber_fetch(sched *s, fiber *f, io_t **call, int calm) {
+  sched *from = f->on;
+  int quick = is_quick(s) || MOVE_ALL(), how = NOT_ALONG;
+  pace_from(s);
+  if (!atomic_load_explicit(&f->loose, memory_order_acquire)) return NOT_ALONG; /* it may still run, or it has to stay */
+  seat *v = seat_in(s, f->of->io);
+  if (!v || !may_run(v, f)) return NOT_ALONG;
+  if (!woken_room(v)) return NOT_ALONG; /* it need not wait behind so many */
   POST_GAP();
   pthread_mutex_lock(&from->mu);
-  int here = atomic_load_explicit(&f->loose, memory_order_relaxed); /* 0: a cancel was first, and it goes on there */
-  if (here) here = MOVE_ALL() || (s->cur->quick && f->quick && more <= atomic_load_explicit(&from->busy, memory_order_relaxed) / 8);
-  if (here) {
+  if (!atomic_load_explicit(&f->loose, memory_order_relaxed)) {} /* a cancel was first, and it goes on there */
+  else if (!quick && !calm && atomic_load(&from->rests)) how = fiber_list(from, f) ? TO_TELL : IS_TOLD;
+  else {
+    here_left(from, f);
     atomic_store_explicit(&f->loose, 0, memory_order_relaxed);
     f->in_ring = 0;
-    f->since = 0;
-    here_left(from, f);
     atomic_store(&f->on, s); /* before it looks whether it was canceled, see `fiber_tell` */
+    how = ALONG;
   }
   pthread_mutex_unlock(&from->mu);
-  if (!here) return 0;
+  if (how != ALONG) return how;
   atomic_fetch_sub_explicit(&from->busy, 1, memory_order_relaxed);
   atomic_fetch_add_explicit(&s->busy, 1, memory_order_relaxed);
-  fiber_arrived(s, f);
-  fiber_ready(f);
+  f->nth = 0;
+  here_add(s, f);
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_pulled, 1);
 #endif
-  return 1;
+  *call = quick ? soon_put(s, f) : woken_lay(s, f);
+  return ALONG;
+}
+/* The running task wakes `f`, which waits for another task (`roams`), here or at another thread. 1: it goes on here, and
+ * `call` is for `seats_told`, without any lock. */
+QUICK int fiber_along(fiber *f, io_t **call, int calm) {
+  sched *s = t_sched;
+  if (f->on != s) return s && s->seats ? fiber_fetch(s, f, call, calm) : NOT_ALONG;
+  if (!atomic_load_explicit(&f->loose, memory_order_relaxed)) return NOT_ALONG; /* it has to stay, or there is one thread */
+  atomic_store_explicit(&f->loose, 0, memory_order_relaxed);
+  f->in_ring = 0;
+  *call = soon_over(s, f);
+  return ALONG;
 }
 /* The running one can go on already, but its stack is in use still.
  * The thread it goes to may be over by now, and its Io too: but not while a task of that Io is here which may go there. */
@@ -196,6 +208,7 @@ static void sched_even(sched *s, int64_t now, int64_t lap) {
 /* From time to time, between two tasks. */
 static void sched_share(sched *s) {
   int64_t now = now_ns();
+  if (s->switches >= s->share_at) turns_over(s, now);
   if (s->lap.give > 0) {
     if (now < s->lap.until && !MOVE_ALL()) {
       if (s->nready >= 2) sched_give(s, s->lap.give);

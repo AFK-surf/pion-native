@@ -2541,3 +2541,56 @@ test "DASH: manifests and indexes with errors in them never crash it" {
     _ => panic("an index of indexes")
   }
 }
+
+test "set_video_skip_before and set_video_discard on a stream" {
+  // Use a non-zero initial TS clock (`from_s = 10`) so stream time != reader time.
+  let whole = film("mpegts", 64, 48, 5, from_s=10)
+  let site = Site::new()
+  let parts = cut_ts(whole)
+  expect(parts.length() == 5, "\{parts.length()} segments")
+  site.put("index.m3u8", text(playlist(put_parts(site, "a", parts, "ts"))))
+
+  let (s0, r0) = open(site, options())
+  let _ = good(r0.info(), "info0")
+  let base = read_all(site, s0, r0)
+  r0.close()
+  s0.close()
+
+  // Skip video frames ending at or before 2.0s in stream time while keeping all audio.
+  let cutoff = 2000000L
+  let (s, r) = open(site, options())
+  let _ = good(r.info(), "info")
+  good(r.set_video_skip_before(Some(cutoff)), "set_video_skip_before")
+  let skipped_run = read_all(site, s, r)
+  let skipped_n = r.take_skipped_video()
+  expect(r.take_skipped_video() == 0L, "take_skipped_video resets to 0")
+
+  let kept_want : Array[ffmpeg::VideoFrame] = []
+  let mut want_skipped = 0L
+  for f in base.pictures {
+    if f.pts_us + f.duration_us <= cutoff {
+      want_skipped = want_skipped + 1L
+    } else {
+      kept_want.push(f)
+    }
+  }
+  expect(want_skipped >= 45L, "expected >=45 skipped frames, got \{want_skipped}")
+  expect(skipped_n == want_skipped, "skipped_n=\{skipped_n} != want_skipped=\{want_skipped}")
+  same_pictures(skipped_run.pictures, kept_want, 0L, "skipped stream pictures")
+  same_sound(skipped_run.sounds, base.sounds, 0L, "skipped stream sound")
+
+  // `Stream::seek` clears `video_skip_before` and `video_discard`; reading from 0 returns all frames.
+  good(r.set_video_discard(ffmpeg::VideoDiscard::NonRef), "set_video_discard NonRef")
+  s.seek(0L)
+  let after_seek = read_all(site, s, r)
+  expect(r.take_skipped_video() == 0L, "seek clears skip_before")
+  same_pictures(after_seek.pictures, base.pictures, 0L, "after seek pictures")
+  same_sound(after_seek.sounds, base.sounds, 0L, "after seek sound")
+
+  // Resetting discard to Default and closing.
+  good(r.set_video_discard(ffmpeg::VideoDiscard::Default), "set_video_discard Default")
+  r.close()
+  s.close()
+  expect(r.set_video_skip_before(None) is Err(Closed), "closed skip")
+  expect(r.set_video_discard(ffmpeg::VideoDiscard::NonRef) is Err(Closed), "closed discard")
+}

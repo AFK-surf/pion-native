@@ -39,6 +39,9 @@ pub struct StreamReader {
   priv mut quality : Int
   priv mut heard : Int64
   priv mut failed : Option[StreamError]
+  priv mut video_skip_before : Option[Int64]
+  priv mut skipped_video : Int64
+  priv mut video_discard : ffmpeg::VideoDiscard
 }
 
 /// The one reader of the stream; `BadArg` for a second one.
@@ -69,6 +72,9 @@ pub fn Stream::reader(self : Stream) -> Result[StreamReader, StreamError] {
           quality: 0,
           heard: 0L,
           failed: None,
+          video_skip_before: None,
+          skipped_video: 0L,
+          video_discard: ffmpeg::VideoDiscard::Default,
         },
       )
     }
@@ -79,6 +85,11 @@ pub fn Stream::reader(self : Stream) -> Result[StreamReader, StreamError] {
 fn StreamReader::drop_play(self : StreamReader, n : Int) -> Unit {
   let p = self.plays[n]
   if let Some(r) = p.reader {
+    if n == 0 {
+      if let Ok(k) = r.take_skipped_video() {
+        self.skipped_video = self.skipped_video + k
+      }
+    }
     let _ = r.close()
   }
   if let Some(run) = p.run {
@@ -105,6 +116,8 @@ fn StreamReader::follow(self : StreamReader) -> Bool {
   self.shown_us = None
   self.picture_end_us = 0L
   self.sound_end_us = 0L
+  self.video_skip_before = None
+  self.video_discard = ffmpeg::VideoDiscard::Default
   true
 }
 
@@ -167,6 +180,15 @@ fn StreamReader::open_run(self : StreamReader, n : Int, run : Run) -> Result[Uni
   }
   match ffmpeg::Reader::open_parts(run.parts, options) {
     Ok(r) => {
+      if n == 0 && self.video_discard != ffmpeg::VideoDiscard::Default {
+        match r.set_video_discard(self.video_discard) {
+          Ok(_) => ()
+          Err(e) => {
+            let _ = r.close()
+            return Err(self.error_of(e))
+          }
+        }
+      }
       p.reader = Some(r)
       Ok(())
     }
@@ -278,6 +300,19 @@ fn StreamReader::place(self : StreamReader, n : Int) -> Result[Unit, StreamError
         Ok(_) => ()
         Err(e) => return Err(self.error_of(e))
       }
+    }
+  }
+  if n == 0 {
+    if self.video_discard != ffmpeg::VideoDiscard::Default {
+      if let Some(r) = p.reader {
+        match r.set_video_discard(self.video_discard) {
+          Ok(_) => ()
+          Err(e) => return Err(self.error_of(e))
+        }
+      }
+    }
+    if self.video_skip_before is Some(_) {
+      self.apply_video_skip()?
     }
   }
   Ok(())
@@ -513,6 +548,80 @@ fn StreamReader::give_up(self : StreamReader, e : StreamError) -> Result[Option[
 /// The quality of the last picture: an index into `StreamInfo.qualities`.
 pub fn StreamReader::quality(self : StreamReader) -> Int {
   self.quality
+}
+
+fn sub_sat(a : Int64, b : Int64) -> Int64 {
+  if b > 0L && a < -9223372036854775807L + b {
+    -9223372036854775807L
+  } else if b < 0L && a > 9223372036854775807L + b {
+    9223372036854775807L
+  } else {
+    a - b
+  }
+}
+
+fn StreamReader::apply_video_skip(self : StreamReader) -> Result[Unit, StreamError] {
+  let p = self.plays[0]
+  match (p.reader, p.zero_us) {
+    (Some(r), Some(zero)) => {
+      let mapped = match self.video_skip_before {
+        Some(t) => Some(sub_sat(t, zero))
+        None => None
+      }
+      match r.set_video_skip_before(mapped) {
+        Ok(_) => Ok(())
+        Err(e) => Err(self.error_of(e))
+      }
+    }
+    _ => Ok(())
+  }
+}
+
+/// Skips video-frame RGBA conversion and output for frames whose end (`pts_us + duration_us`) is at or before
+/// `min_pts_us` in stream time, while still decoding them to keep reference frames intact and still returning all
+/// audio frames. Pass `None` to stop skipping. `Stream::seek` clears this.
+pub fn StreamReader::set_video_skip_before(
+  self : StreamReader,
+  min_pts_us : Option[Int64],
+) -> Result[Unit, StreamError] {
+  if let Some(e) = self.failed {
+    return Err(e)
+  }
+  let _ = self.follow()
+  self.video_skip_before = min_pts_us
+  self.apply_video_skip()
+}
+
+/// Returns and resets the number of video frames skipped by `set_video_skip_before` since the last call.
+pub fn StreamReader::take_skipped_video(self : StreamReader) -> Int64 {
+  if let Some(r) = self.plays[0].reader {
+    if let Ok(k) = r.take_skipped_video() {
+      self.skipped_video = self.skipped_video + k
+    }
+  }
+  let total = self.skipped_video
+  self.skipped_video = 0L
+  total
+}
+
+/// Controls which video frames the decoder itself may skip (`ffmpeg::Reader::set_video_discard`).
+/// `Stream::seek` resets this to `VideoDiscard::Default`.
+pub fn StreamReader::set_video_discard(
+  self : StreamReader,
+  mode : ffmpeg::VideoDiscard,
+) -> Result[Unit, StreamError] {
+  if let Some(e) = self.failed {
+    return Err(e)
+  }
+  let _ = self.follow()
+  self.video_discard = mode
+  if let Some(r) = self.plays[0].reader {
+    match r.set_video_discard(mode) {
+      Ok(_) => ()
+      Err(e) => return Err(self.error_of(e))
+    }
+  }
+  Ok(())
 }
 
 /// Frees what the reader holds. The stream needs its own `close`.

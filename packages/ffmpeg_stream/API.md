@@ -15,7 +15,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
 - **[Reading pictures and sound](#reading-pictures-and-sound)**
   - Types: [`StreamReader`](#streamreader)
   - `Stream`: [`reader`](#streamreader-1)
-  - `StreamReader`: [`info`](#streamreaderinfo), [`read_frame`](#streamreaderread_frame), [`quality`](#streamreaderquality), [`close`](#streamreaderclose)
+  - `StreamReader`: [`info`](#streamreaderinfo), [`read_frame`](#streamreaderread_frame), [`quality`](#streamreaderquality), [`set_video_skip_before`](#streamreaderset_video_skip_before), [`take_skipped_video`](#streamreadertake_skipped_video), [`set_video_discard`](#streamreaderset_video_discard), [`close`](#streamreaderclose)
 
 - **[Qualities and sounds](#qualities-and-sounds)**
   - Types: [`Quality`](#quality), [`Sound`](#sound)
@@ -328,6 +328,36 @@ pub fn StreamReader::quality(self : StreamReader) -> Int
 ```
 
 The quality of the last picture: an index into `StreamInfo.qualities`.
+
+### `StreamReader::set_video_skip_before`
+
+```pion
+pub fn StreamReader::set_video_skip_before(
+  self : StreamReader,
+  min_pts_us : Option[Int64],
+) -> Result[Unit, StreamError]
+```
+
+Skips video-frame RGBA conversion and output for frames whose end (`pts_us + duration_us`) is at or before `min_pts_us` in stream time, while still decoding them to keep reference frames intact and still returning all audio frames. Pass `None` to stop skipping. `Stream::seek` clears this.
+
+### `StreamReader::take_skipped_video`
+
+```pion
+pub fn StreamReader::take_skipped_video(self : StreamReader) -> Int64
+```
+
+Returns and resets the number of video frames skipped by `set_video_skip_before` since the last call.
+
+### `StreamReader::set_video_discard`
+
+```pion
+pub fn StreamReader::set_video_discard(
+  self : StreamReader,
+  mode : ffmpeg::VideoDiscard,
+) -> Result[Unit, StreamError]
+```
+
+Controls which video frames the decoder itself may skip (`ffmpeg::Reader::set_video_discard`). `Stream::seek` resets this to `VideoDiscard::Default`.
 
 ### `StreamReader::close`
 

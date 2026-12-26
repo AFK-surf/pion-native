@@ -37,6 +37,7 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 | HDR: turn it into SDR, or keep it | Reading: `ReadOptions.hdr`. Writing: `VideoConfig.transfer` and `VideoConfig.light` |
 | Encode and decode in hardware | `VideoConfig.encoder` (`h264_videotoolbox`, for one); `ReadOptions.hardware` |
 | A file of about a given size | Two passes: `measure`, then `transcode`; with a `Writer`: `Writer::measure` |
+| Play a film | [`ffmpeg_player`](../ffmpeg_player/README.md); sound alone, on a loudspeaker: [`audio_out`](../audio_out/README.md) |
 | Play HLS and DASH (films cut into small pieces, to be played over the network) | [`ffmpeg_stream`](../ffmpeg_stream) |
 | Write HLS or DASH into a local folder | `Writer::open` with the `format` `hls` or `dash` (encodes; `remux` cannot) |
 | Change the title, tags, chapters and cover | `metadata` of `remux`, `WriterConfig.metadata` for a new file |
@@ -57,7 +58,7 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 
 **Not there yet** (what is marked "in work" is being written):
 
-- Playing: sound on a loudspeaker, pictures on a screen (in work)
+- Smooth playing of 4K and HDR (in work): [`ffmpeg_player`](../ffmpeg_player/README.md) plays films, but 4K and HDR do not run smoothly yet
 - Pictures that stay in the graphics card's memory from decoding through scaling to encoding
 - Tracks of other data: positions and sensors of cameras (`gpmd` of GoPro), KLV. They are neither read nor copied
 

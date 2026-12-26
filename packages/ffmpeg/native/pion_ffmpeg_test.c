@@ -8662,11 +8662,14 @@ static void test_video_skip_before(void) {
 }
 
 static void test_video_decode_catchup(void) {
-    // 1. MP4, MKV, WebM, MPEG-TS, and FLV — FRAMES (50) frames at 25fps (2.0s), g=20 -> keyframes at 0, 800ms, 1600ms.
+    // 1. MP4, MKV, WebM (when libvpx+libopus are built), MPEG-TS, and FLV — FRAMES (50) frames at 25fps (2.0s), g=20 -> keyframes at 0, 800ms, 1600ms.
     char mp4[512], mkv[512], webm[512], ts[512], flv[512];
+    int has_webm = avcodec_find_encoder_by_name("libvpx") != NULL && avcodec_find_encoder_by_name("libopus") != NULL;
     make(at(mp4, "catchup.mp4"), NAMES("mp4\0\0mpeg4\0\0g=20\nbf=2\0aac\0"), 4000000);
     make(at(mkv, "catchup.mkv"), NAMES("matroska\0\0mpeg4\0\0g=20\nbf=2\0pcm_s16le\0"), 4000000);
-    make(at(webm, "catchup.webm"), NAMES("webm\0\0libvpx\0\0g=20\0libopus\0"), 4000000);
+    if (has_webm) {
+        make(at(webm, "catchup.webm"), NAMES("webm\0\0libvpx\0\0g=20\0libopus\0"), 4000000);
+    }
     make(at(ts, "catchup.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\nbf=2\0mp2\0"), 4000000);
     make(at(flv, "catchup.flv"), NAMES("flv\0\0flv\0\0g=20\0aac\0"), 4000000);
 
@@ -8752,6 +8755,9 @@ static void test_video_decode_catchup(void) {
     avcfg[PION_FFMPEG_RCFG_CHANNELS] = 2;
     avcfg[PION_FFMPEG_RCFG_THREADS] = 1;
     for (int fi = 0; fi < 5; fi++) {
+        if (fi == 2 && !has_webm) {
+            continue;
+        }
         // Reference counts and timestamps without any seek_keyframe call.
         int64_t ref_v_pts[FRAMES + 16];
         int64_t ref_a_pts[512];
@@ -8866,7 +8872,9 @@ static void test_video_decode_catchup(void) {
 
     CHECK(unlink(mp4) == 0);
     CHECK(unlink(mkv) == 0);
-    CHECK(unlink(webm) == 0);
+    if (has_webm) {
+        CHECK(unlink(webm) == 0);
+    }
     CHECK(unlink(ts) == 0);
     CHECK(unlink(flv) == 0);
     CHECK(unlink(ts1) == 0);

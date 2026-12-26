@@ -247,6 +247,7 @@ const CASES = [
   ['tall, with itself out of focus around it', { 1: 'tall.mp4' }, { canvas: { width: 640, height: 360, fps: 24 }, parts: [{ file: 1, startUs: 0, endUs: 2 * S, fit: 'blur' }] }],
   ['quick and slow', 'wide264.mp4', { parts: [{ startUs: 0, endUs: 2 * S, speed: 2 }, { startUs: 2 * S, endUs: 3 * S, speed: 0.5 }] }],
   ['faded', 'wide264.mp4', FADED],
+  ['nearer for a while', 'wide264.mp4', { zooms: [{ fromUs: 0.7 * S, untilUs: 3.1 * S, x: 0.5, y: 0.1, width: 0.4 }] }],
   ['with images on it, one of them for a while', 'wide264.mp4', {}, [
     { colour: '#f0c', x: 0.1, y: 0.1, width: 0.3, height: 0.3 },
     { colour: '#0f4', x: 0.5, y: 0.55, width: 0.3, height: 0.3, fromUs: 1 * S, untilUs: 2.5 * S },

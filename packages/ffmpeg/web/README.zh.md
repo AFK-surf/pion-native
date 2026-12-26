@@ -105,7 +105,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `media.samples({ startUs, endUs, signal })` | 一个 `Float32Array`：文件里这一段的声音，最多十分钟，格式是语音识别要的：单声道、每秒 16000 个采样，没有声音的地方是静音；整个文件没有声音就报 `no-sound`，文件在这一段里断掉就报 `incomplete` |
 | `media.lengthUs(edit)` | 剪辑后的视频有多长 |
 | `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`、`height`、`lengthUs`、`bytes`（估计值）、`decodedBy` 和 `encodedBy`（`browser` 或 `ffmpeg`）、`roomBytes`、`copy`（`{ possible: true, sound, bytes, encodedUs, patch? }`，其中 `sound` 是 `'copy'`、`'encode'` 或 `'none'`，`encodedUs` 是非关键帧剪口或改动段落附近需要重编的成片时间线微秒数，画面全部原样复制时为 0，`patch` 为 `true` 表示仅重编改动段落、未改 GOP 原样复制；或 `{ possible: false, because, sound, at? }`） |
-| `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`、`bytes`、`lengthUs`、`width`、`height`、`ms`、`copied`、`patch`（为 `true` 表示仅重编改动段落、未改 GOP 原样复制）、`because`（未走直拷的原因，直拷成功时为 `null`）、`sound`（`'copy'`、`'encode'` 或 `'none'`，反映实际走的声音路径）、`soundBy`（`'browser'`、`'ffmpeg'`，拷贝或无声时为 `null`）、`encodedUs`、`decodedBy`、`encodedBy`、`storedIn`、`fellBack`（复制或浏览器的编解码器在哪一步失败、因此换了别的办法；没有就是 null）、`release()`；同一时间只能导出一个。`copy` 默认是 `'auto'`：原样复制没有改动的画面，非关键帧 H.264/HEVC 剪切点仅重编边界 GOP 桥接，在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时对叠图（`overlays`）、画中画（`over`）、转场（`enter`）、淡入淡出和单段滤镜仅重编改动段落、其余 GOP 原样复制，声音未改动时对 AAC-LC 只重编剪切处，加了配乐（`sounds`）、调了音量或拼接含无声片段时仍原样复制画面、只重编声音（缺少索引结尾的截断输入会闭环报错，损坏的 NAL 长度会回退到重编，而 NAL 长度完好的包内负载损坏仅在重编时检出）；`'never'` 则一律重新编码，用在 `plan` 里还可以免去为此读文件。凡是需要重新编码声音的导出（包括只转了画面、调低音量等情况），只要浏览器支持，均优先使用 WebCodecs `AudioEncoder` 编码为 48 kHz 双声道 AAC-LC（单声道或 44.1 kHz 源片会转为 48 kHz 双声道），不支持或失败时自动回退 FFmpeg AAC；未改动声音的原样复制保持逐字节不变 |
+| `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`、`bytes`、`lengthUs`、`width`、`height`、`ms`、`copied`、`patch`（为 `true` 表示仅重编改动段落、未改 GOP 原样复制）、`because`（未走直拷的原因，直拷成功时为 `null`）、`sound`（`'copy'`、`'encode'` 或 `'none'`，反映实际走的声音路径）、`soundBy`（`'browser'`、`'ffmpeg'`，拷贝或无声时为 `null`）、`encodedUs`、`decodedBy`、`encodedBy`、`storedIn`、`fellBack`（复制或浏览器的编解码器在哪一步失败、因此换了别的办法；没有就是 null）、`release()`；同一时间只能导出一个。`copy` 默认是 `'auto'`：原样复制没有改动的画面，非关键帧 H.264/HEVC 剪切点仅重编边界 GOP 桥接，在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时对叠图（`overlays`）、画中画（`over`）、转场（`enter`）、放大局部（`zooms`）、淡入淡出和单段滤镜仅重编改动段落、其余 GOP 原样复制，声音未改动时对 AAC-LC 只重编剪切处，加了配乐（`sounds`）、调了音量或拼接含无声片段时仍原样复制画面、只重编声音（缺少索引结尾的截断输入会闭环报错，损坏的 NAL 长度会回退到重编，而 NAL 长度完好的包内负载损坏仅在重编时检出）；`'never'` 则一律重新编码，用在 `plan` 里还可以免去为此读文件。凡是需要重新编码声音的导出（包括只转了画面、调低音量等情况），只要浏览器支持，均优先使用 WebCodecs `AudioEncoder` 编码为 48 kHz 双声道 AAC-LC（单声道或 44.1 kHz 源片会转为 48 kHz 双声道），不支持或失败时自动回退 FFmpeg AAC；未改动声音的原样复制保持逐字节不变 |
 | `media.plan(edit, { format: 'gif', longSide, fps, … })`、`media.export(edit, { format: 'gif', longSide, fps, overlays, handle, onProgress, signal })` | 换成 GIF 动图，见下文 |
 | `engine.join({ 1: media, 2: another })` | 把几个文件当成一个用，media 的调用除了 `peaks` 和 `samples` 都有；见下文 |
 | `media.close()`、`engine.close()` | 之后再用就会抛出 `closed` |
@@ -188,9 +188,23 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 - `frame`、`play` 和 `export` 都有它，`thumbnails` 没有。和转场一样，设备太慢、来不及同时做两个画面时，播放会用稍早的一张，或者先不显示，声音不停；导出则每一张都等。有画中画的导出在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时，只重编画中画段落、未改 GOP 原样复制（`plan.copy` 为 `possible: true, patch: true`）；否则不会原样复制（`plan` 会说 `over` 或 `too-much`）。
 - 它实际盖住成片的哪些像素，用 `ffmpeg-web/edit.js` 里的 `overBox(box, { width, height })` 算。
 
+**放大局部**：剪辑里的 `zooms` 是一个列表，说哪几段时间里把画面的哪一块放大来看，比如录屏里点的那个按钮：
+
+| 字段 | 取值 |
+| --- | --- |
+| `fromUs`、`untilUs` | 从什么时候到什么时候，按剪辑后视频的时间算；推过去和退回来都算在里面 |
+| `x`、`y`、`width` | 把成片的哪一块放到和整个画面一样大：离左边、上边多远，有多宽，都按成片宽高的比例写。`width` 是 0.25（放大 4 倍）到 1。高也是这个比例，所以这一块总和成片一个形状 |
+| `easeUs` | 推过去要多久，退回来也是这么久：不写就是 600,000，最多占这一段的三分之一。写 0 就是直接切过去 |
+
+- **看起来是匀的**：起步和收尾都慢，一张到一张按倍数放大，不是每张多出同样的像素。前一段结束时后一段正好开始（相差不到 1 毫秒）的，画面从前一块直接移到后一块，中间不退回全景。两段时间重叠会报 `bad-edit`；伸出边缘的往里挪，太小的放宽。
+- **它是最后一步**：这时画面已经裁好、转好、摆正，黑边或虚化的背景也在里面，转场中间也一样。画中画和导出时加的图片（`overlays`）不算在内，位置和大小都不变。
+- **像素直接取自原片**，不是把缩小了的成片再放大：3840x2160 的片子导出成 1920x1080，放大两倍来看，和不放大时一样清楚。
+- `frame`、`play`、`thumbnails` 和 `export` 都有它，GIF 里也有。有放大局部的导出在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时，只重编放大的段落、未改 GOP 原样复制（`plan.copy` 为 `possible: true, patch: true`）；否则不会原样复制（`plan` 会说 `changed` 或 `too-much`）。`turned` 和 `flipped` 会带着这些块一起转、一起翻。
+- 某个时间看到的是哪一块，用 `ffmpeg-web` 里的 `viewAt(zooms, atUs)` 算，得到 `{ x, y, width }`：和出画面用的是同一份数，网页要在旁边画点什么就用它。
+
 **错误**都是带 `reason` 的 `EngineError`：`cancelled`、`closed`（文件或引擎已经关闭）、`busy`（上一个导出还没完成）、`not-a-video`、`no-decoder`、`no-picture`（文件里没有画面，或者没有一张完整的）、`no-sound`（声音同理）、`bad-edit`、`no-space`、`file-gone`、`incomplete`（见下文）、`out-of-memory`、`failed`。剪辑里如果有表格中没有的字段、数值或类型，就是 `bad-edit`；引擎不会去猜。
 
-**GIF 动图**里的画面和导出成 MP4 时一样，转场和画中画也在，只是没有声音（给了 `sounds` 也不报错，直接不用），放完自动从头再放，一直循环。`longSide` 是长边的像素数，16 到 1080，不写就是 480，不会比剪辑后的视频更大；`fps` 是每秒几张，1 到 50，不写就是 12。`shortSide`、`videoBitRate` 和 `copy` 只用于 MP4，写在这里会报 `bad-edit`；反过来，MP4 也不接受 `longSide` 和 `fps`。这个引擎能做哪些格式，看 `ffmpeg-web` 里的 `FORMATS`。`encodedBy` 总是 `ffmpeg`，`copied` 总是 false。GIF 有多大，要看画面里动的东西有多少，事先算不准，所以 `plan` 给的 `bytes` 是 null；导出时 `onProgress({ progress, bytes })` 会告诉你已经写了多少。前面将近一半的时间里它是 0：所有画面共用 256 种颜色，FFmpeg 要先看完整个视频选好颜色，才开始写第一张。GIF 的时间以百分之一秒为单位，所以每秒 12 张时，每张停 8 或 9 个单位；误差不会越积越多，总长度最多差百分之一秒。视频短得不够一张画面时，也会有一张。不管视频多长，内存里同时只有一张画面，另外记着每种颜色出现过多少次：前 65,536 种颜色逐一记，之后再出现的，和已有颜色只差最后一位的就算作同一种，所以这份记录再大也就约 120 MB，那得是满屏噪点的视频。画面中途和导出 MP4 时一样要过一道 4:2:0，所以大片纯色的视频，做出来可能比直接用 `ffmpeg` 命令大一成左右。文件写到哪里，和 MP4 一样。
+**GIF 动图**里的画面和导出成 MP4 时一样，转场、画中画和放大局部也在，只是没有声音（给了 `sounds` 也不报错，直接不用），放完自动从头再放，一直循环。`longSide` 是长边的像素数，16 到 1080，不写就是 480，不会比剪辑后的视频更大；`fps` 是每秒几张，1 到 50，不写就是 12。`shortSide`、`videoBitRate` 和 `copy` 只用于 MP4，写在这里会报 `bad-edit`；反过来，MP4 也不接受 `longSide` 和 `fps`。这个引擎能做哪些格式，看 `ffmpeg-web` 里的 `FORMATS`。`encodedBy` 总是 `ffmpeg`，`copied` 总是 false。GIF 有多大，要看画面里动的东西有多少，事先算不准，所以 `plan` 给的 `bytes` 是 null；导出时 `onProgress({ progress, bytes })` 会告诉你已经写了多少。前面将近一半的时间里它是 0：所有画面共用 256 种颜色，FFmpeg 要先看完整个视频选好颜色，才开始写第一张。GIF 的时间以百分之一秒为单位，所以每秒 12 张时，每张停 8 或 9 个单位；误差不会越积越多，总长度最多差百分之一秒。视频短得不够一张画面时，也会有一张。不管视频多长，内存里同时只有一张画面，另外记着每种颜色出现过多少次：前 65,536 种颜色逐一记，之后再出现的，和已有颜色只差最后一位的就算作同一种，所以这份记录再大也就约 120 MB，那得是满屏噪点的视频。画面中途和导出 MP4 时一样要过一道 4:2:0，所以大片纯色的视频，做出来可能比直接用 `ffmpeg` 命令大一成左右。文件写到哪里，和 MP4 一样。
 
 **后面缺了一截的文件**，比如没下载完的：文件完整时 `media.missing` 是 null，否则是 `{ fromUs, lengthUs }`。
 

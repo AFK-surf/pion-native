@@ -14,7 +14,7 @@ import { dirtyIntervalsOf, planPatch } from '../src/patch.js';
 import { COPY, CUT, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { copyPictures, transcode } from '../src/transcode.js';
-import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, entersOf, fadedTo, framesUntil, gifSize, isSeen, jobParts, joinOf, LOOKS, overAt, overBox, overlayBox, oversOf, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, uprightSize, videoFilters, withPicture } from '../src/edit.js';
+import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, cubicOf, editedSize, entersOf, fadedTo, flipped, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, oversOf, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { heard, Mix, mixFor } from '../src/mix.js';
 import { Pace } from '../src/pace.js';
@@ -23,6 +23,7 @@ import { samplesOf, Thinner } from '../src/samples.js';
 import { AAC_FRAME_SAMPLES, extractAudioSpecificConfig, resetSoundEncoderCache, snapAudioBitRate, SoundEncoder, warmSoundEncoder } from '../src/sound-encoder.js';
 import { Timeline } from '../src/timeline.js';
 import { isCutShort, isIndexCutOff } from '../src/whole.js';
+import { viewAt } from '../src/zoom.js';
 import { serve } from '../serve.mjs';
 
 const S = 1e6;
@@ -213,6 +214,270 @@ test('a blurred picture lies behind one of another shape, in the same place for 
   }
   assert.equal(of({ fit: 'whole' }).behind, null);
   for (const fit of ['whole', 'blur']) assert.equal(picturesStay(stream, of({ fit }).all), false); // or the file were copied as it is
+});
+
+/** Whether two pieces of a frame are the same, but for how numbers are rounded. */
+const sameView = (is, wanted, said = '', within = 1e-9) => {
+  for (const key of ['x', 'y', 'width']) assert.ok(Math.abs(is[key] - wanted[key]) < within, `${said} ${key}: ${JSON.stringify(is)}, not ${JSON.stringify(wanted)}`);
+};
+const WHOLE = { x: 0, y: 0, width: 1 };
+
+test('a zoom takes 0.6 s to get to its piece, evenly to the eye, and as long to get back', () => {
+  const zoom = { fromUs: S, untilUs: 4 * S, x: 0.5, y: 0.125, width: 0.25 };
+  for (const none of [null, [], undefined]) sameView(viewAt(none, S), WHOLE);
+  for (const zooms of [[zoom], complete({ zooms: [zoom] }, 9 * S).zooms]) {
+    for (const [us, wanted] of [[0, WHOLE], [S - 1, WHOLE], [S, WHOLE], [1.6 * S, zoom], [2.5 * S, zoom], [3.4 * S, zoom], [4 * S, WHOLE], [9 * S, WHOLE]]) sameView(viewAt(zooms, us), wanted, `${us} us`);
+    for (const us of [1.59 * S, 3.41 * S]) assert.ok(viewAt(zooms, us).width > 0.25, `${us} us`);
+    // Halfway to 4 times it is 2 times as large, there and back; and whatever is on the piece moves on a straight line.
+    for (const us of [1.3 * S, 3.7 * S]) sameView(viewAt(zooms, us), { x: 0.5 * (2 / 3), y: 0.125 * (2 / 3), width: 0.5 }, `${us} us`);
+    for (let us = S; us < 1.6 * S; us += 10_000) {
+      const { x, y, width } = viewAt(zooms, us);
+      assert.ok(Math.abs(x / 0.5 - (1 - width) / 0.75) < 1e-9 && Math.abs(y / 0.125 - (1 - width) / 0.75) < 1e-9, `${us} us`);
+    }
+  }
+  // What is too small or beyond the frame is taken as near as can be.
+  sameView(viewAt([{ ...zoom, x: 0.95, y: -0.2, width: 0.1 }], 2 * S), { x: 0.75, y: 0, width: 0.25 });
+});
+
+test('a zoom of less than 1.8 s takes a third of its time to get there, stays for one and takes one to get back', () => {
+  for (const [length, ease] of [[9 * S, 0.6 * S], [1.8 * S, 0.6 * S], [1.5 * S, 0.5 * S], [0.9 * S, 0.3 * S], [0.12 * S, 0.04 * S]]) {
+    const zoom = { fromUs: S, untilUs: S + length, x: 0, y: 0, width: 0.25 };
+    const at = (us) => viewAt([zoom], S + us);
+    for (const us of [ease, length / 2, length - ease]) sameView(at(us), zoom, `${us} of ${length} us`);
+    for (const us of [ease / 2, length - ease / 2]) sameView(at(us), { ...WHOLE, width: 0.5 }, `${us} of ${length} us`);
+    for (const us of [0.95 * ease, length - 0.95 * ease]) assert.ok(at(us).width > 0.252, `${us} of ${length} us`);
+  }
+  // So does one that is to take longer than it can, and with no time to take it is there at once.
+  const short = { fromUs: 0, untilUs: 0.9 * S, x: 0, y: 0, width: 0.25 };
+  for (const us of [0.15 * S, 0.75 * S]) sameView(viewAt([{ ...short, easeUs: 2 * S }], us), { ...WHOLE, width: 0.5 });
+  for (const us of [0, 0.9 * S - 1]) sameView(viewAt([{ ...short, easeUs: 0 }], us), short);
+});
+
+test('from a zoom that meets the next one it goes straight there, however the two were rounded', () => {
+  for (const gap of [-400, 0, 400, 999]) {
+    const [a, b] = [{ fromUs: 0, untilUs: 3 * S, x: 0, y: 0, width: 0.5 }, { fromUs: 3 * S + gap, untilUs: 6 * S, x: 0.5, y: 0.5, width: 0.5 }];
+    const zooms = complete({ zooms: [b, a] }, 9 * S).zooms; // in whatever order
+    assert.equal(zooms[0].untilUs, zooms[1].fromUs, `gap of ${gap}`);
+    for (const us of [2.9 * S, 3 * S - 1, 3 * S]) sameView(viewAt(zooms, us), a, `gap of ${gap}, ${us} us`);
+    sameView(viewAt(zooms, 3.3 * S), { x: 0.25, y: 0.25, width: 0.5 });
+    sameView(viewAt(zooms, 4 * S), b);
+    // As a page has them, which completes nothing, they are nowhere apart by what could be seen.
+    for (let us = 2.9 * S; us < 4 * S; us += 100) sameView(viewAt([a, b], us), viewAt(zooms, us), `gap of ${gap}, ${us} us`, 0.002);
+  }
+  // On the way it is never farther off than at either end, and as fast at the end of the one as at the beginning of the other.
+  for (const [a, b] of [[0.4, 0.3], [0.3, 0.9], [0.25, 0.25], [1, 0.5]]) {
+    const zooms = complete({ zooms: [{ fromUs: 0, untilUs: 2 * S, x: 0, y: 0, width: a }, { fromUs: 2 * S, untilUs: 5 * S, x: 1 - b, y: 0.5 - b / 2, width: b }] }, 9 * S).zooms;
+    const widths = Array.from({ length: 600 }, (_, i) => viewAt(zooms, 2 * S + i * 1000).width);
+    assert.ok(widths.every((width) => width <= Math.max(a, b) + 1e-9 && width >= Math.min(a, b) - 1e-9), `from ${a} to ${b}: ${widths.filter((_, i) => i % 50 === 0)}`);
+    const speed = (us) => (viewAt(zooms, us + 500).x - viewAt(zooms, us - 500).x) * 1000;
+    for (const us of [2 * S, 2.6 * S]) assert.ok(Math.abs(speed(us)) < 0.01, `from ${a} to ${b}, at ${us} us: ${speed(us)} a second`);
+  }
+  // Two that are further apart have all of it between them.
+  const apart = complete({ zooms: [{ fromUs: 0, untilUs: S, x: 0, y: 0, width: 0.5 }, { fromUs: S + 1000, untilUs: 2 * S, x: 0, y: 0, width: 0.5 }] }, 9 * S).zooms;
+  sameView(viewAt(apart, S + 500), WHOLE);
+});
+
+test('zooms never lie on each other, however short they are and however they were rounded', () => {
+  let [seed, refused] = [7, 0];
+  const random = (most) => (seed = (seed * 48271) % 2147483647) % most;
+  for (let n = 0; n < 3000; n++) {
+    let at = 0;
+    const zooms = Array.from({ length: 4 }, () => {
+      const fromUs = Math.max(0, at + random(2400) - 1200);
+      at = fromUs + 1 + random(random(2) ? 3000 : 900);
+      return { fromUs, untilUs: at, x: 0, y: 0, width: 0.5 };
+    });
+    try {
+      const all = complete({ zooms }, 9 * S).zooms;
+      for (const [i, { fromUs, untilUs }] of all.entries()) assert.ok(fromUs < untilUs && (i === 0 || fromUs >= all[i - 1].untilUs), JSON.stringify([zooms, all]));
+      const [last, before] = [Math.max(...zooms.map(({ untilUs }) => untilUs)), zooms.toSorted((a, b) => a.fromUs - b.fromUs)];
+      assert.deepEqual([all[0].fromUs, all.at(-1).untilUs], [before[0].fromUs, last]);
+    } catch (error) {
+      if (error.name !== 'RangeError') throw error;
+      refused++;
+    }
+  }
+  assert.ok(refused > 100 && refused < 2900, `${refused} of 3000 were refused`);
+});
+
+test('nothing in a zoom jumps, nor does its speed, also where two meet', () => {
+  const zooms = complete({
+    zooms: [{ fromUs: S, untilUs: 4 * S, x: 0.1, y: 0.6, width: 0.4 }, { fromUs: 4 * S, untilUs: 6 * S, x: 0.7, y: 0.1, width: 0.3, easeUs: S }, { fromUs: 6 * S, untilUs: 8 * S, x: 0.2, y: 0, width: 0.3 }],
+  }, 9 * S).zooms;
+  const step = 1000;
+  const at = (us) => { const { x, y, width } = viewAt(zooms, us); return [x, y, Math.log2(width)]; };
+  let [last, speed] = [at(0), [0, 0, 0]];
+  for (let us = step; us < 9 * S; us += step) {
+    const now = at(us);
+    const moved = now.map((v, i) => ((v - last[i]) * S) / step);
+    // The fastest there is: 1.5 / easeUs of the whole way, and from none to that in half of it.
+    for (const [i, v] of moved.entries()) {
+      assert.ok(Math.abs(v) < 6, `${us} us: ${v} a second`);
+      assert.ok(Math.abs(v - speed[i]) < 0.12, `${us} us: from ${speed[i]} to ${v} a second`);
+    }
+    [last, speed] = [now, moved];
+  }
+});
+
+test('a zoom that cannot be is refused, and what it leaves out is filled in', () => {
+  const zoom = { fromUs: 0, untilUs: 3 * S, x: 0, y: 0, width: 0.5 };
+  const bad = [
+    {}, 'all', [null], [7], [{}], [{ ...zoom, scale: 2 }], [{ ...zoom, x: NaN }], [{ ...zoom, y: '0' }], [{ ...zoom, width: undefined }], [{ ...zoom, width: Infinity }],
+    [{ ...zoom, fromUs: -1 }], [{ ...zoom, untilUs: 0 }], [{ ...zoom, untilUs: Infinity }], [{ ...zoom, easeUs: -1 }], [{ ...zoom, easeUs: '0' }],
+    [zoom, { ...zoom, fromUs: 2.9 * S, untilUs: 4 * S }], [zoom, zoom], Array(10_001).fill(zoom),
+    // Nor does one go on from another that is over no sooner, however short they are.
+    [{ ...zoom, untilUs: 500 }, { ...zoom, untilUs: 500 }], [{ ...zoom, untilUs: 500 }, { ...zoom, untilUs: 700 }], [zoom, { ...zoom, fromUs: 3 * S - 500, untilUs: 3 * S }],
+    [zoom, { ...zoom, fromUs: 3 * S - 500, untilUs: 3 * S - 400 }, { ...zoom, fromUs: 3 * S - 300, untilUs: 4 * S }],
+  ];
+  for (const zooms of bad) assert.throws(() => complete({ zooms }, 10 * S), { name: 'RangeError', message: /^edit\.zooms.* is not possible$/ }, JSON.stringify(zooms).slice(0, 200));
+  assert.deepEqual(complete({ zooms: [zoom] }, 10 * S).zooms, [{ ...zoom, easeUs: 0.6 * S }]);
+  assert.deepEqual(complete({ zooms: [{ ...zoom, x: 2, y: -1, width: 0.1 }] }, 10 * S).zooms, [{ ...zoom, x: 0.75, y: 0, width: 0.25, easeUs: 0.6 * S }]);
+  // An edit is the same as one without where nothing comes of them.
+  const plain = complete({}, 10 * S);
+  for (const zooms of [null, [], [{ ...zoom, width: 1 }], [{ ...zoom, width: 1 - 1e-7 }], [{ ...zoom, width: 7 }], [{ ...zoom, fromUs: 10 * S, untilUs: 11 * S }]]) {
+    assert.deepEqual(complete({ zooms }, 10 * S), plain, JSON.stringify(zooms));
+  }
+  const stream = { width: 640, height: 360, sarNum: 1, sarDen: 1, rotation: 0 };
+  assert.equal(picturesStay(stream, plain), true);
+  assert.equal(picturesStay(stream, complete({ zooms: [zoom] }, 10 * S)), false);
+});
+
+test('a zoom begins and ends with the frames that a part with its times has, and moves by the time of each', () => {
+  for (const size of [{ fpsNum: 30, fpsDen: 1 }, { fpsNum: 30000, fpsDen: 1001 }, { fpsNum: 60, fpsDen: 1 }, { fpsNum: 12, fpsDen: 1 }]) {
+    for (const [fromUs, untilUs] of [[S, 2 * S], [1_016_066, 1_983_400], [1_016_067, 1_983_401], [0, 40_000], [S, S + 1]]) {
+      const zoom = { fromUs, untilUs, x: 0.5, y: 0.25, width: 0.5, easeUs: 0 };
+      const edit = complete({ zooms: [zoom] }, 9 * S);
+      const [first, end] = [framesUntil(size, fromUs), framesUntil(size, untilUs)];
+      const said = `${fromUs} to ${untilUs} at ${size.fpsNum}/${size.fpsDen}`;
+      const viewOf = viewsOf(edit, size);
+      for (let number = 0; number < 300; number++) assert.equal(viewOf(number) !== null, number >= first && number < end, `${said}, ${number}`);
+      assert.deepEqual(jobViews(edit, size), end > first ? [{ first, end, x: 0.5, y: 0.25, width: 0.5 }] : [], said);
+    }
+  }
+  // What a job that begins later counts from there, and one that ends sooner gets no more than it needs.
+  const size = { fpsNum: 25, fpsDen: 1 };
+  const edit = complete({ zooms: [{ fromUs: S, untilUs: 3 * S, x: 0.5, y: 0.5, width: 0.5, easeUs: 0.2 * S }] }, 9 * S);
+  const all = jobViews(edit, size);
+  // Frame 25 still shows all; then 4 that go there, 40 that stay, and 5 on the way back, of which none is all of it.
+  assert.deepEqual(all.map(({ first, end }) => [first, end]), [[26, 27], [27, 28], [28, 29], [29, 30], [30, 71], [71, 72], [72, 73], [73, 74], [74, 75]]);
+  const viewOf = viewsOf(edit, size);
+  for (const { first, end, ...view } of all) for (let number = first; number < end; number++) assert.deepEqual(viewOf(number), view, `${number}`);
+  for (const { first, end, ...view } of all) sameView(view, viewAt(edit.zooms, first * 40_000), `${first} to ${end}`);
+  assert.deepEqual(jobViews(edit, size, 28, 40), [all[2], all[3], { ...all[4], end: 40 }].map(({ first, end, ...view }) => ({ first: first - 28, end: end - 28, ...view })));
+  assert.deepEqual(jobViews(edit, size, 80), []);
+  // One that goes on for days is not looked at frame by frame any further than the video goes.
+  const long = jobViews(complete({ zooms: [{ fromUs: S, untilUs: 1e12, x: 0.5, y: 0.5, width: 0.5 }] }, 9 * S), size);
+  assert.deepEqual([long[0].first, long.at(-1).end], [26, 9 * 25 + 1]);
+  // Two that meet in the middle of a frame leave none between them, whichever has it.
+  for (let us = S; us < S + 40_000; us += 1111) {
+    const meeting = complete({ zooms: [{ fromUs: 0, untilUs: us, x: 0, y: 0, width: 0.5, easeUs: 0 }, { fromUs: us, untilUs: 2 * S, x: 0.5, y: 0, width: 0.5, easeUs: 0 }] }, 9 * S);
+    const views = jobViews(meeting, size);
+    assert.deepEqual([views.length, views[0].first, views[0].end, views[1].end], [2, 0, views[1].first, 50], `${us} us`);
+  }
+});
+
+test('a frame that is turned or flipped has its zooms on the same piece of the picture', () => {
+  const zoom = { fromUs: 0, untilUs: 3 * S, x: 0.6, y: 0.1, width: 0.3, easeUs: 0 };
+  const stream = { width: 640, height: 360, sarNum: 1, sarDen: 1, rotation: 0 };
+  /** Which piece of the file is seen, from where to where, across and down. */
+  const seen = (edit) => {
+    const all = complete(edit, 9 * S);
+    const size = editedSize(stream, all);
+    const { ax, bx, cx, ay, by, cy } = placeOf(stream, all, all.parts[0], size, stream, viewsOf(all, { ...size, fpsNum: 30, fpsDen: 1 })(30));
+    const [xs, ys] = [[0, 1], [0, 1]].map((_, i) => [0, 1].flatMap((x) => [0, 1].map((y) => (i === 0 ? ax * x + bx * y + cx : ay * x + by * y + cy))));
+    return [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)].map((v) => Number(v.toFixed(6)) + 0);
+  };
+  const plain = seen({ zooms: [zoom] });
+  assert.deepEqual(plain, [0.6, 0.9, 0.1, 0.4]);
+  for (const quarters of [-1, 1, 2, 3, 4]) assert.deepEqual(seen(turned({ zooms: [zoom] }, quarters)), plain, `${quarters}`);
+  assert.deepEqual(seen(flipped({ zooms: [zoom] })), plain);
+  assert.deepEqual(seen(turned(flipped(turned({ zooms: [zoom] })))), plain);
+  assert.equal('zooms' in turned({}), false);
+});
+
+test('a piece is made out of the picture of the file, for the card where the filters have it, and all of a frame as ever', () => {
+  const size = { width: 1080, height: 1920 };
+  const stream = { width: 1920, height: 1080, sarNum: 1, sarDen: 1, rotation: 0 };
+  const view = { x: 0.2, y: 0.5, width: 0.4 };
+  const told = (filters, name) => {
+    const found = new RegExp(`(?:^|[,\\]])${name}=([^,[]*)`).exec(filters);
+    return found && Object.fromEntries(found[1].split(':').map((one) => one.split('=')).map(([key, value]) => [key, Number(value)]));
+  };
+  for (const part of [{ fit: 'fill' }, { fit: 'whole' }, { fit: 'blur' }, { fit: 'blur', zoom: 1.5 }, { fit: 'whole', tilt: 10 }, { fit: 'blur', tilt: -8, zoom: 1.2 }, { zoom: 2, center: { x: 0.9, y: 0.1 } }]) {
+    const said = JSON.stringify(part);
+    const all = complete({ aspect: 9 / 16, parts: [{ startUs: 0, endUs: S, ...part }], zooms: [{ fromUs: 0, untilUs: S, ...view }] }, S);
+    const plain = complete({ aspect: 9 / 16, parts: [{ startUs: 0, endUs: S, ...part }] }, S);
+    const [filters, before] = [shapeFilters(stream, all, all.parts[0], size, undefined, view), shapeFilters(stream, plain, plain.parts[0], size)];
+    assert.equal(shapeFilters(stream, all, all.parts[0], size), before, said); // the frames of which all is seen
+    assert.doesNotMatch(filters, /pad=|scale=\d+:\d+:flags=bicubic/, said);
+    // As large as it was, with the picture where it was.
+    const { w, h, left, top, across, down, seenx, seeny, seen, angle = 0 } = told(filters, 'view');
+    const [, width, height] = /(?:^|[,\]])scale=(\d+):(\d+):flags=bicubic/.exec(before).map(Number);
+    const pad = /pad=(\d+):(\d+):(\d+):(\d+):black/.exec(before)?.slice(1).map(Number) ?? [width, height, 0, 0];
+    assert.deepEqual([across, down, w, h, left, top], [width, height, ...pad], said);
+    assert.deepEqual({ x: seenx, y: seeny, width: seen }, view, said);
+    assert.equal(angle !== 0, (part.tilt ?? 0) !== 0, said);
+    // Where the middle of the frame, and what lies a quarter of it to the right, is in the picture: by the card's numbers and by the filter's.
+    const cut = /crop=w=iw\*([\d.]+):h=ih\*([\d.]+):x=iw\*([\d.]+):y=ih\*([\d.]+)/.exec(filters)?.slice(1).map(Number) ?? [1, 1, 0, 0];
+    const place = placeOf(stream, all, all.parts[0], size, stream, view);
+    for (const [px, py] of [[0.5, 0.5], [0.75, 0.5], [0.5, 0.25]]) {
+      const card = [place.ax * px + place.bx * py + place.cx, place.ay * px + place.by * py + place.cy];
+      const [dx, dy] = [(view.x + px * view.width - 0.5) * size.width, (view.y + py * view.width - 0.5) * size.height];
+      const [bx, by] = [w / 2 + Math.cos(angle) * dx + Math.sin(angle) * dy, h / 2 - Math.sin(angle) * dx + Math.cos(angle) * dy];
+      const filter = [cut[2] + (cut[0] * (bx - left)) / across, cut[3] + (cut[1] * (by - top)) / down];
+      assert.ok(Math.abs(card[0] - filter[0]) * stream.width < 1.5 && Math.abs(card[1] - filter[1]) * stream.height < 1.5, `${said} ${px}, ${py}: ${card} and ${filter}`);
+    }
+    // What lies behind is told the same.
+    const [behind, was] = [told(filters, 'behind'), told(before, 'behind')];
+    assert.equal(behind === null, was === null, said);
+    if (behind !== null) {
+      for (const key of Object.keys(was)) if (key !== 'own') assert.equal(behind[key], was[key], `${said} ${key}`);
+      assert.deepEqual({ x: behind.seenx, y: behind.seeny, width: behind.seen }, view, said);
+      const [near, far] = [placeBehind(stream, all, all.parts[0], size, view).place, placeBehind(stream, all, all.parts[0], size).place];
+      for (const [x, y] of [[0, 0], [1, 0], [0.3, 1]]) {
+        const [fx, fy] = [view.x + view.width * x, view.y + view.width * y];
+        assert.ok(Math.abs(near.ax * x + near.bx * y + near.cx - (far.ax * fx + far.bx * fy + far.cx)) < 1e-9, said);
+        assert.ok(Math.abs(near.ay * x + near.by * y + near.cy - (far.ay * fx + far.by * fy + far.cy)) < 1e-9, said);
+      }
+    }
+  }
+  // A job has the filters for both kinds of frames; one without zooms has what it had.
+  const [zoomed] = jobParts(stream, complete({ zooms: [{ fromUs: 0, untilUs: S, ...view }] }, S), stream);
+  const [plain] = jobParts(stream, complete({}, S), stream);
+  assert.equal(zoomed.videoFilters, plain.videoFilters);
+  assert.match(zoomed.viewFilters, /^view=/);
+  assert.equal('viewFilters' in plain, false);
+});
+
+test('the curve that makes a picture larger changes little by little, and only once its own pixels are to be seen', () => {
+  assert.deepEqual(cubicOf({ width: 1 }, 1), [0, 0.6]);
+  assert.deepEqual(cubicOf({ width: 0.5 }, 2), [0, 0.6]); // 4K in 1080p at twice the size
+  assert.deepEqual(cubicOf({ width: 1 }, 0.5), [0, 0.6]); // no zoom of ours made it larger
+  assert.deepEqual(cubicOf({ width: 0.25 }, 1).map((v) => v.toFixed(6)), ['0.333333', '0.333333']);
+  let last = cubicOf({ width: 1 }, 1.5);
+  for (let width = 1; width > 0.25; width *= 0.99) {
+    const now = cubicOf({ width }, 1.5);
+    assert.ok(now.every((v, i) => Math.abs(v - last[i]) < 0.006), `${width}: ${last} and ${now}`);
+    last = now;
+  }
+});
+
+test('a picture on which a zoom moves comes again for each frame, and once while it stands still', () => {
+  const closed = [];
+  const picture = (ms) => ({ timestamp: ms * 1000, close: () => closed.push(ms) });
+  const size = { fpsNum: 25, fpsDen: 1 };
+  const all = complete({ parts: [{ startUs: 0, endUs: 2 * S }], zooms: [{ fromUs: 0.2 * S, untilUs: 1.2 * S, x: 0, y: 0, width: 0.5, easeUs: 0.12 * S }] }, 9 * S);
+  const t = new Timeline({ parts: all.parts, edit: all, size, fromNumber: 0 });
+  t.push(picture(0));
+  t.push(picture(800));
+  t.end();
+  const out = [];
+  for (let next; (next = t.take()) !== null; ) out.push([next.picture.timestamp / 1000, next.number, next.until, next.view === null ? 1 : Number(next.view.width.toFixed(3)), next.isNew]);
+  assert.deepEqual(out, [
+    [0, 0, 6, 1, true], [0, 6, 7, 0.836, false], [0, 7, 8, 0.598, false], [0, 8, 20, 0.5, false],
+    [800, 20, 28, 0.5, true], [800, 28, 29, 0.598, false], [800, 29, 30, 0.836, false], [800, 30, 50, 1, false],
+  ]);
+  assert.deepEqual(closed, [0, 800]);
 });
 
 test('the sound of parts is only ramped where it jumps', () => {
@@ -2482,7 +2747,7 @@ test('copyPictures reports monotonic progress during slow bridge encoding before
   }
 });
 
-test('dirtyIntervalsOf marks overlays, PiP, transitions, fades, per-part changes and merges adjacent captions', () => {
+test('dirtyIntervalsOf marks overlays, PiP, transitions, zooms, fades, per-part changes and merges adjacent captions', () => {
   const size = { width: 320, height: 180, fpsNum: 25, fpsDen: 1 };
   const stream = { width: 320, height: 180, sarNum: 1, sarDen: 1, rotation: 0, fpsNum: 25, fpsDen: 1, primaries: 1, matrix: 1, hdr: false, fullRange: false };
   const streamOf = () => stream;
@@ -2530,6 +2795,20 @@ test('dirtyIntervalsOf marks overlays, PiP, transitions, fades, per-part changes
     { fromUs: 10 * S, untilUs: 12 * S },
     { fromUs: 13 * S, untilUs: 14 * S },
     { fromUs: 17 * S, untilUs: 19 * S },
+  ]);
+
+  // Of zooms the frames in which less than all is seen. A zoom that sets out slowly is not one yet in its first frame.
+  const near = (fromUs, untilUs, width, easeUs) => ({ fromUs, untilUs, x: 0, y: 0, width, easeUs });
+  const zoomed = complete({ parts: [{ startUs: 0, endUs: 20 * S }], zooms: [
+    near(2 * S, 4 * S, 0.5, 0),
+    near(6 * S, 8 * S, 0.5, 0.6 * S), near(8 * S, 9 * S, 1, 0.3 * S), // it goes on to all of the picture, and has it at 8.3 s
+    near(12 * S, 13 * S, 1, 0),
+    near(19 * S, 25 * S, 0.5, 0), // beyond the end
+  ] }, 20 * S);
+  assert.deepEqual(dirtyIntervalsOf(zoomed, size, [], streamOf), [
+    { fromUs: 2 * S, untilUs: 4 * S },
+    { fromUs: 6_040_000, untilUs: 8_320_000 },
+    { fromUs: 19 * S, untilUs: 20 * S },
   ]);
 });
 
@@ -2588,6 +2867,14 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     assert.equal(small.encodedUs, 4 * S);
     assert.equal(small.cleanWindows.length, 1);
     assert.deepEqual([small.cleanWindows[0].inStart, small.cleanWindows[0].inEnd], [4 * S, 20 * S]);
+
+    // A zoom at [5s, 7s) lies within the groups [4s, 8s); the pictures around them stay. One of 13s of 20s is too much.
+    const zoomOf = (fromUs, untilUs) => makeGiven({}, { zooms: [{ fromUs, untilUs, x: 0.2, y: 0.2, width: 0.5 }] });
+    const changed = { possible: false, because: 'changed', sound: 'none' };
+    const zoomed = await planPatch(ffFake, zoomOf(5 * S, 7 * S), changed);
+    assert.deepEqual([zoomed.possible, zoomed.patch, zoomed.encodedUs], [true, true, 4 * S]);
+    assert.deepEqual(zoomed.cleanWindows.map(({ inStart, inEnd }) => [inStart, inEnd]), [[0, 4 * S], [8 * S, 20 * S]]);
+    assert.deepEqual(await planPatch(ffFake, zoomOf(0, 13 * S), changed), changed);
 
     // > 60% dirty (13s of 20s) -> refused with base refusal ('overlays') or 'too-much' when called standalone.
     const bigOv = [completeOverlay({ fromUs: 0, untilUs: 13 * S, width: 0.4, height: 0.2 }, 0)];

@@ -1,7 +1,8 @@
 // The browser build of the bridge: `../../native/pion_ffmpeg.c` as it is, and transcoding jobs on
 // top of its reader and writer. One translation unit, so that the jobs live in the same handle table.
 
-#define PION_FFMPEG_OWN_FILTER "behind"
+// What the bridge holds the `name` of a filter against that is not FFmpeg's: `view` and `behind` are ours.
+#define PION_FFMPEG_OWN_FILTER (strcmp(name, "view") == 0 ? name : "behind")
 #include "../../native/pion_ffmpeg.c"
 
 #include "pion_ffmpeg_web.h"
@@ -14,6 +15,7 @@
 
 #include <libavutil/csp.h>
 
+#include "pion_ffmpeg_web_view.h"
 #include "pion_ffmpeg_web_behind.h"
 
 // No other kind of the bridge may have this number: its handles would pass for jobs. 4 is that of its remuxers.
@@ -467,13 +469,29 @@ static void overlay_free(overlay_t *o) {
     free(o);
 }
 
+// A piece of the frame, which alone is seen in the frames from `first` to `end`, see pion_ffmpeg_web_job_views.
+typedef struct piece {
+    int64_t first, end;
+    double x, y, width;
+} piece_t;
+
+// A picture that waits, since what is made of it depends on the frames in which it is shown.
+typedef struct shown {
+    AVFrame *f; // with its time in the output
+    int part;
+    int64_t next, end; // the frames that are still to be made of it; `end` is INT64_MAX until the next one says it
+    struct shown *after;
+} shown_t;
+
 typedef struct job {
     reader_t *r;
     writer_t *w;
     chain_t video;
     chain_t audio;
     chain_t part_video; // what only the current part goes through, ahead of `video` and `audio`
-    chain_t part_colours; // of joined files, what changes the colours of `part_video`, once they are BT.709
+    chain_t part_view;  // in the place of `part_video` for the frames of which only a piece is seen
+    chain_t part_colours; // of joined files, what changes the colours of both, once they are BT.709
+    int filtering;      // the part that these three are for, or -1
     chain_t part_audio; // with its speed
     const char **texts; // the filters
     const char **part_texts; // among them, where those that parts name begin
@@ -524,6 +542,17 @@ typedef struct job {
     overlay_t *overlays;        // the lowest one first
     int64_t late_us;            // what begins by then in the output is late; INT64_MIN: nothing
     int64_t left_us;            // where the next one begins after one that was left out, or 0
+    piece_t *pieces;            // in the order of their frames
+    int n_pieces;
+    int64_t later_us;           // the filters take each picture for so much later than it is
+    shown_t *shown;             // the first of those that wait
+    AVFrame *shaped;            // one of them on its way through the filters
+    int is_shaping;
+    int64_t due;                // a preview has no use for the frames before, counted from its first one
+    int64_t n_filtered;         // how many frames the filters gave: the `fps` filter leaves none out
+    int64_t left_from;          // of those that `shape_next` left out for `due` the last ones, counted alike
+    int64_t left_until;
+    int64_t close_us;           // where the pictures end, for the filters once none waits; INT64_MAX: nobody said so yet
     int skip;                   // the pictures up to the next key packet are not decoded
     AVFrame *out;               // the caller's encoder reads here
     AVFrame *held;              // a picture of the output that waits, see job_join
@@ -601,13 +630,27 @@ static void smart_free(smart_audio_t *sa) {
 
 static void tint_free(struct tint **t);
 
+// Lets go of the first picture that waits.
+static void drop_shown(job_t *j) {
+    shown_t *first = j->shown;
+    j->shown = first->after;
+    av_frame_free(&first->f);
+    free(first);
+}
+
 static void job_free(job_t *j) {
     if (j == NULL) {
         return;
     }
+    while (j->shown != NULL) {
+        drop_shown(j);
+    }
+    free(j->pieces);
+    av_frame_free(&j->shaped);
     chain_reset(&j->video);
     chain_reset(&j->audio);
     chain_reset(&j->part_video);
+    chain_reset(&j->part_view);
     chain_reset(&j->part_colours);
     chain_reset(&j->part_audio);
     av_frame_free(&j->in);
@@ -875,12 +918,27 @@ static int overlay_ready(const job_t *j, overlay_t *o) {
     return 0;
 }
 
+static int shape_next(job_t *j);
+
+// Which frame of the output a picture of the filters is.
+static int64_t number_shown(const job_t *j, const AVFrame *f) {
+    return av_rescale_q(f->pts, av_buffersink_get_time_base(j->video.sink), av_inv_q(j->fps));
+}
+
+static int pull_filtered(job_t *j) {
+    const int rc = chain_pull(&j->video, j->out);
+    j->n_filtered += rc == 1;
+    return rc;
+}
+
 // The next picture of the filters into `j->out`, as `chain_pull` says; 0 too while it waits for another one.
 static int pull_joined(job_t *j) {
     if (j->held->buf[0] == NULL) {
-        int rc = chain_pull(&j->video, j->out);
-        if (rc != 1 || j->hold == INT64_MAX ||
-            av_rescale_q(j->out->pts, av_buffersink_get_time_base(j->video.sink), av_inv_q(j->fps)) < j->hold) {
+        int rc = pull_filtered(j);
+        while (rc == 0 && (rc = shape_next(j)) == 1) {
+            rc = pull_filtered(j);
+        }
+        if (rc != 1 || number_shown(j, j->out) < j->hold) {
             return rc;
         }
         av_frame_move_ref(j->held, j->out);
@@ -1541,7 +1599,7 @@ static int feed_video(job_t *j, AVFrame *f) {
     if (rc >= 0) {
         rc = av_buffersrc_add_frame_flags(j->video.src, f, AV_BUFFERSRC_FLAG_PUSH);
     }
-    return rc < 0 ? rc : drain_video(j);
+    return rc < 0 || j->is_shaping ? rc : drain_video(j); // which is what asked for this one
 }
 
 // Gives a picture without colours the middle of both, so that it goes the way of all others: swscale takes grey for full
@@ -1576,15 +1634,20 @@ static int add_colours(AVFrame *f) {
     return 0;
 }
 
+// Has the graph of `c` ready for a picture.
+static int chain_ready(chain_t *c, const AVFrame *f) {
+    if (c->graph != NULL && !chain_fits(c, f)) {
+        chain_reset(c); // it keeps no picture back: each one came out before the next went in
+    }
+    return c->graph == NULL ? chain_open(c, f, 1, "", "") : 0;
+}
+
 // Takes a picture through the filters of `c`, and gives all that comes out to `next`.
 static int through(job_t *j, chain_t *c, AVFrame *f, int (*next)(job_t *, AVFrame *)) {
     if (c->text[0] == 0) {
         return next(j, f);
     }
-    if (c->graph != NULL && !chain_fits(c, f)) {
-        chain_reset(c); // it keeps no picture back: each one came out before the next went in
-    }
-    int rc = c->graph == NULL ? chain_open(c, f, 1, "", "") : 0;
+    int rc = chain_ready(c, f);
     if (rc >= 0) {
         rc = av_buffersrc_add_frame_flags(c->src, f, AV_BUFFERSRC_FLAG_PUSH);
     }
@@ -1612,6 +1675,153 @@ static int colour_video(job_t *j, AVFrame *f) {
         rc = to_matrix(f, AVCOL_SPC_BT709);
     }
     return rc < 0 ? rc : through(j, &j->part_colours, f, feed_video);
+}
+
+// Has the filters that only `part` goes through ready for its pictures. Where a text stays the same its graph goes on,
+// unless the file is another: it may go by more than what `chain_fits` looks at.
+static void use_part(job_t *j, int part) {
+    if (j->filtering == part) {
+        return;
+    }
+    const int64_t *p = j->parts + (size_t)part * PION_FFMPEG_PART_CELLS;
+    const int same_file = j->filtering >= 0 && j->parts[(size_t)j->filtering * PION_FFMPEG_PART_CELLS + 6] == p[6];
+    chain_t *all[3] = {&j->part_video, &j->part_view, &j->part_colours};
+    const int64_t texts[3] = {p[4], p[10], p[7]};
+    for (int i = 0; i < 3; i++) {
+        if (all[i]->text != j->part_texts[texts[i]] || (!same_file && all[i] != &j->part_colours)) {
+            chain_reset(all[i]);
+            all[i]->text = j->part_texts[texts[i]];
+        }
+    }
+    j->filtering = part;
+}
+
+// The first frame of a picture that begins at `us` of the output, as the `fps` filter counts them.
+static int64_t frame_at(const job_t *j, int64_t us) {
+    return av_rescale_q_rnd(us + j->later_us, US, av_inv_q(j->fps), AV_ROUND_NEAR_INF);
+}
+
+// The first piece that is seen in frame `number` or behind it, or NULL.
+static const piece_t *piece_from(const job_t *j, int64_t number) {
+    int from = 0, until = j->n_pieces;
+    while (from < until) {
+        const int middle = from + (until - from) / 2;
+        if (j->pieces[middle].end > number) {
+            until = middle;
+        } else {
+            from = middle + 1;
+        }
+    }
+    return from < j->n_pieces ? &j->pieces[from] : NULL;
+}
+
+// Tells the filters of our own in `c` which piece of the frame they make.
+static void tell_piece(const chain_t *c, const piece_t *p) {
+    for (unsigned i = 0; i < c->graph->nb_filters; i++) {
+        AVFilterContext *f = c->graph->filters[i];
+        seen_t *seen = strcmp(f->filter->name, "view") == 0     ? &((view_t *)f->priv)->seen
+                       : strcmp(f->filter->name, "behind") == 0 ? &((behind_t *)f->priv)->seen
+                                                                : NULL;
+        if (seen != NULL) {
+            seen->x = p->x;
+            seen->y = p->y;
+            seen->width = p->width;
+        }
+    }
+}
+
+// The picture that came last is seen up to frame `end`, if that was not known.
+static void end_shown(job_t *j, int64_t end) {
+    for (shown_t *s = j->shown; s != NULL; s = s->after) {
+        s->end = s->end == INT64_MAX ? FFMAX(s->next, end) : s->end;
+    }
+}
+
+// Makes the next frames of the first picture that waits, all that show the same of it: 1, or 0 where that cannot be yet. It is
+// only done as frames are asked for: each has memory of its own, and a picture can stay for minutes.
+static int shape_next(job_t *j) {
+    while (j->shown != NULL && j->shown->next >= j->shown->end) {
+        drop_shown(j);
+    }
+    shown_t *s = j->shown;
+    if (s == NULL && j->close_us != INT64_MAX) {
+        const int64_t us = j->close_us;
+        j->close_us = INT64_MAX;
+        const int rc = chain_close(&j->video, us);
+        return rc < 0 ? rc : 1;
+    }
+    if (s == NULL || s->end == INT64_MAX) {
+        return 0;
+    }
+    // In the place of those that are left out the `fps` filter gives the picture before them, all before it is asked for more.
+    j->left_from = s->next;
+    j->left_until = s->next = FFMAX(s->next, FFMIN(j->due, s->end - 1));
+    const piece_t *p = piece_from(j, s->next);
+    const int is_near = p != NULL && p->first <= s->next;
+    const int64_t end = p == NULL ? s->end : FFMIN(s->end, is_near ? p->end : p->first);
+    AVFrame *f = j->shaped;
+    int rc = 0;
+    if (end < s->end) {
+        rc = av_frame_ref(f, s->f);
+    } else {
+        av_frame_move_ref(f, s->f); // so that it can be changed in its place
+    }
+    f->pts = av_rescale_q(s->next, av_inv_q(j->fps), US);
+    s->next = end;
+    use_part(j, s->part);
+    chain_t *c = is_near ? &j->part_view : &j->part_video;
+    if (rc >= 0 && is_near && (rc = chain_ready(c, f)) >= 0) {
+        tell_piece(c, p);
+    }
+    if (rc >= 0) {
+        j->is_shaping = 1;
+        rc = through(j, c, f, colour_video);
+        j->is_shaping = 0;
+    }
+    av_frame_unref(f);
+    return rc < 0 ? rc : 1;
+}
+
+// Takes a picture of the current part, with its time in the output, through the filters of that; or lets it wait until the
+// next one says up to which frame it is shown, where only a piece is seen from there on.
+static int shape_video(job_t *j, AVFrame *f) {
+    int64_t first = 0;
+    int is_near = 0;
+    if (j->n_pieces > 0) {
+        first = frame_at(j, f->pts);
+        const piece_t *p = piece_from(j, first);
+        is_near = p != NULL && p->first < frame_at(j, part_end(j));
+        end_shown(j, first);
+    }
+    if (!is_near && j->shown == NULL) {
+        use_part(j, j->part);
+        return through(j, &j->part_video, f, colour_video);
+    }
+    shown_t *s = calloc(1, sizeof(*s));
+    if (s == NULL || (s->f = av_frame_alloc()) == NULL) {
+        free(s);
+        return AVERROR(ENOMEM);
+    }
+    av_frame_move_ref(s->f, f);
+    s->part = j->part;
+    s->next = first;
+    s->end = is_near ? INT64_MAX : first + 1; // the filters show it for longer by themselves
+    shown_t **last = &j->shown;
+    while (*last != NULL) {
+        last = &(*last)->after;
+    }
+    *last = s;
+    return drain_video(j);
+}
+
+// Nothing is shown from `us` of the output on.
+static int end_video(job_t *j, int64_t us) {
+    if (j->shown == NULL) {
+        return chain_close(&j->video, us);
+    }
+    end_shown(j, frame_at(j, us));
+    j->close_us = us;
+    return 0;
 }
 
 // Gives a picture of the part to the filters, with its time in the caller's microseconds.
@@ -1646,7 +1856,7 @@ static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     f->pts = j->offset_us + sped(j, pts - j->start_us);
     f->duration = sped(j, dur);
     f->time_base = US;
-    return through(j, &j->part_video, f, colour_video);
+    return shape_video(j, f);
 }
 
 // The picture that `push_video` keeps becomes the first of the part, if there is one.
@@ -1691,7 +1901,7 @@ static int offer_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
 // picture stays, and what it says can be wrong.
 static int push_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     forget_light(f);
-    if (j->video.closed) {
+    if (j->video.closed || j->close_us != INT64_MAX) {
         return 0;
     }
     if (j->near_ok) {
@@ -6770,8 +6980,10 @@ static int32_t open_file(job_t *j, int i) {
 // Puts the demuxer at the current part.
 static int enter_part(job_t *j) {
     const int64_t *p = j->parts + (size_t)j->part * PION_FFMPEG_PART_CELLS;
+    if (j->shown == NULL) {
+        use_part(j, j->part); // else once its pictures are due
+    }
     if (p[6] != j->input) {
-        chain_reset(&j->part_video); // it may go by more than what `chain_fits` looks at
         int32_t st = open_file(j, (int)p[6]);
         if (st != 0) {
             return st;
@@ -6787,14 +6999,6 @@ static int enter_part(job_t *j) {
     // atempo gives less than the part is long, by half a window of 43 ms. Without more to go on, the sound of
     // what follows would come too early; drain_part_audio cuts it to the length of the part.
     j->sound_end_us = j->end_us + (j->speed == 1000000 ? 0 : j->speed > 1000000 ? j->speed / 10 : 100000);
-    if (j->part_video.text != j->part_texts[p[4]]) { // else its graph goes on
-        chain_reset(&j->part_video);
-        j->part_video.text = j->part_texts[p[4]];
-    }
-    if (j->part_colours.text != j->part_texts[p[7]]) {
-        chain_reset(&j->part_colours);
-        j->part_colours.text = j->part_texts[p[7]];
-    }
     j->part_audio.text = j->part_texts[p[5]];
     j->begun = 0;
     j->pushed = 0;
@@ -6918,7 +7122,7 @@ static int job_step(job_t *j, int64_t *info) {
         }
         int64_t len = part_end(j);
         if (rc >= 0 && (!j->decode || j->copy.mode != 0)) {
-            rc = chain_close(&j->video, len);
+            rc = end_video(j, len);
         }
         if (rc >= 0 && !j->decode) {
             rc = drain_video(j);
@@ -7452,6 +7656,8 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
     j->late = av_frame_alloc();
     j->late_us = INT64_MIN;
     j->out = av_frame_alloc();
+    j->shaped = av_frame_alloc();
+    j->close_us = INT64_MAX;
     j->held = av_frame_alloc();
     j->beside = av_frame_alloc();
     j->above = av_frame_alloc();
@@ -7461,7 +7667,7 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
     int first_input = (int)j->parts[6];
     char *in_url = file_url(text[first_input == 0 ? 0 : 3 + first_input]);
     char *out_url = file_url(text[1]);
-    int32_t st = j->in == NULL || j->before == NULL || j->late == NULL || j->out == NULL || j->held == NULL || j->beside == NULL || j->above == NULL || j->sound == NULL ||
+    int32_t st = j->in == NULL || j->before == NULL || j->late == NULL || j->out == NULL || j->shaped == NULL || j->held == NULL || j->beside == NULL || j->above == NULL || j->sound == NULL ||
                          j->w == NULL || in_url == NULL || out_url == NULL
                      ? PION_FFMPEG_E_NOMEM
                      : 0;
@@ -7558,7 +7764,7 @@ static int32_t set_work(job_t *j, const char *texts, int64_t len, int own, const
         const int64_t *p = parts + (size_t)i * PION_FFMPEG_PART_CELLS;
         if (p[0] < -PION_FFMPEG_JOB_MOST_BEFORE_US || p[1] <= p[0] || p[1] > INT64_MAX / 64 / n || p[2] < PION_FFMPEG_JOB_MIN_SPEED ||
             p[2] > PION_FFMPEG_JOB_MAX_SPEED || p[6] < 0 || p[6] >= j->n_inputs || p[4] < 0 || p[4] >= n_texts - own || p[5] < 0 || p[5] >= n_texts - own ||
-            p[7] < 0 || p[7] >= n_texts - own || p[8] < p[0] || p[8] > INT64_MAX / 64 / n || p[9] < -PION_FFMPEG_JOB_MOST_BEFORE_US || p[9] > INT64_MAX / 64 / n) {
+            p[7] < 0 || p[7] >= n_texts - own || p[10] < 0 || p[10] >= n_texts - own || p[8] < p[0] || p[8] > INT64_MAX / 64 / n || p[9] < -PION_FFMPEG_JOB_MOST_BEFORE_US || p[9] > INT64_MAX / 64 / n) {
             return PION_FFMPEG_E_BAD_ARG;
         }
     }
@@ -7578,9 +7784,12 @@ static int32_t set_work(job_t *j, const char *texts, int64_t len, int own, const
         copy += strlen(copy) + 1;
     }
     chain_reset(&j->part_video);
+    chain_reset(&j->part_view);
     chain_reset(&j->part_colours);
     j->part_video.text = NULL;
+    j->part_view.text = NULL;
     j->part_colours.text = NULL;
+    j->filtering = -1;
     free(j->parts);
     free(j->texts);
     j->parts = cells;
@@ -7678,6 +7887,14 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
     }
     j->video.text = j->texts[0];
     chain_reset(&j->video);
+    while (j->shown != NULL) {
+        drop_shown(j);
+    }
+    j->close_us = INT64_MAX;
+    free(j->pieces); // which were those of the frames before
+    j->pieces = NULL;
+    j->n_pieces = 0;
+    j->n_filtered = j->left_from = j->left_until = 0;
     av_packet_unref(j->r->pkt);
     av_frame_unref(j->in);
     av_frame_unref(j->before);
@@ -7701,6 +7918,45 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
     j->usual = 0;
     j->moved_on = 1;
     return leave(s, enter_part(j));
+}
+
+int32_t pion_ffmpeg_web_job_views(int64_t h, const double *views, int32_t n, int64_t later_us) {
+    if (views == NULL || n <= 0 || later_us < 0 || later_us > 1000000) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    ENTER_JOB(j)
+    if (j->video_index < 0 || j->copy.mode != 0 || j->pieces != NULL || j->video.graph != NULL) {
+        return leave(s, PION_FFMPEG_E_BAD_ARG);
+    }
+    piece_t *pieces = calloc((size_t)n, sizeof(*pieces));
+    if (pieces == NULL) {
+        return leave(s, PION_FFMPEG_E_NOMEM);
+    }
+    double at = 0;
+    for (int i = 0; i < n; i++) {
+        const double *v = views + (size_t)i * 5;
+        const double most = 1 + 1e-9; // as sums of shares are
+        const int counts = v[0] >= at && v[1] > v[0] && v[1] <= 1e12 && v[0] == floor(v[0]) && v[1] == floor(v[1]);
+        if (!(counts && v[2] >= 0 && v[3] >= 0 && v[4] >= VIEW_LEAST && v[2] + v[4] <= most && v[3] + v[4] <= most)) { // nor what is no number
+            free(pieces);
+            return leave(s, PION_FFMPEG_E_BAD_ARG);
+        }
+        pieces[i] = (piece_t){.first = (int64_t)v[0], .end = (int64_t)v[1], .x = v[2], .y = v[3], .width = v[4]};
+        at = v[1];
+    }
+    j->pieces = pieces;
+    j->n_pieces = n;
+    j->later_us = later_us;
+    return leave(s, 0);
+}
+
+int32_t pion_ffmpeg_web_job_waiting(int64_t h) {
+    ENTER_JOB(j)
+    int n = 0;
+    for (const shown_t *one = j->shown; one != NULL; one = one->after) {
+        n += one->next < one->end;
+    }
+    return leave(s, n);
 }
 
 int32_t pion_ffmpeg_web_job_step(int64_t h, int64_t *info) {
@@ -7885,7 +8141,7 @@ int32_t pion_ffmpeg_web_job_push_end(int64_t h) {
     }
     int rc = show_before(j);
     if (rc >= 0) {
-        rc = chain_close(&j->video, part_end(j));
+        rc = end_video(j, part_end(j));
     }
     if (rc >= 0) {
         rc = drain_video(j);
@@ -7920,12 +8176,13 @@ int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t widt
     return leave(s, 0);
 }
 
-int32_t pion_ffmpeg_web_job_pull(int64_t h, int64_t *info) {
+int32_t pion_ffmpeg_web_job_pull(int64_t h, int64_t due, int64_t *info) {
     if (info == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     ENTER_JOB(j)
     av_frame_unref(j->out);
+    j->due = j->preview ? due : 0;
     int rc = j->encode ? pull_video(j) : PION_FFMPEG_E_BAD_ARG;
     if (rc == 1) {
         j->video_frames_in++;
@@ -7933,9 +8190,9 @@ int32_t pion_ffmpeg_web_job_pull(int64_t h, int64_t *info) {
             info[i * 2] = (int64_t)(uintptr_t)j->out->data[i];
             info[i * 2 + 1] = j->out->linesize[i];
         }
-        info[6] = av_rescale_q(j->out->pts, av_buffersink_get_time_base(j->video.sink),
-                               av_inv_q(j->fps));
+        info[6] = number_shown(j, j->out);
         info[7] = j->out->colorspace;
+        info[8] = j->n_filtered > j->left_from && j->n_filtered <= j->left_until;
     }
     return leave(s, rc);
 }

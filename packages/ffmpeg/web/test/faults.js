@@ -62,6 +62,16 @@ if (typeof VideoFrame !== 'undefined') {
   };
 }
 
+// `slow-out`: each picture that the worker makes of FFmpeg's memory keeps it busy for `ms`.
+if (typeof VideoFrame !== 'undefined') {
+  globalThis.VideoFrame = new Proxy(VideoFrame, {
+    construct(...args) {
+      for (const until = performance.now() + (armed.get('slow-out')?.ms ?? 0); performance.now() < until; );
+      return Reflect.construct(...args);
+    },
+  });
+}
+
 // `counts.decoders` and `counts.held`.
 if (typeof VideoDecoder !== 'undefined') {
   const Real = VideoDecoder;
@@ -190,6 +200,19 @@ for (const name of ['instantiate', 'instantiateStreaming']) {
     const { module, instance } = await real.call(WebAssembly, source, crashing(imports));
     memory = [...Object.values(instance.exports), ...Object.values(imports).flatMap((all) => Object.values(all))].find((one) => one instanceof WebAssembly.Memory);
     return { module, instance: { exports: Object.fromEntries(Object.entries(instance.exports).map(([key, f]) => [key, typeof f === 'function' ? timed(f) : f])) } };
+  };
+}
+
+// `pictures`, for as long as the worker lives: the page is sent each picture that goes to the browser's encoder, as
+// `{ fault: 'encoded' }`.
+if (typeof VideoEncoder !== 'undefined') {
+  const { encode } = VideoEncoder.prototype;
+  VideoEncoder.prototype.encode = function (picture, options) {
+    if (armed.has('pictures')) {
+      const copy = picture.clone();
+      postMessage({ fault: 'encoded', picture: copy }, [copy]);
+    }
+    return encode.call(this, picture, options);
   };
 }
 

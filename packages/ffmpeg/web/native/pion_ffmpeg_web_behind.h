@@ -3,15 +3,8 @@
 // but swscale enlarges without SIMD here and `overlay` mixes each pixel, which took as long as all the rest of an export.
 //
 // The picture is made small and large again by a cubic B-spline, which is close to a Gaussian; what `x` to `light` are,
-// says `behindOf` in web/src/edit.js, and web/src/card.js does the same on the graphics card.
-
-#include <math.h>
-#ifdef __wasm_simd128__
-#include <wasm_simd128.h>
-#endif
-
-#include "libavfilter/filters.h"
-#include "libavfilter/video.h"
+// says `behindOf` in web/src/edit.js, and web/src/card.js does the same on the graphics card. Of a frame of which only a
+// piece is seen, `view` made the picture (pion_ffmpeg_web_view.h, where `seen_t` is).
 
 #define BEHIND_MOST 4096 // columns and rows, as `most` of `BEHIND` in edit.js
 #define BEHIND_BEFORE 4  // by whole pixels to so many times the small size first, as `BEFORE_SMALL` in edit.js
@@ -28,6 +21,7 @@ typedef struct behind {
     int columns, rows;
     double left, top, across, down; // which piece of the small picture the frame shows, in shares of its sides
     double light;
+    seen_t seen;
     int own;         // the picture is that in the frame, not the second input
     AVFrame *got[2]; // that wait for each other
     float *small;    // columns * rows of Y, then of U and of V
@@ -37,6 +31,8 @@ typedef struct behind {
     int sums_width;
     int16_t *lines; // rows, each as wide as the frame, in 1/128
     taps_t *along;  // for each pixel of a line
+    int16_t *much;  // how much of it the picture covers, of 256, and then so of each line
+    uint8_t *mixed; // one line
 } behind_t;
 
 static float spline_at(float x) {
@@ -185,11 +181,30 @@ static void behind_cut(behind_t *s, enum AVColorSpace matrix) {
     }
 }
 
-// Paints one plane of the frame, `sub` times smaller than it (as a shift), out of the same one of the picture.
-static void behind_plane(behind_t *s, const float *plane, uint8_t *dst, ptrdiff_t stride, int width, int height, int sub, int black) {
-    const int left = s->x >> sub, right = (s->x + s->w) >> sub, top = s->y >> sub, bottom = (s->y + s->h) >> sub;
+// Puts what is `mixed` in the place of the black that `view` left in pixels `from` to `until` of a line, of which the picture
+// covers only a part.
+static void behind_edge(uint8_t *out, const uint8_t *mixed, const int16_t *much, int of_line, int from, int until, int black) {
+    for (int x = from; x < until; x++) {
+        out[x] = av_clip_uint8(out[x] + ((((1 << 16) - much[x] * of_line) * (mixed[x] - black) + (1 << 15)) >> 16));
+    }
+}
+
+// Paints one plane of the frame, `sub` times smaller than it (as a shift), out of the same one of the picture. The frame shows
+// the piece of it that begins at `at_x` and `at_y`, in shares of it.
+static void behind_plane(behind_t *s, const float *plane, uint8_t *dst, ptrdiff_t stride, int width, int height, int sub, double at_x,
+                         double at_y, int black) {
+    const double seen = s->seen.width, left = s->left + s->across * at_x, top = s->top + s->down * at_y;
+    const double across = s->across * seen, down = s->down * seen;
+    int16_t *much = s->much, *of_lines = s->much + width;
+    seen_cover(much, width, ((s->x >> sub) - at_x * width) / seen, (((s->x + s->w) >> sub) - at_x * width) / seen);
+    seen_cover(of_lines, height, ((s->y >> sub) - at_y * height) / seen, (((s->y + s->h) >> sub) - at_y * height) / seen);
+    int from = 0, until = width; // what has anything of the picture
+    for (; from < until && much[from] == 0; from++) {
+    }
+    for (; until > from && much[until - 1] == 0; until--) {
+    }
     for (int x = 0; x < width; x++) {
-        s->along[x] = taps_of((s->left + s->across * (x + 0.5) / width) * s->columns - 0.5);
+        s->along[x] = taps_of((left + across * (x + 0.5) / width) * s->columns - 0.5);
     }
     for (int r = 0; r < s->rows; r++) {
         const float *small = plane + (size_t)r * s->columns;
@@ -204,20 +219,27 @@ static void behind_plane(behind_t *s, const float *plane, uint8_t *dst, ptrdiff_
         }
     }
     for (int y = 0; y < height; y++) {
-        const int is_beside = y >= top && y < bottom;
-        if (is_beside && left <= 0 && right >= width) {
+        const int of_line = of_lines[y];
+        if (of_line == 256 && from == 0 && until == width && much[0] == 256 && much[width - 1] == 256) {
             continue;
         }
-        const taps_t f = taps_of((s->top + s->down * (y + 0.5) / height) * s->rows - 0.5);
+        const taps_t f = taps_of((top + down * (y + 0.5) / height) * s->rows - 0.5);
         const int16_t *l[4];
         int16_t w[4];
         for (int i = 0; i < 4; i++) {
             l[i] = s->lines + (size_t)av_clip(f.first + i, 0, s->rows - 1) * width;
             w[i] = (int16_t)lrintf(f.weight[i] * 32768);
         }
-        behind_mix(dst + y * stride, l, w, 0, is_beside ? left : width);
-        if (is_beside) {
-            behind_mix(dst + y * stride, l, w, right, width);
+        uint8_t *line = dst + y * stride;
+        behind_mix(line, l, w, 0, of_line > 0 ? from : width);
+        if (of_line > 0) {
+            behind_mix(line, l, w, until, width);
+            // Its edge lies within one pixel at each end, and in the first and the last line within all.
+            const int near = of_line < 256 ? until : FFMIN(from + 1, until), far = FFMAX(near, until - 1);
+            behind_mix(s->mixed, l, w, from, near);
+            behind_edge(line, s->mixed, much, of_line, from, near, black);
+            behind_mix(s->mixed, l, w, far, until);
+            behind_edge(line, s->mixed, much, of_line, far, until, black);
         }
     }
 }
@@ -242,9 +264,11 @@ static int behind_paint(behind_t *s, AVFrame *f, const AVFrame *picture) {
         }
     }
     behind_cut(s, f->colorspace);
+    double x, y;
+    seen_from(&s->seen, f->width, f->height, &x, &y);
     for (int p = 0; p < 3; p++) {
         const int sub = p > 0;
-        behind_plane(s, s->small + p * count, f->data[p], f->linesize[p], f->width >> sub, f->height >> sub, sub, sub ? 128 : 16);
+        behind_plane(s, s->small + p * count, f->data[p], f->linesize[p], f->width >> sub, f->height >> sub, sub, x, y, sub ? 128 : 16);
     }
     return 0;
 }
@@ -313,7 +337,10 @@ static int behind_config(AVFilterLink *out) {
     s->tmp = av_malloc_array((size_t)s->columns * s->rows * BEHIND_BEFORE, sizeof(*s->tmp));
     s->lines = av_malloc_array((size_t)s->rows * in->w, sizeof(*s->lines));
     s->along = av_malloc_array((size_t)in->w, sizeof(*s->along));
-    return s->small == NULL || s->before == NULL || s->tmp == NULL || s->lines == NULL || s->along == NULL ? AVERROR(ENOMEM) : 0;
+    s->much = av_malloc_array((size_t)in->w + (size_t)in->h, sizeof(*s->much));
+    s->mixed = av_malloc((size_t)in->w);
+    const int has_all = s->small != NULL && s->before != NULL && s->tmp != NULL && s->lines != NULL && s->along != NULL && s->much != NULL && s->mixed != NULL;
+    return has_all ? 0 : AVERROR(ENOMEM);
 }
 
 static int behind_init(AVFilterContext *ctx) {
@@ -338,10 +365,11 @@ static void behind_uninit(AVFilterContext *ctx) {
     av_freep(&s->sums);
     av_freep(&s->lines);
     av_freep(&s->along);
+    av_freep(&s->much);
+    av_freep(&s->mixed);
 }
 
-#define BEHIND_OPTION(name, type, kind, value, least, most)                                                                     \
-    { #name, NULL, offsetof(behind_t, name), type, {.kind = value}, least, most, AV_OPT_FLAG_FILTERING_PARAM | AV_OPT_FLAG_VIDEO_PARAM, NULL }
+#define BEHIND_OPTION(name, type, kind, value, least, most) OWN_OPTION(behind_t, #name, name, type, kind, value, least, most)
 
 static const AVOption BEHIND_OPTIONS[] = {
     BEHIND_OPTION(x, AV_OPT_TYPE_INT, i64, 0, 0, 65536),
@@ -356,6 +384,7 @@ static const AVOption BEHIND_OPTIONS[] = {
     BEHIND_OPTION(down, AV_OPT_TYPE_DOUBLE, dbl, 1, 0, 16),
     BEHIND_OPTION(light, AV_OPT_TYPE_DOUBLE, dbl, 1, 0, 1),
     BEHIND_OPTION(own, AV_OPT_TYPE_BOOL, i64, 1, 0, 1),
+    SEEN_OPTIONS(behind_t),
     {0},
 };
 #undef BEHIND_OPTION
@@ -381,5 +410,11 @@ const AVFilter *__real_avfilter_get_by_name(const char *name);
 const AVFilter *__wrap_avfilter_get_by_name(const char *name);
 
 const AVFilter *__wrap_avfilter_get_by_name(const char *name) {
-    return name != NULL && strcmp(name, "behind") == 0 ? &BEHIND.p : __real_avfilter_get_by_name(name);
+    const FFFilter *const ours[] = {&VIEW, &BEHIND};
+    for (int i = 0; name != NULL && i < (int)FF_ARRAY_ELEMS(ours); i++) {
+        if (strcmp(name, ours[i]->p.name) == 0) {
+            return &ours[i]->p;
+        }
+    }
+    return __real_avfilter_get_by_name(name);
 }

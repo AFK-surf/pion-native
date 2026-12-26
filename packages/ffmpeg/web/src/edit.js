@@ -1,5 +1,12 @@
 // An edit, and what it means: the FFmpeg filters that make it, the size and length of the result.
 
+import { completeZooms, isNearer, meet, pieceOf, viewAt } from './zoom.js';
+
+export { viewAt };
+
+/** The view for which all of a frame is seen. */
+const ALL_SEEN = { x: 0, y: 0, width: 1 };
+
 /**
  * What an edit may hold, with the values that change nothing. An edit is plain data: it survives JSON.
  * `parts` are the pieces of the file to keep, in the order to play them, each with a speed of its own,
@@ -15,10 +22,16 @@
  * `atUs` of the edited video on that piece of a file lies on `box` of the result, `{ x, y, width, height }` in shares of it, whose
  * shape it is cut to around its middle; `radius` of its corners is in shares of the shorter side of the box. It may hold any
  * of PART_SETTINGS too; one that it leaves out changes nothing, whatever the edit has.
+ * `zooms` are where the frame is seen from nearer by, one after the other: `{ fromUs, untilUs, x, y, width, easeUs }`. From `fromUs`
+ * until `untilUs` of the edited video only that piece of it is seen, as large as all of it, which begins at `x` and `y` and is
+ * `width` wide, and `width` high, in shares of the frame, 0.25..1. It takes `easeUs` (0.6 s) to get there and as long to get back,
+ * both within those times and each a third of them at most; where one zoom ends as the next begins, it goes straight from piece to
+ * piece. `viewAt` says what is seen when. All that `over` holds stays where it is, as do images and captions.
  */
 export const NO_CHANGE = {
   parts: null, // [{ startUs, endUs, speed, keepPitch, ... }]
   over: null, // [{ file, startUs, endUs, speed, atUs, box, radius, opacity, ... }]
+  zooms: null, // [{ fromUs, untilUs, x, y, width, easeUs }]
   canvas: null, // { width, height, fps } that the result has in the place of the file's, before `rotate` and `aspect`
   rotate: 0, // clockwise quarter turns
   flip: false, // left and right, after `rotate`
@@ -154,6 +167,10 @@ export function complete(edit, durationUs) {
     });
     if (out.over.length === 0) out.over = null;
   }
+  out.zooms = completeZooms(out.zooms, bad);
+  // They change nothing where all that begin before the video is over show the whole frame.
+  const allUs = lengthUs(out);
+  if (!out.zooms?.some((zoom) => isNearer(zoom) && zoom.fromUs < allUs)) out.zooms = null;
   return out;
 }
 
@@ -256,7 +273,7 @@ export function partPicturesStay(stream, edit, part) {
 /** Whether an edit leaves every picture as it is, and only takes parts of the file(s). */
 export function picturesStay(stream, edit) {
   const streamOf = typeof stream === 'function' ? stream : () => stream;
-  if (edit.rotate !== 0 || edit.flip || fading(edit) || layered(edit)) return false;
+  if (edit.rotate !== 0 || edit.flip || edit.zooms !== null || fading(edit) || layered(edit)) return false;
   return edit.parts.every((part) => partPicturesStay(streamOf(part), edit, part));
 }
 
@@ -267,7 +284,7 @@ export function turned(edit, quarters = 1) {
     for (let i = ((quarters % 4) + 4) % 4; i > 0; i--) [x, y] = [1 - y, x];
     return { x, y };
   };
-  return { ...edit, rotate: rotate + (flip ? -quarters : quarters), center: moved(center), ...inParts(edit, { center: moved }) };
+  return { ...edit, rotate: rotate + (flip ? -quarters : quarters), center: moved(center), ...inParts(edit, { center: moved }), ...inZooms(edit, moved) };
 }
 
 /** `edit` with what it shows flipped left to right. */
@@ -275,7 +292,7 @@ export function flipped(edit) {
   const { flip = false, tilt = 0, center = NO_CHANGE.center } = edit;
   const moved = ({ x, y }) => ({ x: 1 - x, y });
   const back = (degrees) => -degrees || 0;
-  return { ...edit, flip: !flip, tilt: back(tilt), center: moved(center), ...inParts(edit, { center: moved, tilt: back }) };
+  return { ...edit, flip: !flip, tilt: back(tilt), center: moved(center), ...inParts(edit, { center: moved, tilt: back }), ...inZooms(edit, moved) };
 }
 
 /** The parts of `edit` with the settings they have of their own changed; nothing where it has no parts. */
@@ -285,6 +302,18 @@ function inParts({ parts }, changes) {
     parts: parts.map((part) => {
       const own = Object.entries(changes).filter(([key]) => (part[key] ?? null) !== null);
       return { ...part, ...Object.fromEntries(own.map(([key, change]) => [key, change(part[key])])) };
+    }),
+  };
+}
+
+/** The zooms of `edit` with what they show, whose middle is `moved`; nothing where it has none. */
+function inZooms({ zooms }, moved) {
+  if (!zooms) return {};
+  return {
+    zooms: zooms.map((zoom) => {
+      const { x, y, width } = pieceOf(zoom);
+      const middle = moved({ x: x + width / 2, y: y + width / 2 });
+      return { ...zoom, x: middle.x - width / 2, y: middle.y - width / 2, width };
     }),
   };
 }
@@ -338,7 +367,7 @@ function eachPart(edit, f) {
 // Where a file has twice as many pictures as the result, every other one begins right in the middle between two frames, but
 // for what its time was rounded by: up to half a millisecond in Matroska. All of them are taken for later than they are by
 // more than that, so that they go the same way, and the same number of pictures is left out each time.
-const LATER_US = 600;
+export const LATER_US = 600;
 
 /** The frames before `us` in the edited video, of which a picture there is the next one: the `fps` filter rounds. */
 export const framesUntil = ({ fpsNum, fpsDen }, us) => Math.round(((us + LATER_US) * fpsNum) / (1e6 * fpsDen));
@@ -350,6 +379,52 @@ export const framesUntil = ({ fpsNum, fpsDen }, us) => Math.round(((us + LATER_U
 export function withPicture(size, edit) {
   const us = lengthUs(edit);
   return framesUntil(size, us) > 0 ? size : { ...size, fpsNum: 1e6, fpsDen: us + 2 * LATER_US };
+}
+
+/** Each zoom of `edit` in frames of a result with the rate of `size`, `{ first, end }`: those that a part with its times would have. */
+const zoomFrames = ({ zooms }, size) => zooms.map((zoom, i) => (
+  { first: framesUntil(size, zoom.fromUs), end: framesUntil(size, meet(zoom, zooms[i + 1]) ? zooms[i + 1].fromUs : zoom.untilUs) }));
+
+/** `viewsOf(edit, size)(number)`: what is seen of frame `number` of the edited video, a piece as `viewAt` gives it, or null for all of it. */
+export function viewsOf(edit, size) {
+  const { zooms } = edit;
+  if (zooms === null) return () => null;
+  const frames = zoomFrames(edit, size);
+  return (number) => {
+    let [i, after] = [-1, frames.length]; // the last one that has begun
+    while (after - i > 1) {
+      const middle = (i + after) >> 1;
+      if (frames[middle].first <= number) i = middle;
+      else after = middle;
+    }
+    if (i < 0 || number >= frames[i].end) return null;
+    const { fromUs, untilUs } = zooms[i];
+    const view = viewAt(zooms.slice(Math.max(0, i - 1), i + 2), Math.max(fromUs, Math.min(untilUs - 1, frameStartUs(size, number))));
+    return isNearer(view) ? view : null;
+  };
+}
+
+/** Whether what is seen of two frames is the same piece, or all of both. */
+export const isSameView = (a, b) => a === b || (a !== null && b !== null && a.x === b.x && a.y === b.y && a.width === b.width);
+
+/**
+ * The same as a job takes it, which counts its frames from `fromNumber` on: `{ first, end, x, y, width }` of each stretch of frames
+ * of which only a piece is seen, and the same one. A zoom may go on for as long as it likes, the video ends where it ends.
+ */
+export function jobViews(edit, size, fromNumber = 0, untilNumber = framesUntil(size, lengthUs(edit)) + 1) {
+  if (edit.zooms === null) return [];
+  const viewOf = viewsOf(edit, size);
+  const out = [];
+  for (const { first, end } of zoomFrames(edit, size)) {
+    for (let number = Math.max(first, fromNumber); number < Math.min(end, untilNumber); number++) {
+      const view = viewOf(number);
+      if (view === null) continue;
+      const last = out.at(-1);
+      if (last?.end === number - fromNumber && isSameView(last, view)) last.end++;
+      else out.push({ first: number - fromNumber, end: number - fromNumber + 1, ...view });
+    }
+  }
+  return out;
 }
 
 /** How many frames something lasts, to the nearest; whole microseconds, so that a half is one however it was reckoned. */
@@ -570,12 +645,14 @@ const n = (x) => String(Number(x.toFixed(6)));
 /**
  * The filters that the pictures of one part go through, each by itself: those that shape it and that of its
  * colours. `scaler`: FFmpeg's name of the way to another size, the one thing in which what plays may differ from
- * an export.
+ * an export. `viewFilters`, where the edit has zooms, are those for the frames of which only a piece is seen: a job tells them
+ * for each frame which one.
  */
 function partVideoFilters(stream, edit, part, size, scaler) {
-  const [shape, colours] = [shapeFilters(stream, edit, part, size, scaler), colourFilter(part)];
-  if (colours === null) return { videoFilters: shape };
-  return edit.canvas === null ? { videoFilters: `${shape},${colours}` } : { videoFilters: shape, colourFilters: colours };
+  const colours = colourFilter(part);
+  const isJoined = edit.canvas !== null;
+  const all = (view) => [shapeFilters(stream, edit, part, size, scaler, view), ...(isJoined || colours === null ? [] : [colours])].join(',');
+  return { videoFilters: all(null), ...(edit.zooms === null ? {} : { viewFilters: all(ALL_SEEN) }), ...(isJoined && colours !== null ? { colourFilters: colours } : {}) };
 }
 
 // Joined pictures all become BT.709; the bridge changes them (see colour_video). FFmpeg's numbers of the primaries
@@ -627,15 +704,32 @@ function behindOf({ width, height, all, picture, box }) {
   };
 }
 
+const optionsOf = (options) => Object.entries(options).map(([name, value]) => `${name}=${value}`).join(':');
+
+/**
+ * What the bridge's own filters are told of the piece of the frame that is seen, `view`: nothing where that is all of it. Of a
+ * tilted part they make the box that `rotate` turns afterwards, for which they need to know the angle and the frame.
+ */
+const seenOptions = (view, part, size) => (view === null ? {} : {
+  seenx: view.x, seeny: view.y, seen: view.width, ...(part.tilt === 0 ? {} : { angle: angleOf(part), framew: size.width, frameh: size.height }),
+});
+
 /**
  * The bridge's own filter (`pion_ffmpeg_web_behind.h`), which paints what lies behind over the bars around `x`, `y`, `w` and
  * `h` of the frame. `own`: out of the picture in there; else out of a second input.
  */
-const behindFilter = ({ columns, rows, x, y, w, h }, front, own) => 'behind='
-  + Object.entries({ x: front.x, y: front.y, w: front.w, h: front.h, columns, rows, left: n(x), top: n(y), across: n(w), down: n(h), light: BEHIND.light, own: Number(own) }).map(([name, value]) => `${name}=${value}`).join(':');
+const behindFilter = ({ columns, rows, x, y, w, h }, front, own, seen) => `behind=${optionsOf({
+  x: front.x, y: front.y, w: front.w, h: front.h, columns, rows, left: n(x), top: n(y), across: n(w), down: n(h), light: BEHIND.light, own: Number(own), ...seen,
+})}`;
 
-/** What makes a part's pictures as large as the result and shows the right piece of them, as 8-bit yuv420p. */
-export function shapeFilters(stream, edit, part, size, scaler = 'bicubic') {
+const angleOf = (part) => n((part.tilt * Math.PI) / 180);
+
+/**
+ * What makes a part's pictures as large as the result and shows the right piece of them, as 8-bit yuv420p. `view`: the piece of
+ * that frame which alone is seen, as large as all of it (see `viewsOf`). It is made of the picture of the file, by the
+ * bridge's own filter `view` (`pion_ffmpeg_web_view.h`): FFmpeg's cut and place by whole pixels, on which nothing moves evenly.
+ */
+export function shapeFilters(stream, edit, part, size, scaler = 'bicubic', view = null) {
   const turn = [];
   if (turns[stream.rotation]) turn.push(turns[stream.rotation]);
   if (turns[edit.rotate * 90]) turn.push(turns[edit.rotate * 90]);
@@ -643,25 +737,32 @@ export function shapeFilters(stream, edit, part, size, scaler = 'bicubic') {
   const { picture, x, y, w, h, isBlack, isCut, scale, hasBars, inner, left, top, behind } = layoutOf(stream, edit, part, size);
   const joined = edit.canvas !== null;
   const toSdr = stream.hdr ? `scale=out_primaries=bt709:out_transfer=bt709${joined ? ':out_color_matrix=bt709' : ''}` : null;
+  const seen = seenOptions(view, part, size);
+  const isNear = view !== null && !isBlack;
   const f = [];
   if (isCut) {
     // In fractions, since the pixels of the file need not be square.
     f.push(`crop=w=iw*${n(w / picture.width)}:h=ih*${n(h / picture.height)}:x=iw*${n(x / picture.width)}:y=ih*${n(y / picture.height)}`);
   }
-  f.push(`scale=${inner.width}:${inner.height}:flags=${scaler}:out_range=tv`);
+  if (isNear) {
+    f.push(`view=${optionsOf({ w: scale.width, h: scale.height, left, top, across: inner.width, down: inner.height, tent: Number(scaler === 'bilinear'), ...seen })}`);
+    f.push('scale=out_range=tv');
+  } else {
+    f.push(`scale=${inner.width}:${inner.height}:flags=${scaler}:out_range=tv`);
+  }
   // By itself, since it takes less time once it is smaller.
   if (toSdr !== null) f.push(toSdr);
   f.push('setsar=1', 'format=yuv420p');
-  const tilt = part.tilt === 0 ? [] : [`rotate=a=${n((part.tilt * Math.PI) / 180)}:ow=${size.width}:oh=${size.height}`];
+  const tilt = part.tilt === 0 ? [] : [`rotate=a=${angleOf(part)}:ow=${size.width}:oh=${size.height}`];
   if (isBlack) f.push('lutyuv=y=16:u=128:v=128');
-  if (hasBars) f.push(`pad=${scale.width}:${scale.height}:${left}:${top}:black`);
+  if (hasBars && !isNear) f.push(`pad=${scale.width}:${scale.height}:${left}:${top}:black`);
   if (behind === null) return [...turn, ...f, ...tilt].join(',');
-  if (!isCut && !isBlack) return [...turn, ...f, behindFilter(behind, { x: left, y: top, w: inner.width, h: inner.height }, true), ...tilt].join(',');
+  const front = isBlack ? { x: 0, y: 0, w: 0, h: 0 } : { x: left, y: top, w: inner.width, h: inner.height };
+  if (!isCut && !isBlack && view === null) return [...turn, ...f, behindFilter(behind, front, true, seen), ...tilt].join(',');
   // Of all of the picture, where not all of it is shown.
   const sides = [[behind.columns, picture.width], [behind.rows, picture.height]].map(([small, side]) => Math.min(small * BEFORE_SMALL, Math.ceil(side)));
   const all = [`scale=${sides[0]}:${sides[1]}:flags=area:out_range=tv`, ...(toSdr === null ? [] : [toSdr]), 'format=yuv420p'];
-  const front = isBlack ? { x: 0, y: 0, w: 0, h: 0 } : { x: left, y: top, w: inner.width, h: inner.height };
-  return `${[...turn, 'split[part][all]'].join(',')};[part]${f.join(',')}[frame];[all]${all.join(',')}[picture];[frame][picture]${[behindFilter(behind, front, false), ...tilt].join(',')}`;
+  return `${[...turn, 'split[part][all]'].join(',')};[part]${f.join(',')}[frame];[all]${all.join(',')}[picture];[frame][picture]${[behindFilter(behind, front, false, seen), ...tilt].join(',')}`;
 }
 
 const quartersOf = (stream, edit) => ((turns[stream.rotation] ? stream.rotation / 90 : 0) + edit.rotate) % 4;
@@ -673,16 +774,32 @@ function unturned([ax, bx, cx, ay, by, cy], edit, quarters) {
   return { ax, bx, cx, ay, by, cy };
 }
 
+/** From where to where of the decoded picture `[left, top, right, bottom]` of the turned and flipped one is. */
+function unturnedPiece([left, top, right, bottom], edit, quarters) {
+  if (edit.flip) [left, right] = [1 - right, 1 - left];
+  for (let i = 0; i < quarters; i++) [left, top, right, bottom] = [top, 1 - right, bottom, 1 - left];
+  return [left, top, right, bottom];
+}
+
+/** What says where the points of a frame are, for the one that has only its piece `view`, or all of it where that is null. */
+function seenIn(place, view) {
+  if (view === null) return place;
+  const { ax, bx, cx, ay, by, cy } = place;
+  const { x, y, width } = view;
+  return { ax: ax * width, bx: bx * width, cx: cx + ax * x + bx * y, ay: ay * width, by: by * width, cy: cy + ay * x + by * y };
+}
+
 /**
  * The same as numbers, for a picture that is drawn on the graphics card: where in the decoded picture of `width` x
  * `height` each point of the result is. `at(x, y)`, both 0..1 from the top left, are `[ax * x + bx * y + cx,
- * ay * x + by * y + cy]`, 0..1 as well, and black beyond that. It cuts at the whole pixels at which the `crop` filter does.
+ * ay * x + by * y + cy]`, 0..1 as well, and black beyond `piece`, its left, top, right and bottom. It cuts at the whole
+ * pixels at which the `crop` filter does.
  */
-export function placeOf(stream, edit, part, size, { width, height }) {
+export function placeOf(stream, edit, part, size, { width, height }, view = null) {
   const quarters = quartersOf(stream, edit);
   const [w, h] = quarters % 2 === 0 ? [width, height] : [height, width]; // as it is turned
   const shown = layoutOf(stream, edit, part, size);
-  if (shown.isBlack) return { ax: 0, bx: 0, cx: -1, ay: 0, by: 0, cy: -1 };
+  if (shown.isBlack) return { ax: 0, bx: 0, cx: -1, ay: 0, by: 0, cy: -1, piece: [0, 0, 1, 1] };
   let [cw, ch, x, y] = [w, h, 0, 0];
   if (shown.isCut) {
     const { picture } = shown;
@@ -699,14 +816,14 @@ export function placeOf(stream, edit, part, size, { width, height }) {
   // The middle of the one is that of the other.
   const cx = (x + ((scale.width / 2 - left) * cw) / inner.width) / w - (ax + bx) / 2;
   const cy = (y + ((scale.height / 2 - top) * ch) / inner.height) / h - (ay + by) / 2;
-  return unturned([ax, bx, cx, ay, by, cy], edit, quarters);
+  return { ...seenIn(unturned([ax, bx, cx, ay, by, cy], edit, quarters), view), piece: unturnedPiece([x / w, y / h, (x + cw) / w, (y + ch) / h], edit, quarters) };
 }
 
 /**
  * For the card too, what lies behind the picture, or null where nothing does: `columns` and `rows` of the small picture it is
  * made of, which lies as the decoded one does, and `place`, where in that each point of the result is, as `placeOf` says it.
  */
-export function placeBehind(stream, edit, part, size) {
+export function placeBehind(stream, edit, part, size, view = null) {
   const { behind } = layoutOf(stream, edit, part, size);
   if (behind === null) return null;
   const { columns, rows, x, y, w, h, across, down, aspect } = behind;
@@ -714,8 +831,19 @@ export function placeBehind(stream, edit, part, size) {
   const [cos, sin] = [Math.cos(tilt), Math.sin(tilt)];
   const [ax, bx, ay, by] = [cos * across, (sin * down) / aspect, -sin * across * aspect, cos * down];
   const quarters = quartersOf(stream, edit);
-  const place = unturned([ax, bx, x + w / 2 - (ax + bx) / 2, ay, by, y + h / 2 - (ay + by) / 2], edit, quarters);
+  const place = seenIn(unturned([ax, bx, x + w / 2 - (ax + bx) / 2, ay, by, y + h / 2 - (ay + by) / 2], edit, quarters), view);
   return quarters % 2 === 0 ? { columns, rows, place } : { columns: rows, rows: columns, place };
+}
+
+/**
+ * The cubic curve, as its two numbers, by which the pixels are weighed that go into one of a frame of which only `view` is seen.
+ * As long as the picture is no larger than without the zoom, nor its pixels than those of the result, it is that of `bicubic`, 0
+ * and 0.6, which leaves a light seam along each edge. That would be seen once it is some pixels wide: so by the time all is twice
+ * as large, it has become Mitchell's, 1/3 and 1/3. `pixels`: how many of the picture go into one of the result without the zoom.
+ */
+export function cubicOf({ width }, pixels) {
+  const much = Math.min(1, Math.max(0, -Math.log2(width * Math.max(1, pixels))));
+  return [much / 3, 0.6 + much * (1 / 3 - 0.6)];
 }
 
 /**

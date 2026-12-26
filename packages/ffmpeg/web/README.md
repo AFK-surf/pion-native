@@ -112,7 +112,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `media.samples({ startUs, endUs, signal })` | a `Float32Array`: the sound of that stretch of the file, at most ten minutes, as what recognizes speech takes it: one channel, 16000 samples a second, silent where there is none; `no-sound` where the file has none, `incomplete` where it breaks off |
 | `media.lengthUs(edit)` | how long the edited video is |
 | `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`, `height`, `lengthUs`, `bytes` (an estimate), `decodedBy` and `encodedBy` (`browser` or `ffmpeg`), `roomBytes`, `copy` (`{ possible: true, sound, bytes, encodedUs, patch? }` where `sound` is `'copy'`, `'encode'`, or `'none'`, `encodedUs` is the microseconds of output timeline re-encoded around non-keyframe cuts or touched spans, 0 when all pictures copy verbatim, and `patch` is `true` when untouched GOPs copy verbatim around re-encoded modified spans; or `{ possible: false, because, sound, at? }`) |
-| `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`, `bytes`, `lengthUs`, `width`, `height`, `ms`, `copied`, `patch` (`true` when untouched GOPs were copied verbatim around re-encoded modified spans), `because` (why stream copy was not used, or `null` when copied), `sound` (`'copy'`, `'encode'`, or `'none'`, reflecting the actual audio path taken), `soundBy` (`'browser'`, `'ffmpeg'`, or `null` when sound is copied or absent), `encodedUs`, `decodedBy`, `encodedBy`, `storedIn`, `fellBack` (at what copying or a codec of the browser failed, so that another way was taken, or null), `release()`; one at a time. `copy` defaults to `'auto'` (stream-copies unchanged pictures, smart-cuts non-keyframe H.264/HEVC cuts by re-encoding only boundary GOP bridges, partially re-encodes modified spans such as `overlays`, PiP `over`, transitions `enter`, fades, or per-part filters when at most 60% of compatible 8-bit limited-range H.264/HEVC output is touched while copying untouched GOPs verbatim, smart-cuts untouched AAC-LC audio, and re-encodes only the audio track whenever `sounds`, volume changes, or partial-audio joins require new sound; truncated inputs without an index end and bad NAL lengths fail closed or fall back to re-encoding, while mid-packet payload corruption with intact NAL lengths is only caught on re-encode; `'never'` forces re-encoding, and in `plan` keeps the file from being read for it). Any export that re-encodes audio (including video-only transcodes or lowering volume) uses WebCodecs `AudioEncoder` (48 kHz stereo AAC-LC, with automatic FFmpeg AAC fallback) when supported, while untouched audio copies stay unchanged |
+| `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`, `bytes`, `lengthUs`, `width`, `height`, `ms`, `copied`, `patch` (`true` when untouched GOPs were copied verbatim around re-encoded modified spans), `because` (why stream copy was not used, or `null` when copied), `sound` (`'copy'`, `'encode'`, or `'none'`, reflecting the actual audio path taken), `soundBy` (`'browser'`, `'ffmpeg'`, or `null` when sound is copied or absent), `encodedUs`, `decodedBy`, `encodedBy`, `storedIn`, `fellBack` (at what copying or a codec of the browser failed, so that another way was taken, or null), `release()`; one at a time. `copy` defaults to `'auto'` (stream-copies unchanged pictures, smart-cuts non-keyframe H.264/HEVC cuts by re-encoding only boundary GOP bridges, partially re-encodes modified spans such as `overlays`, PiP `over`, transitions `enter`, `zooms`, fades, or per-part filters when at most 60% of compatible 8-bit limited-range H.264/HEVC output is touched while copying untouched GOPs verbatim, smart-cuts untouched AAC-LC audio, and re-encodes only the audio track whenever `sounds`, volume changes, or partial-audio joins require new sound; truncated inputs without an index end and bad NAL lengths fail closed or fall back to re-encoding, while mid-packet payload corruption with intact NAL lengths is only caught on re-encode; `'never'` forces re-encoding, and in `plan` keeps the file from being read for it). Any export that re-encodes audio (including video-only transcodes or lowering volume) uses WebCodecs `AudioEncoder` (48 kHz stereo AAC-LC, with automatic FFmpeg AAC fallback) when supported, while untouched audio copies stay unchanged |
 | `media.plan(edit, { format: 'gif', longSide, fps, … })`, `media.export(edit, { format: 'gif', longSide, fps, overlays, handle, onProgress, signal })` | the same for a GIF, see below |
 | `engine.join({ 1: media, 2: another })` | several files as one, with all calls of a media but `peaks` and `samples`; see below |
 | `media.close()`, `engine.close()` | what is used after that throws `closed` |
@@ -248,12 +248,34 @@ is a cut. The first part cannot have one.
   shows an older one, or none, and the sound goes on; an export waits for each. On compatible 8-bit limited-range H.264/HEVC video with at most 60% touched, only the `over` spans are re-encoded and untouched GOPs copy verbatim (`plan.copy` has `possible: true, patch: true`); otherwise it is not a copy (`plan` says `over` or `too-much`).
 - `overBox(box, { width, height })` from `ffmpeg-web/edit.js` says which pixels of the result it covers.
 
+**Zooms**: `zooms` in an edit is a list of times at which the picture is seen from nearer by, as of a button that is clicked in the
+film of a screen:
+
+| Field | Values |
+| --- | --- |
+| `fromUs`, `untilUs` | from when until when, in the time of the edited video; getting there and back again lies within it |
+| `x`, `y`, `width` | the piece of the result that is then as large as all of it: where it begins, from the left and from the top, and how wide it is, in shares of the result. `width` is 0.25 (four times as large) to 1. It is as high in shares as it is wide, so that it has the shape of the result |
+| `easeUs` | how long it takes to get there, and as long again to get back: 600,000 as without it, never more than a third of the zoom. With 0 it is there at once |
+
+- **It looks even**: it sets out and arrives slowly, and from picture to picture it grows by so many times, not by so many pixels. Where one
+  ends as the next one begins (less than 1 ms apart), the picture goes straight from piece to piece, and all of it is not seen
+  in between. Two at the same time are a `bad-edit`; a piece that reaches beyond an edge is moved in, and one that is too small is made larger.
+- **It comes last**: the picture is cut out, turned and tilted by then, has its bars or the blurred picture behind it, and may be in the middle of
+  a transition. A picture in the picture and the images of an export (`overlays`) are not part of it and stay as they are.
+- **The pixels come from the file**, not from the smaller result: a film of 3840x2160, seen twice as large in 1920x1080, is as sharp as
+  without a zoom.
+- `frame`, `play`, `thumbnails` and `export` show it, a GIF too. On compatible 8-bit limited-range H.264/HEVC video with at most 60% touched, only the
+  zoomed spans are re-encoded and untouched GOPs copy verbatim (`plan.copy` has `possible: true, patch: true`); otherwise it is not a copy (`plan` says `changed` or
+  `too-much`). `turned` and `flipped` take the pieces along.
+- `viewAt(zooms, atUs)` from `ffmpeg-web` says what is seen at that time, as `{ x, y, width }`: by the very numbers of the pictures,
+  for what a page draws beside them.
+
 **Errors** are `EngineError`s with a `reason`: `cancelled`, `closed` (the file or the engine), `busy` (an export is
 not done yet), `not-a-video`, `no-decoder`, `no-picture` (the file has none, or none that is whole), `no-sound` (likewise), `bad-edit`,
 `no-space`, `file-gone`, `incomplete` (see below), `out-of-memory`, `failed`. An edit with a field, a number or a type that is not in the
 tables is a `bad-edit`; nothing is guessed.
 
-**A GIF** shows everything an MP4 of the edit would, transitions and pictures in the picture too, without the sound (`sounds` may be given and are left out), and begins
+**A GIF** shows everything an MP4 of the edit would, transitions, pictures in the picture and zooms too, without the sound (`sounds` may be given and are left out), and begins
 anew for ever. `longSide` is that of the picture, 16 to 1080, 480 where it is left out; none gets larger than the edited video. `fps` is 1 to 50, or
 12. `shortSide`, `videoBitRate` and `copy` belong to an MP4 and are a `bad-edit` here, as `longSide` and `fps` are there; `FORMATS` in
 `ffmpeg-web` lists what this engine can make. `encodedBy` is always `ffmpeg` and `copied` false. How large a GIF gets depends on what

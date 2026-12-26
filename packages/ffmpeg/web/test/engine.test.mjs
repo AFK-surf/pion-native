@@ -580,11 +580,18 @@ test('the export goes to memory and to a file alike', async () => {
 });
 
 test('cancelling ends the work and leaves nothing behind', async () => {
-  for (const by of ['browser', 'ffmpeg']) {
-    const r = await page.run(async (by) => {
+  const near = { fromUs: 0, x: 0.3, y: 0.2, width: 0.4 };
+  for (const by of ['browser', 'ffmpeg']) for (const isNear of [false, true]) {
+    const zoomed = (untilUs) => (isNear ? { zooms: [{ ...near, untilUs, easeUs: untilUs / 3 }] } : {});
+    const r = await page.run(async (by, longZoom, shortZoom) => {
       const media = await load('mpeg4.mp4', by);
+      const short = async () => {
+        const { file, bytes } = await media.export({ parts: [{ startUs: 0, endUs: 1e6 }], ...shortZoom });
+        return { bytes, sum: [...new Uint32Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()))].join() };
+      };
+      const first = await short();
       const abort = new AbortController();
-      const long = { parts: Array.from({ length: 200 }, () => ({ startUs: 0, endUs: 6e6 })) };
+      const long = { parts: Array.from({ length: 200 }, () => ({ startUs: 0, endUs: 6e6 })), ...longZoom };
       const files = async () => {
         const names = [];
         for await (const name of (await navigator.storage.getDirectory()).keys()) names.push(name);
@@ -605,13 +612,14 @@ test('cancelling ends the work and leaves nothing behind', async () => {
       }).then(() => 'finished', (error) => error.reason);
       const ms = performance.now() - at;
       const left = (await files()).filter((name) => !before.includes(name));
-      const again = await media.export({ parts: [{ startUs: 0, endUs: 1e6 }] }); // the worker is still good
-      return { reason, ms, after, left, again: again.bytes > 0 };
-    }, by);
+      const again = await short(); // the worker is still good
+      return { reason, ms, after, left, again: again.bytes > 0, same: again.sum === first.sum };
+    }, by, zoomed(1200 * S), zoomed(S));
     assert.equal(r.reason, 'cancelled');
     assert.ok(r.ms < 2000, `${r.ms} ms`);
     assert.ok(r.after <= 1);
     assert.deepEqual([r.left, r.again], [[], true]);
+    if (by === 'ffmpeg') assert.ok(r.same); // of what was cancelled nothing is in it
   }
 });
 
@@ -1540,6 +1548,9 @@ const tried = (name, by, edit = {}, options = { copy: 'never' }) => page.run(asy
   }
 }, name, by, edit, options);
 
+/** A zoom that is still on its way where the film breaks off. */
+const NEAR_ALL = [{ fromUs: 0, untilUs: 6 * S, x: 0.25, y: 0.25, width: 0.5, easeUs: 2 * S }];
+
 test('of a film that breaks off, what is there is the film, if an index tells', async () => {
   const at = (name) => join(dir, name);
   await browserFile();
@@ -1559,10 +1570,11 @@ test('of a film that breaks off, what is there is the film, if an index tells', 
     assert.ok(Math.abs(media.durationUs / S - ends) < 0.001 && media.missing.fromUs === media.durationUs, `${share}: ${JSON.stringify(media)}, not ${ends}`);
     assert.ok(Math.abs(media.missing.lengthUs - 6 * S) < 0.05 * S);
     if (ends < 0.1) continue;
-    for (const by of ['browser', 'ffmpeg']) {
-      const r = await exported(name, `whole-${by}.mp4`, {}, {}, by);
+    for (const by of ['browser', 'ffmpeg']) for (const zooms of [null, NEAR_ALL]) {
+      const r = await exported(name, `whole-${by}.mp4`, { zooms }, {}, by);
       assert.ok(Math.abs(r.seconds - ends) < 0.06 && Math.abs(Number(r.video.nb_read_frames) - ends * 25) <= 1.01, `${share}, ${by}: ${r.seconds} s, ${r.video.nb_read_frames} pictures, not ${ends} s`);
       assert.ok(Math.abs(Number(r.audio.duration) - ends) < 0.06, `${share}, ${by}: ${r.audio.duration} s of sound`);
+      if (zooms) continue;
       const last = (Math.floor(ends * 25) - 1) / 25;
       const off = difference(await still(r.path, last), await still(at('front.mp4'), last), 3);
       assert.ok(off < 4, `${share}, ${by}: the last picture is off by ${off}`);
@@ -1623,6 +1635,8 @@ test('an export says from when on a film is missing that breaks off where no ind
         if (Math.max(...until) > 5.85) continue; // next to nothing is lost
         assert.deepEqual([r.reason, r.left], ['incomplete', false], `${part}, ${by}: ${JSON.stringify(r)}`);
         assert.ok(Math.abs(r.atUs / S - ends) < 0.15 && r.message.includes(' s into it'), `${part}, ${by}: ${r.atUs} (${r.message}), not ${ends}`);
+        const near = await tried(part, by, { zooms: NEAR_ALL });
+        assert.deepEqual([near.reason, near.atUs, near.left], ['incomplete', r.atUs, false], `${part}, ${by}, zoomed: ${JSON.stringify(near)}`);
         // What lies before that is as good as ever.
         if (ends > 1) assert.equal((await tried(part, by, { parts: [{ startUs: 0, endUs: r.atUs }] })).reason, 'none');
       }
@@ -2050,6 +2064,85 @@ test('where FFmpeg decodes, late pictures are left out ahead of the filters, and
   assert.ok(skipped.at.length > 0, `${skipped.at}`);
 });
 
+// Pictures that get lighter to the right and stay for half a second each: the first pixel says which piece of them is seen.
+let ramp = null;
+const rampFile = () => (ramp ??= ffmpeg('-f', 'lavfi', '-i', "nullsrc=s=320x180:r=2:d=4,geq=lum='20+X/2':cb=128:cr=128", '-c:v', 'mpeg4', '-q:v', '1', join(dir, 'ramp.mp4')));
+
+test('where frames come too late, few are made, each of its own moment, and of the others it is said that they were left out', async () => {
+  await rampFile();
+  const all = await withFfmpeg('ramp.mp4', async (ff, blob, config) => {
+    const { complete, jobParts, jobViews, videoFilters, viewsOf } = await import(`${location.origin}/src/edit.js`);
+    const reader = ff.openReader(blob, { audio: false });
+    const stream = reader.info().streams.find(({ kind }) => kind === 'video');
+    reader.close();
+    const size = { width: 320, height: 180, fpsNum: 25, fpsDen: 1 };
+    return [[null, 0, 8], [ZOOMS, 0, 8], [ZOOMS, 25, 8], [ZOOMS, 0, 1], [ZOOMS, 0, 8, 40, 50]].map(([zooms, fromNumber, slow, first = null, last]) => {
+      const edit = complete({ zooms }, 4e6);
+      const job = ff.openJob(blob, null, {
+        ...config, ...size, parts: jobParts(stream, edit, size, { fromUs: fromNumber * 4e4 }), videoFilters: videoFilters(edit, size, { fromNumber }), views: jobViews(edit, size, fromNumber),
+      });
+      const viewOf = viewsOf(edit, size);
+      // Each that is made takes the time of `slow` frames, and those from `first` to `last` wait for whoever joins them with others.
+      let [due, next] = [fromNumber, first];
+      const given = [];
+      const pull = () => {
+        for (let f; (f = job.pull(due - fromNumber)) || job.waits; ) {
+          if (f) {
+            const { number, isLeftOut } = f;
+            given.push({ number, isLeftOut, due, light: ff.heap[f.planes[0].offset], wanted: 20 + 160 * (viewOf(number)?.x ?? 0) });
+            if (!isLeftOut) due += slow;
+          } else {
+            next = next < last ? next + 1 : null;
+            job.join(null, null, next);
+          }
+        }
+      };
+      job.join(null, null, first);
+      while (job.step() !== 0) pull();
+      pull();
+      job.close();
+      return given;
+    });
+  }, { ZOOMS: [{ fromUs: 0, untilUs: 4e6, x: 0.75, y: 0, width: 0.25 }] });
+  const [plain, near, later, quick, joined] = all;
+  // Eight pictures stay for 12 or 13 frames each. Of all that show the same piece one is made, which then is there for each of them.
+  for (const [what, given, from, least, most] of [['plain', plain, 0, 100, 100], ['near', near, 0, 8, 40], ['later', later, 25, 6, 40], ['joined', joined, 0, 8, 40], ['quick', quick, 0, 60, 100]]) {
+    const made = given.filter(({ isLeftOut }) => !isLeftOut);
+    if (process.env.LOOK) console.log(what, made.map(({ number, due }) => `${number} for ${due}`).join(', '));
+    assert.deepEqual(given.map(({ number }) => number), Array.from({ length: 100 - from }, (_, n) => from + n), what);
+    assert.ok(made.length >= least && made.length <= most, `${what}: ${made.length} frames were made`);
+    for (const { number, isLeftOut, due, light, wanted } of given) assert.ok(isLeftOut ? number < due : Math.abs(light - wanted) <= 3, `${what}, frame ${number} for ${due}: ${light} instead of ${wanted}`);
+  }
+});
+
+test('a preview that starts over forgets which pieces were seen, and a piece is seen in whole frames', async () => {
+  await rampFile();
+  const [seen, refused] = await withFfmpeg('ramp.mp4', async (ff, blob, config, code) => {
+    const { complete, jobParts, jobViews } = await import(`${location.origin}/src/edit.js`);
+    const reader = ff.openReader(blob, { audio: false });
+    const stream = reader.info().streams.find(({ kind }) => kind === 'video');
+    reader.close();
+    const size = { width: 320, height: 180, fpsNum: 25, fpsDen: 1 };
+    const edit = complete({ zooms: ZOOMS }, 4e6);
+    const [parts, views] = [jobParts(stream, edit, size), jobViews(edit, size)];
+    const open = (views) => ff.openJob(blob, null, { ...config, ...size, parts, videoFilters: '', views });
+    const job = open(views);
+    const first = () => {
+      for (let f; ; job.step()) if ((f = job.pull())) return ff.heap[f.planes[0].offset];
+    };
+    const seen = [first()];
+    job.restart(parts, '');
+    seen.push(first());
+    job.restart(parts, '');
+    job.see(views);
+    seen.push(first());
+    job.close();
+    return [seen, [[0.1, 0.9], [0, 1.5], [0.5, 3], [3, 3], [NaN, 3], [0, Infinity]].map(([first, end]) => code(() => open([{ ...views[0], first, end }]).close()))];
+  }, { ZOOMS: [{ fromUs: 0, untilUs: 4e6, x: 0.5, y: 0, width: 0.5, easeUs: 0 }] });
+  for (const [i, wanted] of [100, 20, 100].entries()) assert.ok(Math.abs(seen[i] - wanted) < 4, `${seen}`);
+  assert.deepEqual(refused, Array(6).fill(-10003));
+});
+
 test('a decoder that is stuck does not hold up who cancels', async () => {
   await browserFile();
   const r = await page.run(async () => {
@@ -2159,11 +2252,11 @@ test('the clock does not stop where the sound has a hole or ends, whoever makes 
 });
 
 /** What `work(ff, blob, config, code)` gives in a worker with nothing but FFmpeg, where `code` is what a bare call answers. */
-const withFfmpeg = (name, work, { START = 0 } = {}) => page.run(async (name, work, START) => {
+const withFfmpeg = (name, work, { START = 0, ZOOMS = null } = {}) => page.run(async (name, work, START, ZOOMS) => {
   const code = `
     import { loadFfmpeg } from '${location.origin}/src/load.js';
     onunhandledrejection = ({ reason }) => { throw reason; };
-    const START = ${START};
+    const [START, ZOOMS] = [${START}, ${JSON.stringify(ZOOMS)}];
     const config = {
       parts: [{ startUs: 0, endUs: 1e6, speed: 1 }], video: true, audio: false, decodeOutside: false, encodeOutside: true,
       width: 64, height: 64, fpsNum: 25, fpsDen: 1, videoBitRate: 0, audioBitRate: 0, videoFilters: 'scale=64:64', audioFilters: '',
@@ -2174,7 +2267,7 @@ const withFfmpeg = (name, work, { START = 0 } = {}) => page.run(async (name, wor
   const done = new Promise((resolve, reject) => Object.assign(worker, { onmessage: ({ data }) => resolve(data), onerror: (event) => reject(new Error(event.message)) }));
   worker.postMessage(await bytes(name));
   return done.finally(() => worker.terminate());
-}, name, String(work), START);
+}, name, String(work), START, ZOOMS);
 
 // Stored size, shape of a pixel, size shown. The C tests hold the bridge against the same rows (`test_shapes`): change both.
 const SHAPES = [
@@ -2221,7 +2314,8 @@ test('handles of another kind are no jobs, nor jobs something else', async () =>
       restart: () => c._pion_ffmpeg_web_job_restart(h, p, 1n, p, 1, 0), step: () => c._pion_ffmpeg_web_job_step(h, p),
       frame: () => { ff.heap.set([110, 118, 49, 50, 0], p); return c._pion_ffmpeg_web_job_frame(h, p, 4n, 2, 2, p); }, // nv12
       push: () => c._pion_ffmpeg_web_job_push(h, 0n, 0n, 1, 0, 2, 2),
-      pushEnd: () => c._pion_ffmpeg_web_job_push_end(h), pull: () => c._pion_ffmpeg_web_job_pull(h, p),
+      pushEnd: () => c._pion_ffmpeg_web_job_push_end(h), pull: () => c._pion_ffmpeg_web_job_pull(h, 0n, p),
+      views: () => c._pion_ffmpeg_web_job_views(h, p, 1, 0n), waiting: () => c._pion_ffmpeg_web_job_waiting(h),
       pullSound: () => c._pion_ffmpeg_web_job_pull_sound(h, p), pushSound: () => c._pion_ffmpeg_web_job_push_sound(h, p, 1), packet: () => c._pion_ffmpeg_web_job_packet(h, p, 1n, 0n, 0),
       position: () => c._pion_ffmpeg_web_job_position(h), finish: () => c._pion_ffmpeg_web_job_finish(h), close: () => c._pion_ffmpeg_web_job_close(h),
       readsJob: () => c._pion_ffmpeg_reader_info(job.handle, p, p + 136), scansJob: () => c._pion_ffmpeg_web_reader_scan(job.handle, p),
@@ -2234,7 +2328,7 @@ test('handles of another kind are no jobs, nor jobs something else', async () =>
     out.good = reader.info().streams.length > 0 && job.step() >= 0;
     return out;
   });
-  assert.ok(good && Object.keys(calls).length === 20);
+  assert.ok(good && Object.keys(calls).length === 22);
   for (const [name, code] of Object.entries(calls)) assert.equal(code, -10001, name);
 });
 
@@ -3099,6 +3193,9 @@ const runWithCard = async (f, ...values) => {
   return (await withCard).page.run(f, ...values);
 };
 
+/** From 0.5 s to 2.5 s of a video, there after 0.6 s. */
+const NEARER = { fromUs: 0.5 * S, untilUs: 2.5 * S, x: 0.45, y: 0.1, width: 0.35 };
+
 test('what the graphics card draws looks as FFmpeg makes it, and is never copied', async () => {
   await browserFile();
   const two = { parts: [{ startUs: 0, endUs: 2e6 }, { startUs: 4e6, endUs: 5e6, look: 'warm', zoom: 1.5 }] };
@@ -3111,6 +3208,9 @@ test('what the graphics card draws looks as FFmpeg makes it, and is never copied
     [{ fadeOutUs: 1e5 }, 5.9e6], [{ fadeOutUs: 1e5 }, 5.94e6], [{ fadeInUs: 1e4 }, 0], [{ fadeInUs: 1e4 }, 0.04e6],
     // What the colours make brighter than white is not cut off before it fades.
     [{ brightness: 0.3, fadeInUs: 2e6 }], [{ saturation: 1.5, fadeInUs: 2e6 }], [{ look: 'warm', fadeInUs: 2e6 }],
+    // On the way to a piece of the frame, there, and with all that changes what the frame shows.
+    ...[{}, { rotate: 1, flip: true }, { aspect: 9 / 16, zoom: 1.5, center: { x: 0.2, y: 0.9 } }, { tilt: 12, aspect: 1 }, { look: 'warm', fadeInUs: 2e6 }]
+      .flatMap((more) => [[{ ...more, zooms: [NEARER] }, 0.9e6], [{ ...more, zooms: [NEARER] }, 1.5e6]]),
   ].map(([edit, us = 1.5e6]) => ({ edit, us }));
   const r = await runWithCard(async (cases) => {
     const out = [];
@@ -3274,7 +3374,8 @@ test('HDR without a format is drawn by the graphics card, among other files too,
       const reel = engine.join({ 1: plain, 2: hdr });
       const own = { file: 2, startUs: 0, endUs: 4e5 };
       const parts = [{ file: 1, startUs: 0, endUs: 4e5 }, ...looks.map((look) => ({ ...own, ...look })), { file: 1, startUs: 4e5, endUs: 8e5 }];
-      const edit = { canvas: { width: 640, height: 360, fps: 25 }, parts, fadeOutUs: 2e5 };
+      const zooms = [{ fromUs: 8e5, untilUs: 12e5, x: 0.4, y: 0.3, width: 0.5, easeUs: 1e5 }];
+      const edit = { canvas: { width: 640, height: 360, fps: 25 }, parts, fadeOutUs: 2e5, zooms };
       const read = async (picture) => new Uint8Array(await pixels(picture).arrayBuffer());
       const stills = [];
       for (const us of [2e5, 6e5, 10e5, 14e5, 18e5]) stills.push(await read(await reel.frame(us, { edit })));
@@ -3907,6 +4008,7 @@ test('joined files are drawn on the graphics card as FFmpeg makes them, with the
     [part(2, { fit: 'whole' })], [part(2, { fit: 'whole', look: 'fade' })], [part(1, { fit: 'whole' }), { aspect: 1 }], [part(2, { fit: 'whole', zoom: 1.3, center: { x: 0.3, y: 0.6 } })],
     [part(2, { fit: 'whole', tilt: 9 })], [part(2, { fit: 'whole' }), { rotate: 1 }], [part(1, { fit: 'whole' }), { rotate: 1, flip: true }], [part(2, { fit: 'whole', zoom: 5, center: { x: 0, y: 0.5 } })],
     [part(1, { look: 'warm' })], [part(3, { look: 'film', saturation: 1.6 })],
+    ...[part(1), part(2, { fit: 'whole' }), part(2, { fit: 'whole', tilt: 9 }), part(3, { zoom: 1.3 })].map((one) => [one, { zooms: [{ ...NEARER, easeUs: 1e6 }] }]),
   ].map(([one, more]) => ({ canvas: { width: 640, height: 360, fps: 30 }, parts: [part(3), one], ...more }));
   const r = await runWithCard(async (names, cases) => {
     const engines = ['card', 'ffmpeg'].map((draw) => faulty({ draw }));
@@ -3946,9 +4048,11 @@ test('a blurred picture lies behind one of another shape, the same on the graphi
   await exported('hd-mpeg4.mp4', 'hd.mp4', {});
   const names = ['h264.mp4', 'tall60-h264.mp4', 'hd.mp4', 'pal.mp4', 'hlg.webm'];
   const [lying, standing] = [{ width: 640, height: 360, fps: 25 }, { width: 360, height: 640, fps: 25 }];
+  const seenFrom = (x, y, width) => ({ zooms: [{ fromUs: 0, untilUs: 0.8 * S, x, y, width }] });
   const cases = [
     [lying, 2], [standing, 1], [standing, 3], [standing, 4], [standing, 5], [lying, 2, {}, { rotate: 1, flip: true }], [standing, 1, {}, { rotate: 3 }], [standing, 1, { zoom: 1.5, center: { x: 0.3, y: 0.5 } }],
     [lying, 2, { tilt: 10 }], [standing, 3, { tilt: -10, zoom: 1.2 }], [standing, 3, { look: 'film', saturation: 1.5 }], [standing, 3, { zoom: 4, center: { x: 0.4, y: 0 } }],
+    [lying, 2, {}, seenFrom(0.1, 0.4, 0.6)], [standing, 1, {}, seenFrom(0.2, 0.1, 0.5)], [standing, 3, { tilt: -10 }, { rotate: 2, ...seenFrom(0.3, 0.2, 0.7) }], [standing, 5, {}, seenFrom(0, 0.1, 0.6)],
   ].map(([canvas, file, own, more]) => ({ canvas, parts: [{ file, startUs: 0, endUs: 0.8 * S, fit: 'blur', ...own }], ...more }));
   const r = await runWithCard(async (names, cases) => {
     const read = async (picture) => new Uint8Array(await pixels(picture).arrayBuffer());
@@ -4147,8 +4251,10 @@ test('joined files have the same changed colours in a still, while they play and
     flat('tint-240.mkv', '640x360', 'smpte240m', 'yuv420p', 'ffv1', named('smpte240m')),
     ffmpeg('-f', 'lavfi', '-i', `color=c=0x${Buffer.from(colour).toString('hex')}:s=640x360:r=25:d=1`, '-c:v', 'ffv1', '-pix_fmt', 'gbrp', join(dir, 'tint-rgb.mkv')),
   ]);
-  await exported('tint-601.mkv', 'tint-601.mp4', {});
-  await exported('tint-709.mkv', 'tint-709.mp4', {});
+  // With bits enough: the encoder of a Mac that encodes other films meanwhile leaves such a flat colour a step off with few of them.
+  const enough = { videoBitRate: 6e6 };
+  await exported('tint-601.mkv', 'tint-601.mp4', {}, enough);
+  await exported('tint-709.mkv', 'tint-709.mp4', {}, enough);
   const own = {
     'tint-wide.mkv': await inside('tint-wide.mkv', others.wide, [0.2627, 0.0593]),
     'tint-p3.mkv': await inside('tint-p3.mkv', others.p3, [0.2126, 0.0722]),
@@ -4166,7 +4272,7 @@ test('joined files have the same changed colours in a still, while they play and
     const width = (height / 9) * 16;
     const parts = names.flatMap((_, i) => looks.map((look) => ({ file: i + 1, startUs: 0, endUs: 0.2 * S, ...look })));
     const times = parts.map((_, i) => (i * 0.2 + 0.1) * S);
-    const { data, stills, played } = await runWithCard(async (prefer, names, edit, times) => {
+    const { data, stills, played } = await runWithCard(async (prefer, names, edit, times, enough) => {
       const engine = new Engine({ prefer });
       const files = {};
       for (const [i, name] of names.entries()) files[i + 1] = await engine.open(await bytes(name));
@@ -4177,7 +4283,7 @@ test('joined files have the same changed colours in a still, while they play and
         picture.close();
         return [...canvas.getImageData(0, 0, 1, 1).data.subarray(0, 3)];
       };
-      const { file } = await reel.export(edit);
+      const { file } = await reel.export(edit, enough);
       const stills = [];
       for (const us of times) {
         const bitmap = await reel.frame(us, { edit });
@@ -4196,7 +4302,7 @@ test('joined files have the same changed colours in a still, while they play and
       const data = await base64(file);
       engine.close();
       return { data, stills, played };
-    }, prefer, names, { canvas: { width, height, fps: 25 }, parts }, times);
+    }, prefer, names, { canvas: { width, height, fps: 25 }, parts }, times, enough);
     const path = join(dir, `tint-${n}.mp4`);
     await writeFile(path, Buffer.from(data, 'base64'));
     const { stdout } = await ffmpeg('-i', path, '-vf', `crop=2:2:${width / 2}:${height / 2},scale=out_range=pc:flags=accurate_rnd+full_chroma_int,format=rgb24`, '-f', 'rawvideo', '-');

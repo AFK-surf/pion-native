@@ -1,7 +1,7 @@
 // The Wasm bridge as JavaScript objects: `Reader` has the methods, options and errors of the Pion package,
 // and `Job` is the transcoder of the browser build.
 
-import { FROM } from './edit.js';
+import { FROM, LATER_US } from './edit.js';
 import { inputFile, mountFiles } from './files.js';
 
 const NAME_CAP = 64;
@@ -17,6 +17,7 @@ export const JOIN_OPEN = -10038;
 export const CUT_SHORT = -10061;
 const IO_ERROR = -29;
 const READER_CELLS = 32; // of numbers for a reader; the core checks that it takes no more
+const MOST_WAITING = 2; // pictures, of 12 MB each where the file is 4K
 export const COPY = { NONE: 0, PICTURES: 1, ALL: 2, PARTS: 3, SMART_VIDEO: 4 };
 export const CUT = { OK: 0, NO: 1, HIDDEN: 2, LATE: 3, TIMES: 4 };
 
@@ -170,7 +171,7 @@ export class Ffmpeg {
   /**
    * `inputs`: `{ blob, decodeOutside, sound, cutShort }` of each file, the last if it is known to lack its end; `joined`: they need not be alike, see job_open in
    * native/pion_ffmpeg_web.h. An error of one of them says which in `input`. A single file may be given as its Blob, with
-   * the rest in `o`.
+   * the rest in `o`. `o.views`: the pieces that are seen, see `jobViews`.
    */
   openJob(from, output, o) {
     const inputs = from instanceof Blob ? [{ blob: from, decodeOutside: o.decodeOutside, sound: o.audio, cutShort: o.cutShort }] : from;
@@ -186,12 +187,16 @@ export class Ffmpeg {
       Number(o.encodeAudio ?? false), o.audioPadding ?? 0,
       ...(o.joined ? inputs.map(({ decodeOutside, sound, cutShort = false }) => Number(decodeOutside) + 2 * Number(sound) + 4 * Number(cutShort)) : []),
     ];
+    let job = null;
     try {
       const h = this.withBytes(work.texts, (t, n) =>
         this.withNumbers(work.cells, (p) =>
           this.withNumbers(cfg, (c) => this.check(this.core._pion_ffmpeg_web_job_open(t, n, p, o.parts.length, c), files))));
-      return new Job(this, h, files);
+      job = new Job(this, h, files);
+      if (o.views?.length > 0) job.see(o.views);
+      return job;
     } catch (error) {
+      if (job !== null) this.core._pion_ffmpeg_web_job_close(job.handle);
       for (const file of files) file.remove();
       error.input ??= o.parts[0].input ?? 0;
       throw error;
@@ -222,6 +227,7 @@ function jobWork(first, parts) {
   };
   const cells = parts.flatMap((p) => [
     p.startUs, p.endUs, p.speed * 1e6, Number(p.keepPitch ?? true), named(p.videoFilters), named(p.audioFilters), p.input ?? 0, named(p.colourFilters), p.fromUs ?? p.startUs, p.untilUs ?? p.endUs,
+    named(p.viewFilters),
   ]);
   return { cells, texts: encode([...first, ...filters.keys()].map((s) => `${s}\0`).join('')) };
 }
@@ -329,6 +335,8 @@ class Reader {
 export const STEP = { DONE: 0, MORE: 1, PACKET: 2, PART: 3, PATCH: 4, PAUSED: 5 };
 
 class Job {
+  sees = false; // only a piece of some frames
+
   constructor(ff, handle, files) {
     Object.assign(this, { ff, handle, files });
   }
@@ -344,6 +352,19 @@ class Job {
     ff.withBytes(texts, (t, n) =>
       ff.withNumbers(cells, (p) =>
         this.check(ff.core._pion_ffmpeg_web_job_restart(this.handle, t, n, p, parts.length, Number(near)))));
+  }
+
+  /** Of the frames that `views` tells of only a piece is seen, see `jobViews`. */
+  see(views) {
+    const { ff } = this;
+    const numbers = new Float64Array(views.flatMap(({ first, end, x, y, width }) => [first, end, x, y, width]));
+    ff.withBytes(new Uint8Array(numbers.buffer), (p) => this.check(ff.core._pion_ffmpeg_web_job_views(this.handle, p, views.length, BigInt(LATER_US))));
+    this.sees = true;
+  }
+
+  /** Whether `pull` comes before any other picture: those that wait for it are as large as the file has them. */
+  get isFull() {
+    return this.sees && this.check(this.ff.core._pion_ffmpeg_web_job_waiting(this.handle)) > MOST_WAITING;
   }
 
   /** An error has in `atUs` how far the file could be read, or null. */
@@ -397,13 +418,17 @@ class Job {
     this.check(this.ff.core._pion_ffmpeg_web_job_push_end(this.handle));
   }
 
-  /** The next filtered picture; null when more input is needed, `false` at the end. */
-  pull() {
+  /**
+   * The next filtered picture; null when more input is needed, `false` at the end. `due`: what plays has no use for the frames
+   * before that one, counted from the first of the job, where they are made one by one. `isLeftOut`: this one was not, and has the
+   * picture of the one before, with a piece that is over by now.
+   */
+  pull(due = 0) {
     const { ff } = this;
-    const rc = ff.core._pion_ffmpeg_web_job_pull(this.handle, ff.cells);
+    const rc = ff.core._pion_ffmpeg_web_job_pull(this.handle, BigInt(due), ff.cells);
     if (rc === EOF) return false;
     if (this.check(rc) === 0) return null;
-    return { planes: this.planes(3), number: ff.cell(6), matrix: ff.cell(7) };
+    return { planes: this.planes(3), number: ff.cell(6), matrix: ff.cell(7), isLeftOut: ff.cell(8) === 1 };
   }
 
   /** The next filtered sound of a preview or of an export with `mix`, one Float32Array per channel (1 or 2) at 48 kHz; null and `false` as `pull`. */

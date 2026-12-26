@@ -7,7 +7,7 @@
 
 import { Painter } from './card.js';
 import { FfmpegError, NO_PICTURE } from './ffmpeg.js';
-import { besideEdit, besideOf, entersOf, fadedTo, framesUntil, frameStartUs, jobParts, joinOf, oversOf, videoFilters } from './edit.js';
+import { besideEdit, besideOf, entersOf, fadedTo, framesUntil, frameStartUs, jobParts, jobViews, joinOf, oversOf, videoFilters } from './edit.js';
 import { canvasSpace, Joiner } from './join.js';
 import { framesOf, Timeline } from './timeline.js';
 import { jobInputs, Pump } from './transcode.js';
@@ -29,7 +29,7 @@ class Side {
     this.job = ff.openJob(jobInputs([{ ...input, sound: false }]), null, {
       parts: this.parts, joined, video: true, audio: false, encodeOutside: true,
       width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
-      videoFilters: videoFilters(edit, size, { fromNumber: first }), audioFilters: '',
+      videoFilters: videoFilters(edit, size, { fromNumber: first }), audioFilters: '', views: card === null ? jobViews(edit, size, first, end) : [],
     });
     this.timeline = card && new Timeline({ parts: this.parts, edit, size, fromNumber: first });
     this.painter = card && new Painter(card);
@@ -54,7 +54,7 @@ class Side {
 
   pullFiltered() {
     while (this.number < this.wanted) {
-      const f = this.job.pull();
+      const f = this.job.pull(this.keep === null ? 0 : this.wanted - this.first);
       if (f === null) return false;
       if (f === false) throw new FfmpegError(NO_PICTURE, 'no picture could be decoded');
       this.number = f.number;
@@ -87,7 +87,7 @@ class Side {
 
   /** The picture that came last as it is in frame `number`, which the card draws. */
   paint(number) {
-    return this.painter.paint(this.edit, this.parts[0].of, this.size, fadedTo(this.edit, this.size, number));
+    return this.painter.paint(this.edit, this.parts[0].of, this.size, fadedTo(this.edit, this.size, number), { view: this.timeline.viewOf(number) });
   }
 
   /** Has the one of frame `number` made, and says whether it is there: then it is what the job gave last. */

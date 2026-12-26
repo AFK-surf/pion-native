@@ -1,7 +1,7 @@
 // When each decoded picture is shown, for those that never go through FFmpeg's filters: what a job (push_video and
 // show_before in native/pion_ffmpeg_web.c) and the `fps` filter do with their times, and only that.
 
-import { fadedTo, framesUntil } from './edit.js';
+import { fadedTo, framesUntil, isSameView, viewsOf } from './edit.js';
 
 const sped = (us, speed) => Math.round((us * 1e6) / Math.round(speed * 1e6));
 
@@ -31,7 +31,7 @@ export class Timeline {
 
   /** `isJoined(number)`: that frame is made of two pictures, and so given by itself. */
   constructor({ parts, edit, size, fromNumber, isJoined = () => false }) {
-    Object.assign(this, { parts, edit, size, fromNumber, isJoined });
+    Object.assign(this, { parts, edit, size, fromNumber, isJoined, viewOf: viewsOf(edit, size) });
   }
 
   numberAt(us) {
@@ -92,9 +92,9 @@ export class Timeline {
   }
 
   /**
-   * The next picture to draw: `{ picture, isNew, part, number, until, light }`, on screen from frame `number` up to
+   * The next picture to draw: `{ picture, isNew, part, number, until, light, view }`, on screen from frame `number` up to
    * `until`; null while that is not known, or at the end (`over` and nothing left in `shown`). One comes more than
-   * once where it fades. `dueNumber`: of a picture that fades, what was to be seen before that frame is left out.
+   * once where it fades or a zoom moves. `dueNumber`: of such a picture, what was to be seen before that frame is left out.
    * It may be used until the next call.
    */
   take(dueNumber = 0) {
@@ -109,12 +109,13 @@ export class Timeline {
         continue;
       }
       number = Math.max(number, Math.min(dueNumber, until - 1));
-      const light = fadedTo(this.edit, this.size, number);
+      const [light, view] = [fadedTo(this.edit, this.size, number), this.viewOf(number)];
+      const isAlike = (other) => !this.isJoined(other) && fadedTo(this.edit, this.size, other) === light && isSameView(this.viewOf(other), view);
       let end = number + 1;
-      while (end < until && !this.isJoined(number) && !this.isJoined(end) && fadedTo(this.edit, this.size, end) === light) end++;
+      while (end < until && !this.isJoined(number) && isAlike(end)) end++;
       const isNew = first.drawn === undefined;
       first.drawn = this.next = end;
-      return { picture: first.picture, isNew, part: first.part, number, until: end, light };
+      return { picture: first.picture, isNew, part: first.part, number, until: end, light, view };
     }
   }
 

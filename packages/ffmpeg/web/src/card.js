@@ -2,7 +2,7 @@
 // into FFmpeg's memory nor read back. What is to be done to them, and with which numbers, says edit.js for both.
 
 import { isMadeRgb, matrixOf } from './codecs.js';
-import { BEFORE_SMALL, BEHIND, colourTables, placeBehind, placeOf } from './edit.js';
+import { BEFORE_SMALL, BEHIND, colourTables, cubicOf, placeBehind, placeOf } from './edit.js';
 import { isSurface, spaceOf } from './transcode.js';
 
 // What red and blue are of the light, by the name that a picture of the browser gives its matrix, and FFmpeg's number.
@@ -29,9 +29,11 @@ void main() {
 }`;
 
 // A picture made smaller or larger as swscale does it, which looks at all the pixels that go into one and weighs them: by a
-// tent (`bilinear`), by the curve of `bicubic` with 0 and 0.6, by that with 1 and 0, a B-spline, or by how much of each lies in there (`area`).
+// tent (`bilinear`), by the curve of `bicubic` with 0 and 0.6, by that with 1 and 0, a B-spline, by how much of each lies in there
+// (`area`), or by the one that `cubicOf` gives.
 const SCALED = `
-const int TENT = 0, BICUBIC = 1, SPLINE = 2, AREA = 3;
+const int TENT = 0, BICUBIC = 1, SPLINE = 2, AREA = 3, CUBIC = 4;
+uniform vec2 cubic; // the two numbers of the last
 
 // How far \`x\` is from the middle, in pixels of the result, of which one of the picture measures \`each\`.
 float weight(int kind, float x, float each) {
@@ -39,13 +41,20 @@ float weight(int kind, float x, float each) {
   if (kind == TENT) return max(0.0, 1.0 - x);
   if (kind == AREA) return clamp((min(x + 0.5 * each, 0.5) - max(x - 0.5 * each, -0.5)) / each, 0.0, 1.0);
   if (kind == SPLINE) return x < 1.0 ? (4.0 + x * x * (3.0 * x - 6.0)) / 6.0 : x < 2.0 ? (2.0 - x) * (2.0 - x) * (2.0 - x) / 6.0 : 0.0;
+  if (kind == CUBIC) {
+    float b = cubic.x, c = cubic.y;
+    if (x < 1.0) return (6.0 - 2.0 * b + x * x * (12.0 * b + 6.0 * c - 18.0 + x * (12.0 - 9.0 * b - 6.0 * c))) / 6.0;
+    return x < 2.0 ? (8.0 * b + 24.0 * c + x * (-12.0 * b - 48.0 * c + x * (6.0 * b + 30.0 * c - x * (b + 6.0 * c)))) / 6.0 : 0.0;
+  }
   if (x < 1.0) return 1.0 + x * x * (1.4 * x - 2.4);
   return x < 2.0 ? 2.4 + x * (-4.8 + x * (3.0 - 0.6 * x)) : 0.0;
 }
 
-// What is at \`where\`, 0..1, of which \`pixels\` go into one, at least 1.
-vec3 scaled(sampler2D from, vec2 where, vec2 pixels, int kind) {
+// What is at \`where\`, 0..1, of which \`pixels\` go into one, at least 1. Beyond \`piece\` it is as at its edge.
+vec3 scaled(sampler2D from, vec2 where, vec2 pixels, int kind, vec4 piece) {
   ivec2 size = textureSize(from, 0);
+  ivec2 least = ivec2(round(piece.xy * vec2(size)));
+  ivec2 most = ivec2(round(piece.zw * vec2(size))) - 1;
   vec2 centre = where * vec2(size) - 0.5;
   vec2 reach = kind == AREA ? 0.5 * pixels + 0.5 : pixels * (kind == TENT ? 1.0 : 2.0);
   ivec2 first = ivec2(floor(centre - reach)) + 1;
@@ -59,7 +68,7 @@ vec3 scaled(sampler2D from, vec2 where, vec2 pixels, int kind) {
     float along = 0.0;
     for (int x = first.x; x <= last.x; x++) {
       float w = weight(kind, (float(x) - centre.x) / pixels.x, 1.0 / pixels.x);
-      row += w * texelFetch(from, clamp(ivec2(x, y), ivec2(0), size - 1), 0).rgb;
+      row += w * texelFetch(from, clamp(ivec2(x, y), least, most), 0).rgb;
       along += w;
     }
     sum += down * row;
@@ -78,7 +87,9 @@ out vec4 result;
 uniform sampler2D picture;
 uniform sampler2D tables; // 256 x 3, for Y, U and V
 uniform vec3 placeX, placeY; // see placeOf
+uniform vec4 piece; // of the picture, its left, top, right and bottom
 uniform vec2 pixels; // of the picture that go into one of the result, at least 1
+uniform vec2 edge; // so many of the result it is large where its edges may lie between two of them; else 0
 uniform int kind;
 uniform bool tabled;
 uniform bool isBlurred; // what is beyond the picture is not black, but this small one
@@ -97,10 +108,13 @@ ${SCALED}
 
 void main() {
   vec2 where = vec2(dot(placeX, vec3(at, 1)), dot(placeY, vec3(at, 1)));
-  bool isBeyond = any(lessThan(where, vec2(-1e-6))) || any(greaterThan(where, vec2(1.0 + 1e-6)));
+  // How much of this pixel the picture has.
+  bool isBeyond = any(lessThan(where, piece.xy - 1e-6)) || any(greaterThan(where, piece.zw + 1e-6));
+  vec2 within = clamp(min(where - piece.xy, piece.zw - where) * edge + 0.5, 0.0, 1.0);
+  float much = edge.x > 0.0 ? within.x * within.y : isBeyond ? 0.0 : 1.0;
   vec3 rgb = vec3(0); // the bars
-  if (!isBeyond) rgb = scaled(picture, where, pixels, kind);
-  else if (isBlurred) rgb = float(${BEHIND.light}) * scaled(behind, vec2(dot(behindX, vec3(at, 1)), dot(behindY, vec3(at, 1))), vec2(1), SPLINE);
+  if (much < 1.0 && isBlurred) rgb = float(${BEHIND.light}) * scaled(behind, vec2(dot(behindX, vec3(at, 1)), dot(behindY, vec3(at, 1))), vec2(1), SPLINE, vec4(0, 0, 1, 1));
+  if (much > 0.0) rgb = mix(rgb, scaled(picture, where, pixels, kind, piece), much);
   if (wide) rgb = signalOf(clamp(to709 * lightOf(rgb), 0.0, 1.0));
   if (tabled) {
     ivec3 n = ivec3(clamp(floor(toYuv * rgb * vec3(219, 224, 224) + vec3(16.5, 128.5, 128.5)), 0.0, 255.0));
@@ -129,9 +143,9 @@ uniform int kind;
 ${SCALED}
 
 void main() {
-  result = vec4(scaled(picture, gl_FragCoord.xy / target, max(vec2(1), vec2(textureSize(picture, 0)) / target), kind), 1);
+  result = vec4(scaled(picture, gl_FragCoord.xy / target, max(vec2(1), vec2(textureSize(picture, 0)) / target), kind, vec4(0, 0, 1, 1)), 1);
 }`;
-const [TENT, BICUBIC, SPLINE, AREA] = [0, 1, 2, 3]; // as in the shaders
+const [TENT, BICUBIC, SPLINE, AREA, CUBIC] = [0, 1, 2, 3, 4]; // as in the shaders
 
 /** Marks what went wrong here: FFmpeg can do it in its place. */
 const cardError = (message) => Object.assign(new Error(`draw: ${message}`), { outside: 'draw' });
@@ -206,7 +220,7 @@ class Card {
     this.largest = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     this.program = this.link(FRAGMENT);
     gl.useProgram(this.program);
-    this.at = this.places(this.program, ['picture', 'tables', 'placeX', 'placeY', 'pixels', 'kind', 'tabled', 'toYuv', 'toRgb', 'light', 'bent', 'american', 'curve', 'wide', 'to709', 'isBlurred', 'behind', 'behindX', 'behindY']);
+    this.at = this.places(this.program, ['picture', 'tables', 'placeX', 'placeY', 'piece', 'pixels', 'edge', 'kind', 'cubic', 'tabled', 'toYuv', 'toRgb', 'light', 'bent', 'american', 'curve', 'wide', 'to709', 'isBlurred', 'behind', 'behindX', 'behindY']);
     gl.uniform1i(this.at.tables, 1);
     gl.uniform1i(this.at.curve, 2);
     gl.uniform1i(this.at.behind, 3);
@@ -392,8 +406,11 @@ export class Painter {
     this.picture = about;
   }
 
-  /** The picture as `part` of `edit` shows it, with that much `light`, as an ImageBitmap; `fine`: scaled as in an export. */
-  paint(edit, part, size, light, { fine = false } = {}) {
+  /**
+   * The picture as `part` of `edit` shows it, with that much `light`, as an ImageBitmap; `fine`: scaled as in an export. `view`: the
+   * piece of that which alone is seen (see `viewsOf`), or null.
+   */
+  paint(edit, part, size, light, { fine = false, view = null } = {}) {
     const { card, picture } = this;
     const { stream } = picture;
     const joined = edit.canvas !== null; // then all is BT.709 before its colours are changed
@@ -401,7 +418,7 @@ export class Painter {
     const matrix = joined ? HD : picture.matrix;
     const { gl, canvas, at } = card;
     this.card.check();
-    const behind = placeBehind(stream, edit, part, size);
+    const behind = placeBehind(stream, edit, part, size, view);
     if (behind !== null) this.useBehind(behind);
     if (canvas.width !== size.width || canvas.height !== size.height) Object.assign(canvas, { width: size.width, height: size.height });
     const space = SPACES[primaries];
@@ -414,11 +431,16 @@ export class Painter {
     if (key !== null) this.useTables(key, part);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    const { ax, bx, cx, ay, by, cy } = placeOf(stream, edit, part, size, picture);
+    const { ax, bx, cx, ay, by, cy, piece } = placeOf(stream, edit, part, size, picture, view);
     gl.uniform3f(at.placeX, ax, bx, cx);
     gl.uniform3f(at.placeY, ay, by, cy);
-    gl.uniform2f(at.pixels, Math.max(1, Math.hypot(ax / size.width, bx / size.height) * picture.width), Math.max(1, Math.hypot(ay / size.width, by / size.height) * picture.height));
-    gl.uniform1i(at.kind, fine ? BICUBIC : TENT);
+    gl.uniform4f(at.piece, ...piece);
+    const pixels = [Math.hypot(ax / size.width, bx / size.height) * picture.width, Math.hypot(ay / size.width, by / size.height) * picture.height];
+    gl.uniform2f(at.pixels, Math.max(1, pixels[0]), Math.max(1, pixels[1]));
+    // On whole pixels it would move in steps.
+    gl.uniform2f(at.edge, ...(view === null || pixels[0] === 0 ? [0, 0] : [picture.width / pixels[0], picture.height / pixels[1]]));
+    gl.uniform1i(at.kind, !fine ? TENT : view === null ? BICUBIC : CUBIC);
+    if (view !== null) gl.uniform2f(at.cubic, ...cubicOf(view, Math.sqrt(pixels[0] * pixels[1]) / view.width));
     gl.uniform1i(at.isBlurred, behind !== null);
     if (behind !== null) {
       const { place } = behind;

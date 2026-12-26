@@ -119,7 +119,7 @@ class ScopeHash(unittest.TestCase):
         ).strip()
 
     def test_scope_rules(self):
-        # ci-linux keeps the workflows checked by test_main_reuse.py and excludes only ffmpeg-oldest/whisper/tag.
+        # ci-linux keeps the workflows checked by test_main_reuse.py and excludes only ffmpeg-oldest/ffmpeg-text/whisper/tag.
         self.assertTrue(m.in_scope("ci-linux", "brand_new_dir/file.txt"))
         for kept in (
             ".github/workflows/ci.yml",
@@ -131,6 +131,7 @@ class ScopeHash(unittest.TestCase):
             self.assertTrue(m.in_scope("ci-linux", kept), kept)
         for excluded in (
             ".github/workflows/ffmpeg-oldest.yml",
+            ".github/workflows/ffmpeg-text.yml",
             ".github/workflows/whisper.yml",
             ".github/workflows/tag.yml",
         ):

@@ -1,0 +1,293 @@
+///| Does a Chinese subtitle get into the picture, with the fonts that this system has? No exit code says so: FFmpeg calls it
+///| a success when it finds no font and draws nothing, and when it draws boxes. So this looks at the pictures of a film that
+///| `transcode` made, and holds what is in them against how the characters look.
+///|
+///|   pionc run packages/ffmpeg/e2e/text            # with whatever font the system has; in an empty folder
+///|   pionc run packages/ffmpeg/e2e/text -- NAME    # with one that is asked for by name, there or not
+///|   pionc run packages/ffmpeg/e2e/text -- --none  # where there is no font at all: an error that says what to do
+
+import "ffmpeg"
+import "os"
+
+let W : Int = 640
+let H : Int = 360
+/// Each side of the grid that a character is laid on.
+let N : Int = 16
+/// The least that a character and its pattern have in common, 1 being all. Fonts gave 0.62 to 1.00 for the right one (sans,
+/// serif, light, bold), and at most 0.3 for another one, Latin letters or a box. Not Kaiti, which looks like a brush: 0.27.
+let ALIKE : Double = 0.5
+
+/// How much of each field of the grid is ink, in ninths: Noto Sans CJK SC, the frame of each character drawn to a square.
+let NI : ImmArray[String] = [
+  "0001820560000000", "0004800750000000", "0008401920000000", "0048004977777776",
+  "0196008644964477", "0796049100830065", "6966084000830073", "6356020420831500",
+  "0056000930831930", "0056003910830570", "0056006600830291", "0056019200830084",
+  "0056067000830066", "0056021000830022", "0056000033930000", "0055000069710000",
+]
+let HAO : ImmArray[String] = [
+  "0047000000000000", "0056000277777771", "0074000244444881", "3486443000004920",
+  "5797786000039300", "0380065000194000", "0560074000192000", "0740093666696666",
+  "1910391555696555", "2961660000192000", "0288930000192000", "0018930000192000",
+  "0029793000192000", "0286067000192000", "4960001022491000", "5400000049860000",
+]
+
+/// Nothing for a second, then for a second each: the text; its characters changed about; one that no font has, twice.
+let SUBS : String = "1\n00:00:01,000 --> 00:00:02,000\n你好\n\n2\n00:00:02,000 --> 00:00:03,000\n好你\n\n3\n00:00:03,000 --> 00:00:04,000\n\u{10FFFD}\u{10FFFD}\n"
+
+/// A part of a picture, without `right` and `bottom`.
+struct Part {
+  left : Int
+  top : Int
+  right : Int
+  bottom : Int
+}
+
+fn is_ink(f : ffmpeg::VideoFrame, x : Int, y : Int) -> Bool {
+  f.rgba[(y * f.width + x) * 4 + 1].to_int() >= 128
+}
+
+/// The smallest part with all the ink between two columns.
+fn frame_of(f : ffmpeg::VideoFrame, from : Int, to : Int) -> Option[Part] {
+  let mut left = to
+  let mut top = f.height
+  let mut right = 0
+  let mut bottom = 0
+  for y in 0..<f.height {
+    for x in from..<to {
+      if is_ink(f, x, y) {
+        left = left.min(x)
+        right = right.max(x + 1)
+        top = top.min(y)
+        bottom = y + 1
+      }
+    }
+  }
+  if right == 0 {
+    None
+  } else {
+    Some(Part::{ left, top, right, bottom })
+  }
+}
+
+/// How much ink each field has when a character is drawn to a grid.
+fn grid(f : ffmpeg::VideoFrame, p : Part) -> Array[Double] {
+  let (w, h) = (p.right - p.left, p.bottom - p.top)
+  let out = Array::make(N * N, 0.0)
+  // Each pixel is cut into N by N pieces, so that it lies in whole pieces on the fields.
+  for y in 0..<(h * N) {
+    for x in 0..<(w * N) {
+      if is_ink(f, p.left + x / N, p.top + y / N) {
+        out[y / h * N + x / w] += 1.0
+      }
+    }
+  }
+  out
+}
+
+/// How much two of them have in common, whatever their weight: 1 for the same, 0 for nothing (their correlation).
+fn likeness(ink : Array[Double], pattern : ImmArray[String]) -> Double {
+  let n = (N * N).to_double()
+  let want = Array::make(N * N, 0.0)
+  for i in 0..<(N * N) {
+    want[i] = (pattern[i / N].to_bytes()[i % N].to_int() - 48).to_double()
+  }
+  let mut a = 0.0
+  let mut b = 0.0
+  for i in 0..<(N * N) {
+    a = a + ink[i] / n
+    b = b + want[i] / n
+  }
+  let mut ab = 0.0
+  let mut aa = 0.0
+  let mut bb = 0.0
+  for i in 0..<(N * N) {
+    ab = ab + (ink[i] - a) * (want[i] - b)
+    aa = aa + (ink[i] - a) * (ink[i] - a)
+    bb = bb + (want[i] - b) * (want[i] - b)
+  }
+  if aa == 0.0 {
+    0.0
+  } else {
+    ab / (aa * bb).sqrt()
+  }
+}
+
+fn percent(x : Double) -> String {
+  "\{(x * 100.0).round().to_int()}%"
+}
+
+/// How much the left half of what is written is like one pattern, and the right half like the other. `None`: nothing is
+/// written, or it is all one piece.
+fn compare(f : ffmpeg::VideoFrame, left : ImmArray[String], right : ImmArray[String]) -> Option[(Double, Double)] {
+  guard frame_of(f, 0, f.width) is Some(all) else { return None }
+  // Both characters are as wide, so the gap between them is the one nearest to the middle; a character may have some too.
+  let mut gap = 0
+  for x in all.left..<all.right {
+    let is_nearer = (2 * x - all.left - all.right).abs() < (2 * gap - all.left - all.right).abs()
+    if is_nearer && frame_of(f, x, x + 1) is None {
+      gap = x
+    }
+  }
+  guard frame_of(f, all.left, gap.max(all.left)) is Some(a) else { return None }
+  guard frame_of(f, gap, all.right) is Some(b) else { return None }
+  Some((likeness(grid(f, a), left), likeness(grid(f, b), right)))
+}
+
+/// What is written in a picture, as letters: for whoever reads why this failed.
+fn show(world : World, f : ffmpeg::VideoFrame) -> Unit {
+  match frame_of(f, 0, f.width) {
+    None => io_println(world, "  nothing is written there")
+    Some(p) => {
+      let step = ((p.right - p.left) / 100).max(1)
+      let mut y = p.top
+      while y < p.bottom {
+        let line = StringBuilder::new()
+        let mut x = p.left
+        while x < p.right {
+          line.write_string(if is_ink(f, x, y) { "#" } else { "." })
+          x = x + step
+        }
+        io_println(world, "  " + line.to_string())
+        y = y + 2 * step
+      }
+    }
+  }
+}
+
+fn dark() -> Bytes {
+  let rgba = Bytes::new(W * H * 4)
+  for i in 0..<(W * H) {
+    rgba[i * 4 + 2] = (40).to_byte()
+    rgba[i * 4 + 3] = (255).to_byte()
+  }
+  rgba
+}
+
+/// Four dark seconds.
+fn write_dark(path : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  let w = ffmpeg::Writer::create(path, Some(ffmpeg::video_config(W, H, 5)), None)?
+  let rgba = dark()
+  for _ in 0..<20 {
+    w.write_video(rgba)?
+  }
+  w.finish()?
+  w.close()
+}
+
+fn at(path : String, ms : Int64) -> Result[ffmpeg::VideoFrame, ffmpeg::FfmpegError] {
+  match ffmpeg::picture_at(path, ms * 1000L)? {
+    Some(f) => Ok(f)
+    None => Err(ffmpeg::FfmpegError::InvalidData)
+  }
+}
+
+/// The film and its subtitles, and the filter that draws them, with a font of that name if there is one.
+fn prepare(world : World, name : String) -> Result[(String, String), ffmpeg::FfmpegError] {
+  let subs = os::cwd(world).unwrap_or(".") + "/subs.srt"
+  let _ = fs_write(world, subs, SUBS)
+  write_dark("dark.mp4")?
+  let style = "FontSize=72" + (if name == "" { "" } else { ",FontName=" + name })
+  Ok((subs, "subtitles=\{ffmpeg::filter_path(subs)}:force_style='\{style}'"))
+}
+
+/// What a `Filter` that a program feeds itself makes of the picture at 1.5 s, and what it says then.
+struct ByHand {
+  picture : Option[ffmpeg::VideoFrame]
+  lost : Array[ffmpeg::MissingText]
+  fonts : Array[ffmpeg::FontUsed]
+}
+
+fn by_hand(graph : String, subs : String) -> Result[ByHand, ffmpeg::FfmpegError] {
+  let f = ffmpeg::Filter::open(graph, [ffmpeg::video_input(W, H, 1)], files=[subs], check_text=true)?
+  let _ = f.send(ffmpeg::Frame::Video(ffmpeg::VideoFrame::{ pts_us: 1500000L, duration_us: 0L, width: W, height: H, rgba: dark() }))?
+  let picture = match f.receive()? {
+    Out(Video(p)) => Some(p)
+    _ => None
+  }
+  let seen = ByHand::{ picture, lost: f.missing_text()?, fonts: f.fonts()? }
+  f.close()?
+  Ok(seen)
+}
+
+/// What is wrong, one line each; nothing when all is right.
+fn look(world : World, name : String) -> Result[Array[String], ffmpeg::FfmpegError] {
+  let (subs, graph) = prepare(world, name)?
+  let t = ffmpeg::Transcoder::open([ffmpeg::clip("dark.mp4")], [ffmpeg::output("text.mp4", filter=graph)], files=[subs])?
+  while !t.step()?.done {
+  }
+  let wrong = []
+  for font in t.fonts()? {
+    io_println(world, "\{font.asked} -> \{font.used} \{font.file}")
+  }
+  let lost = t.missing_text()?
+  if lost.length() != 1 || !(lost[0].what is Characters("\u{10FFFD}")) {
+    wrong.push("a character that no font has is not told, or something else is: \{lost.length()} lines")
+  }
+  t.close()?
+  if frame_of(at("text.mp4", 500L)?, 0, W) is Some(_) {
+    wrong.push("there is something before the first subtitle")
+  }
+  let hello = at("text.mp4", 1500L)?
+  match compare(hello, NI, HAO) {
+    Some((a, b)) if a >= ALIKE && b >= ALIKE => io_println(world, "你 \{percent(a)}, 好 \{percent(b)}")
+    other => {
+      wrong.push("你好 is not in the picture: " + (match other { Some((a, b)) => "\{percent(a)}, \{percent(b)}", None => "nothing" }))
+      show(world, hello)
+    }
+  }
+  // The same eye has to say no to what is something else, or it proves nothing.
+  match compare(at("text.mp4", 2500L)?, NI, HAO) {
+    Some((a, b)) if a < ALIKE && b < ALIKE => ()
+    _ => wrong.push("好你 passes for 你好, or is not there")
+  }
+  match compare(at("text.mp4", 3500L)?, NI, HAO) {
+    Some((a, b)) if a >= ALIKE || b >= ALIKE => wrong.push("what no font has passes for 你好")
+    _ => ()
+  }
+  let own = by_hand(graph, subs)?
+  match own.picture {
+    Some(p) if compare(p, NI, HAO) is Some((a, b)) && a >= ALIKE && b >= ALIKE => ()
+    _ => wrong.push("你好 is not in the picture of a Filter")
+  }
+  if own.fonts.is_empty() || !own.lost.is_empty() {
+    wrong.push("a Filter names \{own.fonts.length()} fonts for 你好, and \{own.lost.length()} lines as missing")
+  }
+  Ok(wrong)
+}
+
+fn no_font(world : World) -> Result[Array[String], ffmpeg::FfmpegError] {
+  let (subs, graph) = prepare(world, "")?
+  let wrong = []
+  match ffmpeg::transcode("dark.mp4", "text.mp4", filter=graph, files=[subs]) {
+    Err(e) if e is Other(ffmpeg::NO_FONT) => {
+      io_println(world, e.message())
+      if !e.message().contains("apt install fonts-") {
+        wrong.push("the error does not say how to get a font")
+      }
+    }
+    Err(e) => wrong.push("another error: " + e.message())
+    Ok(_) => wrong.push("it is no error that there is no font")
+  }
+  if fs_exists(world, "text.mp4") {
+    wrong.push("there is a film without its subtitles")
+  }
+  // Who asks for what is missing gets the pictures, and the answer.
+  let own = by_hand(graph, subs)?
+  if !(own.picture is Some(_)) || own.lost.length() != 1 || !(own.lost[0].what is Everything) {
+    wrong.push("a Filter that is asked does not say that all of the text is missing")
+  }
+  Ok(wrong)
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  let name = if args.length() > 1 { args[1] } else { "" }
+  let wrong = match (if name == "--none" { no_font(world) } else { look(world, name) }) {
+    Ok(lines) => lines
+    Err(e) => [e.message()]
+  }
+  for line in wrong {
+    io_eprintln(world, "WRONG: " + line)
+  }
+  if wrong.is_empty() { 0 } else { 1 }
+}

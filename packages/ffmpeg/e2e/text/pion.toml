@@ -1,0 +1,11 @@
+[package]
+name = "ffmpeg_e2e_text"
+version = "0.1.0"
+
+[dependencies]
+ffmpeg = { path = "../.." }
+os = { std = true }
+
+# Our own build that draws text: how it finds the fonts of a system is what this looks at.
+[link.dep.ffmpeg]
+prebuilt = "text"

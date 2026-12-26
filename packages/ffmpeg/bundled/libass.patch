@@ -1,0 +1,234 @@
+--- a/libass/ass_coretext.c
++++ b/libass/ass_coretext.c
+@@ -153,6 +153,32 @@
+     return true;
+ }
+ 
++// Without these, a name that Apple only offers for download opens a window that asks
++// for it, and the call waits for the answer. The second one is known since macOS 12.
++#define QUIETLY (kCTFontOptionsPreventAutoActivation | 1 << 1 /* PreventAutoDownload */)
++
++// FreeType draws TrueType and PostScript outlines. PingFang, which newer systems offer
++// for Chinese, has neither, only Apple's own (hvgl), and comes out as boxes.
++static bool is_drawable(CTFontRef font)
++{
++    bool drawable = false;
++    CFArrayRef tables = CTFontCopyAvailableTables(font, kCTFontTableOptionNoOptions);
++    for (CFIndex i = 0; tables && i < CFArrayGetCount(tables); i++) {
++        CTFontTableTag tag = (uintptr_t)CFArrayGetValueAtIndex(tables, i);
++        drawable |= tag == 'glyf' || tag == 'CFF ' || tag == 'CFF2';
++    }
++    SAFE_CFRelease(tables);
++    return drawable;
++}
++
++static bool is_drawable_descriptor(CTFontDescriptorRef fontd)
++{
++    CTFontRef font = CTFontCreateWithFontDescriptorAndOptions(fontd, 0, NULL, QUIETLY);
++    bool drawable = font && is_drawable(font);
++    SAFE_CFRelease(font);
++    return drawable;
++}
++
+ static void process_descriptors(ASS_FontProvider *provider, CFArrayRef fontsd)
+ {
+     if (!fontsd)
+@@ -164,7 +190,7 @@
+         int index = -1;
+ 
+         char *path = NULL;
+-        if (get_font_info_ct(fontd, &path, &meta)) {
++        if (get_font_info_ct(fontd, &path, &meta) && is_drawable_descriptor(fontd)) {
+             CFCharacterSetRef set =
+                 CTFontDescriptorCopyAttribute(fontd, kCTFontCharacterSetAttribute);
+             ass_font_provider_add_font(provider, &meta, path, index, (void*)set);
+@@ -251,6 +277,65 @@
+     CFRelease(cfname);
+ }
+ 
++static bool has_character(CTFontRef font, uint32_t codepoint)
++{
++    CFCharacterSetRef set = codepoint ? CTFontCopyCharacterSet(font) : NULL;
++    bool has = !codepoint || (set && CFCharacterSetIsLongCharacterMember(set, codepoint));
++    SAFE_CFRelease(set);
++    return has;
++}
++
++// The font with exactly this family name, if the system has it.
++static CTFontRef create_with_family(const char *family)
++{
++    CFStringRef name = CFStringCreateWithCString(NULL, family, kCFStringEncodingUTF8);
++    CTFontRef font = name ? CTFontCreateWithNameAndOptions(name, 0, NULL, QUIETLY) : NULL;
++    CFStringRef found = font ? CTFontCopyFamilyName(font) : NULL;
++    if (font && !(found && CFEqual(found, name))) {
++        CFRelease(font);
++        font = NULL;
++    }
++    SAFE_CFRelease(found);
++    SAFE_CFRelease(name);
++    return font;
++}
++
++// Stands in for `offered`, which FreeType cannot draw: a font of the same kind that every
++// Mac has, or else the next one in the order of the system that has the character.
++static CTFontRef create_drawable(CTFontRef offered, uint32_t codepoint)
++{
++    static const char *const simplified[] = {"Hiragino Sans GB", "Heiti SC"};
++    static const char *const traditional[] = {"Heiti TC", "Hiragino Sans GB"};
++    CFStringRef cffamily = CTFontCopyFamilyName(offered);
++    char *family = cfstr2buf(cffamily);
++    SAFE_CFRelease(cffamily);
++    if (family && !strncmp(family, "PingFang ", 9)) {
++        const char *const *instead = strcmp(family + 9, "SC") ? traditional : simplified;
++        for (int i = 0; i < 2; i++) {
++            CTFontRef font = create_with_family(instead[i]);
++            if (font && is_drawable(font) && has_character(font, codepoint)) {
++                free(family);
++                return font;
++            }
++            SAFE_CFRelease(font);
++        }
++    }
++    free(family);
++
++    CTFontRef res = NULL;
++    CFArrayRef list = CTFontCopyDefaultCascadeListForLanguages(offered, NULL);
++    for (CFIndex i = 0; list && !res && i < CFArrayGetCount(list); i++) {
++        CTFontDescriptorRef fontd = CFArrayGetValueAtIndex(list, i);
++        CTFontRef font = CTFontCreateWithFontDescriptorAndOptions(fontd, 0, NULL, QUIETLY);
++        if (font && is_drawable(font) && has_character(font, codepoint))
++            res = font;
++        else
++            SAFE_CFRelease(font);
++    }
++    SAFE_CFRelease(list);
++    return res;
++}
++
+ static char *get_fallback(void *priv, ASS_Library *lib,
+                           const char *family, uint32_t codepoint)
+ {
+@@ -259,7 +344,7 @@
+     if (!name)
+         return NULL;
+ 
+-    CTFontRef font = CTFontCreateWithName(name, 0, NULL);
++    CTFontRef font = CTFontCreateWithNameAndOptions(name, 0, NULL, QUIETLY);
+     CFRelease(name);
+     if (!font)
+         return NULL;
+@@ -274,9 +359,14 @@
+         return NULL;
+     }
+ 
+-    CTFontRef fb = CTFontCreateForString(font, r, CFRangeMake(0, 1));
++    CTFontRef fb = CTFontCreateForString(font, r, CFRangeMake(0, CFStringGetLength(r)));
+     CFRelease(font);
+     CFRelease(r);
++    if (fb && !is_drawable(fb)) {
++        CTFontRef offered = fb;
++        fb = create_drawable(offered, codepoint);
++        CFRelease(offered);
++    }
+     if (!fb)
+         return NULL;
+ 
+@@ -288,6 +378,12 @@
+     char *res_family = cfstr2buf(cffamily);
+     CFRelease(cffamily);
+ 
++    // No font has the character. This one has a box for each script.
++    if (res_family && strstr(res_family, "LastResort")) {
++        free(res_family);
++        res_family = NULL;
++    }
++
+     return res_family;
+ }
+ 
+--- a/libass/ass_font.c
++++ b/libass/ass_font.c
+@@ -28,6 +28,7 @@
+ #include FT_OUTLINE_H
+ #include FT_TRUETYPE_IDS_H
+ #include FT_TYPE1_TABLES_H
++#include FT_MULTIPLE_MASTERS_H
+ #include <limits.h>
+ 
+ #include "ass.h"
+@@ -533,11 +534,33 @@
+     return !FT_Get_PS_Font_Info(face, &postscript_info);
+ }
+ 
++// Of a variable font the weight that is chosen, else 0. The OS/2 table has that of the
++// default, in Noto Sans CJK the thinnest, and all text would be made bold for it.
++static int get_chosen_weight(FT_Face face)
++{
++    FT_MM_Var *var;
++    FT_Fixed at[16];
++    int weight = 0;
++    if (!(face->face_index >> 16) || FT_Get_MM_Var(face, &var))
++        return 0;
++    if (var->num_axis <= 16 && !FT_Get_Var_Design_Coordinates(face, var->num_axis, at)) {
++        for (FT_UInt i = 0; i < var->num_axis; i++)
++            if (var->axis[i].tag == FT_MAKE_TAG('w', 'g', 'h', 't'))
++                weight = at[i] >> 16;
++    }
++    FT_Done_MM_Var(face->glyph->library, var);
++    return weight;
++}
++
+ /**
+  * \brief Get face weight
+  **/
+ int ass_face_get_weight(FT_Face face)
+ {
++    int weight = get_chosen_weight(face);
++    if (weight > 0)
++        return weight;
++
+     TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
+     FT_UShort os2Weight = os2 ? os2->usWeightClass : 0;
+     switch (os2Weight) {
+--- a/libass/ass_fontselect.c
++++ b/libass/ass_fontselect.c
+@@ -919,6 +919,19 @@
+         }
+     }
+ 
++    // Rather any font that has the character than none: one that the program brought along
++    // is there whatever name the text asks for.
++    for (int i = 0; !res && i < priv->n_font; i++) {
++        bool name_match = false;
++        ASS_FontProviderMetaData any = {
++            .n_fullname = 1,
++            .fullnames  = priv->font_infos[i].families,
++        };
++        if (check_glyph(&priv->font_infos[i], code))
++            res = find_font(priv, any, false, bold, italic, index, postscript_name,
++                            uid, data, code, &name_match);
++    }
++
+     if (!res && priv->path_default) {
+         res = priv->path_default;
+         *index = priv->index_default;
+@@ -1040,6 +1053,11 @@
+     const char *name;
+ };
+ 
++#ifdef CONFIG_FONTCONFIG
++// pion-native, bundled/shims/ass_folders.c: where fontconfig is not installed or not set up.
++ASS_FontProvider *ass_folders_add_provider(ASS_Library *, ASS_FontSelector *, const char *, FT_Library);
++#endif
++
+ struct font_constructors font_constructors[] = {
+ #ifdef CONFIG_CORETEXT
+     { ASS_FONTPROVIDER_CORETEXT,        &ass_coretext_add_provider,     "coretext"},
+@@ -1055,6 +1073,7 @@
+ #endif
+ #ifdef CONFIG_FONTCONFIG
+     { ASS_FONTPROVIDER_FONTCONFIG,      &ass_fontconfig_add_provider,   "fontconfig"},
++    { ASS_FONTPROVIDER_AUTODETECT,      &ass_folders_add_provider,      "folders"},
+ #endif
+     { ASS_FONTPROVIDER_NONE, NULL, NULL },
+ };

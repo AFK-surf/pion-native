@@ -129,8 +129,9 @@ check() {
 check_ffmpeg() {
   for dir in packages/ffmpeg packages/ffmpeg/examples/transcode packages/ffmpeg/examples/cut \
     packages/ffmpeg/examples/outputs packages/ffmpeg/examples/pieces packages/ffmpeg/examples/burn \
-    packages/ffmpeg/examples/live packages/ffmpeg/e2e/docs packages/ffmpeg/e2e/options packages/ffmpeg_stream \
-    packages/ffmpeg_stream/e2e/docs packages/ffmpeg_devices packages/ffmpeg_devices/e2e/docs packages/ffmpeg_devices/examples/record \
+    packages/ffmpeg/examples/live packages/ffmpeg/e2e/docs packages/ffmpeg/e2e/options packages/ffmpeg/e2e/text \
+    packages/ffmpeg_stream packages/ffmpeg_stream/e2e/docs \
+    packages/ffmpeg_devices packages/ffmpeg_devices/e2e/docs packages/ffmpeg_devices/examples/record \
     packages/whisper/e2e/docs examples/player; do
     ok_json "$PIONC" check --json "$dir" || return 1
   done

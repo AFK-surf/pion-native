@@ -838,10 +838,8 @@ int32_t pion_ffmpeg_filter_bitmap(int64_t h, int32_t index, const uint8_t *data,
     }
     if (rc == 1) {
         draw_rects(canvas, width, height, in->deep, data, rects);
-        t_lost = f->lost;
         rc = send_clear(f, in, start_us);
         rc = rc == 1 ? filter_send(f, in, canvas, 1, start_us) : rc;
-        t_lost = NULL;
         in->clear_us = rc == 1 ? end_us : PION_FFMPEG_UNKNOWN;
         in->lasts = rc == 1 && end_us == PION_FFMPEG_UNKNOWN && start_us < FOREVER_US;
     }

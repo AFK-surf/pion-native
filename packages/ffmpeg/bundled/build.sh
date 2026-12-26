@@ -254,15 +254,35 @@ build_libunibreak() { # where a line may end in Chinese or Japanese, which have 
   cp unibreakbase.h unibreakdef.h linebreak.h linebreakdef.h graphemebreak.h wordbreak.h "$D/include/"
   pc libunibreak 8.0.1 -lunibreak
 }
+build_fontconfig() { # its headers: the library is the system's, when it has one (shims/fontconfig.c)
+  s=$(source_of fontconfig)
+  mkdir -p "$D/include/fontconfig"
+  cp "$s/fontconfig/fontconfig.h" "$s/fontconfig/fcfreetype.h" "$D/include/fontconfig/"
+  $CC $CFLAGS -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -I"$D/include" -c "$HERE/shims/fontconfig.c" -o "$WORK/fontconfig.o"
+  "$AR" rcs "$D/lib/libpionfontconfig.a" "$WORK/fontconfig.o"
+  pc fontconfig 2.15.0 "-lpionfontconfig -ldl -lpthread"
+}
 build_libass() {
   s=$(source_of libass); mkdir -p "$WORK/libass"; cd "$WORK/libass"
-  # Fonts come from the system on Windows and Apple's; elsewhere from the folder the program names.
+  # Which font stands in for one that is not there, cannot be drawn or lacks a character.
+  patch -s -F 0 -p 1 -d "$s" <"$HERE/libass.patch"
+  # Fonts come from the system on Windows, Apple's and Linux; on Android from the folder the program names.
   # Text is UTF-8 when it gets here, so nothing needs iconv, which on Apple's systems is a library of its own.
-  ac_cv_header_iconv_h=no "$s/configure" --host="$HOST" $FROM --prefix="$D" --disable-shared --enable-static --with-pic --disable-fontconfig \
+  fonts=--disable-fontconfig
+  [ "$OS" != linux ] || fonts=--enable-fontconfig
+  ac_cv_header_iconv_h=no "$s/configure" --host="$HOST" $FROM --prefix="$D" --disable-shared --enable-static --with-pic $fonts \
     --disable-require-system-font-provider --enable-libunibreak PKG_CONFIG="pkg-config --static"
   make -j"$JOBS" install
+  if [ "$OS" = linux ]; then
+    $CC $CFLAGS -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -I. -I"$s/libass" -I"$D/include" -c "$HERE/shims/ass_folders.c" -o ass_folders.o
+    "$AR" rcs "$D/lib/libass.a" ass_folders.o
+  fi
 }
-build_text() { for d in freetype harfbuzz fribidi libunibreak libass; do "build_$d"; done; }
+build_text() {
+  for d in freetype harfbuzz fribidi libunibreak; do "build_$d"; done
+  [ "$OS" != linux ] || build_fontconfig
+  build_libass
+}
 build_vaapi() {
   s=$(source_of libva)
   mkdir -p "$D/include/va"
@@ -525,6 +545,7 @@ if [ -n "$TEXT" ]; then
   cp "$S/harfbuzz/src/ms-use/COPYING" "$P/licenses/harfbuzz-ms-use.txt"
   cp "$S/fribidi/COPYING" "$P/licenses/fribidi-LGPL.txt"
   cp "$S/libunibreak/LICENCE" "$P/licenses/libunibreak.txt"
+  [ "$OS" != linux ] || cp "$S/fontconfig/COPYING" "$P/licenses/fontconfig.txt"
 fi
 if [ -n "$GPL" ]; then
   cp "$S/ffmpeg/COPYING.GPLv2" "$P/licenses/"
@@ -542,8 +563,12 @@ if [ "$OS" = windows ]; then
   cp /usr/share/doc/mingw-w64-x86-64-dev/copyright "$P/licenses/windows-runtime/mingw-w64-copyright.txt"
   cp /usr/share/doc/gcc-mingw-w64-x86-64/copyright "$P/licenses/windows-runtime/gcc-mingw-w64-copyright.txt"
 fi
-# Where the source is: with the licences, since a program ships those.
-if [ -n "$GPL" ]; then cp "$HERE/sources.tsv" "$P/licenses/"; else grep -v '^x26[45]	' "$HERE/sources.tsv" >"$P/licenses/sources.tsv"; fi
+# Where the source is: with the licences, since a program ships those. What came later is named only where it is in there,
+# so that the other builds stay as they are to the byte.
+not='^$'
+[ -n "$GPL" ] || not="$not|^x26[45]	"
+[ "$OS$TEXT" = linuxyes ] || not="$not|^fontconfig	"
+grep -vE "$not" "$HERE/sources.tsv" >"$P/licenses/sources.tsv"
 sed "s/@VERSION@/$(row ffmpeg | cut -f 2)/g" "$HERE/SOURCE.txt" >"$P/licenses/SOURCE.txt"
 if [ -n "$GPL" ]; then
   sed '1,/^$/d' "$P/licenses/SOURCE.txt" >"$WORK/source"
@@ -559,6 +584,13 @@ elif [ -n "$TEXT" ]; then
 
 This build contains FreeType and is passed on under version 3 of the GNU Lesser General Public License
 (COPYING.LGPLv3), which adds permissions to the GNU General Public License, version 3 (COPYING.GPLv3).
+E
+fi
+if [ -n "$TEXT" ]; then
+  cat >>"$P/licenses/SOURCE.txt" <<'E'
+
+libass is changed as well (packages/ffmpeg/bundled/libass.patch in that repository): which font it takes where
+the one that a text asks for is missing, cannot be drawn or lacks a character.
 E
 fi
 {

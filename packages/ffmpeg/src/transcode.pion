@@ -45,6 +45,8 @@ extern "C" fn pion_ffmpeg_transcode_output(
 extern "C" fn pion_ffmpeg_transcode_start(h : Int64, names : Ptr, names_len : Int64, n_files : Int) -> Int
 extern "C" fn pion_ffmpeg_transcode_step(h : Int64, budget_ms : Int, info : Ptr) -> Int
 extern "C" fn pion_ffmpeg_transcode_stop(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_transcode_missing(h : Int64, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_transcode_fonts(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_transcode_close(h : Int64) -> Int
 
 /// One of the files that a `Transcoder` makes. Make one with `output`.
@@ -356,7 +358,8 @@ fn start_transcoder(
 /// two ways are open when the connection of `open_url` broke.
 ///
 /// `COPY_EMPTY` when nothing came for one of the outputs, for instance since its filter took all away: then no output is
-/// kept. While an outlet is full it waits, as `Remuxer::step`.
+/// kept. `NO_FONT` when a filter has subtitles to draw and there is no font at all. While an outlet is full it waits, as
+/// `Remuxer::step`.
 pub fn Transcoder::step(self : Transcoder, budget_ms : Int = 50) -> Result[CopyProgress, FfmpegError] {
   let info = unsafe { ptr_alloc(32L) }
   let rc = unsafe { pion_ffmpeg_transcode_step(self.handle, budget_ms, info) }
@@ -382,6 +385,21 @@ pub fn Transcoder::step(self : Transcoder, budget_ms : Int = 50) -> Result[CopyP
 /// filter that has no end, as `apad`, they do not.
 pub fn Transcoder::stop(self : Transcoder) -> Result[Unit, FfmpegError] {
   status_unit(unsafe { pion_ffmpeg_transcode_stop(self.handle) })
+}
+
+/// What the filters had to write so far and is not in the pictures, as `Filter::missing_text` tells it: characters that no font
+/// has. That is no error, so ask once `step` was `done`, before `close`. From any thread.
+pub fn Transcoder::missing_text(self : Transcoder) -> Result[Array[MissingText], FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_transcode_missing(self.handle, cell) }
+  unsafe { take_missing(cell, n) }
+}
+
+/// Which fonts the subtitles are drawn with so far, as `Filter::fonts`. From any thread, before `close`.
+pub fn Transcoder::fonts(self : Transcoder) -> Result[Array[FontUsed], FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_transcode_fonts(self.handle, cell) }
+  unsafe { take_fonts(cell, n) }
 }
 
 /// Closes the transcoder; later calls on any copy return `Err(BadHandle)`. Before `done` this cancels, from any thread, and
@@ -410,7 +428,8 @@ pub fn Transcoder::run(self : Transcoder) -> Result[Unit, FfmpegError] {
 
 /// Makes the film `to` from the film `from`: `transcode("in.mov", "out.mp4")` is `ffmpeg -i in.mov out.mp4`. The parameters
 /// are those of `Clip`, `Output` and `WriterConfig`; for more than one input or output, progress and a way to cancel take a
-/// `Transcoder`, whose description holds here too. After an error, `INPUT_CUT` too, there is no file.
+/// `Transcoder`, whose description holds here too. After an error, `INPUT_CUT` too, there is no file. That no font has a
+/// character of the subtitles is no error, and only a `Transcoder` tells it (`missing_text`).
 pub fn transcode(
   from : String,
   to : String,

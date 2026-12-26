@@ -666,6 +666,7 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_FILTER_OPTION: own = "unknown filter option"; break;
     case PION_FFMPEG_E_COMMAND_TARGET: own = "no filter of the graph has that name, or several have"; break;
     case PION_FFMPEG_E_COMMAND_VALUE: own = "the option cannot have that value, or not while the filter runs"; break;
+    case PION_FFMPEG_E_NO_FONT: own = "there is no font to draw the subtitles with"; break;
     case PION_FFMPEG_E_OUTPUT_FULL: own = "too much waits in the filter's other outputs"; break;
     case PION_FFMPEG_E_BAD_GRAPH: own = "malformed filter graph, or inputs and outputs left open"; break;
     case PION_FFMPEG_E_VERSION: own = "an FFmpeg library of another major version than its headers"; break;
@@ -9029,8 +9030,8 @@ static int32_t parse_graph(AVFilterGraph *graph, const char *text, const allowed
 // ---------------------------------------------------------------------------------------------
 //
 // FFmpeg draws such text as boxes, or not at all, and calls it a success. Of `subtitles` and `ass` only the log of
-// libass tells, so a filter that was asked to look listens to it; `drawtext` says nothing, so its text is looked up
-// in the font here.
+// libass tells, also which fonts it took, so whoever runs a graph listens to it; `drawtext` says nothing, so its text is
+// looked up in the font here.
 
 #define LOST_MOST  4096 // characters, and no more fonts than LOST_FONTS
 #define LOST_FONTS 256
@@ -9038,25 +9039,40 @@ static int32_t parse_graph(AVFilterGraph *graph, const char *text, const allowed
 #define LOST_KNOWS -1   // what the font has cannot be told
 
 typedef struct lost_text {
+    pion_ffmpeg_lock_t *lock; // for whoever asks while another thread draws, which alone writes here, or NULL
+    int draws;                // libass does, in this graph
     int n, cap, n_fonts, no_memory;
     struct {
         int32_t code;
         int font;
     } *at;
     char *fonts[LOST_FONTS];
+    int none; // text is not drawn, since there was no font at all; `fonts[none - 1]` is what it asks for
+    int n_used;
+    char *used[LOST_FONTS]; // the name that was asked for, that of the font it got, its file: each with its NUL
     // What libass is doing: it looks for another font for `code`, wanted by `wants`, or has just found one.
     int seeks, found, added;
     int32_t code;
     char wants[512];
 } lost_text_t;
 
-static void lost_free(lost_text_t *l) {
-    for (int i = 0; l != NULL && i < l->n_fonts; i++) {
+static void lost_clear(lost_text_t *l) {
+    for (int i = 0; i < LOST_FONTS; i++) {
         free(l->fonts[i]);
+        free(l->used[i]);
     }
-    if (l != NULL) {
-        free(l->at);
-        free(l);
+    free(l->at);
+}
+
+static void lost_lock(const lost_text_t *l) {
+    if (l->lock != NULL) {
+        pion_ffmpeg_lock(l->lock);
+    }
+}
+
+static void lost_unlock(const lost_text_t *l) {
+    if (l->lock != NULL) {
+        pion_ffmpeg_unlock(l->lock);
     }
 }
 
@@ -9107,7 +9123,57 @@ static int lose(lost_text_t *l, int32_t code, const char *font, size_t len) {
     }
     l->at[l->n].code = code;
     l->at[l->n++].font = f;
+    if (code == LOST_ALL && l->none == 0) {
+        l->none = f + 1;
+    }
     return 1;
+}
+
+static size_t used_length(const char *used) {
+    size_t n = 0;
+    for (int i = 0; i < 3; i++) {
+        n += strlen(used + n) + 1;
+    }
+    return n;
+}
+
+// Notes what `asked` (`len` bytes) got: "FILE, 0, NAME", with the name once more in place of a file where there is none.
+static void use_font(lost_text_t *l, const char *asked, size_t len, char *got) {
+    char *name = strrchr(got, ','), *index = NULL;
+    if (name != NULL) {
+        *name++ = 0;
+        name += strspn(name, " ");
+        index = strrchr(got, ',');
+    }
+    if (index == NULL) {
+        return; // cut short
+    }
+    *index = 0;
+    const char *file = is_absolute(got) ? got : "";
+    if (name[0] == 0 || strcmp(name, "(none)") == 0) {
+        name = (char *)av_basename(got);
+    }
+    size_t named = strlen(name) + 1, all = len + 1 + named + strlen(file) + 1;
+    char *one = malloc(all);
+    if (one == NULL) {
+        l->no_memory = 1;
+        return;
+    }
+    memcpy(one, asked, len);
+    one[len] = 0;
+    memcpy(one + len + 1, name, named);
+    memcpy(one + len + 1 + named, file, strlen(file) + 1);
+    for (int i = 0; i < l->n_used; i++) {
+        if (used_length(l->used[i]) == all && memcmp(l->used[i], one, all) == 0) {
+            free(one);
+            return;
+        }
+    }
+    if (l->n_used == LOST_FONTS) {
+        free(one);
+        return;
+    }
+    l->used[l->n_used++] = one;
 }
 
 // The length of the name in "NAME, 400, 0)", as libass writes a font with its weight and slant.
@@ -9128,6 +9194,8 @@ static const char *after(const char *line, const char *start) {
     size_t n = strlen(start);
     return strncmp(line, start, n) == 0 ? line + n : NULL;
 }
+
+static int is_libass(const char *filter) { return strcmp(filter, "subtitles") == 0 || strcmp(filter, "ass") == 0; }
 
 // One line of libass's log. It looks in the fonts it has for this name first, then says "selecting one more", and
 // then how that went; of a font that could not be opened it says no more than that, and no character.
@@ -9162,6 +9230,9 @@ static void hear_ass(lost_text_t *l, char *line) {
             return;
         }
         end[1] = 0;
+        if (after(line, "fontselect: (") != NULL) {
+            use_font(l, p, name_length(p), end + strlen(") -> "));
+        }
         if (l->seeks && strcmp(l->wants, p) == 0) {
             l->n -= l->added; // it is there after all: the last one noted
         } else {
@@ -9176,7 +9247,7 @@ static void hear_ass(lost_text_t *l, char *line) {
     }
 }
 
-// The filter that this thread runs, if it was asked to look. libass draws in the thread that asks for a picture.
+// What is heard of the graph that this thread runs. libass draws in the thread that asks for a picture.
 static _Thread_local lost_text_t *t_lost;
 
 static const char HEARD[] = " "; // as the format of a line: is `hear_log` still the one that gets them?
@@ -9203,6 +9274,12 @@ static void log_masked(void *from, int level, const char *format, va_list args) 
 }
 #endif
 
+#if defined(PION_FFMPEG_TESTING)
+static volatile uint64_t g_log_taken = 0;
+// From now on another part of the program sets a log callback of its own in the middle of a picture: once libass has said a line.
+void pion_ffmpeg_test_take_log(int on) { a_store64(&g_log_taken, on ? 1u : 0u); }
+#endif
+
 static void hear_log(void *from, int level, const char *format, va_list args) {
     if (format == HEARD) {
         t_heard = 1;
@@ -9222,14 +9299,20 @@ static void hear_log(void *from, int level, const char *format, va_list args) {
     why_hear(from, level, format, args);
     if (t_lost != NULL && from != NULL) {
         int filter = *(const AVClass *const *)from == avfilter_get_class();
-        const char *name = filter ? ((const AVFilterContext *)from)->filter->name : "";
-        if (strcmp(name, "subtitles") == 0 || strcmp(name, "ass") == 0) {
-            char line[1024];
+        if (filter && is_libass(((const AVFilterContext *)from)->filter->name)) {
+            char line[2048];
             va_list again;
             va_copy(again, args);
             vsnprintf(line, sizeof(line), format, again);
             va_end(again);
+            lost_lock(t_lost);
             hear_ass(t_lost, line);
+            lost_unlock(t_lost);
+#if defined(PION_FFMPEG_TESTING)
+            if (a_load64(&g_log_taken) != 0) {
+                av_log_set_callback(av_log_default_callback);
+            }
+#endif
         }
     }
     av_log_default_callback(from, level, format, args);
@@ -9253,6 +9336,27 @@ static void listen_to_log(int once) {
     a_store64(&g_log_heard, 1u);
     pion_ffmpeg_unlock(&lock);
 }
+
+static void hear_text(lost_text_t *l) {
+    t_lost = l;
+    if (l->draws && !is_heard()) {
+        listen_to_log(0);
+    }
+}
+
+static int text_heard(lost_text_t *l, int rc) {
+    t_lost = NULL;
+    if (l->draws && !is_heard()) { // another thread has set one just now: nobody knows what libass said
+        lost_lock(l);
+        lose(l, LOST_KNOWS, "", 0);
+        lost_unlock(l);
+    }
+    return rc;
+}
+
+// Around every call that makes a graph run, for there libass draws, and that it has no font at all it says in the log alone.
+// So `hear_log` takes its place again each time, also from a callback that the program has set meanwhile.
+#define HEAR(l, call) (hear_text(l), text_heard(l, call))
 
 typedef struct cmap {
     uint8_t *data;
@@ -9444,6 +9548,7 @@ static int32_t look_up(lost_text_t *l, AVFilterContext *ctx) {
         st = all == NULL ? AVERROR(ENOMEM) : 0;
     }
     int known = st == 0;
+    lost_lock(l);
     if (!known && st != AVERROR(ENOMEM)) {
         lose(l, LOST_KNOWS, name, strlen(name));
         st = 0;
@@ -9479,6 +9584,7 @@ static int32_t look_up(lost_text_t *l, AVFilterContext *ctx) {
             lose(l, code, name, strlen(name));
         }
     }
+    lost_unlock(l);
     free(map.data);
     av_free(text);
     av_free(font);
@@ -9518,7 +9624,28 @@ static int64_t give_lost(const lost_text_t *l, uint8_t **out) {
             av_bprint_append_data(&text, "", 1);
         }
     }
-    return give_text(&text, out);
+    return l->no_memory ? PION_FFMPEG_E_NOMEM : give_text(&text, out);
+}
+
+static int64_t give_used(const lost_text_t *l, uint8_t **out) {
+    AVBPrint text;
+    av_bprint_init(&text, 0, INT32_MAX);
+    for (int i = 0; i < l->n_used; i++) {
+        av_bprint_append_data(&text, l->used[i], (unsigned)used_length(l->used[i]));
+    }
+    return l->no_memory ? PION_FFMPEG_E_NOMEM : give_text(&text, out);
+}
+
+// Says what to do where there is no font at all.
+static int32_t no_font(const lost_text_t *l) {
+#if defined(__linux__) && !defined(__ANDROID__)
+#define PION_FFMPEG_GET_FONT "install one, as with `apt install fonts-noto-cjk`, which has Latin, Chinese, Japanese and Korean, or "
+#else
+#define PION_FFMPEG_GET_FONT ""
+#endif
+    return why_says(PION_FFMPEG_E_NO_FONT, "there is no font to draw the subtitles with, neither %s nor another: " PION_FFMPEG_GET_FONT
+                    "put a folder with fonts into `files` and name it with the option fontsdir of the filter",
+                    l->fonts[l->none - 1][0] != 0 ? bsf_name(l->fonts[l->none - 1]).s : "the one they ask for");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -9571,7 +9698,8 @@ typedef struct filter {
     int is_float;    // sound that comes out does
     int deep;        // pictures that do have 16 bits a colour
     AVDictionary *notes; // what the filters wrote on the last frame that came out
-    lost_text_t *lost;   // text that is not in the pictures, if the caller wants to know
+    lost_text_t *lost;   // text that is not in the pictures, and the fonts of what is
+    int checks;          // the caller asks for that text himself
     int n;
     filter_input_t in[PION_FFMPEG_MAX_INPUTS];
     int queued;      // what comes out goes through `held`: the outputs were named, or the caller asked for any
@@ -9614,7 +9742,8 @@ static void filter_free(filter_t *f) {
             av_buffer_pool_uninit(&f->in[i].pool); // a picture that the caller still has keeps it
         }
         av_dict_free(&f->notes);
-        lost_free(f->lost);
+        lost_clear(f->lost);
+        free(f->lost);
         free(f);
     }
 }
@@ -9911,6 +10040,9 @@ static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg, 
     }
     avfilter_inout_free(&ins);
     avfilter_inout_free(&outs);
+    for (unsigned i = 0; st == 0 && i < f->graph->nb_filters; i++) {
+        f->lost->draws |= is_libass(f->graph->filters[i]->filter->name);
+    }
     st = st == 0 ? configure_graph(f->graph) : st;
     return st == 0 ? find_feeds(f) : st;
 }
@@ -9944,20 +10076,15 @@ int64_t pion_ffmpeg_filter_open_outputs(const char *names, int64_t names_len, co
         return st;
     }
     filter_t *f = calloc(1, sizeof(*f));
-    if (f == NULL) {
+    lost_text_t *lost = calloc(1, sizeof(*lost));
+    if (f == NULL || lost == NULL) {
+        free(f);
+        free(lost);
         return PION_FFMPEG_E_NOMEM;
     }
-    if ((cfg[PION_FFMPEG_FCFG_WIDE] & PION_FFMPEG_CHECK_TEXT) != 0) {
-        f->lost = calloc(1, sizeof(*f->lost));
-        if (f->lost == NULL) {
-            filter_free(f);
-            return PION_FFMPEG_E_NOMEM;
-        }
-        listen_to_log(0);
-    }
-    t_lost = f->lost;
+    f->lost = lost;
+    f->checks = (cfg[PION_FFMPEG_FCFG_WIDE] & PION_FFMPEG_CHECK_TEXT) != 0;
     st = filter_start(f, names, cfg, outputs);
-    t_lost = NULL;
     int64_t h = st == 0 ? publish(f, PION_FFMPEG_SLOT_FILTER) : st;
     if (h <= 0) {
         filter_free(f);
@@ -9989,21 +10116,33 @@ int64_t pion_ffmpeg_filter_missing(int64_t h, uint8_t **out) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     filter_t *f = s->obj;
-    int64_t n = f->lost == NULL ? PION_FFMPEG_E_BAD_ARG : 0;
+    int64_t n = f->checks ? 0 : PION_FFMPEG_E_BAD_ARG;
     for (unsigned i = 0; n == 0 && i < f->graph->nb_filters; i++) {
-        const char *name = f->graph->filters[i]->filter->name;
-        if (strcmp(name, "drawtext") == 0) {
+        if (strcmp(f->graph->filters[i]->filter->name, "drawtext") == 0) {
             n = look_up(f->lost, f->graph->filters[i]);
-        } else if ((strcmp(name, "subtitles") == 0 || strcmp(name, "ass") == 0) && !is_heard()) {
-            lose(f->lost, LOST_KNOWS, "", 0); // the program took the log for itself
         }
     }
-    if (n == 0) {
-        n = f->lost->no_memory ? PION_FFMPEG_E_NOMEM : give_lost(f->lost, out);
-    }
+    n = n == 0 ? give_lost(f->lost, out) : n;
     release(s);
     return n;
 }
+
+int64_t pion_ffmpeg_filter_fonts(int64_t h, uint8_t **out) {
+    if (out == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_FILTER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    int64_t n = give_used(((filter_t *)s->obj)->lost, out);
+    release(s);
+    return n;
+}
+
+// Whether a picture lacks text for want of any font, and the caller does not look for himself.
+static int is_fontless(const filter_t *f) { return f->lost->none != 0 && !f->checks; }
 
 int32_t pion_ffmpeg_filter_close(int64_t h) {
     int32_t rc = 0;
@@ -10148,11 +10287,9 @@ int32_t pion_ffmpeg_filter_video(int64_t h, int32_t index, const uint8_t *rgba, 
     int32_t rc = PION_FFMPEG_E_BAD_ARG;
     if (in != NULL && rgba != NULL && width == in->w && height == in->h &&
         len == (int64_t)width * height * pixel_of(in->deep)) {
-        t_lost = ((filter_t *)s->obj)->lost;
         in->clear_us = PION_FFMPEG_UNKNOWN;
         in->lasts = 0;
         rc = in->over ? 0 : filter_send(s->obj, in, rgba, 1, pts_us);
-        t_lost = NULL;
     }
     release(s);
     return rc;
@@ -10186,11 +10323,9 @@ int32_t pion_ffmpeg_filter_end(int64_t h, int32_t index) {
     int rc = in == NULL ? PION_FFMPEG_E_BAD_ARG : f->broken ? f->failed : 0;
     if (rc == 0 && !in->over) {
         refresh(s->obj);
-        t_lost = ((filter_t *)s->obj)->lost;
         int32_t cleared = send_clear(s->obj, in, PION_FFMPEG_UNKNOWN);
         in->over = 1;
         rc = av_buffersrc_close(in->src, input_next(in), 0);
-        t_lost = NULL;
         rc = cleared < 0 ? cleared : rc == AVERROR_EOF ? 0 : rc;
     }
     release(s);
@@ -10281,7 +10416,7 @@ static int fetch_output(filter_t *f, filter_output_t *o, int flags) {
     if (rc >= 0) {
         o->at_us = frame->pts == AV_NOPTS_VALUE ? o->at_us : near_us(frame->pts, av_buffersink_get_time_base(o->sink));
     }
-    if (rc < 0 || o->closed) {
+    if (rc < 0 || o->closed || is_fontless(f)) { // the last: this picture may be the one without its text
         av_frame_free(&frame);
         free(held);
         o->over |= rc == AVERROR_EOF;
@@ -10335,13 +10470,11 @@ static int64_t inputs_at(const filter_t *f, uint64_t feeds) {
 // Runs the graph for one frame of `o`, and takes all that came out of any. Marks `o` where it gives nothing.
 static int run_output(filter_t *f, filter_output_t *o) {
     int64_t before = o->at_us;
-    t_lost = f->lost;
-    int rc = fetch_output(f, o, 0);
+    int rc = HEAR(f->lost, fetch_output(f, o, 0));
     for (int i = 0; i < f->n_out; i++) {
         while (fetch_output(f, &f->out[i], AV_BUFFERSINK_FLAG_NO_REQUEST) > 0) {
         }
     }
-    t_lost = NULL;
     int64_t sent = inputs_at(f, o->feeds);
     if (rc == 0 && !o->over) {
         o->dry = 1;
@@ -10424,6 +10557,9 @@ static int64_t find_next(filter_t *f, filter_output_t *one, uint8_t **out, int64
             av_frame_free(&frame);
             return n;
         }
+        if (is_fontless(f)) { // before the end is told, which may have come along with the picture that lacks its text
+            return no_font(f->lost);
+        }
         if (one != NULL && is_done(one)) {
             info[PION_FFMPEG_FILTER_INFO_OUTPUT] = one - f->out;
             one->told = 1;
@@ -10470,9 +10606,11 @@ static int64_t find_next(filter_t *f, filter_output_t *one, uint8_t **out, int64
 
 // The next frame of a graph with one output that has no name, straight from FFmpeg.
 static int64_t next_of_one(filter_t *f, uint8_t **out, int64_t *info) {
-    t_lost = f->lost;
-    int64_t n = av_buffersink_get_frame(f->out[0].sink, f->frame);
-    t_lost = NULL;
+    int64_t n = HEAR(f->lost, av_buffersink_get_frame(f->out[0].sink, f->frame));
+    if (is_fontless(f)) {
+        av_frame_unref(f->frame);
+        return no_font(f->lost);
+    }
     if (n >= 0) {
         FFSWAP(AVDictionary *, f->notes, f->frame->metadata);
         n = give_filtered(f, &f->out[0], f->frame, out, info);

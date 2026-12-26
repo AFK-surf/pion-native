@@ -11,7 +11,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `FfmpegError`: [`status`](#ffmpegerrorstatus), [`message`](#ffmpegerrormessage)
 
 - **[Codes in `FfmpegError::Other`](#codes-in-ffmpegerrorother)**
-  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`INDEX_LAST`](#index_last), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`NO_DEVICES`](#no_devices), [`DEVICE_MODE`](#device_mode), [`DEVICE_SILENT`](#device_silent), [`DEVICE_GONE`](#device_gone), [`NO_ACCESS`](#no_access), [`NO_CAPTURE`](#no_capture), [`NO_PURPOSE`](#no_purpose), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`COMMAND_TARGET`](#command_target), [`COMMAND_VALUE`](#command_value), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`NO_CAPTIONS`](#no_captions), [`CAPTIONS_708`](#captions_708), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken), [`DISPOSITION_NAME`](#disposition_name), [`DISPOSITION_STREAM`](#disposition_stream), [`DISPOSITION_FORMAT`](#disposition_format), [`ATTACHMENT_REFUSED`](#attachment_refused), [`ATTACHMENT_LIMIT`](#attachment_limit), [`SURFACES_HELD`](#surfaces_held), [`INPUT_CUT`](#input_cut)
+  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_FONT`](#no_font), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`INDEX_LAST`](#index_last), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`NO_DEVICES`](#no_devices), [`DEVICE_MODE`](#device_mode), [`DEVICE_SILENT`](#device_silent), [`DEVICE_GONE`](#device_gone), [`NO_ACCESS`](#no_access), [`NO_CAPTURE`](#no_capture), [`NO_PURPOSE`](#no_purpose), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`COMMAND_TARGET`](#command_target), [`COMMAND_VALUE`](#command_value), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`NO_CAPTIONS`](#no_captions), [`CAPTIONS_708`](#captions_708), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken), [`DISPOSITION_NAME`](#disposition_name), [`DISPOSITION_STREAM`](#disposition_stream), [`DISPOSITION_FORMAT`](#disposition_format), [`ATTACHMENT_REFUSED`](#attachment_refused), [`ATTACHMENT_LIMIT`](#attachment_limit), [`SURFACES_HELD`](#surfaces_held), [`INPUT_CUT`](#input_cut)
 
 - **[The FFmpeg build](#the-ffmpeg-build)**
   - Types: [`LogLevel`](#loglevel)
@@ -35,9 +35,9 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `Writer`: [`create`](#writercreate), [`open`](#writeropen), [`open_url`](#writeropen_url), [`open_memory`](#writeropen_memory), [`measure`](#writermeasure), [`write_video`](#writerwrite_video), [`write_video_at`](#writerwrite_video_at), [`write_audio`](#writerwrite_audio), [`finish`](#writerfinish), [`finish_bytes`](#writerfinish_bytes), [`close`](#writerclose)
 
 - **[Filter graphs](#filter-graphs)**
-  - Types: [`FilterInput`](#filterinput), [`FilterOutput`](#filteroutput), [`Filtered`](#filtered), [`AnyFiltered`](#anyfiltered), [`Missing`](#missing), [`MissingText`](#missingtext), [`Filter`](#filter)
+  - Types: [`FilterInput`](#filterinput), [`FilterOutput`](#filteroutput), [`Filtered`](#filtered), [`AnyFiltered`](#anyfiltered), [`Missing`](#missing), [`MissingText`](#missingtext), [`FontUsed`](#fontused), [`Filter`](#filter)
   - Functions: [`video_input`](#video_input), [`audio_input`](#audio_input), [`filter_path`](#filter_path)
-  - `Filter`: [`open`](#filteropen), [`output`](#filteroutput-1), [`send`](#filtersend), [`end`](#filterend), [`receive`](#filterreceive), [`receive_any`](#filterreceive_any), [`close_output`](#filterclose_output), [`notes`](#filternotes), [`note`](#filternote), [`missing_text`](#filtermissing_text), [`close`](#filterclose)
+  - `Filter`: [`open`](#filteropen), [`output`](#filteroutput-1), [`send`](#filtersend), [`end`](#filterend), [`receive`](#filterreceive), [`receive_any`](#filterreceive_any), [`close_output`](#filterclose_output), [`notes`](#filternotes), [`note`](#filternote), [`missing_text`](#filtermissing_text), [`fonts`](#filterfonts), [`close`](#filterclose)
 
 - **[Copying without encoding, and subtitles as text](#copying-without-encoding-and-subtitles-as-text)**
   - Types: [`Source`](#source), [`Clip`](#clip), [`Track`](#track), [`Streams`](#streams), [`CopyProgress`](#copyprogress), [`Remuxer`](#remuxer)
@@ -81,7 +81,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
 - **[From films to films](#from-films-to-films)**
   - Types: [`Output`](#output), [`Transcoder`](#transcoder)
   - Functions: [`output`](#output-1), [`transcode`](#transcode), [`measure`](#measure)
-  - `Transcoder`: [`open`](#transcoderopen), [`open_url`](#transcoderopen_url), [`measure`](#transcodermeasure), [`step`](#transcoderstep), [`stop`](#transcoderstop), [`close`](#transcoderclose), [`run`](#transcoderrun)
+  - `Transcoder`: [`open`](#transcoderopen), [`open_url`](#transcoderopen_url), [`measure`](#transcodermeasure), [`step`](#transcoderstep), [`stop`](#transcoderstop), [`missing_text`](#transcodermissing_text), [`fonts`](#transcoderfonts), [`close`](#transcoderclose), [`run`](#transcoderrun)
 
 - **[Pictures that stay in the video hardware's memory](#pictures-that-stay-in-the-video-hardwares-memory)**
   - Types: [`Decoded`](#decoded), [`Surface`](#surface), [`PixelBuffer`](#pixelbuffer)
@@ -224,6 +224,14 @@ pub let OUTPUT_FULL : Int = -10024
 ```
 
 Code in `FfmpegError::Other` when `Filter::receive` cannot go on, because more than 256 MiB of frames wait in the other outputs. Take them, or close those outputs.
+
+### `NO_FONT`
+
+```pion
+pub let NO_FONT : Int = -10027
+```
+
+Code in `FfmpegError::Other` when `subtitles` or `ass` has text to draw and there is no font at all, where the `ffmpeg` command makes a film without it and calls that a success. `message` says how to get one.
 
 ### `NO_TEXT`
 
@@ -2034,6 +2042,21 @@ pub val struct MissingText {
 
 What of the text is not in the pictures.
 
+### `FontUsed`
+
+```pion
+pub val struct FontUsed {
+  /// The name that the text asks for; `"Arial"` where it names none, as most SRT files.
+  pub asked : String
+  /// The one it got, by its PostScript name: `"ArialMT"`, or whatever stands in for it, as `"NotoSansCJKsc-Regular"`.
+  pub used : String
+  /// The file of that one; `""` when it came out of the subtitles or `fontsdir`, and on Windows.
+  pub file : String
+}
+```
+
+A font that `subtitles` or `ass` drew with.
+
 ### `Filter`
 
 ```pion
@@ -2071,7 +2094,7 @@ For several outputs, at most 64, name them all in `outputs`, by their labels in 
 
 The graph may read the files whose absolute paths are in `files`, and no others: `lut3d`, `subtitles`, `ass`, `movie`, `arnndn`, `fontfile` of `drawtext`. Write a path into it with `filter_path`. Only regular files, and folders for `fontsdir`, can be listed (`BadArg`), and nobody you do not trust may be able to change or replace them while the filter is open. Without the list these are refused (`FilterRefused`), and so are always filters that write files or open devices or libraries; the README has them all. That is all it guards against: a graph may still take any time and memory it likes, so put numbers of strangers into one, never their text.
 
-With `check_text`, `missing_text` tells which characters of `subtitles`, `ass` and `drawtext` are not in the pictures. That needs this package's log callback, so one that the program has set meanwhile is replaced. FFmpeg reads it without a lock: set none of your own while other threads use this package.
+Where there is no font at all for `subtitles` or `ass`, `receive` fails with `Other(NO_FONT)`. With `check_text` it gives the pictures without that text, and `missing_text` tells which characters of `subtitles`, `ass` and `drawtext` are not in them. Either way a graph with `subtitles` or `ass` puts this package's log callback back whenever it draws, in place of one that the program has set. FFmpeg reads it without a lock: set none of your own while other threads use this package.
 
 ### `Filter::output`
 
@@ -2145,7 +2168,15 @@ The value of the note `name`; `None` when the last frame has none of that name.
 pub fn Filter::missing_text(self : Filter) -> Result[Array[MissingText], FfmpegError]
 ```
 
-What `subtitles`, `ass` and `drawtext` had to write so far and could not, a line for each font; nothing when all of it is in the pictures. FFmpeg draws on without a word, so ask once the last picture came out, before the film is given to anyone: `open` needs `check_text=true` for it (else `BadArg`). `subtitles` and `ass` tell of the lines that were on so far, `drawtext` of its whole text, but not of what `%{...}` in it stands for, nor `%Y` and the like with `expansion=strftime`. `Unknown` without a font: the program has set a log callback of its own. Characters that show nothing (joiners, direction marks) are left out, and more than 4096 are not kept.
+What `subtitles`, `ass` and `drawtext` had to write so far and could not, a line for each font; nothing when all of it is in the pictures. FFmpeg draws on without a word, so ask once the last picture came out, before the film is given to anyone: `open` needs `check_text=true` for it (else `BadArg`). `subtitles` and `ass` tell of the lines that were on so far, `drawtext` of its whole text, but not of what `%{...}` in it stands for, nor `%Y` and the like with `expansion=strftime`. `Unknown` without a font: another thread has set a log callback of its own while a picture was made. Characters that show nothing (joiners, direction marks) are left out, and more than 4096 are not kept.
+
+### `Filter::fonts`
+
+```pion
+pub fn Filter::fonts(self : Filter) -> Result[Array[FontUsed], FfmpegError]
+```
+
+Which fonts `subtitles` and `ass` drew with so far, a line for each font that a name got: another one stands in where that name is not installed, and for characters that it lacks. At most 256. It needs no `check_text`.
 
 ### `Filter::close`
 
@@ -3153,7 +3184,7 @@ Works for about `budget_ms` and says how far it is: `copied_us` of the first out
 
 `INPUT_CUT` says that an input breaks off, once all that is whole in it and in the others is encoded; `message()` says which. `close` leaves nothing. `stop` keeps it: the steps after it finish the outputs, and `cut` is then `true`. The same two ways are open when the connection of `open_url` broke.
 
-`COPY_EMPTY` when nothing came for one of the outputs, for instance since its filter took all away: then no output is kept. While an outlet is full it waits, as `Remuxer::step`.
+`COPY_EMPTY` when nothing came for one of the outputs, for instance since its filter took all away: then no output is kept. `NO_FONT` when a filter has subtitles to draw and there is no font at all. While an outlet is full it waits, as `Remuxer::step`.
 
 ### `Transcoder::stop`
 
@@ -3162,6 +3193,22 @@ pub fn Transcoder::stop(self : Transcoder) -> Result[Unit, FfmpegError]
 ```
 
 Ends the outputs with what is encoded by now, from any thread: the next step finishes them. `COPY_EMPTY` from it when one has no picture or sound yet. Of `open_url` it ends the reading, and the steps encode what had come by then; with a filter that has no end, as `apad`, they do not.
+
+### `Transcoder::missing_text`
+
+```pion
+pub fn Transcoder::missing_text(self : Transcoder) -> Result[Array[MissingText], FfmpegError]
+```
+
+What the filters had to write so far and is not in the pictures, as `Filter::missing_text` tells it: characters that no font has. That is no error, so ask once `step` was `done`, before `close`. From any thread.
+
+### `Transcoder::fonts`
+
+```pion
+pub fn Transcoder::fonts(self : Transcoder) -> Result[Array[FontUsed], FfmpegError]
+```
+
+Which fonts the subtitles are drawn with so far, as `Filter::fonts`. From any thread, before `close`.
 
 ### `Transcoder::close`
 
@@ -3196,7 +3243,7 @@ pub fn transcode(
 ) -> Result[Unit, FfmpegError]
 ```
 
-Makes the film `to` from the film `from`: `transcode("in.mov", "out.mp4")` is `ffmpeg -i in.mov out.mp4`. The parameters are those of `Clip`, `Output` and `WriterConfig`; for more than one input or output, progress and a way to cancel take a `Transcoder`, whose description holds here too. After an error, `INPUT_CUT` too, there is no file.
+Makes the film `to` from the film `from`: `transcode("in.mov", "out.mp4")` is `ffmpeg -i in.mov out.mp4`. The parameters are those of `Clip`, `Output` and `WriterConfig`; for more than one input or output, progress and a way to cancel take a `Transcoder`, whose description holds here too. After an error, `INPUT_CUT` too, there is no file. That no font has a character of the subtitles is no error, and only a `Transcoder` tells it (`missing_text`).
 
 ### `measure`
 

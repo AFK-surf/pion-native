@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -837,4 +837,289 @@ test('multi-part no-delete cuts: trailing edit preserves all middle frames, tail
   }
   assert.equal(vCount, 3000, `120s cut-spanning overlay frame count=${vCount}, expected 3000`);
   assert.ok(maxSkew <= 2.0, `cut-spanning overlay max A/V skew ${maxSkew.toFixed(3)}s > 2.0s`);
+});
+
+test('0-B-frame stream without VUI bitstream_restriction (VideoToolbox-like) keeps all patched frames when decoded by FFmpeg', async () => {
+  // Reproduces Apple VideoToolbox H.264 output: High/Main profile, no B-frames (video_delay=0),
+  // setsar=0 (no SAR change so FFmpeg keeps one decoder across SPS transitions), bt709 tags,
+  // and VUI bitstream_restriction_flag cleared. Inflating bridge SPS max_num_reorder_frames to 2
+  // makes FFmpeg drop all but the last frame of any patched segment without error.
+  const clearSpsBr = (nalu) => {
+    const rbsp = [];
+    for (let i = 1, zeros = 0; i < nalu.length; i++) {
+      const b = nalu[i];
+      if (zeros === 2 && b === 3) { zeros = 0; continue; }
+      rbsp.push(b);
+      zeros = b === 0 ? zeros + 1 : 0;
+    }
+    let bit = 0;
+    const totalBits = rbsp.length * 8;
+    const u = (n) => {
+      let v = 0;
+      for (let k = 0; k < n; k++, bit++) v = (v << 1) | ((rbsp[bit >> 3] >> (7 - (bit & 7))) & 1);
+      return v;
+    };
+    const ue = () => {
+      let lz = 0;
+      while (bit < totalBits && u(1) === 0) lz++;
+      return lz === 0 ? 0 : ((1 << lz) - 1) + u(lz);
+    };
+    const se = () => { const k = ue(); return k & 1 ? (k + 1) >> 1 : -(k >> 1); };
+    const skipHrd = () => {
+      const cnt = ue() + 1;
+      u(8);
+      for (let i = 0; i < cnt; i++) { ue(); ue(); u(1); }
+      u(20);
+    };
+    const HIGH = new Set([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]);
+    const profile = u(8);
+    u(16);
+    ue();
+    if (HIGH.has(profile)) {
+      const cf = ue();
+      if (cf === 3) u(1);
+      ue(); ue(); u(1);
+      if (u(1)) {
+        const count = cf !== 3 ? 8 : 12;
+        for (let i = 0; i < count; i++) {
+          if (!u(1)) continue;
+          const sz = i < 6 ? 16 : 64;
+          for (let j = 0, last = 8, next = 8; j < sz; j++) {
+            if (next !== 0) next = (last + se() + 256) & 255;
+            last = next === 0 ? last : next;
+          }
+        }
+      }
+    }
+    ue();
+    const poc = ue();
+    if (poc === 0) ue();
+    else if (poc === 1) { u(1); se(); se(); const n = ue(); for (let i = 0; i < n; i++) se(); }
+    ue(); u(1); ue(); ue();
+    if (!u(1)) u(1);
+    u(1);
+    if (u(1)) { ue(); ue(); ue(); ue(); }
+    if (!u(1)) return nalu;
+    if (u(1) && u(8) === 255) u(32);
+    if (u(1)) u(1);
+    if (u(1)) { u(4); if (u(1)) u(24); }
+    if (u(1)) { ue(); ue(); }
+    if (u(1)) { u(32); u(32); u(1); }
+    const nalHrd = u(1); if (nalHrd) skipHrd();
+    const vclHrd = u(1); if (vclHrd) skipHrd();
+    if (nalHrd || vclHrd) u(1);
+    u(1);
+    const brBit = bit;
+    if (!u(1)) return nalu;
+    const outBits = [];
+    for (let i = 0; i < brBit; i++) outBits.push((rbsp[i >> 3] >> (7 - (i & 7))) & 1);
+    outBits.push(0, 1);
+    while (outBits.length % 8 !== 0) outBits.push(0);
+    const newRbsp = [];
+    for (let i = 0; i < outBits.length; i += 8) {
+      let byte = 0;
+      for (let k = 0; k < 8; k++) byte = (byte << 1) | outBits[i + k];
+      newRbsp.push(byte);
+    }
+    const ebsp = [nalu[0]];
+    for (let i = 0, zeros = 0; i < newRbsp.length; i++) {
+      const b = newRbsp[i];
+      if (zeros === 2 && b <= 3) { ebsp.push(3); zeros = 0; }
+      ebsp.push(b);
+      zeros = b === 0 ? zeros + 1 : 0;
+    }
+    return Buffer.from(ebsp);
+  };
+  const stripBr = async (srcMp4, dstMp4) => {
+    const moovEnd = `${dstMp4}.moovend.mp4`;
+    const patched = `${dstMp4}.patched.mp4`;
+    await ffmpeg('-i', srcMp4, '-c', 'copy', moovEnd);
+    const buf = Buffer.from(await readFile(moovEnd));
+    const findAvcC = (start, end) => {
+      let off = start;
+      while (off + 8 <= end) {
+        let size = buf.readUInt32BE(off);
+        if (size === 0) size = end - off;
+        if (size < 8 || off + size > end) break;
+        const type = buf.toString('ascii', off + 4, off + 8);
+        if (type === 'avcC') {
+          const spsLenOff = off + 8 + 6;
+          return { off, spsLenOff, spsLen: buf.readUInt16BE(spsLenOff), ancestors: [off] };
+        }
+        const header = type === 'stsd' ? 16 : type === 'avc1' ? 86 : ['moov', 'trak', 'mdia', 'minf', 'stbl'].includes(type) ? 8 : -1;
+        if (header > 0) {
+          const hit = findAvcC(off + header, off + size);
+          if (hit) { hit.ancestors.push(off); return hit; }
+        }
+        off += size;
+      }
+      return null;
+    };
+    const hit = findAvcC(0, buf.length);
+    assert.ok(hit, 'avcC box not found');
+    const spsStart = hit.spsLenOff + 2;
+    const newSps = clearSpsBr(buf.subarray(spsStart, spsStart + hit.spsLen));
+    const delta = newSps.length - hit.spsLen;
+    buf.writeUInt16BE(newSps.length, hit.spsLenOff);
+    for (const anc of hit.ancestors) buf.writeUInt32BE(buf.readUInt32BE(anc) + delta, anc);
+    await writeFile(patched, Buffer.concat([buf.subarray(0, spsStart), newSps, buf.subarray(spsStart + hit.spsLen)]));
+    await ffmpeg('-i', patched, '-c', 'copy', '-movflags', '+faststart', dstMp4);
+    await Promise.all([rm(moovEnd, { force: true }), rm(patched, { force: true })]);
+  };
+
+  await ffmpeg(
+    '-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=${FPS}:d=6`,
+    '-f', 'lavfi', '-i', 'aevalsrc=0.2*sin(2*PI*t*440):s=48000:d=6',
+    '-vf', 'setsar=0,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '22', '-g', '50', '-keyint_min', '50', '-sc_threshold', '0',
+    '-bf', '1', '-x264-params', 'b-adapt=1:b-bias=-100',
+    '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+    '-c:a', 'aac', '-b:a', '128k', '-shortest', at('vt-like-raw.mp4'),
+  );
+  await stripBr(at('vt-like-raw.mp4'), at('vt-like-nobr.mp4'));
+
+  // 1. Cut (non-keyframe cut inside GOP): must decode every expected frame via FFmpeg.
+  const cut = await runSingle('vt-like-nobr.mp4', {
+    parts: [
+      { startUs: 0, endUs: 1_200_000 },
+      { startUs: 2_800_000, endUs: 6_000_000 },
+    ],
+  }, { copy: 'auto' });
+  assert.deepEqual([cut.copied, cut.fellBack], [true, null], `cut failed: ${JSON.stringify(cut)}`);
+  const cutFrames = await rawFrames(cut.path);
+  assert.equal(cutFrames.length, 110, `cut decoded ${cutFrames.length} frames, expected 110`);
+
+  // 2. Timed caption overlay (2s..3s): must patch and decode all 150 frames via FFmpeg.
+  const cap = await runSingle('vt-like-nobr.mp4', {}, {
+    copy: 'auto',
+    overlaySpecs: [{ color: '#cc3322', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 2 * S, untilUs: 3 * S }],
+  });
+  assert.deepEqual([cap.copied, cap.patch, cap.fellBack], [true, true, null], `caption failed: ${JSON.stringify(cap)}`);
+  const capFrames = await rawFrames(cap.path);
+  assert.equal(capFrames.length, 150, `caption decoded ${capFrames.length} frames, expected 150`);
+
+  // 3. Joined 0-B-frame (no bitstream_restriction) + B-frame clip with a caption on the first clip:
+  // every keyframe's inline SPS in the output must declare the exact same max_num_reorder_frames
+  // so software decoders never bump DPB depth mid-stream at a patched bridge.
+  const parseSpsReorder = (nalu) => {
+    const rbsp = [];
+    for (let i = 1, zeros = 0; i < nalu.length; i++) {
+      const b = nalu[i];
+      if (zeros === 2 && b === 3) { zeros = 0; continue; }
+      rbsp.push(b);
+      zeros = b === 0 ? zeros + 1 : 0;
+    }
+    let bit = 0;
+    const totalBits = rbsp.length * 8;
+    const u = (n) => {
+      let v = 0;
+      for (let k = 0; k < n; k++, bit++) v = (v << 1) | ((rbsp[bit >> 3] >> (7 - (bit & 7))) & 1);
+      return v;
+    };
+    const ue = () => {
+      let lz = 0;
+      while (bit < totalBits && u(1) === 0) lz++;
+      return lz === 0 ? 0 : ((1 << lz) - 1) + u(lz);
+    };
+    const se = () => { const k = ue(); return k & 1 ? (k + 1) >> 1 : -(k >> 1); };
+    const skipHrd = () => {
+      const cnt = ue() + 1;
+      u(8);
+      for (let i = 0; i < cnt; i++) { ue(); ue(); u(1); }
+      u(20);
+    };
+    const HIGH = new Set([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]);
+    const profile = u(8);
+    u(16);
+    ue();
+    if (HIGH.has(profile)) {
+      const cf = ue();
+      if (cf === 3) u(1);
+      ue(); ue(); u(1);
+      if (u(1)) {
+        const count = cf !== 3 ? 8 : 12;
+        for (let i = 0; i < count; i++) {
+          if (!u(1)) continue;
+          const sz = i < 6 ? 16 : 64;
+          for (let j = 0, last = 8, next = 8; j < sz; j++) {
+            if (next !== 0) next = (last + se() + 256) & 255;
+            last = next === 0 ? last : next;
+          }
+        }
+      }
+    }
+    ue();
+    const poc = ue();
+    if (poc === 0) ue();
+    else if (poc === 1) { u(1); se(); se(); const n = ue(); for (let i = 0; i < n; i++) se(); }
+    ue(); u(1); ue(); ue();
+    if (!u(1)) u(1);
+    u(1);
+    if (u(1)) { ue(); ue(); ue(); ue(); }
+    if (!u(1)) return null; // no VUI
+    if (u(1) && u(8) === 255) u(32);
+    if (u(1)) u(1);
+    if (u(1)) { u(4); if (u(1)) u(24); }
+    if (u(1)) { ue(); ue(); }
+    if (u(1)) { u(32); u(32); u(1); }
+    const nalHrd = u(1); if (nalHrd) skipHrd();
+    const vclHrd = u(1); if (vclHrd) skipHrd();
+    if (nalHrd || vclHrd) u(1);
+    u(1);
+    if (!u(1)) return null; // bitstream_restriction_flag == 0
+    u(1); ue(); ue(); ue(); ue();
+    return ue(); // max_num_reorder_frames
+  };
+  await ffmpeg(
+    '-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=${FPS}:d=6`,
+    '-f', 'lavfi', '-i', 'aevalsrc=0.2*sin(2*PI*t*660):s=48000:d=6',
+    '-vf', 'setsar=0,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '22', '-g', '50', '-keyint_min', '50', '-sc_threshold', '0',
+    '-bf', '2', '-b_strategy', '0',
+    '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+    '-c:a', 'aac', '-b:a', '128k', '-shortest', at('vt-bframes.mp4'),
+  );
+  const joined = await runJoined(['vt-like-nobr.mp4', 'vt-bframes.mp4'], {
+    canvas: { width: W, height: H, fps: FPS },
+    parts: [
+      { file: 1, startUs: 0, endUs: 4 * S },
+      { file: 2, startUs: 0, endUs: 4 * S },
+    ],
+  }, {
+    copy: 'auto',
+    overlaySpecs: [{ color: '#cc3322', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: S, untilUs: 1_800_000 }],
+  });
+  assert.deepEqual([joined.copied, joined.patch, joined.fellBack], [true, true, null], `joined failed: ${JSON.stringify(joined)}`);
+  const { stdout: pktsOut } = await run('ffprobe', [
+    '-v', 'error', '-select_streams', 'v:0', '-show_data', '-show_entries', 'packet=flags,data', '-of', 'json', joined.path,
+  ], { maxBuffer: 1 << 27 });
+  const keyPkts = (JSON.parse(pktsOut).packets ?? []).filter((p) => String(p.flags || '').includes('K'));
+  assert.ok(keyPkts.length >= 3, `expected >= 3 keyframes in joined output, got ${keyPkts.length}`);
+  const reorders = [];
+  for (let ki = 0; ki < keyPkts.length; ki++) {
+    const kp = keyPkts[ki];
+    const hex = String(kp.data || '')
+      .split('\n')
+      .map((line) => {
+        const m = line.match(/^[0-9a-f]+:\s+([0-9a-f ]+?)\s{2}/i);
+        return m ? m[1].replace(/\s+/g, '') : '';
+      })
+      .join('');
+    const pkt = Buffer.from(hex, 'hex');
+    let off = 0;
+    const found = [];
+    while (off + 4 <= pkt.length) {
+      const nl = pkt.readUInt32BE(off);
+      off += 4;
+      if (nl === 0 || off + nl > pkt.length) break;
+      const nt = pkt[off] & 0x1f;
+      if (nt >= 1 && nt <= 5) break;
+      if (nt === 7) found.push(parseSpsReorder(pkt.subarray(off, off + nl)));
+      off += nl;
+    }
+    if (ki === 0) assert.ok(found.length >= 1, 'first joined keyframe must carry a levelled leading SPS');
+    for (const r of found) reorders.push(r);
+  }
+  assert.ok(reorders.length >= 3 && reorders.every((r) => r !== null && r >= 1 && r === reorders[0]),
+    `joined keyframe SPS max_num_reorder_frames must all match (>= 1), got ${JSON.stringify(reorders)}`);
 });

@@ -362,6 +362,7 @@ typedef struct copied {
     int src_max_reorder; // max source max_num_reorder_frames across all inputs
     int src_max_dpb;     // max source max_dec_frame_buffering across all inputs
     int src_max_level;   // max source level_idc across all inputs
+    int n_files;         // how many files the export reads
     int64_t bridge_dts_shift; // global DTS advance (in c->video->time_base ticks) matching max input B-frame reorder delay
     int64_t input_dts_extra;  // extra DTS advance for copied packets of the current input (= bridge_dts_shift - input shift)
     AVRational rate;          // cached stream_frame_rate of the current input's video stream
@@ -2492,10 +2493,10 @@ static int smart_sps_bounds(const h264_sps_info_t *sps, const AVCodecParameters 
             dpb = sps->max_num_ref_frames > 1 ? sps->max_num_ref_frames : 1;
         } else {
             // Non-Baseline streams omitting VUI bitstream_restriction (e.g. VideoToolbox) still reorder B-frames.
-            // Keep an explicit bound (>= actual video_delay, at least 2) so bridge SPS always declares
-            // bitstream_restriction_flag=1 instead of dropping it and triggering FFmpeg DPB resets on mixed joins.
+            // What the container says, 0 too: a bridge that claims more than its source has makes a decoder without
+            // hardware wait at the seam, and FFmpeg then drops the pictures of the bridge without an error.
             int vd = par != NULL && par->video_delay > 0 ? par->video_delay : 0;
-            reorder = vd > 2 ? vd : 2;
+            reorder = vd;
             dpb = sps->max_num_ref_frames > reorder + 1 ? sps->max_num_ref_frames : reorder + 1;
         }
     }
@@ -4490,6 +4491,66 @@ static int smart_prepend_sps_pps(const copied_t *c, AVPacket *p) {
     return rc;
 }
 
+// Where several files are joined, every SPS of the export says the same depth, those before copied key pictures too, whether
+// `smart_prepend_sps_pps` put them there or the packet brought them along (MPEG-TS, avc3): a decoder without hardware that learns
+// of a greater depth only at a bridge drops the pictures of that bridge without an error.
+static int smart_level_sps(const copied_t *c, AVPacket *p) {
+    if (!c->smart_video || c->video_codec_id != AV_CODEC_ID_H264 || c->n_files < 2 || (p->flags & AV_PKT_FLAG_KEY) == 0) {
+        return 0;
+    }
+    int sc = c->is_avcc ? 4 : 0;
+    int pos = c->is_avcc ? 0 : smart_h264_find_start_code(p->data, p->size, 0, &sc);
+    while (pos >= 0 && pos + sc < p->size) {
+        int at = pos + sc;
+        int next = -1;
+        int next_sc = 4;
+        int n;
+        if (c->is_avcc) {
+            uint32_t nl = ((uint32_t)p->data[pos] << 24) | ((uint32_t)p->data[pos + 1] << 16) | ((uint32_t)p->data[pos + 2] << 8) |
+                          (uint32_t)p->data[pos + 3];
+            if (nl == 0 || nl > (uint32_t)(p->size - at)) {
+                return 0;
+            }
+            n = (int)nl;
+            next = at + n;
+        } else {
+            next = smart_h264_find_start_code(p->data, p->size, at, &next_sc);
+            n = (next >= 0 ? next : p->size) - at;
+        }
+        int type = n > 0 ? p->data[at] & 0x1f : 0;
+        if (type >= 1 && type <= 5) {
+            return 0; // the picture itself: no parameter sets behind it
+        }
+        uint8_t patched[6144];
+        int plen = type == 7 ? smart_patch_bridge_sps(c, p->data + at, n, patched, (int)sizeof(patched)) : 0;
+        if (plen > 0 && (plen != n || memcmp(patched, p->data + at, (size_t)n) != 0)) {
+            AVPacket *np = av_packet_alloc();
+            int rc = np == NULL || p->size > INT32_MAX - AV_INPUT_BUFFER_PADDING_SIZE - plen ? AVERROR(ENOMEM) : av_new_packet(np, p->size - n + plen);
+            rc = rc < 0 ? rc : av_packet_copy_props(np, p);
+            if (rc < 0) {
+                av_packet_free(&np);
+                return rc;
+            }
+            memcpy(np->data, p->data, (size_t)at);
+            memcpy(np->data + at, patched, (size_t)plen);
+            memcpy(np->data + at + plen, p->data + at + n, (size_t)(p->size - at - n));
+            if (c->is_avcc) {
+                np->data[pos] = (uint8_t)((uint32_t)plen >> 24);
+                np->data[pos + 1] = (uint8_t)((uint32_t)plen >> 16);
+                np->data[pos + 2] = (uint8_t)((uint32_t)plen >> 8);
+                np->data[pos + 3] = (uint8_t)plen;
+            }
+            av_packet_unref(p);
+            av_packet_move_ref(p, np);
+            av_packet_free(&np);
+            next = next >= 0 ? next - n + plen : next;
+        }
+        pos = next;
+        sc = next_sc;
+    }
+    return 0;
+}
+
 // Whether `p` is a truncated half-packet right at EOF of an MP4/MOV file (as opposed to mid-file corruption or another container).
 static int is_mp4_eof_half_packet(const reader_t *r, const AVPacket *p) {
     if ((p->flags & AV_PKT_FLAG_CORRUPT) == 0 || strstr(r->fmt->iformat->name, "mp4") == NULL || r->fmt->pb == NULL) {
@@ -4809,6 +4870,10 @@ static int copy_video(job_t *j, AVPacket *p) {
         }
     }
     rc = smart_prepend_sps_pps(c, p);
+    if (rc < 0) {
+        return rc;
+    }
+    rc = smart_level_sps(c, p);
     if (rc < 0) {
         return rc;
     }
@@ -7113,6 +7178,7 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
         }
         int64_t shift0 = smart_video_dts_shift(vst0, c->rate, c->video->time_base);
         c->bridge_dts_shift = shift0;
+        c->n_files = j->n_inputs;
         // Pre-scan all other joined inputs so every bridge VPS/SPS (including the very first run) uses the
         // global maximum reorder/DPB/level and DTS reorder shift across all inputs in the export.
         for (int idx = 0; idx < j->n_inputs; idx++) {

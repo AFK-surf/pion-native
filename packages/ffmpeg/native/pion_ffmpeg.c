@@ -55,12 +55,15 @@
 #include <libavutil/cpu.h>
 #include <libavutil/display.h>
 #include <libavutil/downmix_info.h>
+#include <libavutil/eval.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/intreadwrite.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
+#include <libavutil/parseutils.h>
 #include <libavutil/pixdesc.h>
+#include <libavutil/stereo3d.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 
@@ -10173,9 +10176,9 @@ static int32_t configure_graph(AVFilterGraph *graph) {
                 st = PION_FFMPEG_E_LIMIT;
             }
         }
-        if (st == 0) {
-            st = check_made(ctx);
-        }
+    }
+    for (unsigned i = 0; st == 0 && i < graph->nb_filters; i++) {
+        st = check_made(graph->filters[i]);
     }
     return st;
 }

@@ -209,7 +209,11 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - `extractplanes`, `histogram`, `vectorscope` and `waveform` are asked for their formats before all others (`ask_first`): an answer they give too early lacks a half, and FFmpeg from 7.0 on reads it. A filter that takes its formats from the one in front, and says `EAGAIN` after it has set some of them, belongs on that list. The last three never have a whole answer to some formats: where such a one comes straight from a `buffer` or a `format` (`sure_format`) the graph is refused. `waveform_answers` has its lists by name, since a new format may look like one of them: run `test_half_answers`, which goes through every format, with each new version.
 - `gblur` in x86 assembler needs more columns than it works on at once, and more than one row. `blur_fails` says which sizes go wrong, as a comparison with its C code found them, pixel by pixel, and `check_blur` refuses those.
 - `waveform` of FFmpeg before 6.1 ends the process at a grey picture above 8 bits (`check_grey_waves`).
-- Sizes, and formats that FFmpeg chose, are known only once the graph is made: what rests on them is looked at in `check_made`.
+- Sizes, and formats that FFmpeg chose, are known only once the graph is made: what rests on them is looked at in `check_made`, whose table names the check of each filter. An error there says what goes wrong in the words "crashes or draws wrong" and then what to write instead, and the tests open just that.
+- `ahistogram`, `datascope` and `avsynctest` draw by themselves what they measured, so what they get wrong is told from their size and options alone, the same in every version.
+- `vstack`, `xstack` and `framepack` with `lines` go wrong with odd heights in a format with half the rows of colour, unless the picture of all has one more of these rows than it needs. That depends on the version and the size, so `rows_made` asks FFmpeg for a picture, and on what comes behind, since some filters let the one behind them make that picture, or a larger one: `has_room` has those by name. With a new FFmpeg look which filters of `ALLOWED` do (`get_buffer` of their first input).
+- `minterpolate` with `mc_mode=aobmc` was mended in FFmpeg's releases one branch after the other, and `is_motion_mended` knows which: nothing else tells.
+- What only comes out wrong, as it does with the `ffmpeg` command, and never crashes, is left as it is.
 
 ## FFmpeg filter commands (`packages/ffmpeg/native/pion_ffmpeg_command.h`)
 

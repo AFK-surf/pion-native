@@ -1163,6 +1163,16 @@ fr.close()?
 - 滤镜图仍然可以占用任意多的时间和内存。可以把陌生人给的数字放进去，绝不要把他们给的文字放进去。
 - 超过 2^28 个像素，或者单边超过 65,535 的画面会被拒绝（`Limit`）。
 - 在 x86-64 上，`gblur` 会拒绝很小的画面（`Limit`），因为 FFmpeg 5.1 到 9.1 会把它画错：指的是有一个平面只有一行，或者只有很少几列（`yuv420p` 的颜色平面只有一半大小）。68x8 起的画面都没问题；更小的先用 `scale` 或 `pad` 放大。
+- 有些滤镜的尺寸或选项看着很平常，FFmpeg 5.1 到 9.1 却会崩溃或者画错。这样的滤镜图会被拒绝，`message()` 会写明该怎么改：
+
+  | 滤镜 | 会拒绝的写法 | 换成什么 |
+  | --- | --- | --- |
+  | `vstack`、`xstack`、`framepack=lines` | `yuv420p`、`nv12` 等颜色行数减半的格式，有几路输入的高是奇数，而且用的这一版 FFmpeg 会弄错（`BadGraph`） | 每路输入前加 `scale=640:-2`，把高改成偶数；或者加 `format=yuv444p` |
+  | `framepack` | 画面带透明，`frameseq` 和 `columns` 除外（`BadGraph`） | 每路输入前加 `format=yuv420p` 或 `format=gbrp` |
+  | `minterpolate` | `mc_mode=aobmc`，而宽或高不是块大小（16）的倍数，比如 1920x1080；FFmpeg 5.1.11、6.1.7、7.1.6、8.0.4、8.1.4、9.0.3 起不受影响（`BadGraph`） | `mc_mode=obmc`，或者 `me_mode=bidir` |
+  | `ahistogram` | `hmode=sign` 而宽是偶数（默认尺寸就是），`ascale=lin` 除外；`dmode=separate` 而 `rheight=1`，或者只有一行（`BadGraph`） | `size=1281x720,scale=1280:720`；`rheight=0.9` |
+  | `datascope` | `axis=1`，而画面放不下那些数字（`Limit`） | `message()` 里给出的尺寸 |
+  | `avsynctest` | 小于 2x17，或者一秒不到一张画面（`Limit`） | `size=2x17`、`framerate=1` 或更大 |
 - 输入的选项（`input`）离不开给出的那份数据：会打开别的文件、连接网络或者去掉这里某项检查的，都会被拒绝。不过它们仍然可以占用时间和内存（`probesize`、`loop`），所以可以把陌生人给的数字放进去，绝不要把他们给的文字放进去。
 - `WriterConfig.options`、`format` 和编码器的选项只能由程序自己写：绝不要把陌生人写的内容放进去。其中有些会让它再写出其他文件（`hls`、`segment`、`tee`）。
 - 只有 `Surface::with_pixel_buffer` 会把指针交给程序。原生代码拿它做了什么，这个包检查不了：只在这一次调用里用，要留就先 retain，绝不要往里写。
@@ -1176,6 +1186,7 @@ fr.close()?
 | --- | --- | --- | --- |
 | 0.35.0 | 字幕里有哪个字体都没有的字时，`transcode` 把它画成方框，算成功。很多 Linux 上只有西文字体，中文字幕就全是方框 | `transcode` 和 `measure` 返回 `Other(ffmpeg::NO_FONT)`，`message()` 里写明是哪些字、该装什么。`measure` 也报，是为了分两遍压缩时第一遍就告诉你，不用等几个小时后的第二遍。只缺表情或别的符号时照旧出片，`drawtext` 里缺的字也照旧不报（[字幕用哪个字体](#字幕用哪个字体)） | 装一个有这些字的字体，或者自己带。缺字也要出片的，用 `Transcoder`，它没有变 |
 | 0.35.0 | 每张画面转成 RGBA，都在来要它的那个线程上做；`ReadOptions` 的 `threads` 只管解码 | 核有富余时，大画面由最多四个线程分着转（[详情](#具体行为)），不会超过 `threads` 写的数目；结果逐字节相同 | 不用改。写 `threads: 1` 就和以前一样，全部在读的那个线程上做 |
+| 0.35.0 | 有些滤镜图 FFmpeg 自己会弄错，以前照样能打开，然后程序崩溃或者画面不对。涉及 `vstack`、`xstack`、`framepack`、`minterpolate`、`ahistogram`、`datascope`、`avsynctest`，比如用 `vstack` 把两张 241 行高的 `yuv420p` 画面上下拼起来 | 直接拒绝，报 `BadGraph` 或 `Limit`，`message()` 写明该怎么改（[有哪些](#安全)） | 照 `message()` 说的改：`vstack`、`xstack` 把高改成偶数（每路输入前加 `scale=640:-2`），`framepack` 去掉透明（每路输入前加 `format=yuv420p`），`minterpolate` 用 `mc_mode=obmc` |
 | 0.34.0 | `Clip` 没有 `hardware` 字段，`transcode` 始终用处理器解码 | 新增 `Clip.hardware`（`clip()` 默认 `Hardware::Off`），`transcode` / `Transcoder::open_url` / `measure` 新增 `hardware` 参数，以及 `Transcoder::hardware()` | 把 `Clip::{ .. }` 写全的程序补上 `hardware: Hardware::Off`；用 `clip()` 或 `..clip(..)` 的不用动 |
 | 0.33.0 | `files` 里只能写绝对路径，写相对路径会报 `BadArg`，`message()` 也不说原因 | 相对路径也能写，从打开滤镜时程序所在的文件夹算起（[详情](#安全)）。列出的文件不存在或者不能用时，`message()` 会写明是哪一个；写的是相对路径，还会写出它指向哪里 | 不用改 |
 | 0.32.0 | Matroska（MKV、WebM）在 `seek(0)` 之后，声音和刚打开时不一样。声音比画面先开始时，会少掉第一张画面之前的那一段：Opus 少 13.5 毫秒，画面开始得越晚少得越多。不读画面、同时读几条音轨时，会少掉第一条开始之前其他音轨的声音。只读声音的 Opus，开头会多出编码器垫在前面的那一段（libopus 是 6.5 毫秒）；用 FFmpeg 8.1 及以后的版本时，凡是比画面晚开始的声音也会这样（AAC 是 21 毫秒）。这些版本还会让 AAC 开头的 12 毫秒出错 | 和刚打开时的声音相同，除非画面比声音晚约 5 秒以上才开始 | 不用改 |

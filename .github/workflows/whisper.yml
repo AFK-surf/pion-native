@@ -65,6 +65,16 @@ jobs:
             $1 in name { print "[prebuilt.default." name[$1] "]\nurl = \"" $3 "\"\nsha256 = \"" $2 "\"" }' engine/prebuilt.tsv >"$RUNNER_TEMP/pinned"
           sed -n '/^\[prebuilt\./,/^sha256/p' pion.toml | diff "$RUNNER_TEMP/pinned" -
 
+      # `pionc` unpacks with this one. Alone in the PATH, or it takes the `xz` of MSYS2.
+      - name: Windows' own tar unpacks the pinned engine
+        if: matrix.target == 'windows-x86_64'
+        run: |
+          set -euo pipefail
+          mkdir own
+          curl -fsSL --retry 3 -o own.archive "$(awk -F '\t' '$1 == "windows-x86_64" { print $3 }' packages/whisper/engine/prebuilt.tsv)"
+          PATH=/c/Windows/System32 tar.exe -xof own.archive -C own
+          diff -r own/whisper-windows-x86_64 whisper-libs
+
       - name: Start the C tests
         run: |
           set -euo pipefail

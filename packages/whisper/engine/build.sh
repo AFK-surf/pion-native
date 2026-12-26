@@ -152,7 +152,8 @@ find "whisper-$TARGET" \( -type f -o -type l \) | sort >"$WORK/files"
 if [ "$OS" = windows ]; then packer="gzip -9n" end=gz; else packer=xz end=xz; fi
 if tar --version | grep -q GNU; then
   tar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --mode='u=rwX,go=rX' -I "$packer" -cf "$OUT/whisper-$TARGET.tar.$end" -T "$WORK/files"
-else
+else # on a Mac, for Apple's systems; it has no program xz, but its tar writes that itself
+  [ "$end" = xz ] || { echo "a Mac packs .tar.xz here, not .tar.$end" >&2; exit 1; }
   xargs touch -h -t 202611280000 <"$WORK/files"
   tar --no-mac-metadata --uid 0 --gid 0 --numeric-owner -cJf "$OUT/whisper-$TARGET.tar.$end" -T "$WORK/files"
 fi

@@ -34,7 +34,7 @@
 | --- | --- |
 | Linux（Debian、Ubuntu） | `sudo apt update && sudo apt install git curl python3 build-essential procps` |
 | macOS，arm64 | `xcode-select --install` |
-| Windows，x86-64 | [MSYS2](https://www.msys2.org)，再在它的 UCRT64 窗口里运行 `pacman -S git python mingw-w64-ucrt-x86_64-gcc`。还没有人从零照着走过 |
+| Windows，x86-64 | [MSYS2](https://www.msys2.org)，再在它的 UCRT64 窗口里运行 `pacman -S git python mingw-w64-ucrt-x86_64-gcc` |
 
 1. 安装 [Pion](https://github.com/AFK-surf/pion)。它要先编译自己，大约一两分钟：
 
@@ -158,7 +158,7 @@
    pionc run . -- tiny-q5_1 jfk.wav
    ```
 
-   会打印：
+   会打印（换一种处理器，标点和时间可能差一点）：
 
    ```text
    0 ms to 10600 ms: And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.

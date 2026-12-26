@@ -7857,6 +7857,8 @@ static int encode(writer_t *w, encoder_t *e, const AVFrame *frame) {
         rc = kf_check_packet(e->kf, e->ctx->codec, e->clock, w->pkt);
         if (rc < 0) {
             av_packet_unref(w->pkt);
+            w->over = 1;
+            outlet_over(w->outlet, PION_FFMPEG_E_OUTLET_BROKEN, PION_FFMPEG_E_STATE);
             break;
         }
         if (w->pkt->duration == 0 && e == &w->video) {

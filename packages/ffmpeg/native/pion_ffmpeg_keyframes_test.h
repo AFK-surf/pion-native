@@ -279,11 +279,41 @@ static void test_keyframes(void) {
     {
         char emsg[256] = {0};
         pion_ffmpeg_test_kf_ignore(1);
-        int rc_w = kf_write_film_msg(p5, "mp4", "mpeg4", "g=250\nsc_threshold=1000000000\n", PION_FFMPEG_KF_EVERY, 1000000,
-                                     NULL, 0, 25, 75, emsg, sizeof(emsg));
+        void *xw = pion_ffmpeg_extras_new();
+        CHECK(xw != NULL);
+        EQ(pion_ffmpeg_extras_keyframes(xw, PION_FFMPEG_KF_EVERY, 1000000, NULL, 0), 0);
+        const char wnames[] = "mp4\0\0mpeg4\0\0g=250\nsc_threshold=1000000000\n";
+        int64_t wcfg[PION_FFMPEG_WCFG_CELLS] = {1, 128, 96, 25, 1, 0, 1, 0, 0, 0};
+        static const int64_t wcells[PION_FFMPEG_MCFG_CELLS];
+        int64_t wh = pion_ffmpeg_writer_open_with(xw, p5, (int64_t)strlen(p5), NULL, 0, 0, 0, wnames, (int64_t)sizeof(wnames),
+                                                  wcfg, NULL, 0, wcells, NULL, 0);
+        CHECK(wh > 0);
+        uint8_t *rgba = calloc(128u * 96u * 4u, 1);
+        CHECK(rgba != NULL);
+        int32_t rc_w = 0;
+        for (int i = 0; i < 75; i++) {
+            int32_t wr = pion_ffmpeg_writer_video(wh, rgba, 128 * 96 * 4, -1);
+            if (wr < 0) {
+                rc_w = wr;
+                pion_ffmpeg_strerror(rc_w, emsg, (int64_t)sizeof(emsg));
+                break;
+            }
+            EQ(wr, 1);
+        }
+        if (rc_w == 0) {
+            rc_w = pion_ffmpeg_writer_finish(wh);
+            if (rc_w < 0) {
+                pion_ffmpeg_strerror(rc_w, emsg, (int64_t)sizeof(emsg));
+            }
+        }
         pion_ffmpeg_test_kf_ignore(0);
         EQ(rc_w, PION_FFMPEG_E_BAD_ARG);
         CHECK(strstr(emsg, "mpeg4") != NULL && strstr(emsg, "1.000s") != NULL);
+        // Once kf_check_packet fails, the Writer must be marked over so later calls return E_STATE.
+        EQ(pion_ffmpeg_writer_video(wh, rgba, 128 * 96 * 4, -1), PION_FFMPEG_E_STATE);
+        EQ(pion_ffmpeg_writer_finish(wh), PION_FFMPEG_E_STATE);
+        EQ(pion_ffmpeg_writer_close(wh), 0);
+        free(rgba);
         unlink(p5);
 
         int64_t t = pion_ffmpeg_transcode_open(0);

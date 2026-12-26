@@ -23,6 +23,8 @@ const NOISE = 'testsrc2=s=480x270:r=12:d=20,format=yuv420p,noise=alls=50:allf=t'
 const FLAT = 'color=0x3a6ea5:s=640x360:r=24:d=4,drawbox=20:20:300:200:0xf6f3ee:fill,drawbox=360:40:220:60:0xf5f4ee:fill[a];'
   + 'color=0xc8452d:s=90x80:r=24:d=4[b];[a][b]overlay=x=40+20*t:y=240';
 const TALL = 'testsrc2=s=360x640:r=24:d=3';
+// A single picture, in colours that are in none of these.
+const CARD = 'gradients=s=640x360:r=24:d=0.04:n=4:x0=0:y0=0:x1=639:y1=359:c0=0x3a2414:c1=0xd9a878:c2=0x24301c:c3=0xf2e6d0,format=yuv420p,loop=-1:1';
 
 before(async () => {
   dir = await mkdtemp(join(tmpdir(), 'ffmpeg-web-gif-'));
@@ -32,6 +34,7 @@ before(async () => {
     ffmpeg('-f', 'lavfi', '-i', TALL, '-c:v', 'mpeg4', '-q:v', '2', at('tall.mp4')),
     ffmpeg('-f', 'lavfi', '-i', NOISE, '-c:v', 'mpeg4', '-q:v', '2', at('noise.mp4')),
     ffmpeg('-f', 'lavfi', '-i', FLAT, '-c:v', 'mpeg4', '-q:v', '2', '-pix_fmt', 'yuv420p', at('flat.mp4')),
+    ffmpeg('-f', 'lavfi', '-i', CARD, '-t', '4', '-c:v', 'ffv1', at('card.mkv')),
     ffmpeg('-f', 'lavfi', '-i', 'sine=d=2', '-c:a', 'aac', at('sound.m4a')),
   ]);
   await ffmpeg('-i', at('wide.mp4'), '-c', 'copy', '-f', 'matroska', at('wide.mkv'));
@@ -475,6 +478,36 @@ test('an MP4 is the same to the byte whether a GIF was made before it or not', a
   });
   assert.ok(before === after && before.length > 0);
 });
+
+const STAYS = [
+  ['a picture that comes later', { 1: 'wide264.mp4', 2: 'card.mkv' }, [[1, 0, 1], [1, 1, 2], [2, 0, 2]], [[1, 0, 1], [2, 0, 2], [1, 1, 2]]],
+  ['an image that comes later, on a picture that was there all along,', { 2: 'card.mkv' }, [[2, 0, 4]], [[2, 0, 4]], { colour: '#0f4', x: 0.2, y: 0.2, width: 0.6, height: 0.6, fromUs: 1 * S }],
+];
+for (const [what, files, last, before, image] of STAYS) {
+  test(`${what} has its colours where it stays to the end of a GIF, as where it goes again`, async () => {
+    const canvas = { width: 640, height: 360, fps: 24 };
+    // How far the picture at 2.5 s, or the last one, is from the one shown there.
+    const offAt = async (order, untilUs, us) => {
+      const edit = { canvas, parts: order.map(([file, from, until]) => ({ file, startUs: from * S, endUs: until * S })) };
+      const overlays = image ? [{ ...image, untilUs }] : null;
+      const r = await gif(files, edit, { overlays });
+      const shown = await page.run(async (files, edit, overlays, us, w, h) => {
+        const media = await load(files, 'browser');
+        const c = new OffscreenCanvas(w, h).getContext('2d');
+        const bitmap = await media.frame(us, { edit, maxWidth: w, maxHeight: h });
+        c.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        for (const { image, x, y, width, height } of await Promise.all((overlays ?? []).map(painted))) c.drawImage(image, x * w, y * h, width * w, height * h);
+        await media.close();
+        return await base64(new Blob([c.getImageData(0, 0, w, h).data]));
+      }, files, edit, overlays, us, r.width, r.height);
+      return apart((await pictures(r.path, r))[Math.floor((us * 12) / S)], Buffer.from(shown, 'base64').filter((_, i) => i % 4 < 3));
+    };
+    const [stays, goes] = [await offAt(last, 4 * S, 3.9 * S), await offAt(before, 3 * S, 2.5 * S)];
+    console.log(`# ${what}: ${stays.toFixed(2)} of 255 off where it stays, ${goes.toFixed(2)} where it goes`);
+    assert.ok(goes < 6 && stays < goes * 1.2 + 0.2, `${stays} and ${goes}`);
+  });
+}
 
 test('a GIF needs no more memory the longer it is, even where each picture has new colours', async () => {
   const peakOf = (film, parts) => page.run(async (film, parts) => {

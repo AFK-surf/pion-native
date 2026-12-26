@@ -5,7 +5,7 @@
 //   first:  picture --> RGB --> fewer colours --> palettegen            then, once: the table of colours
 //   second: picture --> RGB --> paletteuse <-- the table --> GIF encoder --> file
 //
-// Between two calls it holds one picture, never all of them; and of the first round how often each colour was there.
+// Between two calls it holds a few pictures, never all of them; and of the first round how often each colour was there.
 // FFmpeg has a record for each colour it was ever given, of which there are 2^24, so it is given fewer (`gif_fewer`).
 
 // Behind the kinds of the bridge, of which 12 is the transcoder's (pion_ffmpeg_transcode.h, left out here), and the one of jobs.
@@ -31,6 +31,7 @@ typedef struct gif {
     AVFilterContext *sink;
     AVFilterContext *plain; // in the first round, where the pictures come out in RGB,
     AVFilterContext *count; // and where they go in again with fewer colours
+    AVFrame *begins, *ends; // the first and the last of those
     struct gif_seen {
         uint32_t first[GIF_CELLS]; // the first colour seen in each cell, 0 where there is none
         uint32_t is[1u << 19];     // a bit for each colour that is counted by itself
@@ -54,6 +55,8 @@ static void gif_free(gif_t *g) {
     avfilter_graph_free(&g->graph);
     av_frame_free(&g->table);
     av_frame_free(&g->frame);
+    av_frame_free(&g->begins);
+    av_frame_free(&g->ends);
     av_packet_free(&g->pkt);
     avcodec_free_context(&g->enc);
     if (g->fmt != NULL) {
@@ -248,6 +251,13 @@ static int gif_count(gif_t *g) {
             gif_fewer(g->seen, g->frame);
             g->frame->colorspace = AVCOL_SPC_RGB;
             g->frame->color_range = AVCOL_RANGE_JPEG;
+            av_frame_unref(g->ends);
+            rc = av_frame_ref(g->ends, g->frame);
+        }
+        if (rc >= 0 && g->begins->buf[0] == NULL) {
+            rc = av_frame_ref(g->begins, g->frame);
+        }
+        if (rc >= 0) {
             rc = av_buffersrc_add_frame_flags(g->count, g->frame, AV_BUFFERSRC_FLAG_PUSH);
         }
         av_frame_unref(g->frame);
@@ -255,6 +265,22 @@ static int gif_count(gif_t *g) {
             return rc;
         }
     }
+}
+
+// palettegen counts what the first picture shows, and from then on each colour that goes, when it goes. So what comes later and
+// is still there at the end was never counted, even if it stayed for seconds. One more picture, in which it goes, sees to that.
+static int gif_count_end(gif_t *g) {
+    AVFrame *f = g->ends;
+    int rc = av_frame_make_writable(f); // palettegen compares it with the one it has
+    for (int y = 0; rc >= 0 && y < f->height; y++) {
+        uint32_t *p = (uint32_t *)(void *)(f->data[0] + (ptrdiff_t)y * f->linesize[0]);
+        const uint32_t *first = (const uint32_t *)(const void *)(g->begins->data[0] + (ptrdiff_t)y * g->begins->linesize[0]);
+        for (int x = 0; x < f->width; x++) {
+            p[x] ^= p[x] != first[x]; // any other colour will do: it is never counted itself
+        }
+    }
+    f->pts = g->last + 1;
+    return rc < 0 ? rc : av_buffersrc_add_frame_flags(g->count, f, AV_BUFFERSRC_FLAG_PUSH);
 }
 
 static int32_t gif_leave(pion_ffmpeg_slot_t *s, int rc) {
@@ -289,8 +315,11 @@ int64_t pion_ffmpeg_web_gif_open(const char *path, int64_t path_len, int32_t wid
     g->last = -1;
     g->url = file_url(path);
     g->frame = av_frame_alloc();
+    g->begins = av_frame_alloc();
+    g->ends = av_frame_alloc();
     g->pkt = av_packet_alloc();
-    int64_t h = g->url == NULL || g->frame == NULL || g->pkt == NULL ? PION_FFMPEG_E_NOMEM : publish(g, PION_FFMPEG_SLOT_GIF);
+    const int whole = g->url != NULL && g->frame != NULL && g->begins != NULL && g->ends != NULL && g->pkt != NULL;
+    int64_t h = whole ? publish(g, PION_FFMPEG_SLOT_GIF) : PION_FFMPEG_E_NOMEM;
     if (h <= 0) {
         gif_free(g);
     }
@@ -360,7 +389,10 @@ int32_t pion_ffmpeg_web_gif_colours(int64_t h) {
         rc = gif_count(g);
     }
     if (rc >= 0) {
-        rc = av_buffersrc_close(g->count, g->last + 1, AV_BUFFERSRC_FLAG_PUSH);
+        rc = gif_count_end(g);
+    }
+    if (rc >= 0) {
+        rc = av_buffersrc_close(g->count, g->last + 2, AV_BUFFERSRC_FLAG_PUSH);
     }
     if (rc >= 0) {
         rc = gif_drain(g);
@@ -370,6 +402,8 @@ int32_t pion_ffmpeg_web_gif_colours(int64_t h) {
     }
     avfilter_graph_free(&g->graph);
     g->src = g->sink = g->plain = g->count = NULL;
+    av_frame_unref(g->begins);
+    av_frame_unref(g->ends);
     free(g->seen);
     g->seen = NULL;
     g->last = -1;

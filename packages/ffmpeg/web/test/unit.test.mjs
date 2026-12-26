@@ -2597,12 +2597,17 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     assert.equal(overCapRaw.possible, false);
     assert.equal(overCapRaw.because, 'too-much');
 
-    // Rotated, HDR, 10-bit/non-H264/HEVC, and unrecognized color-matrix streams report exact refusal reason.
+    // Rotated, HDR, 10-bit/non-H264/HEVC, and unrecognized color-matrix streams report exact refusal reason when standalone,
+    // and preserve `baseRefusal` (e.g. 'transition' from planCopy) when planPatch declines after planCopy already refused.
     const ov = [completeOverlay({ fromUs: 0, untilUs: 2 * S, width: 0.4, height: 0.2 }, 0)];
     assert.equal((await planPatch(ffFake, makeGiven({ rotation: 90 }, {}, ov))).because, 'rotated');
     assert.equal((await planPatch(ffFake, makeGiven({ hdr: true }, {}, ov))).because, 'hdr');
     assert.equal((await planPatch(ffFake, makeGiven({ pixelFormat: 'yuv420p10le' }, {}, ov))).because, 'codec');
     assert.equal((await planPatch(ffFake, makeGiven({ codec: 'vp9' }, {}, ov))).because, 'codec');
+    const transBase = { possible: false, because: 'transition', sound: 'encode' };
+    assert.deepEqual(await planPatch(ffFake, makeGiven({ codec: 'vp9' }, {}, ov), transBase), transBase);
+    assert.deepEqual(await planPatch(ffFake, makeGiven({ fullRange: true }, {}, ov), transBase), transBase);
+    assert.deepEqual(await planPatch(ffFake, makeGiven({ hdr: true }, {}, ov), transBase), transBase);
     for (const badMatrix of [9, 7, 4, 8, 0]) {
       const res = await planPatch(ffFake, makeGiven({ matrix: badMatrix }, {}, ov));
       assert.equal(res.possible, false, `matrix ${badMatrix} must be refused`);

@@ -162,7 +162,7 @@ export async function planPatch(ff, given, baseRefusal = null) {
   const ref = usedSources(given, edit);
   const hasOwnSound = Boolean(sound && ref?.used.some((src) => src.info.audio !== null));
   const hasOutSound = sounds.length > 0 || hasOwnSound;
-  const no = (because) => ({ possible: false, because, sound: hasOutSound ? 'encode' : 'none' });
+  const no = (because) => baseRefusal ?? { possible: false, because, sound: hasOutSound ? 'encode' : 'none' };
   if (baseRefusal && !PATCHABLE_REASONS.has(baseRefusal.because)) return baseRefusal;
   if (!ref || ref.used.length === 0) return no('changed');
   if (prefer.encode === 'ffmpeg') return baseRefusal ?? no('changed');

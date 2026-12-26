@@ -1,0 +1,223 @@
+// Tests for display rotation & mirroring (`rotation` / `mirrored`) across Remuxer, Transcoder copy, Reader upright, and PacketReader.
+
+fn disp_quadrant_frame(w : Int, h : Int) -> Bytes {
+  let b = Bytes::new(w * h * 4)
+  for y in 0..<h {
+    for x in 0..<w {
+      let off = (y * w + x) * 4
+      let right = x >= w / 2
+      let bot = y >= h / 2
+      // Top-left: red, Top-right: green, Bottom-left: blue, Bottom-right: yellow
+      let (r, g, bl) = if !right && !bot {
+        (240, 20, 20)
+      } else if right && !bot {
+        (20, 240, 20)
+      } else if !right && bot {
+        (20, 20, 240)
+      } else {
+        (240, 240, 20)
+      }
+      b[off] = r.to_byte()
+      b[off + 1] = g.to_byte()
+      b[off + 2] = bl.to_byte()
+      b[off + 3] = 255.to_byte()
+    }
+  }
+  b
+}
+
+fn disp_filter_for(rot : Int, mir : Bool) -> String {
+  let turn = match rot {
+    90 => "transpose=clock"
+    180 => "hflip,vflip"
+    270 => "transpose=cclock"
+    _ => ""
+  }
+  if mir && turn.length() > 0 {
+    "hflip," + turn
+  } else if mir {
+    "hflip"
+  } else {
+    turn
+  }
+}
+
+fn disp_read_first_rgba(path : String, upright : Bool) -> (Int, Int, Bytes) {
+  let opts = ReadOptions::{ ..read_options(), audio: false, upright }
+  let r = ok_or_panic(Reader::open(path, opts), "open " + path)
+  let mut out = (0, 0, Bytes::new(0))
+  while true {
+    match ok_or_panic(r.read_frame(), "read " + path) {
+      Some(Frame::Video(v)) => {
+        out = (v.width, v.height, v.rgba)
+        break
+      }
+      Some(_) => continue
+      None => break
+    }
+  }
+  ok_or_panic(r.close(), "close " + path)
+  out
+}
+
+fn disp_packet_bytes(path : String) -> Array[Bytes] {
+  let pr = ok_or_panic(PacketReader::open(Source::File(path), stream=Some(0), data=true), "open packets " + path)
+  let out : Array[Bytes] = []
+  while true {
+    match ok_or_panic(pr.next(), "next packet " + path) {
+      Some(p) => out.push(p.data)
+      None => break
+    }
+  }
+  ok_or_panic(pr.close(), "close packets " + path)
+  out
+}
+
+fn disp_file_missing(path : String) -> Bool {
+  match probe(path) {
+    Err(_) => true
+    Ok(_) => false
+  }
+}
+
+test "display rotation and mirroring across MP4, MOV, MKV, upright, transcoder copy and refusals" {
+  let dir = tmp_dir()
+  let src = dir + "/src.mp4"
+  let wcfg = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(64, 48, 25), encoder: "mpeg4", bit_rate: 800000L }),
+  }
+  let w = ok_or_panic(Writer::open(src, wcfg), "writer src")
+  let frame = disp_quadrant_frame(64, 48)
+  for _ in 0..<5 {
+    ok_or_panic(w.write_video(frame), "write_video")
+  }
+  ok_or_panic(w.finish(), "finish src")
+  ok_or_panic(w.close(), "close src")
+  let src_pkts = disp_packet_bytes(src)
+  expect(src_pkts.length() == 5, "src packet count")
+
+  // Read decoded unrotated RGBA of src, then run filter graph directly on it for exact pixel reference.
+  let (sw, sh, src_rgba) = disp_read_first_rgba(src, false)
+  expect(sw == 64 && sh == 48, "src dims")
+
+  let rots = [0, 90, 180, 270]
+  let mirs = [false, true]
+  let fmts = [("mp4", "mp4"), ("mov", "mov"), ("mkv", "matroska")]
+
+  for pair in fmts {
+    let (ext, fmt) = pair
+    for rot in rots {
+      for mir in mirs {
+        let name = "out_" + ext + "." + ext
+        let out = dir + "/" + name
+        match remux(out, [clip(src)], format=fmt, rotation=Some(rot), mirrored=Some(mir)) {
+          Ok(_) => ()
+          Err(FfmpegError::Other(code)) if code == COPY_CONTAINER && ext == "mkv" => continue // FFmpeg < 6.0
+          Err(e) => panic("remux " + ext + " failed: " + e.message())
+        }
+        // 1) StreamInfo.rotation & StreamInfo.mirrored round-trip.
+        let info = ok_or_panic(probe(out), "probe " + out)
+        expect(info.streams[0].rotation == rot, "rot mismatch on " + ext)
+        expect(info.streams[0].mirrored == mir, "mir mismatch on " + ext)
+
+        // 2) Packet bytes are unchanged (no re-encoding).
+        let pkts = disp_packet_bytes(out)
+        expect(pkts.length() == src_pkts.length(), "pkt count mismatch")
+        for i in 0..<pkts.length() {
+          expect(pkts[i] == src_pkts[i], "pkt bytes changed on " + ext)
+        }
+
+        // 3) ReadOptions.upright pixel-exact match vs FFmpeg filter on decoded src_rgba.
+        let (uw, uh, up_rgba) = disp_read_first_rgba(out, true)
+        let fspec = disp_filter_for(rot, mir)
+        if fspec.length() == 0 {
+          expect(uw == sw && uh == sh && up_rgba == src_rgba, "identity upright mismatch on " + ext)
+        } else {
+          let filtered = pictures(
+            run(
+              fspec,
+              [video_input(64, 48, 25)],
+              [[Frame::Video(VideoFrame::{ width: 64, height: 48, rgba: src_rgba, pts_us: 0L, duration_us: 40000L })]],
+            ),
+          )
+          expect(filtered.length() > 0, "expected filtered video for " + fspec)
+          let v = filtered[0]
+          expect(uw == v.width && uh == v.height, "upright dims vs filter " + fspec)
+          expect(up_rgba == v.rgba, "upright pixels vs filter " + fspec + " on " + ext)
+        }
+        clean(dir, [name])
+      }
+    }
+  }
+
+  // 4) Partial override + Transcoder encoder="copy" + remux_keep_cut.
+  let p_rot = dir + "/partial_rot.mp4"
+  let p_keep = dir + "/partial_keep.mp4"
+  let p_tc = dir + "/tc_copy.mp4"
+  let p_cut = dir + "/keep_cut.mp4"
+  let _ = ok_or_panic(remux(p_rot, [clip(src)], rotation=Some(90), mirrored=Some(true)), "remux 90+mir")
+  let _ = ok_or_panic(remux(p_keep, [clip(p_rot)], rotation=Some(270)), "remux partial rot")
+  let pk_info = ok_or_panic(probe(p_keep), "probe partial")
+  expect(pk_info.streams[0].rotation == 270 && pk_info.streams[0].mirrored, "partial kept mirrored")
+
+  let tc_video = VideoConfig::{ ..video_config(), encoder: "copy", rotation: Some(180), mirrored: Some(true) }
+  let tc_cfg = WriterConfig::{ ..writer_config(), video: Some(tc_video) }
+  ok_or_panic(
+    ok_or_panic(Transcoder::open([clip(src)], [output(p_tc, config=tc_cfg)]), "open tc copy").run(),
+    "run tc copy",
+  )
+  let tc_info = ok_or_panic(probe(p_tc), "probe tc copy")
+  expect(tc_info.streams[0].rotation == 180 && tc_info.streams[0].mirrored, "tc copy orientation")
+  expect(disp_packet_bytes(p_tc) == src_pkts, "tc copy packets unchanged")
+
+  let _ = ok_or_panic(remux_keep_cut(p_cut, [clip(src)], rotation=Some(270), mirrored=Some(false)), "remux_keep_cut")
+  let cut_info = ok_or_panic(probe(p_cut), "probe keep_cut")
+  expect(cut_info.streams[0].rotation == 270 && !cut_info.streams[0].mirrored, "keep_cut orientation")
+
+  // 5) Refusals before file creation.
+  let bad = dir + "/should_not_exist.mp4"
+  let bad_avi = dir + "/should_not_exist.avi"
+  match remux(bad, [clip(src)], rotation=Some(45)) {
+    Err(e) => {
+      expect(e == FfmpegError::BadArg, "bad angle code: " + e.message())
+      expect(e.message().contains("0, 90, 180 or 270"), "bad angle msg: " + e.message())
+    }
+    Ok(_) => panic("expected BadArg for rotation=45")
+  }
+  expect(disp_file_missing(bad), "bad angle must not create file")
+
+  expect_says(remux(bad_avi, [clip(src)], format="avi", rotation=Some(90)), COPY_CONTAINER, ["avi"], "avi container")
+  expect(disp_file_missing(bad_avi), "unsupported container must not create file")
+
+  let bad_wcfg = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(64, 48, 25), encoder: "mpeg4", rotation: Some(90) }),
+  }
+  match Writer::open(bad, bad_wcfg) {
+    Err(e) => {
+      expect(e == FfmpegError::BadArg, "writer code: " + e.message())
+      expect(e.message().contains("upright"), "writer msg: " + e.message())
+    }
+    Ok(_) => panic("expected BadArg for Writer rotation")
+  }
+  expect(disp_file_missing(bad), "writer refusal must not create file")
+
+  let bad_tcfg = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(), encoder: "mpeg4", rotation: Some(90) }),
+  }
+  match Transcoder::open([clip(src)], [output(bad, config=bad_tcfg)]) {
+    Err(e) => {
+      expect(e == FfmpegError::BadArg, "tc re-encode code: " + e.message())
+      expect(e.message().contains("upright"), "tc re-encode msg: " + e.message())
+    }
+    Ok(t) => {
+      let _ = t.close()
+      panic("expected BadArg for Transcoder re-encode rotation")
+    }
+  }
+  expect(disp_file_missing(bad), "tc re-encode refusal must not create file")
+
+  clean(dir, ["src.mp4", "partial_rot.mp4", "partial_keep.mp4", "tc_copy.mp4", "keep_cut.mp4"])
+}

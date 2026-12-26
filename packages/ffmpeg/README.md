@@ -1109,6 +1109,7 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.30.0 | `VideoConfig` had no `rotation` / `mirrored` and `StreamInfo` had no `mirrored` | Both are fields on `VideoConfig` (for `encoder = "copy"`) and `StreamInfo.mirrored` is read back | Code that writes `VideoConfig::{ .. }` in full adds `rotation: None, mirrored: None`; code using `..video_config()` needs no change |
 | 0.30.0 | `VideoConfig` had no `keyframes` field | Added `VideoConfig.keyframes` (`Keyframes::Auto` in `video_config()`) | Programs writing `VideoConfig` in full add `keyframes: Keyframes::Auto`; those using `..video_config()` need no change |
 | 0.29.0 | To draw text on pictures (`subtitles`, `ass`, `drawtext`) or to encode with x264 or x265, a program had to link the system's FFmpeg or a build of its own, and the errors said so | Both come along ready made, by the line `prebuilt = "text"` or `prebuilt = "gpl"` ([which has what](#which-ffmpeg-comes-along)), and the errors say which line | Nothing. Who wrote `prebuilt = "none"` for these alone can write `"text"` now, or `"gpl"` if the program is GPL |
 | 0.29.0 | On a Windows whose own `tar` cannot read xz, such as Windows Server 2022, the first build ended with an error, or stood still where some other program had put an `xz` into the `PATH` | The archives for Windows are `.tar.gz`, which every `tar` of Windows reads, and there is nothing to install. The download is 3 MB larger | Nothing |

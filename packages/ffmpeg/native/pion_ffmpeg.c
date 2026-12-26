@@ -3785,20 +3785,6 @@ static int stream_matrix(const AVStream *st, int32_t *matrix) {
     return 1;
 }
 
-// Clockwise degrees that show the picture upright, from the stream's display matrix.
-static int64_t stream_rotation(const AVStream *st) {
-    int32_t matrix[9];
-    if (!stream_matrix(st, matrix)) {
-        return 0;
-    }
-    double ccw = av_display_rotation_get(matrix);
-    if (isnan(ccw)) {
-        return 0;
-    }
-    long deg = lround(-ccw) % 360;
-    return deg < 0 ? deg + 360 : deg;
-}
-
 // The turn that a display matrix asks for; 0 = it is none by quarters, mirrored or not. The matrix takes the
 // point (x, y) to (a x + c y, b x + d y) and is stored as a, b, u, c, d, v, ...
 static int matrix_turn(const int32_t *m, turn_t *turn) {
@@ -3813,6 +3799,27 @@ static int matrix_turn(const int32_t *m, turn_t *turn) {
     }
     memset(turn, 0, sizeof(*turn));
     return 0;
+}
+
+// Clockwise degrees (0..359) and horizontal mirroring (0/1, applied before rotation) to show the picture upright.
+static void stream_orientation(const AVStream *st, int64_t *rot, int64_t *mir) {
+    *rot = 0;
+    *mir = 0;
+    int32_t matrix[9];
+    if (!stream_matrix(st, matrix)) {
+        return;
+    }
+    turn_t turn;
+    if (matrix_turn(matrix, &turn)) {
+        *rot = turn.swap ? (turn.flip_x ? 90 : 270) : (turn.flip_y ? 180 : 0);
+        *mir = (turn.swap ^ turn.flip_x ^ turn.flip_y) ? 1 : 0;
+        return;
+    }
+    double ccw = av_display_rotation_get(matrix);
+    if (!isnan(ccw)) {
+        long deg = lround(-ccw) % 360;
+        *rot = deg < 0 ? deg + 360 : deg;
+    }
 }
 
 // The size `*w` x `*h` pictures of a stream are shown with, and how to turn them for that. `f` is the picture, if there is
@@ -4001,7 +4008,7 @@ static int32_t reader_stream_of(reader_t *r, int32_t index, int64_t *info, char 
     }
     AVStream *st = r->fmt->streams[index];
     const AVCodecParameters *par = st->codecpar;
-    memset(info, 0, 15 * sizeof(*info));
+    memset(info, 0, 16 * sizeof(*info));
     pixel_format[0] = 0;
     if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
         AVRational rate = stream_frame_rate(r->fmt, st);
@@ -4017,10 +4024,13 @@ static int32_t reader_stream_of(reader_t *r, int32_t index, int64_t *info, char 
             info[5] = sar.num;
             info[6] = sar.den;
         }
-        info[7] = stream_rotation(st);
+        stream_orientation(st, &info[7], &info[15]);
         if (r->upright) {
             turn_t turn;
-            info[7] = shown_as(r, st, NULL, &info[1], &info[2], &turn) ? 0 : info[7];
+            if (shown_as(r, st, NULL, &info[1], &info[2], &turn)) {
+                info[7] = 0;
+                info[15] = 0;
+            }
             info[5] = info[6] = 1;
         }
         info[14] = par->color_trc == AVCOL_TRC_SMPTE2084      ? PION_FFMPEG_TRANSFER_PQ
@@ -7170,6 +7180,8 @@ typedef struct about {
 // Dispositions, attachments and timecodes: pion_ffmpeg_streams.h, at the end.
 typedef struct extras extras_t;
 static int32_t extras_put(AVFormatContext *out, extras_t *x);
+static int display_has_spec(const extras_t *x);
+static int32_t bsf_says(int32_t rc, const char *fmt, ...);
 
 static int32_t check_about(const about_t *a) {
     const int64_t *c = a->cells;
@@ -7672,6 +7684,10 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
     }
     if (st == 0) {
         st = describe(w->fmt, about, &w->cover);
+    }
+    if (st == 0 && display_has_spec(about->extras)) {
+        st = bsf_says(PION_FFMPEG_E_BAD_ARG,
+                      "rotation and mirrored are only for stream copy; use a filter or ReadOptions.upright when encoding");
     }
     if (st == 0) {
         rc = add_cover(w->fmt, &w->cover);
@@ -11694,7 +11710,10 @@ static int32_t check_join(const AVStream *a, const AVStream *b) {
             differ(p->color_primaries, q->color_primaries, AVCOL_PRI_UNSPECIFIED)) {
             return PION_FFMPEG_E_JOIN_COLOR;
         }
-        if (stream_rotation(a) != stream_rotation(b)) {
+        int64_t rot_a = 0, mir_a = 0, rot_b = 0, mir_b = 0;
+        stream_orientation(a, &rot_a, &mir_a);
+        stream_orientation(b, &rot_b, &mir_b);
+        if (rot_a != rot_b || mir_a != mir_b) {
             return PION_FFMPEG_E_JOIN_TURN;
         }
     } else if (p->codec_type == AVMEDIA_TYPE_AUDIO) {
@@ -13036,6 +13055,7 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 #include "pion_ffmpeg_packets.h"
 #include "pion_ffmpeg_tag.h"
 #include "pion_ffmpeg_keyframes.h"
+#include "pion_ffmpeg_display.h"
 #include "pion_ffmpeg_transcode.h"
 #if !defined(__EMSCRIPTEN__)
 #include "pion_ffmpeg_surface.h"

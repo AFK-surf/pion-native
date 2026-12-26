@@ -198,7 +198,8 @@ fn give_output(h : Int64, o : Output, measures : Bool) -> Int {
       Some(v) => v.keyframes
       None => Keyframes::Auto
     }
-    let (extras, failed) = match extras_of(o.config.dispositions, o.config.codec_tags, o.config.attachments, keyframes=keyframes) {
+    let (rot, mir) = video_display(o.config.video)
+    let (extras, failed) = match extras_of(o.config.dispositions, o.config.codec_tags, o.config.attachments, keyframes=keyframes, rotation=rot, mirrored=mir) {
       Ok(p) => (p, 0)
       Err(e) => (ptr_null(), e.status())
     }

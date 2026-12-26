@@ -528,6 +528,8 @@ pub val struct StreamInfo {
   pub sar_den : Int
   /// Clockwise degrees (0..359) to turn the decoded pictures by; phones record this way.
   pub rotation : Int
+  /// Mirror left-to-right before applying `rotation`; matches `Surface.mirrored`.
+  pub mirrored : Bool
   pub sample_rate : Int
   pub channels : Int
   /// A cover picture, not a video. It is never decoded by `read_frame`.
@@ -1355,9 +1357,9 @@ fn take_stream(handle : Int64, index : Int, inspect : Bool) -> Result[StreamInfo
   let dispositions = take_dispositions(handle, index, inspect)?
   let codec_tag = take_codec_tag(handle, index, inspect)?
   let light = take_light(handle, index, inspect)
-  let info = unsafe { ptr_alloc(120L + 2L * NAME_CAP) }
-  let codec = unsafe { ptr_offset(info, 120L) }
-  let pixel_format = unsafe { ptr_offset(info, 120L + NAME_CAP) }
+  let info = unsafe { ptr_alloc(128L + 2L * NAME_CAP) }
+  let codec = unsafe { ptr_offset(info, 128L) }
+  let pixel_format = unsafe { ptr_offset(info, 128L + NAME_CAP) }
   let rc = if inspect {
     unsafe { pion_ffmpeg_inspect_stream(handle, index, info, codec, pixel_format) }
   } else {
@@ -1408,6 +1410,7 @@ fn take_stream(handle : Int64, index : Int, inspect : Bool) -> Result[StreamInfo
         sar_num: at(5),
         sar_den: at(6),
         rotation: at(7),
+        mirrored: at(15) == 1,
         sample_rate: at(8),
         channels: at(9),
         attached_picture: at(12) == 1,
@@ -1683,6 +1686,15 @@ pub struct VideoConfig {
   pub keyframes : Keyframes
   /// What the file says of the stream, such as `[("title", "Camera 1")]`. Containers keep the names they know.
   pub tags : Array[(String, String)]
+  /// Clockwise display rotation (0, 90, 180 or 270) written into the container without re-encoding; matches
+  /// `StreamInfo.rotation` and `Surface.rotation`. Only for `Transcoder` with `encoder = "copy"` (`BadArg` on
+  /// `Writer` or re-encoding: use a filter or `ReadOptions.upright`). `None` keeps the input's rotation.
+  /// Supported containers: MP4, MOV and Matroska (FFmpeg 6.0+).
+  pub rotation : Option[Int]
+  /// Mirror left-to-right before applying `rotation`, written into the container without re-encoding; matches
+  /// `StreamInfo.mirrored` and `Surface.mirrored`. Only for `Transcoder` with `encoder = "copy"`. `None` keeps
+  /// the input's mirroring. Supported containers: MP4, MOV and Matroska (FFmpeg 6.0+).
+  pub mirrored : Option[Bool]
 }
 
 /// How to encode one track of sound. Make one with `audio_config`.
@@ -1704,7 +1716,7 @@ pub struct AudioConfig {
 
 /// For `Transcoder` 0, or nothing, is what the input has; a `Writer` has to be told all three.
 pub fn video_config(width : Int = 0, height : Int = 0, fps : Int = 0) -> VideoConfig {
-  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, variable_rate: false, encoder: "", pixels: Pixels::Rgba8, transfer: Transfer::Sdr, light: None, pixel_format: "", bit_rate: 0L, measured: "", options: [], keyframes: Keyframes::Auto, tags: [] }
+  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, variable_rate: false, encoder: "", pixels: Pixels::Rgba8, transfer: Transfer::Sdr, light: None, pixel_format: "", bit_rate: 0L, measured: "", options: [], keyframes: Keyframes::Auto, tags: [], rotation: None, mirrored: None }
 }
 
 /// For `Transcoder` 0, or nothing, is what the input has; a `Writer` has to be told both.
@@ -2075,7 +2087,8 @@ fn start_writer(
         Some(v) => v.keyframes
         None => Keyframes::Auto
       }
-      let extras = match extras_of(config.dispositions, config.codec_tags, config.attachments, keyframes=keyframes) {
+      let (rot, mir) = video_display(config.video)
+      let extras = match extras_of(config.dispositions, config.codec_tags, config.attachments, keyframes=keyframes, rotation=rot, mirrored=mir) {
         Ok(p) => p
         Err(e) => return e.status().to_int64()
       }
@@ -2862,9 +2875,11 @@ pub fn Remuxer::create(
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
   keep_cut : Bool = false,
+  rotation : Option[Int] = None,
+  mirrored : Option[Bool] = None,
 ) -> Result[Remuxer, FfmpegError] {
   let h = open_copy(CopyTo::File(path), format, streams, index_first)?
-  copy_clips(h, clips, tracks, metadata, bsf, dispositions, codec_tags, attachments, options, keep_cut)
+  copy_clips(h, clips, tracks, metadata, bsf, dispositions, codec_tags, attachments, options, keep_cut, rotation, mirrored)
 }
 
 fn open_copy(to : CopyTo, format : String, streams : Streams, index_first : Bool) -> Result[Int64, FfmpegError] {
@@ -2970,6 +2985,8 @@ fn copy_clips(
   attachments : Array[Attachment],
   options : Array[(String, String)],
   keep_cut : Bool,
+  rotation : Option[Int],
+  mirrored : Option[Bool],
 ) -> Result[Remuxer, FfmpegError] {
   let starts : Array[Int64] = []
   let actual = unsafe { ptr_alloc(8L) }
@@ -3028,7 +3045,7 @@ fn copy_clips(
     }
   }
   if rc == 0 {
-    rc = give_extras(h, dispositions, codec_tags, attachments)
+    rc = give_extras(h, dispositions, codec_tags, attachments, rotation=rotation, mirrored=mirrored)
   }
   begin_copy(h, rc, starts)
 }
@@ -3099,6 +3116,8 @@ pub fn remux(
   codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
+  rotation : Option[Int] = None,
+  mirrored : Option[Bool] = None,
 ) -> Result[Array[Int64], FfmpegError] {
   let m = Remuxer::create(
     path,
@@ -3113,6 +3132,8 @@ pub fn remux(
     codec_tags=codec_tags,
     attachments=attachments,
     options=options,
+    rotation=rotation,
+    mirrored=mirrored,
   )?
   let last = m.run_out()
   let _ = m.close()

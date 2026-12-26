@@ -660,7 +660,7 @@ typedef struct seen {
 } seen_t;
 
 static void look_at(const char *path, int device, int threads, seen_t *s) {
-    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, threads}, info[15], got = 0;
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, threads}, info[16], got = 0;
     char codec[PION_FFMPEG_NAME_CAP], format[PION_FFMPEG_NAME_CAP];
     cfg[PION_FFMPEG_RCFG_HARDWARE] = device;
     memset(s, 0, sizeof(*s));

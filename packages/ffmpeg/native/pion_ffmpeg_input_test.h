@@ -403,7 +403,7 @@ static void test_input_raw(void) {
 
     // Every name of its own, and what the reader says of it.
     char codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
-    int64_t info[15];
+    int64_t info[16];
     int64_t r = pion_ffmpeg_reader_open_bytes(pictures, 3 * W * H * 3 / 2,
                                               say_input(1, 0, "rawvideo|pixel_format|yuv420p|video_size|64x48|framerate|30000/1001"));
     CHECK(r > 0);

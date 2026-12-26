@@ -386,6 +386,18 @@ fn run(world : World, option : String) -> Result[Unit, ffmpeg::FfmpegError] {
     }
     // -autorotate: ffmpeg -i turned.mp4 out.mp4
     "-autorotate" => ffmpeg::transcode("turned.mp4", "out.mp4")?
+    // -display_rotation: ffmpeg -display_rotation 90 -i in.mp4 -c copy out.mp4
+    "-display_rotation" => {
+      let _ = ffmpeg::remux("out.mp4", [ffmpeg::clip("in.mp4")], rotation=Some(270), mirrored=Some(false))?
+    }
+    // -display_hflip: ffmpeg -display_hflip -i in.mp4 -c copy out.mp4
+    "-display_hflip" => {
+      let _ = ffmpeg::remux("out.mp4", [ffmpeg::clip("in.mp4")], mirrored=Some(true), rotation=Some(0))?
+    }
+    // -display_vflip: ffmpeg -display_vflip -i in.mp4 -c copy out.mp4
+    "-display_vflip" => {
+      let _ = ffmpeg::remux("out.mp4", [ffmpeg::clip("in.mp4")], mirrored=Some(true), rotation=Some(180))?
+    }
     // -mastering_display -content_light: ffmpeg -i hdr.mkv -c:v libx265 out.mkv
     "-mastering_display" => {
       let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx265" }

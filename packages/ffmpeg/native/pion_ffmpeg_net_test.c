@@ -2405,7 +2405,7 @@ static void turned_are_gone(void) {
 
 // How far the sound of two films is apart at most, in steps of 16 bits.
 static int sound_apart(const char *a, const char *b) {
-    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0, 1}, r[2], n[2] = {0}, info[15];
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0, 1}, r[2], n[2] = {0}, info[16];
     static int16_t pcm[2][RATE * 2 * 4];
     for (int k = 0; k < 2; k++) {
         const char *path = k == 0 ? a : b;

@@ -295,9 +295,10 @@ int32_t pion_ffmpeg_reader_close(int64_t h);
 // (first) audio stream or -1. `format` takes NAME_CAP bytes. Returns the number of streams.
 int32_t pion_ffmpeg_reader_info(int64_t h, int64_t *info, char *format);
 
-// info[15]: kind, width, height, frame rate num / den, sample aspect ratio num / den (0 = unknown),
+// info[16]: kind, width, height, frame rate num / den, sample aspect ratio num / den (0 = unknown),
 // clockwise rotation in degrees to show the picture upright (0..359), sample rate, channels,
-// duration (us) or UNKNOWN, bit rate, attached picture (0 / 1), default (0 / 1), PION_FFMPEG_TRANSFER_*.
+// duration (us) or UNKNOWN, bit rate, attached picture (0 / 1), default (0 / 1), PION_FFMPEG_TRANSFER_*,
+// mirrored (0 / 1, horizontal flip applied before rotation).
 // `codec` and `pixel_format` take NAME_CAP bytes each.
 int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char *codec, char *pixel_format);
 
@@ -881,6 +882,10 @@ int32_t pion_ffmpeg_inspect_close(int64_t h);
 
 int32_t pion_ffmpeg_extras_keyframes(void *extras, int32_t mode, int64_t interval_us, const int64_t *times_us,
                                      int64_t n_times);
+
+// Display rotation (0 / 90 / 180 / 270, or -1 to keep) and horizontal mirroring (0 / 1, or -1 to keep)
+// for stream copy (Remuxer and Transcoder copy).
+int32_t pion_ffmpeg_extras_display(void *extras, int32_t rotation, int32_t mirrored);
 
 #ifdef __cplusplus
 }

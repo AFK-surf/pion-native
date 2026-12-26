@@ -571,7 +571,7 @@ typedef struct job {
     uint8_t *mask;              // how much there is of `above`: of the brightness, and behind it of the colours
     int64_t mask_of[4];         // the width, height, radius and opacity that `mask` was made for
     AVFrame *sound;             // and the caller of a preview the sound here
-    int64_t sound_at;           // of joined files, the samples that the filters got
+    int64_t sound_at;           // the samples that the filters got, at first_sound's rate
     int64_t sound_until_us;     // and up to where the current part gave some, by its file
     AVFrame *first_sound;       // has the format, rate and channels that all sound is brought to
     AVFrame *other_sound;       // and this one those that `to_first` was made for
@@ -2050,21 +2050,33 @@ static int note_sound(AVFrame **to, const AVFrame *f) {
     return av_channel_layout_copy(&(*to)->ch_layout, &f->ch_layout);
 }
 
+static int goes_on(const job_t *j, int i);
+
+// Whether the sound of part `i` is that of the part before it going on in the file, sample after sample: as where a clip is
+// only split. There is nothing to put right between them, not even the one sample that times in microseconds may be off by.
+static int sound_goes_on(const job_t *j, int i) {
+    return goes_on(j, i) && j->speed == 1000000;
+}
+
 // Gives silence to the filters up to sample `until` of the output, but never beyond the part.
 static int feed_silence(job_t *j, int64_t until) {
-    int64_t end = av_rescale(part_end(j), PION_FFMPEG_JOB_SOUND_RATE, 1000000);
+    if (j->first_sound == NULL) {
+        return 0;
+    }
+    const int rate = j->first_sound->sample_rate;
+    int64_t end = av_rescale(part_end(j), rate, 1000000);
     until = until < end ? until : end;
     int rc = 0;
     while (rc >= 0 && j->sound_at < until) {
         AVFrame *f = NULL;
         rc = note_sound(&f, j->first_sound);
         if (rc >= 0) {
-            f->nb_samples = (int)FFMIN(until - j->sound_at, PION_FFMPEG_JOB_SOUND_RATE / 10);
+            f->nb_samples = (int)FFMIN(until - j->sound_at, FFMAX(rate / 10, 1));
             rc = av_frame_get_buffer(f, 0);
         }
         if (rc >= 0) {
             av_samples_set_silence(f->extended_data, 0, f->nb_samples, f->ch_layout.nb_channels, f->format);
-            f->pts = av_rescale(j->sound_at, 1000000, PION_FFMPEG_JOB_SOUND_RATE);
+            f->pts = av_rescale(j->sound_at, 1000000, rate);
             j->sound_at += f->nb_samples;
             rc = feed_audio(j, f);
         }
@@ -2073,23 +2085,24 @@ static int feed_silence(job_t *j, int64_t until) {
     return rc;
 }
 
-// Gives sound of a part to the filters. That of joined files goes on sample after sample, for exactly as long as the
-// pictures: what is missing is silent. Times in files are only so exact, so a hundredth of a second is no gap yet.
+// Gives sound of a part to the filters, sample after sample, for at most as long as the pictures: what is missing is
+// silent. It begins where the part does, to a hundredth of a second. From there on a tenth of a second is no gap yet: the times
+// in a file may lie that far beside its samples, now before and now behind them (those of WMA by up to 0.05 s, packet by packet),
+// and silence at each of them would tear the sound to pieces.
 static int place_audio(job_t *j, AVFrame *f) {
-    if (!j->joined) {
-        return feed_audio(j, f);
-    }
-    const int64_t near = PION_FFMPEG_JOB_SOUND_RATE / 100;
-    int64_t at = av_rescale(f->pts, PION_FFMPEG_JOB_SOUND_RATE, 1000000);
+    const int rate = j->first_sound->sample_rate;
+    const int begins = j->sound_at <= av_rescale(j->offset_us, rate, 1000000) && !sound_goes_on(j, j->part);
+    const int64_t near = begins ? rate / 100 : rate / 10;
+    int64_t at = av_rescale(f->pts, rate, 1000000);
     int rc = at - j->sound_at > near ? feed_silence(j, at) : 0;
     int64_t skip = j->sound_at - at > near ? j->sound_at - at : 0;
-    int64_t room = av_rescale(part_end(j), PION_FFMPEG_JOB_SOUND_RATE, 1000000) - j->sound_at;
+    int64_t room = sound_goes_on(j, j->part + 1) ? INT_MAX : av_rescale(part_end(j), rate, 1000000) - j->sound_at;
     int64_t n = FFMIN(f->nb_samples - skip, room);
     if (rc < 0 || n <= 0) {
         return rc;
     }
     cut_samples(f, (int)skip, (int)n);
-    f->pts = av_rescale(j->sound_at, 1000000, PION_FFMPEG_JOB_SOUND_RATE);
+    f->pts = av_rescale(j->sound_at, 1000000, rate);
     j->sound_at += n;
     return feed_audio(j, f);
 }
@@ -2181,9 +2194,9 @@ static int push_audio(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     return rc < 0 ? rc : take_audio(j, f, pts, dur);
 }
 
-// What the change to another rate still holds when a part of joined files ends.
+// What the change to another rate still holds when a part ends.
 static int push_last_audio(job_t *j) {
-    if (!j->joined || j->to_first == NULL) {
+    if (j->to_first == NULL) {
         return 0;
     }
     AVFrame *f = NULL;
@@ -7139,7 +7152,7 @@ static int end_part(job_t *j) {
         }
         chain_reset(&j->part_audio);
     }
-    if (rc >= 0 && j->joined && j->sounds && j->copy.audio == NULL) {
+    if (rc >= 0 && j->sounds && j->copy.audio == NULL && (j->joined || j->part + 1 < j->n_parts) && !sound_goes_on(j, j->part + 1)) {
         rc = feed_silence(j, INT64_MAX);
     }
     return rc;

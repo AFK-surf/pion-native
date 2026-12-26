@@ -284,6 +284,7 @@ static void seat_take(group *g, seat *spare) {
     v = spare;
     v->on = t_sched;
     v->beside = t_sched->seats;
+    crews_over(t_sched); /* from here on they are not this thread's alone */
     t_sched->seats = v;
     v->next = io->seats;
     io->seats = v;

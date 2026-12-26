@@ -328,6 +328,10 @@ try it:
   four, `cores=0` as many as the process may use, by its affinity and by the limit of its container (`cpu.max`; on macOS all the machine has), and the
   program stays the same. The threads come when there is work for them and stay until `shutdown`. It is worth it for thousands
   of connections, or where each task computes for more than some 10 to 20 µs; [smaller ones](#more-than-one-core) get slower.
+- **On one core, tasks go on in groups when many are busy** (after 0.12.1). Once 112 can go on at once, 64 of
+  them go on again and again for 1 to 4 ms, then the next ones, since what they need is still in the processor's cache. When fewer than 96 can,
+  each has its turn in order again. With 500 to 5000 busy connections that gives 3 to 38% more answers a second, and [some come later](#many-busy-connections-on-one-core).
+  With `cores=` all take turns in order, as before.
 - **With more than one core a task may change its thread** (since 0.12.0), but only while it waits: in `recv` or `send` for its connection
   (on macOS in `recv`), in `sleep`, for a `Channel` without a time limit, in `io.take` or `io.put`, or for a lock. When those who are busy happen to be on
   one core, some of them go on at another. And two that wake each other all the time, with little to do in between, soon run on the
@@ -426,6 +430,29 @@ Processor time for 4 KB of a file on ext4, through the page cache unless it says
 | `direct` write, 32 at a time | 7.0 | 9.3 | 3.7 | 8.9 | 9.0 | 5.6 |
 | `direct` write, 32 at a time | 6.8 | 14.9 | 3.8 | 13.0 | 14.7 | 7.7 |
 
+#### Many busy connections on one core
+
+The same server on one core, by the code just before tasks went on in groups and by that which does it, one after the other on the same machine, at least 48
+rounds on six machines for each kernel. All clients talk without a pause. Each was built three times, with its functions at other addresses, since those alone
+make some percent: "more" is from the lowest to the highest of the three, and "the same" where they do not agree. The tables above and those below are from before.
+
+| Connections | Linux | Answers a second | The slowest 1%: before | in groups | The longest wait: before | in groups |
+| --- | --- | --- | --- | --- | --- | --- |
+| 128 | 7.0 | 2 to 8% more | 1.1 ms | 1.9 ms | 2.0 ms | 2.5 ms |
+| 128 | 6.8 | 10 to 13% more | 1.2 ms | 1.9 ms | 2.0 ms | 2.3 ms |
+| 500 | 7.0 | 3 to 6% more | 5.3 ms | 9.6 ms | 6.2 ms | 10.6 ms |
+| 500 | 6.8 | **18 to 20% more** | 7.2 ms | 11.5 ms | 8.0 ms | 12.2 ms |
+| 1000 | 7.0 | **17 to 19% more** | 12 ms | 36 ms | 13 ms | 36 ms |
+| 1000 | 6.8 | **13 to 14% more** | 16 ms | 39 ms | 16 ms | 39 ms |
+| 5000 | 7.0 | **36 to 38% more** | 64 ms | 227 ms | 65 ms | 229 ms |
+| 5000 | 6.8 | **30 to 32% more** | 85 ms | 228 ms | 85 ms | 230 ms |
+
+- **Most answers come sooner, the slowest ones later.** With 5000 connections half of them take less than 1 ms, where it was 61 to 83 ms, and the slowest 1% take about three times as long as before.
+- **Nobody who has something to do waits for more than 0.3 s**, as long as the core can serve everybody once in that time. With more to do than that all wait longer, as before.
+- **With 100 connections or fewer nothing changes**: 112 have to be able to go on at once before there are groups, since with so few going from one group to the
+  next costs more than the cache gives.
+- Tasks that compute, wake each other or wait for a `Channel` go on in order, however many there are: groups begin when the system tells of something, as of what a client sent.
+
 #### More than one core
 
 The same server with `cores=2` and Zig 0.18-dev `Evented` on the same two cores, answers a second, medians of 27 rounds
@@ -481,7 +508,8 @@ while you compute yourself goes to another core: 20 ms there and 20 ms here take
 
 [zio](https://github.com/lalinsky/zio) is another `std.Io` written in Zig, here its release 0.20.1 built with Zig 0.17.1. Pinned means
 `.scheduling = .pinned`: a task that has begun stays on its thread, as with `Fibers` before 0.12.0. The rest is what zio does by default. Measured as above, 18 or 36 rounds
-for each number; answers a second against `Fibers` in the same round, and "the same" where the rounds do not tell which is faster. Measured on 26 December 2026.
+for each number; answers a second against `Fibers` in the same round, and "the same" where the rounds do not tell which is faster. Measured on 26 December 2026,
+before tasks went on [in groups](#many-busy-connections-on-one-core): that changes the rows with 5000 clients on one core most.
 
 | Cores | Clients | Who talks | Linux | `zio` | `zio`, pinned | The slowest 1%: `Fibers` | `zio` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -532,8 +560,8 @@ Built with a Pion from before 26 December 2026, a small read takes two to three 
 
 **Where the lead of `zio` with 5000 clients on one core comes from.** The queue at its hand holds 256 tasks. The rest wait in a shared one, from which
 a busy core takes 3 at a time. So it serves the same few clients again and again: fast, since what they need is still in the processor's
-cache, while the others wait. With a queue that holds everybody, so that all take turns, it is slower than `Fibers`. Here with clients that wait
-a little after an answer before they send again:
+cache, while the others wait. With a queue that holds everybody, so that all take turns, it is slower than `Fibers`, where all did too when this was
+measured. By now `Fibers` also lets some go on again and again, but nobody waits for more than 0.3 s. Here with clients that wait a little after an answer before they send again:
 
 | Sends again after | Linux | `zio` | `zio` taking turns | The slowest 1%: `Fibers` | `zio` | The longest wait: `Fibers` | `zio` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -596,7 +624,7 @@ Where it loses:
 
 - **Small tasks take longer with several cores than with one**, see [the table](#more-than-one-core).
 - **Against zio**: a third to a half fewer answers when those who talk are on one of two cores (before 0.12.0, when no task changed its core; not measured again since); 16 to 21% fewer with 5000 busy clients on one core, where
-  zio lets some of them wait far longer; up to 14% fewer with 100 clients on one core. See [the tables](#against-zio).
+  zio lets some of them wait far longer (before tasks went on in groups, not measured again since); up to 14% fewer with 100 clients on one core. See [the tables](#against-zio).
 - **Against a loop by hand** it takes some 7% more with 5000 busy clients, up to 15% more when they are not busy, and
   some 13 KB for each client where that takes nothing.
 - **One small read from memory** costs 0.2 to 0.3 µs more than `pread`, which is a sixth on Linux 6.8 and two fifths

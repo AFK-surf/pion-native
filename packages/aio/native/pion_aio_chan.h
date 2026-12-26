@@ -489,7 +489,7 @@ static int side_by_side(void) {
 static AWAY int may_look_far(void) {
   waits_now(t_sched->cur);
   if (may_come(t_sched->cur) || (t_pass && t_pass--)) return 0;
-  return !(t_sched->ready || atomic_load_explicit(&t_sched->posted, memory_order_relaxed));
+  return !(t_sched->nready || atomic_load_explicit(&t_sched->posted, memory_order_relaxed));
 }
 static int may_look_on(void) { return t_sched && t_far && may_look_far(); }
 #ifdef PION_AIO_TESTING

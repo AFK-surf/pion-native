@@ -781,6 +781,7 @@ static void test_direct(int64_t io, int64_t l) {
   IS(pion_aio_recv(io, c, p, 64, 20), PION_AIO_E_TIMED_OUT);
   CHECK(now_us() - before >= 20000);
   IS(pion_aio_recv(io, c, p, 64, 0), PION_AIO_E_TIMED_OUT);
+  for (int64_t ms = 0; ms > -3; ms--) IS(pion_aio_sleep(io, ms), 0); /* other waits have no limit then */
   CHECK(put(raw, "hello", 5) == 5);
   IS(pion_aio_recv(io, c, p, 3, -1), 3);
   IS(pion_aio_recv(io, c, p + 3, 64 - 3, -1), 2);

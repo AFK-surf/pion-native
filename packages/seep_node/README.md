@@ -36,6 +36,17 @@ that it is missing and fetches it again from another peer. A peer never gets the
 The node tells the engine how many bytes of a stream have left (`BytesWritten`), so an engine
 never queues more than its window for a slow peer.
 
+## Peers on the LAN
+
+With `NodeConfig::enable_lan` the node takes what the LAN beacon says about its own peers: an address
+found for a peer of `add_peer` is dialed at once, and one that is lost is forgotten. A peer is known by
+its endpoint ID or by the fingerprint given to `add_peer`, and only announcements of the mode
+`GroupPeer` count. `take_lan_events` gives the application everything the beacon found and lost since
+the last call, in order and at most the last 256 events.
+
+The beacon reports a device once for as long as it stays, so a peer that is added after its device was
+found gets no address from that. Take the address from `take_lan_events` and give it to `add_peer`.
+
 ## Limits of speed
 
 ```pion

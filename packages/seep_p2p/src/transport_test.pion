@@ -389,3 +389,33 @@ test "seep_p2p graceful close sends CONNECTION_CLOSE and allows immediate opposi
   verify_graceful_close_restart(w, lo_seed, hi_seed, "lo-dials-hi")
   verify_graceful_close_restart(w, hi_seed, lo_seed, "hi-dials-lo")
 }
+
+test "one poll takes every datagram that waits, not a few of them" (w : World) {
+  let now_us = now_ms() * 1000L
+  let driver = make_driver(w, 41, now_us)
+  let any_port = match udp::SocketAddr::parse("127.0.0.1:0") {
+    Some(a) => a
+    None => panic("parse loopback")
+  }
+  let sender = match udp::UdpSocket::bind(any_port) {
+    Ok(s) => s
+    Err(e) => panic("bind sender: " + e.message())
+  }
+  let to = match driver.local_addr() {
+    Ok(a) => a
+    Err(e) => panic("local addr: " + e.to_string())
+  }
+  // Few enough for the smallest receive buffer, and nothing the endpoint would answer.
+  for i in 0..<64 {
+    expect(sender.send(udp::Transmit::new(to, Bytes::new(8))).is_ok(), "send " + i.to_string())
+  }
+  sleep_ms(w, 100)
+  let _ = driver.poll(w, now_us)
+  let left = match driver.socket.recv(driver.recv) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+  expect(left == 0, "datagrams are left after one poll")
+  let _ = sender.close()
+  driver.close(w, now_us)
+}

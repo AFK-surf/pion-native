@@ -8,6 +8,10 @@ import "seep_quic"
 import "udp"
 
 let probe_min_interval_us : Int64 = 10000000L
+///| Datagrams one `poll` takes from the socket before it goes on, counted after each call for more.
+///| A call gives one datagram on some systems and a batch on others, so counting calls instead would
+///| cap a host that polls once per frame at a few hundred KiB/s.
+let max_datagrams_per_poll : Int = 512
 
 ///| Errors returned by `NetDriver`.
 pub enum NetError {
@@ -394,12 +398,14 @@ pub fn NetDriver::poll(self : NetDriver, w : World, now_us : Int64) -> Array[Net
   }
 
   // 2. Drain inbound UDP datagrams.
-  for _ in 0..<16 {
+  let mut drained = 0
+  while drained < max_datagrams_per_poll {
     let count = match self.socket.recv(self.recv) {
       Ok(n) => n
       Err(_) => break
     }
     if count == 0 { break }
+    drained = drained + count
     if self.udp_blocked { continue }
     for i in 0..<count {
       let meta = self.recv.meta(i)

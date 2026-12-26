@@ -96,6 +96,135 @@ fn code_after(r : ffmpeg::Reader) -> Int {
   0
 }
 
+// Above 16 MiB as RGBA, where each picture gets memory of its own from the system.
+fn large(film : Bytes, width : Int) -> ffmpeg::Reader {
+  let options = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), audio: false, width }
+  ok(ffmpeg::Reader::open_bytes(film, options), "open_bytes")
+}
+
+fn next_picture(r : ffmpeg::Reader) -> ffmpeg::VideoFrame {
+  match ok(r.read_frame(), "read_frame") {
+    Some(Video(f)) => f
+    _ => panic("no picture")
+  }
+}
+
+fn sum_of(rgba : ImmBytes) -> Int64 {
+  let mut sum = 0L
+  let mut i = 0
+  while i < rgba.length() {
+    sum = sum * 31L + rgba[i].to_int().to_int64()
+    i = i + 61
+  }
+  sum
+}
+
+fn check_reading_the_last(world : World, film : Bytes) -> Unit {
+  let r = large(film, 2368)
+  let again = large(film, 2368)
+  for _ in 0..<2 {
+    let last = next_picture(r).rgba.take_imm()
+    let want = sum_of(next_picture(again).rgba.take_imm())
+    let differs = AtomicInt::new(0)
+    scope(world, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        for _ in 0..<10 {
+          if sum_of(last) != want {
+            differs.store(1)
+          }
+        }
+      })
+      for _ in 0..<3 {
+        let _ = next_picture(r)
+        let _ = next_picture(again)
+      }
+    })
+    if differs.load() != 0 {
+      panic("a picture changed while the next one was made")
+    }
+  }
+  ok(r.close(), "close")
+  ok(again.close(), "close")
+}
+
+// A film that goes from one size to a larger one.
+fn make_growing(film : Bytes) -> Bytes {
+  let both = StringBuilder::new()
+  for width in [2368, 2560] {
+    let from = large(film, width)
+    let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width, width / 4 * 3, 25), encoder: "mpeg2video" }
+    let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "mpeg2video", video: Some(video) }
+    let w = ok(ffmpeg::Writer::open_memory(config), "open_memory")
+    for _ in 0..<3 {
+      ok(w.write_video(next_picture(from).rgba), "write_video")
+    }
+    both.write_bytes(ok(w.finish_bytes(), "finish_bytes").to_imm())
+    ok(w.close(), "close")
+    ok(from.close(), "close")
+  }
+  both.take_imm_bytes().to_bytes()
+}
+
+// What the system says this process has in memory; `None` where it does not say it like that.
+fn resident(world : World) -> Option[Int64] {
+  match fs_read(world, "/proc/self/status") {
+    Ok(s) => {
+      let parts = s.split("VmRSS:")
+      if parts.length() < 2 {
+        return None
+      }
+      match parts[1].split("kB")[0].trim().to_int64() {
+        Some(kib) => Some(kib * 1024L)
+        None => None
+      }
+    }
+    Err(_) => None
+  }
+}
+
+fn check_memory_goes_back(world : World, film : Bytes) -> Unit {
+  let growing = make_growing(film)
+  let mut before = None
+  for round in 0..<3 { // what the libraries keep, they have after the first
+    if round == 1 {
+      before = resident(world)
+    }
+    let r = ok(
+      ffmpeg::Reader::open_bytes(growing, ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), audio: false }),
+      "open_bytes",
+    )
+    let kept = []
+    let mut more = true
+    while more { // FFmpeg may drop a picture where the size changes
+      match ok(r.read_frame(), "read_frame") {
+        Some(Video(f)) => {
+          if (f.width != 2368 && f.width != 2560) || f.rgba.length() != f.width * (f.width / 4 * 3) * 4 {
+            panic("a picture is \{f.width}x\{f.height}")
+          }
+          kept.push(f)
+        }
+        Some(_) => ()
+        None => {
+          more = false
+        }
+      }
+    }
+    if kept.length() < 4 || kept[0].width != 2368 || kept[kept.length() - 1].width != 2560 {
+      panic("the size did not change: \{kept.length()} pictures")
+    }
+    ok(r.close(), "close")
+  }
+  match (before, resident(world)) {
+    (Some(b), Some(a)) => {
+      io_println(world, "in memory before \{b / 1024L} KiB, after \{a / 1024L} KiB")
+      if a - b > 5_000_000L {
+        panic("memory did not go back: \{b} before, \{a} after")
+      }
+    }
+    _ => ()
+  }
+}
+
 pub fn main(world : World) -> Int {
   let film = make_film()
   check_outlet(world)
@@ -152,6 +281,8 @@ pub fn main(world : World) -> Int {
     }
     let _ = broken.close()
   }
+  check_reading_the_last(world, film)
+  check_memory_goes_back(world, film)
   io_println(world, "ffmpeg e2e/threads: ok")
   0
 }

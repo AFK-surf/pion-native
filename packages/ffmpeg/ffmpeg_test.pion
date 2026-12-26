@@ -2488,3 +2488,47 @@ test "Reader::set_video_discard and seek_keyframe_after" {
   expect(!ok_or_panic(r.seek_keyframe_after(3_000_000L), "past end"), "past end returns false")
   ok_or_panic(r.close(), "close catchup reader")
 }
+
+// Pictures above 16 MiB, whose memory is new each time, from a small film.
+fn large_pictures(film : Bytes) -> Reader {
+  let r = ok_or_panic(Reader::open_bytes(film, ReadOptions::{ ..read_options(), audio: false, width: 2368 }), "open_bytes")
+  r
+}
+
+fn next_picture(r : Reader) -> VideoFrame {
+  match ok_or_panic(r.read_frame(), "read_frame") {
+    Some(Video(f)) => f
+    _ => panic("no picture")
+  }
+}
+
+test "large pictures that are kept stay as they were" {
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "ffv1", pixel_format: "yuv444p" }
+  let w = ok_or_panic(Writer::open_memory(WriterConfig::{ ..writer_config(), format: "matroska", video: Some(video) }), "open")
+  for i in 0..<21 {
+    ok_or_panic(w.write_video(grey(i)), "write_video")
+  }
+  let film = ok_or_panic(w.finish_bytes(), "finish_bytes")
+  ok_or_panic(w.close(), "close")
+
+  let r = large_pictures(film)
+  let kept = []
+  for _ in 0..<10 {
+    kept.push(next_picture(r).rgba)
+  }
+  let part = next_picture(r).rgba.slice(8_000_000, 8_100_000)
+  for _ in 0..<10 {
+    let _ = next_picture(r)
+  }
+  let again = large_pictures(film)
+  for i in 0..<10 {
+    let f = next_picture(again)
+    expect(f.rgba.length() > 16 * 1024 * 1024, "large: \{f.width}x\{f.height}")
+    expect(kept[i] == f.rgba, "picture \{i} is as it was")
+    expect(i == 0 || kept[i] != kept[i - 1], "and not the one before")
+  }
+  expect(part == next_picture(again).rgba.slice(8_000_000, 8_100_000), "so is the part of one")
+  ok_or_panic(r.close(), "close")
+  expect(kept[9].length() > 16 * 1024 * 1024 && kept[9][0].to_int() == kept[9][4].to_int(), "also once the reader is closed")
+  ok_or_panic(again.close(), "close")
+}

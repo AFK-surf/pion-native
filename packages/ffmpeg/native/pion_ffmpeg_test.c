@@ -8993,6 +8993,7 @@ static const test_t TESTS[] = {
     {test_rgba_as_good, "rgba as good", ONE_THREAD},
     {test_rgba_grey, "rgba grey", ONE_THREAD},
     {test_rgba_left, "rgba left", ONE_THREAD},
+    {test_rgba_pages, "rgba pages", ONE_THREAD},
     {test_rgba_late, "rgba late", ONE_THREAD},
     {test_rgba_late_change, "rgba late change", ONE_THREAD},
     {test_hdr, "hdr", ONE_THREAD},

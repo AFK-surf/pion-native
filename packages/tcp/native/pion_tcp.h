@@ -135,7 +135,8 @@ int32_t pion_tcpio_poller_remove(int64_t poller, int64_t stream);
 // and from then on a wait with nothing due returns the OS error at once. Close such a poller.
 int32_t pion_tcpio_poller_wait(int64_t poller, pion_tcpio_event_t *out_events, int32_t max_events, int32_t timeout_ms);
 // `pion_tcpio_poller_wait` with its limit in microseconds (-1: none), never early. Linux and Android keep it by `ppoll`,
-// Apple's systems by `select` below 20 ms; Windows, and longer waits on Apple's, round it up to whole milliseconds.
+// Apple's systems by a timer in a kqueue, which is in time for a program in the background too; Windows rounds it up to
+// whole milliseconds.
 int32_t pion_tcpio_poller_wait_us(int64_t poller, pion_tcpio_event_t *out_events, int32_t max_events, int64_t timeout_us);
 // Makes the current or the next `pion_tcpio_poller_wait` return a WAKE event. Never waits for the
 // waiting thread: a wake channel that is full counts as woken.

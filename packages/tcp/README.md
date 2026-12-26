@@ -6,7 +6,7 @@ thread. It has no dependencies; its poller works like the one of [`udp`](../udp)
 
 | | Linux / Android | macOS / iOS | Windows |
 | --- | --- | --- | --- |
-| Waiting (`TcpPoller`) | `ppoll` + pipe | `poll`, `select` below 20 ms, + pipe | `WSAPoll` (whole ms) + loopback TCP connection |
+| Waiting (`TcpPoller`) | `ppoll` + pipe | `kqueue` + pipe | `WSAPoll` (whole ms) + loopback TCP connection |
 | No `SIGPIPE` | `MSG_NOSIGNAL` | `SO_NOSIGPIPE` | — |
 | Resolver | `getaddrinfo` on a background thread | same | same |
 

@@ -1591,6 +1591,47 @@ static void test_poller_wait_us(void) {
     CHECK(pion_tcpio_poller_wait_us(p, ev, 4, 1000) == PION_TCP_E_BAD_HANDLE, "closed poller");
 }
 
+#if defined(__APPLE__)
+// To save power macOS ends the sleeps of a thread of little weight late, and those of a program that `launchd` started, by up to
+// 0.2 s: not one that waits for a critical timer.
+static void *background_thread(void *unused) {
+    (void)unused;
+    CHECK(pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0) == 0, "background QoS");
+    int64_t p = open_poller();
+    int64_t s = open_stream();
+    pion_tcpio_event_t ev[2];
+    CHECK(pion_tcpio_poller_add(p, s, 7, PION_TCP_EVENT_READ) == 0, "add");
+    CHECK(peer_send(s, "a", 1), "send");
+    int32_t n = pion_tcpio_poller_wait_us(p, ev, 2, 5000000);
+    CHECK(n == 1 && ev[0].token == 7 && ev[0].events == PION_TCP_EVENT_READ, "data ends the wait: %d", n);
+    drain(s);
+    CHECK(pion_tcpio_poller_wake(p) == 0, "wake");
+    n = pion_tcpio_poller_wait_us(p, ev, 2, 5000000);
+    CHECK(n == 1 && ev[0].events == PION_TCP_EVENT_WAKE, "a wake ends the wait: %d", n);
+    // A limit that is not `NOTE_CRITICAL` ends some 13 ms late here. Measured on macOS 15 and 26, alone and beside busy
+    // programs: of 30 waits in a row 25 or more were less than 3 ms late with it, 8 at most without. So it goes on until
+    // 20 of 30 were, however much else the machine has to do.
+    int64_t end = pion_tcpio_monotonic_ns() + 30000000000LL;
+    for (int i = 0, timely = 0; i % 30 != 0 || timely < 20; i++) {
+        timely = i % 30 == 0 ? 0 : timely;
+        int64_t t0 = pion_tcpio_monotonic_ns();
+        CHECK(t0 < end, "%d waits, and never 20 of 30 less than 3 ms late", i);
+        CHECK(pion_tcpio_poller_wait_us(p, ev, 2, 5000) == 0, "nothing comes");
+        int64_t ns = pion_tcpio_monotonic_ns() - t0;
+        CHECK(ns >= 5000000LL, "too early: %lld ns", (long long)ns);
+        timely += ns < 8000000LL;
+    }
+    CHECK(pion_tcpio_poller_close(p) == 0, "close poller");
+    close_stream(s);
+    return NULL;
+}
+
+static void test_poller_background(void) {
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, background_thread, NULL) == 0 && pthread_join(t, NULL) == 0, "thread");
+}
+#endif
+
 typedef struct wait_ctx {
     int done;                       // atomic: the thread is about to end
     int64_t poller;
@@ -2302,10 +2343,10 @@ static void test_poller_urgent_data(void) {
     CHECK(send(peer_of(s), "!", 1, MSG_OOB) == 1, "send urgent");
     sleep_ms(5);
     uint8_t b[4];
-    int32_t n = pion_tcpio_poller_wait_us(p, ev, 2, 15000); // (`select` on Apple's systems)
+    int32_t n = pion_tcpio_poller_wait_us(p, ev, 2, 15000);
     CHECK(n == 0 || pion_tcpio_read(s, b, 4, 0, 4) >= 0, "an event with nothing to read: %d", ev[0].events);
     CHECK(pion_tcpio_poller_wait_us(p, ev, 2, 15000) == 0, "again: %d", ev[0].events);
-    CHECK(pion_tcpio_poller_wait(p, ev, 2, 30) == 0, "by poll: %d", ev[0].events);
+    CHECK(pion_tcpio_poller_wait(p, ev, 2, 30) == 0, "with a longer limit: %d", ev[0].events);
     CHECK(peer_send(s, "a", 1) && pion_tcpio_poller_wait_us(p, ev, 2, 5000000) == 1, "data after it");
     CHECK(pion_tcpio_read(s, b, 4, 0, 4) == 1 && b[0] == 'a', "read");
     pion_tcpio_poller_close(p);
@@ -2431,6 +2472,9 @@ int main(int argc, char **argv) {
         {"poller_wake_before_wait", test_poller_wake_before_wait},
         {"poller_idle", test_poller_idle},
         {"poller_wait_us", test_poller_wait_us},
+#if defined(__APPLE__)
+        {"poller_background", test_poller_background},
+#endif
         {"poller_ends_infinite_wait", test_poller_ends_infinite_wait},
         {"poller_wait_us_ends", test_poller_wait_us_ends},
         {"poller_wait_us_longest", test_poller_wait_us_longest},

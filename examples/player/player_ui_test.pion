@@ -141,11 +141,13 @@ test "player UI plays, handles keyboard shortcuts, hides subtitle button when ab
   debug_assert(t.find("1×").is_some(), "speed button shows 1×")
   lg::assert_no_nested_glass(t, label="player_hud")
 
-  // Space pauses & resumes
-  debug_assert(app.handle_key(ui::key_space, 0), "Space handled")
+  // Space is NOT intercepted by handle_arrow_key (so Tab-focused buttons activate on Space),
+  // and pauses/resumes via handle_key_left when no focused control consumes it.
+  debug_assert(!app.handle_arrow_key(ui::key_space, 0), "Space not intercepted by arrow handler")
+  debug_assert(app.handle_key_left(ui::key_space, 0), "Space handled by key_left")
   t.frame(ms=16.0)
   debug_assert(!app.is_playing.get(), "Space paused")
-  debug_assert(app.handle_key(ui::key_space, 0), "Space handled again")
+  debug_assert(app.handle_key_left(ui::key_space, 0), "Space handled again")
   t.frame(ms=16.0)
   debug_assert(app.is_playing.get(), "Space resumed")
 
@@ -234,56 +236,45 @@ test "player UI plays, handles keyboard shortcuts, hides subtitle button when ab
   t.dispose()
 }
 
-test "probe_media excludes attached cover art from has_video" {
-  // Minimal 1x1 valid JPEG bytes for cover art.
+test "probe_media excludes attached cover art from has_video and extracts cover RGBA" {
+  // Minimal 1x1 red PNG bytes for cover art (AAC in M4A, no libmp3lame needed).
   let raw : Array[Int] = [
-    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
-    0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43,
-    0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08, 0x07, 0x07, 0x07, 0x09,
-    0x09, 0x08, 0x0A, 0x0C, 0x14, 0x0D, 0x0C, 0x0B, 0x0B, 0x0C, 0x19, 0x12,
-    0x13, 0x0F, 0x14, 0x1D, 0x1A, 0x1F, 0x1E, 0x1D, 0x1A, 0x1C, 0x1C, 0x20,
-    0x24, 0x2E, 0x27, 0x20, 0x22, 0x2C, 0x23, 0x1C, 0x1C, 0x28, 0x37, 0x29,
-    0x2C, 0x30, 0x31, 0x34, 0x34, 0x34, 0x1F, 0x27, 0x39, 0x3D, 0x38, 0x32,
-    0x3C, 0x2E, 0x33, 0x34, 0x32, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01,
-    0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xC4, 0x00, 0x1F, 0x00, 0x00,
-    0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-    0x09, 0x0A, 0x0B, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F,
-    0x00, 0x7B, 0x94, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xD9,
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
+    0, 0, 0, 0x90, 0x77, 0x53, 0xde, 0, 0, 0, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0, 0, 3,
+    1, 1, 0, 0xc9, 0xfe, 0x92, 0xef, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
   ]
-  let jpeg = Bytes::new(raw.length())
+  let png = Bytes::new(raw.length())
   for i in 0..<raw.length() {
-    jpeg[i] = raw[i].to_byte()
+    png[i] = raw[i].to_byte()
   }
-  let path = "/tmp/player_ui_test_cover_\{ffmpeg_player::mono_us()}.mp3"
+  let path = "/tmp/player_ui_test_cover_\{ffmpeg_player::mono_us()}.m4a"
   let cfg = ffmpeg::WriterConfig::{
     ..ffmpeg::writer_config(),
-    format: "mp3",
     audio: [
       ffmpeg::AudioConfig::{
-        ..ffmpeg::audio_config(44100, 2),
-        encoder: "libmp3lame",
-        bit_rate: 128000L,
+        ..ffmpeg::audio_config(48000, 2),
+        encoder: "aac",
+        bit_rate: 96000L,
       },
     ],
-    metadata: ffmpeg::Metadata::{ ..ffmpeg::metadata(), cover: Some(jpeg) },
+    metadata: ffmpeg::Metadata::{ ..ffmpeg::metadata(), cover: Some(png) },
   }
   let wr = match ffmpeg::Writer::open(path, cfg) {
     Ok(w) => w
-    Err(e) => panic("open cover mp3 writer: \{e.message()}")
+    Err(e) => panic("open cover m4a writer: \{e.message()}")
   }
-  let pcm = Bytes::new(1152 * 4)
+  let pcm = Bytes::new(1024 * 4)
   for _ in 0..<20 {
     let _ = wr.write_audio(pcm)
   }
   match wr.finish() {
     Ok(_) => ()
-    Err(e) => panic("finish cover mp3: \{e.message()}")
+    Err(e) => panic("finish cover m4a: \{e.message()}")
   }
+  let _ = wr.close()
 
   let sink = ffmpeg_player::FakeAudioOut::new(
-    sample_rate = 44100,
+    sample_rate = 48000,
     channels = 2,
     buffer_ms = 200,
     latency_ms = 20,
@@ -293,24 +284,24 @@ test "probe_media excludes attached cover art from has_video" {
     ..ffmpeg_player::player_options(),
     audio_sink: Some(sink),
   }
-  let mut opened_has_video = true
-  let mut opened = false
-  handle_player_cmd(
-    PlayerCmd::OpenFile(path),
-    fn(ev : PlayerEv) -> Unit {
-      match ev {
-        PlayerEv::Opened(p, _label, hv, _subs) => {
-          opened = true
-          opened_has_video = hv
-          p.close()
-        }
-        PlayerEv::OpenFailed(msg) => panic("unexpected OpenFailed: \{msg}")
-      }
-    },
-    opts,
-    false,
+  let app = PlayerApp::new(zh=false)
+  let worker = ui::Worker::inline(fn(cmd : PlayerCmd, emit : (PlayerEv) -> Unit) -> Unit {
+    handle_player_cmd(cmd, emit, opts, false)
+  })
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_player_view(root, app, worker) },
+    w=960.0,
+    h=540.0,
+    theme=lg::ui_theme,
   )
+  let _ = worker.send(PlayerCmd::OpenFile(path))
+  t.frame(ms=16.0)
   let _ = unsafe { test_unlink(path.as_cstr()) }
-  debug_assert(opened, "cover mp3 opened via handle_player_cmd")
-  debug_assert(!opened_has_video, "cover art attached_picture does not set has_video")
+  debug_assert(!app.has_video.get(), "cover art attached_picture does not set has_video")
+  debug_assert(app.has_cover.get(), "cover art decoded and marked has_cover")
+  debug_assert(app.has_frame.get(), "cover art uploaded to video_target")
+  debug_assert(app.hud_visible.get(), "audio with cover keeps HUD visible")
+  app.close()
+  worker.close()
+  t.dispose()
 }

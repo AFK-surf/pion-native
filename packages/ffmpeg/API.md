@@ -671,7 +671,7 @@ Whether this FFmpeg build speaks that protocol, by the name an address begins wi
 pub fn load_openh264(path : String) -> Result[Unit, FfmpegError]
 ```
 
-Loads Cisco's OpenH264 from an absolute path, on Linux with an FFmpeg of `bundled/`; from then on its encoder `libopenh264` works in this process. `InvalidData` when the file is no OpenH264 of the version FFmpeg was built for (2.7), even when another one was loaded before. Loading the same file again is fine; a second OpenH264 is an error, since the encoder would go on using the first. The package neither contains nor downloads it: see `bundled/README.md` for what Cisco's licence asks of a program that does.
+Uses Cisco's own OpenH264, from an absolute path, in place of the one built into the FFmpeg that comes along: that one has no patent licence from Cisco. On Linux only, and before anything was encoded with it; from then on the encoder `libopenh264` is Cisco's in this process. `InvalidData` when the file is no OpenH264 of the version FFmpeg was built for (2.7), even when another one was loaded before. Loading the same file again is fine; a second OpenH264 is an error, since the encoder would go on using the first. The package neither contains nor downloads it: see `bundled/README.md` for what Cisco's licence asks of a program that does.
 
 ### `LogLevel`
 
@@ -1577,7 +1577,9 @@ pub struct VideoConfig {
   pub light : Option[Light]
   /// `yuv420p` and the like. Empty: 4:2:0 where the encoder has it, else its first one.
   pub pixel_format : String
-  /// Bits per second. 0 is the encoder's own default, very low for some (`mpeg4`: 200,000).
+  /// Bits per second. 0 is the encoder's own default, very low for some (`mpeg4`: 200,000). `libopenh264` and
+  /// the encoders of macOS and Windows (`h264_videotoolbox`, `h264_mf`), whose defaults do not go with the size of the
+  /// picture, get a quality or a rate that does.
   pub bit_rate : Int64
   /// The file that `Writer::measure` wrote for the same pictures and configuration: this is then the second of two
   /// passes. Empty: there is one.
@@ -3022,7 +3024,7 @@ The graph names what it takes `[0:v]`, `[1:a:0]` and so on, and what it gives as
 
 A clip starts and ends at the very picture and sample here, whatever its keyframes. Only where its pictures are copied it starts at the keyframe before, with all its streams. `Clip.hide_before_start` then has players begin at the moment asked for, in MP4 and MOV; it is `BadArg` when no stream is copied. Pictures are turned upright, those that are copied only by what the file says; pixels that are not square stay so, and the file says it. A stream that changes its size on the way is scaled to what it began with.
 
-Without a `bit_rate` or an option for the quality the encoder's own default counts. Where that is one fixed small number (`mpeg4`, the encoders of graphics cards), the pictures get a rate that goes with their size and number instead.
+Without a `bit_rate` or an option for the quality the encoder's own default counts. Where that is one fixed small number (`mpeg4`, `libopenh264`, the encoders of systems and graphics cards), the pictures get a rate that goes with their size and number instead.
 
 Everything that can be refused is refused here, before any file is made. Each output goes to a temporary file beside its path; once all are complete they take their places, so an output may replace an input. Two outputs with one path are `BadArg`, and so are formats of many files (`hls`, `dash`).
 

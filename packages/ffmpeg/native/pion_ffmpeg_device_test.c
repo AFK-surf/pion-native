@@ -813,29 +813,26 @@ static void test_refused(void) {
 static atomic_int g_system_open, g_system_gone;
 static int g_system_given;
 static int32_t system_open(const char *format, const char *id, const int64_t *cells, int (*is_over)(void *), void *opaque,
-                           AVCodecParameters *par, AVRational *rate, void **device) {
+                           pion_ffmpeg_raw_t *raw, void **device) {
     CHECK(strcmp(format, "mac-screen") == 0 && strcmp(id, "7") == 0 && cells[PION_FFMPEG_DCFG_X] == 2);
     CHECK(!is_over(opaque));
-    par->codec_type = AVMEDIA_TYPE_VIDEO;
-    par->codec_id = AV_CODEC_ID_RAWVIDEO;
-    par->format = AV_PIX_FMT_BGR0;
-    par->width = 4;
-    par->height = 2;
-    *rate = av_make_q(25, 1);
+    *raw = (pion_ffmpeg_raw_t){.kind = PION_FFMPEG_RAW_BGR0, .width = 4, .height = 2, .rate_num = 50, .rate_den = 2};
     *device = &g_system_given;
     g_system_given = 0;
     atomic_fetch_add(&g_system_open, 1);
     return 0;
 }
-static int system_read(void *device, AVPacket *pkt, int64_t *now) {
+static int32_t system_read(void *device, pion_ffmpeg_piece_t *p) {
     CHECK(device == &g_system_given);
     if (g_system_given == 3) { // it goes away once the test says so: before `open` returns that would be its error
-        return atomic_load(&g_system_gone) ? AVERROR_EOF : AVERROR(EAGAIN);
+        return atomic_load(&g_system_gone) ? PION_FFMPEG_RAW_GONE : PION_FFMPEG_RAW_LATER;
     }
-    CHECK(av_new_packet(pkt, 32) == 0);
-    memset(pkt->data, 50 * ++g_system_given, 32);
-    pkt->pts = INT64_C(5000000000) + g_system_given * 40000; // on our clock, whatever that shows
-    *now = pkt->pts + 1000;
+    p->data = calloc(1, 32 + PION_FFMPEG_RAW_MORE);
+    CHECK(p->data != NULL);
+    p->size = 32;
+    memset(p->data, 50 * ++g_system_given, 32);
+    p->pts_us = INT64_C(5000000000) + g_system_given * 40000; // on our clock, whatever that shows
+    p->now_us = p->pts_us + 1000;
     return 0;
 }
 static void system_close(void *device) {
@@ -851,10 +848,10 @@ static void test_system(void) {
     EQ(pion_ffmpeg_reader_open_devices("mac-screen\0007", 13, d, 1, cfg), PION_FFMPEG_E_BAD_ARG); // at what rate?
     d[PION_FFMPEG_DCFG_FPS] = 25;
     EQ(pion_ffmpeg_reader_open_devices("mac-screen\0007", 13, d, 1, cfg), PION_FFMPEG_E_NO_DEVICES);
-    static const pion_ffmpeg_system_t OTHER = {8, system_open, system_read, system_close};
+    static const pion_ffmpeg_system_t OTHER = {8, system_open, system_read, system_close, sizeof(pion_ffmpeg_raw_t), sizeof(pion_ffmpeg_piece_t)};
     pion_ffmpeg_use_system(&OTHER);
     EQ(pion_ffmpeg_reader_open_devices("mac-screen\0007", 13, d, 1, cfg), PION_FFMPEG_E_NO_DEVICES);
-    static const pion_ffmpeg_system_t SYSTEM = {sizeof(SYSTEM), system_open, system_read, system_close};
+    static const pion_ffmpeg_system_t SYSTEM = {sizeof(SYSTEM), system_open, system_read, system_close, sizeof(pion_ffmpeg_raw_t), sizeof(pion_ffmpeg_piece_t)};
     pion_ffmpeg_use_system(&SYSTEM);
     d[PION_FFMPEG_DCFG_WIDTH] = 8;
     d[PION_FFMPEG_DCFG_HEIGHT] = 2;

@@ -328,6 +328,10 @@ These were tried on `test/smoke.html`:
 | HDR in VP9 | browser | FFmpeg: the pictures of the browser have no format | FFmpeg: those of the browser are 8-bit RGB, with bands |
 | encoding as H.264 | browser | browser | browser; its first try puts pictures out of order, the second, as Baseline, is good |
 
+**Safari** can do all of it. Installing from the package, showing a picture, cutting and exporting were done in Safari 27.2 on a
+Mac. Playing was tried with clicks of the mouse in the WebKit of macOS 27.2.1 and 27.3, which Safari is made of, not in a window of
+Safari itself: about 29 of the 30 pictures a second of the example's 1920x1080 clip, on Macs busy with other work. 4K was not tried there.
+
 No phone or tablet has been tried yet, nor Chrome on Windows.
 
 **How long it takes**: one minute of 1920x1080 at 30 pictures a second (H.264 with AAC) with more saturation, measured once

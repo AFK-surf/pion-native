@@ -41,6 +41,8 @@
 #endif
 #endif
 
+#include "pion_ffmpeg_build.h"
+
 #include <libavcodec/avcodec.h>
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersink.h>
@@ -430,7 +432,7 @@ typedef struct why {
     int own;
     int listens;  // `hear_log` writes down what comes
     int whole;    // the line is over; FFmpeg may log one in pieces
-    char text[240];
+    char text[480]; // with the lines of PION_FFMPEG_ELSEWHERE
 } why_t;
 
 static _Thread_local why_t t_why;
@@ -609,6 +611,19 @@ void pion_ffmpeg_free(void *p) { free(p); }
 static int bsf_why(int32_t code, char *buf, size_t cap); // pion_ffmpeg_bsf.h
 static int32_t no_decoder(enum AVCodecID id);
 static int32_t no_encoder(const char *name, enum AVCodecID id);
+
+// Makes the context of an output: of the container `format`, or if that is empty of the one that the ending of `path` says.
+// A small build lacks some, and FFmpeg answers a bare EINVAL. What it logs has the path, which may be an address with a key.
+static int32_t output_new(AVFormatContext **fmt, const char *format, const char *path) {
+    int rc = avformat_alloc_output_context2(fmt, NULL, format[0] != 0 ? format : NULL, path);
+    if (rc != AVERROR(EINVAL)) {
+        return rc < 0 ? status_of(rc) : 0;
+    }
+    return format[0] != 0
+               ? why_says(rc, "this FFmpeg build writes no container '%s'%s", bsf_name(format).s, PION_FFMPEG_ELSEWHERE)
+               : why_says(rc, "this FFmpeg build writes no container for a file with that ending: name one%s", PION_FFMPEG_ELSEWHERE);
+}
+
 #if !defined(__EMSCRIPTEN__)
 static void describe_refusal(int32_t code, char *buf, size_t cap);
 
@@ -732,6 +747,8 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
 static int is_text(const char *s, int64_t len) {
     return s != NULL && len >= 0 && len <= INT32_MAX && memchr(s, 0, (size_t)len + 1u) == s + len;
 }
+
+void PION_FFMPEG_SAME_BUILD(void) {} // pion_ffmpeg_build.h
 
 int32_t pion_ffmpeg_has_codec(const char *name, int64_t len, int32_t encoder) {
     if (!is_text(name, len)) {
@@ -1928,6 +1945,9 @@ static void hear_tee(net_t *n, const char *format, va_list args) {
     va_end(again);
 }
 
+static int may_open(const net_t *n, uint32_t id);
+static int knows_protocol(const char *name);
+
 // Where FFmpeg refuses by itself it says why only in its log.
 static void hear_refusal(const char *format, va_list args) {
     if (strncmp(format, "Protocol '%s' not on whitelist", 30) == 0) {
@@ -1936,6 +1956,15 @@ static void hear_refusal(const char *format, va_list args) {
         const char *name = va_arg(again, const char *);
         va_end(again);
         net_fail(t_net, scheme_named(name, strlen(name)), PION_FFMPEG_E_NET_NOT_ALLOWED);
+    } else if (strncmp(format, "Error when loading first segment '%s'", 37) == 0) {
+        // HLS never comes to the list with a protocol that this build has not got.
+        va_list again;
+        va_copy(again, args);
+        uint32_t id = scheme_of(va_arg(again, const char *));
+        va_end(again);
+        if (id != 0 && !knows_protocol(SCHEMES[id].name)) {
+            net_fail(t_net, id, may_open(t_net, id) ? PION_FFMPEG_E_NET_NO_PROTOCOL : PION_FFMPEG_E_NET_NOT_ALLOWED);
+        }
     } else if (strncmp(format, "Format not on whitelist", 23) == 0) {
         net_fail(t_net, 0, PION_FFMPEG_E_NET_UNGUARDED);
     } else if (t_net->n_outputs != 0) {
@@ -2331,9 +2360,11 @@ static void describe_refusal(int32_t code, char *buf, size_t cap) {
                    "tls_verify=0, or play it with ffmpeg_stream",
                    cap);
     } else if (code == PION_FFMPEG_E_NET_NO_PROTOCOL) {
-        snprintf(buf, cap, "this FFmpeg build has no protocol \"%s\"", name);
+        snprintf(buf, cap, "this FFmpeg build has no protocol \"%s\"%s", name, PION_FFMPEG_ELSEWHERE);
     } else {
-        snprintf(buf, cap, "the protocol \"%s\" is not on the list of those allowed", name);
+        int has = t_told == 0 || knows_protocol(name);
+        snprintf(buf, cap, "the protocol \"%s\" is not on the list of those allowed%s%s", name,
+                 has ? "" : ", and this FFmpeg build has not got it", has ? "" : PION_FFMPEG_ELSEWHERE);
     }
 }
 
@@ -3220,6 +3251,19 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
         return status_of(rc);
     }
     r->start_us = r->fmt->start_time == AV_NOPTS_VALUE ? 0 : r->fmt->start_time;
+    // Of H.264 that does not say how far its pictures are out of order FFmpeg looks at seven before it knows when they
+    // start. With one a second it gives up earlier, and takes the start of the subtitles for theirs and the file's. The
+    // index of a Matroska file has the right one: it says when a picture is shown, unlike those of other formats.
+    for (unsigned i = 0; strncmp(r->fmt->iformat->name, "matroska", 8) == 0 && i < r->fmt->nb_streams; i++) {
+        AVStream *st = r->fmt->streams[i];
+        const AVIndexEntry *first = st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && st->start_time != AV_NOPTS_VALUE
+                                        ? avformat_index_get_entry(st, 0)
+                                        : NULL;
+        if (first != NULL && first->timestamp != AV_NOPTS_VALUE && first->timestamp < st->start_time) {
+            st->start_time = first->timestamp;
+            r->start_us = FFMIN(r->start_us, near_us(first->timestamp, st->time_base));
+        }
+    }
     if (clamp_us(r->start_us) != r->start_us) {
         return AVERROR_INVALIDDATA;
     }
@@ -5803,6 +5847,33 @@ static enum AVSampleFormat pick_sample_format(const AVCodecContext *ctx, const A
     return *list;
 }
 
+// FFmpeg makes H.264 the usual codec of these only when it is built with x264, else MPEG-4 of 1999, which browsers do not
+// play. A build of ours has no x264 but other encoders for H.264. The system's stays as its `ffmpeg` command has it.
+static enum AVCodecID or_h264(const AVOutputFormat *of, enum AVCodecID id) {
+#if defined(PION_FFMPEG_BUILD)
+    if (id == AV_CODEC_ID_MPEG4 && av_match_name(of->name, "mov,mp4,psp,matroska") && avcodec_find_encoder(AV_CODEC_ID_H264) != NULL) {
+        return AV_CODEC_ID_H264;
+    }
+#else
+    (void)of;
+#endif
+    return id;
+}
+
+// The usual sound of Matroska is AC-3 without libvorbis, and a small build of ours encodes neither. Where the usual codec
+// has no encoder but the container takes AAC, it is AAC. The system's stays as its `ffmpeg` command has it.
+static enum AVCodecID or_aac(const AVOutputFormat *of, enum AVCodecID id) {
+#if defined(PION_FFMPEG_BUILD)
+    if (id != AV_CODEC_ID_NONE && avcodec_find_encoder(id) == NULL && avcodec_find_encoder(AV_CODEC_ID_AAC) != NULL &&
+        avformat_query_codec(of, AV_CODEC_ID_AAC, FF_COMPLIANCE_NORMAL) == 1) {
+        return AV_CODEC_ID_AAC;
+    }
+#else
+    (void)of;
+#endif
+    return id;
+}
+
 // The codec a container usually holds. `segment` has none of its own: it is that of its pieces.
 static enum AVCodecID usual_codec(const AVFormatContext *fmt, enum AVMediaType type) {
     const AVOutputFormat *of = fmt->oformat;
@@ -5811,9 +5882,47 @@ static enum AVCodecID usual_codec(const AVFormatContext *fmt, enum AVMediaType t
         const AVOutputFormat *piece = av_opt_get(fmt->priv_data, "segment_format", 0, &named) >= 0 && named != NULL
                                           ? av_guess_format((const char *)named, NULL, NULL) : NULL;
         av_free(named);
-        return av_guess_codec(piece != NULL ? piece : of, NULL, piece != NULL ? NULL : fmt->url, NULL, type);
+        enum AVCodecID id = av_guess_codec(piece != NULL ? piece : of, NULL, piece != NULL ? NULL : fmt->url, NULL, type);
+        piece = piece != NULL ? piece : av_guess_format(NULL, fmt->url, NULL);
+        piece = piece != NULL ? piece : of;
+        return type == AVMEDIA_TYPE_VIDEO ? or_h264(piece, id) : or_aac(piece, id);
     }
-    return type == AVMEDIA_TYPE_VIDEO ? of->video_codec : of->audio_codec;
+    return type == AVMEDIA_TYPE_VIDEO ? or_h264(of, of->video_codec) : or_aac(of, of->audio_codec);
+}
+
+#if defined(PION_FFMPEG_BUILD) && defined(_WIN32)
+// Whether Media Foundation encodes H.264 here. Windows Server and the N editions come without that, and only opening it
+// tells. Asked once, since it takes a while; two threads that ask at the same time hear the same.
+static int has_h264_mf(const AVCodec *codec) {
+    static _Atomic int known; // 0: not asked yet, 1: no, 2: yes
+    int now = known;
+    if (now == 0) {
+        AVCodecContext *c = avcodec_alloc_context3(codec);
+        if (c == NULL) {
+            return 0;
+        }
+        c->width = 640;
+        c->height = 480;
+        c->pix_fmt = AV_PIX_FMT_NV12;
+        c->time_base = (AVRational){1, 25};
+        c->framerate = (AVRational){25, 1};
+        c->bit_rate = 1000000;
+        now = known = avcodec_open2(c, codec, NULL) < 0 ? 1 : 2;
+        avcodec_free_context(&c);
+    }
+    return now == 2;
+}
+#endif
+
+// The encoder for a codec when nobody names one: the first that FFmpeg has.
+static const AVCodec *usual_encoder(enum AVCodecID id) {
+    const AVCodec *codec = avcodec_find_encoder(id);
+#if defined(PION_FFMPEG_BUILD) && defined(_WIN32)
+    // Our build has OpenH264 for a Windows without an encoder of its own, and there FFmpeg would always take it.
+    const AVCodec *own = codec != NULL && strcmp(codec->name, "libopenh264") == 0 ? avcodec_find_encoder_by_name("h264_mf") : NULL;
+    codec = own != NULL && has_h264_mf(own) ? own : codec;
+#endif
+    return codec;
 }
 
 // Allocates the context of the named encoder, or of the container's own choice.
@@ -5826,7 +5935,7 @@ static int32_t new_encoder(writer_t *w, encoder_t *e, enum AVMediaType type, con
             return PION_FFMPEG_E_BAD_ARG;
         }
     } else if (fallback != AV_CODEC_ID_NONE) {
-        codec = avcodec_find_encoder(fallback);
+        codec = usual_encoder(fallback);
     }
     if (codec == NULL) {
         return no_encoder(name, fallback);
@@ -6244,6 +6353,81 @@ static int32_t say_light(encoder_t *e, const int64_t *light, int in_pictures) {
     return status_of(rc);
 }
 
+// How many bits a second a picture of that size and rate deserves, for encoders whose own default is one number for all
+// of them.
+static int64_t usual_bits(const AVCodec *codec, int width, int height, AVRational rate) {
+    const AVCodecDescriptor *d = avcodec_descriptor_get(codec->id);
+    double fps = rate.num > 0 && rate.den > 0 ? av_q2d(rate) : 25;
+    double much = pow((double)width * height / (1920.0 * 1080.0), 0.75) * pow(fps / 30, 0.75);
+    double each = d != NULL && (d->props & AV_CODEC_PROP_INTRA_ONLY) != 0 ? 60e6
+                  : strcmp(codec->name, "libopenh264") == 0 || strcmp(codec->name, "h264_mf") == 0 ? 20e6
+                  : strcmp(codec->name, "h264_videotoolbox") == 0         ? 14e6
+                  : codec->id == AV_CODEC_ID_H264                         ? 8e6
+                  : codec->id == AV_CODEC_ID_HEVC || codec->id == AV_CODEC_ID_AV1 || codec->id == AV_CODEC_ID_VP9 ? 5e6
+                                                                          : 14e6;
+    return (int64_t)FFMIN(FFMAX(each * much, 200e3), 1e9);
+}
+
+// The same as a setting. OpenH264 needs more bits than others for a film with much going on, so it may take them, and is
+// held back where a film needs few: no finer than this, which is about where x264's defaults end up there.
+static void set_usual_rate(AVCodecContext *c, const AVCodec *codec, int width, int height, AVRational rate) {
+    c->bit_rate = usual_bits(codec, width, height, rate);
+    if (strcmp(codec->name, "libopenh264") == 0) {
+        c->qmin = 24;
+    } else if (strcmp(codec->name, "h264_mf") == 0) {
+        // Whatever rate it is told it fills, with easy films too, and hard ones need more. So by how good it looks; the
+        // rate is for an encoder of the graphics card that knows no such thing.
+        (void)av_opt_set(c->priv_data, "rate_control", "quality", 0);
+        (void)av_opt_set_int(c->priv_data, "quality", 65, 0);
+#if defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__)
+    } else if (strcmp(codec->name, "h264_videotoolbox") == 0 || strcmp(codec->name, "hevc_videotoolbox") == 0) {
+        // The same here. Only Macs with Apple's own processor can, says FFmpeg; the others get the rate.
+        c->flags |= AV_CODEC_FLAG_QSCALE;
+        c->global_quality = 65 * FF_QP2LAMBDA;
+#endif
+    }
+}
+
+// OpenH264 takes 2 Mbit/s for every size when nobody says anything, and the encoders of Windows and macOS get 200 kbit/s
+// from FFmpeg.
+static int is_blind(const AVCodec *codec) {
+    static const char *const BLIND[] = {"libopenh264", "h264_mf", "hevc_mf", "h264_videotoolbox", "hevc_videotoolbox"};
+    for (size_t i = 0; i < sizeof(BLIND) / sizeof(BLIND[0]); i++) {
+        if (strcmp(codec->name, BLIND[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// By itself OpenH264 makes one keyframe for a film without cuts, so that no player can go to a place in it, and codes the
+// numbers in the way for the simplest decoders, which takes a tenth more. As x264 does it: at least every 250 pictures,
+// and High.
+static void set_openh264(AVCodecContext *c, const AVDictionary *said) {
+    c->gop_size = av_dict_get(said, "g", NULL, 0) == NULL ? 250 : c->gop_size;
+    if (av_dict_get(said, "profile", NULL, 0) == NULL && av_dict_get(said, "coder", NULL, 0) == NULL) {
+        c->profile = 100; // FFmpeg renamed the constant in 6.1
+    }
+}
+
+// Whether the caller, or the encoder's own default, already says how good the pictures get.
+static int is_quality_said(const AVCodec *codec, const AVCodecContext *c, const AVDictionary *options) {
+    static const char *const SAY[] = {"b", "q", "qscale", "global_quality", "crf", "cq", "qp", "cqp", "rc", "qmin", "qmax", "quality",
+                                      "rc_mode", "x264-params", "x265-params", "svtav1-params", "aom-params", "constant_bit_rate",
+                                      "rate_control"};
+    const AVCodecDescriptor *d = avcodec_descriptor_get(codec->id);
+    int constant = c->bit_rate == 200000 || is_blind(codec) || strstr(codec->name, "_nvenc") != NULL;
+    if (!constant || d == NULL || (d->props & AV_CODEC_PROP_LOSSY) == 0) {
+        return 1;
+    }
+    for (size_t i = 0; i < sizeof(SAY) / sizeof(SAY[0]); i++) {
+        if (av_dict_get(options, SAY[i], NULL, 0) != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // `stats`: the file of the statistics, with two passes.
 static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, const char *pixel_format,
                           const char *options, const char *stats) {
@@ -6313,6 +6497,25 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     c->thread_count = (int)cfg[PION_FFMPEG_WCFG_THREADS];
     if (cfg[PION_FFMPEG_WCFG_VBITRATE] > 0) {
         c->bit_rate = cfg[PION_FFMPEG_WCFG_VBITRATE];
+    } else if (is_blind(codec)) {
+        AVDictionary *said = NULL;
+        st = parse_options(options, &said);
+        if (st == 0 && !is_quality_said(codec, c, said)) {
+            set_usual_rate(c, codec, c->width, c->height, c->framerate);
+        }
+        av_dict_free(&said);
+        if (st != 0) {
+            return st;
+        }
+    }
+    if (strcmp(codec->name, "libopenh264") == 0) {
+        AVDictionary *said = NULL;
+        st = parse_options(options, &said);
+        set_openh264(c, said);
+        av_dict_free(&said);
+        if (st != 0) {
+            return st;
+        }
     }
     int full = 0;
     enum AVPixelFormat plain = plain_format(format, &full);
@@ -6974,9 +7177,9 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
         format = SCHEMES[scheme_of(url)].format;
     }
 #endif
-    int rc = avformat_alloc_output_context2(&w->fmt, NULL, format[0] != 0 ? format : NULL, url);
+    int32_t rc = output_new(&w->fmt, format, url);
     if (rc < 0) {
-        return status_of(rc);
+        return rc;
     }
     if (w->in_memory && ((w->fmt->oformat->flags & AVFMT_NOFILE) != 0 || cfg[PION_FFMPEG_WCFG_INDEX_FIRST] != 0)) {
         return PION_FFMPEG_E_BAD_ARG;
@@ -8131,7 +8334,8 @@ static int32_t new_filter(AVFilterGraph *graph, char *name, const char *args, co
                      : why_says(PION_FFMPEG_E_NO_FILTER, "no filter has the name '%s'", bsf_name(name).s);
     }
     if (filter == NULL) {
-        return why_says(PION_FFMPEG_E_NO_FILTER, "this FFmpeg build has no filter %s", bsf_name(name).s);
+        return why_says(PION_FFMPEG_E_NO_FILTER, "this FFmpeg build has no filter %s%s", bsf_name(name).s,
+                        PION_FFMPEG_ELSEWHERE);
     }
     AVDictionary *dict = NULL;
     int32_t st = parse_filter_options(filter, args, files, &dict);
@@ -10740,9 +10944,9 @@ static int64_t remux_new(const char *path, struct outlet *o, const char *format,
     int64_t h = PION_FFMPEG_E_NOMEM;
     m->like = avformat_alloc_context();
     if ((path == NULL || (m->path != NULL && m->temp != NULL)) && m->pkt != NULL && m->like != NULL) {
-        int rc = avformat_alloc_output_context2(&m->fmt, NULL, format_len != 0 ? format : NULL, path);
+        int32_t rc = output_new(&m->fmt, format_len != 0 ? format : "", path);
         if (rc < 0) {
-            h = status_of(rc);
+            h = rc;
         } else if ((m->fmt->oformat->flags & AVFMT_NOFILE) != 0) {
             h = PION_FFMPEG_E_BAD_ARG; // it makes files of its own, or none
         } else if ((flags & PION_FFMPEG_INDEX_FIRST) != 0 && !is_mp4(m->fmt->oformat)) {

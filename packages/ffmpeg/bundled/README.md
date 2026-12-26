@@ -1,16 +1,16 @@
-# A program's own FFmpeg
+# The FFmpeg that comes along
 
-Builds of FFmpeg 9.0.3 that a program ships, so that its users install nothing. They are shared libraries under LGPL 2.1 or later, those with `-text` under LGPL 3 ([why](#text-and-subtitles)): no GPL or nonfree part, no network, no devices, no programs. `ffmpeg::license()` returns `LGPL version 2.1 or later`.
+Builds of FFmpeg 9.0.3 that a program ships, so that its users install nothing. On Linux, macOS and Windows a program gets one of them without saying anything. They are shared libraries under LGPL 2.1 or later, those with `-text` under LGPL 3 ([why](#text-and-subtitles)): no GPL or nonfree part, no devices, no programs. `ffmpeg::license()` returns `LGPL version 2.1 or later`.
 
 ## Use
 
-```sh
-sh bundled/fetch.sh windows-x86_64 slim ffmpeg-libs   # checked against the SHA-256 in prebuilt.tsv
-```
+| Target of `pionc` | A program that says nothing | `prebuilt = "slim"` |
+| --- | --- | --- |
+| Linux x86_64, arm64 (glibc 2.31 or later); macOS arm64, x86_64 (11 or later); Windows x86_64 | `full` | `slim` |
 
-`prebuilt.tsv` names the archives that are published. So far that is `windows-x86_64 slim` alone, in a prerelease made for this repository's CI, which may be removed again. Its `licenses/` are complete, those of the MinGW-w64 and GCC runtime included, parts of which are in the DLLs. Build any other as below and name it with `FFMPEG_ARCHIVE=<archive>`.
+`pionc` downloads the archive, compares it with the SHA-256 in [`pion.toml`](../pion.toml), and puts the libraries beside the program and the licences into `licenses/ffmpeg/`. `prebuilt.tsv` lists the same archives, with the commit and the compiler they were built with.
 
-Then in the program's own `pion.toml` (a whole one: [`e2e/bundled/pion.toml`](../e2e/bundled/pion.toml)):
+For iOS, Android and the other flavours below, or a build of your own, build it as [described](#build) and unpack it with `FFMPEG_ARCHIVE=<archive> sh bundled/fetch.sh <target> <flavour> ffmpeg-libs`. Then in the program's own `pion.toml` (a whole one: [`e2e/bundled/pion.toml`](../e2e/bundled/pion.toml)):
 
 ```toml
 [link.linux]
@@ -18,10 +18,11 @@ search_paths = ["ffmpeg-libs/lib"]
 rpaths = ["$ORIGIN/lib"]            # macOS: "@executable_path/lib"
 
 [link.dep.ffmpeg]
+prebuilt = "none"                   # not the one that comes along
 cc_flags = ["-Iffmpeg-libs/include"]
 ```
 
-and copy the libraries next to the program, into the directory that `rpaths` names. On Windows the DLLs go beside the `.exe`; on Android into `jniLibs/arm64-v8a`; on iOS each `.framework` is embedded and signed with the app. Without these lines the package links the system's FFmpeg as before.
+and copy the libraries next to the program, into the directory that `rpaths` names. On Windows the DLLs go beside the `.exe`; on Android into `jniLibs/arm64-v8a`; on iOS each `.framework` is embedded and signed with the app. With `prebuilt = "none"` alone the package links the system's FFmpeg.
 
 **Check before a release which libraries the program really uses**: `otool -L <program>` on macOS has to show all six under `@rpath`, `ldd <program>` on Linux in the program's own directory. The compiler searches the `search_paths` of dependencies before the program's, so a package that names a system directory there makes the program link the FFmpeg in it. The packages of this repository do not; another one may. If its FFmpeg has another major version than the headers, every open fails with `Other(ffmpeg::LIBRARY_VERSION)` and `message` says which library it is; one of the same major version goes unnoticed.
 
@@ -33,19 +34,20 @@ and copy the libraries next to the program, into the directory that `rpaths` nam
 | Encoders without hardware | FFmpeg's own, AV1 (SVT-AV1), VP8 / VP9 (libvpx), Opus (libopus), MP3 (LAME) | MPEG-4, MPEG-2, FFV1, raw pictures, AAC, MP2, FLAC, PCM, images, subtitles |
 | Files | all | mp4, m4a, mov, 3gp, mkv, mka, webm, ts, mp3, aac, wav, flac, ogg, gif, avi, images, subtitles (srt, ass, vtt, sup, idx), raw H.264, H.265, pictures and PCM; written only: DASH, segments |
 | Filters | all that LGPL allows | about 110 common ones |
+| Addresses (`open_url`) | `http`, `rtmp`, `rtsp`, `tcp`, `udp` and what FFmpeg has built in; with TLS (`https`, `rtmps`) on macOS, iOS and Windows, by the system's own; not on Linux and Android. No SRT, no RIST | `http`, `tcp`, `udp`, and `https` where `full` has it. No RTSP, no RTMP (which needs FLV) and no `tee` |
 
 `slim-av1` is `slim` with the AV1 encoder of `full`; see [AV1](#av1). All of them decode AV1.
 
 Neither can write text into pictures. `full-text` and `slim-text` can, and are the same otherwise; see [Text and subtitles](#text-and-subtitles).
 
-FFmpeg has no H.264 or H.265 encoder of its own, and the usual ones are GPL. The system's encoder does it instead:
+FFmpeg has no H.264 or H.265 encoder of its own, and the usual ones are GPL. These do it instead:
 
 | System | Encoder |
 | --- | --- |
 | macOS, iOS | `h264_videotoolbox`, `hevc_videotoolbox` |
-| Windows | `h264_mf`, `hevc_mf` |
+| Windows | `h264_mf`, `hevc_mf`; `libopenh264` where Windows has no H.264 encoder, as on Windows Server without Media Foundation and the N editions |
 | Android | `h264_mediacodec`, `hevc_mediacodec` |
-| Linux | `h264_vaapi`, `hevc_vaapi`, where the machine has libva, a driver and a device for it (not tried on one yet) |
+| Linux | `libopenh264` (H.264 only). By name also `h264_vaapi`, `hevc_vaapi`, where the machine has libva, a driver and a device for it (not tried on one yet) |
 
 `has_encoder` says whether a build contains an encoder, not whether this machine can run it: only `Writer::create` tells. On Android it can also fail on a machine that is too busy: the system gives a codec 1.5 s for each step of its start, and ends it after that.
 
@@ -53,7 +55,7 @@ How far each target is proven:
 
 | Target | |
 | --- | --- |
-| Linux x86_64 | the package's C and Pion tests, and the example in a container without FFmpeg; `libopenh264` with Cisco's library |
+| Linux x86_64 | the package's C and Pion tests, and the example in a container without FFmpeg, encoding H.264 with the `libopenh264` in it, and with Cisco's in its place |
 | macOS arm64 | the same tests, and the example encoding H.264 with VideoToolbox |
 | macOS x86_64 | the C tests and the example under Rosetta; not on an Intel Mac |
 | iOS simulator arm64 (iOS 27) | the C tests and the example, encoding H.264 with VideoToolbox |
@@ -65,7 +67,7 @@ How far each target is proven:
 | AV1 encoding (`full`, `slim-av1`) | Linux x86_64, macOS arm64: the C tests with both. Windows x86_64: the same under wine. macOS x86_64: the same under Rosetta. iOS, Android, Linux arm64: `full` built; not run |
 | VAAPI encoding | not verified on a device; copying pictures to one and back is tested with a mock libva, as before 2.21 (Debian 12, Ubuntu 24.04) and newer |
 
-libva is loaded when it is first used, so a Linux program starts without it. `libopenh264` is there for Linux machines without such a device; see below. The Linux libraries need glibc 2.31 or later.
+libva is loaded when it is first used, so a Linux program starts without it. The Linux libraries need glibc 2.31 or later.
 
 ### AV1
 
@@ -181,16 +183,20 @@ FFmpeg's configure counts none of them as GPL or nonfree, nor asks for LGPL 3 be
 
 FreeType's licence asks for one thing more, that the program's documentation names it: "Portions of this software are copyright © 2026 The FreeType Project (https://freetype.org). All rights reserved." For this condition FreeType itself and the FSF call the licence compatible with GPL 3, but not with GPL 2. LGPL 2.1 forbids further restrictions in words like those of GPL 2, so read strictly it does not go together with FreeType's licence either. FFmpeg and FriBidi are under LGPL 2.1 *or later*, so **the `-text` builds are passed on under LGPL 3**: their `licenses/` contain its text and that of GPL 3, which it adds to, and `SOURCE.txt` says so. That is our reading, not legal advice: have it checked before you sell a program with them.
 
-### OpenH264 on Linux
+### OpenH264
 
-Cisco pays the H.264 patent fees for its own binary of OpenH264, on terms ([text](https://www.openh264.org/BINARY_LICENSE.txt)) that forbid shipping it with a program. So this package neither contains nor downloads it. A program that wants it calls `ffmpeg::load_openh264("/absolute/path/libopenh264-2.7.0-linux64.8.so")` once and then uses the encoder `libopenh264`. The version has to be 2.7, and a process can load only one such file. The program has to:
+The builds for Linux and Windows contain [OpenH264](https://github.com/cisco/openh264) 2.7.0, built here from Cisco's source, which is under the BSD licence (`licenses/openh264.txt`). It adds 0.7 MB to `avcodec`. At the same quality its files are one and a half times to twice as large as x264's, so a film gets more bits by default ([measured](../README.md#h264-without-x264)).
+
+**It comes without Cisco's patent licence.** Cisco pays the H.264 patent fees for the binary that Cisco itself hands out, and for no other. For the one in here whoever publishes the program is responsible.
+
+A program that would rather use Cisco's calls `ffmpeg::load_openh264("/absolute/path/libopenh264-2.7.0-linux64.8.so")` once, on Linux, before it encodes; `libopenh264` is that one from then on. The version has to be 2.7, and a process can load only one such file. Cisco's terms ([text](https://www.openh264.org/BINARY_LICENSE.txt)) forbid shipping it with a program, so this package neither contains nor downloads it, and the program has to:
 
 1. have the user's machine download the binary from Cisco, separately from the program;
 2. let the user switch its use on and off;
 3. show "OpenH264 Video Codec provided by Cisco Systems, Inc." where that switch is;
 4. reproduce the text of Cisco's licence, with these conditions, where it shows licences.
 
-Cisco's patent licence covers personal use and other unpaid use only. OpenH264 built from source is under the BSD licence, without the patent licence.
+Cisco's patent licence covers personal use and other unpaid use only.
 
 ## Build
 
@@ -218,4 +224,4 @@ The licence is LGPL 2.1 ([text](https://www.gnu.org/licenses/old-licenses/lgpl-2
 
 ### Patents (not legal advice)
 
-These licences grant no third party's patents. H.264, H.265 and AAC are covered by patent pools in some countries, decoding included, and using the system's encoder is no promise of a licence. Have commercial distribution checked.
+These licences grant no third party's patents. H.264, H.265 and AAC are covered by patent pools in some countries, decoding included, and using the system's encoder is no promise of a licence. The OpenH264 in the builds for Linux and Windows was compiled here, so [Cisco's patent licence does not cover it](#openh264): whoever publishes the program is responsible. Have commercial distribution checked.

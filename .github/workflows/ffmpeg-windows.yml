@@ -1,4 +1,5 @@
-# Encodes H.264 through Media Foundation with the slim Windows FFmpeg that bundled/prebuilt.tsv names. It is not
+# Encodes H.264 through Media Foundation with the slim Windows FFmpeg that bundled/prebuilt.tsv names, the one a
+# program gets with `prebuilt = "slim"`. It is not
 # built here: that takes longer than a job may. That one has no libavdevice, so the screen is read with the build of
 # FFmpeg that its download page names for Windows, on the desktop that GitHub's machines have. The screen of macOS is
 # read here too, with Homebrew's FFmpeg, which takes too long to install for the macOS job of ci.yml.

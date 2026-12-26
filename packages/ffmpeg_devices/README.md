@@ -33,11 +33,11 @@ Records cameras, microphones and the screen under Linux, Windows and macOS. [`ff
 - A screen of Wayland: that is `Unsupported`, never a black picture
 - iOS, Android and the browser
 - Fast recording under Windows: see [How fast](#how-fast)
-- Under Linux and Windows, the slim FFmpeg builds of [`bundled/`](../ffmpeg/bundled/README.md), which have no `libavdevice`. macOS does not need it
+- Under Linux and Windows, the FFmpeg that `ffmpeg` brings along, which has no `libavdevice`: there it takes the system's ([step 3](#start)). macOS does not need it
 
 ## Start
 
-1. Install [Pion](https://github.com/AFK-surf/pion) and FFmpeg's libraries. Debian, Ubuntu: `apt install libavdevice-dev libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`. Windows: MSYS2's `mingw-w64-ucrt-x86_64-ffmpeg`, or another build that has `avdevice`. macOS: `brew install ffmpeg`. More on that, and on shipping it: [Installing and licence](../ffmpeg/README.md#installing-and-licence).
+1. Install [Pion](https://github.com/AFK-surf/pion), and on Linux and Windows FFmpeg's libraries. Debian, Ubuntu: `apt install libavdevice-dev libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`. Windows: MSYS2's `mingw-w64-ucrt-x86_64-ffmpeg`, or another build that has `avdevice`. macOS: nothing more. More on that, and on shipping it: [Installing and licence](../ffmpeg/README.md#installing-and-licence).
 
 2. Make a project and add both packages. They are not in the default index, so say where they are:
 
@@ -48,11 +48,17 @@ Records cameras, microphones and the screen under Linux, Windows and macOS. [`ff
    pionc add ffmpeg_devices --registry https://github.com/AFK-surf/pion-native.git
    ```
 
-3. Allow their C code, at the end of `pion.toml`. Without it every build ends with `E_EXTERNAL_NATIVE_DENIED`:
+3. Allow their C code, at the end of `pion.toml`; without it every build ends with `E_EXTERNAL_NATIVE_DENIED`. The rest has Linux and Windows use the system's FFmpeg; without it the program does not link there:
 
    ```toml
    [native]
    allow_deps = ["ffmpeg", "ffmpeg_devices"]
+
+   [link.dep.ffmpeg.linux]
+   prebuilt = "none"
+
+   [link.dep.ffmpeg.windows]
+   prebuilt = "none"
    ```
 
 4. Put this into `src/main.pion`. It records the screen and the microphone into `screen.mp4` for 10 seconds:

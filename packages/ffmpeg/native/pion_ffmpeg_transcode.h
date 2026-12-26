@@ -1938,22 +1938,6 @@ static int32_t tc_blocks(tc_lane_t *l, AVFrame *f) {
     return st;
 }
 
-// How many bits a second a picture of that size and rate deserves, for encoders whose own default is a constant that
-// was meant for 1998. 0 = the encoder knows better itself.
-static int64_t usual_bits(const tc_lane_t *l, const AVFrame *f) {
-    if (l->type != AVMEDIA_TYPE_VIDEO || l->e.in_rate == 0) { // `in_rate`: `prepare_lane` found nothing said
-        return 0;
-    }
-    const AVCodecDescriptor *d = avcodec_descriptor_get(l->codec->id);
-    double fps = l->fps.num > 0 && l->fps.den > 0 ? av_q2d(l->fps) : 25;
-    double much = pow((double)f->width * f->height / (1920.0 * 1080.0), 0.75) * pow(fps / 30, 0.75);
-    double each = d != NULL && (d->props & AV_CODEC_PROP_INTRA_ONLY) != 0 ? 60e6
-                  : l->codec->id == AV_CODEC_ID_H264                      ? 8e6
-                  : l->codec->id == AV_CODEC_ID_HEVC || l->codec->id == AV_CODEC_ID_AV1 || l->codec->id == AV_CODEC_ID_VP9 ? 5e6
-                                                                          : 14e6;
-    return (int64_t)FFMIN(FFMAX(each * much, 200e3), 1e9);
-}
-
 // What the first frame says of the film goes into the encoder, and into the container beside it.
 static int32_t open_lane(tc_lane_t *l, const AVFrame *f, int bits) {
     tc_output_t *o = l->out;
@@ -2025,8 +2009,8 @@ static int32_t open_lane(tc_lane_t *l, const AVFrame *f, int bits) {
     if (st == 0 && o->stats != NULL && l->type == AVMEDIA_TYPE_VIDEO) {
         st = set_pass(e, l->codec, (int)o->cfg[PION_FFMPEG_WCFG_PASS], o->w->measured != NULL ? o->temp : o->stats, &more);
     }
-    if (st == 0 && c->bit_rate == 0) {
-        c->bit_rate = usual_bits(l, f);
+    if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO && e->in_rate != 0) { // `prepare_lane` found nothing said
+        set_usual_rate(c, l->codec, f->width, f->height, l->fps);
     }
     st = st == 0 ? open_encoder(o->w->fmt->oformat, e, l->codec, "", more) : st;
     av_dict_free(&more);
@@ -2887,23 +2871,6 @@ static int32_t read_graph(transcode_t *t, const char *text, AVFilterInOut **outs
     return st;
 }
 
-// Whether the caller, or the encoder's own default, already says how good the pictures get.
-static int is_quality_said(const tc_lane_t *l, const AVDictionary *options) {
-    static const char *const SAY[] = {"b", "q", "qscale", "global_quality", "crf", "cq", "qp", "cqp", "rc", "qmin", "qmax", "quality",
-                                      "rc_mode", "x264-params", "x265-params", "svtav1-params", "aom-params", "constant_bit_rate"};
-    const AVCodecDescriptor *d = avcodec_descriptor_get(l->codec->id);
-    int constant = l->e.ctx->bit_rate == 200000 || strstr(l->codec->name, "_nvenc") != NULL;
-    if (!constant || d == NULL || (d->props & AV_CODEC_PROP_LOSSY) == 0) {
-        return 1;
-    }
-    for (size_t i = 0; i < COUNT(SAY); i++) {
-        if (av_dict_get(options, SAY[i], NULL, 0) != NULL) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 // The time a clip starts at goes into the timecode as well.
 static int move_clock(tc_lane_t *l) {
     const tc_stream_t *from = &l->out->t->streams[l->from];
@@ -2934,12 +2901,15 @@ static int32_t prepare_lane(tc_lane_t *l, const char *name, const char *options,
     AVDictionary *dict = NULL;
     c->thread_count = (int)o->cfg[PION_FFMPEG_WCFG_THREADS];
     st = parse_options(options, &dict);
-    int said = st == 0 && (bits > 0 || is_quality_said(l, dict));
+    int said = st == 0 && (bits > 0 || is_quality_said(l->codec, c, dict));
     const AVDictionaryEntry *list = av_dict_get(dict, "x265-params", NULL, AV_DICT_MATCH_CASE);
     if (st == 0 && (list != NULL || is_svt(l->codec))) { // for `set_pass`, and for `is_list_wrong`, which tries without the list
         int rc = list != NULL ? av_dict_set(&l->late, list->key, list->value, 0) : av_dict_copy(&l->late, dict, 0);
         rc = rc >= 0 && bits > 0 ? av_dict_set(&l->late, "b", NULL, 0) : rc;
         st = rc < 0 ? status_of(rc) : 0;
+    }
+    if (strcmp(l->codec->name, "libopenh264") == 0) {
+        set_openh264(c, dict); // what `dict` says itself comes after it
     }
     if (st == 0) {
         int rc = WHY(av_opt_set_dict2(c, &dict, AV_OPT_SEARCH_CHILDREN));
@@ -2950,7 +2920,7 @@ static int32_t prepare_lane(tc_lane_t *l, const char *name, const char *options,
         c->bit_rate = bits;
     } else if (l->type == AVMEDIA_TYPE_VIDEO && !said && (c->flags & AV_CODEC_FLAG_QSCALE) == 0) {
         c->bit_rate = 0;
-        e->in_rate = 1; // `usual_bits`
+        e->in_rate = 1; // `set_usual_rate`
     }
     if (st == 0) {
         const tc_stream_t *from = l->from < 0 ? NULL : &o->t->streams[l->from];
@@ -3811,9 +3781,9 @@ static int32_t output_start(tc_output_t *o, const char *path, const about_t *abo
     if (w->pkt == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
-    int rc = avformat_alloc_output_context2(&w->fmt, NULL, format[0] != 0 ? format : NULL, path);
+    int32_t rc = output_new(&w->fmt, format, path);
     if (rc < 0) {
-        return status_of(rc);
+        return rc;
     }
     if ((w->fmt->oformat->flags & AVFMT_NOFILE) != 0) {
         return PION_FFMPEG_E_BAD_ARG; // it makes files of its own, or none

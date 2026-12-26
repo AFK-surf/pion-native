@@ -1,6 +1,6 @@
 [package]
 name = "ffmpeg_devices"
-version = "0.2.0"
+version = "0.3.0"
 license = "MIT"
 description = "Cameras, microphones and screens as input of packages/ffmpeg, over FFmpeg's libavdevice and AVFoundation: lists them, asks the system for access and opens a picture and a sound on one clock"
 
@@ -14,11 +14,17 @@ libs = ["avdevice", "avformat", "avutil", "dl"]
 
 [link.macos]
 c_sources = ["native/pion_ffmpeg_devices.c", "native/pion_ffmpeg_devices_mac.m"]
-cc_flags = ["-fobjc-arc", "-idirafter/opt/homebrew/include", "-idirafter/usr/local/include"]
-flags = ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
-libs = ["avcodec", "avutil"]
+cc_flags = ["-fobjc-arc"]
 frameworks = ["AVFoundation", "Accelerate", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation"]
 
 [link.windows]
 c_sources = ["native/pion_ffmpeg_devices.c"]
 libs = ["avdevice", "avformat", "avutil", "user32", "advapi32"]
+
+# libavdevice comes from the system, so the rest of FFmpeg has to as well. This holds for the tests of this package; a
+# program that uses it writes the same two lines.
+[link.dep.ffmpeg.linux]
+prebuilt = "none"
+
+[link.dep.ffmpeg.windows]
+prebuilt = "none"

@@ -30,6 +30,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,8 +84,38 @@ int pthread_create(pthread_t *t, const pthread_attr_t *how, void *(*run)(void *)
     atomic_fetch_add(&g_started, 1);
     return real(t, how, run, arg);
 }
+
+// So is whoever opens a temporary file of an output, and whether that cuts it to nothing.
+#define COUNTS_OPENS 1
+static atomic_int g_part_opens, g_part_cuts;
+static int count_open(const char *name, const char *path, int flags, va_list more) {
+    int (*real)(const char *, int, ...);
+    *(void **)&real = dlsym(RTLD_NEXT, name);
+    size_t n = strlen(path);
+    if (n > 5 && strcmp(path + n - 5, ".part") == 0) {
+        atomic_fetch_add(&g_part_opens, 1);
+        atomic_fetch_add(&g_part_cuts, (flags & O_TRUNC) != 0);
+    }
+    int makes = (flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE;
+    return makes ? real(path, flags, va_arg(more, mode_t)) : real(path, flags);
+}
+int open(const char *path, int flags, ...) {
+    va_list more;
+    va_start(more, flags);
+    int fd = count_open("open", path, flags, more);
+    va_end(more);
+    return fd;
+}
+int open64(const char *path, int flags, ...) { // what libraries built for large files call
+    va_list more;
+    va_start(more, flags);
+    int fd = count_open("open64", path, flags, more);
+    va_end(more);
+    return fd;
+}
 #else
 #define COUNTS_THREADS 0
+#define COUNTS_OPENS 0
 #endif
 
 // The parts that run side by side share the tests over an empty directory: whoever makes a test's file there runs it.
@@ -9114,6 +9145,7 @@ static const test_t TESTS[] = {
     {test_transcode_reshaped, "transcode reshaped", 0},
     {test_transcode_av1, "transcode AV1", 0},
     {test_transcode_passes, "transcode passes", 0},
+    {test_fresh_files, "fresh files", 0},
     {test_transcode_x265, "transcode x265", 0},
     {test_transcode_refused, "transcode refused", 0},
     {test_transcode_ended, "transcode ended", 0},

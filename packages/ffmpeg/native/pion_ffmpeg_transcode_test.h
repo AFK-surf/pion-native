@@ -891,6 +891,37 @@ static void test_transcode_passes(void) {
     printf("ok transcode passes\n");
 }
 
+// The library makes the file, so FFmpeg must not cut it to nothing again: Btrfs and ext4 then write all of it to the disk
+// as it is closed (`open_fresh`). A copy, a film and the statistics of a first pass each open theirs twice.
+static void test_fresh_files(void) {
+#if COUNTS_OPENS
+    char in[512], out[512], stats[512];
+    int64_t actual = 0;
+    tc_make(at(in, "f1.mkv"), (tc_film_t){.format = "matroska", .video = "ffv1", .pixels = AV_PIX_FMT_YUV420P, .n = TC_N});
+    at(out, "f2.mkv");
+    at(stats, "f3.txt");
+    for (int i = 0; i < 3; i++) {
+        atomic_store(&g_part_opens, 0);
+        atomic_store(&g_part_cuts, 0);
+        if (i == 0) {
+            EQ(copy(in, out, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        } else if (i == 1) {
+            EQ(tc_one(in, 0, 0, (tc_out_t){.path = out, .video = "mpeg4"}), 0);
+        } else {
+            EQ(tc_one(in, 0, 0, (tc_out_t){.format = "matroska", .video = "mpeg4", .bits = 300000, .pass = 1, .stats = stats}), 0);
+        }
+        EQ(atomic_load(&g_part_opens), 2);
+        EQ(atomic_load(&g_part_cuts), 0);
+    }
+    unlink(in);
+    unlink(out);
+    unlink(stats);
+    printf("ok fresh files\n");
+#else
+    printf("skipped: fresh files, only the plain build with glibc sees who opens a file\n");
+#endif
+}
+
 // x265 takes the pass in the same list as what the caller says to it.
 static void test_transcode_x265(void) {
     char in[512], stats[512], out[512];

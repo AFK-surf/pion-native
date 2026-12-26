@@ -10103,6 +10103,16 @@ static int file_special(const char *path) {
 }
 #endif
 
+// Opens the empty file that `file_create` made. FFmpeg would cut it to nothing once more, and Btrfs and ext4 take a file
+// that was cut to nothing for one that is written anew: they send all of it to the disk as it is closed, which waits.
+static int open_fresh(AVIOContext **pb, const char *url, const AVIOInterruptCB *asks) {
+    AVDictionary *opts = NULL;
+    int rc = av_dict_set(&opts, "truncate", "0", 0);
+    rc = rc < 0 ? rc : avio_open2(pb, url, AVIO_FLAG_WRITE, asks, &opts);
+    av_dict_free(&opts);
+    return rc;
+}
+
 static int hold(remux_t *m, packets_t *q, AVPacket *pkt) {
     int64_t bytes = (int64_t)pkt->size + COPY_HELD_EACH;
     if (m->held_bytes + bytes > COPY_HELD_BYTES) {
@@ -11643,7 +11653,7 @@ static int create_output(remux_t *m) {
     }
     av_free(m->fmt->url);
     m->fmt->url = url; // to move the index FFmpeg reads the file again, by this name
-    return avio_open2(&m->fmt->pb, url, AVIO_FLAG_WRITE, &m->fmt->interrupt_callback, NULL);
+    return open_fresh(&m->fmt->pb, url, &m->fmt->interrupt_callback);
 }
 
 static int32_t remux_start(remux_t *m) {

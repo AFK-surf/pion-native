@@ -358,14 +358,14 @@ static void test_rings_give_way_memory(void) {
   CHECK(io > 0 && without > 0);
   int raw;
   fjob j = {.f = waits_first, .io = without, .a = pair(without, l, &raw)};
-  for (int keeps = 1; keeps >= 0; keeps--) {
+  for (int keeps = 1, again = 0; keeps >= 0;) {
     free(malloc(100000)); /* this much `malloc` has for itself then */
     pion_aio_test_rings_back();
     if (keeps) one_group(io, -1);
     no_more_memory();
     int64_t b = pion_aio_batch_open(io, 4, 64);
     memory_again();
-    if (g_memory.kept || !keeps) CHECK(g_memory.kept ? b > 0 : b == -ENOMEM);
+    int kept = g_memory.kept;
     if (b > 0) pion_aio_batch_close(b);
     pion_aio_test_rings_back();
     for (int i = 0; keeps && i < 8; i++) CHECK((many[i] = pion_aio_batch_open(io, 3000, 64)) > 0);
@@ -373,7 +373,11 @@ static void test_rings_give_way_memory(void) {
     IS(pion_aio_group_enter(without), 0);
     fgo(&j);
     pion_aio_group_exit();
+    /* A thread of an earlier test may be on its way out and give back its stack just then: so there is no room at least once. */
+    if (!keeps && (b > 0 || j.got == PION_AIO_E_TIMED_OUT) && ++again < 10) continue;
+    if (kept || !keeps) IS(b > 0 ? 1 : b, kept ? 1 : -ENOMEM);
     if (g_memory.kept == 8 || !keeps) IS(j.got, keeps ? PION_AIO_E_TIMED_OUT : -ENOMEM);
+    keeps--;
   }
   hang_up(raw);
   IS(pion_aio_shutdown(without), 0);

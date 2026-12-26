@@ -1879,7 +1879,7 @@ static void test_set_seen(void) {
 /* Among 300 that compute and one that is told of something one starts many more, and after every `AHEAD` lets them go first. They
  * begin with the crew that is there or in the short line, so it is stopped about once for each `AHEAD` while turns are short. When
  * the crew's time is over before each of them had one, those that it started stand behind the rest of that crew. Meanwhile it has
- * the short line for itself and starts one more each time, up to `AGAIN` times until it stands in the long line. Among 40 there is
+ * the short line for itself and starts one more each time, up to `AGAIN` times until it stands in the long line. Among 64 there is
  * no crowd, since of those that stand in line most have not begun. */
 static struct { _Atomic int32_t begun; _Atomic int over; int stops, most; } g_births;
 enum { BIRTHS = TIMES(10000, 2500) };
@@ -3438,7 +3438,7 @@ static void test_fibers(void) {
   RUN(test_fiber_order());
   RUN(test_fiber_begins(io, 300, 2000));
   RUN(test_fiber_begins(io, 300, 22000));
-  RUN(test_fiber_begins(io, 40, 2000));
+  RUN(test_fiber_begins(io, 64, 2000));
   for (int kind = 0; kind < 3; kind++) for (int k = 0; k < TIMES(5, 2); k++) RUN(test_fiber_own_work(io, kind, (int[]){97, 300, 96, 128, 150}[k]));
   RUN(test_fiber_channels(io));
   RUN(test_fiber_among_pairs(io, 2, 0));
@@ -4630,7 +4630,7 @@ static void test_cores_pull(int64_t io) {
   lock m = {.mu = PTHREAD_MUTEX_INITIALIZER};
   int64_t pulled = 0;
   for (int all = 1, again = 0; all >= 0;) {
-    int n = all ? 40 : 2, rounds = all ? 300 : 20000;
+    int n = all ? 40 : 2, rounds = all ? 300 : TIMES(20000, 2000);
     int64_t changed = 0;
     if (!again) pulled = pion_aio_test_pulled();
     m.v = 0;

@@ -471,7 +471,7 @@ static void test_fake_random(unsigned seed) {
   struct { int64_t c, op; int left, hangs, err, over, next, want; } x[CONNS] = {{0}};
   int64_t held[OPS];
   int nheld = 0, order[64];
-  char say[32];
+  static char say[32]; /* whoever runs next still reads it */
   snprintf(say, sizeof say, "fake, seed %u", seed);
   g_name = say;
   int before = pion_aio_test_open_handles();
@@ -3071,14 +3071,18 @@ static void test_closed_under_batch(int64_t io) {
 static void test_reset_under_sends(int64_t io, int64_t l) {
   enum { SENDS = 48 };
   int64_t b = pion_aio_batch_open(io, SENDS, 1 << 20);
-  int raw, left = SENDS;
+  int raw, few = 1 << 14;
   int64_t c = pair(io, l, &raw);
   pion_aio_done d;
+  IS(setsockopt(raw, SOL_SOCKET, SO_RCVBUF, (void *)&few, sizeof few), 0);
+#ifdef _WIN32
+  few = 0; /* it takes all of a part while there is any room */
+#endif
+  IS(setsockopt(pion_aio_test_fd(c), SOL_SOCKET, SO_SNDBUF, (void *)&few, sizeof few), 0); /* so that not even the first one goes out whole */
   for (int i = 0; i < SENDS; i++) sub(b, PION_AIO_SEND, c, i);
-  while (pion_aio_batch_wait(b, &d, 1, 50) == 1) { IS(d.res, 0); left--; }
-  CHECK(left > 0);
+  IS(pion_aio_batch_wait(b, &d, 1, 50), 0);
   reset_by_peer(raw);
-  while (left--) { d = one(b); CHECK(d.res == -ECONNRESET || d.res == -EPIPE || d.res == -ECONNABORTED); }
+  for (int i = 0; i < SENDS; i++) { d = one(b); CHECK(d.res == -ECONNRESET || d.res == -EPIPE || d.res == -ECONNABORTED); }
   pion_aio_batch_close(b);
   pion_aio_close(io, c);
 }

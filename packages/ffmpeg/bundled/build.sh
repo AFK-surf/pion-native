@@ -27,7 +27,7 @@ mkdir -p "$DL"
 JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
 export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1795824000
 
-CROSS="" HOST_CC="" CFLAGS_OS="" LDFLAGS_OS="" FF_OS="" HW_ENCODERS="" SO=so
+CROSS="" FROM="" HOST_CC="" CFLAGS_OS="" LDFLAGS_OS="" FF_OS="" HW_ENCODERS="" SO=so
 case "$TARGET" in
   *-x86_64) ARCH=x86_64 ;;
   *-arm64) ARCH=aarch64 ;;
@@ -38,7 +38,8 @@ case "$TARGET" in
   linux-arm64) CROSS=aarch64-linux-gnu- HOST=aarch64-linux-gnu VPX=arm64-linux-gcc ;;
   windows-x86_64) CROSS=x86_64-w64-mingw32- HOST=x86_64-w64-mingw32 VPX=x86_64-win64-gcc ;;
   macos-arm64) HOST=aarch64-apple-darwin VPX=arm64-darwin20-gcc ;;
-  macos-x86_64) HOST=x86_64-apple-darwin VPX=x86_64-darwin20-gcc ;;
+  # Said where it is built as well, or `configure` tries what it compiled, which hangs on an Apple chip without Rosetta.
+  macos-x86_64) HOST=x86_64-apple-darwin FROM=--build=aarch64-apple-darwin VPX=x86_64-darwin20-gcc ;;
   # libvpx's own Apple targets choose the SDK themselves; its C and intrinsics need no more than the compiler.
   ios-arm64|ios-simulator-arm64) HOST=aarch64-apple-darwin VPX=arm64-linux-gcc ;;
   android-arm64) HOST=aarch64-linux-android VPX=arm64-android-gcc ;;
@@ -172,13 +173,13 @@ build_svtav1() {
 }
 build_opus() {
   s=$(source_of opus); mkdir -p "$WORK/opus"; cd "$WORK/opus"
-  set -- --host="$HOST" --prefix="$D" --disable-shared --disable-doc --disable-extra-programs
+  set -- --host="$HOST" $FROM --prefix="$D" --disable-shared --disable-doc --disable-extra-programs
   "$s/configure" "$@"
   make -j"$JOBS" install
 }
 build_lame() {
   s=$(source_of lame); mkdir -p "$WORK/lame"; cd "$WORK/lame"
-  "$s/configure" --host="$HOST" --prefix="$D" --disable-shared --disable-frontend --disable-decoder
+  "$s/configure" --host="$HOST" $FROM --prefix="$D" --disable-shared --disable-frontend --disable-decoder
   make -j"$JOBS" install
 }
 build_libvpx() {
@@ -254,7 +255,7 @@ build_libass() {
   s=$(source_of libass); mkdir -p "$WORK/libass"; cd "$WORK/libass"
   # Fonts come from the system on Windows and Apple's; elsewhere from the folder the program names.
   # Text is UTF-8 when it gets here, so nothing needs iconv, which on Apple's systems is a library of its own.
-  ac_cv_header_iconv_h=no "$s/configure" --host="$HOST" --prefix="$D" --disable-shared --enable-static --with-pic --disable-fontconfig \
+  ac_cv_header_iconv_h=no "$s/configure" --host="$HOST" $FROM --prefix="$D" --disable-shared --enable-static --with-pic --disable-fontconfig \
     --disable-require-system-font-provider --enable-libunibreak PKG_CONFIG="pkg-config --static"
   make -j"$JOBS" install
 }

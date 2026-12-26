@@ -1613,14 +1613,61 @@ static void test_usual_bits(void) {
         if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
             continue;
         }
-        int64_t usual = (int64_t)(8e6 * pow(640.0 * 360 / (1920 * 1080), 0.75) * pow(FPS / 30.0, 0.75));
-        int64_t size = noisy(encoder, "", 0), same = noisy(encoder, "", usual), less = noisy(encoder, "", usual / 4);
+        int64_t usual = (int64_t)((i == 0 ? 20e6 : 8e6) * pow(640.0 * 360 / (1920 * 1080), 0.75) * pow(FPS / 30.0, 0.75));
+        int64_t size = noisy(encoder, "", 0), same = noisy(encoder, i == 0 ? "qmin=24" : "", usual);
+        int64_t less = noisy(encoder, "", usual / 16);
         int64_t said = noisy(encoder, "b=400000", 0);
-        printf("%s: %lld bytes when nothing is said, %lld with %lld bits, %lld with a quarter\n", encoder, (long long)size,
+        printf("%s: %lld bytes when nothing is said, %lld with %lld bits, %lld with a sixteenth\n", encoder, (long long)size,
                (long long)same, (long long)usual, (long long)less);
         EQ(size, same);
         CHECK(less < size && said < size);
     }
+}
+
+// Without a name for the encoder an MP4, a MOV and a Matroska file of a build of ours hold H.264, though FFmpeg itself takes
+// MPEG-4 when it has no x264. High, and with a keyframe often enough to go to any place.
+static void test_usual_h264(void) {
+#if defined(PION_FFMPEG_BUILD)
+    enum { NW = 320, NH = 180, N = 260 };
+    static const char *const FILES[] = {"usual.mp4", "usual.mov", "usual.mkv"};
+    if (avcodec_find_encoder(AV_CODEC_ID_H264) == NULL) {
+        printf("skipped: the usual encoder of H.264, none here\n");
+        return;
+    }
+    for (size_t k = 0; k < sizeof(FILES) / sizeof(FILES[0]); k++) {
+        const int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, NW, NH, FPS, 1, 0, 1};
+        static uint8_t rgba[NW * NH * 4];
+        char path[512];
+        int64_t w = writer(at(path, FILES[k]), NAMES("\0\0\0\0"), cfg);
+        CHECK(w > 0);
+        for (int i = 0; i < N; i++) {
+            memset(rgba, 40 + i / 4, sizeof(rgba));
+            EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
+        }
+        EQ(pion_ffmpeg_writer_finish(w), 0);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        AVFormatContext *in = NULL;
+        AVPacket *pkt = av_packet_alloc();
+        CHECK(pkt != NULL && avformat_open_input(&in, path, NULL, NULL) == 0 && avformat_find_stream_info(in, NULL) >= 0);
+        EQ(in->streams[0]->codecpar->codec_id, AV_CODEC_ID_H264);
+        int keys = 0, all = 0;
+        for (; av_read_frame(in, pkt) == 0; av_packet_unref(pkt)) {
+            keys += (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+            all++;
+        }
+        EQ(all, N);
+        if (strcmp(avcodec_find_encoder(AV_CODEC_ID_H264)->name, "libopenh264") == 0) {
+#if !defined(_WIN32) // there it may be the system's
+            EQ(in->streams[0]->codecpar->profile, 100);
+            CHECK(keys >= 2);
+#endif
+        }
+        printf("%s: H.264, profile %d, %d keyframes in %d pictures\n", FILES[k], in->streams[0]->codecpar->profile, keys, all);
+        av_packet_free(&pkt);
+        avformat_close_input(&in);
+        CHECK(unlink(path) == 0);
+    }
+#endif
 }
 
 // What a build of ours lacks is said with the way to the system's FFmpeg, and only by such a build.
@@ -7652,7 +7699,8 @@ static void test_cues_in_step(int slow) {
             EQ(read_cues_of(path, s, out, 20, &data), 20);
             for (int i = 0; i < 20; i++) {
                 CHECK(strcmp(out[i].text, in[i].text) == 0);
-                CHECK(out[i].start == in[i].start && out[i].end == in[i].end);
+                EQ(out[i].start, in[i].start);
+                EQ(out[i].end, in[i].end);
             }
             pion_ffmpeg_free(data);
         }
@@ -9114,6 +9162,7 @@ static const test_t TESTS[] = {
     {test_encoders, "encoders", 0},
     {test_openh264, "openh264", 0},
     {test_usual_bits, "usual bits", 0},
+    {test_usual_h264, "usual H.264", 0},
     {test_elsewhere, "elsewhere", 0},
     {test_refusals, "refusals", 0},
     {test_times, "times", 0},

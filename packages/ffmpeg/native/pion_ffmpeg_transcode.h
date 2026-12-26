@@ -1879,7 +1879,7 @@ static int32_t open_lane(tc_lane_t *l, const AVFrame *f, int bits) {
         st = set_pass(e, l->codec, (int)o->cfg[PION_FFMPEG_WCFG_PASS], o->w->measured != NULL ? o->temp : o->stats, &more);
     }
     if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO && e->in_rate != 0) { // `prepare_lane` found nothing said
-        c->bit_rate = usual_bits(l->codec, f->width, f->height, l->fps);
+        set_usual_rate(c, l->codec, f->width, f->height, l->fps);
     }
     st = st == 0 ? open_encoder(o->w->fmt->oformat, e, l->codec, "", more) : st;
     av_dict_free(&more);
@@ -2690,6 +2690,9 @@ static int32_t prepare_lane(tc_lane_t *l, const char *name, const char *options,
         rc = rc >= 0 && bits > 0 ? av_dict_set(&l->late, "b", NULL, 0) : rc;
         st = rc < 0 ? status_of(rc) : 0;
     }
+    if (strcmp(l->codec->name, "libopenh264") == 0) {
+        set_openh264(c, dict); // what `dict` says itself comes after it
+    }
     if (st == 0) {
         int rc = WHY(av_opt_set_dict2(c, &dict, AV_OPT_SEARCH_CHILDREN));
         st = rc < 0 ? status_of(rc) : av_dict_count(dict) != 0 ? unknown_option(l->codec->name, dict) : 0;
@@ -2699,7 +2702,7 @@ static int32_t prepare_lane(tc_lane_t *l, const char *name, const char *options,
         c->bit_rate = bits;
     } else if (l->type == AVMEDIA_TYPE_VIDEO && !said && (c->flags & AV_CODEC_FLAG_QSCALE) == 0) {
         c->bit_rate = 0;
-        e->in_rate = 1; // `usual_bits`
+        e->in_rate = 1; // `set_usual_rate`
     }
     if (st == 0) {
         const tc_stream_t *from = l->from < 0 ? NULL : &o->t->streams[l->from];

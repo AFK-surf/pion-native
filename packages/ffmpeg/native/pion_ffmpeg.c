@@ -5900,6 +5900,19 @@ static enum AVSampleFormat pick_sample_format(const AVCodecContext *ctx, const A
     return *list;
 }
 
+// FFmpeg makes H.264 the usual codec of these only when it is built with x264, else MPEG-4 of 1999, which browsers do not
+// play. A build of ours has no x264 but other encoders for H.264. The system's stays as its `ffmpeg` command has it.
+static enum AVCodecID or_h264(const AVOutputFormat *of, enum AVCodecID id) {
+#if defined(PION_FFMPEG_BUILD)
+    if (id == AV_CODEC_ID_MPEG4 && av_match_name(of->name, "mov,mp4,psp,matroska") && avcodec_find_encoder(AV_CODEC_ID_H264) != NULL) {
+        return AV_CODEC_ID_H264;
+    }
+#else
+    (void)of;
+#endif
+    return id;
+}
+
 // The codec a container usually holds. `segment` has none of its own: it is that of its pieces.
 static enum AVCodecID usual_codec(const AVFormatContext *fmt, enum AVMediaType type) {
     const AVOutputFormat *of = fmt->oformat;
@@ -5908,9 +5921,11 @@ static enum AVCodecID usual_codec(const AVFormatContext *fmt, enum AVMediaType t
         const AVOutputFormat *piece = av_opt_get(fmt->priv_data, "segment_format", 0, &named) >= 0 && named != NULL
                                           ? av_guess_format((const char *)named, NULL, NULL) : NULL;
         av_free(named);
-        return av_guess_codec(piece != NULL ? piece : of, NULL, piece != NULL ? NULL : fmt->url, NULL, type);
+        enum AVCodecID id = av_guess_codec(piece != NULL ? piece : of, NULL, piece != NULL ? NULL : fmt->url, NULL, type);
+        piece = piece != NULL ? piece : av_guess_format(NULL, fmt->url, NULL);
+        return or_h264(piece != NULL ? piece : of, id);
     }
-    return type == AVMEDIA_TYPE_VIDEO ? of->video_codec : of->audio_codec;
+    return type == AVMEDIA_TYPE_VIDEO ? or_h264(of, of->video_codec) : of->audio_codec;
 }
 
 #if defined(PION_FFMPEG_BUILD) && defined(_WIN32)
@@ -6383,15 +6398,35 @@ static int64_t usual_bits(const AVCodec *codec, int width, int height, AVRationa
     double fps = rate.num > 0 && rate.den > 0 ? av_q2d(rate) : 25;
     double much = pow((double)width * height / (1920.0 * 1080.0), 0.75) * pow(fps / 30, 0.75);
     double each = d != NULL && (d->props & AV_CODEC_PROP_INTRA_ONLY) != 0 ? 60e6
+                  : strcmp(codec->name, "libopenh264") == 0               ? 20e6
                   : codec->id == AV_CODEC_ID_H264                         ? 8e6
                   : codec->id == AV_CODEC_ID_HEVC || codec->id == AV_CODEC_ID_AV1 || codec->id == AV_CODEC_ID_VP9 ? 5e6
                                                                           : 14e6;
     return (int64_t)FFMIN(FFMAX(each * much, 200e3), 1e9);
 }
 
+// The same as a setting. OpenH264 needs more bits than others for a film with much going on, so it may take them, and is
+// held back where a film needs few: no finer than this, x264's defaults look the same there.
+static void set_usual_rate(AVCodecContext *c, const AVCodec *codec, int width, int height, AVRational rate) {
+    c->bit_rate = usual_bits(codec, width, height, rate);
+    if (strcmp(codec->name, "libopenh264") == 0) {
+        c->qmin = 24;
+    }
+}
+
 // OpenH264 takes 2 Mbit/s for every size when nobody says anything, and Media Foundation gets 200 kbit/s from FFmpeg.
 static int is_blind(const AVCodec *codec) {
     return strcmp(codec->name, "libopenh264") == 0 || strcmp(codec->name, "h264_mf") == 0 || strcmp(codec->name, "hevc_mf") == 0;
+}
+
+// By itself OpenH264 makes one keyframe for a film without cuts, so that no player can go to a place in it, and codes the
+// numbers in the way for the simplest decoders, which takes a tenth more. As x264 does it: at least every 250 pictures,
+// and High.
+static void set_openh264(AVCodecContext *c, const AVDictionary *said) {
+    c->gop_size = av_dict_get(said, "g", NULL, 0) == NULL ? 250 : c->gop_size;
+    if (av_dict_get(said, "profile", NULL, 0) == NULL && av_dict_get(said, "coder", NULL, 0) == NULL) {
+        c->profile = 100; // FFmpeg renamed the constant in 6.1
+    }
 }
 
 // Whether the caller, or the encoder's own default, already says how good the pictures get.
@@ -6483,7 +6518,18 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     } else if (is_blind(codec)) {
         AVDictionary *said = NULL;
         st = parse_options(options, &said);
-        c->bit_rate = st == 0 && !is_quality_said(codec, c, said) ? usual_bits(codec, c->width, c->height, c->framerate) : c->bit_rate;
+        if (st == 0 && !is_quality_said(codec, c, said)) {
+            set_usual_rate(c, codec, c->width, c->height, c->framerate);
+        }
+        av_dict_free(&said);
+        if (st != 0) {
+            return st;
+        }
+    }
+    if (strcmp(codec->name, "libopenh264") == 0) {
+        AVDictionary *said = NULL;
+        st = parse_options(options, &said);
+        set_openh264(c, said);
         av_dict_free(&said);
         if (st != 0) {
             return st;

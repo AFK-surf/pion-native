@@ -2487,8 +2487,19 @@ test('dirtyIntervalsOf marks overlays, PiP, transitions, fades, per-part changes
     completeOverlay({ fromUs: 15 * S, untilUs: 16 * S, x: 2, width: 0.5, height: 0.1 }, 3), // off-screen: ignored
   ];
   assert.deepEqual(dirtyIntervalsOf(base, size, overlays, streamOf), [
-    { fromUs: 1 * S, untilUs: 3.5 * S },
+    { fromUs: 1 * S, untilUs: 3_520_000 }, // 3.5s snaps to frame 88 (3.52s @ 25fps) so frame 87 (3.48s) stays covered
     { fromUs: 10 * S, untilUs: 12 * S },
+  ]);
+
+  // Sub-frame overlay timestamps snap to exact affected frame boundaries (25 fps = 40 ms grid):
+  // [8.49s, 10.49s) affects frames 213 (8.52s) .. 262 (10.48s) -> [8.52s, 10.52s);
+  // [14.01s, 14.03s) falls strictly between frame 350 (14.00s) and 351 (14.04s) -> affects 0 frames.
+  const subFrameOverlays = [
+    completeOverlay({ fromUs: 8_490_000, untilUs: 10_490_000, width: 0.5, height: 0.1 }, 0),
+    completeOverlay({ fromUs: 14_010_000, untilUs: 14_030_000, width: 0.5, height: 0.1 }, 1),
+  ];
+  assert.deepEqual(dirtyIntervalsOf(base, size, subFrameOverlays, streamOf), [
+    { fromUs: 8_520_000, untilUs: 10_520_000 },
   ]);
 
   // Global fades, per-part fades, PiP, transitions, and per-part colour/zoom/tilt/fit/speed.

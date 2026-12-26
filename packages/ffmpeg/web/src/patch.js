@@ -1,7 +1,7 @@
 // Partial re-encode ("only-touched"): re-encodes only modified spans (overlays, PiP, transitions, fades,
 // per-part colour/zoom/tilt/fit/speed) and copies all untouched GOPs verbatim with identical colour tags.
 
-import { bridgeEncoderFor, browserError, colorSpaceOf, decoderFor, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, videoSpsInterlaced } from './codecs.js';
+import { bridgeEncoderFor, bridgeRangeMatches, browserError, colorSpaceOf, decoderFor, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
 import { isHevcBridgeWorthwhile, PICTURES, probeBridgeFullRange, probeHevcBridgeSpeedRatio, sameSar, smartFraming, soundStays, sourcesOf, usedSources, WHY } from './copy.js';
 import { AUDIO_BIT_RATE, audioFilters, editedSize, entersOf, frameStartUs, framesUntil, isSeen, jobParts, lengthUs, OTHER_PRIMARIES, outputRate, oversOf, partPicturesStay, videoBitRate, videoFilters } from './edit.js';
 import { COPY, CUT, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, STEP } from './ffmpeg.js';
@@ -43,10 +43,21 @@ export function dirtyIntervalsOf(edit, size, overlays, streamOf) {
   const raw = [];
   const frameUs = Math.round((1e6 * size.fpsDen) / size.fpsNum);
 
+  const lastFrame = framesUntil(size, totalUs);
   for (const ov of overlays ?? []) {
     if (!isSeen(ov, edit, size)) continue;
-    const fromUs = Math.max(0, ov.fromUs ?? 0);
-    const untilUs = Math.min(totalUs, ov.untilUs ?? totalUs);
+    const rawFrom = Math.max(0, ov.fromUs ?? 0);
+    const rawUntil = Math.min(totalUs, ov.untilUs ?? totalUs);
+    if (rawUntil <= rawFrom) continue;
+    let first = Math.max(0, framesUntil(size, rawFrom));
+    while (first > 0 && frameStartUs(size, first - 1) >= rawFrom) first--;
+    while (first < lastFrame && frameStartUs(size, first) < rawFrom) first++;
+    let end = Math.min(lastFrame, Math.max(first, framesUntil(size, rawUntil)));
+    while (end > first && frameStartUs(size, end - 1) >= rawUntil) end--;
+    while (end < lastFrame && frameStartUs(size, end) < rawUntil) end++;
+    if (end <= first) continue;
+    const fromUs = Math.max(0, frameStartUs(size, first));
+    const untilUs = Math.min(totalUs, frameStartUs(size, end));
     if (untilUs > fromUs) raw.push({ fromUs, untilUs });
   }
 
@@ -420,57 +431,59 @@ function sliceSpanParts(inputs, ofPart, edit, size, spanStartUs, spanEndUs) {
  * overlays + WebCodecs, streaming each encoded packet directly to `onPacket` with bounded queue backpressure so
  * worker memory stays constant regardless of dirty-span length.
  */
-async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, codec, encoderCfg, colorSpace, bridgeDecode, prefer, signal, onPacket, onSpanProgress }) {
+async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, codec, encoderCfg, colorSpace, sourceFullRange = false, bridgeDecode, prefer, signal, onPacket, onSpanProgress }) {
   const firstFrame = framesUntil(size, span.outStartUs);
   const endFrame = framesUntil(size, span.outEndUs);
   const expectedCount = endFrame - firstFrame;
   if (expectedCount <= 0) return 0;
 
-  const spanPrefer = { ...prefer, decode: bridgeDecode === 'ffmpeg' ? 'ffmpeg' : prefer?.decode };
-  const how = await inputsOf(allSources, edit, spanPrefer);
-  const { inputs, ofPart, joined, stream } = how;
-  const parts = sliceSpanParts(inputs, ofPart, edit, size, span.outStartUs, span.outEndUs);
-  if (parts.length === 0) {
-    throw Object.assign(browserError('encode', new Error('patch span produced no parts')), { copying: true, videoCopyFailed: true });
-  }
-
-  const fps = size.fpsNum / size.fpsDen;
-  const frameDurUs = Math.max(1, Math.round(1e6 / fps));
-  const encodeMode = colorSpace.matrix === 'bt709' ? 3 : 2;
-  const { job } = openExport(ff, { inputs, ofPart, joined, stream, edit, size }, null, {
-    parts,
-    audio: false,
-    encodeOutside: encodeMode,
-    videoFilters: videoFilters(edit, size, { fromNumber: firstFrame }),
-  });
-
-  const relevantOverlays = (overlays ?? []).filter((ov) => (ov.untilUs ?? Infinity) > span.outStartUs && (ov.fromUs ?? 0) < span.outEndUs);
-  const pending = [];
-  let fedCount = 0;
-  let encodedCount = 0;
-  let writtenCount = 0;
-  let ended = false;
-  let keyAt = -Infinity;
-  let enc = null;
-  let stallTimer = null;
-  let onStall = null;
-  const stalled = new Promise((_, reject) => { onStall = reject; });
-  stalled.catch(() => {});
-  const watch = new StallWatch();
-  const { aborted, letGo } = abortOf(signal);
-
-  const stampOf = (k) => {
-    const ptsUs = Math.round(span.outStartUs + (k * (span.outEndUs - span.outStartUs)) / expectedCount);
-    const nextUs = Math.round(span.outStartUs + ((k + 1) * (span.outEndUs - span.outStartUs)) / expectedCount);
-    return { ptsUs, durUs: Math.max(1, nextUs - ptsUs) };
-  };
-
+  let job = null;
   let pump = null;
   let sides = null;
+  let enc = null;
+  let stallTimer = null;
+  const { aborted, letGo } = abortOf(signal);
   try {
+    const spanPrefer = { ...prefer, decode: bridgeDecode === 'ffmpeg' ? 'ffmpeg' : prefer?.decode };
+    const how = await inputsOf(allSources, edit, spanPrefer);
+    const { inputs, ofPart, joined, stream } = how;
+    const parts = sliceSpanParts(inputs, ofPart, edit, size, span.outStartUs, span.outEndUs);
+    if (parts.length === 0) {
+      throw Object.assign(browserError('encode', new Error('patch span produced no parts')), { copying: true, videoCopyFailed: true });
+    }
+
+    const fps = size.fpsNum / size.fpsDen;
+    const encodeMode = colorSpace.matrix === 'bt709' ? 3 : 2;
+    ({ job } = openExport(ff, { inputs, ofPart, joined, stream, edit, size }, null, {
+      parts,
+      audio: false,
+      encodeOutside: encodeMode,
+      videoFilters: videoFilters(edit, size, { fromNumber: firstFrame }),
+    }));
+
+    const relevantOverlays = (overlays ?? []).filter((ov) => (ov.untilUs ?? Infinity) > span.outStartUs && (ov.fromUs ?? 0) < span.outEndUs);
+    const pending = [];
+    let fedCount = 0;
+    let encodedCount = 0;
+    let writtenCount = 0;
+    let ended = false;
+    let keyAt = -Infinity;
+    let onStall = null;
+    const stalled = new Promise((_, reject) => { onStall = reject; });
+    stalled.catch(() => {});
+    const watch = new StallWatch();
+
+    const stampOf = (k) => {
+      const ptsUs = Math.round(span.outStartUs + (k * (span.outEndUs - span.outStartUs)) / expectedCount);
+      const nextUs = Math.round(span.outStartUs + ((k + 1) * (span.outEndUs - span.outStartUs)) / expectedCount);
+      return { ptsUs, durUs: Math.max(1, nextUs - ptsUs) };
+    };
+
     await layOver(job, relevantOverlays, size, signal);
     const drainPending = async () => {
+      pump.check();
       while (pending.length > 0) {
+        pump.check();
         const pkt = pending.shift();
         await onPacket(pkt);
         writtenCount++;
@@ -504,7 +517,7 @@ async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, cod
     };
     const move = async () => {
       await drainPending();
-      while (!ended && enc.encodeQueueSize < STALL_QUEUE && pending.length < STALL_QUEUE) {
+      while (!ended && !pump.failure && enc.encodeQueueSize < STALL_QUEUE && pending.length < STALL_QUEUE) {
         const f = job.pull();
         if (f === null && sides !== null && job.waits && sides.join()) continue;
         if (f === null) break;
@@ -529,24 +542,53 @@ async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, cod
     }
 
     let lastDesc = null;
-    enc = new VideoEncoder({
-      output: (chunk, meta) => {
-        if (meta?.decoderConfig?.description) lastDesc = new Uint8Array(meta.decoderConfig.description);
-        const raw = new Uint8Array(chunk.byteLength);
-        chunk.copyTo(raw);
-        const isKey = chunk.type === 'key';
-        const annexb = normalizeBridgeChunk(codec, raw, isKey, isKey ? lastDesc : null);
-        const k = encodedCount++;
-        const { ptsUs, durUs } = k < expectedCount ? stampOf(k) : { ptsUs: chunk.timestamp, durUs: chunk.duration || frameDurUs };
-        pending.push({ bytes: annexb, ptsUs, durUs, key: isKey });
-        watch.out(enc.encodeQueueSize, performance.now());
-        onSpanProgress?.(((encodedCount / expectedCount) * (span.outEndUs - span.outStartUs)));
-        pump.bell.ring();
-      },
-      error: (err) => pump.fail(Object.assign(browserError('encode', err), { copying: true, videoCopyFailed: true })),
-    });
-    enc.ondequeue = pump.bell.ring;
-    enc.configure(encoderCfg);
+    try {
+      enc = new VideoEncoder({
+        output: (chunk, meta) => {
+          if (pump.failure) return;
+          if (meta?.decoderConfig?.description) lastDesc = new Uint8Array(meta.decoderConfig.description);
+          const raw = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(raw);
+          const isKey = chunk.type === 'key';
+          const annexb = normalizeBridgeChunk(codec, raw, isKey, isKey ? lastDesc : null);
+          const k = encodedCount;
+          if (k >= expectedCount) {
+            return pump.fail(Object.assign(
+              browserError('encode', new Error(`patch encoder emitted extra frame ${k} >= ${expectedCount}`)),
+              { copying: true, videoCopyFailed: true },
+            ));
+          }
+          const { ptsUs, durUs } = stampOf(k);
+          if (Math.abs(chunk.timestamp - ptsUs) > 2) {
+            const msg = `patch pictures out of order or timestamp mismatch at frame ${k}: got ${chunk.timestamp}, expected ${ptsUs}`;
+            return pump.fail(Object.assign(
+              browserError('encode', new Error(msg)),
+              { disorder: true, copying: true, videoCopyFailed: true },
+            ));
+          }
+          if (isKey) {
+            const sps = videoSpsInfo(codec, annexb);
+            if ((k === 0 && sps === null) || (sps !== null && !bridgeRangeMatches(sps, sourceFullRange))) {
+              const got = sps === null ? 'unknown' : (sps.fullRange ? 'full' : 'limited');
+              const want = sourceFullRange ? 'full' : 'limited';
+              const msg = `patch: colour range mismatch at keyframe ${k} (encoder ${got}, source ${want})`;
+              console.warn(`[ffmpeg/web] ${msg}; falling back to full re-encode`);
+              return pump.fail(Object.assign(browserError('encode', new Error(msg)), { copying: true, videoCopyFailed: true }));
+            }
+          }
+          encodedCount++;
+          pending.push({ bytes: annexb, ptsUs, durUs, key: isKey });
+          watch.out(enc.encodeQueueSize, performance.now());
+          onSpanProgress?.(((encodedCount / expectedCount) * (span.outEndUs - span.outStartUs)));
+          pump.bell.ring();
+        },
+        error: (err) => pump.fail(Object.assign(browserError('encode', err), { copying: true, videoCopyFailed: true })),
+      });
+      enc.ondequeue = pump.bell.ring;
+      enc.configure(encoderCfg);
+    } catch (err) {
+      throw Object.assign(browserError('encode', err), { copying: true, videoCopyFailed: true });
+    }
     stallTimer = setInterval(() => {
       if (enc !== null && watch.tick(enc.encodeQueueSize, performance.now())) {
         clearInterval(stallTimer);
@@ -580,13 +622,25 @@ async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, cod
       );
     }
     return writtenCount;
+  } catch (error) {
+    if (!signal?.aborted && error?.name !== 'AbortError') {
+      if (
+        error?.outside === 'decode' ||
+        error?.outside === 'encode' ||
+        (error instanceof FfmpegError && !error.cause && error.code !== NO_MEMORY && error.code !== CUT_SHORT)
+      ) {
+        error.copying = true;
+        error.videoCopyFailed = true;
+      }
+    }
+    throw error;
   } finally {
     if (stallTimer !== null) clearInterval(stallTimer);
     letGo();
     pump?.close();
     if (enc !== null && enc.state !== 'closed') enc.close();
     await sides?.close();
-    job.close();
+    job?.close();
   }
 }
 
@@ -738,6 +792,7 @@ export async function patchExport(ff, { file, plan, output, edit, size, copy, so
         codec: s0.codec,
         encoderCfg: smartEncoder,
         colorSpace: patchColorSpace,
+        sourceFullRange: Boolean(s0.fullRange),
         bridgeDecode: smartBridgeDecode,
         prefer: file.prefer,
         signal,

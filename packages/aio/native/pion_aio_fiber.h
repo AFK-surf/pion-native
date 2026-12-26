@@ -20,7 +20,6 @@
 
 typedef struct {
   void *sp, *bp, *ip;
-  uint64_t fp; /* how numbers are rounded: a call keeps that, so a switch does */
 } place;
 /* Until when a task waits: see `timer_meld`. */
 typedef struct {
@@ -96,6 +95,7 @@ struct sched {
   int32_t nahead;               /* started here, only for here, and not begun */
   int32_t nready, owed;         /* so many can go on; so many do before the ring has to be asked again */
   int32_t nled;                 /* so many went in front since one had its turn from the queue */
+  uint64_t fp;                  /* floating-point controls of this thread when its first group began */
   int64_t write_rest, write_watch; /* no write is done at once before the first, see `file_at_once` */
   int32_t far;                  /* the kernel tells of more at once than a turn has room for */
   _Atomic(fiber *) posted;
@@ -216,7 +216,8 @@ static JUMP void fiber_jump(place *from, place *to) {
         "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "cc", "memory");
 }
 #endif
-/* Reading it is cheap, setting it is not, and it is nearly always the same. */
+/* The tasks of one thread share its floating-point controls. C code must put them back before it waits or returns.
+ * Reading them at every switch costs up to 7 ns on an EPYC. Look when the thread asks its ring, and when it leaves. */
 static uint64_t fp_now(void) {
 #ifdef __aarch64__
   uint64_t v;
@@ -237,6 +238,13 @@ static void fp_set(uint64_t v) {
   uint16_t x87 = (uint16_t)(v >> 32);
   __asm__ volatile("ldmxcsr %0\n\tfldcw %1" : : "m"(sse), "m"(x87));
 #endif
+}
+static void fp_check(const sched *s) {
+  if (fp_now() == s->fp) return;
+  fp_set(s->fp);
+  static atomic_flag said = ATOMIC_FLAG_INIT;
+  if (!atomic_flag_test_and_set(&said))
+    fputs("aio: a task changed the floating-point controls of its thread. Restore them before waiting or returning.\n", stderr);
 }
 static void fiber_ready(fiber *f) {
   sched *s = f->on;
@@ -311,8 +319,6 @@ static PLAIN void fiber_go(sched *s, fiber *to, int over) {
   s->cur = to;
   s->switches++;
   atomic_store_explicit(&s->beat, s->switches, memory_order_relaxed);
-  me->at.fp = fp_now();
-  if (to->at.fp != me->at.fp) fp_set(to->at.fp);
 #if defined(__SANITIZE_ADDRESS__)
   void **kept = over ? NULL : &me->shadow; /* NULL: what the sanitizer has for this stack goes too */
   if (over) me->shadow = NULL;
@@ -347,6 +353,7 @@ static void sched_ask(sched *s, int64_t wait) {
   if (s->starved) {
     if (wait == FOREVER || wait > STARVED) wait = s->idle ? 0 : STARVED;
   } else if (s->nidle && atomic_load(&g_starved)) stacks_share(s);
+  fp_check(s);
   ring_ask(s, wait);
   starved_next(s);
 }
@@ -378,11 +385,6 @@ static int fiber_pull(fiber *f);
 static void fiber_arrived(sched *s, fiber *f);
 /* Every so often, and while it gives some away each time that the ring was asked: only then are there many to choose from. */
 #define SHARES(s) (!((s)->switches & 63) || ((s)->lap.give > 0 && (s)->unasked <= 1) || MOVE_ALL())
-static void fiber_begins(fiber *f) { /* on the stack it has, where the one before left it */
-  uint64_t fp = f->at.fp;
-  f->at = f->stack->at;
-  f->at.fp = fp;
-}
 /* What follows is the thread's own as long as it has no `seats`: no other one gives it a task or takes one from it. */
 static void busy_add(sched *s, int32_t n) {
   if (s->seats) atomic_fetch_add_explicit(&s->busy, n, memory_order_relaxed);
@@ -420,7 +422,7 @@ static PLAIN void fiber_next(sched *s, int over) {
   if (s->seats) fresh_begin(s);
   if (!s->ready && (over || may_loose(s->cur))) {
     if (over) stack_put(s, s->cur->stack);
-    fiber_begins(&s->idler);
+    s->idler.at = s->idler.stack->at;
     fiber_go(s, &s->idler, over);
     return;
   }
@@ -444,7 +446,6 @@ static PLAIN void fiber_next(sched *s, int over) {
     if (over) { /* nothing of this stack is needed any more, so there is nothing to switch */
       fiber *me = s->cur;
       stack_lend(f, me->stack);
-      if (f->at.fp != me->at.fp) fp_set(f->at.fp);
       s->cur = f;
       counts_of(s, f);
       s->lap.tasks++;
@@ -457,7 +458,7 @@ static PLAIN void fiber_next(sched *s, int over) {
     stack *k = stack_get(s);
     if (k) {
       stack_lend(f, k);
-      fiber_begins(f);
+      f->at = k->at; /* where the one before left this stack */
       break;
     }
     f->next = NULL; /* it waits for another one to end */
@@ -940,7 +941,7 @@ static stack *stack_map(sched *s) {
 #ifdef __x86_64__
   *--top = NULL; /* where a caller would be */
 #endif
-  k->at = (place){top, NULL, (void *)(uintptr_t)fiber_main, 0};
+  k->at = (place){top, NULL, (void *)(uintptr_t)fiber_main};
 #if defined(__SANITIZE_THREAD__)
   k->shadow = __tsan_create_fiber(0);
 #endif
@@ -973,11 +974,12 @@ static int idler_new(sched *s) {
     MAPPED(-1); /* it is no task's */
   }
   s->idler.stack = k;
-  s->idler.at.fp = fp_now();
+  s->fp = fp_now();
   atomic_store(&s->idler.on, s);
   return 1;
 }
 static void idler_leave(sched *s) {
+  fp_check(s); /* a short group may never have asked the ring */
   stack *k = s->idler.stack;
   pthread_mutex_lock(&g_watch_lock);
   int keep = g_idlers.n < FIBER_WARM;
@@ -1022,7 +1024,6 @@ static AWAY sched *fiber_over(fiber *me) {
   me->leaves = NULL;
   if (g) task_gone(g); /* from here on the group may be over, on another thread too */
   s->none.stack = me->stack;
-  s->none.at.fp = fp_now();
   s->cur = &s->none;
   fiber_free(s, me);
   return s;
@@ -1073,7 +1074,6 @@ static void fiber_give(fiber *f, task *t) {
 /* It begins when the caller waits next, or somewhere else before that. Where it can only begin on this thread, the counts
  * of its closure stay this thread's own. */
 static void fiber_start(fiber *f, void *run, void *closure, int waits) {
-  f->at.fp = fp_now(); /* as a thread takes it from the one that starts it */
   f->run = (void (*)(void *))(uintptr_t)run;
   f->closure = closure;
   if (f->of->in->at) {

@@ -1,0 +1,224 @@
+import "base64"
+import "dstate_sync"
+import "fs_ops"
+import "seep"
+import "sqlite"
+
+///| One device that writes to a state and says what each write changed.
+struct Author {
+  actor : Bytes
+  state : dstate_sync::SyncStore
+  mut seq : Int64
+}
+
+fn Author::new(seed : Int) -> Author {
+  Author::{ actor: det_bytes(seed, 16), state: dstate_sync::SyncStore::new(), seq: 0L }
+}
+
+fn Author::clock(self : Author) -> dstate_sync::RecordClock {
+  self.seq = self.seq + 1L
+  dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + self.seq, self.seq, self.actor)
+}
+
+fn Author::changed(self : Author, change : () -> Unit) -> dstate_sync::DeltaBatch {
+  let before = self.state.causal_context()
+  change()
+  dstate_sync::extract_delta_ctx(self.state, before)
+}
+
+fn Author::put(self : Author, key : String, value : dstate_sync::CellValue) -> dstate_sync::DeltaBatch {
+  self.changed(fn() {
+    if !self.state.is_live(key) {
+      let _ = self.state.apply_local_entity(key, dstate_sync::EntityLifecycle::live(self.clock()))
+    }
+    guard self.state.get_entity(key) is Some(life) else { panic("entity") }
+    let _ = self.state.apply_local_cell(dstate_sync::Cell::new(key, "value", life.birth_ver, self.clock(), value))
+  })
+}
+
+fn Author::remove(self : Author, key : String) -> dstate_sync::DeltaBatch {
+  self.changed(fn() { let _ = self.state.remove_local_entity(key, self.clock().dot()) })
+}
+
+fn number(value : Int) -> dstate_sync::CellValue { dstate_sync::CellValue::Int64(value.to_int64()) }
+
+fn same_state(a : dstate_sync::SyncStore, b : dstate_sync::SyncStore) -> Bool {
+  a.canonical_projection() == b.canonical_projection() && a.live_state_digest() == b.live_state_digest() &&
+  a.has_causal_context(b.causal_context())
+}
+
+fn with_scratch(run : (String) -> Unit) -> Unit {
+  let base = on_disk(fs_ops::known_dir(fs_ops::KnownDir::Temp)) + "/seep-node-" + base64::hex_encode(on_disk(fs_ops::random_bytes(8)))
+  on_disk(fs_ops::mkdir_exclusive(base))
+  run(base)
+  on_disk(fs_ops::remove(base, true))
+}
+
+fn raw[T](result : Result[T, sqlite::SqliteError]) -> T {
+  match result {
+    Ok(value) => value
+    Err(e) => panic(e.message)
+  }
+}
+
+test "ten thousand writes to ten keys leave a bounded log that restores the same state" (w : World) {
+  with_scratch(fn(base) {
+    let domain = test_domain()
+    let id = make_identity(domain, 3000)
+    let (roster, keys) = make_group(domain, id, make_identity(domain, 3010), 3020)
+    let config = GroupConfig::{ domain, identity: id, roster, keys }
+    let path = base + "/node.db"
+    let store = ok(NodeStore::open(path))
+    // Whether a commit reaches the disk changes nothing that is counted here.
+    raw(store.db.exec("PRAGMA synchronous=OFF;"))
+    let node = bind_node(w, id, store, [], KeepAliveProfile::Desktop, 3030)
+    let group = ok(node.add_group(config, now_us()))
+    let author = Author::{ ..Author::new(0), actor: id.device_card().actor_id() }
+    let mut most_rows = 0L
+    let mut early_pages = 0L
+    for i in 0..<10000 {
+      ok(node.apply_local_delta(w, group, author.put("key/" + (i % 10).to_string(), number(i)), now_us()))
+      if i % 97 == 0 || i % 64 >= 62 {
+        let rows = ok(store.version_row_count(group))
+        if rows > most_rows { most_rows = rows }
+      }
+      if i == 999 { early_pages = raw(store.db.pragma_int("page_count")) }
+    }
+    guard node.group_stats(group) is Some(stats) else { panic("stats") }
+    expect(stats.deltas_persisted == 10000 && stats.last_fault == "", "a write was lost: " + stats.last_fault)
+    expect(most_rows >= 32L && most_rows <= 64L, "the log had " + most_rows.to_string() + " rows")
+    let late_pages = raw(store.db.pragma_int("page_count"))
+    expect(late_pages <= early_pages + 4L, early_pages.to_string() + " pages grew to " + late_pages.to_string())
+    expect(ok(node.group_projection(group)) == author.state.canonical_projection(), "the node has another state")
+    node.close(w, now_us())
+
+    let reopened = ok(NodeStore::open(path))
+    expect(ok(reopened.version_row_count(group)) <= 64L, "a restart replays too much")
+    expect(same_state(ok(reopened.load_sync_store(group)), author.state), "the restored state differs")
+    let again = bind_node(w, id, reopened, [], KeepAliveProfile::Desktop, 3040)
+    let _ = ok(again.add_group(config, now_us()))
+    for i in 0..<200 { ok(again.apply_local_delta(w, group, author.put("key/0", number(i)), now_us())) }
+    expect(ok(reopened.version_row_count(group)) <= 64L, "nothing is compacted after a restart")
+    expect(same_state(ok(reopened.load_sync_store(group)), author.state), "the state after a restart differs")
+    again.close(w, now_us())
+  })
+}
+
+test "a snapshot of several rows keeps concurrent versions, deletions and the rest of the store" {
+  let store = ok(NodeStore::open_in_memory())
+  let group = det_bytes(3100, 32)
+  let other = det_bytes(3101, 32)
+  let one = Author::new(3102)
+  let two = Author::new(3103)
+  let state = dstate_sync::SyncStore::new()
+  let persist = fn(batch : dstate_sync::DeltaBatch) {
+    let _ = ok(store.persist_delta(group, batch, [], []))
+    expect(state.apply_batch_checked(batch).is_ok(), "the batch does not apply")
+  }
+  let writes : Array[dstate_sync::DeltaBatch] = []
+  for i in 0..<40 {
+    let key = "entity/" + i.to_string()
+    writes.push(one.put(key, dstate_sync::CellValue::Bytes(det_bytes(3200 + i, 9000))))
+    persist(writes[i])
+    // The other device never saw that one, so both births and both values live on.
+    if i % 3 == 0 { persist(two.put(key, dstate_sync::CellValue::Str("other " + i.to_string()))) }
+  }
+  for i in 0..<40 {
+    if i % 5 == 0 { persist(one.remove("entity/" + i.to_string())) }
+  }
+  expect(state.all_births("entity/3").length() == 2, "no entity has two births")
+  let kept = Author::new(3104)
+  let _ = ok(store.persist_delta(other, kept.put("x", number(1)), [], []))
+  raw(store.db.exec("INSERT INTO ctx VALUES (x'00', x'', x'')"))
+  let _ = raw(raw(store.db.prepare("INSERT INTO ctx VALUES (?, x'', x'07')")).execute(
+    params=sqlite::Params::new().push_blob(group.as_view())))
+
+  let before = ok(store.version_row_count(group))
+  let rows = ok(store.compact_group(group, state))
+  expect(rows > 2 && rows.to_int64() < before, "a snapshot of " + rows.to_string() + " rows")
+  expect(ok(store.version_row_count(group)) == rows.to_int64(), "the count of rows differs")
+  let restored = ok(store.load_sync_store(group))
+  expect(same_state(restored, state), "the state changed")
+  expect(same_state(ok(store.load_sync_store(other)), kept.state), "another group changed")
+  // A late copy of a deleted entity must not bring it back.
+  expect(restored.apply_batch_checked(writes[5]).is_ok() && !restored.is_live("entity/5"), "a deletion was forgotten")
+  let saved = raw(raw(store.db.prepare("SELECT dot_context, roster FROM ctx WHERE group_id = ?")).query_all_binary(
+    params=sqlite::Params::new().push_blob(group.as_view())))
+  expect(saved.bytes(0, 0) == Some(state.causal_context().encode_binary()) && saved.bytes(0, 1) == Some("\u{7}".to_bytes()), "ctx is wrong")
+  // Appending goes on behind the snapshot.
+  persist(one.put("entity/1", number(5)))
+  expect(ok(store.version_row_count(group)) == rows.to_int64() + 1L, "the next row replaced one")
+  expect(same_state(ok(store.load_sync_store(group)), state), "the state after the next row differs")
+  expect(ok(store.compact_group(det_bytes(3105, 32), dstate_sync::SyncStore::new())) == 0, "an empty state has rows")
+  ok(store.close())
+}
+
+test "a compaction that fails leaves every row, and the group goes on" (w : World) {
+  let domain = test_domain()
+  let id = make_identity(domain, 3300)
+  let (roster, keys) = make_group(domain, id, make_identity(domain, 3310), 3320)
+  let store = ok(NodeStore::open_in_memory())
+  let node = bind_node(w, id, store, [], KeepAliveProfile::Desktop, 3330)
+  let group = ok(node.add_group(GroupConfig::{ domain, identity: id, roster, keys }, now_us()))
+  let author = Author::{ ..Author::new(0), actor: id.device_card().actor_id() }
+  let write = fn(times : Int) {
+    for i in 0..<times { ok(node.apply_local_delta(w, group, author.put("key", number(i)), now_us())) }
+  }
+  raw(store.db.exec("CREATE TRIGGER fail BEFORE DELETE ON versions BEGIN SELECT RAISE(ABORT, 'disk trouble'); END"))
+  write(100)
+  expect(ok(store.version_row_count(group)) == 100L, "rows were lost")
+  expect(node.group_stats(group) is Some(stats) && stats.last_fault.contains("disk trouble"), "the failure was not reported")
+  expect(same_state(ok(store.load_sync_store(group)), author.state), "the state changed")
+  raw(store.db.exec("DROP TRIGGER fail"))
+  write(64)
+  expect(ok(store.version_row_count(group)) < 64L, "it was not tried again")
+  expect(same_state(ok(store.load_sync_store(group)), author.state), "the state after that differs")
+  node.close(w, now_us())
+}
+
+test "a persisted batch that does not apply is an error" {
+  let store = ok(NodeStore::open_in_memory())
+  let group = det_bytes(3400, 32)
+  let author = Author::new(3401)
+  let _ = ok(store.persist_delta(group, author.put("a", number(1)), [], []))
+  // A cell whose entity is nowhere: it can be decoded, but not applied.
+  let whole = author.put("b", number(2))
+  let orphan = dstate_sync::DeltaBatch::{ ..whole, entities: [] }
+  let _ = ok(store.persist_delta(group, orphan, [], []))
+  match store.load_sync_store(group) {
+    Err(e) => expect(e.to_string().contains("corrupt persisted delta batch"), e.to_string())
+    Ok(_) => panic("a corrupt batch was skipped")
+  }
+  raw(store.db.exec("UPDATE versions SET batch = x'FF' WHERE seq = 2"))
+  expect(store.load_sync_store(group) is Err(NodeError::Seep(_)), "an unreadable batch was skipped")
+  ok(store.close())
+}
+
+test "a store of another schema version is refused and left as it is" {
+  with_scratch(fn(base) {
+    let path = base + "/node.db"
+    let first = ok(NodeStore::open(path))
+    expect(ok(first.pragmas()) == ("wal", 2L), "the pragmas do not hold")
+    expect(raw(first.db.pragma_int("user_version")) == 1L, "a new store has no version")
+    let author = Author::new(3500)
+    let group = det_bytes(3501, 32)
+    let _ = ok(first.persist_delta(group, author.put("a", number(1)), [], []))
+    ok(first.close())
+    let again = ok(NodeStore::open(path))
+    expect(same_state(ok(again.load_sync_store(group)), author.state), "the state did not survive")
+    ok(again.close())
+    // 0 is what a store has that was written without a version.
+    for version in [0L, 2L, 99L] {
+      let db = raw(sqlite::Db::open(path))
+      raw(db.exec_all("PRAGMA journal_mode=DELETE; PRAGMA user_version=" + version.to_string()))
+      raw(db.close())
+      match NodeStore::open(path) {
+        Err(NodeError::Invalid(message)) => expect(message.contains("version " + version.to_string() + ","), message)
+        _ => panic("version " + version.to_string() + " was opened")
+      }
+      let after = raw(sqlite::Db::open(path))
+      expect(raw(after.pragma_int("user_version")) == version && raw(after.pragma_text("journal_mode")) == "delete", "it was changed")
+      raw(after.close())
+    }
+  })
+}

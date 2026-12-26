@@ -14,36 +14,58 @@ pub struct BlindStateDb {
   priv mut cached_now_ms : Int64
 }
 
+///| Raise this with every change of a table. A database of any other version is refused, never converted.
+let blind_schema_version : Int64 = 1L
+
+let blind_schema : String =
+"CREATE TABLE IF NOT EXISTS blind_meta (" +
+"id INTEGER PRIMARY KEY CHECK (id = 1), " +
+"epoch_id BLOB NOT NULL, " +
+"last_now_ms INTEGER NOT NULL" +
+"); " +
+"CREATE TABLE IF NOT EXISTS blind_rows (" +
+"epoch_id BLOB NOT NULL, " +
+"row_key TEXT NOT NULL, " +
+"row_value BLOB NOT NULL, " +
+"PRIMARY KEY (epoch_id, row_key)" +
+");"
+
+fn blind_sql[T](result : Result[T, sqlite::SqliteError]) -> Result[T, BlindHostError] {
+  match result {
+    Ok(value) => Ok(value)
+    Err(e) => Err(sqlite_err(e))
+  }
+}
+
+///| Refuse a database this package did not write before anything in it changes. Returns whether it is empty.
+fn check_blind_version(db : sqlite::Db) -> Result[Bool, BlindHostError] {
+  let version = blind_sql(db.pragma_int("user_version"))?
+  if version == blind_schema_version { return Ok(false) }
+  if version == 0L {
+    let stmt = blind_sql(db.prepare("SELECT count(*) FROM sqlite_master;"))?
+    let rows = stmt.query_all_binary()
+    let _ = stmt.finalize()
+    if blind_sql(rows)?.int64(0, 0) == Some(0L) { return Ok(true) }
+  }
+  Err(BlindHostError::InvalidState(
+    "the state database has schema version " + version.to_string() + ", but only version " +
+    blind_schema_version.to_string() + " is supported"
+  ))
+}
+
 fn init_blind_schema(db : sqlite::Db) -> Result[Int64, BlindHostError] {
-  match db.exec("PRAGMA journal_mode=WAL;") {
-    Ok(_) => ()
-    Err(e) => return Err(sqlite_err(e))
+  let _ = check_blind_version(db)?
+  blind_sql(db.exec_all("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;"))?
+  if blind_sql(db.pragma_int("synchronous"))? != 2L {
+    return Err(BlindHostError::Sqlite("synchronous=FULL was refused"))
   }
-  match db.exec("PRAGMA synchronous=FULL;") {
-    Ok(_) => ()
-    Err(e) => return Err(sqlite_err(e))
-  }
-  match db.exec(
-    "CREATE TABLE IF NOT EXISTS blind_meta (" +
-    "id INTEGER PRIMARY KEY CHECK (id = 1), " +
-    "epoch_id BLOB NOT NULL, " +
-    "last_now_ms INTEGER NOT NULL" +
-    ");"
-  ) {
-    Ok(_) => ()
-    Err(e) => return Err(sqlite_err(e))
-  }
-  match db.exec(
-    "CREATE TABLE IF NOT EXISTS blind_rows (" +
-    "epoch_id BLOB NOT NULL, " +
-    "row_key TEXT NOT NULL, " +
-    "row_value BLOB NOT NULL, " +
-    "PRIMARY KEY (epoch_id, row_key)" +
-    ");"
-  ) {
-    Ok(_) => ()
-    Err(e) => return Err(sqlite_err(e))
-  }
+  // Looked at again under the write lock, since another process may have made the tables meanwhile.
+  db.transaction_err(fn(tx) -> Result[Unit, BlindHostError] {
+    if check_blind_version(tx)? {
+      blind_sql(tx.exec_all(blind_schema + " PRAGMA user_version=" + blind_schema_version.to_string() + ";"))?
+    }
+    Ok(())
+  }, sqlite_err)?
   let stmt = match db.prepare("SELECT last_now_ms FROM blind_meta WHERE id = 1;") {
     Ok(s) => s
     Err(e) => return Err(sqlite_err(e))
@@ -68,6 +90,7 @@ fn init_blind_schema(db : sqlite::Db) -> Result[Int64, BlindHostError] {
 }
 
 ///| Open or create a durable SQLite state database at `path`.
+///| A database of another schema version is refused and left as it is.
 pub fn BlindStateDb::open(path : String, busy_timeout_ms : Int = 5000) -> Result[BlindStateDb, BlindHostError] {
   let db = match sqlite::Db::open(path, busy_timeout_ms=busy_timeout_ms) {
     Ok(d) => d

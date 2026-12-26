@@ -137,22 +137,11 @@ fn Index::prepare(self : Index) -> Result[Unit, String] {
   let version = sql_result(self.db.pragma_int("user_version"))?
   if version == 0L && self.count("SELECT count(*) FROM sqlite_master")? == 0 {
     sql_result(self.db.exec_all("BEGIN IMMEDIATE; " + schema + " PRAGMA user_version=" + schema_version.to_string() + "; COMMIT;"))?
-  } else if version == 2L {
-    self.from_version_2()?
   } else if version != schema_version {
     return Err("the index was written by another version of this package, so the folder needs a new one")
   }
   self.case_insensitive = self.int_setting("caseless")? == 1L
   self.load_ctx()
-}
-
-fn Index::from_version_2(self : Index) -> Result[Unit, String] {
-  self.transaction(fn() {
-    sql_result(self.db.exec_all("ALTER TABLE blobs ADD COLUMN sealed_ns INTEGER; ALTER TABLE trash ADD COLUMN fresh BLOB; " +
-      location_schema))?
-    self.rebuild_locations()?
-    sql_result(self.db.exec_all("PRAGMA user_version=" + schema_version.to_string()))
-  })
 }
 
 fn Index::load_ctx(self : Index) -> Result[Unit, String] {
@@ -532,31 +521,6 @@ fn Index::add_locations(self : Index, id : Int64, first : Int, page : Bytes) -> 
       params().push_int64(hash8(page, i)).push_int64(id).push_int(first + i))?
   }
   Ok(())
-}
-
-///| Make the locations of all chunks anew from the manifests.
-fn Index::rebuild_locations(self : Index) -> Result[Unit, String] {
-  self.transaction(fn() {
-    // What forgotten blobs left would come back, and `sweep_step` never removes the same rows twice.
-    self.exec("DELETE FROM manifest_pages WHERE blob IN (SELECT blob FROM orphans)", params())?
-    self.exec("DELETE FROM orphans", params())?
-    self.exec("DELETE FROM chunk_locations", params())?
-    let mut after = (0L, -1L)
-    while true {
-      let (blob, page) = after
-      let rows = self.query("SELECT blob,page,data FROM manifest_pages WHERE (blob,page)>(?,?) ORDER BY blob,page LIMIT 16",
-        params().push_int64(blob).push_int64(page))?
-      if rows.rows() == 0 { return Ok(()) }
-      for r in 0..<rows.rows() {
-        guard rows.int64(r, 0) is Some(id) && rows.int64(r, 1) is Some(number) && rows.bytes(r, 2) is Some(data) else {
-          return Err("invalid manifest page")
-        }
-        self.add_locations(id, number.to_int() * dstate_sync::manifest_page_max_entries, data)?
-        after = (id, number)
-      }
-    }
-    Ok(())
-  })
 }
 
 ///| Digests of other content that may have a chunk whose hash begins like this.

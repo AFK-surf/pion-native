@@ -267,9 +267,9 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
 - 文件：缓存里已有的读、不超过 64 KiB 并且经过缓存的写，都当场做完，因为小块写交给环大约要慢十倍；其余的在环里等。如果没写进硬盘的数据太多，系统会让写的人等。连续两次等了 1 毫秒以上，接下来 100 倍的时间里，写就改走环，之后再试。macOS 上只有线程能等文件：小块的读和写当场做完，发现要等时，接下来一段时间就交给管文件的线程（最多 32 个）；大块的、`sync` 和 `direct` 一直交给它们。
 - 每个任务占两段内存映射，而 Linux 默认只给一个进程 65530 段（`vm.max_map_count`），所以大约能开 32000 个任务。再多会返回 `Os(12)`。macOS 没有这个限制，试过同时开 2 万个。
 - 任务被取消时，正在进行的文件读写仍会做完，和用线程时一样。
-- 在 Linux 上，如果 io_uring 本身坏了，程序会退出：任务交出去的内存，内核可能还在写。
+- 如果 io_uring 本身坏了（macOS 上是 kqueue），程序会退出：io_uring 坏了时，任务交出去的内存，内核可能还在写；kqueue 坏了时，没有办法再叫任务继续。
 - AddressSanitizer 和 ThreadSanitizer 需要有人告诉它们栈换了。用 GCC 的 `-fsanitize=address` 或 `thread` 编译 C 部分时，这件事已经做好；别的同类工具没有试过。
-- **程序必须由 `pionc` 链接。** Pion 自己的那些等待，是靠链接参数（`--wrap`，macOS 上是 `-interposable`，都写在这个包的 `pion.toml` 里）转到这个库的。用别的方式链接的程序，`open` 会返回 `Unsupported`。因为这个参数，凡是用了这个包的 Linux 程序，每次调用 `Channel` 或 `Mutex` 都要多花 2 到 4 纳秒，不用 `Fibers` 也一样。
+- **程序必须由 `pionc` 链接。** Pion 自己的那些等待，是靠链接参数（`--wrap`，macOS 上是 `-interposable`，都写在这个包的 `pion.toml` 里）转到这个库的。用别的方式链接的程序，`open` 会返回 `Unsupported`；要在 macOS 12 之前的系统上运行的程序（`MACOSX_DEPLOYMENT_TARGET`）也一样，除非它自己的 `pion.toml` 在 `[link.macos]` 的 `flags` 里加上 `-Wl,-bind_at_load`。因为这个参数，凡是用了这个包的程序，每次调用 `Channel` 或 `Mutex` 都会先经过这个库，不用 `Fibers` 也一样：在 Linux 上每次多花 2 到 4 纳秒，macOS 上没有量过。
 
 ### `Fibers` 测过什么
 

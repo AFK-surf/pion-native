@@ -319,12 +319,16 @@ try it:
 - Every task takes two mappings, of which Linux gives a process 65530 (`vm.max_map_count`): about 32,000 tasks. One too
   many is refused with `Os(12)`. macOS has no such limit; 20,000 tasks at once were tried there.
 - A read or write of a file goes on to its end when its task is canceled, as with threads.
-- If io_uring itself fails, on Linux, the program ends: the kernel may still be writing to what the tasks gave it.
+- If io_uring itself fails, or on macOS the kqueue, the program ends: with io_uring the kernel may still be writing to
+  what the tasks gave it, and without a kqueue no task could be told to go on.
 - AddressSanitizer and ThreadSanitizer have to be told of each change of the stack. That is done where the C part is built
   with one of them (GCC's `-fsanitize=address` or `thread`), and nothing is known of other such tools.
 - **It needs `pionc` to link the program.** Pion's own waits come to this library through the linker (`--wrap`, on macOS
-  `-interposable`, in this package's `pion.toml`). A program that something else links gets `Unsupported` from `open`. In every Linux program with this package,
-  a call of a `Channel` or `Mutex` takes 2 to 4 ns more because of that, also without `Fibers`.
+  `-interposable`, in this package's `pion.toml`). A program that something else links gets `Unsupported` from `open`.
+  So does one that is linked for a macOS before 12 (`MACOSX_DEPLOYMENT_TARGET`), unless its own `pion.toml` adds
+  `-Wl,-bind_at_load` to the `flags` of `[link.macos]`. In every program with this package a call of a `Channel` or
+  `Mutex` goes through this library because of that, also without `Fibers`: 2 to 4 ns more on Linux; on macOS that was
+  not measured.
 
 ### What was measured of `Fibers`
 

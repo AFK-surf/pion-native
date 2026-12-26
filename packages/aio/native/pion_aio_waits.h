@@ -49,7 +49,9 @@ static int waits_linked(void) { return 1 WAITS(HAS); }
 /* The linker of macOS has no `--wrap`. With `-interposable` (see `pion.toml`) it has each call from one file to another go
  * through a place that holds the address, one for each function, and those places are ours to change. That happens before
  * `main`, so no thread has read one of them yet, and only in the program or library that this code is a part of. The real
- * ones are `volatile`: a compiler that knows what they hold calls by name, which is one more such place, and leads back. */
+ * ones are `volatile`: a compiler that knows what they hold calls by name, which is one more such place, and leads back.
+ * A program linked for a macOS before 12 has places that are filled in only at the first call (`__la_symbol_ptr`). What
+ * they hold until then tells nothing, so such a program gets no `Fibers`, unless it is linked with `-bind_at_load`. */
 #include <dlfcn.h>
 #include <mach-o/getsect.h>
 #include <mach/mach.h>
@@ -81,11 +83,11 @@ static void lead_all(const struct mach_header_64 *image, const char *segment, co
 }
 __attribute__((constructor)) static void waits_lead(void) {
   Dl_info mine;
+  unsigned long late = 0;
   pion_aio_waits_mark();
-  if (!dladdr((void *)pion_aio_waits_mark, &mine)) return;
+  if (!dladdr((void *)pion_aio_waits_mark, &mine) || (getsectiondata(mine.dli_fbase, "__DATA", "__la_symbol_ptr", &late) && late)) return;
   lead_all(mine.dli_fbase, "__DATA_CONST", "__got");
   lead_all(mine.dli_fbase, "__DATA", "__got");
-  lead_all(mine.dli_fbase, "__DATA", "__la_symbol_ptr");
 }
 #endif
 

@@ -25,6 +25,7 @@
 #include <string.h>
 #if !defined(_WIN32)
 #include <net/if.h>
+#include <netinet/in.h>
 #include <sys/resource.h>
 #else
 #ifndef WIN32_LEAN_AND_MEAN
@@ -2659,6 +2660,35 @@ static void test_multicast_bind_and_validation(void) {
     // Unicast bind remains exclusive on its own port and on a multicast-held port.
     int64_t u1 = pion_udp_bind(4, 0, 0, 0, 0, -1);
     CHECK(u1 > 0, "unicast bind failed");
+    int64_t recv_buf = pion_udp_recv_buffer_size(u1);
+    int64_t send_buf = pion_udp_send_buffer_size(u1);
+    printf("note unicast_default_buffers: recv=%lld send=%lld bytes\n", (long long)recv_buf, (long long)send_buf);
+    CHECK(recv_buf > 0 && send_buf > 0, "positive default socket buffers");
+#if defined(__APPLE__) || defined(_WIN32)
+    CHECK(recv_buf >= 1024 * 1024 && send_buf >= 512 * 1024, "unicast default buffer floors");
+#endif
+    // Multicast retains the system defaults even when unicast requests larger buffers.
+#if defined(_WIN32)
+    SOCKET raw = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(raw != INVALID_SOCKET, "raw UDP socket");
+    int opt_len = (int)sizeof(int);
+#else
+    int raw = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(raw >= 0, "raw UDP socket");
+    socklen_t opt_len = (socklen_t)sizeof(int);
+#endif
+    int raw_recv = 0;
+    int raw_send = 0;
+    CHECK(getsockopt(raw, SOL_SOCKET, SO_RCVBUF, (char *)&raw_recv, &opt_len) == 0, "raw SO_RCVBUF");
+    opt_len = sizeof(raw_send);
+    CHECK(getsockopt(raw, SOL_SOCKET, SO_SNDBUF, (char *)&raw_send, &opt_len) == 0, "raw SO_SNDBUF");
+#if defined(_WIN32)
+    closesocket(raw);
+#else
+    close(raw);
+#endif
+    CHECK(pion_udp_recv_buffer_size(r1) == raw_recv, "multicast receive buffer changed");
+    CHECK(pion_udp_send_buffer_size(r1) == raw_send, "multicast send buffer changed");
     int32_t uport = local_addr(u1).port;
     CHECK(pion_udp_bind(4, 0, 0, uport, 0, -1) == PION_UDP_E_OS_BASE - TEST_EADDRINUSE,
           "unicast duplicate port must return EADDRINUSE");

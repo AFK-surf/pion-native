@@ -974,8 +974,27 @@ static void disable_udp_ioctl(SOCKET s, DWORD code) {
 }
 #endif
 
+static void ensure_min_buffer_size(pion_udp_fd_t fd, int optname, const int *ladder, size_t count) {
+    int cur = 0;
+    int have_cur = get_opt_int(fd, SOL_SOCKET, optname, &cur) == 0;
+    for (size_t i = 0; i < count; i++) {
+#if defined(PION_UDP_LINUX)
+        // Linux reports twice the requested size, subject to kernel limits.
+        int target = ladder[i] * 2;
+#else
+        int target = ladder[i];
+#endif
+        if (have_cur && cur >= target) {
+            return;
+        }
+        if (set_opt_int(fd, SOL_SOCKET, optname, ladder[i]) == 0) {
+            return;
+        }
+    }
+}
+
 // Applies the QUIC socket configuration to a freshly bound non-blocking socket.
-static int32_t configure_socket(pion_udp_fd_t fd, pion_udp_slot_t *cfg) {
+static int32_t configure_socket(pion_udp_fd_t fd, pion_udp_slot_t *cfg, int is_multicast) {
     struct sockaddr_storage local;
     socklen_t local_len = (socklen_t)sizeof(local);
     memset(&local, 0, sizeof(local));
@@ -997,6 +1016,13 @@ static int32_t configure_socket(pion_udp_fd_t fd, pion_udp_slot_t *cfg) {
     cfg->sendmsg_einval = 0;
     cfg->apple_fast = 0;
     cfg->encode_src_ip = 1;
+
+    if (!is_multicast) {
+        static const int recv_ladder[] = {4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024};
+        static const int send_ladder[] = {2 * 1024 * 1024, 1024 * 1024, 512 * 1024};
+        ensure_min_buffer_size(fd, SO_RCVBUF, recv_ladder, sizeof(recv_ladder) / sizeof(recv_ladder[0]));
+        ensure_min_buffer_size(fd, SO_SNDBUF, send_ladder, sizeof(send_ladder) / sizeof(send_ladder[0]));
+    }
 
 #if defined(_WIN32)
     disable_udp_ioctl(fd, SIO_UDP_CONNRESET);
@@ -2137,10 +2163,10 @@ static int32_t create_udp_socket(int32_t family, pion_udp_fd_t *out_fd) {
     return 0;
 }
 
-static int64_t publish_socket(pion_udp_fd_t fd) {
+static int64_t publish_socket(pion_udp_fd_t fd, int is_multicast) {
     pion_udp_slot_t cfg;
     memset(&cfg, 0, sizeof(cfg));
-    int32_t rc = configure_socket(fd, &cfg);
+    int32_t rc = configure_socket(fd, &cfg, is_multicast);
     if (rc != 0) {
         close_fd(fd);
         return rc;
@@ -2232,7 +2258,7 @@ int64_t pion_udp_bind(
         close_fd(fd);
         return os_status(e);
     }
-    return publish_socket(fd);
+    return publish_socket(fd, 0);
 }
 
 int64_t pion_udp_bind_multicast(int32_t family, int32_t port) {
@@ -2276,7 +2302,7 @@ int64_t pion_udp_bind_multicast(int32_t family, int32_t port) {
         close_fd(fd);
         return os_status(e);
     }
-    return publish_socket(fd);
+    return publish_socket(fd, 1);
 }
 
 // ---------------------------------------------------------------------------------------------

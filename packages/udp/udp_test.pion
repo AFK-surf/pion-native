@@ -255,7 +255,12 @@ test "socket_buffers" {
   let recv = bind_v4()
   for sock in [send, recv] {
     let before = ok_or_panic(sock.send_buffer_size(), "send_buffer_size")
-    expect(before != size * factor, "make sure buffer is not already desired size")
+    let recv_before = ok_or_panic(sock.recv_buffer_size(), "recv_buffer_size")
+    expect(before > 0L && recv_before > 0L, "positive default socket buffers")
+    if factor == 1L {
+      expect(recv_before >= 1048576L, "default recv buffer: " + recv_before.to_string())
+      expect(before >= 524288L, "default send buffer: " + before.to_string())
+    }
     ok_or_panic(sock.set_send_buffer_size(size), "set_send_buffer_size")
     let after = ok_or_panic(sock.send_buffer_size(), "send_buffer_size after")
     expect(after == size * factor, "send buffer " + before.to_string() + " -> " + after.to_string())

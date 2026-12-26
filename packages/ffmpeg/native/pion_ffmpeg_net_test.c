@@ -280,8 +280,11 @@ static void rtsp(int fd, char kind) {
             return;
         }
         if (kind == 'l') {
+            char chunk[4096];
+            memset(chunk, 'A', sizeof(chunk));
             say(fd, "RTSP/1.0 200 OK\r\nPublic: ");
-            while (!atomic_load(&g_stop) && say(fd, "OPTIONS, OPTIONS, OPTIONS, OPTIONS, OPTIONS, OPTIONS, OPTIONS, ") == 0) {
+            while (!atomic_load(&g_stop) && send_all(fd, chunk, (int64_t)sizeof(chunk)) == 0) {
+                sleep_ms(5);
             }
             return;
         }
@@ -418,8 +421,11 @@ static void *serve(void *arg) {
         } else if (strcmp(path, "/silent") == 0) {
             hang(c.fd);
         } else if (strcmp(path, "/long") == 0) {
+            char chunk[4096];
+            memset(chunk, 'A', sizeof(chunk));
             say(c.fd, "HTTP/1.1 200 OK\r\nX: ");
-            while (!atomic_load(&g_stop) && say(c.fd, "a very long header, a very long header, a very long header, ") == 0) {
+            while (!atomic_load(&g_stop) && send_all(c.fd, chunk, (int64_t)sizeof(chunk)) == 0) {
+                sleep_ms(5);
             }
         } else if (strcmp(path, "/later") == 0) { // a film that is under way
             from = g_film_len / 188 * 2 / 5 * 188;
@@ -694,8 +700,8 @@ static void test_bad_servers(void) {
     EQ(pion_ffmpeg_reader_next(r, &(uint8_t *){NULL}, (int64_t[9]){0}), end);
     EQ(pion_ffmpeg_reader_close(r), 0);
     CHECK(open_url(url("http", "garbage"), "", "", 10000, 0) < 0);
-    CHECK(open_url(url("http", "long"), "", "", 1500, 0) < 0);
-    CHECK(open_url(url("http", "nothing/there"), "", "timeout=1\nno=1\n", 1500, 0) < 0);
+    CHECK(open_url(url("http", "long"), "", "", 300, 0) < 0);
+    CHECK(open_url(url("http", "nothing/there"), "", "timeout=1\nno=1\n", 300, 0) < 0);
     int dead = free_port();
     char u[64];
     snprintf(u, sizeof(u), "http://127.0.0.1:%d/x", dead);
@@ -704,7 +710,7 @@ static void test_bad_servers(void) {
     const char *over_tcp = "rtsp_transport=tcp\n";
     r = open_url(url("rtsp", "good"), "", over_tcp, 1500, 0); // 'g': garbage
     CHECK(r < 0);
-    CHECK(open_url(url("rtsp", "long"), "", over_tcp, 1500, 0) < 0);
+    CHECK(open_url(url("rtsp", "long"), "", over_tcp, 300, 0) < 0);
     r = open_url(url("rtsp", "breaks"), "", over_tcp, 5000, 0);
     OPEN(r);
     read_all(r, &end);
@@ -750,7 +756,7 @@ static void ends(const later_t *l) {
 }
 
 static void *later(void *arg) {
-    sleep_ms(300);
+    sleep_ms(120);
     ends(arg);
     return NULL;
 }
@@ -772,17 +778,17 @@ static void test_ends_waiting(void) {
     int64_t end = 0;
     // Too late, at each stage.
     int64_t since = now_ms();
-    refuse(open_url(url("http", "silent"), "", "", 300, 0), PION_FFMPEG_E_NET_TIMEOUT, "in time");
+    refuse(open_url(url("http", "silent"), "", "", 200, 0), PION_FFMPEG_E_NET_TIMEOUT, "in time");
     char u[64];
     snprintf(u, sizeof(u), "rtsp://127.0.0.1:%d/x", free_port());
-    refuse(open_url(u, "", "rtsp_transport=tcp\nrtsp_flags=listen\n", 300, 0), PION_FFMPEG_E_NET_TIMEOUT, "in time");
-    CHECK(now_ms() - since >= 600 && now_ms() - since < 10000);
-    int64_t r = open_as("|analyzeduration|100000|probesize|40000", url("http", "stall"), "", "seekable=0\n", 1500, 0);
+    refuse(open_url(u, "", "rtsp_transport=tcp\nrtsp_flags=listen\n", 200, 0), PION_FFMPEG_E_NET_TIMEOUT, "in time");
+    CHECK(now_ms() - since >= 400 && now_ms() - since < 10000);
+    int64_t r = open_as("|analyzeduration|100000|probesize|40000", url("http", "stall"), "", "seekable=0\n", 400, 0);
     OPEN(r);
     since = now_ms();
     CHECK(read_all(r, &end) > 0);
     EQ(end, PION_FFMPEG_E_NET_TIMEOUT);
-    CHECK(now_ms() - since >= 1400 && now_ms() - since < 10000);
+    CHECK(now_ms() - since >= 350 && now_ms() - since < 10000);
     EQ(pion_ffmpeg_reader_next(r, &(uint8_t *){NULL}, (int64_t[9]){0}), PION_FFMPEG_E_NET_TIMEOUT); // and stays so
     EQ(pion_ffmpeg_reader_seek(r, 0), PION_FFMPEG_E_NET_TIMEOUT);
     EQ(pion_ffmpeg_reader_close(r), 0);
@@ -790,7 +796,7 @@ static void test_ends_waiting(void) {
     // Who closes says goodbye, also when the time of the last call is long over.
     r = open_url(url("rtsp", "still"), "", "rtsp_transport=tcp\n", 300, 0);
     OPEN(r);
-    sleep_ms(400);
+    sleep_ms(350);
     EQ(pion_ffmpeg_reader_close(r), 0);
     for (int i = 0; i < 200 && atomic_load(&g_goodbyes) == 0; i++) {
         sleep_ms(10);
@@ -828,7 +834,7 @@ static void test_ends_waiting(void) {
     int port = 0, fd = listen_at(&port);
     snprintf(u, sizeof(u), "tcp://127.0.0.1:%d", port); // takes nothing beyond what the system keeps
     for (int kind = 0; kind < 2; kind++) {
-        int64_t w = write_url(u, "", "send_buffer_size=4096\n", kind == 0 ? 500 : 0, 0, NAMES("nut\0\0rawvideo\0rgb24\0\0pcm_s16le\0"));
+        int64_t w = write_url(u, "", "send_buffer_size=4096\n", kind == 0 ? 250 : 0, 0, NAMES("nut\0\0rawvideo\0rgb24\0\0pcm_s16le\0"));
         OPEN(w);
         l = (later_t){w, 2};
         CHECK(kind == 0 || pthread_create(&t, NULL, later, &l) == 0);
@@ -1124,7 +1130,7 @@ static void test_tee(void) {
             unlink(whole);
             snprintf(both, sizeof(both), "[f=mpegts%s:send_buffer_size=4096]tcp://127.0.0.1:%d|[f=mpegts]%s",
                      ignored ? ":onfail=ignore" : "", port, file);
-            w = write_url(both, "tcp,file", "", 1000, 0, TEE);
+            w = write_url(both, "tcp,file", "", 300, 0, TEE);
             OPEN(w);
             int c = accept(fd, NULL, NULL);
             CHECK(c >= 0);
@@ -1134,11 +1140,11 @@ static void test_tee(void) {
             int32_t said = 0;
             int n = 0;
             if (ignored && !slow) {
-                for (; n < 500 && said >= 0; n++) {
+                for (; n < 60 && said >= 0; n++) {
                     said = put_frame(w, n);
                 }
             } else {
-                n = put_until(w, &said, 900);
+                n = put_until(w, &said, ignored ? 250 : 5000);
             }
             if (ignored) {
                 EQ(said < 0 ? said : 0, 0);

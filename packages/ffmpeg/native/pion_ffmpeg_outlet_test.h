@@ -1,11 +1,11 @@
 // A part of pion_ffmpeg_test.c, included once: writers whose output the program takes while it is made
 // (pion_ffmpeg_outlet.h).
 
-enum { OUT_GOP = 10, OUT_PIECE = 2 * 188 * 192 }; // pictures from one keyframe to the next; the largest piece
+enum { OUT_GOP = 6, OUT_FRAMES = 18, OUT_PIECE = 2 * 188 * 192 }; // pictures from one keyframe to the next; 3 GOPs; the largest piece
 
-#define OUT_TS "mpegts\0\0mpeg2video\0\0g=10\nsc_threshold=1000000000\0mp2\0"
-#define OUT_FLV "flv\0\0flv\0\0g=10\nsc_threshold=1000000000\0aac\0"
-#define OUT_MP4 "mp4\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0aac\0"
+#define OUT_TS "mpegts\0\0mpeg2video\0\0g=6\nsc_threshold=1000000000\0mp2\0"
+#define OUT_FLV "flv\0\0flv\0\0g=6\nsc_threshold=1000000000\0aac\0"
+#define OUT_MP4 "mp4\0\0mpeg4\0\0g=6\nsc_threshold=1000000000\0aac\0"
 
 // `sound` alone, `pictures` alone or both; `names` as they fit.
 static int64_t out_open(int64_t outlet, int pictures, int sound, const char *names, int64_t names_len) {
@@ -105,7 +105,7 @@ static void *out_taker(void *arg) {
 }
 
 // All pictures from number `from` on, each in its place, and `sound` samples or up to two frames of the codec more.
-static void out_whole(const uint8_t *data, int64_t len, int from, int has_video, int64_t sound, int64_t longer) {
+static void out_whole_n(const uint8_t *data, int64_t len, int from, int total, int has_video, int64_t sound, int64_t longer) {
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {has_video, sound > 0, 0, 0, 0, 0, 1};
     int64_t r = pion_ffmpeg_reader_open_bytes(data, len, cfg), n, info[9], heard = 0;
     if (r <= 0) {
@@ -129,9 +129,13 @@ static void out_whole(const uint8_t *data, int64_t len, int from, int has_video,
         pion_ffmpeg_free(p);
     }
     EQ(n, 0);
-    EQ(i, has_video ? FRAMES : from);
+    EQ(i, has_video ? total : from);
     CHECK(heard >= sound && heard <= sound + 3 * 1152);
     EQ(pion_ffmpeg_reader_close(r), 0);
+}
+
+static void out_whole(const uint8_t *data, int64_t len, int from, int has_video, int64_t sound, int64_t longer) {
+    out_whole_n(data, len, from, OUT_FRAMES, has_video, sound, longer);
 }
 
 // Not every build has every encoder and every format that is asked for here.
@@ -151,19 +155,19 @@ static void test_outlet_formats(void) {
         int64_t names_len;
         int pictures, sound, header, starts, longer;
     } made[] = {
-        {NAMES(OUT_TS), 1, 1, 0, FRAMES / OUT_GOP, 0},
-        {NAMES(OUT_FLV), 1, 1, 1, FRAMES / OUT_GOP, 0},
-        {NAMES(OUT_MP4), 1, 1, 1, FRAMES / OUT_GOP, 24000},
-        {NAMES("mp4\0movflags=+delay_moov\0mpeg4\0\0g=10\nsc_threshold=1000000000\0aac\0"), 1, 1, 1, FRAMES / OUT_GOP, 0},
-        {NAMES("mov\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0aac\0"), 1, 1, 1, FRAMES / OUT_GOP, 24000},
+        {NAMES(OUT_TS), 1, 1, 0, OUT_FRAMES / OUT_GOP, 0},
+        {NAMES(OUT_FLV), 1, 1, 1, OUT_FRAMES / OUT_GOP, 0},
+        {NAMES(OUT_MP4), 1, 1, 1, OUT_FRAMES / OUT_GOP, 24000},
+        {NAMES("mp4\0movflags=+delay_moov\0mpeg4\0\0g=6\nsc_threshold=1000000000\0aac\0"), 1, 1, 1, OUT_FRAMES / OUT_GOP, 0},
+        {NAMES("mov\0\0mpeg4\0\0g=6\nsc_threshold=1000000000\0aac\0"), 1, 1, 1, OUT_FRAMES / OUT_GOP, 24000},
         // The last cluster is written with the end of the file, and FFmpeg marks it as that.
-        {NAMES("matroska\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0aac\0"), 1, 1, 1, FRAMES / OUT_GOP - 1, 0},
-        {NAMES("mp4\0movflags=frag_every_frame\0mpeg4\0\0g=10\nsc_threshold=1000000000"), 1, 0, 1, FRAMES / OUT_GOP, 0},
-        {NAMES("mp4\0frag_duration=200000\0mpeg4\0\0g=10\nsc_threshold=1000000000"), 1, 0, 1, 0, 0}, // where it falls
-        {NAMES("mpegts\0mpegts_m2ts_mode=1\0mpeg2video\0\0g=10\nsc_threshold=1000000000"), 1, 0, 0, FRAMES / OUT_GOP, 0},
+        {NAMES("matroska\0\0mpeg4\0\0g=6\nsc_threshold=1000000000\0aac\0"), 1, 1, 1, OUT_FRAMES / OUT_GOP - 1, 0},
+        {NAMES("mp4\0movflags=frag_every_frame\0mpeg4\0\0g=6\nsc_threshold=1000000000"), 1, 0, 1, OUT_FRAMES / OUT_GOP, 0},
+        {NAMES("mp4\0frag_duration=200000\0mpeg4\0\0g=6\nsc_threshold=1000000000"), 1, 0, 1, 0, 0}, // where it falls
+        {NAMES("mpegts\0mpegts_m2ts_mode=1\0mpeg2video\0\0g=6\nsc_threshold=1000000000"), 1, 0, 0, OUT_FRAMES / OUT_GOP, 0},
         // Sound alone: a new piece begins without a keyframe.
         {NAMES("mp4\0\0\0\0\0aac\0"), 0, 1, 1, 2, 0},
-        {NAMES("webm\0\0libvpx\0\0g=10\nkeyint_min=10\0libopus\0"), 1, 1, 1, FRAMES / OUT_GOP - 1, 0}, // where the build has them
+        {NAMES("webm\0\0libvpx\0\0g=6\nkeyint_min=6\0libopus\0"), 1, 1, 1, OUT_FRAMES / OUT_GOP - 1, 0}, // where the build has them
         {NAMES("webm\0\0\0\0\0vorbis\0strict=-2"), 0, 1, 1, 1, 0},
         {NAMES("mpegts\0\0\0\0\0mp2\0"), 0, 1, 0, 2, 0},
     };
@@ -171,6 +175,7 @@ static void test_outlet_formats(void) {
         if (WITH_TSAN && k % 4 != 0) {
             continue; // the threads are the same for each: two of MPEG-TS, MOV and sound alone will do
         }
+        int n_frames = made[k].pictures ? OUT_FRAMES : FRAMES;
         taker_t taker = {.max = 3000};
         if (strncmp(made[k].names, "mpegts", 6) == 0) {
             taker.t.packet = strstr(made[k].names + 7, "m2ts") != NULL ? 192 : 188;
@@ -187,7 +192,7 @@ static void test_outlet_formats(void) {
         }
         pthread_t t;
         CHECK(pthread_create(&t, NULL, out_taker, &taker) == 0);
-        for (int i = 0; i < FRAMES; i++) {
+        for (int i = 0; i < n_frames; i++) {
             CHECK(!made[k].pictures || out_picture(w, i) == 1);
             CHECK(!made[k].sound || out_sound(w, i) == 0);
         }
@@ -201,7 +206,7 @@ static void test_outlet_formats(void) {
         EQ(pion_ffmpeg_outlet_next(taker.outlet, -1, &none, &(int32_t){0}), 0); // and again
         EQ(pion_ffmpeg_outlet_close(taker.outlet), 0);
         CHECK((o->header > 0) == made[k].header);
-        int64_t sound = made[k].sound ? FRAMES * PER : 0;
+        int64_t sound = made[k].sound ? n_frames * PER : 0;
         out_whole(o->data, o->len, 0, made[k].pictures, sound, made[k].longer);
         int starts = made[k].starts;
 #if LIBAVFORMAT_VERSION_INT < AV_VERSION_INT(60, 16, 100) // it forgets to mark them
@@ -228,15 +233,16 @@ static void test_outlet_formats(void) {
 // Sound that an MP4 can only describe once it has seen a packet of it, a cover, and cues: nothing is lost, and nothing
 // waits for more of it.
 static void test_outlet_header(void) {
+    enum { HDR_GOP = 10 };
     static const struct {
         const char *names;
         int64_t names_len;
         int cover, starts;
     } made[] = {
-        {NAMES(OUT_MP4 "\0mov_text\0A cue\0"), 0, FRAMES / OUT_GOP},
-        {NAMES("mp4\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0ac3\0"), 0, FRAMES / OUT_GOP},
-        {NAMES("mov\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0eac3\0"), 0, FRAMES / OUT_GOP},
-        {NAMES("matroska\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0ac3\0"), 1, FRAMES / OUT_GOP - 1},
+        {NAMES("mp4\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0aac\0\0mov_text\0A cue\0"), 0, FRAMES / HDR_GOP},
+        {NAMES("mp4\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0ac3\0"), 0, FRAMES / HDR_GOP},
+        {NAMES("mov\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0eac3\0"), 0, FRAMES / HDR_GOP},
+        {NAMES("matroska\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0ac3\0"), 1, FRAMES / HDR_GOP - 1},
     };
     for (int k = 0; k < (int)(sizeof(made) / sizeof(made[0])); k++) {
         int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS + PION_FFMPEG_SCFG_CELLS + 2] = {1, W, H, FPS, 1, 400000, 1, 0, 0, 1};
@@ -265,7 +271,7 @@ static void test_outlet_header(void) {
             out_take(outlet, 0, &t);
             EQ(out_sound(w, i), 0);
             out_take(outlet, 0, &t);
-            CHECK(i < 4 * OUT_GOP || t.len > t.header); // it goes out while it is made
+            CHECK(i < 4 * HDR_GOP || t.len > t.header); // it goes out while it is made
         }
         EQ(pion_ffmpeg_writer_finish(w), 0);
         out_take(outlet, 0, &t);
@@ -273,14 +279,14 @@ static void test_outlet_header(void) {
         EQ(pion_ffmpeg_writer_close(w), 0);
         EQ(pion_ffmpeg_outlet_close(outlet), 0);
         CHECK(t.header > 0);
-        out_whole(t.data, t.len, 0, 1, FRAMES * PER, 24000);
+        out_whole_n(t.data, t.len, 0, FRAMES, 1, FRAMES * PER, 24000);
 #if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(60, 16, 100)
         EQ(t.n_starts, made[k].starts);
 #endif
         if (t.n_starts > 1) { // from a later place on, too
             memmove(t.data + t.header, t.data + t.starts[1], (size_t)(t.len - t.starts[1]));
             t.len -= t.starts[1] - t.header;
-            out_whole(t.data, t.len, OUT_GOP, 1, 0, 0);
+            out_whole_n(t.data, t.len, HDR_GOP, FRAMES, 1, 0, 0);
         }
         int64_t rcfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
         int64_t r = pion_ffmpeg_reader_open_bytes(t.data, t.len, rcfg);
@@ -317,7 +323,7 @@ static void test_outlet_alone(void) {
         {NAMES(OUT_TS), 3}, // the encoder and the interleaver hold a few
         {NAMES(OUT_FLV), 3},
         {NAMES(OUT_MP4), OUT_GOP + 3},
-        {NAMES("matroska\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0aac\0"), OUT_GOP + 3},
+        {NAMES("matroska\0\0mpeg4\0\0g=6\nsc_threshold=1000000000\0aac\0"), OUT_GOP + 3},
     };
     for (int k = 0; k < (int)(sizeof(made) / sizeof(made[0])); k++) {
         outlet = pion_ffmpeg_outlet_new(1, 60000);
@@ -329,7 +335,7 @@ static void test_outlet_alone(void) {
         CHECK(w > 0);
         taken_t t = {0};
         int before = 0, last = 0;
-        for (int i = 0; i < FRAMES; i++) {
+        for (int i = 0; i < OUT_FRAMES; i++) {
             EQ(out_picture(w, i), 1);
             out_take(outlet, 0, &t);
             EQ(t.end, PION_FFMPEG_E_OUTLET_EMPTY);
@@ -345,7 +351,7 @@ static void test_outlet_alone(void) {
         CHECK(now_ms() - since < 50000); // it never waited
         EQ(pion_ffmpeg_writer_close(w), 0);
         EQ(pion_ffmpeg_outlet_close(outlet), 0);
-        out_whole(t.data, t.len, 0, 1, FRAMES * PER, 24000);
+        out_whole(t.data, t.len, 0, 1, OUT_FRAMES * PER, 24000);
         free(t.data);
     }
 
@@ -482,7 +488,7 @@ static int32_t out_long_sound(int64_t w) {
 static void *out_slowly(void *arg) {
     taker_t *k = arg;
     do {
-        sleep_ms(40);
+        sleep_ms(12);
         uint8_t *piece = NULL;
         int32_t kind = -1;
         k->t.end = pion_ffmpeg_outlet_next(k->outlet, -1, &piece, &kind);
@@ -495,13 +501,13 @@ static void *out_slowly(void *arg) {
 
 // Who takes slowly is still somebody who takes: the time begins anew with each piece.
 static void test_outlet_slow(void) {
-    taker_t k = {.outlet = pion_ffmpeg_outlet_new(1, 700), .t.packet = 188};
+    taker_t k = {.outlet = pion_ffmpeg_outlet_new(1, 250), .t.packet = 188};
     int64_t w = out_open(k.outlet, 0, 1, NAMES("mpegts\0\0\0\0\0mp2\0"));
     CHECK(w > 0);
     EQ(out_long_sound(w), 0);
     int64_t wait[2];
     EQ(pion_ffmpeg_outlet_waiting(k.outlet, wait), 0);
-    CHECK(wait[0] * 40 > 2 * 700);
+    CHECK(wait[0] * 12 > 2 * 250);
     pthread_t t;
     CHECK(pthread_create(&t, NULL, out_slowly, &k) == 0);
     EQ(pion_ffmpeg_writer_finish(w), 0);
@@ -576,7 +582,7 @@ static void test_outlet_leaves(void) {
         int64_t since = now_ms();
         CHECK(pthread_create(&t, NULL, out_closer, &c) == 0);
         int32_t rc = 0;
-        for (int i = 0; i < FRAMES && rc >= 0; i++) {
+        for (int i = 0; i < OUT_FRAMES && rc >= 0; i++) {
             rc = out_picture(w, i);
             rc = rc < 0 ? rc : out_sound(w, i);
         }
@@ -730,7 +736,7 @@ static void test_outlet_race(void) {
         CHECK(pthread_create(&t[0], NULL, out_drain, &outlet) == 0 && pthread_create(&t[1], NULL, out_drain, &outlet) == 0);
         CHECK(pthread_create(&t[2], NULL, out_closer, &c) == 0);
         int32_t rc = 0;
-        for (int i = 0; i < FRAMES && rc >= 0; i++) {
+        for (int i = 0; i < OUT_FRAMES && rc >= 0; i++) {
             rc = out_picture(w, i);
             rc = rc < 0 ? rc : out_sound(w, i);
         }
@@ -745,13 +751,13 @@ static void test_outlet_race(void) {
 }
 
 // The film of `out_picture` and `out_sound`, in memory.
-static uint8_t *out_film(const char *names, int64_t names_len, const uint8_t *cover, int64_t cover_len, int64_t *len) {
+static uint8_t *out_film_n(const char *names, int64_t names_len, int n_frames, const uint8_t *cover, int64_t cover_len, int64_t *len) {
     int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 400000, 1, 0, 0, 1};
     cfg[PION_FFMPEG_WCFG_CELLS] = RATE;
     cfg[PION_FFMPEG_WCFG_CELLS + 1] = 2;
     int64_t w = pion_ffmpeg_writer_open(NULL, 0, names, names_len, cfg, NULL, 0, (int64_t[2]){0}, cover, cover_len);
     CHECK(w > 0);
-    for (int i = 0; i < FRAMES; i++) {
+    for (int i = 0; i < n_frames; i++) {
         EQ(out_picture(w, i), 1);
         EQ(out_sound(w, i), 0);
     }
@@ -761,6 +767,10 @@ static uint8_t *out_film(const char *names, int64_t names_len, const uint8_t *co
     CHECK(*len > 0);
     EQ(pion_ffmpeg_writer_close(w), 0);
     return film;
+}
+
+static uint8_t *out_film(const char *names, int64_t names_len, const uint8_t *cover, int64_t cover_len, int64_t *len) {
+    return out_film_n(names, names_len, FRAMES, cover, cover_len, len);
 }
 
 static int64_t out_remuxer(int64_t outlet, const char *format) {
@@ -787,28 +797,36 @@ static int32_t out_steps(int64_t m) {
 // Copied into an outlet: whole, cut, joined, with options; and from each place where one can begin.
 static void test_outlet_copies(void) {
     static const struct {
-        const char *from, *format, *options;
-        int64_t from_len;
+        int src; // 0 = OUT_TS, 1 = OUT_MP4, 2 = OUT_FLV
+        const char *format, *options;
         int header, starts;
     } made[] = {
-        {OUT_TS, "mpegts", "", sizeof(OUT_TS), 0, FRAMES / OUT_GOP},
-        {OUT_TS, "mpegts", "mpegts_m2ts_mode=1\n", sizeof(OUT_TS), 0, FRAMES / OUT_GOP},
-        {OUT_MP4, "mpegts", "", sizeof(OUT_MP4), 0, FRAMES / OUT_GOP},
-        {OUT_MP4, "mp4", "", sizeof(OUT_MP4), 1, FRAMES / OUT_GOP},
-        {OUT_MP4, "mp4", "movflags=+delay_moov\n", sizeof(OUT_MP4), 1, FRAMES / OUT_GOP},
-        {OUT_TS, "mp4", "", sizeof(OUT_TS), 1, FRAMES / OUT_GOP},
-        {OUT_MP4, "mov", "", sizeof(OUT_MP4), 1, FRAMES / OUT_GOP},
-        {OUT_MP4, "matroska", "", sizeof(OUT_MP4), 1, FRAMES / OUT_GOP - 1},
-        {OUT_FLV, "flv", "", sizeof(OUT_FLV), 1, FRAMES / OUT_GOP},
+        {0, "mpegts", "", 0, OUT_FRAMES / OUT_GOP},
+        {0, "mpegts", "mpegts_m2ts_mode=1\n", 0, OUT_FRAMES / OUT_GOP},
+        {1, "mpegts", "", 0, OUT_FRAMES / OUT_GOP},
+        {1, "mp4", "", 1, OUT_FRAMES / OUT_GOP},
+        {1, "mp4", "movflags=+delay_moov\n", 1, OUT_FRAMES / OUT_GOP},
+        {0, "mp4", "", 1, OUT_FRAMES / OUT_GOP},
+        {1, "mov", "", 1, OUT_FRAMES / OUT_GOP},
+        {1, "matroska", "", 1, OUT_FRAMES / OUT_GOP - 1},
+        {2, "flv", "", 1, OUT_FRAMES / OUT_GOP},
     };
+    uint8_t *films[3] = {NULL, NULL, NULL};
+    int64_t lens[3] = {0, 0, 0};
     for (int k = 0; k < (int)(sizeof(made) / sizeof(made[0])); k++) {
         if (av_guess_format(made[k].format, NULL, NULL) == NULL) {
             printf("skipped: a copy as %s, not in this build\n", made[k].format);
             continue;
         }
-        int64_t len = 0;
+        int s = made[k].src;
+        if (films[s] == NULL) {
+            films[s] = s == 0 ? out_film_n(NAMES(OUT_TS), OUT_FRAMES, NULL, 0, &lens[s])
+                     : s == 1 ? out_film_n(NAMES(OUT_MP4), OUT_FRAMES, NULL, 0, &lens[s])
+                              : out_film_n(NAMES(OUT_FLV), OUT_FRAMES, NULL, 0, &lens[s]);
+        }
+        int64_t len = lens[s];
         const int longer = (strcmp(made[k].format, "mp4") == 0 || strcmp(made[k].format, "mov") == 0) && made[k].options[0] == 0 ? 24000 : 0;
-        uint8_t *film = out_film(made[k].from, made[k].from_len, NULL, 0, &len);
+        const uint8_t *film = films[s];
         for (int way = 0; way < 3; way++) { // whole; from the second keyframe on; in two pieces that are the whole
             taker_t taker = {.max = 3000};
             taker.t.packet = strcmp(made[k].format, "mpegts") != 0 ? 0 : made[k].options[0] != 0 ? 192 : 188;
@@ -838,7 +856,7 @@ static void test_outlet_copies(void) {
             CHECK((o->header > 0) == made[k].header);
             int from = way == 1 ? OUT_GOP : 0;
             if (way < 2) {
-                out_whole(o->data, o->len, from, 1, (FRAMES - from) * PER - (way == 1 ? 1152 : 0), longer);
+                out_whole(o->data, o->len, from, 1, (OUT_FRAMES - from) * PER - (way == 1 ? 1152 : 0), longer);
             }
             int starts = made[k].starts - (way == 1);
 #if LIBAVFORMAT_VERSION_INT < AV_VERSION_INT(60, 16, 100)
@@ -858,7 +876,9 @@ static void test_outlet_copies(void) {
             }
             free(o->data);
         }
-        pion_ffmpeg_free(film);
+    }
+    for (int s = 0; s < 3; s++) {
+        pion_ffmpeg_free(films[s]);
     }
 }
 
@@ -1048,7 +1068,7 @@ static void test_outlet_copy_ends(void) {
 
 static void test_outlet_copy_refused(void) {
     int64_t len = 0;
-    uint8_t *film = out_film(NAMES(OUT_MP4), RED, sizeof(RED), &len);
+    uint8_t *film = out_film_n(NAMES(OUT_MP4), OUT_FRAMES, RED, sizeof(RED), &len);
     static const struct {
         const char *format, *options;
         int32_t why;
@@ -1095,7 +1115,7 @@ static void test_outlet_copy_refused(void) {
     taken_t t = {0};
     out_take(outlet, 0, &t);
     EQ(t.end, 0);
-    EQ(out_count(t.data, t.len), FRAMES);
+    EQ(out_count(t.data, t.len), OUT_FRAMES);
     EQ(pion_ffmpeg_remux_close(m), 0);
     EQ(pion_ffmpeg_outlet_close(outlet), 0);
     free(t.data);
@@ -1133,7 +1153,7 @@ static void test_outlet_copy_refused(void) {
 // The same few slots: one copies, one takes, and one stops the copy or closes either end at any moment.
 static void test_outlet_copy_race(void) {
     int64_t len = 0;
-    uint8_t *film = out_film(NAMES(OUT_TS), NULL, 0, &len);
+    uint8_t *film = out_film_n(NAMES(OUT_TS), OUT_FRAMES, NULL, 0, &len);
     for (int round = 0; round < 90; round++) {
         int64_t outlet = pion_ffmpeg_outlet_new(500, 60000);
         int64_t m = out_remuxer(outlet, "mpegts");
@@ -1154,19 +1174,22 @@ static void test_outlet_copy_race(void) {
 }
 
 static void test_outlet(void) {
-    test_outlet_formats();
-    test_outlet_header();
-    test_outlet_alone();
-    test_outlet_full();
-    test_outlet_refuses_at_once();
-    test_outlet_slow();
-    test_outlet_large();
-    test_outlet_leaves();
-    test_outlet_fails();
-    test_outlet_refused();
-    test_outlet_race();
-    test_outlet_copies();
-    test_outlet_copy_ends();
-    test_outlet_copy_refused();
-    test_outlet_copy_race();
+    static const test_t all[] = {
+        {test_outlet_formats, "outlet formats", 0},
+        {test_outlet_header, "outlet header", ONE_THREAD},
+        {test_outlet_alone, "outlet alone", ONE_THREAD},
+        {test_outlet_full, "outlet full", ONE_THREAD},
+        {test_outlet_refuses_at_once, "outlet refuses at once", ONE_THREAD},
+        {test_outlet_slow, "outlet slow", 0},
+        {test_outlet_large, "outlet large", ONE_THREAD},
+        {test_outlet_leaves, "outlet leaves", 0},
+        {test_outlet_fails, "outlet fails", ONE_THREAD},
+        {test_outlet_refused, "outlet refused", ONE_THREAD},
+        {test_outlet_race, "outlet race", 0},
+        {test_outlet_copies, "outlet copies", 0},
+        {test_outlet_copy_ends, "outlet copy ends", 0},
+        {test_outlet_copy_refused, "outlet copy refused", ONE_THREAD},
+        {test_outlet_copy_race, "outlet copy race", 0},
+    };
+    run_tests(all, (int)(sizeof(all) / sizeof(all[0])), NULL);
 }

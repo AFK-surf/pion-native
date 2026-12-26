@@ -941,7 +941,11 @@ typedef struct feed feed_t;
 
 #if !defined(__EMSCRIPTEN__)
 #define FEED_BLOCK  65536
+#if defined(PION_FFMPEG_TESTING)
+#define FEED_BLOCKS 32 // 2 MiB in tests so cache eviction is exercised without reading 40 MiB
+#else
 #define FEED_BLOCKS 256 // 16 MiB, so that a file with its sound far from its pictures is not fetched twice
+#endif
 #define FEED_LEAST  ((int64_t)128 << 10)
 #define FEED_MOST   ((int64_t)2 << 20)
 

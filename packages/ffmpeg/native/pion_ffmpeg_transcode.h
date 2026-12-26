@@ -20,7 +20,11 @@
 
 #define TC_PICTURES 8                    // decoded ones that wait, of each stream; and before the encoders
 #define TC_BLOCKS   64                   // the same of sound
+#if defined(PION_FFMPEG_TESTING)
+#define TC_AHEAD    (INT64_C(2) << 20)   // smaller in tests so wait-for-room is exercised without 58 MiB of rawvideo
+#else
 #define TC_AHEAD    (INT64_C(32) << 20)  // packets held for other streams; beyond, only what is wanted is read
+#endif
 #define TC_HELD     (INT64_C(512) << 20) // beyond that a file is too badly interleaved
 #define TC_DAMAGE   2                    // a word between functions here, no status
 #define TC_CUT      3                    // another: an input gives no more though it is not at its end

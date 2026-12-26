@@ -916,15 +916,18 @@ static void test_input_full(void) {
 #endif
 
 static void test_input(void) {
+    static const test_t all[] = {
 #if defined(__linux__)
-    test_input_full();
+        {test_input_full, "input full", ONE_THREAD},
 #endif
-    test_input_listed();
-    test_input_devices();
-    test_input_words();
-    test_input_raw();
-    test_input_options();
-    test_input_copied();
-    test_input_pictures();
-    test_input_pieces();
+        {test_input_listed, "input listed", ONE_THREAD},
+        {test_input_devices, "input devices", ONE_THREAD},
+        {test_input_words, "input words", 0},
+        {test_input_raw, "input raw", 0},
+        {test_input_options, "input options", ONE_THREAD},
+        {test_input_copied, "input copied", ONE_THREAD},
+        {test_input_pictures, "input pictures", ONE_THREAD},
+        {test_input_pieces, "input pieces", ONE_THREAD},
+    };
+    run_tests(all, (int)(sizeof(all) / sizeof(all[0])), NULL);
 }

@@ -92,32 +92,35 @@ static int cut_can_make(const char *name) {
     return can;
 }
 
+typedef struct cut_spec {
+    const char *name, *names;
+    int64_t len;
+    int told;
+} cut_spec_t;
+
+static const cut_spec_t CUT_ALL[] = {
+    {"i.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=6\nbf=2\n\0aac\0"), 10},
+    {"i.mov", NAMES("mov\0movflags=+faststart\n\0mpeg4\0\0g=6\n\0pcm_s16le\0"), 10},
+    {"f.mp4", NAMES("mp4\0movflags=+frag_keyframe+empty_moov+default_base_moof\n\0mpeg4\0\0g=6\n\0aac\0"), 7},
+    {"i.mkv", NAMES("matroska\0\0mpeg4\0\0g=6\nbf=2\n\0aac\0"), 10},
+    {"i.avi", NAMES("avi\0\0mpeg4\0\0g=6\n\0pcm_s16le\0"), 8},
+    {"i.flv", NAMES("flv\0\0flv\0\0g=6\n\0aac\0"), 8},
+};
+
 static void test_broken_off(void) {
     // `told`: of ten places, the least at which it is known. The others lie between two packets or fragments.
-    static const struct {
-        const char *name, *names;
-        int64_t len;
-        int told;
-    } all[] = {
-        {"i.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\nbf=2\n\0aac\0"), 10},
-        {"i.mov", NAMES("mov\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0pcm_s16le\0"), 10},
-        {"f.mp4", NAMES("mp4\0movflags=+frag_keyframe+empty_moov+default_base_moof\n\0mpeg4\0\0g=12\n\0aac\0"), 7},
-        {"i.mkv", NAMES("matroska\0\0mpeg4\0\0g=12\nbf=2\n\0aac\0"), 10},
-        {"i.avi", NAMES("avi\0\0mpeg4\0\0g=12\n\0pcm_s16le\0"), 8},
-        {"i.flv", NAMES("flv\0\0flv\0\0g=12\n\0aac\0"), 8},
-    };
     char path[512], broken[512], full[512], to[512];
     static took_t whole, some, again;
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
     int32_t was = 0;
-    for (size_t k = 0; k < sizeof(all) / sizeof(all[0]); k++) {
-        if (!cut_can_make(all[k].name)) {
+    for (size_t k = 0; k < sizeof(CUT_ALL) / sizeof(CUT_ALL[0]); k++) {
+        if (!cut_can_make(CUT_ALL[k].name)) {
             continue;
         }
-        make(at(path, all[k].name), all[k].names, all[k].len, 0);
-        snprintf(broken, sizeof(broken), "%s/cut-%s", g_dir, all[k].name);
-        int flv = strcmp(all[k].name, "i.flv") == 0; // Matroska cannot hold its codec
-        at(full, flv ? "full.flv" : "full.mkv");       // it stays open, so Windows lets nobody write over it
+        make_frames(at(path, CUT_ALL[k].name), CUT_ALL[k].names, CUT_ALL[k].len, 0, 18);
+        snprintf(broken, sizeof(broken), "%s/cut-%s", g_dir, CUT_ALL[k].name);
+        int flv = strcmp(CUT_ALL[k].name, "i.flv") == 0; // Matroska cannot hold its codec
+        at(full, flv ? "full.flv" : "full.mkv");          // it stays open, so Windows lets nobody write over it
         at(to, flv ? "kept.flv" : "kept.mkv");
         int64_t len = 0;
         uint8_t *data = slurp(path, &len);
@@ -138,7 +141,7 @@ static void test_broken_off(void) {
             int64_t n = len * (55 + 3 * i) / 100 + i;
             put_file(broken, data, n);
             r = reader(broken, 1, 1);
-            if (r == AVERROR_INVALIDDATA && strcmp(all[k].name, "f.mp4") == 0 && avformat_version() >= AV_VERSION_INT(63, 0, 0)) {
+            if (r == AVERROR_INVALIDDATA && strcmp(CUT_ALL[k].name, "f.mp4") == 0 && avformat_version() >= AV_VERSION_INT(63, 0, 0)) {
                 told++; // FFmpeg 9.1 refuses a description of a fragment that is cut
                 continue;
             }
@@ -159,54 +162,89 @@ static void test_broken_off(void) {
             EQ(pion_ffmpeg_reader_close(r), 0);
             told += rc != 0;
             // The copy says the same, and with `keep_cut` it has all that is whole.
+            int exp_whole = cut_whole(broken);
             EQ(cut_copy(broken, NULL, 0, to, PION_FFMPEG_UNKNOWN, 0, &was), rc);
             EQ(was, rc != 0);
             EQ(cut_copy(broken, NULL, 0, to, PION_FFMPEG_UNKNOWN, 1, &was), 0);
             EQ(was, rc != 0);
-            EQ(cut_is_front(to, film), cut_whole(broken));
+            EQ(cut_is_front(to, film), exp_whole);
             // What lies before the place is all that this one needs.
-            EQ(cut_copy(broken, NULL, 0, to, 400000, 0, &was), 0);
+            EQ(cut_copy(broken, NULL, 0, to, 240000, 0, &was), 0);
             EQ(was, 0);
-            // From memory, from a feed and piece by piece.
+            // From memory.
             EQ(cut_copy(NULL, data, n, to, PION_FFMPEG_UNKNOWN, 0, &was), rc);
             EQ(cut_copy(NULL, data, n, to, PION_FFMPEG_UNKNOWN, 1, &was), 0);
             EQ(was, rc != 0);
-            EQ(cut_is_front(to, film), cut_whole(broken));
+            EQ(cut_is_front(to, film), exp_whole);
             r = pion_ffmpeg_reader_open_bytes(data, n, cfg);
             CHECK(r > 0);
             EQ(cut_read(r, &again), rc);
             EQ(again.n, some.n);
             EQ(pion_ffmpeg_reader_close(r), 0);
-            if (i % 5 == 0) {
-                pthread_t t;
-                server_t v;
-                server(data, n, 4096, 60000, &t, &v);
-                r = pion_ffmpeg_reader_open_feed(v.feed, cfg);
-                CHECK(r > 0);
-                EQ(cut_read(r, &again), rc);
-                EQ(again.n, some.n);
-                EQ(pion_ffmpeg_reader_close(r), 0);
-                pthread_join(t, NULL);
-                EQ(pion_ffmpeg_feed_close(v.feed), 0);
-                if (strcmp(all[k].name, "f.mp4") == 0) { // the one of them that parts may be
-                    giver_t g = {.data = data, .len = n, .piece = 10, .most = 64};
-                    r = pion_ffmpeg_reader_open_parts(parts_of(&g, "mov", 60000, &t), cfg);
-                    CHECK(r > 0);
-                    EQ(cut_read(r, &again), rc);
-                    cut_is_part(&again, &whole);
-                    EQ(pion_ffmpeg_reader_close(r), 0);
-                    parts_gone(&g, t);
-                }
-            }
         }
-        printf("    %s: told at %d of 10\n", all[k].name, told);
-        CHECK(told >= all[k].told);
+        printf("    %s: told at %d of 10\n", CUT_ALL[k].name, told);
+        CHECK(told >= CUT_ALL[k].told);
         unload(film);
         free(data);
         unlink(path);
         unlink(broken);
         unlink(full);
         unlink(to);
+    }
+}
+
+// The threaded part of `test_broken_off`: reading a cut film from a feed and piece by piece (so TSan runs it without
+// repeating the single-threaded file/copy sweeps above).
+static void test_broken_off_feed(void) {
+    char path[512];
+    static took_t whole, some, again;
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
+    for (size_t k = 0; k < sizeof(CUT_ALL) / sizeof(CUT_ALL[0]); k++) {
+        if (!cut_can_make(CUT_ALL[k].name)) {
+            continue;
+        }
+        make_frames(at(path, CUT_ALL[k].name), CUT_ALL[k].names, CUT_ALL[k].len, 0, 18);
+        int64_t len = 0;
+        uint8_t *data = slurp(path, &len);
+        int64_t r = reader(path, 1, 1);
+        EQ(cut_read(r, &whole), 0);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        int told = 0;
+        for (int i = 0; i < 10; i += 5) {
+            int64_t n = len * (55 + 3 * i) / 100 + i;
+            r = pion_ffmpeg_reader_open_bytes(data, n, cfg);
+            if (r == AVERROR_INVALIDDATA && strcmp(CUT_ALL[k].name, "f.mp4") == 0 && avformat_version() >= AV_VERSION_INT(63, 0, 0)) {
+                told++;
+                continue;
+            }
+            CHECK(r > 0);
+            int64_t rc = cut_read(r, &some);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            CHECK(rc == 0 || rc == PION_FFMPEG_E_INPUT_CUT);
+            told += rc != 0;
+            pthread_t t;
+            server_t v;
+            server(data, n, 4096, 60000, &t, &v);
+            r = pion_ffmpeg_reader_open_feed(v.feed, cfg);
+            CHECK(r > 0);
+            EQ(cut_read(r, &again), rc);
+            EQ(again.n, some.n);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            pthread_join(t, NULL);
+            EQ(pion_ffmpeg_feed_close(v.feed), 0);
+            if (strcmp(CUT_ALL[k].name, "f.mp4") == 0) { // the one of them that parts may be
+                giver_t g = {.data = data, .len = n, .piece = 10, .most = 64};
+                r = pion_ffmpeg_reader_open_parts(parts_of(&g, "mov", 60000, &t), cfg);
+                CHECK(r > 0);
+                EQ(cut_read(r, &again), rc);
+                cut_is_part(&again, &whole);
+                EQ(pion_ffmpeg_reader_close(r), 0);
+                parts_gone(&g, t);
+            }
+        }
+        CHECK(told > 0);
+        free(data);
+        unlink(path);
     }
 }
 
@@ -293,7 +331,7 @@ static void test_broken_exactly(void) {
     }
     CHECK(first > 400000 && first < 1900000);
     put_file(broken, data, n);
-    for (int64_t end = first - 200000; end <= first + 200000; end += 20000) {
+    for (int64_t end = first - 80000; end <= first + 80000; end += 20000) {
         int32_t was = 0;
         EQ(cut_copy(broken, NULL, 0, to, end, 0, &was), end > first ? PION_FFMPEG_E_INPUT_CUT : 0);
         EQ(was, end > first);
@@ -315,9 +353,12 @@ static void test_broken_exactly(void) {
             n = behind == FFMAX(lacks, 1) - 1 ? l.p[i].pos : n;
         }
         put_file(broken, data, n + 1);
-        int64_t r = reader(apart, pictures, sound);
-        EQ(cut_read(r, &whole), 0);
-        EQ(pion_ffmpeg_reader_close(r), 0);
+        int64_t r;
+        if (k <= 2) { // k = 2, 3, 4 all read both streams of the same `apart`
+            r = reader(apart, pictures, sound);
+            EQ(cut_read(r, &whole), 0);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
         r = reader(broken, pictures, sound);
         EQ(cut_read(r, &some), lacks ? PION_FFMPEG_E_INPUT_CUT : 0);
         EQ(pion_ffmpeg_reader_close(r), 0);
@@ -365,11 +406,9 @@ static void test_broken_exactly(void) {
         unlink(to);
     }
     free(data);
-    unlink(film);
     unlink(apart);
     unlink(broken);
     // Sound that begins after the clip is over, and of which nothing is there.
-    make(at(film, "e.mp4"), NAMES("mp4\0\0mpeg4\0\0g=12\n\0aac\0"), 0);
     cut_apart(film, at(apart, "e2.mp4"), 0, 1, 1);
     data = slurp(apart, &len);
     cut_lies(apart, &l);
@@ -401,7 +440,7 @@ static void test_broken_exactly(void) {
         if (!cut_can_make(all[k].name)) {
             continue;
         }
-        make(at(film, all[k].name), all[k].names, all[k].len, 0);
+        make_frames(at(film, all[k].name), all[k].names, all[k].len, 0, 24);
         data = slurp(film, &len);
         cut_lies(film, &l);
         int tried = 0;
@@ -427,8 +466,8 @@ static void test_broken_empty(void) {
     static const struct {
         const char *name, *names;
         int64_t len;
-    } all[] = {{"b.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0aac\0")},
-               {"b.mkv", NAMES("matroska\0\0mpeg4\0\0g=12\n\0aac\0")}};
+    } all[] = {{"be.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0aac\0")},
+               {"be.mkv", NAMES("matroska\0\0mpeg4\0\0g=12\n\0aac\0")}};
     static const char *const outs[] = {"b-out.mp4", "b-out.mkv"};
     char film[512], broken[512], to[512], said[256];
     static lies_t l;

@@ -2,6 +2,9 @@
 // words made of samples: a stretch of one value is a word, the value its number, 0 is silence. A word that the piece it
 // is given cuts is heard cut, like a real one. From SAY_ on the value says what goes wrong.
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "pion_whisper_fake.h"
 #include "pion_whisper_engine.h"
 
@@ -9,6 +12,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+static void nap(void) { Sleep(1); }
+#else
+#include <time.h>
+static void nap(void) { nanosleep(&(struct timespec){0, 1000000}, NULL); }
+#endif
 
 struct pwe_model {
     int multilingual;
@@ -86,6 +96,7 @@ int32_t pwe_job_run(pwe_job *j, pwe_run *r) {
             return value == SAY_BROKEN ? PWE_BROKEN : PWE_FAILED;
         }
         while (value == SAY_WAIT && !r->stop(r->ctx)) {
+            nap(); // `stop` takes the job's lock: without a rest nobody else may get it
         }
         if (r->stop(r->ctx)) {
             return PWE_STOPPED;

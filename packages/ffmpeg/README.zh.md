@@ -853,7 +853,7 @@ let hls = ffmpeg::WriterConfig::{
 let w = ffmpeg::Writer::open("out/film.m3u8", hls)?
 ```
 
-- 文件夹要事先建好。每一段只能从关键帧开始，所以要给编码器写明关键帧的间隔。
+- 文件夹要事先建好。每一段只能从关键帧开始，所以要给编码器写明关键帧间隔，或者写 `keyframes: Keyframes::Every(6_000_000L)`。`Every` 和 `hls_time` / `seg_duration` 对不上时，FFmpeg 封装器仍会等到不早于分段长度的下一个关键帧才切段：分段长度定下限，`Every` 决定能切在哪里。
 - **每一段都算数**：有一段打不开、写不进去或者关不上（例如磁盘满了），下一次 `write_*` 或者 `finish` 就会报错。写完了却改不成正式名字的（`hls_flags=temp_file` 等会先写 `<名字>.tmp`）也一样，最迟由 `finish` 报告；播放列表每写一段都会再试一次。FFmpeg 自己的 `hls` 和 `dash` 会不作声地继续；写了它们的选项 `ignore_io_errors`，这里也一样。已经写好的段会留下。
 - 用 MPEG-TS 分段时，请用 H.264、HEVC 或 MPEG-2。`mpeg4` 要加 `hls_segment_type=fmp4`：FFmpeg 不会把它的头信息写进 `.ts` 文件，什么播放器都放不了。
 - 读播放列表时，如果缺了一段，FFmpeg 会跳过它继续，只在日志里写一行；一段都打不开才是错误。另外，它的 `dash` 读取器遇到带文件夹的相对路径时，找不到各段：请写完整路径。
@@ -1140,6 +1140,7 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.30.0 | 想在指定时间放关键帧只能靠固定帧数近似（`options: [("g", "50")]`） | `VideoConfig.keyframes`（`Keyframes::Every`、`Keyframes::At`、`Keyframes::Source`，`video_config()` 默认 `Keyframes::Auto`）在 `Writer` 和 `Transcoder` 上按成片时间放真 IDR 关键帧 | 用 `video_config()` 的不用改；手写 `VideoConfig` 字面量的补上 `keyframes: Keyframes::Auto` |
 | 0.29.0 | 要往画面上画字（`subtitles`、`ass`、`drawtext`），或者用 x264、x265，得链接系统里的 FFmpeg，或者自己编一份，报错也是这样说的 | 两样都有现成的，写 `prebuilt = "text"` 或 `prebuilt = "gpl"` 就行（[各有什么](#带哪一份-ffmpeg)），报错会说该写哪一行 | 不用改。只为这几样写了 `prebuilt = "none"` 的，可以改成 `"text"`；程序是 GPL 的，可以改成 `"gpl"` |
 | 0.29.0 | 有的 Windows 自带的 `tar` 不认 xz，比如 Windows Server 2022。在那里第一次编译会报错；`PATH` 里有别的软件带来的 `xz` 时，会一直卡住 | 给 Windows 的压缩包改成 `.tar.gz`，Windows 自带的 `tar` 都认，什么都不用装。要多下 3 MB | 不用改 |
 | 0.29.0 | 有些 SDR 影片只在容器里写了颜色用哪个矩阵，流里没写（HEVC 可能这样）。这时不看容器，按画面高度选常用的那个 | 按容器写的来；HEVC 要 FFmpeg 8.1 或更新的版本，自带的就是。两者不同时颜色会有一点变化，比如高度不到 720、却写着 BT.709 的 | 不用改 |

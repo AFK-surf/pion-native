@@ -93,6 +93,9 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - Types: [`Remuxed`](#remuxed)
   - Functions: [`remux_keep_cut`](#remux_keep_cut)
 
+- **[keyframes](#keyframes-1)**
+  - Types: [`Keyframes`](#keyframes-2)
+
 - **[list](#list)**
   - Functions: [`demuxers`](#demuxers), [`muxers`](#muxers), [`filters`](#filters), [`pixel_formats`](#pixel_formats), [`sample_formats`](#sample_formats), [`channel_layouts`](#channel_layouts), [`hwaccels`](#hwaccels)
 
@@ -1617,6 +1620,8 @@ pub struct VideoConfig {
   pub measured : String
   /// Options of the encoder: `[("crf", "20"), ("preset", "fast")]` for `libx264`.
   pub options : Array[(String, String)]
+  /// Where the encoder must place keyframes (in addition to any it chooses). Default: `Keyframes::Auto`.
+  pub keyframes : Keyframes
   /// What the file says of the stream, such as `[("title", "Camera 1")]`. Containers keep the names they know.
   pub tags : Array[(String, String)]
 }
@@ -3314,6 +3319,23 @@ pub fn remux_keep_cut(
 `remux` for files that may break off, to save what can be read of them: each input is copied up to its last whole packet and the new file is finished as ever. `cut` says whether something is missing. Fails with `COPY_EMPTY` when there is nothing to save.
 
 An MP4 or MOV has its index at the end as a rule. One that lost it cannot be opened, and nothing of it can be saved here.
+
+## keyframes
+
+### `Keyframes`
+
+```pion
+pub enum Keyframes {
+  Auto
+  Every(Int64)
+  At(Array[Int64])
+  Source
+}
+```
+
+Where the video encoder must place keyframes (in addition to any it chooses). All times are in microseconds on the output timeline; the first picture whose time is at or after each target becomes a true IDR keyframe.
+
+- `Auto`: the encoder chooses (default). - `Every(interval_us)`: at `0`, `interval_us`, `2 * interval_us`, … (for example `Every(2_000_000L)` for every 2 s). For HLS and DASH, FFmpeg cuts segments only at keyframes: if `Every` and `hls_time` / `seg_duration` do not divide evenly, each segment waits for the next keyframe at or after the segment duration. - `At(times_us)`: at each given timestamp in microseconds (duplicates and unsorted order are accepted; timestamps past the end of the film are ignored; empty, negative, or > 65,536 entries are `BadArg`). - `Source`: at the input's own keyframes (`Transcoder` only; `BadArg` on `Writer`).
 
 ## list
 

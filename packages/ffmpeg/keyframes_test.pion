@@ -1,0 +1,131 @@
+// Tests for `src/keyframes.pion`: forced keyframes (-force_key_frames) across Writer and Transcoder.
+
+fn keyframe_pts_of(path : String) -> Array[Int64] {
+  let ins = ok_or_panic(PacketReader::open(Source::File(path)), "inspect " + path)
+  let out : Array[Int64] = []
+  let mut more = true
+  while more {
+    match ok_or_panic(ins.next(), "next_packet " + path) {
+      Some(pkt) => {
+        if pkt.kind == StreamKind::Video && pkt.keyframe {
+          match pkt.pts_us {
+            Some(t) => out.push(t)
+            None => ()
+          }
+        }
+      }
+      None => more = false
+    }
+  }
+  ok_or_panic(ins.close(), "close inspector")
+  out
+}
+
+fn has_kf_near(kfs : Array[Int64], target_us : Int64) -> Bool {
+  for t in kfs {
+    if t >= target_us - 2000L && t <= target_us + 50000L {
+      return true
+    }
+  }
+  false
+}
+
+test "forced keyframes on writer and transcoder" {
+  let dir = tmp_dir()
+  let w_every = dir + "/kf_every.mp4"
+  let w_at = dir + "/kf_at.mp4"
+  let tc_every = dir + "/kf_tc_every.mp4"
+  let tc_at = dir + "/kf_tc_at.mp4"
+  let tc_src = dir + "/kf_tc_src.mp4"
+  let bad = dir + "/kf_bad.mp4"
+
+  let frame = Bytes::new(64 * 64 * 4)
+  for px in 0..<(64 * 64) {
+    frame[px * 4] = 80.to_byte()
+    frame[px * 4 + 1] = 140.to_byte()
+    frame[px * 4 + 2] = 200.to_byte()
+    frame[px * 4 + 3] = 255.to_byte()
+  }
+
+  // 1) Writer: Every(1s) on mpeg4 with g=250 (75 frames @ 25fps = 3s -> keyframes at 0s, 1s, 2s).
+  let cfg_every = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{
+      ..video_config(64, 64, 25),
+      encoder: "mpeg4",
+      options: [("g", "250")],
+      keyframes: Keyframes::Every(1_000_000L),
+    }),
+  }
+  let w1 = ok_or_panic(Writer::open(w_every, cfg_every), "writer every")
+  for _ in 0..<75 {
+    ok_or_panic(w1.write_video(frame), "write_video every")
+  }
+  ok_or_panic(w1.finish(), "finish every")
+  ok_or_panic(w1.close(), "close every")
+  let kfs1 = keyframe_pts_of(w_every)
+  expect(has_kf_near(kfs1, 0L) && has_kf_near(kfs1, 1_000_000L) && has_kf_near(kfs1, 2_000_000L), "writer Every keyframes")
+
+  // 2) Writer: At(unsorted, duplicates, past-EOF) -> keyframes at 0s, 0.6s, 2.0s.
+  let cfg_at = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{
+      ..video_config(64, 64, 25),
+      encoder: "mpeg4",
+      options: [("g", "250")],
+      keyframes: Keyframes::At([2_000_000L, 600_000L, 600_000L, 99_000_000L]),
+    }),
+  }
+  let w2 = ok_or_panic(Writer::open(w_at, cfg_at), "writer at")
+  for _ in 0..<75 {
+    ok_or_panic(w2.write_video(frame), "write_video at")
+  }
+  ok_or_panic(w2.finish(), "finish at")
+  ok_or_panic(w2.close(), "close at")
+  let kfs2 = keyframe_pts_of(w_at)
+  expect(has_kf_near(kfs2, 0L) && has_kf_near(kfs2, 600_000L) && has_kf_near(kfs2, 2_000_000L), "writer At keyframes")
+
+  // 3) Transcoder: Every(1s), At([0.8s, 1.8s]), and Source (preserving w_at's keyframes).
+  let v_tc_every = VideoConfig::{ ..video_config(), encoder: "mpeg4", options: [("g", "250")], keyframes: Keyframes::Every(1_000_000L) }
+  ok_or_panic(transcode(w_at, tc_every, video=Some(v_tc_every)), "transcode every")
+  let kfs3 = keyframe_pts_of(tc_every)
+  expect(has_kf_near(kfs3, 0L) && has_kf_near(kfs3, 1_000_000L) && has_kf_near(kfs3, 2_000_000L), "transcode Every keyframes")
+
+  let v_tc_at = VideoConfig::{ ..video_config(), encoder: "mpeg4", options: [("g", "250")], keyframes: Keyframes::At([1_800_000L, 800_000L]) }
+  ok_or_panic(transcode(w_every, tc_at, video=Some(v_tc_at)), "transcode at")
+  let kfs4 = keyframe_pts_of(tc_at)
+  expect(has_kf_near(kfs4, 0L) && has_kf_near(kfs4, 800_000L) && has_kf_near(kfs4, 1_800_000L), "transcode At keyframes")
+
+  let v_tc_src = VideoConfig::{ ..video_config(), encoder: "mpeg4", options: [("g", "250")], keyframes: Keyframes::Source }
+  ok_or_panic(transcode(w_at, tc_src, video=Some(v_tc_src)), "transcode source")
+  let kfs5 = keyframe_pts_of(tc_src)
+  expect(has_kf_near(kfs5, 0L) && has_kf_near(kfs5, 600_000L) && has_kf_near(kfs5, 2_000_000L), "transcode Source keyframes")
+
+  // 4) Bad inputs: all return BadArg before creating any output file.
+  let bad_every = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(64, 64, 25), encoder: "mpeg4", keyframes: Keyframes::Every(0L) }),
+  }
+  expect_err(Writer::open(bad, bad_every), FfmpegError::BadArg, "Every(0)")
+
+  let bad_neg = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(64, 64, 25), encoder: "mpeg4", keyframes: Keyframes::At([-1L]) }),
+  }
+  expect_err(Writer::open(bad, bad_neg), FfmpegError::BadArg, "At([-1])")
+
+  let bad_empty = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(64, 64, 25), encoder: "mpeg4", keyframes: Keyframes::At([]) }),
+  }
+  expect_err(Writer::open(bad, bad_empty), FfmpegError::BadArg, "At([])")
+
+  let bad_src = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(64, 64, 25), encoder: "mpeg4", keyframes: Keyframes::Source }),
+  }
+  expect_err(Writer::open(bad, bad_src), FfmpegError::BadArg, "Source on Writer")
+
+  let bad_copy = VideoConfig::{ ..video_config(), encoder: "copy", keyframes: Keyframes::Every(1_000_000L) }
+  expect_err(transcode(w_every, bad, video=Some(bad_copy)), FfmpegError::BadArg, "keyframes with copy")
+}

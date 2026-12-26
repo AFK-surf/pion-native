@@ -5792,6 +5792,15 @@ static int32_t one_at_a_time(cue_t **cues, int64_t *n) {
 
 enum { TIMES = 256 }; // more than an encoder holds back: 16 pictures for the order, 128 in its threads
 
+struct kf_spec;
+struct kf_state;
+static void kf_spec_free(struct kf_spec **kf);
+static void kf_free(struct kf_state **kf);
+static int kf_has_spec(const void *extras);
+static int32_t kf_init_state(struct kf_state **out, const void *extras, const AVCodec *codec, int allow_source);
+static int32_t kf_prepare_encoder(const AVCodec *codec, const char *options, AVDictionary **more);
+static int kf_should_force(struct kf_state *kf, int64_t pts_us, int src_is_key);
+
 typedef struct encoder {
     AVCodecContext *ctx; // NULL = no such stream
     AVStream *st;
@@ -5806,6 +5815,7 @@ typedef struct encoder {
     int64_t last_tick; // of the container, or of `clock` where that one is coarser: the last picture's
     int64_t *times;    // NULL: the encoder gets the times. Else it gets numbers from 0 on, and these are their times
     int64_t count;
+    struct kf_state *kf;
 
     // Of sound: from the caller's samples.
     SwrContext *swr;
@@ -5899,6 +5909,7 @@ static void close_encoder(encoder_t *e) {
 
 static void encoder_free(encoder_t *e) {
     close_encoder(e);
+    kf_free(&e->kf);
     av_frame_free(&e->frame);
     free(e->times);
     swr_free(&e->swr);
@@ -6323,7 +6334,7 @@ static int32_t open_context(AVCodecContext *c, const AVCodec *codec, const char 
     AVDictionary *dict = NULL;
     int32_t st = parse_options(options, &dict);
     for (const AVDictionaryEntry *one = NULL; st == 0 && (one = av_dict_get(more, "", one, AV_DICT_IGNORE_SUFFIX)) != NULL;) {
-        int join = strcmp(one->key, "x265-params") == 0;
+        int join = strcmp(one->key, "x265-params") == 0 || strcmp(one->key, "svtav1-params") == 0;
         if (join && av_dict_get(dict, one->key, NULL, 0) != NULL) {
             int rc = av_dict_set(&dict, one->key, ":", AV_DICT_APPEND);
             st = rc < 0 ? status_of(rc) : 0;
@@ -6959,10 +6970,12 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     st = st == 0 ? say_light(e, light, 1) : st;
     if (st == 0 && w->tag_extras != NULL) {
         st = tag_for_encoder(w->tag_extras, AVMEDIA_TYPE_VIDEO, 0, e->st->index, &c->codec_tag);
+        st = st == 0 ? kf_init_state(&e->kf, w->tag_extras, codec, 0) : st;
     }
     if (st == 0) {
         AVDictionary *more = NULL;
         st = stats != NULL ? set_pass(e, codec, (int)cfg[PION_FFMPEG_WCFG_PASS], stats, &more) : 0;
+        st = st == 0 && e->kf != NULL ? kf_prepare_encoder(codec, options, &more) : st;
         st = st == 0 ? open_encoder(w->fmt->oformat, e, codec, options, more) : st;
         av_dict_free(&more);
         c = e->ctx;
@@ -7624,6 +7637,9 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
     if (stats != NULL && stats[0] == 0) {
         return PION_FFMPEG_E_BAD_ARG;
     }
+    if (st == 0 && cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && kf_has_spec(about->extras)) {
+        st = PION_FFMPEG_E_BAD_ARG;
+    }
     w->tag_extras = about->extras;
     if (st == 0 && cfg[PION_FFMPEG_WCFG_VIDEO] != 0) {
         st = open_video(w, cfg, encoder, pixel_format, options, stats);
@@ -7915,6 +7931,7 @@ static int32_t write_video(writer_t *w, const uint8_t *rgba, int64_t len, int64_
         return status_of(rc);
     }
     e->frame->pts = pts;
+    e->frame->pict_type = kf_should_force(e->kf, av_rescale_q(pts, e->clock, US), 0) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     if (e->times != NULL) {
         e->times[e->count % TIMES] = pts;
         e->frame->pts = e->count++;
@@ -13018,6 +13035,7 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 #include "pion_ffmpeg_live.h"
 #include "pion_ffmpeg_packets.h"
 #include "pion_ffmpeg_tag.h"
+#include "pion_ffmpeg_keyframes.h"
 #include "pion_ffmpeg_transcode.h"
 #if !defined(__EMSCRIPTEN__)
 #include "pion_ffmpeg_surface.h"

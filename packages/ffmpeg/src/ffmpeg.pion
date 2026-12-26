@@ -1679,6 +1679,8 @@ pub struct VideoConfig {
   pub measured : String
   /// Options of the encoder: `[("crf", "20"), ("preset", "fast")]` for `libx264`.
   pub options : Array[(String, String)]
+  /// Where the encoder must place keyframes (in addition to any it chooses). Default: `Keyframes::Auto`.
+  pub keyframes : Keyframes
   /// What the file says of the stream, such as `[("title", "Camera 1")]`. Containers keep the names they know.
   pub tags : Array[(String, String)]
 }
@@ -1702,7 +1704,7 @@ pub struct AudioConfig {
 
 /// For `Transcoder` 0, or nothing, is what the input has; a `Writer` has to be told all three.
 pub fn video_config(width : Int = 0, height : Int = 0, fps : Int = 0) -> VideoConfig {
-  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, variable_rate: false, encoder: "", pixels: Pixels::Rgba8, transfer: Transfer::Sdr, light: None, pixel_format: "", bit_rate: 0L, measured: "", options: [], tags: [] }
+  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, variable_rate: false, encoder: "", pixels: Pixels::Rgba8, transfer: Transfer::Sdr, light: None, pixel_format: "", bit_rate: 0L, measured: "", options: [], keyframes: Keyframes::Auto, tags: [] }
 }
 
 /// For `Transcoder` 0, or nothing, is what the input has; a `Writer` has to be told both.
@@ -2069,7 +2071,11 @@ fn start_writer(
   let opened = with_metadata(
     config.metadata,
     fn(a : About) -> Int64 {
-      let extras = match extras_of(config.dispositions, config.codec_tags, config.attachments) {
+      let keyframes = match config.video {
+        Some(v) => v.keyframes
+        None => Keyframes::Auto
+      }
+      let extras = match extras_of(config.dispositions, config.codec_tags, config.attachments, keyframes=keyframes) {
         Ok(p) => p
         Err(e) => return e.status().to_int64()
       }

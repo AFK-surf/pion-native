@@ -137,8 +137,9 @@ fn extras_of(
   dispositions : Array[(String, String)],
   codec_tags : Array[(String, String)],
   files : Array[Attachment],
+  keyframes : Keyframes = Keyframes::Auto,
 ) -> Result[Ptr, FfmpegError] {
-  if dispositions.is_empty() && codec_tags.is_empty() && files.is_empty() {
+  if dispositions.is_empty() && codec_tags.is_empty() && files.is_empty() && keyframes_is_auto(keyframes) {
     return Ok(ptr_null())
   }
   let extras = unsafe { pion_ffmpeg_extras_new() }
@@ -161,6 +162,9 @@ fn extras_of(
   }
   if rc == 0 {
     rc = unsafe { push_codec_tags(extras, codec_tags) }
+  }
+  if rc == 0 {
+    rc = unsafe { push_keyframes(extras, keyframes) }
   }
   for f in files {
     if rc == 0 {

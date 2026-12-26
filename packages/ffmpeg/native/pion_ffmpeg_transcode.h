@@ -1810,8 +1810,10 @@ static int32_t tc_encode(tc_lane_t *l, AVFrame *f) {
         return 0; // as in `encode`
     }
     if (f != NULL && l->type == AVMEDIA_TYPE_VIDEO) {
+        int src_key = frame_is_key(f);
+        int64_t pts_us = f->pts != AV_NOPTS_VALUE ? av_rescale_q(f->pts, l->e.clock, US) : AV_NOPTS_VALUE;
         f->quality = c->global_quality;
-        f->pict_type = AV_PICTURE_TYPE_NONE;
+        f->pict_type = kf_should_force(l->e.kf, pts_us, src_key) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
         if (f->sample_aspect_ratio.num != 0) {
             c->sample_aspect_ratio = f->sample_aspect_ratio;
         }
@@ -2015,6 +2017,9 @@ static int32_t open_lane(tc_lane_t *l, const AVFrame *f, int bits) {
     }
     if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO) {
         or_in_software(c, l->codec, e->in_rate != 0, e->is_sw_said);
+    }
+    if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO && l->e.kf != NULL) {
+        st = kf_prepare_encoder(l->codec, "", &more);
     }
     st = st == 0 ? open_encoder(o->w->fmt->oformat, e, l->codec, "", more) : st;
     av_dict_free(&more);
@@ -3011,7 +3016,7 @@ static int32_t prepare_picture(tc_lane_t *l) {
         // What an encoder or a filter would have to do.
         int asked = cfg[PION_FFMPEG_WCFG_WIDTH] != 0 || cfg[PION_FFMPEG_WCFG_HEIGHT] != 0 || cfg[PION_FFMPEG_WCFG_FPS_NUM] != 0 ||
                     cfg[PION_FFMPEG_WCFG_VARIABLE] != 0 || cfg[PION_FFMPEG_WCFG_VBITRATE] != 0 || cfg[PION_FFMPEG_WCFG_PASS] != 0 ||
-                    o->pixel_format[0] != 0 || o->video_options[0] != 0 || o->maps[0] != 0;
+                    kf_has_spec(o->extras) || o->pixel_format[0] != 0 || o->video_options[0] != 0 || o->maps[0] != 0;
         return asked ? PION_FFMPEG_E_BAD_ARG : prepare_copy(l, o->video_tags);
     }
     if (is_copy(o->video_encoder)) { // of what a graph made there are no packets
@@ -3043,6 +3048,10 @@ static int32_t prepare_picture(tc_lane_t *l) {
     }
     if (o->stats != NULL && passes_of(l->codec) == NO_PASSES) {
         return PION_FFMPEG_E_NO_PASSES;
+    }
+    st = kf_init_state(&l->e.kf, o->extras, l->codec, 1);
+    if (st != 0) {
+        return st;
     }
     l->palette = l->codec->id == AV_CODEC_ID_GIF && o->pixel_format[0] == 0 && avfilter_get_by_name("palettegen") != NULL &&
                  avfilter_get_by_name("paletteuse") != NULL;
@@ -3852,6 +3861,9 @@ int32_t pion_ffmpeg_transcode_output(void *extras, int64_t h, const char *path, 
     st = st == 0 ? check_tc_cfg(cfg) : st;
     st = st == 0 ? check_about(&about) : st;
     int measures = st == 0 && cfg[PION_FFMPEG_WCFG_PASS] == 1;
+    if (st == 0 && cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && kf_has_spec(x)) {
+        st = PION_FFMPEG_E_BAD_ARG;
+    }
     if (st == 0 && ((path != NULL && (!is_text(path, path_len) || path_len == 0 || to != NULL || measures || file_special(path))) ||
                     (path == NULL && to == NULL && !measures) || names == NULL || names_len <= 0 || names[names_len - 1] != 0 ||
                     maps == NULL || maps_len < 2 || maps[maps_len - 1] != 0 || count_nuls(names, names_len) != count_names(cfg) ||

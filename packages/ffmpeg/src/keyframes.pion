@@ -1,0 +1,65 @@
+///| Forced keyframes (`-force_key_frames`) for `Writer` and `Transcoder`.
+
+extern "C" fn pion_ffmpeg_extras_keyframes(
+  extras : Ptr,
+  mode : Int,
+  interval_us : Int64,
+  times_us : Ptr,
+  n_times : Int64,
+) -> Int
+
+let KF_AUTO : Int = 0
+let KF_EVERY : Int = 1
+let KF_AT : Int = 2
+let KF_SOURCE : Int = 3
+
+/// Where the video encoder must place keyframes (in addition to any it chooses). All times are in microseconds on the
+/// output timeline; the first picture whose time is at or after each target becomes a true IDR keyframe.
+///
+/// - `Auto`: the encoder chooses (default).
+/// - `Every(interval_us)`: at `0`, `interval_us`, `2 * interval_us`, … (for example `Every(2_000_000L)` for every 2 s).
+///   For HLS and DASH, FFmpeg cuts segments only at keyframes: if `Every` and `hls_time` / `seg_duration` do not divide
+///   evenly, each segment waits for the next keyframe at or after the segment duration.
+/// - `At(times_us)`: at each given timestamp in microseconds (duplicates and unsorted order are accepted; timestamps past
+///   the end of the film are ignored; empty, negative, or > 65,536 entries are `BadArg`).
+/// - `Source`: at the input's own keyframes (`Transcoder` only; `BadArg` on `Writer`).
+pub enum Keyframes {
+  Auto
+  Every(Int64)
+  At(Array[Int64])
+  Source
+}
+
+fn keyframes_is_auto(kf : Keyframes) -> Bool {
+  match kf {
+    Keyframes::Auto => true
+    _ => false
+  }
+}
+
+unsafe fn push_keyframes(extras : Ptr, kf : Keyframes) -> Int {
+  match kf {
+    Keyframes::Auto => 0
+    Keyframes::Every(interval_us) =>
+    unsafe { pion_ffmpeg_extras_keyframes(extras, KF_EVERY, interval_us, ptr_null(), 0L) }
+    Keyframes::At(times) => {
+      let n = times.length()
+      if n == 0 {
+        return unsafe { pion_ffmpeg_extras_keyframes(extras, KF_AT, 0L, ptr_null(), 0L) }
+      }
+      let buf = unsafe { ptr_alloc(n.to_int64() * 8L) }
+      if ptr_is_null(buf) {
+        return -10002
+      }
+      let mut i = 0
+      while i < n {
+        unsafe { ptr_write_i64(buf, i.to_int64() * 8L, times[i]) }
+        i = i + 1
+      }
+      let rc = unsafe { pion_ffmpeg_extras_keyframes(extras, KF_AT, 0L, buf, n.to_int64()) }
+      unsafe { ptr_free(buf) }
+      rc
+    }
+    Keyframes::Source => unsafe { pion_ffmpeg_extras_keyframes(extras, KF_SOURCE, 0L, ptr_null(), 0L) }
+  }
+}

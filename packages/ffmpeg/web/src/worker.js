@@ -29,6 +29,7 @@ const open = new Map(); // media -> what works on it: a Preview for each use
 const MOST_JOINED = 4; // Previews of joined files at once: each may hold a decoder
 let joinedOnes = []; // { media, use, reel }, the last used last
 const laid = new Map(); // media, joined ones too -> `Laid`, while the last single picture of it has another one lying on it
+const firsts = new Map(); // media -> a promise of when its first picture begins, once something of it is covered
 const running = new Map(); // id -> { abort, medias }
 const playheads = new Map(); // playback -> { us, moving, bell }
 
@@ -147,6 +148,38 @@ const sourcesOf = (file) => file.files ?? [file];
 const takenBy = ({ file, edit }) => (file.files && edit?.parts ? file.files.filter(({ number }) => [...edit.parts, ...(edit.over ?? [])].some((part) => part.file === number)) : sourcesOf(file));
 const durations = (file) => (file.files ? Object.fromEntries(file.files.map(({ number, info }) => [number, info.durationUs])) : file.info.durationUs);
 
+/** When the first picture of a file begins. */
+function firstOf({ media, blob, info }) {
+  if (!firsts.has(media)) {
+    const first = outliving(async () => {
+      const reader = (await ffmpeg()).openReader(blob, { video: false, audio: false });
+      try {
+        return info.video === null ? 0 : reader.firstAt(info.video);
+      } finally {
+        reader.close();
+      }
+    });
+    firsts.set(media, first);
+    first.catch(() => firsts.delete(media)); // the next call asks again
+  }
+  return firsts.get(media);
+}
+
+/**
+ * `given` with everything that it leaves out. The first picture of a film is on screen from the start on, however late it begins, and is
+ * the same picture wherever the film is cut: so a cover that is over before that goes on until then, and nobody else has to know.
+ */
+async function completed(file, given) {
+  const edit = complete(given, durations(file));
+  if (edit.covers === null) return edit;
+  const untilUs = new Map();
+  for (const source of takenBy({ file, edit })) {
+    const number = file.files ? source.number : null;
+    if (edit.covers.some((cover) => cover.file === number)) untilUs.set(number, (await firstOf(source)) + 1);
+  }
+  return { ...edit, covers: edit.covers.map((cover) => ({ ...cover, endUs: Math.max(cover.endUs, untilUs.get(cover.file) ?? 0) })) };
+}
+
 /** Of a file, or of those that are joined, the one that `shown` is of. */
 const sourceOf = (file, shown) => sourcesOf(file).find((one) => file.files === undefined || one.number === shown.part.file);
 /** The Preview for that use: among joined files a picture is another one than alone. */
@@ -252,7 +285,8 @@ function closeResting({ media, use }) {
  * pictures and the large one do not wait for each other.
  */
 async function picture(file, use, { atUs, edit, maxWidth, maxHeight, near, quick = false, signal }) {
-  const all = complete(edit, durations(file));
+  const all = await completed(file, edit);
+  signal.throwIfAborted();
   const sources = sourcesOf(file);
   const { info: { streams, video } } = sources[0];
   const canvas = canvasOf(all, streams[video]);
@@ -378,6 +412,7 @@ const ops = {
   async close({ media }) {
     const m = open.get(media);
     open.delete(media);
+    firsts.delete(media);
     for (const call of running.values()) {
       if (call.medias.includes(media)) call.abort.abort(new DOMException('The file is closed.', 'AbortError'));
     }
@@ -425,7 +460,7 @@ const ops = {
   async plan({ file, edit, size, format, sound = true, sounds = [], overlays = [], copy: wanted, signal }) {
     const { inputs } = await inputsFor(file, edit);
     const hasOutSound = format !== 'gif' && (sounds.length > 0 || (sound && sourcesOf(file).some((s) => s.info.audio !== null)));
-    const all = complete(edit, durations(file));
+    const all = await completed(file, edit);
     const raw = wanted === 'never'
       ? { possible: false, because: 'never', sound: hasOutSound ? 'encode' : 'none' }
       : await outliving(async () => {
@@ -441,7 +476,7 @@ const ops = {
     const playhead = { us: 0, moving: false };
     playheads.set(playback, playhead);
     try {
-      const all = complete(edit, durations(file));
+      const all = await completed(file, edit);
       const inputs = await inputsOf(sourcesOf(file), all, prefer);
       await naming(inputs, async () => play(await ffmpeg(), { ...what, ...inputs, prefer, edit: all, playhead }));
     } finally {
@@ -461,7 +496,7 @@ const ops = {
 async function exported({ file, edit: given, size, format, copy, sound, sounds = [], overlays = [], handle, name, sink, signal, tell }) {
   const ff = await ffmpeg();
   const started = performance.now();
-  const edit = complete(given, durations(file));
+  const edit = await completed(file, given);
   let fellBack = null;
   // First without encoding anything (whole file or multi-part cut, with H.264 GOP bridges when cuts are non-keyframe),
   // then with new sound (WebCodecs AudioEncoder with FFmpeg AAC fallback), and only then with new pictures.

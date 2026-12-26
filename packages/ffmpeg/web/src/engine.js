@@ -14,14 +14,16 @@
 import {
   AUDIO_BIT_RATE, canvasOf, complete, completeOverlay, completeSound, editedSize, fitInside, fitShortSide, frameNumberAt, frameStartUs, framesUntil, gifSize, isSeen, lengthUs, MAX_OVERLAYS, MAX_SOUNDS, outputRate, SOUND_RATE, uprightSize, videoBitRate,
 } from './edit.js';
+import { coverContains, coverGrid, coverRect, coverStrength } from './cover.js';
 import { MEMORY_LIMIT, reserve } from './files.js';
 import { heard } from './mix.js';
 import { Playback } from './playback.js';
 import { mayBreakOff } from './whole.js';
 import { viewAt } from './zoom.js';
 
-// Which piece of the frame is seen when, for a page that shows where a zoom is: with these very numbers the pictures are made.
-export { viewAt };
+// Which piece of the frame is seen when, and what is covered, for a page that shows where a zoom or a cover is: with these very
+// numbers the pictures are made.
+export { coverContains, coverGrid, coverRect, coverStrength, viewAt };
 
 const MAX_SAMPLES_US = 600e6; // 38 MB of samples
 

@@ -4,7 +4,7 @@
 import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
 import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, normalizeBridgeChunk, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
 import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
-import { AUDIO_BIT_RATE, audioFilters, jobParts, jobViews, layered, lengthUs, OTHER_PRIMARIES, outputRate, overlayBox, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, jobCovers, jobParts, jobViews, layered, lengthUs, OTHER_PRIMARIES, outputRate, overlayBox, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US } from './pace.js';
 import { framesOf } from './timeline.js';
 import { mixFor } from './mix.js';
@@ -389,12 +389,19 @@ export class Pump {
     // Not the first of a part, which may stand in from where that begins.
     if (this.frameOf !== null && this.kept === 0 && this.begun && pictures.length > 0) {
       const number = (us) => this.frameOf(this.part, us);
-      while (pictures.length > 1 && pictures[1].timestamp < untilUs && number(pictures[1].timestamp) === number(pictures[0].timestamp)) pictures.shift().close();
+      while (pictures.length > 1 && pictures[1].timestamp < untilUs && number(pictures[1].timestamp) === number(pictures[0].timestamp)) this.leaveOut();
       const [{ timestamp, duration }] = pictures;
       if (pictures.length === 1 && rest !== 'one' && duration > 0 && number(timestamp + duration) === number(timestamp)) this.kept = 1;
     }
     this.begun ||= this.kept === 0 && pictures.length > 0;
     return this.kept === 0 ? (pictures.shift() ?? null) : null;
+  }
+
+  /** The first of the decoded pictures is not made. The one before it was on screen no longer than until it begins. */
+  leaveOut() {
+    const picture = this.pictures.shift();
+    (this.timeline ?? this.job).pass(picture.timestamp);
+    picture.close();
   }
 
   /**
@@ -490,7 +497,7 @@ export class Pump {
         this.pace?.read(packet, isTaken);
       } else if (step === STEP.PART) {
         if (this.dec !== null) await this.finishDecoding();
-        this.timeline?.endPart();
+        this.timeline?.endPart((us) => this.job.after(us));
         this.pace?.nextPart();
         this.part++;
         this.begun = false;
@@ -500,7 +507,7 @@ export class Pump {
     }
     if (this.dec !== null) {
       await this.finishDecoding();
-      this.timeline?.end();
+      this.timeline?.end((us) => this.job.after(us));
       this.job.pushEnd();
     }
   }
@@ -1408,7 +1415,8 @@ export async function layOver(job, overlays, size, signal) {
  * caller takes the pictures. `more` is what else `ff.openJob` is to know.
  */
 export function openExport(ff, { inputs, ofPart, joined, stream, edit, size }, output, more = {}) {
-  const parts = jobParts((part) => inputs[ofPart(part)].stream, edit, size, { input: ofPart });
+  const streamOf = (part) => inputs[ofPart(part)].stream;
+  const parts = jobParts(streamOf, edit, size, { input: ofPart });
   const wantAudio = Boolean(more.audio);
   const job = ff.openJob(
     jobInputs(inputs).map((one, i) => ({ ...one, sound: wantAudio && one.sound, cutShort: mayBreakOff(inputs[i].info) })),
@@ -1416,7 +1424,8 @@ export function openExport(ff, { inputs, ofPart, joined, stream, edit, size }, o
     {
       parts, joined, video: stream !== null, audio: false, encodeOutside: true,
       width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
-      videoFilters: stream === null ? '' : videoFilters(edit, size), views: stream === null ? [] : jobViews(edit, size), audioFilters: '', ...more,
+      videoFilters: stream === null ? '' : videoFilters(edit, size), views: stream === null ? [] : jobViews(edit, size), audioFilters: '',
+      covers: stream === null ? [] : jobCovers(streamOf, edit, parts), ...more,
     },
   );
   return { job, parts };

@@ -1,9 +1,10 @@
-// Partial re-encode ("only-touched"): re-encodes only modified spans (overlays, PiP, transitions, zooms, fades,
+// Partial re-encode ("only-touched"): re-encodes only modified spans (overlays, PiP, transitions, zooms, covers, fades,
 // per-part colour/zoom/tilt/fit/speed) and copies all untouched GOPs verbatim with identical colour tags.
 
 import { bridgeEncoderFor, bridgeRangeMatches, browserError, colorSpaceOf, decoderFor, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
-import { isHevcBridgeWorthwhile, PICTURES, probeBridgeFullRange, probeHevcBridgeSpeedRatio, sameSar, smartFraming, soundStays, sourcesOf, usedSources, WHY } from './copy.js';
-import { AUDIO_BIT_RATE, audioFilters, editedSize, entersOf, frameStartUs, framesUntil, isSeen, jobParts, jobViews, lengthUs, OTHER_PRIMARIES, outputRate, oversOf, partPicturesStay, videoBitRate, videoFilters } from './edit.js';
+import { coveredSpans, isHevcBridgeWorthwhile, PICTURES, probeBridgeFullRange, probeHevcBridgeSpeedRatio, sameSar, smartFraming, soundStays, sourcesOf, usedSources, WHY } from './copy.js';
+import { heldBy } from './cover.js';
+import { AUDIO_BIT_RATE, audioFilters, coversOf, editedSize, entersOf, frameStartUs, framesUntil, isSeen, jobParts, jobViews, lengthUs, OTHER_PRIMARIES, outputRate, oversOf, partPicturesStay, videoBitRate, videoFilters } from './edit.js';
 import { COPY, CUT, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, STEP } from './ffmpeg.js';
 import { mixFor } from './mix.js';
 import { Sides } from './side.js';
@@ -37,9 +38,10 @@ function pushFadeIntervals(out, size, { fadeInUs, fadeOutUs }, fromUs, untilUs, 
 
 /**
  * Sorted, merged output-timeline intervals `[{ fromUs, untilUs }]` whose video pictures are modified by
- * `edit` or `overlays` (overlays, PiP, transitions, zooms, global/part fades, per-part colour/zoom/tilt/fit/speed).
+ * `edit` or `overlays` (overlays, PiP, transitions, zooms, covers, global/part fades, per-part colour/zoom/tilt/fit/speed).
+ * `coveredOf(part)`: which pictures of its file are covered, by the time there, `[{ fromUs, untilUs }]`; without it, all or none.
  */
-export function dirtyIntervalsOf(edit, size, overlays, streamOf) {
+export function dirtyIntervalsOf(edit, size, overlays, streamOf, coveredOf = (part) => (coversOf(edit, part).length > 0 ? [{ fromUs: 0, untilUs: Infinity }] : [])) {
   const totalUs = lengthUs(edit);
   if (totalUs <= 0) return [];
   const raw = [];
@@ -79,6 +81,10 @@ export function dirtyIntervalsOf(edit, size, overlays, streamOf) {
       if (pUntilUs > pFromUs) raw.push({ fromUs: pFromUs, untilUs: pUntilUs });
     } else {
       pushFadeIntervals(raw, size, part, pFromUs, pUntilUs, totalUs);
+      for (const { fromUs, untilUs } of coveredOf(part)) {
+        const [from, until] = [Math.max(fromUs, part.startUs), Math.min(untilUs, part.endUs)];
+        if (until > from) raw.push({ fromUs: pFromUs + from - part.startUs, untilUs: pFromUs + until - part.startUs });
+      }
     }
   }
 
@@ -209,8 +215,9 @@ export async function planPatch(ff, given, baseRefusal = null) {
 
   const totalOutUs = lengthUs(edit);
   if (totalOutUs <= 0) return baseRefusal ?? no('changed');
-  const dirty = dirtyIntervalsOf(edit, size, overlays, streamOf);
-  if (dirty.length === 0) return baseRefusal ?? no('changed');
+  // At least what covers hold for is covered; the pictures at both ends of that are known once the files are open.
+  let dirty = dirtyIntervalsOf(edit, size, overlays, streamOf, (part) => heldBy(coversOf(edit, part)).map(({ startUs, endUs }) => ({ fromUs: startUs, untilUs: endUs })));
+  if (dirty.length === 0 && edit.covers === null) return baseRefusal ?? no('changed');
   const rawDirtyUs = dirty.reduce((sum, d) => sum + (d.untilUs - d.fromUs), 0);
   if (rawDirtyUs > totalOutUs * MAX_DIRTY_SHARE) return baseRefusal ?? no('too-much');
 
@@ -218,6 +225,11 @@ export async function planPatch(ff, given, baseRefusal = null) {
   try {
     for (const src of used) {
       readers.set(joined ? src.number : undefined, ff.openReader(src.blob, { video: false, audio: false }));
+    }
+    if (edit.covers !== null) {
+      const spans = await coveredSpans(readers, ref, edit, signal);
+      dirty = dirtyIntervalsOf(edit, size, overlays, streamOf, ({ file }) => spans.get(joined ? file : undefined));
+      if (dirty.length === 0) return baseRefusal ?? no('changed');
     }
     const runs = runsOf(edit, joined, inputOf);
     const cleanWindows = [];

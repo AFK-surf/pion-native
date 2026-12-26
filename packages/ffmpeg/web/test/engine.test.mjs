@@ -3422,6 +3422,7 @@ test('HDR without a format is drawn by the graphics card, among other files too,
   const r = await runWithCard(async () => {
     const out = { stills: [], played: [], counts: [] };
     const looks = [{}, { look: 'mono' }, { look: 'film', brightness: 0.1 }];
+    const covers = ['blur', 'blocks', 'plain'].map((look, i) => ({ startUs: 0, endUs: 1e6, x: 0.04 + 0.32 * i, y: 0.2, width: 0.28, height: 0.6, look, shape: i === 1 ? 'round' : 'box', colour: '#c08060' }));
     for (const [draw, isSurface] of [['card', true], ['ffmpeg', true], ['card', false]]) {
       const engine = faulty({ draw });
       if (isSurface) for (const who of ['screen', 'player']) engine.fail(who, { fault: 'surface' });
@@ -3434,7 +3435,7 @@ test('HDR without a format is drawn by the graphics card, among other files too,
       const read = async (picture) => new Uint8Array(await pixels(picture).arrayBuffer());
       const stills = [];
       for (const us of [2e5, 6e5, 10e5, 14e5, 18e5]) stills.push(await read(await reel.frame(us, { edit })));
-      for (const look of looks) stills.push(await read(await hdr.frame(2e5, { edit: look }))); // by itself
+      for (const look of [...looks, { covers }]) stills.push(await read(await hdr.frame(2e5, { edit: look }))); // by itself
       let played = 0;
       const how = await reel.play(edit, { onPicture: (picture) => (picture.close(), played++) }).done;
       out.stills.push(stills);

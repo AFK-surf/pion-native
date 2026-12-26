@@ -20,6 +20,7 @@ const READER_CELLS = 32; // of numbers for a reader; the core checks that it tak
 const MOST_WAITING = 2; // pictures, of 12 MB each where the file is 4K
 export const COPY = { NONE: 0, PICTURES: 1, ALL: 2, PARTS: 3, SMART_VIDEO: 4 };
 export const CUT = { OK: 0, NO: 1, HIDDEN: 2, LATE: 3, TIMES: 4 };
+export const CUT_NEAR_US = 1000; // a cut is meant for a picture that is this near, as in native/pion_ffmpeg_web.c
 
 export class FfmpegError extends Error {
   constructor(code, message, cause) {
@@ -172,7 +173,7 @@ export class Ffmpeg {
   /**
    * `inputs`: `{ blob, decodeOutside, sound, cutShort }` of each file, the last if it is known to lack its end; `joined`: they need not be alike, see job_open in
    * native/pion_ffmpeg_web.h. An error of one of them says which in `input`. A single file may be given as its Blob, with
-   * the rest in `o`. `o.views`: the pieces that are seen, see `jobViews`.
+   * the rest in `o`. `o.views`: the pieces that are seen, see `jobViews`; `o.covers`: what is covered, see `jobCovers`.
    */
   openJob(from, output, o) {
     const inputs = from instanceof Blob ? [{ blob: from, decodeOutside: o.decodeOutside, sound: o.audio, cutShort: o.cutShort }] : from;
@@ -195,6 +196,7 @@ export class Ffmpeg {
           this.withNumbers(cfg, (c) => this.check(this.core._pion_ffmpeg_web_job_open(t, n, p, o.parts.length, c), files))));
       job = new Job(this, h, files);
       if (o.views?.length > 0) job.see(o.views);
+      job.hide(o.covers ?? []);
       return job;
     } catch (error) {
       if (job !== null) this.core._pion_ffmpeg_web_job_close(job.handle);
@@ -291,6 +293,34 @@ class Reader {
     return { answer, nearest: [ff.known(0), ff.known(1)] };
   }
 
+  /**
+   * When the last picture of video stream `index` before `atUs` is shown, and the first one from then on (null: there is none):
+   * `{ before, after }`, or null where that cannot be told from what lies near. The first of all is the first key picture: nobody can make
+   * those that a film has before it.
+   */
+  nextTo(index, atUs) {
+    const { ff } = this;
+    const isKnown = ff.check(ff.core._pion_ffmpeg_web_reader_next_to(this.handle, index, BigInt(Math.round(atUs)), ff.cells), [this.file]) === 1;
+    return isKnown ? { before: ff.known(0), after: ff.known(1) } : null;
+  }
+
+  /**
+   * From when until when that picture of video stream `index` is on screen in the file which is there `atUs`, `{ fromUs, untilUs }`. The
+   * first of all is from the start on, however late it begins. Where that cannot be told, there may be one for all of the time.
+   */
+  stayAt(index, atUs) {
+    let near = this.nextTo(index, atUs + 1);
+    const fromUs = near?.before ?? 0;
+    if (near !== null && near.before === null && near.after !== null) near = this.nextTo(index, near.after + 1);
+    return { fromUs, untilUs: near?.after ?? Infinity };
+  }
+
+  /** When the first picture of video stream `index` begins, or 0 where that cannot be told. */
+  firstAt(index) {
+    const near = this.nextTo(index, 1);
+    return near === null || near.before !== null ? 0 : (near.after ?? 0);
+  }
+
   /** Estimated output bytes of stream `index` in `[startUs, endUs)`, or null if unindexed. */
   bytes(index, startUs, endUs) {
     const { ff } = this;
@@ -339,6 +369,7 @@ export const STEP = { DONE: 0, MORE: 1, PACKET: 2, PART: 3, PATCH: 4, PAUSED: 5 
 
 class Job {
   sees = false; // only a piece of some frames
+  hides = false; // something of its files
 
   constructor(ff, handle, files) {
     Object.assign(this, { ff, handle, files });
@@ -363,6 +394,26 @@ class Job {
     const numbers = new Float64Array(views.flatMap(({ first, end, x, y, width }) => [first, end, x, y, width]));
     ff.withBytes(new Uint8Array(numbers.buffer), (p) => this.check(ff.core._pion_ffmpeg_web_job_views(this.handle, p, views.length, BigInt(LATER_US))));
     this.sees = true;
+  }
+
+  /** Has the pictures covered as soon as they are decoded, `covers` as `jobCovers` gives them; before the first step, or after `restart`. */
+  hide(covers) {
+    if (covers.length === 0 && !this.hides) return;
+    const { ff } = this;
+    const numbers = new Float64Array(covers);
+    ff.withBytes(new Uint8Array(numbers.buffer), (p) => this.check(ff.core._pion_ffmpeg_web_job_hide(this.handle, p, numbers.length)));
+    this.hides = covers.length > 0;
+  }
+
+  /** The picture behind the last one that was pushed begins at `us` of its file, and is not pushed itself. */
+  pass(us) {
+    if (this.hides) this.check(this.ff.core._pion_ffmpeg_web_job_pass(this.handle, BigInt(Math.round(Math.min(us, Number.MAX_SAFE_INTEGER)))));
+  }
+
+  /** When the picture begins that the file has after the one of `us`, the last of the part that was read: Infinity if it has none. */
+  after(us) {
+    const nextUs = Number(this.ff.core._pion_ffmpeg_web_job_after(this.handle, BigInt(Math.round(us))));
+    return nextUs > Number.MAX_SAFE_INTEGER ? Infinity : nextUs;
   }
 
   /** Whether `pull` comes before any other picture: those that wait for it are as large as the file has them. */

@@ -3,6 +3,8 @@
 
 import { isMadeRgb, matrixOf } from './codecs.js';
 import { BEFORE_SMALL, BEHIND, colourTables, cubicOf, placeBehind, placeOf } from './edit.js';
+import { Hider } from './hider.js';
+import { AREA, BICUBIC, cardError, CUBIC, SCALED, SPLINE, TENT } from './shaders.js';
 import { isSurface, spaceOf } from './transcode.js';
 
 // What red and blue are of the light, by the name that a picture of the browser gives its matrix, and FFmpeg's number.
@@ -26,55 +28,6 @@ out vec2 at;
 void main() {
   at = vec2(corner.x + 1.0, 1.0 - corner.y) / 2.0;
   gl_Position = vec4(corner, 0, 1);
-}`;
-
-// A picture made smaller or larger as swscale does it, which looks at all the pixels that go into one and weighs them: by a
-// tent (`bilinear`), by the curve of `bicubic` with 0 and 0.6, by that with 1 and 0, a B-spline, by how much of each lies in there
-// (`area`), or by the one that `cubicOf` gives.
-const SCALED = `
-const int TENT = 0, BICUBIC = 1, SPLINE = 2, AREA = 3, CUBIC = 4;
-uniform vec2 cubic; // the two numbers of the last
-
-// How far \`x\` is from the middle, in pixels of the result, of which one of the picture measures \`each\`.
-float weight(int kind, float x, float each) {
-  x = abs(x);
-  if (kind == TENT) return max(0.0, 1.0 - x);
-  if (kind == AREA) return clamp((min(x + 0.5 * each, 0.5) - max(x - 0.5 * each, -0.5)) / each, 0.0, 1.0);
-  if (kind == SPLINE) return x < 1.0 ? (4.0 + x * x * (3.0 * x - 6.0)) / 6.0 : x < 2.0 ? (2.0 - x) * (2.0 - x) * (2.0 - x) / 6.0 : 0.0;
-  if (kind == CUBIC) {
-    float b = cubic.x, c = cubic.y;
-    if (x < 1.0) return (6.0 - 2.0 * b + x * x * (12.0 * b + 6.0 * c - 18.0 + x * (12.0 - 9.0 * b - 6.0 * c))) / 6.0;
-    return x < 2.0 ? (8.0 * b + 24.0 * c + x * (-12.0 * b - 48.0 * c + x * (6.0 * b + 30.0 * c - x * (b + 6.0 * c)))) / 6.0 : 0.0;
-  }
-  if (x < 1.0) return 1.0 + x * x * (1.4 * x - 2.4);
-  return x < 2.0 ? 2.4 + x * (-4.8 + x * (3.0 - 0.6 * x)) : 0.0;
-}
-
-// What is at \`where\`, 0..1, of which \`pixels\` go into one, at least 1. Beyond \`piece\` it is as at its edge.
-vec3 scaled(sampler2D from, vec2 where, vec2 pixels, int kind, vec4 piece) {
-  ivec2 size = textureSize(from, 0);
-  ivec2 least = ivec2(round(piece.xy * vec2(size)));
-  ivec2 most = ivec2(round(piece.zw * vec2(size))) - 1;
-  vec2 centre = where * vec2(size) - 0.5;
-  vec2 reach = kind == AREA ? 0.5 * pixels + 0.5 : pixels * (kind == TENT ? 1.0 : 2.0);
-  ivec2 first = ivec2(floor(centre - reach)) + 1;
-  ivec2 last = ivec2(ceil(centre + reach)) - 1;
-  vec3 sum = vec3(0);
-  float all = 0.0;
-  for (int y = first.y; y <= last.y; y++) {
-    float down = weight(kind, (float(y) - centre.y) / pixels.y, 1.0 / pixels.y);
-    if (down == 0.0) continue;
-    vec3 row = vec3(0);
-    float along = 0.0;
-    for (int x = first.x; x <= last.x; x++) {
-      float w = weight(kind, (float(x) - centre.x) / pixels.x, 1.0 / pixels.x);
-      row += w * texelFetch(from, clamp(ivec2(x, y), least, most), 0).rgb;
-      along += w;
-    }
-    sum += down * row;
-    all += down * along;
-  }
-  return clamp(sum / all, 0.0, 1.0);
 }`;
 
 // One picture at one go. What the browser made of its YUV is turned back with the matrix of the browser and rounded, so that
@@ -145,10 +98,6 @@ ${SCALED}
 void main() {
   result = vec4(scaled(picture, gl_FragCoord.xy / target, max(vec2(1), vec2(textureSize(picture, 0)) / target), kind, vec4(0, 0, 1, 1)), 1);
 }`;
-const [TENT, BICUBIC, SPLINE, AREA, CUBIC] = [0, 1, 2, 3, 4]; // as in the shaders
-
-/** Marks what went wrong here: FFmpeg can do it in its place. */
-const cardError = (message) => Object.assign(new Error(`draw: ${message}`), { outside: 'draw' });
 
 // Column by column, as WebGL wants them.
 const toYuv = ([r, b]) => {
@@ -342,6 +291,7 @@ export class Painter {
   tableKey = null;
   light = null; // the canvas for HDR
   small = null; // { key, steps } of the pictures for what lies behind; `key` is null when they are of another one
+  hider = null; // has the picture with its covers, once there are some
   picture = null; // { width, height, matrix, stream } of what is in the texture
 
   constructor(card) {
@@ -399,6 +349,7 @@ export class Painter {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     this.picture = null;
     if (this.small !== null) this.small.key = null;
+    this.hider?.forget();
     // Asking waits for the card, so only where something is new.
     const error = isAnother ? gl.getError() : gl.NO_ERROR;
     this.card.check();
@@ -408,9 +359,9 @@ export class Painter {
 
   /**
    * The picture as `part` of `edit` shows it, with that much `light`, as an ImageBitmap; `fine`: scaled as in an export. `view`: the
-   * piece of that which alone is seen (see `viewsOf`), or null.
+   * piece of that which alone is seen (see `viewsOf`), or null. `covers`: those that lie on it (see `coversAt`).
    */
-  paint(edit, part, size, light, { fine = false, view = null } = {}) {
+  paint(edit, part, size, light, { fine = false, view = null, covers = [] } = {}) {
     const { card, picture } = this;
     const { stream } = picture;
     const joined = edit.canvas !== null; // then all is BT.709 before its colours are changed
@@ -418,8 +369,11 @@ export class Painter {
     const matrix = joined ? HD : picture.matrix;
     const { gl, canvas, at } = card;
     this.card.check();
+    // First they are covered, and everything else is done to what is there then.
+    if (covers.length > 0) this.hider ??= new Hider(card);
+    const texture = covers.length > 0 ? this.hider.cover(this.texture, picture, covers) : this.texture;
     const behind = placeBehind(stream, edit, part, size, view);
-    if (behind !== null) this.useBehind(behind);
+    if (behind !== null) this.useBehind(behind, texture, covers.length > 0 ? this.hider.key : '');
     if (canvas.width !== size.width || canvas.height !== size.height) Object.assign(canvas, { width: size.width, height: size.height });
     const space = SPACES[primaries];
     if ((gl.drawingBufferColorSpace ?? 'srgb') !== space) {
@@ -430,7 +384,7 @@ export class Painter {
     const key = colourKey(part);
     if (key !== null) this.useTables(key, part);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
     const { ax, bx, cx, ay, by, cy, piece } = placeOf(stream, edit, part, size, picture, view);
     gl.uniform3f(at.placeX, ax, bx, cx);
     gl.uniform3f(at.placeY, ay, by, cy);
@@ -468,11 +422,11 @@ export class Painter {
     }
   }
 
-  /** Has the small picture for what lies behind made of the one that is here, once. */
-  useBehind({ columns, rows }) {
+  /** Has the small picture for what lies behind made of the one in `texture`, which has the covers `covered`, once. */
+  useBehind({ columns, rows }, texture, covered) {
     const { card, picture } = this;
     const { gl } = card;
-    const key = `${columns}x${rows}`;
+    const key = `${columns}x${rows}${covered}`;
     if (this.small?.key !== key) {
       const sizes = [
         { width: Math.min(picture.width, columns * BEFORE_SMALL), height: Math.min(picture.height, rows * BEFORE_SMALL), kind: AREA },
@@ -496,7 +450,7 @@ export class Painter {
         }
         Object.assign(step, to);
       }
-      card.shrink(this.texture, steps);
+      card.shrink(texture, steps);
       this.small.key = key;
     }
     gl.activeTexture(gl.TEXTURE3);
@@ -521,6 +475,7 @@ export class Painter {
     this.card.gl.deleteTexture(this.tableTexture);
     this.card.gl.deleteTexture(this.texture);
     for (const { texture } of this.small?.steps ?? []) this.card.gl.deleteTexture(texture);
-    this.tableTexture = this.tableKey = this.texture = this.picture = this.light = this.small = null;
+    this.hider?.close();
+    this.tableTexture = this.tableKey = this.texture = this.picture = this.light = this.small = this.hider = null;
   }
 }

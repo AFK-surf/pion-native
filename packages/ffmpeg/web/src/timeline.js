@@ -1,6 +1,7 @@
 // When each decoded picture is shown, for those that never go through FFmpeg's filters: what a job (push_video and
 // show_before in native/pion_ffmpeg_web.c) and the `fps` filter do with their times, and only that.
 
+import { LONG_US } from './cover.js';
 import { fadedTo, framesUntil, isSameView, viewsOf } from './edit.js';
 
 const sped = (us, speed) => Math.round((us * 1e6) / Math.round(speed * 1e6));
@@ -21,8 +22,9 @@ export function framesOf(parts, size) {
  * is on screen in which frame. `fromNumber` is the first frame, where the first part begins.
  */
 export class Timeline {
-  shown = []; // { picture, part, number }: on screen from that frame on, up to the one of the next
+  shown = []; // { picture, part, number, times }: on screen from that frame on, up to the one of the next
   before = null; // may be on screen where the part begins: the last that begins by then, else the first of all
+  times = null; // of the picture that came last, `{ fromUs, untilUs }` in its file: the next one says until when
   begun = false; // the part has a picture
   part = 0;
   atUs = 0; // where the part begins, counted from the first frame
@@ -41,44 +43,57 @@ export class Timeline {
   push(picture) {
     const { startUs, endUs, speed, fromUs = startUs, untilUs = endUs } = this.parts[this.part];
     const us = picture.timestamp;
+    this.pass(us);
     if (this.begun && us >= untilUs) {
       picture.close();
       return this.showBefore();
     }
+    const times = (this.times = { fromUs: us, untilUs: us + (picture.duration || LONG_US) });
     if (us < fromUs || !this.begun || (us === fromUs && fromUs > startUs)) {
       this.begun = true;
-      this.before?.close();
-      this.before = picture;
+      this.before?.picture.close();
+      this.before = { picture, times };
       return;
     }
     if (us === fromUs) {
-      this.before?.close();
+      this.before?.picture.close();
       this.before = null;
     }
     this.showBefore();
-    this.show(picture, this.atUs + sped(us - startUs, speed));
+    this.show({ picture, times }, this.atUs + sped(us - startUs, speed));
   }
 
   showBefore() {
     if (this.before === null) return;
-    const picture = this.before;
+    const { before } = this;
+    const { startUs, fromUs = startUs } = this.parts[this.part];
     this.before = null;
-    this.show(picture, this.atUs);
+    if (before.times.fromUs > fromUs) before.times.fromUs = 0; // the first of all, which is on screen from the start of its file on
+    this.show(before, this.atUs);
   }
 
   // Of those that begin in one frame the last is shown.
-  show(picture, us) {
+  show(one, us) {
     const last = this.shown.at(-1);
     const number = last === undefined && this.next === null ? this.fromNumber : this.numberAt(us);
     if (last !== undefined && number <= last.number && last.drawn === undefined) {
       last.picture.close();
-      Object.assign(last, { picture, part: this.part });
+      Object.assign(last, one, { part: this.part });
     } else {
-      this.shown.push({ picture, part: this.part, number: Math.max(number, this.next ?? 0) });
+      this.shown.push({ ...one, part: this.part, number: Math.max(number, this.next ?? 0) });
     }
   }
 
-  endPart() {
+  /** The next picture of the file begins at `us`, and does not come itself. */
+  pass(us) {
+    if (this.times !== null) this.times.untilUs = Math.max(us, this.times.fromUs + 1);
+    this.times = null;
+  }
+
+  /** `after(us)`: when the picture begins that the file has after the one of `us`, the last that came; else that is on screen for as long as it says. */
+  endPart(after = null) {
+    if (this.times !== null && after !== null) this.pass(after(this.times.fromUs));
+    this.times = null;
     this.showBefore();
     const { startUs, endUs, speed } = this.parts[this.part];
     this.atUs += sped(endUs - startUs, speed);
@@ -86,14 +101,14 @@ export class Timeline {
     this.part++;
   }
 
-  end() {
-    this.endPart();
+  end(after) {
+    this.endPart(after);
     this.over = true;
   }
 
   /**
-   * The next picture to draw: `{ picture, isNew, part, number, until, light, view }`, on screen from frame `number` up to
-   * `until`; null while that is not known, or at the end (`over` and nothing left in `shown`). One comes more than
+   * The next picture to draw: `{ picture, isNew, part, number, until, light, view, times }`, on screen from frame `number` up to
+   * `until`, and in its file at `times`; null while that is not known, or at the end (`over` and nothing left in `shown`). One comes more than
    * once where it fades or a zoom moves. `dueNumber`: of such a picture, what was to be seen before that frame is left out.
    * It may be used until the next call.
    */
@@ -115,7 +130,7 @@ export class Timeline {
       while (end < until && !this.isJoined(number) && isAlike(end)) end++;
       const isNew = first.drawn === undefined;
       first.drawn = this.next = end;
-      return { picture: first.picture, isNew, part: first.part, number, until: end, light, view };
+      return { picture: first.picture, isNew, part: first.part, number, until: end, light, view, times: first.times };
     }
   }
 
@@ -130,7 +145,7 @@ export class Timeline {
   }
 
   close() {
-    this.before?.close();
+    this.before?.picture.close();
     for (const { picture } of this.shown) picture.close();
     this.before = null;
     this.shown = [];

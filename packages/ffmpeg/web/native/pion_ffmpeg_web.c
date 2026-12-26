@@ -483,6 +483,8 @@ typedef struct shown {
     struct shown *after;
 } shown_t;
 
+#include "pion_ffmpeg_web_hide.h"
+
 typedef struct job {
     reader_t *r;
     writer_t *w;
@@ -539,6 +541,10 @@ typedef struct job {
     AVFrame *before;            // what may be on screen where the part begins, see push_video
     AVFrame *late;              // a picture that is left out if the next one is due as well, see offer_video
     int64_t late_pts, late_dur;
+    hider_t hider;              // the covers of its files
+    AVFrame *newest;            // with covers, the picture that came last: the next one says until when it is on screen
+    int64_t newest_us, newest_dur;
+    int64_t after_us[2];        // when the first two pictures behind the part begin, as far as the packets said it; INT64_MAX: none did
     overlay_t *overlays;        // the lowest one first
     int64_t late_us;            // what begins by then in the output is late; INT64_MIN: nothing
     int64_t left_us;            // where the next one begins after one that was left out, or 0
@@ -656,6 +662,8 @@ static void job_free(job_t *j) {
     av_frame_free(&j->in);
     av_frame_free(&j->before);
     av_frame_free(&j->late);
+    av_frame_free(&j->newest);
+    hider_free(&j->hider);
     av_frame_free(&j->out);
     av_frame_free(&j->held);
     av_frame_free(&j->beside);
@@ -1438,14 +1446,7 @@ static int fill_cube(tint_t *t, int cube) {
 
 // `out` is `kept` as well, for the pictures that follow. `out` NULL and no error: nothing is to be changed.
 static int tint_for(tint_t **kept, enum AVColorPrimaries primaries, enum AVColorSpace matrix, int width, tint_t **out) {
-    // The same numbers as in `TO_709` of `src/card.js`.
-    static const float p3[9] = {1.22494f, -0.22494f, 0, -0.042057f, 1.042057f, 0, -0.019638f, -0.078636f, 1.098274f};
-    static const float bt2020[9] = {1.660491f, -0.587641f, -0.07285f, -0.12455f, 1.1329f, -0.008349f, -0.018151f, -0.100579f, 1.11873f};
-    static const float europe[9] = {1.044043f, -0.044043f, 0, 0, 1, 0, 0, 0.011793f, 0.988207f};
-    const float *light = primaries == AVCOL_PRI_SMPTE431 || primaries == AVCOL_PRI_SMPTE432 ? p3
-                         : primaries == AVCOL_PRI_BT2020                                    ? bt2020
-                         : primaries == AVCOL_PRI_BT470BG                                   ? europe
-                                                                                            : NULL;
+    const float *light = light_to_709(primaries);
     const AVLumaCoefficients *from = is_matrix(matrix) ? av_csp_luma_coeffs_from_avcsp(matrix) : NULL;
     *out = NULL;
     if (light == NULL || from == NULL) {
@@ -1855,6 +1856,9 @@ static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
         f->color_range = AVCOL_RANGE_JPEG;
     }
     rc = to_studio(f);
+    if (rc >= 0) {
+        rc = hide(&j->hider, f, j->input, f->best_effort_timestamp, f->pkt_dts);
+    }
     if (rc < 0) {
         return rc;
     }
@@ -1868,6 +1872,9 @@ static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
 static int show_before(job_t *j) {
     if (j->before->buf[0] == NULL) {
         return 0;
+    }
+    if (j->before->best_effort_timestamp > j->from_us) {
+        j->before->best_effort_timestamp = 0; // the first of all, which is on screen from the start of its file on
     }
     int rc = show_video(j, j->before, j->start_us, 1);
     av_frame_unref(j->before);
@@ -1931,6 +1938,67 @@ static int push_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     }
     int rc = show_before(j);
     return rc < 0 ? rc : offer_video(j, f, pts, dur);
+}
+
+// The picture that came last goes on: the next one of its file begins at `next_us`. From when until when it is on screen there it
+// carries along in two numbers of its own that nothing else needs any more, for whoever paints its covers.
+static int pass_video(job_t *j, int64_t next_us) {
+    if (j->newest == NULL || j->newest->buf[0] == NULL) {
+        return 0;
+    }
+    j->newest->best_effort_timestamp = j->newest_us;
+    j->newest->pkt_dts = FFMAX(next_us, j->newest_us + 1);
+    int rc = push_video(j, j->newest, j->newest_us, j->newest_dur);
+    av_frame_unref(j->newest);
+    return rc;
+}
+
+// When the picture after the one of `us` begins, which is the last of a part. That may begin behind the part itself, as the first of all
+// does where a part is over before it: then it is the first of those the packets told of.
+static int64_t next_after(const job_t *j, int64_t us) {
+    return j->after_us[0] > us ? j->after_us[0] : j->after_us[1] > us ? j->after_us[1] : INT64_MAX;
+}
+
+// The last one of a part goes on.
+static int pass_last(job_t *j) { return pass_video(j, next_after(j, j->newest_us)); }
+
+// Takes on a decoded picture as it comes. With covers each waits for the next one.
+static int come_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
+    if (j->hider.n == 0) {
+        return push_video(j, f, pts, dur);
+    }
+    if (j->near_ok) { // it stands in for the one that is on screen where the part begins, up to the end that the part names
+        f->best_effort_timestamp = pts > j->start_us ? 0 : pts; // see `show_before`
+        f->pkt_dts = FFMAX(FFMAX(pts, j->start_us) + HIDE_LONG_US, j->until_us);
+        return push_video(j, f, pts, dur);
+    }
+    int rc = pass_video(j, pts);
+    if (rc >= 0) {
+        j->begun = 1;
+        j->newest_us = pts;
+        j->newest_dur = dur;
+        av_frame_move_ref(j->newest, f);
+    }
+    return rc;
+}
+
+// Looks when the picture of a packet begins, if that is behind the part.
+static void note_after(job_t *j, const AVPacket *p) {
+    const AVStream *st = j->r->fmt->streams[p->stream_index];
+    if ((p->flags & AV_PKT_FLAG_DISCARD) != 0 || (p->pts == AV_NOPTS_VALUE && p->dts == AV_NOPTS_VALUE)) {
+        return;
+    }
+    int64_t us = clamp_us(rel_us(j->r, st, p->pts != AV_NOPTS_VALUE ? p->pts : p->dts));
+    if (us < j->until_us) {
+        return;
+    }
+    us += p->pts != AV_NOPTS_VALUE ? 0 : HIDE_LONG_US; // without its time it is only known that it comes no earlier than it is decoded
+    if (us < j->after_us[0]) {
+        j->after_us[1] = j->after_us[0];
+        j->after_us[0] = us;
+    } else if (us > j->after_us[0]) {
+        j->after_us[1] = FFMIN(j->after_us[1], us);
+    }
 }
 
 // Leaves `n` samples of `f` from `skip` on.
@@ -2218,7 +2286,7 @@ static int take_frames(job_t *j, decoder_t *d) {
             r->frame->color_primaries = named; // as the browser's decoder and the graphics card take them, whatever the stream says
         }
         j->usual |= d == &r->video && (int64_t)r->frame->width * r->frame->height <= MOST_PIXELS;
-        rc = d == &r->audio[0] ? push_audio(j, r->frame, pts, dur) : push_video(j, r->frame, pts, dur);
+        rc = d == &r->audio[0] ? push_audio(j, r->frame, pts, dur) : come_video(j, r->frame, pts, dur);
         av_frame_unref(r->frame);
         if (rc < 0) {
             return rc;
@@ -7014,6 +7082,7 @@ static int enter_part(job_t *j) {
     j->begun = 0;
     j->pushed = 0;
     j->undated = 0;
+    j->after_us[0] = j->after_us[1] = INT64_MAX;
     j->read_us[0] = j->read_us[1] = -1;
     j->video_over = j->video_index < 0;
     j->audio_over = r->audio[0].index < 0;
@@ -7051,7 +7120,8 @@ static int end_part(job_t *j) {
         }
     }
     if (rc >= 0 && !j->decode) {
-        rc = show_before(j);
+        rc = pass_last(j);
+        rc = rc < 0 ? rc : show_before(j);
     }
     if (rc >= 0 && j->copy.mode != 0) {
         rc = end_copy(j);
@@ -7090,7 +7160,8 @@ static int job_step(job_t *j, int64_t *info) {
     }
     if (j->ended) { // the caller's decoder gave the rest of the last part
         j->ended = 0;
-        rc = show_before(j);
+        rc = pass_last(j);
+        rc = rc < 0 ? rc : show_before(j);
         j->offset_us = part_end(j);
         j->part++;
         rc = rc < 0 ? rc : enter_part(j);
@@ -7211,6 +7282,7 @@ static int job_step(job_t *j, int64_t *info) {
             c->earlier = 1;
             return PION_FFMPEG_JOB_MORE;
         }
+        note_after(j, p);
         if (past && p->dts == AV_NOPTS_VALUE && j->undated < MOST_AHEAD) {
             j->undated++; // as the first in Matroska after a seek: pictures of the part may follow
             past = 0;
@@ -7912,6 +7984,9 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
     av_frame_unref(j->in);
     av_frame_unref(j->before);
     av_frame_unref(j->late);
+    if (j->newest != NULL) {
+        av_frame_unref(j->newest);
+    }
     av_frame_unref(j->out);
     av_frame_unref(j->held);
     av_frame_unref(j->beside);
@@ -7961,6 +8036,36 @@ int32_t pion_ffmpeg_web_job_views(int64_t h, const double *views, int32_t n, int
     j->n_pieces = n;
     j->later_us = later_us;
     return leave(s, 0);
+}
+
+int32_t pion_ffmpeg_web_job_hide(int64_t h, const double *covers, int32_t n) {
+    if (n < 0 || (covers == NULL && n > 0)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    ENTER_JOB(j)
+    if (j->video_index < 0 || j->copy.mode != 0 || j->video.graph != NULL) {
+        return leave(s, PION_FFMPEG_E_BAD_ARG);
+    }
+    if (j->newest == NULL && (j->newest = av_frame_alloc()) == NULL) {
+        return leave(s, PION_FFMPEG_E_NOMEM);
+    }
+    return leave(s, hider_read(&j->hider, covers, n, j->n_inputs));
+}
+
+int32_t pion_ffmpeg_web_job_pass(int64_t h, int64_t next_us) {
+    ENTER_JOB(j)
+    if (j->video_index < 0 || !j->decode) {
+        return leave(s, PION_FFMPEG_E_BAD_ARG);
+    }
+    const int rc = pass_video(j, clamp_us(next_us));
+    return leave(s, rc < 0 ? rc : 0);
+}
+
+int64_t pion_ffmpeg_web_job_after(int64_t h, int64_t us) {
+    ENTER_JOB(j)
+    const int64_t next_us = next_after(j, us);
+    release(s);
+    return next_us;
 }
 
 int32_t pion_ffmpeg_web_job_waiting(int64_t h) {
@@ -8142,7 +8247,7 @@ int32_t pion_ffmpeg_web_job_push(int64_t h, int64_t pts_us, int64_t dur_us, int3
     j->in->color_primaries = primaries;
     j->in->color_trc = transfer;
     j->in->sample_aspect_ratio = j->r->fmt->streams[j->video_index]->codecpar->sample_aspect_ratio;
-    int rc = push_video(j, j->in, clamp_us(pts_us), clamp_us(dur_us));
+    int rc = come_video(j, j->in, clamp_us(pts_us), clamp_us(dur_us));
     av_frame_unref(j->in);
     return leave(s, rc < 0 ? rc : 0);
 }
@@ -8152,7 +8257,10 @@ int32_t pion_ffmpeg_web_job_push_end(int64_t h) {
     if (j->copy.mode != 0) {
         return leave(s, PION_FFMPEG_E_BAD_ARG);
     }
-    int rc = show_before(j);
+    int rc = pass_last(j);
+    if (rc >= 0) {
+        rc = show_before(j);
+    }
     if (rc >= 0) {
         rc = end_video(j, part_end(j));
     }
@@ -8699,6 +8807,7 @@ int32_t pion_ffmpeg_web_reader_scan(int64_t h, int64_t *until_us) {
 // How far is read for a cut. Beyond that a near one is of no use to anybody.
 #define CUT_PACKETS 20000
 #define CUT_BYTES   (INT64_C(64) << 20)
+#define NEXT_TO     3 // no edge, but the pictures on both sides
 
 typedef struct cut {
     reader_t *r;
@@ -8829,10 +8938,49 @@ static int cut_end(cut_t *c) {
     return ok ? PION_FFMPEG_CUT_OK : PION_FFMPEG_CUT_NO;
 }
 
-int32_t pion_ffmpeg_web_reader_cut(int64_t h, int32_t index, int64_t at_us, int32_t edge, int64_t *info) {
-    if (info == NULL || at_us < 0 || at_us > FAR_US / 2 || edge < 0 || edge > 2) {
-        return PION_FFMPEG_E_BAD_ARG;
+// Goes to where all pictures shown from `at_us` on can be read. Before the first key picture FFmpeg goes nowhere in some containers, MP4 for
+// one: then to that one.
+static int go_next_to(const cut_t *c) {
+    reader_t *r = c->r;
+    int rc = go_near(r, c->stream, c->at_us - 1);
+    const AVIndexEntry *e = NULL;
+    for (int i = 0; rc < 0 && (e = avformat_index_get_entry(r->fmt->streams[c->stream], i)) != NULL; i++) {
+        if ((e->flags & AVINDEX_KEYFRAME) != 0) {
+            forget_end(r);
+            return avformat_seek_file(r->fmt, c->stream, INT64_MIN, e->timestamp, e->timestamp, 0);
+        }
     }
+    return rc;
+}
+
+// The times of the pictures next to `at_us`: 1, or 0 where they cannot be told. Reading begins with a key picture. What lies before that in
+// the file or on the screen is farther from `at_us` than it, or, where the film itself begins in the middle of a group, no decoder can make
+// it: then the first picture of all is that key picture.
+static int cut_next_to(cut_t *c) {
+    int64_t t = 0, dts = 0, first = 0;
+    int begun = 0;
+    int rc = go_next_to(c);
+    while (rc >= 0 && (rc = next_of_cut(c, &t, &dts)) > 0) {
+        if (c->after != PION_FFMPEG_UNKNOWN && dts >= c->after) {
+            return 1; // and no picture is shown before it is decoded
+        }
+        if (!begun && (c->r->pkt->flags & AV_PKT_FLAG_KEY) != 0) {
+            begun = 1;
+            first = t;
+        }
+        if (!begun || t < first || (c->r->pkt->flags & AV_PKT_FLAG_DISCARD) != 0) {
+            continue;
+        }
+        if (t < c->at_us) {
+            c->before = c->before == PION_FFMPEG_UNKNOWN || t > c->before ? t : c->before;
+        } else {
+            c->after = c->after == PION_FFMPEG_UNKNOWN || t < c->after ? t : c->after;
+        }
+    }
+    return rc < 0 ? rc : c->packets < CUT_PACKETS && c->bytes < CUT_BYTES;
+}
+
+static int32_t find_cut(int64_t h, int32_t index, int64_t at_us, int32_t edge, int64_t *info) {
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
@@ -8843,14 +8991,28 @@ int32_t pion_ffmpeg_web_reader_cut(int64_t h, int32_t index, int64_t at_us, int3
         for (unsigned i = 0; i < c.r->fmt->nb_streams; i++) {
             c.r->fmt->streams[i]->discard = i == (unsigned)index ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
         }
-        rc = edge == 0 ? cut_end(&c) : cut_start(&c, edge == 1);
+        rc = edge == NEXT_TO ? cut_next_to(&c) : edge == 0 ? cut_end(&c) : cut_start(&c, edge == 1);
         av_packet_unref(c.r->pkt);
-        rc = rc == PION_FFMPEG_E_NO_TIMES ? PION_FFMPEG_CUT_TIMES : rc;
+        rc = rc != PION_FFMPEG_E_NO_TIMES ? rc : edge == NEXT_TO ? 0 : PION_FFMPEG_CUT_TIMES;
         info[0] = c.before;
         info[1] = c.after;
     }
     release(s);
     return rc < 0 ? status_of(rc) : rc;
+}
+
+int32_t pion_ffmpeg_web_reader_cut(int64_t h, int32_t index, int64_t at_us, int32_t edge, int64_t *info) {
+    if (info == NULL || at_us < 0 || at_us > FAR_US / 2 || edge < 0 || edge > 2) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    return find_cut(h, index, at_us, edge, info);
+}
+
+int32_t pion_ffmpeg_web_reader_next_to(int64_t h, int32_t index, int64_t at_us, int64_t *info) {
+    if (info == NULL || at_us < 0 || at_us > FAR_US / 2) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    return find_cut(h, index, at_us, NEXT_TO, info);
 }
 
 int64_t pion_ffmpeg_web_reader_bytes(int64_t h, int32_t index, int64_t start_us, int64_t end_us) {

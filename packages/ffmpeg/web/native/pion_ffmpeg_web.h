@@ -14,9 +14,10 @@
 // export: pion_ffmpeg_set_log_level pion_ffmpeg_reader_open pion_ffmpeg_reader_close pion_ffmpeg_reader_info
 // export: pion_ffmpeg_reader_stream pion_ffmpeg_web_reader_sound
 // export: pion_ffmpeg_web_reader_seek_video pion_ffmpeg_web_reader_video
-// export: pion_ffmpeg_web_reader_cut pion_ffmpeg_web_reader_bytes
+// export: pion_ffmpeg_web_reader_cut pion_ffmpeg_web_reader_next_to pion_ffmpeg_web_reader_bytes
 // export: pion_ffmpeg_web_reader_config pion_ffmpeg_web_reader_scan pion_ffmpeg_web_job_open pion_ffmpeg_web_job_restart
 // export: pion_ffmpeg_web_job_step pion_ffmpeg_web_job_hurry pion_ffmpeg_web_job_views pion_ffmpeg_web_job_waiting
+// export: pion_ffmpeg_web_job_hide pion_ffmpeg_web_job_pass pion_ffmpeg_web_job_after
 // export: pion_ffmpeg_web_job_frame pion_ffmpeg_web_job_push pion_ffmpeg_web_job_push_end
 // export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_push_sound pion_ffmpeg_web_job_packet
 // export: pion_ffmpeg_web_job_audio_packet
@@ -57,6 +58,11 @@ int32_t pion_ffmpeg_web_reader_scan(int64_t reader, int64_t *until_us);
 #define PION_FFMPEG_CUT_TIMES  4 // packets without times, or out of order
 #define PION_FFMPEG_E_FRAME_COUNT (-10103) // output video frame count did not match input
 int32_t pion_ffmpeg_web_reader_cut(int64_t reader, int32_t index, int64_t at_us, int32_t edge, int64_t *info);
+
+// The times of the last picture of video stream `index` before `at_us` and of the first one from then on into info[2]
+// (PION_FFMPEG_UNKNOWN: there is none). 1, or 0 where that cannot be told from what lies near. A film that begins in the middle of a group
+// begins with its first key picture here, since nobody can make those before.
+int32_t pion_ffmpeg_web_reader_next_to(int64_t reader, int32_t index, int64_t at_us, int64_t *info);
 
 // Estimated output bytes of stream `index` between `start_us` and `end_us` from the container's packet index,
 // or -1 when the container does not expose per-packet sizes.
@@ -156,6 +162,22 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
 int32_t pion_ffmpeg_web_job_views(int64_t h, const double *views, int32_t n, int64_t later_us);
 // How many pictures wait for that, or for `pull`, which makes their frames. They are as large as the file has them.
 int32_t pion_ffmpeg_web_job_waiting(int64_t h);
+
+// Has the pictures covered as soon as they come out of their files, each that is on screen there for any part of the time of a cover.
+// To be called before the first step; it replaces all that were given before. `covers` holds `n` numbers, for each cover
+// of these in turn, the last one on top: which input it is of; from when until when, in microseconds of that; PION_FFMPEG_HIDE_*;
+// 1 for an ellipse; the width and the height of the pictures for which all the rest is; red, green and blue, 0..1, as sRGB has them;
+// into how many columns and rows the whole picture is made small for PION_FFMPEG_HIDE_BLUR; the middle and the radii of the ellipse;
+// how many edges the blocks have along the width, and along the height; and all of those, of which the outermost ones are its own.
+#define PION_FFMPEG_HIDE_BLOCKS 0
+#define PION_FFMPEG_HIDE_BLUR   1
+#define PION_FFMPEG_HIDE_PLAIN  2
+int32_t pion_ffmpeg_web_job_hide(int64_t h, const double *covers, int32_t n);
+// For whoever decodes: the picture after the last one that was pushed begins at `next_us`, and is not pushed itself.
+int32_t pion_ffmpeg_web_job_pass(int64_t h, int64_t next_us);
+// When the picture begins that the file has after the one of `us`, the last of the current part, once all of that is read; INT64_MAX:
+// there is none.
+int64_t pion_ffmpeg_web_job_after(int64_t h, int64_t us);
 
 // Reads one packet and does everything FFmpeg can do with it. The caller pulls (when it encodes)
 // before each step, so that no more than a few pictures wait. For PION_FFMPEG_JOB_PACKET, info[7]:

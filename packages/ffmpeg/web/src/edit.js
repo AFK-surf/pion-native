@@ -1,8 +1,10 @@
 // An edit, and what it means: the FFmpeg filters that make it, the size and length of the result.
 
+import { cellsOf, completeCovers, holds, LONG_US, paintOf } from './cover.js';
 import { completeZooms, isNearer, meet, pieceOf, viewAt } from './zoom.js';
 
 export { viewAt };
+export { coverContains, coverGrid, coverRect, coverStrength } from './cover.js';
 
 /** The view for which all of a frame is seen. */
 const ALL_SEEN = { x: 0, y: 0, width: 1 };
@@ -27,11 +29,18 @@ const ALL_SEEN = { x: 0, y: 0, width: 1 };
  * `width` wide, and `width` high, in shares of the frame, 0.25..1. It takes `easeUs` (0.6 s) to get there and as long to get back,
  * both within those times and each a third of them at most; where one zoom ends as the next begins, it goes straight from piece to
  * piece. `viewAt` says what is seen when. All that `over` holds stays where it is, as do images and captions.
+ * `covers` are what nobody is to recognise: `{ file, startUs, endUs, x, y, width, height, shape, look, strength, colour }`. They belong
+ * to a file, not to the edited video: from `startUs` until `endUs` of it that piece of its upright picture, in shares of that, is
+ * covered wherever it is seen, before anything else is done to the picture: so what is seen of it in a zoom is covered too. A
+ * picture that is on screen for any part of that time is covered for all of its own. Its `shape` is a `box` or `round`, the ellipse in it, its
+ * `look` one of COVER_LOOKS: `blocks`, each the mean of what is there, `blur`, or `plain`, all of it `colour`. `strength` is 1, 2 or 3.
+ * Where some lie on each other, the last one is on top. `coverRect` and the others there say which pixels are covered, and by which blocks.
  */
 export const NO_CHANGE = {
   parts: null, // [{ startUs, endUs, speed, keepPitch, ... }]
   over: null, // [{ file, startUs, endUs, speed, atUs, box, radius, opacity, ... }]
   zooms: null, // [{ fromUs, untilUs, x, y, width, easeUs }]
+  covers: null, // [{ file, startUs, endUs, x, y, width, height, shape, look, strength, colour }]
   canvas: null, // { width, height, fps } that the result has in the place of the file's, before `rotate` and `aspect`
   rotate: 0, // clockwise quarter turns
   flip: false, // left and right, after `rotate`
@@ -171,6 +180,11 @@ export function complete(edit, durationUs) {
   // They change nothing where all that begin before the video is over show the whole frame.
   const allUs = lengthUs(out);
   if (!out.zooms?.some((zoom) => isNearer(zoom) && zoom.fromUs < allUs)) out.zooms = null;
+  const fileOf = (given) => {
+    const file = given.file ?? (numbers?.length === 1 ? numbers[0] : null);
+    return (files ? numbers.includes(file) : file === null) ? file : undefined;
+  };
+  out.covers = completeCovers(out.covers, { fileOf, lastUs: (file) => (files ? files[file] : durationUs) }, bad);
   return out;
 }
 
@@ -237,6 +251,26 @@ export const BEHIND = { blur: 0.04, light: 0.8, most: 4096 };
 export const BEFORE_SMALL = 4;
 const SPREAD = Math.sqrt(2 / 3 + 1 / 12 / BEFORE_SMALL ** 2);
 
+/** What is done to a decoded picture of `stream`, of `picture.width` x `picture.height`, for `cover`: see `paintOf`. */
+export const paintFor = (stream, cover, picture) => paintOf(cover, { upright: uprightSize(stream), quarters: turns[stream.rotation] ? stream.rotation / 90 : 0, spread: SPREAD }, picture);
+
+/** The covers of the file that `part` is of: its own where it has some (see `coversBeyond`). */
+export const coversOf = ({ covers }, part) => part.covers ?? covers?.filter(({ file }) => file === part.file) ?? [];
+
+/**
+ * The covers of the files that `parts` (see `jobParts`) are of, for a job that makes their pictures (`Job.hide`): numbers, one after
+ * the other. `stream` is that of all, or tells that of a part.
+ */
+export function jobCovers(stream, edit, parts) {
+  if (edit.covers === null) return [];
+  const streamOf = typeof stream === 'function' ? stream : () => stream;
+  return [...new Map(parts.map(({ input, of }) => [input, of]))].flatMap(([input, part]) =>
+    coversOf(edit, part).flatMap((cover) => cellsOf(paintFor(streamOf(part), cover, streamOf(part)), cover, streamOf(part), input)));
+}
+
+/** Those that lie on a picture that `part` shows, on screen in its file at `times`, `{ fromUs, untilUs }`. */
+export const coversAt = (edit, part, times) => (edit.covers === null ? [] : coversOf(edit, part).filter((cover) => holds(cover, times)));
+
 /**
  * The piece of the turned picture that `part` shows, in its pixels: `width` and `height` of the tilted frame,
  * and the upright `box` around it. `all` is the picture, with black bars where the part shows it whole, in which it lies
@@ -258,7 +292,7 @@ function shownPiece(stream, edit, part) {
   return { width, height, all, picture, left, top, box: { ...box, x: start(part.center.x, all.width, box.width), y: start(part.center.y, all.height, box.height) } };
 }
 
-/** Whether one part leaves its pictures unaltered (no speed, tilt, colour, bars, crop, or canvas size change). */
+/** Whether one part leaves its pictures unaltered but for what covers them (no speed, tilt, colour, bars, crop, canvas size change). */
 export function partPicturesStay(stream, edit, part) {
   if (!stream || part.speed !== 1 || part.tilt !== 0 || colourFilter(part) !== null) return false;
   if (edit.canvas !== null) {
@@ -270,11 +304,14 @@ export function partPicturesStay(stream, edit, part) {
   return box.width >= all.width - 0.5 && box.height >= all.height - 0.5;
 }
 
-/** Whether an edit leaves every picture as it is, and only takes parts of the file(s). */
+/**
+ * Whether an edit leaves every picture as it is, and only takes parts of the file(s). What is on screen as a part starts may have
+ * begun before that, and be covered for that reason: only the file says so (see `coveredSpans` in copy.js).
+ */
 export function picturesStay(stream, edit) {
   const streamOf = typeof stream === 'function' ? stream : () => stream;
   if (edit.rotate !== 0 || edit.flip || edit.zooms !== null || fading(edit) || layered(edit)) return false;
-  return edit.parts.every((part) => partPicturesStay(streamOf(part), edit, part));
+  return edit.parts.every((part) => partPicturesStay(streamOf(part), edit, part) && coversAt(edit, part, { fromUs: part.startUs, untilUs: part.endUs }).length === 0);
 }
 
 /** `edit` with what it shows turned clockwise by `quarters`, whatever else it does. */
@@ -501,14 +538,32 @@ function reachOf(parts, index, isLater) {
   return isLater ? { fromUs: before.endUs } : { untilUs: after.startUs };
 }
 
+/** Which end of `part` pictures come from beyond of: of its last or its first one the moment in the file. */
+const endOf = ({ startUs, endUs }, isBefore) => ({ isBefore, us: isBefore ? startUs : endUs - 1 });
+
+/**
+ * `part` for its pictures from beyond one of its ends, `beyond` (see `besideOf`), with covers of its own: those that hold for the picture
+ * right there, or a moment from it, go on for all of them. Whoever cut the file there did not see what is beyond. `stayAt(us)`: from when
+ * until when the picture is on screen in the file that is there then, `{ fromUs, untilUs }`, which can be for long.
+ */
+export function coversBeyond(edit, part, { us, isBefore }, stayAt) {
+  const covers = coversOf(edit, part);
+  if (covers.length === 0) return part;
+  const { fromUs, untilUs } = stayAt(us);
+  const end = { fromUs: Math.min(fromUs, us - LONG_US), untilUs: Math.max(untilUs, us + LONG_US) };
+  const goesOn = isBefore ? { startUs: -Number.MAX_SAFE_INTEGER } : { endUs: Number.MAX_SAFE_INTEGER };
+  return { ...part, covers: covers.map((cover) => (holds(cover, end) ? { ...cover, ...goesOn } : cover)) };
+}
+
 /** `edit` for the pictures that come from beyond the ends of its parts: the fades of a part do not go on there. */
 export const besideEdit = (edit) => ({ ...edit, parts: edit.parts.map((part) => ({ ...part, fadeInUs: 0, fadeOutUs: 0 })) });
 
 /**
- * What the transitions need beside what is played there: `{ first, end, part }` of each stretch of frames from `fromNumber` on,
+ * What the transitions need beside what is played there: `{ first, end, part, beyond }` of each stretch of frames from `fromNumber` on,
  * with a part that is as long. Up to the cut that is what comes before the part that comes, and then what follows on the
  * one that goes: so it may begin before its file does, or go on after that, where the first and the last picture stay. So they
- * do beyond `fromUs` and `untilUs` of the part, where it has them (see `reachOf`).
+ * do beyond `fromUs` and `untilUs` of the part, where it has them (see `reachOf`). `beyond` says which end of the part that is, for
+ * its covers (see `coversBeyond`).
  */
 export function besideOf(edit, size, fromNumber = 0) {
   const at = eachPart(edit, (part, fromUs) => ({ part, fromUs }));
@@ -524,14 +579,14 @@ export function besideOf(edit, size, fromNumber = 0) {
       // The one that is on screen there is needed in any case, also where the stretch ends right there.
       if (reach.fromUs !== undefined) Object.assign(reach, { fromUs: Math.max(reach.fromUs, startUs), untilUs: Math.max(reach.fromUs + 1, endUs) });
       else if (reach.untilUs !== undefined) reach.untilUs = Math.min(reach.untilUs, endUs);
-      return [{ first: begin, end: until, part: { ...part, startUs, endUs, ...reach } }];
+      return [{ first: begin, end: until, part: { ...part, startUs, endUs, ...reach }, beyond: endOf(part, which === index) }];
     });
   });
 }
 
 /**
  * Of a single frame, the same as `shownAt` gives of what is played: `{ enter, shown }`, where `shown` is null if it is a colour
- * that comes in, or null where frame `number` is in no transition. `durationOf(part)` is that of its file.
+ * that comes in, or null where frame `number` is in no transition. `durationOf(part)` is that of its file. `shown` has `beyond` as well.
  */
 export function besideAt(edit, size, number, durationOf) {
   const enter = entersOf(edit, size).find(({ first, end }) => number >= first && number < end);
@@ -542,7 +597,8 @@ export function besideAt(edit, size, number, durationOf) {
   const which = isLater ? enter.index : enter.index - 1;
   const { part, fromUs } = at[which];
   const reach = { fromUs: 0, untilUs: durationOf(part), ...reachOf(edit.parts, which, isLater) };
-  return { enter, shown: { number, part, us: Math.max(reach.fromUs, Math.min(reach.untilUs - 1, lastShown(part, fromUs, size, number))) } };
+  const us = Math.max(reach.fromUs, Math.min(reach.untilUs - 1, lastShown(part, fromUs, size, number)));
+  return { enter, shown: { number, part, us, beyond: endOf(part, isLater) } };
 }
 
 /** The pixels of a result of `size` that `box` of a picture in the picture covers, `{ left, top, width, height }`, all even. */
@@ -562,6 +618,7 @@ export const overEdit = (edit, over, box) => ({
   canvas: edit.canvas && { ...edit.canvas, width: box.width, height: box.height }, // all colours are the same then
   aspect: edit.canvas ? null : box.width / box.height,
   parts: [{ ...over, keepPitch: true, fit: 'fill', fadeInUs: 0, fadeOutUs: 0, enter: null }],
+  covers: edit.covers, // they are the file's
 });
 
 /**

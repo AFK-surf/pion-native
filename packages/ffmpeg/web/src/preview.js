@@ -4,7 +4,7 @@
 import { cardFor, Painter } from './card.js';
 import { STEP } from './ffmpeg.js';
 import { browserError, Decoder } from './codecs.js';
-import { colourFilter, fadedTo, fading, fitInside, outputRate, shapeFilters, uprightSize, videoFilters, viewsOf } from './edit.js';
+import { colourFilter, coversAt, coversBeyond, coversOf, fadedTo, fading, fitInside, jobCovers, outputRate, shapeFilters, uprightSize, videoFilters, viewsOf } from './edit.js';
 import { Bell, breathe, inputsOf, packed, pictureOf, push } from './transcode.js';
 
 const REST_MS = 1000; // after the last picture somebody has stopped looking for one, and the browser's decoder is let go
@@ -19,6 +19,8 @@ export class Preview {
   isResting = false; // nothing was asked for lately
   onRest = () => {};
   cursor = null; // continuous decoder state for `painter`: `{ bestTs, queued, eof, failure, bell }`
+  times = null; // from when until when the picture that `painter` has is on screen in its file, `{ fromUs, untilUs }`
+  reader = null; // which says that of others, once somebody asks
 
   /** `source` is that of one file, as in `inputsOf`; `joined`: its pictures are to look as they do among others. */
   static async open(ff, source, { joined = false, prefer = {} } = {}) {
@@ -39,7 +41,7 @@ export class Preview {
     const withoutBrowser = () => this.start(ff, source, joined, { ...prefer, decode: 'ffmpeg' });
     const card = decoder === null || prefer.draw === 'ffmpeg' ? null : cardFor(stream, prefer);
     const painter = card && new Painter(card);
-    return Object.assign(this, { ff, job, stream, like, info, decoder, painter, dec: null, openColours, withoutBrowser });
+    return Object.assign(this, { ff, job, stream, like, info, blob: source.blob, decoder, painter, dec: null, openColours, withoutBrowser });
   }
 
   /** One picture, as an ImageBitmap: `edit` is complete, `size` that of the picture, and `shown` as `shownAt` gives it. */
@@ -72,15 +74,23 @@ export class Preview {
     clearTimeout(this.resting);
     this.resetCursor();
     this.dec?.close();
-    this.dec = null;
+    this.reader?.close();
+    this.dec = this.reader = null;
     this.scratch = {};
     if (this.painter) this.painter.light = null; // the canvas for HDR
     this.isResting = true;
     this.onRest();
   }
 
+  /** From when until when the picture is on screen in the file that is there `atUs`, see `Reader.stayAt`. */
+  stayAt(atUs) {
+    this.reader ??= this.ff.openReader(this.blob, { video: false, audio: false });
+    return this.reader.stayAt(this.info.video, atUs);
+  }
+
   async make(what) {
-    const { edit: all, size, shown: { number, part, us }, near = false, signal } = what;
+    const { edit: all, size, shown: { number, part: own, us, beyond }, near = false, signal } = what;
+    const part = beyond ? coversBeyond(all, own, beyond, (atUs) => this.stayAt(atUs)) : own;
     const { ff, job, stream, like } = this;
     const view = viewsOf(all, size)(number);
     const painter = this.painter;
@@ -89,7 +99,8 @@ export class Preview {
       const draw = async () => {
         while (painter.card.isBusy) await painter.card.ready(); // others may have waited for it too
         signal?.throwIfAborted();
-        return this.drawn(() => painter.paint(all, part, size, fadedTo(all, size, number), { fine: !near, view }), what);
+        const how = { fine: !near, view, covers: coversAt(all, part, this.times) };
+        return this.drawn(() => painter.paint(all, part, size, fadedTo(all, size, number), how), what);
       };
       const c = this.cursor;
       const nextTs = c === null ? -Infinity : c.queued.length > 0 ? c.queued[0].timestamp : (c.eof ? Infinity : -Infinity);
@@ -115,16 +126,24 @@ export class Preview {
     const shape = shapeFilters(stream, all, part, size, undefined, view);
     const colours = colourFilter(part);
     const plain = colours === null && !fading(all);
-    const key = JSON.stringify([us, near, size, shape]);
+    const covers = coversOf(all, part);
+    const key = JSON.stringify([us, near, size, shape, ...covers]);
     if (this.kept?.key === key) return this.colour(colours, videoFilters(all, size, { still: number }), size);
     this.kept = null;
-    job.restart([{ startUs: us, endUs: us + 1, speed: 1, videoFilters: shape }], '', near && this.decoder === null);
+    const isNear = near && this.decoder === null;
+    // What stands in for the picture that is there then is covered for as long as that one stays.
+    const untilUs = isNear && covers.length > 0 ? Math.min(this.stayAt(us).untilUs, Number.MAX_SAFE_INTEGER) : us + 1;
+    job.restart([{ startUs: us, endUs: us + 1, untilUs, speed: 1, videoFilters: shape }], '', isNear);
+    job.hide(jobCovers(stream, all, [{ input: 0, of: part }]));
     if (this.decoder === null) {
       await this.decodeInside(signal);
     } else {
       try {
         await this.decodeOutside(us, signal, async (picture) => {
-          await push(ff, job, picture, Math.min(picture.timestamp, us), Math.max(0, us - picture.timestamp) + 1, stream, this.scratch);
+          // The first of all is on screen from the start of its file on, and is no picture behind itself that the packets tell of.
+          const fromUs = picture.timestamp > us ? 0 : picture.timestamp;
+          await push(ff, job, picture, fromUs, us - fromUs + 1, stream, this.scratch);
+          if (picture.timestamp > us) job.pass(job.after(picture.timestamp));
           job.pushEnd();
         });
       } catch (error) {
@@ -216,17 +235,12 @@ export class Preview {
     const drain = () => {
       while (cursor.queued.length > 0) {
         const p = cursor.queued[0];
-        if (p.timestamp <= us) {
-          cursor.queued.shift();
-          best?.close();
-          best = p;
-        } else {
-          if (best === null && cursor.bestTs === -Infinity) {
-            cursor.queued.shift();
-            best = p;
-          }
-          return true;
-        }
+        // The first of all is there before it begins, and the next one says for how long.
+        const isFirst = best === null && cursor.bestTs === -Infinity;
+        if (p.timestamp > us && !isFirst) return true;
+        cursor.queued.shift();
+        best?.close();
+        best = p;
       }
       return false;
     };
@@ -277,6 +291,9 @@ export class Preview {
         painter.load(best, this.stream);
         cursor.bestTs = best.timestamp;
       }
+      // The next one is there, unless none of those behind it could be decoded.
+      const untilUs = cursor.queued[0]?.timestamp ?? (cursor.eof ? Infinity : this.stayAt(us).untilUs);
+      this.times = { fromUs: cursor.bestTs > us ? 0 : cursor.bestTs, untilUs };
       if (flushedEarly) this.resetCursor();
     } finally {
       signal?.removeEventListener('abort', abort);
@@ -379,8 +396,9 @@ export class Preview {
     this.dec?.close();
     this.job?.close();
     this.colours?.close();
+    this.reader?.close();
     this.painter?.close();
-    this.job = this.colours = this.kept = this.painter = null;
+    this.job = this.colours = this.reader = this.kept = this.painter = null;
     this.scratch = {};
   }
 }

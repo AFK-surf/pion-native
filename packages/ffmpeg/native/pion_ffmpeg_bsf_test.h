@@ -278,9 +278,8 @@ static void test_bsf_words(void) {
     EQ(pion_ffmpeg_remux_bsf(h, NAMES("v\0null"), 1), PION_FFMPEG_E_STATE); // once
     EQ(pion_ffmpeg_remux_close(h), 0);
     char v[512];
-    make(at(v, "v.mp4"), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nsc_threshold=1000000000\n\0aac\0"), 1000000);
     h = remuxer(at(path, "none.mkv"), PION_FFMPEG_COPY_ALL);
-    EQ(add(h, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(add(h, at(v, "v.mp4"), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
     EQ(pion_ffmpeg_remux_bsf(h, NAMES("v\0null"), 1), PION_FFMPEG_E_STATE); // before the first input
     EQ(pion_ffmpeg_remux_close(h), 0);
     no_trace("none.mkv");
@@ -403,24 +402,36 @@ static void same_as_ffmpeg(const char *from, const char *to, int stream, const c
 
 static void test_bsf_copy(void) {
     char v[512], a[512], w[512], to[512], t[512];
-    make(at(v, "v.mp4"), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nsc_threshold=1000000000\n\0aac\0"), 1000000);
+    at(v, "v.mp4");
     make(at(w, "w.mkv"), NAMES("\0\0mpeg2video\0\0g=12\n\0mp2\0"), 1000000);
     make_tiny(at(a, "h264.mp4"), 0, 5, 0, 12800);
     at(to, "bsf.mkv");
-    same_as_ffmpeg(v, to, 0, "v", "null", __LINE__);
-    same_as_ffmpeg(v, to, 0, "v:0", "dump_extra=freq=keyframe", __LINE__);
-    same_as_ffmpeg(v, to, 0, "0", "dump_extra=freq=all,remove_extra=freq=all", __LINE__);
-    same_as_ffmpeg(v, to, 0, "V", "noise=amount=50:drop=0", __LINE__);
-    same_as_ffmpeg(v, to, 1, "a", "chomp", __LINE__);
-    same_as_ffmpeg(v, to, 1, "a:0", "noise=amount=7", __LINE__);
-    same_as_ffmpeg(v, to, 1, "1", "setts=pts=PTS+N*3:dts=DTS+N*3", __LINE__);
-    same_as_ffmpeg(v, to, 0, "v", "setts=ts='TS*2'", __LINE__);
-    same_as_ffmpeg(w, to, 0, "v", "mpeg2_metadata=colour_primaries=5:transfer_characteristics=6:matrix_coefficients=5", __LINE__);
-    same_as_ffmpeg(w, to, 0, "v", "remove_extra,dump_extra,'mpeg2_metadata=frame_rate=30/1'", __LINE__);
-    same_as_ffmpeg(a, to, 0, "", "h264_metadata=colour_primaries=9:transfer_characteristics=18:matrix_coefficients=9", __LINE__);
-    same_as_ffmpeg(a, to, 0, "v", "filter_units=remove_types=6", __LINE__);
-    same_as_ffmpeg(a, to, 0, "v", "filter_units=pass_types=1-5|7-8,h264_metadata=aud=insert", __LINE__);
-    same_as_ffmpeg(a, to, 0, "v", "h264_metadata=sei_user_data=086f3693b7b34f2c965321492feee5b8+a\\,b", __LINE__);
+    const struct {
+        int line;
+        const char *film;
+        int stream;
+        const char *rule, *filters;
+    } same[] = {
+        {__LINE__, v, 0, "v", "null"},
+        {__LINE__, v, 0, "v:0", "dump_extra=freq=keyframe"},
+        {__LINE__, v, 0, "0", "dump_extra=freq=all,remove_extra=freq=all"},
+        {__LINE__, v, 0, "V", "noise=amount=50:drop=0"},
+        {__LINE__, v, 1, "a", "chomp"},
+        {__LINE__, v, 1, "a:0", "noise=amount=7"},
+        {__LINE__, v, 1, "1", "setts=pts=PTS+N*3:dts=DTS+N*3"},
+        {__LINE__, v, 0, "v", "setts=ts='TS*2'"},
+        {__LINE__, w, 0, "v", "mpeg2_metadata=colour_primaries=5:transfer_characteristics=6:matrix_coefficients=5"},
+        {__LINE__, w, 0, "v", "remove_extra,dump_extra,'mpeg2_metadata=frame_rate=30/1'"},
+        {__LINE__, a, 0, "", "h264_metadata=colour_primaries=9:transfer_characteristics=18:matrix_coefficients=9"},
+        {__LINE__, a, 0, "v", "filter_units=remove_types=6"},
+        {__LINE__, a, 0, "v", "filter_units=pass_types=1-5|7-8,h264_metadata=aud=insert"},
+        {__LINE__, a, 0, "v", "h264_metadata=sei_user_data=086f3693b7b34f2c965321492feee5b8+a\\,b"},
+    };
+    for (size_t i = 0; i < sizeof(same) / sizeof(same[0]); i++) {
+        if (takes(PLAIN, (int)i, 5)) {
+            same_as_ffmpeg(same[i].film, to, same[i].stream, same[i].rule, same[i].filters, same[i].line);
+        }
+    }
 
     // The last rule that fits counts.
     int64_t h = remuxer(to, PION_FFMPEG_COPY_ALL), actual = 0;
@@ -461,7 +472,7 @@ static void test_bsf_copy(void) {
     unload(plain);
 
     // A cover is no picture of the film: no filter for `v` or for all gets it, and it does not count.
-    EQ(described(at(t, "about.mp4"), NAMES("\0\0mpeg4\0\0\0aac\0"), 0, RED, sizeof(RED)), 0);
+    EQ(described(at(t, "about.mp4"), NAMES("\0\0mpeg4\0\0\0" AAC), 0, RED, sizeof(RED)), 0);
     EQ(copy_with(t, to, PION_FFMPEG_COPY_ALL, "", "noise=amount=5"), 0);
     int64_t r = reader(to, 1, 1), cover_len = 0;
     CHECK(r > 0);
@@ -615,9 +626,10 @@ static void test_bsf_labels(void) {
             {twice, 1, 1, 9, AVCOL_RANGE_MPEG, 60, 50, 1, 1},
         };
         make_tiny(at(from, "tiny.mp4"), hevc, 1, 0, 12800);
-        for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
-            check_label(from, "mp4", &labels[i]);
-            check_label(from, "mkv", &labels[i]);
+        for (int i = 0; i < 2 * (int)(sizeof(labels) / sizeof(labels[0])); i++) {
+            if (takes(PLAIN, i + hevc, 5)) {
+                check_label(from, i % 2 == 0 ? "mp4" : "mkv", &labels[i / 2]);
+            }
         }
         // What the filter refuses comes before the file.
         char odd[96];
@@ -887,6 +899,9 @@ static void test_cut_edges(void) {
             }
             unsee(&s);
             for (size_t c = 0; c < sizeof(cuts) / sizeof(cuts[0]); c++) {
+                if (!takes(PLAIN, hevc * 12 + ts * 6 + (int)c, 5)) {
+                    continue;
+                }
                 cut_edges(tiny, cut, hevc, cuts[c]);
                 for (int device = 0; device < 2; device++) {
                     look_at(cut, device, 1, &s);
@@ -912,6 +927,9 @@ static void test_cut_edges(void) {
                 }
             }
             for (int layer = 0; layer <= hevc; layer++) { // whatever the first set says
+                if (!takes(PLAIN, hevc * 4 + ts * 2 + layer, 7)) {
+                    continue;
+                }
                 char mp4[512], spare[512];
                 cut_edges(tiny, at(mp4, "cut.mp4"), hevc, inside);
                 add_spare(mp4, at(spare, "spare.mp4"), hevc, layer);
@@ -943,6 +961,9 @@ static void test_cut_edges(void) {
             }
             for (int device = 0; device < 2; device++) {
                 for (int several = 0; several < 2; several++) { // then pictures come packets later
+                    if (!has_threads(several)) {
+                        continue;
+                    }
                     look_at(joined, device, several ? THREADS : 1, &s);
                     EQ(s.first, device ? kind : 0);
                     EQ(s.last, kind == 1 ? 0 : s.first);
@@ -1170,7 +1191,7 @@ static void make_mkv(const char *from, const char *to) {
 
 static void test_bsf_refused(void) {
     char v[512], a[512], to[512], t[512];
-    make_frames(at(v, "bsf_v.mp4"), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nsc_threshold=1000000000\n\0aac\0"), 1000000, 25);
+    make_frames(at(v, "bsf_v.mp4"), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nsc_threshold=1000000000\n\0" AAC), 1000000, 25);
     make_tiny(at(a, "h264.mp4"), 0, 2, 0, 12800);
     at(to, "bsf.mkv");
     // Each of these before the output is created.
@@ -1221,6 +1242,9 @@ static void test_bsf_refused(void) {
     uint8_t *data = slurp(a, &len);
     int failed = 0, whole = 0;
     for (int64_t i = 48; i < len; i += 7) {
+        if (!takes(ASAN, (int)(i / 7), 5)) {
+            continue;
+        }
         uint8_t keep = data[i];
         data[i] ^= 0x55;
         unlink(at(t, "damaged.mkv"));
@@ -1237,7 +1261,7 @@ static void test_bsf_refused(void) {
         }
         data[i] = keep;
     }
-    CHECK(failed > 0 && whole > 0);
+    CHECK(!has_all(ASAN) || (failed > 0 && whole > 0));
     // One packet whose length says more than there is.
     int64_t hurt = 0;
     AVFormatContext *in = NULL;
@@ -1267,7 +1291,10 @@ static void test_bsf_refused(void) {
         const char *whole_file = k == 0 ? v : a;
         make_mkv(whole_file, at(to, "bsf.mkv"));
         uint8_t *part = slurp(to, &len);
-        for (int64_t n = len - 1; n > len / 3; n -= len / 23) {
+        for (int64_t n = len - 1, i = k; n > len / 3; n -= len / 23, i++) {
+            if (!takes(ASAN, (int)i, 5)) {
+                continue;
+            }
             int32_t rc[2];
             int packets[2] = {0, 0};
             for (int with = 0; with < 2; with++) {
@@ -1439,6 +1466,9 @@ static void test_bsf_race(void) {
     char v[512], to[512];
     at(v, "v.mp4");
     for (int i = 0; i < 24; i++) {
+        if (!has_try(i)) {
+            continue;
+        }
         int64_t actual = 0, info[3];
         unlink(at(to, "race.mkv"));
         int64_t h = remuxer(to, PION_FFMPEG_COPY_ALL);

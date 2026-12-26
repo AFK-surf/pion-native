@@ -730,6 +730,7 @@ static void test_one_stuck(void) {
         double from = mono();
         while ((n = pion_ffmpeg_reader_next(h, &b, in)) > 0) {
             pion_ffmpeg_free(b);
+            nanosleep(&(struct timespec){0, 1000000}, NULL); // the other one has something at any time
         }
         EQ(n, PION_FFMPEG_E_DEVICE_SILENT);
         CHECK(mono() - from < 5);

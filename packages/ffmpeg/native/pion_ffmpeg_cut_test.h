@@ -156,11 +156,15 @@ static void test_broken_off(void) {
             uint8_t *out = NULL;
             int64_t info[15];
             EQ(pion_ffmpeg_reader_next(r, &out, info), rc); // it stays so
+            told += rc != 0;
+            if (!takes(ASAN, (int)k * 10 + i, 7)) {
+                EQ(pion_ffmpeg_reader_close(r), 0);
+                continue;
+            }
             EQ(pion_ffmpeg_reader_seek(r, 0), 0);
             EQ(cut_read(r, &again), rc);
             EQ(again.n, some.n + more);
             EQ(pion_ffmpeg_reader_close(r), 0);
-            told += rc != 0;
             // The copy says the same, and with `keep_cut` it has all that is whole.
             int exp_whole = cut_whole(broken);
             EQ(cut_copy(broken, NULL, 0, to, PION_FFMPEG_UNKNOWN, 0, &was), rc);
@@ -222,6 +226,9 @@ static void test_broken_off_feed(void) {
             EQ(pion_ffmpeg_reader_close(r), 0);
             CHECK(rc == 0 || rc == PION_FFMPEG_E_INPUT_CUT);
             told += rc != 0;
+            if (!takes(ASAN, (int)k * 2 + i / 5, 3)) {
+                continue;
+            }
             pthread_t t;
             server_t v;
             server(data, n, 4096, 60000, &t, &v);
@@ -384,7 +391,7 @@ static void test_broken_exactly(void) {
     unlink(apart);
     unlink(broken);
     // The sound goes on for more than ten seconds past the end of the clip, which the pictures do not reach.
-    make(at(film, "e.mp4"), NAMES("mp4\0\0mpeg4\0\0g=12\n\0aac\0"), 0);
+    make(at(film, "e.mp4"), NAMES("mp4\0\0mpeg4\0\0g=12\n\0" AAC), 0);
     cut_apart(film, at(apart, "e2.mp4"), 1, 8, 0);
     data = slurp(apart, &len);
     cut_lies(apart, &l);
@@ -435,7 +442,7 @@ static void test_broken_exactly(void) {
     static const struct {
         const char *name, *names;
         int64_t len;
-    } all[] = {{"e.avi", NAMES("avi\0\0mpeg4\0\0g=12\n\0pcm_s16le\0")}, {"e.flv", NAMES("flv\0\0flv\0\0g=12\n\0aac\0")}};
+    } all[] = {{"e.avi", NAMES("avi\0\0mpeg4\0\0g=12\n\0pcm_s16le\0")}, {"e.flv", NAMES("flv\0\0flv\0\0g=12\n\0" AAC)}};
     for (int k = 0; k < 2; k++) {
         if (!cut_can_make(all[k].name)) {
             continue;
@@ -448,11 +455,14 @@ static void test_broken_exactly(void) {
             if (l.p[i].size < 100) {
                 continue;
             }
+            tried++;
+            if (!takes(ASAN, i, 5)) {
+                continue;
+            }
             put_file(broken, data, l.p[i].pos + l.p[i].size / 2 + 8);
             int64_t r = reader(broken, 1, 1);
             EQ(cut_read(r, &some), PION_FFMPEG_E_INPUT_CUT);
             EQ(pion_ffmpeg_reader_close(r), 0);
-            tried++;
         }
         CHECK(tried > 10);
         free(data);
@@ -466,8 +476,8 @@ static void test_broken_empty(void) {
     static const struct {
         const char *name, *names;
         int64_t len;
-    } all[] = {{"be.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0aac\0")},
-               {"be.mkv", NAMES("matroska\0\0mpeg4\0\0g=12\n\0aac\0")}};
+    } all[] = {{"be.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0" AAC)},
+               {"be.mkv", NAMES("matroska\0\0mpeg4\0\0g=12\n\0" AAC)}};
     static const char *const outs[] = {"b-out.mp4", "b-out.mkv"};
     char film[512], broken[512], to[512], said[256];
     static lies_t l;
@@ -486,6 +496,9 @@ static void test_broken_empty(void) {
         }
         // The sound from a time that is gone; and everything, of which nothing is whole.
         for (int n = 0; n < 8; n++) {
+            if (!takes(ASAN, k * 8 + n, 5)) {
+                continue;
+            }
             int gone = n < 2, keep = n % 2;
             int64_t left = gone ? len * 55 / 100 : n < 4 ? first : n < 6 ? first + 1 : first + (next - first) / 2;
             put_file(broken, data, left);
@@ -540,7 +553,7 @@ static void test_broken_empty(void) {
 static void test_broken_needed(void) {
     char film[512], broken[512], to[512];
     int64_t len = 0, actual = 0;
-    make(at(film, "n.mp4"), NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0aac\0"), 0);
+    make(at(film, "n.mp4"), NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0" AAC), 0);
     uint8_t *data = slurp(film, &len);
     put_file(at(broken, "n-cut.mp4"), data, len * 6 / 10);
     at(to, "n-out.mkv");
@@ -575,6 +588,9 @@ static void test_broken_needed(void) {
     static lies_t l;
     cut_lies(film, &l);
     for (int i = 0; i < 12; i++) {
+        if (!takes(ASAN, i, 5)) {
+            continue;
+        }
         int64_t n = len * (50 + 3 * i) / 100, first = INT64_MAX;
         for (int j = 0; j < l.n; j++) {
             first = l.p[j].stream == 1 && l.p[j].pos + l.p[j].size > n ? FFMIN(first, l.p[j].us) : first;
@@ -609,7 +625,7 @@ static void test_broken_needed(void) {
     static const struct {
         const char *name, *names;
         int64_t len;
-    } quiet[] = {{"q.ts", NAMES("mpegts\0\0mpeg2video\0\0\0mp2\0")}, {"q.mkv", NAMES("matroska\0live=1\n\0mpeg4\0\0\0aac\0")}};
+    } quiet[] = {{"q.ts", NAMES("mpegts\0\0mpeg2video\0\0\0mp2\0")}, {"q.mkv", NAMES("matroska\0live=1\n\0mpeg4\0\0\0" AAC)}};
     for (int i = 0; i < 2; i++) {
         char path[512];
         int32_t was = 0;
@@ -631,7 +647,7 @@ static void test_broken_needed(void) {
 static void test_broken_chapters(void) {
     char film[512], broken[512], to[512];
     int64_t len = 0, actual = 0;
-    make(at(film, "c.mp4"), NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0aac\0"), 0);
+    make(at(film, "c.mp4"), NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0" AAC), 0);
     AVFormatContext *in = NULL, *out = NULL;
     at(broken, "c2.mp4");
     EQ(avformat_open_input(&in, film, NULL, NULL), 0);

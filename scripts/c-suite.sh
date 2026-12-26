@@ -239,7 +239,7 @@ defs_for() {
   case "$1" in
     aio) echo "-DPION_AIO_TESTING -DPION_AIO_BUILT_$variant" ;; # `pion_aio_sanitize.h`
     audio_out) echo "-DPION_AUDIO_OUT_TESTING" ;;
-    ffmpeg) echo "-DPION_FFMPEG_TESTING" ;;
+    ffmpeg) echo "-DPION_FFMPEG_TESTING -DPION_FFMPEG_THREE_BUILDS" ;; # `pion_ffmpeg_share_test.h`
     fs_ops) echo "-DPION_FS_OPS_TESTING" ;;
     gpu) echo "-DPION_GPU_TESTING" ;;
     netwatch) echo "-DPION_NETWATCH_TESTING" ;;
@@ -348,20 +348,24 @@ sqlite_link() {
 # }}}
 
 # {{{ ffmpeg
-# The tests of one build in three parts side by side, each of which takes the next test that no other has: a test alone
-# may take 10 s. It passes when all of them do.
-ffmpeg_parts() { # command...
-  mkdir "$bin.shared" || return 1
+# A test program in so many processes side by side, each of which takes the next test that no other has: a test alone may
+# take 10 s. It passes when all of them do.
+ffmpeg_parts() { # program 1 2 3...
+  program=$1
+  shift
+  mkdir "$program.shared" || return 1
   part_pids=""
-  for part in 1 2 3; do
-    "$@" "$bin.shared" >"$log.$part" 2>&1 &
+  for part in "$@"; do
+    $runner "$program" "$program.shared" >"$program.$part.log" 2>&1 &
     part_pids="$part_pids $!"
   done
   parts_rc=0
   for pid in $part_pids; do
     wait "$pid" || parts_rc=1
   done
-  cat "$log.1" "$log.2" "$log.3"
+  for part in "$@"; do
+    cat "$program.$part.log"
+  done
   return "$parts_rc"
 }
 
@@ -392,43 +396,66 @@ ffmpeg_compile() { # unit flags...
     -c "$ROOT/packages/ffmpeg/native/$unit.c" -o "$bin.$unit.o" >"$bin.$unit.log" 2>&1
 }
 
+# The files of tests are not optimized: that takes the compiler three to five times as long and makes the tests no faster,
+# since the time goes into FFmpeg. Nor does UBSan look at them, which takes it as long again: only at the bridge.
+ffmpeg_test_flags="-O0 -fno-sanitize=undefined"
+
 # `net`: reading and writing over the network, with servers of its own on the loopback interface (TCP only).
 # `device`: cameras, microphones and screens that the test plays itself, with clocks of their own.
-ffmpeg_beside() { # net|device flags...
-  unit=$1
-  shift
+ffmpeg_beside() { # net|device "1 2 3" flags...
+  beside=$1
+  parts=$2
+  shift 2
+  # shellcheck disable=SC2086 # word-split flag lists on purpose
+  if ! ffmpeg_compile "pion_ffmpeg_${beside}_test" "$@" $ffmpeg_test_flags; then
+    cat "$bin.pion_ffmpeg_${beside}_test.log"
+    return 1
+  fi
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
-  $CC "$@" "$bin.pion_ffmpeg.o" "$bin.pion_ffmpeg_${unit}_test.o" $(libs_for ffmpeg) -o "${bin}_$unit" &&
-    $runner "${bin}_$unit"
+  $CC "$@" "$bin.pion_ffmpeg.o" "$bin.pion_ffmpeg_${beside}_test.o" $(libs_for ffmpeg) -o "${bin}_$beside" &&
+    ffmpeg_parts "${bin}_$beside" $parts
 }
 
-# One build of the bridge, linked into its tests and into those of `ffmpeg_beside`. The files of tests are not optimized:
-# that takes the compiler three to five times as long and makes the tests no faster, since the time goes into FFmpeg.
-# The bridge is in the plain build; the sanitizers see at least as much without, and it takes them half as long.
+# One build of the bridge, linked into its tests and into those of `ffmpeg_beside`. The bridge is optimized in the plain
+# build; the sanitizers see at least as much without, and it takes them half as long.
 ffmpeg_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
   runner=""
-  if [ "$variant" = tsan ]; then runner=$TSAN_RUN; fi
+  parts="1 2 3"
+  case "$variant" in
+    asan)
+      parts="1 2 3 4" # which has as much to do as the others together
+      # GCC then calls a function for each check: it is done in two thirds of the time, and the tests take no longer.
+      case "$($CC --version)" in
+        *"Free Software Foundation"*) ffmpeg_test_flags="$ffmpeg_test_flags --param asan-instrumentation-with-call-threshold=0" ;;
+      esac
+      ;;
+    tsan) runner=$TSAN_RUN ;;
+  esac
   if [ "$variant" != o2 ]; then set -- "$@" -O0; fi
   ffmpeg_compile pion_ffmpeg "$@" &
   bridge=$!
   compiled=0
-  { ffmpeg_compile pion_ffmpeg_test "$@" -O0 && ffmpeg_compile pion_ffmpeg_net_test "$@" -O0 &&
-    ffmpeg_compile pion_ffmpeg_device_test "$@" -O0; } || compiled=1
+  # shellcheck disable=SC2086 # word-split flag lists on purpose
+  ffmpeg_compile pion_ffmpeg_test "$@" $ffmpeg_test_flags || compiled=1
   wait "$bridge" || compiled=1
   cat "$bin".pion_ffmpeg*.log >"$log"
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
   if [ "$compiled" = 0 ] &&
     $CC "$@" "$bin.pion_ffmpeg.o" "$bin.pion_ffmpeg_test.o" $(libs_for ffmpeg) -o "$bin" >>"$log" 2>&1; then
-    piece "$WORK/ffmpeg_net.$variant" ffmpeg_beside net "$@" &
+    piece "$WORK/ffmpeg_net.$variant" ffmpeg_beside net "1 2 3" "$@" &
     net=$!
-    piece "$WORK/ffmpeg_device.$variant" ffmpeg_beside device "$@" &
+    piece "$WORK/ffmpeg_device.$variant" ffmpeg_beside device 1 "$@" &
     device=$!
     release_slot
-    if run_test ffmpeg ffmpeg_parts $runner "$bin" >>"$log" 2>&1; then
+    # shellcheck disable=SC2086 # word-split the list on purpose
+    if run_test ffmpeg ffmpeg_parts "$bin" $parts >>"$log" 2>&1; then
       echo "ok   ffmpeg $variant: $(tail -n 1 "$log")"
       besides=0
       wait "$net" || besides=1
       wait "$device" || besides=1
+      times >"$bin.times" # not into a pipe, which would count for itself
+      cpu=$(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo 2>/dev/null | head -n 1)
+      echo "     ffmpeg $variant: $(sed -n 2p "$bin.times" | tr ms '  ' | awk '{printf "%.0f", $1 * 60 + $2 + $3 * 60 + $4}') s of the processors${cpu:+, $cpu}"
       return "$besides"
     fi
     wait "$net" || :

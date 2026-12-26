@@ -2175,8 +2175,20 @@ static const uint8_t NOKEY_360_H264_MP4[] = {
     0x33, 0x2E, 0x31, 0x2E, 0x31, 0x30, 0x32,
 };
 
+// How far the bytes of two pictures are apart on average. A software decoder gives the same ones, which is quick to see.
+static double mean_apart(const uint8_t *a, const uint8_t *b, int64_t n) {
+    uint64_t sum = 0;
+    if (memcmp(a, b, (size_t)n) != 0) {
+        for (int64_t k = 0; k < n; k++) {
+            sum += (uint64_t)abs((int)a[k] - (int)b[k]);
+        }
+    }
+    return (double)sum / (double)n;
+}
+
+// `row`: which of the four readers this is.
 static void check_open_gop_reader(int64_t hw, uint8_t *const *refs, const int64_t *rpts, const int64_t *rlen, int nr,
-                                  int use_seek_kf, int expect_hw) {
+                                  int use_seek_kf, int expect_hw, int row) {
     // Decode 20 frames first so the hardware DPB holds references from the first GOP.
     for (int i = 0; i < 20; i++) {
         uint8_t *o = NULL;
@@ -2190,6 +2202,9 @@ static void check_open_gop_reader(int64_t hw, uint8_t *const *refs, const int64_
     }
     const int targets[] = {1, 3, 2, 1, 3, 2};
     for (size_t ti = 0; ti < sizeof(targets) / sizeof(targets[0]); ti++) {
+        if (!takes(PLAIN, row * 6 + (int)ti, 5)) {
+            continue;
+        }
         int64_t target_us = (int64_t)targets[ti] * 1000000LL;
         int32_t rc = use_seek_kf ? pion_ffmpeg_reader_seek_keyframe(hw, target_us)
                                  : pion_ffmpeg_reader_seek(hw, target_us);
@@ -2211,11 +2226,7 @@ static void check_open_gop_reader(int64_t hw, uint8_t *const *refs, const int64_
             int matched = 0;
             for (int r = 0; r < nr; r++) {
                 if (llabs(rpts[r] - info[1]) <= 2000 && rlen[r] == n) {
-                    uint64_t sum = 0;
-                    for (int64_t k = 0; k < n; k++) {
-                        sum += (uint64_t)abs((int)o[k] - (int)refs[r][k]);
-                    }
-                    double mean = (double)sum / (double)n;
+                    double mean = mean_apart(o, refs[r], n);
                     if (mean > 2.0) {
                         fprintf(stderr, "open-gop seek mismatch: mode=%d target=%ds fi=%d pts=%.3fs mean=%.2f\n",
                                 use_seek_kf, targets[ti], fi, (double)info[1] / 1e6, mean);
@@ -2235,6 +2246,7 @@ static void check_open_gop_reader(int64_t hw, uint8_t *const *refs, const int64_
 static void test_hw_open_gop_seek(void) {
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0};
     cfg[PION_FFMPEG_RCFG_VIDEO] = 1;
+    cfg[PION_FFMPEG_RCFG_THREADS] = THREADS;
     int64_t sw = pion_ffmpeg_reader_open_bytes(OPEN_GOP_H264_MP4, (int64_t)sizeof(OPEN_GOP_H264_MP4), cfg);
     CHECK(sw > 0);
     uint8_t *refs[160];
@@ -2276,15 +2288,18 @@ static void test_hw_open_gop_seek(void) {
 #endif
     cfg[PION_FFMPEG_RCFG_HARDWARE] = 1;
     for (int mode = 0; mode < 2; mode++) {
-        int64_t h_mp4 = pion_ffmpeg_reader_open_bytes(OPEN_GOP_H264_MP4, (int64_t)sizeof(OPEN_GOP_H264_MP4), cfg);
-        CHECK(h_mp4 > 0);
-        check_open_gop_reader(h_mp4, refs, rpts, rlen, nr, mode, expect_hw);
-        EQ(pion_ffmpeg_reader_close(h_mp4), 0);
-
-        int64_t h_mkv = pion_ffmpeg_reader_open(mkv, (int64_t)strlen(mkv), cfg);
-        CHECK(h_mkv > 0);
-        check_open_gop_reader(h_mkv, refs, rpts, rlen, nr, mode, expect_hw);
-        EQ(pion_ffmpeg_reader_close(h_mkv), 0);
+        if (takes(PLAIN, 2 * mode, 3)) {
+            int64_t h_mp4 = pion_ffmpeg_reader_open_bytes(OPEN_GOP_H264_MP4, (int64_t)sizeof(OPEN_GOP_H264_MP4), cfg);
+            CHECK(h_mp4 > 0);
+            check_open_gop_reader(h_mp4, refs, rpts, rlen, nr, mode, expect_hw, 2 * mode);
+            EQ(pion_ffmpeg_reader_close(h_mp4), 0);
+        }
+        if (takes(PLAIN, 2 * mode + 1, 3)) {
+            int64_t h_mkv = pion_ffmpeg_reader_open(mkv, (int64_t)strlen(mkv), cfg);
+            CHECK(h_mkv > 0);
+            check_open_gop_reader(h_mkv, refs, rpts, rlen, nr, mode, expect_hw, 2 * mode + 1);
+            EQ(pion_ffmpeg_reader_close(h_mkv), 0);
+        }
     }
 
 #if defined(PION_FFMPEG_TESTING)
@@ -2318,11 +2333,7 @@ static void test_hw_open_gop_seek(void) {
             int matched = 0;
             for (int r = 0; r < nr; r++) {
                 if (llabs(rpts[r] - info[1]) <= 2000 && rlen[r] == n) {
-                    uint64_t sum = 0;
-                    for (int64_t k = 0; k < n; k++) {
-                        sum += (uint64_t)abs((int)o[k] - (int)refs[r][k]);
-                    }
-                    double mean = (double)sum / (double)n;
+                    double mean = mean_apart(o, refs[r], n);
                     CHECK(mean <= 2.0);
                     matched = 1;
                     break;

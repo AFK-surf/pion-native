@@ -162,9 +162,15 @@ static void test_surface_film(void) {
     char path[512];
     at(path, "surface.mkv");
     for (size_t i = 0; i < sizeof(KINDS) / sizeof(KINDS[0]); i++) {
+        if (!takes(PLAIN, (int)i, 5)) {
+            continue;
+        }
         make(path, KINDS[i].names, KINDS[i].len, 0);
-        EQ(all_as_surfaces(path, NULL, 1), FRAMES);
-        EQ(all_as_surfaces(path, NULL, THREADS), FRAMES);
+        for (int several = 0; several < 2; several++) {
+            if (has_threads(several)) {
+                EQ(all_as_surfaces(path, NULL, several ? THREADS : 1), FRAMES);
+            }
+        }
     }
     // Who did not ask for them gets none.
     static given_t film;
@@ -177,6 +183,9 @@ static void test_surface_film(void) {
     static const int px[3][3] = {{450, 450, 450}, {594, 594, 594}, {592, 429, 429}};
     for (int peak = 0; peak <= 4000; peak += 2000) {
         for (int sdr = 0; sdr < 2; sdr++) {
+            if (!takes(PLAIN, peak / 1000 + sdr, 5)) {
+                continue;
+            }
             const int64_t how[PION_FFMPEG_RCFG_CELLS] = {1, [PION_FFMPEG_RCFG_TO_SDR] = sdr};
             make_hdr(path, AV_PIX_FMT_YUV444P10, AVCOL_SPC_BT2020_NCL, AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, 0, peak, px, 3);
             CHECK(all_as_surfaces(path, how, 1) >= 3);
@@ -186,8 +195,10 @@ static void test_surface_film(void) {
     for (int hevc = 0; hevc < 2; hevc++) {
         make_tiny(at(path, "surface.mp4"), hevc, GROUPS, 0, 12800);
         for (int several = 0; several < 2; several++) {
-            int n = all_as_surfaces(path, PICTURES, several ? THREADS : 1);
-            CHECK(n == SHOWN || n < 0);
+            if (has_threads(several)) {
+                int n = all_as_surfaces(path, PICTURES, several ? THREADS : 1);
+                CHECK(n == SHOWN || n < 0);
+            }
         }
     }
     CHECK(unlink(path) == 0);
@@ -201,6 +212,9 @@ static void test_surface_room(void) {
     make(at(path, "surface.mkv"), FILM("yuv420p"), 0);
     learn_film(open_surfaces(path, NULL, 0, 1), &film);
     for (int several = 0; several < 2; several++) { // then pictures come packets later
+        if (!has_threads(several)) {
+            continue;
+        }
         walk_t x = {open_surfaces(path, NULL, 3, several ? THREADS : 1), &film, {0, 0}};
         int64_t held[3];
         int is[3]; // which pictures they are
@@ -262,6 +276,9 @@ static void test_surface_seek(void) {
     make(at(path, "surface.mkv"), FILM("yuv420p"), 0);
     learn_film(open_surfaces(path, PICTURES, 0, 1), &film);
     for (int several = 0; several < 2; several++) {
+        if (!has_threads(several)) {
+            continue;
+        }
         walk_t x = {open_surfaces(path, PICTURES, 1, several ? THREADS : 1), &film, {0, 0}};
         int64_t s = next_picture(&x, 1);
         for (int by_key = 0; by_key < 2; by_key++) {
@@ -382,6 +399,9 @@ static void test_surface_threads(void) {
     make(at(path, "surface.mkv"), FILM("yuv420p"), 0);
     learn_film(open_surfaces(path, NULL, 0, 1), &film);
     for (int round = 0; round < 4; round++) {
+        if (!takes(TSAN, round, 3)) {
+            continue;
+        }
         memset(&all, 0, sizeof(all));
         all.film = &film;
         walk_t x = {open_surfaces(path, NULL, 1 + 2 * round, round % 2 ? THREADS : 1), &film, {0, 0}};
@@ -422,6 +442,9 @@ static void test_surface_change(void) {
         cut_edges(tiny, a, hevc, whole);
         for (int several = 0; several < 2; several++) {
             int threads = several ? THREADS : 1;
+            if (!has_threads(several)) {
+                continue;
+            }
             cut_edges(tiny, b, hevc, smaller);
             join_bytes(joined, a, b);
             int n = all_as_surfaces(joined, PICTURES, threads);
@@ -440,6 +463,9 @@ static void test_surface_change(void) {
     make(at(path, "surface.mkv"), FILM("yuv420p"), 0);
     learn_film(open_surfaces(path, NULL, 0, 1), &film);
     for (int k = 0; k < 24; k++) { // at a picture, or at a packet
+        if (!has_try(k)) {
+            continue;
+        }
         walk_t x = {open_surfaces(path, NULL, 2, 1), &film, {0, 0}};
         int64_t s, first = 0;
         int n = 0;
@@ -501,6 +527,9 @@ static void test_surface_upright(void) {
     make(at(from, "surface.mkv"), FILM("yuv420p"), 0);
     at(path, "surface-laid.mov");
     for (size_t i = 0; i < sizeof(WAYS) / sizeof(WAYS[0]); i++) {
+        if (!takes(PLAIN, (int)i, 5)) {
+            continue;
+        }
         const int32_t matrix[9] = {WAYS[i].a, WAYS[i].b, 0, WAYS[i].c, WAYS[i].d, 0, 0, 0, 1 << 30};
         lay(from, path, matrix, (AVRational){WAYS[i].wide, 1});
         EQ(all_as_surfaces(path, UPRIGHT, 1), FRAMES);

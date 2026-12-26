@@ -159,7 +159,7 @@ static void make_inspect_b_mp4(const char *mp4) {
     wcfg[PION_FFMPEG_WCFG_TRACKS] = 1;
     wcfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_RATE] = RATE;
     wcfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CHANNELS] = 2;
-    int64_t w = writer(mp4, NAMES("\0\0mpeg4\0\0g=12\nbf=2\nsc_threshold=1000000000\0aac\0"), wcfg);
+    int64_t w = writer(mp4, NAMES("\0\0mpeg4\0\0g=12\nbf=2\nsc_threshold=1000000000\0" AAC), wcfg);
     CHECK(w > 0);
     uint8_t rgba[W * H * 4];
     int16_t pcm[1920 * 2] = {0};
@@ -585,7 +585,8 @@ static void test_inspect_corrupt_and_long(void) {
     EQ(pion_ffmpeg_inspect_close(h2), 0);
     EQ(pion_ffmpeg_inspect_close(h3), 0);
 
-    // 4. 1-hour file (90,000 packets at 40ms each = 3600s) must stream with flat memory.
+    // 4. 1-hour file (90,000 packets at 40ms each = 3600s) must stream with flat memory, which only the plain build counts.
+    const int packets = has_all(PLAIN) ? 90000 : 3000;
     AVFormatContext *oc = NULL;
     CHECK(avformat_alloc_output_context2(&oc, NULL, "matroska", long_path) >= 0);
     AVStream *st = avformat_new_stream(oc, NULL);
@@ -600,7 +601,7 @@ static void test_inspect_corrupt_and_long(void) {
     AVPacket *pkt = av_packet_alloc();
     CHECK(pkt != NULL);
     uint8_t tiny[24] = {0, 0, 1, 0xb6, 1, 2, 3, 4};
-    for (int i = 0; i < 90000; i++) {
+    for (int i = 0; i < packets; i++) {
         CHECK(av_new_packet(pkt, sizeof(tiny)) == 0);
         memcpy(pkt->data, tiny, sizeof(tiny));
         pkt->stream_index = 0;
@@ -623,7 +624,7 @@ static void test_inspect_corrupt_and_long(void) {
         count++;
     }
     EQ(rc, 0);
-    EQ(count, 90000);
+    EQ(count, packets);
     CHECK(memory_used() - before < ((int64_t)16 << 20));
     EQ(pion_ffmpeg_inspect_close(ph), 0);
 }
@@ -694,6 +695,9 @@ static void test_inspect_race(void) {
     at(mp4, "insp_b_race.mp4");
     make_inspect_b_mp4(mp4);
     for (int round = 0; round < 6; round++) {
+        if (!has_try(round)) {
+            continue;
+        }
         int64_t h = pion_ffmpeg_inspect_open(mp4, (int64_t)strlen(mp4), NULL, 0, 1, -1, PION_FFMPEG_UNKNOWN,
                                              PION_FFMPEG_UNKNOWN, THREADS);
         CHECK(h > 0);
@@ -1149,6 +1153,7 @@ static void test_inspect_regressions_and_data(void) {
             vc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
             ac->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
         }
+        CHECK(av_opt_set(ac->priv_data, "aac_coder", "fast", 0) == 0);
         CHECK(avcodec_open2(vc, ve, NULL) >= 0 && avcodec_open2(ac, ae, NULL) >= 0);
         CHECK(avcodec_parameters_from_context(sv->codecpar, vc) >= 0);
         CHECK(avcodec_parameters_from_context(sa->codecpar, ac) >= 0);
@@ -2256,6 +2261,7 @@ static void test_inspect_regressions_and_data(void) {
             if (oc->oformat->flags & AVFMT_GLOBALHEADER) {
                 ac->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
             }
+            CHECK(av_opt_set(ac->priv_data, "aac_coder", "fast", 0) == 0);
             CHECK(avcodec_open2(ac, ae, NULL) >= 0);
             CHECK(avcodec_parameters_from_context(sa->codecpar, ac) >= 0);
             sa->time_base = (AVRational){1, 1000};

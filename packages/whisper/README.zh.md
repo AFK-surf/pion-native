@@ -127,6 +127,8 @@ fn subtitle(from : String, model : String, language : String, to : String) -> Re
 
 每个任务在自己的线程里识别。`send`、`next` 和 `close` 可能会等；`try_send`、`timeout_ms=0` 的 `next`、`progress` 和 `cancel` 从不等，可以用在不能卡住的地方，比如 `aio` 的循环里。`Model::open` 要把整个文件读两遍，这时应该放到别的线程。
 
+一个程序在 Mac 上第一次打开模型时，系统要翻译显卡用的代码，大约 5 秒，写了 `gpu=false` 也一样。结果系统会留着，以后再打开 `tiny-q5_1` 只要 0.1 秒。
+
 `threads` 是引擎用几个线程来算。默认是 CPU 能同时跑的线程数的一半，最少 1 个，最多 4 个。**不要占满**：每个线程都要等最慢的那个，机器上只要还有别的事，就可能慢九倍：
 
 | 用 `base` 听一分钟中文 | 秒 |

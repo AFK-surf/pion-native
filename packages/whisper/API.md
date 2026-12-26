@@ -104,7 +104,7 @@ Loads a model in the format of whisper.cpp (`ggml-*.bin`). The file need not be 
 
 `gpu`: use the graphics card where there is one for it (Metal on Apple's systems). Without one the processor does it.
 
-Reads the whole file twice, which takes seconds for the large ones, so do it on a thread of its own where that matters.
+Reads the whole file twice, which takes seconds for the large ones, so do it on a thread of its own where that matters. The first time a program does it on a Mac takes about 5 seconds more, whatever `gpu` says.
 
 ### `ModelInfo`
 

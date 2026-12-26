@@ -127,6 +127,8 @@ The whole program, with `film` and `speech`, which turn the errors of both packa
 
 Each job hears in a thread of its own. `send`, `next` and `close` may wait; `try_send` and `next` with `timeout_ms=0`, `progress` and `cancel` never do, so they can be called where nothing may block, such as the loop of `aio`. `Model::open` reads the whole file twice and belongs on another thread there.
 
+The first time a program opens a model on a Mac, the system translates the code for the graphics card: about 5 seconds, also with `gpu=false`. It keeps the result, so later it takes 0.1 seconds with `tiny-q5_1`.
+
 `threads` is how many the engine calculates with. The default is half of what the processor can run at once, at least 1 and at most 4. **Do not take all there are**: each thread waits for the slowest one, and on a machine that does anything else, that made it nine times slower:
 
 | One minute of Chinese with `base` | Seconds |

@@ -347,14 +347,22 @@ export async function reserve(format) {
   return { name, letGo };
 }
 
+/** Removes unlocked temporary export/denoise files left behind in OPFS by closed tabs. */
+export async function sweepPrivate(root = null) {
+  const dir = root ?? (await privateStorage());
+  if (dir === null) return;
+  const names = [];
+  for await (const name of dir.keys()) if (name.startsWith(PREFIX)) names.push(name);
+  if (names.length === 0) return;
+  const { held } = await navigator.locks.query();
+  for (const name of names) if (!held.some((lock) => lock.name === name)) await dir.removeEntry(name).catch(() => {});
+}
+
 // A file of the origin's own storage: on disk, but the browser has to hand it over as a download.
 class PrivateOutput {
   static async open(root, name) {
     // What nobody can reach any more, of pages that are gone.
-    const { held } = await navigator.locks.query();
-    for await (const old of root.keys()) {
-      if (old.startsWith(PREFIX) && !held.some((lock) => lock.name === old)) await root.removeEntry(old).catch(() => {});
-    }
+    await sweepPrivate(root);
     const out = Object.assign(new PrivateOutput(), { root, name });
     try {
       out.handle = await root.getFileHandle(name, { create: true });
@@ -418,7 +426,7 @@ class PrivateOutput {
   }
 }
 
-const TYPES = { mp4: 'video/mp4', gif: 'image/gif' };
+const TYPES = { mp4: 'video/mp4', gif: 'image/gif', wav: 'audio/wav' };
 
 class MemoryOutput {
   size = 0;

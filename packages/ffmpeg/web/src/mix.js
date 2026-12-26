@@ -1,6 +1,7 @@
 // Sounds laid under the edited video, and its own where that is made louder. What plays and an export go through here, so
 // that both sound alike.
 
+import { makeSilentWavBlob } from './denoise.js';
 import { isRaised, lengthUs, SOUND_RATE, soundEndUs, soundFilters } from './edit.js';
 
 const CHUNK = SOUND_RATE / 10;
@@ -218,13 +219,13 @@ export class Mix {
   own = []; // those of its pieces that are not used up
   ended = false; // no more of its own sound comes
   mixed = [new Float32Array(0), new Float32Array(0)]; // beyond `made`, not given yet
-  limiter = new Limiter();
 
   constructor(ff, sounds, edit, fromUs = 0) {
     this.fromUs = fromUs;
     this.total = samplesIn(lengthUs(edit) - fromUs);
     this.sounds = sounds.map((sound) => new Sound(ff, sound, edit, fromUs));
     this.duck = sounds.some((sound) => sound.duck) ? new Duck() : null;
+    this.limiter = sounds.length > 0 || isRaised(edit) ? new Limiter() : null;
   }
 
   get needsWarmup() {
@@ -261,7 +262,7 @@ export class Mix {
   next(silentUs) {
     const until = Math.min(this.total, Math.max(this.came, samplesIn(silentUs - this.fromUs)));
     const count = Math.min(CHUNK, this.total - this.made);
-    const end = Math.min(this.total, this.made + count + AHEAD);
+    const end = Math.min(this.total, this.made + count + (this.limiter !== null ? AHEAD : 0));
     if (count <= 0 || end > until) return null;
     const from = this.made + this.mixed[0].length;
     const out = this.mixed.map((side) => {
@@ -280,7 +281,7 @@ export class Mix {
       for (const sound of this.sounds) if (!sound.over) sound.addTo(added, from, sound.sound.duck ? gains : null);
     }
     this.mixed = out.map((side) => side.slice(count));
-    this.limiter.turn(out, count);
+    this.limiter?.turn(out, count);
     this.made += count;
     return out.map((side) => side.slice(0, count));
   }
@@ -291,10 +292,61 @@ export class Mix {
 }
 
 /**
- * The mix that the sound of `edit` has to go through from `fromUs` on, or null: with nothing laid under it and no volume
- * above 1 it cannot get too loud, and FFmpeg does it alone. `hasSound`: whether the video has some of its own.
+ * The mix that the sound of `edit` has to go through from `fromUs` on, or null: with nothing laid under it, no denoise,
+ * and no volume above 1 it cannot get too loud, and FFmpeg does it alone. `hasSound`: whether the video has some of its own.
  */
 export function mixFor(ff, sounds, edit, hasSound, fromUs = 0) {
   const others = heard(sounds, edit, fromUs);
-  return others.length > 0 || (hasSound && isRaised(edit)) ? new Mix(ff, others, edit, fromUs) : null;
+  return others.length > 0 || (hasSound && (isRaised(edit) || edit.denoise)) ? new Mix(ff, others, edit, fromUs) : null;
+}
+
+/**
+ * Opens an audio-only FFmpeg job over denoised WAV blobs for `sources` so `play` and `export` apply the exact same
+ * `parts`, speed, `keepPitch`, `volume`, and fades to the denoised track while video stays on its original stream.
+ */
+export function openDenoisedSound(ff, sources, parts, joined, edit, audioFiltersStr) {
+  if (!edit.denoise || !sources.some((s) => s.denoisedBlob)) return null;
+  const soundInputs = sources.map((s) => {
+    if (s.denoisedBlob) return { blob: s.denoisedBlob, decodeOutside: false, sound: true, cutShort: false };
+    if (s.info?.audio !== null) return { blob: s.blob, decodeOutside: false, sound: true, cutShort: false };
+    // Silent input in a joined reel: supply a virtual zero-filled WAV so C streams silence in chunks instead of dumping it all at once.
+    return { blob: makeSilentWavBlob(s.info?.durationUs ?? 0), decodeOutside: false, sound: true, cutShort: false };
+  });
+  const audioParts = parts.map((p) => ({
+    startUs: p.startUs,
+    endUs: p.endUs,
+    speed: p.speed,
+    keepPitch: p.keepPitch,
+    input: p.input ?? 0,
+    audioFilters: p.audioFilters ?? '',
+    videoFilters: '',
+    colourFilters: '',
+    viewFilters: '',
+  }));
+  return ff.openJob(joined ? soundInputs : soundInputs[0].blob, null, {
+    parts: audioParts,
+    joined,
+    video: false,
+    audio: true,
+    decodeOutside: false,
+    encodeOutside: true,
+    cutShort: false,
+    width: 0,
+    height: 0,
+    fpsNum: 0,
+    fpsDen: 1,
+    videoBitRate: 0,
+    audioBitRate: 0,
+    videoFilters: '',
+    audioFilters: audioFiltersStr,
+  });
+}
+
+/** Pulls the next chunk of 48 kHz Float32 planar audio from an audio-only job (or `false` at EOF). */
+export function pullOwnSound(soundJob) {
+  for (;;) {
+    const piece = soundJob.pullSound();
+    if (piece !== null) return piece;
+    soundJob.step();
+  }
 }

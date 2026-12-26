@@ -26,7 +26,13 @@ for wanted in ["package.json", "README.md", *about["files"]]:
     if not found:
         sys.exit(f"there is no {wanted}" + (": run `sh build.sh` first" if wanted == "dist" else ""))
     files |= {p.relative_to(here).as_posix(): p.read_bytes() for p in found}
-if not {"dist/ffmpeg-core.mjs", "dist/ffmpeg-core.wasm", "dist/licenses/ffmpeg-LGPL-2.1.txt"} <= files.keys():
+if not {
+    "dist/ffmpeg-core.mjs",
+    "dist/ffmpeg-core.wasm",
+    "dist/rnnoise.wasm",
+    "dist/licenses/ffmpeg-LGPL-2.1.txt",
+    "dist/licenses/rnnoise-BSD-3.txt",
+} <= files.keys():
     sys.exit("dist/ is not whole: run `sh build.sh link`")
 
 

@@ -3,7 +3,7 @@
 import { cardFor, Painter } from './card.js';
 import { audioFilters, besideOf, coversAt, frameNumberAt, frameStartUs, isSameView, jobCovers, jobParts, jobViews, layered, oversOf, SOUND_RATE, videoFilters, viewsOf } from './edit.js';
 import { CrashError, STEP } from './ffmpeg.js';
-import { Duck, DUCK_WARMUP_SPANS_US, mixFor } from './mix.js';
+import { Duck, DUCK_WARMUP_SPANS_US, mixFor, openDenoisedSound, pullOwnSound } from './mix.js';
 import { AHEAD_US, APART_US, Pace } from './pace.js';
 import { toPicture } from './preview.js';
 import { Sides } from './side.js';
@@ -28,8 +28,9 @@ const SCALER = 'bilinear'; // less work than an export's, and each picture is go
 function warmDuck(ff, { inputs, ofPart, joined, edit, size, fromUs, mix, signal }) {
   // Keep video enabled with `decodeOutside: true` (ignoring video packets) when inputs have video so joined reels
   // pass validation and MKV Cues / TS video indexes seek directly instead of scanning linearly from file start.
-  const hasVideo = inputs.some((one) => one.stream !== null);
-  const warmInputs = inputs.map(({ blob, stream, sound }) => ({ blob, decodeOutside: hasVideo && stream !== null, sound }));
+  const useDenoised = edit.denoise && inputs.some((one) => one.denoisedBlob);
+  const hasVideo = !useDenoised && inputs.some((one) => one.stream !== null);
+  const warmInputs = useDenoised ? null : inputs.map(({ blob, stream, sound }) => ({ blob, decodeOutside: hasVideo && stream !== null, sound }));
   let chosen = null;
   for (const spanUs of DUCK_WARMUP_SPANS_US) {
     const warmFromUs = Math.max(0, fromUs - spanUs);
@@ -43,11 +44,13 @@ function warmDuck(ff, { inputs, ofPart, joined, edit, size, fromUs, mix, signal 
     let fed = 0;
     let faulted = false;
     try {
-      warmJob = ff.openJob(warmInputs, null, {
-        parts: warmParts, joined, video: hasVideo, audio: true, encodeOutside: true,
-        width: hasVideo ? size.width : 0, height: hasVideo ? size.height : 0, fpsNum: hasVideo ? size.fpsNum : 0, fpsDen: hasVideo ? size.fpsDen : 1,
-        videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: audioFilters(edit, warmFromUs),
-      });
+      warmJob = useDenoised
+        ? openDenoisedSound(ff, inputs, warmParts, joined, edit, audioFilters(edit, warmFromUs))
+        : ff.openJob(warmInputs, null, {
+            parts: warmParts, joined, video: hasVideo, audio: true, encodeOutside: true,
+            width: hasVideo ? size.width : 0, height: hasVideo ? size.height : 0, fpsNum: hasVideo ? size.fpsNum : 0, fpsDen: hasVideo ? size.fpsDen : 1,
+            videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: audioFilters(edit, warmFromUs),
+          });
       let ended = false;
       while (fed < need) {
         signal?.throwIfAborted();
@@ -102,13 +105,20 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
   const timeline = card && new Timeline({ parts, edit, size, fromNumber, isJoined });
   const painter = card && new Painter(card);
   let sides = null; // of the transitions, once `pump` is there to be rung
-  const job = ff.openJob(jobInputs(inputs), null, {
-    parts, joined, video: stream !== null, audio: hasSound, encodeOutside: true,
-    width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
-    videoFilters: stream === null ? '' : videoFilters(edit, size, { fromNumber }), audioFilters: audioFilters(edit, fromUs),
-    views: stream === null || card !== null ? [] : jobViews(edit, size, fromNumber),
-    covers: stream === null || card !== null ? [] : jobCovers(streamOf, edit, parts),
-  });
+  const ownSoundJob = hasSound ? openDenoisedSound(ff, inputs, parts, joined, edit, audioFilters(edit, fromUs)) : null;
+  let job;
+  try {
+    job = ff.openJob(jobInputs(inputs), null, {
+      parts, joined, video: stream !== null, audio: hasSound && ownSoundJob === null, encodeOutside: true,
+      width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
+      videoFilters: stream === null ? '' : videoFilters(edit, size, { fromNumber }), audioFilters: audioFilters(edit, fromUs),
+      views: stream === null || card !== null ? [] : jobViews(edit, size, fromNumber),
+      covers: stream === null || card !== null ? [] : jobCovers(streamOf, edit, parts),
+    });
+  } catch (error) {
+    ownSoundJob?.close();
+    throw error;
+  }
   const pictures = { untilUs: stream === null ? Infinity : fromUs, ended: stream === null, none: true, gap: false };
   const mix = mixFor(ff, sounds.map((one) => ({ ...one, cutShort: false })), edit, hasSound, fromUs); // what is there of them, as of the video
   if (!hasSound) mix?.take(false);
@@ -196,11 +206,13 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
       say({}); // pictures were left out, or are waited for
     }
     if (!warmed) {
-      for (let own = null; (own = job.pullSound()) !== null; ) {
-        queuedOwn.push(own);
-        sound.gap = false;
-        if (own === false) break;
-        queuedSamples += own[0].length;
+      if (ownSoundJob === null) {
+        for (let own = null; (own = job.pullSound()) !== null; ) {
+          queuedOwn.push(own);
+          sound.gap = false;
+          if (own === false) break;
+          queuedSamples += own[0].length;
+        }
       }
       // Run warmup once the first picture is out or while the browser VideoDecoder is busy decoding the first GOP.
       // Or once so much sound came without one that the pictures have a hole here: there the sound goes on alone.
@@ -212,9 +224,18 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
       }
     }
     while (warmed && mix && !sound.ended) {
-      for (let own = null; !mix.ended && (own = job.pullSound()) !== null; ) {
-        mix.take(own);
-        sound.gap = false;
+      if (ownSoundJob !== null) {
+        if (mix.untilUs >= playhead.us + AHEAD_US) break;
+        const need = Math.min(mix.total, mix.made + CHUNK + SOUND_RATE / 200);
+        while (!mix.ended && mix.came < need) {
+          mix.take(pullOwnSound(ownSoundJob));
+          sound.gap = false;
+        }
+      } else {
+        for (let own = null; !mix.ended && (own = job.pullSound()) !== null; ) {
+          mix.take(own);
+          sound.gap = false;
+        }
       }
       // In a hole of the video's own sound the others go on, as far as the pictures are.
       const joined = mix.next(mix.ended ? playhead.us + AHEAD_US + 1e5 : until(sound, pictures));
@@ -288,6 +309,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     await sides?.close();
     painter?.close();
     mix?.close();
+    ownSoundJob?.close();
     job.close();
   }
 }

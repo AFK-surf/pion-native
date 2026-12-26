@@ -18,7 +18,7 @@ const no = (because, more) => ({ possible: false, because, ...more });
 /** Normalizes single-file `{ blob, info, config }` or joined `{ files }` into an array of source entries. */
 export function sourcesOf(given) {
   if (Array.isArray(given?.files)) return given.files;
-  return [{ number: undefined, blob: given.blob, info: given.info, config: given.config }];
+  return [{ number: undefined, blob: given.blob, denoisedBlob: given.denoisedBlob ?? null, info: given.info, config: given.config }];
 }
 
 /** The distinct sources referenced by `edit.parts`, in order of first appearance, plus `byFile` and `inputOf` maps. */
@@ -436,9 +436,9 @@ export async function probeHevcBridgeSpeedRatio(ff, hevcCfg, stream, signal) {
 
 export const sameSar = (a, b) => (a.sarNum || 1) * (b.sarDen || 1) === (b.sarNum || 1) * (a.sarDen || 1);
 
-/** Whether the sound can go into the file as it is too: unchanged volume, speed 1, no fades, compatible codec. */
+/** Whether the sound can go into the file as it is too: unchanged volume, no denoise, speed 1, no fades, compatible codec. */
 export function soundStays(infoOrFile, edit) {
-  if (edit.volume !== 1 || edit.fadeInUs > 0 || edit.fadeOutUs > 0) return false;
+  if (edit.denoise || edit.volume !== 1 || edit.fadeInUs > 0 || edit.fadeOutUs > 0) return false;
   if (!edit.parts.every((part) => part.volume === 1 && part.speed === 1 && part.fadeInUs === 0 && part.fadeOutUs === 0)) return false;
   if (!Array.isArray(infoOrFile?.files)) {
     const info = infoOrFile?.info ?? infoOrFile;

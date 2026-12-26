@@ -11,6 +11,9 @@ set -eu
 
 FFMPEG_VERSION=8.1.4
 FFMPEG_SHA256=8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
+RNNOISE_VERSION=0.1.1
+RNNOISE_COMMIT=6cbfd53eb348a8d394e0757b4025c6ded34eb2b6
+RNNOISE_SHA256=5900832175a507e1ee5d4d596ff2c2b3a4eb66c59d2a12d33095c79e673e953d
 EMSDK_VERSION=7.0.5
 EMSDK_SHA256=919b7bfd409fcf53f1f438c94b6247b3331c33c0e92e51f8000d1bbe9441795f
 # What emsdk downloads without a checksum: the compiler and the Node.js that runs it (24.19.0).
@@ -197,7 +200,35 @@ link() {
   cp "$E/LICENSE" "$DIST/licenses/emscripten.txt"
   cp "$E/system/lib/libc/musl/COPYRIGHT" "$DIST/licenses/musl.txt"
   cp "$E/system/lib/compiler-rt/LICENSE.TXT" "$DIST/licenses/compiler-rt.txt"
-  ls -l "$DIST/ffmpeg-core.mjs" "$DIST/ffmpeg-core.wasm"
+  rnnoise
+  ls -l "$DIST/ffmpeg-core.mjs" "$DIST/ffmpeg-core.wasm" "$DIST/rnnoise.wasm"
+}
+
+rnnoise() {
+  toolchain
+  env_on
+  RN_SRC=$BUILD/rnnoise-$RNNOISE_VERSION
+  if [ ! -f "$RN_SRC/src/denoise.c" ]; then
+    fetch "https://github.com/xiph/rnnoise/archive/$RNNOISE_COMMIT.tar.gz" "$RNNOISE_SHA256" "$BUILD/dl/rnnoise-$RNNOISE_VERSION.tar.gz"
+    rm -rf "$RN_SRC" "$RN_SRC.part"
+    mkdir -p "$RN_SRC.part"
+    tar xzf "$BUILD/dl/rnnoise-$RNNOISE_VERSION.tar.gz" -C "$RN_SRC.part" --strip-components=1
+    mv "$RN_SRC.part" "$RN_SRC"
+  fi
+  mkdir -p "$BUILD/link-$VARIANT" "$DIST/licenses"
+  rm -f "$DIST/rnnoise.wasm" "$BUILD/link-$VARIANT/rnnoise.wasm"
+  # shellcheck disable=SC2086
+  emcc -std=gnu11 -O3 $ARCH_FLAGS -ffast-math -DFLOAT_APPROX \
+    -ffile-prefix-map="$BUILD/=" -ffile-prefix-map="$HERE/=" \
+    -I"$RN_SRC/include" -I"$RN_SRC/src" \
+    "$RN_SRC/src/denoise.c" "$RN_SRC/src/rnn.c" "$RN_SRC/src/rnn_data.c" \
+    "$RN_SRC/src/pitch.c" "$RN_SRC/src/kiss_fft.c" "$RN_SRC/src/celt_lpc.c" \
+    "$HERE/native/pion_rnnoise_web.c" \
+    -sSTANDALONE_WASM=1 --no-entry -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=4MB \
+    -sEXPORTED_FUNCTIONS='["_rn_create","_rn_destroy","_rn_process_buf","_malloc","_free"]' \
+    -o "$BUILD/link-$VARIANT/rnnoise.wasm"
+  mv "$BUILD/link-$VARIANT/rnnoise.wasm" "$DIST/"
+  cp "$RN_SRC/COPYING" "$DIST/licenses/rnnoise-BSD-3.txt"
 }
 
 case ${1:-all} in
@@ -205,6 +236,7 @@ case ${1:-all} in
   check-patches) check_patches "${2:-$HERE/patches}" ;;
   libs) libs ;;
   link) link ;;
+  rnnoise) rnnoise ;;
   all) libs; link ;;
-  *) echo "usage: sh build.sh [toolchain|check-patches|libs|link]" >&2; exit 2 ;;
+  *) echo "usage: sh build.sh [toolchain|check-patches|libs|link|rnnoise]" >&2; exit 2 ;;
 esac

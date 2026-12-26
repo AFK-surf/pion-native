@@ -109,13 +109,14 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `media.play(edit, { fromUs, maxWidth, maxHeight, sounds, onPicture, onState })` | a `Playback`, see below; it ends the one before |
 | `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | `onPicture({ index, atUs, bitmap })` for each time; where FFmpeg has to decode, the key picture before it |
 | `media.peaks(count, { onProgress, signal })` | a `Float32Array`: the loudest of each stretch of the file across channels at 48 kHz, 0 to 1; `no-sound` where it has none |
-| `media.loudness({ signal })` | integrated loudness of the file as output in LUFS (ITU-R BS.1770-4; dual-mono for mono files, float stereo downmix for multichannel), or `null` where it has no sound, is shorter than 0.4 s, or is silent; reuses `peaks()` when already measured |
+| `media.denoise({ onProgress, signal })` | speech denoising via standalone `xiph/rnnoise` v0.1.1 Wasm (`dist/rnnoise.wasm`, BSD-3-Clause, lazy-loaded on first use): streams in 30 s chunks across up to 2 Web Workers (reverse-2 s warmup at the start, forward-2 s overlap at chunk seams, identical L/R mono dedup) directly into OPFS private storage (memory `Blob` fallback) as a cached 48 kHz PCM16 WAV `File`/`Blob` (or `null` where the file has no decodable sound). The returned `File` is only readable until `media.close()` |
+| `media.loudness({ denoise, signal })` | integrated loudness of the file as output in LUFS (ITU-R BS.1770-4; dual-mono for mono files, float stereo downmix for multichannel), or `null` where it has no sound, is shorter than 0.4 s, or is silent; reuses `peaks()` when already measured, and measures the denoised track (cached separately) when `denoise: true` |
 | `media.samples({ startUs, endUs, signal })` | a `Float32Array`: the sound of that stretch of the file, at most ten minutes, as what recognizes speech takes it: one channel, 16000 samples a second, silent where there is none; `no-sound` where the file has none, `incomplete` where it breaks off |
 | `media.lengthUs(edit)` | how long the edited video is |
 | `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`, `height`, `lengthUs`, `bytes` (an estimate), `decodedBy` and `encodedBy` (`browser` or `ffmpeg`), `roomBytes`, `copy` (`{ possible: true, sound, bytes, encodedUs, patch? }` where `sound` is `'copy'`, `'encode'`, or `'none'`, `encodedUs` is the microseconds of output timeline re-encoded around non-keyframe cuts or touched spans, 0 when all pictures copy verbatim, and `patch` is `true` when untouched GOPs copy verbatim around re-encoded modified spans; or `{ possible: false, because, sound, at? }`) |
 | `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`, `bytes`, `lengthUs`, `width`, `height`, `ms`, `copied`, `patch` (`true` when untouched GOPs were copied verbatim around re-encoded modified spans), `because` (why stream copy was not used, or `null` when copied), `sound` (`'copy'`, `'encode'`, or `'none'`, reflecting the actual audio path taken), `soundBy` (`'browser'`, `'ffmpeg'`, or `null` when sound is copied or absent), `encodedUs`, `decodedBy`, `encodedBy`, `storedIn`, `fellBack` (at what copying or a codec of the browser failed, so that another way was taken, or null), `release()`; one at a time. `copy` defaults to `'auto'` (stream-copies unchanged pictures, smart-cuts non-keyframe H.264/HEVC cuts by re-encoding only boundary GOP bridges, partially re-encodes modified spans such as `overlays`, PiP `over`, transitions `enter`, `zooms`, fades, or per-part filters when at most 60% of compatible 8-bit limited-range H.264/HEVC output is touched while copying untouched GOPs verbatim, smart-cuts untouched AAC-LC audio, and re-encodes only the audio track whenever `sounds`, volume changes, or partial-audio joins require new sound; truncated inputs without an index end and bad NAL lengths fail closed or fall back to re-encoding, while mid-packet payload corruption with intact NAL lengths is only caught on re-encode; `'never'` forces re-encoding, and in `plan` keeps the file from being read for it). Any export that re-encodes audio (including video-only transcodes or lowering volume) uses WebCodecs `AudioEncoder` (48 kHz stereo AAC-LC, with automatic FFmpeg AAC fallback) when supported, while untouched audio copies stay unchanged |
 | `media.plan(edit, { format: 'gif', longSide, fps, … })`, `media.export(edit, { format: 'gif', longSide, fps, overlays, handle, onProgress, signal })` | the same for a GIF, see below |
-| `engine.join({ 1: media, 2: another })` | several files as one, with all calls of a media but `peaks`, `loudness` and `samples`; see below |
+| `engine.join({ 1: media, 2: another })` | several files as one, with all calls of a media but `peaks`, `denoise`, `loudness` and `samples`; see below |
 | `media.close()`, `engine.close()` | what is used after that throws `closed` |
 
 **Playing**: `onPicture(picture, atUs, { width, height })` gets each picture when it is due, an `ImageBitmap` or
@@ -158,6 +159,7 @@ begins more than 30 s later, and then starts with the sound alone.)
 | `brightness`, `warmth` | -1 to 1 |
 | `contrast`, `saturation` | 0 to 2, 1 changes nothing |
 | `volume` | 0 to 12 |
+| `denoise` | `true` or `false` (default `false`); denoises the video's own speech track with RNNoise v0.1.1 (lazy-loaded `dist/rnnoise.wasm`) before volume, fades, and mixing; video pictures still stream-copy when unchanged |
 | `fadeInUs`, `fadeOutUs` | at the start and end of the whole video, picture and sound |
 
 **A part may have settings of its own**: `look`, `brightness`, `contrast`, `saturation`, `warmth`, `volume`,
@@ -167,11 +169,12 @@ are for the whole video only; in a part they are a `bad-edit`. The settings chan
 part. Where they do, or where a part does not go on where the one before it ended in the file, a ramp of 5 ms on
 both sides keeps the sound from clicking; it takes no time away. Other parts are joined as they are.
 
-**Sounds under the video**, such as music: `sounds` is `[{ media, startUs, endUs, atUs, volume, fadeInUs, fadeOutUs, duck }]`, at
+**Sounds under the video**, such as music: `sounds` is `[{ media, startUs, endUs, atUs, volume, fadeInUs, fadeOutUs, duck, denoise }]`, at
 most 100, the same for `play`, `plan` and `export`. `media` is an opened file with sound, `startUs` to `endUs` the stretch of it
-to take (all of it, where they are left out), `atUs` when it begins in the edited video, and `duck` (default `false`) whether to
+to take (all of it, where they are left out), `atUs` when it begins in the edited video, `duck` (default `false`) whether to
 lower this sound by 12 dB while the video's own sound is above -34 dBFS and hold until it stays below -37 dBFS (35 ms attack,
-350 ms hold, 400 ms release; playback matches export wherever it starts); all but `media` can be left out. They
+350 ms hold, 400 ms release; playback matches export wherever it starts), and `denoise` (default `false`) whether to denoise
+this sound via RNNoise before mixing (denoising `media` first if not yet cached); all but `media` can be left out. They
 may overlap and are added to the video's own sound, whose `volume` does not change them; the fades of the whole
 video do. What lies beyond the end of the video is cut, so that `fadeOutUs` ends there. A video without sound gets some
 that way. The sound of the export then has two channels at 48 kHz. An error of one of them has its number as `sound`:

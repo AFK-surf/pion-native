@@ -5077,3 +5077,94 @@ test('music with duck: true lowers during speech, matches preview and export fro
   assert.ok(subDiff <= 0.5, `steady -35.5 dBFS mid-clip play vs export diff ${subDiff.toFixed(2)} dB`);
   assert.ok(musicDbAt(subPcm, 0) - fullMusicDb <= -11.0, 'mid-clip play on steady -35.5 dBFS must stay ducked');
 });
+
+test('a part reaching a short audio tail pads to its video length so later parts stay on time (1x, 2x, 0.5x)', async () => {
+  const SR = 48000;
+  const decodeMono = async (path) => {
+    const { stdout } = await run('ffmpeg', ['-v', 'error', '-i', path, '-vn', '-af', `aformat=sample_fmts=fltp:sample_rates=${SR}:channel_layouts=mono`, '-f', 'f32le', 'pipe:1'], {
+      encoding: 'buffer', maxBuffer: 1 << 26,
+    });
+    return new Float32Array(stdout.buffer, stdout.byteOffset, stdout.byteLength / 4);
+  };
+  const makeClip = async (name, rate, lessSec) => {
+    const p = join(dir, name);
+    await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=25:d=4',
+      '-f', 'lavfi', '-i', `anoisesrc=color=pink:seed=7:r=${rate}:a=0.4:d=${(4 - lessSec).toFixed(3)}`,
+      '-c:v', 'mpeg4', '-q:v', '5', '-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', String(rate), p,
+    );
+    return decodeMono(p);
+  };
+  const src48Short = await makeClip('tail-48-short.mp4', 48000, 0.08);
+  const src48Full = await makeClip('tail-48-full.mp4', 48000, 0);
+  const src44Short = await makeClip('tail-44-short.mp4', 44100, 0.06);
+  const END = { startUs: 2 * S, endUs: 4 * S };
+  const LAST = { startUs: 0.5 * S, endUs: 2.5 * S };
+
+  const cases = [
+    { label: '1x alone (0.08s short)', file: 'tail-48-short.mp4', src: src48Short, parts: [END, LAST], mixed: false },
+    { label: '1x mixed x2 (0.08s short)', file: 'tail-48-short.mp4', src: src48Short, parts: [END, END, LAST], mixed: true },
+    { label: '2x (0.08s short)', file: 'tail-48-short.mp4', src: src48Short, parts: [{ ...END, speed: 2 }, LAST], mixed: false },
+    { label: '0.5x (0.08s short)', file: 'tail-48-short.mp4', src: src48Short, parts: [{ ...END, speed: 0.5 }, LAST], mixed: false },
+    { label: '0.5x (equal length, atempo tail)', file: 'tail-48-full.mp4', src: src48Full, parts: [{ ...END, speed: 0.5 }, LAST], mixed: false },
+    { label: '44.1kHz 1x mixed (0.06s short)', file: 'tail-44-short.mp4', src: src44Short, parts: [END, LAST], mixed: true },
+  ];
+
+  for (const [idx, c] of cases.entries()) {
+    const out = await exported(
+      c.file,
+      `tail-out-${idx}.mp4`,
+      { parts: c.parts },
+      c.mixed ? { sounds: [{ name: c.file, volume: 0 }] } : {},
+    );
+    const heard = await decodeMono(out.path);
+    const beginsSec = c.parts.slice(0, -1).reduce((sum, { startUs, endUs, speed = 1 }) => sum + (endUs - startUs) / speed / S, 0);
+    const at = Math.round((beginsSec + 0.4) * SR);
+    const from = Math.round((0.5 + 0.4) * SR);
+    const win = Math.round(1.0 * SR);
+    let best = [-1, 0];
+    for (let d = Math.round(-0.15 * SR); d <= Math.round(0.15 * SR); d += 4) {
+      let s = 0, a = 0, b = 0;
+      for (let i = 0; i < win; i += 19) {
+        const p = c.src[from + i], q = heard[at + i + d] ?? 0;
+        s += p * q; a += p * p; b += q * q;
+      }
+      s /= Math.sqrt(a * b) || 1;
+      if (s > best[0]) best = [s, d];
+    }
+    const ms = (best[1] / SR) * 1000;
+    assert.ok(best[0] >= 0.7 && Math.abs(ms) <= 8, `${c.label}: offset ${ms.toFixed(1)} ms (corr ${best[0].toFixed(2)})`);
+  }
+});
+
+test('sound whose times lie beside its samples is not torn to pieces: every second packet 12 ms late sounds like the even film', async () => {
+  const SR = 48000;
+  const at = (name) => join(dir, name);
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=25:d=4', '-f', 'lavfi', '-i', `anoisesrc=color=pink:seed=7:r=${SR}:a=0.4:d=4`,
+    '-c:v', 'mpeg4', '-q:v', '5', '-c:a', 'aac', '-b:a', '128k', '-ac', '2', at('times-even.mp4'),
+  );
+  // As in WMV, where the times of the packets lie up to 0.05 s beside the samples, now before and now behind them. (0 is the
+  // encoder's lead-in and 1 the first that is heard, which stays where it was.)
+  await ffmpeg('-i', at('times-even.mp4'), '-c', 'copy', '-bsf:a', 'setts=ts=TS+if(gt(N\\,1)*mod(N\\,2)\\,576\\,0)', at('times-uneven.mp4'));
+  const heard = async (name, out, edit, options) => {
+    const { path } = await exported(name, out, edit, options);
+    const { stdout } = await run('ffmpeg', ['-v', 'error', '-i', path, '-vn', '-af', `aformat=sample_fmts=fltp:sample_rates=${SR}:channel_layouts=mono`, '-f', 'f32le', 'pipe:1'], { encoding: 'buffer', maxBuffer: 1 << 26 });
+    return new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + stdout.byteLength));
+  };
+  const cases = {
+    whole: () => [{ volume: 0.9 }],
+    'only split': () => [{ volume: 0.9, parts: [{ startUs: 0, endUs: 1.32 * S }, { startUs: 1.32 * S, endUs: 4 * S }] }],
+    'as music': (name) => [{ volume: 0 }, { sounds: [{ name, volume: 0.9 }] }],
+  };
+  for (const [what, how] of Object.entries(cases)) {
+    const a = await heard('times-even.mp4', `times-even-${what.replaceAll(' ', '-')}.mp4`, ...how('times-even.mp4'));
+    const b = await heard('times-uneven.mp4', `times-uneven-${what.replaceAll(' ', '-')}.mp4`, ...how('times-uneven.mp4'));
+    let [all, apart] = [0, 0];
+    for (let i = 0; i < 3.8 * SR; i++) {
+      all += a[i] ** 2;
+      apart += (a[i] - (b[i] ?? 0)) ** 2;
+    }
+    assert.ok(all > 1 && apart < all / 100, `${what}: ${(10 * Math.log10(apart / all)).toFixed(1)} dB apart`);
+  }
+});

@@ -295,6 +295,13 @@ The first time a program opens a model on a Mac, the system translates the code 
 
 `threads` is how many the engine calculates with. The default is half of what the processor can run at once, at least 1 and at most 4. For one recording that is right. **When several are heard at once, as on a server, divide the cores among them**: with 8 cores, 2 threads for each of 4 recordings, 1 for each of 8 or more. More threads than cores only make it somewhat slower, since whoever has to wait for the others sleeps.
 
+| One minute of Chinese each with `base`, Linux with 8 cores | 1 thread each | 2 threads each | 4 threads each |
+| --- | --- | --- | --- |
+| 1 recording | 12.5 s | 6.9 s | 4.2 s |
+| 2 at once | 12.5 s | 7.2 s | 4.5 s |
+| 4 at once | 13.6 s | 8.1 s | 9.6 s |
+| 8 at once | 14.8 s | 17.1 s | 18.7 s |
+
 On x86-64 the library contains its calculations twice, for processors with and without AVX2, and chooses when it is loaded. Without AVX2 it is about nine times slower.
 
 ## Models

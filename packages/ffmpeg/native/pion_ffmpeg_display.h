@@ -6,15 +6,16 @@
 
 static int display_has_spec(const extras_t *x) { return x != NULL && x->display_set != 0; }
 
-// MP4, MOV and Matroska (FFmpeg >= 6.0 / libavformat >= 60) write AV_PKT_DATA_DISPLAYMATRIX into container headers.
+// MP4, MOV and their relatives (M4V/ipod, 3GP, ...), plus Matroska and WebM (FFmpeg >= 6.0 / libavformat >= 60)
+// write AV_PKT_DATA_DISPLAYMATRIX into container headers.
 static int display_format_ok(const AVOutputFormat *of) {
     if (of == NULL || of->name == NULL) {
         return 0;
     }
 #if LIBAVFORMAT_VERSION_MAJOR >= 60
-    return av_match_name("mp4", of->name) || av_match_name("mov", of->name) || av_match_name("matroska", of->name);
+    return is_mov(of) || av_match_name("matroska", of->name) || av_match_name("webm", of->name);
 #else
-    return av_match_name("mp4", of->name) || av_match_name("mov", of->name);
+    return is_mov(of);
 #endif
 }
 
@@ -91,7 +92,7 @@ static int32_t display_put(AVFormatContext *out, const extras_t *x) {
     }
     if (!display_format_ok(out->oformat)) {
         return bsf_says(PION_FFMPEG_E_CONTAINER,
-                        "the format %s cannot store display rotation or mirroring (MP4, MOV and Matroska can)",
+                        "the format %s cannot store display rotation or mirroring (MP4, MOV, M4V, 3GP, Matroska and WebM can)",
                         out->oformat->name);
     }
     int n_video = 0;
@@ -103,6 +104,15 @@ static int32_t display_put(AVFormatContext *out, const extras_t *x) {
         n_video++;
         int64_t cur_rot = 0, cur_mir = 0;
         stream_orientation(st, &cur_rot, &cur_mir);
+        if (x->display_rot < 0 || x->display_mir < 0) {
+            int32_t cm[9];
+            turn_t ct;
+            if (stream_matrix(st, cm) && !matrix_turn(cm, &ct)) {
+                return bsf_says(PION_FFMPEG_E_BAD_ARG,
+                                "input video has a non-right-angle display matrix (%d degrees); pass both rotation (0, 90, 180 or 270) and mirrored",
+                                (int)cur_rot);
+            }
+        }
         int new_rot = x->display_rot >= 0 ? x->display_rot : (int)cur_rot;
         int new_mir = x->display_mir >= 0 ? x->display_mir : (int)cur_mir;
         int32_t rc = display_write_stream(st, new_rot, new_mir);

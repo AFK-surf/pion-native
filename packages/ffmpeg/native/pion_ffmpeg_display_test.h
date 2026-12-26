@@ -17,9 +17,13 @@ static void disp_check_info(const char *path, int upright, int64_t want_rot, int
     EQ(pion_ffmpeg_reader_close(r), 0);
 }
 
-static int32_t disp_remux(const char *src, const char *dst, const char *fmt, int32_t rot, int32_t mir) {
+static int32_t disp_remux_msg(const char *src, const char *dst, const char *fmt, int32_t rot, int32_t mir, char *msg,
+                              size_t msg_cap) {
     int64_t h = pion_ffmpeg_remux_open(dst, (int64_t)strlen(dst), fmt, (int64_t)strlen(fmt), PION_FFMPEG_COPY_ALL, NULL, 0, 0);
     if (h < 0) {
+        if (msg != NULL) {
+            pion_ffmpeg_strerror((int32_t)h, msg, msg_cap);
+        }
         return (int32_t)h;
     }
     int64_t actual = 0;
@@ -44,8 +48,15 @@ static int32_t disp_remux(const char *src, const char *dst, const char *fmt, int
             break;
         }
     }
+    if (rc != 0 && msg != NULL) {
+        pion_ffmpeg_strerror(rc, msg, msg_cap);
+    }
     int32_t crc = pion_ffmpeg_remux_close(h);
     return rc != 0 ? rc : crc;
+}
+
+static int32_t disp_remux(const char *src, const char *dst, const char *fmt, int32_t rot, int32_t mir) {
+    return disp_remux_msg(src, dst, fmt, rot, mir, NULL, 0);
 }
 
 static void test_display_matrix(void) {
@@ -81,12 +92,13 @@ static void test_display_matrix(void) {
         EQ(pion_ffmpeg_writer_close(w), 0);
     }
 
-    // 1) All 8 orientations (4 rotations x 2 mirrored) in MP4, MOV, and MKV (FFmpeg >= 6.0).
+    // 1) All 8 orientations (4 rotations x 2 mirrored) in MP4, MOV, M4V (ipod), and MKV (FFmpeg >= 6.0).
     static const struct {
         const char *ext, *fmt;
     } FMTS[] = {
         {"mp4", "mp4"},
         {"mov", "mov"},
+        {"m4v", "ipod"},
 #if LIBAVFORMAT_VERSION_MAJOR >= 60
         {"mkv", "matroska"},
 #endif
@@ -121,6 +133,65 @@ static void test_display_matrix(void) {
     // Clear both -> (0, 0).
     EQ(disp_remux(out, out2, "mp4", 0, 0), 0);
     disp_check_info(out2, 0, 0, 0, 64, 48);
+
+    // 2b) Non-right-angle input (45 degrees): mirrored-only must fail with BAD_ARG naming the angle;
+    // passing rotation together with mirrored succeeds.
+    {
+        char r45[512], r45_out[512];
+        at(r45, "disp_r45.mp4");
+        at(r45_out, "disp_r45_out.mp4");
+        AVFormatContext *in = NULL, *of = NULL;
+        CHECK(avformat_open_input(&in, src, NULL, NULL) >= 0);
+        CHECK(avformat_find_stream_info(in, NULL) >= 0);
+        CHECK(avformat_alloc_output_context2(&of, NULL, "mp4", r45) >= 0);
+        AVStream *ost = avformat_new_stream(of, NULL);
+        CHECK(ost != NULL && avcodec_parameters_copy(ost->codecpar, in->streams[0]->codecpar) >= 0);
+        ost->codecpar->codec_tag = 0;
+        ost->time_base = in->streams[0]->time_base;
+        int32_t m45[9];
+        av_display_rotation_set(m45, 45.0);
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 31, 0)
+        AVPacketSideData *sd = av_packet_side_data_new(&ost->codecpar->coded_side_data, &ost->codecpar->nb_coded_side_data,
+                                                       AV_PKT_DATA_DISPLAYMATRIX, sizeof(m45), 0);
+        CHECK(sd != NULL);
+        memcpy(sd->data, m45, sizeof(m45));
+#else
+        uint8_t *sd = av_stream_new_side_data(ost, AV_PKT_DATA_DISPLAYMATRIX, sizeof(m45));
+        CHECK(sd != NULL);
+        memcpy(sd, m45, sizeof(m45));
+#endif
+        CHECK(avio_open(&of->pb, r45, AVIO_FLAG_WRITE) >= 0);
+        CHECK(avformat_write_header(of, NULL) >= 0);
+        AVPacket *pkt = av_packet_alloc();
+        CHECK(pkt != NULL);
+        while (av_read_frame(in, pkt) >= 0) {
+            pkt->stream_index = 0;
+            CHECK(av_interleaved_write_frame(of, pkt) >= 0);
+        }
+        av_packet_free(&pkt);
+        CHECK(av_write_trailer(of) >= 0);
+        avio_closep(&of->pb);
+        avformat_free_context(of);
+        avformat_close_input(&in);
+
+        unlink(r45_out);
+        char msg[256] = {0};
+        int32_t rc45 = disp_remux_msg(r45, r45_out, "mp4", -1, 1, msg, sizeof(msg));
+        EQ(rc45, PION_FFMPEG_E_BAD_ARG);
+        CHECK(strstr(msg, "45") != NULL && strstr(msg, "rotation") != NULL);
+        CHECK(access(r45_out, F_OK) != 0);
+
+        msg[0] = 0;
+        rc45 = disp_remux_msg(r45, r45_out, "mp4", 90, -1, msg, sizeof(msg));
+        EQ(rc45, PION_FFMPEG_E_BAD_ARG);
+        CHECK(strstr(msg, "45") != NULL && strstr(msg, "mirrored") != NULL);
+        CHECK(access(r45_out, F_OK) != 0);
+
+        EQ(disp_remux(r45, r45_out, "mp4", 90, 1), 0);
+        disp_check_info(r45_out, 0, 90, 1, 64, 48);
+        unlink(r45);
+        unlink(r45_out);
+    }
 
     // 3) Refusals before file creation: bad angle, unsupported container, Writer.
     {

@@ -113,7 +113,7 @@
 | `-autorotate` | 手机竖拍的自动转正（默认开） | 编码时一直会转。不想转：[`Reader`](API.md#readeropen) 不写 `upright` | 能，比过 |
 | `-autoscale` | 画面中途变尺寸时，都缩成第一帧那么大（默认开） | 一直会缩，关不掉 | 还不能（先不做） |
 | `-apply_cropping` 7.1 起 | 按文件说的裁掉不显示的边（默认开） | 一直会裁，关不掉 | 还不能（先不做） |
-| `-display_rotation` 7.1 起 | 不重编，只改「播放时转多少度」 | [`remux`](API.md#remux) / [`Remuxer`](API.md#remuxercreate) 或 copy [`VideoConfig`](API.md#videoconfig) 的 `rotation`（顺时针；`-display_rotation 90` → `Some(270)`）；未传的那项保持原片值（MP4、MOV、Matroska） | 能，比过 |
+| `-display_rotation` 7.1 起 | 不重编，只改「播放时转多少度」 | [`remux`](API.md#remux) / [`Remuxer`](API.md#remuxercreate) 或 copy [`VideoConfig`](API.md#videoconfig) 的 `rotation`（顺时针，只收 0、90、180、270；`-display_rotation 90` → `Some(270)`）；未传的那项保持原片值（MP4、MOV、M4V、3GP、Matroska、WebM） | 能，比过 |
 | `-display_hflip` 7.1 起 | 同上，左右翻 | [`remux`](API.md#remux) / [`Remuxer`](API.md#remuxercreate) 或 copy [`VideoConfig`](API.md#videoconfig) 传 `mirrored=Some(true), rotation=Some(0)`（未传另一项时保持原片值） | 能，比过 |
 | `-display_vflip` 7.1 起 | 同上，上下翻 | [`remux`](API.md#remux) / [`Remuxer`](API.md#remuxercreate) 或 copy [`VideoConfig`](API.md#videoconfig) 传 `mirrored=Some(true), rotation=Some(180)`（未传另一项时保持原片值） | 能，比过 |
 | `-mastering_display` 9.0 起 | HDR 片子是在什么屏幕上调的 | 本来就跟着走。要改：[`Writer`](API.md#writeropen) 的 `VideoConfig` 里 `light` | 能，比过 |

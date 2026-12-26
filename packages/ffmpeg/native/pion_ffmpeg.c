@@ -725,7 +725,7 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_JOIN_CODEC: own = "an input's codec or profile differs from the first one's"; break;
     case PION_FFMPEG_E_JOIN_VIDEO: own = "an input's picture size or format differs from the first one's"; break;
     case PION_FFMPEG_E_JOIN_COLOR: own = "an input's colour tags differ from the first one's"; break;
-    case PION_FFMPEG_E_JOIN_TURN: own = "an input's rotation differs from the first one's"; break;
+    case PION_FFMPEG_E_JOIN_TURN: own = "an input's rotation or mirroring differs from the first one's"; break;
     case PION_FFMPEG_E_JOIN_AUDIO: own = "an input's sample rate, channels or format differ from the first one's"; break;
     case PION_FFMPEG_E_JOIN_HEADER: own = "an input's codec headers differ from the first one's"; break;
     case PION_FFMPEG_E_JOIN_OPEN: own = "a later clip starts at an open GOP's keyframe, no clean break"; break;

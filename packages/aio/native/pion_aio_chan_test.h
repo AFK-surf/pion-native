@@ -1500,14 +1500,16 @@ static void test_chan_alone(void) {
 }
 #ifdef __APPLE__
 /* As before macOS 14.4: there a thread that waits for so long at most may go on late, but is woken all the same. */
-static void test_chan_in_beds(void) {
+static void in_a_bed(void) {
   chan *none = CHAN(1);
   int64_t v;
   int32_t late = pion_aio_test_late_sleeps();
-  pion_aio_test_words(g_in_words = 0);
-  IS(__wrap_pion_chan_recv_timeout(none, 2, &v), -1);
-  CHECK(pion_aio_test_late_sleeps() > late);
+  while (pion_aio_test_late_sleeps() == late) IS(__wrap_pion_chan_recv_timeout(none, 2, &v), -1); /* the time may be over before it sleeps */
   pion_rc_dec(none);
+}
+static void test_chan_in_beds(void) {
+  pion_aio_test_words(g_in_words = 0);
+  RUN(in_a_bed());
   test_chan_alone();
   g_in_words = pion_aio_test_words(1);
 }

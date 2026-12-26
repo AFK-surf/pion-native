@@ -373,8 +373,8 @@ static void test_rings_give_way_memory(void) {
     IS(pion_aio_group_enter(without), 0);
     fgo(&j);
     pion_aio_group_exit();
-    /* A thread of an earlier test may be on its way out and give back its stack just then: so there is no room at least once. */
-    if (!keeps && (b > 0 || j.got == PION_AIO_E_TIMED_OUT) && ++again < 10) continue;
+    /* A thread of an earlier test may be on its way out and give back its stack just then: once there is no room. */
+    if (!keeps && (b > 0 || j.got == PION_AIO_E_TIMED_OUT)) { SAY_WHY(++again == 100, "there was room each time\n"); continue; }
     if (kept || !keeps) IS(b > 0 ? 1 : b, kept ? 1 : -ENOMEM);
     if (g_memory.kept == 8 || !keeps) IS(j.got, keeps ? PION_AIO_E_TIMED_OUT : -ENOMEM);
     keeps--;

@@ -42,10 +42,11 @@ static const char *const BSFS[] = {
 };
 
 // What went wrong last on this thread, for `strerror` to name the filter, or the input option (`pion_ffmpeg_input.h`).
-static _Thread_local struct {
+typedef struct bsf_why {
     int32_t code;
     char text[512]; // with what `elsewhere` says
-} t_bsf;
+} bsf_why_t;
+static _Thread_local bsf_why_t t_bsf;
 
 static int32_t bsf_says(int32_t code, const char *format, ...) {
     va_list args;

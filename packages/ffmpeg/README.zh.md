@@ -36,7 +36,7 @@
 | 把图片字幕一条一条读出来，得到图片和时间 | `SubtitleReader` |
 | 读出美国电视节目的隐藏字幕（closed captions，藏在画面数据里） | `read_captions` |
 | HDR：转成 SDR，或者保留 | 读：`ReadOptions.hdr`；写：`VideoConfig.transfer` 和 `VideoConfig.light` |
-| 用硬件编码、解码 | `VideoConfig.encoder`（例如 `h264_videotoolbox`）；`ReadOptions.hardware` |
+| 用硬件编码、解码 | `VideoConfig.encoder`（`h264_videotoolbox`、`h264_nvenc`）、`ReadOptions.hardware`、`Clip.hardware` / `transcode(..., hardware=Hardware::Auto)` |
 | 解码出的画面留在显存里直接显示，不拷贝也不转换（macOS、iOS） | [`ReadOptions.surfaces` 和 `Reader::read_decoded`](#画面留在显存里surfaces) |
 | 让文件大小接近指定的数 | 两遍编码：先 `measure`，再 `transcode`；用 `Writer` 时是 `Writer::measure` |
 | 放视频 | [`ffmpeg_player`](../ffmpeg_player/README.zh.md)；只把声音放出来：[`audio_out`](../audio_out/README.zh.md) |
@@ -63,7 +63,6 @@
 **还没有的**（标着「在做」的已经在写）：
 
 - 在 Linux 和 Windows 上流畅地播放 4K 和 HDR（在做）：[`ffmpeg_player`](../ffmpeg_player/README.zh.md#4k-和-hdr画面留在显存里) 现在只有在 macOS 上放得顺
-- 画面全程留在显卡上：解码、缩放、编码之间不拷回内存
 - 其他数据轨：相机记录的位置和传感器数据（GoPro 的 `gpmd`）、KLV。现在既不能读，也不会复制
 
 ## 从这里开始
@@ -627,7 +626,11 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **跟着原片的**：尺寸；帧率，不均匀的也一样；编码器支持时的色彩位数和 4:2:2、4:4:4；颜色标记和 HDR10；隔行；不是正方形的像素；声道的排列；语言、标签和章节。只有手机的旋转标记会去掉，因为画面已经转正了。拍摄地点的标签（`location`）也会留下：在 `Output` 里写 `keep_metadata: false`，标签和章节就都不带。
 - **原样复制其中一条**：把画面、声音或某一条音轨的编码器写成 `"copy"`，它就原样过去，没有损失，其余的照常编码。对这样的流再写尺寸、码率、选项或滤镜，都是 `BadArg`；这种格式放不下它的编码，返回 `COPY_CONTAINER`。画面是复制的时候，和 `remux` 一样只能从关键帧开始：整个影片从 `start_us` 之前的那个关键帧开始。在 `Clip` 里写 `hide_before_start`，播放器仍会从你要的时间开始放（限 MP4 和 MOV），藏起来的内容还在文件里。
 - **字幕、封面、附件**：不写 `map` 时，画面会带上第一条这种格式放得下的字幕，需要时转换格式；只有声音的 Matroska 和 WebM 也会带，和 `ffmpeg` 一样。有三种输出这时不带：自己的 `config` 里写了字幕的，用 `concat` 接起来的，写进 `Outlet` 的。写了 `map`，就要自己写上字幕（`"0:s"`）。格式能放封面就带封面；带 ASS 字幕时，附带的字体也一起带上。写 `keep_metadata: false`，封面和附件就不带。
-- **不带过去的**：输入里的其他数据。一次写出很多文件的格式（`hls`、`dash`）是 `BadArg`，请用 `Writer`。除了编码，别的都不在显卡上做。
+- **不带过去的**：输入里的其他数据。一次写出很多文件的格式（`hls`、`dash`）是 `BadArg`，请用 `Writer`。
+- **硬件端到端转码**：在 `Clip` 上写 `hardware: ffmpeg::Hardware::Auto`（或在 `transcode` 上写 `hardware=ffmpeg::Hardware::Auto`），并在 `VideoConfig.encoder` 写明硬件编码器——例如：
+  - Mac：`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "hevc_videotoolbox" }), hardware=ffmpeg::Hardware::Auto)`
+  - NVIDIA（Linux 上需用[系统里的 FFmpeg](#用系统里的-ffmpeg) `prebuilt = "none"`，自带的 Linux 包只含 VAAPI、不含 CUDA/NVENC）：`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width=1920, height=1080), encoder: "h264_nvenc", pixel_format: "nv12" }), hardware=ffmpeg::Hardware::Auto)`
+  解码器和编码器在同一张卡上、且没有用户滤镜、旋转、裁剪或色彩转换时，画面直接留在显存里不经过内存来回拷贝（NVIDIA 的 `scale_cuda` 与 Linux 的 `scale_vaapi` 也在显存内缩放；Mac 改尺寸时会取回内存走软缩放，保证像素偏移 `< 0.1 px`）。在 Mac（M5 Max）上开启 `Hardware::Auto` 可省 66%–95% 处理器时间：同尺寸 4K H.264 → 4K HEVC 耗时基本持平（1.04 倍），4K 10 位 HEVC 缩到 1080p H.264 反而快 1.75 倍，但 1080p H.264 缩到 720p H.264 因需取回内存软缩放，用时会多 41%（802 → 570 fps），因此默认仍为 `Hardware::Off`。硬件解码中途出错时自动无缝退回软解，成片帧数、时间戳和画面不变。`Transcoder::hardware()` 返回 `{ decode, scale, encode, zero_copy }`。
 - **选哪条流**：不写 `map` 时，和 `ffmpeg` 一样，选画面最大的视频和声道最多的声音。
 - **画质**：没写 `bit_rate`，也没写编码器的画质选项时，和 `ffmpeg` 一样用编码器自己的默认值。`mpeg4`、`libopenh264`，还有系统和显卡的编码器，默认值都是不管多大尺寸用同一个很小的码率；对它们，这里按尺寸和帧率给一个合适的码率，或者按画质来编（见 [H.264](#没有-x264-时的-h264)）。
 - **没有这个编码器**：没写 `encoder` 时，用 FFmpeg 给这种容器选的编码器；这份 FFmpeg 里没有它，就返回 `NoCodec`。自带的 FFmpeg 里没有容器默认的编码器时，会改用 H.264 和 AAC，例如用精简版写 Matroska 的声音。
@@ -1165,6 +1168,7 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.34.0 | `Clip` 没有 `hardware` 字段，`transcode` 始终用处理器解码 | 新增 `Clip.hardware`（`clip()` 默认 `Hardware::Off`），`transcode` / `Transcoder::open_url` / `measure` 新增 `hardware` 参数，以及 `Transcoder::hardware()` | 把 `Clip::{ .. }` 写全的程序补上 `hardware: Hardware::Off`；用 `clip()` 或 `..clip(..)` 的不用动 |
 | 0.33.0 | `files` 里只能写绝对路径，写相对路径会报 `BadArg`，`message()` 也不说原因 | 相对路径也能写，从打开滤镜时程序所在的文件夹算起（[详情](#安全)）。列出的文件不存在或者不能用时，`message()` 会写明是哪一个；写的是相对路径，还会写出它指向哪里 | 不用改 |
 | 0.32.0 | Matroska（MKV、WebM）在 `seek(0)` 之后，声音和刚打开时不一样。声音比画面先开始时，会少掉第一张画面之前的那一段：Opus 少 13.5 毫秒，画面开始得越晚少得越多。不读画面、同时读几条音轨时，会少掉第一条开始之前其他音轨的声音。只读声音的 Opus，开头会多出编码器垫在前面的那一段（libopus 是 6.5 毫秒）；用 FFmpeg 8.1 及以后的版本时，凡是比画面晚开始的声音也会这样（AAC 是 21 毫秒）。这些版本还会让 AAC 开头的 12 毫秒出错 | 和刚打开时的声音相同，除非画面比声音晚约 5 秒以上才开始 | 不用改 |
 | 0.32.0 | 刚打开、声音还没读到过就 `seek`，声音会晚一点才开始。Opus 用哪个版本都会晚，晚的正是编码器垫在开头前面的那一段（libopus 是 6.5 毫秒）；AAC 用 FFmpeg 9.0（自带的就是这一版）时最多晚 21 毫秒，从 Matroska 里读时，用 8.1 也一样 | 和读过之后再 `seek` 的起点相同。只有一种例外：某条音轨比别的晚约 5 秒以上才开始，而这次 `seek` 或 `seek_keyframe` 去的位置在它之前，那么它的开头会多出编码器垫的那一段，最多 21 毫秒 | 不用改 |

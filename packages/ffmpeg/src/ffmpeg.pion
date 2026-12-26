@@ -2788,11 +2788,27 @@ pub struct Clip {
   pub hide_before_start : Bool
   /// What the program says of the input: `raw_video`, `raw_audio` or `input`. `None`: FFmpeg finds out.
   pub input : Option[Input]
+  /// Whether `Transcoder` may decode this clip on video hardware (and stay in GPU memory when scaling and encoding on
+  /// the same device). Ignored by `Remuxer`, which never decodes. Default: `Hardware::Off`.
+  pub hardware : Hardware
 }
 
 /// The whole file at `path`.
 pub fn clip(path : String) -> Clip {
-  Clip::{ source: Source::File(path), start_us: 0L, end_us: None, hide_before_start: false, input: None }
+  Clip::{ source: Source::File(path), start_us: 0L, end_us: None, hide_before_start: false, input: None, hardware: Hardware::Off }
+}
+
+/// Which stages of a `Transcoder` ran on video hardware.
+#derive(Eq)
+pub val struct TranscodeHardware {
+  /// At least one video stream decoded on hardware.
+  pub decode : Bool
+  /// At least one video stream scaled on hardware (`scale_cuda`, `scale_vaapi`; macOS downloads to CPU memory for scaling).
+  pub scale : Bool
+  /// At least one video stream encoded on hardware.
+  pub encode : Bool
+  /// Frames went from hardware decode to hardware encode without copying through main memory.
+  pub zero_copy : Bool
 }
 
 /// Sound or subtitles of another file, beside all the clips. Make one with `track`.

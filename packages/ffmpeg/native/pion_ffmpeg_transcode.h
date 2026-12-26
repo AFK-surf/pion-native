@@ -47,6 +47,11 @@ typedef struct tc_stream {
     int taken; // of them
     int flushed, unwrapped;
     int hurt, broken, whole; // the decoder refused this packet; what it said of the first one; it has given a frame
+    int hw_active;
+    hw_keep_t hw_keep;
+#if defined(PION_FFMPEG_TESTING)
+    int hw_got;
+#endif
     int64_t dts, next_dts; // us, as the input goes on by itself
     int64_t last_pts, lasts, resample; // of the last frame, in `tick`
     AVRational tick;
@@ -71,6 +76,7 @@ typedef struct tc_source {
     input_t *input;
     int64_t start_us, end_us; // UNKNOWN: to its end
     int hide;                 // the copied streams may begin earlier, for the player to skip
+    int hardware;             // 1: offer hardware decoding (and zero-copy GPU path when compatible)
     int lead;                 // the stream of pictures that is copied, or -1
     int moved;                // looking for its keyframe has read some
     int waits;                // of an address: the keyframe it starts with has not come yet
@@ -102,6 +108,9 @@ typedef struct tc_lane {
     AVChannelLayout layout;
     int palette;
     const AVCodecHWConfig *hw;
+    int hw_sw_format; // sw_format of hw_frames_ctx when `format` is a hardware pixel format
+    const void *hw_frames_data; // filter_thread-only: first hw_frames_ctx->data fixed for this lane
+    int hw_zero_copy;
 
     // The filter thread's.
     int sync, variable, timed, came, ended;
@@ -158,6 +167,8 @@ typedef struct tc_end {
     int stream;
     AVFilterContext *src;
     AVFrame *like; // what the graph is built for; without data
+    AVBufferRef *like_hw_frames;
+    int like_sw_fmt;
     int known, ended, turned, bits;
     int has_matrix;
     int32_t matrix[9];
@@ -177,6 +188,7 @@ typedef struct tc_graph {
     int n_outs;
     int endless; // it may give frames without getting any
     int plain;   // it touches no sample
+    int hw_mode, hw_failed, hw_scale;
     int over, waits;
     char *text_own;
 } tc_graph_t;
@@ -211,6 +223,8 @@ typedef struct transcode {
     AVPacket *pkt; // the reading thread's, as the next one
     int64_t held_bytes;
     int64_t done_us, total_us;
+    AVBufferRef *hw_devs[16];
+    int hw_decode, hw_scale, hw_encode, hw_zero_copy;
 
     pion_ffmpeg_lock_t lock;
     pion_ffmpeg_cond_t cond;
@@ -224,6 +238,7 @@ typedef struct transcode {
     int64_t paced_us; // how far the slowest encoder is
     int32_t lost;     // why the reading thread gave up
     why_t lost_why;   // what it knows of that
+    bsf_why_t lost_bsf;
     int32_t cut;      // why an input gives no more; what came before is still worth keeping
     int cut_at;       // the source that breaks off, when that is the reason
     int looked;       // whether one does
@@ -231,6 +246,7 @@ typedef struct transcode {
     lost_text_t text; // what its filters drew; the filtering thread writes it, under `lock`
     int filter_ended; // nothing comes behind the items; `status` says why
     why_t why;        // what the filtering thread knows of `status`, for the thread that calls `step`
+    bsf_why_t bsf;
     int32_t status;
     volatile uint64_t quit, stopped, closed;
     int drained; // all that an address gave before `stop` is encoded
@@ -245,7 +261,143 @@ typedef struct transcode {
 #if defined(PION_FFMPEG_TESTING)
 static int g_tc_left; // those that `close` left to a thread
 int pion_ffmpeg_transcode_left(void) { return __atomic_load_n(&g_tc_left, __ATOMIC_ACQUIRE); }
+static int g_tc_hw_fail_at = -1;
+void pion_ffmpeg_test_tc_hw_fails(int frame) { __atomic_store_n(&g_tc_hw_fail_at, frame, __ATOMIC_RELEASE); }
+static int tc_hw_should_fail(tc_stream_t *s) {
+    int at = __atomic_load_n(&g_tc_hw_fail_at, __ATOMIC_ACQUIRE);
+    int n = s->hw_got++;
+    if (at >= 0 && n == at) {
+        __atomic_store_n(&g_tc_hw_fail_at, -1, __ATOMIC_RELEASE);
+        return 1;
+    }
+    return 0;
+}
+#else
+static int tc_hw_should_fail(tc_stream_t *s) {
+    (void)s;
+    return 0;
+}
 #endif
+
+static int tc_is_hw_fmt(int fmt) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(fmt);
+    return d != NULL && (d->flags & AV_PIX_FMT_FLAG_HWACCEL) != 0;
+}
+
+static int tc_is_hw_frame(const AVFrame *f) { return f != NULL && f->hw_frames_ctx != NULL && tc_is_hw_fmt(f->format); }
+
+static int tc_frame_sw_fmt(const AVFrame *f) {
+    if (!tc_is_hw_frame(f)) {
+        return f != NULL ? f->format : AV_PIX_FMT_NONE;
+    }
+    const AVHWFramesContext *hw = (const AVHWFramesContext *)(const void *)f->hw_frames_ctx->data;
+    return hw != NULL ? hw->sw_format : AV_PIX_FMT_NONE;
+}
+
+static enum AVHWDeviceType tc_hw_dev_type_for_fmt(int fmt) {
+    if (fmt == AV_PIX_FMT_VIDEOTOOLBOX) {
+        return AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
+    }
+    if (fmt == AV_PIX_FMT_CUDA) {
+        return AV_HWDEVICE_TYPE_CUDA;
+    }
+    if (fmt == AV_PIX_FMT_VAAPI) {
+        return AV_HWDEVICE_TYPE_VAAPI;
+    }
+    return AV_HWDEVICE_TYPE_NONE;
+}
+
+static AVBufferRef *tc_get_hw_device(void *opaque, enum AVHWDeviceType type) {
+    transcode_t *t = opaque;
+    if (type <= AV_HWDEVICE_TYPE_NONE || (int)type >= (int)COUNT(t->hw_devs)) {
+        return NULL;
+    }
+    pion_ffmpeg_lock(&t->lock);
+    AVBufferRef *ref = t->hw_devs[type] != NULL ? av_buffer_ref(t->hw_devs[type]) : NULL;
+    pion_ffmpeg_unlock(&t->lock);
+    if (ref != NULL) {
+        return ref;
+    }
+    AVBufferRef *fresh = NULL;
+    if (av_hwdevice_ctx_create(&fresh, type, NULL, NULL, 0) < 0) {
+        return NULL;
+    }
+    pion_ffmpeg_lock(&t->lock);
+    if (t->hw_devs[type] == NULL) {
+        t->hw_devs[type] = av_buffer_ref(fresh);
+    } else {
+        av_buffer_unref(&fresh);
+        fresh = av_buffer_ref(t->hw_devs[type]);
+    }
+    pion_ffmpeg_unlock(&t->lock);
+    return fresh;
+}
+
+static int tc_encoder_is_hw(const AVCodec *codec) {
+    if (codec == NULL) {
+        return 0;
+    }
+    return (codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID)) != 0 || avcodec_get_hw_config(codec, 0) != NULL;
+}
+
+static int tc_encoder_takes_hw(const AVCodecContext *c, const AVCodec *codec, int hw_fmt) {
+    if (codec == NULL || !tc_is_hw_fmt(hw_fmt)) {
+        return 0;
+    }
+    const AVCodecHWConfig *hw = NULL;
+    for (int i = 0; (hw = avcodec_get_hw_config(codec, i)) != NULL; i++) {
+        if (hw->pix_fmt == hw_fmt && (hw->methods & AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX) != 0) {
+            return 1;
+        }
+    }
+    const enum AVPixelFormat *formats = SUPPORTED(c, codec, AV_CODEC_CONFIG_PIX_FORMAT, pix_fmts);
+    for (const enum AVPixelFormat *p = formats; p != NULL && *p != AV_PIX_FMT_NONE; p++) {
+        if (*p == hw_fmt) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int tc_leave_device(transcode_t *t, tc_stream_t *s) {
+    if (!s->hw_active || s->hw_keep.gap || s->hw_keep.n == 0) {
+        return 0;
+    }
+    AVCodecContext *c = NULL;
+    if (new_decoder(t->sources[s->source].r, s->st, 0, &c, NULL) != 0) {
+        avcodec_free_context(&c);
+        return 0;
+    }
+    avcodec_free_context(&s->ctx);
+    s->ctx = c;
+    s->hw_active = 0;
+    hw_keep_start_replay(&s->hw_keep);
+    s->flushed = 0;
+    return 1;
+}
+
+static int tc_download_frame(AVFrame *f) {
+    if (!tc_is_hw_frame(f)) {
+        return 0;
+    }
+    AVFrame *sw = av_frame_alloc();
+    if (sw == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    int flags = ((int)(intptr_t)f->opaque) >> 8;
+    int cuda = f->format == AV_PIX_FMT_CUDA && f->hw_frames_ctx != NULL;
+    int rc = cuda ? copy_from_cuda_flags(sw, f, (flags & 1) != 0, (flags & 2) != 0) : av_hwframe_transfer_data(sw, f, 0);
+    rc = rc < 0 ? rc : av_frame_copy_props(sw, f);
+    rc = rc < 0 ? rc : av_frame_apply_cropping(sw, AV_FRAME_CROP_UNALIGNED);
+    if (rc < 0) {
+        av_frame_free(&sw);
+        return rc;
+    }
+    av_frame_unref(f);
+    av_frame_move_ref(f, sw);
+    av_frame_free(&sw);
+    return 0;
+}
 
 static int is_interlaced(const AVFrame *f, int *top) {
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(58, 7, 100)
@@ -382,6 +534,9 @@ static int take_picture(const tc_source_t *c, tc_stream_t *s, AVFrame *f) {
     if (s->st->sample_aspect_ratio.num != 0) {
         f->sample_aspect_ratio = s->st->sample_aspect_ratio;
     }
+    if (tc_is_hw_frame(f) && (f->crop_left | f->crop_top) != 0) {
+        return 0; // left/top crop is applied when downloaded to RAM
+    }
     return av_frame_apply_cropping(f, AV_FRAME_CROP_UNALIGNED); // the filters take any address
 }
 
@@ -480,11 +635,27 @@ static int still_wanted(transcode_t *t, const tc_stream_t *s) {
 // Whether a decoder says of a packet that it is of no use, by whatever number: old ones answer -1.
 static int is_damage(int rc) { return rc < 0 && rc != AVERROR(EAGAIN) && rc != AVERROR(ENOMEM) && rc != AVERROR_EOF && rc != AVERROR_EXIT; }
 
-static int send_one(const tc_source_t *c, tc_stream_t *s, const AVPacket *pkt) {
+static int send_one(const tc_source_t *c, tc_stream_t *s, AVPacket *pkt) {
     if (pkt != NULL && pkt->size == 0) {
         return 0; // for a decoder that would be the end
     }
-    int rc = avcodec_send_packet(s->ctx, pkt);
+    int64_t seq = 0;
+    if (s->hw_active && pkt != NULL) {
+        seq = ++s->hw_keep.sent; // 1-based so NULL / 0 never collides with kept packets
+        int32_t kst = hw_keep_add(&s->hw_keep, pkt, seq);
+        if (kst != 0) {
+            return AVERROR(ENOMEM);
+        }
+        if (s->ctx->hw_device_ctx != NULL &&
+            ((AVHWDeviceContext *)s->ctx->hw_device_ctx->data)->type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX &&
+            begins_inside(s->st->codecpar, pkt)) {
+            s->hurt = 1;
+            return AVERROR_EXTERNAL;
+        }
+    } else if (pkt != NULL && s->hw_keep.n > 0) {
+        seq = ++s->hw_keep.sent; // keep numbering past kept packets (also updates reordered_opaque on FFmpeg 5.1)
+    }
+    int rc = pkt != NULL ? hw_keep_send(s->ctx, pkt, seq) : avcodec_send_packet(s->ctx, NULL);
     s->hurt = is_damage(rc);
     if (s->hurt && pkt != NULL && c->start_us > 0 && pkt->pts != AV_NOPTS_VALUE && pkt->pts < 0) {
         return 0; // before the clip begins
@@ -776,18 +947,72 @@ static int decode_one(transcode_t *t, tc_stream_t *s, AVFrame *f) {
     while (!tc_is_over(t)) {
         int rc = avcodec_receive_frame(s->ctx, f);
         if (rc >= 0) {
+            if (!s->hw_active && hw_keep_skip(&s->hw_keep, f)) {
+                av_frame_unref(f);
+                continue;
+            }
+            if (s->hw_active) {
+                if (tc_hw_should_fail(s)) {
+                    av_frame_unref(f);
+                    if (tc_leave_device(t, s)) {
+                        continue;
+                    }
+                    return AVERROR_EXTERNAL;
+                }
+                hw_keep_shown(&s->hw_keep, hw_keep_packet_of(&s->hw_keep, f));
+                if (tc_is_hw_frame(f)) {
+                    pion_ffmpeg_lock(&t->lock);
+                    t->hw_decode = 1;
+                    pion_ffmpeg_unlock(&t->lock);
+                }
+            }
             if (s->ctx->codec_type == AVMEDIA_TYPE_VIDEO) {
                 rc = take_picture(c, s, f);
             } else {
                 take_sound(s, f);
             }
-            f->opaque = (void *)(intptr_t)s->ctx->bits_per_raw_sample;
+            int cuda_flags = 0;
+            if (f->format == AV_PIX_FMT_CUDA) {
+                if (s->ctx->height % 2 != 0) {
+                    cuda_flags |= 1;
+                }
+                if (s->ctx->width % 2 != 0 && f->width == s->ctx->width + (int)f->crop_left + 1) {
+                    cuda_flags |= 2;
+                }
+            }
+            f->opaque = (void *)(intptr_t)((s->ctx->bits_per_raw_sample & 0xff) | (cuda_flags << 8));
             return rc < 0 ? rc : 1;
         }
         if (rc != AVERROR(EAGAIN)) {
+            if (rc != AVERROR_EOF && rc != AVERROR(ENOMEM) && rc != AVERROR_EXIT && s->hw_active && tc_leave_device(t, s)) {
+                continue;
+            }
             s->hurt = is_damage(rc);
             return rc == AVERROR_EOF ? 0 : rc;
         }
+        if (s->hw_keep.catching) {
+            if (s->hw_keep.next < s->hw_keep.n) {
+                kept_t *k = &s->hw_keep.at[s->hw_keep.next];
+                int64_t rpts = k->pkt != NULL ? k->pkt->pts : AV_NOPTS_VALUE;
+                rc = k->pkt != NULL ? hw_keep_send(s->ctx, k->pkt, s->hw_keep.first + s->hw_keep.next) : 0;
+                s->hw_keep.next++;
+                hw_keep_free_pkt(&s->hw_keep, k); // keep `k->shown` until stream closes
+                if (rc < 0 && rc != AVERROR_EOF) {
+                    s->hurt = is_damage(rc);
+                    if (s->hurt && c->start_us > 0 && rpts != AV_NOPTS_VALUE && rpts < 0) {
+                        s->hurt = 0;
+                        continue;
+                    }
+                    return rc;
+                }
+                continue;
+            }
+            s->hw_keep.catching = 0;
+#if LIBAVCODEC_VERSION_MAJOR < 60
+            s->ctx->reordered_opaque = 0;
+#endif
+        }
+        s->hurt = 0;
         AVPacket *kept = next_kept(t, s);
         if (kept != NULL) {
             rc = send_one(c, s, kept);
@@ -799,6 +1024,10 @@ static int decode_one(transcode_t *t, tc_stream_t *s, AVFrame *f) {
             rc = read_one(t, s->source, s);
         }
         if (rc < 0) {
+            if (s->hurt && rc != AVERROR_EOF && rc != AVERROR(ENOMEM) && rc != AVERROR_EXIT && s->hw_active && tc_leave_device(t, s)) {
+                s->hurt = 0;
+                continue;
+            }
             return rc == AVERROR_EOF ? 0 : rc;
         }
     }
@@ -859,6 +1088,7 @@ static void read_thread(transcode_t *t) {
             pion_ffmpeg_lock(&t->lock);
             t->lost = one < 0 ? status_of(one) : 0;
             t->lost_why = t_why;
+            t->lost_bsf = t_bsf;
             pion_ffmpeg_cond_broadcast(&t->cond);
             continue;
         }
@@ -885,6 +1115,7 @@ static void read_thread(transcode_t *t) {
         } else if (rc < 0 && !s->over) {
             t->lost = input_decode_err(t->sources[s->source].r, s->st, s->ctx != NULL ? s->ctx->codec : NULL, status_of(rc));
             t->lost_why = t_why;
+            t->lost_bsf = t_bsf;
         } else if (rc < 0) { // it broke where nobody looks any more
             s->ended = 1;
         }
@@ -923,6 +1154,7 @@ static int32_t wait_frame(transcode_t *t, int i, AVFrame **f) {
         s->ran_out |= s->ended;
         st = s->ended ? 0 : t->lost;
         t_why = t->lost_why;
+        t_bsf = t->lost_bsf;
     }
     pion_ffmpeg_unlock(&t->lock);
     return st;
@@ -1025,6 +1257,177 @@ static int same_mix(const tc_end_t *in, const AVFrame *f) {
 #endif
 }
 
+static int put_hw_frames(const tc_end_t *in) {
+    if (in->like_hw_frames == NULL) {
+        return 0;
+    }
+    AVBufferSrcParameters *p = av_buffersrc_parameters_alloc();
+    if (p == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    p->hw_frames_ctx = av_buffer_ref(in->like_hw_frames);
+    int rc = p->hw_frames_ctx == NULL ? AVERROR(ENOMEM) : av_buffersrc_parameters_set(in->src, p);
+    av_buffer_unref(&p->hw_frames_ctx);
+    av_free(p);
+    return rc;
+}
+
+static int tc_frame_has_matrix(const transcode_t *t, const tc_end_t *in, const AVFrame *f) {
+    const AVFrameSideData *own = av_frame_get_side_data(f, AV_FRAME_DATA_DISPLAYMATRIX);
+    int32_t m[9];
+    int has = 0;
+    if (own != NULL && own->size >= sizeof(m)) {
+        memcpy(m, own->data, sizeof(m));
+        has = 1;
+    } else if (f->width > 0 && stream_matrix(t->streams[in->stream].st, m)) {
+        has = 1;
+    }
+    if (!has) {
+        return 0;
+    }
+    turn_t turn = {0};
+    if (!matrix_turn(m, &turn)) {
+        double angle = av_display_rotation_get(m);
+        return !isnan(angle) && (fabs(angle) > 1.0 || m[4] < 0);
+    }
+    return turn.swap || turn.flip_x || turn.flip_y;
+}
+
+static const char *tc_hw_scale_name(int hw_fmt) {
+    // VideoToolbox's scale_vt (VTPixelTransferSession) uses pixel-corner origin with no alignment option,
+    // shifting downscaled pictures by +0.12..+0.38 px — which would also cause a visible jump if decoding
+    // falls back from hardware to software mid-stream. Keep VideoToolbox zero-copy for same-size transcodes
+    // and download to swscale when scaling.
+    if (hw_fmt == AV_PIX_FMT_CUDA) {
+        return "scale_cuda";
+    }
+    if (hw_fmt == AV_PIX_FMT_VAAPI) {
+        return "scale_vaapi";
+    }
+    return NULL;
+}
+
+// Whether a hardware-decoded frame can stay in GPU memory through `g` directly to its encoder.
+// Enforces color fidelity: if color description (range/matrix/transfer/primaries) or requested pixel format
+// would differ from what the GPU path preserves identically, downloads to CPU RAM for the standard software path.
+static int tc_graph_can_stay_hw(const transcode_t *t, const tc_graph_t *g, const tc_end_t *in, const AVFrame *f,
+                                int *need_scale_out, int *need_nv12_out) {
+    if (need_scale_out != NULL) {
+        *need_scale_out = 0;
+    }
+    if (need_nv12_out != NULL) {
+        *need_nv12_out = 0;
+    }
+    if (!tc_is_hw_frame(f) || g->hw_failed || !g->simple || strcmp(g->text, "null") != 0 || g->n_ins != 1 || g->n_outs != 1) {
+        return 0;
+    }
+    const tc_lane_t *l = g->outs[0];
+    if (l->type != AVMEDIA_TYPE_VIDEO || l->palette || tc_hw_dev_type_for_fmt(f->format) == AV_HWDEVICE_TYPE_NONE) {
+        return 0;
+    }
+    if ((f->crop_left | f->crop_top) != 0 || tc_frame_has_matrix(t, in, f)) {
+        return 0;
+    }
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 2, 100)
+    const uint8_t *edge = stream_data(t->streams[in->stream].st, AV_PKT_DATA_FRAME_CROPPING, 16);
+    if (edge != NULL && (AV_RL32(edge) | AV_RL32(edge + 4) | AV_RL32(edge + 8) | AV_RL32(edge + 12)) != 0) {
+        return 0;
+    }
+#endif
+    if (!tc_encoder_takes_hw(l->e.ctx, l->codec, f->format)) {
+        return 0;
+    }
+    int sw_fmt = tc_frame_sw_fmt(f);
+    if (sw_fmt == AV_PIX_FMT_NONE) {
+        return 0;
+    }
+    // If the lane was already fixed (mid-stream rebuild), only stay HW if format & color description still match.
+    if (l->fixed) {
+        if (l->format != f->format) {
+            return 0;
+        }
+        if (l->matrix != AVCOL_SPC_UNSPECIFIED && f->colorspace != AVCOL_SPC_UNSPECIFIED && l->matrix != (int)f->colorspace) {
+            return 0;
+        }
+        if (l->range != AVCOL_RANGE_UNSPECIFIED && f->color_range != AVCOL_RANGE_UNSPECIFIED && l->range != (int)f->color_range) {
+            return 0;
+        }
+    }
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+    // If the encoder restricts color spaces or ranges and the frame doesn't match, download for software conversion.
+    const enum AVColorSpace *matrices = supported(l->e.ctx, l->codec, AV_CODEC_CONFIG_COLOR_SPACE);
+    if (matrices != NULL && f->colorspace != AVCOL_SPC_UNSPECIFIED) {
+        int ok = 0;
+        for (const enum AVColorSpace *p = matrices; *p != AVCOL_SPC_UNSPECIFIED; p++) {
+            ok |= *p == f->colorspace;
+        }
+        if (!ok) {
+            return 0;
+        }
+    }
+    const enum AVColorRange *ranges = supported(l->e.ctx, l->codec, AV_CODEC_CONFIG_COLOR_RANGE);
+    if (ranges != NULL && f->color_range != AVCOL_RANGE_UNSPECIFIED) {
+        int ok = 0;
+        for (const enum AVColorRange *p = ranges; *p != AVCOL_RANGE_UNSPECIFIED; p++) {
+            ok |= *p == f->color_range;
+        }
+        if (!ok) {
+            return 0;
+        }
+    }
+#endif
+    // HDR input going into an 8-bit H.264 encoder: use the software path for consistent color handling.
+    int is_hdr = f->color_trc == AVCOL_TRC_SMPTE2084 || f->color_trc == AVCOL_TRC_ARIB_STD_B67;
+    if (is_hdr && l->codec->id == AV_CODEC_ID_H264) {
+        return 0;
+    }
+    int need_scale = (l->width > 0 && l->width != f->width) || (l->height > 0 && l->height != f->height);
+    int need_nv12 = (sw_fmt == AV_PIX_FMT_P010 && l->codec->id == AV_CODEC_ID_H264 && f->format != AV_PIX_FMT_VIDEOTOOLBOX);
+    const char *req_fmt = l->out->pixel_format;
+    if (req_fmt != NULL && req_fmt[0] != 0) {
+        enum AVPixelFormat want = av_get_pix_fmt(req_fmt);
+        if (want == AV_PIX_FMT_NONE) {
+            return 0;
+        }
+        if (want != f->format && want != sw_fmt) {
+            if (want == AV_PIX_FMT_NV12 && f->format != AV_PIX_FMT_VIDEOTOOLBOX) {
+                need_nv12 = 1;
+            } else {
+                return 0;
+            }
+        }
+    }
+    int out_sw_fmt = need_nv12 ? AV_PIX_FMT_NV12 : sw_fmt;
+    if (l->fixed) {
+        if (!tc_is_hw_fmt(l->format)) {
+            return 0;
+        }
+        if (l->hw_sw_format != AV_PIX_FMT_NONE && out_sw_fmt != l->hw_sw_format) {
+            return 0;
+        }
+        if (l->hw_frames_data != NULL && f->hw_frames_ctx != NULL) {
+            enum AVHWDeviceType dtype = tc_hw_dev_type_for_fmt(f->format);
+            if (dtype != AV_HWDEVICE_TYPE_CUDA && dtype != AV_HWDEVICE_TYPE_VIDEOTOOLBOX &&
+                (need_scale || need_nv12 || (const void *)f->hw_frames_ctx->data != l->hw_frames_data)) {
+                return 0;
+            }
+        }
+    }
+    if (need_scale || need_nv12) {
+        const char *sname = tc_hw_scale_name(f->format);
+        if (sname == NULL || avfilter_get_by_name(sname) == NULL) {
+            return 0;
+        }
+    }
+    if (need_scale_out != NULL) {
+        *need_scale_out = need_scale;
+    }
+    if (need_nv12_out != NULL) {
+        *need_nv12_out = need_nv12;
+    }
+    return 1;
+}
+
 static int add_source(transcode_t *t, tc_graph_t *g, tc_end_t *in, const AVFilterInOut *to) {
     const tc_stream_t *s = &t->streams[in->stream];
     const tc_source_t *c = &t->sources[s->source];
@@ -1057,7 +1460,12 @@ static int add_source(transcode_t *t, tc_graph_t *g, tc_end_t *in, const AVFilte
     }
     int rc = !av_bprint_is_complete(&args) ? AVERROR(ENOMEM)
              : filter == NULL              ? AVERROR_FILTER_NOT_FOUND
-                                           : avfilter_graph_create_filter(&in->src, filter, NULL, args.str, NULL, g->graph);
+                                           : 0;
+    if (rc >= 0) {
+        in->src = avfilter_graph_alloc_filter(g->graph, filter, NULL);
+        rc = in->src == NULL ? AVERROR(ENOMEM) : put_hw_frames(in);
+        rc = rc < 0 ? rc : avfilter_init_str(in->src, args.str);
+    }
     av_bprint_finalize(&args, NULL);
     rc = rc < 0 ? rc : put_mix(in);
     AVFilterContext *last = in->src;
@@ -1114,7 +1522,8 @@ static void picture_formats(const tc_lane_t *l, AVBPrint *b) {
     }
 #endif
     if (l->format != AV_PIX_FMT_NONE) {
-        av_bprintf(b, "pix_fmts=%s", av_get_pix_fmt_name(l->format));
+        int fmt = tc_is_hw_fmt(l->format) && l->hw_sw_format != AV_PIX_FMT_NONE ? l->hw_sw_format : l->format;
+        av_bprintf(b, "pix_fmts=%s", av_get_pix_fmt_name(fmt));
     } else if (formats != NULL) {
         av_bprintf(b, "pix_fmts=");
         EACH_OF(enum AVPixelFormat, formats, AV_PIX_FMT_NONE, b, "%s", av_get_pix_fmt_name(one))
@@ -1194,12 +1603,62 @@ static int has_filter(const AVFilterGraph *g, const char *name) {
     return 0;
 }
 
-static int add_sink(tc_graph_t *g, int i, const AVFilterInOut *from) {
+static int add_sink(transcode_t *t, tc_graph_t *g, int i, const AVFilterInOut *from) {
     tc_lane_t *l = g->outs[i];
     int video = l->type == AVMEDIA_TYPE_VIDEO, pad = from->pad_idx;
     AVFilterContext *last = from->filter_ctx;
     AVBPrint args;
     int rc = 0;
+    if (video && g->hw_mode) {
+        const AVFrame *in_f = g->ins[0].like;
+        int need_scale = (l->width > 0 && l->width != in_f->width) || (l->height > 0 && l->height != in_f->height);
+        int sw_fmt = g->ins[0].like_sw_fmt;
+        int need_nv12 = (sw_fmt == AV_PIX_FMT_P010 && l->codec->id == AV_CODEC_ID_H264 && in_f->format != AV_PIX_FMT_VIDEOTOOLBOX);
+        if (l->out->pixel_format != NULL && l->out->pixel_format[0] != 0 &&
+            av_get_pix_fmt(l->out->pixel_format) == AV_PIX_FMT_NV12 && sw_fmt != AV_PIX_FMT_NV12 &&
+            in_f->format != AV_PIX_FMT_VIDEOTOOLBOX) {
+            need_nv12 = 1;
+        }
+        g->hw_scale = 0;
+        if (need_scale || need_nv12) {
+            const char *sname = tc_hw_scale_name(in_f->format);
+            const AVFilter *sf = sname != NULL ? avfilter_get_by_name(sname) : NULL;
+            AVFilterContext *sctx = sf != NULL ? avfilter_graph_alloc_filter(g->graph, sf, NULL) : NULL;
+            if (sf == NULL) {
+                rc = AVERROR_FILTER_NOT_FOUND;
+            } else if (sctx == NULL) {
+                rc = AVERROR(ENOMEM);
+            } else {
+                enum AVHWDeviceType dtype = tc_hw_dev_type_for_fmt(in_f->format);
+                sctx->hw_device_ctx = tc_get_hw_device(t, dtype);
+                sctx->extra_hw_frames = TC_PICTURES + 16;
+                char sargs[160];
+                int w = l->width > 0 ? l->width : -2;
+                int h = l->height > 0 ? l->height : -2;
+                if (!need_scale) {
+                    w = in_f->width;
+                    h = in_f->height;
+                }
+                if (in_f->format == AV_PIX_FMT_CUDA) {
+                    snprintf(sargs, sizeof(sargs), "w=%d:h=%d:interp_algo=bicubic%s", w, h, need_nv12 ? ":format=nv12" : "");
+                } else if (in_f->format == AV_PIX_FMT_VAAPI) {
+                    snprintf(sargs, sizeof(sargs), "w=%d:h=%d%s", w, h, need_nv12 ? ":format=nv12" : "");
+                } else {
+                    snprintf(sargs, sizeof(sargs), "w=%d:h=%d", w, h);
+                }
+                rc = avfilter_init_str(sctx, sargs);
+                rc = rc < 0 ? rc : avfilter_link(last, (unsigned)pad, sctx, 0);
+                if (rc >= 0) {
+                    last = sctx;
+                    pad = 0;
+                    g->hw_scale = 1;
+                }
+            }
+        }
+        rc = rc < 0 ? rc : put_filter(g->graph, "buffersink", NULL, &last, &pad);
+        g->sinks[i] = last;
+        return rc;
+    }
     if (video && (l->width > 0 || l->height > 0)) {
         char size[96];
         // A side that is not given goes with the other one, even as most encoders need it.
@@ -1228,6 +1687,14 @@ static int add_sink(tc_graph_t *g, int i, const AVFilterInOut *from) {
 // Remembers what `f` is like, the frame that a graph is built for.
 static int learn_frame(const transcode_t *t, tc_end_t *in, const AVFrame *f) {
     av_frame_unref(in->like);
+    av_buffer_unref(&in->like_hw_frames);
+    in->like_sw_fmt = tc_frame_sw_fmt(f);
+    if (tc_is_hw_frame(f)) {
+        in->like_hw_frames = av_buffer_ref(f->hw_frames_ctx);
+        if (in->like_hw_frames == NULL) {
+            return AVERROR(ENOMEM);
+        }
+    }
     in->like->format = f->format;
     in->like->width = f->width;
     in->like->height = f->height;
@@ -1254,7 +1721,12 @@ static int learn_frame(const transcode_t *t, tc_end_t *in, const AVFrame *f) {
 
 static int is_like(const tc_end_t *in, const AVFrame *f) {
     const AVFrame *l = in->like;
-    if (l->format != f->format) {
+    if (l->format != f->format || in->like_sw_fmt != tc_frame_sw_fmt(f)) {
+        return 0;
+    }
+    const void *in_hw = in->like_hw_frames != NULL ? in->like_hw_frames->data : NULL;
+    const void *f_hw = f->hw_frames_ctx != NULL ? f->hw_frames_ctx->data : NULL;
+    if (in_hw != f_hw) {
         return 0;
     }
     if (f->width == 0) {
@@ -1271,7 +1743,7 @@ static int give_source(transcode_t *t, tc_end_t *in, AVFrame *f) {
     if (in->turned) {
         av_frame_remove_side_data(f, AV_FRAME_DATA_DISPLAYMATRIX);
     }
-    in->bits = (int)(intptr_t)f->opaque;
+    in->bits = ((int)(intptr_t)f->opaque) & 0xff;
     f->opaque = NULL;
     f->pts = av_rescale_q(f->pts, f->time_base, in->like->time_base);
     *frame_ticks(f) = av_rescale_q(*frame_ticks(f), f->time_base, in->like->time_base);
@@ -1279,11 +1751,19 @@ static int give_source(transcode_t *t, tc_end_t *in, AVFrame *f) {
     return HEAR(&t->text, av_buffersrc_add_frame_flags(in->src, f, AV_BUFFERSRC_FLAG_PUSH));
 }
 
-static void fix_lane(tc_lane_t *l, AVFilterContext *sink) {
+static void fix_lane(tc_lane_t *l, AVFilterContext *sink, int fallback_sw_fmt) {
     l->format = av_buffersink_get_format(sink);
     if (l->type == AVMEDIA_TYPE_VIDEO) {
         l->width = av_buffersink_get_w(sink);
         l->height = av_buffersink_get_h(sink);
+        if (tc_is_hw_fmt(l->format)) {
+            AVBufferRef *hwf = av_buffersink_get_hw_frames_ctx(sink);
+            const AVHWFramesContext *hwc = hwf != NULL ? (const AVHWFramesContext *)(const void *)hwf->data : NULL;
+            l->hw_sw_format = hwc != NULL ? hwc->sw_format : fallback_sw_fmt;
+            if (!l->fixed) {
+                l->hw_frames_data = hwf != NULL ? (const void *)hwf->data : NULL;
+            }
+        }
 #if LIBAVFILTER_VERSION_MAJOR >= 10
         l->matrix = av_buffersink_get_colorspace(sink);
         l->range = av_buffersink_get_color_range(sink);
@@ -1307,6 +1787,8 @@ static void fix_lane(tc_lane_t *l, AVFilterContext *sink) {
 static int32_t build_graph(transcode_t *t, tc_graph_t *g) {
     AVFilterInOut *ins = NULL, *outs = NULL;
     avfilter_graph_free(&g->graph);
+    g->hw_mode = g->n_ins == 1 && g->ins[0].like_hw_frames != NULL && !g->hw_failed;
+    g->hw_scale = 0;
     g->graph = avfilter_graph_alloc();
     if (g->graph == NULL) {
         return PION_FFMPEG_E_NOMEM;
@@ -1322,13 +1804,28 @@ static int32_t build_graph(transcode_t *t, tc_graph_t *g) {
     }
     i = 0;
     for (const AVFilterInOut *one = outs; st == 0 && rc >= 0 && one != NULL; one = one->next) {
-        rc = add_sink(g, i++, one);
+        rc = add_sink(t, g, i++, one);
     }
     avfilter_inout_free(&ins);
     avfilter_inout_free(&outs);
     st = st != 0 ? st : rc < 0 ? status_of(rc) : configure_graph(g->graph);
     if (st != 0) {
+        // If GPU filter graph setup failed (e.g. unsupported format/driver), download to CPU RAM and rebuild in software.
+        if (g->hw_mode && g->n_ins == 1 && g->ins[0].held != NULL) {
+            g->hw_failed = 1;
+            g->hw_mode = 0;
+            g->hw_scale = 0;
+            int drc = tc_download_frame(g->ins[0].held);
+            if (drc >= 0 && learn_frame(t, &g->ins[0], g->ins[0].held) >= 0) {
+                return build_graph(t, g);
+            }
+        }
         return st;
+    }
+    if (g->hw_mode && g->hw_scale) {
+        pion_ffmpeg_lock(&t->lock);
+        t->hw_scale = 1;
+        pion_ffmpeg_unlock(&t->lock);
     }
     g->plain = 1;
     for (unsigned k = 0; k < g->graph->nb_filters; k++) {
@@ -1341,7 +1838,7 @@ static int32_t build_graph(transcode_t *t, tc_graph_t *g) {
         }
     }
     for (i = 0; i < g->n_outs; i++) {
-        fix_lane(g->outs[i], g->sinks[i]);
+        fix_lane(g->outs[i], g->sinks[i], g->n_ins > 0 ? g->ins[0].like_sw_fmt : AV_PIX_FMT_NONE);
     }
     for (i = 0; i < g->n_ins && rc >= 0; i++) {
         tc_end_t *in = &g->ins[i];
@@ -1631,6 +2128,13 @@ static int32_t feed_end(transcode_t *t, tc_graph_t *g, tc_end_t *in, const AVFra
     if (f == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
+    if (tc_is_hw_frame(f) && !tc_graph_can_stay_hw(t, g, in, f, NULL, NULL)) {
+        rc = tc_download_frame(f);
+        if (rc < 0) {
+            av_frame_free(&f);
+            return status_of(rc);
+        }
+    }
     int changed = !in->known || !is_like(in, f);
     if (changed && g->graph != NULL) { // what went in before comes out first
         int32_t st = 0;
@@ -1782,6 +2286,7 @@ static void filter_thread(transcode_t *t) {
     t->filter_ended = 1;
     t->status = st == 1 ? AVERROR_EXIT : st; // 1: somebody ended it before its time
     t->why = t_why;
+    t->bsf = t_bsf;
     pion_ffmpeg_cond_broadcast(&t->cond);
     pion_ffmpeg_unlock(&t->lock);
 }
@@ -1849,11 +2354,15 @@ static int32_t tc_encode(tc_lane_t *l, AVFrame *f) {
         if (f->sample_aspect_ratio.num != 0) {
             c->sample_aspect_ratio = f->sample_aspect_ratio;
         }
-        if (l->surface != NULL) {
+        if (f->hw_frames_ctx == NULL && c->hw_frames_ctx != NULL) {
+            if (l->surface == NULL && (l->surface = av_frame_alloc()) == NULL) {
+                return PION_FFMPEG_E_NOMEM;
+            }
             int rc = av_hwframe_get_buffer(c->hw_frames_ctx, l->surface, 0);
             rc = rc < 0 ? rc : av_hwframe_transfer_data(l->surface, f, 0);
             rc = rc < 0 ? rc : av_frame_copy_props(l->surface, f);
             if (rc < 0) {
+                av_frame_unref(l->surface);
                 return status_of(rc);
             }
             f = l->surface;
@@ -2000,7 +2509,8 @@ static int32_t open_lane(tc_lane_t *l, const AVFrame *f, int bits) {
         rc = rc < 0 ? rc : av_channel_layout_copy(&c->ch_layout, &f->ch_layout);
         c->bits_per_raw_sample = FFMIN(bits, av_get_bytes_per_sample(c->sample_fmt) * 8);
     } else {
-        const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
+        int desc_fmt = tc_is_hw_frame(f) ? tc_frame_sw_fmt(f) : f->format;
+        const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(desc_fmt);
         int top = 0, laced = is_interlaced(f, &top) || (c->flags & (AV_CODEC_FLAG_INTERLACED_DCT | AV_CODEC_FLAG_INTERLACED_ME)) != 0;
         AVRational fps = l->fps.num > 0 ? l->fps : (AVRational){25, 1};
         c->framerate = e->st->avg_frame_rate = l->fps;
@@ -2030,7 +2540,13 @@ static int32_t open_lane(tc_lane_t *l, const AVFrame *f, int bits) {
         c->field_order = !laced                             ? AV_FIELD_PROGRESSIVE
                          : l->codec->id == AV_CODEC_ID_MJPEG ? (top ? AV_FIELD_TT : AV_FIELD_BB)
                                                              : (top ? AV_FIELD_TB : AV_FIELD_BT);
-        if (l->hw != NULL && rc >= 0) {
+        if (tc_is_hw_frame(f) && rc >= 0) {
+            c->hw_frames_ctx = av_buffer_ref(f->hw_frames_ctx);
+            if (c->hw_frames_ctx == NULL) {
+                return PION_FFMPEG_E_NOMEM;
+            }
+            l->hw_zero_copy = 1;
+        } else if (l->hw != NULL && rc >= 0) {
             int32_t st = use_device(o->w, c, l->hw);
             l->surface = o->w->surface;
             o->w->surface = NULL;
@@ -2062,6 +2578,14 @@ static int32_t open_lane(tc_lane_t *l, const AVFrame *f, int bits) {
     }
     st = st == 0 ? open_encoder(o->w->fmt->oformat, e, l->codec, "", more) : st;
     av_dict_free(&more);
+    if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO && (l->hw_zero_copy || l->hw != NULL || tc_encoder_is_hw(l->codec))) {
+        pion_ffmpeg_lock(&o->t->lock);
+        o->t->hw_encode = 1;
+        if (l->hw_zero_copy) {
+            o->t->hw_zero_copy = 1;
+        }
+        pion_ffmpeg_unlock(&o->t->lock);
+    }
     if (st == 0 && (f->color_trc == AVCOL_TRC_SMPTE2084 || f->color_trc == AVCOL_TRC_ARIB_STD_B67)) {
         int64_t light[PION_FFMPEG_LIGHT_CELLS] = {0};
         if (l->from >= 0) {
@@ -2575,6 +3099,7 @@ static int32_t tc_step_one(transcode_t *t, int64_t until) {
         st = !is_all_there(t) ? AVERROR(EAGAIN) : t->status != 0 ? t->status : t->copying > 0 ? t->lost : 0;
         if (is_all_there(t)) {
             t_why = t->status != 0 ? t->why : t->lost_why;
+            t_bsf = t->status != 0 ? t->bsf : t->lost_bsf;
         }
         st = t->cut != 0 && (st == 0 || st == PION_FFMPEG_E_EMPTY) ? TC_CUT : st;
     }
@@ -2661,6 +3186,7 @@ static void transcode_free(transcode_t *t) {
         for (int k = 0; k < g->n_ins; k++) {
             av_frame_free(&g->ins[k].held);
             av_frame_free(&g->ins[k].like);
+            av_buffer_unref(&g->ins[k].like_hw_frames);
         }
         free(g->ins);
         free(g->outs);
@@ -2674,8 +3200,12 @@ static void transcode_free(transcode_t *t) {
     }
     for (int i = 0; i < t->n_streams; i++) {
         free(t->streams[i].packets.at);
+        hw_keep_destroy(&t->streams[i].hw_keep);
     }
     free(t->streams);
+    for (int i = 0; i < (int)COUNT(t->hw_devs); i++) {
+        av_buffer_unref(&t->hw_devs[i]);
+    }
     for (int i = 0; i < t->n_sources; i++) {
         free(t->sources[i].mem);
         free(t->sources[i].early.at);
@@ -2692,6 +3222,20 @@ static void transcode_free(transcode_t *t) {
     free(t);
 }
 
+static int32_t tc_open_decoder(transcode_t *t, tc_stream_t *s) {
+    int want_hw = s->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && t->sources[s->source].hardware;
+    if (want_hw) {
+        int32_t st = new_decoder_with(t->sources[s->source].r, s->st, 1, tc_get_hw_device, t, &s->ctx, NULL);
+        if (st == 0) {
+            s->hw_active = s->ctx->hw_device_ctx != NULL;
+            return 0;
+        }
+        avcodec_free_context(&s->ctx);
+    }
+    s->hw_active = 0;
+    return new_decoder(t->sources[s->source].r, s->st, 0, &s->ctx, NULL);
+}
+
 // The stream `index` of a source for whoever asks for it, with a decoder if they need one: its number in `t->streams`, or
 // an error.
 static int32_t use_stream(transcode_t *t, int source, int index, int decoded) {
@@ -2700,7 +3244,7 @@ static int32_t use_stream(transcode_t *t, int source, int index, int decoded) {
         if (s->source == source && s->st->index == index) {
             int32_t st = 0;
             if (decoded && s->ctx == NULL) {
-                st = new_decoder(t->sources[source].r, s->st, 0, &s->ctx, NULL);
+                st = tc_open_decoder(t, s);
                 s->ended = s->over = 0;
             }
             return st != 0 ? st : i;
@@ -2718,7 +3262,7 @@ static int32_t use_stream(transcode_t *t, int source, int index, int decoded) {
     s->dts = s->next_dts = s->last_pts = s->resample = s->end_pts = AV_NOPTS_VALUE;
     s->tick = (AVRational){1, 1};
     s->ended = s->over = !decoded;
-    int32_t st = decoded ? new_decoder(t->sources[source].r, s->st, 0, &s->ctx, NULL) : 0;
+    int32_t st = decoded ? tc_open_decoder(t, s) : 0;
     if (st != 0) {
         avcodec_free_context(&s->ctx);
         return st;
@@ -3174,6 +3718,7 @@ static tc_lane_t *new_lane(tc_output_t *o, enum AVMediaType type, int from) {
     l->type = type;
     l->from = from;
     l->format = -1;
+    l->hw_sw_format = -1;
     l->matrix = AVCOL_SPC_UNSPECIFIED;
     l->range = AVCOL_RANGE_UNSPECIFIED;
     l->fps = (AVRational){0, 1};
@@ -3608,6 +4153,43 @@ static int start_thread(pthread_t *at, void *(*run)(void *), transcode_t *t) {
 }
 #endif
 
+static void tc_size_hw_pools(transcode_t *t) {
+    for (int i = 0; i < t->n_streams; i++) {
+        tc_stream_t *s = &t->streams[i];
+        if (!s->hw_active || s->ctx == NULL || s->ctx->hw_device_ctx == NULL) {
+            continue;
+        }
+        // CUDA and VideoToolbox allocate output frames dynamically; inflating extra_hw_frames on CUDA
+        // pushes CUVID ulNumDecodeSurfaces past NVDEC's 32-surface hard limit on high-ref streams.
+        // Fixed-pool backends (VAAPI, QSV, D3D11VA, Vulkan) need room for queued + encoder-held frames.
+        enum AVHWDeviceType dtype = ((AVHWDeviceContext *)s->ctx->hw_device_ctx->data)->type;
+        if (dtype == AV_HWDEVICE_TYPE_CUDA || dtype == AV_HWDEVICE_TYPE_VIDEOTOOLBOX) {
+            continue;
+        }
+        int outs = 0;
+        for (int g = 0; g < t->n_graphs; g++) {
+            int uses = 0;
+            for (int k = 0; k < t->graphs[g].n_ins; k++) {
+                if (t->graphs[g].ins[k].stream == i) {
+                    uses = 1;
+                    break;
+                }
+            }
+            if (uses) {
+                outs += t->graphs[g].n_outs;
+            }
+        }
+        if (outs < 1) {
+            outs = 1;
+        }
+        // Decoder queue (TC_PICTURES=8) + pre-encode queue + encoder hold per output.
+        int want = TC_PICTURES + (TC_PICTURES + 4) * outs;
+        if (s->ctx->extra_hw_frames < want) {
+            s->ctx->extra_hw_frames = want;
+        }
+    }
+}
+
 static int32_t transcode_start(transcode_t *t, int n_files) {
     AVFilterInOut *outs = NULL;
     const char *graph = t->names;
@@ -3632,6 +4214,7 @@ static int32_t transcode_start(transcode_t *t, int n_files) {
     }
     st = st == 0 ? seek_sources(t) : st;
     count_copies(t);
+    tc_size_hw_pools(t);
     if (st == 0 && start_thread(&t->threads_at[0], read_main, t)) {
         t->running = 1;
         t->running += start_thread(&t->threads_at[1], filter_main, t);
@@ -4075,6 +4658,44 @@ static int64_t give_drawn(int64_t h, int64_t (*give)(const lost_text_t *l, uint8
 int64_t pion_ffmpeg_transcode_missing(int64_t h, uint8_t **out) { return give_drawn(h, give_lost, out); }
 int64_t pion_ffmpeg_transcode_fonts(int64_t h, uint8_t **out) { return give_drawn(h, give_used, out); }
 
+int32_t pion_ffmpeg_transcode_set_hardware(int64_t h, int32_t index, int32_t hardware) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_TRANSCODE);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    transcode_t *t = s->obj;
+    int32_t st = t->started || t->over ? PION_FFMPEG_E_STATE : 0;
+    if (st == 0) {
+        int i = index < 0 ? t->n_sources - 1 : index;
+        if (i < 0 || i >= t->n_sources || (hardware != 0 && hardware != 1)) {
+            st = PION_FFMPEG_E_BAD_ARG;
+        } else {
+            t->sources[i].hardware = hardware;
+        }
+    }
+    release(s);
+    return st;
+}
+
+int32_t pion_ffmpeg_transcode_hardware(int64_t h, int64_t *info) {
+    if (info == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    memset(info, 0, 4 * sizeof(*info));
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_TRANSCODE);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    transcode_t *t = s->obj;
+    pion_ffmpeg_lock(&t->lock);
+    info[0] = t->hw_decode;
+    info[1] = t->hw_scale;
+    info[2] = t->hw_encode;
+    info[3] = t->hw_zero_copy;
+    pion_ffmpeg_unlock(&t->lock);
+    release(s);
+    return 0;
+}
 int32_t pion_ffmpeg_transcode_close(int64_t h) {
     int32_t rc = 0;
     pion_ffmpeg_slot_t *s = pin(h, PION_FFMPEG_SLOT_TRANSCODE);

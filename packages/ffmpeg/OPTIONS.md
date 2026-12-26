@@ -169,12 +169,12 @@ The lines are pieces of [one program](e2e/options/src/main.pion), each with its 
 
 | Option | What it does | With this package | State |
 | --- | --- | --- | --- |
-| `-hwaccel` | Decodes on the graphics card | Only a `Reader` does, by `hardware: ffmpeg::Hardware::Auto` in [`ReadOptions`](API.md#readoptions); `transcode` decodes on the processor | not yet (worth it) |
+| `-hwaccel` | Decodes on the graphics card | `hardware: ffmpeg::Hardware::Auto` in [`ReadOptions`](API.md#readoptions), [`Clip`](API.md#clip), or [`transcode`](API.md#transcode) | yes |
 | `-hwaccels` | Lists the kinds that this FFmpeg knows | `ffmpeg::hwaccels()` | yes, compared |
 | `-hwaccel_device` | Which card decodes | The system's first one | not yet (not planned) |
-| `-hwaccel_output_format` | Leaves the pictures in the card's memory | Only a `Reader` does, on macOS and iOS, for a program that shows them: `surfaces` in [`ReadOptions`](API.md#readoptions) and [`Reader::read_decoded`](API.md#readerread_decoded). Otherwise each picture comes back to the program's memory | not yet (worth it) |
-| `-init_hw_device` | Opens a card for decoders, filters and encoders to share | Each opens the first one for itself; no filter runs on a card | not yet (worth it) |
-| `-filter_hw_device` | Which of them the filters use | As `-init_hw_device` | not yet (worth it) |
+| `-hwaccel_output_format` | Leaves the pictures in the card's memory | For display: `surfaces` in [`ReadOptions`](API.md#readoptions) and [`Reader::read_decoded`](API.md#readerread_decoded) (macOS, iOS). For transcoding: `hardware: ffmpeg::Hardware::Auto` on [`Clip`](API.md#clip) or [`transcode`](API.md#transcode) keeps pictures in GPU memory automatically when decoder and encoder share a device and no user filter or colour conversion intervenes; [`Transcoder::hardware`](API.md#transcoderhardware) reports `decode`, `scale`, `encode` and `zero_copy` | yes |
+| `-init_hw_device` | Opens a card for decoders, filters and encoders to share | Shared automatically on the default card within a [`Transcoder`](API.md#transcoder) when `hardware: ffmpeg::Hardware::Auto` is set (uses the default card; cannot select which card) | yes |
+| `-filter_hw_device` | Which of them the filters use | As `-init_hw_device`: scaling stays on the card (`scale_cuda`, `scale_vaapi`) when colours match; user filters download to memory | yes |
 | `-vaapi_device` | Which card VAAPI uses | The system's first one | not yet (not planned) |
 | `-qsv_device` | Which card Quick Sync uses | The system's first one | not yet (not planned) |
 

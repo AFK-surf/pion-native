@@ -40,7 +40,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `Filter`: [`open`](#filteropen), [`output`](#filteroutput-1), [`send`](#filtersend), [`end`](#filterend), [`receive`](#filterreceive), [`receive_any`](#filterreceive_any), [`close_output`](#filterclose_output), [`notes`](#filternotes), [`note`](#filternote), [`missing_text`](#filtermissing_text), [`fonts`](#filterfonts), [`close`](#filterclose)
 
 - **[Copying without encoding, and subtitles as text](#copying-without-encoding-and-subtitles-as-text)**
-  - Types: [`Source`](#source), [`Clip`](#clip), [`Track`](#track), [`Streams`](#streams), [`CopyProgress`](#copyprogress), [`Remuxer`](#remuxer)
+  - Types: [`Source`](#source), [`Clip`](#clip), [`TranscodeHardware`](#transcodehardware), [`Track`](#track), [`Streams`](#streams), [`CopyProgress`](#copyprogress), [`Remuxer`](#remuxer)
   - Functions: [`clip`](#clip-1), [`track`](#track-1), [`remux`](#remux), [`read_subtitles`](#read_subtitles), [`write_subtitles`](#write_subtitles), [`keyframes`](#keyframes), [`keyframe_before`](#keyframe_before)
   - `Remuxer`: [`create`](#remuxercreate), [`starts`](#remuxerstarts), [`streams`](#remuxerstreams), [`step`](#remuxerstep), [`close`](#remuxerclose)
 
@@ -81,7 +81,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
 - **[From films to films](#from-films-to-films)**
   - Types: [`Output`](#output), [`Transcoder`](#transcoder)
   - Functions: [`output`](#output-1), [`transcode`](#transcode), [`measure`](#measure)
-  - `Transcoder`: [`open`](#transcoderopen), [`open_url`](#transcoderopen_url), [`measure`](#transcodermeasure), [`step`](#transcoderstep), [`stop`](#transcoderstop), [`missing_text`](#transcodermissing_text), [`fonts`](#transcoderfonts), [`close`](#transcoderclose), [`run`](#transcoderrun)
+  - `Transcoder`: [`open`](#transcoderopen), [`open_url`](#transcoderopen_url), [`measure`](#transcodermeasure), [`step`](#transcoderstep), [`stop`](#transcoderstop), [`missing_text`](#transcodermissing_text), [`fonts`](#transcoderfonts), [`hardware`](#transcoderhardware), [`close`](#transcoderclose), [`run`](#transcoderrun)
 
 - **[Pictures that stay in the video hardware's memory](#pictures-that-stay-in-the-video-hardwares-memory)**
   - Types: [`Decoded`](#decoded), [`Surface`](#surface), [`PixelBuffer`](#pixelbuffer)
@@ -2216,6 +2216,9 @@ pub struct Clip {
   pub hide_before_start : Bool
   /// What the program says of the input: `raw_video`, `raw_audio` or `input`. `None`: FFmpeg finds out.
   pub input : Option[Input]
+  /// Whether `Transcoder` may decode this clip on video hardware (and stay in GPU memory when scaling and encoding on
+  /// the same device). Ignored by `Remuxer`, which never decodes. Default: `Hardware::Off`.
+  pub hardware : Hardware
 }
 ```
 
@@ -2228,6 +2231,23 @@ pub fn clip(path : String) -> Clip
 ```
 
 The whole file at `path`.
+
+### `TranscodeHardware`
+
+```pion
+pub val struct TranscodeHardware {
+  /// At least one video stream decoded on hardware.
+  pub decode : Bool
+  /// At least one video stream scaled on hardware (`scale_cuda`, `scale_vaapi`; macOS downloads to CPU memory for scaling).
+  pub scale : Bool
+  /// At least one video stream encoded on hardware.
+  pub encode : Bool
+  /// Frames went from hardware decode to hardware encode without copying through main memory.
+  pub zero_copy : Bool
+}
+```
+
+Which stages of a `Transcoder` ran on video hardware.
 
 ### `Track`
 
@@ -3148,6 +3168,7 @@ pub fn Transcoder::open_url(
   files : Array[String] = [],
   threads : Int = 0,
   input : Option[Input] = None,
+  hardware : Hardware = Hardware::Off,
 ) -> Result[Transcoder, FfmpegError]
 ```
 
@@ -3210,6 +3231,14 @@ pub fn Transcoder::fonts(self : Transcoder) -> Result[Array[FontUsed], FfmpegErr
 
 Which fonts the subtitles are drawn with so far, as `Filter::fonts`. From any thread, before `close`.
 
+### `Transcoder::hardware`
+
+```pion
+pub fn Transcoder::hardware(self : Transcoder) -> Result[TranscodeHardware, FfmpegError]
+```
+
+Reports which stages (decode, scale, encode, zero-copy) used video hardware so far. Call before `close`.
+
 ### `Transcoder::close`
 
 ```pion
@@ -3240,6 +3269,7 @@ pub fn transcode(
   start_us : Int64 = 0L,
   end_us : Option[Int64] = None,
   files : Array[String] = [],
+  hardware : Hardware = Hardware::Off,
 ) -> Result[Unit, FfmpegError]
 ```
 
@@ -3256,6 +3286,7 @@ pub fn measure(
   start_us : Int64 = 0L,
   end_us : Option[Int64] = None,
   files : Array[String] = [],
+  hardware : Hardware = Hardware::Off,
 ) -> Result[Unit, FfmpegError]
 ```
 

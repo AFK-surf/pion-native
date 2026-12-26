@@ -775,6 +775,11 @@ int32_t pion_ffmpeg_transcode_stop(int64_t h);
 // thread until it is closed. `drawtext` is looked up when a graph is built. Without any font at all `step` fails with E_NO_FONT.
 int64_t pion_ffmpeg_transcode_missing(int64_t h, uint8_t **out);
 int64_t pion_ffmpeg_transcode_fonts(int64_t h, uint8_t **out);
+// Enables hardware-accelerated decoding (and zero-copy GPU scaling/encoding when compatible) for input `index`
+// (`-1` = the input added last). `hardware`: 0 = off, 1 = auto (falls back to CPU silently).
+int32_t pion_ffmpeg_transcode_set_hardware(int64_t h, int32_t index, int32_t hardware);
+// Reports which stages of a transcoder used hardware acceleration: info[4] = {decode, scale, encode, zero_copy} (0 or 1).
+int32_t pion_ffmpeg_transcode_hardware(int64_t h, int64_t *info);
 // Ends a step that runs on another thread at its next frame. Removes the temporary files unless complete.
 int32_t pion_ffmpeg_transcode_close(int64_t h);
 

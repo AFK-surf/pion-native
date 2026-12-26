@@ -113,9 +113,9 @@ void pion_rc_inc(void *o);
 void pion_rc_dec(void *o);
 void pion_enter_mt(void) {}
 void pion_rc_freeze(void *o) { (void)o; }
-void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *)) { /* a handle, or a channel */
+void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *)) { /* a handle, a `Future`, or a channel */
   made *m = calloc(1, sizeof *m + size);
-  CHECK(m && (tag == 8 || (size == 8 && tag == 4)));
+  CHECK(m && (tag == 8 || ((size == 8 || size == 32) && tag == 4)));
   *m = (made){.drop = drop, .refs = 1};
   pthread_mutex_lock(&g_made_lock);
   m->next = g_made;
@@ -185,6 +185,7 @@ typedef struct {
   int64_t got[4];
   _Atomic int step;
 } job;
+int64_t pion_aio_test_task(int64_t io);
 static void *job_main(void *p) {
   job *j = p;
   pion_aio_task_begin(j->id);
@@ -197,7 +198,7 @@ static void go(job *j, int64_t io, void (*f)(void *), int64_t a, int64_t b) {
   j->f = f;
   j->a = a;
   j->b = b;
-  j->id = pion_aio_task_new(io);
+  j->id = pion_aio_test_task(io);
   CHECK(j->id > 0);
   CHECK(!pthread_create(&j->t, NULL, job_main, j));
 }
@@ -1180,9 +1181,10 @@ static void test_close_own(void) {
   IS(pion_aio_shutdown(other), 0);
 }
 /* ---- Threads for tasks ---- */
-typedef struct { _Atomic int64_t task; _Atomic int ran; int64_t io; } work;
+typedef struct { _Atomic int64_t task; _Atomic int ran, go; int64_t io; } work;
 static void work_run(void *p) {
   work *w = p;
+  while (!w->go) nap(1);
   w->ran++;
   IS(pion_aio_check(w->io), w->ran == 1 ? PION_AIO_E_CANCELED : 0); /* it is that task; see `test_start` */
   pion_aio_task_end();
@@ -1197,21 +1199,84 @@ static void test_start(int64_t io) {
   for (int left = 0; left < 4; left++) {
     pion_aio_test_threads_left(left);
     for (int i = 0; i < 100; i++) {
-      int64_t t = pion_aio_task_new(io);
-      CHECK(t > 0);
-      pion_aio_task_cancel(t);
       w.ran = 0;
-      IS(pion_aio_task_start(t, (void *)(uintptr_t)work_run, &cell, 0), i < left ? 0 : -EAGAIN);
-      while (i < left && pion_aio_is_open(t)) nap(1);
+      w.go = 0;
+      int64_t t = pion_aio_task_start(io, (void *)(uintptr_t)work_run, &cell, NULL, 0);
+      if (i >= left) IS(t, -EAGAIN);
+      else {
+        CHECK(t > 0);
+        pion_aio_task_cancel(t);
+        w.go = 1;
+        while (pion_aio_is_open(t)) nap(1);
+      }
       IS(w.ran, i < left);
-      IS(pion_aio_is_open(t), 0);
-      IS(pion_aio_task_start(t, (void *)(uintptr_t)work_run, &cell, 0), PION_AIO_E_CLOSED);
     }
   }
   pion_aio_test_threads_left(-1);
   pion_aio_group_exit();
   IS(g_held, 0);
   IS(pion_aio_test_open_handles(), handles);
+}
+/* What a task returned is there for everybody who waited for its end, whatever they are, and goes with the last `Future`. */
+static _Atomic int g_gone;
+static void gone(void *o) { (void)o; g_gone++; }
+typedef struct { int64_t io, id; _Atomic int go; void *place[2]; } returns;
+static void returns_run(void *p) {
+  returns *r = p;
+  while (!r->go) IS(pion_aio_sleep(r->io, 1), 0);
+  r->place[1] = pion_alloc(8, 4, gone);
+}
+typedef struct { returns *of; _Atomic int saw; } awaits;
+static void awaits_run(void *p) {
+  awaits *a = p;
+  pion_aio_task_wait(a->of->id);
+  a->saw = ((void **)a->of->place[0])[1] == a->of->place[1] && a->of->place[1] ? 1 : -1;
+}
+static void *awaits_main(void *p) { awaits_run(p); return NULL; }
+static void *awaits_elsewhere(void *p) { /* as a task of another Io */
+  void *cell = p;
+  int64_t io = pion_aio_open(g_mode, 4);
+  IS(pion_aio_group_enter(io), 0);
+  CHECK(pion_aio_task_start(io, (void *)(uintptr_t)awaits_run, &cell, NULL, 0) > 0);
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(io), 0);
+  return NULL;
+}
+static void test_future(int64_t io) {
+  for (int round = 0; round < 6; round++) {
+    returns r = {.io = io};
+    awaits a[8];
+    void *cell = &r;
+    pthread_t t[4];
+    int early = round & 1;
+    g_gone = 0;
+    IS(pion_aio_group_enter(io), 0);
+    r.id = pion_aio_task_start(io, (void *)(uintptr_t)returns_run, &cell, r.place, 0);
+    CHECK(r.id > 0);
+    void *f = r.place[0];
+    IS(*(int64_t *)f, r.id);
+    if (early) { r.go = 1; pion_aio_task_wait(r.id); }
+    for (int i = 0; i < 8; i++) a[i] = (awaits){.of = &r};
+    for (int i = 0; i < 4; i++) CHECK(!pthread_create(&t[i], NULL, i & 1 ? awaits_elsewhere : awaits_main, &a[i]));
+    for (int i = 4; i < 8; i++) {
+      cell = &a[i];
+      CHECK(pion_aio_task_start(io, (void *)(uintptr_t)awaits_run, &cell, NULL, 0) > 0);
+    }
+    for (int i = 0; i < 10; i++) IS(pion_aio_sleep(io, 1), 0);
+    if (!early) for (int i = 0; i < 8; i++) IS(a[i].saw, 0);
+    r.go = 1;
+    pion_aio_task_wait(r.id);
+    CHECK(((void **)f)[1] == r.place[1]);
+    pion_aio_group_exit();
+    for (int i = 0; i < 4; i++) CHECK(!pthread_join(t[i], NULL));
+    for (int i = 0; i < 8; i++) IS(a[i].saw, 1);
+    pion_aio_task_wait(r.id); /* long over */
+    pion_rc_dec(r.place[1]);
+    IS(g_gone, 0); /* the `Future` has it */
+    pion_rc_dec(f);
+    IS(g_gone, 1);
+  }
+  IS(g_held, 0);
 }
 /* With no handle left a client is not taken and dropped: it waits, and is let in once there is one. */
 static void test_full(int64_t io) {
@@ -1293,7 +1358,7 @@ static void test_next_task(int64_t io) {
   CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 3000, 0) > 0);
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i < 2; i++) {
-    int64_t id = pion_aio_task_new(io);
+    int64_t id = pion_aio_test_task(io);
     CHECK(id > 0);
     CHECK(!pthread_create(&t, NULL, cancel_soon, &id));
     pion_aio_task_begin(id);
@@ -1423,10 +1488,10 @@ static void *late_sender(void *p) {
 static void test_tasks(int64_t io, int64_t l) {
   int raw;
   job j[4] = {{0}};
-  IS(pion_aio_task_new(io), PION_AIO_E_INVALID); /* outside of a group */
+  IS(pion_aio_test_task(io), PION_AIO_E_INVALID); /* outside of a group */
   IS(pion_aio_group_enter(io), 0);
   if (g_mode == PION_AIO_SINGLE) {
-    IS(pion_aio_task_new(io), PION_AIO_E_NO_CONCURRENCY);
+    IS(pion_aio_test_task(io), PION_AIO_E_NO_CONCURRENCY);
     pion_aio_group_exit();
     return;
   }
@@ -1499,7 +1564,7 @@ static void test_shutdown(void) {
   if (g_mode != PION_AIO_SINGLE) {
     done_with(&j);
     CHECK(j.got[0] == PION_AIO_E_CANCELED && j.got[1] == PION_AIO_E_CLOSED);
-    IS(pion_aio_task_new(io), PION_AIO_E_CLOSED);
+    IS(pion_aio_test_task(io), PION_AIO_E_CLOSED);
     pion_aio_group_exit();
   }
   pion_aio_batch_close(b);
@@ -3015,6 +3080,7 @@ static void test_backend(int mode, const char *name) {
   RUN(test_six(io));
   RUN(test_direct_write(io));
   if (mode != PION_AIO_SINGLE && mode != PION_AIO_FIBERS) RUN(test_start(io));
+  if (mode != PION_AIO_SINGLE) RUN(test_future(io));
   IS(pion_aio_shutdown(io), 0);
   RUN(test_shutdown());
   RUN(test_close_own());

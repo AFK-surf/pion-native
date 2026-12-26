@@ -12,10 +12,9 @@ extern "C" fn pion_aio_shutdown(io : Int64) -> Int
 extern "C" fn pion_aio_group_enter(io : Int64) -> Int
 extern "C" fn pion_aio_group_exit() -> Unit
 extern "C" fn pion_aio_group_cancel(io : Int64) -> Int
-extern "C" fn pion_aio_task_new(io : Int64) -> Int64
-extern "C" fn pion_aio_task_start(task : Int64, run : Ptr, cell : Ptr, waits : Int) -> Int
+extern "C" fn pion_aio_task_start(io : Int64, run : Ptr, cell : Ptr, place : Ptr, waits : Int) -> Int64
 extern "C" fn pion_aio_task_run(f : () -> Unit) -> Unit { f() }
-extern "C" fn pion_aio_task_end() -> Unit
+extern "C" fn pion_aio_task_wait(task : Int64) -> Unit
 extern "C" fn pion_aio_task_cancel(task : Int64) -> Unit
 extern "C" fn pion_aio_check(io : Int64) -> Int
 extern "C" fn pion_aio_doze(io : Int64) -> Int64
@@ -290,9 +289,9 @@ pub fn Io::shutdown(self : Io) -> Result[Unit, IoError] {
 
 /// What a task will return.
 pub struct Future[T] {
-  priv slot : Mutex[Option[T]]
-  priv over : Channel[Unit]
   priv task : Int64
+  priv made : Option[Future[T]]
+  priv value : Option[T]
 }
 
 /// Runs `body`, then waits for every task started in it. Hand `g` to functions as it is.
@@ -312,21 +311,22 @@ pub fn Io::group[R](self : Io, body : (Option[Scope]) -> R) -> R {
   }
 }
 
-/// Runs `work` as that task, on a thread of its own. The C side starts it: `spawn` ends the program when the system has no
-/// thread left, and a service has to live on. An error: `work` did not run, and the task is over. `waits`: the caller does
+/// Runs `f` as a task of the innermost group, on a thread of its own. The C side starts and ends it: `spawn` ends the program
+/// when the system has no thread left, and a service has to live on. An error: `f` did not run. `waits`: the caller does
 /// nothing before it waits for it, so no other thread has to hear of it.
-fn start(task : Int64, move work : () -> Unit, over : Channel[Unit], waits~ : Bool = false) -> Int {
+fn start[T](io : Int64, move f : () -> T, waits : Bool) -> Result[Future[T], IoError] {
+  // C puts the task's own `Future` first (and so knows the order of its fields); what `f` returned comes second, and the task's then holds it.
+  let place : Array[Option[Future[T]]] = [None, None]
   // C takes no closure, only the address of a place that holds one.
   let cell : Array[() -> Unit] = [
-    fn() -> Unit {
-      work()
-      unsafe { pion_aio_task_end() }
-      over.close()
-    },
+    fn() -> Unit { place[1] = Some(Future::{ task: 0L, made: None, value: Some((move f)()) }) },
   ]
-  let r = unsafe { pion_aio_task_start(task, c_fn_ptr(pion_aio_task_run), array_data_ptr(cell), if waits { 1 } else { 0 }) }
+  let r = unsafe {
+    pion_aio_task_start(io, c_fn_ptr(pion_aio_task_run), array_data_ptr(cell), array_data_ptr(place), if waits { 1 } else { 0 })
+  }
   let _ = cell.length()
-  r
+  let _ = handle(r)?
+  Ok(taken(place[0]))
 }
 
 /// Runs `f` side by side with the caller, or refuses with `NoConcurrency`.
@@ -342,37 +342,29 @@ pub fn Io::concurrent[T : Send](
 fn Io::beside[T : Send](self : Io, g : Option[Scope], waits : Bool, move f : () -> T) -> Result[Future[T], IoError] {
   match g {
     None => Err(NoConcurrency)
-    Some(_) => {
-      let task = handle(unsafe { pion_aio_task_new(self.h) })?
-      let slot : Mutex[Option[T]] = Mutex::new(None)
-      let over : Channel[Unit] = Channel::new(1)
-      nothing(start(task, fn() -> Unit { slot.set(Some((move f)())) }, over, waits~))?
-      Ok(Future::{ slot: slot, over: over, task: task })
-    }
+    Some(_) => start(self.h, f, waits)
   }
 }
 
 /// May run `f` before it returns, or side by side: for work that may wait for the caller, use `concurrent`.
 pub fn Io::async[T : Send](self : Io, g : Option[Scope], move f : () -> T) -> Future[T] {
-  let task = match g {
-    Some(_) => unsafe { pion_aio_task_new(self.h) }
-    None => 0L
+  match self.beside(g, false, f) {
+    Ok(t) => t
+    Err(_) => Future::{ task: 0L, made: None, value: Some((move f)()) }
   }
-  let slot : Mutex[Option[T]] = Mutex::new(None)
-  let over : Channel[Unit] = Channel::new(1)
-  let work = fn() -> Unit { slot.set(Some((move f)())) }
-  if task <= 0L || start(task, work, over) < 0 {
-    work()
-    over.close()
-  }
-  Future::{ slot: slot, over: over, task: task }
 }
 
 /// What the task returned; may be asked again. Waits as long as it takes: a thread outside of this Io may
 /// still bring what the task waits for.
 pub fn Io::wait[T : Send](_self : Io, f : Future[T]) -> T {
-  let _ = f.over.recv()
-  match f.slot.with_lock(fn(v) { v }) {
+  if f.task > 0L {
+    unsafe { pion_aio_task_wait(f.task) } // one that is over has no such handle any more
+  }
+  let made = match f.made {
+    Some(m) => m.value
+    None => f.value
+  }
+  match made {
     Some(v) => v
     None => panic("aio: the task ended without a result")
   }

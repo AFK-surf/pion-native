@@ -42,14 +42,16 @@ int32_t pion_aio_shutdown(int64_t io);
 int32_t pion_aio_group_enter(int64_t io);
 void pion_aio_group_exit(void);
 int32_t pion_aio_group_cancel(int64_t io);
-int64_t pion_aio_task_new(int64_t io);
 /* `run(closure)`, where `cell` holds the closure, on another thread when others have to go on on this one. */
 void pion_aio_blocking(void *run, const void *cell);
-/* Runs `run(closure)` on a thread of its own, where `cell` holds the closure; it calls `pion_aio_task_end` itself. An error:
- * it did not run, and the task is over. `waits`: the caller does nothing before it waits for the task. */
-int32_t pion_aio_task_start(int64_t task, void *run, const void *cell, int32_t waits);
+/* One more task in the innermost group of this thread: runs `run(closure)` beside it, where `cell` holds the closure, and
+ * then `pion_aio_task_end`. Its handle, or an error: then it did not run. `waits`: the caller does nothing before it waits
+ * for the task. `place`: NULL, or two places, kept by the closure. The first one gets the `Future` (see `future`), and in
+ * the second one the closure leaves another, which that one then holds. */
+int64_t pion_aio_task_start(int64_t io, void *run, const void *cell, void *place, int32_t waits);
 void pion_aio_task_begin(int64_t task);
 void pion_aio_task_end(void);
+void pion_aio_task_wait(int64_t task); /* until it is over */
 void pion_aio_task_cancel(int64_t task);
 int32_t pion_aio_check(int64_t io);
 int64_t pion_aio_doze(int64_t io);

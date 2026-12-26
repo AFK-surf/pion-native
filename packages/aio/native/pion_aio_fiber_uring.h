@@ -22,8 +22,8 @@ static void op_cancel(fiber *f) {
   q->addr = (uint64_t)(uintptr_t)f;
 }
 
-/* `wait`: so long until something came, at most, in ns; 0 not at all. */
-static void sched_ask(sched *s, int64_t wait) {
+/* See `sched_ask`. */
+static void ring_ask(sched *s, int64_t wait) {
   ring *r = &s->r;
   s->unasked = 0;
   if (!s->armed) {

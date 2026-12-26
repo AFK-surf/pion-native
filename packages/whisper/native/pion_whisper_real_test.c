@@ -198,6 +198,8 @@ static void test_damage(void) {
     CHECK(try_bad() == PION_WHISPER_E_DAMAGED);
     save(g_size / 2);
     CHECK(try_bad() == PION_WHISPER_E_DAMAGED);
+    CHECK(pion_whisper_model_is(g_path, (int64_t)strlen(g_path), "tiny-q5_1", 9) == 0);
+    CHECK(pion_whisper_model_is(g_path, (int64_t)strlen(g_path), "tiny", 4) == PION_WHISPER_E_UNKNOWN_MODEL);
     CHECK(pion_whisper_model_check("no whisper file at all", 22, 0) == PION_WHISPER_E_NO_FILE);
 }
 

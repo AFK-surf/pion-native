@@ -1,0 +1,365 @@
+// The known models by their names: fetched once with the HTTPS of Pion's standard library, checked, and kept in one folder.
+//
+// A model comes in as `<file>.part`, which stays when the connection breaks and is gone on with. Only what has the
+// SHA-256 of its name gets the final name, so a file that has it was right once. One program at a time writes, by a lock on
+// `<file>.lock`; that file stays, since taking it away would give two of them a lock each.
+
+import "fetch"
+import "fs"
+import "ioerr"
+import "os"
+
+extern "C" fn pion_whisper_known(at : Int, name : Ptr) -> Int64
+extern "C" fn pion_whisper_model_is(path : Ptr, len : Int64, name : Ptr, name_len : Int64) -> Int
+
+/// Where the models come from unless `from` says otherwise: https://huggingface.co/ggerganov/whisper.cpp as it was when
+/// this package took their checksums.
+pub let MODELS_URL : String = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1"
+
+#derive(Eq)
+pub enum DownloadError {
+  /// None of `known_models()` is called that.
+  NoSuchModel
+  /// No connection, or it broke. What came is kept, and the next call goes on from there. The text says more.
+  Network(String)
+  /// The server answered with this HTTP status, 404 for example.
+  Refused(Int)
+  /// The folder cannot be written, the disk is full, or another program is at it. The text says more. What came before the
+  /// disk was full is kept; `delete_model` deletes it.
+  Disk(String)
+  /// All of it came, but it is not that model. It is deleted.
+  Damaged
+  /// `stop` was used. What came is kept.
+  Cancelled
+}
+
+/// A short English description.
+pub fn DownloadError::message(self : DownloadError) -> String {
+  match self {
+    NoSuchModel => "there is no model of that name"
+    Network(why) => "the model could not be loaded down: " + why
+    Refused(status) => "the server refused the model with status \{status}"
+    Disk(why) => "the model could not be stored: " + why
+    Damaged => "what was loaded down is not that model"
+    Cancelled => "cancelled"
+  }
+}
+
+/// A model that `download_model` can fetch.
+pub val struct KnownModel {
+  /// `tiny-q5_1`, `large-v3-turbo-q5_0`.
+  pub name : String
+  /// The length of its file.
+  pub bytes : Int64
+}
+
+/// All that can be fetched by name.
+pub fn known_models() -> Array[KnownModel] {
+  let all : Array[KnownModel] = []
+  let name = unsafe { ptr_alloc(8L) }
+  while true {
+    let bytes = unsafe { pion_whisper_known(all.length(), name) }
+    if bytes == 0L {
+      break
+    }
+    all.push(KnownModel::{ name: unsafe { cstr_to_str(ptr_read_ptr(name, 0L)) }, bytes })
+  }
+  unsafe { ptr_free(name) }
+  all
+}
+
+/// The files of one model.
+struct Place {
+  bytes : Int64
+  dir : String
+  file : String
+}
+
+fn disk(e : ioerr::IoError) -> DownloadError {
+  DownloadError::Disk(e.message)
+}
+
+fn stored[T](r : Result[T, ioerr::IoError]) -> Result[T, DownloadError] {
+  match r {
+    Ok(x) => Ok(x)
+    Err(e) => Err(disk(e))
+  }
+}
+
+fn place(world : World, name : String, dir : String) -> Result[Place, DownloadError] {
+  for m in known_models() {
+    if m.name == name {
+      let dir = if dir == "" { fs::join(stored(os::cache_dir(world))?, "pion-whisper") } else { dir }
+      return Ok(Place::{ bytes: m.bytes, dir, file: fs::join(dir, "ggml-\{name}.bin") })
+    }
+  }
+  Err(DownloadError::NoSuchModel)
+}
+
+/// The length of a file, 0 when there is none. The model itself may be a link that the user made.
+fn length_of(world : World, path : String) -> Result[Int64, DownloadError] {
+  length_in(fs::try_stat(world, path), path)
+}
+
+/// The same of a `.part`, which is ours alone: a link there would become the model, so it is refused.
+fn length_of_part(world : World, path : String) -> Result[Int64, DownloadError] {
+  length_in(fs::try_lstat(world, path), path)
+}
+
+fn length_in(found : Result[Option[fs::Metadata], ioerr::IoError], path : String) -> Result[Int64, DownloadError] {
+  match stored(found)? {
+    Some(m) => if m.kind == fs::FileKind::File { Ok(m.size) } else { Err(DownloadError::Disk(path + " is no file")) }
+    None => Ok(0L)
+  }
+}
+
+/// How many bytes `download_model` would still have to load, to ask the user first: 0 when the model is there, less than its
+/// whole length when a part of it is. Touches no network.
+pub fn download_size(world : World, name : String, dir : String = "") -> Result[Int64, DownloadError] {
+  let p = place(world, name, dir)?
+  if length_of(world, p.file)? == p.bytes {
+    return Ok(0L)
+  }
+  let have = length_of_part(world, p.file + ".part")?
+  Ok(if have > p.bytes { p.bytes } else { p.bytes - have })
+}
+
+fn is_over(stop : Option[fetch::Abort]) -> Bool {
+  match stop {
+    Some(a) => fetch::abort_is_cancelled(a)
+    None => false
+  }
+}
+
+fn open_lock(world : World, p : Place) -> Result[fs::File, DownloadError] {
+  stored(fs::open(world, p.file + ".lock", fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true }))
+}
+
+/// The file of a known model (`tiny-q5_1`), for `Model::open`. The first time it is loaded down, which takes the network
+/// and as many bytes as `download_size` says; from then on it is there, and no network is needed.
+///
+/// What comes is checked by its SHA-256, and deleted when it is wrong. When the connection breaks it is tried again as long
+/// as that brings anything; after an error the next call goes on where this one ended. Two programs, or threads, that want the same model
+/// load it once: one waits for the other. Blocks all the while, so call it in a thread of its own.
+///
+/// `dir`: the folder for the models, made if need be. By default all programs of a user share `pion-whisper` in the
+/// system's folder for caches: `~/.cache` on Linux, `~/Library/Caches` on Apple's systems, `%LocalAppData%` on Windows. A
+/// program for Android has to name one.
+///
+/// `from`: another server that has the same files, for networks that do not reach Hugging Face, as an address to which
+/// `/ggml-<name>.bin` is added, with or without a `/` at its end. It need not be trusted.
+///
+/// `on_progress` gets the bytes that are there and the bytes of the whole model, a few times for each megabyte.
+///
+/// `stop`: `fetch::abort_cancel` ends this from another thread, at once as a rule.
+pub fn download_model(
+  world : World,
+  name : String,
+  dir : String = "",
+  from : String = MODELS_URL,
+  on_progress : (Int64, Int64) -> Unit = fn(_ : Int64, _ : Int64) -> Unit { () },
+  stop : Option[fetch::Abort] = None,
+) -> Result[String, DownloadError] {
+  let p = place(world, name, dir)?
+  if length_of(world, p.file)? == p.bytes {
+    return Ok(p.file)
+  }
+  if !fs_mkdir_p(world, p.dir) {
+    return Err(DownloadError::Disk("cannot make the folder " + p.dir))
+  }
+  let from = if from.ends_with("/") { from.slice(0, from.length() - 1) } else { from }
+  let lock = open_lock(world, p)?
+  let got = load(world, p, name, from + "/ggml-\{name}.bin", lock, on_progress, stop)
+  let _ = fs::close(world, lock)
+  got?
+  Ok(p.file)
+}
+
+/// Deletes the file of a known model, and what there is of one that is not whole. For a user who wants the space back, or
+/// when `Model::open` finds the file `Damaged`: then `download_model` loads it anew.
+pub fn delete_model(world : World, name : String, dir : String = "") -> Result[Unit, DownloadError] {
+  let p = place(world, name, dir)?
+  if stored(fs::try_stat(world, p.dir))? is None {
+    return Ok(())
+  }
+  let lock = open_lock(world, p)?
+  let gone = match stored(fs::try_lock(world, lock)) {
+    Ok(true) => {
+      let part = remove(world, p.file + ".part")
+      match remove(world, p.file) {
+        Ok(_) => part
+        Err(e) => Err(e)
+      }
+    }
+    Ok(false) => Err(DownloadError::Disk("the model is just being loaded down"))
+    Err(e) => Err(e)
+  }
+  let _ = fs::close(world, lock)
+  gone
+}
+
+fn remove(world : World, path : String) -> Result[Unit, DownloadError] {
+  match fs::remove_file(world, path) {
+    Ok(_) => Ok(())
+    Err(e) => if ioerr::is_not_found(e) { Ok(()) } else { Err(disk(e)) }
+  }
+}
+
+fn load(
+  world : World,
+  p : Place,
+  name : String,
+  url : String,
+  lock : fs::File,
+  on_progress : (Int64, Int64) -> Unit,
+  stop : Option[fetch::Abort],
+) -> Result[Unit, DownloadError] {
+  let part = p.file + ".part"
+  // While another one loads it, its progress is told: only ever more, since its `.part` is gone once all of it is there.
+  let mut told = 0L
+  while !stored(fs::try_lock(world, lock))? {
+    if is_over(stop) {
+      return Err(DownloadError::Cancelled)
+    }
+    let have = length_of_part(world, part)?
+    if have > told && have <= p.bytes {
+      told = have
+      on_progress(have, p.bytes)
+    }
+    sleep_ms(world, 200)
+  }
+  if length_of(world, p.file)? == p.bytes { // the other one has it
+    if told < p.bytes {
+      on_progress(p.bytes, p.bytes)
+    }
+    return Ok(())
+  }
+  if length_of_part(world, part)? > p.bytes {
+    remove(world, part)?
+  }
+  let mut have = length_of_part(world, part)?
+  let space = stored(fs::disk_free(world, p.dir))?
+  if space.available_bytes < p.bytes - have {
+    return Err(DownloadError::Disk("\{p.bytes - have} bytes are needed in \{p.dir}, and \{space.available_bytes} are free"))
+  }
+  while have < p.bytes {
+    if is_over(stop) {
+      return Err(DownloadError::Cancelled)
+    }
+    let before = have
+    let end = more(world, part, url, have, p.bytes, on_progress, stop)
+    have = length_of_part(world, part)?
+    match end {
+      Ok(_) => if have < p.bytes { return Err(DownloadError::Disk("something else changed " + part)) }
+      Err(Network(why)) => {
+        if have <= before {
+          return Err(DownloadError::Network(why))
+        }
+      }
+      Err(e) => return Err(e)
+    }
+  }
+  let rc = unsafe {
+    pion_whisper_model_is(str_data_ptr(part), part.length().to_int64(), str_data_ptr(name), name.length().to_int64())
+  }
+  let _ = part.length() + name.length()
+  match error_of(rc) {
+    _ if rc == 0 => ()
+    NotAModel | Damaged | UnknownModel => {
+      remove(world, part)?
+      return Err(DownloadError::Damaged)
+    }
+    e => return Err(DownloadError::Disk(e.message()))
+  }
+  stored(fs::rename(world, part, p.file))
+}
+
+/// Asks once for the bytes from `have` on and puts them into `part`. `Ok` when all of them came.
+fn more(
+  world : World,
+  part : String,
+  url : String,
+  have : Int64,
+  bytes : Int64,
+  on_progress : (Int64, Int64) -> Unit,
+  stop : Option[fetch::Abort],
+) -> Result[Unit, DownloadError] {
+  let req = fetch::request("GET", url)
+  fetch::use_system_proxy(req)
+  req.connect_timeout_ms = 30000
+  req.read_timeout_ms = 30000
+  if have > 0L {
+    let _ = fetch::set_header(req, "Range", "bytes=\{have}-")
+  }
+  match stop {
+    Some(a) => fetch::set_abort(req, a)
+    None => ()
+  }
+  let file = stored(fs::open(world, part, fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true }))?
+  // What ends the transfer from in here; `fetch` would make a text of it.
+  let why : Array[DownloadError] = []
+  let mut at = have
+  let mut told = have
+  let fail = fn(e : DownloadError) -> Result[Unit, String] {
+    why.push(e)
+    Err("")
+  }
+  let sent = fetch::send_stream_head(
+    world,
+    req,
+    fn(head : fetch::ResponseHead) -> Result[Unit, String] {
+      if head.status == 200 {
+        at = 0L // it cannot begin in the middle
+      } else if head.status != 206 {
+        return fail(DownloadError::Refused(head.status))
+      }
+      let range = match fetch::headers_get(head.headers, "Content-Range") {
+        Some(r) => r
+        None => ""
+      }
+      // A page to sign in to a Wi-Fi, for example, must not take the place of what is there.
+      if head.content_length != bytes - at || (head.status == 206 && !range.starts_with("bytes \{at}-")) {
+        return fail(DownloadError::Network("the answer is not this model"))
+      }
+      match fs::set_len(world, file, at) {
+        Ok(_) => ()
+        Err(e) => return fail(disk(e))
+      }
+      match fs::seek(world, file, at, fs::Whence::Start) {
+        Ok(_) => Ok(())
+        Err(e) => fail(disk(e))
+      }
+    },
+    fn(data : Bytes) -> Result[Unit, String] {
+      match fs::write_all(world, file, data) {
+        Ok(_) => ()
+        Err(e) => return fail(disk(e))
+      }
+      at = at + data.length().to_int64()
+      if at - told >= 262144L || at < told || at == bytes {
+        told = at
+        on_progress(at, bytes)
+      }
+      Ok(())
+    },
+  )
+  let kept = match fs::sync(world, file) {
+    Ok(_) => fs::close(world, file)
+    Err(e) => {
+      let _ = fs::close(world, file)
+      Err(e)
+    }
+  }
+  match sent {
+    Ok(_) => stored(kept)
+    Err(e) => {
+      if why.length() > 0 {
+        Err(why[0])
+      } else if is_over(stop) {
+        Err(DownloadError::Cancelled)
+      } else {
+        Err(DownloadError::Network(e.message))
+      }
+    }
+  }
+}

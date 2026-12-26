@@ -245,6 +245,29 @@ static void test_model(void) {
     EQ(pion_whisper_test_live(), 0);
 }
 
+static void test_known(void) {
+    const char *name = NULL;
+    int n = 0;
+    int has_tiny = 0;
+    int64_t size;
+    while ((size = pion_whisper_known(n, &name)) != 0) {
+        CHECK(size > 30 << 20);
+        has_tiny |= strcmp(name, "tiny-q5_1") == 0 && size == TINY;
+        n++;
+    }
+    CHECK(has_tiny);
+    EQ(n, 33);
+    EQ(pion_whisper_known(-1, &name), 0);
+    CHECK(pion_whisper_known(0, NULL) > 0);
+#define IS(path, name) pion_whisper_model_is(path, (int64_t)strlen(path), name, (int64_t)strlen(name))
+    EQ(IS(g_model, "tiny"), PION_WHISPER_E_DAMAGED);
+    EQ(IS(g_english, "tiny.en"), PION_WHISPER_E_UNKNOWN_MODEL);
+    EQ(IS("/no/such/file", "tiny"), PION_WHISPER_E_NO_FILE);
+#undef IS
+    EQ(pion_whisper_model_is(g_english, (int64_t)strlen(g_english), NULL, 0), PION_WHISPER_E_INVALID_ARG);
+    EQ(pion_whisper_model_is(g_english, (int64_t)strlen(g_english), "tiny", -1), PION_WHISPER_E_INVALID_ARG);
+}
+
 static void test_no_file(void) {
     EQ(check("", 0), PION_WHISPER_E_INVALID_ARG);
     EQ(pion_whisper_model_check("a\0b", 3, 0), PION_WHISPER_E_INVALID_ARG);
@@ -777,6 +800,7 @@ int main(int argc, char **argv) {
     test_sha256();
     test_text();
     test_model();
+    test_known();
     test_no_file();
     test_model_damage();
     test_model_random();

@@ -43,7 +43,7 @@ fn hear(world : World, model_file : String, pcm : Bytes) -> Result[Unit, whisper
 pub fn main(world : World) -> Int {
   let args = world_args(world)
   if args.length() != 3 {
-    io_eprintln(world, "usage: hear MODEL.bin SOUND.wav")
+    io_eprintln(world, "usage: hear MODEL SOUND.wav")
     return 2
   }
   let wav = match fs_read_bytes(world, args[2]) {
@@ -60,7 +60,19 @@ pub fn main(world : World) -> Int {
       return 1
     }
   }
-  match hear(world, args[1], pcm) {
+  // It comes over the network the first time, and is there from then on.
+  match whisper::download_size(world, args[1]) {
+    Ok(0L) | Err(_) => ()
+    Ok(bytes) => io_eprintln(world, "loading \{bytes / 1000000L} MB down")
+  }
+  let model = match whisper::download_model(world, args[1]) {
+    Ok(path) => path
+    Err(e) => {
+      io_eprintln(world, args[1] + ": " + e.message())
+      return 1
+    }
+  }
+  match hear(world, model, pcm) {
     Ok(_) => 0
     Err(e) => {
       io_eprintln(world, e.message())

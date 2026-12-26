@@ -2,12 +2,13 @@
 
 [English](README.md) · [完整接口清单：每个类型和函数的签名与说明（英文）](API.md)
 
-在用户自己的机器上把语音转成文字：给声音，拿到一句一句带时间的文字。直接调用 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 1.9.6，不需要 FFmpeg，也不联网。
+在用户自己的机器上把语音转成文字：给声音，拿到一句一句带时间的文字。直接调用 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 1.9.6，不需要 FFmpeg，只有下载模型时才联网。
 
 | 想做什么 | 用什么 |
 | --- | --- |
+| 按名字拿模型 | `download_model`；要下多大，先问 `download_size` |
 | 打开模型 | `Model::open` |
-| 检查刚下载好的模型 | `check_model` |
+| 检查从别处来的模型 | `check_model` |
 | 开始识别 | `Model::start`，设置放在 `Options` 里 |
 | 送声音 | `Job::send`；不想等就用 `Job::try_send`；最后调 `Job::end` |
 | 取句子 | `Job::next` |
@@ -106,7 +107,7 @@
    pub fn main(world : World) -> Int {
      let args = world_args(world)
      if args.length() != 3 {
-       io_eprintln(world, "usage: hear MODEL.bin SOUND.wav")
+       io_eprintln(world, "usage: hear MODEL SOUND.wav")
        return 2
      }
      let wav = match fs_read_bytes(world, args[2]) {
@@ -123,7 +124,19 @@
          return 1
        }
      }
-     match hear(world, args[1], pcm) {
+     // It comes over the network the first time, and is there from then on.
+     match whisper::download_size(world, args[1]) {
+       Ok(0L) | Err(_) => ()
+       Ok(bytes) => io_eprintln(world, "loading \{bytes / 1000000L} MB down")
+     }
+     let model = match whisper::download_model(world, args[1]) {
+       Ok(path) => path
+       Err(e) => {
+         io_eprintln(world, args[1] + ": " + e.message())
+         return 1
+       }
+     }
+     match hear(world, model, pcm) {
        Ok(_) => 0
        Err(e) => {
          io_eprintln(world, e.message())
@@ -133,17 +146,16 @@
    }
    ```
 
-5. 下载一个[模型](#模型)和一段声音。试用的话 `tiny-q5_1`（32 MB）就够；`jfk.wav` 是 11 秒的英语演讲：
+5. 下载一段声音。`jfk.wav` 是 11 秒的英语演讲：
 
    ```sh
-   curl -fLO --retry 5 https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin
    curl -fLO --retry 5 https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.9.6/samples/jfk.wav
    ```
 
-6. 运行。第一次运行时，`pionc` 还会下载你这个系统用的引擎，也就是编译成库的 whisper.cpp，大约 1 MB，并核对它的 SHA-256：
+6. 运行。第一次运行时，`pionc` 还会下载你这个系统用的引擎，也就是编译成库的 whisper.cpp，大约 1 MB，并核对它的 SHA-256；你的程序会下载要用的[模型](#模型)，试用的话 `tiny-q5_1`（32 MB）就够：
 
    ```sh
-   pionc run . -- ggml-tiny-q5_1.bin jfk.wav
+   pionc run . -- tiny-q5_1 jfk.wav
    ```
 
    会打印：
@@ -177,6 +189,40 @@ pionc build -o dist/hear .
 
 - **去掉 `.ios` 的同一行**，用于在所有系统上都自带引擎的程序。
 - **从 0.1.0 升级**：`pionc` 要 2026 年 12 月 24 日或之后的，更早的不认识新写法也不会说，链接时才报找不到 `whisper_engine`。然后删掉 `pion.toml` 里给 `whisper-libs` 写的 `search_paths` 和 `rpaths`，以及你拷到程序旁边的库。
+
+## 下载模型
+
+`download_model` 给出模型文件的路径，直接交给 `Model::open`。第一次从 Hugging Face 下载，以后文件就在本地，不再需要网络。同一个用户的所有程序共用这些文件，放在系统缓存目录的 `pion-whisper` 里；也可以用 `dir` 指定别的文件夹。
+
+模型小的 32 MB，大的 3.1 GB，下载前先问用户：
+
+```pion
+/// The file of a model. Asks before it loads anything down, and tells how far it is.
+fn model_file(world : World, name : String, may_load : (Int64) -> Bool) -> Result[Option[String], whisper::DownloadError] {
+  let bytes = whisper::download_size(world, name)? // needs no network; 0: the model is there
+  if bytes > 0L && !may_load(bytes) {
+    return Ok(None)
+  }
+  let shown = [0L]
+  let path = whisper::download_model(world, name, on_progress=fn(have, all) {
+    let percent = have * 100L / all
+    if percent > shown[0] {
+      shown[0] = percent
+      io_eprintln(world, "\{percent}%")
+    }
+  })?
+  Ok(Some(path))
+}
+```
+
+- **下完会核对** SHA-256，不对就删掉并报错。所以不必信任服务器：连不上 Hugging Face 的地方，可以用 `from` 换一个有同样文件的镜像。
+- **断线了接着下**：只要还有数据来，它自己会继续；否则下次调用从断的地方接着下。别的线程可以用 `stop` 叫停，已经下好的部分同样留着。
+- **两个程序同时要同一个模型**，只下一次，另一个等着。
+- **它会一直等到下完**，有界面的程序请放到单独的线程里。
+- 系统或环境变量里设了代理，它会用。
+- **开了沙盒的 Mac 应用**要有 `com.apple.security.network.client` 这项权限。
+- **Android**：用 `dir` 指定应用自己的文件夹，申请 `INTERNET` 权限，并把 `JavaVM` 交给 `tls::tls_android_set_jvm` 一次，Pion 的 HTTPS 要靠它。
+- 用 `delete_model` 腾出空间。`Model::open` 说这样的文件 `Damaged` 时，也是先删再重新下。
 
 ## 给片子配字幕
 
@@ -311,6 +357,17 @@ Whisper 写简体还是繁体全凭它自己，一部片子里常常混着来。
 | `Unsupported` | 引擎库和这个包不是同一个版本 |
 | `Other` | 这个版本不认识的数字 |
 
+`download_model` 的错误：
+
+| | 意思 |
+| --- | --- |
+| `NoSuchModel` | `known_models()` 里没有这个名字 |
+| `Network` | 连不上，或者断了。已经下好的部分留着 |
+| `Refused` | 服务器拒绝了，附 HTTP 状态码 |
+| `Disk` | 文件夹写不进去，或者磁盘满了。磁盘满之前下好的部分留着，可以用 `delete_model` 删掉 |
+| `Damaged` | 下来的不是这个模型，已经删掉 |
+| `Cancelled` | 用过 `stop`。已经下好的部分留着 |
+
 ## 哪些平台真机试过
 
 | 系统 | 试过 | 没试过 |
@@ -321,7 +378,7 @@ Whisper 写简体还是繁体全凭它自己，一部片子里常常混着来。
 | Windows，x86-64 | CI 用 `tiny-q5_1` 识别，从 Pion 调用 | 从空的系统开始，照着步骤走 |
 | iOS、Android | 库编译出来了 | 识别任何声音，真机和模拟器都没有 |
 
-CI 识别的是一段 11 秒的英语录音。
+CI 识别的是一段 11 秒的英语录音。下载模型在 Linux、macOS 和 Windows 的 CI 上都试过，对面是一个会断线、会拒绝、会给错文件的本机服务器。
 
 ## 许可
 

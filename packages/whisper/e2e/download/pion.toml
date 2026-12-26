@@ -1,0 +1,8 @@
+[package]
+name = "whisper_e2e_download"
+version = "0.1.0"
+
+[dependencies]
+whisper = { path = "../.." }
+fetch = { std = true }
+fs = { std = true }

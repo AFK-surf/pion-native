@@ -33,3 +33,22 @@ test "a careful number of threads" {
   expect(n >= 1 && n <= 4)
   expect(options().threads == 0)
 }
+
+test "the known models" {
+  let all = known_models()
+  expect(all.length() == 33)
+  let seen : Array[String] = []
+  for m in all {
+    expect(!seen.contains(m.name) && m.bytes > 30000000L)
+    seen.push(m.name)
+  }
+  expect(seen.contains("tiny-q5_1") && seen.contains("large-v3-turbo-q5_0"))
+}
+
+test "only a model that is known is loaded down" (w : World) {
+  for name in ["", "tiny-q5_2", "../tiny", "ggml-tiny.bin"] {
+    expect(download_size(w, name) is Err(NoSuchModel))
+    expect(download_model(w, name) is Err(NoSuchModel))
+    expect(delete_model(w, name) is Err(NoSuchModel))
+  }
+}

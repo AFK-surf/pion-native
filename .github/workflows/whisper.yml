@@ -124,8 +124,16 @@ jobs:
           mkdir -p app
           "$PIONC" build -o app/hear packages/whisper/e2e/hear
           app/hear voice/ggml-tiny-q5_1.bin voice/jfk.wav
-          # The program of the README.
-          "$PIONC" run packages/whisper/e2e/start -- voice/ggml-tiny-q5_1.bin voice/jfk.wav | tee start.txt
+          "$PIONC" run packages/whisper/e2e/download -- voice/ggml-tiny-q5_1.bin
+          # The program of the README. It finds the model where an earlier run would have put it, so no server is needed.
+          case $TARGET in
+            linux-*) cache=${XDG_CACHE_HOME:-$HOME/.cache} ;;
+            macos-*) cache=$HOME/Library/Caches ;;
+            windows-*) cache=$(cygpath "$LOCALAPPDATA") ;;
+          esac
+          mkdir -p "$cache/pion-whisper"
+          cp voice/ggml-tiny-q5_1.bin "$cache/pion-whisper/"
+          "$PIONC" run packages/whisper/e2e/start -- tiny-q5_1 voice/jfk.wav | tee start.txt
           grep -q "what you can do for your country" start.txt
 
       - name: Test the package, and make the subtitles of the README

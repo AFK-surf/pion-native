@@ -331,6 +331,7 @@ static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64
 #endif
 static int32_t fiber_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at);
 static void fiber_turn(void);
+static void fiber_door(void);
 static int waits_linked(void);
 static int32_t turn_wait(slot *s, task *t, int64_t deadline);
 static void turn_over(slot *s);
@@ -725,7 +726,7 @@ static int64_t accept_next(slot *s, task *t, int64_t deadline, int *mine) {
 static int64_t do_accept(slot *s, task *t, int64_t deadline) {
   int mine = 0;
 #ifdef FIBERS
-  if (t_sched) fiber_turn(); /* with many clients this never waits */
+  if (t_sched) fiber_door();
 #endif
   int64_t r = accept_next(s, t, deadline, &mine);
 #ifdef FIBERS

@@ -1337,6 +1337,40 @@ static void test_fiber_door(int64_t io) {
   for (int i = 0; i < CROWD; i++) closed += j[i].got == PION_AIO_E_CLOSED;
   IS(closed, CROWD - 40 - 4);
 }
+/* A crowd at the door while all inside are busy: it does not wait for a turn of all of them for each that comes in, nor do they
+ * wait until the last one is in. */
+static int g_row, g_longest; /* so many came in since one of the others had its turn */
+static void lets_in(fjob *j) {
+  int32_t from = pion_aio_test_switches();
+  for (int i = 0; i < j->nth; i++) {
+    int64_t c = pion_aio_accept(j->io, j->a, 20000);
+    CHECK(c > 0);
+    pion_aio_close(j->io, c);
+    if (++g_row > g_longest) g_longest = g_row;
+  }
+  j->got = pion_aio_test_switches() - from;
+  atomic_store(&g_eaten, 1);
+}
+static void is_inside(fjob *j) {
+  while (!atomic_load(&g_eaten)) { g_row = 0; IS(pion_aio_check(j->io), 0); }
+}
+static void test_fiber_door_busy(int64_t io) {
+  enum { NEW = 100 /* macOS lets no more than 128 wait */, HOT = 100 };
+  static fjob j[HOT + 1];
+  int raw[NEW];
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  for (int i = 0; i < NEW; i++) raw[i] = raw_to(pion_aio_port(io, l));
+  atomic_store(&g_eaten, 0);
+  g_row = g_longest = 0;
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i <= HOT; i++) { j[i] = (fjob){.f = i < HOT ? is_inside : lets_in, .io = io, .a = l, .nth = NEW}; fgo(&j[i]); }
+  pion_aio_group_exit();
+  if (getenv("SHOW")) fprintf(stderr, "%d came in while others had %d turns, at most %d in a row\n", NEW, (int)j[HOT].got, g_longest);
+  for (int i = 0; i < NEW; i++) hang_up(raw[i]);
+  pion_aio_close(io, l);
+  CHECK(j[HOT].got <= 4 * HOT);
+  CHECK(g_longest <= 64);
+}
 /* Each has a group of its own: a cancel of all goes to those of the task it is for. */
 static void naps_long(fjob *j) { j->got = pion_aio_sleep(j->io, 1000000); }
 static void has_group(fjob *j) {
@@ -1613,6 +1647,7 @@ static void test_fibers(void) {
   RUN(test_fiber_crowd(io));
   RUN(test_chan(io));
   RUN(test_fiber_door(io));
+  RUN(test_fiber_door_busy(io));
   RUN(test_fiber_nested_cancel(io));
   RUN(test_fiber_cancels(io));
 #ifdef __APPLE__

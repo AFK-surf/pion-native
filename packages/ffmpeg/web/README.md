@@ -167,9 +167,11 @@ are for the whole video only; in a part they are a `bad-edit`. The settings chan
 part. Where they do, or where a part does not go on where the one before it ended in the file, a ramp of 5 ms on
 both sides keeps the sound from clicking; it takes no time away. Other parts are joined as they are.
 
-**Sounds under the video**, such as music: `sounds` is `[{ media, startUs, endUs, atUs, volume, fadeInUs, fadeOutUs }]`, at
+**Sounds under the video**, such as music: `sounds` is `[{ media, startUs, endUs, atUs, volume, fadeInUs, fadeOutUs, duck }]`, at
 most 100, the same for `play`, `plan` and `export`. `media` is an opened file with sound, `startUs` to `endUs` the stretch of it
-to take (all of it, where they are left out), `atUs` when it begins in the edited video; all but `media` can be left out. They
+to take (all of it, where they are left out), `atUs` when it begins in the edited video, and `duck` (default `false`) whether to
+lower this sound by 12 dB while the video's own sound is above -34 dBFS and hold until it stays below -37 dBFS (35 ms attack,
+350 ms hold, 400 ms release; playback matches export wherever it starts); all but `media` can be left out. They
 may overlap and are added to the video's own sound, whose `volume` does not change them; the fades of the whole
 video do. What lies beyond the end of the video is cut, so that `fadeOutUs` ends there. A video without sound gets some
 that way. The sound of the export then has two channels at 48 kHz. An error of one of them has its number as `sound`:

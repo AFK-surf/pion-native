@@ -16,7 +16,7 @@ import { StallWatch } from '../src/stall.js';
 import { copyPictures, transcode } from '../src/transcode.js';
 import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, cubicOf, editedSize, entersOf, fadedTo, flipped, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, oversOf, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
-import { heard, Mix, mixFor } from '../src/mix.js';
+import { Duck, DUCK_WARMUP_SPANS_US, heard, Mix, mixFor } from '../src/mix.js';
 import { biquadCoeffs, LOUDNESS_RATE, LoudnessMeter } from '../src/loudness.js';
 import { Pace } from '../src/pace.js';
 import { Playback } from '../src/playback.js';
@@ -1164,7 +1164,7 @@ test('build.sh check-patches validates version and headers and fails on mismatch
 });
 
 test('a sound under the video that cannot be is refused, and what it leaves out is filled in', () => {
-  assert.deepEqual(completeSound({}, 0, 3 * S), { startUs: 0, endUs: 3 * S, atUs: 0, volume: 1, fadeInUs: 0, fadeOutUs: 0 });
+  assert.deepEqual(completeSound({}, 0, 3 * S), { startUs: 0, endUs: 3 * S, atUs: 0, volume: 1, fadeInUs: 0, fadeOutUs: 0, duck: false });
   assert.equal(completeSound({ endUs: 99 * S }, 0, 3 * S).endUs, 3 * S);
   for (const sound of [
     { atUs: -1 }, { atUs: '0' }, { startUs: NaN }, { endUs: Infinity }, { endUs: 0 }, { startUs: 3 * S }, { volume: 13 }, { volume: null }, { fadeInUs: -1 }, { speed: 2 },
@@ -3046,4 +3046,250 @@ test('BS.1770 loudness meter: dual-mono, stereo, gating, subnormal flush, fused 
   const st = { width: 1280, height: 720, rotation: 0, sarNum: 1, sarDen: 1, fpsNum: 30, fpsDen: 1 };
   assert.equal(picturesStay(st, complete({ volume: 12 }, 2 * S)), true);
   assert.deepEqual(dirtyIntervalsOf(complete({ volume: 12 }, 2 * S), { width: 1280, height: 720, fpsNum: 30, fpsDen: 1 }, [], () => st), []);
+});
+
+test('music ducking: validation, sample-identical when off, envelope timing, zero inter-word pumping, 20 random warm starts, and mute video', () => {
+  // 1. Validation & default in completeSound.
+  assert.equal(completeSound({}, 0, 5 * S).duck, false);
+  assert.equal(completeSound({ duck: true }, 0, 5 * S).duck, true);
+  assert.equal(completeSound({ duck: false }, 0, 5 * S).duck, false);
+  for (const bad of [1, 0, 'true', null, {}]) {
+    assert.throws(() => completeSound({ duck: bad }, 0, 5 * S), { name: 'RangeError', message: 'edit.sounds[0].duck is not possible' });
+  }
+
+  const SR = 48_000;
+  const CH = 4800; // 100 ms chunks
+  const makeTone = (seconds, freq, amp) => {
+    const n = Math.round(seconds * SR);
+    const l = new Float32Array(n);
+    const r = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const v = amp * Math.sin((2 * Math.PI * freq * i) / SR);
+      l[i] = v;
+      r[i] = v;
+    }
+    return [l, r];
+  };
+  const fakeFf = (tracks) => ({
+    openJob(blob) {
+      const src = tracks.get(blob);
+      let pos = 0;
+      return {
+        pullSound() {
+          if (pos >= src[0].length) return false;
+          const end = Math.min(pos + CH, src[0].length);
+          const out = [src[0].subarray(pos, end), src[1].subarray(pos, end)];
+          pos = end;
+          return out;
+        },
+        step() {},
+        close() {},
+      };
+    },
+  });
+  const drainMix = (mix, own, fromSample = 0, durationSamples = own[0].length - fromSample) => {
+    const endSample = fromSample + durationSamples;
+    if (own !== null) {
+      for (let i = fromSample; i < endSample; i += CH) {
+        const j = Math.min(i + CH, endSample);
+        mix.take([own[0].subarray(i, j), own[1].subarray(i, j)]);
+      }
+    }
+    mix.take(false);
+    const outL = [];
+    const outR = [];
+    while (!mix.done) {
+      const piece = mix.next(Infinity);
+      if (piece === null) break;
+      outL.push(piece[0]);
+      outR.push(piece[1]);
+    }
+    const total = outL.reduce((s, a) => s + a.length, 0);
+    const L = new Float32Array(total);
+    const R = new Float32Array(total);
+    let at = 0;
+    for (let k = 0; k < outL.length; k++) {
+      L.set(outL[k], at);
+      R.set(outR[k], at);
+      at += outL[k].length;
+    }
+    return [L, R];
+  };
+
+  // Build 12 s speech-like track:
+  // 0.0-1.0s silence | 1.0-4.2s speech with 200ms/280ms inter-word gaps | 4.2-6.0s silence | 6.0-9.5s speech | 9.5-12.0s silence
+  const DUR = 12;
+  const N = DUR * SR;
+  const speech = [new Float32Array(N), new Float32Array(N)];
+  const words = [
+    [1.0, 1.5], [1.7, 2.2], [2.48, 3.0], [3.2, 3.7], [3.95, 4.2],
+    [6.0, 6.7], [6.95, 7.6], [7.88, 8.6], [8.85, 9.5],
+  ];
+  for (const [a, b] of words) {
+    const s0 = Math.round(a * SR);
+    const s1 = Math.round(b * SR);
+    for (let i = s0; i < s1; i++) {
+      const v = 0.25 * Math.sin((2 * Math.PI * 1100 * i) / SR);
+      speech[0][i] = v;
+      speech[1][i] = v;
+    }
+  }
+  const bgm = makeTone(DUR, 300, 0.2);
+  const bgm2 = makeTone(DUR, 500, 0.15);
+  const tracks = new Map([['bgm', bgm], ['bgm2', bgm2]]);
+  const edit = complete({ parts: [{ startUs: 0, endUs: DUR * S }] }, DUR * S);
+
+  // 2. duck: false is sample-for-sample identical to omitted duck.
+  const sndOmit = [{ ...completeSound({}, 0, DUR * S), blob: 'bgm', index: 0, cutShort: false }];
+  const sndFalse = [{ ...completeSound({ duck: false }, 0, DUR * S), blob: 'bgm', index: 0, cutShort: false }];
+  const outOmit = drainMix(mixFor(fakeFf(tracks), sndOmit, edit, true, 0), speech);
+  const outFalse = drainMix(mixFor(fakeFf(tracks), sndFalse, edit, true, 0), speech);
+  assert.equal(Buffer.compare(Buffer.from(outOmit[0].buffer), Buffer.from(outFalse[0].buffer)), 0);
+  assert.equal(Buffer.compare(Buffer.from(outOmit[1].buffer), Buffer.from(outFalse[1].buffer)), 0);
+
+  // 3. Duck envelope behavior: attack ~35ms to -12dB, zero pumping across 200-280ms word gaps, full release after 350ms hold + 400ms release.
+  const duck = new Duck();
+  const gains = duck.gains(speech);
+  const gainDbAt = (sec) => 20 * Math.log10(gains[Math.round(sec * SR)]);
+  assert.equal(gains[Math.round(0.5 * SR)], 1, 'silence before speech stays at 0 dB');
+  assert.ok(gainDbAt(1.06) <= -11.5, `attack should reach ~-12 dB within 60ms: ${gainDbAt(1.06)} dB`);
+  // During 200ms and 280ms inter-word gaps (1.5-1.7s, 2.2-2.48s, 3.0-3.2s, 3.7-3.95s): zero pumping!
+  for (let t = 1.1; t <= 4.5; t += 0.02) {
+    assert.ok(gainDbAt(t) <= -11.9, `must not pump between words at ${t.toFixed(2)}s: ${gainDbAt(t).toFixed(2)} dB`);
+  }
+  // After 4.2s speech ends: 20ms window + 350ms hold = 4.57s still ducked; +400ms release = 4.97s -> full 0 dB by 5.05s.
+  assert.ok(gainDbAt(4.5) <= -11.9, `still held at 4.5s: ${gainDbAt(4.5)} dB`);
+  assert.ok(gainDbAt(4.77) > -9 && gainDbAt(4.77) < -3, `mid-release at 4.77s: ${gainDbAt(4.77)} dB`);
+  assert.ok(gainDbAt(5.05) >= -0.05, `fully released by 5.05s: ${gainDbAt(5.05)} dB`);
+  // Quiet sound below -34 dBFS (-40 dBFS) never triggers ducking.
+  const quiet = makeTone(2, 1000, 0.01); // -43 dBFS RMS
+  const quietGains = new Duck().gains(quiet);
+  assert.equal(quietGains[quietGains.length - 1], 1);
+
+  // 4. Full Mix with duck: true vs duck: false (music isolated by subtracting speech; peak < LOUDEST so limiter idle).
+  const sndDuck = [{ ...completeSound({ duck: true }, 0, DUR * S), blob: 'bgm', index: 0, cutShort: false }];
+  const fullDuck = drainMix(mixFor(fakeFf(tracks), sndDuck, edit, true, 0), speech);
+  // Also test mixed tracks: bgm (duck: true) + bgm2 (duck: false) — bgm2 must NOT be ducked and must not trigger ducking.
+  const sndBoth = [
+    { ...completeSound({ duck: true }, 0, DUR * S), blob: 'bgm', index: 0, cutShort: false },
+    { ...completeSound({ duck: false }, 0, DUR * S), blob: 'bgm2', index: 1, cutShort: false },
+  ];
+  const fullBoth = drainMix(mixFor(fakeFf(tracks), sndBoth, edit, true, 0), speech);
+  const rmsDb = (arr, s0, s1) => {
+    let acc = 0;
+    for (let i = s0; i < s1; i++) acc += arr[i] * arr[i];
+    return 10 * Math.log10(acc / (s1 - s0) + 1e-12);
+  };
+  const bgmFullAt = (out, sec, durSec = 0.05) => {
+    const s0 = Math.round(sec * SR);
+    const s1 = Math.round((sec + durSec) * SR);
+    const diff = new Float32Array(s1 - s0);
+    for (let i = 0; i < diff.length; i++) diff[i] = out[0][s0 + i] - speech[0][s0 + i];
+    return rmsDb(diff, 0, diff.length);
+  };
+  const baseDb = rmsDb(bgm[0], 0, SR);
+  assert.ok(Math.abs(bgmFullAt(fullDuck, 0.4, 0.3) - baseDb) < 0.1, 'music full during intro silence');
+  assert.ok(Math.abs((bgmFullAt(fullDuck, 2.0, 0.3) - baseDb) + 12) < 0.2, 'music ducked -12 dB during speech');
+  assert.ok(Math.abs(bgmFullAt(fullDuck, 5.3, 0.3) - baseDb) < 0.1, 'music recovers during silent section');
+  // Non-ducked track stays intact inside fullBoth: (fullBoth - fullDuck) == bgm2!
+  let maxOtherErr = 0;
+  for (let i = 0; i < N; i++) {
+    const err = Math.abs((fullBoth[0][i] - fullDuck[0][i]) - bgm2[0][i]);
+    if (err > maxOtherErr) maxOtherErr = err;
+  }
+  assert.ok(maxOtherErr < 1e-5, `non-ducked track must stay unaffected: maxErr=${maxOtherErr}`);
+
+  // 5. 20 random start times: bracketing warmup (lo + hi = Duck.ducked()) converges in 1 s on normal speech,
+  // matches full-from-0 Mix within <= 0.5 dB, and mid-speech starts never pop loud.
+  const starts = [
+    0.25, 0.95, 1.02, 1.15, 1.60, 2.05, 2.35, 3.10, 3.85, 4.15,
+    4.35, 4.65, 4.85, 5.20, 5.95, 6.25, 7.10, 8.20, 9.65, 10.50,
+  ];
+  assert.equal(starts.length, 20);
+  const warmBracket = (signal, fromSample) => {
+    let chosen = null;
+    for (const spanUs of DUCK_WARMUP_SPANS_US) {
+      const warmStart = Math.max(0, fromSample - Math.round((spanUs * SR) / S));
+      const lo = new Duck();
+      const hi = warmStart > 0 ? Duck.ducked() : null;
+      for (let i = warmStart; i < fromSample; i += CH) {
+        const j = Math.min(i + CH, fromSample);
+        const piece = [signal[0].subarray(i, j), signal[1].subarray(i, j)];
+        lo.warm(piece);
+        hi?.warm(piece);
+      }
+      chosen = lo;
+      if (hi === null || lo.matches(hi)) break;
+    }
+    return chosen;
+  };
+  for (const sec of starts) {
+    const fromUs = Math.round(sec * S);
+    const fromSample = Math.round(sec * SR);
+    const mix = mixFor(fakeFf(tracks), sndDuck, edit, true, fromUs);
+    assert.equal(mix.needsWarmup, true);
+    mix.setDuck(warmBracket(speech, fromSample));
+    const segLen = Math.round(0.5 * SR);
+    const part = drainMix(mix, speech, fromSample, segLen);
+    // Compare music level in every 50 ms window against fullDuck at the exact same timeline offset.
+    for (let w = 0; w < 8; w++) {
+      const w0 = w * Math.round(0.05 * SR);
+      const w1 = w0 + Math.round(0.05 * SR);
+      const mPart = new Float32Array(w1 - w0);
+      const mFull = new Float32Array(w1 - w0);
+      for (let i = 0; i < mPart.length; i++) {
+        mPart[i] = part[0][w0 + i] - speech[0][fromSample + w0 + i];
+        mFull[i] = fullDuck[0][fromSample + w0 + i] - speech[0][fromSample + w0 + i];
+      }
+      const d = Math.abs(rmsDb(mPart, 0, mPart.length) - rmsDb(mFull, 0, mFull.length));
+      assert.ok(d <= 0.5, `start=${sec}s win=${w}: diff ${d.toFixed(3)} dB > 0.5 dB`);
+    }
+    // Mid-speech starts must already be ducked in the very first 50 ms window (no loud pop).
+    if (sec === 1.15 || sec === 2.05 || sec === 6.25 || sec === 7.10 || sec === 8.20) {
+      const m0 = new Float32Array(Math.round(0.05 * SR));
+      for (let i = 0; i < m0.length; i++) m0[i] = part[0][i] - speech[0][fromSample + i];
+      const delta = rmsDb(m0, 0, m0.length) - baseDb;
+      assert.ok(delta <= -11.5, `mid-speech start=${sec}s must not pop loud first: ${delta.toFixed(2)} dB`);
+    }
+  }
+
+  // 6. Hysteresis anti-pumping + widening bracket: 1 s speech followed by 5 s fluctuating -35.5 +- 0.8 dBFS floor
+  // stays solidly ducked without oscillating, and bracketing warmup widens past 1 s to match full-from-0 exactly.
+  const hystLen = 6 * SR;
+  const hyst = [new Float32Array(hystLen), new Float32Array(hystLen)];
+  for (let i = 0; i < hystLen; i++) {
+    const t = i / SR;
+    const db = t < 1 ? -14 : -35.5 + 0.8 * Math.sin(2 * Math.PI * 1.3 * t);
+    const v = 10 ** (db / 20) * Math.SQRT2 * Math.sin((2 * Math.PI * 1100 * i) / SR);
+    hyst[0][i] = v;
+    hyst[1][i] = v;
+  }
+  const hystGains = new Duck().gains(hyst);
+  for (let t = 1.2; t <= 5.8; t += 0.05) {
+    const gDb = 20 * Math.log10(hystGains[Math.round(t * SR)]);
+    assert.ok(gDb <= -11.9, `hysteresis must not pump on -35.5+-0.8 dBFS at ${t.toFixed(2)}s: ${gDb.toFixed(2)} dB`);
+  }
+  // At t = 4.5 s, 1 s lookback (3.5..4.5 s) stays inside (-37, -34) dBFS so lo and hi disagree -> widening reaches speech.
+  const at45 = Math.round(4.5 * SR);
+  const lo1 = new Duck();
+  const hi1 = Duck.ducked();
+  lo1.warm([hyst[0].subarray(at45 - SR, at45), hyst[1].subarray(at45 - SR, at45)]);
+  hi1.warm([hyst[0].subarray(at45 - SR, at45), hyst[1].subarray(at45 - SR, at45)]);
+  assert.equal(lo1.matches(hi1), false, '1 s lookback on steady -35.5 dBFS must not claim convergence');
+  const widened = warmBracket(hyst, at45);
+  assert.equal(widened.active, true, 'widened bracketing warmup must recover ducked state');
+  assert.ok(Math.abs(widened.attDb + 12) < 1e-4, `widened attDb=${widened.attDb}`);
+  // Conversely, 1 s of continuous loud speech OR 1 s of silence must converge lo and hi on the very first span!
+  for (const [label, sig] of [['loud', makeTone(1, 1100, 0.25)], ['silence', [new Float32Array(SR), new Float32Array(SR)]]]) {
+    const lo = new Duck();
+    const hi = Duck.ducked();
+    lo.warm(sig);
+    hi.warm(sig);
+    assert.equal(lo.matches(hi), true, `1 s of ${label} must converge lo and hi immediately (lo.hold=${lo.hold} hi.hold=${hi.hold})`);
+  }
+
+  // 7. Video with no own sound: music with duck: true stays at full volume.
+  const muteMix = mixFor(fakeFf(tracks), sndDuck, edit, false, 0);
+  const muteOut = drainMix(muteMix, null, 0, 2 * SR);
+  assert.ok(Math.abs(rmsDb(muteOut[0], 0, SR) - baseDb) < 0.05, 'no-sound video must keep music at full level');
 });

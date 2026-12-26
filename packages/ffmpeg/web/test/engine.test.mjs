@@ -4789,3 +4789,290 @@ test('loudness() matches FFmpeg ebur128 within 0.5 LUFS, normalizes exports to -
     assert.ok(diffDb <= 0.5, `play vs export volume=10 ch${ch} diff ${diffDb.toFixed(2)} dB > 0.5 dB`);
   }
 });
+
+test('music with duck: true lowers during speech, matches preview and export from 20 random starts, and handles mute, silence, transitions, and speed', async () => {
+  await browserFile();
+  // 10 s speech-like clip: 1440 Hz tone bursts with 200 ms inter-word gaps and a 1.5 s silent middle section.
+  // Music is a steady 240 Hz tone (orthogonal to 1440 Hz over 50 ms = 2400-sample windows at 48 kHz).
+  const speechExpr = "0.28*sin(2*PI*1440*t)*(" +
+    "between(t,1.2,1.9)+between(t,2.1,2.8)+between(t,3.0,3.7)+between(t,3.9,4.5)+" +
+    "between(t,6.0,6.8)+between(t,7.0,7.8)+between(t,8.0,8.6))";
+  await Promise.all([
+    ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=25:d=10',
+      '-f', 'lavfi', '-i', `aevalsrc='${speechExpr}':s=48000:d=10`,
+      '-c:v', 'mpeg4', '-q:v', '5', '-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000',
+      join(dir, 'duck-speech.mp4'),
+    ),
+    ffmpeg(
+      '-f', 'lavfi', '-i', 'aevalsrc=0.22*sin(2*PI*240*t):s=48000:d=12',
+      '-c:a', 'pcm_s16le', '-ac', '2', '-ar', '48000',
+      join(dir, 'duck-bgm.wav'),
+    ),
+  ]);
+
+  const SR = 48_000;
+  const decodeLeft = async (mp4Path) => {
+    const { stdout } = await run('ffmpeg', ['-v', 'error', '-i', mp4Path, '-vn', '-ar', String(SR), '-af', 'pan=mono|c0=c0', '-f', 'f32le', 'pipe:1'], {
+      encoding: 'buffer', maxBuffer: 1 << 26,
+    });
+    return new Float32Array(stdout.buffer, stdout.byteOffset, stdout.byteLength / 4);
+  };
+  // Exact Goertzel / DFT magnitude in dBFS at 240 Hz over a 50 ms (2400-sample, 12-cycle) window.
+  const musicDbAt = (pcm, sampleStart, winSamples = 2400) => {
+    let re = 0;
+    let im = 0;
+    const w = (2 * Math.PI * 240) / SR;
+    for (let i = 0; i < winSamples; i++) {
+      const s = pcm[sampleStart + i] ?? 0;
+      const ph = w * i;
+      re += s * Math.cos(ph);
+      im += s * Math.sin(ph);
+    }
+    const rms = Math.hypot(re, im) * (Math.SQRT2 / winSamples);
+    return 20 * Math.log10(rms + 1e-9);
+  };
+
+  // 1. Export with duck omitted vs duck: false must be sample-for-sample identical, and duck: true lowers during speech.
+  const expOmit = await exported('duck-speech.mp4', 'duck-omit.mp4', {}, { sounds: [{ name: 'duck-bgm.wav' }] });
+  const expFalse = await exported('duck-speech.mp4', 'duck-false.mp4', {}, { sounds: [{ name: 'duck-bgm.wav', duck: false }] });
+  const expDuck = await exported('duck-speech.mp4', 'duck-true.mp4', {}, { sounds: [{ name: 'duck-bgm.wav', duck: true }] });
+  const expMute = await exported('silent.mp4', 'duck-mute.mp4', {}, { sounds: [{ name: 'duck-bgm.wav', duck: true }] });
+  const [pcmOmit, pcmFalse, pcmDuck, pcmMute] = await Promise.all([
+    decodeLeft(expOmit.path), decodeLeft(expFalse.path), decodeLeft(expDuck.path), decodeLeft(expMute.path),
+  ]);
+  assert.equal(Buffer.compare(Buffer.from(pcmOmit.buffer, pcmOmit.byteOffset, pcmOmit.byteLength), Buffer.from(pcmFalse.buffer, pcmFalse.byteOffset, pcmFalse.byteLength)), 0, 'duck: false must match omitted sample-for-sample');
+
+  const fullMusicDb = musicDbAt(pcmFalse, Math.round(2.5 * SR));
+  // Intro silence (0.3s), silent middle section (5.4s), outro silence (9.5s, after 8.6 + 0.77s hold+release): music full level.
+  for (const t of [0.3, 5.4, 9.5]) {
+    const d = Math.abs(musicDbAt(pcmDuck, Math.round(t * SR)) - fullMusicDb);
+    assert.ok(d <= 0.5, `silent section at ${t}s should stay full level: diff ${d.toFixed(2)} dB`);
+  }
+  // During speech and across 200 ms inter-word gaps (2.0s, 2.9s, 3.8s, 6.9s, 7.9s): music stays ducked ~12 dB without pumping!
+  for (const t of [1.5, 2.0, 2.4, 2.9, 3.3, 3.8, 4.2, 6.4, 6.9, 7.4, 7.9, 8.3]) {
+    const drop = musicDbAt(pcmDuck, Math.round(t * SR)) - fullMusicDb;
+    assert.ok(drop <= -11.0 && drop >= -13.0, `speech/gap at ${t}s should stay ducked ~-12 dB without pumping: ${drop.toFixed(2)} dB`);
+  }
+  // No-sound video: music with duck: true stays at full volume.
+  assert.ok(Math.abs(musicDbAt(pcmMute, Math.round(0.5 * SR)) - fullMusicDb) <= 0.5, 'no-sound video must not duck music');
+
+  // 2. 20 random start times: preview (play) vs export music level diff <= 0.5 dB, and mid-speech starts never pop loud.
+  const startsUs = [
+    120_000, 680_000, 1_080_000, 1_240_000, 1_560_000,
+    2_040_000, 2_480_000, 2_920_000, 3_400_000, 3_880_000,
+    4_240_000, 4_600_000, 4_880_000, 5_160_000, 5_560_000,
+    6_160_000, 6_840_000, 7_440_000, 8_240_000, 9_120_000,
+  ];
+  assert.equal(startsUs.length, 20);
+  const capturePreview = (videoName, edit, soundOpts, starts) => page.run(async (videoName, edit, soundOpts, starts) => {
+    const eng = new Engine();
+    const media = await eng.open(await bytes(videoName));
+    const bgm = await eng.open(await bytes('duck-bgm.wav'));
+    const sounds = [{ media: bgm, ...soundOpts }];
+    const out = [];
+    const { start } = AudioBufferSourceNode.prototype;
+    try {
+      for (const fromUs of starts) {
+        const chunks = [];
+        let gotSamples = 0;
+        let pb = null;
+        AudioBufferSourceNode.prototype.start = function (when, offset) {
+          const ch0 = this.buffer.getChannelData(0).slice();
+          chunks.push(ch0);
+          gotSamples += ch0.length;
+          const ret = start.call(this, when, offset);
+          if (gotSamples >= 14400) queueMicrotask(() => pb?.stop());
+          return ret;
+        };
+        pb = media.play(edit, { fromUs, sounds, onPicture: (p) => p.close() });
+        await pb.done;
+        const total = Math.min(gotSamples, 14400);
+        const pcm = new Float32Array(total);
+        let at = 0;
+        for (const c of chunks) {
+          const n = Math.min(c.length, total - at);
+          pcm.set(c.subarray(0, n), at);
+          at += n;
+        }
+        out.push({ fromUs, pcm: await base64(new Blob([pcm])) });
+      }
+    } finally {
+      AudioBufferSourceNode.prototype.start = start;
+      await bgm.close();
+      await media.close();
+      eng.close();
+    }
+    return out;
+  }, videoName, edit, soundOpts, starts);
+
+  const previews = await capturePreview('duck-speech.mp4', {}, { duck: true }, startsUs);
+  for (const { fromUs, pcm: b64 } of previews) {
+    const buf = Buffer.from(b64, 'base64');
+    const prevPcm = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+    const expSample = Math.round((fromUs * SR) / S);
+    // Compare 5 windows of 50 ms each (250 ms from start, skipping tiny AAC encoder priming drift <= 22 ms).
+    for (let w = 0; w < 5; w++) {
+      const wOff = w * 2400;
+      const prevDb = musicDbAt(prevPcm, wOff);
+      const expDb = musicDbAt(pcmDuck, expSample + wOff);
+      const diff = Math.abs(prevDb - expDb);
+      assert.ok(diff <= 0.5, `start=${fromUs / S}s win=${w}: preview ${prevDb.toFixed(2)} vs export ${expDb.toFixed(2)} (diff ${diff.toFixed(2)} dB)`);
+    }
+    // Mid-speech starts must already be ducked in the very first 50 ms window (never pop loud first).
+    if ([1_560_000, 2_480_000, 3_400_000, 6_840_000, 7_440_000].includes(fromUs)) {
+      const firstDrop = musicDbAt(prevPcm, 0) - fullMusicDb;
+      assert.ok(firstDrop <= -11.0, `mid-speech start=${fromUs / S}s popped loud first: ${firstDrop.toFixed(2)} dB`);
+    }
+  }
+
+  // 3. Transitions (dissolve) and speed changes (2x and 0.5x): export and mid-clip preview match within 0.5 dB.
+  const transEdit = {
+    parts: [
+      { startUs: 0, endUs: 4 * S },
+      { startUs: 5 * S, endUs: 9 * S, enter: { kind: 'dissolve', lengthUs: 600_000 } },
+    ],
+  };
+  const expTrans = await exported('duck-speech.mp4', 'duck-trans.mp4', transEdit, { sounds: [{ name: 'duck-bgm.wav', duck: true }] });
+  const pcmTrans = await decodeLeft(expTrans.path);
+  const prevTrans = await capturePreview('duck-speech.mp4', transEdit, { duck: true }, [3_800_000, 4_200_000, 5_600_000]);
+  for (const { fromUs, pcm: b64 } of prevTrans) {
+    const buf = Buffer.from(b64, 'base64');
+    const prevPcm = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+    const expSample = Math.round((fromUs * SR) / S);
+    const diff = Math.abs(musicDbAt(prevPcm, 2400) - musicDbAt(pcmTrans, expSample + 2400));
+    assert.ok(diff <= 0.5, `transition start=${fromUs / S}s: diff ${diff.toFixed(2)} dB`);
+  }
+
+  const speedEdit = {
+    parts: [
+      { startUs: 0, endUs: 5 * S, speed: 2 }, // 2.5 s output: speech at 0.6..2.25 s
+      { startUs: 5 * S, endUs: 8 * S, speed: 0.5 }, // 6.0 s output: silence 2.5..4.5 s, speech 4.5..8.5 s
+    ],
+  };
+  const expSpeed = await exported('duck-speech.mp4', 'duck-speed.mp4', speedEdit, { sounds: [{ name: 'duck-bgm.wav', duck: true }] });
+  const pcmSpeed = await decodeLeft(expSpeed.path);
+  const prevSpeed = await capturePreview('duck-speech.mp4', speedEdit, { duck: true }, [1_200_000, 3_400_000, 5_600_000]);
+  for (const { fromUs, pcm: b64 } of prevSpeed) {
+    const buf = Buffer.from(b64, 'base64');
+    const prevPcm = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+    const expSample = Math.round((fromUs * SR) / S);
+    const diff = Math.abs(musicDbAt(prevPcm, 2400) - musicDbAt(pcmSpeed, expSample + 2400));
+    assert.ok(diff <= 0.5, `speed start=${fromUs / S}s: diff ${diff.toFixed(2)} dB`);
+  }
+  assert.ok(musicDbAt(pcmSpeed, Math.round(1.4 * SR)) - fullMusicDb <= -11.0, '2x speech part should duck music');
+  assert.ok(Math.abs(musicDbAt(pcmSpeed, Math.round(3.6 * SR)) - fullMusicDb) <= 0.5, '0.5x silent stretch should release music');
+  assert.ok(musicDbAt(pcmSpeed, Math.round(6.0 * SR)) - fullMusicDb <= -11.0, '0.5x speech stretch should duck music');
+
+  // 4. Damaged audio packet or truncated tail in the 1 s warmup window must never fail playback starting 0.5 s later.
+  const hurtSpeech = await readFile(join(dir, 'duck-speech.mp4'));
+  const { stdout: pktJson } = await run('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'packet=pos,size,pts_time', '-of', 'json', join(dir, 'duck-speech.mp4')], { maxBuffer: 1 << 26 });
+  const aPkts = JSON.parse(pktJson).packets.map(({ pos, size, pts_time: pts }) => ({ pos: Number(pos), size: Number(size), pts: Number(pts) }));
+  const badPkts = aPkts.filter(({ pts }) => pts >= 1.9 && pts <= 2.1);
+  assert.ok(badPkts.length > 0, 'expected audio packets near 2.0 s');
+  for (const { pos, size } of badPkts) hurtSpeech.fill(0xff, pos, pos + size);
+  await writeFile(join(dir, 'duck-hurt.mp4'), hurtSpeech);
+  const prevHurt = await capturePreview('duck-hurt.mp4', {}, { duck: true }, [2_500_000]);
+  assert.equal(prevHurt.length, 1);
+  const hurtBuf = Buffer.from(prevHurt[0].pcm, 'base64');
+  assert.ok(hurtBuf.byteLength >= 4800 * 4, 'playback 0.5 s after damaged audio must still produce sound');
+
+  // Truncated MKV tail: start 0.5 s after a mid-file point while tail is missing — warmup must not error out.
+  await ffmpeg('-i', join(dir, 'duck-speech.mp4'), '-c', 'copy', join(dir, 'duck-speech.mkv'));
+  const truncMkv = await cutTo('duck-speech.mkv', 0.45);
+  const prevTrunc = await capturePreview(truncMkv, {}, { duck: true }, [2_500_000]);
+  assert.equal(prevTrunc.length, 1);
+  assert.ok(Buffer.from(prevTrunc[0].pcm, 'base64').byteLength >= 4800 * 4, 'playback on truncated file must still produce sound');
+
+  // 5. Joined reel (one silent file, one 44.1 kHz mono file, one stereo speech file): mid-clip play matches export.
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=25:d=3',
+    '-f', 'lavfi', '-i', `aevalsrc='0.28*sin(2*PI*1440*t)*between(t,0.4,2.4)':s=44100:d=3`,
+    '-c:v', 'mpeg4', '-q:v', '5', '-c:a', 'aac', '-b:a', '96k', '-ac', '1', '-ar', '44100',
+    join(dir, 'duck-mono44.mp4'),
+  );
+  const joinEdit = {
+    canvas: { width: 320, height: 180, fps: 25 },
+    parts: [
+      { file: 1, startUs: 0, endUs: 2 * S },
+      { file: 2, startUs: 0, endUs: 2 * S },
+      { file: 3, startUs: 0, endUs: 3 * S },
+    ],
+  };
+  const joinRes = await page.run(async (joinEdit, starts) => {
+    const eng = new Engine();
+    const [a, b, c, bgm] = await Promise.all(['duck-speech.mp4', 'silent.mp4', 'duck-mono44.mp4', 'duck-bgm.wav'].map(async (n) => eng.open(await bytes(n))));
+    const reel = eng.join({ 1: a, 2: b, 3: c });
+    const sounds = [{ media: bgm, duck: true }];
+    const exp = await reel.export(joinEdit, { sounds, copy: 'never' });
+    const expB64 = await base64(exp.file);
+    exp.release();
+    const previews = [];
+    const { start } = AudioBufferSourceNode.prototype;
+    try {
+      for (const fromUs of starts) {
+        const chunks = [];
+        let gotSamples = 0;
+        let pb = null;
+        AudioBufferSourceNode.prototype.start = function (when, offset) {
+          const ch0 = this.buffer.getChannelData(0).slice();
+          chunks.push(ch0);
+          gotSamples += ch0.length;
+          const ret = start.call(this, when, offset);
+          if (gotSamples >= 14400) queueMicrotask(() => pb?.stop());
+          return ret;
+        };
+        pb = reel.play(joinEdit, { fromUs, sounds, onPicture: (p) => p.close() });
+        await pb.done;
+        const total = Math.min(gotSamples, 14400);
+        const pcm = new Float32Array(total);
+        let at = 0;
+        for (const ch of chunks) {
+          const n = Math.min(ch.length, total - at);
+          pcm.set(ch.subarray(0, n), at);
+          at += n;
+        }
+        previews.push({ fromUs, pcm: await base64(new Blob([pcm])) });
+      }
+    } finally {
+      AudioBufferSourceNode.prototype.start = start;
+      await reel.close();
+      for (const m of [a, b, c, bgm]) await m.close();
+      eng.close();
+    }
+    return { expB64, previews };
+  }, joinEdit, [1_600_000, 3_200_000, 5_000_000]);
+  await writeFile(join(dir, 'duck-joined.mp4'), Buffer.from(joinRes.expB64, 'base64'));
+  const pcmJoin = await decodeLeft(join(dir, 'duck-joined.mp4'));
+  for (const { fromUs, pcm: b64 } of joinRes.previews) {
+    const buf = Buffer.from(b64, 'base64');
+    const prevPcm = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+    const expSample = Math.round((fromUs * SR) / S);
+    const diff = Math.abs(musicDbAt(prevPcm, 2400) - musicDbAt(pcmJoin, expSample + 2400));
+    assert.ok(diff <= 0.5, `joined reel start=${fromUs / S}s: diff ${diff.toFixed(2)} dB`);
+  }
+
+  // 6. Two-threshold hysteresis + bracketing warmup: 1 s loud speech followed by 5 s steady -35.5 dBFS stereo tone
+  // (hovering inside the -37..-34 dBFS band) must stay solidly ducked with zero pumping in export, AND mid-clip
+  // playback at 4.5 s (where 1 s lookback alone cannot decide, widening to 4 s -> 0.5 s) must match export within 0.5 dB.
+  const amp355 = (10 ** (-35.5 / 20) * Math.SQRT2).toFixed(6);
+  const subExpr = `(0.28*between(t,0,1)+${amp355}*between(t,1,6))*sin(2*PI*1440*t)`;
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=25:d=6',
+    '-f', 'lavfi', '-i', `aevalsrc='${subExpr}|${subExpr}':s=48000:d=6`,
+    '-c:v', 'mpeg4', '-q:v', '5', '-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000',
+    join(dir, 'duck-subthresh.mp4'),
+  );
+  const expSub = await exported('duck-subthresh.mp4', 'duck-subthresh-out.mp4', {}, { sounds: [{ name: 'duck-bgm.wav', duck: true }] });
+  const pcmSub = await decodeLeft(expSub.path);
+  for (const sec of [1.5, 2.5, 3.5, 4.5, 5.2]) {
+    const drop = musicDbAt(pcmSub, Math.round(sec * SR)) - fullMusicDb;
+    assert.ok(drop <= -11.0, `hysteresis must hold steady -35.5 dBFS ducked at ${sec}s: ${drop.toFixed(2)} dB`);
+  }
+  const prevSub = await capturePreview('duck-subthresh.mp4', {}, { duck: true }, [4_500_000]);
+  const subBuf = Buffer.from(prevSub[0].pcm, 'base64');
+  const subPcm = new Float32Array(subBuf.buffer, subBuf.byteOffset, subBuf.byteLength / 4);
+  const subDiff = Math.abs(musicDbAt(subPcm, 2400) - musicDbAt(pcmSub, Math.round(4.5 * SR) + 2400));
+  assert.ok(subDiff <= 0.5, `steady -35.5 dBFS mid-clip play vs export diff ${subDiff.toFixed(2)} dB`);
+  assert.ok(musicDbAt(subPcm, 0) - fullMusicDb <= -11.0, 'mid-clip play on steady -35.5 dBFS must stay ducked');
+});

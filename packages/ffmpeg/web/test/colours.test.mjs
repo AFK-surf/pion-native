@@ -90,12 +90,27 @@ async function shown(name, times, isBoxed = true) {
     await writeFile(at(media = `bare-${name}`), data);
   }
   return page.run(async (name, times, count) => {
-    const video = Object.assign(document.createElement('video'), { muted: true, preload: 'auto', src: `/media/${name}` });
-    await new Promise((resolve, reject) => Object.assign(video, { onloadeddata: resolve, onerror: () => reject(new Error(video.error.message)) }));
+    const video = Object.assign(document.createElement('video'), { muted: true, preload: 'auto' });
+    // `seeked` may come before the picture does, and then the one before is drawn, or nothing. So each picture is waited for by its own
+    // time, and asked for before it can come, the first one too: nobody is told later of one that came while nobody asked. The timer also
+    // holds on to the video: Chrome throws one away to which nothing but such a question refers, and then the test would wait for ever.
+    const picture = (time, go) => new Promise((resolve, reject) => {
+      const told = [];
+      const look = (_, { mediaTime }) => {
+        told.push(mediaTime);
+        if (Math.abs(mediaTime - time) <= 0.1) resolve();
+        else video.requestVideoFrameCallback(look);
+      };
+      video.requestVideoFrameCallback(look);
+      video.onerror = () => reject(new Error(video.error.message));
+      setTimeout(() => reject(new Error(`no picture for ${time} s in 20 s, only for [${told}]`)), 20000);
+      go();
+    });
+    await picture(0, () => { video.src = `/media/${name}`; });
     const canvas = new OffscreenCanvas(video.videoWidth, video.videoHeight).getContext('2d', { willReadFrequently: true });
     const seen = [];
     for (const time of times) {
-      await new Promise((resolve) => Object.assign(video, { onseeked: resolve, currentTime: time }));
+      await picture(time, () => { video.currentTime = time; });
       canvas.drawImage(video, 0, 0);
       const y = video.videoHeight / 2;
       seen.push(Array.from({ length: count }, (_, i) => [...canvas.getImageData((i + 0.5) * (video.videoWidth / count), y, 1, 1).data.slice(0, 3)]));

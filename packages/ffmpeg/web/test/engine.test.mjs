@@ -3658,10 +3658,14 @@ test('an export takes little longer because of the colours that the file names',
   await ffmpeg('-f', 'lavfi', '-i', 'gradients=s=1920x1080:r=30:d=0.5:c0=0x7a5a48:c1=0x4a6a88:c2=0x6a8a5a:c3=0xc8b8a0:nb_colors=4:seed=7:type=radial,format=yuv420p,noise=alls=4:allf=t',
     '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'soft-mpeg4.mp4'));
   await exported('soft-mpeg4.mp4', 'soft.mp4', {}, { videoBitRate: 2e7 });
+  // Colours of P3 that BT.709 has not: each pixel of them is worked out by itself, the slow way.
+  await ffmpeg('-f', 'lavfi', '-i', 'gradients=s=1920x1080:r=30:d=0.5:c0=0x00ff10:c1=0x10f000:c2=0xff1000:c3=0xf00020:nb_colors=4:seed=7:type=radial,format=yuv420p,noise=alls=8:allf=t',
+    '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'vivid-mpeg4.mp4'));
+  await exported('vivid-mpeg4.mp4', 'vivid.mp4', {}, { videoBitRate: 2e7 });
   const joined = { canvas: { width: 1920, height: 1080, fps: 30 } }; // where primaries are changed
   const named = {
     plain: ['full-hd', 1, 0], sd: ['full-hd', 5, 0], sdFull: ['full-hd', 5, 1], full: ['full-hd', 1, 1],
-    soft: ['soft', 1, 0, 1, joined], p3: ['soft', 1, 0, 12, joined],
+    soft: ['soft', 1, 0, 1, joined], p3: ['soft', 1, 0, 12, joined], vivid: ['vivid', 1, 0, 12, joined],
   };
   await Promise.all(Object.entries(named).map(([name, [file, matrix, full, primaries = 1]]) => ffmpeg('-i', join(dir, `${file}.mp4`), '-c', 'copy',
     '-bsf:v', `h264_metadata=colour_primaries=${primaries}:matrix_coefficients=${matrix}:video_full_range_flag=${full}`,
@@ -3681,7 +3685,9 @@ test('an export takes little longer because of the colours that the file names',
   }
   const what = `${JSON.stringify(best)} ms in FFmpeg`;
   for (const name of ['sd', 'sdFull', 'full']) assert.ok(best[name] < 4 * best.plain, what);
-  assert.ok(best.p3 < 9 * best.soft, what);
+  // Not against `soft`, which is little but copying: how the two compare goes by the machine. A third to not quite a half on
+  // those known; two thirds where all of P3 is worked out pixel by pixel.
+  assert.ok(best.p3 < 0.58 * best.vivid, what);
 });
 
 // Files that have nothing in common: size, shape, rate, codec, colours, and sound or none.

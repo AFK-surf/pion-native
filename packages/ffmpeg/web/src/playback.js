@@ -21,6 +21,8 @@ export class Playback {
   paused = false;
   moving = false; // the clock is meant to run
   over = false; // everything has arrived
+  shownUs = -1; // the time of the last picture shown
+  leastUs = 0; // that of the earliest that may be shown yet
   held = false; // it waits for the pictures, which came too late
   origin = null; // when `fromUs` was, by the clock of the context
   pictures = [];
@@ -57,6 +59,9 @@ export class Playback {
         const at = this.align(this.positionUs);
         this.halt();
         this.drop();
+        // The first picture is the one due now, or even one before it (`smoothClock` is ahead of `positionUs`), which the
+        // page has by now. Only one drawn on a card that was lost may be gone, and is given again.
+        this.leastUs = outside === 'draw' ? this.shownUs : this.shownUs + 1;
         if (!this.paused) this.say('waiting');
         this.start(at, [...without, outside]);
       },
@@ -232,6 +237,8 @@ export class Playback {
       due = this.pictures.shift();
     }
     if (due === null) return;
+    if (due.atUs < this.leastUs) return due.picture.close();
+    this.shownUs = due.atUs;
     if (this.onPicture) this.onPicture(due.picture, due.atUs); // who closes it
     else due.picture.close();
   }

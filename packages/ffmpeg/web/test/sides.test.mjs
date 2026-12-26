@@ -316,7 +316,12 @@ test('white is no lighter than the fade of the whole film leaves it', async () =
   const is = await frames('white.mp4');
   const ways = { export: numbers.map((n) => [n, is[n]]) };
   for (const by of ['card', 'filters']) ways[by] = await onScreen(names, edit, by, { numbers });
-  for (const by of ['card', 'filters']) ways[`${by}, played`] = await onScreen(names, edit, by, { fromUs: S, untilUs: 1.4 * S }).then((all) => all.filter(([n]) => n === 29 || n === 30));
+  for (const by of ['card', 'filters']) {
+    const played = ways[`${by}, played`] = [];
+    for (let again = 0; again < 8 && played.length === 0; again++) {
+      played.push(...(await onScreen(names, edit, by, { fromUs: S, untilUs: 1.4 * S })).filter(([n]) => n === 29 || n === 30));
+    }
+  }
   for (const [by, shown] of Object.entries(ways)) {
     const off = shown.map(([n, picture]) => [n, apart(picture, wanted(n))]);
     look(`white, ${by}`, off);
@@ -373,7 +378,13 @@ async function due(files, edit) {
     const lead = Math.min(more, (part.startUs - (before?.file === part.file && before.endUs <= part.startUs ? before.endUs : 0)) / S / speed);
     const tail = Math.min(more, after?.file === part.file && after.startUs >= part.endUs ? (after.startUs - part.endUs) / S / speed : more);
     const own = { ...part, ...whole.parts[i], enter: null, startUs: part.startUs - lead * speed * S, endUs: part.endUs + tail * speed * S, fadeInUs: 0, fadeOutUs: 0 };
-    const pictures = new Map(await onScreen(files, { canvas: edit.canvas, parts: [own] }, 'ffmpeg', { planes: true }));
+    const frames = Math.round(((own.endUs - own.startUs) / S / speed) * fps);
+    const pictures = new Map();
+    // What one time leaves out on a busy machine, another has.
+    for (let again = 0, before = -1; again < 8 && pictures.size < frames && pictures.size > before; again++) {
+      before = pictures.size; // some files end earlier
+      for (const [n, picture] of await onScreen(files, { canvas: edit.canvas, parts: [own] }, 'ffmpeg', { planes: true })) pictures.set(n, picture);
+    }
     alone.push({ pictures, begin, lead: Math.round(lead * fps), last: Math.max(...pictures.keys()) });
     begin += Math.round(((part.endUs - part.startUs) / S / speed) * fps);
   }

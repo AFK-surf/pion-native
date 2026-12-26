@@ -14,7 +14,7 @@
 #define PWE_API
 #endif
 
-#define PWE_ABI 1
+#define PWE_ABI 2
 
 #define PWE_OK 0
 #define PWE_FAILED (-1)   // the engine gave up; why is in its log alone
@@ -37,6 +37,7 @@ typedef struct pwe_run {
     const float *pcm; // 16 kHz, one channel
     int32_t samples;
     int32_t threads;
+    int32_t processors;   // 0: always `threads`. Else they are the most, and jobs at work at once share so many processors
     int32_t translate;    // to English
     const char *language; // "" finds out
     const char *prompt;   // "" for none

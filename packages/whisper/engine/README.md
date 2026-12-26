@@ -22,7 +22,9 @@ sh fetch.sh <target> whisper-libs
 
 - **No code from elsewhere.** `left_out.cpp` stands in for the two files that load libraries.
 - **No environment variables.** Every `getenv` answers that there is none, except the one that keeps ggml from starting a debugger.
-- **Threads sleep while they wait for each other.** ggml lets them turn in place until the last one is there, and when there are more threads than processors, that is often the one that has none. `wait.patch` puts [`pion_whisper_wait.h`](../native/pion_whisper_wait.h) in the place of that: a thread turns for a moment, then it sleeps, and the last one wakes it. Linux, Android and Apple's systems do it with a mutex and a condition of pthread, Windows with `SRWLOCK` and `CONDITION_VARIABLE`. The patch is made for release 1.9.6.
+- **Threads sleep while they wait for each other.** ggml lets them turn in place until the last one is there, and when there are more threads than processors, that is often the one that has none. `wait.patch` puts [`pion_whisper_wait.h`](../native/pion_whisper_wait.h) in the place of that: a thread turns for a moment, then it sleeps, and the last one wakes it. Linux, Android and Apple's systems do it with a mutex and a condition of pthread, Windows with `SRWLOCK` and `CONDITION_VARIABLE`.
+- **Recordings that are heard at once share the processor.** ggml makes its threads anew for each piece of the work: 30 s of sound, then one word or a part of one after the other. `share.patch` has it ask [`pion_whisper_share.h`](../native/pion_whisper_share.h) each time how many there may be: the processors, divided by the pieces that are under way.
+- **The numbers are the same with any number of threads.** For a single word ggml cuts the sound into as many parts as there are threads and adds up what comes of each, and with floating point another cut gives another sum. `share.patch` turns that off; ggml then divides that work as it does for several words.
 - **The processor's code twice.** For Linux, Windows and Android all of `ggml-cpu` is compiled a second time for newer processors, and every name in it gets a prefix. `cpu.cpp` chooses when the library is loaded.
 - **Nothing is taken down when the program ends.** A program may leave while a job is at work, or without closing its model; ggml-metal would abort over that.
 - **Smaller shaders.** The Metal shaders lie in the library without comments and without tables for formats that Whisper's models do not use.
@@ -30,6 +32,8 @@ sh fetch.sh <target> whisper-libs
 
 ## A new version
 
-1. Name the release and its SHA-256 in `source.tsv`, build every target, and run `native/pion_whisper_real_test.c` with each. The build stops when `wait.patch` does not fit any more: then see how the new release waits at the end of a step (`ggml_barrier`) and for work (`ggml_graph_compute_poll_for_work`), and make it anew.
+1. Name the release and its SHA-256 in `source.tsv`, build every target, and run `native/pion_whisper_real_test.c` with each. Both patches are made for release 1.9.6, and the build stops when one does not fit any more. Then make it anew:
+   - `wait.patch`: how does the new release wait at the end of a step (`ggml_barrier`) and for work (`ggml_graph_compute_poll_for_work`)?
+   - `share.patch`: where does a piece of the work begin and end (`ggml_graph_compute`), and does anything there cut its work by the number of threads and add up the parts (in 1.9.6 `use_split_kv_path` alone)? Compare what `whisper_get_logits_from_state` gives with 1, 2, 3 and 4 threads, bit by bit.
 2. Read what changed in `whisper_model_load` and hold `native/pion_whisper_model.h` against it.
 3. Put the archives on a release page of their own, and their SHA-256 into `prebuilt.tsv` and `../pion.toml`; CI compares the two. Never change an archive that is there already.

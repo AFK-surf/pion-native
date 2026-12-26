@@ -4,7 +4,9 @@
 //   cc -std=c11 native/pion_whisper.c native/pion_whisper_real_test.c -Llibs/lib -lwhisper_engine -lpthread -o real
 //   ./real voice/ggml-tiny-q5_1.bin voice/jfk.wav
 
-#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#if defined(__linux__)
+#define _GNU_SOURCE 1 // RTLD_NEXT
+#elif !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 
@@ -187,12 +189,12 @@ static void test_close(void) {
     CHECK(pion_whisper_model_close(m) == 0);
 }
 
-// Several at once, with more threads than there are processors and another number of them for each: first called off in
-// the middle, then to the end. ggml alone lets the threads turn until the last one is there (`pion_whisper_wait.h`), and
-// then this takes a hundred times as long.
+// Several at once: called off in the middle, then to the end, both with more threads than there are processors and another
+// number of them for each, then sharing the processors. ggml alone lets the threads turn until the last one is there
+// (`pion_whisper_wait.h`), and then this takes a hundred times as long.
 static void test_crowd(void) {
     enum { JOBS = 4 };
-    static const int32_t THREADS[2][JOBS] = {{16, 3, 32, 7}, {4, 9, 2, 16}};
+    static const int32_t THREADS[3][JOBS] = {{16, 3, 32, 7}, {4, 9, 2, 16}, {0, 0, 0, 0}};
     static char alone[2000], all[2000];
     int64_t h[JOBS], out[3];
     char *text;
@@ -211,21 +213,79 @@ static void test_crowd(void) {
         pion_whisper_free(text);
         CHECK(pion_whisper_job_close(h[i]) == 0);
     }
-    t = cpu();
-    const double from = now();
-    for (int i = 0; i < JOBS; i++) {
-        h[i] = begin(m, "en", 1, THREADS[1][i], 0);
+    for (int k = 1; k < 3; k++) {
+        t = cpu();
+        const double from = now();
+        for (int i = 0; i < JOBS; i++) {
+            h[i] = begin(m, "en", 1, THREADS[k][i], 0);
+        }
+        for (int i = 0; i < JOBS; i++) {
+            CHECK(hear(h[i], 1, all, sizeof all, &n) == PION_WHISPER_END);
+            CHECK(strcmp(all, alone) == 0);
+        }
+        const double each = (cpu() - t) / JOBS;
+        printf("one with one thread took %.2f s of the processors, each of %d %s %.2f, all of them %.2f s\n", one, JOBS, k == 1 ? "with 2 to 16 threads" : "that share them", each, now() - from);
+        CHECK(each < 3 * one);
     }
-    for (int i = 0; i < JOBS; i++) {
-        CHECK(hear(h[i], 1, all, sizeof all, &n) == PION_WHISPER_END);
-        CHECK(strcmp(all, alone) == 0);
-    }
-    const double each = (cpu() - t) / JOBS;
-    printf("one with one thread took %.2f s of the processors, each of %d with up to %d threads %.2f, all of them %.2f s\n", one, JOBS, (int)THREADS[1][JOBS - 1], each, now() - from);
-    CHECK(each < 3 * one);
     CHECK(pion_whisper_model_close(m) == 0);
     end_after(0);
 }
+
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
+
+// The engine calls this one, which counts and lets the system do the work.
+static atomic_int g_made;
+int pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*run)(void *), void *arg) {
+    int (*make)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+    *(void **)&make = dlsym(RTLD_NEXT, "pthread_create");
+    atomic_fetch_add(&g_made, 1);
+    return make(t, a, run, arg);
+}
+
+static void read_file(void *f, void *to, size_t n) {
+    if (fread(to, 1, n, f) != n) {
+        memset(to, 0, n);
+    }
+}
+static int end_of_file(void *f) { return ungetc(fgetc(f), f) == EOF; }
+static int goes_on(void *p) { return p != NULL; }
+static void ignore_sentence(void *p, int64_t from, int64_t to, const char *text) { (void)p, (void)from, (void)to, (void)text; }
+static void ignore_percent(void *p, int32_t percent) { (void)p, (void)percent; }
+
+// How many threads the engine makes while it hears the voice.
+static int made_for(pwe_model *m, int32_t threads, int32_t processors) {
+    static float pcm[PION_WHISPER_RATE * 11];
+    const int32_t n = g_samples < PION_WHISPER_RATE * 11 ? (int32_t)g_samples : PION_WHISPER_RATE * 11;
+    for (int32_t i = 0; i < n; i++) {
+        pcm[i] = (float)g_pcm[i] / 32768.0f;
+    }
+    pwe_run r = {.pcm = pcm, .samples = n, .threads = threads, .processors = processors, .language = "en", .prompt = "", .stop = goes_on, .heard = ignore_sentence, .progress = ignore_percent};
+    pwe_job *j = pwe_job_open(m);
+    g_made = 0;
+    const int32_t rc = j != NULL ? pwe_job_run(j, &r) : PWE_FAILED;
+    pwe_job_close(j);
+    return rc == PWE_OK ? g_made : -1;
+}
+
+// `engine/share.patch` is in this engine: each piece of the work gets its share of the processors and gives it back when it
+// is over, or there would be less for the next one. The work consists of the same pieces with any number of threads, since
+// every number in it is the same. What `made_for(m, 4, 1)` counts are threads for other things. How the processors are
+// shared is in `pion_whisper_test.c`.
+static void test_share(void) {
+    FILE *f = fopen(g_path, "rb");
+    pwe_model *m = pwe_model_open(read_file, end_of_file, f, 0);
+    CHECK(m != NULL);
+    fclose(f);
+    const int one = made_for(m, 4, 1), two = made_for(m, 4, 2), again = made_for(m, 4, 2), four = made_for(m, 4, 4), named = made_for(m, 4, 0);
+    printf("threads made for the voice, with 4 at most: %d on 1 processor, %d on 2, %d on 4, %d with a number of one's own\n", one, two, four, named);
+    CHECK(one >= 0 && two - one > 20 && again == two);
+    CHECK(four - one == 3 * (two - one) && named == four);
+    pwe_model_close(m);
+}
+#endif
 
 static void save(size_t n) {
     FILE *f = fopen(g_bad, "wb");
@@ -359,6 +419,9 @@ int main(int argc, char **argv) {
     }
     test_close();
     test_crowd();
+#if defined(__linux__)
+    test_share();
+#endif
     test_damage();
     test_random();
     test_nonsense();

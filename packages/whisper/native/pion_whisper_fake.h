@@ -8,4 +8,5 @@
 int fake_models(void);
 int fake_jobs(void);
 int fake_threads(void);
+int fake_processors(void);
 long long fake_heard_samples(void);

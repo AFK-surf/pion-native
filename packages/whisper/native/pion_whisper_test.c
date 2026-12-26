@@ -74,6 +74,7 @@ static int g_fails = 0;
     } while (0)
 
 #include "pion_whisper_wait_test.h"
+#include "pion_whisper_share.h"
 
 // The runtime's, in small: what `pion_whisper_own` makes is dropped by hand.
 static void (*g_drop)(void *);
@@ -437,6 +438,53 @@ static void test_text(void) {
 
 // ---- Jobs ----
 
+// ---- The threads of a piece ----
+
+static void test_share_of(int processors, int most, const char *want) {
+    char got[80] = "";
+    const int n = (int)strlen(want);
+    for (int i = 0; i < n; i++) {
+        snprintf(got + i, sizeof got - (size_t)i, "%d", pw_share_take(most, processors));
+    }
+    for (int i = 0; i < n; i++) {
+        pw_share_give();
+    }
+    if (strcmp(got, want) != 0) {
+        fprintf(stderr, "%d processors, at most %d threads: %s, want %s\n", processors, most, got, want);
+    }
+    CHECK(strcmp(got, want) == 0);
+}
+static atomic_int g_share_wrong;
+static TH_RET share_some(void *p) {
+    (void)p;
+    for (int i = 0; i < 20000; i++) {
+        const int threads = pw_share_take(4, 8);
+        if (threads < 1 || threads > 4) {
+            atomic_fetch_add(&g_share_wrong, 1);
+        }
+        pw_share_give();
+    }
+    return 0;
+}
+static void test_share(void) {
+    th_t t[8];
+    for (int i = 0; i < 8; i++) {
+        t[i] = th_start(share_some, NULL);
+    }
+    for (int i = 0; i < 8; i++) {
+        th_join(t[i]);
+    }
+    EQ(g_share_wrong, 0);
+    // One piece after the other begins. Each time all are over, as at first.
+    test_share_of(8, 4, "4432222111");
+    test_share_of(18, 4, "444443332222222221");
+    test_share_of(4, 2, "2221111");
+    test_share_of(2, 1, "111");
+    test_share_of(1, 1, "111");
+    test_share_of(16, 1, "111");
+    test_share_of(0, 4, "444444444444"); // a number of one's own
+}
+
 #define RATE PION_WHISPER_RATE
 static int64_t g_m; // a model that is open during the tests of jobs
 
@@ -486,10 +534,18 @@ static void test_job(void) {
     EQ(out[1], 10000000);
     CHECK(strcmp(language, "zh") == 0);
     EQ(fake_threads(), 3);
+    EQ(fake_processors(), 0); // a number of one's own is not shared
     EQ(pion_whisper_model_info(h, out, (const char **)&text), PION_WHISPER_E_BAD_HANDLE);
     EQ(pion_whisper_job_close(h), 0);
     EQ(pion_whisper_job_close(h), PION_WHISPER_E_BAD_HANDLE);
     EQ(pion_whisper_job_next(h, 0, out, &text), PION_WHISPER_E_BAD_HANDLE);
+    const int64_t alone = start("", "", 0, 0);
+    EQ(pion_whisper_job_send(alone, pcm, RATE, 0), RATE);
+    EQ(pion_whisper_job_end(alone), 0);
+    EQ(pion_whisper_job_next(alone, -1, out, &text), PION_WHISPER_END);
+    EQ(fake_threads(), pion_whisper_default_threads());
+    EQ(fake_processors(), processors());
+    EQ(pion_whisper_job_close(alone), 0);
     // Nothing sent at all.
     const int64_t empty = start("zh", "", 0, 0);
     EQ(pion_whisper_job_end(empty), 0);
@@ -800,6 +856,7 @@ int main(int argc, char **argv) {
     make_bytes(51865, TINY);
     save(g_model, g_bytes, g_size);
     test_wait();
+    test_share();
     test_sha256();
     test_text();
     test_model();

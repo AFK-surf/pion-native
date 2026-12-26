@@ -85,13 +85,13 @@ def family(e):
 def ratio(b, c, us, es, cpu=None): # how many times faster `us` is than the best of `es`, machine by machine
     net, rs = b in ("tcp", "http"), []
     for mach, v in data.get((b, c, us), {}).items():
-        if cpu and kind(mach) != cpu: continue
+        if cpu is not None and kind(mach) != cpu: continue
         xs = [st.median(data[b, c, e][mach]) for e in es if data.get((b, c, e), {}).get(mach)]
         if v and xs: rs.append(st.median(v) / max(xs) if net else min(xs) / st.median(v))
     return st.median(rs) if rs else None
 def kind(mach): # `EPYC 7763` of `AMD EPYC 7763 64-Core Processor`, `Xeon 8573C` of `INTEL(R) XEON(R) PLATINUM 8573C`
-    ws = machines[mach]["cpu"][0].replace("(R)", "").replace("XEON", "Xeon").split() if mach in machines else ["?"]
-    return " ".join(w for w in ws if re.fullmatch(r"EPYC|Ryzen|Xeon|Core|\d\w*(-C)?|\?", w))
+    name = machines[mach]["cpu"][0] if mach in machines else "?"
+    return " ".join(re.sub(r"\((R|TM)\)|@.*|\b(AMD|Intel|Platinum|\d+-Core|Processor|CPU)\b", " ", name, flags=re.I).replace("XEON", "Xeon").split()) or name
 def trouble():
     if wrong: print("\nWRONG CHECKSUMS:", wrong)
     if failed: print("\nno result:", {f"{b} {c} {e}": n for (b, c, e), n in failed.items()})

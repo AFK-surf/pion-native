@@ -1,6 +1,7 @@
 # Measuring `aio`
 
 The programs behind the numbers in the package's README. Linux only, and everything stays on `127.0.0.1`.
+[`zio/`](zio/README.md) runs the benchmarks of another library, zio, with `aio` beside Go, Tokio, Asio and Photon.
 
 ```sh
 ./run.sh                 # builds all three programs, then one short round at 100 connections

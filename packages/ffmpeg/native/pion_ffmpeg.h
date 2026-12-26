@@ -334,12 +334,15 @@ int64_t pion_ffmpeg_captions(const char *path, int64_t path_len, const uint8_t *
 // sample rate, channels, samples per channel, stream; 0 at the end; or a negative status.
 int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info);
 
-// The same, but with info[5] = 1 a picture is not RGBA yet: `*out` then goes to pion_ffmpeg_reader_picture, exactly once,
-// also after the reader was closed. That spares a copy of each picture.
+// The same, but a picture is still on its way: `*out` goes to pion_ffmpeg_reader_picture, exactly once, also after the reader
+// was closed. That spares a block of memory and a copy for each. Sound comes as ever.
 int64_t pion_ffmpeg_reader_next_late(int64_t h, uint8_t **out, int64_t *info);
 // Writes `picture` as RGBA to `to`, which has the `len` bytes that reader_next_late returned, and frees it, also with an
-// error.
+// error: with `to` NULL (E_BAD_ARG) it only does that. For what pion_ffmpeg_filter_next_late gave, `h` is 0.
 int32_t pion_ffmpeg_reader_picture(int64_t h, uint8_t *picture, uint8_t *to, int64_t len);
+// Where the bytes of `picture` lie until then, if they are there already, one row behind the other; else NULL, and for more
+// than 16 MiB, where reader_picture asks for large pages.
+const uint8_t *pion_ffmpeg_late_bytes(const uint8_t *picture);
 
 // Whether the last picture was decoded in hardware (0 / 1).
 int32_t pion_ffmpeg_reader_hardware(int64_t h);
@@ -544,6 +547,9 @@ int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info);
 #define PION_FFMPEG_FILTER_INFO_OUTPUT 8
 #define PION_FFMPEG_FILTER_INFO_CELLS  9
 int64_t pion_ffmpeg_filter_next_of(int64_t h, int32_t index, uint8_t **out, int64_t *info);
+// The same, but `*out`, sound too, is still on its way: it goes to pion_ffmpeg_reader_picture, exactly once, also after the
+// filter was closed.
+int64_t pion_ffmpeg_filter_next_late(int64_t h, int32_t index, uint8_t **out, int64_t *info);
 // The caller takes nothing more from that output: what waits in it is freed, and what still comes is dropped. FFmpeg
 // goes on working for it. Inputs that lead nowhere else then take nothing more.
 int32_t pion_ffmpeg_filter_close_output(int64_t h, int32_t index);

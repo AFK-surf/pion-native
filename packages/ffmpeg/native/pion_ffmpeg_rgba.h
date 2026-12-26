@@ -119,10 +119,10 @@ typedef struct {
 static const int16_t RGBA_ALONG[4] = {-2765, 28570, 7885, -922}, RGBA_LOWER[4] = {-1728, 17856, 4928, -576},
                      RGBA_UPPER[4] = {-576, 4928, 17856, -1728}, RGBA_AS_IT_IS[4] = {20480, 0, 0, 0};
 
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
 // Pion's runtime keeps blocks of up to 16 MiB for the next one of that size; a larger one is new for every picture.
 #define RGBA_KEPT ((size_t)16 << 20)
 
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
 // The whole pages of `page` bytes within the `len` bytes at `*at`: their length, and `*at` moves to the first.
 static inline size_t whole_pages(uintptr_t *at, size_t len, size_t page) {
     size_t skip = (size_t)(0 - *at) & (page - 1);

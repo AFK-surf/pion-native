@@ -1,0 +1,37 @@
+# zio's own benchmarks, with `aio` beside them
+
+[lalinsky/zio-benchmarks](https://github.com/lalinsky/zio-benchmarks) compares zio with Go, Tokio, Asio and
+PhotonLibOS. This runs it as it is, at a fixed commit, and adds rows for `aio` with `Backend::Fibers`.
+
+```sh
+./build.sh tree base photon zio zio-main aio=../..   # Ubuntu on x86-64, 15 minutes or so; needs cargo, cmake, g++, zlib and OpenSSL headers
+sudo apt-get install wrk                             # for http
+ulimit -n 65536
+python3 suite.py tree run.log                        # 9 rounds, more than an hour
+python3 table.py run.log --compact aio               # one line for each case
+python3 table.py run.log                             # all rows, as bench.py prints them
+```
+
+To compare versions of `aio`, name more of them, each with a Pion toolchain of its own if it needs one (a directory or
+a commit of Pion). Each becomes two rows, `NAME-st` (one core) and `NAME-mt` (all cores):
+
+```sh
+./build.sh tree old=/some/packages/aio new=/other/packages/aio@/some/pion-toolchain
+```
+
+`table.py` takes the logs of several machines at once. A cell is then the median of their medians.
+
+## What is the same, and what is not
+
+- `bench.py` runs unchanged: `suite.py` loads it, puts rows into its lists and writes down every single result. Order,
+  arguments and time limits are its own. Rounds are run one by one, so that a long run can be ended between two.
+- The programs in `pion/` do what the others do: as many tasks, queues as long, buffers as large, the same work for each
+  item, and the clock starts once the `Io` is open. Each checks that nothing was lost, and `suite.py` that the checksums
+  of `worker_pool` agree between all rows. They use tasks and direct calls only, no `Batch`.
+- `zig-0.17.patch` is the only change to their programs: zio 0.20 calls an error `Closed` that was `ChannelClosed`.
+- zio is built for `x86-64-v3`, so that one build runs on every machine (`ZIG_CPU=native` for its default). The others
+  and `aio` are built as they come, for any x86-64.
+- `http` has no Asio or Photon: they have no such program there.
+- A Pion toolchain needs a newer C library than Ubuntu 22.04 has. There, `suite.py` starts the programs in `pion/` with the
+  one of the machine that built them. The others use the system's.
+- A cell that takes longer than 3 s is run three times, not nine, and the table says so.

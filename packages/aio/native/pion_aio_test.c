@@ -709,31 +709,55 @@ static int raw_to(int port) {
   CHECK(!setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (void *)&one, sizeof one));
   return fd;
 }
-/* The other end has what was put into `fd`, and the listener the client. A `connect` is over before that: on macOS and Windows a
+/* The other end has what was put into each of these, and the listener the client. A `connect` is over before that: on macOS and Windows a
  * thread of the system carries over what goes to this machine itself, a little later. Red when it takes longer than 5 s. */
-static void is_through(int fd) {
-  int left = 0;
-  for (int64_t since = now_us();;) {
+static void are_through(const int *fd, int n) {
+  int64_t since = now_us();
+  for (int i = 0; i < n;) {
+    int left = 0;
 #ifdef _WIN32
     uint32_t info[22] = {0}, first = 0; /* `TCP_INFO_v0`, whose eighth number is what was not confirmed yet */
-    DWORD n;
-    if (WSAIoctl((SOCKET)fd, 0xD8000027 /* SIO_TCP_INFO */, &first, sizeof first, info, sizeof info, &n, NULL, NULL)) return; /* wine: Linux carries it over within `send` */
-    left = (int)info[7];
+    DWORD len; /* wine cannot tell: Linux carries it over within `send` */
+    if (!WSAIoctl((SOCKET)fd[i], 0xD8000027 /* SIO_TCP_INFO */, &first, sizeof first, info, sizeof info, &len, NULL, NULL)) left = (int)info[7];
 #elif defined(__APPLE__)
-    socklen_t n = sizeof left;
-    CHECK(!getsockopt(fd, SOL_SOCKET, SO_NWRITE, &left, &n));
+    socklen_t len = sizeof left;
+    CHECK(!getsockopt(fd[i], SOL_SOCKET, SO_NWRITE, &left, &len));
 #else
-    CHECK(!ioctl(fd, TIOCOUTQ, &left));
+    CHECK(!ioctl(fd[i], TIOCOUTQ, &left));
 #endif
-    if (!left) return;
+    if (!left) { i++; continue; }
     CHECK(now_us() - since < 5000000);
     nap(1);
   }
 }
+static void is_through(int fd) { are_through(&fd, 1); }
+/* So many clients at the door of a listener. */
+static void crowd_at(int port, int *raw, int n) {
+  for (int i = 0; i < n; i++) { raw[i] = raw_to(port); CHECK(put(raw[i], "x", 1) == 1); }
+  are_through(raw, n);
+}
+/* One that was let in and closed, or not taken any more: then it is at the door, or on its way there. */
+static void leaves_door(int64_t io, int64_t l, int raw) {
+  int64_t c;
+  char x;
+  no_wait(raw);
+  while ((c = pion_aio_accept(io, l, 1)) <= 0 && get(raw, &x, 1) < 0 && would_block()) {}
+  if (c > 0) pion_aio_close(io, c);
+  hang_up(raw);
+}
+static int port_of(int fd, int other) { /* of this end, or of the other one */
+  struct sockaddr_storage a;
+  socklen_t n = sizeof a;
+  IS(other ? getpeername(fd, (struct sockaddr *)&a, &n) : getsockname(fd, (struct sockaddr *)&a, &n), 0);
+  return ntohs(((struct sockaddr_in *)&a)->sin_port);
+}
+/* A client that some test before this one left at the door would come in here, and `raw` in the next test, and so on: eight
+ * others were red for one that did. */
 static int64_t pair(int64_t io, int64_t l, int *raw) {
   *raw = raw_to(pion_aio_port(io, l));
   int64_t c = pion_aio_accept(io, l, 5000);
   CHECK(c > 0);
+  IS(port_of(pion_aio_test_fd(c), 1), port_of(*raw, 0));
   return c;
 }
 /* The system knows the socket as a connected one. Windows learns that only when it is told, if it was made by an
@@ -1782,9 +1806,7 @@ static void test_unheard_accept(int64_t io, int64_t l) {
     pion_aio_batch_close(b);
     if (accepted) pion_aio_close(io, d.made);
     IS(pion_aio_test_open_handles(), before);
-    int64_t c = pion_aio_accept(io, l, 0); /* the cancel was faster */
-    if (c > 0) pion_aio_close(io, c);
-    hang_up(raw);
+    leaves_door(io, l, raw);
   }
 }
 
@@ -1905,10 +1927,8 @@ static void test_owned(void) {
     pion_aio_batch_close(b);
     IS(pion_aio_is_open(a), 0);
     b = pion_aio_batch_open(io, 4, 16);
-    a = pion_aio_accept(io, h, 0); /* the cancel was faster */
-    if (a > 0) pion_aio_close(io, a);
     hang_up(raw[0]);
-    hang_up(raw[1]);
+    leaves_door(io, h, raw[1]);
   }
   /* It goes after the Io. */
   a = pair(io, h, &raw[0]);
@@ -1958,8 +1978,7 @@ static void test_crowd(int64_t io, int64_t l) {
   int64_t c[N], op[N], b = pion_aio_batch_open(io, 3 * N, 16);
   int32_t port = pion_aio_port(io, l);
   pion_aio_done d[N];
-  for (int i = 0; i < N; i++) { crowd[i] = raw_to(port); CHECK(put(crowd[i], "x", 1) == 1); }
-  for (int i = 0; i < N; i++) is_through(crowd[i]); /* all of them are at the door */
+  crowd_at(port, crowd, N);
   for (int i = 0; i < N; i++) sub(b, PION_AIO_ACCEPT, l, i);
   while (got < N) {
     int n = pion_aio_batch_wait(b, d + got, N - got, 5000);
@@ -1987,8 +2006,8 @@ static void test_crowd(int64_t io, int64_t l) {
 
   if (g_mode != PION_AIO_THREADS) {
     for (int i = 0; i < N; i++) { c[i] = pair(io, l, &raw[i]); CHECK(put(raw[i], "x", 1) == 1); }
-    for (int i = 0; i < 2; i++) crowd[i] = raw_to(port);
-    nap(20);
+    crowd_at(port, crowd, 2);
+    are_through(raw, N);
     CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 0, 0) > 0);
     IS(one(b).kind, PION_AIO_TIMER); /* no accept came last */
     for (int i = 0; i < N; i++) sub(b, PION_AIO_RECV, c[i], i);
@@ -2003,9 +2022,8 @@ static void test_crowd(int64_t io, int64_t l) {
     for (int i = 0; i < N; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
 
     for (int i = 0; i < 4; i++) {
-      crowd[0] = raw_to(port);
-      sub(b, PION_AIO_ACCEPT, l, 0);
-      nap(10); /* the system finds the two together */
+      crowd_at(port, crowd, 1);
+      sub(b, PION_AIO_ACCEPT, l, 0); /* the system finds the two together */
       int turns = 0;
       do {
         CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 0, 0) > 0);
@@ -2042,13 +2060,13 @@ static void test_fair(int64_t io) {
   sub(b, PION_AIO_RECV, c[HOT], HOT);
   IS(pion_aio_batch_wait(b, d, 1, 5), 0);
   for (int i = 0; i < HOT; i++) CHECK(put(raw[i], much, sizeof much) == sizeof much);
-  nap(20);
+  are_through(raw, HOT);
   for (int i = 0; i < HOT; i++) sub(b, PION_AIO_RECV, c[i], i);
   int handed = 0, late = 0;
   for (int quiet = 1; quiet; ) {
     int n = pion_aio_batch_wait(b, d, HOT + 1, 5000);
     CHECK(n > 0 && n <= 32);
-    if (!handed) { CHECK(put(raw[HOT], "x", 1) == 1); nap(20); } /* now, behind all the others */
+    if (!handed) { CHECK(put(raw[HOT], "x", 1) == 1); is_through(raw[HOT]); } /* now, behind all the others */
     for (int i = 0; i < n; i++) {
       IS(d[i].res, 1);
       pion_aio_batch_free(b, d[i].buf);
@@ -2071,13 +2089,13 @@ static void test_crowd_busy(int64_t io) {
   static char much[8000];
   pion_aio_done d[32];
   for (int i = 0; i < HOT; i++) { c[i] = pair(io, l, &raw[i]); CHECK(put(raw[i], much, sizeof much) == sizeof much); }
-  nap(20);
+  are_through(raw, HOT);
   for (int i = 0; i < ACCEPTS; i++) sub(b, PION_AIO_ACCEPT, l, HOT);
   for (int i = 0; i < HOT; i++) sub(b, PION_AIO_RECV, c[i], i);
   while (got < NEW) {
     int n = pion_aio_batch_wait(b, d, 32, 5000);
     CHECK(n > 0);
-    if (!handed) { for (int i = 0; i < NEW; i++) crowd[i] = raw_to(pion_aio_port(io, l)); nap(20); }
+    if (!handed) crowd_at(pion_aio_port(io, l), crowd, NEW);
     for (int i = 0; i < n; i++) {
       if (d[i].tag == HOT) {
         CHECK(d[i].made > 0);
@@ -2167,7 +2185,7 @@ static void test_standing(int64_t io, int64_t l) {
   take_all(b, &n);
   /* What came before a cancel is handed out before the end of it, and what comes later is for the next one. */
   put_count(raw, &n, 300);
-  nap(20);
+  is_through(raw);
   IS(pion_aio_batch_wait(b, &d, 1, 1000), 1);
   is_next(b, &d, &n);
   pion_aio_batch_free(b, d.buf);
@@ -2289,7 +2307,7 @@ static void test_standing(int64_t io, int64_t l) {
   n = (counted){0, 0};
   CHECK(all_of(b, c, 0) > 0);
   put_count(raw, &n, 500);
-  nap(5);
+  is_through(raw);
   IS(pion_aio_batch_wait(b, &d, 1, 1000), 1);
   pion_aio_batch_close(b); /* pieces wait that nobody hears of */
   pion_aio_close(io, c);
@@ -2561,9 +2579,9 @@ static void test_no_jump(int64_t io, int64_t l, int all) {
     IS(d.tag, 0);
     pion_aio_batch_free(b, d.buf);
     CHECK(put(raw[1], "b", 1) == 1);
-    nap(5);
+    is_through(raw[1]);
     CHECK(put(raw[0], "c", 1) == 1);
-    nap(5);
+    is_through(raw[0]);
     if (!all) sub(b, PION_AIO_RECV, c[0], 0);
     for (int i = 1; i >= 0; i--) {
       IS(pion_aio_batch_wait(b, &d, 1, 5000), 1);
@@ -2587,11 +2605,11 @@ static void test_standing_fair(int64_t io, int64_t l) {
   for (int i = 0; i <= HOT; i++) { c[i] = pair(io, l, &raw[i]); CHECK(all_of(b, c[i], i) > 0); }
   IS(pion_aio_batch_wait(b, d, 1, 5), 0);
   for (int i = 0; i < HOT; i++) CHECK(put(raw[i], much, sizeof much) == sizeof much);
-  nap(20);
+  are_through(raw, HOT);
   for (int quiet = 1; quiet; ) {
     int n = pion_aio_batch_wait(b, d, 4 * HOT, 5000);
     CHECK(n > 0 && n <= 32);
-    if (!handed) { CHECK(put(raw[HOT], "x", 1) == 1); nap(20); }
+    if (!handed) { CHECK(put(raw[HOT], "x", 1) == 1); is_through(raw[HOT]); }
     for (int i = 0; i < n; i++) {
       IS(d[i].kind, PION_AIO_RECV_ALL);
       pion_aio_batch_free(b, d[i].buf);
@@ -2946,7 +2964,7 @@ static void test_gives_up(int64_t io, int64_t l) {
     go(&j[2], io, t_impatient, at, accepts);
     done_with(&j[2]);
     if (accepts) for (int i = 0; i < 2; i++) more[i] = raw_to(pion_aio_port(io, l));
-    else for (int i = 0; i < 2; i++) { CHECK(put(raw, "x", 1) == 1); nap(20); }
+    else for (int i = 0; i < 2; i++) { CHECK(put(raw, "x", 1) == 1); nap(20); } /* each of the two that wait gets one */
     for (int i = 0; i < 2; i++) {
       done_with(&j[i]);
       if (!accepts) IS(j[i].got[0], 1);
@@ -3099,7 +3117,7 @@ static void test_far_told_late(int64_t io, int64_t l) {
     pion_aio_done d;
     IS(pion_aio_batch_wait(b, &d, 1, 5), 0);
     CHECK(put(raw, "x", 1) == 1);
-    nap(5);
+    is_through(raw);
     g_ready_io = io;
     g_ready_conn = c;
     g_ready_batch = b;

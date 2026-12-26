@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "description": "What scripts/ci-tests.sh checks ../src with",
+  "devDependencies": {
+    "eslint": "9.39.5",
+    "globals": "16.5.0"
+  }
+}

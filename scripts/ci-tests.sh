@@ -305,8 +305,23 @@ run_webgl2() {
   return "$status"
 }
 
+# Names in the browser's code that nothing declares: the unit tests do not get to most of it. The versions are those of
+# package-lock.json, and all of it stays outside the checkout.
+lint_web() {
+  at=$(mktemp -d)
+  status=0
+  cp -R packages/ffmpeg/web/lint/. packages/ffmpeg/web/src "$at" &&
+    (cd "$at" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error --fetch-timeout=20000 &&
+      node_modules/.bin/eslint --max-warnings=0 src) || status=$?
+  rm -rf "$at"
+  return "$status"
+}
+
 run_web() {
   node --test packages/ffmpeg/web/test/unit.test.mjs || return 1 # the rest needs what build.sh makes, and Chrome
+  if [ "$(uname)" = Linux ]; then
+    lint_web || return 1
+  fi
   if [ "${CI_WEBGL2:-0}" = 1 ]; then
     run_webgl2 || return 1
   fi

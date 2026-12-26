@@ -964,7 +964,12 @@ static stack *stack_map(sched *s) {
 #endif
   k->at = (place){top, NULL, (void *)(uintptr_t)fiber_main};
 #if defined(__SANITIZE_THREAD__)
-  k->shadow = __tsan_create_fiber(0);
+  /* Each begins with a write. When one is destroyed that never did anything, as an idler can be, ThreadSanitizer follows a
+   * pointer that nobody set, and that ends the program now and then: before LLVM 22.1, GCC 15.4 and GCC 16.2 (PR126307). */
+  void *here = __tsan_get_current_fiber(), *its = __tsan_create_fiber(0);
+  __tsan_switch_to_fiber(its, 0);
+  k->shadow = its;
+  __tsan_switch_to_fiber(here, 0);
 #endif
   return k;
 }
@@ -980,8 +985,7 @@ static stack *stack_new(sched *s) {
   stack *k = stack_try(s);
   return !k && rings_give_way(ENOMEM) ? stack_try(s) : k;
 }
-/* A thread that opens groups all the time takes the one again that it, or another, left: made anew each time, those of
- * ThreadSanitizer end the program sooner or later. */
+/* A thread that opens groups all the time takes the one again that it, or another, left, or it would map one for each. */
 static struct { stack *all; int32_t n; } g_idlers; /* `g_watch_lock` */
 static JUMP PLAIN void idler_once(void) { fiber_next(t_sched, 0); } /* its stack may come back on another thread */
 static void idler_main(void) {

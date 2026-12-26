@@ -48,6 +48,9 @@ static void test_half_answers(void) {
     int drawn = 0, refused = 0;
     char why[512];
     for (size_t i = 0; i < FF_ARRAY_ELEMS(FILTERS) * FF_ARRAY_ELEMS(FORMATS); i++) {
+        if (!takes(PLAIN, (int)i, 5)) {
+            continue;
+        }
         const char *filter = FILTERS[i / FF_ARRAY_ELEMS(FORMATS)], *format = FORMATS[i % FF_ARRAY_ELEMS(FORMATS)];
         char plain[100], behind[100];
         snprintf(plain, sizeof(plain), "format=%s,%s", format, filter);
@@ -66,9 +69,12 @@ static void test_half_answers(void) {
     }
     // Every format of this FFmpeg into each of them, since a new one may look like those they take and not be one
     // (`yuv444p10msble`): the graph opens or is refused, and never ends the process.
-    int opened = 0;
+    int opened = 0, k = 0;
     for (const AVPixFmtDescriptor *d = av_pix_fmt_desc_next(NULL); d != NULL; d = av_pix_fmt_desc_next(d)) {
         for (size_t i = 0; i < FF_ARRAY_ELEMS(FILTERS); i++) {
+            if (!takes(PLAIN, k++, 5)) {
+                continue;
+            }
             char text[100];
             snprintf(text, sizeof(text), "format=%s,%s", d->name, FILTERS[i]);
             int64_t one = graph(text, NAMES("in"), ONE_VIDEO);
@@ -96,6 +102,9 @@ static void test_small_blurs(void) {
     static uint8_t got[60 * 60 * 4];
     int drawn = 0, refused = 0;
     for (size_t i = 0; i < FF_ARRAY_ELEMS(SIZES) * FF_ARRAY_ELEMS(SIZES) * FF_ARRAY_ELEMS(FORMATS); i++) {
+        if (!takes(PLAIN, (int)i, 5)) {
+            continue;
+        }
         int w = SIZES[i % FF_ARRAY_ELEMS(SIZES)], h = SIZES[i / FF_ARRAY_ELEMS(SIZES) % FF_ARRAY_ELEMS(SIZES)];
         const char *format = FORMATS[i / FF_ARRAY_ELEMS(SIZES) / FF_ARRAY_ELEMS(SIZES)];
         char text[100], why[512];

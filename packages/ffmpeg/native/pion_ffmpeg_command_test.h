@@ -16,7 +16,7 @@ static int32_t command(int64_t f, const char *target, const char *option, const 
                                       (int64_t)strlen(value));
 }
 
-static const int64_t ONE_SOUND[] = {1, 0, 0, 0, PION_FFMPEG_KIND_AUDIO, 0, 0, 0, 0, RATE, 2, 0};
+static const int64_t ONE_SOUND[] = {1, THREADS, 0, 0, PION_FFMPEG_KIND_AUDIO, 0, 0, 0, 0, RATE, 2, 0};
 
 static int64_t command_graph(const char *text, int sound) { return graph(text, NAMES("in"), sound ? ONE_SOUND : ONE_VIDEO); }
 

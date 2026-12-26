@@ -12,7 +12,7 @@ static void why_has(int64_t rc, int64_t want, const char *words, int line) {
 
 static void test_why(void) {
     char path[512], other[512], said[512];
-    make(at(path, "y.mp4"), NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0aac\0"), 0);
+    make(at(path, "y.mp4"), NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0" AAC), 0);
     if (getenv("PION_FFMPEG_TEST_LOG") == NULL) {
         EQ(av_log_get_level(), AV_LOG_QUIET);
     }
@@ -70,7 +70,7 @@ static void test_why(void) {
     }
     at(other, "y2.mp4");
     int64_t len = 0;
-    make(other, NAMES("mp4\0\0mpeg4\0\0g=12\n\0aac\0"), 0);
+    make(other, NAMES("mp4\0\0mpeg4\0\0g=12\n\0" AAC), 0);
     uint8_t *data = slurp(other, &len);
     put_file(other, data, len / 2); // its index was at the end
     WHY_HAS(reader(other, 1, 1), AVERROR_INVALIDDATA, "moov atom not found");
@@ -144,7 +144,7 @@ static int why_lines(const char *film, int level, int copies, int64_t want) {
 static void test_why_broken(void) {
     char film[512], broken[512];
     at(broken, "y-cut.mp4");
-    make(at(film, "y.mp4"), NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0aac\0"), 0);
+    make(at(film, "y.mp4"), NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0" AAC), 0);
     int64_t len = 0;
     uint8_t *data = slurp(film, &len);
     put_file(broken, data, len * 55 / 100);

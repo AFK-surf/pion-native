@@ -135,6 +135,9 @@ static void test_imm_close(void) {
     int64_t len = 0;
     uint8_t *data = slurp(at(path, "b.mp4"), &len);
     for (int i = 0; i < 5; i++) {
+        if (!has_try(i)) {
+            continue;
+        }
         block_t b;
         fill_block(&b, data, len, 0);
         int64_t r = open_imm(&b, 0, len, cfg), info[15], n = 0;

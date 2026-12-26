@@ -297,6 +297,9 @@ static void test_rgba_exact(void) {
         CHECK(rgba_can(RAW_FORMATS[f]));
         for (size_t s = 0; s < FF_ARRAY_ELEMS(sizes); s++) {
             for (int kind = 0; kind < RAW_KINDS * 2; kind++) {
+                if (!takes(PLAIN, (int)(f + s) + kind, 5)) { // each size of each format, with some of the pictures
+                    continue;
+                }
                 int w = sizes[s][0], h = sizes[s][1], full = kind % 2, matrix = RAW_MATRICES[(f + s + (size_t)kind) % 3];
                 raw_t p = raw_picture(RAW_FORMATS[f], w, h, full, matrix, kind / 2, (int)(s % 3) * 7, (kind + (int)s) % 2);
                 double *exact = exact_rgb(&p, w, h);
@@ -326,6 +329,9 @@ static void test_rgba_as_good(void) {
     for (size_t s = 0; s < FF_ARRAY_ELEMS(sizes); s++) {
         double ours = 0, theirs = 0; // of all formats, since one small picture is a matter of chance
         for (size_t f = 0; f < FF_ARRAY_ELEMS(RAW_FORMATS) * 2; f++) {
+            if (!takes(PLAIN, (int)(f + s), 7)) {
+                continue;
+            }
             int full = (int)(f % 2), w = sizes[s][2], h = sizes[s][3];
             raw_t p = raw_picture(RAW_FORMATS[f / 2], sizes[s][0], sizes[s][1], full, RAW_MATRICES[(f + s) % 3], RAW_FILM, 32, 0);
             double *exact = exact_rgb(&p, w, h);
@@ -342,7 +348,7 @@ static void test_rgba_as_good(void) {
             free(exact);
             raw_free(&p);
         }
-        if (ours > theirs) {
+        if (has_all(PLAIN) && ours > theirs) {
             fprintf(stderr, "%dx%d to %dx%d: %.4f off, swscale %.4f\n", sizes[s][0], sizes[s][1], sizes[s][2], sizes[s][3],
                     ours / FF_ARRAY_ELEMS(RAW_FORMATS), theirs / FF_ARRAY_ELEMS(RAW_FORMATS));
             exit(1);
@@ -424,6 +430,9 @@ static void test_rgba_tone(void) {
     const rgba_loops_t *kinds[3];
     int n = all_loops(kinds);
     for (int i = 0; i < 6 * 2 * RAW_KINDS; i++) {
+        if (!takes(PLAIN, i, 7)) {
+            continue;
+        }
         int hlg = i % 2, p3 = i % 3 == 0, kind = i / 12, w = widths[(i + kind) % 5], h = 6;
         tone_t tone = {.transfer = hlg ? AVCOL_TRC_ARIB_STD_B67 : AVCOL_TRC_SMPTE2084,
                        .primaries = p3 ? AVCOL_PRI_SMPTE432 : AVCOL_PRI_BT2020,

@@ -546,6 +546,8 @@ def main():
         sys.exit("the program and `ffmpeg` use different libraries:\n%s\n%s" % (ours, theirs))
     films = Films(a.film, a.out)
     Ranges.root = films.dir
+    if a.cores:  # before `Meter`, whose process keeps what this one has by then
+        os.sched_setaffinity(0, set(sum((list(range(int(x.split("-")[0]), int(x.split("-")[-1]) + 1)) for x in a.cores.split(",")), [])))
     meter = Meter()  # before there is a second thread
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ranges)
     server.daemon_threads = True
@@ -559,8 +561,6 @@ def main():
     unknown = set(only) - {j.name for j in todo}
     if unknown:
         sys.exit("no such job: " + ", ".join(sorted(unknown)))
-    if a.cores:
-        os.sched_setaffinity(0, set(sum((list(range(int(x.split("-")[0]), int(x.split("-")[-1]) + 1)) for x in a.cores.split(",")), [])))
     log = os.path.join(a.out, "commands.log")
     ratio = lambda ours, theirs: ours / max(theirs, 0.001)
     mark = lambda r: ("**%.2f**" if r >= FLAG else "%.2f") % r

@@ -3,7 +3,7 @@
 import { cardFor, Painter } from './card.js';
 import { audioFilters, besideOf, coversAt, frameNumberAt, frameStartUs, isSameView, jobCovers, jobParts, jobViews, layered, oversOf, SOUND_RATE, videoFilters, viewsOf } from './edit.js';
 import { CrashError, STEP } from './ffmpeg.js';
-import { Duck, DUCK_WARMUP_SPANS_US, mixFor, openDenoisedSound, pullOwnSound } from './mix.js';
+import { Duck, DUCK_WARMUP_SPANS_US, heard, mixFor, openDenoisedSound, pullOwnSound, Sound } from './mix.js';
 import { AHEAD_US, APART_US, Pace } from './pace.js';
 import { toPicture } from './preview.js';
 import { Sides } from './side.js';
@@ -21,50 +21,74 @@ const CHUNK = SOUND_RATE / 10;
 const SCALER = 'bilinear'; // less work than an export's, and each picture is gone in a moment
 
 /**
- * Warms `mix`'s ducking envelope on the video's own sound right before `fromUs`.
+ * Warms `mix`'s ducking envelope on the video's own sound and any `speech: true` tracks right before `fromUs`.
  * Runs two bracketing envelopes (un-ducked and already-ducked) over widening spans until both converge to the exact
  * same state at `fromUs` (proving earlier audio cannot affect it) or the span reaches the start of the edit.
  */
-function warmDuck(ff, { inputs, ofPart, joined, edit, size, fromUs, mix, signal }) {
+function warmDuck(ff, { inputs, ofPart, joined, edit, size, hasSound, sounds, fromUs, mix, signal }) {
   // Keep video enabled with `decodeOutside: true` (ignoring video packets) when inputs have video so joined reels
   // pass validation and MKV Cues / TS video indexes seek directly instead of scanning linearly from file start.
   const useDenoised = edit.denoise && inputs.some((one) => one.denoisedBlob);
   const hasVideo = !useDenoised && inputs.some((one) => one.stream !== null);
   const warmInputs = useDenoised ? null : inputs.map(({ blob, stream, sound }) => ({ blob, decodeOutside: hasVideo && stream !== null, sound }));
+  const speech = sounds.filter((one) => one.speech).map((one) => ({ ...one, cutShort: false }));
+  if (!hasSound && speech.length === 0) return;
   let chosen = null;
   for (const spanUs of DUCK_WARMUP_SPANS_US) {
     const warmFromUs = Math.max(0, fromUs - spanUs);
     const need = Math.round(((fromUs - warmFromUs) * SOUND_RATE) / 1e6);
     if (need <= 0) return;
-    const warmParts = jobParts(() => null, edit, size, { fromUs: warmFromUs, scaler: SCALER, input: ofPart });
-    if (warmParts.length === 0) return;
+    const warmParts = hasSound ? jobParts(() => null, edit, size, { fromUs: warmFromUs, scaler: SCALER, input: ofPart }) : [];
+    const warmSpeech = heard(speech, edit, warmFromUs)
+      .filter((one) => one.atUs < fromUs)
+      .map((one) => new Sound(ff, one, edit, warmFromUs));
     const lo = new Duck();
     const hi = warmFromUs > 0 ? Duck.ducked() : null;
     let warmJob = null;
     let fed = 0;
     let faulted = false;
     try {
-      warmJob = useDenoised
-        ? openDenoisedSound(ff, inputs, warmParts, joined, edit, audioFilters(edit, warmFromUs))
-        : ff.openJob(warmInputs, null, {
-            parts: warmParts, joined, video: hasVideo, audio: true, encodeOutside: true,
-            width: hasVideo ? size.width : 0, height: hasVideo ? size.height : 0, fpsNum: hasVideo ? size.fpsNum : 0, fpsDen: hasVideo ? size.fpsDen : 1,
-            videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: audioFilters(edit, warmFromUs),
-          });
-      let ended = false;
-      while (fed < need) {
-        signal?.throwIfAborted();
-        const piece = warmJob.pullSound();
-        if (piece === false) break;
-        if (piece === null) {
-          if (ended) break;
-          if (warmJob.step() === STEP.DONE) ended = true;
-          continue;
+      if (hasSound && warmParts.length > 0) {
+        warmJob = useDenoised
+          ? openDenoisedSound(ff, inputs, warmParts, joined, edit, audioFilters(edit, warmFromUs))
+          : ff.openJob(warmInputs, null, {
+              parts: warmParts, joined, video: hasVideo, audio: true, encodeOutside: true,
+              width: hasVideo ? size.width : 0, height: hasVideo ? size.height : 0, fpsNum: hasVideo ? size.fpsNum : 0, fpsDen: hasVideo ? size.fpsDen : 1,
+              videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: audioFilters(edit, warmFromUs),
+            });
+        let ended = false;
+        while (fed < need) {
+          signal?.throwIfAborted();
+          const piece = warmJob.pullSound();
+          if (piece === false) break;
+          if (piece === null) {
+            if (ended) break;
+            if (warmJob.step() === STEP.DONE) ended = true;
+            continue;
+          }
+          const take = Math.min(piece[0].length, need - fed);
+          if (warmSpeech.length > 0) {
+            const buf = [piece[0].slice(0, take), (piece[1] ?? piece[0]).slice(0, take)];
+            for (const sp of warmSpeech) if (!sp.over) sp.addTo(buf, fed, null);
+            lo.warm(buf, take);
+            hi?.warm(buf, take);
+          } else {
+            lo.warm(piece, take);
+            hi?.warm(piece, take);
+          }
+          fed += take;
         }
-        const take = Math.min(piece[0].length, need - fed);
-        lo.warm(piece, take);
-        hi?.warm(piece, take);
-        fed += take;
+      }
+      if (fed < need && warmSpeech.length > 0) {
+        while (fed < need) {
+          signal?.throwIfAborted();
+          const take = Math.min(CHUNK, need - fed);
+          const buf = [new Float32Array(take), new Float32Array(take)];
+          for (const sp of warmSpeech) if (!sp.over) sp.addTo(buf, fed, null);
+          lo.warm(buf, take);
+          hi?.warm(buf, take);
+          fed += take;
+        }
       }
     } catch (error) {
       // Damaged or truncated audio right before `fromUs` must not abort playback: pad remaining warmup with silence.
@@ -72,6 +96,7 @@ function warmDuck(ff, { inputs, ofPart, joined, edit, size, fromUs, mix, signal 
       faulted = true;
     } finally {
       warmJob?.close();
+      for (const sp of warmSpeech) sp.close();
     }
     if (fed < need) {
       lo.warmSilence(need - fed);
@@ -170,7 +195,8 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
       if (f !== null || sides === null || !job.waits || !sides.join()) return f;
     }
   };
-  let warmed = !(hasSound && mix?.needsWarmup && fromUs > 0);
+  const hasSpeech = hasSound || sounds.some((one) => one.speech);
+  let warmed = !(hasSpeech && mix?.needsWarmup && fromUs > 0);
   let queuedOwn = [];
   let queuedSamples = 0;
   const viewOf = viewsOf(edit, size);
@@ -206,7 +232,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
       say({}); // pictures were left out, or are waited for
     }
     if (!warmed) {
-      if (ownSoundJob === null) {
+      if (hasSound && ownSoundJob === null) {
         for (let own = null; (own = job.pullSound()) !== null; ) {
           queuedOwn.push(own);
           sound.gap = false;
@@ -217,7 +243,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
       // Run warmup once the first picture is out or while the browser VideoDecoder is busy decoding the first GOP.
       // Or once so much sound came without one that the pictures have a hole here: there the sound goes on alone.
       if (!pictures.none || pictures.ended || (pump.dec?.waiting ?? 0) >= 8 || queuedSamples * 1e6 > FIRST_APART_US * SOUND_RATE) {
-        warmDuck(ff, { inputs, ofPart, joined, edit, size, fromUs, mix, signal });
+        warmDuck(ff, { inputs, ofPart, joined, edit, size, hasSound, sounds, fromUs, mix, signal });
         warmed = true;
         for (const own of queuedOwn) mix.take(own);
         queuedOwn = [];
@@ -294,7 +320,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     }
     await pump.run();
     if (!warmed) {
-      warmDuck(ff, { inputs, ofPart, joined, edit, size, fromUs, mix, signal });
+      warmDuck(ff, { inputs, ofPart, joined, edit, size, hasSound, sounds, fromUs, mix, signal });
       warmed = true;
       for (const own of queuedOwn) mix.take(own);
       queuedOwn = [];

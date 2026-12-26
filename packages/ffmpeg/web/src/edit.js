@@ -977,7 +977,7 @@ export const isRaised = (edit) => edit.parts.some((part) => part.volume > 1);
 /** The most sounds that can lie under a video. */
 export const MAX_SOUNDS = 100;
 
-const SOUND = { startUs: 0, atUs: 0, volume: 1, fadeInUs: 0, fadeOutUs: 0, duck: false, denoise: false };
+const SOUND = { startUs: 0, atUs: 0, volume: 1, fadeInUs: 0, fadeOutUs: 0, duck: false, denoise: false, speech: false };
 
 /**
  * Number `i` of the sounds laid under the edited video, with everything that `sound` leaves out: `startUs` to `endUs` of a
@@ -991,7 +991,9 @@ export function completeSound(sound, i, durationUs) {
   const all = { ...SOUND, endUs: durationUs, ...sound };
   if (typeof all.duck !== 'boolean') bad('.duck');
   if (typeof all.denoise !== 'boolean') bad('.denoise');
-  for (const [key, value] of Object.entries(all)) if (key !== 'duck' && key !== 'denoise' && (!Number.isFinite(value) || value < 0)) bad(`.${key}`);
+  if (typeof all.speech !== 'boolean') bad('.speech');
+  if (all.duck && all.speech) bad('.speech');
+  for (const [key, value] of Object.entries(all)) if (key !== 'duck' && key !== 'denoise' && key !== 'speech' && (!Number.isFinite(value) || value < 0)) bad(`.${key}`);
   if (all.volume > RANGES.volume[1]) bad('.volume');
   for (const key of ['startUs', 'endUs', 'atUs']) all[key] = Math.round(all[key]);
   all.endUs = Math.min(all.endUs, Math.round(durationUs));

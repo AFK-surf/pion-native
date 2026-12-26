@@ -16,6 +16,7 @@ void pion_aio_task_begin(int64_t task) { (void)task; }
 void pion_aio_task_end(void) {}
 void pion_aio_task_cancel(int64_t task) { (void)task; }
 int32_t pion_aio_check(int64_t io) { (void)io; return NO; }
+int64_t pion_aio_doze(int64_t io) { (void)io; return NO; }
 int32_t pion_aio_sleep(int64_t io, int64_t ms) { (void)io, (void)ms; return NO; }
 int64_t pion_aio_listen(int64_t io, const void *host, int32_t host_len, int32_t port) {
   (void)io, (void)host, (void)host_len, (void)port;
@@ -52,6 +53,36 @@ int32_t pion_aio_write_at(int64_t io, int64_t file, int64_t at, const void *data
   return NO;
 }
 int32_t pion_aio_sync(int64_t io, int64_t file) { (void)io, (void)file; return NO; }
+int32_t pion_aio_path(int64_t io, int32_t op, const void *a, int32_t a_len, const void *b, int32_t b_len, int32_t follow, void *out) {
+  (void)io, (void)op, (void)a, (void)a_len, (void)b, (void)b_len, (void)follow, (void)out;
+  return NO;
+}
+int32_t pion_aio_stat(int64_t io, int64_t file, void *out) { (void)io, (void)file, (void)out; return NO; }
+void *pion_aio_list_dir(int64_t io, const void *path, int32_t len, void *out) {
+  (void)io, (void)path, (void)len;
+  *(int32_t *)out = NO;
+  return 0;
+}
+void pion_aio_free(void *p) { (void)p; }
+int32_t pion_aio_lookup(int64_t io, const void *host, int32_t host_len, int32_t port, int32_t names, void *out, int32_t max) {
+  (void)io, (void)host, (void)host_len, (void)port, (void)names, (void)out, (void)max;
+  return NO;
+}
+int32_t pion_aio_addr_text(const void *addr, void *out, int32_t cap) { (void)addr, (void)out, (void)cap; return 0; }
+int32_t pion_aio_addr(int64_t io, int64_t handle, int32_t peer, void *out) { (void)io, (void)handle, (void)peer, (void)out; return NO; }
+int32_t pion_aio_shutdown_send(int64_t io, int64_t conn) { (void)io, (void)conn; return NO; }
+int64_t pion_aio_udp_open(int64_t io, const void *host, int32_t host_len, int32_t port) {
+  (void)io, (void)host, (void)host_len, (void)port;
+  return NO;
+}
+int32_t pion_aio_send_to(int64_t io, int64_t socket, const void *data, int32_t len, const void *to, int64_t timeout_ms) {
+  (void)io, (void)socket, (void)data, (void)len, (void)to, (void)timeout_ms;
+  return NO;
+}
+int32_t pion_aio_receive_from(int64_t io, int64_t socket, void *into, int32_t len, void *out, int64_t timeout_ms) {
+  (void)io, (void)socket, (void)into, (void)len, (void)out, (void)timeout_ms;
+  return NO;
+}
 void pion_aio_close(int64_t io, int64_t handle) { (void)io, (void)handle; }
 void pion_aio_own(int64_t handle, void *out) { (void)handle, (void)out; }
 void pion_aio_batch_keep(int64_t batch, int64_t op, void *place) { (void)batch, (void)op, (void)place; }

@@ -19,6 +19,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #endif
 #ifdef __linux__
 #include <linux/audit.h>
@@ -496,17 +497,27 @@ static void test_fake_parked(void) {
 static int g_mode;
 #ifdef _WIN32
 /* MinGW's libgcc finds a `_Thread_local` under a lock of winpthreads, which opens an event the first time two threads meet
- * there, one for the whole program, and never closes it. That one is no leak of ours, so the events that are open and came
- * from `CreateEventA` do not count. The library itself calls `CreateEventW` alone. */
+ * there, one for the whole program, and never closes it. Windows does the same: the lock that `closesocket` takes in
+ * WS2_32.dll makes one event the first time a thread has to wait there, and keeps it. Neither is a leak of ours, so the
+ * events that are open and came from `CreateEventA`, or from WS2_32.dll, do not count. The library itself calls
+ * `CreateEventW` alone, and nothing of WS2_32 that hands out an event. */
 static HANDLE g_theirs[64];
 static int g_ntheirs;
 static SRWLOCK g_theirs_lock = SRWLOCK_INIT;
-static HANDLE WINAPI their_event(LPSECURITY_ATTRIBUTES a, BOOL manual, BOOL set, LPCSTR name) {
-  HANDLE h = CreateEventExA(a, name, (manual ? CREATE_EVENT_MANUAL_RESET : 0) | (set ? CREATE_EVENT_INITIAL_SET : 0), EVENT_ALL_ACCESS);
+static HANDLE is_theirs(HANDLE h) {
+  DWORD err = GetLastError();
   AcquireSRWLockExclusive(&g_theirs_lock);
   if (h) { CHECK(g_ntheirs < 64); g_theirs[g_ntheirs++] = h; }
   ReleaseSRWLockExclusive(&g_theirs_lock);
+  SetLastError(err);
   return h;
+}
+static DWORD event_flags(BOOL manual, BOOL set) { return (manual ? CREATE_EVENT_MANUAL_RESET : 0) | (set ? CREATE_EVENT_INITIAL_SET : 0); }
+static HANDLE WINAPI their_event(LPSECURITY_ATTRIBUTES a, BOOL manual, BOOL set, LPCSTR name) {
+  return is_theirs(CreateEventExA(a, name, event_flags(manual, set), EVENT_ALL_ACCESS));
+}
+static HANDLE WINAPI their_event_w(LPSECURITY_ATTRIBUTES a, BOOL manual, BOOL set, LPCWSTR name) {
+  return is_theirs(CreateEventExW(a, name, event_flags(manual, set), EVENT_ALL_ACCESS));
 }
 static BOOL WINAPI any_close(HANDLE h) {
   BOOL(WINAPI *real)(HANDLE) = (BOOL(WINAPI *)(HANDLE))(void (*)(void))GetProcAddress(GetModuleHandleW(L"kernel32"), "CloseHandle");
@@ -518,6 +529,29 @@ static BOOL WINAPI any_close(HANDLE h) {
   return ok;
 }
 void *__imp_CreateEventA = (void *)their_event, *__imp_CloseHandle = (void *)any_close; /* where calls of a DLL go through */
+/* Leads what WS2_32.dll calls by the name `name` to `to`, in the table of what it imports. */
+static int lead_ws2(const char *name, void *to) {
+  uint8_t *at = (uint8_t *)GetModuleHandleW(L"ws2_32.dll");
+  CHECK(at);
+  IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(at + ((IMAGE_DOS_HEADER *)at)->e_lfanew);
+  DWORD where = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+  int led = 0;
+  if (!where) return 0;
+  for (IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(at + where); d->Name; d++) {
+    if (!d->OriginalFirstThunk) continue;
+    IMAGE_THUNK_DATA *names = (IMAGE_THUNK_DATA *)(at + d->OriginalFirstThunk), *ways = (IMAGE_THUNK_DATA *)(at + d->FirstThunk);
+    for (; names->u1.AddressOfData; names++, ways++) {
+      if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+      if (strcmp((char *)((IMAGE_IMPORT_BY_NAME *)(at + names->u1.AddressOfData))->Name, name)) continue;
+      DWORD was;
+      CHECK(VirtualProtect(ways, sizeof *ways, PAGE_READWRITE, &was));
+      ways->u1.Function = (ULONG_PTR)to;
+      CHECK(VirtualProtect(ways, sizeof *ways, was, &was));
+      led++;
+    }
+  }
+  return led;
+}
 static int count_fds(void) {
   DWORD n = 0;
   AcquireSRWLockExclusive(&g_theirs_lock);
@@ -525,6 +559,19 @@ static int count_fds(void) {
   n -= (DWORD)g_ntheirs;
   ReleaseSRWLockExclusive(&g_theirs_lock);
   return (int)n;
+}
+/* Before any other thread runs. `WSACreateEvent` shows that what WS2_32 makes and closes for itself no longer counts. */
+static void leave_out_ws2(void) {
+  CHECK(lead_ws2("CreateEventW", (void *)their_event_w) + lead_ws2("CreateEventA", (void *)their_event) > 0);
+  CHECK(lead_ws2("CloseHandle", (void *)any_close) > 0);
+  int fds = count_fds(), theirs = g_ntheirs;
+  WSAEVENT e = WSACreateEvent();
+  CHECK(e != WSA_INVALID_EVENT);
+  IS(g_ntheirs, theirs + 1);
+  IS(count_fds(), fds);
+  CHECK(WSACloseEvent(e));
+  IS(g_ntheirs, theirs);
+  IS(count_fds(), fds);
 }
 static void cut_file(int size) {
   HANDLE f = CreateFileA(g_path, GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
@@ -2884,6 +2931,7 @@ static void test_far(void) {
 }
 #endif
 
+#include "pion_aio_names_test.h"
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 #include "pion_aio_fiber_test.h"
 #define FIBERS 1
@@ -2930,7 +2978,11 @@ static void test_backend(int mode, const char *name) {
     RUN(test_successor(io, l));
     RUN(test_late_cancel(io, l));
     RUN(test_gives_up(io, l));
+#ifdef FIBERS
+    RUN(test_soft(io));
+#endif
   }
+  RUN(test_names_and_datagrams(io));
   RUN(test_tasks(io, l));
   RUN(test_full(io));
   RUN(test_six(io));
@@ -3147,6 +3199,9 @@ static void test_skip_slots_keeps_free(void) {
 
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
+#ifdef _WIN32
+  leave_out_ws2();
+#endif
   pthread_t watcher;
   CHECK(!pthread_create(&watcher, NULL, watch_over, NULL));
 #ifdef _WIN32
@@ -3166,6 +3221,7 @@ int main(int argc, char **argv) {
   RUN(test_fake_parked());
   RUN(test_handles());
   RUN(test_fake_owned());
+  RUN(test_fake_names());
   printf("fake ok\n");
   pion_aio_test_skip_slots(65530); /* all that follows has handles on both sides of where the tables grow */
 #ifndef _WIN32

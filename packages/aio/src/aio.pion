@@ -18,6 +18,7 @@ extern "C" fn pion_aio_task_run(f : () -> Unit) -> Unit { f() }
 extern "C" fn pion_aio_task_end() -> Unit
 extern "C" fn pion_aio_task_cancel(task : Int64) -> Unit
 extern "C" fn pion_aio_check(io : Int64) -> Int
+extern "C" fn pion_aio_doze(io : Int64) -> Int64
 extern "C" fn pion_aio_sleep(io : Int64, ms : Int64) -> Int
 extern "C" fn pion_aio_listen(io : Int64, host : Ptr, host_len : Int, port : Int) -> Int64
 extern "C" fn pion_aio_port(io : Int64, listener : Int64) -> Int
@@ -31,6 +32,17 @@ extern "C" fn pion_aio_blocking(run : Ptr, cell : Ptr) -> Unit
 extern "C" fn pion_aio_read_at(io : Int64, file : Int64, at : Int64, into : Ptr, len : Int) -> Int
 extern "C" fn pion_aio_write_at(io : Int64, file : Int64, at : Int64, data : Ptr, len : Int) -> Int
 extern "C" fn pion_aio_sync(io : Int64, file : Int64) -> Int
+extern "C" fn pion_aio_path(io : Int64, op : Int, a : Ptr, a_len : Int, b : Ptr, b_len : Int, follow : Int, out : Ptr) -> Int
+extern "C" fn pion_aio_stat(io : Int64, file : Int64, out : Ptr) -> Int
+extern "C" fn pion_aio_list_dir(io : Int64, path : Ptr, len : Int, out : Ptr) -> Ptr
+extern "C" fn pion_aio_free(p : Ptr) -> Unit
+extern "C" fn pion_aio_lookup(io : Int64, host : Ptr, host_len : Int, port : Int, names : Int, out : Ptr, max : Int) -> Int
+extern "C" fn pion_aio_addr_text(addr : Ptr, out : Ptr, cap : Int) -> Int
+extern "C" fn pion_aio_addr(io : Int64, handle : Int64, peer : Int, out : Ptr) -> Int
+extern "C" fn pion_aio_shutdown_send(io : Int64, conn : Int64) -> Int
+extern "C" fn pion_aio_udp_open(io : Int64, host : Ptr, host_len : Int, port : Int) -> Int64
+extern "C" fn pion_aio_send_to(io : Int64, socket : Int64, data : Ptr, len : Int, to : Ptr, timeout_ms : Int64) -> Int
+extern "C" fn pion_aio_receive_from(io : Int64, socket : Int64, into : Ptr, len : Int, out : Ptr, timeout_ms : Int64) -> Int
 extern "C" fn pion_aio_close(io : Int64, handle : Int64) -> Unit
 extern "C" fn pion_aio_own(handle : Int64, out : Ptr) -> Unit
 extern "C" fn pion_aio_batch_keep(batch : Int64, op : Int64, place : Ptr) -> Unit
@@ -72,6 +84,12 @@ let WRITE : Int = 6
 let SYNC : Int = 7
 let TIMER : Int = 8
 let RECV_ALL : Int = 9
+let DELETE_FILE : Int = 1
+let DELETE_DIR : Int = 2
+let RENAME : Int = 3
+let MAKE_DIR : Int = 4
+let MAKE_DIRS : Int = 5
+let STAT : Int = 6
 let DONE_SIZE : Int = 64
 /// As `TURN` in `pion_aio.c`: a wait gives no more.
 let MOST_AT_ONCE : Int = 32
@@ -436,6 +454,62 @@ pub fn Io::sleep(self : Io, ms : Int64) -> Result[Unit, IoError] {
   nothing(unsafe { pion_aio_sleep(self.h, ms) })
 }
 
+/// The next value of a Pion `Channel`, as its own `recv` gives it (`None`: closed, and nothing is left), but a cancel ends the
+/// wait. Nothing is lost then: the value stays in the channel. On macOS and Windows the task hears of a cancel up to 50 ms
+/// late.
+/// Errors: `Canceled`, `Closed` (the `Io` was shut down).
+pub fn Io::take[T : Send](self : Io, ch : Channel[T]) -> Result[Option[T], IoError] {
+  while true {
+    let ms = handle(unsafe { pion_aio_doze(self.h) })?
+    if ch.recv_timeout(ms) is Ok(v) {
+      return Ok(v)
+    }
+  }
+  Err(Closed)
+}
+
+/// Puts a value into a Pion `Channel`, as its own `send` does (`false`: it is closed), but a cancel ends the wait for room.
+/// The value is not in the channel then. On macOS and Windows a task that waits looks for room every millisecond.
+/// Errors: `Canceled`, `Closed` (the `Io` was shut down).
+pub fn Io::put[T : Send](self : Io, ch : Channel[T], v : T) -> Result[Bool, IoError] {
+  while true {
+    let ms = handle(unsafe { pion_aio_doze(self.h) })?
+    match ch.try_send(v) {
+      Ok(sent) => return Ok(sent)
+      Err(_) => if ms <= 50L {
+        self.sleep(1L)?
+      }
+    }
+  }
+  Err(Closed)
+}
+
+/// A value that one task at a time may use, like a Pion `Mutex`, but a cancel ends the wait for it: see `Io::lock`. `Send`.
+pub struct Lock[T] {
+  priv one : Channel[T] // the value, while nobody has it
+}
+
+/// A lock around `v`, which nobody has yet.
+pub fn Lock::new[T : Send](v : T) -> Lock[T] {
+  let one : Channel[T] = Channel::new(1)
+  let _ = one.send(v)
+  Lock::{ one: one }
+}
+
+/// Waits until nobody else has the value, and gives it to `f`, which returns the value to keep and what this call returns.
+/// `f` may wait in turn, but not for the same `Lock`: that would never end, except by a cancel.
+/// Errors: `Canceled`, `Closed` (the `Io` was shut down). `f` was not run then.
+pub fn Io::lock[T : Send, R](self : Io, l : Lock[T], f : (T) -> (T, R)) -> Result[R, IoError] {
+  match self.take(l.one)? {
+    Some(v) => {
+      let (keep, r) = f(v)
+      let _ = l.one.send(keep)
+      Ok(r)
+    }
+    None => Err(Closed) // never: nobody can close it
+  }
+}
+
 /// Runs a blocking or stack-hungry call (SQLite, FFmpeg) where it holds nobody up: with `Fibers` on a thread of its own,
 /// else right here, since every task has a thread. Nothing cancels it, and calls of the `Io` inside `f` may not hear of a
 /// cancel either.
@@ -676,6 +750,353 @@ pub fn Io::close_listener(self : Io, l : Listener) -> Unit {
 /// As `Io::close`, but reads and writes that are under way still run to their end.
 pub fn Io::close_file(self : Io, f : File) -> Unit {
   unsafe { pion_aio_close(self.h, f.h) }
+}
+
+/// The file as it is now: how long it is, and when it was changed. For a name, see `Io::stat_file`.
+/// Errors: `Closed`, `Os`.
+pub fn Io::stat(self : Io, f : File) -> Result[Stat, IoError] {
+  let out = Bytes::new(56)
+  let r = unsafe { pion_aio_stat(self.h, f.h, bytes_data_ptr(out)) }
+  let _ = f.h
+  nothing(r)?
+  Ok(stat_of(out))
+}
+
+// ---- Names in the file system ----
+// Zig: `Io.Dir`, there always beside an open directory, here by path: absolute, or from where the program runs. None of
+// these can be broken off, so a cancel counts only before it begins. With `Fibers` they hold up no other task. A `Fake` has
+// no names: `Invalid`.
+
+/// What a name stands for.
+#derive(Eq)
+pub enum Kind {
+  Plain
+  Directory
+  /// A symbolic link; on Windows a junction too.
+  Link
+  /// A device, a pipe, a socket.
+  Other
+}
+
+/// What the file system knows of a file. The times are nanoseconds since 1970, in UTC; how exact they are, and whether
+/// `accessed` is kept at all, is the file system's affair. One before 1677 or after 2262 is the least or the greatest
+/// `Int64`. `inode` and `links` are 0 where it has none.
+#derive(Eq)
+pub struct Stat {
+  kind : Kind
+  size : Int64
+  modified : Int64
+  /// Also when its name, its rights or its owner changed.
+  changed : Int64
+  accessed : Int64
+  inode : Int64
+  links : Int64
+}
+
+/// One name in a directory. `kind` is that of the name itself, so a link is a `Link` wherever it leads.
+#derive(Eq)
+pub struct DirEntry {
+  name : String
+  kind : Kind
+}
+
+fn kind_of(n : Int) -> Kind {
+  match n {
+    0 => Plain
+    1 => Directory
+    2 => Link
+    _ => Other
+  }
+}
+
+fn stat_of(b : Bytes) -> Stat {
+  Stat::{
+    kind: kind_of(b.read_i64_le(0).to_int()),
+    size: b.read_i64_le(8),
+    modified: b.read_i64_le(16),
+    changed: b.read_i64_le(24),
+    accessed: b.read_i64_le(32),
+    inode: b.read_i64_le(40),
+    links: b.read_i64_le(48),
+  }
+}
+
+fn on_path(io : Io, op : Int, a : String, b : String, follow : Bool, out : Bytes) -> Result[Unit, IoError] {
+  let f = if follow { 1 } else { 0 }
+  let r = unsafe { pion_aio_path(io.h, op, str_data_ptr(a), a.length(), str_data_ptr(b), b.length(), f, bytes_data_ptr(out)) }
+  let _ = (a.length(), b.length(), out.length())
+  nothing(r)
+}
+
+/// Deletes a file, or a link and not what it leads to. Whoever has the file open can go on using it.
+/// Errors: `Invalid` (`path` empty or with a zero byte, or a `Fake`), `Closed` (the `Io` was shut down), `Canceled` (before it began), `Os` (2: not there; 21: a directory; 13: not allowed; 36: the path is longer than 4095 bytes).
+pub fn Io::delete_file(self : Io, path : String) -> Result[Unit, IoError] {
+  on_path(self, DELETE_FILE, path, "", false, Bytes::new(0))
+}
+
+/// Deletes an empty directory.
+/// Errors: as `Io::delete_file`, and `Os` (39: something is in it; 20: no directory).
+pub fn Io::delete_dir(self : Io, path : String) -> Result[Unit, IoError] {
+  on_path(self, DELETE_DIR, path, "", false, Bytes::new(0))
+}
+
+/// Gives a file or directory another name in the same file system, at once: others see the old name or the new one, never
+/// none. A file that had the new name is replaced. After a crash the change may be lost, not half done.
+/// Errors: `Invalid` (a path empty or with a zero byte, or a `Fake`), `Closed` (the `Io` was shut down), `Canceled` (before it began), `Os` (2: not there; 18: the new name is in another file system, so copy it; 13: not allowed; 39 or 17: the new name is a directory with something in it).
+pub fn Io::rename(self : Io, from : String, to : String) -> Result[Unit, IoError] {
+  on_path(self, RENAME, from, to, false, Bytes::new(0))
+}
+
+/// Makes a directory in one that exists.
+/// Errors: as `Io::delete_file`, and `Os` (17: the name is taken; 2: the one it should be in is not there).
+pub fn Io::create_dir(self : Io, path : String) -> Result[Unit, IoError] {
+  on_path(self, MAKE_DIR, path, "", false, Bytes::new(0))
+}
+
+/// Makes a directory and all it should be in, as far as they are not there. It is no error if there is nothing to make.
+/// Errors: as `Io::delete_file`, and `Os` (20: a part of the way there is a file; 17: the name itself is one).
+pub fn Io::create_dir_path(self : Io, path : String) -> Result[Unit, IoError] {
+  on_path(self, MAKE_DIRS, path, "", false, Bytes::new(0))
+}
+
+/// What there is under a name. `follow=false`: of a link itself, not of what it leads to.
+/// Errors: as `Io::delete_file`; 21 does not come.
+pub fn Io::stat_file(self : Io, path : String, follow~ : Bool = true) -> Result[Stat, IoError] {
+  let out = Bytes::new(56)
+  on_path(self, STAT, path, "", follow, out)?
+  Ok(stat_of(out))
+}
+
+/// The names in a directory without `.` and `..`, all at once and in no order. What comes or goes meanwhile may be among
+/// them or not.
+/// Errors: as `Io::delete_file`, and `Os` (20: no directory; 12: more than 2 GB of names).
+pub fn Io::list_dir(self : Io, path : String) -> Result[Array[DirEntry], IoError] {
+  let said = Bytes::new(4)
+  let p = unsafe { pion_aio_list_dir(self.h, str_data_ptr(path), path.length(), bytes_data_ptr(said)) }
+  let _ = path.length()
+  let size = count(said.read_i32_le(0))?
+  let out : Array[DirEntry] = []
+  if size > 0 {
+    let all = unsafe { bytes_from_ptr(p, size) }
+    let mut at = 0
+    while at < size {
+      let n = all.read_i32_le(at + 1)
+      let name = StringBuilder::with_capacity(n)
+      name.write_bytes(all.slice(at + 5, at + 5 + n))
+      out.push(DirEntry::{ name: name.to_string(), kind: kind_of(all[at].to_int()) })
+      at = at + 5 + n
+    }
+  }
+  unsafe { pion_aio_free(p) }
+  Ok(out)
+}
+
+// ---- Addresses ----
+
+/// Where somebody can be reached: an IPv4 or IPv6 address and a port. `Send`, and cheap to keep and to compare.
+#derive(Eq)
+pub struct Address {
+  priv hi : Int64
+  priv lo : Int64
+  priv port : Int64
+  priv zone : Int64
+}
+
+fn address_at(b : Bytes, at : Int) -> Address {
+  Address::{
+    hi: b.read_i64_le(at),
+    lo: b.read_i64_le(at + 8),
+    port: b.read_i64_le(at + 16),
+    zone: b.read_i64_le(at + 24),
+  }
+}
+
+fn Address::bytes(self : Address) -> Bytes {
+  let b = Bytes::new(32)
+  b.write_i64_le(0, self.hi)
+  b.write_i64_le(8, self.lo)
+  b.write_i64_le(16, self.port)
+  b.write_i64_le(24, self.zone)
+  b
+}
+
+/// An address that is written out, as `127.0.0.1` or `::1`. It asks nobody; for a name see `Io::lookup`.
+/// Errors: `Invalid` (no address, or `port` not 0 to 65535).
+pub fn Address::parse(host : String, port : Int) -> Result[Address, IoError] {
+  let out = Bytes::new(32)
+  let r = unsafe { pion_aio_lookup(0L, str_data_ptr(host), host.length(), port, 0, bytes_data_ptr(out), 1) }
+  let _ = host.length()
+  match count(r) {
+    Ok(1) => Ok(address_at(out, 0))
+    Err(Unsupported) => Err(Unsupported)
+    _ => Err(Invalid)
+  }
+}
+
+/// The address without the port, as `127.0.0.1` or `fe80::1%2`.
+pub fn Address::host(self : Address) -> String {
+  let a = self.bytes()
+  let out = Bytes::new(64)
+  let n = unsafe { pion_aio_addr_text(bytes_data_ptr(a), bytes_data_ptr(out), 64) }
+  let _ = a.length()
+  let text = StringBuilder::with_capacity(64)
+  if n > 0 {
+    text.write_bytes(out.slice(0, n))
+  }
+  text.to_string()
+}
+
+/// The port.
+pub fn Address::port(self : Address) -> Int {
+  (self.port % 65536L).to_int()
+}
+
+/// Whether it is one of IPv6.
+pub fn Address::is_ipv6(self : Address) -> Bool {
+  self.port >= 65536L
+}
+
+/// Host and port as one writes them: `127.0.0.1:80`, `[::1]:80`.
+pub fn Address::to_string(self : Address) -> String {
+  let host = if self.is_ipv6() { "[" + self.host() + "]" } else { self.host() }
+  host + ":" + self.port().to_string()
+}
+
+/// All addresses of a name, the best first, at most 64. The system looks it up, which can neither be canceled nor limited.
+/// Errors: `Invalid` (`host` empty, longer than 255 bytes or with a zero in it, `port` not 0 to 65535, or a `Fake`), `Closed` (the `Io` was shut down), `Canceled` (before it began), `Os` (113: no such name).
+pub fn Io::lookup(self : Io, host : String, port : Int) -> Result[Array[Address], IoError] {
+  let out = Bytes::new(32 * 64)
+  let r = unsafe { pion_aio_lookup(self.h, str_data_ptr(host), host.length(), port, 1, bytes_data_ptr(out), 64) }
+  let _ = host.length()
+  let n = count(r)?
+  let all : Array[Address] = []
+  for i in 0..<n {
+    all.push(address_at(out, 32 * i))
+  }
+  Ok(all)
+}
+
+fn address_of(io : Io, h : Int64, peer : Int) -> Result[Address, IoError] {
+  let out = Bytes::new(32)
+  nothing(unsafe { pion_aio_addr(io.h, h, peer, bytes_data_ptr(out)) })?
+  Ok(address_at(out, 0))
+}
+
+/// Who is at the other end of a connection.
+/// Errors: `Closed`, `Invalid` (a `Fake`), `Os` (107: the peer is gone already).
+pub fn Io::peer_address(self : Io, c : Conn) -> Result[Address, IoError] {
+  let r = address_of(self, c.h, 1)
+  let _ = c.h
+  r
+}
+
+/// The address of this end of a connection.
+/// Errors: `Closed`, `Invalid` (a `Fake`), `Os`.
+pub fn Io::local_address(self : Io, c : Conn) -> Result[Address, IoError] {
+  let r = address_of(self, c.h, 0)
+  let _ = c.h
+  r
+}
+
+/// Says that nothing more will be sent: the peer reads what came before, and then the end (`recv` gives 0). What the peer
+/// sends still arrives. Afterwards `Io::send` fails with `Os` (32).
+/// Errors: `Closed`, `Os` (107: the peer is gone already).
+pub fn Io::shutdown_send(self : Io, c : Conn) -> Result[Unit, IoError] {
+  let r = unsafe { pion_aio_shutdown_send(self.h, c.h) }
+  let _ = c.h
+  nothing(r)
+}
+
+// ---- Datagrams (UDP) ----
+
+/// A socket for datagrams. `Send`: several tasks may send and receive on it at once. It closes when nobody has it any
+/// more; `Io::close_socket` closes it earlier.
+#derive(Eq)
+pub struct Socket {
+  priv h : Int64
+}
+
+/// A datagram that came: its first `len` bytes lie in the buffer. `cut`: it was longer, and the rest is gone.
+#derive(Eq)
+pub struct Datagram {
+  len : Int
+  from : Address
+  cut : Bool
+}
+
+fn own_socket(h : Int64) -> Socket {
+  let out : Array[Option[Socket]] = [None]
+  unsafe { pion_aio_own(h, array_data_ptr(out)) }
+  taken(out[0])
+}
+
+/// Opens a socket for datagrams on an address of this machine: `0.0.0.0` for all of IPv4, `::` for IPv4 and IPv6. Port 0:
+/// the system chooses one, see `Io::socket_address`.
+/// Errors: `Invalid` (`host` empty, longer than 255 bytes or with a zero in it, `port` not 0 to 65535, or a `Fake`), `Closed`, `Os` (98: the port is taken; 13: not allowed; 113: no such name).
+pub fn Io::bind(self : Io, host : String, port : Int) -> Result[Socket, IoError] {
+  let h = unsafe { pion_aio_udp_open(self.h, str_data_ptr(host), host.length(), port) }
+  let _ = host.length()
+  Ok(own_socket(handle(h)?))
+}
+
+/// Its address on this machine.
+/// Errors: `Closed`, `Os`.
+pub fn Io::socket_address(self : Io, s : Socket) -> Result[Address, IoError] {
+  let r = address_of(self, s.h, 0)
+  let _ = s.h
+  r
+}
+
+/// Sends that part of `data` as one datagram; an empty one is one too. Whether it arrives nobody says.
+/// Errors: `Invalid` (the part is outside of `data`), `Closed`, `Canceled`, `TimedOut`, `Os` (90: too long, a datagram holds at most 65507 bytes; 97: an IPv6 address on a socket of IPv4; 101 or 113: no way there).
+/// Buffer: `data` stays yours. It is read before the call returns, never after.
+pub fn Io::send_to(
+  self : Io,
+  s : Socket,
+  to : Address,
+  data : Bytes,
+  from~ : Int = 0,
+  len~ : Int = -1,
+  timeout_ms~ : Int64 = -1L,
+) -> Result[Unit, IoError] {
+  let n = part(data.length(), from, len)
+  if n < 0 {
+    return Err(Invalid)
+  }
+  let a = to.bytes()
+  let at = if n == 0 { 0L } else { from.to_int64() }
+  let r = unsafe { pion_aio_send_to(self.h, s.h, ptr_offset(bytes_data_ptr(data), at), n, bytes_data_ptr(a), timeout_ms) }
+  let _ = (data.length(), a.length(), s.h)
+  nothing(r)
+}
+
+/// Waits for the next datagram, whoever sent it.
+/// Errors: `Invalid` (the part is empty or outside of `into`), `Closed`, `Canceled`, `TimedOut`, `Os`.
+/// Buffer: `into` stays yours. It is written before the call returns, never after.
+pub fn Io::receive_from(
+  self : Io,
+  s : Socket,
+  into : Bytes,
+  from~ : Int = 0,
+  len~ : Int = -1,
+  timeout_ms~ : Int64 = -1L,
+) -> Result[Datagram, IoError] {
+  let n = part(into.length(), from, len)
+  if n <= 0 {
+    return Err(Invalid)
+  }
+  let out = Bytes::new(40)
+  let r = unsafe {
+    pion_aio_receive_from(self.h, s.h, ptr_offset(bytes_data_ptr(into), from.to_int64()), n, bytes_data_ptr(out), timeout_ms)
+  }
+  let _ = (into.length(), s.h)
+  let got = count(r)?
+  Ok(Datagram::{ len: got, from: address_at(out, 0), cut: out.read_i64_le(32) != 0L })
+}
+
+/// As `Io::close`.
+pub fn Io::close_socket(self : Io, s : Socket) -> Unit {
+  unsafe { pion_aio_close(self.h, s.h) }
 }
 
 // ---- Batch ----

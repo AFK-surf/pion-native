@@ -14,6 +14,7 @@
 #ifdef _WIN32
 #include "pion_aio_win.h"
 #else
+#include <dirent.h>
 #include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
@@ -71,7 +72,7 @@ static int64_t now_ns(void) {
  * handle = generation << SLOT_BITS | slot. A slot's state word is generation << GEN_AT | closing | pins.
  * Closing never waits: it ends the handle at once, and whoever lets go of the last pin frees what is behind
  * it. So a descriptor stays open, and its number unused, for as long as any call or the kernel uses it. */
-enum { K_IO = 1, K_TASK, K_LISTENER, K_CONN, K_FILE, K_BATCH };
+enum { K_IO = 1, K_TASK, K_LISTENER, K_CONN, K_FILE, K_BATCH, K_UDP };
 #define SLOT_BITS 20
 #define SLOTS (1 << SLOT_BITS)
 #define MAX_GEN ((INT64_C(1) << 42) - 1)
@@ -2324,13 +2325,13 @@ static void close_handle(int64_t h) {
   int32_t k = atomic_load(&s->kind);
   if (k == K_CONN) tell_parked(s);
 #ifndef _WIN32
-  if ((k == K_CONN || k == K_LISTENER) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) shutdown(s->fd, SHUT_RDWR);
+  if ((k == K_CONN || k == K_LISTENER || k == K_UDP) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) shutdown(s->fd, SHUT_RDWR);
 #ifdef __APPLE__
-  if (k == K_LISTENER) poke(atomic_load(&s->bell)); /* it stays rung */
+  if (k == K_LISTENER || k == K_UDP) poke(atomic_load(&s->bell)); /* it stays rung */
 #endif
 #else
   /* Who starts something after this sees the close itself. */
-  if ((k == K_CONN || k == K_LISTENER) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) CancelIoEx((HANDLE)sock_of(s->fd), NULL);
+  if ((k == K_CONN || k == K_LISTENER || k == K_UDP) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) CancelIoEx((HANDLE)sock_of(s->fd), NULL);
 #endif
   unpin(s);
 }
@@ -2339,7 +2340,7 @@ void pion_aio_close(int64_t h, int64_t what) {
   if (h <= 0 || !w) return;
   /* Whoever got the slot since then has another generation, which `close_handle` sees. */
   int32_t k = atomic_load(&w->kind);
-  if ((k != K_CONN && k != K_LISTENER && k != K_FILE) || atomic_load(&w->owner) != h) return;
+  if ((k != K_CONN && k != K_LISTENER && k != K_UDP && k != K_FILE) || atomic_load(&w->owner) != h) return;
   close_handle(what);
   slot *s = pin(h, K_IO); /* a fake wait sleeps on the Io's condition */
   if (!s) return;
@@ -2403,7 +2404,7 @@ int32_t pion_aio_shutdown(int64_t h) {
     const slot *o = slot_at(i);
     uint64_t v = atomic_load(&o->state); /* first: closing checks that the owner was of this generation */
     int32_t k = atomic_load(&o->kind);
-    if (atomic_load(&o->owner) == h && !(v & CLOSING) && (k == K_CONN || k == K_LISTENER || k == K_FILE)) {
+    if (atomic_load(&o->owner) == h && !(v & CLOSING) && (k == K_CONN || k == K_LISTENER || k == K_UDP || k == K_FILE)) {
 #ifdef PION_AIO_TESTING
       void (*f)(void) = atomic_exchange(&g_on_sweep, NULL);
       if (f) f();
@@ -2725,6 +2726,16 @@ int32_t pion_aio_check(int64_t h) {
   if (s) unpin(s);
   return r;
 }
+/* Before a wait of Pion's own that a cancel should end: how many ms to wait at most until the next look, or why not at
+ * all. The channel's call has to come right behind (see `soft_call`). */
+int64_t pion_aio_doze(int64_t h) {
+  int32_t r = pion_aio_check(h);
+  if (r) return r;
+#ifdef FIBERS
+  if (waits_linked() && (t_soft = task_in(h))) return INT64_MAX;
+#endif
+  return 50;
+}
 int32_t pion_aio_sleep(int64_t h, int64_t ms) {
   int32_t r = pion_aio_check(h);
   if (r || ms <= 0) return r;
@@ -2878,7 +2889,7 @@ int64_t pion_aio_open_file(int64_t io, const void *path, int32_t len, int32_t di
   char name[4096];
   int32_t e = real_io(io);
   if (e) return e;
-  if (len <= 0 || memchr(path, 0, (size_t)len) || write == 2) return INVALID;
+  if (len <= 0 || memchr(path, 0, (size_t)len) || write == 2 || (write & ~3)) return INVALID;
   if (len >= (int32_t)sizeof name) return -ENAMETOOLONG;
   memcpy(name, path, (size_t)len);
   name[len] = 0;
@@ -2893,6 +2904,9 @@ int64_t pion_aio_open_file(int64_t io, const void *path, int32_t len, int32_t di
   unpin(slot_at(h));
   return h;
 }
+
+#include "pion_aio_path.h"
+#include "pion_aio_udp.h"
 
 /* ---- Entry points: batches ---- */
 /* The batch, for the thread it belongs to; any other gets NULL. Pinned. */

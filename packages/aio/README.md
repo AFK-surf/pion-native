@@ -150,6 +150,70 @@ back once all of them have ended.
 **Today each task is a thread**, except with `Fibers`. `tasks~` (1024 unless you say otherwise) limits how many run at
 once: the server above turns away 976 of 2000 clients until you open its `Io` with more. For thousands of connections use a batch.
 
+## Files by name
+
+```pion
+pub fn save(io : aio::Io, dir : String, data : Bytes) -> Result[Unit, aio::IoError] {
+  io.create_dir_path(dir)?
+  let f = io.open_file(dir + "/state.new", write=true, truncate=true)?
+  io.write_at(f, 0L, data)?
+  io.sync(f)?
+  io.close_file(f)
+  io.rename(dir + "/state.new", dir + "/state")
+}
+```
+
+`delete_file`, `delete_dir`, `rename`, `create_dir`, `create_dir_path` (with all above it), `stat_file` and `list_dir` take a
+path: absolute, or from where the program runs. `stat(f)` asks about a file that is open. Once one of these has begun, a
+cancel does not break it off. With `Fibers` they do not hold up the other tasks.
+
+## Addresses and datagrams
+
+- `peer_address(c)` and `local_address(c)` tell the two ends of a connection. An `Address` has `host()`, `port()` and
+  `to_string()` (`[::1]:80`), and `==` compares two. `Address::parse` reads one that is written out, `lookup` asks for all of a name.
+- `shutdown_send(c)` ends only the sending side: the peer reads the end, and its answer still arrives.
+
+UDP goes through a `Socket`:
+
+```pion
+pub fn answer(io : aio::Io, port : Int) -> aio::IoError {
+  let s = match io.bind("::", port) {
+    Ok(s) => s
+    Err(e) => return e
+  }
+  let buf = Bytes::new(2048)
+  while true {
+    match io.receive_from(s, buf) {
+      Ok(d) => {
+        let _ = io.send_to(s, d.from, buf, len=d.len)
+      }
+      Err(e) => return e
+    }
+  }
+  aio::IoError::Closed
+}
+```
+
+A datagram arrives whole, or not at all; `cut` says that it was longer than the buffer. `Batch` has no operations for them yet.
+
+## Waiting for other tasks
+
+**A wait that a cancel should end goes through `io`:** `io.take(channel)`, `io.put(channel, value)` and `io.lock(lock, f)`.
+They return `Err(Canceled)` like any other call. The `recv` and `send` of a `Channel`, and a `Mutex`, know nothing of a cancel and wait on.
+
+```pion
+pub fn count_up(io : aio::Io, names : Channel[String], total : aio::Lock[Int64]) -> Result[Unit, aio::IoError] {
+  while io.take(names)? is Some(name) {
+    let size = io.stat_file(name)?.size
+    io.lock(total, fn(t) { (t + size, ()) })?
+  }
+  Ok(())
+}
+```
+
+A `Channel` is Pion's own, and others may use its `recv` and `send` at the same time. `Lock` is this library's: it holds the value it guards, `f` gets that and returns the new
+one, together with what `io.lock` is to return.
+
 ## Batch
 
 Many operations under way in one thread. The batch owns the buffers: handing one over ends your value, and the event
@@ -442,6 +506,7 @@ On macOS and iOS, whichever implementation runs:
 - `sync` waits until the drive itself has written the data (`F_FULLFSYNC`), which takes much longer than `fsync`.
 - `direct=true` reads and writes past the cache, but the system may still use what the cache already holds.
 - A block device cannot be opened (`Invalid`).
+- `io.take` and `io.put` hear of a cancel up to 50 ms late, and a `put` that waits for room looks once a millisecond. The same on Windows.
 - A listener keeps at most 128 clients waiting, unless the system was told otherwise (`kern.ipc.somaxconn`).
 
 On Windows, whichever implementation runs:
@@ -451,6 +516,8 @@ On Windows, whichever implementation runs:
 - After a connection broke, `send` may say `Os(104)` or `Os(103)` where Linux says `Os(32)`.
 - Time limits end up to a clock tick late (about 16 ms, unless the program asked the system for a finer one).
 - `sync` needs a file opened for writing, else `Os(9)`.
+- `rename` never replaces a directory, not even an empty one, and may be refused while somebody has the file open that it
+  would replace: `Os(13)`. A path longer than 259 characters needs Windows' own setting for long paths.
 - One port has one listener: a second one is refused, never let in beside the first. It opens files so that others may
   read, write, rename and delete them meanwhile, as on Linux.
 
@@ -543,31 +610,27 @@ C part was compiled, for devices and for the simulator; nothing ever ran there, 
 What only `Fibers` has is [above](#fibers-an-experiment).
 
 - `ops` is 1 to 32000 a batch, `tasks` 1 to 32768 an `Io`.
-- A process has 1,048,575 handles at most, for everything together: connections, listeners, files, tasks, batches and
+- A process has 1,048,575 handles at most, for everything together: connections, listeners, files, UDP sockets, tasks, batches and
   `Io`s. Each further 65,536 at one time take about 3 MB, and up to 2 MB in each batch that uses them; the memory is not
   given back.
   A connection with a task of its own takes two. With none left, everything that opens something answers `Os(23)`
   (`busy()`), and new clients wait in the listener's queue instead of being taken and dropped; only those of an `accept`
   that was under way in a batch by then are lost.
-- The address of the peer cannot be asked for yet, nor can only the sending side of a connection be closed.
 - Direct calls take `timeout_ms`; a single operation of a batch has no limit of time: use `timer` and `cancel`.
-- A cancel, and the end of an `Io`, wake what waits in a call of this library, not a task that waits on a `Channel` or a
-  `Mutex` of its own (nor with `Fibers`). Close the channel to wake it, or wait in pieces: `recv_timeout`, then `io.check()`, which
-  tells of the cancel.
+- A cancel, and the end of an `Io`, wake what waits in a call of this library, not a task inside a `Channel`'s own `recv` or
+  `send` or a `Mutex` (nor with `Fibers`): use [`io.take`, `io.put` and `io.lock`](#waiting-for-other-tasks).
 - An `Io` and a `Batch` do not close by themselves, since that may have to wait: `io.shutdown()`, `b.close()`. What is
   still in a global or in a list that lives on, or what a task has that never ends, stays open as well. What a `match` looked at lives until the function returns, in
   a loop until the round is over: where the moment matters, give it a function of its own, or close it.
-- A `Batch` belongs to the thread that opened it. `Io`, `Conn`, `Listener` and `File` may go to any thread.
+- A `Batch` belongs to the thread that opened it. `Io`, `Conn`, `Listener`, `File`, `Socket`, `Address` and `Lock` may go to any thread.
 - Do not let another thread change a `Bytes` while a call works on it, for instance through a global. The compiler
   refuses the usual ways to do that, but not this one.
-- `Io::connect` looks names up with the system's resolver, which nothing can cancel or limit. `Batch::connect` takes an
+- `Io::connect`, `lookup` and `bind` look names up with the system's resolver, which nothing can cancel or limit. `Batch::connect` takes an
   address only.
 - With `direct=true` (past the page cache), positions and lengths have to be multiples of 512 bytes (4096 on some disks), else
   `Invalid`. A `Bytes` of your own may lie anywhere; one that does not lie on a multiple of 4096 is copied, in pieces of up to 1 MiB. The buffers
   of a batch always lie right, from 512 bytes up (whatever `buf_size` is).
 - A task that waits holds one `eventfd` (none with `Fibers`; on macOS a kqueue, on Windows an event), so count two descriptors for each connection that has a task. On macOS a listener has a second descriptor too.
-- On Windows an `Io` that was shut down may, very rarely, leave one handle of the system open until the program ends: seen once in
-  some 460 runs of the test suite, with `Threads`. The reason is not known yet; it is being looked for.
 - When io_uring itself fails under a batch, `wait` gives what had finished, then that error every time: close the batch
   and open another.
 

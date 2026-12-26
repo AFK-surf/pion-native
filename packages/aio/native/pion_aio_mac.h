@@ -31,10 +31,15 @@ static inline int linux_errno(void) { return linux_error(errno); }
 #define errno linux_errno()
 #undef EAGAIN
 #undef ENAMETOOLONG
+#undef ENOTEMPTY
 #undef EPROTO
+#undef EMSGSIZE
 #undef ENOPROTOOPT
 #undef EOPNOTSUPP
+#undef EAFNOSUPPORT
+#undef EADDRINUSE
 #undef ENETDOWN
+#undef ENOBUFS
 #undef ENOTCONN
 #undef ENETUNREACH
 #undef ECONNABORTED
@@ -47,13 +52,18 @@ static inline int linux_errno(void) { return linux_error(errno); }
 #undef ECANCELED
 #define EAGAIN 11
 #define ENAMETOOLONG 36
+#define ENOTEMPTY 39
 #define EPROTO 71
+#define EMSGSIZE 90
 #define ENOPROTOOPT 92
 #define EOPNOTSUPP 95
+#define EAFNOSUPPORT 97
+#define EADDRINUSE 98
 #define ENETDOWN 100
 #define ENETUNREACH 101
 #define ECONNABORTED 103
 #define ECONNRESET 104
+#define ENOBUFS 105
 #define ENOTCONN 107
 #define ETIMEDOUT 110
 #define ECONNREFUSED 111
@@ -61,4 +71,26 @@ static inline int linux_errno(void) { return linux_error(errno); }
 #define EHOSTUNREACH 113
 #define EINPROGRESS 115
 #define ECANCELED 125
+/* The others would silently be the system's own numbers, so there are none: give one its number up there before it is used. */
+#undef EDEADLK
+#undef ENOLCK
+#undef ENOSYS
+#undef ELOOP
+#undef EOVERFLOW
+#undef EILSEQ
+#undef EUSERS
+#undef ENOTSOCK
+#undef EDESTADDRREQ
+#undef EPROTONOSUPPORT
+#undef ESOCKTNOSUPPORT
+#undef ENOTSUP
+#undef EPFNOSUPPORT
+#undef EADDRNOTAVAIL
+#undef ENETRESET
+#undef EISCONN
+#undef ESHUTDOWN
+#undef ETOOMANYREFS
+#undef EALREADY
+#undef ESTALE
+#undef EDQUOT
 #endif

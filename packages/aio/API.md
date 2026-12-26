@@ -225,6 +225,52 @@ Waits for that long; on `Fake` it returns at once.
 
 - **Errors**: `Canceled`, `Closed` (the `Io` was shut down), `Os` (no descriptor left to wait with).
 
+### `Io::take`
+
+```pion
+pub fn Io::take[T : Send](self : Io, ch : Channel[T]) -> Result[Option[T], IoError]
+```
+
+The next value of a Pion `Channel`, as its own `recv` gives it (`None`: closed, and nothing is left), but a cancel ends the wait. Nothing is lost then: the value stays in the channel. On macOS and Windows the task hears of a cancel up to 50 ms late.
+
+- **Errors**: `Canceled`, `Closed` (the `Io` was shut down).
+
+### `Io::put`
+
+```pion
+pub fn Io::put[T : Send](self : Io, ch : Channel[T], v : T) -> Result[Bool, IoError]
+```
+
+Puts a value into a Pion `Channel`, as its own `send` does (`false`: it is closed), but a cancel ends the wait for room. The value is not in the channel then. On macOS and Windows a task that waits looks for room every millisecond.
+
+- **Errors**: `Canceled`, `Closed` (the `Io` was shut down).
+
+### `Lock`
+
+```pion
+pub struct Lock[T]
+```
+
+A value that one task at a time may use, like a Pion `Mutex`, but a cancel ends the wait for it: see `Io::lock`. `Send`.
+
+### `Lock::new`
+
+```pion
+pub fn Lock::new[T : Send](v : T) -> Lock[T]
+```
+
+A lock around `v`, which nobody has yet.
+
+### `Io::lock`
+
+```pion
+pub fn Io::lock[T : Send, R](self : Io, l : Lock[T], f : (T) -> (T, R)) -> Result[R, IoError]
+```
+
+Waits until nobody else has the value, and gives it to `f`, which returns the value to keep and what this call returns. `f` may wait in turn, but not for the same `Lock`: that would never end, except by a cancel.
+
+- **Errors**: `Canceled`, `Closed` (the `Io` was shut down). `f` was not run then.
+
 ### `Io::blocking`
 
 ```pion
@@ -441,6 +487,312 @@ pub fn Io::close_file(self : Io, f : File) -> Unit
 ```
 
 As `Io::close`, but reads and writes that are under way still run to their end.
+
+### `Io::stat`
+
+```pion
+pub fn Io::stat(self : Io, f : File) -> Result[Stat, IoError]
+```
+
+The file as it is now: how long it is, and when it was changed. For a name, see `Io::stat_file`.
+
+- **Errors**: `Closed`, `Os`.
+
+## Names in the file system
+
+Zig: `Io.Dir`, there always beside an open directory, here by path: absolute, or from where the program runs. None of these can be broken off, so a cancel counts only before it begins. With `Fibers` they hold up no other task. A `Fake` has no names: `Invalid`.
+
+### `Kind`
+
+```pion
+pub enum Kind {
+  Plain
+  Directory
+  /// A symbolic link; on Windows a junction too.
+  Link
+  /// A device, a pipe, a socket.
+  Other
+}
+```
+
+What a name stands for.
+
+### `Stat`
+
+```pion
+pub struct Stat {
+  kind : Kind
+  size : Int64
+  modified : Int64
+  /// Also when its name, its rights or its owner changed.
+  changed : Int64
+  accessed : Int64
+  inode : Int64
+  links : Int64
+}
+```
+
+What the file system knows of a file. The times are nanoseconds since 1970, in UTC; how exact they are, and whether `accessed` is kept at all, is the file system's affair. One before 1677 or after 2262 is the least or the greatest `Int64`. `inode` and `links` are 0 where it has none.
+
+### `DirEntry`
+
+```pion
+pub struct DirEntry {
+  name : String
+  kind : Kind
+}
+```
+
+One name in a directory. `kind` is that of the name itself, so a link is a `Link` wherever it leads.
+
+### `Io::delete_file`
+
+```pion
+pub fn Io::delete_file(self : Io, path : String) -> Result[Unit, IoError]
+```
+
+Deletes a file, or a link and not what it leads to. Whoever has the file open can go on using it.
+
+- **Errors**: `Invalid` (`path` empty or with a zero byte, or a `Fake`), `Closed` (the `Io` was shut down), `Canceled` (before it began), `Os` (2: not there; 21: a directory; 13: not allowed; 36: the path is longer than 4095 bytes).
+
+### `Io::delete_dir`
+
+```pion
+pub fn Io::delete_dir(self : Io, path : String) -> Result[Unit, IoError]
+```
+
+Deletes an empty directory.
+
+- **Errors**: as `Io::delete_file`, and `Os` (39: something is in it; 20: no directory).
+
+### `Io::rename`
+
+```pion
+pub fn Io::rename(self : Io, from : String, to : String) -> Result[Unit, IoError]
+```
+
+Gives a file or directory another name in the same file system, at once: others see the old name or the new one, never none. A file that had the new name is replaced. After a crash the change may be lost, not half done.
+
+- **Errors**: `Invalid` (a path empty or with a zero byte, or a `Fake`), `Closed` (the `Io` was shut down), `Canceled` (before it began), `Os` (2: not there; 18: the new name is in another file system, so copy it; 13: not allowed; 39 or 17: the new name is a directory with something in it).
+
+### `Io::create_dir`
+
+```pion
+pub fn Io::create_dir(self : Io, path : String) -> Result[Unit, IoError]
+```
+
+Makes a directory in one that exists.
+
+- **Errors**: as `Io::delete_file`, and `Os` (17: the name is taken; 2: the one it should be in is not there).
+
+### `Io::create_dir_path`
+
+```pion
+pub fn Io::create_dir_path(self : Io, path : String) -> Result[Unit, IoError]
+```
+
+Makes a directory and all it should be in, as far as they are not there. It is no error if there is nothing to make.
+
+- **Errors**: as `Io::delete_file`, and `Os` (20: a part of the way there is a file; 17: the name itself is one).
+
+### `Io::stat_file`
+
+```pion
+pub fn Io::stat_file(self : Io, path : String, follow~ : Bool = true) -> Result[Stat, IoError]
+```
+
+What there is under a name. `follow=false`: of a link itself, not of what it leads to.
+
+- **Errors**: as `Io::delete_file`; 21 does not come.
+
+### `Io::list_dir`
+
+```pion
+pub fn Io::list_dir(self : Io, path : String) -> Result[Array[DirEntry], IoError]
+```
+
+The names in a directory without `.` and `..`, all at once and in no order. What comes or goes meanwhile may be among them or not.
+
+- **Errors**: as `Io::delete_file`, and `Os` (20: no directory; 12: more than 2 GB of names).
+
+## Addresses
+
+### `Address`
+
+```pion
+pub struct Address
+```
+
+Where somebody can be reached: an IPv4 or IPv6 address and a port. `Send`, and cheap to keep and to compare.
+
+### `Address::parse`
+
+```pion
+pub fn Address::parse(host : String, port : Int) -> Result[Address, IoError]
+```
+
+An address that is written out, as `127.0.0.1` or `::1`. It asks nobody; for a name see `Io::lookup`.
+
+- **Errors**: `Invalid` (no address, or `port` not 0 to 65535).
+
+### `Address::host`
+
+```pion
+pub fn Address::host(self : Address) -> String
+```
+
+The address without the port, as `127.0.0.1` or `fe80::1%2`.
+
+### `Address::port`
+
+```pion
+pub fn Address::port(self : Address) -> Int
+```
+
+The port.
+
+### `Address::is_ipv6`
+
+```pion
+pub fn Address::is_ipv6(self : Address) -> Bool
+```
+
+Whether it is one of IPv6.
+
+### `Address::to_string`
+
+```pion
+pub fn Address::to_string(self : Address) -> String
+```
+
+Host and port as one writes them: `127.0.0.1:80`, `[::1]:80`.
+
+### `Io::lookup`
+
+```pion
+pub fn Io::lookup(self : Io, host : String, port : Int) -> Result[Array[Address], IoError]
+```
+
+All addresses of a name, the best first, at most 64. The system looks it up, which can neither be canceled nor limited.
+
+- **Errors**: `Invalid` (`host` empty, longer than 255 bytes or with a zero in it, `port` not 0 to 65535, or a `Fake`), `Closed` (the `Io` was shut down), `Canceled` (before it began), `Os` (113: no such name).
+
+### `Io::peer_address`
+
+```pion
+pub fn Io::peer_address(self : Io, c : Conn) -> Result[Address, IoError]
+```
+
+Who is at the other end of a connection.
+
+- **Errors**: `Closed`, `Invalid` (a `Fake`), `Os` (107: the peer is gone already).
+
+### `Io::local_address`
+
+```pion
+pub fn Io::local_address(self : Io, c : Conn) -> Result[Address, IoError]
+```
+
+The address of this end of a connection.
+
+- **Errors**: `Closed`, `Invalid` (a `Fake`), `Os`.
+
+### `Io::shutdown_send`
+
+```pion
+pub fn Io::shutdown_send(self : Io, c : Conn) -> Result[Unit, IoError]
+```
+
+Says that nothing more will be sent: the peer reads what came before, and then the end (`recv` gives 0). What the peer sends still arrives. Afterwards `Io::send` fails with `Os` (32).
+
+- **Errors**: `Closed`, `Os` (107: the peer is gone already).
+
+## Datagrams (UDP)
+
+### `Socket`
+
+```pion
+pub struct Socket
+```
+
+A socket for datagrams. `Send`: several tasks may send and receive on it at once. It closes when nobody has it any more; `Io::close_socket` closes it earlier.
+
+### `Datagram`
+
+```pion
+pub struct Datagram {
+  len : Int
+  from : Address
+  cut : Bool
+}
+```
+
+A datagram that came: its first `len` bytes lie in the buffer. `cut`: it was longer, and the rest is gone.
+
+### `Io::bind`
+
+```pion
+pub fn Io::bind(self : Io, host : String, port : Int) -> Result[Socket, IoError]
+```
+
+Opens a socket for datagrams on an address of this machine: `0.0.0.0` for all of IPv4, `::` for IPv4 and IPv6. Port 0: the system chooses one, see `Io::socket_address`.
+
+- **Errors**: `Invalid` (`host` empty, longer than 255 bytes or with a zero in it, `port` not 0 to 65535, or a `Fake`), `Closed`, `Os` (98: the port is taken; 13: not allowed; 113: no such name).
+
+### `Io::socket_address`
+
+```pion
+pub fn Io::socket_address(self : Io, s : Socket) -> Result[Address, IoError]
+```
+
+Its address on this machine.
+
+- **Errors**: `Closed`, `Os`.
+
+### `Io::send_to`
+
+```pion
+pub fn Io::send_to(
+  self : Io,
+  s : Socket,
+  to : Address,
+  data : Bytes,
+  from~ : Int = 0,
+  len~ : Int = -1,
+  timeout_ms~ : Int64 = -1L,
+) -> Result[Unit, IoError]
+```
+
+Sends that part of `data` as one datagram; an empty one is one too. Whether it arrives nobody says.
+
+- **Errors**: `Invalid` (the part is outside of `data`), `Closed`, `Canceled`, `TimedOut`, `Os` (90: too long, a datagram holds at most 65507 bytes; 97: an IPv6 address on a socket of IPv4; 101 or 113: no way there).
+- **Buffer**: `data` stays yours. It is read before the call returns, never after.
+
+### `Io::receive_from`
+
+```pion
+pub fn Io::receive_from(
+  self : Io,
+  s : Socket,
+  into : Bytes,
+  from~ : Int = 0,
+  len~ : Int = -1,
+  timeout_ms~ : Int64 = -1L,
+) -> Result[Datagram, IoError]
+```
+
+Waits for the next datagram, whoever sent it.
+
+- **Errors**: `Invalid` (the part is empty or outside of `into`), `Closed`, `Canceled`, `TimedOut`, `Os`.
+- **Buffer**: `into` stays yours. It is written before the call returns, never after.
+
+### `Io::close_socket`
+
+```pion
+pub fn Io::close_socket(self : Io, s : Socket) -> Unit
+```
+
+As `Io::close`.
 
 ## Batch
 

@@ -3,7 +3,10 @@
 #include "pion_aio.h"
 #ifdef _WIN32
 #include "pion_aio_win.h" /* the same error numbers */
+#include "pion_aio_win_threads.h" /* never MinGW's <pthread.h>, whose events the count of handles below would see */
 #include <malloc.h>
+#undef far /* as in `pion_aio_win_fibers.h` */
+#undef near
 #else
 #include <pthread.h>
 #endif
@@ -67,32 +70,6 @@ static _Noreturn void test_failed(void) {
   } while (0)
 
 #ifdef _WIN32
-/* What is needed here of <pthread.h>. MinGW's own opens an event for a lock when two threads first meet there, and its
- * calls share a lock of that kind: the event stays open, and the count of handles below would tell of a leak. */
-typedef struct { HANDLE h; void *(*f)(void *), *p, *got; } *pthread_t;
-typedef SRWLOCK pthread_mutex_t;
-#define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
-#define pthread_mutex_lock AcquireSRWLockExclusive
-#define pthread_mutex_unlock ReleaseSRWLockExclusive
-static unsigned __stdcall thread_main(void *p) {
-  pthread_t t = p;
-  t->got = t->f(t->p);
-  return 0;
-}
-static int pthread_create(pthread_t *to, void *none, void *(*f)(void *), void *p) {
-  pthread_t t = *to = calloc(1, sizeof *t);
-  (void)none;
-  if (!t) return ENOMEM;
-  t->f = f;
-  t->p = p;
-  return (t->h = (HANDLE)_beginthreadex(NULL, 0, thread_main, t, 0, NULL)) ? 0 : EAGAIN;
-}
-static int pthread_join(pthread_t t, void **got) {
-  if (WaitForSingleObject(t->h, INFINITE) != WAIT_OBJECT_0 || !CloseHandle(t->h)) return EINVAL;
-  if (got) *got = t->got;
-  free(t);
-  return 0;
-}
 static void nap(int ms) { Sleep((DWORD)ms); }
 #else
 static void nap(int ms) {
@@ -117,7 +94,20 @@ static void *watch_over(void *p) {
   }
   return p;
 }
-#define RUN(test) (atomic_store(&g_test, #test), atomic_store(&g_until, now_us() + 60000000), (void)(test))
+#ifdef _WIN32
+/* A crash says nothing there by itself. */
+static LONG WINAPI says_where(EXCEPTION_POINTERS *e) {
+  const char *at = e->ExceptionRecord->ExceptionAddress, *of = (const char *)GetModuleHandleW(NULL);
+  fprintf(stderr, "[%s] %s: exception %lx at %p, %llx in the program\n", g_name, atomic_load(&g_test), e->ExceptionRecord->ExceptionCode, (const void *)at, (long long)(at - of));
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+static void test_begins(const char *test) {
+  atomic_store(&g_test, test);
+  atomic_store(&g_until, now_us() + 60000000);
+  if (getenv("SHOW")) fprintf(stderr, "%8lld ms [%s] %s\n", (long long)(now_us() / 1000 % 10000000), g_name, test);
+}
+#define RUN(test) (test_begins(#test), (void)(test))
 
 /* Pion's own, which a program has from its runtime. Closures here are plain memory; what is held is counted. */
 static _Atomic int g_held;
@@ -587,17 +577,17 @@ static void test_fake_parked(void) {
 static int g_mode;
 #ifdef _WIN32
 /* MinGW's libgcc finds a `_Thread_local` under a lock of winpthreads, which opens an event the first time two threads meet
- * there, one for the whole program, and never closes it. Windows does the same: the lock that `closesocket` takes in
- * WS2_32.dll makes one event the first time a thread has to wait there, and keeps it. Neither is a leak of ours, so the
- * events that are open and came from `CreateEventA`, or from WS2_32.dll, do not count. The library itself calls
- * `CreateEventW` alone, and nothing of WS2_32 that hands out an event. */
-static HANDLE g_theirs[64];
+ * there, one for the whole program, and never closes it, and one for each thread that comes there, until that ends. Windows
+ * does the same: the lock that `closesocket` takes in WS2_32.dll makes one event the first time a thread has to wait there,
+ * and keeps it. None is a leak of ours, so the events that are open and came from `CreateEventA`, or from WS2_32.dll, do
+ * not count. The library itself calls `CreateEventW` alone, and nothing of WS2_32 that hands out an event. */
+static HANDLE g_theirs[4096];
 static int g_ntheirs;
 static SRWLOCK g_theirs_lock = SRWLOCK_INIT;
 static HANDLE is_theirs(HANDLE h) {
   DWORD err = GetLastError();
   AcquireSRWLockExclusive(&g_theirs_lock);
-  if (h) { CHECK(g_ntheirs < 64); g_theirs[g_ntheirs++] = h; }
+  if (h) { CHECK(g_ntheirs < 4096); g_theirs[g_ntheirs++] = h; }
   ReleaseSRWLockExclusive(&g_theirs_lock);
   SetLastError(err);
   return h;
@@ -646,7 +636,7 @@ static int count_fds(void) {
   DWORD n = 0;
   AcquireSRWLockExclusive(&g_theirs_lock);
   CHECK(GetProcessHandleCount(GetCurrentProcess(), &n));
-  n -= (DWORD)g_ntheirs;
+  if (n) n -= (DWORD)g_ntheirs; /* wine always says 0 */
   ReleaseSRWLockExclusive(&g_theirs_lock);
   return (int)n;
 }
@@ -719,13 +709,17 @@ static int raw_to(int port) {
   CHECK(!setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (void *)&one, sizeof one));
   return fd;
 }
-#ifndef _WIN32
-/* The other end has what was put into `fd`, and the listener the client. A `connect` is over before that: on macOS a thread of the
- * system carries over what goes to this machine itself, a little later. Red when it takes longer than 5 s. */
+/* The other end has what was put into `fd`, and the listener the client. A `connect` is over before that: on macOS and Windows a
+ * thread of the system carries over what goes to this machine itself, a little later. Red when it takes longer than 5 s. */
 static void is_through(int fd) {
   int left = 0;
   for (int64_t since = now_us();;) {
-#ifdef __APPLE__
+#ifdef _WIN32
+    uint32_t info[22] = {0}, first = 0; /* `TCP_INFO_v0`, whose eighth number is what was not confirmed yet */
+    DWORD n;
+    if (WSAIoctl((SOCKET)fd, 0xD8000027 /* SIO_TCP_INFO */, &first, sizeof first, info, sizeof info, &n, NULL, NULL)) return; /* wine: Linux carries it over within `send` */
+    left = (int)info[7];
+#elif defined(__APPLE__)
     socklen_t n = sizeof left;
     CHECK(!getsockopt(fd, SOL_SOCKET, SO_NWRITE, &left, &n));
 #else
@@ -736,7 +730,6 @@ static void is_through(int fd) {
     nap(1);
   }
 }
-#endif
 static int64_t pair(int64_t io, int64_t l, int *raw) {
   *raw = raw_to(pion_aio_port(io, l));
   int64_t c = pion_aio_accept(io, l, 5000);
@@ -1966,9 +1959,7 @@ static void test_crowd(int64_t io, int64_t l) {
   int32_t port = pion_aio_port(io, l);
   pion_aio_done d[N];
   for (int i = 0; i < N; i++) { crowd[i] = raw_to(port); CHECK(put(crowd[i], "x", 1) == 1); }
-#ifndef _WIN32
   for (int i = 0; i < N; i++) is_through(crowd[i]); /* all of them are at the door */
-#endif
   for (int i = 0; i < N; i++) sub(b, PION_AIO_ACCEPT, l, i);
   while (got < N) {
     int n = pion_aio_batch_wait(b, d + got, N - got, 5000);
@@ -3178,7 +3169,7 @@ static void test_far(void) {
 
 #include "pion_aio_names_test.h"
 #include "pion_aio_send_test.h"
-#if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
+#if ((defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))) || (defined(__MINGW32__) && defined(__x86_64__))
 #include "pion_aio_fiber_test.h"
 #ifdef __linux__
 #include "pion_aio_rings_test.h"
@@ -3479,25 +3470,43 @@ static void test_kernels(void) {
 #endif
 
 /* What needs nothing of the others, by the line where it stands. Programs that run side by side share them over an empty
- * directory (`aio_parts` in `scripts/c-suite.sh`): whoever makes a section's file there runs it. */
-#ifdef _WIN32
-#define is_mine(section) 1
-#else
+ * directory (`aio_parts` in `scripts/c-suite.sh`, `aio-1` in `scripts/ci-windows.sh`): whoever makes a section's file there
+ * runs it. */
 static const char *g_shared;
 static int is_mine(int section) {
   char path[512];
   if (!g_shared) return 1;
   snprintf(path, sizeof path, "%s/%d", g_shared, section);
-  int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-  CHECK(fd >= 0 ? !close(fd) : errno == EEXIST); /* never left out without a word */
-  return fd >= 0;
-}
+#ifdef _WIN32
+  HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+  int made = f != INVALID_HANDLE_VALUE;
+  CHECK(made ? CloseHandle(f) : GetLastError() == ERROR_FILE_EXISTS || GetLastError() == ERROR_SHARING_VIOLATION);
+#else
+  int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600), made = fd >= 0;
+  CHECK(made ? !close(fd) : errno == EEXIST); /* never left out without a word */
 #endif
-#define SECTION(mode, name, what) do { if (is_mine(__LINE__)) { g_mode = mode; g_name = name; what; } } while (0)
+  return made;
+}
+/* What cannot be opened says why, and nothing else does. */
+static void test_why_not(void) {
+  char why[200];
+  for (int32_t mode = PION_AIO_AUTO; mode <= PION_AIO_FIBERS; mode++) {
+    int32_t n = pion_aio_why_not(mode, why, sizeof why);
+    int64_t io = pion_aio_open(mode, 1);
+    if (getenv("SHOW")) fprintf(stderr, "backend %d is %lld, \"%.*s\"\n", mode, (long long)io, n, why);
+    CHECK(io > 0 ? !n : n > 20);
+    if (io > 0) IS(pion_aio_shutdown(io), 0);
+  }
+  IS(pion_aio_why_not(PION_AIO_FAKE, why, 5), 5); /* no more than fits */
+}
+/* PION_AIO_ONLY=fibers, for whoever works on them: the sections of that name alone. */
+static int is_asked(const char *name) { const char *only = getenv("PION_AIO_ONLY"); return !only || !strcmp(only, name); }
+#define SECTION(mode, name, what) do { if (is_asked(name) && is_mine(__LINE__)) { g_mode = mode; g_name = name; what; } } while (0)
 
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
 #ifdef _WIN32
+  SetUnhandledExceptionFilter(says_where);
   leave_out_ws2();
 #endif
 #if defined(__linux__) && defined(FIBERS)
@@ -3506,16 +3515,14 @@ int main(int argc, char **argv) {
   pthread_t watcher;
   CHECK(!pthread_create(&watcher, NULL, watch_over, NULL));
 #ifdef _WIN32
-  if (argc > 1) { /* the one that needs the ports of the machine for itself: PION_SKIP_LAST_PORT leaves it out below */
-    CHECK(!strcmp(argv[1], "last_port"));
+  if (argc > 1 && !strcmp(argv[1], "last_port")) { /* needs the ports of the machine for itself: PION_SKIP_LAST_PORT leaves it out below */
     SECTION(PION_AIO_IOCP, "last port", RUN(test_last_port()));
     printf("last port ok\n");
     return 0;
   }
-#else
-  if (argc > 1) g_shared = argv[1];
 #endif
-  SECTION(PION_AIO_FAKE, "fake", test_fakes());
+  if (argc > 1) g_shared = argv[1];
+  SECTION(PION_AIO_FAKE, "fake", RUN(test_why_not()); test_fakes());
   pion_aio_test_skip_slots(65530); /* all that follows has handles on both sides of where the tables grow */
 #ifndef _WIN32
   snprintf(g_path, sizeof g_path, "/tmp/pion_aio_test_XXXXXX");
@@ -3553,6 +3560,11 @@ int main(int argc, char **argv) {
   CHECK(GetTempFileNameA(dir, "aio", 0, g_path) > 0);
   IS(pion_aio_open(PION_AIO_URING, 1), PION_AIO_E_UNSUPPORTED);
   RUN(test_system_opens(PION_AIO_IOCP));
+#ifdef FIBERS
+  SECTION(PION_AIO_IOCP, "channels", test_chan_alone());
+  SECTION(PION_AIO_IOCP, "fibers", RUN(test_fibers()));
+  SECTION(PION_AIO_FIBERS, "fibers", test_backend());
+#endif
   SECTION(PION_AIO_IOCP, "iocp", test_backend());
   SECTION(PION_AIO_IOCP, "aborted", RUN(test_aborted_late()));
   SECTION(PION_AIO_IOCP, "lost port", RUN(test_lost_port()));

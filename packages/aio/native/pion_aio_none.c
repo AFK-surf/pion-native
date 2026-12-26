@@ -1,8 +1,16 @@
 /* aio on systems it has no implementation for yet: every entry point answers that, so a program that
  * depends on the package links there and can say so. No fake either. */
 #include "pion_aio.h"
+#include <string.h>
 #define NO PION_AIO_E_UNSUPPORTED
 int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) { (void)backend, (void)tasks, (void)cores; return NO; }
+int32_t pion_aio_why_not(int32_t backend, void *out, int32_t cap) {
+  static const char says[] = "there is no implementation for this system yet";
+  int32_t n = cap < 0 ? 0 : cap < (int32_t)sizeof says - 1 ? cap : (int32_t)sizeof says - 1;
+  (void)backend;
+  memcpy(out, says, (size_t)n);
+  return n;
+}
 int32_t pion_aio_backend(int64_t io) { (void)io; return NO; }
 int32_t pion_aio_reason(int64_t io, void *out, int32_t cap) { (void)io, (void)out, (void)cap; return 0; }
 int32_t pion_aio_shutdown(int64_t io) { (void)io; return NO; }

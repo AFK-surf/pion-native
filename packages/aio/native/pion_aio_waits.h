@@ -25,7 +25,11 @@ typedef struct {
 } shard;
 static shard g_shards[SHARDS] = {[0 ... SHARDS - 1] = {.mu = PTHREAD_MUTEX_INITIALIZER}};
 static _Atomic int32_t g_parked, g_owned;
+#ifdef _WIN32
+#define t_me (*my_block())
+#else
 static _Thread_local char t_me;
+#endif
 
 /* A `Channel` is ours from its beginning to its end (`pion_aio_chan.h`): nobody asks the runtime's, and where the linker can
  * leave it out it is not in the program. */
@@ -101,6 +105,19 @@ __attribute__((constructor)) static void waits_lead(void) {
   lead_all(mine.dli_fbase, "__DATA", "__got");
 }
 #endif
+/* Why this program can have no such tasks, or "". */
+static const char *waits_lack(void) {
+#ifdef _WIN32
+  if (stacks_forbidden()) return "the processor checks for this program where its calls return to, so it can have no stacks of its own";
+  if (!g_win.open || !g_win.ask || !g_win.error || !g_win.wait || !g_win.call) return "this Windows is too old";
+#endif
+  if (waits_linked()) return "";
+#ifdef __APPLE__
+  return "it was linked without `-interposable`, or for a macOS before 12 without `-bind_at_load`";
+#else
+  return "it was linked without the `--wrap` flags of aio's `pion.toml`";
+#endif
+}
 
 /* Waits until another task or thread wakes this one, or, with `soft`, a cancel; it may come back on another thread. */
 static AWAY void fiber_wait(fiber *me, int soft) {
@@ -328,8 +345,12 @@ void __wrap_pion_scope_end(void *scope) {
 void __wrap_pion_sleep_ms(void *w, int32_t ms) {
   (void)w;
   if (!t_sched) { /* as the runtime does it */
+#ifdef _WIN32
+    if (ms > 0) Sleep((DWORD)ms);
+#else
     struct timespec t = {ms / 1000, ms % 1000 * 1000000L};
     while (ms > 0 && nanosleep(&t, &t) && errno == EINTR) {}
+#endif
     return;
   }
   fiber *me = t_sched->cur;

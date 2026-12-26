@@ -14,6 +14,7 @@ static void fiber_got(fiber *f, int32_t res) {
   f->res = res;
   f->in_ring = 0;
   fiber_ready(f);
+  gap(13);
 }
 static void op_cancel(fiber *f) {
   if (f->in_ring == ONLY_TIME) { fiber_got(f, -ECANCELED); return; }
@@ -97,6 +98,7 @@ static AWAY int32_t fiber_op(int32_t opcode, int fd, uint64_t addr, uint32_t len
   q->user_data = (uint64_t)(uintptr_t)me;
   timer_on(s, me, deadline);
   me->in_ring = 1;
+  gap(12);
   fiber_park(s);
   return me->res;
 }

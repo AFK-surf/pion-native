@@ -21,7 +21,10 @@
  * call another one if anything is left. Who looks and may not run what was woken hands the watch on (`watch_pass`).
  *
  * Locks: the Io's, then a seat's `mu`, which is a leaf. */
+#ifndef _WIN32
 #include <sched.h>
+#define memalign_free(p) free(p)
+#endif
 
 #define WOKEN 256 /* what finds no room there waits behind the others of its thread */
 #define APART 128 /* bytes, or two threads get in each other's way */
@@ -63,6 +66,12 @@ struct seat {
 #ifdef __APPLE__
 static int32_t usable_cores(void) { /* no limit but the machine's */
   long n = sysconf(_SC_NPROCESSORS_ONLN);
+  return n < 1 ? 1 : n > 1024 ? 1024 : (int32_t)n;
+}
+#elif defined(_WIN32)
+static int32_t usable_cores(void) { /* the program's own limit, or with more than 64 of them all there are */
+  DWORD_PTR mine = 0, all = 0;
+  DWORD n = GetProcessAffinityMask(GetCurrentProcess(), &mine, &all) && mine ? (DWORD)__builtin_popcountll(mine) : GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
   return n < 1 ? 1 : n > 1024 ? 1024 : (int32_t)n;
 }
 #else
@@ -207,7 +216,7 @@ static void *hired_main(void *p) {
   seat *v = p;
   io_t *io = v->io;
 #ifdef PION_AIO_TESTING
-  if (atomic_load(&g_post_gap)) usleep((useconds_t)atomic_load(&g_post_gap)); /* it comes late */
+  if (atomic_load(&g_post_gap)) pause_us(atomic_load(&g_post_gap)); /* it comes late */
 #endif
   int32_t e = sched_enter();
   mu_lock(&io->lock);
@@ -243,7 +252,7 @@ static void seat_free(seat *v) {
   if (!v) return;
   pthread_mutex_destroy(&v->mu);
   pthread_cond_destroy(&v->begun);
-  free(v);
+  memalign_free(v);
 }
 /* With the Io's lock, which it gives up while the new thread begins (`hiring`). One more, or NULL: there are enough, one is
  * on its way, or the system has none. `again`: somebody else was refused meanwhile, so the caller has to call once more. */
@@ -563,7 +572,7 @@ static void seat_call(io_t *io, int hire) {
   mu_lock(&io->lock);
   if (atomic_load(&io->watched) && atomic_exchange(&io->dozes, 0))
     for (seat *v = io->seats; v; v = v->next)
-      if (atomic_load(&v->idle) == 2) poke(v->on->wake_fd);
+      if (atomic_load(&v->idle) == 2) sched_poke(v->on);
   for (int again = 1; again && (atomic_load(&io->nfresh) || atomic_load(&io->laid)) && !atomic_load(&io->watched);) {
     int32_t sleeps = 1;
     seat *v = io->seats;
@@ -574,7 +583,7 @@ static void seat_call(io_t *io, int hire) {
       continue;
     }
     atomic_store(&io->watched, 1); /* first: it may stop at once */
-    if (atomic_compare_exchange_strong(&v->idle, &sleeps, 2)) poke(v->on->wake_fd); /* it is on the list, so it is there */
+    if (atomic_compare_exchange_strong(&v->idle, &sleeps, 2)) sched_poke(v->on); /* it is on the list, so it is there */
     else {
       atomic_store(&io->watched, 0);
       again = hire = 1; /* it has something to do again: whoever started a task meanwhile left it to that one */
@@ -814,7 +823,7 @@ static int watch_pass(seat *v) {
     int32_t sleeps = 1;
     if (!x->hired || !woken_sees(x) || !atomic_compare_exchange_strong(&x->idle, &sleeps, 2)) continue;
     atomic_store(&v->idle, 1);
-    poke(x->on->wake_fd);
+    sched_poke(x->on);
     return 1;
   }
   return 0;
@@ -935,7 +944,7 @@ void pion_aio_test_doze(int64_t ns) {
   atomic_store(&g_doze, ns);
   mu_lock(&io->lock);
   for (const seat *v = io->seats; v; v = v->next)
-    if (atomic_load(&v->idle)) { atomic_store(&v->on->find, 1); poke(v->on->wake_fd); }
+    if (atomic_load(&v->idle)) { atomic_store(&v->on->find, 1); sched_poke(v->on); }
   mu_unlock(&io->lock);
 }
 #endif

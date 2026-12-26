@@ -2068,7 +2068,7 @@ test('where FFmpeg decodes, late pictures are left out ahead of the filters, and
 let ramp = null;
 const rampFile = () => (ramp ??= ffmpeg('-f', 'lavfi', '-i', "nullsrc=s=320x180:r=2:d=4,geq=lum='20+X/2':cb=128:cr=128", '-c:v', 'mpeg4', '-q:v', '1', join(dir, 'ramp.mp4')));
 
-test('of the frames that are over by the time they are asked for, one at most is given for each that was made', async () => {
+test('where frames come too late, few are made, each of its own moment, and of the others it is said that they were left out', async () => {
   await rampFile();
   const all = await withFfmpeg('ramp.mp4', async (ff, blob, config) => {
     const { complete, jobParts, jobViews, videoFilters, viewsOf } = await import(`${location.origin}/src/edit.js`);
@@ -2081,14 +2081,16 @@ test('of the frames that are over by the time they are asked for, one at most is
       const job = ff.openJob(blob, null, {
         ...config, ...size, parts: jobParts(stream, edit, size, { fromUs: fromNumber * 4e4 }), videoFilters: videoFilters(edit, size, { fromNumber }), views: jobViews(edit, size, fromNumber),
       });
-      // Each frame takes the time of `slow`, and those from `first` to `last` wait for whoever joins them with others.
-      let [clock, next] = [0, first];
+      const viewOf = viewsOf(edit, size);
+      // Each that is made takes the time of `slow` frames, and those from `first` to `last` wait for whoever joins them with others.
+      let [due, next] = [fromNumber, first];
       const given = [];
       const pull = () => {
-        for (let f; (f = job.pull(clock)) || job.waits; ) {
+        for (let f; (f = job.pull(due - fromNumber)) || job.waits; ) {
           if (f) {
-            given.push([f.number, ff.heap[f.planes[0].offset], clock + fromNumber]);
-            clock = f.number - fromNumber + slow;
+            const { number, isLeftOut } = f;
+            given.push({ number, isLeftOut, due, light: ff.heap[f.planes[0].offset], wanted: 20 + 160 * (viewOf(number)?.x ?? 0) });
+            if (!isLeftOut) due += slow;
           } else {
             next = next < last ? next + 1 : null;
             job.join(null, null, next);
@@ -2099,23 +2101,17 @@ test('of the frames that are over by the time they are asked for, one at most is
       while (job.step() !== 0) pull();
       pull();
       job.close();
-      const viewOf = viewsOf(edit, size);
-      return given.map(([number, light, due], i) => ({ number, light, due, since: [i > 0 ? given[i - 1][0] + 1 : number, number].map((n) => 20 + 160 * (viewOf(n)?.x ?? 0)) }));
+      return given;
     });
   }, { ZOOMS: [{ fromUs: 0, untilUs: 4e6, x: 0.75, y: 0, width: 0.25 }] });
   const [plain, near, later, quick, joined] = all;
-  assert.deepEqual(quick.map(({ number }) => number), Array.from({ length: 100 }, (_, n) => n)); // as in an export
-  assert.deepEqual([plain[0].number, near[0].number, later[0].number], [0, 0, 25]);
-  assert.deepEqual(joined.map(({ number }) => number).filter((n) => n >= 40 && n <= 50), Array.from({ length: 11 }, (_, i) => 40 + i));
-  for (const [what, given] of Object.entries({ near, later, quick })) {
-    // On the way there it gets lighter and lighter: none shows what was seen before the one that was given last.
-    for (const { number, light, since } of given) assert.ok(light >= Math.min(...since) - 3 && light <= Math.max(...since) + 3, `${what}, frame ${number}: ${light} instead of ${since}`);
-  }
-  // Eight pictures stay for 12 or 13 frames each, so a frame of each and one in the middle are made.
-  for (const [what, given, most] of [['plain', plain, 20], ['near', near, 20], ['later', later, 15], ['joined', joined, 31]]) {
-    if (process.env.LOOK) console.log(what, given.map(({ number, due }) => `${number} for ${due}`).join(', '));
-    assert.ok(given.every(({ number }, i) => i === 0 || number > given[i - 1].number) && given.at(-1).number === 99, `${what}: ${given.map(({ number }) => number)}`);
-    assert.ok(given.length <= most, `${what}: ${given.length} frames, ${given.map(({ number, due }) => `${number} for ${due}`)}`);
+  // Eight pictures stay for 12 or 13 frames each. Of all that show the same piece one is made, which then is there for each of them.
+  for (const [what, given, from, least, most] of [['plain', plain, 0, 100, 100], ['near', near, 0, 8, 40], ['later', later, 25, 6, 40], ['joined', joined, 0, 8, 40], ['quick', quick, 0, 60, 100]]) {
+    const made = given.filter(({ isLeftOut }) => !isLeftOut);
+    if (process.env.LOOK) console.log(what, made.map(({ number, due }) => `${number} for ${due}`).join(', '));
+    assert.deepEqual(given.map(({ number }) => number), Array.from({ length: 100 - from }, (_, n) => from + n), what);
+    assert.ok(made.length >= least && made.length <= most, `${what}: ${made.length} frames were made`);
+    for (const { number, isLeftOut, due, light, wanted } of given) assert.ok(isLeftOut ? number < due : Math.abs(light - wanted) <= 3, `${what}, frame ${number} for ${due}: ${light} instead of ${wanted}`);
   }
 });
 

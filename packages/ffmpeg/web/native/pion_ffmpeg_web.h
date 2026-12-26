@@ -178,11 +178,11 @@ int32_t pion_ffmpeg_web_job_push(int64_t h, int64_t pts_us, int64_t dur_us, int3
                                  int32_t primaries, int32_t transfer);
 int32_t pion_ffmpeg_web_job_push_end(int64_t h);
 
-// The next filtered picture for the caller's encoder, yuv420p: 1 with info[8]: planes and strides as
-// above in 0..5, frame number in 6, matrix in 7; 0 when more input is needed; AVERROR_EOF at the end.
-// It stays valid until the next pull. `due`: a preview that has no time for every frame needs none before that one, counted from its
-// first; of each picture that waits (see pion_ffmpeg_web_job_views) one is made all the same, and of the frames that are there
-// already the last one is given. None is left out that waits to be joined.
+// The next filtered picture for the caller's encoder, yuv420p: 1 with info[9]: planes and strides as
+// above in 0..5, frame number in 6, matrix in 7, and 1 in 8 for a frame that was left out; 0 when more input is needed;
+// AVERROR_EOF at the end. It stays valid until the next pull. `due`: a preview that has no time for every frame needs none before
+// that one, counted from its first. So those are left out for which a picture that waits (see pion_ffmpeg_web_job_views) would
+// have to be made, but of each picture one is made all the same; and in their place comes the one before, with the piece it had.
 int32_t pion_ffmpeg_web_job_pull(int64_t h, int64_t due, int64_t *info);
 // The next filtered sound of a preview or with PION_FFMPEG_JCFG_MIX, as `pull`: 1 with info[4]: the 32-bit float samples of the first
 // and of the second channel, how many each has, and the number of channels (as in an export: one stays

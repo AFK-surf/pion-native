@@ -550,6 +550,8 @@ typedef struct job {
     int is_shaping;
     int64_t due;                // a preview has no use for the frames before, counted from its first one
     int64_t n_filtered;         // how many frames the filters gave: the `fps` filter leaves none out
+    int64_t left_from;          // of those that `shape_next` left out for `due` the last ones, counted alike
+    int64_t left_until;
     int64_t close_us;           // where the pictures end, for the filters once none waits; INT64_MAX: nobody said so yet
     int skip;                   // the pictures up to the next key packet are not decoded
     AVFrame *out;               // the caller's encoder reads here
@@ -923,8 +925,8 @@ static int64_t number_shown(const job_t *j, const AVFrame *f) {
     return av_rescale_q(f->pts, av_buffersink_get_time_base(j->video.sink), av_inv_q(j->fps));
 }
 
-static int pull_filtered(job_t *j, AVFrame *f) {
-    const int rc = chain_pull(&j->video, f);
+static int pull_filtered(job_t *j) {
+    const int rc = chain_pull(&j->video, j->out);
     j->n_filtered += rc == 1;
     return rc;
 }
@@ -932,23 +934,9 @@ static int pull_filtered(job_t *j, AVFrame *f) {
 // The next picture of the filters into `j->out`, as `chain_pull` says; 0 too while it waits for another one.
 static int pull_joined(job_t *j) {
     if (j->held->buf[0] == NULL) {
-        int rc = pull_filtered(j, j->out);
+        int rc = pull_filtered(j);
         while (rc == 0 && (rc = shape_next(j)) == 1) {
-            rc = pull_filtered(j, j->out);
-        }
-        // For those that were passed over the `fps` filter gives the one before them again. So of the frames that come too late only
-        // the last one is given that is there without another being made, but none that has to wait for a second picture is left out.
-        while (rc == 1 && j->n_filtered <= j->due && number_shown(j, j->out) < j->hold) {
-            rc = pull_filtered(j, j->held);
-            if (rc != 1) {
-                return rc < 0 && rc != AVERROR_EOF ? rc : 1;
-            }
-            if (number_shown(j, j->held) >= j->hold) {
-                j->is_ready = 0;
-                return 1;
-            }
-            av_frame_unref(j->out);
-            av_frame_move_ref(j->out, j->held);
+            rc = pull_filtered(j);
         }
         if (rc != 1 || number_shown(j, j->out) < j->hold) {
             return rc;
@@ -1765,7 +1753,9 @@ static int shape_next(job_t *j) {
     if (s == NULL || s->end == INT64_MAX) {
         return 0;
     }
-    s->next = FFMAX(s->next, FFMIN(j->due, s->end - 1));
+    // In the place of those that are left out the `fps` filter gives the picture before them, all before it is asked for more.
+    j->left_from = s->next;
+    j->left_until = s->next = FFMAX(s->next, FFMIN(j->due, s->end - 1));
     const piece_t *p = piece_from(j, s->next);
     const int is_near = p != NULL && p->first <= s->next;
     const int64_t end = p == NULL ? s->end : FFMIN(s->end, is_near ? p->end : p->first);
@@ -7904,7 +7894,7 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
     free(j->pieces); // which were those of the frames before
     j->pieces = NULL;
     j->n_pieces = 0;
-    j->n_filtered = 0;
+    j->n_filtered = j->left_from = j->left_until = 0;
     av_packet_unref(j->r->pkt);
     av_frame_unref(j->in);
     av_frame_unref(j->before);
@@ -8202,6 +8192,7 @@ int32_t pion_ffmpeg_web_job_pull(int64_t h, int64_t due, int64_t *info) {
         }
         info[6] = number_shown(j, j->out);
         info[7] = j->out->colorspace;
+        info[8] = j->n_filtered > j->left_from && j->n_filtered <= j->left_until;
     }
     return leave(s, rc);
 }

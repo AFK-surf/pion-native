@@ -62,6 +62,16 @@ if (typeof VideoFrame !== 'undefined') {
   };
 }
 
+// `slow-out`: each picture that the worker makes of FFmpeg's memory keeps it busy for `ms`.
+if (typeof VideoFrame !== 'undefined') {
+  globalThis.VideoFrame = new Proxy(VideoFrame, {
+    construct(...args) {
+      for (const until = performance.now() + (armed.get('slow-out')?.ms ?? 0); performance.now() < until; );
+      return Reflect.construct(...args);
+    },
+  });
+}
+
 // `counts.decoders` and `counts.held`.
 if (typeof VideoDecoder !== 'undefined') {
   const Real = VideoDecoder;

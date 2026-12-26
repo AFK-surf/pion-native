@@ -420,14 +420,15 @@ class Job {
 
   /**
    * The next filtered picture; null when more input is needed, `false` at the end. `due`: what plays has no use for the frames
-   * before that one, counted from the first of the job: they are not made, or only the last of those that are there is given.
+   * before that one, counted from the first of the job, where they are made one by one. `isLeftOut`: this one was not, and has the
+   * picture of the one before, with a piece that is over by now.
    */
   pull(due = 0) {
     const { ff } = this;
     const rc = ff.core._pion_ffmpeg_web_job_pull(this.handle, BigInt(due), ff.cells);
     if (rc === EOF) return false;
     if (this.check(rc) === 0) return null;
-    return { planes: this.planes(3), number: ff.cell(6), matrix: ff.cell(7) };
+    return { planes: this.planes(3), number: ff.cell(6), matrix: ff.cell(7), isLeftOut: ff.cell(8) === 1 };
   }
 
   /** The next filtered sound of a preview or of an export with `mix`, one Float32Array per channel (1 or 2) at 48 kHz; null and `false` as `pull`. */

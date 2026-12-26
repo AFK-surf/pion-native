@@ -152,10 +152,39 @@ static int is_all_given(reader_t *r) {
     return 1;
 }
 
-// `input_read`, but whole packets only: AVERROR_EOF comes where the input ends or breaks off, and `breaks_off` says which.
+// Asked once the demuxer has read the index: in an input that cannot go back it still can within its buffer.
+static void learn_reach(reader_t *r) {
+    const AVIOContext *pb = r->fmt->pb;
+    if (pb != NULL && (pb->seekable & AVIO_SEEKABLE_NORMAL) == 0 && is_container(r, "mp4")) {
+        r->reach = pb->pos - (pb->buf_end - pb->buffer);
+    }
+}
+
+// Whether the index speaks of what lay before that.
+static int went_by(const reader_t *r) {
+    for (unsigned i = 0; r->reach > 0 && i < r->fmt->nb_streams; i++) {
+        const AVIndexEntry *first = avformat_index_get_entry(r->fmt->streams[i], 0);
+        if (first != NULL && first->pos < r->reach) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// `input_read`, whose error then has this for its reason.
+static int read_any(reader_t *r, AVPacket *pkt) {
+    int rc = input_read(r, pkt);
+    if (rc >= 0 || r->lost != 0 || !went_by(r)) {
+        return rc;
+    }
+    r->lost = PION_FFMPEG_E_INDEX_LAST;
+    return r->lost;
+}
+
+// The same, but whole packets only: AVERROR_EOF comes where the input ends or breaks off, and `breaks_off` says which.
 static int read_whole(reader_t *r, AVPacket *pkt) {
     for (int64_t left = -1;;) { // so many packets are passed over at most
-        int rc = input_read(r, pkt);
+        int rc = read_any(r, pkt);
         if (rc == PION_FFMPEG_E_INPUT_CUT && r->cut > 0) {
             return AVERROR_EOF; // of data without a header
         }

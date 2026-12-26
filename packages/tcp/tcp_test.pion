@@ -27,20 +27,19 @@ fn expect_err[T](r : Result[T, TcpError], want : TcpError, what : String) -> Uni
   }
 }
 
-// Waits on `p`, which the dial wakes, for the end of the dial.
-fn finish(p : TcpPoller, d : TcpDial) -> Result[TcpStream, TcpError] {
+// Waits for a dial or a lookup to end. It wakes `p` once, a moment after its result is there: whoever takes the result without
+// having heard that gets the wake in one of the next waits.
+fn hear_end(p : TcpPoller) -> Unit {
   let out : Array[TcpEvent] = []
-  while true {
-    match d.try_take() {
-      Err(WouldBlock) => ()
-      r => {
-        d.close()
-        return r
-      }
-    }
-    expect(ok_or_panic(p.wait_into(out, 10000), "wait") > 0, "the dial woke nobody")
-  }
-  Err(TcpError::TimedOut)
+  expect(ok_or_panic(p.wait_into(out, 10000), "wait") == 1, "nobody was woken")
+  expect(out[0].events == EVENT_WAKE, "something else came")
+}
+
+fn finish(p : TcpPoller, d : TcpDial) -> Result[TcpStream, TcpError] {
+  hear_end(p)
+  let r = d.try_take()
+  d.close()
+  r
 }
 
 struct Pair {
@@ -134,13 +133,8 @@ test "a dial that fails says why, and only the stream's first taker gets it" {
 
   let server = unsafe { pion_tcpio_test_server_open() }
   let again = ok_or_panic(TcpDial::start("localhost", unsafe { pion_tcpio_test_server_port(server) }, 10000, waker=p.waker()), "dial")
-  let out : Array[TcpEvent] = []
-  let mut taken = again.try_take()
-  while taken.is_err() {
-    expect_err(taken, TcpError::WouldBlock, "running")
-    let _ = ok_or_panic(p.wait_into(out, 10000), "wait")
-    taken = again.try_take()
-  }
+  hear_end(p)
+  let taken = again.try_take()
   expect_err(again.try_take(), TcpError::InvalidInput, "taken once")
   again.close()
   let s = ok_or_panic(taken, "stream")
@@ -176,13 +170,8 @@ test "bad hosts, ports, limits and wakers start nothing" {
 
 fn look_up(p : TcpPoller, host : String) -> Array[IpAddr] {
   let l = ok_or_panic(DnsLookup::start(host, 10000, waker=p.waker()), "lookup")
-  let out : Array[TcpEvent] = []
-  let mut found = l.try_take()
-  while found.is_err() {
-    expect_err(found, TcpError::WouldBlock, host)
-    let _ = ok_or_panic(p.wait_into(out, 10000), "wait")
-    found = l.try_take()
-  }
+  hear_end(p)
+  let found = l.try_take()
   expect(l.try_take().is_ok(), "it can be read again")
   l.close()
   l.close()
@@ -242,9 +231,7 @@ test "invalid registrations are refused and change nothing" {
   ok_or_panic(p.add(s, 1, EVENT_READ), "add")
   expect_err(p.add(s, 2, EVENT_WRITE), TcpError::InvalidInput, "registered twice")
   expect_err(p.modify(s, EVENT_WAKE), TcpError::InvalidInput, "unknown interest")
-  while ok_or_panic(p.wait_into(out, 0), "wait") > 0 {
-    expect(out[0].events == EVENT_WAKE, "only the dial's wake can be left")
-  }
+  expect(ok_or_panic(p.wait_into(out, 0), "wait") == 0, "a silent stream is not ready")
   ok_or_panic(p.modify(s, EVENT_READ | EVENT_WRITE), "modify")
   expect(ok_or_panic(p.wait_into(out, 5000), "wait") == 1, "writable")
   expect(out[0] == TcpEvent::{ token: 1, events: EVENT_WRITE }, "its first token")

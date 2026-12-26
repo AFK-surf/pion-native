@@ -246,6 +246,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - Without an index or a length in the file nothing is concluded, and a half packet counts only in containers that say how long each packet is: a streamed WAV or an MPEG-TS that is whole ends like that too. A film that is whole must never be called broken, since the copy would then refuse it.
 - A copy of an address has no `keep_cut`, since `stop` keeps what came after any error of the input (`live_cut`); nothing may go back in it, so there Matroska is not told.
 - The length that a Matroska file gives is read from its first bytes. From a feed, parts or memory they are kept as they go by (`cut_learn`): a program need not have them any more at the end, and parts cannot go back.
+- An MP4 whose index lies behind what it speaks of, in an input that cannot go back (a server without ranges, a pipe, parts), opens like any other and then gives nothing: FFmpeg passes over the pictures to find the index and fails at the first packet. `learn_reach` keeps how far back its buffer still reaches once the index is known, `went_by` compares the index with that, and `read_any` answers `INDEX_LAST` to all who read (`test_index_last`). Ask it only once FFmpeg has failed, never at opening: a program may want no more than to look at the film, and a small one is still whole in the buffer.
 
 ## FFmpeg marks, attachments and timecode (`packages/ffmpeg/native/pion_ffmpeg_streams.h`)
 

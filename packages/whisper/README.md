@@ -215,7 +215,8 @@ fn model_file(world : World, name : String, may_load : (Int64) -> Bool) -> Resul
 }
 ```
 
-- **It is checked** by the SHA-256 that this package knows, and deleted when it is wrong. So the server need not be trusted, and `from` may name another one that has the same files, where Hugging Face cannot be reached.
+- **It is checked** by the SHA-256 that this package knows, and deleted when it is wrong. So the server need not be trusted.
+- **Where Hugging Face does not answer for 5 seconds** or cannot be reached, as in mainland China, the model comes from <https://hf-mirror.com>, a mirror that others run; so that server learns the user's address too. `on_mirror` is called when it does, to tell the user. `from` names the only server to ask instead: `from="https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main"` goes there at once, `from=whisper::MODELS_URL` keeps to Hugging Face, and your own server with the same files will do as well.
 - **When the connection breaks** it goes on where it was, by itself as long as anything comes, else with the next call. `stop` ends it from another thread; what came is kept then, too.
 - **Two programs at once** load one model once: the other waits for it.
 - **It blocks**, so give it a thread of its own in a program with a window.

@@ -24,7 +24,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
 - **[Loading models down](#loading-models-down)**
   - Types: [`DownloadError`](#downloaderror), [`KnownModel`](#knownmodel)
   - Functions: [`known_models`](#known_models), [`download_size`](#download_size), [`download_model`](#download_model), [`delete_model`](#delete_model)
-  - Constants: [`MODELS_URL`](#models_url)
+  - Constants: [`MODELS_URL`](#models_url), [`MIRROR_URL`](#mirror_url)
   - `DownloadError`: [`message`](#downloaderrormessage)
 
 ## Errors
@@ -302,6 +302,14 @@ pub let MODELS_URL : String = "https://huggingface.co/ggerganov/whisper.cpp/reso
 
 Where the models come from unless `from` says otherwise: https://huggingface.co/ggerganov/whisper.cpp as it was when this package took their checksums.
 
+### `MIRROR_URL`
+
+```pion
+pub let MIRROR_URL : String = "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1"
+```
+
+Where they come from when Hugging Face cannot be reached: the same files of the same day from https://hf-mirror.com, a mirror that others run and that is much used in China.
+
 ### `DownloadError`
 
 ```pion
@@ -366,9 +374,10 @@ pub fn download_model(
   world : World,
   name : String,
   dir : String = "",
-  from : String = MODELS_URL,
+  from : String = "",
   on_progress : (Int64, Int64) -> Unit = fn(_ : Int64, _ : Int64) -> Unit { () },
   stop : Option[fetch::Abort] = None,
+  on_mirror : (String) -> Unit = fn(_ : String) -> Unit { () },
 ) -> Result[String, DownloadError]
 ```
 
@@ -378,11 +387,15 @@ What comes is checked by its SHA-256, and deleted when it is wrong. When the con
 
 `dir`: the folder for the models, made if need be. By default all programs of a user share `pion-whisper` in the system's folder for caches: `~/.cache` on Linux, `~/Library/Caches` on Apple's systems, `%LocalAppData%` on Windows. A program for Android has to name one.
 
-`from`: another server that has the same files, for networks that do not reach Hugging Face, as an address to which `/ggml-<name>.bin` is added, with or without a `/` at its end. It need not be trusted.
+It comes from Hugging Face (`MODELS_URL`). Where that does not answer for some seconds, or the connection breaks and cannot be made anew, the rest comes from a mirror (`MIRROR_URL`); an answer such as 404 does not lead there.
+
+`from`: the only server to ask instead of these two, as an address to which `/ggml-<name>.bin` is added, with or without a `/` at its end. It has to have the same files, and need not be trusted. `from=MODELS_URL` keeps to Hugging Face.
 
 `on_progress` gets the bytes that are there and the bytes of the whole model, a few times for each megabyte.
 
 `stop`: `fetch::abort_cancel` ends this from another thread, at once as a rule.
+
+`on_mirror` is called once when it turns to the mirror, with the mirror's address, to tell the user.
 
 ### `delete_model`
 

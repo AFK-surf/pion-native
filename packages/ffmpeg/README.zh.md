@@ -37,6 +37,7 @@
 | HDR：转成 SDR，或者保留 | 读：`ReadOptions.hdr`；写：`VideoConfig.transfer` 和 `VideoConfig.light` |
 | 用硬件编码、解码 | `VideoConfig.encoder`（例如 `h264_videotoolbox`）；`ReadOptions.hardware` |
 | 让文件大小接近指定的数 | 两遍编码：先 `measure`，再 `transcode`；用 `Writer` 时是 `Writer::measure` |
+| 放视频 | [`ffmpeg_player`](../ffmpeg_player/README.zh.md)；只把声音放出来：[`audio_out`](../audio_out/README.zh.md) |
 | 播放 HLS 和 DASH（把视频切成小段、通过网络播放的两种格式） | [`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) |
 | 把 HLS 或 DASH 写到本地文件夹 | `Writer::open`，`format` 填 `hls` 或 `dash`（会重新编码；`remux` 写不了） |
 | 改标题、标签、章节和封面 | `remux` 的 `metadata`；新写文件用 `WriterConfig.metadata` |
@@ -57,7 +58,7 @@
 
 **还没有的**（标着「在做」的已经在写）：
 
-- 播放：用扬声器放出声音，在屏幕上显示画面（在做）
+- 流畅地播放 4K 和 HDR（在做）：放视频用 [`ffmpeg_player`](../ffmpeg_player/README.zh.md)，但 4K 和 HDR 现在放不顺，在修
 - 画面全程留在显卡上：解码、缩放、编码之间不拷回内存
 - 其他数据轨：相机记录的位置和传感器数据（GoPro 的 `gpmd`）、KLV。现在既不能读，也不会复制
 

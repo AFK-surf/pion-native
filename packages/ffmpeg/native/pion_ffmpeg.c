@@ -411,16 +411,15 @@ static int64_t near_us(int64_t ts, AVRational tb) {
 static volatile uint64_t g_log_chosen = 0;
 static volatile uint64_t g_log_heard = 0; // `hear_log` was put in place
 
-static void listen_to_log(void);
+static void listen_to_log(int once);
 
 static void default_log_level(void) {
     uint64_t expected = 0;
     if (a_load64(&g_log_chosen) == 0 && a_cas64(&g_log_chosen, &expected, 1u)) {
         av_log_set_level(AV_LOG_QUIET);
     }
-    if (a_load64(&g_log_heard) == 0) { // only once: a program that sets a callback of its own afterwards keeps it
-        listen_to_log();
-        a_store64(&g_log_heard, 1u);
+    if (a_load64(&g_log_heard) == 0) {
+        listen_to_log(1);
     }
 }
 
@@ -2384,7 +2383,7 @@ static int32_t net_new(const char *url, int64_t url_len, const char *text, int64
     st = st == 0 ? settle_protocols(n, url, text, tee) : st;
     st = st == 0 ? settle_tls(n) : st;
     if (st == 0) {
-        listen_to_log();
+        listen_to_log(0);
     }
     return st;
 }
@@ -6762,7 +6761,7 @@ static int32_t prepare_output(writer_t *w, const char *url) {
     if (st == 0 && strcmp(of->name, "tee") == 0) {
         char *told = NULL;
         st = check_outputs(w->net, url, &told);
-        listen_to_log();
+        listen_to_log(0);
         if (st == 0) {
             av_free(w->fmt->url);
             w->fmt->url = told;
@@ -7933,7 +7932,7 @@ static int32_t parse_filter_options(const AVFilter *filter, const char *args, co
                                             : 0;
             char *copy = st == 0 ? av_strdup(path) : NULL;
             if (copy == NULL) {
-                st = why_says(st != 0 ? st : PION_FFMPEG_E_NOMEM, "the option %s of the filter %s %s", bsf_name(key).s, filter->name,
+                st = st == 0 ? PION_FFMPEG_E_NOMEM : why_says(st, "the option %s of the filter %s %s", bsf_name(key).s, filter->name,
                               path != NULL ? "names a file that cannot be used"
                               : use == USE_NEVER ? "is not allowed" : "may only name a file that is listed");
                 av_free(key);
@@ -8365,13 +8364,15 @@ static int is_heard(void) {
 }
 
 // FFmpeg keeps its one callback in a plain variable, which other threads may read just now: so it is written only when
-// there is another one in it.
-static void listen_to_log(void) {
+// there is another one in it. `once`: not again after the first time, so that a program that sets a callback of its own
+// afterwards keeps it.
+static void listen_to_log(int once) {
     static pion_ffmpeg_lock_t lock = PION_FFMPEG_LOCK_INIT;
     pion_ffmpeg_lock(&lock);
-    if (!is_heard()) {
+    if ((!once || a_load64(&g_log_heard) == 0) && !is_heard()) {
         av_log_set_callback(hear_log);
     }
+    a_store64(&g_log_heard, 1u);
     pion_ffmpeg_unlock(&lock);
 }
 
@@ -9060,7 +9061,7 @@ int64_t pion_ffmpeg_filter_open_outputs(const char *names, int64_t names_len, co
             filter_free(f);
             return PION_FFMPEG_E_NOMEM;
         }
-        listen_to_log();
+        listen_to_log(0);
     }
     t_lost = f->lost;
     st = filter_start(f, names, cfg, outputs);

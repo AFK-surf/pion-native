@@ -81,14 +81,21 @@ struct Node {
   mut late : Array[(Int, (Int, Job))]
 }
 
+///| Devices that know each other: their keys, and the roster they signed.
+struct Group {
+  domain : seep::AppDomain
+  ids : Array[seep::DeviceIdentity]
+  roster : seep::SignedRoster
+  ///| What each device opens the epoch with.
+  keys : Array[seep::EpochKeys]
+}
+
 ///| Devices that keep one folder in step over a virtual network and a virtual clock.
 struct Net {
   dir : String
   open_flags : Int
   on_disk : Bool
-  domain : seep::AppDomain
-  ids : Array[seep::DeviceIdentity]
-  roster : seep::SignedRoster
+  group : Group
   nodes : Array[Node]
   links : Map[Int, (Int, Int)]
   ///| Bytes on their way, by stream and sender. Only different streams or directions overtake.
@@ -126,11 +133,12 @@ fn memdb_available() -> Bool {
   }
 }
 
-fn Net::new(count : Int, seed : Int) -> Net { Net::create(count, seed, !memdb_available()) }
+///| By how many devices they have, each made once: keys and signatures are dear.
+let groups : Map[Int, Group] = Map::new()
 
-fn Net::new_on_disk(count : Int, seed : Int) -> Net { Net::create(count, seed, true) }
-
-fn Net::create(count : Int, seed : Int, on_disk : Bool) -> Net {
+///| All nets of a size have the same group: it comes from fixed seeds, and an engine works on a copy of the roster.
+fn group_of(count : Int) -> Group {
+  if groups.get(count) is Some(group) { return group }
   let domain = seep_ok(seep::AppDomain::new(seep::SeepAppProfile::{
     app_id: "seep-fs-host-tests", major_version: 1, invite_prefix: "SFST", legacy_invite_prefixes: [],
   }))
@@ -141,11 +149,23 @@ fn Net::create(count : Int, seed : Int, on_disk : Bool) -> Net {
   for i in 1..<count {
     let _ = seep_ok(roster.sign_admit(ids[0], ids[i].device_card(), noise(32, 4000 + i), key, noise(32, 5000 + i), noise(32, 6000 + i)))
   }
+  let keys : Array[seep::EpochKeys] = []
+  for id in ids { keys.push(seep_ok(roster.open_epoch(id))) }
+  let group = Group::{ domain, ids, roster, keys }
+  groups.set(count, group)
+  group
+}
+
+fn Net::new(count : Int, seed : Int) -> Net { Net::create(count, seed, !memdb_available()) }
+
+fn Net::new_on_disk(count : Int, seed : Int) -> Net { Net::create(count, seed, true) }
+
+fn Net::create(count : Int, seed : Int, on_disk : Bool) -> Net {
   let dir = if on_disk { scratch_dir() } else { "" }
   let tag = if on_disk { "" } else { hex(must(fs_result(fs_ops::random_bytes(12)))) }
   let open_flags = if on_disk { sqlite::default_open_flags() } else { sqlite::default_open_flags() | sqlite::OPEN_URI }
   let net = Net::{
-    dir, open_flags, on_disk, domain, ids, roster, nodes: [], links: Map::new(), wire: Map::new(), chunk_bytes: 0L, wire_bytes: 0L, burst: 6,
+    dir, open_flags, on_disk, group: group_of(count), nodes: [], links: Map::new(), wire: Map::new(), chunk_bytes: 0L, wire_bytes: 0L, burst: 6,
     now: start_ms, next_stream: 1, redial: [], random: Random::new(seed),
   }
   for i in 0..<count {
@@ -169,7 +189,9 @@ fn Net::host(self : Net, i : Int) -> Host { present(self.nodes[i].host, "host") 
 
 fn Net::engine(self : Net, i : Int) -> seep::SeepEngine { present(self.nodes[i].engine, "engine") }
 
-fn Net::actor(self : Net, i : Int) -> Bytes { self.ids[i].device_card().actor_id() }
+fn Net::card(self : Net, i : Int) -> seep::DeviceCard { self.group.ids[i].device_card() }
+
+fn Net::actor(self : Net, i : Int) -> Bytes { self.card(i).actor_id() }
 
 fn Net::open_db(self : Net, i : Int) -> sqlite::Db {
   must(sql_result(sqlite::Db::open_with_flags(self.nodes[i].db, self.open_flags)))
@@ -195,8 +217,8 @@ fn Net::open(self : Net, i : Int) -> Result[Unit, String] {
       return Err(e)
     }
   }
-  let engine = seep_ok(seep::SeepEngine::new_with_epoch(self.domain, self.ids[i], self.roster, self.roster.epoch_id(),
-    seep_ok(self.roster.open_epoch(self.ids[i])), restored))
+  let group = self.group
+  let engine = seep_ok(seep::SeepEngine::new_with_epoch(group.domain, group.ids[i], group.roster, group.roster.epoch_id(), group.keys[i], restored))
   node.host = Some(host)
   node.engine = Some(engine)
   node.caught_up = false
@@ -255,12 +277,12 @@ fn Net::link(self : Net, a : Int, b : Int) -> Int {
   self.wire.set(stream * 2 + 1, [])
   let exporter = noise(32, 7000 + stream)
   self.give(b, seep::SeepEvent::OpenStream(seep::StreamOpen::{
-    stream_id: stream, outbound: false, expected_fingerprint: None, peer_tls_key: self.ids[a].device_card().tls_public_key(),
+    stream_id: stream, outbound: false, expected_fingerprint: None, peer_tls_key: self.card(a).tls_public_key(),
     exporter_secret: exporter,
   }))
   self.give(a, seep::SeepEvent::OpenStream(seep::StreamOpen::{
-    stream_id: stream, outbound: true, expected_fingerprint: Some(self.ids[b].device_card().fingerprint()),
-    peer_tls_key: self.ids[b].device_card().tls_public_key(), exporter_secret: exporter,
+    stream_id: stream, outbound: true, expected_fingerprint: Some(self.card(b).fingerprint()),
+    peer_tls_key: self.card(b).tls_public_key(), exporter_secret: exporter,
   }))
   stream
 }
@@ -433,7 +455,7 @@ fn Net::describe(self : Net, i : Int) -> String {
 fn Net::expect_same(self : Net) -> Unit {
   let tree = self.fs(0).tree()
   for i in 0..<self.nodes.length() {
-    if self.fs(i).tree() != tree { panic("the trees differ\n" + self.describe(0) + "\n" + self.describe(i)) }
+    if i > 0 && self.fs(i).tree() != tree { panic("the trees differ\n" + self.describe(0) + "\n" + self.describe(i)) }
     self.expect_sound(i)
   }
 }
@@ -441,8 +463,9 @@ fn Net::expect_same(self : Net) -> Unit {
 fn Net::expect_sound(self : Net, i : Int) -> Unit {
   let host = self.host(i)
   let status = must(host.status())
-  check(status.state == FolderState::Idle && status.issues == 0 && status.unshown == 0, "not at rest\n" + self.describe(i))
-  check(self.nodes[i].faults.length() == 0, "the engine reported a fault\n" + self.describe(i))
+  // Not by `check`: what it says would be put together, with the hash of every file, when all is well too.
+  if status.state != FolderState::Idle || status.issues != 0 || status.unshown != 0 { panic("not at rest\n" + self.describe(i)) }
+  if self.nodes[i].faults.length() != 0 { panic("the engine reported a fault\n" + self.describe(i)) }
   self.expect_stored(i)
 }
 

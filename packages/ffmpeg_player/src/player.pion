@@ -305,6 +305,7 @@ struct PlayerCore {
   mut repeated_frames : Int64
   mut preview_frames_queued : Int
   mut refine_aborted : Int
+  mut tail_seek_frames : Int
 
   // Active reader handles so `close()` can interrupt blocked reads immediately
   mut video_reader : Option[ffmpeg::Reader]
@@ -1033,11 +1034,27 @@ fn write_timed_audio_frame(
   (ok, ns)
 }
 
+/// Look up the last keyframe at or before `pos_us` for File or Bytes sources.
+fn keyframe_before_source(src : PlayerSource, pos_us : Int64) -> Option[Int64] {
+  match src {
+    File(path) => match ffmpeg::keyframe_before(ffmpeg::Source::File(path), pos_us) {
+      Ok(k) => k
+      Err(_) => None
+    }
+    Bytes(ib) => match ffmpeg::keyframe_before(ffmpeg::Source::Data(ib.to_bytes()), pos_us) {
+      Ok(k) => k
+      Err(_) => None
+    }
+    _ => None
+  }
+}
+
 /// Video worker for File / Bytes (separate reader, never starved by audio).
 fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffmpeg::Reader, sink : AudioSink) -> Unit {
   let mut r = reader
   let mut heard = 0L
   let mut my_seek_gen = 0L
+  let mut cached_last_kf_us : Option[Int64] = None
   while true {
     let (closed, failed, want_seek, q_enough, video_eof) = core.with_lock(fn(c) {
       let ws = if c.seek_gen != my_seek_gen {
@@ -1113,37 +1130,127 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
           let mut first_frame : Option[ffmpeg::VideoFrame] = None
           let mut hit_eof = false
           let mut read_err : Option[ffmpeg::FfmpegError] = None
+          let mut tail_aborted = false
+          let mut tail_frames = 0
           match r.read_frame() {
             Ok(Some(ffmpeg::Frame::Video(vf))) => first_frame = Some(vf)
             Ok(Some(_)) => ()
             Ok(None) => {
               hit_eof = true
-              let backoffs : Array[Int64] = [1000000L, 5000000L, 30000000L, target_us]
-              for bo in backoffs {
-                let try_us = (target_us - bo).max(0L)
-                if r.seek(try_us) is Ok(()) {
+              // Commit video_seek_gen and video_eof immediately so audio playback does not stall
+              // waiting for the final-frame lookup when seeking past the end of a shorter video track.
+              let now_eof = sink.now_us()
+              let woke_eof = core.with_lock(fn(c) {
+                if !c.closed && c.seek_gen == gen {
+                  let was_seeking = c.is_seeking()
+                  c.video_q.clear()
+                  c.video_q_bytes = 0L
+                  c.video_seek_gen = gen
+                  c.video_eof = true
+                  c.video_need_show = true
+                  if was_seeking && !c.is_seeking() {
+                    if c.user_playing && !c.buffering && !c.ended {
+                      c.sync_sink_paused(sink)
+                      if !c.has_audio {
+                        c.resume_sys_clock(now_eof)
+                      }
+                    }
+                  }
+                  true
+                } else {
+                  false
+                }
+              })
+              if woke_eof {
+                let _ = bell.ring()
+              }
+              // Target is at/past the last video frame: jump directly to the last keyframe
+              // via cached keyframe or `keyframe_before` (at most 1 GOP for both File and Bytes),
+              // checking `closed || seek_gen != gen` before every frame read. Fall back to stepped
+              // backoffs only when the format has no index (`keyframe_before` returns None).
+              let kf_opt = match cached_last_kf_us {
+                Some(k) => Some(k)
+                None => {
+                  let k = keyframe_before_source(src, target_us)
+                  if k is Some(_) {
+                    cached_last_kf_us = k
+                  }
+                  k
+                }
+              }
+              if let Some(kf_us) = kf_opt {
+                if !core.with_lock(fn(c) { c.closed || c.seek_gen != gen }) && r.seek(kf_us) is Ok(()) {
                   let mut last_vf : Option[ffmpeg::VideoFrame] = None
                   while true {
+                    if core.with_lock(fn(c) { c.closed || c.seek_gen != gen }) {
+                      tail_aborted = true
+                      break
+                    }
                     match r.read_frame() {
-                      Ok(Some(ffmpeg::Frame::Video(vf))) => last_vf = Some(vf)
+                      Ok(Some(ffmpeg::Frame::Video(vf))) => {
+                        tail_frames = tail_frames + 1
+                        last_vf = Some(vf)
+                      }
                       Ok(Some(_)) => ()
                       _ => break
                     }
                   }
-                  if last_vf is Some(_) {
+                  if !tail_aborted && last_vf is Some(_) {
                     first_frame = last_vf
+                  }
+                } else if core.with_lock(fn(c) { c.closed || c.seek_gen != gen }) {
+                  tail_aborted = true
+                }
+              }
+              if !tail_aborted && first_frame is None {
+                let backoffs : Array[Int64] = [1000000L, 5000000L, 30000000L, target_us]
+                for bo in backoffs {
+                  if core.with_lock(fn(c) { c.closed || c.seek_gen != gen }) {
+                    tail_aborted = true
                     break
                   }
-                }
-                if try_us == 0L {
-                  break
+                  let try_us = (target_us - bo).max(0L)
+                  if r.seek(try_us) is Ok(()) {
+                    let mut last_vf : Option[ffmpeg::VideoFrame] = None
+                    while true {
+                      if core.with_lock(fn(c) { c.closed || c.seek_gen != gen }) {
+                        tail_aborted = true
+                        break
+                      }
+                      match r.read_frame() {
+                        Ok(Some(ffmpeg::Frame::Video(vf))) => {
+                          tail_frames = tail_frames + 1
+                          last_vf = Some(vf)
+                        }
+                        Ok(Some(_)) => ()
+                        _ => break
+                      }
+                    }
+                    if tail_aborted {
+                      break
+                    }
+                    if last_vf is Some(_) {
+                      first_frame = last_vf
+                      break
+                    }
+                  }
+                  if try_us == 0L {
+                    break
+                  }
                 }
               }
             }
             Err(e) => read_err = Some(e)
           }
+          if tail_aborted {
+            core.with_lock(fn(c) {
+              c.tail_seek_frames = c.tail_seek_frames + tail_frames
+            })
+            continue
+          }
           let now = sink.now_us()
           let woke = core.with_lock(fn(c) {
+            c.tail_seek_frames = c.tail_seek_frames + tail_frames
             if !c.closed && c.seek_gen == gen {
               let was_seeking = c.is_seeking()
               c.video_q.clear()
@@ -2057,6 +2164,7 @@ fn open_dual_source(source : PlayerSource, options : PlayerOptions) -> Result[Pl
     repeated_frames: 0L,
     preview_frames_queued: 0,
     refine_aborted: 0,
+    tail_seek_frames: 0,
     video_reader: v_reader,
     audio_reader: a_reader,
   })
@@ -2220,6 +2328,7 @@ pub fn Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_o
     repeated_frames: 0L,
     preview_frames_queued: 0,
     refine_aborted: 0,
+    tail_seek_frames: 0,
     video_reader: Some(r),
     audio_reader: None,
   })
@@ -2315,6 +2424,7 @@ pub fn Player::open_stream(
     repeated_frames: 0L,
     preview_frames_queued: 0,
     refine_aborted: 0,
+    tail_seek_frames: 0,
     video_reader: None,
     audio_reader: None,
   })

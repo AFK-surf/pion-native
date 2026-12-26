@@ -567,16 +567,27 @@ static void job_progress(void *p, int32_t percent) {
 static int fill_stretch(job_t *j, int *is_end) {
     pw_lock(&j->lock);
     while (!j->cancelled) {
-        while (j->count > 0 && j->n < STRETCH) {
-            j->pcm[j->n++] = (float)j->ring[j->head] / 32768.0f;
-            j->head = (j->head + 1) % STRETCH;
-            j->count--;
-        }
-        pw_wake(&j->room);
-        if (j->n == STRETCH || j->ended) {
+        int64_t n = STRETCH - j->head;
+        n = n < j->count ? n : j->count;
+        n = n < STRETCH - j->n ? n : STRETCH - j->n;
+        if (n > 0) {
+            // Nobody else moves `head` or writes to these samples, so the others need not wait meanwhile.
+            const int16_t *from = j->ring + j->head;
+            float *to = j->pcm + j->n;
+            pw_unlock(&j->lock);
+            for (int64_t i = 0; i < n; i++) {
+                to[i] = (float)from[i] / 32768.0f;
+            }
+            pw_lock(&j->lock);
+            j->n += n;
+            j->head = (j->head + n) % STRETCH;
+            j->count -= n;
+            pw_wake(&j->room);
+        } else if (j->n == STRETCH || j->ended) {
             break;
+        } else {
+            pw_wait(&j->work, &j->lock, -1);
         }
-        pw_wait(&j->work, &j->lock, -1);
     }
     *is_end = j->ended && j->count == 0;
     const int ready = !j->cancelled && j->n > 0;

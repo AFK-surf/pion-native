@@ -293,7 +293,7 @@ Each job hears in a thread of its own. `send`, `next` and `close` may wait; `try
 
 The first time a program opens a model on a Mac, the system translates the code for the graphics card: about 5 seconds, also with `gpu=false`. It keeps the result, so later it takes 0.1 seconds with `tiny-q5_1`.
 
-`threads` is how many the engine calculates with. The default is half of what the processor can run at once, at least 1 and at most 4. For one recording that is right. **When several are heard at once, as on a server, divide the cores among them**: with 8 cores, 2 threads for each of 4 recordings, 1 for each of 8 or more. More threads than cores only make it somewhat slower, since whoever has to wait for the others sleeps.
+`threads` is how many the engine calculates with. The default is half of what the processor can run at once, at least 1 and at most 4. That is right for one recording, **and for any number of them on a graphics card** (a Mac's, unless `gpu=false`): fewer threads make it slower there. **When the processor hears several at once, as on a server, divide the cores among them**: with 8 cores, 2 threads for each of 4 recordings, 1 for each of 8 or more. That pays when you know beforehand how many there will be: a job keeps its number to the end, so one with a single thread has no use for the cores that others have freed. More threads than cores only make it somewhat slower, since whoever has to wait for the others sleeps.
 
 | One minute of Chinese each with `base`, Linux with 8 cores | 1 thread each | 2 threads each | 4 threads each |
 | --- | --- | --- | --- |

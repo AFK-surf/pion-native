@@ -157,8 +157,8 @@ pub val struct Options {
   /// Text as it could stand before the sound begins, at most 4096 bytes: names and words of the trade, spelled as they
   /// should come out.
   pub prompt : String
-  /// Threads of the processor, 1 to 256. 0 takes `default_threads()`, which is right for one recording. When a program hears
-  /// several at once, divide the cores among them, down to 1 each.
+  /// Threads of the processor, 1 to 256. 0 takes `default_threads()`, which is right for one recording, and for any number of
+  /// them on a graphics card. When the processor hears several at once, divide the cores among them, down to 1 each.
   pub threads : Int
 }
 ```

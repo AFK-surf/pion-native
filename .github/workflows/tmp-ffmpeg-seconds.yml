@@ -1,0 +1,39 @@
+# Not for main: how long the C suite of `ffmpeg` takes before and after a change, on each kind of runner there is.
+name: ffmpeg C suite, seconds
+on:
+  push:
+    branches: [tmp/ffmpeg-c-suite-seconds]
+permissions:
+  contents: read
+jobs:
+  seconds:
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [before, after]
+        run: [1, 2, 3, 4, 5, 6]
+    name: ${{ matrix.version }} ${{ matrix.run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ matrix.version == 'before' && 'a3f28852f27b99d40f2f784dda9752bd23ccddec' || 'a53814815512d0c2957cb15fb92b64f2b61a8ed7' }}
+          persist-credentials: false
+      - id: apt
+        run: sh scripts/ci-apt.sh missing
+      - if: steps.apt.outputs.packages != ''
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/debs
+          key: ${{ steps.apt.outputs.key }}
+      - env:
+          PACKAGES: ${{ steps.apt.outputs.packages }}
+        run: sh scripts/ci-apt.sh install "$RUNNER_TEMP/debs" "$PACKAGES" >apt.log 2>&1 || { tail -40 apt.log; exit 1; }
+      - shell: bash
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          cpu=$(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo | head -n 1)
+          TIMEFORMAT="SECONDS $VERSION | $cpu | %R s, %U + %S s of the processors"
+          time sh scripts/c-suite.sh ffmpeg

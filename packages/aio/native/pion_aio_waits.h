@@ -6,7 +6,7 @@
  * what can be answered at once; if it cannot, the task stops and others go on. */
 #define SHARDS 64
 #define QUEUES 64 /* lists in each */
-enum { TO_RECV, TO_SEND, TO_LOCK };
+enum { TO_RECV, TO_SEND, TO_LOCK, TO_ACCEPT };
 typedef struct parked { /* on the stack of the one that waits */
   struct parked *next, *before; /* a ring of all that wait for the same: the first one's `before` is the last */
   struct parked *beside;        /* of the first one: the first one of the next ring */
@@ -97,14 +97,6 @@ static shard *shard_of(const void *at) { return &g_shards[((uintptr_t)at >> 4) *
 /* The stack a thread came with is the same one in a group and outside of it. */
 static const void *who(void) { return t_sched && t_sched->cur != &t_sched->first ? (const void *)t_sched->cur : &t_me; }
 
-#ifdef PION_AIO_TESTING
-static _Atomic int64_t g_passed; /* so many were gone past to find a ring */
-int64_t pion_aio_test_passed(void);
-int64_t pion_aio_test_passed(void) { return atomic_load(&g_passed); }
-#define PASSED() atomic_fetch_add(&g_passed, 1)
-#else
-#define PASSED() ((void)0)
-#endif
 /* With the shard's lock: where the ring of those hangs, or belongs. However many wait for the same, nobody goes past them:
  * each one lies on another stack, and a thousand steps from one to the next take 0.1 ms. */
 static parked **ring_at(shard *h, const void *at, int32_t what) {
@@ -144,9 +136,7 @@ static int park_off(shard *h, parked *p) {
   return woken;
 }
 /* The one that waits longest, or all of them. The poke is under the lock, so that the thread is still there. */
-static void wake_first(const void *at, int32_t what, int all) {
-  shard *h = shard_of(at);
-  pthread_mutex_lock(&h->mu);
+static int wake_from(shard *h, const void *at, int32_t what, int all) { /* 0: there was none */
   parked **r = ring_at(h, at, what), *p = *r;
   for (int more = p != NULL; more;) {
     parked *next = p->next;
@@ -157,6 +147,12 @@ static void wake_first(const void *at, int32_t what, int all) {
     else poke(p->fd);
     p = next;
   }
+  return p != NULL;
+}
+static void wake_first(const void *at, int32_t what, int all) {
+  shard *h = shard_of(at);
+  pthread_mutex_lock(&h->mu);
+  wake_from(h, at, what, all);
   pthread_mutex_unlock(&h->mu);
 }
 /* Inline, like all that a program without such tasks goes through: it pays for these looks. */
@@ -291,6 +287,35 @@ void __wrap_pion_chan_close(void *ch) {
   __real_pion_chan_close(ch);
   wake_parked(ch, TO_RECV, 1);
   wake_parked(ch, TO_SEND, 1);
+}
+
+/* ---- Clients ----
+ * `s->asked`, under the shard's lock: a task asks the system for all that wait at this listener. It hands that on. */
+static int32_t turn_wait(slot *s, task *t, int64_t deadline) { /* 0: it is this one now */
+  shard *h = shard_of(s);
+  for (;;) {
+    parked p;
+    pthread_mutex_lock(&h->mu);
+    int free = !s->asked;
+    s->asked = 1;
+    if (!free) park_on(h, &p, s, TO_ACCEPT);
+    pthread_mutex_unlock(&h->mu);
+    if (free) return 0;
+    gap(1);
+    int32_t e = fiber_why(0, s, NULL, t, deadline);
+    if (!e) fiber_sleep(deadline);
+    if (park_off(h, &p)) {
+      if (!e) return 0;
+      turn_over(s);
+    }
+    if (e || (e = fiber_why(0, s, NULL, t, deadline))) return e;
+  }
+}
+static void turn_over(slot *s) {
+  shard *h = shard_of(s);
+  pthread_mutex_lock(&h->mu);
+  s->asked = (uint8_t)wake_from(h, s, TO_ACCEPT, 0);
+  pthread_mutex_unlock(&h->mu);
 }
 
 /* ---- Mutexes ----

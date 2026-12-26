@@ -1,7 +1,7 @@
 // Tests of `pion_ffmpeg_command.h`. A part of `pion_ffmpeg_test.c`, included once, behind those of missing characters, whose
 // font it writes.
 
-#define COMMAND_FRAMES 6
+#define COMMAND_FRAMES 2
 
 // `drawtext` before FFmpeg 9.1 does not free the text and names it had before a change; that is not for us to report.
 #if defined(__linux__) && defined(__SANITIZE_ADDRESS__) && LIBAVFILTER_VERSION_MAJOR < 12
@@ -60,8 +60,8 @@ static int expect_changed(const changed_t *c, int sound) {
         return 0;
     }
     int64_t old = command_graph(c->before, sound);
-    int64_t want = command_graph(c->after != NULL ? c->after : c->before, sound);
-    if (f <= 0 || old <= 0 || want <= 0) {
+    int64_t want = c->after != NULL ? command_graph(c->after, sound) : 0;
+    if (f <= 0 || old <= 0 || (c->after != NULL && want <= 0)) {
         fprintf(stderr, "%s, %s: %lld %lld %lld\n", c->before, c->after != NULL ? c->after : "", (long long)f, (long long)old,
                 (long long)want);
         exit(1);
@@ -70,7 +70,9 @@ static int expect_changed(const changed_t *c, int sound) {
     for (int i = 0; i < COMMAND_FRAMES / 2; i++) {
         command_frame(f, sound, i, &a);
         command_frame(old, sound, i, &kept);
-        command_frame(want, sound, i, &none);
+        if (want > 0) {
+            command_frame(want, sound, i, &none);
+        }
     }
     if (a.n != kept.n || a.crc != kept.crc) {
         fprintf(stderr, "%s: not the same before the change\n", c->before);
@@ -84,8 +86,13 @@ static int expect_changed(const changed_t *c, int sound) {
     a = (came_t){0}, kept = (came_t){0};
     for (int i = COMMAND_FRAMES / 2; i < COMMAND_FRAMES; i++) {
         command_frame(f, sound, i, &a);
-        command_frame(want, sound, i, &b);
+        if (want > 0) {
+            command_frame(want, sound, i, &b);
+        }
         command_frame(old, sound, i, &kept);
+    }
+    if (want == 0) {
+        b = kept;
     }
     if (a.n != b.n || a.crc != b.crc || (c->after != NULL && a.crc == kept.crc)) {
         fprintf(stderr, "%s, %s %s=%s: %s\n", c->before, c->target, c->option, c->value,
@@ -94,7 +101,9 @@ static int expect_changed(const changed_t *c, int sound) {
     }
     EQ(pion_ffmpeg_filter_close(f), 0);
     EQ(pion_ffmpeg_filter_close(old), 0);
-    EQ(pion_ffmpeg_filter_close(want), 0);
+    if (want > 0) {
+        EQ(pion_ffmpeg_filter_close(want), 0);
+    }
     return 1;
 }
 

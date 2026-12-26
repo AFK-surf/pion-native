@@ -683,9 +683,9 @@ static void test_bitmaps_damaged(void) {
     }
     // Any byte may be wrong.
     unsigned seed = 1;
+    uint8_t *data = malloc((size_t)sup.n);
+    CHECK(data != NULL);
     for (int round = 0; round < 3000; round++) {
-        uint8_t *data = malloc((size_t)sup.n);
-        CHECK(data != NULL);
         memcpy(data, sup.data, (size_t)sup.n);
         for (int i = 0; i < 1 + round % 4; i++) {
             seed = seed * 1103515245 + 12345;
@@ -694,19 +694,27 @@ static void test_bitmaps_damaged(void) {
         int64_t r = pion_ffmpeg_reader_open_bytes(data, sup.n, cfg);
         if (r > 0 && pion_ffmpeg_reader_bitmaps(r, -1, round % 3) == 0) {
             subtitle_t s;
-            for (int i = 0; i < 30; i++) {
-                if (i == 10) {
-                    (void)pion_ffmpeg_reader_seek(r, 1300000);
-                }
-                (void)next_subtitle(r, &s);
+            for (int i = 0; i < 10; i++) {
+                int64_t n = next_subtitle(r, &s);
                 pion_ffmpeg_free(s.data);
+                if (n == 0) {
+                    break;
+                }
+            }
+            (void)pion_ffmpeg_reader_seek(r, 1300000);
+            for (int i = 0; i < 20; i++) {
+                int64_t n = next_subtitle(r, &s);
+                pion_ffmpeg_free(s.data);
+                if (n == 0) {
+                    break;
+                }
             }
         }
         if (r > 0) {
             EQ(pion_ffmpeg_reader_close(r), 0);
         }
-        free(data);
     }
+    free(data);
     free(sup.data);
 }
 

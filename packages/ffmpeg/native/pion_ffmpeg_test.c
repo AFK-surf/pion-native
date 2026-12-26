@@ -67,6 +67,7 @@ static int make_dir(char *path) { return mkdtemp(path) != NULL ? 0 : -1; }
 // A test always runs, unless it says otherwise.
 #define ONE_THREAD 1  // no second thread is ever there, not one of FFmpeg's either: nothing to find for ThreadSanitizer
 #define MAKES_FILES 2 // others read what it leaves behind, so every part has it
+#define HEAVY       4 // long-running tests claimed first across parallel parts (LPT)
 typedef struct {
     void (*run)(void);
     const char *name;
@@ -134,16 +135,23 @@ static int is_mine(const char *shared, int i) {
 }
 
 static void run_tests(const test_t *all, int n, const char *shared) {
-    for (int i = 0; i < n; i++) {
-        int every = (all[i].how & MAKES_FILES) != 0, idle = WITH_TSAN && (all[i].how & ONE_THREAD) != 0;
-        if (!every && (idle || (shared != NULL && !is_mine(shared, i)))) {
-            continue;
-        }
-        int before = atomic_load(&g_started);
-        all[i].run();
-        if ((all[i].how & ONE_THREAD) && atomic_load(&g_started) != before) {
-            fprintf(stderr, "%s: marked ONE_THREAD, but started %d threads\n", all[i].name, atomic_load(&g_started) - before);
-            exit(1);
+    int passes = shared != NULL ? 3 : 1;
+    for (int pass = 0; pass < passes; pass++) {
+        for (int i = 0; i < n; i++) {
+            int every = (all[i].how & MAKES_FILES) != 0, heavy = (all[i].how & HEAVY) != 0;
+            if (passes == 3 && ((pass == 0 && !every) || (pass == 1 && (every || !heavy)) || (pass == 2 && (every || heavy)))) {
+                continue;
+            }
+            int idle = WITH_TSAN && (all[i].how & ONE_THREAD) != 0;
+            if (!every && (idle || (shared != NULL && !is_mine(shared, i)))) {
+                continue;
+            }
+            int before = atomic_load(&g_started);
+            all[i].run();
+            if ((all[i].how & ONE_THREAD) && atomic_load(&g_started) != before) {
+                fprintf(stderr, "%s: marked ONE_THREAD, but started %d threads\n", all[i].name, atomic_load(&g_started) - before);
+                exit(1);
+            }
         }
     }
 }
@@ -244,7 +252,7 @@ static void sound(int16_t *p, int first, int n) {
     }
 }
 
-static void make(const char *path, const char *names, int64_t names_len, int64_t bit_rate) {
+static void make_frames(const char *path, const char *names, int64_t names_len, int64_t bit_rate, int frames) {
     int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, bit_rate, 1, 0, 0, 1, 0, 0, 0, 0, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0};
     static uint8_t rgba[W * H * 4];
     static int16_t pcm[PER * 2];
@@ -252,7 +260,7 @@ static void make(const char *path, const char *names, int64_t names_len, int64_t
     if (w <= 0) {
         EQ(w, 1);
     }
-    for (int i = 0; i < FRAMES; i++) {
+    for (int i = 0; i < frames; i++) {
         paint(rgba, i);
         sound(pcm, i * PER, PER);
         EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
@@ -264,6 +272,10 @@ static void make(const char *path, const char *names, int64_t names_len, int64_t
     EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, sizeof(pcm)), PION_FFMPEG_E_STATE);
     EQ(pion_ffmpeg_writer_close(w), 0);
     EQ(pion_ffmpeg_writer_close(w), PION_FFMPEG_E_BAD_HANDLE);
+}
+
+static void make(const char *path, const char *names, int64_t names_len, int64_t bit_rate) {
+    make_frames(path, names, names_len, bit_rate, FRAMES);
 }
 
 static void test_lossless(void) {
@@ -1284,7 +1296,7 @@ static int device_lost(const char *path, int threads, int picture, int packet, i
 }
 
 // Whatever the times of its pictures are, they say nothing about which of them came already.
-static void device_lost_everywhere(const char *path) {
+static void device_lost_everywhere(const char *path, int frames) {
     int64_t n = 0;
     static shown_t soft;
     soft.n[0] = 0;
@@ -1292,22 +1304,22 @@ static void device_lost_everywhere(const char *path) {
         CHECK(device_lost(path, THREADS, -1, at, 0, &soft));
         n++;
     }
-    CHECK(n >= FRAMES);
+    CHECK(n >= frames);
 }
 
 // The same for a file that is another one twice: each place fails one way in the first half and the other way in the
 // second, since every try decodes all of it.
-static void device_lost_in_turn(const char *path) {
+static void device_lost_in_turn(const char *path, int half_frames) {
     int n = 0;
     static shown_t soft;
     soft.n[0] = 0;
     for (;; n++) {
-        int by_packet = (n + n / FRAMES) % 2;
+        int by_packet = (n + n / half_frames) % 2;
         if (!device_lost(path, by_packet ? THREADS : 1, by_packet ? -1 : n, by_packet ? n : -1, 0, &soft)) {
             break;
         }
     }
-    CHECK(n >= 2 * FRAMES - 1);
+    CHECK(n >= 2 * half_frames - 1);
 }
 
 static void device_lost_anywhere(const char *path) {
@@ -1327,7 +1339,7 @@ static void device_lost_anywhere(const char *path) {
 
 // Too much between two keyframes to keep: the device's error comes out, and nothing worse. After the next keyframe that
 // fits (`roomy` pictures later there is room again), or after a seek, FFmpeg's own decoder can take over once more.
-static void device_lost_for_good(const char *path, int roomy, int seek, int fails, int64_t end) {
+static void device_lost_for_good(const char *path, int roomy, int seek, int fails, int64_t end, int frames) {
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1}, info[9], got = 0;
     cfg[PION_FFMPEG_RCFG_HARDWARE] = 1;
     pion_ffmpeg_test_device_fails(1 << 30, -1, 1);
@@ -1343,7 +1355,7 @@ static void device_lost_for_good(const char *path, int roomy, int seek, int fail
         }
     }
     EQ(got, end);
-    EQ(n, end != 0 ? roomy + fails : seek ? roomy + FRAMES : FRAMES);
+    EQ(n, end != 0 ? roomy + fails : seek ? roomy + frames : frames);
     pion_ffmpeg_test_device_fails(-1, -1, 0);
     EQ(pion_ffmpeg_reader_close(h), 0);
 }
@@ -1364,14 +1376,14 @@ static void device_lost_small(const char *path, int picture, int64_t kept_bytes,
     EQ(pion_ffmpeg_reader_close(h), 0);
 }
 #else
-static void device_lost_everywhere(const char *path) { (void)path; }
-static void device_lost_in_turn(const char *path) { (void)path; }
+static void device_lost_everywhere(const char *path, int frames) { (void)path, (void)frames; }
+static void device_lost_in_turn(const char *path, int half_frames) { (void)path, (void)half_frames; }
 static void device_lost_small(const char *path, int picture, int64_t kept_bytes, int64_t end) {
     (void)path, (void)picture, (void)kept_bytes, (void)end;
 }
 static void device_lost_anywhere(const char *path) { (void)path; }
-static void device_lost_for_good(const char *path, int roomy, int seek, int fails, int64_t end) {
-    (void)path, (void)roomy, (void)seek, (void)fails, (void)end;
+static void device_lost_for_good(const char *path, int roomy, int seek, int fails, int64_t end, int frames) {
+    (void)path, (void)roomy, (void)seek, (void)fails, (void)end, (void)frames;
 }
 #endif
 
@@ -1404,33 +1416,33 @@ static void same_time(const char *from, const char *to, int same) {
 }
 
 // A device that fails in files whose times tell little: they start over, two pictures have the same, or B-frames in AVI
-// have none.
+// have none. Every picture position is still failed in turn; shorter clips with 2-3 GOPs keep O(n^2) small.
 static void test_device_lost_times(void) {
     char path[512], other[512];
-    make(at(path, "one.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\0mp2\0"), 4000000);
+    make_frames(at(path, "one.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=6\nbf=2\0mp2\0"), 4000000, 16);
     FILE *f = fopen(at(other, "twice.ts"), "wb");
     int64_t len = 0;
     uint8_t *data = slurp(path, &len);
     CHECK(f != NULL && fwrite(data, 1, (size_t)len, f) == (size_t)len && fwrite(data, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
     free(data);
-    device_lost_in_turn(other);
+    device_lost_in_turn(other, 16);
     CHECK(unlink(path) == 0 && unlink(other) == 0);
-    make(at(path, "plain.mkv"), NAMES("matroska\0\0mpeg4\0\0g=100\0pcm_s16le\0"), 4000000);
-    same_time(path, at(other, "same.mkv"), 9);
-    device_lost_everywhere(other);
+    make_frames(at(path, "plain.mkv"), NAMES("matroska\0\0mpeg4\0\0g=100\0pcm_s16le\0"), 4000000, 16);
+    same_time(path, at(other, "same.mkv"), 5);
+    device_lost_everywhere(other, 16);
     CHECK(unlink(path) == 0 && unlink(other) == 0);
-    make(at(path, "b.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nbf=2\0pcm_s16le\0"), 4000000);
-    device_lost_everywhere(path);
-    device_lost_for_good(path, 3, 0, 22, 0); // there is room again from the next keyframe on
+    make_frames(at(path, "b.avi"), NAMES("avi\0\0mpeg4\0\0g=6\nbf=2\0pcm_s16le\0"), 4000000, 18);
+    device_lost_everywhere(path, 18);
+    device_lost_for_good(path, 3, 0, 10, 0, 18); // there is room again from the next keyframe on
     CHECK(unlink(path) == 0);
     // Packets of a few bytes count for more than those, so that they are not kept without end either.
     make(at(path, "small.mkv"), NAMES("matroska\0\0mpeg4\0\0g=600\nsc_threshold=1000000000\nqmin=31\nqmax=31\0pcm_s16le\0"), 1000);
     device_lost_small(path, 40, 16000, AVERROR_EXTERNAL);
     CHECK(unlink(path) == 0);
     // Those before the last keyframe are let go: there is always room for the next ones.
-    make(at(path, "many.mkv"), NAMES("matroska\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\nqmin=31\nqmax=31\0pcm_s16le\0"), 1000);
-    for (int i = 0; i < FRAMES; i++) {
-        device_lost_small(path, i, 8000, 0);
+    make_frames(at(path, "many.mkv"), NAMES("matroska\0\0mpeg4\0\0g=5\nsc_threshold=1000000000\nqmin=31\nqmax=31\0pcm_s16le\0"), 1000, 16);
+    for (int i = 0; i < 16; i++) {
+        device_lost_small(path, i, 4500, 0);
     }
     CHECK(unlink(path) == 0);
 }
@@ -1445,10 +1457,10 @@ static void test_hardware(void) {
     make(at(path, "soft.ts"), NAMES("mpegts\0\0mpeg2video\0\0\0mp2\0"), 4000000);
     printf("MPEG-2: %d pictures decoded in hardware\n", both_ways(path));
     device_lost_anywhere(path);
-    device_lost_for_good(path, 3, 0, 2, AVERROR_EXTERNAL);
-    device_lost_for_good(path, 3, 0, 7, AVERROR_EXTERNAL); // the next keyframe (picture 10) is there, but not yet shown
-    device_lost_for_good(path, 3, 0, 14, 0);
-    device_lost_for_good(path, 3, 1, 0, 0);
+    device_lost_for_good(path, 3, 0, 2, AVERROR_EXTERNAL, FRAMES);
+    device_lost_for_good(path, 3, 0, 7, AVERROR_EXTERNAL, FRAMES); // the next keyframe (picture 10) is there, but not yet shown
+    device_lost_for_good(path, 3, 0, 14, 0, FRAMES);
+    device_lost_for_good(path, 3, 1, 0, 0, FRAMES);
     CHECK(unlink(path) == 0);
 }
 
@@ -1644,19 +1656,21 @@ static int64_t all_sound(int64_t r, int64_t *first) {
 static void test_delay(void) {
     static const char *const formats[] = {"d.mkv", "d.mp4", "d.mov"};
     char path[512];
-    for (int i = 0; i < 6; i++) {
-        make(at(path, formats[i % 3]), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\0aac\0"), 4000000);
-        int64_t r = reader(path, i < 3, 1);
-        CHECK(r > 0);
-        int64_t first = 0, again = 0;
-        int64_t all = all_sound(r, &first);
-        EQ(first, 0);
-        for (int k = 0; k < 2; k++) {
-            EQ(pion_ffmpeg_reader_seek(r, 0), 0);
-            EQ(all_sound(r, &again), all);
-            EQ(again, 0);
+    for (int f = 0; f < 3; f++) {
+        make(at(path, formats[f]), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\0aac\0"), 4000000);
+        for (int video = 1; video >= 0; video--) {
+            int64_t r = reader(path, video, 1);
+            CHECK(r > 0);
+            int64_t first = 0, again = 0;
+            int64_t all = all_sound(r, &first);
+            EQ(first, 0);
+            for (int k = 0; k < 2; k++) {
+                EQ(pion_ffmpeg_reader_seek(r, 0), 0);
+                EQ(all_sound(r, &again), all);
+                EQ(again, 0);
+            }
+            EQ(pion_ffmpeg_reader_close(r), 0);
         }
-        EQ(pion_ffmpeg_reader_close(r), 0);
         EQ(remove(path), 0);
     }
 }
@@ -3515,12 +3529,12 @@ static int64_t memory_used(void) { return 0; }
 
 // Who takes from one output only is stopped before the other takes all memory, and loses nothing by it.
 static void test_output_full(void) {
-    enum { SIDE = PION_FFMPEG_FILTER_HELD_BYTES < 64 << 20 ? 720 : 2048, N = 40 };
+    enum { SIDE = PION_FFMPEG_FILTER_HELD_BYTES <= 16 << 20 ? 512 : PION_FFMPEG_FILTER_HELD_BYTES < 64 << 20 ? 720 : 2048, N = 40 };
     int64_t info[PION_FFMPEG_FILTER_INFO_CELLS];
     uint8_t *out = NULL;
     const int64_t size = (int64_t)SIDE * SIDE * 4;
     char graph[80];
-    snprintf(graph, sizeof(graph), "[in]split[a][b];[b]scale=%d:%d[c]", SIDE, SIDE);
+    snprintf(graph, sizeof(graph), "[in]split[a][b];[b]pad=%d:%d[c]", SIDE, SIDE);
     for (int way = 0; way < 2; way++) {
         int64_t f = outputs(graph, NAMES("in\0a\0c"), ONE_VIDEO, 2);
         CHECK(f > 0);
@@ -3613,7 +3627,8 @@ static void test_output_full(void) {
     f = outputs("[in]asplit[a][b];[b]loudnorm[d]", NAMES("in\0a\0d"), second, 2);
     CHECK(f > 0);
     EQ(pion_ffmpeg_filter_close_output(f, 1), 0);
-    for (int sent = 0; sent < 40;) { // each second costs FFmpeg 40 ms
+    const int loud_s = PION_FFMPEG_FILTER_HELD_BYTES <= 16 << 20 ? 26 : 40;
+    for (int sent = 0; sent < loud_s;) { // each second costs FFmpeg 40 ms
         int64_t n = pion_ffmpeg_filter_next_of(f, 0, &out, info);
         CHECK(n >= 0);
         pion_ffmpeg_free(out);
@@ -3918,12 +3933,12 @@ static void test_feed(void) {
             EQ(f, 1);
         }
         EQ(pion_ffmpeg_reader_open_feed(v.feed, cfg), PION_FFMPEG_E_BAD_ARG); // it has its reader
-        expect_same(r, f, 1000);
+        expect_same(r, f, i % 3 == 0 ? 1000 : 20);
         static const int64_t to[] = {1300000, 0, 1900000, 640000};
         for (int k = 0; k < 4; k++) {
             EQ(pion_ffmpeg_reader_seek(r, to[k]), 0);
             EQ(pion_ffmpeg_reader_seek(f, to[k]), 0);
-            expect_same(r, f, k == 3 ? 1000 : 5);
+            expect_same(r, f, i % 3 == 0 && k == 3 ? 1000 : 5);
         }
         EQ(pion_ffmpeg_reader_close(r), 0);
         EQ(pion_ffmpeg_reader_close(f), 0);
@@ -3938,7 +3953,11 @@ static void test_feed(void) {
     }
 
     // More than the cache holds, there and back; and only what is needed of it.
-    const int64_t LONG = (20 << 20) + WAVE_HEAD;
+#if defined(PION_FFMPEG_TESTING)
+    const int64_t LONG = (6 << 20) + WAVE_HEAD, FAR_US = 22000000;
+#else
+    const int64_t LONG = (20 << 20) + WAVE_HEAD, FAR_US = 100000000;
+#endif
     int64_t sound_only[PION_FFMPEG_RCFG_CELLS] = {0, 1, 0, 0, 0, 0, 1};
     server(NULL, LONG, 65536, 60000, &t, &v);
     int64_t r = pion_ffmpeg_reader_open_feed(v.feed, sound_only);
@@ -3963,9 +3982,9 @@ static void test_feed(void) {
     server(NULL, LONG, 4096, 60000, &t, &v);
     r = pion_ffmpeg_reader_open_feed(v.feed, sound_only);
     CHECK(r > 0);
-    EQ(pion_ffmpeg_reader_seek(r, 100000000), 0);
+    EQ(pion_ffmpeg_reader_seek(r, FAR_US), 0);
     CHECK(pion_ffmpeg_reader_next(r, &out, info) > 0);
-    CHECK(info[1] <= 100000000 && info[1] + info[2] > 100000000);
+    CHECK(info[1] <= FAR_US && info[1] + info[2] > FAR_US);
     pion_ffmpeg_free(out);
     EQ(pion_ffmpeg_reader_close(r), 0);
     pthread_join(t, NULL);
@@ -4292,18 +4311,17 @@ typedef struct pkt {
     int64_t pts, dts, dur; // us; UNKNOWN = none
     uint64_t sum;
 } pkt_t;
+enum { MEDIA_INDEX_STREAMS = 16 };
 typedef struct media {
     pkt_t p[4096];
     int n;
+    int stream_off[MEDIA_INDEX_STREAMS], stream_cnt[MEDIA_INDEX_STREAMS];
+    int *stream_idx;
     AVFormatContext *f;
 } media_t;
 
 static uint64_t sum_of(const uint8_t *p, int n) {
-    uint64_t h = 1469598103934665603u;
-    for (int i = 0; i < n; i++) {
-        h = (h ^ p[i]) * 1099511628211u;
-    }
-    return h;
+    return ((uint64_t)(uint32_t)n << 32) | av_crc(av_crc_get_table(AV_CRC_32_IEEE), 0, p, (size_t)n);
 }
 
 static media_t *load(const char *path) {
@@ -4317,6 +4335,9 @@ static media_t *load(const char *path) {
         const AVRational us = {1, 1000000}, tb = m->f->streams[pkt->stream_index]->time_base;
         pkt_t *o = &m->p[m->n++];
         o->stream = pkt->stream_index;
+        if (o->stream >= 0 && o->stream < MEDIA_INDEX_STREAMS) {
+            m->stream_cnt[o->stream]++;
+        }
         const uint8_t *data = pkt->data;
         o->size = pkt->size;
         if (m->f->streams[pkt->stream_index]->codecpar->codec_id == AV_CODEC_ID_AAC && pkt->size > 7 && data[0] == 0xFF &&
@@ -4338,15 +4359,34 @@ static media_t *load(const char *path) {
         av_packet_unref(pkt);
     }
     av_packet_free(&pkt);
+    int total = 0, pos[MEDIA_INDEX_STREAMS];
+    for (int s = 0; s < MEDIA_INDEX_STREAMS; s++) {
+        m->stream_off[s] = pos[s] = total;
+        total += m->stream_cnt[s];
+    }
+    if (total > 0) {
+        m->stream_idx = malloc((size_t)total * sizeof(*m->stream_idx));
+        CHECK(m->stream_idx != NULL);
+        for (int k = 0; k < m->n; k++) {
+            int s = m->p[k].stream;
+            if (s >= 0 && s < MEDIA_INDEX_STREAMS) {
+                m->stream_idx[pos[s]++] = k;
+            }
+        }
+    }
     return m;
 }
 
 static void unload(media_t *m) {
     avformat_close_input(&m->f);
+    free(m->stream_idx);
     free(m);
 }
 
 static int nth(const media_t *m, int stream, int i) {
+    if (stream >= 0 && stream < MEDIA_INDEX_STREAMS) {
+        return i >= 0 && i < m->stream_cnt[stream] ? m->stream_idx[m->stream_off[stream] + i] : -1;
+    }
     for (int k = 0; k < m->n; k++) {
         if (m->p[k].stream == stream && i-- == 0) {
             return k;
@@ -4356,6 +4396,9 @@ static int nth(const media_t *m, int stream, int i) {
 }
 
 static int count(const media_t *m, int stream) {
+    if (stream >= 0 && stream < MEDIA_INDEX_STREAMS) {
+        return m->stream_cnt[stream];
+    }
     int n = 0;
     while (nth(m, stream, n) >= 0) {
         n++;
@@ -4933,7 +4976,7 @@ static void test_cancel(void) {
         int64_t h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "", 0, PION_FFMPEG_COPY_ALL, NULL, 0,
                                            round % 2 != 0 ? PION_FFMPEG_INDEX_FIRST : 0);
         CHECK(h > 0);
-        for (int i = 0; i < 40; i++) {
+        for (int i = 0; i < 12; i++) {
             EQ(add(h, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
         }
         EQ(pion_ffmpeg_remux_start(h), 0);
@@ -6280,7 +6323,8 @@ static int64_t shown(const media_t *m, int n) {
 // Copies 0 .. `end` (0: nothing) and `start` .. 14 s of `path`. All sound of a clip has to be there and to lie
 // beside the pictures it lay beside: all by the same, at most half the first packet off. `longest`:
 // what a packet lasts at most, whatever the file says.
-static void keeps_sync(const char *path, const char *to, int64_t end, int64_t start, int64_t longest, const char *what) {
+static void keeps_sync(const char *path, const media_t *m, int64_t from, const char *to, int64_t end, int64_t start,
+                       int64_t longest, const char *what) {
     char out[512];
     int64_t actual = 0, none = 0;
     int64_t h = remuxer(at(out, to), PION_FFMPEG_COPY_ALL);
@@ -6290,8 +6334,8 @@ static void keeps_sync(const char *path, const char *to, int64_t end, int64_t st
     EQ(add(h, path, start, 14000000, &actual), 0);
     EQ(run(h), 0);
     EQ(pion_ffmpeg_remux_close(h), 0);
-    media_t *m = load(path), *o = load(out);
-    int64_t from = shown(m, 0), join = shown(o, (int)(end / (1000000 / FPS)));
+    media_t *o = load(out);
+    int64_t join = shown(o, (int)(end / (1000000 / FPS)));
     int64_t by = shown(o, 0) - from, off = 0, most = 0; // from a time in `m` to the one in `o`
     if (join - shown(o, 0) - end > 200000) { // more than the sound of the first can go on
         fprintf(stderr, "%s: the next clip is %lld us late\n", what, (long long)(join - shown(o, 0) - end));
@@ -6332,7 +6376,6 @@ static void keeps_sync(const char *path, const char *to, int64_t end, int64_t st
         fprintf(stderr, "%s: sound is missing\n", what);
         exit(1);
     }
-    unload(m);
     unload(o);
     unlink(out);
 }
@@ -6370,11 +6413,14 @@ static void test_sound_gaps(void) {
         }
         for (int gap = 0; gap <= (kind == SOUND_PCM ? 0 : 7500); gap += 7500) { // FFmpeg reads over one in PCM
             make_sound(whole, at(path, SOUND_FILES[kind][0]), kind, gap);
+            media_t *m = load(path);
+            int64_t from = shown(m, 0);
             static const int64_t clips[][2] = {{2000000, 5000000}, {2000000, 10000000}, {6000000, 12500000}, {0, 5000000}, {0, 10000000}};
             for (int i = 0; i < 5; i++) {
                 snprintf(what, sizeof(what), "%s, gap %d ms, 0..%d and %d..14000 ms", names[kind], gap, (int)(clips[i][0] / 1000), (int)(clips[i][1] / 1000));
-                keeps_sync(path, clips[i][0] == 0 && kind != SOUND_AMR && kind != SOUND_IMA ? "gs_out.mkv" : SOUND_FILES[kind][1], clips[i][0], clips[i][1], longest, what);
+                keeps_sync(path, m, from, clips[i][0] == 0 && kind != SOUND_AMR && kind != SOUND_IMA ? "gs_out.mkv" : SOUND_FILES[kind][1], clips[i][0], clips[i][1], longest, what);
             }
+            unload(m);
             unlink(path);
         }
     }
@@ -6405,9 +6451,16 @@ static void *close_later(void *arg) {
 
 // A video stream that never comes does not make a join read the file over and over.
 static void test_no_picture(void) {
-    char whole[512], a[512], out[512];
-    int64_t len = 0;
-    make_long(whole);
+    enum { NP_TIMES = 3, NP_LEN = NP_TIMES * FRAMES * 40000 };
+    char whole[512], a[512], out[512], v[512];
+    int64_t len = 0, actual = 0;
+    int64_t mk = remuxer(at(whole, "empty_src.mp4"), PION_FFMPEG_COPY_ALL);
+    at(v, "v.mp4");
+    for (int i = 0; i < NP_TIMES; i++) {
+        EQ(add(mk, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    }
+    EQ(run(mk), 0);
+    EQ(pion_ffmpeg_remux_close(mk), 0);
     craft(whole, at(a, "empty.mkv"), MADE_SOUND | MADE_LONG_CUES | MADE_NO_PICTURE);
     for (int k = 0; k < 2; k++) {
         uint8_t *data = slurp(a, &len);
@@ -6423,7 +6476,6 @@ static void test_no_picture(void) {
             CHECK(f != NULL && fwrite(data, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
         }
         free(data);
-        int64_t actual = 0;
         int64_t h = remuxer(at(out, "empty_out.mkv"), PION_FFMPEG_COPY_ALL);
 #if defined(__linux__)
         int64_t before = bytes_read();
@@ -6443,7 +6495,7 @@ static void test_no_picture(void) {
         EQ(run(h), 0);
         EQ(pion_ffmpeg_remux_close(h), 0);
         media_t *o = load(out);
-        CHECK(near((int)(o->p[nth(o, 2, 0)].pts + o->p[nth(o, 2, 0)].dur), LENGTH, 130000)); // cut where the sound ends
+        CHECK(near((int)(o->p[nth(o, 2, 0)].pts + o->p[nth(o, 2, 0)].dur), NP_LEN, 130000)); // cut where the sound ends
         unload(o);
         unlink(out);
     }
@@ -9017,7 +9069,7 @@ static void test_video_decode_catchup(void) {
 static const test_t TESTS[] = {
     {test_lossless, "lossless", MAKES_FILES},
     {test_video_skip_before, "video skip before", 0},
-    {test_video_decode_catchup, "video decode catchup", 0},
+    {test_video_decode_catchup, "video decode catchup", ONE_THREAD},
     {test_frame_rate, "frame rate", 0},
     {test_upright, "upright", ONE_THREAD},
     {test_rgba_exact, "rgba exact", ONE_THREAD},
@@ -9035,7 +9087,7 @@ static const test_t TESTS[] = {
     {test_light, "light", ONE_THREAD},
     {test_passes, "passes", ONE_THREAD},
     {test_lossy, "lossy", MAKES_FILES},
-    {test_delay, "delay", 0},
+    {test_delay, "delay", ONE_THREAD},
     {test_no_index, "no index", MAKES_FILES},
     {test_damaged, "damaged", ONE_THREAD},
     {test_hardware, "hardware", 0},
@@ -9049,14 +9101,14 @@ static const test_t TESTS[] = {
     {test_times, "times", 0},
     {test_far_times, "far times", ONE_THREAD},
     {test_race, "race", 0},
-    {test_feed, "feed", 0},
+    {test_feed, "feed", HEAVY},
     {test_local_only, "local only", 0},
     {test_parts, "parts", 0},
     {test_images, "images", 0},
     {test_gif, "gif", 0},
     {test_variable_rate, "variable rate", 0},
     {test_memory, "memory", 0},
-    {test_outlet, "outlet", 0},
+    {test_outlet, "outlet", HEAVY},
     {test_filter, "filter", 0},
     {test_filter_notes, "filter notes", 0},
     {test_transcode, "transcode", 0},
@@ -9098,7 +9150,7 @@ static const test_t TESTS[] = {
     {test_cue_times, "cue times", 0},
     {test_cues_in_steps, "cues in steps", ONE_THREAD},
     {test_cues_read, "cues read", 0},
-    {test_bitmaps, "bitmaps", 0},
+    {test_bitmaps, "bitmaps", HEAVY},
     {test_gaps, "gaps", ONE_THREAD},
     {test_sound_gaps, "sound gaps", ONE_THREAD},
     {test_no_picture, "no picture", 0},
@@ -9113,17 +9165,18 @@ static const test_t TESTS[] = {
     {test_flood, "flood", ONE_THREAD},
     {test_speakers, "speakers", 0},
     {test_copy_far_times, "copy far times", ONE_THREAD},
-    {test_bsf, "bsf", 0},
+    {test_bsf, "bsf", HEAVY},
     {test_captions, "captions", ONE_THREAD},
     {test_command_changes, "command changes", 0},
     {test_command_refused, "command refused", 0},
     {test_command_text, "command text", 0},
     {test_command_broken, "command broken", 0},
     {test_command_race, "command race", 0},
-    {test_input, "input", 0},
-    {test_broken_off, "broken off", 0},
-    {test_broken_exactly, "broken exactly", 0},
-    {test_broken_empty, "broken empty", 0},
+    {test_input, "input", HEAVY},
+    {test_broken_off, "broken off", ONE_THREAD | HEAVY},
+    {test_broken_off_feed, "broken off feed", 0},
+    {test_broken_exactly, "broken exactly", ONE_THREAD},
+    {test_broken_empty, "broken empty", ONE_THREAD},
     {test_broken_needed, "broken needed", ONE_THREAD},
     {test_broken_chapters, "broken chapters", ONE_THREAD},
     {test_marks_table, "marks table", ONE_THREAD},
@@ -9139,11 +9192,11 @@ static const test_t TESTS[] = {
     {test_inspect_regressions_and_data, "inspect regressions and data", 0},
     {test_av1_decode, "av1 decode", 0},
     {test_no_decoder, "no decoder", ONE_THREAD},
-    {test_av1_encode, "av1 encode", 0},
+    {test_av1_encode, "av1 encode", HEAVY},
     {test_no_codec, "no codec", 0},
     {test_transcode_as_is, "transcode as it is", 0},
     {test_transcode_cut, "transcode cut", 0},
-    {test_transcode_changed, "transcode changed", 0},
+    {test_transcode_changed, "transcode changed", HEAVY},
     {test_transcode_center, "transcode center", 0},
     {test_transcode_graph, "transcode graph", 0},
     {test_transcode_reshaped, "transcode reshaped", 0},
@@ -9153,16 +9206,16 @@ static const test_t TESTS[] = {
     {test_transcode_x265, "transcode x265", 0},
     {test_transcode_refused, "transcode refused", 0},
     {test_transcode_ended, "transcode ended", 0},
-    {test_transcode_broken, "transcode broken", 0},
+    {test_transcode_broken, "transcode broken", HEAVY},
     {test_transcode_outlet, "transcode outlet", 0},
     {test_transcode_kinds, "transcode kinds", 0},
-    {test_transcode_copied, "transcode copied", 0},
+    {test_transcode_copied, "transcode copied", HEAVY},
     {test_transcode_cut_off, "transcode cut off", 0},
     {test_transcode_ahead, "transcode ahead", 0},
     {test_transcode_along, "transcode along", 0},
     {test_copied_shape, "transcode shape", 0},
     {test_why, "why", 0},
-    {test_why_broken, "why broken", 0},
+    {test_why_broken, "why broken", ONE_THREAD},
 };
 
 // `pion_ffmpeg_test` runs all tests. Several `pion_ffmpeg_test <empty directory>` side by side run each of them once.

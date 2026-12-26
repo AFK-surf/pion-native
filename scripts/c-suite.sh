@@ -381,12 +381,12 @@ ffmpeg_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
   runner=""
   if [ "$variant" = tsan ]; then runner=$TSAN_RUN; fi
   if [ "$variant" != o2 ]; then set -- "$@" -O0; fi
-  { ffmpeg_compile pion_ffmpeg "$@" && ffmpeg_compile pion_ffmpeg_net_test "$@" -O0 &&
-    ffmpeg_compile pion_ffmpeg_device_test "$@" -O0; } &
-  others=$!
+  ffmpeg_compile pion_ffmpeg "$@" &
+  bridge=$!
   compiled=0
-  ffmpeg_compile pion_ffmpeg_test "$@" -O0 || compiled=1
-  wait "$others" || compiled=1
+  { ffmpeg_compile pion_ffmpeg_test "$@" -O0 && ffmpeg_compile pion_ffmpeg_net_test "$@" -O0 &&
+    ffmpeg_compile pion_ffmpeg_device_test "$@" -O0; } || compiled=1
+  wait "$bridge" || compiled=1
   cat "$bin".pion_ffmpeg*.log >"$log"
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
   if [ "$compiled" = 0 ] &&
@@ -852,6 +852,18 @@ else
   udp_done
 fi
 # }}}
+# {{{ ffmpeg
+# ffmpeg is the heaviest suite by far: start it right after udp, with asan first (it runs every ONE_THREAD test too
+# and is otherwise the last variant to finish), so its builds and tests overlap everything else.
+if has ffmpeg; then
+  submit ffmpeg run_one ffmpeg asan -O1 -g1 -fsanitize=address,undefined -fno-sanitize-recover=undefined
+  submit ffmpeg run_one ffmpeg o2 -O2
+  submit ffmpeg run_one ffmpeg tsan -O1 -g1 -fsanitize=thread
+  submit ffmpeg piece "$WORK/ffmpeg_versions.o2" ffmpeg_versions
+  submit ffmpeg piece "$WORK/ffmpeg_for_web.syntax" ffmpeg_for_web
+  [ "$OS" = Darwin ] || package_submitted ffmpeg
+fi
+# }}}
 # Collect prerequisite PIDs separately so linking never waits for tests.
 # {{{ opus
 if has opus; then
@@ -936,12 +948,6 @@ if [ "$OS" = Darwin ] && has gpu; then
   variants gpu_tests
 fi
 # }}}
-# {{{ ffmpeg
-if has ffmpeg; then
-  submit ffmpeg piece "$WORK/ffmpeg_versions.o2" ffmpeg_versions
-  submit ffmpeg piece "$WORK/ffmpeg_for_web.syntax" ffmpeg_for_web
-fi
-# }}}
 # {{{ fs_ops
 if has fs_ops; then
   submit fs_ops piece "$WORK/fs_ops_no_watch.o2" fs_ops_no_watch
@@ -950,6 +956,7 @@ fi
 for pkg in $PKGS; do
   case "$pkg" in
     udp|sqlite|opus|gpu) continue ;;
+    ffmpeg) continue ;;
     keyring) if [ "$OS" != Darwin ]; then continue; fi ;;
   esac
   variants submit "$pkg" run_one "$pkg"

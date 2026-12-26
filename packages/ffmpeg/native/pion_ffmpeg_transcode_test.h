@@ -533,32 +533,43 @@ static void test_transcode_cut(void) {
 }
 
 // How like a moving picture is to itself after an encoder: its PSNR in decibels.
-static double tc_likeness(const char *options) {
+static uint8_t *tc_ref(int64_t *len) {
+    char path[2][512];
+    int64_t info[4];
+    int64_t h = pion_ffmpeg_transcode_open(1);
+    EQ(tc_output(h, &(tc_out_t){.path = at(path[0], "t7.yuv"), .format = "rawvideo", .video = "rawvideo", .pixels = "yuv420p", .maps = {"[v]"}}), 0);
+    EQ(tc_input(h, at(path[1], "t4.mp4"), 0, 0), 0);
+    EQ(tc_start(h, "testsrc2=s=640x480:r=25:d=0.8[v]"), 0);
+    EQ(tc_steps(h, info), 0);
+    EQ(pion_ffmpeg_transcode_close(h), 0);
+    uint8_t *one = slurp(path[0], len);
+    unlink(path[0]);
+    CHECK(*len == (int64_t)640 * 480 * 3 / 2 * 20);
+    return one;
+}
+
+static double tc_likeness(const uint8_t *one, int64_t n0, const char *options) {
     char path[3][512];
-    int64_t n[2], info[4];
+    int64_t n1, info[4];
     double sum = 0;
-    for (int i = 0; i < 2; i++) {
-        at(path[0], i == 0 ? "t5.mkv" : "t6.mkv");
-        int64_t h = pion_ffmpeg_transcode_open(1);
-        EQ(tc_output(h, &(tc_out_t){.path = path[0], .video = i == 0 ? "ffv1" : "mpeg4", .video_options = i == 0 ? NULL : options,
-                                    .pixels = "yuv420p", .maps = {"[v]"}}), 0);
-        EQ(tc_input(h, at(path[1], "t4.mp4"), 0, 0), 0);
-        EQ(tc_start(h, "testsrc2=s=640x480:r=25:d=2[v]"), 0);
-        EQ(tc_steps(h, info), 0);
-        EQ(pion_ffmpeg_transcode_close(h), 0);
-        EQ(tc_one(path[0], 0, 0, (tc_out_t){.path = at(path[1 + i], i == 0 ? "t7.avi" : "t8.avi"), .video = "rawvideo"}), 0);
-        unlink(path[0]);
-    }
-    uint8_t *one = slurp(at(path[1], "t7.avi"), &n[0]), *two = slurp(path[2], &n[1]);
-    CHECK(n[0] == n[1] && n[0] > 640 * 480 * 75);
-    for (int64_t i = 0; i < n[0]; i++) {
-        sum += (one[i] - two[i]) * (one[i] - two[i]);
-    }
-    free(one);
-    free(two);
-    unlink(path[1]);
+    int64_t h = pion_ffmpeg_transcode_open(1);
+    EQ(tc_output(h, &(tc_out_t){.path = at(path[0], "t6.mkv"), .video = "mpeg4", .video_options = options,
+                                .pixels = "yuv420p", .maps = {"[v]"}}), 0);
+    EQ(tc_input(h, at(path[1], "t4.mp4"), 0, 0), 0);
+    EQ(tc_start(h, "testsrc2=s=640x480:r=25:d=0.8[v]"), 0);
+    EQ(tc_steps(h, info), 0);
+    EQ(pion_ffmpeg_transcode_close(h), 0);
+    EQ(tc_one(path[0], 0, 0, (tc_out_t){.path = at(path[2], "t8.yuv"), .format = "rawvideo", .video = "rawvideo"}), 0);
+    unlink(path[0]);
+    uint8_t *two = slurp(path[2], &n1);
     unlink(path[2]);
-    return 10 * log10(255.0 * 255 * (double)n[0] / sum);
+    CHECK(n0 == n1);
+    for (int64_t i = 0; i < n0; i++) {
+        int d = (int)one[i] - (int)two[i];
+        sum += d * d;
+    }
+    free(two);
+    return 10 * log10(255.0 * 255 * (double)n0 / sum);
 }
 
 // Rates, sizes, the way up, sound of another kind.
@@ -608,7 +619,10 @@ static void test_transcode_changed(void) {
     CHECK(s.w == W && s.h == H && s.turned == 0);
 
     // A usual encoder with nothing said does not spoil the picture, though FFmpeg by itself would give it 200 kbit/s.
-    double good = tc_likeness(NULL), poor = tc_likeness("b=200000\n");
+    int64_t ref_len = 0;
+    uint8_t *ref = tc_ref(&ref_len);
+    double good = tc_likeness(ref, ref_len, NULL), poor = tc_likeness(ref, ref_len, "b=200000\n");
+    free(ref);
     CHECK(good > 42 && good > poor + 10);
     unlink(in);
     unlink(turned);
@@ -760,7 +774,7 @@ static void test_transcode_graph(void) {
 static void test_transcode_av1(void) {
     char in[512], out[512];
     static tc_seen_t s;
-    tc_make(at(in, "t1.mkv"), (tc_film_t){.format = "matroska", .video = "ffv1", .pixels = AV_PIX_FMT_YUV420P, .n = TC_N});
+    tc_make(at(in, "t1.mkv"), (tc_film_t){.format = "matroska", .video = "ffv1", .pixels = AV_PIX_FMT_YUV420P, .n = 6});
     at(out, "t2.mkv");
     int before = tc_files(), has = pion_ffmpeg_has_codec("libsvtav1", 9, 1);
     const AVCodec *codec = avcodec_find_encoder_by_name("libsvtav1");
@@ -770,18 +784,18 @@ static void test_transcode_av1(void) {
         int w;
         const char *vf, *options;
         int32_t want;
-    } to[] = {{128, NULL, "crf=20\npreset=8\nsvtav1-params=lp=2\n", 0},
+    } to[] = {{128, NULL, "crf=20\npreset=10\nsvtav1-params=lp=1\n", 0},
               {128, NULL, "svtav1-params=lpp=2\n", PION_FFMPEG_E_BAD_OPTION},
               {128, NULL, "profile=2\nsvtav1-params=lp=2\n", AVERROR(EINVAL)},
               {128, NULL, "dolbyvision=1\nsvtav1-params=lp=2\n", vision ? AVERROR(EINVAL) : PION_FFMPEG_E_BAD_OPTION}, // not the list's fault
-              {0, NULL, "preset=8\n", PION_FFMPEG_E_BAD_ARG},                        // 64 x 48
-              {128, "trim=start=100", "preset=8\n", PION_FFMPEG_E_EMPTY}};
+              {0, NULL, "preset=10\n", PION_FFMPEG_E_BAD_ARG},                        // 64 x 48
+              {128, "trim=start=100", "preset=10\n", PION_FFMPEG_E_EMPTY}};
     for (size_t k = 0; k < sizeof(to) / sizeof(to[0]); k++) {
         EQ(tc_one(in, 0, 0, (tc_out_t){.path = out, .video = "libsvtav1", .w = to[k].w, .vf = to[k].vf, .video_options = to[k].options}),
            has ? to[k].want : PION_FFMPEG_E_NO_CODEC);
         if (has && to[k].want == 0) {
             tc_see(out, &s);
-            EQ(s.n, TC_N);
+            EQ(s.n, 6);
             EQ(s.w, 128);
             free(s.pcm);
             unlink(out);
@@ -832,8 +846,9 @@ static void *tc_close_later(void *arg) {
 static void test_transcode_passes(void) {
     char in[512], stats[512], out[512];
     static tc_seen_t s;
+    enum { PN = 16, PSAMPLES = 19200 };
     tc_make(at(in, "t1.mkv"), (tc_film_t){.format = "matroska", .video = "ffv1", .audio = "pcm_s16le", .pixels = AV_PIX_FMT_YUV420P,
-                                          .n = TC_N, .samples = 57600});
+                                          .n = PN, .samples = PSAMPLES});
     at(stats, "t2.txt");
     tc_out_t first = {.format = "matroska", .video = "mpeg4", .bits = 300000, .pass = 1, .stats = stats, .vf = "hflip"};
     EQ(tc_one(in, 0, 0, first), 0);
@@ -843,7 +858,7 @@ static void test_transcode_passes(void) {
     EQ(tc_one(in, 0, 0, (tc_out_t){.path = at(out, "t3.mkv"), .video = "mpeg4", .bits = 300000, .pass = 2, .stats = stats, .audio = "pcm_s16le",
                                               .vf = "hflip"}), 0);
     tc_see(out, &s);
-    CHECK(s.n == TC_N && s.samples >= 57600);
+    CHECK(s.n == PN && s.samples >= PSAMPLES);
     free(s.pcm);
     // The file is there only once it is whole, and until then an older one stays.
     char empty[512];
@@ -1052,7 +1067,7 @@ static void test_transcode_ended(void) {
     int64_t info[4];
     static tc_seen_t s;
     tc_make(at(in, "t1.mkv"), (tc_film_t){.format = "matroska", .video = "ffv1", .audio = "pcm_s16le", .pixels = AV_PIX_FMT_YUV420P,
-                                          .n = 200, .samples = 384000, .w = 160, .h = 120});
+                                          .n = 60, .samples = 115200, .w = TC_W, .h = TC_H});
     at(out[0], "t2.mkv");
     at(out[1], "t3.mp4");
     int files = tc_files();
@@ -1067,7 +1082,7 @@ static void test_transcode_ended(void) {
             EQ(pion_ffmpeg_transcode_close(h), 0);
         } else {
             pthread_t t;
-            tc_closer_t c = {.h = h, .after_us = i * 700};
+            tc_closer_t c = {.h = h, .after_us = i * 300};
             CHECK(pthread_create(&t, NULL, tc_close_later, &c) == 0);
             int32_t st = 1;
             while (st == 1) {
@@ -1100,7 +1115,7 @@ static void test_transcode_ended(void) {
     }
     for (int i = 0; i < 2; i++) {
         tc_see(out[i], &s);
-        CHECK(s.n >= 8 && s.n < 200 && s.samples > 0);
+        CHECK(s.n >= 8 && s.n < 60 && s.samples > 0);
         for (int k = 0; k < s.n && k < 50; k++) {
             CHECK(s.us[k] - s.us[0] == 40000 * k && s.level[k] == k);
         }
@@ -1125,7 +1140,7 @@ static void test_transcode_broken(void) {
     EQ(s.n, 10);
     free(s.pcm);
 
-    make(in, NAMES("mp4\0\0mpeg4\0\0\0aac\0"), 400000);
+    make_frames(in, NAMES("mp4\0\0mpeg4\0\0\0aac\0"), 400000, 24);
     uint8_t *data = slurp(in, &n);
     int files = tc_files(), failed = 0, lost = 0;
     for (int i = 0; i < 12; i++) { // what the decoders do not hide is an error
@@ -1153,7 +1168,7 @@ static void test_transcode_broken(void) {
             EQ(pion_ffmpeg_transcode_step(h, 0, info), 0);
             EQ(pion_ffmpeg_transcode_close(h), 0);
             tc_see(out, &s);
-            CHECK(s.n >= FRAMES / 2 && s.samples > 0);
+            CHECK(s.n >= 12 && s.samples > 0);
             free(s.pcm);
         }
         unlink(out);
@@ -1165,17 +1180,17 @@ static void test_transcode_broken(void) {
                                   -(INT64_C(1) << 59), INT64_C(1) << 53, INT64_C(1) << 50, -(INT64_C(1) << 50)};
     char odd[512];
     at(odd, "t3.bin");
-    make(in, NAMES("mp4\0\0mpeg4\0\0\0aac\0"), 400000);
+    make_frames(in, NAMES("mp4\0\0mpeg4\0\0\0aac\0"), 400000, 10);
     for (int k = 0; k < 8 * 2 * 2; k++) {
         int nut = k / 2 % 2;
         shift(in, odd, nut ? "nut" : "matroska", k % 2 * 40, far[k / 4] / (nut ? 4 : 1));
         CHECK(tc_one(odd, 0, 0, (tc_out_t){.path = out, .video = "mpeg4", .audio = "pcm_s16le"}) <= 0);
-        CHECK(tc_one(odd, 500, 900, (tc_out_t){.path = out, .video = "mpeg4", .audio = "pcm_s16le"}) <= 0);
+        CHECK(tc_one(odd, 120, 280, (tc_out_t){.path = out, .video = "mpeg4", .audio = "pcm_s16le"}) <= 0);
         unlink(out);
     }
     unlink(odd);
 #if !defined(_WIN32)
-    tc_make(in, (tc_film_t){.format = "matroska", .video = "ffv1", .pixels = AV_PIX_FMT_YUV420P, .n = 50, .w = 320, .h = 240});
+    tc_make(in, (tc_film_t){.format = "matroska", .video = "ffv1", .pixels = AV_PIX_FMT_YUV420P, .n = 4, .w = 320, .h = 240});
     struct rlimit old, small;
     CHECK(getrlimit(RLIMIT_FSIZE, &old) == 0);
     small = old;
@@ -1204,7 +1219,7 @@ static void test_transcode_outlet(void) {
     static tc_seen_t s;
     int64_t info[4];
     tc_make(at(in, "t1.mkv"), (tc_film_t){.format = "matroska", .video = "ffv1", .audio = "pcm_s16le", .pixels = AV_PIX_FMT_YUV420P,
-                                          .n = 100, .samples = 192000});
+                                          .n = 40, .samples = 76800});
     int64_t outlet = pion_ffmpeg_outlet_new(65536, 30000), h = pion_ffmpeg_transcode_open(1);
     EQ(tc_output(h, &(tc_out_t){.outlet = outlet, .format = "mpegts", .video = "mpeg2video", .bits = 3000000, .audio = "mp2"}), 0);
     EQ(tc_input(h, in, 0, 0), 0);
@@ -1222,7 +1237,7 @@ static void test_transcode_outlet(void) {
     CHECK(f != NULL && fwrite(t.data, 1, (size_t)t.len, f) == (size_t)t.len && fclose(f) == 0);
     free(t.data);
     tc_see(out, &s);
-    EQ(s.n, 100);
+    EQ(s.n, 40);
     free(s.pcm);
 
     // Nobody takes: a step waits, and `close` ends it.
@@ -1327,12 +1342,12 @@ static int32_t tc_hiding(const char *from, int from_ms, int to_ms, tc_out_t o) {
 
 // One stream goes over as it is while the other is encoded.
 static void test_transcode_copied(void) {
-    enum { N = 50, SAMPLES = 96000 };
+    enum { N = 20, SAMPLES = 38400, N_CUT = 40, SAMPLES_CUT = 76800 };
     char in[512], out[512], small[512];
     static tc_seen_t s;
     static tc_list_t a, b;
     tc_make(at(in, "t1.mkv"), (tc_film_t){.format = "matroska", .video = "mpeg4", .audio = "mp2", .pixels = AV_PIX_FMT_YUV420P,
-                                          .n = N, .samples = SAMPLES, .gop = 10, .sar = {4, 3}});
+                                          .n = N, .samples = SAMPLES, .gop = 5, .sar = {4, 3}});
     static const char *const TO[] = {"t2.mkv", "t2.mp4", "t2.mov", "t2.ts", "t2.nut", "t2.avi"};
     for (int i = 0; i < 6; i++) {
         at(out, TO[i]);
@@ -1389,8 +1404,8 @@ static void test_transcode_copied(void) {
     unlink(small);
 
     // A part: with pictures that are copied all of it starts at their keyframe, unless the rest is only hidden.
-    tc_make(in, (tc_film_t){.format = "matroska", .video = "mpeg4", .audio = "pcm_s16le", .pixels = AV_PIX_FMT_YUV420P, .n = N,
-                            .samples = SAMPLES, .gop = 10});
+    tc_make(in, (tc_film_t){.format = "matroska", .video = "mpeg4", .audio = "pcm_s16le", .pixels = AV_PIX_FMT_YUV420P, .n = N_CUT,
+                            .samples = SAMPLES_CUT, .gop = 10});
     tc_list(in, AVMEDIA_TYPE_VIDEO, &a);
     int key = 0;
     for (int k = 0; k < a.n; k++) {
@@ -1416,7 +1431,7 @@ static void test_transcode_copied(void) {
     EQ(tc_hiding(small, 700, 0, (tc_out_t){.path = at(out, "t2.mp4"), .video = "copy"}), 0);
     tc_see(out, &s);
     tc_list(out, AVMEDIA_TYPE_VIDEO, &b);
-    CHECK(s.n >= 32 && s.n <= 33 && s.level[0] == 50 - s.n && s.us[0] < 40000);
+    CHECK(s.n >= 22 && s.n <= 23 && s.level[0] == N_CUT - s.n && s.us[0] < 40000);
     CHECK(b.n == a.n - key && b.pts[0] < 0);
     tc_same_packets(&a, key, &b, b.n, b.pts[0] - a.pts[key], __LINE__);
     unlink(out);
@@ -1464,13 +1479,13 @@ static void test_transcode_copied(void) {
     unlink(small);
 
     // Its H.264 has lengths where AVI wants start codes.
-    make_tiny(at(small, "t3.mkv"), 0, 5, 0, 12800);
+    make_tiny(at(small, "t3.mkv"), 0, 2, 0, 12800);
     EQ(tc_one(small, 0, 0, (tc_out_t){.path = at(out, "t2.avi"), .video = "copy"}), PION_FFMPEG_E_CONTAINER);
     unlink(small);
 
     // Closed at any moment, and stopped: after four tenths of a second, and as soon as there is anything to keep.
-    tc_make(in, (tc_film_t){.format = "matroska", .video = "mpeg4", .audio = "pcm_s16le", .pixels = AV_PIX_FMT_YUV420P, .n = 200,
-                            .samples = 384000, .gop = 10});
+    tc_make(in, (tc_film_t){.format = "matroska", .video = "mpeg4", .audio = "pcm_s16le", .pixels = AV_PIX_FMT_YUV420P, .n = 60,
+                            .samples = 115200, .gop = 10});
     unlink(at(out, "t2.mkv"));
     files = tc_files();
     for (int i = 0; i < 24; i++) {
@@ -1731,14 +1746,18 @@ static void test_transcode_cut_off(void) {
 // The stream that is copied runs far ahead of the one that is encoded: more of it than is held in memory (TC_AHEAD) comes
 // before the other's first packet. Reading waits for room then, and only the caller's thread can make it.
 static void test_transcode_ahead(void) {
-    enum { N = 125, LATE = 4 * TC_RATE, SAMPLES = TC_RATE };
+#if defined(PION_FFMPEG_TESTING)
+    enum { N = 30, LATE = 1 * TC_RATE, SAMPLES = 12 * 960, TW = 320, TH = 240, NEED = 2 << 20 };
+#else
+    enum { N = 125, LATE = 4 * TC_RATE, SAMPLES = TC_RATE, TW = 640, TH = 480, NEED = 40 << 20 };
+#endif
     char in[512], out[512];
     static tc_seen_t s;
     static tc_list_t a, b;
     tc_make(at(in, "t1.mkv"), (tc_film_t){.format = "matroska", .video = "rawvideo", .audio = "pcm_s16le", .pixels = AV_PIX_FMT_YUV420P,
-                                          .n = N, .w = 640, .h = 480, .samples = SAMPLES, .quiet = LATE});
+                                          .n = N, .w = TW, .h = TH, .samples = SAMPLES, .quiet = LATE});
     tc_list(in, AVMEDIA_TYPE_VIDEO, &a);
-    CHECK(LATE / TC_RATE * 25 * (640 * 480 * 3 / 2) > 40 << 20); // `TC_AHEAD` is 32 MiB
+    CHECK(LATE / TC_RATE * 25 * (TW * TH * 3 / 2) > NEED); // exceeds `TC_AHEAD` (2 MiB in suite, 32 MiB in prod)
     EQ(tc_one(in, 0, 0, (tc_out_t){.path = at(out, "t2.mkv"), .video = "copy", .audio = "flac"}), 0);
     tc_list(out, AVMEDIA_TYPE_VIDEO, &b);
     EQ(a.n, N);
@@ -1747,7 +1766,7 @@ static void test_transcode_ahead(void) {
     tc_see(out, &s);
     EQ(s.n, N);
     EQ(s.samples, SAMPLES);
-    CHECK(llabs(s.sound_us - 4000000) <= 1000);
+    CHECK(llabs(s.sound_us - (int64_t)LATE * 1000000 / TC_RATE) <= 1000);
     tc_same_sound(&s, 0, 0, s.samples);
     free(s.pcm);
     unlink(in);

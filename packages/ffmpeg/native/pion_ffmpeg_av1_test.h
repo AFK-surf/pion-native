@@ -17,7 +17,7 @@ static const uint8_t AV1_FILE[] = {
     0xE1, 0x30,
 };
 
-enum { AV1_SIDE = 64, AV1_PICTURES = 12 };
+enum { AV1_SIDE = 64, AV1_PICTURES = 4 };
 
 static int near_to(const uint8_t *p, int r, int g, int b, int by) {
     return abs(p[0] - r) <= by && abs(p[1] - g) <= by && abs(p[2] - b) <= by && p[3] == 255;
@@ -83,9 +83,9 @@ static void test_av1_encode(void) {
         const char *file, *names;
         int64_t names_len;
     } to[] = {
-        {"av1.webm", NAMES("\0\0libsvtav1\0\0crf=20\npreset=8\n")},
-        {"av1.mp4", NAMES("\0\0libsvtav1\0\0crf=20\npreset=8\n")},
-        {"av1.mkv", NAMES("\0\0libsvtav1\0yuv420p10le\0crf=20\npreset=8\n")},
+        {"av1.webm", NAMES("\0\0libsvtav1\0\0crf=20\npreset=10\n")},
+        {"av1.mp4", NAMES("\0\0libsvtav1\0\0crf=20\npreset=10\nsvtav1-params=lp=1\n")},
+        {"av1.mkv", NAMES("\0\0libsvtav1\0yuv420p10le\0crf=20\npreset=10\nsvtav1-params=lp=1\n")},
     };
     static uint8_t rgba[AV1_SIDE * AV1_SIDE * 4];
     int has = pion_ffmpeg_has_codec("libsvtav1", 9, 1);
@@ -153,8 +153,8 @@ static void test_av1_encode(void) {
         no_trace("av1.mp4");
     }
     if (has) { // an encoder that never got a picture ends as well: SVT-AV1 1.4 by itself does not
-        EQ(writer(at(path, "none/av1.mp4"), NAMES("\0\0libsvtav1\0\0"), cfg), AVERROR(ENOENT));
-        int64_t w = writer(at(path, "av1.mp4"), NAMES("\0\0libsvtav1\0\0"), cfg);
+        EQ(writer(at(path, "none/av1.mp4"), NAMES("\0\0libsvtav1\0\0preset=10\nsvtav1-params=lp=1\n"), cfg), AVERROR(ENOENT));
+        int64_t w = writer(at(path, "av1.mp4"), NAMES("\0\0libsvtav1\0\0preset=10\nsvtav1-params=lp=1\n"), cfg);
         CHECK(w > 0);
         EQ(pion_ffmpeg_writer_finish(w), 0);
         EQ(pion_ffmpeg_writer_close(w), 0);

@@ -838,8 +838,8 @@ static void make_mkv(const char *from, const char *to) {
 
 static void test_bsf_refused(void) {
     char v[512], a[512], to[512], t[512];
-    make(at(v, "v.mp4"), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nsc_threshold=1000000000\n\0aac\0"), 1000000);
-    make_tiny(at(a, "h264.mp4"), 0, 5, 0, 12800);
+    make_frames(at(v, "bsf_v.mp4"), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nsc_threshold=1000000000\n\0aac\0"), 1000000, 25);
+    make_tiny(at(a, "h264.mp4"), 0, 2, 0, 12800);
     at(to, "bsf.mkv");
     // Each of these before the output is created.
     SAYS(copy_with(v, to, PION_FFMPEG_COPY_ALL, "v", "h264_mp4toannexb"), PION_FFMPEG_E_BSF_STREAM, "h264_mp4toannexb", "does not take mpeg4");
@@ -967,7 +967,7 @@ static void test_bsf_refused(void) {
     struct rlimit old_limit, small;
     CHECK(getrlimit(RLIMIT_FSIZE, &old_limit) == 0);
     small = old_limit;
-    small.rlim_cur = 20000;
+    small.rlim_cur = 4096;
     signal(SIGXFSZ, SIG_IGN);
     h = remuxer(at(to, "bsf.mkv"), PION_FFMPEG_COPY_ALL);
     EQ(say_filters(h, "v", "dump_extra,setts=ts=TS"), 0);
@@ -980,6 +980,10 @@ static void test_bsf_refused(void) {
     EQ(copy_with(v, to, PION_FFMPEG_COPY_ALL, "v", "dump_extra,setts=ts=TS"), 0); // and again, with room
 #endif
     free(data);
+    unlink(v);
+    unlink(a);
+    unlink(to);
+    unlink(at(t, "damaged.mkv"));
     printf("ok bitstream filters refused (%d of %d damaged files, %d of %d cut off)\n", failed, failed + whole, fewer, cut);
 }
 

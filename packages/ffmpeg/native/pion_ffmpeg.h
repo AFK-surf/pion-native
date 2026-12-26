@@ -498,7 +498,7 @@ int64_t pion_ffmpeg_encode_image(const uint8_t *rgba, int64_t len, int32_t width
 // Frames that came out of a graph with several outputs and were not taken. A call that finds more than that in the
 // others gives E_OUTPUT_FULL; the one that went past it may have added a few.
 #if defined(PION_FFMPEG_TESTING)
-#define PION_FFMPEG_FILTER_HELD_BYTES ((int64_t)32 << 20) // so that a test of it takes seconds, not a minute
+#define PION_FFMPEG_FILTER_HELD_BYTES ((int64_t)16 << 20) // so that a test of it takes seconds, not a minute
 #else
 #define PION_FFMPEG_FILTER_HELD_BYTES ((int64_t)256 << 20)
 #endif

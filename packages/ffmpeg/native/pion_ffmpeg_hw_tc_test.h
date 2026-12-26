@@ -459,8 +459,9 @@ static void test_transcode_hardware(void) {
         at(src_b120, "hw_tc_b120.mp4");
         at(dst_sw_ffv1, "hw_tc_long_sw.mkv");
         at(dst_fb_ffv1, "hw_tc_long_fb.mkv");
-        const char *b_enc = pion_ffmpeg_has_codec("hevc_videotoolbox", 17, 1) ? "hevc_videotoolbox" : venc;
-        const char *b_opts = (strcmp(b_enc, "hevc_videotoolbox") == 0 || strcmp(b_enc, "mpeg4") == 0) ? "g=60\nbf=2" : "g=60";
+        int is_hevc = pion_ffmpeg_has_codec("hevc_videotoolbox", 17, 1);
+        const char *b_enc = is_hevc ? "hevc_videotoolbox" : venc;
+        const char *b_opts = is_hevc || strcmp(venc, "mpeg4") == 0 ? "g=60\nbf=2" : "g=60";
         EQ(hw_tc_make_bars_clip(src_b60, b_enc, 160, 90, 60, PION_FFMPEG_TRANSFER_SDR, b_opts), 0);
         EQ(hw_tc_make_bars_clip(src_b120, b_enc, 160, 90, 120, PION_FFMPEG_TRANSFER_SDR, b_opts), 0);
         int64_t dummy_hw[4] = {0};

@@ -18,7 +18,51 @@ env:
   PION_REV: b0c6c09c006da5fcb7d11fd93f533542337ca038
 
 jobs:
+  main-reuse:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      skip_linux: ${{ steps.reuse.outputs.skip_linux }}
+      skip_macos: ${{ steps.reuse.outputs.skip_macos }}
+      skip_windows: ${{ steps.reuse.outputs.skip_windows }}
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - id: apt
+        run: sh scripts/ci-apt.sh missing
+
+      - id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEB_KEY: ${{ steps.apt.outputs.key }}
+        run: |
+          out=$(mktemp)
+          if GITHUB_OUTPUT="$out" timeout 40s python3 -B scripts/main_reuse.py; then
+            cat "$out" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job main-reuse duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::main-reuse took ${ELAPSED}s (target <= 60s, hard timeout 60s)"
+          fi
+
   linux:
+    needs: main-reuse
+    if: ${{ !cancelled() && (needs.main-reuse.result != 'success' || needs.main-reuse.outputs.skip_linux != 'true') }}
     name: Linux x86_64
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -202,7 +246,8 @@ jobs:
       # Named by the passes and the runs that made them, so a run that adds none saves nothing.
       # Also after a failure or a timeout: the packages that did pass need not run again.
       - name: Name the C suite passes
-        if: always() && github.ref == 'refs/heads/main'
+        if: always() && (github.ref == 'refs/heads/main' || github.event_name == 'pull_request')
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
         run: |
           if [ -n "$(ls -A "$RUNNER_TEMP/c-suite-passed" 2>/dev/null)" ]; then
             echo "C_PASSED_KEY=c-suite-passed-v1-$RUNNER_OS-$(cd "$RUNNER_TEMP/c-suite-passed" && grep -r . . | LC_ALL=C sort | shasum -a 256 | cut -c 1-16)" >> "$GITHUB_ENV"
@@ -221,7 +266,13 @@ jobs:
         if: "always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
         continue-on-error: true
         timeout-minutes: 1
-        run: mkdir -p "$RUNNER_TEMP/c-suite-passed" && tar -cf "$RUNNER_TEMP/passed.tar" -C "$RUNNER_TEMP/c-suite-passed" .
+        env:
+          CAS_KEY: ${{ steps.pion-cache.outputs.cas-key }}
+          GIT_KEY: ${{ steps.pion-cache.outputs.git-key }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/c-suite-passed"
+          tar -cf "$RUNNER_TEMP/passed.tar" -C "$RUNNER_TEMP/c-suite-passed" .
+          printf '%s\n' "$(git rev-parse 'HEAD^{tree}')" "$C_PASSED_KEY" "$CAS_KEY" "$GIT_KEY" > "$RUNNER_TEMP/reuse.txt"
 
       - name: Keep the C suite passes
         if: "always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
@@ -230,7 +281,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: c-suite-passed-pr${{ github.event.pull_request.number }}-${{ runner.os }}
-          path: ${{ runner.temp }}/passed.tar
+          path: |
+            ${{ runner.temp }}/passed.tar
+            ${{ runner.temp }}/reuse.txt
           retention-days: 7
           overwrite: true
 
@@ -265,6 +318,8 @@ jobs:
           fi
 
   macos:
+    needs: main-reuse
+    if: ${{ !cancelled() && (needs.main-reuse.result != 'success' || needs.main-reuse.outputs.skip_macos != 'true') }}
     name: macOS ARM64
     runs-on: macos-15
     timeout-minutes: 3
@@ -415,7 +470,8 @@ jobs:
       # Named by the passes and the runs that made them, so a run that adds none saves nothing.
       # Also after a failure or a timeout: the packages that did pass need not run again.
       - name: Name the C suite passes
-        if: always() && github.ref == 'refs/heads/main'
+        if: always() && (github.ref == 'refs/heads/main' || github.event_name == 'pull_request')
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
         run: |
           if [ -n "$(ls -A "$RUNNER_TEMP/c-suite-passed" 2>/dev/null)" ]; then
             echo "C_PASSED_KEY=c-suite-passed-v1-$RUNNER_OS-$(cd "$RUNNER_TEMP/c-suite-passed" && grep -r . . | LC_ALL=C sort | shasum -a 256 | cut -c 1-16)" >> "$GITHUB_ENV"
@@ -434,7 +490,13 @@ jobs:
         if: "always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
         continue-on-error: true
         timeout-minutes: 1
-        run: mkdir -p "$RUNNER_TEMP/c-suite-passed" && tar -cf "$RUNNER_TEMP/passed.tar" -C "$RUNNER_TEMP/c-suite-passed" .
+        env:
+          CAS_KEY: ${{ steps.pion-cache.outputs.cas-key }}
+          GIT_KEY: ${{ steps.pion-cache.outputs.git-key }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/c-suite-passed"
+          tar -cf "$RUNNER_TEMP/passed.tar" -C "$RUNNER_TEMP/c-suite-passed" .
+          printf '%s\n' "$(git rev-parse 'HEAD^{tree}')" "$C_PASSED_KEY" "$CAS_KEY" "$GIT_KEY" > "$RUNNER_TEMP/reuse.txt"
 
       - name: Keep the C suite passes
         if: "always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
@@ -443,7 +505,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: c-suite-passed-pr${{ github.event.pull_request.number }}-${{ runner.os }}
-          path: ${{ runner.temp }}/passed.tar
+          path: |
+            ${{ runner.temp }}/passed.tar
+            ${{ runner.temp }}/reuse.txt
           retention-days: 7
           overwrite: true
 
@@ -478,6 +542,8 @@ jobs:
           fi
 
   windows:
+    needs: main-reuse
+    if: ${{ !cancelled() && (needs.main-reuse.result != 'success' || needs.main-reuse.outputs.skip_windows != 'true') }}
     name: Windows x86_64
     runs-on: windows-latest
     timeout-minutes: 3
@@ -531,7 +597,8 @@ jobs:
       # Named by the passes and the runs that made them, so a run that adds none saves nothing.
       # Also after a failure or a timeout: the packages that did pass need not run again.
       - name: Name the C suite passes
-        if: always() && github.ref == 'refs/heads/main'
+        if: always() && (github.ref == 'refs/heads/main' || github.event_name == 'pull_request')
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
         run: |
           PASSED=$(cygpath -u "$RUNNER_TEMP/c-suite-passed")
           if [ -n "$(ls -A "$PASSED" 2>/dev/null)" ]; then
@@ -556,6 +623,7 @@ jobs:
           TAR_OUT=$(cygpath -u "$RUNNER_TEMP/passed.tar")
           mkdir -p "$PASSED"
           /usr/bin/tar -cf "$TAR_OUT" -C "$PASSED" .
+          printf '%s\n' "$(git rev-parse 'HEAD^{tree}')" "$C_PASSED_KEY" "" "" > "$(dirname "$TAR_OUT")/reuse.txt"
 
       - name: Keep the C suite passes
         if: "always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
@@ -564,7 +632,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: c-suite-passed-pr${{ github.event.pull_request.number }}-${{ runner.os }}
-          path: ${{ runner.temp }}/passed.tar
+          path: |
+            ${{ runner.temp }}/passed.tar
+            ${{ runner.temp }}/reuse.txt
           retention-days: 7
           overwrite: true
 

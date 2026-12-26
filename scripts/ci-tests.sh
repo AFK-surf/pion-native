@@ -360,6 +360,7 @@ start fmt check_fmt
 start check check
 start docs "$PIONC" run packages/aio/e2e/docs # aio, audio_out, whisper and the packages of FFmpeg: only text, so no FFmpeg is needed
 start release_tags check_release_tags
+start main_reuse python3 -B scripts/test_main_reuse.py
 start web run_web
 start test test_rest
 start aio run_aio

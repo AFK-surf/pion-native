@@ -8317,6 +8317,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_packets_test.h"
 #include "pion_ffmpeg_av1_test.h"
 #include "pion_ffmpeg_transcode_test.h"
+#include "pion_ffmpeg_why_test.h"
 
 static void test_encoders(void) {
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
@@ -8787,6 +8788,8 @@ static const test_t TESTS[] = {
     {test_transcode_ahead, "transcode ahead", 0},
     {test_transcode_along, "transcode along", 0},
     {test_copied_shape, "transcode shape", 0},
+    {test_why, "why", 0},
+    {test_why_broken, "why broken", 0},
 };
 
 // `pion_ffmpeg_test` runs all tests. Several `pion_ffmpeg_test <empty directory>` side by side run each of them once.
@@ -8803,7 +8806,9 @@ int main(int argc, char **argv) {
     void *theirs = dlsym(RTLD_DEFAULT, "pthread_create"); // what the libraries call
     CHECK(memcmp(&mine, &theirs, sizeof(mine)) == 0);
 #endif
-    pion_ffmpeg_set_log_level(getenv("PION_FFMPEG_TEST_LOG") != NULL ? 32 : -8);
+    if (getenv("PION_FFMPEG_TEST_LOG") != NULL) { // else it is quiet by itself (`test_why`)
+        pion_ffmpeg_set_log_level(32);
+    }
     run_tests(TESTS, (int)(sizeof(TESTS) / sizeof(TESTS[0])), argc > 1 ? argv[1] : NULL);
     static const char *const made[] = {"a.mkv", "b.mp4", "c.ts", "t.mkv", "s.wav", "v.mp4", "w.mkv", "x.mp4", "s.m4a",
                                        "m.ts", "m.mkv", "m.mp4", "n.mp4", "n.mkv", "n.ts", "wrap.ts", "wrap.mp4",

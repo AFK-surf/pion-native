@@ -954,10 +954,12 @@ static void hush(void) {
     g_log = open(at(name, "log"), O_CREAT | O_RDWR | O_TRUNC, 0600);
     CHECK(g_stderr >= 0 && g_log >= 0 && dup2(g_log, 2) == 2);
     unlink(name);
+    pion_ffmpeg_set_log_level(16); // by itself nothing is printed
 }
 
 static void speak(char *log, size_t cap) {
     fflush(stderr);
+    pion_ffmpeg_set_log_level(-8);
     CHECK(dup2(g_stderr, 2) == 2);
     close(g_stderr);
     ssize_t n = pread(g_log, log, cap - 1, 0);

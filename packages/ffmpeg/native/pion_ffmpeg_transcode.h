@@ -210,8 +210,10 @@ typedef struct transcode {
     int copying;      // so many streams of outputs still get packets
     int64_t paced_us; // how far the slowest encoder is
     int32_t lost;     // why the reading thread gave up
+    why_t lost_why;   // what it knows of that
     int damage;       // a decoder refused a packet, and no step has said so yet
     int filter_ended; // nothing comes behind the items; `status` says why
+    why_t why;        // what the filtering thread knows of `status`, for the thread that calls `step`
     int32_t status;
     volatile uint64_t quit, stopped, closed;
     int running;
@@ -723,6 +725,7 @@ static void read_thread(transcode_t *t) {
             int one = read_one(t, source, NULL);
             pion_ffmpeg_lock(&t->lock);
             t->lost = one < 0 ? status_of(one) : 0;
+            t->lost_why = t_why;
             pion_ffmpeg_cond_broadcast(&t->cond);
             continue;
         }
@@ -748,6 +751,7 @@ static void read_thread(transcode_t *t) {
             s->end_tick = s->tick;
         } else if (rc < 0 && !s->over) {
             t->lost = status_of(rc);
+            t->lost_why = t_why;
         } else if (rc < 0) { // it broke where nobody looks any more
             s->ended = 1;
         }
@@ -784,6 +788,7 @@ static int32_t wait_frame(transcode_t *t, int i, AVFrame **f) {
         pion_ffmpeg_cond_broadcast(&t->cond); // there is room
     } else {
         st = s->ended ? 0 : t->lost;
+        t_why = t->lost_why;
     }
     pion_ffmpeg_unlock(&t->lock);
     return st;
@@ -1560,7 +1565,7 @@ static int32_t filter_round(transcode_t *t, AVFrame *f) {
     for (int i = 0; i < t->n_graphs; i++) {
         tc_graph_t *g = &t->graphs[i];
         while (!g->over && !g->waits && !g->endless && g->graph != NULL) {
-            int rc = avfilter_graph_request_oldest(g->graph);
+            int rc = WHY(avfilter_graph_request_oldest(g->graph));
             if (rc < 0 && rc != AVERROR(EAGAIN) && rc != AVERROR_EOF) {
                 return status_of(rc);
             }
@@ -1586,7 +1591,7 @@ static int32_t filter_round(transcode_t *t, AVFrame *f) {
         return 0;
     }
     if (next->endless && next->graph != NULL && !next->waits) {
-        int rc = avfilter_graph_request_oldest(next->graph);
+        int rc = WHY(avfilter_graph_request_oldest(next->graph));
         if (rc < 0 && rc != AVERROR(EAGAIN) && rc != AVERROR_EOF) {
             return status_of(rc);
         }
@@ -1616,6 +1621,7 @@ static void filter_thread(transcode_t *t) {
     pion_ffmpeg_lock(&t->lock);
     t->filter_ended = 1;
     t->status = st == 1 ? AVERROR_EXIT : st; // 1: somebody ended it before its time
+    t->why = t_why;
     pion_ffmpeg_cond_broadcast(&t->cond);
     pion_ffmpeg_unlock(&t->lock);
 }
@@ -1652,7 +1658,7 @@ static int32_t tc_write(tc_output_t *o, tc_lane_t *l, AVPacket *pkt) {
     }
     int rc = w->n_subtitles > 0 && pkt->dts != AV_NOPTS_VALUE ? write_cues(w, near_us(pkt->dts, l->e.st->time_base)) : 0;
     rc = rc >= 0 && l->copied ? headers_in_band(w->fmt->oformat, l->e.st, pkt) : rc;
-    rc = rc < 0 ? rc : av_interleaved_write_frame(w->fmt, pkt);
+    rc = rc < 0 ? rc : WHY(av_interleaved_write_frame(w->fmt, pkt));
     return rc < 0 ? status_of(rc) : 0;
 }
 
@@ -1939,7 +1945,7 @@ static int32_t begin_output(tc_output_t *o) {
     int later = is_mov(w->fmt->oformat) && w->outlet == NULL && o->cfg[PION_FFMPEG_WCFG_INDEX_FIRST] == 0 && o->names[strlen(o->names) + 1] == 0;
     o->chapters = w->fmt->nb_chapters;
     w->fmt->nb_chapters = later ? 0 : o->chapters;
-    rc = rc < 0 ? rc : avformat_write_header(w->fmt, NULL);
+    rc = rc < 0 ? rc : WHY(avformat_write_header(w->fmt, NULL));
     w->fmt->nb_chapters = o->chapters;
     if (rc >= 0 && w->cover != NULL) {
         rc = write_cover(w->fmt, (int)w->fmt->nb_streams - 1, w->cover);
@@ -2148,7 +2154,7 @@ static int32_t finish_output(transcode_t *t, tc_output_t *o) {
         return rc < 0 ? status_of(rc) : 0;
     }
     int rc = w->n_subtitles > 0 ? write_cues(w, INT64_MAX) : 0;
-    rc = rc < 0 ? rc : av_write_trailer(w->fmt);
+    rc = rc < 0 ? rc : WHY(av_write_trailer(w->fmt));
     rc = rc >= 0 && tc_is_closed(t) ? AVERROR_EXIT : rc;
     int64_t size = w->outlet != NULL ? avio_tell(w->fmt->pb) : avio_size(w->fmt->pb);
     o->bytes = FFMAX(size, 0);
@@ -2319,6 +2325,9 @@ static int32_t tc_step_one(transcode_t *t, int64_t until) {
         pion_ffmpeg_cond_broadcast(&t->cond);
     } else {
         st = !is_all_there(t) ? AVERROR(EAGAIN) : t->status != 0 ? t->status : t->copying > 0 ? t->lost : 0;
+        if (is_all_there(t)) {
+            t_why = t->status != 0 ? t->why : t->lost_why;
+        }
     }
     copies = t->copying > 0;
     pion_ffmpeg_unlock(&t->lock);
@@ -2715,8 +2724,8 @@ static int32_t prepare_lane(tc_lane_t *l, const char *name, const char *options,
         st = rc < 0 ? status_of(rc) : 0;
     }
     if (st == 0) {
-        int rc = av_opt_set_dict2(c, &dict, AV_OPT_SEARCH_CHILDREN);
-        st = rc < 0 ? status_of(rc) : av_dict_count(dict) != 0 ? PION_FFMPEG_E_BAD_OPTION : 0;
+        int rc = WHY(av_opt_set_dict2(c, &dict, AV_OPT_SEARCH_CHILDREN));
+        st = rc < 0 ? status_of(rc) : av_dict_count(dict) != 0 ? unknown_option(l->codec->name, dict) : 0;
     }
     av_dict_free(&dict);
     if (bits > 0) {

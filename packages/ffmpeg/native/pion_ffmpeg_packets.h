@@ -374,7 +374,7 @@ int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8
             } else if (stream >= 0 && r->fmt->streams[stream]->time_base.num > 0) {
                 // Seek directly on the requested non-video stream so containers like FLV do not
                 // seek on an earlier-ending default video stream (works across FFmpeg 5.1..9.1).
-                r->cut = r->half = r->lacks = 0;
+                forget_end(r);
                 int64_t s_ts = av_rescale_q(target, AV_TIME_BASE_Q, r->fmt->streams[stream]->time_base);
                 s_rc = avformat_seek_file(r->fmt, stream, INT64_MIN, s_ts, s_ts, 0);
             } else {

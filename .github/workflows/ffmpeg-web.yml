@@ -13,6 +13,7 @@ on:
       - "packages/ffmpeg/native/pion_ffmpeg.c"
       - "packages/ffmpeg/native/*.h"
       - ".github/workflows/ffmpeg-web.yml"
+      - "scripts/ci-apt.sh"
       - "scripts/web-check/**"
       - "!packages/ffmpeg/native/*_test.h"
       - "!packages/ffmpeg/native/pion_ffmpeg_fake.h"
@@ -23,6 +24,7 @@ on:
       - "packages/ffmpeg/native/pion_ffmpeg.c"
       - "packages/ffmpeg/native/*.h"
       - ".github/workflows/ffmpeg-web.yml"
+      - "scripts/ci-apt.sh"
       - "scripts/web-check/**"
       - "!packages/ffmpeg/native/*_test.h"
       - "!packages/ffmpeg/native/pion_ffmpeg_fake.h"
@@ -129,10 +131,25 @@ jobs:
         with:
           name: ffmpeg-web-libs
 
+      - name: Name missing ffmpeg package
+        id: apt
+        run: sh scripts/ci-apt.sh missing ffmpeg
+
+      - name: Restore ffmpeg package cache
+        id: debs
+        if: steps.apt.outputs.packages != ''
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/debs
+          key: ${{ steps.apt.outputs.key }}
+
       - name: Build the package
+        env:
+          PACKAGES: ${{ steps.apt.outputs.packages }}
         run: |
           set -euo pipefail
-          (sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends ffmpeg) >apt.log 2>&1 &
+          ( [ -z "$PACKAGES" ] || sh "$GITHUB_WORKSPACE/scripts/ci-apt.sh" install "$RUNNER_TEMP/debs" "$PACKAGES" ) >"$RUNNER_TEMP/apt.log" 2>&1 </dev/null &
+          apt_pid=$!
           mkdir packages/ffmpeg/web/build
           tar xzf libs.tar.gz -C packages/ffmpeg/web/build
           cd packages/ffmpeg/web
@@ -140,9 +157,17 @@ jobs:
           sh build.sh link
           python3 pack.py "$GITHUB_WORKSPACE/release"
           cat "$GITHUB_WORKSPACE/release/SHA256SUMS"
-          wait $! || { cat "$GITHUB_WORKSPACE/apt.log"; exit 1; }
+          wait "$apt_pid" || { cat "$RUNNER_TEMP/apt.log"; exit 1; }
+          grep -E '^(apt-get|dpkg|apt:|installed from)' "$RUNNER_TEMP/apt.log" || true
           mkdir "$GITHUB_WORKSPACE/film"
           ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:r=25:d=3 -f lavfi -i sine=d=3:r=48000 -c:v libx264 -pix_fmt yuv420p -c:a aac "$GITHUB_WORKSPACE/film/film.mp4"
+
+      - name: Save ffmpeg package cache
+        if: github.ref == 'refs/heads/main' && steps.apt.outputs.packages != '' && steps.debs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/debs
+          key: ${{ steps.apt.outputs.key }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -232,12 +257,27 @@ jobs:
           name: ffmpeg-web
           path: got
 
+      - name: Name missing ffmpeg package
+        id: apt
+        run: sh scripts/ci-apt.sh missing ffmpeg
+
+      - name: Restore ffmpeg package cache
+        id: debs
+        if: steps.apt.outputs.packages != ''
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/debs
+          key: ${{ steps.apt.outputs.key }}
+
       - name: Run patch.test.mjs and colours.test.mjs
+        env:
+          PACKAGES: ${{ steps.apt.outputs.packages }}
         run: |
           set -euo pipefail
           APT_T0=$(date +%s)
-          (sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends ffmpeg) >"$RUNNER_TEMP/apt.log" 2>&1 || { cat "$RUNNER_TEMP/apt.log"; exit 1; }
-          echo "apt-get ffmpeg done in $(( $(date +%s) - APT_T0 ))s"
+          ( [ -z "$PACKAGES" ] || sh "$GITHUB_WORKSPACE/scripts/ci-apt.sh" install "$RUNNER_TEMP/debs" "$PACKAGES" ) >"$RUNNER_TEMP/apt.log" 2>&1 || { cat "$RUNNER_TEMP/apt.log"; exit 1; }
+          grep -E '^(apt-get|dpkg|apt:|installed from)' "$RUNNER_TEMP/apt.log" || true
+          echo "ci-apt ffmpeg done in $(( $(date +%s) - APT_T0 ))s"
           tar xzf got/ffmpeg-web-*.tgz -C packages/ffmpeg/web --strip-components=1 package/dist
           mkdir -p "$RUNNER_TEMP/run"
           CHROME=google-chrome node scripts/web-check/run.mjs "$(git rev-parse --short HEAD)" "$JOB_START_EPOCH" packages/ffmpeg/web "$RUNNER_TEMP/run" patch:3 colours

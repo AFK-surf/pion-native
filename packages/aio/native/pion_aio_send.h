@@ -404,7 +404,7 @@ static AWAY int32_t send_behind(slot *s, task *t, const uint8_t *p, int32_t len,
   int thread = 1;
 #ifdef FIBERS
   if (t_sched) {
-    if (!deadline) fiber_turn(); /* it may go round without waiting */
+    if (!deadline) fiber_turn_amid(); /* it may go round without waiting */
     me.f = t_sched->cur;
     thread = 0;
   }

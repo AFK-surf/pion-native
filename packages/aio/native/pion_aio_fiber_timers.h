@@ -62,9 +62,14 @@ void pion_aio_test_late(int64_t ns) { atomic_store(&g_late, ns ? ns : LATE); }
 #else
 #define TOO_LATE() LATE
 #endif
-static fiber *timer_over(const sched *s, int64_t now, int left) {
+/* With crews all of them may: they go on in the short line, and the others have their turns in between. Whoever comes from here is
+ * no longer in there, and has waited since its time was over. */
+static fiber *timer_due(sched *s, int left) {
   fiber *f = s->timers;
-  return f && f->lim.until <= (left > 0 ? now : now - TOO_LATE()) ? f : NULL;
+  if (!f || f->lim.until > (left > 0 || s->crewed ? s->now : s->now - TOO_LATE())) return NULL;
+  if (s->crewed) f->over_at = f->lim.until;
+  timer_off(s, f);
+  return f;
 }
 /* How long the thread may sleep, which wants to for `wait` at most: never a year at once, since the kernel adds that to the
  * time it is and gets below 0; who asked asks again. */

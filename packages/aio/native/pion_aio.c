@@ -89,11 +89,12 @@ enum { K_IO = 1, K_TASK, K_LISTENER, K_CONN, K_FILE, K_BATCH, K_UDP };
 typedef struct {
   _Alignas(SLOT_SIZE) _Atomic uint64_t state;
   _Atomic int64_t owner; /* handle of the Io it belongs to */
-  _Atomic int32_t kind;
   int32_t fd, next_free, at; /* at: which slot this is */
+  _Atomic int32_t has;       /* an Io: so many things open that its `shutdown` closes, so 0 in the end; changed under the table's lock */
+  _Atomic uint8_t kind;
   uint8_t direct, six, over; /* six: an IPv6 listener; over: an Io that takes no new handles, under the table's lock */
   uint8_t asked;             /* a listener: see `turn_wait` */
-  _Atomic int32_t has;       /* an Io: so many things open that its `shutdown` closes, so 0 in the end; changed under the table's lock */
+  uint8_t ours;              /* a connection that this side opened: what comes there is an answer */
   void *p; /* an io, task, batch or fake object */
   struct sending *first;     /* of a connection: those that wait to send, see `pion_aio_send.h` */
   _Atomic int32_t line;      /* and whether one does */
@@ -192,7 +193,7 @@ static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned p
     else s->at = g_used++; /* once: `shutdown` reads it without the lock */
     s->fd = fd;
     s->p = p;
-    s->direct = s->six = s->over = s->asked = 0;
+    s->direct = s->six = s->over = s->asked = s->ours = 0;
     s->first = NULL;
     atomic_store(&s->line, 0);
     if (is_thing(kind)) atomic_fetch_add(&io->has, 1);
@@ -367,7 +368,9 @@ static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64
 #endif
 static int32_t fiber_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at);
 static void fiber_turn(void);
-static void fiber_door(void);
+static void door_open(void), door_shut(void);
+static void fiber_turn_amid(void);
+static int in_crowd(void);
 static int waits_linked(void);
 static int32_t turn_wait(slot *s, task *t, int64_t deadline);
 static void turn_over(slot *s);
@@ -779,11 +782,12 @@ static int64_t accept_next(slot *s, task *t, int64_t deadline, int *mine) {
 static int64_t do_accept(slot *s, task *t, int64_t deadline) {
   int mine = 0;
 #ifdef FIBERS
-  if (t_sched) fiber_door();
+  if (t_sched) door_open();
 #endif
   int64_t r = accept_next(s, t, deadline, &mine);
 #ifdef FIBERS
   if (mine) turn_over(s); /* whatever came of it: the next one looks for itself */
+  if (t_sched) door_shut();
 #endif
   return r;
 }
@@ -819,7 +823,7 @@ static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t 
 #ifndef __APPLE__
   if (t_sched && deadline) return fiber_send(s, t, p, len, deadline, done);
 #endif
-  if (t_sched) fiber_turn();
+  if (t_sched) fiber_turn_amid();
 #endif
   for (*done = 0; *done < len;) {
     if (take_cancel(t)) return CANCELED;
@@ -853,6 +857,7 @@ static int64_t do_connect(int64_t io, task *t, const struct sockaddr_storage *a,
   int64_t h = slot_new(K_CONN, io, fd, NULL, 1);
   if (h < 0) { close(fd); return h; }
   s = slot_at(h);
+  s->ours = 1;
   if (connect(fd, (const struct sockaddr *)a, len)) {
     e = errno == EINPROGRESS || errno == EINTR ? wait_fd(fd, POLLOUT, s, NULL, t, deadline) : -errno;
     if (!e) e = connect_result(fd);
@@ -3163,14 +3168,17 @@ void pion_aio_task_cancel(int64_t h) {
 }
 static task *task_in(int64_t io) { return t_task && t_task->io->self == io ? t_task : NULL; }
 
-int32_t pion_aio_check(int64_t h) {
-#ifdef FIBERS
-  if (t_sched) fiber_turn();
-#endif
+static int32_t may_go_on(int64_t h) {
   slot *s = pin(h, K_IO);
   int32_t r = !s ? CLOSED : take_cancel(task_in(h)) ? CANCELED : atomic_load(&((io_t *)s->p)->closing) ? CLOSED : 0;
   if (s) unpin(s);
   return r;
+}
+int32_t pion_aio_check(int64_t h) {
+#ifdef FIBERS
+  if (t_sched) fiber_turn();
+#endif
+  return may_go_on(h);
 }
 /* Before a wait of Pion's own that a cancel should end: how many ms to wait at most until the next look, or why not at
  * all. The channel's call has to come right behind (see `soft_begin`). */
@@ -3183,7 +3191,13 @@ int64_t pion_aio_doze(int64_t h) {
 #endif
 }
 int32_t pion_aio_sleep(int64_t h, int64_t ms) {
-  int32_t r = pion_aio_check(h);
+#ifdef FIBERS
+  /* First the others that were started begin too: all of them then sleep until about the same time, and the thread wakes up for
+   * them once. One of a crowd that has long begun sleeps at once, since each turn is one more in line. */
+  if (t_sched && ms <= 0) fiber_turn();
+  else if (t_sched && !in_crowd()) fiber_turn_amid();
+#endif
+  int32_t r = may_go_on(h);
   if (r || ms <= 0) return r;
   slot *s = pin(h, K_IO);
   if (!s) return CLOSED;

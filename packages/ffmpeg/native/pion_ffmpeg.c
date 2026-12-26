@@ -941,11 +941,6 @@ typedef struct decoder {
 #endif
 } decoder_t;
 
-// How a picture as it is stored becomes one as it is shown: rows become columns first, then it is mirrored.
-typedef struct turn {
-    int swap, flip_x, flip_y;
-} turn_t;
-
 // ---------------------------------------------------------------------------------------------
 // Feeds: an input that the caller fetches
 // ---------------------------------------------------------------------------------------------
@@ -4401,6 +4396,7 @@ static void turn_picture(const uint8_t *from, int w, int h, turn_t turn, uint8_t
 typedef struct {
     AVFrame *frame;
     rgba_t *rgba; // lent by the reader
+    turn_t turn;
     int64_t owner; // its handle
     int64_t made;
 } late_t;
@@ -4421,6 +4417,7 @@ static late_t *late_new(reader_t *r) {
         return NULL;
     }
     l->rgba = r->rgba;
+    l->turn = r->turn;
     l->made = r->rgba_made;
     r->rgba = NULL;
     return l;
@@ -4435,15 +4432,14 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
     if (size > INT32_MAX) {
         return PION_FFMPEG_E_LIMIT;
     }
-    int turns = r->turn.swap || r->turn.flip_x || r->turn.flip_y;
-    late_t *late = r->may_be_late && r->rgba != NULL && !turns ? late_new(r) : NULL;
+    info[0] = PION_FFMPEG_KIND_VIDEO;
+    info[1] = pts;
+    info[2] = dur;
+    info[3] = r->turn.swap ? r->sws_h : r->sws_w;
+    info[4] = r->turn.swap ? r->sws_w : r->sws_h;
+    late_t *late = r->may_be_late && r->rgba != NULL ? late_new(r) : NULL;
     if (late != NULL) {
         *out = (uint8_t *)late;
-        info[0] = PION_FFMPEG_KIND_VIDEO;
-        info[1] = pts;
-        info[2] = dur;
-        info[3] = r->sws_w;
-        info[4] = r->sws_h;
         info[5] = 1;
         return size;
     }
@@ -4455,7 +4451,7 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
     const uint8_t *const *data = (const uint8_t *const *)r->frame->data;
     int rc;
     if (r->rgba != NULL) {
-        rc = rgba_convert(r->rgba, data, r->frame->linesize, r->frame->height, rgba);
+        rc = rgba_convert(r->rgba, data, r->frame->linesize, r->frame->height, r->turn, rgba);
     } else {
         uint8_t *planes[4] = {rgba, NULL, NULL, NULL};
         int strides[4] = {row, 0, 0, 0};
@@ -4477,7 +4473,7 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
         uint8_t *half = realloc(rgba, (size_t)size);
         rgba = half == NULL ? rgba : half;
     }
-    if (turns) {
+    if (r->rgba == NULL && (r->turn.swap || r->turn.flip_x || r->turn.flip_y)) {
         uint8_t *turned = malloc((size_t)size);
         if (turned == NULL) {
             free(rgba);
@@ -4488,11 +4484,6 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
         rgba = turned;
     }
     *out = rgba;
-    info[0] = PION_FFMPEG_KIND_VIDEO;
-    info[1] = pts;
-    info[2] = dur;
-    info[3] = r->turn.swap ? r->sws_h : r->sws_w;
-    info[4] = r->turn.swap ? r->sws_w : r->sws_h;
     return size;
 }
 
@@ -4904,7 +4895,8 @@ int32_t pion_ffmpeg_reader_picture(int64_t h, uint8_t *picture, uint8_t *to, int
     int rc = PION_FFMPEG_E_BAD_ARG;
     if (to != NULL && len == (int64_t)l->rgba->w * l->rgba->h * 4) {
         ask_for_large_pages(to, (size_t)len);
-        rc = rgba_convert(l->rgba, (const uint8_t *const *)l->frame->data, l->frame->linesize, l->frame->height, to);
+        const uint8_t *const *data = (const uint8_t *const *)l->frame->data;
+        rc = rgba_convert(l->rgba, data, l->frame->linesize, l->frame->height, l->turn, to);
     }
     av_frame_free(&l->frame); // the decoder may use its memory again
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);

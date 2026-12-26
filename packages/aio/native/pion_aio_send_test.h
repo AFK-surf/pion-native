@@ -31,7 +31,7 @@ static uint8_t *s_part(int who, int nth, int32_t len) {
 }
 #define EVER INT64_MAX
 typedef struct {
-  int fd;
+  int fd, from;            /* `from`: the end that sends to it */
   pthread_t t;
   unsigned moods;          /* 0: it reads what there is. Else in pieces, with pauses */
   _Atomic int64_t reads;   /* so many bytes, and the next ones only when this grows */
@@ -92,9 +92,10 @@ static int64_t s_pair(int64_t io, int64_t l, other_side *o, unsigned moods) {
   memset(o, 0, sizeof *o);
   o->moods = moods;
   c = pair(io, l, &o->fd);
+  o->from = pion_aio_test_fd(c);
   /* Most of what goes out has to wait. Not so on the other side: with less room there than one packet of loopback has Linux
    * waits 200 ms before it sends the next. */
-  CHECK(!setsockopt(pion_aio_test_fd(c), SOL_SOCKET, SO_SNDBUF, (void *)&small, sizeof small));
+  CHECK(!setsockopt(o->from, SOL_SOCKET, SO_SNDBUF, (void *)&small, sizeof small));
   CHECK(!pthread_create(&o->t, NULL, reads_parts, o));
   return c;
 }
@@ -203,11 +204,16 @@ static void s_line_ends(a_line *w) {
 }
 
 /* When the first one is through it may have used up all the room: for a call that is to take what it is given, the others wait
- * here until the other side has read that. */
+ * here until there is some again. That the other side has read everything does not make any: this end has to hear of it first,
+ * which takes loopback a moment. */
 static other_side *_Atomic g_empties;
 static int64_t with_room(int32_t at, int64_t n) {
   other_side *o = atomic_load(&g_empties);
-  while (at == 1 && o && o->bytes < HUGE_PART) nap(0);
+  if (at != 1 || !o) return n;
+  while (o->bytes < HUGE_PART) nap(0);
+#ifndef _WIN32 /* there a call takes whatever it is given as long as there is any room */
+  IS(poll(&(struct pollfd){.fd = o->from, .events = POLLOUT}, 1, 5000), 1);
+#endif
   return n;
 }
 /* All that wait go out in one call, in the order in which they came. */

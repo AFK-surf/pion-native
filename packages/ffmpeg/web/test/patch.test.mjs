@@ -577,7 +577,7 @@ test('MP4 A/V file-order interleaving stays <= 2 s across long mid & trailing di
   assert.ok(musicSkew <= 2.0, `mid 30s dirty span COPY.PICTURES A/V skew ${musicSkew.toFixed(3)}s > 2.0s`);
 });
 
-test('8-bit unrecognized color matrix (BT.2020 matrix=9) refuses patch with because=changed', async () => {
+test('8-bit unrecognized color matrix (BT.2020 matrix=9) refuses patch and preserves base refusal', async () => {
   await ffmpeg(
     '-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=${FPS}:d=12`,
     '-f', 'lavfi', '-i', 'aevalsrc=0.3*sin(2*PI*t*440):s=48000:d=12',
@@ -597,7 +597,7 @@ test('8-bit unrecognized color matrix (BT.2020 matrix=9) refuses patch with beca
     }
   });
   assert.equal(res.planCopy.possible, false, `BT.2020 8-bit must refuse patch, got ${JSON.stringify(res)}`);
-  assert.equal(res.planCopy.because, 'changed', `BT.2020 8-bit refusal reason, got ${JSON.stringify(res)}`);
+  assert.equal(res.planCopy.because, 'overlays', `BT.2020 8-bit refusal reason, got ${JSON.stringify(res)}`);
 });
 
 test('sub-frame overlay bounds align to frame grid without duplicating boundary frames', async () => {
@@ -1277,3 +1277,113 @@ for (const [what, { edit, options = {}, anew, copied }] of Object.entries(ZOOMED
     }
   });
 }
+
+test('split-without-delete (1): copy window ending at mid-GOP split with another window after patches without fallback', async () => {
+  const splitOverlay = await runSingle(
+    'clip-a.mp4',
+    { parts: [{ startUs: 0, endUs: 4_600_000 }, { startUs: 4_600_000, endUs: 12 * S }] },
+    { overlaySpecs: [{ color: '#dd3344', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 4_600_000, untilUs: 7 * S }] },
+  );
+  assert.deepEqual([splitOverlay.copied, splitOverlay.patch, splitOverlay.fellBack], [true, true, null], `split+overlay: ${JSON.stringify(splitOverlay)}`);
+  assert.equal((await rawFrames(splitOverlay.path)).length, 300);
+
+  const splitColour = await runSingle(
+    'clip-a.mp4',
+    {
+      parts: [
+        { startUs: 0, endUs: 4_600_000 },
+        { startUs: 4_600_000, endUs: 7 * S, brightness: 0.2 },
+        { startUs: 7 * S, endUs: 12 * S },
+      ],
+    },
+  );
+  assert.deepEqual([splitColour.copied, splitColour.patch, splitColour.fellBack], [true, true, null], `split+colour: ${JSON.stringify(splitColour)}`);
+  assert.equal((await rawFrames(splitColour.path)).length, 300);
+});
+
+let bframeReady = false;
+async function ensureBframeClip() {
+  if (!bframeReady) {
+    await ffmpeg(
+      '-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=${FPS}:d=12`,
+      '-f', 'lavfi', '-i', 'aevalsrc=0.25*sin(2*PI*t*440):s=48000:d=12',
+      '-vf', 'format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '22', '-g', '50', '-keyint_min', '50', '-sc_threshold', '0',
+      '-bf', '2', '-b_strategy', '0',
+      '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+      '-c:a', 'aac', '-b:a', '128k', '-shortest', at('bframes-split-tail.mp4'),
+    );
+    bframeReady = true;
+  }
+}
+
+test('split-without-delete (2): last copy window ending in previous part (tail_patch_signaled) with another part after patches without fallback', async () => {
+  await ensureBframeClip();
+  // Last copy window [0, 7.0s) signals tail_patch_signaled in part 0 (end_us = 6.985s) when P177 (dts=6.96s, pts=7.08s) arrives,
+  // while part 1 starts at 6.985s < 7.0s and carries the trailing edit [7.0s, 12.0s).
+  const tailEnded = await runSingle(
+    'bframes-split-tail.mp4',
+    { parts: [{ startUs: 0, endUs: 6_985_000 }, { startUs: 6_985_000, endUs: 12 * S }] },
+    { overlaySpecs: [{ color: '#22aa66', x: 0.2, y: 0.2, width: 0.3, height: 0.2, fromUs: 7 * S, untilUs: 12 * S }] },
+  );
+  assert.deepEqual([tailEnded.copied, tailEnded.patch, tailEnded.fellBack], [true, true, null], `tail-ended-in-prev-part: ${JSON.stringify(tailEnded)}`);
+  const { stderr: tailErr } = await ffmpeg('-xerror', '-i', tailEnded.path, '-f', 'null', '-');
+  assert.equal(tailErr.toString(), '', `tail-ended output had ffmpeg errors: ${tailErr.toString()}`);
+  assert.equal((await rawFrames(tailEnded.path)).length, 300);
+});
+
+test('split-without-delete (3): B-frame clip with overlay from split cut to end patches without fallback', async () => {
+  await ensureBframeClip();
+  // Split at 6.985s (between P174 @ 6.96s and B175 @ 7.00s): overlay starting right at the split rounds up to 7.00s,
+  // so part 0 decodes P177 (dts=6.96s, pts=7.08s >= end_cut=6.98s) and signals tail_patch_signaled before part 1 starts at 6.985s < 7.00s.
+  const bframeTail = await runSingle(
+    'bframes-split-tail.mp4',
+    { parts: [{ startUs: 0, endUs: 6_985_000 }, { startUs: 6_985_000, endUs: 12 * S }] },
+    { overlaySpecs: [{ color: '#3366ee', x: 0.15, y: 0.15, width: 0.3, height: 0.2, fromUs: 6_985_000, untilUs: 12 * S }] },
+  );
+  assert.deepEqual([bframeTail.copied, bframeTail.patch, bframeTail.fellBack], [true, true, null], `bframe-split-tail: ${JSON.stringify(bframeTail)}`);
+  assert.equal((await rawFrames(bframeTail.path)).length, 300);
+});
+
+test('mirrored display matrix: upright rotation flips 90/270, refuses patch, and refuses copy join with unmirrored', async () => {
+  await ffmpeg('-display_rotation', '90', '-display_hflip', '-i', at('clip-a.mp4'), '-c', 'copy', at('mirrored-90.mp4'));
+  await ffmpeg('-display_rotation', '0', '-display_hflip', '-i', at('clip-a.mp4'), '-c', 'copy', at('mirrored-0.mp4'));
+  const res = await page.run(async () => {
+    const m90 = await engine.open(await bytes('mirrored-90.mp4'));
+    const m0 = await engine.open(await bytes('mirrored-0.mp4'));
+    const plain = await engine.open(await bytes('clip-a.mp4'));
+    try {
+      const s90 = m90.info.streams[m90.info.video];
+      const s0 = m0.info.streams[m0.info.video];
+      const ov = [{ image: await makeBadge('#cc2222'), x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 0, untilUs: 2e6 }];
+      const p0 = await m0.plan({}, { overlays: ov });
+      const joined = engine.join({ 1: plain, 2: m0 });
+      try {
+        const pj = await joined.plan({
+          parts: [
+            { file: 1, startUs: 0, endUs: 4e6 },
+            { file: 2, startUs: 0, endUs: 4e6 },
+          ],
+        });
+        return {
+          s90: { rotation: s90.rotation, mirrored: s90.mirrored },
+          s0: { rotation: s0.rotation, mirrored: s0.mirrored },
+          p0: p0.copy,
+          pj: pj.copy,
+        };
+      } finally {
+        await joined.close();
+      }
+    } finally {
+      await plain.close();
+      await m0.close();
+      await m90.close();
+    }
+  });
+  assert.deepEqual(res.s90, { rotation: 270, mirrored: true }, `mirrored-90 info: ${JSON.stringify(res.s90)}`);
+  assert.deepEqual(res.s0, { rotation: 0, mirrored: true }, `mirrored-0 info: ${JSON.stringify(res.s0)}`);
+  assert.equal(res.p0.possible, false, `mirrored-0 must refuse patch: ${JSON.stringify(res.p0)}`);
+  assert.equal(res.p0.because, 'overlays', `mirrored-0 preserves base refusal: ${JSON.stringify(res.p0)}`);
+  assert.equal(res.pj.possible, false, `mixed mirrored join must refuse copy: ${JSON.stringify(res.pj)}`);
+  assert.equal(res.pj.because, 'changed', `mixed mirrored join refusal reason: ${JSON.stringify(res.pj)}`);
+});

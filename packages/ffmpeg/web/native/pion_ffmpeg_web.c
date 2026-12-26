@@ -6752,11 +6752,17 @@ static void apply_copy_windows_owned(job_t *j, int64_t *starts, int64_t *ends, i
     c->has_head_bridge = c->video_has_copy && starts[0] > c->run_start_us;
 }
 
+// Whether nothing (more) of the pictures is copied in this part.
+static int copied_all(const job_t *j) {
+    const copied_t *c = &j->copy;
+    return !c->video_has_copy || c->tail_patch_signaled || j->end_us <= c->copy_start_us ||
+           (c->win_idx + 1 >= c->n_wins && j->start_us >= c->copy_end_us);
+}
+
 // The next part of a copy: goes on with a run or begins one.
 static void enter_copy(job_t *j) {
     copied_t *c = &j->copy;
-    c->find_last = goes_on(j, j->part) && c->started &&
-                   (!c->smart_video || (c->video_has_copy && j->start_us < c->copy_end_us && j->end_us > c->copy_start_us));
+    c->find_last = goes_on(j, j->part) && c->started && !(c->smart_video && copied_all(j));
     c->audio_find_last = goes_on(j, j->part) && c->audio_started;
     if (goes_on(j, j->part)) {
         j->begun = 1;
@@ -7011,9 +7017,7 @@ static int enter_part(job_t *j) {
     swr_free(&j->to_first); // it may hold a rest of what was before
     if (j->copy.mode != 0) {
         enter_copy(j);
-        if (j->copy.smart_video &&
-            (!j->copy.video_has_copy || j->copy.tail_patch_signaled || j->end_us <= j->copy.copy_start_us ||
-             (j->copy.win_idx + 1 >= j->copy.n_wins && j->start_us >= j->copy.copy_end_us))) {
+        if (j->copy.smart_video && copied_all(j)) {
             j->video_over = 1;
         }
     }
@@ -8316,7 +8320,7 @@ int32_t pion_ffmpeg_web_job_copy_window(int64_t h, int64_t copy_start_us, int64_
         j->copy.pending_copy_end_us = copy_end_us;
     } else {
         apply_copy_window(j, copy_start_us, copy_end_us);
-        if (!j->copy.video_has_copy || j->end_us <= j->copy.copy_start_us || j->start_us >= j->copy.copy_end_us) {
+        if (copied_all(j)) {
             j->video_over = 1;
         }
     }
@@ -8364,8 +8368,7 @@ int32_t pion_ffmpeg_web_job_copy_windows(int64_t h, const int64_t *pairs, int32_
     } else {
         j->copy.patch_mode = 1;
         apply_copy_windows_owned(j, starts, ends, count);
-        if (!j->copy.video_has_copy || j->end_us <= j->copy.copy_start_us ||
-            (j->copy.win_idx + 1 >= j->copy.n_wins && j->start_us >= j->copy.copy_end_us)) {
+        if (copied_all(j)) {
             j->video_over = 1;
         }
     }

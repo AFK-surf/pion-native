@@ -2868,6 +2868,22 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     assert.equal(small.cleanWindows.length, 1);
     assert.deepEqual([small.cleanWindows[0].inStart, small.cleanWindows[0].inEnd], [4 * S, 20 * S]);
 
+    // Low-bitrate 1080p stream caps estimated encoded bytes at 2*sourceBitRate + videoBitRate/4 instead of full target bitrate.
+    const lowBrGiven = {
+      blob: { size: 1_750_000 },
+      info: { video: 0, audio: null, durationUs: 20 * S, missing: null, streams: [makeStream({ width: 1920, height: 1080, fpsNum: 30, fpsDen: 1, bitRate: 700_000 })] },
+      config: { depth: 8, transfer: 1, description: avccLim },
+      edit: complete({ parts: [{ startUs: 0, endUs: 20 * S }] }, 20 * S),
+      size: { width: 1920, height: 1080, fpsNum: 30, fpsDen: 1, bitRate: 8_000_000 },
+      sound: false,
+      overlays: [completeOverlay({ fromUs: 0, untilUs: 9 * S, width: 0.4, height: 0.2 }, 0)],
+      prefer: { decode: 'ffmpeg' },
+    };
+    const lowBrPlan = await planPatch(ffFake, lowBrGiven, { possible: false, because: 'overlays', sound: 'none' });
+    assert.equal(lowBrPlan.possible, true);
+    assert.equal(lowBrPlan.patch, true);
+    assert.ok(lowBrPlan.bytes < 7_000_000, `low-bitrate 1080p estimate should not use full ~7.8 Mbps target, got ${lowBrPlan.bytes}`);
+
     // A zoom at [5s, 7s) lies within the groups [4s, 8s); the pictures around them stay. One of 13s of 20s is too much.
     const zoomOf = (fromUs, untilUs) => makeGiven({}, { zooms: [{ fromUs, untilUs, x: 0.2, y: 0.2, width: 0.5 }] });
     const changed = { possible: false, because: 'changed', sound: 'none' };
@@ -2888,6 +2904,7 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     // and preserve `baseRefusal` (e.g. 'transition' from planCopy) when planPatch declines after planCopy already refused.
     const ov = [completeOverlay({ fromUs: 0, untilUs: 2 * S, width: 0.4, height: 0.2 }, 0)];
     assert.equal((await planPatch(ffFake, makeGiven({ rotation: 90 }, {}, ov))).because, 'rotated');
+    assert.equal((await planPatch(ffFake, makeGiven({ mirrored: true }, {}, ov))).because, 'rotated');
     assert.equal((await planPatch(ffFake, makeGiven({ hdr: true }, {}, ov))).because, 'hdr');
     assert.equal((await planPatch(ffFake, makeGiven({ pixelFormat: 'yuv420p10le' }, {}, ov))).because, 'codec');
     assert.equal((await planPatch(ffFake, makeGiven({ codec: 'vp9' }, {}, ov))).because, 'codec');

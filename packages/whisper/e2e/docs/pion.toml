@@ -6,3 +6,7 @@ version = "0.1.0"
 whisper = { path = "../.." }
 ffmpeg = { path = "../../../ffmpeg" }
 fs = { std = true }
+
+# The system's FFmpeg: `burn` draws the subtitles with the filter `subtitles`, which the one that comes along has not.
+[link.dep.ffmpeg]
+prebuilt = "none"

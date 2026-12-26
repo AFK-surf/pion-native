@@ -277,6 +277,8 @@ fn subtitle(from : String, model : String, language : String, to : String) -> Re
 
 The whole program, with `film` and `speech`, which turn the errors of both packages into text, and with `burn`, which draws the subtitles, is [`e2e/docs`](e2e/docs/src/main.pion).
 
+To draw them, a program has to link [the system's FFmpeg](../ffmpeg/README.md#the-systems-ffmpeg), as the one that comes along with `ffmpeg` lacks the filter `subtitles`: install it, and add two lines to `pion.toml`, as [this program](e2e/docs/pion.toml) does. To read the sound and to write the `.srt`, neither is needed.
+
 ## Sound
 
 - 16,000 samples a second, one channel, signed 16 bits, little-endian. Pieces may have any length.

@@ -1,0 +1,26 @@
+# Working on `packages/ffmpeg/web` (for agents)
+
+These rules come on top of those in the `AGENTS.md` at the root of the repository. The bridge it is built from has its rules in `packages/ffmpeg/AGENTS.md`.
+
+## FFmpeg in the browser (`packages/ffmpeg/web`)
+
+- `native/pion_ffmpeg_web.c` includes `../../native/pion_ffmpeg.c`, so its jobs share the handle table (a slot kind of their own, whose number no kind of the bridge may take), locks, statuses, `parse_graph` and `configure_graph` (which refuses cycles and sizes, for both); never fork the bridge for the browser. It also stands in for `avpriv_slicethread_*`: without threads libavutil's own answers `ENOSYS`, which swscale's colour conversion takes for a failure.
+- `build.sh` pins FFmpeg and emscripten with checksums, allows only the patches listed in `packages/ffmpeg/web/patches/` (each stating its reason, modified files, modification date and exact `FFmpeg-Version:`, failing the build on any version mismatch; `-aac_window_shape -1` must stay byte-identical to unpatched FFmpeg), and stays LGPL: no `--enable-gpl` and no filter or encoder that needs it (`eq` is GPL, colour goes through `lutyuv`).
+- `dist/` is never committed.
+- Frames for the screen, what plays and exports show the same edit, and an adjustment that only one of them knows is a bug.
+- Exports run FFmpeg's filters. The other two are drawn on the graphics card where it can be trusted with the file (`src/card.js`), else they run those filters too. HDR gets there by a canvas of the browser, but only pictures without a format, since only those reach FFmpeg that way as well.
+- So whatever changes the picture is written twice in `src/edit.js`, as filters and as numbers for the shader (`shapeFilters` and `placeOf` with `placeBehind`, `videoFilters` and `fadedTo`, `colourFilter` and `colourTables`). The tests compare both ways byte for byte.
+- How a picture gets into the frame, bars included, is worked out once for both (`layoutOf`).
+- What lies behind it with `fit: 'blur'` is blurred by nothing but a cubic B-spline down to some 36 pixels and up again, which is a Gaussian to within a step or two, the same in the shader and in `behind`, a filter of our own that paints over the bars alone (`native/pion_ffmpeg_web_behind.h`; the linker's `--wrap` lets FFmpeg find it): `scale` and `overlay` took as long for it as all the rest of an export. Its numbers stand in `BEHIND` alone.
+- Files that are joined (`Engine.join`, or an edit with a `canvas`) all become BT.709 and stereo at 48 kHz in the job; the card is used for all of them or none, and which pictures the frame rate has no room for is known before they are copied (`framesOf`), by the rule of the `fps` filter.
+- An error marked `outside: 'draw'` makes FFmpeg go on in the card's place; a picture drawn since the context was lost is never shown.
+- Nothing is drawn on the card without `Card.isBusy` being asked first: drawing only queues it, with the memory of its picture, and a slow card would let that grow without end.
+- Playing scales with less work than exports, and leaves pictures out where the device is too slow, always before they cost anything and never the sound, which waits only for a decoder that would be ever later and has no key picture to go on with (`src/pace.js`).
+- Sounds laid under the video are mixed in `src/mix.js` alone, for what plays and for exports (`PION_FFMPEG_JCFG_MIX`), so that both sound alike; without any, and with no `volume` above 1 (`mixFor`), FFmpeg does the sound of an export by itself, and that must stay as it is to the byte.
+- The mix ends in a limiter (`Limiter`, both sides by the same gain), which looks `AHEAD` samples ahead: so `Mix.next` answers nothing until the sound is there that far past the piece asked for.
+- Images on the video (`overlays`) are the page's: it shows them above the pictures itself, so they are no part of the edit and only an export gets them, behind all filters (`pull_video`), in the pixels `overlayBox` says for both. An export with them never copies (`JCFG_MIX` with `JCFG_COPY` is refused), nor does one with images.
+- Whatever the browser's codecs throw or report goes through `browserError`, so that FFmpeg takes over.
+- A call during which FFmpeg was refused memory has failed with `NO_MEMORY`, whatever it answers (`pion_ffmpeg_web_ran_out`): FFmpeg often calls it something else or leaves out what it could not keep.
+- Everything a cancelled or failed export wrote is removed, and the file of the last good one stays until the next is good.
+- The matrix of 8-bit pictures is changed by `to_matrix`, full range by `to_studio` and the primaries of joined files by `to_primaries`, not by swscale, which takes longer for any of them than for all the rest of an export (for the matrix it goes through RGB).
+- CI does not build it and runs only `test/unit.test.mjs` and ESLint, for names that nothing declares (`lint/`), so a green pull request says little about it: after a change run `sh build.sh link` (after `sh build.sh` once) and `node --test test/*.test.mjs`, which needs Chrome, `ffmpeg` and `ffprobe`, and look at `test/smoke.html` in Safari and Firefox; before a release also `node bench/steps.mjs <the last release>`, which fails where an export got slower; its inputs come from FFmpeg's own encoders, or are up to a few kilobytes of text in the test.

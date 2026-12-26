@@ -2,11 +2,13 @@
 """Runs the bench.py of zio-benchmarks, unchanged, with more rows, and writes every single result to a log.
 
     suite.py TREE LOG [--bench sleep,queue_ping_pong,worker_pool,tcp,http] [--rounds 9] [--minutes 0] [--rows REGEX]
+             [--cells "1 pair,fan_in"] [--every K]
 
 TREE is what build.sh makes: bench.py and the programs where it looks for them, `pion/NAME/` for each `aio` that is
 measured (rows NAME-st and NAME-mt, and without io_uring NAME-epoll-st and NAME-epoll-mt) and `zio/NAME/` for each
 further zio. A cell that needs more than SLOW ms is run
-three times only, and says so by its number of results.
+three times only, and says so by its number of results. Of programs that were linked several times (NAME.1, NAME.2 .., see
+compare.py) --every K takes only each K-th in a round, and in the next round those behind them. NAME.0 runs in every round.
 """
 import argparse, importlib.util, json, os, random, re, shlex, subprocess, sys, time
 
@@ -18,9 +20,11 @@ ap.add_argument("tree")
 ap.add_argument("log")
 ap.add_argument("--bench", default="sleep,queue_ping_pong,worker_pool,tcp,http")
 ap.add_argument("--rounds", type=int, default=9)
-ap.add_argument("--minutes", type=float, default=0, help="begin no further round after that long")
+ap.add_argument("--minutes", type=float, default=0, help="begin no further round that would end later, if it took as long as the longest one so far")
 ap.add_argument("--net", default="", help="only these of pion/ in tcp and http (default: all)")
 ap.add_argument("--rows", default="", help="regular expression: only the rows whose names have it")
+ap.add_argument("--cells", default="", help="only these, by the names that table.py gives them, without what stands in brackets there")
+ap.add_argument("--every", type=int, default=1, metavar="K")
 args = ap.parse_args()
 tree = os.path.abspath(args.tree)
 spec = importlib.util.spec_from_file_location("bench", os.path.join(tree, "bench.py"))
@@ -57,7 +61,7 @@ for n in names("pion"):
     if older:  # see build.sh
         os.makedirs(f"{p}/here", exist_ok=True)
         for prog in ("sleep", "queue_ping_pong", "worker_pool", "tcp_server", "sleep_start"):
-            if prog == "sleep_start" and not start:
+            if not os.path.isfile(f"{p}/{prog}"):
                 continue
             with open(f"{p}/here/{prog}", "w") as f:
                 f.write("#!/bin/sh\nexec " + shlex.join([f"{lib}/ld-linux-x86-64.so.2", "--library-path", lib, f"{p}/{prog}"]) + ' "$@"\n')
@@ -80,6 +84,17 @@ tables = (bench._SLEEP_ENGINES, bench._PING_PONG_ENGINES, bench._WORKER_POOL_ENG
 if args.rows:
     for rows in tables:
         rows[:] = [e for e in rows if re.search(args.rows, e.label)]
+if args.cells:
+    cells = args.cells.split(",")
+    def only(make):
+        def made(tasks):
+            b = make(tasks)
+            b.cases = {c: p for c, p in b.cases.items() if c.split(" (")[0] in cells}
+            return b
+        return made
+    bench.BENCHMARKS = {b: only(make) for b, make in bench.BENCHMARKS.items()}
+    for scenarios in (bench._TCP_SCENARIOS, bench._HTTP_SCENARIOS):
+        scenarios[:] = [s for s in scenarios if s[0] in cells]
 
 # --- every result to the log
 now = {}
@@ -134,17 +149,26 @@ class Watch:
 watch = Watch()
 real = bench.subprocess
 begun = time.time()
-todo = args.bench.split(",")
+todo = [b for b in args.bench.split(",") if (bench.BENCHMARKS[b](0).cases if b in bench.BENCHMARKS else
+                                             bench._TCP_SCENARIOS if b == "tcp" else bench._HTTP_SCENARIOS)]
+first = random.randrange(args.every)  # another one on each machine
+all_rows = [(rows, list(rows)) for rows in tables]
+def in_turn(e, r):
+    layout = re.search(r"\.([1-9]\d*)-", e.label)
+    return not layout or (int(layout[1]) - r) % args.every == 0
 note(machine=dict(own_libc=bool(older), libc=os.confstr("CS_GNU_LIBC_VERSION"), cpu=[l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")][:1],
                   cores=os.cpu_count(), kernel=os.uname().release, load=os.getloadavg()))
 for b in todo:
     note(cases={b: {c: p for c, p in bench.BENCHMARKS[b](10000).cases.items()} if b in bench.BENCHMARKS else
                 [[s[0], s[2]] if b == "tcp" else list(s) for s in (bench._TCP_SCENARIOS if b == "tcp" else bench._HTTP_SCENARIOS)]})
+longest = 0
 for r in range(1, args.rounds + 1):
-    if args.minutes and time.time() - begun > args.minutes * 60:
+    began = time.time()
+    if args.minutes and r > 1 and began - begun + longest > args.minutes * 60:
         print(f"no time for round {r}", flush=True)
         break
-    for rows in tables:
+    for rows, all_of_them in all_rows:
+        rows[:] = [e for e in all_of_them if in_turn(e, first + r)]
         random.shuffle(rows)  # or one row would always run right behind the same other one
     for b in todo:
         now.update(bench=b, round=r)
@@ -157,4 +181,5 @@ for r in range(1, args.rounds + 1):
         else:
             bench.subprocess = real
             bench.run_matrix(bench.BENCHMARKS[b](10000), 1, True)
+    longest = max(longest, time.time() - began)
     print(f"round {r} done after {time.time() - begun:.0f} s", flush=True)

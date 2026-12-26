@@ -108,6 +108,13 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - `API.md` is written from the comments in `src/aio.pion` (`pionc run packages/aio/e2e/docs -- write`), never by hand: a public function that returns a `Result` says `Errors:`, one that a `Bytes` or `Buf` goes through says `Buffer:`.
 - A Pion block in a README is a piece of a file that is compiled, and `README.zh.md` changes together with `README.md`; the same program checks all of that in CI. It does the same for `ffmpeg`, `ffmpeg_stream`, `ffmpeg_devices`, `audio_out` and `whisper`, and needs no FFmpeg for it: one program for all, never a copy. There, comments need no `Errors:`. Their blocks stand in `e2e/docs` of each package, which the Linux job checks: change a block there and in both READMEs. A new value of `FfmpegError` needs a row in its table of errors. `src/options.pion` of that program holds `OPTIONS.md` of `ffmpeg` against `e2e/options` there.
 
+### Which of two versions is faster
+
+- That is told by `bench/zio/compare.py` alone, on GitHub's machines. It links both versions 16 times, with their functions shuffled each time, runs all these programs by turns and compares the middle ones. Two programs that were linked once each tell nothing about a small difference, since every change moves all that lies behind it: with not one instruction changed two tasks that talk to each other took up to 42% longer as a single function came to lie elsewhere.
+- Its table goes into the pull request, with the cells that got slower too, and each kind of processor for itself. A difference no larger than what a version gives against itself is none.
+- `bench/small` has a comparison of its own, of programs that were linked once. So it finds that four small tasks take 59 µs instead of 42, but nothing that is a few percent.
+- So nothing is aligned, and nothing is moved for the place where it lies then, only for the instructions that this saves. To have the 37 functions that run most begin at 64 bytes was tried and dropped: with other gaps between them (not shuffled) and several cores the times were as different as before.
+
 ## aio `Fibers`, an experiment (`packages/aio/native/pion_aio_fiber.h`, `pion_aio_waits.h`)
 
 - Linux and macOS on x86-64 and arm64, Windows on x86-64 with MinGW; both are parts of `pion_aio.c`, included once. What asks the kernel is in `pion_aio_fiber_uring.h`, `pion_aio_fiber_kqueue.h` and `pion_aio_fiber_afd.h`, with the same functions in all three, and in `pion_aio_fiber_epoll.h` where Linux gives no io_uring: everything else is one code, and so are the tests. Who waits for a descriptor, which epoll and kqueue keep alike, is in `pion_aio_fiber_fds.h`, and what kqueue and Windows do alike with files in `pion_aio_fiber_files.h`.

@@ -2,6 +2,7 @@
 
 The programs behind the numbers in the package's README. Linux only but for `small`, and everything stays on `127.0.0.1`.
 [`zio/`](zio/README.md) runs the benchmarks of another library, zio, with `aio` beside Go, Tokio, Asio and Photon.
+What tells which of two versions of `aio` is faster is there, too: `zio/compare.py`.
 [`http-arena/`](http-arena/README.md) runs HttpArena, a comparison of HTTP servers, with one on `aio` among them.
 [`small/`](#a-few-small-tasks) is for a few small tasks at a time.
 

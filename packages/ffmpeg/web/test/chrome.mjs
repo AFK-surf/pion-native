@@ -12,30 +12,54 @@ export async function launch({ args = [] } = {}) {
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
     '--autoplay-policy=no-user-gesture-required', '--mute-audio', ...args, 'about:blank',
   ], { stdio: ['ignore', 'ignore', 'pipe'] });
-  const url = await new Promise((resolve, reject) => {
-    let text = '';
-    chrome.stderr.on('data', (data) => {
-      text += data;
-      const found = /DevTools listening on (ws:\S+)/.exec(text);
-      if (found) resolve(found[1]);
-    });
-    chrome.on('exit', (code) => reject(new Error(`Chrome ended with ${code}:\n${text}`)));
-    chrome.on('error', reject);
-  });
-  const socket = new WebSocket(url);
-  await new Promise((resolve, reject) => Object.assign(socket, { onopen: resolve, onerror: reject }));
+  const ended = new Promise((resolve) => chrome.on('exit', resolve)); // (listened for from the start: it may end of itself)
+  const clean = () => {
+    chrome.stderr.destroy(); // (what Chrome started of its own, its updater say, holds on to it, and would keep this from ending)
+    return rm(profile, { recursive: true, force: true, maxRetries: 5 });
+  };
+  let slow;
+  let socket;
+  try {
+    const url = await new Promise((resolve, reject) => {
+      let text = '';
+      chrome.stderr.on('data', (data) => {
+        text += data;
+        const found = /DevTools listening on (ws:\S+)/.exec(text);
+        if (found) resolve(found[1]);
+      });
+      chrome.on('exit', (code) => reject(new Error(`Chrome ended with ${code}:\n${text}`)));
+      chrome.on('error', reject);
+      // (seen on a very busy computer: it is there, and never gets as far as that)
+      slow = setTimeout(() => reject(new Error(`Chrome did not start in a minute:\n${text}`)), 60_000);
+    }).finally(() => clearTimeout(slow));
+    socket = new WebSocket(url);
+    await new Promise((resolve, reject) => Object.assign(socket, { onopen: resolve, onerror: () => reject(new Error('Chrome said where it listens, and is not there.')) }));
+  } catch (error) {
+    // (one that never came to be has no pid, and does not end either)
+    if (chrome.pid) {
+      chrome.kill('SIGKILL');
+      await ended;
+    }
+    await clean().catch(() => {});
+    throw error;
+  }
   const calls = new Map();
   const listeners = new Set();
   let last = 0;
   socket.onmessage = ({ data }) => {
     const message = JSON.parse(data);
     if (message.id === undefined) return listeners.forEach((listen) => listen(message));
+    if (!calls.has(message.id)) return;
     const { resolve, reject } = calls.get(message.id);
     calls.delete(message.id);
     message.error ? reject(new Error(message.error.message)) : resolve(message.result);
   };
   // It can go before it answers.
+  let lose;
+  const lost = new Promise((_, reject) => { lose = reject; });
+  lost.catch(() => {});
   socket.onclose = () => {
+    lose(new Error('Chrome is gone.'));
     calls.forEach(({ reject }) => reject(new Error('Chrome is gone.')));
     calls.clear();
   };
@@ -95,16 +119,16 @@ export async function launch({ args = [] } = {}) {
       await Promise.all([page.send('Runtime.enable'), page.send('Page.enable'), page.size(width, height)]);
       const loaded = new Promise((resolve) => page.on('Page.loadEventFired', resolve));
       await page.send('Page.navigate', { url: target });
-      await loaded;
+      await Promise.race([loaded, crashed, lost]);
       return page;
     },
     async close() {
-      const ended = new Promise((resolve) => (chrome.exitCode ?? chrome.signalCode) === null ? chrome.on('exit', resolve) : resolve());
+      // (asked to go, and ended where it has not after ten seconds)
       const late = setTimeout(() => chrome.kill('SIGKILL'), 10_000);
       send('Browser.close').catch(() => chrome.kill());
       await ended;
       clearTimeout(late);
-      await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+      await clean();
     },
   };
 }

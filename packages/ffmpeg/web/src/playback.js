@@ -38,7 +38,9 @@ export class Playback {
   moving = false; // the clock is meant to run
   over = false; // everything has arrived
   shownUs = -1; // the time of the last picture shown
+  mostUs = Infinity; // how far it goes at most, once another is to take over
   leastUs = 0; // that of the earliest that may be shown yet
+  successor = null; // Playback that took over from this one
   held = false; // it waits for the pictures, which came too late
   origin = null; // when `fromUs` was, by the clock of the context
   goesAt = 0; // when it last began or went on, by that clock
@@ -49,6 +51,15 @@ export class Playback {
   sources = new Set();
   output = null;
   pausedAt = null;
+  takingOver = null; // prior Playback still playing while this one prepares to take over
+  yielding = false; // make() was aborted for a successor; keep playing buffered audio/pictures
+  handOffAt = null; // AudioContext time when crossfade to successor begins
+  handOffEndUs = null; // edited-video timestamp from which successor owns pictures
+  showsFromUs = null; // floor for show() after takeover so high outputLatency shows frames by ear
+  handoffTimer = null;
+  startedAt = 0;
+  readyReported = false;
+  without = [];
   abort = new AbortController();
 
   /**
@@ -56,32 +67,34 @@ export class Playback {
    * the browser failed at: 'decode' or 'draw';
    * `tellPlayhead(us, moving)` keeps it going. `hasSound(fromUs)` says whether anything is heard from there on.
    */
-  constructor({ context, fromUs, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState }) {
-    Object.assign(this, { context, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState });
+  constructor({ context, fromUs, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState, takesOver = null, onReady = null }) {
+    Object.assign(this, { context, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState, takingOver: takesOver, onReady });
     this.done = new Promise((resolve, reject) => Object.assign(this, { resolve, reject }));
     this.start(fromUs);
   }
 
   start(fromUs, without = []) {
-    Object.assign(this, { fromUs, sinceUs: fromUs, isHeard: this.hasSound(fromUs), origin: null, pausedAt: null, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, begun: false, slowSince: null, endSince: null, held: false });
-    // A context may only be woken in a click, which this still is.
-    if (!this.paused) this.wake().catch(() => {}); // (closing it rejects)
-    this.make({ signal: this.abort.signal, onProgress: (what) => this.take(what), fromUs, without }).then(
+    Object.assign(this, { fromUs, without, sinceUs: fromUs, showsFromUs: null, isHeard: this.hasSound(fromUs), origin: null, pausedAt: null, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, begun: false, slowSince: null, endSince: null, held: false, startedAt: performance.now(), readyReported: false });
+    // A context may only be woken in a click, which this still is. When taking over from a moving playback, the context is already running.
+    if (!this.paused && !this.takingOver) this.wake().catch(() => {}); // (closing it rejects)
+    const { signal } = this.abort;
+    this.make({ signal, onProgress: (what) => this.take(what), fromUs, without }).then(
       () => {
+        if (this.yielding || signal !== this.abort.signal) return;
         this.over = true;
         this.tick();
       },
       (error) => {
-        if (this.finished) return;
+        if (this.finished || this.yielding || signal !== this.abort.signal) return;
         const { outside } = error;
         if ((outside !== 'decode' && outside !== 'draw') || without.includes(outside)) return this.finish('stopped', error);
         // The browser said it can do this and then could not: FFmpeg goes on from here.
-        const at = this.align(this.positionUs);
+        const at = this.align(this.takingOver ? Math.min(this.lengthUs, this.takingOver.positionUs + 120_000) : this.positionUs);
         this.halt();
         this.drop();
         // The first picture is the one due now, or even one before it (`smoothClock` is ahead of `positionUs`), which the
         // page has by now. Only one drawn on a card that was lost may be gone, and is given again.
-        this.leastUs = outside === 'draw' ? this.shownUs : this.shownUs + 1;
+        this.leastUs = this.takingOver ? 0 : (outside === 'draw' ? this.shownUs : this.shownUs + 1);
         if (!this.paused) this.say('waiting');
         this.start(at, [...without, outside]);
       },
@@ -101,17 +114,19 @@ export class Playback {
   /** Where the playing is, in the edited video. */
   get positionUs() {
     if (this.state === 'ended') return this.lengthUs;
+    if (this.takingOver) return Math.min(this.takingOver.positionUs, this.lengthUs);
     return Math.max(this.sinceUs, Math.min(this.stoppedAt ?? this.clock(), this.untilUs, this.lengthUs));
   }
 
   /** How far the clock can go: to where there is sound, or in a video without any to where the pictures were taken on. */
   get untilUs() {
-    if (this.over) return this.lengthUs;
-    return this.isHeard ? this.soundUntilUs : this.picturesUntilUs;
+    if (this.over) return this.lengthUs; // all of it is in hand: it plays on, and so does the clock
+    return Math.min(this.mostUs, this.isHeard ? this.soundUntilUs : this.picturesUntilUs);
   }
 
   get ready() {
-    const due = this.positionUs + READY_US;
+    const base = this.takingOver ? Math.max(this.fromUs, this.positionUs) : this.positionUs;
+    const due = base + READY_US;
     if (this.over || Math.min(this.untilUs, this.picturesUntilUs) >= due) return true;
     if (this.untilUs < due || !this.begun || this.held) return false;
     this.slowSince ??= performance.now();
@@ -139,6 +154,16 @@ export class Playback {
   pause() {
     this.paused = true;
     if (this.finished) return;
+    if (this.handoffTimer) {
+      clearTimeout(this.handoffTimer);
+      this.handoffTimer = null;
+    }
+    if (this.takingOver) {
+      this.fallBackFrom(this.takingOver, { stopAtEnd: false });
+      this.tellPlayhead(this.pausedAt, false);
+      this.say('paused');
+      return;
+    }
     if (this.moving) this.halt();
     else this.fadeOut({ suspend: true });
     this.tellPlayhead(this.positionUs, false);
@@ -183,6 +208,40 @@ export class Playback {
     if (frame !== undefined) this.frame = null;
     if (this.finished) return;
     const latencyUs = (this.context.outputLatency || 0) * 1e6; // what is heard now left the context before
+    if (this.handOffEndUs !== null) {
+      this.show(Math.min(Math.max(this.sinceUs, this.smoothClock() - latencyUs), this.handOffEndUs - 1001));
+      if (this.finished) return;
+      if (this.context.currentTime >= this.handOffAt + FADE_S && (this.pictures.length === 0 || this.clock() - latencyUs >= this.handOffEndUs)) return this.finishHandOff();
+      this.watch();
+      return;
+    }
+    if (this.takingOver) {
+      const prior = this.takingOver;
+      if (prior.finished || !prior.moving) {
+        if (!this.fallBackFrom(prior)) return;
+      } else {
+        if (this.ready) {
+          if (!this.readyReported) {
+            this.readyReported = true;
+            this.onReady?.(performance.now() - this.startedAt);
+          }
+          const reachT = prior.origin + (this.fromUs - prior.fromUs) / 1e6;
+          const now = this.context.currentTime;
+          if (now + this.lead >= reachT) {
+            if (!this.paused) this.go();
+          } else if (!this.handoffTimer) {
+            const waitMs = Math.max(1, Math.ceil((reachT - (now + this.lead)) * 1000));
+            this.handoffTimer = setTimeout(() => {
+              this.handoffTimer = null;
+              this.tick();
+            }, waitMs);
+          }
+        }
+        this.tellPlayhead(Math.max(this.fromUs, this.positionUs), this.positionUs >= this.fromUs, true);
+        this.watch();
+        return;
+      }
+    }
     if (this.moving) {
       if (this.clock() >= this.lengthUs + latencyUs) {
         if (this.endSince === null) {
@@ -198,10 +257,14 @@ export class Playback {
         this.say('waiting');
       }
     } else if (!this.paused && this.ready) {
+      if (!this.readyReported) {
+        this.readyReported = true;
+        this.onReady?.(performance.now() - this.startedAt);
+      }
       this.go();
     }
     if (this.moving) this.schedule();
-    this.show(Math.max(this.sinceUs, this.smoothClock() - latencyUs));
+    this.show(Math.max(this.showsFromUs ?? this.sinceUs, this.smoothClock() - latencyUs));
     if (this.finished) return; // onPicture may stop it
     this.tellPlayhead(this.positionUs, this.moving);
     this.watch();
@@ -232,7 +295,7 @@ export class Playback {
       () => {
         this.waking = false;
         if (this.paused || this.moving || this.finished || !this.ready) return;
-        this.begin();
+        if (!this.begin()) return;
         this.say('playing');
         this.tick();
       },
@@ -241,6 +304,44 @@ export class Playback {
   }
 
   begin() {
+    if (this.handoffTimer) {
+      clearTimeout(this.handoffTimer);
+      this.handoffTimer = null;
+    }
+    const prior = this.takingOver;
+    if (prior) {
+      if (prior.finished || !prior.moving) {
+        if (!this.fallBackFrom(prior)) return false;
+      } else {
+        this.takingOver = null;
+        const now = this.context.currentTime;
+        const reachT = prior.origin + (this.fromUs - prior.fromUs) / 1e6;
+        const T = Math.ceil(Math.max(now + this.lead, reachT) * SOUND_RATE) / SOUND_RATE;
+        const atUs = prior.fromUs + (T - prior.origin) * 1e6;
+        if (atUs >= this.lengthUs) {
+          prior.handOff(T, this.lengthUs);
+          this.finish('ended');
+          return false;
+        }
+        this.goesAt = T;
+        this.sinceUs = Math.min(atUs, prior.positionUs);
+        this.setOrigin(T - (atUs - this.fromUs) / 1e6);
+        Object.assign(this, { moving: true, pausedAt: null, slowSince: null, wokeAt: now, leads: { since: 0, last: -Infinity, now: -Infinity } });
+        this.schedule();
+        const crossAt = Math.ceil(Math.max(T, this.context.currentTime + this.lead) * SOUND_RATE) / SOUND_RATE;
+        const crossUs = this.fromUs + (crossAt - this.origin) * 1e6;
+        // Hand off pictures right after what prior has already shown (clamped to [fromUs, crossUs]) so outputLatency > FADE_S never drops frames.
+        const picCutUs = Math.max(this.fromUs, Math.min(crossUs, prior.shownUs + 1));
+        this.leastUs = Math.max(this.leastUs, picCutUs);
+        this.showsFromUs = 0;
+        const { gain } = this.out().rise;
+        gain.setValueAtTime(0, crossAt);
+        gain.linearRampToValueAtTime(1, crossAt + FADE_S);
+        prior.handOff(crossAt, picCutUs);
+        prior.successor = this;
+        return true;
+      }
+    }
     const now = this.context.currentTime;
     const at = now + this.lead;
     this.goesAt = at;
@@ -253,6 +354,138 @@ export class Playback {
     const { gain } = this.out().rise;
     gain.setValueAtTime(0, from);
     gain.linearRampToValueAtTime(1, from + FADE_S);
+    return true;
+  }
+
+  /** Stops waiting on `prior` and continues (or restarts if `at < fromUs`) from `prior.positionUs`. Returns `true` if `this` can proceed without waiting for a new `make()`. */
+  fallBackFrom(prior, { stopAtEnd = true } = {}) {
+    this.takingOver = null;
+    const at = Math.min(prior.positionUs, this.lengthUs);
+    if (!prior.finished) prior.finish('stopped');
+    if (stopAtEnd && at >= this.lengthUs) {
+      this.finish('ended');
+      return false;
+    }
+    this.leastUs = Math.max(this.leastUs, at);
+    const restarted = at < this.fromUs - 1000;
+    if (restarted) {
+      this.drop();
+      this.abort.abort();
+      this.abort = new AbortController();
+      this.start(this.align(at), this.without);
+    }
+    this.pausedAt = at;
+    this.sinceUs = at;
+    return !restarted;
+  }
+
+  /** Stops producing new media so a successor can use the worker while this playback finishes its buffer. */
+  yieldMaker() {
+    if (this.yielding || this.finished) return;
+    this.yielding = true;
+    this.mostUs = this.positionUs + 1_000_000; // sound can be there for seconds more where no picture is: the new one would run after it
+    this.abort.abort();
+  }
+
+  /** Crossfades out at `crossAt` without suspending the context and hands pictures >= `crossUs` to the successor. */
+  handOff(crossAt, crossUs) {
+    if (this.finished) return;
+    this.handOffAt = crossAt;
+    this.handOffEndUs = crossUs;
+    const kept = [];
+    for (const item of this.pictures) {
+      if (item.atUs < crossUs) kept.push(item);
+      else item.picture.close();
+    }
+    this.pictures = kept;
+    this.sounds = [];
+    this.fadeOutAt(crossAt, () => this.tick());
+  }
+
+  finishHandOff() {
+    if (this.finished) return;
+    this.stoppedAt = this.handOffEndUs ?? this.positionUs;
+    this.moving = false;
+    for (const { picture } of this.pictures) picture.close();
+    this.pictures = [];
+    this.sounds = [];
+    if (this.frame) cancelAnimationFrame(this.frame);
+    this.say('stopped');
+    this.abort.abort();
+    this.resolve('stopped');
+  }
+
+  /** Drops an unstarted successor without touching the playback it was waiting to take over from. */
+  abandon() {
+    if (this.finished) return;
+    if (this.handoffTimer) {
+      clearTimeout(this.handoffTimer);
+      this.handoffTimer = null;
+    }
+    this.stoppedAt = this.positionUs;
+    this.takingOver = null;
+    this.moving = false;
+    for (const { picture } of this.pictures) picture.close();
+    this.pictures = [];
+    this.sounds = [];
+    if (this.frame) cancelAnimationFrame(this.frame);
+    this.say('stopped');
+    this.abort.abort();
+    this.resolve('stopped');
+  }
+
+  fadeOutAt(from, onDone) {
+    const { output } = this;
+    const entries = [...this.sources];
+    this.sources.clear();
+    this.output = null;
+    const end = from + FADE_S;
+    if (this.context.state !== 'running') {
+      for (const { source } of entries) {
+        source.onended = null;
+        source.stop();
+      }
+      output?.fall.disconnect();
+      onDone?.();
+      return;
+    }
+    const now = this.context.currentTime;
+    if (output) {
+      const { gain } = output.fall;
+      gain.setValueAtTime(1, from);
+      gain.linearRampToValueAtTime(0, end);
+    }
+    for (const { source } of entries) {
+      source.onended = null;
+      source.stop(end);
+    }
+    const maxMs = Math.max(FADE_MAX_MS, Math.round((end - now) * 1000) + 200);
+    const since = performance.now();
+    let settled = false;
+    let cue = null;
+    const settle = (done = false) => {
+      if (settled) return;
+      if (!done && this.context.currentTime < end && this.context.state === 'running' && performance.now() - since < maxMs) {
+        setTimeout(settle, FADE_POLL_MS);
+        return;
+      }
+      settled = true;
+      if (cue) {
+        cue.onended = null;
+        cue.disconnect();
+        cue = null;
+      }
+      output?.fall.disconnect();
+      onDone?.();
+    };
+    if (typeof ConstantSourceNode === 'function') {
+      cue = new ConstantSourceNode(this.context, { offset: 0 });
+      cue.connect(this.context.destination);
+      cue.onended = () => settle(true);
+      cue.start(now);
+      cue.stop(end);
+    }
+    setTimeout(settle, cue ? maxMs : FADE_POLL_MS);
   }
 
   get lead() {
@@ -379,7 +612,7 @@ export class Playback {
       due = this.pictures.shift();
     }
     if (due === null) return;
-    if (due.atUs < this.leastUs) return due.picture.close();
+    if (due.atUs < this.leastUs || due.atUs <= (this.successor?.shownUs ?? -1)) return due.picture.close();
     this.shownUs = due.atUs;
     if (this.onPicture) this.onPicture(due.picture, due.atUs); // who closes it
     else due.picture.close();
@@ -400,12 +633,19 @@ export class Playback {
 
   finish(state, error) {
     if (this.finished) return;
-    this.stoppedAt = this.positionUs;
+    if (this.handoffTimer) {
+      clearTimeout(this.handoffTimer);
+      this.handoffTimer = null;
+    }
+    const prior = this.takingOver;
+    this.takingOver = null;
+    this.stoppedAt = prior ? Math.min(prior.positionUs, this.lengthUs) : this.positionUs;
     this.moving = false;
     for (const { picture } of this.pictures) picture.close();
     this.pictures = [];
     this.sounds = [];
-    this.fadeOut({ suspend: true });
+    if (prior) prior.finish('stopped');
+    else this.fadeOut({ suspend: true });
     if (this.frame) cancelAnimationFrame(this.frame);
     this.say(state);
     this.abort.abort();

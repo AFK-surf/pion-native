@@ -710,7 +710,7 @@ onmessage = async ({ data: { id, op, ...message } }) => {
   }
   if (op === 'playhead') {
     const playhead = playheads.get(message.playback);
-    if (playhead) Object.assign(playhead, { us: message.us, moving: message.moving });
+    if (playhead) Object.assign(playhead, { us: message.us, moving: message.moving, waits: message.waits });
     playhead?.bell?.ring();
     return;
   }

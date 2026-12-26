@@ -947,6 +947,32 @@ test('the clock waits for pictures that are ever later, and only for those', (t)
   assert.equal(isHeld(pace, 2 * S), false);
 });
 
+test('one that only waits to take over gives no picture up, however little sound it has in hand', () => {
+  for (const waits of [true, false]) {
+    const asked = [];
+    const job = { hurry: (_, isLost) => (asked.push(isLost), null) };
+    const made = { pictures: { untilUs: 0 }, sound: { untilUs: 0.05 * S }, soundUntil: () => 0.05 * S };
+    const pace = new Pace({ job, parts: [{ startUs: 0, endUs: 9 * S, speed: 1 }], fromUs: 0, playhead: { us: 0, moving: true, waits }, made, hasRoom: () => true, lacksPictures: () => false, isOutside: false });
+    pace.beforeStep();
+    assert.deepEqual(asked, [!waits], 'FFmpeg goes on with the next key picture only where the clock runs');
+    const pictures = [0, 0.04, 0.08].map((s) => ({ timestamp: s * S, close() {} }));
+    pace.leaveOut(pictures, 'one');
+    assert.deepEqual(pictures.map((p) => p.timestamp / S), waits ? [0, 0.04, 0.08] : [0.08]);
+  }
+});
+
+test('one that is to be taken over and has everything in hand plays on to its end', async () => {
+  const { context, makes, playback, give, soon } = playing({ lengthUs: 4 * S });
+  give(0, 4);
+  makes[0].resolve();
+  await soon();
+  playback.yieldMaker();
+  context.currentTime = playback.origin + 2; // the new one takes longer than the second that others have
+  playback.tick();
+  assert.deepEqual([playback.state, Math.round(playback.positionUs / 1e4)], ['playing', 200]);
+  playback.stop();
+});
+
 test('a pause after everything has come does not move the clock back', async () => {
   const { context, makes, playback, give, soon } = playing();
   give(0, 0.5); // the sound ends here, and the picture goes on to the end
@@ -3783,4 +3809,373 @@ test('denoise edit validation, copy/mix gating, chunk planning, mono dedup, and 
   assert.equal(completeSound({ denoise: true }, 0, 5_000_000).denoise, true);
   assert.equal(completeSound({}, 0, 5_000_000).denoise, false);
   assert.throws(() => completeSound({ denoise: 1 }, 0, 5_000_000), RangeError);
+});
+
+test('Playback takesOver crossfades at identical crossAt without suspending, supports chained abandon, pause/stop, starvation, and keeps waking false while waiting', async () => {
+  const { context, gains, started, stopped, playback: p1, give: give1, soon } = playing({ fromUs: 0, lengthUs: 4 * S });
+  let closedPics = 0;
+  const pic = () => ({ close() { closedPics++; } });
+  give1(0, 0.8, { picture: pic(), atUs: 0 });
+  give1(0.8, 1.2, { picture: pic(), atUs: 0.30 * S });
+  await soon();
+  assert.equal(p1.state, 'playing');
+  const origin1 = p1.origin;
+
+  // Advance p1 to 0.10 s, yield p1's maker, and create p2 starting at 0.22 s taking over from p1.
+  context.currentTime = origin1 + 0.10;
+  p1.tick();
+  p1.yieldMaker();
+  let p2ReadyMs = null;
+  let take2 = null;
+  const shown2 = [];
+  const p2 = new Playback({
+    context, fromUs: 0.22 * S, align: (us) => us, lengthUs: 4 * S, hasSound: () => true,
+    takesOver: p1,
+    onReady: (ms) => { p2ReadyMs = ms; },
+    onPicture: (p, atUs) => { shown2.push(atUs); p.close(); },
+    tellPlayhead() {},
+    make: ({ onProgress }) => { take2 = onProgress; return new Promise(() => {}); },
+  });
+  // While waiting for p1 to reach 0.22 s, p2 reports p1's positionUs and MUST NOT hold waking=true.
+  assert.ok(Math.abs(p2.positionUs - 0.10 * S) < 1000);
+  assert.equal(p2.waking, false, 'waking must stay false while waiting for prior');
+  // Feed p2 enough to be ready (0.22 + 0.25 = 0.47 s) while p1 is still at 0.10 s (< 0.22 - lead).
+  const chunk = (sec) => [new Float32Array(Math.round(sec * 48000)), new Float32Array(Math.round(sec * 48000))];
+  take2({ sound: chunk(0.35), picture: pic(), atUs: 0.22 * S, picturesUntilUs: 0.60 * S, soundUntilUs: 0.57 * S });
+  assert.equal(p2.ready, true);
+  assert.equal(p2.moving, false, 'must wait for prior to approach fromUs');
+  assert.equal(p2.waking, false, 'waking must stay false while waiting for prior to reach fromUs');
+  assert.ok(p2ReadyMs !== null && p2ReadyMs >= 0);
+
+  // Advance p1 to 0.20 s (so now + lead = 0.23 s >= reachT = 0.22 s) -> p2 hands off seamlessly!
+  context.currentTime = origin1 + 0.20;
+  p2.tick();
+  await soon();
+  assert.equal(p2.state, 'playing');
+  assert.equal(p2.moving, true);
+  assert.equal(p2.waking, false);
+  assert.equal(context.state, 'running', 'handoff must NOT suspend AudioContext');
+  // Verify p1 fall ramp and p2 rise ramp start at the EXACT same crossAt and last 8 ms.
+  const fall1 = gains[1];
+  const rise2 = gains[2];
+  const fallSet = fall1.events.at(-2);
+  const fallRamp = fall1.events.at(-1);
+  const riseSet = rise2.events.at(-2);
+  const riseRamp = rise2.events.at(-1);
+  assert.equal(fallSet[2], riseSet[2], 'fall and rise must start at identical crossAt');
+  assert.equal(fallRamp[2], riseRamp[2], 'fall and rise must end at identical crossAt + 8 ms');
+  assert.ok(Math.abs((riseRamp[2] - riseSet[2]) - 0.008) < 1e-6);
+  // Advance past crossAt + 8 ms -> p1 finishes 'stopped' without suspending context.
+  context.currentTime = riseRamp[2] + 0.005;
+  p1.tick();
+  assert.equal(await p1.done, 'stopped');
+  assert.equal(context.state, 'running');
+
+  // Chained takeover: p3 waits on p2, then p3 is abandoned when p4 takes over from p2.
+  p2.yieldMaker();
+  const p3 = new Playback({
+    context, fromUs: 0.50 * S, align: (us) => us, lengthUs: 4 * S, hasSound: () => true,
+    takesOver: p2, tellPlayhead() {}, make: () => new Promise(() => {}),
+  });
+  p3.abandon();
+  assert.equal(await p3.done, 'stopped');
+  assert.equal(p2.moving, true, 'abandoning p3 must not touch p2');
+  assert.equal(context.state, 'running');
+
+  // Pause while waiting for handoff: p2 fades out and p4 pauses at p2's position.
+  const p4 = new Playback({
+    context, fromUs: 0.60 * S, align: (us) => us, lengthUs: 4 * S, hasSound: () => true,
+    takesOver: p2, tellPlayhead() {}, make: () => new Promise(() => {}),
+  });
+  const p2PosBeforePause = p2.positionUs;
+  p4.pause();
+  assert.equal(await p2.done, 'stopped');
+  assert.equal(p4.state, 'paused');
+  assert.ok(Math.abs(p4.positionUs - p2PosBeforePause) < 1000);
+  p4.stop();
+  assert.equal(await p4.done, 'stopped');
+  assert.ok(closedPics >= 2, `expected closed pictures >= 2, got ${closedPics}`);
+});
+
+test('Playback takesOver with high outputLatency (200 ms) shows every frame in order without drops or backward jumps, and preserves without across fallback restart', async () => {
+  const fps = 30;
+  const frameUs = Math.round(S / fps);
+  const align = (us) => Math.round(Math.floor((us * fps) / S + 1e-6) * S / fps);
+  let now = 1000;
+  const timers = new Set();
+  let frames = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  const origPerf = Object.getOwnPropertyDescriptor(globalThis, 'performance');
+  const origSource = globalThis.AudioBufferSourceNode;
+  const origConst = globalThis.ConstantSourceNode;
+  try {
+    globalThis.setTimeout = (f, ms = 0, ...a) => { const t = { at: now + Math.max(0, ms), f, a }; timers.add(t); return t; };
+    globalThis.clearTimeout = (t) => timers.delete(t);
+    Object.defineProperty(globalThis, 'performance', { configurable: true, value: { now: () => now } });
+    globalThis.requestAnimationFrame = (f) => { const x = { f }; frames.push(x); return x; };
+    globalThis.cancelAnimationFrame = (x) => { frames = frames.filter((y) => y !== x); };
+    const sounding = new Set();
+    const context = {
+      state: 'running', destination: {}, outputLatency: 0.2, baseLatency: 0.02,
+      get currentTime() { return Math.floor((now - 1000) / 1000 / 0.01) * 0.01; },
+      async resume() { this.state = 'running'; },
+      async suspend() { this.state = 'suspended'; },
+      createBuffer: (_, length, rate) => ({ duration: length / rate, copyToChannel() {} }),
+      createGain: () => ({ gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {} }, connect() {}, disconnect() {} }),
+    };
+    class Source {
+      constructor(_, o = {}) { this.d = o.buffer?.duration ?? Infinity; }
+      connect() {}
+      disconnect() {}
+      start(when, off = 0) { this.end = when + this.d - off; sounding.add(this); }
+      stop(when = 0) { this.end = Math.min(this.end, when); }
+    }
+    globalThis.AudioBufferSourceNode = Source;
+    globalThis.ConstantSourceNode = Source;
+
+    const shown = [];
+    const makers = [];
+    const make = (who, firstMs, speed) => ({ onProgress, fromUs, signal }) => new Promise((_, reject) => {
+      const m = { who, head: fromUs, from: fromUs, at: now + firstMs, speed, on: true, tell: onProgress };
+      makers.push(m);
+      who.maker = m;
+      signal.addEventListener('abort', () => { m.on = false; reject(new Error('cancelled')); });
+    });
+    const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+    const step = async () => {
+      now += 1;
+      for (const t of [...timers]) if (t.at <= now && timers.delete(t)) t.f(...t.a);
+      for (const s of [...sounding]) if (s.end <= context.currentTime) { sounding.delete(s); s.onended?.(); }
+      await flush();
+      for (const m of makers) {
+        if (!m.on || now < m.at) continue;
+        if (m.head >= Math.max(m.play ?? 0, m.from) + 0.5 * S || m.head >= 10 * S) continue;
+        const until = Math.min(10 * S, m.head + 0.1 * S);
+        const n = Math.round(((until - m.head) / S) * 48000);
+        for (let us = align(m.head + frameUs - 1); us < until; us = align(us + frameUs + 2)) {
+          m.tell({ picture: { close() {} }, atUs: us, picturesUntilUs: us + frameUs, soundUntilUs: m.head });
+        }
+        m.tell({ sound: [new Float32Array(n)], picturesUntilUs: until, soundUntilUs: until });
+        m.head = until;
+        m.at = now + 100 / m.speed;
+      }
+      await flush();
+      if (now % 17 === 0) {
+        const f = frames;
+        frames = [];
+        for (const { f: g } of f) g(now);
+      }
+      await flush();
+    };
+
+    const a = { name: 'old' };
+    a.p = new Playback({
+      context, fromUs: 0, align, lengthUs: 10 * S, hasSound: () => true,
+      tellPlayhead: (us) => { if (a.maker) a.maker.play = us; },
+      onPicture: (_, atUs) => shown.push({ name: 'old', atUs, ms: now }),
+      make: make(a, 30, 8),
+    });
+    a.p.done.catch(() => {});
+    for (let i = 0; i < 2000; i++) await step();
+    const pressed = now;
+    a.p.yieldMaker();
+    const from = align(Math.min(10 * S, a.p.positionUs + 120_000, Math.max(a.p.positionUs, a.p.untilUs - 60_000)));
+    const b = { name: 'new' };
+    b.p = new Playback({
+      context, fromUs: from, align, lengthUs: 10 * S, hasSound: () => true, takesOver: a.p,
+      tellPlayhead: (us) => { if (b.maker) b.maker.play = us; },
+      onPicture: (_, atUs) => shown.push({ name: 'new', atUs, ms: now }),
+      make: make(b, 72, 100 / 24),
+    });
+    b.p.done.catch(() => {});
+    for (let i = 0; i < 1500; i++) await step();
+
+    const around = shown.filter((s) => s.ms > pressed - 300 && s.ms < pressed + 1200);
+    assert.ok(around.some((s) => s.name === 'old') && around.some((s) => s.name === 'new'), 'expected frames from both old and new');
+    let lost = 0;
+    let back = 0;
+    for (let i = 1; i < around.length; i++) {
+      const k = Math.round(((around[i].atUs - around[i - 1].atUs) * fps) / S);
+      if (k <= 0) back++;
+      else lost += k - 1;
+    }
+    assert.equal(lost, 0, `expected 0 dropped frames at 200 ms outputLatency, got ${lost}`);
+    assert.equal(back, 0, `expected 0 backward frames at 200 ms outputLatency, got ${back}`);
+    assert.equal(await a.p.done, 'stopped');
+    b.p.stop();
+    await b.p.done;
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
+    if (origPerf) Object.defineProperty(globalThis, 'performance', origPerf);
+    globalThis.AudioBufferSourceNode = origSource;
+    globalThis.ConstantSourceNode = origConst;
+  }
+
+  // Fallback restart when pausing before fromUs preserves `without`.
+  const { context, playback: p1, give: give1, soon } = playing({ fromUs: 0, lengthUs: 4 * S });
+  give1(0, 0.8);
+  await soon();
+  context.currentTime = p1.origin + 0.1;
+  p1.tick();
+  p1.yieldMaker();
+  const seenWithout = [];
+  let firstReject = null;
+  const p2 = new Playback({
+    context, fromUs: 0.5 * S, align: (us) => us, lengthUs: 4 * S, hasSound: () => true,
+    takesOver: p1, tellPlayhead() {},
+    make: ({ without }) => {
+      seenWithout.push([...without]);
+      return new Promise((_, reject) => { if (!firstReject) firstReject = reject; });
+    },
+  });
+  firstReject(Object.assign(new Error('decode'), { outside: 'decode' }));
+  await soon();
+  assert.deepEqual(seenWithout[1], ['decode']);
+  p2.pause();
+  await soon();
+  assert.deepEqual(seenWithout.at(-1), ['decode'], 'fallback restart must preserve without');
+  p2.stop();
+  await p2.done;
+});
+
+test('Playback takesOver never flashes backward under uneven rAF and yieldMaker caps prior to 1 s ahead', async () => {
+  const fps = 30;
+  const frameUs = Math.round(S / fps);
+  const align = (us) => Math.round(Math.floor((us * fps) / S + 1e-6) * S / fps);
+  let seed = 1;
+  const rnd = () => { seed = (seed * 48271) % 2147483647; return seed / 2147483647; };
+  const some = (a, b) => a + rnd() * (b - a);
+  const pick = (l) => l[Math.floor(rnd() * l.length)];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  const origPerf = Object.getOwnPropertyDescriptor(globalThis, 'performance');
+  const origSource = globalThis.AudioBufferSourceNode;
+  const origConst = globalThis.ConstantSourceNode;
+  try {
+    let now = 1000;
+    let timers = new Set();
+    let frames = [];
+    globalThis.setTimeout = (f, ms = 0, ...a) => { const t = { at: now + Math.max(0, ms), f, a }; timers.add(t); return t; };
+    globalThis.clearTimeout = (t) => timers.delete(t);
+    Object.defineProperty(globalThis, 'performance', { configurable: true, value: { now: () => now } });
+    globalThis.requestAnimationFrame = (f) => { const x = { f }; frames.push(x); return x; };
+    globalThis.cancelAnimationFrame = (x) => { frames = frames.filter((y) => y !== x); };
+    const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+    let back = 0;
+    let twice = 0;
+    let took = 0;
+    for (let r = 0; r < 150; r++) {
+      now = 1000;
+      timers = new Set();
+      frames = [];
+      const latency = pick([0, 0.01, 0.05, 0.2]);
+      const clockStep = pick([0.0027, 0.01, 0.0213]);
+      const busy = pick([0, 0.1, 0.3]);
+      const firstMs = some(40, 260);
+      const sounding = new Set();
+      const context = {
+        state: 'running', destination: {}, outputLatency: latency, baseLatency: 0.01,
+        get currentTime() { return Math.floor((now - 1000) / 1000 / clockStep) * clockStep; },
+        async resume() { this.state = 'running'; },
+        async suspend() { this.state = 'suspended'; },
+        createBuffer: (_, length, rate) => ({ duration: length / rate, copyToChannel() {} }),
+        createGain: () => ({ gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {} }, connect() {}, disconnect() {} }),
+      };
+      class Source {
+        constructor(_, o = {}) { this.d = o.buffer?.duration ?? Infinity; }
+        connect() {}
+        disconnect() {}
+        start(when, off = 0) { this.end = when + this.d - off; sounding.add(this); }
+        stop(when = 0) { this.end = Math.min(this.end, when); }
+      }
+      globalThis.AudioBufferSourceNode = Source;
+      globalThis.ConstantSourceNode = Source;
+      const shown = [];
+      const makers = [];
+      const make = (who, ms, speed) => ({ onProgress, fromUs, signal }) => new Promise((_, reject) => {
+        const m = { who, head: fromUs, from: fromUs, at: now + ms, speed, on: true, tell: onProgress };
+        makers.push(m);
+        who.maker = m;
+        signal.addEventListener('abort', () => { m.on = false; reject(new Error('cancelled')); });
+      });
+      let nextFrame = now + 17;
+      const step = async () => {
+        now += 1;
+        for (const t of [...timers]) if (t.at <= now && timers.delete(t)) t.f(...t.a);
+        for (const s of [...sounding]) if (s.end <= context.currentTime) { sounding.delete(s); s.onended?.(); }
+        await flush();
+        for (const m of makers) {
+          if (!m.on || now < m.at || m.head >= Math.max(m.play ?? 0, m.from) + 0.5 * S || m.head >= 10 * S) continue;
+          const until = Math.min(10 * S, m.head + 0.1 * S);
+          const n = Math.round(((until - m.head) / S) * 48000);
+          for (let us = align(m.head + frameUs - 1); us < until; us = align(us + frameUs + 2)) {
+            m.tell({ picture: { close() {} }, atUs: us, picturesUntilUs: us + frameUs, soundUntilUs: m.head });
+          }
+          m.tell({ sound: [new Float32Array(n)], picturesUntilUs: until, soundUntilUs: until });
+          m.head = until;
+          m.at = now + 100 / m.speed;
+        }
+        await flush();
+        if (now >= nextFrame) {
+          const f = frames;
+          frames = [];
+          for (const { f: g } of f) g(now);
+          nextFrame = now + (rnd() < busy ? some(30, 90) : 17);
+        }
+        await flush();
+      };
+      const a = { name: 'old' };
+      const b = { name: 'new' };
+      a.p = new Playback({ context, fromUs: 0, align, lengthUs: 10 * S, hasSound: () => true, tellPlayhead: (us) => { if (a.maker) a.maker.play = us; }, onPicture: (_, atUs) => shown.push(['old', atUs, now]), make: make(a, 30, 8) });
+      a.p.done.catch(() => {});
+      for (let i = 0; i < 1000 + Math.floor(some(0, 400)); i++) await step();
+      const pressed = now;
+      a.p.yieldMaker();
+      const ready = pick([60, 120, 200, 300]) * 1000;
+      const from = align(Math.min(10 * S, a.p.positionUs + ready, Math.max(a.p.positionUs, a.p.untilUs - 60_000)));
+      b.p = new Playback({ context, fromUs: from, align, lengthUs: 10 * S, hasSound: () => true, takesOver: a.p, tellPlayhead: (us) => { if (b.maker) b.maker.play = us; }, onPicture: (_, atUs) => shown.push(['new', atUs, now]), make: make(b, firstMs, 100 / 24) });
+      b.p.done.catch(() => {});
+      for (let i = 0; i < 1200; i++) await step();
+      if (shown.some(([w]) => w === 'new')) took++;
+      const around = shown.filter(([, , t]) => t > pressed - 200);
+      for (let i = 1; i < around.length; i++) {
+        const d = Math.round(((around[i][1] - around[i - 1][1]) * fps) / S);
+        if (d < 0) back++;
+        else if (d === 0) twice++;
+      }
+      b.p.stop();
+      await flush();
+    }
+    assert.ok(took >= 140, `expected >= 140 takeovers, got ${took}`);
+    assert.equal(back, 0, `expected 0 backward flashes under uneven rAF, got ${back}`);
+    assert.equal(twice, 0, `expected 0 duplicate frames under uneven rAF, got ${twice}`);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
+    if (origPerf) Object.defineProperty(globalThis, 'performance', origPerf);
+    globalThis.AudioBufferSourceNode = origSource;
+    globalThis.ConstantSourceNode = origConst;
+  }
+
+  // yieldMaker caps prior's untilUs to at most 1 s past positionUs even when many seconds of sound are buffered.
+  const { context, playback: p1, give: give1, soon } = playing({ fromUs: 0, lengthUs: 10 * S });
+  give1(0, 6);
+  await soon();
+  context.currentTime = p1.origin + 0.5;
+  p1.tick();
+  assert.equal(p1.untilUs, 6 * S);
+  p1.yieldMaker();
+  assert.ok(p1.untilUs <= 1.55 * S, `expected yieldMaker to cap untilUs <= 1.55 s, got ${p1.untilUs / S}`);
+  p1.stop();
+  await p1.done;
 });

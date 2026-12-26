@@ -2300,6 +2300,7 @@ void pion_aio_test_post_gap(int32_t us) { atomic_store(&g_post_gap, us); }
 #include "pion_aio_fiber.h"
 #include "pion_aio_cores.h"
 #include "pion_aio_waits.h"
+#include "pion_aio_chan.h"
 #endif
 
 /* ---- Entry points: Io, tasks ---- */
@@ -2802,14 +2803,14 @@ int32_t pion_aio_check(int64_t h) {
   return r;
 }
 /* Before a wait of Pion's own that a cancel should end: how many ms to wait at most until the next look, or why not at
- * all. The channel's call has to come right behind (see `soft_call`). */
+ * all. The channel's call has to come right behind (see `soft_begin`). */
 int64_t pion_aio_doze(int64_t h) {
-  int32_t r = pion_aio_check(h);
-  if (r) return r;
 #ifdef FIBERS
-  if (waits_linked() && (t_soft = task_in(h))) return INT64_MAX;
+  int64_t ms = soft_begin(h);
+  if (ms) return ms;
 #endif
-  return 50;
+  int32_t r = pion_aio_check(h);
+  return r ? r : 50;
 }
 int32_t pion_aio_sleep(int64_t h, int64_t ms) {
   int32_t r = pion_aio_check(h);

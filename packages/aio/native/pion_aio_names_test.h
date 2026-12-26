@@ -141,7 +141,7 @@ static void names_calls(int64_t io) {
   IS(on_path(io, PION_AIO_DELETE_DIR, base, "", NULL), 0);
   IS(kind_at(io, base, 1), -ENOENT);
 
-  static char huge[4097];
+  char huge[4097] = {0}; /* not one for all: two tasks may be here at the same time, on two threads */
   memset(huge, 'x', sizeof huge - 1);
   IS(on_path(io, PION_AIO_MAKE_DIR, huge, "", NULL), -ENAMETOOLONG);
   IS(on_path(io, PION_AIO_RENAME, base, huge, NULL), -ENAMETOOLONG);

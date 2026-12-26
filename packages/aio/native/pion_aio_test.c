@@ -103,7 +103,7 @@ static void *watch_over(void *p) {
 
 /* Pion's own, which a program has from its runtime. Closures here are plain memory; what is held is counted. */
 static _Atomic int g_held;
-typedef struct made { struct made *next; void (*drop)(void *); int refs; int64_t h; } made;
+typedef struct made { struct made *next; void (*drop)(void *); int refs; _Alignas(16) int64_t h; } made;
 static made *g_made; /* what Pion has for a handle */
 static pthread_mutex_t g_made_lock = PTHREAD_MUTEX_INITIALIZER;
 void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *));
@@ -113,9 +113,9 @@ void pion_rc_inc(void *o);
 void pion_rc_dec(void *o);
 void pion_enter_mt(void) {}
 void pion_rc_freeze(void *o) { (void)o; }
-void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *)) {
-  made *m = calloc(1, sizeof *m);
-  CHECK(m && size == 8 && tag == 4);
+void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *)) { /* a handle, or a channel */
+  made *m = calloc(1, sizeof *m + size);
+  CHECK(m && (tag == 8 || (size == 8 && tag == 4)));
   *m = (made){.drop = drop, .refs = 1};
   pthread_mutex_lock(&g_made_lock);
   m->next = g_made;
@@ -132,9 +132,11 @@ static void count_by(void *o, int by) {
   if (!m) g_held += by;
   pthread_mutex_unlock(&g_made_lock);
   if (left) return;
-  m->drop(o);
+  if (m->drop) m->drop(o);
   free(m);
 }
+void *pion_alloc_uninit(uint32_t size, uint16_t tag, void (*drop)(void *));
+void *pion_alloc_uninit(uint32_t size, uint16_t tag, void (*drop)(void *)) { return memset(pion_alloc(size, tag, drop), 0xA5, size); }
 void pion_rc_inc(void *o) { count_by(o, 1); }
 static void (*_Atomic g_on_dec)(void); /* letting go of something may take its time */
 void pion_rc_dec(void *o) {
@@ -142,6 +144,31 @@ void pion_rc_dec(void *o) {
   if (f) f();
   count_by(o, -1);
 }
+/* `pion_chan_try_drain` fills an array of Pion's. One of numbers or objects, or, with a `stride` of 16, of flat structures. */
+typedef struct { int64_t len, cap; int32_t objects, stride; void *data; } parray;
+void pion_arr_push_owned(void *a, int64_t v), *pion_arr_push_flat_grow(void *a), pion_rc_inc_mask(void *o, uint64_t mask), pion_slab_idle(void);
+void *pion_arr_push_flat_grow(void *p) {
+  parray *a = p;
+  a->cap = a->cap ? a->cap * 2 : 2;
+  CHECK((a->data = realloc(a->data, (size_t)a->cap * (size_t)a->stride)));
+  return (char *)a->data + (size_t)a->len * (size_t)a->stride;
+}
+void pion_arr_push_owned(void *p, int64_t v) {
+  parray *a = p;
+  if (a->len == a->cap) pion_arr_push_flat_grow(a);
+  ((int64_t *)a->data)[a->len++] = v;
+}
+void pion_rc_inc_mask(void *o, uint64_t mask) {
+  for (int i = 0; mask; i++, mask >>= 1)
+    if (mask & 1) pion_rc_inc((void *)(uintptr_t)((int64_t *)o)[i]);
+}
+static _Atomic int g_slab_idle; /* a thread that is about to sleep gives back what it holds back */
+_Noreturn void pion_panic(const char *why, const char *file, int32_t line);
+_Noreturn void pion_panic(const char *why, const char *file, int32_t line) {
+  fprintf(stderr, "panic: %s (%s:%d)\n", why, file, line);
+  abort();
+}
+void pion_slab_idle(void) { atomic_fetch_add(&g_slab_idle, 1); }
 static void *own(int64_t h) {
   void *o;
   CHECK(h > 0);
@@ -3238,6 +3265,7 @@ int main(int argc, char **argv) {
   if (io > 0) {
     test_backend(PION_AIO_URING, "uring");
 #ifdef FIBERS
+    test_chan_alone();
     RUN(test_fibers());
     RUN(test_cores_usable());
     RUN(test_cores(2));
@@ -3283,6 +3311,7 @@ int main(int argc, char **argv) {
   test_backend(PION_AIO_KQUEUE, "kqueue");
 #ifdef FIBERS
   g_name = "fibers";
+  test_chan_alone();
   RUN(test_fibers());
   RUN(test_cores(2));
   RUN(test_cores(4));

@@ -269,7 +269,7 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
 - 任务被取消时，正在进行的文件读写仍会做完，和用线程时一样。
 - 如果 io_uring 本身坏了（macOS 上是 kqueue），程序会退出：io_uring 坏了时，任务交出去的内存，内核可能还在写；kqueue 坏了时，没有办法再叫任务继续。
 - AddressSanitizer 和 ThreadSanitizer 需要有人告诉它们栈换了。用 GCC 的 `-fsanitize=address` 或 `thread` 编译 C 部分时，这件事已经做好；别的同类工具没有试过。
-- **程序必须由 `pionc` 链接。** Pion 自己的那些等待，是靠链接参数（`--wrap`，macOS 上是 `-interposable`，都写在这个包的 `pion.toml` 里）转到这个库的。用别的方式链接的程序，`open` 会返回 `Unsupported`；要在 macOS 12 之前的系统上运行的程序（`MACOSX_DEPLOYMENT_TARGET`）也一样，除非它自己的 `pion.toml` 在 `[link.macos]` 的 `flags` 里加上 `-Wl,-bind_at_load`。因为这个参数，凡是用了这个包的程序，每次调用 `Channel` 或 `Mutex` 都会先经过这个库，不用 `Fibers` 也一样：在 Linux 上每次多花 2 到 4 纳秒，macOS 上没有量过。
+- **程序必须由 `pionc` 链接。** Pion 自己的那些等待，是靠链接参数（`--wrap`，macOS 上是 `-interposable`，都写在这个包的 `pion.toml` 里）转到这个库的。用别的方式链接的程序，`open` 会返回 `Unsupported`；要在 macOS 12 之前的系统上运行的程序（`MACOSX_DEPLOYMENT_TARGET`）也一样，除非它自己的 `pion.toml` 在 `[link.macos]` 的 `flags` 里加上 `-Wl,-bind_at_load`。因为这个参数，凡是用了这个包的程序，在 Linux 和 macOS 上用的 `Channel` 都是这个库自己的，不用 `Fibers` 也一样；它做的事和 Pion 的相同，线程之间传一个值的时间比 Pion 的少 13% 到 37%（Linux，GitHub 的四台机器）。`Mutex` 的每次调用都会先经过这个库，在 Linux 上多花 2 到 4 纳秒。这两样在 macOS 上都没有量过。
 
 ### `Fibers` 测过什么
 

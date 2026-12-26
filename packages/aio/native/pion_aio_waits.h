@@ -1,18 +1,18 @@
-/* What Pion itself waits with (`Channel`, `Mutex`, the end of a `scope`, `sleep`) when a task is no thread. A part of
- * `pion_aio.c`, behind `pion_aio_fiber.h`.
+/* What Pion itself waits with (`Mutex`, the end of a `scope`, `sleep`; for `Channel` see `pion_aio_chan.h`) when a task is
+ * no thread. A part of `pion_aio.c`, behind `pion_aio_fiber.h`.
  *
  * The linker sends every call of a Pion program to these here (`--wrap`, see `pion.toml`; for macOS see `waits_lead`), so
- * neither the compiler nor the runtime knows of it. A thread that has no such tasks goes on to the real one. On one that has, the real one is only asked
- * what can be answered at once; if it cannot, the task stops and others go on. */
+ * neither the compiler nor the runtime knows of it. A thread that has no such tasks goes on to the real one. On one that
+ * has, the real one is only asked what can be answered at once; if it cannot, the task stops and others go on. */
 #define SHARDS 64
 #define QUEUES 64 /* lists in each */
-enum { TO_RECV, TO_SEND, TO_LOCK, TO_ACCEPT };
+enum { TO_LOCK, TO_ACCEPT };
 typedef struct parked { /* on the stack of the one that waits */
   struct parked *next, *before; /* a ring of all that wait for the same: the first one's `before` is the last */
   struct parked *beside;        /* of the first one: the first one of the next ring */
   const void *at;
-  fiber *f; /* NULL: a thread, which waits on `fd` */
-  int32_t what, woken, fd;
+  fiber *f;
+  int32_t what, woken;
 } parked;
 typedef struct owned { /* a `Mutex` that somebody has or is about to get, or a scope with threads */
   struct owned *next;
@@ -27,13 +27,19 @@ static shard g_shards[SHARDS] = {[0 ... SHARDS - 1] = {.mu = PTHREAD_MUTEX_INITI
 static _Atomic int32_t g_parked, g_owned;
 static _Thread_local char t_me;
 
+/* A `Channel` is ours from its beginning to its end (`pion_aio_chan.h`): nobody asks the runtime's, and where the linker can
+ * leave it out it is not in the program. */
+#define CHANNELS(OWN) \
+  OWN(void *, chan_new, int64_t, int32_t) \
+  OWN(int32_t, chan_send, void *, int64_t) \
+  OWN(int32_t, chan_try_send, void *, int64_t) \
+  OWN(int32_t, chan_recv, void *, int64_t *) \
+  OWN(int32_t, chan_recv_timeout, void *, int64_t, int64_t *) \
+  OWN(int32_t, chan_try_drain, void *, void *, int64_t) \
+  OWN(void, chan_close, void *)
+#define OWN(type, name, ...) extern type __wrap_pion_##name(__VA_ARGS__);
+CHANNELS(OWN)
 #define WAITS(REAL) \
-  REAL(int32_t, chan_send, void *, int64_t) \
-  REAL(int32_t, chan_try_send, void *, int64_t) \
-  REAL(int32_t, chan_recv, void *, int64_t *) \
-  REAL(int32_t, chan_recv_timeout, void *, int64_t, int64_t *) \
-  REAL(int32_t, chan_try_drain, void *, void *, int64_t) \
-  REAL(void, chan_close, void *) \
   REAL(int64_t, mutex_lock, void *) \
   REAL(void, mutex_set, void *, int64_t) \
   REAL(void, mutex_set_and_unlock, void *, int64_t) \
@@ -62,6 +68,8 @@ static int waits_linked(void) { return 1 WAITS(HAS); }
   extern type __wrap_pion_##name(__VA_ARGS__); \
   static type (*volatile const __real_pion_##name)(__VA_ARGS__) = pion_##name;
 WAITS(REAL)
+#define LED(type, name, ...) extern type pion_##name(__VA_ARGS__);
+CHANNELS(LED)
 extern void pion_sleep_ms(void *, int32_t);
 extern void __wrap_pion_sleep_ms(void *, int32_t);
 void pion_aio_waits_mark(void);
@@ -70,7 +78,7 @@ static int g_led;
 static int waits_linked(void) { return g_led; }
 static void lead_all(const struct mach_header_64 *image, const char *segment, const char *section) {
 #define PAIR(type, name, ...) {(void *)pion_##name, (void *)__wrap_pion_##name},
-  static void *const pairs[][2] = {WAITS(PAIR){(void *)pion_sleep_ms, (void *)__wrap_pion_sleep_ms}};
+  static void *const pairs[][2] = {WAITS(PAIR) CHANNELS(PAIR){(void *)pion_sleep_ms, (void *)__wrap_pion_sleep_ms}};
   unsigned long size = 0;
   _Atomic(void *) *at = (_Atomic(void *) *)(void *)getsectiondata(image, segment, section, &size);
   vm_prot_t was = strcmp(segment, "__DATA") ? VM_PROT_READ : VM_PROT_READ | VM_PROT_WRITE;
@@ -118,7 +126,7 @@ static void ring_drop(parked **r, parked *p) {
 }
 static void park_on(shard *h, parked *p, const void *at, int32_t what) { /* with the shard's lock */
   parked **r = ring_at(h, at, what), *first = *r;
-  *p = (parked){.next = p, .before = p, .at = at, .f = t_sched ? t_sched->cur : NULL, .what = what, .fd = -1};
+  *p = (parked){.next = p, .before = p, .at = at, .f = t_sched->cur, .what = what};
   if (first) {
     p->next = first;
     p->before = first->before;
@@ -132,161 +140,28 @@ static int park_off(shard *h, parked *p) {
   int32_t woken = p->woken;
   if (!woken) ring_drop(ring_at(h, p->at, p->what), p);
   pthread_mutex_unlock(&h->mu);
-  if (woken && p->f) sched_posted(t_sched, p->f); /* nothing of this wait may reach the next one */
+  if (woken) sched_posted(t_sched, p->f); /* nothing of this wait may reach the next one */
   return woken;
 }
-/* The one that waits longest, or all of them. The poke is under the lock, so that the thread is still there. */
-static int wake_from(shard *h, const void *at, int32_t what, int all) { /* 0: there was none */
+/* The one that waits longest. */
+static int wake_from(shard *h, const void *at, int32_t what) { /* 0: there was none */
   parked **r = ring_at(h, at, what), *p = *r;
-  for (int more = p != NULL; more;) {
-    parked *next = p->next;
-    more = all && next != p;
-    ring_drop(r, p);
-    p->woken = 1;
-    if (p->f) fiber_wake(p->f);
-    else poke(p->fd);
-    p = next;
-  }
-  return p != NULL;
+  if (!p) return 0;
+  ring_drop(r, p);
+  p->woken = 1;
+  fiber_wake(p->f);
+  return 1;
 }
-static void wake_first(const void *at, int32_t what, int all) {
+static void wake_first(const void *at, int32_t what) {
   shard *h = shard_of(at);
   pthread_mutex_lock(&h->mu);
-  wake_from(h, at, what, all);
+  wake_from(h, at, what);
   pthread_mutex_unlock(&h->mu);
 }
 /* Inline, like all that a program without such tasks goes through: it pays for these looks. */
 #define QUICK static inline __attribute__((always_inline)) /* pionc builds with -Os, which inlines little */
-QUICK void wake_parked(const void *at, int32_t what, int all) {
-  if (atomic_load(&g_parked)) wake_first(at, what, all);
-}
-
-/* ---- Channels ----
- * `io.take` and `io.put` say with `pion_aio_doze`, right before they ask the channel, that this one wait may end when their
- * task is canceled. It then answers as if the time were over, and they look why. */
-static _Thread_local task *t_soft; /* that task, until the call right behind */
-static task *soft_task(void) {
-  task *t = t_soft;
-  t_soft = NULL; /* others may run on this thread before the wait is over */
-  return t;
-}
-static int soft_over(task *t) { return atomic_load(&t->cancel) == 1 || atomic_load(&t->io->closing); }
-static int32_t soft_ask(void *ch, int32_t what, int64_t *out, int64_t v) {
-  return what == TO_RECV ? __real_pion_chan_recv_timeout(ch, 0, out) : __real_pion_chan_try_send(ch, v);
-}
-static int32_t soft_call(task *t, void *ch, int32_t what, int64_t *out, int64_t v) {
-  shard *h = shard_of(ch);
-  for (;;) {
-    int32_t r = soft_ask(ch, what, out, v);
-    if (r < 0) {
-      parked p;
-      int fd = t_sched ? -1 : wake_fd_of(t);
-      gap(0);
-      pthread_mutex_lock(&h->mu);
-      park_on(h, &p, ch, what);
-      p.fd = fd;
-      pthread_mutex_unlock(&h->mu);
-      r = soft_ask(ch, what, out, v);
-      gap(1);
-      int over = 0;
-      if (r < 0 && !(over = soft_over(t))) {
-        struct pollfd wake = {.fd = fd, .events = POLLIN};
-        if (t_sched) fiber_sleep(FOREVER);
-        else if (poll(&wake, 1, fd < 0 ? 20 : -1) > 0) drain(fd); /* no descriptor left: it looks now and then */
-        over = soft_over(t);
-      }
-      if (park_off(h, &p) && (r >= 0 || over)) wake_parked(ch, what, 0); /* the next one may use it */
-      if (r < 0 && over) return r;
-      if (r < 0) continue;
-    }
-    if (r > 0) wake_parked(ch, what == TO_RECV ? TO_SEND : TO_RECV, 0);
-    return r;
-  }
-}
-int32_t __wrap_pion_chan_send(void *ch, int64_t v) {
-  if (!t_sched) {
-    int32_t r = __real_pion_chan_send(ch, v);
-    wake_parked(ch, TO_RECV, 0);
-    return r;
-  }
-  shard *h = shard_of(ch);
-  for (;;) {
-    int32_t r = __real_pion_chan_try_send(ch, v);
-    if (r < 0) {
-      parked p;
-      gap(0);
-      pthread_mutex_lock(&h->mu);
-      park_on(h, &p, ch, TO_SEND);
-      pthread_mutex_unlock(&h->mu);
-      r = __real_pion_chan_try_send(ch, v); /* room that came before the others could see it wait */
-      gap(1);
-      if (r < 0) fiber_park(t_sched);
-      if (park_off(h, &p) && r >= 0) wake_parked(ch, TO_SEND, 0);
-      if (r < 0) continue;
-    }
-    wake_parked(ch, TO_RECV, 0);
-    return r;
-  }
-}
-int32_t __wrap_pion_chan_try_send(void *ch, int64_t v) {
-  if (t_soft) return soft_call(soft_task(), ch, TO_SEND, NULL, v);
-  int32_t r = __real_pion_chan_try_send(ch, v);
-  if (r > 0) wake_parked(ch, TO_RECV, 0);
-  else if (r < 0 && t_sched) fiber_turn(); /* it may be asked again and again */
-  return r;
-}
-static int32_t chan_recv(void *ch, int64_t ms, int64_t *out) {
-  shard *h = shard_of(ch);
-  int64_t deadline = ms < 0 ? FOREVER : now_ns() + (ms > INT64_MAX / 2000000 ? INT64_MAX / 2 : ms * 1000000);
-  fiber *me = t_sched->cur;
-  for (;;) {
-    int32_t r = __real_pion_chan_recv_timeout(ch, 0, out);
-    if (r < 0) {
-      if (deadline != FOREVER && now_ns() >= deadline) return r;
-      parked p;
-      gap(0);
-      pthread_mutex_lock(&h->mu);
-      park_on(h, &p, ch, TO_RECV);
-      pthread_mutex_unlock(&h->mu);
-      r = __real_pion_chan_recv_timeout(ch, 0, out);
-      gap(1);
-      if (r < 0 && deadline == FOREVER) fiber_park(t_sched);
-      else if (r < 0) {
-        me->firm = 1; /* here a cancel wakes nobody, as with a thread */
-        fiber_sleep(deadline);
-        me->firm = 0;
-      }
-      if (park_off(h, &p) && r >= 0) wake_parked(ch, TO_RECV, 0);
-      if (r < 0) continue;
-    }
-    if (r > 0) wake_parked(ch, TO_SEND, 0);
-    return r;
-  }
-}
-int32_t __wrap_pion_chan_recv_timeout(void *ch, int64_t ms, int64_t *out) {
-  if (t_soft) return soft_call(soft_task(), ch, TO_RECV, out, 0);
-  if (t_sched && ms > 0) return chan_recv(ch, ms, out);
-  int32_t r = __real_pion_chan_recv_timeout(ch, ms, out);
-  if (r > 0) wake_parked(ch, TO_SEND, 0);
-  else if (r < 0 && t_sched) fiber_turn();
-  return r;
-}
-int32_t __wrap_pion_chan_recv(void *ch, int64_t *out) {
-  if (t_sched) return chan_recv(ch, -1, out);
-  int32_t r = __real_pion_chan_recv(ch, out);
-  if (r > 0) wake_parked(ch, TO_SEND, 0);
-  return r;
-}
-int32_t __wrap_pion_chan_try_drain(void *ch, void *into, int64_t max) {
-  int32_t r = __real_pion_chan_try_drain(ch, into, max);
-  if (r > 0) wake_parked(ch, TO_SEND, 1);
-  else if (r == 0 && t_sched) fiber_turn();
-  return r;
-}
-void __wrap_pion_chan_close(void *ch) {
-  __real_pion_chan_close(ch);
-  wake_parked(ch, TO_RECV, 1);
-  wake_parked(ch, TO_SEND, 1);
+QUICK void wake_parked(const void *at, int32_t what) {
+  if (atomic_load(&g_parked)) wake_first(at, what);
 }
 
 /* ---- Clients ----
@@ -314,7 +189,7 @@ static int32_t turn_wait(slot *s, task *t, int64_t deadline) { /* 0: it is this 
 static void turn_over(slot *s) {
   shard *h = shard_of(s);
   pthread_mutex_lock(&h->mu);
-  s->asked = (uint8_t)wake_from(h, s, TO_ACCEPT, 0);
+  s->asked = (uint8_t)wake_from(h, s, TO_ACCEPT);
   pthread_mutex_unlock(&h->mu);
 }
 
@@ -383,7 +258,7 @@ static void mutex_claim(void *m) {
   }
 }
 QUICK void mutex_left(void *m) {
-  if (atomic_load(&g_owned) && owned_take(m, who())) wake_parked(m, TO_LOCK, 0);
+  if (atomic_load(&g_owned) && owned_take(m, who())) wake_parked(m, TO_LOCK);
 }
 int64_t __wrap_pion_mutex_lock(void *m) {
   if (atomic_load(&g_fiber_ios)) mutex_claim(m);

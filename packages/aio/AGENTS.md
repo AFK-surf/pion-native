@@ -86,10 +86,10 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - A receive never looks at once (`POLL_FIRST`): whoever answers fast would go round in front of the rest, and data read long before its answer costs a packet more; where the kernel tells of everything at once (`far`) the ring only waits and the task reads when its turn comes (`test_fiber_fair`).
 - Files through the page cache go without the ring where that does not wait (`file_at_once`).
 - New code that may block has to ask `t_sched` first: a system call that sleeps stops every task of the thread.
-- What Pion itself waits with comes here by `--wrap` in `pion.toml`: the names there, the `REAL` list and those of `pion_aio_fiber_test.h` are one list, to be checked against `pion_rt.h` whenever the toolchain is raised.
+- What Pion itself waits with comes here by `--wrap` in `pion.toml`: the names there, the lists `WAITS` and `CHANNELS` and those of the tests are one list, to be checked against `pion_rt.h` whenever the toolchain is raised.
 - A `__real_` name is weak and brings nothing into the program, so only functions of the runtime's `pion_rt.o` may be asked that way (`e2e/least`).
-- The wrappers ask the real function only for what it can answer at once, look again after they are on the list (`park_on`), and pass a wake on that they did not use.
-- Nothing may walk past those that wait for the same: each lies on a stack of its own, so a thousand of them took 0.2 ms for each message of a `Channel`. All that wait for one thing are a ring (`ring_at`), and `test_fiber_crowd` counts who was gone past.
+- The wrappers of a `Mutex` and a `scope` ask the real function only for what it can answer at once, look again after they are on the list (`park_on`), and pass a wake on that they did not use.
+- Nothing may walk past those that wait for the same: each lies on a stack of its own, so a thousand of them took 0.2 ms for each message of a `Channel`. All that wait for one thing are a ring (`ring_at`; in a `Channel` those of one party, `party_in`), and `test_fiber_crowd` and `test_chan_many` count who was gone past.
 - Of the tasks that wait for a client of one listener only one asks the system (`asked`, `turn_wait`): it would wake all of them for each client. Whoever leaves with the turn hands it on, whatever became of it (`turn_over`; `test_fiber_door`).
 - A task knows the groups it has open (`open`, `outer`), so a cancel never looks through those of others (`test_fiber_nested_cancel`).
 - The runtime knows a `Mutex`'s owner by its thread, so who has one is written down before it is asked (`mutex_claim`), by every thread while an `Io` with `Fibers` is open (`g_fiber_ios`).
@@ -116,7 +116,18 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - No call on a name can be broken off, so a cancel counts only before it (`path_start`, `lookup`); in a task of `Fibers` the ring does it, and what the ring has no operation for (or the kernel answers `-EINVAL` to) goes to `fiber_aside`.
 - An address crosses to Pion as four numbers, an IPv4 one always as the mapped one, so that `==` holds whichever kind of socket it came from.
 - A datagram may get lost, on macOS on loopback too: tests send again and never count.
-- `io.take` and `io.put` wait on Pion's own `Channel`: `pion_aio_doze` tells a cancel and gives how long the next wait may last, and on Linux and macOS the wrappers (`pion_aio_waits.h`) end such a wait, and no other, when the cancel comes. The ordinary `recv` and `send` stay deaf to it: nobody there expects to be told.
+- `io.take` and `io.put` wait on a `Channel`: `pion_aio_doze` tells a cancel and gives how long the next wait may last, and on Linux and macOS the channel ends that wait, and no other, when the cancel comes (`t_soft`). The ordinary `recv` and `send` stay deaf to it: nobody there expects to be told.
+
+## aio's `Channel` (`packages/aio/native/pion_aio_chan.h`), Linux and macOS
+
+- A `Channel` is this library's from its first moment to its last, also between threads and without `Fibers`: every `pion_chan_*` that the compiler calls stands in `CHANNELS`, and one that the runtime made is refused (`known`). What a call answers is what `pion_rt.c` answers. iOS, Windows and Android have the runtime's.
+- Whoever brings what somebody waits for does it all for that one, the value included, and then calls `wake`, the only way to wake one that waits. `got` is written last: from then on the woken one may be gone, with its stack, so nothing of it is touched behind that, and only an address goes to the kernel (`test_chan_stack_gone`).
+- Of each party (the tasks of one thread, or all plain threads) one is on its way at a time, and what comes meanwhile stays in the channel. So whoever was woken calls `arrive`, whatever became of its wait: without it values lie there and everybody sleeps (`test_chan_passed_on`, `test_chan_called_in_turn`). One that leaves without having been woken takes what was left (`test_chan_in_time`).
+- A task that leaves its wait takes back what was posted for it (`sched_posted`), or its next wake puts it behind itself in a list without an end (`test_chan_between_again`).
+- The thread whose tasks use a channel first needs no lock for it (`enter`), until another thread comes, which takes that away for good (`own_sort`, `membarrier`; `test_chan_breaks`, which has to be red without that call, on arm64 too). Whatever looks into a channel goes through `enter` and `leave_it`, and calls nothing that may switch tasks in between.
+- `soft_begin` counts the calls of a task that never has to wait, so that others get their turn. One that is woken on its own thread goes in front of all that can go on (`fiber_first`), at most `IN_A_ROW` of them for each turn that somebody has from the queue: a turn, not a wake, or one that wakes two keeps all others out for ever (`test_chan_stands_by`). Nothing else may put a task in front.
+- The bell of a wake rings once the lock is free (`unlock_and_ring`): one system call. Of several in one go (a close, a drain) only the last one's does.
+- A task on a thread of its own has something to be woken with before it is asked whether it was canceled (`soft_begin`): what comes later finds that, and nobody looks any more before it sleeps (`test_soft`).
 
 ## aio on Windows (`packages/aio/native/pion_aio_iocp.h`)
 

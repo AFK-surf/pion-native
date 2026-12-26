@@ -241,7 +241,7 @@ The next value of a Pion `Channel`, as its own `recv` gives it (`None`: closed, 
 pub fn Io::put[T : Send](self : Io, ch : Channel[T], v : T) -> Result[Bool, IoError]
 ```
 
-Puts a value into a Pion `Channel`, as its own `send` does (`false`: it is closed), but a cancel ends the wait for room. The value is not in the channel then. On Windows and iOS a task that waits looks for room every millisecond.
+Puts a value into a Pion `Channel`, as its own `send` does (`false`: it is closed), but a cancel ends the wait for room. The value is not in the channel then. On Windows and iOS a task that waits looks for room every millisecond. In a program with this library a `Channel` holds up to 536,870,911 values; one more ends the program, as when its memory is used up.
 
 - **Errors**: `Canceled`, `Closed` (the `Io` was shut down).
 

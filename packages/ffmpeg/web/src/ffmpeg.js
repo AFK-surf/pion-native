@@ -298,6 +298,28 @@ class Reader {
     return { ptsUs: ff.cell(1), durationUs: ff.cell(2), sampleRate: ff.cell(5), channels: ff.cell(6), samples: ff.cell(7), pcm: ff.take(at, n) };
   }
 
+  /** Seeks the video stream to a keyframe at or before `atUs` and flushes its decoder. */
+  seekVideo(atUs) {
+    const { ff } = this;
+    ff.check(ff.core._pion_ffmpeg_web_reader_seek_video(this.handle, BigInt(Math.max(0, Math.round(atUs)))), [this.file]);
+  }
+
+  /**
+   * Decodes the next raw yuv420p video frame in stored orientation without filtering or colour conversion.
+   * Stops and flushes when reaching a clean keyframe at/past `cutEndUs` or decode time past `stopUs`.
+   * Returns `{ planes, width, height, ptsUs, durationUs }` (planes point into `ff.heap` until next call) or null at end.
+   */
+  readVideo(cutEndUs = -1, stopUs = -1) {
+    const { ff } = this;
+    const cut = cutEndUs < 0 ? -1n : BigInt(Math.round(cutEndUs));
+    const stop = stopUs < 0 ? -1n : BigInt(Math.round(stopUs));
+    const rc = ff.check(ff.core._pion_ffmpeg_web_reader_video(this.handle, cut, stop, ff.cells), [this.file]);
+    if (rc === 0) return null;
+    const planes = [];
+    for (let i = 0; i < 3; i++) planes.push({ offset: ff.cell(i * 2), stride: ff.cell(i * 2 + 1) });
+    return { planes, width: ff.cell(6), height: ff.cell(7), ptsUs: ff.cell(8), durationUs: ff.cell(9) };
+  }
+
   close() {
     this.ff.check(this.ff.core._pion_ffmpeg_reader_close(this.handle));
     this.file.remove();

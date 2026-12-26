@@ -8,8 +8,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, encoderFor, h264SpsInfo, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders } from '../src/codecs.js';
-import { COPY, STEP } from '../src/ffmpeg.js';
+import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, encoderFor, h264SpsInfo, hevcSpsInfo, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders } from '../src/codecs.js';
+import { isHevcBridgeWorthwhile, planCopy } from '../src/copy.js';
+import { COPY, CUT, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { copyPictures, transcode } from '../src/transcode.js';
 import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, entersOf, fadedTo, framesUntil, gifSize, isSeen, jobParts, joinOf, LOOKS, overAt, overBox, overlayBox, oversOf, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, uprightSize, videoFilters, withPicture } from '../src/edit.js';
@@ -1181,6 +1182,180 @@ test('h264SpsInfo parses VUI colour range with VUI, without VUI, and across emul
   assert.equal(bridgeRangeMatches(null, false), false);
 });
 
+test('hevcSpsInfo, normalizeBridgeChunk, and bridgeEncoderFor handle 8-bit SDR HEVC and HVCC-to-Annex-B bridges', async () => {
+  const hvccLim = Uint8Array.from([1,33,96,0,0,0,176,0,0,0,0,0,60,240,0,252,253,248,248,0,0,15,3,160,0,1,0,23,64,1,12,1,255,255,33,96,0,0,3,0,176,0,0,3,0,0,3,0,60,60,9,161,0,1,0,30,66,1,1,33,96,0,0,3,0,176,0,0,3,0,0,3,0,60,160,8,8,9,22,115,228,145,34,111,229,193,162,0,1,0,8,68,1,192,37,47,5,50,64]);
+  const hvccFull = Uint8Array.from([1,33,96,0,0,0,176,0,0,0,0,0,60,240,0,252,253,248,248,0,0,15,3,160,0,1,0,23,64,1,12,1,255,255,33,96,0,0,3,0,176,0,0,3,0,0,3,0,60,60,9,161,0,1,0,32,66,1,1,33,96,0,0,3,0,176,0,0,3,0,0,3,0,60,160,8,8,9,22,115,228,145,34,111,229,196,216,2,162,0,1,0,8,68,1,192,37,47,5,50,64]);
+  const lim = hevcSpsInfo(hvccLim);
+  const full = hevcSpsInfo(hvccFull);
+  assert.deepEqual(lim, { profile: 1, level: 60, chromaFormat: 1, bitDepth: 8, maxDpb: 3, maxReorder: 0, interlaced: false, fullRange: false, primaries: 2, transfer: 2, matrix: 2 });
+  assert.deepEqual(full, { profile: 1, level: 60, chromaFormat: 1, bitDepth: 8, maxDpb: 3, maxReorder: 0, interlaced: false, fullRange: true, primaries: 2, transfer: 2, matrix: 2 });
+
+  // HEVC SPS with sub-layer profile/level flags and MSB=1 in both 32-bit sub-layer words must not return null (signed << 1 regression).
+  const buildHevcSubLayerSps = () => {
+    const bits = [];
+    const put = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+    const putUe = (val) => {
+      const code = val + 1;
+      const len = Math.floor(Math.log2(code)) + 1;
+      for (let i = 0; i < len - 1; i++) bits.push(0);
+      put(code, len);
+    };
+    put(0, 4); // sps_video_parameter_set_id
+    put(2, 3); // sps_max_sub_layers_minus1 = 2
+    put(1, 1); // sps_temporal_id_nesting_flag
+    // general profile_tier_level
+    put(0, 2); put(0, 1); put(1, 5); // space=0, tier=0, profile=Main(1)
+    put(0x6000, 16); put(0x0000, 16); // general_profile_compatibility_flag
+    put(1, 1); put(0, 1); put(0, 2); put(0, 22); put(0, 22); // progressive, !interlaced, 46 constraint bits
+    put(93, 8); // general_level_idc = L3.1 (93)
+    // sub_layer_profile_present_flag / sub_layer_level_present_flag for i = 0, 1
+    put(1, 1); put(1, 1); // sub-layer 0: both present
+    put(0, 1); put(0, 1); // sub-layer 1: neither present
+    put(0, 2 * (8 - 2)); // reserved_zero_2bits[2..7]
+    // sub_layer 0 profile (11 bytes = 24 + 32 + 32 bits, with MSB=1 in BOTH 32-bit chunks) + level (8 bits)
+    put(0x010000, 24);
+    put(0x8000, 16); put(0x0001, 16); // MSB=1 in first 32-bit word
+    put(0x8000, 16); put(0x0002, 16); // MSB=1 in second 32-bit word
+    put(60, 8); // sub_layer_level_idc[0]
+    putUe(0); // sps_seq_parameter_set_id
+    putUe(1); // chroma_format_idc = 4:2:0
+    putUe(320); putUe(180); // width, height
+    put(0, 1); // conformance_window_flag
+    putUe(0); putUe(0); putUe(4); // bit_depth_luma_minus8, chroma, log2_max_pic_order_cnt_lsb_minus4
+    put(0, 1); // sps_sub_layer_ordering_info_present_flag = 0
+    putUe(3); putUe(1); putUe(0); // max_dec_pic_buffering_minus1=3 (maxDpb=4), max_num_reorder_pics=1, max_latency=0
+    putUe(0); putUe(0); putUe(0); putUe(0); putUe(0); putUe(0); // coding block / transform sizes
+    put(0, 1); // scaling_list_enabled_flag
+    put(0, 1); put(0, 1); put(0, 1); // amp, sao, pcm
+    putUe(0); // num_short_term_ref_pic_sets
+    put(0, 1); put(0, 1); put(0, 1); // long_term, temporal_mvp, strong_intra
+    put(1, 1); // vui_parameters_present_flag
+    put(0, 1); put(0, 1); // aspect_ratio, overscan
+    put(1, 1); put(5, 3); put(0, 1); put(1, 1); put(1, 8); put(1, 8); put(1, 8); // video_signal_type: limited BT.709
+    put(0, 1); put(0, 1); put(0, 1); // chroma_loc_info, neutral_chroma, field_seq
+    put(1, 1); // rbsp_stop_one_bit
+    while (bits.length % 8 !== 0) bits.push(0);
+    const rbsp = [];
+    for (let i = 0; i < bits.length; i += 8) {
+      let b = 0;
+      for (let k = 0; k < 8; k++) b = (b << 1) | bits[i + k];
+      rbsp.push(b);
+    }
+    const nal = [0x42, 0x01]; // HEVC SPS NAL header (type 33)
+    let zeros = 0;
+    for (const b of rbsp) {
+      if (zeros === 2 && b <= 3) { nal.push(3); zeros = 0; }
+      nal.push(b);
+      zeros = b === 0 ? zeros + 1 : 0;
+    }
+    return Uint8Array.from([0, 0, 0, 1, ...nal]);
+  };
+  assert.deepEqual(hevcSpsInfo(buildHevcSubLayerSps()), {
+    profile: 1, level: 93, chromaFormat: 1, bitDepth: 8, maxDpb: 4, maxReorder: 1,
+    interlaced: false, fullRange: false, primaries: 1, transfer: 1, matrix: 1,
+  });
+
+  // Open-GOP HEVC: a non-keyframe cut on piece 0 gets a head bridge, so planCopy must re-query edgeCode=2 (clean IDR/BLA)
+  // rather than planning copyStartUs on an Open-GOP CRA keyframe that copy_video rejects after a bridge.
+  const prevVE = globalThis.VideoEncoder;
+  const prevVF = globalThis.VideoFrame;
+  const prevEVC = globalThis.EncodedVideoChunk;
+  const cutCalls = [];
+  const annexbLim = normalizeBridgeChunk('hevc', Uint8Array.from([0, 0, 0, 4, 38, 1, 0xaa, 0xbb]), true, hvccLim);
+  globalThis.VideoFrame = class FakeVF { close() {} };
+  globalThis.EncodedVideoChunk = class FakeEVC {};
+  globalThis.VideoEncoder = class FakeVE {
+    static async isConfigSupported(cfg) { return { supported: cfg.codec.startsWith('hvc1.1.6.') && cfg.hevc?.format === 'annexb' }; }
+    constructor({ output }) { this._out = output; this.state = 'unconfigured'; this.encodeQueueSize = 0; }
+    configure() { this.state = 'configured'; }
+    encode() {
+      this._out({ type: 'key', byteLength: annexbLim.byteLength, copyTo: (dst) => dst.set(annexbLim) }, {});
+    }
+    async flush() {}
+    close() { this.state = 'closed'; }
+  };
+  try {
+    const ffFake = {
+      openReader() {
+        return {
+          cut(_idx, atUs, edgeCode) {
+            cutCalls.push({ atUs, edgeCode });
+            if (edgeCode === 0) return { answer: CUT.NO, nearest: [8_000_000, 10_000_000] };
+            // edgeCode 1 allows CRA (2s); edgeCode 2 requires clean IDR/BLA (6s).
+            if (edgeCode === 1) return { answer: CUT.NO, nearest: [0, 2_000_000] };
+            return { answer: CUT.NO, nearest: [0, 6_000_000] };
+          },
+          bytes() { return -1; },
+          close() {},
+        };
+      },
+    };
+    const info = {
+      video: 0, audio: null, durationUs: 12_000_000, missing: null,
+      streams: [{ codec: 'hevc', width: 320, height: 180, pixelFormat: 'yuv420p', hdr: false, fullRange: false, fpsNum: 30, fpsDen: 1, bitRate: 1_000_000, sarNum: 1, sarDen: 1, primaries: 1, matrix: 1 }],
+    };
+    const edit = complete({ parts: [{ startUs: 500_000, endUs: 10_500_000 }] }, 12_000_000);
+    const p = await planCopy(ffFake, {
+      blob: { size: 1_500_000 }, info, config: { depth: 8, transfer: 1, description: hvccLim },
+      edit, size: { width: 320, height: 180, fpsNum: 30, fpsDen: 1, bitRate: 2_000_000 }, sound: false, prefer: { decode: 'ffmpeg' },
+    });
+    assert.equal(p.possible, true);
+    assert.equal(p.runs[0].copyStartUs, 6_000_000, 'piece 0 head bridge must end at clean IDR (edgeCode=2), not CRA (edgeCode=1)');
+    assert.equal(p.runs[0].copyEndUs, 8_000_000);
+    assert.ok(cutCalls.some((c) => c.atUs === 500_000 && c.edgeCode === 2), `expected edgeCode=2 query, saw ${JSON.stringify(cutCalls)}`);
+  } finally {
+    globalThis.VideoEncoder = prevVE;
+    globalThis.VideoFrame = prevVF;
+    globalThis.EncodedVideoChunk = prevEVC;
+  }
+
+  // HVCC length-prefixed keyframe + hvcC description normalizes cleanly to Annex B (VPS + SPS + PPS + IDR).
+  const hvccKey = Uint8Array.from([0, 0, 0, 4, 38, 1, 0xaa, 0xbb]);
+  const annexbKey = normalizeBridgeChunk('hevc', hvccKey, true, hvccLim);
+  assert.deepEqual([...annexbKey.subarray(0, 4)], [0, 0, 0, 1]);
+  assert.deepEqual(hevcSpsInfo(annexbKey), lim);
+  assert.deepEqual([...annexbKey.subarray(annexbKey.length - 8)], [0, 0, 0, 1, 38, 1, 0xaa, 0xbb]);
+  // HVCC non-keyframe converts length prefix to Annex B without prepending VPS/SPS/PPS.
+  const hvccDelta = Uint8Array.from([0, 0, 0, 4, 2, 1, 0x11, 0x22]);
+  assert.deepEqual([...normalizeBridgeChunk('hevc', hvccDelta, false, hvccLim)], [0, 0, 0, 1, 2, 1, 0x11, 0x22]);
+  // HVCC 256..511 byte NALU starts with 00 00 01 <low-byte>, which must NOT be mistaken for a 3-byte Annex B start code!
+  const hvcc470 = new Uint8Array(4 + 470);
+  hvcc470[0] = 0; hvcc470[1] = 0; hvcc470[2] = 1; hvcc470[3] = 0xd6;
+  hvcc470[4] = 2; hvcc470[5] = 1; hvcc470[6] = 0xe0;
+  const norm470 = normalizeBridgeChunk('hevc', hvcc470, false, hvccLim);
+  assert.equal(norm470.length, 4 + 470);
+  assert.deepEqual([...norm470.subarray(0, 7)], [0, 0, 0, 1, 2, 1, 0xe0]);
+  // Already Annex B passes through untouched.
+  const alreadyAnnexB = Uint8Array.from([0, 0, 0, 1, 64, 1, 0, 0, 0, 1, 66, 1]);
+  assert.equal(normalizeBridgeChunk('hevc', alreadyAnnexB, true, hvccLim), alreadyAnnexB);
+
+  // bridgeEncoderFor supports 8-bit SDR HEVC (preferring annexb, falling back to hevc format) and rejects 10-bit / HDR.
+  globalThis.VideoEncoder = {
+    isConfigSupported: async (cfg) => ({
+      supported: cfg.codec.startsWith('hvc1.1.6.') && cfg.hevc?.format === 'hevc',
+    }),
+  };
+  try {
+    const hevcStream = { codec: 'hevc', width: 1920, height: 1080, pixelFormat: 'yuv420p', hdr: false };
+    const cfg = await bridgeEncoderFor(hevcStream, { depth: 8, transfer: 1, description: hvccLim }, { fps: 30, bitRate: 6_000_000 });
+    assert.equal(cfg.codec, 'hvc1.1.6.L120.B0');
+    assert.deepEqual([cfg.width, cfg.height, cfg.latencyMode, cfg.hevc.format], [1920, 1080, 'quality', 'hevc']);
+    assert.equal(await bridgeEncoderFor(hevcStream, { depth: 10, transfer: 1, description: hvccLim }, { fps: 30, bitRate: 6_000_000 }), null);
+    assert.equal(await bridgeEncoderFor(hevcStream, { depth: 8, transfer: 16, description: hvccLim }, { fps: 30, bitRate: 6_000_000 }), null);
+    assert.equal(await bridgeEncoderFor({ ...hevcStream, pixelFormat: 'yuv420p10le' }, { depth: 8, transfer: 1, description: hvccLim }, { fps: 30, bitRate: 6_000_000 }), null);
+
+    // Remembering a broken HEVC HW encoder collapses tier/level/constraints to profile so later exports skip straight to software, then null.
+    rememberBrokenEncoder({ codec: 'hvc1.1.6.L90.B0', latencyMode: 'quality' });
+    const swCfg = await bridgeEncoderFor(hevcStream, { depth: 8, transfer: 1, description: hvccLim }, { fps: 30, bitRate: 6_000_000 });
+    assert.equal(swCfg?.hardwareAcceleration, 'prefer-software');
+    rememberBrokenEncoder({ codec: 'hev1.1.6.H150.90', hardwareAcceleration: 'prefer-software', latencyMode: 'quality' });
+    assert.equal(await bridgeEncoderFor(hevcStream, { depth: 8, transfer: 1, description: hvccLim }, { fps: 30, bitRate: 6_000_000 }), null);
+  } finally {
+    resetBrokenEncoders();
+    delete globalThis.VideoEncoder;
+  }
+});
+
 test('48000 samples a second become 16000 in their places, without what 16000 cannot hold, however they come in pieces', () => {
   const thinned = (hz, size, count = 4800) => {
     const thinner = new Thinner(new Float32Array(count / 3));
@@ -1992,5 +2167,187 @@ test('both READMEs show the example as it is, and the version that package.json 
     assert.ok(readme.includes(`/releases/download/ffmpeg_web-v${version}/${name}-${version}.tgz\n`));
     assert.deepEqual([...new Set(readme.match(/ffmpeg_web-v[\d.]+\d/g))], [`ffmpeg_web-v${version}`]);
     assert.ok(readme.includes(`ffmpeg-${/^FFMPEG_VERSION=(.*)$/m.exec(read('build.sh'))[1]}.tar.xz`));
+  }
+});
+
+test('isHevcBridgeWorthwhile and planCopy skip slow HEVC bridges on short clips but keep long clips', async () => {
+  // Pure cost-gate cases.
+  assert.equal(isHevcBridgeWorthwhile({ encodedUs: 700_000, totalOutUs: 3_400_000, bridgeCount: 1, speedRatio: 1.5, bridgeDecode: 'browser' }), true);
+  assert.equal(isHevcBridgeWorthwhile({ encodedUs: 700_000, totalOutUs: 3_400_000, bridgeCount: 1, speedRatio: 15, bridgeDecode: 'ffmpeg' }), false);
+  assert.equal(isHevcBridgeWorthwhile({ encodedUs: 66_667, totalOutUs: 2_000_000, bridgeCount: 1, speedRatio: 15, bridgeDecode: 'ffmpeg' }), false);
+  assert.equal(isHevcBridgeWorthwhile({ encodedUs: 2_000_000, totalOutUs: 60_000_000, bridgeCount: 1, speedRatio: 15, bridgeDecode: 'ffmpeg' }), true);
+  assert.equal(isHevcBridgeWorthwhile({ encodedUs: 3_000_000, totalOutUs: 569_000_000, bridgeCount: 2, speedRatio: 30, bridgeDecode: 'ffmpeg' }), true);
+  assert.equal(isHevcBridgeWorthwhile({ encodedUs: 0, totalOutUs: 2_000_000, bridgeCount: 0, speedRatio: 30, bridgeDecode: 'ffmpeg' }), true);
+
+  // End-to-end planCopy with a simulated slow HEVC encoder (~15 ms/frame = 90 ms for 6 probe frames) vs fast H.264 (~1 ms).
+  const prevVE = globalThis.VideoEncoder;
+  const prevVF = globalThis.VideoFrame;
+  const prevEVC = globalThis.EncodedVideoChunk;
+  const hvccLim = Uint8Array.from([1, 33, 96, 0, 0, 0, 176, 0, 0, 0, 0, 0, 60, 240, 0, 252, 253, 248, 248, 0, 0, 15, 3, 160, 0, 1, 0, 23, 64, 1, 12, 1, 255, 255, 33, 96, 0, 0, 3, 0, 176, 0, 0, 3, 0, 0, 3, 0, 60, 60, 9, 161, 0, 1, 0, 30, 66, 1, 1, 33, 96, 0, 0, 3, 0, 176, 0, 0, 3, 0, 0, 3, 0, 60, 160, 8, 8, 9, 22, 115, 228, 145, 34, 111, 229, 193, 162, 0, 1, 0, 8, 68, 1, 192, 37, 47, 5, 50, 64]);
+  const annexbLim = normalizeBridgeChunk('hevc', Uint8Array.from([0, 0, 0, 4, 38, 1, 0xaa, 0xbb]), true, hvccLim);
+  let hevcSpeedProbes = 0;
+  globalThis.VideoFrame = class FakeVF { close() {} };
+  globalThis.EncodedVideoChunk = class FakeEVC {};
+  globalThis.VideoEncoder = class SlowHevcVE {
+    static async isConfigSupported(cfg) {
+      return { supported: (cfg.codec.startsWith('hvc1.1.6.') && cfg.hevc?.format === 'annexb') || cfg.codec.startsWith('avc1.') };
+    }
+    constructor({ output }) { this._out = output; this.state = 'unconfigured'; this.encodeQueueSize = 0; this._n = 0; }
+    configure(cfg) { this._cfg = cfg; this.state = 'configured'; }
+    encode(_vf, { keyFrame }) {
+      this._n++;
+      const isHevc = this._cfg.codec.startsWith('hvc1.');
+      this._out({ type: keyFrame ? 'key' : 'delta', byteLength: annexbLim.byteLength, copyTo: (dst) => dst.set(annexbLim) }, {});
+      if (isHevc && this._n === 6) hevcSpeedProbes++;
+    }
+    async flush() {
+      if (this._cfg.codec.startsWith('hvc1.') && this._n >= 6) {
+        await new Promise((r) => setTimeout(r, 90));
+      } else if (this._cfg.codec.startsWith('avc1.') && this._n >= 6) {
+        await new Promise((r) => setTimeout(r, 6));
+      }
+    }
+    close() { this.state = 'closed'; }
+  };
+  try {
+    const ffFake = {
+      openReader() {
+        return {
+          cut(_idx, atUs, edgeCode) {
+            if (edgeCode === 0) return { answer: CUT.OK, nearest: [atUs, atUs] };
+            return { answer: CUT.NO, nearest: [0, 2_000_000] };
+          },
+          bytes() { return -1; },
+          close() {},
+        };
+      },
+    };
+    const makeInfo = (durationUs) => ({
+      video: 0, audio: null, durationUs, missing: null,
+      streams: [{ codec: 'hevc', width: 320, height: 180, pixelFormat: 'yuv420p', hdr: false, fullRange: false, fpsNum: 30, fpsDen: 1, bitRate: 1_000_000, sarNum: 1, sarDen: 1, primaries: 1, matrix: 1 }],
+    });
+    // Short 4s clip (1.3s..4.0s, 0.7s bridge) rejected by slow HEVC bridge gate -> falls back to fast H.264 re-encode.
+    const shortPlan = await planCopy(ffFake, {
+      blob: { size: 500_000 }, info: makeInfo(4_000_000), config: { depth: 8, transfer: 1, description: hvccLim },
+      edit: complete({ parts: [{ startUs: 1_300_000, endUs: 4_000_000 }] }, 4_000_000),
+      size: { width: 320, height: 180, fpsNum: 30, fpsDen: 1, bitRate: 2_000_000 }, sound: false, prefer: { decode: 'ffmpeg' },
+    });
+    assert.equal(shortPlan.possible, false);
+    assert.equal(shortPlan.because, 'cut');
+    assert.equal(hevcSpeedProbes, 1);
+
+    // Long 120s clip (1.3s..120s, same 0.7s bridge) reuses cached speed ratio and still smart-cuts.
+    const longPlan = await planCopy(ffFake, {
+      blob: { size: 15_000_000 }, info: makeInfo(120_000_000), config: { depth: 8, transfer: 1, description: hvccLim },
+      edit: complete({ parts: [{ startUs: 1_300_000, endUs: 120_000_000 }] }, 120_000_000),
+      size: { width: 320, height: 180, fpsNum: 30, fpsDen: 1, bitRate: 2_000_000 }, sound: false, prefer: { decode: 'ffmpeg' },
+    });
+    assert.equal(longPlan.possible, true);
+    assert.equal(longPlan.smart, true);
+    assert.equal(hevcSpeedProbes, 1, 'speed probe result must be cached per engine');
+  } finally {
+    globalThis.VideoEncoder = prevVE;
+    globalThis.VideoFrame = prevVF;
+    globalThis.EncodedVideoChunk = prevEVC;
+  }
+});
+
+test('copyPictures reports monotonic progress during slow bridge encoding before copy steps start', async () => {
+  const prevVE = globalThis.VideoEncoder;
+  const prevVF = globalThis.VideoFrame;
+  const hvccLim = Uint8Array.from([1, 33, 96, 0, 0, 0, 176, 0, 0, 0, 0, 0, 60, 240, 0, 252, 253, 248, 248, 0, 0, 15, 3, 160, 0, 1, 0, 23, 64, 1, 12, 1, 255, 255, 33, 96, 0, 0, 3, 0, 176, 0, 0, 3, 0, 0, 3, 0, 60, 60, 9, 161, 0, 1, 0, 30, 66, 1, 1, 33, 96, 0, 0, 3, 0, 176, 0, 0, 3, 0, 0, 3, 0, 60, 160, 8, 8, 9, 22, 115, 228, 145, 34, 111, 229, 193, 162, 0, 1, 0, 8, 68, 1, 192, 37, 47, 5, 50, 64]);
+  const annexbKey = normalizeBridgeChunk('hevc', Uint8Array.from([0, 0, 0, 4, 38, 1, 0xaa, 0xbb]), true, hvccLim);
+  const annexbDelta = Uint8Array.from([0, 0, 0, 1, 2, 1, 0x11, 0x22]);
+  globalThis.VideoFrame = class FakeVF {
+    constructor(_data, init) { this.timestamp = init.timestamp; this.duration = init.duration; }
+    close() {}
+  };
+  globalThis.VideoEncoder = class SlowBridgeVE {
+    constructor({ output }) { this._out = output; this.state = 'unconfigured'; this.encodeQueueSize = 0; this._pending = []; this._n = 0; }
+    configure() { this.state = 'configured'; }
+    encode(vf, { keyFrame }) {
+      const ts = vf.timestamp;
+      const delay = ++this._n * 35;
+      this.encodeQueueSize++;
+      const p = new Promise((resolve) => setTimeout(() => {
+        if (this.state === 'closed') return resolve();
+        this.encodeQueueSize = Math.max(0, this.encodeQueueSize - 1);
+        const bytes = keyFrame ? annexbKey : annexbDelta;
+        this._out({ type: keyFrame ? 'key' : 'delta', timestamp: ts, byteLength: bytes.byteLength, copyTo: (dst) => dst.set(bytes) }, {});
+        this.ondequeue?.();
+        resolve();
+      }, delay));
+      this._pending.push(p);
+    }
+    async flush() { await Promise.all(this._pending); }
+    close() { this.state = 'closed'; }
+  };
+  try {
+    const w = 64;
+    const h = 64;
+    const heap = new Uint8Array((w * h * 3) >> 1);
+    const planes = [{ offset: 0, stride: w }, { offset: w * h, stride: w >> 1 }, { offset: w * h + ((w * h) >> 2), stride: w >> 1 }];
+    let stepStarted = false;
+    let bridgeWritten = 0;
+    const progressBeforeStep = [];
+    const allProgress = [];
+    const ff = {
+      memoryBytes: 2048,
+      heap,
+      openReader() {
+        let i = 0;
+        const pts = [0, 500_000, 1_000_000, 1_033_333, 1_066_667, 1_100_000, 1_133_333, 1_166_667];
+        return {
+          seekVideo() {},
+          readVideo() {
+            if (i >= pts.length) return null;
+            return { ptsUs: pts[i++], durationUs: 33_333, width: w, height: h, planes };
+          },
+          close() {},
+        };
+      },
+      openJob() {
+        return {
+          enablePrefetch() {},
+          setCopyWindow() {},
+          writeBridgePacket() { bridgeWritten++; },
+          step() { stepStarted = true; return STEP.DONE; },
+          positionUs() { return stepStarted ? 4_000_000 : 0; },
+          settleInputs() { return null; },
+          finish() {},
+          videoFrames() { return { bridge: bridgeWritten, copied: 90, muxed: bridgeWritten + 90 }; },
+          close() {},
+        };
+      },
+    };
+    const info = {
+      video: 0, audio: null, missing: null, durationUs: 5_000_000,
+      streams: [{ codec: 'hevc', width: w, height: h, fpsNum: 30, fpsDen: 1, primaries: 1, matrix: 1, fullRange: false }],
+    };
+    const edit = complete({ parts: [{ startUs: 1_000_000, endUs: 5_000_000 }] }, 5_000_000);
+    const smartRuns = [{
+      input: 0, first: 0, last: 0, startUs: 1_000_000, endUs: 5_000_000, outStartUs: 0,
+      copyStartUs: 1_200_000, copyEndUs: 5_000_000,
+      headBridge: { startUs: 1_000_000, endUs: 1_200_000, outStartUs: 0 }, tailBridge: null,
+    }];
+    await copyPictures(ff, {
+      blob: null, info, output: { settle: () => null }, edit,
+      size: { width: w, height: h, fpsNum: 30, fpsDen: 1 },
+      copy: COPY.PICTURES, sound: false, smartRuns,
+      smartEncoder: { codec: 'hvc1.1.6.L90.B0', width: w, height: h, framerate: 30, bitrate: 500_000, latencyMode: 'quality' },
+      smartBridgeDecode: 'ffmpeg',
+      onProgress: (p) => {
+        allProgress.push(p);
+        if (!stepStarted) progressBeforeStep.push(p);
+      },
+    });
+    assert.ok(progressBeforeStep.some((p) => p > 0 && p < 1), `expected progress ticks during bridge before copy loop, saw ${JSON.stringify(progressBeforeStep)}`);
+    for (let i = 1; i < allProgress.length; i++) {
+      assert.ok(allProgress[i] >= allProgress[i - 1], `progress must be monotonic: ${JSON.stringify(allProgress)}`);
+    }
+    assert.equal(allProgress.at(-1), 1);
+  } finally {
+    globalThis.VideoEncoder = prevVE;
+    globalThis.VideoFrame = prevVF;
   }
 });

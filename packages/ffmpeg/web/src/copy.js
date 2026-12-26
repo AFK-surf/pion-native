@@ -1,7 +1,7 @@
 // Exports that do not encode the pictures anew: whether an edit allows it, and how its parts go into the file.
 // Supports both a single file and joined files sharing the same `files` + `parts[{ file, startUs, endUs, ... }]` model.
 
-import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, h264SpsInfo, h264SpsInterlaced, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder } from './codecs.js';
+import { bridgeEncoderFor, bridgeRangeMatches, colorSpaceOf, decoderFor, encoderFor, encoderKey, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
 import { AUDIO_BIT_RATE, editedSize, entering, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
 import { CUT, FfmpegError, NO_MEMORY } from './ffmpeg.js';
 import { STALL_TICK_MS, StallWatch } from './stall.js';
@@ -75,35 +75,58 @@ function h264Framing(description) {
   return null;
 }
 
+/** Whether `config.description` holds 4-byte HVCC (`'hvcc'`) or Annex B (`'annexb'`) HEVC parameter sets, or null. */
+function hevcFraming(description) {
+  if (!description || description.length < 7) return null;
+  if (description[0] === 1) return description.length >= 23 && (description[21] & 3) === 3 ? 'hvcc' : null;
+  for (let i = 0; i + 5 < description.length; i++) {
+    if (description[i] === 0 && description[i + 1] === 0 &&
+        (description[i + 2] === 1 || (description[i + 2] === 0 && description[i + 3] === 1))) return 'annexb';
+  }
+  return null;
+}
+
+const smartFraming = (codec, description) => (codec === 'hevc' ? hevcFraming(description) : codec === 'h264' ? h264Framing(description) : null);
+
 /**
- * Runs a tiny I420 round-trip (up to 256×256, clamped to the stream's dimensions) (`VideoEncoder -> VideoDecoder ->
- * VideoEncoder`) and checks whether the browser preserves the source stream's `video_full_range_flag` in SPS VUI. Catches both encoder-side range
- * shifts and decoder-side range shifts (e.g. Safari's `VideoDecoder` turning limited-range H.264 into full-range
- * NV12 so the re-encoded bridge shifts colours against copied limited-range GOPs). Definitive range outcomes are
- * cached per engine and config; transient codec errors are not cached.
+ * Probes whether the browser's `VideoEncoder` (and optionally `VideoDecoder`) preserves the source stream's
+ * `video_full_range_flag` in SPS VUI on a tiny I420 frame (up to 256×256, clamped to the stream's dimensions).
+ * Returns:
+ * - `'browser'` when both `VideoEncoder` and `VideoDecoder` preserve the source range (Chrome);
+ * - `'ffmpeg'` when `VideoEncoder` preserves range on I420 input but `VideoDecoder` alters range (e.g. Safari's
+ *   `VideoDecoder` converting limited-range H.264/HEVC to full-range NV12) or browser decode is unavailable/disabled;
+ * - `false` when `VideoEncoder` itself cannot preserve the source range (caller falls back to full re-encode).
  */
-async function probeBridgeFullRange(ff, encoderCfg, sourceFullRange, signal) {
+async function probeBridgeFullRange(ff, codec, encoderCfg, stream, decoderCfg, preferDecode, signal) {
   if (
     typeof VideoEncoder === 'undefined' ||
-    typeof VideoDecoder === 'undefined' ||
     typeof VideoFrame === 'undefined' ||
     typeof EncodedVideoChunk === 'undefined'
   ) return false;
+  const sourceFullRange = Boolean(stream.fullRange);
+  const cs = colorSpaceOf(stream) ?? { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: sourceFullRange };
   const cache = (ff._bridgeRangeCache ??= new Map());
   // Clamp probe size to the stream's dimensions (min 64, max 256) so small Level 1.0 streams
-  // (e.g. 64×64 with MaxFS = 99 macroblocks) do not exceed their H.264 level during the probe.
+  // (e.g. 64×64 with MaxFS = 99 macroblocks) do not exceed their level during the probe.
   const w = Math.max(64, Math.min(256, (encoderCfg.width ?? 256) & ~1));
   const h = Math.max(64, Math.min(256, (encoderCfg.height ?? 256) & ~1));
-  const key = `${encoderCfg.codec}|${encoderCfg.hardwareAcceleration ?? ''}|${encoderCfg.latencyMode ?? ''}|${w}x${h}|${sourceFullRange ? 1 : 0}`;
-  if (cache.has(key)) return cache.get(key);
-  const yuv = new Uint8Array((w * h * 3) >> 1).fill(128);
+  const wantBrowserDec = preferDecode !== 'ffmpeg' && decoderCfg !== null && typeof VideoDecoder !== 'undefined';
+  const encKey = `enc|${codec}|${encoderCfg.codec}|${encoderCfg.hardwareAcceleration ?? ''}|${encoderCfg.latencyMode ?? ''}|${w}x${h}|${cs.matrix}|${sourceFullRange ? 1 : 0}`;
+  const decKey = `dec|${encKey}`;
+  if (cache.has(encKey)) {
+    if (!cache.get(encKey)) return false;
+    if (!wantBrowserDec) return 'ffmpeg';
+    if (cache.has(decKey)) return cache.get(decKey) ? 'browser' : 'ffmpeg';
+  }
+  const yuv = new Uint8Array((w * h * 3) >> 1);
+  yuv.fill(180, 0, w * h);
+  yuv.fill(128, w * h);
   const cfg = {
     ...encoderCfg,
     width: w,
     height: h,
     bitrate: Math.min(encoderCfg.bitrate ?? 500_000, 500_000),
     framerate: 30,
-    avc: { format: 'annexb' },
   };
   let onAbort;
   const aborted = new Promise((_, reject) => {
@@ -113,7 +136,8 @@ async function probeBridgeFullRange(ff, encoderCfg, sourceFullRange, signal) {
   });
   aborted.catch(() => {});
   const encodeOne = async (vf) => {
-    let keyBytes = null;
+    let rawBytes = null;
+    let desc = null;
     let failed = false;
     const watch = new StallWatch();
     let stallTimer = null;
@@ -121,10 +145,13 @@ async function probeBridgeFullRange(ff, encoderCfg, sourceFullRange, signal) {
     const stalled = new Promise((_, reject) => { onStall = reject; });
     stalled.catch(() => {});
     const enc = new VideoEncoder({
-      output: (chunk) => {
-        if (keyBytes === null && chunk.type === 'key') {
-          keyBytes = new Uint8Array(chunk.byteLength);
-          chunk.copyTo(keyBytes);
+      output: (chunk, meta) => {
+        if (meta?.decoderConfig?.description && desc === null) {
+          desc = new Uint8Array(meta.decoderConfig.description);
+        }
+        if (rawBytes === null && chunk.type === 'key') {
+          rawBytes = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(rawBytes);
         }
         watch.out(enc.encodeQueueSize, performance.now());
       },
@@ -144,7 +171,8 @@ async function probeBridgeFullRange(ff, encoderCfg, sourceFullRange, signal) {
         }
       }, STALL_TICK_MS);
       await Promise.race([enc.flush(), aborted, stalled]);
-      return !failed ? keyBytes : null;
+      if (failed || rawBytes === null) return null;
+      return { raw: rawBytes, desc, annexb: normalizeBridgeChunk(codec, rawBytes, true, desc) };
     } finally {
       if (stallTimer !== null) clearInterval(stallTimer);
       if (enc.state !== 'closed') enc.close();
@@ -161,17 +189,19 @@ async function probeBridgeFullRange(ff, encoderCfg, sourceFullRange, signal) {
       codedHeight: h,
       timestamp: 0,
       duration: 33_333,
-      colorSpace: { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: Boolean(sourceFullRange) },
+      colorSpace: cs,
     });
-    const seedBytes = await encodeOne(frame);
+    const seed = await encodeOne(frame);
     frame.close();
     frame = null;
     signal?.throwIfAborted();
-    if (seedBytes === null) return false;
-    if (!bridgeRangeMatches(h264SpsInfo(seedBytes), sourceFullRange)) {
-      cache.set(key, false);
+    if (seed === null) return false;
+    if (!bridgeRangeMatches(videoSpsInfo(codec, seed.annexb), sourceFullRange)) {
+      cache.set(encKey, false);
       return false;
     }
+    cache.set(encKey, true);
+    if (!wantBrowserDec) return 'ffmpeg';
     dec = new VideoDecoder({
       output: (vf) => {
         if (decoded === null) decoded = vf;
@@ -179,32 +209,163 @@ async function probeBridgeFullRange(ff, encoderCfg, sourceFullRange, signal) {
       },
       error: () => { decFailed = true; },
     });
-    dec.configure({
+    const decCfg = {
       codec: encoderCfg.codec,
       codedWidth: w,
       codedHeight: h,
       hardwareAcceleration: 'no-preference',
-      colorSpace: { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: Boolean(sourceFullRange) },
-    });
-    dec.decode(new EncodedVideoChunk({ type: 'key', timestamp: 0, duration: 33_333, data: seedBytes }));
+      colorSpace: cs,
+    };
+    if (seed.desc !== null) decCfg.description = seed.desc;
+    dec.configure(decCfg);
+    dec.decode(new EncodedVideoChunk({ type: 'key', timestamp: 0, duration: 33_333, data: seed.desc !== null ? seed.raw : seed.annexb }));
     await Promise.race([dec.flush(), aborted]);
     signal?.throwIfAborted();
-    if (decFailed || decoded === null) return false;
-    const roundTripBytes = await encodeOne(decoded);
+    if (decFailed || decoded === null) {
+      cache.set(decKey, false);
+      return 'ffmpeg';
+    }
+    if (Boolean(decoded.colorSpace?.fullRange) !== sourceFullRange) {
+      cache.set(decKey, false);
+      return 'ffmpeg';
+    }
+    const roundTrip = await encodeOne(decoded);
     signal?.throwIfAborted();
-    if (roundTripBytes === null) return false;
-    const ok = bridgeRangeMatches(h264SpsInfo(roundTripBytes), sourceFullRange);
-    cache.set(key, ok);
-    return ok;
+    if (roundTrip === null) {
+      cache.set(decKey, false);
+      return 'ffmpeg';
+    }
+    const decOk = bridgeRangeMatches(videoSpsInfo(codec, roundTrip.annexb), sourceFullRange);
+    cache.set(decKey, decOk);
+    return decOk ? 'browser' : 'ffmpeg';
   } catch (err) {
     if (signal?.aborted) throw signal.reason;
     if (err?.stalled) throw err;
-    return false;
+    return cache.get(encKey) === true ? 'ffmpeg' : false;
   } finally {
     signal?.removeEventListener('abort', onAbort);
     frame?.close();
     decoded?.close();
     if (dec !== null && dec.state !== 'closed') dec.close();
+  }
+}
+
+/**
+ * Whether re-encoding HEVC bridge GOPs (`encodedUs` across `bridgeCount` bridges) is expected to beat a full
+ * H.264 browser re-encode (`totalOutUs`) when the HEVC encoder is `speedRatio` times slower than H.264.
+ * Hardware HEVC encoders (`speedRatio <= 3`) always pass; software HEVC encoders (e.g. WebKit, 10-40x slower
+ * than hardware H.264) only smart-cut when the copied interior is long enough to more than pay for the bridges.
+ */
+export function isHevcBridgeWorthwhile({ encodedUs, totalOutUs, bridgeCount, speedRatio, bridgeDecode }) {
+  if (!(speedRatio > 3) || encodedUs <= 0 || bridgeCount <= 0) return true;
+  const overheadUs = bridgeDecode === 'ffmpeg' ? 300_000 : 150_000;
+  return (encodedUs + bridgeCount * overheadUs) * speedRatio < totalOutUs * 0.75;
+}
+
+/**
+ * Measures how many times slower the browser's HEVC bridge encoder is than its H.264 full re-encode encoder
+ * on 6 small textured I420 frames (cached per engine and encoder family). Returns `1` whenever HEVC is fast
+ * (< 60 ms total, i.e. hardware-speed) or no browser H.264 encoder is available.
+ */
+async function probeHevcBridgeSpeedRatio(ff, hevcCfg, stream, signal) {
+  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return 1;
+  const cache = (ff._bridgeRangeCache ??= new Map());
+  const w = Math.max(64, Math.min(256, (hevcCfg.width ?? 256) & ~1));
+  const h = Math.max(64, Math.min(256, (hevcCfg.height ?? 256) & ~1));
+  const speedKey = `speed|${encoderKey(hevcCfg)}|${w}x${h}`;
+  if (cache.has(speedKey)) return cache.get(speedKey);
+
+  const h264Cfg = await encoderFor({ width: w, height: h, fps: 30, bitRate: 500_000 });
+  if (!h264Cfg) {
+    cache.set(speedKey, 1);
+    return 1;
+  }
+  const sourceFullRange = Boolean(stream.fullRange);
+  const cs = colorSpaceOf(stream) ?? { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: sourceFullRange };
+  const yuv = new Uint8Array((w * h * 3) >> 1);
+  yuv.fill(128, w * h);
+  const fillY = (k) => {
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      const base = (y * 5 + k * 23) & 255;
+      for (let x = 0; x < w; x++) yuv[row + x] = 16 + ((((base + x * 7 + ((x ^ y) << 2)) & 0xff) * 219) >> 8);
+    }
+  };
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    if (signal?.aborted) return reject(signal.reason);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+  aborted.catch(() => {});
+
+  const timeEncode = async (baseCfg, count) => {
+    let outCount = 0;
+    let failed = false;
+    const watch = new StallWatch();
+    let stallTimer = null;
+    let onStall;
+    const stalled = new Promise((_, reject) => { onStall = reject; });
+    stalled.catch(() => {});
+    const enc = new VideoEncoder({
+      output: () => {
+        outCount++;
+        watch.out(enc.encodeQueueSize, performance.now());
+      },
+      error: () => { failed = true; },
+    });
+    try {
+      enc.configure({ ...baseCfg, width: w, height: h, bitrate: Math.min(baseCfg.bitrate ?? 500_000, 500_000), framerate: 30 });
+      const t0 = performance.now();
+      for (let i = 0; i < count; i++) {
+        fillY(i);
+        const vf = new VideoFrame(yuv, {
+          format: 'I420', codedWidth: w, codedHeight: h, timestamp: i * 33_333, duration: 33_333, colorSpace: cs,
+        });
+        try {
+          enc.encode(vf, { keyFrame: i === 0 });
+          watch.fed(enc.encodeQueueSize, performance.now());
+        } finally {
+          vf.close();
+        }
+      }
+      watch.flushing(enc.encodeQueueSize, performance.now());
+      stallTimer = setInterval(() => {
+        if (watch.tick(enc.encodeQueueSize, performance.now())) {
+          clearInterval(stallTimer);
+          stallTimer = null;
+          onStall(Object.assign(new Error('bridge speed probe stalled'), { stalled: true }));
+        }
+      }, STALL_TICK_MS);
+      await Promise.race([enc.flush(), aborted, stalled]);
+      if (failed || outCount === 0) return null;
+      return Math.max(0.1, performance.now() - t0);
+    } finally {
+      if (stallTimer !== null) clearInterval(stallTimer);
+      if (enc.state !== 'closed') enc.close();
+    }
+  };
+
+  try {
+    const hevcMs = await timeEncode(hevcCfg, 6);
+    signal?.throwIfAborted();
+    if (hevcMs === null) return 1;
+    // Fast hardware HEVC finishes 6 tiny frames well under 60 ms; skip H.264 baseline and avoid cold-start noise.
+    if (hevcMs < 60) {
+      cache.set(speedKey, 1);
+      return 1;
+    }
+    const h264Ms = await timeEncode(h264Cfg, 6);
+    signal?.throwIfAborted();
+    if (h264Ms === null) return 1;
+    const ratio = hevcMs / Math.max(1, h264Ms);
+    cache.set(speedKey, ratio);
+    return ratio;
+  } catch (err) {
+    if (signal?.aborted) throw signal.reason;
+    return 1;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -288,17 +449,17 @@ export async function planCopy(ff, given) {
   const rate0 = outputRate(s0);
   if (edit.canvas !== null && Math.abs(edit.canvas.fps - rate0.fpsNum / rate0.fpsDen) > 0.01) return noCopy('changed');
 
-  // Multi-file copy requires compatible H.264 streams (same stored dimensions, rotation, SAR, color, and framing)
-  // so every copied keyframe can carry its own file's inline SPS/PPS inside one MP4 video track.
+  // Multi-file copy requires compatible H.264 or 8-bit SDR HEVC streams (same codec, stored dimensions, rotation, SAR,
+  // colour, and framing) so every copied keyframe can carry its own file's inline parameter sets inside one MP4 track.
   if (multi) {
-    const f0 = h264Framing(used[0].config?.description);
-    if (s0.codec !== 'h264' || s0.fullRange || f0 === null) return noCopy('changed');
+    const f0 = smartFraming(s0.codec, used[0].config?.description);
+    if ((s0.codec !== 'h264' && s0.codec !== 'hevc') || s0.pixelFormat !== 'yuv420p' || s0.fullRange || f0 === null) return noCopy('changed');
     const t0 = used[0].config?.transfer ?? 2;
     for (let i = 1; i < used.length; i++) {
       const s = used[i].info.streams[used[i].info.video];
-      const f = h264Framing(used[i].config?.description);
+      const f = smartFraming(s.codec, used[i].config?.description);
       const t = used[i].config?.transfer ?? 2;
-      if (s.codec !== 'h264' || s.fullRange || f !== f0) return noCopy('changed');
+      if (s.codec !== s0.codec || s.pixelFormat !== 'yuv420p' || s.fullRange || f !== f0) return noCopy('changed');
       if (s.width !== s0.width || s.height !== s0.height || s.rotation !== s0.rotation || !sameSar(s, s0)) return noCopy('changed');
       if (s.matrix !== s0.matrix || s.primaries !== s0.primaries || t !== t0) return noCopy('changed');
     }
@@ -344,14 +505,16 @@ export async function planCopy(ff, given) {
     let smartRuns = null;
     let smartDecoders = null;
     let smartEncoder = null;
+    let smartBridgeDecode = null;
     let encodedUs = 0;
     if (firstCutNo !== null || multi) {
-      // Non-keyframe cuts or multi-file H.264 joins: copy interior GOPs verbatim with per-file inline SPS/PPS,
-      // and bridge only non-keyframe cut boundaries via WebCodecs.
-      // Interlaced H.264 (frame_mbs_only_flag == 0) cannot safely mix with progressive WebCodecs bridges (AVFoundation -11821).
-      const framing0 = h264Framing(used[0].config?.description);
-      if (s0.codec !== 'h264' || s0.hdr || s0.fullRange || framing0 === null ||
-          used.some((src) => h264SpsInterlaced(src.config?.description))) {
+      // Non-keyframe cuts or multi-file H.264/HEVC joins: copy interior GOPs verbatim with per-file inline parameter
+      // sets, and bridge only non-keyframe cut boundaries via WebCodecs (using WASM FFmpeg bridge decoding when the
+      // browser's VideoDecoder shifts colour range, e.g. Safari).
+      // Interlaced streams cannot safely mix with progressive WebCodecs bridges (AVFoundation -11821).
+      const framing0 = smartFraming(s0.codec, used[0].config?.description);
+      if ((s0.codec !== 'h264' && s0.codec !== 'hevc') || s0.pixelFormat !== 'yuv420p' || s0.hdr || s0.fullRange ||
+          framing0 === null || used.some((src) => videoSpsInterlaced(s0.codec, src.config?.description))) {
         return firstCutNo !== null ? noCopy('cut', { at: firstCutNo }) : noCopy('codec');
       }
       const runs = [];
@@ -364,9 +527,17 @@ export async function planCopy(ff, given) {
         const key = joined ? piece.file : undefined;
         const input = inputOf.get(key);
         const { start, end } = cuts[i];
+        // A non-keyframe cut on piece 0 gets a head bridge before the copied packets, so its copied
+        // start is no longer the first picture of the output and must be a clean IDR/BLA break (not HEVC CRA).
+        const startForCopy = i === 0 && !multi && start.answer === CUT.NO && s0.codec === 'hevc'
+          ? readers.get(key).cut(byFile.get(key).info.video, piece.startUs, 2)
+          : start;
+        if (startForCopy !== start && WHY[startForCopy.answer] && startForCopy.answer !== CUT.HIDDEN) {
+          return noCopy(WHY[startForCopy.answer]);
+        }
         const copyStartUs = start.answer === CUT.OK
           ? piece.startUs
-          : (start.nearest[1] !== null && start.nearest[1] > piece.startUs && start.nearest[1] < piece.endUs ? start.nearest[1] : null);
+          : (startForCopy.nearest[1] !== null && startForCopy.nearest[1] > piece.startUs && startForCopy.nearest[1] < piece.endUs ? startForCopy.nearest[1] : null);
         const copyEndUs = copyStartUs === null
           ? null
           : end.answer === CUT.OK
@@ -418,29 +589,37 @@ export async function planCopy(ff, given) {
       if (copiedUs <= 0) return noCopy('cut', { at: firstCutNo });
 
       if (hasBridges) {
-        if (prefer.decode === 'ffmpeg' || prefer.encode === 'ffmpeg') return noCopy('cut', { at: firstCutNo });
+        if (prefer.encode === 'ffmpeg') return noCopy('cut', { at: firstCutNo });
         const keys = [...bridgedKeys];
         const maxBitRate = Math.max(...used.map((src) => {
           const st = src.info.streams[src.info.video];
           return st.bitRate > 0 ? st.bitRate : (src.blob.size * 8e6) / src.info.durationUs;
         }));
         const [decList, enc] = await Promise.all([
-          Promise.all(keys.map((key) => {
-            const src = byFile.get(key);
-            return decoderFor(src.info.streams[src.info.video], src.config);
-          })),
+          prefer.decode === 'ffmpeg'
+            ? Promise.resolve(keys.map(() => null))
+            : Promise.all(keys.map((key) => {
+              const src = byFile.get(key);
+              return decoderFor(src.info.streams[src.info.video], src.config);
+            })),
           bridgeEncoderFor(s0, used[0].config, {
             fps: rate0.fpsNum / rate0.fpsDen,
             bitRate: maxBitRate,
             configs: used.map((src) => src.config),
           }),
         ]);
-        if (decList.some((d) => !d) || !enc) return noCopy('cut', { at: firstCutNo });
+        if (!enc) return noCopy('cut', { at: firstCutNo });
+        const allBrowserDec = decList.every((d) => d !== null);
         let picked = null;
+        let bridgeDecode = false;
         for (let cand = enc; cand !== null; ) {
           try {
-            if (await probeBridgeFullRange(ff, cand, Boolean(s0.fullRange), signal)) {
+            const mode = await probeBridgeFullRange(
+              ff, s0.codec, cand, s0, allBrowserDec ? decList[0] : null, prefer.decode, signal,
+            );
+            if (mode) {
               picked = cand;
+              bridgeDecode = mode;
               break;
             }
             break;
@@ -453,11 +632,22 @@ export async function planCopy(ff, given) {
             throw err;
           }
         }
-        if (!picked) {
+        if (!picked || !bridgeDecode) {
           return noCopy('cut', firstCutNo !== null ? { at: firstCutNo } : undefined);
         }
+        if (bridgeDecode === 'ffmpeg' && keys.some((key) => byFile.get(key).info.streams[byFile.get(key).info.video].onlyBrowser)) {
+          return noCopy('cut', firstCutNo !== null ? { at: firstCutNo } : undefined);
+        }
+        if (s0.codec === 'hevc') {
+          const speedRatio = await probeHevcBridgeSpeedRatio(ff, picked, s0, signal);
+          const bridgeCount = runs.reduce((n, r) => n + (r.headBridge ? 1 : 0) + (r.tailBridge ? 1 : 0), 0);
+          if (!isHevcBridgeWorthwhile({ encodedUs, totalOutUs: outOffsetUs, bridgeCount, speedRatio, bridgeDecode })) {
+            return noCopy('cut', firstCutNo !== null ? { at: firstCutNo } : undefined);
+          }
+        }
         if (picked !== enc) rememberGoodEncoder(enc, picked);
-        smartDecoders = new Map(keys.map((k, idx) => [k, decList[idx]]));
+        smartBridgeDecode = bridgeDecode;
+        smartDecoders = bridgeDecode === 'browser' ? new Map(keys.map((k, idx) => [k, decList[idx]])) : null;
         smartEncoder = picked;
       }
       smartRuns = runs;
@@ -495,7 +685,7 @@ export async function planCopy(ff, given) {
     }
     const out = bytes === null ? { possible: true, sound: copySound, encodedUs, inputs: used } : { possible: true, sound: copySound, bytes, encodedUs, inputs: used };
     if (smartRuns !== null) {
-      Object.assign(out, { smart: true, runs: smartRuns, smartDecoders, smartEncoder });
+      Object.assign(out, { smart: true, runs: smartRuns, smartDecoders, smartEncoder, smartBridgeDecode });
     }
     return out;
   } catch (error) {

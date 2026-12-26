@@ -449,7 +449,7 @@ const ops = {
     const raw = wanted === 'never'
       ? { possible: false, because: 'never', sound: hasOutSound ? 'encode' : 'none' }
       : await outliving(async () => planCopy(await ffmpeg(), { ...file, edit: complete(edit, durations(file)), size, sound, sounds, overlays, signal }));
-    const { runs, inputs: copyInputs, smartDecoders, smartEncoder, ...copy } = raw;
+    const { runs, inputs: copyInputs, smartDecoders, smartEncoder, smartBridgeDecode, ...copy } = raw;
     return { ...madeBy(inputs, format === 'gif' ? null : await outsideEncoder(size, file.prefer)), copy };
   },
 
@@ -504,6 +504,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
           blob: file.blob, info: file.info, inputs: copyPlan.inputs ?? null, output, edit, size, copy: what, sound, sounds,
           soundEncoder: useSoundEnc,
           smartRuns: copyPlan.runs ?? null, smartDecoders: copyPlan.smartDecoders ?? null, smartEncoder: copyPlan.smartEncoder ?? null,
+          smartBridgeDecode: copyPlan.smartBridgeDecode ?? 'browser',
           signal,
           onProgress: (progress) => tell({ progress, bytes: output.size, decodedBy: null, encodedBy: null }),
         });

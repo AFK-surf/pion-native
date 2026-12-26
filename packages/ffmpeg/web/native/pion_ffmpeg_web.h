@@ -13,6 +13,7 @@
 // export: pion_ffmpeg_version pion_ffmpeg_license pion_ffmpeg_strerror pion_ffmpeg_free
 // export: pion_ffmpeg_set_log_level pion_ffmpeg_reader_open pion_ffmpeg_reader_close pion_ffmpeg_reader_info
 // export: pion_ffmpeg_reader_stream pion_ffmpeg_web_reader_sound
+// export: pion_ffmpeg_web_reader_seek_video pion_ffmpeg_web_reader_video
 // export: pion_ffmpeg_web_reader_cut pion_ffmpeg_web_reader_bytes
 // export: pion_ffmpeg_web_reader_config pion_ffmpeg_web_reader_scan pion_ffmpeg_web_job_open pion_ffmpeg_web_job_restart
 // export: pion_ffmpeg_web_job_step pion_ffmpeg_web_job_hurry
@@ -65,6 +66,16 @@ int64_t pion_ffmpeg_web_reader_bytes(int64_t reader, int32_t index, int64_t star
 // fails. PION_FFMPEG_E_NO_STREAM: the input has none, or the reader was opened without.
 int64_t pion_ffmpeg_web_reader_sound(int64_t reader, uint8_t **out, int64_t *info);
 
+// Seeks a reader's video stream to a keyframe at or before `at_us` (us from input start) and flushes its decoder.
+int32_t pion_ffmpeg_web_reader_seek_video(int64_t reader, int64_t at_us);
+
+// Decodes the next raw yuv420p/yuvj420p video frame in stored orientation without filtering or colour conversion.
+// Stops reading packets and flushes when reaching a clean keyframe at or past `cut_end_us - CUT_NEAR_US` or when
+// decode timestamp exceeds `stop_us` (pass < 0 to disable either bound).
+// Returns 1 with info[10] = { data[0], linesize[0], data[1], linesize[1], data[2], linesize[2], width, height,
+// pts_us, dur_us } (valid until next call), 0 at end, or < 0 on error.
+int32_t pion_ffmpeg_web_reader_video(int64_t reader, int64_t cut_end_us, int64_t stop_us, int64_t *info);
+
 // Job configuration cells.
 #define PION_FFMPEG_JCFG_DECODE    0 // 1: the caller decodes the video, 0: FFmpeg
 #define PION_FFMPEG_JCFG_ENCODE    1 // 1: the caller encodes the video, as H.264 in Annex B; 0: FFmpeg
@@ -88,7 +99,7 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t reader, uint8_t **out, int64_t *inf
 #define PION_FFMPEG_JOB_COPY_PICTURES    1
 #define PION_FFMPEG_JOB_COPY_ALL         2
 #define PION_FFMPEG_JOB_COPY_PARTS       3
-#define PION_FFMPEG_JOB_COPY_SMART_VIDEO 4 // bit flag combinable with COPY_PICTURES or COPY_PARTS for H.264 non-keyframe GOP bridges
+#define PION_FFMPEG_JOB_COPY_SMART_VIDEO 4 // bit flag combinable with COPY_PICTURES or COPY_PARTS for H.264/HEVC non-keyframe GOP bridges
 #define PION_FFMPEG_INPUT_DECODE   1 // bits for each joined input: the caller decodes its video,
 #define PION_FFMPEG_INPUT_SOUND    2 // and its sound is taken
 #define PION_FFMPEG_INPUT_CUT_SHORT 4 // it lacks its end: a part that goes on where it stops is PION_FFMPEG_E_CUT_SHORT
@@ -211,8 +222,9 @@ int32_t pion_ffmpeg_web_job_audio_packet(int64_t h, const uint8_t *data, int64_t
 // when paused at PION_FFMPEG_JOB_PART) run to `[copy_start_us, copy_end_us)` in input microseconds.
 // Setting `copy_start_us >= copy_end_us` skips verbatim video copying for that run (bridge-only run).
 int32_t pion_ffmpeg_web_job_copy_window(int64_t h, int64_t copy_start_us, int64_t copy_end_us);
-// Writes one H.264 Annex B bridge packet (key packets must contain inline SPS/PPS + IDR) into a smart-video copy job
-// at `pts_us` with `dur_us` in output microseconds; converts to 4-byte AVCC automatically when the source stream is AVCC.
+// Writes one H.264 or HEVC Annex B bridge packet (key packets must contain inline parameter sets + IRAP/IDR) into a
+// smart-video copy job at `pts_us` with `dur_us` in output microseconds; converts to 4-byte AVCC/HVCC automatically
+// when the source stream uses length-prefixed framing.
 int32_t pion_ffmpeg_web_job_bridge_packet(int64_t h, const uint8_t *data, int64_t len, int64_t pts_us,
                                           int64_t dur_us, int32_t key);
 // Video packet accounting for a finished job: info[3] = { bridge_written, copied_written, muxed_nb_frames } for copy jobs,

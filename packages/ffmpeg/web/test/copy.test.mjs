@@ -1825,8 +1825,8 @@ test('always-on frame-count and timestamp integrity gates catch silent encoder d
   assert.equal(planRange.smart2.possible, false, `cached probe must keep refusing smart-cut: ${JSON.stringify(planRange.smart2)}`);
   assert.equal(planRange.smart2.because, 'cut');
 
-  // 7b. Bridge colour range mismatch in plan() (decoder-side, as in Safari): VideoEncoder preserves range on synthetic I420,
-  // but VideoDecoder outputs fullRange:true so the round-trip encode emits full-range SPS -> plan() catches it with because:'cut'.
+  // 7b. Bridge colour range mismatch on decoder-side only (as in Safari): VideoEncoder preserves range on synthetic I420,
+  // while VideoDecoder outputs fullRange:true -> plan() routes bridge decode to WASM FFmpeg (possible:true) and export copies cleanly!
   const planDecodeRange = await page.run(async ({ name, smartEdit }) => {
     const own = faulty();
     try {
@@ -1835,7 +1835,13 @@ test('always-on frame-count and timestamp integrity gates catch silent encoder d
       try {
         const smart = await media.plan(smartEdit);
         const kf = await media.plan({ parts: [{ startUs: 2_000_000, endUs: 4_000_000 }] });
-        return { smart: smart.copy, kf: kf.copy };
+        const { file, ...done } = await media.export(smartEdit, { sink: 'memory' });
+        const b64 = await new Promise((resolve) => {
+          const fr = new FileReader();
+          fr.onload = () => resolve(fr.result.slice(fr.result.indexOf(',') + 1));
+          fr.readAsDataURL(file);
+        });
+        return { smart: smart.copy, kf: kf.copy, done, b64 };
       } finally {
         await media.close();
       }
@@ -1843,10 +1849,21 @@ test('always-on frame-count and timestamp integrity gates catch silent encoder d
       own.close();
     }
   }, { name: 'num-gate.mp4', smartEdit });
-  assert.equal(planDecodeRange.smart.possible, false, `plan must refuse full-range bridge decoder: ${JSON.stringify(planDecodeRange.smart)}`);
-  assert.equal(planDecodeRange.smart.because, 'cut', `plan decoder mismatch because must be 'cut': ${JSON.stringify(planDecodeRange.smart)}`);
-  assert.equal(planDecodeRange.kf.possible, true, `keyframe-aligned cut must still copy when bridge decoder outputs full-range: ${JSON.stringify(planDecodeRange.kf)}`);
+  assert.equal(planDecodeRange.smart.possible, true, `plan must route full-range bridge decoder to WASM FFmpeg: ${JSON.stringify(planDecodeRange.smart)}`);
+  assert.ok(planDecodeRange.smart.encodedUs > 0, `expected bridged encodedUs > 0: ${JSON.stringify(planDecodeRange.smart)}`);
+  assert.equal(planDecodeRange.kf.possible, true, `keyframe-aligned cut must still copy: ${JSON.stringify(planDecodeRange.kf)}`);
   assert.equal(planDecodeRange.kf.encodedUs, 0);
+  assert.equal(planDecodeRange.done.copied, true, `Safari-like decoder range fallback must copy via WASM FFmpeg: fellBack=${planDecodeRange.done.fellBack}`);
+  assert.equal(planDecodeRange.done.fellBack, null, `unexpected fellBack=${planDecodeRange.done.fellBack}`);
+  const safariPath = at(`gate-safari-dec-${++made}.mp4`);
+  await writeFile(safariPath, Buffer.from(planDecodeRange.b64, 'base64'));
+  const { stderr: safariErr } = await ffmpeg('-xerror', '-i', safariPath, '-f', 'null', '-');
+  assert.equal(safariErr.toString(), '', `Safari-like bridge decode ffmpeg -xerror stderr`);
+  const safariDecoded = await decodeNumbered(safariPath, 640, 360);
+  assert.equal(safariDecoded.length, expectedSmart.length, `Safari-like bridge decode frame count ${safariDecoded.length} != ${expectedSmart.length}`);
+  for (let i = 0; i < expectedSmart.length; i++) {
+    assert.deepEqual([safariDecoded[i].fileId, safariDecoded[i].frameIdx], [expectedSmart[i].fileId, expectedSmart[i].frameIdx], `Safari-like bridge frame ${i} mismatch`);
+  }
 
   // 8. Export-time bridge colour range gate: probe passes (keyframes #1 seed + #2 round-trip untouched), real bridge keyframe (#3)
   // emits full-range SPS -> BridgeCoder catches the mismatch, aborts copy, and falls back cleanly to full H.264 re-encode.
@@ -2905,4 +2922,257 @@ test('worker AudioEncoder faults fall back to FFmpeg AAC while preserving pictur
   assert.deepEqual(r.afterReuse, { copied: true, sound: 'encode', fellBack: null });
   await writeFile(at('fault-reuse.mp4'), Buffer.from(r.reuseBytes));
   await shows(at('fault-reuse.mp4'), origFrames, 'post-cancel reuse keeps verbatim pictures');
+});
+
+test('WASM FFmpeg raw bridge decode (prefer.decode=ffmpeg) and HEVC smart-cut preserve exact frames and studio colour range', async () => {
+  // 1. Solid studio-range clips (BT.709 and BT.601, bf=3) exported with prefer:{decode:'ffmpeg'} must copy cleanly with zero seam colour shift.
+  for (const [tag, cs, cp, trc] of [
+    ['709', 'bt709', 'bt709', 'bt709'],
+    ['601', 'smpte170m', 'smpte170m', 'smpte170m'],
+  ]) {
+    const fn = `raw-bridge-${tag}.mp4`;
+    await ffmpeg(
+      '-f', 'lavfi', '-i', 'color=c=#B07040:s=320x180:r=30:d=6',
+      '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=6',
+      '-vf', `scale=out_color_matrix=${cs}:out_range=tv,format=yuv420p`,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-preset', 'ultrafast',
+      '-g', '60', '-keyint_min', '60', '-sc_threshold', '0', '-bf', '3', '-x264-params', 'open-gop=0:b-adapt=0',
+      '-colorspace', cs, '-color_primaries', cp, '-color_trc', trc, '-color_range', 'tv',
+      '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', at(fn),
+    );
+    const out = await exported(fn, edit([[1_300_000, 4_700_000]]), { prefer: { decode: 'ffmpeg' } });
+    assert.deepEqual([out.copied, out.fellBack], [true, null], `${tag} prefer.decode=ffmpeg must smart-cut copy`);
+    const { stderr } = await ffmpeg('-xerror', '-i', out.path, '-f', 'null', '-');
+    assert.equal(stderr.toString(), '', `${tag} ffmpeg -xerror`);
+    // Compare Y/U/V across the head bridge (0.2s) and copied interior (1.5s): studio-range colours must match within <=2.
+    const sampleYuv = async (p, seekS) => {
+      const { stdout } = await ffmpeg('-ss', String(seekS), '-i', p, '-frames:v', '1', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-');
+      const w = 320, h = 180;
+      const y = stdout[Math.floor(h / 2) * w + Math.floor(w / 2)];
+      const u = stdout[w * h + Math.floor(h / 4) * (w / 2) + Math.floor(w / 4)];
+      const v = stdout[w * h + (w * h) / 4 + Math.floor(h / 4) * (w / 2) + Math.floor(w / 4)];
+      return [y, u, v];
+    };
+    const bYuv = await sampleYuv(out.path, 0.2);
+    const cYuv = await sampleYuv(out.path, 1.5);
+    const maxD = Math.max(Math.abs(bYuv[0] - cYuv[0]), Math.abs(bYuv[1] - cYuv[1]), Math.abs(bYuv[2] - cYuv[2]));
+    assert.ok(maxD <= 2, `${tag} seam YUV drift too large: bridge=${bYuv} copy=${cYuv} maxD=${maxD}`);
+    // Also verify bridge and copied frames carry identical VUI colour tags and matching RGB24 pixels (catches encoders omitting VUI colour_description).
+    const frameTags = async (interval) => {
+      const { stdout } = await run('ffprobe', [
+        '-v', 'error', '-select_streams', 'v:0', '-show_frames', '-read_intervals', interval,
+        '-show_entries', 'frame=color_range,color_space,color_primaries,color_transfer', '-of', 'compact=p=0', out.path,
+      ]);
+      return stdout.toString().trim().split('|').filter((s) => s.startsWith('color_')).join('|');
+    };
+    const bTags = await frameTags('%+#1');
+    const cTags = await frameTags('1.2%+#1');
+    assert.equal(bTags, cTags, `${tag} bridge vs copied VUI colour tags diverged: bridge=[${bTags}] copy=[${cTags}]`);
+    const sampleRgb = async (seekS) => {
+      const { stdout } = await ffmpeg('-ss', String(seekS), '-i', out.path, '-frames:v', '1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-');
+      const off = (Math.floor(180 / 2) * 320 + Math.floor(320 / 2)) * 3;
+      return [stdout[off], stdout[off + 1], stdout[off + 2]];
+    };
+    const bRgb = await sampleRgb(0.2);
+    const cRgb = await sampleRgb(1.5);
+    const maxRgbD = Math.max(Math.abs(bRgb[0] - cRgb[0]), Math.abs(bRgb[1] - cRgb[1]), Math.abs(bRgb[2] - cRgb[2]));
+    assert.ok(maxRgbD <= 4, `${tag} seam RGB24 drift too large: bridge=${bRgb} copy=${cRgb} maxRgbD=${maxRgbD}`);
+  }
+
+  // 2. 8-bit SDR HEVC (if libx265 is installed): keyframe cut always copies; non-keyframe cut smart-cuts when browser HEVC VideoEncoder is available, or falls back cleanly when absent.
+  const encList = (await run('ffmpeg', ['-hide_banner', '-encoders'])).stdout.toString();
+  if (encList.includes('libx265')) {
+    await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30:d=6',
+      '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=6',
+      '-c:v', 'libx265', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast', '-tag:v', 'hvc1',
+      '-x265-params', 'keyint=60:min-keyint=60:scenecut=0:open-gop=0:bframes=2:log-level=error',
+      '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', at('hevc-sdr.mp4'),
+    );
+    const kfPlan = await plan('hevc-sdr.mp4', edit([[0, 4_000_000]]));
+    assert.deepEqual([kfPlan.possible, kfPlan.encodedUs], [true, 0], `HEVC keyframe copy plan: ${JSON.stringify(kfPlan)}`);
+    const kfOut = await exported('hevc-sdr.mp4', edit([[0, 4_000_000]]));
+    assert.deepEqual([kfOut.copied, kfOut.fellBack], [true, null], 'HEVC keyframe copy export');
+    const smartPlan = await plan('hevc-sdr.mp4', edit([[1_300_000, 4_700_000]]));
+    const smartOut = await exported('hevc-sdr.mp4', edit([[1_300_000, 4_700_000]]));
+    assert.equal(smartOut.copied, smartPlan.possible, `HEVC non-kf copy=${smartOut.copied} must match plan=${smartPlan.possible} (fellBack=${smartOut.fellBack})`);
+    const { stderr } = await ffmpeg('-xerror', '-i', smartOut.path, '-f', 'null', '-');
+    assert.equal(stderr.toString(), '', 'HEVC non-kf ffmpeg -xerror');
+
+    // Open-GOP HEVC (CRAs at 2s/4s/8s/10s, clean IDR at 0s and 6s): non-keyframe cut on piece 0 must bridge past CRAs to the clean IDR at 6s so copy_video never rejects it.
+    await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30:d=6',
+      '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=6',
+      '-c:v', 'libx265', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast', '-tag:v', 'hvc1',
+      '-x265-params', 'keyint=60:min-keyint=60:scenecut=0:open-gop=1:bframes=2:log-level=error',
+      '-c:a', 'aac', '-b:a', '128k', at('hevc-opengop-seg.mp4'),
+    );
+    await writeFile(at('hevc-opengop.txt'), `file '${at('hevc-opengop-seg.mp4')}'\nfile '${at('hevc-opengop-seg.mp4')}'\n`);
+    await ffmpeg('-f', 'concat', '-safe', '0', '-i', at('hevc-opengop.txt'), '-c', 'copy', '-movflags', '+faststart', at('hevc-opengop.mp4'));
+    const openPlan = await plan('hevc-opengop.mp4', edit([[500_000, 10_500_000]]));
+    const openOut = await exported('hevc-opengop.mp4', edit([[500_000, 10_500_000]]));
+    assert.equal(openOut.copied, openPlan.possible, `Open-GOP HEVC copy=${openOut.copied} must match plan=${openPlan.possible} (fellBack=${openOut.fellBack})`);
+    if (openPlan.possible) {
+      assert.equal(openOut.fellBack, null, `Open-GOP HEVC fell back: ${openOut.fellBack}`);
+      assert.ok(openPlan.encodedUs >= 5_000_000, `expected bridge past CRA to 6s IDR, got encodedUs=${openPlan.encodedUs}`);
+    }
+    const { stderr: openErr } = await ffmpeg('-xerror', '-i', openOut.path, '-f', 'null', '-');
+    assert.equal(openErr.toString(), '', 'Open-GOP HEVC ffmpeg -xerror');
+
+    // MPEG-TS (Annex B) HEVC source: multi-stsd hvc1 via AV_PKT_DATA_NEW_EXTRADATA must decode cleanly with full frame count.
+    await ffmpeg('-i', at('hevc-sdr.mp4'), '-c', 'copy', '-bsf:v', 'hevc_mp4toannexb', at('hevc-sdr.ts'));
+    const tsPlan = await plan('hevc-sdr.ts', edit([[1_300_000, 4_700_000]]));
+    const tsOut = await exported('hevc-sdr.ts', edit([[1_300_000, 4_700_000]]));
+    assert.equal(tsOut.copied, tsPlan.possible, `HEVC MPEG-TS copy=${tsOut.copied} must match plan=${tsPlan.possible} (fellBack=${tsOut.fellBack})`);
+    const { stderr: tsErr } = await ffmpeg('-xerror', '-i', tsOut.path, '-f', 'null', '-');
+    assert.equal(tsErr.toString(), '', 'HEVC MPEG-TS ffmpeg -xerror');
+    const { stdout: tsCnt } = await run('ffprobe', ['-v', 'error', '-count_frames', '-select_streams', 'v:0', '-show_entries', 'stream=nb_read_frames', '-of', 'default=nw=1:nk=1', tsOut.path]);
+    assert.ok(Math.abs(Number(tsCnt.trim()) - 102) <= 1, `HEVC MPEG-TS frame count: got ${tsCnt.trim()}, want ~102`);
+
+    // HEVC with RADL leading frames (IDR_W_RADL + radl=2): bridges must decode past IDR_W_RADL so leading frames are never dropped.
+    await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30:d=6',
+      '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=6',
+      '-c:v', 'libx265', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast', '-tag:v', 'hvc1',
+      '-x265-params', 'keyint=60:min-keyint=60:scenecut=0:open-gop=0:bframes=3:b-adapt=0:radl=2:log-level=error',
+      '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', at('hevc-radl.mp4'),
+    );
+    // Regression check at the WASM demux layer (runs even without a browser HEVC HW encoder):
+    // BridgeCoder opens a preview demux job (output=null, decodeOutside=true, encodeOutside=true);
+    // IDR_W_RADL keyframes MUST report pkt.clean === false so browser-decode bridges never stop before RADL leading frames,
+    // while closed-GOP IDR_N_LP keyframes (hevc-sdr.mp4) still report pkt.clean === true.
+    const demuxClean = await page.run(async () => {
+      const code = `
+        import { loadFfmpeg } from '${location.origin}/src/load.js';
+        onunhandledrejection = ({ reason }) => { throw reason; };
+        onmessage = async ({ data: { radl, sdr } }) => {
+          const ff = await loadFfmpeg();
+          const inspect = (blob) => {
+            const job = ff.openJob(blob, null, {
+              parts: [{ startUs: 0, endUs: 6_000_000, speed: 1 }],
+              video: true, audio: false, decodeOutside: true, encodeOutside: true,
+              width: 320, height: 180, fpsNum: 30, fpsDen: 1, videoBitRate: 0, audioBitRate: 0,
+              videoFilters: '', audioFilters: '',
+            });
+            const keys = [];
+            try {
+              for (let step; (step = job.step()) !== 0; ) {
+                if (step === 2) {
+                  const pkt = job.packet();
+                  if (pkt.key) keys.push({ ptsUs: pkt.ptsUs, clean: pkt.clean });
+                }
+              }
+            } finally {
+              job.close();
+            }
+            return keys;
+          };
+          postMessage({ radl: inspect(radl), sdr: inspect(sdr) });
+        };
+      `;
+      const worker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })), { type: 'module' });
+      const done = new Promise((resolve, reject) => Object.assign(worker, {
+        onmessage: ({ data }) => resolve(data),
+        onerror: (event) => reject(new Error(event.message)),
+      }));
+      worker.postMessage({ radl: await bytes('hevc-radl.mp4'), sdr: await bytes('hevc-sdr.mp4') });
+      return done.finally(() => worker.terminate());
+    });
+    const radlInterior = demuxClean.radl.filter((k) => k.ptsUs > 0);
+    assert.ok(radlInterior.length >= 2, `expected >=2 interior IDR_W_RADL keys, got ${JSON.stringify(demuxClean.radl)}`);
+    assert.ok(radlInterior.every((k) => !k.clean), `IDR_W_RADL must report clean=false on bridge demux: ${JSON.stringify(demuxClean.radl)}`);
+    assert.ok(demuxClean.sdr.length >= 2 && demuxClean.sdr.every((k) => k.clean), `IDR_N_LP must report clean=true: ${JSON.stringify(demuxClean.sdr)}`);
+
+    for (const [label, parts, wantFrames] of [
+      ['HEVC RADL [1.3,4.7]', [[1_300_000, 4_700_000]], 102],
+      ['HEVC RADL [0,2.0]', [[0, 2_000_000]], 60],
+    ]) {
+      const rPlan = await plan('hevc-radl.mp4', edit(parts));
+      const rOut = await exported('hevc-radl.mp4', edit(parts));
+      assert.equal(rOut.copied, rPlan.possible, `${label} copy=${rOut.copied} must match plan=${rPlan.possible} (fellBack=${rOut.fellBack})`);
+      const { stderr: rErr } = await ffmpeg('-xerror', '-i', rOut.path, '-f', 'null', '-');
+      assert.equal(rErr.toString(), '', `${label} ffmpeg -xerror`);
+      const { stdout: rCnt } = await run('ffprobe', ['-v', 'error', '-count_frames', '-select_streams', 'v:0', '-show_entries', 'stream=nb_read_frames', '-of', 'default=nw=1:nk=1', rOut.path]);
+      assert.equal(Number(rCnt.trim()), wantFrames, `${label}: expected exact ${wantFrames} frames (no dropped RADL leading frames), got ${rCnt.trim()}`);
+    }
+
+    // 1-frame bridge immediately before a 2.0s IDR + 2-file HEVC join (with different CTU/SPS), then play & seek all 4
+    // HEVC smart-cut outputs in browser <video> to ensure Chrome/WebKit never hit PIPELINE_ERROR_DECODE across seams.
+    if (smartPlan.possible) {
+      const oneFrameOut = await exported('hevc-sdr.mp4', edit([[1_966_667, 4_700_000]]));
+      assert.deepEqual([oneFrameOut.copied, oneFrameOut.fellBack], [true, null], 'HEVC 1-frame bridge copy');
+      const { stderr: ofErr } = await ffmpeg('-xerror', '-i', oneFrameOut.path, '-f', 'null', '-');
+      assert.equal(ofErr.toString(), '', 'HEVC 1-frame bridge ffmpeg -xerror');
+
+      await ffmpeg(
+        '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30:d=6',
+        '-f', 'lavfi', '-i', 'sine=f=660:r=48000:d=6',
+        '-c:v', 'libx265', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast', '-tag:v', 'hvc1',
+        '-x265-params', 'keyint=60:min-keyint=60:scenecut=0:open-gop=0:bframes=2:ctu=32:log-level=error',
+        '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', at('hevc-sdr-b.mp4'),
+      );
+      const joinEdit = {
+        parts: [
+          { input: 0, startUs: 1_300_000, endUs: 3_300_000, speed: 1, volume: 1 },
+          { input: 1, startUs: 1_300_000, endUs: 3_300_000, speed: 1, volume: 1 },
+        ],
+        size: { width: 320, height: 180, fps: 30 },
+        audio: { sampleRate: 48000, channels: 2 },
+      };
+      const joinOut = await exported(['hevc-sdr.mp4', 'hevc-sdr-b.mp4'], joinEdit);
+      assert.deepEqual([joinOut.copied, joinOut.fellBack], [true, null], 'HEVC 2-file join copy');
+      const { stderr: jErr } = await ffmpeg('-xerror', '-i', joinOut.path, '-f', 'null', '-');
+      assert.equal(jErr.toString(), '', 'HEVC 2-file join ffmpeg -xerror');
+
+      const playCheck = async (label, filePath) => {
+        const name = filePath.slice(dir.length + 1);
+        const res = await page.run(async (rel) => {
+          const v = document.createElement('video');
+          v.muted = true;
+          v.preload = 'auto';
+          document.body.append(v);
+          const url = URL.createObjectURL(await bytes(rel));
+          try {
+            let frames = 0;
+            const onFrame = () => {
+              frames++;
+              if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(onFrame);
+            };
+            if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(onFrame);
+            const how = await new Promise((resolve) => {
+              const t = setTimeout(() => resolve('timeout'), 15_000);
+              v.onerror = () => { clearTimeout(t); resolve(`error ${v.error?.code} ${v.error?.message || ''}`); };
+              v.onended = () => { clearTimeout(t); resolve('ended'); };
+              v.src = url;
+              v.play().catch((e) => { clearTimeout(t); resolve(`play-reject ${e?.message || e}`); });
+            });
+            const seeks = [];
+            if (how === 'ended' && Number.isFinite(v.duration) && v.duration > 0) {
+              for (const f of [0.05, 0.3, 0.5, 0.75, 0.95]) {
+                const s = await new Promise((resolve) => {
+                  const t = setTimeout(() => resolve('hang'), 5000);
+                  v.onseeked = () => { clearTimeout(t); resolve('ok'); };
+                  v.onerror = () => { clearTimeout(t); resolve(`error ${v.error?.code} ${v.error?.message || ''}`); };
+                  v.currentTime = v.duration * f;
+                });
+                seeks.push(s);
+                if (s !== 'ok') break;
+              }
+            }
+            return { how, frames, at: v.currentTime, len: v.duration, seeks };
+          } finally {
+            v.remove();
+            URL.revokeObjectURL(url);
+          }
+        }, name);
+        assert.equal(res.how, 'ended', `${label} <video> playback failed: ${JSON.stringify(res)}`);
+        assert.deepEqual(res.seeks, ['ok', 'ok', 'ok', 'ok', 'ok'], `${label} <video> seeks failed: ${JSON.stringify(res)}`);
+        assert.ok(res.frames > 0, `${label} <video> rendered 0 frames: ${JSON.stringify(res)}`);
+      };
+      await playCheck('HEVC MP4 smart-cut', smartOut.path);
+      await playCheck('HEVC MPEG-TS smart-cut', tsOut.path);
+      await playCheck('HEVC 1-frame bridge', oneFrameOut.path);
+      await playCheck('HEVC 2-file join', joinOut.path);
+    }
+  }
 });

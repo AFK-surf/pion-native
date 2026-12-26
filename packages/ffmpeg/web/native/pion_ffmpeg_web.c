@@ -344,10 +344,16 @@ typedef struct smart_audio {
 // Pictures that go into the file as they are. A run is made of parts that follow each other in the input.
 typedef struct copied {
     int mode; // PION_FFMPEG_JOB_COPY_PICTURES / ALL / PARTS
-    int smart_video; // 1 when PION_FFMPEG_JOB_COPY_SMART_VIDEO is set (H.264 non-keyframe bridges + inline SPS/PPS)
-    int is_avcc; // 1 when source H.264 packets use 4-byte AVCC length prefixes, 0 for Annex B
-    uint8_t *src_sps_pps; // pre-formatted source SPS+PPS (AVCC or Annex B) prepended before copied keyframes
+    int smart_video; // 1 when PION_FFMPEG_JOB_COPY_SMART_VIDEO is set (H.264/HEVC non-keyframe bridges + inline parameter sets)
+    enum AVCodecID video_codec_id; // AV_CODEC_ID_H264 or AV_CODEC_ID_HEVC when smart_video == 1
+    int is_avcc; // 1 when output packets use 4-byte AVCC/HVCC length prefixes, 0 for Annex B
+    int input_is_annexb_hevc; // 1 when current HEVC input packets are Annex B and converted to HVCC on copy
+    uint8_t *src_sps_pps; // pre-formatted source SPS+PPS (AVCC/HVCC or Annex B) prepended before copied keyframes
     int src_sps_pps_len;
+    uint8_t *src_hevc_ed; // current input's ISO/IEC 14496-15 hvcC extradata for HEVC smart-cut
+    int src_hevc_ed_len;
+    uint8_t *active_hevc_ed; // active HEVC stsd extradata (hvcC) last signaled to movenc
+    int active_hevc_ed_len;
     int src_sps_parsed;  // 1 when source H.264 SPS reorder/DPB info was parsed
     int src_max_reorder; // max source max_num_reorder_frames across all inputs
     int src_max_dpb;     // max source max_dec_frame_buffering across all inputs
@@ -572,6 +578,8 @@ static void job_free(job_t *j) {
         av_packet_free(&j->copy.undated[i]);
     }
     free(j->copy.src_sps_pps);
+    free(j->copy.src_hevc_ed);
+    free(j->copy.active_hevc_ed);
     smart_free(&j->copy.smart);
     while (j->overlays != NULL) {
         overlay_t *o = j->overlays;
@@ -1971,6 +1979,19 @@ static int can_start(const AVCodecParameters *par, const AVPacket *p, int first)
            (is_clean_break(par, p) || (first && par->codec_id == AV_CODEC_ID_HEVC && slice_type(par, p) == 21));
 }
 
+// Whether a keyframe has no leading pictures (neither RASL nor RADL) that follow it in decode order with pts < key.pts,
+// so a bridge decoder may stop early before feeding this packet without dropping leading frames.
+static int is_no_leading_break(const AVCodecParameters *par, const AVPacket *p) {
+    if (!is_clean_break(par, p)) {
+        return 0;
+    }
+    if (par->codec_id == AV_CODEC_ID_HEVC) {
+        int t = slice_type(par, p);
+        return t == 18 || t == 20; // BLA_N_LP or IDR_N_LP only; 16/17/19 may carry RADL/RASL with pts < key.pts
+    }
+    return 1;
+}
+
 // Writes a packet of the output's ticks; `*last` is the dts of the one before.
 static int put_copied(job_t *j, AVStream *out, AVPacket *p, int64_t *last) {
     if (p->dts > p->pts) {
@@ -2184,6 +2205,79 @@ static void h264_bw_copy_bits(h264_bw_t *bw, const uint8_t *src, int n_bits) {
     }
 }
 
+static void h264_bw_put_bits(h264_bw_t *bw, uint32_t val, int n) {
+    for (int i = n - 1; i >= 0 && !bw->err; i--) {
+        h264_bw_put_bit(bw, (int)((val >> i) & 1u));
+    }
+}
+
+static void h264_bw_copy_bit_range(h264_bw_t *bw, const uint8_t *src, int from_bit, int to_bit) {
+    for (int i = from_bit; i < to_bit && !bw->err; i++) {
+        h264_bw_put_bit(bw, (src[i >> 3] >> (7 - (i & 7))) & 1);
+    }
+}
+
+static int hevc_ebsp_to_rbsp(const uint8_t *nalu, int nalu_len, uint8_t *rbsp, int cap) {
+    if (nalu_len < 2) {
+        return -1;
+    }
+    int out = 0, zeros = 0;
+    for (int i = 2; i < nalu_len; i++) {
+        uint8_t b = nalu[i];
+        if (zeros == 2 && b == 3) {
+            zeros = 0;
+            continue;
+        }
+        if (out >= cap) {
+            return -1;
+        }
+        rbsp[out++] = b;
+        zeros = b == 0 ? zeros + 1 : 0;
+    }
+    return out;
+}
+
+static int hevc_rbsp_to_ebsp(uint8_t hdr0, uint8_t hdr1, const uint8_t *rbsp, int rbsp_len, uint8_t *ebsp, int cap) {
+    if (cap < 2) {
+        return -1;
+    }
+    int out = 0, zeros = 0;
+    ebsp[out++] = hdr0;
+    ebsp[out++] = hdr1;
+    for (int i = 0; i < rbsp_len; i++) {
+        uint8_t b = rbsp[i];
+        if (zeros == 2 && b <= 3) {
+            if (out >= cap) {
+                return -1;
+            }
+            ebsp[out++] = 3;
+            zeros = 0;
+        }
+        if (out >= cap) {
+            return -1;
+        }
+        ebsp[out++] = b;
+        zeros = b == 0 ? zeros + 1 : 0;
+    }
+    return out;
+}
+
+static int hevc_rbsp_payload_bits(const uint8_t *rbsp, int rlen) {
+    int last = rlen - 1;
+    while (last >= 0 && rbsp[last] == 0) {
+        last--;
+    }
+    if (last < 0) {
+        return -1;
+    }
+    uint8_t b = rbsp[last];
+    int lsb = 0;
+    while ((b & (1u << lsb)) == 0) {
+        lsb++;
+    }
+    return last * 8 + (7 - lsb);
+}
+
 static int h264_bw_finish_rbsp(h264_bw_t *bw) {
     h264_bw_put_bit(bw, 1);
     while (!bw->err && (bw->pos & 7) != 0) {
@@ -2201,6 +2295,15 @@ typedef struct h264_sps_info {
     int frame_mbs_only;
     int vui_flag_bit;
     int has_vui;
+    int vst_start_bit;
+    int vst_end_bit;
+    int has_vst;
+    int video_format;
+    int full_range;
+    int has_colour;
+    int colour_primaries;
+    int transfer_characteristics;
+    int matrix_coefficients;
     int has_br;
     int br_flag_bit;
     int reorder_bit;
@@ -2297,12 +2400,19 @@ static int h264_parse_sps(const uint8_t *nalu, int nalu_len, h264_sps_info_t *ou
         if (h264_br_u(&br, 1) != 0) { // overscan_info_present_flag
             (void)h264_br_u(&br, 1);
         }
-        if (h264_br_u(&br, 1) != 0) { // video_signal_type_present_flag
-            (void)h264_br_u(&br, 4);
-            if (h264_br_u(&br, 1) != 0) { // colour_description_present_flag
-                (void)h264_br_u(&br, 24);
+        out->vst_start_bit = br.pos;
+        out->has_vst = (int)h264_br_u(&br, 1); // video_signal_type_present_flag
+        if (out->has_vst) {
+            out->video_format = (int)h264_br_u(&br, 3);
+            out->full_range = (int)h264_br_u(&br, 1);
+            out->has_colour = (int)h264_br_u(&br, 1); // colour_description_present_flag
+            if (out->has_colour) {
+                out->colour_primaries = (int)h264_br_u(&br, 8);
+                out->transfer_characteristics = (int)h264_br_u(&br, 8);
+                out->matrix_coefficients = (int)h264_br_u(&br, 8);
             }
         }
+        out->vst_end_bit = br.pos;
         if (h264_br_u(&br, 1) != 0) { // chroma_loc_info_present_flag
             (void)h264_br_ue(&br);
             (void)h264_br_ue(&br);
@@ -2406,67 +2516,583 @@ static int smart_record_src_sps(copied_t *c, const AVCodecParameters *par, const
     return 0;
 }
 
+static int smart_want_vui_colour(const copied_t *c, int *full_range, int *has_cd, int *pri, int *trc, int *spc) {
+    if (c->video == NULL || c->video->codecpar == NULL) {
+        return 0;
+    }
+    const AVCodecParameters *par = c->video->codecpar;
+    int p = (int)par->color_primaries;
+    int t = (int)par->color_trc;
+    int m = (int)par->color_space;
+    int has_p = p > 0 && p != AVCOL_PRI_UNSPECIFIED && p < 256;
+    int has_t = t > 0 && t != AVCOL_TRC_UNSPECIFIED && t < 256;
+    int has_m = m >= 0 && m != AVCOL_SPC_UNSPECIFIED && m < 256;
+    int has_r = par->color_range == AVCOL_RANGE_MPEG || par->color_range == AVCOL_RANGE_JPEG;
+    if (!has_p && !has_t && !has_m && !has_r) {
+        return 0;
+    }
+    *full_range = par->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
+    *has_cd = has_p || has_t || has_m;
+    *pri = has_p ? p : AVCOL_PRI_UNSPECIFIED;
+    *trc = has_t ? t : AVCOL_TRC_UNSPECIFIED;
+    *spc = has_m ? m : AVCOL_SPC_UNSPECIFIED;
+    return 1;
+}
+
+static void smart_put_vui_vst(h264_bw_t *bw, int vf, int fr, int has_cd, int pri, int trc, int spc) {
+    h264_bw_put_bit(bw, 1); // video_signal_type_present_flag = 1
+    h264_bw_put_bits(bw, (uint32_t)(vf & 7), 3);
+    h264_bw_put_bit(bw, fr ? 1 : 0);
+    h264_bw_put_bit(bw, has_cd ? 1 : 0);
+    if (has_cd) {
+        h264_bw_put_bits(bw, (uint32_t)(pri & 0xff), 8);
+        h264_bw_put_bits(bw, (uint32_t)(trc & 0xff), 8);
+        h264_bw_put_bits(bw, (uint32_t)(spc & 0xff), 8);
+    }
+}
+
 // Rewrites a bridge H.264 SPS NALU so its VUI bitstream_restriction_flag is always explicit and at least as large
-// as the maximum reorder/DPB across all source inputs, preventing FFmpeg/players from dropping copied B-frames at
-// bridge->copy seams (including mixed Baseline+B-frame or no-VUI+VUI multi-file joins).
+// as the maximum reorder/DPB across all source inputs, and its VUI video_signal_type / colour_description matches
+// the source stream (VideoToolbox WebCodecs omits VUI colour_description, causing SD/360p BT.709 seams to jump).
 // Returns patched EBSP length (>0) in `out`, or 0 if no rewrite is needed.
 static int smart_patch_bridge_sps(const copied_t *c, const uint8_t *nalu, int nalu_len, uint8_t *out, int out_cap) {
-    if (!c->src_sps_parsed || (c->src_max_reorder <= 0 && c->src_max_dpb <= 1)) {
+    int want_fr = 0, want_cd = 0, want_pri = 2, want_trc = 2, want_spc = 2;
+    int want_vst = smart_want_vui_colour(c, &want_fr, &want_cd, &want_pri, &want_trc, &want_spc);
+    int want_br_cfg = c->src_sps_parsed && (c->src_max_reorder > 0 || c->src_max_dpb > 1);
+    int want_lvl_cfg = c->src_sps_parsed && c->src_max_level > 0;
+    if (!want_br_cfg && !want_lvl_cfg && !want_vst) {
         return 0;
     }
     if (nalu_len < 4 || (nalu[0] & 0x1f) != 7 || nalu_len > 4096) {
         return 0;
     }
     uint8_t rbsp[4096];
+    int rlen = 0;
     h264_sps_info_t bs;
-    if (!h264_parse_sps(nalu, nalu_len, &bs, rbsp, (int)sizeof(rbsp), NULL)) {
+    if (!h264_parse_sps(nalu, nalu_len, &bs, rbsp, (int)sizeof(rbsp), &rlen)) {
         return 0;
     }
-    int want_reorder = (bs.has_br && bs.max_num_reorder_frames > c->src_max_reorder) ? bs.max_num_reorder_frames : c->src_max_reorder;
-    int want_dpb = (bs.has_br && bs.max_dec_frame_buffering > c->src_max_dpb) ? bs.max_dec_frame_buffering : c->src_max_dpb;
+    int want_reorder = want_br_cfg
+                           ? ((bs.has_br && bs.max_num_reorder_frames > c->src_max_reorder) ? bs.max_num_reorder_frames
+                                                                                            : c->src_max_reorder)
+                           : 0;
+    int want_dpb = want_br_cfg
+                       ? ((bs.has_br && bs.max_dec_frame_buffering > c->src_max_dpb) ? bs.max_dec_frame_buffering
+                                                                                     : c->src_max_dpb)
+                       : 1;
     if (want_dpb < want_reorder) {
         want_dpb = want_reorder;
     }
     if (want_dpb > 16) {
         want_dpb = 16;
     }
-    if (bs.has_vui && bs.has_br && want_reorder <= bs.max_num_reorder_frames && want_dpb <= bs.max_dec_frame_buffering &&
-        bs.level_idc >= c->src_max_level) {
+    int needs_level = want_lvl_cfg && bs.level_idc < c->src_max_level;
+    int needs_br = want_br_cfg && (!bs.has_vui || !bs.has_br || want_reorder > bs.max_num_reorder_frames ||
+                                   want_dpb > bs.max_dec_frame_buffering);
+    int needs_colour = want_vst && (!bs.has_vui || !bs.has_vst ||
+                                    (want_cd && (!bs.has_colour || bs.colour_primaries != want_pri ||
+                                                 bs.transfer_characteristics != want_trc || bs.matrix_coefficients != want_spc)));
+    if (!needs_level && !needs_br && !needs_colour) {
         return 0;
     }
-    if (bs.level_idc < c->src_max_level) {
+    int payload_bits = hevc_rbsp_payload_bits(rbsp, rlen);
+    if (payload_bits <= bs.vui_flag_bit || (bs.has_vui && payload_bits < bs.vst_end_bit)) {
+        return 0;
+    }
+    if (needs_level) {
         rbsp[2] = (uint8_t)c->src_max_level;
     }
     uint8_t new_rbsp[4096];
     h264_bw_t bw = {new_rbsp, (int)sizeof(new_rbsp), 0, 0};
-    if (bs.has_vui && bs.has_br) {
-        h264_bw_copy_bits(&bw, rbsp, bs.reorder_bit);
-        h264_bw_put_ue(&bw, (uint32_t)want_reorder);
-        h264_bw_put_ue(&bw, (uint32_t)want_dpb);
-    } else {
-        if (bs.has_vui) {
-            h264_bw_copy_bits(&bw, rbsp, bs.br_flag_bit);
+    if (!bs.has_vui) {
+        h264_bw_copy_bits(&bw, rbsp, bs.vui_flag_bit);
+        h264_bw_put_bit(&bw, 1); // vui_parameters_present_flag = 1
+        h264_bw_put_bit(&bw, 0); // aspect_ratio_info_present_flag = 0
+        h264_bw_put_bit(&bw, 0); // overscan_info_present_flag = 0
+        if (want_vst) {
+            smart_put_vui_vst(&bw, 5, want_fr, want_cd, want_pri, want_trc, want_spc);
         } else {
-            h264_bw_copy_bits(&bw, rbsp, bs.vui_flag_bit);
-            h264_bw_put_bit(&bw, 1); // vui_parameters_present_flag = 1
-            for (int i = 0; i < 8; i++) {
-                h264_bw_put_bit(&bw, 0); // aspect_ratio..pic_struct_present_flag = 0
-            }
+            h264_bw_put_bit(&bw, 0); // video_signal_type_present_flag = 0
         }
-        h264_bw_put_bit(&bw, 1); // bitstream_restriction_flag = 1
-        h264_bw_put_bit(&bw, 1); // motion_vectors_over_pic_boundaries_flag = 1
-        h264_bw_put_ue(&bw, 0);  // max_bytes_per_pic_denom = 0
-        h264_bw_put_ue(&bw, 0);  // max_bits_per_mb_denom = 0
-        h264_bw_put_ue(&bw, 11); // log2_max_mv_length_horizontal = 11
-        h264_bw_put_ue(&bw, 11); // log2_max_mv_length_vertical = 11
-        h264_bw_put_ue(&bw, (uint32_t)want_reorder);
-        h264_bw_put_ue(&bw, (uint32_t)want_dpb);
+        for (int i = 0; i < 5; i++) {
+            h264_bw_put_bit(&bw, 0); // chroma_loc, timing_info, nal_hrd, vcl_hrd, pic_struct = 0
+        }
+        if (needs_br) {
+            h264_bw_put_bit(&bw, 1); // bitstream_restriction_flag = 1
+            h264_bw_put_bit(&bw, 1); // motion_vectors_over_pic_boundaries_flag = 1
+            h264_bw_put_ue(&bw, 0);  // max_bytes_per_pic_denom = 0
+            h264_bw_put_ue(&bw, 0);  // max_bits_per_mb_denom = 0
+            h264_bw_put_ue(&bw, 11); // log2_max_mv_length_horizontal = 11
+            h264_bw_put_ue(&bw, 11); // log2_max_mv_length_vertical = 11
+            h264_bw_put_ue(&bw, (uint32_t)want_reorder);
+            h264_bw_put_ue(&bw, (uint32_t)want_dpb);
+        } else {
+            h264_bw_put_bit(&bw, 0); // bitstream_restriction_flag = 0
+        }
+    } else {
+        int cur = 0;
+        if (needs_colour) {
+            int vf = bs.has_vst ? bs.video_format : 5;
+            int fr = bs.has_vst ? bs.full_range : want_fr;
+            h264_bw_copy_bit_range(&bw, rbsp, cur, bs.vst_start_bit);
+            smart_put_vui_vst(&bw, vf, fr, want_cd, want_pri, want_trc, want_spc);
+            cur = bs.vst_end_bit;
+        }
+        if (needs_br && bs.has_br) {
+            h264_bw_copy_bit_range(&bw, rbsp, cur, bs.reorder_bit);
+            h264_bw_put_ue(&bw, (uint32_t)want_reorder);
+            h264_bw_put_ue(&bw, (uint32_t)want_dpb);
+        } else if (needs_br) {
+            h264_bw_copy_bit_range(&bw, rbsp, cur, bs.br_flag_bit);
+            h264_bw_put_bit(&bw, 1); // bitstream_restriction_flag = 1
+            h264_bw_put_bit(&bw, 1); // motion_vectors_over_pic_boundaries_flag = 1
+            h264_bw_put_ue(&bw, 0);  // max_bytes_per_pic_denom = 0
+            h264_bw_put_ue(&bw, 0);  // max_bits_per_mb_denom = 0
+            h264_bw_put_ue(&bw, 11); // log2_max_mv_length_horizontal = 11
+            h264_bw_put_ue(&bw, 11); // log2_max_mv_length_vertical = 11
+            h264_bw_put_ue(&bw, (uint32_t)want_reorder);
+            h264_bw_put_ue(&bw, (uint32_t)want_dpb);
+        } else {
+            h264_bw_copy_bit_range(&bw, rbsp, cur, payload_bits);
+        }
     }
     int new_rlen = h264_bw_finish_rbsp(&bw);
     if (new_rlen <= 0) {
         return 0;
     }
     int ebsp_len = h264_rbsp_to_ebsp(nalu[0], new_rbsp, new_rlen, out, out_cap);
+    return ebsp_len > 0 ? ebsp_len : 0;
+}
+
+typedef struct hevc_ps_info {
+    int level_bit;
+    int level_idc;
+    int max_sub_m1;
+    int start_i;
+    int ord_start_bit;
+    int ord_end_bit;
+    int dpb[8];
+    int reorder[8];
+    int lat[8];
+    int max_dpb;
+    int max_reorder;
+    int chroma_format;
+    int bit_depth;
+    int interlaced;
+    int vui_flag_bit;
+    int has_vui;
+    int vst_start_bit;
+    int vst_end_bit;
+    int has_vst;
+    int video_format;
+    int full_range;
+    int has_colour;
+    int colour_primaries;
+    int transfer_characteristics;
+    int matrix_coefficients;
+} hevc_ps_info_t;
+
+static void hevc_parse_ptl(h264_br_t *br, int max_sub_m1, int *level_bit, int *level_idc, int *prog, int *intl) {
+    (void)h264_br_u(br, 2); // general_profile_space
+    (void)h264_br_u(br, 1); // general_tier_flag
+    (void)h264_br_u(br, 5); // general_profile_idc
+    (void)h264_br_u(br, 32); // general_profile_compatibility_flag
+    int p = (int)h264_br_u(br, 1);
+    int il = (int)h264_br_u(br, 1);
+    (void)h264_br_u(br, 2); // non_packed, frame_only
+    (void)h264_br_u(br, 22);
+    (void)h264_br_u(br, 22);
+    if (level_bit != NULL) {
+        *level_bit = br->pos;
+    }
+    int lv = (int)h264_br_u(br, 8);
+    if (level_idc != NULL) {
+        *level_idc = lv;
+    }
+    if (prog != NULL) {
+        *prog = p;
+    }
+    if (intl != NULL) {
+        *intl = il;
+    }
+    int sl_prof[7] = {0};
+    int sl_lvl[7] = {0};
+    for (int i = 0; i < max_sub_m1 && !br->err; i++) {
+        sl_prof[i] = (int)h264_br_u(br, 1);
+        sl_lvl[i] = (int)h264_br_u(br, 1);
+    }
+    if (max_sub_m1 > 0) {
+        for (int i = max_sub_m1; i < 8 && !br->err; i++) {
+            (void)h264_br_u(br, 2);
+        }
+    }
+    for (int i = 0; i < max_sub_m1 && !br->err; i++) {
+        if (sl_prof[i]) {
+            (void)h264_br_u(br, 24);
+            (void)h264_br_u(br, 32);
+            (void)h264_br_u(br, 32);
+        }
+        if (sl_lvl[i]) {
+            (void)h264_br_u(br, 8);
+        }
+    }
+}
+
+static int hevc_parse_vps(const uint8_t *nalu, int nalu_len, hevc_ps_info_t *out, uint8_t *rbsp_out, int rbsp_cap, int *rbsp_len_out) {
+    memset(out, 0, sizeof(*out));
+    if (nalu_len < 16 || ((nalu[0] >> 1) & 0x3f) != 32 || nalu_len > rbsp_cap) {
+        return 0;
+    }
+    int rlen = hevc_ebsp_to_rbsp(nalu, nalu_len, rbsp_out, rbsp_cap);
+    if (rlen < 16) {
+        return 0;
+    }
+    if (rbsp_len_out != NULL) {
+        *rbsp_len_out = rlen;
+    }
+    h264_br_t br = {rbsp_out, rlen * 8, 0, 0};
+    (void)h264_br_u(&br, 4); // vps_video_parameter_set_id
+    (void)h264_br_u(&br, 2); // base_layer_internal/available
+    (void)h264_br_u(&br, 6); // vps_max_layers_minus1
+    out->max_sub_m1 = (int)h264_br_u(&br, 3);
+    if (out->max_sub_m1 > 6) {
+        return 0;
+    }
+    (void)h264_br_u(&br, 1);  // vps_temporal_id_nesting_flag
+    (void)h264_br_u(&br, 16); // vps_reserved_0xffff_16bits
+    hevc_parse_ptl(&br, out->max_sub_m1, &out->level_bit, &out->level_idc, NULL, NULL);
+    int sub_ord = (int)h264_br_u(&br, 1);
+    out->start_i = sub_ord ? 0 : out->max_sub_m1;
+    out->ord_start_bit = br.pos;
+    out->max_dpb = 1;
+    out->max_reorder = 0;
+    for (int i = out->start_i; i <= out->max_sub_m1 && !br.err; i++) {
+        out->dpb[i] = (int)h264_br_ue(&br) + 1;
+        out->reorder[i] = (int)h264_br_ue(&br);
+        out->lat[i] = (int)h264_br_ue(&br);
+        if (out->dpb[i] > out->max_dpb) {
+            out->max_dpb = out->dpb[i];
+        }
+        if (out->reorder[i] > out->max_reorder) {
+            out->max_reorder = out->reorder[i];
+        }
+    }
+    out->ord_end_bit = br.pos;
+    return !br.err;
+}
+
+static int hevc_parse_sps(const uint8_t *nalu, int nalu_len, hevc_ps_info_t *out, uint8_t *rbsp_out, int rbsp_cap, int *rbsp_len_out) {
+    memset(out, 0, sizeof(*out));
+    if (nalu_len < 15 || ((nalu[0] >> 1) & 0x3f) != 33 || nalu_len > rbsp_cap) {
+        return 0;
+    }
+    int rlen = hevc_ebsp_to_rbsp(nalu, nalu_len, rbsp_out, rbsp_cap);
+    if (rlen < 15) {
+        return 0;
+    }
+    if (rbsp_len_out != NULL) {
+        *rbsp_len_out = rlen;
+    }
+    h264_br_t br = {rbsp_out, rlen * 8, 0, 0};
+    (void)h264_br_u(&br, 4); // sps_video_parameter_set_id
+    out->max_sub_m1 = (int)h264_br_u(&br, 3);
+    if (out->max_sub_m1 > 6) {
+        return 0;
+    }
+    (void)h264_br_u(&br, 1); // sps_temporal_id_nesting_flag
+    int prog = 1, intl = 0;
+    hevc_parse_ptl(&br, out->max_sub_m1, &out->level_bit, &out->level_idc, &prog, &intl);
+    (void)h264_br_ue(&br); // sps_seq_parameter_set_id
+    out->chroma_format = (int)h264_br_ue(&br);
+    if (out->chroma_format == 3) {
+        (void)h264_br_u(&br, 1);
+    }
+    (void)h264_br_ue(&br); // pic_width_in_luma_samples
+    (void)h264_br_ue(&br); // pic_height_in_luma_samples
+    if (h264_br_u(&br, 1) != 0) {
+        (void)h264_br_ue(&br);
+        (void)h264_br_ue(&br);
+        (void)h264_br_ue(&br);
+        (void)h264_br_ue(&br);
+    }
+    int bd_luma = (int)h264_br_ue(&br) + 8;
+    int bd_chroma = (int)h264_br_ue(&br) + 8;
+    out->bit_depth = bd_luma > bd_chroma ? bd_luma : bd_chroma;
+    int log2_poc = (int)h264_br_ue(&br) + 4;
+    if (log2_poc < 4 || log2_poc > 16) {
+        return 0;
+    }
+    int sub_ord = (int)h264_br_u(&br, 1);
+    out->start_i = sub_ord ? 0 : out->max_sub_m1;
+    out->ord_start_bit = br.pos;
+    out->max_dpb = 1;
+    out->max_reorder = 0;
+    for (int i = out->start_i; i <= out->max_sub_m1 && !br.err; i++) {
+        out->dpb[i] = (int)h264_br_ue(&br) + 1;
+        out->reorder[i] = (int)h264_br_ue(&br);
+        out->lat[i] = (int)h264_br_ue(&br);
+        if (out->dpb[i] > out->max_dpb) {
+            out->max_dpb = out->dpb[i];
+        }
+        if (out->reorder[i] > out->max_reorder) {
+            out->max_reorder = out->reorder[i];
+        }
+    }
+    out->ord_end_bit = br.pos;
+    for (int i = 0; i < 6 && !br.err; i++) {
+        (void)h264_br_ue(&br);
+    }
+    if (h264_br_u(&br, 1) != 0 && !br.err) { // scaling_list_enabled_flag
+        if (h264_br_u(&br, 1) != 0 && !br.err) { // sps_scaling_list_data_present_flag
+            for (int sz = 0; sz < 4 && !br.err; sz++) {
+                int n_mat = sz == 3 ? 2 : 6;
+                for (int m = 0; m < n_mat && !br.err; m++) {
+                    if (h264_br_u(&br, 1) == 0) {
+                        (void)h264_br_ue(&br);
+                    } else {
+                        int coef = 1 << (4 + (sz << 1));
+                        if (coef > 64) {
+                            coef = 64;
+                        }
+                        if (sz > 1) {
+                            (void)h264_br_se(&br);
+                        }
+                        for (int k = 0; k < coef && !br.err; k++) {
+                            (void)h264_br_se(&br);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (void)h264_br_u(&br, 2); // amp, sao
+    if (h264_br_u(&br, 1) != 0 && !br.err) { // pcm_enabled_flag
+        (void)h264_br_u(&br, 8);
+        (void)h264_br_ue(&br);
+        (void)h264_br_ue(&br);
+        (void)h264_br_u(&br, 1);
+    }
+    uint32_t num_st_rps = h264_br_ue(&br);
+    if (num_st_rps > 64) {
+        return 0;
+    }
+    int num_delta[65] = {0};
+    for (uint32_t idx = 0; idx < num_st_rps && !br.err; idx++) {
+        int inter = idx == 0 ? 0 : (int)h264_br_u(&br, 1);
+        if (inter) {
+            (void)h264_br_u(&br, 1);
+            (void)h264_br_ue(&br);
+            int prev_n = num_delta[idx - 1];
+            int cnt = 0;
+            for (int j = 0; j <= prev_n && !br.err; j++) {
+                int used = (int)h264_br_u(&br, 1);
+                int use_d = used ? 1 : (int)h264_br_u(&br, 1);
+                if (use_d) {
+                    cnt++;
+                }
+            }
+            num_delta[idx] = cnt;
+        } else {
+            uint32_t n_neg = h264_br_ue(&br);
+            uint32_t n_pos = h264_br_ue(&br);
+            if (n_neg + n_pos > 32) {
+                return 0;
+            }
+            for (uint32_t j = 0; j < n_neg && !br.err; j++) {
+                (void)h264_br_ue(&br);
+                (void)h264_br_u(&br, 1);
+            }
+            for (uint32_t j = 0; j < n_pos && !br.err; j++) {
+                (void)h264_br_ue(&br);
+                (void)h264_br_u(&br, 1);
+            }
+            num_delta[idx] = (int)(n_neg + n_pos);
+        }
+    }
+    if (h264_br_u(&br, 1) != 0 && !br.err) { // long_term_ref_pics_present_flag
+        uint32_t n_lt = h264_br_ue(&br);
+        if (n_lt > 32) {
+            return 0;
+        }
+        for (uint32_t i = 0; i < n_lt && !br.err; i++) {
+            (void)h264_br_u(&br, log2_poc);
+            (void)h264_br_u(&br, 1);
+        }
+    }
+    (void)h264_br_u(&br, 2); // temporal_mvp, strong_intra_smoothing
+    int field_seq = 0;
+    out->vui_flag_bit = br.pos;
+    out->has_vui = (int)h264_br_u(&br, 1); // vui_parameters_present_flag
+    if (out->has_vui && !br.err) {
+        if (h264_br_u(&br, 1) != 0) {
+            if (h264_br_u(&br, 8) == 255) {
+                (void)h264_br_u(&br, 32);
+            }
+        }
+        if (h264_br_u(&br, 1) != 0) {
+            (void)h264_br_u(&br, 1);
+        }
+        out->vst_start_bit = br.pos;
+        out->has_vst = (int)h264_br_u(&br, 1); // video_signal_type_present_flag
+        if (out->has_vst) {
+            out->video_format = (int)h264_br_u(&br, 3);
+            out->full_range = (int)h264_br_u(&br, 1);
+            out->has_colour = (int)h264_br_u(&br, 1); // colour_description_present_flag
+            if (out->has_colour) {
+                out->colour_primaries = (int)h264_br_u(&br, 8);
+                out->transfer_characteristics = (int)h264_br_u(&br, 8);
+                out->matrix_coefficients = (int)h264_br_u(&br, 8);
+            }
+        }
+        out->vst_end_bit = br.pos;
+        if (h264_br_u(&br, 1) != 0) {
+            (void)h264_br_ue(&br);
+            (void)h264_br_ue(&br);
+        }
+        (void)h264_br_u(&br, 1); // neutral_chroma_indication_flag
+        field_seq = (int)h264_br_u(&br, 1);
+    }
+    out->interlaced = field_seq || (intl && !prog);
+    return !br.err;
+}
+
+static int smart_record_src_hevc_sps(copied_t *c, const AVCodecParameters *par, const uint8_t *nalu, int nalu_len) {
+    uint8_t rbsp[4096];
+    hevc_ps_info_t sps;
+    if (!hevc_parse_sps(nalu, nalu_len, &sps, rbsp, (int)sizeof(rbsp), NULL)) {
+        return 0;
+    }
+    if (sps.interlaced) {
+        return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: interlaced HEVC stream cannot mix with progressive bridges");
+    }
+    if (sps.chroma_format != 1 || sps.bit_depth != 8) {
+        return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: non-8-bit 4:2:0 HEVC stream cannot mix with 8-bit bridges");
+    }
+    c->src_sps_parsed = 1;
+    if (sps.level_idc > c->src_max_level) {
+        c->src_max_level = sps.level_idc;
+    }
+    int reorder = sps.max_reorder;
+    int dpb = sps.max_dpb;
+    if (par != NULL && par->video_delay > reorder) {
+        reorder = par->video_delay;
+    }
+    if (reorder > 16) {
+        reorder = 16;
+    }
+    if (dpb < reorder + 1) {
+        dpb = reorder + 1;
+    }
+    if (dpb > 16) {
+        dpb = 16;
+    }
+    if (reorder > c->src_max_reorder) {
+        c->src_max_reorder = reorder;
+    }
+    if (dpb > c->src_max_dpb) {
+        c->src_max_dpb = dpb;
+    }
+    return 0;
+}
+
+// Rewrites a bridge HEVC VPS (32) or SPS (33) so general_level_idc, max_dec_pic_buffering, and max_num_reorder_pics
+// are at least as large as the global maxima across all source inputs, keeping VPS and SPS consistent for FFmpeg/AVFoundation,
+// and on SPS (33) ensures VUI video_signal_type / colour_description matches the source stream.
+static int smart_patch_hevc_bridge_nalu(const copied_t *c, const uint8_t *nalu, int nalu_len, int is_vps, uint8_t *out, int out_cap) {
+    int want_fr = 0, want_cd = 0, want_pri = 2, want_trc = 2, want_spc = 2;
+    int want_vst = !is_vps && smart_want_vui_colour(c, &want_fr, &want_cd, &want_pri, &want_trc, &want_spc);
+    int want_hdr_cfg = c->src_sps_parsed && (c->src_max_reorder > 0 || c->src_max_dpb > 1 || c->src_max_level > 0);
+    if (!want_hdr_cfg && !want_vst) {
+        return 0;
+    }
+    if (nalu_len < 15 || nalu_len > 4096) {
+        return 0;
+    }
+    uint8_t rbsp[4096];
+    int rlen = 0;
+    hevc_ps_info_t ps;
+    int ok = is_vps ? hevc_parse_vps(nalu, nalu_len, &ps, rbsp, (int)sizeof(rbsp), &rlen)
+                    : hevc_parse_sps(nalu, nalu_len, &ps, rbsp, (int)sizeof(rbsp), &rlen);
+    if (!ok || (ps.level_bit & 7) != 0) {
+        return 0;
+    }
+    int want_reorder = want_hdr_cfg && c->src_max_reorder > ps.max_reorder ? c->src_max_reorder : ps.max_reorder;
+    int want_dpb = want_hdr_cfg && c->src_max_dpb > ps.max_dpb ? c->src_max_dpb : ps.max_dpb;
+    if (want_dpb < want_reorder + 1) {
+        want_dpb = want_reorder + 1;
+    }
+    if (want_dpb > 16) {
+        want_dpb = 16;
+    }
+    int want_level = want_hdr_cfg && c->src_max_level > ps.level_idc ? c->src_max_level : ps.level_idc;
+    int needs_ord = 0;
+    if (want_hdr_cfg) {
+        for (int i = ps.start_i; i <= ps.max_sub_m1; i++) {
+            if (ps.dpb[i] < want_dpb || ps.reorder[i] < want_reorder) {
+                needs_ord = 1;
+                break;
+            }
+        }
+    }
+    int needs_level = want_hdr_cfg && ps.level_idc < want_level;
+    int needs_colour = want_vst && (!ps.has_vui || !ps.has_vst ||
+                                    (want_cd && (!ps.has_colour || ps.colour_primaries != want_pri ||
+                                                 ps.transfer_characteristics != want_trc || ps.matrix_coefficients != want_spc)));
+    if (!needs_ord && !needs_level && !needs_colour) {
+        return 0;
+    }
+    int payload_bits = hevc_rbsp_payload_bits(rbsp, rlen);
+    if (payload_bits < ps.ord_end_bit || (needs_colour && (payload_bits <= ps.vui_flag_bit || (ps.has_vui && payload_bits < ps.vst_end_bit)))) {
+        return 0;
+    }
+    if (needs_level) {
+        rbsp[ps.level_bit >> 3] = (uint8_t)want_level;
+    }
+    uint8_t new_rbsp[4096];
+    h264_bw_t bw = {new_rbsp, (int)sizeof(new_rbsp), 0, 0};
+    int cur = 0;
+    if (needs_ord) {
+        h264_bw_copy_bit_range(&bw, rbsp, cur, ps.ord_start_bit);
+        for (int i = ps.start_i; i <= ps.max_sub_m1; i++) {
+            int d = ps.dpb[i] < want_dpb ? want_dpb : ps.dpb[i];
+            int r = ps.reorder[i] < want_reorder ? want_reorder : ps.reorder[i];
+            if (d < r + 1) {
+                d = r + 1;
+            }
+            if (d > 16) {
+                d = 16;
+            }
+            h264_bw_put_ue(&bw, (uint32_t)(d - 1));
+            h264_bw_put_ue(&bw, (uint32_t)r);
+            h264_bw_put_ue(&bw, (uint32_t)ps.lat[i]);
+        }
+        cur = ps.ord_end_bit;
+    }
+    if (needs_colour) {
+        if (ps.has_vui) {
+            int vf = ps.has_vst ? ps.video_format : 5;
+            int fr = ps.has_vst ? ps.full_range : want_fr;
+            h264_bw_copy_bit_range(&bw, rbsp, cur, ps.vst_start_bit);
+            smart_put_vui_vst(&bw, vf, fr, want_cd, want_pri, want_trc, want_spc);
+            cur = ps.vst_end_bit;
+        } else {
+            h264_bw_copy_bit_range(&bw, rbsp, cur, ps.vui_flag_bit);
+            h264_bw_put_bit(&bw, 1); // vui_parameters_present_flag = 1
+            h264_bw_put_bit(&bw, 0); // aspect_ratio_info_present_flag = 0
+            h264_bw_put_bit(&bw, 0); // overscan_info_present_flag = 0
+            smart_put_vui_vst(&bw, 5, want_fr, want_cd, want_pri, want_trc, want_spc);
+            for (int i = 0; i < 7; i++) {
+                h264_bw_put_bit(&bw, 0); // chroma_loc..bitstream_restriction = 0
+            }
+            cur = ps.vui_flag_bit + 1;
+        }
+    }
+    h264_bw_copy_bit_range(&bw, rbsp, cur, payload_bits);
+    int new_rlen = h264_bw_finish_rbsp(&bw);
+    if (new_rlen <= 0) {
+        return 0;
+    }
+    int ebsp_len = hevc_rbsp_to_ebsp(nalu[0], nalu[1], new_rbsp, new_rlen, out, out_cap);
     return ebsp_len > 0 ? ebsp_len : 0;
 }
 
@@ -2567,10 +3193,184 @@ static int smart_annexb_scan(const uint8_t *data, int len, int *has_sps, int *ha
     return n_nalus > 0;
 }
 
-static int smart_convert_bridge_packet(const copied_t *c, const uint8_t *data, int len, uint8_t **out, int *out_len,
-                                       int *has_sps, int *has_pps, int *has_idr) {
+static int smart_hvcc_has_vps_sps_pps(const uint8_t *data, int len) {
+    int has_vps = 0, has_sps = 0, has_pps = 0;
+    int pos = 0;
+    while (pos + 4 <= len) {
+        uint32_t n = ((uint32_t)data[pos] << 24) | ((uint32_t)data[pos + 1] << 16) |
+                     ((uint32_t)data[pos + 2] << 8) | (uint32_t)data[pos + 3];
+        pos += 4;
+        if (n == 0 || n > (uint32_t)(len - pos)) {
+            return 0;
+        }
+        int nt = (data[pos] >> 1) & 0x3f;
+        has_vps |= nt == 32;
+        has_sps |= nt == 33;
+        has_pps |= nt == 34;
+        pos += (int)n;
+    }
+    return has_vps && has_sps && has_pps;
+}
+
+static int smart_hevc_annexb_scan(const uint8_t *data, int len, int *has_vps, int *has_sps, int *has_pps, int *has_irap) {
+    *has_vps = 0;
+    *has_sps = 0;
+    *has_pps = 0;
+    *has_irap = 0;
+    int sc_len = 0;
+    int p = smart_h264_find_start_code(data, len, 0, &sc_len);
+    int n_nalus = 0;
+    while (p >= 0) {
+        int nalu_start = p + sc_len;
+        int next_sc = 0;
+        int next = smart_h264_find_start_code(data, len, nalu_start, &next_sc);
+        int nalu_end = next >= 0 ? next : len;
+        while (nalu_end > nalu_start && data[nalu_end - 1] == 0) {
+            nalu_end--;
+        }
+        if (nalu_end > nalu_start + 1) {
+            int nt = (data[nalu_start] >> 1) & 0x3f;
+            *has_vps |= nt == 32;
+            *has_sps |= nt == 33;
+            *has_pps |= nt == 34;
+            *has_irap |= nt >= 16 && nt <= 21;
+            n_nalus++;
+        }
+        p = next;
+        sc_len = next_sc;
+    }
+    return n_nalus > 0;
+}
+
+static int smart_set_active_hevc_ed(copied_t *c, const uint8_t *ed, int len) {
+    if (ed == NULL || len <= 0) {
+        free(c->active_hevc_ed);
+        c->active_hevc_ed = NULL;
+        c->active_hevc_ed_len = 0;
+        return 0;
+    }
+    uint8_t *copy = malloc((size_t)len);
+    if (copy == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    memcpy(copy, ed, (size_t)len);
+    free(c->active_hevc_ed);
+    c->active_hevc_ed = copy;
+    c->active_hevc_ed_len = len;
+    return 0;
+}
+
+static int smart_attach_hevc_ed_if_changed(copied_t *c, AVPacket *p, const uint8_t *ed, int len) {
+    if (!c->smart_video || c->video_codec_id != AV_CODEC_ID_HEVC || ed == NULL || len <= 0) {
+        return 0;
+    }
+    if (c->active_hevc_ed != NULL && c->active_hevc_ed_len == len &&
+        memcmp(c->active_hevc_ed, ed, (size_t)len) == 0) {
+        return 0;
+    }
+    uint8_t *sd = av_packet_new_side_data(p, AV_PKT_DATA_NEW_EXTRADATA, (size_t)len);
+    if (sd == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    memcpy(sd, ed, (size_t)len);
+    return smart_set_active_hevc_ed(c, ed, len);
+}
+
+// Builds either a valid ISO/IEC 14496-15 hvcC record (when `is_avcc == 1`) or an Annex B VPS+SPS+PPS buffer
+// (when `is_avcc == 0`, which movenc converts to hvcC via ff_isom_write_hvcc) for a multi-stsd hvc1 entry.
+static int smart_build_hevc_extradata(int is_avcc, const uint8_t *vps, int vps_len, const uint8_t *sps, int sps_len,
+                                      const uint8_t *pps, int pps_len, uint8_t **out, int *out_len) {
     *out = NULL;
     *out_len = 0;
+    if (vps == NULL || vps_len <= 2 || sps == NULL || sps_len <= 2 || pps == NULL || pps_len <= 2 ||
+        vps_len > 65535 || sps_len > 65535 || pps_len > 65535) {
+        return AVERROR_INVALIDDATA;
+    }
+    if (!is_avcc) {
+        int total = 12 + vps_len + sps_len + pps_len;
+        uint8_t *buf = malloc((size_t)total);
+        if (buf == NULL) {
+            return AVERROR(ENOMEM);
+        }
+        int o = 0;
+        const uint8_t *nals[3] = {vps, sps, pps};
+        const int lens[3] = {vps_len, sps_len, pps_len};
+        for (int i = 0; i < 3; i++) {
+            buf[o++] = 0;
+            buf[o++] = 0;
+            buf[o++] = 0;
+            buf[o++] = 1;
+            memcpy(buf + o, nals[i], (size_t)lens[i]);
+            o += lens[i];
+        }
+        *out = buf;
+        *out_len = o;
+        return 0;
+    }
+    uint8_t rbsp[16] = {0};
+    int rlen = 0, zeros = 0;
+    for (int i = 2; i < sps_len && rlen < (int)sizeof(rbsp); i++) {
+        uint8_t b = sps[i];
+        if (zeros == 2 && b == 3) {
+            zeros = 0;
+            continue;
+        }
+        rbsp[rlen++] = b;
+        zeros = b == 0 ? zeros + 1 : 0;
+    }
+    if (rlen < 13) {
+        return AVERROR_INVALIDDATA;
+    }
+    int total = 23 + (5 + vps_len) + (5 + sps_len) + (5 + pps_len);
+    uint8_t *buf = malloc((size_t)total);
+    if (buf == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    buf[0] = 1; // configurationVersion
+    memcpy(buf + 1, rbsp + 1, 12); // general_profile_space/tier/idc, compat flags, constraint flags, level_idc
+    buf[13] = 0xF0; // 1111 + min_spatial_segmentation_idc high
+    buf[14] = 0x00; // min_spatial_segmentation_idc low
+    buf[15] = 0xFC; // 111111 + parallelismType (0)
+    buf[16] = 0xFD; // 111111 + chromaFormat (1 = 4:2:0)
+    buf[17] = 0xF8; // 11111 + bitDepthLumaMinus8 (0 = 8-bit)
+    buf[18] = 0xF8; // 11111 + bitDepthChromaMinus8 (0 = 8-bit)
+    buf[19] = 0x00; // avgFrameRate high
+    buf[20] = 0x00; // avgFrameRate low
+    int num_tl = ((rbsp[0] >> 1) & 7) + 1;
+    int nested = rbsp[0] & 1;
+    buf[21] = (uint8_t)(((num_tl & 7) << 3) | (nested << 2) | 3); // cfr=0, numTemporalLayers, temporalIdNested, lengthSizeMinusOne=3
+    buf[22] = 3; // numOfArrays (VPS, SPS, PPS)
+    int o = 23;
+    const int types[3] = {32, 33, 34};
+    const uint8_t *nals[3] = {vps, sps, pps};
+    const int lens[3] = {vps_len, sps_len, pps_len};
+    for (int i = 0; i < 3; i++) {
+        buf[o++] = (uint8_t)(0x80 | types[i]); // array_completeness = 1 for hvc1
+        buf[o++] = 0;
+        buf[o++] = 1;
+        buf[o++] = (uint8_t)((lens[i] >> 8) & 0xff);
+        buf[o++] = (uint8_t)(lens[i] & 0xff);
+        memcpy(buf + o, nals[i], (size_t)lens[i]);
+        o += lens[i];
+    }
+    *out = buf;
+    *out_len = o;
+    return 0;
+}
+
+static int smart_convert_bridge_packet(const copied_t *c, const uint8_t *data, int len, uint8_t **out, int *out_len,
+                                       uint8_t **out_ed, int *out_ed_len,
+                                       int *has_vps, int *has_sps, int *has_pps, int *has_idr) {
+    *out = NULL;
+    *out_len = 0;
+    if (out_ed != NULL) {
+        *out_ed = NULL;
+    }
+    if (out_ed_len != NULL) {
+        *out_ed_len = 0;
+    }
+    int is_hevc = c->video_codec_id == AV_CODEC_ID_HEVC;
+    *has_vps = !is_hevc;
     *has_sps = 0;
     *has_pps = 0;
     *has_idr = 0;
@@ -2591,14 +3391,19 @@ static int smart_convert_bridge_packet(const copied_t *c, const uint8_t *data, i
         }
         int n = nalu_end - nalu_start;
         if (n > 0) {
-            int nt = data[nalu_start] & 0x1f;
-            if (nt == 7) {
-                uint8_t patched[6144];
-                int plen = smart_patch_bridge_sps(c, data + nalu_start, n, patched, (int)sizeof(patched));
-                total += 4 + (int64_t)(plen > 0 ? plen : n);
-            } else {
-                total += 4 + (int64_t)n;
+            int plen = 0;
+            uint8_t patched[6144];
+            if (is_hevc) {
+                int nt = (data[nalu_start] >> 1) & 0x3f;
+                // Keep patched VPS/SPS/PPS in-band (HVCC) AND also emit hvcC via out_ed so both
+                // Apple AVFoundation (multi-stsd hvc1) and Chrome <video> (in-band PS) switch cleanly.
+                if (nt == 32 || nt == 33) {
+                    plen = smart_patch_hevc_bridge_nalu(c, data + nalu_start, n, nt == 32, patched, (int)sizeof(patched));
+                }
+            } else if ((data[nalu_start] & 0x1f) == 7) {
+                plen = smart_patch_bridge_sps(c, data + nalu_start, n, patched, (int)sizeof(patched));
             }
+            total += 4 + (int64_t)(plen > 0 ? plen : n);
         }
         q = next;
         qsc = next_sc;
@@ -2610,6 +3415,8 @@ static int smart_convert_bridge_packet(const copied_t *c, const uint8_t *data, i
     if (buf == NULL) {
         return AVERROR(ENOMEM);
     }
+    uint8_t vps_buf[2048], sps_buf[6144], pps_buf[2048];
+    int vps_len = 0, sps_len = 0, pps_len = 0;
     int dst = 0;
     q = p;
     qsc = sc_len;
@@ -2623,18 +3430,43 @@ static int smart_convert_bridge_packet(const copied_t *c, const uint8_t *data, i
         }
         int n = nalu_end - nalu_start;
         if (n > 0) {
-            int nt = data[nalu_start] & 0x1f;
-            *has_sps |= nt == 7;
-            *has_pps |= nt == 8;
-            *has_idr |= nt == 5;
             uint8_t patched[6144];
             const uint8_t *src = data + nalu_start;
             int slen = n;
-            if (nt == 7) {
-                int plen = smart_patch_bridge_sps(c, src, n, patched, (int)sizeof(patched));
-                if (plen > 0) {
-                    src = patched;
-                    slen = plen;
+            if (is_hevc) {
+                int nt = (data[nalu_start] >> 1) & 0x3f;
+                *has_vps |= nt == 32;
+                *has_sps |= nt == 33;
+                *has_pps |= nt == 34;
+                *has_idr |= nt >= 16 && nt <= 21;
+                if (nt == 32 || nt == 33) {
+                    int plen = smart_patch_hevc_bridge_nalu(c, src, n, nt == 32, patched, (int)sizeof(patched));
+                    if (plen > 0) {
+                        src = patched;
+                        slen = plen;
+                    }
+                }
+                if (nt == 32 && vps_len == 0 && slen <= (int)sizeof(vps_buf)) {
+                    memcpy(vps_buf, src, (size_t)slen);
+                    vps_len = slen;
+                } else if (nt == 33 && sps_len == 0 && slen <= (int)sizeof(sps_buf)) {
+                    memcpy(sps_buf, src, (size_t)slen);
+                    sps_len = slen;
+                } else if (nt == 34 && pps_len == 0 && slen <= (int)sizeof(pps_buf)) {
+                    memcpy(pps_buf, src, (size_t)slen);
+                    pps_len = slen;
+                }
+            } else {
+                int nt = data[nalu_start] & 0x1f;
+                *has_sps |= nt == 7;
+                *has_pps |= nt == 8;
+                *has_idr |= nt == 5;
+                if (nt == 7) {
+                    int plen = smart_patch_bridge_sps(c, src, n, patched, (int)sizeof(patched));
+                    if (plen > 0) {
+                        src = patched;
+                        slen = plen;
+                    }
                 }
             }
             if (c->is_avcc) {
@@ -2654,8 +3486,281 @@ static int smart_convert_bridge_packet(const copied_t *c, const uint8_t *data, i
         q = next;
         qsc = next_sc;
     }
+    if (is_hevc && out_ed != NULL && out_ed_len != NULL && vps_len > 0 && sps_len > 0 && pps_len > 0) {
+        int ed_rc = smart_build_hevc_extradata(c->is_avcc, vps_buf, vps_len, sps_buf, sps_len, pps_buf, pps_len, out_ed, out_ed_len);
+        if (ed_rc < 0) {
+            free(buf);
+            return ed_rc;
+        }
+    }
     *out = buf;
     *out_len = dst;
+    return 0;
+}
+
+static int smart_scan_hevc_sps_info(copied_t *c, const AVCodecParameters *par) {
+    const uint8_t *ed = par->extradata;
+    int len = par->extradata_size;
+    if (ed == NULL || len < 15) {
+        return AVERROR_INVALIDDATA;
+    }
+    if (len >= 23 && ed[0] == 1) {
+        if ((ed[21] & 3) != 3) {
+            return AVERROR_INVALIDDATA;
+        }
+        int num_arrays = ed[22];
+        int pos = 23;
+        int has_sps = 0;
+        for (int a = 0; a < num_arrays; a++) {
+            if (pos + 3 > len) {
+                return AVERROR_INVALIDDATA;
+            }
+            int arr_nt = ed[pos] & 0x3f;
+            int cnt = ((int)ed[pos + 1] << 8) | ed[pos + 2];
+            pos += 3;
+            for (int i = 0; i < cnt; i++) {
+                if (pos + 2 > len) {
+                    return AVERROR_INVALIDDATA;
+                }
+                int n = ((int)ed[pos] << 8) | ed[pos + 1];
+                pos += 2;
+                if (n <= 0 || pos + n > len) {
+                    return AVERROR_INVALIDDATA;
+                }
+                if (arr_nt == 33 || ((ed[pos] >> 1) & 0x3f) == 33) {
+                    has_sps = 1;
+                    int sps_rc = smart_record_src_hevc_sps(c, par, ed + pos, n);
+                    if (sps_rc < 0) {
+                        return sps_rc;
+                    }
+                }
+                pos += n;
+            }
+        }
+        return has_sps ? 0 : AVERROR_INVALIDDATA;
+    }
+    int sc_len = 0;
+    int p = smart_h264_find_start_code(ed, len, 0, &sc_len);
+    if (p < 0) {
+        return AVERROR_INVALIDDATA;
+    }
+    int has_sps = 0;
+    while (p >= 0) {
+        int nalu_start = p + sc_len;
+        int next_sc = 0;
+        int next = smart_h264_find_start_code(ed, len, nalu_start, &next_sc);
+        int nalu_end = next >= 0 ? next : len;
+        while (nalu_end > nalu_start && ed[nalu_end - 1] == 0) {
+            nalu_end--;
+        }
+        int n = nalu_end - nalu_start;
+        if (n > 1 && ((ed[nalu_start] >> 1) & 0x3f) == 33) {
+            has_sps = 1;
+            int sps_rc = smart_record_src_hevc_sps(c, par, ed + nalu_start, n);
+            if (sps_rc < 0) {
+                return sps_rc;
+            }
+        }
+        p = next;
+        sc_len = next_sc;
+    }
+    return has_sps ? 0 : AVERROR_INVALIDDATA;
+}
+
+static int smart_extract_hevc_vps_sps_pps(copied_t *c, const AVCodecParameters *par) {
+    const uint8_t *ed = par->extradata;
+    int len = par->extradata_size;
+    if (ed == NULL || len < 15) {
+        return AVERROR_INVALIDDATA;
+    }
+    if (len >= 23 && ed[0] == 1) {
+        if ((ed[21] & 3) != 3) {
+            return AVERROR_INVALIDDATA;
+        }
+        int num_arrays = ed[22];
+        int pos = 23;
+        int64_t total = 0;
+        int has_vps = 0, has_sps = 0, has_pps = 0;
+        for (int a = 0; a < num_arrays; a++) {
+            if (pos + 3 > len) {
+                return AVERROR_INVALIDDATA;
+            }
+            int cnt = ((int)ed[pos + 1] << 8) | ed[pos + 2];
+            pos += 3;
+            for (int i = 0; i < cnt; i++) {
+                if (pos + 2 > len) {
+                    return AVERROR_INVALIDDATA;
+                }
+                int n = ((int)ed[pos] << 8) | ed[pos + 1];
+                pos += 2;
+                if (n <= 0 || pos + n > len) {
+                    return AVERROR_INVALIDDATA;
+                }
+                int nt = (ed[pos] >> 1) & 0x3f;
+                if (nt == 32 || nt == 33 || nt == 34) {
+                    has_vps |= nt == 32;
+                    has_sps |= nt == 33;
+                    has_pps |= nt == 34;
+                    total += 4 + n;
+                }
+                pos += n;
+            }
+        }
+        if (!has_vps || !has_sps || !has_pps || total <= 0 || total > 65536) {
+            return AVERROR_INVALIDDATA;
+        }
+        uint8_t *buf = malloc((size_t)total);
+        if (buf == NULL) {
+            return AVERROR(ENOMEM);
+        }
+        int dst = 0;
+        const int order[3] = {32, 33, 34};
+        for (int oi = 0; oi < 3; oi++) {
+            pos = 23;
+            for (int a = 0; a < num_arrays; a++) {
+                int cnt = ((int)ed[pos + 1] << 8) | ed[pos + 2];
+                pos += 3;
+                for (int i = 0; i < cnt; i++) {
+                    int n = ((int)ed[pos] << 8) | ed[pos + 1];
+                    pos += 2;
+                    int nt = (ed[pos] >> 1) & 0x3f;
+                    if (nt == order[oi]) {
+                        if (nt == 33) {
+                            int sps_rc = smart_record_src_hevc_sps(c, par, ed + pos, n);
+                            if (sps_rc < 0) {
+                                free(buf);
+                                return sps_rc;
+                            }
+                        }
+                        buf[dst++] = (uint8_t)((uint32_t)n >> 24);
+                        buf[dst++] = (uint8_t)((uint32_t)n >> 16);
+                        buf[dst++] = (uint8_t)((uint32_t)n >> 8);
+                        buf[dst++] = (uint8_t)((uint32_t)n);
+                        memcpy(buf + dst, ed + pos, (size_t)n);
+                        dst += n;
+                    }
+                    pos += n;
+                }
+            }
+        }
+        uint8_t *hvcc = malloc((size_t)len);
+        if (hvcc == NULL) {
+            free(buf);
+            return AVERROR(ENOMEM);
+        }
+        memcpy(hvcc, ed, (size_t)len);
+        free(c->src_sps_pps);
+        free(c->src_hevc_ed);
+        c->is_avcc = 1;
+        c->input_is_annexb_hevc = 0;
+        c->src_sps_pps = buf;
+        c->src_sps_pps_len = dst;
+        c->src_hevc_ed = hvcc;
+        c->src_hevc_ed_len = len;
+        return 0;
+    }
+    int sc_len = 0;
+    int p = smart_h264_find_start_code(ed, len, 0, &sc_len);
+    if (p < 0) {
+        return AVERROR_INVALIDDATA;
+    }
+    int64_t total = 0;
+    int has_vps = 0, has_sps = 0, has_pps = 0;
+    int q = p, qsc = sc_len;
+    while (q >= 0) {
+        int nalu_start = q + qsc;
+        int next_sc = 0;
+        int next = smart_h264_find_start_code(ed, len, nalu_start, &next_sc);
+        int nalu_end = next >= 0 ? next : len;
+        while (nalu_end > nalu_start && ed[nalu_end - 1] == 0) {
+            nalu_end--;
+        }
+        int n = nalu_end - nalu_start;
+        if (n > 1) {
+            int nt = (ed[nalu_start] >> 1) & 0x3f;
+            if (nt == 32 || nt == 33 || nt == 34) {
+                has_vps |= nt == 32;
+                has_sps |= nt == 33;
+                has_pps |= nt == 34;
+                total += 4 + n;
+            }
+        }
+        q = next;
+        qsc = next_sc;
+    }
+    if (!has_vps || !has_sps || !has_pps || total <= 0 || total > 65536) {
+        return AVERROR_INVALIDDATA;
+    }
+    uint8_t *buf = malloc((size_t)total);
+    if (buf == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    const uint8_t *first_vps = NULL, *first_sps = NULL, *first_pps = NULL;
+    int first_vps_len = 0, first_sps_len = 0, first_pps_len = 0;
+    int dst = 0;
+    const int order[3] = {32, 33, 34};
+    for (int oi = 0; oi < 3; oi++) {
+        q = p;
+        qsc = sc_len;
+        while (q >= 0) {
+            int nalu_start = q + qsc;
+            int next_sc = 0;
+            int next = smart_h264_find_start_code(ed, len, nalu_start, &next_sc);
+            int nalu_end = next >= 0 ? next : len;
+            while (nalu_end > nalu_start && ed[nalu_end - 1] == 0) {
+                nalu_end--;
+            }
+            int n = nalu_end - nalu_start;
+            if (n > 1) {
+                int nt = (ed[nalu_start] >> 1) & 0x3f;
+                if (nt == order[oi]) {
+                    if (nt == 32 && first_vps == NULL) {
+                        first_vps = ed + nalu_start;
+                        first_vps_len = n;
+                    } else if (nt == 33) {
+                        int sps_rc = smart_record_src_hevc_sps(c, par, ed + nalu_start, n);
+                        if (sps_rc < 0) {
+                            free(buf);
+                            return sps_rc;
+                        }
+                        if (first_sps == NULL) {
+                            first_sps = ed + nalu_start;
+                            first_sps_len = n;
+                        }
+                    } else if (nt == 34 && first_pps == NULL) {
+                        first_pps = ed + nalu_start;
+                        first_pps_len = n;
+                    }
+                    // Always format HEVC parameter sets as 4-byte length-prefixed HVCC so movenc never
+                    // runs ff_hevc_annexb2mp4 (which strips in-band PS for hvc1).
+                    buf[dst++] = (uint8_t)((uint32_t)n >> 24);
+                    buf[dst++] = (uint8_t)((uint32_t)n >> 16);
+                    buf[dst++] = (uint8_t)((uint32_t)n >> 8);
+                    buf[dst++] = (uint8_t)((uint32_t)n);
+                    memcpy(buf + dst, ed + nalu_start, (size_t)n);
+                    dst += n;
+                }
+            }
+            q = next;
+            qsc = next_sc;
+        }
+    }
+    uint8_t *hvcc = NULL;
+    int hvcc_len = 0;
+    int ed_rc = smart_build_hevc_extradata(1, first_vps, first_vps_len, first_sps, first_sps_len,
+                                           first_pps, first_pps_len, &hvcc, &hvcc_len);
+    if (ed_rc < 0) {
+        free(buf);
+        return ed_rc;
+    }
+    free(c->src_sps_pps);
+    free(c->src_hevc_ed);
+    c->is_avcc = 1;
+    c->input_is_annexb_hevc = 1;
+    c->src_sps_pps = buf;
+    c->src_sps_pps_len = dst;
+    c->src_hevc_ed = hvcc;
+    c->src_hevc_ed_len = hvcc_len;
     return 0;
 }
 
@@ -2896,7 +4001,7 @@ static int smart_extract_h264_sps_pps(copied_t *c, const AVCodecParameters *par)
     return 0;
 }
 
-// Inspects inline H.264 SPS NALUs (before the first VCL slice) in a keyframe buffer.
+// Inspects inline H.264/HEVC SPS NALUs (before the first VCL slice) in a keyframe buffer.
 // When `runtime_check` is 0 (pre-scan), records max reorder/DPB/level into `c`.
 // When `runtime_check` is 1 (copy_video), rejects interlaced inline SPS and, if a bridge was already written,
 // rejects any inline SPS whose reorder/DPB/level exceeds what earlier bridges were patched for.
@@ -2905,6 +4010,7 @@ static int smart_check_packet_inline_sps(copied_t *c, const AVCodecParameters *p
     if (data == NULL || len < 5) {
         return 0;
     }
+    int is_hevc = par->codec_id == AV_CODEC_ID_HEVC;
     if (is_avcc) {
         int pos = 0;
         while (pos + 4 <= len) {
@@ -2914,15 +4020,37 @@ static int smart_check_packet_inline_sps(copied_t *c, const AVCodecParameters *p
             if (n == 0 || n > (uint32_t)(len - pos)) {
                 break;
             }
-            int nt = data[pos] & 0x1f;
-            if (nt == 7) {
+            int nt = is_hevc ? ((data[pos] >> 1) & 0x3f) : (data[pos] & 0x1f);
+            int is_sps = is_hevc ? (nt == 33) : (nt == 7);
+            int is_vcl = is_hevc ? (nt < 32) : (nt >= 1 && nt <= 5);
+            if (is_sps) {
                 if (found_sps != NULL) {
                     *found_sps = 1;
                 }
                 if (!runtime_check || c->bridge_packets_written == 0) {
-                    int rc = smart_record_src_sps(c, par, data + pos, (int)n);
+                    int rc = is_hevc ? smart_record_src_hevc_sps(c, par, data + pos, (int)n)
+                                     : smart_record_src_sps(c, par, data + pos, (int)n);
                     if (rc < 0) {
                         return rc;
+                    }
+                } else if (is_hevc) {
+                    uint8_t rbsp[4096];
+                    hevc_ps_info_t sps;
+                    if (hevc_parse_sps(data + pos, (int)n, &sps, rbsp, (int)sizeof(rbsp), NULL)) {
+                        if (sps.interlaced || sps.chroma_format != 1 || sps.bit_depth != 8) {
+                            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: incompatible inline HEVC SPS in copied keyframe");
+                        }
+                        int reorder = sps.max_reorder;
+                        int dpb = sps.max_dpb;
+                        if (par != NULL && par->video_delay > reorder) {
+                            reorder = par->video_delay;
+                        }
+                        if (dpb < reorder + 1) {
+                            dpb = reorder + 1;
+                        }
+                        if (reorder > c->src_max_reorder || dpb > c->src_max_dpb || sps.level_idc > c->src_max_level) {
+                            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: inline HEVC SPS reorder depth exceeded pre-scanned bound");
+                        }
                     }
                 } else {
                     uint8_t rbsp[4096];
@@ -2938,7 +4066,7 @@ static int smart_check_packet_inline_sps(copied_t *c, const AVCodecParameters *p
                         }
                     }
                 }
-            } else if (nt >= 1 && nt <= 5) {
+            } else if (is_vcl) {
                 break;
             }
             pos += (int)n;
@@ -2957,15 +4085,37 @@ static int smart_check_packet_inline_sps(copied_t *c, const AVCodecParameters *p
         }
         int n = nalu_end - nalu_start;
         if (n > 0) {
-            int nt = data[nalu_start] & 0x1f;
-            if (nt == 7) {
+            int nt = is_hevc ? ((data[nalu_start] >> 1) & 0x3f) : (data[nalu_start] & 0x1f);
+            int is_sps = is_hevc ? (nt == 33) : (nt == 7);
+            int is_vcl = is_hevc ? (nt < 32) : (nt >= 1 && nt <= 5);
+            if (is_sps) {
                 if (found_sps != NULL) {
                     *found_sps = 1;
                 }
                 if (!runtime_check || c->bridge_packets_written == 0) {
-                    int rc = smart_record_src_sps(c, par, data + nalu_start, n);
+                    int rc = is_hevc ? smart_record_src_hevc_sps(c, par, data + nalu_start, n)
+                                     : smart_record_src_sps(c, par, data + nalu_start, n);
                     if (rc < 0) {
                         return rc;
+                    }
+                } else if (is_hevc) {
+                    uint8_t rbsp[4096];
+                    hevc_ps_info_t sps;
+                    if (hevc_parse_sps(data + nalu_start, n, &sps, rbsp, (int)sizeof(rbsp), NULL)) {
+                        if (sps.interlaced || sps.chroma_format != 1 || sps.bit_depth != 8) {
+                            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: incompatible inline HEVC SPS in copied keyframe");
+                        }
+                        int reorder = sps.max_reorder;
+                        int dpb = sps.max_dpb;
+                        if (par != NULL && par->video_delay > reorder) {
+                            reorder = par->video_delay;
+                        }
+                        if (dpb < reorder + 1) {
+                            dpb = reorder + 1;
+                        }
+                        if (reorder > c->src_max_reorder || dpb > c->src_max_dpb || sps.level_idc > c->src_max_level) {
+                            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: inline HEVC SPS reorder depth exceeded pre-scanned bound");
+                        }
                     }
                 } else {
                     uint8_t rbsp[4096];
@@ -2981,7 +4131,7 @@ static int smart_check_packet_inline_sps(copied_t *c, const AVCodecParameters *p
                         }
                     }
                 }
-            } else if (nt >= 1 && nt <= 5) {
+            } else if (is_vcl) {
                 break;
             }
         }
@@ -2996,6 +4146,7 @@ static int smart_probe_mp4_keyframe_sps(copied_t *c, AVIOContext *pb, const AVCo
     if (e == NULL || e->pos < 0 || e->size < 5) {
         return 0;
     }
+    int is_hevc = par->codec_id == AV_CODEC_ID_HEVC;
     uint8_t buf[4096];
     int64_t off = e->pos;
     int64_t rem = e->size;
@@ -3011,7 +4162,7 @@ static int smart_probe_mp4_keyframe_sps(copied_t *c, AVIOContext *pb, const AVCo
     if (rc < 0 || !is_avcc || got == rem) {
         return rc;
     }
-    // If an AVCC keyframe begins with a large non-VCL NALU (e.g. >4 KiB SEI), skip up to 8 non-VCL NALUs to reach any SPS.
+    // If an AVCC/HVCC keyframe begins with a large non-VCL NALU (e.g. >4 KiB SEI), skip up to 8 non-VCL NALUs to reach any SPS.
     int pos = 0;
     int skipped = 0;
     while (skipped < 8) {
@@ -3024,15 +4175,15 @@ static int smart_probe_mp4_keyframe_sps(copied_t *c, AVIOContext *pb, const AVCo
             break;
         }
         if (pos + 4 + (int64_t)n <= got) {
-            int nt = buf[pos + 4] & 0x1f;
-            if (nt >= 1 && nt <= 5) {
+            int nt = is_hevc ? ((buf[pos + 4] >> 1) & 0x3f) : (buf[pos + 4] & 0x1f);
+            if (is_hevc ? (nt < 32) : (nt >= 1 && nt <= 5)) {
                 break;
             }
             pos += 4 + (int)n;
             continue;
         }
-        int nt = pos + 4 < got ? (buf[pos + 4] & 0x1f) : 0;
-        if (nt >= 1 && nt <= 5) {
+        int nt = pos + 4 < got ? (is_hevc ? ((buf[pos + 4] >> 1) & 0x3f) : (buf[pos + 4] & 0x1f)) : 0;
+        if (is_hevc ? (nt < 32) : (nt >= 1 && nt <= 5)) {
             break;
         }
         int64_t next_off = off + pos + 4 + (int64_t)n;
@@ -3060,21 +4211,22 @@ static int smart_probe_mp4_keyframe_sps(copied_t *c, AVIOContext *pb, const AVCo
     return 0;
 }
 
-// Fast pre-scan of inline H.264 SPS NALUs in seekable MP4/MOV keyframes (such as re-cuts of previously joined exports,
-// whose avcC carries the first segment's SPS while later segments carry higher-reorder SPS NALUs inline).
+// Fast pre-scan of inline H.264/HEVC SPS NALUs in seekable MP4/MOV keyframes (such as re-cuts of previously joined exports,
+// whose avcC/hvcC carries the first segment's SPS while later segments carry higher-reorder SPS NALUs inline).
 // Probes keyframe 0, mid, last, and each kept part's starting keyframe first (<= ~3 extra reads on normal MP4s with
 // zero inline SPS); only if an inline SPS is present does it scan up to 64 evenly spaced keyframes across the file.
-static int smart_scan_h264_inline_sps(copied_t *c, AVFormatContext *fmt, AVStream *st, int64_t r_start_us,
-                                      const int64_t *parts, int n_parts, int input_idx) {
+static int smart_scan_inline_sps(copied_t *c, AVFormatContext *fmt, AVStream *st, int64_t r_start_us,
+                                 const int64_t *parts, int n_parts, int input_idx) {
     if (fmt == NULL || fmt->pb == NULL || fmt->iformat == NULL || st == NULL ||
         strstr(fmt->iformat->name, "mp4") == NULL || (fmt->pb->seekable & AVIO_SEEKABLE_NORMAL) == 0) {
         return 0;
     }
     const AVCodecParameters *par = st->codecpar;
-    if (par == NULL || par->codec_id != AV_CODEC_ID_H264) {
+    if (par == NULL || (par->codec_id != AV_CODEC_ID_H264 && par->codec_id != AV_CODEC_ID_HEVC)) {
         return 0;
     }
-    int is_avcc = par->extradata != NULL && par->extradata_size >= 7 && par->extradata[0] == 1;
+    int is_avcc = par->extradata != NULL && par->extradata[0] == 1 &&
+                  par->extradata_size >= (par->codec_id == AV_CODEC_ID_HEVC ? 23 : 7);
     int n_idx = avformat_index_get_entries_count(st);
     if (n_idx <= 0) {
         return 0;
@@ -3181,12 +4333,89 @@ static int smart_scan_h264_inline_sps(copied_t *c, AVFormatContext *fmt, AVStrea
     return rc;
 }
 
+// Converts an Annex B packet (3/4-byte start codes) into 4-byte length-prefixed HVCC NALUs in place,
+// preserving all NAL units (including AUD and in-band parameter sets) so movenc writes them verbatim.
+static int smart_annexb_to_hvcc_packet(AVPacket *p) {
+    const uint8_t *data = p->data;
+    int len = p->size;
+    int sc_len = 0;
+    int q = smart_h264_find_start_code(data, len, 0, &sc_len);
+    if (q < 0) {
+        return AVERROR_INVALIDDATA;
+    }
+    int64_t total = 0;
+    int cur = q, csc = sc_len;
+    while (cur >= 0) {
+        int nalu_start = cur + csc;
+        int next_sc = 0;
+        int next = smart_h264_find_start_code(data, len, nalu_start, &next_sc);
+        int nalu_end = next >= 0 ? next : len;
+        while (nalu_end > nalu_start && data[nalu_end - 1] == 0) {
+            nalu_end--;
+        }
+        int n = nalu_end - nalu_start;
+        if (n > 0) {
+            total += 4 + (int64_t)n;
+        }
+        cur = next;
+        csc = next_sc;
+    }
+    if (total <= 0 || total > INT32_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+        return AVERROR_INVALIDDATA;
+    }
+    AVPacket *np = av_packet_alloc();
+    if (np == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    int rc = av_new_packet(np, (int)total);
+    if (rc >= 0) {
+        rc = av_packet_copy_props(np, p);
+    }
+    if (rc >= 0) {
+        int dst = 0;
+        cur = q;
+        csc = sc_len;
+        while (cur >= 0) {
+            int nalu_start = cur + csc;
+            int next_sc = 0;
+            int next = smart_h264_find_start_code(data, len, nalu_start, &next_sc);
+            int nalu_end = next >= 0 ? next : len;
+            while (nalu_end > nalu_start && data[nalu_end - 1] == 0) {
+                nalu_end--;
+            }
+            int n = nalu_end - nalu_start;
+            if (n > 0) {
+                np->data[dst++] = (uint8_t)((uint32_t)n >> 24);
+                np->data[dst++] = (uint8_t)((uint32_t)n >> 16);
+                np->data[dst++] = (uint8_t)((uint32_t)n >> 8);
+                np->data[dst++] = (uint8_t)((uint32_t)n);
+                memcpy(np->data + dst, data + nalu_start, (size_t)n);
+                dst += n;
+            }
+            cur = next;
+            csc = next_sc;
+        }
+        av_packet_unref(p);
+        av_packet_move_ref(p, np);
+    }
+    av_packet_free(&np);
+    return rc;
+}
+
 static int smart_prepend_sps_pps(const copied_t *c, AVPacket *p) {
-    if (!c->smart_video || c->src_sps_pps_len <= 0 || (p->flags & AV_PKT_FLAG_KEY) == 0) {
+    int is_first = c->video_codec_id == AV_CODEC_ID_HEVC && c->copied_packets_written == 0 && c->bridge_packets_written == 0;
+    if (!c->smart_video || c->src_sps_pps_len <= 0 || ((p->flags & AV_PKT_FLAG_KEY) == 0 && !is_first)) {
         return 0;
     }
     int already = 0;
-    if (c->is_avcc) {
+    if (c->video_codec_id == AV_CODEC_ID_HEVC) {
+        if (c->is_avcc) {
+            already = smart_hvcc_has_vps_sps_pps(p->data, p->size);
+        } else {
+            int hv = 0, hs = 0, hp = 0, hi = 0;
+            already = smart_hevc_annexb_scan(p->data, p->size, &hv, &hs, &hp, &hi) && hv && hs && hp;
+        }
+    } else if (c->is_avcc) {
         already = smart_avcc_has_sps_pps(p->data, p->size);
     } else {
         int hs = 0, hp = 0, hi = 0;
@@ -3198,6 +4427,21 @@ static int smart_prepend_sps_pps(const copied_t *c, AVPacket *p) {
     if (p->size > INT32_MAX - AV_INPUT_BUFFER_PADDING_SIZE - c->src_sps_pps_len) {
         return AVERROR(ENOMEM);
     }
+    // Keep any leading HEVC AUD (NAL type 35) before the inserted VPS/SPS/PPS so the access unit stays valid.
+    int insert_at = 0;
+    if (c->video_codec_id == AV_CODEC_ID_HEVC && c->is_avcc) {
+        while (insert_at + 5 <= p->size) {
+            uint32_t nl = ((uint32_t)p->data[insert_at] << 24) | ((uint32_t)p->data[insert_at + 1] << 16) |
+                          ((uint32_t)p->data[insert_at + 2] << 8) | (uint32_t)p->data[insert_at + 3];
+            if (nl == 0 || nl > (uint32_t)(p->size - insert_at - 4)) {
+                break;
+            }
+            if (((p->data[insert_at + 4] >> 1) & 0x3f) != 35) {
+                break;
+            }
+            insert_at += 4 + (int)nl;
+        }
+    }
     AVPacket *np = av_packet_alloc();
     if (np == NULL) {
         return AVERROR(ENOMEM);
@@ -3207,8 +4451,11 @@ static int smart_prepend_sps_pps(const copied_t *c, AVPacket *p) {
         rc = av_packet_copy_props(np, p);
     }
     if (rc >= 0) {
-        memcpy(np->data, c->src_sps_pps, (size_t)c->src_sps_pps_len);
-        memcpy(np->data + c->src_sps_pps_len, p->data, (size_t)p->size);
+        if (insert_at > 0) {
+            memcpy(np->data, p->data, (size_t)insert_at);
+        }
+        memcpy(np->data + insert_at, c->src_sps_pps, (size_t)c->src_sps_pps_len);
+        memcpy(np->data + insert_at + c->src_sps_pps_len, p->data + insert_at, (size_t)(p->size - insert_at));
         av_packet_unref(p);
         av_packet_move_ref(p, np);
     }
@@ -3357,7 +4604,19 @@ static int copy_video(job_t *j, AVPacket *p) {
         p->duration = room > 0 && p->duration > room ? room : p->duration;
     }
     if (c->smart_video && (p->flags & AV_PKT_FLAG_KEY) != 0) {
-        rc = smart_check_packet_inline_sps(c, in->codecpar, p->data, p->size, c->is_avcc, 1, NULL);
+        rc = smart_check_packet_inline_sps(c, in->codecpar, p->data, p->size, c->is_avcc && !c->input_is_annexb_hevc, 1, NULL);
+        if (rc < 0) {
+            return rc;
+        }
+    }
+    if (c->smart_video && c->input_is_annexb_hevc) {
+        rc = smart_annexb_to_hvcc_packet(p);
+        if (rc < 0) {
+            return rc;
+        }
+    }
+    if (c->smart_video && (p->flags & AV_PKT_FLAG_KEY) != 0 && c->video_codec_id == AV_CODEC_ID_HEVC) {
+        rc = smart_attach_hevc_ed_if_changed(c, p, c->src_hevc_ed, c->src_hevc_ed_len);
         if (rc < 0) {
             return rc;
         }
@@ -5133,7 +6392,8 @@ static int32_t open_file(job_t *j, int i) {
             } else {
                 j->copy.rate = stream_frame_rate(j->r->fmt, vst);
                 if (j->copy.smart_video) {
-                    int rc = smart_extract_h264_sps_pps(&j->copy, vpar);
+                    int rc = vpar->codec_id == AV_CODEC_ID_HEVC ? smart_extract_hevc_vps_sps_pps(&j->copy, vpar)
+                                                                : smart_extract_h264_sps_pps(&j->copy, vpar);
                     if (rc < 0) {
                         st = rc == PION_FFMPEG_E_JOIN_OPEN ? rc : status_of(rc);
                     } else {
@@ -5370,7 +6630,7 @@ static int job_step(job_t *j, int64_t *info) {
             info[2] = pts;
             info[3] = dur;
             info[4] = (p->flags & AV_PKT_FLAG_KEY) != 0;
-            info[5] = info[4] != 0 && is_clean_break(r->fmt->streams[p->stream_index]->codecpar, p);
+            info[5] = info[4] != 0 && is_no_leading_break(r->fmt->streams[p->stream_index]->codecpar, p);
             j->begun |= info[4] != 0 && p->size > 0;
             return p->size > 0 ? PION_FFMPEG_JOB_PACKET : PION_FFMPEG_JOB_MORE;
         }
@@ -5538,27 +6798,44 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
     if (c->video == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
+    c->video_codec_id = id;
     c->rate = stream_frame_rate(j->r->fmt, j->r->fmt->streams[j->video_index]);
     if (c->smart_video) {
-        if (id != AV_CODEC_ID_H264) {
+        if (id != AV_CODEC_ID_H264 && id != AV_CODEC_ID_HEVC) {
             return PION_FFMPEG_E_BAD_ARG;
         }
         // Ensure fine tick resolution so B-frame reorder DTS monotonicity never collides with PTS at bridge->copy seams.
         if (c->video->time_base.num <= 0 || c->video->time_base.den < 10000 * c->video->time_base.num) {
             c->video->time_base = (AVRational){1, 90000};
         }
-        rc = smart_extract_h264_sps_pps(c, in->codecpar);
+        rc = id == AV_CODEC_ID_HEVC ? smart_extract_hevc_vps_sps_pps(c, in->codecpar)
+                                    : smart_extract_h264_sps_pps(c, in->codecpar);
         if (rc < 0) {
             return rc == PION_FFMPEG_E_JOIN_OPEN ? rc : status_of(rc);
         }
+        if (id == AV_CODEC_ID_HEVC) {
+            if (c->input_is_annexb_hevc && c->src_hevc_ed_len > 0) {
+                uint8_t *clean_ed = av_mallocz((size_t)c->src_hevc_ed_len + AV_INPUT_BUFFER_PADDING_SIZE);
+                if (clean_ed == NULL) {
+                    return PION_FFMPEG_E_NOMEM;
+                }
+                memcpy(clean_ed, c->src_hevc_ed, (size_t)c->src_hevc_ed_len);
+                av_freep(&c->video->codecpar->extradata);
+                c->video->codecpar->extradata = clean_ed;
+                c->video->codecpar->extradata_size = c->src_hevc_ed_len;
+            }
+            if (smart_set_active_hevc_ed(c, c->src_hevc_ed, c->src_hevc_ed_len) < 0) {
+                return PION_FFMPEG_E_NOMEM;
+            }
+        }
         AVStream *vst0 = j->r->fmt->streams[j->video_index];
-        rc = smart_scan_h264_inline_sps(c, j->r->fmt, vst0, j->r->start_us, j->parts, j->n_parts, j->input);
+        rc = smart_scan_inline_sps(c, j->r->fmt, vst0, j->r->start_us, j->parts, j->n_parts, j->input);
         if (rc < 0) {
             return rc == PION_FFMPEG_E_JOIN_OPEN ? rc : status_of(rc);
         }
         int64_t shift0 = smart_video_dts_shift(vst0, c->rate, c->video->time_base);
         c->bridge_dts_shift = shift0;
-        // Pre-scan all other joined inputs so every bridge SPS (including the very first run) uses the
+        // Pre-scan all other joined inputs so every bridge VPS/SPS (including the very first run) uses the
         // global maximum reorder/DPB/level and DTS reorder shift across all inputs in the export.
         for (int idx = 0; idx < j->n_inputs; idx++) {
             if (idx == j->input) {
@@ -5578,14 +6855,15 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
                 ost = 0;
             }
             int vi = ost == 0 ? av_find_best_stream(tmp->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0) : -1;
-            if (ost == 0 && (vi < 0 || tmp->fmt->streams[vi]->codecpar->codec_id != AV_CODEC_ID_H264)) {
-                ost = web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: joined input is not H.264");
+            if (ost == 0 && (vi < 0 || tmp->fmt->streams[vi]->codecpar->codec_id != id)) {
+                ost = web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: joined input codec differs from first input");
             }
             if (ost == 0) {
                 AVStream *vst = tmp->fmt->streams[vi];
-                int sps_rc = smart_scan_h264_sps_info(c, vst->codecpar);
+                int sps_rc = id == AV_CODEC_ID_HEVC ? smart_scan_hevc_sps_info(c, vst->codecpar)
+                                                    : smart_scan_h264_sps_info(c, vst->codecpar);
                 if (sps_rc >= 0) {
-                    sps_rc = smart_scan_h264_inline_sps(c, tmp->fmt, vst, tmp->start_us, j->parts, j->n_parts, idx);
+                    sps_rc = smart_scan_inline_sps(c, tmp->fmt, vst, tmp->start_us, j->parts, j->n_parts, idx);
                 }
                 if (sps_rc < 0) {
                     ost = sps_rc == PION_FFMPEG_E_JOIN_OPEN ? sps_rc : status_of(sps_rc);
@@ -6324,11 +7602,15 @@ int32_t pion_ffmpeg_web_job_bridge_packet(int64_t h, const uint8_t *data, int64_
         return leave(s, PION_FFMPEG_E_BAD_ARG);
     }
     uint8_t *converted = NULL;
+    uint8_t *bridge_ed = NULL;
     int payload_len = 0;
-    int has_sps = 0, has_pps = 0, has_idr = 0;
-    int rc = smart_convert_bridge_packet(c, data, (int)len, &converted, &payload_len, &has_sps, &has_pps, &has_idr);
+    int bridge_ed_len = 0;
+    int has_vps = 0, has_sps = 0, has_pps = 0, has_idr = 0;
+    int rc = smart_convert_bridge_packet(c, data, (int)len, &converted, &payload_len,
+                                         key != 0 ? &bridge_ed : NULL, key != 0 ? &bridge_ed_len : NULL,
+                                         &has_vps, &has_sps, &has_pps, &has_idr);
     const uint8_t *payload = converted;
-    if (rc >= 0 && key != 0 && (!has_sps || !has_pps || !has_idr)) {
+    if (rc >= 0 && key != 0 && (!has_vps || !has_sps || !has_pps || !has_idr)) {
         rc = AVERROR_INVALIDDATA;
     }
     if (rc >= 0) {
@@ -6344,12 +7626,20 @@ int32_t pion_ffmpeg_web_job_bridge_packet(int64_t h, const uint8_t *data, int64_
                 p->duration = 1;
             }
             p->flags = key != 0 ? AV_PKT_FLAG_KEY : 0;
-            rc = put_copied(j, c->video, p, &c->video_dts);
+            if (key != 0 && bridge_ed != NULL && bridge_ed_len > 0) {
+                rc = smart_attach_hevc_ed_if_changed(c, p, bridge_ed, bridge_ed_len);
+            }
+            if (rc >= 0) {
+                rc = put_copied(j, c->video, p, &c->video_dts);
+            } else {
+                av_packet_unref(p);
+            }
             if (rc >= 0) {
                 c->bridge_packets_written++;
             }
         }
     }
+    free(bridge_ed);
     free(converted);
     return leave(s, rc < 0 ? rc : 0);
 }
@@ -6845,6 +8135,133 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t h, uint8_t **out, int64_t *info) {
     }
     release(s);
     return n;
+}
+
+int32_t pion_ffmpeg_web_reader_seek_video(int64_t h, int64_t at_us) {
+    if (at_us < 0 || at_us > FAR_US / 2) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    reader_t *r = s->obj;
+    int rc = PION_FFMPEG_E_NO_STREAM;
+    if (r->video.index >= 0 && r->video.ctx != NULL) {
+        av_frame_unref(r->frame);
+        av_packet_unref(r->pkt);
+        avcodec_flush_buffers(r->video.ctx);
+        r->video.done = 0;
+        r->video.next_us = at_us;
+        r->eof = 0;
+        r->skip_us = PION_FFMPEG_UNKNOWN;
+        rc = go_to(r, at_us + r->start_us);
+    }
+    release(s);
+    return rc < 0 ? status_of(rc) : 0;
+}
+
+int32_t pion_ffmpeg_web_reader_video(int64_t h, int64_t cut_end_us, int64_t stop_us, int64_t *info) {
+    if (info == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    memset(info, 0, 10 * sizeof(*info));
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    reader_t *r = s->obj;
+    decoder_t *d = &r->video;
+    av_frame_unref(r->frame);
+    if (d->index < 0 || d->ctx == NULL) {
+        release(s);
+        return PION_FFMPEG_E_NO_STREAM;
+    }
+    const AVStream *st = r->fmt->streams[d->index];
+    int32_t out = 0;
+    for (;;) {
+        int rc = avcodec_receive_frame(d->ctx, r->frame);
+        if (rc == 0) {
+            if (r->frame->format != AV_PIX_FMT_YUV420P && r->frame->format != AV_PIX_FMT_YUVJ420P) {
+                av_frame_unref(r->frame);
+                out = web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: raw bridge decoder returned non-yuv420p frame");
+                break;
+            }
+            int64_t ts = r->frame->best_effort_timestamp;
+            int64_t dur = r->frame->duration > 0 ? near_us(r->frame->duration, st->time_base) : 0;
+            int64_t pts_us = ts == AV_NOPTS_VALUE ? d->next_us : clamp_us(near_us(ts, st->time_base) - r->start_us);
+            d->next_us = clamp_us(pts_us + dur);
+            for (int i = 0; i < 3; i++) {
+                info[i * 2] = (int64_t)(uintptr_t)r->frame->data[i];
+                info[i * 2 + 1] = r->frame->linesize[i];
+            }
+            info[6] = r->frame->width;
+            info[7] = r->frame->height;
+            info[8] = pts_us;
+            info[9] = dur;
+            out = 1;
+            break;
+        }
+        if (rc == AVERROR_EOF) {
+            d->done = 1;
+            out = 0;
+            break;
+        }
+        if (rc != AVERROR(EAGAIN)) {
+            if (damaged(rc)) {
+                continue;
+            }
+            out = status_of(rc);
+            break;
+        }
+        if (d->done) {
+            out = 0;
+            break;
+        }
+        if (r->eof) {
+            rc = avcodec_send_packet(d->ctx, NULL);
+            if (rc < 0 && rc != AVERROR_EOF && !damaged(rc)) {
+                out = status_of(rc);
+                break;
+            }
+            continue;
+        }
+        rc = av_read_frame(r->fmt, r->pkt);
+        if (rc == AVERROR_EOF) {
+            r->eof = 1;
+            avcodec_send_packet(d->ctx, NULL);
+            continue;
+        }
+        if (rc < 0) {
+            out = status_of(rc);
+            break;
+        }
+        if (r->pkt->stream_index != d->index || r->pkt->size <= 0) {
+            av_packet_unref(r->pkt);
+            continue;
+        }
+        int64_t pkt_ts = r->pkt->dts != AV_NOPTS_VALUE ? r->pkt->dts : r->pkt->pts;
+        int64_t pkt_pts = r->pkt->pts != AV_NOPTS_VALUE ? r->pkt->pts : r->pkt->dts;
+        int64_t dts_us = pkt_ts != AV_NOPTS_VALUE ? clamp_us(near_us(pkt_ts, st->time_base) - r->start_us) : INT64_MIN;
+        int64_t p_us = pkt_pts != AV_NOPTS_VALUE ? clamp_us(near_us(pkt_pts, st->time_base) - r->start_us) : INT64_MIN;
+        int is_clean_stop = cut_end_us >= 0 && (r->pkt->flags & AV_PKT_FLAG_KEY) != 0 &&
+                            is_no_leading_break(st->codecpar, r->pkt) && p_us >= cut_end_us - CUT_NEAR_US;
+        int is_past_stop = stop_us >= 0 && dts_us >= stop_us;
+        if (is_clean_stop || is_past_stop) {
+            av_packet_unref(r->pkt);
+            r->eof = 1;
+            avcodec_send_packet(d->ctx, NULL);
+            continue;
+        }
+        rc = avcodec_send_packet(d->ctx, r->pkt);
+        av_packet_unref(r->pkt);
+        if (rc < 0 && rc != AVERROR_EOF && !damaged(rc)) {
+            out = status_of(rc);
+            break;
+        }
+    }
+    release(s);
+    return out;
 }
 
 // From when on the file no longer has all that its index names. Only the index of MP4 and MOV tells where each packet lies.

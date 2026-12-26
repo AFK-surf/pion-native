@@ -19,6 +19,7 @@
  * too is kept in spite of it until `stall_watch` comes, which closes no more than that in a second either: never more than
  * were open at one time. The small ones with which each new `Io` tries whether io_uring works count as well (`ring_to_try`). */
 static int watch_begin(void);
+static void watch_call_begin(void);
 static void rings_forked(void);
 
 /* The child has one thread, and nobody who looks once a second. It must inherit a whole list of
@@ -39,6 +40,7 @@ static void fork_child(void) {
   rings_forked();
   if ((g_watched = t_sched)) t_sched->next = NULL;
   g_watching = 0;
+  watch_call_begin();
   fork_after();
 }
 static int g_hears_forks;

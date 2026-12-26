@@ -84,15 +84,50 @@ aio_parts() { # command...
   cat "$log.1" "$log.2" "$log.3"
   return "$parts_rc"
 }
+
+aio_compile() { # unit flags...
+  unit=$1
+  shift
+  # shellcheck disable=SC2046 # word-split flag lists on purpose
+  $CC -std=c11 "$@" -Wall -Wextra -Werror $(defs_for aio) \
+    -c "$ROOT/packages/aio/native/$unit.c" -o "$bin.$unit.o" >"$bin.$unit.log" 2>&1
+}
+
+# The library and its test are compiled side by side, and the test is not optimized: with that it takes the compiler twice
+# as long as the library, and it runs no faster, since it calls the library and waits. UBSan looks at the library alone.
+aio_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
+  runner=""
+  test_flags=-O0
+  case "$variant" in
+    asan)
+      test_flags="$test_flags -fno-sanitize=undefined"
+      # GCC then calls a function for each check, which it compiles in less time.
+      case "$($CC --version)" in
+        *"Free Software Foundation"*) test_flags="$test_flags --param asan-instrumentation-with-call-threshold=0" ;;
+      esac
+      ;;
+    tsan) runner=$TSAN_RUN ;;
+  esac
+  aio_compile pion_aio "$@" &
+  library=$!
+  compiled=0
+  # shellcheck disable=SC2086 # word-split flag lists on purpose
+  aio_compile pion_aio_test "$@" $test_flags || compiled=1
+  wait "$library" || compiled=1
+  cat "$bin.pion_aio.log" "$bin.pion_aio_test.log" >"$log"
+  # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
+  if [ "$compiled" = 0 ] &&
+    $CC "$@" "$bin.pion_aio.o" "$bin.pion_aio_test.o" $(libs_for aio) -o "$bin" >>"$log" 2>&1 &&
+    release_slot && aio_parts $runner "$bin" >>"$log" 2>&1; then
+    echo "ok   aio $variant: $(tail -n 1 "$log")"
+  else
+    echo "FAIL aio $variant" >"$bin.failed"
+    echo "FAIL aio $variant"
+    return 1
+  fi
+}
 # }}}
 run_test() { # pkg command...
-  # {{{ aio
-  if [ "$1" = aio ]; then
-    shift
-    aio_parts "$@"
-    return
-  fi
-  # }}}
   if [ "$1" != udp ]; then
     shift
     "$@"
@@ -270,6 +305,12 @@ run_one() { # pkg variant flags...
   shift 2
   bin="$WORK/${pkg}_$variant"
   log="$bin.log"
+  # {{{ aio
+  if [ "$pkg" = aio ]; then
+    aio_one "$@"
+    return
+  fi
+  # }}}
   # {{{ ffmpeg
   if [ "$pkg" = ffmpeg ]; then
     ffmpeg_one "$@"

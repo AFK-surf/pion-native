@@ -9308,10 +9308,13 @@ static int32_t parse_graph(AVFilterGraph *graph, const char *text, const allowed
 typedef struct lost_text {
     pion_ffmpeg_lock_t *lock; // for whoever asks while another thread draws, which alone writes here, or NULL
     int draws;                // libass does, in this graph
+    int apart;                // and it draws an accent apart from its letter, even where a font has both in one
     int n, cap, n_fonts, no_memory;
+    int looked; // of `at`, those that `lost_letters` has gone through
     struct {
         int32_t code;
         int font;
+        int chosen; // a `drawtext` writes it, whose font the caller has named
     } *at;
     char *fonts[LOST_FONTS];
     int none; // text is not drawn, since there was no font at all; `fonts[none - 1]` is what it asks for
@@ -9389,6 +9392,7 @@ static int lose(lost_text_t *l, int32_t code, const char *font, size_t len) {
         l->fonts[l->n_fonts++] = name;
     }
     l->at[l->n].code = code;
+    l->at[l->n].chosen = 0;
     l->at[l->n++].font = f;
     if (code == LOST_ALL && l->none == 0) {
         l->none = f + 1;
@@ -9463,6 +9467,16 @@ static const char *after(const char *line, const char *start) {
 }
 
 static int is_libass(const char *filter) { return strcmp(filter, "subtitles") == 0 || strcmp(filter, "ass") == 0; }
+
+// Before the graph with `f` runs. libass leaves it to HarfBuzz to join accents and letters, unless it is told to shape simply;
+// and so `subtitles` always does before FFmpeg 9, where it has no option for that.
+static void will_draw(lost_text_t *l, const AVFilterContext *f) {
+    int64_t full = 0;
+    if (is_libass(f->filter->name)) {
+        l->draws = 1;
+        l->apart |= av_opt_get_int(f->priv, "shaping", 0, &full) < 0 || full == 0;
+    }
+}
 
 // One line of libass's log. It looks in the fonts it has for this name first, then says "selecting one more", and
 // then how that went; of a font that could not be opened it says no more than that, and no character.
@@ -9543,8 +9557,9 @@ static void log_masked(void *from, int level, const char *format, va_list args) 
 
 #if defined(PION_FFMPEG_TESTING)
 static volatile uint64_t g_log_taken = 0;
-// From now on another part of the program sets a log callback of its own in the middle of a picture: once libass has said a line.
-void pion_ffmpeg_test_take_log(int on) { a_store64(&g_log_taken, on ? 1u : 0u); }
+// From now on another part of the program sets a log callback of its own in the middle of a picture: once libass has said a line
+// (1), or that it looks for a character in one more font (2). 0: no more.
+void pion_ffmpeg_test_take_log(int when) { a_store64(&g_log_taken, (uint64_t)when); }
 #endif
 
 static void hear_log(void *from, int level, const char *format, va_list args) {
@@ -9576,7 +9591,8 @@ static void hear_log(void *from, int level, const char *format, va_list args) {
             hear_ass(t_lost, line);
             lost_unlock(t_lost);
 #if defined(PION_FFMPEG_TESTING)
-            if (a_load64(&g_log_taken) != 0) {
+            uint64_t taken = a_load64(&g_log_taken);
+            if (taken == 1 || (taken == 2 && t_lost->seeks)) {
                 av_log_set_callback(av_log_default_callback);
             }
 #endif
@@ -9606,6 +9622,7 @@ static void listen_to_log(int once) {
 
 static void hear_text(lost_text_t *l) {
     t_lost = l;
+    l->seeks = l->found = 0;
     if (l->draws && !is_heard()) {
         listen_to_log(0);
     }
@@ -9615,6 +9632,10 @@ static int text_heard(lost_text_t *l, int rc) {
     t_lost = NULL;
     if (l->draws && !is_heard()) { // another thread has set one just now: nobody knows what libass said
         lost_lock(l);
+        if (l->seeks) { // nor whether it found the last one after all
+            l->n -= l->added;
+            l->seeks = 0;
+        }
         lose(l, LOST_KNOWS, "", 0);
         lost_unlock(l);
     }
@@ -9847,8 +9868,9 @@ static int32_t look_up(lost_text_t *l, AVFilterContext *ctx) {
         if (*p == '\\' && way == EXPANDED && p + 1 < end) {
             p++;
         }
-        if (av_utf8_decode(&code, &p, end, AV_UTF8_FLAG_ACCEPT_NON_CHARACTERS) >= 0 && !cmap_has(&map, (uint32_t)code)) {
-            lose(l, code, name, strlen(name));
+        if (av_utf8_decode(&code, &p, end, AV_UTF8_FLAG_ACCEPT_NON_CHARACTERS) >= 0 && !cmap_has(&map, (uint32_t)code) &&
+            lose(l, code, name, strlen(name))) {
+            l->at[l->n - 1].chosen = 1;
         }
     }
     lost_unlock(l);
@@ -9903,16 +9925,22 @@ static int64_t give_used(const lost_text_t *l, uint8_t **out) {
     return l->no_memory ? PION_FFMPEG_E_NOMEM : give_text(&text, out);
 }
 
-// Says what to do where there is no font at all.
-static int32_t no_font(const lost_text_t *l) {
+// An error that says how to get a font, on Linux with `install`.
+static int32_t say_no_font(const char *what, const char *install) {
 #if defined(__linux__) && !defined(__ANDROID__)
-#define PION_FFMPEG_GET_FONT "install one, as with `apt install fonts-noto-cjk`, which has Latin, Chinese, Japanese and Korean, or "
+    const char *or = ", or ";
 #else
-#define PION_FFMPEG_GET_FONT ""
+    const char *or = install = "";
 #endif
-    return why_says(PION_FFMPEG_E_NO_FONT, "there is no font to draw the subtitles with, neither %s nor another: " PION_FFMPEG_GET_FONT
-                    "put a folder with fonts into `files` and name it with the option fontsdir of the filter",
-                    l->fonts[l->none - 1][0] != 0 ? bsf_name(l->fonts[l->none - 1]).s : "the one they ask for");
+    return why_says(PION_FFMPEG_E_NO_FONT, "%s: %s%sput a folder with fonts into `files` and name it with the option fontsdir of the filter", what,
+                    install, or);
+}
+
+static int32_t no_font(const lost_text_t *l) {
+    const char *asked = l->fonts[l->none - 1];
+    char what[256];
+    snprintf(what, sizeof(what), "there is no font to draw the subtitles with, neither %s nor another", asked[0] != 0 ? bsf_name(asked).s : "the one they ask for");
+    return say_no_font(what, "install one, as with `apt install fonts-noto-cjk`, which has Latin, Chinese, Japanese and Korean");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -10308,7 +10336,7 @@ static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg, 
     avfilter_inout_free(&ins);
     avfilter_inout_free(&outs);
     for (unsigned i = 0; st == 0 && i < f->graph->nb_filters; i++) {
-        f->lost->draws |= is_libass(f->graph->filters[i]->filter->name);
+        will_draw(f->lost, f->graph->filters[i]);
     }
     st = st == 0 ? configure_graph(f->graph) : st;
     return st == 0 ? find_feeds(f) : st;

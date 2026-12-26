@@ -103,7 +103,7 @@ jobs:
           ../app/text "No Such Font"
 
       # A system as small as they get, which has neither fontconfig nor a file that tells it anything.
-      - name: Without fontconfig, and without any font
+      - name: Without fontconfig, and without a font, or without one for Chinese
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
@@ -113,6 +113,10 @@ jobs:
           small "$image" sh -c '[ ! -e /etc/fonts ] && [ ! -e /usr/share/fonts ] && ! ldconfig -p | grep fontconfig'
           small -v "$PWD/font/usr/share/fonts:/usr/share/fonts:ro" "$image" /app/text
           small "$image" /app/text --none
+          # One of the runner's own, for Latin letters only.
+          mkdir latin
+          cp "$(comm -23 <(fc-list ':charset=41' file | sort) <(fc-list ':charset=4f60' file | sort) | sed -n '/\.ttf: *$/{s/: *$//;p;q}')" latin/
+          small -v "$PWD/latin:/usr/share/fonts:ro" "$image" /app/text --latin
 
       - name: Check 60s duration target
         if: always()

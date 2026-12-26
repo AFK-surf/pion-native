@@ -5169,3 +5169,135 @@ test('sound whose times lie beside its samples is not torn to pieces: every seco
     assert.ok(all > 1 && apart < all / 100, `${what}: ${(10 * Math.log10(apart / all)).toFixed(1)} dB apart`);
   }
 });
+
+test('sounds with speech: true duck music alongside video speech and match mid-clip playback', async () => {
+  const SR = 48_000;
+  // Base video with speech only in [0.5, 2.0) s (1440 Hz), silent video, PiP voice (1920 Hz, 2 s), and music (400 Hz, 8 s).
+  await Promise.all([
+    ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=25:d=8',
+      '-f', 'lavfi', '-i', `aevalsrc='0.28*sin(2*PI*1440*t)*between(t,0.5,2.0)':s=${SR}:d=8`,
+      '-c:v', 'mpeg4', '-q:v', '5', '-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', String(SR),
+      join(dir, 'sp-base.mp4'),
+    ),
+    ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=25:d=8',
+      '-c:v', 'mpeg4', '-q:v', '5', '-an',
+      join(dir, 'sp-silent.mp4'),
+    ),
+    ffmpeg(
+      '-f', 'lavfi', '-i', `aevalsrc='0.28*sin(2*PI*1920*t)':s=${SR}:d=2`,
+      '-c:a', 'pcm_s16le', '-ac', '2', '-ar', String(SR),
+      join(dir, 'sp-pip.wav'),
+    ),
+    ffmpeg(
+      '-f', 'lavfi', '-i', `aevalsrc='0.18*sin(2*PI*400*t)':s=${SR}:d=8`,
+      '-c:a', 'pcm_s16le', '-ac', '2', '-ar', String(SR),
+      join(dir, 'sp-bgm.wav'),
+    ),
+  ]);
+
+  const decodeLeft = async (mp4Path) => {
+    const { stdout } = await run('ffmpeg', ['-v', 'error', '-i', mp4Path, '-vn', '-ar', String(SR), '-af', 'pan=mono|c0=c0', '-f', 'f32le', 'pipe:1'], {
+      encoding: 'buffer', maxBuffer: 1 << 26,
+    });
+    return new Float32Array(stdout.buffer, stdout.byteOffset, stdout.byteLength / 4);
+  };
+  const musicDbAt = (pcm, at, n = 4800) => {
+    let re = 0, im = 0;
+    const w = (2 * Math.PI * 400) / SR;
+    for (let i = 0; i < n && at + i < pcm.length; i++) {
+      const s = pcm[at + i];
+      re += s * Math.cos(w * i);
+      im += s * Math.sin(w * i);
+    }
+    return 20 * Math.log10(Math.hypot(re, im) / (n / 2) + 1e-12);
+  };
+
+  // Baseline: silent video + music (duck: true), no speech -> full music level.
+  const baseExp = await exported('sp-silent.mp4', 'sp-base-bgm.mp4', {}, { sounds: [{ name: 'sp-bgm.wav', duck: true }] });
+  const fullDb = musicDbAt(await decodeLeft(baseExp.path), 1 * SR);
+
+  // 1. Silent base video + PiP speech: true starting at 0 s (0..2 s) + music (duck: true).
+  const exp1 = await exported('sp-silent.mp4', 'sp-out-1.mp4', {}, {
+    sounds: [{ name: 'sp-pip.wav', atUs: 0, speech: true }, { name: 'sp-bgm.wav', duck: true }],
+  });
+  const pcm1 = await decodeLeft(exp1.path);
+  assert.ok(musicDbAt(pcm1, 1 * SR) - fullDb <= -11.0, `silent base + speech:true must duck at 1s: ${(musicDbAt(pcm1, 1 * SR) - fullDb).toFixed(2)} dB`);
+  assert.ok(Math.abs(musicDbAt(pcm1, 3.5 * SR) - fullDb) <= 0.8, `silent base + speech:true must recover at 3.5s: ${(musicDbAt(pcm1, 3.5 * SR) - fullDb).toFixed(2)} dB`);
+
+  // 2. Both base video (0.5..2.0 s) and delayed PiP speech: true (4.0..6.0 s) speaking -> ducked during BOTH windows, full in between and after.
+  const exp2 = await exported('sp-base.mp4', 'sp-out-2.mp4', {}, {
+    sounds: [{ name: 'sp-pip.wav', atUs: 4 * S, speech: true }, { name: 'sp-bgm.wav', duck: true }],
+  });
+  const pcm2 = await decodeLeft(exp2.path);
+  assert.ok(musicDbAt(pcm2, 1.2 * SR) - fullDb <= -11.0, `both speaking: base window must duck: ${(musicDbAt(pcm2, 1.2 * SR) - fullDb).toFixed(2)} dB`);
+  assert.ok(Math.abs(musicDbAt(pcm2, 3.2 * SR) - fullDb) <= 0.8, `both speaking: gap before delayed PiP must stay full: ${(musicDbAt(pcm2, 3.2 * SR) - fullDb).toFixed(2)} dB`);
+  assert.ok(musicDbAt(pcm2, 4.8 * SR) - fullDb <= -11.0, `both speaking: delayed PiP window must duck: ${(musicDbAt(pcm2, 4.8 * SR) - fullDb).toFixed(2)} dB`);
+  assert.ok(Math.abs(musicDbAt(pcm2, 7.2 * SR) - fullDb) <= 0.8, `both speaking: after delayed PiP must recover: ${(musicDbAt(pcm2, 7.2 * SR) - fullDb).toFixed(2)} dB`);
+
+  // 3. Control: same delayed PiP WITHOUT speech: true does NOT duck music.
+  const expCtrl = await exported('sp-silent.mp4', 'sp-out-ctrl.mp4', {}, {
+    sounds: [{ name: 'sp-pip.wav', atUs: 4 * S }, { name: 'sp-bgm.wav', duck: true }],
+  });
+  const pcmCtrl = await decodeLeft(expCtrl.path);
+  assert.ok(Math.abs(musicDbAt(pcmCtrl, 4.8 * SR) - fullDb) <= 0.8, 'without speech:true, added sound must not duck music');
+
+  // 4. Mid-clip playback matches export on BOTH silent base + delayed PiP AND base + delayed PiP (including during PiP & hold).
+  const capturePreview = (videoName, soundSpecs, starts) => page.run(async (videoName, soundSpecs, starts) => {
+    const eng = new Engine();
+    const media = await eng.open(await bytes(videoName));
+    const opened = await Promise.all(soundSpecs.map(async (s) => ({ ...s, media: await eng.open(await bytes(s.name)) })));
+    const sounds = opened.map(({ name: _, ...rest }) => rest);
+    const out = [];
+    const { start } = AudioBufferSourceNode.prototype;
+    try {
+      for (const fromUs of starts) {
+        const chunks = [];
+        let gotSamples = 0;
+        let pb = null;
+        AudioBufferSourceNode.prototype.start = function (when, offset) {
+          const ch0 = this.buffer.getChannelData(0).slice();
+          chunks.push(ch0);
+          gotSamples += ch0.length;
+          const ret = start.call(this, when, offset);
+          if (gotSamples >= 14400) queueMicrotask(() => pb?.stop());
+          return ret;
+        };
+        pb = media.play({}, { fromUs, sounds, onPicture: (p) => p.close() });
+        await pb.done;
+        const total = Math.min(gotSamples, 14400);
+        const pcm = new Float32Array(total);
+        let at = 0;
+        for (const ch of chunks) {
+          const n = Math.min(ch.length, total - at);
+          pcm.set(ch.subarray(0, n), at);
+          at += n;
+        }
+        out.push({ fromUs, pcm: await base64(new Blob([pcm])) });
+      }
+    } finally {
+      AudioBufferSourceNode.prototype.start = start;
+      for (const o of opened) await o.media.close();
+      await media.close();
+      eng.close();
+    }
+    return out;
+  }, videoName, soundSpecs, starts);
+
+  // Silent base + PiP at 0..2 s: check mid-PiP (1.2 s) and hold tail (2.15 s).
+  for (const { fromUs, pcm: b64 } of await capturePreview('sp-silent.mp4', [{ name: 'sp-pip.wav', atUs: 0, speech: true }, { name: 'sp-bgm.wav', duck: true }], [1_200_000, 2_150_000])) {
+    const buf = Buffer.from(b64, 'base64');
+    const prevPcm = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+    const diff = Math.abs(musicDbAt(prevPcm, 2400) - musicDbAt(pcm1, Math.round((fromUs * SR) / S) + 2400));
+    assert.ok(diff <= 0.5, `silent base + speech:true start=${fromUs / S}s: diff ${diff.toFixed(2)} dB`);
+    assert.ok(musicDbAt(prevPcm, 0) - fullDb <= -11.0, `silent base + speech:true start=${fromUs / S}s must not pop loud`);
+  }
+  // Base speech + delayed PiP at 4..6 s: check mid-base (1.2 s), mid-gap (3.2 s), mid-PiP (5.0 s), post-PiP hold (6.15 s).
+  for (const { fromUs, pcm: b64 } of await capturePreview('sp-base.mp4', [{ name: 'sp-pip.wav', atUs: 4 * S, speech: true }, { name: 'sp-bgm.wav', duck: true }], [1_200_000, 3_200_000, 5_000_000, 6_150_000])) {
+    const buf = Buffer.from(b64, 'base64');
+    const prevPcm = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+    const diff = Math.abs(musicDbAt(prevPcm, 2400) - musicDbAt(pcm2, Math.round((fromUs * SR) / S) + 2400));
+    assert.ok(diff <= 0.5, `both speaking start=${fromUs / S}s: diff ${diff.toFixed(2)} dB`);
+  }
+});

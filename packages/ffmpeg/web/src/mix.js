@@ -133,7 +133,7 @@ export class Duck {
 }
 
 /** One of them. Its file is opened when its turn comes. */
-class Sound {
+export class Sound {
   job = null;
   piece = null;
   used = 0; // of the piece
@@ -277,8 +277,9 @@ export class Mix {
     }
     this.own = this.own.filter(({ at, piece }) => at + piece[0].length > end);
     if (end > from) {
+      for (const sound of this.sounds) if (!sound.over && sound.sound.speech) sound.addTo(added, from, null);
       const gains = this.duck !== null ? this.duck.gains(added) : null;
-      for (const sound of this.sounds) if (!sound.over) sound.addTo(added, from, sound.sound.duck ? gains : null);
+      for (const sound of this.sounds) if (!sound.over && !sound.sound.speech) sound.addTo(added, from, sound.sound.duck ? gains : null);
     }
     this.mixed = out.map((side) => side.slice(count));
     this.limiter?.turn(out, count);

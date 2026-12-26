@@ -1177,12 +1177,13 @@ test('build.sh check-patches validates version and headers and fails on mismatch
 });
 
 test('a sound under the video that cannot be is refused, and what it leaves out is filled in', () => {
-  assert.deepEqual(completeSound({}, 0, 3 * S), { startUs: 0, endUs: 3 * S, atUs: 0, volume: 1, fadeInUs: 0, fadeOutUs: 0, duck: false, denoise: false });
+  assert.deepEqual(completeSound({}, 0, 3 * S), { startUs: 0, endUs: 3 * S, atUs: 0, volume: 1, fadeInUs: 0, fadeOutUs: 0, duck: false, denoise: false, speech: false });
   assert.equal(completeSound({ endUs: 99 * S }, 0, 3 * S).endUs, 3 * S);
   for (const sound of [
-    { atUs: -1 }, { atUs: '0' }, { startUs: NaN }, { endUs: Infinity }, { endUs: 0 }, { startUs: 3 * S }, { volume: 13 }, { volume: null }, { fadeInUs: -1 }, { speed: 2 },
+    { atUs: -1 }, { atUs: '0' }, { startUs: NaN }, { endUs: Infinity }, { endUs: 0 }, { startUs: 3 * S }, { volume: 13 }, { volume: null }, { fadeInUs: -1 }, { speed: 2 }, { speech: 'yes' }, { duck: true, speech: true },
   ]) assert.throws(() => completeSound(sound, 4, 3 * S), { name: 'RangeError', message: /^edit\.sounds\[4\].* is not possible$/ }, JSON.stringify(sound));
   assert.equal(completeSound({ volume: 12 }, 0, 3 * S).volume, 12);
+  assert.equal(completeSound({ speech: true }, 0, 3 * S).speech, true);
 });
 
 // An FFmpeg whose jobs give `value` in pieces of `size` samples, and notes which are open.
@@ -3465,6 +3466,25 @@ test('music ducking: validation, sample-identical when off, envelope timing, zer
   const muteMix = mixFor(fakeFf(tracks), sndDuck, edit, false, 0);
   const muteOut = drainMix(muteMix, null, 0, 2 * SR);
   assert.ok(Math.abs(rmsDb(muteOut[0], 0, SR) - baseDb) < 0.05, 'no-sound video must keep music at full level');
+
+  // 8. A sound with speech: true triggers ducking even when the video has no own sound, and respects atUs.
+  const pipVoice = makeTone(2, 1100, 0.25);
+  const tracksWithPip = new Map([['bgm', bgm], ['pip', pipVoice]]);
+  const sndPip = [
+    { ...completeSound({ atUs: 2 * S, speech: true }, 0, 2 * S), blob: 'pip', index: 0 },
+    { ...completeSound({ duck: true }, 1, 10 * S), blob: 'bgm', index: 1 },
+  ];
+  const pipOnlyMix = mixFor(fakeFf(tracksWithPip), sndPip, edit, false, 0);
+  const pipOnlyOut = drainMix(pipOnlyMix, null, 0, 6 * SR);
+  // Before PiP starts (0.5..1.5 s): music is full.
+  assert.ok(Math.abs(rmsDb(pipOnlyOut[0], 0.5 * SR, 1.5 * SR) - baseDb) < 0.05, 'music must stay full before speech:true track starts');
+  // During PiP (2.5..3.5 s): subtract PiP voice and confirm music is ducked by ~12 dB.
+  const musicDuringPip = new Float32Array(SR);
+  for (let i = 0; i < SR; i++) musicDuringPip[i] = pipOnlyOut[0][2.5 * SR + i] - pipVoice[0][0.5 * SR + i];
+  const pipDrop = rmsDb(musicDuringPip, 0, SR) - baseDb;
+  assert.ok(pipDrop <= -11.8 && pipDrop >= -12.2, `speech:true track must duck music by 12 dB: ${pipDrop.toFixed(2)} dB`);
+  // After PiP ends + hold + release (5.0..5.8 s): music recovers to full.
+  assert.ok(Math.abs(rmsDb(pipOnlyOut[0], 5.0 * SR, 5.8 * SR) - baseDb) < 0.05, 'music must recover after speech:true track ends');
 });
 
 test('denoise edit validation, copy/mix gating, chunk planning, mono dedup, and WAV encoding', async () => {

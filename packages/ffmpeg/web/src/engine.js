@@ -554,7 +554,7 @@ class Media {
   }
 
   /**
-   * What `play`, `plan` and `export` get as `sounds`, for the workers: `[{ media, startUs, endUs, atUs, volume, fadeInUs, fadeOutUs, duck, denoise }]`,
+   * What `play`, `plan` and `export` get as `sounds`, for the workers: `[{ media, startUs, endUs, atUs, volume, fadeInUs, fadeOutUs, duck, speech, denoise }]`,
    * each a stretch of an opened file, heard from `atUs` on in the edited video beside its own sound.
    */
   under(sounds, edit) {

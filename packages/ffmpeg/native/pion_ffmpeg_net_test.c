@@ -150,18 +150,26 @@ static int64_t write_file(const char *path, const char *names, int64_t names_len
                                    (int64_t[2]){0}, NULL, 0);
 }
 
-static int32_t put_frame(int64_t w, int i) {
+static int32_t put_picture(int64_t w, int i) {
     static _Thread_local uint8_t rgba[W * H * 4];
-    static _Thread_local int16_t pcm[PER * 2];
     for (int k = 0; k < W * H; k++) {
         rgba[4 * k] = rgba[4 * k + 1] = rgba[4 * k + 2] = (uint8_t)(20 + i % 50 * 4);
         rgba[4 * k + 3] = 255;
     }
+    return pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1);
+}
+
+static int32_t put_sound(int64_t w, int i) {
+    static _Thread_local int16_t pcm[PER * 2];
     for (int k = 0; k < PER * 2; k++) {
         pcm[k] = (int16_t)((i * PER + k) * 91 % 20000 - 10000);
     }
-    int32_t rc = pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1);
-    return rc < 0 ? rc : pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, sizeof(pcm));
+    return pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, sizeof(pcm));
+}
+
+static int32_t put_frame(int64_t w, int i) {
+    int32_t rc = put_picture(w, i);
+    return rc < 0 ? rc : put_sound(w, i);
 }
 
 static void put_film(int64_t w) {
@@ -456,19 +464,26 @@ static void *serve(void *arg) {
                 hang(c.fd);
             }
             free(film);
-        } else if (strcmp(path, "/file.any") == 0) {
+        } else if (strcmp(path, "/file.any") == 0 || strcmp(path, "/ends.any") == 0 || strcmp(path, "/rests.any") == 0) {
+            // No ranges. After `some` bytes the first one stays, the second one hangs up and the third one rests for a moment.
             pthread_mutex_lock(&g_file.lock);
             int64_t len = g_file.len, some = g_file.some;
             uint8_t *file = av_memdup(g_file.data, (size_t)len);
             pthread_mutex_unlock(&g_file.lock);
             snprintf(a, sizeof(a), "HTTP/1.1 200 OK\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n", (long long)len);
-            if (file != NULL && say(c.fd, a) == 0 && send_all(c.fd, file, some) == 0 && some < len) {
-                hang(c.fd);
+            if (file != NULL && say(c.fd, a) == 0 && send_all(c.fd, file, some) == 0 && some < len && path[1] != 'e') {
+                if (path[1] == 'f') {
+                    hang(c.fd);
+                } else {
+                    sleep_ms(50);
+                    send_all(c.fd, file + some, len - some);
+                }
             }
             av_free(file);
-        } else if (strcmp(path, "/broken.any") == 0) { // what the server has is broken off: it knows of no more
+        } else if (strcmp(path, "/broken.any") == 0 || strcmp(path, "/half.any") == 0) {
+            // What the server has is broken off: it knows of no more. Or it has all of it, and the connection breaks there.
             pthread_mutex_lock(&g_file.lock);
-            int64_t len = g_file.some, at = range == NULL ? 0 : strtoll(range + 13, NULL, 10);
+            int64_t some = g_file.some, len = path[1] == 'h' ? g_file.len : some, at = range == NULL ? 0 : strtoll(range + 13, NULL, 10);
             uint8_t *file = av_memdup(g_file.data, (size_t)len);
             pthread_mutex_unlock(&g_file.lock);
             if (at >= len) {
@@ -478,7 +493,7 @@ static void *serve(void *arg) {
                 snprintf(a, sizeof(a), "HTTP/1.1 %s\r\nAccept-Ranges: bytes\r\nContent-Length: %lld\r\nContent-Range: bytes %lld-%lld/%lld\r\nConnection: close\r\n\r\n",
                          range == NULL ? "200 OK" : "206 Partial Content", (long long)(len - at), (long long)at, (long long)len - 1, (long long)len);
                 if (file != NULL && say(c.fd, a) == 0) {
-                    send_all(c.fd, file + at, len - at);
+                    send_all(c.fd, file + at, (at < some ? some : len) - at);
                 }
             }
             av_free(file);
@@ -2609,6 +2624,223 @@ static void test_turn_broken_off(void) {
     }
 }
 
+typedef struct {
+    const char *path;
+    uint8_t *data;
+    int64_t len;
+} piped_t;
+
+static void *pipe_it(void *arg) {
+    piped_t *f = arg;
+    int fd = open(f->path, O_WRONLY);
+    int64_t n = 0;
+    for (int64_t at = 0; at < f->len && (n = write(fd, f->data + at, (size_t)(f->len - at))) > 0; at += n) {
+    }
+    close(fd);
+    return NULL;
+}
+
+// The index of an MP4 lies at its end, and the input cannot go back: a server that gives no ranges, a pipe, parts. By the time
+// it is known where the pictures and the sound lie they have gone by. It opens, for whoever wants to look at it, and all who
+// read say what is wrong and what to do, as often as they are asked. With ranges it is read, and so is one with its index in
+// front, and one so small that FFmpeg's buffer still has all of it: that is 32 KiB, and since 9.1 for a server 512. Whatever
+// else goes wrong keeps its own word.
+static void test_index_last(void) {
+    static const struct {
+        const char *names;
+        int64_t len;
+    } all[] = {{NAMES("mov\0\0mpeg2video\0\0\0pcm_f32le\0")},
+               {NAMES("mov\0movflags=+faststart\n\0mpeg2video\0\0\0pcm_f32le\0")},
+               {NAMES("mov\0\0mpeg4\0\0qmin=31\n\0aac\0b=32000\n")}};
+    char p[512], to[512];
+    at(p, "i.mov");
+    at(to, "to.mkv");
+    for (int k = 0; k < 6; k++) {
+        int is_there = k / 2 > 0, has_ranges = k % 2, want = is_there || has_ranges ? 0 : PION_FFMPEG_E_INDEX_LAST;
+        int64_t end = 0, info[15], w = write_file(p, all[k / 2].names, all[k / 2].len);
+        char format[PION_FFMPEG_NAME_CAP];
+        OPEN(w);
+        put_film(w);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        give_file(p, 8);
+        CHECK(k / 2 == 2 ? g_file.len < 1 << 15 : g_file.len > 1 << 19);
+        const char *path = has_ranges ? "broken.any" : "file.any";
+        int64_t r = open_url(url("http", path), "", "", 10000, 0);
+        OPEN(r);
+        EQ(pion_ffmpeg_reader_info(r, info, format), 2);
+        CHECK(info[0] > 1900000);
+        EQ(read_all(r, &end), want == 0 ? FRAMES : 0);
+        EQ(end, want);
+        if (want != 0) {
+            says(want, "index");
+            says(want, "faststart");
+            EQ(read_all(r, &end), 0);
+            EQ(end, want);
+            EQ(pion_ffmpeg_reader_seek(r, 0), want);
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+
+        int64_t m = copy_to(to);
+        EQ(copy_from(m, url("http", path), "", "", 10000, 0), 0);
+        EQ(copy_all(m, info), want);
+        if (want != 0) {
+            EQ(pion_ffmpeg_remux_step(m, 0, info), want);
+            EQ(pion_ffmpeg_remux_stop(m), 0);
+            EQ(copy_rest(m, info), PION_FFMPEG_E_EMPTY);
+        }
+        EQ(pion_ffmpeg_remux_close(m), 0);
+        CHECK((access(to, F_OK) == 0) == (want == 0));
+        unlink(to);
+        m = copy_to(at(to, "to.mov"));
+        EQ(pion_ffmpeg_remux_options(m, NAMES("encryption_scheme=cenc-aes-ctr\n") - 1), 0);
+        EQ(copy_from(m, url("http", path), "", "", 10000, 0), 0);
+        EQ(copy_all(m, info), AVERROR(EINVAL)); // without a key
+        EQ(pion_ffmpeg_remux_close(m), 0);
+        at(to, "to.mkv");
+
+        for (int copied = NONE; copied <= (PICTURES | SOUND); copied++) {
+            int64_t t = turn_to(to, 0, copied);
+            const char *from = url("http", path);
+            pair_t o = pair("", "");
+            EQ(pion_ffmpeg_transcode_input_url(t, from, (int64_t)strlen(from), o.text, o.len, 10000, 0, NULL, 0), 0);
+            EQ(turn_start(t, info), want);
+            EQ(pion_ffmpeg_transcode_step(t, 0, info), want == 0 ? 0 : PION_FFMPEG_E_STATE); // nothing came that `stop` could keep
+            EQ(pion_ffmpeg_transcode_close(t), 0);
+            CHECK((access(to, F_OK) == 0) == (want == 0));
+            unlink(to);
+        }
+
+        piped_t f = {at(to, "pipe"), g_file.data, g_file.len};
+        CHECK(mkfifo(to, 0600) == 0);
+        for (int is_look = 0; is_look < 2; is_look++) {
+            pthread_t th;
+            int64_t got[9], n = 0;
+            CHECK(pthread_create(&th, NULL, pipe_it, &f) == 0);
+            r = is_look ? pion_ffmpeg_inspect_open(to, (int64_t)strlen(to), NULL, 0, 0, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, 0)
+                        : open_file(to);
+            OPEN(r);
+            while (is_look && (end = pion_ffmpeg_inspect_next_packet(r, got)) == 1) {
+                n++;
+            }
+            EQ(is_look ? n : read_all(r, &end), is_there ? FRAMES : 0);
+            EQ(end, is_there ? 0 : PION_FFMPEG_E_INDEX_LAST);
+            EQ(is_look ? pion_ffmpeg_inspect_close(r) : pion_ffmpeg_reader_close(r), 0);
+            pthread_join(th, NULL);
+        }
+        EQ(unlink(to), 0);
+        at(to, "to.mkv");
+
+        int64_t bell = pion_ffmpeg_bell_new(), parts = pion_ffmpeg_parts_new(bell, "mov", 3, 10000);
+        EQ(pion_ffmpeg_parts_give(parts, g_file.data, g_file.len), 1);
+        EQ(pion_ffmpeg_parts_end(parts), 0);
+        r = pion_ffmpeg_reader_open_parts(parts, (int64_t[PION_FFMPEG_RCFG_CELLS]){1, 1, 0, 0, 0, 0, 1});
+        OPEN(r);
+        EQ(read_all(r, &end), is_there ? FRAMES : 0);
+        EQ(end, is_there ? 0 : PION_FFMPEG_E_INDEX_LAST);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        EQ(pion_ffmpeg_parts_close(parts), 0);
+        EQ(pion_ffmpeg_bell_close(bell), 0);
+        if (k > 0 && k < 4) { // the connection breaks, but not before the index came
+            give_file(p, 4);
+            r = open_url(url("http", has_ranges ? "half.any" : "ends.any"), "", "", 10000, 0);
+            OPEN(r);
+            int n = read_all(r, &end);
+            CHECK(n > 0 && n < FRAMES);
+            EQ(end, AVERROR(EIO));
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+        EQ(unlink(p), 0);
+    }
+}
+
+// All sound lies before the pictures, so it has gone by, and they have not: FFmpeg's buffer still has them. Whoever wants only
+// them gets them all, and an end that is one. Whoever wants the sound cannot have it, nor can a copy have the pictures alone,
+// since that reads what it passes over too. The film is shorter than a second: for a longer one FFmpeg takes a larger buffer
+// from a server once it knows the index, and nothing that went by is in that. How much the buffer has is certain only where
+// all came at once.
+static void test_index_last_partly(void) {
+    enum { SHORT = 24, HEARD = 2 * SHORT * PER * 2 * 4 }; // pictures; bytes of sound, with twice the usual rate
+    char p[512], to[512];
+    int64_t end = 0, info[15], wcfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS];
+    memcpy(wcfg, WCFG, sizeof(wcfg));
+    wcfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_RATE] = 2 * RATE;
+    at(p, "i.mov");
+    int64_t w = pion_ffmpeg_writer_open(p, (int64_t)strlen(p), NAMES("mov\0max_interleave_delta=1\n\0mpeg4\0\0qmin=31\n\0pcm_f32le\0"),
+                                        wcfg, NULL, 0, (int64_t[2]){0}, NULL, 0);
+    OPEN(w);
+    for (int i = 0; i < 3 * SHORT; i++) {
+        CHECK((i < 2 * SHORT ? put_sound(w, i) : put_picture(w, i - 2 * SHORT)) >= 0);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    give_file(p, 8);
+    int64_t last = g_file.len / 32768 * 32768; // the pictures and the index lie in the last 32 KiB it reads
+    CHECK(HEARD > 1 << 19 && last < HEARD && g_file.len > HEARD);
+    for (int kinds = PICTURES; kinds <= (PICTURES | SOUND); kinds++) {
+        int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {kinds & PICTURES, kinds >> 1, 0, 0, 0, 0, 1};
+        int64_t bell = pion_ffmpeg_bell_new(), parts = pion_ffmpeg_parts_new(bell, "mov", 3, 10000);
+        EQ(pion_ffmpeg_parts_give(parts, g_file.data, g_file.len), 1);
+        EQ(pion_ffmpeg_parts_end(parts), 0);
+        int64_t r = pion_ffmpeg_reader_open_parts(parts, cfg);
+        OPEN(r);
+        for (int n = kinds == PICTURES ? SHORT : 0, again = 0; again < 2; again++, n = 0) {
+            EQ(read_all(r, &end), n);
+            EQ(end, kinds == PICTURES ? 0 : PION_FFMPEG_E_INDEX_LAST);
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        EQ(pion_ffmpeg_parts_close(parts), 0);
+        EQ(pion_ffmpeg_bell_close(bell), 0);
+    }
+    // Only a packet says how large these pictures are, so most containers cannot even begin. The server rests before it sends
+    // them, so that they lie in the buffer by themselves.
+    pthread_mutex_lock(&g_file.lock);
+    g_file.some = last;
+    pthread_mutex_unlock(&g_file.lock);
+    for (int k = 0; k < 4; k++) {
+        at(to, k % 2 == 0 ? "to.mkv" : "to.ts");
+        int64_t m = pion_ffmpeg_remux_open(to, (int64_t)strlen(to), "", 0,
+                                           k / 2 == 0 ? PION_FFMPEG_COPY_ALL : PION_FFMPEG_COPY_VIDEO, NULL, 0, 0);
+        OPEN(m);
+        EQ(copy_from(m, url("http", "rests.any"), "", "", 10000, 0), 0);
+        EQ(copy_all(m, info), PION_FFMPEG_E_INDEX_LAST);
+        says(PION_FFMPEG_E_INDEX_LAST, "faststart");
+        EQ(pion_ffmpeg_remux_close(m), 0);
+        CHECK(access(to, F_OK) != 0);
+    }
+    static const char named[] = "\0\0" "0:v\0" "0:a";
+    for (int k = 0; k < 8; k++) { // streams that it finds by itself, then named ones
+        int64_t t = turn_through(at(to, "to.mkv"), 0, k % 4, k < 4 ? "\0" : named, k < 4 ? 2 : (int64_t)sizeof(named));
+        EQ(turn_from(t, url("http", "rests.any"), 0, 10000, 0), 0);
+        EQ(turn_start(t, info), PION_FFMPEG_E_INDEX_LAST);
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+        CHECK(access(to, F_OK) != 0);
+    }
+    EQ(unlink(p), 0);
+
+    // Pictures alone, and behind them an index that a comment makes longer than any buffer. That nobody has asked for pictures
+    // nor for sound is then no reason to say that there are none.
+    static char text[900000] = "comment";
+    memset(text + 8, 'x', sizeof(text) - 9);
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 200000, 1}, none[PION_FFMPEG_WCFG_CELLS] = {0};
+    w = pion_ffmpeg_writer_open(p, (int64_t)strlen(p), NAMES("mp4\0\0mpeg4\0\0"), cfg, text, sizeof(text), (int64_t[2]){1}, NULL, 0);
+    OPEN(w);
+    for (int i = 0; i < 5; i++) {
+        CHECK(put_picture(w, i) >= 0);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    give_file(p, 8);
+    EQ(unlink(p), 0);
+    at(to, "to.flv");
+    int64_t t = pion_ffmpeg_transcode_open(1);
+    OPEN(t);
+    EQ(pion_ffmpeg_transcode_output(NULL, t, to, (int64_t)strlen(to), 0, NAMES("\0\0\0\0"), none, "\0", 2, NULL, 0, (int64_t[2]){0},
+                                    NULL, 0, 0), 0);
+    EQ(turn_from(t, url("http", "file.any"), 0, 10000, 0), 0);
+    EQ(turn_start(t, info), PION_FFMPEG_E_INDEX_LAST);
+    EQ(pion_ffmpeg_transcode_close(t), 0);
+}
+
 // While it waits for the server without a limit: stopped, closed, left. While it connects: too late, cancelled, closed.
 static void test_turn_ends_waiting(void) {
     char p[512];
@@ -2811,6 +3043,8 @@ int main(void) {
     RUN(test_turns);
     RUN(test_turn_breaks);
     RUN(test_turn_broken_off);
+    RUN(test_index_last);
+    RUN(test_index_last_partly);
     RUN(test_turn_ends_waiting);
     RUN(test_turn_stopped);
     RUN(test_turn_refused);

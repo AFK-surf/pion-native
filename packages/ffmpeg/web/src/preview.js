@@ -4,7 +4,7 @@
 import { cardFor, Painter } from './card.js';
 import { STEP } from './ffmpeg.js';
 import { browserError, Decoder } from './codecs.js';
-import { colourFilter, coversAt, coversBeyond, coversOf, fadedTo, fading, fitInside, jobCovers, outputRate, shapeFilters, uprightSize, videoFilters, viewsOf } from './edit.js';
+import { colourFilter, coversAt, coversOf, fadedTo, fading, fitInside, jobCovers, outputRate, shapeFilters, uprightSize, videoFilters, viewsOf } from './edit.js';
 import { Bell, breathe, inputsOf, packed, pictureOf, push } from './transcode.js';
 
 const REST_MS = 1000; // after the last picture somebody has stopped looking for one, and the browser's decoder is let go
@@ -89,8 +89,7 @@ export class Preview {
   }
 
   async make(what) {
-    const { edit: all, size, shown: { number, part: own, us, beyond }, near = false, signal } = what;
-    const part = beyond ? coversBeyond(all, own, beyond, (atUs) => this.stayAt(atUs)) : own;
+    const { edit: all, size, shown: { number, part, us }, near = false, signal } = what;
     const { ff, job, stream, like } = this;
     const view = viewsOf(all, size)(number);
     const painter = this.painter;

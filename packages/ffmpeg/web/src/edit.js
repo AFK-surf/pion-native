@@ -1,6 +1,6 @@
 // An edit, and what it means: the FFmpeg filters that make it, the size and length of the result.
 
-import { cellsOf, completeCovers, holds, LONG_US, paintOf } from './cover.js';
+import { cellsOf, completeCovers, holds, paintOf } from './cover.js';
 import { completeZooms, isNearer, meet, pieceOf, viewAt } from './zoom.js';
 
 export { viewAt };
@@ -256,8 +256,8 @@ const SPREAD = Math.sqrt(2 / 3 + 1 / 12 / BEFORE_SMALL ** 2);
 /** What is done to a decoded picture of `stream`, of `picture.width` x `picture.height`, for `cover`: see `paintOf`. */
 export const paintFor = (stream, cover, picture) => paintOf(cover, { upright: uprightSize(stream), quarters: turns[stream.rotation] ? stream.rotation / 90 : 0, spread: SPREAD }, picture);
 
-/** The covers of the file that `part` is of: its own where it has some (see `coversBeyond`). */
-export const coversOf = ({ covers }, part) => part.covers ?? covers?.filter(({ file }) => file === part.file) ?? [];
+/** The covers of the file that `part` is of. */
+export const coversOf = ({ covers }, part) => covers?.filter(({ file }) => file === part.file) ?? [];
 
 /**
  * The covers of the files that `parts` (see `jobParts`) are of, for a job that makes their pictures (`Job.hide`): numbers, one after
@@ -478,14 +478,15 @@ export function shownAt(edit, size, atUs) {
   const number = Math.min(last, frameNumberAt(size, atUs));
   const parts = eachPart(edit, (part, fromUs) => ({ part, fromUs }));
   const { part, fromUs } = parts.findLast((p) => p.fromUs <= lastOf(size, number));
-  return { number, part, us: Math.max(part.startUs, Math.min(part.endUs - 1, lastShown(part, fromUs, size, number))) };
+  return { number, part, us: shownIn(part, fromUs, size, number) };
 }
 
 /** The last moment of the edited video that is rounded to frame `number`. */
 const lastOf = (size, number) => Math.ceil(((number + 0.5) * 1e6 * size.fpsDen) / size.fpsNum) - 1 - LATER_US;
 
-/** The last one in the file that is no later than that once it has the speed of `part`, which begins at `fromUs`. */
-const lastShown = (part, fromUs, size, number) => Math.ceil(part.startUs + (lastOf(size, number) - fromUs + 0.5) * part.speed) - 1;
+/** Which moment of its file `part`, which begins at `fromUs`, shows in frame `number`: the last that is rounded to that once it has its speed. */
+const shownIn = (part, fromUs, size, number) =>
+  Math.max(part.startUs, Math.min(part.endUs - 1, Math.ceil(part.startUs + (lastOf(size, number) - fromUs + 0.5) * part.speed) - 1));
 
 /** Whether a part of `edit` takes over from the one before by anything but a cut. */
 export const entering = (edit) => edit.parts.some((part) => part.enter);
@@ -531,76 +532,45 @@ export function joinOf({ first, end, kind, from }, number, { width, height }, li
 }
 
 /**
- * From where on and up to where the pictures of part `index` may go on beyond its ends, in its file. What the part beside it
- * plays of the same file is not repeated: where one file was only cut in two there would be nothing to see of a transition.
+ * What stays on screen in a transition beside the part that is played, `[{ first, end, part, us }]`: up to the cut the picture with which the
+ * part that comes begins, and then the one with which the other has ended; `us` is the moment in the file. Never what the file has beyond
+ * the end of a part: whoever cut that out may not want it to be seen. So it goes by what the part itself shows in its first or last
+ * frame, not by what is there at the moment of the cut: times are rounded in files, and the last picture that was cut out
+ * may still be there for a part of a millisecond.
  */
-function reachOf(parts, index, isLater) {
-  const [before, after] = isLater ? [parts[index - 1], parts[index]] : [parts[index], parts[index + 1]];
-  if (before.file !== after.file || before.endUs > after.startUs) return {};
-  return isLater ? { fromUs: before.endUs } : { untilUs: after.startUs };
+function staysOf(edit, size, { index, first, end, kind }) {
+  if (kind === 'black' || kind === 'white') return [];
+  const at = eachPart(edit, (part, fromUs) => ({ part, fromUs }));
+  const cut = (first + end) / 2;
+  const stays = (from, until, { part, fromUs }, number) => ({ first: from, end: until, part, us: shownIn(part, fromUs, size, number) });
+  return [stays(first, cut, at[index], cut), stays(cut, end, at[index - 1], cut - 1)];
 }
 
-/** Which end of `part` pictures come from beyond of: of its last or its first one the moment in the file. */
-const endOf = ({ startUs, endUs }, isBefore) => ({ isBefore, us: isBefore ? startUs : endUs - 1 });
-
-/**
- * `part` for its pictures from beyond one of its ends, `beyond` (see `besideOf`), with covers of its own: those that hold for the picture
- * right there, or a moment from it, go on for all of them. Whoever cut the file there did not see what is beyond. `stayAt(us)`: from when
- * until when the picture is on screen in the file that is there then, `{ fromUs, untilUs }`, which can be for long.
- */
-export function coversBeyond(edit, part, { us, isBefore }, stayAt) {
-  const covers = coversOf(edit, part);
-  if (covers.length === 0) return part;
-  const { fromUs, untilUs } = stayAt(us);
-  const end = { fromUs: Math.min(fromUs, us - LONG_US), untilUs: Math.max(untilUs, us + LONG_US) };
-  const goesOn = isBefore ? { startUs: -Number.MAX_SAFE_INTEGER } : { endUs: Number.MAX_SAFE_INTEGER };
-  return { ...part, covers: covers.map((cover) => (holds(cover, end) ? { ...cover, ...goesOn } : cover)) };
-}
-
-/** `edit` for the pictures that come from beyond the ends of its parts: the fades of a part do not go on there. */
+/** `edit` for the pictures that stay beside what is played: the fades of a part do not darken them. */
 export const besideEdit = (edit) => ({ ...edit, parts: edit.parts.map((part) => ({ ...part, fadeInUs: 0, fadeOutUs: 0 })) });
 
 /**
- * What the transitions need beside what is played there: `{ first, end, part, beyond }` of each stretch of frames from `fromNumber` on,
- * with a part that is as long. Up to the cut that is what comes before the part that comes, and then what follows on the
- * one that goes: so it may begin before its file does, or go on after that, where the first and the last picture stay. So they
- * do beyond `fromUs` and `untilUs` of the part, where it has them (see `reachOf`). `beyond` says which end of the part that is, for
- * its covers (see `coversBeyond`).
+ * What the transitions need beside what is played there: `{ first, end, part }` of each stretch of frames from `fromNumber` on, with a part
+ * that is as long and ends behind its first picture, which therefore stays.
  */
 export function besideOf(edit, size, fromNumber = 0) {
-  const at = eachPart(edit, (part, fromUs) => ({ part, fromUs }));
-  return entersOf(edit, size).flatMap(({ index, first, end, kind }) => {
-    if (kind === 'black' || kind === 'white') return [];
-    const cut = (first + end) / 2;
-    return [[first, cut, index], [cut, end, index - 1]].flatMap(([from, until, which]) => {
-      const { part, fromUs } = at[which];
-      const begin = Math.max(from, fromNumber);
-      if (begin >= until) return [];
-      const [startUs, endUs] = [begin, until].map((number) => Math.round(part.startUs + (frameStartUs(size, number) - fromUs) * part.speed));
-      const reach = reachOf(edit.parts, which, which === index);
-      // The one that is on screen there is needed in any case, also where the stretch ends right there.
-      if (reach.fromUs !== undefined) Object.assign(reach, { fromUs: Math.max(reach.fromUs, startUs), untilUs: Math.max(reach.fromUs + 1, endUs) });
-      else if (reach.untilUs !== undefined) reach.untilUs = Math.min(reach.untilUs, endUs);
-      return [{ first: begin, end: until, part: { ...part, startUs, endUs, ...reach }, beyond: endOf(part, which === index) }];
-    });
+  return entersOf(edit, size).flatMap((enter) => staysOf(edit, size, enter)).flatMap(({ first, end, part, us }) => {
+    const begin = Math.max(first, fromNumber);
+    if (begin >= end) return [];
+    const endUs = us + frameStartUs(size, end) - frameStartUs(size, begin);
+    return [{ first: begin, end, part: { ...part, startUs: us, endUs, untilUs: us + 1, speed: 1 } }];
   });
 }
 
 /**
  * Of a single frame, the same as `shownAt` gives of what is played: `{ enter, shown }`, where `shown` is null if it is a colour
- * that comes in, or null where frame `number` is in no transition. `durationOf(part)` is that of its file. `shown` has `beyond` as well.
+ * that comes in, or null where frame `number` is in no transition.
  */
-export function besideAt(edit, size, number, durationOf) {
+export function besideAt(edit, size, number) {
   const enter = entersOf(edit, size).find(({ first, end }) => number >= first && number < end);
   if (enter === undefined) return null;
-  if (enter.kind === 'black' || enter.kind === 'white') return { enter, shown: null };
-  const at = eachPart(edit, (part, fromUs) => ({ part, fromUs }));
-  const isLater = 2 * number < enter.first + enter.end;
-  const which = isLater ? enter.index : enter.index - 1;
-  const { part, fromUs } = at[which];
-  const reach = { fromUs: 0, untilUs: durationOf(part), ...reachOf(edit.parts, which, isLater) };
-  const us = Math.max(reach.fromUs, Math.min(reach.untilUs - 1, lastShown(part, fromUs, size, number)));
-  return { enter, shown: { number, part, us, beyond: endOf(part, isLater) } };
+  const one = staysOf(edit, size, enter).find(({ end }) => number < end);
+  return { enter, shown: one === undefined ? null : { number, part: one.part, us: one.us } };
 }
 
 /** The pixels of a result of `size` that `box` of a picture in the picture covers, `{ left, top, width, height }`, all even. */
@@ -651,8 +621,7 @@ export function overAt(edit, size, number) {
   const stretch = oversOf(edit, size, number).find(({ first }) => first === number);
   if (stretch === undefined) return null;
   const { over, edit: own, size: ownSize, how } = stretch;
-  const us = Math.max(over.startUs, Math.min(over.endUs - 1, lastShown(over, over.atUs, size, number)));
-  return { edit: own, size: ownSize, how, shown: { number, part: own.parts[0], us } };
+  return { edit: own, size: ownSize, how, shown: { number, part: own.parts[0], us: shownIn(over, over.atUs, size, number) } };
 }
 
 /** Whether any frame of `edit` may be made of more than one picture. */

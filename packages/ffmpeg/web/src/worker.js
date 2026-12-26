@@ -294,7 +294,7 @@ async function picture(file, use, { atUs, edit, maxWidth, maxHeight, near, quick
   const size = { ...fitInside(editedSize(canvas, all), maxWidth, maxHeight), ...outputRate(canvas) };
   const shown = shownAt(all, size, atUs);
   const of = (what) => single(file, { near, size, signal, ...what });
-  const beside = use === 'frames' ? besideAt(all, size, shown.number, ({ file: number }) => sources.find((one) => file.files === undefined || one.number === number).info.durationUs) : null;
+  const beside = use === 'frames' ? besideAt(all, size, shown.number) : null;
   const over = use === 'frames' ? overAt(all, size, shown.number) : null;
   const top = over && { media: sourceOf(file, over.shown).media, use: useOf('frames over', over.edit) };
   if (use === 'frames') layOn(file, top);

@@ -65,7 +65,7 @@ struct fiber {
 #endif
   fiber *next;    /* ready ones or idle ones */
   fiber *posted;  /* woken by another thread */
-  fiber *before, *behind; /* `here`: those that run a task on this thread */
+  fiber *before, *behind; /* `here`: those that run a task on this thread, once `waited` */
   int32_t res, in_ring; /* in_ring: 1 the kernel tells when it goes on, ONLY_TIME it waits for `lim` alone */
   limit lim;
   int32_t queued;
@@ -381,14 +381,40 @@ static void fiber_begins(fiber *f) { /* on the stack it has, where the one befor
   f->at = f->stack->at;
   f->at.fp = fp;
 }
+/* What follows is the thread's own as long as it has no `seats`: no other one gives it a task or takes one from it. */
+static void busy_add(sched *s, int32_t n) {
+  if (s->seats) atomic_fetch_add_explicit(&s->busy, n, memory_order_relaxed);
+  else atomic_store_explicit(&s->busy, atomic_load_explicit(&s->busy, memory_order_relaxed) + n, memory_order_relaxed);
+}
+static void here_add(sched *s, fiber *f) {
+  if (s->seats) pthread_mutex_lock(&s->mu);
+  f->before = NULL;
+  if ((f->behind = s->here)) s->here->before = f;
+  s->here = f;
+  if (s->seats) pthread_mutex_unlock(&s->mu);
+}
+static void here_left(sched *s, fiber *f) { /* with its lock */
+  if (f->before) f->before->behind = f->behind;
+  else s->here = f->behind;
+  if (f->behind) f->behind->before = f->before;
+}
+static void here_drop(sched *s, fiber *f) {
+  if (s->seats) pthread_mutex_lock(&s->mu);
+  here_left(s, f);
+  if (s->seats) pthread_mutex_unlock(&s->mu);
+}
+/* The task gives up its turn for the first time, and from here on a cancel has to find it. One that never does is not on
+ * that list: to go there and leave again took a tenth of all that such a task costs. */
+static __attribute__((noinline)) void fiber_waits(sched *s, fiber *f) {
+  f->waited = 1;
+  here_add(s, f);
+  is_brief(f->of->io, 0);
+}
 /* The running one stops here until somebody calls `fiber_ready` for it. */
 static PLAIN void fiber_next(sched *s, int over) {
+  if (!s->cur->waited && s->cur->of && !over) fiber_waits(s, s->cur); /* before the ring is asked: it may tell of a cancel */
   sched_look(s);
   if (s->seats && SHARES(s)) sched_share(s);
-  if (!s->cur->waited && !over) {
-    s->cur->waited = 1;
-    if (s->cur->of) is_brief(s->cur->of->io, 0);
-  }
   if (s->seats) fresh_begin(s);
   if (!s->ready && (over || may_loose(s->cur))) {
     if (over) stack_put(s, s->cur->stack);
@@ -466,23 +492,6 @@ static void fiber_cancel(fiber *f) {
   f->roams = 0;
   atomic_store_explicit(&f->loose, 0, memory_order_relaxed);
   op_cancel(f);
-}
-static void here_add(sched *s, fiber *f) {
-  pthread_mutex_lock(&s->mu);
-  f->before = NULL;
-  if ((f->behind = s->here)) s->here->before = f;
-  s->here = f;
-  pthread_mutex_unlock(&s->mu);
-}
-static void here_left(sched *s, fiber *f) { /* with its lock */
-  if (f->before) f->before->behind = f->behind;
-  else s->here = f->behind;
-  if (f->behind) f->behind->before = f->before;
-}
-static void here_drop(sched *s, fiber *f) {
-  pthread_mutex_lock(&s->mu);
-  here_left(s, f);
-  pthread_mutex_unlock(&s->mu);
 }
 static void fiber_resume(fiber *f) {
   if (f->in_ring) op_cancel(f); /* it only waits for the time there */
@@ -995,7 +1004,7 @@ static AWAY sched *fiber_over(fiber *me) {
   pion_rc_dec(me->closure);
   me->closure = NULL;
   if (me->room_own) own_drop(me);
-  here_drop(s, me);
+  if (me->waited) here_drop(s, me);
   group *g = me->leaves;
   me->leaves = NULL;
   if (g) task_gone(g); /* from here on the group may be over, on another thread too */
@@ -1015,7 +1024,6 @@ static JUMP PLAIN void fiber_once(void) {
   void (*run)(void *) = me->run;
   me->run = NULL; /* it has begun */
   me->waited = 0;
-  here_add(s, me);
   run(me->closure);
   fiber_done(me); /* comes back as another task */
 }
@@ -1038,7 +1046,7 @@ static fiber *fiber_new(sched *s) {
     f->stack = NULL;
     f->shadow = NULL;
   } else if (!(f = calloc(1, sizeof *f))) return NULL;
-  atomic_store(&f->on, s);
+  atomic_store_explicit(&f->on, s, memory_order_relaxed); /* nobody knows of it yet */
   return f;
 }
 static void fiber_give(fiber *f, task *t) {
@@ -1063,9 +1071,10 @@ static void fiber_start(fiber *f, void *run, void *closure, int waits) {
     return;
   }
   pion_rc_inc(closure);
-  atomic_fetch_add_explicit(&f->on->busy, 1, memory_order_relaxed);
+  sched *s = f->on;
+  busy_add(s, 1);
   fiber_ready(f);
-  if (++f->on->nahead >= AHEAD) fiber_turn();
+  if (++s->nahead >= AHEAD) fiber_turn();
 }
 static int32_t sched_enter(void) {
   sched *s = t_sched;

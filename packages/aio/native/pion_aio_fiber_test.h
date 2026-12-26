@@ -135,7 +135,7 @@ static void *takes(void *p) {
   for (*sum = 0; __wrap_pion_chan_recv(c, &v) > 0;) *sum += v;
   return NULL;
 }
-void pion_aio_test_gap(void (*f)(int32_t));
+void pion_aio_test_gap(void (*f)(int32_t)), pion_aio_test_move_all(int32_t yes);
 static void dawdle(int32_t at) { /* now and then, or most of the time would go into it */
   static _Atomic unsigned n;
   if (at < 6 && atomic_fetch_add(&n, 1) % 7 == 0) usleep(20);
@@ -1208,7 +1208,8 @@ static void test_soft(int64_t io) {
   /* Nobody sends: the end of the `Io` ends the wait, and so does that of the channel. */
   chan *c = CHAN(1);
   pion_aio_test_gap(cancels_then);
-  for (int later = 0; later < 2; later++) {
+  for (int later = 0; later < 3; later++) {
+    pion_aio_test_move_all(later == 2); /* its thread hears of it while the task stops, for the first time that it does */
     fjob late = {.f = dozes_too_late, .io = io, .in = c, .limit = later};
     IS(pion_aio_group_enter(io), 0);
     fgo(&late);
@@ -1216,6 +1217,7 @@ static void test_soft(int64_t io) {
     IS(late.got, PION_AIO_E_CANCELED);
     IS(g_to_cancel + g_blind, 0);
   }
+  pion_aio_test_move_all(0);
   pion_aio_test_gap(NULL);
   int64_t other = io_open(4);
   fjob j = {.f = softly, .io = other, .in = c};
@@ -1587,7 +1589,6 @@ static void among_waits(fjob *j) {
   }
   pion_rc_dec(none);
 }
-void pion_aio_test_move_all(int32_t yes);
 #define IN_FRONT 32 /* `IN_A_ROW` */
 static void test_fiber_among_pairs(int64_t io, int n, int all) {
   static chan *c[16];
@@ -2368,7 +2369,6 @@ static void test_cores_no_thread(void) {
 }
 /* Tasks that go on at another thread after each wait for their connection, but not while they may not: with a lock, a batch, a
  * group of their own or `pion_aio_stay`. What is theirs as if they were threads goes along. */
-void pion_aio_test_move_all(int32_t yes);
 int64_t pion_aio_test_moved(void);
 static __attribute__((noinline)) uint64_t this_tid(void) { ASKED_ANEW; return t_tid; }
 static _Atomic int64_t g_own_made, g_own_gone;

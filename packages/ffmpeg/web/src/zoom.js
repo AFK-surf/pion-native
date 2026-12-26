@@ -32,6 +32,9 @@ function between(a, b, t) {
 /** Whether zoom `b` takes over from `a`, the one before it. */
 export const meet = (a, b) => a !== undefined && b !== undefined && Math.abs(b.fromUs - a.untilUs) < APART_US;
 
+/** Whether less than the whole frame is seen; what was reckoned may be off by the last digits. */
+export const isNearer = ({ width }) => width < 1 - 1e-6;
+
 /**
  * What is seen at `us` of the edited video: the piece of the frame that begins at `x` and `y` and is `width` wide, and `width`
  * high, all in shares of the frame. `zooms` are those of an edit, in the order of their times, or null.
@@ -69,10 +72,11 @@ export function completeZooms(zooms, bad) {
   }).sort((a, b) => a.fromUs - b.fromUs);
   out.forEach((zoom, i) => {
     const before = out[i - 1];
-    if (before === undefined || (zoom.fromUs >= before.untilUs && !meet(before, zoom))) return;
-    if (!meet(before, zoom)) bad('zooms');
-    // Now they meet in one moment, and so in one frame.
-    zoom.fromUs = Math.min(before.untilUs, zoom.untilUs - 1);
+    if (before === undefined) return;
+    // Two that meet may lie on each other by what their times were rounded by, but the later one has to go on from there.
+    const goesOn = zoom.fromUs > before.fromUs && zoom.untilUs > before.untilUs;
+    if (zoom.fromUs < before.untilUs && !(goesOn && meet(before, zoom))) bad('zooms');
+    if (meet(before, zoom)) zoom.fromUs = before.untilUs; // in one moment, and so in one frame
   });
   return out.length > 0 ? out : null;
 }

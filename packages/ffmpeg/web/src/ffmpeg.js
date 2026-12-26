@@ -420,7 +420,7 @@ class Job {
 
   /**
    * The next filtered picture; null when more input is needed, `false` at the end. `due`: what plays has no use for the frames
-   * before that one, counted from the first of the job, where they are made one by one.
+   * before that one, counted from the first of the job: they are not made, or only the last of those that are there is given.
    */
   pull(due = 0) {
     const { ff } = this;

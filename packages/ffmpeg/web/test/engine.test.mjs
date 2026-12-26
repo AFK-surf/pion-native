@@ -1548,6 +1548,9 @@ const tried = (name, by, edit = {}, options = { copy: 'never' }) => page.run(asy
   }
 }, name, by, edit, options);
 
+/** A zoom that is still on its way where the film breaks off. */
+const NEAR_ALL = [{ fromUs: 0, untilUs: 6 * S, x: 0.25, y: 0.25, width: 0.5, easeUs: 2 * S }];
+
 test('of a film that breaks off, what is there is the film, if an index tells', async () => {
   const at = (name) => join(dir, name);
   await browserFile();
@@ -1567,10 +1570,11 @@ test('of a film that breaks off, what is there is the film, if an index tells', 
     assert.ok(Math.abs(media.durationUs / S - ends) < 0.001 && media.missing.fromUs === media.durationUs, `${share}: ${JSON.stringify(media)}, not ${ends}`);
     assert.ok(Math.abs(media.missing.lengthUs - 6 * S) < 0.05 * S);
     if (ends < 0.1) continue;
-    for (const by of ['browser', 'ffmpeg']) {
-      const r = await exported(name, `whole-${by}.mp4`, {}, {}, by);
+    for (const by of ['browser', 'ffmpeg']) for (const zooms of [null, NEAR_ALL]) {
+      const r = await exported(name, `whole-${by}.mp4`, { zooms }, {}, by);
       assert.ok(Math.abs(r.seconds - ends) < 0.06 && Math.abs(Number(r.video.nb_read_frames) - ends * 25) <= 1.01, `${share}, ${by}: ${r.seconds} s, ${r.video.nb_read_frames} pictures, not ${ends} s`);
       assert.ok(Math.abs(Number(r.audio.duration) - ends) < 0.06, `${share}, ${by}: ${r.audio.duration} s of sound`);
+      if (zooms) continue;
       const last = (Math.floor(ends * 25) - 1) / 25;
       const off = difference(await still(r.path, last), await still(at('front.mp4'), last), 3);
       assert.ok(off < 4, `${share}, ${by}: the last picture is off by ${off}`);
@@ -1631,6 +1635,8 @@ test('an export says from when on a film is missing that breaks off where no ind
         if (Math.max(...until) > 5.85) continue; // next to nothing is lost
         assert.deepEqual([r.reason, r.left], ['incomplete', false], `${part}, ${by}: ${JSON.stringify(r)}`);
         assert.ok(Math.abs(r.atUs / S - ends) < 0.15 && r.message.includes(' s into it'), `${part}, ${by}: ${r.atUs} (${r.message}), not ${ends}`);
+        const near = await tried(part, by, { zooms: NEAR_ALL });
+        assert.deepEqual([near.reason, near.atUs, near.left], ['incomplete', r.atUs, false], `${part}, ${by}, zoomed: ${JSON.stringify(near)}`);
         // What lies before that is as good as ever.
         if (ends > 1) assert.equal((await tried(part, by, { parts: [{ startUs: 0, endUs: r.atUs }] })).reason, 'none');
       }
@@ -2058,6 +2064,89 @@ test('where FFmpeg decodes, late pictures are left out ahead of the filters, and
   assert.ok(skipped.at.length > 0, `${skipped.at}`);
 });
 
+// Pictures that get lighter to the right and stay for half a second each: the first pixel says which piece of them is seen.
+let ramp = null;
+const rampFile = () => (ramp ??= ffmpeg('-f', 'lavfi', '-i', "nullsrc=s=320x180:r=2:d=4,geq=lum='20+X/2':cb=128:cr=128", '-c:v', 'mpeg4', '-q:v', '1', join(dir, 'ramp.mp4')));
+
+test('of the frames that are over by the time they are asked for, one at most is given for each that was made', async () => {
+  await rampFile();
+  const all = await withFfmpeg('ramp.mp4', async (ff, blob, config) => {
+    const { complete, jobParts, jobViews, videoFilters, viewsOf } = await import(`${location.origin}/src/edit.js`);
+    const reader = ff.openReader(blob, { audio: false });
+    const stream = reader.info().streams.find(({ kind }) => kind === 'video');
+    reader.close();
+    const size = { width: 320, height: 180, fpsNum: 25, fpsDen: 1 };
+    return [[null, 0, 8], [ZOOMS, 0, 8], [ZOOMS, 25, 8], [ZOOMS, 0, 1], [ZOOMS, 0, 8, 40, 50]].map(([zooms, fromNumber, slow, first = null, last]) => {
+      const edit = complete({ zooms }, 4e6);
+      const job = ff.openJob(blob, null, {
+        ...config, ...size, parts: jobParts(stream, edit, size, { fromUs: fromNumber * 4e4 }), videoFilters: videoFilters(edit, size, { fromNumber }), views: jobViews(edit, size, fromNumber),
+      });
+      // Each frame takes the time of `slow`, and those from `first` to `last` wait for whoever joins them with others.
+      let [clock, next] = [0, first];
+      const given = [];
+      const pull = () => {
+        for (let f; (f = job.pull(clock)) || job.waits; ) {
+          if (f) {
+            given.push([f.number, ff.heap[f.planes[0].offset], clock + fromNumber]);
+            clock = f.number - fromNumber + slow;
+          } else {
+            next = next < last ? next + 1 : null;
+            job.join(null, null, next);
+          }
+        }
+      };
+      job.join(null, null, first);
+      while (job.step() !== 0) pull();
+      pull();
+      job.close();
+      const viewOf = viewsOf(edit, size);
+      return given.map(([number, light, due], i) => ({ number, light, due, since: [i > 0 ? given[i - 1][0] + 1 : number, number].map((n) => 20 + 160 * (viewOf(n)?.x ?? 0)) }));
+    });
+  }, { ZOOMS: [{ fromUs: 0, untilUs: 4e6, x: 0.75, y: 0, width: 0.25 }] });
+  const [plain, near, later, quick, joined] = all;
+  assert.deepEqual(quick.map(({ number }) => number), Array.from({ length: 100 }, (_, n) => n)); // as in an export
+  assert.deepEqual([plain[0].number, near[0].number, later[0].number], [0, 0, 25]);
+  assert.deepEqual(joined.map(({ number }) => number).filter((n) => n >= 40 && n <= 50), Array.from({ length: 11 }, (_, i) => 40 + i));
+  for (const [what, given] of Object.entries({ near, later, quick })) {
+    // On the way there it gets lighter and lighter: none shows what was seen before the one that was given last.
+    for (const { number, light, since } of given) assert.ok(light >= Math.min(...since) - 3 && light <= Math.max(...since) + 3, `${what}, frame ${number}: ${light} instead of ${since}`);
+  }
+  // Eight pictures stay for 12 or 13 frames each, so a frame of each and one in the middle are made.
+  for (const [what, given, most] of [['plain', plain, 20], ['near', near, 20], ['later', later, 15], ['joined', joined, 31]]) {
+    if (process.env.LOOK) console.log(what, given.map(({ number, due }) => `${number} for ${due}`).join(', '));
+    assert.ok(given.every(({ number }, i) => i === 0 || number > given[i - 1].number) && given.at(-1).number === 99, `${what}: ${given.map(({ number }) => number)}`);
+    assert.ok(given.length <= most, `${what}: ${given.length} frames, ${given.map(({ number, due }) => `${number} for ${due}`)}`);
+  }
+});
+
+test('a preview that starts over forgets which pieces were seen, and a piece is seen in whole frames', async () => {
+  await rampFile();
+  const [seen, refused] = await withFfmpeg('ramp.mp4', async (ff, blob, config, code) => {
+    const { complete, jobParts, jobViews } = await import(`${location.origin}/src/edit.js`);
+    const reader = ff.openReader(blob, { audio: false });
+    const stream = reader.info().streams.find(({ kind }) => kind === 'video');
+    reader.close();
+    const size = { width: 320, height: 180, fpsNum: 25, fpsDen: 1 };
+    const edit = complete({ zooms: ZOOMS }, 4e6);
+    const [parts, views] = [jobParts(stream, edit, size), jobViews(edit, size)];
+    const open = (views) => ff.openJob(blob, null, { ...config, ...size, parts, videoFilters: '', views });
+    const job = open(views);
+    const first = () => {
+      for (let f; ; job.step()) if ((f = job.pull())) return ff.heap[f.planes[0].offset];
+    };
+    const seen = [first()];
+    job.restart(parts, '');
+    seen.push(first());
+    job.restart(parts, '');
+    job.see(views);
+    seen.push(first());
+    job.close();
+    return [seen, [[0.1, 0.9], [0, 1.5], [0.5, 3], [3, 3], [NaN, 3], [0, Infinity]].map(([first, end]) => code(() => open([{ ...views[0], first, end }]).close()))];
+  }, { ZOOMS: [{ fromUs: 0, untilUs: 4e6, x: 0.5, y: 0, width: 0.5, easeUs: 0 }] });
+  for (const [i, wanted] of [100, 20, 100].entries()) assert.ok(Math.abs(seen[i] - wanted) < 4, `${seen}`);
+  assert.deepEqual(refused, Array(6).fill(-10003));
+});
+
 test('a decoder that is stuck does not hold up who cancels', async () => {
   await browserFile();
   const r = await page.run(async () => {
@@ -2167,11 +2256,11 @@ test('the clock does not stop where the sound has a hole or ends, whoever makes 
 });
 
 /** What `work(ff, blob, config, code)` gives in a worker with nothing but FFmpeg, where `code` is what a bare call answers. */
-const withFfmpeg = (name, work, { START = 0 } = {}) => page.run(async (name, work, START) => {
+const withFfmpeg = (name, work, { START = 0, ZOOMS = null } = {}) => page.run(async (name, work, START, ZOOMS) => {
   const code = `
     import { loadFfmpeg } from '${location.origin}/src/load.js';
     onunhandledrejection = ({ reason }) => { throw reason; };
-    const START = ${START};
+    const [START, ZOOMS] = [${START}, ${JSON.stringify(ZOOMS)}];
     const config = {
       parts: [{ startUs: 0, endUs: 1e6, speed: 1 }], video: true, audio: false, decodeOutside: false, encodeOutside: true,
       width: 64, height: 64, fpsNum: 25, fpsDen: 1, videoBitRate: 0, audioBitRate: 0, videoFilters: 'scale=64:64', audioFilters: '',
@@ -2182,7 +2271,7 @@ const withFfmpeg = (name, work, { START = 0 } = {}) => page.run(async (name, wor
   const done = new Promise((resolve, reject) => Object.assign(worker, { onmessage: ({ data }) => resolve(data), onerror: (event) => reject(new Error(event.message)) }));
   worker.postMessage(await bytes(name));
   return done.finally(() => worker.terminate());
-}, name, String(work), START);
+}, name, String(work), START, ZOOMS);
 
 // Stored size, shape of a pixel, size shown. The C tests hold the bridge against the same rows (`test_shapes`): change both.
 const SHAPES = [

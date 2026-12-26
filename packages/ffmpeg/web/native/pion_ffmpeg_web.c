@@ -548,7 +548,8 @@ typedef struct job {
     shown_t *shown;             // the first of those that wait
     AVFrame *shaped;            // one of them on its way through the filters
     int is_shaping;
-    int64_t due;                // a preview has no use for the frames before
+    int64_t due;                // a preview has no use for the frames before, counted from its first one
+    int64_t n_filtered;         // how many frames the filters gave: the `fps` filter leaves none out
     int64_t close_us;           // where the pictures end, for the filters once none waits; INT64_MAX: nobody said so yet
     int skip;                   // the pictures up to the next key packet are not decoded
     AVFrame *out;               // the caller's encoder reads here
@@ -917,15 +918,39 @@ static int overlay_ready(const job_t *j, overlay_t *o) {
 
 static int shape_next(job_t *j);
 
+// Which frame of the output a picture of the filters is.
+static int64_t number_shown(const job_t *j, const AVFrame *f) {
+    return av_rescale_q(f->pts, av_buffersink_get_time_base(j->video.sink), av_inv_q(j->fps));
+}
+
+static int pull_filtered(job_t *j, AVFrame *f) {
+    const int rc = chain_pull(&j->video, f);
+    j->n_filtered += rc == 1;
+    return rc;
+}
+
 // The next picture of the filters into `j->out`, as `chain_pull` says; 0 too while it waits for another one.
 static int pull_joined(job_t *j) {
     if (j->held->buf[0] == NULL) {
-        int rc = chain_pull(&j->video, j->out);
+        int rc = pull_filtered(j, j->out);
         while (rc == 0 && (rc = shape_next(j)) == 1) {
-            rc = chain_pull(&j->video, j->out);
+            rc = pull_filtered(j, j->out);
         }
-        if (rc != 1 || j->hold == INT64_MAX ||
-            av_rescale_q(j->out->pts, av_buffersink_get_time_base(j->video.sink), av_inv_q(j->fps)) < j->hold) {
+        // For those that were passed over the `fps` filter gives the one before them again. So of the frames that come too late only
+        // the last one is given that is there without another being made, but none that has to wait for a second picture is left out.
+        while (rc == 1 && j->n_filtered <= j->due && number_shown(j, j->out) < j->hold) {
+            rc = pull_filtered(j, j->held);
+            if (rc != 1) {
+                return rc < 0 && rc != AVERROR_EOF ? rc : 1;
+            }
+            if (number_shown(j, j->held) >= j->hold) {
+                j->is_ready = 0;
+                return 1;
+            }
+            av_frame_unref(j->out);
+            av_frame_move_ref(j->out, j->held);
+        }
+        if (rc != 1 || number_shown(j, j->out) < j->hold) {
             return rc;
         }
         av_frame_move_ref(j->held, j->out);
@@ -7876,6 +7901,10 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
         drop_shown(j);
     }
     j->close_us = INT64_MAX;
+    free(j->pieces); // which were those of the frames before
+    j->pieces = NULL;
+    j->n_pieces = 0;
+    j->n_filtered = 0;
     av_packet_unref(j->r->pkt);
     av_frame_unref(j->in);
     av_frame_unref(j->before);
@@ -7917,8 +7946,8 @@ int32_t pion_ffmpeg_web_job_views(int64_t h, const double *views, int32_t n, int
     for (int i = 0; i < n; i++) {
         const double *v = views + (size_t)i * 5;
         const double most = 1 + 1e-9; // as sums of shares are
-        if (!(v[0] >= at && v[1] > v[0] && v[1] <= 1e12 && v[2] >= 0 && v[3] >= 0 && v[4] >= VIEW_LEAST && v[2] + v[4] <= most &&
-              v[3] + v[4] <= most)) { // nor what is no number
+        const int counts = v[0] >= at && v[1] > v[0] && v[1] <= 1e12 && v[0] == floor(v[0]) && v[1] == floor(v[1]);
+        if (!(counts && v[2] >= 0 && v[3] >= 0 && v[4] >= VIEW_LEAST && v[2] + v[4] <= most && v[3] + v[4] <= most)) { // nor what is no number
             free(pieces);
             return leave(s, PION_FFMPEG_E_BAD_ARG);
         }
@@ -8171,8 +8200,7 @@ int32_t pion_ffmpeg_web_job_pull(int64_t h, int64_t due, int64_t *info) {
             info[i * 2] = (int64_t)(uintptr_t)j->out->data[i];
             info[i * 2 + 1] = j->out->linesize[i];
         }
-        info[6] = av_rescale_q(j->out->pts, av_buffersink_get_time_base(j->video.sink),
-                               av_inv_q(j->fps));
+        info[6] = number_shown(j, j->out);
         info[7] = j->out->colorspace;
     }
     return leave(s, rc);

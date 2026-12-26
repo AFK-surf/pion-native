@@ -1,6 +1,6 @@
 // An edit, and what it means: the FFmpeg filters that make it, the size and length of the result.
 
-import { completeZooms, meet, pieceOf, viewAt } from './zoom.js';
+import { completeZooms, isNearer, meet, pieceOf, viewAt } from './zoom.js';
 
 export { viewAt };
 
@@ -170,7 +170,7 @@ export function complete(edit, durationUs) {
   out.zooms = completeZooms(out.zooms, bad);
   // They change nothing where all that begin before the video is over show the whole frame.
   const allUs = lengthUs(out);
-  if (!out.zooms?.some(({ fromUs, width }) => width < 1 && fromUs < allUs)) out.zooms = null;
+  if (!out.zooms?.some((zoom) => isNearer(zoom) && zoom.fromUs < allUs)) out.zooms = null;
   return out;
 }
 
@@ -400,7 +400,7 @@ export function viewsOf(edit, size) {
     if (i < 0 || number >= frames[i].end) return null;
     const { fromUs, untilUs } = zooms[i];
     const view = viewAt(zooms.slice(Math.max(0, i - 1), i + 2), Math.max(fromUs, Math.min(untilUs - 1, frameStartUs(size, number))));
-    return view.width < 1 - 1e-6 ? view : null;
+    return isNearer(view) ? view : null;
   };
 }
 

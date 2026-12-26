@@ -27,6 +27,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #endif
 #ifdef __linux__
 #include <linux/audit.h>
@@ -38,9 +39,9 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
 #endif
 #ifdef __APPLE__
+#include <mach/mach.h>
 #include <signal.h>
 #include "pion_aio_mac.h"
 #endif
@@ -704,6 +705,45 @@ static int count_fds(void) {
   while (readdir(d)) n++;
   closedir(d);
   return n;
+}
+static int others_sleep(void) {
+  int awake = 0;
+#ifdef __APPLE__
+  thread_act_array_t all;
+  mach_msg_type_number_t n;
+  CHECK(task_threads(mach_task_self(), &all, &n) == KERN_SUCCESS);
+  for (mach_msg_type_number_t i = 0; i < n; i++) {
+    struct thread_basic_info is;
+    mach_msg_type_number_t size = THREAD_BASIC_INFO_COUNT;
+    if (all[i] != pthread_mach_thread_np(pthread_self()) && thread_info(all[i], THREAD_BASIC_INFO, (thread_info_t)&is, &size) == KERN_SUCCESS)
+      awake += is.run_state != TH_STATE_WAITING;
+    mach_port_deallocate(mach_task_self(), all[i]);
+  }
+  CHECK(vm_deallocate(mach_task_self(), (vm_address_t)all, n * sizeof *all) == KERN_SUCCESS);
+#else
+  DIR *d = opendir("/proc/self/task");
+  CHECK(d);
+  for (const struct dirent *e; (e = readdir(d));) {
+    char path[300], is[100] = "";
+    if (e->d_name[0] == '.' || atoi(e->d_name) == (int)syscall(SYS_gettid)) continue;
+    snprintf(path, sizeof path, "/proc/self/task/%s/stat", e->d_name);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || read(fd, is, sizeof is - 1) <= 0) is[0] = 0; /* it has just gone */
+    if (fd >= 0) close(fd);
+    const char *name = strrchr(is, ')');
+    awake += name && (name[2] == 'R' || name[2] == 'D');
+  }
+  closedir(d);
+#endif
+  return !awake;
+}
+/* A `fork` while every other thread sleeps. One that begins or ends has locks of the sanitizers, and one of a pool that was just
+ * given something that of its `Io`: in the child nobody lets go of these. */
+static pid_t forks(void) {
+  while (!others_sleep()) usleep(50);
+  pid_t child = fork();
+  CHECK(child >= 0);
+  return child;
 }
 static void cut_file(int size) {
   int fd = open(g_path, O_WRONLY | O_CLOEXEC);
@@ -3350,6 +3390,9 @@ static void test_far(void) {
 #ifdef __linux__
 #include "pion_aio_rings_test.h"
 #endif
+#ifndef _WIN32
+#include "pion_aio_fork_test.h"
+#endif
 #define FIBERS 1
 #endif
 /* Slot zero is unused and the Io itself takes one. Opening it reserves no place in advance. */
@@ -3428,6 +3471,9 @@ static void test_backend(void) {
     RUN(test_stubborn());
     RUN(test_other_io());
   }
+#if defined(FIBERS) && !defined(_WIN32)
+  RUN(test_fork_batch());
+#endif
   for (int i = 0; i < 20; i++) RUN(shutdown_against(io_open(4), 1));
   RUN(test_must_be_concurrent());
   RUN(test_pool_wakeup());
@@ -3484,8 +3530,7 @@ static void test_fallback(int uring) {
   static const struct { int nr, pwait2; } rules[] = {{__NR_io_uring_setup, 0}, {__NR_io_uring_setup, EPERM}, {__NR_io_uring_setup, ENOSYS}, {__NR_io_uring_setup, EACCES}, {__NR_io_uring_enter, 0}};
   for (int i = 0; i < (uring ? 5 : 4); i++) {
     int enter = rules[i].nr == __NR_io_uring_enter, no = rules[i].pwait2;
-    pid_t pid = fork();
-    CHECK(pid >= 0);
+    pid_t pid = forks();
     if (!pid) {
       struct sock_filter f[] = {
           BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
@@ -3512,8 +3557,7 @@ static void test_fallback(int uring) {
   }
   /* Descriptors left for the ring, but not for the sockets it is tried with. */
   if (uring) {
-    pid_t pid = fork();
-    CHECK(pid >= 0);
+    pid_t pid = forks();
     if (!pid) {
       int next = dup(0);
       CHECK(next >= 0 && !close(next));
@@ -3760,6 +3804,7 @@ int main(int argc, char **argv) {
     /* Before every `test_kernels`: what is kept goes with the last `Io`, and there two stay for ever (`test_far_broken`,
      * `test_lost_ring`), since the kernel may still write into a batch whose ring broke. */
     SECTION(PION_AIO_FIBERS, "rings", test_rings());
+    SECTION(PION_AIO_FIBERS, "fork", test_forks());
     SECTION(PION_AIO_FIBERS, "fibers", test_kernels());
     SECTION(PION_AIO_URING, "old fibers", RUN(test_cores_usable()); RUN(test_fibers_old()));
 #endif
@@ -3772,6 +3817,7 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_EPOLL, "4 cores on epoll", without_ring(RUN(test_cores(4))));
   SECTION(PION_AIO_FIBERS, "fibers on epoll", without_ring(RUN(test_why_not()); test_backend()));
   SECTION(PION_AIO_EPOLL, "old fibers on epoll", without_ring(RUN(test_fibers_old())));
+  SECTION(PION_AIO_FIBERS, "fork on epoll", without_ring(test_forks()));
 #if !defined(__SANITIZE_THREAD__)
   SECTION(PION_AIO_EPOLL, "fork on epoll", without_ring(RUN(test_set_fork())));
 #endif
@@ -3811,6 +3857,7 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_KQUEUE, "2 cores", RUN(test_cores(2)));
   SECTION(PION_AIO_KQUEUE, "4 cores", RUN(test_cores(4)));
   SECTION(PION_AIO_FIBERS, "fibers", test_backend());
+  SECTION(PION_AIO_FIBERS, "fork", test_forks());
 #endif
   SECTION(PION_AIO_KQUEUE, "kqueue", test_backend());
 #endif

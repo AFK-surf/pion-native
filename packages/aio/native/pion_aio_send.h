@@ -93,9 +93,9 @@ int32_t pion_aio_test_send_line(int64_t h) { return (uintptr_t)slot_at(h) % SLOT
 #endif
 
 /* ---- The line ---- */
-static mu g_lines[64] = {[0 ... 63] = MU_INIT}; /* under one only the `mu` of a thread is locked, and no call there waits */
+static mu g_lines[SHARED] = {[0 ... SHARED - 1] = MU_INIT}; /* under one only the `mu` of a thread is locked, and no call there waits */
 static mu *line_lock(const slot *s) {
-  mu *l = &g_lines[((uintptr_t)s >> 4) * 0x9E3779B97F4A7C15u >> 58];
+  mu *l = &g_lines[share_of(s)];
   SEND_COUNT(LOCKS, 1);
   mu_lock(l);
   INSIDE(1);

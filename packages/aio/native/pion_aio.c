@@ -36,6 +36,7 @@
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
 #endif
+#include "pion_aio_sanitize.h"
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #include "pion_aio_mac.h" /* the last one: it changes the error numbers */
@@ -57,6 +58,20 @@
 #include "pion_aio_win_fibers.h"
 #endif
 
+/* Whoever opens something first: from then on a `fork` leaves the child what it can use, see `pion_aio_fork.h`. */
+#ifdef _WIN32
+#define hear_forks() ((void)0)
+#else
+static int hear_forks(void);
+#endif
+/* A lock that threads share is known to a `fork`, or ends the tests here. */
+#if defined(PION_AIO_TESTING) && !defined(_WIN32)
+static void lock_known(const void *m, const char *name);
+#define pthread_mutex_lock(m) (lock_known(m, #m), pthread_mutex_lock(m))
+#define pthread_mutex_trylock(m) (lock_known(m, #m), pthread_mutex_trylock(m))
+#else
+#define lock_known(m, name) ((void)0)
+#endif
 #ifndef _WIN32
 typedef pthread_mutex_t mu;
 typedef pthread_cond_t cv;
@@ -70,6 +85,9 @@ static void cv_destroy(cv *c) { pthread_cond_destroy(c); }
 static void cv_wait(cv *c, mu *m) { pthread_cond_wait(c, m); }
 static void cv_all(cv *c) { pthread_cond_broadcast(c); }
 static void cv_one(cv *c) { pthread_cond_signal(c); }
+#ifdef PION_AIO_TESTING
+#define mu_lock(m) (lock_known(m, #m), mu_lock(m))
+#endif
 static int64_t now_ns(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -88,6 +106,16 @@ int32_t pion_aio_test_late_sleeps(void) { return t_late_sleeps; }
 int32_t pion_aio_test_late_sleeps(void) { return 0; }
 #endif
 #endif
+
+/* So many locks are shared by the lines of all connections (`pion_aio_send.h`), and as many by all that tasks wait for
+ * (`pion_aio_waits.h`). Whoever forks takes them all, and ThreadSanitizer knows of no more than 64 that one thread has. */
+#ifdef __SANITIZE_THREAD__
+#define SHARED_BITS 3
+#else
+#define SHARED_BITS 6
+#endif
+#define SHARED (1 << SHARED_BITS)
+static unsigned share_of(const void *at) { return (unsigned)(((uintptr_t)at >> 4) * 0x9E3779B97F4A7C15u >> (64 - SHARED_BITS)); }
 
 /* ---- Handles ----
  * handle = generation << SLOT_BITS | slot. A slot's state word is generation << GEN_AT | closing | pins.
@@ -525,6 +553,14 @@ static void drain(int fd) {
 }
 #endif
 #endif
+/* The child of a `fork` has none of its parent's: on Linux it would take from there what the parent is told of. */
+static void wake_left(int fd) {
+#ifdef __APPLE__
+  (void)fd; /* it did not come along, see `things_forked` */
+#else
+  wake_free(fd);
+#endif
+}
 static void wake_batch(batch *b);
 
 /* With the Io's lock held. Also ends what the task itself is waiting for in its own groups. */
@@ -1261,7 +1297,6 @@ typedef struct {
   int32_t few;   /* that it moves only some 20 operations when asked, see `uring_step` */
   int32_t broken; /* why the kernel takes no more operations; for good */
   int32_t use;    /* as `ring_open` was asked, whatever the kernel knew of that */
-  int32_t born;   /* after so many a `fork` */
   struct io_uring_sqe *sqes;
   struct io_uring_cqe *cqes;
   void *map;
@@ -1289,6 +1324,7 @@ struct batch {
   /* `nops` buffers, and `nops` operations without one: so whoever holds a buffer can always start something with it. */
   int32_t nops, nslots, nplain, buf_size, nfree_bufs, timers, pending;
   int32_t unasked; /* handed out since the system was asked last */
+  int32_t left;    /* by the parent to the child of a `fork`, where nothing of it ends any more */
   int64_t watched_task; /* whose wake descriptor is in the epoll set, the kqueue or the ring, 0 for nobody's */
   int32_t nwatched;     /* waits for one in the ring: those of tasks that used the batch before are there still */
   size_t stride;        /* from one buffer to the next */
@@ -1986,7 +2022,6 @@ int32_t pion_aio_test_rings(void) { return atomic_load(&g_rings); } /* so many w
 #define OLD_RING() 0
 #define ROOM(n) (n)
 #endif
-static int32_t g_forks; /* changes only in the child */
 
 static void ring_close(ring *r) {
   if (r->sqes) munmap(r->sqes, r->sqes_len);
@@ -1994,6 +2029,13 @@ static void ring_close(ring *r) {
   if (r->fd >= 0) close(r->fd);
   memset(r, 0, sizeof *r);
   r->fd = -1;
+}
+/* In the child of a `fork`: it is its parent's. For whoever has it here it is broken, and nothing ever ends in it. */
+static void ring_left(ring *r) {
+  static unsigned none;
+  ring_close(r);
+  r->sq_head = r->sq_tail = r->cq_head = r->cq_tail = &none;
+  r->broken = -EBADF;
 }
 /* What a ring is for, and what is asked for then: the first from there on that the kernel knows.
  * OF_TASKS: a thread asks it again and again though it need not wait. So the kernel shows when that is worth it (`shown`),
@@ -2047,7 +2089,6 @@ static int32_t ring_try(ring *r, unsigned entries, unsigned completions, int use
   r->cq_mask = p.cq_entries - 1;
   unsigned *array = (unsigned *)(void *)(m + p.sq_off.array);
   for (unsigned i = 0; i < p.sq_entries; i++) array[i] = i;
-  r->born = g_forks;
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_rings, 1);
 #endif
@@ -2463,6 +2504,7 @@ static int fake_step(batch *b) {
  * `last`: while the batch is closed, when only its operations count. */
 static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
   io_t *io = b->io;
+  if (b->left) return -EBADF;
   for (;;) {
     unpark(b, b->passed >= b->nparked); /* each is asked before that many others were handed out */
     start_waiting(b);
@@ -2545,11 +2587,11 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
 static void cancel_op(batch *b, int32_t i) {
   op *o = &b->ops[i];
   io_t *io = b->io;
-  if (o->state == DONE || o->state == FREE || o->canceled) return;
+  if (o->state == DONE || o->state == FREE || (o->canceled && !b->left)) return;
   o->canceled = 1;
   if (o->heap >= 0) { heap_remove(b, i); finish(b, i, CANCELED); return; }
   int side = side_of(o->kind);
-  if (o->all && o->state == QUEUED && watch_of(b, o->target)->head[0] == i) return; /* `start` ends it */
+  if (o->all && o->state == QUEUED && watch_of(b, o->target)->head[0] == i && !b->left) return; /* `start` ends it */
   if (chain_of(b, o->kind) >= 0) { /* not started yet: out of the chain */
     watch *w = watch_of(b, o->target);
     if (w->head[side] != i) {
@@ -2568,6 +2610,7 @@ static void cancel_op(batch *b, int32_t i) {
 #else
 #ifdef __linux__
   if (on_ring(io)) {
+    if (b->left) { finish(b, i, CANCELED); return; }
     struct io_uring_sqe *q = o->state == RUN || o->state == POLLING ? ring_sqe(&b->r) : NULL;
     if (q) {
       q->opcode = IORING_OP_ASYNC_CANCEL;
@@ -2591,12 +2634,13 @@ static void cancel_op(batch *b, int32_t i) {
     *at = o->job_next;
     if (io->jobs_end == o) io->jobs_end = prev;
     io->queued--;
-  } else if (io->mode == PION_AIO_THREADS) {
+  } else if (io->mode == PION_AIO_THREADS && !b->left) {
     atomic_store(&o->waiter.cancel, 1);
     poke(atomic_load(&o->waiter.wake_fd));
   }
   mu_unlock(&io->lock);
-  if (queued) finish(b, i, CANCELED);
+  if (b->left && o->state == RUN) wake_left(atomic_exchange(&o->waiter.wake_fd, -1)); /* whoever had it is not in the child of a `fork` */
+  if (queued || b->left) finish(b, i, CANCELED);
 }
 
 static void batch_free_all(batch *b) {
@@ -2623,6 +2667,20 @@ static void batch_free_all(batch *b) {
   io_unref(b->io);
   free(b);
 }
+
+#ifndef _WIN32
+/* In the child of a `fork`. Its memory and what it was at stay until it is closed there. */
+static void batch_left(batch *b) {
+  if (b->io->mode == PION_AIO_FAKE) return; /* nothing of that is the system's */
+#ifdef __linux__
+  if (on_ring(b->io)) ring_left(&b->r);
+  if (b->ep >= 0) close(b->ep);
+#endif
+  wake_left(b->wake_fd);
+  b->ep = b->wake_fd = -1;
+  b->left = 1;
+}
+#endif
 
 /* What is behind a handle, once nobody uses it. */
 static void destroy(slot *s) {
@@ -2673,12 +2731,16 @@ void pion_aio_test_post_gap(int32_t us) { atomic_store(&g_post_gap, us); }
 static int slots_find(void) { return 0; }
 #endif
 #include "pion_aio_send.h"
+#ifndef _WIN32
+#include "pion_aio_fork.h"
+#endif
 
 #ifdef __linux__
 /* For each `Io`, since what is allowed may change; but with hundreds of them in a second it is as when it worked last. */
 static int32_t uring_tried(char *why, size_t cap) {
 #ifdef FIBERS
   static _Atomic int32_t works;
+  hear_forks();
   if (!ring_to_try() && atomic_load(&works)) return 0;
   int32_t e = uring_works(why, cap);
   atomic_store(&works, !e);
@@ -2736,6 +2798,7 @@ static void batch_ring_keep(batch *b) {
 static int64_t io_new(int32_t mode, int32_t no_ring, int32_t tasks, int32_t cores, const char *reason, int32_t *order, int32_t order_len) {
   io_t *io = calloc(1, sizeof *io);
   if (!io) return -ENOMEM;
+  hear_forks();
   atomic_store(&io->refs, 1);
   io->mode = mode;
   io->no_ring = no_ring;
@@ -3764,6 +3827,7 @@ static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32
   if (kind < PION_AIO_ACCEPT || kind > PION_AIO_TIMER || at < 0) r = INVALID;
   else if (has_buf && (from < 0 || len <= 0 || from > b->buf_size - len)) r = INVALID;
   else if (atomic_load(&io->closing)) r = CLOSED;
+  else if (b->left) r = -EBADF;
   else if (on[kind] && !(s = target_of(io->self, target, on[kind]))) r = CLOSED;
   else if (kind == PION_AIO_RECV && is_taken(b, target)) r = INVALID;
   else if (chain_of(b, kind) >= 0 && !watch_room(b, target)) r = -ENOMEM;
@@ -3945,13 +4009,13 @@ void pion_aio_batch_close(int64_t h) {
   else io->batches = b->next;
   if (b->next) b->next->prev = b->prev;
   mu_unlock(&io->lock);
+  close_handle(h); /* before its ring goes: from here on a `fork` leaves that alone (`things_forked`) */
 #ifdef FIBERS
 #ifdef __linux__
   if (on_ring(io) && b->pending == 0) batch_ring_keep(b);
 #endif
   if (t_sched && b->keeps == t_sched->cur) b->keeps->stays--;
 #endif
-  close_handle(h);
   /* With something still under way the kernel may write into the buffers: this pin stays for ever, and them with it. */
   if (b->pending == 0) unpin(s);
 }

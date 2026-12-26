@@ -248,14 +248,27 @@ static void test_chan_idle(void) { /* what a thread keeps back for itself goes b
   CHECK(!pthread_join(t, NULL));
   pion_rc_dec(c);
 }
-/* What ends the program, and what it says then: seen in the child of a `fork`. */
+#ifndef _WIN32
+/* The child goes on once its parent did `first`. */
+static pid_t fork_behind(void (*first)(void)) {
+  int p[2];
+  char x;
+  CHECK(!pipe(p));
+  pid_t child = forks();
+  if (child && first) first();
+  close(p[1]);
+  if (!child) IS(read(p[0], &x, 1), 0); /* both have closed it */
+  close(p[0]);
+  return child;
+}
+#endif
+/* What ends the program, and what it says then: seen in the child of a `fork`, behind `first` in the parent. */
 #if !defined(__SANITIZE_THREAD__) && !defined(_WIN32)
-static void ends_with(void (*f)(void), const char *why) {
+static void ends_behind(void (*first)(void), void (*f)(void), const char *why) {
   char said[200] = {0};
   int p[2], how;
   CHECK(!pipe(p));
-  pid_t child = fork();
-  CHECK(child >= 0);
+  pid_t child = fork_behind(first);
   if (!child) {
     signal(SIGABRT, SIG_DFL);
 #ifdef __linux__
@@ -271,6 +284,7 @@ static void ends_with(void (*f)(void), const char *why) {
   if (!strstr(said, why)) fprintf(stderr, "said: %s\n", said);
   CHECK(WIFSIGNALED(how) && WTERMSIG(how) == SIGABRT && strstr(said, why));
 }
+static void ends_with(void (*f)(void), const char *why) { ends_behind(NULL, f, why); }
 static void sends_to_foreign(void) { /* one that `pion_chan_new` did not make here is refused at once, not misread */
   int64_t other[64] = {0};
   __wrap_pion_chan_send(other, 1);
@@ -1204,9 +1218,9 @@ static void test_chan_forked(int64_t io, int which) {
   until_waits(2);
   for (int i = 0; i < 2; i++) IS(__wrap_pion_chan_send(c, i + 1), 1); /* the first one is told to look for the second */
   CHECK(!pthread_join(plain, NULL));
-  pid_t child = fork();
+  pid_t child = forks();
   if (!child) in_child(c);
-  CHECK(child > 0 && waitpid(child, &how, 0) == child);
+  CHECK(waitpid(child, &how, 0) == child);
   IS(how, 0);
   g_second = 2;
   CHECK(!pthread_join(t, NULL));

@@ -34,7 +34,7 @@ void pion_aio_test_no_pwait2(int32_t yes) { atomic_store(&g_no_pwait2, yes); }
 #endif
 
 static void epoll_close(epoll_set *e) {
-  if (e->fd >= 0) close(e->fd); /* else a child process, see `rings_forked` */
+  if (e->fd >= 0) close(e->fd); /* else this is the child of a `fork`, see `rings_forked` */
   for (int i = 0; i < CHUNKS; i++) if (e->places[i]) munmap(e->places[i], CHUNK * sizeof(in_set));
 }
 static int32_t epoll_open(sched *s) {
@@ -152,10 +152,7 @@ static void epoll_ask(sched *s, int64_t wait) {
     n = epoll_wait_ns(e->fd, ev, 0);
     s->enters++;
   }
-  if (n < 0 && errno != EINTR) {
-    fprintf(stderr, "aio: epoll failed: %s\n", strerror(errno)); /* nobody could be told to go on */
-    abort();
-  }
+  if (n < 0 && errno != EINTR) wait_failed("epoll", errno);
   if (!rests) e->asked = n == TURN ? 0 : now; /* 0, and the next look asks: there may be more, or nobody has read the clock */
   if (many || s->crewed) crews_fed(s, fed);
   fiber *f;
@@ -173,7 +170,10 @@ static AWAY int32_t epoll_poll(int fd, short events, const slot *of, int64_t dea
   if (at->of / IN_VAIN != h) { /* the kernel then tells of what is there already, too */
     struct epoll_event ev = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data.u64 = h};
     /* EEXIST: the ring of a batch that is over, which the thread kept for this one. */
-    if (epoll_ctl(s->set.fd, EPOLL_CTL_ADD, fd, &ev) && (errno != EEXIST || epoll_ctl(s->set.fd, EPOLL_CTL_MOD, fd, &ev))) return -errno;
+    if (epoll_ctl(s->set.fd, EPOLL_CTL_ADD, fd, &ev) && (errno != EEXIST || epoll_ctl(s->set.fd, EPOLL_CTL_MOD, fd, &ev))) {
+      if (s->set.fd < 0) wait_failed("epoll", errno);
+      return -errno;
+    }
     at->of = h * IN_VAIN;
   }
   on_fd x = {.f = me, .at = at, .what = (uint32_t)events | EPOLLERR | EPOLLHUP | (events & POLLIN ? EPOLLRDHUP : 0)};

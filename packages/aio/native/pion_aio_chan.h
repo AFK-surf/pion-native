@@ -84,7 +84,10 @@ static void word_call(_Atomic int32_t *at) { syscall(SYS_futex, at, FUTEX_WAKE_P
 #ifdef __APPLE__
 typedef os_unfair_lock lock;
 static void lock_new(lock *l) { *l = OS_UNFAIR_LOCK_INIT; }
-QUICK void lock_take(lock *l) { os_unfair_lock_lock(l); }
+QUICK void lock_take(lock *l) {
+  lock_known(l, "a lock of a channel");
+  os_unfair_lock_lock(l);
+}
 QUICK void lock_leave(lock *l) { os_unfair_lock_unlock(l); }
 #else
 typedef _Atomic int32_t lock; /* 0: free, 1: taken, 2: and somebody may sleep for it */
@@ -95,6 +98,7 @@ static __attribute__((noinline)) void lock_wait(lock *l) {
 static __attribute__((noinline)) void lock_call(lock *l) { word_call(l); }
 QUICK void lock_take(lock *l) {
   int32_t was = 0;
+  lock_known(l, "a lock of a channel");
   if (__builtin_expect(!atomic_compare_exchange_strong_explicit(l, &was, 1, memory_order_acquire, memory_order_relaxed), 0)) lock_wait(l);
 }
 QUICK void lock_leave(lock *l) {
@@ -261,6 +265,7 @@ typedef struct bed {
 static bed *g_beds;
 static pthread_mutex_t g_beds_lock = PTHREAD_MUTEX_INITIALIZER;
 static bed *bed_take(void) {
+  hear_forks(); /* a program that opens no Io comes here all the same */
   pthread_mutex_lock(&g_beds_lock);
   bed *b = g_beds;
   if (b) g_beds = b->next;
@@ -277,6 +282,8 @@ static void bed_leave(bed *b) {
   g_beds = b;
   pthread_mutex_unlock(&g_beds_lock);
 }
+/* In the child of a `fork`: whoever was about to wake somebody there may have the lock of one, and is gone. */
+static void beds_forked(void) { g_beds = NULL; }
 static void bed_call(bed *b) {
   pthread_mutex_lock(&b->mu); /* it has looked before this, and sleeps, or looks behind it */
   pthread_cond_broadcast(&b->cv);

@@ -4,8 +4,7 @@
  * The linker sends every call of a Pion program to these here (`--wrap`, see `pion.toml`; for macOS see `waits_lead`), so
  * neither the compiler nor the runtime knows of it. A thread that has no such tasks goes on to the real one. On one that
  * has, the real one is only asked what can be answered at once; if it cannot, the task stops and others go on. */
-#define SHARDS 64
-#define QUEUES 64 /* lists in each */
+#define QUEUES 64 /* lists in each of `SHARED` */
 enum { TO_LOCK, TO_ACCEPT };
 typedef struct parked { /* on the stack of the one that waits */
   struct parked *next, *before; /* a ring of all that wait for the same: the first one's `before` is the last */
@@ -23,7 +22,7 @@ typedef struct {
   parked *first[QUEUES];
   owned *owned, *spare;
 } shard;
-static shard g_shards[SHARDS] = {[0 ... SHARDS - 1] = {.mu = PTHREAD_MUTEX_INITIALIZER}};
+static shard g_shards[SHARED] = {[0 ... SHARED - 1] = {.mu = PTHREAD_MUTEX_INITIALIZER}};
 static _Atomic int32_t g_parked, g_owned;
 #ifdef _WIN32
 #define t_me (*my_block())
@@ -128,7 +127,7 @@ static AWAY void fiber_wait(fiber *me, int soft) {
   me->roams = 0;
   atomic_store_explicit(&me->loose, 0, memory_order_relaxed); /* a wake may have come before it was `left` */
 }
-static shard *shard_of(const void *at) { return &g_shards[((uintptr_t)at >> 4) * 0x9E3779B97F4A7C15u >> 58]; }
+static shard *shard_of(const void *at) { return &g_shards[share_of(at)]; }
 /* The stack a thread came with is the same one in a group and outside of it. */
 static const void *who(void) { return t_sched && t_sched->cur != &t_sched->first ? (const void *)t_sched->cur : &t_me; }
 
@@ -161,6 +160,24 @@ static AWAY void park_on(shard *h, parked *p, const void *at, int32_t what) { /*
   } else *r = p;
   atomic_fetch_add(&g_parked, 1);
 }
+#ifndef _WIN32
+/* In the child of a `fork`: tasks of other threads wait no longer. One of them would be woken, use that for nothing, and all
+ * behind it would sleep for ever. */
+static void waits_forked(void) {
+  if (!atomic_load(&g_parked)) return;
+  for (int i = 0; i < SHARED * QUEUES; i++)
+    for (parked **r = &g_shards[i / QUEUES].first[i % QUEUES]; *r;) {
+      int32_t n = 1, stay = 0;
+      for (parked *p = (*r)->next; p != *r; p = p->next) n++;
+      for (parked *p = *r, *next; n--; p = next) {
+        next = p->next;
+        if (atomic_load(&p->f->on) == t_sched) stay = 1;
+        else ring_drop(r, p);
+      }
+      if (stay) r = &(*r)->beside; /* else the next one is here now */
+    }
+}
+#endif
 /* Whether somebody woke it: then it has to use that, or tell the next one. */
 static AWAY int park_off(shard *h, parked *p) {
   pthread_mutex_lock(&h->mu);

@@ -69,10 +69,7 @@ static void ring_ask(sched *s, int64_t wait) {
   s->enters++;
   if (n >= 0) r->nchanges = 0;
   else if (e != EINTR) { /* one of the changes was refused: then the kernel went no further */
-    if (!r->nchanges) {
-      fprintf(stderr, "aio: kqueue failed: %s\n", strerror(OWN_ERRNO)); /* nobody could be told to go on */
-      abort();
-    }
+    if (!r->nchanges || r->fd < 0) wait_failed("kqueue", OWN_ERRNO);
     while (r->nchanges) { /* one by one, and whoever is told of one takes back its other one */
       struct kevent one = r->changes[--r->nchanges];
       int k;

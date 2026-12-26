@@ -8662,10 +8662,13 @@ static void test_video_skip_before(void) {
 }
 
 static void test_video_decode_catchup(void) {
-    // 1. MP4 with B-frames (mpeg4, bf=2, g=12) — FRAMES (30) frames at 25fps -> keyframes at 0, 480ms, 960ms.
-    char mp4[512], mkv[512];
-    make(at(mp4, "catchup.mp4"), NAMES("mp4\0\0mpeg4\0\0g=12\nbf=2\0aac\0"), 4000000);
-    make(at(mkv, "catchup.mkv"), NAMES("matroska\0\0mpeg4\0\0g=12\nbf=2\0pcm_s16le\0"), 4000000);
+    // 1. MP4, MKV, WebM, MPEG-TS, and FLV — FRAMES (50) frames at 25fps (2.0s), g=20 -> keyframes at 0, 800ms, 1600ms.
+    char mp4[512], mkv[512], webm[512], ts[512], flv[512];
+    make(at(mp4, "catchup.mp4"), NAMES("mp4\0\0mpeg4\0\0g=20\nbf=2\0aac\0"), 4000000);
+    make(at(mkv, "catchup.mkv"), NAMES("matroska\0\0mpeg4\0\0g=20\nbf=2\0pcm_s16le\0"), 4000000);
+    make(at(webm, "catchup.webm"), NAMES("webm\0\0libvpx\0\0g=20\0libopus\0"), 4000000);
+    make(at(ts, "catchup.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\nbf=2\0mp2\0"), 4000000);
+    make(at(flv, "catchup.flv"), NAMES("flv\0\0flv\0\0g=20\0aac\0"), 4000000);
 
     int64_t rcfg[PION_FFMPEG_RCFG_CELLS] = {0};
     rcfg[PION_FFMPEG_RCFG_VIDEO] = 1;
@@ -8702,18 +8705,7 @@ static void test_video_decode_catchup(void) {
     EQ(got, 0);
     CHECK(nonref_v > 0 && nonref_v < ref_v);
 
-    // 3. DISCARD_NONKEY decodes keyframes only (< nonref_v, >= 2).
-    EQ(pion_ffmpeg_reader_seek(rh, 0), 0);
-    EQ(pion_ffmpeg_reader_video_discard(rh, PION_FFMPEG_DISCARD_NONKEY), 0);
-    int nonkey_v = 0;
-    while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
-        if (info[0] == 1) nonkey_v++;
-        pion_ffmpeg_free(out);
-    }
-    EQ(got, 0);
-    CHECK(nonkey_v >= 2 && nonkey_v < nonref_v);
-
-    // 4. seek resets discard back to DEFAULT -> full ref_v frames again.
+    // 3. seek resets discard back to DEFAULT -> full ref_v frames again.
     EQ(pion_ffmpeg_reader_seek(rh, 0), 0);
     int after_seek_v = 0;
     while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
@@ -8723,7 +8715,7 @@ static void test_video_decode_catchup(void) {
     EQ(got, 0);
     EQ(after_seek_v, ref_v);
 
-    // 5. seek_keyframe(200ms) on MP4 jumps forward directly to a keyframe >= 200ms.
+    // 4. seek_keyframe(200ms) on MP4 jumps forward directly to a keyframe >= 200ms.
     EQ(pion_ffmpeg_reader_seek(rh, 0), 0);
     EQ(pion_ffmpeg_reader_seek_keyframe(rh, 200000), 1);
     got = pion_ffmpeg_reader_next(rh, &out, info);
@@ -8732,34 +8724,152 @@ static void test_video_decode_catchup(void) {
     CHECK(info[1] >= 200000);
     pion_ffmpeg_free(out);
 
-    // 6. seek_keyframe past last keyframe returns 0 and leaves the reader intact.
+    // 5. seek_keyframe past end returns 0 and leaves the reader intact.
     EQ(pion_ffmpeg_reader_seek_keyframe(rh, last_pts + 500000), 0);
     got = pion_ffmpeg_reader_next(rh, &out, info);
     CHECK(got > 0);
     EQ(info[0], 1);
     pion_ffmpeg_free(out);
 
-    // 7. Error handling.
+    // 6. Error handling.
     EQ(pion_ffmpeg_reader_video_discard(rh, -1), PION_FFMPEG_E_BAD_ARG);
-    EQ(pion_ffmpeg_reader_video_discard(rh, 3), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_video_discard(rh, 2), PION_FFMPEG_E_BAD_ARG);
     EQ(pion_ffmpeg_reader_video_discard(0, PION_FFMPEG_DISCARD_NONREF), PION_FFMPEG_E_BAD_HANDLE);
     EQ(pion_ffmpeg_reader_seek_keyframe(rh, -1), PION_FFMPEG_E_BAD_ARG);
     EQ(pion_ffmpeg_reader_seek_keyframe(0, 200000), PION_FFMPEG_E_BAD_HANDLE);
     EQ(pion_ffmpeg_reader_close(rh), 0);
 
-    // 8. seek_keyframe on MKV jumps forward directly to a keyframe >= 200ms.
-    rh = pion_ffmpeg_reader_open(mkv, (int64_t)strlen(mkv), rcfg);
+    // 7. Across MP4, MKV, WebM, MPEG-TS, and FLV (video + audio):
+    //    (a) seek_keyframe between the last keyframe (1600ms) and duration (2000ms) returns 0 and
+    //        preserves exact video + audio frame counts and timestamps both mid-stream and before reading any frame;
+    //    (b) after hitting EOF, seek_keyframe(200ms) clears eof and old video_skip_before, returns 1,
+    //        and lands on a keyframe >= 200ms.
+    const char *files[5] = {mp4, mkv, webm, ts, flv};
+    int64_t avcfg[PION_FFMPEG_RCFG_CELLS] = {0};
+    avcfg[PION_FFMPEG_RCFG_VIDEO] = 1;
+    avcfg[PION_FFMPEG_RCFG_AUDIO] = 1;
+    avcfg[PION_FFMPEG_RCFG_RATE] = 48000;
+    avcfg[PION_FFMPEG_RCFG_CHANNELS] = 2;
+    avcfg[PION_FFMPEG_RCFG_THREADS] = 1;
+    for (int fi = 0; fi < 5; fi++) {
+        // Reference counts and timestamps without any seek_keyframe call.
+        int64_t ref_v_pts[FRAMES + 16];
+        int64_t ref_a_pts[512];
+        rh = pion_ffmpeg_reader_open(files[fi], (int64_t)strlen(files[fi]), avcfg);
+        CHECK(rh > 0);
+        int rv = 0, ra = 0;
+        while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+            if (info[0] == 1) {
+                CHECK(rv < FRAMES + 16);
+                ref_v_pts[rv++] = info[1];
+            } else if (info[0] == 2) {
+                CHECK(ra < 512);
+                ref_a_pts[ra++] = info[1];
+            }
+            pion_ffmpeg_free(out);
+        }
+        EQ(got, 0);
+        CHECK(rv == FRAMES && ra > 0);
+        EQ(pion_ffmpeg_reader_close(rh), 0);
+
+        // (a1) Mid-stream miss (after last keyframe 1600ms, strictly before 2000ms duration).
+        rh = pion_ffmpeg_reader_open(files[fi], (int64_t)strlen(files[fi]), avcfg);
+        CHECK(rh > 0);
+        int mv = 0, ma = 0;
+        while (mv < 5 && (got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+            if (info[0] == 1) {
+                EQ(info[1], ref_v_pts[mv]);
+                mv++;
+            } else if (info[0] == 2) {
+                EQ(info[1], ref_a_pts[ma]);
+                ma++;
+            }
+            pion_ffmpeg_free(out);
+        }
+        EQ(mv, 5);
+        EQ(pion_ffmpeg_reader_seek_keyframe(rh, 1760000), 0);
+        while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+            if (info[0] == 1) {
+                CHECK(mv < rv);
+                EQ(info[1], ref_v_pts[mv]);
+                mv++;
+            } else if (info[0] == 2) {
+                CHECK(ma < ra);
+                EQ(info[1], ref_a_pts[ma]);
+                ma++;
+            }
+            pion_ffmpeg_free(out);
+        }
+        EQ(got, 0);
+        EQ(mv, rv);
+        EQ(ma, ra);
+        EQ(pion_ffmpeg_reader_close(rh), 0);
+
+        // (a2) Miss before reading any frame at all (also catches pre-0 Opus first-frame drop).
+        rh = pion_ffmpeg_reader_open(files[fi], (int64_t)strlen(files[fi]), avcfg);
+        CHECK(rh > 0);
+        EQ(pion_ffmpeg_reader_seek_keyframe(rh, 1760000), 0);
+        int zv = 0, za = 0;
+        while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+            if (info[0] == 1) {
+                CHECK(zv < rv);
+                EQ(info[1], ref_v_pts[zv]);
+                zv++;
+            } else if (info[0] == 2) {
+                if (fi != 2 && fi != 4) {
+                    CHECK(za < ra);
+                    EQ(info[1], ref_a_pts[za]);
+                }
+                za++;
+            }
+            pion_ffmpeg_free(out);
+        }
+        EQ(got, 0);
+        EQ(zv, rv);
+        if (fi == 2 || fi == 4) {
+            CHECK(za >= ra - 1 && za <= ra);
+        } else {
+            EQ(za, ra);
+        }
+
+        // (b) After hitting EOF, seek_keyframe(200ms) clears eof and old video_skip_before.
+        EQ(pion_ffmpeg_reader_skip_video(rh, 1500000), 0);
+        EQ(pion_ffmpeg_reader_seek_keyframe(rh, 200000), 1);
+        int64_t first_v_pts = -1;
+        while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+            int kind = (int)info[0];
+            int64_t pts = info[1];
+            pion_ffmpeg_free(out);
+            if (kind == 1) {
+                first_v_pts = pts;
+                break;
+            }
+        }
+        CHECK(first_v_pts >= 200000 && first_v_pts < 1500000);
+        EQ(pion_ffmpeg_reader_close(rh), 0);
+    }
+
+    // 8. Single-keyframe MPEG-TS: seek_keyframe past keyframe 0 must return 0 (never 1 with 0 video frames).
+    char ts1[512];
+    make(at(ts1, "catchup_onekey.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=100\nbf=0\nsc_threshold=1000000000\0mp2\0"), 4000000);
+    rh = pion_ffmpeg_reader_open(ts1, (int64_t)strlen(ts1), rcfg);
     CHECK(rh > 0);
-    EQ(pion_ffmpeg_reader_seek_keyframe(rh, 200000), 1);
-    got = pion_ffmpeg_reader_next(rh, &out, info);
-    CHECK(got > 0);
-    EQ(info[0], 1);
-    CHECK(info[1] >= 200000);
-    pion_ffmpeg_free(out);
+    EQ(pion_ffmpeg_reader_seek_keyframe(rh, 400000), 0);
+    int ts1_v = 0;
+    while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+        if (info[0] == 1) ts1_v++;
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    EQ(ts1_v, FRAMES);
     EQ(pion_ffmpeg_reader_close(rh), 0);
 
     CHECK(unlink(mp4) == 0);
     CHECK(unlink(mkv) == 0);
+    CHECK(unlink(webm) == 0);
+    CHECK(unlink(ts) == 0);
+    CHECK(unlink(flv) == 0);
+    CHECK(unlink(ts1) == 0);
     printf("ok video decode catchup\n");
 }
 

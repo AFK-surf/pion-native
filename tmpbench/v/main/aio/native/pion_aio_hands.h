@@ -1,0 +1,165 @@
+/* Threads for what sleeps in its own way (`fiber_aside`), kept for the next such call. A part of `pion_aio_fiber.h`.
+ *
+ * Every call has a thread to itself, since one may wait for another: none is ever queued behind them, however many there
+ * are. Only how many stay when their call is over is bounded, `HANDS_KEPT`, and for how long, `HANDS_REST`. One that does
+ * not stay is joined by the task that it worked for; `shutdown` ends and joins all that rest. */
+#define HANDS_KEPT 16
+#define HANDS_REST INT64_C(10000000000) /* ns */
+typedef struct hand hand;
+typedef struct aside {
+  int32_t (*f)(void *);
+  void *with;
+  fiber *who;
+  int err;
+  int32_t r;
+  hand *leaves; /* the thread that did it and is about to end */
+} aside;
+struct hand {
+  hand *next, *before; /* among those that rest: the last one to begin that goes first, so that the others may leave */
+  aside *a;            /* what it has to do, itself guarded by nothing: the task waits for it */
+  int over;
+  pthread_t th;
+  cv cond;
+};
+static mu g_hands_mu = MU_INIT; /* a leaf: nothing below here and nobody is waited for with it */
+static hand *g_hands, *g_hands_left; /* those that rest; those that left by themselves and are not joined yet */
+static int32_t g_hands_rest, g_hands_ios; /* so many rest; Ios that are not shut down */
+#ifdef PION_AIO_TESTING
+static _Atomic int64_t g_hands_ns = HANDS_REST;
+static _Atomic int32_t g_hands_made;
+#define HANDS_NS() atomic_load(&g_hands_ns)
+/* How many rest, and how many there ever were. `ms`: from now on they rest that long, below 0 as they do. */
+int32_t pion_aio_test_hands(int32_t ms, int32_t *made);
+int32_t pion_aio_test_hands(int32_t ms, int32_t *made) {
+  atomic_store(&g_hands_ns, ms < 0 ? HANDS_REST : (int64_t)ms * 1000000);
+  *made = atomic_load(&g_hands_made);
+  mu_lock(&g_hands_mu);
+  int32_t n = g_hands_rest;
+  mu_unlock(&g_hands_mu);
+  return n;
+}
+#else
+#define HANDS_NS() HANDS_REST
+#endif
+static void aside_do(aside *a) {
+  a->r = a->f(a->with);
+  a->err = OWN_ERRNO;
+}
+static void hand_off(hand *h) { /* with the lock: it rests no longer */
+  if (h->before) h->before->next = h->next;
+  else g_hands = h->next;
+  if (h->next) h->next->before = h->before;
+  g_hands_rest--;
+}
+static void hands_join(hand *h) {
+  for (hand *next; h; h = next) {
+    next = h->next;
+    pthread_join(h->th, NULL);
+    cv_destroy(&h->cond);
+    free(h);
+  }
+}
+/* Until there is something to do again: 0, it has to leave. */
+static int hand_rest(hand *h) {
+  int64_t until = now_ns() + HANDS_NS();
+  mu_lock(&g_hands_mu);
+  while (!h->a && !h->over) {
+    int64_t left = until - now_ns();
+    if (left <= 0) {
+      hand_off(h);
+      h->next = g_hands_left;
+      g_hands_left = h;
+      h->over = 1;
+      break;
+    }
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t); /* macOS has no other clock for that; a change of it only has one leave late */
+    left += t.tv_nsec;
+    t.tv_sec += (time_t)(left / 1000000000);
+    t.tv_nsec = (long)(left % 1000000000);
+    pthread_cond_timedwait(&h->cond, &g_hands_mu, &t);
+  }
+  int over = h->over;
+  mu_unlock(&g_hands_mu);
+  return !over;
+}
+static void *hand_main(void *v) {
+  hand *h = v;
+  h->th = pthread_self(); /* not by who began it: another Io's end may join it before `pthread_create` is back there */
+  do {
+    aside *a = h->a;
+    aside_do(a);
+    mu_lock(&g_hands_mu);
+    int stays = g_hands_ios > 0 && g_hands_rest < HANDS_KEPT;
+    h->a = NULL;
+    if (stays) { /* before the task goes on: whatever shuts the Io down after that finds it here */
+      h->before = NULL;
+      if ((h->next = g_hands)) h->next->before = h;
+      g_hands = h;
+      g_hands_rest++;
+    } else {
+      h->next = NULL; /* joined alone: it may have rested among others before */
+    }
+    mu_unlock(&g_hands_mu);
+    a->leaves = stays ? NULL : h;
+    fiber_wake(a->who); /* and nothing of `a` from here on: who waits goes on */
+    if (!stays) return NULL;
+  } while (hand_rest(h));
+  return NULL;
+}
+/* Somebody does `a` and wakes its task then: 0, or nobody does. */
+static int hand_take(aside *a) {
+  mu_lock(&g_hands_mu);
+  hand *h = g_hands, *left = g_hands_left;
+  g_hands_left = NULL;
+  if (h) {
+    hand_off(h);
+    h->a = a;
+    cv_one(&h->cond);
+  }
+  mu_unlock(&g_hands_mu);
+  hands_join(left); /* they do nothing any more */
+  if (h) return 0;
+  if (!(h = calloc(1, sizeof *h))) return -ENOMEM;
+  h->a = a;
+  cv_init(&h->cond);
+  pthread_attr_t how;
+  pthread_t th;
+  int bad = pthread_attr_init(&how);
+  if (!bad) {
+    bad = pthread_attr_setstacksize(&how, WORKER_STACK);
+#ifdef PION_AIO_TESTING
+    if (!bad && atomic_exchange(&g_no_thread, 0)) bad = EAGAIN;
+#endif
+    if (!bad) bad = pthread_create(&th, &how, hand_main, h);
+    pthread_attr_destroy(&how);
+  }
+  if (bad) {
+    cv_destroy(&h->cond);
+    free(h);
+  }
+#ifdef PION_AIO_TESTING
+  else atomic_fetch_add(&g_hands_made, 1);
+#endif
+  return bad;
+}
+static void hands_open(void) {
+  mu_lock(&g_hands_mu);
+  g_hands_ios++;
+  mu_unlock(&g_hands_mu);
+}
+/* An Io is shut down: nobody rests from here on. Others may have to begin anew for the Ios that are left. */
+static void hands_close(void) {
+  mu_lock(&g_hands_mu);
+  g_hands_ios--;
+  hand *left = g_hands_left, *all = g_hands;
+  g_hands_left = g_hands = NULL;
+  g_hands_rest = 0;
+  for (hand *h = all; h; h = h->next) {
+    h->over = 1;
+    cv_one(&h->cond);
+  }
+  mu_unlock(&g_hands_mu);
+  hands_join(left);
+  hands_join(all);
+}

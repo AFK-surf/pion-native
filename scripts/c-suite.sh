@@ -672,15 +672,13 @@ gpu_host_only_gles3() {
 # C / Objective-C source builds cleanly under -Wall -Wextra -Werror against both
 # iPhoneSimulator and iPhoneOS SDKs so macOS-only headers like <sys/vnode.h>
 # cannot regress iOS targets.
-ios_sdk_compile() {
-  bin="$WORK/ios_sdk"
-  log="$bin.log"
+ios_sdk_ready() {
   sim_sdk=$(xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null || true)
   ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)
   if [ -z "$sim_sdk" ] || [ -z "$ios_sdk" ]; then
     if [ -n "${GITHUB_ACTIONS:-}" ]; then
-      echo "missing iphonesimulator or iphoneos SDK on macOS CI" >"$log"
-      echo "FAIL ios-sdk compile" >"$bin.failed"
+      echo "missing iphonesimulator or iphoneos SDK on macOS CI" >"$WORK/ios_sdk.log"
+      echo "FAIL ios-sdk compile" >"$WORK/ios_sdk.failed"
       echo "FAIL ios-sdk compile"
     else
       echo "skip ios-sdk compile: Xcode iOS SDK not installed"
@@ -689,34 +687,36 @@ ios_sdk_compile() {
   fi
   ios_cc=$(xcrun --sdk iphonesimulator -f clang)
   ios_count=0
+}
+
+ios_package() { # pkg
+  if [ -z "${ios_cc:-}" ]; then return 0; fi
   # {{{ gpu
-  if has gpu; then
+  if [ "$1" = gpu ]; then
     ios_source gpu gpu_metal "$ROOT/packages/gpu/native/pion_gpu_metal.m" -fobjc-arc
   fi
   # }}}
-  for pkg in $PKGS; do
-    case "$pkg" in
-      # {{{ opus
-      opus)
-        ios_source opus opus "$ROOT/packages/opus/native/pion_opus.c" -std=c11 -DPION_OPUS_BUNDLED
-        # The vendored units: the headers and declarations they meet in the iOS SDKs (their code is the macOS one).
-        for unit in celt silk opus; do
-          # shellcheck disable=SC2086 # word-split flag lists on purpose
-          ios_source opus "opus_$unit" "$ROOT/packages/opus/native/pion_opus_$unit.c" -std=c11 -w -fsyntax-only $OPUS_INC
-        done ;;
-      # }}}
-      zstd) ;; # its library is not in the iOS SDK
-      ffmpeg) ;; # nor is FFmpeg
-      *)
-        ios_source "$pkg" "$pkg" "$ROOT/packages/$pkg/native/pion_$pkg.c" -std=c11 ;;
-    esac
-  done
+  case "$1" in
+    # {{{ opus
+    opus)
+      ios_source opus opus "$ROOT/packages/opus/native/pion_opus.c" -std=c11 -DPION_OPUS_BUNDLED
+      # The vendored units: the headers and declarations they meet in the iOS SDKs (their code is the macOS one).
+      for unit in celt silk opus; do
+        # shellcheck disable=SC2086 # word-split flag lists on purpose
+        ios_source opus "opus_$unit" "$ROOT/packages/opus/native/pion_opus_$unit.c" -std=c11 -w -fsyntax-only $OPUS_INC
+      done ;;
+    # }}}
+    zstd) ;; # its library is not in the iOS SDK
+    ffmpeg) ;; # nor is FFmpeg
+    *)
+      ios_source "$1" "$1" "$ROOT/packages/$1/native/pion_$1.c" -std=c11 ;;
+  esac
 }
 
 ios_source() { # pkg name source flags...
   ios_count=$((ios_count + 1))
   ios_pkg=$1
-  ios_out=$bin.$2
+  ios_out=$WORK/ios_sdk.$2
   ios_src=$3
   shift 3
   submit "$ios_pkg" piece "$ios_out.sim" "$ios_cc" -isysroot "$sim_sdk" -target arm64-apple-ios16.0-simulator "$@" -O2 -Wall -Wextra -Werror -c "$ios_src" -o "$ios_out.sim.o"
@@ -855,8 +855,11 @@ record_passed() {
   done <"$WORK/keys"
 }
 
-# Marks that every worker of package $1 has been submitted, so it can be recorded as soon as all of them pass.
+# Marks that every worker of package $1 has been submitted, so it can be recorded as soon as all of them pass. On macOS
+# its iOS compiles are the last ones; with no SDK for them nothing is recorded in CI.
 package_submitted() {
+  if [ "$OS" = Darwin ]; then ios_package "$1"; fi
+  if [ -e "$WORK/ios_sdk.failed" ]; then return 0; fi
   rm -f "$WORK/todo/$1.all"
   record_passed "$1"
 }
@@ -890,6 +893,9 @@ fi
 for pkg in $PKGS; do
   : >"$WORK/todo/$pkg.all"
 done
+if [ "$OS" = Darwin ]; then
+  ios_sdk_ready
+fi
 # {{{ udp
 udp_done() {
   [ -n "${C_SUITE_UDP_DONE:-}" ] || return 0
@@ -913,7 +919,7 @@ udp_one() { # variant flags...
 if has udp; then
   for v in tsan asan o2; do : >"$WORK/udp_active.$v"; done
   variants submit udp udp_one
-  [ "$OS" = Darwin ] || package_submitted udp
+  package_submitted udp
 else
   udp_done
 fi
@@ -927,7 +933,7 @@ if has ffmpeg; then
   submit ffmpeg run_one ffmpeg tsan -O1 -g1 -fsanitize=thread
   submit ffmpeg piece "$WORK/ffmpeg_versions.o2" ffmpeg_versions
   submit ffmpeg piece "$WORK/ffmpeg_for_web.syntax" ffmpeg_for_web
-  [ "$OS" = Darwin ] || package_submitted ffmpeg
+  package_submitted ffmpeg
 fi
 # }}}
 # Collect prerequisite PIDs separately so linking never waits for tests.
@@ -992,7 +998,7 @@ if has sqlite; then
     for mode in embedded external external_sys conflict; do
       submit sqlite piece "$sql.$mode" sqlite_link "$mode"
     done
-    [ "$OS" = Darwin ] || package_submitted sqlite
+    package_submitted sqlite
   fi
 fi
 # }}}
@@ -1004,7 +1010,7 @@ if has opus; then
     for mode in external ${OPUS_SYS:+external_sys} conflict; do
       submit opus piece "$opus.$mode" opus_link "$mode"
     done
-    [ "$OS" = Darwin ] || package_submitted opus
+    package_submitted opus
   fi
 fi
 # }}}
@@ -1012,6 +1018,7 @@ fi
 if [ "$OS" = Darwin ] && has gpu; then
   join_jobs "$gpu_objs"
   variants gpu_tests
+  package_submitted gpu
 fi
 # }}}
 # {{{ fs_ops
@@ -1026,19 +1033,8 @@ for pkg in $PKGS; do
     keyring) if [ "$OS" != Darwin ]; then continue; fi ;;
   esac
   variants submit "$pkg" run_one "$pkg"
-  [ "$OS" = Darwin ] || package_submitted "$pkg"
+  package_submitted "$pkg"
 done
-# Compile-only checks can overlap the final native test runs.
-if [ "$OS" = Darwin ]; then
-  ios_sdk_compile
-  # Every package has all its workers now, unless there was no iOS SDK to compile them for. (Where a compile failed,
-  # its own file stays.)
-  if [ ! -e "$WORK/ios_sdk.failed" ]; then
-    for pkg in $PKGS; do
-      package_submitted "$pkg"
-    done
-  fi
-fi
 join_jobs "$pids"
 # {{{ sqlite
 if has sqlite; then

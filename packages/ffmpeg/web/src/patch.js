@@ -19,17 +19,19 @@ const PATCHABLE_REASONS = new Set(['overlays', 'transition', 'over', 'changed'])
 const partLengthUs = ({ startUs, endUs, speed }) => Math.round(((endUs - startUs) * 1e6) / Math.round(speed * 1e6));
 const framesIn = ({ fpsNum, fpsDen }, us) => Math.round((Math.round(us) * fpsNum) / (1e6 * fpsDen));
 
+const untilOf = (size, end, totalUs) => (end >= framesUntil(size, totalUs) ? totalUs : Math.min(totalUs, frameStartUs(size, end)));
+
 function pushFadeIntervals(out, size, { fadeInUs, fadeOutUs }, fromUs, untilUs, totalUs) {
   const span = Math.max(0, untilUs - fromUs);
   if (fadeInUs > 0) {
     const first = framesUntil(size, fromUs);
     const n = framesIn(size, Math.min(fadeInUs, span));
-    if (n > 0) out.push({ fromUs: Math.max(0, frameStartUs(size, first)), untilUs: Math.min(totalUs, frameStartUs(size, first + n)) });
+    if (n > 0) out.push({ fromUs: Math.max(0, frameStartUs(size, first)), untilUs: untilOf(size, first + n, totalUs) });
   }
   if (fadeOutUs > 0) {
     const end = framesUntil(size, untilUs);
     const n = framesIn(size, Math.min(fadeOutUs, span));
-    if (n > 0) out.push({ fromUs: Math.max(0, frameStartUs(size, end - n)), untilUs: Math.min(totalUs, frameStartUs(size, end)) });
+    if (n > 0) out.push({ fromUs: Math.max(0, frameStartUs(size, end - n)), untilUs: untilOf(size, end, totalUs) });
   }
 }
 
@@ -57,19 +59,19 @@ export function dirtyIntervalsOf(edit, size, overlays, streamOf) {
     while (end < lastFrame && frameStartUs(size, end) < rawUntil) end++;
     if (end <= first) continue;
     const fromUs = Math.max(0, frameStartUs(size, first));
-    const untilUs = Math.min(totalUs, frameStartUs(size, end));
+    const untilUs = untilOf(size, end, totalUs);
     if (untilUs > fromUs) raw.push({ fromUs, untilUs });
   }
 
   for (const { first, end } of oversOf(edit, size)) {
     const fromUs = Math.max(0, frameStartUs(size, first));
-    const untilUs = Math.min(totalUs, frameStartUs(size, end));
+    const untilUs = untilOf(size, end, totalUs);
     if (untilUs > fromUs) raw.push({ fromUs, untilUs });
   }
 
   for (const { first, end } of entersOf(edit, size)) {
     const fromUs = Math.max(0, frameStartUs(size, first));
-    const untilUs = Math.min(totalUs, frameStartUs(size, end));
+    const untilUs = untilOf(size, end, totalUs);
     if (untilUs > fromUs) raw.push({ fromUs, untilUs });
   }
 
@@ -342,8 +344,8 @@ export async function planPatch(ff, given, baseRefusal = null) {
       return no('codec');
     }
     if (s0.codec === 'hevc') {
-      const speedRatio = await probeHevcBridgeSpeedRatio(ff, picked, s0, signal);
-      if (!isHevcBridgeWorthwhile({ encodedUs, totalOutUs, bridgeCount: dirtySpans.length, speedRatio, bridgeDecode })) {
+      const { ratio: speedRatio, startupUs } = await probeHevcBridgeSpeedRatio(ff, picked, s0, signal);
+      if (!isHevcBridgeWorthwhile({ encodedUs, totalOutUs, bridgeCount: dirtySpans.length, speedRatio, bridgeDecode, startupUs })) {
         return no('slow-encoder');
       }
     }
@@ -433,8 +435,8 @@ function sliceSpanParts(inputs, ofPart, edit, size, spanStartUs, spanEndUs) {
  */
 async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, codec, encoderCfg, colorSpace, sourceFullRange = false, bridgeDecode, prefer, signal, onPacket, onSpanProgress }) {
   const firstFrame = framesUntil(size, span.outStartUs);
-  const endFrame = framesUntil(size, span.outEndUs);
-  const expectedCount = endFrame - firstFrame;
+  const expectedCount = framesUntil(size, span.outEndUs - span.outStartUs);
+  const endFrame = firstFrame + expectedCount;
   if (expectedCount <= 0) return 0;
 
   let job = null;

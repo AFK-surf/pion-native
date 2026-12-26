@@ -1,6 +1,6 @@
 {
   "name": "ffmpeg-web",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "FFmpeg in the browser: open a local video, show it, play it, cut it and export an MP4 or a GIF. Nothing is uploaded.",
   "type": "module",
   "license": "MIT AND LGPL-2.1-or-later AND BSD-3-Clause",

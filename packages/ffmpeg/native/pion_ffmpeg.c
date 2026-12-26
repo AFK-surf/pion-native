@@ -844,6 +844,8 @@ static enum AVPixelFormat plain_format(enum AVPixelFormat f, int *full) {
     return plain;
 }
 
+#include "pion_ffmpeg_rgba.h"
+
 static int is_yuv(enum AVPixelFormat f) {
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f);
     return d != NULL && (d->flags & AV_PIX_FMT_FLAG_RGB) == 0 && d->nb_components >= 3;
@@ -2498,11 +2500,14 @@ typedef struct reader {
     int64_t video_skip_us; // video frames ending by then skip fetch/convert; UNKNOWN = none
     int64_t video_skipped; // count of video frames skipped via video_skip_us since last take
 
+    int may_be_late; // the caller of this call takes a `late_t`
     int want_w, want_h, want_rate, want_channels, want_float, threads, upright, to_sdr, hardware, deep;
     int by_command; // opens an MPEG-TS as the `ffmpeg` command does, which looks for the streams of every programme
     int uncut; // the decoders leave the edge that the codec wants cut off to the caller
 
     struct SwsContext *sws;
+    rgba_t *rgba; // in its place, for all that `rgba_can`; one of the two is NULL
+    int64_t rgba_made; // counts the changes of `rgba` and `sws`: one lent to a `late_t` comes back only if there was none
     int sws_src_w, sws_src_h, sws_w, sws_h, sws_full;
     enum AVPixelFormat sws_format, sws_out;
     enum AVColorSpace sws_matrix;
@@ -2675,6 +2680,7 @@ static void reader_free(reader_t *r) {
     av_frame_free(&r->fetched);
     free(r->tone);
     sws_freeContext(r->sws);
+    rgba_free(&r->rgba);
     free(r);
 }
 
@@ -2688,12 +2694,16 @@ void pion_ffmpeg_test_device_fails(int picture, int packet, int64_t kept_bytes) 
     t_kept_bytes = kept_bytes > 0 ? kept_bytes : KEPT_BYTES;
 }
 static int test_fails(const reader_t *r, int *at) { return r->fetched != NULL && *at >= 0 && (*at)-- == 0; }
+static _Thread_local int t_no_scaler; // swscale cannot do what it is asked for
+void pion_ffmpeg_test_no_scaler(int fails) { t_no_scaler = fails; }
+#define NO_SCALER t_no_scaler
 #define FAILS_AT_PICTURE(r) test_fails(r, &t_fail_picture)
 #define FAILS_AT_PACKET(r) test_fails(r, &t_fail_packet)
 #define PRETEND_DEVICE (t_fail_picture >= 0 || t_fail_packet >= 0)
 #define ANY_DEVICE 1
 #define KEPT_MAX t_kept_bytes
 #else
+#define NO_SCALER 0
 #define FAILS_AT_PICTURE(r) 0
 #define FAILS_AT_PACKET(r) 0
 #define PRETEND_DEVICE 0
@@ -4328,19 +4338,30 @@ static int32_t setup_sws(reader_t *r) {
     if (r->turn.swap) { // scaled first, then turned
         FFSWAP(int64_t, w, h);
     }
-    if (r->sws != NULL && r->sws_src_w == f->width && r->sws_src_h == f->height && r->sws_format == format &&
+    if ((r->sws != NULL || r->rgba != NULL) && r->sws_src_w == f->width && r->sws_src_h == f->height && r->sws_format == format &&
         r->sws_out == out && r->sws_matrix == matrix && r->sws_full == full && r->sws_w == w && r->sws_h == h) {
         return 0;
     }
     sws_freeContext(r->sws);
-    r->sws = sws_getContext(f->width, f->height, format, (int)w, (int)h, out,
-                            SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, NULL, NULL, NULL);
-    if (r->sws == NULL) {
-        return AVERROR(ENOSYS);
-    }
-    if (is_yuv(format)) {
-        sws_setColorspaceDetails(r->sws, sws_getCoefficients(matrix), full, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0,
-                                 1 << 16, 1 << 16);
+    r->sws = NULL;
+    rgba_free(&r->rgba);
+    r->rgba_made++; // whatever comes now, also a failure: one that is lent is of no use any more
+    if (out == AV_PIX_FMT_RGBA && rgba_can(format)) {
+        r->rgba = rgba_open(format, f->width, f->height, (int)w, (int)h, sws_getCoefficients(matrix), full);
+        if (r->rgba == NULL) {
+            return PION_FFMPEG_E_NOMEM;
+        }
+    } else {
+        r->sws = NO_SCALER ? NULL
+                           : sws_getContext(f->width, f->height, format, (int)w, (int)h, out,
+                                            SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, NULL, NULL, NULL);
+        if (r->sws == NULL) {
+            return AVERROR(ENOSYS);
+        }
+        if (is_yuv(format)) {
+            sws_setColorspaceDetails(r->sws, sws_getCoefficients(matrix), full, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0,
+                                     1 << 16, 1 << 16);
+        }
     }
     r->sws_src_w = f->width;
     r->sws_src_h = f->height;
@@ -4379,6 +4400,36 @@ static void turn_picture(const uint8_t *from, int w, int h, turn_t turn, uint8_t
     }
 }
 
+// A decoded picture that `pion_ffmpeg_reader_picture` makes RGBA, right into the memory of the caller. It has all it needs
+// for that, so another thread may go on with the reader meanwhile.
+typedef struct {
+    AVFrame *frame;
+    rgba_t *rgba; // lent by the reader
+    int64_t owner; // its handle
+    int64_t made;
+} late_t;
+
+static void late_free(late_t *l) {
+    if (l != NULL) {
+        av_frame_free(&l->frame);
+        rgba_free(&l->rgba);
+        free(l);
+    }
+}
+
+// NULL without memory: then the picture goes the other way.
+static late_t *late_new(reader_t *r) {
+    late_t *l = calloc(1, sizeof(*l));
+    if (l == NULL || (l->frame = av_frame_clone(r->frame)) == NULL) {
+        free(l);
+        return NULL;
+    }
+    l->rgba = r->rgba;
+    l->made = r->rgba_made;
+    r->rgba = NULL;
+    return l;
+}
+
 static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, int64_t *info) {
     int32_t st = setup_sws(r);
     if (st != 0) {
@@ -4388,18 +4439,36 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
     if (size > INT32_MAX) {
         return PION_FFMPEG_E_LIMIT;
     }
+    int turns = r->turn.swap || r->turn.flip_x || r->turn.flip_y;
+    late_t *late = r->may_be_late && r->rgba != NULL && !turns ? late_new(r) : NULL;
+    if (late != NULL) {
+        *out = (uint8_t *)late;
+        info[0] = PION_FFMPEG_KIND_VIDEO;
+        info[1] = pts;
+        info[2] = dur;
+        info[3] = r->sws_w;
+        info[4] = r->sws_h;
+        info[5] = 1;
+        return size;
+    }
     int row = r->sws_w * pixel_of(r->sws_out == AV_PIX_FMT_RGBA64);
     uint8_t *rgba = malloc((size_t)row * (size_t)r->sws_h + 64u); // swscale's SIMD may write a little past a row
     if (rgba == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
-    uint8_t *planes[4] = {rgba, NULL, NULL, NULL};
-    int strides[4] = {row, 0, 0, 0};
-    int rc = sws_scale(r->sws, (const uint8_t *const *)r->frame->data, r->frame->linesize, 0, r->frame->height, planes,
-                       strides);
-    if (rc != r->sws_h) {
+    const uint8_t *const *data = (const uint8_t *const *)r->frame->data;
+    int rc;
+    if (r->rgba != NULL) {
+        rc = rgba_convert(r->rgba, data, r->frame->linesize, r->frame->height, rgba);
+    } else {
+        uint8_t *planes[4] = {rgba, NULL, NULL, NULL};
+        int strides[4] = {row, 0, 0, 0};
+        rc = sws_scale(r->sws, data, r->frame->linesize, 0, r->frame->height, planes, strides);
+        rc = rc < 0 ? rc : rc == r->sws_h ? 0 : AVERROR_EXTERNAL;
+    }
+    if (rc < 0) {
         free(rgba);
-        return rc < 0 ? status_of(rc) : AVERROR_EXTERNAL;
+        return status_of(rc);
     }
     if (r->sws_out == AV_PIX_FMT_RGBA64) {
         int scaled = r->sws_w != r->sws_src_w || r->sws_h != r->sws_src_h;
@@ -4412,7 +4481,7 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
         uint8_t *half = realloc(rgba, (size_t)size);
         rgba = half == NULL ? rgba : half;
     }
-    if (r->turn.swap || r->turn.flip_x || r->turn.flip_y) {
+    if (turns) {
         uint8_t *turned = malloc((size_t)size);
         if (turned == NULL) {
             free(rgba);
@@ -4728,7 +4797,7 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
     }
 }
 
-int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info) {
+static int64_t reader_next_as(int64_t h, uint8_t **out, int64_t *info, int may_be_late) {
     if (out == NULL || info == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
     }
@@ -4740,11 +4809,45 @@ int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info) {
     }
     reader_t *r = s->obj;
     NET_ENTER(r);
+    r->may_be_late = may_be_late;
     int64_t n = reader_next(r, out, info);
+    if (n > 0 && info[0] == PION_FFMPEG_KIND_VIDEO && info[5] == 1) {
+        ((late_t *)(void *)*out)->owner = h;
+    }
     NET_LOOK(r);
     n = NET_LEAVE(r, n);
     release(s);
     return n;
+}
+
+int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info) {
+    return reader_next_as(h, out, info, 0);
+}
+
+int64_t pion_ffmpeg_reader_next_late(int64_t h, uint8_t **out, int64_t *info) {
+    return reader_next_as(h, out, info, 1);
+}
+
+int32_t pion_ffmpeg_reader_picture(int64_t h, uint8_t *picture, uint8_t *to, int64_t len) {
+    late_t *l = (late_t *)picture;
+    if (l == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    int rc = PION_FFMPEG_E_BAD_ARG;
+    if (to != NULL && len == (int64_t)l->rgba->w * l->rgba->h * 4) {
+        rc = rgba_convert(l->rgba, (const uint8_t *const *)l->frame->data, l->frame->linesize, l->frame->height, to);
+    }
+    av_frame_free(&l->frame); // the decoder may use its memory again
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s != NULL) {
+        reader_t *r = s->obj;
+        if (l->owner == h && r->rgba_made == l->made && r->rgba == NULL && r->sws == NULL) {
+            FFSWAP(rgba_t *, r->rgba, l->rgba);
+        }
+        release(s);
+    }
+    late_free(l);
+    return status_of(rc);
 }
 
 int32_t pion_ffmpeg_reader_hardware(int64_t h) {

@@ -8318,6 +8318,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_av1_test.h"
 #include "pion_ffmpeg_transcode_test.h"
 #include "pion_ffmpeg_why_test.h"
+#include "pion_ffmpeg_rgba_test.h"
 
 static void test_encoders(void) {
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
@@ -8660,6 +8661,12 @@ static const test_t TESTS[] = {
     {test_video_skip_before, "video skip before", 0},
     {test_frame_rate, "frame rate", 0},
     {test_upright, "upright", ONE_THREAD},
+    {test_rgba_exact, "rgba exact", ONE_THREAD},
+    {test_rgba_as_good, "rgba as good", ONE_THREAD},
+    {test_rgba_grey, "rgba grey", ONE_THREAD},
+    {test_rgba_left, "rgba left", ONE_THREAD},
+    {test_rgba_late, "rgba late", ONE_THREAD},
+    {test_rgba_late_change, "rgba late change", ONE_THREAD},
     {test_hdr, "hdr", ONE_THREAD},
     {test_deep_color, "deep color", ONE_THREAD},
     {test_light, "light", ONE_THREAD},

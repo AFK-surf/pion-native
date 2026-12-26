@@ -334,6 +334,13 @@ int64_t pion_ffmpeg_captions(const char *path, int64_t path_len, const uint8_t *
 // sample rate, channels, samples per channel, stream; 0 at the end; or a negative status.
 int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info);
 
+// The same, but with info[5] = 1 a picture is not RGBA yet: `*out` then goes to pion_ffmpeg_reader_picture, exactly once,
+// also after the reader was closed. That spares a copy of each picture.
+int64_t pion_ffmpeg_reader_next_late(int64_t h, uint8_t **out, int64_t *info);
+// Writes `picture` as RGBA to `to`, which has the `len` bytes that reader_next_late returned, and frees it, also with an
+// error.
+int32_t pion_ffmpeg_reader_picture(int64_t h, uint8_t *picture, uint8_t *to, int64_t len);
+
 // Whether the last picture was decoded in hardware (0 / 1).
 int32_t pion_ffmpeg_reader_hardware(int64_t h);
 

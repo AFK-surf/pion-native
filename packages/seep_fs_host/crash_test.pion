@@ -1,12 +1,11 @@
 import "crypto_accel"
 import "dstate_sync"
-import "fs_ops"
 
 ///| What has to hold on the disk of a machine that just came back, before anything is repaired.
-fn expect_honest(net : Net, i : Int) -> Unit {
+fn expect_honest(net : Net, i : Int) -> Bool {
   let node = net.nodes[i]
-  if fs_ops::stat(node.db) is Err(_) { return }
-  let index = must(Index::open(node.db, fn() { true }))
+  if !net.db_exists(i) { return false }
+  let index = must(Index::open(node.db, fn() { true }, open_flags=net.open_flags))
   // Every chunk that was ever acknowledged is there.
   let stages = must(index.query("SELECT b.digest FROM stages s JOIN blobs b ON b.id=s.blob", params()))
   for r in 0..<stages.rows() {
@@ -46,30 +45,33 @@ fn expect_honest(net : Net, i : Int) -> Unit {
     }
   }
   must(index.close())
+  true
 }
 
 fn whole_digest(data : Bytes) -> Bytes { crypto_accel::blake3(data) }
 
 ///| Bring a dead machine back, which may die again while it recovers.
-fn revive(net : Net, i : Int, loss : Loss, again : Int) -> Unit {
+fn revive(net : Net, i : Int, loss : Loss, again : Int) -> Int {
   let node = net.nodes[i]
   let mut left = again
+  let mut checked = 0
   while true {
     net.cut_all()
     if node.host is Some(host) { let _ = host.close() }
     node.host = None
     node.engine = None
     node.fs.crash(loss)
-    expect_honest(net, i)
+    if expect_honest(net, i) { checked = checked + 1 }
     if left > 0 {
       node.fs.stop_at = node.fs.steps + left
       left = 0
     }
     match net.open(i) {
-      Ok(_) => return
+      Ok(_) => return checked
       Err(why) => if !node.fs.dead { panic("cannot open again: " + why) }
     }
   }
+  checked
 }
 
 fn first_tree(a : MemFs) -> Unit {
@@ -99,7 +101,7 @@ fn second_tree(a : MemFs) -> Unit {
 
 ///| Run both devices from nothing to the second tree while the machine `who` dies at a step. Returns
 ///| whether it lived that long.
-fn crash_run(who : Int, first : Bool, stop : Int, loss : Loss, again : Int, swaps : Bool) -> Bool {
+fn crash_run(who : Int, first : Bool, stop : Int, loss : Loss, again : Int, swaps : Bool) -> (Bool, Int) {
   let net = Net::new(2, stop)
   for i in 0..<2 { net.fs(i).swaps = swaps }
   let a = net.fs(0)
@@ -118,14 +120,15 @@ fn crash_run(who : Int, first : Bool, stop : Int, loss : Loss, again : Int, swap
   if !fs.dead && net.links.length() == 0 { let _ = net.link(0, 1) }
   net.settle()
   let died = fs.dead
+  let mut honest_checks = 0
   if died {
-    revive(net, who, loss, again)
+    honest_checks = honest_checks + revive(net, who, loss, again)
     if net.nodes[1 - who].host.is_none() { must(net.open(1 - who)) }
     let _ = net.link(0, 1)
     net.settle()
     // The machine may have died a second time after it had recovered.
     if fs.dead {
-      revive(net, who, loss, 0)
+      honest_checks = honest_checks + revive(net, who, loss, 0)
       let _ = net.link(0, 1)
       net.settle()
     }
@@ -135,26 +138,49 @@ fn crash_run(who : Int, first : Bool, stop : Int, loss : Loss, again : Int, swap
   net.expect_tree(0, goal)
   net.expect_same()
   net.close()
-  died
+  (died, honest_checks)
 }
 
-fn crash_sweep(who : Int, first : Bool, stride : Int, swaps~ : Bool = true) -> Int {
+fn crash_sweep(who : Int, first : Bool, stride : Int, swaps~ : Bool = true) -> (Int, Int) {
   let mut stop = 1
+  let mut honest_checks = 0
   while true {
     let losses = [Loss::Everything, Loss::OnlyBytes, Loss::Random(stop), Loss::Random(stop * 7 + 1)]
     let loss = losses[stop / stride % 4]
-    if !crash_run(who, first, stop, loss, if stop / stride % 3 == 0 { 1 + stop % 9 } else { 0 }, swaps) { return stop }
+    let (died, checked) = crash_run(who, first, stop, loss, if stop / stride % 3 == 0 { 1 + stop % 9 } else { 0 }, swaps)
+    honest_checks = honest_checks + checked
+    if !died { return (stop, honest_checks) }
     stop = stop + stride
   }
-  stop
+  (stop, honest_checks)
 }
 
-test "a sender may die at any step of its first scan" { check(crash_sweep(0, true, 1) > 5, "no steps") }
+test "a sender may die at any step of its first scan" {
+  let (steps, honest_checks) = crash_sweep(0, true, 1)
+  check(steps > 5, "no steps")
+  check(honest_checks > 0, "no honest checks")
+}
 
-test "a receiver may die at any step of the first download" { check(crash_sweep(1, true, 1) > 40, "no steps") }
+test "a receiver may die at any step of the first download" {
+  let (steps, honest_checks) = crash_sweep(1, true, 1)
+  check(steps > 40, "no steps")
+  check(honest_checks > 0, "no honest checks")
+}
 
-test "a sender may die at any step while it announces changes" { check(crash_sweep(0, false, 1) > 3, "no steps") }
+test "a sender may die at any step while it announces changes" {
+  let (steps, honest_checks) = crash_sweep(0, false, 1)
+  check(steps > 3, "no steps")
+  check(honest_checks > 0, "no honest checks")
+}
 
-test "a receiver may die at any step while it follows changes" { check(crash_sweep(1, false, 1) > 30, "no steps") }
+test "a receiver may die at any step while it follows changes" {
+  let (steps, honest_checks) = crash_sweep(1, false, 1)
+  check(steps > 30, "no steps")
+  check(honest_checks > 0, "no honest checks")
+}
 
-test "a receiver may die at any step where files cannot trade places" { check(crash_sweep(1, false, 3, swaps=false) > 30, "no steps") }
+test "a receiver may die at any step where files cannot trade places" {
+  let (steps, honest_checks) = crash_sweep(1, false, 3, swaps=false)
+  check(steps > 30, "no steps")
+  check(honest_checks > 0, "no honest checks")
+}

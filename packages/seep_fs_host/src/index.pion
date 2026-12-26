@@ -116,8 +116,8 @@ fn push_opt(p : sqlite::Params, value : Option[Bytes]) -> sqlite::Params {
 
 fn dot_key(dot : dstate_sync::Dot) -> String { hex(dot.actor_id) + "-" + dot.seq.to_string() }
 
-fn Index::open(path : String, allow_commit : () -> Bool) -> Result[Index, String] {
-  let db = sql_result(sqlite::Db::open(path))?
+fn Index::open(path : String, allow_commit : () -> Bool, open_flags~ : Int = sqlite::default_open_flags()) -> Result[Index, String] {
+  let db = sql_result(sqlite::Db::open_with_flags(path, open_flags))?
   let index = Index::{
     db, stmts: sqlite::StmtCache::new(db), case_insensitive: false, allow_commit, ctx: dstate_sync::DotContext::new(),
     commits: 0, inside: false, sweeping: true,

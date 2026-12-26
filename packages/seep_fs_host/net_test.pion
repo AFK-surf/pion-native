@@ -1,8 +1,10 @@
 import "crypto_accel"
 import "dstate_sync"
 import "fs_ops"
+import "os"
 import "seep"
 import "seep_fs"
+import "sqlite"
 
 fn must[T](result : Result[T, String]) -> T {
   match result {
@@ -57,6 +59,9 @@ fn Random::below(self : Random, n : Int) -> Int {
 struct Node {
   fs : MemFs
   db : String
+  ///| Keeps a `vfs=memdb` database alive across host reopen/close until `Net::close`.
+  mut keeper : Option[sqlite::Db]
+  mut db_opened : Bool
   mut options : Options
   ///| How far the clock of this device is off. The engine counts time that nobody can set.
   mut skew : Int64
@@ -79,6 +84,8 @@ struct Node {
 ///| Devices that keep one folder in step over a virtual network and a virtual clock.
 struct Net {
   dir : String
+  open_flags : Int
+  on_disk : Bool
   domain : seep::AppDomain
   ids : Array[seep::DeviceIdentity]
   roster : seep::SignedRoster
@@ -108,7 +115,22 @@ fn scratch_dir() -> String {
   path
 }
 
-fn Net::new(count : Int, seed : Int) -> Net {
+fn memdb_available() -> Bool {
+  // No leading `/`: private anonymous memdb so probing never touches global memdb_g.apMemStore or disk.
+  match sqlite::Db::open_with_flags("file:seep-memdb-probe?vfs=memdb", sqlite::default_open_flags() | sqlite::OPEN_URI) {
+    Ok(db) => {
+      let _ = db.close()
+      true
+    }
+    Err(_) => false
+  }
+}
+
+fn Net::new(count : Int, seed : Int) -> Net { Net::create(count, seed, !memdb_available()) }
+
+fn Net::new_on_disk(count : Int, seed : Int) -> Net { Net::create(count, seed, true) }
+
+fn Net::create(count : Int, seed : Int, on_disk : Bool) -> Net {
   let domain = seep_ok(seep::AppDomain::new(seep::SeepAppProfile::{
     app_id: "seep-fs-host-tests", major_version: 1, invite_prefix: "SFST", legacy_invite_prefixes: [],
   }))
@@ -119,15 +141,19 @@ fn Net::new(count : Int, seed : Int) -> Net {
   for i in 1..<count {
     let _ = seep_ok(roster.sign_admit(ids[0], ids[i].device_card(), noise(32, 4000 + i), key, noise(32, 5000 + i), noise(32, 6000 + i)))
   }
+  let dir = if on_disk { scratch_dir() } else { "" }
+  let tag = if on_disk { "" } else { hex(must(fs_result(fs_ops::random_bytes(12)))) }
+  let open_flags = if on_disk { sqlite::default_open_flags() } else { sqlite::default_open_flags() | sqlite::OPEN_URI }
   let net = Net::{
-    dir: scratch_dir(), domain, ids, roster, nodes: [], links: Map::new(), wire: Map::new(), chunk_bytes: 0L, wire_bytes: 0L, burst: 6,
+    dir, open_flags, on_disk, domain, ids, roster, nodes: [], links: Map::new(), wire: Map::new(), chunk_bytes: 0L, wire_bytes: 0L, burst: 6,
     now: start_ms, next_stream: 1, redial: [], random: Random::new(seed),
   }
   for i in 0..<count {
     let fs = MemFs::new()
     fs.watching = true
+    let db = if on_disk { net.dir + "/" + i.to_string() + ".db" } else { "file:/seep-fs-host-" + tag + "-" + i.to_string() + "?vfs=memdb" }
     net.nodes.push(Node::{
-      fs, db: net.dir + "/" + i.to_string() + ".db", options: Options::default(), skew: 0L, host: None, engine: None,
+      fs, db, keeper: None, db_opened: false, options: Options::default(), skew: 0L, host: None, engine: None,
       caught_up: false, faults: [], wanted: 0, asked_for: [], announced: 0,
       jumbled: false, copy_turns: 0, late: [],
     })
@@ -145,13 +171,32 @@ fn Net::engine(self : Net, i : Int) -> seep::SeepEngine { present(self.nodes[i].
 
 fn Net::actor(self : Net, i : Int) -> Bytes { self.ids[i].device_card().actor_id() }
 
+fn Net::open_db(self : Net, i : Int) -> sqlite::Db {
+  must(sql_result(sqlite::Db::open_with_flags(self.nodes[i].db, self.open_flags)))
+}
+
+fn Net::db_exists(self : Net, i : Int) -> Bool {
+  if self.on_disk { fs_ops::stat(self.nodes[i].db) is Ok(_) } else { self.nodes[i].db_opened }
+}
+
 fn Net::open(self : Net, i : Int) -> Result[Unit, String] {
   let node = self.nodes[i]
   let fs = node.fs
   let vfs : dyn Vfs = fs
-  let host = Host::open_on(vfs, "", node.db, self.actor(i), node.options, self.now + node.skew, None, fn() { fs.step() is Ok(_) })?
+  if !self.on_disk && node.keeper.is_none() {
+    node.keeper = Some(self.open_db(i))
+    node.db_opened = true
+  }
+  let host = Host::open_on(vfs, "", node.db, self.actor(i), node.options, self.now + node.skew, None, fn() { fs.step() is Ok(_) }, open_flags=self.open_flags)?
+  let restored = match host.restore() {
+    Ok(store) => store
+    Err(e) => {
+      let _ = host.close()
+      return Err(e)
+    }
+  }
   let engine = seep_ok(seep::SeepEngine::new_with_epoch(self.domain, self.ids[i], self.roster, self.roster.epoch_id(),
-    seep_ok(self.roster.open_epoch(self.ids[i])), host.restore()?))
+    seep_ok(self.roster.open_epoch(self.ids[i])), restored))
   node.host = Some(host)
   node.engine = Some(engine)
   node.caught_up = false
@@ -193,7 +238,13 @@ fn Net::reopen(self : Net, i : Int) -> Unit {
 
 fn Net::close(self : Net) -> Unit {
   for i in 0..<self.nodes.length() { self.shut(i) }
-  must(fs_result(fs_ops::remove(self.dir, true)))
+  for i in 0..<self.nodes.length() {
+    if self.nodes[i].keeper is Some(keeper) {
+      must(sql_result(keeper.close()))
+      self.nodes[i].keeper = None
+    }
+  }
+  if self.on_disk { must(fs_result(fs_ops::remove(self.dir, true))) }
 }
 
 fn Net::link(self : Net, a : Int, b : Int) -> Int {
@@ -438,5 +489,55 @@ fn event_name(event : seep::SeepEvent) -> String {
     ChunkRead(_, _) => "ChunkRead"
     LocalChunksResolved(_, _) => "LocalChunksResolved"
     _ => "event"
+  }
+}
+
+test "memdb nodes keep synchronous=FULL across reopen and release on close" {
+  let has_memdb = memdb_available()
+  let net = Net::new(1, 900)
+  let uri = net.nodes[0].db
+  let flags = net.open_flags
+  net.start()
+  if !has_memdb {
+    check(!os::is_windows(), "bundled Windows SQLite must support vfs=memdb")
+    check(net.on_disk && net.dir != "", "fallback net did not use a disk directory")
+  } else {
+    check(!net.on_disk && net.dir == "", "memdb net created a disk directory")
+    check(net.db_exists(0), "memdb node did not record db_opened")
+  }
+  check(must(sql_result(net.host(0).index.db.pragma_int("synchronous"))) == 2L, "synchronous is not FULL")
+  must(net.host(0).index.transaction(fn() { net.host(0).index.set_int_setting("marker", 42L) }))
+  net.reopen(0)
+  check(must(sql_result(net.host(0).index.db.pragma_int("synchronous"))) == 2L, "synchronous is not FULL after reopen")
+  check(must(net.host(0).index.int_setting("marker")) == 42L, "index lost data across reopen")
+  net.close()
+  if has_memdb {
+    let fresh = must(sql_result(sqlite::Db::open_with_flags(uri, flags)))
+    let stmts = sqlite::StmtCache::new(fresh)
+    let tables = must(sql_result(stmts.query_all_binary("SELECT count(*) FROM sqlite_master", params())))
+    check(first_int(tables, 0) == Some(0L), "memdb was not released after close")
+    must(sql_result(stmts.close()))
+    must(sql_result(fresh.close()))
+
+    let fail_net = Net::new(1, 901)
+    let fail_uri = fail_net.nodes[0].db
+    let fail_flags = fail_net.open_flags
+    fail_net.start()
+    must(fail_net.host(0).index.transaction(fn() {
+      fail_net.host(0).index.exec(
+        "INSERT INTO versions VALUES ('k','k',X'000102030405060708090A0B0C0D0E0F',1,NULL,X'FF',0)",
+        params(),
+      )
+    }))
+    fail_net.shut(0)
+    check(fail_net.open(0) is Err(_), "corrupt versions.data should fail restore")
+    check(fail_net.nodes[0].host.is_none(), "failed open left host attached")
+    fail_net.close()
+    let fresh2 = must(sql_result(sqlite::Db::open_with_flags(fail_uri, fail_flags)))
+    let stmts2 = sqlite::StmtCache::new(fresh2)
+    let tables2 = must(sql_result(stmts2.query_all_binary("SELECT count(*) FROM sqlite_master", params())))
+    check(first_int(tables2, 0) == Some(0L), "memdb was not released after failed restore")
+    must(sql_result(stmts2.close()))
+    must(sql_result(fresh2.close()))
   }
 }

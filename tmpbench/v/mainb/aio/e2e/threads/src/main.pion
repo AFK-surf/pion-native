@@ -1,0 +1,994 @@
+///| One program, every implementation of `aio` (tests have no `World`, so this runs as a program): a service with a task
+///| for each client, the same service in one batch, a file summed by eight tasks and by a batch, then cancel, close,
+///| groups, a thread outside of the Io that wakes a task late, and shutdown from the inside. None of the functions
+///| below asks what it runs on; where an implementation cannot run things side by side, it has to say so.
+///| An implementation that the system refuses is named and left out, unless PION_AIO_REQUIRE_URING=1.
+///|
+///|   pionc run packages/aio/e2e/threads
+
+import "aio"
+import "fs_ops"
+
+let CLIENTS : Int = 24
+
+let ROUNDS : Int = 20
+
+let FILE_SIZE : Int = 3000017
+
+fn must[T](r : Result[T, aio::IoError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn expect(cond : Bool, what : String) -> Unit {
+  if !cond {
+    panic(what)
+  }
+}
+
+fn refused[T](r : Result[T, aio::IoError], want : aio::IoError, what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": expected " + want.message())
+    Err(e) => expect(e == want, what + ": expected " + want.message() + ", got " + e.message())
+  }
+}
+
+fn serve(io : aio::Io, l : aio::Listener) -> aio::IoError {
+  io.group(fn(g) {
+    let why = accept_loop(io, l, g)
+    io.cancel_group(g)
+    why
+  })
+}
+
+fn accept_loop(io : aio::Io, l : aio::Listener, g : Option[Scope]) -> aio::IoError {
+  while true {
+    match io.accept(l) {
+      Ok(c) => {
+        let _ = io.concurrent(g, fn() { echo(io, c) })
+      }
+      Err(e) => {
+        if !e.busy() || io.sleep(50L) is Err(_) {
+          return e
+        }
+      }
+    }
+  }
+  aio::IoError::Closed
+}
+
+fn echo(io : aio::Io, c : aio::Conn) -> Unit {
+  let buf = Bytes::new(4096)
+  while io.recv(c, buf) is Ok(n) && n > 0 {
+    if io.send(c, buf, len=n) is Err(_) {
+      break
+    }
+  }
+}
+
+/// Serves `clients` clients, then returns.
+fn serve_batch(io : aio::Io, l : aio::Listener, clients : Int, all : Bool) -> Result[Unit, aio::IoError] {
+  // receive and send at once, for a standing one
+  let b = io.batch(ops=if all { 2 * clients + 1 } else { clients + 1 })?
+  let why = echo_loop(io, b, l, clients, all)
+  b.close()
+  why
+}
+
+fn echo_loop(io : aio::Io, b : aio::Batch, l : aio::Listener, clients : Int, all : Bool) -> Result[Unit, aio::IoError] {
+  let mut left = clients
+  let _ = b.accept(l)?
+  while b.pending() > 0 {
+    for d in b.wait()? {
+      match d.event {
+        aio::Event::Accepted(_, r) => {
+          let c = r?
+          let _ = if all { b.recv_all(c)? } else { b.recv(c, b.buf()?)? }
+          left = left - 1
+          if left > 0 {
+            let _ = b.accept(l)?
+          }
+        }
+        aio::Event::Received(c, buf, r) => {
+          let n = r?
+          if n == 0 {
+            b.free(move buf)
+          } else {
+            let _ = b.send(c, move buf, len=n)?
+          }
+        }
+        aio::Event::Sent(c, buf, r) => {
+          r?
+          if all {
+            b.free(move buf)
+          } else {
+            let _ = b.recv(c, move buf)?
+          }
+        }
+        _ => return Err(aio::IoError::Invalid)
+      }
+    }
+  }
+  Ok(())
+}
+
+fn fill(b : Bytes, seed : Int) -> Unit {
+  for i in 0..<b.length() {
+    b[i] = ((seed * 31 + i * 7 + i / 251) & 0xFF).to_byte()
+  }
+}
+
+/// One client: messages of growing size, each has to come back as it was. How many did.
+fn client(io : aio::Io, port : Int, id : Int) -> Result[Int, aio::IoError] {
+  let c = io.connect("127.0.0.1", port, timeout_ms=20000L)?
+  let mut good = 0
+  for round in 0..<ROUNDS {
+    let out = Bytes::new(1 + round * round * 40)
+    fill(out, id * 100 + round)
+    let back = Bytes::new(out.length())
+    io.send(c, out)?
+    let mut got = 0
+    while got < back.length() {
+      let n = io.recv(c, back, from=got, timeout_ms=20000L)?
+      if n == 0 {
+        return Err(aio::IoError::Closed)
+      }
+      got = got + n
+    }
+    if back == out {
+      good = good + 1
+    }
+  }
+  io.close(c)
+  Ok(good)
+}
+
+fn run_clients(io : aio::Io, port : Int) -> Int {
+  io.group(fn(g) {
+    let all = []
+    for id in 0..<CLIENTS {
+      all.push(must(io.concurrent(g, fn() { client(io, port, id) }), "client task"))
+    }
+    let mut good = 0
+    for f in all {
+      good = good + must(io.wait(f), "client")
+    }
+    good
+  })
+}
+
+fn sum_file(io : aio::Io, f : aio::File, size : Int64) -> Result[Int64, aio::IoError] {
+  io.group(fn(g) {
+    let parts = []
+    for i in 0L..<8L {
+      parts.push(io.async(g, fn() { sum_part(io, f, size * i / 8L, size * (i + 1L) / 8L) }))
+    }
+    let mut sum = 0L
+    for p in parts {
+      sum = sum + io.wait(p)?
+    }
+    Ok(sum)
+  })
+}
+
+fn sum_part(io : aio::Io, f : aio::File, from : Int64, end : Int64) -> Result[Int64, aio::IoError] {
+  let buf = Bytes::new(65536)
+  let mut at = from
+  let mut sum = 0L
+  while at < end {
+    let left = end - at
+    let n = io.read_at(f, at, buf, len=if left < 65536L { left.to_int() } else { 65536 })?
+    if n == 0 {
+      break
+    }
+    for i in 0..<n {
+      sum = sum + buf[i].to_int().to_int64()
+    }
+    at = at + n.to_int64()
+  }
+  Ok(sum)
+}
+
+fn sum_batch(io : aio::Io, f : aio::File, size : Int64) -> Result[Int64, aio::IoError] {
+  let b = io.batch(ops=8, buf_size=16384)?
+  let into = Bytes::new(16384)
+  let mut at = 0L
+  let mut sum = 0L
+  while at < size || b.pending() > 0 {
+    while at < size && b.pending() < 8 {
+      let _ = b.read_at(f, at, b.buf()?)?
+      at = at + 16384L
+    }
+    for d in b.wait()? {
+      match d.event {
+        aio::Event::Read(_, _, buf, r) => {
+          let n = r?
+          b.copy_out(buf, n, into)?
+          b.free(move buf)
+          for i in 0..<n {
+            sum = sum + into[i].to_int().to_int64()
+          }
+        }
+        _ => return Err(aio::IoError::Invalid)
+      }
+    }
+  }
+  b.close()
+  Ok(sum)
+}
+
+fn files(io : aio::Io, path : String) -> Unit {
+  let data = Bytes::new(FILE_SIZE)
+  fill(data, 5)
+  let mut want = 0L
+  for i in 0..<FILE_SIZE {
+    want = want + data[i].to_int().to_int64()
+  }
+  let old = must(io.open_file(path, write=true), "open " + path)
+  must(io.write_at(old, FILE_SIZE.to_int64(), "longer".to_bytes()), "write behind it")
+  let f = must(io.open_file(path, write=true, truncate=true), "open anew")
+  must(io.write_at(f, 0L, data), "write")
+  must(io.sync(f), "sync")
+  let size = must(io.size(f), "size")
+  expect(size == FILE_SIZE.to_int64(), "size of the file")
+  expect(must(sum_file(io, f, size), "sum") == want, "sum by tasks")
+  expect(must(sum_batch(io, f, size), "sum in a batch") == want, "sum by a batch")
+  io.close_file(f)
+  refused(io.size(f), aio::IoError::Closed, "closed file")
+  // Past the page cache with a buffer that lies wherever Pion put it. Not every file system can.
+  match io.open_file(path, write=true, direct=true) {
+    Ok(d) => {
+      let back = Bytes::new(4096)
+      expect(must(io.read_at(d, 0L, back), "read past the cache") == 4096, "all of it")
+      expect(back.slice(0, 4096) == data.slice(0, 4096), "the same bytes")
+      must(io.write_at(d, 0L, back), "write past the cache")
+    }
+    Err(e) => expect(e is aio::IoError::Os(22), "direct: " + e.message())
+  }
+  expect(must(io.blocking(fn() { 7 }), "blocking") == 7, "blocking gives what it returned")
+}
+
+/// Whether the peer of `there` closes, or has.
+fn gone(io : aio::Io, there : aio::Conn) -> Bool {
+  io.recv(there, Bytes::new(1), timeout_ms=20000L) is Ok(0)
+}
+
+/// Whether it is open still.
+fn here(io : aio::Io, there : aio::Conn) -> Bool {
+  io.recv(there, Bytes::new(1), timeout_ms=0L) is Err(aio::IoError::TimedOut)
+}
+
+fn leave(io : aio::Io, c : aio::Conn) -> Result[Int, aio::IoError] {
+  io.send(c, "x".to_bytes())?
+  let _ = io.recv(c, Bytes::new(1), timeout_ms=0L)?
+  Ok(1)
+}
+
+fn fails(io : aio::Io, l : aio::Listener, port : Int) -> aio::Conn {
+  let (mine, there) = pair(io, l, port)
+  refused(leave(io, mine), aio::IoError::TimedOut, "nothing came")
+  expect(must(io.recv(there, Bytes::new(1), timeout_ms=20000L), "x") == 1, "what was sent")
+  expect(here(io, there), "open while a variable has it")
+  let _ = io.recv(mine, Bytes::new(1), timeout_ms=0L)
+  there
+}
+
+fn hand_over(io : aio::Io, b : aio::Batch, l : aio::Listener) -> Result[aio::Conn, aio::IoError] {
+  let (mine, there) = pair(io, l, io.port(l)?)
+  let _ = b.recv(mine, b.buf()?)?
+  Ok(there)
+}
+
+fn take(b : aio::Batch) -> Result[Unit, aio::IoError] {
+  for d in b.wait(timeout_ms=20000L)? {
+    match d.event {
+      aio::Event::Received(_, buf, r) => {
+        let _ = r?
+        b.free(move buf)
+      }
+      _ => return Err(aio::IoError::Invalid)
+    }
+  }
+  Ok(())
+}
+
+/// Only a task has the other end when this returns, and that waits for two bytes, one in each call.
+fn lent(io : aio::Io, l : aio::Listener, port : Int, g : Option[Scope], started : Channel[Unit]) -> aio::Conn {
+  let (mine, there) = pair(io, l, port)
+  let _ = must(
+    io.concurrent(
+      g,
+      fn() {
+        let _ = started.send(())
+        for _ in 0..<2 {
+          match io.recv(mine, Bytes::new(1)) {
+            Ok(n) => expect(n == 1, "a byte for the last one")
+            Err(e) => {
+              expect(e == aio::IoError::Canceled, "the last one hears: " + e.message())
+              break
+            }
+          }
+        }
+      },
+    ),
+    "task",
+  )
+  there
+}
+
+/// Connections, listeners and files close when nobody has them any more. The peer tells.
+fn unheld(io : aio::Io, side_by_side : Bool) -> Unit {
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  let port = must(io.port(l), "port")
+  // An error on the way out.
+  expect(gone(io, fails(io, l, port)), "closed behind an error")
+  // The last one is an operation of a batch.
+  let b = must(io.batch(ops=2), "batch")
+  let there = must(hand_over(io, b, l), "hand over")
+  expect(here(io, there), "open while a batch works on it")
+  must(io.send(there, "y".to_bytes()), "send")
+  must(take(b), "take")
+  expect(gone(io, there), "closed behind its last event")
+  let there = must(hand_over(io, b, l), "hand over")
+  b.close()
+  expect(gone(io, there), "closed with the batch")
+  if side_by_side {
+    // Tasks on threads of their own have it last, in any order, many times.
+    for _ in 0..<50 {
+      let theirs = io.group(fn(g) {
+        let (mine, there) = pair(io, l, port)
+        for _ in 0..<4 {
+          let _ = must(io.concurrent(g, fn() { io.send(mine, "z".to_bytes()) }), "task")
+        }
+        there
+      })
+      let mut n = 0
+      while io.recv(theirs, Bytes::new(8), timeout_ms=20000L) is Ok(k) && k > 0 {
+        n = n + k
+      }
+      expect(n == 4, "all four, then the end")
+    }
+    // Whoever opened it lets go while the only one left waits in a call: it stays open for that one.
+    for _ in 0..<50 {
+      io.group(fn(g) {
+        let started : Channel[Unit] = Channel::new(1)
+        let there = lent(io, l, port, g, started)
+        let _ = started.recv()
+        expect(here(io, there), "open while a task waits on it")
+        must(io.send(there, "ab".to_bytes()), "send to the last one")
+        expect(gone(io, there), "closed behind the last one")
+      })
+    }
+    // A task that is forgotten keeps it open, until it is canceled.
+    let there = io.group(fn(g) {
+      let started : Channel[Unit] = Channel::new(1)
+      let there = lent(io, l, port, g, started)
+      let _ = started.recv()
+      expect(io.recv(there, Bytes::new(1), timeout_ms=50L) is Err(aio::IoError::TimedOut), "open while a task is forgotten")
+      io.cancel_group(g)
+      there
+    })
+    expect(gone(io, there), "closed with the group")
+  }
+}
+
+/// Everything that needs tasks side by side.
+fn tasks(io : aio::Io, w : World) -> Unit {
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  let port = must(io.port(l), "port")
+  let good = io.group(fn(g) {
+    let server = must(io.concurrent(g, fn() { serve(io, l) }), "server task")
+    let good = run_clients(io, port)
+    io.close_listener(l)
+    expect(io.wait(server) == aio::IoError::Closed, "the server ends with its listener")
+    good
+  })
+  expect(good == CLIENTS * ROUNDS, "echo by tasks: " + good.to_string())
+
+  for all in [false, true] {
+    let l = must(io.listen("127.0.0.1", 0), "listen")
+    let port = must(io.port(l), "port")
+    let good = io.group(fn(g) {
+      let server = must(io.concurrent(g, fn() { serve_batch(io, l, CLIENTS, all) }), "server task")
+      let good = run_clients(io, port)
+      must(io.wait(server), "batch server")
+      good
+    })
+    expect(good == CLIENTS * ROUNDS, "echo by a batch: " + good.to_string())
+    io.close_listener(l)
+  }
+
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  let port = must(io.port(l), "port")
+  // A canceled task ends with `Canceled`, once; the group goes on, and so does the listener.
+  io.group(fn(g) {
+    let f = must(io.concurrent(g, fn() { (io.accept(l), io.check()) }), "accept task")
+    let (first, second) = io.cancel(f)
+    refused(first, aio::IoError::Canceled, "canceled accept")
+    must(second, "a cancel is reported once")
+    let f = must(io.concurrent(g, fn() { io.sleep(3600000L) }), "sleep task")
+    io.cancel_group(g)
+    refused(io.wait(f), aio::IoError::Canceled, "canceled group")
+    expect(io.wait(io.async(g, fn() { 5 })) == 5, "the group can be used again")
+  })
+
+  // Closing ends the call that waits on the handle, in another task.
+  let (here, there) = pair(io, l, port)
+  io.group(fn(g) {
+    let started : Channel[Unit] = Channel::new(1)
+    let f = must(
+      io.concurrent(
+        g,
+        fn() {
+          let _ = started.send(())
+          io.recv(there, Bytes::new(16))
+        },
+      ),
+      "recv task",
+    )
+    let _ = started.recv()
+    io.close(there)
+    refused(io.wait(f), aio::IoError::Closed, "closed under a recv")
+  })
+  expect(must(io.recv(here, Bytes::new(16), timeout_ms=20000L), "peer") == 0, "the peer sees the end")
+  io.close(here)
+
+  // What a task waits for may come from a thread that is not of this Io, long after everyone here has gone to sleep:
+  // `wait` has no way to know, and must not call it a deadlock.
+  let gift : Channel[Int] = Channel::new(1)
+  let asleep : Channel[Unit] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = asleep.recv()
+      let _ = gift.send(42)
+    })
+    io.group(fn(g) {
+      let f = must(
+        io.concurrent(
+          g,
+          fn() {
+            let _ = asleep.send(())
+            gift.recv()
+          },
+        ),
+        "waiting task",
+      )
+      expect(io.wait(f) == Some(42), "woken from outside")
+    })
+  })
+
+  // A task cannot wait for itself.
+  let stuck = io.group(fn(g) {
+    io.wait(must(io.concurrent(g, fn() { io.shutdown() }), "task"))
+  })
+  refused(stuck, aio::IoError::Stuck, "shutdown from a task")
+  must(io.check(), "a refused shutdown changes nothing")
+  io.close_listener(l)
+}
+
+/// `Io::all`, also with more items than tasks, and where nothing runs side by side.
+fn everyone(w : World, backend : aio::Backend) -> Unit {
+  let io = must(aio::Io::open(w, backend~, tasks=3), "open for all")
+  let items = []
+  for i in 0..<20 {
+    items.push(i)
+  }
+  let got = must(io.all(items, fn(i) { io.sleep((i % 3).to_int64())?; Ok(i * i) }), "all")
+  expect(got.length() == 20, "one result for each")
+  for i in 0..<20 {
+    expect(got[i] == i * i, "in the order of the items")
+  }
+  expect(must(io.all([], fn(i : Int) { Ok(i) }), "none").is_empty(), "nothing to do")
+  // The first error stops those that wait, and those behind them never start.
+  let ran = AtomicInt::new(0)
+  let t = clock_monotonic_us()
+  let r = io.all(
+    items,
+    fn(i) {
+      ran.fetch_add(1)
+      if i == 0 {
+        Err(aio::IoError::Os(2))
+      } else {
+        io.sleep(3600000L)
+      }
+    },
+  )
+  refused(r, aio::IoError::Os(2), "the first error")
+  expect(ran.load() <= 4, "no new ones after an error")
+  expect(clock_monotonic_us() - t < 20000000L, "nobody waited to the end")
+  // All of them have ended, and `io` goes on.
+  must(io.all([1, 2, 3], fn(_i) { io.check() }), "after an error")
+  if backend != aio::Backend::Single {
+    // Whoever is canceled while it waits for its own ones stops them, too.
+    io.group(fn(g) {
+      let f = must(io.concurrent(g, fn() { io.all([1, 2], fn(_i) { io.sleep(3600000L) }) is Err(aio::IoError::Canceled) }), "outer")
+      expect(io.cancel(f), "canceled from outside")
+    })
+  }
+  must(io.shutdown(), "shutdown after all")
+  refused(io.all([], fn(i : Int) { Ok(i) }), aio::IoError::Closed, "all of nothing after shutdown")
+}
+
+/// Both ends of one connection, made in one batch: that works on one thread too.
+fn pair(io : aio::Io, l : aio::Listener, port : Int) -> (aio::Conn, aio::Conn) {
+  let b = must(io.batch(ops=2), "batch")
+  let _ = must(b.accept(l), "accept")
+  let _ = must(b.connect("127.0.0.1", port), "connect")
+  let mut here : Option[aio::Conn] = None
+  let mut there : Option[aio::Conn] = None
+  while b.pending() > 0 {
+    for d in must(b.wait(timeout_ms=20000L), "wait") {
+      match d.event {
+        aio::Event::Accepted(_, Ok(c)) => there = Some(c)
+        aio::Event::Connected(Ok(c)) => here = Some(c)
+        _ => panic("no connection")
+      }
+    }
+  }
+  b.close()
+  match (here, there) {
+    (Some(a), Some(z)) => (a, z)
+    _ => panic("no connection")
+  }
+}
+
+/// What a single thread can do: a server and its client in one batch.
+fn alone(io : aio::Io) -> Unit {
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  let (here, there) = pair(io, l, must(io.port(l), "port"))
+  let b = must(io.batch(ops=2, buf_size=100000), "batch")
+  let data = Bytes::new(100000)
+  fill(data, 3)
+  let buf = must(b.buf(), "buf")
+  must(b.copy_in(buf, data), "copy")
+  let _ = must(b.send(here, move buf), "send")
+  let _ = must(b.recv(there, must(b.buf(), "buf")), "recv")
+  let got = Bytes::new(100000)
+  let mut n = 0
+  while n < got.length() {
+    for d in must(b.wait(timeout_ms=20000L), "wait") {
+      match d.event {
+        aio::Event::Received(c, buf, Ok(k)) => {
+          expect(k > 0, "the peer is there")
+          must(b.copy_out(buf, k, got, to=n), "copy")
+          n = n + k
+          if n < got.length() {
+            let _ = must(b.recv(c, move buf), "recv")
+          } else {
+            b.free(move buf)
+          }
+        }
+        aio::Event::Sent(_, buf, Ok(_)) => b.free(move buf)
+        _ => panic("lost")
+      }
+    }
+  }
+  expect(got == data, "one batch, both ends")
+  // Again, with one standing receive and a send that waits for it in the same thread.
+  let _ = must(b.recv_all(there), "recv_all")
+  let mut n = 0
+  let mut over = false
+  let buf = must(b.buf(), "buf")
+  must(b.copy_in(buf, data, len=70000), "copy")
+  let _ = must(b.send(here, move buf, len=70000), "send")
+  // The end may be told before the send is.
+  while !over || b.pending() > 0 {
+    for d in must(b.wait(timeout_ms=20000L), "wait") {
+      match d.event {
+        aio::Event::Received(_, buf, Ok(k)) if k > 0 => {
+          must(b.copy_out(buf, k, got, to=n), "copy")
+          n = n + k
+          b.free(move buf)
+          if n == 70000 {
+            io.close(here)
+          }
+        }
+        aio::Event::Received(_, _, Ok(_)) => over = true
+        aio::Event::Sent(_, buf, Ok(_)) => b.free(move buf)
+        _ => panic("lost")
+      }
+    }
+  }
+  expect(n == 70000 && got == data, "one standing receive, to the end of the peer")
+  b.close()
+  io.close(here)
+  io.close(there)
+  io.close_listener(l)
+}
+
+/// A buffer given to the wrong batch is refused there, and back in its own.
+fn mixed_up(io : aio::Io) -> Unit {
+  let one = must(io.batch(ops=1, buf_size=8), "batch")
+  let two = must(io.batch(ops=1, buf_size=8), "batch")
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  let c = must(io.connect("127.0.0.1", must(io.port(l), "port")), "connect")
+  let buf = must(one.buf(), "buf")
+  refused(two.recv(c, move buf), aio::IoError::StaleBuffer, "a buffer of another batch")
+  let buf = must(one.buf(), "the buffer is back")
+  two.free(move buf)
+  let buf = must(one.buf(), "and again")
+  one.free(move buf)
+  one.close()
+  two.close()
+  io.close(c)
+  io.close_listener(l)
+}
+
+/// Run where the system lets no thread start (scripts/ci-tests.sh): `concurrent` says so, `async` works all the same.
+fn no_threads(w : World) -> Unit {
+  let io = must(aio::Io::open(w), "open")
+  for _ in 0..<100 {
+    let n = io.group(fn(g) {
+      match io.concurrent(g, fn() { 1 }) {
+        Ok(_) => panic("a thread started")
+        Err(e) => expect(e == aio::IoError::Os(11) && e.busy(), "no thread: " + e.message())
+      }
+      io.wait(io.async(g, fn() { 20 })) + io.cancel(io.async(g, fn() { 22 }))
+    })
+    expect(n == 42, "async runs at once")
+  }
+  must(io.shutdown(), "shutdown")
+  io_println(w, "no threads: ok")
+}
+
+/// The service against clients that a test wrote down.
+fn faked(w : World) -> Unit {
+  let f = aio::Fake::new(w~)
+  let io = f.io()
+  let good = f.conn([aio::Feed::Data("he".to_bytes()), aio::Feed::Data("llo".to_bytes())])
+  let lost = f.conn([aio::Feed::Data("abc".to_bytes()), aio::Feed::Fails(aio::IoError::Os(104))])
+  let silent = f.conn([aio::Feed::Hangs])
+  let l = f.listener([Ok(good), Err(aio::IoError::Os(24)), Ok(lost), Ok(silent)])
+  expect(serve(io, l) == aio::IoError::Closed, "ends with the listener, though one client never speaks")
+  for c in [good, lost, silent] {
+    expect(!f.is_open(c), "every connection is closed")
+  }
+  must(io.shutdown(), "shutdown")
+}
+
+fn os[T](r : Result[T, aio::IoError], code : Int, what : String) -> Unit {
+  match r {
+    Err(aio::IoError::Os(n)) if n == code => ()
+    Err(e) => panic(what + ": " + e.message())
+    Ok(_) => panic(what + ": it went well")
+  }
+}
+
+// Delete, rename, make, list, look at.
+fn names(io : aio::Io, dir : String) -> Unit {
+  must(io.create_dir(dir), "create_dir")
+  os(io.create_dir(dir), 17, "create_dir twice")
+  os(io.create_dir(dir + "/a/b"), 2, "create_dir without a parent")
+  must(io.create_dir_path(dir + "/a//b/ü"), "create_dir_path")
+  must(io.create_dir_path(dir + "/a/b/ü/"), "create_dir_path again")
+  let f = must(io.open_file(dir + "/one", write=true), "one")
+  must(io.write_at(f, 0L, "12345".to_bytes()), "write one")
+  let st = must(io.stat(f), "stat")
+  expect(st.kind == aio::Kind::Plain && st.size == 5L && st.modified > 1700000000000000000L, "what a file is")
+  expect(must(io.stat_file(dir + "/one"), "stat_file") == must(io.stat(f), "stat again"), "the same by name")
+  expect(must(io.stat_file(dir + "/a"), "stat a").kind == aio::Kind::Directory, "a directory")
+  os(io.stat_file(dir + "/none"), 2, "stat_file of nothing")
+  os(io.create_dir_path(dir + "/one/x"), 20, "a file on the way")
+  os(io.delete_file(dir + "/a"), 21, "delete_file of a directory")
+  os(io.delete_dir(dir + "/a"), 39, "delete_dir with something in it")
+  os(io.delete_dir(dir + "/one"), 20, "delete_dir of a file")
+  os(io.delete_file(dir + "/none"), 2, "delete_file of nothing")
+  let all = must(io.list_dir(dir), "list_dir")
+  expect(all.length() == 2, "two names")
+  for e in all {
+    expect(
+      e == aio::DirEntry::{ name: "a", kind: aio::Kind::Directory } || e == aio::DirEntry::{ name: "one", kind: aio::Kind::Plain },
+      "what is listed: " + e.name,
+    )
+  }
+  expect(must(io.list_dir(dir + "/a/b"), "list b")[0].name == "ü", "a name that is not ASCII")
+  expect(must(io.list_dir(dir + "/a/b/ü"), "list ü").length() == 0, "an empty directory")
+  os(io.list_dir(dir + "/one"), 20, "list_dir of a file")
+  os(io.list_dir(dir + "/none"), 2, "list_dir of nothing")
+  // Over one that is there and open.
+  let old = must(io.open_file(dir + "/two", write=true), "two")
+  io.close_file(old)
+  io.close_file(f)
+  must(io.rename(dir + "/one", dir + "/two"), "rename")
+  os(io.stat_file(dir + "/one"), 2, "the old name")
+  expect(must(io.stat_file(dir + "/two"), "the new name").size == 5L, "the new name")
+  os(io.rename(dir + "/one", dir + "/two"), 2, "rename of nothing")
+  refused(io.rename(dir + "/two", ""), aio::IoError::Invalid, "rename to nothing")
+  refused(io.delete_file("a\u{0}b"), aio::IoError::Invalid, "a zero in a name")
+  // Thousands, which a system gives in pieces.
+  for i in 0..<3000 {
+    io.close_file(must(io.open_file(dir + "/a/a-name-of-some-length-" + i.to_string(), write=true), "many"))
+  }
+  let many = must(io.list_dir(dir + "/a"), "list many")
+  expect(many.length() == 3001, "3001 names")
+  for e in many {
+    if e.kind == aio::Kind::Plain {
+      must(io.delete_file(dir + "/a/" + e.name), "delete many")
+    }
+  }
+  must(io.delete_file(dir + "/two"), "delete two")
+  for d in ["/a/b/ü", "/a/b", "/a", ""] {
+    must(io.delete_dir(dir + d), "delete_dir" + d)
+  }
+}
+
+// Addresses, half a close, datagrams.
+fn network(io : aio::Io) -> Unit {
+  let four = must(aio::Address::parse("127.0.0.1", 80), "parse")
+  expect(four.to_string() == "127.0.0.1:80" && !four.is_ipv6(), four.to_string())
+  let six = must(aio::Address::parse("2001:DB8:0:0::1", 65535), "parse six")
+  expect(six.to_string() == "[2001:db8::1]:65535" && six.is_ipv6(), six.to_string())
+  expect(must(aio::Address::parse("::ffff:127.0.0.1", 80), "mapped") == four, "the same address")
+  refused(aio::Address::parse("localhost", 80), aio::IoError::Invalid, "a name is no address")
+  refused(aio::Address::parse("127.0.0.1", 65536), aio::IoError::Invalid, "no port")
+  expect(must(io.lookup("127.0.0.1", 80), "lookup") == [four], "lookup of an address")
+  expect(must(io.lookup("localhost", 80), "localhost").length() >= 1, "lookup of a name")
+
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  let c = must(io.connect("127.0.0.1", must(io.port(l), "port")), "connect")
+  let s = must(io.accept(l), "accept")
+  expect(must(io.peer_address(c), "peer") == must(io.local_address(s), "local"), "both ends of one")
+  expect(must(io.peer_address(s), "peer s") == must(io.local_address(c), "local c"), "both ends of the other")
+  expect(must(io.peer_address(c), "peer").port() == must(io.port(l), "port"), "its port")
+  must(io.send(c, "question".to_bytes()), "send")
+  must(io.shutdown_send(c), "shutdown_send")
+  let room = Bytes::new(64)
+  let mut got = 0
+  while must(io.recv(s, room, from=got), "recv") is n && n > 0 {
+    got = got + n
+  }
+  expect(got == 8, "all that was sent")
+  must(io.send(s, "answer".to_bytes()), "the other way is open")
+  expect(must(io.recv(c, room), "the answer") == 6, "the answer")
+  os(io.send(c, "more".to_bytes()), 32, "send after shutdown_send")
+
+  let a = must(io.bind("127.0.0.1", 0), "bind")
+  let b = must(io.bind("::", 0), "bind six")
+  let at_a = must(io.socket_address(a), "address a")
+  let at_b = must(aio::Address::parse("127.0.0.1", must(io.socket_address(b), "address b").port()), "address b")
+  os(io.bind("127.0.0.1", at_a.port()), 98, "the port is taken")
+  refused(io.receive_from(a, room, timeout_ms=0L), aio::IoError::TimedOut, "nothing there")
+  refused(io.receive_from(a, room, timeout_ms=20L), aio::IoError::TimedOut, "nothing comes")
+  must(io.send_to(a, at_b, "hello".to_bytes()), "send_to")
+  let d = must(io.receive_from(b, room), "receive_from")
+  expect(d == aio::Datagram::{ len: 5, from: at_a, cut: false } && room.slice(0, 5).to_string() == "hello", "a datagram")
+  must(io.send_to(b, d.from, Bytes::new(0)), "an empty one")
+  expect(must(io.receive_from(a, room), "empty") == aio::Datagram::{ len: 0, from: at_b, cut: false }, "an empty one came")
+  must(io.send_to(b, at_a, Bytes::new(1000)), "a long one")
+  must(io.send_to(b, at_a, "xyz".to_bytes(), from=1), "a part")
+  expect(must(io.receive_from(a, room, from=60), "cut") == aio::Datagram::{ len: 4, from: at_b, cut: true }, "cut")
+  expect(must(io.receive_from(a, room), "a part").len == 2, "the rest of the long one is gone")
+  os(io.send_to(a, at_b, Bytes::new(70000)), 90, "too long")
+  os(io.send_to(a, six, Bytes::new(1)), 97, "an IPv6 address on a socket of IPv4")
+  // To a port where nobody is: the socket goes on.
+  let gone = must(io.bind("127.0.0.1", 0), "gone")
+  let at_gone = must(io.socket_address(gone), "gone")
+  io.close_socket(gone)
+  refused(io.send_to(gone, at_a, Bytes::new(1)), aio::IoError::Closed, "a closed socket")
+  must(io.send_to(a, at_gone, Bytes::new(1)), "to nobody")
+  refused(io.receive_from(a, room, timeout_ms=20L), aio::IoError::TimedOut, "nobody answers")
+}
+
+// A wait for a datagram ends when somebody cancels it, or closes the socket.
+fn network_waits(io : aio::Io) -> Unit {
+  let s = must(io.bind("127.0.0.1", 0), "bind")
+  io.group(fn(g) {
+    let one = must(io.concurrent(g, fn() { io.receive_from(s, Bytes::new(8)) }), "concurrent")
+    let _ = io.sleep(20L)
+    refused(io.cancel(one), aio::IoError::Canceled, "canceled")
+    let two = must(io.concurrent(g, fn() { io.receive_from(s, Bytes::new(8)) }), "concurrent")
+    let _ = io.sleep(20L)
+    io.close_socket(s)
+    refused(io.wait(two), aio::IoError::Closed, "closed meanwhile")
+  })
+}
+
+// Channels and a lock whose waits a cancel ends.
+fn queues(io : aio::Io) -> Unit {
+  let some : Channel[String] = Channel::new(1)
+  expect(must(io.put(some, "one"), "put"), "put into an open one")
+  expect(must(io.take(some), "take") == Some("one"), "take")
+  let l = aio::Lock::new(0)
+  io.group(fn(g) {
+    let taker = must(io.concurrent(g, fn() { io.take(some) }), "concurrent")
+    let _ = io.sleep(20L)
+    refused(io.cancel(taker), aio::IoError::Canceled, "take, canceled")
+    expect(some.send("two"), "send")
+    let putter = must(io.concurrent(g, fn() { io.put(some, "three") }), "concurrent")
+    let _ = io.sleep(20L)
+    refused(io.cancel(putter), aio::IoError::Canceled, "put, canceled")
+    // Whoever took, and whoever had no room, goes on once there is something for it.
+    let again = must(io.concurrent(g, fn() { io.put(some, "four") }), "concurrent")
+    let _ = io.sleep(5L)
+    expect(some.recv() == Some("two") && must(io.wait(again), "put four"), "room came")
+    expect(must(io.take(some), "take four") == Some("four"), "what was canceled is not there")
+    let late = must(io.concurrent(g, fn() { io.take(some) }), "concurrent")
+    let _ = io.sleep(5L)
+    expect(some.send("five"), "send five")
+    expect(must(io.wait(late), "take five") == Some("five"), "a value came")
+
+    // One has it, one that waits is canceled, and it is free afterwards.
+    let has : Channel[Unit] = Channel::new(1)
+    let go : Channel[Unit] = Channel::new(1)
+    let one = must(
+      io.concurrent(
+        g,
+        fn() {
+          io.lock(
+            l,
+            fn(v) {
+              let _ = has.send(())
+              let _ = go.recv()
+              (v + 1, v)
+            },
+          )
+        },
+      ),
+      "concurrent",
+    )
+    let _ = has.recv()
+    let two = must(io.concurrent(g, fn() { io.lock(l, fn(v) { (v + 100, ()) }) }), "concurrent")
+    let _ = io.sleep(20L)
+    refused(io.cancel(two), aio::IoError::Canceled, "lock, canceled")
+    let _ = go.send(())
+    expect(must(io.wait(one), "lock") == 0, "what it was")
+    let many : Array[aio::Future[Result[Unit, aio::IoError]]] = []
+    for _ in 0..<8 {
+      many.push(
+        must(
+          io.concurrent(
+            g,
+            fn() {
+              for _ in 0..<200 {
+                io.lock(l, fn(v) { (v + 1, ()) })?
+              }
+              Ok(())
+            },
+          ),
+          "concurrent",
+        ),
+      )
+    }
+    for f in many {
+      must(io.wait(f), "many")
+    }
+    expect(must(io.lock(l, fn(v) { (v, v) }), "the end") == 1601, "nothing was lost")
+
+    // Takers come and go by a cancel while others send: each value comes out once.
+    let ch : Channel[Int] = Channel::new(2)
+    let steady : Array[aio::Future[Int]] = []
+    for _ in 0..<2 {
+      steady.push(
+        must(
+          io.concurrent(
+            g,
+            fn() {
+              let mut sum = 0
+              while io.take(ch) is Ok(Some(v)) {
+                sum = sum + v
+              }
+              sum
+            },
+          ),
+          "concurrent",
+        ),
+      )
+    }
+    let from = must(
+      io.concurrent(
+        g,
+        fn() {
+          for i in 0..<2000 {
+            must(io.put(ch, i), "put many")
+          }
+        },
+      ),
+      "concurrent",
+    )
+    let mut sum = 0
+    for _ in 0..<40 {
+      let brief = must(io.concurrent(g, fn() { io.take(ch) }), "concurrent")
+      if io.cancel(brief) is Ok(Some(v)) {
+        sum = sum + v
+      }
+    }
+    io.wait(from)
+    ch.close()
+    for f in steady {
+      sum = sum + io.wait(f)
+    }
+    expect(sum == 1999000, "each value once: " + sum.to_string())
+    expect(must(io.take(ch), "closed") is None && !must(io.put(ch, 1), "closed"), "a closed one")
+  })
+}
+
+fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
+  let io = match aio::Io::open(w, backend~) {
+    Ok(io) => io
+    Err(e) => {
+      io_println(w, name + ": left out, " + e.message())
+      if e == aio::IoError::Unsupported {
+        // of another system
+        return backend != aio::Backend::Auto && backend != aio::Backend::Threads && backend != aio::Backend::Single
+      }
+      return backend == aio::Backend::Uring && env_get(w, "PION_AIO_REQUIRE_URING") != Some("1")
+    }
+  }
+  let t = clock_monotonic_us()
+  alone(io)
+  mixed_up(io)
+  files(io, dir + "/" + name)
+  names(io, dir + "/names-" + name)
+  network(io)
+  everyone(w, backend)
+  unheld(io, backend != aio::Backend::Single)
+  if backend == aio::Backend::Single {
+    let r = io.group(fn(g) { io.concurrent(g, fn() { 1 }) is Err(aio::IoError::NoConcurrency) })
+    expect(r, "one thread cannot promise side by side")
+  } else {
+    tasks(io, w)
+    network_waits(io)
+    queues(io)
+    if backend == aio::Backend::Fibers {
+      io.group(fn(g) {
+        io.wait(must(io.concurrent(g, fn() { names(io, dir + "/names-in-a-task") }), "concurrent"))
+        io.wait(must(io.concurrent(g, fn() { network(io) }), "concurrent"))
+        io.wait(must(io.concurrent(g, fn() { queues(io) }), "concurrent"))
+      })
+    }
+  }
+  must(io.shutdown(), "shutdown")
+  refused(io.check(), aio::IoError::Closed, "after shutdown")
+  io_println(w, name + ": ok, " + ((clock_monotonic_us() - t) / 1000L).to_string() + " ms")
+  true
+}
+
+pub fn main(world : World) -> Int {
+  if env_get(world, "PION_AIO_NO_THREADS") == Some("1") {
+    no_threads(world)
+    return 0
+  }
+  let base = match env_get(world, "TMPDIR") {
+    Some(t) if t.length() > 0 => t
+    _ => match env_get(world, "TEMP") {
+      Some(t) if t.length() > 0 => t
+      _ => "/tmp"
+    }
+  }
+  let tag = match fs_ops::random_bytes(8) {
+    Ok(r) => r.read_i64_le(0).to_string()
+    Err(e) => panic("random: " + e.message())
+  }
+  let dir = base + "/pion_aio_e2e_" + tag
+  match fs_ops::mkdir_mode(dir, 448) {
+    Ok(_) => ()
+    Err(e) => panic("mkdir " + dir + ": " + e.message())
+  }
+  faked(world)
+  io_println(world, "fake: ok")
+  let mut ok = true
+  for b in [
+    (aio::Backend::Auto, "auto"),
+    (aio::Backend::Uring, "uring"),
+    (aio::Backend::Epoll, "epoll"),
+    (aio::Backend::Kqueue, "kqueue"),
+    (aio::Backend::Iocp, "iocp"),
+    (aio::Backend::Threads, "threads"),
+    (aio::Backend::Single, "single"),
+    (aio::Backend::Fibers, "fibers"),
+  ] {
+    let (backend, name) = b
+    ok = run(world, backend, name, dir) && ok
+  }
+  match fs_ops::remove(dir, recursive=true) {
+    Ok(_) => ()
+    Err(e) => panic("cleanup: " + e.message())
+  }
+  if ok {
+    0
+  } else {
+    1
+  }
+}

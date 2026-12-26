@@ -3247,13 +3247,15 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     }
     r->start_us = r->fmt->start_time == AV_NOPTS_VALUE ? 0 : r->fmt->start_time;
     // Of H.264 that does not say how far its pictures are out of order FFmpeg looks at seven before it knows when they
-    // start. With one a second it gives up earlier in a Matroska file, and takes the start of the subtitles for the file's.
-    for (unsigned i = 0; r->fmt->start_time != AV_NOPTS_VALUE && i < r->fmt->nb_streams; i++) {
+    // start. With one a second it gives up earlier, and takes the start of the subtitles for theirs and the file's. The
+    // index of a Matroska file has the right one: it says when a picture is shown, unlike those of other formats.
+    for (unsigned i = 0; strncmp(r->fmt->iformat->name, "matroska", 8) == 0 && i < r->fmt->nb_streams; i++) {
         AVStream *st = r->fmt->streams[i];
-        const AVIndexEntry *first = st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || st->start_time != AV_NOPTS_VALUE
-                                        ? NULL
-                                        : avformat_index_get_entry(st, 0);
-        if (first != NULL && first->timestamp != AV_NOPTS_VALUE) {
+        const AVIndexEntry *first = st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && st->start_time != AV_NOPTS_VALUE
+                                        ? avformat_index_get_entry(st, 0)
+                                        : NULL;
+        if (first != NULL && first->timestamp != AV_NOPTS_VALUE && first->timestamp < st->start_time) {
+            st->start_time = first->timestamp;
             r->start_us = FFMIN(r->start_us, near_us(first->timestamp, st->time_base));
         }
     }

@@ -1,0 +1,4 @@
+tree/
+work/
+*.log
+__pycache__/

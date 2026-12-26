@@ -1,0 +1,105 @@
+///| `--pairs` pairs of tasks. In each round one sends, computes for `--work` microseconds and then takes the answer, while the
+///| other takes, computes as long and answers: side by side a round takes as long as one of them, one after the other twice as
+///| long. With `--rare=N` nobody computes, but in every Nth round the first one does so for `--long` microseconds right after
+///| it sent. Prints how long a round took on average, and how late what was sent in those rounds arrived, in microseconds.
+
+import "aio"
+
+fn busy(us : Int64) -> Unit {
+  let end = clock_monotonic_us() + us
+  while clock_monotonic_us() < end {
+  }
+}
+
+fn asks(io : aio::Io, out : Channel[Int64], back : Channel[Int64], rounds : Int, work : Int64, rare : Int, long : Int64) -> ImmArray[Int64] {
+  let late : Array[Int64] = []
+  for i in 1..<(rounds + 1) {
+    let special = rare > 0 && i % rare == 0
+    let _ = io.put(out, clock_monotonic_us())
+    if special {
+      busy(long)
+    } else if work > 0L {
+      busy(work)
+    }
+    match io.take(back) {
+      Ok(Some(took)) => if special || rare == 0 {
+        late.push(took)
+      }
+      _ => break
+    }
+  }
+  out.close()
+  ImmArray::from_array(late)
+}
+
+fn answers(io : aio::Io, from : Channel[Int64], back : Channel[Int64], work : Int64) -> Unit {
+  while io.take(from) is Ok(Some(sent)) {
+    let took = clock_monotonic_us() - sent
+    if work > 0L {
+      busy(work)
+    }
+    let _ = io.put(back, took)
+  }
+}
+
+fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
+  let pairs = arg(args, "--pairs", 1)
+  let rounds = arg(args, "--rounds", 1000)
+  let work = arg(args, "--work", 0).to_int64()
+  let rare = arg(args, "--rare", 0)
+  let long = arg(args, "--long", 100000).to_int64()
+  let io = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=2 * pairs, cores=cores(args))?
+  let from = clock_monotonic_us()
+  let late = io.group(fn(g) -> Result[Array[Int64], aio::IoError] {
+    let results : Array[aio::Future[ImmArray[Int64]]] = []
+    for _ in 0..<pairs {
+      let there : Channel[Int64] = Channel::new(1)
+      let back : Channel[Int64] = Channel::new(1)
+      results.push(io.concurrent(g, fn() { asks(io, there, back, rounds, work, rare, long) })?)
+      let _ = io.concurrent(g, fn() { answers(io, there, back, work) })?
+    }
+    let all : Array[Int64] = []
+    for r in results {
+      let x = io.wait(r)
+      for i in 0..<x.length() {
+        all.push(x[i])
+      }
+    }
+    Ok(all)
+  })?
+  let took = clock_monotonic_us() - from
+  late.sort()
+  let n = late.length()
+  let want = pairs * (if rare > 0 { rounds / rare } else { rounds })
+  if n != want {
+    panic("only " + n.to_string() + " rounds")
+  }
+  io_println(world, "a round: \{took * 1000L / rounds.to_int64()} ns, late: median \{late[n / 2]} us, 99% \{late[n * 99 / 100]} us, longest \{late[n - 1]} us")
+  io.shutdown()
+}
+
+/// The value of `--name=N`, or `other`.
+fn arg(args : Array[String], name : String, other : Int) -> Int {
+  for a in args {
+    let kv = a.split("=")
+    if kv.length() == 2 && kv[0] == name {
+      return kv[1].to_int().unwrap_or(other)
+    }
+  }
+  other
+}
+
+/// `--st`: one core, `--mt`: all of them.
+fn cores(args : Array[String]) -> Int {
+  if args.contains("--mt") { 0 } else { 1 }
+}
+
+pub fn main(world : World) -> Int {
+  match run(world, args_get(world)) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "error: " + e.message())
+      1
+    }
+  }
+}

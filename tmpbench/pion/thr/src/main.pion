@@ -1,0 +1,79 @@
+import "aio"
+
+/// `pairs` pairs of threads, each with a task that sends one number and waits for the answer; ns for each round trip.
+fn trips(world : World, io : aio::Io, pairs : Int, rounds : Int) -> Int64 {
+  let start = clock_monotonic_us()
+  scope(world, fn(s : Scope) -> Unit {
+    for _ in 0..<pairs {
+      let there : Channel[Int] = Channel::new(1)
+      let back : Channel[Int] = Channel::new(1)
+      spawn(s, fn() -> Unit {
+        io.group(fn(_) {
+          for i in 0..<rounds {
+            let _ = there.send(i)
+            let _ = back.recv()
+          }
+        })
+      })
+      spawn(s, fn() -> Unit {
+        io.group(fn(_) {
+          for i in 0..<rounds {
+            let _ = there.recv()
+            let _ = back.send(i)
+          }
+        })
+      })
+    }
+  })
+  (clock_monotonic_us() - start) * 1000L / rounds.to_int64()
+}
+
+/// A task that had much to do with another thread waits for `ms`.
+fn idle(world : World, io : aio::Io, ms : Int) -> Unit {
+  let ch : Channel[Int] = Channel::new(1)
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      io.group(fn(_) {
+        while ch.recv() is Some(_) {
+          ()
+        }
+      })
+    })
+    for i in 0..<20000 {
+      let _ = ch.send(i)
+    }
+    sleep_ms(world, ms)
+    ch.close()
+  })
+}
+
+/// The value of `--name=N`, or `other`.
+fn arg(args : Array[String], name : String, other : Int) -> Int {
+  for a in args {
+    let kv = a.split("=")
+    if kv.length() == 2 && kv[0] == name {
+      return kv[1].to_int().unwrap_or(other)
+    }
+  }
+  other
+}
+
+pub fn main(world : World) -> Int {
+  let args = args_get(world)
+  match aio::Io::open(world, backend=aio::Backend::Fibers, cores=arg(args, "--cores", 1)) {
+    Ok(io) => {
+      let ms = arg(args, "--idle", -1)
+      if ms >= 0 {
+        idle(world, io, ms)
+      } else {
+        io_println(world, trips(world, io, arg(args, "--pairs", 1), arg(args, "--rounds", 1000)).to_string())
+      }
+      let _ = io.shutdown()
+      0
+    }
+    Err(e) => {
+      io_eprintln(world, "error: " + e.message())
+      1
+    }
+  }
+}

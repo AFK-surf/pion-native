@@ -94,7 +94,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - A ring that is waited for inside another one must not have DEFER_TASKRUN (`watched` in `ring_open`; `test_fiber_batches`).
 - `fiber_jump` tells the compiler that every register is lost, and is `noipa`: GCC otherwise keeps a value in a register that the list leaves out (`x18` on arm64), which only an optimized build shows. A new architecture needs that list complete, and a run of the C suite on it at `-O2` and `-O3`.
 - What came with Linux 5.19 is asked for only where `tells` is set; `test_fibers_old` runs on a ring that refuses it, as 5.15 does.
-- What blocks and is not ours goes to `fiber_aside`, on a thread with the stack every other one has (`io.blocking`, names): the closure is frozen before, since its counts are then touched on two threads.
+- What blocks and is not ours goes to `fiber_aside`, on a thread with the stack every other one has (`io.blocking`, names): the closure is frozen before, since its counts are then touched on two threads. Those threads are kept (`pion_aio_hands.h`), but no call ever waits for one: it takes one that rests or begins a new one, since a call may wait for another call. Only how many rest is bounded, and for how long. One rests before its task goes on, so that the `shutdown` behind that finds it, and one that does not rest is joined by the task (`test_fiber_hands`).
 - `e2e/fibers` holds what must stay true for Pion programs.
 
 ### `Fibers` on macOS

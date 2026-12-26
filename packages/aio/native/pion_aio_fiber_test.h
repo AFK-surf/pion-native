@@ -1020,6 +1020,79 @@ static void test_fiber_calls(int64_t io) {
   }
 }
 
+/* The threads of what blocks: kept for the next call, so many and so long, and none is left when the Io is shut down. */
+int32_t pion_aio_test_hands(int32_t ms, int32_t *made);
+static _Atomic int g_met;
+static void outside_brief(void *p) { (*(int64_t *)p)++; }
+static void outside_meets(void *p) { /* nobody comes through before all are there */
+  int n = (int)*(int64_t *)p;
+  atomic_fetch_add(&g_met, 1);
+  for (int i = 0; i < 20000 && atomic_load(&g_met) < n; i++) nap(1);
+  *(int64_t *)p = atomic_load(&g_met) >= n;
+}
+static void goes_outside(fjob *j) {
+  int64_t v = j->a;
+  void *cell = &v;
+  for (int i = 0; i < (j->a ? 1 : 100); i++) pion_aio_blocking((void *)(uintptr_t)(j->a ? outside_meets : outside_brief), &cell);
+  j->got = v;
+}
+static void test_fiber_hands(void) {
+  int32_t made, was, handles = pion_aio_test_open_handles();
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
+  CHECK(io > 0);
+  IS(pion_aio_test_hands(-1, &was), 0);
+  fjob j[100] = {{.f = goes_outside, .io = io}};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j[0]);
+  pion_aio_group_exit();
+  IS(j[0].got, 100);
+  IS(pion_aio_test_hands(-1, &made), 1);
+  IS(made, was + 1); /* one after the other: the same one each time */
+  for (int round = 0; round < 3; round++) {
+    atomic_store(&g_met, 0);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 100; i++) { j[i] = (fjob){.f = goes_outside, .io = io, .a = 100}; fgo(&j[i]); }
+    pion_aio_group_exit();
+    for (int i = 0; i < 100; i++) IS(j[i].got, 1);
+    int32_t rest = pion_aio_test_hands(-1, &made);
+    CHECK(rest > 0 && rest <= 16);
+  }
+  CHECK(made <= was + 300 - 2 * 16); /* those that stayed were used again */
+  /* They leave by themselves. */
+  pion_aio_test_hands(20, &made);
+  j[0] = (fjob){.f = goes_outside, .io = io};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j[0]);
+  pion_aio_group_exit();
+  int64_t before = pion_aio_test_hands(20, &made);
+  CHECK(before >= 1);
+  for (int i = 0; i < 1000 && pion_aio_test_hands(20, &made) >= before; i++) nap(10);
+  CHECK(pion_aio_test_hands(20, &made) < before);
+  /* With no thread left it runs right there. */
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_hands(-1, &made), 0);
+  io = pion_aio_open(PION_AIO_FIBERS, 1000);
+  pion_aio_test_no_thread();
+  j[0] = (fjob){.f = goes_outside, .io = io};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j[0]);
+  pion_aio_group_exit();
+  IS(j[0].got, 100);
+  /* Another Io's end takes the ones that rest, and nothing else of this one. */
+  int64_t other = pion_aio_open(PION_AIO_FIBERS, 10);
+  IS(pion_aio_test_hands(-1, &made), 1);
+  IS(pion_aio_shutdown(other), 0);
+  IS(pion_aio_test_hands(-1, &made), 0);
+  IS(pion_aio_group_enter(io), 0);
+  j[0] = (fjob){.f = goes_outside, .io = io};
+  fgo(&j[0]);
+  pion_aio_group_exit();
+  IS(j[0].got, 100);
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_hands(-1, &made), 0);
+  IS(pion_aio_test_open_handles(), handles);
+}
+
 static void test_fibers(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
   int handles = pion_aio_test_open_handles(), fds = count_fds();
@@ -1064,6 +1137,7 @@ static void test_fibers(void) {
   IS(pion_aio_test_open_handles(), handles);
   IS(count_fds(), fds);
   IS(pion_aio_shutdown(io), 0);
+  test_fiber_hands();
 }
 /* ---- More than one core ---- */
 static void here(fjob *j) { j->got = (int64_t)pthread_self(); }

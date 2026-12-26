@@ -399,46 +399,28 @@ static int32_t fiber_until(int fd, int64_t deadline) {
   return r >= 0 || r == -ECANCELED || r == -EINTR || r == -EAGAIN ? 0 : r;
 }
 static void fiber_rest(void) { fiber_sleep(now_ns() + 1000000); }
-/* What sleeps in its own way (the system's resolver, `blocking`) gets a thread, and the task waits for that. With no
- * thread left it runs here, and holds up the others. */
-typedef struct aside {
-  int32_t (*f)(void *);
-  void *with;
-  fiber *who;
-  int err;
-  int32_t r;
-} aside;
-static void aside_run(aside *a) {
-  a->r = a->f(a->with);
-  a->err = OWN_ERRNO;
-  fiber_wake(a->who); /* and nothing of `a` from here on: who waits goes on */
-}
-static void *aside_main(void *v) {
-  aside_run(v);
-  return NULL;
-}
+#include "pion_aio_hands.h"
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_asides;
 int32_t pion_aio_test_asides(void);
 int32_t pion_aio_test_asides(void) { return atomic_load(&g_asides); }
 #endif
+/* What sleeps in its own way (the system's resolver, `blocking`) gets a thread, and the task waits for that. With no
+ * thread left it runs here, and holds up the others. */
 static int32_t fiber_aside(int32_t (*f)(void *), void *with) {
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_asides, 1);
 #endif
   aside a = {.f = f, .with = with, .who = t_sched->cur};
-  pthread_t th;
-  pthread_attr_t how;
-  int bad = pthread_attr_init(&how);
-  if (!bad) {
-    bad = pthread_attr_setstacksize(&how, WORKER_STACK) || pthread_create(&th, &how, aside_main, &a);
-    pthread_attr_destroy(&how);
-  }
-  if (bad) return f(with);
+  if (hand_take(&a)) return f(with);
   fiber_park(t_sched); /* a cancel does not end it */
-  pthread_join(th, NULL);
+  if (a.leaves) hands_join(a.leaves);
   OWN_ERRNO = a.err;
   return a.r;
+}
+static void aside_run(aside *a) {
+  aside_do(a);
+  fiber_wake(a->who); /* and nothing of `a` from here on: who waits goes on */
 }
 #ifdef __APPLE__
 /* The same on one of the few threads that the `Io` has for the files of its batches, for what ends soon. */

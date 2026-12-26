@@ -143,7 +143,9 @@ back once all of them have ended.
 - `e.busy()`: the machine is short of something for now, wait a little and try again. Any other error of `accept` ends
   the listener. One client that fails must never end the service.
 - `blocking(f)` is for calls that block or need a deep stack (SQLite, FFmpeg), `check()` for long computations. Where a
-  task is a thread they cost nothing. With `Fibers` the first runs `f` on a thread of its own, and the second lets others go on.
+  task is a thread they cost nothing. With `Fibers` the first runs `f` on another thread, as many as there are such
+  calls at a time, and the second lets others go on. Up to 16 of those threads stay for the next calls, until nothing came
+  for 10 seconds or the `Io` is shut down.
 - `open_file(path, write=true)` keeps what is in the file already. To write one anew add `truncate=true`, or the end of a
   longer old one stays behind the new text.
 

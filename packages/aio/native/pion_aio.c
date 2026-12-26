@@ -2299,6 +2299,9 @@ static int64_t io_new(int32_t mode, int32_t tasks, int32_t cores, const char *re
   int64_t h = slot_new(K_IO, 0, -1, io, 1);
   if (h < 0) { io->order = NULL; io_unref(io); return h; }
   io->self = h;
+#ifdef FIBERS
+  if (mode == PION_AIO_FIBERS) hands_open();
+#endif
   unpin(slot_at(h));
   return h;
 }
@@ -2464,6 +2467,7 @@ int32_t pion_aio_shutdown(int64_t h) {
   mu_unlock(&io->lock);
 #ifdef FIBERS
   seats_dismiss(io);
+  if (io->mode == PION_AIO_FIBERS) hands_close();
 #endif
   close_handle(h);
   unpin(s);

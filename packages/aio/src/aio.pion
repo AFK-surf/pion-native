@@ -453,19 +453,32 @@ pub fn Io::sleep(self : Io, ms : Int64) -> Result[Unit, IoError] {
 /// late.
 /// Errors: `Canceled`, `Closed` (the `Io` was shut down).
 pub fn Io::take[T : Send](self : Io, ch : Channel[T]) -> Result[Option[T], IoError] {
+  let ms = unsafe { pion_aio_doze(self.h) }
+  if ms <= 50L {
+    return self.take_more(ch, ms)
+  }
+  let v = ch.recv()
+  if v is Some(_) {
+    return Ok(v)
+  }
+  self.take_more(ch, 0L)
+}
+
+fn Io::take_more[T : Send](self : Io, ch : Channel[T], first : Int64) -> Result[Option[T], IoError] {
+  let mut ms = first
   while true {
-    let ms = unsafe { pion_aio_doze(self.h) }
     if ms < 0L {
       return Err(error_of(ms.to_int()))
     }
-    if ms > 50L { // the wait itself ends when it has to: then it gives `None` too
+    if ch.recv_timeout(if ms > 50L { 0L } else { ms }) is Ok(v) {
+      return Ok(v)
+    }
+    ms = unsafe { pion_aio_doze(self.h) }
+    if ms > 50L {
       let v = ch.recv()
       if v is Some(_) {
         return Ok(v)
       }
-    }
-    if ch.recv_timeout(if ms > 50L { 0L } else { ms }) is Ok(v) {
-      return Ok(v)
     }
   }
   Err(Closed)
@@ -476,19 +489,31 @@ pub fn Io::take[T : Send](self : Io, ch : Channel[T]) -> Result[Option[T], IoErr
 /// with this library a `Channel` holds up to 536,870,911 values; one more ends the program, as when its memory is used up.
 /// Errors: `Canceled`, `Closed` (the `Io` was shut down).
 pub fn Io::put[T : Send](self : Io, ch : Channel[T], v : T) -> Result[Bool, IoError] {
+  let ms = unsafe { pion_aio_doze(self.h) }
+  if ms <= 50L {
+    return self.put_more(ch, v, ms)
+  }
+  if ch.send(v) {
+    return Ok(true)
+  }
+  self.put_more(ch, v, 0L)
+}
+
+fn Io::put_more[T : Send](self : Io, ch : Channel[T], v : T, first : Int64) -> Result[Bool, IoError] {
+  let mut ms = first
   while true {
-    let ms = unsafe { pion_aio_doze(self.h) }
     if ms < 0L {
       return Err(error_of(ms.to_int()))
     }
-    if ms > 50L && ch.send(v) { // `false` when a cancel ended the wait, too
-      return Ok(true)
-    }
     match ch.try_send(v) {
       Ok(sent) => return Ok(sent)
-      Err(_) => if ms <= 50L {
+      Err(_) => if ms > 0L && ms <= 50L {
         self.sleep(1L)?
       }
+    }
+    ms = unsafe { pion_aio_doze(self.h) }
+    if ms > 50L && ch.send(v) {
+      return Ok(true)
     }
   }
   Err(Closed)

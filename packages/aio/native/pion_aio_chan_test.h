@@ -290,6 +290,107 @@ static void between(int32_t at) {
   pion_aio_test_gap(NULL);
   CHECK(!pthread_create(&t, NULL, comes_between, NULL) && !pthread_join(t, NULL));
 }
+/* A cancel belongs to just the call after `doze`, even when that call only used the buffer. */
+static void buffered(fjob *j) {
+  chan *c = j->in;
+  int64_t v, put = 0, took = 0;
+  for (int i = 0; i < 3; i++) { /* first grow it, then go past its end */
+    while (put - took < 17) {
+      v = ++put;
+      IS(soft(j->io, c, 1, &v), 1);
+    }
+    IS(__wrap_pion_chan_try_send(c, -1), -1);
+    for (int k = 0; k < 9; k++) {
+      IS(soft(j->io, c, 0, &v), 1);
+      IS(v, ++took);
+    }
+  }
+  if (j->a) {
+    v = ++put;
+    IS(soft(j->io, c, 1, &v), 1);
+  }
+  pion_aio_task_cancel(j->id);
+  IS(__wrap_pion_chan_recv(j->out, &v), 1); /* ordinary recv waits all the same */
+  IS(v, 77);
+  IS(pion_aio_doze(j->io), PION_AIO_E_CANCELED);
+  __wrap_pion_chan_close(c);
+  IS(soft(j->io, c, 1, &v), 0); /* closed, though there is room */
+  while (took < put) {
+    IS(soft(j->io, c, 0, &v), 1);
+    IS(v, ++took);
+  }
+  IS(soft(j->io, c, 0, &v), 0);
+  j->got = 1;
+}
+static void test_chan_buffered(int64_t io) {
+  for (int sends = 0; sends < 2; sends++) {
+    fjob j = {.f = buffered, .io = io, .in = CHAN(17), .out = CHAN(1), .a = sends};
+    watch_waits();
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&j);
+    while (!g_parks) IS(pion_aio_check(io), 0);
+    IS(__wrap_pion_chan_send(j.out, 77), 1);
+    pion_aio_group_exit();
+    pion_aio_test_gap(NULL);
+    IS(j.got, 1);
+    pion_rc_dec(j.in);
+    pion_rc_dec(j.out);
+  }
+}
+/* Once it has queued, which answer belongs to this call, and what is left for the next? With HAND_OVER the other
+ * thread comes after the cancel woke the task, just before it looks again with the lock. */
+enum { GIVE_UP, SHUT, TIME_UP, HAND_OVER };
+static void hand_over(int32_t at) {
+  counts_waits(at);
+  if (at == 9) between(1);
+}
+static void waits_for_answer(fjob *j) {
+  int64_t v = j->limit ? 7 : -1;
+  if (j->a == TIME_UP) IS(__wrap_pion_chan_recv_timeout(j->in, 1, &v), -1);
+  else {
+    IS(pion_aio_doze(j->io), INT64_MAX);
+    int32_t r = j->limit ? __wrap_pion_chan_send(j->in, v) : __wrap_pion_chan_recv(j->in, &v);
+    IS(r, j->a == HAND_OVER);
+    if (j->a != SHUT) IS(pion_aio_doze(j->io), PION_AIO_E_CANCELED);
+  }
+  IS(v, j->limit || j->a == HAND_OVER ? 7 : -1);
+  IS(pion_aio_check(j->io), 0);
+  j->got = 1;
+}
+static void test_chan_answer(int64_t io, int how) {
+  for (int sends = 0; sends <= (how != TIME_UP); sends++) {
+    chan *c = CHAN(1);
+    fjob j = {.f = waits_for_answer, .io = io, .in = c, .a = how, .limit = sends};
+    if (sends) IS(__wrap_pion_chan_send(c, 11), 1);
+    watch_waits();
+    if (how == HAND_OVER) {
+      g_between.c = c;
+      g_between.sends = sends;
+      pion_aio_test_gap(hand_over);
+    }
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&j);
+    while (!g_parks) IS(pion_aio_check(io), 0);
+    if (how == SHUT) __wrap_pion_chan_close(c);
+    else if (how != TIME_UP) pion_aio_task_cancel(j.id);
+    pion_aio_group_exit();
+    pion_aio_test_gap(NULL);
+    IS(j.got, 1);
+    int64_t v;
+    if (sends) {
+      IS(__wrap_pion_chan_recv_timeout(c, 0, &v), 1);
+      IS(v, how == HAND_OVER ? 7 : 11);
+    }
+    IS(__wrap_pion_chan_recv_timeout(c, 0, &v), how == SHUT ? 0 : -1);
+    pion_rc_dec(c);
+  }
+}
+static void test_chan_answers(int64_t io) {
+  RUN(test_chan_answer(io, GIVE_UP));
+  RUN(test_chan_answer(io, SHUT));
+  RUN(test_chan_answer(io, TIME_UP));
+  RUN(test_chan_answer(io, HAND_OVER));
+}
 static void once(fjob *j) {
   int64_t v = 7;
   switch (j->a) {
@@ -1007,6 +1108,8 @@ static void test_chan_alone(void) {
   pion_aio_test_gap(NULL);
 }
 static void test_chan(int64_t io) {
+  RUN(test_chan_buffered(io));
+  RUN(test_chan_answers(io));
   RUN(test_chan_between(io));
   RUN(test_chan_between_again(io));
   RUN(test_chan_passed_on(io));

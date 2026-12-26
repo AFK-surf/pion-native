@@ -326,6 +326,7 @@ struct task {
   void **made;             /* where its closure leaves what it returned */
   int32_t over;
   _Atomic int32_t cancel;  /* 0 no, 1 asked for, 2 reported */
+  int32_t straight; /* `io.take` and `io.put` since this task waited for a channel or gave up its turn */
   _Atomic int32_t wake_fd; /* made when it first has to wait */
 #ifdef _WIN32
   batch *waits_in; /* under the Io's lock */
@@ -3074,11 +3075,11 @@ int32_t pion_aio_check(int64_t h) {
  * all. The channel's call has to come right behind (see `soft_begin`). */
 int64_t pion_aio_doze(int64_t h) {
 #ifdef FIBERS
-  int64_t ms = soft_begin(h);
-  if (ms) return ms;
-#endif
+  return soft_begin(h);
+#else
   int32_t r = pion_aio_check(h);
   return r ? r : 50;
+#endif
 }
 int32_t pion_aio_sleep(int64_t h, int64_t ms) {
   int32_t r = pion_aio_check(h);

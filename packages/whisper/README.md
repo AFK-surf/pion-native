@@ -291,14 +291,7 @@ Each job hears in a thread of its own. `send`, `next` and `close` may wait; `try
 
 The first time a program opens a model on a Mac, the system translates the code for the graphics card: about 5 seconds, also with `gpu=false`. It keeps the result, so later it takes 0.1 seconds with `tiny-q5_1`.
 
-`threads` is how many the engine calculates with. The default is half of what the processor can run at once, at least 1 and at most 4. **Do not take all there are**: each thread waits for the slowest one, and on a machine that does anything else, that made it nine times slower:
-
-| One minute of Chinese with `base` | Seconds |
-| --- | --- |
-| Mac with 15 cores, 4 threads | 0.8 |
-| The same, 15 threads | 7.3 |
-| Linux with 4 cores, 2 threads | 5.0 |
-| The same, 4 threads | More than 100, then stopped |
+`threads` is how many the engine calculates with. The default is half of what the processor can run at once, at least 1 and at most 4. For one recording that is right. **When several are heard at once, as on a server, divide the cores among them**: with 8 cores, 2 threads for each of 4 recordings, 1 for each of 8 or more. More threads than cores only make it somewhat slower, since whoever has to wait for the others sleeps.
 
 On x86-64 the library contains its calculations twice, for processors with and without AVX2, and chooses when it is loaded. Without AVX2 it is about nine times slower.
 

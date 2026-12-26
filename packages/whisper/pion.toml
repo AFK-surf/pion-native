@@ -1,6 +1,6 @@
 [package]
 name = "whisper"
-version = "0.2.1"
+version = "0.2.2"
 license = "MIT"
 description = "Speech to text on the user's own machine with whisper.cpp: sentences with their times from 16 kHz sound, in a thread of its own, with models that need not be trusted; Metal on Apple's systems, the processor elsewhere"
 
@@ -33,21 +33,21 @@ libs = ["whisper_engine"]
 # The engine for each system (whisper.cpp, engine/README.md): `pionc` loads it down, checks it and puts it beside the
 # program. The same archives as in engine/prebuilt.tsv; whisper.yml compares. For iOS a program brings it itself.
 [prebuilt.default.amd64_sysv]
-url = "https://github.com/AFK-surf/pion-native/releases/download/whisper-engine-1.9.6-1/whisper-linux-x86_64.tar.xz"
-sha256 = "08b6351f260e3e8a03e51dde61086b41ed436d41a2ed8df7d1c7c0c22d49bc93"
+url = "https://github.com/AFK-surf/pion-native/releases/download/whisper-engine-1.9.6-2/whisper-linux-x86_64.tar.xz"
+sha256 = "6deefd79f2655dc71421f69e4682858d7370fa2fe673c9f69f33d7517868b712"
 
 [prebuilt.default.arm64]
-url = "https://github.com/AFK-surf/pion-native/releases/download/whisper-engine-1.9.6-1/whisper-linux-arm64.tar.xz"
-sha256 = "e472c18247a035461503aa363fe2f19c29f999413775dfd4690ce929aca20d8d"
+url = "https://github.com/AFK-surf/pion-native/releases/download/whisper-engine-1.9.6-2/whisper-linux-arm64.tar.xz"
+sha256 = "86036fd9ee0c3b45b8de461c15a9c4232e8864600bef85630aca223ce93f4f6d"
 
 [prebuilt.default.amd64_win]
-url = "https://github.com/AFK-surf/pion-native/releases/download/whisper-engine-1.9.6-1/whisper-windows-x86_64.tar.xz"
-sha256 = "300596e450b8409518d04d62ab6e526c2a53146f225f96e0968f7cbd654a44c5"
+url = "https://github.com/AFK-surf/pion-native/releases/download/whisper-engine-1.9.6-2/whisper-windows-x86_64.tar.xz"
+sha256 = "2454625e521dd1ce038ab2561389ba50c9d526fc5ec6eb874c8db08f4784bf39"
 
 [prebuilt.default.android_arm64]
-url = "https://github.com/AFK-surf/pion-native/releases/download/whisper-engine-1.9.6-1/whisper-android-arm64.tar.xz"
-sha256 = "023ea1a8d160f530aaaa17ece6e371e5e8d56406f152163634991b21c0ab0f6e"
+url = "https://github.com/AFK-surf/pion-native/releases/download/whisper-engine-1.9.6-2/whisper-android-arm64.tar.xz"
+sha256 = "d4807b40396c65cc11aa2f6856069e27c4ec192163cdf3e0301196d38a7780ec"
 
 [prebuilt.default.arm64_apple]
-url = "https://github.com/AFK-surf/pion-native/releases/download/whisper-engine-1.9.6-1/whisper-macos-arm64.tar.xz"
-sha256 = "2f8983d57f9216a8d7558295d5bce361192b1204f6e2a8d5ceb523983e7ae968"
+url = "https://github.com/AFK-surf/pion-native/releases/download/whisper-engine-1.9.6-2/whisper-macos-arm64.tar.xz"
+sha256 = "e5d78071c86caa157554ec1bd64f4ecca0826fd6fc72c40171e1411a43ccc3da"

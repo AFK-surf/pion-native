@@ -574,6 +574,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **ASS 脚本的颜色**：从 FFmpeg 8 开始，如果脚本的 `[Script Info]` 里没有 `YCbCr Matrix: None`，`subtitles` 和 `ass` 会按「有限范围」给文字上色，在 RGBA 画面上也一样：白色变成 235，黑色变成 16。解决办法是在滤镜前面加 `format=yuv444p,`，或者把那一行写进脚本。SRT 文件不受影响。
 - **硬件编码**：`h264_videotoolbox`、`h264_mf` 之类和普通编码器一样接收画面。在 Windows 上，不写名字时会先试着打开一次 `h264_mf`，打不开就换成 `libopenh264`。在 Mac 上，芯片编不了的 H.264 会自动改用苹果的软件编码器，写了 `h264_videotoolbox` 也一样：宽或高超过 4096 时，或者机器没有编码芯片时（例如虚拟机）。它慢一些，不认画质，只认码率。不想用它，就写 `options: [("allow_sw", "0")]`，这样的画面就会报错。只接收显存里画面的编码器（`h264_vaapi`），会由这个包把画面复制到系统默认的设备上；没有这样的设备时，`Writer::create` 失败。`h264_nvenc` 和 `hevc_nvenc`（8 位和 10 位）在 Tesla T4 上测过。VAAPI 编码还没有在真实设备上试过。
 - **硬件解码**：在 `ReadOptions` 里写 `hardware: ffmpeg::Hardware::Auto`，如果有 VideoToolbox、VAAPI、Direct3D 11 或 CUDA 设备，而且 FFmpeg 能用它解这条流，就交给它，否则用 FFmpeg 自己的解码器；`Reader::uses_hardware` 说明实际用的是哪种。
+  - 少数 H.264 和 HEVC 影片的流里写明要裁掉画面的左边或上边。在苹果系统上，这种影片用 FFmpeg 自己的解码器，因为 VideoToolbox 给出的画面裁错了位置。
   - 设备在影片中途出错时，FFmpeg 自己的解码器从上一个关键帧接手，一直用到影片结束：画面不缺也不重复，只是下一张要多等一会儿，相当于从那个关键帧重新解码过来。为此 `Reader` 会保留从上一个关键帧起的数据包，最多 64 MiB；两个关键帧之间超过这个量时，`Reader::read_frame` 会返回设备的错误。
   - 用 VideoToolbox 和 CUDA 测过（Tesla T4，FFmpeg 6.1）。T4 解出的 H.264、VP9，以及 8 位和 10 位的 HEVC，和 FFmpeg 自己的解码器一个比特都不差；MPEG-2 和 Motion JPEG 有个别像素点最多差 11（满值 255）。T4 上测的是影片中途真实发生的故障，VideoToolbox 上是模拟的故障。VAAPI 和 Direct3D 11 还没有在真实设备上试过。
   - 它默认关闭：它省的主要是 CPU 的工作量，不一定更快。在一台同时忙着别的事的 Apple M5 Max 上，把 10 秒 3840 x 2160、每秒 30 帧的视频解成 RGBA：H.264 的 CPU 时间从 8.0 秒降到 0.9 秒，10 位 HEVC 从 26.2 秒降到 12.9 秒，但 H.264 并没有更早完成。帧是 `Bytes`，所以画面最后都会回到普通内存。在 Android 上没有变化：MediaCodec 不在这几种之内。
@@ -1096,6 +1097,7 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.28.0 | 流里写明要裁掉左边或上边的 H.264 和 HEVC 影片，画面不对。VideoToolbox 给的尺寸对、位置错：该裁的还在，右边或下边却少了同样多；VAAPI、Direct3D 11 和 CUDA 给的一点没裁；FFmpeg 自己的解码器在左边最多会留下 62 个像素 | 正好是流里写明的那一块，尺寸和 `info` 说的一样 | 不用改 |
 | 0.27.1 | 在 Mac 上，宽或高超过 4096 的画面（例如 5K 录屏）编不成 H.264，虚拟机里多大的都编不成，报错里有 `Cannot create compression session` | 自动改用苹果的软件编码器，[按码率来编，慢一些](#没有-x264-时的-h264) | 不用改。宁可报错的，写 `options: [("allow_sw", "0")]` |
 | 0.27.1 | 画面的大小超出 H.264 编码器的范围时（Linux 上像素比 4096x2304 多，Windows 上超过 8192x4320，还有太小的），报错是 `Other(..)`，看不出该怎么办 | 报错是 `BadArg`，写明[最大能多大、可以怎么办](#没有-x264-时的-h264) | 按 `Other(..)` 来判断的，改成 `BadArg` |
 | 0.27.0 | 链接系统里的 FFmpeg，要自己先装 | 在 Linux（x86-64、arm64）、macOS 和 Windows 上改用自带的一份。它是 LGPL 许可，H.264 由别的编码器来编，同一行代码得到的[文件会不一样](#没有-x264-时的-h264)；也没有 `libx264`、`libx265`、SRT、`subtitles`、`drawtext`，Linux 上还没有 `https`。第一次编译要联网下载它（9～12 MB）；`pionc build` 会在程序旁边放六个库（28～37 MB，`slim` 是 11～15 MB）和 `licenses/ffmpeg/`，那里要是已有同名而不是它写的文件，就停在 `E_PREBUILT_FETCH` | 能接受就不用改，只是发布时要[带上这些库](#安装和许可证)。想和以前一样用系统里的，或者用自己编的，在程序的 `pion.toml` 里加 `[link.dep.ffmpeg]` 和 `prebuilt = "none"`（[怎么写](#用系统里的-ffmpeg)） |

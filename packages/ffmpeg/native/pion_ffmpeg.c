@@ -2498,6 +2498,8 @@ typedef struct reader {
     AVPacket *pkt;
     AVFrame *frame;
     AVFrame *fetched; // a picture out of a device's memory; NULL = decoded in software only
+    int from_corner;  // it begins at the corner of the coded picture, whatever the stream cuts off there
+    int unfit;        // and so it is not for what comes now (`begins_inside`)
     int by_device;    // the last picture was decoded by one
     // While a device decodes: the video packets from the last keyframe that it has shown, for `leave_device`.
     kept_t *kept;
@@ -2543,6 +2545,8 @@ typedef struct reader {
     struct bitmaps *bitmaps; // it reads subtitles that are pictures, and nothing else
 } reader_t;
 
+// pion_ffmpeg_bsf.h
+static int begins_inside(const AVCodecParameters *par, const AVPacket *pkt);
 // pion_ffmpeg_cut.h
 static void cut_learn(reader_t *r, int64_t at, const uint8_t *p, int n);
 static int read_whole(reader_t *r, AVPacket *pkt);
@@ -2744,19 +2748,23 @@ void pion_ffmpeg_test_no_scaler(int fails) { t_no_scaler = fails; }
 
 // Gives `c` the system's default device of the first kind that can decode for `codec`. FFmpeg then takes it for
 // every stream it can do, and its own decoder for the others. Without a device nothing changes.
-static int32_t offer_device(reader_t *r, AVCodecContext *c, const AVCodec *codec) {
+// `inside` (`begins_inside`): such a film is not for VideoToolbox, which gives pictures of the right size, but from the
+// corner of the coded ones, and FFmpeg then says no more that something was to be cut off there.
+static int32_t offer_device(reader_t *r, AVCodecContext *c, const AVCodec *codec, int inside) {
     const AVCodecHWConfig *hw;
     for (int i = 0; (hw = avcodec_get_hw_config(codec, i)) != NULL; i++) {
-        int known = hw->device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX || hw->device_type == AV_HWDEVICE_TYPE_VAAPI ||
-                    hw->device_type == AV_HWDEVICE_TYPE_D3D11VA ||
+        int known = (hw->device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX && !inside) ||
+                    hw->device_type == AV_HWDEVICE_TYPE_VAAPI || hw->device_type == AV_HWDEVICE_TYPE_D3D11VA ||
                     (hw->device_type == AV_HWDEVICE_TYPE_CUDA && c->height % 2 == 0); // see `copy_from_cuda`
         if (known && (hw->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0 &&
             av_hwdevice_ctx_create(&c->hw_device_ctx, hw->device_type, NULL, NULL, 0) >= 0) {
+            r->from_corner = hw->device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
             r->fetched = av_frame_alloc();
             return r->fetched == NULL ? PION_FFMPEG_E_NOMEM : 0;
         }
     }
-    if (PRETEND_DEVICE) {
+    if (PRETEND_DEVICE && !inside) {
+        r->from_corner = 1;
         r->fetched = av_frame_alloc();
     }
     return 0;
@@ -2808,7 +2816,7 @@ static int copy_from_cuda(AVFrame *to, const AVFrame *from, const AVCodecContext
     if (rc >= 0 && marks(to, 0)) {
         return AVERROR_EXTERNAL;
     }
-    to->width -= c->width % 2 != 0 && to->width == c->width + 1;
+    to->width -= c->width % 2 != 0 && to->width == c->width + (int)from->crop_left + 1;
     return rc;
 }
 
@@ -2822,6 +2830,8 @@ static int fetch(reader_t *r) {
     int cuda = r->frame->format == AV_PIX_FMT_CUDA && r->frame->hw_frames_ctx != NULL;
     int rc = cuda ? copy_from_cuda(r->fetched, r->frame, r->video.ctx) : av_hwframe_transfer_data(r->fetched, r->frame, 0);
     rc = rc < 0 ? rc : av_frame_copy_props(r->fetched, r->frame);
+    // Of a picture in a device's memory FFmpeg cuts off the right and the bottom only, and leaves the rest to the caller.
+    rc = rc < 0 ? rc : av_frame_apply_cropping(r->fetched, AV_FRAME_CROP_UNALIGNED);
     av_frame_unref(r->frame);
     if (rc < 0) {
         av_frame_unref(r->fetched);
@@ -2852,10 +2862,11 @@ static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecC
     }
     c->max_pixels = PION_FFMPEG_MAX_PIXELS;
     c->apply_cropping = !r->uncut;
+    c->flags |= AV_CODEC_FLAG_UNALIGNED; // or up to 62 pixels stay at the left that are to be cut off
 #if LIBAVCODEC_VERSION_MAJOR >= 60
     c->flags |= AV_CODEC_FLAG_COPY_OPAQUE; // for `packet_of`
 #endif
-    int32_t offered = device ? offer_device(r, c, codec) : 0;
+    int32_t offered = device ? offer_device(r, c, codec, begins_inside(st->codecpar, NULL)) : 0;
     if (offered != 0) {
         return offered;
     }
@@ -2927,12 +2938,12 @@ static void shown(reader_t *r, kept_t *k) {
     }
 }
 
-// The device failed in the middle of the film. Puts FFmpeg's own decoder in its place, for good: `reader_next` gives it
-// the packets kept, and `poll_decoder` leaves out as many pictures of each as the device has shown. 0 = that cannot be
-// done, or it was no device that failed.
+// The device failed in the middle of the film, or is not for what comes now. Puts FFmpeg's own decoder in its place, for
+// good: `reader_next` gives it the packets kept, and `poll_decoder` leaves out as many pictures of each as the device has
+// shown. 0 = that cannot be done, or it was no device that failed.
 static int leave_device(reader_t *r) {
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(r->video.ctx->pix_fmt);
-    int device = ANY_DEVICE || (d != NULL && (d->flags & AV_PIX_FMT_FLAG_HWACCEL) != 0);
+    int device = r->unfit || ANY_DEVICE || (d != NULL && (d->flags & AV_PIX_FMT_FLAG_HWACCEL) != 0);
     if (r->fetched == NULL || !device || r->kept_gap || r->n_kept == 0) {
         return 0;
     }
@@ -2949,7 +2960,7 @@ static int leave_device(reader_t *r) {
         av_frame_unref(r->last_skipped);
         r->has_last_skipped = 0;
     }
-    r->by_device = 0;
+    r->by_device = r->from_corner = r->unfit = 0;
     r->catching_up = 1;
     r->kept_next = 0;
     return 1;
@@ -4840,8 +4851,10 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             r->await_key = 0;
         }
         if (d == &r->video) {
-            kept = r->fetched != NULL ? keep(r, r->pkt, r->video_sent + 1) : 0;
-            rc = send_video(r, r->pkt, ++r->video_sent);
+            r->video_sent++;
+            r->unfit = r->unfit || (r->from_corner && begins_inside(r->fmt->streams[d->index]->codecpar, r->pkt));
+            kept = r->fetched != NULL ? keep(r, r->pkt, r->video_sent) : 0;
+            rc = kept == 0 && r->unfit && leave_device(r) ? 0 : send_video(r, r->pkt, r->video_sent);
         } else {
             rc = d == NULL ? 0 : say_delay(r, r->pkt);
             rc = d == NULL || rc < 0 ? rc : avcodec_send_packet(d->ctx, r->pkt);
@@ -4922,9 +4935,10 @@ int32_t pion_ffmpeg_reader_hardware(int64_t h) {
 }
 
 #if defined(PION_FFMPEG_TESTING)
-int pion_ffmpeg_test_has_device(int64_t h) {
+int pion_ffmpeg_test_has_device(int64_t h) { // 2 = one that says where a picture begins
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
-    int has = s != NULL && ((const reader_t *)s->obj)->fetched != NULL;
+    const reader_t *r = s != NULL ? s->obj : NULL;
+    int has = r == NULL || r->fetched == NULL ? 0 : r->from_corner ? 1 : 2;
     if (s != NULL) {
         release(s);
     }

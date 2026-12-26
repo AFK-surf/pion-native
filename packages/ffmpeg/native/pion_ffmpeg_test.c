@@ -8949,7 +8949,7 @@ static void test_video_skip_before(void) {
     pion_ffmpeg_test_device_fails(12, -1, 0);
     h = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), hw_cfg);
     CHECK(h > 0);
-    EQ(pion_ffmpeg_test_has_device(h), 1);
+    CHECK(pion_ffmpeg_test_has_device(h) != 0);
     EQ(pion_ffmpeg_reader_skip_video(h, cutoff), 0);
     int hw_v = 0;
     int64_t hw_audio = 0;
@@ -9281,6 +9281,7 @@ static const test_t TESTS[] = {
     {test_device_lost_times, "device lost times", 0},
 #if defined(PION_FFMPEG_TESTING)
     {test_hevc_tag, "hevc tag", 0},
+    {test_cut_edges, "cut edges", 0},
 #endif
     {test_encoders, "encoders", 0},
     {test_openh264, "openh264", 0},

@@ -8,7 +8,9 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 
 - After a change to a public item or its comment, in `ffmpeg_stream` too, write API.md anew (`pionc run packages/aio/e2e/docs -- write`), and change README.md and README.zh.md together, those of `web/` too.
 - Readers, writers and filters share one table of the Opus packed-state handles (kind checked when pinned, `conn_lock` around every FFmpeg call, never held while taking `g_table_lock`; `close` drains, then frees outside every lock).
-- It links the system's FFmpeg, 5.1 or later, so it is not a workspace member: `pionc test .` must keep working without those libraries. Linux CI installs them and tests the package by path; `scripts/c-suite.sh` leaves it out where pkg-config finds none (an error on Linux CI).
+- A program gets the FFmpeg of `bundled/` that `[prebuilt.default.*]` in `pion.toml` pins, or with `prebuilt = "none"` the system's, 5.1 or later. It is not a workspace member: `pionc test .` must keep working without a download. Linux CI runs both by path: ours in `pionc test packages/ffmpeg` and the packages on top of it, the system's in `scripts/c-suite.sh` (left out where pkg-config finds none, an error on Linux CI), `e2e/net`, `e2e/transcode` and `ffmpeg_devices`.
+- Two FFmpegs in one program must not link: `PION_FFMPEG_SAME_BUILD` (`native/pion_ffmpeg_build.h`) names a symbol by the build whose headers were compiled, so `ffmpeg_devices` beside ours fails with the line that helps in the symbol's name (`ffmpeg_twice` in `scripts/ci-tests.sh`). So `ffmpeg_devices` never gets a table `default` of its own.
+- Whatever ours lacks and the system's may have is refused with the line that changes to it (`PION_FFMPEG_ELSEWHERE`), never with FFmpeg's bare word.
 - Keep the bridge compiling without a deprecation warning from FFmpeg 5.1 to the newest release: guard by `LIB*_VERSION_INT`, and keep the versions in one helper each (`SUPPORTED`, `stream_rotation`, `frame_ticks`).
 - `pion.toml` searches the system's directories last (`-idirafter`, `flags` instead of `search_paths`), because a dependency's search paths come before the program's: keep it so in every package here (`zstd` too), or a program that brings its own links the system's.
 - Every call that opens something starts with `begin`, which refuses libraries of another major version than the headers (`pion_ffmpeg_version_test.c`; nothing in the browser build).
@@ -91,6 +93,11 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 
 ### The builds of `bundled/`
 
+- FFmpeg without x264 takes MPEG-4 Part 2 for MP4, MOV and Matroska when nobody names an encoder: `or_h264` puts the system's H.264 or OpenH264 in its place, for the writer and the transcoder alike. What they get without a `bit_rate` (`usual_bits`, `set_usual_rate`, `set_openh264`) was set by VMAF against x264's defaults on three films, and the table in the READMEs says what came out: measure again after a change to any of them, or with a new OpenH264.
+- `h264_mf` is only taken where it opens, since Windows Server and the N editions may lack Media Foundation.
+- `h264_mf` without a `bit_rate` keeps to a quality (`rate_control=quality`): at one bit rate it spends the same on every picture, whatever it shows, and films with much movement come out far worse.
+- TLS is the system's: SecureTransport on Apple's systems, Schannel on Windows, none on Linux and Android. `build.sh` changes one line of FFmpeg's `tls_securetransport.c`, or `ca_file` is refused there. For the servers of its tests SecureTransport takes only RSA keys as `RSA PRIVATE KEY`, and as a client no certificate for longer than 825 days: `make_certificates` in the net test makes such ones.
+- The archives lie on a prerelease of this repository, `ffmpeg-bundled-<FFmpeg>-<n>`; `prebuilt.tsv` and the tables of `pion.toml` name the same (`ffmpeg_pinned` in `scripts/ci-tests.sh` compares). Never change one that is published: make the next `<n>`.
 - `bundled/` builds the FFmpeg a program ships itself (LGPL only: never `--enable-gpl` / `--enable-nonfree`; every source pinned by SHA-256 in `sources.tsv`; no binary in the repository).
 - `full` and `slim-av1` encode AV1 with SVT-AV1 (`build_svtav1`), `slim` does not, and all decode it.
 - FFmpeg only warns of an entry of `svtav1-params` that is wrong; `strict_svt` makes that an error.

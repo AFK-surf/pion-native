@@ -35,13 +35,13 @@ A film player without a window: it reads, decodes, plays the sound, and says whi
 
 ## Start
 
-First, once for each computer. FFmpeg's libraries have to be there to build and to run:
+First, once for each computer. FFmpeg comes with the package:
 
 | System | Install |
 | --- | --- |
-| Linux (Debian, Ubuntu) | `sudo apt update && sudo apt install git curl python3 build-essential procps libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev` |
-| macOS, arm64 | `xcode-select --install`, then `brew install ffmpeg` ([Homebrew](https://brew.sh)) |
-| Windows, x86-64 | [MSYS2](https://www.msys2.org), and in its UCRT64 window `pacman -S git python mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-ffmpeg`. Not tried yet |
+| Linux (Debian, Ubuntu) | `sudo apt update && sudo apt install git curl python3 build-essential procps` |
+| macOS, arm64 | `xcode-select --install` |
+| Windows, x86-64 | [MSYS2](https://www.msys2.org), and in its UCRT64 window `pacman -S git python mingw-w64-ucrt-x86_64-gcc`. Not tried yet |
 
 1. Install [Pion](https://github.com/AFK-surf/pion). It compiles itself, which takes a minute or two:
 
@@ -154,7 +154,7 @@ First, once for each computer. FFmpeg's libraries have to be there to build and 
 
    The last times are by the player's own clock; nobody recorded the sound. FFmpeg may write `Cannot load libcuda.so.1` before it: it looked for a card of NVIDIA, found none, and decodes without one. On a Mac some pictures may be left out: the system may let a program sleep much longer than the 5 ms it asked for. A window does not sleep, it asks at each refresh of the screen.
 
-A program that ships its own FFmpeg, so that its users install nothing: see [Installing and licence](../ffmpeg/README.md#installing-and-licence) of `ffmpeg`.
+Your users install nothing either: FFmpeg lies beside the program that you build, and both have to be handed on together. How that is done, and how to use the system's FFmpeg instead: see [Installing and licence](../ffmpeg/README.md#installing-and-licence) of `ffmpeg`.
 
 ## In a window
 

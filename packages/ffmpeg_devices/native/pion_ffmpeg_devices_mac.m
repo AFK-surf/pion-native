@@ -20,8 +20,7 @@
 #include "../../ffmpeg/native/pion_ffmpeg_system.h"
 #include "pion_ffmpeg_devices.h"
 
-#include <libavutil/imgutils.h>
-#include <libavutil/mathematics.h>
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <time.h>
@@ -164,8 +163,7 @@ int32_t pion_ffmpeg_mac_ask(int32_t kind) {
 // ---------------------------------------------------------------------------------------------
 
 typedef struct came {
-    AVPacket *pkt;
-    int64_t now_us;
+    pion_ffmpeg_piece_t piece;
     struct came *next;
 } came_t;
 
@@ -190,8 +188,8 @@ typedef struct came {
     pthread_mutex_t lock;
     came_t *first, *last;
     int count;
-    int broken; // why nothing more can come; 0 or a status
-    AVCodecParameters *par; // of what came first
+    int32_t broken; // why nothing more can come: 0 or what `read` answers
+    pion_ffmpeg_raw_t raw; // of what came first; `kind` is 0 until then
 }
 
 - (instancetype)init {
@@ -206,14 +204,13 @@ typedef struct came {
     while (first != NULL) {
         came_t *c = first;
         first = c->next;
-        av_packet_free(&c->pkt);
+        free(c->piece.data);
         free(c);
     }
-    avcodec_parameters_free(&par);
     pthread_mutex_destroy(&lock);
 }
 
-- (int)breakWith:(int)status {
+- (int)breakWith:(int32_t)status {
     pthread_mutex_lock(&lock);
     broken = broken == 0 ? status : broken;
     pthread_mutex_unlock(&lock);
@@ -244,8 +241,19 @@ typedef struct came {
     CGColorSpaceRelease(from);
 }
 
+- (int)makeRoom:(int64_t)size in:(pion_ffmpeg_piece_t *)to {
+    to->data = malloc((size_t)size + PION_FFMPEG_RAW_MORE);
+    if (to->data == NULL) {
+        [self breakWith:-ENOMEM];
+        return 0;
+    }
+    memset(to->data + size, 0, PION_FFMPEG_RAW_MORE);
+    to->size = size;
+    return 1;
+}
+
 // Raw pictures without gaps between the rows. 0 = it is no use.
-- (int)copyPicture:(CMSampleBufferRef)sample to:(AVPacket *)pkt describe:(AVCodecParameters *)p {
+- (int)copyPicture:(CMSampleBufferRef)sample to:(pion_ffmpeg_piece_t *)to describe:(pion_ffmpeg_raw_t *)p {
     CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
     if (image == NULL) {
         return 0;
@@ -257,29 +265,26 @@ typedef struct came {
         x < 0 || y < 0 || width <= 0 || height <= 0 || width > fullWidth || height > fullHeight || x > fullWidth - width || y > fullHeight - height) {
         return [self breakWith:PION_FFMPEG_E_DEVICE_MODE]; // not what `openPictures` asked for
     }
-    p->codec_type = AVMEDIA_TYPE_VIDEO;
-    p->codec_id = AV_CODEC_ID_RAWVIDEO;
-    p->format = isScreen ? AV_PIX_FMT_BGR0 : AV_PIX_FMT_NV12;
+    p->kind = isScreen ? PION_FFMPEG_RAW_BGR0 : PION_FFMPEG_RAW_NV12;
     p->width = width;
     p->height = height;
-    if (isScreen && par == NULL) {
+    if (isScreen && raw.kind == 0) {
         [self readColours:sample];
     }
     if (!isScreen) {
         CFTypeRef matrix = CMFormatDescriptionGetExtension(CMSampleBufferGetFormatDescription(sample), kCMFormatDescriptionExtension_YCbCrMatrix);
-        p->color_range = AVCOL_RANGE_MPEG;
-        p->color_space = matrix == NULL                                                    ? AVCOL_SPC_UNSPECIFIED
-                         : CFEqual(matrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2)  ? AVCOL_SPC_BT709
-                         : CFEqual(matrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_2020)   ? AVCOL_SPC_BT2020_NCL
-                         : CFEqual(matrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4)  ? AVCOL_SPC_SMPTE170M
-                                                                                          : AVCOL_SPC_UNSPECIFIED;
+        p->matrix = matrix == NULL                                                   ? 2
+                    : CFEqual(matrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2) ? 1
+                    : CFEqual(matrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_2020)  ? 9
+                    : CFEqual(matrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4) ? 6
+                                                                                   : 2;
     }
     if (!isScreen && CVPixelBufferGetPlaneCount(image) != 2) {
         return [self breakWith:PION_FFMPEG_E_DEVICE_MODE];
     }
-    int size = av_image_get_buffer_size(p->format, width, height, 1);
-    if (size <= 0 || av_new_packet(pkt, size) < 0) {
-        return [self breakWith:AVERROR(ENOMEM)];
+    size_t across = (size_t)width, down = (size_t)height, half = (across + 1) / 2 * 2; // NV12: a row of both colours
+    if (![self makeRoom:(int64_t)(isScreen ? across * 4 * down : across * down + half * ((down + 1) / 2)) in:to]) {
+        return 0;
     }
     if (CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
         return 0;
@@ -289,19 +294,26 @@ typedef struct came {
     if (isScreen && base != NULL) {
         size_t row = CVPixelBufferGetBytesPerRow(image);
         const vImage_Buffer from = {base + (size_t)y * row + (size_t)x * 4, (size_t)height, (size_t)width, row};
-        const vImage_Buffer to = {pkt->data, (size_t)height, (size_t)width, (size_t)width * 4};
+        const vImage_Buffer into = {to->data, down, across, across * 4};
         // Named for the order ARGB, but they go by place: blue, green, red, and what has no table stays.
-        good = vImageTableLookUp_ARGB8888(&from, &to, toSrgb, toSrgb, toSrgb, NULL, kvImageNoFlags) == kvImageNoError;
+        good = vImageTableLookUp_ARGB8888(&from, &into, toSrgb, toSrgb, toSrgb, NULL, kvImageNoFlags) == kvImageNoError;
     } else if (!isScreen) {
-        const uint8_t *from[4] = {CVPixelBufferGetBaseAddressOfPlane(image, 0), CVPixelBufferGetBaseAddressOfPlane(image, 1)};
-        const int row[4] = {(int)CVPixelBufferGetBytesPerRowOfPlane(image, 0), (int)CVPixelBufferGetBytesPerRowOfPlane(image, 1)};
-        good = from[0] != NULL && from[1] != NULL && av_image_copy_to_buffer(pkt->data, size, from, row, p->format, width, height, 1) == size;
+        const uint8_t *light = CVPixelBufferGetBaseAddressOfPlane(image, 0), *colour = CVPixelBufferGetBaseAddressOfPlane(image, 1);
+        size_t lightRow = CVPixelBufferGetBytesPerRowOfPlane(image, 0), colourRow = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
+        good = light != NULL && colour != NULL && lightRow >= across && colourRow >= half;
+        uint8_t *at = to->data;
+        for (size_t i = 0; good && i < down; i++, at += across) {
+            memcpy(at, light + i * lightRow, across);
+        }
+        for (size_t i = 0; good && i < (down + 1) / 2; i++, at += half) {
+            memcpy(at, colour + i * colourRow, half);
+        }
     }
     CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
     return good;
 }
 
-- (int)copySound:(CMSampleBufferRef)sample to:(AVPacket *)pkt describe:(AVCodecParameters *)p {
+- (int)copySound:(CMSampleBufferRef)sample to:(pion_ffmpeg_piece_t *)to describe:(pion_ffmpeg_raw_t *)p {
     CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
     const AudioStreamBasicDescription *d = CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sample));
     size_t size = block == NULL ? 0 : CMBlockBufferGetDataLength(block);
@@ -313,15 +325,10 @@ typedef struct came {
         ((d->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0 && d->mChannelsPerFrame > 1)) {
         return [self breakWith:PION_FFMPEG_E_DEVICE_MODE]; // not what `openSound` asked for
     }
-    p->codec_type = AVMEDIA_TYPE_AUDIO;
-    p->codec_id = AV_CODEC_ID_PCM_S16LE;
-    p->format = AV_SAMPLE_FMT_S16;
-    p->sample_rate = (int)lrint(d->mSampleRate);
-    av_channel_layout_default(&p->ch_layout, (int)d->mChannelsPerFrame);
-    if (av_new_packet(pkt, (int)size) < 0) {
-        return [self breakWith:AVERROR(ENOMEM)];
-    }
-    return CMBlockBufferCopyDataBytes(block, 0, size, pkt->data) == kCMBlockBufferNoErr;
+    p->kind = PION_FFMPEG_RAW_S16;
+    p->sample_rate = (int32_t)lrint(d->mSampleRate);
+    p->channels = (int32_t)d->mChannelsPerFrame;
+    return [self makeRoom:(int64_t)size in:to] && CMBlockBufferCopyDataBytes(block, 0, size, to->data) == kCMBlockBufferNoErr;
 }
 
 - (void)captureOutput:(AVCaptureOutput *)o didOutputSampleBuffer:(CMSampleBufferRef)sample fromConnection:(AVCaptureConnection *)connection {
@@ -344,26 +351,22 @@ typedef struct came {
     double ago = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(host), at));
 
     came_t *c = calloc(1, sizeof(*c));
-    AVPacket *pkt = av_packet_alloc();
-    AVCodecParameters *p = avcodec_parameters_alloc();
-    int good = c != NULL && pkt != NULL && p != NULL
-                   ? (isSound ? [self copySound:sample to:pkt describe:p] : [self copyPicture:sample to:pkt describe:p])
-                   : [self breakWith:AVERROR(ENOMEM)];
-    if (good) {
-        pkt->flags |= AV_PKT_FLAG_KEY;
-        pkt->pts = pkt->dts = isfinite(ago) && fabs(ago) < 3600 ? now - (int64_t)(ago * 1e6) - halfPicture : AV_NOPTS_VALUE;
+    if (c == NULL) {
+        [self breakWith:-ENOMEM];
+        return;
+    }
+    pion_ffmpeg_raw_t is = {.matrix = 2};
+    if (isSound ? [self copySound:sample to:&c->piece describe:&is] : [self copyPicture:sample to:&c->piece describe:&is]) {
+        c->piece.pts_us = isfinite(ago) && fabs(ago) < 3600 ? now - (int64_t)(ago * 1e6) - halfPicture : PION_FFMPEG_RAW_NO_TIME;
+        c->piece.now_us = now;
         pthread_mutex_lock(&lock);
-        if (par == NULL) {
-            par = p;
-            p = NULL;
-        } else if (isSound ? par->sample_rate != p->sample_rate || par->ch_layout.nb_channels != p->ch_layout.nb_channels
-                           : par->width != p->width || par->height != p->height || par->format != p->format) {
-            broken = broken == 0 ? AVERROR_EOF : broken; // it became another device, for all that follows
+        if (raw.kind == 0) {
+            raw = is;
+        } else if (isSound ? raw.sample_rate != is.sample_rate || raw.channels != is.channels
+                           : raw.width != is.width || raw.height != is.height || raw.kind != is.kind) {
+            broken = broken == 0 ? PION_FFMPEG_RAW_GONE : broken; // it became another device, for all that follows
         }
         if (broken == 0) { // else the reader would take it for one of the size it knows
-            c->pkt = pkt;
-            c->now_us = now;
-            pkt = NULL;
             if (last != NULL) {
                 last->next = c;
             } else {
@@ -372,22 +375,21 @@ typedef struct came {
             last = c;
             c = NULL;
             if (++count > (isSound ? MOST_SOUNDS : MOST_PICTURES)) { // the gap is seen, and counted, in the bridge
-                came_t *old = first;
-                first = old->next;
+                c = first;
+                first = c->next;
                 count--;
-                av_packet_free(&old->pkt);
-                free(old);
             }
         }
         pthread_mutex_unlock(&lock);
     }
-    av_packet_free(&pkt);
-    avcodec_parameters_free(&p);
-    free(c);
+    if (c != NULL) {
+        free(c->piece.data);
+        free(c);
+    }
 }
 
 // The rate of pictures, set to what is asked for. A format is chosen by its size only when one is asked for.
-- (int32_t)setCamera:(const int64_t *)cells rate:(AVRational *)rate {
+- (int32_t)setCamera:(const int64_t *)cells rate:(pion_ffmpeg_raw_t *)rate {
     int width = (int)cells[PION_FFMPEG_DCFG_WIDTH], height = (int)cells[PION_FFMPEG_DCFG_HEIGHT];
     double fps = (double)cells[PION_FFMPEG_DCFG_FPS] / (double)cells[PION_FFMPEG_DCFG_FPS_DEN];
     AVCaptureDeviceFormat *format = nil;
@@ -417,12 +419,13 @@ typedef struct came {
                                                                : CMTimeMake(cells[PION_FFMPEG_DCFG_FPS_DEN], (int32_t)cells[PION_FFMPEG_DCFG_FPS]);
         device.activeVideoMinFrameDuration = each;
         device.activeVideoMaxFrameDuration = each;
-        *rate = av_make_q((int)cells[PION_FFMPEG_DCFG_FPS], (int)cells[PION_FFMPEG_DCFG_FPS_DEN]);
+        rate->rate_num = cells[PION_FFMPEG_DCFG_FPS];
+        rate->rate_den = cells[PION_FFMPEG_DCFG_FPS_DEN];
     }
     return 0;
 }
 
-- (int32_t)openPictures:(const char *)name cells:(const int64_t *)cells rate:(AVRational *)rate {
+- (int32_t)openPictures:(const char *)name cells:(const int64_t *)cells rate:(pion_ffmpeg_raw_t *)rate {
     NSMutableDictionary *want = [NSMutableDictionary dictionary];
     AVCaptureInput *input = nil;
     if (device == nil) {
@@ -430,14 +433,15 @@ typedef struct came {
         display = (CGDirectDisplayID)number;
         size_t width = 0, height = 0;
         if (number != display || !CGDisplayIsActive(display) || !size_of_screen(display, &width, &height)) {
-            return AVERROR(ENOENT);
+            return -ENOENT;
         }
         AVCaptureScreenInput *screen = [[AVCaptureScreenInput alloc] initWithDisplayID:display];
         screen.minFrameDuration = CMTimeMake(cells[PION_FFMPEG_DCFG_FPS_DEN], (int32_t)cells[PION_FFMPEG_DCFG_FPS]);
         screen.capturesCursor = cells[PION_FFMPEG_DCFG_CURSOR] != 0;
         input = screen;
-        *rate = av_make_q((int)cells[PION_FFMPEG_DCFG_FPS], (int)cells[PION_FFMPEG_DCFG_FPS_DEN]);
-        halfPicture = av_rescale(500000, rate->den, rate->num);
+        rate->rate_num = cells[PION_FFMPEG_DCFG_FPS];
+        rate->rate_den = cells[PION_FFMPEG_DCFG_FPS_DEN];
+        halfPicture = llrint(5e5 * (double)rate->rate_den / (double)rate->rate_num);
         x = (int)cells[PION_FFMPEG_DCFG_X];
         y = (int)cells[PION_FFMPEG_DCFG_Y];
         w = cells[PION_FFMPEG_DCFG_WIDTH] > 0 ? (int)cells[PION_FFMPEG_DCFG_WIDTH] : (int)width;
@@ -451,11 +455,11 @@ typedef struct came {
         NSError *e = nil;
         input = [AVCaptureDeviceInput deviceInputWithDevice:device error:&e];
         if (input == nil) {
-            return AVERROR(EIO);
+            return -EIO;
         }
     }
     if (input == nil || ![session canAddInput:input]) {
-        return AVERROR(EIO);
+        return -EIO;
     }
     [session addInput:input];
     want[(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey] = @(device == nil ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
@@ -469,7 +473,7 @@ typedef struct came {
 - (int32_t)openSound:(const int64_t *)cells {
     AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:NULL];
     if (input == nil || ![session canAddInput:input]) {
-        return AVERROR(EIO);
+        return -EIO;
     }
     const AudioStreamBasicDescription *d = CMAudioFormatDescriptionGetStreamBasicDescription(device.activeFormat.formatDescription);
     int64_t rate = cells[PION_FFMPEG_DCFG_RATE], channels = cells[PION_FFMPEG_DCFG_CHANNELS];
@@ -494,14 +498,14 @@ typedef struct came {
     return 0;
 }
 
-- (int32_t)start:(const char *)format id:(const char *)name cells:(const int64_t *)cells rate:(AVRational *)rate {
+- (int32_t)start:(const char *)format id:(const char *)name cells:(const int64_t *)cells rate:(pion_ffmpeg_raw_t *)rate {
     isSound = strcmp(format, "mac-microphone") == 0;
     session = [[AVCaptureSession alloc] init];
     queue = dispatch_queue_create("pion_ffmpeg_devices", DISPATCH_QUEUE_SERIAL);
     if (strcmp(format, "mac-screen") != 0) {
         device = [AVCaptureDevice deviceWithUniqueID:@(name)];
         if (device == nil || ![device hasMediaType:isSound ? AVMediaTypeAudio : AVMediaTypeVideo]) {
-            return AVERROR(ENOENT);
+            return -ENOENT;
         }
     }
     int32_t st = isSound ? [self openSound:cells] : [self openPictures:name cells:cells rate:rate];
@@ -509,22 +513,23 @@ typedef struct came {
         return st;
     }
     if (![session canAddOutput:output]) {
-        return AVERROR(EIO);
+        return -EIO;
     }
     [session addOutput:output];
     int locked = 0;
     @try {
         if (!isSound && device != nil) { // until the session runs, or it sets the format back
             locked = [device lockForConfiguration:NULL];
-            st = locked ? [self setCamera:cells rate:rate] : AVERROR(EBUSY);
+            st = locked ? [self setCamera:cells rate:rate] : -EBUSY;
         }
         if (st == 0) {
             [session startRunning];
         }
-        if (st == 0 && !isSound && device != nil && rate->num == 0) {
+        if (st == 0 && !isSound && device != nil && rate->rate_num == 0) {
             CMTime each = device.activeVideoMinFrameDuration;
             if (CMTIME_IS_NUMERIC(each) && each.value > 0) {
-                av_reduce(&rate->num, &rate->den, each.timescale, each.value, 1000000);
+                rate->rate_num = each.timescale;
+                rate->rate_den = each.value;
             }
         }
     } @finally { // `mac_open` catches what they throw, and the device is one for the whole program
@@ -532,13 +537,13 @@ typedef struct came {
             [device unlockForConfiguration];
         }
     }
-    return st != 0 ? st : session.running ? 0 : AVERROR(EIO);
+    return st != 0 ? st : session.running ? 0 : -EIO;
 }
 
-- (int)take:(AVPacket *)pkt now:(int64_t *)now {
+- (int32_t)take:(pion_ffmpeg_piece_t *)piece {
     pthread_mutex_lock(&lock);
     came_t *c = first;
-    int st = c != NULL ? 0 : broken != 0 ? broken : AVERROR(EAGAIN);
+    int32_t st = c != NULL ? 0 : broken != 0 ? broken : PION_FFMPEG_RAW_LATER;
     if (c != NULL) {
         first = c->next;
         last = first == NULL ? NULL : last;
@@ -546,9 +551,7 @@ typedef struct came {
     }
     pthread_mutex_unlock(&lock);
     if (c != NULL) {
-        av_packet_move_ref(pkt, c->pkt);
-        *now = c->now_us;
-        av_packet_free(&c->pkt);
+        *piece = c->piece;
         free(c);
     }
     return st;
@@ -562,14 +565,20 @@ typedef struct came {
     }
     looked = now;
     if (device != nil ? !device.connected : !CGDisplayIsOnline(display)) {
-        [self breakWith:AVERROR_EOF];
+        [self breakWith:PION_FFMPEG_RAW_GONE];
     }
 }
 
-- (int)hasSome:(AVCodecParameters *)to status:(int32_t *)st {
+- (int)hasSome:(pion_ffmpeg_raw_t *)to status:(int32_t *)st {
     pthread_mutex_lock(&lock);
     int some = first != NULL;
-    *st = some ? (avcodec_parameters_copy(to, par) < 0 ? AVERROR(ENOMEM) : 0) : broken;
+    *st = some ? 0 : broken;
+    if (some) { // the rate is known already
+        const int64_t num = to->rate_num, den = to->rate_den;
+        *to = raw;
+        to->rate_num = num;
+        to->rate_den = den;
+    }
     pthread_mutex_unlock(&lock);
     return some;
 }
@@ -603,18 +612,19 @@ static void mac_close(void *device) {
 }
 
 static int32_t mac_open(const char *format, const char *name, const int64_t *cells, int (*is_over)(void *), void *opaque,
-                        AVCodecParameters *par, AVRational *rate, void **device) {
-    *rate = av_make_q(0, 1);
+                        pion_ffmpeg_raw_t *raw, void **device) {
+    raw->rate_num = 0;
+    raw->rate_den = 1;
     @autoreleasepool {
         PionCapture *c = [[PionCapture alloc] init];
         int32_t st;
         @try {
-            st = [c start:format id:name cells:cells rate:rate];
+            st = [c start:format id:name cells:cells rate:raw];
         } @catch (NSException *e) { // what AVFoundation says of a setting that the device does not have
             (void)e;
             st = PION_FFMPEG_E_DEVICE_MODE;
         }
-        while (st == 0 && ![c hasSome:par status:&st]) {
+        while (st == 0 && ![c hasSome:raw status:&st]) {
             [c look];
             if (is_over(opaque)) {
                 st = PION_FFMPEG_E_BAD_HANDLE;
@@ -623,19 +633,21 @@ static int32_t mac_open(const char *format, const char *name, const int64_t *cel
         }
         if (st != 0) {
             mac_close((void *)CFBridgingRetain(c));
-            return st == AVERROR_EOF ? PION_FFMPEG_E_DEVICE_GONE : st;
+            return st == PION_FFMPEG_RAW_GONE ? PION_FFMPEG_E_DEVICE_GONE : st;
         }
         *device = (void *)CFBridgingRetain(c);
         return 0;
     }
 }
 
-static int mac_read(void *device, AVPacket *pkt, int64_t *now) {
+static int32_t mac_read(void *device, pion_ffmpeg_piece_t *piece) {
     @autoreleasepool {
         PionCapture *c = (__bridge PionCapture *)device;
         [c look];
-        return [c take:pkt now:now];
+        return [c take:piece];
     }
 }
 
-const pion_ffmpeg_system_t pion_ffmpeg_mac = {sizeof(pion_ffmpeg_system_t), mac_open, mac_read, mac_close};
+const pion_ffmpeg_system_t pion_ffmpeg_mac = {
+    sizeof(pion_ffmpeg_system_t), mac_open, mac_read, mac_close, sizeof(pion_ffmpeg_raw_t), sizeof(pion_ffmpeg_piece_t),
+};

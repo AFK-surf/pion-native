@@ -4,7 +4,7 @@
 
 #include "pion_ffmpeg_devices.h"
 
-#if defined(__APPLE__) // reads the devices itself, without libavdevice
+#if defined(__APPLE__) // reads the devices itself, without libavdevice or anything else of FFmpeg
 #include "../../ffmpeg/native/pion_ffmpeg_system.h"
 #else
 #if defined(__has_include)
@@ -18,9 +18,8 @@
 #endif
 
 #include <libavdevice/avdevice.h>
+#include "../../ffmpeg/native/pion_ffmpeg_build.h"
 #endif
-#include <libavutil/bprint.h>
-#include <libavutil/mem.h>
 
 #include <errno.h>
 #include <stdio.h>
@@ -47,6 +46,7 @@ void pion_ffmpeg_devices_register(void) {
 #if defined(__APPLE__)
     pion_ffmpeg_use_system(&pion_ffmpeg_mac);
 #else
+    PION_FFMPEG_SAME_BUILD(); // or the program does not link: packages/ffmpeg came with another FFmpeg than this one
     avdevice_register_all();
 #endif
 }
@@ -55,24 +55,42 @@ void pion_ffmpeg_devices_free(void *p) { free(p); }
 #if defined(ON_LINUX) || defined(_WIN32) || defined(__APPLE__)
 #define CAN_LIST 1
 typedef struct list {
-    AVBPrint text;
+    char *text; // of `len` bytes, without a 0 at the end
+    size_t len, cap;
+    int is_short; // there was no memory for all of it
     int32_t n;
 } list_t;
 
+static void put_char(list_t *l, char c) {
+    if (l->len == l->cap) {
+        size_t cap = l->cap == 0 ? 1024 : l->cap * 2;
+        char *more = l->is_short ? NULL : realloc(l->text, cap);
+        if (more == NULL) {
+            l->is_short = 1;
+            return;
+        }
+        l->text = more;
+        l->cap = cap;
+    }
+    l->text[l->len++] = c;
+}
+
 // What the system says goes into one field of a line.
-static void put_field(AVBPrint *b, const char *s) {
+static void put_field(list_t *l, const char *s) {
     for (; s != NULL && *s != 0; s++) {
-        av_bprint_chars(b, (unsigned char)*s < 32 ? ' ' : *s, 1);
+        put_char(l, (unsigned char)*s < 32 ? ' ' : *s);
     }
 }
 
 static void put_device(list_t *l, const char *format, const char *id, const char *name, int is_default) {
-    put_field(&l->text, format);
-    av_bprint_chars(&l->text, '\t', 1);
-    put_field(&l->text, id);
-    av_bprint_chars(&l->text, '\t', 1);
-    put_field(&l->text, name != NULL && *name != 0 ? name : id);
-    av_bprintf(&l->text, "\t%d\n", is_default != 0);
+    put_field(l, format);
+    put_char(l, '\t');
+    put_field(l, id);
+    put_char(l, '\t');
+    put_field(l, name != NULL && *name != 0 ? name : id);
+    put_char(l, '\t');
+    put_char(l, is_default ? '1' : '0');
+    put_char(l, '\n');
     l->n++;
 }
 #endif
@@ -357,16 +375,15 @@ int32_t pion_ffmpeg_devices_list(int32_t kind, char **out) {
     *out = NULL;
 #if defined(CAN_LIST)
     list_t l = {.n = 0};
-    av_bprint_init(&l.text, 0, AV_BPRINT_SIZE_UNLIMITED);
     pion_ffmpeg_devices_register();
     list_all(&l, kind);
-    int whole = av_bprint_is_complete(&l.text);
-    *out = whole && l.n > 0 ? malloc((size_t)l.text.len + 1) : NULL;
-    if (*out != NULL) {
-        memcpy(*out, l.text.str, (size_t)l.text.len + 1);
+    put_char(&l, 0);
+    if (l.n == 0 || l.is_short) {
+        free(l.text);
+        return l.n == 0 ? 0 : PION_FFMPEG_DEVICES_E_NOMEM;
     }
-    av_bprint_finalize(&l.text, NULL);
-    return l.n == 0 ? 0 : *out == NULL ? PION_FFMPEG_DEVICES_E_NOMEM : l.n;
+    *out = l.text;
+    return l.n;
 #else
     (void)kind;
     return 0;

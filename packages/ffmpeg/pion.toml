@@ -1,14 +1,15 @@
 [package]
 name = "ffmpeg"
-version = "0.24.0"
+version = "0.26.0"
 license = "MIT"
-description = "Audio and video files for Pion over the system FFmpeg libraries: probe, decode to RGBA / PCM16, exact seek, filter graphs, encode and mux, trim and join without re-encoding"
+description = "Audio and video files for Pion over the FFmpeg libraries, which come along: probe, decode to RGBA / PCM16, exact seek, filter graphs, encode and mux, trim and join without re-encoding"
 
 [dependencies]
 
-# FFmpeg 5.1 or later, linked as the system has it (its own licence, LGPL or GPL, comes with the
-# copy that is linked; see README). The system's directories are searched last (`-idirafter`, and `flags`
-# rather than `search_paths`), so that a program that brings its own FFmpeg gets that one.
+# A program gets the FFmpeg of `[prebuilt.default.*]` below, unless its pion.toml says `prebuilt = "none"` in
+# `[link.dep.ffmpeg]`: then the system's, 5.1 or later (its own licence, LGPL or GPL, comes with the copy that is linked;
+# see README), or its own. The system's directories are searched last (`-idirafter`, and `flags` rather than
+# `search_paths`), so that these two win.
 [link.linux]
 c_sources = ["native/pion_ffmpeg.c"]
 cc_flags = ["-idirafter/usr/include/ffmpeg"]
@@ -24,7 +25,7 @@ libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil"]
 c_sources = ["native/pion_ffmpeg.c"]
 libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil"]
 
-# These systems have no FFmpeg of their own: the program brings one (bundled/).
+# Neither these systems nor the tables below have an FFmpeg for them: the program brings one (bundled/).
 [link.ios]
 c_sources = ["native/pion_ffmpeg.c"]
 libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil"]
@@ -35,3 +36,45 @@ libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil", "m
 
 [link.test]
 c_sources = ["native/test_tmp.c"]
+
+# The FFmpeg that a program gets when it says nothing, and with `prebuilt = "slim"` a smaller one (bundled/README.md says
+# what is in each). The same archives as in bundled/prebuilt.tsv; scripts/ci-tests.sh compares.
+[prebuilt.default.amd64_sysv]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-linux-x86_64-full.tar.xz"
+sha256 = "e7b325777f57129dd6abe872625e601f032f73f5ab053d99533a564cec546a4a"
+
+[prebuilt.default.arm64]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-linux-arm64-full.tar.xz"
+sha256 = "ed2181a30c506797805548ca69398ca366f6cee9dd8b6db44cc78003c007feee"
+
+[prebuilt.default.amd64_win]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-windows-x86_64-full.tar.xz"
+sha256 = "0e64735cdbab5e1ff197d4b27b71c1a20684aa87ec51ae99b61d305058a39523"
+
+[prebuilt.default.arm64_apple]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-macos-arm64-full.tar.xz"
+sha256 = "501039c627a9a3b8d7b1bb48d2844b98bc9525acf07466a4994cde2ccea14163"
+
+[prebuilt.default.amd64_apple]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-macos-x86_64-full.tar.xz"
+sha256 = "81802b40ba8e5609211f492df845b551a49328812b42b90e93ad9ae43476c9b5"
+
+[prebuilt.slim.amd64_sysv]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-linux-x86_64-slim.tar.xz"
+sha256 = "1292a1ce7cecd4059c725dd7fb2129d93daaef1caac5f9ffd3712f162110dfda"
+
+[prebuilt.slim.arm64]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-linux-arm64-slim.tar.xz"
+sha256 = "f08fee13efc04c4d92bbe3a9bad2d95adb1629c454f72ffdaf0068c52f12f205"
+
+[prebuilt.slim.amd64_win]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-windows-x86_64-slim.tar.xz"
+sha256 = "f7808724574deac2c4959cc1158594f49ba6a3676463f6b18b5bd9e05d95f99b"
+
+[prebuilt.slim.arm64_apple]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-macos-arm64-slim.tar.xz"
+sha256 = "abb5dad7fa5972ca402933003a38676da9e3aab69b377448d481e1f99ffbe5b5"
+
+[prebuilt.slim.amd64_apple]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-macos-x86_64-slim.tar.xz"
+sha256 = "b783385b20c52f6d2b59327999e2c796d2c3c0d34e6ab1af6a45adec347d2cbc"

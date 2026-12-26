@@ -312,21 +312,83 @@ static AVStream *plain_stream(grab_t *g) {
     return st;
 }
 
+#if AV_INPUT_BUFFER_PADDING_SIZE > PION_FFMPEG_RAW_MORE
+#error "PION_FFMPEG_RAW_MORE is too small for this FFmpeg"
+#endif
+
+// What packages/ffmpeg_devices says of a device, in FFmpeg's words. 0 = there is no such thing.
+static int raw_stream(AVStream *st, const pion_ffmpeg_raw_t *raw) {
+    AVCodecParameters *p = st->codecpar;
+    if (raw->kind == PION_FFMPEG_RAW_S16) {
+        if (raw->sample_rate <= 0 || raw->channels <= 0) {
+            return 0;
+        }
+        p->codec_type = AVMEDIA_TYPE_AUDIO;
+        p->codec_id = AV_CODEC_ID_PCM_S16LE;
+        p->format = AV_SAMPLE_FMT_S16;
+        p->sample_rate = raw->sample_rate;
+        av_channel_layout_default(&p->ch_layout, raw->channels);
+        return 1;
+    }
+    if ((raw->kind != PION_FFMPEG_RAW_BGR0 && raw->kind != PION_FFMPEG_RAW_NV12) || raw->rate_num < 0 || raw->rate_den <= 0) {
+        return 0;
+    }
+    p->codec_type = AVMEDIA_TYPE_VIDEO;
+    p->codec_id = AV_CODEC_ID_RAWVIDEO;
+    p->format = raw->kind == PION_FFMPEG_RAW_BGR0 ? AV_PIX_FMT_BGR0 : AV_PIX_FMT_NV12;
+    p->width = raw->width;
+    p->height = raw->height;
+    if (raw->kind == PION_FFMPEG_RAW_NV12) {
+        p->color_range = AVCOL_RANGE_MPEG;
+        p->color_space = (enum AVColorSpace)raw->matrix;
+    }
+    av_reduce(&st->avg_frame_rate.num, &st->avg_frame_rate.den, raw->rate_num, raw->rate_den, 1000000);
+    return 1;
+}
+
 static int32_t system_open(grab_t *g) {
     const pion_ffmpeg_system_t *s = g_system;
-    if (s == NULL || s->size != (int64_t)sizeof(*s)) {
+    if (s == NULL || s->size != (int64_t)sizeof(*s) || s->raw_size != (int64_t)sizeof(pion_ffmpeg_raw_t) ||
+        s->piece_size != (int64_t)sizeof(pion_ffmpeg_piece_t)) {
         return PION_FFMPEG_E_NO_DEVICES;
     }
     AVStream *st = plain_stream(g);
     if (st == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
-    int32_t rc = s->open(g->format, g->id, g->cells, capture_is_over, g->c, st->codecpar, &st->avg_frame_rate, &g->device);
+    pion_ffmpeg_raw_t raw = {.matrix = AVCOL_SPC_UNSPECIFIED, .rate_den = 1};
+    int32_t rc = s->open(g->format, g->id, g->cells, capture_is_over, g->c, &raw, &g->device);
     if (rc != 0) {
         return status_of(rc);
     }
     g->system = s;
-    return grab_check(g, st);
+    return raw_stream(st, &raw) ? grab_check(g, st) : PION_FFMPEG_E_DEVICE_MODE;
+}
+
+static void raw_free(void *opaque, uint8_t *data) {
+    (void)opaque;
+    free(data);
+}
+
+static int system_next(grab_t *g, AVPacket *pkt, int64_t *now) {
+    pion_ffmpeg_piece_t p = {0};
+    int32_t rc = g->system->read(g->device, &p);
+    if (rc != 0) {
+        return rc == PION_FFMPEG_RAW_LATER ? AVERROR(EAGAIN) : rc == PION_FFMPEG_RAW_GONE ? AVERROR_EOF : rc;
+    }
+    pkt->buf = p.size > 0 && p.size <= INT_MAX - PION_FFMPEG_RAW_MORE
+                   ? av_buffer_create(p.data, (size_t)p.size + PION_FFMPEG_RAW_MORE, raw_free, NULL, 0)
+                   : NULL;
+    if (pkt->buf == NULL) {
+        free(p.data);
+        return AVERROR(ENOMEM);
+    }
+    pkt->data = p.data;
+    pkt->size = (int)p.size;
+    pkt->flags |= AV_PKT_FLAG_KEY;
+    pkt->pts = pkt->dts = p.pts_us == PION_FFMPEG_RAW_NO_TIME ? AV_NOPTS_VALUE : p.pts_us;
+    *now = p.now_us;
+    return 0;
 }
 
 #if defined(PION_FFMPEG_TESTING)
@@ -355,7 +417,7 @@ static int grab_read(grab_t *g, AVPacket *pkt, int64_t *now, int64_t *real) {
 #endif
     if (g->system != NULL) {
         *real = 0;
-        return g->system->read(g->device, pkt, now);
+        return system_next(g, pkt, now);
     }
     int rc = av_read_frame(g->fmt, pkt);
     *now = now_us();

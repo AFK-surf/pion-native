@@ -20,6 +20,7 @@
 | 播放、暂停 | `play`、`pause` |
 | 现在该画什么 | `picture`：`New` 是新画面，`Unchanged` 是接着显示上一张，`Empty` 是还没有画面 |
 | 下一次刷新屏幕时该画什么 | `picture`，把那个时刻填进 `at_mono_us` |
+| 放 4K 或 HDR 的片子，画面不拷贝（macOS） | `PlayerOptions` 里的 `surfaces`，再用 [`picture_decoded`](#4k-和-hdr画面留在显存里) 代替 `picture` |
 | 显示放到哪里、总长多少、是不是在等数据 | `state` |
 | 跳转，比如用户在拖进度条 | `seek` |
 | 变速、调音量 | `set_rate`、`set_volume` |
@@ -29,9 +30,9 @@
 
 **还没有的**：
 
-- 窗口：播放器给你的是内存里的 RGBA 画面
+- 窗口：播放器把画面交给你，显示是你的程序的事
 - iOS 和 Android，因为 `audio_out` 在那里不能放声音
-- 让画面一直留在显存里。能用显卡解码时会用，但每张画面都要拷贝出来
+- 在 Linux 和 Windows 上让画面留在显存里。那里能用显卡解码时会用，但每张画面都要拷贝出来
 
 ## 从这里开始
 
@@ -168,21 +169,60 @@
 - **片子坏了**，`status` 是 `Failed`，`error` 说明坏在什么时间。用 `seek` 可以跳过去接着放。
 - `close` 会马上停住声音，再到单独的线程里放开声卡，因为 Mac 接着蓝牙耳机时，这一步可能要一两秒。
 
+## 4K 和 HDR：画面留在显存里
+
+一张 4K 画面转成 RGBA 有 33 MB；如果片子是 HDR，在 M4 的 Mac 上光转这一张就要 28 毫秒左右：每秒 60 张来不及，30 张也很勉强。在 macOS 上，画面可以留在显卡解码出来的地方，由你的程序交给系统的图层（`AVSampleBufferDisplayLayer`）。图层按片子原来的颜色显示，HDR 也一样。
+
+打开片子时用 `ffmpeg_player::PlayerOptions::{ ..ffmpeg_player::player_options(), surfaces: true }`，然后：
+
+```pion
+/// Shows what belongs on the screen now: call it each time the window draws. `show` and `upload` are the program's own; the
+/// first is a native function that gives a `CVPixelBufferRef` to the layer.
+fn show_now(p : ffmpeg_player::Player) -> Unit {
+  match p.picture_decoded() {
+    Surface(s) => {
+      let _ = s.with_pixel_buffer(fn(picture) { unsafe { show(picture.ptr(), s.rotation, s.mirrored) } })
+      let _ = s.close() // always, or its memory is never given back
+    }
+    Rgba(f) => upload(f.rgba, f.width, f.height)
+    Unchanged => () // go on showing the last one
+    Empty => () // nothing to show yet
+  }
+}
+```
+
+- **两种都要接得住。** 留不下来的画面会以 `Rgba` 给你，放到一半也可能换过来：显卡解不了的片子、`Feed` 里比声音早好几秒的一部分画面、`open_stream` 放的片子，以及 Linux 和 Windows 上的一切。`state` 里的 `on_surface` 告诉你上一张走的是哪条路。
+- **要自己转正。** 显存里的画面是片子里存的样子，手机拍的往往是躺着存的：`mirrored` 为真就先左右翻转，再顺时针转 `rotation` 度。`Rgba` 已经是正的，也已经转成 SDR。
+- **每张用完就 `close`。** 交出去以后就可以关，图层自己会留住正在显示的那张。攒到 64 张左右没关，片子就以 `Failed` 结束。
+- `width`、`height` 和 `Hardware::Off` 不能和 `surfaces` 一起用，会返回 `BadArg`。
+
+下面是在一台 M4 的 Mac mini 上量的：三个 3840 x 2160 的片子，各放十秒、放三遍，从读文件算到画面交到你的程序手里，没有窗口。处理器一栏以一个核为 100%：
+
+| 片子 | 转成 RGBA | 留在显存里 |
+| --- | --- | --- |
+| HDR（HEVC），每秒 30 张 | 每秒显示 26 张，300 张里丢 30 到 39 张；处理器 91% | 30 张全显示；处理器 2% |
+| SDR（H.264），每秒 60 张 | 60 张全显示；处理器 47% | 60 张全显示；处理器 3% |
+| HDR（HEVC），每秒 60 张 | 每秒显示 26 张，600 张里丢 340 张左右；处理器 88% | 60 张全显示；处理器 2% |
+
+在一台 M5 Pro 的 Mac 上，放进 1280 x 720 的窗口里：最后那个片子留在显存里，60 张全显示，整个程序占一个核的 17%；转成 RGBA，每秒只显示 32 张，占 120%。
+
+`Surface` 还能做什么，比如截图，见 [`ffmpeg` 的说明](../ffmpeg/README.zh.md#画面留在显存里surfaces)。
+
 ## 内存
 
-解码好的画面在内存里排队，等着轮到自己：最多 128 MiB（`max_video_queue_bytes`），但不管多大，至少留两张。一张 4K 画面是 33 MB。
+解码好的画面在内存里排队，等着轮到自己：最多 128 MiB（`max_video_queue_bytes`），但不管多大，至少留两张。一张 4K 画面是 33 MB，留在显存里的按 25 MB 算。
 
-文件和内存里的片子由两个线程来读，一个读画面，一个读声音，谁也不用等谁。`Feed` 和网络流只有一个线程读；声音不够时，会让更多画面排队，上限不变。
+文件和内存里的片子由两个线程来读，一个读画面，一个读声音，谁也不用等谁。`Feed` 和网络流只有一个线程读：它要读到手里有一秒的声音为止，排在这些声音前面的画面也一起等着，可能超过上限。
 
 ## 哪些平台真机试过
 
 | 系统 | 试过 | 没试过 |
 | --- | --- | --- |
 | Linux，x86-64 | [从这里开始](#从这里开始)的每一步，从空的 Debian 13 一直走到片子放完，没有声卡。CI 用假的声音设备跑这个包的测试 | 真声卡 |
-| macOS，arm64 | 同样的步骤，用户目录是空的。一台真的 Mac（M5 Pro，macOS 27），用自带的扬声器放，FFmpeg 不是用 Homebrew 装的；还有 GitHub 的 macOS 15，那是虚拟机。1253 张画面里最多有 18 张来晚了。在真的 Mac 上查过：每一张都是因为程序本来只等 5 毫秒，系统却让它等了 40 多毫秒 | 蓝牙耳机 |
+| macOS，arm64 | 同样的步骤，用户目录是空的。一台真的 Mac（M5 Pro，macOS 27），用自带的扬声器放，FFmpeg 不是用 Homebrew 装的；还有 GitHub 的 macOS 15，那是虚拟机。1253 张画面里最多有 18 张来晚了。在真的 Mac 上查过：每一张都是因为程序本来只等 5 毫秒，系统却让它等了 40 多毫秒。`surfaces` 用[上面](#4k-和-hdr画面留在显存里)那三个片子试过，有窗口和没有窗口都放了。HDR 片子停在同一张画面，和系统自带的播放器比，每个像素都一样 | 蓝牙耳机、能显示 HDR 的屏幕 |
 | Windows，x86-64 | | 全部 |
 
-测试里放了十分钟的片子，时间是数出来的，没有真等，声音和画面相差始终在 40 毫秒以内。测试还包括跳转、变速、声音中间有空缺、声音来得晚或结束得早、HLS，以及坏掉的片子。没试过：4K 或 HDR 的片子、连放几个小时、真实服务器上的网络流，以及真的窗口。
+测试里放了十分钟的片子，时间是数出来的，没有真等，声音和画面相差始终在 40 毫秒以内。测试还包括跳转、变速、声音中间有空缺、声音来得晚或结束得早、HLS，以及坏掉的片子。没试过：连放几个小时，以及真实服务器上的网络流。
 
 ## 许可证
 

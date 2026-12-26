@@ -20,6 +20,7 @@ A film player without a window: it reads, decodes, plays the sound, and says whi
 | Play, pause | `play`, `pause` |
 | Know what to draw now | `picture`: `New` is a new one, `Unchanged` means keep the last one, `Empty` that there is none yet |
 | Know what to draw at the next refresh of the screen | `picture`, with its time as `at_mono_us` |
+| Show a film in 4K or HDR without copying its pictures (macOS) | `surfaces` of `PlayerOptions`, and [`picture_decoded`](#4k-and-hdr-pictures-that-stay-on-the-graphics-card) in place of `picture` |
 | Show where it is, how long it is, and whether it waits for data | `state` |
 | Jump, for one while the user drags a slider | `seek` |
 | Faster and slower, louder and quieter | `set_rate`, `set_volume` |
@@ -29,9 +30,9 @@ A film player without a window: it reads, decodes, plays the sound, and says whi
 
 **Not there yet**:
 
-- A window: the player hands you pictures as RGBA in memory
+- A window: the player hands you pictures, and your program shows them
 - iOS and Android, since `audio_out` does not play there
-- Pictures that stay in the graphics card's memory. Decoding uses the card where it can, but each picture is copied out
+- Pictures that stay in the graphics card's memory on Linux and Windows. Decoding uses the card there where it can, but each picture is copied out
 
 ## Start
 
@@ -168,21 +169,60 @@ Call `picture_imm` each time the window draws, and hand `f.rgba` (`ImmBytes`, ze
 - **A damaged film** ends in `Failed`; `error` says at which time. `seek` goes on behind it.
 - `close` ends the sound at once and lets go of the sound card in a thread of its own, since that can take a second or two with Bluetooth headphones on a Mac.
 
+## 4K and HDR: pictures that stay on the graphics card
+
+As RGBA a picture in 4K is 33 MB, and to make one out of an HDR film takes about 28 ms on a Mac with an M4: too long for 60 pictures a second, and hardly fast enough for 30. On macOS the picture can stay where the card decoded it. Your program hands it to a layer of the system (`AVSampleBufferDisplayLayer`), which shows it in the colours of the film, HDR too.
+
+Open the film with `ffmpeg_player::PlayerOptions::{ ..ffmpeg_player::player_options(), surfaces: true }`, then:
+
+```pion
+/// Shows what belongs on the screen now: call it each time the window draws. `show` and `upload` are the program's own; the
+/// first is a native function that gives a `CVPixelBufferRef` to the layer.
+fn show_now(p : ffmpeg_player::Player) -> Unit {
+  match p.picture_decoded() {
+    Surface(s) => {
+      let _ = s.with_pixel_buffer(fn(picture) { unsafe { show(picture.ptr(), s.rotation, s.mirrored) } })
+      let _ = s.close() // always, or its memory is never given back
+    }
+    Rgba(f) => upload(f.rgba, f.width, f.height)
+    Unchanged => () // go on showing the last one
+    Empty => () // nothing to show yet
+  }
+}
+```
+
+- **Be ready for both.** What cannot stay on the card comes as `Rgba`, and that may change in the middle of a film: pictures that the card cannot decode, some of a `Feed` that lie seconds before their sound, everything from `open_stream`, and everything on Linux and Windows. `on_surface` of `state` says which of the two came last.
+- **Turn it yourself.** On the card a picture lies as the film has it, and phones store it lying down: mirror it left to right if `mirrored`, then turn it clockwise by `rotation`. `Rgba` is upright already, and SDR.
+- **Close each one** once it was handed on; the layer holds on to what it shows. Once your program keeps about 64 of them, the film ends in `Failed`.
+- `width`, `height` and `Hardware::Off` are `BadArg` together with `surfaces`.
+
+Three films in 3840 x 2160, ten seconds each, on a Mac mini with an M4, from the file until your program has the picture, without a window (three runs each; the processor in shares of one core):
+
+| Film | As RGBA | On the graphics card |
+| --- | --- | --- |
+| HDR (HEVC), 30 pictures a second | 26 shown a second, 30 to 39 of 300 left out; processor 91% | all 30; processor 2% |
+| SDR (H.264), 60 pictures a second | all 60; processor 47% | all 60; processor 3% |
+| HDR (HEVC), 60 pictures a second | 26 shown a second, about 340 of 600 left out; processor 88% | all 60; processor 2% |
+
+In a window of 1280 x 720 on a Mac with an M5 Pro, the last film shows all 60 on the card, and the whole program takes 17% of a core. As RGBA it shows 32 and takes 120%.
+
+What else can be done with a `Surface`, a still of it for one, is written [in the README of `ffmpeg`](../ffmpeg/README.md#pictures-that-stay-in-the-video-hardwares-memory-surfaces).
+
 ## Memory
 
-Decoded pictures wait in memory until they are due: at most 128 MiB (`max_video_queue_bytes`), but always two of them, however large. A picture in 4K takes 33 MB.
+Decoded pictures wait in memory until they are due: at most 128 MiB (`max_video_queue_bytes`), but always two of them, however large. A picture in 4K takes 33 MB, one that stays on the graphics card is counted as 25 MB.
 
-A file and a film in memory are read by two threads, one for the pictures and one for the sound, so that neither has to wait for the other. A `Feed` or a stream is read by one; when its sound runs short, more pictures may wait, up to the same limit.
+A file and a film in memory are read by two threads, one for the pictures and one for the sound, so that neither has to wait for the other. A `Feed` or a stream is read by one. That one reads until it has a second of sound, and the pictures that lie before it wait as well, even beyond the limit.
 
 ## What was tried on which system
 
 | System | Tried | Not tried |
 | --- | --- | --- |
 | Linux, x86-64 | The steps of [Start](#start), from an empty Debian 13 to the end of the film, without a sound card. CI runs the tests of the package on a pretended sound device | A real sound card |
-| macOS, arm64 | The same steps with an empty home folder. On a real Mac (M5 Pro, macOS 27) through its own speakers, with FFmpeg not from Homebrew, and on GitHub's macOS 15, a virtual machine: up to 18 of 1253 pictures were late. On the real Mac each of them fell into a wait of 5 ms that the system had made longer than 40 ms | Bluetooth headphones |
+| macOS, arm64 | The same steps with an empty home folder. On a real Mac (M5 Pro, macOS 27) through its own speakers, with FFmpeg not from Homebrew, and on GitHub's macOS 15, a virtual machine: up to 18 of 1253 pictures were late. On the real Mac each of them fell into a wait of 5 ms that the system had made longer than 40 ms. With `surfaces`: the three films [above](#4k-and-hdr-pictures-that-stay-on-the-graphics-card), without a window and in one. A still of the HDR film there is the same at every pixel as in the system's own player | Bluetooth headphones, a screen that can show HDR |
 | Windows, x86-64 | | Everything |
 
-The tests keep sound and pictures within 40 ms of each other for ten minutes of film, in time that is only counted. They cover jumps, changes of speed, gaps in the sound, sound that begins late or ends early, HLS and damaged films. Not tried: a film in 4K or HDR, hours of playing, a stream from a real server, and a real window.
+The tests keep sound and pictures within 40 ms of each other for ten minutes of film, in time that is only counted. They cover jumps, changes of speed, gaps in the sound, sound that begins late or ends early, HLS and damaged films. Not tried: hours of playing, and a stream from a real server.
 
 ## Licence
 

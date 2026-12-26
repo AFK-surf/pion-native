@@ -62,7 +62,7 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 
 **Not there yet** (what is marked "in work" is being written):
 
-- Smooth playing of 4K and HDR (in work): [`ffmpeg_player`](../ffmpeg_player/README.md) plays films, but 4K and HDR do not run smoothly yet
+- Smooth playing of 4K and HDR on Linux and Windows (in work): [`ffmpeg_player`](../ffmpeg_player/README.md#4k-and-hdr-pictures-that-stay-on-the-graphics-card) does it on macOS only
 - Pictures that stay in the graphics card's memory from decoding through scaling to encoding
 - Tracks of other data: positions and sensors of cameras (`gpmd` of GoPro), KLV. They are neither read nor copied
 

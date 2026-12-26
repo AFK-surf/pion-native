@@ -8,6 +8,7 @@
   - `upright`: auto-rotate phone recordings (`true` by default).
   - `hdr`: `ffmpeg::Hdr` (`ToSdr` by default).
   - `hardware`: `ffmpeg::Hardware` (`Auto` by default).
+  - `surfaces`: let pictures stay in the memory of the video hardware where they can (macOS), for `Player::picture_decoded` (`false` by default). `BadArg` together with `width`, `height` or `Hardware::Off`. `upright` and `hdr` say nothing about those pictures, and `Player::open_stream` gives RGBA either way.
   - `sample_rate`, `channels`: audio output format (`48000`, `2` by default).
   - `audio_buffer_ms`: audio ring buffer target in ms (`40` by default).
   - `buffer_low_ms` / `buffer_high_ms`: buffering watermarks (`40` / `150` ms).
@@ -15,10 +16,11 @@
   - `audio_out`: optional caller-provided `audio_out::AudioOut` (e.g. `AudioOut::open_fake`).
   - `audio_sink`: optional `FakeAudioOut` for deterministic virtual-clock tests.
 - `PlaybackStatus`: `Paused | Playing | Buffering | Ended | Failed`.
-- `PlayerState`: snapshot returned by `Player::state()` (`status`, `position_us`, `duration_us`, `buffered_us`, `rate`, `volume`, `audio_track`, `subtitle_track`, `no_audio_device`, `dropped_frames`, `repeated_frames`, `error`).
+- `PlayerState`: snapshot returned by `Player::state()` (`status`, `position_us`, `duration_us`, `buffered_us`, `rate`, `volume`, `audio_track`, `subtitle_track`, `no_audio_device`, `dropped_frames`, `repeated_frames`, `on_surface`, `error`). `on_surface`: whether the picture handed out last was one that had stayed in the memory of the video hardware.
 - `PictureResult`: `New(ffmpeg::VideoFrame) | Unchanged | Empty`.
 - `Picture`: zero-copy decoded video frame (`pts_us`, `duration_us`, `width`, `height`, `rgba : ImmBytes`).
 - `PictureImmResult`: `New(Picture) | Unchanged | Empty`.
+- `PictureDecodedResult`: `Surface(ffmpeg::Surface) | Rgba(Picture) | Unchanged | Empty`. A `Surface` is the caller's to `close`.
 - `PlayerError`: `BadArg | Closed | NoMedia | Unsupported(String) | Media(ffmpeg::FfmpegError) | Stream(ffmpeg_stream::StreamError) | Audio(String) | Corrupt(Int64, String)`.
 
 ## Opening & Closing
@@ -44,6 +46,7 @@
 
 - `Player::picture(self : Player, at_mono_us : Option[Int64] = None) -> PictureResult`
 - `Player::picture_imm(self : Player, at_mono_us : Option[Int64] = None) -> PictureImmResult` — zero-copy `ImmBytes` variant avoiding per-frame RGBA copies on the caller's thread.
+- `Player::picture_decoded(self : Player, at_mono_us : Option[Int64] = None) -> PictureDecodedResult` — like `picture_imm`, but with `surfaces` a picture that stayed in the memory of the video hardware comes as it is, neither copied nor converted.
 - `Player::subtitle(self : Player) -> Option[ffmpeg::Cue]`
 - `Player::state(self : Player) -> PlayerState`
 

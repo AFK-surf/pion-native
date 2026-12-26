@@ -3,6 +3,7 @@ import "fs_ops"
 import "os"
 import "seep"
 import "seep_fs"
+import "sqlite"
 
 ///| What a folder does with changes of either side.
 #derive(Eq)
@@ -243,11 +244,11 @@ pub fn Host::open_vfs(
 
 fn Host::open_on(
   fs : dyn Vfs, root : String, index_path : String, actor : Bytes, options : Options, now_ms : Int64,
-  workers : Option[Workers], allow_commit : () -> Bool,
+  workers : Option[Workers], allow_commit : () -> Bool, open_flags~ : Int = sqlite::default_open_flags(),
 ) -> Result[Host, String] {
   if actor.length() != 16 { return Err("an actor id has 16 bytes") }
   let root_ok = fs.stat("") is Ok(stat) && stat.kind == fs_ops::FileKind::Dir
-  let index = Index::open(index_path, allow_commit)?
+  let index = Index::open(index_path, allow_commit, open_flags=open_flags)?
   let started = match prepare_root(fs, index, root_ok) {
     Ok(_) => learn_case(fs, index)
     Err(e) => Err(e)

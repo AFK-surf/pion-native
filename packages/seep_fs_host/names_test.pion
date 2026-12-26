@@ -1,5 +1,4 @@
 import "fs_ops"
-import "sqlite"
 
 test "a name this system cannot store is reported and left alone" {
   let net = Net::new(2, 600)
@@ -144,7 +143,7 @@ test "content that nobody can send does not keep the rest waiting" {
 test "an index of another version is refused and left as it is" {
   let net = pair(650)
   net.shut(1)
-  let db = must(sql_result(sqlite::Db::open(net.nodes[1].db)))
+  let db = net.open_db(1)
   must(sql_result(db.exec("PRAGMA user_version=77")))
   must(sql_result(db.close()))
   let steps = net.fs(1).steps

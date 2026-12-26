@@ -214,7 +214,7 @@ test "a file that loses a conflict is kept, whatever wins and however long copie
 }
 
 test "a restored old index neither reuses sequence numbers nor undoes anything" {
-  let net = Net::new(2, 410)
+  let net = Net::new_on_disk(2, 410)
   let (a, b) = (net.fs(0), net.fs(1))
   for i in 0..<10 { a.text("f" + i.to_string(), "old " + i.to_string()) }
   net.start()

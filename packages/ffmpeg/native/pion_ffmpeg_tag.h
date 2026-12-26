@@ -68,7 +68,8 @@ static int32_t tags_put(AVFormatContext *out, const bsf_rules_t *rules) {
         if (tag_val != 0 && out->oformat->codec_tag != NULL) {
             unsigned int other = 0;
             if (av_codec_get_id(out->oformat->codec_tag, tag_val) != st->codecpar->codec_id &&
-                av_codec_get_tag2(out->oformat->codec_tag, st->codecpar->codec_id, &other)) {
+                av_codec_get_tag2(out->oformat->codec_tag, st->codecpar->codec_id, &other) &&
+                other != tag_val) {
                 return bsf_says(PION_FFMPEG_E_CONTAINER, "the format %s does not take codec tag '%s' for %s (stream %u)",
                                 out->oformat->name, bsf_name(r->filters).s, avcodec_get_name(st->codecpar->codec_id), i);
             }
@@ -76,6 +77,24 @@ static int32_t tags_put(AVFormatContext *out, const bsf_rules_t *rules) {
         st->codecpar->codec_tag = tag_val;
     }
     return 0;
+}
+
+// Sets the encoder's codec_tag before avcodec_open2 (e.g. rawvideo needs 'yuv2' / 'b64a' at init time).
+static int32_t tag_for_encoder(const void *extras, enum AVMediaType type, int nth, int index, unsigned int *out) {
+    const extras_t *x = extras;
+    if (x == NULL || x->tags == NULL) {
+        return 0;
+    }
+    const bsf_rule_t *r = bsf_rule(x->tags, type, nth, index);
+    if (r == NULL) {
+        return 0;
+    }
+    uint32_t v = 0;
+    int32_t rc = tag_parse(r->filters, &v);
+    if (rc == 0) {
+        *out = v;
+    }
+    return rc;
 }
 
 int32_t pion_ffmpeg_extras_tag(void *extras, const char *spec, int64_t spec_len, const char *tag, int64_t tag_len) {

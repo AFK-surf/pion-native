@@ -5757,6 +5757,7 @@ typedef struct writer {
     struct renamed *pieces; // those that get their names once they are whole
     int n_pieces;
     struct outlet *outlet; // the output goes there while it is made (pion_ffmpeg_outlet.h); immutable while published
+    const void *tag_extras; // borrowed during `writer_start` so encoders see caller `-tag` before `avcodec_open2`
 } writer_t;
 
 // Files that the muxer opens itself: pion_ffmpeg_pieces.h, at the end.
@@ -6337,9 +6338,14 @@ int64_t pion_ffmpeg_test_hevc_tag(const char *format, const uint8_t *header, int
 }
 #endif
 
+static int32_t tag_for_encoder(const void *extras, enum AVMediaType type, int nth, int index, unsigned int *out);
+
 // Opens the encoder with the caller's options and gives its parameters to the stream.
 static int32_t open_encoder(const AVOutputFormat *of, encoder_t *e, const AVCodec *codec, const char *options,
                             const AVDictionary *more) {
+    if (e->ctx->codec_tag == 0 && e->st->codecpar->codec_tag != 0) {
+        e->ctx->codec_tag = e->st->codecpar->codec_tag;
+    }
     int32_t st = open_context(e->ctx, codec, options, more);
     if (st == 0) {
         e->st->time_base = e->times != NULL ? e->clock : e->ctx->time_base;
@@ -6831,6 +6837,9 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     const int64_t *light = cfg + PION_FFMPEG_WCFG_LIGHT;
     st = hw != NULL ? use_device(w, c, hw) : 0;
     st = st == 0 ? say_light(e, light, 1) : st;
+    if (st == 0 && w->tag_extras != NULL) {
+        st = tag_for_encoder(w->tag_extras, AVMEDIA_TYPE_VIDEO, 0, e->st->index, &c->codec_tag);
+    }
     if (st == 0) {
         AVDictionary *more = NULL;
         st = stats != NULL ? set_pass(e, codec, (int)cfg[PION_FFMPEG_WCFG_PASS], stats, &more) : 0;
@@ -6900,6 +6909,13 @@ static int32_t open_audio(writer_t *w, encoder_t *e, const int64_t *cfg, int thr
     av_channel_layout_default(&c->ch_layout, e->in_channels);
     if (cfg[PION_FFMPEG_ACFG_BITRATE] > 0) {
         c->bit_rate = cfg[PION_FFMPEG_ACFG_BITRATE];
+    }
+    if (w->tag_extras != NULL) {
+        int track_idx = (int)(e - w->audio);
+        st = tag_for_encoder(w->tag_extras, AVMEDIA_TYPE_AUDIO, track_idx, e->st->index, &c->codec_tag);
+        if (st != 0) {
+            return st;
+        }
     }
     st = open_encoder(w->fmt->oformat, e, codec, options, NULL);
     c = e->ctx;
@@ -7488,6 +7504,7 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
     if (stats != NULL && stats[0] == 0) {
         return PION_FFMPEG_E_BAD_ARG;
     }
+    w->tag_extras = about->extras;
     if (st == 0 && cfg[PION_FFMPEG_WCFG_VIDEO] != 0) {
         st = open_video(w, cfg, encoder, pixel_format, options, stats);
         if (st == 0) {
@@ -7505,6 +7522,7 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
             st = next_tags(&names, track[PION_FFMPEG_ACFG_TAGS], &e->st->metadata);
         }
     }
+    w->tag_extras = NULL;
     int64_t cues = 0;
     for (int i = 0; i < (int)cfg[PION_FFMPEG_WCFG_SUBTITLES] && st == 0; i++) {
         w->n_subtitles = i + 1;

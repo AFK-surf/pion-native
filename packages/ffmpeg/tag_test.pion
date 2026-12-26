@@ -72,11 +72,60 @@ test "codec tags across writer, remux and transcode" {
   ok_or_panic(tc2.close(), "tc2 close")
   expect(tag_of(avi_tc_copy, 0) == "DIVX", "transcode copy tag: " + tag_of(avi_tc_copy, 0))
 
-  // 4) Error cases: invalid tag, unmatched stream, container-incompatible tag.
+  // 4) Shared FourCC tags in MP4 (mpeg2video -> mp4v, mp2 -> mp4a, where mpeg4/aac come first in FFmpeg's table).
+  let mp4_shared = dir + "/shared.mp4"
+  let sh_cfg = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(64, 64, 25), encoder: "mpeg2video" }),
+    audio: [AudioConfig::{ ..audio_config(48000, 1), encoder: "mp2" }],
+    codec_tags: [("v", "mp4v"), ("a", "mp4a")],
+  }
+  let ws = ok_or_panic(Writer::open(mp4_shared, sh_cfg), "writer mp4 shared")
+  for _ in 0..<5 {
+    ok_or_panic(ws.write_video(frame), "write_video shared")
+  }
+  ok_or_panic(ws.write_audio(pcm, 0), "write_audio shared")
+  ok_or_panic(ws.finish(), "finish shared")
+  ok_or_panic(ws.close(), "close shared")
+  expect(tag_of(mp4_shared, 0) == "mp4v", "mp4 mpeg2video tag: " + tag_of(mp4_shared, 0))
+  expect(tag_of(mp4_shared, 1) == "mp4a", "mp4 mp2 tag: " + tag_of(mp4_shared, 1))
+
+  // 5) Encoder-visible codec_tag: rawvideo yuyv422 with 'yuv2' in MOV flips U/V sign bits at encoder init.
+  let mov_yuv2 = dir + "/yuv2.mov"
+  let red = Bytes::new(64 * 64 * 4)
+  for px in 0..<(64 * 64) {
+    red[px * 4] = 220.to_byte()
+    red[px * 4 + 1] = 40.to_byte()
+    red[px * 4 + 2] = 40.to_byte()
+    red[px * 4 + 3] = 255.to_byte()
+  }
+  let raw_cfg = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(64, 64, 25), encoder: "rawvideo", pixel_format: "yuyv422" }),
+    codec_tags: [("v", "yuv2")],
+  }
+  let wr = ok_or_panic(Writer::open(mov_yuv2, raw_cfg), "writer yuv2")
+  ok_or_panic(wr.write_video(red), "write_video yuv2")
+  ok_or_panic(wr.finish(), "finish yuv2")
+  ok_or_panic(wr.close(), "close yuv2")
+  expect(tag_of(mov_yuv2, 0) == "yuv2", "mov yuv2 tag: " + tag_of(mov_yuv2, 0))
+  let rd = ok_or_panic(Reader::open(mov_yuv2, read_options()), "read yuv2")
+  match ok_or_panic(rd.read_frame(), "frame yuv2") {
+    Some(Frame::Video(vf)) => {
+      let r = vf.rgba[0].to_int()
+      let g = vf.rgba[1].to_int()
+      let b = vf.rgba[2].to_int()
+      expect(r > 180 && g < 80 && b < 80, "yuv2 color round-trip failed: rgb=(" + r.to_string() + "," + g.to_string() + "," + b.to_string() + ")")
+    }
+    _ => panic("expected video frame from yuv2.mov")
+  }
+  ok_or_panic(rd.close(), "close yuv2 reader")
+
+  // 6) Error cases: invalid tag, unmatched stream, container-incompatible tag.
   expect_err(remux(bad_mp4, [clip(mp4_all)], codec_tags=[("v", "")]), FfmpegError::BadArg, "empty tag")
   expect_err(remux(bad_mp4, [clip(mp4_all)], codec_tags=[("v", "TOOLONG")]), FfmpegError::BadArg, "too long")
   expect_err(remux(bad_mp4, [clip(avi_xvid)], codec_tags=[("s:0", "tx3g")]), FfmpegError::NoStream, "no sub stream")
   expect_says(remux(bad_mp4, [clip(mp4_all)], codec_tags=[("v", "BOGU")]), COPY_CONTAINER, ["BOGU"], "bad mp4 tag")
 
-  clean(dir, ["w_xvid.avi", "rm_divx.avi", "tc_enc.avi", "tc_copy.avi", "all.mp4"])
+  clean(dir, ["w_xvid.avi", "rm_divx.avi", "tc_enc.avi", "tc_copy.avi", "all.mp4", "shared.mp4", "yuv2.mov"])
 }

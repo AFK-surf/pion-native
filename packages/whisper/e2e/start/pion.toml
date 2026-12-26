@@ -1,0 +1,6 @@
+[package]
+name = "whisper_e2e_start"
+version = "0.1.0"
+
+[dependencies]
+whisper = { path = "../.." }

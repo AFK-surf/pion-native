@@ -1,9 +1,7 @@
 ///| The package with its real engine: what lies on both sides of the bridge, and who closes what.
 ///|
-///|   sh packages/whisper/engine/fetch.sh linux-x86_64 packages/whisper/e2e/hear/whisper-libs
 ///|   sh packages/whisper/engine/fetch.sh test voice
-///|   pionc build -o hear packages/whisper/e2e/hear
-///|   LD_LIBRARY_PATH=packages/whisper/e2e/hear/whisper-libs/lib ./hear voice/ggml-tiny-q5_1.bin voice/jfk.wav
+///|   pionc run packages/whisper/e2e/hear -- voice/ggml-tiny-q5_1.bin voice/jfk.wav
 
 import "whisper"
 

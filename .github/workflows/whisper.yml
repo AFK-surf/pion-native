@@ -57,8 +57,10 @@ jobs:
           sh packages/whisper/engine/fetch.sh test voice
           wait $!
           ls -l whisper-libs/lib voice
-          # pion.toml looks for the engine beside itself.
-          for e in hear docs; do cp -R whisper-libs "packages/whisper/e2e/$e/"; done
+          # pionc takes the engine that pion.toml names: the same one.
+          awk -F '\t' -v t="$TARGET" '$1 == t { print "url = \"" $3 "\"\nsha256 = \"" $2 "\"" }' packages/whisper/engine/prebuilt.tsv >pinned
+          grep -qxFf <(sed -n 1p pinned) packages/whisper/pion.toml
+          grep -qxFf <(sed -n 2p pinned) packages/whisper/pion.toml
 
       - name: Start the C tests
         run: |
@@ -119,15 +121,17 @@ jobs:
           PIONC="${PIONC:-pionc}"
           mkdir -p app
           "$PIONC" build -o app/hear packages/whisper/e2e/hear
-          if [ "$TARGET" = windows-x86_64 ]; then cp whisper-libs/lib/*.dll app/; else ln -s ../whisper-libs/lib app/lib; fi
           app/hear voice/ggml-tiny-q5_1.bin voice/jfk.wav
+          # The program of the README.
+          "$PIONC" run packages/whisper/e2e/start -- voice/ggml-tiny-q5_1.bin voice/jfk.wav | tee start.txt
+          grep -q "what you can do for your country" start.txt
 
       - name: Test the package, and make the subtitles of the README
         if: matrix.target == 'linux-x86_64'
         run: |
           set -euo pipefail
           PIONC="${PIONC:-pionc}"
-          LIBRARY_PATH="$PWD/whisper-libs/lib" LD_LIBRARY_PATH="$PWD/whisper-libs/lib" "$PIONC" test packages/whisper
+          "$PIONC" test packages/whisper
           "$PIONC" build -o app/subtitle packages/whisper/e2e/docs
           app/subtitle voice/jfk.mp4 voice/ggml-tiny-q5_1.bin en out.mp4
           cat out.mp4.srt

@@ -6,16 +6,3 @@ version = "0.1.0"
 whisper = { path = "../.." }
 ffmpeg = { path = "../../../ffmpeg" }
 fs = { std = true }
-
-# What a program that uses `whisper` adds: `sh packages/whisper/engine/fetch.sh <target> whisper-libs` puts the engine here,
-# and it ships in `lib/` beside the program.
-[link.linux]
-search_paths = ["whisper-libs/lib"]
-rpaths = ["$ORIGIN/lib"]
-
-[link.macos]
-search_paths = ["whisper-libs/lib"]
-rpaths = ["@executable_path/lib"]
-
-[link.windows]
-search_paths = ["whisper-libs/lib"]

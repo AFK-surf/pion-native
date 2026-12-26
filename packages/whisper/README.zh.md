@@ -25,43 +25,158 @@
 
 没有给 Intel 芯片 Mac 的库。模型文件另算。
 
-## 开始
+## 从这里开始
 
-1. 把包加进项目：
+先装好这些，每台电脑只要装一次：
+
+| 系统 | 要装什么 |
+| --- | --- |
+| Linux（Debian、Ubuntu） | `sudo apt update && sudo apt install git curl python3 build-essential procps` |
+| macOS，arm64 | `xcode-select --install` |
+| Windows，x86-64 | [MSYS2](https://www.msys2.org)，再在它的 UCRT64 窗口里运行 `pacman -S git python mingw-w64-ucrt-x86_64-gcc`。还没有人从零照着走过 |
+
+1. 安装 [Pion](https://github.com/AFK-surf/pion)。它要先编译自己，大约一两分钟：
 
    ```sh
+   git clone --depth 1 https://github.com/AFK-surf/pion
+   (cd pion && sh scripts/install.sh)
+   export PATH="$HOME/.pion/bin:$PATH"
+   ```
+
+2. 建一个项目，加上这个包。它不在默认的包索引里，所以要写明从哪里取：
+
+   ```sh
+   pionc init app
+   cd app
    pionc add whisper --registry https://github.com/AFK-surf/pion-native.git
    ```
 
-2. 取引擎，这是一个要随程序一起发布的库。`fetch.sh` 在本包的 [`engine/`](engine/README.md) 里，下载后会核对校验值：
-
-   ```sh
-   sh engine/fetch.sh linux-x86_64 whisper-libs
-   ```
-
-3. 在 `pion.toml` 末尾写明，并把库放进程序旁边的 `lib/`（Windows 上直接放在程序旁边）：
+3. 允许它编译自带的 C 代码、使用它的引擎：把下面这段加到 `pion.toml` 末尾。不加的话，每次构建都会以 `E_EXTERNAL_NATIVE_DENIED` 结束。
 
    ```toml
    [native]
    allow_deps = ["whisper"]
-
-   [link.linux]
-   search_paths = ["whisper-libs/lib"]
-   rpaths = ["$ORIGIN/lib"]
-
-   [link.macos]
-   search_paths = ["whisper-libs/lib"]
-   rpaths = ["@executable_path/lib"]
-
-   [link.windows]
-   search_paths = ["whisper-libs/lib"]
    ```
 
-4. 下载一个[模型](#模型)。试用的话 `tiny-q5_1` 就够：
+4. 把下面的程序放进 `src/main.pion`。它把一个 WAV 文件里说的话打印出来，每句都带时间：
+
+   ```pion
+   import "whisper"
+
+   /// The samples of a WAV file with 16,000 samples a second, one channel and 16 bits.
+   fn samples(wav : Bytes) -> Result[Bytes, String] {
+     if wav.length() < 12 || wav.slice(0, 4).to_string() != "RIFF" {
+       return Err("this is no WAV file")
+     }
+     let mut at = 12 // a WAV file is a row of parts: a name, a length, what is in it
+     let mut right = false
+     while at + 8 <= wav.length() {
+       let name = wav.slice(at, at + 4).to_string()
+       let size = wav.read_u32_le(at + 4).to_int64()
+       let left = (wav.length() - at - 8).to_int64()
+       let length = if size < left { size.to_int() } else { left.to_int() }
+       if name == "fmt " && length >= 16 {
+         right = wav.read_u16_le(at + 8).to_int() == 1 && wav.read_u16_le(at + 10).to_int() == 1 && wav.read_u32_le(at + 12).to_int64() == 16000L && wav.read_u16_le(at + 22).to_int() == 16
+       }
+       if name == "data" {
+         return if right { Ok(wav.slice(at + 8, at + 8 + length / 2 * 2)) } else { Err("the sound has to be 16,000 Hz, one channel, 16 bits") }
+       }
+       if size > left { break }
+       at = at + 8 + length + length % 2
+     }
+     Err("no sound in this file")
+   }
+
+   fn hear(world : World, model_file : String, pcm : Bytes) -> Result[Unit, whisper::WhisperError] {
+     let model = whisper::Model::open(model_file)?
+     let job = model.start(whisper::options())?
+     job.send(pcm)?
+     job.end()?
+     while true {
+       match job.next()? {
+         Sentence(s) => io_println(world, "\{s.start_us / 1000L} ms to \{s.end_us / 1000L} ms: \{s.text}")
+         Nothing => ()
+         End => break
+       }
+     }
+     job.close()?
+     model.close()
+   }
+
+   pub fn main(world : World) -> Int {
+     let args = world_args(world)
+     if args.length() != 3 {
+       io_eprintln(world, "usage: hear MODEL.bin SOUND.wav")
+       return 2
+     }
+     let wav = match fs_read_bytes(world, args[2]) {
+       Ok(b) => b
+       Err(e) => {
+         io_eprintln(world, args[2] + ": " + e)
+         return 1
+       }
+     }
+     let pcm = match samples(wav) {
+       Ok(p) => p
+       Err(e) => {
+         io_eprintln(world, args[2] + ": " + e)
+         return 1
+       }
+     }
+     match hear(world, args[1], pcm) {
+       Ok(_) => 0
+       Err(e) => {
+         io_eprintln(world, e.message())
+         1
+       }
+     }
+   }
+   ```
+
+5. 下载一个[模型](#模型)和一段声音。试用的话 `tiny-q5_1`（32 MB）就够；`jfk.wav` 是 11 秒的英语演讲：
 
    ```sh
-   curl -LO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin
+   curl -fLO --retry 5 https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin
+   curl -fLO --retry 5 https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.9.6/samples/jfk.wav
    ```
+
+6. 运行。第一次运行时，`pionc` 还会下载你这个系统用的引擎，也就是编译成库的 whisper.cpp，大约 1 MB，并核对它的 SHA-256：
+
+   ```sh
+   pionc run . -- ggml-tiny-q5_1.bin jfk.wav
+   ```
+
+   会打印：
+
+   ```text
+   0 ms to 10600 ms: And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.
+   ```
+
+想听自己的文件，先转成这样的 WAV，比如用 `ffmpeg` 程序：
+
+```sh
+ffmpeg -i film.mp4 -ar 16000 -ac 1 -c:a pcm_s16le sound.wav
+```
+
+程序自己读出片子的声音，见[给片子配字幕](#给片子配字幕)。识别中文，见[中文](#中文)。
+
+## 发布你的程序
+
+```sh
+pionc build -o dist/hear .
+```
+
+引擎的库和一个 `licenses/` 文件夹会放在程序旁边，要和程序一起发布，用户什么都不用装。
+
+- **iOS**：`pionc` 不会把 framework 放进 App，所以[引擎](engine/README.md)要由你的项目自己带，并写明：
+
+  ```toml
+  [link.dep.whisper.ios]
+  prebuilt = "none"
+  ```
+
+- **去掉 `.ios` 的同一行**，用于在所有系统上都自带引擎的程序。
+- **从 0.1.0 升级**：删掉 `pion.toml` 里给 `whisper-libs` 写的 `search_paths` 和 `rpaths`，以及你拷到程序旁边的库。
 
 ## 给片子配字幕
 
@@ -185,6 +300,18 @@ Whisper 写简体还是繁体全凭它自己，一部片子里常常混着来。
 | `Engine` | 引擎放弃了，多半是内存不够 |
 | `Unsupported` | 引擎库和这个包不是同一个版本 |
 | `Other` | 这个版本不认识的数字 |
+
+## 哪些平台真机试过
+
+| 系统 | 试过 | 没试过 |
+| --- | --- | --- |
+| Linux，x86-64 | [从这里开始](#从这里开始)的每一步，从空的 Debian 13 一直走到打印出句子。CI 用 `tiny-q5_1` 识别，并做出带字幕的片子 | 显卡：那里不用显卡 |
+| Linux，arm64 | CI 用 `tiny-q5_1` 识别，从 C 调用 | 从 Pion 调用 |
+| macOS，arm64 | 同样的步骤，用户目录是空的：在真的 Mac（M5 Pro，macOS 27）上，也在 GitHub 的 macOS 15 上，那是虚拟机。CI 也在那里识别 | |
+| Windows，x86-64 | CI 用 `tiny-q5_1` 识别，从 Pion 调用 | 从空的系统开始，照着步骤走 |
+| iOS、Android | 库编译出来了 | 识别任何声音，真机和模拟器都没有 |
+
+CI 识别的是一段 11 秒的英语录音。
 
 ## 许可
 

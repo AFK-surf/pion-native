@@ -27,41 +27,156 @@ There is no library for Macs with an Intel processor. A model comes on top.
 
 ## Start
 
-1. Add the package to your project:
+First, once for each computer:
+
+| System | Install |
+| --- | --- |
+| Linux (Debian, Ubuntu) | `sudo apt update && sudo apt install git curl python3 build-essential procps` |
+| macOS, arm64 | `xcode-select --install` |
+| Windows, x86-64 | [MSYS2](https://www.msys2.org), and in its UCRT64 window `pacman -S git python mingw-w64-ucrt-x86_64-gcc`. Not followed from zero yet |
+
+1. Install [Pion](https://github.com/AFK-surf/pion). It compiles itself, which takes a minute or two:
 
    ```sh
+   git clone --depth 1 https://github.com/AFK-surf/pion
+   (cd pion && sh scripts/install.sh)
+   export PATH="$HOME/.pion/bin:$PATH"
+   ```
+
+2. Make a project and add the package. It is not in the default index, so name this one:
+
+   ```sh
+   pionc init app
+   cd app
    pionc add whisper --registry https://github.com/AFK-surf/pion-native.git
    ```
 
-2. Get the engine, a library that your program ships. `fetch.sh` lies in [`engine/`](engine/README.md) of this package and checks what it loads:
-
-   ```sh
-   sh engine/fetch.sh linux-x86_64 whisper-libs
-   ```
-
-3. Say so at the end of `pion.toml`, and put the library into `lib/` beside the program (on Windows: beside the program itself):
+3. Allow the C code of the package and its engine: add this to the end of `pion.toml`. Without it every build ends with `E_EXTERNAL_NATIVE_DENIED`.
 
    ```toml
    [native]
    allow_deps = ["whisper"]
-
-   [link.linux]
-   search_paths = ["whisper-libs/lib"]
-   rpaths = ["$ORIGIN/lib"]
-
-   [link.macos]
-   search_paths = ["whisper-libs/lib"]
-   rpaths = ["@executable_path/lib"]
-
-   [link.windows]
-   search_paths = ["whisper-libs/lib"]
    ```
 
-4. Load down a [model](#models). `tiny-q5_1` is enough to try:
+4. Put this into `src/main.pion`. It prints what is said in a WAV file, each sentence with its times:
+
+   ```pion
+   import "whisper"
+
+   /// The samples of a WAV file with 16,000 samples a second, one channel and 16 bits.
+   fn samples(wav : Bytes) -> Result[Bytes, String] {
+     if wav.length() < 12 || wav.slice(0, 4).to_string() != "RIFF" {
+       return Err("this is no WAV file")
+     }
+     let mut at = 12 // a WAV file is a row of parts: a name, a length, what is in it
+     let mut right = false
+     while at + 8 <= wav.length() {
+       let name = wav.slice(at, at + 4).to_string()
+       let size = wav.read_u32_le(at + 4).to_int64()
+       let left = (wav.length() - at - 8).to_int64()
+       let length = if size < left { size.to_int() } else { left.to_int() }
+       if name == "fmt " && length >= 16 {
+         right = wav.read_u16_le(at + 8).to_int() == 1 && wav.read_u16_le(at + 10).to_int() == 1 && wav.read_u32_le(at + 12).to_int64() == 16000L && wav.read_u16_le(at + 22).to_int() == 16
+       }
+       if name == "data" {
+         return if right { Ok(wav.slice(at + 8, at + 8 + length / 2 * 2)) } else { Err("the sound has to be 16,000 Hz, one channel, 16 bits") }
+       }
+       if size > left { break }
+       at = at + 8 + length + length % 2
+     }
+     Err("no sound in this file")
+   }
+
+   fn hear(world : World, model_file : String, pcm : Bytes) -> Result[Unit, whisper::WhisperError] {
+     let model = whisper::Model::open(model_file)?
+     let job = model.start(whisper::options())?
+     job.send(pcm)?
+     job.end()?
+     while true {
+       match job.next()? {
+         Sentence(s) => io_println(world, "\{s.start_us / 1000L} ms to \{s.end_us / 1000L} ms: \{s.text}")
+         Nothing => ()
+         End => break
+       }
+     }
+     job.close()?
+     model.close()
+   }
+
+   pub fn main(world : World) -> Int {
+     let args = world_args(world)
+     if args.length() != 3 {
+       io_eprintln(world, "usage: hear MODEL.bin SOUND.wav")
+       return 2
+     }
+     let wav = match fs_read_bytes(world, args[2]) {
+       Ok(b) => b
+       Err(e) => {
+         io_eprintln(world, args[2] + ": " + e)
+         return 1
+       }
+     }
+     let pcm = match samples(wav) {
+       Ok(p) => p
+       Err(e) => {
+         io_eprintln(world, args[2] + ": " + e)
+         return 1
+       }
+     }
+     match hear(world, args[1], pcm) {
+       Ok(_) => 0
+       Err(e) => {
+         io_eprintln(world, e.message())
+         1
+       }
+     }
+   }
+   ```
+
+5. Load down a [model](#models) and something to hear. `tiny-q5_1` (32 MB) is enough to try, and `jfk.wav` is 11 seconds of a speech in English:
 
    ```sh
-   curl -LO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin
+   curl -fLO --retry 5 https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin
+   curl -fLO --retry 5 https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.9.6/samples/jfk.wav
    ```
+
+6. Run it. The first time, `pionc` also loads down the engine for your system, about 1 MB, and checks its SHA-256:
+
+   ```sh
+   pionc run . -- ggml-tiny-q5_1.bin jfk.wav
+   ```
+
+   This prints:
+
+   ```text
+   0 ms to 10600 ms: And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.
+   ```
+
+To hear something of your own, make such a WAV file of it first, with the `ffmpeg` program for one:
+
+```sh
+ffmpeg -i film.mp4 -ar 16000 -ac 1 -c:a pcm_s16le sound.wav
+```
+
+A program that reads the sound of films itself is [below](#subtitles-for-a-film). For Chinese, see [Chinese](#chinese).
+
+## Shipping it
+
+```sh
+pionc build -o dist/hear .
+```
+
+This puts the library of the engine and a folder `licenses/` beside the program. Both ship with it; the user installs nothing.
+
+- **iOS**: `pionc` cannot put a framework into an app, so your project brings [the engine](engine/README.md) itself and says so:
+
+  ```toml
+  [link.dep.whisper.ios]
+  prebuilt = "none"
+  ```
+
+- **The same line without `.ios`** is for a program that brings an engine of its own on every system.
+- **Coming from 0.1.0**: take the `search_paths` and `rpaths` for `whisper-libs` out of `pion.toml`, and the library that you copied beside the program away.
 
 ## Subtitles for a film
 
@@ -185,6 +300,18 @@ Whisper writes simplified and traditional characters as it likes, often both in 
 | `Engine` | The engine gave up, mostly for want of memory |
 | `Unsupported` | The engine library belongs to another version of this package |
 | `Other` | A number that this version does not know |
+
+## What was tried on which system
+
+| System | Tried | Not tried |
+| --- | --- | --- |
+| Linux, x86-64 | The steps of [Start](#start), from an empty Debian 13 to the printed sentence. CI hears with `tiny-q5_1`, and makes the film with subtitles | A graphics card: it is not used there |
+| Linux, arm64 | CI hears with `tiny-q5_1`, from C | From Pion |
+| macOS, arm64 | The same steps with an empty home folder: on a real Mac (M5 Pro, macOS 27), and on GitHub's macOS 15, a virtual machine. CI hears there too | |
+| Windows, x86-64 | CI hears with `tiny-q5_1`, from Pion | The steps of Start from an empty system |
+| iOS, Android | The library was built | Hearing anything, on a real device or a simulated one |
+
+CI hears one English recording of 11 seconds.
 
 ## Licences
 

@@ -81,7 +81,7 @@
 | `-profile` | 编码的 profile（档次） | [`VideoConfig`](API.md#videoconfig) 里 `options: [("profile", "baseline")]` | 原样传 |
 | `-pass` | 两遍编码 | 先 `ffmpeg::measure("in.mp4", "two.log", video)`，再用同一个 `video` 加上 `measured: "two.log"` | 能，比过 |
 | `-passlogfile` | 第一遍的统计放在哪 | [`measure`](API.md#measure) 的第二个参数 | 能，比过 |
-| `-force_key_frames` | 在指定的时间放关键帧 | [`VideoConfig`](API.md#videoconfig) 里 `keyframes` 配 [`Keyframes`](API.md#keyframes)：`Keyframes::Every`、`Keyframes::At([1000000L, 2500000L])` 或 `Keyframes::Source` | 能，比过 |
+| `-force_key_frames` | 在指定的时间放关键帧 | [`VideoConfig`](API.md#videoconfig) 里 `keyframes` 配 [`Keyframes`](API.md#keyframes-2)：`Keyframes::Every`、`Keyframes::At([1000000L, 2500000L])` 或 `Keyframes::Source` | 能，比过 |
 | `-rc_override` | 某几段单独定质量 | 分段编，再用 [`remux`](API.md#remux) 接起来 | 还不能（先不做） |
 | `-intra_matrix` | MPEG-2、MPEG-4 换一张量化表 | 几乎用不到 | 还不能（先不做） |
 | `-inter_matrix` | 同上，给参考帧用的 | 几乎用不到 | 还不能（先不做） |

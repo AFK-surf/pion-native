@@ -1,5 +1,6 @@
 // Tests of `pion_ffmpeg_keyframes.h`: forced keyframes (-force_key_frames) on Writer and Transcoder,
-// including true IDR random-access decode verification and bad-input rejection. Included once in pion_ffmpeg_test.c.
+// including true IDR random-access decode verification, exact keyframe list checks, 50->25fps Source carry-over,
+// and bad-input rejection. Included once in pion_ffmpeg_test.c.
 
 #ifndef PION_FFMPEG_KEYFRAMES_TEST_H
 #define PION_FFMPEG_KEYFRAMES_TEST_H
@@ -69,7 +70,7 @@ static int kf_decode_from_packet(AVFormatContext *fmt, int vstream, int start_pk
     return ok;
 }
 
-static void kf_check_file(const char *path, const int64_t *targets_us, int n_targets) {
+static void kf_check_file(const char *path, const int64_t *targets_us, int n_targets, int exact) {
     AVFormatContext *fmt = NULL;
     CHECK(avformat_open_input(&fmt, path, NULL, NULL) == 0);
     CHECK(avformat_find_stream_info(fmt, NULL) >= 0);
@@ -104,24 +105,33 @@ static void kf_check_file(const char *path, const int64_t *targets_us, int n_tar
         av_packet_unref(pkt);
     }
     av_packet_free(&pkt);
-    CHECK(vidx >= 50);
-    for (int t = 0; t < n_targets; t++) {
-        int found = -1;
-        for (int k = 0; k < n_kf; k++) {
-            if (kf_pts[k] >= targets_us[t] - 2000 && kf_pts[k] <= targets_us[t] + 50000) {
-                found = k;
-                break;
-            }
+    CHECK(vidx >= 40);
+    if (exact) {
+        EQ(n_kf, n_targets);
+        for (int t = 0; t < n_targets; t++) {
+            CHECK(kf_pts[t] >= targets_us[t] - 2000 && kf_pts[t] <= targets_us[t] + 2000);
+            CHECK(kf_decode_from_packet(fmt, vstream, kf_idx[t], kf_raw_pts[t]) == 1);
         }
-        CHECK(found >= 0);
-        // Prove the forced keyframe is a true IDR / random-access point by decoding from it with a fresh decoder.
-        CHECK(kf_decode_from_packet(fmt, vstream, kf_idx[found], kf_raw_pts[found]) == 1);
+    } else {
+        CHECK(n_kf < vidx / 2); // must not force every frame
+        for (int t = 0; t < n_targets; t++) {
+            int found = -1;
+            for (int k = 0; k < n_kf; k++) {
+                if (kf_pts[k] >= targets_us[t] - 2000 && kf_pts[k] <= targets_us[t] + 2000) {
+                    found = k;
+                    break;
+                }
+            }
+            CHECK(found >= 0);
+            // Prove the forced keyframe is a true IDR / random-access point by decoding from it with a fresh decoder.
+            CHECK(kf_decode_from_packet(fmt, vstream, kf_idx[found], kf_raw_pts[found]) == 1);
+        }
     }
     avformat_close_input(&fmt);
 }
 
-static int kf_write_film(const char *path, const char *fmt_name, const char *encoder, const char *options, int32_t kf_mode,
-                         int64_t interval_us, const int64_t *times_us, int64_t n_times, int n_frames) {
+static int kf_write_film_fps(const char *path, const char *fmt_name, const char *encoder, const char *options, int32_t kf_mode,
+                             int64_t interval_us, const int64_t *times_us, int64_t n_times, int fps, int n_frames) {
     void *x = pion_ffmpeg_extras_new();
     CHECK(x != NULL);
     if (kf_mode != PION_FFMPEG_KF_AUTO) {
@@ -135,7 +145,7 @@ static int kf_write_film(const char *path, const char *fmt_name, const char *enc
     names[pos++] = 0; // pixel_format
     pos += snprintf(names + pos, sizeof(names) - (size_t)pos, "%s", options) + 1;
 
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, 128, 96, 25, 1, 0, 1, 0, 0, 0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, 128, 96, fps, 1, 0, 1, 0, 0, 0};
     static const int64_t cells[PION_FFMPEG_MCFG_CELLS];
     uint8_t *rgba = malloc(128u * 96u * 4u);
     CHECK(rgba != NULL);
@@ -146,14 +156,16 @@ static int kf_write_film(const char *path, const char *fmt_name, const char *enc
         return (int)w;
     }
     for (int i = 0; i < n_frames; i++) {
-        uint8_t r = (uint8_t)((i * 7) & 255);
-        uint8_t g = (uint8_t)((255 - i * 5) & 255);
-        uint8_t b = (uint8_t)((i * 11 + 40) & 255);
-        for (size_t px = 0; px < 128u * 96u; px++) {
-            rgba[px * 4 + 0] = r;
-            rgba[px * 4 + 1] = g;
-            rgba[px * 4 + 2] = b;
-            rgba[px * 4 + 3] = 255;
+        int bar = (i * 2) % 112;
+        for (int y = 0; y < 96; y++) {
+            for (int x = 0; x < 128; x++) {
+                size_t px = (size_t)y * 128u + (size_t)x;
+                int in_bar = (x >= bar && x < bar + 16 && y >= 24 && y < 72);
+                rgba[px * 4 + 0] = (uint8_t)(in_bar ? 220 : 32 + (x / 2));
+                rgba[px * 4 + 1] = (uint8_t)(in_bar ? 60 : 48 + (y / 2));
+                rgba[px * 4 + 2] = (uint8_t)(in_bar ? 40 : 96);
+                rgba[px * 4 + 3] = 255;
+            }
         }
         EQ(pion_ffmpeg_writer_video(w, rgba, 128 * 96 * 4, -1), 1);
     }
@@ -164,53 +176,69 @@ static int kf_write_film(const char *path, const char *fmt_name, const char *enc
 }
 
 static void test_keyframes(void) {
-    char p1[512], p2[512], p3[512], p4[512], p5[512], p_bad[512];
+    char p1[512], p2[512], p3[512], p4[512], p5[512], p50[512], p25[512], p50up[512], p_bad[512];
     at(p1, "kf_every.mp4");
     at(p2, "kf_at.mp4");
     at(p3, "kf_tc_every.mp4");
     at(p4, "kf_tc_src.mp4");
     at(p5, "kf_enc.mp4");
+    at(p50, "kf_50fps.mp4");
+    at(p25, "kf_25fps.mp4");
+    at(p50up, "kf_50up.mp4");
     at(p_bad, "kf_bad.mp4");
 
-    // 1) Writer: Every(1s) on mpeg4 with g=250 (75 frames @ 25fps = 3s -> keyframes at 0s, 1s, 2s).
-    EQ(kf_write_film(p1, "mp4", "mpeg4", "g=250\n", PION_FFMPEG_KF_EVERY, 1000000, NULL, 0, 75), 0);
+    // 1) Writer: Every(1s) on mpeg4 with g=250 (75 frames @ 25fps = 3s -> exact keyframes [0, 1s, 2s]).
+    EQ(kf_write_film_fps(p1, "mp4", "mpeg4", "g=250\nsc_threshold=1000000000\n", PION_FFMPEG_KF_EVERY, 1000000, NULL, 0, 25, 75),
+       0);
     static const int64_t every_targets[] = {0, 1000000, 2000000};
-    kf_check_file(p1, every_targets, 3);
+    kf_check_file(p1, every_targets, 3, 1);
 
-    // 2) Writer: At(unsorted, duplicates, past-EOF) -> keyframes at 0s, 0.6s, 2.0s.
+    // 2) Writer: At(unsorted, duplicates, past-EOF) -> exact keyframes [0, 0.6s, 2.0s].
     static const int64_t at_input[] = {2000000, 600000, 600000, 99000000};
-    EQ(kf_write_film(p2, "mp4", "mpeg4", "g=250\n", PION_FFMPEG_KF_AT, 0, at_input, 4, 75), 0);
+    EQ(kf_write_film_fps(p2, "mp4", "mpeg4", "g=250\nsc_threshold=1000000000\n", PION_FFMPEG_KF_AT, 0, at_input, 4, 25, 75), 0);
     static const int64_t at_targets[] = {0, 600000, 2000000};
-    kf_check_file(p2, at_targets, 3);
+    kf_check_file(p2, at_targets, 3, 1);
 
-    // 3) Multiple encoders (always mpeg2video; conditionally videotoolbox, libx264, libx265, libsvtav1, libvpx-vp9).
+    // 3) Multiple encoders: exact list on mpeg2video/libx264; IDR + timing on libopenh264/libx265/libsvtav1/vp9/VT/MF.
     static const struct {
         const char *enc, *fmt, *opts;
-        int optional_hw;
+        int exact, optional_hw;
     } ENCS[] = {
-        {"mpeg2video", "matroska", "g=250\n", 0},
-        {"libx264", "mp4", "g=250\npreset=ultrafast\n", 0},
-        {"libx265", "mp4", "g=250\npreset=ultrafast\n", 0},
-        {"libsvtav1", "matroska", "g=250\npreset=8\n", 0},
-        {"libvpx-vp9", "webm", "g=250\nspeed=8\ndeadline=realtime\n", 0},
-        {"h264_videotoolbox", "mp4", "g=250\n", 1},
-        {"hevc_videotoolbox", "mp4", "g=250\n", 1},
+        {"mpeg2video", "matroska", "g=250\nsc_threshold=1000000000\n", 1, 0},
+        {"libx264", "mp4", "g=250\npreset=ultrafast\nsc_threshold=0\n", 1, 0},
+        {"libx265", "mp4", "g=250\npreset=ultrafast\n", 0, 0},
+        {"libopenh264", "mp4", "g=250\n", 0, 0},
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 0, 0)
+        {"libsvtav1", "matroska", "g=250\npreset=8\n", 0, 0},
+#endif
+        {"libvpx-vp9", "webm", "g=250\nspeed=8\ndeadline=realtime\n", 0, 0},
+        {"h264_videotoolbox", "mp4", "g=250\n", 0, 1},
+        {"hevc_videotoolbox", "mp4", "g=250\n", 0, 1},
+        {"h264_mf", "mp4", "g=250\n", 0, 1},
+        {"hevc_mf", "mp4", "g=250\n", 0, 1},
     };
+    char ran[256] = "", skipped_enc[256] = "";
     for (size_t i = 0; i < sizeof(ENCS) / sizeof(ENCS[0]); i++) {
         if (avcodec_find_encoder_by_name(ENCS[i].enc) == NULL) {
+            snprintf(skipped_enc + strlen(skipped_enc), sizeof(skipped_enc) - strlen(skipped_enc), "%s%s",
+                     skipped_enc[0] ? "," : "", ENCS[i].enc);
             continue;
         }
-        int rc = kf_write_film(p5, ENCS[i].fmt, ENCS[i].enc, ENCS[i].opts, PION_FFMPEG_KF_EVERY, 1000000, NULL, 0, 75);
+        int rc = kf_write_film_fps(p5, ENCS[i].fmt, ENCS[i].enc, ENCS[i].opts, PION_FFMPEG_KF_EVERY, 1000000, NULL, 0, 25, 75);
         if (rc < 0 && ENCS[i].optional_hw) {
             unlink(p5);
+            snprintf(skipped_enc + strlen(skipped_enc), sizeof(skipped_enc) - strlen(skipped_enc), "%s%s",
+                     skipped_enc[0] ? "," : "", ENCS[i].enc);
             continue;
         }
         EQ(rc, 0);
-        kf_check_file(p5, every_targets, 3);
+        kf_check_file(p5, every_targets, 3, ENCS[i].exact);
         unlink(p5);
+        snprintf(ran + strlen(ran), sizeof(ran) - strlen(ran), "%s%s", ran[0] ? "," : "", ENCS[i].enc);
     }
+    printf("ok forced keyframes (ran: %s; absent: %s)\n", ran, skipped_enc[0] ? skipped_enc : "none");
 
-    // 4) Transcoder: Every(1s) and Source (matching p2's keyframes at 0s, 0.6s, 2.0s).
+    // 4) Transcoder: Source (preserving p2's exact keyframes [0, 0.6s, 2.0s]).
     {
         int64_t t = pion_ffmpeg_transcode_open(0);
         CHECK(t > 0);
@@ -221,7 +249,7 @@ static void test_keyframes(void) {
         int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, 0, 0, 0, 1, 0, 1, 0, 0, 0};
         static const int64_t cells[PION_FFMPEG_MCFG_CELLS];
         const char maps[] = "\0";
-        const char names[] = "mp4\0\0mpeg4\0\0g=250\n";
+        const char names[] = "mp4\0\0mpeg4\0\0g=250\nsc_threshold=1000000000\n";
         EQ(pion_ffmpeg_transcode_output(x, t, p4, (int64_t)strlen(p4), 0, names, (int64_t)sizeof(names), cfg, maps,
                                         (int64_t)sizeof(maps), NULL, 0, cells, NULL, 0, 0),
            0);
@@ -229,10 +257,81 @@ static void test_keyframes(void) {
         int64_t info[4] = {0};
         EQ(tc_steps(t, info), 0);
         EQ(pion_ffmpeg_transcode_close(t), 0);
-        kf_check_file(p4, at_targets, 3);
+        kf_check_file(p4, at_targets, 3, 1);
     }
 
-    // 5) Bad inputs: all refused with BAD_ARG and no output file created.
+    // 5) Transcoder: Source with 50fps -> 25fps where keyframes fall on dropped frames (frame 24 @ 480ms, frame 74 @ 1480ms).
+    // CFR keeps a 1.1-frame lead before dropping, so frames 24 & 74 are dropped and must carry over to the next kept output frames (560ms, 1560ms).
+    {
+        static const int64_t dropped_kfs[] = {480000, 1480000};
+        EQ(kf_write_film_fps(p50, "mp4", "mpeg4", "g=250\nsc_threshold=1000000000\n", PION_FFMPEG_KF_AT, 0, dropped_kfs, 2, 50,
+                             100),
+           0);
+        int64_t t = pion_ffmpeg_transcode_open(0);
+        CHECK(t > 0);
+        EQ(pion_ffmpeg_transcode_input(t, p50, (int64_t)strlen(p50), NULL, 0, 0, PION_FFMPEG_UNKNOWN, 0, NULL, 0), 0);
+        void *x = pion_ffmpeg_extras_new();
+        CHECK(x != NULL);
+        EQ(pion_ffmpeg_extras_keyframes(x, PION_FFMPEG_KF_SOURCE, 0, NULL, 0), 0);
+        int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, 0, 0, 25, 1, 0, 1, 0, 0, 0};
+        static const int64_t cells[PION_FFMPEG_MCFG_CELLS];
+        const char maps[] = "\0";
+        const char names[] = "mp4\0\0mpeg4\0\0g=250\nsc_threshold=1000000000\n";
+        EQ(pion_ffmpeg_transcode_output(x, t, p25, (int64_t)strlen(p25), 0, names, (int64_t)sizeof(names), cfg, maps,
+                                        (int64_t)sizeof(maps), NULL, 0, cells, NULL, 0, 0),
+           0);
+        EQ(pion_ffmpeg_transcode_start(t, "\0", 1, 0), 0);
+        int64_t info[4] = {0};
+        EQ(tc_steps(t, info), 0);
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+        static const int64_t carried_targets[] = {0, 560000, 1560000};
+        kf_check_file(p25, carried_targets, 3, 1);
+    }
+
+    // 5b) Transcoder: Source with 25fps -> 50fps (frame duplication) must NOT duplicate keyframes.
+    {
+        int64_t t = pion_ffmpeg_transcode_open(0);
+        CHECK(t > 0);
+        EQ(pion_ffmpeg_transcode_input(t, p2, (int64_t)strlen(p2), NULL, 0, 0, PION_FFMPEG_UNKNOWN, 0, NULL, 0), 0);
+        void *x = pion_ffmpeg_extras_new();
+        CHECK(x != NULL);
+        EQ(pion_ffmpeg_extras_keyframes(x, PION_FFMPEG_KF_SOURCE, 0, NULL, 0), 0);
+        int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, 0, 0, 50, 1, 0, 1, 0, 0, 0};
+        static const int64_t cells[PION_FFMPEG_MCFG_CELLS];
+        const char maps[] = "\0";
+        const char names[] = "mp4\0\0mpeg4\0\0g=250\nsc_threshold=1000000000\n";
+        EQ(pion_ffmpeg_transcode_output(x, t, p50up, (int64_t)strlen(p50up), 0, names, (int64_t)sizeof(names), cfg, maps,
+                                        (int64_t)sizeof(maps), NULL, 0, cells, NULL, 0, 0),
+           0);
+        EQ(pion_ffmpeg_transcode_start(t, "\0", 1, 0), 0);
+        int64_t info[4] = {0};
+        EQ(tc_steps(t, info), 0);
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+        kf_check_file(p50up, at_targets, 3, 1);
+    }
+
+    // 5c) Transcoder respects caller's forced-idr=0 (when libx265 is present, must not override user option).
+    if (avcodec_find_encoder_by_name("libx265") != NULL) {
+        int64_t t = pion_ffmpeg_transcode_open(0);
+        CHECK(t > 0);
+        EQ(pion_ffmpeg_transcode_input(t, p1, (int64_t)strlen(p1), NULL, 0, 0, PION_FFMPEG_UNKNOWN, 0, NULL, 0), 0);
+        void *x = pion_ffmpeg_extras_new();
+        CHECK(x != NULL);
+        EQ(pion_ffmpeg_extras_keyframes(x, PION_FFMPEG_KF_EVERY, 1000000, NULL, 0), 0);
+        int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, 0, 0, 0, 1, 0, 1, 0, 0, 0};
+        static const int64_t cells[PION_FFMPEG_MCFG_CELLS];
+        const char maps[] = "\0";
+        const char names[] = "mp4\0\0libx265\0\0preset=ultrafast\nforced-idr=0\n";
+        EQ(pion_ffmpeg_transcode_output(x, t, p3, (int64_t)strlen(p3), 0, names, (int64_t)sizeof(names), cfg, maps,
+                                        (int64_t)sizeof(maps), NULL, 0, cells, NULL, 0, 0),
+           0);
+        EQ(pion_ffmpeg_transcode_start(t, "\0", 1, 0), 0);
+        int64_t info[4] = {0};
+        EQ(tc_steps(t, info), 0);
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+    }
+
+    // 6) Bad inputs: all refused with BAD_ARG and no output file created.
     {
         void *x = pion_ffmpeg_extras_new();
         CHECK(x != NULL);
@@ -250,12 +349,16 @@ static void test_keyframes(void) {
 
         // Source on Writer -> BAD_ARG, file not created.
         unlink(p_bad);
-        EQ(kf_write_film(p_bad, "mp4", "mpeg4", "", PION_FFMPEG_KF_SOURCE, 0, NULL, 0, 5), PION_FFMPEG_E_BAD_ARG);
+        EQ(kf_write_film_fps(p_bad, "mp4", "mpeg4", "", PION_FFMPEG_KF_SOURCE, 0, NULL, 0, 25, 5), PION_FFMPEG_E_BAD_ARG);
         CHECK(access(p_bad, F_OK) != 0);
 
         // Unsupported inter-frame encoder -> BAD_ARG, file not created.
         const char *unsupported = NULL;
-        static const char *const CANDIDATES[] = {"cinepak", "svq1", "roqvideo", "snow", "dirac"};
+        static const char *const CANDIDATES[] = {
+#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(60, 0, 0)
+            "libsvtav1",
+#endif
+            "libtheora", "librav1e", "cinepak", "svq1", "roqvideo", "snow", "dirac"};
         for (size_t i = 0; i < sizeof(CANDIDATES) / sizeof(CANDIDATES[0]); i++) {
             const AVCodec *c = avcodec_find_encoder_by_name(CANDIDATES[i]);
             if (c != NULL) {
@@ -264,7 +367,7 @@ static void test_keyframes(void) {
             }
         }
         if (unsupported != NULL) {
-            EQ(kf_write_film(p_bad, "matroska", unsupported, "", PION_FFMPEG_KF_EVERY, 1000000, NULL, 0, 5),
+            EQ(kf_write_film_fps(p_bad, "matroska", unsupported, "", PION_FFMPEG_KF_EVERY, 1000000, NULL, 0, 25, 5),
                PION_FFMPEG_E_BAD_ARG);
             CHECK(access(p_bad, F_OK) != 0);
         }
@@ -303,6 +406,9 @@ static void test_keyframes(void) {
     unlink(p3);
     unlink(p4);
     unlink(p5);
+    unlink(p50);
+    unlink(p25);
+    unlink(p50up);
     unlink(p_bad);
 }
 

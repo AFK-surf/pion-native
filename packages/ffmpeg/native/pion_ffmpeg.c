@@ -6334,7 +6334,7 @@ static int32_t open_context(AVCodecContext *c, const AVCodec *codec, const char 
     AVDictionary *dict = NULL;
     int32_t st = parse_options(options, &dict);
     for (const AVDictionaryEntry *one = NULL; st == 0 && (one = av_dict_get(more, "", one, AV_DICT_IGNORE_SUFFIX)) != NULL;) {
-        int join = strcmp(one->key, "x265-params") == 0 || strcmp(one->key, "svtav1-params") == 0;
+        int join = strcmp(one->key, "x265-params") == 0;
         if (join && av_dict_get(dict, one->key, NULL, 0) != NULL) {
             int rc = av_dict_set(&dict, one->key, ":", AV_DICT_APPEND);
             st = rc < 0 ? status_of(rc) : 0;

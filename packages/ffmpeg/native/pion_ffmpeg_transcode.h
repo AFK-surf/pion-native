@@ -110,6 +110,7 @@ typedef struct tc_lane {
     AVFrame *last;
     int64_t again[3]; // how often the last pictures were shown once more
     int dropped;
+    int dropped_key;
 
     // The encoding thread's.
     AVFrame *surface;
@@ -1439,6 +1440,18 @@ static void sync_picture(tc_lane_t *l, AVFrame *f, int64_t *all, int64_t *again)
     l->dropped = f != NULL && *all == *again;
 }
 
+static void set_frame_key(AVFrame *f, int key) {
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(58, 7, 100)
+    if (key) {
+        f->flags |= AV_FRAME_FLAG_KEY;
+    } else {
+        f->flags &= ~AV_FRAME_FLAG_KEY;
+    }
+#else
+    f->key_frame = key ? 1 : 0;
+#endif
+}
+
 // One frame out of the graph (NULL: its end) on its way to the encoder. Leaves `f` empty.
 static int32_t pass_frame(transcode_t *t, tc_graph_t *g, tc_lane_t *l, AVFrame *f) {
     int bits = g->plain && g->n_ins > 0 ? g->ins[0].bits : 0;
@@ -1463,6 +1476,9 @@ static int32_t pass_frame(transcode_t *t, tc_graph_t *g, tc_lane_t *l, AVFrame *
             f->pts = av_rescale_q(l->next_pts, l->tick, f->time_base);
         }
         sync_picture(l, f, &all, &again);
+        if (l->dropped && f != NULL && frame_is_key(f)) {
+            l->dropped_key = 1;
+        }
         for (int64_t i = 0; i < all && st == 0; i++) {
             const AVFrame *from = i < again && l->last->buf[0] != NULL ? l->last : f;
             if (from == NULL) {
@@ -1471,6 +1487,12 @@ static int32_t pass_frame(transcode_t *t, tc_graph_t *g, tc_lane_t *l, AVFrame *
             AVFrame *own = av_frame_clone(from);
             if (own == NULL) {
                 return PION_FFMPEG_E_NOMEM;
+            }
+            if (l->dropped_key) {
+                set_frame_key(own, 1);
+                l->dropped_key = 0;
+            } else if (i != again) {
+                set_frame_key(own, 0);
             }
             own->pts = l->next_pts++;
             l->number++;
@@ -2019,7 +2041,7 @@ static int32_t open_lane(tc_lane_t *l, const AVFrame *f, int bits) {
         or_in_software(c, l->codec, e->in_rate != 0, e->is_sw_said);
     }
     if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO && l->e.kf != NULL) {
-        st = kf_prepare_encoder(l->codec, "", &more);
+        st = kf_prepare_encoder(l->codec, o->video_options, &more);
     }
     st = st == 0 ? open_encoder(o->w->fmt->oformat, e, l->codec, "", more) : st;
     av_dict_free(&more);

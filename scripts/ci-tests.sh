@@ -106,6 +106,11 @@ check_fmt() {
     ok_json "$PIONC" fmt --check --json packages/ffmpeg_player
 }
 
+# That each entry of index/ says what its package says: else no tag is pushed after the merge (tag.yml).
+check_release_tags() {
+  sh scripts/release-tags.sh check && sh scripts/release-tags-test.sh
+}
+
 check() {
   ok_json "$PIONC" check --json . &&
     ok_json "$PIONC" check --json packages/aio/examples/echo &&
@@ -347,7 +352,7 @@ jobs=""
 start fmt check_fmt
 start check check
 start docs "$PIONC" run packages/aio/e2e/docs # aio, audio_out and the packages of FFmpeg: only text, so no FFmpeg is needed
-start release_tags sh scripts/release-tags-test.sh
+start release_tags check_release_tags
 start web run_web
 start test test_rest
 start aio run_aio

@@ -21,12 +21,18 @@
 //
 // A picture that is shown turned goes out in strips of a few rows, each turned while it is in the cache, so that no whole
 // picture lies in memory twice (`rgba_run`).
+//
+// A large picture is made by several threads, which take it in pieces of a few rows (`rgba_piece`): how many, and why not
+// more, says `rgba_threads`, and how they come together `pion_ffmpeg_crew.h`.
 
 #ifndef RGBA_LOOPS
 #ifndef PION_FFMPEG_RGBA_H
 #define PION_FFMPEG_RGBA_H
 
+#include <libavutil/cpu.h>
 #include <libavutil/intreadwrite.h>
+
+#include "pion_ffmpeg_crew.h"
 
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -88,6 +94,9 @@ typedef struct turn {
 } turn_t;
 
 #define RGBA_STRIP 16 // so many rows are made and then turned at once: they are one line of the cache in each row that comes out
+#define RGBA_PIECE 32 // so many rows a thread takes at a time, whole strips
+#define RGBA_LARGE (1 << 22) // pixels that are worth more than one thread: less than 5 ms of work are not
+#define RGBA_HDR 4           // so many times as long takes one that becomes SDR
 
 // A place where U and V, which lie in one plane, get a plane each, for an swscale that does not take them otherwise.
 typedef struct {
@@ -104,15 +113,22 @@ typedef struct {
     int16_t m[M_COUNT];
     int hdr;      // the numbers in `m` are for `tone`
     tone_t *tone; // HDR to SDR, by `rgba_tone`; NULL: as it is
-    int held[4]; // which row of colour is in each of `u` and `v`; -1: none
-    int16_t *y, *u[4], *v[4], *one_u, *one_v, *full_u, *full_v;
-    int16_t *memory;
-    uint8_t *strip;         // the rows that are turned next, once there was such a picture
+    int threads;  // at one picture, this one among them
+    crew_t *crew; // the others
+    int16_t *memory;        // for each thread the rows of a `draft_t`
+    uint8_t *strips;        // and the rows that it turns next, once there was such a picture
     struct SwsContext *sws; // to another size; NULL: as it is
     apart_t apart;          // before `sws`
     uint8_t *sized[4];
     int sized_stride[4];
 } rgba_t;
+
+// The rows of numbers that one thread makes rows of pixels with, new for each piece of a picture.
+typedef struct {
+    int held[4]; // which row of colour is in each of `u` and `v`; -1: none
+    int16_t *y, *full_u, *full_v, *one_u, *one_v, *u[4], *v[4];
+} draft_t;
+#define RGBA_DRAFT 13 // so many rows
 
 // How a cubic curve weighs its four neighbours a quarter away from the second one, of 32768: all of it along a row, and
 // 160 / 256 of it between rows.
@@ -704,18 +720,33 @@ static void rgba_free(rgba_t **p) {
         apart_free(&(*p)->apart);
         sws_freeContext((*p)->sws);
         av_freep(&(*p)->sized[0]);
-        free((*p)->strip);
+        free((*p)->strips);
         free((*p)->memory);
+        crew_leave(&(*p)->crew);
         tone_drop(&(*p)->tone);
     }
     free(*p);
     *p = NULL;
 }
 
+// From one row of a `draft_t` to the next, for pictures that are `w` wide.
+static size_t rgba_apart(int w) { return ((size_t)w + 2 * RGBA_SPARE + 63) / 64 * 64; }
+
+static draft_t rgba_draft(const rgba_t *c, int who) {
+    const size_t row = rgba_apart(c->w);
+    int16_t *first = c->memory + row * RGBA_DRAFT * (size_t)who + RGBA_SPARE;
+    draft_t d = {{-1, -1, -1, -1}, first, first + row, first + row * 2, first + row * 3, first + row * 4, {0}, {0}};
+    for (size_t i = 0; i < 4; i++) {
+        d.u[i] = first + row * (5 + i);
+        d.v[i] = first + row * (9 + i);
+    }
+    return d;
+}
+
 // `table` has the matrix as `sws_getCoefficients` gives it. `depth`: of the numbers, if they are not of all the bits
 // that `format` has (swscale moves 8 bits up into 10 and leaves the low ones empty). With `hdr` the caller gives it a tone.
 // NULL: no memory.
-static rgba_t *rgba_new(enum AVPixelFormat format, int w, int h, const int *table, int full, int depth, int hdr) {
+static rgba_t *rgba_new(enum AVPixelFormat format, int w, int h, const int *table, int full, int depth, int hdr, int threads) {
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(format);
     rgba_t *c = calloc(1, sizeof(*c));
     if (c == NULL) {
@@ -733,18 +764,14 @@ static rgba_t *rgba_new(enum AVPixelFormat format, int w, int h, const int *tabl
     c->shift = 16 - c->depth - d->comp[0].shift;
     c->hdr = hdr;
     c->pairs = d->comp[1].plane != d->comp[2].plane ? 0 : d->comp[1].offset == 0 ? 1 : 2;
-    size_t row = ((size_t)w + 2 * RGBA_SPARE + 63) / 64 * 64;
-    c->memory = calloc(row * 13, sizeof(int16_t)); // whole vectors read what no row wrote, though nothing comes of it
+    c->threads = threads;
+    // Whole vectors read what no row wrote, though nothing comes of it.
+    c->memory = calloc(rgba_apart(w) * RGBA_DRAFT * (size_t)threads, sizeof(int16_t));
     if (c->memory == NULL) {
         rgba_free(&c);
         return NULL;
     }
-    int16_t *at = c->memory + RGBA_SPARE;
-    int16_t **rows[13] = {&c->y,    &c->full_u, &c->full_v, &c->one_u, &c->one_v, &c->u[0], &c->u[1],
-                          &c->u[2], &c->u[3],   &c->v[0],   &c->v[1],  &c->v[2],  &c->v[3]};
-    for (int i = 0; i < 13; i++, at += row) {
-        *rows[i] = at;
-    }
+    c->crew = crew_join(threads);
     // Numbers of full range end at 2^depth - 1, which is a little less than 256 steps of 8 bits.
     double top = (double)((1 << depth) - 1) / (1 << (depth - 8));
     double luma = full ? 255 / top : 255 / 219.0, colour = (full ? 224 / top : 1) / 65536.0;
@@ -772,14 +799,14 @@ static void rgba_fetch(const rgba_t *c, const uint8_t *from, int16_t *to, int n)
 }
 
 // Row `row` of the colour, or the last one there is, in Q8.
-static int rgba_hold(rgba_t *c, const uint8_t *const *data, const int *stride, int row) {
+static int rgba_hold(const rgba_t *c, draft_t *d, const uint8_t *const *data, const int *stride, int row) {
     row = av_clip(row, 0, c->ch - 1);
     int at = row & 3;
-    if (c->held[at] == row) {
+    if (d->held[at] == row) {
         return at;
     }
-    c->held[at] = row;
-    int16_t *u = c->pairs == 2 ? c->v[at] : c->u[at], *v = c->pairs == 2 ? c->u[at] : c->v[at];
+    d->held[at] = row;
+    int16_t *u = c->pairs == 2 ? d->v[at] : d->u[at], *v = c->pairs == 2 ? d->u[at] : d->v[at];
     const uint8_t *first = data[1] + (ptrdiff_t)stride[1] * row;
     if (c->pairs == 0) {
         rgba_fetch(c, first, u, c->cw);
@@ -802,15 +829,16 @@ static const int16_t *rgba_widen(const rgba_t *c, int16_t *row, int16_t *to) {
     return to;
 }
 
-// A picture that `rgba_can` do, `from_w` x `from_h`, to one of `w` x `h`. NULL: no memory.
-static rgba_t *rgba_open(enum AVPixelFormat format, int from_w, int from_h, int w, int h, const int *table, int full,
-                         int hdr) {
+// A picture that `rgba_can` do, `from_w` x `from_h`, to one of `w` x `h`, by so many threads (`rgba_threads`). NULL: no
+// memory.
+static rgba_t *rgba_open(enum AVPixelFormat format, int from_w, int from_h, int w, int h, const int *table, int full, int hdr,
+                         int threads) {
     int depth = av_pix_fmt_desc_get(format)->comp[0].depth;
     if (w == from_w && h == from_h) {
-        return rgba_new(format, w, h, table, full, depth, hdr);
+        return rgba_new(format, w, h, table, full, depth, hdr, threads);
     }
     const enum AVPixelFormat sized = format == AV_PIX_FMT_GRAY8 ? AV_PIX_FMT_GRAY16LE : AV_PIX_FMT_YUV444P16LE;
-    rgba_t *c = rgba_new(sized, w, h, table, full, depth, hdr);
+    rgba_t *c = rgba_new(sized, w, h, table, full, depth, hdr, threads);
     if (c == NULL) {
         return NULL;
     }
@@ -845,12 +873,12 @@ static void rgba_look_up(const float *table, const int16_t *step, float *to, int
 // A row of HDR as SDR. The table has the light of each colour; one gain for the three, by the brightest of them, so that
 // no colour turns into another; what is more colourful than BT.709 goes gets paler, as far as it must. In several passes
 // over a few pixels, since looking up is done one by one and all else in vectors.
-static void rgba_to_sdr(const rgba_t *c, const int16_t *u, const int16_t *v, uint8_t *to) {
+static void rgba_to_sdr(const rgba_t *c, const int16_t *y, const int16_t *u, const int16_t *v, uint8_t *to) {
     const tone_t *t = c->tone;
     rgba_block_t b;
-    for (int x = 0; x < c->w; x += RGBA_BLOCK, to += RGBA_BLOCK * 4) {
+    for (int x = 0; x < c->w; x += RGBA_BLOCK) {
         int left = FFMIN(c->w - x, RGBA_BLOCK), n = (left + RGBA_WHOLE - 1) / RGBA_WHOLE * RGBA_WHOLE; // the rows go on so far
-        c->loops->signal(c->y + x, u + x, v + x, c->m, &b, n);
+        c->loops->signal(y + x, u + x, v + x, c->m, &b, n);
         for (int k = 0; k < 3; k++) {
             rgba_look_up(t->light, b.step[k], b.light[k], n);
         }
@@ -862,35 +890,36 @@ static void rgba_to_sdr(const rgba_t *c, const int16_t *u, const int16_t *v, uin
         rgba_look_up(t->gain, b.step[3], b.light[3], n);
         c->loops->tone(t, &b, n);
         for (int i = 0; i < left; i++) {
-            AV_WL32(to + i * 4, t->code[b.step[0][i]] | (uint32_t)t->code[b.step[1][i]] << 8 |
-                                    (uint32_t)t->code[b.step[2][i]] << 16 | 0xff000000);
+            AV_WL32(to + (x + i) * 4, t->code[b.step[0][i]] | (uint32_t)t->code[b.step[1][i]] << 8 |
+                                          (uint32_t)t->code[b.step[2][i]] << 16 | 0xff000000);
         }
     }
 }
 
 // `n` rows from `y` on of a picture of the size that comes out; `row` bytes lie between two of `to`.
-static void rgba_rows(rgba_t *c, const uint8_t *const *data, const int *stride, int y, int n, uint8_t *to, ptrdiff_t row) {
-    for (int end = y + n; y < end; y++, to += row) {
-        const int16_t *u = c->full_u, *v = c->full_v; // of grey: nothing ever wrote them, so they are 0
+static void rgba_rows(const rgba_t *c, draft_t *d, const uint8_t *const *data, const int *stride, int y, int n, uint8_t *to,
+                      ptrdiff_t row) {
+    for (int k = 0; k < n; k++, y++) {
+        const int16_t *u = d->full_u, *v = d->full_v; // of grey: nothing ever wrote them, so they are 0
         if (!c->grey) {
             int first = c->tall ? ((y + 1) >> 1) - 2 : y;
             const int16_t *factors = !c->tall ? RGBA_AS_IT_IS : (y & 1) != 0 ? RGBA_LOWER : RGBA_UPPER;
             int16_t *rows_u[4], *rows_v[4];
             for (int i = 0; i < 4; i++) {
-                int at = rgba_hold(c, data, stride, c->tall ? first + i : first);
-                rows_u[i] = c->u[at];
-                rows_v[i] = c->v[at];
+                int at = rgba_hold(c, d, data, stride, c->tall ? first + i : first);
+                rows_u[i] = d->u[at];
+                rows_v[i] = d->v[at];
             }
-            c->loops->blend(rows_u, factors, c->one_u, c->cw);
-            c->loops->blend(rows_v, factors, c->one_v, c->cw);
-            u = rgba_widen(c, c->one_u, c->full_u);
-            v = rgba_widen(c, c->one_v, c->full_v);
+            c->loops->blend(rows_u, factors, d->one_u, c->cw);
+            c->loops->blend(rows_v, factors, d->one_v, c->cw);
+            u = rgba_widen(c, d->one_u, d->full_u);
+            v = rgba_widen(c, d->one_v, d->full_v);
         }
-        rgba_fetch(c, data[0] + (ptrdiff_t)stride[0] * y, c->y, c->w);
+        rgba_fetch(c, data[0] + (ptrdiff_t)stride[0] * y, d->y, c->w);
         if (c->tone != NULL) {
-            rgba_to_sdr(c, u, v, to);
+            rgba_to_sdr(c, d->y, u, v, to + row * k);
         } else {
-            c->loops->colour(c->y, u, v, c->m, to, c->w);
+            c->loops->colour(d->y, u, v, c->m, to + row * k, c->w);
         }
     }
 }
@@ -955,20 +984,22 @@ static inline void rgba_swap4(uint8_t *left, uint8_t *right) {
 // `n` rows of `w` pixels, `stride` bytes apart, as `w` rows of `n` pixels.
 static void rgba_across(const uint8_t *from, ptrdiff_t stride, int w, int n, uint8_t *to, ptrdiff_t row) {
     int x = 0;
-    for (; x + 4 <= w; x += 4, from += 16, to += row * 4) {
+    for (; x + 4 <= w; x += 4) {
+        const uint8_t *four = from + x * 4;
+        uint8_t *place = to + row * x;
         int y = 0;
         for (; y + 4 <= n; y += 4) {
-            rgba_turn4(from + stride * y, stride, to + y * 4, row);
+            rgba_turn4(four + stride * y, stride, place + y * 4, row);
         }
         for (; y < n; y++) {
             for (int k = 0; k < 4; k++) {
-                memcpy(to + row * k + y * 4, from + stride * y + k * 4, 4);
+                memcpy(place + row * k + y * 4, four + stride * y + k * 4, 4);
             }
         }
     }
-    for (; x < w; x++, from += 4, to += row) {
+    for (; x < w; x++) {
         for (int y = 0; y < n; y++) {
-            memcpy(to + y * 4, from + stride * y, 4);
+            memcpy(to + row * x + y * 4, from + stride * y + x * 4, 4);
         }
     }
 }
@@ -986,31 +1017,81 @@ static void rgba_mirror(uint8_t *row, int w) {
     }
 }
 
-// A picture of the size that comes out, or gets turned then, to `to`, which has 4 bytes for each pixel and nothing between
-// the rows. 0: no memory.
-static int rgba_run(rgba_t *c, const uint8_t *const *data, const int *stride, turn_t turn, uint8_t *to) {
-    const ptrdiff_t made = (ptrdiff_t)c->w * 4, row = turn.swap ? (ptrdiff_t)c->h * 4 : made;
-    if (turn.swap && c->strip == NULL && (c->strip = malloc((size_t)made * RGBA_STRIP)) == NULL) {
-        return 0;
+// So many threads make a picture of `w` x `h`; `wanted`: at most, or 0. A film is not read faster by more than decoding,
+// which has threads of its own, leaves room for: HDR takes about as long as decoding does, so it gets half of the cores,
+// SDR a third of that, so it gets a quarter, and one thread as long as there are not more than five.
+static int rgba_threads(int w, int h, int hdr, int wanted, int cores) {
+    int most = FFMIN3(CREW_MOST, hdr ? cores / 2 : (cores + 2) / 4, h / RGBA_PIECE);
+    if (wanted > 0) {
+        most = FFMIN(most, wanted);
     }
-    memset(c->held, -1, sizeof(c->held));
-    for (int y = 0, n; y < c->h; y += n) {
-        n = FFMIN(c->h - y, RGBA_STRIP);
+    return (int64_t)w * h * (hdr ? RGBA_HDR : 1) < RGBA_LARGE ? 1 : FFMAX(most, 1);
+}
+
+// A picture on its way. Each thread begins in a part of the memory of its own: new memory is cleared by the system page by
+// page, at the first write to each, and once more for every other thread that writes there meanwhile.
+typedef struct {
+    const rgba_t *c;
+    const uint8_t *const *data;
+    const int *stride;
+    turn_t turn;
+    uint8_t *to;
+    int threads;
+    int rows; // in a piece
+    int each; // pieces in a part of a picture that stays upright
+    int wide; // pixels of a row in a part of one that is turned, where each strip goes through all of the memory
+} rgba_job_t;
+
+static int rgba_plan(void *of, int threads) {
+    rgba_job_t *j = of;
+    j->threads = threads;
+    j->rows = threads > 1 ? RGBA_PIECE : j->c->h;
+    j->each = ((j->c->h + j->rows - 1) / j->rows + threads - 1) / threads;
+    j->wide = FFALIGN((j->c->w + threads - 1) / threads, 4);
+    return j->each * threads;
+}
+
+static void rgba_piece(void *of, int i, int who) {
+    const rgba_job_t *j = of;
+    const rgba_t *c = j->c;
+    const turn_t turn = j->turn;
+    const ptrdiff_t made = (ptrdiff_t)c->w * 4, row = turn.swap ? (ptrdiff_t)c->h * 4 : made;
+    uint8_t *strip = turn.swap ? c->strips + made * RGBA_STRIP * who : NULL;
+    draft_t d = rgba_draft(c, who);
+    i = i % j->threads * j->each + i / j->threads; // may lie behind the last row
+    for (int y = i * j->rows, end = FFMIN(y + j->rows, c->h), n; y < end; y += n) {
+        n = FFMIN(end - y, RGBA_STRIP);
         if (turn.swap) { // the first rows become the columns on the left, or on the right
-            rgba_rows(c, data, stride, y, n, c->strip, made);
-            const uint8_t *first = turn.flip_x ? c->strip + made * (n - 1) : c->strip;
-            uint8_t *place = to + (ptrdiff_t)(turn.flip_x ? c->h - y - n : y) * 4;
-            rgba_across(first, turn.flip_x ? -made : made, c->w, n, turn.flip_y ? place + row * (c->w - 1) : place,
-                        turn.flip_y ? -row : row);
+            rgba_rows(c, &d, j->data, j->stride, y, n, strip, made);
+            const uint8_t *first = turn.flip_x ? strip + made * (n - 1) : strip;
+            uint8_t *place = j->to + (ptrdiff_t)(turn.flip_x ? c->h - y - n : y) * 4;
+            for (int k = 0; k < j->threads; k++) {
+                const int x = (who + k) % j->threads * j->wide;
+                if (x < c->w) {
+                    rgba_across(first + (ptrdiff_t)x * 4, turn.flip_x ? -made : made, FFMIN(j->wide, c->w - x), n,
+                                place + row * (turn.flip_y ? c->w - 1 - x : x), turn.flip_y ? -row : row);
+                }
+            }
         } else {
-            uint8_t *place = to + row * (turn.flip_y ? c->h - 1 - y : y);
+            uint8_t *place = j->to + row * (turn.flip_y ? c->h - 1 - y : y);
             const ptrdiff_t next = turn.flip_y ? -row : row;
-            rgba_rows(c, data, stride, y, n, place, next);
-            for (int i = 0; turn.flip_x && i < n; i++) { // while they are in the cache
-                rgba_mirror(place + next * i, c->w);
+            rgba_rows(c, &d, j->data, j->stride, y, n, place, next);
+            for (int k = 0; turn.flip_x && k < n; k++) { // while they are in the cache
+                rgba_mirror(place + next * k, c->w);
             }
         }
     }
+}
+
+// A picture of the size that comes out, or gets turned then, to `to`, which has 4 bytes for each pixel and nothing between
+// the rows. 0: no memory.
+static int rgba_run(rgba_t *c, const uint8_t *const *data, const int *stride, turn_t turn, uint8_t *to) {
+    if (turn.swap && c->strips == NULL &&
+        (c->strips = malloc((size_t)c->w * 4 * RGBA_STRIP * (size_t)c->threads)) == NULL) {
+        return 0;
+    }
+    rgba_job_t j = {.c = c, .data = data, .stride = stride, .turn = turn, .to = to};
+    crew_share(c->crew, c->threads, rgba_plan, rgba_piece, &j);
     return 1;
 }
 

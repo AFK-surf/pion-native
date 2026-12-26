@@ -1605,6 +1605,25 @@ static void noisy_film(const char *path, const char *format, const char *encoder
     EQ(pion_ffmpeg_writer_close(w), 0);
 }
 
+// FFmpeg lists the encoder of Media Foundation on every Windows, also where that is not there (Windows Server, the N editions,
+// Wine). Asked with a bit rate, so that nothing of ours can be what keeps it from opening.
+static int has_mf(void) {
+    char path[512], why[128];
+    if (!pion_ffmpeg_has_codec("h264_mf", 7, 1)) {
+        return 0;
+    }
+    int64_t w = writer(at(path, "mf.mp4"), NAMES("mp4\0\0h264_mf\0\0"),
+                       (int64_t[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS]){1, 640, 360, FPS, 1, 2000000, 1});
+    if (w > 0) {
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        CHECK(unlink(path) == 0);
+        return 1;
+    }
+    pion_ffmpeg_strerror((int32_t)w, why, sizeof(why));
+    printf("skipped: h264_mf cannot run here (%s)\n", why);
+    return 0;
+}
+
 static int64_t size_and_gone(const char *path) {
     FILE *f = fopen(path, "rb");
     CHECK(f != NULL && fseek(f, 0, SEEK_END) == 0);
@@ -1656,6 +1675,7 @@ static void test_usual_bits(void) {
 #else
     int has_openh264 = 1;
 #endif
+    const int mf = has_mf();
 #if defined(PION_FFMPEG_TESTING)
     // What the encoder is told, and not how large the file gets: while other programs use the chip of a Mac too, it makes
     // half as many bytes of the same film, or a quarter more.
@@ -1677,7 +1697,7 @@ static void test_usual_bits(void) {
                 {"hevc_videotoolbox", "allow_sw", 5e6, quality, 0, 0, 0}};
     for (size_t i = 0; i < sizeof(TOLD) / sizeof(TOLD[0]); i++) {
         const char *encoder = TOLD[i].encoder;
-        if ((i == 0 && !has_openh264) || !pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1) ||
+        if ((i == 0 && !has_openh264) || !pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1) || (i == 1 && !mf) ||
             (i == 3 && !is_at_hand(encoder, ""))) {
             continue; // the chip of a Mac may not do HEVC, and does not for an Intel program on Apple's processor
         }
@@ -1701,7 +1721,7 @@ static void test_usual_bits(void) {
     static const char *const FILES[][2] = {{"libopenh264", "qmin=24"}, {"h264_mf", "rate_control=quality\nquality=65"}};
     for (size_t i = 0; i < sizeof(FILES) / sizeof(FILES[0]); i++) {
         const char *encoder = FILES[i][0];
-        if ((i == 0 && !has_openh264) || !pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
+        if ((i == 0 && !has_openh264) || !pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1) || (i == 1 && !mf)) {
             continue;
         }
         int64_t usual = (int64_t)(20e6 * small), size = noisy(encoder, "", 0), same = noisy(encoder, FILES[i][1], usual);

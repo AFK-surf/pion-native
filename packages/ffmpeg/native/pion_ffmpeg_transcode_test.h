@@ -379,7 +379,7 @@ static int32_t tc_one(const char *from, int from_ms, int to_ms, tc_out_t o) {
 
 // The transcoder leaves what the caller says of the rate, though by itself it would take the encoder's quality.
 static void test_said_rate(void) {
-    if (!pion_ffmpeg_has_codec("h264_mf", 7, 1)) {
+    if (!has_mf()) {
         printf("skipped: h264_mf told how to keep its rate, none here\n");
         return;
     }

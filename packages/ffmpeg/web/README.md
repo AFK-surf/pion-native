@@ -372,6 +372,11 @@ Where FFmpeg does that, it is as bright as browsers show such a film on a plain 
 half of full light, 187 of 255, which leaves room for what is brighter, up to 1000 cd/m². Colours outside the screen's gamut
 come out somewhat paler than in browsers, which cut them off, and those too bright for it slightly darker.
 
+An export names its colours twice, in the box of the MP4 and in the headers of its pictures, since players do not listen to the
+same: Safari goes by the box alone, Firefox and Chrome on a Mac by the headers alone, Chrome elsewhere by the headers first.
+Pictures made anew beside copied ones say what the headers of these say, so that no colour changes at a cut. So a film in BT.601
+whose headers say nothing, which Firefox shows wrong, is as wrong there once it was copied; `copy: 'never'` puts that right.
+
 **Which way it goes** depends on the browser and on what the system can decode; `media.plan` says it for a file.
 These were tried on `test/smoke.html`:
 

@@ -91,6 +91,9 @@ static void test_av1_encode(void) {
     int has = pion_ffmpeg_has_codec("libsvtav1", 9, 1);
     char path[512];
     for (size_t k = 0; k < sizeof(to) / sizeof(to[0]); k++) {
+        if (!takes(PLAIN, (int)k + 2, 3)) { // the first has as many threads as there are processors
+            continue;
+        }
         int64_t w = writer(at(path, to[k].file), to[k].names, to[k].names_len, cfg);
         if (!has) {
             EQ(w, PION_FFMPEG_E_NO_CODEC);
@@ -127,14 +130,17 @@ static void test_av1_encode(void) {
     static const struct {
         const char *names;
         int64_t names_len, want;
-    } lists[] = {{NAMES("\0\0libsvtav1\0\0svtav1-params=lp=2\n"), 0},
+    } lists[] = {{NAMES("\0\0libsvtav1\0\0svtav1-params=lp=1\n"), 0},
                  {NAMES("\0\0libsvtav1\0\0svtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
                  {NAMES("\0\0libsvtav1\0\0err_detect=0\nsvtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
                  {NAMES("\0\0libsvtav1\0\0err_detect=-explode\nsvtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
-                 {NAMES("\0\0libsvtav1\0\0err_detect=crccheck\nsvtav1-params=lp=2\n"), 0},
-                 {NAMES("\0\0libsvtav1\0\0profile=2\nsvtav1-params=lp=2\n"), AVERROR(EINVAL)}, // not the list's fault
-                 {NAMES("\0\0libsvtav1\0\0svtav1-params=lp=2:lp=many\n"), PION_FFMPEG_E_BAD_OPTION}};
+                 {NAMES("\0\0libsvtav1\0\0err_detect=crccheck\nsvtav1-params=lp=1\n"), 0},
+                 {NAMES("\0\0libsvtav1\0\0profile=2\nsvtav1-params=lp=1\n"), AVERROR(EINVAL)}, // not the list's fault
+                 {NAMES("\0\0libsvtav1\0\0svtav1-params=lp=1:lp=many\n"), PION_FFMPEG_E_BAD_OPTION}};
     for (size_t k = 0; has && k < sizeof(lists) / sizeof(lists[0]); k++) { // FFmpeg only warns, and goes on without it
+        if (!takes(ASAN, (int)k, 4)) { // only that one sees what an encoder that does not open leaves behind
+            continue;
+        }
         int64_t w = writer(at(path, "av1.mp4"), lists[k].names, lists[k].names_len, cfg);
         EQ(w > 0 ? 0 : w, lists[k].want);
         if (w > 0) {

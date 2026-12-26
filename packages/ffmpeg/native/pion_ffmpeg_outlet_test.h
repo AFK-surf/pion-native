@@ -4,8 +4,8 @@
 enum { OUT_GOP = 6, OUT_FRAMES = 18, OUT_PIECE = 2 * 188 * 192 }; // pictures from one keyframe to the next; 3 GOPs; the largest piece
 
 #define OUT_TS "mpegts\0\0mpeg2video\0\0g=6\nsc_threshold=1000000000\0mp2\0"
-#define OUT_FLV "flv\0\0flv\0\0g=6\nsc_threshold=1000000000\0aac\0"
-#define OUT_MP4 "mp4\0\0mpeg4\0\0g=6\nsc_threshold=1000000000\0aac\0"
+#define OUT_FLV "flv\0\0flv\0\0g=6\nsc_threshold=1000000000\0" AAC
+#define OUT_MP4 "mp4\0\0mpeg4\0\0g=6\nsc_threshold=1000000000\0" AAC
 
 // `sound` alone, `pictures` alone or both; `names` as they fit.
 static int64_t out_open(int64_t outlet, int pictures, int sound, const char *names, int64_t names_len) {
@@ -158,22 +158,23 @@ static void test_outlet_formats(void) {
         {NAMES(OUT_TS), 1, 1, 0, OUT_FRAMES / OUT_GOP, 0},
         {NAMES(OUT_FLV), 1, 1, 1, OUT_FRAMES / OUT_GOP, 0},
         {NAMES(OUT_MP4), 1, 1, 1, OUT_FRAMES / OUT_GOP, 24000},
-        {NAMES("mp4\0movflags=+delay_moov\0mpeg4\0\0g=6\nsc_threshold=1000000000\0aac\0"), 1, 1, 1, OUT_FRAMES / OUT_GOP, 0},
-        {NAMES("mov\0\0mpeg4\0\0g=6\nsc_threshold=1000000000\0aac\0"), 1, 1, 1, OUT_FRAMES / OUT_GOP, 24000},
-        // The last cluster is written with the end of the file, and FFmpeg marks it as that.
+        {NAMES("mp4\0movflags=+delay_moov\0mpeg4\0\0g=6\nsc_threshold=1000000000\0" AAC), 1, 1, 1, OUT_FRAMES / OUT_GOP, 0},
+        {NAMES("mov\0\0mpeg4\0\0g=6\nsc_threshold=1000000000\0" AAC), 1, 1, 1, OUT_FRAMES / OUT_GOP, 24000},
+        // The last cluster is written with the end of the file, and FFmpeg marks it as that. A keyframe begins one only after
+        // 4 KB, which the fast coder of AAC does not make here with every FFmpeg.
         {NAMES("matroska\0\0mpeg4\0\0g=6\nsc_threshold=1000000000\0aac\0"), 1, 1, 1, OUT_FRAMES / OUT_GOP - 1, 0},
         {NAMES("mp4\0movflags=frag_every_frame\0mpeg4\0\0g=6\nsc_threshold=1000000000"), 1, 0, 1, OUT_FRAMES / OUT_GOP, 0},
         {NAMES("mp4\0frag_duration=200000\0mpeg4\0\0g=6\nsc_threshold=1000000000"), 1, 0, 1, 0, 0}, // where it falls
         {NAMES("mpegts\0mpegts_m2ts_mode=1\0mpeg2video\0\0g=6\nsc_threshold=1000000000"), 1, 0, 0, OUT_FRAMES / OUT_GOP, 0},
         // Sound alone: a new piece begins without a keyframe.
-        {NAMES("mp4\0\0\0\0\0aac\0"), 0, 1, 1, 2, 0},
+        {NAMES("mp4\0\0\0\0\0" AAC), 0, 1, 1, 2, 0},
         {NAMES("webm\0\0libvpx\0\0g=6\nkeyint_min=6\0libopus\0"), 1, 1, 1, OUT_FRAMES / OUT_GOP - 1, 0}, // where the build has them
         {NAMES("webm\0\0\0\0\0vorbis\0strict=-2"), 0, 1, 1, 1, 0},
         {NAMES("mpegts\0\0\0\0\0mp2\0"), 0, 1, 0, 2, 0},
     };
     for (int k = 0; k < (int)(sizeof(made) / sizeof(made[0])); k++) {
-        if (WITH_TSAN && k % 4 != 0) {
-            continue; // the threads are the same for each: two of MPEG-TS, MOV and sound alone will do
+        if (!takes(PLAIN, k, 4)) { // the threads are the same for each
+            continue;
         }
         int n_frames = made[k].pictures ? OUT_FRAMES : FRAMES;
         taker_t taker = {.max = 3000};
@@ -239,7 +240,7 @@ static void test_outlet_header(void) {
         int64_t names_len;
         int cover, starts;
     } made[] = {
-        {NAMES("mp4\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0aac\0\0mov_text\0A cue\0"), 0, FRAMES / HDR_GOP},
+        {NAMES("mp4\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0" AAC "\0mov_text\0A cue\0"), 0, FRAMES / HDR_GOP},
         {NAMES("mp4\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0ac3\0"), 0, FRAMES / HDR_GOP},
         {NAMES("mov\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0eac3\0"), 0, FRAMES / HDR_GOP},
         {NAMES("matroska\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0ac3\0"), 1, FRAMES / HDR_GOP - 1},
@@ -323,7 +324,7 @@ static void test_outlet_alone(void) {
         {NAMES(OUT_TS), 3}, // the encoder and the interleaver hold a few
         {NAMES(OUT_FLV), 3},
         {NAMES(OUT_MP4), OUT_GOP + 3},
-        {NAMES("matroska\0\0mpeg4\0\0g=6\nsc_threshold=1000000000\0aac\0"), OUT_GOP + 3},
+        {NAMES("matroska\0\0mpeg4\0\0g=6\nsc_threshold=1000000000\0aac\0"), OUT_GOP + 3}, // as above: a cluster has 4 KB
     };
     for (int k = 0; k < (int)(sizeof(made) / sizeof(made[0])); k++) {
         outlet = pion_ffmpeg_outlet_new(1, 60000);
@@ -357,7 +358,7 @@ static void test_outlet_alone(void) {
 
     // MP4 of sound alone has no keyframes to cut at, and would keep all of it in memory.
     outlet = pion_ffmpeg_outlet_new(INT64_C(16) << 20, 200);
-    int64_t w = out_open(outlet, 0, 1, NAMES("mp4\0\0\0\0\0aac\0"));
+    int64_t w = out_open(outlet, 0, 1, NAMES("mp4\0\0\0\0\0" AAC));
     CHECK(w > 0);
     for (int i = 0; i < 4 * FPS; i++) {
         EQ(out_sound(w, i), 0);
@@ -685,15 +686,15 @@ static void test_outlet_refused(void) {
         int64_t names_len;
         int32_t why;
     } bad[] = {
-        {NAMES("\0\0mpeg4\0\0\0aac\0"), PION_FFMPEG_E_BAD_ARG},
+        {NAMES("\0\0mpeg4\0\0\0" AAC), PION_FFMPEG_E_BAD_ARG},
         {NAMES("avi\0\0mpeg4\0\0\0mp2\0"), PION_FFMPEG_E_BAD_ARG},
-        {NAMES("ipod\0\0mpeg4\0\0\0aac\0"), PION_FFMPEG_E_BAD_ARG},
-        {NAMES("tee\0\0mpeg4\0\0\0aac\0"), PION_FFMPEG_E_BAD_ARG},
+        {NAMES("ipod\0\0mpeg4\0\0\0" AAC), PION_FFMPEG_E_BAD_ARG},
+        {NAMES("tee\0\0mpeg4\0\0\0" AAC), PION_FFMPEG_E_BAD_ARG},
         {NAMES("hls\0\0mpeg2video\0\0\0mp2\0"), PION_FFMPEG_E_BAD_ARG},
-        {NAMES("mp4\0movflags=+faststart\0mpeg4\0\0\0aac\0"), PION_FFMPEG_E_BAD_ARG},
-        {NAMES("mp4\0movflags=+frag_custom\0mpeg4\0\0\0aac\0"), PION_FFMPEG_E_BAD_ARG},
-        {NAMES("mov\0movflags=+frag_keyframe+global_sidx\0mpeg4\0\0\0aac\0"), PION_FFMPEG_E_BAD_ARG},
-        {NAMES("flv\0flvflags=add_keyframe_index\0flv\0\0\0aac\0"), PION_FFMPEG_E_BAD_ARG},
+        {NAMES("mp4\0movflags=+faststart\0mpeg4\0\0\0" AAC), PION_FFMPEG_E_BAD_ARG},
+        {NAMES("mp4\0movflags=+frag_custom\0mpeg4\0\0\0" AAC), PION_FFMPEG_E_BAD_ARG},
+        {NAMES("mov\0movflags=+frag_keyframe+global_sidx\0mpeg4\0\0\0" AAC), PION_FFMPEG_E_BAD_ARG},
+        {NAMES("flv\0flvflags=add_keyframe_index\0flv\0\0\0" AAC), PION_FFMPEG_E_BAD_ARG},
         {NAMES("matroska\0cues_to_front=1\0mpeg4\0\0\0mp2\0"), PION_FFMPEG_E_BAD_ARG},
         {NAMES("matroska\0reserve_index_space=4096\0mpeg4\0\0\0mp2\0"), PION_FFMPEG_E_BAD_ARG},
         {NAMES("mpegts\0\0no_such_encoder\0\0\0mp2\0"), PION_FFMPEG_E_NO_CODEC},
@@ -728,6 +729,9 @@ static void *out_drain(void *arg) {
 // A writer, two that take, and one that closes either of them at any moment, over and over in the same few slots.
 static void test_outlet_race(void) {
     for (int round = 0; round < 60; round++) {
+        if (!has_try(round)) {
+            continue;
+        }
         int64_t outlet = pion_ffmpeg_outlet_new(500, 60000);
         int64_t w = out_open(outlet, 1, 1, NAMES(OUT_TS));
         CHECK(w > 0);
@@ -797,7 +801,7 @@ static int32_t out_steps(int64_t m) {
 // Copied into an outlet: whole, cut, joined, with options; and from each place where one can begin.
 static void test_outlet_copies(void) {
     static const struct {
-        int src; // 0 = OUT_TS, 1 = OUT_MP4, 2 = OUT_FLV
+        int src; // 0 = OUT_TS, 1 = OUT_MP4, 2 = OUT_FLV, 3 = as 1, with the usual coder of AAC: a cluster of Matroska has 4 KB
         const char *format, *options;
         int header, starts;
     } made[] = {
@@ -808,12 +812,15 @@ static void test_outlet_copies(void) {
         {1, "mp4", "movflags=+delay_moov\n", 1, OUT_FRAMES / OUT_GOP},
         {0, "mp4", "", 1, OUT_FRAMES / OUT_GOP},
         {1, "mov", "", 1, OUT_FRAMES / OUT_GOP},
-        {1, "matroska", "", 1, OUT_FRAMES / OUT_GOP - 1},
+        {3, "matroska", "", 1, OUT_FRAMES / OUT_GOP - 1},
         {2, "flv", "", 1, OUT_FRAMES / OUT_GOP},
     };
-    uint8_t *films[3] = {NULL, NULL, NULL};
-    int64_t lens[3] = {0, 0, 0};
+    uint8_t *films[4] = {NULL, NULL, NULL, NULL};
+    int64_t lens[4] = {0, 0, 0, 0};
     for (int k = 0; k < (int)(sizeof(made) / sizeof(made[0])); k++) {
+        if (!takes(PLAIN, k, 4)) {
+            continue;
+        }
         if (av_guess_format(made[k].format, NULL, NULL) == NULL) {
             printf("skipped: a copy as %s, not in this build\n", made[k].format);
             continue;
@@ -822,7 +829,8 @@ static void test_outlet_copies(void) {
         if (films[s] == NULL) {
             films[s] = s == 0 ? out_film_n(NAMES(OUT_TS), OUT_FRAMES, NULL, 0, &lens[s])
                      : s == 1 ? out_film_n(NAMES(OUT_MP4), OUT_FRAMES, NULL, 0, &lens[s])
-                              : out_film_n(NAMES(OUT_FLV), OUT_FRAMES, NULL, 0, &lens[s]);
+                     : s == 2 ? out_film_n(NAMES(OUT_FLV), OUT_FRAMES, NULL, 0, &lens[s])
+                              : out_film_n(NAMES("mp4\0\0mpeg4\0\0g=6\nsc_threshold=1000000000\0aac\0"), OUT_FRAMES, NULL, 0, &lens[s]);
         }
         int64_t len = lens[s];
         const int longer = (strcmp(made[k].format, "mp4") == 0 || strcmp(made[k].format, "mov") == 0) && made[k].options[0] == 0 ? 24000 : 0;
@@ -877,7 +885,7 @@ static void test_outlet_copies(void) {
             free(o->data);
         }
     }
-    for (int s = 0; s < 3; s++) {
+    for (int s = 0; s < 4; s++) {
         pion_ffmpeg_free(films[s]);
     }
 }
@@ -905,6 +913,9 @@ static void test_outlet_copy_ends(void) {
     uint8_t *film = out_film(NAMES(OUT_MP4), NULL, 0, &len);
     static const char *const FORMATS[] = {"mpegts", "mp4", "matroska"};
     for (int k = 0; k < 6; k++) {
+        if (!takes(PLAIN, k, 5)) {
+            continue;
+        }
         int64_t outlet = pion_ffmpeg_outlet_new(1, 60000), since = now_ms();
         int64_t m = out_remuxer(outlet, FORMATS[k % 3]);
         CHECK(m > 0);
@@ -1155,6 +1166,9 @@ static void test_outlet_copy_race(void) {
     int64_t len = 0;
     uint8_t *film = out_film_n(NAMES(OUT_TS), OUT_FRAMES, NULL, 0, &len);
     for (int round = 0; round < 90; round++) {
+        if (!has_try(round / 3)) { // of each kind a third
+            continue;
+        }
         int64_t outlet = pion_ffmpeg_outlet_new(500, 60000);
         int64_t m = out_remuxer(outlet, "mpegts");
         CHECK(m > 0);

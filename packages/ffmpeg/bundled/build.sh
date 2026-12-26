@@ -1,8 +1,9 @@
 #!/bin/sh
-# Builds the FFmpeg libraries this package can bring along: shared, LGPL 2.1 or later, no devices or
-# programs. They reach the network only when a program asks for an address (`open_url`).
-#   sh build.sh <target> <full|slim|slim-av1|full-text|slim-text|slim-text-av1> <out-dir>
+# Builds the FFmpeg libraries this package can bring along: shared, no devices or programs, and all but `full-gpl`
+# LGPL 2.1 or later. They reach the network only when a program asks for an address (`open_url`).
+#   sh build.sh <target> <full|slim|slim-av1|full-text|slim-text|slim-text-av1|full-gpl> <out-dir>
 # `-text`: also draws text and subtitles (`drawtext`, `subtitles`, `ass`), with FreeType and libass.
+# `full-gpl`: `full-text` with x264, x265 and the filters of FFmpeg that are GPL. Whoever ships it ships a GPL program.
 # `-av1`: also encodes AV1 (`libsvtav1`), with SVT-AV1, as `full` always does. All of them decode it.
 # Targets: linux-x86_64, linux-arm64, windows-x86_64 (in the container of Containerfile), macos-arm64,
 # macos-x86_64, ios-arm64, ios-simulator-arm64 (on a Mac), android-arm64 (ANDROID_NDK: an NDK r27 or
@@ -11,11 +12,13 @@
 set -eu
 umask 022
 TARGET=${1:?target} NAME=${2:?flavour} OUT=${3:?output directory}
-REST=${NAME%-av1} TEXT="" AV1=""
+REST=${NAME%-av1} TEXT="" AV1="" GPL=""
 [ "$REST" = "$NAME" ] || AV1=yes
 FLAVOR=${REST%-text}
 [ "$FLAVOR" = "$REST" ] || TEXT=yes
-case "$FLAVOR$AV1" in full) AV1=yes ;; slim|slimyes) ;; *) echo "full, slim or slim-av1, or with text full-text, slim-text or slim-text-av1, not $NAME" >&2; exit 2 ;; esac
+[ "$NAME" != full-gpl ] || FLAVOR=full TEXT=yes GPL=yes
+case "$FLAVOR$AV1" in full) AV1=yes ;; slim|slimyes) ;; *) echo "full, slim or slim-av1, with text full-text, slim-text or slim-text-av1, or full-gpl, not $NAME" >&2; exit 2 ;; esac
+case "$GPL$TARGET" in yesios*|yesandroid*) echo "full-gpl is for Linux, Windows and macOS" >&2; exit 2 ;; esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -295,6 +298,38 @@ build_openh264() { # the H.264 encoder where the system may have none
   fi
   pc openh264 2.7.0 "$shim -lopenh264 -lpioncxx $system_libs"
 }
+build_x264() { # pictures of 8 and 10 bits in one library
+  s=$(source_of x264); mkdir -p "$WORK/x264"; cd "$WORK/x264"
+  windres=""
+  [ "$OS" != windows ] || windres="--cross-prefix=$CROSS"
+  "$s/configure" --host="$HOST" $windres --prefix="$D" --enable-static --enable-pic --disable-cli --disable-opencl
+  make -j"$JOBS" install
+}
+build_x265() { # 8 bits, and 10 in a library of its own that the first one asks
+  # Its cmake looks for the version in the archive only when there is a git, or told that it is one (GIT_ARCHETYPE).
+  s=$(source_of x265)
+  system=Linux here="-DENABLE_PIC=ON" flags=$CFLAGS
+  case "$TARGET" in
+    windows-*) system=Windows here="-DENABLE_PIC=OFF" ;;
+    macos-*) system=Darwin ;;
+    linux-*) flags="$flags -U__FAST_MATH__" ;; # or glibc's math.h hands out functions of libmvec.so.1
+  esac
+  [ "$TARGET" != linux-arm64 ] || here="$here -DENABLE_SVE2=OFF" # GCC 10 does not know armv9-a
+  for bits in 10 8; do
+    case $bits in 10) more="-DHIGH_BIT_DEPTH=ON -DEXPORT_C_API=OFF" ;; *) more="-DLINKED_10BIT=ON -DEXTRA_LIB=x265_main10" ;; esac
+    mkdir -p "$WORK/x265-$bits"; cd "$WORK/x265-$bits"
+    ASM="$CC" CXXFLAGS="$flags" cmake "$s/source" -DCMAKE_SYSTEM_NAME="$system" -DCMAKE_SYSTEM_PROCESSOR="$ARCH" -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_AR="$(command -v "$AR")" -DCMAKE_RANLIB="$(command -v "$RANLIB")" -DCMAKE_INSTALL_PREFIX="$D" \
+      -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DENABLE_LIBNUMA=OFF -DENABLE_ASSEMBLY=ON -DGIT_ARCHETYPE=1 $here $more
+    make -j"$JOBS"
+  done
+  cp "$WORK/x265-10/libx265.a" "$D/lib/libx265_main10.a"
+  make install
+  # It is C++. Macs have the runtime; elsewhere it goes into the library, so that no system has to have one.
+  runtime="-l:libstdc++.a -lm"
+  case "$OS" in macos) runtime=-lc++ ;; linux) runtime="$runtime -lpthread -ldl" ;; esac
+  pc x265 4.2 "-lx265 -lx265_main10 $runtime"
+}
 
 # What `slim` keeps, beside what these select.
 SLIM_DECODERS="h264 hevc vp8 vp9 av1 libdav1d mpeg4 mpeg2video ffv1 mjpeg png gif webp bmp aac mp3 mp2 opus vorbis flac alac ac3 pcm_s16le pcm_s16be pcm_s24le pcm_s32le pcm_f32le pcm_u8 pcm_alaw pcm_mulaw subrip ass webvtt movtext pgssub dvdsub dvbsub ccaption rawvideo"
@@ -315,6 +350,8 @@ SLIM_DEMUXERS="$SLIM_DEMUXERS nut"
 
 configure_ffmpeg() {
   s=$(source_of ffmpeg); mkdir -p "$WORK/ffmpeg"; cd "$WORK/ffmpeg"
+  unwinder=""
+  case "$GPL$OS" in yeslinux) unwinder=" -static-libgcc" ;; esac # what x265's C++ runtime asks of GCC's
   # With SecureTransport FFmpeg opens `ca_file` by the rules for what the server names, and those allow no file.
   case "$OS" in macos|ios*) in_source "$s/libavformat/tls_securetransport.c" 's|h->protocol_whitelist, h->protocol_blacklist|"file", NULL|' ;; esac
   set -- --prefix=/ffmpeg --libdir=/ffmpeg/lib --shlibdir=/ffmpeg/lib --arch="$ARCH" \
@@ -322,7 +359,7 @@ configure_ffmpeg() {
     --enable-shared --disable-static --enable-pic --disable-debug --disable-autodetect \
     --disable-programs --disable-doc --enable-network --disable-avdevice \
     --pkg-config=pkg-config --pkg-config-flags=--static \
-    --extra-cflags="-I../deps/include $CFLAGS_OS" --extra-ldflags="-L../deps/lib $LDFLAGS_OS" \
+    --extra-cflags="-I../deps/include $CFLAGS_OS" --extra-ldflags="-L../deps/lib $LDFLAGS_OS$unwinder" \
     --enable-zlib --enable-libdav1d $FF_OS
   [ -z "$CROSSING" ] || set -- "$@" --enable-cross-compile
   [ -z "$HOST_CC" ] || set -- "$@" --host-cc="$HOST_CC"
@@ -345,8 +382,13 @@ configure_ffmpeg() {
     set -- "$@" --enable-libfreetype --enable-libharfbuzz --enable-libfribidi --enable-libass
     [ "$FLAVOR" = full ] || set -- "$@" --enable-filter=drawtext --enable-filter=subtitles --enable-filter=ass
   fi
+  license="LGPL version 2.1 or later"
+  if [ -n "$GPL" ]; then
+    license="GPL version 2 or later"
+    set -- "$@" --enable-gpl --enable-libx264 --enable-libx265
+  fi
   env -u CFLAGS -u LDFLAGS ../src/ffmpeg/configure "$@"
-  grep -q '^#define FFMPEG_LICENSE "LGPL version 2.1 or later"$' config.h || { echo "not LGPL 2.1+" >&2; return 1; }
+  grep -q "^#define FFMPEG_LICENSE \"$license\"$" config.h || { echo "not $license" >&2; return 1; }
 }
 build_ffmpeg() {
   cd "$WORK/ffmpeg"
@@ -362,6 +404,7 @@ deps=dav1d
 case "$OS" in linux) deps="$deps vaapi openh264" ;; windows) deps="$deps openh264" ;; esac
 [ -z "$TEXT" ] || deps="$deps text"
 [ -z "$AV1" ] || deps="$deps svtav1"
+[ -z "$GPL" ] || deps="$deps x264 x265"
 for d in $deps; do (step "$d" "build_$d") & pids="$pids $!"; done
 for p in $pids; do wait "$p"; done
 step configure configure_ffmpeg
@@ -437,6 +480,7 @@ case "$OS" in
   android) have='lib(c|m|dl|android|mediandk|(av|sw)[a-z]*)\.so' ;;
   linux) have='lib(c|m|dl|pthread)\.so\.6|lib(dl|pthread)\.so\.[02]|ld-linux-[a-z0-9-]+\.so\.[12]|lib(av|sw)[a-z]*\.so\.[0-9]+' ;;
 esac
+case "$GPL$OS" in yesmacos) have="$have|/usr/lib/libc\+\+\.1\.dylib" ;; esac
 needs | LC_ALL=C sort -u >"$WORK/needs"
 grep -q . "$WORK/needs" || { echo "FAIL: cannot read what the libraries need" >&2; exit 1; }
 if grep -vxE "$have" "$WORK/needs" >&2; then echo "FAIL: the libraries need these, which not every such system has" >&2; exit 1; fi
@@ -470,15 +514,23 @@ if [ -n "$AV1" ]; then
   } >"$P/licenses/svt-av1.txt"
 fi
 if [ -n "$TEXT" ]; then
-  # FreeType's licence goes together with version 3 of the LGPL, which adds to the GPL, but not surely with 2.1.
-  cp "$S/ffmpeg/COPYING.LGPLv3" "$S/ffmpeg/COPYING.GPLv3" "$P/licenses/"
   with_notices libass COPYING libass/ass_strtod.c libass/x86/x86inc.asm libass/aarch64/asm.S >"$P/licenses/libass.txt"
   with_notices freetype LICENSE.TXT src/base/fthash.c src/autofit/ft-hb-ft.c >"$P/licenses/freetype.txt"
-  cp "$S/freetype/docs/FTL.TXT" "$P/licenses/freetype-FTL.txt"
+  if [ -z "$GPL" ]; then
+    # FreeType's licence goes together with version 3 of the LGPL, which adds to the GPL, but not surely with 2.1.
+    cp "$S/ffmpeg/COPYING.LGPLv3" "$S/ffmpeg/COPYING.GPLv3" "$P/licenses/"
+    cp "$S/freetype/docs/FTL.TXT" "$P/licenses/freetype-FTL.txt"
+  fi
   with_notices harfbuzz COPYING src/hb-ucd.cc >"$P/licenses/harfbuzz.txt"
   cp "$S/harfbuzz/src/ms-use/COPYING" "$P/licenses/harfbuzz-ms-use.txt"
   cp "$S/fribidi/COPYING" "$P/licenses/fribidi-LGPL.txt"
   cp "$S/libunibreak/LICENCE" "$P/licenses/libunibreak.txt"
+fi
+if [ -n "$GPL" ]; then
+  cp "$S/ffmpeg/COPYING.GPLv2" "$P/licenses/"
+  with_notices x264 COPYING common/x86/x86inc.asm >"$P/licenses/x264-GPL.txt"
+  with_notices x265 COPYING source/common/x86/x86inc.asm >"$P/licenses/x265-GPL.txt"
+  [ "$OS" != linux ] || cp /usr/share/doc/gcc-10-base/copyright "$P/licenses/libstdc++-copyright.txt"
 fi
 if [ "$OS" = linux ]; then
   cp "$S/libva/COPYING" "$P/licenses/libva.txt"
@@ -491,13 +543,24 @@ if [ "$OS" = windows ]; then
   cp /usr/share/doc/gcc-mingw-w64-x86-64/copyright "$P/licenses/windows-runtime/gcc-mingw-w64-copyright.txt"
 fi
 # Where the source is: with the licences, since a program ships those.
-cp "$HERE/sources.tsv" "$P/licenses/"
+if [ -n "$GPL" ]; then cp "$HERE/sources.tsv" "$P/licenses/"; else grep -v '^x26[45]	' "$HERE/sources.tsv" >"$P/licenses/sources.tsv"; fi
 sed "s/@VERSION@/$(row ffmpeg | cut -f 2)/g" "$HERE/SOURCE.txt" >"$P/licenses/SOURCE.txt"
-[ -z "$TEXT" ] || cat >>"$P/licenses/SOURCE.txt" <<'E'
+if [ -n "$GPL" ]; then
+  sed '1,/^$/d' "$P/licenses/SOURCE.txt" >"$WORK/source"
+  cat - "$WORK/source" >"$P/licenses/SOURCE.txt" <<'E'
+These libraries of the FFmpeg project (https://ffmpeg.org) contain x264 and x265, and are passed on under the GNU
+General Public License, version 2 or later (COPYING.GPLv2). A program that is passed on with them has to be under
+that licence too, with its own source. FFmpeg is a trademark of Fabrice Bellard, the originator of the FFmpeg project.
+FreeType is in here under the same licence, the second of the two it offers (freetype.txt).
+
+E
+elif [ -n "$TEXT" ]; then
+  cat >>"$P/licenses/SOURCE.txt" <<'E'
 
 This build contains FreeType and is passed on under version 3 of the GNU Lesser General Public License
 (COPYING.LGPLv3), which adds permissions to the GNU General Public License, version 3 (COPYING.GPLv3).
 E
+fi
 {
   echo "target: $TARGET $NAME"
   echo "compiler: $($CC --version | head -1)"
@@ -505,11 +568,13 @@ E
 } >"$P/licenses/BUILD.txt"
 cd "$OUT/pkg"
 find "ffmpeg-$TARGET-$NAME" \( -type f -o -type l \) | LC_ALL=C sort >"$WORK/files"
+# Windows' own tar, with which pionc unpacks there, reads gzip in every version, but xz only in newer ones.
+if [ "$OS" = windows ]; then packer="gzip -9n" end=gz; else packer=xz end=xz; fi
 if tar --version | grep -q GNU; then
   tar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --mode='u=rwX,go=rX' \
-    -cJf "$OUT/ffmpeg-$TARGET-$NAME.tar.xz" -T "$WORK/files"
-else
+    -I "$packer" -cf "$OUT/ffmpeg-$TARGET-$NAME.tar.$end" -T "$WORK/files"
+else # on a Mac, for Apple's systems
   xargs touch -h -t 202611280000 <"$WORK/files"
-  tar --no-mac-metadata --uid 0 --gid 0 --numeric-owner -cJf "$OUT/ffmpeg-$TARGET-$NAME.tar.xz" -T "$WORK/files"
+  tar --no-mac-metadata --uid 0 --gid 0 --numeric-owner -cJf "$OUT/ffmpeg-$TARGET-$NAME.tar.$end" -T "$WORK/files"
 fi
-sha "$OUT/ffmpeg-$TARGET-$NAME.tar.xz"
+sha "$OUT/ffmpeg-$TARGET-$NAME.tar.$end"

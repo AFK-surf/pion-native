@@ -1,14 +1,16 @@
 # The FFmpeg that comes along
 
-Builds of FFmpeg 9.0.3 that a program ships, so that its users install nothing. On Linux, macOS and Windows a program gets one of them without saying anything. They are shared libraries under LGPL 2.1 or later, those with `-text` under LGPL 3 ([why](#text-and-subtitles)): no GPL or nonfree part, no devices, no programs. `ffmpeg::license()` returns `LGPL version 2.1 or later`.
+Builds of FFmpeg 9.0.3 that a program ships, so that its users install nothing. On Linux, macOS and Windows a program gets one of them without saying anything. They are shared libraries, without devices, programs or anything nonfree. All but one are under LGPL 2.1 or later, those with `-text` under LGPL 3 ([why](#text-and-subtitles)), and have no GPL part; `ffmpeg::license()` returns `LGPL version 2.1 or later` for them.
+
+**`full-gpl` is under GPL 2 or later, and so has to be every program that is passed on with it** ([more](#x264-and-x265)). There `ffmpeg::license()` returns `GPL version 2 or later`.
 
 ## Use
 
-| Target of `pionc` | A program that says nothing | `prebuilt = "slim"` |
-| --- | --- | --- |
-| Linux x86_64, arm64 (glibc 2.31 or later); macOS arm64, x86_64 (11 or later); Windows x86_64 | `full` | `slim` |
+| Target of `pionc` | A program that says nothing | `prebuilt = "text"` | `prebuilt = "gpl"` | `prebuilt = "slim"` |
+| --- | --- | --- | --- | --- |
+| Linux x86_64, arm64 (glibc 2.31 or later); macOS arm64, x86_64 (11 or later); Windows x86_64 | `full` | `full-text` | `full-gpl` | `slim` |
 
-`pionc` downloads the archive, compares it with the SHA-256 in [`pion.toml`](../pion.toml), and puts the libraries beside the program and the licences into `licenses/ffmpeg/`. `prebuilt.tsv` lists the same archives, with the commit and the compiler they were built with.
+`pionc` downloads the archive, compares it with the SHA-256 in [`pion.toml`](../pion.toml), and puts the libraries beside the program and the licences into `licenses/ffmpeg/`. `prebuilt.tsv` lists the same archives, with the commit and the compiler they were built with. Those for Windows are `.tar.gz`, about 30% larger than the `.tar.xz` that all others are: `pionc` unpacks with the `tar` of the system, and that of Windows Server 2022 reads gzip and no xz.
 
 For iOS, Android and the other flavours below, or a build of your own, build it as [described](#build) and unpack it with `FFMPEG_ARCHIVE=<archive> sh bundled/fetch.sh <target> <flavour> ffmpeg-libs`. Then in the program's own `pion.toml` (a whole one: [`e2e/bundled/pion.toml`](../e2e/bundled/pion.toml)):
 
@@ -38,9 +40,9 @@ and copy the libraries next to the program, into the directory that `rpaths` nam
 
 `slim-av1` is `slim` with the AV1 encoder of `full`; see [AV1](#av1). All of them decode AV1.
 
-Neither can write text into pictures. `full-text` and `slim-text` can, and are the same otherwise; see [Text and subtitles](#text-and-subtitles).
+Neither can write text into pictures. `full-text` and `slim-text` can, and are the same otherwise; see [Text and subtitles](#text-and-subtitles). `full-gpl` is `full-text` with x264, x265 and the filters of FFmpeg that are GPL; see [x264 and x265](#x264-and-x265).
 
-FFmpeg has no H.264 or H.265 encoder of its own, and the usual ones are GPL. These do it instead:
+FFmpeg has no H.264 or H.265 encoder of its own, and the usual ones, x264 and x265, are GPL and only in `full-gpl`. In the other builds these do it instead:
 
 | System | Encoder |
 | --- | --- |
@@ -62,9 +64,10 @@ How far each target is proven:
 | Android arm64 | the C tests and the example on an emulator (Android 15), encoding H.264 with its software codec; no real device |
 | iOS arm64 | the tests and the example link; not run |
 | Windows x86_64 | the C tests on Windows Server, encoding H.264 with Media Foundation in software: `slim` in CI, `full` in one separate run, with the example; no graphics card |
-| Linux arm64 | built; not run |
-| `full-text`, `slim-text` | Linux x86_64: all of the tests above, and Chinese drawn by `subtitles` and `drawtext`. macOS arm64: the C tests, Chinese included. Windows x86_64: the same with `slim-text` under wine, but for one refusal that wine words otherwise. iOS, Android, Linux arm64: built; not run |
-| AV1 encoding (`full`, `slim-av1`) | Linux x86_64, macOS arm64: the C tests with both. Windows x86_64: the same under wine. macOS x86_64: the same under Rosetta. iOS, Android, Linux arm64: `full` built; not run |
+| Linux arm64 | the C tests, those of connections included, and a program that `pionc` builds with it, on Ubuntu 24.04: `full`, `slim`, and the two of the next row |
+| `full-text`, `full-gpl` | the C tests, those of connections and Chinese drawn by `subtitles` and `drawtext` included, on Linux x86_64, macOS arm64, and macOS x86_64 under Rosetta. Linux arm64: the same, on Ubuntu 24.04. Windows x86_64, on Windows Server 2022 and 2025: the C tests without those of connections, and a program built by `pionc` that draws Chinese and encodes H.264 |
+| `slim-text` | Linux x86_64: all of the tests above, and Chinese drawn by `subtitles` and `drawtext`. macOS arm64: the C tests, Chinese included. Windows x86_64: the same under wine, but for one refusal that wine words otherwise. iOS, Android, Linux arm64: built; not run, nor is `full-text` for iOS and Android |
+| AV1 encoding (`full`, `slim-av1`) | Linux x86_64, macOS arm64: the C tests with both. Windows x86_64: the same under wine. macOS x86_64: the same under Rosetta. Linux arm64: the C tests with `full`. iOS, Android: `full` built; not run |
 | VAAPI encoding | not verified on a device; copying pictures to one and back is tested with a mock libva, as before 2.21 (Debian 12, Ubuntu 24.04) and newer |
 
 libva is loaded when it is first used, so a Linux program starts without it. The Linux libraries need glibc 2.31 or later.
@@ -85,9 +88,9 @@ What it adds, in KB (1024 bytes), to the six libraries and to the packed archive
 | macOS arm64, `full` | 24,773 | 27,859 | +3,086 (+12%) | +978 |
 | Android arm64, `slim` | 11,177 | 14,459 | +3,282 (+29%) | +1,158 |
 
-That is why `slim` goes without.
+That is why `slim` goes without. For Windows the packed archive is a `.tar.xz` here, and in the table [below](#text-and-subtitles) too; in the `.tar.gz` that it is now, the same takes about a third more.
 
-How it compares, with one real clip (`tractor_1080p25`, 1920x1080, 690 pictures) on 12 threads of an Intel Xeon at 2.2 GHz under Linux. x264 and x265 are GPL and in none of these builds; they are here only to compare with. The quality is VMAF 95 for all, sizes and speeds there interpolated between four values of `crf`; one core and memory were measured at `crf` 35 for AV1, 23 for x264 and 26 for x265.
+How it compares, with one real clip (`tractor_1080p25`, 1920x1080, 690 pictures) on 12 threads of an Intel Xeon at 2.2 GHz under Linux. x264 and x265 are GPL and only in `full-gpl`; they are here to compare with. The quality is VMAF 95 for all, sizes and speeds there interpolated between four values of `crf`; one core and memory were measured at `crf` 35 for AV1, 23 for x264 and 26 for x265.
 
 | | Size | Against x264 | Pictures/s, 12 threads | Pictures/s, one core | Memory |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -183,6 +186,30 @@ FFmpeg's configure counts none of them as GPL or nonfree, nor asks for LGPL 3 be
 
 FreeType's licence asks for one thing more, that the program's documentation names it: "Portions of this software are copyright © 2026 The FreeType Project (https://freetype.org). All rights reserved." For this condition FreeType itself and the FSF call the licence compatible with GPL 3, but not with GPL 2. LGPL 2.1 forbids further restrictions in words like those of GPL 2, so read strictly it does not go together with FreeType's licence either. FFmpeg and FriBidi are under LGPL 2.1 *or later*, so **the `-text` builds are passed on under LGPL 3**: their `licenses/` contain its text and that of GPL 3, which it adds to, and `SOURCE.txt` says so. That is our reading, not legal advice: have it checked before you sell a program with them.
 
+### x264 and x265
+
+`full-gpl` has what FFmpeg offers under the GPL only: [x264](https://www.videolan.org/developers/x264.html) for H.264 and [x265](https://www.x265.org/) for H.265, both with 8 and 10 bits, and 28 filters, among them `eq`, `boxblur`, `hqdn3d`, `delogo`, `cropdetect`, `perspective`, `stereo3d` and `tinterlace`. It can write text into pictures like `full-text`. When a program names no encoder, H.264 comes from `libx264`, with the same settings as from the `ffmpeg` command. There is one for Linux, Windows and macOS, none for iOS and Android.
+
+**A program that is passed on with it has to be under the GPL itself, as a whole and with its source.** That is why nobody gets it without writing `prebuilt = "gpl"`. Running a program on machines of one's own is not passing it on, so a service on one's own servers is free to use it. [What there is to do](#what-a-program-that-ships-them-has-to-do).
+
+What it has more than `full-text`, in KB (1024 bytes):
+
+| | `full-text` | `full-gpl` | More | The packed archive |
+| --- | ---: | ---: | ---: | ---: |
+| Linux x86_64 | 37,642 | 52,986 | +15,344 (+41%) | +2,008 |
+| Linux arm64 | 30,270 | 38,324 | +8,054 (+27%) | +2,142 |
+| macOS arm64 | 30,413 | 38,305 | +7,892 (+26%) | +1,528 |
+| macOS x86_64 | 39,898 | 54,507 | +14,609 (+37%) | +1,851 |
+| Windows x86_64 | 37,209 | 52,839 | +15,630 (+42%) | +3,228 |
+
+| Library | Version | Licence |
+| --- | --- | --- |
+| x264 | 0.165 (commit `b35605a`) | GPL 2 or later |
+| x265 | 4.2 | GPL 2 or later |
+| FreeType, in this build | 2.15.0 | GPL 2, the other one of its two choices: its own licence does not go together with GPL 2 |
+
+x265 is written in C++. What it needs of the C++ runtime lies in `avcodec` on Linux and Windows (GCC's, under the GCC Runtime Library Exception), so no system has to have one, and is the system's on macOS.
+
 ### OpenH264
 
 The builds for Linux and Windows contain [OpenH264](https://github.com/cisco/openh264) 2.7.0, built here from Cisco's source, which is under the BSD licence (`licenses/openh264.txt`). It adds 0.7 MB to `avcodec`. At the same quality its files are one and a half times to twice as large as x264's, so a film gets more bits by default ([measured](../README.md#h264-without-x264)).
@@ -202,17 +229,19 @@ Cisco's patent licence covers personal use and other unpaid use only.
 
 ```sh
 podman build -t pion-ffmpeg-build bundled                                      # Linux and Windows targets
-podman run --rm -v "$PWD/bundled:/src:ro" -v "$PWD/out:/out" pion-ffmpeg-build sh /src/build.sh linux-x86_64 full /out   # or slim, slim-av1, full-text, slim-text, slim-text-av1
+podman run --rm -v "$PWD/bundled:/src:ro" -v "$PWD/out:/out" pion-ffmpeg-build sh /src/build.sh linux-x86_64 full /out   # or slim, slim-av1, full-text, slim-text, slim-text-av1, full-gpl
 sh bundled/build.sh macos-arm64 full out                                       # Apple targets, on a Mac
 ANDROID_NDK=... sh bundled/build.sh android-arm64 full out
 PIONC=... sh bundled/test.sh linux-x86_64 full out/ffmpeg-linux-x86_64-full.tar.xz
 ```
 
-`sources.tsv` pins every source by SHA-256, `Containerfile` the compilers. Each archive holds the headers, the libraries, and in `licenses/` the licences, `SOURCE.txt`, `sources.tsv` and `BUILD.txt` with the compiler and the configure line. `build.sh` fails when FFmpeg's configure does not report LGPL 2.1, or when a library needs one that is not part of the system.
+`sources.tsv` pins every source by SHA-256, `Containerfile` the compilers. Each archive holds the headers, the libraries, and in `licenses/` the licences, `SOURCE.txt`, `sources.tsv` and `BUILD.txt` with the compiler and the configure line. `build.sh` fails when FFmpeg's configure does not report LGPL 2.1 or later (for `full-gpl`: GPL 2 or later), or when a library needs one that is not part of the system.
 
 ## What a program that ships them has to do
 
-The licence is LGPL 2.1 ([text](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html)), for a `-text` build LGPL 3 ([text](https://www.gnu.org/licenses/lgpl-3.0.html)); FFmpeg's own checklist is at <https://ffmpeg.org/legal.html>. The form chosen here is section 6(b) of LGPL 2.1, 4(d)(1) of LGPL 3: shared libraries that the user can replace. Linking them statically would oblige every program to hand out its object files (section 6(a)).
+**With `full-gpl`** the whole program is under the GPL, version 2 or later ([text](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html)). Whoever gets it gets its source too, with the sources of these libraries (the archives of `sources.tsv` and this directory) and the files in `licenses/`, and may pass all that on. Nothing may be linked into it whose licence does not go together with the GPL. Of the list below, which is for all other builds, it is point 5 that holds here too.
+
+In the others the licence is LGPL 2.1 ([text](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html)), for a `-text` build LGPL 3 ([text](https://www.gnu.org/licenses/lgpl-3.0.html)); FFmpeg's own checklist is at <https://ffmpeg.org/legal.html>. The form chosen here is section 6(b) of LGPL 2.1, 4(d)(1) of LGPL 3: shared libraries that the user can replace. Linking them statically would oblige every program to hand out its object files (section 6(a)).
 
 1. Say that the program uses FFmpeg under the LGPL 2.1, or 3 for a `-text` build, and ship the files in `licenses/`, which also say where the source is. Where the program shows copyright notices, show FFmpeg's among them.
 2. Offer the exact sources where the program is offered: the archives of `sources.tsv` and this directory (`build.sh`, `shims/`, `Containerfile`).
@@ -224,4 +253,4 @@ The licence is LGPL 2.1 ([text](https://www.gnu.org/licenses/old-licenses/lgpl-2
 
 ### Patents (not legal advice)
 
-These licences grant no third party's patents. H.264, H.265 and AAC are covered by patent pools in some countries, decoding included, and using the system's encoder is no promise of a licence. The OpenH264 in the builds for Linux and Windows was compiled here, so [Cisco's patent licence does not cover it](#openh264): whoever publishes the program is responsible. Have commercial distribution checked.
+These licences grant no third party's patents. H.264, H.265 and AAC are covered by patent pools in some countries, decoding included, and using the system's encoder is no promise of a licence. The OpenH264 in the builds for Linux and Windows was compiled here, so [Cisco's patent licence does not cover it](#openh264), and x264 and x265 come without any: whoever publishes the program is responsible. Have commercial distribution checked.

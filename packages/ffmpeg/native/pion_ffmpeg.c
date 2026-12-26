@@ -432,7 +432,7 @@ typedef struct why {
     int own;
     int listens;  // `hear_log` writes down what comes
     int whole;    // the line is over; FFmpeg may log one in pieces
-    char text[480]; // with the lines of PION_FFMPEG_ELSEWHERE
+    char text[512]; // with what `elsewhere` says
 } why_t;
 
 static _Thread_local why_t t_why;
@@ -611,6 +611,22 @@ void pion_ffmpeg_free(void *p) { free(p); }
 static int bsf_why(int32_t code, char *buf, size_t cap); // pion_ffmpeg_bsf.h
 static int32_t no_decoder(enum AVCodecID id);
 static int32_t no_encoder(const char *name, enum AVCodecID id);
+
+// Where an encoder or a filter can be had that this build has not got, as the end of a sentence.
+static const char *elsewhere(const char *name) {
+    static const char *const WITH_TEXT[] = {PION_FFMPEG_TEXT_HAS}, *const WITH_GPL[] = {PION_FFMPEG_GPL_HAS};
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(WITH_TEXT); i++) {
+        if (strcmp(WITH_TEXT[i], name) == 0) {
+            return PION_FFMPEG_WITH_TEXT;
+        }
+    }
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(WITH_GPL); i++) {
+        if (strcmp(WITH_GPL[i], name) == 0) {
+            return PION_FFMPEG_WITH_GPL;
+        }
+    }
+    return PION_FFMPEG_ELSEWHERE;
+}
 
 // Makes the context of an output: of the container `format`, or if that is empty of the one that the ending of `path` says.
 // A small build lacks some, and FFmpeg answers a bare EINVAL. What it logs has the path, which may be an address with a key.
@@ -6115,7 +6131,7 @@ static enum AVSampleFormat pick_sample_format(const AVCodecContext *ctx, const A
 }
 
 // FFmpeg makes H.264 the usual codec of these only when it is built with x264, else MPEG-4 of 1999, which browsers do not
-// play. A build of ours has no x264 but other encoders for H.264. The system's stays as its `ffmpeg` command has it.
+// play. A build of ours without x264 has other encoders for H.264. The system's stays as its `ffmpeg` command has it.
 static enum AVCodecID or_h264(const AVOutputFormat *of, enum AVCodecID id) {
 #if defined(PION_FFMPEG_BUILD)
     if (id == AV_CODEC_ID_MPEG4 && av_match_name(of->name, "mov,mp4,psp,matroska") && avcodec_find_encoder(AV_CODEC_ID_H264) != NULL) {
@@ -6252,6 +6268,11 @@ static int is_list_wrong(const AVCodecContext *c, const AVCodec *codec, AVDictio
     return rc >= 0;
 }
 
+// What encodes H.264 of any size, for those who picked an encoder that does not.
+static const char *or_x264(void) {
+    return avcodec_find_encoder_by_name("libx264") != NULL ? ", or name libx264, which takes them" : PION_FFMPEG_OR_X264;
+}
+
 // Sizes that an encoder does not refuse itself. SVT-AV1 4 has 3 bytes for 8 pixels to write the header of a picture into,
 // and does not look: it writes on behind. Those before take nothing below 64 x 64. OpenH264 fails with the first picture.
 static int32_t check_size(const AVCodec *codec, int width, int height) {
@@ -6261,7 +6282,7 @@ static int32_t check_size(const AVCodec *codec, int width, int height) {
     }
     if (strcmp(codec->name, "libopenh264") == 0 && (width < 16 || height < 16)) {
         return why_says(PION_FFMPEG_E_BAD_ARG, "libopenh264 takes nothing below 16x16, and these pictures are %dx%d. Make them larger%s", width,
-                        height, PION_FFMPEG_OR_X264);
+                        height, or_x264());
     }
     return 0;
 }
@@ -6273,7 +6294,7 @@ static int32_t refused(const AVCodecContext *c, const AVCodec *codec, int rc, in
     int is_large = (int64_t)FFALIGN(c->width, 16) * FFALIGN(c->height, 16) > 4096 * 2304; // H.264 counts in blocks
     if (strcmp(codec->name, "libopenh264") == 0 && is_large) {
         return why_says(PION_FFMPEG_E_BAD_ARG, "libopenh264 takes at most as many pixels as 4096x2304 has, and these pictures are %dx%d. Make "
-                        "them smaller, or name another encoder%s%s", c->width, c->height, av1, PION_FFMPEG_OR_X264);
+                        "them smaller, or name another encoder%s%s", c->width, c->height, av1, or_x264());
     }
     if (strcmp(codec->name, "h264_mf") == 0 && strstr(t_why.text, "output type") != NULL) { // what it says to a size
         if (c->width <= 32 || c->height <= 32) {
@@ -6283,7 +6304,7 @@ static int32_t refused(const AVCodecContext *c, const AVCodec *codec, int rc, in
         }
         if (is_large || c->width > 4096 || c->height > 4096) {
             return why_says(PION_FFMPEG_E_BAD_ARG, "h264_mf, the encoder of Windows, takes at most 8192x4320, an older Windows less, and these "
-                            "pictures are %dx%d. Make them smaller, or name another encoder%s%s", c->width, c->height, av1, PION_FFMPEG_OR_X264);
+                            "pictures are %dx%d. Make them smaller, or name another encoder%s%s", c->width, c->height, av1, or_x264());
         }
     }
     int is_apple = strcmp(codec->name, "h264_videotoolbox") == 0 || strcmp(codec->name, "hevc_videotoolbox") == 0;
@@ -6806,6 +6827,28 @@ static void or_in_software(AVCodecContext *c, const AVCodec *codec, int is_usual
     (void)c, (void)codec, (void)is_usual, (void)is_said;
 #endif
 }
+
+#if defined(PION_FFMPEG_TESTING)
+// What an open writer's encoder of pictures was told of how good they get: bits a second, a quality in units of
+// FF_QP2LAMBDA (0 = none), and the finest `qmin`. Then the value of an option of its own (`option`, NULL = none), -1 where
+// it has none of that name.
+void pion_ffmpeg_test_told(int64_t h, const char *option, int64_t told[4]) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_WRITER);
+    const AVCodecContext *c = s != NULL ? ((const writer_t *)s->obj)->video.ctx : NULL;
+    memset(told, 0xff, 4 * sizeof(*told));
+    if (c != NULL) {
+        told[0] = c->bit_rate;
+        told[1] = (c->flags & AV_CODEC_FLAG_QSCALE) != 0 ? c->global_quality : 0;
+        told[2] = c->qmin;
+        if (option != NULL) {
+            (void)av_opt_get_int(c->priv_data, option, 0, &told[3]);
+        }
+    }
+    if (s != NULL) {
+        release(s);
+    }
+}
+#endif
 
 // `stats`: the file of the statistics, with two passes.
 static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, const char *pixel_format,
@@ -8713,14 +8756,14 @@ static int32_t new_filter(AVFilterGraph *graph, char *name, const char *args, co
         return PION_FFMPEG_E_BAD_GRAPH;
     }
     const AVFilter *filter = avfilter_get_by_name(name);
-    if (!filter_allowed(filter != NULL ? filter->name : name, files)) {
-        int known = filter != NULL;
-        return known ? why_says(PION_FFMPEG_E_FILTER_REFUSED, "the filter %s is not allowed", bsf_name(name).s)
-                     : why_says(PION_FFMPEG_E_NO_FILTER, "no filter has the name '%s'", bsf_name(name).s);
+    int reads = is_listed(READERS, COUNT(READERS), filter != NULL ? filter->name : name);
+    if (!filter_allowed(filter != NULL ? filter->name : name, files) && (filter != NULL || !reads)) {
+        return filter == NULL ? why_says(PION_FFMPEG_E_NO_FILTER, "no filter has the name '%s'", bsf_name(name).s)
+               : reads ? why_says(PION_FFMPEG_E_FILTER_REFUSED, "the filter %s reads files, and `files` lists none", bsf_name(name).s)
+                       : why_says(PION_FFMPEG_E_FILTER_REFUSED, "the filter %s is not allowed", bsf_name(name).s);
     }
     if (filter == NULL) {
-        return why_says(PION_FFMPEG_E_NO_FILTER, "this FFmpeg build has no filter %s%s", bsf_name(name).s,
-                        PION_FFMPEG_ELSEWHERE);
+        return why_says(PION_FFMPEG_E_NO_FILTER, "this FFmpeg build has no filter %s%s", bsf_name(name).s, elsewhere(name));
     }
     AVDictionary *dict = NULL;
     int32_t st = parse_filter_options(filter, args, files, &dict);

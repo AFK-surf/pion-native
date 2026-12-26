@@ -7,6 +7,8 @@ import "lg"
 import "ui"
 import "view"
 
+extern "C" fn test_unlink(p : Ptr) -> Int = "unlink"
+
 fn make_test_mkv_bytes(with_subs : Bool) -> Bytes {
   let w = 160
   let h = 90
@@ -183,7 +185,132 @@ test "player UI plays, handles keyboard shortcuts, hides subtitle button when ab
   t.frame(ms=16.0)
   debug_assert(app.hud_visible.get(), "audio-only keeps title and HUD visible after inactivity")
 
+  // Menu open yields arrow keys to the menu instead of stealing them.
+  app.speed_open.set(true)
+  debug_assert(!app.handle_key(ui::key_code_down, 0), "handle_key yields while speed menu is open")
+  app.speed_open.set(false)
+
+  // OpenFailed while playing shows a transient error that auto-clears after timeout.
+  let _ = worker.send(PlayerCmd::OpenFile("/nonexistent/not_a_real_media_file.mp4"))
+  t.frame(ms=16.0)
+  debug_assert(app.error_text.get() != "", "OpenFailed sets error_text")
+  debug_assert(app.error_transient.get(), "OpenFailed while playing is transient")
+  app.error_clear_at_us = ffmpeg_player::mono_us() - 1L
+  app.poll_frame()
+  t.frame(ms=16.0)
+  debug_assert(app.error_text.get() == "", "transient OpenFailed auto-clears")
+  debug_assert(!app.error_transient.get(), "error_transient resets after clear")
+
+  // Paused seek marks seek_pending until the target frame arrives.
+  let sink4 = ffmpeg_player::FakeAudioOut::new(
+    sample_rate = 48000,
+    channels = 2,
+    buffer_ms = 200,
+    latency_ms = 20,
+    virtual_clock = true,
+  )
+  let opts4 = ffmpeg_player::PlayerOptions::{
+    ..ffmpeg_player::player_options(),
+    audio_sink: Some(sink4),
+  }
+  let p_seek = match ffmpeg_player::Player::open_bytes(make_test_mkv_bytes(false), opts4) {
+    Ok(p) => p
+    Err(e) => panic("open seek: \{e.message()}")
+  }
+  app.attach(p_seek, "seek.mkv", [].to_imm())
+  app.toggle_play_pause()
+  debug_assert(!app.is_playing.get(), "paused before seek")
+  app.seek_ms(1000.0)
+  debug_assert(app.seek_pending.get(), "paused seek activates seek_pending")
+  let seek_deadline = ffmpeg_player::mono_us() + 3_000_000L
+  while app.seek_pending.get() && ffmpeg_player::mono_us() < seek_deadline {
+    app.poll_frame()
+    t.frame(ms=16.0)
+  }
+  debug_assert(!app.seek_pending.get(), "paused seek clears seek_pending once target frame arrives")
+
   app.close()
   worker.close()
   t.dispose()
+}
+
+test "probe_media excludes attached cover art from has_video" {
+  // Minimal 1x1 valid JPEG bytes for cover art.
+  let raw : Array[Int] = [
+    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
+    0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43,
+    0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08, 0x07, 0x07, 0x07, 0x09,
+    0x09, 0x08, 0x0A, 0x0C, 0x14, 0x0D, 0x0C, 0x0B, 0x0B, 0x0C, 0x19, 0x12,
+    0x13, 0x0F, 0x14, 0x1D, 0x1A, 0x1F, 0x1E, 0x1D, 0x1A, 0x1C, 0x1C, 0x20,
+    0x24, 0x2E, 0x27, 0x20, 0x22, 0x2C, 0x23, 0x1C, 0x1C, 0x28, 0x37, 0x29,
+    0x2C, 0x30, 0x31, 0x34, 0x34, 0x34, 0x1F, 0x27, 0x39, 0x3D, 0x38, 0x32,
+    0x3C, 0x2E, 0x33, 0x34, 0x32, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01,
+    0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xC4, 0x00, 0x1F, 0x00, 0x00,
+    0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    0x09, 0x0A, 0x0B, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F,
+    0x00, 0x7B, 0x94, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xD9,
+  ]
+  let jpeg = Bytes::new(raw.length())
+  for i in 0..<raw.length() {
+    jpeg[i] = raw[i].to_byte()
+  }
+  let path = "/tmp/player_ui_test_cover_\{ffmpeg_player::mono_us()}.mp3"
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "mp3",
+    audio: [
+      ffmpeg::AudioConfig::{
+        ..ffmpeg::audio_config(44100, 2),
+        encoder: "libmp3lame",
+        bit_rate: 128000L,
+      },
+    ],
+    metadata: ffmpeg::Metadata::{ ..ffmpeg::metadata(), cover: Some(jpeg) },
+  }
+  let wr = match ffmpeg::Writer::open(path, cfg) {
+    Ok(w) => w
+    Err(e) => panic("open cover mp3 writer: \{e.message()}")
+  }
+  let pcm = Bytes::new(1152 * 4)
+  for _ in 0..<20 {
+    let _ = wr.write_audio(pcm)
+  }
+  match wr.finish() {
+    Ok(_) => ()
+    Err(e) => panic("finish cover mp3: \{e.message()}")
+  }
+
+  let sink = ffmpeg_player::FakeAudioOut::new(
+    sample_rate = 44100,
+    channels = 2,
+    buffer_ms = 200,
+    latency_ms = 20,
+    virtual_clock = true,
+  )
+  let opts = ffmpeg_player::PlayerOptions::{
+    ..ffmpeg_player::player_options(),
+    audio_sink: Some(sink),
+  }
+  let mut opened_has_video = true
+  let mut opened = false
+  handle_player_cmd(
+    PlayerCmd::OpenFile(path),
+    fn(ev : PlayerEv) -> Unit {
+      match ev {
+        PlayerEv::Opened(p, _label, hv, _subs) => {
+          opened = true
+          opened_has_video = hv
+          p.close()
+        }
+        PlayerEv::OpenFailed(msg) => panic("unexpected OpenFailed: \{msg}")
+      }
+    },
+    opts,
+    false,
+  )
+  let _ = unsafe { test_unlink(path.as_cstr()) }
+  debug_assert(opened, "cover mp3 opened via handle_player_cmd")
+  debug_assert(!opened_has_video, "cover art attached_picture does not set has_video")
 }

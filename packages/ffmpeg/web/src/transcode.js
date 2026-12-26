@@ -2,7 +2,8 @@
 // the pictures are decoded and encoded by the browser where it can, else by FFmpeg.
 
 import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
-import { bridgeRangeMatches, browserError, h264SpsInfo, isMadeRgb, Decoder, decoderFor, encoderFor, simplerEncoder } from './codecs.js';
+import { bridgeRangeMatches, browserError, h264SpsInfo, isMadeRgb, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
+import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
 import { AUDIO_BIT_RATE, audioFilters, entering, jobParts, lengthUs, OTHER_PRIMARIES, outputRate, overlayBox, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US } from './pace.js';
 import { framesOf } from './timeline.js';
@@ -28,6 +29,8 @@ const UNKNOWN = { primaries: 2, transfer: 2 };
 const channel = new MessageChannel();
 const breathing = [];
 channel.port1.onmessage = () => breathing.shift()();
+channel.port1.unref?.();
+channel.port2.unref?.();
 export const breathe = () =>
   new Promise((resolve) => {
     breathing.push(resolve);
@@ -646,6 +649,11 @@ class BridgeCoder {
       let prev = null;
       let dec = null;
       let enc = null;
+      const watch = new StallWatch();
+      let stallTimer = null;
+      let onStall;
+      const stalled = new Promise((_, reject) => { onStall = reject; });
+      stalled.catch(() => {});
 
       const fail = (err) => {
         failure ??= err;
@@ -667,6 +675,7 @@ class BridgeCoder {
         const wrapped = new VideoFrame(frame, { timestamp: pts, duration: dur });
         try {
           enc.encode(wrapped, { keyFrame });
+          watch.fed(enc.encodeQueueSize, performance.now());
         } finally {
           wrapped.close();
         }
@@ -766,6 +775,7 @@ class BridgeCoder {
           const durUs = durs.get(matchedPts);
           durs.delete(matchedPts);
           packets.push({ bytes, ptsUs: matchedPts, durUs, key: chunk.type === 'key' });
+          watch.out(enc?.encodeQueueSize ?? 0, performance.now());
           bell.ring();
         },
         onError: (err) => fail(Object.assign(browserError('encode', err), { copying: true })),
@@ -780,10 +790,20 @@ class BridgeCoder {
       try {
         enc = this.ensureEncoder(encCfg);
         dec = this.ensureDecoder(inputKey, decoderCfg);
+        stallTimer = setInterval(() => {
+          if (enc !== null && watch.tick(enc.encodeQueueSize, performance.now())) {
+            clearInterval(stallTimer);
+            stallTimer = null;
+            rememberBrokenEncoder(encCfg);
+            const err = Object.assign(browserError('encode', new Error(`bridge video encoder stalled at ${label}`)), { stalled: true, copying: true });
+            fail(err);
+            onStall(err);
+          }
+        }, STALL_TICK_MS);
 
         for (let step = STEP.MORE; step !== STEP.DONE; ) {
           check();
-          while (dec.waiting >= 8 || enc.encodeQueueSize >= 8) {
+          while (dec.waiting >= 8 || enc.encodeQueueSize >= STALL_QUEUE) {
             check();
             await bell.wait();
           }
@@ -814,7 +834,8 @@ class BridgeCoder {
           if (hasCopy) return [];
           throw Object.assign(new Error(`smart-cut bridge at ${label} produced no pictures`), { copying: true, videoCopyFailed: true });
         }
-        await Promise.race([enc.flush(), aborted]);
+        watch.flushing(enc.encodeQueueSize, performance.now());
+        await Promise.race([enc.flush(), aborted, stalled]);
         check();
         if (packets.length !== encodedCount || durs.size !== 0) {
           const missing = [...durs.keys()].slice(0, 8).join(',');
@@ -831,6 +852,7 @@ class BridgeCoder {
         this.resetEncoder();
         throw err;
       } finally {
+        if (stallTimer !== null) clearInterval(stallTimer);
         signal?.removeEventListener('abort', bell.ring);
         this.encHandlers = null;
         this.decHandlers.delete(inputKey);
@@ -840,18 +862,36 @@ class BridgeCoder {
       }
     };
 
-    try {
-      return await runOnce(this.encCfg, false);
-    } catch (err) {
-      if (err.missingHeaders) {
-        return await runOnce(this.encCfg, true);
+    let cfg = this.encCfg;
+    let firstBroken = null;
+    let fresh = false;
+    for (;;) {
+      try {
+        const res = await runOnce(cfg, fresh);
+        if (firstBroken !== null) {
+          rememberGoodEncoder(firstBroken, cfg);
+          this.encCfg = cfg;
+        }
+        return res;
+      } catch (err) {
+        if (err.missingHeaders && !fresh) {
+          fresh = true;
+          continue;
+        }
+        if (err.disorder) {
+          const simple = await simplerEncoder(cfg);
+          if (simple) { cfg = simple; fresh = true; continue; }
+          throw Object.assign(err, { copying: true });
+        }
+        if (err.stalled) {
+          rememberBrokenEncoder(cfg);
+          firstBroken ??= cfg;
+          const next = await nextEncoder(cfg);
+          if (next) { cfg = next; fresh = true; continue; }
+          throw Object.assign(err, { copying: true, videoCopyFailed: true });
+        }
+        throw err instanceof FfmpegError && err.code === NO_MEMORY ? err : Object.assign(err, { copying: true });
       }
-      if (err.disorder) {
-        const simple = await simplerEncoder(this.encCfg);
-        if (simple) return await runOnce(simple, true);
-        throw Object.assign(err, { copying: true });
-      }
-      throw err instanceof FfmpegError && err.code === NO_MEMORY ? err : Object.assign(err, { copying: true });
     }
   }
 
@@ -1056,7 +1096,7 @@ async function overlayPixels({ image: given, fromUs, untilUs, ...place }, size) 
  * Runs the export into `output`: `inputs`, `ofPart`, `joined` and `stream` are as `inputsOf` gives them. Returns what was
  * done; throws the signal's reason when it is aborted.
  */
-export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size, encoder, sound = true, sounds = [], overlays = [], signal, onProgress }) {
+export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size, encoder, sound = true, sounds = [], overlays = [], signal, onProgress, stall: stallOpts = null }) {
   const total = lengthUs(edit);
   const fps = size.fpsNum / size.fpsDen;
   const parts = jobParts((part) => inputs[ofPart(part)].stream, edit, size, { input: ofPart });
@@ -1077,6 +1117,12 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
   let encodedCount = 0;
   let receivedCount = 0;
   const pendingFrames = new Set();
+  const watch = encoder !== null && stream !== null ? new StallWatch(stallOpts ?? {}) : null;
+  const now = stallOpts?.now ?? (() => performance.now());
+  let stallTimer = null;
+  let onStall = null;
+  const stalled = new Promise((_, reject) => { onStall = reject; });
+  stalled.catch(() => {});
 
   const encoding = (work) => {
     try {
@@ -1095,6 +1141,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
         enc.encode(picture, { keyFrame });
         encodedCount++;
         pendingFrames.add(f.number);
+        watch?.fed(enc.encodeQueueSize, now());
       } finally {
         picture.close();
       }
@@ -1120,7 +1167,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     if (mix !== null) await mixSound();
     // Where FFmpeg encodes, that goes on within `join`.
     if (sides !== null && encoder === null) while (job.waits && sides.join());
-    while (!ended && enc.encodeQueueSize < 8) {
+    while (!ended && enc.encodeQueueSize < STALL_QUEUE) {
       const f = job.pull();
       if (f === null && sides !== null && job.waits && sides.join()) continue;
       if (f === null) break;
@@ -1130,7 +1177,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     const written = output.settle();
     if (written) await Promise.race([written, aborted]);
     sides?.lookAhead(job.positionUs());
-    return (enc?.encodeQueueSize ?? 0) < 8 && !(sides !== null && job.waits);
+    return (enc?.encodeQueueSize ?? 0) < STALL_QUEUE && !(sides !== null && job.waits);
   };
   let abort;
   const aborted = new Promise((_, reject) => {
@@ -1165,6 +1212,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
             return pump.fail(Object.assign(browserError('encode', new Error(msg)), { retryEncode: true }));
           }
           receivedCount++;
+          watch?.out(enc.encodeQueueSize, now());
           if (number < numberDue) return pump.fail(Object.assign(browserError('encode', new Error('pictures out of order')), { disorder: true }));
           numberDue = number + 1;
           packets.push({ bytes, number, key: chunk.type === 'key' });
@@ -1174,6 +1222,16 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
       }));
       enc.ondequeue = pump.bell.ring;
       encoding(() => enc.configure(encoder));
+      stallTimer = setInterval(() => {
+        if (enc !== null && watch.tick(enc.encodeQueueSize, now())) {
+          clearInterval(stallTimer);
+          stallTimer = null;
+          rememberBrokenEncoder(encoder);
+          const err = Object.assign(browserError('encode', new Error('video encoder stalled')), { stalled: true });
+          pump.fail(err);
+          onStall(err);
+        }
+      }, stallOpts?.tickMs ?? STALL_TICK_MS);
     }
     let peak = ff.memoryBytes;
     await pump.run(() => {
@@ -1183,7 +1241,8 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     mark?.check(); // once is enough: every picture has been read by now
     while (!ended || mix?.done === false || (sides !== null && job.waits)) await pump.settle();
     if (enc !== null) {
-      await Promise.race([enc.flush(), aborted]).catch((error) => {
+      watch?.flushing(enc.encodeQueueSize, now());
+      await Promise.race([enc.flush(), aborted, stalled]).catch((error) => {
         throw signal?.aborted ? signal.reason : (pump.failure ?? browserError('encode', error));
       });
       await pump.settle();
@@ -1214,6 +1273,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
       memoryBytes: Math.max(peak, ff.memoryBytes), ...madeBy(inputs, encoder), lengthUs: total,
     };
   } finally {
+    if (stallTimer !== null) clearInterval(stallTimer);
     signal?.removeEventListener('abort', abort);
     pump.close();
     if (enc !== null && enc.state !== 'closed') enc.close();

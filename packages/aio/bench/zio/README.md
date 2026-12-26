@@ -15,13 +15,18 @@ python3 table.py run.log                             # all rows, as bench.py pri
 ```
 
 To compare versions of `aio`, name more of them, each with a Pion toolchain of its own if it needs one (a directory or
-a commit of Pion). Each becomes two rows, `NAME-st` (one core) and `NAME-mt` (all cores):
+a commit of Pion). Each becomes two rows, `NAME-st` (one core) and `NAME-mt` (all cores). A name must not begin with
+another runtime's and a dash, as `zio-` or `go-` do: `table.py` tells by that whose row it is.
 
 ```sh
 ./build.sh tree old=/some/packages/aio new=/other/packages/aio@/some/pion-toolchain
+python3 suite.py tree run.log --rows '^(old|new|zio|go)(-|$)'   # only these rows, which takes less time
+python3 table.py run.log --compact old,new --others zio,go      # side by side, and how much faster new is
 ```
 
-`table.py` takes the logs of several machines at once. A cell is then the median of their medians.
+`table.py` takes the logs of several machines at once. A cell is then the median of their medians, but how much faster
+one is than another is worked out within each machine first. So compare versions in one run, not with a table of
+another day: GitHub gives you other processors each time.
 
 ## What is the same, and what is not
 

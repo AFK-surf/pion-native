@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """The tables, from the logs of suite.py: one log for each machine (the log of a GitHub job will do).
 
-    table.py LOG... [--compact NAME] [--against NAME] [--name OLD=NEW] [--only REGEX] [--zh]
+    table.py LOG... [--compact NAME[,NAME...] [--others LIST]] [--against NAME] [--name OLD=NEW] [--only REGEX] [--zh]
 
 A cell is the median of the machines' medians, ± the median of their standard deviations over the rounds, as bench.py
 computes them. "Faster than" is worked out within each machine first; then the median of the machines is taken.
-With --compact each other runtime has one column, the best of its rows. NAME is always the one in the logs, also with
+With --compact each other runtime has one column, the best of its rows. Of several NAMEs, versions of `aio` in the order
+of their age, the last one is the one that is compared, with the first too. NAME is always the one in the logs, also with
 --name. `threaded`, the threads of Zig's own library, stands only in the full tables.
 """
 import argparse, json, re, statistics as st, sys
@@ -15,7 +16,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("logs", nargs="+")
 ap.add_argument("--zh", action="store_true", help="in Chinese")
 ap.add_argument("--name", action="append", default=[], help="OLD=NEW: rows OLD-st, OLD-mt are shown as NEW-st, NEW-mt")
-ap.add_argument("--compact", default="", help="NAME: only one table, a line for each case, NAME beside the best row of each other runtime")
+ap.add_argument("--compact", default="", help="NAME[,NAME...]: only one table, a line for each case, NAME beside the best row of each other runtime")
+ap.add_argument("--others", default="zio,zio-main,tokio,go,asio,photon", help="the other runtimes that --compact shows")
 ap.add_argument("--only", default="", help="regular expression: rows to show")
 ap.add_argument("--against", default="", help="NAME: a second table, NAME-st and NAME-mt against the best of each other runtime")
 a = ap.parse_args()
@@ -72,7 +74,7 @@ def table(title, b, modes):
     print(f"\n**{title}**\n\n| | " + " | ".join(cs) + " |\n|" + "---|" * (len(cs) + 1))
     for e in es: print(f"| {shown(e)} | " + " | ".join(show(b, c, cell((b, c, e))) for c in cs) + " |")
 
-FAMILIES = ["zio", "zio-main", "tokio", "go", "asio", "photon"]
+OTHERS = [f for f in a.others.split(",") if f]
 def rivals(b, m, f): # the rows of one runtime that NAME-m is compared with: in the network ones those that exist without a mode too
     return [e for (bb, e), mode in order.items() if bb == b and family(e) == f and
             (mode == m if mode != "net" else (e.endswith("-" + m) if f.startswith("zio") else m == "mt" or f == "photon"))]
@@ -88,18 +90,27 @@ def trouble():
     if wrong: print("\nWRONG CHECKSUMS:", wrong)
     if failed: print("\nno result:", {f"{b} {c} {e}": n for (b, c, e), n in failed.items()})
 if a.compact:
-    print("| | | " + " | ".join([shown(a.compact + "-x")[:-2]] + FAMILIES) + (" | 比 zio | 比最快的 |" if a.zh else " | to zio | to the fastest |"))
-    print("|" + "---|" * (len(FAMILIES) + 5))
+    ours = a.compact.split(",")
+    for n in ours:
+        if not any(e in (n + "-st", n + "-mt") for _, e in order): sys.exit(f"no {n}-st or {n}-mt in the logs, only " + ", ".join(sorted({e for _, e in order})))
+    title = lambda n: shown(n + "-x")[:-2]
+    def lines(b, c, m): # what the last of ours is compared with
+        if len(ours) > 1: yield title(ours[0]), [f"{ours[0]}-{m}"]
+        if "zio" in OTHERS: yield "zio", rivals(b, m, "zio")
+        if OTHERS not in ([], ["zio"]): yield ("最快的" if a.zh else "the fastest"), [e for f in OTHERS for e in rivals(b, m, f)]
+    to = lambda n: "to " + n if not a.zh else "比 " + n if n.isascii() else "比" + n
+    heads = [title(n) for n in ours] + OTHERS + [to(n) for n, _ in lines("", "", "")]
+    print("| | | " + " | ".join(heads) + " |\n|" + "---|" * (len(heads) + 2))
     for b, c in CASES:
         for m in ("st", "mt"):
-            us = f"{a.compact}-{m}"
-            if cell((b, c, us)) is None: continue
-            row = [show(b, c, cell((b, c, us)))]
-            for f in FAMILIES:
+            keys = [(b, c, f"{n}-{m}") for n in ours]
+            if not any(map(cell, keys)): continue
+            row = [show(b, c, cell(k)) if k in data else "—" for k in keys]
+            for f in OTHERS:
                 cs = [x for x in (cell((b, c, e)) for e in rivals(b, m, f)) if x]
                 row.append(show(b, c, (max if b in ("tcp", "http") else min)(cs)) if cs else "—")
-            for es in (rivals(b, m, "zio"), [e for f in FAMILIES for e in rivals(b, m, f)]):
-                r = ratio(b, c, us, es)
+            for _, es in lines(b, c, m):
+                r = ratio(b, c, keys[-1][2], es)
                 row.append("—" if r is None else f"{r:.2f}")
             print(f"| {c} | {({'st': '单核', 'mt': '多核'} if a.zh else {'st': 'one core', 'mt': 'all cores'})[m]} | " + " | ".join(row) + " |")
     trouble()

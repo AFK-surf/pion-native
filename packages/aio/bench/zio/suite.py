@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the bench.py of zio-benchmarks, unchanged, with more rows, and writes every single result to a log.
 
-    suite.py TREE LOG [--bench sleep,queue_ping_pong,worker_pool,tcp,http] [--rounds 9] [--minutes 0]
+    suite.py TREE LOG [--bench sleep,queue_ping_pong,worker_pool,tcp,http] [--rounds 9] [--minutes 0] [--rows REGEX]
 
 TREE is what build.sh makes: bench.py and the programs where it looks for them, `pion/NAME/` for each `aio` that is
 measured (rows NAME-st and NAME-mt) and `zio/NAME/` for each further zio. A cell that needs more than SLOW ms is run
@@ -19,6 +19,7 @@ ap.add_argument("--bench", default="sleep,queue_ping_pong,worker_pool,tcp,http")
 ap.add_argument("--rounds", type=int, default=9)
 ap.add_argument("--minutes", type=float, default=0, help="begin no further round after that long")
 ap.add_argument("--net", default="", help="only these of pion/ in tcp and http (default: all)")
+ap.add_argument("--rows", default="", help="regular expression: only the rows whose names have it")
 args = ap.parse_args()
 tree = os.path.abspath(args.tree)
 spec = importlib.util.spec_from_file_location("bench", os.path.join(tree, "bench.py"))
@@ -65,6 +66,10 @@ for n in names("pion"):
         for m in ("st", "mt"):
             bench._TCP_SERVERS += [E(f"{n}-{m}", "mt", [f"{p}/tcp_server", f"--{m}"])]
             bench._HTTP_SERVERS += [E(f"{n}-{m}", "mt", [f"{p}/tcp_server", f"--{m}", "--mode=http"])]
+
+if args.rows:
+    for rows in (bench._SLEEP_ENGINES, bench._PING_PONG_ENGINES, bench._WORKER_POOL_ENGINES, bench._TCP_SERVERS, bench._HTTP_SERVERS):
+        rows[:] = [e for e in rows if re.search(args.rows, e.label)]
 
 # --- every result to the log
 now = {}

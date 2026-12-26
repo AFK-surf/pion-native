@@ -47,6 +47,9 @@ static void timer_off(sched *s, fiber *f) {
   }
   f->lim.until = 0;
 }
+/* So many of those whose time is over go on now, when the kernel told of `told`: what that left of the turn, at least a quarter.
+ * All at once they would stay in step from then on, and what is new would wait each time until the last of them has stopped. */
+static int timer_turn(int32_t told) { return told < TURN - TURN / 4 ? TURN - told : TURN / 4; }
 /* How long the thread may sleep, which wants to for `wait` at most: never a year at once, since the kernel adds that to the
  * time it is and gets below 0; who asked asks again. */
 static int64_t timer_wait(const sched *s, int64_t wait) {

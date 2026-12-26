@@ -4,6 +4,7 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #endif
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
@@ -747,6 +748,42 @@ static void test_fiber_fair(int64_t io, int hot) {
   pion_aio_close(io, l);
   CHECK(atomic_load(&g_before) <= 6 * hot);
 }
+/* Many whose time is over at once, and one for whom something comes as the first of them goes on: how often they go first. */
+static int g_there;
+static void rises(fjob *j) {
+  char x = 'x';
+  if (!j->nth) {
+    IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
+    atomic_store(&g_before, atomic_load(&g_eaten));
+    return;
+  }
+  IS(pion_aio_sleep(j->io, 5), 0);
+  if (!atomic_fetch_add(&g_eaten, 1)) {
+    CHECK(put(g_peer, "x", 1) == 1);
+    CHECK(poll(&(struct pollfd){.fd = g_there, .events = POLLIN}, 1, 20000) == 1); /* macOS brings it a little later */
+  }
+  IS(pion_aio_send(j->io, j->a, &x, 1, 20000), 0); /* as an answer: over at once, and yet the ring tells of it like of any other */
+  atomic_fetch_add(&g_eaten, 1);
+}
+static void test_fiber_fair_times(int64_t io) {
+  enum { MANY = 300 };
+  static fjob j[MANY + 1];
+  static int raw[MANY + 1];
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  for (int i = 0; i <= MANY; i++) j[i] = (fjob){.f = rises, .io = io, .a = pair(io, l, &raw[i]), .nth = i};
+  g_peer = raw[0];
+  g_there = pion_aio_test_fd(j[0].a);
+  atomic_store(&g_eaten, 0);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i <= MANY; i++) fgo(&j[i]);
+  IS(pion_aio_sleep(io, 1), 0);
+  usleep(20000); /* they all sleep, and nobody has a turn until the last one's time is over */
+  pion_aio_group_exit();
+  if (getenv("SHOW")) fprintf(stderr, "%d at once: %d before\n", MANY, atomic_load(&g_before));
+  for (int i = 0; i <= MANY; i++) { pion_aio_close(io, j[i].a); hang_up(raw[i]); }
+  pion_aio_close(io, l);
+  CHECK(atomic_load(&g_before) <= MANY / 2);
+}
 /* What a tool keeps for a stack goes with it: AddressSanitizer has some 2 MB for each (`detect_stack_use_after_return`). */
 #ifdef __SANITIZE_ADDRESS__
 const char *__asan_default_options(void);
@@ -1247,6 +1284,7 @@ static void test_fibers(void) {
   test_fiber_left(io);
   test_fiber_fair(io, 100);
   test_fiber_fair(io, 300);
+  test_fiber_fair_times(io);
   test_fiber_late(io);
   test_fiber_channels(io);
   test_fiber_crowd(io);

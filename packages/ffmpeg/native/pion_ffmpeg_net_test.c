@@ -96,9 +96,9 @@ static pair_t pair(const char *a, const char *b) {
     return p;
 }
 
-// `input`: its format, then names and values of options, with a `|` between any two.
-static int64_t open_as(const char *input, const char *url, const char *protocols, const char *options, int timeout_ms, int64_t cancel) {
-    int64_t cfg[PION_FFMPEG_RCFG_CELLS + 32] = {1, 1, 0, 0, 0, 0, 1};
+// `kinds`: 1 = pictures, 2 = sound, 3 = both. `input`: its format, then names and values of options, with a `|` between any two.
+static int64_t open_kinds(int kinds, const char *input, const char *url, const char *protocols, const char *options, int timeout_ms, int64_t cancel) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS + 32] = {kinds & 1, kinds >> 1, 0, 0, 0, 0, 1};
     if (input != NULL) {
         char *text = (char *)(cfg + PION_FFMPEG_RCFG_CELLS);
         snprintf(text, 32 * sizeof(*cfg), "%s", input);
@@ -109,6 +109,10 @@ static int64_t open_as(const char *input, const char *url, const char *protocols
     }
     pair_t p = pair(protocols, options);
     return pion_ffmpeg_reader_open_url(url, (int64_t)strlen(url), p.text, p.len, timeout_ms, cancel, cfg);
+}
+
+static int64_t open_as(const char *input, const char *url, const char *protocols, const char *options, int timeout_ms, int64_t cancel) {
+    return open_kinds(3, input, url, protocols, options, timeout_ms, cancel);
 }
 
 static int64_t open_url(const char *url, const char *protocols, const char *options, int timeout_ms, int64_t cancel) {
@@ -200,6 +204,7 @@ static int64_t g_film_len;
 static uint8_t *g_flv; // the same film as FLV; NULL where this build cannot write one
 static int64_t g_flv_len;
 static atomic_int g_came, g_stop; // how many clients came; the end of the test
+static atomic_int g_strays;       // whether `/strays` leads away by now
 
 static int listen_at(int *port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -401,13 +406,15 @@ static void *serve(void *arg) {
         // From 6.0 to 9.0 FFmpeg takes any scheme it is led to for HTTP: these two do lead to a film then.
         char disk[64], other[64];
         snprintf(disk, sizeof(disk), "file://127.0.0.1:%d/film.ts", g_port);
-        snprintf(other, sizeof(other), "udp://127.0.0.1:%d/film.ts", g_port);
+        int strays = strcmp(path, "/strays") == 0;
+        snprintf(other, sizeof(other), "udp://127.0.0.1:%d/%s", g_port, strays ? "rest" : "film.ts");
         const char *to = strcmp(path, "/file") == 0      ? disk
                          : strcmp(path, "/disk") == 0    ? "file:///etc/passwd"
                          : strcmp(path, "/again") == 0   ? "/film.ts"
                          : strcmp(path, "/secure") == 0  ? "https://127.0.0.1:1/"
                          : strcmp(path, "/other") == 0   ? other
-                                                         : NULL;
+                         : strays && atomic_load(&g_strays) ? other
+                                                            : NULL;
         const char *list = strcmp(path, "/list.m3u8") == 0      ? "film.ts"
                            : strcmp(path, "/file.m3u8") == 0    ? "file:///etc/passwd"
                            : strcmp(path, "/secure.m3u8") == 0  ? "https://127.0.0.1:1/film.ts"
@@ -429,8 +436,8 @@ static void *serve(void *arg) {
             while (!atomic_load(&g_stop) && send_all(c.fd, chunk, (int64_t)sizeof(chunk)) == 0) {
                 sleep_ms(5);
             }
-        } else if (strcmp(path, "/later") == 0) { // a film that is under way
-            from = g_film_len / 188 * 2 / 5 * 188;
+        } else if (strcmp(path, "/later") == 0 || strcmp(path, "/rest") == 0) { // a film that is under way; what `/strays` did not give
+            from = path[1] == 'r' ? g_film_len * 3 / 5 : g_film_len / 188 * 2 / 5 * 188;
             snprintf(a, sizeof(a), "HTTP/1.1 200 OK\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n", (long long)(g_film_len - from));
             if (say(c.fd, a) == 0) {
                 send_all(c.fd, g_film + from, g_film_len - from);
@@ -480,13 +487,16 @@ static void *serve(void *arg) {
         } else {
             int64_t len = g_film_len - from, some = len;
             int half = strcmp(path, "/half") == 0, stall = strcmp(path, "/stall") == 0;
-            if (half || stall) {
+            if (half || stall || strays) {
                 some = len * 3 / 5;
             }
             snprintf(a, sizeof(a), "HTTP/1.1 %s\r\nContent-Type: video/mp2t\r\nAccept-Ranges: bytes\r\nContent-Length: %lld\r\nContent-Range: bytes %lld-%lld/%lld\r\nConnection: close\r\n\r\n",
                      range == NULL ? "200 OK" : "206 Partial Content", (long long)len, (long long)from, (long long)g_film_len - 1, (long long)g_film_len);
             if (say(c.fd, a) == 0 && send_all(c.fd, g_film + from, some) == 0 && stall) {
                 hang(c.fd);
+            }
+            while (strays && !atomic_load(&g_strays) && !atomic_load(&g_stop)) {
+                sleep_ms(2);
             }
         }
     }
@@ -677,6 +687,34 @@ static void test_refused(void) {
         unlink(p);
     }
     EQ(open_url(url("http", "film.ts"), "http,tcp,file", "", 10000, 0), PION_FFMPEG_E_BAD_ARG); // no server gets at files
+}
+
+// A connection that breaks is made anew, and only then the server leads away: with what comes from there a reader finishes a
+// picture or a block of sound, which it has to keep from the caller, and to free.
+static void test_strays(void) {
+    for (int kind = 1; kind <= 2; kind++) {
+        atomic_store(&g_strays, 0);
+        // It only goes forward, and is not looked at for long: opening has to be over before the connection breaks.
+        int64_t r = open_kinds(kind, "mpegts|probesize|20000", url("http", "strays"), "",
+                               "seekable=0\nreconnect=1\nreconnect_streamed=1\nreconnect_delay_max=0\n", 10000, 0);
+        OPEN(r);
+        atomic_store(&g_strays, 1);
+        int came = 0;
+        for (int again = 0; again < 4;) {
+            uint8_t *out = NULL;
+            int64_t n = pion_ffmpeg_reader_next(r, &out, (int64_t[9]){0});
+            CHECK(n != 0 && (n > 0) == (out != NULL));
+            if (n < 0 && avformat_version() >= AV_VERSION_INT(60, 0, 100)) { // before that FFmpeg does not go there
+                refuse(n, PION_FFMPEG_E_NET_NOT_ALLOWED, "\"udp\"");
+            }
+            CHECK(again == 0 || n < 0);
+            came += n > 0;
+            again += n < 0;
+            pion_ffmpeg_free(out);
+        }
+        CHECK(came > 0);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+    }
 }
 
 static void test_named(void) {
@@ -2744,6 +2782,7 @@ int main(void) {
     RUN(test_named);
     RUN(test_reads);
     RUN(test_refused);
+    RUN(test_strays);
     RUN(test_bad_servers);
     RUN(test_ends_waiting);
     RUN(test_gone);

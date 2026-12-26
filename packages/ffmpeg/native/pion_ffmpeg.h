@@ -331,7 +331,7 @@ int64_t pion_ffmpeg_captions(const char *path, int64_t path_len, const uint8_t *
 
 // Decodes the next frame of the selected streams. Returns its length in bytes with `*out` (free it
 // with pion_ffmpeg_free) and info[9]: kind, pts (us), duration (us, 0 = unknown), width, height,
-// sample rate, channels, samples per channel, stream; 0 at the end; or a negative status.
+// sample rate, channels, samples per channel, stream; 0 at the end; or a negative status. `*out` is NULL with both of these.
 int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info);
 
 // The same, but a picture is still on its way: `*out` goes to pion_ffmpeg_reader_picture, exactly once, also after the reader

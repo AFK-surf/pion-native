@@ -4923,9 +4923,17 @@ int64_t pion_ffmpeg_reader_next_late(int64_t h, uint8_t **out, int64_t *info) {
         ((late_t *)*out)->owner = h;
     }
     NET_LOOK(r);
-    n = NET_LEAVE(r, n);
+    int64_t st = NET_LEAVE(r, n);
     release(s);
-    return n;
+    if (n > 0 && st < 0) { // out of a place where this reader may not read
+        if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+            late_free((late_t *)*out);
+        } else {
+            free(*out);
+        }
+        *out = NULL;
+    }
+    return st;
 }
 
 int32_t pion_ffmpeg_reader_picture(int64_t h, uint8_t *picture, uint8_t *to, int64_t len) {

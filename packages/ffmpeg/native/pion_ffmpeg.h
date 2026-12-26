@@ -141,6 +141,18 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap);
 // 1 when this FFmpeg build has the encoder / decoder of that name (NUL-terminated at `len`).
 int32_t pion_ffmpeg_has_codec(const char *name, int64_t len, int32_t encoder);
 
+// Capability lists: each writes sorted, deduplicated NUL-terminated UTF-8 names into `*out`
+// (free it with pion_ffmpeg_free) and returns the length in bytes (0 with NULL when empty, < 0 on error).
+#define PION_FFMPEG_LIST_DEMUXERS        1
+#define PION_FFMPEG_LIST_MUXERS          2
+#define PION_FFMPEG_LIST_FILTERS         3
+#define PION_FFMPEG_LIST_PIXEL_FORMATS   4
+#define PION_FFMPEG_LIST_SAMPLE_FORMATS  5
+#define PION_FFMPEG_LIST_CHANNEL_LAYOUTS 6
+#define PION_FFMPEG_LIST_HWACCELS        7
+
+int64_t pion_ffmpeg_list(int32_t kind, uint8_t **out);
+
 // Loads OpenH264 from an absolute path, for an FFmpeg whose `libopenh264` encoder looks for it among the
 // loaded libraries (bundled/), and proves that the encoder opens. It stays loaded. AVERROR_INVALIDDATA: the file
 // itself is no OpenH264 2.7. EEXIST: the process already has another OpenH264, which the encoder would go on using.

@@ -1,0 +1,62 @@
+fn check_sorted_unique(items : Array[String]) -> Bool {
+  let mut i = 1
+  while i < items.length() {
+    if items[i - 1] >= items[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+test "capability lists: demuxers, muxers, filters, formats, layouts, hwaccels" {
+  let d = demuxers()
+  assert(d.length() > 10)
+  assert(check_sorted_unique(d))
+  assert(d.contains("mp4"))
+  assert(d.contains("matroska"))
+  assert(d.contains("wav"))
+  assert(!d.contains("avisynth"))
+  assert(!d.contains("vapoursynth"))
+  assert(!d.contains("rtsp"))
+
+  let m = muxers()
+  assert(m.length() > 10)
+  assert(check_sorted_unique(m))
+  assert(m.contains("mp4"))
+  assert(m.contains("matroska"))
+  assert(m.contains("wav"))
+  assert(m.contains("null"))
+  assert(!m.contains("fifo"))
+
+  let f = filters()
+  assert(f.length() > 10)
+  assert(check_sorted_unique(f))
+  assert(f.contains("scale"))
+  assert(f.contains("volume"))
+  assert(!f.contains("buffer"))
+  assert(!f.contains("buffersink"))
+
+  let p = pixel_formats()
+  assert(p.length() > 10)
+  assert(check_sorted_unique(p))
+  assert(p.contains("yuv420p"))
+  assert(p.contains("rgba"))
+
+  let s = sample_formats()
+  assert(s.length() >= 10)
+  assert(check_sorted_unique(s))
+  assert(s.contains("s16"))
+  assert(s.contains("flt"))
+  assert(s.contains("fltp"))
+
+  let l = channel_layouts()
+  assert(l.length() >= 10)
+  assert(check_sorted_unique(l))
+  assert(l.contains("mono"))
+  assert(l.contains("stereo"))
+  assert(l.contains("5.1"))
+
+  let h = hwaccels()
+  assert(check_sorted_unique(h))
+}

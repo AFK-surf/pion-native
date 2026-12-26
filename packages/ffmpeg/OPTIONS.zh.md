@@ -170,7 +170,7 @@
 | 选项 | 干什么 | 我们怎么写 | 状态 |
 | --- | --- | --- | --- |
 | `-hwaccel` | 用显卡解码 | 只有 `Reader` 可以，写 [`ReadOptions`](API.md#readoptions) 的 `hardware: ffmpeg::Hardware::Auto`；`transcode` 只用处理器解码 | 还不能（值得做） |
-| `-hwaccels` | 列出这份 FFmpeg 认识哪几种 | 没有清单；[`Reader::uses_hardware`](API.md#readeruses_hardware) 说有没有用上 | 还不能（值得做） |
+| `-hwaccels` | 列出这份 FFmpeg 认识哪几种 | `ffmpeg::hwaccels()` | 能，比过 |
 | `-hwaccel_device` | 用哪张显卡解码 | 用系统排第一的那张 | 还不能（先不做） |
 | `-hwaccel_output_format` | 画面留在显存里 | 只有 `Reader` 在 macOS 和 iOS 上可以，给要显示画面的程序用：[`ReadOptions`](API.md#readoptions) 的 `surfaces` 加 [`Reader::read_decoded`](API.md#readerread_decoded)。别的时候每一帧都会取回内存 | 还不能（值得做） |
 | `-init_hw_device` | 打开一张显卡，给解码、滤镜和编码一起用 | 各自打开排第一的那张；滤镜不能在显卡上跑 | 还不能（值得做） |
@@ -260,13 +260,13 @@
 | `-codecs` | 两样都列 | 同 `-encoders` 和 `-decoders` | 能，比过 |
 | `-bsfs` | 列出改数据包的滤镜 | 按名字问：`ffmpeg::has_bsf("h264_metadata")` | 能，比过 |
 | `-protocols` | 列出能用的网络协议 | 按名字问：`ffmpeg::has_protocol("https")` | 能，比过 |
-| `-formats` | 列出封装格式 | 没有清单；缺哪种会报错说清楚，那时还什么都没写 | 还不能（值得做） |
-| `-muxers` | 能写哪些 | 同 `-formats` | 还不能（值得做） |
-| `-demuxers` | 能读哪些 | 同 `-formats` | 还不能（值得做） |
-| `-filters` | 列出滤镜 | 同 `-formats` | 还不能（值得做） |
-| `-pix_fmts` | 列出像素格式 | 同 `-formats` | 还不能（值得做） |
-| `-sample_fmts` | 列出采样格式 | 同 `-formats` | 还不能（值得做） |
-| `-layouts` | 列出声道布局 | 同 `-formats` | 还不能（值得做） |
+| `-formats` | 列出封装格式 | `ffmpeg::demuxers()` 和 `ffmpeg::muxers()` | 能，比过 |
+| `-muxers` | 能写哪些 | `ffmpeg::muxers()` | 能，比过 |
+| `-demuxers` | 能读哪些 | `ffmpeg::demuxers()` | 能，比过 |
+| `-filters` | 列出滤镜 | `ffmpeg::filters()` | 能，比过 |
+| `-pix_fmts` | 列出像素格式 | `ffmpeg::pixel_formats()` | 能，比过 |
+| `-sample_fmts` | 列出采样格式 | `ffmpeg::sample_formats()` | 能，比过 |
+| `-layouts` | 列出声道布局 | `ffmpeg::channel_layouts()` | 能，比过 |
 | `-dispositions` | 列出 `-disposition` 能用的标记 | 写在 [`Remuxer::create`](API.md#remuxercreate) 的说明里 | 还不能（先不做） |
 | `-colors` | 列出滤镜能用的颜色名 | 颜色可以写成数字：`color=0x336699` | 还不能（先不做） |
 | `-devices` | 列出能从哪几类设备录 | 摄像头、话筒和屏幕：[`ffmpeg_devices`](../ffmpeg_devices/README.zh.md) | 能 |
@@ -316,7 +316,7 @@
 | `-show_program_version` | 是哪个版本 | `ffmpeg::version()` | 能，比过 |
 | `-show_library_versions` | 各个库的版本 | 都出自同一份；`ffmpeg::version()` 就是它 | 能，比过 |
 | `-show_versions` | 两样都要 | `ffmpeg::version()` | 能，比过 |
-| `-show_pixel_formats` | 列出像素格式 | 同 `-pix_fmts` | 还不能（值得做） |
+| `-show_pixel_formats` | 列出像素格式 | `ffmpeg::pixel_formats()` | 能，比过 |
 | `-show_log` | 解码器说的话，连同说的是哪一帧 | [`set_log_level`](API.md#set_log_level) 能打印出来，但不说是哪一帧 | 还不能（先不做） |
 | `-show_private_data` | 个别编码才有的字段（默认开） | 有哪些字段见 [`StreamInfo`](API.md#streaminfo) | 用不着 |
 | `-private` | 同上 | 同 `-show_private_data` | 用不着 |

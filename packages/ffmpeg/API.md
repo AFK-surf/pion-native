@@ -93,6 +93,9 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - Types: [`Remuxed`](#remuxed)
   - Functions: [`remux_keep_cut`](#remux_keep_cut)
 
+- **[list](#list)**
+  - Functions: [`demuxers`](#demuxers), [`muxers`](#muxers), [`filters`](#filters), [`pixel_formats`](#pixel_formats), [`sample_formats`](#sample_formats), [`channel_layouts`](#channel_layouts), [`hwaccels`](#hwaccels)
+
 - **[live](#live)**
   - Types: [`CopyTo`](#copyto)
   - `Remuxer`: [`create_outlet`](#remuxercreate_outlet), [`open_url`](#remuxeropen_url), [`stop`](#remuxerstop)
@@ -3311,6 +3314,64 @@ pub fn remux_keep_cut(
 `remux` for files that may break off, to save what can be read of them: each input is copied up to its last whole packet and the new file is finished as ever. `cut` says whether something is missing. Fails with `COPY_EMPTY` when there is nothing to save.
 
 An MP4 or MOV has its index at the end as a rule. One that lost it cannot be opened, and nothing of it can be saved here.
+
+## list
+
+### `demuxers`
+
+```pion
+pub fn demuxers() -> Array[String]
+```
+
+Container formats that this FFmpeg build and package can read (`-demuxers`), sorted by name. Excludes capture devices and formats blocked by the bridge (such as `avisynth` and `vapoursynth`).
+
+### `muxers`
+
+```pion
+pub fn muxers() -> Array[String]
+```
+
+Container formats that this FFmpeg build and package can write (`-muxers`), sorted by name. Excludes output devices and formats blocked by the bridge (such as `fifo`).
+
+### `filters`
+
+```pion
+pub fn filters() -> Array[String]
+```
+
+Filter names allowed by this package and present in the linked FFmpeg build (`-filters`), sorted by name. Includes file-reading filters (`ass`, `subtitles`, `lut3d`, `movie`, ...) that require `files`.
+
+### `pixel_formats`
+
+```pion
+pub fn pixel_formats() -> Array[String]
+```
+
+Pixel format names known to this FFmpeg build (`-pix_fmts`, `-show_pixel_formats`), sorted by name.
+
+### `sample_formats`
+
+```pion
+pub fn sample_formats() -> Array[String]
+```
+
+Audio sample format names known to this FFmpeg build (`-sample_fmts`), sorted by name.
+
+### `channel_layouts`
+
+```pion
+pub fn channel_layouts() -> Array[String]
+```
+
+Standard channel layout names known to this FFmpeg build (`-layouts`), sorted by name.
+
+### `hwaccels`
+
+```pion
+pub fn hwaccels() -> Array[String]
+```
+
+Hardware acceleration kinds known to this FFmpeg build (`-hwaccels`), sorted by name.
 
 ## live
 

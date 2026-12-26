@@ -206,7 +206,7 @@ static void test_keyframes(void) {
     } ENCS[] = {
         {"mpeg2video", "matroska", "g=250\nsc_threshold=1000000000\n", 1, 0},
         {"libx264", "mp4", "g=250\npreset=ultrafast\nsc_threshold=0\n", 1, 0},
-        {"libx265", "mp4", "g=250\npreset=ultrafast\n", 0, 0},
+        {"libx265", "mp4", "g=250\npreset=ultrafast\nx265-params=pools=none:frame-threads=1:log-level=none\n", 0, 0},
         {"libopenh264", "mp4", "g=250\n", 0, 0},
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 0, 0)
         {"libsvtav1", "matroska", "g=250\npreset=8\n", 0, 0},
@@ -321,7 +321,7 @@ static void test_keyframes(void) {
         int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, 0, 0, 0, 1, 0, 1, 0, 0, 0};
         static const int64_t cells[PION_FFMPEG_MCFG_CELLS];
         const char maps[] = "\0";
-        const char names[] = "mp4\0\0libx265\0\0preset=ultrafast\nforced-idr=0\n";
+        const char names[] = "mp4\0\0libx265\0\0preset=ultrafast\nforced-idr=0\nx265-params=pools=none:frame-threads=1:log-level=none\n";
         EQ(pion_ffmpeg_transcode_output(x, t, p3, (int64_t)strlen(p3), 0, names, (int64_t)sizeof(names), cfg, maps,
                                         (int64_t)sizeof(maps), NULL, 0, cells, NULL, 0, 0),
            0);

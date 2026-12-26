@@ -70,33 +70,33 @@ static int kf_encoder_supported(const AVCodec *codec) {
         // libavcodec/libsvtav1.c added AV_PICTURE_TYPE_I -> EB_AV1_KEY_PICTURE in FFmpeg 6.0.
         "libsvtav1",
 #endif
-        "libaom-av1",        // libavcodec/libaomenc.c: aom_encode -> AOM_EFLAG_FORCE_KF
-        "libvpx",            // libavcodec/libvpxenc.c: vpx_encode -> VPX_EFLAG_FORCE_KF
-        "libvpx-vp9",        // libavcodec/libvpxenc.c: vpx_encode -> VPX_EFLAG_FORCE_KF
-        "libxvid",           // libavcodec/libxvid.c: xvid_encode_frame -> XVID_TYPE_IVOP
-        // libavcodec/mpegvideo_enc.c: select_input_picture checks pict_type == AV_PICTURE_TYPE_I
+        "libaom-av1",        // libavcodec/libaomenc.c
+        "libvpx",            // libavcodec/libvpxenc.c
+        "libvpx-vp9",        // libavcodec/libvpxenc.c
+        "libxvid",           // libavcodec/libxvid.c
+        // libavcodec/mpegvideo_enc.c
         "mpeg4", "mpeg2video", "mpeg1video", "h263", "h263p", "flv", "msmpeg4v2", "msmpeg4", "wmv1", "wmv2", "h261",
         "rv10", "rv20",
         // Hardware encoders:
-        "h264_videotoolbox", // libavcodec/videotoolboxenc.c: create_frame_properties -> kVTEncodeFrameOptionKey_ForceKeyFrame
-        "hevc_videotoolbox", // libavcodec/videotoolboxenc.c: create_frame_properties -> kVTEncodeFrameOptionKey_ForceKeyFrame
-        "h264_nvenc",        // libavcodec/nvenc.c: ff_nvenc_encode_frame -> NV_ENC_PIC_FLAG_FORCEIDR (+ forced-idr=1)
-        "hevc_nvenc",        // libavcodec/nvenc.c: ff_nvenc_encode_frame -> NV_ENC_PIC_FLAG_FORCEIDR (+ forced-idr=1)
-        "av1_nvenc",         // libavcodec/nvenc.c: ff_nvenc_encode_frame -> NV_ENC_PIC_FLAG_FORCEIDR (+ forced-idr=1)
-        "h264_mf",           // libavcodec/mfenc.c: mf_send_sample -> CODECAPI_AVEncVideoForceKeyFrame
-        "hevc_mf",           // libavcodec/mfenc.c: mf_send_sample -> CODECAPI_AVEncVideoForceKeyFrame
-        "av1_mf",            // libavcodec/mfenc.c: mf_send_sample -> CODECAPI_AVEncVideoForceKeyFrame
-        "h264_qsv",          // libavcodec/qsvenc.c: set_pict_type -> MFX_FRAMETYPE_IDR (+ forced_idr=1)
-        "hevc_qsv",          // libavcodec/qsvenc.c: set_pict_type -> MFX_FRAMETYPE_IDR (+ forced_idr=1)
-        "av1_qsv",           // libavcodec/qsvenc.c: set_pict_type -> MFX_FRAMETYPE_IDR (+ forced_idr=1)
-        "h264_amf",          // libavcodec/amfenc.c: ff_amf_receive_packet -> AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE (+ forced_idr=1)
-        "hevc_amf",          // libavcodec/amfenc.c: ff_amf_receive_packet -> AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE (+ forced_idr=1)
-        "av1_amf",           // libavcodec/amfenc.c: ff_amf_receive_packet -> AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE (+ forced_idr=1)
-        "h264_vaapi",        // libavcodec/vaapi_encode.c: vaapi_encode_send_frame -> AV_PICTURE_TYPE_I -> IDR
-        "hevc_vaapi",        // libavcodec/vaapi_encode.c: vaapi_encode_send_frame -> AV_PICTURE_TYPE_I -> IDR
-        "av1_vaapi",         // libavcodec/vaapi_encode.c: vaapi_encode_send_frame -> AV_PICTURE_TYPE_I -> keyframe
-        "vp8_vaapi",         // libavcodec/vaapi_encode.c: vaapi_encode_send_frame -> AV_PICTURE_TYPE_I -> keyframe
-        "vp9_vaapi",         // libavcodec/vaapi_encode.c: vaapi_encode_send_frame -> AV_PICTURE_TYPE_I -> keyframe
+        "h264_videotoolbox", // libavcodec/videotoolboxenc.c
+        "hevc_videotoolbox", // libavcodec/videotoolboxenc.c
+        "h264_nvenc",        // libavcodec/nvenc.c (+ forced-idr=1)
+        "hevc_nvenc",        // libavcodec/nvenc.c (+ forced-idr=1)
+        "av1_nvenc",         // libavcodec/nvenc.c (+ forced-idr=1)
+        "h264_mf",           // libavcodec/mfenc.c
+        "hevc_mf",           // libavcodec/mfenc.c
+        "av1_mf",            // libavcodec/mfenc.c
+        "h264_qsv",          // libavcodec/qsvenc.c (+ forced_idr=1)
+        "hevc_qsv",          // libavcodec/qsvenc.c (+ forced_idr=1)
+        "av1_qsv",           // libavcodec/qsvenc.c (+ forced_idr=1)
+        "h264_amf",          // libavcodec/amfenc.c (+ forced_idr=1)
+        "hevc_amf",          // libavcodec/amfenc.c (+ forced_idr=1)
+        "av1_amf",           // libavcodec/amfenc.c (+ forced_idr=1)
+        "h264_vaapi",        // libavcodec/hw_base_encode.c / vaapi_encode.c
+        "hevc_vaapi",        // libavcodec/hw_base_encode.c / vaapi_encode.c
+        "av1_vaapi",         // libavcodec/hw_base_encode.c / vaapi_encode.c
+        "vp8_vaapi",         // libavcodec/hw_base_encode.c / vaapi_encode.c
+        "vp9_vaapi",         // libavcodec/hw_base_encode.c / vaapi_encode.c
     };
     for (size_t i = 0; i < sizeof(KNOWN) / sizeof(KNOWN[0]); i++) {
         if (strcmp(codec->name, KNOWN[i]) == 0) {

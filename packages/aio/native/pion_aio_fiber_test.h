@@ -2646,6 +2646,50 @@ static void test_cores_pull(int64_t io) {
     else CHECK(changed < rounds / 10); /* they stay together */
   }
 }
+/* A task is over, and what its closure held waits as it goes, for a `Channel` or a `Mutex`. A task on another thread wakes it:
+ * it belongs to no `Io` any more that says where else it might go on, so it stays. */
+typedef struct { chan *in; lock *m; _Atomic int64_t *at; _Atomic int *last; } leaving;
+static void leaves_late(void *p) {
+  leaving *o = p;
+  int64_t at = this_thread(), v;
+  atomic_store(o->at, at);
+  if (o->in) IS(__wrap_pion_chan_recv(o->in, &v), 1);
+  else { __wrap_pion_mutex_lock(o->m); __wrap_pion_mutex_unlock(o->m); }
+  IS(this_thread(), at);
+}
+static void ends_as_last(void *p) {
+  _Atomic int *last = ((leaving *)p)->last;
+  while (!atomic_load(last)) {} /* or the one that started it would let go of the closure, and wait for itself */
+  pion_aio_task_end();
+}
+static void test_cores_let_go(int64_t io) {
+  chan *c = CHAN(1);
+  lock m = {.mu = PTHREAD_MUTEX_INITIALIZER};
+  int elsewhere = 0;
+  for (int round = 0; round < 200 && elsewhere < 20; round++) {
+    _Atomic int64_t at = 0;
+    _Atomic int last = 0;
+    leaving *o = pion_alloc(sizeof *o, 8, leaves_late);
+    *o = (leaving){.in = round & 1 ? c : NULL, .m = &m, .at = &at, .last = &last};
+    void *cell = o;
+    fjob before = {.f = ends_soon, .io = io};
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&before);
+    pion_aio_task_wait(before.id); /* behind one that waited the next one is given to a thread that has time */
+    if (!(round & 1)) __wrap_pion_mutex_lock(&m);
+    CHECK(pion_aio_task_start(io, (void *)(uintptr_t)ends_as_last, &cell, NULL, 0) > 0);
+    pion_rc_dec(o);
+    atomic_store(&last, 1);
+    for (int64_t end = now_us() + 100000; !atomic_load(&at) && now_us() < end;) {}
+    usleep(500); /* until it sleeps */
+    elsewhere += atomic_load(&at) && atomic_load(&at) != this_thread();
+    if (round & 1) IS(__wrap_pion_chan_send(c, 1), 1);
+    else __wrap_pion_mutex_unlock(&m);
+    pion_aio_group_exit();
+  }
+  CHECK(elsewhere >= 20);
+  pion_rc_dec(c);
+}
 /* `Mutex::set` waits for whoever has the lock, and may come back on another thread: it lets go of it there, and nothing keeps
  * its task where that is. */
 static void holds(fjob *j) {
@@ -2810,6 +2854,7 @@ static void test_cores(int32_t cores) {
   RUN(test_cores_move(io));
   RUN(test_cores_pull(io));
   RUN(test_cores_pull_canceled(io));
+  RUN(test_cores_let_go(io));
   RUN(test_cores_set(io));
   RUN(test_cores_apart(io));
   RUN(test_cores_crowd(io));

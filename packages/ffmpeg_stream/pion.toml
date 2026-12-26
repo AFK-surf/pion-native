@@ -1,6 +1,6 @@
 [package]
 name = "ffmpeg_stream"
-version = "0.3.1"
+version = "0.3.2"
 license = "MIT"
 description = "Plays HLS and DASH with packages/ffmpeg: the program fetches what it is asked for, so it decides which addresses may be used"
 

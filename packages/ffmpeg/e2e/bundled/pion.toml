@@ -27,4 +27,5 @@ rpaths = ["$ORIGIN"]
 search_paths = ["ffmpeg-libs/lib"]
 
 [link.dep.ffmpeg]
+prebuilt = "none"
 cc_flags = ["-Iffmpeg-libs/include"]

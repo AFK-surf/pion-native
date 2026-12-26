@@ -377,6 +377,25 @@ static int32_t tc_one(const char *from, int from_ms, int to_ms, tc_out_t o) {
     return st;
 }
 
+// The transcoder leaves what the caller says of the rate, though by itself it would take the encoder's quality.
+static void test_said_rate(void) {
+    if (!pion_ffmpeg_has_codec("h264_mf", 7, 1)) {
+        printf("skipped: h264_mf told how to keep its rate, none here\n");
+        return;
+    }
+    static const char *const SAID[] = {"", "rate_control=cbr"};
+    char from[512], to[512];
+    int64_t size[2];
+    noisy_film(at(from, "noisy.mkv"), "matroska", "ffv1", "", 0);
+    for (int i = 0; i < 2; i++) {
+        EQ(tc_one(from, 0, 0, (tc_out_t){.path = at(to, "said.mp4"), .video = "h264_mf", .video_options = SAID[i]}), 0);
+        size[i] = size_and_gone(to);
+    }
+    CHECK(unlink(from) == 0);
+    printf("h264_mf in the transcoder: %lld bytes when nothing is said, %lld with cbr\n", (long long)size[0], (long long)size[1]);
+    CHECK(size[1] < size[0]);
+}
+
 static int tc_files(void) {
     int n = 0;
 #if defined(_WIN32)

@@ -10,3 +10,7 @@ c_sources = ["native/io.c"]
 
 [link.macos]
 c_sources = ["native/io.c"]
+
+# The FFmpeg of the `ffmpeg` command it is compared with.
+[link.dep.ffmpeg]
+prebuilt = "none"

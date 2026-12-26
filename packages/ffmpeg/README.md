@@ -2,7 +2,7 @@
 
 [中文说明](README.zh.md) · [Every type and function](API.md)
 
-Audio and video files for Pion: see what is in a file, transcode, cut and join, filter, add subtitles, take pictures out, make a GIF. FFmpeg does the work, with the libraries that the system has.
+Audio and video files for Pion: see what is in a file, transcode, cut and join, filter, add subtitles, take pictures out, make a GIF. FFmpeg does the work, and it comes along: on Linux, macOS and Windows nobody has to install it, neither you nor who uses your program.
 
 - **Decode** to RGBA pictures (8 or 16 bits a colour) and PCM sound (16-bit integers or 32-bit floats), from any picture on.
 - **Filter** pictures and sound with FFmpeg's filters.
@@ -39,6 +39,7 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 | Encode and decode in hardware | `VideoConfig.encoder` (`h264_videotoolbox`, for one); `ReadOptions.hardware` |
 | A file of about a given size | Two passes: `measure`, then `transcode`; with a `Writer`: `Writer::measure` |
 | Play a film | [`ffmpeg_player`](../ffmpeg_player/README.md); sound alone, on a loudspeaker: [`audio_out`](../audio_out/README.md) |
+| What is said in it, as text or subtitles | [`whisper`](../whisper/README.md) |
 | Play HLS and DASH (films cut into small pieces, to be played over the network) | [`ffmpeg_stream`](../ffmpeg_stream) |
 | Write HLS or DASH into a local folder | `Writer::open` with the `format` `hls` or `dash` (encodes; `remux` cannot) |
 | Change the title, tags, chapters and cover | `metadata` of `remux`, `WriterConfig.metadata` for a new file |
@@ -65,7 +66,7 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 
 ## Start
 
-1. Install [Pion](https://github.com/AFK-surf/pion), then FFmpeg's libraries: `apt install libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`, or `brew install ffmpeg`. Windows and shipping your own: [Installing and licence](#installing-and-licence). A program that ships a `-text` build of [`bundled/`](bundled/README.md) ships it under LGPL 3.
+1. Install [Pion](https://github.com/AFK-surf/pion). FFmpeg needs no installing on Linux, macOS and Windows: the first build downloads it (9 to 12 MB) and puts its libraries beside your program ([when that does not come through](#when-the-download-does-not-come-through)). The system's FFmpeg instead, a smaller one, iOS and Android: [Installing and licence](#installing-and-licence).
 
 2. Make a project and add the package. It is not in the default index, so name this one:
 
@@ -105,11 +106,11 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 
 5. Run it: `pionc run . -- in.mov out.mp4`
 
-   Nothing has to be said: size, frame rate, depth of colour, HDR, channels, tags and chapters stay as they were, and recordings of phones are turned upright. It is `ffmpeg -i in.mov out.mp4`, and gives the same file.
+   Nothing has to be said: size, frame rate, depth of colour, HDR, channels, tags and chapters stay as they were, and recordings of phones are turned upright. It is `ffmpeg -i in.mov out.mp4`, but for the encoder of H.264: [what that means for quality and size](#h264-without-x264).
 
 ## Commands that you know
 
-What `ffmpeg` does on the command line, and what does the same here. Each pair gives the same pictures and sound, byte for byte ([how that is checked](e2e/transcode/compare.sh)):
+What `ffmpeg` does on the command line, and what does the same here. With [the system's FFmpeg](#the-systems-ffmpeg) each pair gives the same pictures and sound, byte for byte ([how that is checked](e2e/transcode/compare.sh)). With the FFmpeg that comes along it holds for all but H.264: `ffmpeg` most likely encodes that with x264, which is GPL and therefore not in there, so the same line gives a film that looks alike but [is not the same file](#h264-without-x264). The two lines below that name `libx264` need the system's.
 
 | To do this | The command | In Pion |
 | --- | --- | --- |
@@ -534,7 +535,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **Two passes**, for a file of a given size: `Writer::measure(stats, video)` takes all pictures once and writes only how hard they are to encode, to the file `stats`; then write the film with the same `video` and `measured: stats`. The encoder has to be named, and `bit_rate` given. One pass guesses, and in a test whose second half was the hard one `mpeg4` and `mpeg2video` missed the size by about 20 %, with two passes by 3 %. Where the quality matters and not the size, one pass with `crf` does as well in half the time. `libx264`, `libx265`, `libvpx`, `libvpx-vp9`, `libaom-av1`, `mpeg4`, `mpeg2video` and `mpeg1video` can do it; others are refused (`NO_PASSES`), hardware too. `libx264` and `libx265` put a second file beside `stats`, so use a folder of your own and remove it afterwards.
 - **AV1**: `encoder: "libsvtav1"`, with `options: [("crf", "35"), ("preset", "8")]` for one. The builds of [`bundled/`](bundled/README.md) called `full` and `slim-av1` have it, and most systems' FFmpeg. `slim` does not, and then the error is `NoCodec`, whose `message()` says which build to take. All of them decode AV1. At the same quality `preset` 8 gave files 22% smaller than x264 `medium` for a 1080p clip from a camera, 36% for an animated film, and less than half the size for two screen recordings. For films it is also faster, for screens slower ([numbers](bundled/README.md#av1)); do not go to 10 for screens. With 12 threads it takes about 1 GB of memory for 1080p; `("svtav1-params", "lp=2")` brings that down to about 490 MB, at a bit less than half the speed. A picture has to have at least 4096 pixels (64 x 64, or 128 x 32), else it is `BadArgument`; before version 4 SVT-AV1 wants 64 each way. Leave out `resize-*` and `superres-*` in `svtav1-params`: at some sizes the encoder hangs or crashes with them ([more](bundled/README.md#av1)).
 - **Sound** is 16-bit PCM, and with `sample_format: ffmpeg::SampleFormat::F32` 32-bit floats: in `ReadOptions`, `AudioConfig`, `audio_input` and `Filter::open`, each for itself, so choose it all the way. Nothing louder than full scale is then cut off between two steps, and 24-bit recordings keep their quiet parts. What is written in the end depends on the encoder: `aac` takes floats, `flac` gets 24 bits, WAV needs `pcm_s24le` or `pcm_f32le` for more than 16.
-- **Writer**: any container and encoder this FFmpeg build has (`has_encoder`). Without an encoder name the container's usual one is used, which depends on the build. `write_video` places a picture one frame after the last, `write_video_at` at the frame nearest to a time, or exactly there with `VideoConfig.variable_rate`: for the recording of a screen, slides, or a film whose own rate changes. Each picture then stays until the next one, the last for one frame of the rate; write it once more to keep it for longer. MP4 and MOV hold none for longer than about nine hours (`BadArg`), and with pictures out of order (B-frames) no few that last so long together. That shows only when the encoder hands them on: the answer is `COPY_CONTAINER`, and the writer is over. A GIF shows one for at most 655 s, and at most 100 a second. `Writer::open` takes a `WriterConfig`: several tracks of sound (as many as the container holds; FLV, WAV and others hold one), tags of each stream, options of the container and `index_first`; `Writer::create` is the short form for one track. An encoder or an option that is refused leaves a file at the path as it was. What the container itself refuses shows only once that file is replaced.
+- **Writer**: any container and encoder this FFmpeg build has (`has_encoder`). Without an encoder name the container's usual one is used, which depends on the build (H.264 in an MP4: [which one](#h264-without-x264)). `write_video` places a picture one frame after the last, `write_video_at` at the frame nearest to a time, or exactly there with `VideoConfig.variable_rate`: for the recording of a screen, slides, or a film whose own rate changes. Each picture then stays until the next one, the last for one frame of the rate; write it once more to keep it for longer. MP4 and MOV hold none for longer than about nine hours (`BadArg`), and with pictures out of order (B-frames) no few that last so long together. That shows only when the encoder hands them on: the answer is `COPY_CONTAINER`, and the writer is over. A GIF shows one for at most 655 s, and at most 100 a second. `Writer::open` takes a `WriterConfig`: several tracks of sound (as many as the container holds; FLV, WAV and others hold one), tags of each stream, options of the container and `index_first`; `Writer::create` is the short form for one track. An encoder or an option that is refused leaves a file at the path as it was. What the container itself refuses shows only once that file is replaced.
 - **Tags, chapters and covers**: read by `probe` and `cover`, written with `Metadata`. Covers are JPEG or PNG and go into MP4, M4A, MP3, FLAC and Matroska; elsewhere, MOV included, one that is asked for is refused (`COPY_CONTAINER`). Tags and chapters are dropped where the container has no place for them: MP4 keeps the names it knows (`title`, `artist`, `album`, `date`, `comment`, `genre`, ...; any with the option `movflags=+use_metadata_tags`), FLAC and MPEG-TS keep no chapters. Chapters count towards the length of an MP4: one that ends behind the pictures makes the file longer.
 - **Filter**: a graph in FFmpeg's own [filter language](https://ffmpeg.org/ffmpeg-filters.html), with up to 64 inputs of RGBA pictures or PCM samples and one output of either, or up to 64 that `outputs` names. Times go in and come out in microseconds, so `setpts`, `atempo`, `fps` and `trim` do to them what they say. Which filters there are depends on the build: `eq` and `boxblur`, for two, only in GPL ones, `drawtext` only with FreeType, `subtitles` and `ass` only with libass (`NoFilter`).
 - **Several outputs of a filter** (`outputs`): every open end of the graph has to be named, once (`BadGraph` otherwise), and their order gives the numbers that `output`, `receive`, `receive_any` and `close_output` take (`BadArg` for one that is not there). `receive()` alone is the first. `sample_format` and `pixels` hold for all.
@@ -545,7 +546,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **Characters that no font has** (`check_text`, `missing_text`): for `subtitles` and `ass` it is what libass says while it draws, so of the lines that were on in the pictures made so far; fonts that stand in for the one asked for count as well. For `drawtext`, which says nothing itself, the text it has when you ask is looked up in `fontfile`: not what `%{...}` stands for, nor `%Y` and the like with `expansion=strftime`. A `timecode` counts as all ten digits. Without a `fontfile` (some systems look for one themselves), with one whose table of characters is damaged, or with `text_source`, the answer is `Unknown`. It needs this package's log callback (above), and sets it again if the program has replaced it. A program that sets its own once the filter is open takes it away: subtitles then answer `Unknown`, with no font named.
 - **Subtitles**: `read_subtitles` gives plain text and, in `styled`, the same with the codes of ASS (italics, colours, places) where there are any; the writers turn these into what the format has. Lost on the way through cues are the styles, fonts and comments of an ASS script, and all but one of a line's fields: copy the stream to keep them. SubRip and WebVTT end a cue at an empty line, so empty lines are left out there (in SubRip those of spaces, too). SubRip has no way to write a literal `<b>`: it is read as bold again. MP4 shows one cue at a time: where some overlap, it gets one with the text of all. A cue that began before its file does starts with the file, and one that was over by then is left out. Subtitles alone need at least one that shows text, else there is no file (`COPY_EMPTY`). ASS keeps times to 10 ms, SubRip and WebVTT to 1 ms. Text has to be UTF-8 (or UTF-16 with a byte order mark), else `InvalidData`. Closed captions within the data of the pictures are read by [`read_captions`](#closed-captions-read_captions).
 - **Colours of ASS scripts**: from FFmpeg 8 on, `subtitles` and `ass` give the text of a script without `YCbCr Matrix: None` in its `[Script Info]` the colours of limited range, on RGBA pictures too: white comes out as 235, black as 16. Put `format=yuv444p,` in front of the filter, or that line into the script. SRT files are not affected.
-- **Hardware encoders**: `h264_videotoolbox`, `h264_mf` and the like take pictures as any encoder does. One that only takes pictures in the device's memory (`h264_vaapi`) gets them copied there, on the system's default device; without such a device `Writer::create` fails. `h264_nvenc` and `hevc_nvenc` (8 and 10 bits) were tested on a Tesla T4. Encoding through VAAPI has not been tried on a real device yet.
+- **Hardware encoders**: `h264_videotoolbox`, `h264_mf` and the like take pictures as any encoder does. On Windows, `h264_mf` is chosen by itself only after it has opened once in this process; where it cannot, `libopenh264` takes its place. One that only takes pictures in the device's memory (`h264_vaapi`) gets them copied there, on the system's default device; without such a device `Writer::create` fails. `h264_nvenc` and `hevc_nvenc` (8 and 10 bits) were tested on a Tesla T4. Encoding through VAAPI has not been tried on a real device yet.
 - **Hardware decoding**: `hardware: ffmpeg::Hardware::Auto` in `ReadOptions` gives the pictures to VideoToolbox, VAAPI, Direct3D 11 or CUDA where there is such a device and FFmpeg can use it for the stream, and to FFmpeg's own decoder otherwise; `Reader::uses_hardware` tells which it was. When the device fails in the middle of a film, FFmpeg's own decoder goes on from the last keyframe, for the rest of the film; no picture is missing or comes twice, but the next one takes as long as decoding from that keyframe. For this the reader keeps the packets since that keyframe, at most 64 MiB; with more between two keyframes `Reader::read_frame` fails with the device's error. Tested with VideoToolbox and with CUDA (a Tesla T4, FFmpeg 6.1). From the T4, H.264, VP9 and HEVC with 8 and 10 bits were the pictures of FFmpeg's own decoder to the last bit, and those of MPEG-2 and Motion JPEG up to 11 of 255 off in single dots. Its failures were real ones there, made in the middle of the film, and pretended ones with VideoToolbox. VAAPI and Direct3D 11 have not been tried on a real device. It is off by default: what it saves is the processor's work, more than time. On an Apple M5 Max that was busy with other things, 10 s of 3840 x 2160 at 30 pictures a second to RGBA took 0.9 s of processor time instead of 8.0 for H.264, and 12.9 instead of 26.2 for 10-bit HEVC, but H.264 was not done any sooner. Pictures come back into ordinary memory, since frames are `Bytes`. On Android nothing changes: MediaCodec is not one of these.
 - **Network** (`open_url`): nothing but these calls of `Reader`, `Writer`, `Remuxer` and `Transcoder` connects to anyone, and they use only the protocols of one list, also where a playlist, a redirect or `tee` leads. Without a list the address decides: `https` for one never leads to `http`.
   - Each call that waits gives up after `timeout_ms` (10 s unless given, 0 = never) with `NET_TIMEOUT`. `Cancel` ends the opening from another thread, `close` everything later.
@@ -553,7 +554,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - A server that says "redirect" is followed within the list. Before FFmpeg 8.1 one from `https` to `http` is refused only once the `http` address has been asked.
   - A writer to `tee` fails with `OUTPUT_FAILED` when one of its outputs does, at the start or in the middle, and the message says which and why. Write `[onfail=ignore]` before one that may fail: the others go on, also when it only got stuck, once `timeout_ms` is over. When all have failed the writer fails too.
   - Errors, and what FFmpeg logs during such a call, name an address by its host alone: no password, no stream key.
-  - What the linked FFmpeg speaks depends on its build: `has_protocol("srt")`. The builds of `bundled/` have none of it: `NET_NO_PROTOCOL` names what is missing.
+  - What the linked FFmpeg speaks depends on its build: `has_protocol("srt")`. The FFmpeg that comes along has `https`, `rtmps` and the like on macOS and Windows; on Linux it has no TLS, only `http`, `rtmp`, `rtsp`, `tcp` and `udp`, and nowhere SRT or RIST. `NET_NO_PROTOCOL` names what is missing and what to write in `pion.toml` to take the system's.
   - Not in the browser.
 - **Feed**: here FFmpeg connects to nobody, so whom to ask stays the program's own decision. A playlist in a feed is refused as it is from memory: [`ffmpeg_stream`](../ffmpeg_stream) plays HLS and DASH in the same way. The size has to be known. `Reader::open_feed`, `read_frame` and `seek` wait for the serving thread: never call them on that thread, nor on one that must not wait. When the thread is gone or stuck, they fail with `FEED_TIMEOUT` once nothing they asked for came for `timeout_ms` (30 s unless given; any wanted byte starts that time again); after `Feed::fail` at once with `FEED_FAILED`. What fails so is never taken for the end of the film, and the reader stays failed. Not in the browser.
 - **Parts**: for an input that comes from the first byte to the last and whose size nobody knows, as the segments of a stream one behind the other: `Parts::give` takes the pieces, `Reader::open_parts` reads them (MPEG-TS, fragmented MP4, ADTS, MP3, and with `input` data without a header). It never waits, so look at `Parts::waiting` to keep the memory within bounds; the `Bell` rings when a piece is used up. `seek` only goes forward there, and `info` knows no duration. `ffmpeg_stream` is made of these.
@@ -567,8 +568,8 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **Subtitles, cover, attachments**: without `map` the first subtitles that the format can hold go along with the pictures, converted if need be; in Matroska and WebM they go along with sound alone too, as with `ffmpeg`. None do where the output has some in its own `config`, comes from joined films (`concat`) or goes into an `Outlet`. With a `map`, name them (`"0:s"`). The cover goes along where the format has one, attached fonts together with ASS subtitles. `keep_metadata: false` leaves cover and attachments out.
 - **What is left out**: other data of the inputs. Outputs of many files (`hls`, `dash`) are `BadArg`: use a `Writer`. Nothing is done on a graphics card but encoding.
 - **Which streams**: without `map`, the largest video and the sound with the most channels, as `ffmpeg` takes them.
-- **Quality**: without a `bit_rate` or an option of the encoder its own default counts, as with `ffmpeg`. `mpeg4` and the encoders of graphics cards would take one small rate for every size; these get one that goes with the size and the frame rate.
-- **Encoders that are not there**: without `encoder` it takes what FFmpeg prefers for that container, and `NoCodec` says that this build lacks it. The slim build has none of those for sound in Matroska: name one, `aac` for example.
+- **Quality**: without a `bit_rate` or an option of the encoder its own default counts, as with `ffmpeg`. `mpeg4`, `libopenh264` and the encoders of systems and graphics cards would take one small rate for every size; these get one that goes with the size and the frame rate, or keep to a quality ([H.264](#h264-without-x264)).
+- **Encoders that are not there**: without `encoder` it takes what FFmpeg prefers for that container, and `NoCodec` says that this build lacks it. The FFmpeg that comes along takes H.264 and AAC where the container's own choice is not in it, as for sound in Matroska with the slim build.
 - **Odd sizes**: H.264 and HEVC with the usual colours want even ones and refuse others. `scale=-2:720` gives an even width; `crop=trunc(iw/2)*2:trunc(ih/2)*2` cuts off a line.
 - **Uneven times** are put on the frame rate that FFmpeg finds, which moves a picture by two places at most; in an MP4, FFmpeg before 7.0 fills gaps by showing the last picture again. `variable_rate: true` keeps the times exactly.
 - **Files**: each output is written beside its path and takes its place once all are whole. After an error, `close` or a full disk nothing is left, and a file that was there stays as it was; so with the statistics of `Transcoder::measure`. An output for which nothing came, for instance since its filter took all away, is an error too (`COPY_EMPTY`), and then none is kept. `stop` ends the film where it is, as a whole file.
@@ -578,6 +579,27 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **Work and memory**: it reads and filters on two threads of its own, and encodes in `step`. Eight pictures at most wait before the filters and eight before the encoders, however long the film is. While nobody calls `step` nothing goes on.
 - **Not the same as `ffmpeg`** in three things: subtitles go into MP4 and MOV by themselves, where the command wants `-c:s mov_text`, MP4 marks of the input (`major_brand`) are not copied into a Matroska file, and a piece of sound cut out of MPEG-TS is exact to the last bit, where the command is off by one now and then. The files were compared byte by byte with FFmpeg 7.1. With 6.1, 8.0 and 9.1 every packet and every time was the same too; only the FLAC packets of the 9.1 command are shorter.
 - Not in the browser.
+
+### H.264 without x264
+
+Most `ffmpeg` commands encode H.264 with x264. It is GPL, so a program that ships it has to be GPL too, and this package brings an FFmpeg without it. When you name no encoder, H.264 comes from:
+
+| System | Encoder |
+| --- | --- |
+| macOS | `h264_videotoolbox`, the system's |
+| Windows | `h264_mf`, the system's (Media Foundation), or `libopenh264` where the system has none, as on Windows Server and the N editions |
+| Linux | `libopenh264`. A graphics card (`h264_vaapi`) only when you name it |
+
+At the same size these look worse than x264, so by default they get more bits. Measured against what `ffmpeg -i in out.mp4` makes with x264 (three films at 1920x1080, 5 to 10 s long; VMAF says how much of the original's quality is left, 100 is all of it):
+
+| VMAF, size against x264 | animation | people running, much detail | tractor |
+| --- | ---: | ---: | ---: |
+| x264 | 96.0 | 93.4 | 100.0 |
+| `h264_videotoolbox` | 93.3, 1.4 x | 99.3, 2.8 x | 100.0, 1.7 x |
+| `libopenh264` | 94.2, 1.6 x | 90.3, 1.2 x | 100.0, 1.8 x |
+| `h264_mf` | 92.6, 1.8 x | 99.6, 2.7 x | 99.9, 1.8 x |
+
+So a film is 1.2 to 2.8 times as large and looks within 4 points of x264, or better. `h264_videotoolbox` was measured on a Mac with Apple's processor; Macs with Intel's cannot keep to a quality and get a bit rate for size and frame rate, which was not measured. To choose yourself, set `VideoConfig.bit_rate`. For the smallest files take `libx264` from [the system's FFmpeg](#the-systems-ffmpeg), or [AV1](bundled/README.md#av1), which is in the FFmpeg that comes along: `encoder: "libsvtav1"`.
 
 ### Copying without encoding (`Remuxer`, `remux`)
 
@@ -1033,6 +1055,12 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.27.0 | A program linked the system's FFmpeg, which had to be installed | On Linux (x86-64, arm64), macOS and Windows it gets one that comes along, LGPL and without x264: H.264 comes from another encoder, so the same line makes [another file](#h264-without-x264); `libx264`, `libx265`, SRT, `subtitles`, `drawtext` and, on Linux, `https` are missing. The first build downloads it (9 to 12 MB, so it needs the network), and `pionc build` puts six libraries (28 to 37 MB, `slim` 11 to 15) and `licenses/ffmpeg/` beside the program; a file of the same name there that it did not write stops it with `E_PREBUILT_FETCH` | Nothing, if that is fine, but ship the libraries [with the program](#installing-and-licence). For the system's FFmpeg as before, or one of your own, add `[link.dep.ffmpeg]` with `prebuilt = "none"` to the program's `pion.toml` ([how](#the-systems-ffmpeg)) |
+| 0.27.0 | A program for iOS, Android, Alpine or another processor brought its own FFmpeg with `cc_flags` alone | `pionc` stops with `E_PREBUILT_SELECT` | The same `prebuilt = "none"` |
+| 0.27.0 | A program with `ffmpeg` and `ffmpeg_devices` on Linux or Windows linked without more | It does not link, and the linker's message names `prebuilt_none` | `ffmpeg_devices` 0.3.0 or later, which has this check, and the same `prebuilt = "none"` |
+| 0.27.0 | `h264_mf` and `hevc_mf` without `bit_rate` made about 1 Mbit/s, whatever the size of the picture | `h264_mf` keeps to a quality and takes the bits it needs for that ([measured](#h264-without-x264)); `hevc_mf` gets a bit rate for size and frame rate | To have it as before, `bit_rate: 1000000L` |
+| 0.27.0 | `libopenh264`, the system's too, without `bit_rate`, `g` and `profile` made about 2 Mbit/s of every size, one keyframe for a film without cuts, and Baseline | It gets a bit rate for size and frame rate with `qmin=24`, a keyframe at least every 250 pictures, and High ([measured](#h264-without-x264)) | To have it as before, `bit_rate: 2000000L` and the options `profile=constrained_baseline` and `g` with a large number |
+| 0.27.0 | `h264_videotoolbox` and `hevc_videotoolbox` without `bit_rate` made 200 kbit/s in `Writer`, and in `Transcoder` a bit rate for size and frame rate, too low for films with much movement | On Macs with Apple's processor both keep to a quality ([measured](#h264-without-x264)); on other Macs and on iOS they get a bit rate for size and frame rate | To choose yourself, `bit_rate` |
 | 0.26.0 | `Transcoder` and `transcode` made a shorter film of an MP4, MOV, Matroska, AVI or FLV file that breaks off and called it a success | `INPUT_CUT` once all of it is encoded ([which files](#files-that-break-off-input_cut-keep_cut)); `transcode` leaves no file | To keep what is there: `stop` after that error, then `step` until `done` |
 | 0.26.0 | A grey film (`gray`, `gray10le`, `ya8`, ...) marked as of limited range came as if it were of full range: black was 16 and white 235 | Black is 0 and white 255, as players show it; the `ffmpeg` command leaves the numbers as they are | A program that stretched them itself has to stop that |
 | 0.26.0 | Of the grey films that `Writer` made, those in HEVC and AV1 counted as of limited range, though their numbers are of full range, and those in H.264 came back as YUV of limited range: players showed them with too much contrast | They say that they are of full range | Nothing for new ones. An older one is put right by a copy with the [bitstream filter](#changing-packets-while-copying-bsf) `hevc_metadata=video_full_range_flag=1`, `h264_metadata=video_full_range_flag=1` or `av1_metadata=color_range=pc` |
@@ -1078,9 +1106,55 @@ What a program written for an older version may notice, and what to do about it.
 
 ## Installing and licence
 
-FFmpeg 5.1 or later, as shared libraries of the system:
+On these systems there is nothing to install. `pionc build` downloads FFmpeg 9.0.3 once from this repository's releases, compares it with the SHA-256 in this package, and puts its six libraries beside your program, with its licences in `licenses/ffmpeg/`. Ship them together:
 
-| Target | Install |
+| System | Download (`slim`, see below) | Beside your program |
+| --- | ---: | ---: |
+| Linux x86-64 | 11.8 MB (4.9) | 34 MB (15) |
+| Linux arm64 | 10.1 MB (4.1) | 27 MB (12) |
+| macOS arm64 | 9.4 MB (3.5) | 28 MB (11) |
+| macOS x86-64 | 12.1 MB (4.6) | 37 MB (15) |
+| Windows x86-64 | 11.5 MB (4.7) | 34 MB (15) |
+
+Smaller, and enough for common films, but without RTMP and RTSP ([what is in it](bundled/README.md#what-is-in-it)): add this to your program's `pion.toml`.
+
+```toml
+[link.dep.ffmpeg]
+prebuilt = "slim"
+```
+
+### When the download does not come through
+
+`pionc` goes on where a download broke off, by itself and then with the next build. Where GitHub is hard to reach, as it often is from mainland China, a proxy helps most: `pionc` uses the one in `https_proxy`, and so does `git`, with which `pionc add` gets this package. For FFmpeg alone a mirror will do, which stands in place of the `https://` of the address:
+
+```sh
+export PION_PREBUILT_MIRROR=https://gh-proxy.com/
+```
+
+On 26 December 2026 GitHub answered 35 of 46 requests from there, and this mirror 45. It is not ours and may go away, but it cannot pass off another file: the SHA-256 is compared all the same. In PowerShell the line is `$env:PION_PREBUILT_MIRROR = "https://gh-proxy.com/"`.
+
+Where neither helps, bring [the archive of your system](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg-bundled-9.0.3-4) there some other way, and put it into a folder under its whole address. With `/srv/mirror` as that folder:
+
+```sh
+mkdir -p /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4
+cp ffmpeg-linux-x86_64-full.tar.xz /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/
+export PION_PREBUILT_MIRROR=file:///srv/mirror/
+```
+
+This takes a `pionc` of 26 December 2026 or later. An older one begins every download anew and does not know the variable.
+
+### The system's FFmpeg
+
+For x264 and x265, `https` on Linux, SRT, drawing subtitles and text (`subtitles`, `drawtext`), or any part that the one above lacks, link the FFmpeg of the system, 5.1 or later. The errors say so where one of these is missing. Add this to your program's `pion.toml`:
+
+```toml
+[link.dep.ffmpeg]
+prebuilt = "none"
+```
+
+and install it, here and wherever the program runs:
+
+| System | Install |
 | --- | --- |
 | Linux | `apt install libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`, `apk add ffmpeg-dev` |
 | macOS | `brew install ffmpeg` |
@@ -1088,6 +1162,14 @@ FFmpeg 5.1 or later, as shared libraries of the system:
 
 Two pixel formats need a later one where FFmpeg itself has to convert them, so in a `Filter` or a `Transcoder` that scales or changes the format: NV16 needs 6.0, NV20 needs 8.0. `Reader` gives their pictures with 5.1 too.
 
-iOS and Android have no such libraries. A program for them, or one that should not ask its users to install anything, ships its own: [`bundled/`](bundled/README.md) builds FFmpeg under the LGPL for that, and says what the program has to add to its `pion.toml` and do for the licence. Its `-text` builds can also draw subtitles and text (`subtitles`, `drawtext`), about 2.5 MB more; the others lack those filters. The system's directories are searched last, so the program's own copy wins. Should another dependency bring in an FFmpeg of another major version all the same, every open fails with `Other(ffmpeg::LIBRARY_VERSION)`, whose `message` names the library and both versions.
+A program that also uses [`ffmpeg_devices`](../ffmpeg_devices/README.md) on Linux or Windows needs these two lines as well: recording takes the system's FFmpeg, and two of them do not go into one program. Without the lines it does not link, and the linker's message contains `ERROR_two_ffmpegs_write__link_dep_ffmpeg__prebuilt_none`.
 
-This package is MIT and contains no FFmpeg code. FFmpeg itself is LGPL 2.1 or later, as the builds of `bundled/` are, and GPL when built with parts such as `libx264`, as Debian's and Homebrew's are. **Pass the `-text` builds on under LGPL 3**: read strictly, the licence of FreeType, which they contain, does not go together with LGPL 2.1 ([more](bundled/README.md#text-and-subtitles)). The other builds may stay under 2.1. A program shipped together with FFmpeg has to keep its licence; `license()` returns the one of the copy in use, which for the `-text` builds too is "LGPL version 2.1 or later", since that is what FFmpeg itself says. The program does not start where the libraries are missing.
+### Other systems, and your own build
+
+For iOS, Android, Alpine and other processors no FFmpeg comes along, and `pionc` stops with `E_PREBUILT_SELECT` until the program's `pion.toml` has `prebuilt = "none"` as above. [`bundled/`](bundled/README.md) builds one for iOS and Android, and says what else to add there. Its `-text` builds can also draw subtitles and text, about 2.5 MB more. The system's directories are searched last, so the program's own copy wins. Should another dependency bring in an FFmpeg of another major version all the same, every open fails with `Other(ffmpeg::LIBRARY_VERSION)`, whose `message` names the library and both versions.
+
+### Licence
+
+This package is MIT. The FFmpeg that comes along is LGPL 2.1 or later: you may ship it with a program under any licence, closed ones too, if you [do what the LGPL asks for](bundled/README.md#what-a-program-that-ships-them-has-to-do), which is mostly to say so, to pass on `licenses/` and to leave the libraries as files of their own. The system's is GPL when it was built with parts such as `libx264`, as Debian's and Homebrew's are; a program shipped with that one has to be GPL too. **Pass the `-text` builds on under LGPL 3**: read strictly, the licence of FreeType, which they contain, does not go together with LGPL 2.1 ([more](bundled/README.md#text-and-subtitles)). `license()` returns the licence of the copy in use, for the `-text` builds too "LGPL version 2.1 or later", since that is what FFmpeg itself says.
+
+None of these licences covers patents. H.264, H.265 and AAC are under patents in some countries, also when the system does the encoding ([more](bundled/README.md#patents-not-legal-advice)). Have commercial distribution checked.

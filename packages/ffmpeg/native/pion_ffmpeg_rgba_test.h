@@ -762,6 +762,10 @@ static void put_jpeg(FILE *f, int w, int h, uint8_t larger) {
 
 // What is lent for a picture is not taken back once the reader needed another, not even when it got none.
 static void test_rgba_late_change(void) {
+    if (av_find_input_format("mjpeg") == NULL) { // a small build may leave it out
+        printf("skipped: rgba late change, no mjpeg here\n");
+        return;
+    }
     char path[512];
     FILE *f = fopen(at(path, "change.mjpg"), "wb");
     CHECK(f != NULL);

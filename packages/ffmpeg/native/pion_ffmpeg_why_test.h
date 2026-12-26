@@ -54,6 +54,21 @@ static void test_why(void) {
     WHY_HAS(writer(other, NAMES("\0\0mpeg4\0\0no_such_option=1"), w), PION_FFMPEG_E_BAD_OPTION, "mpeg4 has no option 'no_such_option'");
     WHY_HAS(writer(other, NAMES("\0no_such=1\0mpeg4\0\0"), w), PION_FFMPEG_E_BAD_OPTION, "mp4 has no option 'no_such'");
     WHY_HAS(writer(other, NAMES("\0\0mpeg4\0\0g=many"), w), AVERROR(EINVAL), "many");
+    // A container that this build cannot write, by its name and by the ending of a file: of the writer, a copy, the transcoder.
+    at(other, "y2.of_another_build");
+    for (int k = 0; k < 2; k++) {
+        int64_t t = pion_ffmpeg_transcode_open(1);
+        CHECK(t > 0);
+        const char *format = k == 0 ? "of_another_build" : "", *lacks = k == 0 ? "no container 'of_another_build'" : "with that ending";
+        EQ(k == 0 ? writer(other, NAMES("of_another_build\0\0mpeg4\0\0"), w) : writer(other, NAMES("\0\0mpeg4\0\0"), w), AVERROR(EINVAL));
+        lacks_here(AVERROR(EINVAL), lacks);
+        EQ(pion_ffmpeg_remux_open(other, (int64_t)strlen(other), format, (int64_t)strlen(format), PION_FFMPEG_COPY_ALL, NULL, 0, 0), AVERROR(EINVAL));
+        lacks_here(AVERROR(EINVAL), lacks);
+        EQ(tc_output(t, &(tc_out_t){.path = other, .format = format, .video = "mpeg4"}), AVERROR(EINVAL));
+        lacks_here(AVERROR(EINVAL), lacks);
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+    }
+    at(other, "y2.mp4");
     int64_t len = 0;
     make(other, NAMES("mp4\0\0mpeg4\0\0g=12\n\0aac\0"), 0);
     uint8_t *data = slurp(other, &len);

@@ -334,7 +334,8 @@ static int32_t input_check_format(input_t *in) {
     if (why == NULL) {
         in->demuxer = av_find_input_format(in->format);
         if (in->demuxer == NULL) {
-            return bsf_says(PION_FFMPEG_E_INPUT_FORMAT, "this FFmpeg build has no input format '%s'", bsf_name(in->format).s);
+            return bsf_says(PION_FFMPEG_E_INPUT_FORMAT, "this FFmpeg build has no input format '%s'%s", bsf_name(in->format).s,
+                            PION_FFMPEG_ELSEWHERE);
         }
         const AVClass *own = in->demuxer->priv_class;
         if (own != NULL && AV_IS_INPUT_DEVICE(own->category)) {

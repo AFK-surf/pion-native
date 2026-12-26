@@ -1,6 +1,6 @@
 [package]
 name = "ffmpeg_player"
-version = "0.1.1"
+version = "0.1.2"
 license = "MIT"
 description = "Local audio and video player for Pion over packages/ffmpeg and packages/ffmpeg_stream: audio-master clock, dual-thread file/bytes decoding, atempo speed control, coalesced accurate seeking, and non-blocking UI frame polling"
 

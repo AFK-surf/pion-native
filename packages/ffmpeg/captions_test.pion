@@ -57,15 +57,22 @@ fn find_pair(film : Bytes, hi : Int, lo : Int) -> Int {
   0
 }
 
-fn plain_film() -> Bytes {
+// `None` where the build has no bare MPEG-2 streams, as the slim one: the captions are put into such a stream here.
+fn plain_film() -> Option[Bytes] {
   let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "mpeg2video", bit_rate: 2000000L }
-  let w = ok_or_panic(Writer::open_memory(WriterConfig::{ ..writer_config(), format: "mpeg2video", video: Some(video) }), "open_memory")
+  let w = match Writer::open_memory(WriterConfig::{ ..writer_config(), format: "mpeg2video", video: Some(video) }) {
+    Ok(w) => w
+    Err(e) => {
+      expect(!has_encoder("ac3"), "open_memory, though this is no slim build: " + e.message())
+      return None
+    }
+  }
   for i in 0..<FRAMES {
     ok_or_panic(w.write_video(grey(i)), "write_video")
   }
   let film = ok_or_panic(w.finish_bytes(), "finish_bytes")
   ok_or_panic(w.close(), "close")
-  film
+  Some(film)
 }
 
 // When a `Reader` shows the pictures of `film`.
@@ -93,7 +100,11 @@ test "closed captions of each channel" {
   first.push((0x14, 0x2C))
   // CC3 is the first channel of the second field; this one says it later, and it stays on.
   let second = [nothing, nothing, nothing, nothing, (0x15, 0x20), (0x15, 0x70), ('Y'.to_int(), 'o'.to_int()), (0x15, 0x2F)]
-  let bytes = with_captions(plain_film(), [first, second])
+  let plain = match plain_film() {
+    Some(film) => film
+    None => return
+  }
+  let bytes = with_captions(plain, [first, second])
   let shown = times_of(bytes)
   expect(shown.length() == FRAMES, "pictures shown")
   let film = Source::Data(bytes)
@@ -120,7 +131,10 @@ test "closed captions of each channel" {
 }
 
 test "closed captions: none, and what is refused" {
-  let film = Source::Data(plain_film())
+  let film = match plain_film() {
+    Some(film) => Source::Data(film)
+    None => return
+  }
   expect_err(read_captions(film), FfmpegError::Other(NO_CAPTIONS), "a film without")
   for channel in [-1, 0, 5] {
     expect_err(read_captions(film, channel=Some(channel)), FfmpegError::BadArg, "channel \{channel}")

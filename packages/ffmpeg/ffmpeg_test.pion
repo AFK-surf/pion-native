@@ -2302,7 +2302,7 @@ test "feed: refusals, and nobody who serves it" {
 // Real servers are in native/pion_ffmpeg_net_test.c and e2e/net. Nobody is asked anything here.
 test "network: what is refused before anybody is called" {
   expect(has_protocol("file") && !has_protocol("no_such") && !has_protocol(""), "protocols by name")
-  expect(has_protocol("tcp") && has_protocol("http") && has_protocol("rtsp"), "those of every build")
+  expect(has_protocol("tcp") && has_protocol("http"), "those of every build")
   let options = read_options()
   let video = VideoConfig::{ ..video_config(64, 48, 25), encoder: "mpeg2video" }
   let config = WriterConfig::{ ..writer_config(), video: Some(video) }
@@ -2317,7 +2317,7 @@ test "network: what is refused before anybody is called" {
   expect_err(Reader::open_url(here, options, network=network(timeout_ms=-1)), FfmpegError::BadArg, "less than no time")
   expect_err(Reader::open_url(here, options, network=network(options=[("a=b", "1")])), FfmpegError::BadArg, "a malformed option")
   let refused = FfmpegError::Other(NET_NOT_ALLOWED)
-  let closed = network(protocols=["rtsp", "tcp"])
+  let closed = network(protocols=["udp", "tcp"]) // both in every build: one that is missing is refused as that
   match Reader::open_url(here, options, network=closed) {
     Ok(_) => panic("a protocol that is not on the list")
     Err(e) => expect(e == refused && e.message().index_of("\"http\"") >= 0, "it names what is missing: " + e.message())

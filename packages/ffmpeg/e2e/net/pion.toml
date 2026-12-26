@@ -4,3 +4,7 @@ version = "0.1.0"
 
 [dependencies]
 ffmpeg = { path = "../.." }
+
+# The system's FFmpeg: SRT is not in the one that the package brings along.
+[link.dep.ffmpeg]
+prebuilt = "none"

@@ -30,7 +30,7 @@ trap 'exit 1' HUP INT TERM
 OS=$(uname -s)
 if [ -n "${PION_FFMPEG_TEST_OPENH264:-}" ]; then
   # What `load_openh264` has to refuse: a library without the functions, one that only needs Cisco's, another
-  # version, and a second copy.
+  # version, one that makes no encoder (the one inside must not stand in for it), and a second copy.
   O=$(readlink -f "$PION_FFMPEG_TEST_OPENH264")
   mkdir "$W/not"
   cp "$O" "$W/not/copy.so"
@@ -40,8 +40,10 @@ int WelsCreateSVCEncoder(void **e) { *e = 0; return 1; }
 void WelsDestroySVCEncoder(void *e) { (void)e; }' >"$W/not/old.c"
   cc -shared -fPIC -o "$W/not/none.so" "$W/not/none.c"
   cc -shared -fPIC -o "$W/not/old.so" "$W/not/old.c"
+  sed 's/v\[1\] = 6/v[1] = 7/' "$W/not/old.c" >"$W/not/broken.c"
+  cc -shared -fPIC -o "$W/not/broken.so" "$W/not/broken.c"
   cc -shared -fPIC -o "$W/not/needs.so" "$W/not/none.c" -Wl,--no-as-needed "$O"
-  export PION_FFMPEG_TEST_NOT_OPENH264="$W/not/none.so:$W/not/needs.so:$W/not/old.so" PION_FFMPEG_TEST_OPENH264_COPY="$W/not/copy.so"
+  export PION_FFMPEG_TEST_NOT_OPENH264="$W/not/none.so:$W/not/needs.so:$W/not/old.so:$W/not/broken.so" PION_FFMPEG_TEST_OPENH264_COPY="$W/not/copy.so"
 fi
 
 # Fails when a program loads an FFmpeg library from outside `$2`.
@@ -62,6 +64,9 @@ only_from "$W/ctest" "$L/lib/"
 cc -std=c11 -O2 -Wall -Wextra -Werror -I"$L/include" "$PKG/native/pion_ffmpeg.c" "$PKG/native/pion_ffmpeg_version_test.c" \
   -L"$L/lib" -Wl,-rpath,"$L/lib" -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread $([ "$OS" = Darwin ] || echo -ldl) -o "$W/versions"
 "$W/versions"
+cc -std=c11 -O2 -Wall -Wextra -Werror -I"$L/include" "$PKG/native/pion_ffmpeg.c" "$PKG/native/pion_ffmpeg_net_test.c" \
+  -L"$L/lib" -Wl,-rpath,"$L/lib" -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread $([ "$OS" = Darwin ] || echo -ldl) -o "$W/net"
+"$W/net"
 echo "ok C tests"
 
 if [ "$OS" = Linux ]; then
@@ -83,6 +88,7 @@ rm -rf "$W/ffmpeg/e2e"
 awk -v lib="$L" '
   /^\[link\.(linux|macos)\]/ { print; print "search_paths = [\"" lib "/lib\"]"; print "rpaths = [\"" lib "/lib\"]"; next }
   /^search_paths/ { next }
+  /^\[prebuilt\./ { exit } # the tables are the last thing in there
   /^cc_flags/ { print "cc_flags = [\"-I" lib "/include\"]"; next }
   { print }' "$PKG/pion.toml" >"$W/ffmpeg/pion.toml"
 "$PIONC" test "$W/ffmpeg"
@@ -102,6 +108,7 @@ ffmpeg = { path = "$PKG" }
 search_paths = ["$L/lib"]
 rpaths = ["$L/lib"]
 [link.dep.ffmpeg]
+prebuilt = "none"
 cc_flags = ["-I$L/include"]
 EOF
   cat >"$W/both/src/main.pion" <<'EOF'

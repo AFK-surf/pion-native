@@ -138,6 +138,6 @@ Whoever goes on giving after `Wait` is not stopped until the segment is larger t
 - `AES-128`. A key is asked for like everything else (`AskKind::Key`). It is decrypted in Pion, about 40 MB a second on one core of a busy server: far more than a film needs, but not free on a phone.
 - Subtitles are not read.
 
-It needs FFmpeg 5.1 or later as `ffmpeg` does: see [there](../ffmpeg/README.md#installing-and-licence) for installing and shipping it. Not in the browser.
+It uses the FFmpeg that `ffmpeg` brings along, or the system's, 5.1 or later: see [there](../ffmpeg/README.md#installing-and-licence) for choosing and shipping it. Not in the browser.
 
 Tested with segments that FFmpeg makes, with the examples of RFC 8216 and of ISO/IEC 23009-1, with damaged ones, and by hand with public streams, recorded and live. For DASH, pictures and sound were compared for seven manifests, one for each way to list segments that FFmpeg wrote, with what the `ffmpeg` command line decodes from them: the same bytes.

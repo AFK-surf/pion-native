@@ -1,0 +1,9 @@
+[package]
+name = "late"
+version = "0.1.0"
+
+[dependencies]
+aio = { path = "../../aio" }
+
+[native]
+allow_deps = ["aio"]

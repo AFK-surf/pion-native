@@ -1,0 +1,259 @@
+///| OPTIONS.md and OPTIONS.zh.md of `ffmpeg`: one row for every option that `ffmpeg`, `ffprobe` and `ffplay` have of their own, in any
+///| version that e2e/options/lists has a list of. The heading above a table names the programs it is about.
+
+struct OptionRow {
+  programs : Array[String]
+  name : String
+  /// What stands behind the name: the versions that have it, or nothing when all do.
+  versions : String
+  how : String
+  state : String
+}
+
+/// A state in both languages. Behind the first one may follow in what the command differs.
+fn states() -> Array[(String, String)] {
+  [
+    ("yes, compared", "能，比过"),
+    ("yes", "能"),
+    ("passed on", "原样传"),
+    ("not needed", "用不着"),
+    ("not yet (worth it)", "还不能（值得做）"),
+    ("not yet (not planned)", "还不能（先不做）"),
+  ]
+}
+
+/// What is between backquotes, in its order.
+fn quoted(s : String) -> Array[String] {
+  let parts = s.split("`")
+  let out : Array[String] = []
+  for i in 0..<parts.length() {
+    if i % 2 == 1 {
+      out.push(parts[i].replace("\\|", "|"))
+    }
+  }
+  out
+}
+
+fn option_rows(page : String) -> Array[OptionRow] {
+  let out : Array[OptionRow] = []
+  let mut programs : Array[String] = []
+  for l in page.split("\n") {
+    if l.starts_with("## ") {
+      programs = quoted(l)
+    } else if l.starts_with("| `-") && l.ends_with(" |") {
+      let cells = l.slice(2, l.length() - 2).split(" | ")
+      if cells.length() == 4 {
+        let name = quoted(cells[0])[0]
+        let versions = cells[0].slice(name.length() + 2, cells[0].length())
+        out.push(OptionRow::{ programs, name, versions, how: cells[2], state: cells[3] })
+      }
+    }
+  }
+  out
+}
+
+/// Without the addresses of its links, and those by themselves.
+fn without_links(cell : String) -> (String, Array[String]) {
+  let parts = cell.split("](")
+  let links : Array[String] = []
+  let mut text = parts[0]
+  for i in 1..<parts.length() {
+    let end = parts[i].split(")")[0]
+    links.push(end)
+    text = text + "]" + parts[i].slice(end.length() + 1, parts[i].length())
+  }
+  (text, links)
+}
+
+/// The addresses of the headings of a page in English.
+fn anchors(page : String) -> Array[String] {
+  let seen : Map[String, Int] = Map::new()
+  let out : Array[String] = []
+  let mut is_code = false
+  for l in page.split("\n") {
+    if l.trim().starts_with("```") {
+      is_code = !is_code
+    } else if !is_code && l.starts_with("#") {
+      let level = l.split(" ")[0].length()
+      out.push(anchor(l.slice(level + 1, l.length()), seen))
+    }
+  }
+  out
+}
+
+/// The versions there is a list of, the oldest first.
+fn listed_versions(w : World, dir : String) -> Array[String] {
+  let out : Array[String] = []
+  for name in fs_list_dir(w, dir) {
+    let mut at = out.length()
+    while at > 0 && (name.length() < out[at - 1].length() || (name.length() == out[at - 1].length() && name < out[at - 1])) {
+      at = at - 1
+    }
+    out.insert(at, name)
+  }
+  out
+}
+
+/// ` from 7.1`, ` until 7.1`, ` 5.1 only`, ` 6.0 to 7.1`, or nothing: how a row says which of the listed versions have its option.
+fn which_versions(all : Array[String], has : Array[String], is_zh : Bool) -> String {
+  let first = has[0]
+  let last = has[has.length() - 1]
+  if has.length() == all.length() {
+    ""
+  } else if last == all[all.length() - 1] {
+    if is_zh { " " + first + " 起" } else { " from " + first }
+  } else if has.length() == 1 {
+    if is_zh { " 只有 " + first } else { " " + first + " only" }
+  } else if first == all[0] {
+    if is_zh { " 到 " + last } else { " until " + last }
+  } else if is_zh {
+    " " + first + " 到 " + last
+  } else {
+    " " + first + " to " + last
+  }
+}
+
+/// `ffprobe -f` and so on: the options that the program shows, each with the command it was compared with. They stand in a comment above
+/// an arm, `// -f before -i: ffmpeg -f rawvideo ...`; only the words in front that begin with `-` are what it shows.
+fn compared(program : String) -> Array[String] {
+  let out : Array[String] = []
+  for l in program.split("\n") {
+    if l.starts_with("    // -") {
+      let names = l.slice(7, l.length()).split(": ")[0]
+      let command = l.slice(names.length() + 9, l.length()).split(" ")[0]
+      for word in names.split(" ") {
+        if !word.starts_with("-") {
+          break
+        }
+        out.push(command + " " + word)
+      }
+    }
+  }
+  out
+}
+
+fn check_options(w : World, p : Package, wrong : Array[String]) -> Unit {
+  let versions = listed_versions(w, "packages/" + p.name + "/e2e/options/lists")
+  let lists : Array[Array[String]] = []
+  for v in versions {
+    lists.push(read(w, p, "e2e/options/lists/" + v).trim().split("\n"))
+  }
+  let pinned = read(w, p, "bundled/prebuilt.tsv").split("ffmpeg-bundled-")[1].split(".")
+  if !versions.contains(pinned[0] + "." + pinned[1]) {
+    wrong.push(
+      p.name + "/e2e/options/lists has no list of FFmpeg " + pinned[0] + "." + pinned[1] +
+      ", which bundled/ has now: make it with e2e/options/lists.sh",
+    )
+  }
+
+  let program = read(w, p, "e2e/options/src/main.pion")
+  let shown = compared(program)
+  let mut known = plain(program).replace("\n", " ")
+  for page in ["API.md", "README.md", "../ffmpeg_player/API.md", "../ffmpeg_devices/API.md", "../ffmpeg_stream/API.md"] {
+    known = known + read(w, p, page)
+  }
+
+  let en = read(w, p, "OPTIONS.md")
+  let zh = read(w, p, "OPTIONS.zh.md")
+  let other = difference(shape(en), shape(zh))
+  if other != "" {
+    wrong.push(p.name + "/OPTIONS.md and OPTIONS.zh.md have different headings or rows, first here:" + other)
+    return
+  }
+  let found : Map[String, Array[String]] = Map::new() // a page and the addresses of its headings
+  let counts : Array[Int] = [0, 0, 0, 0, 0, 0]
+  let covered : Map[String, Int] = Map::new()
+  let rows_en = option_rows(en)
+  let rows_zh = option_rows(zh)
+  for i in 0..<rows_en.length() {
+    let mut state = -1
+    for page in [("OPTIONS.md", rows_en[i], false), ("OPTIONS.zh.md", rows_zh[i], true)] {
+      let (file, row, is_zh) = page
+      let at = p.name + "/" + file + ": the row of `" + row.name + "` of " + row.programs.join(", ") + " "
+      let has : Array[String] = []
+      for k in 0..<versions.length() {
+        let mut is_there = false
+        for name in row.programs {
+          is_there = is_there || lists[k].contains(name + " " + row.name)
+        }
+        if is_there {
+          has.push(versions[k])
+        }
+      }
+      if has.is_empty() {
+        wrong.push(at + "is about an option that no version in e2e/options/lists has")
+      } else if row.versions != which_versions(versions, has, is_zh) {
+        wrong.push(at + "should say `" + which_versions(versions, has, is_zh) + "` behind the name, not `" + row.versions + "`")
+      }
+      let mut now = -1
+      let all = states()
+      for k in 0..<all.length() {
+        let (in_en, in_zh) = all[k]
+        let differs = if is_zh { in_zh + "，有差别：" } else { in_en + ", differs: " }
+        if row.state == (if is_zh { in_zh } else { in_en }) || (k == 0 && row.state.starts_with(differs)) {
+          now = k
+        }
+      }
+      if now < 0 || (is_zh && now != state) {
+        wrong.push(at + "has no such state, or another one than in English: " + row.state)
+      } else if now == 0 {
+        // Under a heading of several programs the command of one will do, but never that of a program of another heading.
+        let mut is_shown = false
+        for name in row.programs {
+          is_shown = is_shown || shown.contains(name + " " + row.name)
+        }
+        if !is_shown {
+          wrong.push(at + "says that it was compared, but no comment in e2e/options/src/main.pion has its command")
+        }
+      }
+      state = now
+      let (text, links) = without_links(row.how)
+      for code in quoted(text) {
+        if !code.starts_with("-") && !known.contains(code) {
+          wrong.push(at + "has code that is neither in e2e/options/src/main.pion nor in an API.md: " + code)
+        }
+      }
+      for link in links {
+        let parts = link.split("#")
+        if !found.contains(parts[0]) {
+          found.set(parts[0], anchors(read(w, p, parts[0])))
+        }
+        if parts.length() == 2 && !parts[0].ends_with(".zh.md") && !found.get(parts[0]).unwrap_or([]).contains(parts[1]) {
+          wrong.push(at + "has a link to a heading that is not there: " + link)
+        }
+      }
+    }
+    if state >= 0 {
+      counts[state] = counts[state] + 1
+    }
+    for name in rows_en[i].programs {
+      let key = name + " " + rows_en[i].name
+      covered.set(key, covered.get(key).unwrap_or(0) + 1)
+      if covered.get(key).unwrap_or(0) == 2 {
+        wrong.push(p.name + "/OPTIONS.md has two rows for " + key)
+      }
+    }
+  }
+  let mut n = 0
+  let counted : Map[String, Int] = Map::new()
+  for k in 0..<versions.length() {
+    for key in lists[k] {
+      if !counted.contains(key) {
+        counted.set(key, 1)
+        n = n + 1
+        if !covered.contains(key) {
+          wrong.push(p.name + "/OPTIONS.md has no row for " + key + ", which FFmpeg " + versions[k] + " has")
+        }
+      }
+    }
+  }
+  let said : Array[String] = []
+  for k in 0..<counts.length() {
+    said.push(counts[k].to_string() + " " + states()[k].0)
+  }
+  io_println(
+    w,
+    p.name + " options: " + rows_en.length().to_string() + " rows for the " + n.to_string() + " that FFmpeg " + versions.join(", ") +
+    " have; " + said.join(", "),
+  )
+}

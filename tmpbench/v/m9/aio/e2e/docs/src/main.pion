@@ -1,0 +1,685 @@
+///| Holds the documents of `aio`, `ffmpeg`, `ffmpeg_stream`, `ffmpeg_devices`, `audio_out` and `whisper` against their code. API.md
+///| is written from what lies in src/: every public type, function and constant with its signature and the comment above it.
+///| For `aio` that comment has to say `Errors:` where a `Result` is returned, and `Buffer:` where a `Bytes` or `Buf` goes in
+///| or out. Every Pion block in a README has to be a piece of a file that CI compiles. README.md and README.zh.md of each
+///| package have to show the same headings, tables, examples and commands. Only text is read: FFmpeg need not be there.
+///| OPTIONS.md of `ffmpeg` needs a row for every option of the `ffmpeg` command and its sisters (options.pion).
+///|
+///|   pionc run packages/aio/e2e/docs                    # from the root of the repository: tells what does not match
+///|   pionc run packages/aio/e2e/docs -- write           # writes every API.md anew
+///|   pionc run packages/aio/e2e/docs -- write ffmpeg    # that of one package; without `write`, looks at that one
+
+struct Package {
+  name : String
+  /// The files of src/ in the order they are shown, each with the heading of what stands in it before its first section.
+  /// Files that are not named here follow, under their own names.
+  files : Array[(String, String)]
+  /// Other headings for the sections of the source.
+  titles : Array[(String, String)]
+  /// The heading for all constants, which then have a section of their own behind the first one.
+  constants : String
+  /// What each value of the package's error means, one row for each.
+  errors : Array[(String, String)]
+  /// With a list of what there is, and items without a comment allowed.
+  has_contents : Bool
+  /// The files that the blocks of the READMEs are pieces of. `check` in scripts/ci-tests.sh compiles them.
+  compiled : Array[String]
+  /// Folders with a README.md and a README.zh.md of their own.
+  folders : Array[String]
+}
+
+fn packages() -> Array[Package] {
+  [
+    Package::{
+      name: "aio",
+      files: [("aio.pion", "")],
+      titles: [],
+      constants: "",
+      errors: [],
+      has_contents: false,
+      compiled: ["examples/hello/src/main.pion", "examples/echo/src/main.pion", "e2e/docs/src/snippets.pion"],
+      folders: [],
+    },
+    Package::{
+      name: "ffmpeg",
+      files: [("ffmpeg.pion", "FFmpeg"), ("input.pion", "Saying what an input is"), ("bsf.pion", "Changing packets while copying"), ("command.pion", "Changing a filter while it runs"), ("subs.pion", "Subtitles that are pictures"), ("captions.pion", "Closed captions"), ("outlet.pion", "Output while it is made"), ("streams.pion", "Marks, attachments and timecode"), ("packets.pion", "Packets and frames"), ("transcode.pion", "From films to films")],
+      titles: [
+        ("Reader", "Reading: files, bytes, feeds and parts"),
+        ("Writer", "Writing: files, tags, subtitles and pictures"),
+        ("Filter", "Filter graphs"),
+        ("Remuxer", "Copying without encoding, and subtitles as text"),
+      ],
+      constants: "Codes in `FfmpegError::Other`",
+      errors: [
+        ("BadHandle", "`close` was called on it, on this copy or another. Open a new one"),
+        ("TableFull", "1,024 are open at once, all kinds together (readers, writers, filters, remuxers, feeds, ...). Close those that are done with: nothing closes by itself"),
+        ("BadArg", "An argument that cannot be: a negative size, a `Bytes` of the wrong length, options that exclude each other. The comment of the function says what else it takes for one"),
+        ("NoStream", "The input has none of the streams asked for, or the writer was opened without the one that is written to"),
+        ("NoCodec", "This build of FFmpeg has no such decoder or encoder; `message()` names it. `has_decoder` and `has_encoder` tell beforehand"),
+        ("Limit", "Too large: a picture above 2^28 pixels or 65,535 on a side, a graph of more than 1024 filters, or a copy for which more than 64 MiB would have to wait in memory"),
+        ("Finished", "The writer is finished, or an earlier call on it failed. Only `close` is left"),
+        ("BadOption", "The encoder has no option of that name, or it cannot have that value"),
+        ("NoMemory", "The system gave no memory"),
+        ("NotFound", "There is no such file"),
+        ("InvalidData", "The input is damaged, or no media file. After it `read_frame` can be called again, and goes on behind the damage"),
+        ("FilterRefused", "The graph names a filter, an option or a file that is not allowed. The README says [what is](README.md#safety)"),
+        ("NoFilter", "This build of FFmpeg has no such filter"),
+        ("BadFilterOption", "The filter has no such option"),
+        ("BadGraph", "The graph is malformed, has a loop, does not use every input once, or leaves other ends open than its outputs"),
+        ("Other", "Everything else, as a number: one of the [constants below](#codes-in-ffmpegerrorother), or FFmpeg's own code (`AVERROR`)"),
+      ],
+      has_contents: true,
+      compiled: ["e2e/docs/src/main.pion", "e2e/docs/src/snippets.pion", "e2e/docs/src/each.pion"],
+      folders: ["web/"],
+    },
+    Package::{
+      name: "ffmpeg_stream",
+      files: [
+        ("stream.pion", "The stream, and serving it"),
+        ("reader.pion", "Reading pictures and sound"),
+        ("playlist.pion", "Qualities and sounds"),
+        ("state.pion", "What is asked for, and what was left out"),
+      ],
+      titles: [],
+      constants: "",
+      errors: [],
+      has_contents: true,
+      compiled: ["e2e/docs/src/main.pion"],
+      folders: [],
+    },
+    Package::{
+      name: "ffmpeg_devices",
+      files: [("ffmpeg_devices.pion", "Devices")],
+      titles: [],
+      constants: "",
+      errors: [],
+      has_contents: true,
+      compiled: ["e2e/docs/src/main.pion"],
+      folders: [],
+    },
+    Package::{
+      name: "audio_out",
+      files: [("audio_out.pion", "Playing")],
+      titles: [],
+      constants: "",
+      errors: [],
+      has_contents: true,
+      compiled: ["e2e/docs/src/main.pion"],
+      folders: [],
+    },
+    Package::{
+      name: "whisper",
+      files: [("whisper.pion", "Errors"), ("download.pion", "Loading models down")],
+      titles: [],
+      constants: "",
+      errors: [],
+      has_contents: true,
+      compiled: ["e2e/start/src/main.pion", "e2e/docs/src/main.pion"],
+      folders: [],
+    },
+  ]
+}
+
+fn read(w : World, p : Package, name : String) -> String {
+  let at = "packages/" + p.name + "/" + name
+  match fs_read(w, at) {
+    Ok(s) => s
+    Err(e) => panic(at + ": " + e + " (run it from the root of the repository)")
+  }
+}
+
+/// A heading and what stands under it, before it is known where in the document that will be.
+struct Section {
+  title : String
+  mut intro : String
+  items : Array[Item]
+}
+
+struct Item {
+  /// Several constants that share a comment are one item.
+  names : Array[String]
+  is_fn : Bool
+  is_const : Bool
+  mut code : String
+  text : String
+}
+
+fn starts_one_of(s : String, all : Array[String]) -> Bool {
+  for a in all {
+    if s.starts_with(a) {
+      return true
+    }
+  }
+  false
+}
+
+/// `Batch::recv` of `pub fn Batch::recv(`, `Future` of `pub struct Future[T] {`.
+fn name_of(line : String) -> String {
+  let from = if line.starts_with("pub fn ") {
+    7
+  } else if line.starts_with("pub enum ") {
+    9
+  } else if line.starts_with("pub val struct ") {
+    15
+  } else {
+    11
+  }
+  let mut to = from
+  while to < line.length() && !"([ ".contains(line.slice(to, to + 1)) {
+    to = to + 1
+  }
+  line.slice(from, to)
+}
+
+/// The comment as Markdown: paragraphs, and an item of a list for each of `Errors:` and `Buffer:`.
+fn prose(doc : Array[String]) -> String {
+  let mut out = ""
+  let mut open = false
+  let mut is_code = false
+  for raw in doc {
+    let l = raw.trim()
+    if l.starts_with("```") {
+      out = out + (if is_code || out == "" || out.ends_with("\n\n") { "" } else { "\n\n" }) + l + "\n"
+      is_code = !is_code
+      open = false
+    } else if is_code {
+      out = out + (if raw.starts_with(" ") { raw.slice(1, raw.length()) } else { raw }) + "\n"
+    } else if l == "" {
+      out = out + (if out.ends_with("```\n") { "\n" } else { "\n\n" })
+      open = false
+    } else if starts_one_of(l, ["Errors: ", "Buffer: "]) {
+      out = out + (if out.contains("- **") { "\n" } else if out == "" { "" } else { "\n\n" })
+      out = out + "- **" + l.slice(0, 6) + "**" + l.slice(6, l.length())
+      open = true
+    } else {
+      out = out + (if open { " " } else { "" }) + l
+      open = true
+    }
+  }
+  out
+}
+
+/// `Buf` as a word of its own.
+fn has_buf(code : String) -> Bool {
+  let parts = code.split("Buf")
+  for i in 1..<parts.length() {
+    if parts[i] == "" || " ,)]=\n".contains(parts[i].slice(0, 1)) {
+      return true
+    }
+  }
+  false
+}
+
+/// The value for a key, or else `other`.
+fn look_up(pairs : Array[(String, String)], key : String, other : String) -> String {
+  for pair in pairs {
+    let (k, v) = pair
+    if k == key {
+      return v
+    }
+  }
+  other
+}
+
+/// Every file of the package with the heading for its beginning.
+fn sources(w : World, p : Package) -> Array[(String, String)] {
+  let there = fs_list_dir(w, "packages/" + p.name + "/src")
+  there.sort()
+  if there.is_empty() {
+    panic("nothing in src of " + p.name + " (run it from the root of the repository)")
+  }
+  let out : Array[(String, String)] = []
+  for f in p.files {
+    let (name, title) = f
+    out.push((title, read(w, p, "src/" + name)))
+  }
+  for name in there {
+    if !name.ends_with(".pion") {
+      panic(p.name + "/src/" + name + ": e2e/docs reads only Pion files right there")
+    }
+    if look_up(p.files, name, "?") == "?" {
+      out.push((name.slice(0, name.length() - 5), read(w, p, "src/" + name)))
+    }
+  }
+  out
+}
+
+/// What is public in one file, in its sections.
+fn sections(p : Package, title : String, source : String, wrong : Array[String]) -> Array[Section] {
+  let lines = source.split("\n")
+  let mut now = Section::{ title, intro: "", items: [] }
+  let out = [now]
+  let mut doc : Array[String] = []
+  let mut i = 0
+  while i < lines.length() {
+    let l = lines[i]
+    if l.starts_with("// ---- ") {
+      now = Section::{ title: l.slice(8, l.length()).replace(" ----", ""), intro: "", items: [] }
+      out.push(now)
+      let notes : Array[String] = []
+      while i + 1 < lines.length() && lines[i + 1].starts_with("//") && !lines[i + 1].starts_with("///") {
+        i = i + 1
+        notes.push(lines[i].slice(2, lines[i].length()).trim())
+      }
+      now.intro = prose(notes)
+      doc = []
+    } else if l.starts_with("// -----") && i + 2 < lines.length() && lines[i + 2] == l {
+      let name = lines[i + 1].slice(3, lines[i + 1].length())
+      now = Section::{ title: look_up(p.titles, name, name), intro: "", items: [] }
+      out.push(now)
+      i = i + 2
+      doc = []
+    } else if l.starts_with("///") {
+      doc.push(l.slice(3, l.length()))
+    } else if l.starts_with("pub let ") {
+      let name = l.slice(8, l.length()).split(" ")[0]
+      let last = now.items.length() - 1
+      if doc.is_empty() && i > 0 && lines[i - 1].starts_with("pub let ") && last >= 0 {
+        now.items[last].names.push(name)
+        now.items[last].code = now.items[last].code + "\n" + l
+      } else {
+        now.items.push(Item::{ names: [name], is_fn: false, is_const: true, code: l, text: prose(doc) })
+      }
+      doc = []
+    } else if starts_one_of(l, ["pub fn ", "pub struct ", "pub val struct ", "pub enum "]) {
+      let is_fn = l.starts_with("pub fn ")
+      let mut code = l
+      let mut hidden = false
+      let mut above = "" // comments inside, until it is known whether they belong to a private field
+      let end = if is_fn { " {" } else { "}" }
+      while !lines[i].ends_with(end) {
+        i = i + 1
+        if i == lines.length() {
+          panic("the end of `" + name_of(l) + "` is not where `pionc fmt` puts it")
+        }
+        if lines[i].trim().starts_with("///") {
+          above = above + "\n" + lines[i]
+        } else if lines[i].trim().starts_with("priv ") {
+          hidden = true
+          above = ""
+        } else {
+          code = code + above + "\n" + lines[i]
+          above = ""
+        }
+      }
+      if is_fn {
+        code = code.slice(0, code.length() - 2)
+      } else if code.ends_with("{\n}") {
+        code = code.slice(0, code.length() - 4)
+      } else if hidden {
+        code = code.slice(0, code.length() - 1) + "  // and private fields\n}"
+      }
+      now.items.push(Item::{ names: [name_of(l)], is_fn, is_const: false, code, text: prose(doc) })
+      doc = []
+    } else if !l.starts_with("#derive") {
+      if l.starts_with("pub ") {
+        wrong.push(p.name + "/src: e2e/docs does not know what this is: " + l)
+      }
+      doc = []
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// What `aio` asks of its comments.
+fn check_comments(p : Package, it : Item, wrong : Array[String]) -> Unit {
+  let name = p.name + "/src: `" + it.names[0] + "`"
+  if it.text == "" {
+    wrong.push(name + " has no comment")
+  }
+  if it.is_fn && it.code.contains("-> Result[") && !it.text.contains("- **Errors**: ") {
+    wrong.push(name + " does not say `Errors:`")
+  }
+  if it.is_fn && (it.code.contains("Bytes") || has_buf(it.code)) && !it.text.contains("- **Buffer**: ") {
+    wrong.push(name + " does not say `Buffer:`")
+  }
+}
+
+fn heading(it : Item) -> String {
+  "`" + it.names.join("`, `") + "`"
+}
+
+/// The address GitHub gives a heading: in small letters, without what is no letter, number, `_`, `-` or space. One that
+/// was there before gets a number, so all headings have to come by here in their order.
+fn anchor(title : String, seen : Map[String, Int]) -> String {
+  let mut out = ""
+  let small = "abcdefghijklmnopqrstuvwxyz0123456789_-"
+  let capital = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  for i in 0..<title.length() {
+    let c = title.slice(i, i + 1)
+    if c == " " {
+      out = out + "-"
+    } else if small.contains(c) {
+      out = out + c
+    } else {
+      for k in 0..<capital.length() {
+        if capital.slice(k, k + 1) == c {
+          out = out + small.slice(k, k + 1)
+        }
+      }
+    }
+  }
+  match seen.get(out) {
+    Some(n) => {
+      seen.set(out, n + 1)
+      out + "-" + n.to_string()
+    }
+    None => {
+      seen.set(out, 1)
+      out
+    }
+  }
+}
+
+/// The names of every section, each a link: types, functions, constants, and what each type can do.
+fn contents(all : Array[Section], seen : Map[String, Int]) -> String {
+  let mut out = ""
+  for s in all {
+    out = out + "\n- **[" + s.title + "](#" + anchor(s.title, seen) + ")**\n"
+    let rows : Array[(String, Array[String])] = [("Types", []), ("Functions", []), ("Constants", [])]
+    for it in s.items {
+      let at = anchor(heading(it), seen)
+      for name in it.names {
+        let parts = name.split("::")
+        let kind = if parts.length() == 2 {
+          "`" + parts[0] + "`"
+        } else if it.is_const {
+          "Constants"
+        } else if it.is_fn {
+          "Functions"
+        } else {
+          "Types"
+        }
+        let link = "[`" + parts[parts.length() - 1] + "`](#" + at + ")"
+        let mut is_new = true
+        for row in rows {
+          let (k, links) = row
+          if k == kind {
+            links.push(link)
+            is_new = false
+          }
+        }
+        if is_new {
+          rows.push((kind, [link]))
+        }
+      }
+    }
+    for row in rows {
+      let (kind, links) = row
+      if links.length() > 0 {
+        out = out + "  - " + kind + ": " + links.join(", ") + "\n"
+      }
+    }
+  }
+  out
+}
+
+/// The names of the values of an enum, from its code.
+fn values_of(code : String) -> Array[String] {
+  let out : Array[String] = []
+  for l in code.split("\n") {
+    let t = l.trim()
+    if l.starts_with("  ") && !t.starts_with("//") {
+      out.push(t.split("(")[0])
+    }
+  }
+  out
+}
+
+/// The table of errors, which has to have the same values as the enum.
+fn error_table(p : Package, all : Array[Section], wrong : Array[String]) -> String {
+  let mut out = "| | What it means |\n| --- | --- |\n"
+  let rows : Array[String] = []
+  for row in p.errors {
+    let (name, meaning) = row
+    rows.push(name)
+    out = out + "| `" + name + "` | " + meaning + " |\n"
+  }
+  let mut there : Array[String] = []
+  for s in all {
+    for it in s.items {
+      if it.names[0] == "FfmpegError" {
+        there = values_of(it.code)
+      }
+    }
+  }
+  if there.join(" ") != rows.join(" ") {
+    wrong.push(
+      p.name + ": the table of errors in e2e/docs has other values than the source:\n  " + rows.join(" ") + "\n  " +
+      there.join(" "),
+    )
+  }
+  out
+}
+
+/// API.md, and how many public things are in it.
+fn api(w : World, p : Package, wrong : Array[String]) -> (String, Int) {
+  let all : Array[Section] = []
+  let constants = Section::{ title: p.constants, intro: "", items: [] }
+  for f in sources(w, p) {
+    let (title, source) = f
+    for s in sections(p, title, source, wrong) {
+      let kept = Section::{ title: s.title, intro: s.intro, items: [] }
+      for it in s.items {
+        if it.is_const && p.constants != "" {
+          constants.items.push(it)
+        } else {
+          kept.items.push(it)
+        }
+      }
+      if kept.items.length() > 0 || kept.intro != "" {
+        all.push(kept)
+        if all.length() == 1 && p.constants != "" {
+          all.push(constants)
+        }
+      }
+    }
+  }
+  let title = p.name + ": every public type and function"
+  let from = if p.name == "aio" { "src/aio.pion" } else { "src/" }
+  let mut out = "# " + title + "\n\n<!-- Written from " + from +
+  " by `pionc run packages/aio/e2e/docs -- write`. Do not edit it here. -->\n\n" +
+  (if p.name == "aio" {
+    "How they work together, what every implementation guarantees and what differs: "
+  } else {
+    "How they work together, with examples: "
+  }) + "[README.md](README.md), [中文说明](README.zh.md).\n"
+  if p.has_contents {
+    let seen : Map[String, Int] = Map::new()
+    let _ = anchor(title, seen)
+    let _ = anchor("What there is", seen)
+    if p.errors.length() > 0 {
+      let _ = anchor("What the errors mean", seen)
+    }
+    out = out + "\n## What there is\n" + contents(all, seen)
+    if p.errors.length() > 0 {
+      out = out +
+      "\n## What the errors mean\n\nWhat can fail returns `Result[.., FfmpegError]`. `message()` describes any of them in words, `status()` gives its number.\n\n" +
+      error_table(p, all, wrong)
+    }
+  }
+  let mut n = 0
+  for s in all {
+    out = out + (if s.title == "" { "" } else { "\n## " + s.title + "\n" }) +
+    (if s.intro == "" { "" } else { "\n" + s.intro + "\n" })
+    for it in s.items {
+      n = n + it.names.length()
+      if !p.has_contents {
+        check_comments(p, it, wrong)
+      }
+      out = out + "\n### " + heading(it) + "\n\n```pion\n" + it.code + "\n```\n" +
+      (if it.text == "" { "" } else { "\n" + it.text + "\n" })
+    }
+  }
+  (out, n)
+}
+
+/// Without indentation and empty lines, so that a piece of a function can be shown at the margin.
+fn plain(s : String) -> String {
+  let mut out = "\n"
+  for l in s.split("\n") {
+    if l.trim() != "" {
+      out = out + l.trim() + "\n"
+    }
+  }
+  out
+}
+
+/// The blocks of a language, as `plain` has them.
+fn blocks(text : String, language : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut from = 0
+  let parts = text.split("```")
+  while from + 1 < parts.length() {
+    let b = parts[from + 1]
+    if b.starts_with(language + "\n") {
+      out.push(plain(b.slice(language.length() + 1, b.length())))
+    }
+    from = from + 2
+  }
+  out
+}
+
+/// What there is to type in the blocks for a shell and for pion.toml: without comments, which are in each language.
+fn commands(text : String) -> String {
+  let mut out = ""
+  for language in ["sh", "toml"] {
+    for b in blocks(text, language) {
+      for l in b.split("\n") {
+        let typed = (" " + l).split(" #")[0].trim()
+        if typed != "" {
+          out = out + "\n  " + typed
+        }
+      }
+    }
+  }
+  out
+}
+
+/// The names in backquotes in a cell, sorted: a sentence may have them in another order in another language.
+fn names_in(cell : String) -> String {
+  let parts = cell.split("`")
+  let out : Array[String] = []
+  for i in 0..<parts.length() {
+    if i % 2 == 1 {
+      out.push(parts[i])
+    }
+  }
+  out.sort()
+  out.join(" ")
+}
+
+/// Headings and rows of tables, as far as they have to be the same in every language: their order, the level of a
+/// heading, the cells of a row and the names in them.
+fn shape(text : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut is_code = false
+  for raw in text.split("\n") {
+    let l = raw.trim()
+    if l.starts_with("```") {
+      is_code = !is_code
+    } else if !is_code && l.starts_with("#") {
+      out.push(l.split(" ")[0])
+    } else if !is_code && l.starts_with("|") {
+      let cells : Array[String] = []
+      for cell in l.split("|") {
+        cells.push(names_in(cell))
+      }
+      out.push(cells.join(" | "))
+    }
+  }
+  out
+}
+
+/// The first place where two lists differ, or nothing.
+fn difference(a : Array[String], b : Array[String]) -> String {
+  let mut i = 0
+  while i < a.length() && i < b.length() && a[i] == b[i] {
+    i = i + 1
+  }
+  if i == a.length() && i == b.length() {
+    return ""
+  }
+  let at = fn(all : Array[String]) -> String { if i < all.length() { all[i] } else { "(nothing)" } }
+  "\n  " + at(a) + "\n  " + at(b)
+}
+
+/// `dir` is empty, or a folder of the package that has READMEs of its own, with a `/` at the end.
+fn check_readmes(w : World, p : Package, dir : String, wrong : Array[String]) -> Unit {
+  let en = read(w, p, dir + "README.md")
+  let zh = read(w, p, dir + "README.zh.md")
+  let both = p.name + "/" + dir + "README.md and README.zh.md "
+  let mut code = ""
+  for f in p.compiled {
+    code = code + plain(read(w, p, f))
+  }
+  for page in [("README.md", en), ("README.zh.md", zh)] {
+    let (name, text) = page
+    for b in blocks(text, "pion") {
+      if !code.contains(b) {
+        wrong.push(p.name + "/" + dir + name + ": no compiled file has this:" + b)
+      }
+    }
+  }
+  for language in ["pion", "js"] {
+    if blocks(en, language).join("") != blocks(zh, language).join("") {
+      wrong.push(both + "show different examples")
+    }
+  }
+  if commands(en) != commands(zh) {
+    wrong.push(both + "show different commands:" + commands(en) + "\n  and" + commands(zh))
+  }
+  let other = difference(shape(en), shape(zh))
+  if other != "" {
+    wrong.push(both + "have different headings or tables, first here:" + other)
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let wrong : Array[String] = []
+  let args = args_get(world)
+  let mut is_write = false
+  let named : Array[String] = []
+  for i in 1..<args.length() {
+    if args[i] == "write" {
+      is_write = true
+    } else {
+      named.push(args[i])
+    }
+  }
+  let mut found = 0
+  for p in packages() {
+    if named.length() > 0 && !named.contains(p.name) {
+      continue
+    }
+    found = found + 1
+    let before = wrong.length()
+    let (made, n) = api(world, p, wrong)
+    if is_write {
+      match fs_write(world, "packages/" + p.name + "/API.md", made) {
+        Ok(_) => ()
+        Err(e) => wrong.push(p.name + "/API.md: " + e)
+      }
+    } else if read(world, p, "API.md") != made {
+      wrong.push(p.name + "/API.md is not what its src says: run `pionc run packages/aio/e2e/docs -- write`")
+    }
+    check_readmes(world, p, "", wrong)
+    for dir in p.folders {
+      check_readmes(world, p, dir, wrong)
+    }
+    if p.name == "ffmpeg" {
+      check_options(world, p, wrong)
+    }
+    if wrong.length() == before {
+      io_println(world, p.name + " docs: they match the code, " + n.to_string() + " public types, functions and constants")
+    }
+  }
+  if found < named.length() || found == 0 {
+    wrong.push("no such package here: " + named.join(" "))
+  }
+  for w in wrong {
+    io_eprintln(world, w)
+  }
+  if wrong.length() == 0 { 0 } else { 1 }
+}

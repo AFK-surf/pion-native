@@ -74,6 +74,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 
 - The C tests are rows of `TESTS` in `pion_ffmpeg_test.c`: ThreadSanitizer leaves out those marked `ONE_THREAD`, which the plain build checks by counting every thread that is started, FFmpeg's too, so leave the mark off when in doubt; `scripts/c-suite.sh` runs three parts side by side, so a test makes the files it reads, unless a row marked `MAKES_FILES` does.
 - Tests use only FFmpeg's own encoders (`ffv1`, `mpeg4`, `mpeg2video`, `aac`, `mp2`, `pcm_s16le`, `flac`, `alac`, `vorbis`, `dca`), never `libx264`, and only filters an LGPL build has (`eq` is GPL).
+- `sh bench/against.sh FILM` compares the package with the `ffmpeg` command, job by job, over the same libraries: run it with `--only` the jobs a change is about, before and after. No CI job does.
 - No CI machine has a card of NVIDIA: after a change to devices or to the clock of a variable rate, run the C test and `pion_ffmpeg_cuda_test.c`, which breaks the card for real, by hand on one. FFmpeg before 9 hides a failed copy from such a card, and gives pictures of an odd size wrong: `copy_from_cuda` is there for both.
 
 ### Filter graphs

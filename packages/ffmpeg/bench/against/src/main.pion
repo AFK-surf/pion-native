@@ -1,0 +1,407 @@
+///| Our side of `against.sh`: each job does with the library what a command line beside it does (`against.py` has both).
+///| Pictures and samples go to stdout as raw bytes, which the script throws away while it measures and compares when it checks.
+
+import "ffmpeg"
+
+extern "C" fn against_put(data : Ptr, len : Int64) -> Int
+extern "C" fn against_open(path : Ptr) -> Int
+extern "C" fn against_size(fd : Int) -> Int64
+extern "C" fn against_pread(fd : Int, to : Ptr, len : Int64, at : Int64) -> Int64
+
+fn put(data : Bytes) -> Unit {
+  let rc = unsafe { against_put(bytes_data_ptr(data), data.length().to_int64()) }
+  let _ = data.length()
+  if rc != 0 {
+    panic("cannot write to stdout")
+  }
+}
+
+fn put_frame(frame : ffmpeg::Frame) -> Unit {
+  match frame {
+    Video(p) => put(p.rgba)
+    Audio(a) => put(a.pcm)
+  }
+}
+
+fn some[T](o : Option[T], what : String) -> T {
+  match o {
+    Some(v) => v
+    None => panic(what)
+  }
+}
+
+fn number(s : String) -> Int {
+  some(s.to_int(), "not a number: " + s)
+}
+
+fn times(s : String) -> Array[Int64] {
+  let out : Array[Int64] = []
+  for t in s.split(",") {
+    out.push(number(t).to_int64() * 1000L)
+  }
+  out
+}
+
+// "crf=20:preset=fast"
+fn pairs(s : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  if s.is_empty() {
+    return out
+  }
+  for p in s.split(":") {
+    let kv = p.split("=")
+    out.push((kv[0], kv[1]))
+  }
+  out
+}
+
+fn us(t : Option[Int64]) -> String {
+  match t {
+    Some(v) => v.to_string()
+    None => "N/A"
+  }
+}
+
+fn show(world : World, path : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  let info = ffmpeg::probe(path)?
+  io_println(world, "format=\{info.format} duration=\{us(info.duration_us)} bit_rate=\{info.bit_rate}")
+  for t in info.tags {
+    io_println(world, t.0 + "=" + t.1)
+  }
+  for s in info.streams {
+    io_println(
+      world,
+      "stream=\{s.index} \{s.codec} \{s.profile} \{s.width}x\{s.height} \{s.pixel_format} \{s.fps_num}/\{s.fps_den} \{s.sample_rate} \{s.channels} \{us(s.duration_us)} \{s.bit_rate}",
+    )
+  }
+  Ok(())
+}
+
+fn packets(world : World, path : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  let r = ffmpeg::PacketReader::open(ffmpeg::Source::File(path))?
+  let mut out = StringBuilder::new()
+  while true {
+    match r.next()? {
+      Some(p) => {
+        out.write_string("\{p.stream},\{us(p.pts_us)},\{us(p.dts_us)},\{p.size},\{us(p.pos)},\{if p.keyframe { "K" } else { "_" }}\n")
+        if out.length() > 65536 {
+          put(out.to_string().to_bytes())
+          out = StringBuilder::new()
+        }
+      }
+      None => break
+    }
+  }
+  put(out.to_string().to_bytes())
+  r.close()
+}
+
+// All frames, their formats being the reader's own.
+fn frames(r : ffmpeg::Reader) -> Result[Unit, ffmpeg::FfmpegError] {
+  while true {
+    match r.read_frame()? {
+      Some(f) => put_frame(f)
+      None => break
+    }
+  }
+  r.close()
+}
+
+fn sound_only() -> ffmpeg::ReadOptions {
+  ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), video: false }
+}
+
+fn pictures_only(threads : Int) -> ffmpeg::ReadOptions {
+  ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), audio: false, threads }
+}
+
+fn raw_rgba(size : String, fps : Int, threads : Int) -> ffmpeg::ReadOptions {
+  let wh = size.split("x")
+  ffmpeg::ReadOptions::{
+    ..pictures_only(threads),
+    input: Some(ffmpeg::raw_video("rgba", number(wh[0]), number(wh[1]), fps)),
+  }
+}
+
+fn look(path : String, threads : Int) -> Result[Unit, ffmpeg::FfmpegError] {
+  let r = ffmpeg::FrameReader::open(ffmpeg::Source::File(path), stream=Some(0), threads=threads)?
+  while r.next()?.is_some() {}
+  r.close()
+}
+
+// The pictures shown at some times, by one reader.
+fn pick(path : String, options : ffmpeg::ReadOptions, at : Array[Int64]) -> Result[Unit, ffmpeg::FfmpegError] {
+  let r = ffmpeg::Reader::open(path, options)?
+  for t in at {
+    r.seek(t)?
+    match r.read_frame()? {
+      Some(f) => put_frame(f)
+      None => panic("no picture there")
+    }
+  }
+  r.close()
+}
+
+fn picture_each(path : String, at : Array[Int64]) -> Result[Unit, ffmpeg::FfmpegError] {
+  for t in at {
+    put(some(ffmpeg::picture_at(path, t)?, "no picture there").rgba)
+  }
+  Ok(())
+}
+
+// Raw RGBA files, each `loops` times over, through a graph.
+fn filter_pictures(graph : String, size : String, paths : Array[String], loops : Int, files : Array[String], threads : Int) -> Result[Unit, ffmpeg::FfmpegError] {
+  let wh = size.split("x")
+  let inputs : Array[ffmpeg::FilterInput] = []
+  let readers : Array[ffmpeg::Reader] = []
+  let left : Array[Int] = []
+  for i in 0..<paths.length() {
+    inputs.push(ffmpeg::video_input(number(wh[0]), number(wh[1]), 30, label="in\{i}"))
+    readers.push(ffmpeg::Reader::open(paths[i], raw_rgba(size, 30, 1))?)
+    left.push(loops - 1)
+  }
+  let f = ffmpeg::Filter::open(graph, inputs, files=files, threads=threads)?
+  let sent : Array[Int64] = []
+  for _ in paths {
+    sent.push(0L)
+  }
+  while true {
+    match f.receive()? {
+      Out(frame) => put_frame(frame)
+      Needs(i) => {
+        let mut next = readers[i].read_frame()?
+        if next.is_none() && left[i] > 0 {
+          left[i] = left[i] - 1
+          readers[i].seek(0L)?
+          next = readers[i].read_frame()?
+        }
+        match next {
+          Some(Video(p)) => {
+            let pts_us = sent[i] * 1000000L / 30L
+            sent[i] = sent[i] + 1L
+            let _ = f.send(ffmpeg::Frame::Video(ffmpeg::VideoFrame::{ ..p, pts_us }), input=i)?
+          }
+          _ => f.end(input=i)?
+        }
+      }
+      End => break
+    }
+  }
+  for r in readers {
+    r.close()?
+  }
+  f.close()
+}
+
+fn filter_sound(graph : String, path : String, threads : Int) -> Result[Unit, ffmpeg::FfmpegError] {
+  let r = ffmpeg::Reader::open(path, sound_only())?
+  let info = r.info()?
+  let s = info.streams[some(info.audio, "no sound")]
+  let f = ffmpeg::Filter::open(graph, [ffmpeg::audio_input(s.sample_rate, s.channels)], threads=threads)?
+  while true {
+    match f.receive()? {
+      Out(frame) => put_frame(frame)
+      Needs(_) =>
+      match r.read_frame()? {
+        Some(frame) => {
+          let _ = f.send(frame)?
+        }
+        None => f.end()?
+      }
+      End => break
+    }
+  }
+  r.close()?
+  f.close()
+}
+
+fn film(encoder : String, options : String, threads : Int) -> ffmpeg::WriterConfig {
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder, options: pairs(options) }
+  ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(video), threads }
+}
+
+// A raw file of pictures into a film, without the program seeing one.
+fn encode_raw(from : String, format : String, size : String, to : String, encoder : String, options : String, threads : Int) -> Result[Unit, ffmpeg::FfmpegError] {
+  let wh = size.split("x")
+  let input = Some(ffmpeg::raw_video(format, number(wh[0]), number(wh[1]), 30))
+  let out = ffmpeg::output(to, config=film(encoder, options, threads))
+  ffmpeg::Transcoder::open([ffmpeg::Clip::{ ..ffmpeg::clip(from), input }], [out], threads=threads)?.run()
+}
+
+// Raw RGBA through the program into a writer.
+fn write_pictures(from : String, size : String, to : String, format : String, encoder : String, options : String, muxer : String, threads : Int) -> Result[Unit, ffmpeg::FfmpegError] {
+  let wh = size.split("x")
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(number(wh[0]), number(wh[1]), 30), encoder, options: pairs(options) }
+  let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format, options: pairs(muxer), video: Some(video), threads }
+  let r = ffmpeg::Reader::open(from, raw_rgba(size, 30, 1))?
+  let w = ffmpeg::Writer::open(to, config)?
+  while true {
+    match r.read_frame()? {
+      Some(Video(p)) => w.write_video(p.rgba)?
+      _ => break
+    }
+  }
+  w.finish()?
+  w.close()?
+  r.close()
+}
+
+fn write_sound(from : String, to : String, encoder : String, bit_rate : Int) -> Result[Unit, ffmpeg::FfmpegError] {
+  let r = ffmpeg::Reader::open(from, sound_only())?
+  let info = r.info()?
+  let s = info.streams[some(info.audio, "no sound")]
+  let audio = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(s.sample_rate, s.channels), encoder, bit_rate: bit_rate.to_int64() }
+  let w = ffmpeg::Writer::open(to, ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), audio: [audio] })?
+  while true {
+    match r.read_frame()? {
+      Some(Audio(a)) => w.write_audio(a.pcm)?
+      _ => break
+    }
+  }
+  w.finish()?
+  w.close()?
+  r.close()
+}
+
+fn transcode(from : String, to : String, filter : String, encoder : String, options : String, bit_rate : Int, threads : Int) -> Result[Unit, ffmpeg::FfmpegError] {
+  let audio = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(), encoder: "aac", bit_rate: bit_rate.to_int64() }
+  let config = ffmpeg::WriterConfig::{ ..film(encoder, options, threads), audio: [audio] }
+  ffmpeg::Transcoder::open([ffmpeg::clip(from)], [ffmpeg::output(to, filter=filter, config=config)], threads=threads)?.run()
+}
+
+fn to_raw(from : String, to : String, pixel_format : String, threads : Int) -> Result[Unit, ffmpeg::FfmpegError] {
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "rawvideo", pixel_format }
+  let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "rawvideo", video: Some(video), threads }
+  ffmpeg::Transcoder::open([ffmpeg::clip(from)], [ffmpeg::output(to, map=["0:v:0"], config=config)], threads=threads)?.run()
+}
+
+fn copy(kind : String, from : String, to : String, args : Array[String]) -> Result[Unit, ffmpeg::FfmpegError] {
+  let whole = ffmpeg::clip(from)
+  let _ = match kind {
+    "all" => ffmpeg::remux(to, [whole])?
+    "cut" => {
+      let at = times(args[0])
+      ffmpeg::remux(to, [ffmpeg::Clip::{ ..whole, start_us: at[0], end_us: Some(at[1]), hide_before_start: true }])?
+    }
+    "join" => ffmpeg::remux(to, [whole, ffmpeg::clip(from), ffmpeg::clip(from)])?
+    "sound" => ffmpeg::remux(to, [whole], streams=ffmpeg::Streams::Audio)?
+    "swap" => ffmpeg::remux(to, [whole], streams=ffmpeg::Streams::Video, tracks=[ffmpeg::track(args[0])])?
+    _ => panic("no such copy: " + kind)
+  }
+  Ok(())
+}
+
+fn open_file(path : String) -> Int {
+  let fd = unsafe { against_open(path.as_cstr()) }
+  let _ = path.length()
+  if fd < 0 {
+    panic("cannot open " + path)
+  }
+  fd
+}
+
+// Serves the file in pieces of at most 1 MiB, as a program does that fetches them from somewhere.
+fn serve(feed : ffmpeg::Feed, fd : Int) -> Unit {
+  while true {
+    let range = match feed.next() {
+      Some(r) => r
+      None => return
+    }
+    let mut at = range.offset
+    let end = at + range.length
+    while at < end {
+      let n = (end - at).min(1048576L)
+      let piece = Bytes::new(n.to_int())
+      let got = unsafe { against_pread(fd, bytes_data_ptr(piece), n, at) }
+      if got != n {
+        let _ = feed.fail()
+        return
+      }
+      if !feed.give(at, piece).unwrap_or(false) {
+        break
+      }
+      at = at + n
+    }
+  }
+}
+
+fn from_feed(world : World, path : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  let fd = open_file(path)
+  let feed = ffmpeg::Feed::new(unsafe { against_size(fd) })?
+  let ended : Array[Result[Unit, ffmpeg::FfmpegError]] = []
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { serve(feed, fd) })
+    ended.push(match ffmpeg::Reader::open_feed(feed, sound_only()) {
+      Ok(r) => frames(r)
+      Err(e) => Err(e)
+    })
+    let _ = feed.close()
+  })
+  ended[0]
+}
+
+fn from_memory(world : World, path : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  let data = match fs_read_bytes(world, path) {
+    Ok(b) => b
+    Err(e) => panic(e)
+  }
+  frames(ffmpeg::Reader::open_bytes(data, sound_only())?)
+}
+
+fn run(world : World, a : Array[String]) -> Result[Unit, ffmpeg::FfmpegError] {
+  let files = fn(from : Int) -> Array[String] {
+    let out : Array[String] = []
+    for i in from..<a.length() {
+      out.push(a[i])
+    }
+    out
+  }
+  match a[1] {
+    "show" => show(world, a[2])
+    "packets" => packets(world, a[2])
+    "sound" => frames(ffmpeg::Reader::open(a[2], sound_only())?)
+    "look" => look(a[2], number(a[3]))
+    "raw" => to_raw(a[2], a[3], a[4], number(a[5]))
+    "rgba" => frames(ffmpeg::Reader::open(a[2], pictures_only(number(a[3])))?)
+    "upright" => frames(ffmpeg::Reader::open(a[2], ffmpeg::ReadOptions::{ ..pictures_only(number(a[3])), upright: true })?)
+    "pick" => pick(a[2], pictures_only(number(a[3])), times(a[4]))
+    "each" => picture_each(a[2], times(a[3]))
+    "thumbs" => pick(a[2], ffmpeg::ReadOptions::{ ..pictures_only(number(a[3])), width: number(a[5]) }, times(a[4]))
+    // GRAPH SIZE LOOPS THREADS FILES(or -) IN...
+    "filter" => filter_pictures(a[2], a[3], files(7), number(a[4]), if a[6] == "-" { [] } else { [a[6]] }, number(a[5]))
+    "sound-filter" => filter_sound(a[2], a[3], number(a[4]))
+    "encode" => encode_raw(a[2], a[3], a[4], a[5], a[6], a[7], number(a[8]))
+    "write" => write_pictures(a[2], a[3], a[4], a[5], a[6], a[7], a[8], number(a[9]))
+    "write-sound" => write_sound(a[2], a[3], a[4], number(a[5]))
+    "transcode" => transcode(a[2], a[3], a[4], a[5], a[6], number(a[7]), number(a[8]))
+    "copy" => copy(a[2], a[3], a[4], files(5))
+    "shots" => {
+      let shots = ffmpeg::input("image2", [("framerate", "30"), ("start_number", "1")])
+      frames(ffmpeg::Reader::open(a[2], ffmpeg::ReadOptions::{ ..pictures_only(number(a[3])), input: Some(shots) })?)
+    }
+    "memory" => from_memory(world, a[2])
+    "feed" => from_feed(world, a[2])
+    "url" => frames(ffmpeg::Reader::open_url(a[2], sound_only(), network=ffmpeg::network(protocols=["http", "tcp"]))?)
+    "subtitles" => ffmpeg::write_subtitles(a[3], ffmpeg::read_subtitles(ffmpeg::Source::File(a[2]))?)
+    _ => panic("no such job: " + a[1])
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() == 2 && args[1] == "version" {
+    io_println(world, ffmpeg::version())
+    return 0
+  }
+  if args.length() < 3 {
+    io_eprintln(world, "usage: against JOB ARGUMENTS (see against.py)")
+    return 2
+  }
+  match run(world, args) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "failed: \{e.message()} (\{e.status()})")
+      1
+    }
+  }
+}

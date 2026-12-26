@@ -64,6 +64,31 @@ const HLG_AS_AV1 = [
   'm4NP0MKxxZ8DAAA=',
 ];
 
+// Saturated 1000 cd/m2 red, yellow, green and magenta as BT.709 has them, side by side, in PQ BT.2020: 10-bit VP9.
+const BRIGHT_IN_PQ = [
+  'H4sIAAAAAAAC/5Nyvb94vlNbI6PTdyD+1Mji9LmRw6mppTw1KdepvZHJqbWRSSK4IZ2RAQSYsgR9Z5fs8t3dHby6RdRzZVrwmsaFEJ5YyLpsIO+a7+4eIE8o5HB68JomRgMIVyZ4N1CyiSnkDcQchk',
+  'gGWgGQqzZoXd/YzO/k4NvQ45NYlmZmqGeuZ2hgHO6IwnXp7HCohGgCOf7qOqjbfK43MhYf7Sh9+SutTmB2/pxGBqWtc5pL81I6GhnaWsPiwwIsmxsZlR83t7B+fcjwYO6GJkaGXY0OsxqZQjdMCN3V',
+  'KBC6sZEzdDcQ72xkBAWEQ31x8fzkAw3pJ2a6Lm539XP2d3ENcmlHcUxx8a3kA93JCGvTTyxFVjwDqDgZqNjQEqjaUCEnM6msoEK3rMAy/cRC18UdLqFBjiGe/n4u7ZMNDKzASM/EAAoY5J23lTrMfN',
+  '7IsPhSIwNDwyTPZqcA9h+MvxlkhPh4gD6OqO3/8WalLHu8BwNDRcfUi0Xboi5v3bkkK87XQvnCg/87Vc+sDmWcvz5uwvX7UffzsxWXF5qeiCl498WTP7xxweIpjQwpDNMYHCbNYXAAJhEGhiiFAwwg',
+  '0RPYRBl1MERBqWPi7v7NjQzbu4Cp8GMT49YPjcwA7rsb0poCAAA=',
+];
+
+// Four green (#00c800) pictures of 64x64 as AV1 with no container colour box: one untagged (BT.601 YUV) and one tagged BT.709 in its sequence header OBU.
+const AV1_UNTAGGED = [
+  'H4sIAAAAAAAC/31SP0vDQBR/aaKW4lDRwaFDqkUcVJpaFLeCIEVcHBQERa69BIN3JiRnQCddnRxcRD+AguBXqODiol/D0W9Q310Te9Y/x7289373/r8AgO2Jk9CPAw6QA8lJUnWQ13hYdwDMGR4ECQ',
+  'AwnhxQ+HbMdwDjEgyQt3+M71aDegP+PTm8myIihyjvikOV0/wZDfPC/3l+zdv4KqDiUhEjL7ksFn2PNK7yNV449QkKNqeDvc8iFWHrWSnzB5RF2UviU1e33EY9aJIjylxpYwjuH3koTCRcBdXLrNDe',
+  'W4lGrqe1MXocMTstsB6LFkP5IRYx1Wxu5eL+GIVsugFN5M3MYnKDJO0lZ8FZWXCqjs38Fgn4PEmyEDDZ7covIqvnMAqFglzOY/dm386jVPB8l6k0xZDEYZpT0kRLROlAR/JZrFioYWe1WeqiLfag45',
+  'JKiLUHMCvlFXw71bqSeBlpXCOM2Q76/uY2cnJMhVzkDncVl6esLw0XHZEwZPrI5vzen1G5F0GglkKUs+oap+fh9JZxeIuo5r3IlVtvcTTSR1UbL8IdavjTma/3bxd705tT67Wxqtk5A1jrvdhwXURo',
+  '6MnSoNsPhIZzltWHrjqf1f/T3LADAAA=',
+];
+const AV1_BT709 = [
+  'H4sIAAAAAAAC/31SzUvjQBR/aeIHRaFiBcEesksFBS1NFcVbQZAe9uguCopMOwkNzjQhGSN6cs978eBFFPa0sHvqfU8Ke9yjf4TH9S/ovpkmdqzax7y8eb/3Ne+9AIDtibPQjwMOkAMpSVJ1UNZ4uO',
+  '4AmMs8CBIAYDxpU3hB5iOAcQkGyDMg46XXsF6HkZTDsysicoz3A3Gsapqvs2FdGF3nzbr15weUXSpilCWXxWIQkeZVscZfTn2CF5vT4d6XkAvw+Y9SVtuURZkl8amre35BPWiQDmWu9DFOud/x8FJM',
+  'uEqqP7NM+7YSjVxPa2PqJGJ2+sDNWDQZ3ruxiKnm810u7p1RyKbr0EDZyDzmP5GkteFUnK2KU3Vs5jdJwFdJkqWA+V4PvwuIbH+FKchPy+V0ezdHHy0rN4lK3vNdpioVQhKHaVnJxaaI0plO7GXpYq',
+  'HmnT3PUgd9sQ0dl1xCrDWEWakso+1ca0zii8izGmPOVjCIN/dRkhMq5C73uaukpA/63nDXEQlDpk9txe//HOVfIgjUXogKVl3jAD0c4CbObw3VSS9y5eI9jk5D06oVC/ATAfz1zN+Hc/7O04+Hbxe1',
+  'map5dwGw0zfZcF1AaOze0qDbfwiN5yxrAF3d/Qf4L8h8twMAAA==',
+];
+
 // Ten moving pictures of 160x90 in HEVC, which are 96 lines high in the stream, in another order than they are shown.
 const IN_HEVC = [
   'H4sIAAAAAAAC/31WBVxUW7efGZQSaelUQCQkpUSkpJWSFIFhgpohhhGQbgEpRURKQgERKZFSGgSUi5TSID3UICkIM8w7qPd3/e5779u/s/basXKv/9nngEAgLiT2roezlzsaBIKAjjlA0mgPWSkQCESJxCAQIBDd',
@@ -143,7 +168,10 @@ before(async () => {
     writeFile(at('apart-silent.mp4'), gunzipSync(Buffer.from(FAR_APART.join(''), 'base64')))
       .then(() => ffmpeg('-i', at('apart-silent.mp4'), '-f', 'lavfi', '-i', 'sine=d=39.6', '-c:v', 'copy', '-c:a', 'aac', at('apart.mp4'))),
     writeFile(at('hlg.webm'), gunzipSync(Buffer.from(FOUR_IN_HLG.join(''), 'base64'))),
+    writeFile(at('pq-bright.webm'), gunzipSync(Buffer.from(BRIGHT_IN_PQ.join(''), 'base64'))),
     writeFile(at('hlg-av1.mp4'), gunzipSync(Buffer.from(HLG_AS_AV1.join(''), 'base64'))),
+    writeFile(at('av1-untagged.mp4'), gunzipSync(Buffer.from(AV1_UNTAGGED.join(''), 'base64'))),
+    writeFile(at('av1-bt709.mp4'), gunzipSync(Buffer.from(AV1_BT709.join(''), 'base64'))),
     writeFile(at('hevc.mp4'), gunzipSync(Buffer.from(IN_HEVC.join(''), 'base64'))),
     writeFile(at('text.mp4'), 'This is no video.\n'.repeat(500)),
   ]);
@@ -1291,6 +1319,56 @@ for (const by of ['browser', 'ffmpeg']) {
     assert.ok(r.again < 200, `a frame of another edit takes ${r.again} ms`); // more than a second when each makes the table again
   });
 }
+
+test('bright saturated PQ HDR colours stay saturated instead of washing out', async () => {
+  const r = await page.run(async () => {
+    const media = await load('pq-bright.webm', 'ffmpeg');
+    const four = (picture) => {
+      const c = new OffscreenCanvas(256, 64).getContext('2d');
+      c.drawImage(picture, 0, 0, 256, 64);
+      picture.close();
+      return [32, 96, 160, 224].map((x) => [...c.getImageData(x, 32, 1, 1).data].slice(0, 3));
+    };
+    const { decodedBy, file } = await media.export({}, { copy: 'never' });
+    const frame = four(await media.frame(2e5));
+    const made = await engines.browser.open(file);
+    return { decodedBy, frame, exported: four(await made.frame(2e5)) };
+  });
+  assert.equal(r.decodedBy, 'ffmpeg');
+  // 1000 cd/m2 red, yellow, green and magenta: before scaling down out-of-range highlights, washing out lifted the zero channels
+  // to 48..151 ([[255,87,87],[252,253,151],[97,255,98],[254,48,253]]). sRGB gamma turns tiny linear differences after YUV/LUT
+  // conversion into ~23 on green's R channel while keeping every bar saturated.
+  const wanted = [[255, 0, 0], [255, 255, 0], [0, 255, 0], [255, 0, 255]];
+  for (const what of ['frame', 'exported']) {
+    const off = Math.max(...wanted.flat().map((x, i) => Math.abs(x - r[what].flat()[i])));
+    assert.ok(off <= 30, `${what}: ${JSON.stringify(r[what])}`);
+  }
+});
+
+test('small untagged AV1 uses BT.601 while bitstream-tagged BT.709 AV1 keeps BT.709', async () => {
+  const r = await page.run(async () => {
+    const measure = async (name) => {
+      const media = await load(name, 'browser');
+      const matrix = media.info.streams[media.info.video].matrix;
+      const { decodedBy, file } = await media.export({}, { copy: 'never' });
+      const made = await engines.browser.open(file);
+      const pic = await made.frame(2e5);
+      const c = new OffscreenCanvas(64, 64).getContext('2d');
+      c.drawImage(pic, 0, 0, 64, 64);
+      pic.close();
+      return { matrix, decodedBy, rgb: [...c.getImageData(32, 32, 1, 1).data].slice(0, 3) };
+    };
+    return { untagged: await measure('av1-untagged.mp4'), bt709: await measure('av1-bt709.mp4') };
+  });
+  assert.equal(r.untagged.matrix, 2);
+  assert.equal(r.bt709.matrix, 1);
+  assert.equal(r.untagged.decodedBy, 'browser');
+  assert.equal(r.bt709.decodedBy, 'browser');
+  for (const [label, got] of [['untagged', r.untagged.rgb], ['bt709', r.bt709.rgb]]) {
+    const off = Math.max(Math.abs(got[0] - 0), Math.abs(got[1] - 200), Math.abs(got[2] - 0));
+    assert.ok(off <= 10, `${label}: got ${JSON.stringify(got)}, wanted [0,200,0]`);
+  }
+});
 
 test('HDR that the browser gives in 8-bit RGB is decoded by FFmpeg', async () => {
   await browserFile();

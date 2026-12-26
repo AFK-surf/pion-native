@@ -157,14 +157,18 @@ static void fill_hdr_table(v3u16_t *lut, int size, const SwsColor *src) {
             const float *m = t.to_709 + 3 * k;
             shown[k] = (m[0] * c[0] + m[1] * c[1] + m[2] * c[2]) * gain;
         }
-        // More colourful than BT.709 goes: paler, as far as it must.
+        // More colourful than BT.709 goes: paler below zero, scaled down above one so bright colours do not wash out.
         double y = 0.2126 * shown[0] + 0.7152 * shown[1] + 0.0722 * shown[2];
-        double lo = FFMIN3(shown[0], shown[1], shown[2]), hi = FFMAX3(shown[0], shown[1], shown[2]);
-        double keep = lo < 0 ? y / (y - lo) : 1;
-        keep = hi > 1 ? FFMIN(keep, (1 - y) / (hi - y)) : keep;
+        double lo = FFMIN3(shown[0], shown[1], shown[2]);
+        double keep = lo < 0 && y > lo ? y / (y - lo) : 1;
+        for (int k = 0; k < 3; k++) {
+            shown[k] = y + keep * (shown[k] - y);
+        }
+        double hi = FFMAX3(shown[0], shown[1], shown[2]);
+        double scale = hi > 1 ? 1 / hi : 1;
         uint16_t out[3];
         for (int k = 0; k < 3; k++) {
-            double x = av_clipd(y + keep * (shown[k] - y), 0, 1);
+            double x = av_clipd(shown[k] * scale, 0, 1);
             out[k] = (uint16_t)lround(65535 * (x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055));
         }
         lut[i] = (v3u16_t){out[0], out[1], out[2]};
@@ -8314,9 +8318,12 @@ int64_t pion_ffmpeg_web_reader_config(int64_t h, int32_t index, uint8_t **out, i
         info[3] = par->color_primaries;
         info[4] = par->color_trc;
         info[5] = r->fmt->duration_estimation_method == AVFMT_DURATION_FROM_BITRATE;
-        // Without a decoder FFmpeg may not have seen what the pictures say. The enum may have no sign: -1 by itself.
+        // Without a decoder FFmpeg may not have seen what the pictures say; AV1 still has its parser enabled, which
+        // reads color_config from the sequence header OBU. The enum may have no sign: -1 by itself.
         info[6] = par->color_space;
-        if (!is_matrix(par->color_space) && (par->color_space != AVCOL_SPC_UNSPECIFIED || avcodec_find_decoder(par->codec_id) == NULL)) {
+        if (!is_matrix(par->color_space) &&
+            (par->color_space != AVCOL_SPC_UNSPECIFIED ||
+             (avcodec_find_decoder(par->codec_id) == NULL && par->codec_id != AV_CODEC_ID_AV1))) {
             info[6] = -1;
         }
         info[7] = par->color_range == AVCOL_RANGE_JPEG;

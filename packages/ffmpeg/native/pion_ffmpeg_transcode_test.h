@@ -429,10 +429,10 @@ static void test_transcode_as_is(void) {
         int laced, hdr;
     } LIKE[] = {{AV_PIX_FMT_YUV420P, "stereo", 0, 0},    {AV_PIX_FMT_YUV420P10, "5.1(side)", 0, 1},
                 {AV_PIX_FMT_YUV444P, "mono", 0, 0},      {AV_PIX_FMT_YUV422P10, "quad", 0, 0},
-                {AV_PIX_FMT_YUV420P, "stereo", 1, 0}};
+                {AV_PIX_FMT_YUV420P, "stereo", 1, 0},    {AV_PIX_FMT_GRAY8, "stereo", 0, 0}};
     char in[512], out[512];
     static tc_seen_t a, b;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         tc_make(at(in, "t1.mkv"), (tc_film_t){.format = "matroska", .video = "ffv1", .audio = "pcm_s16le", .pixels = LIKE[i].pixels,
                                               .n = TC_N, .ms = i == 0 ? TC_MS : NULL, .layout = LIKE[i].layout, .samples = 57600,
                                               .hdr = LIKE[i].hdr, .laced = LIKE[i].laced, .sar = {4, 3}});

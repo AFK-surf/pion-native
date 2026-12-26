@@ -845,9 +845,10 @@ static enum AVPixelFormat plain_format(enum AVPixelFormat f, int *full) {
 
 #include "pion_ffmpeg_rgba.h"
 
+// Whether a matrix of video made its numbers.
 static int is_yuv(enum AVPixelFormat f) {
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f);
-    return d != NULL && (d->flags & AV_PIX_FMT_FLAG_RGB) == 0 && d->nb_components >= 3;
+    return d != NULL && (d->flags & AV_PIX_FMT_FLAG_RGB) == 0 && d->nb_components >= 3 && !is_xyz(f);
 }
 
 static int is_hdr(enum AVColorTransferCharacteristic t) { return t == AVCOL_TRC_SMPTE2084 || t == AVCOL_TRC_ARIB_STD_B67; }
@@ -4208,7 +4209,7 @@ static int white_of(enum AVPixelFormat format, int full, int scaled) {
     if (d != NULL && (d->flags & AV_PIX_FMT_FLAG_RGB) != 0 && (d->flags & AV_PIX_FMT_FLAG_PLANAR) != 0 && bits > 8 && !scaled) {
         return 65535;
     }
-    return is_yuv(format) && !full ? 255 << 8 : ((1 << bits) - 1) << (16 - bits);
+    return (is_yuv(format) || is_grey(format)) && !full ? 255 << 8 : ((1 << bits) - 1) << (16 - bits);
 }
 
 // The same for what nothing shows through. It has no limited range, and in the 8 bits of a packed format other gaps.
@@ -4244,6 +4245,8 @@ static int32_t setup_sws(reader_t *r) {
     enum AVColorTransferCharacteristic transfer = transfer_of(r);
     int full = f->color_range == AVCOL_RANGE_JPEG, tone = r->to_sdr && is_hdr(transfer);
     enum AVPixelFormat format = plain_format(f->format, &full);
+    int grey = is_grey(format);
+    full = full || (grey && f->color_range != AVCOL_RANGE_MPEG);
     int ours = !r->deep && rgba_can(format); // the rest is swscale's
     enum AVPixelFormat out = rgba_of(r->deep || (tone && !ours));
     enum AVColorSpace matrix = matrix_or_default(f->colorspace, f->height);
@@ -4307,7 +4310,7 @@ static int32_t setup_sws(reader_t *r) {
         if (r->sws == NULL) {
             return AVERROR(ENOSYS);
         }
-        if (is_yuv(format)) {
+        if (is_yuv(format) || (grey && !full)) {
             sws_setColorspaceDetails(r->sws, sws_getCoefficients(matrix), full, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0,
                                      1 << 16, 1 << 16);
         }
@@ -6325,6 +6328,8 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
         c->color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
         c->color_primaries = matrix == AVCOL_SPC_BT709 ? AVCOL_PRI_BT709 : AVCOL_PRI_SMPTE170M;
         c->color_trc = matrix == AVCOL_SPC_BT709 ? AVCOL_TRC_BT709 : AVCOL_TRC_SMPTE170M;
+    } else if (is_grey(plain)) {
+        c->color_range = AVCOL_RANGE_JPEG; // as swscale makes it: a film that does not say so counts as limited
     }
     if (hdr) {
         c->color_primaries = AVCOL_PRI_BT2020;

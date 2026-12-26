@@ -25,4 +25,5 @@ Drive the network layer via `poll(w, now_us) -> Array[NetEvent]` and
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.2.6 | A replaced packet relay connection reconnected automatically. | Close 4009 emits `RelayDisconnected` for a ready relay, then `RelayReplaced`, and stops retrying that URL. | Handle `RelayReplaced` if the app needs to tell the user. Call `SetRelays` with the URL to re-enable it. |
 | 0.2.5 | QUIC datagrams were sent one at a time. | The driver batches datagrams, forwards ECN and enables the fast UDP path on Apple platforms. | An event loop can use `register_poller` and `unregister_poller` to watch the transport socket. Call `flush_tx` after writes to send without a receive poll. |

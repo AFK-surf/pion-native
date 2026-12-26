@@ -1,0 +1,117 @@
+import "net"
+import "quic"
+import "seep_quic"
+import "websocket"
+
+fn test_relay_write(w : World, fd : Int, bytes : Bytes) -> Unit {
+  guard net::tcp_write_bytes_nb_result(w, fd, bytes, 0) is net::IoResult::Bytes(n) &&
+  n == bytes.length() else { panic("short loopback relay write") }
+}
+
+fn test_relay_admit(w : World, driver : NetDriver, listener : Int, url : String, offset : Int64) -> Int {
+  let entropy = TestEntropy::{state: 287UL}
+  guard seep_quic::RelayServer::new(seep_quic::RelayServerConfig::default(), entropy) is Ok(server) else { panic("relay server") }
+  guard server.accept(now_ms() * 1000L + offset) is Ok(conn) else { panic("accept relay protocol") }
+  let decoder = websocket::Decoder::new(websocket::Role::Server, 4096)
+  let mut fd = -1
+  let mut header = Bytes::new(0)
+  let mut upgraded = false
+  let deadline = now_ms() + 5000L
+  while now_ms() < deadline {
+    let t = now_ms() * 1000L + offset
+    for ev in driver.poll(w, t) {
+      if ev is NetEvent::RelayReady(ready_url) && ready_url == url { return fd }
+    }
+    if fd < 0 && net::tcp_accept_nb_result(w, listener) is net::AcceptResult::Accepted(accepted) {
+      fd = accepted
+    }
+    if fd >= 0 {
+      let read = StringBuilder::with_capacity(4096)
+      if net::tcp_read_nb_result(w, fd, read, 4096) is net::IoResult::Bytes(_) {
+        let bytes = read.to_string().to_bytes()
+        if upgraded {
+          decoder.feed(bytes)
+          while decoder.next_message() is Ok(Some(websocket::Message::Binary(payload))) {
+            server.handle_message(t, conn, payload)
+          }
+        } else {
+          header = header.concat(bytes)
+          if find_http_header_end(header) >= 0 {
+            guard websocket::parse_client_handshake(bytes_to_ascii_string(header)) is Ok(request) &&
+            request.path == "/v1/pkt" &&
+            websocket::try_build_server_handshake(request.key, None) is Ok(response)
+            else { panic("packet relay upgrade") }
+            test_relay_write(w, fd, response.to_bytes())
+            upgraded = true
+          }
+        }
+      }
+      if upgraded {
+        while server.poll_transmit(t, conn) is Some(payload) {
+          test_relay_write(w, fd, websocket::encode_frame(websocket::Frame::binary(payload, None)))
+        }
+      }
+    }
+    sleep_ms(w, 2)
+  }
+  panic("packet relay did not become ready")
+}
+
+fn test_relay_disconnect(w : World, code : Option[Int]) -> Unit {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect(listener >= 0 && net::tcp_set_nonblock_result(w, listener, true).is_ok(), "relay listener")
+  let url = "ws://127.0.0.1:" + tcp_local_port(w, listener).to_string()
+  let t = now_ms() * 1000L
+  let driver = make_driver(w, 78, t)
+  expect(driver.apply(w, t, NetCommand::SetRelays([url])).is_ok(), "configure relay")
+  let fd = test_relay_admit(w, driver, listener, url, 0L)
+  if code is Some(status) {
+    let frame = websocket::CloseFrame::new(status, if status == 4009 { "replaced" } else { "" })
+    test_relay_write(w, fd, websocket::encode_frame(websocket::Frame::close(Some(frame), None)))
+  } else {
+    tcp_close(w, fd)
+  }
+
+  let mut events : Array[String] = []
+  let deadline = now_ms() + 1000L
+  while events.length() == 0 && now_ms() < deadline {
+    for ev in driver.poll(w, now_ms() * 1000L) {
+      match ev {
+        NetEvent::RelayDisconnected(u) => events.push("disconnected " + u)
+        NetEvent::RelayReplaced(u) => events.push("replaced " + u)
+        _ => ()
+      }
+    }
+    if events.length() == 0 { sleep_ms(w, 2) }
+  }
+  let replaced = code == Some(4009)
+  let offset = if replaced { 60000000L } else { 0L }
+  guard driver.relays.get(url) is Some(conn) else { panic("configured relay") }
+  expect(events.length() == (if replaced { 2 } else { 1 }), "disconnect event count")
+  expect(events[0] == "disconnected " + url, "legacy disconnect event")
+  if replaced {
+    expect(events[1] == "replaced " + url, "replacement follows disconnect")
+    expect(conn.next_timeout_us().is_none() && driver.next_timeout_us().is_none(), "no retry timer")
+    let later = now_ms() * 1000L + offset
+    expect(driver.apply(w, later, NetCommand::TriggerNetworkChange).is_ok(), "network change")
+    let _ = driver.poll(w, later)
+    expect(conn.dial.is_none() && conn.next_timeout_us().is_none(), "no dial after one minute or network change")
+    expect(driver.apply(w, later, NetCommand::SetRelays([url])).is_ok(), "explicit rearm")
+  } else {
+    expect(conn.next_timeout_us().is_some(), "normal disconnect schedules backoff")
+  }
+  if code.is_some() { tcp_close(w, fd) }
+  let next_fd = test_relay_admit(w, driver, listener, url, offset)
+  driver.close(w, now_ms() * 1000L + offset)
+  tcp_close(w, next_fd)
+  tcp_close(w, listener)
+}
+
+test "packet relay replacement pauses until SetRelays, even across a network change" (w : World) {
+  test_relay_disconnect(w, Some(4009))
+}
+
+test "ordinary packet relay close and EOF reconnect with backoff" (w : World) {
+  test_relay_disconnect(w, Some(1000))
+  test_relay_disconnect(w, None)
+}

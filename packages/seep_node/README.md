@@ -88,4 +88,5 @@ change at any time, and a connection that moves to another path goes by the limi
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.1.8 | The app could not tell when a newer session took over a packet relay connection. | `take_replaced_relays` drains the most recent 64 replaced relay URLs. | Read the queue after polling if the app needs to tell the user. |
 | 0.1.7 | Outbound data could wait for the next poll. Compaction rebuilt a second in-memory store. | Polls send pending writes before returning, and compaction verifies and writes one snapshot batch at a time. | Event loops can watch the transport with `register_poller` and use `next_timeout_us` for scheduled deadlines. |

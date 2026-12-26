@@ -24,6 +24,7 @@ let max_pending_inbound_per_conn : Int = 32
 let pending_inbound_timeout_us : Int64 = 5000000L
 ///| LAN events kept for `SeepNode::take_lan_events`. The oldest go first.
 let max_lan_events : Int = 256
+let max_replaced_relays : Int = 64
 
 ///| Keep-alive and reconnect backoff policy.
 pub enum KeepAliveProfile {
@@ -179,6 +180,7 @@ pub struct SeepNode {
   priv reconnect_max_ms : Int64
   priv lan : Buckets
   priv wan : Buckets
+  priv replaced_relays : Array[String]
   priv lan_events : Array[seep_lan::BeaconEvent]
   ///| Where the LAN beacon sees each peer now, by its ID in hex.
   priv lan_peer_addrs : Map[String, Array[netaddr::SocketAddr]]
@@ -238,6 +240,7 @@ pub fn SeepNode::start(
     reconnect_max_ms: rmax_ms,
     lan: Buckets::new(),
     wan: Buckets::new(),
+    replaced_relays: [],
     lan_events: [],
     lan_peer_addrs: Map::new(),
   })
@@ -307,6 +310,14 @@ pub fn SeepNode::take_lan_events(self : SeepNode) -> Array[seep_lan::BeaconEvent
   for ev in self.lan_events { events.push(ev) }
   self.lan_events.clear()
   events
+}
+
+///| Drain up to 64 relay replacement notifications, oldest first.
+pub fn SeepNode::take_replaced_relays(self : SeepNode) -> Array[String] {
+  let urls : Array[String] = []
+  for url in self.replaced_relays { urls.push(url) }
+  self.replaced_relays.clear()
+  urls
 }
 
 ///| Limit how fast the content of files moves over one class of path, in all groups and with all peers
@@ -945,6 +956,10 @@ fn SeepNode::handle_net_event(self : SeepNode, w : World, ev : seep_p2p::NetEven
           }
         }
       }
+    }
+    seep_p2p::NetEvent::RelayReplaced(url) => {
+      if self.replaced_relays.length() >= max_replaced_relays { let _ = self.replaced_relays.remove(0) }
+      self.replaced_relays.push(url)
     }
     seep_p2p::NetEvent::LanPeerFound(peer) => {
       self.push_lan_event(seep_lan::BeaconEvent::Found(peer))

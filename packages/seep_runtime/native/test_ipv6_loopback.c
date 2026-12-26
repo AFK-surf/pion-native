@@ -46,3 +46,14 @@ int32_t pion_seep_test_ipv6_port(int32_t fd) {
         return -1;
     return ntohs(address.sin6_port);
 }
+
+/* Make the next close on this test peer reset its loopback connection. */
+int32_t pion_seep_test_linger_reset(int32_t fd) {
+    struct linger reset = {1, 0};
+#ifdef _WIN32
+    return setsockopt((SOCKET)(uintptr_t)(uint32_t)fd, SOL_SOCKET, SO_LINGER,
+                      (const char *)&reset, sizeof(reset));
+#else
+    return setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
+#endif
+}

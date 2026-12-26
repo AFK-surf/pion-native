@@ -2902,11 +2902,17 @@ test('every part of an edit has the sound of its place, from its first moment on
   // Opus needs 80 ms behind a seek until it sounds as it should, so a part that begins inside of it is compared behind that only.
   const edits = [[[0, 0.2], [0.5, 1], [0.1, 0.6]], [[0.5, 1], [0, 0.45]]];
   const sum = (a, b) => a.reduce((all, x, i) => all + x * b[i], 0);
+  // Compare against the exact chirp formula fed to `aevalsrc` rather than host `ffmpeg` decoding the MKV:
+  // FFmpeg 7.x writes AAC `CodecDelay` into Matroska without stripping it on decode, whereas FFmpeg 8.1+ (the Wasm engine) strips it.
+  // Use `d=1.2` so edits ending at `1.0 s` stay clear of Opus tail `DiscardPadding` differences between FFmpeg 6/7 and 9.
+  const chirp = (fromS, count) => Float32Array.from({ length: count }, (_, i) => {
+    const t = fromS + i / 48000;
+    return 0.4 * Math.sin(2 * Math.PI * (200 * t + 2000 * t * t));
+  });
   for (const [codec, ...more] of [['aac'], ['opus'], ['opus', '-opus_delay', '2.5']]) for (const late of [0, 0.31]) {
     const name = `${codec}${more.length}-${late}.mkv`;
-    await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=64x64:r=25:d=1', '-itsoffset', `${late}`, '-f', 'lavfi', '-i', 'aevalsrc=0.4*sin(2*PI*(200*t+2000*t*t)):s=48000:d=1',
+    await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=64x64:r=25:d=1.2', '-itsoffset', `${late}`, '-f', 'lavfi', '-i', 'aevalsrc=0.4*sin(2*PI*(200*t+2000*t*t)):s=48000:d=1.2',
       '-c:v', 'mpeg4', '-c:a', codec, ...more, '-strict', '-2', join(dir, name));
-    const film = await waveOf(join(dir, name)); // from its first sound on
     const waves = await withFfmpeg(name, `(ff, blob, config) => ${JSON.stringify(edits)}.map((edit) => {
       const parts = edit.map(([from, to]) => ({ startUs: from * 1e6, endUs: to * 1e6, speed: 1 }));
       const job = ff.openJob(blob, null, { ...config, parts, audio: true, audioFilters: 'aresample=async=1:first_pts=0' });
@@ -2931,7 +2937,7 @@ test('every part of an edit has the sound of its place, from its first moment on
         assert.ok(before.every((x) => x === 0), `${part}: something is heard before the sound`);
         begin += to - from;
         for (const later of first >= to ? [] : codec === 'opus' && from > late ? [0.1] : [0, 0.1]) {
-          const its = film.subarray((first - late + later) * 48000, (first - late + later + 0.01) * 48000);
+          const its = chirp(first - late + later, 480);
           let [best, off] = [-1, 0];
           for (let k = -72; k <= 72; k++) {
             const heard = wave.subarray(at + later * 48000 + k, at + later * 48000 + k + its.length);

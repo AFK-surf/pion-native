@@ -103,7 +103,7 @@ test "display rotation and mirroring across MP4, MOV, MKV, upright, transcoder c
 
   let rots = [0, 90, 180, 270]
   let mirs = [false, true]
-  let fmts = [("mp4", "mp4"), ("mov", "mov"), ("mkv", "matroska")]
+  let fmts = [("mp4", "mp4"), ("mov", "mov"), ("m4v", "ipod"), ("mkv", "matroska")]
 
   for pair in fmts {
     let (ext, fmt) = pair
@@ -149,6 +149,33 @@ test "display rotation and mirroring across MP4, MOV, MKV, upright, transcoder c
         clean(dir, [name])
       }
     }
+  }
+
+  // WebM container (VP9/VP8) also supports display rotation and mirroring on FFmpeg 6.0+.
+  let src_webm = dir + "/src.webm"
+  let out_webm = dir + "/out.webm"
+  let webm_enc = if has_encoder("libvpx-vp9") { "libvpx-vp9" } else if has_encoder("libvpx") { "libvpx" } else { "" }
+  if webm_enc != "" {
+    let wcfg_w = WriterConfig::{
+      ..writer_config(),
+      format: "webm",
+      video: Some(VideoConfig::{ ..video_config(64, 48, 25), encoder: webm_enc }),
+    }
+    let ww = ok_or_panic(Writer::open(src_webm, wcfg_w), "writer webm")
+    for _ in 0..<3 {
+      ok_or_panic(ww.write_video(frame), "write webm")
+    }
+    ok_or_panic(ww.finish(), "finish webm")
+    ok_or_panic(ww.close(), "close webm")
+    match remux(out_webm, [clip(src_webm)], format="webm", rotation=Some(90), mirrored=Some(true)) {
+      Ok(_) => {
+        let wi = ok_or_panic(probe(out_webm), "probe webm")
+        expect(wi.streams[0].rotation == 90 && wi.streams[0].mirrored, "webm 90+mirrored round-trip")
+      }
+      Err(FfmpegError::Other(code)) if code == COPY_CONTAINER => () // FFmpeg < 6.0
+      Err(e) => panic("remux webm failed: " + e.message())
+    }
+    clean(dir, ["src.webm", "out.webm"])
   }
 
   // 4) Partial override + Transcoder encoder="copy" + remux_keep_cut.

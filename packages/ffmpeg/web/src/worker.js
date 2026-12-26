@@ -3,6 +3,7 @@
 
 import { cardFor } from './card.js';
 import { isWholeFile, planCopy, soundStays } from './copy.js';
+import { patchExport, planPatch } from './patch.js';
 import { COPY, CUT_SHORT, EOF, FfmpegError, INVALID_DATA, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
 import { loadFfmpeg } from './load.js';
 import { openOutput } from './files.js';
@@ -446,10 +447,15 @@ const ops = {
   async plan({ file, edit, size, format, sound = true, sounds = [], overlays = [], copy: wanted, signal }) {
     const { inputs } = await inputsFor(file, edit);
     const hasOutSound = format !== 'gif' && (sounds.length > 0 || (sound && sourcesOf(file).some((s) => s.info.audio !== null)));
+    const all = complete(edit, durations(file));
     const raw = wanted === 'never'
       ? { possible: false, because: 'never', sound: hasOutSound ? 'encode' : 'none' }
-      : await outliving(async () => planCopy(await ffmpeg(), { ...file, edit: complete(edit, durations(file)), size, sound, sounds, overlays, signal }));
-    const { runs, inputs: copyInputs, smartDecoders, smartEncoder, smartBridgeDecode, ...copy } = raw;
+      : await outliving(async () => {
+        const ff = await ffmpeg();
+        const plan = await planCopy(ff, { ...file, edit: all, size, sound, sounds, overlays, signal });
+        return plan.possible || format === 'gif' ? plan : planPatch(ff, { ...file, edit: all, size, sound, sounds, overlays, signal }, plan);
+      });
+    const { runs, inputs: copyInputs, smartDecoders, smartEncoder, smartBridgeDecode, cleanWindows, dirtySpans, patchColorSpace, ...copy } = raw;
     return { ...madeBy(inputs, format === 'gif' ? null : await outsideEncoder(size, file.prefer)), copy };
   },
 
@@ -481,8 +487,13 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
   let fellBack = null;
   // First without encoding anything (whole file or multi-part cut, with H.264 GOP bridges when cuts are non-keyframe),
   // then with new sound (WebCodecs AudioEncoder with FFmpeg AAC fallback), and only then with new pictures.
-  const copyPlan = copy === 'auto' ? await planCopy(ff, { ...file, edit, size, sound, sounds, overlays, signal }) : { possible: false };
+  const isGif = format === 'gif';
+  let copyPlan = copy === 'auto' && !isGif ? await planCopy(ff, { ...file, edit, size, sound, sounds, overlays, signal }) : { possible: false, because: isGif ? 'gif' : 'never' };
+  if (copy === 'auto' && !isGif && !copyPlan.possible) {
+    copyPlan = await planPatch(ff, { ...file, edit, size, sound, sounds, overlays, signal }, copyPlan);
+  }
   const can = copyPlan.possible;
+  const copyReason = can ? null : (copyPlan.because ?? 'changed');
   const lossless = can && sound && sounds.length === 0 && soundStays(file, edit) ? [!copyPlan.smart && isWholeFile(file, edit) ? COPY.ALL : COPY.PARTS] : [];
   let audioInfo = file.prefer?.encode === 'ffmpeg' ? null : undefined;
   const getAudioInfo = async () => {
@@ -500,16 +511,22 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
       const useSoundEnc = copyHasOutSound ? await getAudioInfo() : null;
       const output = await openOutput(handle, name, sink, format);
       try {
-        const done = await copyPictures(ff, {
-          blob: file.blob, info: file.info, inputs: copyPlan.inputs ?? null, output, edit, size, copy: what, sound, sounds,
-          soundEncoder: useSoundEnc,
-          smartRuns: copyPlan.runs ?? null, smartDecoders: copyPlan.smartDecoders ?? null, smartEncoder: copyPlan.smartEncoder ?? null,
-          smartBridgeDecode: copyPlan.smartBridgeDecode ?? 'browser',
-          signal,
-          onProgress: (progress) => tell({ progress, bytes: output.size, decodedBy: null, encodedBy: null }),
-        });
+        const done = copyPlan.patch
+          ? await patchExport(ff, {
+            file, plan: copyPlan, output, edit, size, copy: what, sound, sounds,
+            soundEncoder: useSoundEnc, overlays, signal,
+            onProgress: (progress) => tell({ progress, bytes: output.size, decodedBy: null, encodedBy: null }),
+          })
+          : await copyPictures(ff, {
+            blob: file.blob, info: file.info, inputs: copyPlan.inputs ?? null, output, edit, size, copy: what, sound, sounds,
+            soundEncoder: useSoundEnc,
+            smartRuns: copyPlan.runs ?? null, smartDecoders: copyPlan.smartDecoders ?? null, smartEncoder: copyPlan.smartEncoder ?? null,
+            smartBridgeDecode: copyPlan.smartBridgeDecode ?? 'browser',
+            signal,
+            onProgress: (progress) => tell({ progress, bytes: output.size, decodedBy: null, encodedBy: null }),
+          });
         const made = await output.close();
-        return { ...done, copied: true, encodedUs: copyPlan.encodedUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
+        return { ...done, copied: true, patch: Boolean(copyPlan.patch), because: null, encodedUs: copyPlan.encodedUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
       } catch (error) {
         await output.abort();
         signal.throwIfAborted();
@@ -525,7 +542,6 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
       }
     }
   }
-  const isGif = format === 'gif';
   const how = await inputsOf(sourcesOf(file), edit, file.prefer, { likeJoined: isGif }); // a GIF cannot say that its colours are others
   const { inputs } = how;
   let encoder = isGif || inputs[0].stream === null ? null : await outsideEncoder(size, file.prefer);
@@ -542,7 +558,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
       }));
       const made = await output.close();
       if (firstBroken !== null && encoder !== null) rememberGoodEncoder(firstBroken, encoder);
-      return { ...done, copied: false, encodedUs: done.lengthUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
+      return { ...done, copied: false, patch: false, because: copyReason ?? (fellBack ? 'fallback' : null), encodedUs: done.lengthUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
     } catch (error) {
       await output.abort();
       signal.throwIfAborted();

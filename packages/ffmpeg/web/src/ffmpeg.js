@@ -326,7 +326,7 @@ class Reader {
   }
 }
 
-export const STEP = { DONE: 0, MORE: 1, PACKET: 2, PART: 3 };
+export const STEP = { DONE: 0, MORE: 1, PACKET: 2, PART: 3, PATCH: 4 };
 
 class Job {
   constructor(ff, handle, files) {
@@ -484,6 +484,22 @@ class Job {
   setCopyWindow(copyStartUs, copyEndUs) {
     const [start, end] = [BigInt(Math.round(copyStartUs)), BigInt(Math.round(copyEndUs))];
     this.check(this.ff.core._pion_ffmpeg_web_job_copy_window(this.handle, start, end));
+  }
+
+  /** Restricts verbatim video copying of the current (or upcoming) run to sorted disjoint `[startUs, endUs]` windows. */
+  setCopyWindows(windows) {
+    const { ff } = this;
+    const pairs = windows.flatMap(([startUs, endUs]) => [Math.round(startUs), Math.round(endUs)]);
+    if (pairs.length === 0) {
+      this.check(ff.core._pion_ffmpeg_web_job_copy_windows(this.handle, 0, 0));
+      return;
+    }
+    ff.withNumbers(pairs, (p) => this.check(ff.core._pion_ffmpeg_web_job_copy_windows(this.handle, p, windows.length)));
+  }
+
+  /** Next copy window index (1..count-1) announced by `STEP.PATCH`. */
+  patchWindow() {
+    return this.ff.cell(0);
   }
 
   /** Writes one H.264 Annex B bridge packet into a smart-video copy job at output `ptsUs` with duration `durUs`. */

@@ -104,8 +104,8 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `media.peaks(count, { onProgress, signal })` | 一个 `Float32Array`：把文件分成若干段，每段最响的值，0 到 1；没有声音就报 `no-sound` |
 | `media.samples({ startUs, endUs, signal })` | 一个 `Float32Array`：文件里这一段的声音，最多十分钟，格式是语音识别要的：单声道、每秒 16000 个采样，没有声音的地方是静音；整个文件没有声音就报 `no-sound`，文件在这一段里断掉就报 `incomplete` |
 | `media.lengthUs(edit)` | 剪辑后的视频有多长 |
-| `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`、`height`、`lengthUs`、`bytes`（估计值）、`decodedBy` 和 `encodedBy`（`browser` 或 `ffmpeg`）、`roomBytes`、`copy`（`{ possible: true, sound, bytes, encodedUs }`，其中 `sound` 是 `'copy'`、`'encode'` 或 `'none'`，`encodedUs` 是非关键帧剪口附近需要重编的成片时间线微秒数，画面全部原样复制时为 0；或 `{ possible: false, because, sound, at? }`） |
-| `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`、`bytes`、`lengthUs`、`width`、`height`、`ms`、`copied`、`sound`（`'copy'`、`'encode'` 或 `'none'`，反映实际走的声音路径）、`soundBy`（`'browser'`、`'ffmpeg'`，拷贝或无声时为 `null`）、`encodedUs`、`decodedBy`、`encodedBy`、`storedIn`、`fellBack`（复制或浏览器的编解码器在哪一步失败、因此换了别的办法；没有就是 null）、`release()`；同一时间只能导出一个。`copy` 默认是 `'auto'`：原样复制没有改动的画面，非关键帧 H.264 剪切点仅重编边界 GOP 桥接，声音未改动时对 AAC-LC 只重编剪切处，加了配乐（`sounds`）、调了音量或拼接含无声片段时仍原样复制画面、只重编声音（截断输入与损坏的 NAL 长度会回退到重编，而 NAL 长度完好的包内负载损坏仅在重编时检出）；`'never'` 则一律重新编码，用在 `plan` 里还可以免去为此读文件。凡是需要重新编码声音的导出（包括只转了画面、调低音量等情况），只要浏览器支持，均优先使用 WebCodecs `AudioEncoder` 编码为 48 kHz 双声道 AAC-LC（单声道或 44.1 kHz 源片会转为 48 kHz 双声道），不支持或失败时自动回退 FFmpeg AAC；未改动声音的原样复制保持逐字节不变 |
+| `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`、`height`、`lengthUs`、`bytes`（估计值）、`decodedBy` 和 `encodedBy`（`browser` 或 `ffmpeg`）、`roomBytes`、`copy`（`{ possible: true, sound, bytes, encodedUs, patch? }`，其中 `sound` 是 `'copy'`、`'encode'` 或 `'none'`，`encodedUs` 是非关键帧剪口或改动段落附近需要重编的成片时间线微秒数，画面全部原样复制时为 0，`patch` 为 `true` 表示仅重编改动段落、未改 GOP 原样复制；或 `{ possible: false, because, sound, at? }`） |
+| `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`、`bytes`、`lengthUs`、`width`、`height`、`ms`、`copied`、`patch`（为 `true` 表示仅重编改动段落、未改 GOP 原样复制）、`because`（未走直拷的原因，直拷成功时为 `null`）、`sound`（`'copy'`、`'encode'` 或 `'none'`，反映实际走的声音路径）、`soundBy`（`'browser'`、`'ffmpeg'`，拷贝或无声时为 `null`）、`encodedUs`、`decodedBy`、`encodedBy`、`storedIn`、`fellBack`（复制或浏览器的编解码器在哪一步失败、因此换了别的办法；没有就是 null）、`release()`；同一时间只能导出一个。`copy` 默认是 `'auto'`：原样复制没有改动的画面，非关键帧 H.264/HEVC 剪切点仅重编边界 GOP 桥接，在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时对叠图（`overlays`）、画中画（`over`）、转场（`enter`）、淡入淡出和单段滤镜仅重编改动段落、其余 GOP 原样复制，声音未改动时对 AAC-LC 只重编剪切处，加了配乐（`sounds`）、调了音量或拼接含无声片段时仍原样复制画面、只重编声音（缺少索引结尾的截断输入会闭环报错，损坏的 NAL 长度会回退到重编，而 NAL 长度完好的包内负载损坏仅在重编时检出）；`'never'` 则一律重新编码，用在 `plan` 里还可以免去为此读文件。凡是需要重新编码声音的导出（包括只转了画面、调低音量等情况），只要浏览器支持，均优先使用 WebCodecs `AudioEncoder` 编码为 48 kHz 双声道 AAC-LC（单声道或 44.1 kHz 源片会转为 48 kHz 双声道），不支持或失败时自动回退 FFmpeg AAC；未改动声音的原样复制保持逐字节不变 |
 | `media.plan(edit, { format: 'gif', longSide, fps, … })`、`media.export(edit, { format: 'gif', longSide, fps, overlays, handle, onProgress, signal })` | 换成 GIF 动图，见下文 |
 | `engine.join({ 1: media, 2: another })` | 把几个文件当成一个用，media 的调用除了 `peaks` 和 `samples` 都有；见下文 |
 | `media.close()`、`engine.close()` | 之后再用就会抛出 `closed` |
@@ -170,7 +170,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 - **视频的总长不变，声音也不变**，声音仍是直接切换。转场以切口为中心，两边各占一半。它在前后两段里各自最多占一半，不够长就自动缩短：`ffmpeg-web/edit.js` 里的 `entersOf(edit, { fpsNum, fpsDen })` 会说出每个转场实际占哪些帧，要在界面上画出来时就用它。
 - **每一帧的另一个画面，取自文件里片段两头之外的内容。** 那边没有内容了，就停在第一张或最后一张。旁边那一段在同一个文件里接着放时，也是这样：一个文件只是切成两段的话，就是切口前的最后一张变成切口后的第一张。
 - 这个切口上两段自己的淡出和淡入（`fadeOutUs`、`fadeInUs`）不起作用，整个视频的淡入淡出照常，转场中间的白色也跟着变暗。
-- `frame`、`play` 和 `export` 都有转场，`thumbnails` 没有。设备太慢、来不及同时做两个画面时，播放会用第二个画面稍早的一张，或者先不显示它，声音不停；导出则每一张都等。有转场的导出不会原样复制（`plan` 会说 `transition`）。
+- `frame`、`play` 和 `export` 都有转场，`thumbnails` 没有。设备太慢、来不及同时做两个画面时，播放会用第二个画面稍早的一张，或者先不显示它，声音不停；导出则每一张都等。有转场的导出在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时，只重编转场段落、未改 GOP 原样复制（`plan.copy` 为 `possible: true, patch: true`）；否则不会原样复制（`plan` 会说 `transition` 或 `too-much`）。
 
 **画中画**：剪辑里的 `over` 是一个列表，里面的片段盖在视频上，一个接一个：
 
@@ -185,7 +185,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 
 - **视频的总长不变，声音也不变**：超出结尾的部分会被剪掉，盖上去的片段没有声音。两个片段时间重叠会报 `bad-edit`。
 - 它盖在转场上面，导出时加的图片（`overlays`）又盖在它上面。整个视频淡入淡出时它也跟着变暗；整个视频的 `rotate` 和 `flip` 不会转动它。
-- `frame`、`play` 和 `export` 都有它，`thumbnails` 没有。和转场一样，设备太慢、来不及同时做两个画面时，播放会用稍早的一张，或者先不显示，声音不停；导出则每一张都等。有画中画的导出不会原样复制（`plan` 会说 `over`）。
+- `frame`、`play` 和 `export` 都有它，`thumbnails` 没有。和转场一样，设备太慢、来不及同时做两个画面时，播放会用稍早的一张，或者先不显示，声音不停；导出则每一张都等。有画中画的导出在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时，只重编画中画段落、未改 GOP 原样复制（`plan.copy` 为 `possible: true, patch: true`）；否则不会原样复制（`plan` 会说 `over` 或 `too-much`）。
 - 它实际盖住成片的哪些像素，用 `ffmpeg-web/edit.js` 里的 `overBox(box, { width, height })` 算。
 
 **错误**都是带 `reason` 的 `EngineError`：`cancelled`、`closed`（文件或引擎已经关闭）、`busy`（上一个导出还没完成）、`not-a-video`、`no-decoder`、`no-picture`（文件里没有画面，或者没有一张完整的）、`no-sound`（声音同理）、`bad-edit`、`no-space`、`file-gone`、`incomplete`（见下文）、`out-of-memory`、`failed`。剪辑里如果有表格中没有的字段、数值或类型，就是 `bad-edit`；引擎不会去猜。

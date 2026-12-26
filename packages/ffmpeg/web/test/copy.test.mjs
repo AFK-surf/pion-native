@@ -940,13 +940,16 @@ test('joined H.264 files via engine.join smart-cut non-keyframe boundaries and f
       const fitPlan = await reel.plan({ parts: [{ file: 1, startUs: 0, endUs: 960_000, fit: 'whole' }, { file: 2, startUs: 0, endUs: 960_000 }], aspect: 9 / 16 });
       const sameShapePlan = await reel.plan({ parts: [{ file: 1, startUs: 0, endUs: 960_000, fit: 'whole' }, { file: 2, startUs: 0, endUs: 960_000 }], aspect: 1 });
       const speedPlan = await reel.plan({ parts: [{ file: 1, startUs: 120_000, endUs: 960_000, speed: 2 }, { file: 2, startUs: 0, endUs: 960_000 }] });
+      const speedAllPlan = await reel.plan({ parts: [{ file: 1, startUs: 120_000, endUs: 960_000, speed: 2 }, { file: 2, startUs: 0, endUs: 960_000, speed: 2 }] });
       const lookPlan = await reel.plan({ parts: [{ file: 1, startUs: 120_000, endUs: 960_000, look: 'mono' }, { file: 2, startUs: 0, endUs: 960_000 }] });
+      const lookAllPlan = await reel.plan({ parts: [{ file: 1, startUs: 120_000, endUs: 960_000, look: 'mono' }, { file: 2, startUs: 0, endUs: 960_000, look: 'mono' }] });
       return {
         plan: p.copy, copied: exp.copied, fellBack: exp.fellBack, lengthUs: exp.lengthUs,
         bytes, state, duration: video.duration, frames: video.getVideoPlaybackQuality().totalVideoFrames,
         plan2: p2.copy, copied2: exp2.copied, fellBack2: exp2.fellBack, lengthUs2: exp2.lengthUs, bytes2,
         widePlan: widePlan.copy, wideCopied: wideExp.copied, wideFell: wideExp.fellBack,
-        hevcPlan: hevcPlan.copy, fitPlan: fitPlan.copy, sameShape: sameShapePlan.copy.possible, speedPlan: speedPlan.copy, lookPlan: lookPlan.copy,
+        hevcPlan: hevcPlan.copy, fitPlan: fitPlan.copy, sameShape: sameShapePlan.copy.possible,
+        speedPlan: speedPlan.copy, speedAllPlan: speedAllPlan.copy, lookPlan: lookPlan.copy, lookAllPlan: lookAllPlan.copy,
       };
     } finally {
       await Promise.all([reel, wideReel, hevcReel].map((r) => r.close()));
@@ -963,8 +966,10 @@ test('joined H.264 files via engine.join smart-cut non-keyframe boundaries and f
   assert.deepEqual(res.hevcPlan, { possible: false, because: 'changed', sound: 'encode' });
   assert.deepEqual(res.fitPlan, { possible: false, because: 'changed', sound: 'encode' });
   assert.equal(res.sameShape, true); // there are no bars then
-  assert.deepEqual(res.speedPlan, { possible: false, because: 'changed', sound: 'encode' });
-  assert.deepEqual(res.lookPlan, { possible: false, because: 'changed', sound: 'encode' });
+  assert.deepEqual([res.speedPlan.possible, res.speedPlan.patch], [true, true]);
+  assert.deepEqual(res.speedAllPlan, { possible: false, because: 'changed', sound: 'encode' });
+  assert.deepEqual([res.lookPlan.possible, res.lookPlan.patch], [true, true]);
+  assert.deepEqual(res.lookAllPlan, { possible: false, because: 'changed', sound: 'encode' });
 
   const outPath = at('joined-smart.mp4');
   await writeFile(outPath, Buffer.from(res.bytes));

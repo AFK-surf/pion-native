@@ -431,9 +431,13 @@ test('a transition changes neither the sound nor how long the film is, and its p
     const single = { parts: edit.parts.map(({ file, ...part }) => part) };
     const { copy } = await media.plan(single);
     const { copied } = await media.export(single);
+    // When transitions + non-keyframe cuts exceed the 60% patch cap, fall back to full re-encode with because: 'transition'.
+    const full = { parts: [{ startUs: 0, endUs: 1.5e6 }, { startUs: 1.5e6, endUs: 3e6, enter: { kind: 'black', lengthUs: 1.4e6 } }] };
+    const { copy: fullCopy } = await media.plan(full);
+    const { copied: fullCopied } = await media.export(full);
     await media.close();
-    return [copy, copied];
-  }, edit), [{ possible: false, because: 'transition', sound: 'encode' }, false]);
+    return [copy.possible, copy.patch, copied, fullCopy, fullCopied];
+  }, edit), [true, true, true, { possible: false, because: 'transition', sound: 'encode' }, false]);
 });
 
 // A piece of another film in the upper right corner from frame 10 to 50, over the transition at 25 to 34.
@@ -706,9 +710,13 @@ test('a picture in the picture changes neither the sound nor how long the film i
     const edit = { over: [{ startUs: 0, endUs: 1e6, atUs: 1e6, box }] };
     const { copy } = await media.plan(edit);
     const { copied, lengthUs } = await media.export(edit);
+    // When PiP covers > 60% of the clip, fall back to full re-encode with because: 'over'.
+    const heavy = { over: [{ startUs: 0, endUs: 2.5e6, atUs: 0, box }] };
+    const { copy: heavyCopy } = await media.plan(heavy);
+    const { copied: heavyCopied } = await media.export(heavy);
     await media.close();
-    return [copy, copied, lengthUs];
-  }, BOX), [{ possible: false, because: 'over', sound: 'encode' }, false, 3 * S]);
+    return [copy.possible, copy.patch, copied, lengthUs, heavyCopy, heavyCopied];
+  }, BOX), [true, true, true, 3 * S, { possible: false, because: 'over', sound: 'encode' }, false]);
 });
 
 for (const by of ['card', 'filters']) test(`who moves a picture in the picture waits for no decoder, however long it lay still, by ${by}`, async () => {

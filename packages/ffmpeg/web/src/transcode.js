@@ -1048,7 +1048,7 @@ class BridgeCoder {
  * WebCodecs `SoundEncoder` (queuing raw AAC-LC packets into `job.writeAudioPacket`) or FFmpeg's AAC
  * encoder (`job.pushSound` when `mix !== null && soundEncoderInfo === null`).
  */
-function openAudioPipe(job, { mix, soundEncoderInfo, total, hasOwnSound, signal, onError, check }) {
+export function openAudioPipe(job, { mix, soundEncoderInfo, total, hasOwnSound, signal, onError, check }) {
   const audioPackets = [];
   let audioDone = false;
   const soundEncoder = soundEncoderInfo !== null

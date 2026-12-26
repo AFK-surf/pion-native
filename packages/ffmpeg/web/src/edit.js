@@ -241,21 +241,23 @@ function shownPiece(stream, edit, part) {
   return { width, height, all, picture, left, top, box: { ...box, x: start(part.center.x, all.width, box.width), y: start(part.center.y, all.height, box.height) } };
 }
 
+/** Whether one part leaves its pictures unaltered (no speed, tilt, colour, bars, crop, or canvas size change). */
+export function partPicturesStay(stream, edit, part) {
+  if (!stream || part.speed !== 1 || part.tilt !== 0 || colourFilter(part) !== null) return false;
+  if (edit.canvas !== null) {
+    const own = uprightSize(stream);
+    if (edit.canvas.width !== own.width || edit.canvas.height !== own.height) return false;
+  }
+  const { picture, all, box } = shownPiece(stream, edit, part);
+  if (all.width >= picture.width + 0.5 || all.height >= picture.height + 0.5) return false; // there are bars, or what is in their place
+  return box.width >= all.width - 0.5 && box.height >= all.height - 0.5;
+}
+
 /** Whether an edit leaves every picture as it is, and only takes parts of the file(s). */
 export function picturesStay(stream, edit) {
   const streamOf = typeof stream === 'function' ? stream : () => stream;
   if (edit.rotate !== 0 || edit.flip || fading(edit) || layered(edit)) return false;
-  return edit.parts.every((part) => {
-    const s = streamOf(part);
-    if (!s || part.speed !== 1 || part.tilt !== 0 || colourFilter(part) !== null) return false;
-    if (edit.canvas !== null) {
-      const own = uprightSize(s);
-      if (edit.canvas.width !== own.width || edit.canvas.height !== own.height) return false;
-    }
-    const { picture, all, box } = shownPiece(s, edit, part);
-    if (all.width >= picture.width + 0.5 || all.height >= picture.height + 0.5) return false; // there are bars, or what is in their place
-    return box.width >= all.width - 0.5 && box.height >= all.height - 0.5;
-  });
+  return edit.parts.every((part) => partPicturesStay(streamOf(part), edit, part));
 }
 
 /** `edit` with what it shows turned clockwise by `quarters`, whatever else it does. */

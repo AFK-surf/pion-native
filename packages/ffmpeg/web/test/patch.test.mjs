@@ -1,0 +1,501 @@
+// Partial re-encode ("only-touched") exports in a real browser: re-encodes only modified spans
+// (overlays, PiP, transitions, fades, per-part changes) and copies untouched GOPs verbatim.
+
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { promisify } from 'node:util';
+import { launch } from './chrome.mjs';
+import { serve } from '../serve.mjs';
+
+const run = promisify(execFile);
+const ffmpeg = (...args) => run('ffmpeg', ['-v', 'error', '-y', ...args], { encoding: 'buffer', maxBuffer: 1 << 29 });
+const S = 1e6;
+const [W, H, FPS] = [320, 180, 25];
+const FRAME_BYTES = (W * H * 3) / 2;
+
+let dir, server, chrome, page;
+const at = (name) => join(dir, name);
+let outSeq = 0;
+
+function sha256(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+/** Extracts raw yuv420p frames from an MP4 via FFmpeg without color-space re-scaling. */
+async function rawFrames(path) {
+  const { stdout } = await ffmpeg('-xerror', '-i', path, '-map', '0:v:0', '-fps_mode', 'passthrough', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-');
+  assert.equal(stdout.length % FRAME_BYTES, 0, `${path}: unexpected raw byte length ${stdout.length}`);
+  const count = stdout.length / FRAME_BYTES;
+  return Array.from({ length: count }, (_, i) => stdout.subarray(i * FRAME_BYTES, (i + 1) * FRAME_BYTES));
+}
+
+/** Returns per-frame PTS (seconds) and VUI colour tags via ffprobe. */
+async function frameMeta(path) {
+  const { stdout } = await run('ffprobe', [
+    '-v', 'error', '-select_streams', 'v:0',
+    '-show_entries', 'frame=pts_time,color_range,color_space,color_primaries,color_transfer',
+    '-of', 'json', path,
+  ], { maxBuffer: 1 << 27 });
+  return JSON.parse(stdout).frames;
+}
+
+/** Computes PSNR (dB) between two equal-length raw yuv420p buffers. */
+function psnr(a, b) {
+  let mse = 0;
+  for (let i = 0; i < a.length; i++) {
+    const d = a[i] - b[i];
+    mse += d * d;
+  }
+  mse /= a.length;
+  return mse === 0 ? Infinity : 10 * Math.log10((255 * 255) / mse);
+}
+
+/** Computes mean abs Y/U/V difference on an interior band (avoiding overlay region) between two yuv420p frames. */
+function seamDiff(a, b) {
+  const ySize = W * H;
+  const uvSize = ySize / 4;
+  const meanOf = (off, len) => {
+    let sum = 0;
+    for (let i = 0; i < len; i++) sum += Math.abs(a[off + i] - b[off + i]);
+    return sum / len;
+  };
+  return {
+    y: meanOf(0, ySize),
+    u: meanOf(ySize, uvSize),
+    v: meanOf(ySize + uvSize, uvSize),
+  };
+}
+
+/** Checks Chrome `<video>` playback + 10 seeks around seams without decode errors. */
+async function playAndSeekInChrome(mp4Name, seekTimes) {
+  return page.run(async (mp4Name, seekTimes) => {
+    const v = document.createElement('video');
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = 'auto';
+    v.src = `/media/${mp4Name}`;
+    document.body.appendChild(v);
+    try {
+      await new Promise((resolve, reject) => {
+        v.onloadedmetadata = resolve;
+        v.onerror = () => reject(new Error(`load error: ${v.error?.message || v.error?.code}`));
+      });
+      if (!Number.isFinite(v.duration) || v.duration <= 0) throw new Error(`bad duration ${v.duration}`);
+      v.playbackRate = 4;
+      await v.play();
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('play timeout')), 20_000);
+        v.onended = () => { clearTimeout(t); resolve(); };
+        v.onerror = () => { clearTimeout(t); reject(new Error(`play error: ${v.error?.message || v.error?.code}`)); };
+      });
+      for (const s of seekTimes) {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error(`seek ${s} timeout`)), 8_000);
+          v.onseeked = () => { clearTimeout(t); resolve(); };
+          v.onerror = () => { clearTimeout(t); reject(new Error(`seek ${s} error: ${v.error?.message || v.error?.code}`)); };
+          v.currentTime = Math.min(Math.max(0, s), Math.max(0, v.duration - 0.05));
+        });
+        if (v.readyState < 2 || v.videoWidth === 0) throw new Error(`seek ${s}: blank video`);
+      }
+      return { ok: true, duration: v.duration, width: v.videoWidth, height: v.videoHeight };
+    } finally {
+      v.pause();
+      v.removeAttribute('src');
+      v.load();
+      v.remove();
+    }
+  }, mp4Name, seekTimes);
+}
+
+/** Verifies FFmpeg can seek to each timestamp and decode cleanly with -xerror. */
+async function ffmpegSeeks(path, seekTimes) {
+  for (const s of seekTimes) {
+    const { stderr } = await ffmpeg('-xerror', '-ss', String(s), '-i', path, '-frames:v', '3', '-f', 'null', '-');
+    assert.equal(stderr.toString(), '', `${path} seek ${s}s had ffmpeg errors`);
+  }
+}
+
+/** Generates a 12s 25fps H.264 BT.709 clip via browser VideoEncoder (exact 2s closed GOP = 50 frames). */
+async function makeBrowserH264(rawName, mp4Name, { filter, tone, seconds = 12, bt601 = false }) {
+  const cs = bt601
+    ? 'scale=out_color_matrix=bt601:out_range=tv,format=yuv420p,setparams=color_primaries=smpte170m:color_trc=smpte170m:colorspace=smpte170m'
+    : 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709';
+  const tags = bt601
+    ? ['-colorspace', 'smpte170m', '-color_primaries', 'smpte170m', '-color_trc', 'smpte170m', '-color_range', 'tv']
+    : ['-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv'];
+  await ffmpeg(
+    '-f', 'lavfi', '-i', filter,
+    '-f', 'lavfi', '-i', `aevalsrc=0.35*sin(2*PI*t*${tone}):s=48000:d=${seconds}`,
+    '-vf', cs, '-c:v', 'mpeg4', '-q:v', '2', '-g', '50', ...tags,
+    '-c:a', 'aac', '-b:a', '128k', '-shortest', at(rawName),
+  );
+  const b64 = await page.run(async (rawName, canvas) => {
+    const media = await engine.open(await bytes(rawName));
+    const { file } = await media.export(canvas ? { canvas } : {}, { copy: 'never', videoBitRate: 4e6 });
+    await media.close();
+    return toBase64(file);
+  }, rawName, bt601 ? null : { width: W, height: H, fps: FPS });
+  await writeFile(at(mp4Name), Buffer.from(b64, 'base64'));
+}
+
+before(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'ffmpeg-web-patch-'));
+  server = await serve(0, { '/media/': `${dir}/` });
+  chrome = await launch({ args: ['--disable-gpu'] });
+  page = await chrome.page(`http://localhost:${server.address().port}/test/engine.html`);
+  await page.until(() => window.ready);
+  await page.run(() => {
+    window.bytes = async (name) => (await fetch(`/media/${name}`)).blob();
+    window.toBase64 = (blob) => new Promise((resolve) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result.slice(r.result.indexOf(',') + 1));
+      r.readAsDataURL(blob);
+    });
+    window.makeBadge = (color, w = 96, h = 40) => {
+      const c = new OffscreenCanvas(w, h);
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(8, 8, w - 16, h - 16);
+      return c.convertToBlob({ type: 'image/png' });
+    };
+  });
+
+  // Main 12s BT.709 clip A (300 frames @ 25fps, 2s GOP = 50 frames), moving bars + frame counter pattern.
+  await makeBrowserH264('raw-a.mp4', 'clip-a.mp4', {
+    filter: `testsrc2=s=${W}x${H}:r=${FPS}:d=12`,
+    tone: 440,
+    seconds: 12,
+  });
+  // Second 12s BT.709 clip B for joins, dissolves, and PiP.
+  await makeBrowserH264('raw-b.mp4', 'clip-b.mp4', {
+    filter: `smptehdbars=s=${W}x${H}:r=${FPS}:d=12,hue=h=t*25`,
+    tone: 660,
+    seconds: 12,
+  });
+  // Static BT.709 clip for strict seam color/luma <= 1.0 level verification.
+  await makeBrowserH264('raw-static.mp4', 'static-709.mp4', {
+    filter: `smptehdbars=s=${W}x${H}:r=${FPS}:d=12`,
+    tone: 330,
+    seconds: 12,
+  });
+  // Mismatched-size 160x90 clip for PiP source (different resolution from main clip).
+  await ffmpeg(
+    '-f', 'lavfi', '-i', `testsrc=s=160x90:r=${FPS}:d=6`,
+    '-vf', 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709',
+    '-c:v', 'mpeg4', '-q:v', '2', '-g', '25', at('pip-small.mp4'),
+  );
+  // External BGM audio track for #272 + PR #3 combined test.
+  await ffmpeg('-f', 'lavfi', '-i', 'aevalsrc=0.25*sin(2*PI*t*880):s=48000:d=12', '-c:a', 'aac', '-b:a', '128k', at('bgm.m4a'));
+  // Truncated copy of clip-a.mp4 (cut in half) for fail-closed test at open().
+  const fullBuf = await (await import('node:fs/promises')).readFile(at('clip-a.mp4'));
+  await writeFile(at('truncated.mp4'), fullBuf.subarray(0, Math.floor(fullBuf.length * 0.55)));
+  // MKV copy truncated mid-file so open() succeeds with missing.fromUs === null and patchExport() must fail closed.
+  await ffmpeg('-i', at('clip-a.mp4'), '-c', 'copy', at('clip-a.mkv'));
+  const mkvBuf = await (await import('node:fs/promises')).readFile(at('clip-a.mkv'));
+  await writeFile(at('truncated.mkv'), mkvBuf.subarray(0, Math.floor(mkvBuf.length * 0.55)));
+  // Faststart copy (moov at front) truncated mid-mdat so open() reports missing.fromUs and exports intact prefix cleanly.
+  await ffmpeg('-i', at('clip-a.mp4'), '-c', 'copy', '-movflags', '+faststart', at('faststart.mp4'));
+  const fsBuf = await (await import('node:fs/promises')).readFile(at('faststart.mp4'));
+  await writeFile(at('truncated-mdat.mp4'), fsBuf.subarray(0, Math.floor(fsBuf.length * 0.55)));
+});
+
+after(async () => {
+  await chrome?.close();
+  server?.close();
+  await rm(dir, { recursive: true, force: true });
+});
+
+async function runSingle(name, edit = {}, options = {}) {
+  const { data, ...done } = await page.run(async (name, edit, options) => {
+    const media = await engine.open(await bytes(name));
+    const soundMedias = [];
+    try {
+      const ovs = await Promise.all((options.overlaySpecs ?? []).map(async (s) => ({
+        image: await makeBadge(s.color, s.w, s.h),
+        x: s.x, y: s.y, width: s.width, height: s.height, fromUs: s.fromUs, untilUs: s.untilUs,
+      })));
+      const sounds = [];
+      for (const s of options.soundSpecs ?? []) {
+        const sm = await engine.open(await bytes(s.file));
+        soundMedias.push(sm);
+        sounds.push({ media: sm, atUs: s.atUs ?? 0, volume: s.volume ?? 0.5 });
+      }
+      const opts = {
+        ...(options.copy ? { copy: options.copy } : {}),
+        ...(ovs.length ? { overlays: ovs } : {}),
+        ...(sounds.length ? { sounds } : {}),
+        ...(options.videoBitRate ? { videoBitRate: options.videoBitRate } : {}),
+      };
+      const plan = await media.plan(edit, opts);
+      const ticks = [];
+      const res = await media.export(edit, { ...opts, onProgress: (p) => ticks.push(p) });
+      const { file, ...rest } = res;
+      return { ...rest, plan, ticks, data: await toBase64(file) };
+    } finally {
+      for (const sm of soundMedias) await sm.close();
+      await media.close();
+    }
+  }, name, edit, options);
+  const outName = `patch-out-${++outSeq}.mp4`;
+  await writeFile(at(outName), Buffer.from(data, 'base64'));
+  return { ...done, outName, path: at(outName) };
+}
+
+async function runJoined(names, edit, options = {}) {
+  const { data, ...done } = await page.run(async (names, edit, options) => {
+    const medias = await Promise.all(names.map(async (n) => engine.open(await bytes(n))));
+    const reel = engine.join(Object.fromEntries(medias.map((m, i) => [i + 1, m])));
+    try {
+      const ovs = await Promise.all((options.overlaySpecs ?? []).map(async (s) => ({
+        image: await makeBadge(s.color, s.w, s.h),
+        x: s.x, y: s.y, width: s.width, height: s.height, fromUs: s.fromUs, untilUs: s.untilUs,
+      })));
+      const opts = {
+        ...(options.copy ? { copy: options.copy } : {}),
+        ...(ovs.length ? { overlays: ovs } : {}),
+        ...(options.videoBitRate ? { videoBitRate: options.videoBitRate } : {}),
+      };
+      const plan = await reel.plan(edit, opts);
+      const { file, ...rest } = await reel.export(edit, opts);
+      return { ...rest, plan, data: await toBase64(file) };
+    } finally {
+      await reel.close();
+      for (const m of medias) await m.close();
+    }
+  }, names, edit, options);
+  const outName = `patch-out-${++outSeq}.mp4`;
+  await writeFile(at(outName), Buffer.from(data, 'base64'));
+  return { ...done, outName, path: at(outName) };
+}
+
+test('head title + mid-clip image + dissolve: untouched frames are byte-identical, modified frames PSNR >= 40 dB, 3-player seek ok', async () => {
+  // 24s joined reel (clip-a 12s + clip-b 12s): 2s head title, 0.4s dissolve at 12s, 2s image at 16s..18s.
+  const edit = {
+    canvas: { width: W, height: H, fps: FPS },
+    parts: [
+      { file: 1, startUs: 0, endUs: 12 * S },
+      { file: 2, startUs: 0, endUs: 12 * S, enter: { kind: 'dissolve', lengthUs: 0.4 * S } },
+    ],
+  };
+  const overlaySpecs = [
+    { color: '#cc2222', x: 0.05, y: 0.05, width: 0.3, height: 0.2, fromUs: 0, untilUs: 2 * S },
+    { color: '#22aa44', x: 0.6, y: 0.7, width: 0.3, height: 0.2, fromUs: 16 * S, untilUs: 18 * S },
+  ];
+  const patched = await runJoined(['clip-a.mp4', 'clip-b.mp4'], edit, { overlaySpecs });
+  const full = await runJoined(['clip-a.mp4', 'clip-b.mp4'], edit, { overlaySpecs, copy: 'never', videoBitRate: 8e6 });
+
+  assert.equal(patched.plan.copy.possible, true, JSON.stringify(patched.plan.copy));
+  assert.equal(patched.plan.copy.patch, true);
+  assert.equal(patched.copied, true);
+  assert.equal(patched.patch, true);
+  assert.equal(patched.because, null);
+  assert.equal(patched.fellBack, null);
+  assert.equal(full.copied, false);
+  assert.equal(full.because, 'never');
+  assert.ok(patched.plan.copy.encodedUs > 0 && patched.plan.copy.encodedUs < 12 * S, `encodedUs=${patched.plan.copy.encodedUs}`);
+
+  const [srcA, srcB, got, ref, meta] = await Promise.all([
+    rawFrames(at('clip-a.mp4')),
+    rawFrames(at('clip-b.mp4')),
+    rawFrames(patched.path),
+    rawFrames(full.path),
+    frameMeta(patched.path),
+  ]);
+  assert.equal(got.length, 600, 'exact 24s @ 25fps frame count');
+  assert.equal(ref.length, 600);
+
+  // Untouched interior ranges: [4s..10s) of clip-a (frames 100..249) and [20s..24s) of clip-b (frames 500..599) must be byte-identical.
+  for (let i = 100; i < 250; i++) {
+    assert.equal(sha256(got[i]), sha256(srcA[i]), `untouched clip-a frame ${i} must be byte-identical`);
+  }
+  for (let i = 500; i < 600; i++) {
+    assert.equal(sha256(got[i]), sha256(srcB[i - 300]), `untouched clip-b frame ${i} must be byte-identical`);
+  }
+
+  // Modified frames (head title 0..49, dissolve 295..304, mid image 400..449) match full re-encode at PSNR >= 40 dB.
+  let minPsnr = Infinity;
+  for (const [a, b] of [[0, 50], [295, 305], [400, 450]]) {
+    for (let i = a; i < b; i++) {
+      const p = psnr(got[i], ref[i]);
+      if (p < minPsnr) minPsnr = p;
+    }
+  }
+  assert.ok(minPsnr >= 40, `modified frame min PSNR ${minPsnr.toFixed(2)} dB < 40 dB`);
+
+  // Strictly monotonic timestamps (40ms grid) and uniform VUI colour tags across every frame.
+  for (let i = 0; i < meta.length; i++) {
+    const pts = Number(meta[i].pts_time);
+    assert.ok(Math.abs(pts - i / FPS) <= 0.002, `frame ${i} pts=${pts}`);
+    assert.equal(meta[i].color_range, meta[0].color_range, `frame ${i} color_range mismatch`);
+    assert.equal(meta[i].color_space, meta[0].color_space, `frame ${i} color_space mismatch`);
+    assert.equal(meta[i].color_primaries, meta[0].color_primaries, `frame ${i} color_primaries mismatch`);
+    assert.equal(meta[i].color_transfer, meta[0].color_transfer, `frame ${i} color_transfer mismatch`);
+  }
+
+  // Playback + 10 seeks around all seams in Chrome <video> and FFmpeg -xerror.
+  const seeks = [0.2, 1.9, 2.0, 2.1, 11.8, 12.0, 12.2, 15.9, 18.0, 22.5];
+  await ffmpegSeeks(patched.path, seeks);
+  const played = await playAndSeekInChrome(patched.outName, seeks);
+  assert.equal(played.ok, true);
+});
+
+test('seam colour/luma continuity is <= 1.0 level on static BT.709 clip with mid-clip overlay', async () => {
+  // Overlay occupies [4s, 6s) in top-left corner; seams lie at frame 100 (4.0s) and frame 150 (6.0s).
+  // Put overlay at [4.0s, 5.0s) so frames [5.0s..6.0s) are re-encoded clean tail right next to copied frame 150!
+  const overlaySpecs = [{ color: '#dd3333', x: 0.05, y: 0.05, width: 0.25, height: 0.2, fromUs: 4 * S, untilUs: 5 * S }];
+  const out = await runSingle('static-709.mp4', {}, { overlaySpecs });
+  assert.equal(out.copied, true);
+  assert.equal(out.plan.copy.patch, true);
+  const [src, got, meta] = await Promise.all([rawFrames(at('static-709.mp4')), rawFrames(out.path), frameMeta(out.path)]);
+  assert.equal(got.length, 300);
+
+  // Clean head [0..99] and clean tail [150..299] byte-identical to source.
+  for (let i = 0; i < 100; i++) assert.equal(sha256(got[i]), sha256(src[i]), `head frame ${i}`);
+  for (let i = 150; i < 300; i++) assert.equal(sha256(got[i]), sha256(src[i]), `tail frame ${i}`);
+
+  // Exit seam: last re-encoded clean frame (149) vs first copied frame (150) must match within <= 1.0 level.
+  const d = seamDiff(got[149], got[150]);
+  assert.ok(d.y <= 1.0 && d.u <= 1.0 && d.v <= 1.0, `exit seam diff too high: Y=${d.y.toFixed(3)} U=${d.u.toFixed(3)} V=${d.v.toFixed(3)}`);
+  assert.equal(meta[149].color_space, meta[150].color_space);
+  assert.equal(meta[149].color_range, meta[150].color_range);
+});
+
+test('PiP (#294) + added music (#272) + per-part colour/speed keep untouched spans byte-identical', async () => {
+  // 1. PiP with mismatched-resolution source (pip-small.mp4 160x90 on 320x180 clip-a) at [4s..6s).
+  const pipEdit = {
+    canvas: { width: W, height: H, fps: FPS },
+    parts: [{ file: 1, startUs: 0, endUs: 12 * S }],
+    over: [{ file: 2, startUs: 0, endUs: 2 * S, atUs: 4 * S, box: { x: 0.65, y: 0.6, width: 0.3, height: 0.3 } }],
+  };
+  const pipOut = await runJoined(['clip-a.mp4', 'pip-small.mp4'], pipEdit);
+  assert.deepEqual([pipOut.plan.copy.possible, pipOut.plan.copy.patch, pipOut.copied, pipOut.fellBack], [true, true, true, null]);
+  const [srcA, pipFrames] = await Promise.all([rawFrames(at('clip-a.mp4')), rawFrames(pipOut.path)]);
+  assert.equal(pipFrames.length, 300);
+  for (let i = 0; i < 100; i++) assert.equal(sha256(pipFrames[i]), sha256(srcA[i]), `PiP clean head frame ${i}`);
+  for (let i = 150; i < 300; i++) assert.equal(sha256(pipFrames[i]), sha256(srcA[i]), `PiP clean tail frame ${i}`);
+
+  // 2. Added BGM (#272) + head title overlay: video partial-copies, audio re-encodes via AudioEncoder/FFmpeg.
+  const musicOut = await runSingle('clip-a.mp4', {}, {
+    overlaySpecs: [{ color: '#2244cc', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 0, untilUs: 2 * S }],
+    soundSpecs: [{ file: 'bgm.m4a', atUs: 0, volume: 0.5 }],
+  });
+  assert.deepEqual([musicOut.plan.copy.possible, musicOut.plan.copy.patch, musicOut.plan.copy.sound, musicOut.copied], [true, true, 'encode', true]);
+  const musicFrames = await rawFrames(musicOut.path);
+  assert.equal(musicFrames.length, 300);
+  for (let i = 50; i < 300; i++) assert.equal(sha256(musicFrames[i]), sha256(srcA[i]), `music+overlay clean frame ${i}`);
+
+  // 3. Per-part colour + speed: part 0 (4s @ 2x = 2s, mono) re-encodes, part 1 (8s @ 1x) copies verbatim.
+  const partEdit = {
+    parts: [
+      { startUs: 0, endUs: 4 * S, speed: 2, look: 'mono' },
+      { startUs: 4 * S, endUs: 12 * S },
+    ],
+  };
+  const partOut = await runSingle('clip-a.mp4', partEdit);
+  assert.deepEqual([partOut.plan.copy.possible, partOut.plan.copy.patch, partOut.copied, partOut.fellBack], [true, true, true, null]);
+  const partFrames = await rawFrames(partOut.path);
+  assert.equal(partFrames.length, 250, '2s + 8s = 10s @ 25fps');
+  for (let i = 50; i < 250; i++) assert.equal(sha256(partFrames[i]), sha256(srcA[i + 50]), `per-part untouched frame ${i}`);
+});
+
+test('re-open exported patch MP4 and re-cut across seams loses zero frames', async () => {
+  const first = await runSingle('clip-a.mp4', {}, {
+    overlaySpecs: [{ color: '#ee8800', x: 0.1, y: 0.1, width: 0.25, height: 0.2, fromUs: 0, untilUs: 2 * S }],
+  });
+  assert.equal(first.copied, true);
+  // Re-open the patched MP4 and trim across the seam (1.0s .. 9.0s = 8.0s = 200 frames).
+  const second = await runSingle(first.outName, { parts: [{ startUs: 1 * S, endUs: 9 * S }] });
+  assert.equal(second.copied, true);
+  assert.equal(second.fellBack, null);
+  const [firstFrames, secondFrames] = await Promise.all([rawFrames(first.path), rawFrames(second.path)]);
+  assert.equal(secondFrames.length, 200, 're-cut must keep exact 200 frames');
+  for (let i = 25; i < 200; i++) {
+    assert.equal(sha256(secondFrames[i]), sha256(firstFrames[i + 25]), `re-cut copied frame ${i} mismatch`);
+  }
+  await ffmpegSeeks(second.path, [0.1, 0.9, 1.0, 1.1, 4.0, 7.5]);
+});
+
+test('cancel mid-patch export leaves no stale state and truncated input fails closed', async () => {
+  const res = await page.run(async () => {
+    const media = await engine.open(await bytes('clip-a.mp4'));
+    const ov = [
+      { image: await makeBadge('#9922cc'), x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 0, untilUs: 2e6 },
+      { image: await makeBadge('#2299cc'), x: 0.5, y: 0.5, width: 0.3, height: 0.2, fromUs: 6e6, untilUs: 8e6 },
+    ];
+    try {
+      const ac = new AbortController();
+      let aborted = false;
+      const timer = setTimeout(() => ac.abort(), 15);
+      try {
+        await media.export({}, {
+          overlays: ov,
+          signal: ac.signal,
+          onProgress: (p) => { if (p > 0) ac.abort(); },
+        });
+      } catch (e) {
+        aborted = e?.name === 'AbortError' || e?.reason === 'cancelled';
+      } finally {
+        clearTimeout(timer);
+      }
+      // Next export on the same media must succeed cleanly.
+      const next = await media.export({}, { overlays: ov });
+      return { aborted, nextCopied: next.copied, nextPatch: next.patch, nextBytes: next.bytes, nextFellBack: next.fellBack };
+    } finally {
+      await media.close();
+    }
+  });
+  assert.equal(res.aborted, true, 'cancelled patch export must reject with AbortError');
+  assert.deepEqual([res.nextCopied, res.nextPatch, res.nextFellBack], [true, true, null]);
+  assert.ok(res.nextBytes > 50_000);
+
+  // Truncated inputs without a known prefix end must fail closed (moov-at-end at open() and truncated MKV during patchExport()).
+  for (const badFile of ['truncated.mp4', 'truncated.mkv']) {
+    const trunc = await page.run(async (badFile) => {
+      let media = null;
+      try {
+        media = await engine.open(await bytes(badFile));
+        const ov = [{ image: await makeBadge('#cc2222'), x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 0, untilUs: 2e6 }];
+        await media.export({}, { overlays: ov });
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, name: e?.name, reason: e?.reason, message: e?.message };
+      } finally {
+        await media?.close();
+      }
+    }, badFile);
+    assert.equal(trunc.ok, false, `${badFile} must fail closed, got ${JSON.stringify(trunc)}`);
+    assert.equal(trunc.reason, 'incomplete', `${badFile} expected incomplete, got ${JSON.stringify(trunc)}`);
+  }
+
+  // Faststart MP4 truncated mid-mdat exposes missing.fromUs and exports only the intact prefix via patch without error.
+  const fsTrunc = await page.run(async () => {
+    const media = await engine.open(await bytes('truncated-mdat.mp4'));
+    try {
+      const ov = [{ image: await makeBadge('#cc2222'), x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 0, untilUs: 2e6 }];
+      const out = await media.export({}, { overlays: ov });
+      return {
+        missing: media.missing,
+        durationUs: media.durationUs,
+        copied: out.copied,
+        patch: out.patch,
+        fellBack: out.fellBack,
+        data: await toBase64(out.file),
+      };
+    } finally {
+      await media.close();
+    }
+  });
+  assert.ok(fsTrunc.missing && fsTrunc.missing.fromUs === fsTrunc.durationUs && fsTrunc.durationUs < 12 * S);
+  assert.deepEqual([fsTrunc.copied, fsTrunc.patch, fsTrunc.fellBack], [true, true, null]);
+  const fsOut = at('truncated-mdat-out.mp4');
+  await writeFile(fsOut, Buffer.from(fsTrunc.data, 'base64'));
+  const { stderr: fsErr } = await ffmpeg('-xerror', '-i', fsOut, '-f', 'null', '-');
+  assert.equal(fsErr.toString(), '', `truncated-mdat output had ffmpeg errors: ${fsErr.toString()}`);
+});

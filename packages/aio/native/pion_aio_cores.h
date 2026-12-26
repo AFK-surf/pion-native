@@ -692,6 +692,11 @@ static int fresh_begin(sched *s) {
     }
   return 0;
 }
+static int fresh_here(const sched *s) {
+  for (const seat *v = s->seats; v; v = v->beside)
+    if (atomic_load_explicit(&v->nfresh, memory_order_relaxed)) return 1;
+  return 0;
+}
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_get_on; /* as if each thread got on with its own: nobody takes a task that has not begun */
 void pion_aio_test_get_on(int32_t yes);

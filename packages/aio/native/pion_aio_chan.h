@@ -596,7 +596,8 @@ static int side_by_side(void) {
 }
 static AWAY int may_look_far(void) {
   if (t_pass && t_pass--) return 0;
-  return !(can_go(t_sched) || atomic_load_explicit(&t_sched->posted, memory_order_relaxed));
+  const sched *s = t_sched;
+  return !(can_go(s) || fresh_here(s) || atomic_load_explicit(&s->posted, memory_order_relaxed));
 }
 static int may_look_on(void) { return t_sched && t_far && may_look_far(); }
 #ifdef PION_AIO_TESTING

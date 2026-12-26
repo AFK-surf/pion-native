@@ -3586,6 +3586,38 @@ static void test_cores_lone(int64_t io) {
   }
   CHECK(pion_aio_test_called() > called);
 }
+/* Who waits for another thread stays awake for that only while its own has nothing else to do, and a task that lies here and has
+ * not begun is something: or that other thread would do all of them, one after the other. */
+void pion_aio_test_get_on(int32_t yes);
+static void sends_from_here(fjob *j) { IS(__wrap_pion_chan_send(j->in, 1), 1); }
+static void *waits_for_both(void *p) { /* a new thread: it has not looked on in vain yet */
+  fjob *of = p, j = {.f = sends_from_here, .io = of->io, .in = of->in};
+  int64_t v;
+  IS(pion_aio_group_enter(of->io), 0);
+  for (int lies = 1; lies >= 0; lies--) {
+    IS(__wrap_pion_chan_recv(of->in, &v), 1); /* it comes from the other one, so the next may come soon */
+    int32_t looked = pion_aio_test_looked();
+    if (lies) fgo(&j);
+    IS(__wrap_pion_chan_recv(of->in, &v), 1);
+    IS(pion_aio_test_looked() - looked, !lies);
+  }
+  pion_aio_group_exit();
+  return NULL;
+}
+static void test_cores_begins_first(int64_t io) {
+  fjob of = {.io = io, .in = CHAN(1)};
+  pthread_t t;
+  pion_aio_test_beside(2);
+  pion_aio_test_get_on(1); /* nobody takes the one that lies there */
+  watch_waits();
+  CHECK(!pthread_create(&t, NULL, waits_for_both, &of));
+  for (int n = 1; n <= 4; n++) if (n != 2) { until_waits(n); IS(__wrap_pion_chan_send(of.in, 1), 1); }
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_gap(NULL);
+  pion_aio_test_get_on(0);
+  pion_aio_test_beside(0);
+  pion_rc_dec(of.in);
+}
 /* As many as there are cores, none of which ends before all of them have begun, and none ever waits: each needs a thread. */
 static void meets(fjob *j) {
   _Atomic int *n = (_Atomic int *)(uintptr_t)j->a;
@@ -4922,6 +4954,7 @@ static void test_cores(int32_t cores) {
   RUN(test_cores_spread(io));
   RUN(test_cores_ahead(io));
   RUN(test_cores_lone(io));
+  RUN(test_cores_begins_first(io));
   RUN(test_cores_compute(io));
   RUN(test_cores_half());
   RUN(test_cores_guests(io));

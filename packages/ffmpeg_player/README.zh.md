@@ -44,7 +44,7 @@
 | macOS，arm64 | `xcode-select --install` |
 | Windows，x86-64 | [MSYS2](https://www.msys2.org)，再在它的 UCRT64 窗口里运行 `pacman -S git python mingw-w64-ucrt-x86_64-gcc`。还没有试过 |
 
-1. 安装 [Pion](https://github.com/AFK-surf/pion)。它要先编译自己，大约一两分钟：
+1. 安装 [Pion](https://github.com/AFK-surf/pion)。大陆连 GitHub 常常超时，装 `pionc`、`pionc add` 和第一次编译都要连它，先设好 `https_proxy` 再开始；只有 FFmpeg 那个包下不来时，见[`ffmpeg` 说明里的「下载不下来的时候」](../ffmpeg/README.zh.md#下载不下来的时候)。它要先编译自己，大约一两分钟：
 
    ```sh
    git clone --depth 1 https://github.com/AFK-surf/pion

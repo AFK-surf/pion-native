@@ -68,7 +68,7 @@
 
 ## 从这里开始
 
-1. 装好 [Pion](https://github.com/AFK-surf/pion)。在 Linux、macOS 和 Windows 上不用装 FFmpeg：第一次编译时会自动下载（9～15 MB），把库放在你的程序旁边（[下载不下来的时候](#下载不下来的时候)）。想改用系统里的 FFmpeg、想要小一点的，或者给 iOS、Android 写程序，见[安装和许可证](#安装和许可证)。
+1. 装好 [Pion](https://github.com/AFK-surf/pion)。大陆连 GitHub 常常超时，装 `pionc`、`pionc add` 和第一次编译都要连它，先设好 `https_proxy` 再开始；只有 FFmpeg 那个包下不来时，见[下载不下来的时候](#下载不下来的时候)。在 Linux、macOS 和 Windows 上不用装 FFmpeg：第一次编译时会自动下载（9～15 MB），把库放在你的程序旁边。想改用系统里的 FFmpeg、想要小一点的，或者给 iOS、Android 写程序，见[安装和许可证](#安装和许可证)。
 
 2. 建一个项目，加上这个包。它不在默认的包索引里，所以要写明从哪里取：
 

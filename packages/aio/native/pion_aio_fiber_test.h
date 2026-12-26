@@ -4989,6 +4989,7 @@ static void test_cores(int32_t cores) {
   IS(pion_aio_test_owned(), 0);
   IS(pion_aio_test_open_handles(), handles);
   IS(pion_aio_shutdown(io), 0);
+  RUN(test_woken_no_stack());
   RUN(test_cores_no_stack());
   IS(count_fds(), fds);
   IS(pion_aio_test_missed(), 0);

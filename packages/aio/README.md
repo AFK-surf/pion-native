@@ -313,6 +313,10 @@ try it:
   that sleeps, SQLite for instance. Put that into `io.blocking`, which gives it a thread meanwhile. When one task has kept its thread for 5 seconds, a line on stderr says so.
 - **With one core all tasks of a group share a `#thread_local` value; with more each task has its own**, as each has with
   `Threads`. What a C library keeps for a thread is shared by the tasks that happen to be there.
+- **Tasks inherit the caller's floating-point controls**, even when they change threads or use `io.blocking`. If C code
+  changes rounding, FTZ/DAZ, exception masks or x87 precision, it must restore them before calling any function in this
+  library (including `io.check()`), waiting or returning. Otherwise another task on the thread may use the changed settings
+  until the next check.
 - Another task may run wherever yours waits. A `Mutex` keeps them out all the same.
 - A task has 8 MiB of stack, as a thread does, and only what it used takes memory. One that needs more ends the program with
   a message that says so, unless the program handles `SIGSEGV` (on macOS `SIGBUS`) itself. A single C function whose own variables take more than
@@ -597,6 +601,8 @@ of the releases 0.17.0 and 0.17.1 does not compile on Linux.
 | Files in a batch hold up the rest | no | no | no | no | no | yes |
 | Buffers set aside while a `recv_all` is under way | up to half of them, 256 at most (none with `ops=1`, nor before Linux 6.14); you cannot take these with `buf` before the last `recv_all` has ended | none | none | none | none | none |
 | Threads of its own | none (the kernel may have some) | a pool, once a batch reads files that are not in memory | a pool, once a batch uses files | a pool, once a batch uses files; none for reads with `direct=true`, but for writes and `sync` also then | one for each waiting operation | none |
+
+For the rules on floating-point controls and other differences with [`Fibers`](#fibers-an-experiment), see above.
 
 Order, speed and what overtakes what differ everywhere. A program that needs two things to go on at once has to say so
 with `concurrent` or a batch.

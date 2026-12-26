@@ -72,6 +72,7 @@ struct fiber {
   int32_t waited; /* the task has given up its turn once */
   int32_t firm;   /* what it waits for runs to its end, also when the task is canceled */
   stack *stack;   /* NULL: it has not begun, or it is a thread's own */
+  uint64_t fp;    /* the floating-point controls of whoever started it, on whichever thread it runs */
   /* `pion_aio_move.h` */
   uint32_t as;         /* whose its counts are: the `tid` of its stack, 0: the thread's */
   int32_t roams, moves; /* what it waits for lets it move: 1, only the kernel ends the wait, 2, only another task; it is on its way to another thread */
@@ -95,7 +96,7 @@ struct sched {
   int32_t nahead;               /* started here, only for here, and not begun */
   int32_t nready, owed;         /* so many can go on; so many do before the ring has to be asked again */
   int32_t nled;                 /* so many went in front since one had its turn from the queue */
-  uint64_t fp;                  /* floating-point controls of this thread when its first group began */
+  uint64_t fp;                  /* the controls that the current task must put back */
   int64_t write_rest, write_watch; /* no write is done at once before the first, see `file_at_once` */
   int32_t far;                  /* the kernel tells of more at once than a turn has room for */
   _Atomic(fiber *) posted;
@@ -216,8 +217,8 @@ static JUMP void fiber_jump(place *from, place *to) {
         "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "cc", "memory");
 }
 #endif
-/* The tasks of one thread share its floating-point controls. C code must put them back before it waits or returns.
- * Reading them at every switch costs up to 7 ns on an EPYC. Look when the thread asks its ring, and when it leaves. */
+/* C code must put the controls back before calling aio, waiting or returning. Reading them at every switch costs up to
+ * 7 ns on an EPYC. Check when the thread asks its ring and when it leaves. */
 static uint64_t fp_now(void) {
 #ifdef __aarch64__
   uint64_t v;
@@ -234,7 +235,9 @@ static void fp_set(uint64_t v) {
 #ifdef __aarch64__
   __asm__ volatile("msr fpcr, %0" : : "r"(v));
 #else
-  uint32_t sse = (uint32_t)v;
+  uint32_t sse;
+  __asm__ volatile("stmxcsr %0" : "=m"(sse));
+  sse = ((uint32_t)v & ~0x3fu) | (sse & 0x3fu); /* keep the exception flags */
   uint16_t x87 = (uint16_t)(v >> 32);
   __asm__ volatile("ldmxcsr %0\n\tfldcw %1" : : "m"(sse), "m"(x87));
 #endif
@@ -244,7 +247,7 @@ static void fp_check(const sched *s) {
   fp_set(s->fp);
   static atomic_flag said = ATOMIC_FLAG_INIT;
   if (!atomic_flag_test_and_set(&said))
-    fputs("aio: a task changed the floating-point controls of its thread. Restore them before waiting or returning.\n", stderr);
+    fputs("aio: a task changed the floating-point controls of its thread. Restore them before calling aio, waiting or returning.\n", stderr);
 }
 static void fiber_ready(fiber *f) {
   sched *s = f->on;
@@ -295,6 +298,8 @@ static void stack_put(sched *s, stack *k);
 static uint32_t tid_new(void);
 /* From here on Pion counts for this one. */
 static void counts_of(sched *s, const fiber *to) { if (to->as != s->as) pion_rc_set_tid(s->as = to->as); }
+/* The idler has no controls of its own. Usually comparing the two saved words is enough. */
+static void fp_of(sched *s, const fiber *to) { if (to->fp != s->fp && to != &s->idler) fp_set(s->fp = to->fp); }
 static void stack_lend(fiber *f, stack *k) {
   f->stack = k;
   if (!f->of->in->at) return; /* it never leaves this thread */
@@ -308,6 +313,7 @@ static int may_loose(const fiber *f) { return f->roams == 2 && f->as && f->of &&
 static AWAY void fiber_leaves(sched *s, fiber *me, fiber *to, int over) {
   if (to->nth != s->lap.nth && to != &s->idler) { to->nth = s->lap.nth; s->lap.tasks++; }
   counts_of(s, to);
+  fp_of(s, to);
   if (!over && may_loose(me)) s->left = me;
 }
 /* `over`: the task is, and its stack is free for another one that begins. */
@@ -447,7 +453,7 @@ static PLAIN void fiber_next(sched *s, int over) {
       fiber *me = s->cur;
       stack_lend(f, me->stack);
       s->cur = f;
-      counts_of(s, f);
+      if (s->seats) { counts_of(s, f); fp_of(s, f); }
       s->lap.tasks++;
       f->nth = s->lap.nth;
       atomic_store_explicit(&s->beat, ++s->switches, memory_order_relaxed);
@@ -699,7 +705,7 @@ static int32_t fiber_aside(int32_t (*f)(void *), void *with) {
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_asides, 1);
 #endif
-  aside a = {.f = f, .with = with, .who = t_sched->cur};
+  aside a = {.f = f, .with = with, .who = t_sched->cur, .fp = t_sched->fp};
   if (hand_take(&a)) return f(with);
   fiber_park(t_sched); /* a cancel does not end it */
   if (a.leaves) hands_join(a.leaves);
@@ -1003,7 +1009,7 @@ static int idler_new(sched *s) {
     MAPPED(-1); /* it is no task's */
   }
   s->idler.stack = k;
-  s->fp = fp_now();
+  s->fp = s->first.fp = fp_now();
   atomic_store(&s->idler.on, s);
   return 1;
 }
@@ -1090,6 +1096,7 @@ static fiber *fiber_new(sched *s) {
     f->shadow = NULL;
   } else if (!(f = calloc(1, sizeof *f))) return NULL;
   atomic_store_explicit(&f->on, s, memory_order_relaxed); /* nobody knows of it yet */
+  f->fp = s->fp;
   return f;
 }
 static void fiber_give(fiber *f, task *t) {

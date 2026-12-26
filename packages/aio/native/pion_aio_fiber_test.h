@@ -141,6 +141,7 @@ static void *takes(void *p) {
   return NULL;
 }
 void pion_aio_test_gap(void (*f)(int32_t)), pion_aio_test_move_all(int32_t yes);
+int64_t pion_aio_test_moved(void);
 static void dawdle(int32_t at) { /* now and then, or most of the time would go into it */
   static _Atomic unsigned n;
   if (at < 6 && atomic_fetch_add(&n, 1) % 7 == 0) usleep(20);
@@ -563,69 +564,115 @@ static void test_fiber_sleep(int64_t io) {
   pion_aio_group_exit();
   for (int i = 0; i < 2; i++) IS(j[i].got, PION_AIO_E_CANCELED);
 }
-/* A task that puts the thread's controls back can wait, however many tasks do the same. */
+/* On x86-64 fegetround alone sees the x87 control word. The arithmetic uses SSE. */
+static int rounds_as(int how) {
+  volatile double one = 1.0, bit = 0x1p-54;
+  volatile double up = one + bit, down = one - bit;
+  return fegetround() == how && (up > one) == (how == FE_UPWARD) && (down < one) == (how == FE_DOWNWARD);
+}
+/* A task that puts the controls back keeps them even if it goes on elsewhere. */
 static void rounds(fjob *j) {
   static const int how[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
-  j->got = fegetround() == j->a;
+  j->got = rounds_as((int)j->a);
   for (int i = 0; i < 8; i++) {
     int mine = how[i & 3];
     IS(fesetround(mine), 0);
     IS(fegetround(), mine);
     IS(fesetround((int)j->a), 0);
     IS(pion_aio_check(j->io), 0);
+    j->got &= rounds_as((int)j->a);
     IS(pion_aio_sleep(j->io, i & 1), 0);
-    j->got &= fegetround() == j->a;
+    j->got &= rounds_as((int)j->a);
   }
 }
-/* On x86-64 fegetround alone sees the x87 control word. The addition uses SSE. */
-static int rounds_up(void) {
-  volatile double one = 1.0, bit = 0x1p-54;
-  volatile double sum = one + bit;
-  return fegetround() == FE_UPWARD && sum > one;
+static void *rounding_group(void *p) {
+  fjob *of = p, j[48];
+  IS(fesetround((int)of->a), 0);
+  IS(pion_aio_group_enter(of->io), 0);
+  for (int i = 0; i < 48; i++) { j[i] = (fjob){.f = rounds, .io = of->io, .a = of->a}; fgo(&j[i]); }
+  pion_aio_group_exit();
+  CHECK(rounds_as((int)of->a));
+  for (int i = 0; i < 48; i++) IS(j[i].got, 1);
+  return NULL;
+}
+static void outside_rounds(void *p) {
+  fjob *j = p;
+  j->got += rounds_as((int)j->a);
 }
 static void forgets(fjob *j) {
-  j->got = !fesetround(FE_DOWNWARD) && !rounds_up();
-  if (j->a) j->got &= !pion_aio_sleep(j->io, 1) && rounds_up();
+  j->got = !fesetround(FE_DOWNWARD) && rounds_as(FE_DOWNWARD);
+  if (j->a) j->got &= !pion_aio_sleep(j->io, 1) && rounds_as(FE_UPWARD);
 }
 static void after_forgetful(fjob *j) {
   fjob *first = (fjob *)(uintptr_t)j->a;
-  j->got = first->got && !pion_aio_sleep(j->io, 1) && rounds_up();
+  j->got = first->got && !pion_aio_sleep(j->io, 1) && rounds_as(FE_UPWARD);
 }
 static void test_fiber_rounding(int64_t io) {
-  fjob j[4];
-  int was = fegetround(), how = g_cores == 1 ? FE_UPWARD : was;
-  IS(fesetround(how), 0);
-  IS(pion_aio_group_enter(io), 0);
-  for (int i = 0; i < 4; i++) { j[i] = (fjob){.f = rounds, .io = io, .a = how}; fgo(&j[i]); }
-  pion_aio_group_exit();
-  IS(fegetround(), how);
-  for (int i = 0; i < 4; i++) IS(j[i].got, 1);
-  if (g_cores != 1) return;
-  /* One forgets and waits, one forgets and the next task waits, one leaves without a wait at all. */
+  fenv_t was;
+  IS(fegetenv(&was), 0);
+  fjob up = {.io = io, .a = FE_UPWARD}, down = {.io = io, .a = FE_DOWNWARD};
+  if (g_cores > 1) { /* Two guests share the same workers, also for tasks that change threads. */
+    pthread_t t;
+    int64_t before = pion_aio_test_moved();
+    pion_aio_test_move_all(1);
+    CHECK(!pthread_create(&t, NULL, rounding_group, &down));
+    rounding_group(&up);
+    CHECK(!pthread_join(t, NULL));
+    pion_aio_test_move_all(0);
+    CHECK(pion_aio_test_moved() > before);
+    IS(fesetenv(&was), 0);
+    return;
+  }
+  IS(fesetround(FE_UPWARD), 0);
   FILE *out = tmpfile();
-  int err = dup(STDERR_FILENO);
-  CHECK(out && err >= 0 && dup2(fileno(out), STDERR_FILENO) >= 0);
+  g_saved = fdopen(dup(STDERR_FILENO), "w");
+  CHECK(out && g_saved && dup2(fileno(out), STDERR_FILENO) >= 0);
+  g_capture = out;
+  /* Inexact arithmetic changes an exception flag, never a control. */
+  IS(feclearexcept(FE_ALL_EXCEPT), 0);
+  IS(pion_aio_group_enter(io), 0);
+  volatile double one = 1.0, three = 3.0, third = one / three;
+  CHECK(third > 0 && fetestexcept(FE_INEXACT));
+  pion_aio_group_exit();
+  fflush(stderr);
+  IS(ftell(out), 0);
+  /* One forgets and waits, one forgets and the next task waits, one leaves without a wait at all. */
   fjob bad[3], next = {.f = after_forgetful, .io = io, .a = (int64_t)(uintptr_t)&bad[1]};
-  int restored[3];
   for (int i = 0; i < 3; i++) {
+    IS(feclearexcept(FE_DIVBYZERO), 0);
     IS(pion_aio_group_enter(io), 0);
+    volatile double zero = 0.0, inf = one / zero;
+    CHECK(inf > one && fetestexcept(FE_DIVBYZERO));
     bad[i] = (fjob){.f = forgets, .io = io, .a = i == 0};
     fgo(&bad[i]);
     if (i == 1) fgo(&next);
     pion_aio_group_exit();
-    restored[i] = rounds_up();
+    CHECK(fetestexcept(FE_DIVBYZERO)); /* correcting the controls leaves the flags alone */
+    CHECK(rounds_as(FE_UPWARD));
+    IS(bad[i].got, 1);
   }
   fflush(stderr);
-  IS(dup2(err, STDERR_FILENO), STDERR_FILENO);
-  close(err);
-  IS(fesetround(was), 0);
+  IS(dup2(fileno(g_saved), STDERR_FILENO), STDERR_FILENO);
   IS(next.got, 1);
-  for (int i = 0; i < 3; i++) { IS(bad[i].got, 1); IS(restored[i], 1); }
   char line[256];
   rewind(out);
   CHECK(fgets(line, sizeof line, out) && strstr(line, "a task changed the floating-point controls"));
   CHECK(!fgets(line, sizeof line, out)); /* said once, corrected three times */
+  g_capture = NULL;
+  fclose(g_saved);
   fclose(out);
+  rounding_group(&up);
+  /* A thread kept for io.blocking has to change rounding with its caller. */
+  for (int i = 0; i < 2; i++) {
+    fjob *j = i ? &up : &down;
+    void *cell = j;
+    IS(fesetround((int)j->a), 0);
+    IS(pion_aio_group_enter(io), 0);
+    for (int k = 0; k < 100; k++) pion_aio_blocking((void *)(uintptr_t)outside_rounds, &cell);
+    pion_aio_group_exit();
+    IS(j->got, 100);
+  }
+  IS(fesetenv(&was), 0);
 }
 /* More operations at once than the ring takes, each with its limit: none may lose that. */
 static void limited(fjob *j) {
@@ -2294,7 +2341,6 @@ static void test_cores_idle_helps(void) {
 }
 /* A thread that has a group in two Ios gives tasks of the one to a thread of that one, also when the other one has a thread
  * with nothing to do, but no task here that could go there. */
-int64_t pion_aio_test_moved(void);
 static void toils(fjob *j) { /* until those where it began have to go, or all */
   crowded *w = (crowded *)(uintptr_t)j->a;
   here(j);
@@ -2502,7 +2548,6 @@ static void test_cores_no_thread(void) {
 }
 /* Tasks that go on at another thread after each wait for their connection, but not while they may not: with a lock, a batch, a
  * group of their own or `pion_aio_stay`. What is theirs as if they were threads goes along. */
-int64_t pion_aio_test_moved(void);
 static __attribute__((noinline)) uint64_t this_tid(void) { ASKED_ANEW; return t_tid; }
 static _Atomic int64_t g_own_made, g_own_gone;
 static void own_gone(void *p) { (void)p; atomic_fetch_add(&g_own_gone, 1); }

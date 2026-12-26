@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bridgeEncoderFor, bridgeRangeMatches, Decoder, decoderFor, encoderFor, h264SpsInfo, hevcSpsInfo, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders } from '../src/codecs.js';
-import { isHevcBridgeWorthwhile, planCopy } from '../src/copy.js';
+import { isHevcBridgeWorthwhile, planCopy, probeBridgeFullRange } from '../src/copy.js';
 import { dirtyIntervalsOf, planPatch } from '../src/patch.js';
 import { COPY, CUT, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
@@ -1566,6 +1566,43 @@ test('h264SpsInfo parses VUI colour range with VUI, without VUI, and across emul
   assert.equal(bridgeRangeMatches({ fullRange: false }, true), false);
   assert.equal(bridgeRangeMatches({ fullRange: true }, true), true);
   assert.equal(bridgeRangeMatches(null, false), false);
+});
+
+test('the pictures behind a cut never go from the decoder to the encoder of a browser as RGB', async () => {
+  const names = ['VideoEncoder', 'VideoDecoder', 'VideoFrame', 'EncodedVideoChunk'];
+  const before = names.map((name) => globalThis[name]);
+  const key = Uint8Array.of(0, 0, 0, 1, 103, 100, 0, 40, 172, 236, 10, 2, 250, 106, 2, 2, 2, 4, 0, 0, 0, 1, 104, 238); // (a key picture's SPS in limited range)
+  let format;
+  globalThis.VideoFrame = class { close() {} };
+  globalThis.EncodedVideoChunk = class {};
+  globalThis.VideoEncoder = class {
+    encodeQueueSize = 0;
+    constructor({ output }) { this.output = output; }
+    configure() {}
+    encode() { this.output({ type: 'key', byteLength: key.length, copyTo: (to) => to.set(key) }, {}); }
+    async flush() {}
+    close() {}
+  };
+  globalThis.VideoDecoder = class {
+    constructor({ output }) { this.output = output; }
+    configure() {}
+    decode() { this.output({ format, colorSpace: { fullRange: false }, close() {} }); }
+    async flush() {}
+    close() {}
+  };
+  try {
+    // Firefox gives RGB, and by which matrix its encoder makes YUV of that depends on the system. A picture without a format lies on the graphics card.
+    for (const [name, by] of [['BGRX', 'ffmpeg'], ['RGBA', 'ffmpeg'], ['I420', 'browser'], ['NV12', 'browser'], [null, 'browser']]) {
+      format = name;
+      const ff = {};
+      for (const [matrix, height] of [[1, 1080], [1, 360], [6, 1080], [6, 360], [2, 1080], [2, 360], [1, 1080]]) {
+        const stream = { width: 640, height, matrix, primaries: 1, transfer: 1, fullRange: false };
+        assert.equal(await probeBridgeFullRange(ff, 'h264', { codec: 'avc1.640028', width: 640, height }, stream, {}), by, `${name}, matrix ${matrix}, ${height} lines`);
+      }
+    }
+  } finally {
+    names.forEach((name, i) => { if (before[i] === undefined) delete globalThis[name]; else globalThis[name] = before[i]; });
+  }
 });
 
 test('hevcSpsInfo, normalizeBridgeChunk, and bridgeEncoderFor handle 8-bit SDR HEVC and HVCC-to-Annex-B bridges', async () => {

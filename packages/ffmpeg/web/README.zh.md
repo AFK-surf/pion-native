@@ -230,7 +230,7 @@ FFmpeg 负责读写封装格式和运行滤镜。只要浏览器做得到，就�
 
 | | Chrome 158、159 | Safari 27.2 | Firefox 162（Linux） |
 |---|---|---|---|
-| H.264、VP9 | 浏览器 | 浏览器 | 浏览器；不是 BT.709 的由 FFmpeg 来做（没写明颜色的，低于 720 行就算不是），因为 Firefox 转成 RGB 时，颜色是猜的 |
+| H.264、VP9 | 浏览器 | 浏览器 | 浏览器；不是 BT.709 的由 FFmpeg 来做（没写明颜色的，低于 720 行就算不是），因为 Firefox 转成 RGB 时，颜色是猜的；夹在原样复制的画面之间、要重编的那几张，也由 FFmpeg 来做 |
 | HEVC | Mac 上是浏览器 | 浏览器 | FFmpeg |
 | MPEG-4 Part 2 | FFmpeg | FFmpeg | FFmpeg |
 | HEVC 的 HDR | Mac 上是浏览器 | 浏览器，8 位：在 255 级里最多差 7 | FFmpeg |

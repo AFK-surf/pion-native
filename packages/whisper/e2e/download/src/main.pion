@@ -1,0 +1,256 @@
+///| How a model comes in by its name, from a server in here that does what servers and networks do.
+///|
+///|   sh packages/whisper/engine/fetch.sh test voice
+///|   pionc run packages/whisper/e2e/download -- voice/ggml-tiny-q5_1.bin
+
+import "fetch"
+import "fs"
+import "whisper"
+
+let NAME : String = "tiny-q5_1"
+
+fn must[T](r : Result[T, whisper::DownloadError], what : String) -> T {
+  match r {
+    Ok(x) => x
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn done[T, E](r : Result[T, E], what : String) -> T {
+  match r {
+    Ok(x) => x
+    Err(_) => panic(what)
+  }
+}
+
+fn expect(cond : Bool, what : String) -> Unit {
+  if !cond {
+    panic(what)
+  }
+}
+
+/// What the server does with the next one who asks.
+enum Deed {
+  /// All that was asked for.
+  Whole
+  /// Says that all of it comes, and ends after so many bytes.
+  Break(Int)
+  /// Gives the whole file, whatever part was asked for.
+  NoRange
+  /// As many bytes as asked for, one of them another.
+  Wrong
+  Status(Int)
+  /// The page to sign in to a Wi-Fi.
+  Page
+  /// The answer for another part than the one asked for.
+  Elsewhere
+  /// Ends after so many bytes, but only once the client hung up.
+  Hold(Int)
+}
+
+fn text(s : String) -> Bytes {
+  s.to_bytes()
+}
+
+/// Writes all of it, unless the client has gone.
+fn put(world : World, fd : Int, data : Bytes) -> Unit {
+  let mut at = 0
+  while at < data.length() {
+    let n = tcp_write_bytes_nb(world, fd, data, at)
+    if n < 0 {
+      return
+    }
+    at = at + n
+  }
+}
+
+/// Answers one request for each deed. Gives where each began to ask, -1 without a `Range`.
+fn serve(world : World, listener : Int, model_file : String, deeds : ImmArray[Deed]) -> ImmArray[Int] {
+  let model = done(fs_read_bytes(world, model_file), "the model")
+  let asked : Array[Int] = []
+  for deed in deeds {
+    let fd = tcp_accept(world, listener)
+    expect(fd >= 0, "accept")
+    let mut head = ""
+    while !head.contains("\r\n\r\n") {
+      let more = tcp_read(world, fd, 4096)
+      expect(more.length() > 0, "a whole request")
+      head = head + more
+    }
+    expect(head.starts_with("GET /ggml-\{NAME}.bin HTTP/1.1\r\n"), "what is asked for: " + head)
+    let mut from = -1
+    for line in head.split("\r\n") {
+      if line.starts_with("Range: bytes=") && line.ends_with("-") {
+        from = match line.slice(13, line.length() - 1).to_int() {
+          Some(n) => n
+          None => panic("a range")
+        }
+      }
+    }
+    asked.push(from)
+    let at = if from < 0 { 0 } else { from }
+    let part = fn(first : Int, status : String, range : String) -> Bytes {
+      put(world, fd, text("HTTP/1.1 \{status}\r\nContent-Length: \{model.length() - first}\r\n\{range}Connection: close\r\n\r\n"))
+      model.slice(first, model.length())
+    }
+    let right = fn() -> Bytes {
+      if from < 0 { part(0, "200 OK", "") } else { part(from, "206 Partial Content", "Content-Range: bytes \{from}-\{model.length() - 1}/\{model.length()}\r\n") }
+    }
+    match deed {
+      Whole => put(world, fd, right())
+      Break(n) => put(world, fd, right().slice(0, n))
+      NoRange => put(world, fd, part(0, "200 OK", ""))
+      Wrong => {
+        let b = right()
+        b[b.length() / 2] = b[b.length() / 2] ^ (1).to_byte()
+        put(world, fd, b)
+      }
+      Status(s) => put(world, fd, text("HTTP/1.1 \{s} No\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"))
+      Page => put(world, fd, text("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<html>"))
+      Elsewhere => put(world, fd, part(at, "206 Partial Content", "Content-Range: bytes 7-\{model.length() - at + 6}/\{model.length()}\r\n"))
+      Hold(n) => {
+        put(world, fd, right().slice(0, n))
+        while tcp_read(world, fd, 4096).length() > 0 {
+        }
+      }
+    }
+    tcp_close(world, fd)
+  }
+  asked.to_imm()
+}
+
+/// Runs `client` while the server does its deeds, and gives where each request began.
+fn with_server(world : World, model_file : String, deeds : ImmArray[Deed], client : (String) -> Unit) -> ImmArray[Int] {
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  expect(listener >= 0, "listen")
+  let asked : Channel[ImmArray[Int]] = Channel::new(1)
+  scope(world, fn(sc) {
+    spawn(sc, fn() { asked.send(serve(world, listener, model_file, deeds)) })
+    client("http://127.0.0.1:\{tcp_local_port(world, listener)}")
+  })
+  tcp_close(world, listener)
+  match asked.recv() {
+    Some(a) => a
+    None => panic("what was asked for")
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() != 2 {
+    io_eprintln(world, "usage: download ggml-\{NAME}.bin")
+    return 2
+  }
+  let model = done(fs_read_bytes(world, args[1]), "the model")
+  let whole = model.length().to_int64()
+  let dir = done(fs::create_temp_dir(world, "", "pion-whisper-*"), "a folder")
+  // Not there yet: `download_model` makes it.
+  let to = fs::join(dir, "models")
+  let file = fs::join(to, "ggml-\{NAME}.bin")
+  let size = fn() -> Int64 { must(whisper::download_size(world, NAME, dir=to), "download_size") }
+  let get = fn(from : String) -> Result[String, whisper::DownloadError] { whisper::download_model(world, NAME, dir=to, from=from) }
+  let is_right = fn() -> Bool { fs_read_bytes(world, file) == Ok(model) && size() == 0L }
+
+  // It breaks off twice and goes on by itself; then all is there, and nobody is asked any more.
+  expect(size() == whole, "the size before")
+  let told : Array[Int64] = []
+  let asked = with_server(world, args[1], [Break(1000000), Break(3000000), Whole], fn(url) {
+    let path = whisper::download_model(world, NAME, dir=to, from=url, on_progress=fn(have, all) {
+      expect(all == whole && (told.is_empty() || have > told[told.length() - 1]), "progress")
+      told.push(have)
+    })
+    expect(must(path, "in three pieces") == file, "the path")
+  })
+  expect(asked == [-1, 1000000, 4000000], "where each request began")
+  expect(told.length() > 20 && told[told.length() - 1] == whole, "progress to the end")
+  expect(is_right(), "the file")
+  expect(!fs_exists(world, file + ".part"), "nothing else is left")
+  expect(must(get("http://127.0.0.1:1"), "without a network") == file, "the path again")
+  must(whisper::delete_model(world, NAME, dir=to), "delete")
+  must(whisper::delete_model(world, NAME, dir=to), "delete what is gone")
+  expect(!fs_exists(world, file) && size() == whole, "deleted")
+
+  // Nothing comes, so it is not tried for ever, and what is there stays, whatever a server answers.
+  let _ = with_server(world, args[1], [Break(500000), Break(0)], fn(url) {
+    expect(get(url) is Err(Network(_)), "broken off")
+  })
+  expect(size() == whole - 500000L, "what is left")
+  expect(get("http://127.0.0.1:1") is Err(Network(_)), "nobody there")
+  let asked = with_server(world, args[1], [Status(404), Page, Elsewhere], fn(url) {
+    expect(get(url) is Err(Refused(404)), "404")
+    expect(get(url) is Err(Network(_)), "a page")
+    expect(get(url) is Err(Network(_)), "another part")
+  })
+  expect(asked == [500000, 500000, 500000] && size() == whole - 500000L, "still there")
+  let _ = with_server(world, args[1], [NoRange], fn(url) { must(get(url), "from the start").length() })
+  expect(is_right(), "a server without ranges")
+  must(whisper::delete_model(world, NAME, dir=to), "delete")
+
+  // Another file of the same length is not kept.
+  let _ = with_server(world, args[1], [Wrong], fn(url) { expect(get(url) is Err(Damaged), "another file") })
+  expect(size() == whole && !fs_exists(world, file), "nothing of it is left")
+
+  // Nor is a part that somebody changed, once the rest has come. The address may end with a `/`.
+  let part = file + ".part"
+  let changed = model.slice(0, 500000)
+  changed[1000] = changed[1000] ^ (1).to_byte()
+  expect(fs_write_bytes(world, part, changed) is Ok(_), "a changed part")
+  let asked = with_server(world, args[1], [Whole], fn(url) { expect(get(url + "/") is Err(Damaged), "a changed part") })
+  expect(asked == [500000] && size() == whole && !fs_exists(world, file), "nothing of that is left")
+
+  // A link in the place of what is ours is not followed, even to the right file. Windows lets few users make one.
+  for name in [part, file + ".lock"] {
+    let _ = fs::remove_file(world, name)
+    if fs::symlink(world, args[1], name) is Ok(_) {
+      expect(get("http://127.0.0.1:1") is Err(Disk(_)) && !fs_exists(world, file), "a link: " + name)
+      done(fs::remove_file(world, name), "the link")
+    }
+  }
+
+  // Whoever waits for another one hears of its progress, which never goes back and ends with the whole.
+  let lock = done(fs::open(world, file + ".lock", fs::OpenOptions::{ ..fs::open_options(), write: true, create: true }), "the lock")
+  expect(fs::try_lock(world, lock) == Ok(true) && fs_write_bytes(world, part, model.slice(0, 1000000)) is Ok(_), "another one loads")
+  let heard : Channel[Int64] = Channel::new(100)
+  scope(world, fn(sc) {
+    spawn(sc, fn() {
+      let r = whisper::download_model(world, NAME, dir=to, from="http://127.0.0.1:1", on_progress=fn(have, _) { heard.send(have) })
+      expect(must(r, "the one that waits") == file, "its path")
+      heard.send(-1L)
+    })
+    expect(heard.recv() == Some(1000000L), "its progress")
+    done(fs::remove_file(world, part), "the part goes")
+    expect(fs_write_bytes(world, file, model) is Ok(_), "the file comes")
+    sleep_ms(world, 500)
+    done(fs::close(world, lock), "the other one is done")
+  })
+  expect(heard.recv() == Some(whole) && heard.recv() == Some(-1L), "progress to the end, and never back")
+  must(whisper::delete_model(world, NAME, dir=to), "delete")
+
+  // Stopped from another thread, while the server says nothing more.
+  let stop = fetch::abort_new()
+  let _ = with_server(world, args[1], [Hold(2000000)], fn(url) {
+    let r = whisper::download_model(world, NAME, dir=to, from=url, stop=Some(stop), on_progress=fn(have, _) {
+      if have >= 1500000L {
+        fetch::abort_cancel(world, stop)
+      }
+    })
+    expect(r is Err(Cancelled), "stopped")
+  })
+  let left = size()
+  expect(left < whole, "what came before it was stopped is kept")
+  let r = whisper::download_model(world, NAME, dir=to, from="http://127.0.0.1:1", stop=Some(stop))
+  expect(r is Err(Cancelled) && size() == left, "stopped before it began")
+
+  // Two at once load it once.
+  let asked = with_server(world, args[1], [Whole], fn(url) {
+    scope(world, fn(sc) {
+      for _ in 0..<2 {
+        spawn(sc, fn() { expect(must(whisper::download_model(world, NAME, dir=to, from=url), "one of two") == file, "its path") })
+      }
+    })
+  })
+  expect(asked.length() == 1 && is_right(), "both have it")
+  done(fs::remove_all(world, dir), "clean up")
+  io_println(world, "download: ok")
+  0
+}

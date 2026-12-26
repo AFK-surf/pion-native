@@ -2,12 +2,13 @@
 
 [中文说明](README.zh.md) · [Every type and function](API.md)
 
-Speech to text on the user's own machine: sound in, sentences with their times out. It calls [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 1.9.6 and needs neither FFmpeg nor a network.
+Speech to text on the user's own machine: sound in, sentences with their times out. It calls [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 1.9.6 and needs no FFmpeg, and a network only to load a model down.
 
 | You want to | Use |
 | --- | --- |
-| Load a model | `Model::open` |
-| Look at a model that was just loaded down | `check_model` |
+| Get a model by its name | `download_model`; `download_size` says beforehand how large it is |
+| Open a model | `Model::open` |
+| Look at a model that came some other way | `check_model` |
 | Begin to hear | `Model::start`, with `Options` |
 | Send sound | `Job::send`, or `Job::try_send`, which does not wait; at last `Job::end` |
 | Take the sentences | `Job::next` |
@@ -106,7 +107,7 @@ First, once for each computer:
    pub fn main(world : World) -> Int {
      let args = world_args(world)
      if args.length() != 3 {
-       io_eprintln(world, "usage: hear MODEL.bin SOUND.wav")
+       io_eprintln(world, "usage: hear MODEL SOUND.wav")
        return 2
      }
      let wav = match fs_read_bytes(world, args[2]) {
@@ -123,7 +124,19 @@ First, once for each computer:
          return 1
        }
      }
-     match hear(world, args[1], pcm) {
+     // It comes over the network the first time, and is there from then on.
+     match whisper::download_size(world, args[1]) {
+       Ok(0L) | Err(_) => ()
+       Ok(bytes) => io_eprintln(world, "loading \{bytes / 1000000L} MB down")
+     }
+     let model = match whisper::download_model(world, args[1]) {
+       Ok(path) => path
+       Err(e) => {
+         io_eprintln(world, args[1] + ": " + e.message())
+         return 1
+       }
+     }
+     match hear(world, model, pcm) {
        Ok(_) => 0
        Err(e) => {
          io_eprintln(world, e.message())
@@ -133,17 +146,16 @@ First, once for each computer:
    }
    ```
 
-5. Load down a [model](#models) and something to hear. `tiny-q5_1` (32 MB) is enough to try, and `jfk.wav` is 11 seconds of a speech in English:
+5. Load down something to hear. `jfk.wav` is 11 seconds of a speech in English:
 
    ```sh
-   curl -fLO --retry 5 https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin
    curl -fLO --retry 5 https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.9.6/samples/jfk.wav
    ```
 
-6. Run it. The first time, `pionc` also loads down the engine for your system, about 1 MB, and checks its SHA-256:
+6. Run it. The first time, `pionc` loads down the engine for your system, about 1 MB, and the program its [model](#models), 32 MB. `tiny-q5_1` is enough to try:
 
    ```sh
-   pionc run . -- ggml-tiny-q5_1.bin jfk.wav
+   pionc run . -- tiny-q5_1 jfk.wav
    ```
 
    This prints:
@@ -177,6 +189,40 @@ This puts the library of the engine and a folder `licenses/` beside the program.
 
 - **The same line without `.ios`** is for a program that brings an engine of its own on every system.
 - **Coming from 0.1.0**: you need a `pionc` of 24 December 2026 or later; an older one passes over the new table, and the link ends with `whisper_engine` not found. Take the `search_paths` and `rpaths` for `whisper-libs` out of `pion.toml`, and the library that you copied beside the program away.
+
+## Loading models down
+
+`download_model` gives the file of a model for `Model::open`. The first time it loads it from Hugging Face; from then on the file is there, and no network is needed. All programs of a user share the files, in `pion-whisper` within the system's folder for caches, or in a folder that you name (`dir`).
+
+Ask the user first, since models have between 32 MB and 3.1 GB:
+
+```pion
+/// The file of a model. Asks before it loads anything down, and tells how far it is.
+fn model_file(world : World, name : String, may_load : (Int64) -> Bool) -> Result[Option[String], whisper::DownloadError] {
+  let bytes = whisper::download_size(world, name)? // needs no network; 0: the model is there
+  if bytes > 0L && !may_load(bytes) {
+    return Ok(None)
+  }
+  let shown = [0L]
+  let path = whisper::download_model(world, name, on_progress=fn(have, all) {
+    let percent = have * 100L / all
+    if percent > shown[0] {
+      shown[0] = percent
+      io_eprintln(world, "\{percent}%")
+    }
+  })?
+  Ok(Some(path))
+}
+```
+
+- **It is checked** by the SHA-256 that this package knows, and deleted when it is wrong. So the server need not be trusted, and `from` may name another one that has the same files, where Hugging Face cannot be reached.
+- **When the connection breaks** it goes on where it was, by itself as long as anything comes, else with the next call. `stop` ends it from another thread; what came is kept then, too.
+- **Two programs at once** load one model once: the other waits for it.
+- **It blocks**, so give it a thread of its own in a program with a window.
+- It uses the proxy that the system or the environment names.
+- **A sandboxed Mac app** needs the entitlement `com.apple.security.network.client`.
+- **Android**: name a folder of the app with `dir`, ask for the permission `INTERNET`, and hand the `JavaVM` to `tls::tls_android_set_jvm` once; Pion's HTTPS goes through it.
+- `delete_model` frees the space. Call it also when `Model::open` says `Damaged` about such a file, then load it anew.
 
 ## Subtitles for a film
 
@@ -311,6 +357,17 @@ Only these two recordings were tried, so this is no error rate. In the lecture t
 | `Unsupported` | The engine library belongs to another version of this package |
 | `Other` | A number that this version does not know |
 
+And these are the errors of `download_model`:
+
+| | What it means |
+| --- | --- |
+| `NoSuchModel` | None of `known_models()` is called that |
+| `Network` | No connection, or it broke. What came is kept |
+| `Refused` | The server answered with this HTTP status |
+| `Disk` | The folder cannot be written, or the disk is full. What came before it was full is kept; `delete_model` deletes it |
+| `Damaged` | It is not that model, and was deleted |
+| `Cancelled` | `stop` was used. What came is kept |
+
 ## What was tried on which system
 
 | System | Tried | Not tried |
@@ -321,7 +378,7 @@ Only these two recordings were tried, so this is no error rate. In the lecture t
 | Windows, x86-64 | CI hears with `tiny-q5_1`, from Pion | The steps of Start from an empty system |
 | iOS, Android | The library was built | Hearing anything, on a real device or a simulated one |
 
-CI hears one English recording of 11 seconds.
+CI hears one English recording of 11 seconds. Loading a model down is tried there on Linux, macOS and Windows with a server of its own that breaks off, refuses and gives wrong files.
 
 ## Licences
 

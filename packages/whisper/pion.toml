@@ -1,10 +1,14 @@
 [package]
 name = "whisper"
-version = "0.1.1"
+version = "0.2.0"
 license = "MIT"
 description = "Speech to text on the user's own machine with whisper.cpp: sentences with their times from 16 kHz sound, in a thread of its own, with models that need not be trusted; Metal on Apple's systems, the processor elsewhere"
 
 [dependencies]
+fetch = { std = true }
+fs = { std = true }
+ioerr = { std = true }
+os = { std = true }
 
 [link.linux]
 c_sources = ["native/pion_whisper.c"]

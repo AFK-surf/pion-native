@@ -108,7 +108,7 @@ fn packages() -> Array[Package] {
     },
     Package::{
       name: "whisper",
-      files: [("whisper.pion", "Errors")],
+      files: [("whisper.pion", "Errors"), ("download.pion", "Loading models down")],
       titles: [],
       constants: "",
       errors: [],

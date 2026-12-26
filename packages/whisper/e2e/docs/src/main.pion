@@ -17,6 +17,23 @@ fn speech[T](r : Result[T, whisper::WhisperError]) -> Result[T, String] {
   }
 }
 
+/// The file of a model. Asks before it loads anything down, and tells how far it is.
+fn model_file(world : World, name : String, may_load : (Int64) -> Bool) -> Result[Option[String], whisper::DownloadError] {
+  let bytes = whisper::download_size(world, name)? // needs no network; 0: the model is there
+  if bytes > 0L && !may_load(bytes) {
+    return Ok(None)
+  }
+  let shown = [0L]
+  let path = whisper::download_model(world, name, on_progress=fn(have, all) {
+    let percent = have * 100L / all
+    if percent > shown[0] {
+      shown[0] = percent
+      io_eprintln(world, "\{percent}%")
+    }
+  })?
+  Ok(Some(path))
+}
+
 /// What is said in a film, as subtitles.
 fn hear(path : String, model_file : String, language : String) -> Result[Array[ffmpeg::Cue], String] {
   let model = speech(whisper::Model::open(model_file))? // a damaged or another file ends here
@@ -99,7 +116,7 @@ fn subtitle(from : String, model : String, language : String, to : String) -> Re
 pub fn main(world : World) -> Int {
   let args = world_args(world)
   if args.length() != 5 {
-    io_eprintln(world, "usage: subtitle IN MODEL.bin LANGUAGE OUT.mp4")
+    io_eprintln(world, "usage: subtitle IN MODEL LANGUAGE OUT.mp4")
     return 2
   }
   let to = match fs::canonicalize(world, args[4]) {
@@ -109,7 +126,19 @@ pub fn main(world : World) -> Int {
       return 1
     }
   }
-  match subtitle(args[1], args[2], args[3], to) {
+  let model = if args[2].ends_with(".bin") {
+    args[2]
+  } else {
+    match model_file(world, args[2], fn(_) { true }) {
+      Ok(Some(path)) => path
+      Ok(None) => return 1
+      Err(e) => {
+        io_eprintln(world, "the model: " + e.message())
+        return 1
+      }
+    }
+  }
+  match subtitle(args[1], model, args[3], to) {
     Ok(n) => {
       io_println(world, "\{args[4]} and \{args[4]}.srt: \{n} subtitles")
       0

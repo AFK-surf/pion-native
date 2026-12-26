@@ -42,6 +42,10 @@ extern "C" {
 int32_t pion_whisper_default_threads(void);
 // 0, or an error: is this file one that `model_open` takes? Reads all of it, loads nothing.
 int32_t pion_whisper_model_check(const char *path, int64_t len, int32_t flags);
+// 0, or an error: is this file the known model called `name`? Reads all of it.
+int32_t pion_whisper_model_is(const char *path, int64_t len, const char *name, int64_t name_len);
+// The length of a known model's file and its name (which may be NULL), by its place in their list from 0 on; 0 behind the last.
+int64_t pion_whisper_known(int32_t at, const char **name);
 // A handle (> 0), or an error.
 int64_t pion_whisper_model_open(const char *path, int64_t len, int32_t flags);
 // out[0]: 1 for all languages, 0 for English alone; out[1]: 1 on a graphics card. Answers the name of a known model.

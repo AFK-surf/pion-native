@@ -21,6 +21,12 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `Model`: [`start`](#modelstart)
   - `Job`: [`send`](#jobsend), [`try_send`](#jobtry_send), [`end`](#jobend), [`next`](#jobnext), [`progress`](#jobprogress), [`cancel`](#jobcancel), [`close`](#jobclose)
 
+- **[Loading models down](#loading-models-down)**
+  - Types: [`DownloadError`](#downloaderror), [`KnownModel`](#knownmodel)
+  - Functions: [`known_models`](#known_models), [`download_size`](#download_size), [`download_model`](#download_model), [`delete_model`](#delete_model)
+  - Constants: [`MODELS_URL`](#models_url)
+  - `DownloadError`: [`message`](#downloaderrormessage)
+
 ## Errors
 
 ### `WhisperError`
@@ -285,3 +291,103 @@ pub fn Job::close(self : Job) -> Result[Unit, WhisperError]
 ```
 
 Cancels, waits for the job's thread to stop and frees its memory. The engine finishes the step it is at, which takes less than a second as a rule, and longer with a large model on a slow processor.
+
+## Loading models down
+
+### `MODELS_URL`
+
+```pion
+pub let MODELS_URL : String = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1"
+```
+
+Where the models come from unless `from` says otherwise: https://huggingface.co/ggerganov/whisper.cpp as it was when this package took their checksums.
+
+### `DownloadError`
+
+```pion
+pub enum DownloadError {
+  /// None of `known_models()` is called that.
+  NoSuchModel
+  /// No connection, or it broke. What came is kept, and the next call goes on from there. The text says more.
+  Network(String)
+  /// The server answered with this HTTP status, 404 for example.
+  Refused(Int)
+  /// The folder cannot be written, the disk is full, or another program is at it. The text says more. What came before the
+  /// disk was full is kept; `delete_model` deletes it.
+  Disk(String)
+  /// All of it came, but it is not that model. It is deleted.
+  Damaged
+  /// `stop` was used. What came is kept.
+  Cancelled
+}
+```
+
+### `DownloadError::message`
+
+```pion
+pub fn DownloadError::message(self : DownloadError) -> String
+```
+
+A short English description.
+
+### `KnownModel`
+
+```pion
+pub val struct KnownModel {
+  /// `tiny-q5_1`, `large-v3-turbo-q5_0`.
+  pub name : String
+  /// The length of its file.
+  pub bytes : Int64
+}
+```
+
+A model that `download_model` can fetch.
+
+### `known_models`
+
+```pion
+pub fn known_models() -> Array[KnownModel]
+```
+
+All that can be fetched by name.
+
+### `download_size`
+
+```pion
+pub fn download_size(world : World, name : String, dir : String = "") -> Result[Int64, DownloadError]
+```
+
+How many bytes `download_model` would still have to load, to ask the user first: 0 when the model is there, less than its whole length when a part of it is. Touches no network.
+
+### `download_model`
+
+```pion
+pub fn download_model(
+  world : World,
+  name : String,
+  dir : String = "",
+  from : String = MODELS_URL,
+  on_progress : (Int64, Int64) -> Unit = fn(_ : Int64, _ : Int64) -> Unit { () },
+  stop : Option[fetch::Abort] = None,
+) -> Result[String, DownloadError]
+```
+
+The file of a known model (`tiny-q5_1`), for `Model::open`. The first time it is loaded down, which takes the network and as many bytes as `download_size` says; from then on it is there, and no network is needed.
+
+What comes is checked by its SHA-256, and deleted when it is wrong. When the connection breaks it is tried again as long as that brings anything; after an error the next call goes on where this one ended. Two programs, or threads, that want the same model load it once: one waits for the other. Blocks all the while, so call it in a thread of its own.
+
+`dir`: the folder for the models, made if need be. By default all programs of a user share `pion-whisper` in the system's folder for caches: `~/.cache` on Linux, `~/Library/Caches` on Apple's systems, `%LocalAppData%` on Windows. A program for Android has to name one.
+
+`from`: another server that has the same files, for networks that do not reach Hugging Face, as an address to which `/ggml-<name>.bin` is added, with or without a `/` at its end. It need not be trusted.
+
+`on_progress` gets the bytes that are there and the bytes of the whole model, a few times for each megabyte.
+
+`stop`: `fetch::abort_cancel` ends this from another thread, at once as a rule.
+
+### `delete_model`
+
+```pion
+pub fn delete_model(world : World, name : String, dir : String = "") -> Result[Unit, DownloadError]
+```
+
+Deletes the file of a known model, and what there is of one that is not whole. For a user who wants the space back, or when `Model::open` finds the file `Damaged`: then `download_model` loads it anew.

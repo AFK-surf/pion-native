@@ -368,10 +368,9 @@ static void source_read(void *p, void *to, size_t n) {
 
 static int source_end(void *p) { return ((source_t *)p)->ended; }
 
-int32_t pion_whisper_model_check(const char *path, int64_t len, int32_t flags) {
+static int32_t check_file(const char *path, int64_t len, int32_t flags, const pw_known_t **known) {
     int32_t rc = check_path(path, len);
     int64_t size = 0;
-    const pw_known_t *known;
     if (rc != 0) {
         return rc;
     }
@@ -379,9 +378,37 @@ int32_t pion_whisper_model_check(const char *path, int64_t len, int32_t flags) {
     if (f == NULL) {
         return PION_WHISPER_E_NO_FILE;
     }
-    rc = check_model(f, size, flags, &known);
+    rc = check_model(f, size, flags, known);
     fclose(f);
     return rc;
+}
+
+int32_t pion_whisper_model_check(const char *path, int64_t len, int32_t flags) {
+    const pw_known_t *known;
+    return check_file(path, len, flags, &known);
+}
+
+int32_t pion_whisper_model_is(const char *path, int64_t len, const char *name, int64_t name_len) {
+    const pw_known_t *known;
+    if (name == NULL || name_len <= 0) {
+        return PION_WHISPER_E_INVALID_ARG;
+    }
+    const int32_t rc = check_file(path, len, 0, &known);
+    if (rc != 0) {
+        return rc;
+    }
+    const int same = (int64_t)strlen(known->name) == name_len && memcmp(known->name, name, (size_t)name_len) == 0;
+    return same ? 0 : PION_WHISPER_E_UNKNOWN_MODEL;
+}
+
+int64_t pion_whisper_known(int32_t at, const char **name) {
+    if (at < 0 || (size_t)at >= sizeof PW_KNOWN / sizeof *PW_KNOWN) {
+        return 0;
+    }
+    if (name != NULL) {
+        *name = PW_KNOWN[at].name;
+    }
+    return PW_KNOWN[at].size;
 }
 
 int64_t pion_whisper_model_open(const char *path, int64_t len, int32_t flags) {

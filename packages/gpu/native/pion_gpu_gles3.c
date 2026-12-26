@@ -413,7 +413,81 @@ static EGLDisplay g_dpy;
 static int g_surfaceless_ctx; /* EGL_KHR_surfaceless_context */
 #endif
 
+#ifdef PION_GPU_TESTING
+#include "pion_gpu_gles3_test.h"
+
+/* Exercise the real driver through a counting table. Keep all queries here,
+ * including the uncommon ones, so a pass cannot hide a new round trip. */
+static _Thread_local gl_counts *record;
+static _Thread_local pg_gl counted;
+
+#define PG_COUNTED_VOID(X)                                                                  \
+  X(get, glGetIntegerv, (GLenum k, GLint *p), (k, p))                                       \
+  X(get, glGetIntegeri_v, (GLenum k, GLuint i, GLint *p), (k, i, p))                        \
+  X(get, glGetInteger64i_v, (GLenum k, GLuint i, GLint64 *p), (k, i, p))                    \
+  X(get, glGetBooleanv, (GLenum k, GLboolean *p), (k, p))                                   \
+  X(get, glGetFloatv, (GLenum k, GLfloat *p), (k, p))                                       \
+  X(program, glGetProgramiv, (GLuint i, GLenum k, GLint *p), (i, k, p))                     \
+  X(get, glGetShaderiv, (GLuint i, GLenum k, GLint *p), (i, k, p))                          \
+  X(get, glGetQueryiv, (GLenum i, GLenum k, GLint *p), (i, k, p))                           \
+  X(get, glGetInternalformativ, (GLenum t, GLenum f, GLenum k, GLsizei n, GLint *p),        \
+    (t, f, k, n, p))                                                                        \
+  X(get, glGetActiveUniformBlockiv, (GLuint i, GLuint b, GLenum k, GLint *p), (i, b, k, p)) \
+  X(get, glGetShaderInfoLog, (GLuint i, GLsizei n, GLsizei *l, GLchar *p), (i, n, l, p))    \
+  X(get, glGetProgramInfoLog, (GLuint i, GLsizei n, GLsizei *l, GLchar *p), (i, n, l, p))   \
+  X(writes, glBufferSubData, (GLenum t, GLintptr o, GLsizeiptr n, const void *p),           \
+    (t, o, n, p))                                                                           \
+  X(arrays, glDrawArraysInstanced, (GLenum m, GLint f, GLsizei n, GLsizei c), (m, f, n, c)) \
+  X(elements, glDrawElementsInstanced,                                                      \
+    (GLenum m, GLsizei n, GLenum t, const void *p, GLsizei c), (m, n, t, p, c))
+#define PG_COUNTED_VALUE(X)                                                                 \
+  X(get, const GLubyte *, glGetString, (GLenum k), (k))                                     \
+  X(get, const GLubyte *, glGetStringi, (GLenum k, GLuint i), (k, i))                       \
+  X(get, GLuint, glGetUniformBlockIndex, (GLuint i, const GLchar *s), (i, s))               \
+  X(get, GLint, glGetUniformLocation, (GLuint i, const GLchar *s), (i, s))                  \
+  X(enabled, GLboolean, glIsEnabled, (GLenum k), (k))                                       \
+  X(is_texture, GLboolean, glIsTexture, (GLuint i), (i))                                    \
+  X(get, GLboolean, glIsSync, (GLsync s), (s))                                              \
+  X(get, GLboolean, glIsProgram, (GLuint i), (i))                                           \
+  X(get, GLenum, glCheckFramebufferStatus, (GLenum k), (k))                                 \
+  X(get, GLenum, glClientWaitSync, (GLsync s, GLbitfield f, GLuint64 t), (s, f, t))
+#define PG_COUNT_VOID(field, name, args, call) \
+  static void count_##name args { record->field++; g_gl.name call; }
+#define PG_COUNT_VALUE(field, ret, name, args, call) \
+  static ret count_##name args { record->field++; return g_gl.name call; }
+PG_COUNTED_VOID(PG_COUNT_VOID)
+PG_COUNTED_VALUE(PG_COUNT_VALUE)
+#undef PG_COUNT_VOID
+#undef PG_COUNT_VALUE
+
+static GLenum count_error(void) {
+  record->error++;
+  GLenum e = record->inject;
+  record->inject = GL_NO_ERROR;
+  return e ? e : g_gl.glGetError();
+}
+
+void pion_gpu_test_gles3_record(gl_counts *counts) {
+  record = counts;
+  if (counts) {
+    counted = g_gl;
+    counted.glGetError = count_error;
+#define PG_RECORD_VOID(field, name, args, call) counted.name = count_##name;
+#define PG_RECORD_VALUE(field, ret, name, args, call) counted.name = count_##name;
+    PG_COUNTED_VOID(PG_RECORD_VOID)
+    PG_COUNTED_VALUE(PG_RECORD_VALUE)
+#undef PG_RECORD_VOID
+#undef PG_RECORD_VALUE
+  }
+}
+#undef PG_COUNTED_VOID
+#undef PG_COUNTED_VALUE
+/* Count even unwrapped commands (e.g. a stray bind during texture_wrap).
+ * EGL identity checks use the original table. */
+#define GL (record ? (record->calls++, &counted) : &g_gl)
+#else
 #define GL (&g_gl)
+#endif
 
 /* What the calling thread had bound before a call (a host's own EGL context, e.g. a UI
  * toolkit drawing on the same thread): put back exactly when the call returns. */
@@ -430,6 +504,9 @@ typedef struct gb_device {
   EGLConfig cfg;
   int current;     /* between pgb_enter and pgb_leave */
   int adopted;
+  int batch; /* adopted only, protected by the device lock */
+  unsigned char batch_ubo[PION_GPU_MAX_BINDING_SLOT + 1];
+  int batch_textures; /* texture units are dense, uniform bindings can be sparse */
   int lost; /* adopted: `t_context_lost` between the calls */
   void *host_dpy;
   void *host_ctx;
@@ -726,6 +803,7 @@ enum {
   GL_SAVE_PIPE = 1 << 2,      /* GL_CURRENT_PROGRAM only */
   GL_SAVE_PASS = 1 << 3,      /* full render pass */
   GL_SAVE_RT = 1 << 4,        /* target allocation and clear, no program change */
+  GL_SAVE_TEX_BINDING = 1 << 5, /* validate a borrowed texture without uploading */
 };
 
 typedef struct gl_host_state {
@@ -826,7 +904,7 @@ static void gl_state_save(const gb_device *d, gl_host_state *st, int flags) {
   if (flags & GL_SAVE_BUF) {
     GL->glGetIntegerv(GL_COPY_WRITE_BUFFER, &st->copy_write_buf);
   }
-  if (flags & (GL_SAVE_TEX_SLOT0 | GL_SAVE_RT)) {
+  if (flags & (GL_SAVE_TEX_BINDING | GL_SAVE_TEX_SLOT0 | GL_SAVE_RT)) {
     GL->glGetIntegerv(GL_ACTIVE_TEXTURE, &st->active_tex);
     GL->glActiveTexture(GL_TEXTURE0);
     GL->glGetIntegerv(GL_TEXTURE_BINDING_2D, &st->tex2d[0]);
@@ -961,7 +1039,7 @@ static void gl_state_restore(const gl_host_state *st) {
   if (st->flags & GL_SAVE_BUF) {
     GL->glBindBuffer(GL_COPY_WRITE_BUFFER, (GLuint)st->copy_write_buf);
   }
-  if (st->flags & (GL_SAVE_TEX_SLOT0 | GL_SAVE_RT)) {
+  if (st->flags & (GL_SAVE_TEX_BINDING | GL_SAVE_TEX_SLOT0 | GL_SAVE_RT)) {
     GL->glActiveTexture(GL_TEXTURE0);
     GL->glBindTexture(GL_TEXTURE_2D, (GLuint)st->tex2d[0]);
     GL->glActiveTexture((GLenum)st->active_tex);
@@ -1237,16 +1315,18 @@ void pgb_device_free(void *dev) {
 int pgb_enter(void *dev) {
   gb_device *d = (gb_device *)dev;
   if (d->adopted) {
-    if (!GL->eglGetCurrentContext || GL->eglGetCurrentContext() != (EGLContext)d->host_ctx) {
+    if (!g_gl.eglGetCurrentContext || g_gl.eglGetCurrentContext() != (EGLContext)d->host_ctx) {
       return PION_GPU_E_DEVICE_LOST;
     }
     if (d->host_dpy &&
-        (!GL->eglGetCurrentDisplay || GL->eglGetCurrentDisplay() != (EGLDisplay)d->host_dpy)) {
+        (!g_gl.eglGetCurrentDisplay || g_gl.eglGetCurrentDisplay() != (EGLDisplay)d->host_dpy)) {
       return PION_GPU_E_DEVICE_LOST;
     }
     d->current = 1;
     t_context_lost = d->lost;
-    drain_gl_errors();
+    if (!d->batch) {
+      drain_gl_errors();
+    }
     return PION_GPU_OK;
   }
 #ifdef PION_GPU_HOST_ONLY
@@ -1276,6 +1356,73 @@ int pgb_leave(void *dev) {
 #else
   return egl_restore(&d->saved);
 #endif
+}
+
+int pgb_in_batch(void *dev) { return ((gb_device *)dev)->batch; }
+
+/* GL keeps a set of error flags. Read all of them at the boundary, even with
+ * no message requested. A loss may be reported just once, after another error. */
+static int batch_status(char **err) {
+  GLenum first = GL_NO_ERROR;
+  for (int i = 0; i < 32; i++) {
+    GLenum e = gl_error();
+    if (e == GL_NO_ERROR) {
+      break;
+    }
+    if (first == GL_NO_ERROR || e == GL_OUT_OF_MEMORY) {
+      first = e;
+    }
+  }
+  if (t_context_lost) {
+    pgb_set_err(err, "the context is lost");
+    return PION_GPU_E_DEVICE_LOST;
+  }
+  if (first == GL_NO_ERROR) {
+    return PION_GPU_OK;
+  }
+  char buf[96];
+  snprintf(buf, sizeof buf, "GL error 0x%04x in GLES3 batch", (unsigned)first);
+  pgb_set_err(err, buf);
+  return first == GL_OUT_OF_MEMORY ? PION_GPU_E_OUT_OF_MEMORY : PION_GPU_E_IO;
+}
+
+int pgb_gles3_batch(void *dev, int begin, char **err) {
+  gb_device *d = (gb_device *)dev;
+  if (begin == d->batch) {
+    pgb_set_err(err, begin ? "GLES3 batch already open" : "no GLES3 batch open");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  if (begin) {
+    if (t_context_lost) {
+      return PION_GPU_E_DEVICE_LOST;
+    }
+    int rc = check_host_preconditions(d, err);
+    if (rc != PION_GPU_OK) {
+      return t_context_lost ? PION_GPU_E_DEVICE_LOST : rc;
+    }
+    rc = batch_status(err);
+    d->batch = rc == PION_GPU_OK;
+    return rc;
+  }
+  /* Don't leave bridge objects bound across the host's reset. In particular,
+   * deleting a buffer still in an indexed slot can reset the generic UBO
+   * binding even after the host has rebound it. Do this also on GL failure. */
+  GL->glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  GL->glBindBuffer(GL_ARRAY_BUFFER, 0);
+  for (int i = 0; i < d->n_ubo_slots; i++) {
+    if (d->batch_ubo[i]) {
+      GL->glBindBufferBase(GL_UNIFORM_BUFFER, (GLuint)i, 0);
+      d->batch_ubo[i] = 0;
+    }
+  }
+  while (d->batch_textures > 0) {
+    GLuint unit = (GLuint)--d->batch_textures;
+    GL->glActiveTexture(GL_TEXTURE0 + unit);
+    GL->glBindTexture(GL_TEXTURE_2D, 0);
+    GL->glBindSampler(unit, 0);
+  }
+  d->batch = 0;
+  return batch_status(err);
 }
 
 /* ---- Buffers ---- */
@@ -1308,11 +1455,17 @@ int pgb_buffer_new(void *dev, int usage, const void *data, size_t len, void **ou
 int pgb_buffer_write(void *dev, void *buf, size_t offset, const void *data, size_t len) {
   gb_device *d = (gb_device *)dev;
   gb_buffer *b = (gb_buffer *)buf;
+  const int batch = d->batch;
   gl_host_state st;
-  gl_state_save(d, &st, GL_SAVE_BUF);
+  if (!batch) {
+    gl_state_save(d, &st, GL_SAVE_BUF);
+  }
   GL->glBindBuffer(GL_COPY_WRITE_BUFFER, b->id);
   GL->glBufferSubData(GL_COPY_WRITE_BUFFER, (GLintptr)offset, (GLsizeiptr)len, data);
   GL->glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+  if (batch) {
+    return PION_GPU_OK;
+  }
   int rc = gl_status(NULL, "glBufferSubData");
   gl_state_restore(&st);
   return rc;
@@ -2295,12 +2448,15 @@ static void apply_pipeline(const gb_device *d, const gb_pipeline *p) {
 
 static int render_pass_core(gb_device *d, gb_rt *rt, const pgb_pass *pass, const pgb_draw *draws,
                             int n, int is_host, char **err) {
-  int pre = check_host_preconditions(d, err);
-  if (pre != PION_GPU_OK) {
-    return pre;
-  }
+  const int batch = d->batch;
   gl_host_state st;
-  gl_state_save(d, &st, GL_SAVE_PASS);
+  if (!batch) {
+    int pre = check_host_preconditions(d, err);
+    if (pre != PION_GPU_OK) {
+      return pre;
+    }
+    gl_state_save(d, &st, GL_SAVE_PASS);
+  }
   GL->glBindFramebuffer(GL_FRAMEBUFFER, rt->msaa_fbo ? rt->msaa_fbo : rt->fbo);
   GL->glDisable(GL_RASTERIZER_DISCARD);
   GL->glDisable(GL_STENCIL_TEST);
@@ -2340,6 +2496,9 @@ static int render_pass_core(gb_device *d, gb_rt *rt, const pgb_pass *pass, const
     if (p != cur) {
       apply_pipeline(d, p);
       cur = p;
+      if (batch && p->n_tb > d->batch_textures) {
+        d->batch_textures = p->n_tb;
+      }
     }
     if (dr->has_scissor) {
       GL->glEnable(GL_SCISSOR_TEST);
@@ -2363,6 +2522,9 @@ static int render_pass_core(gb_device *d, gb_rt *rt, const pgb_pass *pass, const
       GL->glVertexAttribDivisor(loc, p->stream_step[at->slot] == PION_GPU_STEP_INSTANCE ? 1 : 0);
     }
     for (int u = 0; u < dr->n_uniforms; u++) {
+      if (batch) {
+        d->batch_ubo[dr->uniform_slot[u]] = 1;
+      }
       GL->glBindBufferBase(GL_UNIFORM_BUFFER, (GLuint)dr->uniform_slot[u],
                            ((const gb_buffer *)dr->uniform_buffer[u])->id);
     }
@@ -2418,6 +2580,9 @@ static int render_pass_core(gb_device *d, gb_rt *rt, const pgb_pass *pass, const
 #else
   (void)is_host;
 #endif
+  if (batch) {
+    return PION_GPU_OK;
+  }
   int rc = gl_status(err, "render pass");
   gl_state_restore(&st);
   return rc;
@@ -2680,14 +2845,14 @@ int pgb_read_rgba16f(void *dev, void *rtp, int w, int h, unsigned char *out, cha
 
 /* ---- Host device adoption (GLES3) ---- */
 
-static int parse_host_tex_id(void *native_tex, GLuint *out_id, char **err) {
+static int parse_host_tex_id(void *native_tex, GLuint *out_id, int trusted, char **err) {
   uintptr_t raw = (uintptr_t)native_tex;
   if (raw == 0 || raw > UINT32_MAX) {
     pgb_set_err(err, "host GL texture id must be a non-zero GLuint");
     return PION_GPU_E_INVALID_ARGUMENT;
   }
   GLuint id = (GLuint)raw;
-  if (GL->glIsTexture(id) != GL_TRUE) {
+  if (!trusted && GL->glIsTexture(id) != GL_TRUE) {
     pgb_set_err(err, "host handle is not a valid GL texture");
     return PION_GPU_E_INVALID_ARGUMENT;
   }
@@ -2764,21 +2929,23 @@ int pgb_texture_wrap(void *dev, void *native_tex, int w, int h, int fmt, int lev
     return PION_GPU_E_UNSUPPORTED;
   }
   GLuint id = 0;
-  int rc = parse_host_tex_id(native_tex, &id, err);
+  int rc = parse_host_tex_id(native_tex, &id, d->batch, err);
   if (rc != PION_GPU_OK) {
     return rc;
   }
-  gl_host_state st;
-  gl_state_save(d, &st, GL_SAVE_TEX_SLOT0);
-  drain_gl_errors();
-  GL->glActiveTexture(GL_TEXTURE0);
-  GL->glBindTexture(GL_TEXTURE_2D, id);
-  GLenum bind_err = gl_error();
-  gl_state_restore(&st);
-  if (bind_err != GL_NO_ERROR) {
+  if (!d->batch) {
+    gl_host_state st;
+    gl_state_save(d, &st, GL_SAVE_TEX_BINDING);
     drain_gl_errors();
-    pgb_set_err(err, "host texture is not a GL_TEXTURE_2D texture");
-    return PION_GPU_E_INVALID_ARGUMENT;
+    GL->glActiveTexture(GL_TEXTURE0);
+    GL->glBindTexture(GL_TEXTURE_2D, id);
+    GLenum bind_err = gl_error();
+    gl_state_restore(&st);
+    if (bind_err != GL_NO_ERROR) {
+      drain_gl_errors();
+      pgb_set_err(err, "host texture is not a GL_TEXTURE_2D texture");
+      return PION_GPU_E_INVALID_ARGUMENT;
+    }
   }
   gb_texture *t = (gb_texture *)calloc(1, sizeof *t);
   if (!t) {
@@ -2800,7 +2967,7 @@ int pgb_rt_wrap(void *dev, void *native_color, int w, int h, int fmt, int levels
     return PION_GPU_E_UNSUPPORTED;
   }
   GLuint color_id = 0;
-  int rc = parse_host_tex_id(native_color, &color_id, err);
+  int rc = parse_host_tex_id(native_color, &color_id, 0, err);
   if (rc != PION_GPU_OK) {
     return rc;
   }

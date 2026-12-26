@@ -297,10 +297,10 @@ int64_t pion_gpu_texture_wrap(int64_t dev, const pion_gpu_host_texture *tex, cha
  * the handle live (does not retire the slot) so the caller can switch back and retry without
  * leaking bridge-owned GL objects, whereas `pion_gpu_device_close` on the wrong context cannot
  * delete remaining GL objects. Callers should invoke adopted entry points without pending GL
- * errors (the bridge drains prior errors on `enter` to isolate its own error reporting).
+ * errors (outside a GLES3 batch the bridge drains prior errors on entry).
  *
  * The bridge verifies the adopted context on entry (`PION_GPU_E_DEVICE_LOST` on mismatch).
- * It restores the GL state it changes on success and failure, subject to the extension
+ * By default it restores the GL state it changes on success and failure, subject to the extension
  * limits below. Passes set standard ES 3.0 rasterization and per-fragment state affecting
  * draws to known values, including line width 1 and fixed-index restart off. They also
  * disable the sample mask on ES 3.1+. With ES 3.2 or EXT/OES_draw_buffers_indexed, only
@@ -331,6 +331,40 @@ int64_t pion_gpu_texture_wrap(int64_t dev, const pion_gpu_host_texture *tex, cha
  * `eglMakeCurrent`, `glFinish`, and `glReadPixels` are compiled out. */
 int pion_gpu_render_pass_host(int64_t dev, int64_t rt, const void *pass, int64_t len, void *host_cmd,
                               char **err);
+
+/* Optional on adopted GLES3 only (otherwise PION_GPU_E_UNSUPPORTED). Check
+ * PION_GPU_HOST_API_HAS(api, gles3_batch_end) before using either table entry.
+ * The host gives the bridge exclusive use of the current context until end.
+ * Keep the same device and context current, issue no other GL commands (even
+ * through another adoption), and meet all the pass preconditions above for the
+ * whole batch. Begin checks the program and transform feedback once. Batches
+ * cannot nest. A nested begin or unmatched end returns PION_GPU_E_INVALID_ARGUMENT.
+ *
+ * Prepare resources first. In a batch use render_pass_host, buffer_update on
+ * vertex and uniform buffers, texture_wrap and destroy. An index buffer may be
+ * drawn but not updated (see pion_gpu.h). Resource creation, rt_wrap and job
+ * finish return PION_GPU_E_UNSUPPORTED. A refused finish leaves its job live.
+ * The host guarantees that each wrapped name is a live, shared GL_TEXTURE_2D
+ * matching the descriptor and keeps it alive through use. The bridge checks
+ * the descriptor, GLuint range and feedback aliases but does no GL validation
+ * of the name. No pass or update saves or restores host state in this mode.
+ *
+ * Check every return value. Handle, argument, allocation and current-context
+ * failures are immediate. GL errors are deferred. After each successful begin,
+ * call and check end even on early exit, before using results or closing the
+ * device. A context mismatch leaves the batch open for retry on the right
+ * context. Otherwise end closes it even on GL failure, reporting DEVICE_LOST,
+ * OUT_OF_MEMORY or IO (in that order of precedence). No rollback or completion
+ * wait is implied. Treat all batch outputs as unreliable on failure.
+ *
+ * End unbinds both framebuffers, the array buffer and the uniform buffer,
+ * 2D texture and sampler slots used in the batch. Before resuming rebind the
+ * target, viewport, scissor, program, VAO, array/copy-write and uniform buffers
+ * (including indexed bindings), active texture unit, 2D textures and samplers
+ * as needed. Reestablish raster, depth, stencil, sample, blend and color mask
+ * state and clear values used by the host. Invalidate any matching state cache. */
+int pion_gpu_gles3_batch_begin(int64_t dev, char **err);
+int pion_gpu_gles3_batch_end(int64_t dev, char **err);
 
 /* ---- Pipeline jobs ----
  *
@@ -364,16 +398,18 @@ int pion_gpu_render_pass_host(int64_t dev, int64_t rt, const void *pass, int64_t
  * success `*err` may be set as well, to a note worth logging about work that was left out (today a
  * GLES3 warm-up draw, below); the pipelines are good, and the note is freed like any message.
  * Either way the job is gone afterwards, and a second `finish` is `PION_GPU_E_INVALID_HANDLE`.
- * Three refusals leave the job as it was, to be finished later: `run` has not returned or `out` is
+ * These refusals leave the job as it was, to be finished later: `run` has not returned or `out` is
  * too small (`PION_GPU_E_INVALID_ARGUMENT`), and on GLES3 the host's context is not current
- * (`PION_GPU_E_DEVICE_LOST`). A host that gives up after any error may simply `drop`: that does
+ * (`PION_GPU_E_DEVICE_LOST`) or a GLES3 batch is open (`PION_GPU_E_UNSUPPORTED`).
+ * A host that gives up after any error may simply `drop`: that does
  * nothing when the job is gone already.
  *
  * `drop` ends a job in any state, the handle is dead when it returns, and it never waits. A job
  * that is being run is not interrupted inside the driver: the running thread stops after the step
  * the driver is in (one shader, one link, one pipeline), frees everything and returns. What a job
  * that had run already compiled is freed by `drop` itself on Metal and D3D11. On GLES3 only the
- * device thread can free it: each `finish` and `pion_gpu_render_pass_host` frees up to 8 such
+ * device thread can free it: each `finish` and `pion_gpu_render_pass_host` (once at successful
+ * `gles3_batch_end` for a batch of passes) frees up to 8 such
  * pipelines, `pion_gpu_device_close` all. Until then the job counts as a live one, so a host that
  * goes on compiling and dropping without drawing is refused by `new` in the end.
  *
@@ -484,6 +520,8 @@ typedef struct pion_gpu_host_api {
   int (*pipeline_job_finish)(int64_t dev, int64_t job, int64_t *out, int64_t cap,
                              int32_t *failed_index, char **err);
   void (*pipeline_job_drop)(int64_t job);
+  int (*gles3_batch_begin)(int64_t dev, char **err);
+  int (*gles3_batch_end)(int64_t dev, char **err);
 } pion_gpu_host_api;
 
 /* Returns a pointer to the static read-only v1 host API function table. */

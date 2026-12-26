@@ -1,0 +1,114 @@
+import "ffmpeg"
+import "whisper"
+
+// Two packages, two kinds of errors: both become text here.
+fn film[T](r : Result[T, ffmpeg::FfmpegError]) -> Result[T, String] {
+  match r {
+    Ok(x) => Ok(x)
+    Err(e) => Err("the film: " + e.message())
+  }
+}
+
+fn speech[T](r : Result[T, whisper::WhisperError]) -> Result[T, String] {
+  match r {
+    Ok(x) => Ok(x)
+    Err(e) => Err("the speech: " + e.message())
+  }
+}
+
+/// What is said in a film, as subtitles.
+fn hear(path : String, model_file : String, language : String) -> Result[Array[ffmpeg::Cue], String] {
+  let model = speech(whisper::Model::open(model_file))? // a damaged or another file ends here
+  let job = speech(model.start(whisper::Options::{ ..whisper::options(), language, simplified: true }))?
+  // 16,000 samples a second in one channel, whatever the film has.
+  let options = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), video: false, sample_rate: 16000, channels: 1 }
+  let reader = film(ffmpeg::Reader::open(path, options))?
+  let mut begin = -1L // the sound of a film may start a little after its pictures
+  while true {
+    match film(reader.read_frame())? {
+      Some(Audio(a)) => {
+        if begin < 0L {
+          begin = a.pts_us
+        }
+        speech(job.send(a.pcm))? // waits while two minutes of sound are still to be heard
+      }
+      Some(_) => ()
+      None => break
+    }
+  }
+  film(reader.close())?
+  speech(job.end())?
+  let cues : Array[ffmpeg::Cue] = []
+  while true {
+    match speech(job.next())? {
+      Sentence(s) => cues.push(ffmpeg::cue(begin + s.start_us, begin + s.end_us, s.text))
+      Nothing => ()
+      End => break
+    }
+  }
+  Ok(cues)
+}
+
+/// The film with the subtitles in its pictures.
+fn burn(from : String, srt : String, to : String) -> Result[Unit, String] {
+  let r = film(ffmpeg::Reader::open(from, ffmpeg::read_options()))?
+  let info = film(r.info())?
+  let v = match info.video {
+    Some(i) => info.streams[i]
+    None => return Err("no pictures in " + from)
+  }
+  let a = match info.audio {
+    Some(i) => info.streams[i]
+    None => return Err("no sound in " + from)
+  }
+  let input = ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den)
+  let f = film(ffmpeg::Filter::open("subtitles=\{ffmpeg::filter_path(srt)}", [input], files=[srt]))?
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(v.width, v.height, v.fps_num), fps_den: v.fps_den, bit_rate: 4000000L }
+  let w = film(ffmpeg::Writer::create(to, Some(video), Some(ffmpeg::audio_config(a.sample_rate, a.channels))))?
+  while true {
+    match film(f.receive())? {
+      Out(Video(p)) => {
+        let _ = film(w.write_video_at(p.rgba, p.pts_us))?
+      }
+      Out(Audio(_)) => ()
+      Needs(_) =>
+      match film(r.read_frame())? {
+        Some(Audio(s)) => film(w.write_audio(s.pcm))?
+        Some(picture) => {
+          let _ = film(f.send(picture))?
+        }
+        None => film(f.end())?
+      }
+      End => break
+    }
+  }
+  film(w.finish())?
+  film(w.close())?
+  film(f.close())?
+  film(r.close())
+}
+
+fn subtitle(from : String, model : String, language : String, to : String) -> Result[Int, String] {
+  let cues = hear(from, model, language)?
+  film(ffmpeg::write_subtitles(to + ".srt", cues))?
+  burn(from, to + ".srt", to)?
+  Ok(cues.length())
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() != 5 {
+    io_eprintln(world, "usage: subtitle IN MODEL.bin LANGUAGE OUT.mp4")
+    return 2
+  }
+  match subtitle(args[1], args[2], args[3], args[4]) {
+    Ok(n) => {
+      io_println(world, "\{args[4]} and \{args[4]}.srt: \{n} subtitles")
+      0
+    }
+    Err(e) => {
+      io_eprintln(world, "failed: " + e)
+      1
+    }
+  }
+}

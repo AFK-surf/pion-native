@@ -87,3 +87,15 @@ Everything in this repository is MIT-licensed (see [`LICENSE`](LICENSE)) except 
   >
   > Broadcom Corporation:
   > https://datatracker.ietf.org/ipr/1526/
+
+## OpenCC 1.1.9 — Apache-2.0
+
+- File: [`packages/whisper/native/pion_whisper_zh_table.h`](packages/whisper/native/pion_whisper_zh_table.h), made by
+  [`zh_table.py`](packages/whisper/native/zh_table.py) beside it from the dictionaries `TSCharacters.txt` and
+  `TSPhrases.txt`: only the first choice of each entry is kept, as numbers.
+- Source: <https://github.com/BYVoid/OpenCC>, tag `ver.1.1.9`.
+- License: [`packages/whisper/native/OpenCC-LICENSE.txt`](packages/whisper/native/OpenCC-LICENSE.txt).
+- Use: compiled into every program that uses `whisper`.
+
+`whisper` also links whisper.cpp (MIT), of which nothing is in this repository. The prebuilt libraries carry its notices in
+their `licenses/`.

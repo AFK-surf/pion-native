@@ -1,0 +1,28 @@
+[package]
+name = "whisper"
+version = "0.1.0"
+license = "MIT"
+description = "Speech to text on the user's own machine with whisper.cpp: sentences with their times from 16 kHz sound, in a thread of its own, with models that need not be trusted; Metal on Apple's systems, the processor elsewhere"
+
+[dependencies]
+
+# The engine is a shared library that the program ships (engine/README.md): it says where, in its own pion.toml.
+[link.linux]
+c_sources = ["native/pion_whisper.c"]
+libs = ["whisper_engine", "pthread"]
+
+[link.macos]
+c_sources = ["native/pion_whisper.c"]
+libs = ["whisper_engine"]
+
+[link.ios]
+c_sources = ["native/pion_whisper.c"]
+libs = ["whisper_engine"]
+
+[link.android]
+c_sources = ["native/pion_whisper.c"]
+libs = ["whisper_engine"]
+
+[link.windows]
+c_sources = ["native/pion_whisper.c"]
+libs = ["whisper_engine"]

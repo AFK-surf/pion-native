@@ -277,6 +277,29 @@ test('from a zoom that meets the next one it goes straight there, however the tw
   sameView(viewAt(apart, S + 500), WHOLE);
 });
 
+test('zooms never lie on each other, however short they are and however they were rounded', () => {
+  let [seed, refused] = [7, 0];
+  const random = (most) => (seed = (seed * 48271) % 2147483647) % most;
+  for (let n = 0; n < 3000; n++) {
+    let at = 0;
+    const zooms = Array.from({ length: 4 }, () => {
+      const fromUs = Math.max(0, at + random(2400) - 1200);
+      at = fromUs + 1 + random(random(2) ? 3000 : 900);
+      return { fromUs, untilUs: at, x: 0, y: 0, width: 0.5 };
+    });
+    try {
+      const all = complete({ zooms }, 9 * S).zooms;
+      for (const [i, { fromUs, untilUs }] of all.entries()) assert.ok(fromUs < untilUs && (i === 0 || fromUs >= all[i - 1].untilUs), JSON.stringify([zooms, all]));
+      const [last, before] = [Math.max(...zooms.map(({ untilUs }) => untilUs)), zooms.toSorted((a, b) => a.fromUs - b.fromUs)];
+      assert.deepEqual([all[0].fromUs, all.at(-1).untilUs], [before[0].fromUs, last]);
+    } catch (error) {
+      if (error.name !== 'RangeError') throw error;
+      refused++;
+    }
+  }
+  assert.ok(refused > 100 && refused < 2900, `${refused} of 3000 were refused`);
+});
+
 test('nothing in a zoom jumps, nor does its speed, also where two meet', () => {
   const zooms = complete({
     zooms: [{ fromUs: S, untilUs: 4 * S, x: 0.1, y: 0.6, width: 0.4 }, { fromUs: 4 * S, untilUs: 6 * S, x: 0.7, y: 0.1, width: 0.3, easeUs: S }, { fromUs: 6 * S, untilUs: 8 * S, x: 0.2, y: 0, width: 0.3 }],
@@ -302,13 +325,18 @@ test('a zoom that cannot be is refused, and what it leaves out is filled in', ()
     {}, 'all', [null], [7], [{}], [{ ...zoom, scale: 2 }], [{ ...zoom, x: NaN }], [{ ...zoom, y: '0' }], [{ ...zoom, width: undefined }], [{ ...zoom, width: Infinity }],
     [{ ...zoom, fromUs: -1 }], [{ ...zoom, untilUs: 0 }], [{ ...zoom, untilUs: Infinity }], [{ ...zoom, easeUs: -1 }], [{ ...zoom, easeUs: '0' }],
     [zoom, { ...zoom, fromUs: 2.9 * S, untilUs: 4 * S }], [zoom, zoom], Array(10_001).fill(zoom),
+    // Nor does one go on from another that is over no sooner, however short they are.
+    [{ ...zoom, untilUs: 500 }, { ...zoom, untilUs: 500 }], [{ ...zoom, untilUs: 500 }, { ...zoom, untilUs: 700 }], [zoom, { ...zoom, fromUs: 3 * S - 500, untilUs: 3 * S }],
+    [zoom, { ...zoom, fromUs: 3 * S - 500, untilUs: 3 * S - 400 }, { ...zoom, fromUs: 3 * S - 300, untilUs: 4 * S }],
   ];
   for (const zooms of bad) assert.throws(() => complete({ zooms }, 10 * S), { name: 'RangeError', message: /^edit\.zooms.* is not possible$/ }, JSON.stringify(zooms).slice(0, 200));
   assert.deepEqual(complete({ zooms: [zoom] }, 10 * S).zooms, [{ ...zoom, easeUs: 0.6 * S }]);
   assert.deepEqual(complete({ zooms: [{ ...zoom, x: 2, y: -1, width: 0.1 }] }, 10 * S).zooms, [{ ...zoom, x: 0.75, y: 0, width: 0.25, easeUs: 0.6 * S }]);
   // An edit is the same as one without where nothing comes of them.
   const plain = complete({}, 10 * S);
-  for (const zooms of [null, [], [{ ...zoom, width: 1 }], [{ ...zoom, width: 7 }], [{ ...zoom, fromUs: 10 * S, untilUs: 11 * S }]]) assert.deepEqual(complete({ zooms }, 10 * S), plain, JSON.stringify(zooms));
+  for (const zooms of [null, [], [{ ...zoom, width: 1 }], [{ ...zoom, width: 1 - 1e-7 }], [{ ...zoom, width: 7 }], [{ ...zoom, fromUs: 10 * S, untilUs: 11 * S }]]) {
+    assert.deepEqual(complete({ zooms }, 10 * S), plain, JSON.stringify(zooms));
+  }
   const stream = { width: 640, height: 360, sarNum: 1, sarDen: 1, rotation: 0 };
   assert.equal(picturesStay(stream, plain), true);
   assert.equal(picturesStay(stream, complete({ zooms: [zoom] }, 10 * S)), false);

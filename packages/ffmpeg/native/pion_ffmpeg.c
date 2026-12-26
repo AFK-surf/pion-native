@@ -9748,6 +9748,13 @@ static int failed_read(const reader_t *r, int rc) {
 
 static int next_packet(reader_t *r, AVPacket *pkt) { return failed_read(r, input_read(r, pkt)); }
 
+// Has the demuxer pass over all but `stream`: an MP4 is then read only where that one lies.
+static void read_only(reader_t *r, int stream) {
+    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        r->fmt->streams[i]->discard = (int)i == stream ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+    }
+}
+
 // The same without a packet that is cut short: for whoever copies or decodes them, see pion_ffmpeg_cut.h.
 static int next_whole(reader_t *r, AVPacket *pkt) { return failed_read(r, read_whole(r, pkt)); }
 
@@ -10197,7 +10204,7 @@ int64_t pion_ffmpeg_subtitles(const char *path, int64_t path_len, const uint8_t 
     av_free(url);
     st = st == 0 ? choose_cues(r->fmt, stream, &from, &c) : st;
     if (st == 0) {
-        r->fmt->streams[from]->discard = AVDISCARD_DEFAULT;
+        read_only(r, from);
     }
     while (st == 0 && (rc = next_packet(r, pkt)) >= 0) {
         const AVStream *s = r->fmt->streams[from];

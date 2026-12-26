@@ -171,7 +171,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 - **视频的总长不变，声音也不变**，声音仍是直接切换。转场以切口为中心，两边各占一半。它在前后两段里各自最多占一半，不够长就自动缩短：`ffmpeg-web/edit.js` 里的 `entersOf(edit, { fpsNum, fpsDen })` 会说出每个转场实际占哪些帧，要在界面上画出来时就用它。
 - **每一帧的另一个画面，取自文件里片段两头之外的内容。** 那边没有内容了，就停在第一张或最后一张。旁边那一段在同一个文件里接着放时，也是这样：一个文件只是切成两段的话，就是切口前的最后一张变成切口后的第一张。
 - 这个切口上两段自己的淡出和淡入（`fadeOutUs`、`fadeInUs`）不起作用，整个视频的淡入淡出照常，转场中间的白色也跟着变暗。
-- `frame`、`play` 和 `export` 都有转场，`thumbnails` 没有。设备太慢、来不及同时做两个画面时，播放会用第二个画面稍早的一张，或者先不显示它，声音不停；导出则每一张都等。有转场的导出在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时，只重编转场段落、未改 GOP 原样复制（`plan.copy` 为 `possible: true, patch: true`）；否则不会原样复制（`plan` 会说 `transition` 或 `too-much`）。
+- `frame`、`play` 和 `export` 都有转场，`thumbnails` 没有。设备太慢、来不及同时做两个画面时，播放会用第二个画面稍早的一张，或者先不显示它，声音不停；导出则每一张都等。有转场的导出在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时，只重编转场段落、未改 GOP 原样复制（`plan.copy` 为 `possible: true, patch: true`）；否则不会原样复制（`plan` 会说 `transition`）。
 
 **画中画**：剪辑里的 `over` 是一个列表，里面的片段盖在视频上，一个接一个：
 
@@ -186,7 +186,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 
 - **视频的总长不变，声音也不变**：超出结尾的部分会被剪掉，盖上去的片段没有声音。两个片段时间重叠会报 `bad-edit`。
 - 它盖在转场上面，导出时加的图片（`overlays`）又盖在它上面。整个视频淡入淡出时它也跟着变暗；整个视频的 `rotate` 和 `flip` 不会转动它。
-- `frame`、`play` 和 `export` 都有它，`thumbnails` 没有。和转场一样，设备太慢、来不及同时做两个画面时，播放会用稍早的一张，或者先不显示，声音不停；导出则每一张都等。有画中画的导出在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时，只重编画中画段落、未改 GOP 原样复制（`plan.copy` 为 `possible: true, patch: true`）；否则不会原样复制（`plan` 会说 `over` 或 `too-much`）。
+- `frame`、`play` 和 `export` 都有它，`thumbnails` 没有。和转场一样，设备太慢、来不及同时做两个画面时，播放会用稍早的一张，或者先不显示，声音不停；导出则每一张都等。有画中画的导出在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时，只重编画中画段落、未改 GOP 原样复制（`plan.copy` 为 `possible: true, patch: true`）；否则不会原样复制（`plan` 会说 `over`）。
 - 它实际盖住成片的哪些像素，用 `ffmpeg-web/edit.js` 里的 `overBox(box, { width, height })` 算。
 
 **放大局部**：剪辑里的 `zooms` 是一个列表，说哪几段时间里把画面的哪一块放大来看，比如录屏里点的那个按钮：
@@ -200,7 +200,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 - **看起来是匀的**：起步和收尾都慢，一张到一张按倍数放大，不是每张多出同样的像素。前一段结束时后一段正好开始（相差不到 1 毫秒）的，画面从前一块直接移到后一块，中间不退回全景。两段时间重叠会报 `bad-edit`；伸出边缘的往里挪，太小的放宽。
 - **它是最后一步**：这时画面已经裁好、转好、摆正，黑边或虚化的背景也在里面，转场中间也一样。画中画和导出时加的图片（`overlays`）不算在内，位置和大小都不变。
 - **像素直接取自原片**，不是把缩小了的成片再放大：3840x2160 的片子导出成 1920x1080，放大两倍来看，和不放大时一样清楚。
-- `frame`、`play`、`thumbnails` 和 `export` 都有它，GIF 里也有。有放大局部的导出在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时，只重编放大的段落、未改 GOP 原样复制（`plan.copy` 为 `possible: true, patch: true`）；否则不会原样复制（`plan` 会说 `changed` 或 `too-much`）。`turned` 和 `flipped` 会带着这些块一起转、一起翻。
+- `frame`、`play`、`thumbnails` 和 `export` 都有它，GIF 里也有。有放大局部的导出在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时，只重编放大的段落、未改 GOP 原样复制（`plan.copy` 为 `possible: true, patch: true`）；否则不会原样复制（`plan` 会说 `changed`）。`turned` 和 `flipped` 会带着这些块一起转、一起翻。
 - 某个时间看到的是哪一块，用 `ffmpeg-web` 里的 `viewAt(zooms, atUs)` 算，得到 `{ x, y, width }`：和出画面用的是同一份数，网页要在旁边画点什么就用它。
 
 **错误**都是带 `reason` 的 `EngineError`：`cancelled`、`closed`（文件或引擎已经关闭）、`busy`（上一个导出还没完成）、`not-a-video`、`no-decoder`、`no-picture`（文件里没有画面，或者没有一张完整的）、`no-sound`（声音同理）、`bad-edit`、`no-space`、`file-gone`、`incomplete`（见下文）、`out-of-memory`、`failed`。剪辑里如果有表格中没有的字段、数值或类型，就是 `bad-edit`；引擎不会去猜。

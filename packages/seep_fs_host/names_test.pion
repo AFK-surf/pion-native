@@ -3,6 +3,7 @@ import "sqlite"
 
 test "a name this system cannot store is reported and left alone" {
   let net = Net::new(2, 600)
+  net.nodes[0].options = Options::{ ..Options::default(), windows_names: false }
   net.nodes[1].options = Options::{ ..Options::default(), windows_names: true }
   let (a, b) = (net.fs(0), net.fs(1))
   for name in ["aux.txt", "what?.txt", "dir/ends with a dot.", "fine.txt", "dir/fine too"] { a.text(name, name) }

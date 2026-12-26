@@ -1,0 +1,149 @@
+name: Seep Windows tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packages/seep_p2p/**'
+      - 'packages/seep_node/**'
+      - 'packages/seep_fs_host/**'
+      - 'packages/seep_blind_host/**'
+      - 'packages/seep_runtime/**'
+      - 'packages/udp/**'
+      - 'packages/tcp/**'
+      - 'packages/fs_ops/**'
+      - 'packages/sqlite/**'
+      - 'packages/netwatch/**'
+      - 'pion.lock'
+      - 'scripts/seep-windows*'
+      - '.github/workflows/seep-windows.yml'
+  pull_request:
+    paths:
+      - 'packages/seep_p2p/**'
+      - 'packages/seep_node/**'
+      - 'packages/seep_fs_host/**'
+      - 'packages/seep_blind_host/**'
+      - 'packages/seep_runtime/**'
+      - 'packages/udp/**'
+      - 'packages/tcp/**'
+      - 'packages/fs_ops/**'
+      - 'packages/sqlite/**'
+      - 'packages/netwatch/**'
+      - 'pion.lock'
+      - 'scripts/seep-windows*'
+      - '.github/workflows/seep-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: seep-windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  PION_REV: cdb67f0a341e189b20d0e55d9bb7cae9140f30ed
+
+jobs:
+  windows:
+    name: Seep Windows x86_64
+    runs-on: windows-latest
+    timeout-minutes: 3
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch Pion toolchain
+        id: pion
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+          self-test: version
+          toolchain-sha256: 7eab53a8c5992511702fb7fb3a1157288ce90d2109e7ecd7043fd37911777c2c
+
+      - name: Add MinGW to PATH
+        env:
+          PION_TOOLCHAIN_HIT: ${{ steps.pion.outputs.toolchain-hit }}
+        run: |
+          test "$PION_TOOLCHAIN_HIT" = true
+          cc=
+          for candidate in /c/msys64/ucrt64/bin/gcc.exe /c/msys64/mingw64/bin/gcc.exe; do
+            if [ -x "$candidate" ]; then
+              cc=$candidate
+              break
+            fi
+          done
+          [ -n "$cc" ] || cc=$(command -v gcc)
+          echo "$(cygpath -w "${cc%/*}")" >> "$GITHUB_PATH"
+          echo "CC=gcc" >> "$GITHUB_ENV"
+          "$cc" --version
+
+      - name: Restore Pion caches
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        with:
+          mode: restore
+          pionc: ${{ steps.pion.outputs.pionc }}
+          slot: windows-seep
+          prefix: pion-native
+          refresh-hours: '4'
+          locks: pion.lock
+          cas-dir: ${{ runner.temp }}/pion-cas
+          git-dir: ${{ runner.temp }}/pion-git
+
+      - name: Build and run all five Seep test suites
+        run: |
+          events="$RUNNER_TEMP/seep-windows.ndjson"
+          mkdir -p "$RUNNER_TEMP/seep-tmp"
+          test_temp=$(cygpath -w "$RUNNER_TEMP/seep-tmp")
+          echo "Seep test TEMP and TMP: $test_temp"
+          TEMP="$test_temp" TMP="$test_temp" pionc test --no-test-cache --isolate --run-jobs 4 --events "$events" \
+            --package seep_p2p --package seep_blind_host --package seep_runtime \
+            --package seep_node --package seep_fs_host .
+          python scripts/seep-windows-report.py "$events" --check
+
+      - name: Report Seep test results
+        if: always()
+        run: python scripts/seep-windows-report.py "$RUNNER_TEMP/seep-windows.ndjson"
+
+      - name: Remove Seep temporary files
+        if: always()
+        run: rm -rf -- "${RUNNER_TEMP:?}/seep-tmp"
+
+      - name: Clean worktree
+        if: always()
+        run: |
+          dirty=$(git status --porcelain --ignored)
+          if [ -n "$dirty" ]; then
+            echo "Worktree is not clean:"
+            printf '%s\n' "$dirty"
+            exit 1
+          fi
+
+      - name: Save Pion caches
+        if: github.ref == 'refs/heads/main'
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        with:
+          mode: save
+          pionc: ${{ steps.pion.outputs.pionc }}
+          default-branch: main
+          job-timeout-s: '180'
+          save-reserve-s: '25'
+          drop-bin: 'true'
+          working-set: 'true'
+
+      - name: Report job time
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Seep Windows job duration: ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::Seep Windows tests took ${elapsed}s (hard timeout 180s)"
+          fi

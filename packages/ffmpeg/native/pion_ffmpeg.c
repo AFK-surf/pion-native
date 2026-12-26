@@ -939,6 +939,11 @@ typedef struct decoder {
     int index; // stream, -1 = not selected
     int done;  // every frame was given
     int gave;  // whether any frame has been given or skipped since open or seek
+    int delay; // of sound: the samples that its encoder put before the beginning, which the first packet says (`send_sound`)
+    int met;   // that packet came by: `is_first` knows it again by these two
+    int64_t first_pos, first_pts;
+    // Whether its decoder was told to leave samples out and has given none since, and if they lie where the reader was before.
+    enum { OWES_NOTHING, OWES_HERE, OWES_ELSEWHERE } owes;
     AVCodecContext *ctx;
     int64_t next_us; // where the next frame starts if it does not say
     int64_t from_us; // frames that end by then were given before the demuxer had to go back; UNKNOWN = none
@@ -2542,6 +2547,7 @@ typedef struct reader {
     int64_t video_skip_us; // video frames ending by then skip fetch/convert; UNKNOWN = none
     int64_t video_skipped; // count of video frames skipped via video_skip_us since last take
     int64_t jumped_us; // min_pts_us of the last successful seek_keyframe_after; UNKNOWN = none
+    enum { WENT_NOWHERE, WENT_BACK, WENT_ELSEWHERE } went; // the last seek: nothing was passed over but by the third
     int await_key; // after a jump: video packets before the first keyframe are left out
     int seek_fresh; // awaiting the first video keyframe after a seek/flush
     int seek_dropped; // video packets dropped while waiting for the first keyframe after a seek
@@ -2901,8 +2907,51 @@ static int fetch(reader_t *r) {
     return 0;
 }
 
-// A decoder for `st` into `*out`, which the caller frees whatever comes back. `device`: offer it one.
-static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecContext **out) {
+static int is_container(const reader_t *r, const char *name) { // devices are none
+    return r->fmt->iformat != NULL && r->fmt->iformat->name != NULL && strstr(r->fmt->iformat->name, name) != NULL;
+}
+
+// A decoder leaves out as many samples as the encoder put before the beginning, of Opus always and of all sound with FFmpeg
+// 8.1 and 9.0: of whatever it gets first, also behind a seek, and nothing can tell it not to. So it does not learn of
+// them. The number, which is returned, goes with the first packet of the stream and with no other (`send_sound`).
+static int take_delay(const reader_t *r, const AVStream *st, AVCodecContext *c) {
+    int delay = 0;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(62, 23, 103) // 8.1
+    delay = c->delay;
+    c->delay = 0;
+#endif
+    if (c->codec_id == AV_CODEC_ID_OPUS && c->extradata_size >= 19 && memcmp(c->extradata, "OpusHead", 8) == 0) {
+        delay = AV_RL16(c->extradata + 10);
+        AV_WL16(c->extradata + 10, 0);
+    }
+    // From 8.1 on the Matroska demuxer says so many by itself, but no longer once it was sent elsewhere.
+    if (LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(62, 8, 102) && st->codecpar->initial_padding > 0 && is_container(r, "matroska")) {
+        delay = st->codecpar->initial_padding;
+    }
+    return delay;
+}
+
+// Tells the decoder of `pkt` to leave out `samples` from there on, unless the demuxer said how many.
+static int give_delay(AVPacket *pkt, int samples) {
+    size_t size = 0;
+    uint8_t *skip = av_packet_get_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, &size);
+    if (samples <= 0 || (skip != NULL && (size < 10 || AV_RL32(skip) != 0))) {
+        return 0;
+    }
+    if (skip == NULL) { // else it tells only what to leave out at the end
+        skip = av_packet_new_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, 10);
+        if (skip == NULL) {
+            return AVERROR(ENOMEM);
+        }
+        memset(skip, 0, 10);
+    }
+    AV_WL32(skip, (uint32_t)samples);
+    return 0;
+}
+
+// A decoder for `st` into `*out`, which the caller frees whatever comes back. `device`: offer it one. `*delay`: see
+// `take_delay`; NULL leaves it to the decoder, as the `ffmpeg` command does.
+static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecContext **out, int *delay) {
     const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
     if (codec == NULL) {
         return no_decoder(st->codecpar->codec_id);
@@ -2930,6 +2979,9 @@ static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecC
     int32_t offered = device ? offer_device(r, c, codec, begins_inside(st->codecpar, NULL)) : 0;
     if (offered != 0) {
         return offered;
+    }
+    if (delay != NULL) {
+        *delay = st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO ? take_delay(r, st, c) : 0;
     }
     rc = WHY(avcodec_open2(c, codec, NULL));
     return rc < 0 ? status_of(rc) : 0;
@@ -3009,7 +3061,7 @@ static int leave_device(reader_t *r) {
         return 0;
     }
     AVCodecContext *c = NULL;
-    if (new_decoder(r, r->fmt->streams[r->video.index], 0, &c) != 0) {
+    if (new_decoder(r, r->fmt->streams[r->video.index], 0, &c, NULL) != 0) {
         avcodec_free_context(&c);
         return 0;
     }
@@ -3052,7 +3104,7 @@ static void reopen_hw_video(reader_t *r) {
     }
     AVStream *st = r->fmt->streams[r->video.index];
     AVCodecContext *c = NULL;
-    int32_t rc = FAILS_AT_PACKET(r) ? status_of(AVERROR_EXTERNAL) : new_decoder(r, st, 1, &c);
+    int32_t rc = FAILS_AT_PACKET(r) ? status_of(AVERROR_EXTERNAL) : new_decoder(r, st, 1, &c, NULL);
     if (rc == 0) {
         avcodec_free_context(&r->video.ctx);
         r->video.ctx = c;
@@ -3061,7 +3113,7 @@ static void reopen_hw_video(reader_t *r) {
         return;
     }
     avcodec_free_context(&c);
-    if (new_decoder(r, st, 0, &c) == 0) {
+    if (new_decoder(r, st, 0, &c, NULL) == 0) {
         avcodec_free_context(&r->video.ctx);
         r->video.ctx = c;
         r->video.ctx->skip_frame = r->video_discard;
@@ -3077,6 +3129,14 @@ static void reopen_hw_video(reader_t *r) {
     } else {
         avcodec_free_context(&c);
     }
+}
+
+// When the first keyframe of a stream of Matroska comes, or INT64_MAX as long as none is known. `start_time` does not
+// tell: it is the start of the file for a stream that FFmpeg has not met yet, and from 8.1 on it leaves out what the
+// encoder put before the sound.
+static int64_t first_key_us(AVStream *st) {
+    const AVIndexEntry *first = avformat_index_get_entry(st, 0);
+    return first == NULL ? INT64_MAX : near_us(first->timestamp, st->time_base);
 }
 
 // Opens the decoder of stream `wanted`, or with -1 of the best one of `type`. That there is no best one is no
@@ -3099,7 +3159,7 @@ static int32_t open_decoder(reader_t *r, enum AVMediaType type, int64_t wanted, 
     if ((st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) {
         return wanted < 0 ? 0 : PION_FFMPEG_E_NO_STREAM; // a cover, the best only when there is no real video
     }
-    int32_t rc = new_decoder(r, st, r->hardware && type == AVMEDIA_TYPE_VIDEO, &d->ctx);
+    int32_t rc = new_decoder(r, st, r->hardware && type == AVMEDIA_TYPE_VIDEO, &d->ctx, &d->delay);
     d->index = rc == 0 ? index : d->index;
     return rc;
 }
@@ -4312,6 +4372,7 @@ static void frame_times(reader_t *r, decoder_t *d, int64_t *pts, int64_t *dur) {
         }
     }
     d->next_us = clamp_us(*pts + *dur);
+    d->owes = OWES_NOTHING;
 }
 
 // The brightest light in the video, cd/m2; 0 = nothing tells.
@@ -4957,26 +5018,41 @@ static int32_t lost_in(reader_t *r, int rc) {
     return r->lost;
 }
 
-// What an encoder of sound put before the beginning is no sound of the film. FFmpeg's Matroska demuxer tells the decoder to
-// leave it out only when the file is read for the first time, not after going back to its beginning.
-static int say_delay(const reader_t *r, AVPacket *pkt) {
-    const AVStream *st = r->fmt->streams[pkt->stream_index];
-    int samples = st->codecpar->initial_padding, rate = st->codecpar->sample_rate;
-    if (samples <= 0 || rate <= 0 || pkt->pts == AV_NOPTS_VALUE || av_packet_get_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, NULL) != NULL) {
-        return 0;
+// Whether `pkt` is the very first one of the stream of `d`. That is the first to come by, unless a seek may have passed over it.
+// From then on it is known by its place in the file and its time together, both as the demuxer gives them: a page of Ogg is one
+// place for all its packets, and with HLS the places begin anew behind each seek. When it comes is not asked: a beginning may
+// be as long as a packet, and then the second one starts where the sound does.
+static int is_first(const reader_t *r, decoder_t *d, const AVPacket *pkt) {
+    if (!d->met && r->went != WENT_ELSEWHERE) {
+        d->met = 1;
+        d->first_pos = pkt->pos;
+        d->first_pts = pkt->pts;
+        return 1;
     }
-    int64_t before = r->start_us - near_us(pkt->pts, st->time_base);
-    int64_t off = before - av_rescale(samples, 1000000, rate);
-    if (before <= 0 || FFABS(off) > near_us(1, st->time_base) + 1) { // times are rounded to those of the container
-        return 0;
+    return d->met && pkt->pts != AV_NOPTS_VALUE && pkt->pts == d->first_pts && pkt->pos == d->first_pos;
+}
+
+// Gives a packet of sound to its decoder. The first one of the stream says what an encoder put before the beginning, which is
+// no sound of the film: FFmpeg's demuxers mostly say it only when they read the file for the first time, or not at all.
+// Whoever reads by itself, as the browser's engine, has to come by here.
+static int send_sound(reader_t *r, decoder_t *d, AVPacket *pkt) {
+    int rc = is_first(r, d, pkt) ? give_delay(pkt, d->delay) : 0;
+    size_t size = 0;
+    const uint8_t *skip = av_packet_get_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, &size);
+    if (skip != NULL && size >= 10 && AV_RL32(skip) != 0) {
+        d->owes = OWES_HERE; // and nothing of what it owed before
+    } else if (d->owes == OWES_ELSEWHERE) {
+        // It may be more than one packet holds, and what is left of it would go off the sound here: FFmpeg's flush keeps that.
+        AVCodecContext *c = NULL;
+        if (new_decoder(r, r->fmt->streams[d->index], 0, &c, &d->delay) != 0) {
+            avcodec_free_context(&c);
+            return AVERROR(ENOMEM); // it did open before
+        }
+        avcodec_free_context(&d->ctx);
+        d->ctx = c;
+        d->owes = OWES_NOTHING;
     }
-    uint8_t *skip = av_packet_new_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, 10);
-    if (skip == NULL) {
-        return AVERROR(ENOMEM);
-    }
-    memset(skip, 0, 10);
-    AV_WL32(skip, (uint32_t)samples);
-    return 0;
+    return rc < 0 ? rc : avcodec_send_packet(d->ctx, pkt);
 }
 
 static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
@@ -5091,8 +5167,7 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             kept = r->fetched != NULL ? keep(r, r->pkt, r->video_sent) : 0;
             rc = kept == 0 && r->unfit && leave_device(r) ? 0 : send_video(r, r->pkt, r->video_sent);
         } else {
-            rc = d == NULL ? 0 : say_delay(r, r->pkt);
-            rc = d == NULL || rc < 0 ? rc : avcodec_send_packet(d->ctx, r->pkt);
+            rc = d == NULL ? 0 : send_sound(r, d, r->pkt);
         }
         av_packet_unref(r->pkt);
         if (d == &r->video && FAILS_AT_PACKET(r)) {
@@ -5229,9 +5304,74 @@ static int starts_by(reader_t *r, int64_t limit) {
     return 0;
 }
 
+// Comes before every seek of a reader. That throws away what FFmpeg read when it opened the input, and with it the first
+// packets of the sound, which nobody would know again behind it: so they are looked for there, and no further. As long as
+// FFmpeg has some left, `pb` stays where it is; that of HLS always does.
+static void before_seek(reader_t *r) {
+    int64_t at = r->fmt->pb != NULL ? avio_tell(r->fmt->pb) : 0;
+    for (int n = 0; r->went == WENT_NOWHERE && n < 1000; n++) {
+        int unmet = 0;
+        for (int i = 0; i < r->n_audio; i++) {
+            unmet |= r->audio[i].index >= 0 && r->audio[i].delay > 0 && !r->audio[i].met;
+        }
+        if (!unmet || (r->fmt->pb != NULL && avio_tell(r->fmt->pb) != at) || av_read_frame(r->fmt, r->pkt) < 0) {
+            break;
+        }
+        decoder_t *d = decoder_of(r, r->pkt->stream_index);
+        if (d != NULL) {
+            is_first(r, d, r->pkt);
+        }
+        av_packet_unref(r->pkt);
+    }
+    for (int i = 0; i < r->n_audio; i++) {
+        r->audio[i].owes = r->audio[i].owes == OWES_NOTHING ? OWES_NOTHING : OWES_ELSEWHERE;
+    }
+    r->went = WENT_ELSEWHERE;
+}
+
 static int demux_seek(reader_t *r, int64_t ts) {
     forget_end(r);
     return avformat_seek_file(r->fmt, -1, INT64_MIN, ts, ts, 0);
+}
+
+// Matroska seeks by one stream, `base` (that of the pictures, or else the first sound): for any time before its first
+// keyframe to that one, and it passes over what the file has before it. So the stream whose first keyframe lies there first
+// has to lead the way to the beginning, and of those in one cluster the one that begins first: then nothing is passed over.
+// NULL: that is `base` itself, and no sound that is decoded: it goes as FFmpeg would by itself.
+static AVStream *lead_of(reader_t *r, AVStream *base) {
+    AVStream *lead = NULL;
+    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        AVStream *st = r->fmt->streams[i], *than = lead != NULL ? lead : base;
+        const AVIndexEntry *its = avformat_index_get_entry(st, 0), *best = avformat_index_get_entry(than, 0);
+        if (st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || decoder_of(r, (int)i) == NULL || its == NULL) {
+            continue;
+        }
+        if (st == than || best == NULL || its->pos < best->pos || (its->pos == best->pos && first_key_us(st) < first_key_us(than))) {
+            lead = st;
+        }
+    }
+    return lead;
+}
+
+// Goes to `ts`, or to the beginning if that is no later than the first keyframe of the stream by which Matroska goes: the
+// reader then drops what comes too early.
+static int film_seek(reader_t *r, int64_t ts) {
+    before_seek(r);
+    int index = is_container(r, "matroska") ? av_find_default_stream_index(r->fmt) : -1;
+    AVStream *base = index < 0 ? NULL : r->fmt->streams[index];
+    int known = base != NULL && first_key_us(base) != INT64_MAX;
+    int rc = known ? 0 : demux_seek(r, ts); // in Matroska this also reads the file's index, or looks for what was not met yet
+    int later = base == NULL || (ts > first_key_us(base) && ts > near_us(base->start_time, base->time_base));
+    AVStream *lead = later ? NULL : lead_of(r, base);
+    if (lead != NULL) {
+        int64_t first = avformat_index_get_entry(lead, 0)->timestamp;
+        forget_end(r);
+        rc = avformat_seek_file(r->fmt, lead->index, INT64_MIN, first, first, 0);
+    } else if (known) {
+        rc = demux_seek(r, ts);
+    }
+    r->went = later || rc < 0 ? WENT_ELSEWHERE : WENT_BACK;
+    return rc;
 }
 
 // Puts the demuxer at a keyframe from which the picture shown at `ts` can be decoded. Containers
@@ -5239,7 +5379,7 @@ static int demux_seek(reader_t *r, int64_t ts) {
 // and go further back until it fits, at last to the first byte.
 static int go_to(reader_t *r, int64_t ts) {
     if (r->video.index < 0) {
-        return demux_seek(r, ts);
+        return film_seek(r, ts);
     }
     const AVStream *st = r->fmt->streams[r->video.index];
     int64_t limit = ts;
@@ -5250,8 +5390,8 @@ static int go_to(reader_t *r, int64_t ts) {
     for (int64_t back = 0;; back = back == 0 ? 1000000 : back * 2) {
         int at_start = back >= ts - r->start_us;
         int64_t to = at_start ? r->start_us : ts - back;
-        if (demux_seek(r, to) >= 0 && starts_by(r, limit)) {
-            return demux_seek(r, to);
+        if (film_seek(r, to) >= 0 && starts_by(r, limit)) {
+            return film_seek(r, to);
         }
         if (at_start) {
             break;
@@ -5264,7 +5404,7 @@ static int go_to(reader_t *r, int64_t ts) {
             return rc;
         }
     }
-    return demux_seek(r, r->start_us);
+    return film_seek(r, r->start_us);
 }
 
 int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
@@ -5422,6 +5562,7 @@ int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
     }
     int was_eof = r->eof;
     NET_ENTER(r);
+    before_seek(r);
     int rc = avformat_seek_file(r->fmt, r->video.index, min_st, min_st, INT64_MAX, 0);
     int found = rc >= 0 && key_from(r, target_us) &&
                 avformat_seek_file(r->fmt, r->video.index, min_st, min_st, INT64_MAX, 0) >= 0;

@@ -624,7 +624,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **中途断掉的输入**：算错误，但会先把完整的部分全部转完，`step` 才返回 `INPUT_CUT`。这时 `close` 什么都不留，`stop` 会留下转好的部分（[详见下文](#断掉的文件input_cutkeep_cut)）。`transcode` 和 `run` 到这里就结束，不留文件。
 - **输入是网络地址**（`Transcoder::open_url`）：只能有一个，只连接一次，来什么就读什么，所以不能只要中间一段。已经在播的流，从收到的第一个关键帧开始，时间算作 0。`step` 等待的时间不会超过给它的时间。连接断了，或者 `timeout_ms` 内什么都没来，会先把收到的全部转完，之后每次 `step` 都返回原因；这时调用 `stop`，后面的几次 `step` 就把文件写完整，直接 `close` 则删掉。中途调用 `stop` 就不再往下读，后面的几次 `step` 把已经收到的转完；但如果用了没有尽头的滤镜（`apad`、`tpad`、`loop`、`aloop`，或自己产生画面声音的），文件就到当时已经转完的地方为止。怎么分清是结束了还是断了，章节怎么处理，都和[复制一个地址](#复制一个地址里的内容remuxeropen_url)时一样。
 - **线程和内存**：读和滤镜各用一个自己的线程，编码在 `step` 里做。不管影片多长，滤镜前面最多等着 8 张画面，编码器前面也最多 8 张。没人调用 `step` 时，全都停着。
-- **和 `ffmpeg` 命令不一样的有三处**：写 MP4 和 MOV 时字幕会自己带上，命令要写 `-c:s mov_text` 才带；输入是 MP4 时，它的格式标记（`major_brand`）不会抄进 Matroska 文件；从 MPEG-TS 里截取的声音每个采样都准确，而命令偶尔会差 1。逐字节比较整个文件用的是 FFmpeg 7.1；6.1、8.0、9.1 比的是每个包和每个时间，也都相同，只有 9.1 的命令把 FLAC 切得更短。
+- **和 `ffmpeg` 命令不一样的有三处**：写 MP4 和 MOV 时字幕会自己带上，命令要写 `-c:s mov_text` 才带；输入是 MP4 时，它的格式标记（`major_brand`）不会抄进 Matroska 文件；从 MPEG-TS 里截取的声音每个采样都准确，而命令偶尔会差 1。逐字节比较整个文件用的是 FFmpeg 7.1；6.1、8.0、9.1 比的是每个包和每个时间，也都相同，只有 9.1 的命令把 FLAC 切得更短。截取处的一点小缺口也和命令一样：从中间截取的声音会晚一点才开始。AAC 用 FFmpeg 9.0（自带的就是这一版）时最多晚 21 毫秒（在 9.0.3 上量的；8.1 只有从 Matroska 里截取时才会晚，6.1、8.0、9.1 都不会）；Opus 在这几个版本上最多都晚 7 毫秒。原因是 FFmpeg 的解码器把只该在文件开头去掉的那一段，在截取处也去掉了。
 - 浏览器里没有这个功能。
 
 ### 没有 x264 时的 H.264
@@ -1151,6 +1151,8 @@ fr.close()?
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
 | 0.30.0 | `VideoConfig` 以前没有 `keyframes` 字段 | 新增 `VideoConfig.keyframes`（`video_config()` 默认 `Keyframes::Auto`） | 把 `VideoConfig` 写全的程序补上 `keyframes: Keyframes::Auto`；用 `..video_config()` 的不用动 |
+| 0.30.0 | Matroska（MKV、WebM）在 `seek(0)` 之后，声音和刚打开时不一样。声音比画面先开始时，会少掉第一张画面之前的那一段：Opus 少 13.5 毫秒，画面开始得越晚少得越多。不读画面、同时读几条音轨时，会少掉第一条开始之前其他音轨的声音。只读声音的 Opus，开头会多出编码器垫在前面的那一段（libopus 是 6.5 毫秒）；用 FFmpeg 8.1 及以后的版本时，凡是比画面晚开始的声音也会这样（AAC 是 21 毫秒）。这些版本还会让 AAC 开头的 12 毫秒出错 | 和刚打开时的声音相同，除非画面比声音晚约 5 秒以上才开始 | 不用改 |
+| 0.30.0 | 刚打开、声音还没读到过就 `seek`，声音会晚一点才开始。Opus 用哪个版本都会晚，晚的正是编码器垫在开头前面的那一段（libopus 是 6.5 毫秒）；AAC 用 FFmpeg 9.0（自带的就是这一版）时最多晚 21 毫秒，从 Matroska 里读时，用 8.1 也一样 | 和读过之后再 `seek` 的起点相同。只有一种例外：某条音轨比别的晚约 5 秒以上才开始，而这次 `seek` 或 `seek_keyframe` 去的位置在它之前，那么它的开头会多出编码器垫的那一段，最多 21 毫秒 | 不用改 |
 | 0.29.0 | 要往画面上画字（`subtitles`、`ass`、`drawtext`），或者用 x264、x265，得链接系统里的 FFmpeg，或者自己编一份，报错也是这样说的 | 两样都有现成的，写 `prebuilt = "text"` 或 `prebuilt = "gpl"` 就行（[各有什么](#带哪一份-ffmpeg)），报错会说该写哪一行 | 不用改。只为这几样写了 `prebuilt = "none"` 的，可以改成 `"text"`；程序是 GPL 的，可以改成 `"gpl"` |
 | 0.29.0 | 有的 Windows 自带的 `tar` 不认 xz，比如 Windows Server 2022。在那里第一次编译会报错；`PATH` 里有别的软件带来的 `xz` 时，会一直卡住 | 给 Windows 的压缩包改成 `.tar.gz`，Windows 自带的 `tar` 都认，什么都不用装。要多下 3 MB | 不用改 |
 | 0.29.0 | 有些 SDR 影片只在容器里写了颜色用哪个矩阵，流里没写（HEVC 可能这样）。这时不看容器，按画面高度选常用的那个 | 按容器写的来；HEVC 要 FFmpeg 8.1 或更新的版本，自带的就是。两者不同时颜色会有一点变化，比如高度不到 720、却写着 BT.709 的 | 不用改 |
@@ -1174,7 +1176,7 @@ fr.close()?
 | 0.25.0 | 常见 YUV 格式转成每色 8 位的画面（`Rgba8`）由 swscale 完成：相邻像素反差极大时，个别像素会错得很远；10 位全范围的画面平均偏暗 0.35 级 | 原尺寸时，每个颜色和精确值最多差一级。从 `Reader` 拿 RGBA 画面也快得多：1920 x 1080 的 H.264，连解码在内，每张用的处理器时间从 27.2 毫秒降到 9.9 毫秒（Linux，x86-64），从 10.9 毫秒降到 4.3 毫秒（Apple M5 Pro）。4K（每色 8 位、不用转换 HDR）在六台 Linux 机器上最多比 `ffmpeg` 命令多用 6 % | 不用改，除非程序会把画面和存好的逐字节比较：多数影片会有少量像素差一级 |
 | 0.25.0 | FFmpeg 把错误打印到程序的 stderr，遇到断掉的文件会刷几百行 | 默认不再往 stderr 打印，原因在 `message()` 里（[详见](#具体行为)） | 不用改。想和以前一样，用 `set_log_level(ffmpeg::LogLevel::Error)` |
 | 0.25.0 | 只有 `check_text` 和网络连接会换掉程序自己装的日志回调 | 第一次打开任何东西时就会换掉 | 在那之后再装你自己的 |
-| 0.25.0 | 用 FFmpeg 9.1 时，Matroska（MKV、WebM）在 `seek(0)` 之后，声音从约 -21 ms 开始：多出了编码器垫在开头前面的那一段 | 和刚打开时一样从 0 开始，采样也相同 | 不用改 |
+| 0.25.0 | 用 FFmpeg 9.1 时，Matroska（MKV、WebM）在 `seek(0)` 之后，声音从约 -21 ms 开始：多出了编码器垫在开头前面的那一段 | 和刚打开时一样从 0 开始 | 不用改 |
 | 0.24.0 | MP4、MOV、Matroska、AVI、FLV 文件断掉时，`Reader` 在断点返回 `None`，前面有时还会多一张花掉的画面 | 给完所有完整的内容后返回 `Err(Other(INPUT_CUT))`（[哪些文件看得出来](#断掉的文件input_cutkeep_cut)） | 想和以前一样当成结尾，就把这个错误当 `None` 处理 |
 | 0.24.0 | `picture_at` 要的画面在断点之后时返回 `None` | 返回 `Err(Other(INPUT_CUT))` | 同上 |
 | 0.24.0 | `remux` 和 `Remuxer` 把这种文件复制成一部较短的影片，末尾还带半个数据包，并且算作成功 | 报 `INPUT_CUT`，不留下文件 | 想留下能读的部分，用 `remux_keep_cut` 或 `Remuxer::create(.., keep_cut=true)`，它们也会告诉你后面丢了一段 |
@@ -1208,7 +1210,7 @@ fr.close()?
 
 ## 安装和许可证
 
-在 Linux、macOS 和 Windows 上什么都不用装。`pionc build` 第一次会从本仓库的发布页下载 FFmpeg 9.0.3，和包里写死的 SHA-256 核对，再把它的六个库放到你的程序旁边，许可证放在 `licenses/ffmpeg/`。发布程序时把它们一起带上。在 Windows 上，如果你的 MinGW GCC 比较旧（例如 14.2），还要带上 `gcc.exe` 旁边的 `libwinpthread-1.dll`，不然程序在没装这个编译器的电脑上打不开；MSYS2 现在装的 GCC 16 不用。`pionc diag deps app.exe` 会列出程序要哪些库。
+在 Linux、macOS 和 Windows 上什么都不用装，只有一种情况除外：最精简的 Debian、Ubuntu 镜像里没有 `xz`，解不开给 Linux 的压缩包，先运行 `apt install xz-utils`。`pionc build` 第一次会从本仓库的发布页下载 FFmpeg 9.0.3，和包里写死的 SHA-256 核对，再把它的六个库放到你的程序旁边，许可证放在 `licenses/ffmpeg/`。发布程序时把它们一起带上。在 Windows 上，如果你的 MinGW GCC 比较旧（例如 14.2），还要带上 `gcc.exe` 旁边的 `libwinpthread-1.dll`，不然程序在没装这个编译器的电脑上打不开；MSYS2 现在装的 GCC 16 不用。`pionc diag deps app.exe` 会列出程序要哪些库。
 
 ### 带哪一份 FFmpeg
 

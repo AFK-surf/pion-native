@@ -39,7 +39,7 @@
 
 | 系统 | 要装什么 |
 | --- | --- |
-| Linux（Debian、Ubuntu） | `sudo apt update && sudo apt install git curl python3 build-essential procps` |
+| Linux（Debian、Ubuntu） | `sudo apt update && sudo apt install git curl python3 build-essential procps xz-utils` |
 | macOS，arm64 | `xcode-select --install` |
 | Windows，x86-64 | [MSYS2](https://www.msys2.org)，再在它的 UCRT64 窗口里运行 `pacman -S git python mingw-w64-ucrt-x86_64-gcc`。还没有试过 |
 

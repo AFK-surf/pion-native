@@ -86,14 +86,16 @@ static void sched_ask(sched *s, int64_t wait) {
   }
   s->owed = 2 * TURN;
   s->now = now_ns();
+  int32_t told = 0;
   while (n > 0) {
+    told += n;
     for (int i = 0; i < n; i++) {
       if (ev[i].filter == EVFILT_USER) sched_heard(s);
       else fd_told(r, &ev[i], ev[i].flags & EV_ERROR ? -linux_error((int)ev[i].data) : 0);
     }
     n = n == TURN && has_many(s) ? kevent(r->fd, NULL, 0, ev, TURN, &(struct timespec){0}) : 0;
   }
-  while (s->timers && s->timers->lim.until <= s->now) fiber_got(s->timers, -ECANCELED);
+  for (int left = timer_turn(told); left > 0 && s->timers && s->timers->lim.until <= s->now; left--) fiber_got(s->timers, -ECANCELED);
 }
 
 static int32_t fiber_stop(sched *s, int64_t deadline) {

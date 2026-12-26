@@ -68,7 +68,8 @@ static void sched_ask(sched *s, int64_t wait) {
       fiber_got((fiber *)(uintptr_t)c.user_data, c.res);
     }
   }
-  for (fiber *f; (f = s->timers) && f->lim.until <= s->now;) {
+  int left = timer_turn((int32_t)told);
+  for (fiber *f; left-- > 0 && (f = s->timers) && f->lim.until <= s->now;) {
     timer_off(s, f); /* the kernel takes it back with the next question, and only then the task goes on */
     op_cancel(f);
   }

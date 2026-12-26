@@ -347,6 +347,7 @@ jobs=""
 start fmt check_fmt
 start check check
 start docs "$PIONC" run packages/aio/e2e/docs # aio, audio_out and the packages of FFmpeg: only text, so no FFmpeg is needed
+start release_tags sh scripts/release-tags-test.sh
 start web run_web
 start test test_rest
 start aio run_aio

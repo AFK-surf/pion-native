@@ -1404,9 +1404,10 @@ test('HDR that only the browser can decode is taken as it gives it', async () =>
 });
 
 test('what is shown and exported has the primaries that the file names, else those of today', async () => {
-  for (const [name, primaries] of [['red.mp4', 'bt709'], ['red-tv.mp4', 'smpte170m']]) {
-    const { video } = await exported(name, `primaries-${name}`, {});
-    assert.deepEqual([video.color_primaries, video.color_space], [primaries, 'smpte170m'], name);
+  for (const [name, primaries, number] of [['red.mp4', 'bt709', 1], ['red-tv.mp4', 'smpte170m', 6]]) {
+    const { path, video } = await exported(name, `primaries-${name}`, {});
+    const file = await readFile(path); // ffprobe gives those of the headers, which may leave them to the container (colours.test.mjs)
+    assert.deepEqual([file.readUInt16BE(file.indexOf('colrnclx') + 8), video.color_space], [number, 'smpte170m'], name);
     const shown = await page.run(async (name) => {
       const media = await load(name, 'browser');
       let seen;

@@ -374,6 +374,14 @@ typedef struct smart_audio {
     int64_t post_start_s; // C_B: input sample start of post_pkts[0]
 } smart_audio_t;
 
+// What the headers of a stream say of its colours, in the numbers of H.264 and HEVC. 2 is "not known", and headers that leave the
+// three numbers out mean the same.
+typedef struct colours {
+    int primaries, transfer, matrix;
+} colours_t;
+
+static const colours_t NOT_SAID = {AVCOL_PRI_UNSPECIFIED, AVCOL_TRC_UNSPECIFIED, AVCOL_SPC_UNSPECIFIED};
+
 // Pictures that go into the file as they are. A run is made of parts that follow each other in the input.
 typedef struct copied {
     int mode; // PION_FFMPEG_JOB_COPY_PICTURES / ALL / PARTS
@@ -392,6 +400,7 @@ typedef struct copied {
     int src_max_dpb;     // max source max_dec_frame_buffering across all inputs
     int src_max_level;   // max source level_idc across all inputs
     int n_files;         // how many files the export reads
+    colours_t said;      // what the headers of every picture that an encoder gives are to say, in a job without copies too
     int sps_silent;      // an SPS of the input looked at last does not say how far its pictures are out of order
     order_t order;       // of the pictures copied since the run began
     int64_t bridge_dts_shift; // global DTS advance (in c->video->time_base ticks) matching max input B-frame reorder delay
@@ -2640,16 +2649,24 @@ typedef struct h264_sps_info {
     int has_vst;
     int video_format;
     int full_range;
-    int has_colour;
-    int colour_primaries;
-    int transfer_characteristics;
-    int matrix_coefficients;
+    colours_t colours;
     int has_br;
     int br_flag_bit;
     int reorder_bit;
     int max_num_reorder_frames;
     int max_dec_frame_buffering;
 } h264_sps_info_t;
+
+static colours_t read_colours(h264_br_t *br) {
+    if (h264_br_u(br, 1) == 0) { // colour_description_present_flag
+        return NOT_SAID;
+    }
+    colours_t c;
+    c.primaries = (int)h264_br_u(br, 8);
+    c.transfer = (int)h264_br_u(br, 8);
+    c.matrix = (int)h264_br_u(br, 8);
+    return c;
+}
 
 static int h264_is_high_profile(int p) {
     return p == 100 || p == 110 || p == 122 || p == 244 || p == 44 || p == 83 || p == 86 ||
@@ -2658,6 +2675,7 @@ static int h264_is_high_profile(int p) {
 
 static int h264_parse_sps(const uint8_t *nalu, int nalu_len, h264_sps_info_t *out, uint8_t *rbsp_out, int rbsp_cap, int *rbsp_len_out) {
     memset(out, 0, sizeof(*out));
+    out->colours = NOT_SAID;
     if (nalu_len < 4 || (nalu[0] & 0x1f) != 7 || nalu_len > rbsp_cap) {
         return 0;
     }
@@ -2745,12 +2763,7 @@ static int h264_parse_sps(const uint8_t *nalu, int nalu_len, h264_sps_info_t *ou
         if (out->has_vst) {
             out->video_format = (int)h264_br_u(&br, 3);
             out->full_range = (int)h264_br_u(&br, 1);
-            out->has_colour = (int)h264_br_u(&br, 1); // colour_description_present_flag
-            if (out->has_colour) {
-                out->colour_primaries = (int)h264_br_u(&br, 8);
-                out->transfer_characteristics = (int)h264_br_u(&br, 8);
-                out->matrix_coefficients = (int)h264_br_u(&br, 8);
-            }
+            out->colours = read_colours(&br);
         }
         out->vst_end_bit = br.pos;
         if (h264_br_u(&br, 1) != 0) { // chroma_loc_info_present_flag
@@ -2833,6 +2846,35 @@ static int smart_sps_bounds(const h264_sps_info_t *sps, const AVCodecParameters 
     return 0;
 }
 
+// What headers are to say that are written here: the same as the container, in words that every browser takes right. Firefox, and
+// Chrome on macOS, show a film by its headers alone, as Safari does by the container alone. And Firefox takes all three numbers for
+// those of the highest standard that one of them names: with a single BT.709 it shows BT.601 as BT.709. So with the matrix of
+// BT.601 the curve, which is the same one, goes by its name in that standard, and primaries of BT.709 or BT.2020 are left to the
+// container.
+static colours_t headers_of(const AVCodecParameters *par) {
+    int p = (int)par->color_primaries, t = (int)par->color_trc, m = (int)par->color_space;
+    colours_t c = {p > 0 && p < 256 ? p : NOT_SAID.primaries, t > 0 && t < 256 ? t : NOT_SAID.transfer,
+                   m >= 0 && m < 256 ? m : NOT_SAID.matrix};
+    if (c.matrix == AVCOL_SPC_SMPTE170M || c.matrix == AVCOL_SPC_BT470BG) {
+        if (c.transfer == AVCOL_TRC_BT709) {
+            c.transfer = AVCOL_TRC_SMPTE170M;
+        }
+        if (c.primaries == AVCOL_PRI_BT709 || c.primaries == AVCOL_PRI_BT2020) {
+            c.primaries = NOT_SAID.primaries;
+        }
+    }
+    return c;
+}
+
+// Pictures made anew say what the headers of those copied beside them say, and nothing where these say nothing: colours would jump
+// if they went by the container. Only of joined files the container of the first says it, since in H.264 the SPS before copied
+// pictures are written anew there too (`smart_level_sps`).
+static void note_colours(copied_t *c, const colours_t *said) {
+    if (c->n_files < 2) {
+        c->said = *said;
+    }
+}
+
 static int smart_record_src_sps(copied_t *c, const AVCodecParameters *par, const uint8_t *nalu, int nalu_len) {
     uint8_t rbsp[4096];
     h264_sps_info_t sps;
@@ -2842,6 +2884,7 @@ static int smart_record_src_sps(copied_t *c, const AVCodecParameters *par, const
     if (!sps.frame_mbs_only) {
         return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: interlaced H.264 stream cannot mix with progressive bridges");
     }
+    note_colours(c, &sps.colours);
     c->src_sps_parsed = 1;
     c->sps_silent |= !sps.has_br && sps.pic_order_cnt_type != 2;
     if (sps.level_idc > c->src_max_level) {
@@ -2858,53 +2901,37 @@ static int smart_record_src_sps(copied_t *c, const AVCodecParameters *par, const
     return 0;
 }
 
-static int smart_want_vui_colour(const copied_t *c, int *full_range, int *has_cd, int *pri, int *trc, int *spc) {
-    if (c->video == NULL || c->video->codecpar == NULL) {
-        return 0;
-    }
-    const AVCodecParameters *par = c->video->codecpar;
-    int p = (int)par->color_primaries;
-    int t = (int)par->color_trc;
-    int m = (int)par->color_space;
-    int has_p = p > 0 && p != AVCOL_PRI_UNSPECIFIED && p < 256;
-    int has_t = t > 0 && t != AVCOL_TRC_UNSPECIFIED && t < 256;
-    int has_m = m >= 0 && m != AVCOL_SPC_UNSPECIFIED && m < 256;
-    int has_r = par->color_range == AVCOL_RANGE_MPEG || par->color_range == AVCOL_RANGE_JPEG;
-    if (!has_p && !has_t && !has_m && !has_r) {
-        return 0;
-    }
-    *full_range = par->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
-    *has_cd = has_p || has_t || has_m;
-    *pri = has_p ? p : AVCOL_PRI_UNSPECIFIED;
-    *trc = has_t ? t : AVCOL_TRC_UNSPECIFIED;
-    *spc = has_m ? m : AVCOL_SPC_UNSPECIFIED;
-    return 1;
+static int is_full_range(const copied_t *c) {
+    return c->video != NULL && c->video->codecpar->color_range == AVCOL_RANGE_JPEG;
 }
 
-static void smart_put_vui_vst(h264_bw_t *bw, int vf, int fr, int has_cd, int pri, int trc, int spc) {
+// Whether the headers of a picture that was encoded here have to be written anew because of the colours. The encoder itself knows
+// the range, if it says it.
+static int needs_colours(const copied_t *c, int has_vst, const colours_t *is) {
+    return is->primaries != c->said.primaries || is->transfer != c->said.transfer || is->matrix != c->said.matrix ||
+           (!has_vst && is_full_range(c));
+}
+
+static void smart_put_vui_vst(h264_bw_t *bw, int vf, int fr, const colours_t *says) {
+    int named = says->primaries != NOT_SAID.primaries || says->transfer != NOT_SAID.transfer || says->matrix != NOT_SAID.matrix;
     h264_bw_put_bit(bw, 1); // video_signal_type_present_flag = 1
     h264_bw_put_bits(bw, (uint32_t)(vf & 7), 3);
     h264_bw_put_bit(bw, fr ? 1 : 0);
-    h264_bw_put_bit(bw, has_cd ? 1 : 0);
-    if (has_cd) {
-        h264_bw_put_bits(bw, (uint32_t)(pri & 0xff), 8);
-        h264_bw_put_bits(bw, (uint32_t)(trc & 0xff), 8);
-        h264_bw_put_bits(bw, (uint32_t)(spc & 0xff), 8);
+    h264_bw_put_bit(bw, named); // colour_description_present_flag
+    if (named) {
+        h264_bw_put_bits(bw, (uint32_t)(says->primaries & 0xff), 8);
+        h264_bw_put_bits(bw, (uint32_t)(says->transfer & 0xff), 8);
+        h264_bw_put_bits(bw, (uint32_t)(says->matrix & 0xff), 8);
     }
 }
 
 // Rewrites a bridge H.264 SPS NALU so its VUI bitstream_restriction_flag is always explicit and at least as large
-// as the maximum reorder/DPB across all source inputs, and its VUI video_signal_type / colour_description matches
-// the source stream (VideoToolbox WebCodecs omits VUI colour_description, causing SD/360p BT.709 seams to jump).
+// as the maximum reorder/DPB across all source inputs, and its VUI says of the colours what `said` has: no two browsers
+// write the same there, and some nothing. Of a whole export, which has no source of its own, that alone is changed.
 // Returns patched EBSP length (>0) in `out`, or 0 if no rewrite is needed.
 static int smart_patch_bridge_sps(const copied_t *c, const uint8_t *nalu, int nalu_len, uint8_t *out, int out_cap) {
-    int want_fr = 0, want_cd = 0, want_pri = 2, want_trc = 2, want_spc = 2;
-    int want_vst = smart_want_vui_colour(c, &want_fr, &want_cd, &want_pri, &want_trc, &want_spc);
     int want_br_cfg = c->src_sps_parsed && (c->src_max_reorder > 0 || c->src_max_dpb > 1);
     int want_lvl_cfg = c->src_sps_parsed && c->src_max_level > 0;
-    if (!want_br_cfg && !want_lvl_cfg && !want_vst) {
-        return 0;
-    }
     if (nalu_len < 4 || (nalu[0] & 0x1f) != 7 || nalu_len > 4096) {
         return 0;
     }
@@ -2931,9 +2958,7 @@ static int smart_patch_bridge_sps(const copied_t *c, const uint8_t *nalu, int na
     int needs_level = want_lvl_cfg && bs.level_idc < c->src_max_level;
     int needs_br = want_br_cfg && (!bs.has_vui || !bs.has_br || want_reorder > bs.max_num_reorder_frames ||
                                    want_dpb > bs.max_dec_frame_buffering);
-    int needs_colour = want_vst && (!bs.has_vui || !bs.has_vst ||
-                                    (want_cd && (!bs.has_colour || bs.colour_primaries != want_pri ||
-                                                 bs.transfer_characteristics != want_trc || bs.matrix_coefficients != want_spc)));
+    int needs_colour = needs_colours(c, bs.has_vst, &bs.colours);
     if (!needs_level && !needs_br && !needs_colour) {
         return 0;
     }
@@ -2951,8 +2976,8 @@ static int smart_patch_bridge_sps(const copied_t *c, const uint8_t *nalu, int na
         h264_bw_put_bit(&bw, 1); // vui_parameters_present_flag = 1
         h264_bw_put_bit(&bw, 0); // aspect_ratio_info_present_flag = 0
         h264_bw_put_bit(&bw, 0); // overscan_info_present_flag = 0
-        if (want_vst) {
-            smart_put_vui_vst(&bw, 5, want_fr, want_cd, want_pri, want_trc, want_spc);
+        if (needs_colour) {
+            smart_put_vui_vst(&bw, 5, is_full_range(c), &c->said);
         } else {
             h264_bw_put_bit(&bw, 0); // video_signal_type_present_flag = 0
         }
@@ -2975,9 +3000,9 @@ static int smart_patch_bridge_sps(const copied_t *c, const uint8_t *nalu, int na
         int cur = 0;
         if (needs_colour) {
             int vf = bs.has_vst ? bs.video_format : 5;
-            int fr = bs.has_vst ? bs.full_range : want_fr;
+            int fr = bs.has_vst ? bs.full_range : is_full_range(c);
             h264_bw_copy_bit_range(&bw, rbsp, cur, bs.vst_start_bit);
-            smart_put_vui_vst(&bw, vf, fr, want_cd, want_pri, want_trc, want_spc);
+            smart_put_vui_vst(&bw, vf, fr, &c->said);
             cur = bs.vst_end_bit;
         }
         if (needs_br && bs.has_br) {
@@ -3028,10 +3053,7 @@ typedef struct hevc_ps_info {
     int has_vst;
     int video_format;
     int full_range;
-    int has_colour;
-    int colour_primaries;
-    int transfer_characteristics;
-    int matrix_coefficients;
+    colours_t colours;
 } hevc_ps_info_t;
 
 static void hevc_parse_ptl(h264_br_t *br, int max_sub_m1, int *level_bit, int *level_idc, int *prog, int *intl) {
@@ -3125,6 +3147,7 @@ static int hevc_parse_vps(const uint8_t *nalu, int nalu_len, hevc_ps_info_t *out
 
 static int hevc_parse_sps(const uint8_t *nalu, int nalu_len, hevc_ps_info_t *out, uint8_t *rbsp_out, int rbsp_cap, int *rbsp_len_out) {
     memset(out, 0, sizeof(*out));
+    out->colours = NOT_SAID;
     if (nalu_len < 15 || ((nalu[0] >> 1) & 0x3f) != 33 || nalu_len > rbsp_cap) {
         return 0;
     }
@@ -3279,12 +3302,7 @@ static int hevc_parse_sps(const uint8_t *nalu, int nalu_len, hevc_ps_info_t *out
         if (out->has_vst) {
             out->video_format = (int)h264_br_u(&br, 3);
             out->full_range = (int)h264_br_u(&br, 1);
-            out->has_colour = (int)h264_br_u(&br, 1); // colour_description_present_flag
-            if (out->has_colour) {
-                out->colour_primaries = (int)h264_br_u(&br, 8);
-                out->transfer_characteristics = (int)h264_br_u(&br, 8);
-                out->matrix_coefficients = (int)h264_br_u(&br, 8);
-            }
+            out->colours = read_colours(&br);
         }
         out->vst_end_bit = br.pos;
         if (h264_br_u(&br, 1) != 0) {
@@ -3310,6 +3328,7 @@ static int smart_record_src_hevc_sps(copied_t *c, const AVCodecParameters *par, 
     if (sps.chroma_format != 1 || sps.bit_depth != 8) {
         return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: non-8-bit 4:2:0 HEVC stream cannot mix with 8-bit bridges");
     }
+    note_colours(c, &sps.colours);
     c->src_sps_parsed = 1;
     if (sps.level_idc > c->src_max_level) {
         c->src_max_level = sps.level_idc;
@@ -3339,14 +3358,9 @@ static int smart_record_src_hevc_sps(copied_t *c, const AVCodecParameters *par, 
 
 // Rewrites a bridge HEVC VPS (32) or SPS (33) so general_level_idc, max_dec_pic_buffering, and max_num_reorder_pics
 // are at least as large as the global maxima across all source inputs, keeping VPS and SPS consistent for FFmpeg/AVFoundation,
-// and on SPS (33) ensures VUI video_signal_type / colour_description matches the source stream.
+// and the VUI of an SPS (33) says of the colours what `said` has.
 static int smart_patch_hevc_bridge_nalu(const copied_t *c, const uint8_t *nalu, int nalu_len, int is_vps, uint8_t *out, int out_cap) {
-    int want_fr = 0, want_cd = 0, want_pri = 2, want_trc = 2, want_spc = 2;
-    int want_vst = !is_vps && smart_want_vui_colour(c, &want_fr, &want_cd, &want_pri, &want_trc, &want_spc);
     int want_hdr_cfg = c->src_sps_parsed && (c->src_max_reorder > 0 || c->src_max_dpb > 1 || c->src_max_level > 0);
-    if (!want_hdr_cfg && !want_vst) {
-        return 0;
-    }
     if (nalu_len < 15 || nalu_len > 4096) {
         return 0;
     }
@@ -3377,9 +3391,7 @@ static int smart_patch_hevc_bridge_nalu(const copied_t *c, const uint8_t *nalu, 
         }
     }
     int needs_level = want_hdr_cfg && ps.level_idc < want_level;
-    int needs_colour = want_vst && (!ps.has_vui || !ps.has_vst ||
-                                    (want_cd && (!ps.has_colour || ps.colour_primaries != want_pri ||
-                                                 ps.transfer_characteristics != want_trc || ps.matrix_coefficients != want_spc)));
+    int needs_colour = !is_vps && needs_colours(c, ps.has_vst, &ps.colours);
     if (!needs_ord && !needs_level && !needs_colour) {
         return 0;
     }
@@ -3413,16 +3425,16 @@ static int smart_patch_hevc_bridge_nalu(const copied_t *c, const uint8_t *nalu, 
     if (needs_colour) {
         if (ps.has_vui) {
             int vf = ps.has_vst ? ps.video_format : 5;
-            int fr = ps.has_vst ? ps.full_range : want_fr;
+            int fr = ps.has_vst ? ps.full_range : is_full_range(c);
             h264_bw_copy_bit_range(&bw, rbsp, cur, ps.vst_start_bit);
-            smart_put_vui_vst(&bw, vf, fr, want_cd, want_pri, want_trc, want_spc);
+            smart_put_vui_vst(&bw, vf, fr, &c->said);
             cur = ps.vst_end_bit;
         } else {
             h264_bw_copy_bit_range(&bw, rbsp, cur, ps.vui_flag_bit);
             h264_bw_put_bit(&bw, 1); // vui_parameters_present_flag = 1
             h264_bw_put_bit(&bw, 0); // aspect_ratio_info_present_flag = 0
             h264_bw_put_bit(&bw, 0); // overscan_info_present_flag = 0
-            smart_put_vui_vst(&bw, 5, want_fr, want_cd, want_pri, want_trc, want_spc);
+            smart_put_vui_vst(&bw, 5, is_full_range(c), &c->said);
             for (int i = 0; i < 7; i++) {
                 h264_bw_put_bit(&bw, 0); // chroma_loc..bitstream_restriction = 0
             }
@@ -4805,17 +4817,16 @@ static int smart_prepend_sps_pps(const copied_t *c, AVPacket *p) {
     return rc;
 }
 
-// Where several files are joined, every SPS of the export says the same depth, those before copied key pictures too, whether
-// `smart_prepend_sps_pps` put them there or the packet brought them along (MPEG-TS, avc3): a decoder without hardware that learns
-// of a greater depth only at a bridge drops the pictures of that bridge without an error.
-static int smart_level_sps(const copied_t *c, AVPacket *p) {
-    if (!c->smart_video || c->video_codec_id != AV_CODEC_ID_H264 || c->n_files < 2 || (p->flags & AV_PKT_FLAG_KEY) == 0) {
-        return 0;
-    }
+// Puts what `smart_patch_bridge_sps` makes of them in the place of all SPS of an H.264 packet.
+static int smart_patch_packet_sps(const copied_t *c, AVPacket *p) {
     int sc = c->is_avcc ? 4 : 0;
     int pos = c->is_avcc ? 0 : smart_h264_find_start_code(p->data, p->size, 0, &sc);
     while (pos >= 0 && pos + sc < p->size) {
         int at = pos + sc;
+        int type = p->data[at] & 0x1f;
+        if (type >= 1 && type <= 5) {
+            return 0; // the picture itself: no parameter sets behind it
+        }
         int next = -1;
         int next_sc = 4;
         int n;
@@ -4830,10 +4841,6 @@ static int smart_level_sps(const copied_t *c, AVPacket *p) {
         } else {
             next = smart_h264_find_start_code(p->data, p->size, at, &next_sc);
             n = (next >= 0 ? next : p->size) - at;
-        }
-        int type = n > 0 ? p->data[at] & 0x1f : 0;
-        if (type >= 1 && type <= 5) {
-            return 0; // the picture itself: no parameter sets behind it
         }
         uint8_t patched[6144];
         int plen = type == 7 ? smart_patch_bridge_sps(c, p->data + at, n, patched, (int)sizeof(patched)) : 0;
@@ -4863,6 +4870,14 @@ static int smart_level_sps(const copied_t *c, AVPacket *p) {
         sc = next_sc;
     }
     return 0;
+}
+
+// Where several files are joined, every SPS of the export says the same depth, those before copied key pictures too, whether
+// `smart_prepend_sps_pps` put them there or the packet brought them along (MPEG-TS, avc3): a decoder without hardware that learns
+// of a greater depth only at a bridge drops the pictures of that bridge without an error.
+static int smart_level_sps(const copied_t *c, AVPacket *p) {
+    int joined = c->smart_video && c->video_codec_id == AV_CODEC_ID_H264 && c->n_files > 1;
+    return joined && (p->flags & AV_PKT_FLAG_KEY) != 0 ? smart_patch_packet_sps(c, p) : 0;
 }
 
 // A decoder has to wait for as many pictures as come ahead of one that is shown before them.
@@ -7438,6 +7453,7 @@ static int32_t start_outside(job_t *j, const char *url, const int64_t *cfg, cons
     par->color_range = AVCOL_RANGE_MPEG;
     par->color_primaries = joined ? AVCOL_PRI_BT709 : primaries_of(in);
     par->color_trc = AVCOL_TRC_BT709; // the same curve as that of SMPTE 170M
+    j->copy.said = headers_of(par);
     st->avg_frame_rate = (AVRational){(int)cfg[PION_FFMPEG_WCFG_FPS_NUM], (int)cfg[PION_FFMPEG_WCFG_FPS_DEN]};
     st->time_base = av_inv_q(st->avg_frame_rate);
     int32_t status = 0;
@@ -7553,6 +7569,8 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
         if (c->video->time_base.num <= 0 || c->video->time_base.den < 10000 * c->video->time_base.num) {
             c->video->time_base = (AVRational){1, 90000};
         }
+        c->n_files = j->n_inputs;
+        c->said = headers_of(in->codecpar);
         rc = id == AV_CODEC_ID_HEVC ? smart_extract_hevc_vps_sps_pps(c, in->codecpar)
                                     : smart_extract_h264_sps_pps(c, in->codecpar);
         if (rc < 0) {
@@ -7591,7 +7609,6 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
         }
         int64_t shift0 = smart_video_dts_shift(vst0, c->rate, c->video->time_base);
         c->bridge_dts_shift = shift0;
-        c->n_files = j->n_inputs;
         // Pre-scan all other joined inputs so every bridge VPS/SPS (including the very first run) uses the
         // global maximum reorder/DPB/level and DTS reorder shift across all inputs in the export.
         for (int idx = 0; idx < j->n_inputs; idx++) {
@@ -8410,7 +8427,9 @@ int32_t pion_ffmpeg_web_job_packet(int64_t h, const uint8_t *data, int64_t len, 
         av_packet_rescale_ts(p, tick, j->out_video->time_base);
         j->next_number = number + 1;
         moved(j, j->next_number, tick);
-        rc = av_interleaved_write_frame(j->w->fmt, p);
+        rc = smart_patch_packet_sps(&j->copy, p);
+        rc = rc < 0 ? rc : av_interleaved_write_frame(j->w->fmt, p);
+        av_packet_unref(p); // the muxer empties only what it gets
         if (rc >= 0) {
             j->video_packets_written++;
         }

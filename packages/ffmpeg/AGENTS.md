@@ -35,7 +35,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 
 ### Connections
 
-- FFmpeg connects only for `reader_open_url`, `writer_open_url` and `remux_add_url` (`net_t`, left out under Emscripten), and all it may use is one list, `SCHEMES` saying what can be on it. FFmpeg does not hand that list on everywhere, so whatever goes past it is refused before it starts (`check_outputs` for `tee`, `opens_by_asking`, `stays_local`, `check_dash`, `left_out`, `NET_UNGUARDED`; `fifo` in every shape, since it opens outputs in a thread of its own, whose log nobody masks): with a new version, read every demuxer and muxer that opens things itself again.
+- FFmpeg connects only for `reader_open_url`, `writer_open_url`, `remux_add_url` and `transcode_input_url` (`net_t`, left out under Emscripten), and all it may use is one list, `SCHEMES` saying what can be on it. FFmpeg does not hand that list on everywhere, so whatever goes past it is refused before it starts (`check_outputs` for `tee`, `opens_by_asking`, `stays_local`, `check_dash`, `left_out`, `NET_UNGUARDED`; `fifo` in every shape, since it opens outputs in a thread of its own, whose log nobody masks): with a new version, read every demuxer and muxer that opens things itself again.
 - A writer to a file has a list too, `file,crypto`.
 - Certificates are checked or the call is refused (`unverified`), never quietly not.
 - Which output of `tee` failed only FFmpeg's log says (`hear_tee`), so its words belong to what is read with a new version; and one that writes no trailer keeps its outputs for ever (`tee_open`).
@@ -247,10 +247,13 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - Three threads: `read_main` decodes, `filter_main` filters, `step` encodes and writes. What comes next may depend on the times in the film alone (`wanted`, `next_stream` only says what is worth decoding early), or the bytes differ from run to run.
 - A graph that is not built yet comes before all others (`filter_round`): frames for its other ends would pile up without a limit.
 - `t->lock` is a leaf. `quit` ends the two threads, `closed` also a write that is under way: finishing sets the first and still has to write.
+- `stop` cuts a file off where the encoders are, but of an address it only ends the input (`is_stop_due`): the one reading thread may wait for the server on behalf of one stream while packets of another lie there, and nobody gives those again. A filter without an end (`endless`) would never come to it, so then it cuts there too.
 - `close` leaves the freeing to a thread, since an encoder takes its time; tests wait for those with `tc_settle`.
 - A decoder that refuses a packet is damage (`is_damage`), told once by `step`, and the film goes on when it is called again; everything else ends all outputs.
 - A setting that this way cannot honour is `BAD_ARG`, never left out.
 - A stream with the encoder `copy` is read on the reading thread and goes past the filters, but the order in which packets are written is still told by their times alone. When pictures are copied the whole clip starts at their keyframe, the streams that are encoded too.
+- An address is only read forward, as in a copy of one: `find_first` waits for its first keyframe. When it gives no more, for whatever reason, `tc_read` makes that the end, so that all who are behind it finish; `step` then says why (`TC_CUT`) until `stop`, after which the outputs are finished.
+- An input that breaks off is told the same way. Which streams were still wanted (`ran_out`) and whether one lacks something is asked only at the end (`look_for_cut`), never while reading: how far ahead a decoder works differs from run to run, and the answer must not. The filters may want less than a clip has, and that is no error.
 - What is copied is written only as far as the encoders are (`is_copy_due`), so that `stop` ends all streams at one time, and `step` tells of no progress before there is a file to keep.
 - Which subtitles go along, and in which format, is the command's own rule (`fftools`), so read it again with a new version; only into MP4 and MOV they go unasked. The streams of an output may come in any order (a graph's first), so look at the kind of each. They never decide when an output is over.
 - ThreadSanitizer cannot see inside FFmpeg: `__tsan_default_suppressions` leaves out races with one side in its libraries only.

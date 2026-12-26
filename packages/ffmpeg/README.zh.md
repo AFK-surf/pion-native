@@ -340,11 +340,17 @@ while !m.step()?.done {
 m.close()?
 ```
 
+想录得小一点，或者换一种格式，就把第一行换成下面这行，其余照旧。只有一点不同：`step` 返回 `InvalidData` 只是说有一小段坏了，再调用就接着往下做：
+
+```pion
+let t = ffmpeg::Transcoder::open_url("rtsp://192.168.1.20/stream", [ffmpeg::output("today.mp4", filter="scale=-2:480")])?
+```
+
 `ffmpeg::network(..)` 用来设置：允许用哪些协议、最多等多久、协议自己的选项，以及一个能中途取消的 `Cancel`。该用哪种办法，看地址是谁给的：
 
 | 地址从哪里来 | 用哪个 |
 | --- | --- |
-| 你自己的程序或它的设置：自己的摄像头、自己的直播服务器 | `Reader::open_url`、`Writer::open_url`、`Remuxer::open_url` |
+| 你自己的程序或它的设置：自己的摄像头、自己的直播服务器 | `Reader::open_url`、`Writer::open_url`、`Remuxer::open_url`、`Transcoder::open_url` |
 | 别人：比如有人贴进来的链接 | 文件用 `Feed`，HLS 和 DASH 用 [`ffmpeg_stream`](../ffmpeg_stream/README.zh.md)：连接由你的程序来建立，所以能先检查要连的是谁 |
 
 不在本地、又不该让 FFmpeg 自己去连的内容，通过 `Feed` 读：由一个线程去取 `Reader` 要的那几段字节。所以从电影中间取一张画面，只需要几百 KB，不用下载整部电影。下面的 `fetch` 由你来写，数据每来一段就调用一次 `feed.give(offset, bytes)`；最后的 `close` 无论如何都会让那个线程结束：
@@ -570,7 +576,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - 设备在影片中途出错时，FFmpeg 自己的解码器从上一个关键帧接手，一直用到影片结束：画面不缺也不重复，只是下一张要多等一会儿，相当于从那个关键帧重新解码过来。为此 `Reader` 会保留从上一个关键帧起的数据包，最多 64 MiB；两个关键帧之间超过这个量时，`Reader::read_frame` 会返回设备的错误。
   - 用 VideoToolbox 和 CUDA 测过（Tesla T4，FFmpeg 6.1）。T4 解出的 H.264、VP9，以及 8 位和 10 位的 HEVC，和 FFmpeg 自己的解码器一个比特都不差；MPEG-2 和 Motion JPEG 有个别像素点最多差 11（满值 255）。T4 上测的是影片中途真实发生的故障，VideoToolbox 上是模拟的故障。VAAPI 和 Direct3D 11 还没有在真实设备上试过。
   - 它默认关闭：它省的主要是 CPU 的工作量，不一定更快。在一台同时忙着别的事的 Apple M5 Max 上，把 10 秒 3840 x 2160、每秒 30 帧的视频解成 RGBA：H.264 的 CPU 时间从 8.0 秒降到 0.9 秒，10 位 HEVC 从 26.2 秒降到 12.9 秒，但 H.264 并没有更早完成。帧是 `Bytes`，所以画面最后都会回到普通内存。在 Android 上没有变化：MediaCodec 不在这几种之内。
-- **网络**（`open_url`）：只有 `Reader`、`Writer` 和 `Remuxer` 的 `open_url` 会去连接别人。它们只用一份名单里的协议，播放列表、跳转或 `tee`（同时写到几个地方的格式）指向别处时也一样。不写名单，就由地址决定：比如 `https` 的地址绝不会转到 `http`。
+- **网络**（`open_url`）：只有 `Reader`、`Writer`、`Remuxer` 和 `Transcoder` 的 `open_url` 会去连接别人。它们只用一份名单里的协议，播放列表、跳转或 `tee`（同时写到几个地方的格式）指向别处时也一样。不写名单，就由地址决定：比如 `https` 的地址绝不会转到 `http`。
   - 每个要等对方的调用，超过 `timeout_ms`（默认 10 秒，0 表示一直等）就放弃，返回 `NET_TIMEOUT`。还在打开时，别的线程可以用 `Cancel` 中止；打开之后用 `close`。
   - 连接断了，碰上的那次调用会报错，之后的每次调用也都报错，绝不会当成影片结束。有两种协议分不清是正常结束还是断了：等着别人推 RTMP 过来的 `Reader`，对方推完时得到 `Other(-5)`；SRT 结束时也是一个错误。这时最后几张画面可能会缺。用 SRT 和 UDP 发送时，`Writer` 在 `close` 之前刚发出的内容可能会丢。
   - 服务器让跳转到别的地址时，只在名单允许的协议内跟过去。FFmpeg 8.1 之前，从 `https` 跳到 `http` 虽然会被拒绝，但那时已经向 `http` 地址发过请求了。
@@ -595,7 +601,9 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **单数的尺寸**：H.264 和 HEVC 用常见的颜色格式时，宽和高必须是双数，否则编码器拒绝。`scale=-2:720` 算出来的宽是双数；`crop=trunc(iw/2)*2:trunc(ih/2)*2` 会裁掉多出来的一行或一列。
 - **不均匀的时间**：会对齐到 FFmpeg 认出的帧率上，一张画面最多挪两格；写 MP4 时，7.0 之前的 FFmpeg 会重复上一张画面来填满空档。写 `variable_rate: true`，时间就原样保留。
 - **文件**：每个输出先写在目标旁边，全部完整了才换过去。出错、`close` 或者磁盘写满时什么都不留下，原来就有的文件也不变；`Transcoder::measure` 写的统计文件也一样。某个输出一点内容都没等到（比如全被滤镜去掉了），也算出错（`COPY_EMPTY`），这时所有输出都不留。`stop` 让影片到此为止，得到的是完整的文件。
-- **损坏的输入**：解码器认不出某一小段时，`step` 返回 `InvalidData`；再调用它，就跳过那一小段接着做，和 `ffmpeg` 命令一样。`transcode` 和 `run` 到这里就结束。解码器自己掩盖过去的损坏，以及提前结束的文件，都不算错误：请比较 `copied_us` 和 `total_us`。挨得很近的几处损坏可能合成一次报。录像开头、第一张完整画面之前的内容会直接跳过。
+- **损坏的输入**：解码器认不出某一小段时，`step` 返回 `InvalidData`；再调用它，就跳过那一小段接着做，和 `ffmpeg` 命令一样。`transcode` 和 `run` 到这里就结束。解码器自己掩盖过去的损坏不算错误。挨得很近的几处损坏可能合成一次报。录像开头、第一张完整画面之前的内容会直接跳过。
+- **中途断掉的输入**：算错误，但会先把完整的部分全部转完，`step` 才返回 `INPUT_CUT`。这时 `close` 什么都不留，`stop` 会留下转好的部分（[详见下文](#断掉的文件input_cutkeep_cut)）。`transcode` 和 `run` 到这里就结束，不留文件。
+- **输入是网络地址**（`Transcoder::open_url`）：只能有一个，只连接一次，来什么就读什么，所以不能只要中间一段。已经在播的流，从收到的第一个关键帧开始，时间算作 0。`step` 等待的时间不会超过给它的时间。连接断了，或者 `timeout_ms` 内什么都没来，会先把收到的全部转完，之后每次 `step` 都返回原因；这时调用 `stop`，后面的几次 `step` 就把文件写完整，直接 `close` 则删掉。中途调用 `stop` 就不再往下读，后面的几次 `step` 把已经收到的转完；但如果用了没有尽头的滤镜（`apad`、`tpad`、`loop`、`aloop`，或自己产生画面声音的），文件就到当时已经转完的地方为止。怎么分清是结束了还是断了，章节怎么处理，都和[复制一个地址](#复制一个地址里的内容remuxeropen_url)时一样。
 - **线程和内存**：读和滤镜各用一个自己的线程，编码在 `step` 里做。不管影片多长，滤镜前面最多等着 8 张画面，编码器前面也最多 8 张。没人调用 `step` 时，全都停着。
 - **和 `ffmpeg` 命令不一样的有三处**：写 MP4 和 MOV 时字幕会自己带上，命令要写 `-c:s mov_text` 才带；输入是 MP4 时，它的格式标记（`major_brand`）不会抄进 Matroska 文件；从 MPEG-TS 里截取的声音每个采样都准确，而命令偶尔会差 1。逐字节比较整个文件用的是 FFmpeg 7.1；6.1、8.0、9.1 比的是每个包和每个时间，也都相同，只有 9.1 的命令把 FLAC 切得更短。
 - 浏览器里没有这个功能。
@@ -621,13 +629,24 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 
 ### 断掉的文件（`INPUT_CUT`、`keep_cut`）
 
-录像时程序崩溃、没电，或者下载中断，文件就会少掉后面一截。FFmpeg 会把断开的地方当成影片的结尾，什么也不说。这里三种读法都会报 `Other(INPUT_CUT)`：
+录像时程序崩溃、没电，或者下载中断，文件就会少掉后面一截。FFmpeg 会把断开的地方当成影片的结尾，什么也不说。这里不管用哪种办法读，都会报 `Other(INPUT_CUT)`：
 
 - **`Reader`** 先给出所有完整的画面和声音，然后用 `INPUT_CUT` 代替 `None`，之后每次调用都一样；往回 `seek` 以后，可以照常再读。只剩一半的数据包会去掉，因为 FFmpeg 会把它解成一张花掉的画面。
 - **`remux` 和 `Remuxer`** 报 `INPUT_CUT`，不留下任何文件；`message()` 会说明是哪个片段或哪条外加的流。
 - **`remux_keep_cut`**，或者 `Remuxer::create(.., keep_cut=true)`，会复制到最后一个完整的数据包，再正常收尾。这时 `Remuxed.cut` 和 `CopyProgress.cut` 会告诉你后面丢了一段。断点之后的章节会去掉。拼接时，每个片段能复制多少就复制多少，后一个接着往下排。
 - **只看用得到的部分**：在断点之前就结束的片段照常复制，不报错；只缺画面时，单独复制声音也不报错。
-- **`Transcoder` 和 `transcode`** 不会说：请比较 `copied_us` 和 `total_us`。
+- **`Transcoder`** 先把完整的部分全部转完，其他输入也一样；然后 `step` 每次都返回 `INPUT_CUT`，`message()` 会说明是哪个片段。这时 `close` 什么都不留；`stop` 会留下转好的部分，`CopyProgress.cut` 是 `true`。**`transcode`** 直接报错，不留文件。
+
+想留下还能转的那部分，这样写：
+
+```pion
+let t = ffmpeg::Transcoder::open([ffmpeg::clip("broken.mp4")], [ffmpeg::output("kept.mp4")])?
+while match t.step() {
+  Err(ffmpeg::FfmpegError::Other(ffmpeg::INPUT_CUT)) => t.stop().is_ok() // the steps from here on finish the file
+  p => !p?.done
+} {}
+t.close()?
+```
 
 | 格式 | 什么时候看得出来 |
 | --- | --- |
@@ -1056,6 +1075,7 @@ fr.close()?
 | 0.26.0 | FFmpeg 5.1 读不了 NV16 的画面，8.0 之前读不了 NV20 的画面：`Other(-38)`，只说「Function not implemented」 | 任何尺寸和位深都能读，和用新版 FFmpeg 时一样 | 不用改 |
 | 0.26.0 | 遇到当前 FFmpeg 不会转换的像素格式，`Other(-38)` 的 `message()` 只说「Function not implemented」 | 会写明是哪种格式、哪个版本的 FFmpeg，以及该怎么办 | 不用改 |
 | 0.26.0 | HDR 转成 SDR、每色 8 位的画面（`Rgba8`）先由 swscale 转换，再逐个像素处理 | 直接从视频自己的数值算出，更接近公式，这一步的耗时只有以前的五分之一到三分之一 | 不用改，除非程序会把画面和存好的逐字节比较 |
+| 0.26.0 | MP4、MOV、Matroska、AVI、FLV 文件断掉时，`Transcoder` 和 `transcode` 转出一部较短的影片，并且算作成功 | 全部转完后报 `INPUT_CUT`（[哪些文件看得出来](#断掉的文件input_cutkeep_cut)）；`transcode` 不留文件 | 想留下能转的部分：报这个错之后调用 `stop`，再一直 `step` 到 `done` |
 | 0.25.0 | 常见 YUV 格式转成每色 8 位的画面（`Rgba8`）由 swscale 完成：相邻像素反差极大时，个别像素会错得很远；10 位全范围的画面平均偏暗 0.35 级 | 原尺寸时，每个颜色和精确值最多差一级。从 `Reader` 拿 RGBA 画面也快得多：1920 x 1080 的 H.264，连解码在内，每张用的处理器时间从 27.2 毫秒降到 9.9 毫秒（Linux，x86-64），从 10.9 毫秒降到 4.3 毫秒（Apple M5 Pro）。4K（每色 8 位、不用转换 HDR）在六台 Linux 机器上最多比 `ffmpeg` 命令多用 6 % | 不用改，除非程序会把画面和存好的逐字节比较：多数影片会有少量像素差一级 |
 | 0.25.0 | FFmpeg 把错误打印到程序的 stderr，遇到断掉的文件会刷几百行 | 默认不再往 stderr 打印，原因在 `message()` 里（[详见](#具体行为)） | 不用改。想和以前一样，用 `set_log_level(ffmpeg::LogLevel::Error)` |
 | 0.25.0 | 只有 `check_text` 和网络连接会换掉程序自己装的日志回调 | 第一次打开任何东西时就会换掉 | 在那之后再装你自己的 |

@@ -49,6 +49,23 @@ pub fn steps(world : World) -> Result[Unit, ffmpeg::FfmpegError] {
   Ok(())
 }
 
+/// What is there of a file that breaks off.
+pub fn cut_short() -> Result[Unit, ffmpeg::FfmpegError] {
+  let t = ffmpeg::Transcoder::open([ffmpeg::clip("broken.mp4")], [ffmpeg::output("kept.mp4")])?
+  while match t.step() {
+    Err(ffmpeg::FfmpegError::Other(ffmpeg::INPUT_CUT)) => t.stop().is_ok() // the steps from here on finish the file
+    p => !p?.done
+  } {}
+  t.close()?
+  Ok(())
+}
+
+/// A camera, smaller.
+pub fn smaller() -> Result[Unit, ffmpeg::FfmpegError] {
+  let t = ffmpeg::Transcoder::open_url("rtsp://192.168.1.20/stream", [ffmpeg::output("today.mp4", filter="scale=-2:480")])?
+  Ok(())
+}
+
 /// A file in memory.
 pub fn in_memory(rgba : Bytes) -> Result[Bytes, ffmpeg::FfmpegError] {
   let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(ffmpeg::video_config(320, 180, 10)), format: "gif" }

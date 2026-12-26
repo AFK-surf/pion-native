@@ -11,8 +11,8 @@
 // returns `FfmpegError::BadHandle`. None is closed by itself: call `close`.
 //
 // A reader opens local files only, and one over bytes opens nothing at all, whatever the input refers to; a writer
-// creates local files only. FFmpeg connects by itself in `open_url` of `Reader`, `Writer` and `Remuxer` alone, with the
-// protocols of one list. A filter graph reads only the files its caller lists.
+// creates local files only. FFmpeg connects by itself in `open_url` of `Reader`, `Writer`, `Remuxer` and `Transcoder`
+// alone, with the protocols of one list. A filter graph reads only the files its caller lists.
 
 extern "C" fn pion_ffmpeg_version() -> Ptr
 extern "C" fn pion_ffmpeg_license() -> Ptr
@@ -2719,7 +2719,8 @@ pub val struct CopyProgress {
   /// An estimate until `done`.
   pub total_us : Int64
   pub bytes_written : Int64
-  /// With `keep_cut`: an input broke off, and what it lacks is missing in the new file too. Known for certain once `done`.
+  /// An input broke off, and what it lacks is missing in the new file too: of a copy with `keep_cut`, of a `Transcoder` that
+  /// was stopped after `INPUT_CUT`. Known for certain once `done`.
   pub cut : Bool
 }
 

@@ -239,3 +239,17 @@ test "a transcoder into an outlet, from bytes" {
   expect(end == 0 && shown(pieces) == OUT_FRAMES, "all pictures")
   ok_or_panic(outlet.close(), "close")
 }
+
+test "a transcoder of an address that cannot be" {
+  let dir = tmp_dir()
+  let to = dir + "/a.mkv"
+  expect(!Transcoder::open_url("http://127.0.0.1:1/a.ts", [output(to)]).is_ok(), "nobody is there")
+  expect(!Transcoder::open_url(dir + "/b.mkv", [output(to)]).is_ok(), "a path is no address")
+  let o = ok_or_panic(Outlet::new(), "outlet")
+  let into = Output::{ ..output(to), to: CopyTo::Outlet(o), config: WriterConfig::{ ..writer_config(), format: "matroska" } }
+  expect(!Transcoder::open_url("http://127.0.0.1:1/a.ts", [into], input=Some(input("mpegts", []))).is_ok(), "into an outlet")
+  expect(!o.next().is_ok(), "whoever waits hears of it")
+  ok_or_panic(o.close(), "close")
+  expect(!exists(to), "nothing is made")
+  clean(dir, [])
+}

@@ -9157,6 +9157,7 @@ static const test_t TESTS[] = {
     {test_transcode_outlet, "transcode outlet", 0},
     {test_transcode_kinds, "transcode kinds", 0},
     {test_transcode_copied, "transcode copied", 0},
+    {test_transcode_cut_off, "transcode cut off", 0},
     {test_transcode_ahead, "transcode ahead", 0},
     {test_transcode_along, "transcode along", 0},
     {test_copied_shape, "transcode shape", 0},

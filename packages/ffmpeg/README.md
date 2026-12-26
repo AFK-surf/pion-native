@@ -331,11 +331,17 @@ while !m.step()?.done {
 m.close()?
 ```
 
+To have it smaller, or in another format, take this in place of the first line and leave the rest as it is; `InvalidData` from a step is then only a damaged piece, behind which the next step goes on:
+
+```pion
+let t = ffmpeg::Transcoder::open_url("rtsp://192.168.1.20/stream", [ffmpeg::output("today.mp4", filter="scale=-2:480")])?
+```
+
 `ffmpeg::network(..)` sets which protocols it may use, how long it waits, the options of the protocol and a `Cancel`. Which way to take depends on who gave the address:
 
 | The address comes from | Take |
 | --- | --- |
-| Your own program or its settings: a camera, your streaming server | `Reader::open_url`, `Writer::open_url`, `Remuxer::open_url` |
+| Your own program or its settings: a camera, your streaming server | `Reader::open_url`, `Writer::open_url`, `Remuxer::open_url`, `Transcoder::open_url` |
 | Other people: a link that somebody pasted | A `Feed` for a file, [`ffmpeg_stream`](../ffmpeg_stream) for HLS and DASH: the program connects, so it can check whom it asks |
 
 What is no local file and not to be left to FFmpeg is read through a `Feed`: one thread fetches the ranges that the reader asks for, so a picture from the middle of a film takes a few hundred kilobytes, not the film.
@@ -541,7 +547,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **Colours of ASS scripts**: from FFmpeg 8 on, `subtitles` and `ass` give the text of a script without `YCbCr Matrix: None` in its `[Script Info]` the colours of limited range, on RGBA pictures too: white comes out as 235, black as 16. Put `format=yuv444p,` in front of the filter, or that line into the script. SRT files are not affected.
 - **Hardware encoders**: `h264_videotoolbox`, `h264_mf` and the like take pictures as any encoder does. One that only takes pictures in the device's memory (`h264_vaapi`) gets them copied there, on the system's default device; without such a device `Writer::create` fails. `h264_nvenc` and `hevc_nvenc` (8 and 10 bits) were tested on a Tesla T4. Encoding through VAAPI has not been tried on a real device yet.
 - **Hardware decoding**: `hardware: ffmpeg::Hardware::Auto` in `ReadOptions` gives the pictures to VideoToolbox, VAAPI, Direct3D 11 or CUDA where there is such a device and FFmpeg can use it for the stream, and to FFmpeg's own decoder otherwise; `Reader::uses_hardware` tells which it was. When the device fails in the middle of a film, FFmpeg's own decoder goes on from the last keyframe, for the rest of the film; no picture is missing or comes twice, but the next one takes as long as decoding from that keyframe. For this the reader keeps the packets since that keyframe, at most 64 MiB; with more between two keyframes `Reader::read_frame` fails with the device's error. Tested with VideoToolbox and with CUDA (a Tesla T4, FFmpeg 6.1). From the T4, H.264, VP9 and HEVC with 8 and 10 bits were the pictures of FFmpeg's own decoder to the last bit, and those of MPEG-2 and Motion JPEG up to 11 of 255 off in single dots. Its failures were real ones there, made in the middle of the film, and pretended ones with VideoToolbox. VAAPI and Direct3D 11 have not been tried on a real device. It is off by default: what it saves is the processor's work, more than time. On an Apple M5 Max that was busy with other things, 10 s of 3840 x 2160 at 30 pictures a second to RGBA took 0.9 s of processor time instead of 8.0 for H.264, and 12.9 instead of 26.2 for 10-bit HEVC, but H.264 was not done any sooner. Pictures come back into ordinary memory, since frames are `Bytes`. On Android nothing changes: MediaCodec is not one of these.
-- **Network** (`open_url`): nothing but these calls of `Reader`, `Writer` and `Remuxer` connects to anyone, and they use only the protocols of one list, also where a playlist, a redirect or `tee` leads. Without a list the address decides: `https` for one never leads to `http`.
+- **Network** (`open_url`): nothing but these calls of `Reader`, `Writer`, `Remuxer` and `Transcoder` connects to anyone, and they use only the protocols of one list, also where a playlist, a redirect or `tee` leads. Without a list the address decides: `https` for one never leads to `http`.
   - Each call that waits gives up after `timeout_ms` (10 s unless given, 0 = never) with `NET_TIMEOUT`. `Cancel` ends the opening from another thread, `close` everything later.
   - A connection that broke is an error of the call that found out and of all later ones, never the end of the film. Two protocols do not tell the end from a break: a reader that listens for RTMP gets `Other(-5)` when the sender is done, and SRT gives an error too. The last pictures may be missing then, and what a writer sent just before `close` may be lost with SRT and UDP.
   - A server that says "redirect" is followed within the list. Before FFmpeg 8.1 one from `https` to `http` is refused only once the `http` address has been asked.
@@ -566,7 +572,9 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **Odd sizes**: H.264 and HEVC with the usual colours want even ones and refuse others. `scale=-2:720` gives an even width; `crop=trunc(iw/2)*2:trunc(ih/2)*2` cuts off a line.
 - **Uneven times** are put on the frame rate that FFmpeg finds, which moves a picture by two places at most; in an MP4, FFmpeg before 7.0 fills gaps by showing the last picture again. `variable_rate: true` keeps the times exactly.
 - **Files**: each output is written beside its path and takes its place once all are whole. After an error, `close` or a full disk nothing is left, and a file that was there stays as it was; so with the statistics of `Transcoder::measure`. An output for which nothing came, for instance since its filter took all away, is an error too (`COPY_EMPTY`), and then none is kept. `stop` ends the film where it is, as a whole file.
-- **Damage**: `step` gives `InvalidData` once a decoder refuses a piece; call it again to go on without that piece, as the `ffmpeg` command does. `transcode` and `run` end there. What the decoders hide, and a file that ends too early, are no error: compare `copied_us` with `total_us`. Several damaged pieces close together may be told as one. What comes before the first whole picture of a recording is passed over.
+- **Damage**: `step` gives `InvalidData` once a decoder refuses a piece; call it again to go on without that piece, as the `ffmpeg` command does. `transcode` and `run` end there. What the decoders hide is no error. Several damaged pieces close together may be told as one. What comes before the first whole picture of a recording is passed over.
+- **An input that breaks off** is an error, but only once all that is whole is encoded: `step` then gives `INPUT_CUT`, `close` leaves nothing and `stop` keeps it ([more](#files-that-break-off-input_cut-keep_cut)). `transcode` and `run` end there, without a file.
+- **An address as the input** (`Transcoder::open_url`): one, asked once and read as it comes, so a piece in the middle cannot be asked for. What is under way starts at the first keyframe that comes, at time 0. `step` never waits longer than its budget. When the connection breaks, or nothing came for `timeout_ms`, all that came is encoded first; then each `step` fails with the reason, until `stop`: the steps after it finish the files. `close` in its place removes them. `stop` before that ends the reading, and the steps after it encode what had come by then; with a filter that has no end (`apad`, `tpad`, `loop`, `aloop`, one that makes its own frames) the files end with what is encoded at that moment. How the end and a break are told apart, and what holds for chapters, is as [for a copy](#copying-what-an-address-gives-remuxeropen_url).
 - **Work and memory**: it reads and filters on two threads of its own, and encodes in `step`. Eight pictures at most wait before the filters and eight before the encoders, however long the film is. While nobody calls `step` nothing goes on.
 - **Not the same as `ffmpeg`** in three things: subtitles go into MP4 and MOV by themselves, where the command wants `-c:s mov_text`, MP4 marks of the input (`major_brand`) are not copied into a Matroska file, and a piece of sound cut out of MPEG-TS is exact to the last bit, where the command is off by one now and then. The files were compared byte by byte with FFmpeg 7.1. With 6.1, 8.0 and 9.1 every packet and every time was the same too; only the FLAC packets of the 9.1 command are shorter.
 - Not in the browser.
@@ -588,13 +596,24 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 
 ### Files that break off (`INPUT_CUT`, `keep_cut`)
 
-A program crashed while it recorded, a battery ran out, a download ended early: the file lacks its end. FFmpeg takes that place for the end of the film and says nothing. Here all three ways to read it say `Other(INPUT_CUT)`:
+A program crashed while it recorded, a battery ran out, a download ended early: the file lacks its end. FFmpeg takes that place for the end of the film and says nothing. Here all ways to read it say `Other(INPUT_CUT)`:
 
 - **`Reader`** first gives every picture and all sound that is whole, then `INPUT_CUT` in place of `None`, and again at each further call. After a `seek` back it reads on as before. A packet that is only half there is left out: FFmpeg would decode it to a damaged picture.
 - **`remux` and `Remuxer`** fail with `INPUT_CUT` and write nothing; `message()` says which clip or track it is.
 - **`remux_keep_cut`**, or `Remuxer::create(.., keep_cut=true)`, copies up to the last whole packet and finishes the file as ever. `Remuxed.cut` and `CopyProgress.cut` then say that something is missing. Chapters behind that place are left out. Of joined clips each goes as far as it can, and the next one follows.
 - **Only what is needed counts**: a clip that ends before that place is copied without an error, and so is the sound alone when only pictures are missing.
-- **`Transcoder` and `transcode`** do not tell it: compare `copied_us` with `total_us`.
+- **`Transcoder`** first encodes everything that is whole, of the other inputs too. Then `step` gives `INPUT_CUT`, again and again, and `message()` says which clip it is. `close` leaves nothing; `stop` keeps it, and `CopyProgress.cut` is `true` then. **`transcode`** fails and leaves no file.
+
+To keep what can still be encoded:
+
+```pion
+let t = ffmpeg::Transcoder::open([ffmpeg::clip("broken.mp4")], [ffmpeg::output("kept.mp4")])?
+while match t.step() {
+  Err(ffmpeg::FfmpegError::Other(ffmpeg::INPUT_CUT)) => t.stop().is_ok() // the steps from here on finish the file
+  p => !p?.done
+} {}
+t.close()?
+```
 
 | Format | When it is known |
 | --- | --- |
@@ -1017,6 +1036,7 @@ What a program written for an older version may notice, and what to do about it.
 | 0.26.0 | Pictures in NV16 with FFmpeg 5.1, and in NV20 with any before 8.0, could not be read: `Other(-38)`, "Function not implemented" | They come at every size and depth, as with a newer FFmpeg | Nothing |
 | 0.26.0 | For a pixel format that the FFmpeg in use cannot convert, `message()` of that `Other(-38)` said "Function not implemented" | It names the format and the version of FFmpeg, and what to do | Nothing |
 | 0.26.0 | Pictures of HDR as SDR with 8 bits a colour (`Rgba8`) were made by swscale first, and then pixel by pixel | They are made from the video's own numbers, nearer to the formulas, in a fifth to a third of the time | Nothing, unless a program compares pictures with stored ones byte for byte |
+| 0.26.0 | `Transcoder` and `transcode` made a shorter film of an MP4, MOV, Matroska, AVI or FLV file that breaks off and called it a success | `INPUT_CUT` once all of it is encoded ([which files](#files-that-break-off-input_cut-keep_cut)); `transcode` leaves no file | To keep what is there: `stop` after that error, then `step` until `done` |
 | 0.25.0 | Pictures of 8 bits a colour (`Rgba8`) from the usual YUV formats were made by swscale: single pixels were far off where neighbours differ sharply, and 10-bit pictures of the full range were 0.35 of a step too dark on average | Each colour is within one step of the exact value at the size of the video, and a `Reader` that gives RGBA takes far less processor time: 9.9 ms a picture instead of 27.2 (Linux, x86-64), 4.3 instead of 10.9 (Apple M5 Pro), decoding included, for H.264 of 1920 x 1080. In 4K (8 bits, no HDR to convert) a picture takes at most 6 % more than with the `ffmpeg` command, on six Linux machines | Nothing, unless a program compares pictures with stored ones byte for byte: most films differ by one step in a few pixels |
 | 0.25.0 | FFmpeg printed its errors to the program's stderr, for a file that breaks off hundreds of lines | It prints nothing by itself, and `message()` has the reason ([more](#behaviour)) | Nothing. `set_log_level(ffmpeg::LogLevel::Error)` for the old way |
 | 0.25.0 | Only `check_text` and connections replaced a log callback that the program had set | The first call that opens something does | Set yours after that call |

@@ -189,7 +189,10 @@ static int read_whole(reader_t *r, AVPacket *pkt) {
         if (!is_unread(r, pkt->stream_index)) {
             int64_t ts = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : pkt->pts;
             int64_t us = ts == AV_NOPTS_VALUE ? INT64_MIN : rel_us(r, r->fmt->streams[pkt->stream_index], ts);
-            r->half_us = r->half ? FFMIN(r->half_us, us) : us;
+            if (!r->half || us < r->half_us) {
+                r->half_us = us;
+                r->half_of = pkt->stream_index;
+            }
             r->half = 1;
         }
         av_packet_unref(pkt);
@@ -217,8 +220,8 @@ static int breaks_off(reader_t *r, int64_t end_us) {
         return 0;
     }
     int64_t size = cut_size(r->fmt->pb);
-    return r->cut > 0 || (r->half && (end_us == PION_FFMPEG_UNKNOWN || r->half_us < end_us)) || lacks_packet(r, size, 1, end_us) ||
-           lacks_cluster(r, size);
+    int half = r->half && !is_unread(r, r->half_of) && (end_us == PION_FFMPEG_UNKNOWN || r->half_us < end_us);
+    return r->cut > 0 || half || lacks_packet(r, size, 1, end_us) || lacks_cluster(r, size);
 }
 #endif
 

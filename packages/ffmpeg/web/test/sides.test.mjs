@@ -1,5 +1,5 @@
-// Transitions in a real browser; see engine.test.mjs for what it needs. What comes out is held against pictures that the
-// `ffmpeg` program took out of the files, put together here by the formulas of the README.
+// Transitions, pictures in the picture and zooms in a real browser; see engine.test.mjs for what it needs. What comes out is held
+// against pictures that the `ffmpeg` program took out of the files, put together here by the formulas of the README.
 
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -11,12 +11,21 @@ import { promisify } from 'node:util';
 import { launch } from './chrome.mjs';
 import { serve } from '../serve.mjs';
 import { complete, entersOf, fadedTo } from '../src/edit.js';
+import { viewAt } from '../src/zoom.js';
 
 const run = promisify(execFile);
 const ffmpeg = (...args) => run('ffmpeg', ['-v', 'error', '-y', ...args], { encoding: 'buffer', maxBuffer: 1 << 29 });
 const S = 1e6;
 const [W, H] = [320, 180];
 let dir, server, chrome, page, withCard;
+
+// Films twice as wide as the canvas. `dots`: light or dark ones on grey, the first at `x` and `y`, that go `by` times 2 pixels to the
+// left and 1 up from each picture to the next. `STAR`: 24 spokes, which look the same from however near by, and an edge.
+const EVERY = 48;
+const [LIGHT, DARK] = [{ sign: 1, x: 24, y: 24 }, { sign: -1, x: 8, y: 28 }]; // in the dissolve below these lie right between those
+const dots = ({ sign, x, y }, by) => `nullsrc=s=960x480:r=25,trim=end_frame=1,geq=lum='118+${sign * 80}*exp(-(pow(mod(X+${72 - x},${EVERY})-24,2)+pow(mod(Y+${72 - y},${EVERY})-24,2))/50)':cb=128:cr=128,`
+  + `loop=-1:1,setpts=N/25/TB,format=yuv444p,crop=640:360:${2 * by}*n:${by}*n,trim=duration=3`;
+const STAR = "nullsrc=s=640x360:r=25,trim=end_frame=1,geq=lum='if(lt(X,40),60,if(lt(X,80),180,118+70*cos(24*atan2(Y-179.5,X-319.5))))':cb=128:cr=128,loop=-1:1,setpts=N/25/TB,trim=duration=3";
 
 before(async () => {
   dir = await mkdtemp(join(tmpdir(), 'ffmpeg-web-sides-'));
@@ -28,12 +37,16 @@ before(async () => {
     file('b.mp4', `mandelbrot=s=${W}x${H}:r=25:end_scale=0.1,trim=duration=3,hue=h=t*90`, 500),
     file('tall.mp4', `testsrc=s=180x320:r=25:d=3`, 400),
     file('film.mp4', `testsrc2=s=${W}x${H}:r=24:d=3`, 400),
+    file('light.mp4', dots(LIGHT, 1), 400),
+    file('dark.mp4', dots(DARK, 1), 400),
+    file('stays.mp4', `${dots(LIGHT, 0)},fps=2`, 400),
+    file('star.mp4', STAR, 400),
     ffmpeg('-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=25:d=3`, '-vf', 'scale=out_color_matrix=bt2020:out_range=tv,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc', '-c:v', 'ffv1', '-g', '12', join(dir, 'hdr.mkv')),
   ]);
   server = await serve(0, { '/media/': `${dir}/` });
   chrome = await launch({ args: ['--disable-gpu'] });
   page = await enginePage(chrome);
-  for (const name of ['a', 'b', 'tall', 'film']) {
+  for (const name of ['a', 'b', 'tall', 'film', 'light', 'dark', 'stays', 'star']) {
     const data = await page.run(async (name) => {
       const media = await engines.browser.open(await bytes(name));
       const { file } = await media.export({}, { copy: 'never', videoBitRate: 6e6 });
@@ -220,22 +233,27 @@ async function onScreen(files, edit, by, { numbers = null, fromUs = 0, untilUs =
 }
 
 /**
- * How far each frame that is played is from the one of `wanted(n)`. On a busy machine the second picture of a frame may come
- * too late and is not waited for. So it is played again while one is not `isRight`, or fewer than `least` of `among` came: what is wrong
- * is so each time.
+ * How far each frame that is played is `off(n, picture)`, as `{ mean }` and more. On a busy machine the second picture of a frame may
+ * come too late and is not waited for. So it is played again while one is not `isRight`, or fewer than `least` of `among` came: what is
+ * wrong is so each time.
  */
-async function playedOff(play, wanted, isRight, least, among = null) {
+async function measured(play, offOf, isRight, least, among = null) {
   const off = new Map();
   for (let again = 0; again < 8; again++) {
     for (const [n, picture] of await play()) {
-      const due = wanted(n);
-      const one = due && apart(picture, due);
+      const one = offOf(n, picture);
       if (one && !(off.get(n)?.mean <= one.mean)) off.set(n, one);
     }
     if ((among?.filter((n) => off.has(n)).length ?? off.size) >= least && [...off.values()].every(isRight)) break;
   }
   return [...off].sort(([a], [b]) => a - b);
 }
+
+/** The same with how far each is from the one of `wanted(n)`. */
+const playedOff = (play, wanted, ...rest) => measured(play, (n, picture) => {
+  const due = wanted(n);
+  return due && apart(picture, due);
+}, ...rest);
 
 const DISSOLVE = {
   canvas: { width: W, height: H, fps: 25 },
@@ -892,4 +910,226 @@ test('closing the file of a picture in the picture ends what plays with it, and 
     await medias[0].close();
     return out;
   }, lying()), ['stopped', 'cancelled', 'closed', W, 'ended']);
+});
+
+// Nearer to one piece, from there to another one in the middle of the dissolve, and back.
+const NEARER = {
+  ...DISSOLVE,
+  zooms: [{ fromUs: 0.4 * S, untilUs: 1.2 * S, x: 0.6, y: 0.5, width: 0.4, easeUs: 0.24 * S }, { fromUs: 1.2 * S, untilUs: 2.2 * S, x: 0.1, y: 0.05, width: 0.3, easeUs: 0.32 * S }],
+};
+
+/**
+ * How far the dots of a picture are from where they are to be when `view` is seen of the film's: `[to the right, downwards]` in
+ * pixels of the canvas, for each that is seen whole. `dots` moved on `k` times, and have as `much` of their light as they had.
+ */
+function dotsOff(picture, view, dots, k = 0, much = 1) {
+  const scale = 1 / (2 * view.width);
+  const half = 11 * scale; // with less light than this there is nothing left of a dot
+  const all = [];
+  const places = (first, from, size) => {
+    const out = [];
+    for (let at = (first % EVERY) - EVERY; at < 2 * size + EVERY; at += EVERY) out.push((at - from * 2 * size) * scale);
+    return out.filter((at) => at > half && at < size - half);
+  };
+  for (const y of places(dots.y + 0.5 - k, view.y, H)) for (const x of places(dots.x + 0.5 - 2 * k, view.x, W)) {
+    let [sum, right, down] = [0, 0, 0];
+    for (let row = Math.ceil(y - half - 0.5); row + 0.5 < y + half; row++) for (let column = Math.ceil(x - half - 0.5); column + 0.5 < x + half; column++) {
+      const light = Math.max(0, dots.sign * (picture[row * W + column] - 118) - 12 * much);
+      sum += light;
+      right += light * (column + 0.5 - x);
+      down += light * (row + 0.5 - y);
+    }
+    all.push(sum > 300 * much * scale * scale ? [right / sum, down / sum] : [Infinity, Infinity]);
+  }
+  return all;
+}
+
+/** How far the dots of frame `n` of `NEARER` are at most from where `viewAt` has them: those of each file that are to be seen. */
+function nearerOff(n, picture) {
+  const view = viewAt(NEARER.zooms, (n * S) / 25);
+  const t = Math.min(1, Math.max(0, (n - 24) / 11));
+  // Of a fainter one the noise of the encoder counts for more. In the middle, two frames show both.
+  const all = [[LIGHT, n, 1 - t], [DARK, n - 20, t]].filter(([, , much]) => much > 0.45).map((dots) => dotsOff(picture, view, ...dots));
+  const most = all.some((some) => some.length === 0) ? Infinity : Math.max(...all.flat().map((off) => Math.hypot(...off)));
+  return { mean: most, most };
+}
+
+for (const by of ['ffmpeg', 'browser', 'decoder']) {
+  test(`a zoom shows its piece of each frame of an export, both of a transition, by ${by}`, async () => {
+    const names = by === 'ffmpeg' ? ['light.mp4', 'dark.mp4'] : ['light264.mp4', 'dark264.mp4'];
+    const done = await exported(names, NEARER, `nearer-${by}.mp4`, by);
+    assert.equal(done.fellBack, null);
+    const is = await frames(`nearer-${by}.mp4`);
+    assert.equal(is.length, 60);
+    const off = is.map((picture, n) => [n, nearerOff(n, picture)]);
+    look(`nearer, export by ${by}`, off);
+    for (const [n, { most }] of off) assert.ok(most < 0.3, `frame ${n}: ${most} pixels`);
+  });
+}
+
+for (const by of ['ffmpeg', 'filters', 'card']) {
+  test(`a zoom shows the same piece on the screen, by ${by}`, async () => {
+    const names = by === 'ffmpeg' ? ['light.mp4', 'dark.mp4'] : ['light264.mp4', 'dark264.mp4'];
+    const isRight = ({ most }) => most < 0.3;
+    const check = (what, off) => {
+      look(`nearer, ${what} by ${by}`, off);
+      for (const [n, { most }] of off) assert.ok(isRight({ most }), `${what}, frame ${n}: ${most} pixels`);
+    };
+    const numbers = Array.from({ length: 30 }, (_, i) => 2 * i + (i % 2));
+    check('single', (await onScreen(names, NEARER, by, { numbers })).map(([n, picture]) => [n, nearerOff(n, picture)]));
+    const played = await measured(() => onScreen(names, NEARER, by), nearerOff, isRight, 50);
+    check('played', played);
+    assert.ok(played.length >= 50, `${played.length} of 60`);
+    const later = await measured(() => onScreen(names, NEARER, by, { fromUs: 1.28 * S }), nearerOff, isRight, 20);
+    check('played from within', later);
+    assert.equal(later[0][0], 32);
+  });
+}
+
+/** That all in all the dots of the pictures `shown` are where they are to be, and from each to the next moved as far as they are to. */
+function evenly(what, shown, zooms) {
+  const views = shown.map(([n]) => viewAt(zooms, (n * S) / 25));
+  const offs = shown.map(([, picture], i) => {
+    const all = dotsOff(picture, views[i], LIGHT);
+    return [0, 1].map((i) => all.reduce((sum, off) => sum + off[i], 0) / all.length);
+  });
+  const uneven = offs.slice(1).map((off, n) => Math.hypot(off[0] - offs[n][0], off[1] - offs[n][1]));
+  if (process.env.LOOK) console.log(what, 'off', offs.map((off) => Math.hypot(...off).toFixed(3)).join(' '), 'uneven', uneven.map((v) => v.toFixed(3)).join(' '));
+  // A tenth of a pixel of the canvas or, where those are larger, of the film, whose encoder leaves no dot quite where it was.
+  for (const [i, off] of offs.entries()) assert.ok(Math.hypot(...off) < 0.1 * Math.max(1, 1 / (2 * views[i].width)), `${what}, frame ${shown[i][0]}: ${off}`);
+  for (const [i, off] of uneven.entries()) assert.ok(off < 0.05, `${what}, from frame ${shown[i][0]} to the next: ${off} pixels too much or too little`);
+}
+
+test('a slow zoom goes on evenly from frame to frame, also over a picture that stays for long', async () => {
+  const zooms = [{ fromUs: 0, untilUs: 2.4 * S, x: 0.06, y: 0.02, width: 0.9, easeUs: 0.8 * S }];
+  // Two pictures a second, and here not even one.
+  const edit = { canvas: DISSOLVE.canvas, parts: [{ file: 1, startUs: 0, endUs: 0.72 * S, speed: 0.3 }], zooms };
+  const numbers = Array.from({ length: 22 }, (_, n) => n);
+  for (const by of ['filters', 'card']) evenly(by, await onScreen(['stays264.mp4'], edit, by, { numbers }), zooms);
+});
+
+test('from one zoom to the next that meets it, within one part, the picture goes straight and evenly, on the screen as in an export', async () => {
+  const zooms = [{ fromUs: 0.2 * S, untilUs: 1.2 * S, x: 0.6, y: 0.5, width: 0.4 }, { fromUs: 1.2 * S, untilUs: 2.2 * S, x: 0.1, y: 0.05, width: 0.3 }];
+  const edit = { canvas: DISSOLVE.canvas, parts: [{ file: 1, startUs: 0, endUs: 0.768 * S, speed: 0.32 }], zooms };
+  const numbers = Array.from({ length: 34 }, (_, n) => 12 + n); // from the first piece, where it stays, to where it has long been on the second
+  const shown = {};
+  for (const by of ['filters', 'card']) evenly(by, (shown[by] = await onScreen(['stays264.mp4'], edit, by, { numbers })), zooms);
+  for (const by of ['ffmpeg', 'browser']) {
+    const { fellBack } = await exported([by === 'ffmpeg' ? 'stays.mp4' : 'stays264.mp4'], edit, `meeting-${by}.mp4`, by);
+    assert.equal(fellBack, null);
+    const is = await frames(`meeting-${by}.mp4`);
+    assert.equal(is.length, 60);
+    const off = numbers.map((n) => {
+      const all = dotsOff(is[n], viewAt(zooms, (n * S) / 25), LIGHT);
+      const most = all.length === 0 ? Infinity : Math.max(...all.map((off) => Math.hypot(...off)));
+      return [n, { mean: most, most }];
+    });
+    look(`meeting, export by ${by}`, off);
+    for (const [n, { most }] of off) assert.ok(most < 0.3, `export by ${by}, frame ${n}: ${most} pixels`);
+    if (by === 'browser') for (const [way, pictures] of Object.entries(shown)) {
+      const apartBy = pictures.map(([n, picture]) => [n, apart(picture, is[n])]);
+      look(`meeting, ${way} and the export`, apartBy);
+      for (const [n, { mean }] of apartBy) assert.ok(mean < 1, `${way}, frame ${n}: ${mean} from the export`);
+    }
+  }
+});
+
+/** How much is left of the light and dark of the star's spokes where it is so many pixels of the canvas from one light one to the next. */
+function contrastAt(picture, pixels) {
+  const [r, steps] = [(24 * pixels) / (2 * Math.PI), 24 * 40];
+  let [a, b] = [0, 0];
+  for (let i = 0; i < steps; i++) {
+    const turn = (2 * Math.PI * i) / steps;
+    const [x, y] = [W / 2 + r * Math.cos(turn) - 0.5, H / 2 + r * Math.sin(turn) - 0.5];
+    const [column, row] = [Math.floor(x), Math.floor(y)];
+    const [right, down] = [x - column, y - row];
+    const line = (row) => picture[row * W + column] * (1 - right) + picture[row * W + column + 1] * right;
+    const light = line(row) * (1 - down) + line(row + 1) * down;
+    a += light * Math.cos(24 * turn);
+    b += light * Math.sin(24 * turn);
+  }
+  return (2 * Math.hypot(a, b)) / steps / 70;
+}
+
+test('a zoom from half the size of the film to twice of it never becomes sharper, nor less sharp all at once, and leaves no seams', async () => {
+  const slow = {
+    canvas: DISSOLVE.canvas, parts: [{ file: 1, startUs: 0, endUs: 3 * S, speed: 0.3 }],
+    zooms: [{ fromUs: 0, untilUs: 9.6 * S, x: 0.375, y: 0.375, width: 0.25, easeUs: 3.2 * S }],
+  };
+  const numbers = Array.from({ length: 82 }, (_, n) => n);
+  for (const by of ['filters', 'card']) {
+    const shown = await onScreen(['star264.mp4'], slow, by, { numbers });
+    for (const pixels of [10, 7, 5]) {
+      const all = shown.map(([, picture]) => contrastAt(picture, pixels));
+      if (process.env.LOOK) console.log(by, pixels, all.map((v) => v.toFixed(3)).join(' '));
+      assert.ok(all[0] > 0.8 && Math.max(...all) < 1.02 * all[0], `${by}: from ${all[0]} to ${Math.max(...all)}`);
+      for (const [n, now] of all.slice(1).entries()) assert.ok(now > 0.95 * all[n], `${by}, spokes ${pixels} pixels apart, from frame ${n} to the next: ${all[n]}, ${now}`);
+    }
+    // From 60 to 180, 40 pixels of the film from its left.
+    for (const width of [0.25, 0.3, 0.4]) {
+      const [[, picture]] = await onScreen(['star264.mp4'], { ...slow, zooms: [{ fromUs: 0, untilUs: 3 * S, x: 0, y: 0.3, width, easeUs: 0 }] }, by, { numbers: [10] });
+      const light = Array.from({ length: W }, (_, x) => Array.from({ length: H }, (_, y) => picture[y * W + x]).reduce((a, b) => a + b, 0) / H);
+      const at = Math.round((40 / (2 * W) / width) * W);
+      const [dark, bright] = [60 - Math.min(...light.slice(at - 15, at)), Math.max(...light.slice(at, at + 15)) - 180];
+      if (process.env.LOOK) console.log(by, width, dark.toFixed(1), bright.toFixed(1));
+      assert.ok(dark < 7 && bright < 7, `${by}, ${width} of the frame: an edge from 60 to 180 is ${dark} darker and ${bright} lighter beside it`);
+    }
+  }
+});
+
+test('an export hands on what FFmpeg shows of each frame, and outside of its zooms the very pictures it has without them', async () => {
+  const names = ['a264.mp4', 'b264.mp4', 'tall264.mp4', 'stays264.mp4'];
+  const { canvas } = DISSOLVE;
+  const zooms = [{ fromUs: 0.4 * S, untilUs: 1.2 * S, x: 0.6, y: 0.5, width: 0.4, easeUs: 0.24 * S }, { fromUs: 1.2 * S, untilUs: 2 * S, x: 0.1, y: 0, width: 0.6 }];
+  const cases = {
+    'a dissolve': { ...DISSOLVE, zooms },
+    'other speeds, and a picture that stays': { canvas, parts: [{ file: 1, startUs: 0, endUs: 0.4 * S, speed: 0.5 }, { file: 4, startUs: 0, endUs: 0.4 * S, speed: 0.4 }, { file: 2, startUs: 0, endUs: 1.2 * S, speed: 2 }], zooms },
+    'bars, blurred and not, turned, tilted and in other colours': {
+      canvas, parts: [{ file: 3, startUs: 0, endUs: 0.8 * S, fit: 'blur', look: 'warm' }, { file: 3, startUs: S, endUs: 1.6 * S, fit: 'whole', tilt: 9 }, { file: 1, startUs: 0, endUs: S, zoom: 1.4, center: { x: 0.2, y: 0.7 } }],
+      rotate: 2, flip: true, saturation: 1.4, fadeOutUs: S, zooms,
+    },
+  };
+  for (const [what, edit] of Object.entries(cases)) {
+    const { zooms, ...without } = edit;
+    const r = await page.run(async (names, edits) => {
+      const engine = new Engine({ prefer: { draw: 'ffmpeg' } });
+      const reel = engine.join(Object.fromEntries(await Promise.all(names.map(async (name, i) => [i + 1, await engine.open(await bytes(name))]))));
+      const { width, height } = edits[0].canvas;
+      const c = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
+      const sumOf = async (picture) => {
+        c.drawImage(picture, 0, 0);
+        picture.close();
+        return [...new Uint32Array(await crypto.subtle.digest('SHA-256', c.getImageData(0, 0, width, height).data))].join();
+      };
+      const out = { exported: [], shown: [] };
+      engine.exporter.start();
+      engine.exporter.worker.postMessage({ fault: 'pictures' });
+      for (const edit of edits) {
+        const made = [];
+        const listen = ({ data }) => {
+          if (data.fault === 'encoded') made.push(createImageBitmap(data.picture).then((bitmap) => (data.picture.close(), bitmap)));
+        };
+        engine.exporter.worker.addEventListener('message', listen);
+        const { fellBack } = await reel.export(edit, { copy: 'never' });
+        engine.exporter.worker.removeEventListener('message', listen);
+        if (fellBack !== null) throw new Error(fellBack);
+        const sums = [];
+        for (const picture of made) sums.push(await sumOf(await picture));
+        out.exported.push(sums);
+      }
+      for (let n = 0; n < out.exported[0].length; n++) out.shown.push(await sumOf(await reel.frame((n * 1e6) / 25, { edit: edits[0], maxWidth: width, maxHeight: height })));
+      engine.close();
+      return out;
+    }, names, [edit, without]);
+    const [zoomed, plain] = r.exported;
+    assert.deepEqual([zoomed.length, plain.length], [r.shown.length, r.shown.length], what);
+    const isNear = (n) => viewAt(zooms, (n * S) / 25).width < 1;
+    const isJoint = (n) => edit.parts.some(({ enter }) => enter) && n > 24 && n < 35; // both ways round their sums a little differently there
+    const unlike = zoomed.flatMap((sum, n) => (sum === r.shown[n] || isJoint(n) ? [] : [n]));
+    const changed = zoomed.flatMap((sum, n) => (sum === plain[n] ? [n] : []));
+    if (process.env.LOOK) console.log(`${what}: ${zoomed.length} frames, unlike what is shown ${unlike}, the same without the zooms ${changed}`);
+    assert.deepEqual(unlike, [], `${what}: unlike what is shown`);
+    assert.deepEqual(zoomed.flatMap((sum, n) => (!isNear(n) && sum !== plain[n] ? [n] : [])), [], `${what}: changed outside of the zooms`);
+    assert.ok(zoomed.filter((sum, n) => isNear(n) && sum !== plain[n]).length > 30, what);
+  }
 });

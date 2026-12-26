@@ -193,6 +193,19 @@ for (const name of ['instantiate', 'instantiateStreaming']) {
   };
 }
 
+// `pictures`, for as long as the worker lives: the page is sent each picture that goes to the browser's encoder, as
+// `{ fault: 'encoded' }`.
+if (typeof VideoEncoder !== 'undefined') {
+  const { encode } = VideoEncoder.prototype;
+  VideoEncoder.prototype.encode = function (picture, options) {
+    if (armed.has('pictures')) {
+      const copy = picture.clone();
+      postMessage({ fault: 'encoded', picture: copy }, [copy]);
+    }
+    return encode.call(this, picture, options);
+  };
+}
+
 // `gif`, for as long as the worker lives: the page is sent each picture that is written into a GIF, as `{ fault: 'written' }`.
 const { openGif } = Ffmpeg.prototype;
 Ffmpeg.prototype.openGif = function (output, size) {

@@ -248,12 +248,33 @@ is a cut. The first part cannot have one.
   shows an older one, or none, and the sound goes on; an export waits for each. On compatible 8-bit limited-range H.264/HEVC video with at most 60% touched, only the `over` spans are re-encoded and untouched GOPs copy verbatim (`plan.copy` has `possible: true, patch: true`); otherwise it is not a copy (`plan` says `over` or `too-much`).
 - `overBox(box, { width, height })` from `ffmpeg-web/edit.js` says which pixels of the result it covers.
 
+**Zooms**: `zooms` in an edit is a list of times at which the picture is seen from nearer by, as of a button that is clicked in the
+film of a screen:
+
+| Field | Values |
+| --- | --- |
+| `fromUs`, `untilUs` | from when until when, in the time of the edited video; getting there and back again lies within it |
+| `x`, `y`, `width` | the piece of the result that is then as large as all of it: where it begins, from the left and from the top, and how wide it is, in shares of the result. `width` is 0.25 (four times as large) to 1. It is as high in shares as it is wide, so that it has the shape of the result |
+| `easeUs` | how long it takes to get there, and as long again to get back: 600,000 as without it, never more than a third of the zoom. With 0 it is there at once |
+
+- **It looks even**: it sets out and arrives slowly, and from picture to picture it grows by so many times, not by so many pixels. Where one
+  ends as the next one begins (less than 1 ms apart), the picture goes straight from piece to piece, and all of it is not seen
+  in between. Two at the same time are a `bad-edit`; a piece that reaches beyond an edge is moved in, and one that is too small is made larger.
+- **It comes last**: the picture is cut out, turned and tilted by then, has its bars or the blurred picture behind it, and may be in the middle of
+  a transition. A picture in the picture and the images of an export (`overlays`) are not part of it and stay as they are.
+- **The pixels come from the file**, not from the smaller result: a film of 3840x2160, seen twice as large in 1920x1080, is as sharp as
+  without a zoom.
+- `frame`, `play`, `thumbnails` and `export` show it, a GIF too. It is never a copy (`plan` says `changed`). `turned` and `flipped` take the
+  pieces along.
+- `viewAt(zooms, atUs)` from `ffmpeg-web` says what is seen at that time, as `{ x, y, width }`: by the very numbers of the pictures,
+  for what a page draws beside them.
+
 **Errors** are `EngineError`s with a `reason`: `cancelled`, `closed` (the file or the engine), `busy` (an export is
 not done yet), `not-a-video`, `no-decoder`, `no-picture` (the file has none, or none that is whole), `no-sound` (likewise), `bad-edit`,
 `no-space`, `file-gone`, `incomplete` (see below), `out-of-memory`, `failed`. An edit with a field, a number or a type that is not in the
 tables is a `bad-edit`; nothing is guessed.
 
-**A GIF** shows everything an MP4 of the edit would, transitions and pictures in the picture too, without the sound (`sounds` may be given and are left out), and begins
+**A GIF** shows everything an MP4 of the edit would, transitions, pictures in the picture and zooms too, without the sound (`sounds` may be given and are left out), and begins
 anew for ever. `longSide` is that of the picture, 16 to 1080, 480 where it is left out; none gets larger than the edited video. `fps` is 1 to 50, or
 12. `shortSide`, `videoBitRate` and `copy` belong to an MP4 and are a `bad-edit` here, as `longSide` and `fps` are there; `FORMATS` in
 `ffmpeg-web` lists what this engine can make. `encodedBy` is always `ffmpeg` and `copied` false. How large a GIF gets depends on what

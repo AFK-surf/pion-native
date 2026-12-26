@@ -4,7 +4,7 @@
 import { cardFor, Painter } from './card.js';
 import { STEP } from './ffmpeg.js';
 import { browserError, Decoder } from './codecs.js';
-import { colourFilter, fadedTo, fading, fitInside, outputRate, shapeFilters, uprightSize, videoFilters } from './edit.js';
+import { colourFilter, fadedTo, fading, fitInside, outputRate, shapeFilters, uprightSize, videoFilters, viewsOf } from './edit.js';
 import { Bell, breathe, inputsOf, packed, pictureOf, push } from './transcode.js';
 
 const REST_MS = 1000; // after the last picture somebody has stopped looking for one, and the browser's decoder is let go
@@ -82,13 +82,14 @@ export class Preview {
   async make(what) {
     const { edit: all, size, shown: { number, part, us }, near = false, signal } = what;
     const { ff, job, stream, like } = this;
+    const view = viewsOf(all, size)(number);
     const painter = this.painter;
     if (!painter) this.resetCursor();
     if (painter) {
       const draw = async () => {
         while (painter.card.isBusy) await painter.card.ready(); // others may have waited for it too
         signal?.throwIfAborted();
-        return this.drawn(() => painter.paint(all, part, size, fadedTo(all, size, number), { fine: !near }), what);
+        return this.drawn(() => painter.paint(all, part, size, fadedTo(all, size, number), { fine: !near, view }), what);
       };
       const c = this.cursor;
       const nextTs = c === null ? -Infinity : c.queued.length > 0 ? c.queued[0].timestamp : (c.eof ? Infinity : -Infinity);
@@ -111,7 +112,7 @@ export class Preview {
       this.kept = { us };
       return draw();
     }
-    const shape = shapeFilters(stream, all, part, size);
+    const shape = shapeFilters(stream, all, part, size, undefined, view);
     const colours = colourFilter(part);
     const plain = colours === null && !fading(all);
     const key = JSON.stringify([us, near, size, shape]);

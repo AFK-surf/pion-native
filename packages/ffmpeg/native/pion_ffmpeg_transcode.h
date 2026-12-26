@@ -234,11 +234,7 @@ typedef struct transcode {
     volatile uint64_t quit, stopped, closed;
     int drained; // all that an address gave before `stop` is encoded
     int running;
-#if defined(_WIN32)
-    HANDLE threads_at[2];
-#else
-    pthread_t threads_at[2];
-#endif
+    pion_ffmpeg_thread_t threads_at[2];
 } transcode_t;
 
 #if defined(PION_FFMPEG_TESTING)
@@ -2219,12 +2215,7 @@ static void tc_join(transcode_t *t) {
     pion_ffmpeg_cond_broadcast(&t->cond);
     pion_ffmpeg_unlock(&t->lock);
     for (; t->running > 0; t->running--) {
-#if defined(_WIN32)
-        WaitForSingleObject(t->threads_at[t->running - 1], INFINITE);
-        CloseHandle(t->threads_at[t->running - 1]);
-#else
-        pthread_join(t->threads_at[t->running - 1], NULL);
-#endif
+        pion_ffmpeg_thread_join(t->threads_at[t->running - 1]);
     }
     for (; t->n > 0; t->n--, t->first = (t->first + 1) % TC_BLOCKS) {
         av_frame_free(&t->items[t->first].frame);
@@ -3554,37 +3545,18 @@ static void free_thread(transcode_t *t) {
 #endif
 }
 
-// `at` NULL: nobody waits for its end.
-#if defined(_WIN32)
-static DWORD WINAPI read_main(void *arg) { return read_thread(arg), 0; }
-static DWORD WINAPI filter_main(void *arg) { return filter_thread(arg), 0; }
-static DWORD WINAPI free_main(void *arg) { return free_thread(arg), 0; }
-static int start_thread(HANDLE *at, LPTHREAD_START_ROUTINE run, transcode_t *t) {
-    HANDLE h = CreateThread(NULL, 0, run, t, 0, NULL);
-    if (at != NULL) {
-        *at = h;
-    } else if (h != NULL) {
-        CloseHandle(h);
-    }
-    return h != NULL;
+static PION_FFMPEG_THREAD(read_main) {
+    read_thread(arg);
+    return 0;
 }
-#else
-static void *read_main(void *arg) { return read_thread(arg), NULL; }
-static void *filter_main(void *arg) { return filter_thread(arg), NULL; }
-static void *free_main(void *arg) { return free_thread(arg), NULL; }
-static int start_thread(pthread_t *at, void *(*run)(void *), transcode_t *t) {
-    pthread_attr_t a;
-    pthread_t own;
-    if (pthread_attr_init(&a) != 0) {
-        return 0;
-    }
-    int ok = pthread_attr_setstacksize(&a, 2 << 20) == 0 && // some systems give 128 KiB
-             (at != NULL || pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED) == 0) &&
-             pthread_create(at != NULL ? at : &own, &a, run, t) == 0;
-    pthread_attr_destroy(&a);
-    return ok;
+static PION_FFMPEG_THREAD(filter_main) {
+    filter_thread(arg);
+    return 0;
 }
-#endif
+static PION_FFMPEG_THREAD(free_main) {
+    free_thread(arg);
+    return 0;
+}
 
 static int32_t transcode_start(transcode_t *t, int n_files) {
     AVFilterInOut *outs = NULL;
@@ -3610,9 +3582,9 @@ static int32_t transcode_start(transcode_t *t, int n_files) {
     }
     st = st == 0 ? seek_sources(t) : st;
     count_copies(t);
-    if (st == 0 && start_thread(&t->threads_at[0], read_main, t)) {
+    if (st == 0 && pion_ffmpeg_thread_start(&t->threads_at[0], read_main, t)) {
         t->running = 1;
-        t->running += start_thread(&t->threads_at[1], filter_main, t);
+        t->running += pion_ffmpeg_thread_start(&t->threads_at[1], filter_main, t);
     }
     return st != 0 ? st : t->running == 2 ? 0 : AVERROR(EAGAIN);
 }
@@ -4055,7 +4027,7 @@ int32_t pion_ffmpeg_transcode_close(int64_t h) {
 #if defined(PION_FFMPEG_TESTING)
         __atomic_add_fetch(&g_tc_left, 1, __ATOMIC_RELEASE);
 #endif
-        if (start_thread(NULL, free_main, t)) {
+        if (pion_ffmpeg_thread_start(NULL, free_main, t)) {
             return rc;
         }
         free_thread(t);

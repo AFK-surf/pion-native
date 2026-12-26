@@ -2524,13 +2524,14 @@ typedef struct reader {
     int64_t last_skipped_pts;
     int64_t last_skipped_dur;
 
-    int may_be_late; // the caller of this call takes a `late_t`
     int want_w, want_h, want_rate, want_channels, want_float, threads, upright, to_sdr, hardware, deep;
     int by_command; // opens an MPEG-TS as the `ffmpeg` command does, which looks for the streams of every programme
     int uncut; // the decoders leave the edge that the codec wants cut off to the caller
 
     struct SwsContext *sws;
     apart_t apart; // before `sws`
+    AVBufferPool *blocks; // memory for what `sws` makes (`scale_picture`)
+    size_t block;         // the size of each
     rgba_t *rgba; // in its place, for all that `rgba_can`; one of the two is NULL
     int64_t rgba_made; // counts the changes of `rgba` and `sws`: one lent to a `late_t` comes back only if there was none
     int sws_src_w, sws_src_h, sws_w, sws_h, sws_full;
@@ -2711,6 +2712,7 @@ static void reader_free(reader_t *r) {
     tone_drop(&r->tone);
     sws_freeContext(r->sws);
     apart_free(&r->apart);
+    av_buffer_pool_uninit(&r->blocks); // a picture that the caller still has keeps its own
     rgba_free(&r->rgba);
     free(r);
 }
@@ -4391,13 +4393,14 @@ static void turn_picture(const uint8_t *from, int w, int h, turn_t turn, uint8_t
     }
 }
 
-// A decoded picture that `pion_ffmpeg_reader_picture` makes RGBA, right into the memory of the caller. It has all it needs
-// for that, so another thread may go on with the reader meanwhile.
+// A picture or a block of sound on its way right into the memory of the caller. It has all it needs for that, so another
+// thread may go on with the reader or the graph meanwhile, or close it.
 typedef struct {
-    AVFrame *frame;
-    rgba_t *rgba; // lent by the reader
+    AVFrame *frame; // sound or RGBA; with `rgba` a picture as it was decoded
+    rgba_t *rgba;   // lent by the reader
     turn_t turn;
-    int64_t owner; // its handle
+    int64_t size;  // of what the caller gets
+    int64_t owner; // the handle of the reader
     int64_t made;
 } late_t;
 
@@ -4409,18 +4412,86 @@ static void late_free(late_t *l) {
     }
 }
 
-// NULL without memory: then the picture goes the other way.
-static late_t *late_new(reader_t *r) {
+static late_t *late_new(int64_t size) {
     late_t *l = calloc(1, sizeof(*l));
-    if (l == NULL || (l->frame = av_frame_clone(r->frame)) == NULL) {
+    AVFrame *frame = l == NULL ? NULL : av_frame_alloc();
+    if (frame == NULL) {
         free(l);
         return NULL;
     }
-    l->rgba = r->rgba;
-    l->turn = r->turn;
-    l->made = r->rgba_made;
-    r->rgba = NULL;
+    l->frame = frame;
+    l->size = size;
     return l;
+}
+
+static int is_turned(turn_t turn) {
+    return turn.swap || turn.flip_x || turn.flip_y;
+}
+
+static int late_give(const late_t *l, uint8_t *to, int64_t len) {
+    const AVFrame *f = l->frame;
+    if (to == NULL || len != l->size) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    ask_for_large_pages(to, (size_t)len);
+    if (l->rgba != NULL) {
+        return rgba_convert(l->rgba, (const uint8_t *const *)f->data, f->linesize, f->height, l->turn, to);
+    }
+    int deep = f->format == AV_PIX_FMT_RGBA64, row = f->width * pixel_of(deep);
+    if (row == 0) {
+        memcpy(to, f->data[0], (size_t)len);
+    } else if (is_turned(l->turn)) {
+        turn_picture(f->data[0], f->width, f->height, l->turn, to, deep);
+    } else {
+        av_image_copy_plane(to, row, f->data[0], f->linesize[0], row, f->height);
+    }
+    return 0;
+}
+
+const uint8_t *pion_ffmpeg_late_bytes(const uint8_t *late) {
+    const late_t *l = (const late_t *)late;
+    if (l == NULL || l->rgba != NULL || is_turned(l->turn) || l->size > (int64_t)RGBA_KEPT) {
+        return NULL;
+    }
+    int has_gaps = l->frame->height > 1 && (int64_t)l->frame->linesize[0] * l->frame->height != l->size;
+    return has_gaps ? NULL : l->frame->data[0];
+}
+
+// Has swscale make RGBA of the picture. The memory for it stays with the reader, for the next picture: the system clears each
+// block that it gives, page by page, which may cost more than all that is done with the picture.
+static int32_t scale_picture(reader_t *r, AVFrame *to) {
+    int wide = r->sws_out == AV_PIX_FMT_RGBA64, row = r->sws_w * pixel_of(wide);
+    size_t block = (size_t)row * (size_t)r->sws_h + 64u; // swscale's SIMD may write a little past a row
+    if (r->blocks == NULL || r->block != block) {
+        av_buffer_pool_uninit(&r->blocks);
+        r->blocks = av_buffer_pool_init(block, NULL);
+        r->block = block;
+    }
+    to->buf[0] = r->blocks == NULL ? NULL : av_buffer_pool_get(r->blocks);
+    if (to->buf[0] == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    to->width = r->sws_w;
+    to->height = r->sws_h;
+    to->format = rgba_of(r->deep);
+    to->data[0] = to->buf[0]->data;
+    to->linesize[0] = r->sws_w * pixel_of(r->deep);
+    uint8_t *planes[4] = {to->data[0], NULL, NULL, NULL};
+    int strides[4] = {row, 0, 0, 0};
+    int rc = apart_scale(&r->apart, r->sws, (const uint8_t *const *)r->frame->data, r->frame->linesize, r->frame->height,
+                         planes, strides);
+    if (rc != r->sws_h) {
+        return status_of(rc < 0 ? rc : AVERROR_EXTERNAL);
+    }
+    int64_t n = (int64_t)r->sws_w * r->sws_h;
+    if (wide) {
+        int scaled = r->sws_w != r->sws_src_w || r->sws_h != r->sws_src_h;
+        stretch(to->data[0], n, white_of(r->sws_format, r->sws_full, scaled), opaque_of(r->sws_format, scaled));
+    }
+    if (r->to_sdr && is_hdr(transfer_of(r))) {
+        to_sdr(r->tone, to->data[0], n, r->deep);
+    }
+    return 0;
 }
 
 static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, int64_t *info) {
@@ -4437,53 +4508,19 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
     info[2] = dur;
     info[3] = r->turn.swap ? r->sws_h : r->sws_w;
     info[4] = r->turn.swap ? r->sws_w : r->sws_h;
-    late_t *late = r->may_be_late && r->rgba != NULL ? late_new(r) : NULL;
-    if (late != NULL) {
-        *out = (uint8_t *)late;
-        info[5] = 1;
-        return size;
-    }
-    int row = r->sws_w * pixel_of(r->sws_out == AV_PIX_FMT_RGBA64);
-    uint8_t *rgba = malloc((size_t)row * (size_t)r->sws_h + 64u); // swscale's SIMD may write a little past a row
-    if (rgba == NULL) {
+    late_t *l = late_new(size);
+    if (l == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
-    const uint8_t *const *data = (const uint8_t *const *)r->frame->data;
-    int rc;
-    if (r->rgba != NULL) {
-        rc = rgba_convert(r->rgba, data, r->frame->linesize, r->frame->height, r->turn, rgba);
-    } else {
-        uint8_t *planes[4] = {rgba, NULL, NULL, NULL};
-        int strides[4] = {row, 0, 0, 0};
-        rc = apart_scale(&r->apart, r->sws, data, r->frame->linesize, r->frame->height, planes, strides);
-        rc = rc < 0 ? rc : rc == r->sws_h ? 0 : AVERROR_EXTERNAL;
+    st = r->sws != NULL ? scale_picture(r, l->frame) : status_of(av_frame_ref(l->frame, r->frame));
+    if (st != 0) {
+        late_free(l);
+        return st;
     }
-    if (rc < 0) {
-        free(rgba);
-        return status_of(rc);
-    }
-    if (r->sws_out == AV_PIX_FMT_RGBA64) {
-        int scaled = r->sws_w != r->sws_src_w || r->sws_h != r->sws_src_h;
-        stretch(rgba, (int64_t)r->sws_w * r->sws_h, white_of(r->sws_format, r->sws_full, scaled), opaque_of(r->sws_format, scaled));
-    }
-    if (r->rgba == NULL && r->to_sdr && is_hdr(transfer_of(r))) {
-        to_sdr(r->tone, rgba, (int64_t)r->sws_w * r->sws_h, r->deep);
-    }
-    if (r->sws_out == AV_PIX_FMT_RGBA64 && !r->deep) {
-        uint8_t *half = realloc(rgba, (size_t)size);
-        rgba = half == NULL ? rgba : half;
-    }
-    if (r->rgba == NULL && (r->turn.swap || r->turn.flip_x || r->turn.flip_y)) {
-        uint8_t *turned = malloc((size_t)size);
-        if (turned == NULL) {
-            free(rgba);
-            return PION_FFMPEG_E_NOMEM;
-        }
-        turn_picture(rgba, r->sws_w, r->sws_h, r->turn, turned, r->deep);
-        free(rgba);
-        rgba = turned;
-    }
-    *out = rgba;
+    FFSWAP(rgba_t *, l->rgba, r->rgba);
+    l->turn = r->turn;
+    l->made = r->rgba_made;
+    *out = (uint8_t *)l;
     return size;
 }
 
@@ -4856,7 +4893,7 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
     }
 }
 
-static int64_t reader_next_as(int64_t h, uint8_t **out, int64_t *info, int may_be_late) {
+int64_t pion_ffmpeg_reader_next_late(int64_t h, uint8_t **out, int64_t *info) {
     if (out == NULL || info == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
     }
@@ -4868,10 +4905,9 @@ static int64_t reader_next_as(int64_t h, uint8_t **out, int64_t *info, int may_b
     }
     reader_t *r = s->obj;
     NET_ENTER(r);
-    r->may_be_late = may_be_late;
     int64_t n = reader_next(r, out, info);
-    if (n > 0 && info[0] == PION_FFMPEG_KIND_VIDEO && info[5] == 1) {
-        ((late_t *)(void *)*out)->owner = h;
+    if (n > 0 && info[0] == PION_FFMPEG_KIND_VIDEO) {
+        ((late_t *)*out)->owner = h;
     }
     NET_LOOK(r);
     n = NET_LEAVE(r, n);
@@ -4879,27 +4915,15 @@ static int64_t reader_next_as(int64_t h, uint8_t **out, int64_t *info, int may_b
     return n;
 }
 
-int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info) {
-    return reader_next_as(h, out, info, 0);
-}
-
-int64_t pion_ffmpeg_reader_next_late(int64_t h, uint8_t **out, int64_t *info) {
-    return reader_next_as(h, out, info, 1);
-}
-
 int32_t pion_ffmpeg_reader_picture(int64_t h, uint8_t *picture, uint8_t *to, int64_t len) {
     late_t *l = (late_t *)picture;
     if (l == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
     }
-    int rc = PION_FFMPEG_E_BAD_ARG;
-    if (to != NULL && len == (int64_t)l->rgba->w * l->rgba->h * 4) {
-        ask_for_large_pages(to, (size_t)len);
-        const uint8_t *const *data = (const uint8_t *const *)l->frame->data;
-        rc = rgba_convert(l->rgba, data, l->frame->linesize, l->frame->height, l->turn, to);
-    }
+    int rc = late_give(l, to, len);
     av_frame_free(&l->frame); // the decoder may use its memory again
-    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    // Only a converter goes back to the reader. Without one nobody waits here for another thread that reads on.
+    pion_ffmpeg_slot_t *s = l->rgba == NULL ? NULL : acquire(h, PION_FFMPEG_SLOT_READER);
     if (s != NULL) {
         reader_t *r = s->obj;
         if (l->owner == h && r->rgba_made == l->made && r->rgba == NULL && r->sws == NULL) {
@@ -4909,6 +4933,25 @@ int32_t pion_ffmpeg_reader_picture(int64_t h, uint8_t *picture, uint8_t *to, int
     }
     late_free(l);
     return status_of(rc);
+}
+
+// What is on its way in `*out`, `n` bytes, into a block of its own.
+static int64_t late_now(int64_t h, uint8_t **out, int64_t n) {
+    uint8_t *late = *out;
+    *out = malloc((size_t)n);
+    int32_t st = pion_ffmpeg_reader_picture(h, late, *out, n);
+    if (*out != NULL && st == 0) {
+        return n;
+    }
+    st = *out == NULL ? PION_FFMPEG_E_NOMEM : st;
+    free(*out);
+    *out = NULL;
+    return st;
+}
+
+int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info) {
+    int64_t n = pion_ffmpeg_reader_next_late(h, out, info);
+    return n > 0 && info[0] == PION_FFMPEG_KIND_VIDEO ? late_now(h, out, n) : n;
 }
 
 int32_t pion_ffmpeg_reader_hardware(int64_t h) {
@@ -9119,6 +9162,8 @@ typedef struct filter_input {
     int over;        // ended by the caller, or the graph takes no more
     int64_t clear_us; // when the subtitle given last is over; UNKNOWN = nothing to clear
     int lasts;       // that subtitle has no end
+    AVBufferPool *pool; // of its pictures (`picture_memory`)
+    int row;            // bytes from one row of them to the next
 } filter_input_t;
 
 // A frame that came out and was not taken yet.
@@ -9192,6 +9237,9 @@ static void filter_free(filter_t *f) {
         }
         avfilter_graph_free(&f->graph);
         av_frame_free(&f->frame);
+        for (int i = 0; i < f->n; i++) {
+            av_buffer_pool_uninit(&f->in[i].pool); // a picture that the caller still has keeps it
+        }
         av_dict_free(&f->notes);
         lost_free(f->lost);
         free(f);
@@ -9628,6 +9676,28 @@ static void refresh(filter_t *f) {
     }
 }
 
+// Memory for the picture that `frame` describes. The system clears each block it gives, page by page, which costs more than
+// many a filter does; so the graph gives a block back to the input, never to the system. As between FFmpeg's own filters, the
+// input has as many as the graph once held at a time, until it is closed. The first one is as FFmpeg makes it, and tells how
+// large the others are and how far apart their rows lie.
+static int picture_memory(filter_input_t *in, AVFrame *frame) {
+    if (in->pool == NULL) {
+        int rc = av_frame_get_buffer(frame, 0);
+        if (rc >= 0) {
+            in->row = frame->linesize[0];
+            in->pool = av_buffer_pool_init(frame->buf[0]->size, NULL); // without memory for it the next one is a first one too
+        }
+        return rc;
+    }
+    frame->buf[0] = av_buffer_pool_get(in->pool);
+    if (frame->buf[0] == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    frame->data[0] = frame->buf[0]->data;
+    frame->linesize[0] = in->row;
+    return 0;
+}
+
 // Gives `n` pictures (1) or samples to the graph.
 static int32_t filter_send(filter_t *f, filter_input_t *in, const uint8_t *data, int n, int64_t pts_us) {
     AVFrame *frame = f->frame;
@@ -9659,7 +9729,7 @@ static int32_t filter_send(filter_t *f, filter_input_t *in, const uint8_t *data,
         frame->nb_samples = n;
         av_channel_layout_default(&frame->ch_layout, in->channels);
     }
-    rc = av_frame_get_buffer(frame, 0);
+    rc = video ? picture_memory(in, frame) : av_frame_get_buffer(frame, 0);
     if (rc >= 0) {
         if (video) {
             int row = in->w * pixel_of(in->deep);
@@ -9761,7 +9831,7 @@ static int needed_input(const filter_t *f, uint64_t feeds) {
     return best;
 }
 
-// Copies the picture or block in `frame` out.
+// Tells of the picture or block in `frame`, and hands it over as it is.
 static int64_t give_filtered(const filter_t *f, filter_output_t *o, AVFrame *frame, uint8_t **out, int64_t *info) {
     AVRational tb = av_buffersink_get_time_base(o->sink);
     int64_t size = 0;
@@ -9796,16 +9866,12 @@ static int64_t give_filtered(const filter_t *f, filter_output_t *o, AVFrame *fra
     if (size > INT32_MAX) {
         return PION_FFMPEG_E_LIMIT;
     }
-    *out = malloc((size_t)size);
-    if (*out == NULL) {
+    late_t *l = late_new(size);
+    if (l == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
-    if (o->kind == PION_FFMPEG_KIND_VIDEO) {
-        int row = frame->width * pixel_of(f->deep);
-        av_image_copy_plane(*out, row, frame->data[0], frame->linesize[0], row, frame->height);
-    } else {
-        memcpy(*out, frame->data[0], (size_t)size);
-    }
+    av_frame_move_ref(l->frame, frame);
+    *out = (uint8_t *)l;
     o->next_us = clamp_us(info[1] + info[2]);
     return size;
 }
@@ -10044,7 +10110,7 @@ static int64_t next_of_one(filter_t *f, uint8_t **out, int64_t *info) {
     return n;
 }
 
-int64_t pion_ffmpeg_filter_next_of(int64_t h, int32_t index, uint8_t **out, int64_t *info) {
+int64_t pion_ffmpeg_filter_next_late(int64_t h, int32_t index, uint8_t **out, int64_t *info) {
     if (out == NULL || info == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
     }
@@ -10063,6 +10129,11 @@ int64_t pion_ffmpeg_filter_next_of(int64_t h, int32_t index, uint8_t **out, int6
     }
     release(s);
     return n;
+}
+
+int64_t pion_ffmpeg_filter_next_of(int64_t h, int32_t index, uint8_t **out, int64_t *info) {
+    int64_t n = pion_ffmpeg_filter_next_late(h, index, out, info);
+    return n > 0 ? late_now(0, out, n) : n;
 }
 
 int32_t pion_ffmpeg_filter_close_output(int64_t h, int32_t index) {

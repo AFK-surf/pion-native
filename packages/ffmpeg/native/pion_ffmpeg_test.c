@@ -37,6 +37,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -3150,6 +3153,154 @@ static void test_filter_model(void) {
     CHECK(remove(path) == 0);
 }
 
+// The picture `i`, `w` wide, each row of which has a colour of its own.
+static void check_late(const uint8_t *got, int w, int i, int flips) {
+    for (int k = 0; k < w * H * 4; k++) {
+        int y = k / (w * 4);
+        EQ(got[k], i * 16 + (flips ? H - 1 - y : y));
+    }
+}
+
+// What comes out stays FFmpeg's until it is copied, once, also after the filter was closed. The memory of a picture that was
+// sent is used again, but not while the graph or the caller still has it: `concat` gives all of them once more at the end.
+static void test_filter_late(void) {
+    enum { N = 12, WIDE = 32 };
+    static uint8_t rgba[WIDE * H * 4], got[WIDE * H * 4 + 1];
+    static const struct {
+        const char *graph;
+        int width, gaps, flips; // gaps: the rows of what comes out do not lie one behind the other
+    } cases[] = {{"split[a][b];[a][b]concat", WIDE, 0, 0},
+                 {"split[a][b];[a][b]concat,copy", 21, 1, 0}, // FFmpeg makes room for up to 64 pixels at a time
+                 {"split[a][b];[a][b]concat,vflip", WIDE, 1, 1}}; // the last row lies first
+    int64_t info[9];
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const int w = cases[c].width, size = w * H * 4;
+        const int64_t one[] = {1, 1, 0, 0, PION_FFMPEG_KIND_VIDEO, w, H, FPS, 1, 0, 0, 0};
+        int64_t f = graph(cases[c].graph, NAMES("in"), one);
+        CHECK(f > 0);
+        uint8_t *late[2 * N] = {NULL};
+        for (int i = 0; i < N; i++) {
+            for (int y = 0; y < H; y++) {
+                memset(rgba + y * w * 4, i * 16 + y, (size_t)w * 4);
+            }
+            EQ(pion_ffmpeg_filter_video(f, 0, rgba, size, w, H, PION_FFMPEG_UNKNOWN), 1);
+        }
+        EQ(pion_ffmpeg_filter_end(f, 0), 0);
+        for (int i = 0; i < 2 * N; i++) {
+            EQ(pion_ffmpeg_filter_next_late(f, 0, &late[i], info), size);
+            EQ(info[1], i * 40000);
+            EQ(info[3], w);
+        }
+        EQ(pion_ffmpeg_filter_close(f), 0);
+        for (int i = 2 * N - 1; i >= 0; i--) {
+            const uint8_t *bytes = pion_ffmpeg_late_bytes(late[i]);
+            EQ(bytes == NULL, cases[c].gaps);
+            if (bytes != NULL) {
+                check_late(bytes, w, i % N, cases[c].flips);
+            }
+            memset(got, 255, sizeof(got));
+            EQ(pion_ffmpeg_reader_picture(0, late[i], got, size), 0);
+            check_late(got, w, i % N, cases[c].flips);
+            EQ(got[size], 255);
+        }
+    }
+    uint8_t *late = NULL;
+    for (int h = 1024; h <= 1025; h++) { // 16 MiB, and one row more
+        static const int64_t one[] = {1, 1, 0, 0, PION_FFMPEG_KIND_VIDEO, WIDE, H, FPS, 1, 0, 0, 0};
+        int64_t f = graph(h == 1024 ? "pad=4096:1024" : "pad=4096:1025", NAMES("in"), one);
+        CHECK(f > 0);
+        EQ(pion_ffmpeg_filter_video(f, 0, rgba, sizeof(rgba), WIDE, H, PION_FFMPEG_UNKNOWN), 1);
+        EQ(pion_ffmpeg_filter_next_late(f, 0, &late, info), (int64_t)4096 * h * 4);
+        EQ(pion_ffmpeg_late_bytes(late) == NULL, h == 1025);
+        EQ(pion_ffmpeg_reader_picture(0, late, NULL, 0), PION_FFMPEG_E_BAD_ARG);
+        EQ(pion_ffmpeg_filter_close(f), 0);
+    }
+    // Sound, and calls that are refused: the frame is freed all the same.
+    static const int64_t audio[] = {1, 1, 0, 0, PION_FFMPEG_KIND_AUDIO, 0, 0, 0, 0, RATE, 2, 0};
+    static int16_t pcm[480 * 2];
+    int64_t f = graph("anull", NAMES("in"), audio);
+    CHECK(f > 0);
+    for (int i = 0; i < 4; i++) {
+        sound(pcm, i * 480, 480);
+        EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)pcm, sizeof(pcm), 0, RATE, 2, PION_FFMPEG_UNKNOWN), 1);
+        EQ(pion_ffmpeg_filter_next_late(f, 0, &late, info), (int64_t)sizeof(pcm));
+        const uint8_t *bytes = pion_ffmpeg_late_bytes(late);
+        CHECK(bytes != NULL && memcmp(bytes, pcm, sizeof(pcm)) == 0);
+        memset(got, 0, sizeof(pcm));
+        EQ(pion_ffmpeg_reader_picture(0, late, i == 1 ? NULL : got, (int64_t)sizeof(pcm) - (i == 2)),
+           i == 1 || i == 2 ? PION_FFMPEG_E_BAD_ARG : 0);
+        CHECK((memcmp(got, pcm, sizeof(pcm)) == 0) == (i == 0 || i == 3));
+    }
+    EQ(pion_ffmpeg_filter_next_late(f, 0, &late, info), 0);
+    CHECK(late == NULL && info[0] == -1);
+    EQ(pion_ffmpeg_filter_next_late(f, 1, &late, info), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_filter_next_late(f, 0, NULL, info), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_filter_next_late(f, 0, &late, NULL), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+    EQ(pion_ffmpeg_filter_next_late(f, 0, &late, info), PION_FFMPEG_E_BAD_HANDLE);
+    CHECK(pion_ffmpeg_late_bytes(NULL) == NULL);
+    EQ(pion_ffmpeg_reader_picture(0, NULL, got, 4), PION_FFMPEG_E_BAD_ARG);
+}
+
+// The memory of a picture that swscale makes, or that goes through a filter, is not new: the system clears each page of that
+// when it is first written to, which takes longer than many a filter. Linux counts those pages, of 4 KiB once it gives none of
+// 2 MiB.
+static void test_late_pages(void) {
+#if defined(__linux__)
+    EQ(prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0), 0);
+#if defined(__GLIBC__)
+    mallopt(M_MMAP_THRESHOLD, 128 << 10); // else what it keeps depends on the largest block that anybody has freed so far
+#endif
+    enum { PW = 640, PH = 512, AT_ONCE = 4, ROUNDS = 12, SIZE = PW * PH * 4 };
+    static const int64_t one[] = {1, 1, 0, 0, PION_FFMPEG_KIND_VIDEO, PW, PH, FPS, 1, 0, 0, 0},
+                         cfg[PION_FFMPEG_WCFG_CELLS] = {1, PW, PH, FPS, 1, 0, 1};
+    char path[512];
+    static uint8_t rgba[SIZE], got[SIZE];
+    int64_t w = writer(at(path, "pages.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0"), cfg), info[9];
+    CHECK(w > 0);
+    for (int round = 0; round < ROUNDS; round++) {
+        memset(rgba, round, SIZE);
+        for (int i = 0; i < AT_ONCE; i++) {
+            EQ(pion_ffmpeg_writer_video(w, rgba, SIZE, -1), 1);
+        }
+    }
+    CHECK(pion_ffmpeg_writer_finish(w) == 0 && pion_ffmpeg_writer_close(w) == 0);
+    for (int filters = 0; filters < 2; filters++) {
+        int64_t h = filters ? graph("negate", NAMES("in"), one) : reader(path, 1, 0);
+        CHECK(h > 0);
+        struct rusage before = {0}, after;
+        for (int round = 0; round < ROUNDS; round++) {
+            if (round == 2) {
+                EQ(getrusage(RUSAGE_SELF, &before), 0);
+            }
+            uint8_t *late[AT_ONCE];
+            memset(rgba, round, SIZE);
+            for (int i = 0; i < AT_ONCE && filters; i++) {
+                EQ(pion_ffmpeg_filter_video(h, 0, rgba, SIZE, PW, PH, PION_FFMPEG_UNKNOWN), 1);
+            }
+            for (int i = 0; i < AT_ONCE; i++) {
+                EQ(filters ? pion_ffmpeg_filter_next_late(h, 0, &late[i], info) : pion_ffmpeg_reader_next_late(h, &late[i], info),
+                   SIZE);
+            }
+            for (int i = 0; i < AT_ONCE; i++) {
+                EQ(pion_ffmpeg_reader_picture(filters ? 0 : h, late[i], got, SIZE), 0);
+                CHECK(got[0] == (filters ? 255 - round : round) && got[SIZE - 2] == got[0]);
+            }
+        }
+        EQ(getrusage(RUSAGE_SELF, &after), 0);
+        EQ(filters ? pion_ffmpeg_filter_close(h) : pion_ffmpeg_reader_close(h), 0);
+        long pages = after.ru_minflt - before.ru_minflt, each = SIZE / sysconf(_SC_PAGESIZE);
+        if (pages > 2 * each) {
+            fprintf(stderr, "%s: %d pictures took %ld new pages, one has %ld\n", filters ? "filter" : "reader",
+                    (ROUNDS - 2) * AT_ONCE, pages, each);
+            exit(1);
+        }
+    }
+    EQ(prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0), 0);
+    EQ(unlink(path), 0);
+#endif
+}
+
 // Times far off, given or made by the graph, are refused or held within 2^60; no sum overflows (UBSan looks).
 static void test_filter_times(void) {
     static const uint8_t rgba[W * H * 4];
@@ -4282,6 +4433,59 @@ static void test_feed(void) {
     pthread_join(t, NULL); // a failed open ends the feed too
     EQ(v.over, 1);
     EQ(pion_ffmpeg_feed_close(v.feed), 0);
+}
+
+typedef struct ahead {
+    int64_t reader, end; // what its last call said
+    uint8_t *late[FRAMES];
+    int n, over;
+} ahead_t;
+
+static void *read_ahead(void *arg) {
+    ahead_t *x = arg;
+    int64_t info[9];
+    while ((x->end = pion_ffmpeg_reader_next_late(x->reader, &x->late[x->n], info)) > 0) {
+        CHECK(x->n + 1 < FRAMES);
+        __atomic_add_fetch(&x->n, 1, __ATOMIC_SEQ_CST);
+    }
+    __atomic_store_n(&x->over, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+// Pictures that swscale made can be taken while another thread waits in the reader for more of the film.
+static void test_late_meanwhile(void) {
+    char path[512];
+    static uint8_t want[W * H * 4], got[W * H * 4];
+    static const int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
+    int64_t len = 0;
+    uint8_t *data = slurp(at(path, "a.mkv"), &len);
+    server_t v;
+    pthread_t t, u;
+    server(data, len, 4096, 10000, NULL, &v);
+    v.stop = len / 2;
+    v.then = 2;
+    CHECK(pthread_create(&t, NULL, serve, &v) == 0);
+    ahead_t x = {.reader = pion_ffmpeg_reader_open_feed(v.feed, cfg)};
+    CHECK(x.reader > 0 && pthread_create(&u, NULL, read_ahead, &x) == 0);
+    int n = 0, before = 0;
+    do { // until it gets no further
+        before = n;
+        sleep_ms(20);
+        n = __atomic_load_n(&x.n, __ATOMIC_SEQ_CST);
+    } while (n == 0 || n != before);
+    for (int i = 0; i < n; i++) {
+        EQ(pion_ffmpeg_reader_picture(x.reader, x.late[i], got, sizeof(got)), 0);
+        paint(want, i);
+        CHECK(memcmp(got, want, sizeof(got)) == 0);
+    }
+    EQ(__atomic_load_n(&x.over, __ATOMIC_SEQ_CST), 0); // it waits as before
+    EQ(pion_ffmpeg_reader_close(x.reader), 0);
+    pthread_join(u, NULL);
+    pthread_join(t, NULL);
+    EQ(x.end, PION_FFMPEG_E_BAD_HANDLE);
+    EQ(x.n, n);
+    EQ(pion_ffmpeg_feed_close(v.feed), 0);
+    free(data);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -9266,6 +9470,7 @@ static const test_t TESTS[] = {
     {test_rgba_grey_film, "rgba grey film", ONE_THREAD},
     {test_rgba_tone, "rgba tone", ONE_THREAD},
     {test_rgba_late, "rgba late", ONE_THREAD},
+    {test_rgba_late_scaled, "rgba late scaled", ONE_THREAD},
     {test_rgba_late_change, "rgba late change", ONE_THREAD},
     {test_rgba_late_hdr, "rgba late hdr", ONE_THREAD},
     {test_rgba_late_turned, "rgba late turned", ONE_THREAD},
@@ -9295,6 +9500,7 @@ static const test_t TESTS[] = {
     {test_far_times, "far times", ONE_THREAD},
     {test_race, "race", 0},
     {test_feed, "feed", HEAVY},
+    {test_late_meanwhile, "late meanwhile", 0},
     {test_local_only, "local only", 0},
     {test_parts, "parts", 0},
     {test_images, "images", 0},
@@ -9311,6 +9517,8 @@ static const test_t TESTS[] = {
     {test_chinese, "chinese", 0},
     {test_missing, "missing", ONE_THREAD},
     {test_filter_model, "filter model", ONE_THREAD},
+    {test_filter_late, "filter late", 0},
+    {test_late_pages, "late pages", 0},
     {test_filter_times, "filter times", ONE_THREAD},
     {test_filter_loops, "filter loops", 0},
     {test_filter_chain, "filter chain", 0},

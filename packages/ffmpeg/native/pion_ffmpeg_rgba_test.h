@@ -788,6 +788,9 @@ static void test_rgba_grey_film(void) {
 
 #if defined(PION_FFMPEG_TESTING)
 void pion_ffmpeg_test_no_scaler(int fails);
+#else
+static void pion_ffmpeg_test_no_scaler(int fails) { (void)fails; }
+#endif
 
 // An even grey as JPEG, whose first plane is larger than those of the colours: twice as wide and tall with 0x22 (4:2:0),
 // twice as tall with 0x12 (4:4:0). Every block is two codes of one bit.
@@ -825,6 +828,7 @@ static void put_jpeg(FILE *f, int w, int h, uint8_t larger) {
     CHECK(p <= b + sizeof(b) && fwrite(b, 1, (size_t)(p - b), f) == (size_t)(p - b));
 }
 
+#if defined(PION_FFMPEG_TESTING)
 // What is lent for a picture is not taken back once the reader needed another, not even when it got none.
 static void test_rgba_late_change(void) {
     if (av_find_input_format("mjpeg") == NULL) { // a small build may leave it out
@@ -848,7 +852,6 @@ static void test_rgba_late_change(void) {
     uint8_t *late, *p, *got = malloc((size_t)size);
     CHECK(got != NULL);
     EQ(pion_ffmpeg_reader_next_late(r, &late, info), size);
-    EQ(info[5], 1);
     EQ(pion_ffmpeg_reader_next(r, &p, info), size);
     pion_ffmpeg_free(p);
     pion_ffmpeg_test_no_scaler(1);
@@ -909,12 +912,13 @@ static void put_mpeg2(AVFormatContext *out, enum AVColorTransferCharacteristic t
     av_packet_free(&pkt);
 }
 
+static const int32_t CLOCKWISE[9] = {0, 65536, 0, -65536, 0, 0, 0, 0, 1 << 30}; // to (-y, x)
+
 // Pictures of HDR and SDR in turn, made RGBA only when the reader is at the end: each keeps the tone it had. Then the same
 // of a phone that was held upright.
 static void test_rgba_late_hdr(void) {
     static const enum AVColorTransferCharacteristic kinds[] = {AVCOL_TRC_BT709, AVCOL_TRC_SMPTE2084, AVCOL_TRC_ARIB_STD_B67,
                                                                AVCOL_TRC_BT709};
-    static const int32_t clockwise[9] = {0, 65536, 0, -65536, 0, 0, 0, 0, 1 << 30}; // to (-y, x)
     enum { EACH = 3, ALL_OF_THEM = 4 * EACH, WIDTH = 64, HEIGHT = 48, BYTES = WIDTH * HEIGHT * 4 };
     char paths[2][512];
     AVFormatContext *out = NULL; // MPEG-TS: the small build of FFmpeg cannot read MPEG-2 without a container
@@ -932,7 +936,7 @@ static void test_rgba_late_hdr(void) {
     EQ(av_write_trailer(out), 0);
     CHECK(avio_closep(&out->pb) >= 0);
     avformat_free_context(out);
-    lay(paths[0], at(paths[1], "late.mov"), clockwise, SQUARE);
+    lay(paths[0], at(paths[1], "late.mov"), CLOCKWISE, SQUARE);
     uint8_t *flat[ALL_OF_THEM], *want[ALL_OF_THEM], *late[ALL_OF_THEM], *got = malloc(BYTES);
     CHECK(got != NULL);
     for (int upright = 0; upright < 2; upright++) {
@@ -940,17 +944,18 @@ static void test_rgba_late_hdr(void) {
         int64_t now = pion_ffmpeg_reader_open(paths[upright], (int64_t)strlen(paths[upright]), cfg);
         int64_t later = pion_ffmpeg_reader_open(paths[upright], (int64_t)strlen(paths[upright]), cfg);
         CHECK(now > 0 && later > 0);
+        pion_ffmpeg_test_no_scaler(1); // none goes the long way, over a picture that is turned after it was made
         for (int i = 0; i < ALL_OF_THEM; i++) {
             EQ(pion_ffmpeg_reader_next(now, &want[i], info), BYTES);
             CHECK(info[3] == (upright ? HEIGHT : WIDTH) && info[4] == (upright ? WIDTH : HEIGHT));
             EQ(pion_ffmpeg_reader_next_late(later, &late[i], info), BYTES);
             CHECK(info[3] == (upright ? HEIGHT : WIDTH) && info[4] == (upright ? WIDTH : HEIGHT));
-            EQ(info[5], 1); // none goes the long way, over a picture that is turned after it was made
             if (i >= EACH) { // the kinds do differ, but for the last, which is the first again
                 CHECK((memcmp(want[i], want[i % EACH], BYTES) == 0) == (i >= 3 * EACH));
             }
             CHECK(!upright || is_turned(want[i], flat[i], WIDTH, HEIGHT, (turn_t){1, 1, 0}));
         }
+        pion_ffmpeg_test_no_scaler(0);
         for (int i = ALL_OF_THEM - 1; i >= 0; i--) {
             EQ(pion_ffmpeg_reader_picture(later, late[i], got, BYTES), 0);
             CHECK(memcmp(got, want[i], BYTES) == 0);
@@ -1026,7 +1031,7 @@ static void test_rgba_late_turned(void) {
     CHECK(r > 0);
     for (int i = 0; i < PHOTOS; i++) {
         EQ(pion_ffmpeg_reader_next_late(r, &late[i], info), BYTES);
-        CHECK(info[5] == 1 && info[3] == (rows[i].turn.swap ? H : W) && info[4] == (rows[i].turn.swap ? W : H));
+        CHECK(info[3] == (rows[i].turn.swap ? H : W) && info[4] == (rows[i].turn.swap ? W : H));
     }
     for (int i = PHOTOS - 1; i >= 0; i--) {
         EQ(pion_ffmpeg_reader_picture(r, late[i], got, BYTES), 0);
@@ -1105,10 +1110,7 @@ static void test_rgba_late(void) {
         for (int i = 0; i < 4; i++) {
             int64_t a[9], b[9];
             EQ(pion_ffmpeg_reader_next(now, &want[i], a), size);
-            EQ(a[5], 0);
             EQ(pion_ffmpeg_reader_next_late(later, &late[i], b), size);
-            EQ(b[5], 1);
-            b[5] = 0;
             CHECK(memcmp(a, b, sizeof(a)) == 0);
             if (i != 0) { // two at a time, the newer one first
                 EQ(pion_ffmpeg_reader_picture(later, late[i], got, size), 0);
@@ -1157,17 +1159,91 @@ static void test_rgba_late(void) {
     EQ(pion_ffmpeg_reader_picture(a, of_a, room, W * H), 0);
     free(room);
     CHECK(pion_ffmpeg_reader_close(a) == 0 && pion_ffmpeg_reader_close(b) == 0 && pion_ffmpeg_reader_close(c) == 0);
-    CHECK(unlink(path) == 0);
-    // One that is not made RGBA here, comes as ever.
-    int64_t info[9];
-    uint8_t *p;
-    make(at(path, "now.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
-    int64_t r = reader(path, 1, 0);
-    CHECK(r > 0);
-    EQ(pion_ffmpeg_reader_next_late(r, &p, info), W * H * 4);
-    EQ(info[5], 0);
-    pion_ffmpeg_free(p);
-    EQ(pion_ffmpeg_reader_close(r), 0);
+    // At half the size the first plane of what is decoded has as many bytes as the RGBA, which is not made yet.
+    make(path, NAMES("matroska\0\0ffv1\0yuv444p\0\0pcm_s16le\0"), 0);
+    CHECK((a = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), small)) > 0);
+    EQ(pion_ffmpeg_reader_next_late(a, &of_a, seen), W * H);
+    CHECK(pion_ffmpeg_late_bytes(of_a) == NULL);
+    EQ(pion_ffmpeg_reader_picture(a, of_a, NULL, W * H), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_close(a), 0);
     CHECK(unlink(path) == 0);
     printf("ok rgba late\n");
+}
+
+static int is_painted(const uint8_t *got, int deep, int frame) {
+    static uint8_t want[W * H * 4];
+    paint(want, frame);
+    for (int k = 0; k < W * H * 4 && deep; k++) {
+        if (!near(((const uint16_t *)(const void *)got)[k], want[k] * 257, 257)) { // swscale is not exact here
+            return 0;
+        }
+    }
+    return deep || memcmp(got, want, sizeof(want)) == 0;
+}
+
+// What swscale makes lies in memory of the reader until it is taken: each picture in a block of its own, also once the reader
+// was closed.
+static void test_rgba_late_scaled(void) {
+    enum { N = 5 };
+    char flat[512], turned[512];
+    static uint8_t want[W * H * 4], got[W * H * 8 + 1];
+    make(at(flat, "scaled.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
+    lay(flat, at(turned, "scaled.mov"), CLOCKWISE, SQUARE);
+    int64_t info[9];
+    uint8_t *late[N];
+    for (int way = 0; way < 3; way++) { // of 8 bits, of 16, and of a phone that was held upright
+        const int deep = way == 1, upright = way == 2, size = W * H * 4 * (1 + deep);
+        const int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, upright, 0, 0, 0, 0, deep};
+        const char *path = upright ? turned : flat;
+        int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+        CHECK(r > 0);
+        for (int i = 0; i < N; i++) {
+            EQ(pion_ffmpeg_reader_next_late(r, &late[i], info), size);
+            CHECK(info[1] == i * 40000 && info[3] == (upright ? H : W) && info[4] == (upright ? W : H));
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        for (int i = N - 1; i >= 0; i--) {
+            const uint8_t *there = pion_ffmpeg_late_bytes(late[i]);
+            CHECK(upright ? there == NULL : there != NULL && is_painted(there, deep, i));
+            memset(got, 77, sizeof(got));
+            if (i == 2) { // refused, and freed all the same
+                EQ(pion_ffmpeg_reader_picture(r, late[i], got, size - 1), PION_FFMPEG_E_BAD_ARG);
+                EQ(got[0], 77);
+                continue;
+            }
+            EQ(pion_ffmpeg_reader_picture(r, late[i], got, size), 0);
+            EQ(got[size], 77);
+            paint(want, i);
+            CHECK(upright ? is_turned(got, want, W, H, (turn_t){1, 1, 0}) : is_painted(got, deep, i));
+        }
+    }
+    CHECK(unlink(flat) == 0 && unlink(turned) == 0);
+    if (av_find_input_format("mjpeg") == NULL) { // a small build may leave it out
+        printf("ok rgba late scaled, of one size\n");
+        return;
+    }
+    // Each larger than the one before, then as the first.
+    static const int sizes[N][2] = {{32, 16}, {32, 32}, {64, 32}, {64, 48}, {32, 16}};
+    FILE *f = fopen(at(flat, "sizes.mjpg"), "wb");
+    CHECK(f != NULL);
+    for (int i = 0; i < N; i++) {
+        put_jpeg(f, sizes[i][0], sizes[i][1], 0x12);
+    }
+    CHECK(fclose(f) == 0);
+    int64_t r = reader(flat, 1, 0);
+    CHECK(r > 0);
+    for (int i = 0; i < N; i++) {
+        EQ(pion_ffmpeg_reader_next_late(r, &late[i], info), sizes[i][0] * sizes[i][1] * 4);
+    }
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    for (int i = 0; i < N; i++) {
+        const int size = sizes[i][0] * sizes[i][1] * 4;
+        CHECK(size <= (int)sizeof(got));
+        EQ(pion_ffmpeg_reader_picture(r, late[i], got, size), 0);
+        for (int k = 0; k < size; k++) {
+            EQ(got[k], k % 4 == 3 ? 255 : 128);
+        }
+    }
+    CHECK(unlink(flat) == 0);
+    printf("ok rgba late scaled\n");
 }

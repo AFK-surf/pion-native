@@ -68,6 +68,10 @@ echo >&4
 aio_parts() { # command...
   mkdir "$bin.shared" || return 1
   part_pids=""
+  if [ "$OS" = Linux ]; then
+    "$@" --areas >"$log.areas" 2>&1 &
+    part_pids=$!
+  fi
   for part in 1 2 3; do
     "$@" "$bin.shared" >"$log.$part" 2>&1 &
     part_pids="$part_pids $!"
@@ -76,6 +80,7 @@ aio_parts() { # command...
   for pid in $part_pids; do
     wait "$pid" || parts_rc=1
   done
+  if [ "$OS" = Linux ]; then cat "$log.areas"; fi
   cat "$log.1" "$log.2" "$log.3"
   return "$parts_rc"
 }

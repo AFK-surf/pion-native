@@ -3,7 +3,7 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <psapi.h>
-#include <tlhelp32.h>
+#include <processsnapshot.h>
 #endif
 #include <dirent.h>
 #include <errno.h>
@@ -19,6 +19,28 @@ int32_t foreign_count(void) { return ++t_count; }
 int64_t foreign_thread(void) { return (int64_t)(intptr_t)&t_count; }
 /* 0: memory in KB, 1: address space in MB, 2: mappings, 3: descriptors, 4: threads, 5: cores for tasks, 0 for any number */
 #ifdef _WIN32
+/* The Windows thread pool can grow between counts. Its workers enter through
+   ntdll. Ours enter through the C runtime or the program itself. */
+static int64_t threads(int pool) {
+  HANDLE me = GetCurrentProcess();
+  HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+  HPSS snap;
+  HPSSWALK walk;
+  if (!nt || PssCaptureSnapshot(me, PSS_CAPTURE_THREADS, 0, &snap)) return -1;
+  DWORD err = PssWalkMarkerCreate(NULL, &walk);
+  int64_t n = 0;
+  if (!err) {
+    PSS_THREAD_ENTRY t;
+    while (!(err = PssWalkSnapshot(snap, PSS_WALK_THREADS, walk, &t, sizeof t))) {
+      MEMORY_BASIC_INFORMATION r;
+      int system = t.Win32StartAddress && VirtualQuery(t.Win32StartAddress, &r, sizeof r) && r.AllocationBase == nt;
+      if (system == pool) n++;
+    }
+    PssWalkMarkerFree(walk);
+  }
+  PssFreeSnapshot(me, snap);
+  return err == ERROR_NO_MORE_ITEMS ? n : -1;
+}
 int32_t foreign_nap(int32_t ms) { Sleep((DWORD)ms); return ms; }
 int64_t foreign_use(int32_t what) {
   int64_t n = 0;
@@ -30,18 +52,21 @@ int64_t foreign_use(int32_t what) {
     MEMORY_BASIC_INFORMATION r;
     for (char *at = NULL; VirtualQuery(at, &r, sizeof r); at = (char *)r.BaseAddress + r.RegionSize)
       if (r.State != MEM_FREE) n += what == 1 ? (int64_t)r.RegionSize : 1;
-    return what == 1 ? n >> 20 : n;
+    /* Each pool stack has the default reservation, with separate reserved,
+       guard and committed regions. Count all other mappings as before. */
+    int64_t pool = threads(1);
+    if (pool < 0) return -1;
+    if (what == 2) return n - 3 * pool;
+    ULONG_PTR lo, hi;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    return (n - (int64_t)(hi - lo) * pool) >> 20;
   }
   if (what == 3) {
     DWORD all = 0;
     return GetProcessHandleCount(GetCurrentProcess(), &all) ? (int64_t)all : -1;
   }
   if (what == 5) return 1;
-  THREADENTRY32 e = {.dwSize = sizeof e};
-  HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-  for (BOOL is = Thread32First(all, &e); is; is = Thread32Next(all, &e)) n += e.th32OwnerProcessID == GetCurrentProcessId();
-  CloseHandle(all);
-  return n;
+  return threads(0);
 }
 #else
 int32_t foreign_nap(int32_t ms) {

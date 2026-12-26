@@ -17,6 +17,9 @@
 #include "pion_aio_sanitize.h"
 #if defined(__SANITIZE_ADDRESS__)
 #include <sanitizer/asan_interface.h>
+#ifdef __linux__
+#include <sanitizer/lsan_interface.h>
+#endif
 #elif defined(__SANITIZE_THREAD__)
 #include <sanitizer/tsan_interface.h>
 #endif
@@ -433,33 +436,44 @@ static void idle_once(fjob *j) { j->got = pion_aio_sleep(j->io, 1); }
  * for all. */
 int32_t pion_aio_test_stacks(int32_t of_nobody), pion_aio_test_stacks_left(int32_t n), pion_aio_test_rings_kept(void);
 void pion_aio_test_look(void);
+int32_t pion_aio_test_look_pending(void);
 /* No thread has any, and those of nobody go: the watch gives them back once it found them unused twice. */
 static void no_stacks(void) { for (; pion_aio_test_stacks(0); usleep(1000)) pion_aio_test_look(); }
 static int g_order;
 static void in_order(fjob *j) { j->got = ++g_order; }
 static void sleeps_long(fjob *j), waits_until(fjob *j);
 #ifdef __linux__
+extern int32_t pion_aio_test_first, pion_aio_test_emulate, pion_aio_test_room;
+extern const size_t pion_aio_test_span;
+extern int32_t pion_aio_test_fail_protect, pion_aio_test_fail_guard, pion_aio_test_fail_unmap;
+extern _Atomic int32_t pion_aio_test_guards;
 void *pion_aio_test_map(int many, int old, char **low, int *light);
 void pion_aio_test_unmap(void *p);
 /* Read the ends of the guard through a pipe. A direct access would end the test program. */
-static void test_fiber_guards(void) {
-  enum { width = 1 << 20, n = 64 };
+static void test_fiber_guards(int areas) {
+  enum { width = 1 << 20, count = 64 };
+  size_t high = pion_aio_test_span - 8192; /* near the top, below the saved state */
   int fd[2], light;
   CHECK(!pipe(fd));
   char *probe = mmap(NULL, width, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
   CHECK(probe != MAP_FAILED);
   int available = !madvise(probe, width, 102); /* MADV_GUARD_INSTALL */
   CHECK(!munmap(probe, width));
-  char *low[n], *was[n];
-  void *k[n];
-  for (int pass = 0; pass < 3; pass++) { /* first stacks, old kernel, then whatever this kernel has */
+  if (areas) {
+    pion_aio_test_emulate = !available;
+    printf("stack guards: %s, after %d stacks\n", available ? "MADV_GUARD_INSTALL" : "emulated with mprotect", pion_aio_test_first);
+  }
+  char *low[count], *was[count];
+  void *k[count];
+  for (int pass = 0; pass < 3; pass++) { /* first stacks, old kernel, then shared areas if available */
+    int n = !pass && pion_aio_test_first < count ? pion_aio_test_first : count;
     for (int i = 0; i < n; i++) {
       k[i] = pion_aio_test_map(pass != 0, pass == 1, &low[i], &light);
       CHECK(k[i]);
-      IS(light, pass == 2 && available);
+      IS(light, pass == 2 && (available || areas));
       CHECK(syscall(SYS_write, fd[1], low[i], 1) == -1 && errno == EFAULT);
       CHECK(syscall(SYS_write, fd[1], low[i] + width - 1, 1) == -1 && errno == EFAULT);
-      low[i][width] = (char)(i + 1);
+      low[i][width] = low[i][high] = (char)(i + 1);
       was[i] = low[i];
     }
     /* Give back every second one. A hole in a shared area is reusable, with its guard in place. */
@@ -467,13 +481,17 @@ static void test_fiber_guards(void) {
     for (int i = 0; i < n; i += 2) {
       k[i] = pion_aio_test_map(pass != 0, pass == 1, &low[i], &light);
       CHECK(k[i]);
-      IS(light, pass == 2 && available);
+      IS(light, pass == 2 && (available || areas));
       if (light) CHECK(low[i] == was[i]);
       CHECK(syscall(SYS_write, fd[1], low[i] + width - 1, 1) == -1 && errno == EFAULT);
       IS(low[i][width], 0);
+      IS(low[i][high], 0);
     }
     for (int i = 0; i < n; i++) {
-      if (i & 1) IS(low[i][width], i + 1);
+      if (i & 1) {
+        IS(low[i][width], i + 1);
+        IS(low[i][high], i + 1);
+      }
       pion_aio_test_unmap(k[i]);
     }
   }
@@ -3131,9 +3149,6 @@ static void test_fibers(void) {
   RUN(test_fiber_takes_back(io));
 #endif
   RUN(test_fiber_memory(io));
-#ifdef __linux__
-  RUN(test_fiber_guards());
-#endif
   RUN(test_fiber_stacks(io));
   RUN(test_fiber_cancel_late(io));
   RUN(test_fiber_held_before(io));
@@ -3273,6 +3288,17 @@ static void test_cores_stacks(int64_t io) {
   atomic_store(&go_on, 1);
   pion_aio_group_exit();
   CHECK(pion_aio_test_stacks(1) > 0);
+  /* Even with a group open, two looks after the last stacks came in leave at most FIBER_WARM. Each other thread may
+   * still hand in one batch after its last task called task_gone. One pass can take seconds to free stacks under ASan. */
+  IS(pion_aio_group_enter(io), 0);
+  int32_t left = pion_aio_test_stacks(1);
+  for (int i = 0; left > 64 && i < 2 * g_cores; i++) {
+    pion_aio_test_look();
+    while (pion_aio_test_look_pending()) nap(1);
+    left = pion_aio_test_stacks(1); /* takes the watch lock after the look */
+  }
+  CHECK(left <= 64);
+  pion_aio_group_exit();
 }
 /* Whoever starts many does not get far ahead of them. */
 static void in_any_order(fjob *j) { atomic_fetch_add((_Atomic int *)(uintptr_t)j->a, 1); }
@@ -4560,5 +4586,140 @@ static void test_fibers_old(void) {
   RUN(test_fiber_calls(io));
   IS(pion_aio_shutdown(io), 0);
   pion_aio_test_old_ring(0);
+}
+#endif
+#ifdef __linux__
+/* Count the mappings over this area alone. The sanitizers map memory of their own. */
+static int area_maps(uintptr_t first, uintptr_t end) {
+  FILE *f = fopen("/proc/self/maps", "r");
+  CHECK(f);
+  char line[512];
+  unsigned long a, b;
+  int n = 0;
+  while (fgets(line, sizeof line, f))
+    if (sscanf(line, "%lx-%lx", &a, &b) == 2 && a < end && b > first) n++;
+  CHECK(!ferror(f) && !fclose(f));
+  return n;
+}
+static void *take_stack(int many, char **low, int want) {
+  int light;
+  void *p = pion_aio_test_map(many, 0, low, &light);
+  CHECK(p);
+  IS(light, want);
+  return p;
+}
+static void test_stack_failures(void) {
+  char *low;
+  void *k[9];
+  for (int i = 0; i < 9; i++) k[i] = take_stack(0, &low, i == 8);
+  for (int i = 0; i < 9; i++) pion_aio_test_unmap(k[i]);
+  pion_aio_test_unmap(take_stack(0, &low, 0)); /* below the limit again */
+
+  pion_aio_test_fail_protect = 1;
+  void *first = take_stack(0, &low, 1);
+  pion_aio_test_fail_protect = 0;
+  uintptr_t start = (uintptr_t)low;
+  pion_aio_test_fail_guard = 1;
+  pion_aio_test_unmap(take_stack(1, &low, 0));
+  pion_aio_test_fail_guard = 0;
+  /* ENOMEM leaves the place free and the next guard is tried. */
+  void *next = take_stack(1, &low, 1);
+  uintptr_t step = (uintptr_t)low - start, end = start + 64 * step;
+  CHECK(step == pion_aio_test_span);
+  pion_aio_test_unmap(next);
+  pion_aio_test_fail_unmap = 1;
+  pion_aio_test_unmap(first);
+  pion_aio_test_fail_unmap = 0;
+  CHECK(area_maps(start, end) > 0);
+  first = take_stack(1, &low, 1);
+  CHECK((uintptr_t)low == start); /* the whole area was offered again */
+  pion_aio_test_unmap(first);
+  IS(area_maps(start, end), 0);
+  IS(pion_aio_test_stacks(0), 0);
+}
+/* An area of 64 would not fit. Take two halves, then give back one at a time.
+ * Let the thread that made them leave so it holds no pointer to either descriptor. */
+typedef struct { void *stack[64]; char *low[64]; } full_areas;
+static void *fill_areas(void *p) {
+  full_areas *a = p;
+  for (int i = 0; i < 64; i++) a->stack[i] = take_stack(1, &a->low[i], 1);
+  return NULL;
+}
+static void test_full_areas(void) {
+  full_areas a;
+  pthread_t t;
+  pion_aio_test_room = 32;
+  CHECK(!pthread_create(&t, NULL, fill_areas, &a));
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_room = 0;
+#if defined(__SANITIZE_ADDRESS__)
+  IS(__lsan_do_recoverable_leak_check(), 0); /* full, in use and not on the free list */
+#endif
+  for (int at = 0; at < 64; at += 32) {
+    uintptr_t start = (uintptr_t)a.low[at];
+    for (int i = 0; i < 32; i++) {
+      CHECK((uintptr_t)a.low[at + i] == start + i * pion_aio_test_span);
+      pion_aio_test_unmap(a.stack[at + i]);
+    }
+    IS(area_maps(start, start + 32 * pion_aio_test_span), 0);
+  }
+  IS(pion_aio_test_stacks(0), 0);
+}
+/* Four threads take and give back places in an area that stays mapped. */
+static void *share_area(void *p) {
+  char tag = *(char *)p;
+  for (int round = 0; round < 32; round++) {
+    void *k[8];
+    char *low[8];
+    for (int i = 0; i < 8; i++) {
+      k[i] = take_stack(1, &low[i], 1);
+      IS(low[i][1 << 20], 0);
+      low[i][1 << 20] = tag;
+    }
+    for (int i = 0; i < 8; i++) {
+      IS(low[i][1 << 20], tag);
+      pion_aio_test_unmap(k[i]);
+    }
+  }
+  return NULL;
+}
+static void test_share_area(void) {
+  pthread_t threads[4];
+  char *low, tags[] = "abcd";
+  void *k = take_stack(1, &low, 1);
+  for (int i = 0; i < 4; i++) CHECK(!pthread_create(&threads[i], NULL, share_area, tags + i));
+  for (int i = 0; i < 4; i++) CHECK(!pthread_join(threads[i], NULL));
+  pion_aio_test_unmap(k);
+  IS(pion_aio_test_stacks(0), 0);
+}
+static void test_areas(void) {
+  int64_t began = now_us();
+  pion_aio_test_first = 8;
+  RUN(test_fiber_guards(1));
+  RUN(test_full_areas());
+  RUN(test_stack_failures());
+  RUN(test_share_area());
+  for (g_cores = 1; g_cores <= 2; g_cores++) {
+    int32_t before = atomic_load(&pion_aio_test_guards);
+    int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
+    if (io <= 0) {
+      CHECK(!getenv("PION_AIO_REQUIRE_URING"));
+      printf("stack tasks skipped: %s\n", strerror((int)-io));
+      break;
+    }
+    if (g_cores == 1) {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+      RUN(test_fiber_told(io));
+#endif
+      RUN(test_fiber_memory(io));
+      RUN(test_fiber_stacks(io));
+    } else RUN(test_cores_stacks(io));
+    IS(pion_aio_shutdown(io), 0);
+    no_stacks();
+    int32_t taken = atomic_load(&pion_aio_test_guards) - before;
+    CHECK(taken > 0);
+    printf("stack areas: cores=%d, %d guards\n", g_cores, taken);
+  }
+  printf("stack areas ok in %lld us\n", (long long)(now_us() - began));
 }
 #endif

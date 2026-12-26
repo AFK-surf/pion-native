@@ -17,6 +17,9 @@
 #include "pion_aio_sanitize.h"
 #if defined(__SANITIZE_ADDRESS__)
 #include <sanitizer/asan_interface.h>
+#ifdef __linux__
+#include <sanitizer/lsan_interface.h>
+#endif
 #include <sanitizer/common_interface_defs.h>
 #elif defined(__SANITIZE_THREAD__)
 #include <sanitizer/tsan_interface.h>
@@ -1170,6 +1173,8 @@ void pion_aio_test_look(void) {
   pthread_cond_signal(&g_watch_call);
   pthread_mutex_unlock(&g_watch_lock);
 }
+int32_t pion_aio_test_look_pending(void);
+int32_t pion_aio_test_look_pending(void) { return atomic_load(&g_look_now); }
 int32_t pion_aio_test_brisk(void);
 int32_t pion_aio_test_brisk(void) { return atomic_load(&g_brisk); }
 int64_t pion_aio_test_watch_calls(void);
@@ -1295,10 +1300,17 @@ int32_t pion_aio_test_stacks_left(int32_t n) { return atomic_exchange(&g_stacks_
 #else
 #define STACK_FLAG MAP_STACK
 #endif
+#if defined(PION_AIO_TESTING) && defined(__linux__)
+int32_t pion_aio_test_room;
+#endif
 static char *stack_room(int32_t *n) {
   char *m;
-  while ((m = mmap(NULL, (size_t)*n * FIBER_STACK, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | STACK_FLAG, -1, 0)) == MAP_FAILED)
+  while (
+#if defined(PION_AIO_TESTING) && defined(__linux__)
+      (pion_aio_test_room && *n > pion_aio_test_room) ||
+#endif
+      (m = mmap(NULL, (size_t)*n * FIBER_STACK, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | STACK_FLAG, -1, 0)) == MAP_FAILED)
     if (!(*n /= 2)) return NULL;
 #ifndef __APPLE__
   madvise(m, (size_t)*n * FIBER_STACK, MADV_NOHUGEPAGE); /* else each one could take 2 MiB */
@@ -1313,7 +1325,36 @@ static char *stack_room(int32_t *n) {
 #ifndef MADV_GUARD_INSTALL
 #define MADV_GUARD_INSTALL 102
 #endif
+#ifndef FIRST_STACKS
 #define FIRST_STACKS 16000
+#endif
+#ifdef PION_AIO_TESTING
+/* Only the separate stack test changes these, before it starts any tasks. */
+int32_t pion_aio_test_first = FIRST_STACKS, pion_aio_test_emulate;
+const size_t pion_aio_test_span = FIBER_STACK;
+int32_t pion_aio_test_fail_protect, pion_aio_test_fail_guard, pion_aio_test_fail_unmap;
+_Atomic int32_t pion_aio_test_guards;
+static int stack_fail(void) { errno = ENOMEM; return -1; }
+static int stack_protect(void *p, size_t n, int prot) {
+  return pion_aio_test_fail_protect ? stack_fail() : mprotect(p, n, prot);
+}
+static int stack_advise(void *p, size_t n, int what) {
+  if (what != MADV_GUARD_INSTALL) return madvise(p, n, what);
+  if (pion_aio_test_fail_guard) return stack_fail();
+  int r = pion_aio_test_emulate ? mprotect(p, n, PROT_NONE) : madvise(p, n, what);
+  if (!r) atomic_fetch_add(&pion_aio_test_guards, 1);
+  return r;
+}
+static int stack_unmap(void *p, size_t n) {
+  return pion_aio_test_fail_unmap ? stack_fail() : munmap(p, n);
+}
+#define mprotect stack_protect
+#define madvise stack_advise
+#define munmap stack_unmap
+#define STACK_LIMIT pion_aio_test_first
+#else
+#define STACK_LIMIT FIRST_STACKS
+#endif
 _Static_assert(STACKS_AT_ONCE > 0 && STACKS_AT_ONCE <= 64, "one bit per stack");
 static _Atomic int32_t g_protected, g_no_guards;
 
@@ -1360,6 +1401,10 @@ static char *area_stack(area **from) {
     if (!(a = malloc(sizeof *a))) return NULL;
     a->n = STACKS_AT_ONCE;
     if (!(a->low = stack_room(&a->n))) { free(a); return NULL; }
+#if defined(__SANITIZE_ADDRESS__)
+    /* When full, only the stacks themselves point to it. LeakSanitizer does not scan those mappings. */
+    __lsan_ignore_object(a);
+#endif
     a->free = area_all(a);
     pthread_mutex_lock(&g_area_lock);
     area_add(a);
@@ -1512,7 +1557,7 @@ static char *protected_stack(sched *s) {
 static stack *stack_map(sched *s) {
 #ifdef __linux__
   area *a = NULL;
-  int first = atomic_load_explicit(&g_protected, memory_order_relaxed) < FIRST_STACKS;
+  int first = atomic_load_explicit(&g_protected, memory_order_relaxed) < STACK_LIMIT;
   char *m = first ? protected_stack(s) : area_stack(&a);
   if (!m) m = first ? area_stack(&a) : protected_stack(s);
 #else
@@ -1544,17 +1589,21 @@ static stack *stack_map(sched *s) {
 }
 #endif
 #if defined(PION_AIO_TESTING) && defined(__linux__)
+#undef munmap
+#undef madvise
+#undef mprotect
 /* Try the first stack and the ones after FIRST_STACKS without mapping 144 GB in each test.
  * An empty scheduler asks for just one ordinary stack and has no room left over. */
 void *pion_aio_test_map(int many, int old, char **low, int *light);
 void pion_aio_test_unmap(void *p);
 void *pion_aio_test_map(int many, int old, char **low, int *light) {
   sched s = {0};
-  if (many) atomic_fetch_add(&g_protected, FIRST_STACKS);
+  if (many) atomic_fetch_add(&g_protected, STACK_LIMIT);
   int was = old ? atomic_exchange(&g_no_guards, 1) : 0;
   stack *k = stack_map(&s);
+  if (s.nroom) munmap(s.room, (size_t)s.nroom * FIBER_STACK); /* mprotect failed */
   if (old) atomic_store(&g_no_guards, was);
-  if (many) atomic_fetch_sub(&g_protected, FIRST_STACKS);
+  if (many) atomic_fetch_sub(&g_protected, STACK_LIMIT);
   if (k) { *low = k->low; *light = k->area != NULL; }
   return k;
 }

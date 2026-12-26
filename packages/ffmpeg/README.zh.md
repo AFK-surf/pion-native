@@ -2,7 +2,7 @@
 
 [English](README.md) · [完整接口清单：每个类型和函数的签名与说明（英文）](API.md)
 
-在 Pion 里处理音视频文件：看信息、转码、剪切拼接、加滤镜和字幕、截图、做动图。底下就是 FFmpeg，用系统里装好的库。
+在 Pion 里处理音视频文件：看信息、转码、剪切拼接、加滤镜和字幕、截图、做动图。底下就是 FFmpeg，已经带好了：在 Linux、macOS 和 Windows 上，你和用你程序的人都不用装它。
 
 - **解码**：得到 RGBA 画面（每个通道 8 位或 16 位）和 PCM 声音（没有压缩的采样，16 位整数或 32 位浮点数），能准确跳到任意一张画面。
 - **滤镜**：画面和声音都可以经过 FFmpeg 的滤镜。
@@ -39,6 +39,7 @@
 | 用硬件编码、解码 | `VideoConfig.encoder`（例如 `h264_videotoolbox`）；`ReadOptions.hardware` |
 | 让文件大小接近指定的数 | 两遍编码：先 `measure`，再 `transcode`；用 `Writer` 时是 `Writer::measure` |
 | 放视频 | [`ffmpeg_player`](../ffmpeg_player/README.zh.md)；只把声音放出来：[`audio_out`](../audio_out/README.zh.md) |
+| 把说的话转成文字或字幕 | [`whisper`](../whisper/README.zh.md) |
 | 播放 HLS 和 DASH（把视频切成小段、通过网络播放的两种格式） | [`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) |
 | 把 HLS 或 DASH 写到本地文件夹 | `Writer::open`，`format` 填 `hls` 或 `dash`（会重新编码；`remux` 写不了） |
 | 改标题、标签、章节和封面 | `remux` 的 `metadata`；新写文件用 `WriterConfig.metadata` |
@@ -65,7 +66,7 @@
 
 ## 从这里开始
 
-1. 先装好 [Pion](https://github.com/AFK-surf/pion)，再装 FFmpeg 的库：`apt install libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`，或者 `brew install ffmpeg`。Windows 怎么装、怎么随程序自带一份，见[安装和许可证](#安装和许可证)。如果你的程序自带 [`bundled/`](bundled/README.md)（英文）里的 `-text` 版本，这份库要按 LGPL 3 分发。
+1. 装好 [Pion](https://github.com/AFK-surf/pion)。在 Linux、macOS 和 Windows 上不用装 FFmpeg：第一次编译时会自动下载（9～12 MB），把库放在你的程序旁边。想改用系统里的 FFmpeg、想要小一点的，或者给 iOS、Android 写程序，见[安装和许可证](#安装和许可证)。
 
 2. 建一个项目，加上这个包。它不在默认的包索引里，所以要写明从哪里取：
 
@@ -105,11 +106,11 @@
 
 5. 运行：`pionc run . -- in.mov out.mp4`
 
-   什么都不用设置：尺寸、帧率、色彩位数、HDR、声道、标签和章节都跟着原片，手机竖着拍的视频会转正。它就是 `ffmpeg -i in.mov out.mp4`，得到的文件也一样。
+   什么都不用设置：尺寸、帧率、色彩位数、HDR、声道、标签和章节都跟着原片，手机竖着拍的视频会转正。它做的就是 `ffmpeg -i in.mov out.mp4`，只是 H.264 换了一个编码器，[对画质和大小有什么影响](#没有-x264-时的-h264)。
 
 ## 会用命令行的，照这张表写
 
-左边是 `ffmpeg` 命令，右边是这里的写法。每一对得到的画面和声音逐字节相同（[怎么检查的](e2e/transcode/compare.sh)）：
+左边是 `ffmpeg` 命令，右边是这里的写法。用[系统里的 FFmpeg](#用系统里的-ffmpeg) 时，每一对得到的画面和声音逐字节相同（[怎么检查的](e2e/transcode/compare.sh)）。用自带的那份时，H.264 是例外：`ffmpeg` 命令多半用 x264 来编，而 x264 是 GPL 许可，自带的里面没有，所以同一行得到的影片看起来差不多，但[不是同一个文件](#没有-x264-时的-h264)。下面写了 `libx264` 的两行，只有系统里的能用：
 
 | 想做什么 | 命令行 | 用这个包 |
 | --- | --- | --- |
@@ -546,7 +547,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **两遍编码**，用来得到指定大小的文件：`Writer::measure(stats, video)` 先收一遍全部画面，只把每处有多难编码写进文件 `stats`；再用同样的 `video` 加上 `measured: stats` 写出影片。必须写明编码器和 `bit_rate`。只编一遍要靠猜：在一次后半段更难编码的测试里，`mpeg4` 和 `mpeg2video` 的大小差了约 20%，两遍只差 3%。如果看重的是质量而不是大小，用 `crf` 编一遍效果一样好，时间只要一半。`libx264`、`libx265`、`libvpx`、`libvpx-vp9`、`libaom-av1`、`mpeg4`、`mpeg2video` 和 `mpeg1video` 可以这样做，其他的会拒绝（`NO_PASSES`），硬件编码器也不行。`libx264` 和 `libx265` 会在 `stats` 旁边再写一个文件，所以请单独用一个文件夹，用完删掉。
 - **AV1**：写 `encoder: "libsvtav1"`，选项例如 `options: [("crf", "35"), ("preset", "8")]`。[`bundled/`](bundled/README.md) 里的 `full` 和 `slim-av1` 带这个编码器，多数系统自带的 FFmpeg 也有；`slim` 没有，错误是 `NoCodec`，`message()` 会说该换哪个版本。解码 AV1 则每个版本都可以。都是 1080p、画质相同时，`preset` 8 的文件比 x264 `medium` 小：实拍小 22%，动画片小 36%，两段屏幕录制都不到它的一半。编码速度上，实拍和动画比它快，屏幕录制比它慢（[数字](bundled/README.md#av1)）；录屏别用 10。12 个线程编 1080p 约占 1 GB 内存，加上 `("svtav1-params", "lp=2")` 降到约 490 MB，速度剩不到一半。画面至少要有 4096 个像素（64 x 64，或者 128 x 32），再小就是 `BadArgument`；SVT-AV1 4 以前的版本要求宽和高都不小于 64。`svtav1-params` 里不要用 `resize-*` 和 `superres-*`：在某些尺寸下，编码器会卡死或崩溃（[详情](bundled/README.md#av1)）。
 - **声音**默认是 16 位 PCM；写 `sample_format: ffmpeg::SampleFormat::F32` 就是 32 位浮点数。`ReadOptions`、`AudioConfig`、`audio_input` 和 `Filter::open` 里要各自设置，所以全程都要选它。这样，步骤之间超过最大音量的部分不会被削掉，24 位录音里很轻的部分也能保留。最后写成什么由编码器决定：`aac` 接收浮点数，`flac` 得到 24 位，WAV 要超过 16 位就得写明 `pcm_s24le` 或 `pcm_f32le`。
-- **写（`Writer`）**：当前这份 FFmpeg 有的封装格式和编码器都能用（用 `has_encoder` 查）。不写编码器名字，就用这种封装格式常用的那个，具体是哪个要看这份 FFmpeg 是怎么构建的。
+- **写（`Writer`）**：当前这份 FFmpeg 有的封装格式和编码器都能用（用 `has_encoder` 查）。不写编码器名字，就用这种封装格式常用的那个，具体是哪个要看这份 FFmpeg 是怎么构建的（MP4 里的 H.264 用[哪一个](#没有-x264-时的-h264)）。
   - `write_video` 紧接着上一张，往后放一帧。`write_video_at` 放在离指定时间最近的那一帧；设了 `VideoConfig.variable_rate`，就正好放在那个时间，适合录屏、幻灯片，以及帧率本来就会变的影片。这时每张画面一直显示到下一张为止，最后一张按帧率显示一帧；想让它停留更久，就再写一次。
   - MP4 和 MOV 里，一张画面最长约九小时（否则 `BadArg`）；如果画面的存放顺序和显示顺序不同（有 B 帧，也就是要参考后面画面的帧），连续几张加起来也不能那么长：这要等编码器交出数据时才发现，返回 `COPY_CONTAINER`，这个 `Writer` 也就不能再用了。GIF 一张最长显示 655 秒，一秒最多 100 张。
   - `Writer::open` 接收 `WriterConfig`：可以有几条声音轨（封装格式能放几条就放几条，FLV、WAV 等只能放一条）、每条流的标签、封装格式的选项和 `index_first`。`Writer::create` 是只有一条声音轨时的简短写法。
@@ -565,7 +566,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - MP4 同一时间只显示一条：几条重叠时，会合成一条，包含所有文字。文件开始之前就出现的字幕，从文件开头算起；那时已经结束的不会给出。文件里只有字幕时，至少要有一条能显示出文字，否则不会产生文件（`COPY_EMPTY`）。
   - ASS 的时间精确到 10 毫秒，SubRip 和 WebVTT 精确到 1 毫秒。文字必须是 UTF-8（或者带字节顺序标记的 UTF-16），否则是 `InvalidData`。藏在画面数据里的隐藏字幕（closed captions）用 [`read_captions`](#隐藏字幕read_captions) 读。
 - **ASS 脚本的颜色**：从 FFmpeg 8 开始，如果脚本的 `[Script Info]` 里没有 `YCbCr Matrix: None`，`subtitles` 和 `ass` 会按「有限范围」给文字上色，在 RGBA 画面上也一样：白色变成 235，黑色变成 16。解决办法是在滤镜前面加 `format=yuv444p,`，或者把那一行写进脚本。SRT 文件不受影响。
-- **硬件编码**：`h264_videotoolbox`、`h264_mf` 之类和普通编码器一样接收画面。只接收显存里画面的编码器（`h264_vaapi`），会由这个包把画面复制到系统默认的设备上；没有这样的设备时，`Writer::create` 失败。`h264_nvenc` 和 `hevc_nvenc`（8 位和 10 位）在 Tesla T4 上测过。VAAPI 编码还没有在真实设备上试过。
+- **硬件编码**：`h264_videotoolbox`、`h264_mf` 之类和普通编码器一样接收画面。在 Windows 上，不写名字时会先试着打开一次 `h264_mf`，打不开就换成 `libopenh264`。只接收显存里画面的编码器（`h264_vaapi`），会由这个包把画面复制到系统默认的设备上；没有这样的设备时，`Writer::create` 失败。`h264_nvenc` 和 `hevc_nvenc`（8 位和 10 位）在 Tesla T4 上测过。VAAPI 编码还没有在真实设备上试过。
 - **硬件解码**：在 `ReadOptions` 里写 `hardware: ffmpeg::Hardware::Auto`，如果有 VideoToolbox、VAAPI、Direct3D 11 或 CUDA 设备，而且 FFmpeg 能用它解这条流，就交给它，否则用 FFmpeg 自己的解码器；`Reader::uses_hardware` 说明实际用的是哪种。
   - 设备在影片中途出错时，FFmpeg 自己的解码器从上一个关键帧接手，一直用到影片结束：画面不缺也不重复，只是下一张要多等一会儿，相当于从那个关键帧重新解码过来。为此 `Reader` 会保留从上一个关键帧起的数据包，最多 64 MiB；两个关键帧之间超过这个量时，`Reader::read_frame` 会返回设备的错误。
   - 用 VideoToolbox 和 CUDA 测过（Tesla T4，FFmpeg 6.1）。T4 解出的 H.264、VP9，以及 8 位和 10 位的 HEVC，和 FFmpeg 自己的解码器一个比特都不差；MPEG-2 和 Motion JPEG 有个别像素点最多差 11（满值 255）。T4 上测的是影片中途真实发生的故障，VideoToolbox 上是模拟的故障。VAAPI 和 Direct3D 11 还没有在真实设备上试过。
@@ -576,7 +577,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - 服务器让跳转到别的地址时，只在名单允许的协议内跟过去。FFmpeg 8.1 之前，从 `https` 跳到 `http` 虽然会被拒绝，但那时已经向 `http` 地址发过请求了。
   - 写到 `tee` 时，只要有一路输出失败，不管是一开始还是中途，整个 `Writer` 就以 `OUTPUT_FAILED` 失败，错误信息里写明是哪一路、为什么。允许某一路失败，就在它前面写 `[onfail=ignore]`：其他几路会继续；它只是卡住时也一样，等过了 `timeout_ms` 就继续。全部失败时，`Writer` 也会失败。
   - 错误信息，以及 FFmpeg 在这些调用期间写的日志，提到地址时只写主机名：没有密码，也没有推流密钥。
-  - 能用哪些协议，取决于你链接的那份 FFmpeg 是怎么构建的：用 `has_protocol("srt")` 查。`bundled/` 的版本一种网络协议都没有；缺哪一种，`NET_NO_PROTOCOL` 的错误信息会说明。
+  - 能用哪些协议，取决于你链接的那份 FFmpeg 是怎么构建的：用 `has_protocol("srt")` 查。自带的那份在 macOS 和 Windows 上有 `https`、`rtmps` 等；在 Linux 上没有加密的协议，只有 `http`、`rtmp`、`rtsp`、`tcp`、`udp`。SRT 和 RIST 哪里都没有。缺哪一种、在 `pion.toml` 里写什么能换成系统的，`NET_NO_PROTOCOL` 的错误信息会说明。
   - 浏览器里没有这个功能。
 - **按需取数据（`Feed`）**：这时 FFmpeg 不连接任何人，所以向谁要数据只由你的程序决定。放在 `Feed` 里的播放列表会被拒绝，和从内存打开时一样：[`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) 用同样的方式播放 HLS 和 DASH。总大小必须事先知道。`Reader::open_feed`、`read_frame` 和 `seek` 会等取数据的线程：绝不要在那个线程上调用它们，也不要在不能等待的线程上调用。如果那个线程没了或卡住了，等到 `timeout_ms`（默认 30 秒）内没有来任何需要的数据，它们就返回 `FEED_TIMEOUT`；只要来了一个需要的字节，就重新计时。调用 `Feed::fail` 之后，会立即返回 `FEED_FAILED`。这类失败绝不会被当成影片结束，而且这个 `Reader` 从此一直是失败状态。浏览器里没有这个功能。
 - **按顺序送数据（`Parts`）**：用于从第一个字节到最后一个字节依次到来、谁也不知道总大小的输入，例如网络流里一段接一段的分片：用 `Parts::give` 送进去，用 `Reader::open_parts` 读（支持 MPEG-TS、分段 MP4、ADTS、MP3，写了 `input` 时还有没有文件头的裸数据）。`give` 从不等待，所以要看着 `Parts::waiting`，别让内存无限增长；每用完一段，`Bell`（用来叫醒等待线程的铃）会响一次。在这种输入上，`seek` 只能往后跳，`info` 也不知道总时长。`ffmpeg_stream` 就是用它做的。
@@ -590,7 +591,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **字幕、封面、附件**：不写 `map` 时，画面会带上第一条这种格式放得下的字幕，需要时转换格式；只有声音的 Matroska 和 WebM 也会带，和 `ffmpeg` 一样。有三种输出这时不带：自己的 `config` 里写了字幕的，用 `concat` 接起来的，写进 `Outlet` 的。写了 `map`，就要自己写上字幕（`"0:s"`）。格式能放封面就带封面；带 ASS 字幕时，附带的字体也一起带上。写 `keep_metadata: false`，封面和附件就不带。
 - **不带过去的**：输入里的其他数据。一次写出很多文件的格式（`hls`、`dash`）是 `BadArg`，请用 `Writer`。除了编码，别的都不在显卡上做。
 - **选哪条流**：不写 `map` 时，和 `ffmpeg` 一样，选画面最大的视频和声道最多的声音。
-- **画质**：没写 `bit_rate`，也没写编码器的画质选项时，和 `ffmpeg` 一样用编码器自己的默认值。`mpeg4` 和显卡编码器的默认值，是不管多大尺寸都用同一个很小的码率；对它们，这里按尺寸和帧率给一个合适的码率。
+- **画质**：没写 `bit_rate`，也没写编码器的画质选项时，和 `ffmpeg` 一样用编码器自己的默认值。`mpeg4`、`libopenh264`，还有系统和显卡的编码器，默认值都是不管多大尺寸用同一个很小的码率；对它们，这里按尺寸和帧率给一个合适的码率。
 - **没有这个编码器**：没写 `encoder` 时，用 FFmpeg 给这种容器选的编码器；这份 FFmpeg 里没有它，就返回 `NoCodec`。精简版写 Matroska 的声音就是这样，请自己指定一个，比如 `aac`。
 - **单数的尺寸**：H.264 和 HEVC 用常见的颜色格式时，宽和高必须是双数，否则编码器拒绝。`scale=-2:720` 算出来的宽是双数；`crop=trunc(iw/2)*2:trunc(ih/2)*2` 会裁掉多出来的一行或一列。
 - **不均匀的时间**：会对齐到 FFmpeg 认出的帧率上，一张画面最多挪两格；写 MP4 时，7.0 之前的 FFmpeg 会重复上一张画面来填满空档。写 `variable_rate: true`，时间就原样保留。
@@ -599,6 +600,26 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **线程和内存**：读和滤镜各用一个自己的线程，编码在 `step` 里做。不管影片多长，滤镜前面最多等着 8 张画面，编码器前面也最多 8 张。没人调用 `step` 时，全都停着。
 - **和 `ffmpeg` 命令不一样的有三处**：写 MP4 和 MOV 时字幕会自己带上，命令要写 `-c:s mov_text` 才带；输入是 MP4 时，它的格式标记（`major_brand`）不会抄进 Matroska 文件；从 MPEG-TS 里截取的声音每个采样都准确，而命令偶尔会差 1。逐字节比较整个文件用的是 FFmpeg 7.1；6.1、8.0、9.1 比的是每个包和每个时间，也都相同，只有 9.1 的命令把 FLAC 切得更短。
 - 浏览器里没有这个功能。
+
+### 没有 x264 时的 H.264
+
+平时用 `ffmpeg` 命令，H.264 多半是 x264 编的。x264 是 GPL 许可，带着它发布的程序自己也得是 GPL，所以这个包带的 FFmpeg 里没有它。不写编码器名字时，用的是：
+
+| 系统 | 编码器 |
+| --- | --- |
+| macOS | `h264_videotoolbox`，系统自带 |
+| Windows | `h264_mf`，系统自带（Media Foundation）；系统里没有时用 `libopenh264`，例如 Windows Server 和 N 版 |
+| Linux | `libopenh264`。要用显卡（`h264_vaapi`），得写明名字 |
+
+同样大小时，它们的画质不如 x264，所以默认多给一些码率。下面拿 `ffmpeg -i in out.mp4`（x264）的结果来比，用了三段 1920x1080 的影片，长 5 到 10 秒。VMAF 表示保留了多少原片的画质，满分 100：
+
+| VMAF，大小是 x264 的几倍 | 动画 | 奔跑的人群，细节很多 | 拖拉机 |
+| --- | ---: | ---: | ---: |
+| x264 | 96.0 | 93.4 | 100.0 |
+| `libopenh264` | 94.2, 1.6 倍 | 90.3, 1.2 倍 | 100.0, 1.8 倍 |
+| `h264_mf` | 92.6, 1.8 倍 | 99.6, 2.7 倍 | 99.9, 1.8 倍 |
+
+也就是说，文件是 x264 的 1.2～2.7 倍大，画质最多比它低 4 分，有时更好。想自己定码率，就写 `VideoConfig.bit_rate`。想要文件最小，用[系统里的 FFmpeg](#用系统里的-ffmpeg)的 `libx264`，或者用 [AV1](bundled/README.md#av1)（英文），自带的这份里就有：`encoder: "libsvtav1"`。
 
 ### 不重新编码的复制（`Remuxer`、`remux`）
 
@@ -1053,6 +1074,10 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.26.0 | 链接系统里的 FFmpeg，要自己先装 | 在 Linux（x86-64、arm64）、macOS 和 Windows 上改用自带的一份。它是 LGPL 许可，没有 x264：H.264 由别的编码器来编，同一行代码得到的[文件会不一样](#没有-x264-时的-h264)；也没有 `libx265`、SRT、`subtitles`、`drawtext`，Linux 上还没有 `https` | 能接受就不用改。想和以前一样用系统里的，或者用自己编的，在程序的 `pion.toml` 里加 `[link.dep.ffmpeg]` 和 `prebuilt = "none"`（[怎么写](#用系统里的-ffmpeg)） |
+| 0.26.0 | 给 iOS、Android、Alpine 和其他处理器写的程序，只用 `cc_flags` 就能带上自己的 FFmpeg | `pionc` 停在 `E_PREBUILT_SELECT` | 同样加上 `prebuilt = "none"` |
+| 0.26.0 | 在 Linux 或 Windows 上同时用 `ffmpeg` 和 `ffmpeg_devices`，不用多写什么 | 链接不过，链接器的报错里有 `prebuilt_none` | 同样加上 `prebuilt = "none"` |
+| 0.26.0 | 不写 `bit_rate` 时，`h264_mf` 和 `hevc_mf` 不管画面多大，都只有约 1 Mbit/s | `h264_mf` 按画质来编，需要多少码率就用多少（[实测](#没有-x264-时的-h264)）；`hevc_mf` 和 VideoToolbox 一样，按尺寸和帧率给码率 | 想和以前一样，写 `bit_rate: 1000000L` |
 | 0.25.0 | FFmpeg 把错误打印到程序的 stderr，遇到断掉的文件会刷几百行 | 默认不再往 stderr 打印，原因在 `message()` 里（[详见](#具体行为)） | 不用改。想和以前一样，用 `set_log_level(ffmpeg::LogLevel::Error)` |
 | 0.25.0 | 只有 `check_text` 和网络连接会换掉程序自己装的日志回调 | 第一次打开任何东西时就会换掉 | 在那之后再装你自己的 |
 | 0.25.0 | 常见 YUV 格式转成每色 8 位的画面（`Rgba8`）由 swscale 完成：相邻像素反差极大时，个别像素会错得很远；10 位全范围的画面平均偏暗 0.35 级 | 原尺寸时，每个颜色和精确值最多差一级，耗时也只有以前的几分之一 | 不用改，除非程序会把画面和存好的逐字节比较：多数影片会有少量像素差一级 |
@@ -1090,7 +1115,33 @@ fr.close()?
 
 ## 安装和许可证
 
-需要 FFmpeg 5.1 或更高版本，用系统里的动态库：
+下面这些系统什么都不用装。`pionc build` 第一次会从本仓库的发布页下载 FFmpeg 9.0.3，和包里写死的 SHA-256 核对，再把它的六个库放到你的程序旁边，许可证放在 `licenses/ffmpeg/`。发布程序时把它们一起带上：
+
+| 系统 | 下载（括号里是下面说的 `slim`） | 放在程序旁边的 |
+| --- | ---: | ---: |
+| Linux x86-64 | 11.8 MB（4.9） | 34 MB（15） |
+| Linux arm64 | 10.1 MB（4.1） | 27 MB（12） |
+| macOS arm64 | 9.4 MB（3.5） | 28 MB（11） |
+| macOS x86-64 | 12.1 MB（4.6） | 37 MB（15） |
+| Windows x86-64 | 11.5 MB（4.7） | 34 MB（15） |
+
+想要小一点、只处理常见影片（[里面有什么，英文](bundled/README.md#what-is-in-it)），在你程序的 `pion.toml` 里加：
+
+```toml
+[link.dep.ffmpeg]
+prebuilt = "slim"
+```
+
+### 用系统里的 FFmpeg
+
+要用 x264、x265，在 Linux 上打开 `https` 地址，用 SRT，往画面上画字幕和文字（`subtitles`、`drawtext`），或者要用上面那份没有的其他部分，就链接系统里的 FFmpeg，5.1 或更高版本。缺了哪样，错误信息也会这样告诉你。在你程序的 `pion.toml` 里加：
+
+```toml
+[link.dep.ffmpeg]
+prebuilt = "none"
+```
+
+再把它装上；程序要在别的机器上运行，那台也要装：
 
 | 系统 | 怎么装 |
 | --- | --- |
@@ -1098,6 +1149,14 @@ fr.close()?
 | macOS | `brew install ffmpeg` |
 | Windows | 在 MSYS2 里运行 `pacman -S mingw-w64-ucrt-x86_64-ffmpeg`，配合 Pion 链接时用的 UCRT64 GCC；运行程序时，它的 `ucrt64/bin` 要在 `PATH` 里 |
 
-iOS 和 Android 没有这样的系统库。给它们写的程序，或者不想让用户自己装东西的程序，要自带一份：[`bundled/`](bundled/README.md)（英文）为此构建 LGPL 许可的 FFmpeg，并写明程序要在 `pion.toml` 里加什么、为许可证要做什么。其中的 `-text` 版本还能画字幕和文字（`subtitles`、`drawtext`），大约多 2.5 MB；其他版本没有这些滤镜。系统目录总是最后才找，所以程序自带的那份优先。如果另一个依赖还是带进了主版本号不同的 FFmpeg，那么每次打开都会以 `Other(ffmpeg::LIBRARY_VERSION)` 失败，`message` 会说出是哪个库、两个版本各是多少。
+程序在 Linux 或 Windows 上还用了 [`ffmpeg_devices`](../ffmpeg_devices/README.zh.md)，也要加这两行：录制用的是系统里的 FFmpeg，一个程序里不能有两份。没加就链接不过，链接器的报错里有 `ERROR_two_ffmpegs_write__link_dep_ffmpeg__prebuilt_none`。
 
-这个包是 MIT 许可，不含 FFmpeg 的代码。FFmpeg 本身是 LGPL 2.1 或更高版本，`bundled/` 构建的也是；如果构建时带了 `libx264` 之类的部分，就是 GPL，Debian 和 Homebrew 的版本就是这样。**分发 `-text` 版本时，请按 LGPL 3**：它们包含 FreeType，严格来说，FreeType 的许可证和 LGPL 2.1 不能放在一起（[详细说明，英文](bundled/README.md#text-and-subtitles)）。其他版本可以继续按 2.1。和 FFmpeg 一起分发的程序，必须遵守它的许可证；`license()` 返回当前这份的许可证，对 `-text` 版本它也返回「LGPL version 2.1 or later」，因为 FFmpeg 自己就是这样说的。缺少这些库时，程序无法启动。
+### 其他系统，和自己编的 FFmpeg
+
+iOS、Android、Alpine 和其他处理器没有现成的 FFmpeg。程序的 `pion.toml` 里要像上面那样写 `prebuilt = "none"`，否则 `pionc` 会停在 `E_PREBUILT_SELECT`。[`bundled/`](bundled/README.md)（英文）能为 iOS 和 Android 编一份，也写明了还要加什么。其中的 `-text` 版本还能画字幕和文字，大约多 2.5 MB。系统目录总是最后才找，所以程序自带的那份优先。如果另一个依赖还是带进了主版本号不同的 FFmpeg，那么每次打开都会以 `Other(ffmpeg::LIBRARY_VERSION)` 失败，`message` 会说出是哪个库、两个版本各是多少。
+
+### 许可证
+
+这个包是 MIT 许可。它带的 FFmpeg 是 LGPL 2.1 或更高版本：什么许可的程序都可以带着它发布，不开源的也行，只要[做到 LGPL 要求的几件事](bundled/README.md#what-a-program-that-ships-them-has-to-do)（英文），主要是写明用了它、带上 `licenses/`、让那几个库保持单独的文件。系统里的 FFmpeg 如果带了 `libx264` 之类的部分，就是 GPL，Debian 和 Homebrew 的都是；带着那一份发布的程序，自己也得是 GPL。**分发 `-text` 版本时，请按 LGPL 3**：它们包含 FreeType，严格来说，FreeType 的许可证和 LGPL 2.1 不能放在一起（[详细说明，英文](bundled/README.md#text-and-subtitles)）。`license()` 返回当前这份的许可证，对 `-text` 版本它也返回「LGPL version 2.1 or later」，因为 FFmpeg 自己就是这样说的。
+
+这些许可证都不管专利。H.264、H.265 和 AAC 在一些国家有专利，由系统来编码也一样（[详细说明，英文](bundled/README.md#patents-not-legal-advice)）。要拿去做生意，请先找人确认。

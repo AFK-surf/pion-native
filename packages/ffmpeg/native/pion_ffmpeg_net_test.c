@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1426,6 +1427,24 @@ static int64_t open_secure(secure_t *s, const char *cert, const char *to, const 
     return r;
 }
 
+#ifdef __APPLE__
+// Certificates like those above, but with an RSA key as "RSA PRIVATE KEY", the one kind that SecureTransport took for a
+// server, and for less than the 825 days that Apple allows.
+static void make_certificates(const char *ca, const char *good, const char *other, const char *key) {
+    char dir[512], run[4096];
+    CHECK(mkdir(at(dir, "certificates"), 0700) == 0);
+    snprintf(run, sizeof(run),
+             "set -e; d='%s'; o=/usr/bin/openssl; exec 2>\"$d/log\"; $o ecparam -name prime256v1 -genkey -noout -out \"$d/ca.key\"; $o genrsa -out '%s' 2048; "
+             "$o req -x509 -new -key \"$d/ca.key\" -subj '/CN=Test authority' -days 300 -out '%s'; "
+             "one() { $o req -new -key '%s' -subj \"/CN=$1\" -out \"$d/csr\"; "
+             "printf 'subjectAltName=DNS:%%s\\nextendedKeyUsage=serverAuth\\n' $1 >\"$d/ext\"; "
+             "$o x509 -req -in \"$d/csr\" -CA '%s' -CAkey \"$d/ca.key\" -set_serial $3 -days 300 -sha256 -extfile \"$d/ext\" -out \"$2\"; }; "
+             "one localhost '%s' 2; one other.example '%s' 3; rm -r \"$d\"",
+             dir, key, ca, key, ca, good, other);
+    EQ(system(run), 0);
+}
+#endif
+
 static void test_tls(void) {
     if (!HAS("https") || !HAS("tls")) {
         printf("tls: skipped, this FFmpeg has none\n");
@@ -1436,6 +1455,9 @@ static void test_tls(void) {
     put_text(at(good, "good.pem"), FOR_LOCALHOST);
     put_text(at(other, "other.pem"), FOR_ANOTHER);
     put_text(at(key, "key.pem"), KEY);
+#ifdef __APPLE__
+    make_certificates(ca, good, other, key);
+#endif
     snprintf(with, sizeof(with), "ca_file=%s\nseekable=0\n", ca);
     secure_t s = {.key = key};
     const char *built = avformat_configuration();

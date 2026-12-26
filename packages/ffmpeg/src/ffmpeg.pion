@@ -1637,7 +1637,7 @@ pub struct VideoConfig {
   /// `yuv420p` and the like. Empty: 4:2:0 where the encoder has it, else its first one.
   pub pixel_format : String
   /// Bits per second. 0 is the encoder's own default, very low for some (`mpeg4`: 200,000). `libopenh264`, `h264_mf` and
-  /// `hevc_mf`, whose defaults do not go with the size of the picture, get a rate that does.
+  /// `hevc_mf`, whose defaults do not go with the size of the picture, get a quality or a rate that does.
   pub bit_rate : Int64
   /// The file that `Writer::measure` wrote for the same pictures and configuration: this is then the second of two
   /// passes. Empty: there is one.

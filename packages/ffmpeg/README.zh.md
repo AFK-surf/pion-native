@@ -790,7 +790,7 @@ let row = ffmpeg::Reader::open("shot%04d.png", ffmpeg::ReadOptions::{ ..ffmpeg::
 - **数据不完整**是错误（`INPUT_CUT`），FFmpeg 则会把剩下的一截做成一个短的数据包。文件、字节和 `Feed` 知道总长度，打开时就会报告；`Parts` 和管道要到最后才知道，会先给出所有完整的画面和声音，再报告。复制时加上 `keep_cut` 就照样接受，复制到最后一份完整的为止。
 - **选项都在打开之前检查**：哪种格式都没有的、这种格式没有的、写了两遍的、不能取这个值的，都是 `INPUT_OPTION`；当前这份 FFmpeg 没有的格式，或者不能从这种来源读的格式，是 `INPUT_FORMAT`。它们都是 `Other`，`message()` 会说出是哪个选项。
 - **编了号的图片**从第一个号码读起，这个号码要在 `start_number` 和它后面的四个之内（范围由 `start_number_range` 定），一直读到缺了的那个号码为止：中间断了，就到此结束。清点时还在、轮到它时却没了的图片是错误。不支持 `glob`，也不能用文件日期当时间（`ts_from_file`）。
-- **用 `Reader` 或 `Remuxer` 的 `open_url` 时**，每个选项只有一个位置：和数据有关的写进 `input`；和连接有关的写进 `network(options=..)`，也就是协议的选项、RTSP 的选项，以及怎么取播放列表（`http_persistent`、`allowed_extensions`）。写错了位置就是错误，会说出该写在哪里；下面列出的不允许的选项，写在那里同样不允许。`rtsp`、`rtp` 和 `sdp` 这几种格式由地址决定，不能写在 `input` 里。
+- **用 `Reader`、`Remuxer` 或 `Transcoder` 的 `open_url` 时**，每个选项只有一个位置：和数据有关的写进 `input`；和连接有关的写进 `network(options=..)`，也就是协议的选项、RTSP 的选项，以及怎么取播放列表（`http_persistent`、`allowed_extensions`）。写错了位置就是错误，会说出该写在哪里；下面列出的不允许的选项，写在那里同样不允许。`rtsp`、`rtp` 和 `sdp` 这几种格式由地址决定，不能写在 `input` 里。
 - `keyframes`、`keyframe_before` 和 `read_subtitles` 不接受 `input`。
 
 下面这些会被拒绝（`INPUT_REFUSED`，`message()` 会说明原因和该怎么做）。FFmpeg 5.1 到 9.1 里每一个解封装器的选项都在源码里读过；新出现的，或者某个构建自己加的，在有人看过之前一律拒绝。
@@ -798,7 +798,7 @@ let row = ffmpeg::Reader::open("shot%04d.png", ffmpeg::ReadOptions::{ ..ffmpeg::
 | | |
 | --- | --- |
 | 会打开别的文件，或者规定哪些可以打开：`enable_drefs`、`use_absolute_path`、`safe`、`sub_name`、`assetmaps`、`seg_format_options`、`allowed_extensions`、`extension_picky` 等 | 把文件放到这种格式会去找的地方 |
-| 会连接网络，或者规定怎么连接：`rtsp_transport`、`rtsp_flags`、`http_persistent`、`user_agent`、`timeout`、`listen_timeout`、`cert_file` 等，以及 `rtsp`、`rtp`、`sdp` 格式 | `Reader::open_url`、`Remuxer::open_url` |
+| 会连接网络，或者规定怎么连接：`rtsp_transport`、`rtsp_flags`、`http_persistent`、`user_agent`、`timeout`、`listen_timeout`、`cert_file` 等，以及 `rtsp`、`rtp`、`sdp` 格式 | `Reader::open_url`、`Remuxer::open_url`、`Transcoder::open_url` |
 | 由这个包决定的：`protocol_whitelist`、`format_whitelist`、`codec_whitelist`、`avioflags`、`seek2any` | |
 | 设备、`lavfi`、`dvdvideo`、`vapoursynth`，以及其他自己打开输入的格式 | |
 
@@ -1035,7 +1035,7 @@ fr.close()?
 ## 安全
 
 - 句柄（指向底层对象的编号）是私有的，每个只用一次：关掉之后，旧的不会碰巧指到后来的新对象。关闭时会先等进行中的调用结束；`close` 之后，任何线程上的调用都返回 `BadHandle`。同一个句柄上的调用一个接一个执行，不同句柄可以同时运行。
-- 路径永远只当作本地文件，不会当成网址；写文件时也一样，包括那种封装格式自己另外打开的所有文件。如果一个文件里提到其他文件（播放列表），也只能碰到本地文件；从字节打开的什么都碰不到。FFmpeg 只在 `Reader::open_url`、`Writer::open_url` 和 `Remuxer::open_url` 里连接网络。
+- 路径永远只当作本地文件，不会当成网址；写文件时也一样，包括那种封装格式自己另外打开的所有文件。如果一个文件里提到其他文件（播放列表），也只能碰到本地文件；从字节打开的什么都碰不到。FFmpeg 只在 `Reader::open_url`、`Writer::open_url`、`Remuxer::open_url` 和 `Transcoder::open_url` 里连接网络。
 - **`open_url` 的名单只管用什么协议，不管连的是谁**：陌生人给的地址，或者它背后的播放列表，仍然可能指向你内网里的机器。这种地址请用 `Feed` 或 `ffmpeg_stream`，照 `examples/remote` 和 `examples/play` 的做法来连。系统查询域名的过程无法打断：`timeout_ms`、`Cancel` 和 `close` 要等查完才起作用。
 - 默认会检查服务器的证书，也检查证书是不是发给这台服务器的。8.0 之前、用 OpenSSL 构建的 FFmpeg 做不到；对 `rtsps`，8.0 之前的所有版本都做不到。这时 `open_url` 以 `NET_UNVERIFIED` 失败：意思是这份 FFmpeg 没法检查，不是说服务器有问题。写上 `options=[("tls_verify", "0")]` 仍然能连，但**这样就不知道对方到底是谁**。用 mbedTLS 构建的 FFmpeg，需要用 `("ca_file", path)` 指定一份可信证书机构的文件。
 - FFmpeg 8.0 之前，要从一个地址打开 DASH 清单，`protocols=["file", "http", "https", "tls", "tcp"]` 必须写全，还要写 `("tls_verify", "0")`，否则返回 `NET_UNGUARDED`：对于清单里写的地址，那些版本不会遵守比这更严的限制。`ffmpeg_stream` 没有这个问题。
@@ -1072,13 +1072,14 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
-| 0.26.0 | FFmpeg 5.1 读不了 NV16 的画面，8.0 之前读不了 NV20 的画面：`Other(-38)`，只说「Function not implemented」 | 任何尺寸和位深都能读，和用新版 FFmpeg 时一样 | 不用改 |
-| 0.26.0 | 遇到当前 FFmpeg 不会转换的像素格式，`Other(-38)` 的 `message()` 只说「Function not implemented」 | 会写明是哪种格式、哪个版本的 FFmpeg，以及该怎么办 | 不用改 |
-| 0.26.0 | HDR 转成 SDR、每色 8 位的画面（`Rgba8`）先由 swscale 转换，再逐个像素处理 | 直接从视频自己的数值算出，更接近公式，这一步的耗时只有以前的五分之一到三分之一 | 不用改，除非程序会把画面和存好的逐字节比较 |
-| 0.26.0 | 高 720 像素及以上的 `xyz12`（数字影院）画面颜色不对，绿色最多差 12%，写出来的也不对；用 `Rgba16` 时一律偏亮，最多 0.4%，缩放过的最多差 12% | 每个颜色和精确值最多差 8 位的一级，和 `ffmpeg` 命令一样 | 不用改 |
+| 0.26.0 | MP4、MOV、Matroska、AVI、FLV 文件断掉时，`Transcoder` 和 `transcode` 转出一部较短的影片，并且算作成功 | 全部转完后报 `INPUT_CUT`（[哪些文件看得出来](#断掉的文件input_cutkeep_cut)）；`transcode` 不留文件 | 想留下能转的部分：报这个错之后调用 `stop`，再一直 `step` 到 `done` |
 | 0.26.0 | 标明有限范围的灰度影片（`gray`、`gray10le`、`ya8` 等）被当成全范围：黑读出来是 16，白是 235 | 黑是 0，白是 255，和播放器显示的一样；`ffmpeg` 命令则原样留着这些数值 | 程序里自己拉伸过的，要去掉那一步 |
 | 0.26.0 | `Writer` 写出的灰度影片，数值是全范围的，但 HEVC 和 AV1 的会被当成有限范围，H.264 的读回来是有限范围的 YUV：播放器里对比度都偏高 | 会写明是全范围 | 新写的不用管。以前写的，用[码流过滤器](#复制时改数据包bsf)复制一遍就能改正：`hevc_metadata=video_full_range_flag=1`、`h264_metadata=video_full_range_flag=1` 或 `av1_metadata=color_range=pc` |
-| 0.26.0 | MP4、MOV、Matroska、AVI、FLV 文件断掉时，`Transcoder` 和 `transcode` 转出一部较短的影片，并且算作成功 | 全部转完后报 `INPUT_CUT`（[哪些文件看得出来](#断掉的文件input_cutkeep_cut)）；`transcode` 不留文件 | 想留下能转的部分：报这个错之后调用 `stop`，再一直 `step` 到 `done` |
+| 0.26.0 | 高 720 像素及以上的 `xyz12`（数字影院）画面颜色不对，绿色最多差 12%，写出来的也不对；用 `Rgba16` 时一律偏亮，最多 0.4%，缩放过的最多差 12% | 每个颜色和精确值最多差 8 位的一级，和 `ffmpeg` 命令一样 | 不用改 |
+| 0.26.0 | 标明为 `xyzp12` 的裸视频（CIE XYZ，分三个平面，FFmpeg 9.1 新增的格式）会被当成 YUV 来读：颜色是错的，也不报错。只有 0.25.0 这样 | 报 `Other(-38)`，`message()` 写明是这种格式：FFmpeg 自己也不会转换它 | 裸视频换成别的像素格式。用 0.25.0 转出来的颜色是错的 |
+| 0.26.0 | HDR 转成 SDR、每色 8 位的画面（`Rgba8`）先由 swscale 转换，再逐个像素处理 | 直接从视频自己的数值算出，更接近公式，这一步的耗时只有以前的五分之一到三分之一 | 不用改，除非程序会把画面和存好的逐字节比较 |
+| 0.26.0 | FFmpeg 5.1 读不了 NV16 的画面，8.0 之前读不了 NV20 的画面：`Other(-38)`，只说「Function not implemented」 | 任何尺寸和位深都能读，和用新版 FFmpeg 时一样 | 不用改 |
+| 0.26.0 | 遇到当前 FFmpeg 不会转换的像素格式，`Other(-38)` 的 `message()` 只说「Function not implemented」 | 会写明是哪种格式、哪个版本的 FFmpeg，以及该怎么办 | 不用改 |
 | 0.25.0 | 常见 YUV 格式转成每色 8 位的画面（`Rgba8`）由 swscale 完成：相邻像素反差极大时，个别像素会错得很远；10 位全范围的画面平均偏暗 0.35 级 | 原尺寸时，每个颜色和精确值最多差一级。从 `Reader` 拿 RGBA 画面也快得多：1920 x 1080 的 H.264，连解码在内，每张用的处理器时间从 27.2 毫秒降到 9.9 毫秒（Linux，x86-64），从 10.9 毫秒降到 4.3 毫秒（Apple M5 Pro）。4K（每色 8 位、不用转换 HDR）在六台 Linux 机器上最多比 `ffmpeg` 命令多用 6 % | 不用改，除非程序会把画面和存好的逐字节比较：多数影片会有少量像素差一级 |
 | 0.25.0 | FFmpeg 把错误打印到程序的 stderr，遇到断掉的文件会刷几百行 | 默认不再往 stderr 打印，原因在 `message()` 里（[详见](#具体行为)） | 不用改。想和以前一样，用 `set_log_level(ffmpeg::LogLevel::Error)` |
 | 0.25.0 | 只有 `check_text` 和网络连接会换掉程序自己装的日志回调 | 第一次打开任何东西时就会换掉 | 在那之后再装你自己的 |

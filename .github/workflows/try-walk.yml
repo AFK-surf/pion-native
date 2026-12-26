@@ -1,0 +1,24 @@
+# Not for main: the first chapter of the guides, word for word, with released packages on Windows Server 2022.
+name: try-release-walk
+on:
+  push:
+    branches: [try/release-walk]
+permissions:
+  contents: read
+jobs:
+  walk:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { p: ffmpeg, tag: ffmpeg-v0.29.0, how: install, most: 12 }
+          - { p: whisper, tag: whisper-v0.2.3, how: install, most: 12 }
+    name: ${{ matrix.p }}, ${{ matrix.how }}
+    runs-on: windows-2022
+    timeout-minutes: ${{ matrix.most }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
+      - shell: cmd
+        run: C:\msys64\msys2_shell.cmd -defterm -here -no-start -ucrt64 -c "bash try/win-walk.sh ${{ matrix.p }} ${{ matrix.tag }} ${{ matrix.how }}"

@@ -1,0 +1,26 @@
+import "ffmpeg"
+
+// What is in out.mp4, and its picture at 1.5 s as look.jpg
+fn go(world : World) -> Result[Unit, ffmpeg::FfmpegError] {
+  let info = ffmpeg::probe("out.mp4")?
+  for s in info.streams {
+    io_println(world, "\{s.codec} \{s.width}x\{s.height}")
+  }
+  match ffmpeg::picture_at("out.mp4", 1500000L, width=640)? {
+    Some(p) => {
+      let _ = fs_write_bytes(world, "look.jpg", ffmpeg::encode_image(p, "jpeg", quality=60)?)
+    }
+    None => io_println(world, "no picture")
+  }
+  Ok(())
+}
+
+pub fn main(world : World) -> Int {
+  match go(world) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "failed: " + e.message())
+      1
+    }
+  }
+}

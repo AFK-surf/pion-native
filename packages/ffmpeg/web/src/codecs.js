@@ -802,9 +802,28 @@ export function isMadeRgb({ format, visibleRect }, { hdr, matrix, onlyBrowser })
   return true;
 }
 
+/**
+ * Whether a packet is a picture of HEVC that refers to ones before the key picture it comes after (RASL), which is shown later. They
+ * follow nearly every key picture of a phone's video, and nobody who starts there can decode them: Chrome leaves them out by itself,
+ * and Safari's decoder fails.
+ */
+function needsEarlier({ codec, description }, data) {
+  if (!codec.startsWith('hvc1')) return false;
+  const prefix = (description[21] & 3) + 1;
+  for (let at = 0; at + prefix < data.length; ) {
+    let size = 0;
+    for (let i = 0; i < prefix; i++) size = size * 256 + data[at++];
+    const type = (data[at] >> 1) & 63;
+    if (type < 32) return type === 8 || type === 9; // (what is not a slice, as SEI, can come before)
+    at += size;
+  }
+  return false;
+}
+
 /** The browser's decoder, for the packets of a job. It throws, and gives to `onError`, only errors marked by `browserError`. */
 export class Decoder {
   wantsKey = true; // it starts with a key picture, and seeking in some files does not
+  startUs = 0; // when that is shown
 
   constructor(config, { onPicture, onError, onMove }) {
     this.config = config;
@@ -834,6 +853,8 @@ export class Decoder {
   /** Whether it takes the packet on. */
   decode({ key, ptsUs, durationUs, data }) {
     if (this.wantsKey && !key) return false;
+    if (this.wantsKey) this.startUs = ptsUs;
+    else if (ptsUs < this.startUs && needsEarlier(this.config, data)) return false;
     this.wantsKey = false;
     this.ask(() => this.decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ptsUs, duration: durationUs, data })));
     return true;

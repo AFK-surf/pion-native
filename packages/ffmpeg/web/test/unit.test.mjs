@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, encoderFor, h264SpsInfo, hevcSpsInfo, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders } from '../src/codecs.js';
+import { bridgeEncoderFor, bridgeRangeMatches, Decoder, decoderFor, encoderFor, h264SpsInfo, hevcSpsInfo, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders } from '../src/codecs.js';
 import { isHevcBridgeWorthwhile, planCopy } from '../src/copy.js';
 import { COPY, CUT, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
@@ -234,6 +234,42 @@ test('a codec description that is cut short is not read beyond its end', async (
     assert.equal(await name('hevc', [1, 1, 0]), null);
   } finally {
     delete globalThis.VideoDecoder;
+  }
+});
+
+test('a decoder that starts in the middle does not get the pictures that need what was before', async () => {
+  let given = [];
+  Object.assign(globalThis, {
+    EncodedVideoChunk: class { constructor(init) { Object.assign(this, init); } },
+    VideoDecoder: class { configure() {} decode({ timestamp }) { given.push(timestamp); } async flush() {} reset() {} close() {} },
+  });
+  try {
+    const from = (config, packets) => {
+      given = [];
+      const decoder = new Decoder(config, {});
+      const taken = packets.map((packet) => (packet === 'flush' ? decoder.flush() : packet === 'restart' ? decoder.restart() : decoder.decode(packet)));
+      assert.deepEqual(taken.filter((x) => x === true).length, given.length);
+      return given;
+    };
+    // Its slice may come after what is none: here an SEI of 3 bytes. Each has its length before it, in `prefix` bytes.
+    const hevc = (prefix) => ({ codec: 'hvc1.2.4.L123.B0', description: Uint8Array.from({ length: 23 }, (_, i) => (i === 0 ? 1 : i === 21 ? 0xfc | (prefix - 1) : 0)) });
+    const packet = (type, ptsUs, prefix, key = type >= 16) => {
+      const unit = (type, size) => [...Array(prefix - 1).fill(0), size, type << 1, ...Array(size - 1).fill(1)];
+      return { key, ptsUs, durationUs: 1, data: new Uint8Array([...unit(39, 3), ...unit(type, 5)]) };
+    };
+    for (const prefix of [4, 2, 1]) {
+      const [cra, idr, rasl, ref, radl, next] = [21, 19, 8, 9, 7, 1].map((type) => (ptsUs) => packet(type, ptsUs, prefix));
+      const film = [cra(40), ref(20), rasl(10), rasl(30), next(60), next(50), cra(100), ref(80), rasl(70), rasl(90), next(110)];
+      assert.deepEqual(from(hevc(prefix), film), [40, 60, 50, 100, 80, 70, 90, 110]); // those of the second it can decode
+      assert.deepEqual(from(hevc(prefix), [...film.slice(0, 6), 'flush', ...film.slice(6)]), [40, 60, 50, 100, 110]);
+      assert.deepEqual(from(hevc(prefix), [...film.slice(0, 6), 'restart', ...film.slice(5)]), [40, 60, 50, 100, 110]);
+      assert.deepEqual(from(hevc(prefix), [idr(40), radl(20), radl(30), next(50)]), [40, 20, 30, 50]); // which need only that one
+    }
+    assert.deepEqual(from(hevc(4), [packet(21, 40, 4), { ...packet(8, 20, 4), data: new Uint8Array([0, 0, 0]) }]), [40, 20]); // cut short: for it to tell
+    assert.deepEqual(from({ codec: 'avc1.64001f', description: new Uint8Array(7) }, [packet(21, 40, 4), packet(8, 20, 4)]), [40, 20]);
+  } finally {
+    delete globalThis.VideoDecoder;
+    delete globalThis.EncodedVideoChunk;
   }
 });
 

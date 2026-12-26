@@ -718,7 +718,7 @@ pub fn Io::recv(
 /// nothing of it was sent, or the rest goes out with the next part, in front of it, and which of the two is not told. When
 /// more than 1 MiB of it is left, nothing can be sent on this connection any more, and `Io::send` fails with `Os` (32).
 /// A `Batch` does not wait for these: send on a connection with one or the other.
-/// Errors: `Invalid` (the part is empty or outside of `data`), `Closed`, `Canceled`, `TimedOut`, `Os` (32 or 104: the peer is gone; 32 also: nothing can be sent here any more).
+/// Errors: `Invalid` (the part is empty or outside of `data`), `Closed`, `Canceled`, `TimedOut`, `Os` (32 or 104: the peer is gone; 32 also: nothing can be sent here any more; 105, only on macOS: the system had no memory for all of it, and nothing can be sent here any more).
 /// Buffer: `data` stays yours. It is read before the call returns, never after.
 pub fn Io::send(
   self : Io,

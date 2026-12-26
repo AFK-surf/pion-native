@@ -114,7 +114,10 @@ typedef struct {
   _Alignas(SLOT_SIZE) _Atomic uint64_t state;
   _Atomic int64_t owner; /* handle of the Io it belongs to */
   int32_t fd, next_free, at; /* at: which slot this is */
-  _Atomic int32_t has;       /* an Io: so many things open that its `shutdown` closes, so 0 in the end; changed under the table's lock */
+  union {
+    _Atomic int32_t has;     /* an Io: so many things open that its `shutdown` closes, so 0 in the end; changed under the table's lock */
+    _Atomic int32_t whole;   /* a connection on macOS: see `whole_of` */
+  };
   _Atomic uint8_t kind;
   uint8_t direct, six, over; /* six: an IPv6 listener; over: an Io that takes no new handles, under the table's lock */
   uint8_t asked;             /* a listener: see `turn_wait` */
@@ -229,6 +232,7 @@ static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned p
     s->mute = 0;
 #endif
     if (is_thing(kind)) atomic_fetch_add(&io->has, 1);
+    atomic_store_explicit(&s->whole, 0, memory_order_relaxed);
 #ifdef HAS_BELLS
     atomic_store(&s->bell, -1);
 #endif
@@ -875,6 +879,115 @@ static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadli
     if (w) return w;
   }
 }
+/* ---- A Mac without memory ----
+ * What was sent and not read yet is kept in memory that all connections of a Mac share. Where many peers do not read, `send` says
+ * ENOBUFS, or ENOMEM on newer ones, for a connection that has room of its own too, and nothing tells when that is over. So it is
+ * tried again, 1 ms later at first and each time twice as long after that, up to `PAUSE_MOST`.
+ *
+ * But macOS takes what it is given in chains of `CHAIN` bytes. When it has no memory for the second or a later one it says that
+ * alone, not that the first ones went, and to try again would send them twice. A connection takes all or nothing only of what is no
+ * more than its SO_SNDLOWAT (`whole_of`). Of anything else nobody knows how much went, so nothing goes out there any more, and the
+ * caller is told. From then on this process gives the system no more than what goes whole, on all connections, until `CALM` bytes
+ * more went and it had memory for all of them. Always to do so would cost those who send 256 KB and more at once a quarter to two
+ * fifths of what they get through. */
+#define CHAIN 65536                /* kern.ipc.sosendmaxchain */
+#define LEAST 2048                 /* SO_SNDLOWAT of a connection for which nobody asked */
+#define CALM (INT64_C(512) << 20)  /* a Mac has no more of that memory for all, unless it was started with another limit */
+#define PAUSE_MOST 64              /* ms */
+enum { NO_MEMORY = -6001 };        /* only between those that send: nothing went, and it may be tried again */
+static _Atomic int64_t g_chains;   /* so many bytes more go in single chains */
+static int in_chains(void) { return atomic_load_explicit(&g_chains, memory_order_relaxed) > 0; }
+#ifdef __APPLE__
+/* Of so many bytes this connection takes all or nothing. It is told so when that begins to matter: with less room than that its `send`
+ * says EAGAIN. That is right as long as it always has the room. Once it had not, it is to take as much as there is again, and whoever waits
+ * there goes on as soon as there is a little, as without this. So from then on it is `LEAST`. */
+static int32_t whole_of(slot *s, int32_t len) {
+  int32_t n = atomic_load_explicit(&s->whole, memory_order_relaxed);
+  if (n || len <= LEAST || (len > CHAIN && !in_chains())) return n ? n : LEAST;
+  socklen_t size = sizeof n;
+  setsockopt(s->fd, SOL_SOCKET, SO_SNDLOWAT, &(int32_t){CHAIN}, size);
+  if (getsockopt(s->fd, SOL_SOCKET, SO_SNDLOWAT, &n, &size)) n = LEAST; /* less than that with a smaller buffer */
+  atomic_store_explicit(&s->whole, n, memory_order_relaxed);
+  return n;
+}
+static int has_no_room(slot *s) {
+  if (atomic_load_explicit(&s->whole, memory_order_relaxed) <= LEAST) return 0;
+  setsockopt(s->fd, SOL_SOCKET, SO_SNDLOWAT, &(int32_t){LEAST}, sizeof(int32_t));
+  atomic_store_explicit(&s->whole, LEAST, memory_order_relaxed);
+  return 1;
+}
+#else /* no other system says that of a connection: this is for the tests */
+static int32_t whole_of(slot *s, int32_t len) { (void)s; (void)len; return CHAIN; }
+static int has_no_room(slot *s) { (void)s; return 0; }
+#endif
+static int32_t send_failed(void) {
+#ifdef __APPLE__
+  if (errno == ENOBUFS || errno == ENOMEM) return NO_MEMORY;
+#endif
+  return -errno;
+}
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_no_memory, g_no_memory_behind;
+static int no_memory(int fd, const struct iovec *v, int32_t len) {
+  int32_t n = atomic_load(&g_no_memory_behind);
+  if (n && len > n && atomic_compare_exchange_strong(&g_no_memory_behind, &n, 0)) {
+    for (int32_t at = 0; n > 0;) {
+      ssize_t went = send(fd, (const char *)v->iov_base + at, n < (int32_t)v->iov_len - at ? (size_t)n : v->iov_len - (size_t)at, SEND_FLAGS);
+      if (went < 0 && errno != EAGAIN) abort();
+      if (went < 0) { poll(&(struct pollfd){.fd = fd, .events = POLLOUT}, 1, 10); continue; }
+      n -= (int32_t)went;
+      if ((at += (int32_t)went) == (int32_t)v->iov_len) { v++; at = 0; }
+    }
+    return 1;
+  }
+  n = atomic_load(&g_no_memory);
+  while (n > 0 && !atomic_compare_exchange_weak(&g_no_memory, &n, n - 1)) {}
+  return n != 0;
+}
+#else
+#define no_memory(fd, v, len) 0
+#endif
+/* What lies at these `n` places, `len` bytes together, as far as it goes in one call: how much that was, -EAGAIN when there is no
+ * room, NO_MEMORY, or what the caller is told. */
+static int32_t send_some(slot *s, struct iovec *v, int32_t n, int32_t len) {
+  for (;;) {
+    int32_t whole = whole_of(s, len);
+    ssize_t r = NO_MEMORY;
+    if (len > whole && in_chains()) {
+      if (n > 1) return -EAGAIN; /* the first of them goes alone then */
+      len = whole;
+    }
+#if defined(__APPLE__) && defined(PION_AIO_TESTING)
+    int32_t least;
+    socklen_t size = sizeof least;
+    if (!getsockopt(s->fd, SOL_SOCKET, SO_SNDLOWAT, &least, &size) && least < (len < whole ? len : whole)) abort();
+#endif
+    if (!no_memory(s->fd, v, len)) {
+      do r = n > 1 ? sendmsg(s->fd, &(struct msghdr){.msg_iov = v, .msg_iovlen = n}, SEND_FLAGS) : send(s->fd, v->iov_base, (size_t)len, SEND_FLAGS);
+      while (r < 0 && errno == EINTR);
+      if (r < 0) r = send_failed();
+    }
+    if (r == -EAGAIN && has_no_room(s)) continue;
+    if (r > 0 && in_chains()) atomic_fetch_sub(&g_chains, r);
+    if (r != NO_MEMORY) return (int32_t)r;
+    atomic_store(&g_chains, CALM);
+    if (len <= whole) return NO_MEMORY;
+    shutdown(s->fd, SHUT_WR);
+    return -ENOBUFS;
+  }
+}
+static int64_t next_pause(int32_t *ms) {
+  int64_t until = now_ns() + *ms * INT64_C(1000000);
+  if (*ms < PAUSE_MOST) *ms *= 2;
+  return until;
+}
+/* 0: it may be tried again now. Else why the call has to end; a `close` is seen between two of these. */
+static int32_t until_memory(slot *s, task *t, int32_t *ms, int64_t deadline) {
+  if (deadline == 0) return TIMED_OUT;
+  int64_t until = next_pause(ms);
+  int32_t e = wait_fd(-1, 0, s, NULL, t, until < deadline ? until : deadline);
+  return e == TIMED_OUT && until < deadline ? 0 : e;
+}
 /* `done`: how much went, whatever became of the rest. */
 static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline, int32_t *done) {
 #ifdef FIBERS
@@ -883,15 +996,16 @@ static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t 
 #endif
   if (t_sched) fiber_turn_amid();
 #endif
+  int32_t pause = 1;
   for (*done = 0; *done < len;) {
     if (take_cancel(t)) return CANCELED;
-    ssize_t n = send(s->fd, p + *done, (size_t)(len - *done), SEND_FLAGS);
-    if (n >= 0) { *done += (int32_t)n; continue; }
-    int e = errno;
+    struct iovec v = {.iov_base = (void *)(uintptr_t)(p + *done), .iov_len = (size_t)(len - *done)};
+    int32_t n = send_some(s, &v, 1, len - *done), w;
+    if (n >= 0) { *done += n; pause = 1; continue; }
     if (is_closing(s)) return CLOSED;
-    if (e == EINTR) continue;
-    if (e != EAGAIN) return -e;
-    int32_t w = wait_fd(s->fd, POLLOUT, s, NULL, t, deadline);
+    if (n == -EAGAIN) w = wait_fd(s->fd, POLLOUT, s, NULL, t, deadline);
+    else if (n == NO_MEMORY) w = until_memory(s, t, &pause, deadline);
+    else return n;
     if (w) return w;
   }
   return 0;
@@ -1113,6 +1227,7 @@ struct op {
   int32_t all;     /* a standing receive: goes on after every piece of data, see `take` */
   int32_t resting; /* its last piece was not handed out yet */
   int32_t single; /* it met an empty pool: a piece at a time */
+  int32_t pause;  /* a send: so many ms until it is tried again when the system has no memory for it, see `until_memory` */
   int64_t gen, target, made, at, tag, order, ret; /* ret: what a pool thread got */
   slot *s;
   void *obj; /* what Pion has for `target`, counted, see `pion_aio_batch_keep` */
@@ -1261,6 +1376,10 @@ static void heap_fix(batch *b, int32_t at) {
     at = c;
   }
   heap_put(b, at, i);
+}
+static void heap_add(batch *b, int32_t i) {
+  b->heap[b->timers] = i;
+  heap_fix(b, b->timers++);
 }
 static void heap_remove(batch *b, int32_t i) {
   int32_t at = b->ops[i].heap, last = b->heap[--b->timers];
@@ -1677,6 +1796,7 @@ static void look_behind(int fd, int64_t got, int32_t asked, watch *w) {
 static int attempt(batch *b, int32_t i, watch *w) {
   op *o = &b->ops[i];
   int side = side_of(o->kind);
+  if (o->heap >= 0) heap_remove(b, i); /* its connection has news before its pause is over */
   for (;;) {
     int64_t n;
     if (is_closing(o->s)) { finish(b, i, CLOSED); return 1; } /* the bell of a listener says only that */
@@ -1686,21 +1806,27 @@ static int attempt(batch *b, int32_t i, watch *w) {
       return 1;
     }
     if (o->kind == PION_AIO_ACCEPT && table_full()) { finish(b, i, -ENFILE); return 1; }
-    if (o->kind == PION_AIO_ACCEPT) n = take_client(o->s->fd);
-    else if (o->kind == PION_AIO_RECV) n = recv(o->s->fd, op_ptr(b, o), (size_t)o->len, MSG_DONTWAIT);
-    else n = send(o->s->fd, op_ptr(b, o), (size_t)(o->len - o->done), SEND_FLAGS);
+    if (o->kind == PION_AIO_SEND) n = send_some(o->s, &(struct iovec){.iov_base = op_ptr(b, o), .iov_len = (size_t)(o->len - o->done)}, 1, o->len - o->done);
+    else if (o->kind == PION_AIO_RECV) n = recv_now(o->s->fd, op_ptr(b, o), o->len);
+    else if ((n = take_client(o->s->fd)) < 0) n = -errno;
     if (n >= 0) {
       if (o->kind == PION_AIO_ACCEPT) { finish(b, i, conn_new(b->io->self, (int)n)); return 1; }
       /* A short read says nothing: it also ends at urgent data, and at what came before the peer finished. */
       if (o->kind == PION_AIO_RECV) { look_behind(o->s->fd, n, o->len, w); finish(b, i, n); return 1; }
       o->done += (int32_t)n;
+      o->pause = 1;
       if (o->done < o->len) continue;
       finish(b, i, 0);
       return 1;
     }
-    if (errno == EINTR || (o->kind == PION_AIO_ACCEPT && client_gone(errno) && !is_closing(o->s))) continue;
-    if (errno == EAGAIN) { w->can[side] = 0; return 0; }
-    finish(b, i, -errno);
+    if (o->kind == PION_AIO_ACCEPT && client_gone((int)-n) && !is_closing(o->s)) continue;
+    if (n == -EAGAIN) { w->can[side] = 0; return 0; }
+    if (n == NO_MEMORY) { /* no event will say when: it stays the first of its chain and stands among the timers */
+      o->at = next_pause(&o->pause);
+      heap_add(b, i);
+      return 0;
+    }
+    finish(b, i, n);
     return 1;
   }
 }
@@ -2345,7 +2471,8 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
       while (b->timers && b->ops[b->heap[0]].at <= now) {
         int32_t i = b->heap[0];
         heap_remove(b, i);
-        finish(b, i, 0);
+        if (b->ops[i].kind == PION_AIO_TIMER) finish(b, i, 0);
+        else start(b, i); /* a send, see `attempt` */
       }
     }
     if (io->mode == PION_AIO_FAKE) {
@@ -3509,7 +3636,7 @@ int64_t pion_aio_batch_open(int64_t h, int32_t ops, int32_t buf_size) {
   b->in_use = calloc(n, 1);
   b->buf_gen = calloc(n, sizeof *b->buf_gen);
   b->free_bufs = calloc(n, sizeof *b->free_bufs);
-  b->heap = calloc(n, sizeof *b->heap);
+  b->heap = calloc(2 * n, sizeof *b->heap);
   b->pieces = calloc(n, sizeof *b->pieces);
   /* Each on a sector, for files opened past the cache; below one sector none can be used there. */
   b->stride = buf_size < 512 ? (size_t)buf_size : ((size_t)buf_size + 511) & ~(size_t)511;
@@ -3656,6 +3783,7 @@ static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32
   o->kind = kind;
   o->all = all;
   o->resting = o->single = 0;
+  o->pause = 1;
   o->state = QUEUED;
   o->buf = bi;
   o->from = from;
@@ -3684,9 +3812,7 @@ static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32
   if (kind == PION_AIO_TIMER) {
     o->state = RUN;
     o->at = at > INT64_MAX / 4000000 ? FOREVER : io->mode == PION_AIO_FAKE ? at : now_ns() + at * 1000000;
-    b->heap[b->timers++] = i;
-    o->heap = b->timers - 1;
-    heap_fix(b, o->heap);
+    heap_add(b, i);
     return r;
   }
   if (chain_of(b, kind) >= 0) {
@@ -3965,6 +4091,11 @@ void pion_aio_test_lose_port(int32_t lost) {
 #endif
 }
 void pion_aio_test_no_thread(void) { atomic_store(&g_no_thread, 1); }
+#ifndef _WIN32
+int32_t pion_aio_test_no_memory(int32_t times) { return atomic_exchange(&g_no_memory, times); }
+int32_t pion_aio_test_no_memory_behind(int32_t bytes) { return atomic_exchange(&g_no_memory_behind, bytes); }
+int64_t pion_aio_test_chains(int64_t bytes) { return atomic_exchange(&g_chains, bytes); }
+#endif
 void pion_aio_test_threads_left(int32_t n) { atomic_store(&g_threads_left, n); }
 void pion_aio_test_full(int32_t full) { atomic_store(&g_full, full); }
 void pion_aio_test_skip_slots(int32_t to) {
@@ -4018,6 +4149,7 @@ int32_t pion_aio_test_batch(int64_t h, int32_t idle) {
 #endif
   MUST(nall == b->nall && in[0] == b->nfree_bufs && in[LENT_OUT] == nlent && (nall || !nlent));
   MUST(b->owed >= 0 && b->passed >= 0 && b->npieces <= b->ndone);
+  for (int32_t i = 0; i < b->timers; i++) MUST(b->ops[b->heap[i]].heap == i && b->ops[b->heap[i]].state == RUN);
 #undef MUST
   free(where);
   unpin(s);

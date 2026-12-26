@@ -159,6 +159,12 @@ int32_t pion_aio_test_batch(int64_t b, int32_t idle);
 int32_t pion_aio_test_open_handles(void);
 int32_t pion_aio_test_fd(int64_t h); /* the descriptor behind a handle that is open */
 void pion_aio_test_no_thread(void);
+/* Not on Windows, and not where the kernel sends (io_uring). The next so many calls that send find no memory in the system, or
+ * with -1 all of them. Or the next one that has more than so many bytes to send, but these go first. Each gives what was left. */
+int32_t pion_aio_test_no_memory(int32_t times);
+int32_t pion_aio_test_no_memory_behind(int32_t bytes);
+/* The process sends in chains for so many bytes more, instead of for so many as it gives. */
+int64_t pion_aio_test_chains(int64_t bytes);
 void pion_aio_test_threads_left(int32_t n);
 void pion_aio_test_post_gap(int32_t us); /* so long after a wake of `Fibers` is on the list comes its signal */
 void pion_aio_test_late(int64_t ns); /* how late whoever slept has to be to go on in any case with `Fibers`; 0 is as without a test */

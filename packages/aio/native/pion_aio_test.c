@@ -1142,6 +1142,100 @@ static void test_order(int64_t io, int64_t l) {
   pion_aio_batch_close(b);
 }
 
+#ifndef _WIN32
+/* The system has no memory for what the batch sends: it does everything else and tries that again later, in the same order. Where
+ * the kernel sends (io_uring) it never says so. */
+static void sent(int64_t b, int tag, int32_t res) {
+  pion_aio_done d = one(b);
+  IS(d.tag, tag);
+  IS(d.res, res);
+  pion_aio_batch_free(b, d.buf);
+  IS(pion_aio_test_batch(b, 0), 0);
+}
+static int64_t sends_nth(int64_t b, int64_t c, int tag) {
+  int64_t h = buf_of(b), op;
+  IS(pion_aio_batch_copy_in(b, h, 0, &"0123"[tag], 1), 0);
+  CHECK((op = pion_aio_batch_submit(b, PION_AIO_SEND, c, h, 0, 1, 0, tag)) > 0);
+  return op;
+}
+static void test_batch_no_memory(int64_t io, int64_t l) {
+  int raw[2];
+  char x;
+  pthread_t t;
+  pion_aio_done d;
+  int64_t c[2] = {pair(io, l, &raw[0]), pair(io, l, &raw[1])}, b = pion_aio_batch_open(io, 4, 3 << 20), op[4];
+  pion_aio_test_no_memory(1000);
+  for (int i = 0; i < 4; i++) op[i] = sends_nth(b, c[i / 3], i); /* three on one connection, and one on the other */
+  CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 10, 4) > 0);
+  d = one(b);
+  if (d.tag != 4) { /* the kernel sends */
+    IS(pion_aio_test_no_memory(0), 1000);
+    pion_aio_batch_close(b);
+    for (int i = 0; i < 2; i++) { hang_up(raw[i]); pion_aio_close(io, c[i]); }
+    return;
+  }
+  CHECK(pion_aio_test_no_memory(-1) < 999);
+  pion_aio_batch_cancel(b, op[0]);
+  sent(b, 0, PION_AIO_E_CANCELED);
+  IS(pion_aio_batch_wait(b, &d, 1, 10), 0);
+  pion_aio_close(io, c[1]);
+  sent(b, 3, PION_AIO_E_CLOSED);
+  pion_aio_test_no_memory(0);
+  for (int i = 1; i < 3; i++) {
+    sent(b, i, 0);
+    raw_read(raw[0], &x, 1);
+    IS(x, '0' + i);
+  }
+  /* Amid large ones, whose connection has news meanwhile. */
+  unsigned char *p = malloc(3 << 20);
+  for (int i = 1; i <= 2; i++) {
+    int64_t h = buf_of(b);
+    memset(p, i, 3 << 20);
+    IS(pion_aio_batch_copy_in(b, h, 0, p, 3 << 20), 0);
+    CHECK(pion_aio_batch_submit(b, PION_AIO_SEND, c[0], h, 0, -1, 0, i) > 0);
+  }
+  free(p);
+  CHECK(!pthread_create(&t, NULL, slow_reader, &raw[0]));
+  for (int i = 1, n, k = 0; i <= 2; k++) {
+    if (k % 4 == 0) pion_aio_test_no_memory(1);
+    CHECK((n = pion_aio_batch_wait(b, &d, 1, 2)) >= 0);
+    IS(pion_aio_test_batch(b, 0), 0);
+    if (!n) continue;
+    IS(d.tag, i++);
+    IS(d.res, 0);
+    pion_aio_batch_free(b, d.buf);
+  }
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_no_memory(-1);
+  sends_nth(b, c[0], 0);
+  pion_aio_batch_close(b); /* with one that waits */
+  pion_aio_test_no_memory(0);
+  hang_up(raw[0]);
+  hang_up(raw[1]);
+  pion_aio_close(io, c[0]);
+  CHECK(pion_aio_test_chains(0) > 0);
+  /* And behind a part of something large: that part comes once, and nothing behind it. */
+  static char much[200 << 10], got[sizeof much];
+  for (size_t i = 0; i < sizeof much; i++) much[i] = (char)(i * 31 >> 3);
+  c[0] = pair(io, l, &raw[0]);
+  b = pion_aio_batch_open(io, 4, sizeof much);
+  int64_t h = buf_of(b);
+  IS(pion_aio_batch_copy_in(b, h, 0, much, sizeof much), 0);
+  pion_aio_test_no_memory_behind(64 << 10);
+  CHECK(pion_aio_batch_submit(b, PION_AIO_SEND, c[0], h, 0, -1, 0, 0) > 0);
+  sends_nth(b, c[0], 1);
+  sent(b, 0, -ENOBUFS);
+  sent(b, 1, -EPIPE);
+  IS(pion_aio_test_no_memory_behind(0), 0);
+  CHECK(pion_aio_test_chains(0) > 0);
+  raw_read(raw[0], got, 64 << 10);
+  CHECK(!memcmp(got, much, 64 << 10));
+  IS(get(raw[0], got, 1), 0);
+  pion_aio_batch_close(b);
+  hang_up(raw[0]);
+  pion_aio_close(io, c[0]);
+}
+#endif
 static void test_limits(int64_t io, int64_t l) {
   pion_aio_done d[4];
   int64_t b = pion_aio_batch_open(io, 2, 16), o = sub(b, PION_AIO_ACCEPT, l, 0);
@@ -3276,6 +3370,9 @@ static void test_backend(void) {
   RUN(test_batch_net(io, l));
   RUN(test_short_reads(io, l));
   RUN(test_order(io, l));
+#ifndef _WIN32
+  RUN(test_batch_no_memory(io, l));
+#endif
   RUN(test_limits(io, l));
   RUN(test_crowd(io, l));
   RUN(test_fair(io));

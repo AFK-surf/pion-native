@@ -773,6 +773,10 @@ On macOS and iOS, whichever implementation runs:
 - Only on iOS, and where something else than `pionc` linked the program: `io.take` and `io.put` hear of a cancel up to 50 ms
   late, and a `put` that waits for room looks once a millisecond. On Windows that is so in a program built with MSVC.
 - A listener keeps at most 128 clients waiting, unless the system was told otherwise (`kern.ipc.somaxconn`).
+- What was sent and not read yet is kept in memory that all programs share, 64 to 512 MB by how much the Mac has. When many
+  peers do not read and there is none left, a `send` waits until there is some, within its time limit. Give it at most 64 KiB
+  at once if that may happen: of more macOS does not say how much went, so such a `send` may end with `Os(105)`, and then
+  nothing can be sent on that connection any more. Close it. On a connection that was full before, that may happen from 2 KiB on.
 
 On Windows, whichever implementation runs:
 

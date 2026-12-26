@@ -276,6 +276,27 @@ static void udp_calls(int64_t io) {
   free(big);
   free(got);
 }
+/* The system has no memory for it: it is tried again after 1, 2 and 4 ms, or until the limit. One at a time, since that holds for
+ * all who send. */
+static void udp_no_memory(int64_t io) {
+#ifndef _WIN32
+  int64_t a[4], b[4], s = udp_at(io, "127.0.0.1", a), t = udp_at(io, "127.0.0.1", b), at = now_us();
+  from_t who;
+  char p[16];
+  CHECK(s > 0 && t > 0);
+  IS(pion_aio_test_no_memory(3), 0);
+  IS(arrives(io, t, s, a, "late", 4, p, 16, &who), 4);
+  CHECK(now_us() - at >= 7000);
+  IS(pion_aio_test_no_memory(-1), 0);
+  IS(pion_aio_send_to(io, t, "x", 1, a, 0), PION_AIO_E_TIMED_OUT);
+  IS(pion_aio_send_to(io, t, "x", 1, a, 5), PION_AIO_E_TIMED_OUT);
+  IS(pion_aio_test_no_memory(0), -1);
+  pion_aio_close(io, s);
+  pion_aio_close(io, t);
+#else
+  (void)io;
+#endif
+}
 /* What is at `::` hears both kinds, so it never gets the port of an IPv4 socket, which would hear all that comes by IPv4. */
 static void both_kinds(int64_t io) {
   enum { HELD = 100, TRIES = 500 };
@@ -334,6 +355,7 @@ static void test_names_and_datagrams(int64_t io) {
   names_calls(io);
   address_calls(io);
   udp_calls(io);
+  udp_no_memory(io);
   both_kinds(io);
   if (g_mode == PION_AIO_SINGLE) return; /* no task runs beside another one there */
   IS(pion_aio_group_enter(io), 0);

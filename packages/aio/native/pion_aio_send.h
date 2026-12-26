@@ -325,10 +325,10 @@ static AWAY int32_t send_now(slot *s, part *v, int32_t n) {
   DWORD went;
   return WSASend(sock_of(s->fd), v, (DWORD)n, &went, 0, NULL, NULL) ? last_error() : (int32_t)went;
 #else
-  struct msghdr m = {.msg_iov = v, .msg_iovlen = n};
-  ssize_t went;
-  do went = sendmsg(s->fd, &m, SEND_FLAGS); while (went < 0 && errno == EINTR);
-  return went < 0 ? -errno : (int32_t)went;
+  int32_t all = 0;
+  for (int32_t i = 0; i < n; i++) all += (int32_t)v[i].iov_len;
+  all = send_some(s, v, n, all);
+  return all == NO_MEMORY ? -EAGAIN : all; /* `do_send` waits for either */
 #endif
 }
 static AWAY int32_t send_alone(slot *s, task *t, sending *x, int64_t deadline) {
@@ -339,10 +339,13 @@ static AWAY int32_t send_alone(slot *s, task *t, sending *x, int64_t deadline) {
 /* What goes along in the next call. With the lock. */
 static int32_t gather(sending *first, const sending *me, part *v) {
   sending *x = first;
-  int32_t n = 0, all = 0;
+  int32_t n = 0, all = 0, most = SEND_BYTES;
+#ifndef _WIN32
+  if (in_chains()) most = CHAIN;
+#endif
   do {
     int32_t has = x->len - x->done;
-    if (n && has > SEND_BYTES - all) break;
+    if (n && has > most - all) break;
     v[n++] = PART(x->p + x->done, has);
     all += has;
     if (x != me && !x->left) atomic_store_explicit(&x->at, WITH_SYSTEM, memory_order_relaxed);

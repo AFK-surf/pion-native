@@ -91,7 +91,8 @@ static void ring_ask(sched *s, int64_t wait) {
   }
   if (!s->timers) return;
   int64_t now = now_ns();
-  while (s->timers && s->timers->lim.until <= now) fiber_got(s->timers, -ECANCELED);
+  fiber *f;
+  for (int left = timer_turn(n > 0 ? n : 0); (f = timer_over(s, now, left)); left--) fiber_got(f, -ECANCELED);
 }
 
 static int32_t fiber_stop(sched *s, int64_t deadline) {

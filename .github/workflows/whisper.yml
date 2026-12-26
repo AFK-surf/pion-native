@@ -96,24 +96,6 @@ jobs:
             mv real.rc.part real.rc
           ) >real.log 2>&1 </dev/null &
 
-      - name: Name the missing system packages
-        id: apt
-        if: matrix.target == 'linux-x86_64'
-        run: sh scripts/ci-apt.sh missing
-
-      - name: Restore system packages
-        if: matrix.target == 'linux-x86_64' && steps.apt.outputs.packages != ''
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/debs
-          key: ${{ steps.apt.outputs.key }}
-
-      - name: Install system packages
-        if: matrix.target == 'linux-x86_64' && steps.apt.outputs.packages != ''
-        env:
-          PACKAGES: ${{ steps.apt.outputs.packages }}
-        run: sh scripts/ci-apt.sh install "$RUNNER_TEMP/debs" "$PACKAGES"
-
       - name: Fetch pionc
         if: matrix.pion
         uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c

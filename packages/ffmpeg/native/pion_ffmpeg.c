@@ -8778,10 +8778,11 @@ static char *full_path(const char *path) {
         return NULL;
     }
 #endif
-    size_t len = (relative ? strlen(here) + 1 : 0) + strlen(path) + 1;
+    const char *folder = !relative || strcmp(here, "/") == 0 ? "" : here;
+    size_t len = strlen(folder) + strlen(path) + 2;
     char *out = malloc(len);
     if (out != NULL) {
-        snprintf(out, len, "%s%s%s", relative ? here : "", relative ? "/" : "", path);
+        snprintf(out, len, "%s%s%s", folder, relative ? "/" : "", path);
     }
     free(here);
     return out;
@@ -8833,18 +8834,16 @@ static int same_path(const char *a, const char *b) {
 
 // What FFmpeg gets for the listed file, or folder, that `path` is, or NULL.
 static const char *listed_file(const allowed_files_t *files, const char *path, int is_dir) {
-    // A relative path means what it did in the list: a transcoder builds its graphs later, when the program may be in
-    // another folder.
-    for (int i = 0; i < files->n; i++) {
-        if (strcmp(files->path[i], path) == 0) {
-            path = files->full[i];
-            break;
-        }
+    // A path that is in the list means what it did there: a transcoder builds its graphs later, when the program may be in
+    // another folder. And of several names for one file it is the one that counts, for some filters go by how it ends.
+    int own = 0;
+    while (own < files->n && strcmp(files->path[own], path) != 0) {
+        own++;
     }
-    char *real = files->n > 0 ? real_path(path) : NULL;
+    char *real = files->n > 0 ? real_path(own < files->n ? files->full[own] : path) : NULL;
     const char *found = NULL;
-    for (int i = 0; real != NULL && found == NULL && i < files->n; i++) {
-        if (files->is_dir[i] == is_dir && same_path(files->real[i], real)) {
+    for (int i = 0; real != NULL && i < files->n; i++) {
+        if ((found == NULL || i == own) && files->is_dir[i] == is_dir && same_path(files->real[i], real)) {
             found = files->full[i];
         }
     }
@@ -8863,9 +8862,16 @@ static void free_files(allowed_files_t *files) {
     free(files->is_dir);
 }
 
-// Says which path of the list cannot be used, and for a relative one where it leads.
+// Says which path of the list cannot be used and why, and for a relative one where it leads.
 static int32_t refuse_file(int32_t st, const char *path, const char *full) {
-    const char *what = st == PION_FFMPEG_E_BAD_ARG ? ", which is no file and no folder" : "";
+    char what[AV_ERROR_MAX_STRING_SIZE + 32] = ", which is no file and no folder";
+    if (st == AVERROR(ENOENT)) {
+        snprintf(what, sizeof(what), ", which is not there");
+    } else if (st != PION_FFMPEG_E_BAD_ARG) {
+        char why[AV_ERROR_MAX_STRING_SIZE];
+        av_strerror(st, why, sizeof(why)); // always fills `why`
+        snprintf(what, sizeof(what), ", which cannot be used: %s", why);
+    }
     return full == NULL || is_absolute(path)
                ? why_says(st, "`files` lists '%s'%s", path_end(path).s, what)
                : why_says(st, "`files` lists '%s', here '%s'%s", path_end(path).s, path_end(full).s, what);

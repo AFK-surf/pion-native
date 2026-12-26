@@ -3105,12 +3105,16 @@ static void test_filter_relative(void) {
         }
     }
 #if !defined(_WIN32)
-    // `lut3d` goes by how a name ends, and that is the one of the link.
+    // `lut3d` goes by how a name ends, and that is the one of the link, also where its file is listed before it.
+    static const int64_t both[] = {1, 1, 2, 0, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, 0};
     char link[512];
     CHECK(symlink("r.table", at(link, "s.cube")) == 0);
-    int64_t linked = with_file("lut3d=./s.cube", "s.cube");
-    CHECK(linked > 0);
-    EQ(pion_ffmpeg_filter_close(linked), 0);
+    int64_t linked[] = {with_file("lut3d=./s.cube", "s.cube"), graph("lut3d=s.cube", NAMES("in\0r.table\0s.cube"), both)};
+    for (int i = 0; i < 2; i++) {
+        CHECK(linked[i] > 0);
+        EQ(pion_ffmpeg_filter_close(linked[i]), 0);
+    }
+    CHECK(graph("lut3d=r.table", NAMES("in\0s.cube\0r.table"), both) < 0); // its own ending is none that `lut3d` knows
     CHECK(unlink(link) == 0);
 #endif
     CHECK(chdir(here) == 0);

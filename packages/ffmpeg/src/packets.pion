@@ -281,8 +281,8 @@ pub fn PacketReader::codec_data(self : PacketReader, stream : Int) -> Result[Byt
   Ok(out)
 }
 
-/// How many packets have been demuxed so far. After `next` returns an error on a damaged or truncated file,
-/// this tells at which packet reading failed.
+/// How many packets have been demuxed so far, those of streams that nobody asked for too. After `next` returns an
+/// error on a damaged or truncated file, this tells at which packet reading failed.
 pub fn PacketReader::packets_read(self : PacketReader) -> Result[Int64, FfmpegError] {
   let (p, _) = inspect_counts(self.handle)?
   Ok(p)

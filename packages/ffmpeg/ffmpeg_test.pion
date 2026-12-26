@@ -1021,7 +1021,8 @@ test "filters: lut3d reads a listed file, however its path is written, and no ot
     Ok(_) => panic("a relative path that leads nowhere")
     Err(e) => {
       let said = e.message()
-      expect(e == FfmpegError::NotFound && said.contains("`files` lists 'none.cube', here '"), said)
+      let told = said.contains("`files` lists 'none.cube', here '") && said.contains("none.cube', which is not there")
+      expect(e == FfmpegError::NotFound && told, said)
     }
   }
   if dir.starts_with("/") {

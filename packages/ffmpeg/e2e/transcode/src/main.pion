@@ -42,6 +42,13 @@ fn run(row : String) -> Result[Unit, ffmpeg::FfmpegError] {
       let kept = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "copy" }
       ffmpeg::transcode("in.mp4", "out.mp4", video=Some(kept), audio_filter="loudnorm")
     }
+    // What the README says of a chip and of a card. No command stands beside these two, so `compare.sh` only has them compiled.
+    "mac" => {
+      ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "hevc_videotoolbox" }), hardware=ffmpeg::Hardware::Auto)
+    }
+    "nvidia" => {
+      ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width=1920, height=1080), encoder: "h264_nvenc", pixel_format: "nv12" }), hardware=ffmpeg::Hardware::Auto)
+    }
     _ => Err(ffmpeg::FfmpegError::BadArg)
   }
 }

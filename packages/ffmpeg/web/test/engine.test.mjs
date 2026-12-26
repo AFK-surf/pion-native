@@ -580,11 +580,18 @@ test('the export goes to memory and to a file alike', async () => {
 });
 
 test('cancelling ends the work and leaves nothing behind', async () => {
-  for (const by of ['browser', 'ffmpeg']) {
-    const r = await page.run(async (by) => {
+  const near = { fromUs: 0, x: 0.3, y: 0.2, width: 0.4 };
+  for (const by of ['browser', 'ffmpeg']) for (const isNear of [false, true]) {
+    const zoomed = (untilUs) => (isNear ? { zooms: [{ ...near, untilUs, easeUs: untilUs / 3 }] } : {});
+    const r = await page.run(async (by, longZoom, shortZoom) => {
       const media = await load('mpeg4.mp4', by);
+      const short = async () => {
+        const { file, bytes } = await media.export({ parts: [{ startUs: 0, endUs: 1e6 }], ...shortZoom });
+        return { bytes, sum: [...new Uint32Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()))].join() };
+      };
+      const first = await short();
       const abort = new AbortController();
-      const long = { parts: Array.from({ length: 200 }, () => ({ startUs: 0, endUs: 6e6 })) };
+      const long = { parts: Array.from({ length: 200 }, () => ({ startUs: 0, endUs: 6e6 })), ...longZoom };
       const files = async () => {
         const names = [];
         for await (const name of (await navigator.storage.getDirectory()).keys()) names.push(name);
@@ -605,13 +612,14 @@ test('cancelling ends the work and leaves nothing behind', async () => {
       }).then(() => 'finished', (error) => error.reason);
       const ms = performance.now() - at;
       const left = (await files()).filter((name) => !before.includes(name));
-      const again = await media.export({ parts: [{ startUs: 0, endUs: 1e6 }] }); // the worker is still good
-      return { reason, ms, after, left, again: again.bytes > 0 };
-    }, by);
+      const again = await short(); // the worker is still good
+      return { reason, ms, after, left, again: again.bytes > 0, same: again.sum === first.sum };
+    }, by, zoomed(1200 * S), zoomed(S));
     assert.equal(r.reason, 'cancelled');
     assert.ok(r.ms < 2000, `${r.ms} ms`);
     assert.ok(r.after <= 1);
     assert.deepEqual([r.left, r.again], [[], true]);
+    if (by === 'ffmpeg') assert.ok(r.same); // of what was cancelled nothing is in it
   }
 });
 

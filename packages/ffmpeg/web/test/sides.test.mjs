@@ -510,7 +510,7 @@ test('a transition is the same on the graphics card, whatever its parts are', as
 });
 
 /** Arms a fault in a worker of the engine `by`. */
-const fail = (by, who, fault) => page.run((by, who, fault) => {
+const fail = async (by, who, fault) => (by === 'card' ? await cardPage() : page).run((by, who, fault) => {
   const call = engines[by][who];
   if (!call.worker) call.start();
   call.worker.postMessage(fault);
@@ -579,16 +579,17 @@ for (const what of ['a transition', 'a picture in the picture']) test(`a second 
   assert.ok(tookMs < 3400, `${tookMs} ms for 2400`);
 });
 
-test('what a transition or a picture in the picture needed is closed behind it', async () => {
+test('what a transition, a picture in the picture or a zoom needed is closed behind it', async () => {
   const names = ['a264.mp4', 'b264.mp4'];
   const film = parted(Array.from({ length: 8 }, (_, i) => [1 + (i % 2), 0.4 + 0.1 * i, 0.8 + 0.1 * i]));
   const plain = { ...film, parts: film.parts.map((part) => ({ ...part, enter: null })) };
   const over = Array.from({ length: 6 }, (_, i) => ({ file: 1 + (i % 2), startUs: 0.3 * S * i, endUs: 0.3 * S * (i + 1), atUs: 0.5 * S * i, box: BOX, radius: 0.1 }));
-  const r = await page.run(async (names, film, plain, over) => {
+  const near = { ...film, zooms: Array.from({ length: 5 }, (_, i) => ({ fromUs: 0.5 * S * i, untilUs: 0.5 * S * i + (i % 2 ? 0.3 : 0.5) * S, x: 0.1 * i, y: 0.3, width: 0.4 })) };
+  const r = await page.run(async (names, film, plain, over, near) => {
     const out = {};
     await Promise.all(['decoder', 'ffmpeg'].map(async (by) => {
       out[by] = {};
-      for (const [what, edit, times] of [['plain', plain, 1], ['joint', film, 1], ['again', film, 3], ['over', { ...film, over }, 1], ['overAgain', { ...film, over }, 3]]) {
+      for (const [what, edit, times] of [['plain', plain, 1], ['joint', film, 1], ['again', film, 3], ['over', { ...film, over }, 1], ['overAgain', { ...film, over }, 3], ['near', near, 1], ['nearAgain', near, 3]]) {
         const engine = new Engine({ prefer: by === 'ffmpeg' ? { decode: 'ffmpeg', encode: 'ffmpeg' } : { encode: 'ffmpeg', draw: 'ffmpeg' } });
         const medias = await Promise.all(names.map(async (name) => engine.open(await bytes(name))));
         const reel = engine.join({ 1: medias[0], 2: medias[1] });
@@ -600,13 +601,14 @@ test('what a transition or a picture in the picture needed is closed behind it',
       }
     }));
     return out;
-  }, names, film, plain, over);
-  for (const [by, { plain, joint, again, over, overAgain }] of Object.entries(r)) for (const i of [0, 1]) {
-    for (const one of [plain, joint, again, over, overAgain]) assert.deepEqual([one[i].decoders, one[i].held], [0, 0], by);
+  }, names, film, plain, over, near);
+  for (const [by, { plain, joint, again, over, overAgain, near, nearAgain }] of Object.entries(r)) for (const i of [0, 1]) {
+    for (const one of [plain, joint, again, over, overAgain, near, nearAgain]) assert.deepEqual([one[i].decoders, one[i].held], [0, 0], by);
     assert.ok(joint[i].mostDecoders <= plain[i].mostDecoders + 2, `${by}: ${joint[i].mostDecoders} decoders, ${plain[i].mostDecoders} without`);
     assert.ok(over[i].mostDecoders <= plain[i].mostDecoders + 3, `${by}: ${over[i].mostDecoders} decoders, ${plain[i].mostDecoders} without`);
     assert.ok(overAgain[i].memoryBytes <= over[i].memoryBytes * 1.1, `${by}: ${overAgain[i].memoryBytes} bytes after three, ${over[i].memoryBytes} after one`);
     assert.ok(again[i].memoryBytes <= joint[i].memoryBytes * 1.1, `${by}: ${again[i].memoryBytes} bytes after three, ${joint[i].memoryBytes} after one`);
+    assert.ok(nearAgain[i].memoryBytes <= near[i].memoryBytes * 1.1, `${by}: ${nearAgain[i].memoryBytes} bytes after three, ${near[i].memoryBytes} after one`);
   }
 });
 
@@ -983,6 +985,40 @@ for (const by of ['ffmpeg', 'filters', 'card']) {
     const later = await measured(() => onScreen(names, NEARER, by, { fromUs: 1.28 * S }), nearerOff, isRight, 20);
     check('played from within', later);
     assert.equal(later[0][0], 32);
+  });
+}
+
+for (const [what, by, fault, least, healed] of [
+  ['the graphics card goes away', 'card', { fault: 'gone', after: 8 }, 20],
+  ['the graphics card is slow', 'card', { fault: 'slow-card', ms: 100 }, 6, { ms: 0 }],
+  ['a decoder dies', 'filters', { fault: 'dies', after: 5, of: 1 }, 20],
+  ['the decoder is slow', 'filters', { fault: 'slowly', ms: 70 }, 5, { ms: 0, of: 0 }],
+  ['FFmpeg is slow', 'filters', { fault: 'slow', ms: 120 }, 5, { ms: 0 }],
+]) {
+  test(`where ${what}, a zoom shows the piece of the moment with each picture that comes`, async () => {
+    const edit = { canvas: NEARER.canvas, parts: [{ file: 1, startUs: 0, endUs: 1.6 * S }], zooms: NEARER.zooms };
+    for (const [name, isMoving] of [['light264.mp4', true], ['stays264.mp4', false]]) {
+      const came = new Set();
+      for (let again = 0; again < 5 && came.size < least; again++) {
+        if (fault.fault === 'gone') await (await cardPage()).run(() => (engines.card.close(), (engines.card = new Engine({ prefer: { draw: 'card' } })), null)); // no worker trusts one for ever
+        await fail(by, 'player', fault);
+        let last = 0;
+        const off = (await onScreen([name], edit, by)).map(([n, picture]) => {
+          const view = viewAt(edit.zooms, (n * S) / 25);
+          const offOf = (k) => Math.max(...dotsOff(picture, view, LIGHT, k).map((off) => Math.hypot(...off)));
+          // Where pictures were left out, the one before them stays.
+          let [k, most] = [n, Infinity];
+          for (; k >= last && most > 0.3; k--) most = offOf(isMoving ? k : 0);
+          last = isMoving ? k + 1 : 0;
+          return [n, { mean: isMoving ? n - last : 0, most }];
+        });
+        look(`${what}, ${name}: pictures behind, pixels`, off);
+        for (const [n, { most }] of off) assert.ok(most > 0 && most < 0.3, `${name}, frame ${n}: ${most} pixels`);
+        for (const [n] of off) came.add(n);
+      }
+      if (healed) await fail(by, 'player', { fault: fault.fault, ...healed });
+      assert.ok(came.size >= least, `${name}: ${came.size} pictures`);
+    }
   });
 }
 

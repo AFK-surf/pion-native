@@ -428,8 +428,8 @@ static int rings_give_way(int err);
 #endif
 #ifdef PION_AIO_TESTING
 /* 0: a task is about to go on the list of a wait, 1: about to stop; 2: somebody is about to cancel one; 12: the system has
- * been asked, and the task is about to stop; 13: it answered, and the task has not gone on yet. What others do right then is
- * what the tests are after. */
+ * been asked, and the task is about to stop; 13: it answered, and the task has not gone on yet; 14: whoever looks for one to
+ * wake at a `Channel` knows who is on its way. What others do right then is what the tests are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
 void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }

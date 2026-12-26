@@ -16,8 +16,8 @@ static void watch_waits(void) {
   g_waits = g_parks = 0;
   pion_aio_test_gap(counts_waits);
 }
-static void until_waits(int n) { while (g_waits < n) sched_yield(); }
-static void until_parks(int n) { while (g_parks < n) sched_yield(); }
+static void until_waits(int n) { UNTIL(g_waits >= n); }
+static void until_parks(int n) { UNTIL(g_parks >= n); }
 static unsigned any(unsigned *x, unsigned n) { /* below `n`; `*x` is never 0 */
   *x ^= *x << 13;
   *x ^= *x >> 17;
@@ -232,6 +232,9 @@ static void ends_with(void (*f)(void), const char *why) {
   CHECK(child >= 0);
   if (!child) {
     signal(SIGABRT, SIG_DFL);
+#ifdef __linux__
+    prctl(PR_SET_DUMPABLE, 0); /* nobody wants a picture of its memory, which takes 0.2 s */
+#endif
     dup2(p[1], 2);
     f();
     _exit(0);
@@ -376,12 +379,12 @@ static void in_time(int32_t at) {
 static void a_moment(fjob *j) {
   int64_t v;
   IS(__wrap_pion_chan_recv_timeout(j->in, 1, &v), 1);
-  while (g_in_time.sent < 3) sched_yield(); /* nobody else of this thread gets on meanwhile */
+  UNTIL(g_in_time.sent == 3); /* nobody else of this thread gets on meanwhile */
   j->got = v;
 }
 static void test_chan_in_time(int64_t io) {
   g_in_time.c = CHAN(1);
-  g_waits = 0;
+  g_in_time.sent = g_waits = 0;
   fjob j[3] = {{.f = once, .io = io, .in = g_in_time.c}, {.f = once, .io = io, .in = g_in_time.c}, {.f = a_moment, .io = io, .in = g_in_time.c}};
   pion_aio_test_gap(in_time);
   IS(pion_aio_group_enter(io), 0);
@@ -484,7 +487,7 @@ static _Atomic int g_second;
 static void keeps_busy(fjob *j) {
   (void)j;
   g_second = 1;
-  while (g_second < 2) sched_yield();
+  UNTIL(g_second == 2);
 }
 static void second_goes(fjob *j) {
   once(j);
@@ -507,7 +510,7 @@ static void test_chan_busy(int64_t io) {
   g_second = 0;
   watch_waits();
   CHECK(!pthread_create(&t, NULL, two_wait, &of));
-  while (!g_second) sched_yield();
+  UNTIL(g_second);
   IS(pion_aio_group_enter(io), 0);
   fgo(&j);
   while (g_waits < 3) IS(pion_aio_check(io), 0);
@@ -742,7 +745,7 @@ static void owned(int32_t at) {
   g_owned.at = 0;
   CHECK(!pthread_create(&g_owned.by, NULL, comes_too, NULL));
   if (at == 6) CHECK(!pthread_join(g_owned.by, NULL));
-  else while (!g_other_waits) sched_yield();
+  else UNTIL(g_other_waits);
 }
 static void has_it(fjob *j) {
   int64_t v, sum = 0;
@@ -933,7 +936,7 @@ static void *waits_beside(void *p) { /* a plain thread, at one after the other *
 }
 static void until_its_time(int k, unsigned *x) { /* when that of its tasks is over, more or less */
   int64_t then = g_many.from + 1000 + STEP * k + any(x, 120) - 60;
-  while (g_many.begun[k] < 4 || now_us() < then) sched_yield();
+  UNTIL(g_many.begun[k] == 4 && now_us() >= then);
 }
 static void *cancels_many(void *p) {
   unsigned x = (unsigned)g_many.from | 1;
@@ -974,7 +977,7 @@ static void test_chan_batch(int64_t io, int sends) {
       else if ((sends ? __wrap_pion_chan_recv_timeout(g_many.c[k], 0, &v) : __wrap_pion_chan_try_send(g_many.c[k], v)) != 1) { sched_yield(); continue; }
       sum[k] += v;
     }
-    while (n[k] && g_many.through[k] != n[k]) sched_yield(); /* nothing comes any more that would call one */
+    UNTIL(!n[k] || g_many.through[k] == n[k]); /* nothing comes any more that would call one */
     __wrap_pion_chan_close(g_many.c[k]);
   }
   for (int i = 0; i < 7; i++) CHECK(!pthread_join(t[i], NULL));

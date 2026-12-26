@@ -63,7 +63,31 @@ mkfifo "$WORK/loopback"
 exec 4<>"$WORK/loopback"
 echo >&4
 
+# {{{ aio
+# Its tests mostly wait, so three programs share them (`is_mine` in `pion_aio_test.c`).
+aio_parts() { # command...
+  mkdir "$bin.shared" || return 1
+  part_pids=""
+  for part in 1 2 3; do
+    "$@" "$bin.shared" >"$log.$part" 2>&1 &
+    part_pids="$part_pids $!"
+  done
+  parts_rc=0
+  for pid in $part_pids; do
+    wait "$pid" || parts_rc=1
+  done
+  cat "$log.1" "$log.2" "$log.3"
+  return "$parts_rc"
+}
+# }}}
 run_test() { # pkg command...
+  # {{{ aio
+  if [ "$1" = aio ]; then
+    shift
+    aio_parts "$@"
+    return
+  fi
+  # }}}
   if [ "$1" != udp ]; then
     shift
     "$@"

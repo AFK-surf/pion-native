@@ -778,10 +778,19 @@ static sched *g_watched;
 static _Atomic int32_t g_stalls;
 static stack *stacks_unused(void);
 static void stacks_free(stack *k);
+#ifdef PION_AIO_TESTING
+/* Whoever waits for what that thread does lets it look now. */
+static _Atomic int g_look_now;
+void pion_aio_test_look(void);
+void pion_aio_test_look(void) { atomic_store(&g_look_now, 1); }
+static void watch_rest(void) { for (int i = 0; i < 100 && !atomic_exchange(&g_look_now, 0); i++) usleep(10000); }
+#else
+static void watch_rest(void) { nanosleep(&(struct timespec){.tv_sec = 1}, NULL); }
+#endif
 static void *stall_watch(void *v) {
   (void)v;
   for (;;) {
-    nanosleep(&(struct timespec){.tv_sec = 1}, NULL);
+    watch_rest();
     pthread_mutex_lock(&g_watch_lock);
     for (sched *s = g_watched; s; s = s->next) {
       int64_t beat = atomic_load_explicit(&s->beat, memory_order_relaxed);

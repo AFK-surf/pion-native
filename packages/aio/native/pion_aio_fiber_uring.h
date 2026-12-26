@@ -144,7 +144,7 @@ static int file_watched(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t 
   int64_t t = now_ns();
   if (len > WRITE_SMALL || t < w->write_rest) return 0;
   int64_t slept = t < w->write_watch ? naps() : -1;
-  *n = file_now(kind, s, p, len, at);
+  *n = SLOW_WRITE() ? len : file_now(kind, s, p, len, at); /* none in a test, see `pion_aio_test_at_once` */
   if (SLOW_WRITE() > 0) usleep((useconds_t)SLOW_WRITE() * 1000);
   while (SLOW_WRITE() < 0 && now_ns() - t < 2 * WRITE_LONG) {}
   int64_t now = now_ns(), took = now - t;

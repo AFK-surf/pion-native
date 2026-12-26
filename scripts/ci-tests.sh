@@ -113,6 +113,15 @@ check_release_tags() {
   sh scripts/release-tags.sh check && sh scripts/release-tags-test.sh
 }
 
+# That only a release writes into the tables of what a program may notice. GitHub merges a pull request into its base before
+# it is tested, so the base is the commit before; only the Linux job fetches that one.
+check_changes() {
+  python3 -B scripts/test_changes.py || return 1
+  if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ "$(uname -s)" = Linux ]; then
+    python3 -B scripts/changes.py --check HEAD^1
+  fi
+}
+
 check() {
   ok_json "$PIONC" check --json . &&
     ok_json "$PIONC" check --json packages/aio/examples/echo &&
@@ -420,6 +429,7 @@ start fmt check_fmt
 start check check
 start docs "$PIONC" run packages/aio/e2e/docs # aio, audio_out, whisper and the packages of FFmpeg: only text, so no FFmpeg is needed
 start release_tags check_release_tags
+start changes check_changes
 start main_reuse python3 -B scripts/test_main_reuse.py
 start web run_web
 start test test_rest

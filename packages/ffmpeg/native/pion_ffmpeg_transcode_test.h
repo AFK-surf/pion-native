@@ -469,6 +469,7 @@ static void test_large_h264(void) {
         is_sized(to, 5120, 2880);
         CHECK(sized_h264(to, by_writer, "h264_videotoolbox", "allow_sw=0", 5120, 2880, why) < 0);
         printf("5120x2880 by the chip alone: %s\n", why);
+        CHECK(strstr(why, "5120x2880") != NULL && strstr(why, "at most 4096 pixels") != NULL && strstr(why, "allow_sw=1") != NULL);
         // Whoever asks for the software gets it, and no quality of ours stands in the way.
         static const struct {
             const char *encoder, *options;
@@ -482,9 +483,9 @@ static void test_large_h264(void) {
         }
 #if defined(__aarch64__) // with a quality, which FFmpeg takes for Apple's processors only
         EQ(sized_h264(to, by_writer, "h264_videotoolbox", "flags=+qscale\nglobal_quality=7670", 5120, 2880, why), PION_FFMPEG_E_BAD_ARG);
-        CHECK(strstr(why, "no chip") != NULL && strstr(why, "5120x2880") != NULL && strstr(why, "bit_rate") != NULL);
+        CHECK(strstr(why, "at most 4096 pixels") != NULL && strstr(why, "5120x2880") != NULL && strstr(why, "bit_rate") != NULL);
         EQ(sized_h264(to, by_writer, "h264_videotoolbox", "require_sw=1\nflags=+qscale\nglobal_quality=7670", 1920, 1080, why), PION_FFMPEG_E_BAD_ARG);
-        CHECK(strstr(why, "no chip") == NULL && strstr(why, "require_sw") != NULL && strstr(why, "bit_rate") != NULL);
+        CHECK(strstr(why, "did not take") == NULL && strstr(why, "require_sw") != NULL && strstr(why, "bit_rate") != NULL);
 #endif
 #else
         // x264 takes every size, and where it is there it is the usual one: then the others are asked by their names.
@@ -519,6 +520,213 @@ static void test_large_h264(void) {
             }
         }
     }
+#endif
+}
+
+#if defined(PION_FFMPEG_BUILD) && defined(PION_FFMPEG_TESTING) && defined(__APPLE__) && TARGET_OS_OSX
+enum { MANY_W = 320, MANY_H = 180, MANY_N = 8 };
+
+// Picture `n` of each of these films: every field is another than in the picture before.
+static void many_paint(uint8_t *rgba, int n) {
+    for (int y = 0; y < MANY_H; y++) {
+        for (int x = 0; x < MANY_W; x++, rgba += 4) {
+            rgba[0] = ((x / 20 + y / 20 + n) & 1) != 0 ? 200 : 60;
+            rgba[1] = (uint8_t)(40 + x / 2);
+            rgba[2] = (uint8_t)(220 - y);
+            rgba[3] = 255;
+        }
+    }
+}
+
+// Begins such a film with the writer; 0 or less when it does not open.
+static int64_t many_begin(const char *path, const char *format, const char *encoder, const char *pixels, const char *options) {
+    static const int64_t CFG[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, MANY_W, MANY_H, FPS, 1, 0, 1};
+    char names[256];
+    int n = snprintf(names, sizeof(names), "%s%c%c%s%c%s%c%s", format, 0, 0, encoder, 0, pixels, 0, options);
+    return writer(path, names, n + 1, CFG);
+}
+
+static void many_end(int64_t w) {
+    static uint8_t rgba[MANY_W * MANY_H * 4];
+    for (int i = 0; i < MANY_N; i++) {
+        many_paint(rgba, i);
+        EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+}
+
+// Reads it again and looks at every picture. With the header of one encoder and the pictures of another, nothing can.
+static void many_plays(const char *path) {
+    static uint8_t want[MANY_W * MANY_H * 4];
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0}, info[9] = {0};
+    uint8_t *got = NULL;
+    cfg[PION_FFMPEG_RCFG_VIDEO] = 1;
+    int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(r > 0);
+    for (int i = 0; i < MANY_N; i++) {
+        int64_t off = 0;
+        EQ(pion_ffmpeg_reader_next(r, &got, info), (int64_t)sizeof(want));
+        many_paint(want, i);
+        for (size_t k = 0; k < sizeof(want); k++) {
+            off += got[k] > want[k] ? got[k] - want[k] : want[k] - got[k];
+        }
+        pion_ffmpeg_free(got);
+        CHECK(off < 10 * (int64_t)sizeof(want)); // of the picture before or behind it is 35
+    }
+    EQ(pion_ffmpeg_reader_next(r, &got, info), 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+}
+
+// What it says of itself. By the chip it does not say that its pixels are square, by the software it does.
+static AVCodecParameters *many_says(const char *path) {
+    AVFormatContext *in = NULL;
+    AVCodecParameters *par = avcodec_parameters_alloc();
+    CHECK(par != NULL && avformat_open_input(&in, path, NULL, NULL) == 0 && avformat_find_stream_info(in, NULL) >= 0);
+    CHECK(avcodec_parameters_copy(par, in->streams[0]->codecpar) >= 0);
+    CHECK(in->streams[0]->nb_frames == MANY_N && av_cmp_q(in->streams[0]->avg_frame_rate, (AVRational){FPS, 1}) == 0);
+    CHECK(par->sample_aspect_ratio.num == 0 || av_cmp_q(par->sample_aspect_ratio, (AVRational){1, 1}) == 0);
+    avformat_close_input(&in);
+    return par;
+}
+
+// So many films at once, for real.
+static void many_at_once(int n) {
+    char (*path)[512] = calloc((size_t)n, sizeof(*path)), name[64];
+    int64_t *w = calloc((size_t)n, sizeof(*w)), told[4];
+    int by_software = 0;
+    CHECK(path != NULL && w != NULL);
+    for (int i = 0; i < n; i++) {
+        snprintf(name, sizeof(name), "many%d.mp4", i);
+        w[i] = many_begin(at(path[i], name), "mp4", "h264_videotoolbox", i % 2 == 1 ? "videotoolbox_vld" : "", "");
+        CHECK(w[i] > 0);
+        pion_ffmpeg_test_told(w[i], "require_sw", told);
+        by_software += told[3] != 0;
+    }
+    for (int i = 0; i < n; i++) {
+        many_end(w[i]);
+    }
+    for (int i = 0; i < n; i++) {
+        many_plays(path[i]);
+        CHECK(unlink(path[i]) == 0);
+    }
+    printf("%d films at once, %d of them by the software, and all play\n", n, by_software);
+    CHECK(by_software > 0);
+    free(path);
+    free(w);
+}
+#endif
+
+// A Mac keeps only some 30 encoders of its chip open, for all programs together, and refuses the next. Then Apple's software
+// makes that film, which is told all that the chip was told but the quality; so it is where there is no chip. Here the chip
+// only seems to be full, since to fill it would take it from the tests beside this one. By hand PION_FFMPEG_TEST_CHIP_FULL
+// says how many films to make at once, 40 are enough.
+static void test_many_h264(void) {
+#if defined(PION_FFMPEG_BUILD) && defined(PION_FFMPEG_TESTING) && defined(__APPLE__) && TARGET_OS_OSX
+    enum { OF_CHIP, OF_SOFTWARE, OF_NOBODY };
+    static const struct {
+        const char *encoder, *pixels, *options;
+        int full, asked; // how many encoders the chip refuses, and how many it is asked for: always 2 where there is no chip
+        int by;          // the chip where there is one, and else, but for HEVC, the software
+        const char *says[2];
+    } ROWS[] = {{"h264_videotoolbox", "", "", 0, 1, OF_CHIP, {"", ""}},
+                {"h264_videotoolbox", "", "", 9, 2, OF_SOFTWARE, {"", ""}},
+                {"h264_videotoolbox", "", "", 1, 2, OF_CHIP, {"", ""}}, // there was room again
+                {"h264_videotoolbox", "videotoolbox_vld", "", 9, 2, OF_SOFTWARE, {"", ""}},
+                {"h264_videotoolbox", "", "allow_sw=1", 9, 2, OF_SOFTWARE, {"", ""}},
+                {"h264_videotoolbox", "", "require_sw=1", 9, 0, OF_SOFTWARE, {"", ""}},
+                {"h264_videotoolbox", "", "allow_sw=0", 9, 1, OF_NOBODY, {"H.264 of 320x180", "allow_sw=1"}}, // each number
+                {"h264_videotoolbox", "", "allow_sw=0", 8, 1, OF_NOBODY, {"H.264 of 320x180", "allow_sw=1"}},
+#if defined(__aarch64__) // FFmpeg takes a quality for Apple's processors only
+                {"h264_videotoolbox", "", "flags=+qscale\nglobal_quality=7670", 9, 2, OF_NOBODY, {"H.264 of 320x180", "say a bit_rate"}},
+#endif
+                {"hevc_videotoolbox", "", "allow_sw=1", 0, 1, OF_CHIP, {"", ""}},
+                {"hevc_videotoolbox", "", "allow_sw=1", 9, 2, OF_SOFTWARE, {"", ""}},
+                {"hevc_videotoolbox", "", "", 7, 1, OF_NOBODY, {"HEVC of 320x180", "allow_sw=1"}}};
+    // What is wrong with the options is said at once, and neither the chip nor the software is asked for the same again.
+    static const struct {
+        const char *encoder, *options, *says;
+    } WRONG[] = {{"h264_videotoolbox", "nonsense=1", "nonsense"},
+#if defined(__aarch64__)
+                 {"h264_videotoolbox", "flags=+qscale\nglobal_quality=7670\nnonsense=1", "nonsense"},
+#endif
+                 {"h264_videotoolbox", "ALLOW_SW=1", "ALLOW_SW"},
+                 {"hevc_videotoolbox", "allow_sw=1\nnonsense=1", "nonsense"}};
+    char from[512], to[512], why[512];
+    AVCodecParameters *first = NULL;
+    many_end(many_begin(at(from, "many.mkv"), "matroska", "ffv1", "", ""));
+    at(to, "many.mp4");
+    for (size_t i = 0; i < sizeof(ROWS) / sizeof(ROWS[0]); i++) {
+        for (int by_writer = 1; by_writer >= 0; by_writer--) {
+            int64_t told[4] = {0}, says[4] = {0}, info[4], st;
+            int in_software = 0;
+            pion_ffmpeg_test_chip_is_full(ROWS[i].full);
+            if (by_writer) {
+                int64_t w = many_begin(to, "mp4", ROWS[i].encoder, ROWS[i].pixels, ROWS[i].options);
+                st = w > 0 ? 0 : w;
+                pion_ffmpeg_strerror((int32_t)st, why, sizeof(why));
+                if (w > 0) {
+                    pion_ffmpeg_test_told(w, "require_sw", told);
+                    in_software = told[3] != 0;
+                    CHECK(told[0] > 0 && (!in_software || told[1] == 0)); // the software knows no quality
+                    many_end(w);
+                }
+            } else {
+                int64_t t = pion_ffmpeg_transcode_open(1);
+                tc_out_t o = {.path = to, .video = ROWS[i].encoder, .pixels = ROWS[i].pixels, .video_options = ROWS[i].options};
+                CHECK(t > 0 && tc_output(t, &o) == 0 && tc_input(t, from, 0, 0) == 0 && tc_start(t, "") == 0);
+                st = tc_steps(t, info);
+                pion_ffmpeg_strerror((int32_t)st, why, sizeof(why));
+                EQ(pion_ffmpeg_transcode_hardware(t, says), 0);
+                EQ(pion_ffmpeg_transcode_close(t), 0);
+                in_software = st == 0 && says[2] == 0;
+            }
+            int asked = ROWS[i].full - pion_ffmpeg_test_chip_is_full(0), has_chip = is_at_hand(ROWS[i].encoder, "allow_sw=0");
+            printf("%s \"%s\", the chip refuses %d and is asked %d times: %s\n", ROWS[i].encoder, ROWS[i].options, ROWS[i].full, asked,
+                   st != 0 ? why : in_software ? "software" : "chip");
+            CHECK(asked == ROWS[i].asked || (ROWS[i].by == OF_CHIP && asked == 2 && !has_chip));
+            if (ROWS[i].by == OF_NOBODY) {
+                CHECK(st < 0 && strstr(why, ROWS[i].says[0]) != NULL && strstr(why, ROWS[i].says[1]) != NULL && access(to, F_OK) != 0);
+                continue;
+            }
+            EQ(st, 0);
+            CHECK(in_software == (ROWS[i].by == OF_SOFTWARE) || !has_chip);
+            many_plays(to);
+            AVCodecParameters *one = many_says(to);
+            if (first == NULL) {
+                first = one;
+            } else if (one->codec_id == AV_CODEC_ID_H264) {
+                CHECK(one->codec_tag == first->codec_tag && one->width == MANY_W && one->height == MANY_H && one->format == first->format);
+                CHECK(one->profile == first->profile && one->color_range == first->color_range && one->color_space == first->color_space);
+                CHECK(one->color_primaries == first->color_primaries && one->color_trc == first->color_trc);
+            }
+            if (one != first) {
+                avcodec_parameters_free(&one);
+            }
+            CHECK(unlink(to) == 0);
+        }
+    }
+    avcodec_parameters_free(&first);
+    CHECK(unlink(from) == 0);
+    for (size_t i = 0; i < sizeof(WRONG) / sizeof(WRONG[0]); i++) {
+        pion_ffmpeg_test_chip_is_full(0);
+        int64_t st = many_begin(to, "mp4", WRONG[i].encoder, "", WRONG[i].options);
+        pion_ffmpeg_strerror((int32_t)st, why, sizeof(why)); // before the next call, which forgets why
+        int asked = -pion_ffmpeg_test_chip_is_full(0), has_chip = is_at_hand(WRONG[i].encoder, "allow_sw=0");
+        printf("%s \"%s\", asked %d times: %s\n", WRONG[i].encoder, WRONG[i].options, asked, why);
+        CHECK(access(to, F_OK) != 0);
+        if (has_chip) {
+            CHECK(st == PION_FFMPEG_E_BAD_OPTION && asked == 1 && strstr(why, WRONG[i].says) != NULL);
+        } else { // the software is asked in the end, which may know no quality either
+            CHECK(asked == 2 && (st == PION_FFMPEG_E_BAD_OPTION || strstr(WRONG[i].options, "qscale") != NULL));
+        }
+    }
+    const char *real = getenv("PION_FFMPEG_TEST_CHIP_FULL");
+    if (real != NULL) {
+        many_at_once(atoi(real));
+    }
+#else
+    printf("skipped: more films at once than the chip of a Mac takes\n");
 #endif
 }
 

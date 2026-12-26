@@ -1218,6 +1218,7 @@ void pion_ffmpeg_test_device_fails(int picture, int packet, int64_t kept_bytes);
 int pion_ffmpeg_test_has_device(int64_t h);
 void pion_ffmpeg_test_uncut(int on);
 void pion_ffmpeg_test_told(int64_t h, const char *option, int64_t told[4]);
+int pion_ffmpeg_test_chip_is_full(int n);
 void pion_ffmpeg_test_take_log(int on);
 
 // What a reader gives: the time of everything, and of a picture what is on it and how bright it is (16 = one step).
@@ -1705,8 +1706,8 @@ static void test_usual_bits(void) {
         int quality, qmin, ours, theirs;
     } TOLD[] = {{"libopenh264", NULL, 20e6, 0, 24, -1, -1},
                 {"h264_mf", "quality", 20e6, 0, 0, 65, -1},
-                {"h264_videotoolbox", "allow_sw", 14e6, quality, 0, !by_chip, !by_chip},
-                {"hevc_videotoolbox", "allow_sw", 5e6, quality, 0, 0, 0}};
+                {"h264_videotoolbox", "require_sw", 14e6, quality, 0, !by_chip, !by_chip},
+                {"hevc_videotoolbox", "require_sw", 5e6, quality, 0, 0, 0}};
     for (size_t i = 0; i < sizeof(TOLD) / sizeof(TOLD[0]); i++) {
         const char *encoder = TOLD[i].encoder;
         if ((i == 0 && !has_openh264) || !pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1) || (i == 1 && !mf) ||
@@ -10130,6 +10131,7 @@ static const test_t TESTS[] = {
     {test_usual_sound, "usual sound", 0},
     {test_said_rate, "said rate", 0},
     {test_large_h264, "large H.264", 0},
+    {test_many_h264, "many H.264", 0},
     {test_elsewhere, "elsewhere", 0},
     {test_refusals, "refusals", 0},
     {test_times, "times", 0},

@@ -2630,18 +2630,17 @@ static int32_t open_lane(tc_lane_t *l, const AVFrame *f, int bits) {
     if (st == 0 && o->stats != NULL && l->type == AVMEDIA_TYPE_VIDEO) {
         st = set_pass(e, l->codec, (int)o->cfg[PION_FFMPEG_WCFG_PASS], o->w->measured != NULL ? o->temp : o->stats, &more);
     }
-    if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO && e->in_rate != 0) { // `prepare_lane` found nothing said
+    if (st == 0 && e->is_usual) {
         set_usual_rate(c, l->codec, f->width, f->height, l->fps);
-    }
-    if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO) {
-        or_in_software(c, l->codec, e->in_rate != 0, e->is_sw_said);
     }
     if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO && l->e.kf != NULL) {
         st = kf_prepare_encoder(l->e.kf, l->codec, o->video_options, &more);
     }
-    st = st == 0 ? open_encoder(o->w->fmt->oformat, e, l->codec, "", more) : st;
+    st = st == 0 ? (l->type == AVMEDIA_TYPE_VIDEO ? open_pictures : open_encoder)(o->w->fmt->oformat, e, l->codec, "", more) : st;
     av_dict_free(&more);
-    if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO && (l->hw_zero_copy || l->hw != NULL || tc_encoder_is_hw(l->codec))) {
+    c = e->ctx;
+    int is_hw = l->hw_zero_copy || l->hw != NULL || tc_encoder_is_hw(l->codec);
+    if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO && is_hw && !is_apples_software(c, l->codec)) {
         pion_ffmpeg_lock(&o->t->lock);
         o->t->hw_encode = 1;
         if (l->hw_zero_copy) {
@@ -3572,7 +3571,7 @@ static int32_t prepare_lane(tc_lane_t *l, const char *name, const char *options,
     if (strcmp(l->codec->name, "libopenh264") == 0) {
         set_openh264(c, dict); // what `dict` says itself comes after it
     }
-    e->is_sw_said = says_software(c, dict);
+    e->is_either = takes_either(c, l->codec, dict);
     if (st == 0) {
         int rc = WHY(av_opt_set_dict2(c, &dict, AV_OPT_SEARCH_CHILDREN));
         st = rc < 0 ? status_of(rc) : av_dict_count(dict) != 0 ? unknown_option(l->codec->name, dict) : 0;
@@ -3582,7 +3581,7 @@ static int32_t prepare_lane(tc_lane_t *l, const char *name, const char *options,
         c->bit_rate = bits;
     } else if (l->type == AVMEDIA_TYPE_VIDEO && !said && (c->flags & AV_CODEC_FLAG_QSCALE) == 0) {
         c->bit_rate = 0;
-        e->in_rate = 1; // `set_usual_rate`
+        e->is_usual = 1;
     }
     if (st == 0) {
         const tc_stream_t *from = l->from < 0 ? NULL : &o->t->streams[l->from];

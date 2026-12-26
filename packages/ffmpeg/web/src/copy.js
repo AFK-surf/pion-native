@@ -58,6 +58,7 @@ export function whyNot(info, edit, size, fileBytes) {
   // A page that asks for fewer bits than the file has wants a smaller file.
   const bitRate = stream.bitRate > 0 ? stream.bitRate : (fileBytes * 8e6) / info.durationUs;
   if (entering(edit)) return no('transition');
+  if (edit.over !== null) return no('over');
   if (!picturesStay(stream, edit) || size.width < own.width || size.height < own.height || size.bitRate < bitRate) return no('changed');
   if (!PICTURES[stream.codec]?.test(stream.pixelFormat)) return no('codec');
   return stream.hdr ? no('hdr') : null;
@@ -269,6 +270,7 @@ export async function planCopy(ff, given) {
     return info && info.video !== null ? info.streams[info.video] : null;
   };
   if (entering(edit)) return noCopy('transition');
+  if (edit.over !== null) return noCopy('over');
   if (!picturesStay(streamOf, edit)) return noCopy('changed');
   for (const src of used) {
     const stream = src.info.video === null ? null : src.info.streams[src.info.video];

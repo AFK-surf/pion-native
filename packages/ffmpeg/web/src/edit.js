@@ -11,9 +11,14 @@
  * larger, out of focus and darker, in the place of the bars. Where files are joined, `file` is the number of the one that it is
  * from. `enter` is how it takes over from the part before, null for a cut: `{ kind, lengthUs, from }`, one of ENTERS, 0.1 to 3 s,
  * and for `push` and `wipe` the side that it comes from, one of FROM. Neither part fades there by itself (`fadeOutUs`, `fadeInUs`).
+ * `over` are pictures in the picture, one after the other: `{ file, startUs, endUs, speed, atUs, box, radius, opacity }`. From
+ * `atUs` of the edited video on that piece of a file lies on `box` of the result, `{ x, y, width, height }` in shares of it, whose
+ * shape it is cut to around its middle; `radius` of its corners is in shares of the shorter side of the box. It may hold any
+ * of PART_SETTINGS too; one that it leaves out changes nothing, whatever the edit has.
  */
 export const NO_CHANGE = {
   parts: null, // [{ startUs, endUs, speed, keepPitch, ... }]
+  over: null, // [{ file, startUs, endUs, speed, atUs, box, radius, opacity, ... }]
   canvas: null, // { width, height, fps } that the result has in the place of the file's, before `rotate` and `aspect`
   rotate: 0, // clockwise quarter turns
   flip: false, // left and right, after `rotate`
@@ -47,6 +52,7 @@ export const LOOKS = {
 export const PART_SETTINGS = ['look', 'brightness', 'contrast', 'saturation', 'warmth', 'volume', 'zoom', 'center', 'tilt'];
 const PART_FIELDS = ['startUs', 'endUs', 'speed', 'keepPitch', 'file', 'fit', 'fadeInUs', 'fadeOutUs', 'enter', ...PART_SETTINGS];
 
+const OVER_FIELDS = ['startUs', 'endUs', 'speed', 'file', 'atUs', 'box', 'radius', 'opacity', ...PART_SETTINGS];
 const FITS = ['fill', 'whole', 'blur'];
 export const ENTERS = ['dissolve', 'black', 'white', 'push', 'wipe'];
 export const FROM = ['right', 'left', 'top', 'bottom'];
@@ -118,6 +124,36 @@ export function complete(edit, durationUs) {
   out.parts.forEach((part, i) => {
     if (part.enter) out.parts[i - 1].fadeOutUs = part.fadeInUs = 0;
   });
+  if (out.over !== null) {
+    if (!Array.isArray(out.over) || out.over.length > MAX_PARTS) bad('over');
+    out.over = out.over.map((given, i) => {
+      const where = `over[${i}]`;
+      if (typeof given !== 'object' || given === null) bad(where);
+      for (const key of Object.keys(given)) if (!OVER_FIELDS.includes(key)) bad(`${where}.${key}`);
+      const { startUs, endUs, speed = 1, atUs, radius = 0, opacity = 1 } = given;
+      const { x, y, width, height, ...others } = given.box ?? {};
+      const file = given.file ?? (numbers?.length === 1 ? numbers[0] : null);
+      if (files ? !numbers.includes(file) : file !== null) bad(`${where}.file`);
+      const lastUs = files ? files[file] : durationUs;
+      const over = { startUs: Math.round(startUs), endUs: Math.round(Math.min(endUs, lastUs)), speed, file, atUs: Math.round(atUs), box: { x, y, width, height }, radius, opacity };
+      for (const key of PART_SETTINGS) over[key] = given[key] ?? NO_CHANGE[key];
+      check({ ...over, fadeInUs: 0, fadeOutUs: 0 }, `${where}.`);
+      if (!isIn(startUs, 0, lastUs) || !isIn(endUs, 0, Infinity) || over.endUs <= over.startUs) bad(where);
+      if (!isIn(speed, SPEEDS.min, SPEEDS.max)) bad(`${where}.speed`);
+      if (!isIn(atUs, 0, Number.MAX_SAFE_INTEGER)) bad(`${where}.atUs`);
+      // What was reckoned may be off by the last digit.
+      const isInside = (from, length) => isIn(from, 0, 1) && isIn(length, 0, 1) && length > 0 && from + length <= 1 + 1e-6;
+      if (!isInside(x, width) || !isInside(y, height) || Object.keys(others).length > 0) bad(`${where}.box`);
+      if (!isIn(radius, 0, 0.5)) bad(`${where}.radius`);
+      if (!isIn(opacity, 0, 1)) bad(`${where}.opacity`);
+      if (partLengthUs(over) < 1) bad(where);
+      return over;
+    }).sort((a, b) => a.atUs - b.atUs);
+    out.over.forEach((over, i) => {
+      if (i > 0 && over.atUs < out.over[i - 1].atUs + partLengthUs(out.over[i - 1])) bad('over');
+    });
+    if (out.over.length === 0) out.over = null;
+  }
   return out;
 }
 
@@ -208,7 +244,7 @@ function shownPiece(stream, edit, part) {
 /** Whether an edit leaves every picture as it is, and only takes parts of the file(s). */
 export function picturesStay(stream, edit) {
   const streamOf = typeof stream === 'function' ? stream : () => stream;
-  if (edit.rotate !== 0 || edit.flip || fading(edit) || entering(edit)) return false;
+  if (edit.rotate !== 0 || edit.flip || fading(edit) || layered(edit)) return false;
   return edit.parts.every((part) => {
     const s = streamOf(part);
     if (!s || part.speed !== 1 || part.tilt !== 0 || colourFilter(part) !== null) return false;
@@ -431,6 +467,60 @@ export function besideAt(edit, size, number, durationOf) {
   const reach = { fromUs: 0, untilUs: durationOf(part), ...reachOf(edit.parts, which, isLater) };
   return { enter, shown: { number, part, us: Math.max(reach.fromUs, Math.min(reach.untilUs - 1, lastShown(part, fromUs, size, number))) } };
 }
+
+/** The pixels of a result of `size` that `box` of a picture in the picture covers, `{ left, top, width, height }`, all even. */
+export function overBox({ x, y, width, height }, size) {
+  const span = (from, length, side) => {
+    const all = side - (side % 2);
+    const start = Math.min(all - 2, 2 * Math.round((from * all) / 2));
+    return [start, Math.max(2, Math.min(all, 2 * Math.round(((from + length) * all) / 2)) - start)];
+  };
+  const [[left, w], [top, h]] = [span(x, width, size.width), span(y, height, size.height)];
+  return { left, top, width: w, height: h };
+}
+
+/** What makes the pictures of `over` as large as their `box`: an edit with that one part. */
+export const overEdit = (edit, over, box) => ({
+  ...NO_CHANGE,
+  canvas: edit.canvas && { ...edit.canvas, width: box.width, height: box.height }, // all colours are the same then
+  aspect: edit.canvas ? null : box.width / box.height,
+  parts: [{ ...over, keepPitch: true, fit: 'fill', fadeInUs: 0, fadeOutUs: 0, enter: null }],
+});
+
+/**
+ * The pictures in the picture, in frames of a result of `size` from `fromNumber` on: `{ first, end, over, part, edit, size, how }`
+ * of each, with a part that is as long, and the edit and the size that make its pictures. `how` they lie there: `{ box, radius,
+ * opacity }`, in pixels.
+ */
+export function oversOf(edit, size, fromNumber = 0) {
+  if (edit.over === null) return [];
+  const last = framesUntil(size, lengthUs(edit));
+  return edit.over.flatMap((over) => {
+    const first = Math.max(fromNumber, framesUntil(size, over.atUs));
+    const end = Math.min(last, framesUntil(size, over.atUs + partLengthUs(over)));
+    if (first >= end) return [];
+    const box = overBox(over.box, size);
+    const own = overEdit(edit, over, box);
+    const [startUs, endUs] = [first, end].map((number) => Math.round(over.startUs + (frameStartUs(size, number) - over.atUs) * over.speed));
+    // Rounded to frames, it may begin a little earlier or end later: there the first and the last picture stay.
+    const fromUs = Math.max(over.startUs, startUs);
+    const part = { ...own.parts[0], startUs, endUs: Math.max(startUs + 1, endUs), fromUs, untilUs: Math.max(fromUs + 1, Math.min(over.endUs, endUs)) };
+    const how = { box, radius: over.radius * Math.min(box.width, box.height), opacity: over.opacity };
+    return [{ first, end, over, part, edit: own, size: { ...size, width: box.width, height: box.height }, how }];
+  });
+}
+
+/** Of a single frame, as `shownAt` gives of what is played: `{ edit, size, how, shown }`, or null where nothing lies on it. */
+export function overAt(edit, size, number) {
+  const stretch = oversOf(edit, size, number).find(({ first }) => first === number);
+  if (stretch === undefined) return null;
+  const { over, edit: own, size: ownSize, how } = stretch;
+  const us = Math.max(over.startUs, Math.min(over.endUs - 1, lastShown(over, over.atUs, size, number)));
+  return { edit: own, size: ownSize, how, shown: { number, part: own.parts[0], us } };
+}
+
+/** Whether any frame of `edit` may be made of more than one picture. */
+export const layered = (edit) => entering(edit) || edit.over !== null;
 
 const isPlainColour = (part) => part.look === 'none' && part.contrast === 1 && part.brightness === 0 && part.saturation === 1 && part.warmth === 0;
 

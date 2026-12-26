@@ -475,6 +475,11 @@ typedef struct job {
     AVFrame *beside;            // and what the last one was joined with
     int64_t hold;               // the first frame that waits; INT64_MAX: none
     int is_ready;               // `held` waits no longer
+    AVFrame *above;             // what lies on it, see job_cover
+    int64_t cover[PION_FFMPEG_COVER_CELLS];
+    int is_covered;             // by the next job_join
+    uint8_t *mask;              // how much there is of `above`: of the brightness, and behind it of the colours
+    int64_t mask_of[4];         // the width, height, radius and opacity that `mask` was made for
     AVFrame *sound;             // and the caller of a preview the sound here
     int64_t sound_at;           // of joined files, the samples that the filters got
     int64_t sound_until_us;     // and up to where the current part gave some, by its file
@@ -556,6 +561,8 @@ static void job_free(job_t *j) {
     av_frame_free(&j->out);
     av_frame_free(&j->held);
     av_frame_free(&j->beside);
+    av_frame_free(&j->above);
+    av_free(j->mask);
     av_frame_free(&j->sound);
     av_frame_free(&j->first_sound);
     av_frame_free(&j->other_sound);
@@ -906,6 +913,91 @@ static int join_held(job_t *j, const int64_t *cells) {
     av_frame_unref(j->held);
     av_frame_move_ref(j->held, to);
     av_frame_free(&to);
+    return 0;
+}
+
+static void cover_row(uint8_t *restrict to, const uint8_t *restrict over, const uint8_t *restrict much, int n) {
+    for (int i = 0; i < n; i++) {
+        const uint16_t v = (uint16_t)(to[i] * (255 - much[i]) + over[i] * much[i] + 128);
+        to[i] = (uint8_t)((uint16_t)(v + (v >> 8)) >> 8);
+    }
+}
+
+// As the `fade` filter does.
+static void dim_row(uint8_t *row, int light, int black, int n) {
+    const int rest = (black << 16) - black * light + 32768;
+    for (int i = 0; i < n; i++) {
+        row[i] = (uint8_t)((row[i] * light + rest) >> 16);
+    }
+}
+
+// How much of a pixel lies within the corners of a plane whose pixels are `1 << sub` of the picture's: by how far its middle is
+// from the round edge.
+static void make_mask(uint8_t *to, int width, int height, int sub, double radius, int opacity) {
+    const double r = radius / (1 << sub);
+    for (int y = 0; y < height; y++) {
+        const double down = FFMAX(0, r - FFMIN(y + 0.5, height - y - 0.5));
+        for (int x = 0; x < width; x++) {
+            const double across = FFMAX(0, r - FFMIN(x + 0.5, width - x - 0.5));
+            const double is_in = down > 0 && across > 0 ? av_clipd(r - sqrt(down * down + across * across) + 0.5, 0, 1) : 1;
+            to[(size_t)y * width + x] = (uint8_t)lrint(opacity * is_in);
+        }
+    }
+}
+
+// Lays `above` on `held`, see job_cover.
+static int cover_held(job_t *j) {
+    const int64_t *cells = j->cover;
+    const int x = (int)cells[PION_FFMPEG_COVER_X], y = (int)cells[PION_FFMPEG_COVER_Y];
+    const int width = (int)cells[PION_FFMPEG_COVER_WIDTH], height = (int)cells[PION_FFMPEG_COVER_HEIGHT];
+    const int radius = (int)cells[PION_FFMPEG_COVER_RADIUS], opacity = (int)cells[PION_FFMPEG_COVER_OPACITY];
+    const int light = (int)cells[PION_FFMPEG_COVER_LIGHT];
+    AVFrame *f = j->held, *over = j->above;
+    if (over->width != width || over->height != height || over->format != AV_PIX_FMT_YUV420P || f->format != AV_PIX_FMT_YUV420P ||
+        x + width > f->width || y + height > f->height) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    const size_t luma = (size_t)width * (size_t)height;
+    const int64_t of[4] = {width, height, radius, opacity};
+    if (j->mask == NULL || memcmp(j->mask_of, of, sizeof(of)) != 0) {
+        av_freep(&j->mask);
+        j->mask = av_malloc(luma + luma / 4);
+        if (j->mask == NULL) {
+            return AVERROR(ENOMEM);
+        }
+        make_mask(j->mask, width, height, 0, radius / 256.0, opacity);
+        make_mask(j->mask + luma, width / 2, height / 2, 1, radius / 256.0, opacity);
+        memcpy(j->mask_of, of, sizeof(of));
+    }
+    int rc = to_matrix(over, f->colorspace);
+    if (rc >= 0) {
+        rc = av_frame_make_writable(f); // one that is shown again shares its memory with the one before
+    }
+    // It may be laid on again, with another light.
+    uint8_t *dimmed = rc >= 0 && light < 65536 ? av_malloc((size_t)width) : NULL;
+    if (rc < 0 || (light < 65536 && dimmed == NULL)) {
+        return rc < 0 ? rc : AVERROR(ENOMEM);
+    }
+    for (int plane = 0; plane < 3; plane++) {
+        const int half = plane > 0, w = width >> half, h = height >> half;
+        const uint8_t *mask = half ? j->mask + luma : j->mask;
+        const int round = (radius + (256 << half) - 1) / (256 << half); // the rows that have a corner
+        for (int i = 0; i < h; i++) {
+            uint8_t *to = f->data[plane] + (ptrdiff_t)((y >> half) + i) * f->linesize[plane] + (x >> half);
+            const uint8_t *from = over->data[plane] + (ptrdiff_t)i * over->linesize[plane];
+            if (dimmed != NULL) {
+                memcpy(dimmed, from, (size_t)w);
+                dim_row(dimmed, light, half ? 128 : 16, w);
+                from = dimmed;
+            }
+            if (opacity == 255 && i >= round && i < h - round) {
+                memcpy(to, from, (size_t)w);
+            } else {
+                cover_row(to, from, mask + (size_t)i * w, w);
+            }
+        }
+    }
+    av_free(dimmed);
     return 0;
 }
 
@@ -5619,13 +5711,14 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
     j->out = av_frame_alloc();
     j->held = av_frame_alloc();
     j->beside = av_frame_alloc();
+    j->above = av_frame_alloc();
     j->hold = INT64_MAX;
     j->sound = av_frame_alloc();
     j->w = calloc(1, sizeof(*j->w));
     int first_input = (int)j->parts[6];
     char *in_url = file_url(text[first_input == 0 ? 0 : 3 + first_input]);
     char *out_url = file_url(text[1]);
-    int32_t st = j->in == NULL || j->before == NULL || j->late == NULL || j->out == NULL || j->held == NULL || j->beside == NULL || j->sound == NULL ||
+    int32_t st = j->in == NULL || j->before == NULL || j->late == NULL || j->out == NULL || j->held == NULL || j->beside == NULL || j->above == NULL || j->sound == NULL ||
                          j->w == NULL || in_url == NULL || out_url == NULL
                      ? PION_FFMPEG_E_NOMEM
                      : 0;
@@ -5842,6 +5935,8 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
     av_frame_unref(j->out);
     av_frame_unref(j->held);
     av_frame_unref(j->beside);
+    av_frame_unref(j->above);
+    j->is_covered = 0;
     j->hold = INT64_MAX;
     if (j->r->video.index >= 0) {
         avcodec_flush_buffers(j->r->video.ctx);
@@ -6293,36 +6388,88 @@ int32_t pion_ffmpeg_web_job_video_frames(int64_t h, int64_t *info) {
     return 0;
 }
 
+// What `side` pulled last, or NULL without one. The jobs are never held at once.
+static int32_t pulled_of(int64_t side, AVFrame **out) {
+    *out = NULL;
+    if (side == 0) {
+        return 0;
+    }
+    pion_ffmpeg_slot_t *of = acquire(side, PION_FFMPEG_SLOT_JOB);
+    if (of == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    const AVFrame *f = ((job_t *)of->obj)->out;
+    const int is_there = f != NULL && f->buf[0] != NULL;
+    *out = is_there ? av_frame_clone(f) : NULL;
+    release(of);
+    return *out != NULL ? 0 : is_there ? PION_FFMPEG_E_NOMEM : PION_FFMPEG_E_BAD_ARG;
+}
+
+// The job that is to have `other`, which is let go of where there is none.
+static int32_t acquire_for(int64_t h, AVFrame **other, pion_ffmpeg_slot_t **s) {
+    *s = acquire(h, PION_FFMPEG_SLOT_JOB);
+    const job_t *j = *s != NULL ? (*s)->obj : NULL;
+    if (j != NULL && !j->failed && !j->finished) {
+        return 0;
+    }
+    av_frame_free(other);
+    if (*s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    release(*s);
+    return PION_FFMPEG_E_STATE;
+}
+
+static void take_over(AVFrame *to, AVFrame **other) {
+    if (*other != NULL) {
+        av_frame_unref(to);
+        av_frame_move_ref(to, *other);
+        av_frame_free(other);
+    }
+}
+
+int32_t pion_ffmpeg_web_job_cover(int64_t h, int64_t side, const int64_t *cells) {
+    AVFrame *other;
+    pion_ffmpeg_slot_t *s;
+    int32_t st = pulled_of(side, &other);
+    if (st == 0) {
+        st = acquire_for(h, &other, &s);
+    }
+    if (st != 0) {
+        return st;
+    }
+    job_t *j = s->obj;
+    take_over(j->above, &other);
+    int rc = 0;
+    if (cells != NULL) {
+        const int64_t shorter = FFMIN(cells[PION_FFMPEG_COVER_WIDTH], cells[PION_FFMPEG_COVER_HEIGHT]);
+        const int64_t max[PION_FFMPEG_COVER_CELLS] = {65535, 65535, 65535, 65535, shorter * 128, 255, 65536};
+        for (int i = 0; i < PION_FFMPEG_COVER_CELLS; i++) {
+            rc = cells[i] < 0 || cells[i] > max[i] || (i <= PION_FFMPEG_COVER_HEIGHT && (cells[i] & 1) != 0) ? PION_FFMPEG_E_BAD_ARG : rc;
+        }
+        if (shorter == 0 || j->above->buf[0] == NULL || j->held->buf[0] == NULL || j->is_ready) {
+            rc = PION_FFMPEG_E_BAD_ARG;
+        }
+        if (rc >= 0) {
+            memcpy(j->cover, cells, sizeof(j->cover));
+            j->is_covered = 1;
+        }
+    }
+    return leave(s, rc);
+}
+
 int32_t pion_ffmpeg_web_job_join(int64_t h, int64_t side, const int64_t *cells) {
-    AVFrame *other = NULL;
-    if (side != 0) {
-        // The two are never held at once.
-        pion_ffmpeg_slot_t *of = acquire(side, PION_FFMPEG_SLOT_JOB);
-        if (of == NULL) {
-            return PION_FFMPEG_E_BAD_HANDLE;
-        }
-        const AVFrame *f = ((job_t *)of->obj)->out;
-        const int is_there = f != NULL && f->buf[0] != NULL;
-        other = is_there ? av_frame_clone(f) : NULL;
-        release(of);
-        if (other == NULL) {
-            return is_there ? PION_FFMPEG_E_NOMEM : PION_FFMPEG_E_BAD_ARG;
-        }
+    AVFrame *other;
+    pion_ffmpeg_slot_t *s;
+    int32_t st = pulled_of(side, &other);
+    if (st == 0) {
+        st = acquire_for(h, &other, &s);
     }
-    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_JOB);
-    job_t *j = s != NULL ? s->obj : NULL;
-    if (j == NULL || j->failed || j->finished) {
-        av_frame_free(&other);
-        if (s != NULL) {
-            release(s);
-        }
-        return s == NULL ? PION_FFMPEG_E_BAD_HANDLE : PION_FFMPEG_E_STATE;
+    if (st != 0) {
+        return st;
     }
-    if (other != NULL) {
-        av_frame_unref(j->beside);
-        av_frame_move_ref(j->beside, other);
-        av_frame_free(&other);
-    }
+    job_t *j = s->obj;
+    take_over(j->beside, &other);
     int rc = 0;
     if (cells != NULL) {
         const int64_t kind = cells[PION_FFMPEG_JOIN_KIND];
@@ -6337,6 +6484,12 @@ int32_t pion_ffmpeg_web_job_join(int64_t h, int64_t side, const int64_t *cells) 
         if (rc >= 0 && kind != PION_FFMPEG_JOIN_NONE) {
             rc = join_held(j, cells);
         }
+        if (rc >= 0 && j->is_covered) {
+            rc = cover_held(j);
+        } else {
+            av_frame_unref(j->above);
+        }
+        j->is_covered = 0;
         if (rc >= 0) {
             // While frame after frame is joined, the next one may have to do with the same picture.
             const int64_t next = cells[PION_FFMPEG_JOIN_NEXT];

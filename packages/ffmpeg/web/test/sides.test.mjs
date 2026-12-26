@@ -91,9 +91,9 @@ after(async () => {
 const SIZE = (W * H * 3) / 2;
 
 /** The pictures of a file as yuv420p in BT.709, by the `ffmpeg` program: exports of FFmpeg's encoder are in BT.601. */
-async function frames(name, filters = 'scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int') {
+async function frames(name, filters = 'scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int', size = SIZE) {
   const { stdout } = await ffmpeg('-i', join(dir, name), '-an', '-vf', filters, '-fps_mode', 'passthrough', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-');
-  return Array.from({ length: stdout.length / SIZE }, (_, i) => stdout.subarray(i * SIZE, (i + 1) * SIZE));
+  return Array.from({ length: stdout.length / size }, (_, i) => stdout.subarray(i * size, (i + 1) * size));
 }
 
 /** Exports files that are joined, `files` as their numbers go. */
@@ -207,7 +207,9 @@ async function onScreen(files, edit, by, { numbers = null, fromUs = 0, untilUs =
       await reel.close();
       for (const media of medias) await media.close();
     }
-    const counted = await counts(engine, who);
+    let counted = await counts(engine, who);
+    // What was stopped is told at once, and cleared away behind that.
+    for (let n = 0; n < 60 && counted.decoders + counted.held > 0; n++) counted = await new Promise((resolve) => setTimeout(resolve, 50)).then(() => counts(engine, who));
     counted.drawn -= before;
     return { counted, shown: await Promise.all(out.map(async ([n, blob]) => [n, await base64(await blob)])) };
   }, files, edit, by, { numbers, fromUs, untilUs, planes });
@@ -434,7 +436,13 @@ test('a transition changes neither the sound nor how long the film is, and its p
   }, edit), [{ possible: false, because: 'transition', sound: 'encode' }, false]);
 });
 
-test('images lie on top of a transition', async () => {
+// A piece of another film in the upper right corner from frame 10 to 50, over the transition at 25 to 34.
+const BOX = { x: 0.6, y: 0.1, width: 0.35, height: 0.5 };
+const [LEFT, TOP, WIDE, HIGH] = [192, 18, 112, 90];
+const PIECE = `crop=224:180:48:0,scale=${WIDE}:${HIGH}:flags=bicubic`; // what is seen of a file there
+const lying = (more = {}, edit = {}) => ({ ...DISSOLVE, ...edit, over: [{ file: 2, startUs: 1.2 * S, endUs: 2.8 * S, atUs: 0.4 * S, box: BOX, ...more }] });
+
+for (const [what, edit] of [['a transition', entering({ kind: 'push' })], ['a picture in the picture', lying({ radius: 0.2 })]]) test(`images lie on top of ${what}`, async () => {
   const names = ['a.mp4', 'b.mp4'];
   const [data, bare] = await page.run(async (names, edit) => {
     const engine = engines.ffmpeg;
@@ -450,7 +458,7 @@ test('images lie on top of a transition', async () => {
     await reel.close();
     for (const media of medias) await media.close();
     return out;
-  }, names, entering({ kind: 'push' }));
+  }, names, edit);
   await Promise.all([writeFile(join(dir, 'titled.mp4'), Buffer.from(data, 'base64')), writeFile(join(dir, 'bare.mp4'), Buffer.from(bare, 'base64'))]);
   const [titled, without] = await Promise.all([frames('titled.mp4'), frames('bare.mp4')]);
   assert.equal(titled.length, 60);
@@ -516,16 +524,18 @@ test('a decoder that dies in a transition, whichever it is, costs no picture', a
   assert.equal(whole, 4);
 });
 
-test('a second picture that comes late holds up neither the sound nor the first, and an export waits for it', async () => {
+for (const what of ['a transition', 'a picture in the picture']) test(`a second picture that comes late for ${what} holds up neither the sound nor the first, and an export waits for it`, async () => {
+  const isOver = what === 'a picture in the picture';
   // All of one file: its first decoder is for what is played, and the second for the pictures beside that.
-  const [names, edit] = [['a264.mp4'], parted([[1, 0, 1.2], [1, 1.8, 3]])];
+  const [names, edit] = [['a264.mp4'], isOver ? { ...parted([[1, 0, 2.4]]), over: [{ file: 1, startUs: 1.6 * S, endUs: 2.2 * S, atUs: 1 * S, box: BOX }] } : parted([[1, 0, 1.2], [1, 1.8, 3]])];
   const a = await frames(names[0]);
-  const wanted = (n) => (n < 25 ? a[n] : n > 34 ? a[n + 15] : mixed(Float32Array.from(a[n]), Float32Array.from(a[n + 15]), (n - 24) / 11));
+  const above = isOver && (await frames(names[0], PIECE, WIDE * HIGH * 1.5));
+  const wanted = isOver ? (n) => (n >= 25 && n < 40 ? laid(a[n], above[n + 15], {}) : a[n]) : (n) => (n < 25 ? a[n] : n > 34 ? a[n + 15] : mixed(Float32Array.from(a[n]), Float32Array.from(a[n + 15]), (n - 24) / 11));
   const slow = { fault: 'slowly', ms: 150, of: 2 };
   await fail('decoder', 'exporter', slow);
-  await exported(names, edit, 'waited.mp4', 'decoder');
+  assert.equal((await exported(names, edit, 'waited.mp4', 'decoder')).fellBack, null);
   await fail('decoder', 'exporter', { fault: 'slowly', ms: 0, of: 0 });
-  for (const [n, picture] of (await frames('waited.mp4')).entries()) assert.ok(apart(picture, wanted(n)).mean < 1.5, `frame ${n}`);
+  for (const [n, picture] of (await frames('waited.mp4')).entries()) ((off) => assert.ok(off.mean < (isOver ? 3 : 1.5), `frame ${n}: ${off.mean}, ${off.most}`))(apart(picture, wanted(n)));
   await fail('filters', 'player', { ...slow, ms: 600 });
   const { states, tookMs, joint, decoded } = await page.run(async (names, edit) => {
     const engine = engines.filters;
@@ -547,15 +557,16 @@ test('a second picture that comes late holds up neither the sound nor the first,
   assert.ok(tookMs < 3400, `${tookMs} ms for 2400`);
 });
 
-test('what a transition needed is closed behind it', async () => {
+test('what a transition or a picture in the picture needed is closed behind it', async () => {
   const names = ['a264.mp4', 'b264.mp4'];
   const film = parted(Array.from({ length: 8 }, (_, i) => [1 + (i % 2), 0.4 + 0.1 * i, 0.8 + 0.1 * i]));
   const plain = { ...film, parts: film.parts.map((part) => ({ ...part, enter: null })) };
-  const r = await page.run(async (names, film, plain) => {
+  const over = Array.from({ length: 6 }, (_, i) => ({ file: 1 + (i % 2), startUs: 0.3 * S * i, endUs: 0.3 * S * (i + 1), atUs: 0.5 * S * i, box: BOX, radius: 0.1 }));
+  const r = await page.run(async (names, film, plain, over) => {
     const out = {};
     await Promise.all(['decoder', 'ffmpeg'].map(async (by) => {
       out[by] = {};
-      for (const [what, edit, times] of [['plain', plain, 1], ['joint', film, 1], ['again', film, 3]]) {
+      for (const [what, edit, times] of [['plain', plain, 1], ['joint', film, 1], ['again', film, 3], ['over', { ...film, over }, 1], ['overAgain', { ...film, over }, 3]]) {
         const engine = new Engine({ prefer: by === 'ffmpeg' ? { decode: 'ffmpeg', encode: 'ffmpeg' } : { encode: 'ffmpeg', draw: 'ffmpeg' } });
         const medias = await Promise.all(names.map(async (name) => engine.open(await bytes(name))));
         const reel = engine.join({ 1: medias[0], 2: medias[1] });
@@ -567,10 +578,160 @@ test('what a transition needed is closed behind it', async () => {
       }
     }));
     return out;
-  }, names, film, plain);
-  for (const [by, { plain, joint, again }] of Object.entries(r)) for (const i of [0, 1]) {
-    for (const one of [plain, joint, again]) assert.deepEqual([one[i].decoders, one[i].held], [0, 0], by);
+  }, names, film, plain, over);
+  for (const [by, { plain, joint, again, over, overAgain }] of Object.entries(r)) for (const i of [0, 1]) {
+    for (const one of [plain, joint, again, over, overAgain]) assert.deepEqual([one[i].decoders, one[i].held], [0, 0], by);
     assert.ok(joint[i].mostDecoders <= plain[i].mostDecoders + 2, `${by}: ${joint[i].mostDecoders} decoders, ${plain[i].mostDecoders} without`);
+    assert.ok(over[i].mostDecoders <= plain[i].mostDecoders + 3, `${by}: ${over[i].mostDecoders} decoders, ${plain[i].mostDecoders} without`);
+    assert.ok(overAgain[i].memoryBytes <= over[i].memoryBytes * 1.1, `${by}: ${overAgain[i].memoryBytes} bytes after three, ${over[i].memoryBytes} after one`);
     assert.ok(again[i].memoryBytes <= joint[i].memoryBytes * 1.1, `${by}: ${again[i].memoryBytes} bytes after three, ${joint[i].memoryBytes} after one`);
   }
+});
+
+/** `below` with `above` on it, by the words of the README. */
+function laid(below, above, { radius = 0, opacity = 1, light = 1 }) {
+  const out = Float32Array.from(below);
+  const [r, count] = [radius * Math.min(WIDE, HIGH), WIDE * HIGH];
+  for (const [by, to, from] of [[1, 0, 0], [2, W * H, count], [2, W * H * 1.25, count * 1.25]]) {
+    const [w, h] = [WIDE / by, HIGH / by];
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const [px, py] = [(x + 0.5) * by, (y + 0.5) * by];
+      const [dx, dy] = [Math.max(0, r - Math.min(px, WIDE - px)), Math.max(0, r - Math.min(py, HIGH - py))];
+      const much = opacity * (dx > 0 && dy > 0 ? Math.min(1, Math.max(0, (r - Math.hypot(dx, dy)) / by + 0.5)) : 1);
+      const at = to + ((TOP / by + y) * W) / by + LEFT / by + x;
+      const black = by === 1 ? 16 : 128;
+      out[at] += (black + (above[from + y * w + x] - black) * light - out[at]) * much;
+    }
+  }
+  return out;
+}
+
+/** What `lying` is to look like, frame by frame, of files that are joined by a dissolve. */
+async function lain(names, how, scaler) {
+  const [a, b, over] = await Promise.all([frames(names[0]), frames(names[1]), frames(names[1], PIECE.replace('bicubic', scaler), WIDE * HIGH * 1.5)]);
+  const below = dissolved(a, b);
+  return (n) => (n >= 10 && n < 50 ? laid(below(n), over[n + 20], how) : below(n));
+}
+
+const HOWS = [{}, { opacity: 0.5 }, { radius: 0.2 }, { radius: 0.5, opacity: 0.8 }];
+
+test('a picture in the picture lies where it is to, with its corners, to the pixel', async () => {
+  const names = ['a.mp4', 'b.mp4'];
+  for (const how of HOWS) {
+    const wanted = await lain(names, how, 'bilinear');
+    const isRight = ({ mean, most }) => mean <= 1 && most <= 4;
+    const off = await playedOff(() => onScreen(names, lying(how), 'ffmpeg', { planes: true }), wanted, isRight, 55);
+    look(`over ${JSON.stringify(how)}`, off);
+    assert.ok(off.length >= 55, `${off.length} of 60`);
+    for (const [n, one] of off) assert.ok(isRight(one), `${JSON.stringify(how)}, frame ${n}: ${one.mean}, ${one.most}`);
+  }
+});
+
+for (const by of ['ffmpeg', 'browser', 'decoder']) {
+  test(`a picture in the picture is in an export, by ${by}`, async () => {
+    const names = by === 'ffmpeg' ? ['a.mp4', 'b.mp4'] : ['a264.mp4', 'b264.mp4'];
+    const how = { radius: 0.2, opacity: 0.8 };
+    const done = await exported(names, lying(how), `over-${by}.mp4`, by);
+    assert.equal(done.fellBack, null);
+    const [wanted, is] = [await lain(names, how, 'bicubic'), await frames(`over-${by}.mp4`)];
+    assert.equal(is.length, 60);
+    const off = is.map((picture, n) => [n, apart(picture, wanted(n))]);
+    look(`over, export by ${by}`, off);
+    // What is so small and lively costs the encoder more than what lies below.
+    for (const [n, { mean }] of off) assert.ok(mean < 2.5, `frame ${n}: ${mean}`);
+  });
+}
+
+const OVERS = {
+  ...Object.fromEntries(HOWS.map((how) => [JSON.stringify(how), lying(how)])),
+  'in a fade of the whole': lying({ radius: 0.2, opacity: 0.8 }, { fadeOutUs: 1.6 * S }),
+  'twice as fast, turned, larger and grey': lying({ endUs: 2.9 * S, speed: 2, tilt: 10, zoom: 2, look: 'mono' }),
+  'one behind the other, the last beyond the end': lying({}, {}).over.length && {
+    ...DISSOLVE, over: [{ file: 1, startUs: 0, endUs: 0.8 * S, atUs: 0.4 * S, box: BOX }, { file: 2, startUs: 0, endUs: 3 * S, atUs: 1.2 * S, box: { x: 0, y: 0, width: 1, height: 1 }, opacity: 0.5 }],
+  },
+};
+
+test('a picture in the picture is the same on the graphics card, single, played and in an export', async () => {
+  const names = ['a264.mp4', 'b264.mp4'];
+  const numbers = [9, 10, 25, 29, 30, 34, 49, 50, 59];
+  for (const [what, edit] of Object.entries(OVERS)) {
+    const [card, filters] = await Promise.all([onScreen(names, edit, 'card', { numbers }), onScreen(names, edit, 'filters', { numbers })]);
+    await exported(names, edit, 'over.mp4', 'decoder');
+    const is = await frames('over.mp4');
+    const single = new Map(card);
+    // The first half second from anywhere is made before the clock goes: a processor in place of a card is late with the rest.
+    const played = [];
+    for (const from of [8, 24, 47]) {
+      const near = numbers.filter((n) => n >= from && n < from + 8);
+      played.push(...await playedOff(() => onScreen(names, edit, 'card', { fromUs: (from * S) / 25, untilUs: ((from + 8) * S) / 25 }), (n) => near.includes(n) && single.get(n), ({ mean }) => mean <= 2, near.length));
+    }
+    for (const [how, off] of [['filters', card.map(([n, picture], i) => [n, apart(picture, filters[i][1])])], ['export', card.map(([n, picture]) => [n, apart(picture, is[n])])], ['played', played]]) {
+      look(`over ${what}, card and ${how}`, off);
+      assert.ok(off.length >= (how === 'played' ? 4 : numbers.length), `${what}, ${how}: ${off.length}`);
+      for (const [n, { mean }] of off) assert.ok(mean <= 2, `${what}, ${how}, frame ${n}: ${mean}`);
+    }
+  }
+});
+
+test('a piece that covers all is what it is alone, with settings of its own and none of the edit', async () => {
+  const [names, box] = [['a.mp4', 'b.mp4', 'hdr.mkv', 'tall.mp4'], { x: 0, y: 0, width: 1, height: 1 }];
+  const [below, numbers] = [{ canvas: DISSOLVE.canvas, parts: [{ file: 1, startUs: 0, endUs: 2 * S }] }, [9, 10, 24, 39, 40]];
+  const plain = await onScreen(names, below, 'ffmpeg', { numbers });
+  for (const [file, more] of [[2, {}], [3, {}], [4, {}], [2, { look: 'warm', brightness: 0.2, zoom: 2, center: { x: 0.2, y: 0.8 }, tilt: 10 }], [2, { speed: 2, endUs: 2.8 * S }]]) {
+    const piece = { file, startUs: 0.4 * S, endUs: 1.6 * S, ...more };
+    const alone = await onScreen(names, { canvas: below.canvas, parts: [piece] }, 'ffmpeg', { numbers: [0, 14, 29] });
+    const edit = { ...below, over: [{ ...piece, atUs: 0.4 * S, box }] };
+    for (const [n, picture] of await onScreen(names, edit, 'ffmpeg', { numbers })) {
+      const due = (n < 10 || n >= 40 ? plain : alone.map(([k, one]) => [k + 10, one])).find(([k]) => k === n)[1];
+      const off = apart(picture, due);
+      assert.ok(isExact(off), `file ${file} ${JSON.stringify(more)}, frame ${n}: ${off.mean}, ${off.most}`);
+    }
+  }
+  const { parts, over } = lying();
+  const graded = await onScreen(names, { ...below, parts, over: [{ ...over[0], box }], look: 'mono', zoom: 2, rotate: 2, flip: true }, 'ffmpeg', { numbers: [20] });
+  const [[, own]] = await onScreen(names, { canvas: below.canvas, parts: [{ file: 2, startUs: 1.2 * S, endUs: 2.8 * S }] }, 'ffmpeg', { numbers: [10] });
+  assert.ok(isExact(apart(graded[0][1], own)), 'the settings of the edit are for what lies below');
+});
+
+test('a picture in the picture changes neither the sound nor how long the film is, and is never a copy', async () => {
+  const names = ['a264.mp4', 'b264.mp4'];
+  const { over, ...plain } = lying({ endUs: 3 * S, atUs: 1.5 * S });
+  const sound = async (name) => (await ffmpeg('-i', join(dir, name), '-map', '0:a', '-c', 'copy', '-f', 'framemd5', '-')).stdout.toString();
+  const [without, done] = [await exported(names, plain, 'nothing-over.mp4'), await exported(names, { ...plain, over }, 'over.mp4')];
+  assert.deepEqual([done.lengthUs, done.fellBack], [without.lengthUs, null]);
+  assert.equal(await sound('over.mp4'), await sound('nothing-over.mp4'));
+  assert.equal((await frames('over.mp4')).length, 60);
+  assert.deepEqual(await page.run(async (box) => {
+    const media = await engines.browser.open(await bytes('a264.mp4'));
+    const edit = { over: [{ startUs: 0, endUs: 1e6, atUs: 1e6, box }] };
+    const { copy } = await media.plan(edit);
+    const { copied, lengthUs } = await media.export(edit);
+    await media.close();
+    return [copy, copied, lengthUs];
+  }, BOX), [{ possible: false, because: 'over', sound: 'encode' }, false, 3 * S]);
+});
+
+test('closing the file of a picture in the picture ends what plays with it, and nothing else', async () => {
+  assert.deepEqual(await page.run(async (edit) => {
+    const engine = engines.filters;
+    const medias = await Promise.all(['a264.mp4', 'b264.mp4'].map(async (name) => engine.open(await bytes(name))));
+    const reel = engine.join({ 1: medias[0], 2: medias[1] });
+    const why = (error) => error.reason;
+    const under = { canvas: edit.canvas, parts: edit.parts.slice(0, 1) };
+    const over = { ...under, over: [{ ...edit.over[0], atUs: 0 }] };
+    let shown;
+    const first = new Promise((resolve) => (shown = resolve));
+    const playback = reel.play(over, { onPicture: (picture) => (picture.close(), shown()) });
+    await first;
+    const asked = reel.frame(0, { edit: over }).then((picture) => (picture.close(), 'there'), why);
+    await medias[1].close();
+    const out = [await playback.done.catch(why), await asked, await reel.frame(0, { edit: over }).catch(why)];
+    const picture = await reel.frame(0, { edit: under });
+    out.push(picture.width ?? picture.displayWidth);
+    picture.close();
+    out.push(await reel.play(under, { onPicture: (picture) => picture.close() }).done);
+    await reel.close();
+    await medias[0].close();
+    return out;
+  }, lying()), ['stopped', 'cancelled', 'closed', W, 'ended']);
 });

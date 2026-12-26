@@ -427,6 +427,21 @@ class Job {
     this.check(this.ff.core._pion_ffmpeg_web_job_join(this.handle, side.handle, 0));
   }
 
+  /**
+   * Has the next `join` lay the picture that `side`, another job, gave last (null: the one before) on what it makes: on `box` of
+   * it, with corners of `radius` pixels, `opacity` of it and as light as `light` says, both 0..1.
+   */
+  cover(side, { box: { left, top, width, height }, radius, opacity, light }) {
+    const { ff } = this;
+    const cells = [left, top, width, height, Math.round(radius * 256), Math.round(opacity * 255), Math.round(light * 65536)];
+    this.check(ff.withNumbers(cells, (p) => ff.core._pion_ffmpeg_web_job_cover(this.handle, side === null ? 0n : side.handle, p)));
+  }
+
+  /** `keep` for `cover`. */
+  keepAbove(side) {
+    this.check(this.ff.core._pion_ffmpeg_web_job_cover(this.handle, side.handle, 0));
+  }
+
   /** Whether a picture waits for `join`: more input gives no further ones. */
   get waits() {
     return this.check(this.ff.core._pion_ffmpeg_web_job_join(this.handle, 0n, 0)) === 1;

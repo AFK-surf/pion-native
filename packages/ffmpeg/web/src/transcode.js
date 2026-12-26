@@ -4,7 +4,7 @@
 import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
 import { bridgeRangeMatches, browserError, h264SpsInfo, isMadeRgb, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
 import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
-import { AUDIO_BIT_RATE, audioFilters, entering, jobParts, lengthUs, OTHER_PRIMARIES, outputRate, overlayBox, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, jobParts, layered, lengthUs, OTHER_PRIMARIES, outputRate, overlayBox, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US } from './pace.js';
 import { framesOf } from './timeline.js';
 import { mixFor } from './mix.js';
@@ -1263,9 +1263,12 @@ export function openExport(ff, { inputs, ofPart, joined, stream, edit, size }, o
 export const pumpOf = (ff, job, { inputs, parts, size, signal, move }) =>
   new Pump(ff, job, { inputs, fps: size.fpsNum / size.fpsDen, signal, move, parts, frameOf: framesOf(parts, size) });
 
-/** What the transitions of an export need beside what its `pump` goes through, or null where it has none; `begin` comes behind the overlays. */
+/**
+ * What the transitions and pictures in the picture of an export need beside what its `pump` goes through, or null where it
+ * has none; `begin` comes behind the overlays.
+ */
 export const sidesOf = (ff, pump, { stream, edit, ...from }) =>
-  (stream !== null && entering(edit) ? new Sides(ff, { ...from, stream, edit, bell: pump.bell }) : null);
+  (stream !== null && layered(edit) ? new Sides(ff, { ...from, stream, edit, bell: pump.bell }) : null);
 
 /**
  * Takes an export through its input and until `isDone`, and then has `flush` get what is still on its way. `hasPictures`

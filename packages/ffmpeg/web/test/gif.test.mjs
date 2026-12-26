@@ -239,6 +239,10 @@ const CASES = [
       { file: 1, startUs: 0.5 * S, endUs: 1.5 * S, enter: { kind: 'push', lengthUs: 0.5 * S } },
     ],
   }],
+  ['with a picture in the picture', { 1: 'wide264.mp4', 2: 'wide.mp4' }, {
+    canvas: { width: 640, height: 360, fps: 24 }, parts: [{ file: 1, startUs: 0, endUs: 2 * S }],
+    over: [{ file: 2, startUs: 1 * S, endUs: 2 * S, atUs: 0.5 * S, box: { x: 0.3, y: 0.1, width: 0.6, height: 0.6 }, radius: 0.2 }],
+  }],
   ['tall in a wide canvas', { 1: 'tall.mp4' }, { canvas: { width: 640, height: 360, fps: 24 }, parts: [{ file: 1, startUs: 0, endUs: 2 * S, fit: 'whole' }] }],
   ['tall, with itself out of focus around it', { 1: 'tall.mp4' }, { canvas: { width: 640, height: 360, fps: 24 }, parts: [{ file: 1, startUs: 0, endUs: 2 * S, fit: 'blur' }] }],
   ['quick and slow', 'wide264.mp4', { parts: [{ startUs: 0, endUs: 2 * S, speed: 2 }, { startUs: 2 * S, endUs: 3 * S, speed: 0.5 }] }],

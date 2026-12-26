@@ -8,8 +8,8 @@
 // Between two calls it holds one picture, never all of them; and of the first round how often each colour was there.
 // FFmpeg has a record for each colour it was ever given, of which there are 2^24, so it is given fewer (`gif_fewer`).
 
-// Behind the kinds of the bridge, of which 11 is the outlet's (pion_ffmpeg_outlet.h, left out here), and the one of jobs.
-#define PION_FFMPEG_SLOT_GIF 12u
+// Behind the kinds of the bridge, of which 12 is the transcoder's (pion_ffmpeg_transcode.h, left out here), and the one of jobs.
+#define PION_FFMPEG_SLOT_GIF 13u
 _Static_assert(PION_FFMPEG_SLOT_GIF > PION_FFMPEG_SLOT_CANCEL && PION_FFMPEG_SLOT_GIF != PION_FFMPEG_SLOT_JOB,
                "a GIF needs a slot kind that nothing else uses");
 

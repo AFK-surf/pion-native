@@ -20,7 +20,7 @@
 // export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_push_sound pion_ffmpeg_web_job_packet
 // export: pion_ffmpeg_web_job_audio_packet
 // export: pion_ffmpeg_web_job_overlay pion_ffmpeg_web_job_copy_window pion_ffmpeg_web_job_bridge_packet
-// export: pion_ffmpeg_web_job_video_frames pion_ffmpeg_web_job_join
+// export: pion_ffmpeg_web_job_video_frames pion_ffmpeg_web_job_join pion_ffmpeg_web_job_cover
 // export: pion_ffmpeg_web_job_position pion_ffmpeg_web_job_finish pion_ffmpeg_web_job_close
 // export: pion_ffmpeg_web_gif_open pion_ffmpeg_web_gif_push pion_ffmpeg_web_gif_colours pion_ffmpeg_web_gif_finish
 // export: pion_ffmpeg_web_gif_close
@@ -188,6 +188,18 @@ int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t widt
 #define PION_FFMPEG_JOIN_PUSH     3
 #define PION_FFMPEG_JOIN_WIPE     4
 int32_t pion_ffmpeg_web_job_join(int64_t h, int64_t side, const int64_t *cells);
+// Has the next `join` lay one more picture on what it makes, under all images: that which `side`, another job, pulled last,
+// or 0: once more the one before. cells[PION_FFMPEG_COVER_CELLS] say where and how, PION_FFMPEG_COVER_*; the picture has to be
+// as large as it says. NULL cells: only keeps the picture, for a later call with 0. A `join` without this lets go of it.
+#define PION_FFMPEG_COVER_X       0 // all four even, and within the picture of the output
+#define PION_FFMPEG_COVER_Y       1
+#define PION_FFMPEG_COVER_WIDTH   2
+#define PION_FFMPEG_COVER_HEIGHT  3
+#define PION_FFMPEG_COVER_RADIUS  4 // of its corners, in 256ths of a pixel, at most half of the shorter side
+#define PION_FFMPEG_COVER_OPACITY 5 // 0..255
+#define PION_FFMPEG_COVER_LIGHT   6 // 0..65536, how much of it a fade leaves
+#define PION_FFMPEG_COVER_CELLS   7
+int32_t pion_ffmpeg_web_job_cover(int64_t h, int64_t side, const int64_t *cells);
 // One encoded picture, in decoding order; `number` is the frame number `pull` gave.
 int32_t pion_ffmpeg_web_job_packet(int64_t h, const uint8_t *data, int64_t len, int64_t number, int32_t key);
 // One raw AAC-LC audio packet encoded outside FFmpeg (when PION_FFMPEG_JCFG_ENCODE_AUDIO is 1),

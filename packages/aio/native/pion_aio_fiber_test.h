@@ -57,7 +57,7 @@ void pion_rc_set_tid(uint64_t tid) {
   if ((t_tid = tid)) CHECK(!atomic_exchange(&g_tid_on[tid], 1));
 }
 
-int32_t pion_aio_test_at_once(int32_t slow), pion_aio_test_switches(void), pion_aio_test_asks(int32_t *shown);
+int32_t pion_aio_test_at_once(int32_t slow, int32_t waited), pion_aio_test_switches(void), pion_aio_test_asks(int32_t *shown);
 void pion_aio_test_small_ring(int32_t room);
 int32_t pion_aio_test_owned(void);
 typedef struct fjob { void (*f)(struct fjob *); int64_t io, a; _Atomic int64_t id, got; chan *in, *out; lock *m; int32_t limit, waits, nth; } fjob;
@@ -851,9 +851,7 @@ static void *brings_there(void *p) {
   while (!atomic_load(&g_look.go)) {}
   if (j->in) IS(__wrap_pion_chan_send(j->in, 1), 1);
   for (int i = 0; raw && i < g_look.all; i++) CHECK(put(raw[i], "x", 1) == 1);
-#ifdef __APPLE__ /* a thread of the system's brings it */
-  for (int i = 0; raw && i < g_look.all; i++) CHECK(poll(&(struct pollfd){.fd = pion_aio_test_fd(j[i + 1].a), .events = POLLIN}, 1, 5000) == 1);
-#endif
+  for (int i = 0; raw && i < g_look.all; i++) is_through(raw[i]);
   atomic_store(&g_look.there, 1);
   return NULL;
 }
@@ -960,7 +958,10 @@ static void eats(fjob *j) {
   char x;
   for (int i = 0; i < 600 && atomic_load(&g_before) < 0; i++) { /* whoever comes after the quiet one tells nothing */
     IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
-    if (atomic_fetch_add(&g_eaten, 1) == 100) CHECK(put(g_peer, "x", 1) == 1);
+    if (atomic_fetch_add(&g_eaten, 1) == 100) {
+      CHECK(put(g_peer, "x", 1) == 1);
+      is_through(g_peer);
+    }
   }
 }
 static void quiet_one(fjob *j) {
@@ -972,6 +973,12 @@ static void quiet_one(fjob *j) {
 static _Atomic int g_ticks;
 static void ticks(fjob *j) {
   for (int i = 0; i < 100; i++) { IS(pion_aio_sleep(j->io, 0), 0); atomic_fetch_add(&g_ticks, 1); }
+}
+/* So many of `n` small writes were done at once, when each is as slow as that (`pion_aio_test_at_once`). */
+static int at_once(int64_t io, int64_t f, int n, int32_t slow, int32_t waited) {
+  pion_aio_test_at_once(slow, waited);
+  for (int i = 0; i < n; i++) IS(pion_aio_write_at(io, f, 0, "12345678", 8), 0);
+  return pion_aio_test_at_once(0, 0);
 }
 static void test_fiber_files(int64_t io) {
   static char big[1 << 20];
@@ -985,31 +992,32 @@ static void test_fiber_files(int64_t io) {
   fjob j = {.f = ticks, .io = io};
   atomic_store(&g_ticks, 0);
   fgo(&j);
-  pion_aio_test_at_once(0);
-  int most = 0;
+  pion_aio_test_at_once(0, 0);
+  int n = 0, most = 0;
   for (int round = 0; round < 50 && most < 200; round++) { /* a write may take long, if only since something else runs */
     for (int i = 0; i < 100; i++) IS(pion_aio_write_at(io, f, i * 8, "12345678", 8), 0);
     for (int i = 0; i < 100; i++) { IS(pion_aio_read_at(io, f, i * 8, p, 8), 8); CHECK(!memcmp(p, "12345678", 8)); }
-    int n = pion_aio_test_at_once(0);
+    n = pion_aio_test_at_once(0, 0);
     if (n > most) most = n;
   }
   IS(most, 200);
   CHECK(atomic_load(&g_ticks) > 0);
+  pion_aio_test_at_once(0, -1); /* none of these waits */
   IS(pion_aio_read_at(io, f, 796, p, 8), 4); /* the end of the file */
   IS(pion_aio_read_at(io, f, 900, p, 8), 0);
-  IS(pion_aio_test_at_once(0), 3); /* what was short is asked once more */
+  IS(pion_aio_test_at_once(0, 0), 3); /* what was short is asked once more */
   IS(pion_aio_write_at(io, f, 0, big, sizeof big), 0); /* no small one */
   IS(pion_aio_sync(io, f), 0); /* never at once: it waits for the disk */
-  IS(pion_aio_test_at_once(30), 0);
-  for (int i = 0; i < 20; i++) IS(pion_aio_write_at(io, f, 0, "12345678", 8), 0);
-  IS(pion_aio_test_at_once(-1), 2); /* the second one was watched: then 3 s for the ring */
-  for (int round = most = 0; round < 50 && most < 20; round++) { /* here, too, one may really sleep */
-    for (int i = 0; i < 20; i++) IS(pion_aio_write_at(io, f, 0, "12345678", 8), 0);
-    int n = pion_aio_test_at_once(-1);
-    if (n > most) most = n;
-  }
-  IS(most, 20);
-  pion_aio_test_at_once(0);
+  IS(pion_aio_test_at_once(0, 0), 0);
+  IS(at_once(io, f, 20, 30, 1), 2); /* after a long one the next is watched, and since that waited the ring has them for 3 s */
+  IS(at_once(io, f, 20, 2, -1), 20); /* as long, and worked */
+  /* What the system says of the two. A machine with too much to do blurs it, so right once is enough. */
+  n = 0;
+  for (int round = 0; round < 50 && n != 2; round++) n = at_once(io, f, 5, 30, 0);
+  IS(n, 2);
+  n = 0;
+  for (int round = 0; round < 50 && n != 20; round++) n = at_once(io, f, 20, -1, 0);
+  IS(n, 20);
   pion_aio_group_exit();
   pion_aio_close(io, f);
   unlink(path);
@@ -1101,7 +1109,6 @@ static void nap_together(int64_t io, fjob *j, int all, int n, int late) {
   }
 }
 /* Many whose time is over at once, and one for whom something comes as the first of them goes on: how often they go first. */
-static int g_there;
 static void rises(fjob *j) {
   char x = 'x';
   if (j->nth < 0) {
@@ -1112,7 +1119,7 @@ static void rises(fjob *j) {
   IS(naps_for(j), 0);
   if (!atomic_fetch_add(&g_eaten, 1)) {
     CHECK(put(g_peer, "x", 1) == 1);
-    CHECK(poll(&(struct pollfd){.fd = g_there, .events = POLLIN}, 1, 20000) == 1); /* macOS brings it a little later */
+    is_through(g_peer);
   }
   IS(pion_aio_send(j->io, j->a, &x, 1, 20000), 0); /* as an answer: over at once, and yet the ring tells of it like of any other */
   atomic_fetch_add(&g_eaten, 1);
@@ -1124,7 +1131,6 @@ static void test_fiber_fair_times(int64_t io) {
   int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   for (int i = 0; i <= MANY; i++) j[i] = (fjob){.f = rises, .io = io, .a = pair(io, l, &raw[i]), .nth = i < MANY ? i : -1};
   g_peer = raw[MANY];
-  g_there = pion_aio_test_fd(j[MANY].a);
   pion_aio_test_late(INT64_C(60000000000)); /* a machine with too much to do makes all of them that late by itself */
   nap_together(io, j, MANY + 1, MANY, 2);
   pion_aio_test_late(0);

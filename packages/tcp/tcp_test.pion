@@ -27,22 +27,14 @@ fn expect_err[T](r : Result[T, TcpError], want : TcpError, what : String) -> Uni
   }
 }
 
-// Waits on `p`, which the dial wakes, for the end of the dial.
+// The end of the dial, which wakes `p` once, after there is something to take. So the wake is waited for even when that
+// is there already: left for later it would count as an event of the next wait.
 fn finish(p : TcpPoller, d : TcpDial) -> Result[TcpStream, TcpError] {
   let out : Array[TcpEvent] = []
-  while true {
-    let n = ok_or_panic(p.wait_into(out, 10000), "wait")
-    expect(n > 0, "the dial woke nobody")
-    expect(out[0].events == EVENT_WAKE, "dial wake event")
-    match d.try_take() {
-      Err(WouldBlock) => ()
-      r => {
-        d.close()
-        return r
-      }
-    }
-  }
-  Err(TcpError::TimedOut)
+  expect(ok_or_panic(p.wait_into(out, 10000), "wait") == 1 && out[0].events == EVENT_WAKE, "the dial woke nobody")
+  let r = d.try_take()
+  d.close()
+  r
 }
 
 struct Pair {

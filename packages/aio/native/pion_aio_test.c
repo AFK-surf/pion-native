@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #endif
@@ -716,6 +717,24 @@ static int raw_to(int port) {
   CHECK(!setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (void *)&one, sizeof one));
   return fd;
 }
+#ifndef _WIN32
+/* The other end has what was put into `fd`, and the listener the client. A `connect` is over before that: on macOS a thread of the
+ * system carries over what goes to this machine itself, a little later. Red when it takes longer than 5 s. */
+static void is_through(int fd) {
+  int left = 0;
+  for (int64_t since = now_us();;) {
+#ifdef __APPLE__
+    socklen_t n = sizeof left;
+    CHECK(!getsockopt(fd, SOL_SOCKET, SO_NWRITE, &left, &n));
+#else
+    CHECK(!ioctl(fd, TIOCOUTQ, &left));
+#endif
+    if (!left) return;
+    CHECK(now_us() - since < 5000000);
+    nap(1);
+  }
+}
+#endif
 static int64_t pair(int64_t io, int64_t l, int *raw) {
   *raw = raw_to(pion_aio_port(io, l));
   int64_t c = pion_aio_accept(io, l, 5000);
@@ -1407,8 +1426,10 @@ static void test_direct_write(int64_t io) {
   pion_aio_batch_close(b);
   pion_aio_close(io, f);
 }
-static void *cancel_soon(void *p) {
-  nap(50);
+static _Atomic int g_waits_on;
+static void *cancel_then(void *p) {
+  while (!atomic_load(&g_waits_on)) nap(1);
+  nap(20); /* most likely it waits by now */
   pion_aio_task_cancel(*(int64_t *)p);
   return NULL;
 }
@@ -1422,9 +1443,11 @@ static void test_next_task(int64_t io) {
   for (int i = 0; i < 2; i++) {
     int64_t id = pion_aio_test_task(io);
     CHECK(id > 0);
-    CHECK(!pthread_create(&t, NULL, cancel_soon, &id));
+    atomic_store(&g_waits_on, 0);
+    CHECK(!pthread_create(&t, NULL, cancel_then, &id));
     pion_aio_task_begin(id);
     if (i == 0) IS(pion_aio_batch_wait(b, &d, 1, 10), 0);
+    atomic_store(&g_waits_on, 1);
     IS(pion_aio_batch_wait(b, &d, 1, -1), PION_AIO_E_CANCELED);
     pion_aio_task_end();
     pthread_join(t, NULL);
@@ -1881,7 +1904,10 @@ static void test_crowd(int64_t io, int64_t l) {
   int64_t c[N], op[N], b = pion_aio_batch_open(io, 3 * N, 16);
   int32_t port = pion_aio_port(io, l);
   pion_aio_done d[N];
-  for (int i = 0; i < N; i++) crowd[i] = raw_to(port);
+  for (int i = 0; i < N; i++) { crowd[i] = raw_to(port); CHECK(put(crowd[i], "x", 1) == 1); }
+#ifndef _WIN32
+  for (int i = 0; i < N; i++) is_through(crowd[i]); /* all of them are at the door */
+#endif
   for (int i = 0; i < N; i++) sub(b, PION_AIO_ACCEPT, l, i);
   while (got < N) {
     int n = pion_aio_batch_wait(b, d + got, N - got, 5000);

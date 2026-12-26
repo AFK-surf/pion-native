@@ -150,7 +150,7 @@ static int file_at_once(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t 
   while (SLOW_WRITE() < 0 && now_ns() - t < 2 * WRITE_LONG) {}
   int64_t now = now_ns(), took = now - t;
   if (took > WRITE_LONG) {
-    if (slept >= 0 && naps() > slept) w->write_rest = now + 100 * took;
+    if (slept >= 0 && WAITED(naps() > slept)) w->write_rest = now + 100 * took;
     w->write_watch = now + 200 * took;
   }
   return 1; /* also if it failed: then it is known why */

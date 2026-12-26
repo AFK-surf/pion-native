@@ -898,16 +898,45 @@ static int32_t do_sync(slot *s) {
 #define SOCK(fd) (fd)
 static void sock_close(int fd) { close(fd); }
 static void file_close(int fd) { close(fd); }
+#ifdef __APPLE__
+/* A port for a socket at `::` that takes IPv4 as well. What the system gives such a one may be an IPv4 socket's already, and then all
+ * that comes by IPv4 goes to that one. So an IPv4 socket asks for the port, and keeps it until this one has it too. */
+static int32_t bind_both(int fd, struct sockaddr_in6 six) {
+  int kind;
+  socklen_t n = sizeof kind;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &n)) return -errno;
+  int32_t e = -EADDRINUSE;
+  for (int i = 0; e == -EADDRINUSE && i < 16; i++) { /* it may be an IPv6 socket's */
+    struct sockaddr_in four = {.sin_len = sizeof four, .sin_family = AF_INET};
+    int first = socket(AF_INET, kind, 0);
+    if (first < 0) return -errno;
+    fcntl(first, F_SETFD, FD_CLOEXEC);
+    n = sizeof four;
+    e = bind(first, (struct sockaddr *)&four, n) || getsockname(first, (struct sockaddr *)&four, &n) ? -errno : 0;
+    six.sin6_port = four.sin_port;
+    if (!e && bind(fd, (struct sockaddr *)&six, sizeof six)) e = -errno;
+    close(first);
+  }
+  return e;
+}
+#endif
+static int32_t bind_to(int fd, const struct sockaddr *a, socklen_t len) {
+#ifdef __APPLE__
+  struct sockaddr_in6 six = {0};
+  if (a->sa_family == AF_INET6 && len >= sizeof six) memcpy(&six, a, sizeof six);
+  if (six.sin6_family && !six.sin6_port && IN6_IS_ADDR_UNSPECIFIED(&six.sin6_addr)) return bind_both(fd, six);
+#endif
+  return bind(fd, a, len) ? -errno : 0;
+}
 static int open_listener(io_t *io, const struct sockaddr *a, socklen_t len) {
   (void)io;
   int one = 1, fd = tcp_socket(a->sa_family);
   if (fd < 0) return fd;
-  if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) || bind(fd, a, len) || listen(fd, 4096)) {
-    int e = errno;
-    close(fd);
-    return -e;
-  }
-  return fd;
+  int32_t e = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) ? -errno : bind_to(fd, a, len);
+  if (!e && listen(fd, 4096)) e = -errno;
+  if (!e) return fd;
+  close(fd);
+  return e;
 }
 static int open_path(io_t *io, const char *name, int write, int *direct) {
   (void)io;

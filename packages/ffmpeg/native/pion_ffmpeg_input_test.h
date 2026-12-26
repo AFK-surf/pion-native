@@ -1079,7 +1079,7 @@ static void test_input(void) {
         {test_input_copied, "input copied", ONE_THREAD},
         {test_input_pictures, "input pictures", ONE_THREAD},
         {test_input_pieces, "input pieces", ONE_THREAD},
-        {test_input_decoders, "input decoders", ONE_THREAD},
+        {test_input_decoders, "input decoders", 0},
     };
     run_tests(all, (int)(sizeof(all) / sizeof(all[0])), NULL);
 }

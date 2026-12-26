@@ -2300,7 +2300,7 @@ test('isHevcBridgeWorthwhile and planCopy skip slow HEVC bridges on short clips 
   assert.equal(isHevcBridgeWorthwhile({ encodedUs: 3_000_000, totalOutUs: 569_000_000, bridgeCount: 2, speedRatio: 30, bridgeDecode: 'ffmpeg' }), true);
   assert.equal(isHevcBridgeWorthwhile({ encodedUs: 0, totalOutUs: 2_000_000, bridgeCount: 0, speedRatio: 30, bridgeDecode: 'ffmpeg' }), true);
 
-  // End-to-end planCopy with a simulated slow HEVC encoder (~15 ms/frame = 90 ms for 6 probe frames) vs fast H.264 (~1 ms).
+  // End-to-end planCopy with a simulated slow HEVC encoder (15 ms/frame + 40 ms cold start) vs fast H.264 (1 ms/frame + 30 ms cold start).
   const prevVE = globalThis.VideoEncoder;
   const prevVF = globalThis.VideoFrame;
   const prevEVC = globalThis.EncodedVideoChunk;
@@ -2313,20 +2313,29 @@ test('isHevcBridgeWorthwhile and planCopy skip slow HEVC bridges on short clips 
     static async isConfigSupported(cfg) {
       return { supported: (cfg.codec.startsWith('hvc1.1.6.') && cfg.hevc?.format === 'annexb') || cfg.codec.startsWith('avc1.') };
     }
-    constructor({ output }) { this._out = output; this.state = 'unconfigured'; this.encodeQueueSize = 0; this._n = 0; }
+    constructor({ output }) { this._out = output; this.state = 'unconfigured'; this.encodeQueueSize = 0; this._frames = []; }
     configure(cfg) { this._cfg = cfg; this.state = 'configured'; }
     encode(_vf, { keyFrame }) {
-      this._n++;
-      const isHevc = this._cfg.codec.startsWith('hvc1.');
-      this._out({ type: keyFrame ? 'key' : 'delta', byteLength: annexbLim.byteLength, copyTo: (dst) => dst.set(annexbLim) }, {});
-      if (isHevc && this._n === 6) hevcSpeedProbes++;
+      this._frames.push(keyFrame);
+      if (this._cfg.codec.startsWith('hvc1.') && this._frames.length === 8) hevcSpeedProbes++;
     }
     async flush() {
-      if (this._cfg.codec.startsWith('hvc1.') && this._n >= 6) {
-        await new Promise((r) => setTimeout(r, 90));
-      } else if (this._cfg.codec.startsWith('avc1.') && this._n >= 6) {
-        await new Promise((r) => setTimeout(r, 6));
+      const isHevc = this._cfg.codec.startsWith('hvc1.');
+      const n = this._frames.length;
+      if (n >= 8) {
+        // Simulate cold-start latency followed by steady-state per-frame emission.
+        await new Promise((r) => setTimeout(r, isHevc ? 40 : 30));
+        this._out({ type: 'key', byteLength: annexbLim.byteLength, copyTo: (dst) => dst.set(annexbLim) }, {});
+        await new Promise((r) => setTimeout(r, isHevc ? 15 * (n - 1) : 1 * (n - 1)));
+        for (let i = 1; i < n; i++) {
+          this._out({ type: this._frames[i] ? 'key' : 'delta', byteLength: annexbLim.byteLength, copyTo: (dst) => dst.set(annexbLim) }, {});
+        }
+      } else {
+        for (const kf of this._frames) {
+          this._out({ type: kf ? 'key' : 'delta', byteLength: annexbLim.byteLength, copyTo: (dst) => dst.set(annexbLim) }, {});
+        }
       }
+      this._frames = [];
     }
     close() { this.state = 'closed'; }
   };

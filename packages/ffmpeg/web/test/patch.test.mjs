@@ -540,16 +540,19 @@ test('cancel mid-patch export leaves no stale state and truncated input fails cl
 });
 
 test('MP4 A/V file-order interleaving stays <= 2 s across long mid & trailing dirty spans (COPY.PARTS and COPY.PICTURES)', async () => {
-  // 1. Mid-clip 6s dirty span [2s..8s) on 12s clip (COPY.PARTS lossless audio) vs full re-encode.
-  const midOv = [{ color: '#cc3322', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 2 * S, untilUs: 8 * S }];
-  const midPatch = await runSingle('clip-a.mp4', {}, { overlaySpecs: midOv });
-  const midFull = await runSingle('clip-a.mp4', {}, { overlaySpecs: midOv, copy: 'never' });
+  // Build a clean 60s 25fps H.264+AAC clip (exact 1500 video frames, zero loop-seam drift) so removing advanceAudio produces ~20s skew.
+  await ffmpeg(
+    '-stream_loop', '4', '-i', at('clip-a.mp4'),
+    '-f', 'lavfi', '-i', 'aevalsrc=0.2*sin(2*PI*440*t):s=48000:c=stereo:d=60',
+    '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '96k', '-t', '60', '-movflags', '+faststart',
+    at('long-60s.mp4'),
+  );
+  // 1. Mid-clip 30s dirty span [10s..40s) on 60s clip (COPY.PARTS lossless audio).
+  const midOv = [{ color: '#cc3322', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 10 * S, untilUs: 40 * S }];
+  const midPatch = await runSingle('long-60s.mp4', {}, { overlaySpecs: midOv });
   assert.deepEqual([midPatch.copied, midPatch.patch, midPatch.sound, midPatch.fellBack], [true, true, 'copy', null]);
-  const [midPatchSkew, midFullSkew] = await Promise.all([
-    maxAvInterleaveSkewSec(midPatch.path),
-    maxAvInterleaveSkewSec(midFull.path),
-  ]);
-  assert.ok(midPatchSkew <= 2.0, `mid dirty span COPY.PARTS A/V skew ${midPatchSkew.toFixed(3)}s > 2.0s (full=${midFullSkew.toFixed(3)}s)`);
+  const midPatchSkew = await maxAvInterleaveSkewSec(midPatch.path);
+  assert.ok(midPatchSkew <= 2.0, `mid 30s dirty span COPY.PARTS A/V skew ${midPatchSkew.toFixed(3)}s > 2.0s`);
 
   // 2. Trailing 6s dirty span [6s..12s) at the end of 12s clip (COPY.PARTS lossless audio).
   const tailOv = [{ color: '#22aa66', x: 0.5, y: 0.5, width: 0.3, height: 0.2, fromUs: 6 * S, untilUs: 12 * S }];
@@ -564,14 +567,14 @@ test('MP4 A/V file-order interleaving stays <= 2 s across long mid & trailing di
   for (let i = 0; i < 150; i++) assert.equal(sha256(tailFrames[i]), sha256(srcA[i]), `tail-patch clean frame ${i}`);
   assert.ok(tailSkew <= 2.0, `trailing dirty span COPY.PARTS A/V skew ${tailSkew.toFixed(3)}s > 2.0s`);
 
-  // 3. Mid-clip 6s dirty span [2s..8s) with added BGM (COPY.PICTURES re-encoded audio).
-  const musicPatch = await runSingle('clip-a.mp4', {}, {
+  // 3. Mid-clip 30s dirty span [10s..40s) with added BGM (COPY.PICTURES re-encoded audio).
+  const musicPatch = await runSingle('long-60s.mp4', {}, {
     overlaySpecs: midOv,
     soundSpecs: [{ file: 'bgm.m4a', atUs: 0, volume: 0.5 }],
   });
   assert.deepEqual([musicPatch.copied, musicPatch.patch, musicPatch.sound, musicPatch.fellBack], [true, true, 'encode', null]);
   const musicSkew = await maxAvInterleaveSkewSec(musicPatch.path);
-  assert.ok(musicSkew <= 2.0, `mid dirty span COPY.PICTURES A/V skew ${musicSkew.toFixed(3)}s > 2.0s`);
+  assert.ok(musicSkew <= 2.0, `mid 30s dirty span COPY.PICTURES A/V skew ${musicSkew.toFixed(3)}s > 2.0s`);
 });
 
 test('8-bit unrecognized color matrix (BT.2020 matrix=9) refuses patch with because=changed', async () => {
@@ -670,11 +673,11 @@ test('dirty-span browser decode error, encoder reorder, and late keyframe full-r
   assert.ok(reord.fellBack, `reorder fault must populate fellBack: ${JSON.stringify(reord)}`);
   assert.equal((await rawFrames(reord.path)).length, 300);
 
-  // 3. P2: Encoder switching to full-range (pc) on keyframe #3 (2nd keyframe of 6s dirty span, after 1 probe keyframe).
-  const range3 = await runFault({ fault: 'range', fullRange: true, at: 3 }, ov6s);
-  assert.equal(range3.copied, false, `late full-range keyframe should fall back, got ${JSON.stringify(range3)}`);
-  assert.ok(range3.fellBack, `late full-range keyframe must populate fellBack: ${JSON.stringify(range3)}`);
-  const [rangeFrames, rangeMeta] = await Promise.all([rawFrames(range3.path), frameMeta(range3.path)]);
+  // 3. P2: Encoder switching to full-range (pc) on keyframe #4 (2nd keyframe of 6s dirty span, after 2 probe keyframes + 1st dirty keyframe).
+  const range4 = await runFault({ fault: 'range', fullRange: true, at: 4 }, ov6s);
+  assert.equal(range4.copied, false, `late full-range keyframe should fall back, got ${JSON.stringify(range4)}`);
+  assert.ok(range4.fellBack, `late full-range keyframe must populate fellBack: ${JSON.stringify(range4)}`);
+  const [rangeFrames, rangeMeta] = await Promise.all([rawFrames(range4.path), frameMeta(range4.path)]);
   assert.equal(rangeFrames.length, 300);
   for (let i = 0; i < rangeMeta.length; i++) {
     assert.equal(rangeMeta[i].color_range, 'tv', `fallback frame ${i} must stay tv range`);
@@ -743,4 +746,95 @@ test('joined dirty-span export stays O(1) in WASM memory and interleaves A/V reg
     if (lastV !== null && lastA !== null) maxSkew = Math.max(maxSkew, Math.abs(lastV - lastA));
   }
   assert.ok(maxSkew <= 2.5, `60s joined dirty span max A/V skew ${maxSkew.toFixed(3)}s > 2.5s`);
+});
+
+test('multi-part no-delete cuts: trailing edit preserves all middle frames, tail fade patches without fallback, off-grid fade ends dark, and cut-spanning overlay stays A/V interleaved', async () => {
+  // 1. 3 parts with no deletion (0-4s, 4-8s, 8-12s), only the last part modified: must preserve all 300 frames.
+  const split3Mono = await runSingle('clip-a.mp4', {
+    parts: [
+      { startUs: 0, endUs: 4 * S },
+      { startUs: 4 * S, endUs: 8 * S },
+      { startUs: 8 * S, endUs: 12 * S, look: 'mono' },
+    ],
+  }, { copy: 'auto' });
+  assert.deepEqual([split3Mono.copied, split3Mono.patch, split3Mono.fellBack], [true, true, null]);
+  const [split3Frames, split3Meta] = await Promise.all([rawFrames(split3Mono.path), frameMeta(split3Mono.path)]);
+  assert.equal(split3Frames.length, 300, `3-part trailing mono dropped frames: got ${split3Frames.length}, expected 300`);
+  for (let i = 0; i < split3Meta.length; i++) {
+    assert.ok(Math.abs(Number(split3Meta[i].pts_time) - i / FPS) <= 0.002, `split3 frame ${i} pts=${split3Meta[i].pts_time}`);
+  }
+
+  // Same 3-part no-delete cut with an overlay on only the last part (8-12s).
+  const split3Ov = await runSingle('clip-a.mp4', {
+    parts: [
+      { startUs: 0, endUs: 4 * S },
+      { startUs: 4 * S, endUs: 8 * S },
+      { startUs: 8 * S, endUs: 12 * S },
+    ],
+  }, { copy: 'auto', overlaySpecs: [{ color: '#dd4422', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 8 * S, untilUs: 12 * S }] });
+  assert.deepEqual([split3Ov.copied, split3Ov.patch, split3Ov.fellBack], [true, true, null]);
+  assert.equal((await rawFrames(split3Ov.path)).length, 300);
+
+  // 2. Single no-delete cut (0-5s, 5-12s) + tail fadeOutUs (0.5s): must use patch without falling back.
+  const splitFade = await runSingle('clip-a.mp4', {
+    parts: [
+      { startUs: 0, endUs: 5 * S },
+      { startUs: 5 * S, endUs: 12 * S },
+    ],
+    fadeOutUs: 500_000,
+  }, { copy: 'auto' });
+  assert.deepEqual([splitFade.copied, splitFade.patch, splitFade.fellBack], [true, true, null]);
+  assert.equal((await rawFrames(splitFade.path)).length, 300);
+
+  // 3. Off-grid end (8.010s at 25fps) with tail fadeOutUs: last frame must stay faded to dark, matching full re-encode.
+  const offGridEdit = { parts: [{ startUs: 0, endUs: 8_010_000 }], fadeOutUs: 1_000_000 };
+  const offGridPatch = await runSingle('clip-a.mp4', offGridEdit, { copy: 'auto' });
+  const offGridFull = await runSingle('clip-a.mp4', offGridEdit, { copy: 'never' });
+  assert.deepEqual([offGridPatch.copied, offGridPatch.patch, offGridPatch.fellBack], [true, true, null]);
+  const [ogPatchFrames, ogFullFrames] = await Promise.all([rawFrames(offGridPatch.path), rawFrames(offGridFull.path)]);
+  assert.equal(ogPatchFrames.length, ogFullFrames.length);
+  const meanLuma = (frame) => {
+    let sum = 0;
+    for (let i = 0; i < W * H; i++) sum += frame[i];
+    return sum / (W * H);
+  };
+  const lastPatchY = meanLuma(ogPatchFrames.at(-1));
+  const lastFullY = meanLuma(ogFullFrames.at(-1));
+  assert.ok(
+    Math.abs(lastPatchY - lastFullY) <= 10 && lastPatchY < 45,
+    `off-grid fade-out last frame luma=${lastPatchY.toFixed(1)} vs full=${lastFullY.toFixed(1)} (must stay dark)`,
+  );
+
+  // 4. Overlay spanning an interior no-delete cut (5s cut, overlay 4-64s on 120s clip): A/V skew must stay <= 2s.
+  await ffmpeg(
+    '-stream_loop', '9', '-i', at('clip-a.mp4'),
+    '-f', 'lavfi', '-i', 'aevalsrc=0.2*sin(2*PI*440*t):s=48000:c=stereo:d=120',
+    '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '96k', '-t', '120', '-movflags', '+faststart',
+    at('long-120s-cut.mp4'),
+  );
+  const cutSpan = await runSingle('long-120s-cut.mp4', {
+    parts: [
+      { startUs: 0, endUs: 5 * S },
+      { startUs: 5 * S, endUs: 120 * S },
+    ],
+  }, { copy: 'auto', overlaySpecs: [{ color: '#22aa66', x: 0.1, y: 0.1, width: 0.25, height: 0.18, fromUs: 4 * S, untilUs: 64 * S }] });
+  assert.deepEqual([cutSpan.copied, cutSpan.patch, cutSpan.fellBack], [true, true, null]);
+  const { stdout } = await run('ffprobe', [
+    '-v', 'error', '-show_packets', '-show_entries', 'packet=codec_type,pts_time,pos', '-of', 'json', cutSpan.path,
+  ], { maxBuffer: 1 << 28 });
+  const pkts = JSON.parse(stdout).packets.sort((a, b) => Number(a.pos) - Number(b.pos));
+  let vCount = 0;
+  let lastV = null;
+  let lastA = null;
+  let maxSkew = 0;
+  for (const p of pkts) {
+    if (p.codec_type === 'video') vCount++;
+    const t = Number(p.pts_time);
+    if (!Number.isFinite(t)) continue;
+    if (p.codec_type === 'video') lastV = t;
+    else if (p.codec_type === 'audio') lastA = t;
+    if (lastV !== null && lastA !== null) maxSkew = Math.max(maxSkew, Math.abs(lastV - lastA));
+  }
+  assert.equal(vCount, 3000, `120s cut-spanning overlay frame count=${vCount}, expected 3000`);
+  assert.ok(maxSkew <= 2.0, `cut-spanning overlay max A/V skew ${maxSkew.toFixed(3)}s > 2.0s`);
 });

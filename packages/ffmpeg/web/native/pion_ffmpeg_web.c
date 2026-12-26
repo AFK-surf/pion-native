@@ -408,6 +408,7 @@ typedef struct copied {
     int64_t run_first_dts;
     int64_t run_end_pos;
     int64_t run_end_dts;
+    int64_t run_end_seen_us;
     AVPacket *undated[MOST_AHEAD]; // Matroska gives the first ones after a seek without a dts
     int n_undated;
     smart_audio_t smart;
@@ -4524,6 +4525,24 @@ static int check_copy_window_count(job_t *j) {
         return 0;
     }
     AVStream *in = j->r->fmt->streams[j->video_index];
+    if (c->smart_video && c->video_has_copy) {
+        int64_t expected_end = c->copy_end_us;
+        int64_t fmt_dur_us = (j->r->fmt->duration > 0 && j->r->fmt->duration != AV_NOPTS_VALUE) ? j->r->fmt->duration : 0;
+        int64_t v_dur_us = (in->duration > 0 && in->duration != AV_NOPTS_VALUE) ? near_us(in->duration, in->time_base) : fmt_dur_us;
+        if (v_dur_us > 0 && expected_end > v_dur_us) {
+            expected_end = v_dur_us;
+        }
+        int64_t frame_us = c->rate.num > 0 && c->rate.den > 0 ? av_rescale_q(1, (AVRational){c->rate.den, c->rate.num}, US) : 0;
+        int64_t margin = frame_us > 0 ? frame_us * 2 : 120000;
+        if (margin < 120000) {
+            margin = 120000;
+        }
+        int64_t reached_us = c->run_end_seen_us != AV_NOPTS_VALUE ? c->run_end_seen_us : c->last_end_us;
+        if ((c->passed && c->run_end_seen_us == AV_NOPTS_VALUE) ||
+            (expected_end > margin && reached_us < expected_end - margin)) {
+            return PION_FFMPEG_E_FRAME_COUNT;
+        }
+    }
     int n_idx = avformat_index_get_entries_count(in);
     if (n_idx <= 0 || in->nb_frames <= 0 || n_idx != in->nb_frames) {
         return 0;
@@ -4676,6 +4695,7 @@ static int copy_video(job_t *j, AVPacket *p) {
             }
             c->run_end_pos = p->pos;
             c->run_end_dts = p->dts;
+            c->run_end_seen_us = t;
             int wrc = put_undated_copies(j, AV_NOPTS_VALUE);
             if (wrc >= 0 && (c->n_undated != 0 || c->run_copied_written != c->run_copied_seen)) {
                 wrc = AVERROR_INVALIDDATA;
@@ -4706,6 +4726,7 @@ static int copy_video(job_t *j, AVPacket *p) {
             c->run_first_dts = AV_NOPTS_VALUE;
             c->run_end_pos = -1;
             c->run_end_dts = AV_NOPTS_VALUE;
+            c->run_end_seen_us = AV_NOPTS_VALUE;
             return PION_FFMPEG_JOB_PATCH;
         }
         if (!hidden && c->smart_video && c->patch_mode && c->win_idx + 1 >= c->n_wins &&
@@ -4716,6 +4737,7 @@ static int copy_video(job_t *j, AVPacket *p) {
             c->passed = 1;
             c->run_end_pos = p->pos;
             c->run_end_dts = p->dts;
+            c->run_end_seen_us = t;
             int wrc = put_undated_copies(j, AV_NOPTS_VALUE);
             if (wrc >= 0 && (c->n_undated != 0 || c->run_copied_written != c->run_copied_seen)) {
                 wrc = AVERROR_INVALIDDATA;
@@ -4735,6 +4757,7 @@ static int copy_video(job_t *j, AVPacket *p) {
             c->passed = 1;
             c->run_end_pos = p->pos;
             c->run_end_dts = p->dts;
+            c->run_end_seen_us = t;
         }
         return 0;
     }
@@ -6375,6 +6398,7 @@ static void enter_copy(job_t *j) {
     c->run_first_dts = AV_NOPTS_VALUE;
     c->run_end_pos = -1;
     c->run_end_dts = AV_NOPTS_VALUE;
+    c->run_end_seen_us = AV_NOPTS_VALUE;
     c->audio_started = 0;
     c->run_start_us = j->start_us;
     c->run_from_us = j->offset_us;
@@ -6789,12 +6813,19 @@ static int job_step(job_t *j, int64_t *info) {
         if (j->copy.smart_video && j->copy.patch_audio_limit_us != AV_NOPTS_VALUE) {
             copied_t *c = &j->copy;
             if (!c->video_has_copy || c->tail_patch_signaled) {
+                if (past) {
+                    j->video_over = 1;
+                }
                 return PION_FFMPEG_JOB_MORE;
             }
             const AVStream *vin = r->fmt->streams[j->video_index];
             int64_t vt = p->pts != AV_NOPTS_VALUE ? rel_us(r, vin, p->pts)
                                                   : (p->dts != AV_NOPTS_VALUE ? rel_us(r, vin, p->dts) : -1);
             int hidden = (p->flags & AV_PKT_FLAG_DISCARD) != 0;
+            if (past && j->end_us <= c->copy_start_us && goes_on(j, j->part + 1)) {
+                j->video_over = 1;
+                return PION_FFMPEG_JOB_MORE;
+            }
             if (!hidden && vt >= c->copy_start_us - CUT_NEAR_US) {
                 rc = hold_copy_packet(c, p);
                 return rc < 0 ? rc : PION_FFMPEG_JOB_PAUSED;
@@ -6808,14 +6839,26 @@ static int job_step(job_t *j, int64_t *info) {
         }
         j->video_over = past && j->begun; // else its first picture is still to come, however late
         if (j->video_over) {
+            AVStream *vin = r->fmt->streams[j->video_index];
+            int64_t stop_us = p->pts != AV_NOPTS_VALUE
+                ? rel_us(r, vin, p->pts)
+                : (p->dts != AV_NOPTS_VALUE ? rel_us(r, vin, p->dts) + smart_video_dts_shift(vin, j->copy.rate, US) : AV_NOPTS_VALUE);
             if (j->copy.mode != 0 && !j->copy.passed && !goes_on(j, j->part + 1)) {
                 j->copy.run_end_pos = p->pos;
                 j->copy.run_end_dts = p->dts;
+                j->copy.run_end_seen_us = stop_us;
             }
-            if (j->copy.smart_video && j->copy.patch_mode && j->copy.win_idx + 1 >= j->copy.n_wins &&
+            if (j->copy.smart_video && j->copy.patch_mode && j->copy.video_has_copy &&
+                j->copy.win_idx + 1 >= j->copy.n_wins &&
+                j->copy.copy_end_us <= j->end_us &&
                 j->copy.copy_end_us < j->copy.run_end_us && !j->copy.tail_patch_signaled) {
                 copied_t *c = &j->copy;
-                c->passed = 1;
+                if (!c->passed) {
+                    c->passed = 1;
+                    c->run_end_pos = p->pos;
+                    c->run_end_dts = p->dts;
+                    c->run_end_seen_us = stop_us;
+                }
                 int wrc = put_undated_copies(j, AV_NOPTS_VALUE);
                 if (wrc >= 0 && (c->n_undated != 0 || c->run_copied_written != c->run_copied_seen)) {
                     wrc = AVERROR_INVALIDDATA;

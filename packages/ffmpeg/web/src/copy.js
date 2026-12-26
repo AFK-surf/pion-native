@@ -256,29 +256,39 @@ export async function probeBridgeFullRange(ff, codec, encoderCfg, stream, decode
  * Hardware HEVC encoders (`speedRatio <= 3`) always pass; software HEVC encoders (e.g. WebKit, 10-40x slower
  * than hardware H.264) only smart-cut when the copied interior is long enough to more than pay for the bridges.
  */
-export function isHevcBridgeWorthwhile({ encodedUs, totalOutUs, bridgeCount, speedRatio, bridgeDecode }) {
+export function isHevcBridgeWorthwhile({ encodedUs, totalOutUs, bridgeCount, speedRatio, bridgeDecode, startupUs }) {
   if (!(speedRatio > 3) || encodedUs <= 0 || bridgeCount <= 0) return true;
-  const overheadUs = bridgeDecode === 'ffmpeg' ? 300_000 : 150_000;
+  const baseUs = Number.isFinite(startupUs) && startupUs > 0 ? startupUs : 150_000;
+  const overheadUs = baseUs + (bridgeDecode === 'ffmpeg' ? 150_000 : 0);
   return (encodedUs + bridgeCount * overheadUs) * speedRatio < totalOutUs * 0.75;
 }
 
 /**
  * Measures how many times slower the browser's HEVC bridge encoder is than its H.264 full re-encode encoder
- * on 6 small textured I420 frames (cached per engine and encoder family). Returns `1` whenever HEVC is fast
- * (< 60 ms total, i.e. hardware-speed) or no browser H.264 encoder is available.
+ * on small textured I420 frames (cached per engine and encoder family), separating cold-start first-frame
+ * latency from steady-state per-frame encode time. Returns `{ ratio: 1, startupUs: 0 }` whenever HEVC is
+ * fast (< 60 ms total, i.e. hardware-speed) or no browser H.264 encoder is available.
  */
 export async function probeHevcBridgeSpeedRatio(ff, hevcCfg, stream, signal) {
-  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return 1;
+  const FAST = { ratio: 1, startupUs: 0 };
+  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return FAST;
   const cache = (ff._bridgeRangeCache ??= new Map());
   const w = Math.max(64, Math.min(256, (hevcCfg.width ?? 256) & ~1));
   const h = Math.max(64, Math.min(256, (hevcCfg.height ?? 256) & ~1));
+  const probeArea = w * h;
+  const scaleFor = ({ rawRatio, startupUs, area }) => {
+    if (!(rawRatio > 3)) return { ratio: rawRatio, startupUs };
+    const targetArea = Math.max(area, (hevcCfg.width ?? w) * (hevcCfg.height ?? h));
+    const scale = targetArea > area ? Math.pow(area / targetArea, 0.3) : 1;
+    return { ratio: Math.max(1, rawRatio * scale), startupUs };
+  };
   const speedKey = `speed|${encoderKey(hevcCfg)}|${w}x${h}`;
-  if (cache.has(speedKey)) return cache.get(speedKey);
+  if (cache.has(speedKey)) return scaleFor(cache.get(speedKey));
 
   const h264Cfg = await encoderFor({ width: w, height: h, fps: 30, bitRate: 500_000 });
   if (!h264Cfg) {
-    cache.set(speedKey, 1);
-    return 1;
+    cache.set(speedKey, { rawRatio: 1, startupUs: 0, area: probeArea });
+    return FAST;
   }
   const sourceFullRange = Boolean(stream.fullRange);
   const cs = colorSpaceOf(stream) ?? { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: sourceFullRange };
@@ -301,6 +311,8 @@ export async function probeHevcBridgeSpeedRatio(ff, hevcCfg, stream, signal) {
 
   const timeEncode = async (baseCfg, count) => {
     let outCount = 0;
+    let firstOut = null;
+    let lastOut = null;
     let failed = false;
     const watch = new StallWatch();
     let stallTimer = null;
@@ -309,8 +321,11 @@ export async function probeHevcBridgeSpeedRatio(ff, hevcCfg, stream, signal) {
     stalled.catch(() => {});
     const enc = new VideoEncoder({
       output: () => {
+        const now = performance.now();
+        if (firstOut === null) firstOut = now;
+        lastOut = now;
         outCount++;
-        watch.out(enc.encodeQueueSize, performance.now());
+        watch.out(enc.encodeQueueSize, now);
       },
       error: () => { failed = true; },
     });
@@ -339,7 +354,11 @@ export async function probeHevcBridgeSpeedRatio(ff, hevcCfg, stream, signal) {
       }, STALL_TICK_MS);
       await Promise.race([enc.flush(), aborted, stalled]);
       if (failed || outCount === 0) return null;
-      return Math.max(0.1, performance.now() - t0);
+      const totalMs = Math.max(0.1, performance.now() - t0);
+      const firstOutMs = Math.max(0, firstOut - t0);
+      const spanMs = outCount > 1 ? Math.max(0, lastOut - firstOut) : 0;
+      const perFrameMs = spanMs > 1 ? spanMs / (outCount - 1) : totalMs / outCount;
+      return { totalMs, firstOutMs, perFrameMs };
     } finally {
       if (stallTimer !== null) clearInterval(stallTimer);
       if (enc.state !== 'closed') enc.close();
@@ -347,23 +366,25 @@ export async function probeHevcBridgeSpeedRatio(ff, hevcCfg, stream, signal) {
   };
 
   try {
-    const hevcMs = await timeEncode(hevcCfg, 6);
+    const hevc = await timeEncode(hevcCfg, 8);
     signal?.throwIfAborted();
-    if (hevcMs === null) return 1;
-    // Fast hardware HEVC finishes 6 tiny frames well under 60 ms; skip H.264 baseline and avoid cold-start noise.
-    if (hevcMs < 60) {
-      cache.set(speedKey, 1);
-      return 1;
+    if (hevc === null) return FAST;
+    // Fast hardware HEVC finishes 8 tiny frames well under 60 ms; skip H.264 baseline and avoid cold-start noise.
+    if (hevc.totalMs < 60) {
+      cache.set(speedKey, { rawRatio: 1, startupUs: 0, area: probeArea });
+      return FAST;
     }
-    const h264Ms = await timeEncode(h264Cfg, 6);
+    const h264 = await timeEncode(h264Cfg, 60);
     signal?.throwIfAborted();
-    if (h264Ms === null) return 1;
-    const ratio = hevcMs / Math.max(1, h264Ms);
-    cache.set(speedKey, ratio);
-    return ratio;
+    if (h264 === null) return FAST;
+    const rawRatio = hevc.perFrameMs / Math.max(0.05, h264.perFrameMs);
+    const startupUs = Math.min(1_500_000, Math.max(50_000, Math.round(hevc.firstOutMs * 1000)));
+    const entry = { rawRatio, startupUs, area: probeArea };
+    cache.set(speedKey, entry);
+    return scaleFor(entry);
   } catch (err) {
     if (signal?.aborted) throw signal.reason;
-    return 1;
+    return FAST;
   } finally {
     signal?.removeEventListener('abort', onAbort);
   }
@@ -639,9 +660,9 @@ export async function planCopy(ff, given) {
           return noCopy('cut', firstCutNo !== null ? { at: firstCutNo } : undefined);
         }
         if (s0.codec === 'hevc') {
-          const speedRatio = await probeHevcBridgeSpeedRatio(ff, picked, s0, signal);
+          const { ratio: speedRatio, startupUs } = await probeHevcBridgeSpeedRatio(ff, picked, s0, signal);
           const bridgeCount = runs.reduce((n, r) => n + (r.headBridge ? 1 : 0) + (r.tailBridge ? 1 : 0), 0);
-          if (!isHevcBridgeWorthwhile({ encodedUs, totalOutUs: outOffsetUs, bridgeCount, speedRatio, bridgeDecode })) {
+          if (!isHevcBridgeWorthwhile({ encodedUs, totalOutUs: outOffsetUs, bridgeCount, speedRatio, bridgeDecode, startupUs })) {
             return noCopy('slow-encoder', firstCutNo !== null ? { at: firstCutNo } : undefined);
           }
         }

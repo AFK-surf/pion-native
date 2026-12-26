@@ -327,12 +327,14 @@ static fiber *ready_take(sched *s) {
   s->ready = f->next;
   f->asked = f->early = f->queued = 0;
   s->nready--;
+  if (!f->led && !s->crewed) s->nled = 0; /* a turn from the line, and that counts once, however many this one wakes. With crews see `crew_first` */
   return f;
 }
 #ifdef PION_AIO_TESTING
 /* What follows has a scheduler of its own, with no stacks and no ring, whose clock says what the test wants. */
 typedef struct { sched *s, *was; fiber *f; } model;
-static void fiber_ready(fiber *f), fiber_first(fiber *f);
+static void fiber_ready(fiber *f);
+static inline __attribute__((always_inline)) void fiber_first(sched *s, fiber *f);
 static model model_new(int32_t n) {
   model m = {.s = calloc(1, sizeof(sched)), .was = t_sched, .f = calloc((size_t)n, sizeof(fiber))};
   if (!m.s || !m.f) abort();
@@ -425,7 +427,7 @@ int64_t pion_aio_test_mix(int32_t n, int32_t each, int32_t talk, int64_t us, int
     turns[news]++;
     if (!news && talk) i ^= 1; /* it waits for the same then */
     from[i] = t_clock;
-    if (!news && talk) fiber_first(&m.f[i]);
+    if (!news && talk) fiber_first(s, &m.f[i]);
     else { g->asked = news; fiber_ready(g); }
   }
   free(from);
@@ -598,8 +600,8 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
       for (int32_t k = NEXT(100) >= wakes ? 0 : NEXT(20) ? 1 : NEXT(2 * crew), t = NEXT(2) && (i ^ 1) < n ? i ^ 1 : NEXT(n); k; k--, t = t + 1 < n ? t + 1 : 0)
         if (at[t].is == WAITS && t != i) { /* two that wake each other, or anybody */
           int32_t there = s->nready, may = !s->crewed || is_hot(s, g);
-          fiber_first(&f[t]);
-          HOLDS(f[t].led ? may : !there || !may || s->nled >= (s->crewed ? crew / 2 : TURN + 1));
+          fiber_first(s, &f[t]);
+          HOLDS(f[t].led ? may : !there || !may || s->nled >= (s->crewed ? crew / 2 : TURN));
           NOW_READY(t);
         }
       g->asked = p->is == WAITS && NEXT(100) < news;

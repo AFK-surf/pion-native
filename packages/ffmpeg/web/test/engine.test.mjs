@@ -3,6 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -834,6 +835,340 @@ test('a playback is paused, goes on, and ends when stopped or when another one s
   assert.deepEqual([r.ends, r.why], [['stopped', 'stopped'], ['bad-edit']]);
 });
 
+test('playback renders pop-free fades on start, pause, resume, seek, switch and stop in real audio samples without shifting A/V sync', async () => {
+  // 100 Hz sine wave (~0.875 peak): natural adjacent-sample step <= 0.012; an unfaded cut steps ~0.85.
+  await ffmpeg('-f', 'lavfi', '-i', 'color=c=blue:s=160x120:r=25:d=6', '-f', 'lavfi', '-i', 'sine=frequency=100:sample_rate=48000:duration=6', '-af', 'volume=7.0', '-c:v', 'mpeg4', '-c:a', 'aac', '-b:a', '128k', '-shortest', join(dir, 'tone-100hz.mp4'));
+  const r = await page.run(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const media = await load('tone-100hz.mp4');
+    const is = (playback, state) => new Promise((resolve) => (playback.onState = (s) => s === state && resolve()));
+    const { connect } = AudioNode.prototype;
+    const { start: origStart } = AudioBufferSourceNode.prototype;
+    // Install an AudioWorklet tap on the audio rendering thread so main-thread stalls never drop samples.
+    const workletUrl = URL.createObjectURL(new Blob([
+      'class Tap extends AudioWorkletProcessor { process(inputs) { const ch = inputs[0]?.[0]; if (ch) this.port.postMessage(ch.slice()); return true; } } registerProcessor("tap", Tap);',
+    ], { type: 'application/javascript' }));
+    const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'playback' });
+    await ctx.audioWorklet.addModule(workletUrl);
+    URL.revokeObjectURL(workletUrl);
+    const tap = new AudioWorkletNode(ctx, 'tap', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit' });
+    let recorded = [];
+    tap.port.onmessage = ({ data }) => recorded.push(data);
+    tap.connect(ctx.destination);
+    const oldSound = engine.sound;
+    engine.sound = ctx;
+    const sampleCount = () => recorded.reduce((n, b) => n + b.length, 0);
+    const maxStep = (fromSample, toSample) => {
+      const flat = new Float32Array(sampleCount());
+      let off = 0;
+      for (const b of recorded) {
+        flat.set(b, off);
+        off += b.length;
+      }
+      const lo = Math.max(1, fromSample);
+      const hi = Math.min(flat.length, toSample);
+      let max = 0;
+      let peak = 0;
+      for (let i = lo; i < hi; i++) {
+        const d = Math.abs(flat[i] - flat[i - 1]);
+        if (d > max) max = d;
+        const a = Math.abs(flat[i]);
+        if (a > peak) peak = a;
+      }
+      return { max: +max.toFixed(4), peak: +peak.toFixed(4), samples: hi - lo };
+    };
+    const starts = [];
+    AudioNode.prototype.connect = function (to, ...more) {
+      if (to === ctx.destination && this !== tap && this instanceof GainNode) connect.call(this, tap);
+      return connect.call(this, to, ...more);
+    };
+    AudioBufferSourceNode.prototype.start = function (when, offset) {
+      starts.push({ when, offset });
+      return origStart.call(this, when, offset);
+    };
+    try {
+      const m = {};
+      // 1. Start
+      recorded = [];
+      const first = media.play({}, { onPicture: (p) => p.close() });
+      await is(first, 'playing');
+      await wait(350);
+      m.start = maxStep(0, sampleCount());
+      // 2. Pause + positionUs drift check
+      const beforePause = sampleCount();
+      first.pause();
+      const pos0 = first.positionUs;
+      await wait(100);
+      const pos100 = first.positionUs;
+      await wait(250);
+      m.pause = maxStep(Math.max(0, beforePause - 2048), sampleCount());
+      m.pauseDriftUs = Math.abs(pos100 - pos0);
+      m.pausedState = first.context.state;
+      // 3. Resume
+      const beforeResume = sampleCount();
+      first.resume();
+      await is(first, 'playing');
+      await wait(250);
+      m.resume = maxStep(Math.max(0, beforeResume - 1024), sampleCount());
+      // 4. Seek (fromUs = 2 s) + A/V sync check
+      starts.length = 0;
+      const seekPics = [];
+      const beforeSeek = sampleCount();
+      const second = media.play({}, { fromUs: 2e6, onPicture: (p, us) => (seekPics.push(us), p.close()) });
+      await is(second, 'playing');
+      await wait(250);
+      m.seek = maxStep(Math.max(0, beforeSeek - 2048), sampleCount());
+      m.seekFirstPicUs = seekPics[0];
+      m.seekAvShift = starts[0] ? starts[0].when - second.origin : null;
+      m.secondCtxState = second.context.state;
+      // 5. Switch edit (e.g. toggling audio setting)
+      const beforeSwitch = sampleCount();
+      const third = media.play({ volume: 0.7 }, { fromUs: 2.5e6, onPicture: (p) => p.close() });
+      await is(third, 'playing');
+      await wait(250);
+      m.switch = maxStep(Math.max(0, beforeSwitch - 2048), sampleCount());
+      // 6. Stop
+      const beforeStop = sampleCount();
+      third.stop();
+      await third.done;
+      await wait(350);
+      m.stop = maxStep(Math.max(0, beforeStop - 2048), sampleCount());
+      m.stoppedState = third.context.state;
+      return m;
+    } finally {
+      AudioNode.prototype.connect = connect;
+      AudioBufferSourceNode.prototype.start = origStart;
+      tap.disconnect();
+      engine.sound = oldSound;
+      await ctx.close();
+      await media.close();
+    }
+  });
+  for (const name of ['start', 'pause', 'resume', 'seek', 'switch', 'stop']) {
+    assert.ok(r[name].peak > 0.3, `${name} had no audio (peak=${r[name].peak})`);
+    assert.ok(r[name].max <= 0.04, `${name} popped: max adjacent sample diff ${r[name].max}`);
+  }
+  assert.equal(r.pauseDriftUs, 0, `pause positionUs drifted by ${r.pauseDriftUs} us`);
+  assert.equal(r.pausedState, 'suspended');
+  assert.equal(r.secondCtxState, 'running');
+  assert.equal(r.stoppedState, 'suspended');
+  assert.equal(r.seekFirstPicUs, 2e6);
+  assert.ok(Math.abs(r.seekAvShift) < 1e-6, `seekAvShift=${r.seekAvShift}`);
+});
+
+test('resuming after a 300 ms main-thread stall during pause does not skip ahead', async () => {
+  const r = await page.run(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const media = await load('mpeg4.mp4');
+    const is = (playback, state) => new Promise((resolve) => (playback.onState = (s) => s === state && resolve()));
+    const workletUrl = URL.createObjectURL(new Blob([
+      'class Tap extends AudioWorkletProcessor { process(inputs) { const ch = inputs[0]?.[0]; if (ch) this.port.postMessage(ch.slice()); return true; } } registerProcessor("tap-stall", Tap);',
+    ], { type: 'application/javascript' }));
+    const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'playback' });
+    await ctx.audioWorklet.addModule(workletUrl);
+    URL.revokeObjectURL(workletUrl);
+    const tap = new AudioWorkletNode(ctx, 'tap-stall', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit' });
+    const recorded = [];
+    tap.port.onmessage = ({ data }) => recorded.push(data);
+    tap.connect(ctx.destination);
+    const { connect } = AudioNode.prototype;
+    AudioNode.prototype.connect = function (to, ...more) {
+      if (to === ctx.destination && this !== tap && this instanceof GainNode) connect.call(this, tap);
+      return connect.call(this, to, ...more);
+    };
+    const oldSound = engine.sound;
+    engine.sound = ctx;
+    try {
+      const pb = media.play({}, { onPicture: (p) => p.close() });
+      await is(pb, 'playing');
+      await wait(450);
+      pb.pause();
+      const atPause = pb.positionUs;
+      // Synchronously stall the main thread for 300 ms right after pause().
+      const t0 = performance.now();
+      while (performance.now() - t0 < 300) { /* busy */ }
+      pb.resume();
+      const atResume = pb.positionUs;
+      await is(pb, 'playing');
+      await wait(0); // drain worklet silence messages queued during the synchronous stall
+      const beforePlaying = recorded.reduce((n, b) => n + b.length, 0);
+      await wait(250);
+      const afterCount = recorded.reduce((n, b) => n + b.length, 0);
+      const flat = new Float32Array(afterCount - beforePlaying);
+      let off = 0;
+      let seen = 0;
+      for (const b of recorded) {
+        if (seen + b.length > beforePlaying) {
+          const slice = b.subarray(Math.max(0, beforePlaying - seen));
+          flat.set(slice, off);
+          off += slice.length;
+        }
+        seen += b.length;
+      }
+      // Measure tone frequency in the resumed audio (mpeg4.mp4 has 300 Hz in 0..1 s, 400 Hz in 1..2 s).
+      const probe = flat.subarray(Math.max(0, flat.length - 8400), Math.max(0, flat.length - 1200));
+      let crossings = 0;
+      for (let i = 1; i < probe.length; i++) if (probe[i - 1] < 0 && probe[i] >= 0) crossings++;
+      const hz = probe.length > 0 ? (crossings * 48000) / probe.length : 0;
+      pb.stop();
+      await pb.done;
+      return { atPause, atResume, jumpUs: atResume - atPause, hz: Math.round(hz) };
+    } finally {
+      AudioNode.prototype.connect = connect;
+      tap.disconnect();
+      engine.sound = oldSound;
+      await ctx.close();
+      await media.close();
+    }
+  });
+  assert.ok(Math.abs(r.jumpUs) <= 30_000, `resume jumped by ${Math.round(r.jumpUs / 1000)} ms (atPause=${r.atPause}, atResume=${r.atResume})`);
+  // At ~0.45 s the file is still in the 0..1 s (300 Hz) band.
+  assert.ok(Math.abs(r.hz - 300) < 35, `expected ~300 Hz after resume, got ${r.hz} Hz`);
+});
+
+test('constant-level sound stays click-free across rapid pause/resume even when source.start is slow', async () => {
+  const r = await page.run(async () => {
+    const { Playback } = await import('/src/playback.js');
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    const workletUrl = URL.createObjectURL(new Blob([
+      'class Tap extends AudioWorkletProcessor { process(inputs) { const c = inputs[0]?.[0]; this.port.postMessage(c ? c.slice() : null); return true; } } registerProcessor("tap-const", Tap);',
+    ], { type: 'text/javascript' }));
+    await ctx.audioWorklet.addModule(workletUrl);
+    URL.revokeObjectURL(workletUrl);
+    const tap = new AudioWorkletNode(ctx, 'tap-const', { channelCount: 1, channelCountMode: 'explicit' });
+    tap.connect(ctx.destination);
+    let heard = [];
+    tap.port.onmessage = ({ data }) => heard.push(data);
+    const origConnect = AudioNode.prototype.connect;
+    const origStart = AudioBufferSourceNode.prototype.start;
+    AudioNode.prototype.connect = function (to, ...more) {
+      if (to === ctx.destination && this !== tap && this instanceof GainNode) origConnect.call(this, tap);
+      return origConnect.call(this, to, ...more);
+    };
+    AudioBufferSourceNode.prototype.start = function (...args) {
+      const t0 = performance.now();
+      while (performance.now() - t0 < 4) { /* simulate slow page */ }
+      return origStart.apply(this, args);
+    };
+    try {
+      const results = [];
+      for (const gap of [0, 30, 80, 150]) {
+        for (let round = 0; round < 3; round++) {
+          const pb = new Playback({
+            context: ctx, fromUs: 0, align: (us) => us, lengthUs: 60e6, hasSound: () => true,
+            tellPlayhead() {}, onState() {}, onPicture() {},
+            make: ({ onProgress }) => new Promise(() => {
+              for (let i = 0; i < 16; i++) onProgress({ sound: [new Float32Array(9600).fill(0.9)], picturesUntilUs: 0, soundUntilUs: 3.2e6 });
+              for (let i = 0; i < 30; i++) onProgress({ picture: { close() {} }, atUs: i * 33333, picturesUntilUs: (i + 1) * 33333, soundUntilUs: 3.2e6 });
+            }),
+          });
+          const until = async (state) => {
+            const t0 = performance.now();
+            while (pb.state !== state && performance.now() - t0 < 3000) await wait(2);
+          };
+          await until('playing');
+          await wait(110);
+          heard = [];
+          pb.pause();
+          if (gap) await wait(gap);
+          pb.resume();
+          await until('playing');
+          await wait(100);
+          let was = null;
+          let maxDiff = 0;
+          for (const chunk of heard) {
+            const samples = chunk ?? new Float32Array(128);
+            for (let i = 0; i < samples.length; i++) {
+              if (was !== null) {
+                const d = Math.abs(samples[i] - was);
+                if (d > maxDiff) maxDiff = d;
+              }
+              was = samples[i];
+            }
+          }
+          results.push({ gap, round, maxDiff: Number(maxDiff.toFixed(4)) });
+          pb.stop();
+          await wait(60);
+        }
+      }
+      return results;
+    } finally {
+      AudioNode.prototype.connect = origConnect;
+      AudioBufferSourceNode.prototype.start = origStart;
+      tap.disconnect();
+      await ctx.close();
+    }
+  });
+  for (const row of r) {
+    assert.ok(row.maxDiff <= 0.015, `click on gap=${row.gap}ms round=${row.round}: max adjacent diff ${row.maxDiff}`);
+  }
+});
+
+test('a user click wakes autoplay-blocked playback via resume() or pause()+resume()', async () => {
+  const srcDir = new URL('../src/', import.meta.url);
+  const html = (how) => `<!doctype html><title>t</title><button style="position:fixed;left:0;top:0;width:200px;height:200px">play</button><script type="module">
+import { Playback } from '/src/playback.js';
+const context = globalThis.context = new AudioContext({ sampleRate: 48000 });
+const states = globalThis.states = [];
+globalThis.pb = new Playback({
+  context, fromUs: 0, align: (us) => us, lengthUs: 60e6, hasSound: () => true, tellPlayhead() {},
+  onState(s) { states.push(s); }, onPicture() {},
+  make: ({ onProgress }) => new Promise(() => {
+    for (let i = 0; i < 20; i++) onProgress({ sound: [new Float32Array(9600).fill(0.2)], picturesUntilUs: 4e6, soundUntilUs: 4e6 });
+    onProgress({ picture: { close() {} }, atUs: 0, picturesUntilUs: 4e6, soundUntilUs: 4e6 });
+  }),
+});
+pb.done.catch(() => {});
+setTimeout(() => { globalThis.before = [context.state, pb.state]; }, 400);
+document.querySelector('button').onclick = () => { if ('${how}' !== 'resume') pb.pause(); pb.resume(); };
+</script>`;
+  const web = createServer(async (req, res) => {
+    if (req.url.startsWith('/src/') && !req.url.includes('..')) {
+      try {
+        const body = await readFile(new URL(req.url.slice(5), srcDir), 'utf8');
+        res.setHeader('content-type', 'text/javascript');
+        return res.end(body);
+      } catch {
+        res.statusCode = 404;
+        return res.end();
+      }
+    }
+    res.setHeader('content-type', 'text/html');
+    res.end(html(req.url === '/pause-resume' ? 'pause+resume' : 'resume'));
+  }).listen(0, '127.0.0.1');
+  await new Promise((resolve) => web.once('listening', resolve));
+  const gated = await launch({ args: ['--no-sandbox', '--autoplay-policy=document-user-activation-required'] });
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  try {
+    for (const how of ['resume', 'pause-resume']) {
+      const p = await gated.page(`http://127.0.0.1:${web.address().port}/${how}`);
+      await wait(700);
+      await p.mouse('mousePressed', 50, 50);
+      await wait(30);
+      await p.mouse('mouseReleased', 50, 50);
+      const deadline = Date.now() + 10_000;
+      let beforeClick;
+      let afterClick;
+      while (Date.now() < deadline) {
+        [beforeClick, afterClick] = await p.run(() => [
+          globalThis.before,
+          [globalThis.context.state, globalThis.pb.state, Math.round(globalThis.pb.positionUs / 1000)],
+        ]);
+        if (afterClick[0] === 'running' && afterClick[1] === 'playing' && afterClick[2] > 300) break;
+        await wait(100);
+      }
+      assert.deepEqual(beforeClick, ['suspended', 'waiting'], `${how}: expected suspended/waiting before click, got ${beforeClick}`);
+      assert.equal(afterClick[0], 'running', `${how}: expected context running after click, got ${afterClick}`);
+      assert.equal(afterClick[1], 'playing', `${how}: expected playback playing after click, got ${afterClick}`);
+      assert.ok(afterClick[2] > 300, `${how}: expected playback to advance after click, got ${afterClick[2]} ms`);
+    }
+  } finally {
+    await gated.close();
+    web.close();
+  }
+});
+
 test('an engine is closed while the sound waits for a device or a click', async () => {
   const r = await page.run(async () => {
     // Without either, `resume` is not answered; closing the context turns it down.
@@ -853,7 +1188,7 @@ test('an engine is closed while the sound waits for a device or a click', async 
       const engine = new Engine();
       const media = await engine.open(await (await fetch('/media/mpeg4.mp4')).blob());
       const playback = media.play({}, { onPicture: (picture) => picture.close() });
-      while (!playback.moving) await new Promise((resolve) => setTimeout(resolve, 20));
+      while (!playback.waking) await new Promise((resolve) => setTimeout(resolve, 20));
       const { state } = playback;
       engine.close();
       const end = await playback.done;

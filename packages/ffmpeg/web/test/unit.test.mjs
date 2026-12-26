@@ -645,6 +645,7 @@ test('an export into a file that is given up does not write what waits', async (
 
 // A page with a clock that the test moves.
 function playing(options = {}) {
+  const gains = [];
   const context = {
     currentTime: 0, state: 'running', destination: {},
     async resume() {
@@ -654,8 +655,41 @@ function playing(options = {}) {
       this.state = 'suspended';
     },
     createBuffer: (_, length, rate) => ({ duration: length / rate, copyToChannel() {} }),
+    createGain() {
+      const events = [];
+      const node = {
+        connected: false,
+        events,
+        gain: {
+          value: 1,
+          cancelScheduledValues(t) {
+            events.push(['cancel', t]);
+          },
+          cancelAndHoldAtTime(t) {
+            events.push(['hold', t]);
+          },
+          setValueAtTime(v, t) {
+            this.value = v;
+            events.push(['set', v, t]);
+          },
+          linearRampToValueAtTime(v, t) {
+            this.value = v;
+            events.push(['ramp', v, t]);
+          },
+        },
+        connect() {
+          this.connected = true;
+        },
+        disconnect() {
+          this.connected = false;
+        },
+      };
+      gains.push(node);
+      return node;
+    },
   };
   const started = [];
+  const stopped = [];
   const asked = [];
   globalThis.requestAnimationFrame = (f) => asked.push(f);
   globalThis.cancelAnimationFrame = () => {};
@@ -663,8 +697,12 @@ function playing(options = {}) {
     constructor(_, { buffer }) {
       this.buffer = buffer;
     }
-    connect() {}
-    stop() {}
+    connect(target) {
+      this.target = target;
+    }
+    stop(when) {
+      stopped.push(when);
+    }
     start(when, offset) {
       started.push({ when, offset });
     }
@@ -679,7 +717,7 @@ function playing(options = {}) {
   const give = (fromS, untilS, more) => makes.at(-1).onProgress({
     sound: [new Float32Array(Math.round((untilS - fromS) * 48000))], picturesUntilUs: untilS * S, soundUntilUs: untilS * S, ...more,
   });
-  return { context, started, asked, makes, shown, playback, give, soon };
+  return { context, gains, started, stopped, asked, makes, shown, playback, give, soon };
 }
 
 test('the end of the sound is heard though it came late', async () => {
@@ -705,7 +743,7 @@ test('the sound goes on when the pictures do not keep up, and stops only where i
   assert.equal(playback.state, 'playing');
   context.currentTime = 0.5; // beyond the pictures
   playback.tick();
-  assert.deepEqual([playback.state, Math.round(playback.positionUs / 1e4)], ['playing', 49]);
+  assert.deepEqual([playback.state, Math.round(playback.positionUs / 1e4)], ['playing', 47]);
   context.currentTime = 0.7;
   playback.tick();
   assert.equal(playback.state, 'waiting');
@@ -730,10 +768,10 @@ test('a picture is not shown again, nor one before it, when FFmpeg goes on in th
     give(0, 0.4, { picture, atUs: 0 });
     await soon();
     pictures(1, 2);
-    context.currentTime = 0.1; // in the middle of the third
+    context.currentTime = 0.12; // in the middle of the third
     playback.tick();
     assert.deepEqual(shown, [0, 80000]);
-    context.currentTime = 0.075; // as if it had been shown a little early
+    context.currentTime = 0.095; // as if it had been shown a little early
     makes[0].reject(Object.assign(new Error('it died'), { outside }));
     await soon();
     assert.deepEqual([makes.length, makes[1].fromUs, makes[1].without], [2, 40000, [outside]]);
@@ -742,7 +780,7 @@ test('a picture is not shown again, nor one before it, when FFmpeg goes on in th
     pictures(1, 2, 3);
     await soon();
     for (const at of [0.075, 0.1, 0.13, 0.17]) {
-      context.currentTime = at + 0.03;
+      context.currentTime = at + 0.07;
       playback.tick();
     }
     assert.deepEqual(shown, outside === 'draw' ? [0, 80000, 80000, 120000] : [0, 80000, 120000]);
@@ -955,6 +993,134 @@ test('when FFmpeg goes on for the browser, the sound stands still and it begins 
   await soon();
   assert.equal(playback.state, 'playing');
   playback.stop();
+});
+
+test('playback fades in at origin without shifting A/V clock, leaves continuous chunks untouched, pins positionUs on pause, and suspends after drop while paused', async () => {
+  const { context, gains, started, stopped, shown, playback, give, soon } = playing({ fromUs: 0.4 * S, lengthUs: 2 * S });
+  // Start playing from 0.4 s (simulating a seek): two chained GainNodes (rise -> fall), fade-in begins at origin (+lead).
+  give(0.4, 0.7, { picture: { close() {} }, atUs: 0.4 * S });
+  await soon();
+  assert.equal(playback.state, 'playing');
+  assert.equal(gains.length, 2); // rise + fall
+  const [rise0, fall0] = gains;
+  const origin = playback.origin;
+  assert.equal(started[0].when, origin);
+  assert.equal(shown[0], 0.4 * S);
+  const rampIn = rise0.events.find(([op]) => op === 'ramp');
+  assert.ok(rampIn, 'expected fade-in ramp');
+  assert.equal(rampIn[1], 1);
+  assert.ok(Math.abs((rampIn[2] - origin) - 0.008) < 1e-6, `fade-in duration ${rampIn[2] - origin}`);
+  // A/V offset at t = origin + 0.12 s is exact (0.4 + 0.12 = 0.52 s).
+  context.currentTime = origin + 0.12;
+  playback.tick();
+  assert.ok(Math.abs(playback.positionUs - 0.52 * S) < 10, `positionUs ${playback.positionUs}`);
+
+  // Continuous chunk arrival: NO new gain automation events at chunk boundaries.
+  const eventsBeforeChunks = rise0.events.length + fall0.events.length;
+  give(0.7, 1.0);
+  give(1.0, 1.3);
+  assert.equal(rise0.events.length + fall0.events.length, eventsBeforeChunks, 'continuous chunks must not trigger fades');
+
+  // Pause: schedules fall ramp at tPause + lead, pins positionUs, and waits for currentTime >= end + tail before suspending.
+  const tPause = origin + 0.2;
+  context.currentTime = tPause;
+  playback.pause();
+  const posAtPause = playback.positionUs;
+  assert.equal(playback.state, 'paused');
+  assert.equal(context.state, 'running', 'context waits for currentTime >= end + tail before suspending');
+  const pauseSet = fall0.events.at(-2);
+  const rampPause = fall0.events.at(-1);
+  assert.ok(Math.abs(pauseSet[2] - (tPause + 0.03)) < 1e-6, `pauseSet at ${pauseSet[2]}`);
+  assert.equal(pauseSet[1], 1);
+  assert.equal(rampPause[0], 'ramp');
+  assert.equal(rampPause[1], 0);
+  assert.ok(Math.abs((rampPause[2] - (tPause + 0.03)) - 0.008) < 1e-6);
+  // While audio clock advances mid-fade, positionUs stays pinned and context stays running.
+  context.currentTime = tPause + 0.034;
+  await new Promise((r) => setTimeout(r, 12));
+  assert.equal(playback.positionUs, posAtPause, 'positionUs must not drift during pause fade-out');
+  assert.equal(context.state, 'running', 'must not suspend before currentTime reaches fade end');
+  // Right after fade end, context stays running so the output buffer flushes the ramp to the speaker.
+  context.currentTime = tPause + 0.04;
+  await new Promise((r) => setTimeout(r, 12));
+  assert.equal(context.state, 'running', 'must not suspend before speaker-flush tail completes');
+  // Once audio clock passes fade end + tail, context suspends cleanly and positionUs is still pinned.
+  context.currentTime = tPause + 0.28;
+  await new Promise((r) => setTimeout(r, 12));
+  assert.equal(context.state, 'suspended');
+  assert.equal(playback.positionUs, posAtPause);
+
+  // Resume: creates fresh rise + fall GainNodes, floors positionUs at sinceUs during the 30 ms lead window,
+  // and fades in at tResume + lead.
+  const tResume = tPause + 0.5;
+  context.currentTime = tResume;
+  playback.resume();
+  await soon();
+  assert.equal(playback.state, 'playing');
+  assert.ok(Math.abs(playback.positionUs - posAtPause) < 50, `positionUs=${playback.positionUs} vs ${posAtPause}`);
+  assert.equal(gains.length, 4);
+  const [rise1, fall1] = gains.slice(2);
+  const resumeSet = rise1.events.at(-2);
+  const rampResume = rise1.events.at(-1);
+  assert.ok(Math.abs(resumeSet[2] - (tResume + 0.03)) < 1e-6);
+  assert.equal(resumeSet[1], 0);
+  assert.equal(rampResume[0], 'ramp');
+  assert.equal(rampResume[1], 1);
+  assert.ok(Math.abs((rampResume[2] - (tResume + 0.03)) - 0.008) < 1e-6);
+
+  // Stop / switch: fades out at tStop + lead and schedules source.stop(tStop + lead + 0.008),
+  // and a new Playback started immediately on the same AudioContext is NOT suspended by the old timer.
+  const stoppedBefore = stopped.length;
+  const tStop = tResume + 0.1;
+  context.currentTime = tStop;
+  playback.stop();
+  const stopTimes = stopped.slice(stoppedBefore);
+  assert.ok(stopTimes.length >= 2, `expected re-queued sources stopped, got ${stopTimes.length}`);
+  for (const when of stopTimes) assert.ok(Math.abs((when - (tStop + 0.03)) - 0.008) < 1e-6, `stop at ${when}`);
+  const next = new Playback({
+    context, fromUs: 0.8 * S, align: (us) => us, lengthUs: 2 * S, hasSound: () => true, tellPlayhead() {},
+    make: () => new Promise(() => {}),
+  });
+  context.currentTime = tStop + 0.28;
+  await new Promise((r) => setTimeout(r, 16));
+  assert.equal(context.state, 'running', 'old fade-out timer must not suspend new Playback context');
+  assert.equal(fall1.connected, false, 'old fall GainNode disconnected after fade-out');
+  next.stop();
+
+  // Pause followed immediately by a decode fallback (`drop()` inside the fade window): context MUST still suspend.
+  const fb = playing({ lengthUs: 2 * S });
+  fb.give(0, 0.5);
+  await fb.soon();
+  fb.context.currentTime = fb.playback.origin + 0.1;
+  fb.playback.pause();
+  assert.equal(fb.context.state, 'running');
+  fb.makes[0].reject(Object.assign(new Error('decode'), { outside: 'decode' }));
+  await fb.soon();
+  fb.context.currentTime += 0.28;
+  await new Promise((r) => setTimeout(r, 16));
+  assert.equal(fb.context.state, 'suspended', 'drop() during pause fade-out must preserve pending suspend');
+  fb.playback.stop();
+
+  // While paused, late pictures arriving after the audio clock advances must NOT be shown past the paused position.
+  const ps = playing({ lengthUs: 2 * S });
+  ps.give(0, 0.8, { picture: { close() {} }, atUs: 0.45 * S });
+  await ps.soon();
+  ps.context.currentTime = ps.playback.origin + 0.49;
+  ps.playback.pause();
+  const pausedAt = ps.playback.positionUs;
+  ps.context.currentTime += 0.3;
+  ps.give(0.8, 1.2, { picture: { close() {} }, atUs: 0.6 * S });
+  assert.ok(ps.shown.at(-1) <= pausedAt, `picture advanced past pause: shown ${ps.shown.at(-1)} > pausedAt ${pausedAt}`);
+  ps.playback.stop();
+
+  // Calling resume() while already playing must NOT reset state to 'waiting'.
+  const rp = playing({ lengthUs: 2 * S });
+  rp.give(0, 0.8, { picture: { close() {} }, atUs: 0 });
+  await rp.soon();
+  assert.equal(rp.playback.state, 'playing');
+  rp.playback.resume();
+  assert.equal(rp.playback.state, 'playing', 'resume() while playing must keep state playing');
+  rp.playback.stop();
 });
 
 test('an address that is none is refused, and the server goes on', async () => {

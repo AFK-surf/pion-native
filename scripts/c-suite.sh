@@ -354,6 +354,11 @@ ffmpeg_for_web() {
 ffmpeg_compile() { # unit flags...
   unit=$1
   shift
+  # What nobody set then holds a pattern: as an index of a table it leads out of it, which ASan sees.
+  unset_is=-ftrivial-auto-var-init=pattern # GCC 12, Clang 8
+  if [ "$variant" = asan ] && $CC $unset_is -x c -fsyntax-only /dev/null 2>/dev/null; then
+    set -- "$@" "$unset_is"
+  fi
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
   $CC -std=c11 "$@" -Wall -Wextra -Werror $(defs_for ffmpeg) $FFMPEG_CFLAGS \
     -c "$ROOT/packages/ffmpeg/native/$unit.c" -o "$bin.$unit.o" >"$bin.$unit.log" 2>&1

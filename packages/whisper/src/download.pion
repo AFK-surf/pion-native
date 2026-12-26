@@ -16,6 +16,10 @@ extern "C" fn pion_whisper_model_is(path : Ptr, len : Int64, name : Ptr, name_le
 /// this package took their checksums.
 pub let MODELS_URL : String = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1"
 
+/// Where they come from when Hugging Face cannot be reached: the same files of the same day from https://hf-mirror.com, a
+/// mirror that others run and that is much used in China.
+pub let MIRROR_URL : String = "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1"
+
 #derive(Eq)
 pub enum DownloadError {
   /// None of `known_models()` is called that.
@@ -146,19 +150,25 @@ fn open_lock(world : World, p : Place) -> Result[fs::File, DownloadError] {
 /// system's folder for caches: `~/.cache` on Linux, `~/Library/Caches` on Apple's systems, `%LocalAppData%` on Windows. A
 /// program for Android has to name one.
 ///
-/// `from`: another server that has the same files, for networks that do not reach Hugging Face, as an address to which
-/// `/ggml-<name>.bin` is added, with or without a `/` at its end. It need not be trusted.
+/// It comes from Hugging Face (`MODELS_URL`). Where that does not answer for some seconds, or the connection breaks and
+/// cannot be made anew, the rest comes from a mirror (`MIRROR_URL`); an answer such as 404 does not lead there.
+///
+/// `from`: the only server to ask instead of these two, as an address to which `/ggml-<name>.bin` is added, with or without a
+/// `/` at its end. It has to have the same files, and need not be trusted. `from=MODELS_URL` keeps to Hugging Face.
 ///
 /// `on_progress` gets the bytes that are there and the bytes of the whole model, a few times for each megabyte.
 ///
 /// `stop`: `fetch::abort_cancel` ends this from another thread, at once as a rule.
+///
+/// `on_mirror` is called once when it turns to the mirror, with the mirror's address, to tell the user.
 pub fn download_model(
   world : World,
   name : String,
   dir : String = "",
-  from : String = MODELS_URL,
+  from : String = "",
   on_progress : (Int64, Int64) -> Unit = fn(_ : Int64, _ : Int64) -> Unit { () },
   stop : Option[fetch::Abort] = None,
+  on_mirror : (String) -> Unit = fn(_ : String) -> Unit { () },
 ) -> Result[String, DownloadError] {
   let p = place(world, name, dir)?
   if length_of(world, p.file)? == p.bytes {
@@ -167,9 +177,9 @@ pub fn download_model(
   if !fs_mkdir_p(world, p.dir) {
     return Err(DownloadError::Disk("cannot make the folder " + p.dir))
   }
-  let from = if from.ends_with("/") { from.slice(0, from.length() - 1) } else { from }
+  let from : ImmArray[String] = if from == "" { [MODELS_URL, MIRROR_URL] } else if from.ends_with("/") { [from.slice(0, from.length() - 1)] } else { [from] }
   let lock = open_lock(world, p)?
-  let got = load(world, p, name, from + "/ggml-\{name}.bin", lock, on_progress, stop)
+  let got = load(world, p, name, from, lock, on_progress, stop, on_mirror)
   let _ = fs::close(world, lock)
   got?
   Ok(p.file)
@@ -209,10 +219,11 @@ fn load(
   world : World,
   p : Place,
   name : String,
-  url : String,
+  from : ImmArray[String],
   lock : fs::File,
   on_progress : (Int64, Int64) -> Unit,
   stop : Option[fetch::Abort],
+  on_mirror : (String) -> Unit,
 ) -> Result[Unit, DownloadError] {
   let part = p.file + ".part"
   // While another one loads it, its progress is told: only ever more, since its `.part` is gone once all of it is there.
@@ -242,18 +253,28 @@ fn load(
   if space.available_bytes < p.bytes - have {
     return Err(DownloadError::Disk("\{p.bytes - have} bytes are needed in \{p.dir}, and \{space.available_bytes} are free"))
   }
+  let mut server = 0
+  let mut failed = ""
   while have < p.bytes {
     if is_over(stop) {
       return Err(DownloadError::Cancelled)
     }
     let before = have
-    let end = more(world, part, url, have, p.bytes, on_progress, stop)
+    let end = more(world, part, from[server] + "/ggml-\{name}.bin", have, p.bytes, server + 1 < from.length(), on_progress, stop)
     have = length_of_part(world, part)?
     match end {
       Ok(_) => if have < p.bytes { return Err(DownloadError::Disk("something else changed " + part)) }
       Err(Network(why)) => {
         if have <= before {
-          return Err(DownloadError::Network(why))
+          if from.length() == 1 {
+            return Err(DownloadError::Network(why))
+          }
+          failed = failed + (if failed == "" { "" } else { "; " }) + from[server].split("/")[2] + ": " + why
+          server = server + 1
+          if server == from.length() {
+            return Err(DownloadError::Network(failed))
+          }
+          on_mirror(from[server])
         }
       }
       Err(e) => return Err(e)
@@ -274,20 +295,22 @@ fn load(
   stored(fs::rename(world, part, p.file))
 }
 
-/// Asks once for the bytes from `have` on and puts them into `part`. `Ok` when all of them came.
+/// Asks once for the bytes from `have` on and puts them into `part`. `Ok` when all of them came. `brief`: there is another
+/// server to ask, so this one gets only seconds to answer. Where Hugging Face is blocked, nothing comes back as a rule.
 fn more(
   world : World,
   part : String,
   url : String,
   have : Int64,
   bytes : Int64,
+  brief : Bool,
   on_progress : (Int64, Int64) -> Unit,
   stop : Option[fetch::Abort],
 ) -> Result[Unit, DownloadError] {
   let req = fetch::request("GET", url)
   fetch::use_system_proxy(req)
-  req.connect_timeout_ms = 30000
-  req.read_timeout_ms = 30000
+  req.connect_timeout_ms = if brief { 5000 } else { 30000 }
+  req.read_timeout_ms = if brief { 10000 } else { 30000 }
   if have > 0L {
     let _ = fetch::set_header(req, "Range", "bytes=\{have}-")
   }

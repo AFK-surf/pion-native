@@ -5,6 +5,7 @@
 
 import "fetch"
 import "fs"
+import "os"
 import "whisper"
 
 let NAME : String = "tiny-q5_1"
@@ -114,6 +115,31 @@ fn serve(world : World, listener : Int, model_file : String, deeds : ImmArray[De
         }
       }
     }
+    tcp_close(world, fd)
+  }
+  asked.to_imm()
+}
+
+/// A proxy that lets nobody through: the first gets no answer at all, as where a server is blocked, the others get a refusal.
+/// Gives where it was asked to connect to, one for each of `count` calls.
+fn refuse(world : World, listener : Int, count : Int) -> ImmArray[String] {
+  let asked : Array[String] = []
+  for i in 0..<count {
+    let fd = tcp_accept(world, listener)
+    expect(fd >= 0, "accept")
+    let mut head = ""
+    while !head.contains("\r\n\r\n") {
+      let more = tcp_read(world, fd, 4096)
+      expect(more.length() > 0, "a whole request")
+      head = head + more
+    }
+    asked.push(head.split(" HTTP/1.1")[0])
+    if i == 0 {
+      expect(tcp_read(world, fd, 4096).length() == 0, "given up")
+      tcp_close(world, fd)
+      continue
+    }
+    put(world, fd, text("HTTP/1.1 502 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
     tcp_close(world, fd)
   }
   asked.to_imm()
@@ -250,6 +276,32 @@ pub fn main(world : World) -> Int {
     })
   })
   expect(asked.length() == 1 && is_right(), "both have it")
+  // Where Hugging Face cannot be reached the mirror is asked, unless `from` names a server.
+  must(whisper::delete_model(world, NAME, dir=to), "delete")
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  expect(listener >= 0, "listen")
+  for name in ["https_proxy", "HTTPS_PROXY"] {
+    done(os::env_set(world, name, "http://127.0.0.1:\{tcp_local_port(world, listener)}"), "a proxy")
+  }
+  for name in ["no_proxy", "NO_PROXY"] {
+    done(os::env_unset(world, name), "for all")
+  }
+  let asked : Channel[ImmArray[String]] = Channel::new(1)
+  scope(world, fn(sc) {
+    spawn(sc, fn() { asked.send(refuse(world, listener, 3)) })
+    let since = clock_now_ms(world)
+    let told : Array[String] = []
+    match whisper::download_model(world, NAME, dir=to, on_mirror=fn(at : String) { told.push(at) }) {
+      Err(Network(why)) => expect(why.contains("huggingface.co") && why.contains("hf-mirror.com"), "why neither: " + why)
+      _ => panic("no way to either")
+    }
+    expect(clock_now_ms(world) - since < 15000L, "not long until the mirror is asked")
+    expect(told.length() == 1 && told[0] == whisper::MIRROR_URL, "told of the mirror")
+    expect(get(whisper::MODELS_URL) is Err(Network(_)), "no way to Hugging Face")
+  })
+  let one = "CONNECT huggingface.co:443"
+  expect(asked.recv() == Some([one, "CONNECT hf-mirror.com:443", one]), "who was asked")
+  tcp_close(world, listener)
   done(fs::remove_all(world, dir), "clean up")
   io_println(world, "download: ok")
   0

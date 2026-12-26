@@ -215,7 +215,8 @@ fn model_file(world : World, name : String, may_load : (Int64) -> Bool) -> Resul
 }
 ```
 
-- **下完会核对** SHA-256，不对就删掉并报错。所以不必信任服务器：连不上 Hugging Face 的地方，可以用 `from` 换一个有同样文件的镜像。
+- **下完会核对** SHA-256，不对就删掉并报错。所以不必信任服务器。
+- **连不上 Hugging Face 时**（在中国大陆多半连不上），等 5 秒就自己改从国内常用的镜像 <https://hf-mirror.com> 接着下，不用设置。这个镜像是别人办的，它也会看到用户的 IP 地址。换到镜像时会调用 `on_mirror`，可以在这里告诉用户。写了 `from` 就只用写的那个：`from="https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main"` 直接走镜像，`from=whisper::MODELS_URL` 只用 Hugging Face，也可以填自己的服务器，只要文件相同。
 - **断线了接着下**：只要还有数据来，它自己会继续；否则下次调用从断的地方接着下。别的线程可以用 `stop` 叫停，已经下好的部分同样留着。
 - **两个程序同时要同一个模型**，只下一次，另一个等着。
 - **它会一直等到下完**，有界面的程序请放到单独的线程里。

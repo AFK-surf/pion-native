@@ -1,6 +1,6 @@
 [package]
 name = "whisper"
-version = "0.2.0"
+version = "0.2.1"
 license = "MIT"
 description = "Speech to text on the user's own machine with whisper.cpp: sentences with their times from 16 kHz sound, in a thread of its own, with models that need not be trusted; Metal on Apple's systems, the processor elsewhere"
 

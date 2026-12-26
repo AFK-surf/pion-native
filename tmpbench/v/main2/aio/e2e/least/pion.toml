@@ -1,0 +1,6 @@
+[package]
+name = "aio_e2e_least"
+version = "0.1.0"
+
+[dependencies]
+aio = { path = "../.." }

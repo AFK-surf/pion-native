@@ -1,16 +1,32 @@
 # Encodes H.264 through Media Foundation with the slim Windows FFmpeg that bundled/prebuilt.tsv names, the one a
 # program gets with `prebuilt = "slim"`. It is not
 # built here: that takes longer than a job may. That one has no libavdevice, so the screen is read with the build of
-# FFmpeg that its download page names for Windows, on the desktop that GitHub's machines have. The screen of macOS is
-# read here too, with Homebrew's FFmpeg, which takes too long to install for the macOS job of ci.yml.
+# FFmpeg that its download page names for Windows, on the desktop that GitHub's machines have. The macOS AVFoundation
+# check lives in its own workflow (`ffmpeg-devices-macos.yml`).
 name: ffmpeg-windows
 
 on:
   push:
     branches: [main]
-    paths: ["packages/ffmpeg/bundled/**", "packages/ffmpeg/native/**", "packages/ffmpeg_devices/native/**", ".github/workflows/ffmpeg-windows.yml"]
+    paths:
+      - "packages/ffmpeg/bundled/**"
+      - "packages/ffmpeg/native/**"
+      - "packages/ffmpeg_devices/native/**"
+      - ".github/workflows/ffmpeg-windows.yml"
+      - "!packages/ffmpeg/native/pion_ffmpeg_cuda_test.c"
+      - "!packages/ffmpeg/native/pion_ffmpeg_net_test.c"
+      - "!packages/ffmpeg/native/pion_ffmpeg_version_test.c"
+      - "!packages/ffmpeg_devices/native/*_mac.*"
   pull_request:
-    paths: ["packages/ffmpeg/bundled/**", "packages/ffmpeg/native/**", "packages/ffmpeg_devices/native/**", ".github/workflows/ffmpeg-windows.yml"]
+    paths:
+      - "packages/ffmpeg/bundled/**"
+      - "packages/ffmpeg/native/**"
+      - "packages/ffmpeg_devices/native/**"
+      - ".github/workflows/ffmpeg-windows.yml"
+      - "!packages/ffmpeg/native/pion_ffmpeg_cuda_test.c"
+      - "!packages/ffmpeg/native/pion_ffmpeg_net_test.c"
+      - "!packages/ffmpeg/native/pion_ffmpeg_version_test.c"
+      - "!packages/ffmpeg_devices/native/*_mac.*"
   workflow_dispatch:
 
 permissions:
@@ -160,53 +176,4 @@ jobs:
           echo "Job devices duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
             echo "::warning title=CI duration > 60s::devices took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
-          fi
-
-  devices-macos:
-    name: Screen and microphone through AVFoundation
-    runs-on: macos-15
-    timeout-minutes: 3
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
-      HOMEBREW_NO_INSTALL_CLEANUP: 1
-    steps:
-      - name: Record job start
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Install FFmpeg
-        run: brew install --quiet ffmpeg
-
-      - name: Compile
-        run: |
-          set -eu
-          A=packages/ffmpeg/native D=packages/ffmpeg_devices/native
-          FLAGS="-O2 -Wall -Wextra -Werror -I/opt/homebrew/include"
-          clang -std=c11 $FLAGS -c "$A/pion_ffmpeg.c" -o ffmpeg.o &
-          bridge=$!
-          clang -std=c11 $FLAGS -c "$D/pion_ffmpeg_devices.c" -o devices.o
-          clang -std=c11 $FLAGS -c "$D/pion_ffmpeg_devices_test.c" -o test.o
-          clang -fobjc-arc $FLAGS -c "$D/pion_ffmpeg_devices_mac.m" -o mac.o
-          clang -fobjc-arc $FLAGS -c "$D/pion_ffmpeg_devices_test_mac.m" -o test_mac.o
-          wait "$bridge"
-          clang ./*.o -L/opt/homebrew/lib -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil \
-            -framework AVFoundation -framework Accelerate -framework AppKit -framework CoreAudio -framework CoreGraphics -framework CoreMedia \
-            -framework CoreVideo -framework Foundation -framework QuartzCore -o "$RUNNER_TEMP/devices"
-
-      - name: Read the screen and the microphone
-        env:
-          PION_FFMPEG_DEVICES_REQUIRE: screen,sound
-          PION_FFMPEG_DEVICES_SECONDS: 6
-        run: '"$RUNNER_TEMP/devices"'
-
-      - name: Check 60s duration target
-        if: always()
-        run: |
-          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-          echo "Job devices-macos duration: ${ELAPSED}s"
-          if [ "$ELAPSED" -gt 60 ]; then
-            echo "::warning title=CI duration > 60s::devices-macos took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi

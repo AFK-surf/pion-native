@@ -154,19 +154,7 @@ run_ffmpeg_player() {
     no_failed "$PIONC" test --json packages/ffmpeg_player
 }
 
-# Who asks for the system's FFmpeg and has none is told what to install. The macOS runner has none.
-ffmpeg_missing() {
-  for dir in /opt/homebrew/include /usr/local/include; do
-    [ ! -e "$dir/libavcodec/avcodec.h" ] || { echo "skipped: $dir has FFmpeg"; return 0; }
-  done
-  if "$PIONC" build -o "$DIR/ffmpeg-missing" packages/ffmpeg/e2e/net >"$DIR/missing.out" 2>&1; then
-    echo "built without FFmpeg's headers"
-    return 1
-  fi
-  cat "$DIR/missing.out"
-  grep -q "macOS: brew install ffmpeg" "$DIR/missing.out"
-}
-
+# Who asks for the system's FFmpeg and has none is told what to install. The macOS check runs in ffmpeg-macos.yml.
 # libavdevice is the system's, so a program that uses it beside the FFmpeg that packages/ffmpeg brings along must not link,
 # and the error has to say what to write. ffmpeg_devices has written that itself, and its tests link. They come first, so
 # that its C is compiled only once.
@@ -435,7 +423,6 @@ fi
 start test_libs test_libs
 start build build_rest
 start audio_out_docs ok_json "$PIONC" test --json packages/audio_out/e2e/docs
-[ "$(uname -s)" != Darwin ] || start ffmpeg_missing ffmpeg_missing
 if with_ffmpeg; then
   start ffmpeg run_ffmpeg
   start ffmpeg_stream run_ffmpeg_stream

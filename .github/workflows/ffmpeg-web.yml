@@ -6,9 +6,23 @@ name: ffmpeg-web
 on:
   push:
     branches: [main]
-    paths: ["packages/ffmpeg/web/**", "packages/ffmpeg/native/pion_ffmpeg.c", "packages/ffmpeg/native/*.h", ".github/workflows/ffmpeg-web.yml"]
+    paths:
+      - "LICENSE"
+      - "packages/ffmpeg/web/**"
+      - "packages/ffmpeg/native/pion_ffmpeg.c"
+      - "packages/ffmpeg/native/*.h"
+      - ".github/workflows/ffmpeg-web.yml"
+      - "!packages/ffmpeg/native/*_test.h"
+      - "!packages/ffmpeg/native/pion_ffmpeg_fake.h"
   pull_request:
-    paths: ["packages/ffmpeg/web/**", "packages/ffmpeg/native/pion_ffmpeg.c", "packages/ffmpeg/native/*.h", ".github/workflows/ffmpeg-web.yml"]
+    paths:
+      - "LICENSE"
+      - "packages/ffmpeg/web/**"
+      - "packages/ffmpeg/native/pion_ffmpeg.c"
+      - "packages/ffmpeg/native/*.h"
+      - ".github/workflows/ffmpeg-web.yml"
+      - "!packages/ffmpeg/native/*_test.h"
+      - "!packages/ffmpeg/native/pion_ffmpeg_fake.h"
   workflow_dispatch:
 
 permissions:
@@ -24,13 +38,36 @@ jobs:
     name: FFmpeg's libraries
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      run_safari: ${{ steps.safari-gate.outputs.run_safari }}
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 2
           persist-credentials: false
+
+      - name: Decide whether Safari must run
+        id: safari-gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_FORCE_MACOS: ${{ contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
+          NPM_CACHE_KEY: ffmpeg-web-npm-macOS-${{ hashFiles('packages/ffmpeg/web/package.json') }}
+        run: |
+          out=$(mktemp)
+          if GITHUB_OUTPUT="$out" timeout 40s python3 -B scripts/main_reuse.py --workflow ffmpeg-web; then
+            cat "$out" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_safari=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Restore the libraries
         id: libs
@@ -127,25 +164,14 @@ jobs:
             echo "::warning title=CI duration > 60s::ffmpeg-web pack took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi
 
-  readme:
-    name: The README in ${{ matrix.browser }}
+  readme-chrome:
+    name: The README in chrome
     needs: pack
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 3
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { browser: chrome, os: ubuntu-latest }
-          # On GitHub's ARM Macs Safari fails to read back any canvas that it drew a bitmap or a video frame on, also without
-          # anything of ours: InvalidStateError. The Intel ones have no WebGL, and there it draws.
-          - { browser: safari, os: macos-15-intel }
     steps:
-      - name: Record job start, and let npm fetch Vite meanwhile
-        run: |
-          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-          # Only into npm's cache, for the README's own `npm install` later: on a Mac that took 43 s of the 3 minutes.
-          mkdir "$RUNNER_TEMP/early" && cd "$RUNNER_TEMP/early" && (npm install vite >early.log 2>&1 &)
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -157,27 +183,106 @@ jobs:
           merge-multiple: true
           path: got
 
+      - name: Restore npm cache
+        id: npm-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.npm
+          key: ffmpeg-web-npm-${{ runner.os }}-${{ hashFiles('packages/ffmpeg/web/package.json') }}
+          restore-keys: ffmpeg-web-npm-${{ runner.os }}-
+
       - name: Install, open, play, cut, export
-        env:
-          BROWSER: ${{ matrix.browser }}
-        run: |
-          set -eu
-          [ "$BROWSER" != safari ] || sudo safaridriver --enable
-          node packages/ffmpeg/web/test/install.mjs got/film.mp4 --package got/ffmpeg-web-*.tgz --browser "$BROWSER" --with none,vite,vite-build
+        run: node packages/ffmpeg/web/test/install.mjs got/film.mp4 --package got/ffmpeg-web-*.tgz --browser chrome --with none,vite,vite-build
+
+      - name: Save npm cache
+        if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.npm
+          key: ${{ steps.npm-cache.outputs.cache-primary-key }}
 
       - name: Check 60s duration target
         if: always()
         run: |
           ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-          echo "Job readme duration: ${ELAPSED}s"
+          echo "Job readme-chrome duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
-            echo "::warning title=CI duration > 60s::ffmpeg-web readme took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+            echo "::warning title=CI duration > 60s::ffmpeg-web readme-chrome took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  # On GitHub's ARM Macs Safari fails to read back any canvas that it drew a bitmap or a video frame on, also without
+  # anything of ours: InvalidStateError. The Intel ones have no WebGL, and there it draws.
+  readme-safari:
+    name: The README in safari
+    needs: [libs, pack]
+    if: ${{ !cancelled() && needs.pack.result == 'success' && (needs.libs.result != 'success' || needs.libs.outputs.run_safari != 'false') }}
+    runs-on: macos-15-intel
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{ffmpeg-web,ffmpeg-web-film}"
+          merge-multiple: true
+          path: got
+
+      - name: Restore npm cache
+        id: npm-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.npm
+          key: ffmpeg-web-npm-${{ runner.os }}-${{ hashFiles('packages/ffmpeg/web/package.json') }}
+          restore-keys: ffmpeg-web-npm-${{ runner.os }}-
+
+      - name: Install, open, play, cut, export
+        run: |
+          set -eu
+          sudo safaridriver --enable
+          node packages/ffmpeg/web/test/install.mjs got/film.mp4 --package got/ffmpeg-web-*.tgz --browser safari --with none,vite,vite-build
+
+      - name: Save npm cache
+        if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.npm
+          key: ${{ steps.npm-cache.outputs.cache-primary-key }}
+
+      - name: Record reuse proof
+        if: "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        continue-on-error: true
+        timeout-minutes: 1
+        run: python3 -B scripts/main_reuse.py --scope ffmpeg-web > "$RUNNER_TEMP/reuse.txt"
+
+      - name: Keep reuse proof
+        if: "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reuse-ffmpeg-web-pr${{ github.event.pull_request.number }}-safari
+          path: ${{ runner.temp }}/reuse.txt
+          retention-days: 7
+          overwrite: true
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job readme-safari duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::ffmpeg-web readme-safari took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi
 
   release:
     name: Release a new version
-    if: github.ref == 'refs/heads/main'
-    needs: readme
+    needs: [readme-chrome, readme-safari]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.readme-chrome.result == 'success' && needs.readme-safari.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:

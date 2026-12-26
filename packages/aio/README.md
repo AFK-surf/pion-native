@@ -292,7 +292,11 @@ its waiting, on macOS (since 0.11.0) a kqueue. Every task has a stack of its own
 own `Channel`, `Mutex`, `scope` and `sleep_ms`. `Auto` never takes it, and it may change or go. What to know before you
 try it:
 
-- **Use 0.12.0 or later.** Up to 0.11.0 every group, `Batch` and `Io` opened a ring of its own, which Linux frees only a while
+- **Use 0.12.1 or later.** In 0.12.0, if a thread changed its floating-point rounding mode, a task could use another
+  thread's mode. This could happen when `Fibers` used more than one core, or inside `io.blocking` even on one core.
+  The last bit of a result could change without warning. Since 0.12.1 a task uses the rounding mode of the caller that
+  started it. If neither your program nor its libraries change the rounding mode, this rounding bug does not affect you.
+- Up to 0.11.0 every group, `Batch` and `Io` opened a ring of its own, which Linux frees only a while
   after it is closed, with no program charged for it: one thread that opened a group after the other without a pause took 0.8 to
   5 GB of the machine's memory within two seconds. Up to 0.9.1 a task that waited for a `Channel` with `recv_timeout` could run twice,
   and the program's memory was damaged, when another thread sent to it just as some 255 operations of its thread had not gone to the system yet.

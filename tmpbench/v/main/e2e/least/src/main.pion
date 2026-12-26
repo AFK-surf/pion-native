@@ -1,0 +1,20 @@
+///| A program that uses next to nothing of Pion's runtime: what it does not use is not in it, and `Fibers` has to work
+///| all the same, as `sleep_ms` has to without `Fibers`. It prints nothing, since that would bring the rest in.
+
+import "aio"
+
+pub fn main(world : World) -> Int {
+  sleep_ms(world, 1)
+  match aio::Io::open(world, backend=aio::Backend::Fibers) {
+    Ok(io) => {
+      let sum = AtomicInt::new(0)
+      io.group(fn(g) {
+        for _ in 0..<3 {
+          let _ = io.concurrent(g, fn() { let _ = sum.fetch_add(1) })
+        }
+      })
+      if sum.load() == 3 { 0 } else { 1 }
+    }
+    Err(e) => if e is Unsupported { 2 } else { 3 }
+  }
+}

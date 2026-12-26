@@ -9,34 +9,34 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 - **Encode** into a new file, or into memory.
 - **Without encoding again**: change the container, cut and join, about as fast as copying a file and with the quality it had. A container is what MP4 and MKV are: it holds pictures, sound and subtitles, already encoded, each as a stream of its own.
 
-**Before you cut a video:** without encoding again, video can only start at a keyframe (a picture that can be decoded alone, while the others need those around them), so a cut begins at the one *before* the time you ask for. Of 1.5 s to 4.5 s you may get 0 s to 4.5 s, 4.5 seconds long, and a few pictures after the end may stay, too. `hide_before_start` makes players begin at 1.5 s, but **what comes before is only hidden: it is still in the file, and anyone can take it out. Never cut something private away like that**. To really remove it, encode the piece you keep again (`Reader`, `Writer`).
+**Before you cut a video:** without encoding again, video can only start at a keyframe (a picture that can be decoded alone, while the others need those around them), so a cut begins at the one *before* the time you ask for. Of 1.5 s to 4.5 s you may get 0 s to 4.5 s, 4.5 seconds long, and a few pictures after the end may stay, too. `hide_before_start` makes players begin at 1.5 s, but **what comes before is only hidden: it is still in the file, and anyone can take it out. Never cut something private away like that**. To really remove it, encode the piece you keep again (`transcode` with `start_us` and `end_us`).
 
 ## What to use
 
 | To do this | Use |
 | --- | --- |
 | See what is in a file: length, size, codecs, its sound and subtitles | `probe` |
-| Transcode: another codec, size or bit rate (encodes again, which costs some quality as a rule) | `Reader`, `Filter`, `Writer`: a whole program is in [Start](#start) |
+| Transcode: another codec, size or bit rate (encodes again, which costs some quality as a rule) | `transcode`, or `Transcoder` for several inputs and outputs, progress and cancelling: [Commands that you know](#commands-that-you-know) |
 | Another container, without encoding | `remux` |
 | Cut, or join several pieces, without encoding (starts at keyframes only) | `remux` with a `Clip` for each; `Remuxer` to show progress and to cancel |
-| Cut at an exact picture, and really remove what comes before | `Reader` and `Writer`: encodes again |
+| Cut at an exact picture, and really remove what comes before | `transcode` with `start_us` and `end_us`: encodes again |
 | A picture as JPEG, PNG or WebP | `picture_at`, then `encode_image` |
-| A GIF, or an animated PNG | `Writer` with the `format` `gif` or `apng` |
-| The sound alone | Copied: `remux` with `Streams::Audio`. As samples: `Reader` with `video: false` in `ReadOptions` |
+| A GIF, or an animated PNG | `transcode` into a name that ends with `.gif`; of pictures that your program makes: `Writer` with the `format` `gif` or `apng` |
+| The sound alone | Copied: `remux` with `Streams::Audio`. Encoded again: `transcode` with `map`. As samples: `Reader` with `video: false` in `ReadOptions` |
 | Other music, or another language beside it | `remux` with a `Track` |
-| Scale, crop, watermark, change the speed, mix sound, and other filters | `Filter` |
-| Several sizes and thumbnails, decoded only once | `outputs` of a `Filter` |
+| Scale, crop, watermark, change the speed, mix sound, and other filters | `filter`, `audio_filter` and `graph` of `transcode` and `Transcoder`; on pictures that your program has: `Filter` |
+| Several sizes and thumbnails, decoded only once | `Transcoder` with several `Output`s; for your program: `outputs` of a `Filter` |
 | Bring sound to an even loudness; find silence, black pictures and cuts | `Filter`, and `note` for what it found |
 | Read and write subtitle files | `read_subtitles`, `write_subtitles` |
 | Subtitles in a video that viewers turn on and off | A film that is there: `remux` with a `Track`. One being written: `SubtitlesConfig` |
-| Subtitles or text drawn into the picture | The filters `subtitles` and `drawtext` in a `Filter` |
+| Subtitles or text drawn into the picture | The filters `subtitles` and `drawtext`, in `transcode` or a `Filter` |
 | Change the volume, a colour or a text while the film runs | `Filter::command` |
 | Subtitles of a Blu-ray or DVD, which are pictures, drawn into the film | `SubtitleReader`, `Filter::send_subtitle`: a whole program is in [`examples/burn`](examples/burn/src/main.pion) |
 | Those subtitles one by one, as pictures with times | `SubtitleReader` |
 | The closed captions of American television, which lie within the data of the pictures | `read_captions` |
 | HDR: turn it into SDR, or keep it | Reading: `ReadOptions.hdr`. Writing: `VideoConfig.transfer` and `VideoConfig.light` |
 | Encode and decode in hardware | `VideoConfig.encoder` (`h264_videotoolbox`, for one); `ReadOptions.hardware` |
-| A file of about a given size | Two passes: `Writer::measure` |
+| A file of about a given size | Two passes: `measure`, then `transcode`; with a `Writer`: `Writer::measure` |
 | Play HLS and DASH (films cut into small pieces, to be played over the network) | [`ffmpeg_stream`](../ffmpeg_stream) |
 | Write HLS or DASH into a local folder | `Writer::open` with the `format` `hls` or `dash` (encodes; `remux` cannot) |
 | Change the title, tags, chapters and cover | `metadata` of `remux`, `WriterConfig.metadata` for a new file |
@@ -80,73 +80,18 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
    allow_deps = ["ffmpeg"]
    ```
 
-4. Put this into `src/main.pion`. It encodes any video as MP4, with its sound, and turns recordings of phones upright:
+4. Put this into `src/main.pion`. It makes any film into another, in the format that the name of the new one ends with:
 
    ```pion
    import "ffmpeg"
 
-   // Writes the pictures that the filter has ready.
-   fn write_ready(f : ffmpeg::Filter, w : ffmpeg::Writer) -> Result[Unit, ffmpeg::FfmpegError] {
-     while true {
-       match f.receive()? {
-         Out(Video(v)) => {
-           let _ = w.write_video_at(v.rgba, v.pts_us)?
-         }
-         Out(Audio(_)) => ()
-         Needs(_) => break
-         End => break
-       }
-     }
-     Ok(())
-   }
-
-   fn transcode(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError] {
-     let r = ffmpeg::Reader::open(from, ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), upright: true })?
-     let info = r.info()?
-     let v = match info.video {
-       Some(i) => info.streams[i]
-       None => panic("no video in " + from)
-     }
-     let even = ffmpeg::Filter::open(
-       "scale=round(iw/2)*2:round(ih/2)*2", // most encoders want even sizes
-       [ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den)],
-     )?
-     let size = even.output()?
-     let video = ffmpeg::VideoConfig::{
-       ..ffmpeg::video_config(size.width, size.height, size.fps_num),
-       fps_den: size.fps_den,
-       bit_rate: 4000000L,
-     }
-     let audio = match info.audio {
-       Some(i) => Some(ffmpeg::audio_config(info.streams[i].sample_rate, info.streams[i].channels))
-       None => None
-     }
-     let w = ffmpeg::Writer::create(to, Some(video), audio)?
-     while true {
-       match r.read_frame()? {
-         Some(Video(f)) => {
-           let _ = even.send(ffmpeg::Frame::Video(f))?
-           write_ready(even, w)?
-         }
-         Some(Audio(f)) => w.write_audio(f.pcm)?
-         None => break
-       }
-     }
-     even.end()?
-     write_ready(even, w)?
-     w.finish()?
-     w.close()?
-     even.close()?
-     r.close()
-   }
-
    pub fn main(world : World) -> Int {
      let args = world_args(world)
      if args.length() != 3 {
-       io_eprintln(world, "usage: app IN OUT.mp4")
+       io_eprintln(world, "usage: app IN OUT")
        return 2
      }
-     match transcode(args[1], args[2]) {
+     match ffmpeg::transcode(args[1], args[2]) {
        Ok(_) => 0
        Err(e) => {
          io_eprintln(world, "failed: " + e.message())
@@ -158,9 +103,52 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 
 5. Run it: `pionc run . -- in.mov out.mp4`
 
-## Use
+   Nothing has to be said: size, frame rate, depth of colour, HDR, channels, tags and chapters stay as they were, and recordings of phones are turned upright. It is `ffmpeg -i in.mov out.mp4`, and gives the same file.
 
-The pieces below go into a function that returns `Result[.., ffmpeg::FfmpegError]`, as `transcode` above.
+## Commands that you know
+
+What `ffmpeg` does on the command line, and what does the same here. Each pair gives the same pictures and sound, byte for byte ([how that is checked](e2e/transcode/compare.sh)):
+
+| To do this | The command | In Pion |
+| --- | --- | --- |
+| Another format | `ffmpeg -i in.mov out.mp4` | `ffmpeg::transcode("in.mov", "out.mp4")` |
+| Smaller, with the encoder and quality you say | `ffmpeg -i in.mp4 -vf scale=-2:720 -c:v libx264 -crf 20 out.mp4` | `let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", options: [("crf", "20")] }`<br>`ffmpeg::transcode("in.mp4", "out.mp4", filter="scale=-2:720", video=Some(video))` |
+| A part, exact to the picture | `ffmpeg -ss 1.5 -to 3 -i in.mp4 out.mp4` | `ffmpeg::transcode("in.mp4", "out.mp4", start_us=1500000L, end_us=Some(3000000L))` |
+| Two joined | `ffmpeg -i a.mp4 -i b.mp4 -filter_complex "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1" out.mp4` | `let clips = [ffmpeg::clip("a.mp4"), ffmpeg::clip("b.mp4")]`<br>`let graph = "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1"`<br>`ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4")], graph=graph)?.run()` |
+| Subtitles drawn on the pictures | `ffmpeg -i in.mp4 -vf subtitles=/tmp/subs.srt out.mp4` | `ffmpeg::transcode("in.mp4", "out.mp4", filter="subtitles=/tmp/subs.srt", files=["/tmp/subs.srt"])` |
+| Other sound | `ffmpeg -i in.mp4 -i music.mp3 -map 0:v -map 1:a out.mp4` | `let clips = [ffmpeg::clip("in.mp4"), ffmpeg::clip("music.mp3")]`<br>`ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4", map=["0:v", "1:a"])])?.run()` |
+| A GIF, with the best 256 colours for each picture | `ffmpeg -i in.mp4 -vf "fps=10,scale=320:-2,format=rgba,split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1" out.gif` | `ffmpeg::transcode("in.mp4", "out.gif", filter="fps=10,scale=320:-2")` |
+| A size that you say, in two passes | `ffmpeg -i in.mp4 -c:v libx264 -b:v 1M -pass 1 -an -f mp4 /dev/null`<br>`ffmpeg -i in.mp4 -c:v libx264 -b:v 1M -pass 2 out.mp4` | `let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", bit_rate: 1000000L }`<br>`ffmpeg::measure("in.mp4", "stats.log", video)?`<br>`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..video, measured: "stats.log" }))` |
+| Two files from one, decoded once | `ffmpeg -i in.mp4 -vf scale=-2:720 big.mp4 -vf scale=-2:360 small.mp4` | `let big = ffmpeg::output("big.mp4", filter="scale=-2:720")`<br>`let small = ffmpeg::output("small.mp4", filter="scale=-2:360")`<br>`ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [big, small])?.run()` |
+| Only the sound | `ffmpeg -i in.mp4 -vn out.m4a` | `ffmpeg::transcode("in.mp4", "out.m4a", map=["0:a"])` |
+
+The Pion lines, here and below, go into a function that returns `Result[.., ffmpeg::FfmpegError]`.
+
+`-filter_complex` is `graph`, with the same names: `[0:v]` is the video of the first input, `[1:a:0]` the first sound of the second. `-map` is `map`, `-vf` is `filter`, `-af` is `audio_filter`; options of an encoder go into `VideoConfig.options` and `AudioConfig.options`, those of a container into `WriterConfig.options`. A file that a filter reads has to be listed in `files`, with its full path.
+
+With progress and a way to cancel, and with several inputs and outputs:
+
+```pion
+let small = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width=640), bit_rate: 800000L }
+let outputs = [
+  ffmpeg::output("full.mp4", map=["[v]", "0:a"]),
+  ffmpeg::output("small.mp4", map=["0:v"], config=ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(small) }),
+]
+let marked = "[0:v][1:v]overlay=x=W-w-32:y=32[v]"
+let t = ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4"), ffmpeg::clip("logo.png")], outputs, graph=marked)?
+while true {
+  let p = t.step()? // `t.close()`, on any thread, cancels it
+  if p.done {
+    break
+  }
+  io_println(world, "\{p.copied_us / 1000000L} of \{p.total_us / 1000000L} s")
+}
+t.close()?
+```
+
+What the pictures go through never passes through your program, so this is as fast as the command. When you want to see or change the pixels, see [Every picture yourself](#every-picture-yourself).
+
+## Use
 
 ```pion
 // What is in it
@@ -460,6 +448,67 @@ for m in burnt.missing_text()? {
 
 [`examples/transcode`](examples/transcode/src/main.pion) is the whole way, with sound: file, decoder, filters, encoder, MP4.
 
+### Every picture yourself
+
+For programs that look at the pixels or change them. This also makes a film into another, but each picture comes as RGBA and goes back so, which is one and a half to three times the work, most with fast encoders, and costs the colours a little. The program has to say the size, the rate and the bits, too:
+
+```pion
+// Writes the pictures that the filter has ready.
+fn write_ready(f : ffmpeg::Filter, w : ffmpeg::Writer) -> Result[Unit, ffmpeg::FfmpegError] {
+  while true {
+    match f.receive()? {
+      Out(Video(v)) => {
+        let _ = w.write_video_at(v.rgba, v.pts_us)?
+      }
+      Out(Audio(_)) => ()
+      Needs(_) => break
+      End => break
+    }
+  }
+  Ok(())
+}
+
+fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  let r = ffmpeg::Reader::open(from, ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), upright: true })?
+  let info = r.info()?
+  let v = match info.video {
+    Some(i) => info.streams[i]
+    None => panic("no video in " + from)
+  }
+  let even = ffmpeg::Filter::open(
+    "scale=round(iw/2)*2:round(ih/2)*2", // most encoders want even sizes
+    [ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den)],
+  )?
+  let size = even.output()?
+  let video = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(size.width, size.height, size.fps_num),
+    fps_den: size.fps_den,
+    bit_rate: 4000000L,
+  }
+  let audio = match info.audio {
+    Some(i) => Some(ffmpeg::audio_config(info.streams[i].sample_rate, info.streams[i].channels))
+    None => None
+  }
+  let w = ffmpeg::Writer::create(to, Some(video), audio)?
+  while true {
+    match r.read_frame()? {
+      Some(Video(f)) => {
+        let _ = even.send(ffmpeg::Frame::Video(f))?
+        write_ready(even, w)?
+      }
+      Some(Audio(f)) => w.write_audio(f.pcm)?
+      None => break
+    }
+  }
+  even.end()?
+  write_ready(even, w)?
+  w.finish()?
+  w.close()?
+  even.close()?
+  r.close()
+}
+```
+
 ## Behaviour
 
 - **Reader**: `Reader::open` (a file) or `open_bytes` (a copy of the bytes) decodes the best video and the best audio stream, or only one of them, or those that `video_stream` and `audio_streams` list (up to 32 of sound). One that is listed and not there is `NoStream`. Frames come in the order the input holds them, with times from its start. `seek` goes to any time, not only to keyframes: the next picture is the one shown then.
@@ -492,6 +541,21 @@ for m in burnt.missing_text()? {
 - **Feed**: here FFmpeg connects to nobody, so whom to ask stays the program's own decision. A playlist in a feed is refused as it is from memory: [`ffmpeg_stream`](../ffmpeg_stream) plays HLS and DASH in the same way. The size has to be known. `Reader::open_feed`, `read_frame` and `seek` wait for the serving thread: never call them on that thread, nor on one that must not wait. When the thread is gone or stuck, they fail with `FEED_TIMEOUT` once nothing they asked for came for `timeout_ms` (30 s unless given; any wanted byte starts that time again); after `Feed::fail` at once with `FEED_FAILED`. What fails so is never taken for the end of the film, and the reader stays failed. Not in the browser.
 - **Parts**: for an input that comes from the first byte to the last and whose size nobody knows, as the segments of a stream one behind the other: `Parts::give` takes the pieces, `Reader::open_parts` reads them (MPEG-TS, fragmented MP4, ADTS, MP3, and with `input` data without a header). It never waits, so look at `Parts::waiting` to keep the memory within bounds; the `Bell` rings when a piece is used up. `seek` only goes forward there, and `info` knows no duration. `ffmpeg_stream` is made of these.
 - **Not there**: the text of subtitles that are pictures (PGS, DVD, DVB), since nothing here recognizes characters. They can be [drawn into the film and read as pictures](#subtitles-that-are-pictures-subtitlereader), and copied as they are.
+
+### Films from films (`transcode`, `Transcoder`)
+
+- **What stays**: size, frame rate, also an uneven one, depth of colour and 4:2:2 or 4:4:4 where the encoder takes them, colour marks and HDR10, interlacing, the shape of pixels that are not square, the layout of the channels, languages, tags and chapters. Only the turn of a phone is taken away, since the pictures are turned. A tag with the place of a recording (`location`) stays too: `keep_metadata: false` in `Output` leaves all of them out.
+- **What is left out**: subtitles, covers, attachments and other data of the inputs, and streams are not copied here, only encoded. Outputs of many files (`hls`, `dash`) are `BadArg`: use a `Writer`. Nothing is done on a graphics card but encoding.
+- **Which streams**: without `map`, the largest video and the sound with the most channels, as `ffmpeg` takes them.
+- **Quality**: without a `bit_rate` or an option of the encoder its own default counts, as with `ffmpeg`. `mpeg4` and the encoders of graphics cards would take one small rate for every size; these get one that goes with the size and the frame rate.
+- **Encoders that are not there**: without `encoder` it takes what FFmpeg prefers for that container, and `NoCodec` says that this build lacks it. The slim build has none of those for sound in Matroska: name one, `aac` for example.
+- **Odd sizes**: H.264 and HEVC with the usual colours want even ones and refuse others. `scale=-2:720` gives an even width; `crop=trunc(iw/2)*2:trunc(ih/2)*2` cuts off a line.
+- **Uneven times** are put on the frame rate that FFmpeg finds, which moves a picture by two places at most; in an MP4, FFmpeg before 7.0 fills gaps by showing the last picture again. `variable_rate: true` keeps the times exactly.
+- **Files**: each output is written beside its path and takes its place once all are whole. After an error, `close` or a full disk nothing is left, and a file that was there stays as it was; so with the statistics of `Transcoder::measure`. An output for which nothing came, for instance since its filter took all away, is an error too (`COPY_EMPTY`), and then none is kept. `stop` ends the film where it is, as a whole file.
+- **Damage**: `step` gives `InvalidData` once a decoder refuses a piece; call it again to go on without that piece, as the `ffmpeg` command does. `transcode` and `run` end there. What the decoders hide, and a file that ends too early, are no error: compare `copied_us` with `total_us`. Several damaged pieces close together may be told as one. What comes before the first whole picture of a recording is passed over.
+- **Work and memory**: it reads and filters on two threads of its own, and encodes in `step`. Eight pictures at most wait before the filters and eight before the encoders, however long the film is. While nobody calls `step` nothing goes on.
+- **Not the same as `ffmpeg`** in two things: MP4 marks of the input (`major_brand`) are not copied into a Matroska file, and a piece of sound cut out of MPEG-TS is exact to the last bit, where the command is off by one now and then. The files were compared byte by byte with FFmpeg 7.1. With 6.1, 8.0 and 9.1 every packet and every time was the same too; only the FLAC packets of the 9.1 command are shorter.
+- Not in the browser.
 
 ### Copying without encoding (`Remuxer`, `remux`)
 

@@ -1,0 +1,54 @@
+///| The commands of the README's table, each beside what does the same. `compare.sh` runs both and compares the files.
+///|
+///|   pionc run packages/ffmpeg/e2e/transcode -- ROW    # in a folder with the inputs
+
+import "ffmpeg"
+
+fn run(row : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  match row {
+    "1" => ffmpeg::transcode("in.mov", "out.mp4")
+    "2" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", options: [("crf", "20")] }
+      ffmpeg::transcode("in.mp4", "out.mp4", filter="scale=-2:720", video=Some(video))
+    }
+    "3" => ffmpeg::transcode("in.mp4", "out.mp4", start_us=1500000L, end_us=Some(3000000L))
+    "4" => {
+      let clips = [ffmpeg::clip("a.mp4"), ffmpeg::clip("b.mp4")]
+      let graph = "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1"
+      ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4")], graph=graph)?.run()
+    }
+    "5" => ffmpeg::transcode("in.mp4", "out.mp4", filter="subtitles=/tmp/subs.srt", files=["/tmp/subs.srt"])
+    "6" => {
+      let clips = [ffmpeg::clip("in.mp4"), ffmpeg::clip("music.mp3")]
+      ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4", map=["0:v", "1:a"])])?.run()
+    }
+    "7" => ffmpeg::transcode("in.mp4", "out.gif", filter="fps=10,scale=320:-2")
+    "8" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", bit_rate: 1000000L }
+      ffmpeg::measure("in.mp4", "stats.log", video)?
+      ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..video, measured: "stats.log" }))
+    }
+    "9" => {
+      let big = ffmpeg::output("big.mp4", filter="scale=-2:720")
+      let small = ffmpeg::output("small.mp4", filter="scale=-2:360")
+      ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [big, small])?.run()
+    }
+    "10" => ffmpeg::transcode("in.mp4", "out.m4a", map=["0:a"])
+    _ => Err(ffmpeg::FfmpegError::BadArg)
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() != 2 {
+    io_eprintln(world, "usage: app ROW")
+    return 2
+  }
+  match run(args[1]) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "failed: " + e.message())
+      1
+    }
+  }
+}

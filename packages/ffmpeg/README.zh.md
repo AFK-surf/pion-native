@@ -9,34 +9,34 @@
 - **编码**：写成新文件，或者写进内存。
 - **不重新编码**：换封装格式、剪切、拼接，速度和复制文件差不多，画质不变。「封装格式」指 MP4、MKV 这类外壳，里面装着压缩好的画面、声音和字幕，每一路叫一条「流」。
 
-**剪视频之前先看这里：** 不重新编码时，视频只能从关键帧开始（关键帧是能单独解码的画面，别的画面要靠前后的画面才能还原）。所以剪出来的片段，会从你要的时间**之前**的那个关键帧开始：要 1.5 秒到 4.5 秒，得到的可能是 0 秒到 4.5 秒，长 4.5 秒；结尾之后也可能多留几张画面。`hide_before_start` 能让播放器从 1.5 秒开始放，但**前面那段只是藏起来了，还在文件里，谁都能取出来。要剪掉的是隐私内容，绝不能这样剪**：把要留下的那段重新编码（`Reader`、`Writer`），前面的才真正没有了。
+**剪视频之前先看这里：** 不重新编码时，视频只能从关键帧开始（关键帧是能单独解码的画面，别的画面要靠前后的画面才能还原）。所以剪出来的片段，会从你要的时间**之前**的那个关键帧开始：要 1.5 秒到 4.5 秒，得到的可能是 0 秒到 4.5 秒，长 4.5 秒；结尾之后也可能多留几张画面。`hide_before_start` 能让播放器从 1.5 秒开始放，但**前面那段只是藏起来了，还在文件里，谁都能取出来。要剪掉的是隐私内容，绝不能这样剪**：把要留下的那段重新编码（`transcode`，写上 `start_us` 和 `end_us`），前面的才真正没有了。
 
 ## 想做什么，用哪个
 
 | 想做什么 | 用哪个 |
 | --- | --- |
 | 看文件里有什么：时长、尺寸、编码、有几条声音和字幕 | `probe` |
-| 转码：换编码、尺寸或码率（会重新编码，通常会损失一些画质） | `Reader`、`Filter`、`Writer`，完整的程序见[从这里开始](#从这里开始) |
+| 转码：换编码、尺寸或码率（会重新编码，通常会损失一些画质） | `transcode`；有几个输入和输出、要进度、要能取消时用 `Transcoder`。见[会用命令行的，照这张表写](#会用命令行的照这张表写) |
 | 只换封装格式，不重新编码 | `remux` |
 | 剪一段，或把几段接起来，不重新编码（只能从关键帧开始） | `remux`，每一段写一个 `Clip`；要显示进度或中途取消，用 `Remuxer` |
-| 从准确的某一张画面剪起，前面的内容真正去掉 | `Reader` 和 `Writer`，会重新编码 |
+| 从准确的某一张画面剪起，前面的内容真正去掉 | `transcode`，写上 `start_us` 和 `end_us`，会重新编码 |
 | 截图，存成 JPEG、PNG 或 WebP | `picture_at`，再用 `encode_image` |
-| 做动图 | `Writer`，`format` 填 `gif` 或 `apng` |
-| 只要声音 | 原样复制：`remux`，选 `Streams::Audio`；要采样数据：`Reader`，`ReadOptions` 里写 `video: false` |
+| 做动图 | `transcode`，新文件名以 `.gif` 结尾；画面由你的程序画出来的：`Writer`，`format` 填 `gif` 或 `apng` |
+| 只要声音 | 原样复制：`remux`，选 `Streams::Audio`；重新编码：`transcode`，写上 `map`；要采样数据：`Reader`，`ReadOptions` 里写 `video: false` |
 | 换配乐，或加上另一种语言的声音 | `remux`，把那个声音文件写成一个 `Track` |
-| 缩放、裁切、加水印、变速、混音，以及其他滤镜 | `Filter` |
-| 只解码一次，同时出几种尺寸和缩略图 | `Filter` 的 `outputs` |
+| 缩放、裁切、加水印、变速、混音，以及其他滤镜 | `transcode` 和 `Transcoder` 的 `filter`、`audio_filter`、`graph`；画面在你的程序手里时：`Filter` |
+| 只解码一次，同时出几种尺寸和缩略图 | `Transcoder`，写几个 `Output`；画面要给你的程序时：`Filter` 的 `outputs` |
 | 把声音调到统一的响度；找出静音、黑屏和镜头切换 | `Filter`，用 `note` 读出测到的结果 |
 | 读写字幕文件 | `read_subtitles`、`write_subtitles` |
 | 把字幕放进视频，观众可以开关 | 现成的视频：`remux` 加一个 `Track`；正在写的新文件：`SubtitlesConfig` |
-| 把字幕或文字画在画面上 | `Filter` 的 `subtitles`、`drawtext` 滤镜 |
+| 把字幕或文字画在画面上 | `subtitles`、`drawtext` 滤镜，写进 `transcode` 或 `Filter` |
 | 处理过程中改音量、颜色或文字 | `Filter::command` |
 | 把蓝光、DVD 的字幕（它们是图片）画到画面上 | `SubtitleReader`、`Filter::send_subtitle`，完整的程序见 [`examples/burn`](examples/burn/src/main.pion) |
 | 把图片字幕一条一条读出来，得到图片和时间 | `SubtitleReader` |
 | 读出美国电视节目的隐藏字幕（closed captions，藏在画面数据里） | `read_captions` |
 | HDR：转成 SDR，或者保留 | 读：`ReadOptions.hdr`；写：`VideoConfig.transfer` 和 `VideoConfig.light` |
 | 用硬件编码、解码 | `VideoConfig.encoder`（例如 `h264_videotoolbox`）；`ReadOptions.hardware` |
-| 让文件大小接近指定的数 | 两遍编码：`Writer::measure` |
+| 让文件大小接近指定的数 | 两遍编码：先 `measure`，再 `transcode`；用 `Writer` 时是 `Writer::measure` |
 | 播放 HLS 和 DASH（把视频切成小段、通过网络播放的两种格式） | [`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) |
 | 把 HLS 或 DASH 写到本地文件夹 | `Writer::open`，`format` 填 `hls` 或 `dash`（会重新编码；`remux` 写不了） |
 | 改标题、标签、章节和封面 | `remux` 的 `metadata`；新写文件用 `WriterConfig.metadata` |
@@ -80,73 +80,18 @@
    allow_deps = ["ffmpeg"]
    ```
 
-4. 把下面的程序放进 `src/main.pion`。它把任意视频连同声音编码成 MP4，并把手机竖着拍的视频转正：
+4. 把下面的程序放进 `src/main.pion`。它把一个视频转成另一个，新文件名以什么结尾，就转成什么格式：
 
    ```pion
    import "ffmpeg"
 
-   // Writes the pictures that the filter has ready.
-   fn write_ready(f : ffmpeg::Filter, w : ffmpeg::Writer) -> Result[Unit, ffmpeg::FfmpegError] {
-     while true {
-       match f.receive()? {
-         Out(Video(v)) => {
-           let _ = w.write_video_at(v.rgba, v.pts_us)?
-         }
-         Out(Audio(_)) => ()
-         Needs(_) => break
-         End => break
-       }
-     }
-     Ok(())
-   }
-
-   fn transcode(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError] {
-     let r = ffmpeg::Reader::open(from, ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), upright: true })?
-     let info = r.info()?
-     let v = match info.video {
-       Some(i) => info.streams[i]
-       None => panic("no video in " + from)
-     }
-     let even = ffmpeg::Filter::open(
-       "scale=round(iw/2)*2:round(ih/2)*2", // most encoders want even sizes
-       [ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den)],
-     )?
-     let size = even.output()?
-     let video = ffmpeg::VideoConfig::{
-       ..ffmpeg::video_config(size.width, size.height, size.fps_num),
-       fps_den: size.fps_den,
-       bit_rate: 4000000L,
-     }
-     let audio = match info.audio {
-       Some(i) => Some(ffmpeg::audio_config(info.streams[i].sample_rate, info.streams[i].channels))
-       None => None
-     }
-     let w = ffmpeg::Writer::create(to, Some(video), audio)?
-     while true {
-       match r.read_frame()? {
-         Some(Video(f)) => {
-           let _ = even.send(ffmpeg::Frame::Video(f))?
-           write_ready(even, w)?
-         }
-         Some(Audio(f)) => w.write_audio(f.pcm)?
-         None => break
-       }
-     }
-     even.end()?
-     write_ready(even, w)?
-     w.finish()?
-     w.close()?
-     even.close()?
-     r.close()
-   }
-
    pub fn main(world : World) -> Int {
      let args = world_args(world)
      if args.length() != 3 {
-       io_eprintln(world, "usage: app IN OUT.mp4")
+       io_eprintln(world, "usage: app IN OUT")
        return 2
      }
-     match transcode(args[1], args[2]) {
+     match ffmpeg::transcode(args[1], args[2]) {
        Ok(_) => 0
        Err(e) => {
          io_eprintln(world, "failed: " + e.message())
@@ -158,9 +103,52 @@
 
 5. 运行：`pionc run . -- in.mov out.mp4`
 
-## 用法
+   什么都不用设置：尺寸、帧率、色彩位数、HDR、声道、标签和章节都跟着原片，手机竖着拍的视频会转正。它就是 `ffmpeg -i in.mov out.mp4`，得到的文件也一样。
 
-下面的片段都要放进一个返回 `Result[.., ffmpeg::FfmpegError]` 的函数里，像上面的 `transcode` 那样。
+## 会用命令行的，照这张表写
+
+左边是 `ffmpeg` 命令，右边是这里的写法。每一对得到的画面和声音逐字节相同（[怎么检查的](e2e/transcode/compare.sh)）：
+
+| 想做什么 | 命令行 | 用这个包 |
+| --- | --- | --- |
+| 换格式 | `ffmpeg -i in.mov out.mp4` | `ffmpeg::transcode("in.mov", "out.mp4")` |
+| 缩小，并指定编码器和画质 | `ffmpeg -i in.mp4 -vf scale=-2:720 -c:v libx264 -crf 20 out.mp4` | `let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", options: [("crf", "20")] }`<br>`ffmpeg::transcode("in.mp4", "out.mp4", filter="scale=-2:720", video=Some(video))` |
+| 截一段，准确到某一张画面 | `ffmpeg -ss 1.5 -to 3 -i in.mp4 out.mp4` | `ffmpeg::transcode("in.mp4", "out.mp4", start_us=1500000L, end_us=Some(3000000L))` |
+| 把两段接起来 | `ffmpeg -i a.mp4 -i b.mp4 -filter_complex "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1" out.mp4` | `let clips = [ffmpeg::clip("a.mp4"), ffmpeg::clip("b.mp4")]`<br>`let graph = "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1"`<br>`ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4")], graph=graph)?.run()` |
+| 把字幕画在画面上 | `ffmpeg -i in.mp4 -vf subtitles=/tmp/subs.srt out.mp4` | `ffmpeg::transcode("in.mp4", "out.mp4", filter="subtitles=/tmp/subs.srt", files=["/tmp/subs.srt"])` |
+| 换声音 | `ffmpeg -i in.mp4 -i music.mp3 -map 0:v -map 1:a out.mp4` | `let clips = [ffmpeg::clip("in.mp4"), ffmpeg::clip("music.mp3")]`<br>`ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4", map=["0:v", "1:a"])])?.run()` |
+| 做动图，每张画面各选最合适的 256 种颜色 | `ffmpeg -i in.mp4 -vf "fps=10,scale=320:-2,format=rgba,split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1" out.gif` | `ffmpeg::transcode("in.mp4", "out.gif", filter="fps=10,scale=320:-2")` |
+| 指定大小，编码两遍 | `ffmpeg -i in.mp4 -c:v libx264 -b:v 1M -pass 1 -an -f mp4 /dev/null`<br>`ffmpeg -i in.mp4 -c:v libx264 -b:v 1M -pass 2 out.mp4` | `let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", bit_rate: 1000000L }`<br>`ffmpeg::measure("in.mp4", "stats.log", video)?`<br>`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..video, measured: "stats.log" }))` |
+| 一个文件出两种尺寸，只解码一次 | `ffmpeg -i in.mp4 -vf scale=-2:720 big.mp4 -vf scale=-2:360 small.mp4` | `let big = ffmpeg::output("big.mp4", filter="scale=-2:720")`<br>`let small = ffmpeg::output("small.mp4", filter="scale=-2:360")`<br>`ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [big, small])?.run()` |
+| 只留声音 | `ffmpeg -i in.mp4 -vn out.m4a` | `ffmpeg::transcode("in.mp4", "out.m4a", map=["0:a"])` |
+
+右边的写法，以及后面的片段，都要放进一个返回 `Result[.., ffmpeg::FfmpegError]` 的函数里。
+
+`-filter_complex` 写在 `graph` 里，名字照旧：`[0:v]` 是第一个输入的画面，`[1:a:0]` 是第二个输入的第一条声音。`-map` 对应 `map`，`-vf` 对应 `filter`，`-af` 对应 `audio_filter`；编码器的选项写进 `VideoConfig.options` 和 `AudioConfig.options`，封装格式的选项写进 `WriterConfig.options`。滤镜要读的文件，必须列在 `files` 里，写完整路径。
+
+要显示进度、能中途取消，或者有几个输入和输出：
+
+```pion
+let small = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width=640), bit_rate: 800000L }
+let outputs = [
+  ffmpeg::output("full.mp4", map=["[v]", "0:a"]),
+  ffmpeg::output("small.mp4", map=["0:v"], config=ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(small) }),
+]
+let marked = "[0:v][1:v]overlay=x=W-w-32:y=32[v]"
+let t = ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4"), ffmpeg::clip("logo.png")], outputs, graph=marked)?
+while true {
+  let p = t.step()? // `t.close()`, on any thread, cancels it
+  if p.done {
+    break
+  }
+  io_println(world, "\{p.copied_us / 1000000L} of \{p.total_us / 1000000L} s")
+}
+t.close()?
+```
+
+画面从头到尾不经过你的程序，所以和命令行一样快。想看或者想改每个像素，见[自己处理每一张画面](#自己处理每一张画面)。
+
+## 用法
 
 依次是：看文件里有什么；取一张画面，宽 320 像素，方向和播放器里看到的一样；把它存成图片文件（JPEG、PNG 或 WebP；文件不到 1.5 秒就结束时没有画面）；让读出来的画面和声音直接变成写文件要的尺寸和采样率；自己指定编码器和它的选项。
 
@@ -468,6 +456,67 @@ for m in burnt.missing_text()? {
 
 [`examples/transcode`](examples/transcode/src/main.pion) 是带声音的完整流程：文件、解码、滤镜、编码、MP4。
 
+### 自己处理每一张画面
+
+给要看像素、改像素的程序用。它也是把一个视频转成另一个，但每张画面都先变成 RGBA 交给你，再变回去：处理器的工作量是上面写法的 1.5 到 3 倍（编码器越快差得越多），颜色也会损失一点。尺寸、帧率和码率都要程序自己说：
+
+```pion
+// Writes the pictures that the filter has ready.
+fn write_ready(f : ffmpeg::Filter, w : ffmpeg::Writer) -> Result[Unit, ffmpeg::FfmpegError] {
+  while true {
+    match f.receive()? {
+      Out(Video(v)) => {
+        let _ = w.write_video_at(v.rgba, v.pts_us)?
+      }
+      Out(Audio(_)) => ()
+      Needs(_) => break
+      End => break
+    }
+  }
+  Ok(())
+}
+
+fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  let r = ffmpeg::Reader::open(from, ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), upright: true })?
+  let info = r.info()?
+  let v = match info.video {
+    Some(i) => info.streams[i]
+    None => panic("no video in " + from)
+  }
+  let even = ffmpeg::Filter::open(
+    "scale=round(iw/2)*2:round(ih/2)*2", // most encoders want even sizes
+    [ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den)],
+  )?
+  let size = even.output()?
+  let video = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(size.width, size.height, size.fps_num),
+    fps_den: size.fps_den,
+    bit_rate: 4000000L,
+  }
+  let audio = match info.audio {
+    Some(i) => Some(ffmpeg::audio_config(info.streams[i].sample_rate, info.streams[i].channels))
+    None => None
+  }
+  let w = ffmpeg::Writer::create(to, Some(video), audio)?
+  while true {
+    match r.read_frame()? {
+      Some(Video(f)) => {
+        let _ = even.send(ffmpeg::Frame::Video(f))?
+        write_ready(even, w)?
+      }
+      Some(Audio(f)) => w.write_audio(f.pcm)?
+      None => break
+    }
+  }
+  even.end()?
+  write_ready(even, w)?
+  w.finish()?
+  w.close()?
+  even.close()?
+  r.close()
+}
+```
+
 ## 具体行为
 
 - **读（`Reader`）**：`Reader::open`（文件）或 `open_bytes`（会复制一份字节）解码最合适的一条视频流和一条声音流；也可以只要其中一种，或者用 `video_stream` 和 `audio_streams` 指定（声音最多 32 条）。指定的流不存在时返回 `NoStream`。各帧按文件里存放的顺序给出，时间从文件开头算起。`seek` 可以跳到任意时间，不限于关键帧：下一张就是那个时刻正在显示的画面。
@@ -519,6 +568,21 @@ for m in burnt.missing_text()? {
 - **按需取数据（`Feed`）**：这时 FFmpeg 不连接任何人，所以向谁要数据只由你的程序决定。放在 `Feed` 里的播放列表会被拒绝，和从内存打开时一样：[`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) 用同样的方式播放 HLS 和 DASH。总大小必须事先知道。`Reader::open_feed`、`read_frame` 和 `seek` 会等取数据的线程：绝不要在那个线程上调用它们，也不要在不能等待的线程上调用。如果那个线程没了或卡住了，等到 `timeout_ms`（默认 30 秒）内没有来任何需要的数据，它们就返回 `FEED_TIMEOUT`；只要来了一个需要的字节，就重新计时。调用 `Feed::fail` 之后，会立即返回 `FEED_FAILED`。这类失败绝不会被当成影片结束，而且这个 `Reader` 从此一直是失败状态。浏览器里没有这个功能。
 - **按顺序送数据（`Parts`）**：用于从第一个字节到最后一个字节依次到来、谁也不知道总大小的输入，例如网络流里一段接一段的分片：用 `Parts::give` 送进去，用 `Reader::open_parts` 读（支持 MPEG-TS、分段 MP4、ADTS、MP3，写了 `input` 时还有没有文件头的裸数据）。`give` 从不等待，所以要看着 `Parts::waiting`，别让内存无限增长；每用完一段，`Bell`（用来叫醒等待线程的铃）会响一次。在这种输入上，`seek` 只能往后跳，`info` 也不知道总时长。`ffmpeg_stream` 就是用它做的。
 - **没有的**：把图片形式的字幕（PGS、DVD、DVB）读成文字，因为这里不认图片里的字。它们可以[画到画面上，也可以读成图片](#图片形式的字幕subtitlereader)，还可以原样复制。
+
+### 从文件到文件（`transcode`、`Transcoder`）
+
+- **跟着原片的**：尺寸；帧率，不均匀的也一样；编码器支持时的色彩位数和 4:2:2、4:4:4；颜色标记和 HDR10；隔行；不是正方形的像素；声道的排列；语言、标签和章节。只有手机的旋转标记会去掉，因为画面已经转正了。拍摄地点的标签（`location`）也会留下：在 `Output` 里写 `keep_metadata: false`，标签和章节就都不带。
+- **不带过去的**：输入里的字幕、封面、附件和其他数据。这里的每条流都会重新编码，还不能原样复制其中一条。一次写出很多文件的格式（`hls`、`dash`）是 `BadArg`，请用 `Writer`。除了编码，别的都不在显卡上做。
+- **选哪条流**：不写 `map` 时，和 `ffmpeg` 一样，选画面最大的视频和声道最多的声音。
+- **画质**：没写 `bit_rate`，也没写编码器的画质选项时，和 `ffmpeg` 一样用编码器自己的默认值。`mpeg4` 和显卡编码器的默认值，是不管多大尺寸都用同一个很小的码率；对它们，这里按尺寸和帧率给一个合适的码率。
+- **没有这个编码器**：没写 `encoder` 时，用 FFmpeg 给这种容器选的编码器；这份 FFmpeg 里没有它，就返回 `NoCodec`。精简版写 Matroska 的声音就是这样，请自己指定一个，比如 `aac`。
+- **单数的尺寸**：H.264 和 HEVC 用常见的颜色格式时，宽和高必须是双数，否则编码器拒绝。`scale=-2:720` 算出来的宽是双数；`crop=trunc(iw/2)*2:trunc(ih/2)*2` 会裁掉多出来的一行或一列。
+- **不均匀的时间**：会对齐到 FFmpeg 认出的帧率上，一张画面最多挪两格；写 MP4 时，7.0 之前的 FFmpeg 会重复上一张画面来填满空档。写 `variable_rate: true`，时间就原样保留。
+- **文件**：每个输出先写在目标旁边，全部完整了才换过去。出错、`close` 或者磁盘写满时什么都不留下，原来就有的文件也不变；`Transcoder::measure` 写的统计文件也一样。某个输出一点内容都没等到（比如全被滤镜去掉了），也算出错（`COPY_EMPTY`），这时所有输出都不留。`stop` 让影片到此为止，得到的是完整的文件。
+- **损坏的输入**：解码器认不出某一小段时，`step` 返回 `InvalidData`；再调用它，就跳过那一小段接着做，和 `ffmpeg` 命令一样。`transcode` 和 `run` 到这里就结束。解码器自己掩盖过去的损坏，以及提前结束的文件，都不算错误：请比较 `copied_us` 和 `total_us`。挨得很近的几处损坏可能合成一次报。录像开头、第一张完整画面之前的内容会直接跳过。
+- **线程和内存**：读和滤镜各用一个自己的线程，编码在 `step` 里做。不管影片多长，滤镜前面最多等着 8 张画面，编码器前面也最多 8 张。没人调用 `step` 时，全都停着。
+- **和 `ffmpeg` 命令不一样的有两处**：输入是 MP4 时，它的格式标记（`major_brand`）不会抄进 Matroska 文件；从 MPEG-TS 里截取的声音每个采样都准确，而命令偶尔会差 1。逐字节比较整个文件用的是 FFmpeg 7.1；6.1、8.0、9.1 比的是每个包和每个时间，也都相同，只有 9.1 的命令把 FLAC 切得更短。
+- 浏览器里没有这个功能。
 
 ### 不重新编码的复制（`Remuxer`、`remux`）
 

@@ -633,6 +633,41 @@ int32_t pion_ffmpeg_remux_stream(int64_t h, int32_t index);
 // Ends a step that runs on another thread at its next packet. Removes the temporary file unless complete.
 int32_t pion_ffmpeg_remux_close(int64_t h);
 
+// ---------------------------------------------------------------------------------------------
+// From files to files, decoded, filtered and encoded (pion_ffmpeg_transcode.h; not under Emscripten)
+// ---------------------------------------------------------------------------------------------
+
+// One is made up of its outputs, its inputs and its graph, then started. Whatever is refused on the way, it takes nothing
+// more and has to be closed. `threads` are those of each decoder and of the graph, 0 = as many as FFmpeg likes.
+int64_t pion_ffmpeg_transcode_open(int32_t threads);
+// The next input, as `remux_add` takes one, but its start and end are kept to the picture and the sample. `input`: as for
+// `reader_open_with`.
+int32_t pion_ffmpeg_transcode_input(int64_t h, const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
+                                    int64_t start_us, int64_t end_us, const char *input, int64_t input_len);
+// The next output: a file, an outlet, or with WCFG_PASS 1 neither. `names`, `cfg` and the description (`text` to
+// `cover_len`) are the writer's, with these differences: a size, rate or channel count of 0 is the input's, one track
+// stands for all sound that has none of its own, and what tells of the caller's samples (DEEP, TRANSFER, the light, FLOAT)
+// must be 0. `maps`: a filter for its pictures, one for its sound (either may be empty), then the streams it gets, each
+// with its NUL: `[name]` of the graph, or `0:v`, `0:a:1`, `0:2`, with `?` behind it when it need not be there. None: all
+// that the graph gives, and the best stream of each kind that it does not. Tags and chapters are those of the inputs where
+// the description has none, unless `flags` has OUTPUT_UNTAGGED; a tag without a value is left out. `extras` and the outlet are taken over,
+// whatever it answers.
+#define PION_FFMPEG_OUTPUT_UNTAGGED 1
+int32_t pion_ffmpeg_transcode_output(void *extras, int64_t h, const char *path, int64_t path_len, int64_t outlet, const char *names,
+                                     int64_t names_len, const int64_t *cfg, const char *maps, int64_t maps_len, const char *text,
+                                     int64_t text_len, const int64_t *cells, const uint8_t *cover, int64_t cover_len, int32_t flags);
+// `names`: the graph (may be empty) and `n_files` files it may read, each with its NUL. Refuses what cannot be before
+// anything is written.
+int32_t pion_ffmpeg_transcode_start(int64_t h, const char *names, int64_t names_len, int32_t n_files);
+// Works for about `budget_ms`, answers as `remux_step`, but AVERROR_INVALIDDATA is not the end: a decoder could make
+// nothing of a piece of an input, and the next step goes on behind it. info[3]: done and estimated whole duration (us) of the first
+// output, bytes written to all of them.
+int32_t pion_ffmpeg_transcode_step(int64_t h, int32_t budget_ms, int64_t *info);
+// The outputs end with what is encoded by now: the next step finishes them. From any thread.
+int32_t pion_ffmpeg_transcode_stop(int64_t h);
+// Ends a step that runs on another thread at its next frame. Removes the temporary files unless complete.
+int32_t pion_ffmpeg_transcode_close(int64_t h);
+
 // Times (us) of the keyframes of the best video stream shown in [from_us, to_us), ascending, in `*out`
 // (free it with pion_ffmpeg_free; NULL for none). `to_us` = UNKNOWN is the end, any other must be above `from_us`. Returns how many.
 // `before` != 0: only the last one shown by `from_us`, or the first of all when none is.

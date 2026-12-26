@@ -29,6 +29,26 @@ pub fn basics() -> Result[Unit, ffmpeg::FfmpegError] {
   Ok(())
 }
 
+/// Films from films.
+pub fn steps(world : World) -> Result[Unit, ffmpeg::FfmpegError] {
+  let small = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width=640), bit_rate: 800000L }
+  let outputs = [
+    ffmpeg::output("full.mp4", map=["[v]", "0:a"]),
+    ffmpeg::output("small.mp4", map=["0:v"], config=ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(small) }),
+  ]
+  let marked = "[0:v][1:v]overlay=x=W-w-32:y=32[v]"
+  let t = ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4"), ffmpeg::clip("logo.png")], outputs, graph=marked)?
+  while true {
+    let p = t.step()? // `t.close()`, on any thread, cancels it
+    if p.done {
+      break
+    }
+    io_println(world, "\{p.copied_us / 1000000L} of \{p.total_us / 1000000L} s")
+  }
+  t.close()?
+  Ok(())
+}
+
 /// A file in memory.
 pub fn in_memory(rgba : Bytes) -> Result[Bytes, ffmpeg::FfmpegError] {
   let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(ffmpeg::video_config(320, 180, 10)), format: "gif" }

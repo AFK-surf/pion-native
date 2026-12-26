@@ -1590,11 +1590,13 @@ pub struct AudioConfig {
   pub tags : Array[(String, String)]
 }
 
-pub fn video_config(width : Int, height : Int, fps : Int) -> VideoConfig {
+/// For `Transcoder` 0, or nothing, is what the input has; a `Writer` has to be told all three.
+pub fn video_config(width : Int = 0, height : Int = 0, fps : Int = 0) -> VideoConfig {
   VideoConfig::{ width, height, fps_num: fps, fps_den: 1, variable_rate: false, encoder: "", pixels: Pixels::Rgba8, transfer: Transfer::Sdr, light: None, pixel_format: "", bit_rate: 0L, measured: "", options: [], tags: [] }
 }
 
-pub fn audio_config(sample_rate : Int, channels : Int) -> AudioConfig {
+/// For `Transcoder` 0, or nothing, is what the input has; a `Writer` has to be told both.
+pub fn audio_config(sample_rate : Int = 0, channels : Int = 0) -> AudioConfig {
   AudioConfig::{ sample_rate, channels, sample_format: SampleFormat::I16, encoder: "", bit_rate: 0L, options: [], tags: [] }
 }
 
@@ -1856,24 +1858,18 @@ fn push_light(values : Array[Int64], light : Option[Light]) -> Unit {
   values.push(s.min.to_int64())
 }
 
-fn start_writer(
-  file : Option[String],
-  config : WriterConfig,
-  measures : Bool,
-  network : Option[Network],
-  outlet : Option[Outlet],
-) -> Result[Writer, FfmpegError] {
-  let path = file.unwrap_or("")
+// Names and cells of a configuration as the bridge takes them; `None` where something in it cannot be said.
+fn config_cells(config : WriterConfig, measures : Bool) -> Option[(Array[String], Array[Int64])] {
   let v = match config.video {
     Some(c) => c
-    None => video_config(0, 0, 0)
+    None => video_config()
   }
   if !v.measured.is_empty() && v.encoder.is_empty() {
-    return Err(FfmpegError::BadArg)
+    return None
   }
   let options = match (option_lines(config.options), option_lines(v.options)) {
     (Some(of_file), Some(of_video)) => (of_file, of_video)
-    _ => return Err(FfmpegError::BadArg)
+    _ => return None
   }
   let (file_options, video_options) = options
   let names = [config.format, file_options, v.encoder, v.pixel_format, video_options]
@@ -1903,7 +1899,7 @@ fn start_writer(
     names.push(v.measured)
   }
   if !push_tags(names, v.tags) {
-    return Err(FfmpegError::BadArg)
+    return None
   }
   for a in config.audio {
     match option_lines(a.options) {
@@ -1911,10 +1907,10 @@ fn start_writer(
         names.push(a.encoder)
         names.push(s)
       }
-      None => return Err(FfmpegError::BadArg)
+      None => return None
     }
     if !push_tags(names, a.tags) {
-      return Err(FfmpegError::BadArg)
+      return None
     }
     values.push(a.sample_rate.to_int64())
     values.push(a.channels.to_int64())
@@ -1925,7 +1921,7 @@ fn start_writer(
   for s in config.subtitles {
     names.push(s.encoder)
     if !push_tags(names, s.tags) {
-      return Err(FfmpegError::BadArg)
+      return None
     }
     values.push(s.tags.length().to_int64())
     values.push(s.cues.length().to_int64())
@@ -1935,6 +1931,21 @@ fn start_writer(
       values.push(c.start_us)
       values.push(c.end_us)
     }
+  }
+  Some((names, values))
+}
+
+fn start_writer(
+  file : Option[String],
+  config : WriterConfig,
+  measures : Bool,
+  network : Option[Network],
+  outlet : Option[Outlet],
+) -> Result[Writer, FfmpegError] {
+  let path = file.unwrap_or("")
+  let (names, values) = match config_cells(config, measures) {
+    Some(both) => both
+    None => return Err(FfmpegError::BadArg)
   }
   let (net, timeout_ms, cancel) = match network {
     Some(n) => (n.text()?, n.timeout_ms, n.cancel_handle())

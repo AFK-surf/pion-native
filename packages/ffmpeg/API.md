@@ -78,6 +78,11 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `PacketReader`: [`open`](#packetreaderopen), [`info`](#packetreaderinfo), [`clock_us`](#packetreaderclock_us), [`codec_data`](#packetreadercodec_data), [`packets_read`](#packetreaderpackets_read), [`next`](#packetreadernext), [`close`](#packetreaderclose)
   - `FrameReader`: [`open`](#framereaderopen), [`info`](#framereaderinfo), [`clock_us`](#framereaderclock_us), [`packets_read`](#framereaderpackets_read), [`frames_read`](#framereaderframes_read), [`next`](#framereadernext), [`close`](#framereaderclose)
 
+- **[From films to films](#from-films-to-films)**
+  - Types: [`Output`](#output), [`Transcoder`](#transcoder)
+  - Functions: [`output`](#output-1), [`transcode`](#transcode), [`measure`](#measure)
+  - `Transcoder`: [`open`](#transcoderopen), [`measure`](#transcodermeasure), [`step`](#transcoderstep), [`stop`](#transcoderstop), [`close`](#transcoderclose), [`run`](#transcoderrun)
+
 - **[live](#live)**
   - Types: [`CopyTo`](#copyto)
   - `Remuxer`: [`create_outlet`](#remuxercreate_outlet), [`open_url`](#remuxeropen_url), [`stop`](#remuxerstop)
@@ -1556,14 +1561,18 @@ How to encode one track of sound. Make one with `audio_config`.
 ### `video_config`
 
 ```pion
-pub fn video_config(width : Int, height : Int, fps : Int) -> VideoConfig
+pub fn video_config(width : Int = 0, height : Int = 0, fps : Int = 0) -> VideoConfig
 ```
+
+For `Transcoder` 0, or nothing, is what the input has; a `Writer` has to be told all three.
 
 ### `audio_config`
 
 ```pion
-pub fn audio_config(sample_rate : Int, channels : Int) -> AudioConfig
+pub fn audio_config(sample_rate : Int = 0, channels : Int = 0) -> AudioConfig
 ```
+
+For `Transcoder` 0, or nothing, is what the input has; a `Writer` has to be told both.
 
 ### `Writer`
 
@@ -2873,6 +2882,170 @@ pub fn FrameReader::next(self : FrameReader) -> Result[Option[FrameInfo], Ffmpeg
 ```pion
 pub fn FrameReader::close(self : FrameReader) -> Result[Unit, FfmpegError]
 ```
+
+## From films to films
+
+### `Output`
+
+```pion
+pub struct Output {
+  pub to : CopyTo
+  /// As for a `Writer`, but nothing has to be said: `writer_config()` alone gives what `ffmpeg -i in out` does. A size,
+  /// rate or number of channels of 0 is that of the input, and with only one of width and height the picture keeps its
+  /// shape. The depth of colour, HDR, uneven times and the layout of the channels stay as they are wherever the encoder
+  /// takes them. One `AudioConfig` stands for all tracks that have none of their own. A setting for a stream that the output
+  /// has not is `NoStream`.
+  ///
+  /// What tells a `Writer` about the program's pictures and samples is `BadArg` here, since the input says it: `pixels`,
+  /// `transfer`, `light` and `sample_format`.
+  pub config : WriterConfig
+  /// Which streams it gets, in this order: `"[name]"` of the graph, or `"0:v"` (all video of the first input), `"0:a:1"`
+  /// (its second sound), `"1:2"` (`StreamInfo.index` 2 of the second input). With `?` behind it, it need not be there. Empty:
+  /// all that the graph gives if this is the only output, and of each kind that it does not give the best stream of all
+  /// inputs, where the container has that kind.
+  pub map : Array[String]
+  /// A filter for the pictures of the inputs that `map` names, such as `"scale=-2:720"`, and one for their sound, such as
+  /// `"loudnorm"`: one way in, one way out. What comes from the graph is filtered there: `BadArg` for an output that
+  /// gets some of that kind from it.
+  pub filter : String
+  pub audio_filter : String
+  /// `true`: tags and chapters of the first input, where `config.metadata` has none of the same name (`("comment", "")`
+  /// takes one away). `false`: only those of `config.metadata`, so no `location` of a phone either.
+  pub keep_metadata : Bool
+}
+```
+
+One of the files that a `Transcoder` makes. Make one with `output`.
+
+### `output`
+
+```pion
+pub fn output(
+  path : String,
+  map : Array[String] = [],
+  filter : String = "",
+  audio_filter : String = "",
+  config : WriterConfig = writer_config(),
+) -> Output
+```
+
+The file at `path`.
+
+### `Transcoder`
+
+```pion
+pub val struct Transcoder
+```
+
+New films made from others. Copies share one native transcoder. It works on two threads of its own beside those of the decoders and encoders, and only a little ahead: when nobody calls `step`, everything stands still.
+
+### `Transcoder::open`
+
+```pion
+pub fn Transcoder::open(
+  inputs : Array[Clip],
+  outputs : Array[Output],
+  graph : String = "",
+  files : Array[String] = [],
+  threads : Int = 0,
+) -> Result[Transcoder, FfmpegError]
+```
+
+Prepares `outputs` from `inputs`; `step` does the work. This is the `ffmpeg` command: each clip is an `-i`, `graph` its `-filter_complex`, and with the same settings the streams come out the same.
+
+The graph names what it takes `[0:v]`, `[1:a:0]` and so on, and what it gives as it likes: each of its outputs has to go into exactly one file, by its name in `Output.map`. Clips are joined by its `concat`: `"[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1"`. The rules for filters and `files` are those of `Filter::open`.
+
+A clip starts and ends at the very picture and sample here, whatever its keyframes. `Clip.hide_before_start` is `BadArg`. Pictures are turned upright; pixels that are not square stay so, and the file says it. A stream that changes its size on the way is scaled to what it began with.
+
+Without a `bit_rate` or an option for the quality the encoder's own default counts. Where that is one fixed small number (`mpeg4`, the encoders of graphics cards), the pictures get a rate that goes with their size and number instead.
+
+Everything that can be refused is refused here, before any file is made. Each output goes to a temporary file beside its path; once all are complete they take their places, so an output may replace an input. Subtitles, covers and attachments of the inputs are left out. Two outputs with one path are `BadArg`, and so are formats of many files (`hls`, `dash`).
+
+`threads` is for the graph and for each decoder; `WriterConfig.threads` for the encoders and `Output.filter`.
+
+### `Transcoder::measure`
+
+```pion
+pub fn Transcoder::measure(
+  inputs : Array[Clip],
+  stats : String,
+  video : VideoConfig,
+  map : String = "",
+  filter : String = "",
+  graph : String = "",
+  files : Array[String] = [],
+  threads : Int = 0,
+) -> Result[Transcoder, FfmpegError]
+```
+
+The first of two passes, as `Writer::measure`: finds out how hard the pictures are to encode and writes that to the file `stats`. Then encode the same inputs with the same `video`, but `measured: stats`. `map` names the one stream of pictures if it is not the best one. Like a film, the statistics take the place of `stats` only once they are whole.
+
+### `Transcoder::step`
+
+```pion
+pub fn Transcoder::step(self : Transcoder, budget_ms : Int = 50) -> Result[CopyProgress, FfmpegError]
+```
+
+Works for about `budget_ms` and says how far it is: `copied_us` of the first output, `bytes_written` of all. The last step finishes the files, with `index_first` longer than its budget. Call it until `done`, then `close`. A full disk ends all outputs, and leaves no file. `InvalidData` says that a piece of an input is damaged: `close`, or go on calling it for a film without that piece, which is what the `ffmpeg` command makes. Damage that FFmpeg's decoders hide, and a file that ends too early, are no error, as with a `Reader`: see whether `copied_us` comes to `total_us`. Several damaged pieces close together may be told as one. `COPY_EMPTY` when nothing came for one of the outputs, for instance since its filter took all away: then no output is kept. While an outlet is full it waits, as `Remuxer::step`.
+
+### `Transcoder::stop`
+
+```pion
+pub fn Transcoder::stop(self : Transcoder) -> Result[Unit, FfmpegError]
+```
+
+Ends the outputs with what is encoded by now, from any thread: the next step finishes them. `COPY_EMPTY` from it when one has no picture or sound yet.
+
+### `Transcoder::close`
+
+```pion
+pub fn Transcoder::close(self : Transcoder) -> Result[Unit, FfmpegError]
+```
+
+Closes the transcoder; later calls on any copy return `Err(BadHandle)`. Before `done` this cancels, from any thread, and removes the temporary files.
+
+### `Transcoder::run`
+
+```pion
+pub fn Transcoder::run(self : Transcoder) -> Result[Unit, FfmpegError]
+```
+
+All that is left: steps until `done`, then closes it, also after an error, damage too. For whoever needs no progress; `close` on another thread cancels it.
+
+### `transcode`
+
+```pion
+pub fn transcode(
+  from : String,
+  to : String,
+  filter : String = "",
+  audio_filter : String = "",
+  video : Option[VideoConfig] = None,
+  audio : Option[AudioConfig] = None,
+  map : Array[String] = [],
+  start_us : Int64 = 0L,
+  end_us : Option[Int64] = None,
+  files : Array[String] = [],
+) -> Result[Unit, FfmpegError]
+```
+
+Makes the film `to` from the film `from`: `transcode("in.mov", "out.mp4")` is `ffmpeg -i in.mov out.mp4`. The parameters are those of `Clip`, `Output` and `WriterConfig`; for more than one input or output, progress and a way to cancel take a `Transcoder`, whose description holds here too.
+
+### `measure`
+
+```pion
+pub fn measure(
+  from : String,
+  stats : String,
+  video : VideoConfig,
+  filter : String = "",
+  start_us : Int64 = 0L,
+  end_us : Option[Int64] = None,
+  files : Array[String] = [],
+) -> Result[Unit, FfmpegError]
+```
+
+`Transcoder::measure` from beginning to end, for one film: before `transcode` with the same parameters and `VideoConfig.measured`.
 
 ## live
 

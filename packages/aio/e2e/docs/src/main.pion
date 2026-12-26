@@ -41,7 +41,7 @@ fn packages() -> Array[Package] {
     },
     Package::{
       name: "ffmpeg",
-      files: [("ffmpeg.pion", "FFmpeg"), ("input.pion", "Saying what an input is"), ("bsf.pion", "Changing packets while copying"), ("command.pion", "Changing a filter while it runs"), ("subs.pion", "Subtitles that are pictures"), ("captions.pion", "Closed captions"), ("outlet.pion", "Output while it is made"), ("streams.pion", "Marks, attachments and timecode"), ("packets.pion", "Packets and frames")],
+      files: [("ffmpeg.pion", "FFmpeg"), ("input.pion", "Saying what an input is"), ("bsf.pion", "Changing packets while copying"), ("command.pion", "Changing a filter while it runs"), ("subs.pion", "Subtitles that are pictures"), ("captions.pion", "Closed captions"), ("outlet.pion", "Output while it is made"), ("streams.pion", "Marks, attachments and timecode"), ("packets.pion", "Packets and frames"), ("transcode.pion", "From films to films")],
       titles: [
         ("Reader", "Reading: files, bytes, feeds and parts"),
         ("Writer", "Writing: files, tags, subtitles and pictures"),
@@ -68,7 +68,7 @@ fn packages() -> Array[Package] {
         ("Other", "Everything else, as a number: one of the [constants below](#codes-in-ffmpegerrorother), or FFmpeg's own code (`AVERROR`)"),
       ],
       has_contents: true,
-      compiled: ["e2e/docs/src/main.pion", "e2e/docs/src/snippets.pion"],
+      compiled: ["e2e/docs/src/main.pion", "e2e/docs/src/snippets.pion", "e2e/docs/src/each.pion"],
       folders: ["web/"],
     },
     Package::{

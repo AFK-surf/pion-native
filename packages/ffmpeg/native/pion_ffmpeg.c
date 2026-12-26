@@ -4711,6 +4711,28 @@ static int32_t lost_in(reader_t *r, int rc) {
     return r->lost;
 }
 
+// What an encoder of sound put before the beginning is no sound of the film. FFmpeg's Matroska demuxer tells the decoder to
+// leave it out only when the file is read for the first time, not after going back to its beginning.
+static int say_delay(const reader_t *r, AVPacket *pkt) {
+    const AVStream *st = r->fmt->streams[pkt->stream_index];
+    int samples = st->codecpar->initial_padding, rate = st->codecpar->sample_rate;
+    if (samples <= 0 || rate <= 0 || pkt->pts == AV_NOPTS_VALUE || av_packet_get_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, NULL) != NULL) {
+        return 0;
+    }
+    int64_t before = r->start_us - near_us(pkt->pts, st->time_base);
+    int64_t off = before - av_rescale(samples, 1000000, rate);
+    if (before <= 0 || FFABS(off) > near_us(1, st->time_base) + 1) { // times are rounded to those of the container
+        return 0;
+    }
+    uint8_t *skip = av_packet_new_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, 10);
+    if (skip == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    memset(skip, 0, 10);
+    AV_WL32(skip, (uint32_t)samples);
+    return 0;
+}
+
 static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
     if (r->video.index < 0 && r->audio[0].index < 0) {
         return PION_FFMPEG_E_NO_STREAM;
@@ -4785,7 +4807,8 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             kept = r->fetched != NULL ? keep(r, r->pkt, r->video_sent + 1) : 0;
             rc = send_video(r, r->pkt, ++r->video_sent);
         } else {
-            rc = d == NULL ? 0 : avcodec_send_packet(d->ctx, r->pkt);
+            rc = d == NULL ? 0 : say_delay(r, r->pkt);
+            rc = d == NULL || rc < 0 ? rc : avcodec_send_packet(d->ctx, r->pkt);
         }
         av_packet_unref(r->pkt);
         if (d == &r->video && FAILS_AT_PACKET(r)) {

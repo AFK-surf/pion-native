@@ -38,6 +38,88 @@ fn assert_true(b : Bool) -> Unit {
   }
 }
 
+fn assert_msg(b : Bool, msg : String) -> Unit {
+  if !b {
+    panic("assertion failed: \{msg}")
+  }
+}
+
+fn wait_sink_ready(
+  p : Player,
+  sink : FakeAudioOut,
+  min_buffered_us : Int64,
+  timeout_ms : Int,
+  what : String,
+) -> Unit {
+  let deadline = mono_us() + timeout_ms.to_int64() * 1000L
+  while mono_us() < deadline {
+    let st = p.state()
+    if st.status == PlaybackStatus::Ended {
+      return
+    }
+    if st.status == PlaybackStatus::Playing {
+      let (aeof, sr) = p.core.with_lock(fn(c) { (c.audio_eof, c.sample_rate.max(1)) })
+      if aeof {
+        return
+      }
+      let clk = ok_str(sink.clock(), "\{what} clock")
+      let min_frames = (min_buffered_us * sr.to_int64() + 999999L) / 1000000L
+      if clk.written_frames - clk.position_frames >= min_frames {
+        return
+      }
+    }
+    let _ = p.picture()
+    unsafe { pion_ffmpeg_player_sleep_ms(1) }
+  }
+  let st = p.state()
+  let clk = ok_str(sink.clock(), "\{what} clock on timeout")
+  panic(
+    "\{what}: timed out after \{timeout_ms}ms waiting for Playing + \{min_buffered_us}us buffered (status=\{status_name(st.status)}, pos_us=\{st.position_us}, buffered_us=\{st.buffered_us}, written=\{clk.written_frames}, pos_frames=\{clk.position_frames})",
+  )
+}
+
+fn advance_step_wait_due_frame(
+  p : Player,
+  sink : FakeAudioOut,
+  step_us : Int64,
+  frame_period_us : Int64,
+  last_shown_pts_us : Int64,
+  timeout_ms : Int,
+  what : String,
+) -> Option[ffmpeg::VideoFrame] {
+  wait_sink_ready(p, sink, step_us, timeout_ms, what)
+  sink.advance_us(step_us)
+  let pos_us = p.state().position_us
+  if pos_us < last_shown_pts_us + frame_period_us {
+    match p.picture() {
+      PictureResult::New(f) => return Some(f)
+      _ => return None
+    }
+  }
+  let deadline = mono_us() + timeout_ms.to_int64() * 1000L
+  while mono_us() < deadline {
+    match p.picture() {
+      PictureResult::New(f) => return Some(f)
+      _ => {
+        if p.state().status == PlaybackStatus::Ended {
+          return None
+        }
+        let head_in_future = p.core.with_lock(fn(c) {
+          c.video_eof || (!c.video_q.is_empty() && c.video_q[0].pts_us > pos_us)
+        })
+        if head_in_future {
+          return None
+        }
+        unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      }
+    }
+  }
+  let st = p.state()
+  panic(
+    "\{what}: timed out after \{timeout_ms}ms waiting for due frame at pos_us=\{pos_us} (last_shown_pts_us=\{last_shown_pts_us}, frame_period_us=\{frame_period_us}, status=\{status_name(st.status)}, dropped=\{st.dropped_frames})",
+  )
+}
+
 fn assert_eq[T : Eq](a : T, b : T, what : String = "") -> Unit {
   if a != b {
     if what.length() > 0 {
@@ -245,9 +327,11 @@ test "virtual clock A/V playback, pause/resume, device loss, and EOF hold" {
   assert_status(p.state(), PlaybackStatus::Paused, "p status")
 
   // First frame appears even while paused.
-  let f0 = wait_first_picture(p, 2000)
-  assert_true(f0 is Some(_))
-  assert_eq(p.picture() is PictureResult::Unchanged, true)
+  let f0 = match wait_first_picture(p, 2000) {
+    Some(f) => f
+    None => panic("virtual clock A/V: wait_first_picture timed out after 2000ms")
+  }
+  assert_eq(p.picture() is PictureResult::Unchanged, true, "second picture while paused")
 
   // Start playback and wait for initial A/V prebuffer so status leaves any transient Buffering.
   ok_pl(p.play(), "play")
@@ -255,41 +339,45 @@ test "virtual clock A/V playback, pause/resume, device loss, and EOF hold" {
 
   let mut shown = 1
   let mut max_drift_us = 0L
+  let mut last_pts_us = f0.pts_us
   for step in 0..<25 {
-    sink.advance_us(20000L)
-    // Give background threads a tiny moment to keep queues fed.
-    if step % 5 == 0 {
-      unsafe { pion_ffmpeg_player_sleep_ms(5) }
-    }
-    match p.picture() {
-      PictureResult::New(f) => {
+    match advance_step_wait_due_frame(p, sink, 20000L, 40000L, last_pts_us, 2000, "virtual clock A/V step \{step}") {
+      Some(f) => {
         shown = shown + 1
+        last_pts_us = f.pts_us
         let drift = (p.state().position_us - f.pts_us).abs()
         if drift > max_drift_us {
           max_drift_us = drift
         }
       }
-      _ => ()
+      None => ()
     }
   }
-  assert_true(shown >= 5)
-  assert_true(max_drift_us <= 45000L)
+  let st_after = p.state()
+  assert_msg(
+    shown >= 5,
+    "virtual clock A/V: shown=\{shown} < 5 (max_drift_us=\{max_drift_us}, pos_us=\{st_after.position_us}, status=\{status_name(st_after.status)}, dropped=\{st_after.dropped_frames})",
+  )
+  assert_msg(
+    max_drift_us <= 45000L,
+    "virtual clock A/V: max_drift_us=\{max_drift_us} > 45000 (shown=\{shown}, pos_us=\{st_after.position_us}, status=\{status_name(st_after.status)}, dropped=\{st_after.dropped_frames})",
+  )
 
   // Pause: clock stops advancing, audio stops immediately.
   ok_pl(p.pause(), "pause")
   let pos_paused = p.state().position_us
   sink.advance_us(500000L)
-  assert_eq(p.state().position_us, pos_paused)
-  assert_eq(p.picture() is PictureResult::Unchanged, true)
+  assert_eq_i64(p.state().position_us, pos_paused, "position_us frozen while paused")
+  assert_eq(p.picture() is PictureResult::Unchanged, true, "picture Unchanged while paused")
 
   // Simulate audio device disappearance while paused, then resume: video keeps advancing!
   sink.set_no_device(true)
-  assert_eq(p.state().no_audio_device, true)
+  assert_eq(p.state().no_audio_device, true, "no_audio_device after set_no_device")
   ok_pl(p.play(), "resume")
   advance_until_ended(p, sink, 20000L, 2500000L, 60000, "virtual clock A/V EOF after device loss")
-  assert_eq(p.picture() is PictureResult::Unchanged, true)
+  assert_eq(p.picture() is PictureResult::Unchanged, true, "picture Unchanged at EOF")
   p.close()
-  assert_true(wait_workers_zero(2000))
+  assert_msg(wait_workers_zero(2000), "virtual clock A/V: live_workers=\{live_workers()} != 0 after close")
 }
 
 test "rate change 1x -> 1.5x -> 1x keeps clock accurate within 40ms" {
@@ -297,40 +385,54 @@ test "rate change 1x -> 1.5x -> 1x keeps clock accurate within 40ms" {
   let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
   let opts = PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }
   let p = ok_pl(Player::open_bytes(media, opts), "Player::open_bytes")
-  assert_true(wait_first_picture(p, 2000) is Some(_))
+  let f0 = match wait_first_picture(p, 2000) {
+    Some(f) => f
+    None => panic("rate change: wait_first_picture timed out after 2000ms")
+  }
   ok_pl(p.play(), "play")
+  assert_status(wait_status(p, PlaybackStatus::Playing, 2000), PlaybackStatus::Playing, "rate change initial play")
 
   // Play 0.5s at 1.0x.
-  for _ in 0..<25 {
-    sink.advance_us(20000L)
-    unsafe { pion_ffmpeg_player_sleep_ms(2) }
-    let _ = p.picture()
+  let mut last_pts = f0.pts_us
+  for step in 0..<25 {
+    if let Some(f) = advance_step_wait_due_frame(p, sink, 20000L, 40000L, last_pts, 2000, "rate 1.0x step \{step}") {
+      last_pts = f.pts_us
+    }
   }
   let pos1 = p.state().position_us
-  assert_true((pos1 - 500000L).abs() <= 40000L)
+  assert_msg(
+    (pos1 - 500000L).abs() <= 40000L,
+    "rate 1.0x: pos1=\{pos1}us outside 500000 +/- 40000us (diff=\{(pos1 - 500000L).abs()}us)",
+  )
 
   // Switch to 1.5x and play 0.6s of real time (= 0.9s of media time).
   ok_pl(p.set_rate(1.5f), "set_rate 1.5")
-  for _ in 0..<30 {
-    sink.advance_us(20000L)
-    unsafe { pion_ffmpeg_player_sleep_ms(3) }
-    let _ = p.picture()
+  for step in 0..<30 {
+    if let Some(f) = advance_step_wait_due_frame(p, sink, 20000L, 40000L, last_pts, 2000, "rate 1.5x step \{step}") {
+      last_pts = f.pts_us
+    }
   }
   let pos2 = p.state().position_us
   // Expected: ~1.4s (allowing atempo priming + ring buffer transition <= 80ms, tighter after settling).
-  assert_true(pos2 > pos1 + 700000L)
+  assert_msg(
+    pos2 > pos1 + 700000L,
+    "rate 1.5x: pos2=\{pos2}us <= pos1(\{pos1}us) + 700000us (delta=\{pos2 - pos1}us)",
+  )
 
   // Switch back to 1.0x and play 0.5s.
   ok_pl(p.set_rate(1.0f), "set_rate 1.0")
-  for _ in 0..<25 {
-    sink.advance_us(20000L)
-    unsafe { pion_ffmpeg_player_sleep_ms(3) }
-    let _ = p.picture()
+  for step in 0..<25 {
+    if let Some(f) = advance_step_wait_due_frame(p, sink, 20000L, 40000L, last_pts, 2000, "rate 1.0x back step \{step}") {
+      last_pts = f.pts_us
+    }
   }
   let pos3 = p.state().position_us
-  assert_true(pos3 > pos2 + 400000L)
+  assert_msg(
+    pos3 > pos2 + 400000L,
+    "rate 1.0x back: pos3=\{pos3}us <= pos2(\{pos2}us) + 400000us (delta=\{pos3 - pos2}us)",
+  )
   p.close()
-  assert_true(wait_workers_zero(2000))
+  assert_msg(wait_workers_zero(2000), "rate change: live_workers=\{live_workers()} != 0 after close")
 }
 
 test "coalesced rapid seeks land accurately on final target" {
@@ -626,25 +728,31 @@ test "volume control, multi-audio track switch, and subtitles" {
   ok_pl(p.select_subtitles(Some(3)), "select_subtitles 3")
   assert_eq(p.state().subtitle_track, Some(3))
 
-  // Advance to ~0.6s -> subtitle "Hello world" (0.2s..1.2s) is active.
+  // Advance to ~0.4s..0.6s -> subtitle "Hello world" (0.2s..1.2s) is active.
   ok_pl(p.play(), "play")
-  for _ in 0..<40 {
-    sink.advance_us(20000L)
-    unsafe { pion_ffmpeg_player_sleep_ms(3) }
-    let _ = p.picture()
+  assert_status(wait_status(p, PlaybackStatus::Playing, 2000), PlaybackStatus::Playing, "subtitle test play")
+  for step in 0..<40 {
     if p.state().position_us >= 400000L {
       break
     }
+    wait_sink_ready(p, sink, 20000L, 2000, "subtitle advance step \{step}")
+    sink.advance_us(20000L)
+    let _ = p.picture()
   }
+  assert_msg(
+    p.state().position_us >= 400000L,
+    "subtitle test: position_us=\{p.state().position_us}us < 400000us",
+  )
   let mut cue : Option[ffmpeg::Cue] = None
-  for _ in 0..<100 {
+  let dl_cue = mono_us() + 2000000L
+  while mono_us() < dl_cue {
     cue = p.subtitle()
     if cue is Some(_) {
       break
     }
     unsafe { pion_ffmpeg_player_sleep_ms(5) }
   }
-  assert_true(cue is Some(_))
+  assert_msg(cue is Some(_), "subtitle test: expected cue at pos_us=\{p.state().position_us}, got None")
   if let Some(c) = cue {
     assert_eq(c.text, "Hello world")
   }
@@ -778,21 +886,60 @@ test "real audio_out::AudioOut::open_fake integration: play, seek, volume, pause
   }
   let opts = PlayerOptions::{ ..player_options(), audio_out: Some(ao) }
   let p = ok_pl(Player::open_bytes(media, opts), "open_bytes with audio_out fake")
-  assert_true(wait_first_picture(p, 2000) is Some(_))
+  let f0 = match wait_first_picture(p, 2000) {
+    Some(f) => f
+    None => panic("audio_out open_fake: wait_first_picture timed out after 2000ms")
+  }
   ok_pl(p.set_volume(0.75f), "set_volume")
   ok_pl(p.play(), "play")
+  assert_status(wait_status(p, PlaybackStatus::Playing, 2000), PlaybackStatus::Playing, "audio_out open_fake play")
 
   // Advance 0.5s through the real audio_out C ring buffer + clock (50 steps of 480 frames = 10ms each).
   let mut shown = 1
-  for _ in 0..<50 {
-    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+  let mut last_pts = f0.pts_us
+  for step in 0..<50 {
+    let dl_ao = mono_us() + 2000000L
+    while mono_us() < dl_ao {
+      let st = p.state()
+      if st.status == PlaybackStatus::Playing && st.buffered_us >= 15000L {
+        break
+      }
+      let _ = p.picture()
+      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+    }
     let _ = ao.fake_advance(480)
-    if p.picture() is PictureResult::New(_) {
+    let pos_us = p.state().position_us
+    if pos_us >= last_pts + 50000L {
+      let dl_f = mono_us() + 2000000L
+      let mut got_frame = false
+      let mut head_in_future = false
+      while mono_us() < dl_f {
+        if let PictureResult::New(f) = p.picture() {
+          shown = shown + 1
+          last_pts = f.pts_us
+          got_frame = true
+          break
+        }
+        head_in_future = p.core.with_lock(fn(c) {
+          c.video_eof || (!c.video_q.is_empty() && c.video_q[0].pts_us > pos_us)
+        })
+        if head_in_future {
+          break
+        }
+        unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      }
+      assert_msg(
+        got_frame || head_in_future,
+        "audio_out open_fake step \{step}: timed out waiting for due frame at pos_us=\{pos_us} (last_pts=\{last_pts}, shown=\{shown})",
+      )
+    } else if let PictureResult::New(f) = p.picture() {
       shown = shown + 1
+      last_pts = f.pts_us
     }
   }
-  assert_true(shown >= 4)
-  assert_true(p.state().position_us >= 300000L)
+  let pos_ao = p.state().position_us
+  assert_msg(shown >= 4, "audio_out open_fake: shown=\{shown} < 4 (pos_us=\{pos_ao})")
+  assert_msg(pos_ao >= 300000L, "audio_out open_fake: pos_us=\{pos_ao} < 300000 (shown=\{shown})")
 
   // Seek to 1.2s and advance until audio_out flushes and lands past 1.0s.
   ok_pl(p.seek(1200000L), "seek 1.2s")
@@ -1252,15 +1399,16 @@ test "seek flushes stale audio, set_volume reaches sink, and audio switch seeks 
   // 1. set_volume must propagate to the audio sink (not just update PlayerState.volume).
   ok_pl(p.set_volume(0.25f), "set_volume 0.25")
   ok_pl(p.play(), "play muts")
-  for _ in 0..<15 {
+  assert_status(wait_status(p, PlaybackStatus::Playing, 2000), PlaybackStatus::Playing, "play muts")
+  for step in 0..<15 {
+    wait_sink_ready(p, sink, 20000L, 2000, "volume propagation step \{step}")
     sink.advance_us(20000L)
-    unsafe { pion_ffmpeg_player_sleep_ms(3) }
     let _ = p.picture()
   }
   let recs0 = sink.records()
-  assert_true(recs0.length() > 0)
+  assert_msg(recs0.length() > 0, "volume propagation: sink.records().length() == 0")
   let last0 = recs0[recs0.length() - 1]
-  assert_true((last0.volume - 0.25f).abs() < 0.01f)
+  assert_msg((last0.volume - 0.25f).abs() < 0.01f, "volume propagation: got \{last0.volume}, want 0.25")
 
   // 2. seek() must flush stale audio in the sink.
   let flushes_before = sink.flush_count()
@@ -1374,8 +1522,23 @@ test "picture drops overdue frames and predicts next vsync via position_at" {
   let p = ok_pl(Player::open_bytes(media, opts), "open drop/pred")
   assert_true(wait_first_picture(p, 2000) is Some(_))
   ok_pl(p.play(), "play drop/pred")
-  // Wait for video worker to fill queue (~550ms ahead) and audio worker to push PCM.
-  unsafe { pion_ffmpeg_player_sleep_ms(60) }
+  assert_status(wait_status(p, PlaybackStatus::Playing, 2000), PlaybackStatus::Playing, "play drop/pred")
+  // Wait for video worker to fill queue (~440ms ahead) and audio worker to push >= 500ms PCM.
+  let dl_fill = mono_us() + 2000000L
+  while mono_us() < dl_fill {
+    let vpts = p.core.with_lock(fn(c) { c.video_last_pts_us })
+    let wr_f = ok_str(sink.clock(), "drop/pred clk").written_frames
+    if vpts >= 440000L && wr_f >= 24000L {
+      break
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+  }
+  let vpts_ready = p.core.with_lock(fn(c) { c.video_last_pts_us })
+  let wr_ready = ok_str(sink.clock(), "drop/pred clk ready").written_frames
+  assert_msg(
+    vpts_ready >= 440000L && wr_ready >= 24000L,
+    "drop/pred prefill timed out: video_last_pts_us=\{vpts_ready}, written_frames=\{wr_ready}",
+  )
 
   // 1. Jump clock forward by 240ms in one step -> single picture() must drop overdue frames and jump to ~240ms.
   sink.advance_us(240000L)
@@ -1383,17 +1546,19 @@ test "picture drops overdue frames and predicts next vsync via position_at" {
     PictureResult::New(f) => f
     _ => panic("expected New frame after 240ms jump")
   }
-  assert_true(f_jump.pts_us >= 180000L)
-  assert_true(p.state().dropped_frames >= 3L)
+  assert_msg(f_jump.pts_us >= 180000L, "drop/pred jump: f_jump.pts_us=\{f_jump.pts_us} < 180000")
+  assert_msg(p.state().dropped_frames >= 3L, "drop/pred jump: dropped_frames=\{p.state().dropped_frames} < 3")
 
   // 2. Predict next vsync (+160ms in the future) via at_mono_us without advancing the virtual clock.
-  unsafe { pion_ffmpeg_player_sleep_ms(30) }
   let future_mono = sink.now_us() + 160000L
   let f_pred = match p.picture(at_mono_us = Some(future_mono)) {
     PictureResult::New(f) => f
     _ => panic("expected predicted New frame at +160ms")
   }
-  assert_true(f_pred.pts_us >= f_jump.pts_us + 100000L)
+  assert_msg(
+    f_pred.pts_us >= f_jump.pts_us + 100000L,
+    "drop/pred predict: f_pred.pts_us=\{f_pred.pts_us} < f_jump.pts_us(\{f_jump.pts_us}) + 100000",
+  )
 
   p.close()
   assert_true(wait_workers_zero(2000))
@@ -1497,9 +1662,10 @@ test "seek while playing keeps audio paused until video lands at target" {
   let p = ok_pl(Player::open(path, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }), "open seekplay")
   assert_true(wait_first_picture(p, 2000) is Some(_))
   ok_pl(p.play(), "play")
-  for _ in 0..<10 {
+  assert_status(wait_status(p, PlaybackStatus::Playing, 2000), PlaybackStatus::Playing, "seekplay initial play")
+  for step in 0..<10 {
+    wait_sink_ready(p, sink, 20000L, 2000, "seekplay pre-seek step \{step}")
     sink.advance_us(20000L)
-    unsafe { pion_ffmpeg_player_sleep_ms(2) }
     let _ = p.picture()
   }
   // Seek while playing: advance virtual clock repeatedly while waiting for the seek to land.
@@ -1519,8 +1685,8 @@ test "seek while playing keeps audio paused until video lands at target" {
       }
     }
   }
-  assert_true((landed_pts - 3200000L).abs() <= 100000L)
-  assert_true((landed_pos - 3200000L).abs() <= 40000L)
+  assert_msg((landed_pts - 3200000L).abs() <= 100000L, "seekplay: landed_pts=\{landed_pts} outside 3200000 +/- 100000")
+  assert_msg((landed_pos - 3200000L).abs() <= 40000L, "seekplay: landed_pos=\{landed_pos} outside 3200000 +/- 40000")
   p.close()
   remove_file(path)
   assert_true(wait_workers_zero(2000))
@@ -1962,10 +2128,11 @@ test "real playback audio-content alignment: continuous file, 3s hole, 2s late s
   let p1 = ok_pl(Player::open_bytes(cont, PlayerOptions::{ ..player_options(), audio_sink: Some(s1) }), "open cont")
   assert_true(wait_first_picture(p1, 2000) is Some(_))
   ok_pl(p1.play(), "play cont")
-  for _ in 0..<180 {
+  assert_status(wait_status(p1, PlaybackStatus::Playing, 2000), PlaybackStatus::Playing, "play cont")
+  for step in 0..<180 {
+    wait_sink_ready(p1, s1, 10000L, 2000, "audio-content cont step \{step}")
     s1.advance_us(10000L)
     let _ = p1.picture()
-    unsafe { pion_ffmpeg_player_sleep_ms(1) }
   }
   let pos1 = p1.state().position_us
   let clk1 = ok_str(s1.clock(), "clk1")
@@ -1973,10 +2140,13 @@ test "real playback audio-content alignment: continuous file, 3s hole, 2s late s
   // Expected bucket at pos1: ((pos1 / 100000) + 1).
   let expected_b1 = (pos1 / 100000L).to_int() + 1
   let got_b1 = (v1 * 32768.0 / 100.0 + 0.5).to_int()
-  assert_true((got_b1 - expected_b1).abs() <= 1)
+  assert_msg(
+    (got_b1 - expected_b1).abs() <= 1,
+    "audio-content cont: got_b1=\{got_b1}, expected_b1=\{expected_b1} (pos1=\{pos1}us, pos_frames=\{clk1.position_frames}, v1=\{v1})",
+  )
   // Also check exact bucket at 1.55s (mid-bucket 16, +/- 40ms stays bucket 16).
   let v155 = sample_at_frame(s1.records(), 1550L * 48L).unwrap_or(-1.0)
-  assert_eq((v155 * 32768.0 / 100.0 + 0.5).to_int(), 16)
+  assert_eq((v155 * 32768.0 / 100.0 + 0.5).to_int(), 16, "audio-content cont bucket at 1.55s")
   p1.close()
   assert_true(wait_workers_zero(2000))
 
@@ -2257,13 +2427,15 @@ test "Feed playback aligns audio content through AudioLine" {
   let p = ok_pl(Player::open_feed(feed, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }), "open feed")
   assert_true(wait_first_picture(p, 2000) is Some(_))
   ok_pl(p.play(), "play feed")
-  for _ in 0..<180 {
+  assert_status(wait_status(p, PlaybackStatus::Playing, 2000), PlaybackStatus::Playing, "play feed")
+  for step in 0..<180 {
+    wait_sink_ready(p, sink, 10000L, 2000, "feed audio-content step \{step}")
     sink.advance_us(10000L)
     let _ = p.picture()
-    unsafe { pion_ffmpeg_player_sleep_ms(1) }
   }
   let v155 = sample_at_frame(sink.records(), 1550L * 48L).unwrap_or(-1.0)
-  assert_eq((v155 * 32768.0 / 100.0 + 0.5).to_int(), 16)
+  let got_b = (v155 * 32768.0 / 100.0 + 0.5).to_int()
+  assert_msg(got_b == 16, "feed audio-content at 1.55s: got bucket \{got_b}, want 16 (v155=\{v155}, pos_us=\{p.state().position_us})")
   p.close()
   assert_true(wait_workers_zero(2000))
 }

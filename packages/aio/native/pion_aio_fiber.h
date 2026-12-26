@@ -297,6 +297,11 @@ static void sched_look(sched *s) {
 static void is_brief(io_t *io, int32_t yes) {
   if (atomic_load_explicit(&io->brief, memory_order_relaxed) != yes) atomic_store_explicit(&io->brief, yes, memory_order_relaxed);
 }
+static void fiber_begins(fiber *f) { /* on the stack it has, where the one before left it */
+  uint64_t fp = f->at.fp;
+  f->at = f->stack->at;
+  f->at.fp = fp;
+}
 /* The running one stops here until somebody calls `fiber_ready` for it. */
 static PLAIN void fiber_next(sched *s, int over) {
   sched_look(s);
@@ -307,6 +312,7 @@ static PLAIN void fiber_next(sched *s, int over) {
   if (s->seats) fresh_begin(s);
   if (over && !s->ready) {
     stack_put(s, s->cur->stack);
+    fiber_begins(&s->idler);
     fiber_go(s, &s->idler, 1);
     return;
   }
@@ -337,9 +343,7 @@ static PLAIN void fiber_next(sched *s, int over) {
       return;
     }
     if ((f->stack = stack_get(s))) {
-      uint64_t fp = f->at.fp;
-      f->at = f->stack->at;
-      f->at.fp = fp;
+      fiber_begins(f);
       break;
     }
     f->next = NULL; /* it waits for another one to end */
@@ -350,7 +354,7 @@ static PLAIN void fiber_next(sched *s, int over) {
     if (!f->of->in->at) s->nahead++;
   }
   if (over) stack_put(s, s->cur->stack); /* still in use, but nobody takes it before `fiber_go` is through */
-  fiber_go(s, f, over);
+  fiber_go(s, f, over || s->cur == &s->idler); /* that one keeps nothing either */
 }
 static void fiber_park(sched *s) { fiber_next(s, 0); }
 /* Lets the others go first. Whatever may go round without waiting calls it. */
@@ -778,20 +782,38 @@ static stack *stack_new(sched *s) {
 #endif
   return stack_map(s);
 }
+/* A thread that opens groups all the time takes the one again that it, or another, left: made anew each time, those of
+ * ThreadSanitizer end the program sooner or later. */
+static struct { stack *all; int32_t n; } g_idlers; /* `g_watch_lock` */
+static JUMP void idler_once(void) { fiber_next(t_sched, 0); } /* its stack may come back on another thread */
 static void idler_main(void) {
   fiber_landed();
-  for (;;) fiber_next(t_sched, 0);
+  for (;;) idler_once();
 }
 static int idler_new(sched *s) {
-  stack *k = stack_map(s);
-  if (!k) return 0;
-  k->at.ip = (void *)(uintptr_t)idler_main;
+  pthread_mutex_lock(&g_watch_lock);
+  stack *k = g_idlers.all;
+  if (k) { g_idlers.all = k->next; g_idlers.n--; }
+  pthread_mutex_unlock(&g_watch_lock);
+  if (!k) {
+    if (!(k = stack_map(s))) return 0;
+    k->at.ip = (void *)(uintptr_t)idler_main;
+    MAPPED(-1); /* it is no task's */
+  }
   s->idler.stack = k;
-  s->idler.at = k->at;
   s->idler.at.fp = fp_now();
   atomic_store(&s->idler.on, s);
-  MAPPED(-1); /* it is no task's */
   return 1;
+}
+static void idler_leave(sched *s) {
+  stack *k = s->idler.stack;
+  pthread_mutex_lock(&g_watch_lock);
+  int keep = g_idlers.n < FIBER_WARM;
+  if (keep) { k->next = g_idlers.all; g_idlers.all = k; g_idlers.n++; }
+  pthread_mutex_unlock(&g_watch_lock);
+  if (keep) return;
+  MAPPED(1);
+  stack_free(k);
 }
 static stack *stack_get(sched *s) {
   if (!s->idle) {
@@ -944,8 +966,7 @@ static void sched_exit(void) {
   for (sched **at = &g_watched; *at; at = &(*at)->next)
     if (*at == s) { *at = s->next; break; }
   pthread_mutex_unlock(&g_watch_lock);
-  MAPPED(1);
-  stack_free(s->idler.stack);
+  idler_leave(s);
   stacks_leave(s->idle, s->idle_last, s->nidle); /* the next one to open a group may want them; else `stall_watch` gives them back */
   if (s->nroom) munmap(s->room, (size_t)s->nroom * FIBER_STACK);
   while (atomic_load(&s->posting)) sched_yield(); /* `fiber_post` */

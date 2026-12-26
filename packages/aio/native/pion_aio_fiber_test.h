@@ -843,9 +843,10 @@ static int64_t memory_pages(void) {
 #endif
 }
 static void uses_stack(fjob *j) {
+  static _Atomic int64_t began;
   volatile char some[256] = {0};
   some[j->a & 255] = 1;
-  IS(pion_aio_sleep(j->io, 1), 0);
+  for (int64_t round = (atomic_fetch_add(&began, 1) / 16 + 1) * 16; atomic_load(&began) < round;) IS(pion_aio_sleep(j->io, 1), 0); /* as many stacks in each */
   j->got = some[j->a & 255];
 }
 static void test_fiber_memory(int64_t io) {

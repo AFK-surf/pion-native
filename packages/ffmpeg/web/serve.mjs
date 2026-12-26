@@ -1,18 +1,19 @@
-// Serves this directory on http://localhost:8080 (PORT sets another): `node serve.mjs`.
+// Serves a directory on http://localhost:8080 (PORT sets another): `node serve.mjs [directory]`. Without one it is this one,
+// with the test page.
 
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { extname, join, normalize } from 'node:path';
+import { extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const root = fileURLToPath(new URL('.', import.meta.url));
+const here = fileURLToPath(new URL('.', import.meta.url));
 const types = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',
   '.wasm': 'application/wasm', '.mp4': 'video/mp4', '.svg': 'image/svg+xml', '.md': 'text/plain; charset=utf-8', '.sh': 'text/plain; charset=utf-8',
 };
 
-export function serve(port, extra = {}) {
+export function serve(port, extra = {}, root = here) {
   const server = createServer(async (request, response) => {
     let path;
     try {
@@ -20,7 +21,7 @@ export function serve(port, extra = {}) {
     } catch {
       return response.writeHead(400).end();
     }
-    if (path === '/') return response.writeHead(302, { location: '/test/engine.html' }).end();
+    if (path === '/' && root === here) return response.writeHead(302, { location: '/test/engine.html' }).end();
     const mounted = Object.keys(extra).find((prefix) => path.startsWith(prefix));
     const file = mounted
       ? join(extra[mounted], normalize(`/${path.slice(mounted.length)}`))
@@ -43,10 +44,10 @@ export function serve(port, extra = {}) {
       response.writeHead(404).end();
     }
   });
-  return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve(server)));
+  return new Promise((done) => server.listen(port, '127.0.0.1', () => done(server)));
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const server = await serve(Number(process.env.PORT ?? 8080));
+  const server = await serve(Number(process.env.PORT ?? 8080), {}, process.argv[2] && resolve(process.argv[2]));
   console.log(`http://localhost:${server.address().port}`);
 }

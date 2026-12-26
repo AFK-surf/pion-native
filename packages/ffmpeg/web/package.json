@@ -1,0 +1,16 @@
+{
+  "name": "ffmpeg-web",
+  "version": "0.1.0",
+  "description": "FFmpeg in the browser: open a local video, show it, play it, cut it and export an MP4 or a GIF. Nothing is uploaded.",
+  "type": "module",
+  "license": "MIT AND LGPL-2.1-or-later",
+  "homepage": "https://github.com/AFK-surf/pion-native/tree/main/packages/ffmpeg/web",
+  "repository": { "type": "git", "url": "git+https://github.com/AFK-surf/pion-native.git", "directory": "packages/ffmpeg/web" },
+  "exports": {
+    ".": "./src/engine.js",
+    "./edit.js": "./src/edit.js",
+    "./dist/*": "./dist/*",
+    "./package.json": "./package.json"
+  },
+  "files": ["README.zh.md", "src", "dist", "example", "patches", "serve.mjs"]
+}

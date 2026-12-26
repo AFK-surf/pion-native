@@ -5,21 +5,90 @@
 FFmpeg built for WebAssembly and an engine on top of it: open a local file, show frames, cut, join and
 adjust, export an MP4 or a GIF. Files stay on the device. The engine draws nothing; a page brings its own looks.
 
+## Start
+
+With [Node.js](https://nodejs.org) 20 or later:
+
 ```sh
-sh build.sh          # downloads emscripten and FFmpeg (pinned, checksummed), builds dist/
-node serve.mjs       # http://localhost:8080, a bare test page
-node --test test/*.test.mjs                      # needs Chrome, ffmpeg and ffprobe
-sh ../../../scripts/web-check.sh                 # the same for the last commit, in minutes, and in WebKit on a Mac
-node bench/bench.mjs video.mp4 60 both           # size, load time, export time, memory
-node bench/steps.mjs ../older-web                # whether exports got slower since that version
+mkdir cutter && cd cutter
+npm install https://github.com/AFK-surf/pion-native/releases/download/ffmpeg_web-v0.1.0/ffmpeg-web-0.1.0.tgz
+cp node_modules/ffmpeg-web/example/index.html .
+node node_modules/ffmpeg-web/serve.mjs .
 ```
 
-`dist/` and `src/` are all that a page needs, on the same origin, next to each other.
+Open <http://localhost:8080> and choose a video: its first picture shows. **Play** plays it, **Cut out the middle** leaves out
+the second of three thirds, and **Export MP4** gives a link to save the result. This is all of `index.html`:
+
+```html
+<!doctype html><meta charset="utf-8">
+<input type="file" id="pick" accept="video/*"> <button id="play">Play</button>
+<button id="cut">Cut out the middle</button> <button id="save">Export MP4</button>
+<p id="say">Choose a video.</p> <canvas id="screen"></canvas>
+<script type="module">
+  import { Engine } from './node_modules/ffmpeg-web/src/engine.js';
+  const [pick, play, cut, save, say, screen] = ['pick', 'play', 'cut', 'save', 'say', 'screen'].map((id) => document.getElementById(id));
+  const engine = new Engine();
+  let media, edit;
+  const draw = (picture, atUs, { width, height } = picture) => {
+    Object.assign(screen, { width, height }).getContext('2d').drawImage(picture, 0, 0);
+    picture.close(); // else the memory for pictures runs out
+  };
+  const show = async (...parts) => {
+    edit = { parts };
+    say.textContent = `${(media.lengthUs(edit) / 1e6).toFixed(1)} seconds`;
+    draw(await media.frame(0, { edit, maxWidth: 640 }));
+  };
+  pick.onchange = async () => {
+    media = await engine.open(pick.files[0]);
+    await show({ startUs: 0, endUs: media.durationUs });
+  };
+  play.onclick = () => media.play(edit, { maxWidth: 640, onPicture: draw }).done;
+  cut.onclick = () => show({ startUs: 0, endUs: media.durationUs / 3 }, { startUs: (media.durationUs / 3) * 2, endUs: media.durationUs });
+  save.onclick = async () => {
+    const { file } = await media.export(edit, { onProgress: ({ progress }) => (say.textContent = `${Math.round(progress * 100)} %`) });
+    say.innerHTML = `<a href="${URL.createObjectURL(file)}" download="cut.mp4">Save cut.mp4</a>`;
+  };
+  window.onunhandledrejection = ({ reason }) => (say.textContent = reason.message);
+</script>
+```
+
+The download is 2.8 MB, and nothing else is fetched. With it done, a script that runs these commands and chooses a video has the first
+picture about a second later, in Chrome on Linux and in Chrome and Safari on a Mac. Visitors of a page load 2.6 MB if its server compresses,
+8.2 MB if not.
+
+- **The package** comes from this repository's [releases](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg_web-v0.1.0), not from the npm registry. The `.zip` there
+  holds the same files, for pages without npm: `src/` and `dist/` have to stay next to each other, on the page's own origin.
+- **Where it runs**: browsers only allow what the engine needs on `https:` and on `localhost`, never in a file opened by a double
+  click. No special headers are needed (no `COOP`, no `COEP`); a Content Security Policy needs `'wasm-unsafe-eval'` in `script-src`.
+- **There are no types** for TypeScript yet.
+
+### With Vite
+
+The line in `index.html` becomes `import { Engine } from 'ffmpeg-web';`, and that is all: no settings.
+
+```sh
+npm install --save-dev vite
+npx vite         # http://localhost:5173, instead of serve.mjs
+npx vite build   # into dist/, for any web server
+```
+
+This was tried with Vite 8.4. **Vite 7 and older** say "The worker did not start." under `npx vite`, though not in what they
+build, until a `vite.config.mjs` tells them to leave the package as it is:
+
+```js
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+  optimizeDeps: { exclude: ['ffmpeg-web'] },
+});
+```
+
+Other bundlers, webpack among them, have not been tried.
 
 ## Use
 
 ```js
-import { Engine } from './src/engine.js';
+import { Engine } from 'ffmpeg-web';
 
 const engine = new Engine();
 const media = await engine.open(file); // a File or Blob
@@ -121,7 +190,7 @@ smaller. **The page shows the same images itself**, above the picture of `frame`
 a new picture for each step. The fades of the video do not change them. One of which nothing is seen, since it lies beside the picture
 or begins behind the end, is left out.
 
-`turned(edit, quarters)` and `flipped(edit)` in `src/edit.js` give the edit, parts included, whose picture
+`turned(edit, quarters)` and `flipped(edit)` of `ffmpeg-web/edit.js` give the edit, parts included, whose picture
 is turned or flipped as it is seen, for buttons that do so.
 
 **Several files in one edit**: `engine.join` takes media by numbers that the page chooses, and `add(number, media)` of
@@ -152,7 +221,7 @@ is a cut. The first part cannot have one.
 
 - **How long the video is stays as it is, and so does the sound**, which is cut. A transition lies around its cut, half of it on either
   side. It takes no more than half of each of the two parts, and gets shorter where that is less: `entersOf(edit, { fpsNum, fpsDen })`
-  in `src/edit.js` says which frames each one really has, for whoever draws them.
+  of `ffmpeg-web/edit.js` says which frames each one really has, for whoever draws them.
 - **The other picture of each frame is what the file has beyond the end of its part.** Where nothing is left there, the first or
   the last picture stays. So it does where the part beside it goes on in the same file: of a file that was only cut in two, the
   last picture before the cut becomes the first one behind it.
@@ -177,7 +246,7 @@ is a cut. The first part cannot have one.
   do not turn it.
 - `frame`, `play` and `export` show it, `thumbnails` do not. As with a transition, a device too slow for two pictures at a time
   shows an older one, or none, and the sound goes on; an export waits for each. It is never a copy (`plan` says `over`).
-- `overBox(box, { width, height })` in `src/edit.js` says which pixels of the result it covers.
+- `overBox(box, { width, height })` from `ffmpeg-web/edit.js` says which pixels of the result it covers.
 
 **Errors** are `EngineError`s with a `reason`: `cancelled`, `closed` (the file or the engine), `busy` (an export is
 not done yet), `not-a-video`, `no-decoder`, `no-picture` (the file has none, or none that is whole), `no-sound` (likewise), `bad-edit`,
@@ -187,7 +256,7 @@ tables is a `bad-edit`; nothing is guessed.
 **A GIF** shows everything an MP4 of the edit would, transitions and pictures in the picture too, without the sound (`sounds` may be given and are left out), and begins
 anew for ever. `longSide` is that of the picture, 16 to 1080, 480 where it is left out; none gets larger than the edited video. `fps` is 1 to 50, or
 12. `shortSide`, `videoBitRate` and `copy` belong to an MP4 and are a `bad-edit` here, as `longSide` and `fps` are there; `FORMATS` in
-`src/engine.js` lists what this engine can make. `encodedBy` is always `ffmpeg` and `copied` false. How large a GIF gets depends on what
+`ffmpeg-web` lists what this engine can make. `encodedBy` is always `ffmpeg` and `copied` false. How large a GIF gets depends on what
 moves in it, so `plan` has null for `bytes`; instead `onProgress({ progress, bytes })` says how much is written so far. That is
 nothing for nearly half of the time: all pictures share 256 colours, which FFmpeg looks for in the whole video before it writes the first picture.
 The times of a GIF are hundredths of a second, so its pictures stay for 8 or 9 of them at 12 a second; the sum does not
@@ -308,9 +377,30 @@ change on the way, all of it is brought to those of the beginning.
 - An edit in which every part fades (`fadeInUs`, `fadeOutUs`) fails with more than about 500 parts: each fade is a
   filter, and their number is bounded.
 
+## Building it yourself
+
+In a checkout of the repository, with curl, tar, xz, patch, make and Python 3:
+
+```sh
+sh build.sh          # downloads emscripten and FFmpeg (pinned, checksummed), builds dist/
+python3 pack.py out  # what a release holds: the .tgz, the .zip and their checksums
+node serve.mjs       # http://localhost:8080, a bare test page
+node --test test/*.test.mjs                      # needs Chrome, ffmpeg and ffprobe
+sh ../../../scripts/web-check.sh                 # the same for the last commit, in minutes, and in WebKit on a Mac
+node test/install.mjs video.mp4 --package out/ffmpeg-web-*.tgz   # does what "Start" says, in Chrome
+node bench/bench.mjs video.mp4 60 both           # size, load time, export time, memory
+node bench/steps.mjs ../older-web                # whether exports got slower since that version
+```
+
 ## Licence
 
-`build.sh` configures FFmpeg without `--enable-gpl` and without outside libraries: LGPL 2.1 or later. A
-page that ships `dist/` has to say that it uses FFmpeg under the LGPL and where its source is. That is
-<https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz>, the patches in `patches/` (each carrying the modified
-files, date, reason and exact FFmpeg version), and `build.sh`.
+The code of this package is MIT (`LICENSE`). **`dist/ffmpeg-core.wasm` contains FFmpeg, under the LGPL 2.1 or later**
+(`dist/licenses/ffmpeg-LGPL-2.1.txt`): `build.sh` configures it without `--enable-gpl` and without outside libraries. The other
+files in `dist/licenses/` are those of what emscripten adds.
+
+A page that ships `dist/` has to say that it uses FFmpeg under the LGPL, bring the text of that licence along, and say where
+the source is, so that anybody can build a changed FFmpeg and put it in the place of this one:
+
+- FFmpeg itself: <https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz>, also beside the package in its [release](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg_web-v0.1.0).
+- What is changed in it: `patches/`, each with the files, the date, the reason and the exact version of FFmpeg.
+- The rest of what `ffmpeg-core.wasm` is made of, and how: `build.sh` and `native/` at the [tag of the release](https://github.com/AFK-surf/pion-native/tree/ffmpeg_web-v0.1.0/packages/ffmpeg/web).

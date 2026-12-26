@@ -1,0 +1,30 @@
+<!doctype html><meta charset="utf-8">
+<input type="file" id="pick" accept="video/*"> <button id="play">Play</button>
+<button id="cut">Cut out the middle</button> <button id="save">Export MP4</button>
+<p id="say">Choose a video.</p> <canvas id="screen"></canvas>
+<script type="module">
+  import { Engine } from './node_modules/ffmpeg-web/src/engine.js';
+  const [pick, play, cut, save, say, screen] = ['pick', 'play', 'cut', 'save', 'say', 'screen'].map((id) => document.getElementById(id));
+  const engine = new Engine();
+  let media, edit;
+  const draw = (picture, atUs, { width, height } = picture) => {
+    Object.assign(screen, { width, height }).getContext('2d').drawImage(picture, 0, 0);
+    picture.close(); // else the memory for pictures runs out
+  };
+  const show = async (...parts) => {
+    edit = { parts };
+    say.textContent = `${(media.lengthUs(edit) / 1e6).toFixed(1)} seconds`;
+    draw(await media.frame(0, { edit, maxWidth: 640 }));
+  };
+  pick.onchange = async () => {
+    media = await engine.open(pick.files[0]);
+    await show({ startUs: 0, endUs: media.durationUs });
+  };
+  play.onclick = () => media.play(edit, { maxWidth: 640, onPicture: draw }).done;
+  cut.onclick = () => show({ startUs: 0, endUs: media.durationUs / 3 }, { startUs: (media.durationUs / 3) * 2, endUs: media.durationUs });
+  save.onclick = async () => {
+    const { file } = await media.export(edit, { onProgress: ({ progress }) => (say.textContent = `${Math.round(progress * 100)} %`) });
+    say.innerHTML = `<a href="${URL.createObjectURL(file)}" download="cut.mp4">Save cut.mp4</a>`;
+  };
+  window.onunhandledrejection = ({ reason }) => (say.textContent = reason.message);
+</script>

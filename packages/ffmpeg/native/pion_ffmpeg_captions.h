@@ -402,7 +402,7 @@ static int32_t cap_read(captions_t *c, reader_t *r, int stream) {
             c->parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
         }
     }
-    r->fmt->streams[stream]->discard = AVDISCARD_DEFAULT;
+    read_only(r, stream);
     while (st == 0 && (rc = cap_next(c, r, pkt)) >= 0) {
         int64_t ts = shown_at(pkt);
         c->broken |= rc == 0 && pkt->stream_index == stream && (pkt->flags & AV_PKT_FLAG_CORRUPT) != 0;
@@ -445,7 +445,7 @@ static int32_t cap_decode_all(captions_t *c, reader_t *r, int stream) {
     int32_t st = pkt == NULL ? PION_FFMPEG_E_NOMEM : open_decoder(r, AVMEDIA_TYPE_VIDEO, stream, &r->video);
     if (st == 0) {
         r->video.ctx->skip_loop_filter = AVDISCARD_ALL; // nobody sees them
-        r->fmt->streams[stream]->discard = AVDISCARD_DEFAULT;
+        read_only(r, stream);
     }
     for (int end = 0; st == 0 && !end;) {
         int rc = cap_next(c, r, pkt);

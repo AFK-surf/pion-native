@@ -7518,6 +7518,16 @@ static void test_cues_in_step(int slow) {
             pion_ffmpeg_free(data);
         }
         EQ(pion_ffmpeg_subtitles(path, (int64_t)strlen(path), NULL, 0, 0, &(uint8_t *){NULL}), PION_FFMPEG_E_NO_STREAM);
+        if (f == 1) { // the pictures are not even read: of those in the middle the file says a wrong place
+            int64_t len = 0;
+            uint8_t *film = slurp(path, &len), *cues = NULL;
+            uint8_t *places = find_box(film, len, "stco");
+            CHECK(places != NULL && read_be32(places + 4) > 2);
+            write_be32(places + 8 + 4 * (read_be32(places + 4) / 2), 0x7FFFFFFF);
+            EQ(pion_ffmpeg_subtitles(NULL, 0, film, len, 1, &cues), 20);
+            pion_ffmpeg_free(cues);
+            free(film);
+        }
         AVFormatContext *in_fmt = NULL;
         AVPacket *pkt = av_packet_alloc();
         CHECK(pkt != NULL && avformat_open_input(&in_fmt, path, NULL, NULL) >= 0);

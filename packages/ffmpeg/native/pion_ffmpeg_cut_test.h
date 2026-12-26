@@ -461,6 +461,20 @@ static void test_broken_empty(void) {
                 EQ(pion_ffmpeg_remux_was_cut(h), 1);
                 EQ(pion_ffmpeg_remux_close(h), 0);
                 no_trace(outs[o]);
+                if (gone) {
+                    continue;
+                }
+                // Behind another clip, which it cannot be compared with.
+                h = remuxer(at(to, outs[o]), PION_FFMPEG_COPY_ALL);
+                EQ(keep ? pion_ffmpeg_remux_keep_cut(h) : 0, 0);
+                EQ(add(h, film, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+                rc = add(h, broken, 0, PION_FFMPEG_UNKNOWN, &actual);
+                pion_ffmpeg_strerror(rc, said, sizeof(said));
+                EQ(rc, keep ? PION_FFMPEG_E_EMPTY : PION_FFMPEG_E_INPUT_CUT);
+                CHECK(keep || strstr(said, "clip 2 breaks off") != NULL);
+                EQ(pion_ffmpeg_remux_was_cut(h), 1);
+                EQ(pion_ffmpeg_remux_close(h), 0);
+                no_trace(outs[o]);
             }
         }
 #if !defined(_WIN32) // whose C library may say once more that a file is at its end, without looking

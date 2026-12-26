@@ -10576,9 +10576,11 @@ static uint64_t stream_bit(int index) { return index < 64 ? UINT64_C(1) << index
 
 static int32_t map_streams(remux_t *m, reader_t *r) {
     for (int i = 0; i < m->n_lanes; i++) {
+        m->lanes[i].in = -1;
+    }
+    for (int i = 0; i < m->n_lanes; i++) {
         lane_t *lane = &m->lanes[i];
         const AVStream *out = m->like->streams[i];
-        lane->in = -1;
         if (lane->cover) {
             continue;
         }
@@ -10805,9 +10807,8 @@ static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
     if (first) {
         st = choose_streams(m, r);
     }
-    if (st == 0) {
-        st = map_streams(m, r);
-    }
+    int32_t join = st == 0 ? map_streams(m, r) : 0;
+    st = st == 0 ? join : st;
     if (st == 0) {
         st = files_from(m, r, first);
     }
@@ -10821,11 +10822,19 @@ static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
     }
     c->whole_start = start_us <= 0;
 #if !defined(__EMSCRIPTEN__)
-    for (int i = 0; i < m->n_lanes && st == 0; i++) { // without its first packet a stream is not known well enough for a header
-        if (!m->lanes[i].cover && lacks_all(r, m->lanes[i].in, c->end_us)) {
+    // Without its first packet a stream is not known well enough for a header, nor to tell whether it fits the other clips.
+    for (int i = 0; i < m->n_lanes && st == join; i++) {
+        if (m->lanes[i].in >= 0 && lacks_all(r, m->lanes[i].in, c->end_us)) {
             int cut = cut_found(m, r, "clip", m->n_clips);
-            st = cut < 0 ? cut : i == m->primary ? PION_FFMPEG_E_EMPTY : 0;
+            st = cut < 0 ? cut : i == m->primary ? PION_FFMPEG_E_EMPTY : st;
         }
+    }
+    if (join != 0 && st == join) { // Matroska has no index that says so
+        if (next_whole(r, m->pkt) == AVERROR_EOF && breaks_off(r, PION_FFMPEG_UNKNOWN)) {
+            int cut = cut_found(m, r, "clip", m->n_clips);
+            st = cut < 0 ? cut : PION_FFMPEG_E_EMPTY;
+        }
+        av_packet_unref(m->pkt);
     }
 #endif
     if (st == 0 && !c->whole_start) {
@@ -10850,7 +10859,7 @@ static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
         // From a little earlier: audio that belongs to the keyframe may lie before it. Without video
         // exactly as find_start did, since uncompressed sound is cut into packets from there on.
         c->seek_us = (video ? c->start_us : start_us) - COPY_MARGIN_US;
-    } else if (video && (!first || (!can_hide(m) && av_match_name("mov", r->fmt->iformat->name)))) {
+    } else if (st == 0 && video && (!first || (!can_hide(m) && av_match_name("mov", r->fmt->iformat->name)))) {
         // Pictures that an edit list hides before the beginning can only be hidden at the output's own, and
         // only in MP4 and MOV. Elsewhere the clip starts with them.
         rc = find_start(r, m->pkt, m->lanes[m->primary].in, 0, 0, &c->start_us, &clean);

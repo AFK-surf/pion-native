@@ -30,6 +30,9 @@
 #endif
 #include <math.h>
 #include <pthread.h>
+#if defined(__GLIBC__)
+#include <sched.h>
+#endif
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -71,11 +74,17 @@ static int make_dir(char *path) { return mkdtemp(path) != NULL ? 0 : -1; }
 #else
 #define WITH_TSAN 0
 #endif
+#if defined(__SANITIZE_ADDRESS__) || WITH_TSAN
+#define SANITIZED 1
+#else
+#define SANITIZED 0
+#endif
 
 // A test always runs, unless it says otherwise.
 #define ONE_THREAD 1  // no second thread is ever there, not one of FFmpeg's either: nothing to find for ThreadSanitizer
 #define MAKES_FILES 2 // others read what it leaves behind, so every part has it
 #define HEAVY       4 // long-running tests claimed first across parallel parts (LPT)
+#define MAY_WAIT    8 // a mistake in what it tests waits for ever: it has a minute, rather than what CI gives them all
 typedef struct {
     void (*run)(void);
     const char *name;
@@ -85,10 +94,15 @@ typedef struct {
 // Every thread of the process is counted, FFmpeg's too, since the program's own function comes before that of libc. A
 // sanitizer brings one itself, so the plain build is the one that checks what ONE_THREAD says.
 static atomic_int g_started;
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !WITH_TSAN
+#if defined(__GLIBC__) && !SANITIZED
 #define COUNTS_THREADS 1
+static atomic_int g_refused = -1; // so many were refused, which a test asks for with 0
 int pthread_create(pthread_t *t, const pthread_attr_t *how, void *(*run)(void *), void *arg) {
     int (*real)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+    if (atomic_load(&g_refused) >= 0) {
+        atomic_fetch_add(&g_refused, 1);
+        return EAGAIN;
+    }
     *(void **)&real = dlsym(RTLD_NEXT, "pthread_create");
     atomic_fetch_add(&g_started, 1);
     return real(t, how, run, arg);
@@ -142,6 +156,14 @@ static int is_mine(const char *shared, int i) {
     return 1;
 }
 
+static void time_limit(int seconds) { // 0: none
+#if defined(_WIN32)
+    (void)seconds;
+#else
+    alarm((unsigned)seconds);
+#endif
+}
+
 static void run_tests(const test_t *all, int n, const char *shared) {
     int passes = shared != NULL ? 3 : 1;
     for (int pass = 0; pass < passes; pass++) {
@@ -155,7 +177,9 @@ static void run_tests(const test_t *all, int n, const char *shared) {
                 continue;
             }
             int before = atomic_load(&g_started);
+            time_limit((all[i].how & MAY_WAIT) ? 60 : 0);
             all[i].run();
+            time_limit(0);
             if ((all[i].how & ONE_THREAD) && atomic_load(&g_started) != before) {
                 fprintf(stderr, "%s: marked ONE_THREAD, but started %d threads\n", all[i].name, atomic_load(&g_started) - before);
                 exit(1);
@@ -8904,6 +8928,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_opengop_test.h"
 #include "pion_ffmpeg_transcode_test.h"
 #include "pion_ffmpeg_why_test.h"
+#include "pion_ffmpeg_crew_test.h"
 #include "pion_ffmpeg_rgba_test.h"
 #include "pion_ffmpeg_imm_test.h"
 #include "pion_ffmpeg_list_test.h"
@@ -9556,6 +9581,15 @@ static const test_t TESTS[] = {
     {test_rgba_late_change, "rgba late change", ONE_THREAD},
     {test_rgba_late_hdr, "rgba late hdr", ONE_THREAD},
     {test_rgba_late_turned, "rgba late turned", ONE_THREAD},
+    {test_crew, "crew", MAY_WAIT},
+    {test_crew_alone, "crew alone", MAY_WAIT},
+    {test_crew_parts, "crew parts", MAY_WAIT},
+    {test_crew_ends, "crew ends", MAY_WAIT},
+    {test_crew_races, "crew races", MAY_WAIT},
+    {test_rgba_threads, "rgba threads", MAY_WAIT},
+    {test_rgba_who, "rgba who", ONE_THREAD},
+    {test_rgba_large, "rgba large", MAY_WAIT},
+    {test_rgba_races, "rgba races", MAY_WAIT},
     {test_hdr, "hdr", ONE_THREAD},
     {test_deep_color, "deep color", ONE_THREAD},
     {test_light, "light", ONE_THREAD},

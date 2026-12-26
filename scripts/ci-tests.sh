@@ -195,7 +195,7 @@ ffmpeg_pinned() {
   awk -F '\t' '
     BEGIN { split("linux-x86_64 amd64_sysv linux-arm64 arm64 windows-x86_64 amd64_win macos-arm64 arm64_apple macos-x86_64 amd64_apple", n, " ")
       for (i = 1; i < 10; i += 2) name[n[i]] = n[i + 1]
-      flavour["full"] = "default"; flavour["slim"] = "slim" }
+      flavour["full"] = "default"; flavour["slim"] = "slim"; flavour["full-text"] = "text"; flavour["full-gpl"] = "gpl" }
     $1 in name && $2 in flavour { print "[prebuilt." flavour[$2] "." name[$1] "]\nurl = \"" $4 "\"\nsha256 = \"" $3 "\"" }
   ' packages/ffmpeg/bundled/prebuilt.tsv >"$DIR/pinned"
   sed -n '/^\[prebuilt\./,/^sha256/p' packages/ffmpeg/pion.toml | diff "$DIR/pinned" - || return 1

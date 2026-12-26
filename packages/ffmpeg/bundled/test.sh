@@ -9,7 +9,8 @@
 # libraries from elsewhere and run, on Linux in CLEAN_IMAGE, which has no FFmpeg.
 set -eu
 TARGET=$1 FLAVOR=$2 ARCHIVE=$(readlink -f "$3") IMAGE=${CLEAN_IMAGE:-docker.io/library/debian:12-slim}
-case $FLAVOR in *-text*) [ -f "${PION_FFMPEG_TEST_FONT:-}" ] || { echo "PION_FFMPEG_TEST_FONT names no font" >&2; exit 1; } ;; esac
+case $FLAVOR in *-text* | full-gpl) [ -f "${PION_FFMPEG_TEST_FONT:-}" ] || { echo "PION_FFMPEG_TEST_FONT names no font" >&2; exit 1; } ;; esac
+case $FLAVOR in full-gpl) export PION_FFMPEG_TEST_LICENSE="GPL version 2 or later" ;; *) export PION_FFMPEG_TEST_LICENSE="LGPL version 2.1 or later" ;; esac
 PKG=$(cd "$(dirname "$0")/.." && pwd)
 E2E="$PKG/e2e/bundled"
 L="$E2E/ffmpeg-libs"
@@ -145,7 +146,7 @@ if [ "$OS" = Darwin ]; then
   [ -z "${KEEP:-}" ] || cp out.mkv "$KEEP"
 else
   cp "$L"/lib/*.so.* "$E2E/dist/lib/"
-  podman run --rm --network none -v "$E2E/dist:/app" -w /tmp "$IMAGE" sh -c '
+  podman run --rm --network none -e PION_FFMPEG_TEST_LICENSE -v "$E2E/dist:/app" -w /tmp "$IMAGE" sh -c '
     (. /etc/os-release; echo "$PRETTY_NAME")
     ls /usr/lib/*/libav* 2>/dev/null && { echo "FAIL: FFmpeg is installed" >&2; exit 1; }
     ldd /app/app

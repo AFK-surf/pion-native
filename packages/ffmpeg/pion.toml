@@ -1,6 +1,6 @@
 [package]
 name = "ffmpeg"
-version = "0.28.0"
+version = "0.29.0"
 license = "MIT"
 description = "Audio and video files for Pion over the FFmpeg libraries, which come along: probe, decode to RGBA / PCM16, exact seek, filter graphs, encode and mux, trim and join without re-encoding"
 
@@ -39,44 +39,86 @@ libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil", "m
 [link.test]
 c_sources = ["native/test_tmp.c"]
 
-# The FFmpeg that a program gets when it says nothing, and with `prebuilt = "slim"` a smaller one (bundled/README.md says
-# what is in each). The same archives as in bundled/prebuilt.tsv; scripts/ci-tests.sh compares.
+# The FFmpeg that a program gets when it says nothing, and what it gets with `prebuilt = ` and one of these names: "slim", a
+# smaller one; "text", which also draws text and subtitles; "gpl", with x264 and x265 besides, and then the program that
+# is passed on with it has to be under the GPL itself. bundled/README.md says what is in each. The same archives as in
+# bundled/prebuilt.tsv; scripts/ci-tests.sh compares.
 [prebuilt.default.amd64_sysv]
-url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-linux-x86_64-full.tar.xz"
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-linux-x86_64-full.tar.xz"
 sha256 = "e7b325777f57129dd6abe872625e601f032f73f5ab053d99533a564cec546a4a"
 
 [prebuilt.default.arm64]
-url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-linux-arm64-full.tar.xz"
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-linux-arm64-full.tar.xz"
 sha256 = "ed2181a30c506797805548ca69398ca366f6cee9dd8b6db44cc78003c007feee"
 
 [prebuilt.default.amd64_win]
-url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-windows-x86_64-full.tar.xz"
-sha256 = "0e64735cdbab5e1ff197d4b27b71c1a20684aa87ec51ae99b61d305058a39523"
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-windows-x86_64-full.tar.gz"
+sha256 = "074eefb57876bd3b8f49b1158fbaed95d2cb365d3e0fbd47a118144fd049865b"
 
 [prebuilt.default.arm64_apple]
-url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-macos-arm64-full.tar.xz"
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-macos-arm64-full.tar.xz"
 sha256 = "501039c627a9a3b8d7b1bb48d2844b98bc9525acf07466a4994cde2ccea14163"
 
 [prebuilt.default.amd64_apple]
-url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-macos-x86_64-full.tar.xz"
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-macos-x86_64-full.tar.xz"
 sha256 = "81802b40ba8e5609211f492df845b551a49328812b42b90e93ad9ae43476c9b5"
 
 [prebuilt.slim.amd64_sysv]
-url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-linux-x86_64-slim.tar.xz"
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-linux-x86_64-slim.tar.xz"
 sha256 = "1292a1ce7cecd4059c725dd7fb2129d93daaef1caac5f9ffd3712f162110dfda"
 
 [prebuilt.slim.arm64]
-url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-linux-arm64-slim.tar.xz"
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-linux-arm64-slim.tar.xz"
 sha256 = "f08fee13efc04c4d92bbe3a9bad2d95adb1629c454f72ffdaf0068c52f12f205"
 
 [prebuilt.slim.amd64_win]
-url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-windows-x86_64-slim.tar.xz"
-sha256 = "f7808724574deac2c4959cc1158594f49ba6a3676463f6b18b5bd9e05d95f99b"
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-windows-x86_64-slim.tar.gz"
+sha256 = "685fb332b0baf5099446fe986e0e57a37b68dc863cc70546684e10f5ea30ae30"
 
 [prebuilt.slim.arm64_apple]
-url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-macos-arm64-slim.tar.xz"
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-macos-arm64-slim.tar.xz"
 sha256 = "abb5dad7fa5972ca402933003a38676da9e3aab69b377448d481e1f99ffbe5b5"
 
 [prebuilt.slim.amd64_apple]
-url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-4/ffmpeg-macos-x86_64-slim.tar.xz"
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-macos-x86_64-slim.tar.xz"
 sha256 = "b783385b20c52f6d2b59327999e2c796d2c3c0d34e6ab1af6a45adec347d2cbc"
+
+[prebuilt.text.amd64_sysv]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-linux-x86_64-full-text.tar.xz"
+sha256 = "1203be19f9a4e4278506895fc46ac4470d13a54e76ba84deac73acb8d90acd62"
+
+[prebuilt.text.arm64]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-linux-arm64-full-text.tar.xz"
+sha256 = "04b4c7b1b6dec5e06b6de36586dbc16e21b040d510cea6b3314acf810a8c2d79"
+
+[prebuilt.text.amd64_win]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-windows-x86_64-full-text.tar.gz"
+sha256 = "e36696219118fa82032f96a9b547c438e1fe414a3da2be575a6bb45502e53d90"
+
+[prebuilt.text.arm64_apple]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-macos-arm64-full-text.tar.xz"
+sha256 = "a74d08b218f67737cc160a352dd4d27c38e9eb1310849ac2ba1c1d4c24a24137"
+
+[prebuilt.text.amd64_apple]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-macos-x86_64-full-text.tar.xz"
+sha256 = "412566f721916837765caa0484c498b3d15a405e689911e0189ca4bac966225b"
+
+[prebuilt.gpl.amd64_sysv]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-linux-x86_64-full-gpl.tar.xz"
+sha256 = "24e55f9eb627b4fa6d421fd19b7043998b15ff043d2709dbd290f6229039d776"
+
+[prebuilt.gpl.arm64]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-linux-arm64-full-gpl.tar.xz"
+sha256 = "a4a08a498059b76b5faaaef3ea98de362a7b5c07cf76907eff43a63b6e9e5f5d"
+
+[prebuilt.gpl.amd64_win]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-windows-x86_64-full-gpl.tar.gz"
+sha256 = "fe5a1352bc7228d50c9069af983a85232f43be1e2cae0d65f0ec540a00f9e15a"
+
+[prebuilt.gpl.arm64_apple]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-macos-arm64-full-gpl.tar.xz"
+sha256 = "617f73d30dc70ddcda63e485b14ebafcf330960ab212da4d33e022303b2b97d2"
+
+[prebuilt.gpl.amd64_apple]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/ffmpeg-macos-x86_64-full-gpl.tar.xz"
+sha256 = "e6404a63575653928e6946aa3ab6b1fdc2af112692823532b3e0a35373f8b7a0"

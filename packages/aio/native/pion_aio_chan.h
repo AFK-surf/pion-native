@@ -50,7 +50,11 @@ static void word_wait(_Atomic int32_t *at, int32_t is, int64_t until) { g_win.wa
 static void word_call(_Atomic int32_t *at) { g_win.call(at); }
 #else
 static void word_wait(_Atomic int32_t *at, int32_t is, int64_t until) {
-  struct timespec t = {.tv_sec = (time_t)(until / 1000000000), .tv_nsec = (long)(until % 1000000000)};
+  struct timespec t;
+  if (until != FOREVER) {
+    t.tv_sec = (time_t)(until / 1000000000);
+    t.tv_nsec = (long)(until % 1000000000);
+  }
   syscall(SYS_futex, at, FUTEX_WAIT_BITSET_PRIVATE, is, until == FOREVER ? NULL : &t, NULL, FUTEX_BITSET_MATCH_ANY);
 }
 static void word_call(_Atomic int32_t *at) { syscall(SYS_futex, at, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
@@ -268,7 +272,8 @@ typedef _Atomic int32_t *thread_at;
 #define lie_down(w, sleeps) ((void)(sleeps))
 #define get_up(w) ((void)0)
 static void thread_wake(_Atomic int32_t *at) { word_call(at); }
-static void thread_sleep(waiter *w, int64_t until) { word_wait(&w->got, WAITING, until); }
+/* Keep the compiler from working out seconds and nanoseconds in a task that never calls this. */
+static __attribute__((noinline)) void thread_sleep(waiter *w, int64_t until) { word_wait(&w->got, WAITING, until); }
 #endif
 /* What is left to do for a woken one once the lock is free: a call of the system. Where several are woken in one go (`close`,
  * a drain) only the last one's waits that long. */
@@ -377,23 +382,26 @@ static waiter *party_in(const channel *c, int side, uint64_t some) { /* the firs
   }
   return w;
 }
-static void queue(channel *c, waiter *w, int side) {
+QUICK void queue(channel *c, waiter *w, int side) {
   waiter *first = c->first[side];
   w->next = w->before = w;
-  w->right = w->left = NULL;
-  if (c->there[side] & w->party) {
+  if (!first) {
+    /* WAITING was set in waiter_new. Both rings and the bit must be in place before leave_it:
+     * another thread can finish the exchange before our first look at got. */
+    c->there[side] = w->party;
+    c->first[side] = w->right = w->left = w;
+  } else if (c->there[side] & w->party) {
+    w->right = w->left = NULL;
     first = party_in(c, side, w->party);
     w->next = first;
     w->before = first->before;
     first->before = first->before->next = w;
-    return;
-  }
-  c->there[side] |= w->party;
-  if (first) { /* behind all the others */
+  } else { /* behind all the others */
+    c->there[side] |= w->party;
     w->right = first;
     w->left = first->left;
     first->left = first->left->right = w;
-  } else c->first[side] = w->right = w->left = w;
+  }
 }
 static void leave(channel *c, waiter *w, int side) {
   waiter *next = w->next;
@@ -462,9 +470,9 @@ static void even_out(channel *c, bell *b) {
     else return;
   }
 }
-/* The first thing that a woken one does, whatever else became of its wait. */
+/* Whoever was told looks for work left for the others, whatever else became of its wait. */
 static void arrive(channel *c, const waiter *w, int side) {
-  if (!w->told || !(atomic_fetch_and(&c->coming[side], ~w->party) & MORE)) return;
+  if (!(atomic_fetch_and(&c->coming[side], ~w->party) & MORE)) return;
   bell b = {.own = enter(c)};
   atomic_fetch_and(&c->coming[side], ~MORE); /* or the next one would look too, for nothing */
   even_out(c, &b);
@@ -573,7 +581,7 @@ QUICK void chan_woken(channel *c, const waiter *w, int side) {
   t_far = w->far && side_by_side();
   /* Something else may have ended the wait at the same moment: nothing of this one may reach the next. */
   if (w->f && atomic_load(&t_sched->posted)) sched_posted(t_sched, w->f);
-  arrive(c, w, side);
+  if (w->told) arrive(c, w, side);
 }
 static AWAY void chan_woken_away(channel *c, const waiter *w, int side) { chan_woken(c, w, side); }
 /* It goes on, and nobody seems to have woken it: 0, it has to wait again. Else its call is over, all of it is done, and
@@ -645,6 +653,7 @@ QUICK int32_t chan_wait(channel *c, waiter *w, int side, int64_t until, task *so
     t_task->straight = 0;
   }
   if (w->up) look_on(c, w);
+  if (away && until == FOREVER) return chan_waits(c, w, side, FOREVER, soft, 1);
   return away ? chan_wait_away(c, w, side, until, soft) : chan_waits(c, w, side, until, soft, 0);
 }
 QUICK void waiter_new(waiter *w, int64_t v, task *soft) {
@@ -721,8 +730,8 @@ QUICK int32_t chan_recvs(channel *c, int64_t *out, int64_t until, task *soft, co
 /* `mine`: this thread is at it already, and needs no lock (`enter_own`). */
 static __attribute__((noinline)) int32_t chan_send_mine(channel *c, int64_t v, task *soft) { return chan_sends(c, v, FOREVER, soft, 1); }
 static __attribute__((noinline)) int32_t chan_recv_mine(channel *c, int64_t *out, task *soft) { return chan_recvs(c, out, FOREVER, soft, 1); }
-static __attribute__((noinline)) int32_t chan_send(channel *c, int64_t v, int64_t until, task *soft) { return chan_sends(c, v, until, soft, 0); }
-static __attribute__((noinline)) int32_t chan_recv(channel *c, int64_t *out, int64_t until, task *soft) { return chan_recvs(c, out, until, soft, 0); }
+static __attribute__((noinline)) int32_t chan_send(channel *c, int64_t v, task *soft) { return chan_sends(c, v, FOREVER, soft, 0); }
+static __attribute__((noinline)) int32_t chan_recv(channel *c, int64_t *out, task *soft) { return chan_recvs(c, out, FOREVER, soft, 0); }
 
 static void chan_drop(void *p) {
   channel *c = p;
@@ -763,9 +772,9 @@ int32_t __wrap_pion_chan_send(void *ch, int64_t v) {
     return 1;
   }
   if (own) return chan_send_mine(c, v, soft_task());
-  return chan_send(c, v, FOREVER, soft_task());
+  return chan_send(c, v, soft_task());
 }
-int32_t __wrap_pion_chan_try_send(void *ch, int64_t v) { return chan_send(known(ch), v, NOT_AT_ALL, NULL); }
+int32_t __wrap_pion_chan_try_send(void *ch, int64_t v) { return chan_sends(known(ch), v, NOT_AT_ALL, NULL, 0); }
 int32_t __wrap_pion_chan_recv(void *ch, int64_t *out) {
   channel *c = known(ch);
   int own = enter_own(c);
@@ -777,11 +786,11 @@ int32_t __wrap_pion_chan_recv(void *ch, int64_t *out) {
     return 1;
   }
   if (own) return chan_recv_mine(c, out, soft_task());
-  return chan_recv(c, out, FOREVER, soft_task());
+  return chan_recv(c, out, soft_task());
 }
 int32_t __wrap_pion_chan_recv_timeout(void *ch, int64_t ms, int64_t *out) {
   int64_t until = ms <= 0 ? NOT_AT_ALL : now_ns() + (ms > INT64_MAX / 2000000 ? INT64_MAX / 2 : ms * 1000000);
-  return chan_recv(known(ch), out, until, NULL);
+  return chan_recvs(known(ch), out, until, NULL, 0);
 }
 /* Takes what lies there and no more; those that wait to send then fill it again, as many as there is room for. */
 int32_t __wrap_pion_chan_try_drain(void *ch, void *into, int64_t max) {

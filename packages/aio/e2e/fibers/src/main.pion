@@ -69,6 +69,28 @@ fn counts(io : aio::Io) -> Unit {
   expect(words[0] + words[1] + words[2] + text == "one!two!three!shared 3", "still whole")
 }
 
+/// The outer task has its own counts and the inner one has its thread's, even on the same thread.
+fn nested(io : aio::Io, w : World) -> Unit {
+  let one = open(w)
+  io.group(fn(g) {
+    let outer = must(
+      io.concurrent(
+        g,
+        fn() {
+          let value = "task " + clock_monotonic_us().to_string()
+          one.group(fn(inside) {
+            let inner = must(one.concurrent(inside, fn() { value + "!" }), "inner task")
+            expect(one.wait(inner) == value + "!", "a value held by both tasks")
+          })
+        },
+      ),
+      "outer task",
+    )
+    io.wait(outer)
+  })
+  must(one.shutdown(), "shutdown")
+}
+
 /// With one core all of them are on one thread, which is that of the group: Pion's thread-local values and those of C are the same for all.
 fn locals(io : aio::Io, w : World) -> Unit {
   let before = count()
@@ -642,6 +664,7 @@ fn all(io : aio::Io, world : World, cores : Int) -> Unit {
   if cores == 1 {
     parts.push(("thread-local values", fn() { locals(io, world) }))
   } else {
+    parts.push(("one core inside several", fn() { nested(io, world) }))
     parts.push(("changes of thread", fn() { moves(io, world, cores) }))
   }
   for p in parts {

@@ -38,10 +38,45 @@ fn assert_true(b : Bool) -> Unit {
   }
 }
 
-fn assert_eq[T : Eq](a : T, b : T) -> Unit {
+fn assert_eq[T : Eq](a : T, b : T, what : String = "") -> Unit {
   if a != b {
+    if what.length() > 0 {
+      panic("assert_eq failed: \{what}")
+    }
     panic("assert_eq failed")
   }
+}
+
+fn assert_eq_i64(a : Int64, b : Int64, what : String) -> Unit {
+  if a != b {
+    panic("\{what}: got \{a}, want \{b}")
+  }
+}
+
+fn status_name(s : PlaybackStatus) -> String {
+  match s {
+    PlaybackStatus::Paused => "Paused"
+    PlaybackStatus::Playing => "Playing"
+    PlaybackStatus::Buffering => "Buffering"
+    PlaybackStatus::Ended => "Ended"
+    PlaybackStatus::Failed => "Failed"
+  }
+}
+
+fn assert_status(st : PlayerState, want : PlaybackStatus, what : String) -> Unit {
+  if st.status != want {
+    panic("\{what}: status got \{status_name(st.status)}, want \{status_name(want)} (pos_us=\{st.position_us}, buffered_us=\{st.buffered_us})")
+  }
+}
+
+fn wait_status(p : Player, want : PlaybackStatus, timeout_ms : Int) -> PlayerState {
+  let deadline = mono_us() + timeout_ms.to_int64() * 1000L
+  let mut st = p.state()
+  while st.status != want && mono_us() < deadline {
+    unsafe { pion_ffmpeg_player_sleep_ms(5) }
+    st = p.state()
+  }
+  st
 }
 
 /// Generate a synthetic MP4 in memory with distinct colored frames (R = frame index) and 440 Hz tone.
@@ -177,16 +212,16 @@ test "virtual clock A/V playback, pause/resume, device loss, and EOF hold" {
   let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
   let opts = PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }
   let p = ok_pl(Player::open_bytes(media, opts), "Player::open_bytes")
-  assert_eq(p.state().status, PlaybackStatus::Paused)
+  assert_status(p.state(), PlaybackStatus::Paused, "p status")
 
   // First frame appears even while paused.
   let f0 = wait_first_picture(p, 2000)
   assert_true(f0 is Some(_))
   assert_eq(p.picture() is PictureResult::Unchanged, true)
 
-  // Start playback and advance in 20 ms steps.
+  // Start playback and wait for initial A/V prebuffer so status leaves any transient Buffering.
   ok_pl(p.play(), "play")
-  assert_eq(p.state().status, PlaybackStatus::Playing)
+  assert_status(wait_status(p, PlaybackStatus::Playing, 2000), PlaybackStatus::Playing, "play after first picture")
 
   let mut shown = 1
   let mut max_drift_us = 0L
@@ -229,7 +264,7 @@ test "virtual clock A/V playback, pause/resume, device loss, and EOF hold" {
       break
     }
   }
-  assert_eq(p.state().status, PlaybackStatus::Ended)
+  assert_status(p.state(), PlaybackStatus::Ended, "p status")
   assert_eq(p.picture() is PictureResult::Unchanged, true)
   p.close()
   assert_true(wait_workers_zero(2000))
@@ -324,7 +359,7 @@ test "video-only playback uses monotonic system clock and reaches Ended" {
     }
   }
   assert_true(frames >= 10)
-  assert_eq(p.state().status, PlaybackStatus::Ended)
+  assert_status(p.state(), PlaybackStatus::Ended, "p status")
   p.close()
   assert_true(wait_workers_zero(2000))
 }
@@ -422,7 +457,7 @@ test "2s+ audio lag in container: dual-reader Bytes and single-reader Feed never
       break
     }
   }
-  assert_eq(p1.state().status, PlaybackStatus::Ended)
+  assert_status(p1.state(), PlaybackStatus::Ended, "p1 status")
   assert_true(ok_str(sink1.clock(), "clock").written_frames >= 100000L)
   p1.close()
   assert_true(wait_workers_zero(2000))
@@ -444,7 +479,7 @@ test "2s+ audio lag in container: dual-reader Bytes and single-reader Feed never
       break
     }
   }
-  assert_eq(p2.state().status, PlaybackStatus::Ended)
+  assert_status(p2.state(), PlaybackStatus::Ended, "p2 status")
   assert_true(ok_str(sink2.clock(), "clock2").written_frames >= 100000L)
   p2.close()
   let _ = feed.close()
@@ -682,7 +717,7 @@ test "10-minute virtual-clock A/V sync stays within 40ms" {
       break
     }
   }
-  assert_eq(p.state().status, PlaybackStatus::Ended)
+  assert_status(p.state(), PlaybackStatus::Ended, "p status")
   assert_true(shown >= 1000)
   assert_true(max_drift_us <= 40000L)
   p.close()
@@ -845,7 +880,7 @@ test "buffering low/high watermarks freeze clock and resume cleanly on Feed" {
       break
     }
   }
-  assert_eq(p.state().status, PlaybackStatus::Ended)
+  assert_status(p.state(), PlaybackStatus::Ended, "p status")
   p.close()
   let _ = feed.close()
   assert_true(wait_workers_zero(2000))
@@ -956,7 +991,7 @@ test "Stream (HLS) playback through Player::open_stream reaches Ended" {
       break
     }
   }
-  assert_eq(p.state().status, PlaybackStatus::Ended)
+  assert_status(p.state(), PlaybackStatus::Ended, "p status")
   p.close()
   assert_true(wait_workers_zero(3000))
 }
@@ -981,7 +1016,7 @@ test "buffering recovers after UI stall, 60fps/120fps, and byte-capped video que
       break
     }
   }
-  assert_eq(p30.state().status, PlaybackStatus::Ended)
+  assert_status(p30.state(), PlaybackStatus::Ended, "p30 status")
   assert_true(p30.state().dropped_frames > 0L)
   p30.close()
   assert_true(wait_workers_zero(2000))
@@ -1001,7 +1036,7 @@ test "buffering recovers after UI stall, 60fps/120fps, and byte-capped video que
         break
       }
     }
-    assert_eq(p.state().status, PlaybackStatus::Ended)
+    assert_status(p.state(), PlaybackStatus::Ended, "p status")
     p.close()
     assert_true(wait_workers_zero(2000))
   }
@@ -1027,7 +1062,7 @@ test "buffering recovers after UI stall, 60fps/120fps, and byte-capped video que
       break
     }
   }
-  assert_eq(p_cap.state().status, PlaybackStatus::Ended)
+  assert_status(p_cap.state(), PlaybackStatus::Ended, "p_cap status")
   p_cap.close()
   assert_true(wait_workers_zero(2000))
 }
@@ -1047,13 +1082,13 @@ test "replay after Ended works for both A/V and video-only" {
       break
     }
   }
-  assert_eq(p.state().status, PlaybackStatus::Ended)
+  assert_status(p.state(), PlaybackStatus::Ended, "p status")
 
   // Replay from 0.
   ok_pl(p.seek(0L), "seek 0")
-  assert_eq(p.state().status, PlaybackStatus::Paused)
+  assert_status(p.state(), PlaybackStatus::Paused, "p status")
   ok_pl(p.play(), "play 2")
-  assert_eq(p.state().status, PlaybackStatus::Playing)
+  assert_status(wait_status(p, PlaybackStatus::Playing, 2000), PlaybackStatus::Playing, "replay from 0")
   let mut shown2 = 0
   for _ in 0..<150 {
     sink.advance_us(20000L)
@@ -1066,7 +1101,7 @@ test "replay after Ended works for both A/V and video-only" {
     }
   }
   assert_true(shown2 >= 5)
-  assert_eq(p.state().status, PlaybackStatus::Ended)
+  assert_status(p.state(), PlaybackStatus::Ended, "p status")
   p.close()
   assert_true(wait_workers_zero(2000))
 
@@ -1085,12 +1120,12 @@ test "replay after Ended works for both A/V and video-only" {
       break
     }
   }
-  assert_eq(vp.state().status, PlaybackStatus::Ended)
+  assert_status(vp.state(), PlaybackStatus::Ended, "vp status")
   ok_pl(vp.seek(0L), "v seek 0")
-  assert_eq(vp.state().status, PlaybackStatus::Paused)
+  assert_status(vp.state(), PlaybackStatus::Paused, "vp status")
   assert_eq(vp.state().position_us, 0L)
   ok_pl(vp.play(), "v play 2")
-  assert_eq(vp.state().status, PlaybackStatus::Playing)
+  assert_status(wait_status(vp, PlaybackStatus::Playing, 2000), PlaybackStatus::Playing, "video-only replay from 0")
   for _ in 0..<120 {
     vsink.advance_us(20000L)
     unsafe { pion_ffmpeg_player_sleep_ms(2) }
@@ -1100,7 +1135,7 @@ test "replay after Ended works for both A/V and video-only" {
     }
   }
   assert_true(vp.state().position_us >= 800000L)
-  assert_eq(vp.state().status, PlaybackStatus::Ended)
+  assert_status(vp.state(), PlaybackStatus::Ended, "vp status")
   vp.close()
   assert_true(wait_workers_zero(2000))
 }
@@ -1155,7 +1190,7 @@ test "audio shorter than video hands off to monotonic clock and finishes" {
     }
   }
   assert_true(max_pts >= 2500000L)
-  assert_eq(p.state().status, PlaybackStatus::Ended)
+  assert_status(p.state(), PlaybackStatus::Ended, "p status")
   p.close()
   assert_true(wait_workers_zero(2000))
 }
@@ -1313,12 +1348,12 @@ test "does not report Ended while audio remains buffered in sink" {
   }
   assert_true(ok_str(sink.clock(), "clk").written_frames >= 44000L)
   // Still ~1s buffered -> MUST NOT be Ended!
-  assert_eq(p.state().status, PlaybackStatus::Playing)
+  assert_status(p.state(), PlaybackStatus::Playing, "p status")
   sink.advance_us(500000L)
-  assert_eq(p.state().status, PlaybackStatus::Playing)
+  assert_status(p.state(), PlaybackStatus::Playing, "p status")
   // Drain remaining audio -> NOW Ended.
   sink.advance_us(800000L)
-  assert_eq(p.state().status, PlaybackStatus::Ended)
+  assert_status(p.state(), PlaybackStatus::Ended, "p status")
   p.close()
   assert_true(wait_workers_zero(2000))
 }
@@ -1536,11 +1571,11 @@ test "2x speed with audio shorter than video keeps 2x rate after audio ends" {
       break
     }
   }
-  assert_eq(p.state().status, PlaybackStatus::Ended)
+  assert_status(p.state(), PlaybackStatus::Ended, "p status")
   assert_true(steps < 115)
   // Calling play() directly while Ended automatically rewinds to 0 and replays.
   ok_pl(p.play(), "play directly from Ended")
-  assert_eq(p.state().status, PlaybackStatus::Playing)
+  assert_status(wait_status(p, PlaybackStatus::Playing, 2000), PlaybackStatus::Playing, "play directly from Ended")
   assert_true(p.state().position_us < 200000L)
   p.close()
   assert_true(wait_workers_zero(2000))
@@ -1552,11 +1587,13 @@ test "invalid track selection returns BadArg without breaking playback, seek cla
   let p = ok_pl(Player::open_bytes(media, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }), "open tracks/clamp")
   assert_true(wait_first_picture(p, 2000) is Some(_))
   ok_pl(p.play(), "play")
+  // Wait for initial A/V prebuffer so the player is actively Playing before testing invalid track selection.
+  assert_status(wait_status(p, PlaybackStatus::Playing, 2000), PlaybackStatus::Playing, "playing before invalid track selection")
 
   // Invalid audio & subtitle tracks must return BadArg and leave status Playing.
   assert_true(p.select_audio(77) is Err(PlayerError::BadArg))
   assert_true(p.select_subtitles(Some(77)) is Err(PlayerError::BadArg))
-  assert_eq(p.state().status, PlaybackStatus::Playing)
+  assert_status(p.state(), PlaybackStatus::Playing, "playing after invalid track selection")
   assert_true(p.state().subtitle_track is None)
 
   // Seeking past duration clamps to duration_us.
@@ -1575,10 +1612,10 @@ test "invalid track selection returns BadArg without breaking playback, seek cla
     let _ = p.play()
     let _ = p.pause()
   }
-  assert_eq(p.state().status, PlaybackStatus::Paused)
+  assert_status(p.state(), PlaybackStatus::Paused, "paused after play/pause burst")
   let pos_paused = p.state().position_us
   sink.advance_us(100000L)
-  assert_eq(p.state().position_us, pos_paused)
+  assert_eq_i64(p.state().position_us, pos_paused, "position_us stays frozen while paused")
 
   p.close()
   assert_true(wait_workers_zero(2000))

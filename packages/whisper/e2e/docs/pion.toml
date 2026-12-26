@@ -5,6 +5,7 @@ version = "0.1.0"
 [dependencies]
 whisper = { path = "../.." }
 ffmpeg = { path = "../../../ffmpeg" }
+fs = { std = true }
 
 # What a program that uses `whisper` adds: `sh packages/whisper/engine/fetch.sh <target> whisper-libs` puts the engine here,
 # and it ships in `lib/` beside the program.

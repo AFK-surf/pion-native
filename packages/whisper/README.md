@@ -108,7 +108,7 @@ These are `ffmpeg`'s own subtitles, so they can go into a `.srt` and into the pi
 fn subtitle(from : String, model : String, language : String, to : String) -> Result[Int, String] {
   let cues = hear(from, model, language)?
   film(ffmpeg::write_subtitles(to + ".srt", cues))?
-  burn(from, to + ".srt", to)?
+  burn(from, to + ".srt", to)? // `to` is absolute: a filter opens no other path
   Ok(cues.length())
 }
 ```

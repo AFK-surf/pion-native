@@ -1,4 +1,5 @@
 import "ffmpeg"
+import "fs"
 import "whisper"
 
 // Two packages, two kinds of errors: both become text here.
@@ -91,7 +92,7 @@ fn burn(from : String, srt : String, to : String) -> Result[Unit, String] {
 fn subtitle(from : String, model : String, language : String, to : String) -> Result[Int, String] {
   let cues = hear(from, model, language)?
   film(ffmpeg::write_subtitles(to + ".srt", cues))?
-  burn(from, to + ".srt", to)?
+  burn(from, to + ".srt", to)? // `to` is absolute: a filter opens no other path
   Ok(cues.length())
 }
 
@@ -101,7 +102,14 @@ pub fn main(world : World) -> Int {
     io_eprintln(world, "usage: subtitle IN MODEL.bin LANGUAGE OUT.mp4")
     return 2
   }
-  match subtitle(args[1], args[2], args[3], args[4]) {
+  let to = match fs::canonicalize(world, args[4]) {
+    Ok(p) => p
+    Err(e) => {
+      io_eprintln(world, "failed: " + e.message)
+      return 1
+    }
+  }
+  match subtitle(args[1], args[2], args[3], to) {
     Ok(n) => {
       io_println(world, "\{args[4]} and \{args[4]}.srt: \{n} subtitles")
       0

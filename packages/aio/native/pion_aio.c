@@ -343,6 +343,7 @@ struct task {
 };
 static _Thread_local task *t_task;
 static _Thread_local group *t_group;
+static _Thread_local group *t_holds; /* of a task's thread: the group that waits until its closure is gone too */
 #if (defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)) && (defined(__x86_64__) || defined(__aarch64__))
 #define FIBERS 1
 static _Thread_local sched *t_sched; /* of a thread that is in a group of `PION_AIO_FIBERS` */
@@ -2680,9 +2681,9 @@ int32_t pion_aio_shutdown(int64_t h) {
   slot *s = pin(h, K_IO);
   if (!s) return CLOSED;
   io_t *io = s->p;
-  int own = task_in(h) != NULL;
+  int own = task_in(h) != NULL || (t_holds && t_holds->io == io); /* the closure of a task that is over calls it */
 #ifdef FIBERS
-  if (t_sched && t_sched->cur->leaves && t_sched->cur->leaves->io == io) own = 1; /* the closure of a task that is over calls it */
+  if (t_sched && t_sched->cur->leaves && t_sched->cur->leaves->io == io) own = 1;
 #endif
   if (own) { unpin(s); return PION_AIO_E_STUCK; }
   mu_lock(&io->lock);
@@ -2932,8 +2933,8 @@ static void group_less(group *g) {
 #endif
   cv_all(&g->io->cond);
 }
-/* With its pin. */
-static void task_over(task *t) {
+/* With its pin. `holds`: its closure is still there, and whoever runs it says when it is gone. */
+static void task_over(task *t, int holds) {
   io_t *io = t->io;
   slot *s = slot_at(t->self);
 #ifdef FIBERS
@@ -2946,10 +2947,10 @@ static void task_over(task *t) {
 #endif
   if (!t->fib) io_ref(io); /* a thread's own reference goes with its handle */
   mu_lock(&io->lock);
+  io->live--; /* there is room for another one, but the group waits for the closure */
 #ifdef FIBERS
   int fib = t->fib != NULL;
   t->fib = NULL; /* who cancels may come as late as after the end of the group, which frees it */
-  if (fib) io->live--; /* there is room for another one, but the group waits for `task_gone` */
 #endif
   if (t->prev) t->prev->next = t->next;
   else t->in->tasks = t->next;
@@ -2985,10 +2986,11 @@ static void task_over(task *t) {
   close_handle(t->self);
   group *g = t->in;
   unpin(s);
-  mu_lock(&io->lock);
-  io->live--;
-  group_less(g);
-  mu_unlock(&io->lock);
+  if (!holds) {
+    mu_lock(&io->lock);
+    group_less(g);
+    mu_unlock(&io->lock);
+  }
   io_unref(io);
 }
 #ifdef FIBERS
@@ -3010,7 +3012,7 @@ void pion_aio_task_end(void) {
     pion_rc_freeze(f->made);
     pion_rc_inc(f->made);
   }
-  task_over(t);
+  task_over(t, t_holds != NULL);
 }
 void pion_aio_task_wait(int64_t h) {
   slot *s = pin(h, K_TASK);
@@ -3041,9 +3043,14 @@ void pion_aio_task_wait(int64_t h) {
 }
 static void worker_run(worker *w) {
   pion_aio_task_begin(w->task);
+  group *g = t_holds = t_task->in;
   w->run(w->closure);
   pion_aio_task_end();
-  pion_rc_dec(w->closure);
+  pion_rc_dec(w->closure); /* what it held is closed before the group, or `shutdown`, is back */
+  t_holds = NULL;
+  mu_lock(&g->io->lock);
+  group_less(g);
+  mu_unlock(&g->io->lock); /* the group's own thread joins this one before it lets go of the two */
   atomic_store(&w->gone, 1);
 }
 #ifdef _WIN32
@@ -3109,7 +3116,7 @@ int64_t pion_aio_task_start(int64_t h, void *run, const void *cell, void *place,
     else { w->next = g->workers; g->workers = w; }
   }
   if (!e) { unpin(slot_at(r)); return r; }
-  task_over(t); /* takes this pin */
+  task_over(t, 0); /* takes this pin */
   return e;
 }
 void pion_aio_task_cancel(int64_t h) {

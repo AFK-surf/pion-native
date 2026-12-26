@@ -123,7 +123,7 @@ Which implementation runs, and why it is not io_uring where `Auto` could not tak
 pub fn Io::shutdown(self : Io) -> Result[Unit, IoError]
 ```
 
-Cancels every task, closes every handle and waits for the tasks. Batches are closed by the threads they belong to. A read or write that a thread of the library is in the middle of goes on to its end; what it uses is freed after that.
+Cancels every task, closes every handle and waits for the tasks, also until what only they held is closed: a port that one of them listened on is free then. Batches are closed by the threads they belong to. A read or write that a thread of the library is in the middle of goes on to its end; what it uses is freed after that.
 
 - **Errors**: `Stuck` (called by a task of this very `Io`; nothing is done), `Closed` (it was shut down already).
 

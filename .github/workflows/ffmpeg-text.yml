@@ -28,7 +28,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  PION_REV: cdb67f0a341e189b20d0e55d9bb7cae9140f30ed # as in ci.yml
+  PION_REV: e1a7720a4ad6053d246a454209a903cff0bc6c83 # as in ci.yml
 
 jobs:
   text:
@@ -60,9 +60,9 @@ jobs:
           pion-rev: ${{ env.PION_REV }}
           self-test: version
           toolchain-sha256: |
-            linux-x86_64 3f8474761f40df031f88d182cdbf3c877a73644ef5add49f222447f693e91382
-            darwin-arm64 a80de6df9828be23f0090190f1e401d8518688fa5ca6ce9fbb0f116d6bc88c87
-            windows-x86_64 7eab53a8c5992511702fb7fb3a1157288ce90d2109e7ecd7043fd37911777c2c
+            linux-x86_64 00bd68fd1fc7e07d63f6fb19ee66d7fd3307b50443539d67034416f1368ac05c
+            darwin-arm64 cbe070bd7d5e281d698a3288a390ed8a4e93f8f48b68d24b7549f675bf1fd8c5
+            windows-x86_64 95a0c3b32892ec18a1c518ad1754543606853d934e0139319a6a93576ae0e9a9
 
       - name: Build the program
         run: |

@@ -40,7 +40,7 @@ concurrency:
 
 env:
   # Pinned AFK-surf/pion compiler revision (kept in step with ci.yml).
-  PION_REV: cdb67f0a341e189b20d0e55d9bb7cae9140f30ed
+  PION_REV: e1a7720a4ad6053d246a454209a903cff0bc6c83
   # Maximum allowed skipped C tests on macos-15 with bundled `macos-arm64 full`.
   # Failing when this grows prevents tests from silently disappearing.
   MAX_C_SKIPS: "8"
@@ -178,8 +178,8 @@ jobs:
           toolchain-dir: ${{ runner.temp }}/pion-out
           self-test: version
           toolchain-sha256: |
-            linux-x86_64 3f8474761f40df031f88d182cdbf3c877a73644ef5add49f222447f693e91382
-            darwin-arm64 a80de6df9828be23f0090190f1e401d8518688fa5ca6ce9fbb0f116d6bc88c87
+            linux-x86_64 00bd68fd1fc7e07d63f6fb19ee66d7fd3307b50443539d67034416f1368ac05c
+            darwin-arm64 cbe070bd7d5e281d698a3288a390ed8a4e93f8f48b68d24b7549f675bf1fd8c5
 
       - name: Set up pionc
         run: |

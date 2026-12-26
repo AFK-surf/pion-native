@@ -876,6 +876,9 @@ fn build_http11_head_bytes(
     } else if ascii_eq_icase(k, "connection") {
       has_conn = true
     } else if ascii_eq_icase(k, "content-length") {
+      if has_cl || trim_ascii(v) != body_len.to_string() {
+        return Err(RuntimeError::InvalidConfig("Content-Length header does not match body length"))
+      }
       has_cl = true
     }
     sb.write_string(k)

@@ -1,0 +1,410 @@
+import "base64"
+import "dstate_sync"
+import "fs_ops"
+import "seep"
+import "seep_runtime"
+import "seep_s3"
+import "seep_webdav"
+
+test "WebDAV real server object contract" (w : World) {
+  guard env_get(w, "SEEP_INTEROP_WEBDAV_URL") is Some(endpoint) else { return }
+  let auth = match env_get(w, "SEEP_INTEROP_WEBDAV_USER") {
+    Some(user) => seep_webdav::WebDavAuth::Basic(user, env_get(w, "SEEP_INTEROP_WEBDAV_PASSWORD").unwrap_or(""))
+    None => seep_webdav::WebDavAuth::NoAuth
+  }
+  let config = seep_webdav::WebDavConfig::new(endpoint, auth)
+  .with_policy(seep_webdav::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+  let store = match WebDavBlindStore::new(w, config, seep_runtime::HttpHopPolicy::local_http()) {
+    Ok(store) => store
+    Err(error) => panic(error.to_string())
+  }
+  let key = "interop/slot"
+  let original = "original".to_bytes()
+  let created = store.create(key, original)
+  expect(created is Ok(seep::BlindCreate::Created), "create: " + failure_text(store.last_error(), store.last_http_status()))
+  expect(store.exists(key) is Ok(true), "exists: " + failure_text(store.last_error(), store.last_http_status()))
+  expect(store.get(key) == Ok(Some(original)), "get original bytes")
+  expect(store.get_range(key, 0L, 2L) == Ok(Some("or".to_bytes())), "head range")
+  expect(store.get_range(key, 3L, 2L) == Ok(Some("gi".to_bytes())), "middle range")
+  expect(store.get_range(key, 6L, 2L) == Ok(Some("al".to_bytes())), "tail range")
+  let duplicate = store.create(key, "replacement".to_bytes())
+  expect(duplicate is Ok(seep::BlindCreate::Exists), "duplicate create: " + failure_text(store.last_error(), store.last_http_status()))
+  let replacement = "wire-level replacement".to_bytes()
+  let suffix = base64::hex_encode(rand_bytes(8))
+  let plan = interop_ok(seep_webdav::plan_atomic_publish(config, ".tmp", "interop", suffix, key, replacement, false), "plan sequential MOVE")
+  let staged = interop_ok(store.send_spec(plan.put_request), "stage sequential MOVE")
+  expect(seep_webdav::parse_put_response(staged).is_ok(), "staged replacement accepted")
+  let moved = interop_ok(store.send_spec(plan.move_request), "send sequential MOVE")
+  expect(store.delete(plan.temp_rel_path).is_ok(), "delete staged replacement")
+  expect(moved.status == 412, "sequential MOVE Overwrite: F must return 412, got " + moved.status.to_string())
+  expect(store.get(key) == Ok(Some(original)), "duplicate must preserve original bytes")
+  expect(store.delete(key).is_ok(), "delete")
+  expect(store.get(key) is Ok(None), "get deleted object")
+  let absent = store.list("interop/absent/", None, 1000)
+  expect(absent is Ok(page) && page.names.length() == 0 && page.next.is_none(), "missing prefix is empty")
+  expect(store.last_error().is_none() && store.last_http_status().is_none(), "missing prefix leaves no error")
+  let missing_root = match WebDavBlindStore::new(
+    w,
+    seep_webdav::WebDavConfig::{ ..config, endpoint: endpoint + "/no-such-root" },
+    seep_runtime::HttpHopPolicy::local_http(),
+  ) {
+    Ok(store) => store
+    Err(error) => panic(error.to_string())
+  }
+  expect(missing_root.list("", None, 1000) is Err(seep::SeepError::Storage), "missing root is a storage error")
+  expect(missing_root.last_error().is_some() && missing_root.last_http_status() == Some(404), "missing root status: " + failure_text(missing_root.last_error(), missing_root.last_http_status()))
+  missing_root.close()
+  if auth is seep_webdav::WebDavAuth::Basic(user, password) {
+    let denied = match WebDavBlindStore::new(
+      w,
+      seep_webdav::WebDavConfig::{ ..config, auth: seep_webdav::WebDavAuth::Basic(user, password + "-wrong") },
+      seep_runtime::HttpHopPolicy::local_http(),
+    ) {
+      Ok(store) => store
+      Err(error) => panic(error.to_string())
+    }
+    expect(denied.list("", None, 10).is_err(), "WebDAV bad credentials refused")
+    expect(denied.last_error().is_some() && (denied.last_http_status() == Some(401) || denied.last_http_status() == Some(403)), "WebDAV auth status: " + failure_text(denied.last_error(), denied.last_http_status()))
+    denied.close()
+  }
+  if env_get(w, "SEEP_INTEROP_WEBDAV_RO_URL") is Some(readonly) {
+    let ro = match WebDavBlindStore::new(
+      w,
+      seep_webdav::WebDavConfig::{ ..config, endpoint: readonly, auth: seep_webdav::WebDavAuth::NoAuth },
+      seep_runtime::HttpHopPolicy::local_http(),
+    ) {
+      Ok(store) => store
+      Err(error) => panic(error.to_string())
+    }
+    expect(ro.put_stream("readonly-probe", 1L, one_chunk("x".to_bytes())).is_err(), "read-only write refused")
+    expect(ro.last_error().is_some() && (ro.last_http_status() == Some(403) || ro.last_http_status() == Some(405)), "read-only status: " + failure_text(ro.last_error(), ro.last_http_status()))
+    expect(ro.list("", None, 10).is_ok(), "read-only listing succeeds")
+    expect(ro.last_error().is_none() && ro.last_http_status().is_none(), "successful listing clears diagnostics")
+    ro.close()
+  }
+  if env_get(w, "SEEP_INTEROP_CONCURRENT_CREATE").unwrap_or("1") != "0" {
+    check_interop_create_race(w, store, fn(s : Scope, start : AtomicInt, outcome : AtomicInt) -> Unit {
+      let _ = spawn(s, fn() -> Unit {
+        let other = interop_ok(WebDavBlindStore::new(w, config, seep_runtime::HttpHopPolicy::local_http()), "open concurrent writer")
+        compete_for_slot(other, start, outcome)
+        other.close()
+      })
+    })
+  }
+  check_interop_listing(store, "interop/list/", fn() -> String {
+    failure_text(store.last_error(), store.last_http_status())
+  })
+  check_interop_stream(
+    w,
+    fn(length, source) { store.put_stream("interop/stream", length, source) },
+    fn(sink) { store.get_stream("interop/stream", sink) },
+  )
+  expect(store.delete("interop/stream").is_ok(), "delete stream object")
+  check_interop_lifecycle(store)
+  store.close()
+}
+
+test "S3 real server object contract" (w : World) {
+  guard env_get(w, "SEEP_INTEROP_S3_ENDPOINT") is Some(endpoint) else { return }
+  let bucket = env_get(w, "SEEP_INTEROP_S3_BUCKET").unwrap_or("interop-bucket")
+  let access = env_get(w, "SEEP_INTEROP_S3_ACCESS_KEY").unwrap_or("interop-access")
+  let secret = env_get(w, "SEEP_INTEROP_S3_SECRET_KEY").unwrap_or("interop-secret")
+  let config = seep_s3::S3Config::new(endpoint, "us-east-1", bucket, access, secret)
+  .with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+  let store = match S3BlindStore::new(w, config, seep_runtime::HttpHopPolicy::local_http()) {
+    Ok(store) => store
+    Err(error) => panic(error.to_string())
+  }
+  let key = "interop/slot"
+  let original = "original".to_bytes()
+  let created = store.create(key, original)
+  expect(created is Ok(seep::BlindCreate::Created), "create: " + failure_text(store.last_error(), store.last_http_status()))
+  expect(store.exists(key) is Ok(true), "exists: " + failure_text(store.last_error(), store.last_http_status()))
+  expect(store.get(key) == Ok(Some(original)), "get original bytes")
+  expect(store.get_range(key, 0L, 2L) == Ok(Some("or".to_bytes())), "head range")
+  expect(store.get_range(key, 3L, 2L) == Ok(Some("gi".to_bytes())), "middle range")
+  expect(store.get_range(key, 6L, 2L) == Ok(Some("al".to_bytes())), "tail range")
+  let duplicate = store.create(key, "replacement".to_bytes())
+  expect(duplicate is Ok(seep::BlindCreate::Exists), "duplicate create: " + failure_text(store.last_error(), store.last_http_status()))
+  expect(store.get(key) == Ok(Some(original)), "duplicate must preserve original bytes")
+  expect(store.delete(key).is_ok(), "delete")
+  expect(store.get(key) is Ok(None), "get deleted object")
+  let absent = store.list("interop/absent/", None, 1000)
+  expect(absent is Ok(page) && page.names.length() == 0 && page.next.is_none(), "missing prefix is empty")
+  expect(store.last_error().is_none() && store.last_http_status().is_none(), "missing prefix leaves no error")
+  let missing = match S3BlindStore::new(
+    w,
+    seep_s3::S3Config::{ ..config, bucket: "missing-interop-bucket" },
+    seep_runtime::HttpHopPolicy::local_http(),
+  ) {
+    Ok(store) => store
+    Err(error) => panic(error.to_string())
+  }
+  expect(missing.list("", None, 10).is_err(), "missing S3 bucket")
+  expect(missing.last_error().is_some() && missing.last_http_status() == Some(404), "missing bucket status: " + failure_text(missing.last_error(), missing.last_http_status()))
+  missing.close()
+  let denied = match S3BlindStore::new(
+    w,
+    seep_s3::S3Config::{ ..config, secret_key: secret + "-wrong" },
+    seep_runtime::HttpHopPolicy::local_http(),
+  ) {
+    Ok(store) => store
+    Err(error) => panic(error.to_string())
+  }
+  expect(denied.list("", None, 10).is_err(), "S3 bad credentials refused")
+  expect(denied.last_error().is_some() && (denied.last_http_status() == Some(401) || denied.last_http_status() == Some(403)), "S3 auth status: " + failure_text(denied.last_error(), denied.last_http_status()))
+  denied.close()
+
+  check_interop_create_race(w, store, fn(s : Scope, start : AtomicInt, outcome : AtomicInt) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let other = interop_ok(S3BlindStore::new(w, config, seep_runtime::HttpHopPolicy::local_http()), "open concurrent writer")
+      compete_for_slot(other, start, outcome)
+      other.close()
+    })
+  })
+  check_interop_listing(store, "interop/list/", fn() -> String {
+    failure_text(store.last_error(), store.last_http_status())
+  })
+  check_interop_stream(
+    w,
+    fn(length, source) { store.put_stream("interop/stream", length, source) },
+    fn(sink) { store.get_stream("interop/stream", sink) },
+  )
+  expect(store.delete("interop/stream").is_ok(), "delete stream object")
+  check_interop_lifecycle(store)
+  store.close()
+}
+
+fn check_interop_listing[S : seep::BlindStore](store : S, prefix : String, diagnostics : () -> String) -> Unit {
+  let count = 1051
+  for i in 0..<count {
+    let put = store.create(prefix + i.to_string(), "x".to_bytes())
+    expect(put is Ok(seep::BlindCreate::Created), "seed list object " + i.to_string() + ": " + diagnostics())
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let mut cursor : Option[String] = None
+  for page_index in 0..<2 {
+    let page = match store.list(prefix, cursor, 1000) {
+      Ok(page) => page
+      Err(_) => panic("list page " + page_index.to_string() + ": " + diagnostics())
+    }
+    expect(page.names.length() == (if page_index == 0 { 1000 } else { 51 }), "page size")
+    for name in page.names {
+      expect(seen.get(name).is_none(), "duplicate key " + name)
+      seen.set(name, true)
+    }
+    cursor = page.next
+    expect(cursor.is_some() == (page_index == 0), "continuation follows first page only")
+  }
+  for i in 0..<count {
+    let key = prefix + i.to_string()
+    expect(seen.get(key).is_some(), "missing key " + key)
+    expect(store.delete(key).is_ok(), "delete " + key)
+  }
+}
+
+fn check_interop_stream(
+  w : World,
+  put : (Int64, () -> Result[Option[Bytes], seep_runtime::RuntimeError]) -> Result[seep::BlindCreate, BlindHostError],
+  get : ((Bytes) -> Result[Unit, seep_runtime::RuntimeError]) -> Result[Bool, BlindHostError],
+) -> Unit {
+  let size = 4 * 1024 * 1024
+  let payload = Bytes::new(size)
+  for i in 0..<size { payload[i] = (32 + ((i * 17 + i / 1024) % 95)).to_byte() }
+  let mut sent = 0
+  let source = fn() -> Result[Option[Bytes], seep_runtime::RuntimeError] {
+    if sent == size { return Ok(None) }
+    let chunk = payload.slice(sent, sent + 65536)
+    sent = sent + chunk.length()
+    Ok(Some(chunk))
+  }
+  let put_started = fs_ops::monotonic_ns()
+  match put(size.to_int64(), source) {
+    Ok(seep::BlindCreate::Created) => ()
+    Ok(_) => panic("streaming PUT did not create")
+    Err(error) => panic("streaming PUT: " + error.to_string())
+  }
+  let put_ns = fs_ops::monotonic_ns() - put_started
+  expect(sent == size, "complete upload")
+  let mut received = 0
+  let sink = fn(chunk : Bytes) -> Result[Unit, seep_runtime::RuntimeError] {
+    let end = received + chunk.length()
+    expect(end <= size && payload.slice(received, end) == chunk, "streamed bytes at " + received.to_string())
+    received = end
+    Ok(())
+  }
+  let get_started = fs_ops::monotonic_ns()
+  match get(sink) {
+    Ok(true) => ()
+    Ok(false) => panic("streaming GET found no object")
+    Err(error) => panic("streaming GET: " + error.to_string())
+  }
+  let get_ns = fs_ops::monotonic_ns() - get_started
+  expect(received == size, "complete download")
+  let put_rate = size.to_int64() * 1000L / put_ns
+  let get_rate = size.to_int64() * 1000L / get_ns
+  io_println(w, "SEEP_INTEROP_MBPS put=" + put_rate.to_string() + " get=" + get_rate.to_string())
+}
+
+fn interop_ok[T, E](result : Result[T, E], stage : String) -> T {
+  match result {
+    Ok(value) => value
+    Err(_) => panic(stage)
+  }
+}
+
+fn check_interop_lifecycle[S : seep::BlindStore](store : S) -> Unit {
+  let domain = test_domain()
+  let alice = make_identity(domain)
+  let bob = make_identity(domain)
+  let first_key = rand_bytes(32)
+  let roster = interop_ok(seep::SignedRoster::create(domain, rand_bytes(32), alice, first_key, rand_bytes(32), rand_bytes(32)), "create roster")
+  let admit = interop_ok(roster.sign_admit(alice, bob.device_card(), rand_bytes(32), first_key, rand_bytes(32), rand_bytes(32)), "admit second node")
+  let _ = interop_ok(roster.apply(admit), "apply admission")
+  let alice_keys = interop_ok(seep::BlindKeys::new(domain, roster.epoch_id(), interop_ok(roster.open_epoch(alice), "open first epoch for writer")), "first writer keys")
+  let bob_keys = interop_ok(seep::BlindKeys::new(domain, roster.epoch_id(), interop_ok(roster.open_epoch(bob), "open first epoch for reader")), "first reader keys")
+  let writer_db = interop_ok(BlindStateDb::open_in_memory(), "open writer database")
+  let reader_path = temp_db_path("interop-reader")
+  let reader_db = interop_ok(BlindStateDb::open(reader_path), "open reader database")
+  let writer = interop_ok(BlindHost::new(alice_keys, roster, alice, writer_db, true, 1000L), "open writer")
+  let reader = interop_ok(BlindHost::new(bob_keys, roster, bob, reader_db, false, 1000L), "open reader")
+  let original = "first epoch durable data".to_bytes()
+  let live_bytes = "second epoch durable data".to_bytes()
+  let dead_bytes = "second epoch removed data".to_bytes()
+  let manifests : Map[String, dstate_sync::PackedBlobManifest] = Map::new()
+  let chunks_by_digest : Map[String, Array[Bytes]] = Map::new()
+  let blobs : Array[dstate_sync::PackedBlobManifest] = []
+  for data in [original, live_bytes, dead_bytes] {
+    let (manifest, chunks) = build_blob_chunks(data)
+    let id = base64::hex_encode(manifest.digest)
+    manifests.set(id, manifest)
+    chunks_by_digest.set(id, chunks)
+    blobs.push(manifest)
+  }
+  let load = fn(digest : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] {
+    match manifests.get(base64::hex_encode(digest)) {
+      Some(manifest) => Ok(manifest)
+      None => Err(seep::SeepError::InvalidFrame)
+    }
+  }
+  let first_seal = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+    seal_pack_from_chunks(alice_keys, job, chunks_by_digest)
+  }
+  let actor = alice.device_card().actor_id()
+  let first_batch = make_blob_delta(actor, 1L, "interop-first", "blob", blobs[0])
+  let first = interop_ok(writer.publish_batch(store, roster, first_batch, rand_bytes(12), rand_bytes(32), 2000L, load, first_seal), "publish first epoch")
+  expect(first.faults.length() == 0 && first.blobs_uploaded == 1, "publish first blob")
+  let pulled = interop_ok(reader.catch_up(store, 2100L, load, first_seal), "pull first epoch")
+  expect(pulled.faults.length() == 0 && pulled.changed, "second node pulled first epoch")
+  check_interop_blob(store, reader, bob_keys, "interop-first", blobs[0], original)
+
+  let advance = interop_ok(roster.sign_epoch_advance(alice, rand_bytes(32), [rand_bytes(32), rand_bytes(32)], rand_bytes(32)), "sign key rotation")
+  let _ = interop_ok(roster.apply(advance), "apply key rotation")
+  let alice_next = interop_ok(seep::BlindKeys::new(domain, roster.epoch_id(), interop_ok(roster.open_epoch(alice), "open new epoch for writer")), "new writer keys")
+  let bob_next = interop_ok(seep::BlindKeys::new(domain, roster.epoch_id(), interop_ok(roster.open_epoch(bob), "open new epoch for reader")), "new reader keys")
+  let _ = interop_ok(writer.rotate(alice_next, roster, 3000L), "rotate writer")
+  let _ = interop_ok(reader.rotate(bob_next, roster, 3000L), "rotate reader")
+  let seal = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+    seal_pack_from_chunks(alice_next, job, chunks_by_digest)
+  }
+  for i in 1..=2 {
+    let seq = (i + 1).to_int64()
+    let entity = if i == 1 { "interop-live" } else { "interop-dead" }
+    let batch = make_blob_delta(actor, seq, entity, "blob", blobs[i])
+    let published = interop_ok(writer.publish_batch(store, roster, batch, rand_bytes(12), rand_bytes(32), 3000L + seq * 10L, load, seal), "publish after rotation")
+    expect(published.faults.length() == 0 && published.blobs_uploaded == 1, "new epoch blob uploaded")
+  }
+  let second_pull = interop_ok(reader.catch_up(store, 3100L, load, seal), "pull after rotation")
+  expect(second_pull.faults.length() == 0 && second_pull.changed, "second node pulled new epoch")
+  check_interop_blob(store, reader, bob_next, "interop-live", blobs[1], live_bytes)
+  let dead_objects = check_interop_blob(store, reader, bob_next, "interop-dead", blobs[2], dead_bytes)
+
+  let snapshot = writer.replica().snapshot()
+  let since = dstate_sync::extract_delta_ctx(snapshot, dstate_sync::DotContext::new()).ctx
+  let _ = snapshot.remove_local_field("interop-dead", "blob", dstate_sync::Dot::new(actor, 10L))
+  let removed = interop_ok(writer.publish_batch(store, roster, dstate_sync::extract_delta_ctx(snapshot, since), rand_bytes(12), rand_bytes(32), 3200L, load, seal), "publish blob reference removal")
+  expect(removed.faults.length() == 0, "reference removal accepted")
+  let collected_at = 3300L
+  expect(interop_ok(writer.collect(store, collected_at), "observe dead objects") == 0, "observe before grace expires")
+  let due = collected_at + seep::blind_grace_ms
+  for name in dead_objects { expect(store.exists(name) is Ok(true), "marked object still exists") }
+  expect(interop_ok(writer.collect(store, due), "sweep dead objects") >= dead_objects.length(), "sweep removes dead objects after grace")
+  for name in dead_objects { expect(store.exists(name) is Ok(false), "swept object absent") }
+
+  let _ = interop_ok(reader_db.close(), "close reader database")
+  let reopened = interop_ok(BlindStateDb::open(reader_path), "reopen reader database")
+  let restored = interop_ok(BlindHost::restore(bob_next, roster, bob, reopened, false), "cold restore reader")
+  let restored_pull = interop_ok(restored.catch_up(store, due + 100L, load, seal), "pull after cold restore")
+  expect(restored_pull.faults.length() == 0, "cold restore catches up")
+  expect(restored.replica().snapshot().get_cell("interop-dead", "blob").is_none(), "cold restore sees tombstone")
+  check_interop_blob(store, restored, bob_next, "interop-live", blobs[1], live_bytes)
+  let _ = interop_ok(reopened.close(), "close restored database")
+  let _ = interop_ok(writer_db.close(), "close writer database")
+  cleanup_db(reader_path)
+}
+
+fn check_interop_blob[S : seep::BlindStore](
+  store : S,
+  host : BlindHost,
+  keys : seep::BlindKeys,
+  entity : String,
+  manifest : dstate_sync::PackedBlobManifest,
+  expected : Bytes,
+) -> Array[String] {
+  let cell = host.replica().snapshot().get_cell(entity, "blob")
+  let expected_ref = interop_ok(manifest.blob_ref(), "make expected blob reference")
+  expect(cell is Some(found) && dstate_sync::cell_value_eq(found.value, dstate_sync::CellValue::BlobRef(expected_ref)), "replicated blob reference")
+  let pointers = host.replica().blob_pointers(manifest.digest)
+  expect(pointers.length() > 0, "reader resolved blob pointer")
+  let verifier = interop_ok(keys.begin_blob_verify(manifest.digest, pointers[0]), "open blob reader")
+  let mut actual = Bytes::new(0)
+  let objects : Array[String] = []
+  while interop_ok(verifier.next_object(), "resolve blob object") is Some(name) {
+    objects.push(name)
+    guard interop_ok(store.get(name), "fetch blob object") is Some(payload) else { panic("blob object missing") }
+    for chunk in interop_ok(verifier.accept(payload), "decode blob object") {
+      actual = actual.concat(chunk)
+    }
+  }
+  let _ = interop_ok(verifier.finish(), "verify whole blob")
+  expect(actual == expected, "restored blob bytes match")
+  objects
+}
+
+fn check_interop_create_race[S : seep::BlindStore](
+  w : World,
+  store : S,
+  spawn_contender : (Scope, AtomicInt, AtomicInt) -> Unit,
+) -> Unit {
+  let key = "interop/race-slot"
+  let start = AtomicInt::new(0)
+  let outcome = AtomicInt::new(-1)
+  let mut first = Err(seep::SeepError::State)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn_contender(s, start, outcome)
+    while start.load() == 0 { sleep_ms(w, 1) }
+    first = store.create(key, "first writer".to_bytes())
+  })
+  let expected = match first {
+    Ok(seep::BlindCreate::Created) => {
+      expect(outcome.load() == 0, "competing create must report Exists")
+      "first writer"
+    }
+    Ok(seep::BlindCreate::Exists) => {
+      expect(outcome.load() == 1, "one competing create must win")
+      "second writer"
+    }
+    _ => panic("first competing create failed")
+  }
+  expect(store.get(key) == Ok(Some(expected.to_bytes())), "race preserves winner's bytes")
+  expect(store.delete(key).is_ok(), "delete race object")
+}
+
+fn compete_for_slot[S : seep::BlindStore](store : S, start : AtomicInt, outcome : AtomicInt) -> Unit {
+  start.store(1)
+  match store.create("interop/race-slot", "second writer".to_bytes()) {
+    Ok(seep::BlindCreate::Created) => outcome.store(1)
+    Ok(seep::BlindCreate::Exists) => outcome.store(0)
+    _ => ()
+  }
+}

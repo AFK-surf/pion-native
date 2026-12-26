@@ -1231,12 +1231,9 @@ fn WebDavBlindStore::list_all_under(self : WebDavBlindStore, prefix : String) ->
       Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
     }
     let view = self.send_spec(req)?
-    if view.status == 404 || view.status == 410 {
-      continue
-    }
     let parsed = match seep_webdav::parse_propfind_response(self.cfg, dir, seep_webdav::DavDepth::One, view, limits) {
       Ok(p) => p
-      Err(seep_webdav::WebDavError::NotFound(_, _)) => continue
+      Err(seep_webdav::WebDavError::NotFound(_, _)) if dir.length() > 0 => continue
       Err(e) => return Err(webdav_failure(e, view.status))
     }
     let items : Array[WebDavScanItem] = []
@@ -1367,6 +1364,9 @@ fn WebDavBlindStore::put_stream_op(
   content_length : Int64,
   read_chunk : () -> Result[Option[Bytes], seep_runtime::RuntimeError],
 ) -> Result[seep::BlindCreate, StoreFailure] {
+  if content_length < 0L {
+    return Err(local_failure(BlindHostError::InvalidConfig("negative content_length")))
+  }
   if self.ensure_parent_dirs(name) is Err(e) {
     return Err(e)
   }
@@ -1381,7 +1381,14 @@ fn WebDavBlindStore::put_stream_op(
   if self.ensure_parent_dirs(plan.temp_rel_path) is Err(e) {
     return Err(e)
   }
-  let put_headers = merge_extra_headers(hop_headers_from_webdav(plan.put_request.headers), self.extra_headers)
+  // The empty planning body does not describe the actual stream length.
+  let headers : Array[(String, String)] = []
+  for header in plan.put_request.headers {
+    if ascii_lower_str(header.name) != "content-length" {
+      headers.push((header.name, header.value))
+    }
+  }
+  let put_headers = merge_extra_headers(headers, self.extra_headers)
   let (put_res, put_attempts) = self.hop.send_stream_with_attempts(
     self.world,
     "PUT",
@@ -1399,33 +1406,46 @@ fn WebDavBlindStore::put_stream_op(
     }
     Err(e) => return Err(local_failure(BlindHostError::Runtime(e)))
   }
-  let move_view = match self.send_spec(plan.move_request) {
-    Ok(v) => v
-    Err(e) => return Err(e)
-  }
-  if move_view.status == 412 {
-    let _ = self.delete_raw(plan.temp_rel_path)
-    if !is_content_addressed_blind_path(name) {
-      return Ok(seep::BlindCreate::Exists)
+  self.finish_atomic_publish(plan, name, content_length)
+}
+
+fn WebDavBlindStore::finish_atomic_publish(
+  self : WebDavBlindStore,
+  plan : seep_webdav::AtomicPublishPlan,
+  name : String,
+  expected_len : Int64,
+) -> Result[seep::BlindCreate, StoreFailure] {
+  let mut response = self.send_spec(plan.move_request)
+  for delay in [10, 25, 50] {
+    if response is Ok(view) && view.status == 423 {
+      sleep_ms(self.world, delay)
+      response = self.send_spec(plan.move_request)
+    } else {
+      break
     }
-    return match self.verify_existing_len(name, content_length) {
-      Ok(Some(existing)) => Ok(existing)
-      Ok(None) | Err(_) => Ok(seep::BlindCreate::Exists)
-    }
   }
-  match seep_webdav::parse_move_response(move_view) {
-    Ok(_) => Ok(seep::BlindCreate::Created)
-    Err(seep_webdav::WebDavError::Conflict(_)) => {
+  let view = match response {
+    Ok(view) => view
+    Err(error) => {
       let _ = self.delete_raw(plan.temp_rel_path)
+      return Err(error)
+    }
+  }
+  match seep_webdav::parse_move_response(view) {
+    Ok(_) => Ok(seep::BlindCreate::Created)
+    Err(error) => {
+      let _ = self.delete_raw(plan.temp_rel_path)
+      if view.status != 412 && !(error is seep_webdav::WebDavError::Conflict(_)) {
+        return Err(webdav_failure(error, view.status))
+      }
       if !is_content_addressed_blind_path(name) {
         return Ok(seep::BlindCreate::Exists)
       }
-      match self.verify_existing_len(name, content_length) {
+      match self.verify_existing_len(name, expected_len) {
         Ok(Some(existing)) => Ok(existing)
         Ok(None) | Err(_) => Ok(seep::BlindCreate::Exists)
       }
     }
-    Err(e) => Err(webdav_failure(e, move_view.status))
   }
 }
 
@@ -1514,31 +1534,7 @@ fn WebDavBlindStore::create_op(
     Ok(_) => ()
     Err(e) => return Err(webdav_failure(e, put_view.status))
   }
-  let move_view = self.send_spec(plan.move_request)?
-  if move_view.status == 412 {
-    let _ = self.delete_raw(plan.temp_rel_path)
-    if !is_content_addressed_blind_path(name) {
-      return Ok(seep::BlindCreate::Exists)
-    }
-    return match self.verify_existing_len(name, expected_len) {
-      Ok(Some(existing)) => Ok(existing)
-      Ok(None) | Err(_) => Ok(seep::BlindCreate::Exists)
-    }
-  }
-  match seep_webdav::parse_move_response(move_view) {
-    Ok(_) => Ok(seep::BlindCreate::Created)
-    Err(seep_webdav::WebDavError::Conflict(_)) => {
-      let _ = self.delete_raw(plan.temp_rel_path)
-      if !is_content_addressed_blind_path(name) {
-        return Ok(seep::BlindCreate::Exists)
-      }
-      match self.verify_existing_len(name, expected_len) {
-        Ok(Some(existing)) => Ok(existing)
-        Ok(None) | Err(_) => Ok(seep::BlindCreate::Exists)
-      }
-    }
-    Err(e) => Err(webdav_failure(e, move_view.status))
-  }
+  self.finish_atomic_publish(plan, name, expected_len)
 }
 
 fn WebDavBlindStore::delete_op(self : WebDavBlindStore, name : String) -> Result[Unit, StoreFailure] {

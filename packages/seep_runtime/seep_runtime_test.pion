@@ -564,3 +564,25 @@ test "relay mesh 409 retry shares the call deadline" (w : World) {
     expect(result is Err(RuntimeError::Conflict(msg)) && msg.contains("http_status=409"), "retain conflict diagnosis")
   })
 }
+
+test "HTTP hop rejects inconsistent content length before writing" (w : World) {
+  let hop = HttpHop::new(HttpHopPolicy::local_http())
+  let url = "http://127.0.0.1:1/upload"
+  for headers in [[("Content-Length", "0")], [("Content-Length", "4"), ("content-length", "4")]] {
+    let (result, attempts) = hop.send_stream_with_attempts(
+      w,
+      "PUT",
+      url,
+      headers,
+      4L,
+      fn() -> Result[Option[Bytes], RuntimeError] { panic("body read before header validation") },
+      fn(_chunk : Bytes) -> Result[Unit, RuntimeError] { Ok(()) },
+    )
+    expect(
+      result is Err(RuntimeError::InvalidConfig(message)) && message == "Content-Length header does not match body length",
+      "invalid content length must be rejected",
+    )
+    expect(attempts.length() == 0, "no HTTP request attempted")
+  }
+  hop.close(w)
+}

@@ -6,6 +6,7 @@ int32_t pion_aio_test_here(int32_t what), pion_aio_test_brisk(void), pion_aio_te
 int64_t pion_aio_test_unstuck(void), pion_aio_test_woken_looks(void), pion_aio_test_watch_calls(void), pion_aio_test_left(void);
 int64_t pion_aio_test_guest_looks(void);
 void pion_aio_test_doze(int64_t ns), pion_aio_test_rob(int32_t yes), pion_aio_test_quick(int32_t yes), pion_aio_test_get_on(int32_t yes);
+void pion_aio_test_second(int64_t ns), pion_aio_test_soon(int64_t *out);
 enum { HERE_IDLE, HERE_LOOKS, HERE_DOZES, HERE_HAND, HERE_RING, HERE_PACE, HERE_SLOW, HERE_TALKS, HERE_GAVE_UP };
 #define HERE(what) pion_aio_test_here(HERE_##what) /* threads of this Io with nothing to do, and so on; of this thread; of this task */
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
@@ -44,12 +45,14 @@ static void is_called(chan *to, chan *back) {
 /* One that waited at the waker's own thread need not wait until the waker is done with what it computes, while another thread
  * has nothing to do, whatever the waker did (`GOES_ON` to `KEPT`): it goes on for long after each wake, so another thread is
  * called at once, and roused if it `dozes`; or for once, and then another one is called when it uses a channel again, or wakes
- * one more. The last one that it woke is taken out of its hand by whoever looks, and when nobody does, within 40 ms (`KEPT`):
- * the others must not need that, so what they took is only counted when they did without. */
+ * one more. The last one that it woke is taken out of its hand by whoever looks, and when nobody does, `stall_watch` calls the
+ * others as it sees it there for the second time, 20 ms after the first (`KEPT`). No time is measured, since the system may keep
+ * any thread from its turn, `stall_watch` too: what counts is how often that one looked and called. Now and then somebody else
+ * does what a way should do itself, or it takes another call: so not each round has to go as it should, but one. */
 enum { GOES_ON, BY_LOCK, ROUSES, AGAIN, ONE_MORE, KEPT, WAYS };
-#define GOT_ROBBED (INT64_MAX - 1) /* such a round tells nothing, nor does one that did not begin with both of them here */
-#define NOT_HERE INT64_MAX
-typedef struct { chan *to[2], *there, *back; lock m; int way, alone; int64_t took, at[2]; _Atomic int wait, ran; } waker;
+enum { NOT_HERE, HELPED, ITS_WAY, WENT }; /* it did not begin with both of them here; it did not go as it should */
+enum { SAW, FIRST, CALLS, NAP, SOON }; /* of `pion_aio_test_soon` */
+typedef struct { chan *to[2], *there, *back; lock m; int way, alone, went; int64_t at[2]; _Atomic int wait, ran; } waker;
 static void is_woken(fjob *j) {
   waker *w = (waker *)(uintptr_t)j->a;
   int64_t v;
@@ -74,7 +77,8 @@ static void wakes_one(fjob *j) {
   j->got = this_thread();
   int here = comes_here(w->to[0], w->back, &w->wait) & comes_here(w->to[1], w->back, &w->wait);
   here = here && w->at[0] == this_thread() && w->at[1] == this_thread();
-  if (j->nth) IS(pion_aio_sleep(j->io, 50), 0); /* nobody has anything to do: `stall_watch` stops looking so often, and has to begin again */
+  /* Nobody has anything to do, so `stall_watch` stops looking so often: this one that goes on has to call it. */
+  for (int64_t calls = pion_aio_test_watch_calls(); j->nth && pion_aio_test_watch_calls() == calls;) IS(pion_aio_sleep(j->io, 50), 0);
   do {
     if (dozes) pion_aio_test_doze(100000000000);
     IS(__wrap_pion_chan_send(w->there, 0), 1);
@@ -83,20 +87,25 @@ static void wakes_one(fjob *j) {
     for (int64_t end = now_us() + 2000; now_us() < end && (!HERE(IDLE) || (dozes ? !HERE(DOZES) : HERE(LOOKS)));) {}
   } while (!HERE(IDLE) || (dozes ? !HERE(DOZES) : HERE(LOOKS)));
   pion_aio_test_quick(quick);
-  int64_t robbed = pion_aio_test_unstuck(), from = now_us(), most = !w->alone ? INT64_MAX : way == KEPT ? 50000 : 5000;
+  int64_t robbed = pion_aio_test_unstuck(), seen[SOON], from = now_us(), most = !w->alone ? INT64_MAX : way == KEPT ? 50000 : 5000;
+  pion_aio_test_soon(NULL);
   if (way == BY_LOCK) __wrap_pion_mutex_unlock(&w->m);
   else IS(__wrap_pion_chan_send(w->to[0], 1), 1);
   if (way == AGAIN) IS(__wrap_pion_chan_send(w->back, 1), 1);
   if (way == ONE_MORE) IS(__wrap_pion_chan_send(w->to[1], 1), 1);
   while (atomic_load(&w->ran) < 1 + (way == ONE_MORE) && now_us() - from < most) {}
-  w->took = !here ? NOT_HERE : way == KEPT || pion_aio_test_unstuck() <= robbed + (way == ONE_MORE) ? now_us() - from : GOT_ROBBED;
+  pion_aio_test_soon(seen);
+  int own = way == KEPT ? seen[CALLS] == 1 : !seen[CALLS] && pion_aio_test_unstuck() <= robbed + (way == ONE_MORE);
+  w->went = !here ? NOT_HERE : own ? ITS_WAY : HELPED;
+  if (way == KEPT && seen[CALLS]) IS(seen[FIRST], 2);
+  CHECK(seen[NAP] <= 20000000);
   if (dozes) pion_aio_test_doze(0);
   if (way != BY_LOCK && way != ONE_MORE) IS(__wrap_pion_chan_send(w->to[1], 1), 1);
   if (way == AGAIN) IS(__wrap_pion_chan_recv(w->back, &v), 1);
   __wrap_pion_chan_close(w->there);
   pion_aio_stay(-1);
 }
-static int64_t wakes_in(int64_t io, int way, int alone, int first) {
+static int wakes_in(int64_t io, int way, int alone, int first) {
   waker w = {.to = {CHAN(1), CHAN(1)}, .there = CHAN(1), .back = CHAN(1), .m = {.mu = PTHREAD_MUTEX_INITIALIZER}, .way = way, .alone = alone};
   fjob j[4];
   IS(pion_aio_group_enter(io), 0);
@@ -110,22 +119,19 @@ static int64_t wakes_in(int64_t io, int way, int alone, int first) {
   for (int i = 0; i < 2; i++) pion_rc_dec(w.to[i]);
   pion_rc_dec(w.there);
   pion_rc_dec(w.back);
-  return w.took;
+  return w.went;
 }
 static void test_woken_ways(int64_t io) {
+  pion_aio_test_second(100000000000); /* `stall_watch` does not look by itself: whoever has something to do again has to call it */
   meet(&(fjob){.io = io}); /* so there are all threads */
   for (int way = 0; way < WAYS; way++) {
-    int64_t least = INT64_MAX, most = way == KEPT ? 100000 : 10000, from = now_us(); /* without its own way it would take what `KEPT` does */
-    int rounds = 0, away = 0, robbed = 0;
-    for (; rounds < 3 || ((rounds < 30 || now_us() - from < 3000000) && least >= most); rounds++) {
-      int64_t took = wakes_in(io, way, 0, !rounds);
-      if (took < least) least = took;
-      away += took == NOT_HERE;
-      robbed += took == GOT_ROBBED;
+    int n[WENT] = {0};
+    for (int round = 1; round <= 3 || !n[ITS_WAY]; round++) {
+      n[wakes_in(io, way, 0, round == 1)]++;
+      if (round == 100) fprintf(stderr, "way %d: of 100 rounds %d did not begin here, and %d did not go as they should\n", way, n[NOT_HERE], n[HELPED]);
     }
-    if (least >= most || getenv("SHOW")) fprintf(stderr, "way %d: %lld us at best; of %d rounds %d did not begin here, in %d somebody who looked was needed\n", way, (long long)least, rounds, away, robbed);
-    CHECK(least < most);
   }
+  pion_aio_test_second(1000000000);
 }
 static void *sits_by(void *p) {
   fjob *of = p, j = {.f = gets_one, .io = of->io, .in = of->in};

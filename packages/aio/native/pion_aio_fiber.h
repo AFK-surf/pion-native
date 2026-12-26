@@ -1181,9 +1181,42 @@ int64_t pion_aio_test_watch_calls(void);
 int64_t pion_aio_test_watch_calls(void) { return atomic_load(&g_watch_calls); }
 #define LOOK_NOW() atomic_load(&g_look_now)
 #define LOOKS_NOW() atomic_store(&g_look_now, 0)
+/* From here on that thread sleeps for so long, instead of a second, while nobody has anything to do. */
+static _Atomic int64_t g_second = 1000000000;
+#define SECOND() atomic_load(&g_second)
+void pion_aio_test_second(int64_t ns);
+void pion_aio_test_second(int64_t ns) {
+  atomic_store(&g_second, ns);
+  pion_aio_test_look();
+}
+/* What `soon_seen` did since this was cleared last, which happens where `out` is NULL, together with what it knew. `g_watch_lock`. */
+static struct {
+  int64_t saw;   /* so often it found something in a hand */
+  int64_t first; /* at which of these it called whoever sleeps for the first time, 0: never */
+  int64_t calls; /* so often it did that */
+  int64_t nap;   /* so long it was to its next look at most, in ns */
+} g_soon;
+void pion_aio_test_soon(int64_t *out);
+void pion_aio_test_soon(int64_t *out) {
+  pthread_mutex_lock(&g_watch_lock);
+  if (out) memcpy(out, &g_soon, sizeof g_soon);
+  else {
+    memset(&g_soon, 0, sizeof g_soon);
+    for (sched *s = g_watched; s; s = s->next) s->held_at = -1;
+  }
+  pthread_mutex_unlock(&g_watch_lock);
+}
+static void soon_looked(int called) {
+  int any = 0;
+  for (sched *s = g_watched; s; s = s->next) any |= s->held_at != -1;
+  g_soon.saw += any;
+  g_soon.calls += called;
+  if (called && !g_soon.first) g_soon.first = g_soon.saw;
+}
 #else
 #define LOOK_NOW() 0
 #define LOOKS_NOW() ((void)0)
+#define SECOND() 1000000000
 #endif
 /* With `g_watch_lock`: until then, or until something changed. */
 static void watch_until(int64_t at) {
@@ -1210,6 +1243,9 @@ static void soon_seen(void) {
     s->held_at = has ? beat : -1;
   }
   if (runs) atomic_store(&g_brisk, 1);
+#ifdef PION_AIO_TESTING
+  soon_looked(kept);
+#endif
   for (sched *s = g_watched; kept && s; s = s->next)
     if (atomic_load(&s->rests)) { atomic_store(&s->find, 1); sched_poke(s); }
 }
@@ -1218,9 +1254,14 @@ static void *stall_watch(void *v) {
   int64_t next = 0; /* never sooner: a thread that waits for the kernel again and again would else call it each time */
   for (int more = 1; more;) {
     pthread_mutex_lock(&g_watch_lock);
-    for (int64_t end = now_ns() + 1000000000, now; !LOOK_NOW() && (now = now_ns()) < end;) {
+    for (int64_t end = now_ns() + SECOND(), now; !LOOK_NOW() && (now = now_ns()) < end;) {
       if (atomic_load(&g_brisk) && now >= next) { next = now + HELD_MOST; soon_seen(); }
-      watch_until(atomic_load(&g_brisk) && next < end ? next : end);
+      int soon = atomic_load(&g_brisk);
+      int64_t at = soon && next < end ? next : end;
+#ifdef PION_AIO_TESTING
+      if (soon && at - now > g_soon.nap) g_soon.nap = at - now;
+#endif
+      watch_until(at);
     }
     LOOKS_NOW();
     for (sched *s = g_watched; s; s = s->next) {

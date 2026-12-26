@@ -3246,6 +3246,17 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
         return status_of(rc);
     }
     r->start_us = r->fmt->start_time == AV_NOPTS_VALUE ? 0 : r->fmt->start_time;
+    // Of H.264 that does not say how far its pictures are out of order FFmpeg looks at seven before it knows when they
+    // start. With one a second it gives up earlier in a Matroska file, and takes the start of the subtitles for the file's.
+    for (unsigned i = 0; r->fmt->start_time != AV_NOPTS_VALUE && i < r->fmt->nb_streams; i++) {
+        AVStream *st = r->fmt->streams[i];
+        const AVIndexEntry *first = st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || st->start_time != AV_NOPTS_VALUE
+                                        ? NULL
+                                        : avformat_index_get_entry(st, 0);
+        if (first != NULL && first->timestamp != AV_NOPTS_VALUE) {
+            r->start_us = FFMIN(r->start_us, near_us(first->timestamp, st->time_base));
+        }
+    }
     if (clamp_us(r->start_us) != r->start_us) {
         return AVERROR_INVALIDDATA;
     }
@@ -6406,7 +6417,7 @@ static int64_t usual_bits(const AVCodec *codec, int width, int height, AVRationa
 }
 
 // The same as a setting. OpenH264 needs more bits than others for a film with much going on, so it may take them, and is
-// held back where a film needs few: no finer than this, x264's defaults look the same there.
+// held back where a film needs few: no finer than this, which is about where x264's defaults end up there.
 static void set_usual_rate(AVCodecContext *c, const AVCodec *codec, int width, int height, AVRational rate) {
     c->bit_rate = usual_bits(codec, width, height, rate);
     if (strcmp(codec->name, "libopenh264") == 0) {

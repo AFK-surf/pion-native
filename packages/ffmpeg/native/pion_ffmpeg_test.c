@@ -1581,10 +1581,11 @@ static int64_t noisy(const char *encoder, const char *options, int64_t bits) {
     CHECK(w > 0);
     static uint8_t rgba[NW * NH * 4];
     uint32_t dice = 1;
+    int calm = strcmp(encoder, "libopenh264") == 0 ? 4 : 1; // of more noise it makes as much with any number of bits
     for (int i = 0; i < 10; i++) {
         for (size_t k = 0; k < sizeof(rgba); k++) {
             dice = dice * 1664525u + 1013904223u;
-            rgba[k] = k % 4 == 3 ? 255 : (uint8_t)(dice >> 24);
+            rgba[k] = k % 4 == 3 ? 255 : (uint8_t)((dice >> 24) / calm);
         }
         EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
     }

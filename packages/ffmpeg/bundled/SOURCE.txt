@@ -4,8 +4,8 @@ the FFmpeg project.
 
 FFmpeg @VERSION@ and what is linked into it are unmodified. sources.tsv lists the address and the SHA-256 of
 every source archive, BUILD.txt the compiler and the configure line. The scripts that build these libraries
-are in the directory packages/ffmpeg/bundled of https://github.com/AFK-surf/pion-native; the Linux libraries
-also contain the two files of its shims/, under the MIT licence.
+are in the directory packages/ffmpeg/bundled of https://github.com/AFK-surf/pion-native; the Linux and Windows
+libraries also contain files of its shims/, under the MIT licence.
 
 You may replace the libraries by your own build of them. The other files here are the licences of what they
 contain.

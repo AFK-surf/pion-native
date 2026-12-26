@@ -345,6 +345,8 @@ try it:
   `pionc` from before 26 December 2026 works, but nothing moves there, and the tasks of a thread share a `#thread_local` value with several cores too.
 - **Whoever does not wait holds up the others on its thread**: a long computation (`io.check()` in it lets them go on), and a C library
   that sleeps, SQLite for instance. Put that into `io.blocking`, which gives it a thread meanwhile. When one task has kept its thread for 5 seconds, a line on stderr says so.
+  With more than one core this also holds up a task that waited there and is woken by an ordinary thread, or by a task on a thread that opened another group:
+  it goes on only where it waited.
 - **With one core all tasks of a group share a `#thread_local` value; with more each task has its own**, as each has with
   `Threads`. What a C library keeps for a thread is shared by the tasks that happen to be there.
 - **Tasks inherit the caller's floating-point controls**, even when they change threads or use `io.blocking`. If C code

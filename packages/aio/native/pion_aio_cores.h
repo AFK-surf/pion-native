@@ -18,7 +18,8 @@
  * has to do with that says first what it did and then looks at the rest: who starts a task (`fresh_add`) or lays a woken one
  * there (`woken_lay`), who becomes idle (`sched_idle`), who stops looking, for whatever reason (both ends of that in
  * `sched_idle` and `sched_busy`), and the guest whose leaving lets the other one take what was woken (`seat_leave`): they
- * call another one if anything is left. Who looks and may not run what was woken hands the watch on (`watch_pass`).
+ * call another one if anything is left. What another thread keeps in its hand shows nowhere. So a guest that may not run what
+ * was woken looks on only while no hired thread sleeps, else it hands the watch on (`watch_pass`).
  *
  * Locks: the Io's, then a seat's `mu`, which is a leaf. */
 #ifndef _WIN32
@@ -372,6 +373,9 @@ static _Atomic int32_t g_rob; /* whoever has nothing to do looks all the time, a
 #define ROB() atomic_load_explicit(&g_rob, memory_order_relaxed)
 void pion_aio_test_rob(int32_t yes);
 void pion_aio_test_rob(int32_t yes) { atomic_store(&g_rob, yes); }
+static _Atomic int64_t g_guest_looks; /* so many times a guest that may not take what was woken went on looking */
+int64_t pion_aio_test_guest_looks(void);
+int64_t pion_aio_test_guest_looks(void) { return atomic_load(&g_guest_looks); }
 static _Thread_local int32_t t_inside; /* this thread is in a channel, or has a shard's lock */
 #define INSIDE(n) ((void)(t_inside += (n)))
 static void not_inside(void) {
@@ -686,11 +690,19 @@ static int fresh_begin(sched *s) {
     }
   return 0;
 }
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_get_on; /* as if each thread got on with its own: nobody takes a task that has not begun */
+void pion_aio_test_get_on(int32_t yes);
+void pion_aio_test_get_on(int32_t yes) { atomic_store(&g_get_on, yes); }
+#endif
 /* Takes one from whoever does not get on, for the idle thread with the least to do. 1: that is this one. */
 static int seat_look(seat *w) {
   io_t *io = w->io;
   fiber *f = NULL;
   seat *to = NULL;
+#ifdef PION_AIO_TESTING
+  if (atomic_load(&g_get_on)) return 0;
+#endif
   mu_lock(&io->lock);
   int64_t now = now_ns();
   for (seat *v = io->seats; v && !f; v = v->next) {
@@ -817,11 +829,11 @@ static int woken_look(seat *w) {
   return n > 0;
 }
 /* With the Io's lock: a guest looks, for tasks of its own, and may not take what was woken. A hired thread with nothing to do
- * looks from here on, for both. */
+ * looks from here on, for both, whether anything is known to lie there or not: only who may take it sees what lies in a hand. */
 static int watch_pass(seat *v) {
   for (seat *x = v->io->seats; x; x = x->next) {
     int32_t sleeps = 1;
-    if (!x->hired || !woken_sees(x) || !atomic_compare_exchange_strong(&x->idle, &sleeps, 2)) continue;
+    if (!x->hired || !atomic_compare_exchange_strong(&x->idle, &sleeps, 2)) continue;
     atomic_store(&v->idle, 1);
     sched_poke(x->on);
     return 1;
@@ -860,7 +872,10 @@ static void sched_idle(sched *s) {
     if (seat_look(v)) return;
     POST_GAP(); /* and is late to say that it stops */
     mu_lock(&io->lock);
-    int more = seat_sees(v), passed = atomic_load(&io->laid) && !takes_woken(v) && watch_pass(v);
+    int more = seat_sees(v), passed = (more || atomic_load(&io->laid)) && !takes_woken(v) && watch_pass(v);
+#ifdef PION_AIO_TESTING
+    if (more && !passed && !takes_woken(v)) atomic_fetch_add(&g_guest_looks, 1);
+#endif
     if (passed) more = 0;
     else if (!more && stays_on(v)) {
       more = 1;

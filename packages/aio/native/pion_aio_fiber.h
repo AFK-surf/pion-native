@@ -1236,19 +1236,26 @@ static void *stall_watch(void *v) {
   }
   return NULL;
 }
-/* With `g_watch_lock`, by whoever has something for it to look at. 0: the system has no thread for that. */
-static int watch_begin(void) {
-  pthread_t th;
-  pthread_attr_t a;
-  if (g_watching) return 1;
-  if (pthread_attr_init(&a)) return 0;
+/* Once in a process, and anew in the child of a `fork`: nobody waits for it there, though it may say so. */
+static void watch_call_begin(void) {
 #ifdef __linux__
-  pthread_condattr_t c; /* nobody waits for it: also not in the child of a `fork`, though it may say so there */
+  pthread_condattr_t c;
   pthread_condattr_init(&c);
   pthread_condattr_setclock(&c, CLOCK_MONOTONIC);
   pthread_cond_init(&g_watch_call, &c);
   pthread_condattr_destroy(&c);
+#else /* there `watch_until` tells it how long, not until when */
+  pthread_cond_init(&g_watch_call, NULL);
 #endif
+}
+/* With `g_watch_lock`, by whoever has something for it to look at. 0: the system has no thread for that. */
+static int watch_begin(void) {
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_t th;
+  pthread_attr_t a;
+  if (g_watching) return 1;
+  if (pthread_attr_init(&a)) return 0;
+  pthread_once(&once, watch_call_begin);
   pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&a, 128 << 10);
 #ifndef _WIN32

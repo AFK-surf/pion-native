@@ -4,7 +4,8 @@
  * about nothing: a test that needs a quick task says that it is one (`pion_aio_test_quick`). */
 int32_t pion_aio_test_here(int32_t what), pion_aio_test_brisk(void), pion_aio_test_slow(int32_t were, int64_t turns, int64_t took);
 int64_t pion_aio_test_unstuck(void), pion_aio_test_woken_looks(void), pion_aio_test_watch_calls(void), pion_aio_test_left(void);
-void pion_aio_test_doze(int64_t ns), pion_aio_test_rob(int32_t yes), pion_aio_test_quick(int32_t yes);
+int64_t pion_aio_test_guest_looks(void);
+void pion_aio_test_doze(int64_t ns), pion_aio_test_rob(int32_t yes), pion_aio_test_quick(int32_t yes), pion_aio_test_get_on(int32_t yes);
 enum { HERE_IDLE, HERE_LOOKS, HERE_DOZES, HERE_HAND, HERE_RING, HERE_PACE, HERE_SLOW, HERE_TALKS, HERE_GAVE_UP };
 #define HERE(what) pion_aio_test_here(HERE_##what) /* threads of this Io with nothing to do, and so on; of this thread; of this task */
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
@@ -575,6 +576,78 @@ static void test_woken_last_guest(int64_t io) {
     pion_rc_dec(g.spare);
   }
 }
+/* Of two guests one only waits, and looks, since a task of its own lies at a hired thread that gets on. A task of the other one's
+ * wakes one, has it in its hand and computes. The guest that looks may not take that one, so a hired thread with nothing to do has
+ * to look instead. Here it begins with all others busy: so it is that guest that looks. */
+typedef struct { chan *to; _Atomic int held, free, lies, waits, ran, over; } two_guests;
+static void lies_there(fjob *j) { j->got = 1; }
+static void is_held(fjob *j) {
+  two_guests *g = (two_guests *)(uintptr_t)j->a;
+  atomic_fetch_add(&g->held, 1);
+  UNTIL(atomic_load(&g->free));
+}
+static void has_one_there(fjob *j) {
+  two_guests *g = (two_guests *)(uintptr_t)j->a;
+  fjob k = {.f = lies_there, .io = j->io};
+  IS(pion_aio_group_enter(j->io), 0);
+  pion_aio_test_get_on(1);
+  fgo(&k);
+  atomic_store(&g->lies, 1);
+  UNTIL(atomic_load(&g->over));
+  pion_aio_group_exit();
+  IS(k.got, 1);
+}
+static void *only_looks(void *p) {
+  fjob *of = p, j = {.f = has_one_there, .io = of->io, .a = of->a};
+  IS(pion_aio_group_enter(of->io), 0);
+  fgo(&j);
+  UNTIL(atomic_load(&((two_guests *)(uintptr_t)of->a)->lies)); /* so that begins at a hired thread */
+  pion_aio_group_exit();
+  return NULL;
+}
+static void lies_in_hand(fjob *j) {
+  two_guests *g = (two_guests *)(uintptr_t)j->a;
+  int64_t v;
+  j->got = this_thread();
+  atomic_store(&g->waits, 1);
+  IS(__wrap_pion_chan_recv(g->to, &v), 1);
+  CHECK(this_thread() != j->got);
+  atomic_store(&g->ran, 1);
+}
+static void has_it_in_hand(fjob *j) {
+  two_guests *g = (two_guests *)(uintptr_t)j->a;
+  pion_aio_stay(1);
+  while (!atomic_load(&g->waits)) IS(pion_aio_sleep(j->io, 0), 0);
+  UNTIL(HERE(IDLE) == 1 && HERE(LOOKS));
+  atomic_store(&g->free, 1);
+  UNTIL(HERE(IDLE) == g_cores - 1);
+  int64_t looks = pion_aio_test_guest_looks(), robbed = pion_aio_test_unstuck();
+  pion_aio_test_quick(1);
+  IS(__wrap_pion_chan_send(g->to, 1), 1);
+  UNTIL(atomic_load(&g->ran) || pion_aio_test_guest_looks() - looks > 300); /* no more than one, unless it keeps the watch */
+  if (getenv("SHOW")) fprintf(stderr, "two guests: the one that waits looked on %d times\n", (int)(pion_aio_test_guest_looks() - looks));
+  CHECK(atomic_load(&g->ran));
+  IS(pion_aio_test_unstuck(), robbed + 1); /* it was in the hand */
+  atomic_store(&g->over, 1);
+  pion_aio_stay(-1);
+}
+static void test_woken_two_guests(int64_t io) {
+  two_guests g = {.to = CHAN(1)};
+  fjob j[8], of = {.io = io, .a = (int64_t)(uintptr_t)&g};
+  int n = g_cores - 2;
+  pthread_t t;
+  meet(&(fjob){.io = io});
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < n; i++) { j[i] = (fjob){.f = is_held, .io = io, .a = of.a}; fgo(&j[i]); }
+  UNTIL(atomic_load(&g.held) == n);
+  CHECK(!pthread_create(&t, NULL, only_looks, &of));
+  UNTIL(atomic_load(&g.lies));
+  for (int i = n; i < n + 2; i++) { j[i] = (fjob){.f = i == n ? has_it_in_hand : lies_in_hand, .io = io, .a = of.a}; fgo(&j[i]); }
+  pion_aio_group_exit();
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_get_on(0);
+  pion_rc_dec(g.to);
+}
 /* Once its thread has a seat in one more Io nothing lies in its hand any more (`soon_none`), not even what it put there before
  * that: nobody could tell whose it is. After it left there it is as before. */
 static void comes_to_other(fjob *j) {
@@ -666,6 +739,7 @@ static void test_woken(int64_t io) {
   RUN(test_woken_robbed());
   if (g_cores == 2) RUN(test_woken_of_two());
   if (g_cores == 2) RUN(test_woken_last_guest(io));
+  if (g_cores > 2) RUN(test_woken_two_guests(io));
   /* and where the system has no thread for a second core, so that everything stays here */
   int64_t own = pion_aio_open(PION_AIO_FIBERS, 200);
   int32_t cores = g_cores;

@@ -52,6 +52,7 @@ SETUPS = {
     'home':  dict(ios=[(1, 1)], guests=[(0,)], tasks=0, wakes=2, acts=['leaves']),
     # a hired one starts one for the second guest, which so looks on, and may not take what the other one keeps
     'held':  dict(ios=[(2, 2)], guests=[(0,), (0,)], tasks=[(0, 3)], wakes=1, acts=['keeps']),
+    'leads': dict(ios=[(1, 1)], guests=[(0,)], tasks=0, wakes=1, acts=['leads']), # the one that sends for all others next
 }
 # each is one thing the code does; without it the model has to find a state that must not be: in the setup named here
 FIXES = {
@@ -245,9 +246,10 @@ class Model:
                 S_, I_, T_ = list(S), list(I), list(T)
                 v = own[0]; seat(v, HAND, 0); seat(v, NOTED, 0); seat(v, RING, S[v][RING] + 1)
                 r.append(('goes on, and puts what it kept into its ring', go(('lay', v, 0))))
-            for x in range(len(T)) if wakes and 'leaves' in self.acts else (): # `fiber_fetch`, of one that goes on for long
-                S_, I_, T_ = list(S), list(I), list(T)
-                if x != t and T[x][0][0] != 'none': r.append((f'wakes one that waits at {self.name(x)}', go(('fetch', x, 0), wakes=wakes - 1)))
+            for how in ('leaves', 'leads'): # `fiber_fetch`, of one that goes on for long; and `call_next` in `pion_aio_send.h`
+                for x in range(len(T)) if wakes and how in self.acts else ():
+                    S_, I_, T_ = list(S), list(I), list(T)
+                    if x != t and T[x][0][0] != 'none': r.append((f'wakes one that waits at {self.name(x)}', go(('fetch', x, 0, how), wakes=wakes - 1)))
             if t - self.nh in self.leaves and not any(S[v][RING] or S[v][LIE] for v in own):
                 S_, I_, T_ = list(S), list(I), list(T)
                 r.append(('is done', go(('leave', 0))))
@@ -262,12 +264,14 @@ class Model:
             if not I[k][NIDLE]: return [('sees no idle one', go(on))]
             return [('calls', go(('call', 0, k, 0, on)))]
         if op == 'fetch':
-            x, i = pc[1:]; v = own[0]
+            x, i, how = pc[1:]; v = own[0]
             if i == 2: q = T_[x]; T_[x] = (q[0], 1, *q[2:]); return [(f'tells {self.name(x)}', go(('run',)))]
-            if i == 0 and self.on['rests'] and not T[x][4]: seat(v, RING, S[v][RING] + 1); return [('takes it along, since that one is busy', go(('lay', v, 0)))]
-            if i == 0 and not self.on['at once']: return [('sees that it has nothing to do', go(('fetch', x, 1)))]
+            if i == 0 and self.on['rests'] and not T[x][4]:
+                if how == 'leads' and not S[v][HAND]: seat(v, HAND, 1); seat(v, NOTED, 0); return [('keeps it, since that one is busy', go(('run',)))]
+                seat(v, RING, S[v][RING] + 1); return [('takes it along, since that one is busy', go(('lay', v, 0)))]
+            if i == 0 and not self.on['at once']: return [('sees that it has nothing to do', go(('fetch', x, 1, how)))]
             q = T_[x]; T_[x] = (*q[:6], q[6] + 1)
-            return [('leaves it there', go(('run',) if q[6] else ('fetch', x, 2)))] # whoever was first tells it
+            return [('leaves it there', go(('run',) if q[6] else ('fetch', x, 2, how)))] # whoever was first tells it
         if op == 'heard': # `sched_posted`, of `n`
             n, then = pc[1:]
             if n and not ready: return [('can go on with one of those that were left here', go(('heard', n - 1, then), ready=1))]

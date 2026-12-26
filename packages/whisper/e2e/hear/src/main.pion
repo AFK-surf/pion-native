@@ -1,0 +1,123 @@
+///| The package with its real engine: what lies on both sides of the bridge, and who closes what.
+///|
+///|   sh packages/whisper/engine/fetch.sh linux-x86_64 packages/whisper/e2e/hear/whisper-libs
+///|   sh packages/whisper/engine/fetch.sh test voice
+///|   pionc build -o hear packages/whisper/e2e/hear
+///|   LD_LIBRARY_PATH=packages/whisper/e2e/hear/whisper-libs/lib ./hear voice/ggml-tiny-q5_1.bin voice/jfk.wav
+
+import "whisper"
+
+fn must[T](r : Result[T, whisper::WhisperError], what : String) -> T {
+  match r {
+    Ok(x) => x
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn expect(cond : Bool, what : String) -> Unit {
+  if !cond {
+    panic(what)
+  }
+}
+
+fn is_error[T](r : Result[T, whisper::WhisperError], want : whisper::WhisperError) -> Bool {
+  match r {
+    Ok(_) => false
+    Err(e) => e == want
+  }
+}
+
+/// All sentences until the end, from another thread than the one that sends.
+fn text_of(job : whisper::Job) -> String {
+  let mut all = ""
+  let mut end_us = 0L
+  while true {
+    match must(job.next(), "next") {
+      Sentence(s) => {
+        expect(s.start_us >= end_us && s.end_us >= s.start_us, "sentences in their order")
+        end_us = s.end_us
+        all = all + s.text + " "
+      }
+      Nothing => panic("nothing, though without a limit")
+      End => break
+    }
+  }
+  all
+}
+
+fn hear(world : World, model_file : String, pcm : Bytes) -> Unit {
+  must(whisper::check_model(model_file), "check")
+  let model = must(whisper::Model::open(model_file, gpu=false), "open")
+  let info = must(model.info(), "info")
+  expect(info.name == "tiny-q5_1" && info.multilingual && !info.on_gpu, "what is known of the model: " + info.name)
+  expect(is_error(model.start(whisper::Options::{ ..whisper::options(), language: "xx" }), whisper::WhisperError::Language), "no language")
+
+  let job = must(model.start(whisper::options()), "start")
+  must(model.close(), "close the model") // the job goes on
+  expect(is_error(model.info(), whisper::WhisperError::BadHandle), "a closed model")
+  let texts : Channel[String] = Channel::new(1)
+  scope(world, fn(sc) {
+    spawn(sc, fn() { texts.send(text_of(job)) })
+    let mut at = 0
+    while at < pcm.length() { // in pieces of 100 ms, as they come from a film
+      let to = if at + 3200 < pcm.length() { at + 3200 } else { pcm.length() }
+      must(job.send(pcm.slice(at, to)), "send")
+      at = to
+    }
+    must(job.end(), "end")
+  })
+  let text = match texts.recv() {
+    Some(t) => t
+    None => panic("no text")
+  }
+  io_println(world, text)
+  expect(text.contains("what your country can do for you") && text.contains("what you can do for your country"), "the words")
+  let progress = must(job.progress(), "progress")
+  let us = pcm.length().to_int64() * 1000000L / 32000L
+  expect(progress.sent_us == us && progress.done_us == us && progress.language == "en", "progress at the end")
+  expect(is_error(job.send(pcm), whisper::WhisperError::Ended), "sound after the end")
+  must(job.close(), "close")
+  expect(is_error(job.next(), whisper::WhisperError::BadHandle), "a closed job")
+}
+
+fn cancel(model_file : String, pcm : Bytes) -> Unit {
+  let model = must(whisper::Model::open(model_file, gpu=false), "open")
+  let job = must(model.start(whisper::Options::{ ..whisper::options(), language: "en" }), "start")
+  expect(is_error(job.try_send(pcm.slice(0, 3)), whisper::WhisperError::InvalidArg), "half a sample")
+  expect(must(job.try_send(pcm), "try_send") == pcm.length() / 2, "room for all of it")
+  match must(job.next(timeout_ms=0), "next") {
+    Nothing => ()
+    _ => panic("a sentence at once")
+  }
+  must(job.cancel(), "cancel")
+  expect(is_error(job.next(), whisper::WhisperError::Cancelled), "a cancelled job")
+}
+
+/// The handles are 64, so this runs out of them if they do not close by themselves.
+fn let_go(model_file : String) -> Unit {
+  for i in 0..<25 {
+    let model = must(whisper::Model::open(model_file, gpu=false), "open")
+    for _ in 0..<4 {
+      let _ = must(model.start(whisper::options()), "start number " + i.to_string())
+    }
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() != 3 {
+    io_eprintln(world, "usage: hear ggml-tiny-q5_1.bin jfk.wav")
+    return 2
+  }
+  let wav = match fs_read_bytes(world, args[2]) {
+    Ok(b) => b
+    Err(e) => panic(e)
+  }
+  expect(is_error(whisper::Model::open(args[2], other=true), whisper::WhisperError::NotAModel), "a sound is no model")
+  let pcm = wav.slice(78, wav.length()) // behind the header of this very file
+  hear(world, args[1], pcm)
+  cancel(args[1], pcm)
+  let_go(args[1])
+  io_println(world, "whisper e2e/hear: ok")
+  0
+}

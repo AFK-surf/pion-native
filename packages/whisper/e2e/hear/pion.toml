@@ -1,0 +1,18 @@
+[package]
+name = "whisper_e2e_hear"
+version = "0.1.0"
+
+[dependencies]
+whisper = { path = "../.." }
+
+# As in ../docs.
+[link.linux]
+search_paths = ["whisper-libs/lib"]
+rpaths = ["$ORIGIN/lib"]
+
+[link.macos]
+search_paths = ["whisper-libs/lib"]
+rpaths = ["@executable_path/lib"]
+
+[link.windows]
+search_paths = ["whisper-libs/lib"]

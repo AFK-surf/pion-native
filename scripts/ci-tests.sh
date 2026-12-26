@@ -96,14 +96,15 @@ finish() {
 }
 
 # ffmpeg, ffmpeg_stream and ffmpeg_devices are no workspace members, since they need FFmpeg's libraries: only the Linux
-# job installs them.
+# job installs them. Nor is whisper, which needs its engine: here it is only checked, whisper.yml runs it.
 with_ffmpeg() { [ "$(uname -s)" = Linux ]; }
 
 check_fmt() {
   ok_json "$PIONC" fmt --check --json . && ok_json "$PIONC" fmt --check --json packages/ffmpeg &&
     ok_json "$PIONC" fmt --check --json packages/ffmpeg_stream &&
     ok_json "$PIONC" fmt --check --json packages/ffmpeg_devices &&
-    ok_json "$PIONC" fmt --check --json packages/ffmpeg_player
+    ok_json "$PIONC" fmt --check --json packages/ffmpeg_player &&
+    ok_json "$PIONC" fmt --check --json packages/whisper
 }
 
 # That each entry of index/ says what its package says: else no tag is pushed after the merge (tag.yml).
@@ -115,6 +116,8 @@ check() {
   ok_json "$PIONC" check --json . &&
     ok_json "$PIONC" check --json packages/aio/examples/echo &&
     ok_json "$PIONC" check --json packages/aio/examples/fetch &&
+    ok_json "$PIONC" check --json packages/whisper &&
+    ok_json "$PIONC" check --json packages/whisper/e2e/hear &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke
 }
@@ -124,7 +127,8 @@ check_ffmpeg() {
   for dir in packages/ffmpeg packages/ffmpeg/examples/transcode packages/ffmpeg/examples/cut \
     packages/ffmpeg/examples/outputs packages/ffmpeg/examples/pieces packages/ffmpeg/examples/burn \
     packages/ffmpeg/examples/live packages/ffmpeg/e2e/docs packages/ffmpeg_stream packages/ffmpeg_stream/e2e/docs \
-    packages/ffmpeg_devices packages/ffmpeg_devices/e2e/docs packages/ffmpeg_devices/examples/record; do
+    packages/ffmpeg_devices packages/ffmpeg_devices/e2e/docs packages/ffmpeg_devices/examples/record \
+    packages/whisper/e2e/docs; do
     ok_json "$PIONC" check --json "$dir" || return 1
   done
 }
@@ -351,7 +355,7 @@ rc=0
 jobs=""
 start fmt check_fmt
 start check check
-start docs "$PIONC" run packages/aio/e2e/docs # aio, audio_out and the packages of FFmpeg: only text, so no FFmpeg is needed
+start docs "$PIONC" run packages/aio/e2e/docs # aio, audio_out, whisper and the packages of FFmpeg: only text, so no FFmpeg is needed
 start release_tags check_release_tags
 start web run_web
 start test test_rest

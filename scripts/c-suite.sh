@@ -24,7 +24,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-ALL_PKGS="sqlite udp tcp aio netwatch fs_ops opus keyring audio_loopback audio_out zstd win_ops gpu sysproxy ffmpeg"
+ALL_PKGS="sqlite udp tcp aio netwatch fs_ops opus keyring audio_loopback audio_out zstd win_ops gpu sysproxy whisper ffmpeg"
 PKGS=${*:-$ALL_PKGS}
 
 trap 'wait; rm -rf "$WORK"' EXIT
@@ -219,6 +219,7 @@ defs_for() {
     tcp) echo "-DPION_TCP_TESTING" ;;
     udp) echo "-DPION_UDP_TESTING" ;;
     win_ops) echo "-DPION_WIN_OPS_TESTING" ;;
+    whisper) echo "-DPION_WHISPER_TESTING" ;;
   esac
 }
 
@@ -226,6 +227,7 @@ defs_for() {
 srcs_for() {
   case "$1" in
     gpu) echo "$GPU_SRCS" ;;
+    whisper) echo "pion_whisper_fake.c" ;;
   esac
 }
 

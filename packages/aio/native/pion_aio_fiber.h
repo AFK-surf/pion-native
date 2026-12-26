@@ -289,10 +289,11 @@ static void sched_idle(sched *s);
 static void sched_busy(sched *s);
 /* As with a batch: the ring is asked each turn, but not while a turn's worth can go on already. What it tells of is read
  * by the kernel then and there, and read long before its answer it costs a packet more. Yet once twice as many went on as
- * it told of last, it is asked: whoever answers fast would else go round and round. */
+ * it told of last, it is asked: whoever answers fast would else go round and round. What it told of and did not fit in a
+ * turn is taken as soon as there is room, or a few that never stop would keep it out for as long. */
 static int has_enough(sched *s) { return s->nready + (int32_t)ring_ready(&s->r) >= TURN && s->owed > 0; }
 static void sched_look(sched *s) {
-  if (++s->unasked >= TURN && !has_enough(s)) sched_ask(s, 0);
+  if (++s->unasked >= TURN && (s->nready < TURN || s->owed <= 0)) sched_ask(s, 0);
 }
 static void is_brief(io_t *io, int32_t yes) {
   if (atomic_load_explicit(&io->brief, memory_order_relaxed) != yes) atomic_store_explicit(&io->brief, yes, memory_order_relaxed);

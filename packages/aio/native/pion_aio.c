@@ -285,6 +285,9 @@ typedef struct {
   seat *seats;     /* one for each that does */
   seat *_Atomic *hired; /* those of its own, `cores` - 1 places */
   _Atomic int32_t nhired, nfresh, nidle, watched;
+  _Atomic int32_t laid; /* 0: nothing lies in the ring of any seat, see `woken_sees` */
+  _Atomic int32_t dozes; /* the one that looks sleeps until it is time to look again */
+  _Atomic int32_t guests; /* so many of the seats are no hired thread's. Changes under the lock */
   int32_t hiring; /* 2: and somebody else wanted one meanwhile */
 #ifdef PION_AIO_TESTING
   _Atomic int32_t hands;
@@ -2798,6 +2801,7 @@ int32_t pion_aio_group_enter(int64_t h) {
   if (io->mode == PION_AIO_FIBERS) {
     int32_t e = io->hired && !(spare = seat_new(io)) ? -ENOMEM : sched_enter();
     if (e) { seat_free(spare); free(g); unpin(s); return e; }
+    if (spare) soon_none(t_sched, io);
   }
 #endif
   io_ref(io);
@@ -2816,6 +2820,9 @@ int32_t pion_aio_group_enter(int64_t h) {
   /* A task that was told to stop does not start more. */
   g->canceled = atomic_load(&io->closing) || (g->owner && atomic_load(&g->owner->cancel) == 1);
   mu_unlock(&io->lock);
+#ifdef FIBERS
+  if (g->at && !atomic_load(&g_brisk)) watch_briskly();
+#endif
   unpin(s);
   return 0;
 }
@@ -2855,9 +2862,15 @@ void pion_aio_group_exit(void) {
   if (g->next) g->next->prev = g->prev;
   if (g->owner) g->owner->open = g->outer;
 #ifdef FIBERS
-  if (g->at) seat_leave(g);
+  int calls = g->at && seat_leave(g);
 #endif
   mu_unlock(&io->lock);
+#ifdef FIBERS
+  if (calls) {
+    seat_call(io, 0);
+    HANDS(io, -1);
+  }
+#endif
   group_reap(g, 1);
   t_group = g->below;
 #ifdef FIBERS

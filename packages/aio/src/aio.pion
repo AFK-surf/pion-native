@@ -245,7 +245,11 @@ pub struct Io {
 /// Opens an implementation. `Auto` takes io_uring where it works, else epoll; `Kqueue` on macOS and iOS, `Iocp` on Windows.
 /// `tasks`: how many may run at once, 1 to 1048574. Each task needs a free handle. The limit reserves no memory.
 /// `cores`: on how many threads `Fibers` runs them, 1 to 1024; 0 is as many as
-/// the program may use (its CPU affinity and the limit of its container, rounded up). The others take no notice of it.
+/// the program may use (its CPU affinity and the limit of its container, rounded up). The others take no notice of it. With more
+/// than one, a task that another one woke through a `Channel` or a lock waits some 40 ms at most while one of the threads that
+/// this `Io` started has nothing to do, even if whoever woke it computes on and on. Not so, until that one stops, for a task that
+/// has to stay at its thread (one with a group, a `Batch` or a `Mutex` of its own, or in `recv_timeout`), nor for those behind it
+/// that wait for the same `Channel` at the same thread.
 /// Errors: `Invalid` (`tasks` or `cores` out of range, or `Scripted`), `Unsupported` (one of another system; on Android every one), `Os` (the system refuses it: no io_uring, descriptors or memory).
 pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024, cores~ : Int = 1) -> Result[Io, IoError] {
   let mode = match backend {

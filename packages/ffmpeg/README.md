@@ -1098,6 +1098,7 @@ fr.close()?
 - A graph must not have a loop, where something comes back to a filter it went through (`BadGraph`): with `amix` and `acrossfade`, for two, FFmpeg would hang or take all memory. That leaves out `feedback`, which needs one. At most 1024 filters (`Limit`).
 - A graph may still take any time and memory it likes. Put numbers of strangers into one, never their text.
 - Pictures above 2^28 pixels or 65,535 on a side are refused (`Limit`).
+- `gblur` refuses a very small picture on x86-64 (`Limit`), which FFmpeg 5.1 to 9.1 would draw wrong: one with a plane of a single row or of few columns (in `yuv420p` the planes of colour have half the size). From 68x8 on every picture works: make a smaller one larger with `scale` or `pad` first.
 - Options of an input (`input`) stay with the data given: what opens other files, connects or takes one of these checks away is refused. They can still take time and memory (`probesize`, `loop`), so put numbers of strangers into them, never their text.
 - `WriterConfig.options`, `format` and the options of encoders are the program's own: never put what strangers write there. Some name more files to write (`hls`, `segment`, `tee`).
 - `Surface::with_pixel_buffer` is the only call that gives a program a pointer. This package cannot check what native code does with it: use it only within the call, or retain it, and never write to it.

@@ -8892,6 +8892,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_surface_test.h"
 #include "pion_ffmpeg_captions_test.h"
 #include "pion_ffmpeg_command_test.h"
+#include "pion_ffmpeg_faults_test.h"
 #include "pion_ffmpeg_input_test.h"
 #include "pion_ffmpeg_cut_test.h"
 #include "pion_ffmpeg_subs_test.h"
@@ -9672,6 +9673,8 @@ static const test_t TESTS[] = {
     {test_command_text, "command text", 0},
     {test_command_broken, "command broken", 0},
     {test_command_race, "command race", 0},
+    {test_half_answers, "half answers", ONE_THREAD},
+    {test_small_blurs, "small blurs", ONE_THREAD},
     {test_input, "input", HEAVY},
     {test_broken_off, "broken off", ONE_THREAD | HEAVY},
     {test_broken_off_feed, "broken off feed", 0},

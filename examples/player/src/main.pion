@@ -101,7 +101,7 @@ fn probe_media(path : String, zh : Bool) -> (Bool, ImmArray[(Int, String)]) {
         Ok(info) => {
           let mut idx = 0
           for st in info.streams {
-            if st.kind == ffmpeg::StreamKind::Video {
+            if st.kind == ffmpeg::StreamKind::Video && !st.attached_picture {
               has_video = true
             } else if st.kind == ffmpeg::StreamKind::Subtitle {
               let label = match st.tag("title") {
@@ -163,11 +163,16 @@ pub struct PlayerApp {
   mut scrubbing : Bool
   mut saved_volume : Double
   mut last_activity_us : Int64
+  mut seek_target_us : Int64
+  mut seek_deadline_us : Int64
+  mut error_clear_at_us : Int64
   zh : Bool
   pub title : signals::Signal[String]
   pub error_text : signals::Signal[String]
+  pub error_transient : signals::Signal[Bool]
   pub has_video : signals::Signal[Bool]
   pub has_frame : signals::Signal[Bool]
+  pub seek_pending : signals::Signal[Bool]
   pub frames_uploaded : signals::Signal[Int]
   pub subtitle_text : signals::Signal[String]
   pub is_playing : signals::Signal[Bool]
@@ -198,11 +203,16 @@ pub fn PlayerApp::new(zh : Bool = is_zh_locale()) -> PlayerApp {
     scrubbing: false,
     saved_volume: 100.0,
     last_activity_us: ffmpeg_player::mono_us(),
+    seek_target_us: 0L,
+    seek_deadline_us: 0L,
+    error_clear_at_us: 0L,
     zh,
     title: signals::signal(""),
     error_text: signals::signal(""),
+    error_transient: signals::signal(false),
     has_video: signals::signal(true),
     has_frame: signals::signal(false),
+    seek_pending: signals::signal(false),
     frames_uploaded: signals::signal(0),
     subtitle_text: signals::signal(""),
     is_playing: signals::signal(false),
@@ -256,6 +266,11 @@ pub fn PlayerApp::attach(
   self.title.set(label)
   ui::set_window_title(label)
   self.error_text.set("")
+  self.error_clear_at_us = 0L
+  self.error_transient.set(false)
+  self.seek_pending.set(false)
+  self.seek_target_us = 0L
+  self.seek_deadline_us = 0L
   self.has_video.set(has_video)
   self.has_frame.set(false)
   self.rate_index.set(1)
@@ -263,13 +278,12 @@ pub fn PlayerApp::attach(
   self.volume_pct.set(100.0)
   self.saved_volume = 100.0
   self.sub_tracks.set(subs)
-  if subs.length() > 0 {
-    let first_id = subs[0].0
-    let _ = p.select_subtitles(Some(first_id))
-    self.active_sub.set(Some(first_id))
-  } else {
-    self.active_sub.set(None)
-    self.subtitle_text.set("")
+  match p.state().subtitle_track {
+    Some(id) => self.active_sub.set(Some(id))
+    None => {
+      self.active_sub.set(None)
+      self.subtitle_text.set("")
+    }
   }
   self.touch_hud()
   let _ = p.play()
@@ -305,6 +319,12 @@ fn PlayerApp::fit_window(self : PlayerApp, vw : Int, vh : Int) -> Unit {
 
 pub fn PlayerApp::poll_frame(self : PlayerApp) -> Unit {
   self.is_fullscreen.set(ui::full_screen())
+  let now_us = ffmpeg_player::mono_us()
+  if self.error_transient.get() && now_us >= self.error_clear_at_us {
+    self.error_text.set("")
+    self.error_clear_at_us = 0L
+    self.error_transient.set(false)
+  }
   // Auto-hide floating HUD after 2.5s of pointer inactivity while playing video.
   // Audio-only files keep the title bar and controls visible permanently.
   let keep_hud = !self.is_playing.get() ||
@@ -316,7 +336,7 @@ pub fn PlayerApp::poll_frame(self : PlayerApp) -> Unit {
   self.error_text.get() != ""
   if keep_hud {
     if !self.hud_visible.get() { self.hud_visible.set(true) }
-  } else if ffmpeg_player::mono_us() - self.last_activity_us >= 2_500_000L {
+  } else if now_us - self.last_activity_us >= 2_500_000L {
     if self.hud_visible.get() { self.hud_visible.set(false) }
   }
 
@@ -332,10 +352,22 @@ pub fn PlayerApp::poll_frame(self : PlayerApp) -> Unit {
       self.fit_window(frame.width, frame.height)
       self.frames_uploaded.set(self.frames_uploaded.get() + 1)
       if !self.has_frame.get() { self.has_frame.set(true) }
+      if self.seek_pending.get() {
+        let frame_end_us = frame.pts_us + frame.duration_us.max(50_000L)
+        if frame_end_us >= self.seek_target_us {
+          self.seek_pending.set(false)
+        }
+      }
     }
     _ => ()
   }
   let st = p.state()
+  if self.seek_pending.get() &&
+  (!self.has_video.get() ||
+    st.status == ffmpeg_player::PlaybackStatus::Failed ||
+    now_us >= self.seek_deadline_us) {
+    self.seek_pending.set(false)
+  }
   let playing = st.status == ffmpeg_player::PlaybackStatus::Playing ||
   st.status == ffmpeg_player::PlaybackStatus::Buffering
   self.is_playing.set(playing)
@@ -344,6 +376,10 @@ pub fn PlayerApp::poll_frame(self : PlayerApp) -> Unit {
     self.error_text.set(
       tr(self.zh, "视频在 \{at} 处损坏，无法继续播放", "Video damaged at \{at}"),
     )
+    self.error_clear_at_us = 0L
+    self.error_transient.set(false)
+  } else if !self.error_transient.get() && self.error_text.get() != "" {
+    self.error_text.set("")
   }
   let dur_ms = (st.duration_us.unwrap_or(0L).max(0L)).to_double() / 1000.0
   self.duration_ms.set(dur_ms)
@@ -389,9 +425,15 @@ pub fn PlayerApp::seek_ms(self : PlayerApp, target_ms : Double) -> Unit {
   }
   let dur = self.duration_ms.get()
   let clamped = if dur > 0.0 { target_ms.max(0.0).min(dur) } else { target_ms.max(0.0) }
-  let _ = p.seek((clamped * 1000.0).to_int64())
+  let target_us = (clamped * 1000.0).to_int64()
+  let _ = p.seek(target_us)
   self.position_ms.set(clamped)
   if dur > 0.0 { self.progress.set((clamped / dur).max(0.0).min(1.0)) }
+  if self.has_video.get() {
+    self.seek_target_us = target_us
+    self.seek_deadline_us = ffmpeg_player::mono_us() + 4_000_000L
+    self.seek_pending.set(true)
+  }
 }
 
 pub fn PlayerApp::seek_ratio(self : PlayerApp, ratio : Double) -> Unit {
@@ -445,6 +487,7 @@ pub fn PlayerApp::toggle_fullscreen(self : PlayerApp) -> Unit {
 
 pub fn PlayerApp::handle_key(self : PlayerApp, code : Int, mods : Int) -> Bool {
   self.touch_hud()
+  if self.speed_open.get() || self.sub_open.get() { return false }
   let has_cmd_or_ctrl = (mods & (ui::mod_cmd | ui::mod_ctrl)) != 0
   if has_cmd_or_ctrl && (code == 1111 || code == 1079) {
     self.open_dialog(false)
@@ -544,7 +587,16 @@ pub fn build_player_view(
     app.opening.set(false)
     match ev {
       PlayerEv::Opened(p, label, has_video, subs) => app.attach(p, label, subs, has_video=has_video)
-      PlayerEv::OpenFailed(msg) => app.error_text.set(msg)
+      PlayerEv::OpenFailed(msg) => {
+        app.error_text.set(msg)
+        if app.player is Some(_) {
+          app.error_clear_at_us = ffmpeg_player::mono_us() + 3_500_000L
+          app.error_transient.set(true)
+        } else {
+          app.error_clear_at_us = 0L
+          app.error_transient.set(false)
+        }
+      }
     }
   })
 
@@ -569,9 +621,15 @@ pub fn build_player_view(
     }
   })
 
-  // Drive ~60 Hz polling ONLY while playing, opening, or picking a file so paused CPU stays near 0%.
+  // Drive ~60 Hz polling ONLY while playing, opening, picking, finishing a paused seek, or showing a transient error.
   root.show(
-    fn() -> Bool { app.is_playing.get() || app.opening.get() || app.pick_open.get() },
+    fn() -> Bool {
+      app.is_playing.get() ||
+      app.opening.get() ||
+      app.pick_open.get() ||
+      app.seek_pending.get() ||
+      app.error_transient.get()
+    },
     fn(ticker : view::View) -> Unit {
       let _ = ticker
       .over(true, edges=(Some(0.0), Some(0.0), None, None))
@@ -655,7 +713,7 @@ pub fn build_player_view(
     let _ = top
     .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None))
     .height(56.0)
-    .padding((0.0, 0.0, 0.0, 18.0))
+    .padding((84.0, 0.0, 84.0, 18.0))
     .row(true)
     .lies_along(view::Lies::Middle)
     .align_items(view::Along::Middle)
@@ -918,7 +976,7 @@ pub fn main(world : World) -> Int {
   let opts = ffmpeg_player::player_options()
 
   let _ = ui::on_before_frame(fn() -> Unit { app.poll_frame() })
-  ui::set_window_key_left_handler(fn(code : Int, mods : Int) -> Bool {
+  ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
     app.handle_key(code, mods)
   })
 

@@ -926,7 +926,8 @@ static void sched_busy(sched *s) {
 /* Of the Io in which this thread took its last seat (`what` + 16: of the one before): how many threads have nothing to do,
  * whether one looks, whether that one sleeps until its next look, and (8) how many looked in vain so often that they do not any
  * more; and of this thread: what lies in the hand and in the ring,
- * what is known of the running task's pace, whether turns take long here, and whether its tasks talk to each other. */
+ * what is known of the running task's pace, whether turns take long here, whether its tasks talk to each other, and (9) whether
+ * one that would begin here lacks a stack. */
 int32_t pion_aio_test_here(int32_t what);
 int32_t pion_aio_test_here(int32_t what) {
   const sched *s = t_sched;
@@ -941,6 +942,7 @@ int32_t pion_aio_test_here(int32_t what) {
   case 5: return s->cur->pace;
   case 6: return s->slow;
   case 7: return s->talks;
+  case 9: return s->starved != NULL;
   default:
     mu_lock(&io->lock);
     for (const seat *v = io->seats; v; v = v->next) n += atomic_load(&v->idle) && atomic_load_explicit(&v->vain, memory_order_relaxed) >= STAYS_FOR;
@@ -959,6 +961,9 @@ void pion_aio_test_quick(int32_t yes) {
   s->cur->pace = yes ? QUICK_ONE : LONG_ONE;
   s->cur->due = s->cur->step = yes ? PACE_MOST : 0;
 }
+/* The next turn here is that of a task which is ready, not of a woken one (`sched_next`). */
+void pion_aio_test_ready_next(void);
+void pion_aio_test_ready_next(void) { t_sched->odd = 0; }
 /* From here on the one that looks sleeps for so long until its next look (0: as usual). Whoever has nothing to do looks now. */
 void pion_aio_test_doze(int64_t ns);
 void pion_aio_test_doze(int64_t ns) {

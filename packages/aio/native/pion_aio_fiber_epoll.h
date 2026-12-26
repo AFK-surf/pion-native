@@ -65,6 +65,11 @@ int32_t pion_aio_test_set_waits(int64_t h) { /* whether somebody waits for `h` o
   in_set *at = set_place(&t_sched->set, (uint64_t)h, 0);
   return at && at->last;
 }
+int32_t pion_aio_test_set_has(int64_t h);
+int32_t pion_aio_test_set_has(int64_t h) { /* whether somebody waited for `h` on this thread, and its set still has it */
+  in_set *at = set_place(&t_sched->set, (uint64_t)h, 0);
+  return at && at->of / IN_VAIN == (uint64_t)h;
+}
 #endif
 
 /* `x` waits no longer. */

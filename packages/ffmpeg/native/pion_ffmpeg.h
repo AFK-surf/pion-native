@@ -559,8 +559,8 @@ int64_t pion_ffmpeg_encode_image(const uint8_t *rgba, int64_t len, int32_t width
 
 // Builds a filter graph from FFmpeg's description language. `names` holds NUL-terminated strings one
 // after another: the description, the label of each input ("in" is `[in]` in the description), then the
-// absolute path of each file the graph may read, or of a folder for `fontsdir`. Anything else there (a pipe,
-// a device) is E_BAD_ARG.
+// path of each file the graph may read, or of a folder for `fontsdir`. Anything else there (a pipe,
+// a device) is E_BAD_ARG. A relative path, there or in the description, starts at the folder the program is in now.
 // Open inputs of the graph without a label take the inputs no label names, in order. The graph must
 // use every input once and leave exactly one output open. Only filters that reach nothing outside
 // the graph are allowed (see `ALLOWED` in the source), and those in `READERS` when files are listed. An

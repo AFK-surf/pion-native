@@ -497,6 +497,22 @@ static bsf_name_t bsf_name(const char *s) {
     return n;
 }
 
+// The end of a path, whole characters only: there the name of the file stands.
+typedef struct path_end {
+    char s[164];
+} path_end_t;
+
+static path_end_t path_end(const char *path) {
+    path_end_t e;
+    size_t len = strlen(path), most = sizeof(e.s) - 4;
+    const char *from = len > most ? path + len - most : path;
+    while (from > path && ((unsigned char)*from & 0xC0) == 0x80) {
+        from++;
+    }
+    snprintf(e.s, sizeof(e.s), "%s%s", from > path ? "..." : "", from);
+    return e;
+}
+
 // BAD_OPTION for what is left in `dict`, which `of` did not take.
 static int32_t unknown_option(const char *of, const AVDictionary *dict) {
     return why_says(PION_FFMPEG_E_BAD_OPTION, "%s has no option '%s'", of,
@@ -8611,10 +8627,11 @@ static const struct {
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
-// The files a graph may read: as the caller names them, and where those names lead.
+// The files a graph may read: as the caller names them, what FFmpeg gets for each, and where those names lead.
 typedef struct allowed_files {
     int n;
     const char **path;
+    char **full;
     char **real;
     char *is_dir;
 } allowed_files_t;
@@ -8694,6 +8711,30 @@ static char *real_path(const char *path) {
 #endif
 }
 
+// An absolute path as it is; a relative one starts where the program is now, and keeps its last name: some filters go by how
+// that ends, and a link may lead to a file of another name. free() it.
+static char *full_path(const char *path) {
+    int relative = !is_absolute(path);
+#if defined(_WIN32)
+    char *here = NULL;
+    if (relative) { // to a drive or its root as well: `c:a.cube`, `\\a.cube`
+        return real_path(path);
+    }
+#else
+    char *here = relative ? realpath(".", NULL) : NULL;
+    if (relative && here == NULL) {
+        return NULL;
+    }
+#endif
+    size_t len = (relative ? strlen(here) + 1 : 0) + strlen(path) + 1;
+    char *out = malloc(len);
+    if (out != NULL) {
+        snprintf(out, len, "%s%s%s", relative ? here : "", relative ? "/" : "", path);
+    }
+    free(here);
+    return out;
+}
+
 // Whether the file at `path`, which `real_path` gave, is a folder. E_BAD_ARG when it is neither that nor a
 // regular file: a pipe that nobody writes to would block whoever opens it, a device never ends.
 static int32_t check_file(const char *path, char *is_dir) {
@@ -8738,13 +8779,21 @@ static int same_path(const char *a, const char *b) {
 #endif
 }
 
-// The listed path of the file, or folder, that `path` is, or NULL.
+// What FFmpeg gets for the listed file, or folder, that `path` is, or NULL.
 static const char *listed_file(const allowed_files_t *files, const char *path, int is_dir) {
+    // A relative path means what it did in the list: a transcoder builds its graphs later, when the program may be in
+    // another folder.
+    for (int i = 0; i < files->n; i++) {
+        if (strcmp(files->path[i], path) == 0) {
+            path = files->full[i];
+            break;
+        }
+    }
     char *real = files->n > 0 ? real_path(path) : NULL;
     const char *found = NULL;
     for (int i = 0; real != NULL && found == NULL && i < files->n; i++) {
         if (files->is_dir[i] == is_dir && same_path(files->real[i], real)) {
-            found = files->path[i];
+            found = files->full[i];
         }
     }
     free(real);
@@ -8752,12 +8801,22 @@ static const char *listed_file(const allowed_files_t *files, const char *path, i
 }
 
 static void free_files(allowed_files_t *files) {
-    for (int i = 0; files->real != NULL && i < files->n; i++) {
+    for (int i = 0; i < files->n; i++) {
+        free(files->full[i]);
         free(files->real[i]);
     }
+    free(files->full);
     free(files->real);
     free(files->path);
     free(files->is_dir);
+}
+
+// Says which path of the list cannot be used, and for a relative one where it leads.
+static int32_t refuse_file(int32_t st, const char *path, const char *full) {
+    const char *what = st == PION_FFMPEG_E_BAD_ARG ? ", which is no file and no folder" : "";
+    return full == NULL || is_absolute(path)
+               ? why_says(st, "`files` lists '%s'%s", path_end(path).s, what)
+               : why_says(st, "`files` lists '%s', here '%s'%s", path_end(path).s, path_end(full).s, what);
 }
 
 // `paths`: `n` strings one after another.
@@ -8766,25 +8825,27 @@ static int32_t read_files(allowed_files_t *files, const char *paths, int n) {
         return 0;
     }
     files->path = calloc((size_t)n, sizeof(*files->path));
+    files->full = calloc((size_t)n, sizeof(*files->full));
     files->real = calloc((size_t)n, sizeof(*files->real));
     files->is_dir = calloc((size_t)n, sizeof(*files->is_dir));
-    if (files->path == NULL || files->real == NULL || files->is_dir == NULL) {
+    if (files->path == NULL || files->full == NULL || files->real == NULL || files->is_dir == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
     files->n = n;
     for (int i = 0; i < n; i++, paths += strlen(paths) + 1) {
-        if (!is_absolute(paths)) {
-            return PION_FFMPEG_E_BAD_ARG;
-        }
         files->path[i] = paths;
+        int32_t st = PION_FFMPEG_E_BAD_ARG;
         errno = 0;
-        files->real[i] = real_path(paths);
-        if (files->real[i] == NULL) {
-            return errno != 0 ? AVERROR(errno) : PION_FFMPEG_E_BAD_ARG;
+        if (paths[0] != 0 && (files->full[i] = full_path(paths)) != NULL) {
+            files->real[i] = real_path(files->full[i]);
         }
-        int32_t st = check_file(files->real[i], &files->is_dir[i]);
+        if (files->real[i] != NULL) {
+            st = check_file(files->real[i], &files->is_dir[i]);
+        } else if (errno != 0) {
+            st = AVERROR(errno);
+        }
         if (st != 0) {
-            return st;
+            return refuse_file(st, paths, files->full[i]);
         }
     }
     return 0;
@@ -8913,6 +8974,19 @@ static int32_t check_model(const char *path) {
 // Filter: from the description to a graph
 // ---------------------------------------------------------------------------------------------
 
+// Says why the option `key` may not name `value`, which is the listed `path` or, without one, not listed.
+static int32_t refuse_option(int32_t st, const char *filter, const char *key, const char *value, int use, const char *path,
+                             const allowed_files_t *files) {
+    if (use == USE_NEVER) {
+        return why_says(st, "the option %s of the filter %s is not allowed", bsf_name(key).s, filter);
+    }
+    // A path put into a graph as it is ends at its first `:`, so what is left of it says most.
+    return why_says(st, "the option %s of the filter %s names '%s', %s", bsf_name(key).s, filter, path_end(value).s,
+                    path != NULL                                         ? "which cannot be used"
+                    : listed_file(files, value, use != USE_DIR) != NULL ? use == USE_DIR ? "which is no folder" : "which is a folder"
+                    : "which `files` does not list (`filter_path` writes a path into a graph)");
+}
+
 // Reads `args` ("value:key=value:...") as avfilter_init_str does, values without a key taking the
 // filter's options in order, and lets those that name a file only name one of `files`.
 static int32_t parse_filter_options(const AVFilter *filter, const char *args, const allowed_files_t *files,
@@ -8951,9 +9025,7 @@ static int32_t parse_filter_options(const AVFilter *filter, const char *args, co
                                             : 0;
             char *copy = st == 0 ? av_strdup(path) : NULL;
             if (copy == NULL) {
-                st = st == 0 ? PION_FFMPEG_E_NOMEM : why_says(st, "the option %s of the filter %s %s", bsf_name(key).s, filter->name,
-                              path != NULL ? "names a file that cannot be used"
-                              : use == USE_NEVER ? "is not allowed" : "may only name a file that is listed");
+                st = st == 0 ? PION_FFMPEG_E_NOMEM : refuse_option(st, filter->name, key, value, use, path, files);
                 av_free(key);
                 av_free(value);
                 return st;

@@ -120,7 +120,7 @@ What `ffmpeg` does on the command line, and what does the same here. With [the s
 | Smaller, with the encoder and quality you say | `ffmpeg -i in.mp4 -vf scale=-2:720 -c:v libx264 -crf 20 out.mp4` | `let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", options: [("crf", "20")] }`<br>`ffmpeg::transcode("in.mp4", "out.mp4", filter="scale=-2:720", video=Some(video))` |
 | A part, exact to the picture | `ffmpeg -ss 1.5 -to 3 -i in.mp4 out.mp4` | `ffmpeg::transcode("in.mp4", "out.mp4", start_us=1500000L, end_us=Some(3000000L))` |
 | Two joined | `ffmpeg -i a.mp4 -i b.mp4 -filter_complex "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1" out.mp4` | `let clips = [ffmpeg::clip("a.mp4"), ffmpeg::clip("b.mp4")]`<br>`let graph = "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1"`<br>`ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4")], graph=graph)?.run()` |
-| Subtitles drawn on the pictures | `ffmpeg -i in.mp4 -vf subtitles=/tmp/subs.srt out.mp4` | `ffmpeg::transcode("in.mp4", "out.mp4", filter="subtitles=/tmp/subs.srt", files=["/tmp/subs.srt"])` |
+| Subtitles drawn on the pictures | `ffmpeg -i in.mp4 -vf subtitles=subs.srt out.mp4` | `ffmpeg::transcode("in.mp4", "out.mp4", filter="subtitles=subs.srt", files=["subs.srt"])` |
 | Other sound | `ffmpeg -i in.mp4 -i music.mp3 -map 0:v -map 1:a out.mp4` | `let clips = [ffmpeg::clip("in.mp4"), ffmpeg::clip("music.mp3")]`<br>`ffmpeg::Transcoder::open(clips, [ffmpeg::output("out.mp4", map=["0:v", "1:a"])])?.run()` |
 | A GIF, with the best 256 colours for each picture | `ffmpeg -i in.mp4 -vf "fps=10,scale=320:-2,format=rgba,split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1" out.gif` | `ffmpeg::transcode("in.mp4", "out.gif", filter="fps=10,scale=320:-2")` |
 | A size that you say, in two passes | `ffmpeg -i in.mp4 -c:v libx264 -b:v 1M -pass 1 -an -f mp4 /dev/null`<br>`ffmpeg -i in.mp4 -c:v libx264 -b:v 1M -pass 2 out.mp4` | `let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", bit_rate: 1000000L }`<br>`ffmpeg::measure("in.mp4", "stats.log", video)?`<br>`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..video, measured: "stats.log" }))` |
@@ -445,11 +445,11 @@ A look-up table or burnt-in subtitles (these with [`prebuilt = "text"`](#which-f
 let look = ffmpeg::Filter::open(
   "lut3d=\{ffmpeg::filter_path(cube)},subtitles=\{ffmpeg::filter_path(srt)}",
   [ffmpeg::video_input(1920, 1080, 30)],
-  files=[cube, srt], // absolute paths
+  files=[cube, srt],
 )?
 ```
 
-`filter_path` escapes what a path may have and the filter language reads in its own way: `:`, `=`, `'`, `,`, `[`, spaces and so on.
+`filter_path` escapes what a path may have and the filter language reads in its own way: `:`, `=`, `'`, `,`, `[`, spaces and so on. A relative path, in `files` as in the graph, starts at the folder that the program is in when it opens the filter.
 
 [`examples/transcode`](examples/transcode/src/main.pion) is the whole way, with sound: file, decoder, filters, encoder, MP4.
 
@@ -1090,11 +1090,11 @@ fr.close()?
 - With an FFmpeg before 8.0 a DASH manifest at an address needs all of `protocols=["file", "http", "https", "tls", "tcp"]` and `("tls_verify", "0")`, else it is `NET_UNGUARDED`: those versions do not hold what it names to anything less. `ffmpeg_stream` has no such trouble.
 - DASH manifests (`.mpd`) are not opened at all with an FFmpeg before 8.0 (`DASH_REFUSED`): some of those versions connect to whatever a manifest names. [`ffmpeg_stream`](../ffmpeg_stream) plays them. Versions of this package before 0.11.0 do open them, so there a file from a stranger can make the program connect to any address, those of the own network too, with FFmpeg 5.1.0 to 5.1.6, 6.0.0 to 6.0.1, 6.1.0 to 6.1.2, 7.0.0 to 7.0.2 and 7.1.0. Ubuntu 24.04 has such a one (6.1.1). The browser build is not affected.
 - AviSynth scripts (`.avs`) are never opened (`SCRIPT_REFUSED`): FFmpeg would run them, and a script can load libraries. Only an FFmpeg built with AviSynth knows them, as many ready-made ones for Windows are; before 0.11.0 this package let them through.
-- A filter graph reads only the files whose absolute paths the caller lists in `Filter::open(.., files=[..])`, and without a list none. Only known filters are allowed, whatever way they are written, and each is checked before any of its code runs; the rest is `FilterRefused`:
+- A filter graph reads only the files that the caller lists in `Filter::open(.., files=[..])`, and without a list none. Only known filters are allowed, whatever way they are written, and each is checked before any of its code runs; the rest is `FilterRefused`:
 
   | What the graph names | |
   | --- | --- |
-  | `lut3d`, `lut1d`, `subtitles`, `ass`, `movie`, `amovie`, `arnndn`; `fontfile` and `textfile` of `drawtext`, `psfile` of `curves` and `selectivecolor`, and the like | Listed files only. `.`, `..` and links are resolved before comparing, and FFmpeg gets the path of the list, not the one of the graph. |
+  | `lut3d`, `lut1d`, `subtitles`, `ass`, `movie`, `amovie`, `arnndn`; `fontfile` and `textfile` of `drawtext`, `psfile` of `curves` and `selectivecolor`, and the like | Listed files only. Relative paths, `.`, `..` and links are resolved before comparing, and FFmpeg gets the path of the list, made absolute, not the one of the graph. |
   | `fontsdir` of `subtitles` and `ass` | The same, for a listed folder. Every file in it is read. |
   | A file for `movie` or `subtitles` that refers to others (HLS, DASH, concat lists, image sequences), a URL, `format_name` and `format_opts` of `movie` | Never |
   | Options that name a file to write: `stats_file` of `psnr`, `file` of `metadata`, `plot` of `curves`, ... | Never |
@@ -1123,6 +1123,7 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.33.0 | `files` took absolute paths only: a relative one was `BadArg`, and `message()` did not say why | Relative ones too, from the folder that the program is in when it opens the filter ([more](#safety)). Where a listed file is not there or cannot be used, `message()` names it, and where a relative path leads | Nothing |
 | 0.32.0 | After `seek(0)` a Matroska film (MKV, WebM) did not sound as when it was opened. Where its sound begins before its pictures, that up to the first picture was missing: 13.5 ms with Opus, more where the pictures begin later. Of several tracks read without pictures, what the others have before the first one begins was missing. Opus read without pictures began with what its encoder had put before it (6.5 ms with libopus), and so did, with FFmpeg from 8.1 on, all sound that begins later than the pictures (21 ms with AAC). With these versions the first 12 ms of AAC were wrong as well | The sound is the same as when the film was opened, unless the pictures begin more than about 5 s after it | Nothing |
 | 0.32.0 | After a `seek` straight after opening, before any of the sound had come, it began late: with Opus by what its encoder puts before the beginning (6.5 ms with libopus), and with AAC by up to 21 ms, with FFmpeg 9.0 (the one that comes along) and, out of Matroska, with 8.1 | It begins where it does after a `seek` later on. One exception: a track that begins more than about 5 s after the others has up to 21 ms too much at its beginning, namely what its encoder put before it, when that `seek` or `seek_keyframe` goes to a place before the track | Nothing |
 | 0.31.0 | An MP4 with its index at the end, from a server that gives no ranges or out of a pipe: `Reader` and `Remuxer` failed with `Other(-5)` (`Input/output error`), `Transcoder` with `InvalidData`; with pictures in H.263 or MPEG-4 Part 2, `Remuxer` with `Other(-22)` and `Transcoder` with `NoStream` | `Other(INDEX_LAST)`, whose message says why and what to do ([more](#behaviour)); after it `seek`, which used to succeed, fails with the same | Nothing |

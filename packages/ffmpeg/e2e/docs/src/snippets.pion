@@ -288,7 +288,7 @@ pub fn files(cube : String, srt : String) -> Result[Unit, ffmpeg::FfmpegError] {
   let look = ffmpeg::Filter::open(
     "lut3d=\{ffmpeg::filter_path(cube)},subtitles=\{ffmpeg::filter_path(srt)}",
     [ffmpeg::video_input(1920, 1080, 30)],
-    files=[cube, srt], // absolute paths
+    files=[cube, srt],
   )?
   Ok(())
 }

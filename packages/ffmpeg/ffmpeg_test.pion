@@ -1015,8 +1015,28 @@ test "filters: lut3d reads a listed file, however its path is written, and no ot
     let f = ok_or_panic(Filter::open("lut3d=\{other}", one, files=[dir + "/to_b.cube"]), "a listed link")
     expect_pixel(first_of(f, still(100, 150, 200)), 30, 20, (155, 105, 55), 2, "a listed link")
   }
-  expect_err(Filter::open("null", one, files=["a.cube"]), FfmpegError::BadArg, "a relative path in the list")
   expect_err(Filter::open("null", one, files=[dir + "/none"]), FfmpegError::NotFound, "a listed file that is not there")
+  // A relative path starts where the program is.
+  match Filter::open("null", one, files=["none.cube"]) {
+    Ok(_) => panic("a relative path that leads nowhere")
+    Err(e) => {
+      let said = e.message()
+      expect(e == FfmpegError::NotFound && said.contains("`files` lists 'none.cube', here '"), said)
+    }
+  }
+  if dir.starts_with("/") {
+    let mut up = "."
+    for _ in 0..<40 {
+      up = up + "/.."
+    }
+    for path in [up + listed, listed] {
+      for file in [up + listed, listed] {
+        let f = ok_or_panic(Filter::open("lut3d=\{path}", one, files=[file]), "\{path} of \{file}")
+        expect_pixel(first_of(f, still(100, 150, 200)), 30, 20, (155, 105, 55), 2, path)
+      }
+    }
+    expect_err(Filter::open("lut3d=\{up + other}", one, files=[up + listed]), FfmpegError::FilterRefused, "another one by a relative path")
+  }
   // A list opens the way for files to read, not for ones to write, nor for code and commands.
   for graph in [
     "metadata=print:file=\{listed}",

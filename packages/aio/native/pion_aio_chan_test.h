@@ -322,6 +322,22 @@ static void buffered(fjob *j) {
   IS(soft(j->io, c, 0, &v), 0);
   j->got = 1;
 }
+/* There is room and this thread has the channel to itself. An object still needs a count of its own in it. */
+static void test_chan_own_object(int64_t io) {
+  chan *c = __wrap_pion_chan_new(1, 1);
+  int64_t one = thing(), v;
+  IS(pion_aio_group_enter(io), 0);
+  IS(__wrap_pion_chan_recv_timeout(c, 0, &v), -1); /* this thread is the first to use it */
+  IS(__wrap_pion_chan_send(c, one), 1);
+  let_go(one);
+  IS(g_things, 1);
+  IS(__wrap_pion_chan_recv(c, &v), 1);
+  IS(v, one);
+  let_go(v);
+  IS(g_things, 0);
+  pion_aio_group_exit();
+  pion_rc_dec(c);
+}
 static void test_chan_buffered(int64_t io) {
   for (int sends = 0; sends < 2; sends++) {
     fjob j = {.f = buffered, .io = io, .in = CHAN(17), .out = CHAN(1), .a = sends};
@@ -1108,6 +1124,7 @@ static void test_chan_alone(void) {
   pion_aio_test_gap(NULL);
 }
 static void test_chan(int64_t io) {
+  RUN(test_chan_own_object(io));
   RUN(test_chan_buffered(io));
   RUN(test_chan_answers(io));
   RUN(test_chan_between(io));

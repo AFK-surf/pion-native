@@ -139,6 +139,8 @@ void pion_aio_test_on_client(int32_t (*f)(void));
 void pion_aio_test_on_ready(void (*f)(void));
 /* Runs `f` once, when `shutdown` has found a handle and is about to close it. */
 void pion_aio_test_on_sweep(void (*f)(void));
+/* Steps that must not grow with how many there are: past others that wait, over places in the table, or in vain. */
+int64_t pion_aio_test_passed(void);
 /* Windows: the next end of an operation of a batch says that it was aborted, however much it moved. */
 void pion_aio_test_abort_next(void);
 /* Windows: looking at the completion port fails from now on, or no longer. */

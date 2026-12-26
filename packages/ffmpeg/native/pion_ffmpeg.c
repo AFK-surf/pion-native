@@ -928,22 +928,6 @@ typedef struct turn {
     int swap, flip_x, flip_y;
 } turn_t;
 
-// HDR to SDR. Light is counted from 0 to 1 = `SDR_WHITE`, and looked up by the signal in steps of 1/4096.
-#define TONE_STEPS 4096
-#define CODE_STEPS 16384
-
-typedef struct tone {
-    enum AVColorTransferCharacteristic transfer; // PQ or HLG
-    enum AVColorPrimaries primaries;
-    double peak; // of the source, cd/m2
-    float light[TONE_STEPS + 1]; // by the signal of a colour
-    float gain[TONE_STEPS + 1];  // what the tone curve makes of it: PQ by the signal, HLG by `step_of` the light
-    float shown[TONE_STEPS + 1]; // HLG: what a display makes of a scene, by `step_of` its luminance
-    float to_709[9];
-    uint8_t code[CODE_STEPS + 1]; // sRGB, by the light
-    float deep[CODE_STEPS + 1];   // the same with 16 bits, for what lies between two steps
-} tone_t;
-
 // ---------------------------------------------------------------------------------------------
 // Feeds: an input that the caller fetches
 // ---------------------------------------------------------------------------------------------
@@ -2692,7 +2676,7 @@ static void reader_free(reader_t *r) {
         av_frame_unref(r->last_skipped);
         r->has_last_skipped = 0;
     }
-    free(r->tone);
+    tone_drop(&r->tone);
     sws_freeContext(r->sws);
     apart_free(&r->apart);
     rgba_free(&r->rgba);
@@ -4131,81 +4115,6 @@ static void frame_times(reader_t *r, decoder_t *d, int64_t *pts, int64_t *dur) {
     d->next_us = clamp_us(*pts + *dur);
 }
 
-// Points `r->sws` at the frame's size, format, matrix and range, and at the output size.
-// The light of SDR's white among that of HDR, cd/m2 (ITU-R BT.2408), and the peak of HDR that names none.
-#define SDR_WHITE 203.0
-#define HDR_PEAK 1000.0
-
-// PQ (SMPTE ST 2084): cd/m2 to signal and back.
-static double pq_signal(double light) {
-    double y = pow(light / 10000, 2610.0 / 16384);
-    return pow((3424.0 / 4096 + 2413.0 / 128 * y) / (1 + 2392.0 / 128 * y), 2523.0 / 32);
-}
-
-static double pq_light(double signal) {
-    double e = pow(signal, 32 / 2523.0);
-    return 10000 * pow(FFMAX(e - 3424.0 / 4096, 0) / (2413.0 / 128 - 2392.0 / 128 * e), 16384 / 2610.0);
-}
-
-// HLG (ARIB STD-B67): signal to the light of the scene, 0 to 1.
-static double hlg_light(double signal) {
-    return signal <= 0.5 ? signal * signal / 3 : (exp((signal - 0.55991073) / 0.17883277) + 0.28466892) / 12;
-}
-
-// The tone curve of ITU-R BT.2390 for a display that ends at `SDR_WHITE`: what is dark stays, highlights are
-// squeezed in below white.
-static double tone_curve(double light, double peak) {
-    if (peak <= SDR_WHITE) {
-        return FFMIN(light, SDR_WHITE);
-    }
-    double top = pq_signal(peak), white = pq_signal(SDR_WHITE) / top, knee = 1.5 * white - 0.5;
-    double e = FFMIN(pq_signal(light) / top, 1);
-    if (e <= knee) {
-        return light;
-    }
-    double t = (e - knee) / (1 - knee), t2 = t * t, t3 = t2 * t;
-    e = (2 * t3 - 3 * t2 + 1) * knee + (t3 - 2 * t2 + t) * (1 - knee) + (3 * t2 - 2 * t3) * white;
-    return pq_light(e * top);
-}
-
-// A step for light from 0 to 1, without a root or a logarithm: 256 for every halving, from the bits of the number.
-#define LAST_HALVING ((127 - TONE_STEPS / 256) << 8)
-static int step_of(float light) {
-    uint32_t bits;
-    memcpy(&bits, &light, sizeof(bits));
-    return av_clip((int)(bits >> 15) - LAST_HALVING, 0, TONE_STEPS);
-}
-
-static double middle_of(int step) {
-    uint32_t bits = (uint32_t)(step + LAST_HALVING) << 15 | 1u << 14;
-    float light;
-    memcpy(&light, &bits, sizeof(light));
-    return FFMIN(light, 1);
-}
-
-static void fill_tone(tone_t *t) {
-    static const float from_2020[9] = {1.660491f,  -0.587641f, -0.072850f, -0.124550f, 1.132900f,
-                                       -0.008349f, -0.018151f, -0.100579f, 1.118730f};
-    static const float from_p3[9] = {1.224940f, -0.224940f, 0, -0.042057f, 1.042057f, 0, -0.019638f, -0.078636f, 1.098274f};
-    static const float same[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-    memcpy(t->to_709, t->primaries == AVCOL_PRI_BT709 ? same : t->primaries == AVCOL_PRI_SMPTE432 ? from_p3 : from_2020,
-           sizeof(same));
-    int pq = t->transfer == AVCOL_TRC_SMPTE2084;
-    for (int i = 0; i <= TONE_STEPS; i++) {
-        double x = (double)i / TONE_STEPS;
-        double light = pq ? pq_light(x) : middle_of(i) * t->peak; // the one that `gain` is looked up by
-        t->light[i] = (float)(pq ? light / SDR_WHITE : hlg_light(x));
-        t->gain[i] = (float)(light > 0 ? tone_curve(light, t->peak) / light : 1);
-        t->shown[i] = (float)(pow(middle_of(i), 0.2) * t->peak / SDR_WHITE); // BT.2100, for a display of 1000 cd/m2
-    }
-    for (int i = 0; i <= CODE_STEPS; i++) {
-        double x = (double)i / CODE_STEPS;
-        double shown = x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055;
-        t->code[i] = (uint8_t)lround(255 * shown);
-        t->deep[i] = (float)(65535 * shown);
-    }
-}
-
 // The brightest light in the video, cd/m2; 0 = nothing tells.
 static double told_peak(const reader_t *r) {
     int64_t most = r->light[PION_FFMPEG_LIGHT_MOST];
@@ -4216,35 +4125,33 @@ static double told_peak(const reader_t *r) {
     return peak >= 1 ? peak : 0;
 }
 
-// Makes `r->tone` right for the frame, an HDR one.
+// Makes `r->tone` right for the frame, an HDR one. Our own loops share it, else it is for what swscale made.
 static int32_t setup_tone(reader_t *r, enum AVColorTransferCharacteristic transfer) {
     const AVFrame *f = r->frame;
     const AVStream *st = r->fmt->streams[r->video.index];
     enum AVColorPrimaries primaries =
         f->color_primaries != AVCOL_PRI_UNSPECIFIED ? f->color_primaries : st->codecpar->color_primaries;
     double peak = transfer == AVCOL_TRC_SMPTE2084 ? told_peak(r) : 0;
-    peak = peak == 0 ? HDR_PEAK : peak;
-    tone_t *t = r->tone;
-    if (t == NULL) {
-        t = r->tone = calloc(1, sizeof(*t));
-        if (t == NULL) {
-            return PION_FFMPEG_E_NOMEM;
-        }
-    } else if (t->transfer == transfer && t->primaries == primaries && t->peak == peak) {
-        return 0;
+    if (!tone_ready(&r->tone, transfer, primaries, peak == 0 ? HDR_PEAK : peak)) {
+        return PION_FFMPEG_E_NOMEM;
     }
-    t->transfer = transfer;
-    t->primaries = primaries;
-    t->peak = peak;
-    fill_tone(t);
+    if (r->rgba != NULL) {
+        rgba_tone(r->rgba, r->tone);
+    }
     return 0;
+}
+
+// The step of light from 0 to 1 (`LAST_HALVING`).
+static int step_of(float light) {
+    uint32_t bits;
+    memcpy(&bits, &light, sizeof(bits));
+    return av_clip((int)(bits >> 15) - LAST_HALVING, 0, TONE_STEPS);
 }
 
 // `n` pixels of RGBA with 16 bits, in place: to SDR with 8 bits, or `deep` with 16.
 static void to_sdr(const tone_t *t, uint8_t *rgba, int64_t n, int deep) {
     const float *m = t->to_709;
     int hlg = t->transfer == AVCOL_TRC_ARIB_STD_B67;
-    float below_peak = (float)(SDR_WHITE / t->peak);
     for (int64_t i = 0; i < n; i++) {
         uint16_t px[4];
         memcpy(px, rgba + i * 8, sizeof(px));
@@ -4252,7 +4159,7 @@ static void to_sdr(const tone_t *t, uint8_t *rgba, int64_t n, int deep) {
         float r = t->light[ri], g = t->light[gi], b = t->light[bi], gain;
         if (hlg) {
             float shown = t->shown[step_of(0.2627f * r + 0.6780f * g + 0.0593f * b)];
-            gain = shown * t->gain[step_of(FFMAX3(r, g, b) * shown * below_peak)];
+            gain = shown * t->gain[step_of(FFMAX3(r, g, b) * shown * t->below_peak)];
         } else {
             gain = t->gain[FFMAX3(ri, gi, bi)];
         }
@@ -4273,8 +4180,8 @@ static void to_sdr(const tone_t *t, uint8_t *rgba, int64_t n, int deep) {
         }
         if (deep) {
             for (int k = 0; k < 3; k++) {
-                float at = c[k] * CODE_STEPS;
-                int step = FFMIN((int)at, CODE_STEPS - 1);
+                float at = c[k] * DEEP_STEPS;
+                int step = FFMIN((int)at, DEEP_STEPS - 1);
                 px[k] = (uint16_t)(t->deep[step] + (t->deep[step + 1] - t->deep[step]) * (at - (float)step) + 0.5f);
             }
             memcpy(rgba + i * 8, px, sizeof(px));
@@ -4330,23 +4237,18 @@ static int32_t setup_sws(reader_t *r) {
     const AVFrame *f = r->frame;
     const AVCodecParameters *par = r->fmt->streams[r->video.index]->codecpar;
     enum AVColorTransferCharacteristic transfer = transfer_of(r);
-    enum AVPixelFormat out = rgba_of(r->deep || (r->to_sdr && is_hdr(transfer)));
-    int full = f->color_range == AVCOL_RANGE_JPEG;
+    int full = f->color_range == AVCOL_RANGE_JPEG, tone = r->to_sdr && is_hdr(transfer);
     enum AVPixelFormat format = plain_format(f->format, &full);
+    int ours = !r->deep && rgba_can(format); // the rest is swscale's
+    enum AVPixelFormat out = rgba_of(r->deep || (tone && !ours));
     enum AVColorSpace matrix = matrix_or_default(f->colorspace, f->height);
     if (!r->lit) {
         stream_light(r->fmt->streams[r->video.index], r->light);
         r->lit = 1;
     }
     frame_light(f, r->light);
-    if (out == AV_PIX_FMT_RGBA64 && is_hdr(transfer)) {
-        int32_t st = r->to_sdr ? setup_tone(r, transfer) : 0;
-        if (st != 0) {
-            return st;
-        }
-        if (no_matrix(f->colorspace)) {
-            matrix = no_matrix(par->color_space) ? AVCOL_SPC_BT2020_NCL : par->color_space;
-        }
+    if ((r->deep || tone) && is_hdr(transfer) && no_matrix(f->colorspace)) {
+        matrix = no_matrix(par->color_space) ? AVCOL_SPC_BT2020_NCL : par->color_space;
     }
     int64_t w = r->want_w;
     int64_t h = r->want_h;
@@ -4371,17 +4273,18 @@ static int32_t setup_sws(reader_t *r) {
     if (r->turn.swap) { // scaled first, then turned
         FFSWAP(int64_t, w, h);
     }
-    if ((r->sws != NULL || r->rgba != NULL) && r->sws_src_w == f->width && r->sws_src_h == f->height && r->sws_format == format &&
+    int is_there = r->sws != NULL || (r->rgba != NULL && r->rgba->hdr == tone);
+    if (is_there && r->sws_src_w == f->width && r->sws_src_h == f->height && r->sws_format == format &&
         r->sws_out == out && r->sws_matrix == matrix && r->sws_full == full && r->sws_w == w && r->sws_h == h) {
-        return 0;
+        return tone ? setup_tone(r, transfer) : 0;
     }
     sws_freeContext(r->sws);
     r->sws = NULL;
     apart_free(&r->apart);
     rgba_free(&r->rgba);
     r->rgba_made++; // whatever comes now, also a failure: one that is lent is of no use any more
-    if (out == AV_PIX_FMT_RGBA && rgba_can(format)) {
-        r->rgba = rgba_open(format, f->width, f->height, (int)w, (int)h, sws_getCoefficients(matrix), full);
+    if (ours) {
+        r->rgba = rgba_open(format, f->width, f->height, (int)w, (int)h, sws_getCoefficients(matrix), full, tone);
         if (r->rgba == NULL) {
             return PION_FFMPEG_E_NOMEM;
         }
@@ -4412,7 +4315,7 @@ static int32_t setup_sws(reader_t *r) {
     r->sws_full = full;
     r->sws_w = (int)w;
     r->sws_h = (int)h;
-    return 0;
+    return tone ? setup_tone(r, transfer) : 0;
 }
 
 // `from`, `w` x `h` pixels, turned into `to`. In squares, so that few rows are in use at a time.
@@ -4515,7 +4418,7 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
         int scaled = r->sws_w != r->sws_src_w || r->sws_h != r->sws_src_h;
         stretch(rgba, (int64_t)r->sws_w * r->sws_h, white_of(r->sws_format, r->sws_full, scaled), opaque_of(r->sws_format, scaled));
     }
-    if (r->to_sdr && is_hdr(transfer_of(r))) {
+    if (r->rgba == NULL && r->to_sdr && is_hdr(transfer_of(r))) {
         to_sdr(r->tone, rgba, (int64_t)r->sws_w * r->sws_h, r->deep);
     }
     if (r->sws_out == AV_PIX_FMT_RGBA64 && !r->deep) {

@@ -29,6 +29,36 @@
 #include <unistd.h>
 #endif
 
+// HDR to SDR. Light is counted from 0 to 1 = SDR's white, and looked up by the signal in steps of 1/4096.
+#define TONE_STEPS 4096
+#define CODE_STEPS 32752 // a little less than 16 bits hold with a sign, so that what is above can be told
+#define DEEP_STEPS 16384
+
+typedef struct tone { // never changed once it is filled: pictures that wait for their colours share it
+    int users;
+    enum AVColorTransferCharacteristic transfer; // PQ or HLG
+    enum AVColorPrimaries primaries;
+    double peak; // of the source, cd/m2
+    float light[TONE_STEPS + 1]; // by the signal of a colour
+    float gain[TONE_STEPS + 1];  // what the tone curve makes of it: PQ by the signal, HLG by `step_of` the light
+    float shown[TONE_STEPS + 1]; // HLG: what a display makes of a scene, by `step_of` its luminance
+    float below_peak;            // SDR's white, for a peak of 1
+    float to_709[9];
+    uint8_t code[CODE_STEPS + 1]; // sRGB, by the light
+    float deep[DEEP_STEPS + 1];   // the same with 16 bits, for what lies between two steps
+} tone_t;
+
+// A step for light from 0 to 1, without a root or a logarithm: 256 for every halving, from the bits of the number.
+#define LAST_HALVING ((127 - TONE_STEPS / 256) << 8)
+
+// Pixels on their way from HDR to SDR, so few that they stay in the first cache.
+#define RGBA_BLOCK 256
+#define RGBA_WHOLE 16 // they go through all loops in so many at once, a multiple of every vector's
+typedef struct {
+    int16_t step[4][RGBA_BLOCK]; // R, G, B: of the signal, then of the light in the end; and what the gain goes by
+    float light[4][RGBA_BLOCK];  // R, G, B, and what all three are multiplied by
+} rgba_block_t;
+
 typedef struct {
     void (*fetch8)(const uint8_t *from, int16_t *to, int n);
     void (*fetch8_pairs)(const uint8_t *from, int16_t *u, int16_t *v, int n);
@@ -37,6 +67,11 @@ typedef struct {
     void (*blend)(int16_t *const rows[4], const int16_t factors[4], int16_t *to, int n);
     void (*widen)(const int16_t *from, int16_t *to, int n); // reads two before `from` and two behind `n`
     void (*colour)(const int16_t *y, const int16_t *u, const int16_t *v, const int16_t *m, uint8_t *to, int n);
+    // HDR to SDR, at most RGBA_BLOCK pixels (`rgba_to_sdr`)
+    void (*signal)(const int16_t *y, const int16_t *u, const int16_t *v, const int16_t *m, rgba_block_t *b, int n);
+    void (*scene)(rgba_block_t *b, int n);
+    void (*shown)(const tone_t *t, rgba_block_t *b, int n);
+    void (*tone)(const tone_t *t, rgba_block_t *b, int n);
 } rgba_loops_t;
 
 enum { M_Y, M_START, M_RV, M_GU, M_GV, M_BU, M_COUNT };
@@ -55,6 +90,8 @@ typedef struct {
     int w, h, cw, ch, wide, tall; // the picture, its planes of colour, and whether these are half as wide, half as tall
     int depth, shift, pairs;      // bits; how far a number of 16 bits goes up; 1: U and V in one plane, 2: V first
     int16_t m[M_COUNT];
+    int hdr;      // the numbers in `m` are for `tone`
+    tone_t *tone; // HDR to SDR, by `rgba_tone`; NULL: as it is
     int held[4]; // which row of colour is in each of `u` and `v`; -1: none
     int16_t *y, *u[4], *v[4], *one_u, *one_v, *full_u, *full_v;
     int16_t *memory;
@@ -146,6 +183,23 @@ typedef struct {
 #define ZIP(p, a, b) ((p)[0] = (int16_t)(a), (p)[1] = (int16_t)(b))
 #define PUT(p, r, g, b)                                                                                                        \
     ((p)[0] = av_clip_uint8((r) >> 21), (p)[1] = av_clip_uint8((g) >> 21), (p)[2] = av_clip_uint8((b) >> 21), (p)[3] = 255)
+#define STEPS(x) ((x) >> 17)
+#define MIN16(a, b) FFMIN(a, b)
+#define MAX16(a, b) FFMAX(a, b)
+#define MORE16(a, b) ((a) > (b))
+#define OR16(a, b) ((a) | (b))
+#define ANY16(a) (a)
+#define PICK16(mask, a, b) ((mask) ? (a) : (b))
+#define X float
+#define XN 1
+#define LOADX(p) (*(p))
+#define STOREX(p, x) (*(p) = (x))
+#define ALLX(x) (x)
+#define MINX(a, b) ((a) < (b) ? (a) : (b))
+#define MAXX(a, b) ((a) > (b) ? (a) : (b))
+#define ROUNDX(a, b) av_clip_int16((int)lrintf(a))
+#define MASK int
+#define BITS16(p, x) (*(p) = (int16_t)av_clip_int16((int)(av_float2int(x) >> 15)))
 #include "pion_ffmpeg_rgba.h"
 #endif
 
@@ -212,6 +266,27 @@ TARGET static inline V rgba_sse2_round(W x) {
         V rb = _mm_unpacklo_epi8(rg, ba), ga = _mm_unpackhi_epi8(rg, ba);                                                      \
         STORE(p, _mm_unpacklo_epi8(rb, ga));                                                                                   \
         STORE((p) + 16, _mm_unpackhi_epi8(rb, ga));                                                                            \
+    } while (0)
+#define STEPS(x) NARROW(x, 17)
+#define MIN16(a, b) _mm_min_epi16(a, b)
+#define MAX16(a, b) _mm_max_epi16(a, b)
+#define MORE16(a, b) _mm_cmpgt_epi16(a, b)
+#define OR16(a, b) _mm_or_si128(a, b)
+#define ANY16(a) (_mm_movemask_epi8(a) != 0)
+#define PICK16(mask, a, b) _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b))
+#define MASK V
+#define X __m128
+#define XN 4
+#define LOADX(p) _mm_loadu_ps(p)
+#define STOREX(p, x) _mm_storeu_ps(p, x)
+#define ALLX(x) _mm_set1_ps(x)
+#define MINX(a, b) _mm_min_ps(a, b)
+#define MAXX(a, b) _mm_max_ps(a, b)
+#define ROUNDX(a, b) _mm_packs_epi32(_mm_cvtps_epi32(a), _mm_cvtps_epi32(b))
+#define BITS16(p, x)                                                                                                           \
+    do {                                                                                                                       \
+        V bits = _mm_srli_epi32(_mm_castps_si128(x), 15);                                                                      \
+        _mm_storel_epi64((__m128i *)(void *)(p), _mm_packs_epi32(bits, bits));                                                 \
     } while (0)
 #include "pion_ffmpeg_rgba.h"
 #undef SIGNED
@@ -287,9 +362,32 @@ TARGET static inline V rgba_avx2_round(W x) {
         V rb = _mm256_unpacklo_epi8(rg, ba), ga = _mm256_unpackhi_epi8(rg, ba);                                                \
         PUT_LANES(p, _mm256_unpacklo_epi8(rb, ga), _mm256_unpackhi_epi8(rb, ga));                                              \
     } while (0)
+#define STEPS(x) NARROW(x, 17)
+#define MIN16(a, b) _mm256_min_epi16(a, b)
+#define MAX16(a, b) _mm256_max_epi16(a, b)
+#define MORE16(a, b) _mm256_cmpgt_epi16(a, b)
+#define OR16(a, b) _mm256_or_si256(a, b)
+#define ANY16(a) (_mm256_movemask_epi8(a) != 0)
+#define PICK16(mask, a, b) _mm256_blendv_epi8(b, a, mask)
+#define MASK V
+#define X __m256
+#define XN 8
+#define LOADX(p) _mm256_loadu_ps(p)
+#define STOREX(p, x) _mm256_storeu_ps(p, x)
+#define ALLX(x) _mm256_set1_ps(x)
+#define MINX(a, b) _mm256_min_ps(a, b)
+#define MAXX(a, b) _mm256_max_ps(a, b)
+#define ROUNDX(a, b) IN_LINE(_mm256_packs_epi32(_mm256_cvtps_epi32(a), _mm256_cvtps_epi32(b)))
+#define IN_LINE(x) _mm256_permute4x64_epi64(x, 0xd8) // what was packed from two rows of memory
+#define BITS16(p, x)                                                                                                           \
+    do {                                                                                                                       \
+        V bits = _mm256_srli_epi32(_mm256_castps_si256(x), 15);                                                                \
+        _mm_storeu_si128((__m128i *)(void *)(p), _mm256_castsi256_si128(IN_LINE(_mm256_packs_epi32(bits, bits))));             \
+    } while (0)
 #include "pion_ffmpeg_rgba.h"
 #undef SIGNED
 #undef NARROW
+#undef IN_LINE
 #undef PUT_LANES
 #endif
 
@@ -344,11 +442,123 @@ static inline V rgba_neon_round(W x) { return vqrshrn_high_n_s32(vqrshrn_n_s32(x
 // The upper halves of the sums, then the rest of the 21 bits.
 #define NARROW(x) vqshrun_n_s16(vuzp2q_s16(vreinterpretq_s16_s32((x).val[0]), vreinterpretq_s16_s32((x).val[1])), 5)
 #define PUT(p, r, g, b) vst4_u8(p, ((uint8x8x4_t){{NARROW(r), NARROW(g), NARROW(b), vdup_n_u8(255)}}))
+#define STEPS(x) vshrq_n_s16(vuzp2q_s16(vreinterpretq_s16_s32((x).val[0]), vreinterpretq_s16_s32((x).val[1])), 1)
+#define MIN16(a, b) vminq_s16(a, b)
+#define MAX16(a, b) vmaxq_s16(a, b)
+#define MORE16(a, b) vcgtq_s16(a, b)
+#define OR16(a, b) vorrq_u16(a, b)
+#define ANY16(a) (vmaxvq_u16(a) != 0)
+#define PICK16(mask, a, b) vbslq_s16(mask, a, b)
+#define MASK uint16x8_t
+#define X float32x4_t
+#define XN 4
+#define LOADX(p) vld1q_f32(p)
+#define STOREX(p, x) vst1q_f32(p, x)
+#define ALLX(x) vdupq_n_f32(x)
+#define MINX(a, b) vminq_f32(a, b)
+#define MAXX(a, b) vmaxq_f32(a, b)
+#define ROUNDX(a, b) vqmovn_high_s32(vqmovn_s32(vcvtnq_s32_f32(a)), vcvtnq_s32_f32(b))
+#define BITS16(p, x) vst1_s16(p, vqmovn_s32(vreinterpretq_s32_u32(vshrq_n_u32(vreinterpretq_u32_f32(x), 15))))
 #include "pion_ffmpeg_rgba.h"
 #undef SIGNED
 #undef NARROW
 #endif
 #undef RGBA_LOOPS
+
+// The light of SDR's white among that of HDR, cd/m2 (ITU-R BT.2408), and the peak of HDR that names none.
+#define SDR_WHITE 203.0
+#define HDR_PEAK 1000.0
+
+// PQ (SMPTE ST 2084): cd/m2 to signal and back.
+static double pq_signal(double light) {
+    double y = pow(light / 10000, 2610.0 / 16384);
+    return pow((3424.0 / 4096 + 2413.0 / 128 * y) / (1 + 2392.0 / 128 * y), 2523.0 / 32);
+}
+
+static double pq_light(double signal) {
+    double e = pow(signal, 32 / 2523.0);
+    return 10000 * pow(FFMAX(e - 3424.0 / 4096, 0) / (2413.0 / 128 - 2392.0 / 128 * e), 16384 / 2610.0);
+}
+
+// HLG (ARIB STD-B67): signal to the light of the scene, 0 to 1.
+static double hlg_light(double signal) {
+    return signal <= 0.5 ? signal * signal / 3 : (exp((signal - 0.55991073) / 0.17883277) + 0.28466892) / 12;
+}
+
+// The tone curve of ITU-R BT.2390 for a display that ends at `SDR_WHITE`: what is dark stays, highlights are
+// squeezed in below white.
+static double tone_curve(double light, double peak) {
+    if (peak <= SDR_WHITE) {
+        return FFMIN(light, SDR_WHITE);
+    }
+    double top = pq_signal(peak), white = pq_signal(SDR_WHITE) / top, knee = 1.5 * white - 0.5;
+    double e = FFMIN(pq_signal(light) / top, 1);
+    if (e <= knee) {
+        return light;
+    }
+    double t = (e - knee) / (1 - knee), t2 = t * t, t3 = t2 * t;
+    e = (2 * t3 - 3 * t2 + 1) * knee + (t3 - 2 * t2 + t) * (1 - knee) + (3 * t2 - 2 * t3) * white;
+    return pq_light(e * top);
+}
+
+static double middle_of(int step) {
+    uint32_t bits = (uint32_t)(step + LAST_HALVING) << 15 | 1u << 14;
+    float light;
+    memcpy(&light, &bits, sizeof(light));
+    return FFMIN(light, 1);
+}
+
+static double srgb_signal(double light) { return light <= 0.0031308 ? 12.92 * light : 1.055 * pow(light, 1 / 2.4) - 0.055; }
+
+static void fill_tone(tone_t *t) {
+    static const float from_2020[9] = {1.660491f,  -0.587641f, -0.072850f, -0.124550f, 1.132900f,
+                                       -0.008349f, -0.018151f, -0.100579f, 1.118730f};
+    static const float from_p3[9] = {1.224940f, -0.224940f, 0, -0.042057f, 1.042057f, 0, -0.019638f, -0.078636f, 1.098274f};
+    static const float same[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    memcpy(t->to_709, t->primaries == AVCOL_PRI_BT709 ? same : t->primaries == AVCOL_PRI_SMPTE432 ? from_p3 : from_2020,
+           sizeof(same));
+    t->below_peak = (float)(SDR_WHITE / t->peak);
+    int pq = t->transfer == AVCOL_TRC_SMPTE2084;
+    for (int i = 0; i <= TONE_STEPS; i++) {
+        double x = (double)i / TONE_STEPS;
+        double light = pq ? pq_light(x) : middle_of(i) * t->peak; // the one that `gain` is looked up by
+        t->light[i] = (float)(pq ? light / SDR_WHITE : hlg_light(x));
+        t->gain[i] = (float)(light > 0 ? tone_curve(light, t->peak) / light : 1);
+        t->shown[i] = (float)(pow(middle_of(i), 0.2) * t->peak / SDR_WHITE); // BT.2100, for a display of 1000 cd/m2
+    }
+    for (int i = 0; i <= CODE_STEPS; i++) {
+        t->code[i] = (uint8_t)lround(255 * srgb_signal((double)i / CODE_STEPS));
+    }
+    for (int i = 0; i <= DEEP_STEPS; i++) {
+        t->deep[i] = (float)(65535 * srgb_signal((double)i / DEEP_STEPS));
+    }
+}
+
+static void tone_drop(tone_t **at) {
+    if (*at != NULL && __atomic_sub_fetch(&(*at)->users, 1, __ATOMIC_ACQ_REL) == 0) {
+        free(*at);
+    }
+    *at = NULL;
+}
+
+// Makes `*at` the one for such pictures, a new one if it is another. 0: no memory.
+static int tone_ready(tone_t **at, enum AVColorTransferCharacteristic transfer, enum AVColorPrimaries primaries, double peak) {
+    tone_t *t = *at;
+    if (t != NULL && t->transfer == transfer && t->primaries == primaries && t->peak == peak) {
+        return 1;
+    }
+    tone_drop(at);
+    *at = t = calloc(1, sizeof(*t));
+    if (t == NULL) {
+        return 0;
+    }
+    t->users = 1;
+    t->transfer = transfer;
+    t->primaries = primaries;
+    t->peak = peak;
+    fill_tone(t);
+    return 1;
+}
 
 // The best loops this processor has.
 static const rgba_loops_t *rgba_loops(void) {
@@ -465,14 +675,16 @@ static void rgba_free(rgba_t **p) {
         sws_freeContext((*p)->sws);
         av_freep(&(*p)->sized[0]);
         free((*p)->memory);
+        tone_drop(&(*p)->tone);
     }
     free(*p);
     *p = NULL;
 }
 
 // `table` has the matrix as `sws_getCoefficients` gives it. `depth`: of the numbers, if they are not of all the bits
-// that `format` has (swscale moves 8 bits up into 10 and leaves the low ones empty). NULL: no memory.
-static rgba_t *rgba_new(enum AVPixelFormat format, int w, int h, const int *table, int full, int depth) {
+// that `format` has (swscale moves 8 bits up into 10 and leaves the low ones empty). With `hdr` the caller gives it a tone.
+// NULL: no memory.
+static rgba_t *rgba_new(enum AVPixelFormat format, int w, int h, const int *table, int full, int depth, int hdr) {
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(format);
     rgba_t *c = calloc(1, sizeof(*c));
     if (c == NULL) {
@@ -487,6 +699,7 @@ static rgba_t *rgba_new(enum AVPixelFormat format, int w, int h, const int *tabl
     c->ch = AV_CEIL_RSHIFT(h, c->tall);
     c->depth = d->comp[0].depth;
     c->shift = 16 - c->depth - d->comp[0].shift;
+    c->hdr = hdr;
     c->pairs = d->comp[1].plane != d->comp[2].plane ? 0 : d->comp[1].offset == 0 ? 1 : 2;
     size_t row = ((size_t)w + 2 * RGBA_SPARE + 63) / 64 * 64;
     c->memory = calloc(row * 13, sizeof(int16_t)); // whole vectors read what no row wrote, though nothing comes of it
@@ -504,13 +717,17 @@ static rgba_t *rgba_new(enum AVPixelFormat format, int w, int h, const int *tabl
     double top = (double)((1 << depth) - 1) / (1 << (depth - 8));
     double luma = full ? 255 / top : 255 / 219.0, colour = (full ? 224 / top : 1) / 65536.0;
     int black = full ? 0 : 16;
-    // All sums are in steps of 2^-21: a number of the luma counts 1/128, one of the colour 1/160.
-    c->m[M_Y] = (int16_t)FFMAX(lrint(luma * 16384), 16321); // so that 32767, where the light ends, is still white
-    c->m[M_START] = (int16_t)lrint((128 - black + 0.5 / luma) * 128); // the middle, and half a step to round
-    c->m[M_RV] = (int16_t)lrint(table[0] * colour * (1 << 21) / 160);
-    c->m[M_BU] = (int16_t)lrint(table[1] * colour * (1 << 21) / 160);
-    c->m[M_GU] = (int16_t)lrint(-table[2] * colour * (1 << 21) / 160);
-    c->m[M_GV] = (int16_t)lrint(-table[3] * colour * (1 << 21) / 160);
+    // All sums are in steps of 2^-21: a number of the luma counts 1/128, one of the colour 1/160. For HDR white is not
+    // 255 but 256, which is 4096 of the steps of 2^17 that light is looked up by.
+    double more = hdr ? 256 / 255.0 : 1, half = hdr ? 0.5 / 16 : 0.5;
+    luma *= more;
+    colour *= more * (1 << 21) / 160;
+    c->m[M_Y] = (int16_t)FFMAX(lrint(luma * 16384), hdr ? 16385 : 16321); // so that 32767, where the light ends, is still white
+    c->m[M_START] = (int16_t)lrint((128 - black + half / luma) * 128); // the middle, and half a step to round
+    c->m[M_RV] = (int16_t)lrint(table[0] * colour);
+    c->m[M_BU] = (int16_t)lrint(table[1] * colour);
+    c->m[M_GU] = (int16_t)lrint(-table[2] * colour);
+    c->m[M_GV] = (int16_t)lrint(-table[3] * colour);
     return c;
 }
 
@@ -554,13 +771,14 @@ static const int16_t *rgba_widen(const rgba_t *c, int16_t *row, int16_t *to) {
 }
 
 // A picture that `rgba_can` do, `from_w` x `from_h`, to one of `w` x `h`. NULL: no memory.
-static rgba_t *rgba_open(enum AVPixelFormat format, int from_w, int from_h, int w, int h, const int *table, int full) {
+static rgba_t *rgba_open(enum AVPixelFormat format, int from_w, int from_h, int w, int h, const int *table, int full,
+                         int hdr) {
     int depth = av_pix_fmt_desc_get(format)->comp[0].depth;
     if (w == from_w && h == from_h) {
-        return rgba_new(format, w, h, table, full, depth);
+        return rgba_new(format, w, h, table, full, depth, hdr);
     }
     const enum AVPixelFormat sized = AV_PIX_FMT_YUV444P16LE;
-    rgba_t *c = rgba_new(sized, w, h, table, full, depth);
+    rgba_t *c = rgba_new(sized, w, h, table, full, depth, hdr);
     if (c == NULL) {
         return NULL;
     }
@@ -571,6 +789,51 @@ static rgba_t *rgba_open(enum AVPixelFormat format, int from_w, int from_h, int 
     }
     sws_setColorspaceDetails(c->sws, table, full, table, full, 0, 1 << 16, 1 << 16); // the range stays
     return c;
+}
+
+// The tone for the pictures from here on; both keep it.
+static void rgba_tone(rgba_t *c, tone_t *t) {
+    if (c->tone != t) {
+        __atomic_add_fetch(&t->users, 1, __ATOMIC_RELAXED);
+        tone_drop(&c->tone);
+        c->tone = t;
+    }
+}
+
+static void rgba_look_up(const float *table, const int16_t *step, float *to, int n) {
+    for (int i = 0; i < n; i += 4) { // four at once out of memory, which is a fourth quicker than one by one
+        uint64_t four = AV_RL64(step + i);
+        to[i] = table[four & 0xffff];
+        to[i + 1] = table[four >> 16 & 0xffff];
+        to[i + 2] = table[four >> 32 & 0xffff];
+        to[i + 3] = table[four >> 48];
+    }
+}
+
+// A row of HDR as SDR. The table has the light of each colour; one gain for the three, by the brightest of them, so that
+// no colour turns into another; what is more colourful than BT.709 goes gets paler, as far as it must. In several passes
+// over a few pixels, since looking up is done one by one and all else in vectors.
+static void rgba_to_sdr(const rgba_t *c, const int16_t *u, const int16_t *v, uint8_t *to) {
+    const tone_t *t = c->tone;
+    rgba_block_t b;
+    for (int x = 0; x < c->w; x += RGBA_BLOCK, to += RGBA_BLOCK * 4) {
+        int left = FFMIN(c->w - x, RGBA_BLOCK), n = (left + RGBA_WHOLE - 1) / RGBA_WHOLE * RGBA_WHOLE; // the rows go on so far
+        c->loops->signal(c->y + x, u + x, v + x, c->m, &b, n);
+        for (int k = 0; k < 3; k++) {
+            rgba_look_up(t->light, b.step[k], b.light[k], n);
+        }
+        if (t->transfer == AVCOL_TRC_ARIB_STD_B67) {
+            c->loops->scene(&b, n);
+            rgba_look_up(t->shown, b.step[3], b.light[3], n);
+            c->loops->shown(t, &b, n);
+        }
+        rgba_look_up(t->gain, b.step[3], b.light[3], n);
+        c->loops->tone(t, &b, n);
+        for (int i = 0; i < left; i++) {
+            AV_WL32(to + i * 4, t->code[b.step[0][i]] | (uint32_t)t->code[b.step[1][i]] << 8 |
+                                    (uint32_t)t->code[b.step[2][i]] << 16 | 0xff000000);
+        }
+    }
 }
 
 // All rows of a picture of the size that comes out; `row` bytes lie between two of `to`.
@@ -589,7 +852,11 @@ static void rgba_run(rgba_t *c, const uint8_t *const *data, const int *stride, u
         c->loops->blend(rows_v, factors, c->one_v, c->cw);
         const int16_t *u = rgba_widen(c, c->one_u, c->full_u), *v = rgba_widen(c, c->one_v, c->full_v);
         rgba_fetch(c, data[0] + (ptrdiff_t)stride[0] * y, c->y, c->w);
-        c->loops->colour(c->y, u, v, c->m, to + row * y, c->w);
+        if (c->tone != NULL) {
+            rgba_to_sdr(c, u, v, to + row * y);
+        } else {
+            c->loops->colour(c->y, u, v, c->m, to + row * y, c->w);
+        }
     }
 }
 
@@ -711,8 +978,111 @@ TARGET static void FN(colour)(const int16_t *y, const int16_t *u, const int16_t 
     }
 }
 
-static const rgba_loops_t FN(rgba_loops) = {FN(fetch8), FN(fetch8_pairs), FN(fetch16), FN(fetch16_pairs),
-                                            FN(blend),        FN(widen),   FN(colour)};
+TARGET static void FN(signal)(const int16_t *y, const int16_t *u, const int16_t *v, const int16_t *m, rgba_block_t *to, int n) {
+    F of_red = PAIR(m[M_Y], m[M_RV]), of_blue = PAIR(m[M_Y], m[M_BU]), of_green = PAIR(m[M_Y], m[M_GU]), rest = PAIR(0, m[M_GV]);
+    V start = ALL(m[M_START]), none = ALL(0), all = ALL(TONE_STEPS);
+    for (int i = 0; i < n; i += N) {
+        V light = ADDS(HALF(LOAD(y + i)), start), a = LOAD(u + i), b = LOAD(v + i);
+        W red = DOT(light, b, of_red), blue = DOT(light, a, of_blue);
+        W green = MORE_SECOND(DOT(light, a, of_green), light, b, rest);
+        V r = MIN16(MAX16(STEPS(red), none), all), g = MIN16(MAX16(STEPS(green), none), all);
+        V bl = MIN16(MAX16(STEPS(blue), none), all);
+        STORE(to->step[0] + i, r);
+        STORE(to->step[1] + i, g);
+        STORE(to->step[2] + i, bl);
+        STORE(to->step[3] + i, MAX16(MAX16(r, g), bl));
+    }
+}
+
+// `step_of` some light, from its bits.
+TARGET static void FN(steps)(int16_t *step, int n) {
+    for (int i = 0; i < n; i += N) {
+        STORE(step + i, MIN16(MAX16(ADDS(LOAD(step + i), ALL(-LAST_HALVING)), ALL(0)), ALL(TONE_STEPS)));
+    }
+}
+
+_Static_assert(RGBA_WHOLE % N == 0 && RGBA_BLOCK % RGBA_WHOLE == 0, "a vector would read what no pixel wrote");
+
+// HLG: the step of a pixel's luminance.
+TARGET static void FN(scene)(rgba_block_t *b, int n) {
+    X red = ALLX(0.2627f), green = ALLX(0.6780f), blue = ALLX(0.0593f);
+    for (int i = 0; i < n; i += XN) {
+        X y = LOADX(b->light[0] + i) * red, second = LOADX(b->light[1] + i) * green, third = LOADX(b->light[2] + i) * blue;
+        y = y + second;
+        y = y + third;
+        BITS16(b->step[3] + i, y);
+    }
+    FN(steps)(b->step[3], n);
+}
+
+// HLG: the light that a display makes of the scene's, and the step of the brightest.
+TARGET static void FN(shown)(const tone_t *t, rgba_block_t *b, int n) {
+    X below = ALLX(t->below_peak);
+    for (int i = 0; i < n; i += XN) {
+        X by = LOADX(b->light[3] + i), red = LOADX(b->light[0] + i) * by, green = LOADX(b->light[1] + i) * by;
+        X blue = LOADX(b->light[2] + i) * by, most = MAXX(MAXX(red, green), blue) * below;
+        STOREX(b->light[0] + i, red);
+        STOREX(b->light[1] + i, green);
+        STOREX(b->light[2] + i, blue);
+        BITS16(b->step[3] + i, most);
+    }
+    FN(steps)(b->step[3], n);
+}
+
+// XN pixels of light times its gain, in BT.709, as steps of the code.
+TARGET static inline void FN(mixed)(const tone_t *t, const rgba_block_t *b, int i, X *out) {
+    const float *m = t->to_709;
+    X by = LOADX(b->light[3] + i) * ALLX(CODE_STEPS);
+    X red = LOADX(b->light[0] + i) * by, green = LOADX(b->light[1] + i) * by, blue = LOADX(b->light[2] + i) * by;
+    for (int k = 0; k < 3; k++) {
+        X first = ALLX(m[k * 3]) * red, second = ALLX(m[k * 3 + 1]) * green, third = ALLX(m[k * 3 + 2]) * blue;
+        first = first + second;
+        out[k] = first + third;
+    }
+}
+
+// The same without what is below 0 or above 1: as near to a grey of the same luminance as that takes.
+TARGET static inline void FN(paler)(X *c) {
+    X none = ALLX(0), all = ALLX(CODE_STEPS), one = ALLX(1), y = ALLX(0.2126f) * c[0], more = ALLX(0.7152f) * c[1];
+    y = y + more;
+    more = ALLX(0.0722f) * c[2];
+    y = MINX(MAXX(y + more, none), all);
+    X low = MINX(MINX(MINX(c[0], c[1]), c[2]), none), high = MAXX(MAXX(MAXX(c[0], c[1]), c[2]), all);
+    X keep = MINX(y / MAXX(y - low, one), (all - y) / MAXX(high - y, one));
+    for (int k = 0; k < 3; k++) {
+        more = keep * (c[k] - y);
+        c[k] = y + more;
+    }
+}
+
+TARGET static void FN(tone)(const tone_t *t, rgba_block_t *b, int n) {
+    V none = ALL(0), all = ALL(CODE_STEPS), step[3];
+    for (int i = 0; i < n; i += N) {
+        X c[2][3];
+        for (int half = 0; half < N / XN; half++) {
+            FN(mixed)(t, b, i + half * XN, c[half]);
+        }
+        for (int k = 0; k < 3; k++) {
+            step[k] = ROUNDX(c[0][k], c[1][k]);
+        }
+        V most = MAX16(MAX16(step[0], step[1]), step[2]), least = MIN16(MIN16(step[0], step[1]), step[2]);
+        MASK beyond = OR16(MORE16(most, all), MORE16(none, least));
+        if (ANY16(beyond)) {
+            for (int half = 0; half < N / XN; half++) {
+                FN(paler)(c[half]);
+            }
+            for (int k = 0; k < 3; k++) {
+                step[k] = PICK16(beyond, MIN16(MAX16(ROUNDX(c[0][k], c[1][k]), none), all), step[k]);
+            }
+        }
+        for (int k = 0; k < 3; k++) {
+            STORE(b->step[k] + i, step[k]);
+        }
+    }
+}
+
+static const rgba_loops_t FN(rgba_loops) = {FN(fetch8), FN(fetch8_pairs), FN(fetch16), FN(fetch16_pairs), FN(blend), FN(widen),
+                                            FN(colour), FN(signal),       FN(scene),   FN(shown),         FN(tone)};
 
 #undef SUFFIX
 #undef TARGET
@@ -738,4 +1108,21 @@ static const rgba_loops_t FN(rgba_loops) = {FN(fetch8), FN(fetch8_pairs), FN(fet
 #undef GET16_PAIRS
 #undef ZIP
 #undef PUT
+#undef STEPS
+#undef MIN16
+#undef MAX16
+#undef MORE16
+#undef OR16
+#undef ANY16
+#undef PICK16
+#undef MASK
+#undef X
+#undef XN
+#undef LOADX
+#undef STOREX
+#undef ALLX
+#undef MINX
+#undef MAXX
+#undef ROUNDX
+#undef BITS16
 #endif

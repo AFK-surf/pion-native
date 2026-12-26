@@ -88,6 +88,58 @@ static double *exact_rgb(const raw_t *p, int w, int h) {
     return out;
 }
 
+// PQ, HLG and the tone curve of BT.2390 as their papers have them, apart from the code and from its tables.
+static double exact_pq(double signal) {
+    double e = pow(signal, 1 / 78.84375);
+    return 10000 * pow(fmax(e - 0.8359375, 0) / (18.8515625 - 18.6875 * e), 1 / 0.1593017578125);
+}
+
+static double exact_pq_signal(double light) {
+    double y = pow(light / 10000, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y), 78.84375);
+}
+
+static double exact_hlg(double signal) {
+    const double a = 0.17883277, b = 1 - 4 * a, c = 0.5 - a * log(4 * a);
+    return signal <= 0.5 ? signal * signal / 3 : (exp((signal - c) / a) + b) / 12;
+}
+
+// `rgb`, BT.2020 or that of phones, 0 to 255: from there SDR in sRGB, for a source that ends at `peak` cd/m2.
+static void exact_tone(double *rgb, int pixels, int hlg, int p3, double peak) {
+    static const double from[2][9] = {{1.660491, -0.587641, -0.072850, -0.124550, 1.132900, -0.008350, -0.018151, -0.100579, 1.118730},
+                                      {1.224940, -0.224940, 0, -0.042057, 1.042057, 0, -0.019638, -0.078636, 1.098274}};
+    double top = exact_pq_signal(peak), white = exact_pq_signal(203) / top, knee = 1.5 * white - 0.5;
+    for (int i = 0; i < pixels; i++) {
+        double *c = rgb + i * 3, light[3], out[3], most = 0;
+        for (int k = 0; k < 3; k++) {
+            double signal = av_clipd(c[k] / 255, 0, 1);
+            light[k] = hlg ? exact_hlg(signal) : exact_pq(signal);
+        }
+        double by = hlg ? peak * pow(0.2627 * light[0] + 0.6780 * light[1] + 0.0593 * light[2], 0.2) : 1;
+        for (int k = 0; k < 3; k++) {
+            light[k] *= by;
+            most = fmax(most, light[k]);
+        }
+        double e = fmin(exact_pq_signal(most) / top, 1), t = (e - knee) / (1 - knee), now = most;
+        if (e > knee) {
+            now = exact_pq(top * ((2 * t * t * t - 3 * t * t + 1) * knee + (t * t * t - 2 * t * t + t) * (1 - knee) +
+                                  (3 * t * t - 2 * t * t * t) * white));
+        }
+        for (int k = 0; k < 3; k++) {
+            const double *m = from[p3] + k * 3;
+            out[k] = most > 0 ? (m[0] * light[0] + m[1] * light[1] + m[2] * light[2]) * now / most / 203 : 0;
+        }
+        double y = av_clipd(0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2], 0, 1), keep = 1;
+        for (int k = 0; k < 3; k++) {
+            keep = out[k] < 0 ? fmin(keep, y / (y - out[k])) : out[k] > 1 ? fmin(keep, (1 - y) / (out[k] - y)) : keep;
+        }
+        for (int k = 0; k < 3; k++) {
+            double x = av_clipd(y + keep * (out[k] - y), 0, 1);
+            c[k] = 255 * (x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055);
+        }
+    }
+}
+
 typedef struct {
     double mean;
     int most;
@@ -165,11 +217,18 @@ static void raw_free(raw_t *p) {
     }
 }
 
-// By our own loops, `loops` or the best; memory that ends with the picture.
-static uint8_t *by_us(const raw_t *p, int w, int h, const rgba_loops_t *loops) {
+// By our own loops, `loops` or the best, HDR to SDR as `tone` says if it is not NULL; memory that ends with the picture.
+static uint8_t *toned_by_us(const raw_t *p, int w, int h, const rgba_loops_t *loops, const tone_t *tone) {
     uint8_t *out = malloc((size_t)w * (size_t)h * 4);
-    rgba_t *c = rgba_open(p->format, p->w, p->h, w, h, p->table, p->full);
+    rgba_t *c = rgba_open(p->format, p->w, p->h, w, h, p->table, p->full, tone != NULL);
     CHECK(out != NULL && c != NULL);
+    tone_t *shared = NULL;
+    if (tone != NULL) {
+        CHECK(tone_ready(&shared, tone->transfer, tone->primaries, tone->peak));
+        rgba_tone(c, shared);
+        CHECK(shared->users == 2);
+        tone_drop(&shared); // the converter keeps it
+    }
     c->loops = loops != NULL ? loops : c->loops;
     memset(out, 1, (size_t)w * (size_t)h * 4);
     for (int i = 0; i < 2; i++) { // the second one with what the first left behind
@@ -179,6 +238,8 @@ static uint8_t *by_us(const raw_t *p, int w, int h, const rgba_loops_t *loops) {
     CHECK(c == NULL);
     return out;
 }
+
+static uint8_t *by_us(const raw_t *p, int w, int h, const rgba_loops_t *loops) { return toned_by_us(p, w, h, loops, NULL); }
 
 // By swscale alone, as it was done before. NULL: this one does not read the format (NV16 in FFmpeg 5.1).
 static uint8_t *by_swscale(const raw_t *p, int w, int h) {
@@ -208,11 +269,10 @@ static const int RAW_MATRICES[] = {SWS_CS_ITU601, SWS_CS_ITU709, SWS_CS_BT2020};
 // Tests
 // ---------------------------------------------------------------------------------------------
 
-// The size as it is: no pixel more than one step off, and all processors give the same bytes.
-static void test_rgba_exact(void) {
-    static const int sizes[][2] = {{1, 1}, {2, 1}, {1, 2}, {3, 5}, {16, 2}, {17, 9}, {31, 13}, {64, 8}, {97, 10}};
-    const rgba_loops_t *kinds[3] = {&rgba_loops_plain};
-    int n = 1;
+// Every kind of loop this processor can run, plain C first. Returns how many.
+static int all_loops(const rgba_loops_t *kinds[3]) {
+    int n = 0;
+    kinds[n++] = &rgba_loops_plain;
 #if defined(RGBA_SSE2)
     kinds[n++] = &rgba_loops_sse2;
 #endif
@@ -224,6 +284,14 @@ static void test_rgba_exact(void) {
 #if defined(RGBA_NEON)
     kinds[n++] = &rgba_loops_neon;
 #endif
+    return n;
+}
+
+// The size as it is: no pixel more than one step off, and all processors give the same bytes.
+static void test_rgba_exact(void) {
+    static const int sizes[][2] = {{1, 1}, {2, 1}, {1, 2}, {3, 5}, {16, 2}, {17, 9}, {31, 13}, {64, 8}, {97, 10}};
+    const rgba_loops_t *kinds[3];
+    int n = all_loops(kinds);
     for (size_t f = 0; f < FF_ARRAY_ELEMS(RAW_FORMATS); f++) {
         CHECK(rgba_can(RAW_FORMATS[f]));
         for (size_t s = 0; s < FF_ARRAY_ELEMS(sizes); s++) {
@@ -279,6 +347,49 @@ static void test_rgba_as_good(void) {
         }
     }
     printf("ok rgba as good\n");
+}
+
+// HDR as SDR: near the formulas, and the same bytes on all processors, for any width (blocks are of RGBA_BLOCK pixels).
+static void test_rgba_tone(void) {
+    static const enum AVPixelFormat formats[] = {AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_P010LE, AV_PIX_FMT_YUV422P10LE,
+                                                 AV_PIX_FMT_YUV444P12LE, AV_PIX_FMT_YUV420P};
+    static const int widths[] = {1, 7, RGBA_BLOCK, RGBA_BLOCK + 1, RGBA_BLOCK * 2 + 19};
+    const rgba_loops_t *kinds[3];
+    int n = all_loops(kinds);
+    for (int i = 0; i < 5 * 2 * RAW_KINDS; i++) {
+        int hlg = i % 2, p3 = i % 3 == 0, kind = i / 10, w = widths[(i + kind) % 5], h = 6;
+        tone_t tone = {.transfer = hlg ? AVCOL_TRC_ARIB_STD_B67 : AVCOL_TRC_SMPTE2084,
+                       .primaries = p3 ? AVCOL_PRI_SMPTE432 : AVCOL_PRI_BT2020,
+                       .peak = hlg || i % 4 == 0 ? 1000 : 4000};
+        raw_t p = raw_picture(formats[i / 2 % 5], w, h, i % 7 == 0, SWS_CS_BT2020, kind, 5, i % 2);
+        double *exact = exact_rgb(&p, w, h);
+        exact_tone(exact, w * h, hlg, p3, tone.peak);
+        uint8_t *first = toned_by_us(&p, w, h, kinds[0], &tone);
+        how_far_t a = how_far(first, exact, w * h);
+        if (a.mean > 0.2 || (kind == RAW_FILM && a.most > 3)) {
+            fprintf(stderr, "tone %d: %.4f off, at most %d\n", i, a.mean, a.most);
+            exit(1);
+        }
+        for (int k = 1; k < n; k++) {
+            uint8_t *got = toned_by_us(&p, w, h, kinds[k], &tone);
+            CHECK(memcmp(got, first, (size_t)w * (size_t)h * 4) == 0);
+            free(got);
+        }
+        free(first);
+        free(exact);
+        raw_free(&p);
+    }
+    // To another size, where swscale's part is as good as in SDR.
+    raw_t p = raw_picture(AV_PIX_FMT_YUV420P10LE, 160, 90, 0, SWS_CS_BT2020, RAW_FILM, 0, 0);
+    const tone_t tone = {.transfer = AVCOL_TRC_SMPTE2084, .primaries = AVCOL_PRI_BT2020, .peak = 1000};
+    double *exact = exact_rgb(&p, 64, 36);
+    exact_tone(exact, 64 * 36, 0, 0, 1000);
+    uint8_t *got = toned_by_us(&p, 64, 36, NULL, &tone);
+    CHECK(how_far(got, exact, 64 * 36).mean < 0.2);
+    free(got);
+    free(exact);
+    raw_free(&p);
+    printf("ok rgba tone\n");
 }
 
 // Grey stays grey, white is 255 and black 0, in every depth and range.
@@ -509,6 +620,86 @@ static void test_rgba_late_change(void) {
 #else
 static void test_rgba_late_change(void) { printf("skipped: rgba late change, needs PION_FFMPEG_TESTING\n"); }
 #endif
+
+// `n` pictures of the same colours, marked as `transfer`, from time `from` on.
+static void put_mpeg2(AVFormatContext *out, enum AVColorTransferCharacteristic transfer, int from, int n) {
+    AVCodecContext *c = avcodec_alloc_context3(avcodec_find_encoder(AV_CODEC_ID_MPEG2VIDEO));
+    AVFrame *p = av_frame_alloc();
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(c != NULL && p != NULL && pkt != NULL);
+    c->width = p->width = c->height = p->height = 64;
+    c->pix_fmt = AV_PIX_FMT_YUV420P;
+    p->format = AV_PIX_FMT_YUV420P;
+    c->color_trc = p->color_trc = transfer;
+    c->color_primaries = p->color_primaries = transfer == AVCOL_TRC_BT709 ? AVCOL_PRI_BT709 : AVCOL_PRI_BT2020;
+    c->colorspace = p->colorspace = AVCOL_SPC_BT709;
+    c->time_base = (AVRational){1, 25};
+    EQ(avcodec_open2(c, c->codec, NULL), 0);
+    EQ(av_frame_get_buffer(p, 0), 0);
+    for (int k = 0; k < 3; k++) {
+        for (int y = 0; y < (k == 0 ? 64 : 32); y++) {
+            for (int x = 0; x < (k == 0 ? 64 : 32); x++) {
+                p->data[k][y * p->linesize[k] + x] = (uint8_t)(k == 0 ? 40 + 2 * x + y / 2 : 110 + k * y / 2);
+            }
+        }
+    }
+    for (int i = 0; i <= n; i++) {
+        p->pts = from + i;
+        EQ(avcodec_send_frame(c, i < n ? p : NULL), 0);
+        while (avcodec_receive_packet(c, pkt) == 0) {
+            av_packet_rescale_ts(pkt, c->time_base, out->streams[0]->time_base);
+            EQ(av_write_frame(out, pkt), 0);
+            av_packet_unref(pkt);
+        }
+    }
+    avcodec_free_context(&c);
+    av_frame_free(&p);
+    av_packet_free(&pkt);
+}
+
+// Pictures of HDR and SDR in turn, made RGBA only when the reader is at the end: each keeps the tone it had.
+static void test_rgba_late_hdr(void) {
+    static const enum AVColorTransferCharacteristic kinds[] = {AVCOL_TRC_BT709, AVCOL_TRC_SMPTE2084, AVCOL_TRC_ARIB_STD_B67,
+                                                               AVCOL_TRC_BT709};
+    enum { EACH = 3, ALL_OF_THEM = 4 * EACH, BYTES = 64 * 64 * 4 };
+    char path[512];
+    AVFormatContext *out = NULL; // MPEG-TS: the small build of FFmpeg cannot read MPEG-2 without a container
+    CHECK(avformat_alloc_output_context2(&out, NULL, "mpegts", at(path, "late.ts")) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL);
+    st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    st->codecpar->codec_id = AV_CODEC_ID_MPEG2VIDEO;
+    st->codecpar->width = st->codecpar->height = 64;
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    for (int k = 0; k < 4; k++) {
+        put_mpeg2(out, kinds[k], k * EACH, EACH);
+    }
+    EQ(av_write_trailer(out), 0);
+    CHECK(avio_closep(&out->pb) >= 0);
+    avformat_free_context(out);
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, 0, 0, 1}, info[9];
+    int64_t now = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    int64_t later = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(now > 0 && later > 0);
+    uint8_t *want[ALL_OF_THEM], *late[ALL_OF_THEM], *got = malloc(BYTES);
+    CHECK(got != NULL);
+    for (int i = 0; i < ALL_OF_THEM; i++) {
+        EQ(pion_ffmpeg_reader_next(now, &want[i], info), BYTES);
+        EQ(pion_ffmpeg_reader_next_late(later, &late[i], info), BYTES);
+        EQ(info[5], 1);
+        if (i >= EACH) { // the kinds do differ, but for the last, which is the first again
+            CHECK((memcmp(want[i], want[i % EACH], BYTES) == 0) == (i >= 3 * EACH));
+        }
+    }
+    for (int i = ALL_OF_THEM - 1; i >= 0; i--) {
+        EQ(pion_ffmpeg_reader_picture(later, late[i], got, BYTES), 0);
+        CHECK(memcmp(got, want[i], BYTES) == 0);
+        pion_ffmpeg_free(want[i]);
+    }
+    free(got);
+    CHECK(pion_ffmpeg_reader_close(now) == 0 && pion_ffmpeg_reader_close(later) == 0 && unlink(path) == 0);
+    printf("ok rgba late hdr\n");
+}
 
 // The wish for large pages is for whole pages of the picture's own memory, and only for a picture whose memory is new.
 static void test_rgba_pages(void) {

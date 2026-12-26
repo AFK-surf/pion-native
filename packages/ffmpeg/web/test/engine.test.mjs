@@ -4147,8 +4147,10 @@ test('joined files have the same changed colours in a still, while they play and
     flat('tint-240.mkv', '640x360', 'smpte240m', 'yuv420p', 'ffv1', named('smpte240m')),
     ffmpeg('-f', 'lavfi', '-i', `color=c=0x${Buffer.from(colour).toString('hex')}:s=640x360:r=25:d=1`, '-c:v', 'ffv1', '-pix_fmt', 'gbrp', join(dir, 'tint-rgb.mkv')),
   ]);
-  await exported('tint-601.mkv', 'tint-601.mp4', {});
-  await exported('tint-709.mkv', 'tint-709.mp4', {});
+  // With bits enough: the encoder of a Mac that encodes other films meanwhile leaves such a flat colour a step off with few of them.
+  const enough = { videoBitRate: 6e6 };
+  await exported('tint-601.mkv', 'tint-601.mp4', {}, enough);
+  await exported('tint-709.mkv', 'tint-709.mp4', {}, enough);
   const own = {
     'tint-wide.mkv': await inside('tint-wide.mkv', others.wide, [0.2627, 0.0593]),
     'tint-p3.mkv': await inside('tint-p3.mkv', others.p3, [0.2126, 0.0722]),
@@ -4166,7 +4168,7 @@ test('joined files have the same changed colours in a still, while they play and
     const width = (height / 9) * 16;
     const parts = names.flatMap((_, i) => looks.map((look) => ({ file: i + 1, startUs: 0, endUs: 0.2 * S, ...look })));
     const times = parts.map((_, i) => (i * 0.2 + 0.1) * S);
-    const { data, stills, played } = await runWithCard(async (prefer, names, edit, times) => {
+    const { data, stills, played } = await runWithCard(async (prefer, names, edit, times, enough) => {
       const engine = new Engine({ prefer });
       const files = {};
       for (const [i, name] of names.entries()) files[i + 1] = await engine.open(await bytes(name));
@@ -4177,7 +4179,7 @@ test('joined files have the same changed colours in a still, while they play and
         picture.close();
         return [...canvas.getImageData(0, 0, 1, 1).data.subarray(0, 3)];
       };
-      const { file } = await reel.export(edit);
+      const { file } = await reel.export(edit, enough);
       const stills = [];
       for (const us of times) {
         const bitmap = await reel.frame(us, { edit });
@@ -4196,7 +4198,7 @@ test('joined files have the same changed colours in a still, while they play and
       const data = await base64(file);
       engine.close();
       return { data, stills, played };
-    }, prefer, names, { canvas: { width, height, fps: 25 }, parts }, times);
+    }, prefer, names, { canvas: { width, height, fps: 25 }, parts }, times, enough);
     const path = join(dir, `tint-${n}.mp4`);
     await writeFile(path, Buffer.from(data, 'base64'));
     const { stdout } = await ffmpeg('-i', path, '-vf', `crop=2:2:${width / 2}:${height / 2},scale=out_range=pc:flags=accurate_rnd+full_chroma_int,format=rgb24`, '-f', 'rawvideo', '-');

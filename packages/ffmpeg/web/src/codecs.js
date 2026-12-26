@@ -55,7 +55,7 @@ export const matrixOf = ({ matrix, height }) => (matrix === 2 ? (height >= 720 ?
  * What the colours of `stream` go by, as FFmpeg has it. A browser looks only into the packets, and takes what says nothing
  * there for BT.709, whatever the container names and however small it is. Undefined where that is left to the browser.
  */
-function colorSpaceOf(stream) {
+export function colorSpaceOf(stream) {
   const { hdr, primaries, fullRange } = stream;
   const name = MATRICES[matrixOf(stream)];
   if (hdr || name === undefined) return undefined;
@@ -90,10 +90,15 @@ const encodes = async (config) => (await VideoEncoder.isConfigSupported(config).
 const brokenEncoders = new Set();
 const preferredEncoders = new Map();
 
-/** Key identifying an H.264 encoder profile, acceleration, and latency configuration within this page. */
+/** Key identifying an H.264/HEVC encoder profile, acceleration, and latency configuration within this page. */
 export function encoderKey(config) {
   if (!config?.codec) return '';
-  const family = /^avc1\.[0-9a-f]{4}/i.test(config.codec) ? config.codec.slice(0, 9).toLowerCase() : config.codec.toLowerCase();
+  const hevc = /^(?:hvc1|hev1)\.(\d+)/i.exec(config.codec);
+  const family = /^avc1\.[0-9a-f]{4}/i.test(config.codec)
+    ? config.codec.slice(0, 9).toLowerCase()
+    : hevc
+      ? `hvc1.${hevc[1]}`
+      : config.codec.toLowerCase();
   return `${family}|${config.hardwareAcceleration ?? 'no-preference'}|${config.latencyMode ?? 'quality'}`;
 }
 
@@ -179,21 +184,77 @@ export async function encoderFor({ width, height, fps, bitRate }) {
   return null;
 }
 
+// HEVC level_idc (level * 30) -> MaxLumaSr (samples/s), MaxLumaPs (samples), Main tier MaxBR cap (bps).
+const HEVC_LEVELS = [
+  [90, 16_588_800, 552_960, 6_000_000],
+  [93, 33_177_600, 983_040, 10_000_000],
+  [120, 66_846_720, 2_228_224, 12_000_000],
+  [123, 133_693_440, 2_228_224, 20_000_000],
+  [150, 267_386_880, 8_912_896, 25_000_000],
+  [153, 534_773_760, 8_912_896, 40_000_000],
+  [156, 1_069_547_520, 8_912_896, 60_000_000],
+  [180, 1_069_547_520, 35_651_584, 60_000_000],
+  [183, 2_139_095_040, 35_651_584, 120_000_000],
+];
+
 /**
- * H.264 WebCodecs encoder configuration for short non-keyframe smart-cut bridges matching `stream`:
- * raw stored dimensions, `latencyMode: 'quality'` (never drops frames to meet realtime VBV caps), inline Annex B
- * SPS+PPS before every IDR, and a profile that never exceeds the source's own profile.
+ * H.264 or HEVC WebCodecs encoder configuration for short non-keyframe smart-cut bridges matching `stream`:
+ * raw stored dimensions, `latencyMode: 'quality'` (never drops frames to meet realtime VBV caps), inline parameter
+ * sets (or HVCC + description normalized to Annex B), and a profile that never exceeds the source's own profile.
  */
 export async function bridgeEncoderFor(stream, config, { fps, bitRate, configs = null }) {
-  if (typeof VideoEncoder === 'undefined' || stream.codec !== 'h264') return null;
+  if (typeof VideoEncoder === 'undefined') return null;
   const list = configs && configs.length > 0 ? configs : [config];
+  if (stream.codec === 'hevc') {
+    if (stream.hdr || (stream.pixelFormat !== 'yuv420p' && stream.pixelFormat !== 'yuvj420p')) return null;
+    if (list.some((c) => (c?.depth > 0 && c.depth !== 8) || c?.transfer === 16 || c?.transfer === 18)) return null;
+    const pixels = stream.width * stream.height;
+    const minEntry = HEVC_LEVELS.find(([, sr, ps]) => pixels * fps <= sr && pixels <= ps);
+    if (!minEntry) return null;
+    const minLevel = minEntry[0];
+    let srcLevel = 0;
+    const parsed = list.map((c) => hevc(c?.description));
+    for (const c of list) {
+      const sps = hevcSpsInfo(c?.description);
+      if (sps === null || sps.interlaced || sps.bitDepth !== 8 || sps.chromaFormat !== 1) return null;
+      if (sps.level >= 30) srcLevel = Math.max(srcLevel, sps.level);
+    }
+    const level = Math.max(minLevel, srcLevel);
+    const levelCap = HEVC_LEVELS.find(([lv]) => lv >= level)?.[3] ?? 60_000_000;
+    const targetBitRate = Math.max(400_000, Math.min(levelCap, Math.round(bitRate * 1.25)));
+    const candidates = [];
+    if (parsed.length === 1 && parsed[0] !== null && srcLevel >= minLevel) candidates.push(parsed[0].codec);
+    for (const c of [`hvc1.1.6.L${level}.B0`, `hvc1.1.6.L${level}.90`, `hvc1.1.6.H${level}.B0`]) {
+      if (!candidates.includes(c)) candidates.push(c);
+    }
+    for (const codec of candidates) {
+      for (const fmt of ['annexb', 'hevc']) {
+        const cfg = {
+          codec, width: stream.width, height: stream.height, framerate: fps, bitrate: targetBitRate,
+          latencyMode: 'quality', hevc: { format: fmt },
+        };
+        if (!isBrokenEncoder(cfg) && (await encodes(cfg))) return cfg;
+      }
+    }
+    for (const codec of candidates) {
+      for (const fmt of ['annexb', 'hevc']) {
+        const sw = {
+          codec, width: stream.width, height: stream.height, framerate: fps, bitrate: targetBitRate,
+          latencyMode: 'quality', hardwareAcceleration: 'prefer-software', hevc: { format: fmt },
+        };
+        if (!isBrokenEncoder(sw) && (await encodes(sw))) return sw;
+      }
+    }
+    return null;
+  }
+  if (stream.codec !== 'h264') return null;
   const parsed = list.map((c) => avc(c?.description));
   if (parsed.some((p) => p === null)) return null;
   const blocks = Math.ceil(stream.width / 16) * Math.ceil(stream.height / 16);
   const minLevel = LEVELS.find(([, rate, size]) => blocks * fps <= rate && blocks <= size)?.[0];
   if (minLevel === undefined) return null;
   let srcProfile = Infinity;
-  let srcLevel = minLevel;
+  let srcLevel = 0;
   for (const p of parsed) {
     srcProfile = Math.min(srcProfile, parseInt(p.codec.slice(5, 7), 16));
     const lv = parseInt(p.codec.slice(9, 11), 16);
@@ -216,6 +277,11 @@ export async function bridgeEncoderFor(stream, config, { fps, bitRate, configs =
     };
     if (!isBrokenEncoder(cfg) && (await encodes(cfg))) return cfg;
   }
+  const sw = {
+    codec: `avc1.42e0${hex(level)}`, width: stream.width, height: stream.height, framerate: fps, bitrate: targetBitRate,
+    latencyMode: 'quality', hardwareAcceleration: 'prefer-software', avc: { format: 'annexb' },
+  };
+  if (!isBrokenEncoder(sw) && (await encodes(sw))) return sw;
   return null;
 }
 
@@ -383,6 +449,333 @@ export function h264SpsInfo(bytes) {
 
 /** Whether any H.264 SPS in AVCC or Annex B `bytes` signals interlaced coding (`frame_mbs_only_flag == 0`). */
 export const h264SpsInterlaced = (bytes) => h264SpsNals(bytes).some((nalu) => parseSpsNal(nalu)?.interlaced === true);
+
+/** Extracts all HEVC NAL units of `wantedTypes` (or all if null) from `hvcC` extradata or an Annex B byte stream. */
+function hevcNalsFrom(bytes, wantedTypes = null) {
+  const out = [];
+  if (!bytes || bytes.length < 4) return out;
+  if (bytes[0] === 1 && bytes.length >= 23) {
+    const numArrays = bytes[22];
+    let pos = 23;
+    for (let a = 0; a < numArrays && pos + 3 <= bytes.length; a++) {
+      const nt = bytes[pos++] & 0x3f;
+      const cnt = (bytes[pos] << 8) | bytes[pos + 1];
+      pos += 2;
+      for (let i = 0; i < cnt && pos + 2 <= bytes.length; i++) {
+        const n = (bytes[pos] << 8) | bytes[pos + 1];
+        pos += 2;
+        if (n <= 0 || pos + n > bytes.length) return out;
+        if (wantedTypes === null || wantedTypes.has(nt)) out.push(bytes.subarray(pos, pos + n));
+        pos += n;
+      }
+    }
+    return out;
+  }
+  for (let i = 0; i + 3 < bytes.length; i++) {
+    const sc = bytes[i] === 0 && bytes[i + 1] === 0
+      ? (bytes[i + 2] === 1 ? 3 : (i + 3 < bytes.length && bytes[i + 2] === 0 && bytes[i + 3] === 1 ? 4 : 0))
+      : 0;
+    if (!sc) continue;
+    const start = i + sc;
+    let end = bytes.length;
+    for (let j = start; j + 2 < bytes.length; j++) {
+      if (bytes[j] === 0 && bytes[j + 1] === 0 &&
+          (bytes[j + 2] === 1 || (j + 3 < bytes.length && bytes[j + 2] === 0 && bytes[j + 3] === 1))) {
+        end = j;
+        break;
+      }
+    }
+    while (end > start && bytes[end - 1] === 0) end--;
+    if (start + 1 < end) {
+      const nt = (bytes[start] >> 1) & 0x3f;
+      if (wantedTypes === null || wantedTypes.has(nt)) out.push(bytes.subarray(start, end));
+    }
+    i = end - 1;
+  }
+  return out;
+}
+
+const HEVC_SPS_SET = new Set([33]);
+const HEVC_PS_SET = new Set([32, 33, 34]);
+
+/** Parses one HEVC SPS NAL unit (type 33, without start code) for profile/level, interlace, reorder, and VUI colour range/tags. */
+function parseHevcSpsNal(nalu) {
+  if (!nalu || nalu.length < 15 || ((nalu[0] >> 1) & 0x3f) !== 33) return null;
+  const rbsp = [];
+  for (let i = 2, zeros = 0; i < nalu.length; i++) {
+    const b = nalu[i];
+    if (zeros === 2 && b === 3) { zeros = 0; continue; }
+    rbsp.push(b);
+    zeros = b === 0 ? zeros + 1 : 0;
+  }
+  let bit = 0;
+  const totalBits = rbsp.length * 8;
+  const u = (n) => {
+    if (bit + n > totalBits) return -1;
+    let v = 0;
+    for (let k = 0; k < n; k++, bit++) v = (v << 1) | ((rbsp[bit >> 3] >> (7 - (bit & 7))) & 1);
+    return v;
+  };
+  const ue = () => {
+    let lz = 0;
+    for (;;) {
+      const b = u(1);
+      if (b < 0) return -1;
+      if (b === 1) break;
+      if (++lz > 31) return -1;
+    }
+    if (lz === 0) return 0;
+    const suf = u(lz);
+    return suf < 0 ? -1 : ((1 << lz) - 1) + suf;
+  };
+  const se = () => {
+    const k = ue();
+    return k < 0 ? null : (k & 1 ? (k + 1) >> 1 : -(k >> 1));
+  };
+  if (u(4) < 0) return null; // sps_video_parameter_set_id
+  const maxSubM1 = u(3);
+  if (maxSubM1 < 0 || maxSubM1 > 6 || u(1) < 0) return null;
+  // profile_tier_level(1, maxSubM1)
+  if (u(2) < 0 || u(1) < 0) return null;
+  const profile = u(5);
+  if (profile < 0 || u(16) < 0 || u(16) < 0) return null;
+  const prog = u(1);
+  const intl = u(1);
+  if (prog < 0 || intl < 0 || u(2) < 0 || u(22) < 0 || u(22) < 0) return null;
+  const level = u(8);
+  if (level < 0) return null;
+  const slProf = [];
+  const slLvl = [];
+  for (let i = 0; i < maxSubM1; i++) {
+    const p = u(1);
+    const l = u(1);
+    if (p < 0 || l < 0) return null;
+    slProf.push(p);
+    slLvl.push(l);
+  }
+  if (maxSubM1 > 0 && u(2 * (8 - maxSubM1)) < 0) return null;
+  for (let i = 0; i < maxSubM1; i++) {
+    if (slProf[i] && (u(24) < 0 || u(16) < 0 || u(16) < 0 || u(16) < 0 || u(16) < 0)) return null;
+    if (slLvl[i] && u(8) < 0) return null;
+  }
+  if (ue() < 0) return null; // sps_seq_parameter_set_id
+  const chromaFormat = ue();
+  if (chromaFormat < 0) return null;
+  if (chromaFormat === 3 && u(1) < 0) return null;
+  if (ue() < 0 || ue() < 0) return null; // width, height
+  const confWin = u(1);
+  if (confWin < 0) return null;
+  if (confWin === 1 && (ue() < 0 || ue() < 0 || ue() < 0 || ue() < 0)) return null;
+  const bdLumaM8 = ue();
+  const bdChromaM8 = ue();
+  const log2PocM4 = ue();
+  if (bdLumaM8 < 0 || bdChromaM8 < 0 || log2PocM4 < 0 || log2PocM4 > 12) return null;
+  const subOrd = u(1);
+  if (subOrd < 0) return null;
+  let maxDpb = 1;
+  let maxReorder = 0;
+  for (let i = subOrd ? 0 : maxSubM1; i <= maxSubM1; i++) {
+    const dpbM1 = ue();
+    const reord = ue();
+    const lat = ue();
+    if (dpbM1 < 0 || reord < 0 || lat < 0) return null;
+    maxDpb = Math.max(maxDpb, dpbM1 + 1);
+    maxReorder = Math.max(maxReorder, reord);
+  }
+  if (ue() < 0 || ue() < 0 || ue() < 0 || ue() < 0 || ue() < 0 || ue() < 0) return null;
+  const slEnabled = u(1);
+  if (slEnabled < 0) return null;
+  if (slEnabled === 1) {
+    const slPresent = u(1);
+    if (slPresent < 0) return null;
+    if (slPresent === 1) {
+      for (let sz = 0; sz < 4; sz++) {
+        const nMat = sz === 3 ? 2 : 6;
+        for (let m = 0; m < nMat; m++) {
+          const mode = u(1);
+          if (mode < 0) return null;
+          if (mode === 0) {
+            if (ue() < 0) return null;
+          } else {
+            const coef = Math.min(64, 1 << (4 + (sz << 1)));
+            if (sz > 1 && se() === null) return null;
+            for (let k = 0; k < coef; k++) if (se() === null) return null;
+          }
+        }
+      }
+    }
+  }
+  if (u(1) < 0 || u(1) < 0) return null; // amp, sao
+  const pcm = u(1);
+  if (pcm < 0) return null;
+  if (pcm === 1 && (u(4) < 0 || u(4) < 0 || ue() < 0 || ue() < 0 || u(1) < 0)) return null;
+  const numStRps = ue();
+  if (numStRps < 0 || numStRps > 64) return null;
+  const numDelta = [];
+  for (let idx = 0; idx < numStRps; idx++) {
+    const inter = idx === 0 ? 0 : u(1);
+    if (inter < 0) return null;
+    if (inter === 1) {
+      if (u(1) < 0 || ue() < 0) return null;
+      const prevN = numDelta[idx - 1];
+      let cnt = 0;
+      for (let j = 0; j <= prevN; j++) {
+        const used = u(1);
+        if (used < 0) return null;
+        const useD = used === 1 ? 1 : u(1);
+        if (useD < 0) return null;
+        if (useD === 1) cnt++;
+      }
+      numDelta.push(cnt);
+    } else {
+      const nNeg = ue();
+      const nPos = ue();
+      if (nNeg < 0 || nPos < 0 || nNeg + nPos > 32) return null;
+      for (let j = 0; j < nNeg; j++) if (ue() < 0 || u(1) < 0) return null;
+      for (let j = 0; j < nPos; j++) if (ue() < 0 || u(1) < 0) return null;
+      numDelta.push(nNeg + nPos);
+    }
+  }
+  const ltrp = u(1);
+  if (ltrp < 0) return null;
+  if (ltrp === 1) {
+    const nLt = ue();
+    if (nLt < 0 || nLt > 32) return null;
+    for (let i = 0; i < nLt; i++) if (u(log2PocM4 + 4) < 0 || u(1) < 0) return null;
+  }
+  if (u(1) < 0 || u(1) < 0) return null; // temporal_mvp, strong_intra
+  const vuiPresent = u(1);
+  if (vuiPresent < 0) return null;
+  let fullRange = false;
+  let primaries = 2;
+  let transfer = 2;
+  let matrix = 2;
+  let fieldSeq = false;
+  if (vuiPresent === 1) {
+    const arPresent = u(1);
+    if (arPresent < 0) return null;
+    if (arPresent === 1) {
+      const idc = u(8);
+      if (idc < 0) return null;
+      if (idc === 255 && (u(16) < 0 || u(16) < 0)) return null;
+    }
+    const overscan = u(1);
+    if (overscan < 0) return null;
+    if (overscan === 1 && u(1) < 0) return null;
+    const sigPresent = u(1);
+    if (sigPresent < 0) return null;
+    if (sigPresent === 1) {
+      if (u(3) < 0) return null;
+      const vfr = u(1);
+      if (vfr < 0) return null;
+      fullRange = vfr === 1;
+      const colPresent = u(1);
+      if (colPresent < 0) return null;
+      if (colPresent === 1) {
+        primaries = u(8);
+        transfer = u(8);
+        matrix = u(8);
+        if (primaries < 0 || transfer < 0 || matrix < 0) return null;
+      }
+    }
+    const chromaLoc = u(1);
+    if (chromaLoc < 0) return null;
+    if (chromaLoc === 1 && (ue() < 0 || ue() < 0)) return null;
+    if (u(1) < 0) return null; // neutral_chroma_indication_flag
+    const fs = u(1);
+    if (fs < 0) return null;
+    fieldSeq = fs === 1;
+  }
+  return {
+    profile, level, chromaFormat, bitDepth: Math.max(bdLumaM8, bdChromaM8) + 8, maxDpb, maxReorder,
+    interlaced: fieldSeq || (intl === 1 && prog === 0), fullRange, primaries, transfer, matrix,
+  };
+}
+
+/** Parses the first HEVC SPS in `hvcC` or Annex B `bytes`, or null. */
+export function hevcSpsInfo(bytes) {
+  for (const nalu of hevcNalsFrom(bytes, HEVC_SPS_SET)) {
+    const info = parseHevcSpsNal(nalu);
+    if (info !== null) return info;
+  }
+  return null;
+}
+
+/** Whether any HEVC SPS in `hvcC` or Annex B `bytes` signals interlaced / field coding. */
+export const hevcSpsInterlaced = (bytes) => hevcNalsFrom(bytes, HEVC_SPS_SET).some((nalu) => parseHevcSpsNal(nalu)?.interlaced === true);
+
+/** Parses SPS metadata for either H.264 or HEVC (`hvcC`/`avcC` or Annex B). */
+export const videoSpsInfo = (codec, bytes) => (codec === 'hevc' ? hevcSpsInfo(bytes) : h264SpsInfo(bytes));
+
+/** Whether any SPS for `codec` (`'h264'` or `'hevc'`) signals interlaced coding. */
+export const videoSpsInterlaced = (codec, bytes) => (codec === 'hevc' ? hevcSpsInterlaced(bytes) : h264SpsInterlaced(bytes));
+
+/**
+ * Normalizes a WebCodecs encoded chunk (`bytes`) to Annex B with inline parameter sets on keyframes.
+ * Handles browsers (notably Safari HEVC) that emit 4-byte length-prefixed HVCC/AVCC chunks plus out-of-band
+ * `meta.decoderConfig.description` even when `format: 'annexb'` was requested.
+ */
+export function normalizeBridgeChunk(codec, bytes, isKey, description = null) {
+  if (!bytes || bytes.length < 4) return bytes;
+  // 4-byte Annex B start code is unambiguous (no valid H.264/HEVC NALU is 1 byte).
+  if (bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 0 && bytes[3] === 1) return bytes;
+  const starts3ByteSc = bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1;
+  // Parse 4-byte length-prefixed NALUs BEFORE treating 00 00 01 as a 3-byte Annex B start code:
+  // a 256..511 byte HVCC/AVCC NALU starts with 00 00 01 <low-byte>, which otherwise collides with 00 00 01!
+  const nals = [];
+  let pos = 0;
+  let hasPs = false;
+  let validLenPrefixed = true;
+  while (pos + 4 <= bytes.length) {
+    const len = ((bytes[pos] << 24) | (bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3]) >>> 0;
+    pos += 4;
+    if (len === 0 || pos + len > bytes.length) { validLenPrefixed = false; break; }
+    const nalu = bytes.subarray(pos, pos + len);
+    if ((nalu[0] & 0x80) !== 0 || (codec === 'hevc' && nalu.length < 2)) { validLenPrefixed = false; break; }
+    const nt = codec === 'hevc' ? (nalu[0] >> 1) & 0x3f : nalu[0] & 0x1f;
+    if (codec === 'hevc' ? nt === 33 : nt === 7) hasPs = true;
+    nals.push(nalu);
+    pos += len;
+  }
+  if (!validLenPrefixed || pos !== bytes.length || nals.length === 0) return bytes;
+  if (starts3ByteSc && description === null && (bytes[3] & 0x80) === 0) return bytes;
+  const prefix = [];
+  if (isKey && !hasPs && description) {
+    const desc = description instanceof Uint8Array ? description : new Uint8Array(description);
+    if (codec === 'hevc') {
+      prefix.push(...hevcNalsFrom(desc, HEVC_PS_SET));
+    } else if (desc[0] === 1 && desc.length >= 7) {
+      let p = 5;
+      const nSps = desc[p++] & 0x1f;
+      for (let i = 0; i < nSps && p + 2 <= desc.length; i++) {
+        const n = (desc[p] << 8) | desc[p + 1];
+        p += 2;
+        if (n > 0 && p + n <= desc.length) prefix.push(desc.subarray(p, p + n));
+        p += n;
+      }
+      if (p < desc.length) {
+        const nPps = desc[p++];
+        for (let i = 0; i < nPps && p + 2 <= desc.length; i++) {
+          const n = (desc[p] << 8) | desc[p + 1];
+          p += 2;
+          if (n > 0 && p + n <= desc.length) prefix.push(desc.subarray(p, p + n));
+          p += n;
+        }
+      }
+    }
+  }
+  const all = [...prefix, ...nals];
+  let total = 0;
+  for (const n of all) total += 4 + n.length;
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const n of all) {
+    out[at] = 0; out[at + 1] = 0; out[at + 2] = 0; out[at + 3] = 1;
+    out.set(n, at + 4);
+    at += 4 + n.length;
+  }
+  return out;
+}
 
 /** Whether an encoded bridge keyframe's SPS `video_full_range_flag` matches the source stream's colour range. */
 export const bridgeRangeMatches = (sps, sourceFullRange) => sps !== null && sps.fullRange === Boolean(sourceFullRange);

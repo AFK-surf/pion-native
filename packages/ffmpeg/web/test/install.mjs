@@ -32,6 +32,7 @@ const DEFAULT_NPM_ENV = {
   npm_config_fund: 'false',
   npm_config_update_notifier: 'false',
 };
+const isUnknownWebDriverError = (error) => error?.webdriverError === 'unknown error';
 const isHostedSafariJob = () =>
   process.env.GITHUB_ACTIONS === 'true' &&
   process.env.RUNNER_ENVIRONMENT === 'github-hosted' &&
@@ -112,8 +113,25 @@ async function safari(tries = 3, signal) {
       headers: { 'content-type': 'application/json' },
       signal: reqSignal,
     });
-    const { value } = await response.json();
-    if (!response.ok) throw new Error(`${value.error}: ${value.message}`);
+    const raw = await response.text();
+    let data;
+    try {
+      data = raw ? JSON.parse(raw) : null;
+    } catch {
+      throw new Error(`HTTP ${response.status}: ${raw.slice(0, 200)}`);
+    }
+    const value = data && typeof data === 'object' ? data.value : undefined;
+    if (!response.ok) {
+      if (value && typeof value === 'object' && typeof value.error === 'string') {
+        const error = new Error(`${value.error}: ${value.message ?? ''}`);
+        error.webdriverError = value.error;
+        throw error;
+      }
+      throw new Error(`HTTP ${response.status}: ${raw.slice(0, 200)}`);
+    }
+    if (!data || typeof data !== 'object') {
+      throw new Error(`HTTP ${response.status}: ${raw.slice(0, 200)}`);
+    }
     return value;
   };
   try {
@@ -159,15 +177,26 @@ async function safari(tries = 3, signal) {
     await close();
     throw error;
   }
-  const element = async (id) => Object.values(await ask('POST', `${at}/element`, { using: 'css selector', value: `#${id}` }))[0];
+  const element = async (id) => {
+    const find = async () => Object.values(await ask('POST', `${at}/element`, { using: 'css selector', value: `#${id}` }))[0];
+    try {
+      return await find();
+    } catch (error) {
+      if (!isUnknownWebDriverError(error) || signal?.aborted) throw error;
+      await sleep(200);
+      if (signal?.aborted) throw error;
+      return find();
+    }
+  };
   const choose = async (id, path) => ask('POST', `${at}/element/${await element(id)}/value`, { text: path });
-  const run = async (f, ...values) => {
+  const runTimed = async (timeoutMs, f, ...values) => {
     const { value, error } = await ask('POST', `${at}/execute/async`, {
       script: `const done = arguments[arguments.length - 1]; Promise.resolve().then(() => (${f})(...[...arguments].slice(0, -1))).then((value) => done({ value }), (error) => done({ error: String(error) }));`, args: values,
-    });
+    }, { timeoutMs });
     if (error) throw new Error(error);
     return value;
   };
+  const run = (f, ...values) => runTimed(70_000, f, ...values);
   let driverCanRead;
   const encoded = new Map();
   return {
@@ -177,14 +206,53 @@ async function safari(tries = 3, signal) {
     // Where a page without this package cannot read it either, the same bytes are given as a file made in the page.
     pick: async (id, path) => {
       if (driverCanRead === undefined) {
-        await run(() => document.body.append(Object.assign(document.createElement('input'), { type: 'file', id: 'probe' })));
-        await choose('probe', path);
-        const refused = await run(async () => {
-          const probe = document.getElementById('probe');
-          const why = await probe.files[0].slice(0, 16).arrayBuffer().then(() => '', String);
-          probe.remove();
-          return why;
-        });
+        const probeToken = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        await run((token) => {
+          const input = Object.assign(document.createElement('input'), { type: 'file', id: 'probe' });
+          input.dataset.probeToken = token;
+          document.body.append(input);
+        }, probeToken);
+        const probeEl = await element('probe');
+        const setProbe = () => ask('POST', `${at}/element/${probeEl}/value`, { text: path });
+        let refused;
+        let chosen = false;
+        try {
+          await setProbe();
+          chosen = true;
+        } catch (error) {
+          if (!isUnknownWebDriverError(error) || signal?.aborted) throw error;
+          await sleep(200);
+          if (signal?.aborted) throw error;
+          try {
+            await setProbe();
+            chosen = true;
+          } catch (retryError) {
+            if (!isUnknownWebDriverError(retryError) || signal?.aborted) throw retryError;
+            const alive = await runTimed(5_000, (token) => {
+              const probe = document.getElementById('probe');
+              if (!(probe instanceof HTMLInputElement && probe.type === 'file' && probe.dataset.probeToken === token)) return false;
+              probe.remove();
+              return true;
+            }, probeToken).catch(() => false);
+            if (alive !== true) throw retryError;
+            refused = retryError.message;
+          }
+        }
+        if (chosen) {
+          refused = await run(async (token) => {
+            const probe = document.getElementById('probe');
+            const isProbe = () => probe instanceof HTMLInputElement && probe.type === 'file' && probe.dataset.probeToken === token;
+            if (!isProbe()) throw new Error('probe element missing or replaced');
+            try {
+              const files = probe.files;
+              return files?.length
+                ? await files[0].slice(0, 16).arrayBuffer().then(() => '', String)
+                : 'no file was attached by the driver';
+            } finally {
+              if (isProbe()) probe.remove();
+            }
+          }, probeToken);
+        }
         driverCanRead = !refused;
         console.log(refused ? `the driver's file cannot be read by any page (${refused}): given as bytes` : "the driver's file can be read");
       }
@@ -203,6 +271,7 @@ async function safari(tries = 3, signal) {
     },
     click: async (id) => ask('POST', `${at}/element/${await element(id)}/click`, {}),
     run,
+    runQuick: (f, ...values) => runTimed(5_000, f, ...values),
     close,
   };
 }
@@ -318,10 +387,11 @@ try {
   }
 } catch (error) {
   console.error(error); // before anything below can fail as well
-  console.error(browser?.version, 'when it failed:', await browser?.run(() => {
+  const diagnose = () => {
     const { width, height } = document.getElementById('screen');
     return { address: location.href, says: document.getElementById('say')?.textContent, canvas: [width, height] };
-  }).catch(String));
+  };
+  console.error(browser?.version, 'when it failed:', await (browser?.runQuick ? browser.runQuick(diagnose) : browser?.run(diagnose))?.catch(String));
   throw error;
 } finally {
   startAbort.abort();

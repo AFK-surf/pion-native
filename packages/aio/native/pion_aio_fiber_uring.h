@@ -108,14 +108,15 @@ static int32_t fiber_poll(int fd, short events, int bell, int64_t deadline) {
   return r > 0 ? 0 : r;
 }
 static AWAY int32_t fiber_why(int32_t res, slot *s, io_t *io, task *t, int64_t deadline);
-static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline) {
+static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline, int32_t *done) {
   fiber *me = t_sched->cur;
+  *done = 0;
   if (take_cancel(t)) return CANCELED; /* behind a wait `fiber_why` asks for that */
-  for (int32_t done = 0; done < len;) {
+  while (*done < len) {
     me->roams = 1;
-    int32_t n = fiber_op(IORING_OP_SEND, s->fd, (uint64_t)(uintptr_t)(p + done), (uint32_t)(len - done), 0, MSG_NOSIGNAL, deadline);
+    int32_t n = fiber_op(IORING_OP_SEND, s->fd, (uint64_t)(uintptr_t)(p + *done), (uint32_t)(len - *done), 0, MSG_NOSIGNAL, deadline);
     me->roams = 0;
-    if (n > 0 && (done += n) == len) break;
+    if (n > 0 && (*done += n) == len) break;
     if ((n = fiber_why(n < 0 ? n : 0, s, NULL, t, deadline))) return n;
   }
   return 0;

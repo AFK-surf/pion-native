@@ -241,7 +241,15 @@ static void fill_up(int kept) {
     if (pion_aio_test_rings_kept() == 2) return;
   }
 }
-enum { W_ACCEPT, W_ACCEPTS, W_CONNECT, W_CONNECTS, W_LISTEN, W_UDP, W_FILE, W_DIR, W_NAME, W_BATCH, W_IO, W_GROUP, WANTS };
+enum { W_ACCEPT, W_ACCEPTS, W_CONNECT, W_CONNECTS, W_LISTEN, W_UDP, W_FILE, W_DIR, W_NAME, W_SEND, W_BATCH, W_IO, W_GROUP, WANTS };
+static struct { int64_t io, c; int fd; } g_busy; /* somebody sends there, and nobody reads */
+static void *keeps_sending(void *p) {
+  static char x[1 << 20];
+  int32_t r;
+  while (!(r = pion_aio_send(g_busy.io, g_busy.c, x, sizeof x, -1))) {}
+  IS(r, PION_AIO_E_CLOSED);
+  return p;
+}
 static int64_t asks_for(int what, int64_t io, int64_t l, int64_t b) {
   int32_t port = pion_aio_port(io, l);
   int32_t names = 0;
@@ -255,6 +263,7 @@ static int64_t asks_for(int what, int64_t io, int64_t l, int64_t b) {
     case W_FILE: return pion_aio_open_file(io, "/proc/self/exe", 14, 0, 0);
     case W_DIR: pion_aio_free(pion_aio_list_dir(io, "/", 1, &names)); return names;
     case W_NAME: return pion_aio_lookup(io, "localhost", 9, 1, 1, addr, 1);
+    case W_SEND: names = pion_aio_send(io, g_busy.c, "a", 1, 5); return names == PION_AIO_E_TIMED_OUT ? 0 : names; /* a thread waits its turn */
     case W_BATCH: return pion_aio_batch_open(io, 100, 64);
     case W_IO: return pion_aio_open(PION_AIO_URING, 4);
     case W_GROUP: return pion_aio_group_enter(io);
@@ -272,6 +281,11 @@ static void test_rings_give_way(int mode) {
   fjob j = {.io = keeps};
   CHECK(keeps > 0 && io > 0 && l > 0 && b > 0);
   CHECK(pion_aio_lookup(io, "localhost", 9, 1, 1, addr, 1) > 0); /* the resolver has read by now how to go about it */
+  pthread_t t;
+  g_busy.io = io;
+  g_busy.c = pair(io, l, &g_busy.fd);
+  CHECK(!pthread_create(&t, NULL, keeps_sending, NULL));
+  UNTIL(pion_aio_send(io, g_busy.c, "a", 1, 5) == PION_AIO_E_TIMED_OUT);
   two_begin(&j);
   for (int i = 0; i < 3 * WANTS; i++) {
     int what = i / 3, kept = i % 3 != 2, spare = i % 3 == 1;
@@ -306,6 +320,9 @@ static void test_rings_give_way(int mode) {
   IS(pion_aio_test_give_way(EAGAIN), 0);
   IS(pion_aio_test_rings_kept(), 2);
   two_end();
+  pion_aio_close(io, g_busy.c);
+  CHECK(!pthread_join(t, NULL));
+  hang_up(g_busy.fd);
   pion_aio_batch_close(b);
   IS(pion_aio_shutdown(io), 0);
   IS(pion_aio_shutdown(keeps), 0);

@@ -4,7 +4,7 @@ The programs behind the numbers in the package's README. Linux only, and everyth
 [`zio/`](zio/README.md) runs the benchmarks of another library, zio, with `aio` beside Go, Tokio, Asio and Photon.
 
 ```sh
-./run.sh                 # builds all three programs, then one short round at 100 connections
+./run.sh                 # builds all four programs, then one short round at 100 connections
 ./run.sh 5000 5 0 1      # 5000 connections, 5 seconds, server on CPU 0, clients on CPU 1
 ```
 
@@ -18,6 +18,8 @@ The programs behind the numbers in the package's README. Linux only, and everyth
   drawn by `SEED`.
 - **`file.c`**: reads of one file. `pread` (blocking, one thread for each read under way), `uring` (by hand),
   `pkg-direct`, `pkg-uring`, `pkg-epoll`, `pkg-single`, `pkg-threads`.
+- **`send.c`**: several tasks that send on one connection at once, with a lock of the program around each `send` or without.
+  `send fibers 1 100 2000 200 lock`: 100 tasks of `Fibers` on one core, 2000 times 200 bytes each. It prints the time for each.
 
 `load` prints requests a second, the median and the 99th percentile, the server's CPU load, its CPU time for a
 request, TCP segments and late acknowledgements for a request, its memory, page tables and threads, and after how many

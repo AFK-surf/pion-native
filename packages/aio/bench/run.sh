@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")"
 OUT="${OUT:-$(mktemp -d)}"
-for p in srv file; do
+for p in srv file send; do
   cc -std=gnu11 -O2 -I../native "$p.c" rt.c ../native/pion_aio.c -lpthread -o "$OUT/$p"
 done
 cc -std=gnu11 -O2 load.c -lpthread -o "$OUT/load"

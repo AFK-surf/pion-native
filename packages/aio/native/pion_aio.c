@@ -27,6 +27,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #endif
 #ifdef __linux__
 #include <linux/io_uring.h>
@@ -34,7 +35,6 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
-#include <sys/uio.h>
 #endif
 #ifdef __APPLE__
 #include <TargetConditionals.h>
@@ -82,8 +82,12 @@ enum { K_IO = 1, K_TASK, K_LISTENER, K_CONN, K_FILE, K_BATCH, K_UDP };
 #define GEN_AT (SLOT_BITS + 1)
 #define CHUNK 65536 /* tables with a place for each slot grow by so many */
 #define CHUNKS (SLOTS / CHUNK)
+#if defined(__APPLE__) || defined(_WIN32)
+#define HAS_BELLS
+#endif
+#define SLOT_SIZE 64 /* a line of the cache (one of Apple's holds two slots): a call finds there all that it asks of a connection */
 typedef struct {
-  _Atomic uint64_t state;
+  _Alignas(SLOT_SIZE) _Atomic uint64_t state;
   _Atomic int64_t owner; /* handle of the Io it belongs to */
   _Atomic int32_t kind;
   int32_t fd, next_free, at; /* at: which slot this is */
@@ -91,10 +95,15 @@ typedef struct {
   uint8_t asked;             /* a listener: see `turn_wait` */
   _Atomic int32_t has;       /* an Io: so many things open that its `shutdown` closes, so 0 in the end; changed under the table's lock */
   void *p; /* an io, task, batch or fake object */
-#ifdef __APPLE__
-  _Atomic int32_t bell; /* of a listener, rung by its close: `shutdown` wakes nobody who waits for clients there */
+  struct sending *first;     /* of a connection: those that wait to send, see `pion_aio_send.h` */
+  _Atomic int32_t line;      /* and whether one does */
+#ifdef HAS_BELLS
+  /* Rings when it closes, for those that the system does not wake then. macOS: of a listener or a socket for datagrams, since
+   * `shutdown` wakes nobody who waits there. Windows: of a connection, see `room_bell`. */
+  _Atomic int32_t bell;
 #endif
 } slot;
+_Static_assert(sizeof(slot) == SLOT_SIZE, "one line for each");
 static slot g_first[CHUNK];
 static slot *_Atomic g_slots[CHUNKS] = {g_first}; /* made when they are needed, never freed: a handle may outlive all else */
 static slot *slot_at(int64_t h) {
@@ -142,9 +151,9 @@ static int has_slot(void) {
   if (g_free >= 0) return 1;
   if (g_used == SLOTS) return slots_find();
   if (slot_at(g_used)) return 1;
-  slot *c = calloc(CHUNK, sizeof *c);
-  if (c) atomic_store_explicit(&g_slots[g_used / CHUNK], c, memory_order_release);
-  return c != NULL || slots_find();
+  uintptr_t c = (uintptr_t)calloc(CHUNK + 1, sizeof(slot)); /* one more, since it may begin inside a line */
+  if (c) atomic_store_explicit(&g_slots[g_used / CHUNK], (slot *)((c + SLOT_SIZE - 1) & ~(uintptr_t)(SLOT_SIZE - 1)), memory_order_release);
+  return c || slots_find();
 }
 /* Whether nothing more can be opened. Asked before a client is taken: one that waits outside can still be let in later. */
 static int table_full(void) {
@@ -184,8 +193,10 @@ static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned p
     s->fd = fd;
     s->p = p;
     s->direct = s->six = s->over = s->asked = 0;
+    s->first = NULL;
+    atomic_store(&s->line, 0);
     if (is_thing(kind)) atomic_fetch_add(&io->has, 1);
-#ifdef __APPLE__
+#ifdef HAS_BELLS
     atomic_store(&s->bell, -1);
 #endif
     atomic_store(&s->kind, kind);
@@ -351,7 +362,7 @@ static void fiber_tell(task *t);
 static int32_t fiber_wait_fd(int fd, short events, slot *s, io_t *io, task *t, int64_t deadline);
 static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline);
 #ifndef __APPLE__
-static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline);
+static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline, int32_t *done);
 #endif
 static int32_t fiber_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at);
 static void fiber_turn(void);
@@ -801,17 +812,18 @@ static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadli
     if (w) return w;
   }
 }
-static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline) {
+/* `done`: how much went, whatever became of the rest. */
+static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline, int32_t *done) {
 #ifdef FIBERS
 #ifndef __APPLE__
-  if (t_sched && deadline) return fiber_send(s, t, p, len, deadline);
+  if (t_sched && deadline) return fiber_send(s, t, p, len, deadline, done);
 #endif
   if (t_sched) fiber_turn();
 #endif
-  for (int32_t done = 0; done < len;) {
+  for (*done = 0; *done < len;) {
     if (take_cancel(t)) return CANCELED;
-    ssize_t n = send(s->fd, p + done, (size_t)(len - done), SEND_FLAGS);
-    if (n >= 0) { done += (int32_t)n; continue; }
+    ssize_t n = send(s->fd, p + *done, (size_t)(len - *done), SEND_FLAGS);
+    if (n >= 0) { *done += (int32_t)n; continue; }
     int e = errno;
     if (is_closing(s)) return CLOSED;
     if (e == EINTR) continue;
@@ -1404,6 +1416,7 @@ static _Atomic int32_t g_lost_port, g_abort_next;
 #endif
 
 /* ---- The thread pool: files of an epoll or IOCP batch, everything of a threads batch ---- */
+static int32_t send_part(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline);
 static int64_t run_op(op *o) {
   uint8_t *p = o->buf >= 0 ? op_ptr(o->b, o) : NULL;
   int32_t len = o->len - o->done;
@@ -1411,7 +1424,7 @@ static int64_t run_op(op *o) {
     case PION_AIO_ACCEPT: return do_accept(o->s, &o->waiter, FOREVER);
     case PION_AIO_CONNECT: return do_connect(o->b->io->self, &o->waiter, &o->addr, o->addr_len, FOREVER);
     case PION_AIO_RECV: return o->all ? until_readable(o->s, &o->waiter) : do_recv(o->s, &o->waiter, p, len, FOREVER);
-    case PION_AIO_SEND: return do_send(o->s, &o->waiter, p, len, FOREVER);
+    case PION_AIO_SEND: return send_part(o->s, &o->waiter, p, len, FOREVER);
     case PION_AIO_READ: return do_read(o->s, p, len, o->at + o->done);
     case PION_AIO_WRITE: return do_write(o->s, p, len, o->at + o->done);
     default: return do_sync(o->s);
@@ -2429,6 +2442,7 @@ static void destroy(slot *s) {
     }
     case K_BATCH: batch_free_all(s->p); break;
     default: /* a fake object stays for the test to look at */
+      free(s->first); /* nobody waits any more, but something may be left */
       if (s->fd < 0) break;
 #ifdef _WIN32
       if (atomic_load(&s->kind) == K_FILE) CloseHandle(file_of(s->fd));
@@ -2436,7 +2450,7 @@ static void destroy(slot *s) {
 #else
       close(s->fd);
 #endif
-#ifdef __APPLE__
+#ifdef HAS_BELLS
       wake_free(atomic_load(&s->bell));
 #endif
   }
@@ -2458,6 +2472,7 @@ void pion_aio_test_post_gap(int32_t us) { atomic_store(&g_post_gap, us); }
 #else
 static int slots_find(void) { return 0; }
 #endif
+#include "pion_aio_send.h"
 
 #ifdef __linux__
 /* For each `Io`, since what is allowed may change; but with hundreds of them in a second it is as when it worked last. */
@@ -2633,6 +2648,7 @@ static void close_handle(int64_t h) {
 #else
   /* Who starts something after this sees the close itself. */
   if ((k == K_CONN || k == K_LISTENER || k == K_UDP) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) CancelIoEx((HANDLE)sock_of(s->fd), NULL);
+  if (k == K_CONN) poke(atomic_load(&s->bell));
 #endif
   unpin(s);
 }
@@ -3215,7 +3231,7 @@ static int64_t call(int64_t io, int64_t h, int32_t slot_kind, int32_t kind, uint
   switch (kind) {
     case PION_AIO_ACCEPT: r = do_accept(s, t, deadline); break;
     case PION_AIO_RECV: r = do_recv(s, t, p, len, deadline); break;
-    case PION_AIO_SEND: r = do_send(s, t, p, len, deadline); break;
+    case PION_AIO_SEND: r = send_part(s, t, p, len, deadline); break;
     case PION_AIO_READ: r = do_read(s, p, len, at); break;
     case PION_AIO_WRITE: r = do_write(s, p, len, at); break;
     default: r = do_sync(s);

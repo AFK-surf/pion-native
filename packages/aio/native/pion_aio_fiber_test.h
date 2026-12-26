@@ -235,6 +235,54 @@ static void test_fiber_cancels(int64_t io) {
     for (int i = 0; i < 40; i++) IS(j[i].got, PION_AIO_E_CANCELED);
   }
 }
+/* A cancel that another thread tells of while an operation makes room for itself in the ring: nothing of the task is under
+ * way yet, so whoever hears of it there finds nothing to end. */
+static int64_t g_full_id;
+static void *cancels_that(void *p) { pion_aio_task_cancel(g_full_id); return p; }
+static void cancels_in_full(void) {
+  pthread_t t;
+  CHECK(!pthread_create(&t, NULL, cancels_that, NULL) && !pthread_join(t, NULL));
+}
+static void sleeps_there(fjob *j) {
+  while (!atomic_load(&j->got)) __wrap_pion_sleep_ms(NULL, 1); /* until its name is known */
+  pion_aio_test_on_full(cancels_in_full);
+  j->got = pion_aio_sleep(j->io, 3600000);
+}
+static void test_fiber_cancel_in_full(int64_t io) {
+  fjob j = {.f = sleeps_there, .io = io};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  g_full_id = j.id;
+  j.got = 1;
+  pion_aio_group_exit();
+  IS(j.got, PION_AIO_E_CANCELED);
+}
+/* The same with what the task waits for: it goes on at once, and nothing of that wait may stay behind in the ring, or its
+ * end wakes the task from something else, or runs it once more when it is over already. */
+static chan g_full_chan = CHAN(1);
+static _Atomic int g_full_runs;
+static void *sends_that(void *p) { IS(__wrap_pion_chan_send(&g_full_chan, 7), 1); return p; }
+static void sends_in_full(void) {
+  pthread_t t;
+  CHECK(!pthread_create(&t, NULL, sends_that, NULL) && !pthread_join(t, NULL));
+}
+static void waits_there(fjob *j) {
+  int64_t v = 0;
+  if (atomic_fetch_add(&g_full_runs, 1)) return;
+  pion_aio_test_on_full(sends_in_full);
+  IS(__wrap_pion_chan_recv_timeout(j->in, 20, &v), 1);
+  j->got = v;
+}
+static void test_fiber_woken_in_full(int64_t io) {
+  fjob j = {.f = waits_there, .io = io, .in = &g_full_chan};
+  atomic_store(&g_full_runs, 0);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  IS(pion_aio_sleep(io, 60), 0);
+  IS(atomic_load(&g_full_runs), 1);
+  pion_aio_group_exit();
+  IS(j.got, 7);
+}
 /* The end of a scope waits for its thread, and that for another task: also when the one that waits was canceled. */
 static void *hears(void *p) {
   int64_t v;
@@ -734,6 +782,8 @@ static void test_fibers(void) {
   test_fiber_late(io);
   test_fiber_channels(io);
   test_fiber_cancels(io);
+  test_fiber_cancel_in_full(io);
+  test_fiber_woken_in_full(io);
   test_fiber_let_go(io);
   test_fiber_scope(io);
   test_fiber_scope_shared(io);
@@ -1448,6 +1498,8 @@ static void test_cores(int32_t cores) {
   test_fiber_full_ring(io);
   test_fiber_channels(io);
   test_fiber_cancels(io);
+  test_fiber_cancel_in_full(io);
+  test_fiber_woken_in_full(io);
   test_fiber_let_go(io);
   test_fiber_scope(io);
   test_fiber_scope_shared(io);

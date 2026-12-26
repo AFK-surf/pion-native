@@ -328,19 +328,31 @@ static void sched_ask(sched *s, int64_t wait) {
   }
 }
 
+#ifdef PION_AIO_TESTING
+static void (*_Atomic g_on_full)(void); /* as if the ring had no room left right now */
+void pion_aio_test_on_full(void (*f)(void)) { atomic_store(&g_on_full, f); }
+#endif
 /* One operation of the kernel: what it answered. `deadline`: it is canceled then. */
 static int32_t fiber_op(int32_t opcode, int fd, uint64_t addr, uint32_t len, uint64_t off, uint32_t flags, int64_t deadline) {
   sched *s = t_sched;
   ring *r = &s->r;
   fiber *me = s->cur;
+  int asked = 0;
   struct __kernel_timespec ts = {.tv_sec = 3600}; /* whoever only sleeps, and has no limit, does that again */
   if (deadline != FOREVER) {
     int64_t left = deadline - now_ns();
     if (left < 0) left = 0;
     ts.tv_sec = left / 1000000000;
     ts.tv_nsec = left % 1000000000;
-    while (r->tail - r->sent + 2 > r->sq_size) sched_ask(s, 0); /* both go in one, or the kernel takes them for strangers */
+#ifdef PION_AIO_TESTING
+    void (*full)(void) = atomic_exchange(&g_on_full, NULL);
+    if (full) { full(); sched_ask(s, 0); asked = 1; }
+#endif
+    for (; r->tail - r->sent + 2 > r->sq_size; asked = 1) sched_ask(s, 0); /* both go in one, or the kernel takes them for strangers */
   }
+  /* Up there it may have been woken from what it is about to wait for, and is on its way already: then nothing may be under
+   * way for it, or the end of that would wake it from something else, later on. */
+  if (me->queued) { fiber_park(s); return -ECANCELED; }
   if (opcode == IORING_OP_TIMEOUT) { addr = (uint64_t)(uintptr_t)&ts; len = 1; }
   struct io_uring_sqe *q = fiber_sqe(r);
   q->opcode = (uint8_t)opcode;
@@ -360,6 +372,8 @@ static int32_t fiber_op(int32_t opcode, int fd, uint64_t addr, uint32_t len, uin
     q->len = 1;
   }
   me->in_ring = 1;
+  /* A cancel from another thread that was told of up there found nothing of this task under way. */
+  if (asked && me->of && (atomic_load(&me->of->cancel) == 1 || atomic_load(&me->of->io->closing))) fiber_cancel(me);
   fiber_park(s);
   return me->res;
 }

@@ -226,6 +226,8 @@ its waiting. Every task has a stack of its own. While it waits, others run: in a
 own `Channel`, `Mutex`, `scope` and `sleep_ms`. `Auto` never takes it, and it may change or go. What to know before you
 try it:
 
+- **Use 0.9.2 or later.** Up to 0.9.1 a task that waited for a `Channel` with `recv_timeout` could run twice, and the program's
+  memory was damaged, when another thread sent to it just as some 255 operations of its thread had not gone to the system yet.
 - **By itself it uses one core**: every task runs on the thread that opened its group. `open(.., cores=4)` lets it use up to
   four, `cores=0` as many as the process may use, by its affinity and by the limit of its container (`cpu.max`), and the
   program stays the same. The threads come when there is work for them and stay until `shutdown`. It is worth it for thousands

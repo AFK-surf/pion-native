@@ -2328,3 +2328,90 @@ test "network: what is refused before anybody is called" {
     expect(FfmpegError::Other(code).message().length() > 20, "\{code}: " + FfmpegError::Other(code).message())
   }
 }
+
+test "Reader::set_video_skip_before skips late video before conversion without losing audio" {
+  let w = 64
+  let h = 48
+  let fps = 25
+  let vcfg = VideoConfig::{
+    ..video_config(w, h, fps),
+    encoder: "mpeg4",
+    bit_rate: 400000L,
+    options: [("g", "12"), ("bf", "2")],
+  }
+  let acfg = [AudioConfig::{ ..audio_config(48000, 2), encoder: "pcm_s16le" }]
+  let cfg = WriterConfig::{ ..writer_config(), format: "matroska", video: Some(vcfg), audio: acfg }
+  let wr = ok_or_panic(Writer::open_memory(cfg), "Writer::open_memory")
+  let pic = Bytes::new(w * h * 4)
+  for f in 0..<25 {
+    for i in 0..<(w * h) {
+      pic[i * 4] = ((f * 9) & 255).to_byte()
+      pic[i * 4 + 1] = 100.to_byte()
+      pic[i * 4 + 2] = 150.to_byte()
+      pic[i * 4 + 3] = 255.to_byte()
+    }
+    ok_or_panic(wr.write_video(pic), "write_video")
+  }
+  let pcm = Bytes::new(1024 * 4)
+  for _ in 0..<47 {
+    ok_or_panic(wr.write_audio(pcm), "write_audio")
+  }
+  let data = ok_or_panic(wr.finish_bytes(), "finish_bytes")
+
+  // Reference pass: count all video frames and audio samples.
+  let r0 = ok_or_panic(Reader::open_bytes(data, read_options()), "open ref")
+  let mut ref_v = 0L
+  let mut ref_samples = 0L
+  while true {
+    match ok_or_panic(r0.read_frame(), "ref read") {
+      Some(Frame::Video(_)) => ref_v = ref_v + 1L
+      Some(Frame::Audio(a)) => ref_samples = ref_samples + a.samples.to_int64()
+      None => break
+    }
+  }
+  ok_or_panic(r0.close(), "close ref")
+  expect(ref_v >= 20L && ref_samples > 0L, "ref clip has video and audio")
+
+  // Skip video before 400ms, then clear mid-stream; audio samples must stay identical.
+  let r1 = ok_or_panic(Reader::open_bytes(data, read_options()), "open skip")
+  ok_or_panic(r1.set_video_skip_before(Some(400_000L)), "set_video_skip_before")
+  let mut got_v = 0L
+  let mut got_samples = 0L
+  let mut cleared = false
+  while true {
+    match ok_or_panic(r1.read_frame(), "skip read") {
+      Some(Frame::Video(vf)) => {
+        if !cleared {
+          expect(vf.pts_us >= 400_000L || vf.pts_us + vf.duration_us > 400_000L, "first kept frame past cutoff")
+          ok_or_panic(r1.set_video_skip_before(None), "clear skip")
+          cleared = true
+        }
+        got_v = got_v + 1L
+      }
+      Some(Frame::Audio(a)) => got_samples = got_samples + a.samples.to_int64()
+      None => break
+    }
+  }
+  let skipped = ok_or_panic(r1.take_skipped_video(), "take_skipped_video")
+  expect(skipped > 0L, "skipped frames reported")
+  expect(skipped + got_v == ref_v, "skipped + kept == total video frames")
+  expect(ok_or_panic(r1.take_skipped_video(), "take_skipped_video reset") == 0L, "counter resets after take")
+  expect(got_samples == ref_samples, "audio samples untouched during video skip")
+
+  // seek clears skip threshold.
+  ok_or_panic(r1.set_video_skip_before(Some(10_000_000L)), "set far skip")
+  ok_or_panic(r1.seek(0L), "seek 0")
+  let mut first_pts = -1L
+  while true {
+    match ok_or_panic(r1.read_frame(), "post-seek read") {
+      Some(Frame::Video(vf)) => {
+        first_pts = vf.pts_us
+        break
+      }
+      Some(Frame::Audio(_)) => ()
+      None => break
+    }
+  }
+  expect(first_pts == 0L, "seek cleared video_skip_before")
+  ok_or_panic(r1.close(), "close skip")
+}

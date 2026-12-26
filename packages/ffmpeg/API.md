@@ -23,7 +23,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `ProgramInfo`: [`tag`](#programinfotag)
   - `StreamInfo`: [`tag`](#streaminfotag)
   - `MediaInfo`: [`tag`](#mediainfotag)
-  - `Reader`: [`open`](#readeropen), [`open_bytes`](#readeropen_bytes), [`open_feed`](#readeropen_feed), [`open_url`](#readeropen_url), [`open_parts`](#readeropen_parts), [`open_devices`](#readeropen_devices), [`capture_stats`](#readercapture_stats), [`end_capture`](#readerend_capture), [`clock_us`](#readerclock_us), [`cover`](#readercover), [`info`](#readerinfo), [`read_frame`](#readerread_frame), [`read_from`](#readerread_from), [`uses_hardware`](#readeruses_hardware), [`seek`](#readerseek), [`close`](#readerclose)
+  - `Reader`: [`open`](#readeropen), [`open_bytes`](#readeropen_bytes), [`open_feed`](#readeropen_feed), [`open_url`](#readeropen_url), [`open_parts`](#readeropen_parts), [`open_devices`](#readeropen_devices), [`capture_stats`](#readercapture_stats), [`end_capture`](#readerend_capture), [`clock_us`](#readerclock_us), [`cover`](#readercover), [`info`](#readerinfo), [`read_frame`](#readerread_frame), [`read_from`](#readerread_from), [`uses_hardware`](#readeruses_hardware), [`seek`](#readerseek), [`set_video_skip_before`](#readerset_video_skip_before), [`take_skipped_video`](#readertake_skipped_video), [`close`](#readerclose)
   - `Cancel`: [`new`](#cancelnew), [`cancel`](#cancelcancel), [`close`](#cancelclose)
   - `Feed`: [`new`](#feednew), [`next`](#feednext), [`give`](#feedgive), [`fail`](#feedfail), [`close`](#feedclose)
   - `Bell`: [`new`](#bellnew), [`ring`](#bellring), [`wait`](#bellwait), [`now_ms`](#bellnow_ms), [`close`](#bellclose)
@@ -1454,6 +1454,22 @@ pub fn Reader::seek(self : Reader, pos_us : Int64) -> Result[Unit, FfmpegError]
 ```
 
 Moves to `pos_us` from the start. The next picture is the one shown at that time, wherever the keyframes are, and the next sound is the block that holds it. Past the end nothing is left.
+
+### `Reader::set_video_skip_before`
+
+```pion
+pub fn Reader::set_video_skip_before(self : Reader, min_pts_us : Option[Int64]) -> Result[Unit, FfmpegError]
+```
+
+Drops decoded video frames whose end (`pts_us + duration_us`) is at or before `min_pts_us` before GPU download and colour conversion; `None` clears the threshold. Audio frames are unaffected, and `seek` clears the threshold.
+
+### `Reader::take_skipped_video`
+
+```pion
+pub fn Reader::take_skipped_video(self : Reader) -> Result[Int64, FfmpegError]
+```
+
+Returns and resets the number of video frames skipped by `set_video_skip_before` since the last call.
 
 ### `Reader::close`
 

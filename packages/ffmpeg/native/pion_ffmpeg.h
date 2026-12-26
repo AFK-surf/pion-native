@@ -340,6 +340,15 @@ int32_t pion_ffmpeg_reader_hardware(int64_t h);
 // Moves to `pos_us` (>= 0): the next frame of each stream is the first one that ends after it.
 int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 
+// Drops decoded video frames whose end (`pts_us + duration_us`) is at or before `min_pts_us`
+// before GPU download, colour conversion, and RGBA allocation; `PION_FFMPEG_UNKNOWN` clears it.
+// Audio is unaffected. `pion_ffmpeg_reader_seek` also clears it.
+int32_t pion_ffmpeg_reader_skip_video(int64_t h, int64_t min_pts_us);
+
+// Returns and resets the number of video frames skipped by `pion_ffmpeg_reader_skip_video`
+// since the last call, or a negative error code on an invalid handle.
+int64_t pion_ffmpeg_reader_take_skipped_video(int64_t h);
+
 // Writer configuration cells.
 #define PION_FFMPEG_WCFG_VIDEO     0
 #define PION_FFMPEG_WCFG_WIDTH     1

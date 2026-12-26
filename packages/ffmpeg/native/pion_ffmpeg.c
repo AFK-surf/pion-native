@@ -2352,6 +2352,8 @@ typedef struct reader {
     int eof;          // the demuxer ended and the decoders were told
     int64_t start_us; // the container's start time: 0 in the caller's time
     int64_t skip_us;  // after a seek, frames that end by then are dropped; UNKNOWN = none
+    int64_t video_skip_us; // video frames ending by then skip fetch/convert; UNKNOWN = none
+    int64_t video_skipped; // count of video frames skipped via video_skip_us since last take
 
     int want_w, want_h, want_rate, want_channels, want_float, threads, upright, to_sdr, hardware, deep;
     int uncut; // the decoders leave the edge that the codec wants cut off to the caller
@@ -2869,6 +2871,8 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     r->video.index = -1;
     r->audio[0].index = -1;
     r->skip_us = PION_FFMPEG_UNKNOWN;
+    r->video_skip_us = PION_FFMPEG_UNKNOWN;
+    r->video_skipped = 0;
     r->want_w = (int)cfg[PION_FFMPEG_RCFG_WIDTH];
     r->want_h = (int)cfg[PION_FFMPEG_RCFG_HEIGHT];
     r->want_rate = (int)cfg[PION_FFMPEG_RCFG_RATE];
@@ -4422,7 +4426,12 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
         int64_t n = 0;
         int64_t next_us = d->next_us;
         frame_times(r, d, &pts, &dur);
-        if (r->skip_us == PION_FFMPEG_UNKNOWN || pts >= r->skip_us || pts + dur > r->skip_us) {
+        int skip_seek = (r->skip_us != PION_FFMPEG_UNKNOWN && pts < r->skip_us && pts + dur <= r->skip_us);
+        int skip_late = (!skip_seek && d == &r->video && r->video_skip_us != PION_FFMPEG_UNKNOWN &&
+                         pts < r->video_skip_us && pts + dur <= r->video_skip_us);
+        if (skip_late) {
+            r->video_skipped++;
+        } else if (!skip_seek) {
             info[8] = d->index;
             rc = d != &r->video ? 0 : fetch(r);
             if (rc < 0 && leave_device(r)) {
@@ -4652,6 +4661,7 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
     }
     if (r->parts != NULL) { // these only go on
         r->skip_us = pos_us;
+        r->video_skip_us = PION_FFMPEG_UNKNOWN;
         int32_t lost = r->lost;
         release(s);
         return lost;
@@ -4671,10 +4681,34 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
     forget_kept(r, r->n_kept);
     r->kept_gap = r->catching_up = 0;
     r->skip_us = pos_us;
+    r->video_skip_us = PION_FFMPEG_UNKNOWN;
     NET_LOOK(r);
     rc = (int)NET_LEAVE(r, r->lost != 0 ? r->lost : rc);
     release(s);
     return rc < 0 ? status_of(rc) : 0;
+}
+
+int32_t pion_ffmpeg_reader_skip_video(int64_t h, int64_t min_pts_us) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    reader_t *r = s->obj;
+    r->video_skip_us = min_pts_us;
+    release(s);
+    return 0;
+}
+
+int64_t pion_ffmpeg_reader_take_skipped_video(int64_t h) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    reader_t *r = s->obj;
+    int64_t n = r->video_skipped;
+    r->video_skipped = 0;
+    release(s);
+    return n;
 }
 
 // ---------------------------------------------------------------------------------------------

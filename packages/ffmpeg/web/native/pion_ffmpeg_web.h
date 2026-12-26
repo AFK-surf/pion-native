@@ -20,7 +20,7 @@
 // export: pion_ffmpeg_web_job_frame pion_ffmpeg_web_job_push pion_ffmpeg_web_job_push_end
 // export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_push_sound pion_ffmpeg_web_job_packet
 // export: pion_ffmpeg_web_job_audio_packet
-// export: pion_ffmpeg_web_job_overlay pion_ffmpeg_web_job_copy_window pion_ffmpeg_web_job_copy_windows pion_ffmpeg_web_job_bridge_packet
+// export: pion_ffmpeg_web_job_overlay pion_ffmpeg_web_job_copy_window pion_ffmpeg_web_job_copy_windows pion_ffmpeg_web_job_patch_audio_limit pion_ffmpeg_web_job_bridge_packet
 // export: pion_ffmpeg_web_job_video_frames pion_ffmpeg_web_job_join pion_ffmpeg_web_job_cover
 // export: pion_ffmpeg_web_job_position pion_ffmpeg_web_job_finish pion_ffmpeg_web_job_close
 // export: pion_ffmpeg_web_gif_open pion_ffmpeg_web_gif_push pion_ffmpeg_web_gif_colours pion_ffmpeg_web_gif_finish
@@ -111,8 +111,9 @@ int32_t pion_ffmpeg_web_reader_video(int64_t reader, int64_t cut_end_us, int64_t
 #define PION_FFMPEG_JOB_PACKET 2 // a video packet for the caller's decoder
 #define PION_FFMPEG_JOB_PART   3 // a part of the input ended: before the next step the caller's decoder
                                  // has to give all its pictures, and starts anew with a key picture
-#define PION_FFMPEG_JOB_PATCH  4 // a smart-video copy window ended before the next copy window in the same run;
-                                 // info[0] is the next window index (1..count-1); write patch packets then step()
+#define PION_FFMPEG_JOB_PATCH  4 // a smart-video copy window ended before a dirty span in the same run;
+                                 // info[0] is the next window index (1..count-1), or -1 for a trailing dirty span
+#define PION_FFMPEG_JOB_PAUSED 5 // smart-video patch audio pacing reached audio limit or next clean copy window
 
 #define PION_FFMPEG_JOB_MAX_PARTS 10000
 #define PION_FFMPEG_JOB_MOST_BEFORE_US 60000000 // so far ahead of its input may a part begin: its first picture stands in
@@ -225,10 +226,13 @@ int32_t pion_ffmpeg_web_job_audio_packet(int64_t h, const uint8_t *data, int64_t
 // Setting `copy_start_us >= copy_end_us` skips verbatim video copying for that run (bridge-only run).
 int32_t pion_ffmpeg_web_job_copy_window(int64_t h, int64_t copy_start_us, int64_t copy_end_us);
 // Configures `count` sorted, disjoint verbatim copy windows `[pairs[2*k], pairs[2*k+1])` (input us)
-// within the current (or pending) smart-video copy run. When `count > 1`, `job_step` returns
-// `PION_FFMPEG_JOB_PATCH` with `info[0]` = next window index (1..count-1) between adjacent windows
-// so the caller can write re-encoded patch packets in-place without interrupting continuous audio.
+// within the current (or pending) smart-video copy run. When a window ends before another window or before
+// `run_end_us`, `job_step` returns `PION_FFMPEG_JOB_PATCH` with `info[0]` = next window index (1..count-1)
+// or -1 for a trailing dirty span so the caller can stream patch packets while pacing audio.
 int32_t pion_ffmpeg_web_job_copy_windows(int64_t h, const int64_t *pairs, int32_t count);
+// In a smart-video patch job: bounds audio advancement during a dirty span to `limit_us` (output us) while
+// preventing any clean copy window's video packets from emitting until cleared (`limit_us < 0`).
+int32_t pion_ffmpeg_web_job_patch_audio_limit(int64_t h, int64_t limit_us);
 // Writes one H.264 or HEVC Annex B bridge packet (key packets must contain inline parameter sets + IRAP/IDR) into a
 // smart-video copy job at `pts_us` with `dur_us` in output microseconds; converts to 4-byte AVCC/HVCC automatically
 // when the source stream uses length-prefixed framing.

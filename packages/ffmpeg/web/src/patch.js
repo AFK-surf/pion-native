@@ -13,6 +13,7 @@ import { mayBreakOff } from './whole.js';
 
 const MAX_DIRTY_SHARE = 0.6;
 const MIN_INTERIOR_CLEAN_US = 200_000;
+const INTERLEAVE_STEP_US = 1_000_000;
 const PATCHABLE_REASONS = new Set(['overlays', 'transition', 'over', 'changed']);
 
 const partLengthUs = ({ startUs, endUs, speed }) => Math.round(((endUs - startUs) * 1e6) / Math.round(speed * 1e6));
@@ -168,6 +169,7 @@ export async function planPatch(ff, given, baseRefusal = null) {
     if (stream.rotation !== 0) return no('rotated');
     if ((stream.codec !== 'h264' && stream.codec !== 'hevc') || stream.pixelFormat !== 'yuv420p') return no('codec');
     if (stream.fullRange) return no('changed');
+    if (colorSpaceOf(stream) === undefined) return no('changed');
     if (smartFraming(stream.codec, src.config?.description) === null || videoSpsInterlaced(stream.codec, src.config?.description)) {
       return no('codec');
     }
@@ -368,7 +370,7 @@ export async function planPatch(ff, given, baseRefusal = null) {
       if (indexed) bytes = videoBytes + audioBytes + 1536;
     }
 
-    const srcCs = colorSpaceOf(s0) ?? { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: false };
+    const srcCs = colorSpaceOf(s0);
     return {
       possible: true,
       patch: true,
@@ -413,12 +415,16 @@ function sliceSpanParts(inputs, ofPart, edit, size, spanStartUs, spanEndUs) {
   return out;
 }
 
-/** Renders and encodes one contiguous dirty span `[span.outStartUs, span.outEndUs)` via FFmpeg filters + Sides + overlays + WebCodecs. */
-async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, codec, encoderCfg, colorSpace, bridgeDecode, prefer, signal, onSpanProgress }) {
+/**
+ * Renders and encodes one contiguous dirty span `[span.outStartUs, span.outEndUs)` via FFmpeg filters + Sides +
+ * overlays + WebCodecs, streaming each encoded packet directly to `onPacket` with bounded queue backpressure so
+ * worker memory stays constant regardless of dirty-span length.
+ */
+async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, codec, encoderCfg, colorSpace, bridgeDecode, prefer, signal, onPacket, onSpanProgress }) {
   const firstFrame = framesUntil(size, span.outStartUs);
   const endFrame = framesUntil(size, span.outEndUs);
   const expectedCount = endFrame - firstFrame;
-  if (expectedCount <= 0) return [];
+  if (expectedCount <= 0) return 0;
 
   const spanPrefer = { ...prefer, decode: bridgeDecode === 'ffmpeg' ? 'ffmpeg' : prefer?.decode };
   const how = await inputsOf(allSources, edit, spanPrefer);
@@ -439,8 +445,10 @@ async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, cod
   });
 
   const relevantOverlays = (overlays ?? []).filter((ov) => (ov.untilUs ?? Infinity) > span.outStartUs && (ov.fromUs ?? 0) < span.outEndUs);
-  const packets = [];
+  const pending = [];
   let fedCount = 0;
+  let encodedCount = 0;
+  let writtenCount = 0;
   let ended = false;
   let keyAt = -Infinity;
   let enc = null;
@@ -461,6 +469,13 @@ async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, cod
   let sides = null;
   try {
     await layOver(job, relevantOverlays, size, signal);
+    const drainPending = async () => {
+      while (pending.length > 0) {
+        const pkt = pending.shift();
+        await onPacket(pkt);
+        writtenCount++;
+      }
+    };
     const give = (f) => {
       if (f.number < firstFrame || f.number >= endFrame) return;
       const k = f.number - firstFrame;
@@ -488,7 +503,8 @@ async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, cod
       }
     };
     const move = async () => {
-      while (!ended && enc.encodeQueueSize < STALL_QUEUE) {
+      await drainPending();
+      while (!ended && enc.encodeQueueSize < STALL_QUEUE && pending.length < STALL_QUEUE) {
         const f = job.pull();
         if (f === null && sides !== null && job.waits && sides.join()) continue;
         if (f === null) break;
@@ -499,7 +515,8 @@ async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, cod
         const pos = Math.min(Math.max(span.outStartUs, job.positionUs()), Math.max(0, span.outEndUs - 1_000_001));
         sides.lookAhead(pos);
       }
-      return enc.encodeQueueSize < STALL_QUEUE && !(sides !== null && job.waits);
+      await drainPending();
+      return enc.encodeQueueSize < STALL_QUEUE && pending.length < STALL_QUEUE && !(sides !== null && job.waits);
     };
     pump = pumpOf(ff, job, { inputs, parts, size, signal, move });
     if (stream !== null && (entersOf(edit, size).some((e) => e.end > firstFrame && e.first < endFrame) || oversOf(edit, size).some((o) => o.end > firstFrame && o.first < endFrame))) {
@@ -519,11 +536,11 @@ async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, cod
         chunk.copyTo(raw);
         const isKey = chunk.type === 'key';
         const annexb = normalizeBridgeChunk(codec, raw, isKey, isKey ? lastDesc : null);
-        const k = packets.length;
+        const k = encodedCount++;
         const { ptsUs, durUs } = k < expectedCount ? stampOf(k) : { ptsUs: chunk.timestamp, durUs: chunk.duration || frameDurUs };
-        packets.push({ bytes: annexb, ptsUs, durUs, key: isKey });
+        pending.push({ bytes: annexb, ptsUs, durUs, key: isKey });
         watch.out(enc.encodeQueueSize, performance.now());
-        onSpanProgress?.(((packets.length / expectedCount) * (span.outEndUs - span.outStartUs)));
+        onSpanProgress?.(((encodedCount / expectedCount) * (span.outEndUs - span.outStartUs)));
         pump.bell.ring();
       },
       error: (err) => pump.fail(Object.assign(browserError('encode', err), { copying: true, videoCopyFailed: true })),
@@ -550,18 +567,19 @@ async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, cod
           if (signal?.aborted) throw signal.reason;
           throw Object.assign(pump.failure ?? browserError('encode', err), { copying: true, videoCopyFailed: true });
         });
+        await drainPending();
         pump.check();
       },
       hasPictures: () => fedCount > 0,
     });
 
-    if (fedCount !== expectedCount || packets.length !== expectedCount) {
+    if (fedCount !== expectedCount || encodedCount !== expectedCount || writtenCount !== expectedCount || pending.length !== 0) {
       throw Object.assign(
-        browserError('encode', new Error(`patch span frame mismatch: expected ${expectedCount}, fed ${fedCount}, encoded ${packets.length}`)),
+        browserError('encode', new Error(`patch span frame mismatch: expected ${expectedCount}, fed ${fedCount}, encoded ${encodedCount}, written ${writtenCount}`)),
         { copying: true, videoCopyFailed: true },
       );
     }
-    return packets;
+    return writtenCount;
   } finally {
     if (stallTimer !== null) clearInterval(stallTimer);
     letGo();
@@ -661,13 +679,61 @@ export async function patchExport(ff, { file, plan, output, edit, size, copy, so
     told = now;
   };
 
+  let runIdx = 0;
+  let copyDone = false;
   let nextDirtyIdx = 0;
   let expectedBridgePackets = 0;
+
+  const configureRun = (rIdx) => {
+    const run = runs[rIdx];
+    const pairs = run.windows.map((w) => [w.inStart, w.inEnd]);
+    copying(() => job.setCopyWindows(pairs));
+  };
+
+  /** Advances audio up to `limitUs` (output us) while strictly gating any upcoming clean copy window's video. */
+  const advanceAudio = async (limitUs) => {
+    if (!hasOutSound) return;
+    if (!hasOwnSound) {
+      if (audioPipe !== null) {
+        await audioPipe.drain(copying, limitUs);
+        const written = output.settle();
+        if (written) await raceStop(written);
+      }
+      return;
+    }
+    if (copyDone) return;
+    copying(() => job.setPatchAudioLimit(limitUs));
+    for (;;) {
+      const step = copying(() => job.step());
+      if (audioPipe !== null) await audioPipe.drain(copying);
+      const written = output.settle();
+      if (written) await raceStop(written);
+      const ready = job.settleInputs();
+      if (ready) await raceStop(ready);
+      checkCopy();
+      if (step === STEP.PAUSED) break;
+      if (step === STEP.PART) {
+        runIdx++;
+        if (runIdx < runs.length) {
+          configureRun(runIdx);
+          continue;
+        }
+        break;
+      }
+      if (step === STEP.DONE) {
+        copyDone = true;
+        break;
+      }
+      await breathe();
+    }
+  };
+
   const flushDirtyBefore = async (cleanIdx) => {
     while (nextDirtyIdx < dirtySpans.length && dirtySpans[nextDirtyIdx].beforeCleanIdx <= cleanIdx) {
       const idx = nextDirtyIdx++;
       const span = dirtySpans[idx];
-      const packets = await encodeDirtySpan(ff, {
+      let lastAudioSyncUs = span.outStartUs;
+      await encodeDirtySpan(ff, {
         allSources, edit, size, overlays, span,
         codec: s0.codec,
         encoderCfg: smartEncoder,
@@ -675,29 +741,26 @@ export async function patchExport(ff, { file, plan, output, edit, size, copy, so
         bridgeDecode: smartBridgeDecode,
         prefer: file.prefer,
         signal,
+        onPacket: async (pkt) => {
+          copying(() => job.writeBridgePacket(pkt.bytes, pkt.ptsUs, pkt.durUs, pkt.key));
+          expectedBridgePackets++;
+          const written = output.settle();
+          if (written) await raceStop(written);
+          if (pkt.ptsUs >= lastAudioSyncUs + INTERLEAVE_STEP_US) {
+            lastAudioSyncUs = pkt.ptsUs;
+            await advanceAudio(pkt.ptsUs);
+          }
+        },
         onSpanProgress: (us) => {
           dirtyDone[idx] = Math.max(dirtyDone[idx], Math.min(span.outEndUs - span.outStartUs, us));
           reportProgress();
         },
       });
+      await advanceAudio(span.outEndUs);
+      if (!copyDone && hasOwnSound) copying(() => job.setPatchAudioLimit(-1));
       dirtyDone[idx] = span.outEndUs - span.outStartUs;
       flushedDirtyUs += dirtyDone[idx];
       reportProgress();
-      expectedBridgePackets += packets.length;
-      for (const pkt of packets) {
-        copying(() => job.writeBridgePacket(pkt.bytes, pkt.ptsUs, pkt.durUs, pkt.key));
-        const written = output.settle();
-        if (written) await raceStop(written);
-      }
-    }
-  };
-
-  const configureRun = async (rIdx) => {
-    const run = runs[rIdx];
-    const pairs = run.windows.map((w) => [w.inStart, w.inEnd]);
-    copying(() => job.setCopyWindows(pairs));
-    if (run.windows.length > 0) {
-      await flushDirtyBefore(run.windows[0].cleanIdx);
     }
   };
 
@@ -705,10 +768,13 @@ export async function patchExport(ff, { file, plan, output, edit, size, copy, so
     if (mix !== null || audioInfo !== null) {
       audioPipe = openAudioPipe(job, { mix, soundEncoderInfo: audioInfo, total, hasOwnSound, signal, check: checkCopy });
     }
-    let runIdx = 0;
-    await configureRun(0);
-    for (;;) {
+    configureRun(0);
+    if (nextDirtyIdx < dirtySpans.length && dirtySpans[nextDirtyIdx].outStartUs === 0) {
+      await flushDirtyBefore(dirtySpans[nextDirtyIdx].beforeCleanIdx);
+    }
+    while (!copyDone) {
       const step = copying(() => job.step());
+      const winIdx = step === STEP.PATCH ? job.patchWindow() : 0;
       if (audioPipe !== null) await audioPipe.drain(copying);
       const written = output.settle();
       if (written) await raceStop(written);
@@ -718,24 +784,37 @@ export async function patchExport(ff, { file, plan, output, edit, size, copy, so
       checkCopy();
       reportProgress();
       if (step === STEP.PATCH) {
-        const winIdx = job.patchWindow();
-        const win = runs[runIdx]?.windows[winIdx];
-        if (!win) {
-          throw Object.assign(browserError('encode', new Error(`unexpected patch window ${winIdx} on run ${runIdx}`)), { copying: true, videoCopyFailed: true });
+        if (winIdx === -1) {
+          const lastWin = runs[runIdx]?.windows.at(-1);
+          if (!lastWin) {
+            throw Object.assign(browserError('encode', new Error(`unexpected trailing patch on run ${runIdx}`)), { copying: true, videoCopyFailed: true });
+          }
+          await flushDirtyBefore(lastWin.cleanIdx + 1);
+        } else {
+          const win = runs[runIdx]?.windows[winIdx];
+          if (!win) {
+            throw Object.assign(browserError('encode', new Error(`unexpected patch window ${winIdx} on run ${runIdx}`)), { copying: true, videoCopyFailed: true });
+          }
+          await flushDirtyBefore(win.cleanIdx);
         }
-        await flushDirtyBefore(win.cleanIdx);
         continue;
       }
       if (step === STEP.PART) {
         runIdx++;
-        if (runIdx < runs.length) await configureRun(runIdx);
+        if (runIdx < runs.length) {
+          configureRun(runIdx);
+          if (nextDirtyIdx < dirtySpans.length && dirtySpans[nextDirtyIdx].outStartUs <= runs[runIdx].outStartUs) {
+            await flushDirtyBefore(dirtySpans[nextDirtyIdx].beforeCleanIdx);
+          }
+        }
         continue;
       }
       if (step === STEP.DONE) {
-        await flushDirtyBefore(plan.cleanWindows.length);
+        copyDone = true;
         break;
       }
     }
+    await flushDirtyBefore(plan.cleanWindows.length);
     if (audioPipe !== null) {
       await audioPipe.finish(copying);
       const written = output.settle();

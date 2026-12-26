@@ -382,6 +382,9 @@ typedef struct copied {
     int pending_n_wins;
     AVPacket *held_pkt;
     int has_held_pkt;
+    int patch_mode;           // 1 when job_copy_windows was used (enables trailing STEP_PATCH & audio pacing)
+    int tail_patch_signaled;  // 1 once trailing dirty span after last clean window of current run signaled STEP_PATCH
+    int64_t patch_audio_limit_us; // >= 0: gate clean video and pause audio past this output us; AV_NOPTS_VALUE: off
     int64_t first_pts;   // of the run, in ticks of the input
     int64_t from_pts;    // where the run starts, which is earlier only if the file's first picture is late
     int earlier;         // there are pictures before the run
@@ -4576,6 +4579,18 @@ static int check_copy_window_count(job_t *j) {
     return 0;
 }
 
+static int hold_copy_packet(copied_t *c, AVPacket *p) {
+    if (c->held_pkt == NULL) {
+        c->held_pkt = av_packet_alloc();
+        if (c->held_pkt == NULL) {
+            return AVERROR(ENOMEM);
+        }
+    }
+    av_packet_move_ref(c->held_pkt, p);
+    c->has_held_pkt = 1;
+    return 0;
+}
+
 static int copy_video(job_t *j, AVPacket *p) {
     copied_t *c = &j->copy;
     const AVStream *in = j->r->fmt->streams[j->video_index];
@@ -4671,14 +4686,10 @@ static int copy_video(job_t *j, AVPacket *p) {
             if (wrc < 0) {
                 return wrc;
             }
-            if (c->held_pkt == NULL) {
-                c->held_pkt = av_packet_alloc();
-                if (c->held_pkt == NULL) {
-                    return AVERROR(ENOMEM);
-                }
+            wrc = hold_copy_packet(c, p);
+            if (wrc < 0) {
+                return wrc;
             }
-            av_packet_move_ref(c->held_pkt, p);
-            c->has_held_pkt = 1;
             c->win_idx++;
             c->copy_start_us = c->win_starts[c->win_idx];
             c->copy_end_us = c->win_ends[c->win_idx];
@@ -4695,6 +4706,29 @@ static int copy_video(job_t *j, AVPacket *p) {
             c->run_first_dts = AV_NOPTS_VALUE;
             c->run_end_pos = -1;
             c->run_end_dts = AV_NOPTS_VALUE;
+            return PION_FFMPEG_JOB_PATCH;
+        }
+        if (!hidden && c->smart_video && c->patch_mode && c->win_idx + 1 >= c->n_wins &&
+            c->copy_end_us < c->run_end_us && !c->tail_patch_signaled && t >= end_cut) {
+            if (!c->started || c->find_last) {
+                return PION_FFMPEG_E_NO_TIMES;
+            }
+            c->passed = 1;
+            c->run_end_pos = p->pos;
+            c->run_end_dts = p->dts;
+            int wrc = put_undated_copies(j, AV_NOPTS_VALUE);
+            if (wrc >= 0 && (c->n_undated != 0 || c->run_copied_written != c->run_copied_seen)) {
+                wrc = AVERROR_INVALIDDATA;
+            }
+            if (wrc >= 0) {
+                wrc = check_copy_window_count(j);
+            }
+            if (wrc < 0) {
+                return wrc;
+            }
+            c->run_first_pos = -1;
+            c->tail_patch_signaled = 1;
+            j->video_over = 1;
             return PION_FFMPEG_JOB_PATCH;
         }
         if (!c->passed) {
@@ -6352,6 +6386,7 @@ static void enter_copy(job_t *j) {
     }
     c->has_next_run = end_part + 1 < j->n_parts;
     c->has_held_pkt = 0;
+    c->tail_patch_signaled = 0;
     if (c->held_pkt != NULL) {
         av_packet_unref(c->held_pkt);
     }
@@ -6584,7 +6619,7 @@ static int enter_part(job_t *j) {
     if (j->copy.mode != 0) {
         enter_copy(j);
         if (j->copy.smart_video &&
-            (!j->copy.video_has_copy || j->end_us <= j->copy.copy_start_us ||
+            (!j->copy.video_has_copy || j->copy.tail_patch_signaled || j->end_us <= j->copy.copy_start_us ||
              (j->copy.win_idx + 1 >= j->copy.n_wins && j->start_us >= j->copy.copy_end_us))) {
             j->video_over = 1;
         }
@@ -6660,7 +6695,20 @@ static int job_step(job_t *j, int64_t *info) {
         return rc < 0 ? rc : PION_FFMPEG_JOB_MORE;
     }
     j->moved_on = 1;
-    if (j->copy.has_held_pkt && j->copy.held_pkt != NULL) {
+    if (j->copy.smart_video && j->copy.patch_audio_limit_us != AV_NOPTS_VALUE &&
+        j->joined && j->sounds && j->copy.audio == NULL && r->audio[0].index < 0 &&
+        j->video_over && j->audio_over) {
+        int64_t end_out = part_end(j);
+        int64_t target = FFMIN(end_out, j->copy.patch_audio_limit_us);
+        rc = feed_silence(j, av_rescale(target, PION_FFMPEG_JOB_SOUND_RATE, 1000000));
+        if (rc < 0) {
+            return rc;
+        }
+        if (j->copy.patch_audio_limit_us < end_out) {
+            return PION_FFMPEG_JOB_PAUSED;
+        }
+        rc = AVERROR_EOF;
+    } else if (j->copy.has_held_pkt && j->copy.held_pkt != NULL) {
         av_packet_move_ref(r->pkt, j->copy.held_pkt);
         j->copy.has_held_pkt = 0;
         rc = 0;
@@ -6726,12 +6774,34 @@ static int job_step(job_t *j, int64_t *info) {
         // Silence keeps up with the pictures, else that of a long part came all at once.
         int64_t us = clamp_us(near_us(ts, tb) - r->start_us);
         us = us < j->start_us ? j->start_us : us > j->end_us ? j->end_us : us;
-        rc = feed_silence(j, av_rescale(j->offset_us + sped(j, us - j->start_us), PION_FFMPEG_JOB_SOUND_RATE, 1000000));
+        int64_t out_us = j->offset_us + sped(j, us - j->start_us);
+        if (j->copy.smart_video && j->copy.patch_audio_limit_us != AV_NOPTS_VALUE &&
+            out_us > j->copy.patch_audio_limit_us) {
+            rc = hold_copy_packet(&j->copy, p);
+            return rc < 0 ? rc : PION_FFMPEG_JOB_PAUSED;
+        }
+        rc = feed_silence(j, av_rescale(out_us, PION_FFMPEG_JOB_SOUND_RATE, 1000000));
         if (rc < 0) {
             return rc;
         }
     }
     if (p->stream_index == j->video_index && !j->video_over) {
+        if (j->copy.smart_video && j->copy.patch_audio_limit_us != AV_NOPTS_VALUE) {
+            copied_t *c = &j->copy;
+            if (!c->video_has_copy || c->tail_patch_signaled) {
+                return PION_FFMPEG_JOB_MORE;
+            }
+            const AVStream *vin = r->fmt->streams[j->video_index];
+            int64_t vt = p->pts != AV_NOPTS_VALUE ? rel_us(r, vin, p->pts)
+                                                  : (p->dts != AV_NOPTS_VALUE ? rel_us(r, vin, p->dts) : -1);
+            int hidden = (p->flags & AV_PKT_FLAG_DISCARD) != 0;
+            if (!hidden && vt >= c->copy_start_us - CUT_NEAR_US) {
+                rc = hold_copy_packet(c, p);
+                return rc < 0 ? rc : PION_FFMPEG_JOB_PAUSED;
+            }
+            c->earlier = 1;
+            return PION_FFMPEG_JOB_MORE;
+        }
         if (past && p->dts == AV_NOPTS_VALUE && j->undated < MOST_AHEAD) {
             j->undated++; // as the first in Matroska after a seek: pictures of the part may follow
             past = 0;
@@ -6742,13 +6812,32 @@ static int job_step(job_t *j, int64_t *info) {
                 j->copy.run_end_pos = p->pos;
                 j->copy.run_end_dts = p->dts;
             }
+            if (j->copy.smart_video && j->copy.patch_mode && j->copy.win_idx + 1 >= j->copy.n_wins &&
+                j->copy.copy_end_us < j->copy.run_end_us && !j->copy.tail_patch_signaled) {
+                copied_t *c = &j->copy;
+                c->passed = 1;
+                int wrc = put_undated_copies(j, AV_NOPTS_VALUE);
+                if (wrc >= 0 && (c->n_undated != 0 || c->run_copied_written != c->run_copied_seen)) {
+                    wrc = AVERROR_INVALIDDATA;
+                }
+                if (wrc >= 0) {
+                    wrc = check_copy_window_count(j);
+                }
+                if (wrc < 0) {
+                    return wrc;
+                }
+                c->run_first_pos = -1;
+                c->tail_patch_signaled = 1;
+                info[0] = -1;
+                return PION_FFMPEG_JOB_PATCH;
+            }
             return PION_FFMPEG_JOB_MORE;
         }
         if (j->copy.mode != 0) {
             rc = copy_video(j, p);
             j->begun |= j->copy.started;
             if (rc == PION_FFMPEG_JOB_PATCH) {
-                info[0] = j->copy.win_idx;
+                info[0] = j->copy.tail_patch_signaled ? -1 : j->copy.win_idx;
                 return PION_FFMPEG_JOB_PATCH;
             }
             return rc < 0 ? rc : PION_FFMPEG_JOB_MORE;
@@ -6776,6 +6865,14 @@ static int job_step(job_t *j, int64_t *info) {
         }
         rc = send(j, &r->video, p);
     } else if (p->stream_index == r->audio[0].index && !j->audio_over) {
+        if (j->copy.smart_video && j->copy.patch_audio_limit_us != AV_NOPTS_VALUE && !past && ts != AV_NOPTS_VALUE) {
+            int64_t in_us = near_us(ts, tb) - r->start_us;
+            int64_t out_us = j->offset_us + sped(j, in_us > j->start_us ? in_us - j->start_us : 0);
+            if (out_us > j->copy.patch_audio_limit_us) {
+                rc = hold_copy_packet(&j->copy, p);
+                return rc < 0 ? rc : PION_FFMPEG_JOB_PAUSED;
+            }
+        }
         j->audio_over = past;
         rc = past ? 0 : j->copy.audio != NULL ? copy_audio(j, p) : send(j, &r->audio[0], p);
     }
@@ -6911,6 +7008,7 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
     writer_t *w = j->w;
     copied_t *c = &j->copy;
     c->video_dts = c->audio_dts = AV_NOPTS_VALUE;
+    c->patch_audio_limit_us = AV_NOPTS_VALUE;
     const AVStream *in = j->r->fmt->streams[j->video_index];
     enum AVCodecID id = in->codecpar->codec_id;
     if (id != AV_CODEC_ID_H264 && id != AV_CODEC_ID_HEVC && id != AV_CODEC_ID_VP9 && id != AV_CODEC_ID_AV1) {
@@ -7771,13 +7869,27 @@ int32_t pion_ffmpeg_web_job_copy_windows(int64_t h, const int64_t *pairs, int32_
         j->copy.pending_win_ends = ends;
         j->copy.pending_n_wins = count;
         j->copy.pending_window = 1;
+        j->copy.patch_mode = 1;
     } else {
+        j->copy.patch_mode = 1;
         apply_copy_windows_owned(j, starts, ends, count);
         if (!j->copy.video_has_copy || j->end_us <= j->copy.copy_start_us ||
             (j->copy.win_idx + 1 >= j->copy.n_wins && j->start_us >= j->copy.copy_end_us)) {
             j->video_over = 1;
         }
     }
+    return leave(s, 0);
+}
+
+int32_t pion_ffmpeg_web_job_patch_audio_limit(int64_t h, int64_t limit_us) {
+    if (limit_us > FAR_US / 2) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    ENTER_JOB(j)
+    if (!j->copy.smart_video || j->over) {
+        return leave(s, PION_FFMPEG_E_BAD_ARG);
+    }
+    j->copy.patch_audio_limit_us = limit_us < 0 ? AV_NOPTS_VALUE : limit_us;
     return leave(s, 0);
 }
 

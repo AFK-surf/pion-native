@@ -56,7 +56,7 @@ pub enum IoError {
   TimedOut
   /// The handle was closed on this side, also while the call was under way.
   Closed
-  /// `concurrent` or a `Batch` cannot promise here that things go on side by side.
+  /// `start`, `concurrent` or a `Batch` cannot run this work alongside the rest.
   NoConcurrency
   /// `shutdown` called by one of the tasks that it would have to wait for; nothing else gives it.
   Stuck
@@ -147,6 +147,16 @@ pub fn Io::group[R](self : Io, body : (Option[Scope]) -> R) -> R
 
 Runs `body`, then waits for every task started in it. Hand `g` to functions as it is.
 
+### `Io::start`
+
+```pion
+pub fn Io::start(self : Io, g : Option[Scope], move f : () -> Unit) -> Result[Unit, IoError]
+```
+
+Runs `f` alongside the caller. The group waits for it and `cancel_group` asks it to stop. There is no `Future`.
+
+- **Errors**: the same as `concurrent` (`NoConcurrency`, `Closed`, `Invalid`, `Os`). On error `f` did not run.
+
 ### `Io::concurrent`
 
 ```pion
@@ -167,7 +177,7 @@ Runs `f` side by side with the caller, or refuses with `NoConcurrency`.
 pub fn Io::async[T : Send](self : Io, g : Option[Scope], move f : () -> T) -> Future[T]
 ```
 
-May run `f` before it returns, or side by side: for work that may wait for the caller, use `concurrent`.
+May run `f` before it returns, or side by side. If it may wait for the caller, use `start` or `concurrent`.
 
 ### `Io::wait`
 
@@ -1134,7 +1144,7 @@ A scripted `Io`, and what the test asks of it.
 pub fn Fake::new(w? : World, order~ : Array[Int] = [], tasks~ : Int = 64) -> Fake
 ```
 
-`order`: which batch operations finish first, by number of submission (0, 1, ...); the others follow in the order they were submitted. Without `w` there are no threads: `concurrent` answers `NoConcurrency`.
+`order`: which batch operations finish first, by number of submission (0, 1, ...); the others follow in the order they were submitted. Without `w` there are no threads. `start` and `concurrent` answer `NoConcurrency`.
 
 ### `Fake::io`
 

@@ -436,6 +436,7 @@ test "without a World nothing runs side by side, and `concurrent` says so" {
   let f = Fake::new()
   let io = f.io()
   let n = io.group(fn(g) {
+    refused(io.start(g, fn() { panic("ran") }), NoConcurrency, "start")
     refused(io.concurrent(g, fn() { 1 }), NoConcurrency, "concurrent")
     let a = io.async(g, fn() { 20 })
     let b = io.async(g, fn() { 22 })

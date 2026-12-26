@@ -56,6 +56,13 @@ for part; do
     sed -i 's#path = "../../../.."#path = "../../aio"#' "$b"/pion/*/pion.toml
     "$p/bin/pionc" --version | cut -c1-140
     for g in sleep queue_ping_pong worker_pool tcp_server; do "$p/bin/pionc" build --release -o "$out/pion/$n/$g" "$b/pion/$g"; done
+    # Build the same program with only the call that starts each task changed. Older versions have no start.
+    rm -f "$out/pion/$n/sleep_start"
+    if grep -q '^pub fn Io::start(' "$b/aio/src/aio.pion"; then
+      sed -i 's/io\.concurrent(g,/io.start(g,/' "$b/pion/sleep/src/main.pion"
+      grep -Fq 'io.start(g,' "$b/pion/sleep/src/main.pion"
+      "$p/bin/pionc" build --release -o "$out/pion/$n/sleep_start" "$b/pion/sleep"
+    fi
     # A Pion toolchain wants a newer C library than Ubuntu 22.04 has: there the programs run with the one of this machine.
     mkdir -p "$out/pionlib"; getconf GNU_LIBC_VERSION | cut -d' ' -f2 > "$out/pionlib/version"
     cp -L /lib64/ld-linux-x86-64.so.2 /lib/x86_64-linux-gnu/{libc,libm,libpthread}.so.? "$out/pionlib/" ;;

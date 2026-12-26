@@ -49,6 +49,9 @@ void pion_aio_blocking(void *run, const void *cell);
  * for the task. `place`: NULL, or two places, kept by the closure. The first one gets the `Future` (see `future`), and in
  * the second one the closure leaves another, which that one then holds. */
 int64_t pion_aio_task_start(int64_t io, void *run, const void *cell, void *place, int32_t waits);
+/* As above, without a Future. Returns 0 or an error. Only a fiber that started takes the reference in cell and
+ * clears the cell. A thread borrows it as above. On error, nothing ran and the caller still owns the reference. */
+int32_t pion_aio_start(int64_t io, void *run, void *cell);
 /* 1: the task that calls stays at its thread, until it called with -1 as often. */
 void pion_aio_stay(int32_t more);
 void pion_aio_task_begin(int64_t task);

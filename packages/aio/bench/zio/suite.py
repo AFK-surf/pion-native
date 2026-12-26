@@ -52,9 +52,12 @@ lib = os.path.join(tree, "pionlib")
 older = os.path.exists(f"{lib}/version") and version(os.confstr("CS_GNU_LIBC_VERSION").split()[1]) < version(open(f"{lib}/version").read())
 for n in names("pion"):
     p = os.path.join(tree, "pion", n)
+    start = os.path.isfile(f"{p}/sleep_start")
     if older:  # see build.sh
         os.makedirs(f"{p}/here", exist_ok=True)
-        for prog in ("sleep", "queue_ping_pong", "worker_pool", "tcp_server"):
+        for prog in ("sleep", "queue_ping_pong", "worker_pool", "tcp_server", "sleep_start"):
+            if prog == "sleep_start" and not start:
+                continue
             with open(f"{p}/here/{prog}", "w") as f:
                 f.write("#!/bin/sh\nexec " + shlex.join([f"{lib}/ld-linux-x86-64.so.2", "--library-path", lib, f"{p}/{prog}"]) + ' "$@"\n')
             os.chmod(f"{p}/here/{prog}", 0o755)
@@ -62,6 +65,10 @@ for n in names("pion"):
     for prog, engines in (("sleep", bench._SLEEP_ENGINES), ("queue_ping_pong", bench._PING_PONG_ENGINES),
                           ("worker_pool", bench._WORKER_POOL_ENGINES)):
         engines += [E(f"{n}-st", "st", [f"{p}/{prog}", "--st"]), E(f"{n}-mt", "mt", [f"{p}/{prog}", "--mt"])]
+    if start and n + "-start" in names("pion"):
+        ap.error(f"both {n} and {n}-start would give a row called {n}-start-st")
+    if start:
+        bench._SLEEP_ENGINES += [E(f"{n}-start-{m}", m, [f"{p}/sleep_start", f"--{m}"]) for m in ("st", "mt")]
     if not args.net or n in args.net.split(","):
         for m in ("st", "mt"):
             bench._TCP_SERVERS += [E(f"{n}-{m}", "mt", [f"{p}/tcp_server", f"--{m}"])]

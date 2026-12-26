@@ -129,8 +129,9 @@ void pion_enter_mt(void);
 void pion_rc_freeze(void *o);
 void pion_rc_inc(void *o);
 void pion_rc_dec(void *o);
-void pion_enter_mt(void) {}
-void pion_rc_freeze(void *o) { (void)o; }
+static _Thread_local unsigned t_enters, t_freezes, t_at_freeze;
+void pion_enter_mt(void) { t_enters++; }
+void pion_rc_freeze(void *o) { (void)o; t_freezes++; t_at_freeze = t_enters; }
 void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *)) { /* a handle, a `Future`, or a channel */
   made *m = calloc(1, sizeof *m + size);
   CHECK(m && (tag == 8 || ((size == 8 || size == 32) && tag == 4)));
@@ -1265,7 +1266,8 @@ static void work_run(void *p) {
   IS(pion_aio_check(w->io), w->ran == 1 ? PION_AIO_E_CANCELED : 0); /* it is that task; see `test_start` */
   pion_aio_task_end();
 }
-/* A system with no thread left says so to `concurrent`, and nothing is lost by it: not the task's place, not what the
+static void count_start(void *p) { (*(int *)p)++; }
+/* When the system has no thread left both calls say so. Nothing is lost by it: not the task's place, not what the
  * closure holds, not who the caller is. */
 static void test_start(int64_t io) {
   work w = {.io = io};
@@ -1288,8 +1290,17 @@ static void test_start(int64_t io) {
       IS(w.ran, i < left);
     }
   }
+  int ran = 0;
+  cell = &ran;
+  pion_aio_test_threads_left(0);
+  IS(pion_aio_start(io, (void *)(uintptr_t)count_start, &cell), -EAGAIN);
+  CHECK(cell == &ran);
+  IS(ran, 0);
   pion_aio_test_threads_left(-1);
+  IS(pion_aio_start(io, (void *)(uintptr_t)count_start, &cell), 0);
+  CHECK(cell == &ran);
   pion_aio_group_exit();
+  IS(ran, 1);
   IS(g_held, 0);
   IS(pion_aio_test_open_handles(), handles);
 }

@@ -9,6 +9,7 @@ int32_t pion_aio_shutdown(int64_t io) { (void)io; return NO; }
 int32_t pion_aio_group_enter(int64_t io) { (void)io; return NO; }
 void pion_aio_group_exit(void) {}
 int32_t pion_aio_group_cancel(int64_t io) { (void)io; return NO; }
+int32_t pion_aio_start(int64_t io, void *run, void *cell) { (void)io, (void)run, (void)cell; return NO; }
 int64_t pion_aio_task_start(int64_t io, void *run, const void *cell, void *place, int32_t waits) { (void)io, (void)run, (void)cell, (void)place, (void)waits; return NO; }
 void pion_aio_stay(int32_t more) { (void)more; }
 void pion_aio_blocking(void *run, const void *cell) { ((void (*)(void *))(uintptr_t)run)(*(void *const *)cell); }

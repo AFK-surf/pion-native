@@ -107,7 +107,7 @@ void main() {
     vec3 yuv = vec3(texelFetch(tables, ivec2(n.x, 0), 0).r, texelFetch(tables, ivec2(n.y, 1), 0).r, texelFetch(tables, ivec2(n.z, 2), 0).r) * 255.0;
     rgb = toRgb * ((yuv - vec3(16, 128, 128)) / vec3(219, 224, 224));
   }
-  rgb = clamp(rgb, 0.0, 1.0) * light;
+  rgb = clamp(rgb * light, 0.0, 1.0); // cut off last, since the fades of FFmpeg still have what is brighter than white
   if (bent) {
     vec3 x = (rgb * 219.0 + 0.5) / 220.0;
     rgb = vec3(texture(curve, vec2(x.r, 0.5)).r, texture(curve, vec2(x.g, 0.5)).r, texture(curve, vec2(x.b, 0.5)).r);

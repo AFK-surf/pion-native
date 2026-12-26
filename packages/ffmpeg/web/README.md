@@ -230,7 +230,7 @@ is a cut. The first part cannot have one.
   last picture before the cut becomes the first one behind it.
 - The fades of the two parts at that cut (`fadeOutUs`, `fadeInUs`) do not count; those of the whole video do, also for the white in between.
 - `frame`, `play` and `export` show them, `thumbnails` do not. A device too slow for two pictures at a time shows an older
-  one of the second, or none, and the sound goes on; an export waits for each. On compatible 8-bit limited-range H.264/HEVC video with at most 60% touched, only the transition spans are re-encoded and untouched GOPs copy verbatim (`plan.copy` has `possible: true, patch: true`); otherwise it is not a copy (`plan` says `transition` or `too-much`).
+  one of the second, or none, and the sound goes on; an export waits for each. On compatible 8-bit limited-range H.264/HEVC video with at most 60% touched, only the transition spans are re-encoded and untouched GOPs copy verbatim (`plan.copy` has `possible: true, patch: true`); otherwise it is not a copy (`plan` says `transition`).
 
 **A picture in the picture**: `over` in an edit is a list of pieces of files that lie on the video, one after the other:
 
@@ -248,7 +248,7 @@ is a cut. The first part cannot have one.
 - It lies on top of transitions and under the images of an export (`overlays`). The fades of the whole video darken it too; `rotate` and `flip` of the whole
   do not turn it.
 - `frame`, `play` and `export` show it, `thumbnails` do not. As with a transition, a device too slow for two pictures at a time
-  shows an older one, or none, and the sound goes on; an export waits for each. On compatible 8-bit limited-range H.264/HEVC video with at most 60% touched, only the `over` spans are re-encoded and untouched GOPs copy verbatim (`plan.copy` has `possible: true, patch: true`); otherwise it is not a copy (`plan` says `over` or `too-much`).
+  shows an older one, or none, and the sound goes on; an export waits for each. On compatible 8-bit limited-range H.264/HEVC video with at most 60% touched, only the `over` spans are re-encoded and untouched GOPs copy verbatim (`plan.copy` has `possible: true, patch: true`); otherwise it is not a copy (`plan` says `over`).
 - `overBox(box, { width, height })` from `ffmpeg-web/edit.js` says which pixels of the result it covers.
 
 **Zooms**: `zooms` in an edit is a list of times at which the picture is seen from nearer by, as of a button that is clicked in the
@@ -268,8 +268,8 @@ film of a screen:
 - **The pixels come from the file**, not from the smaller result: a film of 3840x2160, seen twice as large in 1920x1080, is as sharp as
   without a zoom.
 - `frame`, `play`, `thumbnails` and `export` show it, a GIF too. On compatible 8-bit limited-range H.264/HEVC video with at most 60% touched, only the
-  zoomed spans are re-encoded and untouched GOPs copy verbatim (`plan.copy` has `possible: true, patch: true`); otherwise it is not a copy (`plan` says `changed` or
-  `too-much`). `turned` and `flipped` take the pieces along.
+  zoomed spans are re-encoded and untouched GOPs copy verbatim (`plan.copy` has `possible: true, patch: true`); otherwise it is not a copy (`plan` says `changed`).
+  `turned` and `flipped` take the pieces along.
 - `viewAt(zooms, atUs)` from `ffmpeg-web` says what is seen at that time, as `{ x, y, width }`: by the very numbers of the pictures,
   for what a page draws beside them.
 

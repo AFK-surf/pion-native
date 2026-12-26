@@ -128,6 +128,7 @@ static int32_t look_up_path(const char *name, int32_t follow, int64_t *out) {
 }
 static int32_t list_all(path_job *j) {
   DIR *d = opendir(j->a.name);
+  if (!d && rings_give_way(errno)) d = opendir(j->a.name);
   if (!d) return -errno;
   int32_t e = 0;
   while (!e) {

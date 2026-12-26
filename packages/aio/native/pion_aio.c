@@ -350,6 +350,12 @@ static int waits_linked(void);
 static int32_t turn_wait(slot *s, task *t, int64_t deadline);
 static void turn_over(slot *s);
 static _Atomic int32_t g_fiber_ios; /* so many Ios have such tasks */
+#ifdef __linux__
+static _Atomic int32_t g_ring_ios; /* so many use io_uring */
+static void rings_back(int room);
+/* A call got no descriptor or no memory: the rings that are kept for later go, and it is made once more. */
+static int rings_give_way(int err);
+#endif
 #ifdef PION_AIO_TESTING
 /* 0: a task is about to go on the list of a wait, 1: about to stop; 2: somebody is about to cancel one. What others do right
  * then is what the tests are after. */
@@ -367,6 +373,9 @@ static void fiber_rest(void);
 static int32_t fiber_until(int fd, int64_t deadline);
 struct addrinfo;
 static int fiber_lookup(const char *name, const char *service, const struct addrinfo *hints, struct addrinfo **out);
+#endif
+#if !defined(__linux__) || !defined(FIBERS)
+#define rings_give_way(err) 0 /* nobody keeps one */
 #endif
 /* The current task when it belongs to this Io; a cancel ends no call on another one. */
 static task *task_in(int64_t io);
@@ -386,6 +395,9 @@ static void io_unref(io_t *io) {
 #endif
 #ifdef FIBERS
   if (io->mode == PION_AIO_FIBERS) atomic_fetch_sub(&g_fiber_ios, 1);
+#ifdef __linux__
+  if (on_ring(io) && atomic_fetch_sub(&g_ring_ios, 1) == 1) rings_back(0);
+#endif
 #endif
   free(io);
 }
@@ -420,6 +432,7 @@ static void drain(int fd) {
 #else
 static int wake_new(void) {
   int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  if (fd < 0 && rings_give_way(errno)) fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   return fd < 0 ? -errno : fd;
 }
 static void poke(int fd) {
@@ -640,12 +653,16 @@ static int settle(int fd) { (void)fd; return 0; }
 #else
 #define SEND_FLAGS (MSG_DONTWAIT | MSG_NOSIGNAL)
 static int tcp_socket(int family) {
-  int one = 1, fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  int one = 1, how = SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, fd = socket(family, how, 0);
+  if (fd < 0 && rings_give_way(errno)) fd = socket(family, how, 0);
   if (fd < 0) return -errno;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   return fd;
 }
-static int take_client(int listener) { return accept4(listener, NULL, NULL, SOCK_CLOEXEC); }
+static int take_client(int listener) {
+  int fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+  return fd < 0 && rings_give_way(errno) ? accept4(listener, NULL, NULL, SOCK_CLOEXEC) : fd;
+}
 /* Connected, or opened: from here on it blocks. io_uring would take the other as an answer EAGAIN. */
 static int settle(int fd) { return fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK) ? -errno : 0; }
 #endif
@@ -885,12 +902,12 @@ static int open_listener(io_t *io, const struct sockaddr *a, socklen_t len) {
 }
 static int open_path(io_t *io, const char *name, int write, int *direct) {
   (void)io;
-  int fd, how = O_CLOEXEC | O_NONBLOCK | (write ? O_RDWR | O_CREAT : O_RDONLY); /* O_NONBLOCK: a pipe must not hold up `open` */
+  int fd, tries = 0, how = O_CLOEXEC | O_NONBLOCK | (write ? O_RDWR | O_CREAT : O_RDONLY); /* O_NONBLOCK: a pipe must not hold up `open` */
 #ifndef __APPLE__
   if (*direct) how |= O_DIRECT;
 #endif
   do fd = open(name, how, 0666);
-  while (fd < 0 && errno == EINTR);
+  while (fd < 0 && (errno == EINTR || (!tries++ && rings_give_way(errno))));
   if (fd < 0) return -errno;
   struct stat st;
   int32_t e = fstat(fd, &st) ? -errno : S_ISREG(st.st_mode) ? 0 : S_ISDIR(st.st_mode) ? -EISDIR : INVALID;
@@ -959,6 +976,19 @@ static int32_t net_init(void);
 #else
 static int32_t net_init(void) { return 0; }
 #endif
+/* The system's resolver. With no descriptor for it glibc says at times that there is no such name. */
+static int ask_names(const char *name, const char *service, const struct addrinfo *hints, struct addrinfo **out) {
+#ifdef __linux__
+  int e, tries = 0;
+  do {
+    errno = 0;
+    e = getaddrinfo(name, service, hints, out);
+  } while (e && !tries++ && rings_give_way(errno));
+  return e == EAI_NONAME && (errno == EMFILE || errno == ENFILE) ? EAI_SYSTEM : e;
+#else
+  return getaddrinfo(name, service, hints, out);
+#endif
+}
 /* `host` as an address, or through the system's resolver (which blocks, and cannot be canceled). */
 static int32_t resolve(const void *host, int32_t len, int32_t port, int names, struct addrinfo **out) {
   char name[256], service[8];
@@ -976,7 +1006,7 @@ static int32_t resolve(const void *host, int32_t len, int32_t port, int names, s
     if (t_sched) e = fiber_lookup(name, service, &hints, out);
     else
 #endif
-      e = getaddrinfo(name, service, &hints, out);
+      e = ask_names(name, service, &hints, out);
     if (e == EAI_NONAME) return -EHOSTUNREACH;
   }
   if (e == 0) return 0;
@@ -1031,6 +1061,8 @@ typedef struct {
   int32_t tells; /* whether something lies behind what was received */
   int32_t few;   /* that it moves only some 20 operations when asked, see `uring_step` */
   int32_t broken; /* why the kernel takes no more operations; for good */
+  int32_t use;    /* as `ring_open` was asked, whatever the kernel knew of that */
+  int32_t born;   /* after so many a `fork` */
   struct io_uring_sqe *sqes;
   struct io_uring_cqe *cqes;
   void *map;
@@ -1057,6 +1089,7 @@ struct batch {
   int32_t nops, nslots, nplain, buf_size, nfree_bufs, timers, pending;
   int32_t unasked; /* handed out since the system was asked last */
   int64_t watched_task; /* whose wake descriptor is in the epoll set, the kqueue or the ring, 0 for nobody's */
+  int32_t nwatched;     /* waits for one in the ring: those of tasks that used the batch before are there still */
   size_t stride;        /* from one buffer to the next */
   op *ops;
   int32_t free_op;
@@ -1501,6 +1534,7 @@ static int32_t set_add(batch *b, int fd, uint32_t events, uint64_t id) {
 static int32_t set_open(batch *b) {
   if ((b->wake_fd = wake_new()) < 0) return b->wake_fd;
   b->ep = epoll_create1(EPOLL_CLOEXEC);
+  if (b->ep < 0 && rings_give_way(errno)) b->ep = epoll_create1(EPOLL_CLOEXEC);
   return b->ep < 0 ? -errno : set_add(b, b->wake_fd, EPOLLIN, EV_WAKE);
 }
 static int32_t set_task(batch *b, int fd) {
@@ -1690,6 +1724,7 @@ static int32_t set_step(batch *b, int64_t deadline) {
 #define IORING_RECV_MULTISHOT (1U << 1)
 #endif
 #define REGISTER_PBUF_RING 22 /* an enumerator, so nobody can ask whether the headers have it */
+#define UNREGISTER_PBUF_RING 23
 #define UD_IGNORE UINT64_MAX
 #define UD_WAKE (UINT64_MAX - 1)
 #define UD_TASK (UINT64_MAX - 2)
@@ -1698,10 +1733,14 @@ static _Atomic int32_t g_refuse_uring;
 static _Atomic int32_t g_uring_answer, g_lose_ring, g_old_ring, g_small_ring;
 #define OLD_RING() atomic_load(&g_old_ring) /* as Linux 5.15 has it */
 #define ROOM(n) (atomic_load(&g_small_ring) ? (unsigned)atomic_load(&g_small_ring) : (n))
+static _Atomic int32_t g_rings;
+int32_t pion_aio_test_rings(void);
+int32_t pion_aio_test_rings(void) { return atomic_load(&g_rings); } /* so many were opened */
 #else
 #define OLD_RING() 0
 #define ROOM(n) (n)
 #endif
+static int32_t g_forks; /* changes only in the child */
 
 static void ring_close(ring *r) {
   if (r->sqes) munmap(r->sqes, r->sqes_len);
@@ -1717,7 +1756,7 @@ static void ring_close(ring *r) {
  * WATCHED: the thread waits for it in another ring. Then no DEFER_TASKRUN: with that the kernel tells whoever polls the
  * ring's descriptor (or its eventfd) some 20 ms late, seen on 6.12. */
 enum { OF_TASKS, OF_BATCH, WATCHED, AS_BEFORE_5_19 };
-static int32_t ring_open(ring *r, unsigned entries, unsigned completions, int use) {
+static int32_t ring_try(ring *r, unsigned entries, unsigned completions, int use) {
   static const unsigned flags[] = {
       [OF_TASKS] = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG,
       [OF_BATCH] = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN,
@@ -1728,6 +1767,7 @@ static int32_t ring_open(ring *r, unsigned entries, unsigned completions, int us
   struct io_uring_params p;
   memset(r, 0, sizeof *r);
   r->fd = -1;
+  r->use = use;
   if (atomic_load(&g_refuse_uring) == 1) return -EPERM;
   if (OLD_RING()) use = AS_BEFORE_5_19;
   for (; use <= AS_BEFORE_5_19 && r->fd < 0; use++) {
@@ -1761,7 +1801,15 @@ static int32_t ring_open(ring *r, unsigned entries, unsigned completions, int us
   r->cq_mask = p.cq_entries - 1;
   unsigned *array = (unsigned *)(void *)(m + p.sq_off.array);
   for (unsigned i = 0; i < p.sq_entries; i++) array[i] = i;
+  r->born = g_forks;
+#ifdef PION_AIO_TESTING
+  atomic_fetch_add(&g_rings, 1);
+#endif
   return 0;
+}
+static int32_t ring_open(ring *r, unsigned entries, unsigned completions, int use) {
+  int32_t e = ring_try(r, entries, completions, use);
+  return e < 0 && rings_give_way(-e) ? ring_try(r, entries, completions, use) : e;
 }
 static unsigned ring_ready(ring *r) {
   return atomic_load_explicit((_Atomic unsigned *)r->cq_tail, memory_order_acquire) - *r->cq_head;
@@ -1894,6 +1942,7 @@ static void uring_start(batch *b, int32_t i) {
   if (o->kind == PION_AIO_CONNECT) {
     int one = 1;
     o->fd = socket(o->addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (o->fd < 0 && rings_give_way(errno)) o->fd = socket(o->addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (o->fd < 0) { finish(b, i, -errno); return; }
     setsockopt(o->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   }
@@ -1974,7 +2023,7 @@ static void poll_ended(batch *b, int32_t i, int32_t res) {
 static void uring_result(batch *b, uint64_t id, int32_t res, unsigned flags) {
   if (id == UD_IGNORE) return;
   if (id == UD_WAKE) { drain(b->wake_fd); uring_poll(b, b->wake_fd, POLLIN, UD_WAKE); return; }
-  if (id == UD_TASK) { drain_task(); b->watched_task = 0; return; }
+  if (id == UD_TASK) { drain_task(); b->watched_task = 0; b->nwatched--; return; }
   int32_t i = (int32_t)id;
   op *o = &b->ops[i];
 #ifdef PION_AIO_TESTING
@@ -1995,6 +2044,10 @@ static void uring_result(batch *b, uint64_t id, int32_t res, unsigned flags) {
     else moved(b, i, res);
     return;
   }
+  if (o->kind == PION_AIO_ACCEPT && !o->canceled && rings_give_way(-res)) {
+    if (client_now(b, i)) return; /* it was still there, or this one gets no descriptor either */
+    res = -EAGAIN; /* another one took it */
+  }
   int again = res == -EINTR || (o->kind == PION_AIO_ACCEPT && client_gone(-res)), later = res == -EAGAIN && side_of(o->kind) >= 0;
   if (o->canceled && (again || later)) { finish(b, i, CANCELED); return; }
   if (again) { o->state = QUEUED; start(b, i); return; }
@@ -2003,6 +2056,15 @@ static void uring_result(batch *b, uint64_t id, int32_t res, unsigned flags) {
     return;
   }
   finish(b, i, res);
+}
+static void uring_next(batch *b) {
+  ring *r = &b->r;
+  struct io_uring_cqe *c = &r->cqes[*r->cq_head & r->cq_mask];
+  uint64_t id = c->user_data;
+  int32_t res = c->res;
+  unsigned flags = c->flags;
+  atomic_store_explicit((_Atomic unsigned *)r->cq_head, *r->cq_head + 1, memory_order_release);
+  uring_result(b, id, res, flags);
 }
 static int32_t uring_step(batch *b, int64_t deadline) {
   ring *r = &b->r;
@@ -2039,14 +2101,7 @@ static int32_t uring_step(batch *b, int64_t deadline) {
   if (atomic_load(&g_refuse_uring) == 5) b->far = 1;
 #endif
   int32_t full = b->ndone + room_for(b);
-  for (unsigned n = told; n > 0 && b->ndone < full; n--) {
-    struct io_uring_cqe *c = &r->cqes[*r->cq_head & r->cq_mask];
-    uint64_t id = c->user_data;
-    int32_t res = c->res;
-    unsigned flags = c->flags;
-    atomic_store_explicit((_Atomic unsigned *)r->cq_head, *r->cq_head + 1, memory_order_release);
-    uring_result(b, id, res, flags);
-  }
+  for (unsigned n = told; n > 0 && b->ndone < full; n--) uring_next(b);
   if (asked) b->owed = 2 * (int32_t)(told > TURN ? told : TURN);
   return r->broken;
 }
@@ -2068,9 +2123,14 @@ static int32_t uring_works(char *why, size_t cap) {
   if (e < 0) snprintf(why, cap, "io_uring lacks an operation: %s", strerror(-e));
   int sv[2] = {-1, -1};
   char got = 0;
-  if (!e && (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) || write(sv[1], "x", 1) != 1)) {
-    e = -errno;
-    snprintf(why, cap, "no sockets to try io_uring with: %s", strerror(-e));
+  if (!e) {
+    int bad = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv);
+    if (bad && rings_give_way(errno)) bad = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv);
+    if (bad || write(sv[1], "x", 1) != 1) {
+      e = -errno;
+      snprintf(why, cap, "no sockets to try io_uring with: %s", strerror(-e));
+    }
+    if (bad) sv[0] = -1; /* the kernel may have written two there that it took back */
   }
   if (!e) {
     struct io_uring_sqe *q = ring_sqe(&r);
@@ -2206,7 +2266,7 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
       int fd = wake_fd_of(t);
       if (fd < 0) return fd;
 #ifdef __linux__
-      if (on_ring(io)) uring_poll(b, fd, POLLIN, UD_TASK);
+      if (on_ring(io)) b->nwatched += uring_poll(b, fd, POLLIN, UD_TASK);
 #endif
       if (b->ep >= 0 && (e = set_task(b, fd))) return e;
       b->watched_task = t->self;
@@ -2358,6 +2418,64 @@ void pion_aio_test_post_gap(int32_t us) { atomic_store(&g_post_gap, us); }
 #include "pion_aio_chan.h"
 #endif
 
+#ifdef __linux__
+/* For each `Io`, since what is allowed may change; but with hundreds of them in a second it is as when it worked last. */
+static int32_t uring_tried(char *why, size_t cap) {
+#ifdef FIBERS
+  static _Atomic int32_t works;
+  if (!ring_to_try() && atomic_load(&works)) return 0;
+  int32_t e = uring_works(why, cap);
+  atomic_store(&works, !e);
+  return e;
+#else
+  return uring_works(why, cap);
+#endif
+}
+/* The ring of a batch, and what wakes it. */
+static int32_t batch_ring(batch *b) {
+  unsigned entries = b->nops < 4094 ? (unsigned)b->nops + 2 : 4096, completions = (unsigned)b->nslots + 8;
+  int use = OF_BATCH;
+#ifdef FIBERS
+  if (t_sched || b->io->mode == PION_AIO_FIBERS) use = WATCHED;
+  kept *x = ring_take(use, entries, completions);
+  if (x) {
+    b->r = x->r;
+    b->wake_fd = x->wake_fd;
+    free(x);
+    return 0;
+  }
+#endif
+  if ((b->wake_fd = wake_new()) < 0) return b->wake_fd;
+  int32_t e = ring_open(&b->r, entries, completions, use);
+  if (!e) uring_poll(b, b->wake_fd, POLLIN, UD_WAKE);
+  return e;
+}
+#ifdef FIBERS
+/* For the next batch of this thread. Nothing of this one is under way any more, but its ring may still wait for a cancel of its
+ * tasks, and know its buffers. If one of the two cannot be taken back, the ring stays with the batch, and goes with it. */
+static void batch_ring_keep(batch *b) {
+  ring *r = &b->r;
+  struct { uint64_t addr; uint32_t entries; uint16_t group, flags; uint64_t resv[3]; } reg = {0};
+  while (b->nwatched) { /* one by one: a second cancel would find the same wait as the first until that one is over */
+    int32_t had = b->nwatched;
+    struct io_uring_sqe *q = ring_sqe(r);
+    if (!q) return;
+    q->opcode = IORING_OP_ASYNC_CANCEL;
+    q->addr = UD_TASK;
+    q->user_data = UD_IGNORE;
+    while (b->nwatched == had) {
+      if (!ring_ready(r) && ring_enter(r, 1, -1, IORING_ENTER_GETEVENTS)) return;
+      while (ring_ready(r)) uring_next(b);
+    }
+  }
+  if (b->lent && syscall(__NR_io_uring_register, r->fd, UNREGISTER_PBUF_RING, &reg, 1)) return;
+  ring_keep(r, b->wake_fd, 1);
+  *r = (ring){.fd = -1};
+  b->wake_fd = -1;
+}
+#endif
+#endif
+
 /* ---- Entry points: Io, tasks ---- */
 static int64_t io_new(int32_t mode, int32_t tasks, int32_t cores, const char *reason, int32_t *order, int32_t order_len) {
   io_t *io = calloc(1, sizeof *io);
@@ -2366,6 +2484,9 @@ static int64_t io_new(int32_t mode, int32_t tasks, int32_t cores, const char *re
   io->mode = mode;
 #ifdef FIBERS
   if (mode == PION_AIO_FIBERS) atomic_fetch_add(&g_fiber_ios, 1);
+#ifdef __linux__
+  if (on_ring(io)) atomic_fetch_add(&g_ring_ios, 1);
+#endif
 #endif
   io->max_tasks = tasks;
   if (cores > 1) io->hired = calloc((size_t)cores - 1, sizeof *io->hired); /* else it uses one */
@@ -2401,7 +2522,7 @@ int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
   char why[96] = "";
 #ifdef __linux__
   if (backend == PION_AIO_AUTO || backend == PION_AIO_URING || backend == PION_AIO_FIBERS) {
-    e = uring_works(why, sizeof why);
+    e = uring_tried(why, sizeof why);
     if (e < 0 && backend != PION_AIO_AUTO) return e;
     if (backend == PION_AIO_AUTO) backend = e < 0 ? PION_AIO_EPOLL : PION_AIO_URING;
   }
@@ -3188,21 +3309,15 @@ int64_t pion_aio_batch_open(int64_t h, int32_t ops, int32_t buf_size) {
   b->mem = VirtualAlloc(NULL, b->mem_len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
   if (!b->mem) e = -ENOMEM;
 #else
-  b->mem = mmap(NULL, b->mem_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  int tries = 0;
+  do b->mem = mmap(NULL, b->mem_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  while (b->mem == MAP_FAILED && !tries++ && rings_give_way(errno));
   if (b->mem == MAP_FAILED) { b->mem = NULL; e = -ENOMEM; }
-  int own_wake = on_ring(io) || io->mode == PION_AIO_THREADS;
-  if (!e && own_wake && (b->wake_fd = wake_new()) < 0) e = b->wake_fd;
-  if (!e && !own_wake && io->mode != PION_AIO_FAKE) e = set_open(b);
+  if (!e && io->mode == PION_AIO_THREADS && (b->wake_fd = wake_new()) < 0) e = b->wake_fd;
+  if (!e && !on_ring(io) && io->mode != PION_AIO_THREADS && io->mode != PION_AIO_FAKE) e = set_open(b);
 #endif
 #ifdef __linux__
-  if (!e && on_ring(io)) {
-    int use = OF_BATCH;
-#ifdef FIBERS
-    if (t_sched || io->mode == PION_AIO_FIBERS) use = WATCHED;
-#endif
-    e = ring_open(&b->r, ops < 4094 ? (unsigned)ops + 2 : 4096, (unsigned)b->nslots + 8, use);
-    if (!e) uring_poll(b, b->wake_fd, POLLIN, UD_WAKE);
-  }
+  if (!e && on_ring(io)) e = batch_ring(b);
 #endif
   if (!e) {
     for (int32_t i = 0; i < b->nslots; i++) {
@@ -3492,6 +3607,9 @@ void pion_aio_batch_close(int64_t h) {
   if (b->next) b->next->prev = b->prev;
   mu_unlock(&io->lock);
 #ifdef FIBERS
+#ifdef __linux__
+  if (on_ring(io) && b->pending == 0) batch_ring_keep(b);
+#endif
   if (t_sched && b->keeps == t_sched->cur) b->keeps->stays--;
 #endif
   close_handle(h);
@@ -3579,7 +3697,12 @@ int32_t pion_aio_fake_content(int64_t h, int64_t what, void *out, int32_t cap) {
 }
 
 #ifdef PION_AIO_TESTING
+#if !defined(__linux__) || !defined(FIBERS)
+void pion_aio_test_rings_back(void) {} /* nobody keeps one */
+#endif
+/* What is set below is about the rings that are opened from now on. */
 void pion_aio_test_refuse_uring(int32_t stage) {
+  pion_aio_test_rings_back();
 #ifdef __linux__
   atomic_store(&g_refuse_uring, stage);
 #else
@@ -3594,6 +3717,7 @@ void pion_aio_test_uring_answer(int32_t res) {
 #endif
 }
 void pion_aio_test_old_ring(int32_t old) {
+  pion_aio_test_rings_back();
 #ifdef __linux__
   atomic_store(&g_old_ring, old);
 #else
@@ -3601,6 +3725,7 @@ void pion_aio_test_old_ring(int32_t old) {
 #endif
 }
 void pion_aio_test_small_ring(int32_t room) { /* of the threads with tasks; 0: as ever */
+  pion_aio_test_rings_back();
 #ifdef __linux__
   atomic_store(&g_small_ring, room);
 #else

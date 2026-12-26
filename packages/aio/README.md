@@ -292,8 +292,10 @@ its waiting, on macOS (since 0.11.0) a kqueue. Every task has a stack of its own
 own `Channel`, `Mutex`, `scope` and `sleep_ms`. `Auto` never takes it, and it may change or go. What to know before you
 try it:
 
-- **Use 0.9.2 or later.** Up to 0.9.1 a task that waited for a `Channel` with `recv_timeout` could run twice, and the program's
-  memory was damaged, when another thread sent to it just as some 255 operations of its thread had not gone to the system yet.
+- **Use 0.12.0 or later.** Up to 0.11.0 every group, `Batch` and `Io` opened a ring of its own, which Linux frees only a while
+  after it is closed, with no program charged for it: one thread that opened a group after the other without a pause took 0.8 to
+  5 GB of the machine's memory within two seconds. Up to 0.9.1 a task that waited for a `Channel` with `recv_timeout` could run twice,
+  and the program's memory was damaged, when another thread sent to it just as some 255 operations of its thread had not gone to the system yet.
 - **By itself it uses one core**: every task runs on the thread that opened its group. `open(.., cores=4)` lets it use up to
   four, `cores=0` as many as the process may use, by its affinity and by the limit of its container (`cpu.max`; on macOS all the machine has), and the
   program stays the same. The threads come when there is work for them and stay until `shutdown`. It is worth it for thousands
@@ -434,6 +436,9 @@ Small tasks that never wait, all of one `io.all` in a group that is open already
 | 4 | 12 µs | 6.8 | 48.2 | 43.1 | 47.5 |
 | 16 | 12 µs | 7.0 | 192 | 152 | 139 |
 | 16 | 12 µs | 6.8 | 192 | 151 | 138 |
+
+A group of its own around such a call adds 0.5 to 2 µs (up to 0.11.0 26 to 96 µs each time). The first one of a thread takes some 110 to
+200 µs, and so does one after a second or two without any, since it opens a ring.
 
 So more cores are worth it from some 10 to 20 µs in each task and several of them, or with many connections. A single
 task that is waited for at once, as here, begins on the thread that waits, without waking another one. One that you `start`
@@ -733,6 +738,10 @@ What only `Fibers` has is [above](#fibers-an-experiment).
   `Invalid`. A `Bytes` of your own may lie anywhere; one that does not lie on a multiple of 4096 is copied, in pieces of up to 1 MiB. The buffers
   of a batch always lie right, from 512 bytes up (whatever `buf_size` is).
 - A task that waits holds one `eventfd` (none with `Fibers`; on macOS a kqueue, on Windows an event), so count two descriptors for each connection that has a task. On macOS a listener has a second descriptor too.
+- With io_uring a thread keeps the ring of a `Batch` that was closed for its next one, and with `Fibers` that of a group: two
+  descriptors each. They go when nobody took them for a second or two (at most 256 in a second), when the thread ends, with the last
+  `Io`, and at once when this library gets no descriptor or no memory for something else. At most 64 stay, more only while hundreds
+  are closed within a second.
 - When io_uring itself fails under a batch, `wait` gives what had finished, then that error every time: close the batch
   and open another.
 

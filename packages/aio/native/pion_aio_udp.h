@@ -135,6 +135,7 @@ static int udp_socket(io_t *io, const struct sockaddr *a, socklen_t len) {
 #else
   (void)io;
   int no = 0, fd = socket(a->sa_family, SOCK_DGRAM, 0);
+  if (fd < 0 && rings_give_way(errno)) fd = socket(a->sa_family, SOCK_DGRAM, 0);
   if (fd < 0) return -errno;
 #ifdef __APPLE__
   int all = 65535; /* the room to send is also the longest datagram, and that is 9216 there */

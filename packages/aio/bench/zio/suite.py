@@ -7,7 +7,7 @@ TREE is what build.sh makes: bench.py and the programs where it looks for them, 
 measured (rows NAME-st and NAME-mt) and `zio/NAME/` for each further zio. A cell that needs more than SLOW ms is run
 three times only, and says so by its number of results.
 """
-import argparse, importlib.util, json, os, re, subprocess, sys, time
+import argparse, importlib.util, json, os, re, shlex, subprocess, sys, time
 
 SLOW = 3000
 LIMIT = 60
@@ -55,7 +55,7 @@ for n in names("pion"):
         os.makedirs(f"{p}/here", exist_ok=True)
         for prog in ("sleep", "queue_ping_pong", "worker_pool", "tcp_server"):
             with open(f"{p}/here/{prog}", "w") as f:
-                f.write(f'#!/bin/sh\nexec {lib}/ld-linux-x86-64.so.2 --library-path {lib} {p}/{prog} "$@"\n')
+                f.write("#!/bin/sh\nexec " + shlex.join([f"{lib}/ld-linux-x86-64.so.2", "--library-path", lib, f"{p}/{prog}"]) + ' "$@"\n')
             os.chmod(f"{p}/here/{prog}", 0o755)
         p += "/here"
     for prog, engines in (("sleep", bench._SLEEP_ENGINES), ("queue_ping_pong", bench._PING_PONG_ENGINES),

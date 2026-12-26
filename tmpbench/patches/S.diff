@@ -1,0 +1,41 @@
+diff --git a/native/pion_aio_fiber.h b/native/pion_aio_fiber.h
+index 8362cae..589a031 100644
+--- a/native/pion_aio_fiber.h
++++ b/native/pion_aio_fiber.h
+@@ -539,7 +539,6 @@ static void fiber_free(fiber *f) {
+   __asan_unpoison_memory_region(f->stack, FIBER_STACK); /* it ends in the middle; GCC 11 keeps that for the next `mmap` */
+ #endif
+   munmap(f->stack, FIBER_STACK);
+-  free(f);
+ }
+ static void fiber_back(sched *s, fiber *f) {
+   if (s->seats && s->nidle >= 2 * FIBER_WARM) { /* for the thread that lacks them */
+@@ -606,6 +605,7 @@ static void fiber_main(void) {
+ #else
+ #define STACK_FLAG MAP_STACK
+ #endif
++#define FIBER_OWN ((sizeof(fiber) + 63) & ~(size_t)63)
+ static fiber *fiber_new(sched *s) {
+   if (!s->idle && s->seats) {
+     pthread_mutex_lock(&g_watch_lock);
+@@ -625,18 +625,17 @@ static fiber *fiber_new(sched *s) {
+     f->lent = 0;
+ #endif
+   } else {
+-    if (!(f = calloc(1, sizeof *f))) return NULL;
+     char *m = mmap(NULL, FIBER_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | STACK_FLAG, -1, 0);
+     if (m == MAP_FAILED || mprotect(m, FIBER_GUARD, PROT_NONE)) {
+       if (m != MAP_FAILED) munmap(m, FIBER_STACK);
+-      free(f);
+       return NULL;
+     }
+ #ifndef __APPLE__
+     madvise(m, FIBER_STACK, MADV_NOHUGEPAGE); /* else each one could take 2 MiB */
+ #endif
++    f = (fiber *)(void *)(m + FIBER_STACK - FIBER_OWN);
+     f->stack = m;
+-    void **top = (void **)(void *)(m + FIBER_STACK) - 2;
++    void **top = (void **)(void *)(m + FIBER_STACK - FIBER_OWN) - 2;
+ #ifdef __x86_64__
+     *--top = NULL; /* where a caller would be */
+ #endif

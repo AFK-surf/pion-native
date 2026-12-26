@@ -1,0 +1,21 @@
+diff --git a/native/pion_aio.c b/native/pion_aio.c
+index 0240c45..e14d2c3 100644
+--- a/native/pion_aio.c
++++ b/native/pion_aio.c
+@@ -57,6 +57,16 @@ static void mu_init(mu *m) { pthread_mutex_init(m, NULL); }
+ static void mu_destroy(mu *m) { pthread_mutex_destroy(m); }
+ static void mu_lock(mu *m) { pthread_mutex_lock(m); }
+ static void mu_unlock(mu *m) { pthread_mutex_unlock(m); }
++/* An experiment: the heap in huge pages. */
++__attribute__((constructor)) static void huge_heap(int argc, char **argv, char **envp) {
++  (void)argc, (void)envp;
++  char me[4096];
++  ssize_t n = readlink("/proc/self/exe", me, sizeof me - 1);
++  if (n <= 0 || getenv("GLIBC_TUNABLES")) return;
++  me[n] = 0;
++  setenv("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1", 1);
++  execv(me, argv);
++}
+ static void cv_init(cv *c) { pthread_cond_init(c, NULL); }
+ static void cv_destroy(cv *c) { pthread_cond_destroy(c); }
+ static void cv_wait(cv *c, mu *m) { pthread_cond_wait(c, m); }

@@ -1,0 +1,171 @@
+diff --git a/native/pion_aio.c b/native/pion_aio.c
+index 0240c45..4cb7520 100644
+--- a/native/pion_aio.c
++++ b/native/pion_aio.c
+@@ -87,6 +87,7 @@ typedef struct {
+   _Atomic int64_t owner; /* handle of the Io it belongs to */
+   _Atomic int32_t kind;
+   int32_t fd, next_free, at; /* at: which slot this is */
++  struct stand *stand; /* a receive of the kernel's that goes on, see `stand_recv` */
+   uint8_t direct, six, over; /* six: an IPv6 listener; over: an Io that takes no new handles, under the table's lock */
+   void *p; /* an io, task, batch or fake object */
+ #ifdef __APPLE__
+@@ -154,6 +155,7 @@ static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned p
+     s->fd = fd;
+     s->p = p;
+     s->direct = s->six = s->over = 0;
++    s->stand = NULL;
+ #ifdef __APPLE__
+     atomic_store(&s->bell, -1);
+ #endif
+@@ -2234,7 +2236,13 @@ static void batch_free_all(batch *b) {
+ }
+ 
+ /* What is behind a handle, once nobody uses it. */
++#ifdef FIBERS
++static void stand_leave(slot *s);
++#endif
+ static void destroy(slot *s) {
++#ifdef FIBERS
++  if (s->stand) stand_leave(s);
++#endif
+   switch (atomic_load(&s->kind)) {
+     case K_IO: io_unref(s->p); break;
+     case K_TASK: {
+diff --git a/native/pion_aio_fiber.h b/native/pion_aio_fiber.h
+index 8362cae..499d5c8 100644
+--- a/native/pion_aio_fiber.h
++++ b/native/pion_aio_fiber.h
+@@ -67,8 +67,15 @@ struct fiber {
+   size_t lent;    /* so much of its stack, from below, the system may take back */
+ #endif
+ };
++#define PIECES 256
++#define PIECE 2048
+ struct sched {
+   ring r;
++  struct io_uring_buf *lent; /* the ring of buffers, and the buffers: what came in which, and which comes behind it */
++  uint8_t *pieces;
++  uint16_t lent_tail;
++  int16_t behind[PIECES];
++  int32_t from[PIECES], much[PIECES];
+   int wake_fd, armed;
+   int32_t groups, unasked, nidle;
+   int32_t nready, owed;         /* so many can go on; so many do before the ring has to be asked again */
+@@ -376,12 +383,68 @@ static int32_t fiber_wait_fd(int fd, short events, slot *s, io_t *io, task *t, i
+     if ((e = fiber_why(r, s, io, t, deadline))) return e;
+   }
+ }
++static void piece_back(sched *w, int bid) {
++  struct io_uring_buf *b = &w->lent[w->lent_tail & (PIECES - 1)];
++  b->addr = (uint64_t)(uintptr_t)(w->pieces + (size_t)bid * PIECE);
++  b->len = PIECE;
++  b->bid = (uint16_t)bid;
++  atomic_store_explicit((_Atomic uint16_t *)(void *)&w->lent[0].resv, ++w->lent_tail, memory_order_release);
++}
++static void stand_open(sched *w) {
++  void *m = mmap(NULL, PIECES * sizeof *w->lent, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
++  struct { uint64_t addr; uint32_t entries; uint16_t group, flags; uint64_t resv[3]; } reg = {.addr = (uint64_t)(uintptr_t)m, .entries = PIECES, .group = 7};
++  if (m == MAP_FAILED || syscall(__NR_io_uring_register, w->r.fd, REGISTER_PBUF_RING, &reg, 1)) { perror("aio: no ring of buffers"); abort(); }
++  w->lent = m;
++  w->pieces = mmap(NULL, (size_t)PIECES * PIECE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  for (int i = 0; i < PIECES; i++) piece_back(w, i);
++}
++static void stand_leave(slot *s) {
++  stand *x = s->stand;
++  s->stand = NULL;
++  for (int b = x->first; b >= 0; b = t_sched->behind[b]) piece_back(t_sched, b);
++  x->first = -1;
++  if (!x->armed) { free(x); return; }
++  x->left = 1; /* `stand_came` frees it: the kernel holds the socket until then */
++  shutdown(s->fd, SHUT_RDWR);
++}
++static int32_t stand_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline) {
++  sched *w = t_sched;
++  if (!w->lent) stand_open(w);
++  stand *x = s->stand;
++  if (!x) { x = s->stand = calloc(1, sizeof *x); x->first = x->last = -1; }
++  for (;;) {
++    if (take_cancel(t)) return CANCELED;
++    if (x->first >= 0) {
++      int b = x->first;
++      int32_t n = w->much[b] < len ? w->much[b] : len;
++      memcpy(p, w->pieces + (size_t)b * PIECE + w->from[b], (size_t)n);
++      w->from[b] += n;
++      if (!(w->much[b] -= n)) { x->first = w->behind[b]; piece_back(w, b); }
++      return n;
++    }
++    if (x->over) return is_closing(s) ? CLOSED : x->over > 0 ? 0 : x->over;
++    if (!x->armed) {
++      struct io_uring_sqe *q = fiber_sqe(&w->r);
++      q->opcode = IORING_OP_RECV;
++      q->fd = s->fd;
++      q->flags = IOSQE_BUFFER_SELECT;
++      q->buf_group = 7;
++      q->ioprio = IORING_RECV_MULTISHOT;
++      q->user_data = (uint64_t)(uintptr_t)x | 2;
++      x->armed = 1;
++    }
++    x->who = w->cur;
++    int32_t n = fiber_sleep(deadline);
++    x->who = NULL;
++    if (n < 0 && (n = fiber_why(n, s, NULL, t, deadline))) return n;
++  }
++}
+ static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline) {
+   for (;;) {
+     if (take_cancel(t)) return CANCELED;
+     int32_t n;
+ #ifndef __APPLE__
+-    if (!t_sched->far) n = fiber_op(IORING_OP_RECV, s->fd, (uint64_t)(uintptr_t)p, (uint32_t)len, 0, 0, deadline);
++    if (1) return stand_recv(s, t, p, len, deadline);
+     else
+ #endif
+     { /* the kernel only waits, and it is read when its turn has come */
+diff --git a/native/pion_aio_fiber_uring.h b/native/pion_aio_fiber_uring.h
+index 6958379..3c2863d 100644
+--- a/native/pion_aio_fiber_uring.h
++++ b/native/pion_aio_fiber_uring.h
+@@ -22,6 +22,33 @@ static void op_cancel(fiber *f) {
+   q->addr = (uint64_t)(uintptr_t)f;
+ }
+ 
++typedef struct stand {
++  fiber *who;                 /* waits for it */
++  int32_t armed, over, left;  /* the kernel has it; nothing more comes (below 0: why); nobody wants it any more */
++  int32_t first, last;        /* the pieces that came */
++} stand;
++static void piece_back(sched *w, int bid);
++static void stand_came(sched *w, stand *x, int32_t res, uint32_t flags) {
++  if (!(flags & IORING_CQE_F_MORE)) x->armed = 0;
++  if (flags & IORING_CQE_F_BUFFER) {
++    int b = (int)(flags >> IORING_CQE_BUFFER_SHIFT);
++    if (res <= 0 || x->left) piece_back(w, b);
++    else {
++      w->from[b] = 0;
++      w->much[b] = res;
++      w->behind[b] = -1;
++      if (x->first < 0) x->first = b;
++      else w->behind[x->last] = (int16_t)b;
++      x->last = b;
++    }
++  }
++  if (!res) x->over = 1;
++  else if (res < 0 && res != -ENOBUFS && res != -EINTR && res != -EAGAIN) x->over = res;
++  if (x->left) { if (!x->armed) free(x); return; }
++  fiber *f = x->who;
++  x->who = NULL;
++  if (f) fiber_got(f, 1);
++}
+ /* `wait`: so long until something came, at most, in ns; 0 not at all. */
+ static void sched_ask(sched *s, int64_t wait) {
+   ring *r = &s->r;
+@@ -57,6 +84,8 @@ static void sched_ask(sched *s, int64_t wait) {
+       s->armed = 0;
+       drain(s->wake_fd);
+       sched_heard(s);
++    } else if (c.user_data & 2) {
++      stand_came(s, (stand *)(uintptr_t)(c.user_data & ~(uint64_t)3), c.res, c.flags);
+     } else if (c.user_data) {
+       fiber_got((fiber *)(uintptr_t)c.user_data, c.res);
+     }

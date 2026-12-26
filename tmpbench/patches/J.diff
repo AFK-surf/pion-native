@@ -1,0 +1,16 @@
+diff --git a/native/pion_aio_fiber.h b/native/pion_aio_fiber.h
+index 8362cae..6534331 100644
+--- a/native/pion_aio_fiber.h
++++ b/native/pion_aio_fiber.h
+@@ -91,9 +91,9 @@ struct sched {
+   int64_t switches, enters;
+ };
+ #ifndef FIBER_ROOM
+-#define FIBER_ROOM ((size_t)8 << 20) /* as a thread's: only what was used takes memory */
++#define FIBER_ROOM ((size_t)48 << 10)
+ #endif
+-#define FIBER_GUARD ((size_t)1 << 20) /* below it, and wide, since a big frame may step over a narrow one */
++#define FIBER_GUARD ((size_t)16 << 10)
+ #define FIBER_STACK (FIBER_GUARD + FIBER_ROOM)
+ #define FIBER_WARM 64  /* so many idle stacks keep their memory */
+ #define ONLY_TIME 2

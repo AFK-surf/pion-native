@@ -1,0 +1,16 @@
+diff --git a/native/pion_aio_fiber.h b/native/pion_aio_fiber.h
+index 8362cae..ac3c1a0 100644
+--- a/native/pion_aio_fiber.h
++++ b/native/pion_aio_fiber.h
+@@ -262,6 +262,11 @@ static PLAIN void fiber_next(sched *s, int over) {
+   f->queued = 0;
+   s->nready--;
+   if (s->owed > 0) s->owed--;
++  if (f->next) {
++    const char *top = f->next->at.sp;
++    for (int i = 0; i < 12; i++) __builtin_prefetch(top + 64 * i);
++    if (f->next->next) __builtin_prefetch(&f->next->next->at);
++  }
+   fiber_go(s, f, over);
+ }
+ static void fiber_park(sched *s) { fiber_next(s, 0); }

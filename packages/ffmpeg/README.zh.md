@@ -536,6 +536,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - 在 `ReadOptions` 里写 `hdr: ffmpeg::Hdr::Keep`，得到的是原样存储的颜色，和 0.5.0 之前的所有版本一样，适合自己做转换的程序。`StreamInfo.hdr` 说明源文件是不是 HDR。
   - 读 Dolby Vision 时不使用它自己的附加数据，所以 profile 5（它不带给其他播放器看的画面）颜色是错的；HDR10+ 当作 HDR10 读。
   - 这个转换在解码之外还要花时间（1920 x 1080 的一张，单核约 15 到 40 毫秒）。它在缩放之后进行，所以不需要大图时就要小一点的尺寸。
+  - 不需要转换 HDR 时，3840 x 2160、每色 8 位的一张，连解码在内的处理器时间和 `ffmpeg -vf format=rgba` 差不多：在六台 Linux 机器上最多多 6 %。Windows 上这个大小的每张还要多花 4 到 11 毫秒，用在新内存上。
   - `ReadOptions.upright`（以及 `picture_at` 的 `upright=true`）给出播放器里看到的样子：按录制时写明的方向旋转、镜像，并把像素变成正方形（把偏短的一边拉长；如果会超过上限，就缩短另一边）。这时 `Reader::info` 给出的也是处理后的尺寸，`rotation` 为 0。照片的方向写在 EXIF 数据里，也会照办，但 `info` 事先不知道。它默认关闭：如果程序自己会按 `StreamInfo.rotation` 旋转，再打开就会转两次。旋转角度不是 90 度的倍数时，画面保持原样，`rotation` 会写明角度。
 - **更细的颜色，以及输出 HDR**：`pixels: ffmpeg::Pixels::Rgba16` 表示每个通道 16 位（每个像素 8 字节）。`ReadOptions`、`VideoConfig`、`video_input` 和 `Filter::open` 里要各自设置，而且全程都要选它：如果一步是 8 位、下一步是 16 位，FFmpeg 的滤镜在转换时会有误差，最多相当于 8 位的一到两级。
   - 编码器能写 10 位时就会写 10 位。能播放 10 位 H.264 的播放器很少，所以用 H.264 时请写明 `pixel_format: "yuv420p"`。

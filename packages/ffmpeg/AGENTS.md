@@ -109,6 +109,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - It makes RGBA of 8 bits out of what `rgba_can` says; swscale does the rest, and scales first where the size changes, into 4:4:4 of 16 bits.
 - The loops are written once, at the end of the file, for vectors that the file names before it includes itself: plain C, SSE2, AVX2 (picked at run time by `__builtin_cpu_supports`, never `ifunc`) and NEON. All give the same bytes (`test_rgba_exact`), since sums are exact in 32 bits and each pass rounds once.
 - They write only into the caller's rows, no byte behind them: `Reader` hands over the memory of a `Bytes`. A picture on its way there is a `late_t`, which holds all it needs, since another thread may read on or close meanwhile (`test_rgba_late`). Its converter is lent, and goes back only to its own reader (`owner`) and only if that has asked for no other since (`rgba_made`), not even one it did not get (`test_rgba_late_change`).
+- The memory of a picture is the caller's alone: `Reader` never keeps a reference to one it gave out, or `take_imm` would copy it and a count be changed by two threads. Above 16 MiB, where the runtime does not keep blocks, `ask_for_large_pages` makes new memory cheap on Linux.
 
 ## FFmpeg picture subtitles (`packages/ffmpeg/native/pion_ffmpeg_subs.h`)
 

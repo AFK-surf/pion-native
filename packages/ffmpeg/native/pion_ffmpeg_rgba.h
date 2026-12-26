@@ -24,6 +24,11 @@
 
 #include <libavutil/intreadwrite.h>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 typedef struct {
     void (*fetch8)(const uint8_t *from, int16_t *to, int n);
     void (*fetch8_pairs)(const uint8_t *from, int16_t *u, int16_t *v, int n);
@@ -55,6 +60,39 @@ typedef struct {
 // 160 / 256 of it between rows.
 static const int16_t RGBA_ALONG[4] = {-2765, 28570, 7885, -922}, RGBA_LOWER[4] = {-1728, 17856, 4928, -576},
                      RGBA_UPPER[4] = {-576, 4928, 17856, -1728}, RGBA_AS_IT_IS[4] = {20480, 0, 0, 0};
+
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+// Pion's runtime keeps blocks of up to 16 MiB for the next one of that size; a larger one is new for every picture.
+#define RGBA_KEPT ((size_t)16 << 20)
+
+// The whole pages of `page` bytes within the `len` bytes at `*at`: their length, and `*at` moves to the first.
+static inline size_t whole_pages(uintptr_t *at, size_t len, size_t page) {
+    size_t skip = (size_t)(0 - *at) & (page - 1);
+    if (len < skip) {
+        return 0;
+    }
+    *at += skip;
+    return (len - skip) & ~(page - 1);
+}
+
+// Linux gives new memory in pages of 4 KiB, each when it is first written to: over 8000 times for a picture in 4K, which
+// costs more than to decode it. Pages of 2 MiB are only a wish: where there are none, all is as without it.
+static inline void ask_for_large_pages(uint8_t *to, size_t len) {
+    if (len <= RGBA_KEPT) {
+        return;
+    }
+    long page = sysconf(_SC_PAGESIZE);
+    uintptr_t at = (uintptr_t)to;
+    if (page > 0 && (len = whole_pages(&at, len, (size_t)page)) != 0) {
+        (void)madvise((void *)at, len, MADV_HUGEPAGE);
+    }
+}
+#else
+static inline void ask_for_large_pages(uint8_t *to, size_t len) {
+    (void)to;
+    (void)len;
+}
+#endif
 
 #define RGBA_LOOPS
 #define RGBA_JOIN2(a, b) a##b

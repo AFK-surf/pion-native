@@ -418,6 +418,58 @@ static void test_rgba_late_change(void) {
 static void test_rgba_late_change(void) { printf("skipped: rgba late change, needs PION_FFMPEG_TESTING\n"); }
 #endif
 
+// The wish for large pages is for whole pages of the picture's own memory, and only for a picture whose memory is new.
+static void test_rgba_pages(void) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    for (int at = 0; at < 3 * 64; at++) {
+        for (int len = 0; len < 5 * 64; len++) {
+            uintptr_t from = (uintptr_t)(1024 + at);
+            size_t n = whole_pages(&from, (size_t)len, 64);
+            CHECK(n % 64 == 0);
+            if (n == 0) {
+                CHECK(((1024 + at + 63) & ~63) + 64 > 1024 + at + len); // the first whole page does not fit
+                continue;
+            }
+            CHECK(from % 64 == 0 && from >= (uintptr_t)(1024 + at) && from + n <= (uintptr_t)(1024 + at + len));
+            CHECK(from - (uintptr_t)(1024 + at) < 64 && (uintptr_t)(1024 + at + len) - (from + n) < 64);
+        }
+    }
+    // What the system then says of the memory around it.
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE), all = (size_t)64 << 20;
+    uint8_t *memory = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(memory != MAP_FAILED);
+    const int is_known = madvise(memory, page, MADV_HUGEPAGE) == 0; // a kernel may be built without
+    CHECK(munmap(memory, page) == 0);
+    memory = mmap(NULL, all, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(memory != MAP_FAILED);
+    const uintptr_t from = (uintptr_t)memory + page * 5 + 16, end = from + RGBA_KEPT + page * 3;
+    ask_for_large_pages(memory + ((size_t)48 << 20), RGBA_KEPT);
+    ask_for_large_pages((uint8_t *)from, end - from);
+    FILE *f = fopen("/proc/self/smaps", "r");
+    CHECK(f != NULL);
+    char line[4096], *p;
+    uintptr_t a = 0, b = 0;
+    size_t wished = 0;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        uintptr_t x = (uintptr_t)strtoull(line, &p, 16);
+        if (*p == '-') {
+            a = x;
+            b = (uintptr_t)strtoull(p + 1, NULL, 16);
+        } else if (strncmp(line, "VmFlags:", 8) == 0 && strstr(line, " hg") != NULL && b > (uintptr_t)memory &&
+                   a < (uintptr_t)memory + all) {
+            CHECK(a >= from && b <= end);
+            wished += b - a;
+        }
+    }
+    CHECK(fclose(f) == 0);
+    CHECK(munmap(memory, all) == 0);
+    EQ(wished, is_known ? RGBA_KEPT + page * 2 : 0); // all whole pages of it
+    printf("ok rgba pages%s\n", is_known ? "" : " (this system has no large ones)");
+#else
+    printf("ok rgba pages (Linux only)\n");
+#endif
+}
+
 // A picture that is made RGBA later, in the caller's memory, is the same one, whatever happens to the reader meanwhile.
 static void test_rgba_late(void) {
     char path[512];

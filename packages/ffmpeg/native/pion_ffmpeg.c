@@ -4938,6 +4938,7 @@ int32_t pion_ffmpeg_reader_picture(int64_t h, uint8_t *picture, uint8_t *to, int
     }
     int rc = PION_FFMPEG_E_BAD_ARG;
     if (to != NULL && len == (int64_t)l->rgba->w * l->rgba->h * 4) {
+        ask_for_large_pages(to, (size_t)len);
         rc = rgba_convert(l->rgba, (const uint8_t *const *)l->frame->data, l->frame->linesize, l->frame->height, to);
     }
     av_frame_free(&l->frame); // the decoder may use its memory again

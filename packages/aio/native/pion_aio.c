@@ -3168,7 +3168,7 @@ static unsigned __stdcall worker_main(void *w) { worker_run(w); return 0; }
 #else
 static void *worker_main(void *w) { worker_run(w); return NULL; }
 #endif
-static int64_t task_start(int64_t h, void *run, const void *cell, void *place, int32_t waits, void **take) {
+int64_t pion_aio_task_start(int64_t h, void *run, void *closure, void *place, int32_t waits) {
   void **places = place;
   task *t;
 #ifdef FIBERS
@@ -3182,14 +3182,11 @@ static int64_t task_start(int64_t h, void *run, const void *cell, void *place, i
       t->made = places + 1;
     }
     /* From here the task cannot fail to start. It needs one reference through its last step. */
-    void *closure = *(void *const *)cell;
-    if (take) *take = NULL;
-    else pion_rc_inc(closure);
+    pion_rc_inc(closure);
     fiber_start(f, run, closure, waits);
     return r;
   }
 #endif
-  (void)take;
   (void)waits;
   int64_t r = task_new(h, NULL, 1, &t);
   if (r < 0) return r;
@@ -3202,7 +3199,7 @@ static int64_t task_start(int64_t h, void *run, const void *cell, void *place, i
   if (w) {
     w->task = r;
     w->run = (void (*)(void *))(uintptr_t)run;
-    w->closure = *(void *const *)cell;
+    w->closure = closure;
     pion_enter_mt();
     pion_rc_freeze(w->closure); /* the counts of what it holds are now for all threads */
     pion_rc_inc(w->closure);
@@ -3234,11 +3231,8 @@ static int64_t task_start(int64_t h, void *run, const void *cell, void *place, i
   task_over(t, 0); /* takes this pin */
   return e;
 }
-int64_t pion_aio_task_start(int64_t h, void *run, const void *cell, void *place, int32_t waits) {
-  return task_start(h, run, cell, place, waits, NULL);
-}
-int32_t pion_aio_start(int64_t h, void *run, void *cell) {
-  int64_t r = task_start(h, run, cell, NULL, 0, cell);
+int32_t pion_aio_start(int64_t h, void *run, void *closure) {
+  int64_t r = pion_aio_task_start(h, run, closure, NULL, 0);
   return r < 0 ? (int32_t)r : 0;
 }
 void pion_aio_task_cancel(int64_t h) {

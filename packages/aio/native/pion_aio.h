@@ -1,5 +1,5 @@
 /* Bridge of the Pion package `aio`: one IO interface over io_uring, epoll or kqueue with a thread pool, IOCP,
- * threads, a single thread, and a scripted fake. Everything crosses as integers and (pointer, length) pairs;
+ * threads, a single thread, and a scripted fake. Buffers cross as (pointer, length) pairs;
  * handles are generation-checked, so a stale or invented one is refused, never followed. */
 #ifndef PION_AIO_H
 #define PION_AIO_H
@@ -45,14 +45,13 @@ void pion_aio_group_exit(void);
 int32_t pion_aio_group_cancel(int64_t io);
 /* `run(closure)`, where `cell` holds the closure, on another thread when others have to go on on this one. */
 void pion_aio_blocking(void *run, const void *cell);
-/* One more task in the innermost group of this thread: runs `run(closure)` beside it, where `cell` holds the closure, and
- * then `pion_aio_task_end`. Its handle, or an error: then it did not run. `waits`: the caller does nothing before it waits
- * for the task. `place`: NULL, or two places, kept by the closure. The first one gets the `Future` (see `future`), and in
- * the second one the closure leaves another, which that one then holds. */
-int64_t pion_aio_task_start(int64_t io, void *run, const void *cell, void *place, int32_t waits);
-/* As above, without a Future. Returns 0 or an error. Only a fiber that started takes the reference in cell and
- * clears the cell. A thread borrows it as above. On error, nothing ran and the caller still owns the reference. */
-int32_t pion_aio_start(int64_t io, void *run, void *cell);
+/* One more task in the innermost group of this thread. It keeps its own reference to the borrowed closure through
+ * `run(closure)` and `pion_aio_task_end`. Its handle, or an error: then nothing ran and no reference was kept.
+ * `waits`: the caller does nothing before it waits for the task. `place`: NULL, or two places, kept by the closure.
+ * The first one gets the `Future` (see `future`), and in the second one the closure leaves another, which that one then holds. */
+int64_t pion_aio_task_start(int64_t io, void *run, void *closure, void *place, int32_t waits);
+/* As above, without a Future. Returns 0 or an error. */
+int32_t pion_aio_start(int64_t io, void *run, void *closure);
 /* 1: the task that calls stays at its thread, until it called with -1 as often. */
 void pion_aio_stay(int32_t more);
 void pion_aio_task_begin(int64_t task);

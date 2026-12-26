@@ -1,0 +1,2 @@
+| When `Io::start`, `Io::concurrent`, `Io::async` or `Io::all` started a task, it put the closure in an array to pass it to C | C borrows the closure directly. Each task saves one array | Build with [Pion `1a85c58f`](https://github.com/AFK-surf/pion/commit/1a85c58f0e4467963332ba776cddb6c969f8e3f6) or later. The calls stay the same |
+| `Io::start`、`Io::concurrent`、`Io::async` 或 `Io::all` 启动任务时，先把闭包装进数组再传给 C | C 直接借用闭包，每个任务少建一个数组 | 用 [Pion `1a85c58f`](https://github.com/AFK-surf/pion/commit/1a85c58f0e4467963332ba776cddb6c969f8e3f6) 或更新的版本编译，调用方式不变 |

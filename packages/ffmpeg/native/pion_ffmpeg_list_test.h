@@ -111,15 +111,17 @@ static void test_list_caps(void) {
     if (av_guess_format("fifo", NULL, NULL) != NULL) {
         char path[512];
         int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {0};
+        cfg[PION_FFMPEG_WCFG_VIDEO] = 1;
         cfg[PION_FFMPEG_WCFG_WIDTH] = 64;
         cfg[PION_FFMPEG_WCFG_HEIGHT] = 64;
         cfg[PION_FFMPEG_WCFG_FPS_NUM] = 25;
         cfg[PION_FFMPEG_WCFG_FPS_DEN] = 1;
         cfg[PION_FFMPEG_WCFG_THREADS] = 1;
-        const char names[] = "fifo\0\0mpeg4\0\0";
-        const char *p = at(path, "list_fifo.mp4");
-        int64_t w = pion_ffmpeg_writer_open(p, (int64_t)strlen(p), names, (int64_t)(sizeof(names) - 1u), cfg, NULL, 0,
-                                            NULL, NULL, 0);
+        int64_t ctrl = writer(at(path, "list_ctrl.mkv"), NAMES("matroska\0\0mpeg4\0\0"), cfg);
+        CHECK(ctrl > 0);
+        EQ(pion_ffmpeg_writer_close(ctrl), 0);
+        remove(path);
+        int64_t w = writer(at(path, "list_fifo.mp4"), NAMES("fifo\0\0mpeg4\0\0"), cfg);
         CHECK(w == PION_FFMPEG_E_BAD_ARG);
     }
     pion_ffmpeg_free(buf);
@@ -146,9 +148,6 @@ static void test_list_caps(void) {
         int64_t fh = graph1(f->name);
         CHECK(fh == PION_FFMPEG_E_FILTER_REFUSED);
         checked_unlisted++;
-        if (checked_unlisted >= 5) {
-            break;
-        }
     }
     CHECK(checked_unlisted > 0);
     pion_ffmpeg_free(buf);

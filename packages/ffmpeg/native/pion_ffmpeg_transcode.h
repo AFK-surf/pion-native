@@ -2047,6 +2047,12 @@ static int32_t begin_output(tc_output_t *o) {
         o->header = 1;
         return 0;
     }
+    if (o->extras != NULL && o->extras->tags != NULL) {
+        int32_t tst = tags_put(w->fmt, o->extras->tags);
+        if (tst != 0) {
+            return tst;
+        }
+    }
     if (w->outlet != NULL) {
         rc = outlet_pb(w->outlet, w->fmt, video);
     } else {
@@ -2937,6 +2943,8 @@ static int32_t prepare_lane(tc_lane_t *l, const char *name, const char *options,
         rc = rc < 0 ? rc : av_dict_copy(&e->st->metadata, tags, 0);
         rc = rc < 0 ? rc : say_encoder(e->st, l->codec, (c->flags & AV_CODEC_FLAG_BITEXACT) != 0);
         e->st->disposition = from == NULL ? 0 : from->st->disposition;
+        e->st->codecpar->codec_type = l->type;
+        e->st->codecpar->codec_id = l->codec->id;
         st = rc < 0 ? status_of(rc) : 0;
     }
     return st;

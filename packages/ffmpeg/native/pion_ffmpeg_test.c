@@ -8821,6 +8821,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_subs_test.h"
 #include "pion_ffmpeg_outlet_test.h"
 #include "pion_ffmpeg_streams_test.h"
+#include "pion_ffmpeg_tag_test.h"
 #include "pion_ffmpeg_packets_test.h"
 #include "pion_ffmpeg_av1_test.h"
 #include "pion_ffmpeg_opengop_test.h"
@@ -9592,6 +9593,7 @@ static const test_t TESTS[] = {
     {test_attachments, "attachments", ONE_THREAD},
     {test_timecode, "timecode", ONE_THREAD},
     {test_streams_outlet, "streams outlet", ONE_THREAD},
+    {test_codec_tags, "codec tags", ONE_THREAD},
     {test_inspect_stream_and_programs, "inspect stream and programs", 0},
     {test_inspect_packets_and_frames, "inspect packets and frames", 0},
     {test_inspect_wide_and_sparse, "inspect wide and sparse", 0},

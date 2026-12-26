@@ -185,10 +185,10 @@
 | `-bsf` | 不重编，直接改数据包 | [`remux`](API.md#remux) 里 `bsf=[("v", "h264_metadata=level=4.2")]`；重编的流不行 | 能，比过 |
 | `-vbsf` 只有 5.1 | `-bsf:v` 的旧名字 | 同 `-bsf` | 能 |
 | `-absf` 只有 5.1 | `-bsf:a` 的旧名字 | 同 `-bsf` | 能 |
-| `-tag` | 改文件里标明编码的四个字母 | 最常见的用法 `-tag:v hvc1`（让苹果的播放器认）本来就会做 | 还不能（值得做） |
-| `-vtag` | 画面的 | 同 `-tag` | 还不能（值得做） |
-| `-atag` | 声音的 | 同 `-tag` | 还不能（值得做） |
-| `-stag` | 字幕的 | 同 `-tag` | 还不能（值得做） |
+| `-tag` | 改文件里标明编码的四个字母 | [`remux`](API.md#remux) 里 `codec_tags=[("v", "DIVX")]`，或 [`WriterConfig`](API.md#writerconfig) 的 `codec_tags` | 能，比过 |
+| `-vtag` | 画面的 | 同 `-tag` | 能 |
+| `-atag` | 声音的 | 同 `-tag` | 能 |
+| `-stag` | 字幕的 | 同 `-tag` | 能 |
 | `-muxdelay` | MPEG 流里，数据包最多提前多久到 | [`WriterConfig`](API.md#writerconfig) 里 `options: [("max_delay", "200000")]`，单位是微秒 | 原样传 |
 | `-muxpreload` | MPEG 节目流比第一帧早开始多久 | [`WriterConfig`](API.md#writerconfig) 里 `options: [("preload", "100000")]`，单位是微秒 | 原样传 |
 | `-time_base` | 文件里用什么单位记时间 | MP4 和 MOV：[`WriterConfig`](API.md#writerconfig) 里 `options: [("video_track_timescale", "90000")]`；别的格式自己定 | 能，比过 |

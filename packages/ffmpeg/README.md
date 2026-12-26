@@ -47,6 +47,7 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 | Make a film of numbered pictures | `Reader` with `input("image2", ..)`, then `Writer` |
 | Correct what a stream says of its colours, pixel shape and so on, without encoding | [`bsf` of `remux`](#changing-packets-while-copying-bsf) |
 | Say which sound or subtitles are the default, forced, a commentary and so on | [`dispositions`](#marks-attachments-and-timecode-dispositions-attachments) of `remux` and `WriterConfig` |
+| Set the four-letter codec tag of a stream (`-tag` / `-vtag` / `-atag` / `-stag`) | [`codec_tags`](#marks-attachments-and-timecode-dispositions-attachments) of `remux` and `WriterConfig`; `StreamInfo.codec_tag` |
 | Put fonts for subtitles into a Matroska file, or take them out | [`attachments`](#marks-attachments-and-timecode-dispositions-attachments) of `remux` and `WriterConfig`; `read_attachment` |
 | Read from memory, write into memory | `Reader::open_imm`, `Reader::open_bytes`; `Writer::open_memory` |
 | Have the output while it is still being encoded, to send it straight to a web page, for one | [`Writer::open_outlet`](#output-while-it-is-made-outlet-writeropen_outlet) |
@@ -724,6 +725,8 @@ for a in ffmpeg::attachments(ffmpeg::Source::File("film.mkv"))? {
   let data = ffmpeg::read_attachment(ffmpeg::Source::File("film.mkv"), a.index)? // never write to a path made of a.name
 }
 ```
+
+**Codec tags** (`codec_tags`, as FFmpeg's `-tag` / `-vtag` / `-atag` / `-stag`) set the four-character tag written in the container for matching streams (`[("v", "hvc1")]`, `[("v:0", "XVID")]`, `[("a", "mp4a")]`, or `"0"` for the container's default), across `Writer`, `Transcoder` (encoded or `"copy"`) and `Remuxer`. A tag the container does not accept for that codec fails with `COPY_CONTAINER` before the output file is created; `StreamInfo.codec_tag` reads it back.
 
 **Dispositions** are FFmpeg's word for how a file marks a stream, and are written as for its option `-disposition`: names joined by `+`; `+dub` adds one to those of the input and `-dub` takes it away; `0` is none. Which streams is said as for `bsf`, by their place in the new file (`v`, `a:1`, `s`, `2`, or `""` for all); the last rule that fits counts. Without a rule a stream keeps its own, as far as the container has a place for them. Asked for by name, one that the container does not keep is `DISPOSITION_FORMAT`, where the `ffmpeg` command drops it without a word:
 

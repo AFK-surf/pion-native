@@ -1,0 +1,43 @@
+///| Stream codec tags (-tag / -vtag / -atag / -stag) and reading a stream's codec tag (FourCC).
+
+extern "C" fn pion_ffmpeg_extras_tag(extras : Ptr, spec : Ptr, spec_len : Int64, tag : Ptr, tag_len : Int64) -> Int
+extern "C" fn pion_ffmpeg_reader_codec_tag(h : Int64, index : Int, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_inspect_codec_tag(h : Int64, index : Int, out : Ptr) -> Int64
+
+fn take_codec_tag(handle : Int64, index : Int, inspect : Bool) -> Result[String, FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = if inspect {
+    unsafe { pion_ffmpeg_inspect_codec_tag(handle, index, cell) }
+  } else {
+    unsafe { pion_ffmpeg_reader_codec_tag(handle, index, cell) }
+  }
+  let text = unsafe { ptr_read_ptr(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  if n < 0L {
+    return Err(error_from_status(n.to_int()))
+  }
+  if n == 0L || ptr_is_null(text) {
+    return Ok("")
+  }
+  let s = unsafe { cstr_to_str(text) }
+  unsafe { pion_ffmpeg_free(text) }
+  Ok(s)
+}
+
+unsafe fn push_codec_tags(extras : Ptr, codec_tags : Array[(String, String)]) -> Int {
+  let mut rc = 0
+  for rule in codec_tags {
+    let (streams, tag) = rule
+    if rc == 0 {
+      rc = unsafe { pion_ffmpeg_extras_tag(
+        extras,
+        str_data_ptr(streams),
+        streams.length().to_int64(),
+        str_data_ptr(tag),
+        tag.length().to_int64(),
+      ) }
+    }
+    let _ = streams.length() + tag.length()
+  }
+  rc
+}

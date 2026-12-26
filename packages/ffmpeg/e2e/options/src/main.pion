@@ -197,6 +197,10 @@ fn run(world : World, option : String) -> Result[Unit, ffmpeg::FfmpegError] {
     "-bsf" => {
       let _ = ffmpeg::remux("out.mp4", [ffmpeg::clip("x264.mp4")], bsf=[("v", "h264_metadata=level=4.2")])?
     }
+    // -tag: ffmpeg -i in.mp4 -c copy -tag:v DIVX out.avi
+    "-tag" => {
+      let _ = ffmpeg::remux("out.avi", [ffmpeg::clip("in.mp4")], codec_tags=[("v", "DIVX")])?
+    }
     // -r: ffmpeg -i in.mp4 -r 10 out.mp4
     "-r" => ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::video_config(fps=10)))?
     // -r before -i: ffmpeg -r 60 -i in.mp4 -an out.mp4

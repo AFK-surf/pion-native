@@ -194,7 +194,7 @@ fn give_output(h : Int64, o : Output, measures : Bool) -> Int {
     Outlet(to) => ("", to.handle)
   }
   let give = fn(a : About, h : Int64) -> Int {
-    let (extras, failed) = match extras_of(o.config.dispositions, o.config.attachments) {
+    let (extras, failed) = match extras_of(o.config.dispositions, o.config.codec_tags, o.config.attachments) {
       Ok(p) => (p, 0)
       Err(e) => (ptr_null(), e.status())
     }

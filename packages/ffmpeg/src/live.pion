@@ -41,12 +41,13 @@ pub fn Remuxer::create_outlet(
   tracks : Array[Track] = [],
   bsf : Array[(String, String)] = [],
   dispositions : Array[(String, String)] = [],
+  codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
   keep_cut : Bool = false,
 ) -> Result[Remuxer, FfmpegError] {
   let h = open_copy(CopyTo::Outlet(outlet), format, streams, false)?
-  copy_clips(h, clips, tracks, metadata, bsf, dispositions, attachments, options, keep_cut)
+  copy_clips(h, clips, tracks, metadata, bsf, dispositions, codec_tags, attachments, options, keep_cut)
 }
 
 /// Copies what an address gives, without decoding it: a camera into a file, or on into a page. `network` and the errors
@@ -69,6 +70,7 @@ pub fn Remuxer::open_url(
   metadata : Option[Metadata] = None,
   bsf : Array[(String, String)] = [],
   dispositions : Array[(String, String)] = [],
+  codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
   input : Option[Input] = None,
@@ -101,7 +103,7 @@ pub fn Remuxer::open_url(
     }
   }
   if rc == 0 {
-    rc = give_extras(h, dispositions, attachments)
+    rc = give_extras(h, dispositions, codec_tags, attachments)
   }
   begin_copy(h, rc, [])
 }

@@ -12879,4 +12879,5 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 #include "pion_ffmpeg_outlet.h"
 #include "pion_ffmpeg_live.h"
 #include "pion_ffmpeg_packets.h"
+#include "pion_ffmpeg_tag.h"
 #include "pion_ffmpeg_transcode.h"

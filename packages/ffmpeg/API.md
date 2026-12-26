@@ -901,6 +901,8 @@ pub val struct StreamInfo {
   /// A cover picture, not a video. It is never decoded by `read_frame`.
   pub attached_picture : Bool
   pub is_default : Bool
+  /// Codec tag (FourCC) written in the container (`hvc1`, `avc1`, `mp4a`, `XVID`); empty when unset.
+  pub codec_tag : String
   /// How the file marks it, by FFmpeg's names: `default`, `forced`, `hearing_impaired`, `original`, `dub`, `comment`, ...
   pub dispositions : ImmArray[String]
   /// What the file says of the stream, as `(name, value)`: `language` (`eng`), `title` and others. `tag` looks one up.
@@ -1742,6 +1744,8 @@ pub struct WriterConfig {
   pub metadata : Metadata
   /// How streams are marked, as for `Remuxer::create`: `[("a:1", "comment"), ("s", "+forced")]`.
   pub dispositions : Array[(String, String)]
+  /// Stream codec tags as FFmpeg's `-tag` / `-vtag` / `-atag` / `-stag`: `[("v", "hvc1")]`, `[("v:0", "XVID")]`, `[("a", "mp4a")]`.
+  pub codec_tags : Array[(String, String)]
   /// Files to put in, fonts for its subtitles as a rule. Matroska alone holds them (`ATTACHMENT_REFUSED`).
   pub attachments : Array[Attachment]
 }
@@ -2231,6 +2235,7 @@ pub fn Remuxer::create(
   tracks : Array[Track] = [],
   bsf : Array[(String, String)] = [],
   dispositions : Array[(String, String)] = [],
+  codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
   keep_cut : Bool = false,
@@ -2302,6 +2307,7 @@ pub fn remux(
   tracks : Array[Track] = [],
   bsf : Array[(String, String)] = [],
   dispositions : Array[(String, String)] = [],
+  codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
 ) -> Result[Array[Int64], FfmpegError]
@@ -3176,6 +3182,7 @@ pub fn remux_keep_cut(
   tracks : Array[Track] = [],
   bsf : Array[(String, String)] = [],
   dispositions : Array[(String, String)] = [],
+  codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
 ) -> Result[Remuxed, FfmpegError]
@@ -3212,6 +3219,7 @@ pub fn Remuxer::create_outlet(
   tracks : Array[Track] = [],
   bsf : Array[(String, String)] = [],
   dispositions : Array[(String, String)] = [],
+  codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
   keep_cut : Bool = false,
@@ -3233,6 +3241,7 @@ pub fn Remuxer::open_url(
   metadata : Option[Metadata] = None,
   bsf : Array[(String, String)] = [],
   dispositions : Array[(String, String)] = [],
+  codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
   input : Option[Input] = None,

@@ -47,6 +47,7 @@
 | 把一串编了号的图片做成视频 | `Reader`，配 `input("image2", ..)`，再用 `Writer` |
 | 改正视频里写错的颜色、像素形状等标记，不重新编码 | [`remux` 的 `bsf`](#复制时改数据包bsf) |
 | 说明哪条声音或字幕是默认的、强制显示的、评论音轨等等 | `remux` 和 `WriterConfig` 的 [`dispositions`](#标记附件和时间码dispositionsattachments) |
+| 指定流在容器里的四字母编码标签（`-tag` / `-vtag` / `-atag` / `-stag`） | `remux` 和 `WriterConfig` 的 [`codec_tags`](#标记附件和时间码dispositionsattachments)；`StreamInfo.codec_tag` |
 | 把字幕要用的字体放进 Matroska 文件，或者取出来 | `remux` 和 `WriterConfig` 的 [`attachments`](#标记附件和时间码dispositionsattachments)；`read_attachment` |
 | 从内存读，写进内存 | `Reader::open_imm`、`Reader::open_bytes`；`Writer::open_memory` |
 | 一边编码一边拿到数据，例如直接送给网页 | [`Writer::open_outlet`](#一边编码一边拿到数据outletwriteropen_outlet) |
@@ -763,6 +764,8 @@ for a in ffmpeg::attachments(ffmpeg::Source::File("film.mkv"))? {
   let data = ffmpeg::read_attachment(ffmpeg::Source::File("film.mkv"), a.index)? // never write to a path made of a.name
 }
 ```
+
+**编码标签**（`codec_tags`，对应命令行的 `-tag` / `-vtag` / `-atag` / `-stag`）：按流选择器指定写进容器的四字母标签（如 `[("v", "hvc1")]`、`[("v:0", "XVID")]`、`[("a", "mp4a")]`，`"0"` 表示由容器自行决定），在 `Writer`、`Transcoder`（重编码和 `"copy"` 均支持）和 `Remuxer` 上都能用。容器不接受该编码的标签时，会在创建输出文件之前报 `COPY_CONTAINER`；读回看 `StreamInfo.codec_tag`。
 
 **标记**：文件用它说明一条流的用途，FFmpeg 叫 disposition，写法和它的 `-disposition` 选项一样：几个名字用 `+` 连起来；`+dub` 在输入原有的标记上加一个，`-dub` 去掉一个；`0` 表示一个都不要。给哪些流，写法和 `bsf` 一样，按它们在新文件里的位置（`v`、`a:1`、`s`、`2`，`""` 是全部）；有几条规则都符合时，以最后一条为准。没写规则的流保留原来的标记，只要封装格式有地方放。点名要一个封装格式存不下的标记，会得到 `DISPOSITION_FORMAT`；`ffmpeg` 命令则是一声不响地丢掉：
 

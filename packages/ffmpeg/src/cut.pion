@@ -49,6 +49,7 @@ pub fn remux_keep_cut(
   tracks : Array[Track] = [],
   bsf : Array[(String, String)] = [],
   dispositions : Array[(String, String)] = [],
+  codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
 ) -> Result[Remuxed, FfmpegError] {
@@ -62,6 +63,7 @@ pub fn remux_keep_cut(
     tracks=tracks,
     bsf=bsf,
     dispositions=dispositions,
+    codec_tags=codec_tags,
     attachments=attachments,
     options=options,
     keep_cut=true,

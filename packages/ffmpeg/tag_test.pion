@@ -1,0 +1,82 @@
+// Tests for `src/tag.pion`: stream codec tags (-tag / -vtag / -atag / -stag) across Writer, Transcoder, and Remuxer.
+
+fn tag_of(path : String, stream : Int) -> String {
+  ok_or_panic(probe(path), "probe " + path).streams[stream].codec_tag
+}
+
+test "codec tags across writer, remux and transcode" {
+  let dir = tmp_dir()
+  let avi_xvid = dir + "/w_xvid.avi"
+  let avi_divx = dir + "/rm_divx.avi"
+  let avi_tc_enc = dir + "/tc_enc.avi"
+  let avi_tc_copy = dir + "/tc_copy.avi"
+  let mp4_all = dir + "/all.mp4"
+  let bad_mp4 = dir + "/bad.mp4"
+
+  // 1) Writer: video + audio + subtitles in MP4 (-vtag / -atag / -stag) and XVID in AVI.
+  let wcfg = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(64, 64, 25), encoder: "mpeg4" }),
+    audio: [AudioConfig::{ ..audio_config(48000, 1), encoder: "aac" }],
+    subtitles: [subtitles_config([cue(0L, 1000000L, "hi")])],
+    codec_tags: [("v", "mp4v"), ("a", "mp4a"), ("s", "tx3g")],
+  }
+  let w = ok_or_panic(Writer::open(mp4_all, wcfg), "writer mp4")
+  let frame = Bytes::new(64 * 64 * 4)
+  for _ in 0..<5 {
+    ok_or_panic(w.write_video(frame), "write_video")
+  }
+  let pcm = Bytes::new(48000 * 2 / 5)
+  ok_or_panic(w.write_audio(pcm, 0), "write_audio")
+  ok_or_panic(w.finish(), "finish mp4")
+  ok_or_panic(w.close(), "close mp4")
+  expect(tag_of(mp4_all, 0) == "mp4v", "mp4 video tag: " + tag_of(mp4_all, 0))
+  expect(tag_of(mp4_all, 1) == "mp4a", "mp4 audio tag: " + tag_of(mp4_all, 1))
+  expect(tag_of(mp4_all, 2) == "tx3g", "mp4 sub tag: " + tag_of(mp4_all, 2))
+
+  let avi_cfg = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(64, 64, 25), encoder: "mpeg4" }),
+    codec_tags: [("v", "XVID")],
+  }
+  let wa = ok_or_panic(Writer::open(avi_xvid, avi_cfg), "writer avi")
+  for _ in 0..<5 {
+    ok_or_panic(wa.write_video(frame), "write_video avi")
+  }
+  ok_or_panic(wa.finish(), "finish avi")
+  ok_or_panic(wa.close(), "close avi")
+  expect(tag_of(avi_xvid, 0) == "XVID", "writer avi tag: " + tag_of(avi_xvid, 0))
+
+  // 2) Remux (copy): XVID -> DIVX without re-encoding.
+  ok_or_panic(remux(avi_divx, [clip(avi_xvid)], codec_tags=[("v:0", "DIVX")]), "remux divx")
+  expect(tag_of(avi_divx, 0) == "DIVX", "remux avi tag: " + tag_of(avi_divx, 0))
+
+  // 3) Transcoder: both re-encode and encoder="copy".
+  let tc1_cfg = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(), encoder: "mpeg4" }),
+    codec_tags: [("v", "XVID")],
+  }
+  let tc1 = ok_or_panic(Transcoder::open([clip(avi_divx)], [output(avi_tc_enc, config=tc1_cfg)]), "tc encode")
+  while !ok_or_panic(tc1.step(1000), "tc1 step").done {}
+  ok_or_panic(tc1.close(), "tc1 close")
+  expect(tag_of(avi_tc_enc, 0) == "XVID", "transcode encode tag: " + tag_of(avi_tc_enc, 0))
+
+  let tc2_cfg = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(), encoder: "copy" }),
+    codec_tags: [("v", "DIVX")],
+  }
+  let tc2 = ok_or_panic(Transcoder::open([clip(avi_xvid)], [output(avi_tc_copy, config=tc2_cfg)]), "tc copy")
+  while !ok_or_panic(tc2.step(1000), "tc2 step").done {}
+  ok_or_panic(tc2.close(), "tc2 close")
+  expect(tag_of(avi_tc_copy, 0) == "DIVX", "transcode copy tag: " + tag_of(avi_tc_copy, 0))
+
+  // 4) Error cases: invalid tag, unmatched stream, container-incompatible tag.
+  expect_err(remux(bad_mp4, [clip(mp4_all)], codec_tags=[("v", "")]), FfmpegError::BadArg, "empty tag")
+  expect_err(remux(bad_mp4, [clip(mp4_all)], codec_tags=[("v", "TOOLONG")]), FfmpegError::BadArg, "too long")
+  expect_err(remux(bad_mp4, [clip(avi_xvid)], codec_tags=[("s:0", "tx3g")]), FfmpegError::NoStream, "no sub stream")
+  expect_says(remux(bad_mp4, [clip(mp4_all)], codec_tags=[("v", "BOGU")]), COPY_CONTAINER, ["BOGU"], "bad mp4 tag")
+
+  clean(dir, ["w_xvid.avi", "rm_divx.avi", "tc_enc.avi", "tc_copy.avi", "all.mp4"])
+}

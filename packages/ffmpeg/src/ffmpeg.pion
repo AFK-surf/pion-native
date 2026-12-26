@@ -528,6 +528,8 @@ pub val struct StreamInfo {
   /// A cover picture, not a video. It is never decoded by `read_frame`.
   pub attached_picture : Bool
   pub is_default : Bool
+  /// Codec tag (FourCC) written in the container (`hvc1`, `avc1`, `mp4a`, `XVID`); empty when unset.
+  pub codec_tag : String
   /// How the file marks it, by FFmpeg's names: `default`, `forced`, `hearing_impaired`, `original`, `dub`, `comment`, ...
   pub dispositions : ImmArray[String]
   /// What the file says of the stream, as `(name, value)`: `language` (`eng`), `title` and others. `tag` looks one up.
@@ -1345,6 +1347,7 @@ fn take_dispositions(handle : Int64, index : Int, inspect : Bool) -> Result[ImmA
 fn take_stream(handle : Int64, index : Int, inspect : Bool) -> Result[StreamInfo, FfmpegError] {
   let tags = take_tags(handle, index, inspect)?
   let dispositions = take_dispositions(handle, index, inspect)?
+  let codec_tag = take_codec_tag(handle, index, inspect)?
   let light = take_light(handle, index, inspect)
   let info = unsafe { ptr_alloc(120L + 2L * NAME_CAP) }
   let codec = unsafe { ptr_offset(info, 120L) }
@@ -1403,6 +1406,7 @@ fn take_stream(handle : Int64, index : Int, inspect : Bool) -> Result[StreamInfo
         channels: at(9),
         attached_picture: at(12) == 1,
         is_default: at(13) == 1,
+        codec_tag,
         dispositions,
         tags,
       },
@@ -1843,6 +1847,8 @@ pub struct WriterConfig {
   pub metadata : Metadata
   /// How streams are marked, as for `Remuxer::create`: `[("a:1", "comment"), ("s", "+forced")]`.
   pub dispositions : Array[(String, String)]
+  /// Stream codec tags as FFmpeg's `-tag` / `-vtag` / `-atag` / `-stag`: `[("v", "hvc1")]`, `[("v:0", "XVID")]`, `[("a", "mp4a")]`.
+  pub codec_tags : Array[(String, String)]
   /// Files to put in, fonts for its subtitles as a rule. Matroska alone holds them (`ATTACHMENT_REFUSED`).
   pub attachments : Array[Attachment]
 }
@@ -1859,6 +1865,7 @@ pub fn writer_config() -> WriterConfig {
     threads: 0,
     metadata: metadata(),
     dispositions: [],
+    codec_tags: [],
     attachments: [],
   }
 }
@@ -2052,7 +2059,7 @@ fn start_writer(
   let opened = with_metadata(
     config.metadata,
     fn(a : About) -> Int64 {
-      let extras = match extras_of(config.dispositions, config.attachments) {
+      let extras = match extras_of(config.dispositions, config.codec_tags, config.attachments) {
         Ok(p) => p
         Err(e) => return e.status().to_int64()
       }
@@ -2835,12 +2842,13 @@ pub fn Remuxer::create(
   tracks : Array[Track] = [],
   bsf : Array[(String, String)] = [],
   dispositions : Array[(String, String)] = [],
+  codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
   keep_cut : Bool = false,
 ) -> Result[Remuxer, FfmpegError] {
   let h = open_copy(CopyTo::File(path), format, streams, index_first)?
-  copy_clips(h, clips, tracks, metadata, bsf, dispositions, attachments, options, keep_cut)
+  copy_clips(h, clips, tracks, metadata, bsf, dispositions, codec_tags, attachments, options, keep_cut)
 }
 
 fn open_copy(to : CopyTo, format : String, streams : Streams, index_first : Bool) -> Result[Int64, FfmpegError] {
@@ -2942,6 +2950,7 @@ fn copy_clips(
   metadata : Option[Metadata],
   bsf : Array[(String, String)],
   dispositions : Array[(String, String)],
+  codec_tags : Array[(String, String)],
   attachments : Array[Attachment],
   options : Array[(String, String)],
   keep_cut : Bool,
@@ -3003,7 +3012,7 @@ fn copy_clips(
     }
   }
   if rc == 0 {
-    rc = give_extras(h, dispositions, attachments)
+    rc = give_extras(h, dispositions, codec_tags, attachments)
   }
   begin_copy(h, rc, starts)
 }
@@ -3071,6 +3080,7 @@ pub fn remux(
   tracks : Array[Track] = [],
   bsf : Array[(String, String)] = [],
   dispositions : Array[(String, String)] = [],
+  codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
 ) -> Result[Array[Int64], FfmpegError] {
@@ -3084,6 +3094,7 @@ pub fn remux(
     tracks=tracks,
     bsf=bsf,
     dispositions=dispositions,
+    codec_tags=codec_tags,
     attachments=attachments,
     options=options,
   )?

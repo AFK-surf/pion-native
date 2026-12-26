@@ -1,0 +1,17 @@
+{
+  "display_name": "pion-aio",
+  "language": "Pion",
+  "type": "engine",
+  "engine": "io_uring",
+  "description": "HTTP/1.1 server on aio, the IO library of the Pion language: one task with a stack of its own for each connection, on one thread and one io_uring for each CPU. Heads and chunk sizes are parsed by the http1 package, the rest is written for this entry.",
+  "repo": "https://github.com/AFK-surf/pion-native",
+  "enabled": true,
+  "tests": [
+    "baseline",
+    "limited-conn",
+    "async",
+    "latency-1m",
+    "latency-10k"
+  ],
+  "maintainers": ["zzj3720"]
+}

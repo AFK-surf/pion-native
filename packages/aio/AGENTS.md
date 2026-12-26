@@ -81,7 +81,8 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - A task that its starter waits for at once (`waits`, from `io.all` of one) calls no other thread.
 - A wake from elsewhere goes through `fiber_wake`, once for each park; whoever leaves a wait takes back what was posted for it (`park_off`), or the next wait would end for no reason.
 - Whatever may go round without waiting calls `fiber_turn`, and the ring is asked every `TURN` switches, unless a turn's worth can go on already (`has_enough`, bounded by `owed` as with a batch), so that nobody starves.
-- `fiber_op` may ask the ring before its own operation is in it (no room for two entries), and hears there of a wake or a cancel that was meant for the wait it is about to begin: it looks for both afterwards (`queued`, `asked`), and with a wake nothing may go into the ring any more (`test_fiber_woken_in_full`).
+- `fiber_op` and `fiber_sleep` never ask the ring before the task has stopped, or they would hear there of a wake or a cancel that is meant for the wait they are about to begin. On macOS `fiber_poll` may have to (no room for its changes), so it looks for a cancel afterwards (`asked`).
+- Until when a task waits is the thread's own affair (`pion_aio_fiber_timers.h`: `timers`, a pairing heap inside the fibers, so that a wait never fails for want of memory). The kernel is only told how long the thread may sleep: a limit of its own for each operation made a wait take 3.0 µs instead of 1.8. What passed is seen each time the ring is asked. A task leaves the heap before it is `fiber_ready`, never later by itself, since what is ready may go to another thread; `lim.until` is 0 then.
 - A receive never looks at once (`POLL_FIRST`): whoever answers fast would go round in front of the rest, and data read long before its answer costs a packet more; where the kernel tells of everything at once (`far`) the ring only waits and the task reads when its turn comes (`test_fiber_fair`).
 - Files through the page cache go without the ring where that does not wait (`file_at_once`).
 - New code that may block has to ask `t_sched` first: a system call that sleeps stops every task of the thread.
@@ -99,7 +100,6 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 ### `Fibers` on macOS
 
 - A kqueue only says that something can be done: a task waits there and then does it itself, as on Linux where `far` is set. All waits are EV_ONESHOT and one for each descriptor and direction, whoever and however many wait (`fd_on`). A wait that ended early is not taken back from the kernel: what comes for it finds nobody.
-- Times are the thread's own (`timers`, a pairing heap inside the fibers, so that a wait never fails for want of memory), and a kqueue is never asked for one.
 - The linker there has no `--wrap`. With `-interposable` each call from one file to another goes through a place that holds the address, and `waits_lead` changes those before `main`. `pion_aio_waits_mark` tells whether the flag was there: without it `Fibers` is `Unsupported`, and so it is with places that are filled in only at the first call (`__la_symbol_ptr`, in a program for a macOS before 12): what they hold until then tells nothing. `-bind_at_load` avoids them, but the linker warns about it for every newer macOS, so `pion.toml` leaves it to the program. The real functions are reached through `volatile` pointers alone: a compiler that knows what they hold calls by name, and so leads back into the wrapper for ever, which only an optimized build shows. The C suite has neither (its own runtime has both names), so only the programs in `e2e` try this.
 - The guard below a stack gives SIGBUS. `sigaction` says SA_SIGINFO there for a signal that nobody handles.
 - Whether a file was waited for is told by how little of its own time the thread used (`file_at_once`), never by the time that passed beside it: a machine with too much to do takes a thread's turn away for longer than a disk takes, and the CI's does.
@@ -113,7 +113,6 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - An address crosses to Pion as four numbers, an IPv4 one always as the mapped one, so that `==` holds whichever kind of socket it came from.
 - A datagram may get lost, on macOS on loopback too: tests send again and never count.
 - `io.take` and `io.put` wait on Pion's own `Channel`: `pion_aio_doze` tells a cancel and gives how long the next wait may last, and on Linux and macOS the wrappers (`pion_aio_waits.h`) end such a wait, and no other, when the cancel comes. The ordinary `recv` and `send` stay deaf to it: nobody there expects to be told.
-- `fiber_op` looks for a cancel once more after it is on the list; without that, one that came just before was not heard until the operation ended.
 
 ## aio on Windows (`packages/aio/native/pion_aio_iocp.h`)
 

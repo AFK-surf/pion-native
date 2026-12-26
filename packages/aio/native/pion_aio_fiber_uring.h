@@ -9,7 +9,14 @@ static struct io_uring_sqe *fiber_sqe(ring *r) {
   if (!q) ring_lost(r);
   return q;
 }
+static void fiber_got(fiber *f, int32_t res) {
+  timer_off(f->on, f);
+  f->res = res;
+  f->in_ring = 0;
+  fiber_ready(f);
+}
 static void op_cancel(fiber *f) {
+  if (f->in_ring == ONLY_TIME) { fiber_got(f, -ECANCELED); return; }
   struct io_uring_sqe *q = fiber_sqe(&f->on->r);
   q->opcode = IORING_OP_ASYNC_CANCEL;
   q->addr = (uint64_t)(uintptr_t)f;
@@ -30,6 +37,7 @@ static void sched_ask(sched *s, int64_t wait) {
   unsigned told = ring_ready(r);
   int later = has_enough(s); /* then the kernel only takes what is new */
   if (!r->broken && (r->tail != r->sent || !told || !later)) {
+    if (!told) wait = timer_wait(s, wait);
     int32_t sleeps = !told && wait;
     if (sleeps) atomic_store_explicit(&s->asleep, 1, memory_order_relaxed);
     r->broken = ring_enter(r, sleeps, wait == FOREVER ? -1 : wait, later ? 0 : IORING_ENTER_GETEVENTS);
@@ -50,37 +58,24 @@ static void sched_ask(sched *s, int64_t wait) {
       drain(s->wake_fd);
       sched_heard(s);
     } else if (c.user_data) {
-      fiber *f = (fiber *)(uintptr_t)c.user_data;
-      f->res = c.res;
-      f->in_ring = 0;
-      fiber_ready(f);
+      fiber_got((fiber *)(uintptr_t)c.user_data, c.res);
     }
+  }
+  if (!s->timers) return;
+  int64_t now = now_ns();
+  for (fiber *f; (f = s->timers) && f->lim.until <= now;) {
+    timer_off(s, f); /* the kernel takes it back with the next question, and only then the task goes on */
+    op_cancel(f);
   }
 }
 
-
-/* One operation of the kernel: what it answered. `deadline`: it is canceled then. */
+/* One operation of the kernel: what it answered. `deadline`: it is canceled then. The kernel is not told of that: a second
+ * entry for a limit that hardly ever passes would cost two thirds of the wait. Nothing here asks the ring, so what others
+ * tell this thread meanwhile is heard once the task has stopped. */
 static int32_t fiber_op(int32_t opcode, int fd, uint64_t addr, uint32_t len, uint64_t off, uint32_t flags, int64_t deadline) {
   sched *s = t_sched;
   ring *r = &s->r;
   fiber *me = s->cur;
-  int asked = 0;
-  struct __kernel_timespec ts = {.tv_sec = 3600}; /* whoever only sleeps, and has no limit, does that again */
-  if (deadline != FOREVER) {
-    int64_t left = deadline - now_ns();
-    if (left < 0) left = 0;
-    ts.tv_sec = left / 1000000000;
-    ts.tv_nsec = left % 1000000000;
-#ifdef PION_AIO_TESTING
-    void (*full)(void) = atomic_exchange(&g_on_full, NULL);
-    if (full) { full(); sched_ask(s, 0); asked = 1; }
-#endif
-    for (; r->tail - r->sent + 2 > r->sq_size; asked = 1) sched_ask(s, 0); /* both go in one, or the kernel takes them for strangers */
-  }
-  /* Up there it may have been woken from what it is about to wait for, and is on its way already: then nothing may be under
-   * way for it, or the end of that would wake it from something else, later on. */
-  if (me->queued) { fiber_park(s); return -ECANCELED; }
-  if (opcode == IORING_OP_TIMEOUT) { addr = (uint64_t)(uintptr_t)&ts; len = 1; }
   struct io_uring_sqe *q = fiber_sqe(r);
   q->opcode = (uint8_t)opcode;
   q->fd = fd;
@@ -91,21 +86,20 @@ static int32_t fiber_op(int32_t opcode, int fd, uint64_t addr, uint32_t len, uin
   /* Never at once, though something may lie there: that would let it go in front of all who wait. Not known before 5.19. */
   if (opcode == IORING_OP_RECV && r->tells) q->ioprio = IORING_RECVSEND_POLL_FIRST;
   q->user_data = (uint64_t)(uintptr_t)me;
-  if (deadline != FOREVER && opcode != IORING_OP_TIMEOUT) {
-    q->flags = IOSQE_IO_LINK;
-    q = fiber_sqe(r);
-    q->opcode = IORING_OP_LINK_TIMEOUT;
-    q->addr = (uint64_t)(uintptr_t)&ts;
-    q->len = 1;
-  }
+  timer_on(s, me, deadline);
   me->in_ring = 1;
-  /* A cancel from another thread that was told of up there found nothing of this task under way. */
-  if (asked && me->of && (atomic_load(&me->of->cancel) == 1 || atomic_load(&me->of->io->closing))) fiber_cancel(me);
   fiber_park(s);
   return me->res;
 }
 
-static int32_t fiber_sleep(int64_t deadline) { return fiber_op(IORING_OP_TIMEOUT, -1, 0, 0, 0, 0, deadline); }
+static int32_t fiber_sleep(int64_t deadline) {
+  sched *s = t_sched;
+  fiber *me = s->cur;
+  timer_on(s, me, deadline);
+  me->in_ring = ONLY_TIME;
+  fiber_park(s);
+  return me->res;
+}
 static int32_t fiber_poll(int fd, short events, int bell, int64_t deadline) {
   (void)bell; /* `shutdown` wakes everybody here */
   int32_t r = fiber_op(IORING_OP_POLL_ADD, fd, 0, 0, 0, (uint32_t)events, deadline);

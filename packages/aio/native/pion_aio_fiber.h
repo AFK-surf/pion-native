@@ -20,8 +20,13 @@ typedef struct {
   void *sp, *bp, *ip;
   uint64_t fp; /* how numbers are rounded: a call keeps that, so a switch does */
 } place;
+/* Until when a task waits: see `timer_meld`. */
+typedef struct {
+  int64_t until;                /* 0: it is not among the thread's `timers` */
+  fiber *child, *beside, *over;
+} limit;
 #ifdef __APPLE__
-/* What a task waits for in a kqueue: a descriptor, a second one that says that it is over, a time. */
+/* What a task waits for in a kqueue: a descriptor, a second one that says that it is over. */
 typedef struct on_fd {
   struct on_fd *next, *prev;
   fiber *f;
@@ -29,15 +34,12 @@ typedef struct on_fd {
 } on_fd;
 typedef struct {
   on_fd fds[2];
-  int64_t until;                /* FOREVER: it is not among the timers */
-  fiber *child, *beside, *over; /* there: see `timer_meld` */
 } waits_for;
 typedef struct {
   int fd; /* the kqueue, which is also what wakes the thread */
   int32_t broken, nchanges, nfds;
   struct kevent changes[256];
   on_fd *(*fds)[2]; /* by descriptor, who waits to read and to write, the last one: its `next` is the first */
-  fiber *timers;    /* whose time is over first */
 } ring;
 #endif
 struct fiber {
@@ -53,7 +55,8 @@ struct fiber {
   fiber *next;    /* ready ones or idle ones */
   fiber *posted;  /* woken by another thread */
   fiber *before, *behind; /* `here`: those that run a task on this thread */
-  int32_t res, in_ring;
+  int32_t res, in_ring; /* in_ring: 1 the kernel tells when it goes on, ONLY_TIME it waits for `lim` alone */
+  limit lim;
   int32_t queued;
   int32_t waited; /* the task has given up its turn once */
   int32_t firm;   /* what it waits for runs to its end, also when the task is canceled */
@@ -83,6 +86,7 @@ struct sched {
   void *alt;                    /* the stack for `out_of_stack` */
   fiber first, *cur;            /* first: what the thread did before, on its own stack */
   fiber *ready, *ready_last, *idle, *here;
+  fiber *timers;                /* whose time is over first */
   seat *seats;                  /* one for each Io with more cores that has a group here */
   int64_t switches, enters;
 };
@@ -92,6 +96,7 @@ struct sched {
 #define FIBER_GUARD ((size_t)1 << 20) /* below it, and wide, since a big frame may step over a narrow one */
 #define FIBER_STACK (FIBER_GUARD + FIBER_ROOM)
 #define FIBER_WARM 64  /* so many idle stacks keep their memory */
+#define ONLY_TIME 2
 #define UD_BELL 1 /* 0: nobody asks; else the fiber */
 
 /* The compiler keeps what it still needs on the stack, since every register is told to be lost. GCC would else look into
@@ -313,7 +318,7 @@ static void sched_heard(sched *s) {
   for (fiber *f = atomic_exchange(&s->told, 0) ? s->here : NULL; f; f = f->behind)
     if (f->in_ring && f->of && (atomic_load(&f->of->cancel) == 1 || atomic_load(&f->of->io->closing))) fiber_cancel(f);
 }
-#ifdef PION_AIO_TESTING
+#if defined(PION_AIO_TESTING) && defined(__APPLE__)
 static void (*_Atomic g_on_full)(void); /* as if the ring had no room left right now */
 void pion_aio_test_on_full(void (*f)(void)) { atomic_store(&g_on_full, f); }
 #endif
@@ -340,6 +345,7 @@ int32_t pion_aio_test_at_once(int32_t slow) {
 #ifndef OWN_ERRNO
 #define OWN_ERRNO errno
 #endif
+#include "pion_aio_fiber_timers.h"
 /* What each of the two rings has: `sched_ask`, `op_cancel`, `fiber_sleep` until a time, `fiber_poll` until something can be
  * read or written (0 or an error; `bell`: a second descriptor, or -1, that ends it too), `fiber_send`, `fiber_file`. */
 #ifdef __APPLE__

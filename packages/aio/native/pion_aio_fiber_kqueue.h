@@ -4,57 +4,10 @@
  * So a task waits here and then does it itself, when its turn has come. What it waits for goes to the kernel with the next
  * question (`changes`), once for all who wait for the same (`fds`), and is over by being told (EV_ONESHOT). Nobody takes back
  * what a task has left early: it is told of once, and then there is nobody. The kqueue is also what other threads wake
- * this one with (`poke`), and the times are kept here (`timers`). Files, which have nothing to wait for, go to the threads
+ * this one with (`poke`), and the times are the thread's own (`timers`). Files, which have nothing to wait for, go to the threads
  * of the `Io` that do the same for its batches. */
 #define MOST_CHANGES (int32_t)(sizeof((ring *)0)->changes / sizeof(struct kevent))
 static unsigned ring_ready(const ring *r) { (void)r; return 0; } /* whatever it told of can go on already */
-
-/* ---- Times ---- A pairing heap: it needs no memory of its own, so a wait never fails for that. */
-static fiber *timer_meld(fiber *a, fiber *b) {
-  if (!a || !b) return a ? a : b;
-  if (b->w.until < a->w.until) { fiber *x = a; a = b; b = x; }
-  b->w.beside = a->w.child;
-  if (b->w.beside) b->w.beside->w.over = b;
-  b->w.over = a; /* of the first child its parent, of another one the one before it */
-  a->w.child = b;
-  return a;
-}
-static fiber *timer_all(fiber *f) { /* these and those beside them become one */
-  fiber *pairs = NULL, *all = NULL;
-  while (f) {
-    fiber *a = f, *b = a->w.beside;
-    f = b ? b->w.beside : NULL;
-    a->w.beside = a->w.over = NULL;
-    if (b) b->w.beside = b->w.over = NULL;
-    a = timer_meld(a, b);
-    a->w.beside = pairs;
-    pairs = a;
-  }
-  while (pairs) {
-    fiber *a = pairs;
-    pairs = a->w.beside;
-    a->w.beside = NULL;
-    all = timer_meld(all, a);
-  }
-  return all;
-}
-static void timer_on(ring *r, fiber *f, int64_t until) {
-  f->w.until = until;
-  f->w.child = f->w.beside = f->w.over = NULL;
-  if (until != FOREVER) r->timers = timer_meld(r->timers, f);
-}
-static void timer_off(ring *r, fiber *f) {
-  if (f->w.until == FOREVER) return;
-  fiber *below = timer_all(f->w.child), *before = f->w.over;
-  if (!before) r->timers = below;
-  else {
-    if (before->w.child == f) before->w.child = f->w.beside;
-    else before->w.beside = f->w.beside;
-    if (f->w.beside) f->w.beside->w.over = before;
-    r->timers = timer_meld(r->timers, below);
-  }
-  f->w.until = FOREVER;
-}
 
 /* ---- Descriptors ---- */
 static int32_t fd_room(ring *r, int fd) {
@@ -94,7 +47,7 @@ static void fiber_got(fiber *f, int32_t res) {
   ring *r = &f->on->r;
   fd_off(r, &f->w.fds[0]);
   fd_off(r, &f->w.fds[1]);
-  timer_off(r, f);
+  timer_off(f->on, f);
   f->res = res;
   f->in_ring = 0;
   fiber_ready(f);
@@ -111,11 +64,7 @@ static void sched_ask(sched *s, int64_t wait) {
   struct kevent ev[TURN];
   s->unasked = 0;
   if (has_enough(s) && r->nchanges + 2 <= MOST_CHANGES) return;
-  if (r->timers && wait) {
-    int64_t left = r->timers->w.until - now_ns();
-    wait = left < 0 ? 0 : left < wait ? left : wait;
-  }
-  if (wait != FOREVER && wait > INT64_C(3600000000000)) wait = INT64_C(3600000000000); /* it takes no year; who asked asks again */
+  wait = timer_wait(s, wait);
   struct timespec ts = {.tv_sec = wait / 1000000000, .tv_nsec = wait % 1000000000};
   if (wait) atomic_store_explicit(&s->asleep, 1, memory_order_relaxed);
   int n = kevent(r->fd, r->changes, r->nchanges, ev, TURN, wait == FOREVER ? NULL : &ts), e = n < 0 ? errno : 0;
@@ -140,14 +89,14 @@ static void sched_ask(sched *s, int64_t wait) {
     if (ev[i].filter == EVFILT_USER) sched_heard(s);
     else fd_told(r, &ev[i], ev[i].flags & EV_ERROR ? -linux_error((int)ev[i].data) : 0);
   }
-  if (!r->timers) return;
+  if (!s->timers) return;
   int64_t now = now_ns();
-  while (r->timers && r->timers->w.until <= now) fiber_got(r->timers, -ECANCELED);
+  while (s->timers && s->timers->lim.until <= now) fiber_got(s->timers, -ECANCELED);
 }
 
 static int32_t fiber_stop(sched *s, int64_t deadline) {
   fiber *me = s->cur;
-  timer_on(&s->r, me, deadline);
+  timer_on(s, me, deadline);
   me->in_ring = 1;
   fiber_park(s);
   return me->res;

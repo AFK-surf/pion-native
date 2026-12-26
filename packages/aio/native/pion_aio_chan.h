@@ -12,7 +12,8 @@
  * whether something was left for others, and then wakes the next (`arrive`). Whatever ended its wait, it does so: else values
  * would lie there and everybody sleep. That goes by the thread at which each of them waits: one that is busy for long must not
  * keep others from what they could do now. So the tasks of one thread are a party, all plain threads are one, the parties
- * are a ring, and whether there is anybody to wake is one look at two words, however many wait. */
+ * are a ring, and whether there is anybody to wake is one look at two words, however many wait. A word has bits for 61 threads
+ * with tasks; how it goes with more is told at `bare_at`. */
 #ifdef __APPLE__
 #include <dlfcn.h>
 #include <os/lock.h>
@@ -31,10 +32,11 @@ typedef struct waiter { /* on the stack of the one that waits */
   int32_t fd;                   /* of a thread that a cancel wakes too, else -1 */
   int32_t up;                   /* it still looks at `got` by itself (`look_on`), so nobody need call it. Under the lock */
   int32_t far;                  /* another thread woke it, one that goes on for long after that */
-  int32_t told;                 /* it is in `coming`, and has to look */
+  int32_t told;                 /* it has to look once it runs, see `arrive` */
 #ifdef __APPLE__
   struct bed *bed;
 #endif
+  uint64_t comes; /* its bit in `coming` once it is woken: `party`, or 0 of the OTHERS */
 } waiter;
 #define CELLS 16 /* so many values lie in the channel itself */
 /* Sleeps while `at` holds `is`, until it is called or `until`: it may also wake for nothing. */
@@ -110,12 +112,15 @@ typedef struct {
   int64_t *at;                /* a ring of `room` places */
   int64_t room, most, head, count;
   int32_t closed, objects;
+  fiber *bare;                /* the OTHERS, a tree, see `bare_at` */
   int64_t cells[];
 } channel;
 /* The party of all that are no tasks. The system may keep one of them waiting too, but to call each for its own value costs
  * more: with four that send and four that take, a third more than with one on its way at a time. */
 #define THREADS UINT64_C(1)
+#define OTHERS (UINT64_C(1) << 62) /* that of the tasks whose threads have no bit of their own, see `bare_at` */
 #define MORE (UINT64_C(1) << 63) /* one of those has to look, since something was left for it. Goes under the lock alone */
+#define EVENLY UINT64_C(0x9e3779b97f4a7c15) /* its multiples lie as far from each other as can be, so a tree of them is even */
 static const char g_chan_mark[] = "aio";
 
 extern void *pion_alloc_uninit(uint32_t size, uint16_t tag, void (*drop)(void *));
@@ -406,22 +411,24 @@ QUICK void wake(waiter *w, int32_t got, bell *b) {
 }
 
 /* ---- Who waits, with the lock ---- */
-#ifdef _WIN32
-#define t_party (*(uint64_t *)(void *)my_word(MY_PARTY))
-#else
-static _Thread_local uint64_t t_party; /* that of this thread's tasks, once one of them waited */
-#endif
-static __attribute__((noinline)) uint64_t party_new(void) { /* threads with the same one are one party, and only wake a little less */
-  static _Atomic uint32_t given;
-  return t_party = UINT64_C(2) << atomic_fetch_add(&given, 1) % 62;
+/* The first wait of a task on this thread takes a bit that no other thread has, until `sched_exit`: of two with the same one
+ * whoever computes would keep from the other what comes. When all are taken the thread does without, until then as well: a
+ * task that has one would lie in the ring beside one that has none, and each be given a value. */
+static __attribute__((noinline)) void party_new(waiter *w) {
+  static _Atomic uint64_t n;
+  sched *s = t_sched;
+  if (!s->bare) {
+    uint64_t left = atomic_load_explicit(&g_parties, memory_order_relaxed);
+    while (left && !atomic_compare_exchange_weak(&g_parties, &left, left & (left - 1))) {}
+    if (left) { w->party = w->comes = s->party = left & -left; return; }
+    s->bare = (atomic_fetch_add(&n, 2) + 2) * EVENLY;
+  }
+  w->party = OTHERS;
 }
 #ifdef PION_AIO_TESTING
-/* That of this thread. Another one than `but`: after 62 threads they are given out anew. */
-uint64_t pion_aio_test_party(uint64_t but);
-uint64_t pion_aio_test_party(uint64_t but) {
-  while (!t_party || t_party == but) party_new();
-  return t_party;
-}
+/* Takes away all bits that no thread has, and says which; or gives these back. */
+uint64_t pion_aio_test_parties(uint64_t back);
+uint64_t pion_aio_test_parties(uint64_t back) { return back ? atomic_fetch_or(&g_parties, back) : atomic_exchange(&g_parties, 0); }
 #endif
 static waiter *party_in(const channel *c, int side, uint64_t some) { /* the first one that has any of these bits */
   waiter *w = c->first[side];
@@ -470,9 +477,72 @@ static void leave(channel *c, waiter *w, int side) {
   }
   if (c->first[side] == w) c->first[side] = next;
 }
+/* Tasks of threads that have no bit are one party, the OTHERS, and none of them is ever in `coming`: so each value wakes one.
+ * But of each such thread only one at a time lies in the ring or is on its way, and the rest waits behind that one, or a thread
+ * that computes would be given as many values as it has tasks here. Whoever comes has to find the one of its thread for that,
+ * and may not walk past all the others: so these are a tree. From each one the next bit of the key, the highest first, leads
+ * to one of two below it, which are as many steps as the number of threads has digits. One that was woken stays in there until
+ * it has run, which is why it always looks (`told`), and then its place is the next one's. */
+static fiber **bare_at(channel *c, uint64_t key) { /* where the one with this key is, or would be */
+  fiber **at = &c->bare;
+  for (uint64_t left = key; *at && (*at)->key != key; left <<= 1) {
+    PASSED();
+    at = &(*at)->below[left >> 63];
+  }
+  return at;
+}
+static __attribute__((noinline)) void bare_queue(channel *c, waiter *w, int side) {
+  fiber *f = w->f;
+  f->key = t_sched->bare + (side == SEND ? EVENLY : 0);
+  f->rest = NULL;
+  f->below[0] = f->below[1] = NULL;
+  w->told = 1;
+  fiber **at = bare_at(c, f->key), *one = *at;
+  waiter *first = one ? one->rest : NULL;
+  if (!one) {
+    *at = f;
+    queue(c, w, side);
+  } else if (!first) {
+    one->rest = w->next = w->before = w;
+  } else {
+    w->next = first;
+    w->before = first->before;
+    first->before = first->before->next = w;
+  }
+}
+static void bare_goes(fiber *one, waiter *w) { /* it is no longer behind that one */
+  if (one->rest == w) one->rest = w->next == w ? NULL : w->next;
+  w->next->before = w->before;
+  w->before->next = w->next;
+}
+static void bare_next(channel *c, waiter *w, int side) { /* it has run, or gave up */
+  fiber *f = w->f, **at = bare_at(c, f->key), **end = at, *next;
+  if ((w = f->rest)) {
+    next = w->f;
+    bare_goes(f, w);
+    next->rest = f->rest;
+    queue(c, w, side);
+  } else { /* one below it that has nobody below itself takes the place */
+    while ((*end)->below[0] || (*end)->below[1]) end = &(*end)->below[!(*end)->below[0]];
+    next = *end;
+    *end = NULL;
+    if (next == f) return;
+  }
+  next->below[0] = f->below[0];
+  next->below[1] = f->below[1];
+  *at = next;
+}
+/* Nobody woke it. */
+static void give_up(channel *c, waiter *w, int side) {
+  fiber *one = w->comes ? NULL : *bare_at(c, w->f->key);
+  if (one && one != w->f) { bare_goes(one, w); return; }
+  leave(c, w, side);
+  if (one) bare_next(c, w, side);
+}
 /* Who is to be woken next, or NULL: nobody waits, or of each party that does one is on its way, and will look. */
 static waiter *next_of(channel *c, int side) {
   uint64_t there = c->there[side], coming = atomic_load_explicit(&c->coming[side], memory_order_relaxed);
+  gap(14);
   if (!there) return NULL;
   if (!(there & ~coming)) {
     if (coming & MORE) return NULL;
@@ -493,10 +563,10 @@ static void take_leave(channel *c, waiter *w, int side) { /* it is woken for wha
   if (!c->there[side]) return; /* nobody is left for whom it could look */
   w->told = 1;
   uint64_t coming = atomic_load_explicit(&c->coming[side], memory_order_relaxed);
-  if (coming & ~MORE) atomic_fetch_or(&c->coming[side], w->party);
+  if (coming & ~MORE) atomic_fetch_or(&c->coming[side], w->comes);
   /* Nobody is on its way: this needs no locked instruction. Of several that a drain let in beside each other the later ones
    * may still take a bit away, also this one's. Then one more is woken than had to be, and never one less. */
-  else atomic_store_explicit(&c->coming[side], w->party, memory_order_relaxed);
+  else atomic_store_explicit(&c->coming[side], w->comes, memory_order_relaxed);
 }
 #define PLENTY 16 /* with so many values there, whoever sent one may as well go on a little later */
 static void let_in(channel *c, waiter *w, bell *b) { /* one that sends */
@@ -519,12 +589,22 @@ static void even_out(channel *c, bell *b) {
     else return;
   }
 }
+static void shut(channel *c, bell *b) { /* what is in there still comes, and all that wait hear that no more does */
+  while (c->first[RECV] && c->count) hand_to(c, c->first[RECV], b);
+  for (int side = RECV; side <= SEND; side++)
+    for (waiter *w; (w = c->first[side]);) {
+      leave(c, w, side);
+      wake(w, 0, b);
+    }
+}
 /* Whoever was told looks for work left for the others, whatever else became of its wait. */
-static void arrive(channel *c, const waiter *w, int side) {
-  if (!(atomic_fetch_and(&c->coming[side], ~w->party) & MORE)) return;
+static void arrive(channel *c, waiter *w, int side) {
+  if (w->comes && !(atomic_fetch_and(&c->coming[side], ~w->comes) & MORE)) return;
   bell b = {.own = enter(c)};
   atomic_fetch_and(&c->coming[side], ~MORE); /* or the next one would look too, for nothing */
-  even_out(c, &b);
+  if (!w->comes) bare_next(c, w, side);
+  if (c->closed) shut(c, &b); /* nobody is there but who stood behind it */
+  else even_out(c, &b);
   unlock_and_ring(c, &b);
 }
 
@@ -626,14 +706,14 @@ static void look_on(channel *c, waiter *w) {
   w->up = 0; /* from here on it has to be called */
   leave_it(c, own);
 }
-QUICK void chan_woken(channel *c, const waiter *w, int side) {
+QUICK void chan_woken(channel *c, waiter *w, int side) {
   get_up(w);
   t_far = w->far && side_by_side();
   /* Something else may have ended the wait at the same moment: nothing of this one may reach the next. */
   if (w->f && atomic_load(&t_sched->posted)) sched_posted(t_sched, w->f);
   if (w->told) arrive(c, w, side);
 }
-static AWAY void chan_woken_away(channel *c, const waiter *w, int side) { chan_woken(c, w, side); }
+static AWAY void chan_woken_away(channel *c, waiter *w, int side) { chan_woken(c, w, side); }
 /* It goes on, and nobody seems to have woken it: 0, it has to wait again. Else its call is over, all of it is done, and
  * `got` is what it answers: its wake came just now, or it gives up. */
 static AWAY int chan_vain(channel *c, waiter *w, int side, int64_t until, task *soft, int32_t *got) {
@@ -648,7 +728,7 @@ static AWAY int chan_vain(channel *c, waiter *w, int side, int64_t until, task *
     leave_it(c, b.own);
     return 0;
   }
-  leave(c, w, side);
+  give_up(c, w, side);
   if (!soft && c->count) { /* it was left for one on its way, but this one is here */
     w->v = take_out(c);
     *got = 1;
@@ -708,7 +788,8 @@ QUICK int32_t chan_wait(channel *c, waiter *w, int side, int64_t until, task *so
 }
 QUICK void waiter_new(waiter *w, int64_t v, task *soft) {
   w->f = t_sched ? t_sched->cur : NULL;
-  w->party = !w->f ? THREADS : t_party ? t_party : party_new();
+  w->party = w->comes = !w->f ? THREADS : t_sched->party;
+  if (__builtin_expect(!w->party, 0)) party_new(w);
   w->v = v;
   w->up = may_look_on();
   w->far = w->told = 0;
@@ -747,7 +828,8 @@ QUICK int32_t chan_sends(channel *c, int64_t v, int64_t until, task *soft, const
     return soft ? r > 0 : r;
   }
   waiter_new(&w, v, soft);
-  queue(c, &w, SEND);
+  if (__builtin_expect(!w.comes, 0)) bare_queue(c, &w, SEND);
+  else queue(c, &w, SEND);
   leave_it(c, b.own);
   return chan_wait(c, &w, SEND, until, soft);
 }
@@ -770,7 +852,8 @@ QUICK int32_t chan_recvs(channel *c, int64_t *out, int64_t until, task *soft, co
     return soft ? r > 0 : r;
   }
   waiter_new(&w, 0, soft);
-  queue(c, &w, RECV);
+  if (__builtin_expect(!w.comes, 0)) bare_queue(c, &w, RECV);
+  else queue(c, &w, RECV);
   leave_it(c, b.own);
   if (!t_sched && pion_slab_idle) pion_slab_idle();
   if ((r = chan_wait(c, &w, RECV, until, soft)) > 0 && out) *out = w.v;
@@ -809,6 +892,7 @@ void *__wrap_pion_chan_new(int64_t most, int32_t objects) {
   c->head = c->count = 0;
   c->closed = 0;
   c->objects = objects != 0;
+  c->bare = NULL;
   pion_rc_freeze(c);
   return c;
 }
@@ -876,11 +960,6 @@ void __wrap_pion_chan_close(void *ch) {
   bell b = {0};
   b.own = enter(c);
   c->closed = 1;
-  while (c->first[RECV] && c->count) hand_to(c, c->first[RECV], &b);
-  for (int side = RECV; side <= SEND; side++)
-    for (waiter *w; (w = c->first[side]);) {
-      leave(c, w, side);
-      wake(w, 0, &b);
-    }
+  shut(c, &b);
   unlock_and_ring(c, &b);
 }

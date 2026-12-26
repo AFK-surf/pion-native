@@ -135,6 +135,11 @@ struct fiber {
   limit lim;
   int32_t roams, moves; /* what it waits for lets it move: 1, only the kernel ends the wait, 2, only another task; it is on its way to another thread */
   _Atomic int32_t loose; /* with 2: its stack is at rest, so whoever wakes it may take it along, see `fiber_along` */
+  /* `bare_at` of `pion_aio_chan.h`, for one that waits at a thread without a bit. Not on its stack, which in the child of a
+   * `fork` may be another thread's by then. */
+  uint64_t key;   /* its thread, and what it waits for */
+  struct waiter *rest; /* those with the same key that wait behind it, a ring */
+  fiber *below[2];
 #ifndef __linux__
   waits_for w;
 #endif
@@ -251,10 +256,14 @@ struct sched {
     _Atomic int32_t used;       /* of its time, in 1/1024 */
   } lap;
   saved_tasks saved;
+  uint64_t party;               /* the bit of its tasks in a `Channel`, once one of them waited: see `party_new` */
+  uint64_t bare;                /* or its number among those that had to do without, and then do so to the end */
 #ifdef __linux__
   epoll_set set;                /* RINGLESS */
 #endif
 };
+#define PARTIES ((UINT64_C(1) << 62) - 2)
+static _Atomic uint64_t g_parties = PARTIES; /* the bits that no thread has */
 #ifdef __linux__
 #define RINGLESS(s) ((s)->r.fd < 0) /* it has an epoll set */
 #else
@@ -2059,6 +2068,7 @@ static void sched_exit(void) {
 #endif
   ring_end(s);
   for (fiber *f = s->spare, *next; f; f = next) { next = f->next; free(f); }
+  if (s->party) atomic_fetch_or(&g_parties, s->party); /* its tasks are all over, so none waits with it any more */
   t_sched = NULL;
   pthread_mutex_destroy(&s->mu);
   free(s);

@@ -292,8 +292,9 @@ static void stack_lend(fiber *f, stack *k) {
   if (!k->tid) k->tid = tid_new();
   f->as = k->tid;
 }
-/* Once it waits, whoever wakes it may take it along, so its thread does not sleep on its stack. */
-static int may_loose(const fiber *f) { return f->roams == 2 && f->as && !f->stays && !f->g; }
+/* Once it waits, whoever wakes it may take it along, so its thread does not sleep on its stack. Not once its task is over:
+ * what it lets go of then may wait too, but nothing tells any more where it might go on. */
+static int may_loose(const fiber *f) { return f->roams == 2 && f->as && f->of && !f->stays && !f->g; }
 /* With several cores, just before `to` goes on in place of `me`. */
 static AWAY void fiber_leaves(sched *s, fiber *me, fiber *to, int over) {
   if (to->nth != s->lap.nth && to != &s->idler) { to->nth = s->lap.nth; s->lap.tasks++; }

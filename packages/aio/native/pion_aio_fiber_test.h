@@ -11,6 +11,7 @@
 #else
 #include <poll.h>
 #include <sys/mman.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
 #endif
@@ -558,16 +559,20 @@ extern int32_t pion_aio_test_fail_protect, pion_aio_test_fail_guard, pion_aio_te
 extern _Atomic int32_t pion_aio_test_guards;
 void *pion_aio_test_map(int many, int old, char **low, int *light);
 void pion_aio_test_unmap(void *p);
+/* MADV_GUARD_INSTALL. Not everyone who says yes to it makes a guard. */
+static int marks_pages(void) {
+  char *p = mmap(NULL, 1, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+  CHECK(p != MAP_FAILED);
+  int there = !madvise(p, 1, 102) && access(p, F_OK) && errno == EFAULT;
+  CHECK(!munmap(p, 1));
+  return there;
+}
 /* Read the ends of the guard through a pipe. A direct access would end the test program. */
 static void test_fiber_guards(int areas) {
   enum { width = 1 << 20, count = 64 };
   size_t high = pion_aio_test_span - 8192; /* near the top, below the saved state */
-  int fd[2], light;
+  int fd[2], light, available = marks_pages();
   CHECK(!pipe(fd));
-  char *probe = mmap(NULL, width, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-  CHECK(probe != MAP_FAILED);
-  int available = !madvise(probe, width, 102); /* MADV_GUARD_INSTALL */
-  CHECK(!munmap(probe, width));
   if (areas) {
     pion_aio_test_emulate = !available;
     printf("stack guards: %s, after %d stacks\n", available ? "MADV_GUARD_INSTALL" : "emulated with mprotect", pion_aio_test_first);
@@ -5159,6 +5164,232 @@ static void test_share_area(void) {
   pion_aio_test_unmap(k);
   IS(pion_aio_test_stacks(0), 0);
 }
+extern int32_t pion_aio_test_guard_error, pion_aio_test_protect_nth;
+extern _Atomic int32_t pion_aio_test_attempts;
+void *pion_aio_test_next_stack(char **low, int *light);
+void pion_aio_test_guard_reset(void);
+
+/* The last byte below the usable stack has to stop a write, in the child too. */
+static void hits_guard(char *low) {
+  volatile char *top = low + (1 << 20);
+  *top = 42;
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    struct sigaction act = {.sa_handler = SIG_DFL};
+    if (sigemptyset(&act.sa_mask) || sigaction(SIGSEGV, &act, NULL)) _exit(2);
+    prctl(PR_SET_DUMPABLE, 0); /* leave no core for a deliberate fault */
+    top[-1] = 7;
+    _exit(3);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child);
+  CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+  IS(*top, 42);
+}
+/* The kernel does not take the advice, or (`err` -1) says yes to it and does nothing, as QEMU to a program for another
+ * processor. It is asked just once, `asked` calls in all, and `mprotect` makes each guard. */
+static void refused_guard(int err, int asked) {
+  pion_aio_test_guard_reset();
+  pion_aio_test_guard_error = err;
+  char *low;
+  int light;
+  for (int area = 0; area < 2; area++) {
+    void *k[3];
+    for (int i = 0; i < 3; i++) {
+      k[i] = pion_aio_test_next_stack(&low, &light);
+      CHECK(k[i] && !light);
+      hits_guard(low);
+    }
+    IS(atomic_load(&pion_aio_test_attempts), asked);
+    for (int i = 0; i < 3; i++) pion_aio_test_unmap(k[i]);
+  }
+  pion_aio_test_guard_error = 0;
+}
+static void guard_in_child(int available, int discard) {
+  char *low;
+  int light;
+  void *first[3];
+  int n = 0, guards = atomic_load(&pion_aio_test_guards);
+  do {
+    CHECK(n < 3);
+    first[n++] = pion_aio_test_next_stack(&low, &light);
+    CHECK(first[n - 1]);
+    IS(light, atomic_load(&pion_aio_test_guards) - guards);
+    hits_guard(low);
+  } while (available && !light);
+  IS(light, available);
+  if (discard) {
+    low[1 << 20] = 17;
+    IS(madvise(low, pion_aio_test_span - 65536, MADV_DONTNEED), 0);
+    IS(low[1 << 20], 0);
+  }
+  hits_guard(low);
+  while (n) pion_aio_test_unmap(first[--n]);
+}
+/* With mlockall(MCL_FUTURE) even a new mapping can refuse the advice. Where the process
+ * cannot lock a whole stack, lock just the first page of the next free place. */
+static void locked_guard(void) {
+  struct rlimit mem;
+  IS(getrlimit(RLIMIT_MEMLOCK, &mem), 0);
+  char *low;
+  int light;
+  void *held = NULL, *second = NULL;
+  char *page = NULL;
+  if (mem.rlim_cur >= pion_aio_test_span && !syscall(SYS_mlockall, MCL_FUTURE | MCL_ONFAULT)) {
+    pion_aio_test_room = 1;
+    puts("stack guards: mlockall");
+  } else {
+    held = pion_aio_test_next_stack(&low, &light);
+    CHECK(held && !light);
+    page = low + pion_aio_test_span;
+    uintptr_t at = (uintptr_t)page % (2 << 20);
+    if (!at || at > (1 << 20)) {
+      second = pion_aio_test_next_stack(&low, &light);
+      CHECK(second && !light);
+      page = low + pion_aio_test_span;
+    }
+    if (syscall(SYS_mlock, page, 1)) {
+      if (second) pion_aio_test_unmap(second);
+      pion_aio_test_unmap(held);
+      puts("stack guards: cannot lock even one page");
+      return;
+    }
+    puts("stack guards: mlock");
+  }
+  pion_aio_test_guard_reset();
+  void *k = pion_aio_test_next_stack(&low, &light);
+  CHECK(k && !light);
+  IS(atomic_load(&pion_aio_test_attempts), 3); /* two to know what the kernel can do, and one for this stack */
+  if (held) IS(syscall(SYS_munlock, page, 1), 0);
+  else IS(syscall(SYS_munlockall), 0);
+  pion_aio_test_room = 0;
+  hits_guard(low);
+  pion_aio_test_unmap(k);
+  if (second) pion_aio_test_unmap(second);
+  if (held) pion_aio_test_unmap(held);
+  guard_in_child(1, 0); /* only the locked mapping was refused */
+}
+/* Reaching the mapping limit part way through a batch leaves its guarded end usable. */
+static void short_batch(void) {
+  pion_aio_test_guard_reset();
+  pion_aio_test_guard_error = EINVAL;
+  pion_aio_test_room = 4;
+  pion_aio_test_protect_nth = 3;
+  char *p, *q;
+  int light;
+  void *a = pion_aio_test_next_stack(&p, &light);
+  CHECK(a && !light);
+  IS(pion_aio_test_protect_nth, 0);
+  pion_aio_test_fail_protect = 1;
+  void *b = pion_aio_test_next_stack(&q, &light);
+  CHECK(b && !light && q == p + pion_aio_test_span);
+  hits_guard(p);
+  hits_guard(q);
+  char *low;
+  CHECK(!pion_aio_test_next_stack(&low, &light));
+  pion_aio_test_fail_protect = 0;
+  pion_aio_test_guard_error = 0;
+  pion_aio_test_unmap(a);
+  pion_aio_test_unmap(b);
+  pion_aio_test_room = 0;
+  /* The two places at the end that got no guard have to go back too. */
+  IS(area_maps((uintptr_t)p, (uintptr_t)p + 4 * pion_aio_test_span), 0);
+}
+static long mapped_pages(void) {
+  long n = 0;
+  FILE *f = fopen("/proc/self/statm", "r");
+  CHECK(f && fscanf(f, "%ld", &n) == 1);
+  fclose(f);
+  return n;
+}
+/* At the limit there may be no mapping left for the first guard of an area, nor one to take the area out again. So the
+ * next ones try with the same one, and once there is room for a guard it is an area like any other. */
+static void bare_area(void) {
+  pion_aio_test_guard_reset();
+  pion_aio_test_guard_error = EINVAL;
+  pion_aio_test_room = 4;
+  pion_aio_test_fail_protect = 1;
+  pion_aio_test_fail_unmap = 1;
+  char *low;
+  int light;
+  CHECK(!pion_aio_test_next_stack(&low, &light));
+  long pages = mapped_pages();
+  for (int i = 0; i < 5; i++) CHECK(!pion_aio_test_next_stack(&low, &light));
+  CHECK(mapped_pages() - pages < (long)(pion_aio_test_span / 4096));
+  pion_aio_test_fail_protect = 0;
+  pion_aio_test_fail_unmap = 0;
+  void *k[4];
+  uintptr_t first = 0;
+  for (int i = 0; i < 4; i++) {
+    CHECK(k[i] = pion_aio_test_next_stack(&low, &light));
+    CHECK(!light);
+    if (!i) first = (uintptr_t)low;
+    IS((uintptr_t)low - first, (uintptr_t)i * pion_aio_test_span);
+    hits_guard(low);
+  }
+  CHECK(mapped_pages() - pages < (long)(pion_aio_test_span / 4096));
+  for (int i = 0; i < 4; i++) pion_aio_test_unmap(k[i]);
+  pion_aio_test_guard_error = 0;
+  pion_aio_test_room = 0;
+  IS(area_maps(first, first + 4 * pion_aio_test_span), 0);
+}
+/* A thread with one core makes its guards one by one. At the limit it cannot, and takes a free place of the others, also
+ * where the kernel marks no pages. It opens no area there itself. */
+static void beside_area(void) {
+  pion_aio_test_guard_reset();
+  pion_aio_test_guard_error = EINVAL;
+  pion_aio_test_room = 4;
+  char *low, *mine;
+  int light, shared;
+  pion_aio_test_protect_nth = 1;
+  CHECK(!pion_aio_test_map(0, 1, &mine, &shared));
+  void *k = pion_aio_test_next_stack(&low, &light);
+  CHECK(k && !light);
+  pion_aio_test_fail_protect = 1;
+  void *own = pion_aio_test_map(0, 1, &mine, &shared);
+  pion_aio_test_fail_protect = 0;
+  CHECK(own && shared && mine == low + pion_aio_test_span);
+  hits_guard(mine);
+  pion_aio_test_unmap(own);
+  pion_aio_test_unmap(k);
+  pion_aio_test_guard_error = 0;
+  pion_aio_test_room = 0;
+  IS(area_maps((uintptr_t)low, (uintptr_t)low + 4 * pion_aio_test_span), 0);
+}
+static void parallel_guards(void) {
+  int available = marks_pages();
+  g_cores = 2;
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 64);
+  CHECK(io > 0);
+  IS(pion_aio_group_enter(io), 0);
+  /* Ask for enough stacks to take the next ones from a shared area. */
+  char *low;
+  int light;
+  for (int i = 0; i < 4; i++) {
+    void *k = pion_aio_test_next_stack(&low, &light);
+    CHECK(k);
+    if (!i) {
+      CHECK(!light);
+      IS(atomic_load(&pion_aio_test_attempts), 0);
+    }
+    hits_guard(low);
+    pion_aio_test_unmap(k);
+  }
+  RUN(guard_in_child(available, 0));
+  RUN(guard_in_child(available, 1));
+  if (available) RUN(locked_guard());
+  RUN(refused_guard(EINVAL, 1));
+  RUN(refused_guard(EPERM, 1));
+  RUN(refused_guard(-1, 2));
+  RUN(short_batch());
+  RUN(bare_area());
+  RUN(beside_area());
+  pion_aio_test_guard_reset();
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(io), 0);
+  no_stacks();
+}
 static void test_areas(void) {
   int64_t began = now_us();
   pion_aio_test_first = 8;
@@ -5166,6 +5397,13 @@ static void test_areas(void) {
   RUN(test_full_areas());
   RUN(test_stack_failures());
   RUN(test_share_area());
+  int emulated = pion_aio_test_emulate;
+  pion_aio_test_guard_reset();
+  pion_aio_test_first = 16000;
+  pion_aio_test_emulate = 0;
+  RUN(parallel_guards());
+  pion_aio_test_first = 8;
+  pion_aio_test_emulate = emulated;
   for (g_cores = 1; g_cores <= 2; g_cores++) {
     int32_t before = atomic_load(&pion_aio_test_guards);
     int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);

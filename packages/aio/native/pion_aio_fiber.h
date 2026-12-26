@@ -1458,10 +1458,14 @@ static char *stack_room(int32_t *n) {
 #endif
 
 #ifdef __linux__
-/* mprotect costs less but needs two mappings per stack. Leave half of the usual 65530 to the rest of the
- * program. Since Linux 6.13 the kernel can mark the pages themselves, with no split in the mapping. */
+/* With one thread mprotect costs less, but needs two mappings per stack. Leave half of the usual
+ * 65530 to the rest of the program. With several threads each mprotect holds up the others. Since
+ * Linux 6.13 the kernel can mark the pages themselves, without taking the write lock on the map. */
 #ifndef MADV_GUARD_INSTALL
 #define MADV_GUARD_INSTALL 102
+#endif
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
 #endif
 #ifndef FIRST_STACKS
 #define FIRST_STACKS 16000
@@ -1470,17 +1474,24 @@ static char *stack_room(int32_t *n) {
 /* Only the separate stack test changes these, before it starts any tasks. */
 int32_t pion_aio_test_first = FIRST_STACKS, pion_aio_test_emulate;
 const size_t pion_aio_test_span = FIBER_STACK;
+int32_t pion_aio_test_guard_error, pion_aio_test_protect_nth;
+_Atomic int32_t pion_aio_test_attempts;
 int32_t pion_aio_test_fail_protect, pion_aio_test_fail_guard, pion_aio_test_fail_unmap;
 _Atomic int32_t pion_aio_test_guards;
 static int stack_fail(void) { errno = ENOMEM; return -1; }
 static int stack_protect(void *p, size_t n, int prot) {
+  if (pion_aio_test_protect_nth && !--pion_aio_test_protect_nth) return stack_fail();
   return pion_aio_test_fail_protect ? stack_fail() : mprotect(p, n, prot);
 }
 static int stack_advise(void *p, size_t n, int what) {
+  if (what == MADV_POPULATE_READ && pion_aio_test_emulate) return access(p, F_OK); /* EFAULT with mprotect too */
   if (what != MADV_GUARD_INSTALL) return madvise(p, n, what);
+  atomic_fetch_add(&pion_aio_test_attempts, 1);
+  if (pion_aio_test_guard_error < 0) return 0; /* says yes, and does nothing */
+  if (pion_aio_test_guard_error) { errno = pion_aio_test_guard_error; return -1; }
   if (pion_aio_test_fail_guard) return stack_fail();
   int r = pion_aio_test_emulate ? mprotect(p, n, PROT_NONE) : madvise(p, n, what);
-  if (!r) atomic_fetch_add(&pion_aio_test_guards, 1);
+  if (!r && n >= FIBER_GUARD) atomic_fetch_add(&pion_aio_test_guards, 1);
   return r;
 }
 static int stack_unmap(void *p, size_t n) {
@@ -1494,17 +1505,17 @@ static int stack_unmap(void *p, size_t n) {
 #define STACK_LIMIT FIRST_STACKS
 #endif
 _Static_assert(STACKS_AT_ONCE > 0 && STACKS_AT_ONCE <= 64, "one bit per stack");
-static _Atomic int32_t g_protected, g_no_guards;
+static _Atomic int32_t g_protected, g_guards; /* 0 unknown, -1 unavailable, 1 supported */
 
 /* Returning every other stack with munmap would again cut the mapping into as many pieces. Give back
  * whole areas only. Until then others can take any free place, even after the thread that made it left. */
 typedef struct area {
   struct area *next, **link; /* on this list while it has room */
   char *low;
-  int32_t n;
-  uint64_t free;
+  int32_t n, mapped; /* with a guard, and with room for one */
+  uint64_t free, protected;
 } area;
-static area *g_areas;
+static area *g_areas, *g_bare; /* the second has got no guard yet */
 static void area_add(area *a) {
   if ((a->next = g_areas)) a->next->link = &a->next;
   a->link = &g_areas;
@@ -1523,41 +1534,107 @@ static void area_back(area *a, char *m) {
   if (gone) area_remove(a);
   pthread_mutex_unlock(&g_area_lock);
   if (gone) {
-    if (!munmap(a->low, (size_t)a->n * FIBER_STACK)) { free(a); return; }
+    if (!munmap(a->low, (size_t)a->mapped * FIBER_STACK)) {
+      atomic_fetch_sub_explicit(&g_protected, __builtin_popcountll(a->protected), memory_order_relaxed);
+      free(a);
+      return;
+    }
     /* Even taking out a whole area can split a mapping at the limit. Keep it usable in that case. */
     pthread_mutex_lock(&g_area_lock);
     area_add(a);
     pthread_mutex_unlock(&g_area_lock);
   }
 }
-static char *area_stack(area **from) {
-  if (atomic_load_explicit(&g_no_guards, memory_order_relaxed)) return NULL;
+/* One thread sets up the next area for all, before any of them begins to use a stack.
+ * On older kernels set all guards with mprotect. Even at the mapping limit, keep as many
+ * as were made. Where the kernel can mark pages instead, leave those to each task.
+ *
+ * On x86-64 a page table covers 2 MiB. Half of the 1 MiB guards fit in the same table
+ * as the top of the preceding stack. For the others save a page table with mprotect
+ * while there are plenty of mappings. */
+static void area_guard(area *a, int marks) {
+  a->n = a->mapped;
+  a->protected = 0;
+  if (marks && (a->n == 1 || atomic_load_explicit(&g_protected, memory_order_relaxed) >= STACK_LIMIT)) return;
+  for (int i = 0; i < a->n; i++) {
+    char *p = a->low + (size_t)i * FIBER_STACK;
+    uintptr_t at = (uintptr_t)p % (2 * FIBER_GUARD);
+    if (marks && i && at && at <= FIBER_GUARD) continue;
+    if (mprotect(p, FIBER_GUARD, PROT_NONE)) {
+      if (!marks) a->n = i;
+      break;
+    }
+    a->protected |= UINT64_C(1) << i;
+  }
+  atomic_fetch_add_explicit(&g_protected, __builtin_popcountll(a->protected), memory_order_relaxed);
+}
+/* Whether the kernel can mark pages: 1 yes, -1 no, 0 cannot tell now. First without a page, as EINVAL on an actual
+ * mapping can just mean it is locked. QEMU runs programs for other processors and says yes to any advice, but does
+ * nothing: see that a marked page is out of reach. */
+static int guards_known(void) {
+  if (madvise(NULL, 0, MADV_GUARD_INSTALL)) return errno == EINVAL || errno == ENOSYS || errno == EPERM || errno == EACCES ? -1 : 0;
+  char *p = mmap(NULL, 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) return 0;
+  int there = madvise(p, 1, MADV_GUARD_INSTALL) || (madvise(p, 1, MADV_POPULATE_READ) && errno == EFAULT);
+  munmap(p, 1);
+  return there ? 1 : -1;
+}
+static char *area_stack(area **from, int together) {
   pthread_mutex_lock(&g_area_lock);
+  if (!atomic_load(&g_guards)) atomic_store(&g_guards, guards_known());
+  int marks = atomic_load(&g_guards) > 0;
+  if (!marks && !together && !g_areas) { /* a place that is free takes no mapping more, whoever opened the area */
+    pthread_mutex_unlock(&g_area_lock);
+    return NULL;
+  }
+  area *spare = NULL;
+  if (!g_areas) {
+    pthread_mutex_unlock(&g_area_lock);
+    if (!(spare = malloc(sizeof *spare))) return NULL;
+#if defined(__SANITIZE_ADDRESS__)
+    /* When full, only the stacks point to it. LeakSanitizer does not scan those mappings. */
+    __lsan_ignore_object(spare);
+#endif
+    pthread_mutex_lock(&g_area_lock);
+  }
+  /* Another thread may have opened one. Only one sets up the next batch. */
   area *a = g_areas;
   if (!a) {
-    pthread_mutex_unlock(&g_area_lock);
-    if (!(a = malloc(sizeof *a))) return NULL;
-    a->n = STACKS_AT_ONCE;
-    if (!(a->low = stack_room(&a->n))) { free(a); return NULL; }
-#if defined(__SANITIZE_ADDRESS__)
-    /* When full, only the stacks themselves point to it. LeakSanitizer does not scan those mappings. */
-    __lsan_ignore_object(a);
-#endif
+    if ((a = g_bare)) g_bare = NULL;
+    else {
+      a = spare;
+      spare = NULL;
+      a->mapped = STACKS_AT_ONCE;
+      a->low = stack_room(&a->mapped);
+    }
+    if (a->low) area_guard(a, marks);
+    if (!a->low || !a->n) {
+      if (a->low) { /* at the limit there may be no mapping left to take it out again either: the next one tries with it */
+        g_bare = a;
+        a = NULL;
+      }
+      pthread_mutex_unlock(&g_area_lock);
+      free(a);
+      free(spare);
+      return NULL;
+    }
     a->free = area_all(a);
-    pthread_mutex_lock(&g_area_lock);
     area_add(a);
   }
-  char *m = a->low + (size_t)__builtin_ctzll(a->free) * FIBER_STACK;
+  int i = __builtin_ctzll(a->free);
+  char *m = a->low + (size_t)i * FIBER_STACK;
   if (!(a->free &= a->free - 1)) area_remove(a);
   pthread_mutex_unlock(&g_area_lock);
-  if (madvise(m, FIBER_GUARD, MADV_GUARD_INSTALL)) {
-    if (errno == EINVAL || errno == ENOSYS) atomic_store(&g_no_guards, 1);
+  if (spare) free(spare);
+  if (!(a->protected & (UINT64_C(1) << i)) && (!marks || madvise(m, FIBER_GUARD, MADV_GUARD_INSTALL))) {
+    if (marks && (errno == EPERM || errno == EACCES || errno == ENOSYS)) atomic_store(&g_guards, -1);
     area_back(a, m);
     return NULL;
   }
   *from = a;
   return m;
 }
+
 #endif
 
 static void tid_back(uint32_t tid);
@@ -1695,9 +1772,11 @@ static char *protected_stack(sched *s) {
 static stack *stack_map(sched *s) {
 #ifdef __linux__
   area *a = NULL;
-  int first = atomic_load_explicit(&g_protected, memory_order_relaxed) < STACK_LIMIT;
-  char *m = first ? protected_stack(s) : area_stack(&a);
-  if (!m) m = first ? area_stack(&a) : protected_stack(s);
+  /* An idler and the first few tasks need no batch of 64. */
+  int together = s->seats && s->nmade >= 4;
+  int first = !together && atomic_load_explicit(&g_protected, memory_order_relaxed) < STACK_LIMIT;
+  char *m = first ? protected_stack(s) : area_stack(&a, together);
+  if (!m) m = first ? area_stack(&a, s->seats != NULL) : protected_stack(s);
 #else
   char *m = protected_stack(s);
 #endif
@@ -1737,15 +1816,31 @@ void pion_aio_test_unmap(void *p);
 void *pion_aio_test_map(int many, int old, char **low, int *light) {
   sched s = {0};
   if (many) atomic_fetch_add(&g_protected, STACK_LIMIT);
-  int was = old ? atomic_exchange(&g_no_guards, 1) : 0;
+  int was = old ? atomic_exchange(&g_guards, -1) : 0;
   stack *k = stack_map(&s);
   if (s.nroom) munmap(s.room, (size_t)s.nroom * FIBER_STACK); /* mprotect failed */
-  if (old) atomic_store(&g_no_guards, was);
+  if (old) atomic_store(&g_guards, was);
   if (many) atomic_fetch_sub(&g_protected, STACK_LIMIT);
   if (k) { *low = k->low; *light = k->area != NULL; }
   return k;
 }
 void pion_aio_test_unmap(void *p) { stack_free(p); }
+void *pion_aio_test_next_stack(char **low, int *light);
+void pion_aio_test_guard_reset(void);
+void *pion_aio_test_next_stack(char **low, int *light) {
+  stack *k = stack_map(t_sched);
+  if (k) {
+    *low = k->low;
+    area *a = k->area;
+    size_t i = a ? (size_t)(k->low - a->low) / FIBER_STACK : 0;
+    *light = a && !(a->protected & (UINT64_C(1) << i));
+  }
+  return k;
+}
+void pion_aio_test_guard_reset(void) {
+  atomic_store(&g_guards, 0);
+  atomic_store(&pion_aio_test_attempts, 0);
+}
 #endif
 static void room_back(sched *s) {
 #ifdef _WIN32

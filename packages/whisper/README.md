@@ -34,7 +34,7 @@ First, once for each computer:
 | --- | --- |
 | Linux (Debian, Ubuntu) | `sudo apt update && sudo apt install git curl python3 build-essential procps` |
 | macOS, arm64 | `xcode-select --install` |
-| Windows, x86-64 | [MSYS2](https://www.msys2.org), and in its UCRT64 window `pacman -S git python mingw-w64-ucrt-x86_64-gcc`. Not followed from zero yet |
+| Windows, x86-64 | [MSYS2](https://www.msys2.org), and in its UCRT64 window `pacman -S git python mingw-w64-ucrt-x86_64-gcc` |
 
 1. Install [Pion](https://github.com/AFK-surf/pion). It compiles itself, which takes a minute or two:
 
@@ -158,7 +158,7 @@ First, once for each computer:
    pionc run . -- tiny-q5_1 jfk.wav
    ```
 
-   This prints:
+   This prints (another processor may put a comma or a time a little differently):
 
    ```text
    0 ms to 10600 ms: And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.

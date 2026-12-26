@@ -133,7 +133,7 @@
 
 `ffmpeg`、`ffprobe`、`ffplay` 的每一个选项在这里怎么写，或者为什么没有：[OPTIONS.zh.md](OPTIONS.zh.md)。
 
-`-filter_complex` 写在 `graph` 里，名字照旧：`[0:v]` 是第一个输入的画面，`[1:a:0]` 是第二个输入的第一条声音。`-map` 对应 `map`，`-vf` 对应 `filter`，`-af` 对应 `audio_filter`；编码器的选项写进 `VideoConfig.options` 和 `AudioConfig.options`，封装格式的选项写进 `WriterConfig.options`。滤镜要读的文件，必须列在 `files` 里，写完整路径。
+`-filter_complex` 写在 `graph` 里，名字照旧：`[0:v]` 是第一个输入的画面，`[1:a:0]` 是第二个输入的第一条声音。`-map` 对应 `map`，`-vf` 对应 `filter`，`-af` 对应 `audio_filter`；编码器的选项写进 `VideoConfig.options` 和 `AudioConfig.options`，封装格式的选项写进 `WriterConfig.options`。滤镜要读的文件，必须列在 `files` 里，写完整路径。Windows 的路径里有冒号，写进滤镜时要经过 `filter_path`：`filter="subtitles=\{ffmpeg::filter_path(srt)}", files=[srt]`。
 
 要显示进度、能中途取消，或者有几个输入和输出：
 
@@ -457,6 +457,16 @@ let look = ffmpeg::Filter::open(
   files=[cube, srt], // absolute paths
 )?
 ```
+
+`text` 和 `gpl` 这两份不带字体，字体从哪来看系统。要接着写的，都写在滤镜 `subtitles=…` 后面：
+
+| | 字体从哪来 | 中文 |
+| --- | --- | --- |
+| Windows | 系统的 | 直接就能画 |
+| macOS | 系统的 | 接着写 `:force_style='FontName=Hiragino Sans GB'`，不然画成方框，有时整行都没有 |
+| Linux | 只有你给的文件夹，按名字找。不给的话，**一个字都不会出现，也不报错**。接着写 `:fontsdir=/usr/share/fonts/truetype/dejavu:force_style='FontName=DejaVu Sans'`，文件夹也要列进 `files` | 换成有中文的字体，例如 Noto Sans CJK SC |
+
+在 macOS 上，只写这台电脑里有的字体：没装、但苹果提供下载的，系统会弹出窗口问要不要下载，有人点了程序才继续。
 
 字体里缺字，FFmpeg 不当成错误：它会画成方框；完全找不到字体时，会把整行都漏掉。所以最后一张画面出来之后，要问一下。三种回答分别是：这个字体缺哪些字；没有这个字体，用到它的行都不在画面里；无法判断：
 
@@ -1197,7 +1207,7 @@ fr.close()?
 
 ## 安装和许可证
 
-在 Linux、macOS 和 Windows 上什么都不用装。`pionc build` 第一次会从本仓库的发布页下载 FFmpeg 9.0.3，和包里写死的 SHA-256 核对，再把它的六个库放到你的程序旁边，许可证放在 `licenses/ffmpeg/`。发布程序时把它们一起带上。在 Windows 上用 MinGW 的 GCC 编译的话，还要带上 `gcc.exe` 旁边的 `libwinpthread-1.dll`，不然程序在没装这个编译器的电脑上打不开。
+在 Linux、macOS 和 Windows 上什么都不用装。`pionc build` 第一次会从本仓库的发布页下载 FFmpeg 9.0.3，和包里写死的 SHA-256 核对，再把它的六个库放到你的程序旁边，许可证放在 `licenses/ffmpeg/`。发布程序时把它们一起带上。在 Windows 上，如果你的 MinGW GCC 比较旧（例如 14.2），还要带上 `gcc.exe` 旁边的 `libwinpthread-1.dll`，不然程序在没装这个编译器的电脑上打不开；MSYS2 现在装的 GCC 16 不用。`pionc diag deps app.exe` 会列出程序要哪些库。
 
 ### 带哪一份 FFmpeg
 

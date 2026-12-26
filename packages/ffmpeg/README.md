@@ -133,7 +133,7 @@ The Pion lines, here and below, go into a function that returns `Result[.., ffmp
 
 Every option of `ffmpeg`, `ffprobe` and `ffplay`, one by one, with what to write here or why it is missing: [OPTIONS.md](OPTIONS.md).
 
-`-filter_complex` is `graph`, with the same names: `[0:v]` is the video of the first input, `[1:a:0]` the first sound of the second. `-map` is `map`, `-vf` is `filter`, `-af` is `audio_filter`; options of an encoder go into `VideoConfig.options` and `AudioConfig.options`, those of a container into `WriterConfig.options`. A file that a filter reads has to be listed in `files`, with its full path.
+`-filter_complex` is `graph`, with the same names: `[0:v]` is the video of the first input, `[1:a:0]` the first sound of the second. `-map` is `map`, `-vf` is `filter`, `-af` is `audio_filter`; options of an encoder go into `VideoConfig.options` and `AudioConfig.options`, those of a container into `WriterConfig.options`. A file that a filter reads has to be listed in `files`, with its full path. On Windows that has a colon in it, so write it into the filter with `filter_path`: `filter="subtitles=\{ffmpeg::filter_path(srt)}", files=[srt]`.
 
 With progress and a way to cancel, and with several inputs and outputs:
 
@@ -448,6 +448,16 @@ let look = ffmpeg::Filter::open(
   files=[cube, srt], // absolute paths
 )?
 ```
+
+The builds `text` and `gpl` bring no fonts; where those come from depends on the system. What has to be added goes after `subtitles=…` in the filter:
+
+| | Where fonts come from | Chinese |
+| --- | --- | --- |
+| Windows | the system | drawn as it is |
+| macOS | the system | add `:force_style='FontName=Hiragino Sans GB'`, or it comes as boxes, sometimes without the whole line |
+| Linux | only the folder that you name, by the name of the font. Without one **no text appears at all, and that is no error**. Add `:fontsdir=/usr/share/fonts/truetype/dejavu:force_style='FontName=DejaVu Sans'`, and list the folder in `files` too | take a font that has it, Noto Sans CJK SC for example |
+
+On macOS name only fonts that are on the computer: for one that is not, but that Apple offers for download, the system asks in a window, and the program goes on once somebody has answered.
 
 A font that lacks characters is no error to FFmpeg: it draws boxes, or leaves out the whole line when it finds no font at all. So ask, once the last picture came out:
 
@@ -1156,7 +1166,7 @@ What a program written for an older version may notice, and what to do about it.
 
 ## Installing and licence
 
-On Linux, macOS and Windows there is nothing to install. `pionc build` downloads FFmpeg 9.0.3 once from this repository's releases, compares it with the SHA-256 in this package, and puts its six libraries beside your program, with its licences in `licenses/ffmpeg/`. Ship them together. On Windows, if you build with the GCC of MinGW, ship its `libwinpthread-1.dll` too, which lies beside `gcc.exe`: without it the program does not start on a computer that has no such compiler.
+On Linux, macOS and Windows there is nothing to install. `pionc build` downloads FFmpeg 9.0.3 once from this repository's releases, compares it with the SHA-256 in this package, and puts its six libraries beside your program, with its licences in `licenses/ffmpeg/`. Ship them together. On Windows, if your GCC of MinGW is an older one (14.2, for example), ship its `libwinpthread-1.dll` too, which lies beside `gcc.exe`: without it the program does not start on a computer that has no such compiler. With GCC 16, which MSYS2 installs today, it needs none. `pionc diag deps app.exe` lists the libraries that a program asks for.
 
 ### Which FFmpeg comes along
 

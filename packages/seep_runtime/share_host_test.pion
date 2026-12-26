@@ -4,6 +4,17 @@ import "dstate_sync"
 import "fs_ops"
 import "seep"
 
+fn share_event_name(ev : ShareHostEvent) -> String {
+  match ev {
+    BlockStored(_) => "BlockStored"
+    PeersDiscovered(entries) => "PeersDiscovered(" + entries.length().to_string() + ")"
+    HeadChanged => "HeadChanged"
+    IgnoredOffer => "IgnoredOffer"
+    Served => "Served"
+    Idle => "Idle"
+  }
+}
+
 fn share_result[T](result : Result[T, RuntimeError], label : String = "") -> T {
   match result {
     Ok(value) => value
@@ -117,7 +128,8 @@ fn run_share_pair(w : World, via_relay : Bool, force_miss : Bool = false) -> Uni
         share_result(host.connect(w, .DirectTcp(fd), false), "peer a connect direct")
       }
       expect(share_relay_listener_count() <= 2, "maximum two active sharing relay slots")
-      expect(share_result(host.receive(w, peer), "peer a receive serve") is Served, "serve first verified block")
+      let ev_serve_a = share_result(host.receive(w, peer), "peer a receive serve")
+      expect(ev_serve_a is Served, "serve first verified block, got " + share_event_name(ev_serve_a))
       let incoming_block = seep::ShareBlockRef::{digest: incoming.digest, index: 0}
       if !via_relay {
         let unauthorized = seep::ShareBlockRef::{digest: foreign.digest, index: 0}
@@ -126,12 +138,15 @@ fn run_share_pair(w : World, via_relay : Bool, force_miss : Bool = false) -> Uni
       }
       expect(!store.has_blob_chunk(incoming.digest, 0), "the host starts without the incoming block")
       share_result(host.request_block(w, peer, incoming_block), "peer a request_block incoming")
-      expect(share_result(host.receive(w, peer), "peer a receive block") is BlockStored(_), "store a verified block from the guest")
+      let ev_block_a = share_result(host.receive(w, peer), "peer a receive block")
+      expect(ev_block_a is BlockStored(_), "store a verified block from the guest, got " + share_event_name(ev_block_a))
       expect(share_result(store.read_blob_chunk(incoming.digest, 0, 0, 40), "peer a read_blob_chunk incoming") == "block held by the guest".to_bytes(),
         "guest-to-host data survives the native file write")
-      expect(share_result(host.receive(w, peer), "peer a receive offer") is IgnoredOffer, "an unchanged offer emits no head update")
-      expect(share_result(host.receive(w, peer), "peer a receive pex") is PeersDiscovered(entries) && entries.length() == 1,
-        "receive encrypted peer exchange")
+      let ev_offer_a = share_result(host.receive(w, peer), "peer a receive offer")
+      expect(ev_offer_a is IgnoredOffer, "an unchanged offer emits no head update, got " + share_event_name(ev_offer_a))
+      let ev_pex_a = share_result(host.receive(w, peer), "peer a receive pex")
+      expect(ev_pex_a is PeersDiscovered(entries) && entries.length() == 1,
+        "receive encrypted peer exchange, got " + share_event_name(ev_pex_a))
       share_result(host.request_block(w, peer, incoming_block), "peer a request_block corrupt")
       expect(host.receive(w, peer).is_err() && host.is_blacklisted(peer), "corrupted block disconnects and bans its pseudonym")
       share_result(host.revoke(w, signing_seed.to_bytes()), "peer a revoke")
@@ -156,10 +171,12 @@ fn run_share_pair(w : World, via_relay : Bool, force_miss : Bool = false) -> Uni
         share_result(host.dial_lan(w, "127.0.0.1", packet.to_bytes()), "peer b dial_lan")
       }
       share_result(host.request_block(w, peer, seep::ShareBlockRef::{digest: source.digest, index: 0}), "peer b request_block source")
-      expect(share_result(host.receive(w, peer), "peer b receive block") is BlockStored(_), "guest receives a full block")
+      let ev_block_b = share_result(host.receive(w, peer), "peer b receive block")
+      expect(ev_block_b is BlockStored(_), "guest receives a full block, got " + share_event_name(ev_block_b))
       expect(share_result(storage.read_blob_chunk(source.digest, 0, 0, seep::share_block_bytes), "peer b read_blob_chunk source") == Bytes::new(seep::share_block_bytes),
         "the complete first block is durable")
-      expect(share_result(host.receive(w, peer), "peer b receive serve") is Served, "guest can seed the other direction")
+      let ev_serve_b = share_result(host.receive(w, peer), "peer b receive serve")
+      expect(ev_serve_b is Served, "guest can seed the other direction, got " + share_event_name(ev_serve_b))
       let addr = Bytes::new(16)
       addr[10] = (255).to_byte()
       addr[11] = (255).to_byte()
@@ -390,7 +407,8 @@ test "share host idle receive preserves connection for subsequent block request"
       let fd = tcp_accept(w, listener)
       tcp_close(w, listener)
       let peer = share_result(host.connect(w, .DirectTcp(fd), false))
-      expect(share_result(host.receive(w, peer)) is Served, "serve requested block after guest idle waits")
+      let ev_idle_serve = share_result(host.receive(w, peer))
+      expect(ev_idle_serve is Served, "serve requested block after guest idle waits, got " + share_event_name(ev_idle_serve))
       expect(done.recv() == Some(true), "guest finished")
       host.close(w)
     })
@@ -404,7 +422,8 @@ test "share host idle receive preserves connection for subsequent block request"
       expect(share_result(host.receive(w, peer, timeout_ms=80)) is Idle, "second idle receive")
       let manifest = share_manifest(payload.to_bytes())
       share_result(host.request_block(w, peer, seep::ShareBlockRef::{digest: manifest.digest, index: 0}))
-      expect(share_result(host.receive(w, peer, timeout_ms=2000)) is BlockStored(_), "receive block on same connection")
+      let ev_idle_block = share_result(host.receive(w, peer, timeout_ms=2000))
+      expect(ev_idle_block is BlockStored(_), "receive block on same connection, got " + share_event_name(ev_idle_block))
       expect(share_result(store.read_blob_chunk(manifest.digest, 0, 0, 64)) == payload.to_bytes(), "block contents match")
       let _ = done.send(true)
       host.close(w)
@@ -696,8 +715,10 @@ test "share host does not leak connect or receive cancel tokens to later calls" 
       let fd = tcp_accept(w, listener)
       tcp_close(w, listener)
       let peer = share_result(host.connect(w, .DirectTcp(fd), false))
-      expect(share_result(host.receive(w, peer, timeout_ms=2000)) is Served, "serve first block")
-      expect(share_result(host.receive(w, peer, timeout_ms=2000)) is Served, "serve second block")
+      let ev_noleak_s1 = share_result(host.receive(w, peer, timeout_ms=2000))
+      expect(ev_noleak_s1 is Served, "serve first block, got " + share_event_name(ev_noleak_s1))
+      let ev_noleak_s2 = share_result(host.receive(w, peer, timeout_ms=2000))
+      expect(ev_noleak_s2 is Served, "serve second block, got " + share_event_name(ev_noleak_s2))
       expect(done.recv() == Some(true), "guest verified no token leak")
       host.close(w)
     })
@@ -712,15 +733,17 @@ test "share host does not leak connect or receive cancel tokens to later calls" 
       cancel_a.store(1)
       let manifest = share_manifest(payload.to_bytes())
       share_result(host.request_block(w, peer, seep::ShareBlockRef::{digest: manifest.digest, index: 0}))
-      expect(share_result(host.receive(w, peer, timeout_ms=2000)) is BlockStored(_),
-        "request_block and receive succeed after connect cancel token fires")
+      let ev_noleak_b1 = share_result(host.receive(w, peer, timeout_ms=2000))
+      expect(ev_noleak_b1 is BlockStored(_),
+        "request_block and receive succeed after connect cancel token fires, got " + share_event_name(ev_noleak_b1))
       let cancel_b = AtomicInt::new(0)
       expect(share_result(host.receive(w, peer, timeout_ms=80, cancel=Some(cancel_b))) is Idle,
         "idle receive succeeds with cancel token")
       cancel_b.store(1)
       share_result(host.request_block(w, peer, seep::ShareBlockRef::{digest: manifest.digest, index: 0}))
-      expect(share_result(host.receive(w, peer, timeout_ms=2000)) is BlockStored(_),
-        "request_block succeeds after idle receive cancel token fires")
+      let ev_noleak_b2 = share_result(host.receive(w, peer, timeout_ms=2000))
+      expect(ev_noleak_b2 is BlockStored(_),
+        "request_block succeeds after idle receive cancel token fires, got " + share_event_name(ev_noleak_b2))
       let _ = done.send(true)
       host.close(w)
     })

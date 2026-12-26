@@ -239,6 +239,8 @@ struct RelayClientConn {
   mut read_credit : Int
   mut pending_rx : Bytes
   mut pending_forwarded : Array[Int]
+  mut delivering : Bool
+  mut pending_close_after_rx : Bool
   mut closing : Bool
   mut closing_deadline_ms : Int64
 }
@@ -314,6 +316,7 @@ fn relay_update_interest(
   c : RelayClientConn,
 ) -> Unit {
   let want_read = !c.closing &&
+  !c.pending_close_after_rx &&
   (match c.mode {
     RelayConnMode::Detecting | RelayConnMode::WsHandshake => true
     RelayConnMode::TcpMeet =>
@@ -406,6 +409,58 @@ fn relay_mark_closing(c : RelayClientConn, now : Int64) -> Unit {
   }
 }
 
+fn relay_arm_pending_close(
+  w : World,
+  poller : net::Poller,
+  conns : Map[Int, RelayClientConn],
+  c : RelayClientConn,
+  now : Int64,
+) -> Unit {
+  if !c.pending_close_after_rx {
+    c.pending_close_after_rx = true
+    c.closing_deadline_ms = now + relay_closing_drain_timeout_ms
+  }
+  relay_update_interest(w, poller, conns, c)
+}
+
+fn relay_expire_closing_conns(
+  w : World,
+  poller : net::Poller,
+  conns : Map[Int, RelayClientConn],
+  fd_to_id : Map[Int, Int],
+  core : seep::RelayCore,
+  after : Int64,
+) -> Unit {
+  let expired_closing : Array[Int] = []
+  let expired_pending_close : Array[Int] = []
+  for cid in conns.keys() {
+    match conns.get(cid) {
+      Some(c) =>
+      if c.closing && after >= c.closing_deadline_ms {
+        expired_closing.push(cid)
+      } else if !c.closing && c.pending_close_after_rx && after >= c.closing_deadline_ms {
+        expired_pending_close.push(cid)
+      }
+      None => ()
+    }
+  }
+  let mut ei = 0
+  while ei < expired_closing.length() {
+    relay_close_conn(w, poller, conns, fd_to_id, expired_closing[ei])
+    ei = ei + 1
+  }
+  let mut pi = 0
+  while pi < expired_pending_close.length() {
+    let cid = expired_pending_close[pi]
+    if conns.get(cid).is_some() {
+      relay_close_conn(w, poller, conns, fd_to_id, cid)
+      let acts = core.step(seep::RelayEvent::Closed(cid), after)
+      relay_apply_actions(w, poller, conns, fd_to_id, core, acts, after, 0)
+    }
+    pi = pi + 1
+  }
+}
+
 fn relay_refresh_self_and_peer_interest(
   w : World,
   poller : net::Poller,
@@ -458,27 +513,86 @@ fn relay_flush_and_ack(
 ) -> Unit {
   if net::wq_is_empty(c.wq) {
     relay_ack_pending_forwarded(w, poller, conns, fd_to_id, core, c, now)
-    if c.closing {
-      relay_close_conn(w, poller, conns, fd_to_id, c.id)
-    } else {
-      relay_refresh_self_and_peer_interest(w, poller, conns, c)
+    if conns.get(c.id).is_some() {
+      if c.closing && net::wq_is_empty(c.wq) {
+        relay_close_conn(w, poller, conns, fd_to_id, c.id)
+      } else {
+        relay_refresh_self_and_peer_interest(w, poller, conns, c)
+      }
     }
     return
   }
   match net::wq_flush_result(w, c.fd, c.wq) {
     net::FlushResult::Flushed => {
       relay_ack_pending_forwarded(w, poller, conns, fd_to_id, core, c, now)
-      if c.closing {
-        relay_close_conn(w, poller, conns, fd_to_id, c.id)
-      } else {
-        relay_refresh_self_and_peer_interest(w, poller, conns, c)
+      if conns.get(c.id).is_some() {
+        if c.closing && net::wq_is_empty(c.wq) {
+          relay_close_conn(w, poller, conns, fd_to_id, c.id)
+        } else {
+          relay_refresh_self_and_peer_interest(w, poller, conns, c)
+        }
       }
     }
     net::FlushResult::WouldBlock => relay_refresh_self_and_peer_interest(w, poller, conns, c)
     net::FlushResult::Error => {
-      let acts = core.step(seep::RelayEvent::Closed(c.id), now)
+      let cid = c.id
+      relay_close_conn(w, poller, conns, fd_to_id, cid)
+      let acts = core.step(seep::RelayEvent::Closed(cid), now)
       relay_apply_actions(w, poller, conns, fd_to_id, core, acts, now, 0)
-      relay_close_conn(w, poller, conns, fd_to_id, c.id)
+    }
+  }
+}
+
+fn id_in_array(arr : Array[Int], target : Int) -> Bool {
+  let mut i = 0
+  while i < arr.length() {
+    if arr[i] == target {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn push_unique_id(ids : Array[Int], id : Int) -> Unit {
+  if !id_in_array(ids, id) {
+    ids.push(id)
+  }
+}
+
+fn relay_max_read_bytes(conns : Map[Int, RelayClientConn], c : RelayClientConn) -> Int {
+  if c.closing || c.pending_close_after_rx {
+    return 0
+  }
+  let peer_bp = relay_peer_backpressured(conns, c)
+  match c.outer_tls {
+    Some(_) =>
+    match c.mode {
+      RelayConnMode::Detecting | RelayConnMode::WsHandshake => 16384
+      RelayConnMode::PktWs =>
+      if relay_ws_buffered_len(c) < 65536 { 16384 } else { 0 }
+      RelayConnMode::TcpMeet | RelayConnMode::WsFrames =>
+      if c.read_credit <= 0 || c.pending_rx.length() > 0 || peer_bp { 0 } else { relay_read_chunk_bytes }
+    }
+    None =>
+    match c.mode {
+      RelayConnMode::Detecting | RelayConnMode::WsHandshake => 4096
+      RelayConnMode::PktWs =>
+      if relay_ws_buffered_len(c) < 65536 { 16384 } else { 0 }
+      RelayConnMode::TcpMeet =>
+      if c.read_credit > 0 && c.pending_rx.length() == 0 && !peer_bp {
+        if c.read_credit < relay_read_chunk_bytes { c.read_credit } else { relay_read_chunk_bytes }
+      } else {
+        0
+      }
+      RelayConnMode::WsFrames => {
+        let cap = seep::meet_buffer_bytes + 14 - relay_ws_buffered_len(c)
+        if c.read_credit > 0 && c.pending_rx.length() == 0 && cap > 0 && !peer_bp {
+          if cap < relay_read_chunk_bytes { cap } else { relay_read_chunk_bytes }
+        } else {
+          0
+        }
+      }
     }
   }
 }
@@ -493,9 +607,27 @@ fn relay_deliver_received(
   data : Bytes,
   now : Int64,
 ) -> Unit {
+  if c.peer_id == 0 {
+    if data.length() > 0 && !c.closing && conns.get(c.id).is_some() {
+      let is_keepalive = data.length() == 1 && data[0] == seep::meet_keepalive_byte
+      if !is_keepalive {
+        c.read_credit = if data.length() >= c.read_credit { 0 } else { c.read_credit - data.length() }
+      }
+      let acts = core.step(seep::RelayEvent::Received(c.id, data), now)
+      relay_apply_actions(w, poller, conns, fd_to_id, core, acts, now, c.id)
+    }
+    if conns.get(c.id).is_some() {
+      relay_update_interest(w, poller, conns, c)
+    }
+    return
+  }
   if data.length() > 0 {
     c.pending_rx = if c.pending_rx.length() == 0 { data } else { c.pending_rx.concat(data) }
   }
+  if c.delivering {
+    return
+  }
+  c.delivering = true
   while c.pending_rx.length() > 0 && c.read_credit > 0 && !c.closing && conns.get(c.id).is_some() {
     let take = if c.pending_rx.length() <= c.read_credit {
       c.pending_rx.length()
@@ -514,6 +646,14 @@ fn relay_deliver_received(
     c.read_credit = c.read_credit - take
     let acts = core.step(seep::RelayEvent::Received(c.id, slice), now)
     relay_apply_actions(w, poller, conns, fd_to_id, core, acts, now, c.id)
+  }
+  c.delivering = false
+  if c.pending_close_after_rx && c.pending_rx.length() == 0 && !c.closing && conns.get(c.id).is_some() {
+    let cid = c.id
+    relay_close_conn(w, poller, conns, fd_to_id, cid)
+    let acts = core.step(seep::RelayEvent::Closed(cid), now)
+    relay_apply_actions(w, poller, conns, fd_to_id, core, acts, now, 0)
+    return
   }
   if conns.get(c.id).is_some() {
     relay_update_interest(w, poller, conns, c)
@@ -552,84 +692,111 @@ fn relay_apply_actions(
       None => ()
     }
   }
+  // Pass 1: apply state updates and enqueue outbound bytes (note: `relay_queue_wire`
+  // may still write wire bytes synchronously) without invoking core reentry
+  // (`core.step`, `relay_flush_and_ack`, or `relay_deliver_received`). This ensures
+  // stale `ReadLimit` actions emitted earlier in the same batch cannot overwrite
+  // newer credits restored during synchronous `Written` acks in Pass 2.
+  let close_core_ids : Array[Int] = []
+  let flush_ids : Array[Int] = []
+  let interest_ids : Array[Int] = []
+  let deliver_ids : Array[Int] = []
   let mut i = 0
   while i < actions.length() {
     match actions[i] {
       seep::RelayAction::Listening(id) =>
       match conns.get(id) {
         Some(c) => {
+          let mut failed = false
           if c.mode is RelayConnMode::WsFrames && !c.ws_upgraded {
             match websocket::try_build_server_handshake(c.sec_key, None) {
               Ok(resp) => {
                 if !relay_queue_wire(w, c, resp.to_bytes()) {
-                  relay_mark_closing(c, now)
+                  failed = true
                 } else {
                   c.ws_upgraded = true
                 }
               }
-              Err(_) => relay_mark_closing(c, now)
+              Err(_) => failed = true
             }
           }
-          c.read_credit = 16
-          relay_flush_and_ack(w, poller, conns, fd_to_id, core, c, now)
+          if failed {
+            push_unique_id(close_core_ids, id)
+          } else {
+            c.read_credit = 16
+            push_unique_id(flush_ids, id)
+          }
         }
         None => ()
       }
       seep::RelayAction::Reply(id, reply) =>
       match conns.get(id) {
-        Some(c) => {
-          match reply {
-            seep::RelayReply::Matched => {
-              let ready = Bytes::new(1)
-              ready[0] = seep::meet_ready_byte
-              if c.mode is RelayConnMode::WsFrames {
-                if !c.ws_upgraded {
-                  match websocket::try_build_server_handshake(c.sec_key, None) {
-                    Ok(resp) => {
-                      if !relay_queue_wire(w, c, resp.to_bytes()) {
-                        relay_mark_closing(c, now)
-                      } else {
-                        c.ws_upgraded = true
-                      }
+        Some(c) =>
+        match reply {
+          seep::RelayReply::Matched =>
+          if id_in_array(close_core_ids, id) || (c.peer_id > 0 && id_in_array(close_core_ids, c.peer_id)) {
+            ()
+          } else {
+            let mut failed = false
+            let ready = Bytes::new(1)
+            ready[0] = seep::meet_ready_byte
+            if c.mode is RelayConnMode::WsFrames {
+              if !c.ws_upgraded {
+                match websocket::try_build_server_handshake(c.sec_key, None) {
+                  Ok(resp) => {
+                    if !relay_queue_wire(w, c, resp.to_bytes()) {
+                      failed = true
+                    } else {
+                      c.ws_upgraded = true
                     }
-                    Err(_) => relay_mark_closing(c, now)
                   }
+                  Err(_) => failed = true
                 }
-                if !c.closing && !relay_queue_ws_binary(w, c, ready) {
-                  relay_mark_closing(c, now)
-                }
-              } else if !relay_queue_wire(w, c, ready) {
-                relay_mark_closing(c, now)
               }
+              if !failed && !relay_queue_ws_binary(w, c, ready) {
+                failed = true
+              }
+            } else if !relay_queue_wire(w, c, ready) {
+              failed = true
             }
-            _ => {
-              if c.mode is RelayConnMode::WsFrames {
-                let _ = relay_queue_wire(w, c, ws_build_http_error(reply.http_status()))
-              } else {
-                let code = Bytes::new(1)
-                code[0] = reply.tcp_code().to_byte()
-                let _ = relay_queue_wire(w, c, code)
-              }
-              relay_mark_closing(c, now)
+            if failed {
+              push_unique_id(close_core_ids, id)
+            } else {
+              push_unique_id(flush_ids, id)
             }
           }
-          relay_flush_and_ack(w, poller, conns, fd_to_id, core, c, now)
+          _ => {
+            if c.mode is RelayConnMode::WsFrames {
+              let _ = relay_queue_wire(w, c, ws_build_http_error(reply.http_status()))
+            } else {
+              let code = Bytes::new(1)
+              code[0] = reply.tcp_code().to_byte()
+              let _ = relay_queue_wire(w, c, code)
+            }
+            relay_mark_closing(c, now)
+            push_unique_id(flush_ids, id)
+          }
         }
         None => ()
       }
       seep::RelayAction::ReadLimit(id, credit) =>
       match conns.get(id) {
-        Some(c) => {
+        Some(c) =>
+        if id_in_array(close_core_ids, id) || (c.peer_id > 0 && id_in_array(close_core_ids, c.peer_id)) {
+          ()
+        } else {
           c.read_credit = credit
+          push_unique_id(interest_ids, id)
           if c.pending_rx.length() > 0 && credit > 0 {
-            relay_deliver_received(w, poller, conns, fd_to_id, core, c, Bytes::new(0), now)
-          } else {
-            relay_update_interest(w, poller, conns, c)
+            push_unique_id(deliver_ids, id)
           }
         }
         None => ()
       }
-      seep::RelayAction::Forward(peer_id, data) => {
+      seep::RelayAction::Forward(peer_id, data) =>
+      if id_in_array(close_core_ids, peer_id) {
+        ()
+      } else {
         if source_id > 0 && source_id != peer_id {
           match conns.get(source_id) {
             Some(src) => src.peer_id = peer_id
@@ -648,50 +815,90 @@ fn relay_apply_actions(
               relay_queue_wire(w, c, data)
             }
             if !ok {
-              let acts = core.step(seep::RelayEvent::Closed(c.id), now)
-              relay_apply_actions(w, poller, conns, fd_to_id, core, acts, now, 0)
-              relay_close_conn(w, poller, conns, fd_to_id, c.id)
+              push_unique_id(close_core_ids, peer_id)
             } else {
               c.pending_forwarded.push(data.length())
-              // Flush immediately to avoid unnecessary EV_WRITE latency and return backpressure credit.
-              relay_flush_and_ack(w, poller, conns, fd_to_id, core, c, now)
+              push_unique_id(flush_ids, peer_id)
             }
           }
           None => ()
         }
       }
       seep::RelayAction::Keepalive(id) =>
-      match conns.get(id) {
-        Some(c) => {
-          let ok = if c.mode is RelayConnMode::WsFrames {
-            let ping = websocket::encode_frame(websocket::Frame::ping(Bytes::new(0), None))
-            relay_queue_wire(w, c, ping)
-          } else {
-            let ka = Bytes::new(1)
-            ka[0] = seep::meet_keepalive_byte
-            relay_queue_wire(w, c, ka)
+      if id_in_array(close_core_ids, id) {
+        ()
+      } else {
+        match conns.get(id) {
+          Some(c) => {
+            let ok = if c.mode is RelayConnMode::WsFrames {
+              let ping = websocket::encode_frame(websocket::Frame::ping(Bytes::new(0), None))
+              relay_queue_wire(w, c, ping)
+            } else {
+              let ka = Bytes::new(1)
+              ka[0] = seep::meet_keepalive_byte
+              relay_queue_wire(w, c, ka)
+            }
+            if !ok {
+              push_unique_id(close_core_ids, id)
+            } else {
+              push_unique_id(flush_ids, id)
+            }
           }
-          if !ok {
-            let acts = core.step(seep::RelayEvent::Closed(c.id), now)
-            relay_apply_actions(w, poller, conns, fd_to_id, core, acts, now, 0)
-            relay_close_conn(w, poller, conns, fd_to_id, c.id)
-          } else {
-            relay_flush_and_ack(w, poller, conns, fd_to_id, core, c, now)
-          }
+          None => ()
         }
-        None => ()
       }
       seep::RelayAction::Rotate(_) => ()
       seep::RelayAction::Close(id) =>
       match conns.get(id) {
         Some(c) => {
           relay_mark_closing(c, now)
-          relay_flush_and_ack(w, poller, conns, fd_to_id, core, c, now)
+          push_unique_id(flush_ids, id)
         }
         None => ()
       }
     }
     i = i + 1
+  }
+  // Pass 2: perform I/O flushes, failure closes, interest updates, and deferred RX delivery.
+  let mut ci = 0
+  while ci < close_core_ids.length() {
+    let cid = close_core_ids[ci]
+    if conns.get(cid).is_some() {
+      relay_close_conn(w, poller, conns, fd_to_id, cid)
+      let acts = core.step(seep::RelayEvent::Closed(cid), now)
+      relay_apply_actions(w, poller, conns, fd_to_id, core, acts, now, 0)
+    }
+    ci = ci + 1
+  }
+  let mut fi = 0
+  while fi < flush_ids.length() {
+    let cid = flush_ids[fi]
+    match conns.get(cid) {
+      Some(c) => relay_flush_and_ack(w, poller, conns, fd_to_id, core, c, now)
+      None => ()
+    }
+    fi = fi + 1
+  }
+  let mut ii = 0
+  while ii < interest_ids.length() {
+    let cid = interest_ids[ii]
+    match conns.get(cid) {
+      Some(c) => relay_update_interest(w, poller, conns, c)
+      None => ()
+    }
+    ii = ii + 1
+  }
+  let mut di = 0
+  while di < deliver_ids.length() {
+    let cid = deliver_ids[di]
+    match conns.get(cid) {
+      Some(c) =>
+      if !c.closing && c.pending_rx.length() > 0 && c.read_credit > 0 {
+        relay_deliver_received(w, poller, conns, fd_to_id, core, c, Bytes::new(0), now)
+      }
+      None => ()
+    }
+    di = di + 1
   }
 }
 
@@ -872,7 +1079,7 @@ pub fn serve_relay_loop_with_tls(
     for cid in conns.keys() {
       match conns.get(cid) {
         Some(c) =>
-        if c.closing {
+        if c.closing || c.pending_close_after_rx {
           next_dl = match next_dl {
             None => Some(c.closing_deadline_ms)
             Some(prev) => Some(if c.closing_deadline_ms < prev { c.closing_deadline_ms } else { prev })
@@ -945,6 +1152,8 @@ pub fn serve_relay_loop_with_tls(
                     read_credit: 4096,
                     pending_rx: Bytes::new(0),
                     pending_forwarded: [],
+                    delivering: false,
+                    pending_close_after_rx: false,
                     closing: false,
                     closing_deadline_ms: 0L,
                   }
@@ -991,37 +1200,7 @@ pub fn serve_relay_loop_with_tls(
                 if net::has_event(mask, net::EV_READ) || net::has_event(mask, net::EV_ERR) {
                   match conns.get(id) {
                     Some(c) => {
-                      let peer_bp = relay_peer_backpressured(conns, c)
-                      let max_r = match c.outer_tls {
-                        Some(_) =>
-                        match c.mode {
-                          RelayConnMode::Detecting | RelayConnMode::WsHandshake => 16384
-                          RelayConnMode::PktWs =>
-                          if relay_ws_buffered_len(c) < 65536 { 16384 } else { 0 }
-                          RelayConnMode::TcpMeet | RelayConnMode::WsFrames =>
-                          if c.read_credit <= 0 || c.pending_rx.length() > 0 || peer_bp { 0 } else { relay_read_chunk_bytes }
-                        }
-                        None =>
-                        match c.mode {
-                          RelayConnMode::Detecting | RelayConnMode::WsHandshake => 4096
-                          RelayConnMode::PktWs =>
-                          if relay_ws_buffered_len(c) < 65536 { 16384 } else { 0 }
-                          RelayConnMode::TcpMeet =>
-                          if c.read_credit > 0 && !peer_bp {
-                            if c.read_credit < relay_read_chunk_bytes { c.read_credit } else { relay_read_chunk_bytes }
-                          } else {
-                            0
-                          }
-                          RelayConnMode::WsFrames => {
-                            let cap = c.read_credit + 14 - relay_ws_buffered_len(c)
-                            if c.read_credit > 0 && cap > 0 && !peer_bp {
-                              if cap < relay_read_chunk_bytes { cap } else { relay_read_chunk_bytes }
-                            } else {
-                              0
-                            }
-                          }
-                        }
-                      }
+                      let max_r = relay_max_read_bytes(conns, c)
                       if max_r == 0 {
                         relay_update_interest(w, poller, conns, c)
                       }
@@ -1064,7 +1243,7 @@ pub fn serve_relay_loop_with_tls(
                                         }
                                       }
                                       tls13::Output::AppData(plain) =>
-                                      if conns.get(id).is_some() {
+                                      if conns.get(id).is_some() && !c.closing && !c.pending_close_after_rx {
                                         handle_relay_read(w, poller, conns, fd_to_id, pkt_to_id, core, pkt_server, c, plain, ev_time)
                                       }
                                       tls13::Output::PeerClosed => {
@@ -1078,10 +1257,12 @@ pub fn serve_relay_loop_with_tls(
                                   if closed_tls && conns.get(id).is_some() {
                                     if c.mode is RelayConnMode::PktWs {
                                       relay_close_pkt_conn(w, poller, conns, fd_to_id, pkt_to_id, pkt_server, c, ev_time)
+                                    } else if c.pending_rx.length() > 0 && c.peer_id > 0 && !c.closing {
+                                      relay_arm_pending_close(w, poller, conns, c, ev_time)
                                     } else {
+                                      relay_close_conn(w, poller, conns, fd_to_id, id)
                                       let acts = core.step(seep::RelayEvent::Closed(id), ev_time)
                                       relay_apply_actions(w, poller, conns, fd_to_id, core, acts, ev_time, 0)
-                                      relay_close_conn(w, poller, conns, fd_to_id, id)
                                     }
                                   }
                                 }
@@ -1093,9 +1274,9 @@ pub fn serve_relay_loop_with_tls(
                                   if c.mode is RelayConnMode::PktWs {
                                     relay_close_pkt_conn(w, poller, conns, fd_to_id, pkt_to_id, pkt_server, c, ev_time)
                                   } else {
+                                    relay_close_conn(w, poller, conns, fd_to_id, id)
                                     let acts = core.step(seep::RelayEvent::Closed(id), ev_time)
                                     relay_apply_actions(w, poller, conns, fd_to_id, core, acts, ev_time, 0)
-                                    relay_close_conn(w, poller, conns, fd_to_id, id)
                                   }
                                 }
                               }
@@ -1107,9 +1288,9 @@ pub fn serve_relay_loop_with_tls(
                             if c.mode is RelayConnMode::PktWs {
                               relay_close_pkt_conn(w, poller, conns, fd_to_id, pkt_to_id, pkt_server, c, ev_time)
                             } else {
+                              relay_close_conn(w, poller, conns, fd_to_id, id)
                               let acts = core.step(seep::RelayEvent::Closed(id), ev_time)
                               relay_apply_actions(w, poller, conns, fd_to_id, core, acts, ev_time, 0)
-                              relay_close_conn(w, poller, conns, fd_to_id, id)
                             }
                           }
                         }
@@ -1139,18 +1320,7 @@ pub fn serve_relay_loop_with_tls(
       pkt_server.handle_timeout(after * 1000L)
       relay_drain_pkt_events(w, poller, conns, fd_to_id, pkt_to_id, pkt_server, after)
     }
-    let expired : Array[Int] = []
-    for cid in conns.keys() {
-      match conns.get(cid) {
-        Some(c) => if c.closing && after >= c.closing_deadline_ms { expired.push(cid) }
-        None => ()
-      }
-    }
-    let mut ei = 0
-    while ei < expired.length() {
-      relay_close_conn(w, poller, conns, fd_to_id, expired[ei])
-      ei = ei + 1
-    }
+    relay_expire_closing_conns(w, poller, conns, fd_to_id, core, after)
   }
 
   for id in conns.keys() {
@@ -1249,12 +1419,13 @@ fn handle_relay_read(
         }
       }
       dec.feed(chunk)
-      while conns.get(c.id).is_some() && !c.closing {
+      while conns.get(c.id).is_some() && !c.closing && !c.pending_close_after_rx {
         match dec.next_message() {
           Err(_) => {
-            let acts = core.step(seep::RelayEvent::Closed(c.id), now)
+            let cid = c.id
+            relay_close_conn(w, poller, conns, fd_to_id, cid)
+            let acts = core.step(seep::RelayEvent::Closed(cid), now)
             relay_apply_actions(w, poller, conns, fd_to_id, core, acts, now, 0)
-            relay_close_conn(w, poller, conns, fd_to_id, c.id)
             return
           }
           Ok(None) => break
@@ -1274,16 +1445,22 @@ fn handle_relay_read(
               relay_flush_and_ack(w, poller, conns, fd_to_id, core, c, now)
             }
             websocket::Message::Close(_) => {
-              let acts = core.step(seep::RelayEvent::Closed(c.id), now)
+              if c.pending_rx.length() > 0 && c.peer_id > 0 && !c.closing {
+                relay_arm_pending_close(w, poller, conns, c, now)
+                return
+              }
+              let cid = c.id
+              relay_close_conn(w, poller, conns, fd_to_id, cid)
+              let acts = core.step(seep::RelayEvent::Closed(cid), now)
               relay_apply_actions(w, poller, conns, fd_to_id, core, acts, now, 0)
-              relay_close_conn(w, poller, conns, fd_to_id, c.id)
               return
             }
             websocket::Message::Text(_) => {
               // Seep meet/1 WS frames are binary; reject unexpected text frames cleanly.
-              let acts = core.step(seep::RelayEvent::Closed(c.id), now)
+              let cid = c.id
+              relay_close_conn(w, poller, conns, fd_to_id, cid)
+              let acts = core.step(seep::RelayEvent::Closed(cid), now)
               relay_apply_actions(w, poller, conns, fd_to_id, core, acts, now, 0)
-              relay_close_conn(w, poller, conns, fd_to_id, c.id)
               return
             }
           }

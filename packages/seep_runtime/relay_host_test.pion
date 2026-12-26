@@ -1,0 +1,1121 @@
+///| White-box regression tests for `relay_host.pion` action ordering and backpressure credit.
+
+import "dial"
+import "net"
+import "seep"
+import "websocket"
+
+fn relay_test_pattern(len : Int, seed : Int) -> Bytes {
+  let buf = Bytes::new(len)
+  let mut i = 0
+  while i < len {
+    buf[i] = (((i * 31) + seed) & 255).to_byte()
+    i = i + 1
+  }
+  buf
+}
+
+fn relay_test_socketpair(w : World) -> (Int, Int) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "relay test tcp_listen")
+  let port = tcp_local_port(w, lfd)
+  let peer_fd = match dial::tcp_connect_timeout(w, "127.0.0.1", port, 3000) {
+    Ok(f) => f
+    Err(_) => {
+      tcp_close(w, lfd)
+      panic("relay test tcp_connect_timeout")
+    }
+  }
+  let relay_fd = tcp_accept(w, lfd)
+  tcp_close(w, lfd)
+  expect(relay_fd >= 0, "relay test tcp_accept")
+  expect(net::tcp_set_nonblock_result(w, relay_fd, true).is_ok(), "relay test nonblock relay_fd")
+  expect(net::tcp_set_nonblock_result(w, peer_fd, true).is_ok(), "relay test nonblock peer_fd")
+  (relay_fd, peer_fd)
+}
+
+fn relay_test_conn(id : Int, fd : Int) -> RelayClientConn {
+  RelayClientConn::{
+    id: id,
+    fd: fd,
+    peer_ip: relay_conn_peer_ip(id),
+    peer_id: 0,
+    pkt_conn: 0UL,
+    outer_tls: None,
+    mode: RelayConnMode::TcpMeet,
+    read_buf: Bytes::new(0),
+    ws_decoder: None,
+    ws_upgraded: false,
+    sec_key: "",
+    wq: net::write_queue_new(),
+    read_credit: 4096,
+    pending_rx: Bytes::new(0),
+    pending_forwarded: [],
+    delivering: false,
+    pending_close_after_rx: false,
+    closing: false,
+    closing_deadline_ms: 0L,
+  }
+}
+
+fn relay_test_read_exact(w : World, fd : Int, want : Int, timeout_ms : Int64) -> Bytes {
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(_) => panic("relay test reader poller_new")
+  }
+  expect(net::poller_add(w, poller, fd, net::EV_READ), "relay test reader poller_add")
+  let deadline = monotonic_ms() + timeout_ms
+  let sb = StringBuilder::with_capacity(if want < 65536 { want } else { 65536 })
+  let mut got = 0
+  while got < want {
+    let rem = deadline - monotonic_ms()
+    if rem <= 0L {
+      break
+    }
+    let slice = if rem < 250L { rem.to_int() } else { 250 }
+    let want_now = want - got
+    match net::tcp_read_nb_result(w, fd, sb, if want_now < 65536 { want_now } else { 65536 }) {
+      net::IoResult::Bytes(n) => got = got + n
+      net::IoResult::WouldBlock => {
+        let _ = net::poller_wait_result(w, poller, slice)
+      }
+      net::IoResult::Eof | net::IoResult::Error => break
+    }
+  }
+  net::poller_close(w, poller)
+  sb.to_string().to_bytes()
+}
+
+fn relay_test_expect_eof(w : World, fd : Int, timeout_ms : Int64, label : String) -> Unit {
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(_) => panic("relay test eof poller_new")
+  }
+  expect(net::poller_add(w, poller, fd, net::EV_READ), "relay test eof poller_add")
+  let deadline = monotonic_ms() + timeout_ms
+  let mut got_eof = false
+  while !got_eof {
+    let rem = deadline - monotonic_ms()
+    if rem <= 0L {
+      net::poller_close(w, poller)
+      panic(label + ": timed out waiting for EOF")
+    }
+    let slice = if rem < 250L { rem.to_int() } else { 250 }
+    let sb = StringBuilder::with_capacity(256)
+    match net::tcp_read_nb_result(w, fd, sb, 256) {
+      net::IoResult::Bytes(_) => {
+        let chunk = sb.to_string().to_bytes()
+        net::poller_close(w, poller)
+        panic(
+          label +
+          ": expected 0-byte EOF, got " +
+          chunk.length().to_string() +
+          " bytes (first=" +
+          chunk[0].to_int().to_string() +
+          ")",
+        )
+      }
+      net::IoResult::WouldBlock => {
+        let _ = net::poller_wait_result(w, poller, slice)
+      }
+      net::IoResult::Eof => got_eof = true
+      net::IoResult::Error => {
+        net::poller_close(w, poller)
+        panic(label + ": expected clean EOF, got socket error")
+      }
+    }
+  }
+  net::poller_close(w, poller)
+}
+
+fn relay_test_pair(
+  w : World,
+) -> (
+  net::Poller,
+  Map[Int, RelayClientConn],
+  Map[Int, Int],
+  seep::RelayCore,
+  RelayClientConn,
+  RelayClientConn,
+  Int,
+  Int,
+) {
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(_) => panic("relay test poller_new")
+  }
+  let conns : Map[Int, RelayClientConn] = Map::new()
+  let fd_to_id : Map[Int, Int] = Map::new()
+  let core = match seep::RelayCore::new(None) {
+    Ok(c) => c
+    Err(_) => panic("relay test RelayCore::new")
+  }
+  let (a_fd, a_peer_fd) = relay_test_socketpair(w)
+  let (b_fd, b_peer_fd) = relay_test_socketpair(w)
+  let ca = relay_test_conn(1, a_fd)
+  let cb = relay_test_conn(2, b_fd)
+  conns.set(1, ca)
+  conns.set(2, cb)
+  fd_to_id.set(a_fd, 1)
+  fd_to_id.set(b_fd, 2)
+  expect(net::poller_add(w, poller, a_fd, net::EV_READ), "poller_add a")
+  expect(net::poller_add(w, poller, b_fd, net::EV_READ), "poller_add b")
+  let slot = Bytes::new(32)
+  for i in 0..<32 {
+    slot[i] = (i + 1).to_byte()
+  }
+  let now = monotonic_ms()
+  let acts1 = core.step(
+    seep::RelayEvent::Open(1, ca.peer_ip, seep::MeetRequest::{ role: .Listen, slot: slot, mac: None }),
+    now,
+  )
+  relay_apply_actions(w, poller, conns, fd_to_id, core, acts1, now, 0)
+  let acts2 = core.step(
+    seep::RelayEvent::Open(2, cb.peer_ip, seep::MeetRequest::{ role: .Dial, slot: slot, mac: None }),
+    now,
+  )
+  relay_apply_actions(w, poller, conns, fd_to_id, core, acts2, now, 0)
+  let ra = relay_test_read_exact(w, a_peer_fd, 1, 2000L)
+  let rb = relay_test_read_exact(w, b_peer_fd, 1, 2000L)
+  expect(ra.length() == 1 && ra[0] == seep::meet_ready_byte, "peer A received meet_ready_byte")
+  expect(rb.length() == 1 && rb[0] == seep::meet_ready_byte, "peer B received meet_ready_byte")
+  expect(ca.peer_id == 2 && cb.peer_id == 1, "pair peer_id bound")
+  expect(ca.read_credit == seep::meet_buffer_bytes, "initial credit matches meet_buffer_bytes")
+  (poller, conns, fd_to_id, core, ca, cb, a_peer_fd, b_peer_fd)
+}
+
+fn relay_test_prime_48k(
+  w : World,
+  core : seep::RelayCore,
+  ca : RelayClientConn,
+  cb : RelayClientConn,
+  payload : Bytes,
+  now : Int64,
+) -> Unit {
+  let chunk = 16384
+  let mut k = 0
+  while k < 3 {
+    let part = payload.slice(k * chunk, (k + 1) * chunk)
+    let acts = core.step(seep::RelayEvent::Received(ca.id, part), now)
+    expect(acts.length() == 2, "expected [Forward, ReadLimit] during prime")
+    expect(acts[0] is seep::RelayAction::Forward(2, _), "expected Forward(2, _)")
+    expect(acts[1] is seep::RelayAction::ReadLimit(1, _), "expected ReadLimit(1, _)")
+    expect(relay_queue_wire(w, cb, part), "prime queue wire to B")
+    cb.pending_forwarded.push(part.length())
+    ca.read_credit = seep::meet_buffer_bytes - (k + 1) * chunk
+    k = k + 1
+  }
+  expect(ca.read_credit == 16384, "primed A.read_credit == 16384")
+  expect(cb.pending_forwarded.length() == 3, "primed B.pending_forwarded has 3 chunks")
+}
+
+fn relay_test_cleanup(
+  w : World,
+  poller : net::Poller,
+  conns : Map[Int, RelayClientConn],
+  fd_to_id : Map[Int, Int],
+  a_peer_fd : Int,
+  b_peer_fd : Int,
+) -> Unit {
+  relay_close_conn(w, poller, conns, fd_to_id, 1)
+  relay_close_conn(w, poller, conns, fd_to_id, 2)
+  tcp_close(w, a_peer_fd)
+  tcp_close(w, b_peer_fd)
+  net::poller_close(w, poller)
+}
+
+test "relay_deliver_received preserves restored read credit when Forward flushes synchronously" (w : World) {
+  let (poller, conns, fd_to_id, core, ca, cb, a_peer_fd, b_peer_fd) = relay_test_pair(w)
+  let total = seep::meet_buffer_bytes
+  let tail = relay_test_pattern(1024, 99)
+  let tail_len = tail.length()
+  let payload = relay_test_pattern(total, 7)
+  let expected_all = payload.concat(tail).to_imm()
+  let primed_drained : Channel[Bool] = Channel::new(1)
+  let received_ch : Channel[ImmBytes] = Channel::new(1)
+  let now = monotonic_ms()
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let part1 = relay_test_read_exact(w, b_peer_fd, 49152, 3000L)
+      expect(part1.length() == 49152, "reader drained primed 49152 bytes")
+      let _ = primed_drained.send(true)
+      let part2 = relay_test_read_exact(w, b_peer_fd, 16384 + tail_len, 3000L)
+      let _ = received_ch.send(part1.concat(part2).to_imm())
+    })
+    relay_test_prime_48k(w, core, ca, cb, payload, now)
+    expect(primed_drained.recv() == Some(true), "peer B drained primed 48 KiB before final chunk")
+    let last_chunk = payload.slice(49152, total)
+    relay_deliver_received(w, poller, conns, fd_to_id, core, ca, last_chunk, now)
+    expect(
+      ca.read_credit == seep::meet_buffer_bytes,
+      "deadlock: A.read_credit=" +
+      ca.read_credit.to_string() +
+      " wq_empty=" +
+      net::wq_is_empty(cb.wq).to_string() +
+      " pending_forwarded=" +
+      cb.pending_forwarded.length().to_string(),
+    )
+    expect(net::wq_is_empty(cb.wq), "B.wq should be empty after synchronous flush")
+    expect(cb.pending_forwarded.length() == 0, "B.pending_forwarded should be cleared after ack")
+    expect(ca.pending_rx.length() == 0, "A.pending_rx should be empty")
+    relay_deliver_received(w, poller, conns, fd_to_id, core, ca, tail, now)
+    expect(ca.read_credit == seep::meet_buffer_bytes, "A.read_credit restored after tail chunk")
+    let got = match received_ch.recv() {
+      Some(b) => b.to_bytes()
+      None => panic("reader channel closed")
+    }
+    expect(got.length() == expected_all.to_bytes().length(), "peer B received full 65536+1024 bytes")
+    expect(got == expected_all.to_bytes(), "peer B received byte-identical payload and tail")
+  })
+  relay_test_cleanup(w, poller, conns, fd_to_id, a_peer_fd, b_peer_fd)
+}
+
+test "relay_deliver_received drains pending_rx past credit iteratively without reentrant overwrite" (w : World) {
+  let (poller, conns, fd_to_id, core, ca, cb, a_peer_fd, b_peer_fd) = relay_test_pair(w)
+  let prime_len = 49152
+  let burst_len = 114688
+  let total = prime_len + burst_len
+  let payload = relay_test_pattern(total, 23)
+  let expected_imm = payload.to_imm()
+  let received_ch : Channel[ImmBytes] = Channel::new(1)
+  let now = monotonic_ms()
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let data = relay_test_read_exact(w, b_peer_fd, total, 3000L)
+      let _ = received_ch.send(data.to_imm())
+    })
+    relay_test_prime_48k(w, core, ca, cb, payload, now)
+    let burst = payload.slice(prime_len, total)
+    relay_deliver_received(w, poller, conns, fd_to_id, core, ca, burst, now)
+    let deadline = monotonic_ms() + 3000L
+    while !net::wq_is_empty(cb.wq) || ca.pending_rx.length() > 0 {
+      if net::wq_is_empty(cb.wq) && ca.read_credit == 0 {
+        panic(
+          "deadlock: empty wq with zero credit pending_rx=" +
+          ca.pending_rx.length().to_string() +
+          " pending_forwarded=" +
+          cb.pending_forwarded.length().to_string(),
+        )
+      }
+      let rem = deadline - monotonic_ms()
+      if rem <= 0L {
+        panic(
+          "timed out draining burst: wq_pending=" +
+          net::wq_pending(cb.wq).to_string() +
+          " pending_rx=" +
+          ca.pending_rx.length().to_string() +
+          " read_credit=" +
+          ca.read_credit.to_string(),
+        )
+      }
+      let slice = if rem < 250L { rem.to_int() } else { 250 }
+      match net::poller_wait_result(w, poller, slice) {
+        net::WaitResult::Ready(n) => {
+          let mut idx = 0
+          while idx < n {
+            if poller.fds[idx] == cb.fd && net::has_event(poller.events[idx], net::EV_WRITE) {
+              relay_flush_and_ack(w, poller, conns, fd_to_id, core, cb, monotonic_ms())
+            }
+            idx = idx + 1
+          }
+        }
+        net::WaitResult::Timeout => ()
+        net::WaitResult::Error => panic("poller_wait_result error draining burst")
+      }
+    }
+    expect(ca.pending_rx.length() == 0, "A.pending_rx drained completely")
+    expect(
+      ca.read_credit == seep::meet_buffer_bytes,
+      "A.read_credit after multi-cycle burst=" + ca.read_credit.to_string(),
+    )
+    expect(net::wq_is_empty(cb.wq), "B.wq empty after multi-cycle burst")
+    expect(cb.pending_forwarded.length() == 0, "B.pending_forwarded empty after multi-cycle burst")
+    let got = match received_ch.recv() {
+      Some(b) => b.to_bytes()
+      None => panic("reader channel closed")
+    }
+    expect(got.length() == total, "peer B received full burst length")
+    expect(got == expected_imm.to_bytes(), "peer B received ordered byte-identical burst")
+  })
+  relay_test_cleanup(w, poller, conns, fd_to_id, a_peer_fd, b_peer_fd)
+}
+
+test "relay_apply_actions closes peer cleanly when Forward fails alongside ReadLimit zero" (w : World) {
+  let (poller, conns, fd_to_id, core, ca, cb, a_peer_fd, b_peer_fd) = relay_test_pair(w)
+  let payload = relay_test_pattern(seep::meet_buffer_bytes, 41)
+  let now = monotonic_ms()
+  relay_test_prime_48k(w, core, ca, cb, payload, now)
+  // Replace B with a conn backed by an invalid fd (-1) so Forward fails deterministically with Error.
+  let orig_b_fd = cb.fd
+  let _ = net::poller_del(w, poller, orig_b_fd)
+  fd_to_id.remove(orig_b_fd)
+  let cb_bad = relay_test_conn(2, -1)
+  cb_bad.peer_id = 1
+  cb_bad.pending_forwarded = cb.pending_forwarded
+  conns.set(2, cb_bad)
+  let last_chunk = payload.slice(49152, seep::meet_buffer_bytes)
+  let acts = core.step(seep::RelayEvent::Received(1, last_chunk), now)
+  expect(acts.length() == 2, "expected [Forward(2, _), ReadLimit(1, 0)]")
+  expect(acts[0] is seep::RelayAction::Forward(2, _), "acts[0] is Forward")
+  expect(acts[1] is seep::RelayAction::ReadLimit(1, 0), "acts[1] is ReadLimit(1, 0)")
+  relay_apply_actions(w, poller, conns, fd_to_id, core, acts, now, 1)
+  expect(conns.get(2).is_none(), "failed Forward conn B removed from conns")
+  expect(conns.get(1).is_none(), "peer A closed by Closed(B) without deadlock")
+  expect(fd_to_id.length() == 0, "fd_to_id completely cleaned")
+  tcp_close(w, orig_b_fd)
+  tcp_close(w, a_peer_fd)
+  tcp_close(w, b_peer_fd)
+  net::poller_close(w, poller)
+}
+
+test "relay_apply_actions cleans up core listener on WS Listening write failure" (w : World) {
+  guard net::poller_new(w) is Ok(poller) && seep::RelayCore::new(None) is Ok(core) else {
+    panic("ws listening fixture")
+  }
+  let conns : Map[Int, RelayClientConn] = Map::new()
+  let fd_to_id : Map[Int, Int] = Map::new()
+  let a = relay_test_conn(1, -1)
+  a.mode = RelayConnMode::WsFrames
+  a.sec_key = "dGhlIHNhbXBsZSBub25jZQ=="
+  conns.set(1, a)
+  let slot = relay_test_pattern(32, 3)
+  let now = 1000L
+  let acts = core.step(
+    seep::RelayEvent::Open(1, a.peer_ip, seep::MeetRequest::{ role: .Listen, slot: slot, mac: None }),
+    now,
+  )
+  expect(acts.length() == 1 && acts[0] is seep::RelayAction::Listening(1), "expected Listening(1)")
+  relay_apply_actions(w, poller, conns, fd_to_id, core, acts, now, 0)
+  expect(conns.get(1).is_none(), "failed WS listener removed from conns")
+  expect(fd_to_id.length() == 0, "fd_to_id empty after WS Listening write failure")
+  expect(core.next_deadline_ms().is_none(), "core listener cleaned on WS Listening write failure")
+  net::poller_close(w, poller)
+}
+
+fn run_reply_matched_failure(w : World, ws : Bool, fail_listen : Bool) -> Unit {
+  guard net::poller_new(w) is Ok(poller) && seep::RelayCore::new(None) is Ok(core) else {
+    panic("reply matched fixture")
+  }
+  let conns : Map[Int, RelayClientConn] = Map::new()
+  let fd_to_id : Map[Int, Int] = Map::new()
+  let (good_fd, client_fd) = relay_test_socketpair(w)
+  let a = relay_test_conn(1, if fail_listen { -1 } else { good_fd })
+  let b = relay_test_conn(2, if fail_listen { good_fd } else { -1 })
+  if ws {
+    a.mode = RelayConnMode::WsFrames
+    a.sec_key = "dGhlIHNhbXBsZSBub25jZQ=="
+    a.ws_upgraded = fail_listen
+    b.mode = RelayConnMode::WsFrames
+    b.sec_key = a.sec_key
+  }
+  conns.set(1, a)
+  conns.set(2, b)
+  fd_to_id.set(good_fd, if fail_listen { 2 } else { 1 })
+  expect(net::poller_add(w, poller, good_fd, net::EV_READ), "poller_add survivor")
+  let slot = relay_test_pattern(32, if ws { 11 } else { 12 })
+  let at = 1000L
+  // Use Listening on a live conn first when fail_listen=true so listener registers cleanly, then swap fd=-1.
+  if fail_listen {
+    let (tmp_fd, tmp_client) = relay_test_socketpair(w)
+    let a_live = relay_test_conn(1, tmp_fd)
+    if ws {
+      a_live.mode = RelayConnMode::WsFrames
+      a_live.sec_key = a.sec_key
+    }
+    conns.set(1, a_live)
+    fd_to_id.set(tmp_fd, 1)
+    expect(net::poller_add(w, poller, tmp_fd, net::EV_READ), "poller_add listener")
+    let ls = core.step(
+      seep::RelayEvent::Open(1, a_live.peer_ip, seep::MeetRequest::{ role: .Listen, slot: slot, mac: None }),
+      at,
+    )
+    relay_apply_actions(w, poller, conns, fd_to_id, core, ls, at, 0)
+    let _ = net::poller_del(w, poller, tmp_fd)
+    fd_to_id.remove(tmp_fd)
+    tcp_close(w, tmp_fd)
+    tcp_close(w, tmp_client)
+    conns.set(1, a)
+  } else {
+    let ls = core.step(
+      seep::RelayEvent::Open(1, a.peer_ip, seep::MeetRequest::{ role: .Listen, slot: slot, mac: None }),
+      at,
+    )
+    relay_apply_actions(w, poller, conns, fd_to_id, core, ls, at, 0)
+  }
+  let now = at + 1L
+  let acts = core.step(
+    seep::RelayEvent::Open(2, b.peer_ip, seep::MeetRequest::{ role: .Dial, slot: slot, mac: None }),
+    now,
+  )
+  relay_apply_actions(w, poller, conns, fd_to_id, core, acts, now, 0)
+  expect(conns.length() == 0, "both conns removed on Reply Matched write failure")
+  expect(fd_to_id.length() == 0, "fd_to_id empty on Reply Matched write failure")
+  expect(core.next_deadline_ms().is_none(), "core cleaned on Reply Matched write failure")
+  if fail_listen {
+    relay_test_expect_eof(
+      w,
+      client_fd,
+      1000L,
+      "Reply Matched listener failure (ws=" + ws.to_string() + ")",
+    )
+  }
+  tcp_close(w, client_fd)
+  net::poller_close(w, poller)
+}
+
+test "relay_apply_actions cleans up core pair on Reply Matched write failure" (w : World) {
+  run_reply_matched_failure(w, false, true)
+  run_reply_matched_failure(w, false, false)
+  run_reply_matched_failure(w, true, true)
+  run_reply_matched_failure(w, true, false)
+}
+
+fn run_keepalive_fail_same_batch(w : World, ws : Bool) -> Unit {
+  guard net::poller_new(w) is Ok(poller) && seep::RelayCore::new(None) is Ok(core) else {
+    panic("keepalive batch fixture")
+  }
+  let conns : Map[Int, RelayClientConn] = Map::new()
+  let fd_to_id : Map[Int, Int] = Map::new()
+  let (tmp_a_fd, tmp_a_client) = relay_test_socketpair(w)
+  let (b_fd, b_client) = relay_test_socketpair(w)
+  let a_live = relay_test_conn(1, tmp_a_fd)
+  let b = relay_test_conn(2, b_fd)
+  if ws {
+    a_live.mode = RelayConnMode::WsFrames
+    a_live.sec_key = "dGhlIHNhbXBsZSBub25jZQ=="
+    b.mode = RelayConnMode::WsFrames
+    b.sec_key = a_live.sec_key
+  }
+  conns.set(1, a_live)
+  conns.set(2, b)
+  fd_to_id.set(tmp_a_fd, 1)
+  fd_to_id.set(b_fd, 2)
+  expect(net::poller_add(w, poller, tmp_a_fd, net::EV_READ), "poller_add a")
+  expect(net::poller_add(w, poller, b_fd, net::EV_READ), "poller_add b")
+  let slot = relay_test_pattern(32, if ws { 21 } else { 22 })
+  let at = 1000L
+  let ls = core.step(
+    seep::RelayEvent::Open(1, a_live.peer_ip, seep::MeetRequest::{ role: .Listen, slot: slot, mac: None }),
+    at,
+  )
+  relay_apply_actions(w, poller, conns, fd_to_id, core, ls, at, 0)
+  // Break listener fd before the matched batch fires Keepalive(1) at meet_keepalive_ms.
+  let _ = net::poller_del(w, poller, tmp_a_fd)
+  fd_to_id.remove(tmp_a_fd)
+  tcp_close(w, tmp_a_fd)
+  tcp_close(w, tmp_a_client)
+  let a_bad = relay_test_conn(1, -1)
+  a_bad.mode = a_live.mode
+  a_bad.sec_key = a_live.sec_key
+  a_bad.ws_upgraded = a_live.ws_upgraded
+  conns.set(1, a_bad)
+  let now = at + seep::meet_keepalive_ms
+  let acts = core.step(
+    seep::RelayEvent::Open(2, b.peer_ip, seep::MeetRequest::{ role: .Dial, slot: slot, mac: None }),
+    now,
+  )
+  expect(acts.length() == 5, "expected 5-action Keepalive+Matched batch")
+  expect(acts[0] is seep::RelayAction::Keepalive(1), "acts[0] is Keepalive(1)")
+  relay_apply_actions(w, poller, conns, fd_to_id, core, acts, now, 0)
+  expect(conns.length() == 0, "both conns closed after Keepalive failure in matched batch")
+  expect(fd_to_id.length() == 0, "fd_to_id empty after Keepalive failure in matched batch")
+  expect(core.next_deadline_ms().is_none(), "core cleaned after Keepalive failure in matched batch")
+  relay_test_expect_eof(
+    w,
+    b_client,
+    1000L,
+    "Keepalive failure same batch (ws=" + ws.to_string() + ")",
+  )
+  tcp_close(w, b_client)
+  net::poller_close(w, poller)
+}
+
+test "relay_apply_actions skips Reply Matched when Keepalive fails in same batch" (w : World) {
+  run_keepalive_fail_same_batch(w, false)
+  run_keepalive_fail_same_batch(w, true)
+}
+
+test "relay_max_read_bytes matches interest guard for plaintext WsFrames and TcpMeet" {
+  let conns : Map[Int, RelayClientConn] = Map::new()
+  let c = relay_test_conn(1, -1)
+  c.mode = RelayConnMode::TcpMeet
+  c.read_credit = 100
+  expect(relay_max_read_bytes(conns, c) == 100, "TcpMeet clamps to read_credit")
+  c.pending_rx = Bytes::new(1)
+  expect(relay_max_read_bytes(conns, c) == 0, "TcpMeet returns 0 when pending_rx > 0")
+  c.pending_rx = Bytes::new(0)
+  c.read_credit = 0
+  expect(relay_max_read_bytes(conns, c) == 0, "TcpMeet returns 0 when read_credit == 0")
+
+  c.mode = RelayConnMode::WsFrames
+  c.read_credit = 1
+  let dec = websocket::Decoder::new(websocket::Role::Server, seep::meet_buffer_bytes)
+  c.ws_decoder = Some(dec)
+  expect(relay_max_read_bytes(conns, c) == 16384, "WsFrames credit=1 buffered=0 allows 16384")
+  dec.feed(Bytes::new(15))
+  expect(relay_max_read_bytes(conns, c) == 16384, "WsFrames credit=1 buffered=15 allows 16384")
+  c.pending_rx = Bytes::new(1)
+  expect(relay_max_read_bytes(conns, c) == 0, "WsFrames returns 0 when pending_rx > 0")
+  c.pending_rx = Bytes::new(0)
+  dec.feed(Bytes::new(seep::meet_buffer_bytes))
+  expect(relay_max_read_bytes(conns, c) == 0, "WsFrames returns 0 when buffered >= meet_buffer_bytes + 14")
+}
+
+fn ws_test_read_exact_payload(w : World, st : RelayStream, p : net::Poller, want : Int, timeout_ms : Int64) -> Bytes {
+  guard st.ws_decoder is Some(d) else { panic("missing ws decoder") }
+  let deadline = monotonic_ms() + timeout_ms
+  let mut acc = Bytes::new(0)
+  while acc.length() < want {
+    match d.next_message() {
+      Ok(Some(websocket::Message::Binary(b))) => acc = if acc.length() == 0 { b } else { acc.concat(b) }
+      Ok(Some(_)) => ()
+      Err(_) => panic("WS decode failed")
+      Ok(None) => {
+        let rem = deadline - monotonic_ms()
+        if rem <= 0L {
+          panic("WS read timed out: got=" + acc.length().to_string() + "/" + want.to_string())
+        }
+        let diag = relay_dial_diag_new(.Dial, .PairingSlot, monotonic_ms(), deadline)
+        match read_chunk_nb_poller(w, p, st.fd, 16384, diag, None) {
+          Ok(raw) => d.feed(raw)
+          Err(e) => panic("WS read failed: " + e.to_string())
+        }
+      }
+    }
+  }
+  acc
+}
+
+test "serve_relay_loop relays WS binary payload larger than 64 KiB cleanly" (w : World) {
+  guard relay_bind(w, "127.0.0.1", 0) is Ok((lfd, wk, relay)) else {
+    panic("relay_bind")
+  }
+  let port = relay.port
+  let size = seep::meet_buffer_bytes + 257
+  let payload = relay_test_pattern(size, 77)
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      guard seep::RelayCore::new(None) is Ok(core) else { panic("RelayCore") }
+      serve_relay_loop(w, lfd, wk, relay, core)
+    })
+    let url = "ws://127.0.0.1:" + port.to_string()
+    let slot = relay_test_pattern(32, 55)
+    guard dial_meet_ws(w, url, seep::MeetRequest::{ role: .Listen, slot: slot, mac: None }, .PairingSlot, 3000) is Ok(a) else {
+      relay.stop(w)
+      panic("listen ws")
+    }
+    guard dial_meet_ws(w, url, seep::MeetRequest::{ role: .Dial, slot: slot, mac: None }, .PairingSlot, 3000) is Ok(b) else {
+      relay.stop(w)
+      panic("dial ws")
+    }
+    guard net::poller_new(w) is Ok(pa) && net::poller_add(w, pa, a.fd, net::EV_READ) else { panic("pa") }
+    guard net::poller_new(w) is Ok(pb) && net::poller_add(w, pb, b.fd, net::EV_READ) else { panic("pb") }
+    guard a.ws_decoder is Some(da) else { panic("da") }
+    da.feed(a.raw_ws_tail)
+    let ready = ws_test_read_exact_payload(w, a, pa, 1, 2000L)
+    expect(ready.length() == 1 && ready[0] == seep::meet_ready_byte, "WS listen ready")
+    let started = monotonic_ms()
+    let wire = encode_ws_binary_frames(payload, true)
+    expect(write_all_nb_poller(w, pa, a.fd, wire, started + 2500L).is_ok(), "send >64KiB WS A->B")
+    let got_b = ws_test_read_exact_payload(w, b, pb, size, 2500L)
+    expect(got_b == payload, "WS A->B >64KiB payload matches")
+    let wire_back = encode_ws_binary_frames(got_b, true)
+    expect(write_all_nb_poller(w, pb, b.fd, wire_back, monotonic_ms() + 2500L).is_ok(), "send >64KiB WS B->A")
+    let got_a = ws_test_read_exact_payload(w, a, pa, size, 2500L)
+    let elapsed = monotonic_ms() - started
+    expect(got_a == payload, "WS B->A >64KiB payload matches")
+    expect(elapsed < 2000L, "WS >64KiB round-trip stalled: " + elapsed.to_string() + "ms")
+    relay.stop(w)
+    net::poller_close(w, pa)
+    net::poller_close(w, pb)
+    a.close(w)
+    b.close(w)
+  })
+}
+
+test "unpaired TCP listener keeps read_credit across 17+ valid keepalives" (w : World) {
+  guard net::poller_new(w) is Ok(poller) && seep::RelayCore::new(None) is Ok(core) else {
+    panic("listener keepalive fixture")
+  }
+  let conns : Map[Int, RelayClientConn] = Map::new()
+  let fd_to_id : Map[Int, Int] = Map::new()
+  let (fd, client) = relay_test_socketpair(w)
+  let a = relay_test_conn(1, fd)
+  conns.set(a.id, a)
+  fd_to_id.set(fd, a.id)
+  expect(net::poller_add(w, poller, fd, net::EV_READ), "add listener")
+  let req = seep::MeetRequest::{ role: .Listen, slot: Bytes::new(32), mac: None }
+  let mut at = 1000L
+  let acts = core.step(seep::RelayEvent::Open(1, a.peer_ip, req), at)
+  relay_apply_actions(w, poller, conns, fd_to_id, core, acts, at, 0)
+  let ka = Bytes::new(1)
+  ka[0] = seep::meet_keepalive_byte
+  for i in 0..<16 {
+    at = at + seep::meet_keepalive_ms
+    expect(net::tcp_write_bytes_nb_result(w, client, ka, 0) is net::IoResult::Bytes(1), "write keepalive " + i.to_string())
+    expect(net::poller_wait_result(w, poller, 500) is net::WaitResult::Ready(_), "readable after " + i.to_string())
+    let one = relay_test_read_exact(w, fd, 1, 500L)
+    expect(one == ka, "read keepalive " + i.to_string())
+    relay_deliver_received(w, poller, conns, fd_to_id, core, a, one, at)
+    expect(relay_test_read_exact(w, client, 1, 500L) == ka, "scheduled keepalive response " + i.to_string())
+  }
+  let t17 = at + seep::meet_keepalive_ms
+  let tick = core.step(seep::RelayEvent::Timer, t17)
+  relay_apply_actions(w, poller, conns, fd_to_id, core, tick, t17, 0)
+  expect(relay_test_read_exact(w, client, 1, 500L) == ka, "probe after 16")
+  expect(net::tcp_write_bytes_nb_result(w, client, ka, 0) is net::IoResult::Bytes(1), "write 17th keepalive")
+  let ready = net::poller_wait_result(w, poller, 100) is net::WaitResult::Ready(_)
+  let credit = a.read_credit
+  let queued = relay_test_read_exact(w, fd, 1, 200L) == ka
+  let until = at + seep::meet_listen_idle_ms
+  let expires = core.next_deadline_ms() == Some(until)
+  let close = core.step(seep::RelayEvent::Timer, until)
+  relay_apply_actions(w, poller, conns, fd_to_id, core, close, until, 0)
+  let removed = conns.length() == 0
+  tcp_close(w, client)
+  net::poller_close(w, poller)
+  expect(
+    ready && credit > 0 && queued && expires && removed,
+    "heartbeat 17: credit=" +
+    credit.to_string() +
+    " readable=" +
+    ready.to_string() +
+    " queued=" +
+    queued.to_string() +
+    " expires_120s=" +
+    expires.to_string() +
+    " removed=" +
+    removed.to_string(),
+  )
+}
+
+fn relay_test_ws_masked_frame(opcode : Int, payload : Bytes, mask_seed : Int) -> Bytes {
+  let len = payload.length()
+  let hdr_len = if len <= 125 { 2 } else if len <= 65535 { 4 } else { 10 }
+  let out = Bytes::new(hdr_len + 4 + len)
+  out[0] = (0x80 | (opcode & 0x0F)).to_byte()
+  if len <= 125 {
+    out[1] = (0x80 | len).to_byte()
+  } else if len <= 65535 {
+    out[1] = (0x80 | 126).to_byte()
+    out[2] = ((len >> 8) & 255).to_byte()
+    out[3] = (len & 255).to_byte()
+  } else {
+    panic("relay_test_ws_masked_frame len > 65535 unsupported")
+  }
+  let m0 = (mask_seed + 17) & 255
+  let m1 = (mask_seed + 53) & 255
+  let m2 = (mask_seed + 97) & 255
+  let m3 = (mask_seed + 193) & 255
+  out[hdr_len] = m0.to_byte()
+  out[hdr_len + 1] = m1.to_byte()
+  out[hdr_len + 2] = m2.to_byte()
+  out[hdr_len + 3] = m3.to_byte()
+  let mut i = 0
+  while i < len {
+    let mk = match i & 3 {
+      0 => m0
+      1 => m1
+      2 => m2
+      _ => m3
+    }
+    out[hdr_len + 4 + i] = (payload[i].to_int() ^ mk).to_byte()
+    i = i + 1
+  }
+  out
+}
+
+// Fill the send buffer of `fd` until it took nothing for 50 ms. A `WouldBlock` alone does not mean that it stays full:
+// over loopback the kernel goes on moving bytes to the peer, which makes room again. On a busy machine that can take
+// longer still, so a caller also looks whether its own bytes did have to wait (`relay_test_until_blocked`).
+fn relay_test_fill_sndbuf(w : World, fd : Int) -> Int {
+  let chunk = Bytes::new(16384)
+  let mut k = 0
+  while k < chunk.length() {
+    chunk[k] = (0x41).to_byte()
+    k = k + 1
+  }
+  let mut total = 0
+  let mut took = monotonic_ms()
+  while monotonic_ms() - took < 50L {
+    let mut size = chunk.length()
+    while size > 0 {
+      match net::tcp_write_bytes_nb_result(w, fd, chunk.slice(0, size), 0) {
+        net::IoResult::Bytes(n) => {
+          total = total + n
+          took = monotonic_ms()
+          if size < chunk.length() {
+            size = size / 2
+          }
+        }
+        net::IoResult::WouldBlock => size = size / 2
+        net::IoResult::Eof | net::IoResult::Error => panic("relay_test_fill_sndbuf unexpected error")
+      }
+    }
+    sleep_ms(w, 1)
+  }
+  total
+}
+
+// Run a scenario again until the kernel left its bytes waiting (see `relay_test_fill_sndbuf`).
+fn relay_test_until_blocked(scenario : () -> Bool) -> Unit {
+  let mut attempt = 1
+  while !scenario() {
+    attempt = attempt + 1
+    expect(attempt <= 50, "the kernel took every byte in 50 attempts")
+  }
+}
+
+fn relay_test_drop_pair(
+  w : World,
+  poller : net::Poller,
+  conns : Map[Int, RelayClientConn],
+  fd_to_id : Map[Int, Int],
+  a_peer_fd : Int,
+  b_peer_fd : Int,
+) -> Unit {
+  relay_close_conn(w, poller, conns, fd_to_id, 1)
+  relay_close_conn(w, poller, conns, fd_to_id, 2)
+  tcp_close(w, a_peer_fd)
+  tcp_close(w, b_peer_fd)
+  net::poller_close(w, poller)
+}
+
+test "WS Binary plus Close under backpressure preserves tail bytes and EOF" (w : World) {
+  relay_test_until_blocked(fn() { relay_test_ws_close_tail(w) })
+}
+
+fn relay_test_ws_close_tail(w : World) -> Bool {
+  let (poller, conns, fd_to_id, core, ca, cb, a_peer_fd, b_peer_fd) = relay_test_pair(w)
+  guard seep_quic::RelayServer::new(seep_quic::RelayServerConfig::default(), RelayEntropy::{}) is Ok(pkt_server) else {
+    panic("pkt_server")
+  }
+  let pkt_to_id : Map[UInt64, Int] = Map::new()
+  ca.mode = RelayConnMode::WsFrames
+  ca.ws_upgraded = true
+  ca.ws_decoder = Some(websocket::Decoder::new(websocket::Role::Server, seep::meet_buffer_bytes))
+  let filler_len = relay_test_fill_sndbuf(w, cb.fd)
+  expect(filler_len > 0, "filled peer B kernel send buffer")
+  let now = monotonic_ms()
+  // Prime pair.from_left to 60416 (assumed already on wire) + 1024 in B.wq (< high_water),
+  // leaving A.read_credit == 4096 so Binary(6144) retains exactly 2048B in A.pending_rx.
+  let prime_wire = seep::meet_buffer_bytes - 4096 - 1024
+  let _ = core.step(seep::RelayEvent::Received(1, Bytes::new(prime_wire)), now)
+  cb.pending_forwarded.push(prime_wire)
+  let pre = relay_test_pattern(1024, 5)
+  relay_deliver_received(w, poller, conns, fd_to_id, core, ca, pre, now)
+  if net::wq_pending(cb.wq) != 1024 {
+    relay_test_drop_pair(w, poller, conns, fd_to_id, a_peer_fd, b_peer_fd)
+    return false
+  }
+  expect(net::wq_pending(cb.wq) < relay_splice_high_water, "B backlog below high_water")
+  expect(ca.read_credit == 4096, "A.read_credit == 4096 before WS Binary(6144)+Close")
+  let payload = relay_test_pattern(6144, 33)
+  let expected_len = pre.length() + payload.length()
+  let expected_tail = pre.concat(payload).to_imm()
+  let wire = relay_test_ws_masked_frame(2, payload, 11).concat(
+    relay_test_ws_masked_frame(8, Bytes::new(0), 29),
+  )
+  handle_relay_read(w, poller, conns, fd_to_id, pkt_to_id, core, pkt_server, ca, wire, now)
+  if net::wq_pending(cb.wq) != 1024 + 4096 {
+    relay_test_drop_pair(w, poller, conns, fd_to_id, a_peer_fd, b_peer_fd)
+    return false
+  }
+  expect(
+    ca.pending_rx.length() == 2048,
+    "A retained 2048B in pending_rx, got=" +
+    ca.pending_rx.length().to_string() +
+    " credit=" +
+    ca.read_credit.to_string() +
+    " wq=" +
+    net::wq_pending(cb.wq).to_string() +
+    " pending_close=" +
+    ca.pending_close_after_rx.to_string() +
+    " closing=" +
+    ca.closing.to_string(),
+  )
+  expect(ca.pending_close_after_rx, "A armed pending_close_after_rx")
+  expect(!ca.closing, "A not forcibly closed while pending_rx remains")
+  expect(relay_max_read_bytes(conns, ca) == 0, "relay_max_read_bytes returns 0 while pending_close_after_rx")
+  let got_ch : Channel[ImmBytes] = Channel::new(1)
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let discarded = relay_test_read_exact(w, b_peer_fd, filler_len, 10000L)
+      expect(
+        discarded.length() == filler_len,
+        "drained filler bytes: got=" + discarded.length().to_string() + " want=" + filler_len.to_string(),
+      )
+      let data = relay_test_read_exact(w, b_peer_fd, expected_len, 3000L)
+      let _ = got_ch.send(data.to_imm())
+    })
+    let deadline = monotonic_ms() + 10000L
+    while conns.get(2).is_some() {
+      let rem = deadline - monotonic_ms()
+      if rem <= 0L {
+        panic("timed out draining WS Binary+Close backlog")
+      }
+      let slice = if rem < 250L { rem.to_int() } else { 250 }
+      match net::poller_wait_result(w, poller, slice) {
+        net::WaitResult::Ready(n) => {
+          let mut idx = 0
+          while idx < n {
+            if poller.fds[idx] == cb.fd && net::has_event(poller.events[idx], net::EV_WRITE) {
+              relay_flush_and_ack(w, poller, conns, fd_to_id, core, cb, monotonic_ms())
+            }
+            idx = idx + 1
+          }
+        }
+        net::WaitResult::Timeout => ()
+        net::WaitResult::Error => panic("poller_wait_result error")
+      }
+    }
+    let got = match got_ch.recv() {
+      Some(b) => b.to_bytes()
+      None => panic("reader channel closed")
+    }
+    expect(got == expected_tail.to_bytes(), "B received byte-identical pre+payload without tail loss")
+    relay_test_expect_eof(w, b_peer_fd, 1000L, "WS Binary+Close peer B EOF")
+  })
+  expect(conns.length() == 0, "conns empty after WS Binary+Close drain")
+  expect(fd_to_id.length() == 0, "fd_to_id empty after WS Binary+Close drain")
+  expect(core.next_deadline_ms().is_none(), "core cleaned after WS Binary+Close drain")
+  tcp_close(w, a_peer_fd)
+  tcp_close(w, b_peer_fd)
+  net::poller_close(w, poller)
+  true
+}
+
+test "relay_flush_and_ack keeps closing peer alive until reentrantly queued tail drains" (w : World) {
+  relay_test_until_blocked(fn() { relay_test_reentrant_tail(w) })
+}
+
+fn relay_test_reentrant_tail(w : World) -> Bool {
+  let (poller, conns, fd_to_id, core, ca, cb, a_peer_fd, b_peer_fd) = relay_test_pair(w)
+  let now = monotonic_ms()
+  let first = relay_test_pattern(1024, 7)
+  let acts = core.step(seep::RelayEvent::Received(1, first), now)
+  expect(acts.length() == 2, "expected [Forward, ReadLimit]")
+  // Pretend the first 1024B already left B.wq (leaving wq empty) while still awaiting ack.
+  cb.pending_forwarded.push(1024)
+  let filler_len = relay_test_fill_sndbuf(w, cb.fd)
+  expect(filler_len > 0, "filled peer B kernel send buffer")
+  let tail = relay_test_pattern(2048, 91)
+  let tail_imm = tail.to_imm()
+  ca.pending_rx = tail
+  ca.read_credit = 0
+  ca.pending_close_after_rx = true
+  // Trigger the wq_is_empty branch: ack -> Written(2, 1024) -> ReadLimit(1) -> deliver tail (WouldBlock!) -> Close(2).
+  relay_flush_and_ack(w, poller, conns, fd_to_id, core, cb, now)
+  if net::wq_pending(cb.wq) != 2048 {
+    relay_test_drop_pair(w, poller, conns, fd_to_id, a_peer_fd, b_peer_fd)
+    return false
+  }
+  expect(conns.get(1).is_none(), "A closed after pending_rx drained")
+  expect(
+    conns.get(2).is_some(),
+    "B kept alive while reentrantly queued tail remains in wq: conns=" +
+    conns.length().to_string() +
+    " closing=" +
+    cb.closing.to_string() +
+    " wq=" +
+    net::wq_pending(cb.wq).to_string() +
+    " a_rx=" +
+    ca.pending_rx.length().to_string() +
+    " filler=" +
+    filler_len.to_string(),
+  )
+  expect(cb.closing, "B marked closing")
+  let got_ch : Channel[ImmBytes] = Channel::new(1)
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let discarded = relay_test_read_exact(w, b_peer_fd, filler_len, 10000L)
+      expect(
+        discarded.length() == filler_len,
+        "drained filler bytes: got=" + discarded.length().to_string() + " want=" + filler_len.to_string(),
+      )
+      let data = relay_test_read_exact(w, b_peer_fd, 2048, 3000L)
+      let _ = got_ch.send(data.to_imm())
+    })
+    let deadline = monotonic_ms() + 10000L
+    while conns.get(2).is_some() {
+      let rem = deadline - monotonic_ms()
+      if rem <= 0L {
+        panic("timed out draining closing peer B tail")
+      }
+      let slice = if rem < 250L { rem.to_int() } else { 250 }
+      match net::poller_wait_result(w, poller, slice) {
+        net::WaitResult::Ready(n) => {
+          let mut idx = 0
+          while idx < n {
+            if poller.fds[idx] == cb.fd && net::has_event(poller.events[idx], net::EV_WRITE) {
+              relay_flush_and_ack(w, poller, conns, fd_to_id, core, cb, monotonic_ms())
+            }
+            idx = idx + 1
+          }
+        }
+        net::WaitResult::Timeout => ()
+        net::WaitResult::Error => panic("poller_wait_result error")
+      }
+    }
+    let got = match got_ch.recv() {
+      Some(b) => b.to_bytes()
+      None => panic("reader channel closed")
+    }
+    expect(got == tail_imm.to_bytes(), "B received exact 2048 tail bytes")
+    relay_test_expect_eof(w, b_peer_fd, 1000L, "reentrant closing peer B EOF")
+  })
+  expect(conns.length() == 0 && fd_to_id.length() == 0 && core.next_deadline_ms().is_none(), "clean teardown")
+  tcp_close(w, a_peer_fd)
+  tcp_close(w, b_peer_fd)
+  net::poller_close(w, poller)
+  true
+}
+
+test "pending_close closes immediately on WS Text or corrupt frame, enforces quota and timeout" (w : World) {
+  guard seep_quic::RelayServer::new(seep_quic::RelayServerConfig::default(), RelayEntropy::{}) is Ok(pkt_server) else {
+    panic("pkt_server")
+  }
+  let pkt_to_id : Map[UInt64, Int] = Map::new()
+  // (a) WS Text frame with pending_rx > 0 closes immediately.
+  let (p1, c1, f1, core1, a1, _b1, ap1, bp1) = relay_test_pair(w)
+  a1.mode = RelayConnMode::WsFrames
+  a1.ws_upgraded = true
+  a1.ws_decoder = Some(websocket::Decoder::new(websocket::Role::Server, seep::meet_buffer_bytes))
+  a1.pending_rx = Bytes::new(64)
+  a1.read_credit = 0
+  let text_wire = relay_test_ws_masked_frame(1, "hi".to_bytes(), 3)
+  handle_relay_read(w, p1, c1, f1, pkt_to_id, core1, pkt_server, a1, text_wire, monotonic_ms())
+  expect(!a1.pending_close_after_rx, "WS Text must not arm pending_close_after_rx")
+  expect(c1.length() == 0 && f1.length() == 0 && core1.next_deadline_ms().is_none(), "WS Text closed pair")
+  tcp_close(w, ap1)
+  tcp_close(w, bp1)
+  net::poller_close(w, p1)
+
+  // (b) Corrupt WS frame (reserved opcode 0x3) with pending_rx > 0 closes immediately.
+  let (p2, c2, f2, core2, a2, _b2, ap2, bp2) = relay_test_pair(w)
+  a2.mode = RelayConnMode::WsFrames
+  a2.ws_upgraded = true
+  a2.ws_decoder = Some(websocket::Decoder::new(websocket::Role::Server, seep::meet_buffer_bytes))
+  a2.pending_rx = Bytes::new(64)
+  a2.read_credit = 0
+  let bad_wire = relay_test_ws_masked_frame(3, Bytes::new(1), 5)
+  handle_relay_read(w, p2, c2, f2, pkt_to_id, core2, pkt_server, a2, bad_wire, monotonic_ms())
+  expect(!a2.pending_close_after_rx, "corrupt WS frame must not arm pending_close_after_rx")
+  expect(c2.length() == 0 && f2.length() == 0 && core2.next_deadline_ms().is_none(), "corrupt WS frame closed pair")
+  tcp_close(w, ap2)
+  tcp_close(w, bp2)
+  net::poller_close(w, p2)
+
+  // (c) meet_max_bytes - 1 followed by WS Binary(10) + Close forwards only 1 byte and closes.
+  let (p3, c3, f3, core3, a3, _b3, ap3, bp3) = relay_test_pair(w)
+  a3.mode = RelayConnMode::WsFrames
+  a3.ws_upgraded = true
+  a3.ws_decoder = Some(websocket::Decoder::new(websocket::Role::Server, seep::meet_buffer_bytes))
+  let target = seep::meet_max_bytes.to_int() - 1
+  let block = Bytes::new(seep::meet_buffer_bytes)
+  let mut sent = 0
+  let t3 = monotonic_ms()
+  while sent < target {
+    let take = if target - sent < block.length() { target - sent } else { block.length() }
+    let piece = if take == block.length() { block } else { block.slice(0, take) }
+    let _ = core3.step(seep::RelayEvent::Received(1, piece), t3)
+    let _ = core3.step(seep::RelayEvent::Written(2, take), t3)
+    sent = sent + take
+  }
+  a3.read_credit = 1
+  let last = relay_test_pattern(10, 71)
+  let quota_wire = relay_test_ws_masked_frame(2, last, 19).concat(
+    relay_test_ws_masked_frame(8, Bytes::new(0), 23),
+  )
+  handle_relay_read(w, p3, c3, f3, pkt_to_id, core3, pkt_server, a3, quota_wire, t3)
+  let got_one = relay_test_read_exact(w, bp3, 1, 1000L)
+  expect(got_one.length() == 1 && got_one[0] == last[0], "forwarded exact 1 remaining quota byte")
+  relay_test_expect_eof(w, bp3, 1000L, "quota close EOF without 9 extra bytes")
+  expect(c3.length() == 0 && f3.length() == 0 && core3.next_deadline_ms().is_none(), "quota close cleaned up")
+  tcp_close(w, ap3)
+  tcp_close(w, bp3)
+  net::poller_close(w, p3)
+
+  // (d) pending_close_after_rx expires cleanly at closing_deadline_ms.
+  let (p4, c4, f4, core4, a4, _b4, ap4, bp4) = relay_test_pair(w)
+  let t0 = monotonic_ms()
+  a4.pending_rx = Bytes::new(128)
+  a4.read_credit = 0
+  relay_arm_pending_close(w, p4, c4, a4, t0)
+  expect(a4.pending_close_after_rx && relay_max_read_bytes(c4, a4) == 0, "armed pending_close_after_rx")
+  relay_expire_closing_conns(w, p4, c4, f4, core4, t0 + relay_closing_drain_timeout_ms - 1L)
+  expect(c4.length() == 2, "pending_close not expired before deadline")
+  relay_expire_closing_conns(w, p4, c4, f4, core4, t0 + relay_closing_drain_timeout_ms)
+  expect(
+    c4.length() == 0 && f4.length() == 0 && core4.next_deadline_ms().is_none(),
+    "pending_close expired cleanly: c4=" +
+    c4.length().to_string() +
+    " f4=" +
+    f4.length().to_string() +
+    " dl=" +
+    core4.next_deadline_ms().is_some().to_string(),
+  )
+  tcp_close(w, ap4)
+  tcp_close(w, bp4)
+  net::poller_close(w, p4)
+}
+
+fn run_unpaired_trailing_zero_no_renew(w : World, ws : Bool, payload_len : Int) -> Unit {
+  guard net::poller_new(w) is Ok(poller) && seep::RelayCore::new(None) is Ok(core) else {
+    panic("unpaired trailing zero fixture")
+  }
+  guard seep_quic::RelayServer::new(seep_quic::RelayServerConfig::default(), RelayEntropy::{}) is Ok(pkt_server) else {
+    panic("pkt_server")
+  }
+  let pkt_to_id : Map[UInt64, Int] = Map::new()
+  let conns : Map[Int, RelayClientConn] = Map::new()
+  let fd_to_id : Map[Int, Int] = Map::new()
+  let (fd, client) = relay_test_socketpair(w)
+  let a = relay_test_conn(1, fd)
+  if ws {
+    a.mode = RelayConnMode::WsFrames
+    a.sec_key = "dGhlIHNhbXBsZSBub25jZQ=="
+    a.ws_decoder = Some(websocket::Decoder::new(websocket::Role::Server, seep::meet_buffer_bytes))
+  }
+  conns.set(1, a)
+  fd_to_id.set(fd, 1)
+  expect(net::poller_add(w, poller, fd, net::EV_READ), "poller_add listener")
+  let t0 = 1000L
+  let ls = core.step(
+    seep::RelayEvent::Open(1, a.peer_ip, seep::MeetRequest::{ role: .Listen, slot: relay_test_pattern(32, payload_len), mac: None }),
+    t0,
+  )
+  relay_apply_actions(w, poller, conns, fd_to_id, core, ls, t0, 0)
+  let payload = Bytes::new(payload_len)
+  let mut i = 0
+  while i < payload_len - 1 {
+    payload[i] = (1).to_byte()
+    i = i + 1
+  }
+  payload[payload_len - 1] = seep::meet_keepalive_byte
+  let t_msg = t0 + seep::meet_keepalive_ms
+  if ws {
+    let wire = relay_test_ws_masked_frame(2, payload, 41)
+    handle_relay_read(w, poller, conns, fd_to_id, pkt_to_id, core, pkt_server, a, wire, t_msg)
+  } else {
+    let max_r = relay_max_read_bytes(conns, a)
+    expect(max_r == 16, "TCP unpaired listener caps first read to 16")
+    let first = payload.slice(0, max_r)
+    handle_relay_read(w, poller, conns, fd_to_id, pkt_to_id, core, pkt_server, a, first, t_msg)
+  }
+  expect(a.read_credit == 0, "non-keepalive payload exhausted read_credit (ws=" + ws.to_string() + " len=" + payload_len.to_string() + ")")
+  expect(relay_max_read_bytes(conns, a) == 0, "read halted after invalid control bytes")
+  let expire_at = t0 + seep::meet_listen_idle_ms
+  expect(core.next_deadline_ms() == Some(expire_at), "listener idle deadline was NOT renewed by trailing zero")
+  let acts = core.step(seep::RelayEvent::Timer, expire_at)
+  relay_apply_actions(w, poller, conns, fd_to_id, core, acts, expire_at, 0)
+  expect(conns.length() == 0 && fd_to_id.length() == 0 && core.next_deadline_ms().is_none(), "expired listener cleaned")
+  tcp_close(w, client)
+  net::poller_close(w, poller)
+}
+
+test "unpaired listener rejects 17B and 33B trailing-zero payloads without renewing" (w : World) {
+  run_unpaired_trailing_zero_no_renew(w, true, 17)
+  run_unpaired_trailing_zero_no_renew(w, true, 33)
+  run_unpaired_trailing_zero_no_renew(w, false, 17)
+}

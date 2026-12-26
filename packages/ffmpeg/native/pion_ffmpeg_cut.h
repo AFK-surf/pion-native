@@ -53,10 +53,6 @@ static int64_t cut_size(AVIOContext *pb) {
                                                         : -1;
 }
 
-static int is_container(const reader_t *r, const char *name) {
-    return r->fmt->iformat != NULL && r->fmt->iformat->name != NULL && strstr(r->fmt->iformat->name, name) != NULL;
-}
-
 static int is_unread(const reader_t *r, int index) {
     return r->fmt->streams[index]->discard >= AVDISCARD_ALL || (r->unread & stream_bit(index)) != 0;
 }

@@ -264,6 +264,33 @@ typedef struct chain {
 // No codec lets more pictures than this be stored ahead of one that is shown before them.
 #define MOST_AHEAD 16
 
+// How far pictures are out of order, counted from their times: `video_delay` is what FFmpeg saw in the first few pictures of an
+// MPEG-TS, FLV, Matroska or fragmented MP4, so B-frames that come later are missing from it.
+typedef struct order {
+    int64_t latest[MOST_AHEAD + 1]; // of the pictures so far, those shown last, the last of all first
+    int n;
+} order_t;
+
+// How many of the pictures before this one, in the order of the file, are shown after it.
+static int order_add(order_t *o, int64_t pts) {
+    int after = 0;
+    while (after < o->n && o->latest[after] > pts) {
+        after++;
+    }
+    if (after <= MOST_AHEAD) {
+        int kept = FFMIN(o->n, MOST_AHEAD);
+        memmove(o->latest + after + 1, o->latest + after, (size_t)(kept - after) * sizeof(*o->latest));
+        o->latest[after] = pts;
+        o->n = kept + 1;
+    }
+    return after;
+}
+
+// Up to ORDER_PICTURES (ten seconds at 60 fps) are read per part to count reorder depth,
+// capped at ORDER_BYTES in total across all parts of one input file.
+#define ORDER_PICTURES 600
+#define ORDER_BYTES    (INT64_C(64) << 20)
+
 // A cut is meant for a picture that is this near: callers count in microseconds or milliseconds, files in ticks.
 #define CUT_NEAR_US 1000
 
@@ -363,6 +390,8 @@ typedef struct copied {
     int src_max_dpb;     // max source max_dec_frame_buffering across all inputs
     int src_max_level;   // max source level_idc across all inputs
     int n_files;         // how many files the export reads
+    int sps_silent;      // an SPS of the input looked at last does not say how far its pictures are out of order
+    order_t order;       // of the pictures copied since the run began
     int64_t bridge_dts_shift; // global DTS advance (in c->video->time_base ticks) matching max input B-frame reorder delay
     int64_t input_dts_extra;  // extra DTS advance for copied packets of the current input (= bridge_dts_shift - input shift)
     AVRational rate;          // cached stream_frame_rate of the current input's video stream
@@ -2493,8 +2522,9 @@ static int smart_sps_bounds(const h264_sps_info_t *sps, const AVCodecParameters 
             dpb = sps->max_num_ref_frames > 1 ? sps->max_num_ref_frames : 1;
         } else {
             // Non-Baseline streams omitting VUI bitstream_restriction (e.g. VideoToolbox) still reorder B-frames.
-            // What the container says, 0 too: a bridge that claims more than its source has makes a decoder without
-            // hardware wait at the seam, and FFmpeg then drops the pictures of the bridge without an error.
+            // What FFmpeg knows, 0 too: a bridge that claims more than its source has makes a decoder without hardware wait at
+            // the seam, and FFmpeg then drops the pictures of the bridge without an error. Where FFmpeg only guessed,
+            // `smart_measure_order` looks further.
             int vd = par != NULL && par->video_delay > 0 ? par->video_delay : 0;
             reorder = vd;
             dpb = sps->max_num_ref_frames > reorder + 1 ? sps->max_num_ref_frames : reorder + 1;
@@ -2530,6 +2560,7 @@ static int smart_record_src_sps(copied_t *c, const AVCodecParameters *par, const
         return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: interlaced H.264 stream cannot mix with progressive bridges");
     }
     c->src_sps_parsed = 1;
+    c->sps_silent |= !sps.has_br && sps.pic_order_cnt_type != 2;
     if (sps.level_idc > c->src_max_level) {
         c->src_max_level = sps.level_idc;
     }
@@ -4551,6 +4582,62 @@ static int smart_level_sps(const copied_t *c, AVPacket *p) {
     return 0;
 }
 
+// A decoder has to wait for as many pictures as come ahead of one that is shown before them.
+static void smart_wait_for(copied_t *c, int after) {
+    if (after > c->src_max_reorder) {
+        c->src_max_reorder = after;
+        c->src_max_dpb = FFMAX(c->src_max_dpb, FFMIN(after + 1, MOST_AHEAD));
+    }
+}
+
+// Reads on from the start of each part of `input` to see how far its H.264 pictures are out of order, where neither the SPS nor
+// a table of the whole film says it. `r` is a reader that nobody else needs at its place.
+static int smart_measure_order(copied_t *c, reader_t *r, int stream, const int64_t *parts, int n_parts, int input) {
+    int64_t bytes = 0;
+    int rc = 0;
+    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        r->fmt->streams[i]->discard = (int)i == stream ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+    }
+    const AVStream *st = r->fmt->streams[stream];
+    for (int i = 0; i < n_parts && rc >= 0; i++) {
+        const int64_t *p = parts + (size_t)i * PION_FFMPEG_PART_CELLS;
+        if (p[6] != input) {
+            continue;
+        }
+        order_t order = {{0}, 0};
+        rc = go_near(r, stream, p[0]);
+        for (int n = 0; rc >= 0 && n < ORDER_PICTURES && bytes < ORDER_BYTES;) {
+            av_packet_unref(r->pkt);
+            rc = next_packet(r, r->pkt);
+            if (rc < 0) {
+                break;
+            }
+            bytes += r->pkt->size;
+            if (r->pkt->stream_index != stream || r->pkt->pts == AV_NOPTS_VALUE) {
+                continue;
+            }
+            n++;
+            int after = order_add(&order, r->pkt->pts);
+            if (after > MOST_AHEAD) {
+                rc = PION_FFMPEG_E_NO_TIMES; // no film is that much out of order: its times are wrong
+            } else {
+                smart_wait_for(c, after);
+            }
+            if (r->pkt->dts != AV_NOPTS_VALUE && rel_us(r, st, r->pkt->dts) > p[1]) {
+                break;
+            }
+        }
+        rc = rc == AVERROR_EOF ? 0 : rc;
+    }
+    av_packet_unref(r->pkt);
+    return rc;
+}
+
+// Whether `video_delay` is from a table of all times, as in an MP4 that is not in fragments.
+static int knows_order(const AVFormatContext *fmt, AVStream *st) {
+    return strstr(fmt->iformat->name, "mp4") != NULL && st->nb_frames > 0 && avformat_index_get_entries_count(st) == st->nb_frames;
+}
+
 // Whether `p` is a truncated half-packet right at EOF of an MP4/MOV file (as opposed to mid-file corruption or another container).
 static int is_mp4_eof_half_packet(const reader_t *r, const AVPacket *p) {
     if ((p->flags & AV_PKT_FLAG_CORRUPT) == 0 || strstr(r->fmt->iformat->name, "mp4") == NULL || r->fmt->pb == NULL) {
@@ -4722,6 +4809,7 @@ static int copy_video(job_t *j, AVPacket *p) {
             return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: cut start does not land on a clean keyframe");
         }
         c->started = 1;
+        c->order.n = 0;
         c->first_pts = p->pts;
         c->run_first_pos = p->pos;
         c->run_first_dts = p->dts;
@@ -4828,6 +4916,14 @@ static int copy_video(job_t *j, AVPacket *p) {
     }
     if (c->passed) {
         return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: frame after cut end reordered before cut");
+    }
+    if (c->smart_video && c->video_codec_id == AV_CODEC_ID_H264) {
+        int after = order_add(&c->order, p->pts);
+        // The SPS of joined files all say one depth, and a decoder drops what comes later than that.
+        if (after > c->src_max_reorder && (c->n_files > 1 || after > MOST_AHEAD)) {
+            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: pictures further out of order than the SPS already written say");
+        }
+        smart_wait_for(c, after); // of one file only the bridges say it, and those to come may still say more
     }
     c->copied_packets_seen++;
     c->run_copied_seen++;
@@ -7115,6 +7211,23 @@ static AVStream *add_copied(AVFormatContext *fmt, const AVStream *in) {
     return st;
 }
 
+// Opens input `i` beside the one that is read, which has to stay where it is.
+static int32_t open_beside(const job_t *j, int i, reader_t **out) {
+    reader_t *r = calloc(1, sizeof(*r));
+    char *url = file_url(j->texts[i == 0 ? 0 : 3 + i]);
+    int64_t rcfg[PION_FFMPEG_RCFG_CELLS] = {0};
+    rcfg[PION_FFMPEG_RCFG_THREADS] = j->threads;
+    int32_t st = r == NULL || url == NULL ? PION_FFMPEG_E_NOMEM : reader_start(r, url, rcfg);
+    av_free(url);
+    st = st == PION_FFMPEG_E_NO_STREAM ? 0 : st; // no sound was asked for
+    if (st != 0) {
+        reader_free(r);
+        r = NULL;
+    }
+    *out = r;
+    return st;
+}
+
 // The output of a copy; of `cfg` only what is about the sound counts.
 static int32_t start_copy(job_t *j, const char *in_url, const char *url, const int64_t *cfg) {
     writer_t *w = j->w;
@@ -7176,6 +7289,17 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
         if (rc < 0) {
             return rc == PION_FFMPEG_E_JOIN_OPEN ? rc : status_of(rc);
         }
+        if (c->sps_silent && !knows_order(j->r->fmt, vst0)) {
+            reader_t *beside = NULL;
+            int32_t st = open_beside(j, j->input, &beside);
+            if (st == 0) {
+                st = status_of(smart_measure_order(c, beside, j->video_index, j->parts, j->n_parts, j->input));
+                reader_free(beside);
+            }
+            if (st != 0) {
+                return st;
+            }
+        }
         int64_t shift0 = smart_video_dts_shift(vst0, c->rate, c->video->time_base);
         c->bridge_dts_shift = shift0;
         c->n_files = j->n_inputs;
@@ -7185,29 +7309,22 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
             if (idx == j->input) {
                 continue;
             }
-            reader_t *tmp = calloc(1, sizeof(*tmp));
-            char *other_url = file_url(j->texts[idx == 0 ? 0 : 3 + idx]);
-            if (tmp == NULL || other_url == NULL) {
-                reader_free(tmp);
-                av_free(other_url);
-                return PION_FFMPEG_E_NOMEM;
-            }
-            int64_t rcfg[PION_FFMPEG_RCFG_CELLS] = {0};
-            rcfg[PION_FFMPEG_RCFG_THREADS] = j->threads;
-            int32_t ost = reader_start(tmp, other_url, rcfg);
-            if (ost == PION_FFMPEG_E_NO_STREAM) {
-                ost = 0;
-            }
+            reader_t *tmp = NULL;
+            int32_t ost = open_beside(j, idx, &tmp);
             int vi = ost == 0 ? av_find_best_stream(tmp->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0) : -1;
             if (ost == 0 && (vi < 0 || tmp->fmt->streams[vi]->codecpar->codec_id != id)) {
                 ost = web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: joined input codec differs from first input");
             }
             if (ost == 0) {
                 AVStream *vst = tmp->fmt->streams[vi];
+                c->sps_silent = 0;
                 int sps_rc = id == AV_CODEC_ID_HEVC ? smart_scan_hevc_sps_info(c, vst->codecpar)
                                                     : smart_scan_h264_sps_info(c, vst->codecpar);
                 if (sps_rc >= 0) {
                     sps_rc = smart_scan_inline_sps(c, tmp->fmt, vst, tmp->start_us, j->parts, j->n_parts, idx);
+                }
+                if (sps_rc >= 0 && c->sps_silent && !knows_order(tmp->fmt, vst)) {
+                    sps_rc = smart_measure_order(c, tmp, vi, j->parts, j->n_parts, idx);
                 }
                 if (sps_rc < 0) {
                     ost = sps_rc == PION_FFMPEG_E_JOIN_OPEN ? sps_rc : status_of(sps_rc);
@@ -7223,7 +7340,6 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
                 }
             }
             reader_free(tmp);
-            av_free(other_url);
             if (ost != 0) {
                 return ost;
             }

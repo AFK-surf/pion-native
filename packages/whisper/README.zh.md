@@ -277,7 +277,7 @@ fn subtitle(from : String, model : String, language : String, to : String) -> Re
 
 完整程序在 [`e2e/docs`](e2e/docs/src/main.pion)：里面还有 `film` 和 `speech`（把两个包的错误变成文字），以及 `burn`（把字幕画进画面）。
 
-要把字幕画进画面，程序得改用[系统里的 FFmpeg](../ffmpeg/README.zh.md#用系统里的-ffmpeg)，因为 `ffmpeg` 自带的那份没有 `subtitles` 滤镜：先装好系统里的，再像[这个程序](e2e/docs/pion.toml)那样，在 `pion.toml` 里加两行。只读声音、只存 `.srt` 不用改。
+要把字幕画进画面，程序得换用[能画字的那份 FFmpeg](../ffmpeg/README.zh.md#带哪一份-ffmpeg)：像[这个程序](e2e/docs/pion.toml)那样，在 `pion.toml` 里加两行就行，不用另外安装。字用[系统里的字体](../ffmpeg/README.zh.md#字幕用哪个字体)来画。只读声音、只存 `.srt` 不用改。
 
 ## 声音
 

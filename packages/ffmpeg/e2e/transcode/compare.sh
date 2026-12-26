@@ -80,7 +80,7 @@ done
 for d in row-* *-1 *-2 *-11 *-12; do [ -d "$d/p" ] && [ ! -e "$d/seen" ] && : >"$d/seen" && compare "$d"; done
 rows=$(ls -d row-* | wc -l)
 [ "$rows" = 12 ] || bad=1
-# What is shown is what was run.
+# What is shown is what was run, or at least compiled where it wants a chip or a card.
 grep -o '`[^`]*`' "$here/../../README.md" | tr -d '`' | grep -E '^(ffmpeg::(transcode|measure|Transcoder)|let (clips|graph|video|big|small|same|kept) )' | while read -r line; do
   grep -qF -- "$line" "$here/src/main.pion" || echo "not in main.pion: $line"
 done >missing

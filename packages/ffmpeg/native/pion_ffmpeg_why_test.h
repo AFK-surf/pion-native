@@ -26,7 +26,13 @@ static void test_why(void) {
     WHY_HAS(with_file("lut3d=C:/a.cube", path), PION_FFMPEG_E_FILTER_REFUSED, "names 'C', which `files` does not list (`filter_path`");
     WHY_HAS(with_file("lut3d=.", "."), PION_FFMPEG_E_FILTER_REFUSED, "names '.', which is a folder");
     WHY_HAS(with_file("null", "none.cube"), AVERROR(ENOENT), "`files` lists 'none.cube', here '");
-    WHY_HAS(with_file("null", at(other, "none.cube")), AVERROR(ENOENT), "none.cube'");
+    WHY_HAS(with_file("null", at(other, "none.cube")), AVERROR(ENOENT), "none.cube', which is not there");
+#if !defined(_WIN32)
+    WHY_HAS(with_file("null", at(other, "y.mp4/in_a_file")), AVERROR(ENOTDIR), "in_a_file', which cannot be used: ");
+    CHECK(getcwd(said, sizeof(said)) != NULL && chdir("/") == 0);
+    WHY_HAS(with_file("null", "none.cube"), AVERROR(ENOENT), "here '/none.cube', which is not there");
+    CHECK(chdir(said) == 0);
+#endif
     WHY_HAS(graph1("[in][b]overlay,split[b][out]"), PION_FFMPEG_E_BAD_GRAPH, "loop");
     WHY_HAS(graph1("scale=w=nonsense"), AVERROR(EINVAL), "nonsense");
     WHY_HAS(graph1("crop=6400:10"), AVERROR(EINVAL), "crop: ");

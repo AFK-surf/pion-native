@@ -3001,7 +3001,7 @@ Codec extradata (for example `avcC`, `hvcC`, or AAC `AudioSpecificConfig`) for `
 pub fn PacketReader::packets_read(self : PacketReader) -> Result[Int64, FfmpegError]
 ```
 
-How many packets have been demuxed so far. After `next` returns an error on a damaged or truncated file, this tells at which packet reading failed.
+How many packets have been demuxed so far, those of streams that nobody asked for too. After `next` returns an error on a damaged or truncated file, this tells at which packet reading failed.
 
 ### `PacketReader::next`
 

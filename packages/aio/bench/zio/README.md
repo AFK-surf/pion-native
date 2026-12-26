@@ -28,6 +28,29 @@ python3 table.py run.log --compact old,new --others zio,go      # side by side, 
 one is than another is worked out within each machine first. So compare versions in one run, not with a table of
 another day: GitHub gives you other processors each time.
 
+## On one core it depends on the processor
+
+Who passes messages faster on one core is not one answer. zio takes the lock of a channel for every message, also when all
+tasks run on one thread. A channel of `aio` that only one thread uses takes none, but `aio` executes more instructions for
+each message. And what a lock costs, though nobody else wants it, differs by a factor of three. So where it is cheap zio is
+ahead, and where it is dear `aio` is, with the same programs. This is how many times faster than zio 0.20.1 `aio` at
+`337040e` was with one core, on 31 machines from GitHub in one run:
+
+| | EPYC 9V74 (8) | EPYC 7763 (14) | EPYC 9V45 (3) | Xeon 6973P-C (1) | Xeon 8573C (5) |
+|---|---|---|---|---|---|
+| one `lock cmpxchg`, ns | 2.1 | 2.4 | 4.7 to 5.6 | 4.7 | 6.2 |
+| 1 pair | 0.89 | 0.78 | 1.54 | 1.52 | 1.54 |
+| 100 pairs | 0.94 | 0.86 | 1.29 | 1.46 | 1.41 |
+| fan_in | 0.46 | 0.45 | 1.22 | 1.18 | 1.21 |
+| fan_out | 0.89 | 0.86 | 1.11 | 1.14 | 1.17 |
+
+A table over all machines hides that, and moves with the machines that GitHub happens to give. So never compare two
+versions by such tables of two runs, and look at each kind of processor for itself:
+
+```sh
+python3 table.py *.log --by-cpu aio   # aio against the best row of zio, a column for each kind of processor
+```
+
 ## What is the same, and what is not
 
 - `bench.py` runs unchanged: `suite.py` loads it, puts rows into its lists and writes down every single result. Order,

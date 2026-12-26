@@ -7026,7 +7026,7 @@ static int32_t open_file(job_t *j, int i) {
             }
         }
     }
-    if (st == 0 && j->joined && j->video_index < 0) {
+    if (st == 0 && j->joined && j->want_video && j->video_index < 0) {
         st = PION_FFMPEG_E_NO_STREAM;
     }
     if (st == 0 && j->copy.mode != 0 && j->copy.video != NULL) {
@@ -7901,8 +7901,7 @@ int64_t pion_ffmpeg_web_job_open(const char *texts, int64_t texts_len, const int
                                  const int64_t *cfg) {
     web_clear_why();
     if (cfg == NULL || cfg[PION_FFMPEG_JCFG_THREADS] < 0 || cfg[PION_FFMPEG_JCFG_THREADS] > 1024 ||
-        cfg[PION_FFMPEG_JCFG_INPUTS] < 0 || cfg[PION_FFMPEG_JCFG_INPUTS] > PION_FFMPEG_JOB_MAX_PARTS ||
-        (cfg[PION_FFMPEG_JCFG_INPUTS] > 0 && cfg[PION_FFMPEG_JCFG_VIDEO] == 0)) {
+        cfg[PION_FFMPEG_JCFG_INPUTS] < 0 || cfg[PION_FFMPEG_JCFG_INPUTS] > PION_FFMPEG_JOB_MAX_PARTS) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     default_log_level();
@@ -7927,7 +7926,8 @@ int64_t pion_ffmpeg_web_job_open(const char *texts, int64_t texts_len, const int
     int encode_audio = cfg[PION_FFMPEG_JCFG_ENCODE_AUDIO] != 0;
     int64_t audio_padding = cfg[PION_FFMPEG_JCFG_AUDIO_PADDING];
     int is_preview = st == 0 && j->texts[1][0] == 0;
-    if (copy < 0 || (copy & ~(int64_t)(3 | PION_FFMPEG_JOB_COPY_SMART_VIDEO)) != 0 ||
+    if ((cfg[PION_FFMPEG_JCFG_INPUTS] > 0 && cfg[PION_FFMPEG_JCFG_VIDEO] == 0 && !is_preview) ||
+        copy < 0 || (copy & ~(int64_t)(3 | PION_FFMPEG_JOB_COPY_SMART_VIDEO)) != 0 ||
         (copy_smart && copy_mode != PION_FFMPEG_JOB_COPY_PICTURES && copy_mode != PION_FFMPEG_JOB_COPY_PARTS) ||
         (copy_mode == PION_FFMPEG_JOB_COPY_ALL && (n_parts != 1 || j->n_inputs != 1)) ||
         audio_padding < 0 || audio_padding > PION_FFMPEG_JOB_SOUND_RATE ||

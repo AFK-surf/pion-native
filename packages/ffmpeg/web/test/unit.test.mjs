@@ -9,8 +9,10 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bridgeEncoderFor, bridgeRangeMatches, Decoder, decoderFor, encoderFor, h264SpsInfo, hevcSpsInfo, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders } from '../src/codecs.js';
-import { isHevcBridgeWorthwhile, planCopy, probeBridgeFullRange } from '../src/copy.js';
+import { isHevcBridgeWorthwhile, planCopy, probeBridgeFullRange, soundStays } from '../src/copy.js';
 import { cellsOf, coverContains, coverGrid, coverRect, coverStrength, heldBy } from '../src/cover.js';
+import { encodeWavInt16, interleaveInt16, isIdenticalChannels, makeSilentWavBlob, makeWavHeader, planChunks, prependReverseWarmup, RNNOISE_FRAME, WARMUP_FRAMES } from '../src/denoise.js';
+import { sweepPrivate } from '../src/files.js';
 import { dirtyIntervalsOf, planPatch } from '../src/patch.js';
 import { COPY, CUT, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
@@ -1175,7 +1177,7 @@ test('build.sh check-patches validates version and headers and fails on mismatch
 });
 
 test('a sound under the video that cannot be is refused, and what it leaves out is filled in', () => {
-  assert.deepEqual(completeSound({}, 0, 3 * S), { startUs: 0, endUs: 3 * S, atUs: 0, volume: 1, fadeInUs: 0, fadeOutUs: 0, duck: false });
+  assert.deepEqual(completeSound({}, 0, 3 * S), { startUs: 0, endUs: 3 * S, atUs: 0, volume: 1, fadeInUs: 0, fadeOutUs: 0, duck: false, denoise: false });
   assert.equal(completeSound({ endUs: 99 * S }, 0, 3 * S).endUs, 3 * S);
   for (const sound of [
     { atUs: -1 }, { atUs: '0' }, { startUs: NaN }, { endUs: Infinity }, { endUs: 0 }, { startUs: 3 * S }, { volume: 13 }, { volume: null }, { fadeInUs: -1 }, { speed: 2 },
@@ -3463,4 +3465,153 @@ test('music ducking: validation, sample-identical when off, envelope timing, zer
   const muteMix = mixFor(fakeFf(tracks), sndDuck, edit, false, 0);
   const muteOut = drainMix(muteMix, null, 0, 2 * SR);
   assert.ok(Math.abs(rmsDb(muteOut[0], 0, SR) - baseDb) < 0.05, 'no-sound video must keep music at full level');
+});
+
+test('denoise edit validation, copy/mix gating, chunk planning, mono dedup, and WAV encoding', async () => {
+  assert.equal(complete({}, 2 * S).denoise, false);
+  assert.equal(complete({ denoise: true }, 2 * S).denoise, true);
+  assert.throws(() => complete({ denoise: 1 }, 2 * S), RangeError);
+  assert.throws(() => complete({ denoise: 'yes' }, 2 * S), RangeError);
+
+  // edit.denoise forces sound re-encode while keeping video stream-copyable.
+  const fileInfo = { info: { audio: 1, streams: [{ kind: 'video' }, { kind: 'audio', codec: 'aac' }] } };
+  assert.equal(soundStays(fileInfo, complete({}, 2 * S)), true);
+  assert.equal(soundStays(fileInfo, complete({ denoise: true }, 2 * S)), false);
+  assert.equal(mixFor(null, [], complete({}, 2 * S), true), null);
+  assert.notEqual(mixFor(null, [], complete({ denoise: true }, 2 * S), true), null);
+  assert.equal(mixFor(null, [], complete({ denoise: true }, 2 * S), false), null);
+
+  // Identical channel detection for dual-mono dedup.
+  const a = new Float32Array([0, 0.25, -0.5, 0.75]);
+  const b = new Float32Array([0, 0.25 + 1e-6, -0.5, 0.75]);
+  const c = new Float32Array([0, 0.3, -0.5, 0.75]);
+  assert.equal(isIdenticalChannels(a, b), true);
+  assert.equal(isIdenticalChannels(a, c), false);
+
+  // Chunk planning: short clip uses 1 worker, 30 s clip splits into 4 workers with 2 s warmup overlap.
+  const shortChunks = planChunks(48000, 4);
+  assert.equal(shortChunks.length, 1);
+  assert.equal(shortChunks[0].warmupFrames, 0);
+  assert.equal(shortChunks[0].keepSamples, 48000);
+
+  const longSamples = 30 * 48000;
+  const longChunks = planChunks(longSamples, 4);
+  assert.equal(longChunks.length, 4);
+  assert.equal(longChunks[0].warmupFrames, 0);
+  assert.equal(longChunks[1].warmupFrames, WARMUP_FRAMES);
+  assert.equal(longChunks[1].startSample, longChunks[1].keepStartSample - WARMUP_FRAMES * RNNOISE_FRAME);
+  assert.equal(longChunks.reduce((sum, ch) => sum + ch.keepSamples, 0), longSamples);
+
+  // PCM16 RIFF WAV encoding header + interleaved samples.
+  const left = new Int16Array([1000, -2000, 3000]);
+  const right = new Int16Array([-1000, 2000, -3000]);
+  const wav = encodeWavInt16([left, right], 48000);
+  assert.equal(wav.size, 44 + 3 * 2 * 2);
+  const buf = await wav.arrayBuffer();
+  const dv = new DataView(buf);
+  assert.equal(String.fromCharCode(...new Uint8Array(buf, 0, 4)), 'RIFF');
+  assert.equal(String.fromCharCode(...new Uint8Array(buf, 8, 4)), 'WAVE');
+  assert.equal(dv.getUint16(22, true), 2);
+  assert.equal(dv.getUint32(24, true), 48000);
+  const pcm = new Int16Array(buf, 44);
+  assert.deepEqual([...pcm], [1000, -1000, -2000, 2000, 3000, -3000]);
+
+  // Reverse-2s warmup at t=0: continuous across sample 0, bounded to WARMUP_FRAMES.
+  const ramp = Float32Array.from({ length: 1000 }, (_, i) => i / 1000);
+  const prep = prependReverseWarmup(ramp, ramp.length, WARMUP_FRAMES);
+  assert.equal(prep.warmupFrames, Math.ceil(1000 / RNNOISE_FRAME)); // 3 frames = 1440 samples
+  const pLen = prep.warmupFrames * RNNOISE_FRAME;
+  assert.equal(prep.samples.length, pLen + ramp.length);
+  assert.equal(prep.samples[pLen - 1], ramp[0]);
+  assert.equal(prep.samples[pLen - 2], ramp[1]);
+  assert.equal(prep.samples[pLen], ramp[0]);
+  assert.equal(prep.samples[pLen + 1], ramp[1]);
+
+  // makeWavHeader + interleaveInt16 mono-to-stereo duplication.
+  const hdr = makeWavHeader(2, 3, 48000);
+  assert.equal(hdr.byteLength, 44);
+  const dupStereo = new Int16Array(interleaveInt16([left], 3, 2).buffer);
+  assert.deepEqual([...dupStereo], [1000, 1000, -2000, -2000, 3000, 3000]);
+
+  // makeWavHeader 32-bit overflow (> ~6.2 h stereo PCM16): writes 0xFFFFFFFF so FFmpeg reads to EOF.
+  const long7hSamples = 7 * 3600 * 48000; // 1,209,600,000 samples -> 4,838,400,000 bytes > 0xFFFFFFFF
+  const overHdr = makeWavHeader(2, long7hSamples, 48000);
+  const overDv = new DataView(overHdr.buffer, overHdr.byteOffset, overHdr.byteLength);
+  assert.equal(overDv.getUint32(4, true), 0xFFFFFFFF);
+  assert.equal(overDv.getUint32(40, true), 0xFFFFFFFF);
+  // Boundary where dataBytes fits u32 (0xFFFFFFF0) but 36 + dataBytes overflows u32.
+  const edgeHdr = makeWavHeader(2, 0x3FFFFFFC, 48000); // dataBytes = 0xFFFFFFF0
+  const edgeDv = new DataView(edgeHdr.buffer, edgeHdr.byteOffset, edgeHdr.byteLength);
+  assert.equal(edgeDv.getUint32(4, true), 0xFFFFFFFF);
+  assert.equal(edgeDv.getUint32(40, true), 0xFFFFFFF0);
+
+  // makeSilentWavBlob creates a valid zero-filled mono PCM16 WAV Blob and shares Blob parts (no N*1MiB copy).
+  const origBlob = globalThis.Blob;
+  let capturedParts = null;
+  globalThis.Blob = class SpyBlob extends origBlob {
+    constructor(parts, opts) {
+      super(parts, opts);
+      if (opts?.type === 'audio/wav') capturedParts = parts;
+    }
+  };
+  let silentWav;
+  try {
+    silentWav = makeSilentWavBlob(25_000_000, 48000); // 25s = 2.4 MB > 2 * 1 MiB
+  } finally {
+    globalThis.Blob = origBlob;
+  }
+  assert.equal(silentWav.size, 44 + 25 * 48000 * 2);
+  assert.ok(capturedParts && capturedParts.length >= 3, 'expected header + >=2 silence chunks');
+  assert.ok(capturedParts.slice(1).every((p) => p instanceof origBlob), 'silence parts must be shared Blob instances, not copied TypedArrays');
+  const sBuf = await silentWav.slice(0, 4096).arrayBuffer();
+  assert.equal(String.fromCharCode(...new Uint8Array(sBuf, 0, 4)), 'RIFF');
+  assert.equal(new DataView(sBuf).getUint16(22, true), 1);
+  assert.equal(new Int16Array(sBuf, 44).every((v) => v === 0), true);
+
+  // sweepPrivate lists dir.keys() BEFORE navigator.locks.query() so a concurrent tab acquiring a lock and
+  // creating a file during the sweep cannot have its live file deleted.
+  const files = new Set(['pion-ffmpeg-export-stale.wav']);
+  const heldLocks = [];
+  const removed = [];
+  const fakeDir = {
+    async *keys() {
+      for (const name of [...files]) yield name;
+    },
+    async removeEntry(name) {
+      removed.push(name);
+      files.delete(name);
+    },
+  };
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  let queryCalls = 0;
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      locks: {
+        async query() {
+          queryCalls++;
+          // Simulate another tab acquiring a lock and creating its file while query() is paused.
+          const snap = [...heldLocks];
+          await new Promise((r) => setTimeout(r, 10));
+          heldLocks.push({ name: 'pion-ffmpeg-export-newlive.wav' });
+          files.add('pion-ffmpeg-export-newlive.wav');
+          return { held: snap };
+        },
+      },
+    },
+  });
+  try {
+    await sweepPrivate(fakeDir);
+  } finally {
+    if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+    else delete globalThis.navigator;
+  }
+  assert.equal(queryCalls, 1);
+  assert.ok(removed.includes('pion-ffmpeg-export-stale.wav'), 'stale unlocked file should be swept');
+  assert.ok(files.has('pion-ffmpeg-export-newlive.wav'), 'concurrently created live file must NOT be deleted by sweepPrivate');
+
+  // completeSound accepts denoise boolean and rejects non-boolean denoise.
+  assert.equal(completeSound({ denoise: true }, 0, 5_000_000).denoise, true);
+  assert.equal(completeSound({}, 0, 5_000_000).denoise, false);
+  assert.throws(() => completeSound({ denoise: 1 }, 0, 5_000_000), RangeError);
 });

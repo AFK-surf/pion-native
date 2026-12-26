@@ -3,6 +3,7 @@
 
 import { cardFor } from './card.js';
 import { isWholeFile, planCopy, soundStays } from './copy.js';
+import { streamDenoise } from './denoise.js';
 import { patchExport, planPatch } from './patch.js';
 import { COPY, CUT_SHORT, EOF, FfmpegError, INVALID_DATA, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
 import { loadFfmpeg } from './load.js';
@@ -448,8 +449,55 @@ const ops = {
   },
 
   /** Integrated loudness of the file in LUFS (ITU-R BS.1770-4), or null where silent / < 0.4 s. */
-  loudness({ file: { blob, info }, signal }) {
-    return outliving(async () => (await measureSound({ blob, info }, null, { signal })).loudness);
+  loudness({ file: { blob, info }, blob: overrideBlob, signal }) {
+    return outliving(async () => (await measureSound({ blob: overrideBlob ?? blob, info }, null, { signal })).loudness);
+  },
+
+  /** Streams the file's audio through RNNoise v0.1.1 Wasm in bounded 30 s chunks into OPFS (or memory fallback) as a 48 kHz WAV. */
+  denoiseSound({ file: { blob, info }, name = null, signal, tell }) {
+    return outliving(async () => {
+      const ff = await ffmpeg();
+      const srcChannels = info.audio === null ? 0 : (info.streams[info.audio]?.channels || 0);
+      const wantedChannels = srcChannels === 1 ? 1 : 2;
+      let job;
+      try {
+        job = ff.openJob(blob, null, {
+          parts: [{ startUs: 0, endUs: info.durationUs, speed: 1 }],
+          video: false, audio: true, decodeOutside: false, encodeOutside: true, cutShort: false,
+          width: 0, height: 0, fpsNum: 0, fpsDen: 1, videoBitRate: 0, audioBitRate: 0,
+          videoFilters: '', audioFilters: 'aresample=async=1:first_pts=0',
+        });
+      } catch (error) {
+        throw error.code === NO_STREAM ? new FfmpegError(NO_SOUND, 'there is no sound that says what it is') : error;
+      }
+      const output = await openOutput(null, name, null, 'wav');
+      try {
+        const expectedSamples = Math.max(1, Math.round((Math.max(info.durationUs, 1) / 1e6) * LOUDNESS_RATE));
+        await streamDenoise({
+          nextPiece: () => {
+            for (;;) {
+              const piece = job.pullSound();
+              if (piece === false) return null;
+              if (piece !== null) return piece;
+              job.step();
+            }
+          },
+          numChannels: wantedChannels,
+          output,
+          expectedSamples,
+          signal,
+          onProgress: tell,
+          breathe,
+        });
+        const wav = await output.close();
+        return { blob: wav, storedIn: output.kind };
+      } catch (error) {
+        await output.abort();
+        throw error;
+      } finally {
+        job.close();
+      }
+    });
   },
 
   /** A stretch of the sound, for what recognizes speech. */
@@ -531,7 +579,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
             onProgress: (progress) => tell({ progress, bytes: output.size, decodedBy: null, encodedBy: null }),
           })
           : await copyPictures(ff, {
-            blob: file.blob, info: file.info, inputs: copyPlan.inputs ?? null, output, edit, size, copy: what, sound, sounds,
+            blob: file.blob, denoisedBlob: file.denoisedBlob ?? null, info: file.info, inputs: copyPlan.inputs ?? null, output, edit, size, copy: what, sound, sounds,
             soundEncoder: useSoundEnc,
             smartRuns: copyPlan.runs ?? null, smartDecoders: copyPlan.smartDecoders ?? null, smartEncoder: copyPlan.smartEncoder ?? null,
             smartBridgeDecode: copyPlan.smartBridgeDecode ?? 'browser',
@@ -678,7 +726,8 @@ onmessage = async ({ data: { id, op, ...message } }) => {
     const result = await ops[op]({ ...message, signal: abort.signal, tell });
     const move = result instanceof ImageBitmap ? [result]
       : result instanceof Float32Array ? [result.buffer]
-        : result?.peaks instanceof Float32Array ? [result.peaks.buffer] : [];
+        : result?.peaks instanceof Float32Array ? [result.peaks.buffer]
+          : Array.isArray(result?.channels) ? result.channels.map((c) => c.buffer) : [];
     postMessage({ id, result }, move);
   } catch (error) {
     const { number: file, atUs = null } = error; // `file`: of joined ones, the one that it is about

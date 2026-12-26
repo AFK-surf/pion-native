@@ -4,10 +4,10 @@
 import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
 import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, normalizeBridgeChunk, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
 import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
-import { AUDIO_BIT_RATE, audioFilters, jobCovers, jobParts, jobViews, layered, lengthUs, OTHER_PRIMARIES, outputRate, overlayBox, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, jobCovers, jobParts, jobViews, layered, lengthUs, OTHER_PRIMARIES, outputRate, overlayBox, SOUND_RATE, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US } from './pace.js';
 import { framesOf } from './timeline.js';
-import { mixFor } from './mix.js';
+import { mixFor, openDenoisedSound, pullOwnSound } from './mix.js';
 import { Sides } from './side.js';
 import { SoundEncoder } from './sound-encoder.js';
 import { mayBreakOff } from './whole.js';
@@ -1058,7 +1058,7 @@ class BridgeCoder {
  * WebCodecs `SoundEncoder` (queuing raw AAC-LC packets into `job.writeAudioPacket`) or FFmpeg's AAC
  * encoder (`job.pushSound` when `mix !== null && soundEncoderInfo === null`).
  */
-export function openAudioPipe(job, { mix, soundEncoderInfo, total, hasOwnSound, signal, onError, check }) {
+export function openAudioPipe(job, { mix, ownSoundJob = null, soundEncoderInfo, total, hasOwnSound, signal, onError, check }) {
   const audioPackets = [];
   let audioDone = false;
   const soundEncoder = soundEncoderInfo !== null
@@ -1084,9 +1084,14 @@ export function openAudioPipe(job, { mix, soundEncoderInfo, total, hasOwnSound, 
     drainPackets(wrap);
     if (mix !== null) {
       for (let n = 1; !mix.done; n++) {
-        for (let own = null; !mix.ended && (own = wrap(() => job.pullSound())) !== null; ) mix.take(own);
         // Where the video has no sound of its own, this keeps in step with the pictures, for the order in the file.
         const targetUs = untilUs !== null ? untilUs : wrap(() => job.positionUs()) + 1e6;
+        if (ownSoundJob !== null) {
+          const targetSamples = Math.min(mix.total, Math.round((targetUs * SOUND_RATE) / 1e6));
+          while (!mix.ended && mix.came < targetSamples) mix.take(wrap(() => pullOwnSound(ownSoundJob)));
+        } else {
+          for (let own = null; !mix.ended && (own = wrap(() => job.pullSound())) !== null; ) mix.take(own);
+        }
         const piece = mix.next(mix.ended ? total : hasOwnSound ? 0 : targetUs);
         if (piece === null) break;
         if (soundEncoder !== null) {
@@ -1152,9 +1157,9 @@ export function openAudioPipe(job, { mix, soundEncoderInfo, total, hasOwnSound, 
  * Gives what `transcode` gives. Where FFmpeg or a bridge codec finds on the way that it cannot be, the error has `copying`.
  */
 export async function copyPictures(ff, {
-  blob, output, info, inputs = null, edit, size, copy, sound, sounds = [], soundEncoder = null, smartRuns = null, smartDecoders = null, smartDecoder = null, smartEncoder = null, smartBridgeDecode = 'browser', signal, onProgress,
+  blob, denoisedBlob = null, output, info, inputs = null, edit, size, copy, sound, sounds = [], soundEncoder = null, smartRuns = null, smartDecoders = null, smartDecoder = null, smartEncoder = null, smartBridgeDecode = 'browser', signal, onProgress,
 }) {
-  const sources = inputs && inputs.length > 0 ? inputs : [{ number: undefined, blob, info }];
+  const sources = inputs && inputs.length > 0 ? inputs : [{ number: undefined, blob, denoisedBlob, info }];
   const joined = inputs !== null && inputs.length > 0 && edit.parts.some((p) => p.file !== null && p.file !== undefined);
   const inputOf = new Map(sources.map((s, i) => [joined ? s.number : undefined, i]));
   const streamOf = (part) => {
@@ -1184,10 +1189,11 @@ export async function copyPictures(ff, {
   const from = sources.length > 1
     ? sources.map((s) => ({ blob: s.blob, decodeOutside: true, sound: sound && s.info.audio !== null, cutShort: mayBreakOff(s.info) }))
     : sources[0].blob;
-  let job;
+  let job, ownSoundJob = null;
   try {
+    ownSoundJob = copy === COPY.PICTURES && hasOwnSound ? openDenoisedSound(ff, sources, copyParts, sources.length > 1, edit, audioFilters(edit)) : null;
     job = copying(() => ff.openJob(from, output, {
-      parts: copyParts, copy: copyFlags, joined: sources.length > 1, video: true, audio: hasOwnSound,
+      parts: copyParts, copy: copyFlags, joined: sources.length > 1, video: true, audio: hasOwnSound && ownSoundJob === null,
       mix: mix !== null, encodeAudio: audioInfo !== null, audioPadding: audioInfo?.priming ?? 0,
       cutShort: mayBreakOff(sources[0].info),
       decodeOutside: false, encodeOutside: false, width: 0, height: 0, fpsNum: 0, fpsDen: 0, videoBitRate: 0,
@@ -1195,6 +1201,7 @@ export async function copyPictures(ff, {
       videoFilters: '', audioFilters: audioFilters(edit),
     }));
   } catch (error) {
+    ownSoundJob?.close();
     mix?.close();
     throw error;
   }
@@ -1312,7 +1319,7 @@ export async function copyPictures(ff, {
   };
   try {
     if (mix !== null || audioInfo !== null) {
-      audioPipe = openAudioPipe(job, { mix, soundEncoderInfo: audioInfo, total, hasOwnSound, signal, check: checkCopy });
+      audioPipe = openAudioPipe(job, { mix, ownSoundJob, soundEncoderInfo: audioInfo, total, hasOwnSound, signal, check: checkCopy });
     }
     let runIdx = 0;
     if (smartRuns !== null) {
@@ -1374,6 +1381,7 @@ export async function copyPictures(ff, {
     if (!bridgeAbort.signal.aborted) bridgeAbort.abort(new DOMException('Export finished.', 'AbortError'));
     if (inflight !== null) await inflight.promise.catch(() => {});
     audioPipe?.close();
+    ownSoundJob?.close();
     mix?.close();
     coder?.close();
     job.close();
@@ -1467,18 +1475,22 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
   const total = lengthUs(edit);
   const fps = size.fpsNum / size.fpsDen;
   const hasOwnSound = sound && inputs.some((one) => one.info.audio !== null);
+  const useDenoised = hasOwnSound && edit.denoise && inputs.some((one) => one.denoisedBlob);
   const mix = mixFor(ff, sounds, edit, hasOwnSound);
   const hasOutSound = hasOwnSound || mix !== null;
   const audioInfo = hasOutSound ? soundEncoder : null;
-  let job, parts;
+  let job, parts, ownSoundJob = null;
   try {
     ({ job, parts } = openExport(ff, { inputs, ofPart, joined, stream, edit, size }, output, {
-      audio: hasOwnSound, mix: mix !== null, encodeOutside: encoder !== null,
+      audio: hasOwnSound && !useDenoised, mix: mix !== null, encodeOutside: encoder !== null,
       encodeAudio: audioInfo !== null, audioPadding: audioInfo?.priming ?? 0,
       videoBitRate: videoBitRate(size, encoder !== null), audioBitRate: audioInfo?.bitRate ?? AUDIO_BIT_RATE,
       audioFilters: audioFilters(edit),
     }));
+    if (useDenoised) ownSoundJob = openDenoisedSound(ff, inputs, parts, joined, edit, audioFilters(edit));
   } catch (error) {
+    ownSoundJob?.close();
+    job?.close();
     mix?.close();
     throw error;
   }
@@ -1550,7 +1562,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     await layOver(job, overlays, size, signal);
     if (mix !== null || audioInfo !== null) {
       audioPipe = openAudioPipe(job, {
-        mix, soundEncoderInfo: audioInfo, total, hasOwnSound, signal,
+        mix, ownSoundJob, soundEncoderInfo: audioInfo, total, hasOwnSound, signal,
         onError: (err) => pump.fail(err),
         check: () => {
           pump.check();
@@ -1641,6 +1653,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     if (enc !== null && enc.state !== 'closed') enc.close();
     await sides?.close();
     audioPipe?.close();
+    ownSoundJob?.close();
     mix?.close();
     job.close();
   }

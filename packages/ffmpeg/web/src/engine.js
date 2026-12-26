@@ -15,7 +15,7 @@ import {
   AUDIO_BIT_RATE, canvasOf, complete, completeOverlay, completeSound, editedSize, fitInside, fitShortSide, frameNumberAt, frameStartUs, framesUntil, gifSize, isSeen, lengthUs, MAX_OVERLAYS, MAX_SOUNDS, outputRate, SOUND_RATE, uprightSize, videoBitRate,
 } from './edit.js';
 import { coverContains, coverGrid, coverRect, coverStrength } from './cover.js';
-import { MEMORY_LIMIT, reserve } from './files.js';
+import { MEMORY_LIMIT, reserve, sweepPrivate } from './files.js';
 import { heard } from './mix.js';
 import { Playback } from './playback.js';
 import { mayBreakOff } from './whole.js';
@@ -115,10 +115,12 @@ export class Engine {
   exporter = new Remote();
   last = 0;
   closed = false;
+  denoisedPlaces = new Set();
 
   /** `prefer`: `{ decode: 'ffmpeg', encode: 'ffmpeg' }` leaves the browser's codecs alone, `draw: 'ffmpeg'` the graphics card. */
   constructor({ prefer = {} } = {}) {
     this.prefer = prefer;
+    sweepPrivate().catch(() => {});
   }
 
   /** Loads FFmpeg ahead of the first file: `{ version, license }`. */
@@ -159,6 +161,8 @@ export class Engine {
     this.playing?.stop();
     this.sound?.close();
     this.sound = undefined;
+    for (const hold of this.denoisedPlaces) hold.place.letGo().catch(() => {});
+    this.denoisedPlaces.clear();
     for (const remote of [this.screen, this.player, this.exporter]) remote.stop({ reason: 'cancelled', message: 'The engine is closed.' });
   }
 }
@@ -190,6 +194,11 @@ class Media {
     this._loudness = undefined;
     this._peaksLoudness = null;
     this._loudnessPending = null;
+    this._denoisedBlob = undefined;
+    this._denoisedPlace = null;
+    this._denoiseJob = null;
+    this._denoisedLoudness = undefined;
+    this._denoisedLoudnessPending = null;
     const video = info.video === null ? null : info.streams[info.video];
     const audio = info.audio === null ? null : info.streams[info.audio];
     this.stream = video;
@@ -217,6 +226,48 @@ class Media {
   get file() {
     const { id, blob, info, config } = this;
     return { media: id, blob, info, config, sound: this.audio?.decodable ?? false, prefer: this.engine.prefer };
+  }
+
+  fileFor(all) {
+    return all.denoise && this._denoisedBlob ? { ...this.file, denoisedBlob: this._denoisedBlob } : this.file;
+  }
+
+  /** Acquires refcounts on OPFS denoised WAVs used by this edit so `media.close()` cannot delete them mid-play/export. */
+  holdDenoised(all, extra = []) {
+    const held = [];
+    const seen = new Set();
+    const take = (m) => {
+      const hold = m?._denoisedPlace;
+      if (!hold || seen.has(hold)) return;
+      seen.add(hold);
+      hold.acquire();
+      held.push(hold);
+    };
+    if (all.denoise) take(this);
+    for (const m of extra) take(m);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const hold of held) hold.release();
+    };
+  }
+
+  denoiseTargets(all, extra = []) {
+    const list = [];
+    const seen = new Set();
+    const push = (m) => {
+      if (!m || seen.has(m) || !m.hasSound()) return;
+      seen.add(m);
+      list.push(m);
+    };
+    if (all.denoise && this.hasSound(all)) push(this);
+    for (const m of extra) push(m);
+    return list;
+  }
+
+  async ensureDenoised(all, { signal, onProgress, extra = [] } = {}) {
+    await denoiseSequential(this.denoiseTargets(all, extra), { signal, onProgress });
   }
 
   /** `edit` as the workers get it. */
@@ -295,12 +346,119 @@ class Media {
     }
   }
 
-  /** Integrated loudness of the file in LUFS (ITU-R BS.1770-4), or null where there is no sound, less than 0.4 s, or silence. */
-  async loudness({ signal } = {}) {
+  /** Denoises the file's speech track with RNNoise v0.1.1 Wasm (lazy-loaded), caching a 48 kHz WAV Blob on this Media. */
+  async denoise({ onProgress, signal } = {}) {
     this.check();
     if (signal?.aborted) throw cancelled();
     if (!this.audio?.decodable) return null;
-    if (this._loudness !== undefined) return this._loudness;
+    if (this._denoisedBlob !== undefined) return this._denoisedBlob;
+
+    if (this._denoiseJob === null) {
+      const job = { abort: new AbortController(), waiters: 0, listeners: new Set() };
+      job.promise = (async () => {
+        const place = await reserve('wav');
+        let result;
+        try {
+          result = await this.ask(
+            'denoiseSound',
+            { name: place?.name ?? null },
+            {
+              signal: job.abort.signal,
+              onProgress: (p) => {
+                for (const fn of job.listeners) fn(p);
+              },
+            },
+          );
+        } catch (error) {
+          await place?.letGo();
+          throw error;
+        }
+        if (result.storedIn === 'private' && place) {
+          if (this.closing !== null || this.engine.closed) {
+            await place.letGo();
+            throw closed(this.engine.closed ? 'engine' : 'file');
+          }
+          const { engine } = this;
+          const hold = {
+            place,
+            refs: 1,
+            acquire() { this.refs++; },
+            release() {
+              if (--this.refs === 0) {
+                engine.denoisedPlaces.delete(this);
+                this.place.letGo().catch(() => {});
+              }
+            },
+          };
+          this._denoisedPlace = hold;
+          engine.denoisedPlaces.add(hold);
+        } else {
+          await place?.letGo();
+        }
+        this._denoisedBlob = result.blob;
+        return result.blob;
+      })().catch((error) => {
+        if (this.engine.closed) throw closed('engine');
+        if (this.closing !== null) throw closed('file');
+        if (error.reason === 'no-sound') {
+          this._denoisedBlob = null;
+          return null;
+        }
+        throw error;
+      }).finally(() => {
+        if (this._denoiseJob === job) this._denoiseJob = null;
+      });
+      job.promise.catch(() => {});
+      this._denoiseJob = job;
+    }
+
+    const job = this._denoiseJob;
+    job.waiters++;
+    if (onProgress) job.listeners.add(onProgress);
+    let left = false;
+    const leave = (aborted) => {
+      if (left) return;
+      left = true;
+      if (onProgress) job.listeners.delete(onProgress);
+      job.waiters--;
+      if (aborted && job.waiters === 0) {
+        if (this._denoiseJob === job) this._denoiseJob = null;
+        job.abort.abort();
+      }
+    };
+    if (!signal) {
+      try {
+        return await job.promise;
+      } finally {
+        leave(false);
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        leave(true);
+        reject(cancelled());
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      job.promise.then(
+        (val) => {
+          signal.removeEventListener('abort', onAbort);
+          leave(false);
+          resolve(val);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          leave(false);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  /** Integrated loudness of the file in LUFS (ITU-R BS.1770-4), or null where there is no sound, less than 0.4 s, or silence. */
+  async loudness({ denoise = false, signal } = {}) {
+    this.check();
+    if (signal?.aborted) throw cancelled();
+    if (!this.audio?.decodable) return null;
     const waitShared = (pending) => {
       if (!signal) return pending;
       let onAbort;
@@ -310,6 +468,42 @@ class Media {
         pending.then(resolve, reject);
       }).finally(() => signal.removeEventListener('abort', onAbort));
     };
+    if (denoise) {
+      if (this._denoisedLoudness !== undefined) return this._denoisedLoudness;
+      if (this._denoisedLoudnessPending !== null) {
+        try {
+          return await waitShared(this._denoisedLoudnessPending);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          this.check();
+          if (this._denoisedLoudness !== undefined) return this._denoisedLoudness;
+        }
+      }
+      const call = (async () => {
+        const denoised = await this.denoise({ signal });
+        if (denoised === null) {
+          this._denoisedLoudness = null;
+          return null;
+        }
+        const value = await this.ask('loudness', { blob: denoised }, { signal });
+        this._denoisedLoudness = value;
+        return value;
+      })().catch((error) => {
+        if (error.reason === 'no-sound') {
+          this._denoisedLoudness = null;
+          return null;
+        }
+        throw error;
+      });
+      call.catch(() => {});
+      this._denoisedLoudnessPending = call;
+      try {
+        return await call;
+      } finally {
+        if (this._denoisedLoudnessPending === call) this._denoisedLoudnessPending = null;
+      }
+    }
+    if (this._loudness !== undefined) return this._loudness;
     if (this._peaksLoudness !== null) {
       try {
         return await waitShared(this._peaksLoudness);
@@ -360,7 +554,7 @@ class Media {
   }
 
   /**
-   * What `play`, `plan` and `export` get as `sounds`, for the workers: `[{ media, startUs, endUs, atUs, volume, fadeInUs, fadeOutUs, duck }]`,
+   * What `play`, `plan` and `export` get as `sounds`, for the workers: `[{ media, startUs, endUs, atUs, volume, fadeInUs, fadeOutUs, duck, denoise }]`,
    * each a stretch of an opened file, heard from `atUs` on in the edited video beside its own sound.
    */
   under(sounds, edit) {
@@ -372,8 +566,26 @@ class Media {
       if (!(media instanceof Media) || media.files !== undefined) throw no('bad-edit', `edit.sounds[${index}].media is not possible`, index);
       if (media.closing !== null) throw no('closed', 'The file is closed.', index);
       if (!media.audio?.decodable) throw no(media.audio ? 'no-decoder' : 'no-sound', 'The file has no sound that can be used.', index);
-      return { ...checked(() => completeSound(sound, index, media.durationUs), { sound: index }), blob: media.blob, index, cutShort: mayBreakOff(media) };
+      const done = checked(() => completeSound(sound, index, media.durationUs), { sound: index });
+      const blob = done.denoise && media._denoisedBlob ? media._denoisedBlob : media.blob;
+      return { ...done, blob, index, cutShort: done.denoise && media._denoisedBlob ? false : mayBreakOff(media) };
     }), all);
+  }
+
+  /** Distinct `Media` entries from `sounds` that are heard in `edit` and have `denoise: true`. */
+  denoiseSoundMedias(sounds, edit) {
+    const list = [];
+    const seen = new Set();
+    const raw = sounds ?? [];
+    for (const one of this.under(raw, edit)) {
+      if (!one.denoise) continue;
+      const media = raw[one.index]?.media;
+      if (media && !seen.has(media)) {
+        seen.add(media);
+        list.push(media);
+      }
+    }
+    return list;
   }
 
   /**
@@ -451,12 +663,20 @@ class Media {
     engine.playing = new Playback({
       context: engine.sound, fromUs: align(fromUs), align, lengthUs: length, hasSound: (us) => hasSound || heard(others, all, us).length > 0, onState,
       onPicture: onPicture && ((picture, atUs) => onPicture(picture, atUs, { width: size.width, height: size.height })),
-      make: ({ fromUs, without, ...how }) => {
+      make: async ({ fromUs, without, ...how }) => {
         this.noCard ||= without.includes('draw'); // nor for what plays next
         const prefer = { ...engine.prefer };
         if (without.includes('decode')) prefer.decode = 'ffmpeg';
         if (this.noCard) prefer.draw = 'ffmpeg';
-        return engine.player.call('play', { playback, file: this.file, edit: this.given(edit), size, hasSound, sounds: others, fromNumber: numberAt(fromUs), prefer }, how);
+        const extra = this.denoiseSoundMedias(sounds, edit);
+        if (all.denoise || extra.length > 0) await this.ensureDenoised(all, { signal: how.signal, extra });
+        const readySounds = extra.length > 0 ? this.under(sounds ?? [], edit) : others;
+        const releaseDenoised = this.holdDenoised(all, extra);
+        try {
+          return await engine.player.call('play', { playback, file: this.fileFor(all), edit: this.given(edit), size, hasSound, sounds: readySounds, fromNumber: numberAt(fromUs), prefer }, how);
+        } finally {
+          releaseDenoised();
+        }
       },
       tellPlayhead: (us, moving) => engine.player.tell('playhead', { playback, us, moving }),
     });
@@ -508,24 +728,54 @@ class Media {
     engine.exporting = true;
     engine.screen.tell('rest');
     try {
-      return await this.exportAlone(edit, size, { format, sounds: others, overlays: images, copy, handle, onProgress, signal, sink });
+      return await this.exportAlone(edit, size, { format, sounds: others, rawSounds: isGif ? [] : (sounds ?? []), overlays: images, copy, handle, onProgress, signal, sink });
     } finally {
       engine.exporting = false;
     }
   }
 
-  async exportAlone(edit, size, { format, sounds, overlays, copy, handle, onProgress, signal, sink }) {
+  async exportAlone(edit, size, { format, sounds, rawSounds = [], overlays, copy, handle, onProgress, signal, sink }) {
     const { engine } = this;
+    const all = this.completed(edit);
     const place = handle || sink === 'memory' ? null : await reserve(format);
     let result;
+    let releaseDenoised = null;
     try {
       if (engine.closed) throw closed('engine'); // meanwhile, and nothing would end what begins now
+      const extra = format !== 'gif' ? this.denoiseSoundMedias(rawSounds, edit) : [];
+      const needDenoise = format !== 'gif' && (all.denoise || extra.length > 0);
+      const denoiseShare = needDenoise && this.denoiseTargets(all, extra).some((m) => m._denoisedBlob === undefined) ? 0.25 : 0;
+      let lastProgress = 0;
+      const emitProgress = onProgress && ((info) => {
+        const progress = Math.max(lastProgress, Math.min(1, info.progress ?? 0));
+        lastProgress = progress;
+        onProgress({ ...info, progress });
+      });
+      if (needDenoise) {
+        await this.ensureDenoised(all, {
+          signal,
+          extra,
+          onProgress: emitProgress && denoiseShare > 0
+            ? (p) => emitProgress({ progress: p * denoiseShare, bytes: 0, decodedBy: null, encodedBy: null })
+            : undefined,
+        });
+      }
+      const readySounds = extra.length > 0 ? this.under(rawSounds, edit) : sounds;
+      if (format !== 'gif') releaseDenoised = this.holdDenoised(all, extra);
       result = await engine.exporter.call('export', {
-        file: this.file, edit: this.given(edit), size, format, copy, sound: format !== 'gif' && this.hasSound(this.completed(edit)), sounds, overlays, handle, name: place?.name, sink,
-      }, { onProgress, signal, settle: true });
+        file: this.fileFor(all), edit: this.given(edit), size, format, copy, sound: format !== 'gif' && this.hasSound(all), sounds: readySounds, overlays, handle, name: place?.name, sink,
+      }, {
+        onProgress: emitProgress && denoiseShare > 0
+          ? (info) => emitProgress({ ...info, progress: denoiseShare + (info.progress ?? 0) * (1 - denoiseShare) })
+          : onProgress,
+        signal,
+        settle: true,
+      });
     } catch (error) {
       await place?.letGo();
       throw error;
+    } finally {
+      releaseDenoised?.();
     }
     if (result.storedIn !== 'private') await place?.letGo();
     const release = async () => {
@@ -543,6 +793,10 @@ class Media {
     if (this.engine.playing?.media.uses(this, this.engine.playing.edit)) this.engine.playing.stop();
     const { screen } = this.engine;
     this.closing ??= screen.worker === undefined ? Promise.resolve() : screen.call('close', { media: this.id });
+    this._denoiseJob?.abort.abort();
+    const hold = this._denoisedPlace;
+    this._denoisedPlace = null;
+    hold?.release();
     return this.closing;
   }
 }
@@ -573,6 +827,49 @@ class Reel extends Media {
   get file() {
     const files = [...this.files].filter(([, media]) => media.closing === null);
     return { media: this.id, files: files.map(([number, media]) => ({ number, ...media.file })), prefer: this.engine.prefer };
+  }
+
+  fileFor(all) {
+    if (!all.denoise) return this.file;
+    const files = [...this.files].filter(([, media]) => media.closing === null);
+    return { media: this.id, files: files.map(([number, media]) => ({ number, ...media.fileFor(all) })), prefer: this.engine.prefer };
+  }
+
+  holdDenoised(all, extra = []) {
+    const held = [];
+    const seen = new Set();
+    const take = (m) => {
+      const hold = m?._denoisedPlace;
+      if (!hold || seen.has(hold)) return;
+      seen.add(hold);
+      hold.acquire();
+      held.push(hold);
+    };
+    if (all.denoise) {
+      for (const { file } of all.parts) take(this.files.get(file));
+    }
+    for (const m of extra) take(m);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const hold of held) hold.release();
+    };
+  }
+
+  denoiseTargets(all, extra = []) {
+    const list = [];
+    const seen = new Set();
+    const push = (m) => {
+      if (!m || seen.has(m) || !m.hasSound()) return;
+      seen.add(m);
+      list.push(m);
+    };
+    if (all.denoise) {
+      for (const { file } of all.parts) push(this.files.get(file));
+    }
+    for (const m of extra) push(m);
+    return list;
   }
 
   given(edit) {
@@ -608,6 +905,10 @@ class Reel extends Media {
     this.peaks();
   }
 
+  denoise() {
+    this.peaks();
+  }
+
   samples() {
     this.peaks();
   }
@@ -616,3 +917,22 @@ class Reel extends Media {
 }
 
 const NOTHING = { streams: [], video: null, audio: null, durationUs: 0, format: '', bitRate: 1, missing: null };
+
+/** Denoises `list` of `Media` instances one at a time, reporting duration-weighted overall progress (0..1) via `onProgress`. */
+async function denoiseSequential(list, { signal, onProgress } = {}) {
+  const todo = list.filter((m) => m._denoisedBlob === undefined);
+  if (todo.length === 0) {
+    if (list.length > 0) onProgress?.(1);
+    return;
+  }
+  const totalWeight = todo.reduce((sum, m) => sum + Math.max(1, m.durationUs || 0), 0);
+  let doneWeight = 0;
+  for (const m of todo) {
+    const weight = Math.max(1, m.durationUs || 0);
+    await m.denoise({
+      signal,
+      onProgress: onProgress ? (p) => onProgress(Math.min(1, (doneWeight + weight * p) / totalWeight)) : undefined,
+    });
+    doneWeight += weight;
+  }
+}

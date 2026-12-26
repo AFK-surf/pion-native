@@ -49,6 +49,7 @@ export const NO_CHANGE = {
   center: { x: 0.5, y: 0.5 }, // of what is shown, 0..1 in the turned and flipped picture; as near as it gets
   tilt: 0, // degrees clockwise, -45..45; zooms in as far as the corners need it
   volume: 1, // 0..12
+  denoise: false, // speech denoising via RNNoise v0.1.1 Wasm before volume/loudness/ducking
   fadeInUs: 0,
   fadeOutUs: 0,
   look: 'none', // one of LOOKS, below the four that follow
@@ -111,6 +112,7 @@ export function complete(edit, durationUs) {
   if (!Number.isInteger(out.rotate)) bad('rotate');
   out.rotate = ((out.rotate % 4) + 4) % 4;
   if (typeof out.flip !== 'boolean') bad('flip');
+  if (typeof out.denoise !== 'boolean') bad('denoise');
   if (out.aspect !== null && !isIn(out.aspect, 0.1, 10)) bad('aspect');
   if (out.canvas !== null) {
     const { width, height, fps } = out.canvas;
@@ -975,7 +977,7 @@ export const isRaised = (edit) => edit.parts.some((part) => part.volume > 1);
 /** The most sounds that can lie under a video. */
 export const MAX_SOUNDS = 100;
 
-const SOUND = { startUs: 0, atUs: 0, volume: 1, fadeInUs: 0, fadeOutUs: 0, duck: false };
+const SOUND = { startUs: 0, atUs: 0, volume: 1, fadeInUs: 0, fadeOutUs: 0, duck: false, denoise: false };
 
 /**
  * Number `i` of the sounds laid under the edited video, with everything that `sound` leaves out: `startUs` to `endUs` of a
@@ -988,7 +990,8 @@ export function completeSound(sound, i, durationUs) {
   for (const key of Object.keys(sound)) if (key !== 'endUs' && !(key in SOUND)) bad(`.${key}`);
   const all = { ...SOUND, endUs: durationUs, ...sound };
   if (typeof all.duck !== 'boolean') bad('.duck');
-  for (const [key, value] of Object.entries(all)) if (key !== 'duck' && (!Number.isFinite(value) || value < 0)) bad(`.${key}`);
+  if (typeof all.denoise !== 'boolean') bad('.denoise');
+  for (const [key, value] of Object.entries(all)) if (key !== 'duck' && key !== 'denoise' && (!Number.isFinite(value) || value < 0)) bad(`.${key}`);
   if (all.volume > RANGES.volume[1]) bad('.volume');
   for (const key of ['startUs', 'endUs', 'atUs']) all[key] = Math.round(all[key]);
   all.endUs = Math.min(all.endUs, Math.round(durationUs));

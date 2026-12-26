@@ -6,7 +6,7 @@ import { coveredSpans, isHevcBridgeWorthwhile, PICTURES, probeBridgeFullRange, p
 import { heldBy } from './cover.js';
 import { AUDIO_BIT_RATE, audioFilters, coversOf, editedSize, entersOf, frameStartUs, framesUntil, isSeen, jobParts, jobViews, lengthUs, OTHER_PRIMARIES, outputRate, oversOf, partPicturesStay, videoBitRate, videoFilters } from './edit.js';
 import { COPY, CUT, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, STEP } from './ffmpeg.js';
-import { mixFor } from './mix.js';
+import { mixFor, openDenoisedSound } from './mix.js';
 import { Sides } from './side.js';
 import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
 import { abortOf, breathe, inputsOf, layOver, openAudioPipe, openExport, packed, pumpOf, runExport } from './transcode.js';
@@ -689,11 +689,11 @@ export async function patchExport(ff, { file, plan, output, edit, size, copy, so
   const from = sources.length > 1
     ? sources.map((s) => ({ blob: s.blob, decodeOutside: true, sound: sound && s.info.audio !== null, cutShort: mayBreakOff(s.info) }))
     : sources[0].blob;
-
-  let job;
+  let job, ownSoundJob = null;
   try {
+    ownSoundJob = copy === COPY.PICTURES && hasOwnSound ? openDenoisedSound(ff, sources, parts, sources.length > 1, edit, audioFilters(edit)) : null;
     job = copying(() => ff.openJob(from, output, {
-      parts, copy: copyFlags, joined: sources.length > 1, video: true, audio: hasOwnSound,
+      parts, copy: copyFlags, joined: sources.length > 1, video: true, audio: hasOwnSound && ownSoundJob === null,
       mix: mix !== null, encodeAudio: audioInfo !== null, audioPadding: audioInfo?.priming ?? 0,
       cutShort: mayBreakOff(sources[0].info),
       decodeOutside: false, encodeOutside: false, width: 0, height: 0, fpsNum: 0, fpsDen: 0, videoBitRate: 0,
@@ -701,6 +701,7 @@ export async function patchExport(ff, { file, plan, output, edit, size, copy, so
       videoFilters: '', audioFilters: audioFilters(edit),
     }));
   } catch (error) {
+    ownSoundJob?.close();
     mix?.close();
     throw error;
   }
@@ -755,7 +756,7 @@ export async function patchExport(ff, { file, plan, output, edit, size, copy, so
   /** Advances audio up to `limitUs` (output us) while strictly gating any upcoming clean copy window's video. */
   const advanceAudio = async (limitUs) => {
     if (!hasOutSound) return;
-    if (!hasOwnSound) {
+    if (!hasOwnSound || ownSoundJob !== null) {
       if (audioPipe !== null) {
         await audioPipe.drain(copying, limitUs);
         const written = output.settle();
@@ -820,7 +821,7 @@ export async function patchExport(ff, { file, plan, output, edit, size, copy, so
         },
       });
       await advanceAudio(span.outEndUs);
-      if (!copyDone && hasOwnSound) copying(() => job.setPatchAudioLimit(-1));
+      if (!copyDone && hasOwnSound && ownSoundJob === null) copying(() => job.setPatchAudioLimit(-1));
       dirtyDone[idx] = span.outEndUs - span.outStartUs;
       flushedDirtyUs += dirtyDone[idx];
       reportProgress();
@@ -829,7 +830,7 @@ export async function patchExport(ff, { file, plan, output, edit, size, copy, so
 
   try {
     if (mix !== null || audioInfo !== null) {
-      audioPipe = openAudioPipe(job, { mix, soundEncoderInfo: audioInfo, total, hasOwnSound, signal, check: checkCopy });
+      audioPipe = openAudioPipe(job, { mix, ownSoundJob, soundEncoderInfo: audioInfo, total, hasOwnSound, signal, check: checkCopy });
     }
     configureRun(0);
     if (nextDirtyIdx < dirtySpans.length && dirtySpans[nextDirtyIdx].outStartUs === 0) {
@@ -901,6 +902,7 @@ export async function patchExport(ff, { file, plan, output, edit, size, copy, so
   } finally {
     letGo();
     audioPipe?.close();
+    ownSoundJob?.close();
     mix?.close();
     job.close();
   }

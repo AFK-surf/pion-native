@@ -1182,3 +1182,98 @@ test('0-B-frame stream without VUI bitstream_restriction (VideoToolbox-like) kee
   assert.deepEqual([far.copied, /further out of order/.test(far.fellBack)], [false, true], `far-b: ${JSON.stringify(far)}`);
   assert.equal((await rawFrames(far.path)).length, 750, 'far-b: pictures');
 });
+
+/** Each packet of the video as it lies in the file, by the number of its frame. */
+async function packetsOf(path) {
+  const [{ stdout }, all] = await Promise.all([
+    run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time,pos,size', '-of', 'json', path], { maxBuffer: 1 << 27 }),
+    readFile(path),
+  ]);
+  return new Map(JSON.parse(stdout).packets.map((p) => [Math.round(Number(p.pts_time) * FPS), all.subarray(Number(p.pos), Number(p.pos) + Number(p.size))]));
+}
+
+/** By how many pixels, in the corner where it is most, what `b` shows lies elsewhere than in `a`: moved and made larger, by least squares. */
+function movedBy(a, b) {
+  const sums = Array.from({ length: 3 }, () => [0, 0, 0, 0]);
+  for (let y = 1; y < H - 1; y++) {
+    for (let x = 1; x < W - 1; x++) {
+      const i = y * W + x;
+      const [gx, gy] = [(a[i + 1] - a[i - 1]) / 2, (a[i + W] - a[i - W]) / 2];
+      const row = [gx, gy, (gx * (x - W / 2) + gy * (y - H / 2)) / (W / 2), a[i] - b[i]];
+      for (let j = 0; j < 3; j++) for (let k = 0; k < 4; k++) sums[j][k] += row[j] * row[k];
+    }
+  }
+  for (let j = 0; j < 3; j++) {
+    for (let k = 0; k < 3; k++) {
+      if (k === j) continue;
+      const by = sums[k][j] / sums[j][j];
+      for (let n = j; n < 4; n++) sums[k][n] -= by * sums[j][n];
+    }
+  }
+  const [right, down, larger] = sums.map((row, j) => row[3] / row[j]);
+  return Math.hypot(Math.abs(right) + Math.abs(larger), Math.abs(down) + Math.abs(larger) * (H / W));
+}
+
+const near = (from, until, x, y, width = 0.5) => ({ fromUs: from * S, untilUs: until * S, x, y, width, easeUs: 0.4 * S });
+
+// Of each the seconds that are made anew, and from which second of the film on the others are copied. No picture of the film needs a
+// later one, so what is copied may end anywhere, but it begins with a key picture, and there is one every 2 s.
+const JOINED = { canvas: { width: W, height: H, fps: FPS }, parts: [{ file: 1, startUs: 0, endUs: 12 * S }] };
+const ZOOMED = {
+  'two zooms with copied pictures between them': {
+    edit: { zooms: [near(2.2, 3.8, 0.1, 0.2), near(8.2, 9.8, 0.55, 0.4, 0.4)] },
+    anew: [[2.24, 4], [8.24, 10]], copied: [[0, 2.24, 0], [4, 8.24, 4], [10, 12, 10]],
+  },
+  'a zoom that is there in the first frame': { edit: { zooms: [{ ...near(0, 1.6, 0.4, 0.1), easeUs: 0 }] }, anew: [[0, 2]], copied: [[2, 12, 2]] },
+  'a zoom that sets out from the first frame': { edit: { zooms: [near(0, 1.6, 0.4, 0.1)] }, anew: [[0.04, 2]], copied: [[0, 0.04, 0], [2, 12, 2]] },
+  'a zoom that is over with the last frame': { edit: { zooms: [near(10.4, 12, 0.3, 0.45)] }, anew: [[10.44, 12]], copied: [[0, 10.44, 0]] },
+  'a zoom over a cut': {
+    edit: { parts: [{ startUs: 0, endUs: 6 * S }, { startUs: 8 * S, endUs: 12 * S }], zooms: [near(5.2, 6.8, 0.2, 0.3)] },
+    anew: [[5.24, 8]], copied: [[0, 5.24, 0], [8, 10, 10]],
+  },
+  'a zoom over a transition': {
+    edit: { ...JOINED, parts: [...JOINED.parts, { file: 2, startUs: 0, endUs: 12 * S, enter: { kind: 'dissolve', lengthUs: 0.4 * S } }], zooms: [near(11.3, 12.9, 0.25, 0.15)] },
+    anew: [[11.32, 14]], copied: [[0, 11.32, 0], [14, 24, 2]],
+  },
+  'a zoom in a part that is slower, and one in a part that is faster': {
+    edit: {
+      parts: [{ startUs: 0, endUs: 4 * S }, { startUs: 4 * S, endUs: 5 * S, speed: 0.5 }, { startUs: 6 * S, endUs: 8 * S }, { startUs: 8 * S, endUs: 10 * S, speed: 2 }, { startUs: 10 * S, endUs: 12 * S }],
+      zooms: [near(4.3, 5.7, 0.1, 0.5), near(8.1, 8.9, 0.5, 0.2)],
+    },
+    anew: [[4, 6], [8, 9]], copied: [[0, 4, 0], [6, 8, 6], [9, 11, 10]],
+  },
+  'a zoom with another picture in it and an image on it': {
+    edit: { ...JOINED, over: [{ file: 2, startUs: 3 * S, endUs: 4 * S, atUs: 6.7 * S, box: { x: 0.55, y: 0.5, width: 0.4, height: 0.4 } }], zooms: [near(6.2, 7.8, 0.3, 0.2)] },
+    options: { overlaySpecs: [{ color: '#22aa44', x: 0.05, y: 0.1, width: 0.3, height: 0.2, fromUs: 6.5 * S, untilUs: 7.3 * S }] },
+    anew: [[6.24, 8]], copied: [[0, 6.24, 0], [8, 12, 8]],
+  },
+};
+for (const [what, { edit, options = {}, anew, copied }] of Object.entries(ZOOMED)) {
+  test(`${what}: only what it touches is made anew, each frame as in a whole export, and the rest is the very packets of the film`, async () => {
+    const make = (edit, more) => (edit.parts?.[0].file ? runJoined(['clip-a.mp4', 'clip-a.mp4'], edit, { ...options, ...more }) : runSingle('clip-a.mp4', edit, { ...options, ...more }));
+    // With a canvas a whole export has the colours of BT.709 like the film, and else what the browser's encoder makes of them.
+    const [some, all] = [await make(edit, { videoBitRate: 8e6 }), await make({ ...edit, canvas: JOINED.canvas }, { videoBitRate: 8e6, copy: 'never' })];
+    assert.deepEqual([some.plan.copy.possible, some.plan.copy.patch, some.copied, some.patch, some.fellBack, all.copied], [true, true, true, true, null, false]);
+    const frames = ([from, until]) => [Math.round(from * FPS), Math.round(until * FPS)];
+    const many = (list) => list.map(frames).reduce((sum, [from, until]) => sum + until - from, 0);
+    assert.equal(some.encodedUs, (many(anew) * S) / FPS);
+    const count = many(anew) + many(copied);
+    const [got, want, packets, film] = await Promise.all([rawFrames(some.path), rawFrames(all.path), packetsOf(some.path), packetsOf(at('clip-a.mp4'))]);
+    assert.deepEqual([got.length, want.length, packets.size], [count, count, count]);
+    const rows = anew.map(frames).flatMap(([from, until]) => Array.from({ length: until - from }, (_, i) => from + i))
+      .map((i) => ({ i, by: movedBy(want[i], got[i]), db: psnr(got[i], want[i]) }));
+    if (process.env.LOOK) {
+      const [far, bad] = [Math.max(...rows.map((r) => r.by)), Math.min(...rows.map((r) => r.db))];
+      console.log(`${what}: at most ${far.toFixed(4)} px off, at least ${bad.toFixed(1)} dB, ${Math.round(some.ms)} ms against ${Math.round(all.ms)} ms`);
+    }
+    for (const { i, by, db } of rows) assert.ok(by <= 0.1 && db >= 38, `frame ${i}: ${by.toFixed(3)} px off, ${db.toFixed(1)} dB`);
+    for (const [from, until, start] of copied.map(([from, until, start]) => [...frames([from, until]), start * FPS])) {
+      for (let i = from; i < until; i++) {
+        const [its, own] = [packets.get(i), film.get(i - from + start)];
+        const more = its.length - own.length; // before a key picture its parameter sets are said again, behind an encoder that has others
+        assert.ok(more >= 0 && its.subarray(more).equals(own), `packet ${i} is not the one of the film`);
+        for (let j = 0; j < more; j += 4 + its.readUInt32BE(j)) assert.ok([7, 8].includes(its[j + 4] & 31), `packet ${i} has more than its parameter sets before it`);
+      }
+    }
+  });
+}

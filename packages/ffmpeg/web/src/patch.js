@@ -1,9 +1,9 @@
-// Partial re-encode ("only-touched"): re-encodes only modified spans (overlays, PiP, transitions, fades,
+// Partial re-encode ("only-touched"): re-encodes only modified spans (overlays, PiP, transitions, zooms, fades,
 // per-part colour/zoom/tilt/fit/speed) and copies all untouched GOPs verbatim with identical colour tags.
 
 import { bridgeEncoderFor, bridgeRangeMatches, browserError, colorSpaceOf, decoderFor, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
 import { isHevcBridgeWorthwhile, PICTURES, probeBridgeFullRange, probeHevcBridgeSpeedRatio, sameSar, smartFraming, soundStays, sourcesOf, usedSources, WHY } from './copy.js';
-import { AUDIO_BIT_RATE, audioFilters, editedSize, entersOf, frameStartUs, framesUntil, isSeen, jobParts, lengthUs, OTHER_PRIMARIES, outputRate, oversOf, partPicturesStay, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, editedSize, entersOf, frameStartUs, framesUntil, isSeen, jobParts, jobViews, lengthUs, OTHER_PRIMARIES, outputRate, oversOf, partPicturesStay, videoBitRate, videoFilters } from './edit.js';
 import { COPY, CUT, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, STEP } from './ffmpeg.js';
 import { mixFor } from './mix.js';
 import { Sides } from './side.js';
@@ -37,7 +37,7 @@ function pushFadeIntervals(out, size, { fadeInUs, fadeOutUs }, fromUs, untilUs, 
 
 /**
  * Sorted, merged output-timeline intervals `[{ fromUs, untilUs }]` whose video pictures are modified by
- * `edit` or `overlays` (overlays, PiP, transitions, global/part fades, per-part colour/zoom/tilt/fit/speed).
+ * `edit` or `overlays` (overlays, PiP, transitions, zooms, global/part fades, per-part colour/zoom/tilt/fit/speed).
  */
 export function dirtyIntervalsOf(edit, size, overlays, streamOf) {
   const totalUs = lengthUs(edit);
@@ -63,13 +63,7 @@ export function dirtyIntervalsOf(edit, size, overlays, streamOf) {
     if (untilUs > fromUs) raw.push({ fromUs, untilUs });
   }
 
-  for (const { first, end } of oversOf(edit, size)) {
-    const fromUs = Math.max(0, frameStartUs(size, first));
-    const untilUs = untilOf(size, end, totalUs);
-    if (untilUs > fromUs) raw.push({ fromUs, untilUs });
-  }
-
-  for (const { first, end } of entersOf(edit, size)) {
+  for (const { first, end } of [...oversOf(edit, size), ...entersOf(edit, size), ...jobViews(edit, size)]) {
     const fromUs = Math.max(0, frameStartUs(size, first));
     const untilUs = untilOf(size, end, totalUs);
     if (untilUs > fromUs) raw.push({ fromUs, untilUs });
@@ -153,7 +147,7 @@ function runsOf(edit, joined, inputOf) {
 
 /**
  * Plans a partial-re-encode ("only-touched") copy export when `planCopy` declined due to overlays, PiP,
- * transitions, fades, or per-part filters. Returns `{ possible: true, patch: true, ... }` or a refusal
+ * transitions, zooms, fades, or per-part filters. Returns `{ possible: true, patch: true, ... }` or a refusal
  * `{ possible: false, because, sound }`.
  */
 export async function planPatch(ff, given, baseRefusal = null) {
@@ -461,6 +455,7 @@ async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, cod
       audio: false,
       encodeOutside: encodeMode,
       videoFilters: videoFilters(edit, size, { fromNumber: firstFrame }),
+      views: jobViews(edit, size, firstFrame, endFrame),
     }));
 
     const relevantOverlays = (overlays ?? []).filter((ov) => (ov.untilUs ?? Infinity) > span.outStartUs && (ov.fromUs ?? 0) < span.outEndUs);

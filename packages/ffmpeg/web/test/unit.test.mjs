@@ -2747,7 +2747,7 @@ test('copyPictures reports monotonic progress during slow bridge encoding before
   }
 });
 
-test('dirtyIntervalsOf marks overlays, PiP, transitions, fades, per-part changes and merges adjacent captions', () => {
+test('dirtyIntervalsOf marks overlays, PiP, transitions, zooms, fades, per-part changes and merges adjacent captions', () => {
   const size = { width: 320, height: 180, fpsNum: 25, fpsDen: 1 };
   const stream = { width: 320, height: 180, sarNum: 1, sarDen: 1, rotation: 0, fpsNum: 25, fpsDen: 1, primaries: 1, matrix: 1, hdr: false, fullRange: false };
   const streamOf = () => stream;
@@ -2795,6 +2795,20 @@ test('dirtyIntervalsOf marks overlays, PiP, transitions, fades, per-part changes
     { fromUs: 10 * S, untilUs: 12 * S },
     { fromUs: 13 * S, untilUs: 14 * S },
     { fromUs: 17 * S, untilUs: 19 * S },
+  ]);
+
+  // Of zooms the frames in which less than all is seen. A zoom that sets out slowly is not one yet in its first frame.
+  const near = (fromUs, untilUs, width, easeUs) => ({ fromUs, untilUs, x: 0, y: 0, width, easeUs });
+  const zoomed = complete({ parts: [{ startUs: 0, endUs: 20 * S }], zooms: [
+    near(2 * S, 4 * S, 0.5, 0),
+    near(6 * S, 8 * S, 0.5, 0.6 * S), near(8 * S, 9 * S, 1, 0.3 * S), // it goes on to all of the picture, and has it at 8.3 s
+    near(12 * S, 13 * S, 1, 0),
+    near(19 * S, 25 * S, 0.5, 0), // beyond the end
+  ] }, 20 * S);
+  assert.deepEqual(dirtyIntervalsOf(zoomed, size, [], streamOf), [
+    { fromUs: 2 * S, untilUs: 4 * S },
+    { fromUs: 6_040_000, untilUs: 8_320_000 },
+    { fromUs: 19 * S, untilUs: 20 * S },
   ]);
 });
 
@@ -2853,6 +2867,14 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     assert.equal(small.encodedUs, 4 * S);
     assert.equal(small.cleanWindows.length, 1);
     assert.deepEqual([small.cleanWindows[0].inStart, small.cleanWindows[0].inEnd], [4 * S, 20 * S]);
+
+    // A zoom at [5s, 7s) lies within the groups [4s, 8s); the pictures around them stay. One of 13s of 20s is too much.
+    const zoomOf = (fromUs, untilUs) => makeGiven({}, { zooms: [{ fromUs, untilUs, x: 0.2, y: 0.2, width: 0.5 }] });
+    const changed = { possible: false, because: 'changed', sound: 'none' };
+    const zoomed = await planPatch(ffFake, zoomOf(5 * S, 7 * S), changed);
+    assert.deepEqual([zoomed.possible, zoomed.patch, zoomed.encodedUs], [true, true, 4 * S]);
+    assert.deepEqual(zoomed.cleanWindows.map(({ inStart, inEnd }) => [inStart, inEnd]), [[0, 4 * S], [8 * S, 20 * S]]);
+    assert.deepEqual(await planPatch(ffFake, zoomOf(0, 13 * S), changed), changed);
 
     // > 60% dirty (13s of 20s) -> refused with base refusal ('overlays') or 'too-much' when called standalone.
     const bigOv = [completeOverlay({ fromUs: 0, untilUs: 13 * S, width: 0.4, height: 0.2 }, 0)];

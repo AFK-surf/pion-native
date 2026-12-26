@@ -711,6 +711,156 @@ test('a picture in the picture changes neither the sound nor how long the film i
   }, BOX), [{ possible: false, because: 'over', sound: 'encode' }, false, 3 * S]);
 });
 
+for (const by of ['card', 'filters']) test(`who moves a picture in the picture waits for no decoder, however long it lay still, by ${by}`, async () => {
+  const names = ['a264.mp4', 'b264.mp4'];
+  const number = 30; // in the dissolve of what lies below, of which both are needed too
+  const at = ((number + 0.5) * S) / 25;
+  const place = (x, y, width = BOX.width) => ({ ...BOX, x, y, width });
+  const moves = [{ box: place(0.1, 0.1) }, { box: place(0.2, 0.3), radius: 0.3 }, { box: place(0.2, 0.3), radius: 0.3, opacity: 0.4 }].map((how) => lying(how));
+  const resized = lying({ box: { x: 0.1, y: 0.1, width: 0.7 * BOX.width, height: 0.7 * BOX.height }, opacity: 0.4 });
+  const r = await (by === 'card' ? await cardPage() : page).run(async (names, by, at, edits) => {
+    const engine = new Engine({ prefer: { draw: by === 'card' ? 'card' : 'ffmpeg' } });
+    const medias = await Promise.all(names.map(async (name) => engine.open(await bytes(name))));
+    const reel = engine.join({ 1: medias[0], 2: medias[1] });
+    const { width, height } = edits.first.canvas;
+    const shown = async (edit, us = at, media = reel, quick = false) => {
+      const picture = await media.frame(us, { edit, quick });
+      const c = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
+      c.drawImage(picture, 0, 0);
+      picture.close();
+      return base64(new Blob([c.getImageData(0, 0, width, height).data]));
+    };
+    const rested = async () => {
+      for (let n = 0; n < 100; n++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const now = await counts(engine, 'screen');
+        if (now.decoders + now.held === 0) return now;
+      }
+      throw new Error('a decoder stays');
+    };
+    const out = { moved: [] };
+    await shown(edits.first);
+    out.before = await rested();
+    for (const edit of edits.moves) out.moved.push(await shown(edit));
+    out.after = await counts(engine, 'screen');
+    out.quick = await shown(edits.resized, at, reel, true);
+    out.afterQuick = await counts(engine, 'screen');
+    out.resized = await shown(edits.resized);
+    out.afterSize = await counts(engine, 'screen');
+    // The graphics card goes: what was kept went with it, and is made anew.
+    await shown(edits.moves[1]);
+    out.beforeBlank = await counts(engine, 'screen');
+    engine.screen.worker.postMessage({ fault: 'blank' });
+    out.blank = await shown(edits.moves[0]);
+    out.afterBlank = await counts(engine, 'screen');
+    // Also where both pictures are new, and only the canvas is an old one.
+    engine.screen.worker.postMessage({ fault: 'blank' });
+    out.blankLater = await shown(edits.moves[0], at + 24e4); // behind the dissolve, which has a canvas of its own
+    // Another moment, and back: never the old picture.
+    out.other = await shown(edits.moves[0], at + 4e4);
+    out.back = await shown(edits.moves[0]);
+    // Of many that were asked for at once only the last comes, whatever the others left behind.
+    const many = edits.moves.map((edit, i) => reel.frame(at + 4e4 * i, { edit }).then((picture) => (picture?.close(), picture !== null)));
+    out.last = await shown(edits.moves[2]);
+    out.many = await Promise.all(many);
+    // Once none lies there its decoder goes, and what is kept of it: then it has to be decoded again, and nothing else.
+    const before = 0.7e6; // the transition: what that needs goes at rest anyway
+    out.anew = [];
+    for (const isRested of [true, false]) {
+      await shown(edits.first, before);
+      if (isRested) await rested();
+      await shown(edits.none, before);
+      const { decoded } = await rested();
+      await shown(edits.none, before);
+      const none = (await counts(engine, 'screen')).decoded - decoded;
+      await shown(edits.first, before);
+      out.anew.push([none, (await counts(engine, 'screen')).decoded - decoded]);
+    }
+    // A file by itself, whose edit does not say how large its pictures become.
+    const small = async (engine) => {
+      const alone = await engine.open(await bytes(names[0]));
+      const of = async (width) => shown({ over: [{ startUs: 0, endUs: 2e6, atUs: 0, box: { x: 0, y: 0, width, height: width } }] }, 1e6, alone);
+      return [engine === other ? null : await of(0.4), await of(0.2)][1];
+    };
+    const other = new Engine({ prefer: { draw: by === 'card' ? 'card' : 'ffmpeg' } });
+    out.isSmallSame = (await small(engine)) === (await small(other));
+    other.close();
+    engine.close();
+    return out;
+  }, names, by, at, { first: lying(), moves, resized, none: { ...lying(), over: [] } });
+  const fresh = async (edit, n = number) => (await onScreen(names, edit, by, { numbers: [n] }))[0][1];
+  const check = async (what, data, edit, n) => {
+    const { mean, most } = apart(yuvOf(Buffer.from(data, 'base64')), await fresh(edit, n));
+    assert.ok(mean === 0 && most === 0, `${what}: ${mean}, ${most}`);
+  };
+  for (const [i, edit] of moves.entries()) await check(`move ${i}`, r.moved[i], edit);
+  await check('smaller', r.resized, resized);
+  const quick = apart(yuvOf(Buffer.from(r.quick, 'base64')), await fresh(resized));
+  assert.ok(quick.mean > 0 && quick.mean < 1, `quick: ${quick.mean}`);
+  assert.deepEqual([r.afterQuick.decoded, r.afterQuick.drawn, r.afterQuick.copied], [r.after.decoded, r.after.drawn, r.after.copied], 'only stretched');
+  await check('after the card went', r.blank, moves[0]);
+  await check('another moment, after the card went', r.blankLater, moves[0], number + 6);
+  await check('another moment', r.other, moves[0], number + 1);
+  await check('back', r.back, moves[0]);
+  await check('the last of many', r.last, moves[2]);
+  assert.deepEqual([r.after.decoded, r.after.drawn, r.after.copied, r.after.decoders], [r.before.decoded, r.before.drawn, r.before.copied, 0], 'nothing was made anew for a move');
+  if (by === 'card') assert.deepEqual([r.afterSize.decoded, r.afterSize.drawn], [r.after.decoded, r.after.drawn + 1], 'only drawn once for another size');
+  assert.ok(r.afterBlank.drawn + r.afterBlank.ffmpegMs > r.beforeBlank.drawn + r.beforeBlank.ffmpegMs, 'nothing old is shown once the card went');
+  for (const [none, anew] of r.anew) assert.ok(none === 0 && anew > 0, `${none}, ${anew}`);
+  assert.ok(r.isSmallSame, 'a file by itself');
+});
+
+test('what is kept of a picture in the picture goes with its file, with another one in its place and when something plays', async () => {
+  const names = ['a264.mp4', 'b264.mp4', 'film264.mp4'];
+  const r = await page.run(async (names, canvas, box) => {
+    const engine = new Engine({ prefer: { draw: 'ffmpeg' } });
+    const medias = await Promise.all(names.map(async (name) => engine.open(await bytes(name))));
+    const reel = engine.join({ 1: medias[0], 2: medias[1] });
+    const by = (file, x = 0) => ({ canvas, parts: [{ file: 1, startUs: 0, endUs: 2e6 }], over: [{ file, startUs: 0, endUs: 2e6, atUs: 0, box: { ...box, x } }] });
+    const ask = async (media, edit) => {
+      const picture = await Promise.race([media.frame(1e6, { edit }), new Promise((_, reject) => setTimeout(() => reject(new Error('no picture ever comes')), 20_000))]);
+      picture.close();
+      return counts(engine, 'screen');
+    };
+    const until = async (is) => {
+      for (let n = 0; n < 100; n++) {
+        const now = await counts(engine, 'screen');
+        if (is(now)) return now;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return counts(engine, 'screen');
+    };
+    const out = {};
+    // A file by itself with a canvas goes the way of joined ones.
+    const alone = ({ over: [{ file, ...over }], parts: [{ startUs, endUs }] }) => ({ canvas, parts: [{ startUs, endUs }], over: [over] });
+    const first = await ask(medias[0], alone(by(1)));
+    out.alone = (await ask(medias[0], alone(by(1, 0.2)))).decoded - first.decoded;
+    out.aloneKept = first.bitmaps;
+    await ask(medias[0], { ...alone(by(1)), over: [] });
+    out.none = (await until(({ bitmaps }) => bitmaps === 0)).bitmaps;
+    // Another file lies there: that of the one before is closed, so that it is decoded again.
+    await ask(reel, by(2));
+    await until(({ decoders }) => decoders === 0);
+    await ask(reel, by(1));
+    const { decoded } = await until(({ decoders }) => decoders === 0);
+    out.back = (await ask(reel, by(2))).decoded - decoded;
+    // A file that was added later takes its pictures along.
+    reel.add(3, medias[2]);
+    out.added = (await ask(reel, by(3))).bitmaps;
+    await medias[2].close();
+    out.closed = (await until(({ bitmaps }) => bitmaps === 0)).bitmaps;
+    // What plays has the memory.
+    out.again = (await ask(reel, by(2))).bitmaps;
+    const playback = reel.play(by(2), { onPicture: (picture) => picture.close() });
+    out.playing = (await until(({ bitmaps }) => bitmaps === 0)).bitmaps;
+    playback.stop();
+    engine.close();
+    return out;
+  }, names, DISSOLVE.canvas, BOX);
+  assert.ok(r.back > 0, `${r.back} pictures decoded for the file that came back`);
+  assert.deepEqual({ ...r, back: 1 }, { alone: 0, aloneKept: 2, none: 0, back: 1, added: 2, closed: 0, again: 2, playing: 0 });
+});
+
 test('closing the file of a picture in the picture ends what plays with it, and nothing else', async () => {
   assert.deepEqual(await page.run(async (edit) => {
     const engine = engines.filters;

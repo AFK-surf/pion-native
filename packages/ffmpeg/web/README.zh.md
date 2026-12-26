@@ -98,7 +98,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | --- | --- |
 | `engine.load()` | `{ version, license }`；在打开第一个文件之前先把 FFmpeg 加载好 |
 | `engine.open(blob, { signal })` | 一个 media（打开的文件）：`durationUs`、`format`、`bitRate`（整个文件的）、`video`（`width`、`height`、`fps`、`codec`、`bitRate`（文件没写就是 0）、`decodable`）或 null、`audio`（`codec`、`sampleRate`、`channels`、`decodable`）或 null |
-| `media.frame(atUs, { edit, maxWidth, maxHeight })` | 剪辑后的视频在那个时间的画面，是一个 `ImageBitmap`；如果后来又调用了一次，前一次就作废，得到 null |
+| `media.frame(atUs, { edit, maxWidth, maxHeight, quick })` | 剪辑后的视频在那个时间的画面，是一个 `ImageBitmap`；如果后来又调用了一次，前一次就作废，得到 null。画中画只改位置、圆角、不透明度时不用再解码。拖动改大小的过程中传 `quick: true`：这时只把已有的画面拉伸，所以松手后要不带它再要一次 |
 | `media.play(edit, { fromUs, maxWidth, maxHeight, sounds, onPicture, onState })` | 一个 `Playback`，见下文；它会结束上一个 |
 | `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | 对每个时间调用一次 `onPicture({ index, atUs, bitmap })`；如果要由 FFmpeg 解码，给的是那个时间之前的关键帧 |
 | `media.peaks(count, { onProgress, signal })` | 一个 `Float32Array`：把文件分成若干段，每段最响的值，0 到 1；没有声音就报 `no-sound` |

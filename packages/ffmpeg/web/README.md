@@ -105,7 +105,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | --- | --- |
 | `engine.load()` | `{ version, license }`; loads FFmpeg ahead of the first file |
 | `engine.open(blob, { signal })` | a media: `durationUs`, `format`, `bitRate` (of the whole file), `video` (`width`, `height`, `fps`, `codec`, `bitRate`, 0 where the file does not say it, `decodable`) or null, `audio` (`codec`, `sampleRate`, `channels`, `decodable`) or null |
-| `media.frame(atUs, { edit, maxWidth, maxHeight })` | an `ImageBitmap` of the edited video at that time; a later call overtakes it, it then gives null |
+| `media.frame(atUs, { edit, maxWidth, maxHeight, quick })` | an `ImageBitmap` of the edited video at that time; a later call overtakes it, it then gives null. Moving a picture in the picture, its corners and its opacity decode nothing. While its size is dragged pass `quick: true`: the picture there is only stretched then, so ask once more without it at the end |
 | `media.play(edit, { fromUs, maxWidth, maxHeight, sounds, onPicture, onState })` | a `Playback`, see below; it ends the one before |
 | `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | `onPicture({ index, atUs, bitmap })` for each time; where FFmpeg has to decode, the key picture before it |
 | `media.peaks(count, { onProgress, signal })` | a `Float32Array`: the loudest of each stretch of the file, 0 to 1; `no-sound` where it has none |

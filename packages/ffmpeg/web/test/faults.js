@@ -13,6 +13,17 @@ let release;
 // most decoders at once, bytes read of files, the milliseconds spent in FFmpeg, and its memory.
 const counts = { fault: 'counts', decoded: 0, copied: 0, drawn: 0, asked: 0, decoders: 0, mostDecoders: 0, held: 0, read: 0, ffmpegMs: 0, memoryBytes: 0 };
 let memory = null;
+// And `bitmaps`: those that the worker made, and neither closed nor gave away.
+let bitmaps = [];
+const noted = (bitmap) => (bitmaps = [...bitmaps.filter((one) => one.width > 0), bitmap], bitmap);
+if (typeof OffscreenCanvas !== 'undefined') {
+  const { transferToImageBitmap } = OffscreenCanvas.prototype;
+  OffscreenCanvas.prototype.transferToImageBitmap = function () {
+    return noted(transferToImageBitmap.call(this));
+  };
+  const make = createImageBitmap;
+  globalThis.createImageBitmap = async (...args) => noted(await make(...args));
+}
 
 // Ahead of the worker's own handler, which does not see these.
 let rangeKeys = 0;
@@ -21,7 +32,7 @@ addEventListener('message', (event) => {
   if (event.data.fault === undefined) return;
   event.stopImmediatePropagation();
   if (event.data.fault === 'release') release();
-  else if (event.data.fault === 'counts') postMessage({ ...counts, memoryBytes: memory?.buffer.byteLength ?? 0 });
+  else if (event.data.fault === 'counts') postMessage({ ...counts, bitmaps: bitmaps.filter((one) => one.width > 0).length, memoryBytes: memory?.buffer.byteLength ?? 0 });
   else {
     if (event.data.fault === 'range') rangeKeys = 0;
     if (event.data.of !== undefined) made = 0;
@@ -141,6 +152,14 @@ if (typeof OffscreenCanvasRenderingContext2D !== 'undefined') {
       this.clearRect(0, 0, this.canvas.width, this.canvas.height);
     }
     return getImageData.apply(this, args);
+  };
+}
+
+// `blank`: the graphics card went away as a picture was put together of others.
+if (typeof OffscreenCanvasRenderingContext2D !== 'undefined') {
+  const { isContextLost } = OffscreenCanvasRenderingContext2D.prototype;
+  OffscreenCanvasRenderingContext2D.prototype.isContextLost = function () {
+    return take('blank') !== undefined || (isContextLost?.call(this) ?? false);
   };
 }
 

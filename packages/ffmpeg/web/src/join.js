@@ -7,15 +7,20 @@ export const canvasSpace = (stream, joined) => (!joined && stream?.primaries ===
 export class Joiner {
   ctx = null;
 
-  constructor({ width, height }, colorSpace) {
-    Object.assign(this, { width, height, colorSpace });
+  /** `onGone`: the graphics card has gone, and with it what it held of any picture. */
+  constructor({ width, height }, colorSpace, onGone = null) {
+    Object.assign(this, { width, height, colorSpace, onGone });
   }
 
-  /** What `draw(ctx)` draws, as an ImageBitmap. All of `pictures` are closed. */
+  /** What `draw(ctx)` draws, as an ImageBitmap. All of `pictures` are closed, whatever comes of it. */
   made(pictures, draw) {
     const { width, height, colorSpace } = this;
     try {
-      this.ctx ??= new OffscreenCanvas(width, height).getContext('2d', { alpha: false, colorSpace });
+      if (this.ctx === null) {
+        const canvas = new OffscreenCanvas(width, height);
+        canvas.oncontextlost = this.onGone;
+        this.ctx = canvas.getContext('2d', { alpha: false, colorSpace });
+      }
       const { ctx } = this;
       if (ctx === null) throw new Error('no canvas');
       ctx.save();
@@ -58,9 +63,9 @@ export class Joiner {
     });
   }
 
-  /** `played` with `over` on it, as `cover` of a job says. */
-  cover(played, over, { box: { left, top, width, height }, radius, opacity, light }) {
-    return this.made([played, over], (ctx) => {
+  /** `played` with `over` on it, as `cover` of a job says. With `keep` neither is closed: they are to be put together again. */
+  cover(played, over, { box: { left, top, width, height }, radius, opacity, light }, { keep = false } = {}) {
+    return this.made(keep ? [] : [played, over], (ctx) => {
       ctx.drawImage(played, 0, 0, this.width, this.height);
       ctx.beginPath();
       ctx.roundRect(left, top, width, height, radius);

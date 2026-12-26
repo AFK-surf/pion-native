@@ -139,7 +139,10 @@ static int kf_param_is_zero(const char *params, const char *key) {
     for (const char *p = params; *p != 0;) {
         const char *sep = strchr(p, ':');
         size_t len = sep != NULL ? (size_t)(sep - p) : strlen(p);
-        if ((len == klen + 2 && strncmp(p, key, klen) == 0 && p[klen] == '=' && p[klen + 1] == '0') ||
+        if ((len > klen + 1 && strncmp(p, key, klen) == 0 && p[klen] == '=' &&
+             ((len == klen + 2 && p[klen + 1] == '0') ||
+              (len == klen + 6 && strncmp(p + klen + 1, "false", 5) == 0) ||
+              (len == klen + 3 && strncmp(p + klen + 1, "no", 2) == 0))) ||
             (len == klen + 3 && strncmp(p, "no-", 3) == 0 && strncmp(p + 3, key, klen) == 0)) {
             return 1;
         }

@@ -172,7 +172,7 @@
 | `-hwaccel` | 用显卡解码 | 只有 `Reader` 可以，写 [`ReadOptions`](API.md#readoptions) 的 `hardware: ffmpeg::Hardware::Auto`；`transcode` 只用处理器解码 | 还不能（值得做） |
 | `-hwaccels` | 列出这份 FFmpeg 认识哪几种 | 没有清单；[`Reader::uses_hardware`](API.md#readeruses_hardware) 说有没有用上 | 还不能（值得做） |
 | `-hwaccel_device` | 用哪张显卡解码 | 用系统排第一的那张 | 还不能（先不做） |
-| `-hwaccel_output_format` | 画面留在显存里 | 每一帧都会取回内存 | 还不能（值得做） |
+| `-hwaccel_output_format` | 画面留在显存里 | 只有 `Reader` 在 macOS 和 iOS 上可以，给要显示画面的程序用：[`ReadOptions`](API.md#readoptions) 的 `surfaces` 加 [`Reader::read_decoded`](API.md#readerread_decoded)。别的时候每一帧都会取回内存 | 还不能（值得做） |
 | `-init_hw_device` | 打开一张显卡，给解码、滤镜和编码一起用 | 各自打开排第一的那张；滤镜不能在显卡上跑 | 还不能（值得做） |
 | `-filter_hw_device` | 滤镜用其中哪一张 | 同 `-init_hw_device` | 还不能（值得做） |
 | `-vaapi_device` | VAAPI 用哪张显卡 | 用系统排第一的那张 | 还不能（先不做） |

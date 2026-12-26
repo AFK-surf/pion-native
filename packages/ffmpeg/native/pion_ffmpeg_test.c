@@ -1206,6 +1206,7 @@ static int both_ways(const char *path) { return both_ways_in(path, 0); }
 #if defined(PION_FFMPEG_TESTING)
 void pion_ffmpeg_test_device_fails(int picture, int packet, int64_t kept_bytes);
 int pion_ffmpeg_test_has_device(int64_t h);
+void pion_ffmpeg_test_uncut(int on);
 
 // What a reader gives: the time of everything, and of a picture what is on it and how bright it is (16 = one step).
 enum { MOST = 400 };
@@ -8814,6 +8815,7 @@ static void test_local_only(void) {
 }
 
 #include "pion_ffmpeg_bsf_test.h"
+#include "pion_ffmpeg_surface_test.h"
 #include "pion_ffmpeg_captions_test.h"
 #include "pion_ffmpeg_command_test.h"
 #include "pion_ffmpeg_input_test.h"
@@ -9490,6 +9492,18 @@ static const test_t TESTS[] = {
 #if defined(PION_FFMPEG_TESTING)
     {test_hevc_tag, "hevc tag", 0},
     {test_cut_edges, "cut edges", 0},
+    {test_told_matrix, "told matrix", 0},
+    {test_surface_film, "surfaces", 0},
+    {test_surface_room, "surface room", 0},
+    {test_surface_seek, "surface seek", 0},
+    {test_surface_alone, "surface alone", 0},
+    {test_surface_threads, "surface threads", 0},
+    {test_surface_change, "surface change", 0},
+    {test_surface_upright, "surface upright", 0},
+    {test_surface_refusals, "surface refusals", 0},
+#if defined(__APPLE__)
+    {test_surface_labels, "surface labels", 0},
+#endif
 #endif
     {test_encoders, "encoders", 0},
     {test_openh264, "openh264", 0},

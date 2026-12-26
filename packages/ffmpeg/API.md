@@ -11,7 +11,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `FfmpegError`: [`status`](#ffmpegerrorstatus), [`message`](#ffmpegerrormessage)
 
 - **[Codes in `FfmpegError::Other`](#codes-in-ffmpegerrorother)**
-  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`NO_DEVICES`](#no_devices), [`DEVICE_MODE`](#device_mode), [`DEVICE_SILENT`](#device_silent), [`DEVICE_GONE`](#device_gone), [`NO_ACCESS`](#no_access), [`NO_CAPTURE`](#no_capture), [`NO_PURPOSE`](#no_purpose), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`COMMAND_TARGET`](#command_target), [`COMMAND_VALUE`](#command_value), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`NO_CAPTIONS`](#no_captions), [`CAPTIONS_708`](#captions_708), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken), [`DISPOSITION_NAME`](#disposition_name), [`DISPOSITION_STREAM`](#disposition_stream), [`DISPOSITION_FORMAT`](#disposition_format), [`ATTACHMENT_REFUSED`](#attachment_refused), [`ATTACHMENT_LIMIT`](#attachment_limit), [`INPUT_CUT`](#input_cut)
+  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`NO_DEVICES`](#no_devices), [`DEVICE_MODE`](#device_mode), [`DEVICE_SILENT`](#device_silent), [`DEVICE_GONE`](#device_gone), [`NO_ACCESS`](#no_access), [`NO_CAPTURE`](#no_capture), [`NO_PURPOSE`](#no_purpose), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`COMMAND_TARGET`](#command_target), [`COMMAND_VALUE`](#command_value), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`NO_CAPTIONS`](#no_captions), [`CAPTIONS_708`](#captions_708), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken), [`DISPOSITION_NAME`](#disposition_name), [`DISPOSITION_STREAM`](#disposition_stream), [`DISPOSITION_FORMAT`](#disposition_format), [`ATTACHMENT_REFUSED`](#attachment_refused), [`ATTACHMENT_LIMIT`](#attachment_limit), [`SURFACES_HELD`](#surfaces_held), [`INPUT_CUT`](#input_cut)
 
 - **[The FFmpeg build](#the-ffmpeg-build)**
   - Types: [`LogLevel`](#loglevel)
@@ -82,6 +82,12 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - Types: [`Output`](#output), [`Transcoder`](#transcoder)
   - Functions: [`output`](#output-1), [`transcode`](#transcode), [`measure`](#measure)
   - `Transcoder`: [`open`](#transcoderopen), [`open_url`](#transcoderopen_url), [`measure`](#transcodermeasure), [`step`](#transcoderstep), [`stop`](#transcoderstop), [`close`](#transcoderclose), [`run`](#transcoderrun)
+
+- **[Pictures that stay in the video hardware's memory](#pictures-that-stay-in-the-video-hardwares-memory)**
+  - Types: [`Decoded`](#decoded), [`Surface`](#surface), [`PixelBuffer`](#pixelbuffer)
+  - `PixelBuffer`: [`ptr`](#pixelbufferptr)
+  - `Reader`: [`read_decoded`](#readerread_decoded), [`surfaces_held`](#readersurfaces_held)
+  - `Surface`: [`with_pixel_buffer`](#surfacewith_pixel_buffer), [`rgba`](#surfacergba), [`close`](#surfaceclose)
 
 - **[cut](#cut)**
   - Types: [`Remuxed`](#remuxed)
@@ -611,6 +617,14 @@ pub let ATTACHMENT_LIMIT : Int = -10089
 
 More than 256 MiB or 1000 attachments for one file, those of the inputs included; or, for `read_attachment`, one larger than `max_bytes`.
 
+### `SURFACES_HELD`
+
+```pion
+pub let SURFACES_HELD : Int = -10131
+```
+
+Code in `FfmpegError::Other` of `Reader::read_decoded`: as many pictures are held as `ReadOptions.surfaces` allows. The one that is due is not lost: close another one and call again.
+
 ### `INPUT_CUT`
 
 ```pion
@@ -822,7 +836,7 @@ pub val struct ReadOptions {
   /// Pictures as players show them: turned the way the recording says (phones), mirrored where it says so, and
   /// with square pixels: the side that is too short for that gets longer. The size may be odd, which most encoders
   /// do not take. `width`, `height` and `Reader::info` are then about these: `rotation` is 0. Off, so
-  /// that programs which turn pictures by `StreamInfo.rotation` do not turn them twice.
+  /// that programs which turn pictures by `StreamInfo.rotation` do not turn them twice. A `Surface` is never turned.
   pub upright : Bool
   /// What to make of HDR. Other pictures are the same either way.
   pub hdr : Hdr
@@ -831,6 +845,10 @@ pub val struct ReadOptions {
   /// `Auto` takes work off the processor, for large pictures above all. Off, since it is not always faster and
   /// the hardware's rounding may differ. `Reader::uses_hardware` tells what came of it.
   pub hardware : Hardware
+  /// How many pictures the program may hold at once in the memory of the video hardware: see `Reader::read_decoded`, which
+  /// alone gives such. At most 64. 0, the default, is none. `BadArg` without `hardware: Hardware::Auto`, and with what only
+  /// RGBA can have: `width`, `height` and `Rgba16`.
+  pub surfaces : Int
   /// What the program says of the input: `raw_video`, `raw_audio` or `input`. `None`: FFmpeg finds out.
   pub input : Option[Input]
 }
@@ -3153,6 +3171,108 @@ pub fn measure(
 ```
 
 `Transcoder::measure` from beginning to end, for one film: before `transcode` with the same parameters and `VideoConfig.measured`.
+
+## Pictures that stay in the video hardware's memory
+
+### `Decoded`
+
+```pion
+pub enum Decoded {
+  /// A picture that stayed where the video hardware put it. The program closes it.
+  Surface(Surface)
+  /// Sound, or a picture as `Reader::read_frame` gives it.
+  Frame(Frame)
+}
+```
+
+What `Reader::read_decoded` gives.
+
+### `Surface`
+
+```pion
+pub val struct Surface {
+  /// Presentation time and duration, from the start of the input.
+  pub pts_us : Int64
+  pub duration_us : Int64
+  /// Its size as it lies there.
+  pub width : Int
+  pub height : Int
+  /// How to show it: mirrored left to right if `mirrored`, then turned clockwise by `rotation` degrees (0, 90, 180 or 270), with
+  /// the size `shown_width` x `shown_height`, where pixels are square. Phones record lying down. The reader leaves that to
+  /// the program, with `ReadOptions.upright` too, since a layer or a shader turns pictures at next to no cost.
+  pub rotation : Int
+  pub mirrored : Bool
+  pub shown_width : Int
+  pub shown_height : Int
+  // and private fields
+}
+```
+
+A picture in the memory of the video hardware. **Always `close` it**: it is not freed by itself, and one of 3840 x 2160 that is forgotten keeps 25 MB (12 MB with 8 bits a colour) until the program ends. `Reader::surfaces_held` counts them.
+
+It is the caller's alone: its reader may read on, `seek` or be closed, and the picture stays as it is. Any thread may use or close it. Copies share one native picture.
+
+### `PixelBuffer`
+
+```pion
+pub struct PixelBuffer
+```
+
+What `Surface::with_pixel_buffer` lends.
+
+### `PixelBuffer::ptr`
+
+```pion
+pub fn PixelBuffer::ptr(self : PixelBuffer) -> Ptr
+```
+
+The picture as a `CVPixelBufferRef` of CoreVideo, for a native function. Null once `with_pixel_buffer` has returned.
+
+### `Reader::read_decoded`
+
+```pion
+pub fn Reader::read_decoded(self : Reader) -> Result[Option[Decoded], FfmpegError]
+```
+
+`read_frame`, but with `ReadOptions.surfaces` above 0 a picture stays in the memory of the video hardware when it can, neither copied nor converted: for a program that hands it to the system's own layer or to the graphics card.
+
+So far VideoToolbox does that (macOS, iOS). As a `Frame`, in RGBA, come the pictures of all other systems, those that FFmpeg decodes itself and those of films cut off at the left or the top. That can change in the middle of a film, so be ready for either. `upright` and `hdr` are only about RGBA: a surface comes as the film has it and says how it is to be shown.
+
+With `surfaces` of them held it is `Other(SURFACES_HELD)`, and never RGBA in place of one: close one and call again, and nothing is lost. The sound behind that picture waits too, so let `surfaces` be one or two more than the program shows and keeps ready.
+
+### `Reader::surfaces_held`
+
+```pion
+pub fn Reader::surfaces_held(self : Reader) -> Result[Int, FfmpegError]
+```
+
+How many pictures of this reader are held: 0 once each `Surface` is closed.
+
+### `Surface::with_pixel_buffer`
+
+```pion
+pub fn Surface::with_pixel_buffer[T](self : Surface, use_it : (PixelBuffer) -> T) -> Result[T, FfmpegError]
+```
+
+Calls `use_it` with the system's own object of this picture (`PixelBuffer::ptr`): for a native function that shows it or makes a texture of it. It is valid until `use_it` returns, whoever closes the surface meanwhile. Native code that needs it for longer retains it (`CVPixelBufferRetain`, as `CALayer.contents` does), and the picture stays as it is until that is released. Never write into it, since the decoder may need it for the pictures behind.
+
+Its colours are said on it as the film has them (`kCVImageBufferTransferFunctionKey` and the like), HDR with the light of `StreamInfo.light`, also where only the container says so. How it lies is not: `Surface.rotation` and the fields behind it.
+
+### `Surface::rgba`
+
+```pion
+pub fn Surface::rgba(self : Surface) -> Result[VideoFrame, FfmpegError]
+```
+
+This very picture as `read_frame` would have given it, so upright if that was asked for: for a still while the film is paused, or where it cannot be shown as it is. The surface stays open.
+
+### `Surface::close`
+
+```pion
+pub fn Surface::close(self : Surface) -> Result[Unit, FfmpegError]
+```
+
+Gives the memory back. Later calls on any copy return `Err(BadHandle)`. It waits for nobody, so it may be called inside `with_pixel_buffer` too.
 
 ## cut
 

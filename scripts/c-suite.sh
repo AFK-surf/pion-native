@@ -198,7 +198,7 @@ libs_for() {
     opus) echo "-lm -lpthread" ;;
     aio) echo "-lm -lpthread" ;;
     zstd) echo "$ZSTD_FLAGS -lpthread" ;;
-    ffmpeg) echo "$FFMPEG_FLAGS -lm -lpthread$(on_darwin "" " -ldl")" ;;
+    ffmpeg) echo "$FFMPEG_FLAGS $(on_darwin "-framework CoreFoundation -framework CoreVideo" -ldl) -lm -lpthread" ;;
     keyring) echo "$(on_darwin "-framework Security -framework CoreFoundation" -ldl) -lpthread" ;;
     fs_ops) echo "$(on_darwin "-framework CoreServices -framework CoreFoundation" "") -lpthread" ;;
     netwatch) echo "$(on_darwin -lresolv "") -lpthread" ;;

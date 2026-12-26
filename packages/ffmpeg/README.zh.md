@@ -37,6 +37,7 @@
 | 读出美国电视节目的隐藏字幕（closed captions，藏在画面数据里） | `read_captions` |
 | HDR：转成 SDR，或者保留 | 读：`ReadOptions.hdr`；写：`VideoConfig.transfer` 和 `VideoConfig.light` |
 | 用硬件编码、解码 | `VideoConfig.encoder`（例如 `h264_videotoolbox`）；`ReadOptions.hardware` |
+| 解码出的画面留在显存里直接显示，不拷贝也不转换（macOS、iOS） | [`ReadOptions.surfaces` 和 `Reader::read_decoded`](#画面留在显存里surfaces) |
 | 让文件大小接近指定的数 | 两遍编码：先 `measure`，再 `transcode`；用 `Writer` 时是 `Writer::measure` |
 | 放视频 | [`ffmpeg_player`](../ffmpeg_player/README.zh.md)；只把声音放出来：[`audio_out`](../audio_out/README.zh.md) |
 | 把说的话转成文字或字幕 | [`whisper`](../whisper/README.zh.md) |
@@ -582,7 +583,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - 在 Mac 上，开放 GOP 的 H.264 每次跳转都要重开 VideoToolbox 解码器，以免旧参考画面弄坏新画面（1080p 约 46 毫秒、4K 约 146 毫秒）；软件解码跳得快得多（约 3.8 / 16 毫秒），需要拖动找画面时不要开 `hardware`。
   - 设备在影片中途出错时，FFmpeg 自己的解码器从上一个关键帧接手，一直用到影片结束：画面不缺也不重复，只是下一张要多等一会儿，相当于从那个关键帧重新解码过来。为此 `Reader` 会保留从上一个关键帧起的数据包，最多 64 MiB；两个关键帧之间超过这个量时，`Reader::read_frame` 会返回设备的错误。
   - 用 VideoToolbox 和 CUDA 测过（Tesla T4，FFmpeg 6.1）。T4 解出的 H.264、VP9，以及 8 位和 10 位的 HEVC，和 FFmpeg 自己的解码器一个比特都不差；MPEG-2 和 Motion JPEG 有个别像素点最多差 11（满值 255）。T4 上测的是影片中途真实发生的故障，VideoToolbox 上是模拟的故障。VAAPI 和 Direct3D 11 还没有在真实设备上试过。
-  - 它默认关闭：它省的主要是 CPU 的工作量，不一定更快。在一台同时忙着别的事的 Apple M5 Max 上，把 10 秒 3840 x 2160、每秒 30 帧的视频解成 RGBA：H.264 的 CPU 时间从 8.0 秒降到 0.9 秒，10 位 HEVC 从 26.2 秒降到 12.9 秒，但 H.264 并没有更早完成。帧是 `Bytes`，所以画面最后都会回到普通内存。在 Android 上没有变化：MediaCodec 不在这几种之内。
+  - 它默认关闭：它省的主要是 CPU 的工作量，不一定更快。在一台同时忙着别的事的 Apple M5 Max 上，把 10 秒 3840 x 2160、每秒 30 帧的视频解成 RGBA：H.264 的 CPU 时间从 8.0 秒降到 0.9 秒，10 位 HEVC 从 26.2 秒降到 12.9 秒，但 H.264 并没有更早完成。帧是 `Bytes`，所以画面最后都会回到普通内存；在苹果系统上也[可以留在显存里](#画面留在显存里surfaces)。在 Android 上没有变化：MediaCodec 不在这几种之内。
 - **网络**（`open_url`）：只有 `Reader`、`Writer`、`Remuxer` 和 `Transcoder` 的 `open_url` 会去连接别人。它们只用一份名单里的协议，播放列表、跳转或 `tee`（同时写到几个地方的格式）指向别处时也一样。不写名单，就由地址决定：比如 `https` 的地址绝不会转到 `http`。
   - 每个要等对方的调用，超过 `timeout_ms`（默认 10 秒，0 表示一直等）就放弃，返回 `NET_TIMEOUT`。还在打开时，别的线程可以用 `Cancel` 中止；打开之后用 `close`。
   - 连接断了，碰上的那次调用会报错，之后的每次调用也都报错，绝不会当成影片结束。有两种协议分不清是正常结束还是断了：等着别人推 RTMP 过来的 `Reader`，对方推完时得到 `Other(-5)`；SRT 结束时也是一个错误。这时最后几张画面可能会缺。用 SRT 和 UDP 发送时，`Writer` 在 `close` 之前刚发出的内容可能会丢。
@@ -1032,6 +1033,39 @@ match outlet.next()? {
 - **复制也可以这样**：文件用 `Remuxer::create_outlet`，网络地址用 `Remuxer::open_url` 加 `CopyTo::Outlet`。上面说的都适用，只是会等待、会被拒绝的调用是 `step`，在 `done` 之前 `close` 会让 `Outlet` 以错误结束。`step` 正在等服务器时，`Outlet::close` 也会让它马上结束，返回 `Other(OUTLET_CLOSED)`：观众走了，不会有线程一直占到 `timeout_ms`。复制时不能决定关键帧在哪里，所以 MP4 的片段有多长，由原片决定；加上 `options=[("movflags", "+frag_every_frame")]`，每张画面都会马上给出来。
 - 浏览器里没有这个功能。
 
+### 画面留在显存里（`surfaces`）
+
+**`Surface` 用完一定要 `close`。** 它不会自己释放：漏掉一张 3840 x 2160 的，25 MB 显存（8 位的是 12 MB）就一直占到程序结束。`Reader::surfaces_held` 告诉你还有几张没关。
+
+适合播放器，以及别的要把画面交给系统图层或显卡的程序：画面不用拷出来，也不用转成 RGBA。
+
+```pion
+let options = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), hardware: ffmpeg::Hardware::Auto, upright: true, surfaces: 4 }
+let r = ffmpeg::Reader::open("film.mov", options)?
+while let Some(decoded) = r.read_decoded()? {
+  match decoded {
+    Surface(s) => {
+      // A native function of the program's own, which gives the `CVPixelBufferRef` to a layer
+      s.with_pixel_buffer(fn(picture) { unsafe { show(picture.ptr(), s.rotation, s.mirrored) } })?
+      s.close()?
+    }
+    Frame(Video(f)) => send(f.rgba) // Ready to be shown
+    Frame(Audio(f)) => send(f.pcm)
+  }
+}
+r.close()?
+```
+
+- **哪里能用**：macOS 和 iOS，走 VideoToolbox。iOS 上能编译，还没在真机上试过。其他系统上的画面、FFmpeg 自己解码的画面，还有流里写明要裁掉左边或上边的影片，给的都是 `Frame`，也就是 `read_frame` 那样的 RGBA。影片中途也可能从一种变成另一种，比如硬件出了错，所以两种都要处理。
+- **怎么摆正**：`Surface` 是影片里存的样子，手机拍的往往是躺着存的。显示时，`mirrored` 为真就先左右翻转，再顺时针转 `rotation` 度，缩放到 `shown_width` x `shown_height`（像素不是正方形的影片，比例也就对了）。这些交给图层或着色器做，几乎不花时间。`upright` 和 `hdr` 只管 RGBA：打开 `upright`，`Frame` 拿到就能显示，只剩 `Surface` 要自己转。
+- **颜色**就写在这个对象上，系统会去那里找（`kCVImageBufferTransferFunctionKey` 等，HDR 还写明画面有多亮），只有容器写了颜色的影片也一样；其中 HEVC 要 FFmpeg 8.1 或更新的版本，自带的就是。哪里都没写的按 BT.709，矩阵和转 RGBA 时用的一样。
+- **名额**：同时最多拿着 `surfaces` 张，这个数最大是 64。从 `read_decoded` 给出来到 `close`，每张都占一个，不管还有谁在用。拿满了，`read_decoded` 返回 `Other(SURFACES_HELD)`，不会悄悄换成 RGBA：关掉一张再调一次，什么都不会丢。排在这张画面后面的声音也要跟着等，所以请比「正在显示的加上备好的」多留一两张。
+- **截图**：`Surface::rgba()` 把手上这一张转成 RGBA，和 `read_frame` 给的一样，也按 `upright` 和 `hdr` 来。暂停时截图，或者碰到没法直接显示的地方，就用它。
+- **线程**：哪个线程都可以用它、关它。这时 `Reader` 可以接着读、`seek` 或者关掉，手上的画面都不会变。
+- **系统对象**（`PixelBuffer::ptr`，也就是 `CVPixelBufferRef`）只借给 `with_pixel_buffer` 的这一次调用，之后就是空指针。原生代码要留得更久，就自己 `CVPixelBufferRetain`，`CALayer` 对 `contents` 就是这样做的。在它释放之前画面都不会变，`close` 之后也是，只是不再占名额。绝不要往里写：解码器可能还要用它。
+- `width`、`height` 和 `Rgba16` 只对 RGBA 有意义，和 `surfaces` 一起写是 `BadArg`；写了 `surfaces` 却没写 `Hardware::Auto` 也是。在这样的 `Reader` 上，`read_frame` 照旧给 RGBA。
+- 浏览器里没有这个功能。
+
 ## 数据包和帧
 
 `PacketReader` 和 `FrameReader` 按恒定内存一次只读出一个数据包或一帧的元信息（不复制 RGBA 或 PCM 像素/采样缓冲），任意长度的文件都能读。`StreamInfo` 还带有 `profile`（未设置时为空）、`level`（未设置时为 `None`，绝不是 `-99`）以及 `color_primaries` / `color_transfer` / `color_space` / `color_range`（未指明时为空）；`MediaInfo.programs` 列出 MPEG-TS 的节目和它们包含的流。
@@ -1096,6 +1130,7 @@ fr.close()?
 - 超过 2^28 个像素，或者单边超过 65,535 的画面会被拒绝（`Limit`）。
 - 输入的选项（`input`）离不开给出的那份数据：会打开别的文件、连接网络或者去掉这里某项检查的，都会被拒绝。不过它们仍然可以占用时间和内存（`probesize`、`loop`），所以可以把陌生人给的数字放进去，绝不要把他们给的文字放进去。
 - `WriterConfig.options`、`format` 和编码器的选项只能由程序自己写：绝不要把陌生人写的内容放进去。其中有些会让它再写出其他文件（`hls`、`segment`、`tee`）。
+- 只有 `Surface::with_pixel_buffer` 会把指针交给程序。原生代码拿它做了什么，这个包检查不了：只在这一次调用里用，要留就先 retain，绝不要往里写。
 - 别人给的文件，FFmpeg 就在你的程序进程里解码。请及时更新你用的那份 FFmpeg。
 
 ## 行为变化
@@ -1105,6 +1140,7 @@ fr.close()?
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
 | 0.28.0 | 流里写明要裁掉左边或上边的 H.264 和 HEVC 影片，画面不对。VideoToolbox 给的尺寸对、位置错：该裁的还在，右边或下边却少了同样多；VAAPI、Direct3D 11 和 CUDA 给的一点没裁；FFmpeg 自己的解码器在左边最多会留下 62 个像素 | 正好是流里写明的那一块，尺寸和 `info` 说的一样 | 不用改 |
+| 0.29.0 | 有些 SDR 影片只在容器里写了颜色用哪个矩阵，流里没写（HEVC 可能这样）。这时不看容器，按画面高度选常用的那个 | 按容器写的来；HEVC 要 FFmpeg 8.1 或更新的版本，自带的就是。两者不同时颜色会有一点变化，比如高度不到 720、却写着 BT.709 的 | 不用改 |
 | 0.27.1 | 在 Mac 上，宽或高超过 4096 的画面（例如 5K 录屏）编不成 H.264，虚拟机里多大的都编不成，报错里有 `Cannot create compression session` | 自动改用苹果的软件编码器，[按码率来编，慢一些](#没有-x264-时的-h264) | 不用改。宁可报错的，写 `options: [("allow_sw", "0")]` |
 | 0.27.1 | 画面的大小超出 H.264 编码器的范围时（Linux 上像素比 4096x2304 多，Windows 上超过 8192x4320，还有太小的），报错是 `Other(..)`，看不出该怎么办 | 报错是 `BadArg`，写明[最大能多大、可以怎么办](#没有-x264-时的-h264) | 按 `Other(..)` 来判断的，改成 `BadArg` |
 | 0.27.0 | 链接系统里的 FFmpeg，要自己先装 | 在 Linux（x86-64、arm64）、macOS 和 Windows 上改用自带的一份。它是 LGPL 许可，H.264 由别的编码器来编，同一行代码得到的[文件会不一样](#没有-x264-时的-h264)；也没有 `libx264`、`libx265`、SRT、`subtitles`、`drawtext`，Linux 上还没有 `https`。第一次编译要联网下载它（9～12 MB）；`pionc build` 会在程序旁边放六个库（28～37 MB，`slim` 是 11～15 MB）和 `licenses/ffmpeg/`，那里要是已有同名而不是它写的文件，就停在 `E_PREBUILT_FETCH` | 能接受就不用改，只是发布时要[带上这些库](#安装和许可证)。想和以前一样用系统里的，或者用自己编的，在程序的 `pion.toml` 里加 `[link.dep.ffmpeg]` 和 `prebuilt = "none"`（[怎么写](#用系统里的-ffmpeg)） |

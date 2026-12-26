@@ -1,0 +1,138 @@
+// Pictures that stay in the memory of the video hardware (`Reader::read_decoded`, `Surface`).
+
+extern "C" fn pion_ffmpeg_reader_next_decoded(h : Int64, out : Ptr, info : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_surfaces(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_surface_borrow(h : Int64, picture : Ptr, hold : Ptr) -> Int
+extern "C" fn pion_ffmpeg_surface_return(hold : Ptr) -> Unit
+extern "C" fn pion_ffmpeg_surface_rgba(h : Int64, out : Ptr, info : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_surface_close(h : Int64) -> Int
+
+/// What `Reader::read_decoded` gives.
+pub enum Decoded {
+  /// A picture that stayed where the video hardware put it. The program closes it.
+  Surface(Surface)
+  /// Sound, or a picture as `Reader::read_frame` gives it.
+  Frame(Frame)
+}
+
+/// A picture in the memory of the video hardware. **Always `close` it**: it is not freed by itself, and one of 3840 x 2160
+/// that is forgotten keeps 25 MB (12 MB with 8 bits a colour) until the program ends. `Reader::surfaces_held` counts them.
+///
+/// It is the caller's alone: its reader may read on, `seek` or be closed, and the picture stays as it is. Any thread may
+/// use or close it. Copies share one native picture.
+pub val struct Surface {
+  priv handle : Int64
+  /// Presentation time and duration, from the start of the input.
+  pub pts_us : Int64
+  pub duration_us : Int64
+  /// Its size as it lies there.
+  pub width : Int
+  pub height : Int
+  /// How to show it: mirrored left to right if `mirrored`, then turned clockwise by `rotation` degrees (0, 90, 180 or 270), with
+  /// the size `shown_width` x `shown_height`, where pixels are square. Phones record lying down. The reader leaves that to
+  /// the program, with `ReadOptions.upright` too, since a layer or a shader turns pictures at next to no cost.
+  pub rotation : Int
+  pub mirrored : Bool
+  pub shown_width : Int
+  pub shown_height : Int
+}
+
+/// What `Surface::with_pixel_buffer` lends.
+pub struct PixelBuffer {
+  priv mut at : Ptr
+}
+
+/// The picture as a `CVPixelBufferRef` of CoreVideo, for a native function. Null once `with_pixel_buffer` has returned.
+pub fn PixelBuffer::ptr(self : PixelBuffer) -> Ptr {
+  self.at
+}
+
+/// `read_frame`, but with `ReadOptions.surfaces` above 0 a picture stays in the memory of the video hardware when it can,
+/// neither copied nor converted: for a program that hands it to the system's own layer or to the graphics card.
+///
+/// So far VideoToolbox does that (macOS, iOS). As a `Frame`, in RGBA, come the pictures of all other systems, those that FFmpeg
+/// decodes itself and those of films cut off at the left or the top. That can change in the middle of a film, so be ready
+/// for either. `upright` and `hdr` are only about RGBA: a surface comes as the film has it and says how it is to be shown.
+///
+/// With `surfaces` of them held it is `Other(SURFACES_HELD)`, and never RGBA in place of one: close one and call again, and
+/// nothing is lost. The sound behind that picture waits too, so let `surfaces` be one or two more than the program shows and
+/// keeps ready.
+pub fn Reader::read_decoded(self : Reader) -> Result[Option[Decoded], FfmpegError] {
+  let cell = unsafe { ptr_alloc(96L) }
+  let n = unsafe { pion_ffmpeg_reader_next_decoded(self.handle, cell, ptr_offset(cell, 8L)) }
+  if n <= 0L {
+    unsafe { ptr_free(cell) }
+    return if n == 0L { Ok(None) } else { Err(error_from_status(n.to_int())) }
+  }
+  let about = fn(i : Int) -> Int64 { unsafe { ptr_read_i64(cell, (8 + i * 8).to_int64()) } }
+  let decoded = if about(0) == 1L && about(5) == 1L {
+    let surface = Surface::{
+      handle: about(6),
+      pts_us: about(1),
+      duration_us: about(2),
+      width: about(3).to_int(),
+      height: about(4).to_int(),
+      rotation: about(7).to_int(),
+      mirrored: about(8) != 0L,
+      shown_width: about(9).to_int(),
+      shown_height: about(10).to_int(),
+    }
+    Ok(Some(Decoded::Surface(surface)))
+  } else {
+    match unsafe { frame_in(self.handle, cell, n) } {
+      Ok(frame) => Ok(Some(Decoded::Frame(frame)))
+      Err(e) => Err(e)
+    }
+  }
+  unsafe { ptr_free(cell) }
+  decoded
+}
+
+/// How many pictures of this reader are held: 0 once each `Surface` is closed.
+pub fn Reader::surfaces_held(self : Reader) -> Result[Int, FfmpegError] {
+  let n = unsafe { pion_ffmpeg_reader_surfaces(self.handle) }
+  if n < 0 { Err(error_from_status(n)) } else { Ok(n) }
+}
+
+/// Calls `use_it` with the system's own object of this picture (`PixelBuffer::ptr`): for a native function that shows it or
+/// makes a texture of it. It is valid until `use_it` returns, whoever closes the surface meanwhile. Native code that needs it
+/// for longer retains it (`CVPixelBufferRetain`, as `CALayer.contents` does), and the picture stays as it is until that is
+/// released. Never write into it, since the decoder may need it for the pictures behind.
+///
+/// Its colours are said on it as the film has them (`kCVImageBufferTransferFunctionKey` and the like), HDR with the light of
+/// `StreamInfo.light`, also where only the container says so. How it lies is not: `Surface.rotation` and the fields behind it.
+pub fn Surface::with_pixel_buffer[T](self : Surface, use_it : (PixelBuffer) -> T) -> Result[T, FfmpegError] {
+  let cell = cells([0L, 0L])
+  let rc = unsafe { pion_ffmpeg_surface_borrow(self.handle, cell, ptr_offset(cell, 8L)) }
+  let lent = PixelBuffer::{ at: unsafe { ptr_read_ptr(cell, 0L) } }
+  let hold = unsafe { ptr_read_ptr(cell, 8L) }
+  unsafe { ptr_free(cell) }
+  status_unit(rc)?
+  let out = use_it(lent)
+  lent.at = unsafe { ptr_null() }
+  unsafe { pion_ffmpeg_surface_return(hold) }
+  Ok(out)
+}
+
+/// This very picture as `read_frame` would have given it, so upright if that was asked for: for a still while the film is
+/// paused, or where it cannot be shown as it is. The surface stays open.
+pub fn Surface::rgba(self : Surface) -> Result[VideoFrame, FfmpegError] {
+  let cell = unsafe { ptr_alloc(80L) }
+  let n = unsafe { pion_ffmpeg_surface_rgba(self.handle, cell, ptr_offset(cell, 8L)) }
+  let frame = if n <= 0L { Err(error_from_status(n.to_int())) } else { unsafe { frame_in(0L, cell, n) } }
+  unsafe { ptr_free(cell) }
+  match frame? {
+    Video(f) => Ok(f)
+    Audio(_) => Err(FfmpegError::InvalidData)
+  }
+}
+
+/// Gives the memory back. Later calls on any copy return `Err(BadHandle)`. It waits for nobody, so it may be called inside
+/// `with_pixel_buffer` too.
+pub fn Surface::close(self : Surface) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_surface_close(self.handle) })
+}
+
+/// Code in `FfmpegError::Other` of `Reader::read_decoded`: as many pictures are held as `ReadOptions.surfaces` allows. The
+/// one that is due is not lost: close another one and call again.
+pub let SURFACES_HELD : Int = -10131

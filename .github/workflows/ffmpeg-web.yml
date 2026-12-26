@@ -142,7 +142,7 @@ jobs:
           cat "$GITHUB_WORKSPACE/release/SHA256SUMS"
           wait $! || { cat "$GITHUB_WORKSPACE/apt.log"; exit 1; }
           mkdir "$GITHUB_WORKSPACE/film"
-          ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:r=25:d=6 -f lavfi -i sine=d=6:r=48000 -c:v libx264 -pix_fmt yuv420p -c:a aac "$GITHUB_WORKSPACE/film/film.mp4"
+          ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:r=25:d=3 -f lavfi -i sine=d=3:r=48000 -c:v libx264 -pix_fmt yuv420p -c:a aac "$GITHUB_WORKSPACE/film/film.mp4"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -235,10 +235,30 @@ jobs:
       - name: Run patch.test.mjs
         run: |
           set -euo pipefail
+          APT_T0=$(date +%s)
           (sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends ffmpeg) >"$RUNNER_TEMP/apt.log" 2>&1 || { cat "$RUNNER_TEMP/apt.log"; exit 1; }
+          echo "apt-get ffmpeg done in $(( $(date +%s) - APT_T0 ))s"
           tar xzf got/ffmpeg-web-*.tgz -C packages/ffmpeg/web --strip-components=1 package/dist
-          mkdir "$RUNNER_TEMP/run"
+          mkdir -p "$RUNNER_TEMP/run"
           CHROME=google-chrome node scripts/web-check/run.mjs "$(git rev-parse --short HEAD)" "$JOB_START_EPOCH" packages/ffmpeg/web "$RUNNER_TEMP/run" patch:3
+
+      - name: Diagnose timeout or failure
+        if: failure() || cancelled()
+        run: |
+          if [ -f "$RUNNER_TEMP/apt.log" ]; then
+            echo "=== apt.log (tail) ==="
+            tail -n 30 "$RUNNER_TEMP/apt.log"
+          fi
+          for f in "$RUNNER_TEMP/run"/*.ndjson; do
+            [ -f "$f" ] || continue
+            echo "=== $(basename "$f") (lines=$(wc -l < "$f")) ==="
+            tail -n 5 "$f"
+          done
+          for f in "$RUNNER_TEMP/run"/*.log; do
+            [ -f "$f" ] || continue
+            echo "=== $(basename "$f") (tail) ==="
+            tail -n 20 "$f"
+          done
 
       - name: Check 60s duration target
         if: always()

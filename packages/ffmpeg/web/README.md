@@ -52,9 +52,9 @@ the second of three thirds, and **Export MP4** gives a link to save the result. 
 </script>
 ```
 
-The download is 2.8 MB, and nothing else is fetched. With it done, a script that runs these commands and chooses a video has the first
-picture about a second later, in Chrome on Linux and in Chrome and Safari on a Mac. Visitors of a page load 2.6 MB if its server compresses,
-8.2 MB if not.
+The download is 2.9 MB, and nothing else is fetched. With it done, a script that runs these commands and chooses a video has the first
+picture about a second later, in Chrome on Linux and in Chrome and Safari on a Mac. Visitors of a page load 2.7 MB if its server compresses,
+8.5 MB if not.
 
 - **The package** comes from this repository's [releases](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg_web-v0.2.0), not from the npm registry. The `.zip` there
   holds the same files, for pages without npm: `src/` and `dist/` have to stay next to each other, on the page's own origin.

@@ -166,6 +166,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - slot kind 4 in the same table; it never decodes.
 - Inputs open through `reader_start` (so with its protocol whitelist), once when a clip is added, to check it and find its keyframe, and again when its turn comes.
 - The output is a new file `<path>.<random>.part`, renamed over the path only after the trailer is written and the file closed; every failure and an early `close` remove it.
+- What `file_create` made is opened with `open_fresh`, never with a bare `avio_open`, which cuts it to nothing again: Btrfs and ext4 then write the whole file to the disk while it is closed (`test_fresh_files` counts that).
 - `step` looks at the slot's `closing` bit between packets, so that a `close` on another thread cancels it: nothing else may loop over packets without that.
 - All times of a clip shift by one offset per stream in ticks of the output, never through microseconds packet by packet.
 - Never copy pictures shown before the first keyframe of a clip, nor drop one that a kept picture refers to (`held`), and never let a clip after the first start at an H.264 / HEVC keyframe that is no IDR (`is_clean_break`): FFmpeg writes that without a word and the result decodes wrongly.

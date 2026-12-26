@@ -1938,7 +1938,7 @@ static int32_t begin_output(tc_output_t *o) {
         if (rc >= 0) {
             av_free(w->fmt->url);
             w->fmt->url = url; // to move the index FFmpeg reads the file again, by this name
-            rc = avio_open2(&w->fmt->pb, url, AVIO_FLAG_WRITE, &w->fmt->interrupt_callback, NULL);
+            rc = open_fresh(&w->fmt->pb, url, &w->fmt->interrupt_callback);
         }
     }
     // As in `remux_start`: written with the end, chapters are not longer than a film that `stop` cut short.
@@ -3203,7 +3203,7 @@ static int32_t prepare_output_lanes(transcode_t *t, tc_output_t *o) {
         int rc = w->measured == NULL ? AVERROR(ENOMEM) : file_create(o->temp);
         o->temp_made = rc >= 0;
         if (rc >= 0 && passes_of(o->lanes[0]->codec) == IN_TEXT) {
-            rc = avio_open(&w->stats, w->measured, AVIO_FLAG_WRITE);
+            rc = open_fresh(&w->stats, w->measured, NULL);
         } else if (rc >= 0) { // x264 makes its own: that was only to see that one can be there
             file_remove(o->temp);
         }

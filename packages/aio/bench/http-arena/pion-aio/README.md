@@ -29,5 +29,5 @@ has less to do.
 - `cores=0` (default 1): as many threads as CPUs.
 - No idle timeout.
 
-A task takes two memory mappings, of which Linux gives a process 65,530 (`vm.max_map_count`), so there is room for about
-32,000 connections.
+Before Linux 6.13 a task takes two memory mappings, of which a process gets 65,530 (`vm.max_map_count`), so there is room for
+about 32,000 connections.

@@ -34,7 +34,8 @@ built=$(printf '%s\n' $ENTRIES | xargs -P 4 -I{} sh -c "docker build -t httparen
 for e in $ENTRIES; do grep -qx "$e" <<< "$built" || { echo "$e does not build"; tail -30 "$work/build-$e.log"; }; done
 [ -z "${VALIDATE:-}" ] || scripts/validate.sh pion-aio || exit 1
 
-# What benchmark.sh does to the kernel before each run, once for all: it restarts Docker every time.
+# What benchmark.sh does to the kernel before each run, once for all: it restarts Docker every time. And what it puts back.
+trap '( source scripts/lib/common.sh; source scripts/lib/system.sh; system_restore )' EXIT
 ( source scripts/lib/common.sh; source scripts/lib/system.sh; system_tune )
 export SKIP_TUNE=true
 

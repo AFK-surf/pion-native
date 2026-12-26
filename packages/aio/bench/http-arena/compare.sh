@@ -38,10 +38,12 @@ done
 for o in ${OTHERS:-}; do docker image inspect "httparena-$o" > /dev/null 2>&1 || { echo "$o does not build"; tail -20 "$o.log"; exit 1; }; done
 names="$names ${OTHERS:-}"
 echo "NAMES$names"
+S=""
+trap '[ -z "$S" ] || end "$n"; ( cd arena; source scripts/lib/common.sh; source scripts/lib/system.sh; system_restore ) >> tune.log 2>&1' EXIT
 ( cd arena; source scripts/lib/common.sh; source scripts/lib/system.sh; system_tune ) > tune.log 2>&1
 sudo prlimit --pid $$ --memlock=unlimited:unlimited --nofile=1048576:1048576
 
-S="" free="--network host --security-opt seccomp=unconfined --ulimit memlock=-1:-1 --ulimit nofile=1048576:1048576"
+free="--network host --security-opt seccomp=unconfined --ulimit memlock=-1:-1 --ulimit nofile=1048576:1048576"
 start() { # NAME
   if [ -d "v/$1" ]; then taskset -c 0,1 "v/$1/server" > server.log 2>&1 & S=$!; return; fi
   docker rm -f -v aio-compare > /dev/null 2>&1

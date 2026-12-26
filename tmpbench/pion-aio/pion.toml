@@ -1,0 +1,11 @@
+[package]
+name = "pion_aio_arena"
+version = "0.1.0"
+description = "HTTP/1.1 on aio's fibers, for HttpArena"
+
+[dependencies]
+aio = { git = "https://github.com/AFK-surf/pion-native.git", rev = "5412137a547f7fdfcb43cdbfc19552bd862ce119", subdir = "packages/aio" }
+http1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "http1-v0.2.1", subdir = "packages/http1" }
+
+[native]
+allow_deps = ["aio"]

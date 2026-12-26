@@ -1,0 +1,107 @@
+///| Counterpart of zio-benchmarks' `worker_pool`: `--num-producers` tasks put `--num-items` numbers into one queue of
+///| 256 places, `--num-consumers` tasks take them out and hash each `--work` times.
+
+import "aio"
+
+let PLACES : Int = 256
+
+fn work(seed : UInt64, times : Int) -> UInt64 {
+  let mut x = seed
+  let mut acc = 0UL
+  for _ in 0..<times {
+    x = x * 6364136223846793005UL + 1442695040888963407UL
+    acc = acc ^ (x >> 29)
+  }
+  acc
+}
+
+fn producer(io : aio::Io, ch : Channel[UInt64], from : Int, to : Int, left : AtomicInt) -> Unit {
+  for i in from..<to {
+    if io.put(ch, (i + 1).to_int64().to_uint64()) is Err(_) {
+      return
+    }
+  }
+  // The last one closes the queue, so that the consumers end.
+  if left.fetch_add(-1) == 1 {
+    ch.close()
+  }
+}
+
+fn consumer(io : aio::Io, ch : Channel[UInt64], times : Int) -> UInt64 {
+  let mut acc = 0UL
+  while io.take(ch) is Ok(Some(item)) {
+    acc = acc ^ work(item, times)
+  }
+  acc
+}
+
+fn hex(v : UInt64) -> String {
+  let digit = "0123456789abcdef".slice((v & 15UL).to_int(), (v & 15UL).to_int() + 1)
+  if v < 16UL { digit } else { hex(v >> 4) + digit }
+}
+
+fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
+  let items = arg(args, "--num-items", 100000)
+  let producers = arg(args, "--num-producers", 1)
+  let consumers = arg(args, "--num-consumers", 1000)
+  let times = arg(args, "--work", 64)
+  let io = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=producers + consumers, cores=cores(args))?
+  let ch : Channel[UInt64] = Channel::new(PLACES)
+  let left = AtomicInt::new(producers)
+
+  let start = clock_monotonic_us()
+  let sum = io.group(fn(g) -> Result[UInt64, aio::IoError] {
+    let results : Array[aio::Future[UInt64]] = []
+    for _ in 0..<consumers {
+      results.push(io.concurrent(g, fn() { consumer(io, ch, times) })?)
+    }
+    for p in 0..<producers {
+      let from = p * items / producers
+      let to = (p + 1) * items / producers
+      let _ = io.concurrent(g, fn() { producer(io, ch, from, to, left) })?
+    }
+    let mut sum = 0UL
+    for r in results {
+      sum = sum ^ io.wait(r)
+    }
+    Ok(sum)
+  })?
+  let took = clock_monotonic_us() - start
+
+  let rate = items.to_int64() * 1000000L / took.max(1L)
+  io_println(
+    world,
+    "Duration: \{in_ms(took)} (\{items} items, \{producers} producers, \{consumers} consumers, work=\{times}, \{rate} msgs/s, checksum=\{hex(sum)})",
+  )
+  io.shutdown()
+}
+
+/// The value of `--name=N`, or `other`.
+fn arg(args : Array[String], name : String, other : Int) -> Int {
+  for a in args {
+    let kv = a.split("=")
+    if kv.length() == 2 && kv[0] == name {
+      return kv[1].to_int().unwrap_or(other)
+    }
+  }
+  other
+}
+
+fn in_ms(us : Int64) -> String {
+  (us / 1000L).to_string() + "." + (1000L + us % 1000L).to_string().slice(1, 4) + "ms"
+}
+
+/// `--st`: one core, `--mt`: all of them.
+fn cores(args : Array[String]) -> Int {
+  if args.contains("--mt") { 0 } else { 1 }
+}
+
+pub fn main(world : World) -> Int {
+  match run(world, args_get(world)) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "error: " + e.message())
+      1
+    }
+  }
+}

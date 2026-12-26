@@ -1,0 +1,552 @@
+/* Pion's `Channel` as the library makes it (`pion_aio_chan.h`): a part of `pion_aio_fiber_test.h`. Every rule here belongs to
+ * a line there without which the test hangs or fails. No test waits for a time to pass: it waits until the others are so far. */
+static _Atomic int g_things;
+static void thing_gone(void *o) { (void)o; g_things--; }
+static int64_t thing(void) {
+  g_things++;
+  return (int64_t)(uintptr_t)pion_alloc(8, 4, thing_gone);
+}
+static void let_go(int64_t v) { pion_rc_dec((void *)(uintptr_t)v); }
+static _Atomic int g_waits, g_parks; /* so many calls began to wait; so many times one lay down */
+static void counts_waits(int32_t at) {
+  if (at == 1) g_waits++;
+  if (at == 5) g_parks++;
+}
+static void watch_waits(void) {
+  g_waits = g_parks = 0;
+  pion_aio_test_gap(counts_waits);
+}
+static void until_waits(int n) { while (g_waits < n) sched_yield(); }
+static void until_parks(int n) { while (g_parks < n) sched_yield(); }
+
+/* ---- What the calls answer, for one thread ---- */
+typedef struct { chan *c; int64_t v; int32_t r, ms; } call;
+static void *sends_one(void *p) { call *a = p; a->r = __wrap_pion_chan_send(a->c, a->v); return NULL; }
+static void *takes_one(void *p) {
+  call *a = p;
+  a->r = a->ms ? __wrap_pion_chan_recv_timeout(a->c, a->ms, &a->v) : __wrap_pion_chan_recv(a->c, &a->v);
+  return NULL;
+}
+static void test_chan_order(void) {
+  int64_t v, in = 0, out = 0;
+  int32_t sizes[] = {1, 3, 16, 20, 0}; /* 0: without a limit */
+  for (int k = 0; k < 5; k++) {
+    chan *c = CHAN(sizes[k]);
+    in = out = 0;
+    IS(__wrap_pion_chan_recv_timeout(c, 0, &v), -1);
+    for (int round = 0; round < 40; round++) { /* it goes round, and grows while its first one lies in the middle */
+      for (int i = 0; i < 7 + round && (!sizes[k] || in - out < sizes[k]); i++) IS(__wrap_pion_chan_try_send(c, in++), 1);
+      if (sizes[k] && in - out == sizes[k]) IS(__wrap_pion_chan_try_send(c, -1), -1);
+      for (int i = 0; i < 5 && out < in; i++) { IS(__wrap_pion_chan_recv(c, &v), 1); IS(v, out++); }
+    }
+    __wrap_pion_chan_close(c);
+    IS(__wrap_pion_chan_send(c, 1), 0);
+    IS(__wrap_pion_chan_try_send(c, 1), 0);
+    while (out < in) { IS(__wrap_pion_chan_recv_timeout(c, 0, &v), 1); IS(v, out++); } /* what was in it still comes */
+    IS(__wrap_pion_chan_recv(c, &v), 0);
+    IS(__wrap_pion_chan_recv_timeout(c, 1, &v), 0);
+    pion_rc_dec(c);
+  }
+  chan *c = CHAN(1);
+  int64_t from = now_us();
+  IS(__wrap_pion_chan_recv_timeout(c, 3, &v), -1);
+  CHECK(now_us() - from >= 3000);
+  pion_rc_dec(c);
+}
+/* Whoever holds an object: its count goes up when it lies in the channel, and only then. */
+static void test_chan_objects(void) {
+  watch_waits();
+  chan *c = __wrap_pion_chan_new(1, 1);
+  int64_t first = thing(), late = thing(), v;
+  call a = {.c = c, .v = late, .r = -1};
+  pthread_t t;
+  IS(__wrap_pion_chan_send(c, first), 1);
+  let_go(first);
+  IS(__wrap_pion_chan_try_send(c, late), -1);
+  CHECK(!pthread_create(&t, NULL, sends_one, &a));
+  until_waits(1);
+  __wrap_pion_chan_close(c); /* it waits with its value, which stays its own */
+  CHECK(!pthread_join(t, NULL));
+  IS(a.r, 0);
+  IS(g_things, 2);
+  let_go(late);
+  IS(g_things, 1);
+  IS(__wrap_pion_chan_recv(c, &v), 1);
+  IS(v, first);
+  let_go(v);
+  IS(g_things, 0);
+  pion_rc_dec(c);
+  c = __wrap_pion_chan_new(0, 1);
+  for (int i = 0; i < 50; i++) { IS(__wrap_pion_chan_send(c, v = thing()), 1); let_go(v); }
+  for (int i = 0; i < 3; i++) { IS(__wrap_pion_chan_recv(c, &v), 1); let_go(v); }
+  IS(g_things, 47);
+  pion_rc_dec(c); /* and what nobody took goes with it */
+  IS(g_things, 0);
+  /* Straight into the hand of one that waits. */
+  c = __wrap_pion_chan_new(1, 1);
+  a = (call){.c = c};
+  watch_waits();
+  CHECK(!pthread_create(&t, NULL, takes_one, &a));
+  until_waits(1);
+  IS(__wrap_pion_chan_send(c, v = thing()), 1);
+  let_go(v);
+  CHECK(!pthread_join(t, NULL));
+  IS(a.v, v);
+  IS(g_things, 1);
+  let_go(a.v);
+  IS(g_things, 0);
+  pion_rc_dec(c);
+}
+/* It takes what lies there, not what the others bring once there is room, and as many of those then come in. */
+static void flat_gone(void *o) { let_go(((int64_t *)o)[1]); }
+static void test_chan_drain(void) {
+  enum { ROOM = 4, MORE_COME = 6 };
+  chan *c = CHAN(ROOM);
+  parray into = {.stride = 8};
+  call a[MORE_COME];
+  pthread_t t[MORE_COME];
+  int64_t v, sum = 0;
+  IS(__wrap_pion_chan_try_drain(c, &into, 10), 0);
+  watch_waits();
+  for (int i = 0; i < ROOM; i++) IS(__wrap_pion_chan_send(c, i), 1);
+  for (int i = 0; i < MORE_COME; i++) { a[i] = (call){.c = c, .v = 100}; CHECK(!pthread_create(&t[i], NULL, sends_one, &a[i])); }
+  until_waits(MORE_COME);
+  IS(__wrap_pion_chan_try_drain(c, &into, 0), 0);
+  IS(__wrap_pion_chan_try_drain(c, &into, 100), ROOM);
+  IS(into.len, ROOM);
+  for (int i = 0; i < ROOM; i++) IS(((int64_t *)into.data)[i], i);
+  IS(__wrap_pion_chan_try_send(c, 0), -1); /* full again at once, before any of them has run */
+  IS(__wrap_pion_chan_try_drain(c, &into, 3), 3);
+  for (int left = 3; left--;) { IS(__wrap_pion_chan_recv(c, &v), 1); sum += v; }
+  IS(sum, 300);
+  for (int i = 0; i < MORE_COME; i++) { CHECK(!pthread_join(t[i], NULL)); IS(a[i].r, 1); }
+  __wrap_pion_chan_close(c);
+  IS(__wrap_pion_chan_try_drain(c, &into, 1), -1);
+  pion_rc_dec(c);
+  free(into.data);
+  /* Structures of two words, of which the second is an object: they come in boxes and lie side by side in the array. */
+  c = __wrap_pion_chan_new(0, 1);
+  parray flat = {.stride = 16, .objects = 2};
+  for (int i = 0; i < 5; i++) {
+    int64_t *box = pion_alloc_uninit(16, 8, flat_gone);
+    box[0] = i;
+    box[1] = thing();
+    IS(__wrap_pion_chan_send(c, (int64_t)(uintptr_t)box), 1);
+    pion_rc_dec(box);
+  }
+  IS(__wrap_pion_chan_try_drain(c, &flat, 10), 5);
+  IS(g_things, 5);
+  for (int i = 0; i < 5; i++) { IS(((int64_t *)flat.data)[2 * i], i); let_go(((int64_t *)flat.data)[2 * i + 1]); }
+  IS(g_things, 0);
+  free(flat.data);
+  pion_rc_dec(c);
+}
+/* A thread sleeps on its own stack. Who wakes it does so when that may be gone: here it is, for certain. */
+static pthread_t g_sleeper;
+static void *g_sleeper_stack;
+enum { GONE = 1 << 20 };
+static void lets_it_go(int32_t at) {
+  if (at == 1) g_waits++;
+  if (at != 4) return;
+  CHECK(!pthread_join(g_sleeper, NULL)); /* its time was over */
+  CHECK(!munmap(g_sleeper_stack, GONE));
+}
+static void test_chan_stack_gone(void) {
+  chan *c = CHAN(1);
+  call a = {.c = c, .ms = 30};
+  pthread_attr_t at;
+  g_waits = 0;
+  pion_aio_test_gap(lets_it_go);
+  g_sleeper_stack = mmap(NULL, GONE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(g_sleeper_stack != MAP_FAILED && !pthread_attr_init(&at) && !pthread_attr_setstack(&at, g_sleeper_stack, GONE));
+  CHECK(!pthread_create(&g_sleeper, &at, takes_one, &a));
+  until_waits(1);
+  int32_t r = __wrap_pion_chan_try_send(c, 5);
+  IS(r, 1);
+  if (a.r < 0) { /* this thread was held up until the other had left: nothing was shown */
+    CHECK(!pthread_join(g_sleeper, NULL) && !munmap(g_sleeper_stack, GONE));
+  } else IS(a.v, 5);
+  pion_aio_test_gap(NULL);
+  pthread_attr_destroy(&at);
+  pion_rc_dec(c);
+}
+static void test_chan_idle(void) { /* what a thread keeps back for itself goes back before it sleeps */
+  chan *c = CHAN(1);
+  call a = {.c = c};
+  pthread_t t;
+  int before = g_slab_idle;
+  watch_waits();
+  CHECK(!pthread_create(&t, NULL, takes_one, &a));
+  until_waits(1);
+  IS(g_slab_idle, before + 1);
+  IS(__wrap_pion_chan_send(c, 1), 1);
+  CHECK(!pthread_join(t, NULL));
+  pion_rc_dec(c);
+}
+/* One that `pion_chan_new` did not make here is refused at once, not misread. */
+static void test_chan_foreign(void) {
+#if !defined(__SANITIZE_THREAD__)
+  int64_t other[64] = {0};
+  char said[200] = {0};
+  int p[2], how;
+  CHECK(!pipe(p));
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    signal(SIGABRT, SIG_DFL);
+    dup2(p[1], 2);
+    __wrap_pion_chan_send(other, 1);
+    _exit(0);
+  }
+  close(p[1]);
+  CHECK(waitpid(child, &how, 0) == child && read(p[0], said, sizeof said - 1) > 0);
+  close(p[0]);
+  CHECK(WIFSIGNALED(how) && WTERMSIG(how) == SIGABRT && strstr(said, "not of this library"));
+#endif
+}
+
+/* ---- Tasks ---- */
+/* What comes between the moment one is in the queue and the moment it lies down, from another thread. */
+static struct { chan *c; int sends; } g_between;
+static void *comes_between(void *p) {
+  int64_t v = 7;
+  IS(g_between.sends ? __wrap_pion_chan_recv(g_between.c, &v) : __wrap_pion_chan_send(g_between.c, v), 1);
+  return p;
+}
+static void between(int32_t at) {
+  pthread_t t;
+  if (at != 1) return;
+  pion_aio_test_gap(NULL);
+  CHECK(!pthread_create(&t, NULL, comes_between, NULL) && !pthread_join(t, NULL));
+}
+static void once(fjob *j) {
+  int64_t v = 7;
+  switch (j->a) {
+    case 0: IS(j->limit ? __wrap_pion_chan_send(j->in, v) : __wrap_pion_chan_recv(j->in, &v), 1); break;
+    case 1: IS(soft(j->io, j->in, j->limit, &v), 1); break;
+    default: IS(j->limit ? __wrap_pion_chan_send(j->in, v) : __wrap_pion_chan_recv_timeout(j->in, 3600000, &v), 1);
+  }
+  j->got = v;
+  IS(pion_aio_sleep(j->io, 1), j->nth); /* nothing of that wait ends the next one */
+}
+static void test_chan_between(int64_t io) {
+  for (int way = 0; way < 6; way++) {
+    g_between.c = CHAN(1);
+    if ((g_between.sends = way & 1)) IS(__wrap_pion_chan_send(g_between.c, 7), 1);
+    fjob j = {.f = once, .io = io, .in = g_between.c, .limit = way & 1, .a = way / 2};
+    pion_aio_test_gap(between);
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&j);
+    pion_aio_group_exit();
+    IS(j.got, 7);
+    IS(chan_holds(g_between.c), way & 1);
+    pion_rc_dec(g_between.c);
+  }
+}
+/* Two wait on one thread, and two values come before either has run. The first is told of the first one alone, and takes no
+ * second: whatever became of it meanwhile, it has to see to it that the other one gets its own. */
+static void test_chan_passed_on(int64_t io) {
+  for (int way = 0; way < 8; way++) {
+    int sends = way & 1, how = way / 2;
+    chan *c = CHAN(1);
+    int64_t v;
+    if (sends) IS(__wrap_pion_chan_send(c, 1), 1);
+    fjob j[2] = {{.f = once, .io = io, .in = c, .limit = sends, .a = how % 3, .nth = how == 1 ? PION_AIO_E_CANCELED : 0}, {.f = once, .io = io, .in = c, .limit = sends}};
+    IS(pion_aio_group_enter(io), 0);
+    watch_waits();
+    for (int i = 0; i < 2; i++) { fgo(&j[i]); IS(pion_aio_check(io), 0); }
+    IS(g_waits, 2);
+    for (int i = 0; i < 2; i++) IS(sends ? __wrap_pion_chan_recv(c, &v) : __wrap_pion_chan_send(c, 7), 1);
+    if (how == 1) pion_aio_task_cancel(j[0].id); /* too late for this wait, which has its value: the next one hears of it */
+    pion_aio_group_exit();
+    for (int i = 0; i < 2; i++) IS(j[i].got, 7);
+    IS(chan_holds(c), sends);
+    pion_rc_dec(c);
+  }
+  pion_aio_test_gap(NULL);
+}
+/* The same with one whose time is over while the value lies there for the first one: nobody has to come for it. */
+static struct { chan *c; int done; } g_in_time;
+static void *two_come(void *p) { for (int i = 0; i < 2; i++) IS(__wrap_pion_chan_send(g_in_time.c, 7 + i), 1); return p; }
+static void in_time(int32_t at) {
+  pthread_t t;
+  if (at == 1) g_waits++;
+  if (at != 3 || g_in_time.done++) return;
+  CHECK(!pthread_create(&t, NULL, two_come, NULL) && !pthread_join(t, NULL));
+}
+static void a_moment(fjob *j) { int64_t v; IS(__wrap_pion_chan_recv_timeout(j->in, 1, &v), 1); j->got = v; }
+static void test_chan_in_time(int64_t io) {
+  g_in_time.c = CHAN(2);
+  g_in_time.done = 0;
+  fjob j[2] = {{.f = once, .io = io, .in = g_in_time.c}, {.f = a_moment, .io = io, .in = g_in_time.c}};
+  pion_aio_test_gap(in_time);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 2; i++) { fgo(&j[i]); IS(pion_aio_check(io), 0); }
+  pion_aio_group_exit();
+  pion_aio_test_gap(NULL);
+  for (int i = 0; i < 2; i++) IS(j[i].got, 7 + i);
+  pion_rc_dec(g_in_time.c);
+}
+/* One got a value and computes for long. What comes next is for others: on another thread it does not wait for that one. */
+static _Atomic int g_second;
+static void takes_and_computes(fjob *j) {
+  int64_t v;
+  IS(__wrap_pion_chan_recv(j->in, &v), 1);
+  g_second++;
+  while (g_second < 3) {}
+}
+static void *has_one(void *p) {
+  fjob *of = p, j = {.f = takes_and_computes, .io = of->io, .in = of->in};
+  IS(pion_aio_group_enter(of->io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  return NULL;
+}
+static void test_chan_busy(int64_t io) {
+  chan *c = CHAN(4);
+  fjob of = {.io = io, .in = c};
+  pthread_t t[3];
+  g_second = 0;
+  watch_waits();
+  for (int i = 0; i < 3; i++) CHECK(!pthread_create(&t[i], NULL, has_one, &of));
+  until_waits(3);
+  for (int i = 0; i < 3; i++) IS(__wrap_pion_chan_send(c, i), 1);
+  for (int i = 0; i < 3; i++) CHECK(!pthread_join(t[i], NULL));
+  pion_aio_test_gap(NULL);
+  pion_rc_dec(c);
+}
+/* However many wait, nobody goes past them: a step for each other thread that has some there, at most. */
+static void takes_all(fjob *j) { int64_t v; while (__wrap_pion_chan_recv(j->in, &v) > 0) j->got += v; }
+static void test_chan_many(int64_t io) {
+  enum { MANY = 1000, VALUES = 20000 };
+  static fjob j[MANY];
+  chan *c = CHAN(64);
+  int64_t sum = 0;
+  IS(pion_aio_group_enter(io), 0);
+  watch_waits();
+  for (int i = 0; i < MANY; i++) { j[i] = (fjob){.f = takes_all, .io = io, .in = c}; fgo(&j[i]); }
+  while (g_waits < MANY) IS(pion_aio_check(io), 0);
+  int64_t passed = pion_aio_test_passed();
+  for (int i = 0; i < VALUES; i++) IS(__wrap_pion_chan_send(c, i), 1);
+  passed = pion_aio_test_passed() - passed;
+  __wrap_pion_chan_close(c);
+  pion_aio_group_exit();
+  pion_aio_test_gap(NULL);
+  for (int i = 0; i < MANY; i++) sum += j[i].got;
+  IS(sum, (int64_t)VALUES * (VALUES - 1) / 2);
+  if (passed >= MANY) fprintf(stderr, "%d values went past %lld that wait\n", VALUES, (long long)passed);
+  CHECK(passed < MANY);
+  pion_rc_dec(c);
+}
+/* One `Io` ends while its tasks wait for the same as those of another one. */
+static void test_chan_io_ends(int64_t io) {
+  chan *c = CHAN(1);
+  int64_t other = pion_aio_open(PION_AIO_FIBERS, 8);
+  fjob a = {.f = softly, .io = other, .in = c}, b = {.f = once, .io = io, .in = c}, of = {.io = other, .in = c};
+  pthread_t t;
+  watch_waits();
+  IS(pion_aio_group_enter(other), 0);
+  fgo(&a);
+  while (g_waits < 1) IS(pion_aio_check(other), 0);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&b);
+  while (g_waits < 2) IS(pion_aio_check(io), 0);
+  CHECK(!pthread_create(&t, NULL, shuts, &of));
+  while (!a.got) IS(pion_aio_sleep(io, 1), 0);
+  CHECK(a.got == PION_AIO_E_CLOSED || a.got == PION_AIO_E_CANCELED);
+  IS(__wrap_pion_chan_send(c, 7), 1);
+  pion_aio_group_exit();
+  pion_aio_group_exit();
+  CHECK(!pthread_join(t, NULL));
+  IS(b.got, 7);
+  pion_aio_test_gap(NULL);
+  pion_rc_dec(c);
+}
+/* A cancel and a value at the same moment: the value is with the task or still in the channel, never both and never gone. */
+static void *cancels_eight(void *p) { fjob *j = p; for (int i = 0; i < 8; i++) pion_aio_task_cancel(j[i].id); return NULL; }
+typedef struct { chan *c; int64_t sum; int n; } taker;
+static void *takes_things(void *p) {
+  taker *a = p;
+  for (int64_t v; __wrap_pion_chan_recv(a->c, &v) > 0; a->n++) let_go(v);
+  return NULL;
+}
+static void takes_thing(fjob *j) {
+  int64_t v;
+  j->got = soft(j->io, j->in, 0, &v);
+  if (j->got == 1) let_go(v);
+}
+static void gives_thing(fjob *j) {
+  int64_t v = thing();
+  j->got = soft(j->io, j->in, 1, &v);
+  let_go(v);
+}
+static void test_chan_canceled(int64_t io) {
+  for (int round = 0; round < 60; round++) {
+    int sends = round & 1, got = 0;
+    chan *c = __wrap_pion_chan_new(sends ? 1 : 8, 1);
+    taker a = {.c = c};
+    fjob j[8];
+    pthread_t t, by;
+    IS(pion_aio_group_enter(io), 0);
+    watch_waits();
+    for (int i = 0; i < 8; i++) { j[i] = (fjob){.f = sends ? gives_thing : takes_thing, .io = io, .in = c}; fgo(&j[i]); }
+    while (g_waits < 8 - sends) IS(pion_aio_check(io), 0);
+    pion_aio_test_gap(round & 2 ? dawdle : NULL);
+    CHECK(!pthread_create(&t, NULL, cancels_eight, j));
+    if (sends) CHECK(!pthread_create(&by, NULL, takes_things, &a));
+    else for (int i = 0; i < 8; i++) { int64_t v = thing(); IS(__wrap_pion_chan_send(c, v), 1); let_go(v); }
+    pion_aio_group_exit();
+    CHECK(!pthread_join(t, NULL));
+    __wrap_pion_chan_close(c);
+    if (sends) CHECK(!pthread_join(by, NULL));
+    for (int i = 0; i < 8; i++) {
+      CHECK(j[i].got == 1 || j[i].got == PION_AIO_E_CANCELED);
+      got += j[i].got == 1;
+    }
+    if (!sends) takes_things(&a);
+    IS(sends ? a.n : a.n + got, sends ? got : 8);
+    IS(g_things, 0);
+    pion_rc_dec(c);
+  }
+  pion_aio_test_gap(NULL);
+}
+/* Two that wake each other go ahead of the rest, but not for ever; and so does one that never has to wait. */
+static _Atomic int g_enough;
+static void comes(fjob *j) { j->got = g_came++; }
+static void bounces(fjob *j) {
+  for (int64_t v; __wrap_pion_chan_recv(j->in, &v) > 0;) if (!__wrap_pion_chan_send(j->out, v)) return;
+}
+static void to_itself(fjob *j) {
+  int64_t v = 1;
+  while (!g_enough) { IS(soft(j->io, j->in, 1, &v), 1); IS(soft(j->io, j->in, 0, &v), 1); }
+}
+static void test_chan_turns(int64_t io) {
+  chan *a = CHAN(1), *b = CHAN(1), *own = CHAN(0);
+  fjob j[3] = {{.f = bounces, .io = io, .in = a, .out = b}, {.f = bounces, .io = io, .in = b, .out = a}, {.f = to_itself, .io = io, .in = own}};
+  g_enough = 0;
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 2; i++) fgo(&j[i]);
+  IS(__wrap_pion_chan_send(a, 1), 1);
+  for (int i = 0; i < 20; i++) IS(pion_aio_check(io), 0);
+  __wrap_pion_chan_close(a);
+  __wrap_pion_chan_close(b);
+  fgo(&j[2]);
+  for (int i = 0; i < 20; i++) IS(pion_aio_check(io), 0);
+  g_enough = 1;
+  pion_aio_group_exit();
+  /* One that is woken goes on before those that have not begun. */
+  chan *c = CHAN(1);
+  fjob first = {.f = in_crowd, .io = io, .in = c}, k[10];
+  g_came = 0;
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&first);
+  IS(pion_aio_check(io), 0);
+  for (int i = 0; i < 10; i++) { k[i] = (fjob){.f = comes, .io = io}; fgo(&k[i]); }
+  IS(__wrap_pion_chan_send(c, 1), 1);
+  pion_aio_group_exit();
+  IS(first.got, 0);
+  pion_rc_dec(a);
+  pion_rc_dec(b);
+  pion_rc_dec(own);
+  pion_rc_dec(c);
+}
+#ifdef __linux__
+/* A channel that one thread has for itself, and another one comes: right before the first says that it is at it, which it then
+ * must not be without the lock, and while it is, when the other one has to wait. */
+static struct { chan *c; int at, waited, alone; pthread_t by; } g_owned;
+static void *comes_too(void *p) { IS(__wrap_pion_chan_send(g_owned.c, 2), 1); return p; }
+static _Atomic int g_other_waits;
+static void owned(int32_t at) {
+  if (at == 7) g_other_waits = 1;
+  if (at == 8) g_owned.alone++;
+  if (at != g_owned.at) return;
+  g_owned.at = 0;
+  CHECK(!pthread_create(&g_owned.by, NULL, comes_too, NULL));
+  if (at == 6) CHECK(!pthread_join(g_owned.by, NULL));
+  else while (!g_other_waits) sched_yield();
+}
+static void has_it(fjob *j) {
+  int64_t v, sum = 0;
+  IS(__wrap_pion_chan_send(j->in, 1), 1); /* from here on it is this thread's */
+  g_owned.alone = 0;
+  g_owned.at = (int)j->a;
+  pion_aio_test_gap(owned);
+  IS(__wrap_pion_chan_try_send(j->in, 4), 1);
+  int alone = g_owned.alone;
+  if (j->a == 8) CHECK(!pthread_join(g_owned.by, NULL));
+  for (int i = 0; i < 3; i++) { IS(__wrap_pion_chan_recv(j->in, &v), 1); sum += v; }
+  pion_aio_test_gap(NULL);
+  IS(sum, 7);
+  IS(alone, j->a == 8);
+  IS(g_owned.alone, alone); /* and never again */
+  j->got = 1;
+}
+static void test_chan_owned(int64_t io) {
+  for (int at = 6; at <= 8; at += 2) {
+    g_other_waits = 0;
+    g_owned.c = CHAN(8);
+    fjob j = {.f = has_it, .io = io, .in = g_owned.c, .a = at};
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&j);
+    pion_aio_group_exit();
+    IS(j.got, 1);
+    pion_rc_dec(g_owned.c);
+  }
+}
+#endif
+/* A thread to which little comes from others does not stay awake for it. */
+int32_t pion_aio_test_looked(void);
+static void *takes_rare(void *p) {
+  fjob *of = p, j = {.f = takes_all, .io = of->io, .in = of->in};
+  if (!of->a) { takes_all(of); return NULL; }
+  IS(pion_aio_group_enter(of->io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  return NULL;
+}
+static void test_chan_rare(int64_t io) {
+  enum { RARE = 200 };
+  for (int tasks = 0; tasks < 2; tasks++) { /* a thread without tasks never looks on */
+    chan *c = CHAN(1);
+    fjob of = {.io = io, .in = c, .a = tasks};
+    pthread_t t;
+    int32_t looked = pion_aio_test_looked();
+    watch_waits();
+    CHECK(!pthread_create(&t, NULL, takes_rare, &of));
+    for (int i = 0; i < RARE; i++) {
+      until_waits(i + 1); /* the last one has been taken */
+      until_parks(i + 1); /* and it sleeps, or is about to */
+      IS(__wrap_pion_chan_send(c, 1), 1);
+    }
+    __wrap_pion_chan_close(c);
+    CHECK(!pthread_join(t, NULL));
+    looked = pion_aio_test_looked() - looked;
+    if (looked > 12) fprintf(stderr, "looked on %d times in vain\n", looked);
+    CHECK(tasks ? looked > 0 && looked <= 12 : !looked);
+    pion_rc_dec(c);
+  }
+  pion_aio_test_gap(NULL);
+}
+static void test_chan_alone(void) {
+  RUN(test_chan_order());
+  RUN(test_chan_objects());
+  RUN(test_chan_drain());
+  RUN(test_chan_stack_gone());
+  RUN(test_chan_idle());
+  RUN(test_chan_foreign());
+  pion_aio_test_gap(NULL);
+}
+static void test_chan(int64_t io) {
+  RUN(test_chan_between(io));
+  RUN(test_chan_passed_on(io));
+  RUN(test_chan_in_time(io));
+  RUN(test_chan_busy(io));
+  RUN(test_chan_many(io));
+  RUN(test_chan_io_ends(io));
+  RUN(test_chan_canceled(io));
+  RUN(test_chan_turns(io));
+  RUN(test_chan_rare(io));
+#ifdef __linux__
+  RUN(test_chan_owned(io));
+#endif
+}

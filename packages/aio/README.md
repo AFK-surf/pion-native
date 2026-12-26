@@ -462,25 +462,25 @@ Processor time for 4 KB of a file, µs (ext4, through the page cache):
 
 | | Cores | Linux | `Fibers` | `zio` |
 | --- | --- | --- | --- | --- |
-| Read, in memory, one at a time | 1 | 7.0 | **1.2** | 1.7 |
-| Read, in memory, one at a time | 1 | 6.8 | 3.0 | **2.2** |
-| Read, in memory, 32 at a time | 1 | 7.0 | 1.1 | **1.0** |
-| Read, in memory, 32 at a time | 1 | 6.8 | 2.7 | **1.3** |
-| Write, one at a time | 1 | 7.0 | **5.2** | 11.8 |
-| Write, one at a time | 1 | 6.8 | **2.0** | 9.9 |
-| Write, 32 at a time | 1 | 7.0 | **5.3** | 5.7 |
-| Write, 32 at a time | 1 | 6.8 | **2.1** | 3.2 |
-| Read, in memory, one at a time | 2 | 7.0 | **1.2** | 1.7 |
-| Read, in memory, one at a time | 2 | 6.8 | 3.0 | **2.2** |
-| Read, in memory, 32 at a time | 2 | 7.0 | 1.6 | **1.3** |
-| Read, in memory, 32 at a time | 2 | 6.8 | 4.6 | **1.6** |
-| Write, one at a time | 2 | 7.0 | **5.4** | 27.1 |
-| Write, one at a time | 2 | 6.8 | **2.0** | 29.3 |
-| Write, 32 at a time | 2 | 7.0 | **10.1** | 12.0 |
-| Write, 32 at a time | 2 | 6.8 | **3.0** | 4.8 |
+| Read, in memory, one at a time | 1 | 7.0 | **1.2** | 1.9 |
+| Read, in memory, one at a time | 1 | 6.8 | **1.6** | 2.2 |
+| Read, in memory, 32 at a time | 1 | 7.0 | 1.1 | 1.1 |
+| Read, in memory, 32 at a time | 1 | 6.8 | 1.3 | 1.3 |
+| Write, one at a time | 1 | 7.0 | **4.3** | 12.3 |
+| Write, one at a time | 1 | 6.8 | **2.1** | 10.2 |
+| Write, 32 at a time | 1 | 7.0 | **4.6** | 5.4 |
+| Write, 32 at a time | 1 | 6.8 | **2.2** | 3.4 |
+| Read, in memory, one at a time | 2 | 7.0 | **1.2** | 1.9 |
+| Read, in memory, one at a time | 2 | 6.8 | **1.6** | 2.2 |
+| Read, in memory, 32 at a time | 2 | 7.0 | 1.6 | **1.5** |
+| Read, in memory, 32 at a time | 2 | 6.8 | 1.9 | **1.7** |
+| Write, one at a time | 2 | 7.0 | **4.3** | 31.4 |
+| Write, one at a time | 2 | 6.8 | **2.0** | 29.0 |
+| Write, 32 at a time | 2 | 7.0 | **8.9** | 12.0 |
+| Write, 32 at a time | 2 | 6.8 | **3.0** | 4.9 |
 
-The slow reads on 6.8 come from the processor most of those machines had, an AMD EPYC 7763: it copies two to three times slower to a place
-16 bytes behind the start of a page, which is just where a large block of Pion's begins. Other processors show no such gap.
+Built with a Pion from before 26 December 2026, a small read takes two to three times as long on an AMD EPYC 7763: large blocks of memory then began
+16 bytes behind the start of a page, and this processor is slow to copy to just that place.
 
 **Where the lead of `zio` with 5000 clients on one core comes from.** The queue at its hand holds 256 tasks. The rest wait in a shared one, from which
 a busy core takes 3 at a time. So it serves the same few clients again and again: fast, since what they need is still in the processor's

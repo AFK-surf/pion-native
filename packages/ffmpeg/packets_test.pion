@@ -1,0 +1,243 @@
+test "inspect: stream details, programs, packets and frames" {
+  let dir = tmp_dir()
+  let mp4 = dir + "/insp.mp4"
+  make_b_frames(mp4)
+
+  // Extended StreamInfo: profile/level (never -99), colour tags, empty programs on MP4.
+  let info = ok_or_panic(probe(mp4), "probe")
+  expect(info.programs.length() == 0, "mp4 has no programs")
+  expect(info.streams.length() == 2, "video and audio")
+  match info.streams[0].level {
+    Some(lvl) => expect(lvl >= 0, "level never negative")
+    None => ()
+  }
+  expect(info.streams[1].profile.length() > 0, "aac profile")
+
+  // MPEG-TS programs table from memory.
+  let ts = ts_film()
+  let pr_ts = ok_or_panic(PacketReader::open(Source::Data(ts)), "open ts packets")
+  let ts_info = ok_or_panic(pr_ts.info(), "ts info")
+  expect(ts_info.programs.length() >= 1, "mpegts has a program")
+  expect(ts_info.programs[0].streams.length() >= 1, "program lists streams")
+  ok_or_panic(pr_ts.close(), "close ts")
+
+  // PacketReader: clock_us matches Reader::clock_us, B-frame end_us does not drop earlier-PTS B-frames.
+  let r = ok_or_panic(Reader::open(mp4, ReadOptions::{ ..read_options(), video: false, audio: false }), "open reader")
+  let r_clk = ok_or_panic(r.clock_us(), "reader clock")
+  ok_or_panic(r.close(), "close reader")
+
+  let pr = ok_or_panic(PacketReader::open(Source::File(mp4), stream=Some(0), end_us=Some(400000L)), "open packets")
+  expect(ok_or_panic(pr.clock_us(), "packet clock") == r_clk, "clock matches")
+  let mut pcount = 0
+  let mut pkeys = 0
+  let mut open = true
+  while open {
+    match ok_or_panic(pr.next(), "next packet") {
+      Some(p) => {
+        expect(p.stream == 0 && p.kind == StreamKind::Video && p.size > 0L, "video packet")
+        match p.pts_us {
+          Some(t) => expect(t < 400000L, "before end_us")
+          None => ()
+        }
+        if p.keyframe {
+          pkeys = pkeys + 1
+        }
+        pcount = pcount + 1
+      }
+      None => {
+        open = false
+      }
+    }
+  }
+  expect(pcount == 10 && pkeys == 1, "10 packets in first 400ms")
+  expect(ok_or_panic(pr.packets_read(), "packets_read") >= 10L, "packets_read tracked")
+  ok_or_panic(pr.close(), "close pr")
+  expect_err(pr.next(), FfmpegError::BadHandle, "next after close")
+
+  // FrameReader: threads option, I/P/B picture types, start_us filters frames after keyframe seek.
+  let fr = ok_or_panic(
+    FrameReader::open(Source::File(mp4), stream=Some(0), start_us=Some(700000L), end_us=Some(1000000L), threads=2),
+    "open frames",
+  )
+  expect(ok_or_panic(fr.clock_us(), "frame clock") == r_clk, "frame clock matches")
+  let mut fcount = 0
+  let mut saw_b = false
+  let mut fopen = true
+  while fopen {
+    match ok_or_panic(fr.next(), "next frame") {
+      Some(f) => {
+        expect(f.stream == 0 && f.kind == StreamKind::Video && f.width == W && f.height == H, "video frame")
+        expect(f.format == "yuv420p", "pixel format")
+        match f.best_effort_pts_us {
+          Some(t) => expect(t >= 700000L && t < 1000000L, "frame in [start_us, end_us)")
+          None => ()
+        }
+        if f.pict_type == PictureType::B {
+          saw_b = true
+        }
+        fcount = fcount + 1
+      }
+      None => {
+        fopen = false
+      }
+    }
+  }
+  expect(fcount == 7 && saw_b, "7 frames in [700ms, 1000ms) including B-frames")
+  expect(ok_or_panic(fr.frames_read(), "frames_read") == 7L, "frames_read matches")
+  ok_or_panic(fr.close(), "close fr")
+  expect_err(fr.next(), FfmpegError::BadHandle, "frame next after close")
+
+  // Bad arguments.
+  expect_err(
+    PacketReader::open(Source::File(mp4), start_us=Some(500000L), end_us=Some(500000L)),
+    FfmpegError::BadArg,
+    "empty range",
+  )
+  expect_err(PacketReader::open(Source::File(mp4), stream=Some(99)), FfmpegError::NoStream, "missing stream")
+
+  // Raw packet bytes, codec_data, ownership across next/close, and FrameReader side_data.
+  let prd = ok_or_panic(PacketReader::open(Source::File(mp4), stream=Some(0), data=true), "open packets with data")
+  let aac_ed = ok_or_panic(prd.codec_data(1), "aac codec_data")
+  expect(aac_ed.length() >= 2, "aac extradata present")
+  expect_err(prd.codec_data(99), FfmpegError::NoStream, "codec_data missing stream")
+  let first = match ok_or_panic(prd.next(), "first packet with data") {
+    Some(p) => p
+    None => panic("expected first packet")
+  }
+  expect(first.data.length() == first.size.to_int() && first.data.length() > 0, "packet data matches size")
+  let saved_b0 = first.data[0]
+  let saved_len = first.data.length()
+  let _ = ok_or_panic(prd.next(), "second packet")
+  ok_or_panic(prd.close(), "close prd")
+  // Owned copy stays valid after reading more packets and closing the reader.
+  expect(first.data.length() == saved_len && first.data[0] == saved_b0, "owned packet bytes survive close")
+
+  // Default data=false returns empty data without copying.
+  let pr0 = ok_or_panic(PacketReader::open(Source::File(mp4), stream=Some(0)), "open packets without data")
+  match ok_or_panic(pr0.next(), "pkt without data") {
+    Some(p) => expect(p.data.length() == 0 && p.side_data.length() == 0, "data=false keeps bytes empty")
+    None => panic("expected packet")
+  }
+  ok_or_panic(pr0.close(), "close pr0")
+
+  // Annex B H.264 extraction from MP4 using codec_data (avcC) + PacketReader(data=true).
+  if has_encoder("libx264") {
+    let h264_mp4 = dir + "/annexb_in.mp4"
+    let vc = VideoConfig::{ ..video_config(W, H, 25), encoder: "libx264", options: [("preset", "ultrafast"), ("g", "10")] }
+    let w = ok_or_panic(Writer::create(h264_mp4, Some(vc), None), "open h264 writer")
+    let rgba = Bytes::new(W * H * 4)
+    for _ in 0..<12 {
+      let _ = ok_or_panic(w.write_video(rgba), "write h264 frame")
+    }
+    ok_or_panic(w.finish(), "finish h264")
+    ok_or_panic(w.close(), "close h264")
+
+    let hp = ok_or_panic(PacketReader::open(Source::File(h264_mp4), stream=Some(0), data=true), "open h264 packets")
+    let avcc = ok_or_panic(hp.codec_data(0), "avcC extradata")
+    expect(avcc.length() > 7 && avcc[0].to_int() == 1, "valid avcC header")
+    let nal_len_size = (avcc[4].to_int() & 3) + 1
+    let out : Array[Byte] = []
+    let push_sc = fn(dst : Array[Byte]) -> Unit {
+      dst.push(0.to_byte())
+      dst.push(0.to_byte())
+      dst.push(0.to_byte())
+      dst.push(1.to_byte())
+    }
+    // Extract SPS & PPS from avcC.
+    let mut off = 6
+    let num_sps = avcc[5].to_int() & 0x1F
+    for _ in 0..<num_sps {
+      let n = (avcc[off].to_int() << 8) | avcc[off + 1].to_int()
+      off = off + 2
+      push_sc(out)
+      for k in 0..<n {
+        out.push(avcc[off + k])
+      }
+      off = off + n
+    }
+    let num_pps = avcc[off].to_int()
+    off = off + 1
+    for _ in 0..<num_pps {
+      let n = (avcc[off].to_int() << 8) | avcc[off + 1].to_int()
+      off = off + 2
+      push_sc(out)
+      for k in 0..<n {
+        out.push(avcc[off + k])
+      }
+      off = off + n
+    }
+    let mut pkts = 0
+    while true {
+      match ok_or_panic(hp.next(), "next h264 pkt") {
+        Some(p) => {
+          pkts = pkts + 1
+          let mut j = 0
+          let plen = p.data.length()
+          while j + nal_len_size <= plen {
+            let mut n = 0
+            for b in 0..<nal_len_size {
+              n = (n << 8) | p.data[j + b].to_int()
+            }
+            j = j + nal_len_size
+            push_sc(out)
+            for k in 0..<n {
+              out.push(p.data[j + k])
+            }
+            j = j + n
+          }
+        }
+        None => break
+      }
+    }
+    ok_or_panic(hp.close(), "close hp")
+    expect(pkts == 12, "12 h264 packets")
+
+    let raw_bytes = Bytes::new(out.length())
+    for i in 0..<out.length() {
+      raw_bytes[i] = out[i]
+    }
+    let fr_raw = ok_or_panic(FrameReader::open(Source::Data(raw_bytes), side_data=true), "decode annexb")
+    let mut dec_frames = 0
+    while true {
+      match ok_or_panic(fr_raw.next(), "next annexb frame") {
+        Some(f) => {
+          expect(f.width == W && f.height == H, "decoded annexb size")
+          dec_frames = dec_frames + 1
+        }
+        None => break
+      }
+    }
+    ok_or_panic(fr_raw.close(), "close fr_raw")
+    expect(dec_frames == 12, "all 12 annexb frames decoded")
+    clean(dir, ["annexb_in.mp4"])
+  }
+
+  // Per-frame FrameInfo.light and side_data on a 1-frame HEVC HDR10 bitstream (CLL 1600/400 + MDCV).
+  let hdr_raw : Array[Int] = [
+    0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00,
+    0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x95, 0x98, 0x09, 0x00, 0x00, 0x00, 0x01,
+    0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+    0x00, 0x1e, 0xa0, 0x88, 0x44, 0xd9, 0x65, 0x66, 0xab, 0xca, 0xf0, 0x16, 0x80, 0x80, 0x00, 0x00,
+    0x03, 0x00, 0x80, 0x00, 0x00, 0x0c, 0x84, 0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc1, 0x73, 0xd0,
+    0x89, 0x00, 0x00, 0x01, 0x4e, 0x01, 0x90, 0x04, 0x06, 0x40, 0x01, 0x90, 0x80, 0x00, 0x00, 0x01,
+    0x4e, 0x01, 0x89, 0x18, 0x33, 0xc2, 0x86, 0xc4, 0x1d, 0x4c, 0x0b, 0xb8, 0x84, 0xd0, 0x3e, 0x80,
+    0x3d, 0x13, 0x40, 0x42, 0x02, 0x62, 0x5a, 0x00, 0x00, 0x03, 0x00, 0x00, 0x32, 0x80, 0x00, 0x00,
+    0x01, 0x28, 0x01, 0xaf, 0x1d, 0x80, 0xee, 0x23, 0x8f, 0xff, 0x5e, 0x8f,
+  ]
+  let hdr_bytes = Bytes::new(hdr_raw.length())
+  for i in 0..<hdr_raw.length() {
+    hdr_bytes[i] = hdr_raw[i].to_byte()
+  }
+  let fr_hdr = ok_or_panic(FrameReader::open(Source::Data(hdr_bytes), side_data=true), "open hdr frames")
+  match ok_or_panic(fr_hdr.next(), "next hdr frame") {
+    Some(f) => {
+      let l = lit(f.light)
+      expect(l.brightest == 1600 && l.brightest_average == 400, "frame HDR light")
+      expect(f.side_data.length() >= 2, "frame HDR side_data")
+    }
+    None => panic("expected HDR frame")
+  }
+  ok_or_panic(fr_hdr.close(), "close fr_hdr")
+
+  clean(dir, ["insp.mp4"])
+}

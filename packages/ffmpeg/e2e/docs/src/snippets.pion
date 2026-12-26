@@ -388,3 +388,25 @@ pub fn marked(world : World, bytes : Bytes) -> Result[Unit, ffmpeg::FfmpegError]
   }
   Ok(())
 }
+
+/// Packets and frames.
+pub fn packets_and_frames() -> Result[Unit, ffmpeg::FfmpegError] {
+  let pr = ffmpeg::PacketReader::open(ffmpeg::Source::File("in.mp4"), stream=Some(0), start_us=Some(1000000L), end_us=Some(5000000L))?
+  while true {
+    match pr.next()? {
+      Some(pkt) => { let _ = (pkt.pts_us, pkt.dts_us, pkt.size, pkt.keyframe, pkt.discard) }
+      None => break
+    }
+  }
+  pr.close()?
+
+  let fr = ffmpeg::FrameReader::open(ffmpeg::Source::File("in.mp4"), stream=Some(0), start_us=Some(1000000L), end_us=Some(5000000L), threads=0)?
+  while true {
+    match fr.next()? {
+      Some(frm) => { let _ = (frm.best_effort_pts_us, frm.pict_type, frm.format, frm.light, frm.interlaced, frm.top_field_first) }
+      None => break
+    }
+  }
+  fr.close()?
+  Ok(())
+}

@@ -52,11 +52,11 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 | Send a film on in another container while it is being copied | [`Remuxer::create_outlet`](#output-while-it-is-made-outlet-writeropen_outlet) |
 | Read a file from the network | Its address is your own: `Reader::open_url`. It came from other people: `Feed`, for which the program fetches the data |
 | Read what is no local file for another reason | `Feed` (the size is known, any part can be asked for) or `Parts` (from the first byte to the last): the program fetches the data |
+| Inspect each packet (with optional raw bytes and side data) and each decoded frame | [`PacketReader` and `FrameReader`](#packets-and-frames) |
 
 **Not there yet** (what is marked "in work" is being written):
 
 - Playing: sound on a loudspeaker, pictures on a screen (in work)
-- Information on each packet and each frame (in work)
 - Pictures that stay in the graphics card's memory from decoding through scaling to encoding
 - Tracks of other data: positions and sensors of cameras (`gpmd` of GoPro), KLV. They are neither read nor copied
 
@@ -747,6 +747,38 @@ match outlet.next()? {
 - Tags, `dispositions` and `attachments` go in as into a file; attachments are part of the `Header`, so everybody who comes gets them.
 - **Copies too**: `Remuxer::create_outlet` for files, `Remuxer::open_url` with `CopyTo::Outlet` for an address. All of the above holds for them, with `step` as the call that waits and is refused, and `close` before `done` as what breaks the outlet. `Outlet::close` also ends a `step` that waits for the server, at once and with `Other(OUTLET_CLOSED)`: a viewer who leaves keeps no thread until `timeout_ms`. A copy cannot choose where keyframes lie, so a fragment of MP4 is as long as the film has it; `options=[("movflags", "+frag_every_frame")]` gives each picture at once.
 - Not in the browser.
+
+## Packets and frames
+
+`PacketReader` and `FrameReader` stream per-packet and per-frame metadata one item at a time in constant memory (without copying RGBA or PCM buffers), for files of any length. `StreamInfo` also carries `profile` (empty when unset), `level` (`None` when unset, never `-99`), and `color_primaries` / `color_transfer` / `color_space` / `color_range` (empty when unspecified); `MediaInfo.programs` lists MPEG-TS programs and their streams.
+
+```pion
+let pr = ffmpeg::PacketReader::open(ffmpeg::Source::File("in.mp4"), stream=Some(0), start_us=Some(1000000L), end_us=Some(5000000L))?
+while true {
+  match pr.next()? {
+    Some(pkt) => { let _ = (pkt.pts_us, pkt.dts_us, pkt.size, pkt.keyframe, pkt.discard) }
+    None => break
+  }
+}
+pr.close()?
+
+let fr = ffmpeg::FrameReader::open(ffmpeg::Source::File("in.mp4"), stream=Some(0), start_us=Some(1000000L), end_us=Some(5000000L), threads=0)?
+while true {
+  match fr.next()? {
+    Some(frm) => { let _ = (frm.best_effort_pts_us, frm.pict_type, frm.format, frm.light, frm.interlaced, frm.top_field_first) }
+    None => break
+  }
+}
+fr.close()?
+```
+
+- **Raw packet bytes and codec headers**: pass `data=true` to `PacketReader::open` to receive an owned copy of each packet's compressed bytes in `PacketInfo.data` and its packet side data in `PacketInfo.side_data` (both are fetched under the same handle lock as the metadata, so concurrent callers never mix fields from different packets, and the returned `Bytes` stay valid after reading further packets or calling `close`). `PacketReader::codec_data(stream)` returns the stream's codec extradata (`avcC`, `hvcC`, AAC `AudioSpecificConfig`, and so on) separately so large font attachments are not loaded into `StreamInfo`. Together they are enough to write a custom muxer or extract an Annex B H.264/HEVC elementary stream.
+- **Per-frame HDR light and side data**: `FrameInfo.light` carries per-frame `Light` (`ContentLightLevel` and `MasteringDisplayMetadata`) parsed into portable values. Pass `side_data=true` to `FrameReader::open` to also receive raw `(name, bytes)` entries named by `av_frame_side_data_name` (and `av_packet_side_data_name` on packets). Byte-stream side data such as ATSC A53 closed captions (`ATSC A53 Part 4 Closed Captions`), `H.26[45] User Data Unregistered SEI message`, and `ICC profile` can be parsed directly; structured entries (such as `Mastering display metadata`, `Content light level metadata`, `Motion vectors`, `AVDynamicHDRPlus`) are raw FFmpeg C structs whose layout depends on CPU architecture and FFmpeg version—prefer `FrameInfo.light` where a typed field exists.
+- **Clock and errors**: both readers expose `clock_us()` (same origin as `Reader::clock_us`, so `pts_us + clock_us()` matches `ffprobe`'s `pts_time`) and `packets_read()`. With multi-threaded decoding (`threads != 1`), `FrameReader::packets_read()` is approximate because the decoder may buffer several packets ahead of the frame that failed, and mid-stream picture corruption may be delivered with `FrameInfo.corrupt = true` rather than returning an error (check `FrameInfo.corrupt` or pass `threads=1` for strict decode errors; note that a partially damaged first H.264 frame may also be reported as `corrupt = true` even with `threads=1`, and on FFmpeg 5.1 multi-threaded decoding may omit `corrupt`). When a stream ends in a decode or truncation error, frames already decoded before the error are delivered first and the error follows.
+- **Truncation detection**: truncated MP4/MOV/M4A (including `faststart` files cut inside `mdat`, with or without a time range), truncated fragmented MP4/FLV when index or container metadata reveals the cut, and truncated Matroska/WebM files with a known `Segment` size return `INPUT_CUT` (`FfmpegError::Other(INPUT_CUT)`) at EOF instead of succeeding silently. Streaming formats without an authoritative container length—MPEG-TS, MP3, ADTS AAC, FLAC, OGG, WAV, raw bitstreams, and live/piped Matroska with unknown `Segment` size—cannot be distinguished from a normal short stream by `PacketReader` alone (though WAV marks a partial final packet with `corrupt=true`, and `FrameReader` catches truncated bitstreams during decoding).
+- **`start_us`**: `PacketReader` seeks to the nearest keyframe at or before `start_us` and yields packets from that keyframe on (so they can be fed straight to a decoder; when reading all streams and audio starts earlier than the first video keyframe, audio before that keyframe is skipped, matching `ffmpeg -ss`). `FrameReader` decodes from the same keyframe (ignoring undecodable open-GOP leading frames before the first valid picture; on intra-refresh streams starting mid-file, frames before recovery completes are not available) and yields only frames at or after `start_us`. Streams without timestamps (such as raw H.264) return `BadArg` when `start_us` or `end_us` is given. Unlike `ffprobe -read_intervals`, which may start mid-GOP or stop on the first packet past the end, both readers start from a decodable keyframe and check `end_us` per stream by DTS.
+- **`end_us`**: tracked per stream by `dts_us >= end_us`, so B-frames whose PTS precedes `end_us` behind a higher-PTS reference frame, and tracks interleaved far apart in file order, are not cut off. Once a stream passes `end_us`, its later packets are skipped; reading stops once all streams finish, or for sparse tracks (such as subtitles, including when selected alone with `stream=Some(..)`) once another stream is 10 s past `end_us` (`INSPECT_SPARSE_SLACK_US`).
+- **Undated packets and `ffprobe` differences**: when a time range is given on a dated stream, occasional packets without PTS or DTS follow the inclusion state of the previous dated packet on the same stream. Embedded cover art (`attached_pic`) is skipped by `FrameReader`; audio frames without a container duration have their duration derived from `samples / sample_rate`. Late-appearing streams in FLV or MPEG-TS are tracked dynamically as they appear.
 
 ## Safety
 

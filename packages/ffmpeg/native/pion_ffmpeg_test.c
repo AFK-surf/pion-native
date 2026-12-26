@@ -8269,6 +8269,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_subs_test.h"
 #include "pion_ffmpeg_outlet_test.h"
 #include "pion_ffmpeg_streams_test.h"
+#include "pion_ffmpeg_packets_test.h"
 
 static void test_encoders(void) {
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
@@ -8566,6 +8567,12 @@ static const test_t TESTS[] = {
     {test_attachments, "attachments", ONE_THREAD},
     {test_timecode, "timecode", ONE_THREAD},
     {test_streams_outlet, "streams outlet", ONE_THREAD},
+    {test_inspect_stream_and_programs, "inspect stream and programs", 0},
+    {test_inspect_packets_and_frames, "inspect packets and frames", 0},
+    {test_inspect_wide_and_sparse, "inspect wide and sparse", 0},
+    {test_inspect_corrupt_and_long, "inspect corrupt and long", 0},
+    {test_inspect_race, "inspect race", 0},
+    {test_inspect_regressions_and_data, "inspect regressions and data", 0},
 };
 
 // `pion_ffmpeg_test 2/3` runs the second of three parts, which can run side by side.
@@ -8597,7 +8604,10 @@ int main(int argc, char **argv) {
                                        "about.mp4", "about.mkv",
                                        "about.mov", "about.m4a", "about.flac", "copied.mkv", "copied.mp4", "copied.m4a",
                                        "copied.flac", "c.srt", "c.vtt", "c.ass", "c.mkv", "c.mp4", "c.webm", "c.mov", "step.mkv",
-                                       "step.mp4", "pgs.mkv", "pic.mkv", "pic.sup", "pic.ts", "pic.sub", "pic.idx"};
+                                       "step.mp4", "pgs.mkv", "pic.mkv", "pic.sup", "pic.ts", "pic.sub", "pic.idx",
+                                       "insp_b.mp4", "insp_b_corrupt.mp4", "insp_b_race.mp4", "insp_b_reg.mp4",
+                                       "insp_hdr.mkv", "insp_il.ts", "insp_skew.mkv", "insp_skew_corrupt.mkv",
+                                       "insp_bad.mp4", "insp_1h.mkv", "insp_disc.mp4"};
     char path[512];
     for (size_t i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
         unlink(at(path, made[i]));

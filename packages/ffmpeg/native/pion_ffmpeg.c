@@ -220,14 +220,16 @@ static uint64_t a_fetch_sub64(volatile uint64_t *p, uint64_t v) {
 #define PION_FFMPEG_ST_INFLIGHT  ((uint64_t)0xFFFFu)
 #define PION_FFMPEG_ST_GEN_SHIFT 17
 
-#define PION_FFMPEG_SLOT_READER 1u
-#define PION_FFMPEG_SLOT_WRITER 2u
-#define PION_FFMPEG_SLOT_FILTER 3u
-#define PION_FFMPEG_SLOT_REMUX  4u
-#define PION_FFMPEG_SLOT_FEED   5u
-#define PION_FFMPEG_SLOT_BELL   6u
-#define PION_FFMPEG_SLOT_PARTS  7u
-#define PION_FFMPEG_SLOT_CANCEL 10u
+#define PION_FFMPEG_SLOT_READER  1u
+#define PION_FFMPEG_SLOT_WRITER  2u
+#define PION_FFMPEG_SLOT_FILTER  3u
+#define PION_FFMPEG_SLOT_REMUX   4u
+#define PION_FFMPEG_SLOT_FEED    5u
+#define PION_FFMPEG_SLOT_BELL    6u
+#define PION_FFMPEG_SLOT_PARTS   7u
+// 8u: packages/ffmpeg/web
+#define PION_FFMPEG_SLOT_INSPECT 9u
+#define PION_FFMPEG_SLOT_CANCEL  10u
 
 typedef struct pion_ffmpeg_slot {
     volatile uint64_t state;      // generation << 17 | closing << 16 | inflight
@@ -2894,11 +2896,13 @@ static int32_t reader_choose(reader_t *r, const int64_t *cfg) {
     if (st != 0) {
         return st;
     }
-    if ((want_video || want_audio) && r->video.index < 0 && r->audio[0].index < 0) {
-        return PION_FFMPEG_E_NO_STREAM;
-    }
-    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
-        r->fmt->streams[i]->discard = decoder_of(r, (int)i) == NULL ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
+    if (want_video || want_audio) {
+        if (r->video.index < 0 && r->audio[0].index < 0) {
+            return PION_FFMPEG_E_NO_STREAM;
+        }
+        for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+            r->fmt->streams[i]->discard = decoder_of(r, (int)i) == NULL ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
+        }
     }
     return 0;
 }
@@ -3256,6 +3260,16 @@ int32_t pion_ffmpeg_reader_clock(int64_t h, int64_t *start_us) {
     return 0;
 }
 
+static int32_t reader_info_of(const reader_t *r, int64_t *info, char *format) {
+    info[0] = r->fmt->duration > 0 ? r->fmt->duration : PION_FFMPEG_UNKNOWN;
+    info[1] = r->fmt->bit_rate > 0 ? r->fmt->bit_rate : 0;
+    info[2] = r->video.index;
+    info[3] = r->audio[0].index;
+    // Devices that FFmpeg does not read have no format of its own.
+    av_strlcpy(format, r->fmt->iformat != NULL ? r->fmt->iformat->name : r->capture->grabs[0].format, PION_FFMPEG_NAME_CAP);
+    return (int32_t)r->fmt->nb_streams;
+}
+
 int32_t pion_ffmpeg_reader_info(int64_t h, int64_t *info, char *format) {
     if (info == NULL || format == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
@@ -3264,14 +3278,7 @@ int32_t pion_ffmpeg_reader_info(int64_t h, int64_t *info, char *format) {
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
-    const reader_t *r = s->obj;
-    info[0] = r->fmt->duration > 0 ? r->fmt->duration : PION_FFMPEG_UNKNOWN;
-    info[1] = r->fmt->bit_rate > 0 ? r->fmt->bit_rate : 0;
-    info[2] = r->video.index;
-    info[3] = r->audio[0].index;
-    // Devices that FFmpeg does not read have no format of its own.
-    av_strlcpy(format, r->fmt->iformat != NULL ? r->fmt->iformat->name : r->capture->grabs[0].format, PION_FFMPEG_NAME_CAP);
-    int32_t n = (int32_t)r->fmt->nb_streams;
+    int32_t n = reader_info_of(s->obj, info, format);
     release(s);
     return n;
 }
@@ -3422,15 +3429,7 @@ static int shown_as(reader_t *r, AVStream *st, AVFrame *f, int64_t *w, int64_t *
     return done;
 }
 
-int32_t pion_ffmpeg_reader_light(int64_t h, int32_t index, int64_t *light) {
-    if (light == NULL) {
-        return PION_FFMPEG_E_BAD_ARG;
-    }
-    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
-    if (s == NULL) {
-        return PION_FFMPEG_E_BAD_HANDLE;
-    }
-    const reader_t *r = s->obj;
+static int32_t reader_light_of(const reader_t *r, int32_t index, int64_t *light) {
     int32_t st = PION_FFMPEG_E_BAD_ARG;
     memset(light, 0, PION_FFMPEG_LIGHT_CELLS * sizeof(*light));
     if (index >= 0 && (unsigned)index < r->fmt->nb_streams) {
@@ -3444,7 +3443,6 @@ int32_t pion_ffmpeg_reader_light(int64_t h, int32_t index, int64_t *light) {
             st |= light[i] != 0;
         }
     }
-    release(s);
     return st;
 }
 
@@ -3551,17 +3549,39 @@ static AVRational stream_frame_rate(AVFormatContext *fmt, AVStream *st) {
     return snapped;
 }
 
-int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char *codec, char *pixel_format) {
-    if (info == NULL || codec == NULL || pixel_format == NULL) {
+int32_t pion_ffmpeg_reader_light(int64_t h, int32_t index, int64_t *light) {
+    if (light == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
-    reader_t *r = s->obj;
+    int32_t st = reader_light_of(s->obj, index, light);
+    release(s);
+    return st;
+}
+
+static const char *clean_color_name(const char *name) {
+    if (name == NULL || strcmp(name, "unknown") == 0 || strcmp(name, "reserved") == 0) {
+        return "";
+    }
+    return name;
+}
+
+static const char *clean_profile_name(enum AVCodecID id, int profile) {
+    if (profile < 0) {
+        return "";
+    }
+    const char *name = avcodec_profile_name(id, profile);
+    if (name == NULL || strcmp(name, "unknown") == 0) {
+        return "";
+    }
+    return name;
+}
+
+static int32_t reader_stream_of(reader_t *r, int32_t index, int64_t *info, char *codec, char *pixel_format) {
     if (index < 0 || (unsigned)index >= r->fmt->nb_streams) {
-        release(s);
         return PION_FFMPEG_E_BAD_ARG;
     }
     AVStream *st = r->fmt->streams[index];
@@ -3605,8 +3625,62 @@ int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char 
     info[12] = (st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0;
     info[13] = (st->disposition & AV_DISPOSITION_DEFAULT) != 0;
     av_strlcpy(codec, avcodec_get_name(par->codec_id), PION_FFMPEG_NAME_CAP);
-    release(s);
     return 0;
+}
+
+int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char *codec, char *pixel_format) {
+    if (info == NULL || codec == NULL || pixel_format == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    int32_t rc = reader_stream_of(s->obj, index, info, codec, pixel_format);
+    release(s);
+    return rc;
+}
+
+static int32_t reader_stream_detail_of(const reader_t *r, int32_t index, int64_t *level, char *names) {
+    if (index < 0 || (unsigned)index >= r->fmt->nb_streams) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    const AVCodecParameters *par = r->fmt->streams[index]->codecpar;
+    *level = par->level < 0 ? PION_FFMPEG_UNKNOWN : (int64_t)par->level;
+    memset(names, 0, 5 * PION_FFMPEG_NAME_CAP);
+    av_strlcpy(names, clean_profile_name(par->codec_id, par->profile), PION_FFMPEG_NAME_CAP);
+    if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
+        if (par->color_primaries != AVCOL_PRI_UNSPECIFIED) {
+            av_strlcpy(names + PION_FFMPEG_NAME_CAP, clean_color_name(av_color_primaries_name(par->color_primaries)),
+                       PION_FFMPEG_NAME_CAP);
+        }
+        if (par->color_trc != AVCOL_TRC_UNSPECIFIED) {
+            av_strlcpy(names + 2 * PION_FFMPEG_NAME_CAP, clean_color_name(av_color_transfer_name(par->color_trc)),
+                       PION_FFMPEG_NAME_CAP);
+        }
+        if (par->color_space != AVCOL_SPC_UNSPECIFIED) {
+            av_strlcpy(names + 3 * PION_FFMPEG_NAME_CAP, clean_color_name(av_color_space_name(par->color_space)),
+                       PION_FFMPEG_NAME_CAP);
+        }
+        if (par->color_range != AVCOL_RANGE_UNSPECIFIED) {
+            av_strlcpy(names + 4 * PION_FFMPEG_NAME_CAP, clean_color_name(av_color_range_name(par->color_range)),
+                       PION_FFMPEG_NAME_CAP);
+        }
+    }
+    return 0;
+}
+
+int32_t pion_ffmpeg_reader_stream_detail(int64_t h, int32_t index, int64_t *level, char *names) {
+    if (level == NULL || names == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    int32_t rc = reader_stream_detail_of(s->obj, index, level, names);
+    release(s);
+    return rc;
 }
 
 // `text` with its NUL; what is no UTF-8 becomes U+FFFD, since files hold anything.
@@ -3649,6 +3723,13 @@ static int64_t give_dict(const AVDictionary *from, uint8_t **out) {
     return give_text(&text, out);
 }
 
+static int64_t reader_tags_of(const reader_t *r, int32_t index, uint8_t **out) {
+    if (index < -1 || (index >= 0 && (unsigned)index >= r->fmt->nb_streams)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    return give_dict(index < 0 ? r->fmt->metadata : r->fmt->streams[index]->metadata, out);
+}
+
 int64_t pion_ffmpeg_reader_tags(int64_t h, int32_t index, uint8_t **out) {
     if (out == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
@@ -3658,25 +3739,12 @@ int64_t pion_ffmpeg_reader_tags(int64_t h, int32_t index, uint8_t **out) {
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
-    const reader_t *r = s->obj;
-    int64_t n = PION_FFMPEG_E_BAD_ARG;
-    if (index >= -1 && (index < 0 || (unsigned)index < r->fmt->nb_streams)) {
-        n = give_dict(index < 0 ? r->fmt->metadata : r->fmt->streams[index]->metadata, out);
-    }
+    int64_t n = reader_tags_of(s->obj, index, out);
     release(s);
     return n;
 }
 
-int64_t pion_ffmpeg_reader_chapters(int64_t h, uint8_t **out) {
-    if (out == NULL) {
-        return PION_FFMPEG_E_BAD_ARG;
-    }
-    *out = NULL;
-    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
-    if (s == NULL) {
-        return PION_FFMPEG_E_BAD_HANDLE;
-    }
-    const reader_t *r = s->obj;
+static int64_t reader_chapters_of(const reader_t *r, uint8_t **out) {
     int64_t n = r->fmt->nb_chapters;
     AVBPrint text;
     av_bprint_init(&text, 0, INT32_MAX);
@@ -3699,6 +3767,84 @@ int64_t pion_ffmpeg_reader_chapters(int64_t h, uint8_t **out) {
         memcpy(*out + times, text.str, text.len);
     }
     av_bprint_finalize(&text, NULL);
+    return n;
+}
+
+int64_t pion_ffmpeg_reader_chapters(int64_t h, uint8_t **out) {
+    if (out == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    int64_t n = reader_chapters_of(s->obj, out);
+    release(s);
+    return n;
+}
+
+static int64_t reader_programs_of(const reader_t *r, uint8_t **out) {
+    int64_t n = r->fmt->nb_programs;
+    if (n == 0) {
+        return 0;
+    }
+    size_t n_ints = 0;
+    AVBPrint text;
+    av_bprint_init(&text, 0, INT32_MAX);
+    for (int64_t i = 0; i < n; i++) {
+        const AVProgram *p = r->fmt->programs[i];
+        size_t add = 4u + (size_t)p->nb_stream_indexes;
+        if (add > SIZE_MAX / sizeof(int64_t) - 1u - n_ints) {
+            av_bprint_finalize(&text, NULL);
+            return PION_FFMPEG_E_NOMEM;
+        }
+        n_ints += add;
+        const AVDictionaryEntry *tag = NULL;
+        while ((tag = av_dict_get(p->metadata, "", tag, AV_DICT_IGNORE_SUFFIX)) != NULL) {
+            put_text(&text, tag->key);
+            put_text(&text, tag->value);
+        }
+    }
+    size_t head = (1u + n_ints) * sizeof(int64_t);
+    *out = av_bprint_is_complete(&text) && head <= SIZE_MAX - text.len - 1u ? malloc(head + text.len + 1u) : NULL;
+    if (*out == NULL) {
+        av_bprint_finalize(&text, NULL);
+        return PION_FFMPEG_E_NOMEM;
+    }
+    int64_t *cells = (int64_t *)(void *)*out;
+    size_t at = 0;
+    cells[at++] = (int64_t)n_ints;
+    for (int64_t i = 0; i < n; i++) {
+        const AVProgram *p = r->fmt->programs[i];
+        cells[at++] = p->id;
+        cells[at++] = p->program_num;
+        cells[at++] = p->nb_stream_indexes;
+        for (unsigned k = 0; k < p->nb_stream_indexes; k++) {
+            cells[at++] = p->stream_index[k];
+        }
+        int64_t n_tags = 0;
+        const AVDictionaryEntry *tag = NULL;
+        while ((tag = av_dict_get(p->metadata, "", tag, AV_DICT_IGNORE_SUFFIX)) != NULL) {
+            n_tags++;
+        }
+        cells[at++] = n_tags;
+    }
+    memcpy(*out + head, text.str, text.len);
+    av_bprint_finalize(&text, NULL);
+    return n;
+}
+
+int64_t pion_ffmpeg_reader_programs(int64_t h, uint8_t **out) {
+    if (out == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    int64_t n = reader_programs_of(s->obj, out);
     release(s);
     return n;
 }
@@ -11496,3 +11642,4 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 #include "pion_ffmpeg_subs.h" // subtitles that are pictures
 #include "pion_ffmpeg_outlet.h"
 #include "pion_ffmpeg_live.h"
+#include "pion_ffmpeg_packets.h"

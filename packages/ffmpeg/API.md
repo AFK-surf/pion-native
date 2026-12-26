@@ -18,8 +18,9 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - Functions: [`version`](#version), [`license`](#license), [`has_encoder`](#has_encoder), [`has_decoder`](#has_decoder), [`has_protocol`](#has_protocol), [`load_openh264`](#load_openh264), [`set_log_level`](#set_log_level)
 
 - **[Reading: files, bytes, feeds and parts](#reading-files-bytes-feeds-and-parts)**
-  - Types: [`Hdr`](#hdr), [`Hardware`](#hardware), [`SampleFormat`](#sampleformat), [`Pixels`](#pixels), [`Transfer`](#transfer), [`Light`](#light), [`Screen`](#screen), [`ReadOptions`](#readoptions), [`StreamKind`](#streamkind), [`StreamInfo`](#streaminfo), [`MediaInfo`](#mediainfo), [`Chapter`](#chapter), [`VideoFrame`](#videoframe), [`AudioFrame`](#audioframe), [`Frame`](#frame), [`Reader`](#reader), [`Network`](#network), [`Cancel`](#cancel), [`Feed`](#feed), [`FeedRange`](#feedrange), [`DeviceSource`](#devicesource), [`CaptureStats`](#capturestats), [`Bell`](#bell), [`Parts`](#parts), [`PartsWaiting`](#partswaiting)
+  - Types: [`Hdr`](#hdr), [`Hardware`](#hardware), [`SampleFormat`](#sampleformat), [`Pixels`](#pixels), [`Transfer`](#transfer), [`Light`](#light), [`Screen`](#screen), [`ReadOptions`](#readoptions), [`StreamKind`](#streamkind), [`StreamInfo`](#streaminfo), [`ProgramInfo`](#programinfo), [`MediaInfo`](#mediainfo), [`Chapter`](#chapter), [`VideoFrame`](#videoframe), [`AudioFrame`](#audioframe), [`Frame`](#frame), [`Reader`](#reader), [`Network`](#network), [`Cancel`](#cancel), [`Feed`](#feed), [`FeedRange`](#feedrange), [`DeviceSource`](#devicesource), [`CaptureStats`](#capturestats), [`Bell`](#bell), [`Parts`](#parts), [`PartsWaiting`](#partswaiting)
   - Functions: [`read_options`](#read_options), [`network`](#network-1), [`cover`](#cover), [`probe`](#probe), [`picture_at`](#picture_at)
+  - `ProgramInfo`: [`tag`](#programinfotag)
   - `StreamInfo`: [`tag`](#streaminfotag)
   - `MediaInfo`: [`tag`](#mediainfotag)
   - `Reader`: [`open`](#readeropen), [`open_bytes`](#readeropen_bytes), [`open_feed`](#readeropen_feed), [`open_url`](#readeropen_url), [`open_parts`](#readeropen_parts), [`open_devices`](#readeropen_devices), [`capture_stats`](#readercapture_stats), [`end_capture`](#readerend_capture), [`clock_us`](#readerclock_us), [`cover`](#readercover), [`info`](#readerinfo), [`read_frame`](#readerread_frame), [`read_from`](#readerread_from), [`uses_hardware`](#readeruses_hardware), [`seek`](#readerseek), [`close`](#readerclose)
@@ -68,6 +69,11 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - Types: [`Attachment`](#attachment), [`AttachmentInfo`](#attachmentinfo)
   - Functions: [`attachment`](#attachment-1), [`attachments`](#attachments), [`read_attachment`](#read_attachment)
   - `Reader`: [`attachments`](#readerattachments), [`read_attachment`](#readerread_attachment)
+
+- **[Streaming packet and frame inspection](#streaming-packet-and-frame-inspection)**
+  - Types: [`PacketInfo`](#packetinfo), [`PictureType`](#picturetype), [`FrameInfo`](#frameinfo), [`PacketReader`](#packetreader), [`FrameReader`](#framereader)
+  - `PacketReader`: [`open`](#packetreaderopen), [`info`](#packetreaderinfo), [`clock_us`](#packetreaderclock_us), [`codec_data`](#packetreadercodec_data), [`packets_read`](#packetreaderpackets_read), [`next`](#packetreadernext), [`close`](#packetreaderclose)
+  - `FrameReader`: [`open`](#framereaderopen), [`info`](#framereaderinfo), [`clock_us`](#framereaderclock_us), [`packets_read`](#framereaderpackets_read), [`frames_read`](#framereaderframes_read), [`next`](#framereadernext), [`close`](#framereaderclose)
 
 - **[live](#live)**
   - Types: [`CopyTo`](#copyto)
@@ -827,12 +833,22 @@ pub val struct StreamInfo {
   pub kind : StreamKind
   /// FFmpeg's codec name (`h264`, `aac`).
   pub codec : String
+  /// Codec profile name (`High`, `Main 10`, `LC`); empty when unset or unknown.
+  pub profile : String
+  /// Codec level (`Some(40)` for H.264 4.0); `None` when unset or unknown.
+  pub level : Option[Int]
   pub duration_us : Option[Int64]
   pub bit_rate : Int64
   /// Size of the coded picture, before `rotation`; as shown for a reader with `ReadOptions.upright`.
   pub width : Int
   pub height : Int
   pub pixel_format : String
+  /// Colour primaries (`bt709`, `bt2020`), transfer (`bt709`, `smpte2084`, `arib-std-b67`),
+  /// colour space (`bt709`, `bt2020nc`) and range (`tv`, `pc`); empty when unspecified.
+  pub color_primaries : String
+  pub color_transfer : String
+  pub color_space : String
+  pub color_range : String
   /// The source is HDR (PQ or HLG), whatever `ReadOptions.hdr` makes of it.
   pub hdr : Bool
   /// Which kind of HDR that is: for `VideoConfig.transfer`, when pictures read with `Hdr::Keep` are written again.
@@ -861,6 +877,27 @@ pub val struct StreamInfo {
 ```
 
 One stream of the input. What does not apply to its kind, or is not known, is 0 or empty.
+
+### `ProgramInfo`
+
+```pion
+pub val struct ProgramInfo {
+  pub id : Int
+  pub program_num : Int
+  pub streams : ImmArray[Int]
+  pub tags : ImmArray[(String, String)]
+}
+```
+
+A program of a transport stream (MPEG-TS), with the streams that belong to it.
+
+### `ProgramInfo::tag`
+
+```pion
+pub fn ProgramInfo::tag(self : ProgramInfo, name : String) -> Option[String]
+```
+
+The value of the program's tag `name`, in capitals or not; `None` when it has none.
 
 ### `StreamInfo::tag`
 
@@ -894,6 +931,8 @@ pub struct MediaInfo {
   /// one up. Streams have their own.
   pub tags : Array[(String, String)]
   pub chapters : Array[Chapter]
+  /// Programs of a transport stream (MPEG-TS); empty for other containers.
+  pub programs : Array[ProgramInfo]
 }
 ```
 
@@ -2579,6 +2618,228 @@ pub fn read_attachment(source : Source, index : Int, max_bytes : Int64 = 6710886
 ```
 
 `Reader::read_attachment` of a file or bytes.
+
+## Streaming packet and frame inspection
+
+### `PacketInfo`
+
+```pion
+pub struct PacketInfo {
+  pub stream : Int
+  pub kind : StreamKind
+  /// Presentation time (us from the input's start); `None` when the container gives none.
+  pub pts_us : Option[Int64]
+  /// Decoding time (us from the input's start); `None` when the container gives none.
+  pub dts_us : Option[Int64]
+  /// Duration in microseconds; `None` when 0 or unknown.
+  pub duration_us : Option[Int64]
+  /// Packet size in bytes.
+  pub size : Int64
+  /// Byte offset in the input; `None` when unknown.
+  pub pos : Option[Int64]
+  pub keyframe : Bool
+  /// Packet marked `AV_PKT_FLAG_DISCARD` (`D` flag in `ffprobe`).
+  pub discard : Bool
+  /// Packet marked `AV_PKT_FLAG_CORRUPT` (`C` flag in `ffprobe`).
+  pub corrupt : Bool
+  /// Owned copy of the raw compressed packet bytes when opened with `data: true`; empty otherwise.
+  pub data : Bytes
+  /// Packet side data as `(FFmpeg side-data name, raw bytes)` when opened with `data: true`; empty otherwise.
+  pub side_data : ImmArray[(String, Bytes)]
+}
+```
+
+One demuxed packet, as `ffprobe -show_packets` reports it.
+
+### `PictureType`
+
+```pion
+pub enum PictureType {
+  /// Not a video frame, or unknown.
+  None
+  I
+  P
+  B
+  S
+  SI
+  SP
+  BI
+}
+```
+
+Picture coding type of a video frame (`ffprobe` `pict_type`).
+
+### `FrameInfo`
+
+```pion
+pub struct FrameInfo {
+  pub stream : Int
+  pub kind : StreamKind
+  /// Presentation time (us from the input's start); `None` when unknown.
+  pub pts_us : Option[Int64]
+  /// Best-effort timestamp (us from the input's start); `None` when unknown.
+  pub best_effort_pts_us : Option[Int64]
+  /// Duration in microseconds; `None` when 0 or unknown.
+  pub duration_us : Option[Int64]
+  pub keyframe : Bool
+  pub pict_type : PictureType
+  /// Coded picture size (0 for non-video).
+  pub width : Int
+  pub height : Int
+  /// Pixel format for video (`yuv420p`, `yuv420p10le`), sample format for audio (`fltp`).
+  pub format : String
+  /// Video sample aspect ratio (0 when unknown).
+  pub sar_num : Int
+  pub sar_den : Int
+  /// Video colour tags (empty when unspecified).
+  pub color_primaries : String
+  pub color_transfer : String
+  pub color_space : String
+  pub color_range : String
+  pub interlaced : Bool
+  pub top_field_first : Bool
+  /// Per-frame HDR light metadata (`ContentLightLevel` / `MasteringDisplayMetadata`), when present.
+  pub light : Option[Light]
+  /// Audio fields (0 for non-video / non-audio).
+  pub sample_rate : Int
+  pub channels : Int
+  pub samples : Int
+  pub corrupt : Bool
+  /// Frame side data as `(FFmpeg side-data name, raw bytes)` when opened with `side_data: true`; empty otherwise.
+  pub side_data : ImmArray[(String, Bytes)]
+}
+```
+
+Metadata of one decoded frame (without RGBA / PCM conversion), as `ffprobe -show_frames` reports it.
+
+### `PacketReader`
+
+```pion
+pub val struct PacketReader
+```
+
+Reads packets one by one without decoding, keeping memory constant for files of any length. Copies share one native reader.
+
+### `FrameReader`
+
+```pion
+pub val struct FrameReader
+```
+
+Decodes frames one by one to inspect their metadata without RGBA / PCM conversion, keeping memory constant for files of any length. Copies share one native reader.
+
+### `PacketReader::open`
+
+```pion
+pub fn PacketReader::open(
+  source : Source,
+  stream : Option[Int] = None,
+  start_us : Option[Int64] = None,
+  end_us : Option[Int64] = None,
+  data : Bool = false,
+) -> Result[PacketReader, FfmpegError]
+```
+
+Opens `source` to inspect demuxed packets one by one. `stream` limits output to one `StreamInfo.index` (`None` = all streams). When `start_us` is given, reading starts from the nearest keyframe at or before `start_us` so packets can be fed straight to a decoder. When `end_us` is given, each stream finishes once its own DTS reaches `end_us` (so B-frames whose PTS precedes `end_us` and wide-interleaved tracks are not missed; sparse tracks stop once another stream is 10 s past `end_us`). Set `data: true` to copy each packet's raw compressed bytes and packet side data into `PacketInfo`.
+
+### `PacketReader::info`
+
+```pion
+pub fn PacketReader::info(self : PacketReader) -> Result[MediaInfo, FfmpegError]
+```
+
+### `PacketReader::clock_us`
+
+```pion
+pub fn PacketReader::clock_us(self : PacketReader) -> Result[Int64, FfmpegError]
+```
+
+The time, by the input's own clock, that this reader calls 0 (same as `Reader::clock_us`).
+
+### `PacketReader::codec_data`
+
+```pion
+pub fn PacketReader::codec_data(self : PacketReader, stream : Int) -> Result[Bytes, FfmpegError]
+```
+
+Codec extradata (for example `avcC`, `hvcC`, or AAC `AudioSpecificConfig`) for `stream`; empty when the codec has none.
+
+### `PacketReader::packets_read`
+
+```pion
+pub fn PacketReader::packets_read(self : PacketReader) -> Result[Int64, FfmpegError]
+```
+
+How many packets have been demuxed so far. After `next` returns an error on a damaged or truncated file, this tells at which packet reading failed.
+
+### `PacketReader::next`
+
+```pion
+pub fn PacketReader::next(self : PacketReader) -> Result[Option[PacketInfo], FfmpegError]
+```
+
+### `PacketReader::close`
+
+```pion
+pub fn PacketReader::close(self : PacketReader) -> Result[Unit, FfmpegError]
+```
+
+### `FrameReader::open`
+
+```pion
+pub fn FrameReader::open(
+  source : Source,
+  stream : Option[Int] = None,
+  start_us : Option[Int64] = None,
+  end_us : Option[Int64] = None,
+  threads : Int = 0,
+  side_data : Bool = false,
+) -> Result[FrameReader, FfmpegError]
+```
+
+Opens `source` to inspect decoded frame metadata one by one. `stream` limits decoding to one `StreamInfo.index` (`None` = all video and audio streams). When `start_us` is given, decoding begins at the nearest keyframe at or before `start_us`, and only frames at or after `start_us` are returned. `threads`: decoder threads (`0` = automatic). Set `side_data: true` to copy each frame's raw FFmpeg side data into `FrameInfo.side_data`.
+
+### `FrameReader::info`
+
+```pion
+pub fn FrameReader::info(self : FrameReader) -> Result[MediaInfo, FfmpegError]
+```
+
+### `FrameReader::clock_us`
+
+```pion
+pub fn FrameReader::clock_us(self : FrameReader) -> Result[Int64, FfmpegError]
+```
+
+The time, by the input's own clock, that this reader calls 0 (same as `Reader::clock_us`).
+
+### `FrameReader::packets_read`
+
+```pion
+pub fn FrameReader::packets_read(self : FrameReader) -> Result[Int64, FfmpegError]
+```
+
+Approximately how many packets have been demuxed so far. With multi-threaded decoding (`threads != 1`), the decoder may buffer several packets ahead of the frame that failed.
+
+### `FrameReader::frames_read`
+
+```pion
+pub fn FrameReader::frames_read(self : FrameReader) -> Result[Int64, FfmpegError]
+```
+
+How many frames have been returned so far.
+
+### `FrameReader::next`
+
+```pion
+pub fn FrameReader::next(self : FrameReader) -> Result[Option[FrameInfo], FfmpegError]
+```
+
+### `FrameReader::close`
+
+```pion
+pub fn FrameReader::close(self : FrameReader) -> Result[Unit, FfmpegError]
+```
 
 ## live
 

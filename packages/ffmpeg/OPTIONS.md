@@ -68,7 +68,7 @@ The lines are pieces of [one program](e2e/options/src/main.pion), each with its 
 
 | Option | What it does | With this package | State |
 | --- | --- | --- | --- |
-| `-c` | Names the encoder, or `copy`; before `-i` the decoder | `encoder: "libx264"` in [`VideoConfig`](API.md#videoconfig) or [`AudioConfig`](API.md#audioconfig), `"copy"` too; to copy all, `ffmpeg::remux("out.mkv", [ffmpeg::clip("in.mp4")])`. **A decoder cannot be chosen yet** | yes, compared |
+| `-c` | Names the encoder, or `copy`; before `-i` the decoder | `encoder: "libx264"` in [`VideoConfig`](API.md#videoconfig) or [`AudioConfig`](API.md#audioconfig), `"copy"` too; to copy all, `ffmpeg::remux("out.mkv", [ffmpeg::clip("in.mp4")])`; before `-i`: `input(decoders=[("v", "h264"), ("a", "aac")])` in [`Input`](API.md#input) | yes, compared |
 | `-codec` | The same as `-c` | As `-c` | yes, compared |
 | `-vcodec` | The same as `-c:v` | `encoder: "libx265"` in [`VideoConfig`](API.md#videoconfig) | yes, compared |
 | `-acodec` | The same as `-c:a` | `encoder: "libmp3lame"` in [`AudioConfig`](API.md#audioconfig) | yes, compared |

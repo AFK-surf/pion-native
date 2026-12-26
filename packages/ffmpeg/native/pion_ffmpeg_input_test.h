@@ -915,6 +915,157 @@ static void test_input_full(void) {
 }
 #endif
 
+// Specified input decoders (`-c` before `-i`): Reader, Transcoder, Remuxer, mislabeled track, and refusals.
+static void test_input_decoders(void) {
+    char avi[512], bad_avi[512], out_mkv[512], tc_out[512];
+    at(avi, "dec_in.avi");
+    at(bad_avi, "dec_mislabeled.avi");
+    at(out_mkv, "dec_out.mkv");
+    at(tc_out, "dec_tc.mkv");
+    const int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 500000, 1};
+    static uint8_t rgba[W * H * 4];
+    int64_t w = writer(avi, NAMES("avi\0\0mpeg2video\0\0"), cfg);
+    CHECK(w > 0);
+    for (int i = 0; i < 6; i++) {
+        paint(rgba, i + 3);
+        EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+
+    // Patch AVI FourCC 'mpg2' -> 'XVID' so demuxer labels the stream as mpeg4, while the bitstream is still mpeg2video.
+    int64_t flen = 0;
+    uint8_t *bytes = slurp(avi, &flen);
+    CHECK(bytes != NULL && flen > 64);
+    int patched = 0;
+    for (int64_t i = 0; i + 4 <= flen; i++) {
+        if (memcmp(bytes + i, "mpg2", 4) == 0 || memcmp(bytes + i, "MPG2", 4) == 0) {
+            memcpy(bytes + i, "XVID", 4);
+            patched++;
+        }
+    }
+    CHECK(patched > 0);
+    put_file(bad_avi, bytes, flen);
+    free(bytes);
+
+    // 1. Default open of mislabeled AVI fails to decode (mpeg4 decoder rejects mpeg2 bitstream).
+    {
+        int64_t r = open_path(bad_avi, "");
+        if (r > 0) {
+            int64_t info[9] = {0}, n = 0;
+            uint8_t *out = NULL;
+            int got = 0;
+            while ((n = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
+                got++;
+                pion_ffmpeg_free(out);
+            }
+            CHECK(n < 0 || got == 0);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+    }
+
+    // 2. Forcing ("v", "mpeg2video") decodes all 6 frames cleanly.
+    {
+        int64_t r = open_path(bad_avi, "|0|v|mpeg2video");
+        CHECK(r > 0);
+        int64_t info[9] = {0}, n = 0;
+        uint8_t *out = NULL;
+        int got = 0;
+        while ((n = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
+            got++;
+            pion_ffmpeg_free(out);
+        }
+        EQ(n, 0);
+        CHECK(got >= 6);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+    }
+
+    // 3. Unknown / empty / overlong / weird decoder names -> NO_CODEC upfront on Reader AND Remuxer (even on stream copy).
+    SAYS(closed(open_path(avi, "|0|v|no_such_decoder_xyz")), PION_FFMPEG_E_NO_CODEC, "no decoder", "no_such_decoder_xyz");
+    SAYS(closed(open_path(avi, "|0|v|")), PION_FFMPEG_E_NO_CODEC, "no decoder", "");
+    SAYS(closed(open_path(avi, "|0|v|bad\tname!")), PION_FFMPEG_E_NO_CODEC, "no decoder", "");
+    {
+        char long_spec[400];
+        memset(long_spec, 'x', sizeof(long_spec) - 1);
+        long_spec[sizeof(long_spec) - 1] = 0;
+        char buf[420];
+        snprintf(buf, sizeof(buf), "|0|v|%s", long_spec);
+        SAYS(closed(open_path(avi, buf)), PION_FFMPEG_E_NO_CODEC, "no decoder", "");
+    }
+    {
+        int64_t h = remuxer(out_mkv, PION_FFMPEG_COPY_ALL);
+        CHECK(h > 0);
+        SAYS(remux_says(h, "|0|v|no_such_decoder_xyz"), PION_FFMPEG_E_NO_CODEC, "no decoder", "no_such_decoder_xyz");
+        EQ(pion_ffmpeg_remux_close(h), 0);
+    }
+
+    // 4. Invalid specifier -> BAD_ARG; unmatched specifier -> NO_STREAM; media-type mismatch -> BAD_ARG.
+    EQ(closed(open_path(avi, "|0|z:0|mpeg2video")), PION_FFMPEG_E_BAD_ARG);
+    SAYS(closed(open_path(avi, "|0|a|aac")), PION_FFMPEG_E_NO_STREAM, "no stream", "aac");
+    SAYS(closed(open_path(avi, "|0|v:1|mpeg2video")), PION_FFMPEG_E_NO_STREAM, "no stream", "mpeg2video");
+    SAYS(closed(open_path(avi, "|0|v|aac")), PION_FFMPEG_E_BAD_ARG, "aac", "audio");
+
+    // 5. Wrong same-type decoder (mjpeg on mpeg2video) -> error message names BOTH file codec and requested decoder.
+    {
+        int64_t r = open_path(avi, "|0|v|mjpeg");
+        if (r < 0) {
+            SAYS((int32_t)r, (int32_t)r, "mjpeg", "mpeg2video");
+        } else {
+            int64_t info[9] = {0}, n = 0;
+            uint8_t *out = NULL;
+            while ((n = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
+                pion_ffmpeg_free(out);
+            }
+            CHECK(n < 0);
+            SAYS((int32_t)n, (int32_t)n, "mjpeg", "mpeg2video");
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+    }
+
+    // 6. Transcoder decodes mislabeled AVI when Input.decoders specifies mpeg2video.
+    {
+        words_t w_in = words("|0|v|mpeg2video");
+        int64_t t = pion_ffmpeg_transcode_open(1);
+        CHECK(t > 0);
+        EQ(pion_ffmpeg_transcode_input(t, bad_avi, (int64_t)strlen(bad_avi), NULL, 0, 0, PION_FFMPEG_UNKNOWN, 0, w_in.text,
+                                       w_in.len),
+           0);
+        const int64_t ocfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 500000, 1};
+        const char onames[] = "matroska\0\0mpeg4\0\0";
+        const char omaps[] = "\0";
+        const int64_t ocells[2] = {0, 0};
+        EQ(pion_ffmpeg_transcode_output(NULL, t, tc_out, (int64_t)strlen(tc_out), 0, onames, (int64_t)sizeof(onames), ocfg, omaps,
+                                        (int64_t)sizeof(omaps), "", 0, ocells, NULL, 0, 0),
+           0);
+        EQ(pion_ffmpeg_transcode_start(t, "", 1, 0), 0);
+        int64_t tinfo[4] = {0};
+        int32_t st = 1;
+        while (st == 1) {
+            st = pion_ffmpeg_transcode_step(t, 1000, tinfo);
+        }
+        EQ(st, 0);
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+        int64_t r = open_path(tc_out, "");
+        CHECK(r > 0);
+        int64_t info[9] = {0}, n = 0;
+        uint8_t *out = NULL;
+        int got = 0;
+        while ((n = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
+            got++;
+            pion_ffmpeg_free(out);
+        }
+        EQ(n, 0);
+        CHECK(got >= 6);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+    }
+
+    unlink(avi);
+    unlink(bad_avi);
+    unlink(out_mkv);
+    unlink(tc_out);
+    printf("ok input decoders\n");
+}
+
 static void test_input(void) {
     static const test_t all[] = {
 #if defined(__linux__)
@@ -928,6 +1079,7 @@ static void test_input(void) {
         {test_input_copied, "input copied", ONE_THREAD},
         {test_input_pictures, "input pictures", ONE_THREAD},
         {test_input_pieces, "input pieces", ONE_THREAD},
+        {test_input_decoders, "input decoders", ONE_THREAD},
     };
     run_tests(all, (int)(sizeof(all) / sizeof(all[0])), NULL);
 }

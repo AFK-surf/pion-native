@@ -1150,6 +1150,7 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.30.0 | `Input` 以前没有 `decoders` 字段，`input` 要传两个参数 | 新增 `Input.decoders`（`-i` 前的 `-c`），`input()` 补上默认值 | 直接写 `Input::{ .. }` 的程序改用 `input()`；调用 `input(format, options)` 的不用动 |
 | 0.30.0 | `VideoConfig` 没有 `rotation` / `mirrored`，`StreamInfo` 没有 `mirrored` | `VideoConfig` 新增两者（供 `encoder = "copy"` 用），并读回 `StreamInfo.mirrored` | 把 `VideoConfig::{ .. }` 写全的程序补上 `rotation: None, mirrored: None`；用 `..video_config()` 的不用动 |
 | 0.30.0 | `VideoConfig` 以前没有 `keyframes` 字段 | 新增 `VideoConfig.keyframes`（`video_config()` 默认 `Keyframes::Auto`） | 把 `VideoConfig` 写全的程序补上 `keyframes: Keyframes::Auto`；用 `..video_config()` 的不用动 |
 | 0.29.0 | 要往画面上画字（`subtitles`、`ass`、`drawtext`），或者用 x264、x265，得链接系统里的 FFmpeg，或者自己编一份，报错也是这样说的 | 两样都有现成的，写 `prebuilt = "text"` 或 `prebuilt = "gpl"` 就行（[各有什么](#带哪一份-ffmpeg)），报错会说该写哪一行 | 不用改。只为这几样写了 `prebuilt = "none"` 的，可以改成 `"text"`；程序是 GPL 的，可以改成 `"gpl"` |

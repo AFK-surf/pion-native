@@ -141,3 +141,145 @@ test "numbered pictures" {
   ok_or_panic(r.close(), "close")
   clean(dir, ["p07.png", "p08.png", "p09.png"])
 }
+
+fn count_video(r : Reader) -> (Int, Option[FfmpegError]) {
+  let mut n = 0
+  while true {
+    match r.read_frame() {
+      Ok(Some(Video(_))) => n = n + 1
+      Ok(Some(Audio(_))) => ()
+      Ok(None) => return (n, None)
+      Err(e) => return (n, Some(e))
+    }
+  }
+  (n, None)
+}
+
+test "input decoders: mislabeled H.264, hardware semantics, transcoder and refusals" {
+  let dir = tmp_dir()
+  let out_mkv = "\{dir}/out.mkv"
+  let tc_out = "\{dir}/tc.mkv"
+  // Write a short H.264 AVI in memory using whichever H.264 encoder this build has.
+  let h264_enc = if has_encoder("libx264") {
+    "libx264"
+  } else if has_encoder("h264_videotoolbox") {
+    "h264_videotoolbox"
+  } else if has_encoder("libopenh264") {
+    "libopenh264"
+  } else {
+    "h264_mf"
+  }
+  let v = VideoConfig::{ ..video_config(64, 48, 25), encoder: h264_enc }
+  let w = ok_or_panic(Writer::open_memory(WriterConfig::{ ..writer_config(), format: "avi", video: Some(v) }), "writer")
+  for i = 0; i < 6; i = i + 1 {
+    ok_or_panic(w.write_video(grey(i)), "write")
+  }
+  let avi_bytes = ok_or_panic(w.finish_bytes(), "finish bytes")
+  ok_or_panic(w.close(), "close")
+
+  // Copy and rewrite the H264 FourCC in the AVI headers to XVID so the container mislabels the track as mpeg4.
+  let bad = Bytes::new(avi_bytes.length())
+  for i = 0; i < avi_bytes.length(); i = i + 1 {
+    bad[i] = avi_bytes[i]
+  }
+  let mut patched = 0
+  let mut i = 0
+  while i + 4 <= bad.length() {
+    let b0 = bad[i].to_int()
+    let b1 = bad[i + 1].to_int()
+    let b2 = bad[i + 2].to_int()
+    let b3 = bad[i + 3].to_int()
+    if (b0 == 72 || b0 == 104) && b1 == 50 && b2 == 54 && b3 == 52 {
+      bad[i] = 88.to_byte() // X
+      bad[i + 1] = 86.to_byte() // V
+      bad[i + 2] = 73.to_byte() // I
+      bad[i + 3] = 68.to_byte() // D
+      patched = patched + 1
+    }
+    i = i + 1
+  }
+  expect(patched > 0, "patched H264 FourCC to XVID")
+
+  // Without specifying a decoder, decoding fails or produces no frames.
+  match Reader::open_bytes(bad, read_options()) {
+    Err(_) => ()
+    Ok(r) => {
+      let (n, err) = count_video(r)
+      ok_or_panic(r.close(), "close bad")
+      expect(err is Some(_) || n == 0, "default decode of mislabeled H.264 must fail")
+    }
+  }
+
+  // With input(decoders=[("v", "h264")]), Reader decodes all 6 frames cleanly (Hardware::Off -> software).
+  let r = ok_or_panic(
+    Reader::open_bytes(bad, ReadOptions::{ ..read_options(), input: Some(input(decoders=[("v", "h264")])) }),
+    "open with h264 decoder",
+  )
+  let (n, err) = count_video(r)
+  expect(n == 6 && err is None, "decoded all 6 frames with explicit h264 decoder")
+  expect(!r.uses_hardware(), "Hardware::Off stays in software")
+  ok_or_panic(r.close(), "close")
+
+  // Hardware::Auto still works with an explicit decoder.
+  let rh = ok_or_panic(
+    Reader::open_bytes(
+      bad,
+      ReadOptions::{ ..read_options(), hardware: Hardware::Auto, input: Some(input(decoders=[("v", "h264")])) },
+    ),
+    "open with h264 + Hardware::Auto",
+  )
+  let (nh, errh) = count_video(rh)
+  expect(nh == 6 && errh is None, "decoded all 6 frames with Hardware::Auto")
+  ok_or_panic(rh.close(), "close hw")
+
+  // Transcoder honors Input.decoders.
+  let c = Clip::{ ..clip(""), source: Source::Data(bad), input: Some(input(decoders=[("v", "h264")])) }
+  let tc = ok_or_panic(Transcoder::open([c], [output(tc_out)]), "transcode open")
+  ok_or_panic(tc.run(), "transcode run")
+  let rt = ok_or_panic(Reader::open(tc_out, read_options()), "read transcoded")
+  let (nt, errt) = count_video(rt)
+  expect(nt >= 6 && errt is None, "transcoded frames from mislabeled H.264")
+  ok_or_panic(rt.close(), "close transcoded")
+
+  // Unknown decoder name -> NoCodec upfront even on remux (stream copy).
+  let bad_dec = Clip::{ ..clip(""), source: Source::Data(avi_bytes), input: Some(input(decoders=[("v", "no_such_decoder_xyz")])) }
+  expect(remux(out_mkv, [bad_dec]) is Err(NoCodec), "remux refuses unknown decoder with NoCodec")
+  expect(
+    Reader::open_bytes(
+      avi_bytes,
+      ReadOptions::{ ..read_options(), input: Some(input(decoders=[("v", "no_such_decoder_xyz")])) },
+    )
+    is Err(NoCodec),
+    "reader refuses unknown decoder with NoCodec",
+  )
+  // Unmatched stream -> NoStream; wrong media type -> BadArg.
+  expect(
+    Reader::open_bytes(avi_bytes, ReadOptions::{ ..read_options(), input: Some(input(decoders=[("a", "aac")])) })
+    is Err(NoStream),
+    "unmatched stream specifier -> NoStream",
+  )
+  expect(
+    Reader::open_bytes(avi_bytes, ReadOptions::{ ..read_options(), input: Some(input(decoders=[("v", "aac")])) })
+    is Err(BadArg),
+    "audio decoder on video stream -> BadArg",
+  )
+  // Wrong same-type decoder -> decode error message names both file codec and requested decoder.
+  match Reader::open_bytes(avi_bytes, ReadOptions::{ ..read_options(), input: Some(input(decoders=[("v", "mjpeg")])) }) {
+    Err(e) => {
+      let msg = e.message()
+      expect(msg.contains("mjpeg") && msg.contains("h264"), "open error mentions both codecs: \{msg}")
+    }
+    Ok(rw) => {
+      let (_, errw) = count_video(rw)
+      ok_or_panic(rw.close(), "close wrong")
+      match errw {
+        Some(e) => {
+          let msg = e.message()
+          expect(msg.contains("mjpeg") && msg.contains("h264"), "decode error mentions both codecs: \{msg}")
+        }
+        None => expect(false, "expected decode error for mjpeg on h264")
+      }
+    }
+  }
+  clean(dir, ["out.mkv", "tc.mkv"])
+}

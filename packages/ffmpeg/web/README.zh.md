@@ -10,7 +10,7 @@
 
 ```sh
 mkdir cutter && cd cutter
-npm install https://github.com/AFK-surf/pion-native/releases/download/ffmpeg_web-v0.3.0/ffmpeg-web-0.3.0.tgz
+npm install https://github.com/AFK-surf/pion-native/releases/download/ffmpeg_web-v0.3.1/ffmpeg-web-0.3.1.tgz
 cp node_modules/ffmpeg-web/example/index.html .
 node node_modules/ffmpeg-web/serve.mjs .
 ```
@@ -52,7 +52,7 @@ node node_modules/ffmpeg-web/serve.mjs .
 
 要下载的只有这个包，3.0 MB。下载完以后，用脚本照上面的命令跑、选一个视频，大约一秒就看到第一帧（Linux 上的 Chrome，Mac 上的 Chrome 和 Safari 都试过）。访问网页的人要加载 2.7 MB（服务器开了压缩）或 8.5 MB（没开）。
 
-- **这个包**在本仓库的 [release](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg_web-v0.3.0) 里，不在 npm 的仓库里。那里的 `.zip` 内容相同，给不用 npm 的网页：`src/` 和 `dist/` 必须相邻，而且和网页同源（协议、域名和端口都相同）。
+- **这个包**在本仓库的 [release](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg_web-v0.3.1) 里，不在 npm 的仓库里。那里的 `.zip` 内容相同，给不用 npm 的网页：`src/` 和 `dist/` 必须相邻，而且和网页同源（协议、域名和端口都相同）。
 - **在哪里能用**：引擎用到的功能，浏览器只在 `https:` 和 `localhost` 上开放，双击打开的本地文件不行。不需要特殊的响应头（不用 `COOP`、`COEP`）；如果网页设了内容安全策略（CSP），`script-src` 里要有 `'wasm-unsafe-eval'`。
 - **还没有 TypeScript 的类型声明。**
 
@@ -312,6 +312,6 @@ node bench/steps.mjs ../older-web                # 和那个版本相比，导�
 
 网页如果带着 `dist/` 发布，就必须说明自己使用了 LGPL 许可的 FFmpeg，附上这份许可的全文，并说明源码在哪里，让任何人都能编译一个改过的 FFmpeg 来替换它：
 
-- FFmpeg 本身：<https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz>，在这个包的 [release](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg_web-v0.3.0) 里也有一份。
+- FFmpeg 本身：<https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz>，在这个包的 [release](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg_web-v0.3.1) 里也有一份。
 - 改了什么：`patches/`，每个补丁都写明了改动的文件、日期、原因和对应的 FFmpeg 准确版本。
-- `ffmpeg-core.wasm` 的其余部分和编译方法：[发布标签](https://github.com/AFK-surf/pion-native/tree/ffmpeg_web-v0.3.0/packages/ffmpeg/web)下的 `build.sh` 和 `native/`。
+- `ffmpeg-core.wasm` 的其余部分和编译方法：[发布标签](https://github.com/AFK-surf/pion-native/tree/ffmpeg_web-v0.3.1/packages/ffmpeg/web)下的 `build.sh` 和 `native/`。

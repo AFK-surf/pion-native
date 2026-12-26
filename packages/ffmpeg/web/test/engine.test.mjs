@@ -476,6 +476,76 @@ test('the sound follows the parts and their speed', async () => {
   }
 });
 
+/** When each beep of `wave` begins, in seconds. */
+const beepsOf = (wave) => {
+  const found = [];
+  let last = -Infinity;
+  for (let i = 0; i < wave.length; i++) {
+    if (Math.abs(wave[i]) < 0.05) continue;
+    if (i - last > 4800) found.push(i / 48000);
+    last = i;
+  }
+  return found;
+};
+
+test('sound that begins late, has holes or is twice in the file stays with the pictures at another speed', async () => {
+  const at = (name) => join(dir, name);
+  const film = (name, ...sound) => ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=25:d=8', '-t', '8', '-i', at('beeps.wav'), ...sound, '-c:v', 'mpeg4', '-q:v', '5', at(name));
+  await Promise.all([
+    // Nothing before 1 s, from the beep at 2.75 s to 5 s, and for a moment at 6.5 s: with samples as they are, where it begins within that
+    // beep, and with AAC of which packets are lost.
+    film('holes.mkv', '-af', "asetnsamples=480,aselect='gte(t,1)*not(between(t,2.78,5))*not(between(t,6.4,6.6))'", '-c:a', 'pcm_s16le'),
+    film('lost.mkv', '-c:a', 'aac', '-bsf:a', 'noise=drop=lt(pts*tb\\,1)+between(pts*tb\\,2.85\\,5)+between(pts*tb\\,6.4\\,6.6)'),
+    // The second of these begins 0.3 s before the first one ends.
+    ffmpeg('-t', '4', '-i', at('beeps.wav'), '-c:a', 'aac', at('first.ts')),
+    ffmpeg('-ss', '3.7', '-t', '4.3', '-i', at('beeps.wav'), '-c:a', 'aac', '-output_ts_offset', '3.7', at('second.ts')),
+  ]);
+  await writeFile(at('twice.ts'), Buffer.concat([await readFile(at('first.ts')), await readFile(at('second.ts'))]));
+  const inHole = (t) => t < 1 || (t > 3 && t < 5);
+  /** Compares when the beeps of `wave`, which begins `from` s into the edit, are heard with when those of its parts are seen. */
+  const compare = (what, wave, parts, isGone, from = 0, apart = 0) => {
+    const due = [];
+    let begin = -from;
+    for (const { startUs, endUs, speed = 1, keepPitch = true } of parts) {
+      for (let t = 0.25; t < endUs / S; t += 0.5) {
+        const seen = begin + (t - startUs / S) / speed;
+        // What changes the speed alone may move a beep by half of its window, which slow motion makes longer.
+        if (t >= startUs / S && !isGone(t) && seen >= 0) due.push({ t, speed, seen, near: apart / speed + (speed === 1 || !keepPitch ? 0.01 : 0.045 / Math.min(speed, 1)) });
+      }
+      begin += (endUs - startUs) / S / speed;
+    }
+    const heard = beepsOf(wave);
+    assert.equal(heard.length, due.length, `${what}: beeps at ${heard.map((x) => x.toFixed(2))}, not at ${due.map(({ seen }) => seen.toFixed(2))}`);
+    due.forEach(({ t, speed, seen, near }, i) => assert.ok(Math.abs(heard[i] - seen) < near, `${what}: ${t} s at ${speed} is heard at ${heard[i]}, not ${seen}`));
+  };
+  const parts = [
+    { startUs: 0, endUs: 8 * S, speed: 2 }, { startUs: 4 * S, endUs: 7 * S, speed: 0.5 }, { startUs: 2.2 * S, endUs: 3.4 * S, speed: 0.3 },
+    { startUs: 0, endUs: 8 * S, speed: 2, keepPitch: false }, { startUs: 2.5 * S, endUs: 5.5 * S, speed: 0.7, keepPitch: false }, { startUs: 4 * S, endUs: 7 * S },
+  ];
+  for (const name of ['holes.mkv', 'lost.mkv']) {
+    for (const [how, more] of Object.entries({ alone: {}, 'with a mix': { volume: 1.2 }, 'as one of several': { canvas: { width: 160, height: 90, fps: 25 } } })) {
+      compare(`${name} ${how}`, await waveOf((await exported(name, 'in-step.mp4', { ...more, parts })).path), parts, inHole);
+    }
+    // While it plays, from before the first sound and from within a hole.
+    for (const [fromUs, part] of [[0.2 * S, { startUs: 0, endUs: 3 * S, speed: 2 }], [S, { startUs: 2.5 * S, endUs: 6.2 * S, speed: 1.5 }]]) {
+      const r = await played(name, { parts: [part] }, { fromUs });
+      const bytes = Buffer.from(r.sound, 'base64');
+      const samples = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
+      const wave = new Float32Array(48000 * 3);
+      r.pieces.reduce((n, [when, length]) => { // each where it is heard, since playing may leave a hole empty
+        wave.set(samples.subarray(n, n + length), Math.round(when * 48000));
+        return n + length;
+      }, 0);
+      compare(`${name} played from ${fromUs / S} s`, wave, [part], inHole, r.at[0] / S);
+    }
+  }
+  // Up to a tenth of a second of what is there twice may stay, as at normal speed.
+  for (const speed of [2, 0.5]) {
+    const all = [{ startUs: 0, endUs: 7.5 * S, speed }];
+    compare(`twice at ${speed}`, await waveOf((await exported('twice.ts', 'once.mp4', { parts: all })).path), all, () => false, 0, 0.1);
+  }
+});
+
 // Frames of the page as RGBA, one for each edit.
 const frames = (name, edits, atUs = 0) => page.run(async (name, edits, atUs) => {
   const media = await load(name);
@@ -722,7 +792,7 @@ const played = (name, edit, options = {}, by = 'browser') => page.run(async (nam
       return n + buffer.length;
     }, 0);
     return {
-      how, ms, at, states, gaps, late: pieces.some((p) => p.late), positionUs: playback.positionUs, sound: await base64(new Blob([sound])), right: await base64(new Blob([right])),
+      how, ms, at, states, gaps, late: pieces.some((p) => p.late), pieces: pieces.map((p) => [p.when - pieces[0].when, p.buffer.length]), positionUs: playback.positionUs, sound: await base64(new Blob([sound])), right: await base64(new Blob([right])),
       picture: shown && [await base64(shown.pixels), await base64(pixels(same))],
     };
   } finally {
@@ -5157,6 +5227,8 @@ test('sound whose times lie beside its samples is not torn to pieces: every seco
     whole: () => [{ volume: 0.9 }],
     'only split': () => [{ volume: 0.9, parts: [{ startUs: 0, endUs: 1.32 * S }, { startUs: 1.32 * S, endUs: 4 * S }] }],
     'as music': (name) => [{ volume: 0 }, { sounds: [{ name, volume: 0.9 }] }],
+    'at a third': () => [{ volume: 0.9, parts: [{ startUs: 0, endUs: 1.3 * S, speed: 0.33 }] }],
+    'at a tenth, with its pitch': () => [{ volume: 0.9, parts: [{ startUs: 0, endUs: 0.4 * S, speed: 0.1, keepPitch: false }] }],
   };
   for (const [what, how] of Object.entries(cases)) {
     const a = await heard('times-even.mp4', `times-even-${what.replaceAll(' ', '-')}.mp4`, ...how('times-even.mp4'));

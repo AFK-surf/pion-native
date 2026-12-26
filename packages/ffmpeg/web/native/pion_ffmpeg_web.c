@@ -581,6 +581,7 @@ typedef struct job {
     int64_t mask_of[4];         // the width, height, radius and opacity that `mask` was made for
     AVFrame *sound;             // and the caller of a preview the sound here
     int64_t sound_at;           // the samples that the filters got, at first_sound's rate
+    int64_t part_sound_at;      // and those of the current part that the filters for its speed got
     int64_t sound_until_us;     // and up to where the current part gave some, by its file
     AVFrame *first_sound;       // has the format, rate and channels that all sound is brought to
     AVFrame *other_sound;       // and this one those that `to_first` was made for
@@ -2097,11 +2098,11 @@ static int feed_silence(job_t *j, int64_t until) {
 // Gives sound of a part to the filters, sample after sample, for at most as long as the pictures: what is missing is
 // silent. It begins where the part does, to a hundredth of a second. From there on a tenth of a second is no gap yet: the times
 // in a file may lie that far beside its samples, now before and now behind them (those of WMA by up to 0.05 s, packet by packet),
-// and silence at each of them would tear the sound to pieces.
+// and silence at each of them would tear the sound to pieces. In slow motion they lie further apart.
 static int place_audio(job_t *j, AVFrame *f) {
     const int rate = j->first_sound->sample_rate;
     const int begins = j->sound_at <= av_rescale(j->offset_us, rate, 1000000) && !sound_goes_on(j, j->part);
-    const int64_t near = begins ? rate / 100 : rate / 10;
+    const int64_t near = begins ? rate / 100 : FFMAX(rate / 10, sped(j, rate / 10));
     int64_t at = av_rescale(f->pts, rate, 1000000);
     int rc = at - j->sound_at > near ? feed_silence(j, at) : 0;
     int64_t skip = j->sound_at - at > near ? j->sound_at - at : 0;
@@ -2136,6 +2137,52 @@ static int drain_part_audio(job_t *j) {
         }
     }
     return 0;
+}
+
+// What the part's own filters still have goes on, and they are ready for another beginning.
+static int end_part_audio(job_t *j, int64_t end_us) {
+    int rc = 0;
+    if (j->part_audio.graph != NULL) {
+        rc = chain_close(&j->part_audio, end_us);
+        rc = rc < 0 ? rc : drain_part_audio(j);
+        chain_reset(&j->part_audio);
+    }
+    return rc;
+}
+
+// Gets sound ready for the filters that change its speed. atempo asks for the time of the first alone, gives that on as it
+// came, and counts samples from there: it would close a hole in the sound, and all behind that would be heard too early. So the
+// filters end at a hole and begin anew behind it, and what the file has twice is left out. What counts as a hole, place_audio
+// says; here it goes by the time of the file. Nothing may be left of `f`.
+static int before_speed(job_t *j, AVFrame *f) {
+    const int rate = f->sample_rate;
+    const int64_t at = av_rescale(f->pts, rate, 1000000);
+    int rc = 0;
+    if (j->part_audio.graph != NULL && at - j->part_sound_at > rate / 10) {
+        AVFrame *waits = av_frame_alloc(); // since drain_part_audio takes the reader's frame, which `f` may be
+        if (waits == NULL) {
+            return AVERROR(ENOMEM);
+        }
+        av_frame_move_ref(waits, f);
+        rc = end_part_audio(j, waits->pts);
+        av_frame_move_ref(f, waits);
+        av_frame_free(&waits);
+        rc = rc < 0 ? rc : feed_silence(j, av_rescale(j->offset_us + sped(j, f->pts), rate, 1000000));
+    }
+    if (j->part_audio.graph == NULL) {
+        j->part_sound_at = at;
+    }
+    const int64_t twice = j->part_sound_at - at;
+    if (twice > rate / 10) {
+        const int skip = (int)FFMIN(twice, f->nb_samples);
+        cut_samples(f, skip, f->nb_samples - skip);
+        f->pts = av_rescale(j->part_sound_at, 1000000, rate);
+    }
+    j->part_sound_at += f->nb_samples;
+    if (j->keep_pitch) {
+        f->pts = sped(j, f->pts); // asetrate does that by itself
+    }
+    return rc;
 }
 
 static int same_sound(const AVFrame *a, const AVFrame *b) {
@@ -2237,6 +2284,12 @@ static int take_audio(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     if (j->speed == 1000000 && j->part_audio.text[0] == 0) {
         f->pts += j->offset_us;
         return place_audio(j, f);
+    }
+    if (j->speed != 1000000) {
+        rc = before_speed(j, f);
+        if (rc < 0 || f->nb_samples == 0) {
+            return rc;
+        }
     }
     f->time_base = US;
     if (j->part_audio.graph == NULL) {
@@ -7160,12 +7213,8 @@ static int end_part(job_t *j) {
     if (rc >= 0) {
         rc = push_last_audio(j);
     }
-    if (rc >= 0 && j->part_audio.graph != NULL) {
-        rc = chain_close(&j->part_audio, j->sound_end_us - j->start_us);
-        if (rc >= 0) {
-            rc = drain_part_audio(j);
-        }
-        chain_reset(&j->part_audio);
+    if (rc >= 0) {
+        rc = end_part_audio(j, j->sound_end_us - j->start_us);
     }
     if (rc >= 0 && j->sounds && j->copy.audio == NULL && (j->joined || j->part + 1 < j->n_parts) && !sound_goes_on(j, j->part + 1)) {
         rc = feed_silence(j, INT64_MAX);

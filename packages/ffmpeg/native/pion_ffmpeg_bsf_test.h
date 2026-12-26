@@ -62,7 +62,8 @@ static void tiny_units(int hevc, units_t *u) {
     split_units(u);
 }
 
-// The three pictures as a file, `times` over. `label`: the container calls them BT.2020, whatever the stream says.
+// The three pictures as a file, `times` over. `label`: the container calls them BT.2020 with 1 HLG, with 2 PQ and how bright it
+// gets, 3 BT.709, or 4 P3 with PQ, whatever the stream says.
 static void make_tiny(const char *to, int hevc, int times, int label, int rate) {
     units_t u;
     tiny_units(hevc, &u);
@@ -86,9 +87,21 @@ static void make_tiny(const char *to, int hevc, int times, int label, int rate) 
     memcpy(par->extradata, u.bytes, (size_t)u.at[head]);
     par->extradata_size = u.at[head];
     if (label) {
-        par->color_primaries = AVCOL_PRI_BT2020;
-        par->color_trc = AVCOL_TRC_ARIB_STD_B67;
-        par->color_space = AVCOL_SPC_BT2020_NCL;
+        par->color_primaries = label == 3 ? AVCOL_PRI_BT709 : label == 4 ? AVCOL_PRI_SMPTE432 : AVCOL_PRI_BT2020;
+        par->color_trc = label == 3 ? AVCOL_TRC_BT709 : label == 1 ? AVCOL_TRC_ARIB_STD_B67 : AVCOL_TRC_SMPTE2084;
+        par->color_space = label == 3 ? AVCOL_SPC_BT709 : AVCOL_SPC_BT2020_NCL;
+    }
+    if (label == 2) { // made on a display with the colours of P3
+        const AVContentLightMetadata light = {.MaxCLL = 1000, .MaxFALL = 400};
+        const AVMasteringDisplayMetadata display = {
+            .display_primaries = {{{34000, 50000}, {16000, 50000}}, {{13250, 50000}, {34500, 50000}}, {{7500, 50000}, {3000, 50000}}},
+            .white_point = {{15635, 50000}, {16450, 50000}},
+            .min_luminance = {50, 10000},
+            .max_luminance = {1000, 1},
+            .has_primaries = 1,
+            .has_luminance = 1};
+        TELL(AV_PKT_DATA_CONTENT_LIGHT_LEVEL, &light);
+        TELL(AV_PKT_DATA_MASTERING_DISPLAY_METADATA, &display);
     }
     st->time_base = (AVRational){1, rate};
     CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
@@ -791,6 +804,51 @@ static void join_as_flv(const char *to, const char *a, const char *b) {
     av_packet_free(&pkt);
 }
 
+// FFmpeg before 8.1 forgets what the container says of colours where HEVC's stream says nothing.
+static int keeps_label(int hevc) { return !hevc || avformat_version() >= AV_VERSION_INT(62, 12, 100); }
+
+static uint64_t sum_first(const char *path) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, [PION_FFMPEG_RCFG_THREADS] = 1}, info[9];
+    uint8_t *x = NULL;
+    int64_t h = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(h > 0);
+    int64_t n = pion_ffmpeg_reader_next(h, &x, info);
+    CHECK(n > 0);
+    uint64_t sum = sum_of(x, (int)n);
+    pion_ffmpeg_free(x);
+    EQ(pion_ffmpeg_reader_close(h), 0);
+    return sum;
+}
+
+// The colours of a picture are made with the matrix that the stream names, else with the container's, else with the usual one.
+static void test_told_matrix(void) {
+    static const char *const BT709[2] = {"h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
+                                         "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"};
+    char path[512], told[512];
+    for (int hevc = 0; hevc < 2; hevc++) {
+        make_tiny(at(path, "tiny.mp4"), hevc, 1, 0, 12800);
+        uint64_t usual = sum_first(path);
+        EQ(copy_with(path, at(told, "told.mp4"), PION_FFMPEG_COPY_ALL, "v", BT709[hevc]), 0);
+        uint64_t bt709 = sum_first(told);
+        CHECK(bt709 != usual);
+        make_tiny(path, hevc, 1, 3, 12800);
+        EQ(sum_first(path), keeps_label(hevc) ? bt709 : usual);
+        int64_t len = 0, k = 0; // the stream says BT.709 still, and the container BT.601
+        uint8_t *bytes = slurp(told, &len);
+        while (k + 14 <= len && memcmp(bytes + k, "colrnclx", 8) != 0) {
+            k++;
+        }
+        CHECK(k + 14 <= len && bytes[k + 13] == AVCOL_SPC_BT709);
+        bytes[k + 13] = AVCOL_SPC_SMPTE170M;
+        FILE *f = fopen(told, "wb");
+        CHECK(f != NULL && fwrite(bytes, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
+        free(bytes);
+        EQ(sum_first(told), bt709);
+        CHECK(unlink(path) == 0 && unlink(told) == 0);
+    }
+    printf("ok who says the matrix\n");
+}
+
 static void join_bytes(const char *to, const char *a, const char *b) {
     FILE *f = fopen(to, "wb");
     CHECK(f != NULL);
@@ -805,7 +863,7 @@ static void join_bytes(const char *to, const char *a, const char *b) {
 
 // H.264 and HEVC may tell to leave out some of the coded picture, not only at the right and at the bottom. All of it is
 // left out, by a device too, and one that begins at the corner all the same gets no such film, or not from there on
-// where that changes on the way.
+// where that changes on the way. A reader that leaves the edge to its caller (`uncut`) gives all of it.
 static void test_cut_edges(void) {
     static const int none[4] = {0, 0, 0, 0}, inside[4] = {6, 10, 4, 8};
     static const int cuts[][4] = {{0, 4, 0, 14}, {2, 0, 0, 0}, {34, 0, 0, 0}, {0, 0, 2, 0}, {0, 0, 14, 10}, {6, 10, 4, 8}};
@@ -838,6 +896,17 @@ static void test_cut_edges(void) {
                     CHECK(s.said_w == s.w[0] && s.said_h == s.h[0]);
                     for (int i = 0; i < SHOWN; i++) {
                         is_part(&s, i, &all, i, cuts[c]);
+                    }
+                    unsee(&s);
+                    if (s.first == 1) {
+                        continue; // VideoToolbox cuts it off all the same
+                    }
+                    pion_ffmpeg_test_uncut(1);
+                    look_at(cut, device, 1, &s);
+                    pion_ffmpeg_test_uncut(0);
+                    EQ(s.n, SHOWN);
+                    for (int i = 0; i < SHOWN; i++) {
+                        is_part(&s, i, &all, i, none);
                     }
                     unsee(&s);
                 }

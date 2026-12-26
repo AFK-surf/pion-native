@@ -57,15 +57,17 @@ only_from() {
   return 0
 }
 
+SYSTEM=-ldl
+[ "$OS" != Darwin ] || SYSTEM="-framework CoreFoundation -framework CoreVideo"
 cc -std=c11 -O2 -Wall -Wextra -Werror -I"$L/include" "$PKG/native/pion_ffmpeg.c" "$PKG/native/pion_ffmpeg_test.c" \
-  -L"$L/lib" -Wl,-rpath,"$L/lib" -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread $([ "$OS" = Darwin ] || echo -ldl) -o "$W/ctest"
+  -L"$L/lib" -Wl,-rpath,"$L/lib" -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread $SYSTEM -o "$W/ctest"
 only_from "$W/ctest" "$L/lib/"
 "$W/ctest"
 cc -std=c11 -O2 -Wall -Wextra -Werror -I"$L/include" "$PKG/native/pion_ffmpeg.c" "$PKG/native/pion_ffmpeg_version_test.c" \
-  -L"$L/lib" -Wl,-rpath,"$L/lib" -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread $([ "$OS" = Darwin ] || echo -ldl) -o "$W/versions"
+  -L"$L/lib" -Wl,-rpath,"$L/lib" -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread $SYSTEM -o "$W/versions"
 "$W/versions"
 cc -std=c11 -O2 -Wall -Wextra -Werror -I"$L/include" "$PKG/native/pion_ffmpeg.c" "$PKG/native/pion_ffmpeg_net_test.c" \
-  -L"$L/lib" -Wl,-rpath,"$L/lib" -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread $([ "$OS" = Darwin ] || echo -ldl) -o "$W/net"
+  -L"$L/lib" -Wl,-rpath,"$L/lib" -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread $SYSTEM -o "$W/net"
 "$W/net"
 echo "ok C tests"
 

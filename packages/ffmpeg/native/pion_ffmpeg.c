@@ -230,7 +230,7 @@ static uint64_t a_fetch_sub64(volatile uint64_t *p, uint64_t v) {
 #define PION_FFMPEG_SLOT_FEED    5u
 #define PION_FFMPEG_SLOT_BELL    6u
 #define PION_FFMPEG_SLOT_PARTS   7u
-// 8u: packages/ffmpeg/web
+// 8u and 13u: packages/ffmpeg/web
 #define PION_FFMPEG_SLOT_INSPECT 9u
 #define PION_FFMPEG_SLOT_CANCEL  10u
 
@@ -685,6 +685,7 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
 #endif
         break;
     case PION_FFMPEG_E_NO_PURPOSE: own = "the app's Info.plist lacks NSCameraUsageDescription or NSMicrophoneUsageDescription"; break;
+    case PION_FFMPEG_E_SURFACES_HELD: own = "as many pictures are held in the video hardware's memory as `surfaces` allows: close one"; break;
     case PION_FFMPEG_E_MP4_ONLY: own = "only MP4 and MOV can hide a beginning or have their index first"; break;
     case PION_FFMPEG_E_HIDE_LATER: own = "only the first clip can hide its beginning"; break;
     case PION_FFMPEG_E_BSF_REFUSED: own = "a bitstream filter that is not allowed"; break;
@@ -2503,6 +2504,10 @@ typedef struct reader {
     int from_corner;  // it begins at the corner of the coded picture, whatever the stream cuts off there
     int unfit;        // and so it is not for what comes now (`begins_inside`)
     int by_device;    // the last picture was decoded by one
+    // Pictures that stay in its memory (pion_ffmpeg_surface.h):
+    int surfaces;      // so many at once; 0 = none
+    AVBufferRef *held; // one reference is the reader's, and one is of each of them, since they may outlive it
+    int waits;         // there was no room for the one in `frame`
     // While a device decodes: the video packets from the last keyframe that it has shown, for `leave_device`.
     kept_t *kept;
     int n_kept, kept_cap;
@@ -2532,6 +2537,7 @@ typedef struct reader {
     int64_t last_skipped_pts;
     int64_t last_skipped_dur;
 
+    int may_stay; // the caller of this call takes a surface too
     int want_w, want_h, want_rate, want_channels, want_float, threads, upright, to_sdr, hardware, deep;
     int by_command; // opens an MPEG-TS as the `ffmpeg` command does, which looks for the streams of every programme
     int uncut; // the decoders leave the edge that the codec wants cut off to the caller
@@ -2563,6 +2569,22 @@ static int breaks_off(reader_t *r, int64_t end_us);
 static int lacks_all(const reader_t *r, int stream, int64_t end_us);
 #endif
 static int32_t cut_says(reader_t *r, const char *copied);
+// pion_ffmpeg_surface.h
+#if !defined(__EMSCRIPTEN__)
+static int stays(const reader_t *r, const AVFrame *f);
+static int is_full(const reader_t *r);
+static int64_t give_surface(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, int64_t *info);
+static int64_t surface_out(uint8_t **out, int64_t *info);
+static void surface_drop(uint8_t *out);
+#else
+static int stays(const reader_t *r, const AVFrame *f) { return (void)r, (void)f, 0; }
+static int is_full(const reader_t *r) { return (void)r, 0; }
+static int64_t give_surface(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, int64_t *info) {
+    return (void)r, (void)pts, (void)dur, (void)out, (void)info, PION_FFMPEG_E_BAD_ARG;
+}
+static int64_t surface_out(uint8_t **out, int64_t *info) { return (void)out, (void)info, PION_FFMPEG_E_BAD_ARG; }
+static void surface_drop(uint8_t *out) { (void)out; }
+#endif
 #define CUT_KEEP "; with `keep_cut` the copy keeps what can be read of it"
 
 static int mem_read(void *opaque, uint8_t *buf, int size) {
@@ -2718,6 +2740,7 @@ static void reader_free(reader_t *r) {
         av_frame_unref(r->last_skipped);
         r->has_last_skipped = 0;
     }
+    av_buffer_unref(&r->held);
     tone_drop(&r->tone);
     sws_freeContext(r->sws);
     apart_free(&r->apart);
@@ -2741,7 +2764,10 @@ void pion_ffmpeg_test_device_fails(int picture, int packet, int64_t kept_bytes) 
 static int test_fails(const reader_t *r, int *at) { return r->fetched != NULL && *at >= 0 && (*at)-- == 0; }
 static _Thread_local int t_no_scaler; // swscale cannot do what it is asked for
 void pion_ffmpeg_test_no_scaler(int fails) { t_no_scaler = fails; }
+static _Thread_local int t_uncut; // readers opened from now on leave the edge on, as the transcoder's do
+void pion_ffmpeg_test_uncut(int on) { t_uncut = on; }
 #define NO_SCALER t_no_scaler
+#define UNCUT t_uncut
 #define FAILS_AT_PICTURE(r) test_fails(r, &t_fail_picture)
 #define FAILS_AT_PACKET(r) test_fails(r, &t_fail_packet)
 #define PRETEND_DEVICE (t_fail_picture >= 0 || t_fail_packet >= 0)
@@ -2749,6 +2775,7 @@ void pion_ffmpeg_test_no_scaler(int fails) { t_no_scaler = fails; }
 #define KEPT_MAX t_kept_bytes
 #else
 #define NO_SCALER 0
+#define UNCUT 0
 #define FAILS_AT_PICTURE(r) 0
 #define FAILS_AT_PACKET(r) 0
 #define PRETEND_DEVICE 0
@@ -2848,7 +2875,7 @@ static int fetch(reader_t *r) {
     int rc = cuda ? copy_from_cuda(r->fetched, r->frame, r->video.ctx) : av_hwframe_transfer_data(r->fetched, r->frame, 0);
     rc = rc < 0 ? rc : av_frame_copy_props(r->fetched, r->frame);
     // Of a picture in a device's memory FFmpeg cuts off the right and the bottom only, and leaves the rest to the caller.
-    rc = rc < 0 ? rc : av_frame_apply_cropping(r->fetched, AV_FRAME_CROP_UNALIGNED);
+    rc = rc < 0 || r->uncut ? rc : av_frame_apply_cropping(r->fetched, AV_FRAME_CROP_UNALIGNED);
     av_frame_unref(r->frame);
     if (rc < 0) {
         av_frame_unref(r->fetched);
@@ -2878,6 +2905,7 @@ static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecC
         c->thread_type = FF_THREAD_SLICE; // each other thread would keep a picture back
     }
     c->max_pixels = PION_FFMPEG_MAX_PIXELS;
+    r->uncut |= UNCUT;
     c->apply_cropping = !r->uncut;
     c->flags |= AV_CODEC_FLAG_UNALIGNED; // or up to 62 pixels stay at the left that are to be cut off
 #if LIBAVCODEC_VERSION_MAJOR >= 60
@@ -3085,6 +3113,12 @@ static int32_t check_reader_cfg(const int64_t *cfg) {
         cfg[PION_FFMPEG_RCFG_VIDEO] < 0 || cfg[PION_FFMPEG_RCFG_AUDIO] < 0 || cfg[PION_FFMPEG_RCFG_TRACKS] < 0) {
         return PION_FFMPEG_E_BAD_ARG;
     }
+    int64_t surfaces = cfg[PION_FFMPEG_RCFG_SURFACES];
+    int rgba_only = w != 0 || h != 0 || cfg[PION_FFMPEG_RCFG_DEEP] != 0;
+    if (surfaces < 0 || surfaces > PION_FFMPEG_MAX_SURFACES ||
+        (surfaces > 0 && (rgba_only || cfg[PION_FFMPEG_RCFG_HARDWARE] == 0))) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
     const int64_t *track = cfg + PION_FFMPEG_RCFG_CELLS;
     if (cfg[PION_FFMPEG_RCFG_TRACKS] > PION_FFMPEG_MAX_TRACKS) {
         return PION_FFMPEG_E_LIMIT;
@@ -3188,10 +3222,12 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     r->to_sdr = cfg[PION_FFMPEG_RCFG_TO_SDR] != 0;
     r->deep = cfg[PION_FFMPEG_RCFG_DEEP] != 0;
     r->hardware = cfg[PION_FFMPEG_RCFG_HARDWARE] != 0;
+    r->surfaces = (int)cfg[PION_FFMPEG_RCFG_SURFACES];
+    r->held = r->surfaces > 0 ? av_buffer_allocz(1) : NULL;
     r->pkt = av_packet_alloc();
     r->frame = av_frame_alloc();
     r->fmt = avformat_alloc_context();
-    if (r->pkt == NULL || r->frame == NULL || r->fmt == NULL) {
+    if (r->pkt == NULL || r->frame == NULL || r->fmt == NULL || (r->surfaces > 0 && r->held == NULL)) {
         return PION_FFMPEG_E_NOMEM;
     }
     return 0;
@@ -3763,14 +3799,10 @@ static int matrix_turn(const int32_t *m, turn_t *turn) {
     return 0;
 }
 
-// The size `*w` x `*h` pictures of a stream are shown with, and how to turn them; as they are unless the reader
-// was asked for upright ones. `f` is the picture, if there is one yet: it may say more than the stream.
-// 0 = it lies at an angle that is left to the caller.
+// The size `*w` x `*h` pictures of a stream are shown with, and how to turn them for that. `f` is the picture, if there is
+// one yet: it may say more than the stream. 0 = it lies at an angle that is left to the caller.
 static int shown_as(reader_t *r, AVStream *st, AVFrame *f, int64_t *w, int64_t *h, turn_t *turn) {
     memset(turn, 0, sizeof(*turn));
-    if (!r->upright) {
-        return 1;
-    }
     AVRational sar = av_guess_sample_aspect_ratio(r->fmt, st, f);
     if (sar.num > 0 && sar.den > 0) { // the side that is too short gets longer, as `uprightSize` in web/src/edit.js does it
         int64_t *side = sar.num < sar.den ? h : w, *other = side == h ? w : h;
@@ -4276,14 +4308,35 @@ static double told_peak(const reader_t *r) {
     return peak >= 1 ? peak : 0;
 }
 
+// How the colours of a frame are to be read, which it says itself or its stream does.
+static enum AVColorTransferCharacteristic transfer_of(const reader_t *r) {
+    enum AVColorTransferCharacteristic own = r->frame->color_trc;
+    return own != AVCOL_TRC_UNSPECIFIED ? own : r->fmt->streams[r->video.index]->codecpar->color_trc;
+}
+
+static enum AVColorPrimaries gamut_of(const reader_t *r) {
+    enum AVColorPrimaries own = r->frame->color_primaries;
+    return own != AVCOL_PRI_UNSPECIFIED ? own : r->fmt->streams[r->video.index]->codecpar->color_primaries;
+}
+
+static enum AVColorSpace matrix_of(const reader_t *r) {
+    enum AVColorSpace own = r->frame->colorspace;
+    return !no_matrix(own) ? own : r->fmt->streams[r->video.index]->codecpar->color_space;
+}
+
+// Takes into `r->light` what the container and the frame say of it.
+static void learn_light(reader_t *r) {
+    if (!r->lit) {
+        stream_light(r->fmt->streams[r->video.index], r->light);
+        r->lit = 1;
+    }
+    frame_light(r->frame, r->light);
+}
+
 // Makes `r->tone` right for the frame, an HDR one. Our own loops share it, else it is for what swscale made.
 static int32_t setup_tone(reader_t *r, enum AVColorTransferCharacteristic transfer) {
-    const AVFrame *f = r->frame;
-    const AVStream *st = r->fmt->streams[r->video.index];
-    enum AVColorPrimaries primaries =
-        f->color_primaries != AVCOL_PRI_UNSPECIFIED ? f->color_primaries : st->codecpar->color_primaries;
     double peak = transfer == AVCOL_TRC_SMPTE2084 ? told_peak(r) : 0;
-    if (!tone_ready(&r->tone, transfer, primaries, peak == 0 ? HDR_PEAK : peak)) {
+    if (!tone_ready(&r->tone, transfer, gamut_of(r), peak == 0 ? HDR_PEAK : peak)) {
         return PION_FFMPEG_E_NOMEM;
     }
     if (r->rgba != NULL) {
@@ -4378,15 +4431,8 @@ static void stretch(uint8_t *data, int64_t n, int white, int opaque) {
     }
 }
 
-// How the colours of a frame are to be read, which it says itself or its stream does.
-static enum AVColorTransferCharacteristic transfer_of(const reader_t *r) {
-    enum AVColorTransferCharacteristic own = r->frame->color_trc;
-    return own != AVCOL_TRC_UNSPECIFIED ? own : r->fmt->streams[r->video.index]->codecpar->color_trc;
-}
-
 static int32_t setup_sws(reader_t *r) {
     const AVFrame *f = r->frame;
-    const AVCodecParameters *par = r->fmt->streams[r->video.index]->codecpar;
     enum AVColorTransferCharacteristic transfer = transfer_of(r);
     int full = f->color_range == AVCOL_RANGE_JPEG, tone = r->to_sdr && is_hdr(transfer);
     enum AVPixelFormat format = plain_format(f->format, &full);
@@ -4394,14 +4440,10 @@ static int32_t setup_sws(reader_t *r) {
     full = full || (grey && f->color_range != AVCOL_RANGE_MPEG);
     int ours = !r->deep && rgba_can(format); // the rest is swscale's
     enum AVPixelFormat out = rgba_of(r->deep || (tone && !ours));
-    enum AVColorSpace matrix = matrix_or_default(f->colorspace, f->height);
-    if (!r->lit) {
-        stream_light(r->fmt->streams[r->video.index], r->light);
-        r->lit = 1;
-    }
-    frame_light(f, r->light);
-    if ((r->deep || tone) && is_hdr(transfer) && no_matrix(f->colorspace)) {
-        matrix = no_matrix(par->color_space) ? AVCOL_SPC_BT2020_NCL : par->color_space;
+    enum AVColorSpace matrix = matrix_or_default(matrix_of(r), f->height);
+    learn_light(r);
+    if ((r->deep || tone) && is_hdr(transfer) && no_matrix(matrix_of(r))) {
+        matrix = AVCOL_SPC_BT2020_NCL;
     }
     int64_t w = r->want_w;
     int64_t h = r->want_h;
@@ -4409,7 +4451,10 @@ static int32_t setup_sws(reader_t *r) {
         return PION_FFMPEG_E_LIMIT;
     }
     int64_t own_w = f->width, own_h = f->height;
-    shown_as(r, r->fmt->streams[r->video.index], r->frame, &own_w, &own_h, &r->turn);
+    memset(&r->turn, 0, sizeof(r->turn));
+    if (r->upright) {
+        shown_as(r, r->fmt->streams[r->video.index], r->frame, &own_w, &own_h, &r->turn);
+    }
     if (w == 0 && h == 0) {
         w = own_w;
         h = own_h;
@@ -4769,11 +4814,15 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
             return give_hush(r, d, out, info);
         }
 #endif
-        int rc = avcodec_receive_frame(d->ctx, r->frame);
+        int waited = d == &r->video && r->waits; // it is in `r->frame` already
+        int rc = waited ? 0 : avcodec_receive_frame(d->ctx, r->frame);
         if (rc == AVERROR(EAGAIN)) {
             return 0;
         }
         if (rc == AVERROR_EOF) {
+            if (d == &r->video && r->has_last_skipped && stays(r, r->last_skipped) && is_full(r)) {
+                return PION_FFMPEG_E_SURFACES_HELD; // the decoder says once more that this is its end
+            }
             d->done = 1;
             info[8] = d->index;
             if (d != &r->video) {
@@ -4782,8 +4831,11 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
             if (r->has_last_skipped) {
                 r->has_last_skipped = 0;
                 av_frame_move_ref(r->frame, r->last_skipped);
-                int f_rc = fetch(r);
-                int64_t n = f_rc == 0 ? give_video(r, r->last_skipped_pts, r->last_skipped_dur, out, info) : 0;
+                int stay = stays(r, r->frame);
+                int f_rc = stay ? 0 : fetch(r);
+                int64_t n = f_rc != 0 ? 0
+                            : stay    ? give_surface(r, r->last_skipped_pts, r->last_skipped_dur, out, info)
+                                      : give_video(r, r->last_skipped_pts, r->last_skipped_dur, out, info);
                 av_frame_unref(r->frame);
                 if (n > 0) {
                     if (r->video_skipped > 0) {
@@ -4794,13 +4846,14 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
             }
             return 0;
         }
-        if (rc >= 0 && d == &r->video && FAILS_AT_PICTURE(r)) {
+        if (rc >= 0 && d == &r->video && !waited && FAILS_AT_PICTURE(r)) {
             av_frame_unref(r->frame);
             rc = AVERROR_EXTERNAL;
         }
         if (rc < 0) {
             return d == &r->video && leave_device(r) ? 0 : status_of(rc);
         }
+        r->waits = 0;
         kept_t *k = d == &r->video ? packet_of(r) : NULL;
         if (k != NULL && r->fetched == NULL && k->shown > 0) {
             k->shown--;
@@ -4842,14 +4895,21 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
                 r->has_last_skipped = 0;
             }
             info[8] = d->index;
-            rc = d != &r->video ? 0 : fetch(r);
+            int stay = d == &r->video && stays(r, r->frame);
+            if (stay && is_full(r)) {
+                d->next_us = next_us;
+                r->waits = 1; // and with it all that comes behind: nothing asks for more before it is given
+                return PION_FFMPEG_E_SURFACES_HELD;
+            }
+            rc = d != &r->video || stay ? 0 : fetch(r);
             if (rc < 0 && leave_device(r)) {
                 d->next_us = next_us; // the picture comes once more
                 return 0;
             }
             n = rc < 0             ? status_of(rc)
                 : d != &r->video ? give_audio(r, d, r->frame, pts, out, info)
-                                 : give_video(r, pts, dur, out, info);
+                : stay             ? give_surface(r, pts, dur, out, info)
+                                   : give_video(r, pts, dur, out, info);
             if (n > 0) {
                 d->gave = 1;
             }
@@ -5028,34 +5088,44 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
     }
 }
 
-int64_t pion_ffmpeg_reader_next_late(int64_t h, uint8_t **out, int64_t *info) {
+// `may_stay`: the caller takes a picture that stayed where it is, too.
+static int64_t reader_next_as(int64_t h, uint8_t **out, int64_t *info, int may_stay) {
     if (out == NULL || info == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     *out = NULL;
-    memset(info, 0, 9 * sizeof(*info));
+    memset(info, 0, (may_stay ? 11 : 9) * sizeof(*info));
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     reader_t *r = s->obj;
     NET_ENTER(r);
+    r->may_stay = may_stay;
     int64_t n = reader_next(r, out, info);
-    if (n > 0 && info[0] == PION_FFMPEG_KIND_VIDEO) {
+    int is_picture = n > 0 && info[0] == PION_FFMPEG_KIND_VIDEO, stayed = is_picture && info[5] == 1;
+    if (is_picture && !stayed) {
         ((late_t *)*out)->owner = h;
     }
     NET_LOOK(r);
     int64_t st = NET_LEAVE(r, n);
     release(s);
     if (n > 0 && st < 0) { // out of a place where this reader may not read
-        if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+        if (stayed) {
+            surface_drop(*out);
+        } else if (is_picture) {
             late_free((late_t *)*out);
         } else {
             free(*out);
         }
         *out = NULL;
+        return st;
     }
-    return st;
+    return stayed ? surface_out(out, info) : st; // that takes the lock of the table, so not before `release`
+}
+
+int64_t pion_ffmpeg_reader_next_late(int64_t h, uint8_t **out, int64_t *info) {
+    return reader_next_as(h, out, info, 0);
 }
 
 int32_t pion_ffmpeg_reader_picture(int64_t h, uint8_t *picture, uint8_t *to, int64_t len) {
@@ -5118,6 +5188,16 @@ int pion_ffmpeg_test_has_device(int64_t h) { // 2 = one that says where a pictur
     return has;
 }
 #endif
+
+// The reader goes elsewhere: what it kept for the place where it was is of no use any more.
+static void forget_place(reader_t *r) {
+    forget_kept(r, r->n_kept);
+    r->kept_gap = r->catching_up = 0;
+    if (r->waits) {
+        av_frame_unref(r->frame);
+        r->waits = 0;
+    }
+}
 
 // Whether the video from here on starts with a keyframe shown by `limit`. Consumes packets.
 static int starts_by(reader_t *r, int64_t limit) {
@@ -5210,8 +5290,7 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
         }
     }
     r->eof = 0;
-    forget_kept(r, r->n_kept);
-    r->kept_gap = r->catching_up = 0;
+    forget_place(r);
     r->skip_us = pos_us;
     r->jumped_us = PION_FFMPEG_UNKNOWN;
     r->await_key = 0;
@@ -5357,8 +5436,7 @@ int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
             }
         }
         r->eof = 0;
-        forget_kept(r, r->n_kept);
-        r->kept_gap = r->catching_up = 0;
+        forget_place(r);
         r->seek_fresh = 1;
         r->seek_dropped = 0;
         r->seek_key_pts = AV_NOPTS_VALUE;
@@ -5390,8 +5468,7 @@ int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
     }
     r->eof = 0;
     r->cut = r->half = r->lacks = 0;
-    forget_kept(r, r->n_kept);
-    r->kept_gap = r->catching_up = 0;
+    forget_place(r);
     r->jumped_us = min_pts_us;
     r->await_key = 1;
     r->seek_fresh = 1;
@@ -12899,3 +12976,6 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 #include "pion_ffmpeg_packets.h"
 #include "pion_ffmpeg_tag.h"
 #include "pion_ffmpeg_transcode.h"
+#if !defined(__EMSCRIPTEN__)
+#include "pion_ffmpeg_surface.h"
+#endif

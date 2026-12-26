@@ -1,0 +1,127 @@
+// Tests for `Surface`. Only VideoToolbox gives any, and only of films it can decode, so elsewhere these see all come as
+// `Frame`. `native/pion_ffmpeg_surface_test.h` has a device that it makes up, for every system.
+
+// H.264 where the system has an encoder for it, and then VideoToolbox decodes it too.
+fn film_for_surfaces() -> Bytes {
+  let config = WriterConfig::{
+    ..writer_config(),
+    format: "mp4",
+    video: Some(VideoConfig::{ ..video_config(128, 96, 25), bit_rate: 2000000L }),
+    audio: [audio_config(48000, 2)],
+  }
+  let w = ok_or_panic(Writer::open_memory(config), "open_memory")
+  for i in 0..<FRAMES {
+    let picture = Bytes::new(128 * 96 * 4)
+    for k in 0..<picture.length() {
+      picture[k] = if k % 4 == 3 { 255.to_byte() } else { (20 + i * 6 + k / 512 % 32).to_byte() }
+    }
+    ok_or_panic(w.write_video(picture), "write_video")
+    ok_or_panic(w.write_audio(sound(i)), "write_audio")
+  }
+  let film = ok_or_panic(w.finish_bytes(), "finish_bytes")
+  ok_or_panic(w.close(), "close")
+  film
+}
+
+fn same_picture(got : VideoFrame, want : VideoFrame) -> Unit {
+  expect(got.pts_us == want.pts_us && got.duration_us == want.duration_us, "time " + got.pts_us.to_string())
+  expect(got.width == want.width && got.height == want.height, "size")
+  expect(got.rgba == want.rgba, "colours at " + got.pts_us.to_string())
+}
+
+test "surfaces: what the reader gives is the same, in the same order, wherever its pictures are" {
+  let film = film_for_surfaces()
+  let options = ReadOptions::{ ..read_options(), hardware: Hardware::Auto }
+  let plain = ok_or_panic(Reader::open_bytes(film, options), "open")
+  let r = ok_or_panic(Reader::open_bytes(film, ReadOptions::{ ..options, surfaces: 2 }), "open for surfaces")
+  let held : Array[(Surface, VideoFrame)] = []
+  let mut surfaces = 0
+  let mut pictures = 0
+  let mut open = true
+  while open {
+    let want = ok_or_panic(plain.read_frame(), "read_frame")
+    if held.length() == 2 {
+      if let Some(Video(_)) = want {
+        expect_err(r.read_decoded(), FfmpegError::Other(SURFACES_HELD), "no room")
+        let (s, f) = held.remove(0)
+        same_picture(ok_or_panic(s.rgba(), "rgba"), f)
+        ok_or_panic(s.close(), "close a surface")
+        expect_err(s.close(), FfmpegError::BadHandle, "close it twice")
+        expect_err(s.rgba(), FfmpegError::BadHandle, "rgba after close")
+        expect_err(s.with_pixel_buffer(fn(_) { () }), FfmpegError::BadHandle, "use after close")
+      }
+    }
+    match (ok_or_panic(r.read_decoded(), "read_decoded"), want) {
+      (Some(Decoded::Surface(s)), Some(Video(f))) => {
+        expect(s.pts_us == f.pts_us && s.duration_us == f.duration_us, "time of a surface")
+        expect(s.width == f.width && s.height == f.height, "size of a surface")
+        expect(s.rotation == 0 && !s.mirrored, "it lies straight")
+        expect(s.shown_width == f.width && s.shown_height == f.height, "and has square pixels")
+        held.push((s, f))
+        surfaces += 1
+        pictures += 1
+      }
+      (Some(Decoded::Frame(Video(got))), Some(Video(f))) => {
+        same_picture(got, f)
+        pictures += 1
+      }
+      (Some(Decoded::Frame(Audio(got))), Some(Audio(f))) => {
+        expect(got.pts_us == f.pts_us && got.samples == f.samples && got.pcm == f.pcm, "sound")
+      }
+      (None, None) => {
+        open = false
+      }
+      _ => panic("another kind of frame")
+    }
+    expect(ok_or_panic(r.surfaces_held(), "surfaces_held") == held.length(), "how many are held")
+  }
+  expect(pictures == FRAMES, "all of them")
+  expect(surfaces == (if r.uses_hardware() { FRAMES } else { 0 }), "where they are: " + surfaces.to_string())
+  ok_or_panic(plain.close(), "close")
+  // They outlive their reader, and what `with_pixel_buffer` gives outlives them.
+  if held.length() > 0 {
+    let (s, _) = held[0]
+    let kept = ok_or_panic(
+      s.with_pixel_buffer(
+        fn(p) {
+          expect(!ptr_is_null(p.ptr()), "a picture")
+          ok_or_panic(s.close(), "close inside")
+          expect(ok_or_panic(r.surfaces_held(), "surfaces_held") == held.length() - 1, "room at once")
+          expect(!ptr_is_null(p.ptr()), "and still there")
+          p
+        },
+      ),
+      "with_pixel_buffer",
+    )
+    expect(ptr_is_null(kept.ptr()), "nothing left of it")
+    let _ = held.remove(0)
+    expect(ok_or_panic(r.surfaces_held(), "surfaces_held") == held.length(), "no more than that")
+  }
+  ok_or_panic(r.close(), "close")
+  expect_err(r.surfaces_held(), FfmpegError::BadHandle, "surfaces_held after close")
+  expect_err(r.read_decoded(), FfmpegError::BadHandle, "read_decoded after close")
+  for item in held {
+    let (s, f) = item
+    same_picture(ok_or_panic(s.rgba(), "rgba without the reader"), f)
+    ok_or_panic(s.close(), "close without the reader")
+  }
+}
+
+test "surfaces: what cannot go with them is refused" {
+  let film = film_for_surfaces()
+  let options = ReadOptions::{ ..read_options(), hardware: Hardware::Auto, surfaces: 64 }
+  for good in [options, ReadOptions::{ ..options, upright: true, hdr: Hdr::Keep }] {
+    ok_or_panic(ok_or_panic(Reader::open_bytes(film, good), "64").close(), "close")
+  }
+  for bad in [
+    ReadOptions::{ ..options, surfaces: 65 },
+    ReadOptions::{ ..options, surfaces: -1 },
+    ReadOptions::{ ..options, hardware: Hardware::Off },
+    ReadOptions::{ ..options, width: 64 },
+    ReadOptions::{ ..options, height: 48 },
+    ReadOptions::{ ..options, pixels: Pixels::Rgba16 },
+  ] {
+    expect_err(Reader::open_bytes(film, bad), FfmpegError::BadArg, "refused")
+  }
+  expect(FfmpegError::Other(SURFACES_HELD).message().contains("surfaces"), "words for it")
+}

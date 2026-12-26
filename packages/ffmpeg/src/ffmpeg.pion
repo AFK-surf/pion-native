@@ -444,7 +444,7 @@ pub val struct ReadOptions {
   /// Pictures as players show them: turned the way the recording says (phones), mirrored where it says so, and
   /// with square pixels: the side that is too short for that gets longer. The size may be odd, which most encoders
   /// do not take. `width`, `height` and `Reader::info` are then about these: `rotation` is 0. Off, so
-  /// that programs which turn pictures by `StreamInfo.rotation` do not turn them twice.
+  /// that programs which turn pictures by `StreamInfo.rotation` do not turn them twice. A `Surface` is never turned.
   pub upright : Bool
   /// What to make of HDR. Other pictures are the same either way.
   pub hdr : Hdr
@@ -453,6 +453,10 @@ pub val struct ReadOptions {
   /// `Auto` takes work off the processor, for large pictures above all. Off, since it is not always faster and
   /// the hardware's rounding may differ. `Reader::uses_hardware` tells what came of it.
   pub hardware : Hardware
+  /// How many pictures the program may hold at once in the memory of the video hardware: see `Reader::read_decoded`, which
+  /// alone gives such. At most 64. 0, the default, is none. `BadArg` without `hardware: Hardware::Auto`, and with what only
+  /// RGBA can have: `width`, `height` and `Rgba16`.
+  pub surfaces : Int
   /// What the program says of the input: `raw_video`, `raw_audio` or `input`. `None`: FFmpeg finds out.
   pub input : Option[Input]
 }
@@ -474,6 +478,7 @@ pub fn read_options() -> ReadOptions {
     hdr: Hdr::ToSdr,
     pixels: Pixels::Rgba8,
     hardware: Hardware::Off,
+    surfaces: 0,
     input: None,
   }
 }
@@ -680,6 +685,7 @@ fn read_cells(o : ReadOptions) -> Result[Ptr, FfmpegError] {
     }
   }
   values.push(text.length().to_int64())
+  values.push(o.surfaces.to_int64())
   for i in o.audio_streams {
     values.push(i.to_int64())
   }
@@ -1472,7 +1478,7 @@ unsafe fn take_frame(cell : Ptr, n : Int64) -> Frame {
   frame_of(cell, bytes)
 }
 
-// The same of one that is still on its way, from `reader`, or from a filter: 0.
+// The same of one that is still on its way, from `reader`, or from a filter or a surface: 0.
 unsafe fn take_late(reader : Int64, cell : Ptr, n : Int64) -> Result[Frame, FfmpegError] {
   let late = ptr_read_ptr(cell, 0L)
   let data = pion_ffmpeg_late_bytes(late)
@@ -1485,6 +1491,11 @@ unsafe fn take_late(reader : Int64, cell : Ptr, n : Int64) -> Result[Frame, Ffmp
   let rc = pion_ffmpeg_reader_picture(reader, late, bytes_data_ptr(bytes), n)
   let _ = bytes.length()
   if rc == 0 { Ok(frame_of(cell, bytes)) } else { Err(error_from_status(rc)) }
+}
+
+// The frame of `n` bytes that a call of `reader` left in `cell`.
+unsafe fn frame_in(reader : Int64, cell : Ptr, n : Int64) -> Result[Frame, FfmpegError] {
+  if ptr_read_i64(cell, 8L) == 1L { take_late(reader, cell, n) } else { Ok(take_frame(cell, n)) }
 }
 
 unsafe fn frame_of(cell : Ptr, bytes : Bytes) -> Frame {
@@ -1519,8 +1530,7 @@ pub fn Reader::read_from(self : Reader) -> Result[Option[(Int, Frame)], FfmpegEr
     unsafe { ptr_free(cell) }
     return if n == 0L { Ok(None) } else { Err(error_from_status(n.to_int())) }
   }
-  let is_picture = unsafe { ptr_read_i64(cell, 8L) } == 1L
-  let frame = unsafe { if is_picture { take_late(self.handle, cell, n) } else { Ok(take_frame(cell, n)) } }
+  let frame = unsafe { frame_in(self.handle, cell, n) }
   let stream = unsafe { ptr_read_i64(cell, 72L) }.to_int()
   unsafe { ptr_free(cell) }
   Ok(Some((stream, frame?)))

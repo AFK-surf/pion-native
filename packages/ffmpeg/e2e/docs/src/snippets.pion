@@ -443,6 +443,27 @@ pub fn marked(world : World, bytes : Bytes) -> Result[Unit, ffmpeg::FfmpegError]
   Ok(())
 }
 
+extern "C" fn show(picture : Ptr, rotation : Int, mirrored : Bool) -> Unit
+
+/// Pictures that stay in the video hardware's memory.
+pub fn surfaces() -> Result[Unit, ffmpeg::FfmpegError] {
+  let options = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), hardware: ffmpeg::Hardware::Auto, upright: true, surfaces: 4 }
+  let r = ffmpeg::Reader::open("film.mov", options)?
+  while let Some(decoded) = r.read_decoded()? {
+    match decoded {
+      Surface(s) => {
+        // A native function of the program's own, which gives the `CVPixelBufferRef` to a layer
+        s.with_pixel_buffer(fn(picture) { unsafe { show(picture.ptr(), s.rotation, s.mirrored) } })?
+        s.close()?
+      }
+      Frame(Video(f)) => send(f.rgba) // Ready to be shown
+      Frame(Audio(f)) => send(f.pcm)
+    }
+  }
+  r.close()?
+  Ok(())
+}
+
 /// Packets and frames.
 pub fn packets_and_frames() -> Result[Unit, ffmpeg::FfmpegError] {
   let pr = ffmpeg::PacketReader::open(ffmpeg::Source::File("in.mp4"), stream=Some(0), start_us=Some(1000000L), end_us=Some(5000000L))?

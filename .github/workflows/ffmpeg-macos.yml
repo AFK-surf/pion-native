@@ -118,7 +118,8 @@ jobs:
           wait "$P1"
           wait "$P2"
           clang "$W/pion_ffmpeg.o" "$W/pion_ffmpeg_test.o" -L"$FF/lib" -Wl,-rpath,"$FF/lib" \
-            -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread -o "$W/ctest"
+            -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread \
+            -framework CoreFoundation -framework CoreVideo -o "$W/ctest"
           T1=$(date +%s)
           echo "Compile took $((T1 - T0))s"
 

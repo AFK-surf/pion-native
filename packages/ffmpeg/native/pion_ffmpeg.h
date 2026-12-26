@@ -77,6 +77,9 @@ extern "C" {
 #define PION_FFMPEG_E_NO_CAPTURE    (-10126) // nothing here can: another system, or a screen of Wayland
 #define PION_FFMPEG_E_NO_PURPOSE    (-10127) // macOS: the app does not say what it wants the camera or the microphone for
 
+// `reader_next_decoded`: as many pictures are held as RCFG_SURFACES allows. The one that is due waits: close another, call again.
+#define PION_FFMPEG_E_SURFACES_HELD (-10131)
+
 // Filter graphs.
 #define PION_FFMPEG_E_FILTER_REFUSED (-10020) // a filter or an option that reaches outside the graph
 #define PION_FFMPEG_E_NO_FILTER      (-10021) // this FFmpeg build has no such filter
@@ -99,6 +102,7 @@ extern "C" {
 #define PION_FFMPEG_MAX_CHANNELS  64
 #define PION_FFMPEG_NAME_CAP      64
 #define PION_FFMPEG_MAX_TRACKS    32   // of sound, read or written at once
+#define PION_FFMPEG_MAX_SURFACES  64   // of one reader, held at once
 #define PION_FFMPEG_MAX_TAGS      1024 // of one stream, or of the file
 #define PION_FFMPEG_MAX_CHAPTERS  10000
 #define PION_FFMPEG_MAX_CUES      1000000 // of one file
@@ -159,7 +163,10 @@ void pion_ffmpeg_free(void *p);
 #define PION_FFMPEG_RCFG_FLOAT    11 // samples as 32-bit floats instead of 16-bit integers
 #define PION_FFMPEG_RCFG_DEEP     12 // pictures with 16 bits a colour
 #define PION_FFMPEG_RCFG_INPUT    13 // bytes of what the caller says of the input (see remux_input), behind the listed streams
-#define PION_FFMPEG_RCFG_CELLS    14
+// How many pictures the caller may hold where the video hardware put them (`reader_next_decoded`); 0 = none. Needs HARDWARE,
+// and E_BAD_ARG with what only RGBA can have: WIDTH, HEIGHT, DEEP.
+#define PION_FFMPEG_RCFG_SURFACES 14
+#define PION_FFMPEG_RCFG_CELLS    15
 
 // What the caller says of an input. Right after one of these, `strerror` on the same thread names the option or format,
 // and for a refused one what to do instead.
@@ -348,6 +355,27 @@ int32_t pion_ffmpeg_reader_picture(int64_t h, uint8_t *picture, uint8_t *to, int
 // Where the bytes of `picture` lie until then, if they are there already, one row behind the other; else NULL, and for more
 // than 16 MiB, where reader_picture asks for large pages.
 const uint8_t *pion_ffmpeg_late_bytes(const uint8_t *picture);
+
+// `reader_next_late`, but a picture may stay in the memory of the video hardware, uncopied: info[5] is 1 then, info[6] a handle
+// for the functions below, `*out` NULL, and the call returns 1. The caller closes it. `info` has 11 cells here: such a picture
+// is to be mirrored, left to right, if info[8] is 1, then turned clockwise by info[7] degrees (0, 90, 180, 270) and shown with
+// the size info[9] x info[10]. RCFG_UPRIGHT and RCFG_TO_SDR are only about RGBA.
+// So far only VideoToolbox (macOS, iOS) does that; pictures of others, those decoded in software and those of films cut off at
+// the left or the top come as `reader_next_late` gives them, with 0 in info[5]. With as many held as RCFG_SURFACES says the
+// call answers E_SURFACES_HELD, and what comes next, sound too, waits.
+int64_t pion_ffmpeg_reader_next_decoded(int64_t h, uint8_t **out, int64_t *info);
+// How many pictures of this reader are held.
+int32_t pion_ffmpeg_reader_surfaces(int64_t h);
+
+// `*picture` is the system's own object, a CVPixelBufferRef, with the colours of the film said on it. It stays readable until
+// `*hold` goes to `surface_return`, exactly once, also when the surface or its reader is closed before.
+int32_t pion_ffmpeg_surface_borrow(int64_t h, void **picture, void **hold);
+void pion_ffmpeg_surface_return(void *hold);
+// This very picture as `reader_next_late` would have given it. `*out` goes to `reader_picture`, with 0 for the reader. The
+// surface stays.
+int64_t pion_ffmpeg_surface_rgba(int64_t h, uint8_t **out, int64_t *info);
+// From here on the hardware may write into that memory again. Waits for nobody.
+int32_t pion_ffmpeg_surface_close(int64_t h);
 
 // Whether the last picture was decoded in hardware (0 / 1).
 int32_t pion_ffmpeg_reader_hardware(int64_t h);

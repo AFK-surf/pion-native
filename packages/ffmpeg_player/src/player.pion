@@ -292,6 +292,7 @@ struct PlayerCore {
   mut video_q_bytes : Int64
   mut video_eof : Bool
   mut video_last_pts_us : Int64
+  mut video_last_end_us : Int64
   mut audio_q : Array[QueuedAudio]
   mut audio_q_us : Int64
   mut audio_eof : Bool
@@ -301,6 +302,7 @@ struct PlayerCore {
   // Presentation & counters
   mut shown_any : Bool
   mut last_shown_pts_us : Int64
+  mut last_video_shown_mono_us : Int64
   mut dropped_frames : Int64
   mut repeated_frames : Int64
   mut preview_frames_queued : Int
@@ -317,7 +319,12 @@ fn PlayerCore::freeze_sys_clock(self : PlayerCore, now : Int64) -> Unit {
   if self.sys_running {
     let dt = (now - self.sys_base_mono_us).max(0L)
     let adv = (dt.to_double() * self.rate.to_double()).to_int64()
-    self.sys_base_media_us = self.sys_base_media_us + adv
+    let mut to = self.sys_base_media_us + adv
+    if let Some(d) = self.duration_us {
+      let cap = d.max(self.video_last_end_us)
+      to = to.min(cap).max(self.sys_base_media_us)
+    }
+    self.sys_base_media_us = to
     self.sys_base_mono_us = now
     self.sys_running = false
   }
@@ -426,7 +433,11 @@ fn PlayerCore::clock_us(
   if self.sys_running {
     let dt = (now - self.sys_base_mono_us).max(0L)
     let adv = (dt.to_double() * self.rate.to_double()).to_int64()
-    let pos = self.sys_base_media_us + adv
+    let mut pos = self.sys_base_media_us + adv
+    if let Some(d) = self.duration_us {
+      let cap = d.max(self.video_last_end_us)
+      pos = pos.min(cap).max(self.sys_base_media_us)
+    }
     self.last_position_us = pos
     pos
   } else {
@@ -454,9 +465,17 @@ fn PlayerCore::video_q_enough(self : PlayerCore) -> Bool {
   span_us >= target_us
 }
 
-/// Estimate currently buffered media duration ahead of playback position (microseconds).
-fn PlayerCore::buffered_us(self : PlayerCore, pos_us : Int64, clk : Option[AudioClock]) -> Int64 {
-  let v_buf = if !self.has_video || self.video_eof {
+/// True for local seekable sources (`File` / `Bytes`), false for network/streaming (`Feed` / `Stream`).
+fn PlayerCore::is_local_source(self : PlayerCore) -> Bool {
+  match self.source {
+    File(_) | Bytes(_) => true
+    _ => false
+  }
+}
+
+/// Estimate currently buffered video duration ahead of playback position (microseconds).
+fn PlayerCore::video_buffered_us(self : PlayerCore, pos_us : Int64) -> Int64 {
+  if !self.has_video || self.video_eof {
     10000000L
   } else if self.video_q.is_empty() {
     0L
@@ -469,7 +488,11 @@ fn PlayerCore::buffered_us(self : PlayerCore, pos_us : Int64, clk : Option[Audio
       ahead
     }
   }
-  let a_buf = if !self.has_audio || self.audio_eof {
+}
+
+/// Estimate currently buffered audio duration ahead of playback position (microseconds).
+fn PlayerCore::audio_buffered_us(self : PlayerCore, clk : Option[AudioClock]) -> Int64 {
+  if !self.has_audio || self.audio_eof {
     10000000L
   } else {
     let sink_buf = match clk {
@@ -482,6 +505,12 @@ fn PlayerCore::buffered_us(self : PlayerCore, pos_us : Int64, clk : Option[Audio
     }
     sink_buf + self.audio_q_us
   }
+}
+
+/// Estimate currently buffered media duration ahead of playback position (microseconds).
+fn PlayerCore::buffered_us(self : PlayerCore, pos_us : Int64, clk : Option[AudioClock]) -> Int64 {
+  let v_buf = self.video_buffered_us(pos_us)
+  let a_buf = self.audio_buffered_us(clk)
   if self.has_video && self.has_audio {
     v_buf.min(a_buf)
   } else if self.has_video {
@@ -489,6 +518,58 @@ fn PlayerCore::buffered_us(self : PlayerCore, pos_us : Int64, clk : Option[Audio
   } else {
     a_buf
   }
+}
+
+/// Buffer level that governs `Buffering` transitions:
+/// - When audio is present, only audio starvation triggers `Buffering` (slow video decode skips frames instead).
+/// - Local video-only (`File` / `Bytes`) never enters `Buffering` after first picture.
+/// - Streaming video-only (`Feed` / `Stream`) keeps `Buffering` on video underrun so network stalls don't skip segments.
+fn PlayerCore::buffering_level_us(self : PlayerCore, pos_us : Int64, clk : Option[AudioClock]) -> Option[Int64] {
+  if self.has_audio {
+    Some(self.audio_buffered_us(clk))
+  } else if self.has_video {
+    if self.is_local_source() {
+      None
+    } else {
+      Some(self.video_buffered_us(pos_us))
+    }
+  } else {
+    None
+  }
+}
+
+/// Compute `Reader::set_video_skip_before` threshold before the next video read.
+/// Returns `None` while paused/buffering/ended/seeking, before the first picture after open/seek,
+/// or when no picture has been shown for >= 250ms (anti-freeze guarantee).
+fn PlayerCore::video_skip_threshold(
+  self : PlayerCore,
+  clk : Option[AudioClock],
+  now_us : Int64,
+  avg_work_us : Int64,
+  est_decode_us : Int64,
+  last_frame_dur_us : Int64,
+) -> Option[Int64] {
+  if self.closed || !self.user_playing || self.buffering || self.ended || !self.shown_any || self.video_need_show || self.video_seek_gen != self.seek_gen {
+    return None
+  }
+  if self.video_q.is_empty() && self.last_video_shown_mono_us > 0L && (now_us - self.last_video_shown_mono_us) >= 250000L {
+    return None
+  }
+  let pos_us = self.clock_us(clk, now_us, None)
+  let lead_us = ((avg_work_us.to_double() * self.rate.to_double()).to_int64()).max(0L).min(200000L)
+  let mut threshold = pos_us + lead_us
+  // Cap how many frames one read_frame() call can skip (~120ms of decode budget) so a single call
+  // cannot stall seek/close or snowball into a multi-second freeze when decoding is slower than realtime.
+  if self.video_last_pts_us > 0L {
+    let per_dec = est_decode_us.max(4000L)
+    let max_skip_frames = (120000L / per_dec).max(1L)
+    let dur = last_frame_dur_us.max(16667L).min(100000L)
+    let horizon = self.video_last_pts_us + max_skip_frames * dur
+    if threshold > horizon {
+      threshold = horizon
+    }
+  }
+  Some(threshold)
 }
 
 /// Update buffering state according to explicit low/high watermarks, freezing clock while buffering.
@@ -515,7 +596,18 @@ fn PlayerCore::update_buffering(
     }
     return None
   }
-  let buf = self.buffered_us(pos_us, clk)
+  let buf = match self.buffering_level_us(pos_us, clk) {
+    Some(b) => b
+    None => {
+      self.prebuffered = true
+      if self.buffering {
+        self.buffering = false
+        self.resume_sys_clock(now_us)
+        return Some(false)
+      }
+      return None
+    }
+  }
   let low_us = self.config.buffer_low_ms.max(0).to_int64() * 1000L
   let high_us = self.config.buffer_high_ms.max(self.config.buffer_low_ms).to_int64() * 1000L
   if buf >= high_us {
@@ -1055,6 +1147,14 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
   let mut heard = 0L
   let mut my_seek_gen = 0L
   let mut cached_last_kf_us : Option[Int64] = None
+  let mut avg_work_us = 0L
+  let mut est_decode_us = 0L
+  let mut last_frame_dur_us = 33333L
+  let mut skip_active = false
+  let mut discard_mode = ffmpeg::VideoDiscard::Default
+  let mut last_jump_us = 0L
+  let mut cached_bytes_kfs : Option[Array[Int64]] = None
+  let mut jump_from_pts : Option[Int64] = None
   while true {
     let (closed, failed, want_seek, q_enough, video_eof) = core.with_lock(fn(c) {
       let ws = if c.seek_gen != my_seek_gen {
@@ -1076,6 +1176,9 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
     }
     if let Some((gen, target_us)) = want_seek {
       my_seek_gen = gen
+      skip_active = false
+      discard_mode = ffmpeg::VideoDiscard::Default
+      jump_from_pts = None
       // Keyframe-first preview for GOP > 2s on File sources, followed by fast native `r.seek(target_us)`
       // (avoids RGBA conversion on discarded intermediate frames: 5-7x faster on 1080p GOP-250).
       let src = core.with_lock(fn(c) { c.source })
@@ -1266,6 +1369,7 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
                 c.video_q_bytes = qvf.rgba.length().to_int64()
                 c.video_q.push(qvf)
                 c.video_last_pts_us = qvf.pts_us
+                c.video_last_end_us = qvf.pts_us + qvf.duration_us.max(0L)
               } else if let Some(e) = read_err {
                 c.failed = Some(PlayerError::Corrupt(target_us, e.message()))
               }
@@ -1302,19 +1406,162 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
       continue
     }
 
-    match next_frame(r) {
+    let clk_pre = match sink.clock() {
+      Ok(c) => Some(c)
+      Err(_) => None
+    }
+    let now_pre = sink.now_us()
+    // Two-level decode catch-up when video decoding itself falls behind (or after window hide):
+    // Level 1: skip non-reference frames (B-frames) when lag > 300ms (hysteresis back to Default <= 100ms).
+    // Level 2: jump forward to the latest due keyframe <= pos + lead when lag > 600ms (rate-limited to 500ms),
+    // never jumping into the future so long-GOP videos cannot freeze waiting for the next keyframe.
+    let lag_info = core.with_lock(fn(c) {
+      if c.closed || !c.user_playing || c.ended || c.buffering || !c.shown_any || c.video_need_show || c.video_seek_gen != c.seek_gen {
+        return None
+      }
+      let pos = c.clock_us(clk_pre, now_pre, None)
+      let lag = pos - c.video_last_pts_us
+      Some((pos, lag, c.video_last_pts_us, c.rate))
+    })
+    let mut just_jumped = false
+    match lag_info {
+      Some((pos, lag, last_pts, rate)) => {
+        let want_discard = if lag > 300000L {
+          ffmpeg::VideoDiscard::NonRef
+        } else if lag <= 100000L {
+          ffmpeg::VideoDiscard::Default
+        } else {
+          discard_mode
+        }
+        if want_discard != discard_mode {
+          if r.set_video_discard(want_discard) is Ok(()) {
+            discard_mode = want_discard
+          }
+        }
+        if lag > 600000L && mono_us() - last_jump_us >= 500000L {
+          last_jump_us = mono_us()
+          let lead = (avg_work_us.to_double() * rate.to_double()).to_int64().max(0L).min(500000L)
+          let due_target = pos + lead
+          let src = core.with_lock(fn(c) { c.source })
+          let kf_opt = match src {
+            File(path) => match ffmpeg::keyframe_before(ffmpeg::Source::File(path), due_target) {
+              Ok(k) => k
+              Err(_) => None
+            }
+            Bytes(ib) => {
+              let kfs = match cached_bytes_kfs {
+                Some(arr) => arr
+                None => {
+                  let arr = match ffmpeg::keyframes(ffmpeg::Source::Data(ib.to_bytes())) {
+                    Ok(a) => a
+                    Err(_) => []
+                  }
+                  cached_bytes_kfs = Some(arr)
+                  arr
+                }
+              }
+              let mut lo = 0
+              let mut hi = kfs.length()
+              while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if kfs[mid] <= due_target {
+                  lo = mid + 1
+                } else {
+                  hi = mid
+                }
+              }
+              if lo > 0 { Some(kfs[lo - 1]) } else { None }
+            }
+            _ => None
+          }
+          if let Some(k) = kf_opt {
+            if k > last_pts + 100000L {
+              if r.seek(k) is Ok(()) {
+                just_jumped = true
+                skip_active = false
+                discard_mode = ffmpeg::VideoDiscard::Default
+                jump_from_pts = Some(last_pts)
+              }
+            }
+          }
+        }
+      }
+      None =>
+      if discard_mode != ffmpeg::VideoDiscard::Default {
+        if r.set_video_discard(ffmpeg::VideoDiscard::Default) is Ok(()) {
+          discard_mode = ffmpeg::VideoDiscard::Default
+        }
+      }
+    }
+    let skip_thresh = if just_jumped {
+      None
+    } else {
+      core.with_lock(fn(c) {
+        c.video_skip_threshold(clk_pre, now_pre, avg_work_us, est_decode_us, last_frame_dur_us)
+      })
+    }
+    match skip_thresh {
+      Some(t) => {
+        let _ = r.set_video_skip_before(Some(t))
+        skip_active = true
+      }
+      None =>
+      if skip_active {
+        let _ = r.set_video_skip_before(None)
+        skip_active = false
+      }
+    }
+
+    let read_t0 = mono_us()
+    let read_res = next_frame(r)
+    let read_dt = (mono_us() - read_t0).max(0L)
+    let skipped_n = if skip_active {
+      match r.take_skipped_video() {
+        Ok(n) => n
+        Err(_) => 0L
+      }
+    } else {
+      0L
+    }
+    if skipped_n > 0L {
+      let per_dec = ((read_dt - avg_work_us).max(1000L) / skipped_n).min(100000L)
+      est_decode_us = if est_decode_us == 0L { per_dec } else { (est_decode_us * 3L + per_dec) / 4L }
+      if read_res is Ok(Some(ffmpeg::Frame::Video(_))) && est_decode_us > 0L {
+        let work_est = (read_dt - skipped_n * est_decode_us).max(1000L)
+        avg_work_us = if avg_work_us == 0L { work_est } else { (avg_work_us * 3L + work_est) / 4L }
+      }
+    } else if read_res is Ok(Some(ffmpeg::Frame::Video(_))) {
+      avg_work_us = if avg_work_us == 0L { read_dt } else { (avg_work_us * 3L + read_dt) / 4L }
+    }
+
+    match read_res {
       Ok(Some(ffmpeg::Frame::Video(vf))) => {
         let qvf = QueuedVideo::from_frame(vf, my_seek_gen, false)
+        if qvf.duration_us > 0L {
+          last_frame_dur_us = qvf.duration_us
+        }
+        let jump_dropped = match jump_from_pts {
+          Some(prev_pts) => {
+            jump_from_pts = None
+            let dur = last_frame_dur_us.max(1000L)
+            ((qvf.pts_us - prev_pts) / dur - 1L).max(0L)
+          }
+          None => 0L
+        }
         let now = sink.now_us()
         let woke = core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
             let was_seeking = c.is_seeking()
+            if skipped_n + jump_dropped > 0L {
+              c.dropped_frames = c.dropped_frames + skipped_n + jump_dropped
+            }
             if c.video_start_us is None {
               c.video_start_us = Some(qvf.pts_us)
             }
             c.video_q_bytes = c.video_q_bytes + qvf.rgba.length().to_int64()
             c.video_q.push(qvf)
             c.video_last_pts_us = qvf.pts_us
+            c.video_last_end_us = qvf.pts_us + qvf.duration_us.max(0L)
             if was_seeking && !c.is_seeking() {
               if c.user_playing && !c.buffering && !c.ended {
                 c.resume_sys_clock(now)
@@ -1329,11 +1576,21 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
           let _ = bell.ring()
         }
       }
-      Ok(Some(_)) => ()
+      Ok(Some(_)) =>
+      if skipped_n > 0L {
+        core.with_lock(fn(c) {
+          if !c.closed && c.seek_gen == my_seek_gen {
+            c.dropped_frames = c.dropped_frames + skipped_n
+          }
+        })
+      }
       Ok(None) => {
         let now = sink.now_us()
         let woke = core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
+            if skipped_n > 0L {
+              c.dropped_frames = c.dropped_frames + skipped_n
+            }
             let was_seeking = c.is_seeking()
             c.video_eof = true
             if was_seeking && !c.is_seeking() {
@@ -1353,6 +1610,9 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
       Err(e) => {
         core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
+            if skipped_n > 0L {
+              c.dropped_frames = c.dropped_frames + skipped_n
+            }
             let at = c.video_last_pts_us
             c.failed = Some(PlayerError::Corrupt(at, e.message()))
           }
@@ -1607,12 +1867,17 @@ fn audio_worker_loop(
   let _ = r.close()
 }
 
-/// Combined single-reader worker for `Feed` and `Stream`: dynamically expands video queue
+/// Combined single-reader worker for `Feed`: dynamically expands video queue
 /// up to `max_video_queue_bytes` whenever audio runs low so lagging audio never starves.
-fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffmpeg::Reader) -> Unit {
+fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffmpeg::Reader, sink : AudioSink) -> Unit {
   let mut r = reader
   let mut heard = 0L
   let mut my_seek_gen = 0L
+  let mut avg_work_us = 0L
+  let mut est_decode_us = 0L
+  let mut last_frame_dur_us = 33333L
+  let mut skip_active = false
+  let mut discard_mode = ffmpeg::VideoDiscard::Default
   while true {
     let (closed, failed, want_seek, can_read, both_eof) = core.with_lock(fn(c) {
       let ws = if c.seek_gen != my_seek_gen {
@@ -1632,6 +1897,8 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
     }
     if let Some((gen, target_us)) = want_seek {
       my_seek_gen = gen
+      skip_active = false
+      discard_mode = ffmpeg::VideoDiscard::Default
       match r.seek(target_us) {
         Ok(()) => {
           core.with_lock(fn(c) {
@@ -1665,14 +1932,74 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
       }
       continue
     }
-    match next_frame(r) {
+    let clk_pre = match sink.clock() {
+      Ok(c) => Some(c)
+      Err(_) => None
+    }
+    let now_pre = sink.now_us()
+    let feed_lag = core.with_lock(fn(c) {
+      if c.closed || !c.user_playing || c.ended || c.buffering || !c.shown_any || c.video_need_show || c.video_seek_gen != c.seek_gen {
+        return None
+      }
+      Some(c.clock_us(clk_pre, now_pre, None) - c.video_last_pts_us)
+    })
+    let want_discard = match feed_lag {
+      Some(lag) if lag > 300000L => ffmpeg::VideoDiscard::NonRef
+      Some(lag) if lag <= 100000L => ffmpeg::VideoDiscard::Default
+      Some(_) => discard_mode
+      None => ffmpeg::VideoDiscard::Default
+    }
+    if want_discard != discard_mode {
+      if r.set_video_discard(want_discard) is Ok(()) {
+        discard_mode = want_discard
+      }
+    }
+    let skip_thresh = core.with_lock(fn(c) {
+      c.video_skip_threshold(clk_pre, now_pre, avg_work_us, est_decode_us, last_frame_dur_us)
+    })
+    match skip_thresh {
+      Some(t) => {
+        let _ = r.set_video_skip_before(Some(t))
+        skip_active = true
+      }
+      None =>
+      if skip_active {
+        let _ = r.set_video_skip_before(None)
+        skip_active = false
+      }
+    }
+    let read_t0 = mono_us()
+    let read_res = next_frame(r)
+    let read_dt = (mono_us() - read_t0).max(0L)
+    let skipped_n = if skip_active {
+      match r.take_skipped_video() {
+        Ok(n) => n
+        Err(_) => 0L
+      }
+    } else {
+      0L
+    }
+    if skipped_n > 0L {
+      let per_dec = ((read_dt - avg_work_us).max(1000L) / skipped_n).min(100000L)
+      est_decode_us = if est_decode_us == 0L { per_dec } else { (est_decode_us * 3L + per_dec) / 4L }
+    } else if read_res is Ok(Some(ffmpeg::Frame::Video(_))) {
+      avg_work_us = if avg_work_us == 0L { read_dt } else { (avg_work_us * 3L + read_dt) / 4L }
+    }
+    match read_res {
       Ok(Some(ffmpeg::Frame::Video(vf))) => {
         let qvf = QueuedVideo::from_frame(vf, my_seek_gen, false)
+        if qvf.duration_us > 0L {
+          last_frame_dur_us = qvf.duration_us
+        }
         core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
+            if skipped_n > 0L {
+              c.dropped_frames = c.dropped_frames + skipped_n
+            }
             c.video_q_bytes = c.video_q_bytes + qvf.rgba.length().to_int64()
             c.video_q.push(qvf)
             c.video_last_pts_us = qvf.pts_us
+            c.video_last_end_us = qvf.pts_us + qvf.duration_us.max(0L)
           }
         })
       }
@@ -1680,6 +2007,9 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
         let qaf = QueuedAudio::from_frame(af, my_seek_gen)
         core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
+            if skipped_n > 0L {
+              c.dropped_frames = c.dropped_frames + skipped_n
+            }
             let dur = if qaf.duration_us > 0L {
               qaf.duration_us
             } else if qaf.sample_rate > 0 {
@@ -1694,9 +2024,20 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
         })
         let _ = bell.ring()
       }
+      Ok(Some(_)) =>
+      if skipped_n > 0L {
+        core.with_lock(fn(c) {
+          if !c.closed && c.seek_gen == my_seek_gen {
+            c.dropped_frames = c.dropped_frames + skipped_n
+          }
+        })
+      }
       Ok(None) => {
         core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
+            if skipped_n > 0L {
+              c.dropped_frames = c.dropped_frames + skipped_n
+            }
             c.video_eof = true
             c.audio_eof = true
           }
@@ -1706,6 +2047,9 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
       Err(e) => {
         core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
+            if skipped_n > 0L {
+              c.dropped_frames = c.dropped_frames + skipped_n
+            }
             let at = c.video_last_pts_us.max(c.audio_last_pts_us)
             c.failed = Some(PlayerError::Corrupt(at, e.message()))
           }
@@ -1788,6 +2132,7 @@ fn combined_stream_worker(
             c.video_q_bytes = c.video_q_bytes + qvf.rgba.length().to_int64()
             c.video_q.push(qvf)
             c.video_last_pts_us = qvf.pts_us
+            c.video_last_end_us = qvf.pts_us + qvf.duration_us.max(0L)
           }
         })
       }
@@ -2161,6 +2506,7 @@ fn open_dual_source(source : PlayerSource, options : PlayerOptions) -> Result[Pl
     video_q_bytes: 0L,
     video_eof: !has_video,
     video_last_pts_us: 0L,
+    video_last_end_us: 0L,
     audio_q: [],
     audio_q_us: 0L,
     audio_eof: !has_audio,
@@ -2168,6 +2514,7 @@ fn open_dual_source(source : PlayerSource, options : PlayerOptions) -> Result[Pl
     audio_written_any: false,
     shown_any: false,
     last_shown_pts_us: 0L,
+    last_video_shown_mono_us: 0L,
     dropped_frames: 0L,
     repeated_frames: 0L,
     preview_frames_queued: 0,
@@ -2325,6 +2672,7 @@ pub fn Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_o
     video_q_bytes: 0L,
     video_eof: !has_video,
     video_last_pts_us: 0L,
+    video_last_end_us: 0L,
     audio_q: [],
     audio_q_us: 0L,
     audio_eof: !has_audio,
@@ -2332,6 +2680,7 @@ pub fn Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_o
     audio_written_any: false,
     shown_any: false,
     last_shown_pts_us: 0L,
+    last_video_shown_mono_us: 0L,
     dropped_frames: 0L,
     repeated_frames: 0L,
     preview_frames_queued: 0,
@@ -2342,7 +2691,8 @@ pub fn Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_o
   })
   let c1 = core
   let b1 = bell
-  if spawn_worker(fn() -> Unit { combined_feed_worker(c1, b1, r) }) is Err(ec) {
+  let s1 = sink
+  if spawn_worker(fn() -> Unit { combined_feed_worker(c1, b1, r, s1) }) is Err(ec) {
     let _ = r.close()
     let _ = bell.close()
     sink.close_nonblocking()
@@ -2421,6 +2771,7 @@ pub fn Player::open_stream(
     video_q_bytes: 0L,
     video_eof: false,
     video_last_pts_us: 0L,
+    video_last_end_us: 0L,
     audio_q: [],
     audio_q_us: 0L,
     audio_eof: false,
@@ -2428,6 +2779,7 @@ pub fn Player::open_stream(
     audio_written_any: false,
     shown_any: false,
     last_shown_pts_us: 0L,
+    last_video_shown_mono_us: 0L,
     dropped_frames: 0L,
     repeated_frames: 0L,
     preview_frames_queued: 0,
@@ -2486,6 +2838,9 @@ pub fn Player::play(self : Player) -> Result[Unit, PlayerError] {
       c.sys_running = false
     }
     c.user_playing = true
+    if c.shown_any && !c.ended {
+      c.last_video_shown_mono_us = now
+    }
     if !c.buffering && !c.ended && !c.is_seeking() {
       c.resume_sys_clock(now)
     }
@@ -2746,6 +3101,7 @@ pub fn Player::picture(self : Player, at_mono_us : Option[Int64] = None) -> Pict
       c.shown_any = true
       c.video_need_show = false
       c.last_shown_pts_us = qv.pts_us
+      c.last_video_shown_mono_us = now
       return (2, Some(qv), true)
     }
 
@@ -2757,6 +3113,7 @@ pub fn Player::picture(self : Player, at_mono_us : Option[Int64] = None) -> Pict
       let qv = c.video_q.remove(0)
       c.video_q_bytes = (c.video_q_bytes - qv.rgba.length().to_int64()).max(0L)
       c.last_shown_pts_us = qv.pts_us
+      c.last_video_shown_mono_us = now
       return (2, Some(qv), true)
     }
 

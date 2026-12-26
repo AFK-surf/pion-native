@@ -277,7 +277,7 @@ Waits until nobody else has the value, and gives it to `f`, which returns the va
 pub fn Io::blocking[T : Send](self : Io, move f : () -> T) -> Result[T, IoError]
 ```
 
-Runs a blocking or stack-hungry call (SQLite, FFmpeg) where it holds nobody up: with `Fibers` on a thread of its own, else right here, since every task has a thread. Nothing cancels it, and calls of the `Io` inside `f` may not hear of a cancel either.
+Runs a blocking or stack-hungry call (SQLite, FFmpeg) where it holds nobody up: with `Fibers` on a thread that does nothing else meanwhile, else right here, since every task has a thread. Such a thread serves later calls too, so what a C library keeps for a thread may be there already, and may be gone in the next call. Nothing cancels `f`, and calls of the `Io` inside it may not hear of a cancel either.
 
 - **Errors**: `Canceled`, `Closed` (the `Io` was shut down). `f` was not run then.
 

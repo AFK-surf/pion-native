@@ -12,51 +12,22 @@
  * - when nobody took it between two looks of `stall_watch`, which come once a second (`rings_look`),
  * - with the last `Io` (`rings_back`),
  * - when the system has no descriptor or no memory left for something else (`rings_give_way`),
- * - in the child after a `fork`, which can use none and would only keep them from being freed (`rings_forked`).
+ * - in the child of a `fork`, which can use none and would only keep them from being freed (`rings_forked`).
  *
  * With `RINGS_KEPT` of them in the whole program the next one is closed at once, but not more than `RINGS_CLOSED` in a
  * second: with a group after the other on each of a thousand threads the kernel would be behind again. What is beyond that
  * too is kept in spite of it until `stall_watch` comes, which closes no more than that in a second either: never more than
  * were open at one time. The small ones with which each new `Io` tries whether io_uring works count as well (`ring_to_try`). */
 static int watch_begin(void);
-static void watch_call_begin(void);
-static void rings_forked(void);
-
-/* The child has one thread, and nobody who looks once a second. It must inherit a whole list of
- * stack areas too. Only here are both locks held, the one for the areas last. */
-static void fork_before(void) {
-  pthread_mutex_lock(&g_watch_lock);
-#ifdef __linux__
-  pthread_mutex_lock(&g_area_lock);
-#endif
-}
-static void fork_after(void) {
-#ifdef __linux__
-  pthread_mutex_unlock(&g_area_lock);
-#endif
-  pthread_mutex_unlock(&g_watch_lock);
-}
-static void fork_child(void) {
-  rings_forked();
-  if ((g_watched = t_sched)) t_sched->next = NULL;
-  g_watching = 0;
-  watch_call_begin();
-  fork_after();
-}
-static int g_hears_forks;
-static void forks_begin(void) { g_hears_forks = !pthread_atfork(fork_before, fork_after, fork_child); }
-static void hear_forks(void) {
-  static pthread_once_t once = PTHREAD_ONCE_INIT;
-  pthread_once(&once, forks_begin);
-}
 
 #ifdef __APPLE__ /* a kqueue goes at once, so nobody keeps one */
-static void rings_forked(void) {}
+static void rings_forked(void) { /* and none comes along into the child, see `things_forked` */
+  for (sched *s = g_watched; s; s = s->next) s->r.fd = s->wake_fd = -1;
+}
 static void rings_look(void) {}
 static int rings_left(void) { return 0; }
 static int32_t ring_begin(sched *s, int no_ring) {
   (void)no_ring;
-  hear_forks();
   s->r.fd = s->wake_fd = wake_new();
   return s->wake_fd < 0 ? s->wake_fd : 0;
 }
@@ -144,10 +115,15 @@ static void rings_forked(void) {
   }
   g_kept.all = NULL;
   if (t_keeper) keeper_in(t_keeper);
-  g_forks++;
-  /* An epoll set is one and the same in both: what the child is told of its parent never hears. Those of all threads go, unless
-   * the parent was such a child itself. */
-  for (sched *s = g_watched; s; s = s->next) if (RINGLESS(s) && s->set.fd >= 0) { close(s->set.fd); s->set.fd = -1; }
+  /* And those in which threads wait. An epoll set is one and the same in both, too: what the child is told of its parent never
+   * hears. From here on the thread has an epoll set that is gone, whatever it had. */
+  for (sched *s = g_watched; s; s = s->next) {
+    if (!RINGLESS(s)) ring_left(&s->r);
+    else if (s->set.fd >= 0) close(s->set.fd); /* else the parent was such a child itself */
+    s->set.fd = -1;
+    wake_left(s->wake_fd);
+    s->wake_fd = -1;
+  }
 }
 /* Without it. Whether one more may be opened that is closed at once: that counts too. */
 static int ring_to_try(void) {
@@ -180,10 +156,7 @@ static void keeper_end(void *v) {
 }
 static pthread_key_t g_keeper; /* only so that `keeper_end` is called */
 static int g_keeps;
-static void keeps_begin(void) {
-  hear_forks();
-  g_keeps = g_hears_forks && !pthread_key_create(&g_keeper, keeper_end);
-}
+static void keeps_begin(void) { g_keeps = hear_forks() && !pthread_key_create(&g_keeper, keeper_end); }
 /* Before a thread opens a ring, so that a `fork` is heard of while that one is open. */
 static keeper *keeper_mine(void) {
   static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -217,7 +190,7 @@ static void ring_keep(ring *r, int wake_fd, int32_t armed) {
   if (x) {
     *x = (kept){.r = *r, .wake_fd = wake_fd, .armed = armed};
     pthread_mutex_lock(&g_watch_lock);
-    int stays = r->born == g_forks && watch_begin() && (g_kept.n < RINGS_KEPT || !may_close(0));
+    int stays = watch_begin() && (g_kept.n < RINGS_KEPT || !may_close(0));
     if (stays) {
       x->next = t_keeper->all;
       t_keeper->all = x;
@@ -241,7 +214,6 @@ static int32_t ring_begin(sched *s, int no_ring) {
     free(x);
     return 0;
   }
-  hear_forks();
   s->r.fd = s->set.fd = -1;
   if ((s->wake_fd = wake_new()) < 0) return s->wake_fd;
   int32_t e = no_ring ? epoll_open(s) : ring_open(&s->r, ROOM(256), ROOM(8192), OF_TASKS);

@@ -541,14 +541,13 @@ static void test_rings_fork(void) {
   CHECK(b > 0);
   int fds = open_now(), kept = pion_aio_test_rings_kept();
   g_area_at_fork = 0;
-  pid_t child = fork();
-  CHECK(child >= 0);
+  pid_t child = forks();
   IS(g_area_at_fork, EBUSY);
   IS(pion_aio_test_area_try(), 0); /* both threads can use the list again, each in its own process */
   if (!child) {
     alarm(30);
     IS(pion_aio_test_rings_kept(), 0);
-    IS(open_now(), fds - 2 * kept);
+    IS(open_now(), fds - 2 * (kept + 2)); /* of each a ring and what wakes it */
 #if !defined(__SANITIZE_THREAD__) /* it allows no thread there */
     pion_aio_batch_close(b);
     pion_aio_group_exit();
@@ -624,7 +623,7 @@ static void test_rings_mixed(void) {
 #if !defined(__SANITIZE_THREAD__) /* it allows no thread there */
 static struct { int64_t io; int raw, fds; } g_child;
 static void asks_in_child(void) {
-  IS(open_now(), g_child.fds + 2 - 2); /* two are of `ends_with` */
+  IS(open_now(), g_child.fds + 2 - 4); /* two are of `ends_with` */
   CHECK(put(g_child.raw, "x", 1) == 1);
   pion_aio_sleep(g_child.io, 1);
 }
@@ -634,7 +633,7 @@ static void one_hears(int64_t io, int64_t c, int raw) {
   IS(pion_aio_group_enter(io), 0);
   fgo(&j);
   IS(pion_aio_sleep(io, 1), 0);
-  if (raw < 0) ends_with(asks_in_child, "epoll failed");
+  if (raw < 0) ends_with(asks_in_child, "in the child of a `fork`");
   else CHECK(put(raw, "x", 1) == 1);
   pion_aio_group_exit();
   IS(j.got, 1);
@@ -660,13 +659,12 @@ static void test_set_fork(void) {
   IS(pion_aio_group_enter(io), 0); /* its set, that of the other thread, and no other thing, are open meanwhile */
   g_child.fds = open_now();
   one_hears(io, c, -1);
-  pid_t child = fork();
-  CHECK(child >= 0);
+  pid_t child = forks();
   if (!child) {
     alarm(30);
     pion_aio_group_exit();
     for (int i = 0; i < 2; i++) one_hears(io, c, raw);
-    IS(open_now(), g_child.fds - 3);
+    IS(open_now(), g_child.fds - 4);
     _exit(0);
   }
   CHECK(waitpid(child, &st, 0) == child);

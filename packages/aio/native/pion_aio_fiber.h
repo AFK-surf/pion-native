@@ -994,6 +994,16 @@ int32_t pion_aio_test_at_once(int32_t slow, int32_t waited) {
 #define OWN_ERRNO errno
 #endif
 #include "pion_aio_fiber_timers.h"
+#ifndef _WIN32
+/* The thread can wait for nothing any more, and nobody could be told to go on. */
+static _Noreturn void wait_failed(const char *what, int err) {
+  if (t_sched->wake_fd < 0) /* `rings_forked` */
+    fprintf(stderr, "aio: a task would have to wait in the child of a `fork`, at a thread whose group was open before it: only the parent hears of what comes there. "
+                    "The child can wait once it has left that group.\n");
+  else fprintf(stderr, "aio: %s failed: %s\n", what, strerror(err));
+  abort();
+}
+#endif
 /* As `pread`, `pwrite` and `fsync` answer, or -errno: on one of the threads of the `Io`. */
 static int32_t file_elsewhere(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at);
 #ifndef _WIN32

@@ -60,6 +60,13 @@ static void hands_join(hand *h) {
     free(h);
   }
 }
+#ifndef _WIN32
+/* None of them is there in the child of a `fork`. With the lock, as all that `fork_child` calls. */
+static void hands_forked(void) {
+  g_hands = g_hands_left = NULL;
+  g_hands_rest = 0;
+}
+#endif
 /* Until there is something to do again: 0, it has to leave. */
 static int hand_rest(hand *h) {
   int64_t until = now_ns() + HANDS_NS();

@@ -5,10 +5,7 @@ static AWAY int32_t epoll_poll(int fd, short events, const slot *of, int64_t dea
 static int32_t epoll_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at);
 static void epoll_part(on_fd *x);
 /* The kernel may still write to the buffers of its tasks, so nobody can be told to go on. */
-static _Noreturn void ring_lost(const ring *r) {
-  fprintf(stderr, "aio: io_uring failed: %s\n", strerror(-r->broken));
-  abort();
-}
+static _Noreturn void ring_lost(const ring *r) { wait_failed("io_uring", -r->broken); }
 static struct io_uring_sqe *fiber_sqe(ring *r) {
   struct io_uring_sqe *q = ring_sqe(r);
   if (!q) ring_lost(r);

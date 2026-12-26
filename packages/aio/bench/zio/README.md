@@ -15,8 +15,10 @@ python3 table.py run.log                             # all rows, as bench.py pri
 ```
 
 To compare versions of `aio`, name more of them, each with a Pion toolchain of its own if it needs one (a directory or
-a commit of Pion). Each has rows `NAME-st` (one core) and `NAME-mt` (all cores). A name must not begin with
-another runtime's and a dash, as `zio-` or `go-` do: `table.py` tells by that whose row it is.
+a commit of Pion). Each has four rows: `NAME-st` (one core) and `NAME-mt` (all cores), and `NAME-epoll-st` and
+`NAME-epoll-mt`, the same programs where the system refuses io_uring (`no_uring.c`), as in most containers. Leave out with
+`--rows` what you do not need. A name must not begin with another runtime's and a dash, as `zio-` or `go-` do: `table.py`
+tells by that whose row it is.
 
 ```sh
 ./build.sh tree old=/some/packages/aio new=/other/packages/aio@/some/pion-toolchain

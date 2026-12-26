@@ -72,7 +72,7 @@ let scripted = aio::Fake::new().io() // or a test writes down what happens
 | `Iocp` | the I/O completion port of Windows for batches, and a thread pool for files |
 | `Threads` | a thread for every operation that waits |
 | `Single` | the calling thread alone; nothing runs in the background |
-| `Fibers` | an experiment on Linux, macOS and Windows: many tasks on one thread, or on several with `cores=` (not on Windows yet), and io_uring, a kqueue or a completion port for everything that waits |
+| `Fibers` | an experiment on Linux, macOS and Windows: many tasks on one thread, or on several with `cores=` (not on Windows yet), and io_uring, epoll, a kqueue or a completion port for everything that waits |
 | `Fake` | no kernel, no network, no disk: the test decides what arrives and what finishes first |
 
 Linux has `Uring`, `Epoll` and `Fibers` (x86-64 and arm64), macOS has `Kqueue` and `Fibers`, iOS has `Kqueue`, Windows (10 and later) has `Iocp` and,
@@ -313,7 +313,8 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
 ```
 
 With this line the server above, not a word of it changed, holds thousands of clients on one thread, and io_uring does all
-its waiting, on macOS (since 0.11.0) a kqueue, on [Windows](#fibers-on-windows) (since 0.13.0) a completion port. Every task has a stack of its own. While it waits, others run: in a call of this library, and also in Pion's
+its waiting; epoll where io_uring is refused, as in most containers (after 0.13.0; [what is different then](#what-differs)); a kqueue
+on macOS (since 0.11.0), a completion port on [Windows](#fibers-on-windows) (since 0.13.0). Every task has a stack of its own. While it waits, others run: in a call of this library, and also in Pion's
 own `Channel`, `Mutex`, `scope` and `sleep_ms`. `Auto` never takes it, and it may change or go. What to know before you
 try it:
 
@@ -365,9 +366,10 @@ try it:
 - Files: a read that the page cache can answer and a write of up to 64 KiB through the cache are done at once, since the ring
   takes some ten times as long for a small write. Everything else waits in the ring. The system may keep a write waiting when
   too much is not on the disk yet; when that kept the thread for more than 1 ms, twice in a row, writes go through the ring
-  for a hundred times as long, then it tries again. On macOS and Windows nothing can wait for a file but a thread: a small read and a small
-  write are done at once, and go to one of the threads for files (32 at most) for as long as such a call was seen to wait; large
-  ones, `sync` and `direct` always do.
+  for a hundred times as long, then it tries again. Without io_uring nothing can wait for a file but a thread, so one of the
+  threads for files (32 at most) does what the ring would. Some file systems do not tell whether the page cache can answer:
+  `tmpfs`, all of them on macOS and Windows, and often what a container sees as its own disk. There a small read is done at once as well, and goes
+  to a thread for as long as such calls were seen to wait; larger ones always do.
 - A task has its stack from its first step to its last, so ten thousand that never wait need one, for all of them. Whoever
   starts a task may let others go first, once 64 it started have not begun.
   A thread keeps up to 64 idle stacks once others have gone unused for a while.
@@ -380,8 +382,8 @@ try it:
   Use fewer tasks at once, raise the mapping limit if appropriate, or use a kernel with the new call. A task already
   accepted waits for a free stack. On macOS we tried 20,000 tasks at once, on Windows 10,000.
 - A read or write of a file goes on to its end when its task is canceled, as with threads.
-- If io_uring itself fails, or on macOS the kqueue, on Windows the completion port, the program ends: with io_uring the kernel may still be
-  writing to what the tasks gave it, and without the other two no task could be told to go on.
+- If io_uring itself fails, or the epoll set, kqueue or completion port in its place, the program ends: with io_uring the kernel may still be
+  writing to what the tasks gave it, and without the others no task could be told to go on.
 - AddressSanitizer and ThreadSanitizer have to be told of each change of the stack. That is done where the C part is built
   with one of them (GCC's `-fsanitize=address` or `thread`), and nothing is known of other such tools.
 - **It needs `pionc` to link the program.** Pion's own waits come to this library through the linker (`--wrap`, on macOS
@@ -483,6 +485,8 @@ make some percent: "more" is from the lowest to the highest of the three, and "t
 - **With 100 connections or fewer nothing changes**: 112 have to be able to go on at once before there are groups, since with so few going from one group to the
   next costs more than the cache gives.
 - Tasks that compute, wake each other or wait for a `Channel` go on in order, however many there are: groups begin when the system tells of something, as of what a client sent.
+- [Without io_uring](#without-io_uring) groups help, too: with epoll 1% more answers a second with 128 connections, 5% with 500, 16% with 1000 and twice as many with
+  5000, each the mean of 8 machines, and the slowest ones take about as long as above.
 
 #### More than one core
 
@@ -616,6 +620,30 @@ measured. By now `Fibers` also lets some go on again and again, but nobody waits
 | 50,000 | 7.0 | 16.9 µs | 5% more | 6% more |
 | 50,000 | 6.8 | 11.1 µs | 6% more | 5% more |
 
+#### Without io_uring
+
+Where the system refuses io_uring, as in most containers, `Fibers` waits with epoll. The servers of [zio's benchmarks](bench/zio/README.md) with
+all four cores of a machine of GitHub's (x86-64): how much others get done in a second against `Fibers` with epoll in the same round, and "the same"
+where the rounds do not tell which is faster. `zio` uses epoll here, too. The mean of 8 machines (HTTP: 12), half of them with Linux 6.8 and half with
+7.0, for each the median of 9 to 14 rounds; Go 1.27.5, Tokio 1.52.3, `zio` 0.20.1. Measured on 26 December 2026.
+
+| | `Fibers` with io_uring | Go | Tokio | `zio` |
+| --- | --- | --- | --- | --- |
+| 1 connection, 4 KB to and fro | the same | 9% less | the same | 1% less |
+| 1000 connections, 64 bytes to and fro | 5% more | the same | 10% more | the same |
+| 64 connections, 16 messages of 64 bytes at once | 2% more | 3% more | 9% more | 2% less |
+| 1 connection, the server only sends | 3% less | 3% less | 2% more | 4% less |
+| 8 connections, the server only sends | 6% less | the same | 2% more | 1% less |
+| 1 connection, the server only receives | 2% more | 4% less | 1% more | the same |
+| 8 connections, the server only receives | 2% less | 1% more | 4% more | the same |
+| HTTP, 128 connections | the same | 3% less | the same | 2% less |
+| HTTP, 512 connections | 1% more | 4% less | 2% more | 1% less |
+
+With one core io_uring gets more done where many clients ask for little: 10% with 1000 connections or with HTTP and 128, 11% with HTTP and 512. That is 1 to
+15% with Linux 7.0 or on an Intel Xeon 8573C, and 10 to 28% on AMD's processors with Linux 6.8: with epoll each receive and each send is a system call of its
+own, and io_uring is given many at once. The other rows are within 3% there. Tasks that only talk to each other, begin, end or sleep take as long as with
+io_uring on one core, and up to 10% less time on all four.
+
 #### One more machine
 
 An AMD Ryzen 7 PRO 8845HS with Linux 6.12.122 and btrfs, medians of seven rounds, measured by somebody who did not write the
@@ -696,6 +724,12 @@ For the rules on floating-point controls and other differences with [`Fibers`](#
 Order, speed and what overtakes what differ everywhere. A program that needs two things to go on at once has to say so
 with `start`, `concurrent` or a batch.
 
+On Linux `Fibers` is like `Uring` here, or like `Epoll` where the kernel or a container refuses io_uring. `info()` tells: then the
+reason is `epoll, since io_uring_setup: Operation not permitted`, for instance. Tasks do the same with both, except:
+
+- What cannot be done at once with a file goes to a thread, and at most 32 of them go on at once. io_uring has no such limit.
+- While other tasks keep a thread busy, what comes from the network is seen up to 10 µs later.
+
 System errors carry Linux's numbers on every system (`Os(104)`: reset by the peer), so a program compares them once. What
 has no such number is 20000 plus the system's own.
 
@@ -730,8 +764,8 @@ called `shutdown` on the `Io` it runs in.
 ## Which one runs
 
 `Auto` tries io_uring with a real operation, and takes epoll where the kernel or a container refuses it. Many containers do:
-the rules that Docker and others have for system calls (seccomp) leave io_uring out. On Linux `Fibers` cannot be opened there. On Windows
-it takes `Iocp`, on macOS and iOS `Kqueue`. `io.info()` tells which one runs and why, and `why_not()` of a backend why it cannot be opened. Asking for `Uring` by name fails instead of quietly taking another. Direct calls are the
+the rules that Docker and others have for system calls (seccomp) leave io_uring out. `Fibers` works there as well, with epoll (after 0.13.0). On Windows
+`Auto` takes `Iocp`, on macOS and iOS `Kqueue`. `io.info()` tells which one runs and why, and `why_not()` of a backend why it cannot be opened. Asking for `Uring` by name fails instead of quietly taking another. Direct calls are the
 same code on every backend: one thread that waits for one thing gains nothing from io_uring.
 
 `Auto` prefers io_uring because many `direct` reads at once cost a fraction of what they cost with epoll and threads, and

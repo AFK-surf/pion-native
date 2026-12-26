@@ -1,4 +1,9 @@
-/* The ring of a thread with tasks of its own is io_uring. A part of `pion_aio_fiber.h`. */
+/* The ring of a thread with tasks of its own is io_uring. A part of `pion_aio_fiber.h`. A thread without one (RINGLESS) turns
+ * off to `pion_aio_fiber_epoll.h` in each function that every task comes through. */
+static void epoll_ask(sched *s, int64_t wait);
+static AWAY int32_t epoll_poll(int fd, short events, const slot *of, int64_t deadline);
+static int32_t epoll_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at);
+static void epoll_part(on_fd *x);
 /* The kernel may still write to the buffers of its tasks, so nobody can be told to go on. */
 static _Noreturn void ring_lost(const ring *r) {
   fprintf(stderr, "aio: io_uring failed: %s\n", strerror(-r->broken));
@@ -17,7 +22,11 @@ static void fiber_got(fiber *f, int32_t res) {
   gap(13);
 }
 static void op_cancel(fiber *f) {
-  if (f->in_ring == ONLY_TIME) { fiber_got(f, -ECANCELED); return; }
+  if (f->in_ring != 1) {
+    if (f->in_ring == IN_SET) epoll_part(f->wait);
+    fiber_got(f, -ECANCELED);
+    return;
+  }
   struct io_uring_sqe *q = fiber_sqe(&f->on->r);
   q->opcode = IORING_OP_ASYNC_CANCEL;
   q->addr = (uint64_t)(uintptr_t)f;
@@ -25,6 +34,7 @@ static void op_cancel(fiber *f) {
 
 /* See `sched_ask`. */
 static void ring_ask(sched *s, int64_t wait) {
+  if (RINGLESS(s)) { epoll_ask(s, wait); return; }
   ring *r = &s->r;
   s->unasked = 0;
   if (!s->armed) {
@@ -111,24 +121,10 @@ static AWAY int32_t fiber_sleep(int64_t deadline) {
   fiber_park(s);
   return me->res;
 }
-static int32_t fiber_poll(int fd, short events, int bell, int64_t deadline) {
-  (void)bell; /* `shutdown` wakes everybody here */
+static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline) { /* `fiber_recv` may come here from another thread than before */
+  if (RINGLESS(t_sched)) return epoll_poll(fd, events, of, deadline);
   int32_t r = fiber_op(IORING_OP_POLL_ADD, fd, 0, 0, 0, (uint32_t)events, deadline);
   return r > 0 ? 0 : r;
-}
-static AWAY int32_t fiber_why(int32_t res, slot *s, io_t *io, task *t, int64_t deadline);
-static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline, int32_t *done) {
-  fiber *me = t_sched->cur;
-  *done = 0;
-  if (take_cancel(t)) return CANCELED; /* behind a wait `fiber_why` asks for that */
-  while (*done < len) {
-    me->roams = 1;
-    int32_t n = fiber_op(IORING_OP_SEND, s->fd, (uint64_t)(uintptr_t)(p + *done), (uint32_t)(len - *done), 0, MSG_NOSIGNAL, deadline);
-    me->roams = 0;
-    if (n > 0 && (*done += n) == len) break;
-    if ((n = fiber_why(n < 0 ? n : 0, s, NULL, t, deadline))) return n;
-  }
-  return 0;
 }
 
 /* What goes through the page cache is done at once: the ring gives a write to one of the kernel's threads, some ten times
@@ -142,31 +138,34 @@ static int64_t naps(void) {
   struct rusage u;
   return getrusage(RUSAGE_THREAD, &u) ? 0 : u.ru_nvcsw;
 }
-/* Whether it was done, `n` as `fiber_file` answers. */
-static int file_at_once(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at, int32_t *n) {
-  if (s->direct) return 0;
-  if (kind == PION_AIO_READ) {
-    if (t_sched->nready >= READ_TOGETHER) return 0;
-    *n = (int32_t)preadv2(s->fd, &(struct iovec){p, (size_t)len}, 1, at, RWF_NOWAIT);
-    return *n >= 0;
-  }
+/* Whether it was done, `n` as `fiber_file` answers. `most`: ns, longer than that is long. */
+static int file_watched(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at, int64_t most, int32_t *n) {
   sched *w = t_sched;
   int64_t t = now_ns();
-  if (kind != PION_AIO_WRITE || len > WRITE_SMALL || t < w->write_rest) return 0;
+  if (len > WRITE_SMALL || t < w->write_rest) return 0;
   int64_t slept = t < w->write_watch ? naps() : -1;
-  *n = (int32_t)pwrite(s->fd, p, (size_t)len, at);
-  if (*n < 0) *n = -errno;
+  *n = file_now(kind, s, p, len, at);
   if (SLOW_WRITE() > 0) usleep((useconds_t)SLOW_WRITE() * 1000);
   while (SLOW_WRITE() < 0 && now_ns() - t < 2 * WRITE_LONG) {}
   int64_t now = now_ns(), took = now - t;
-  if (took > WRITE_LONG) {
+  if (took > most) {
     if (slept >= 0 && WAITED(naps() > slept)) w->write_rest = now + 100 * took;
     w->write_watch = now + 200 * took;
   }
   return 1; /* also if it failed: then it is known why */
 }
+static int read_at_once(slot *s, uint8_t *p, int32_t len, int64_t at, int32_t *n) {
+  *n = (int32_t)preadv2(s->fd, &(struct iovec){p, (size_t)len}, 1, at, RWF_NOWAIT);
+  return *n >= 0;
+}
+static int file_at_once(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at, int32_t *n) {
+  if (s->direct || kind == PION_AIO_SYNC) return 0;
+  if (kind == PION_AIO_READ) return t_sched->nready < READ_TOGETHER && read_at_once(s, p, len, at, n);
+  return file_watched(kind, s, p, len, at, WRITE_LONG, n);
+}
 /* As `pread`, `pwrite` and `fsync` answer, or -errno. A cancel does not end it, as it does not end those. */
 static int32_t fiber_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
+  if (RINGLESS(t_sched)) return epoll_file(kind, s, p, len, at);
   fiber *me = t_sched->cur;
   int32_t n;
   if (file_at_once(kind, s, p, len, at, &n)) {

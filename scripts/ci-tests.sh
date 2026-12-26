@@ -343,9 +343,20 @@ run_aio() {
 
 # The tasks that are no threads.
 aio_fibers() {
-  "$PIONC" run packages/aio/e2e/least &&
-    "$PIONC" build -o "$DIR/e2e-fibers" packages/aio/e2e/fibers &&
-    sh packages/aio/e2e/fibers/run.sh "$DIR/e2e-fibers"
+  f="$DIR/e2e-fibers"
+  "$PIONC" run packages/aio/e2e/least && "$PIONC" build -o "$f" packages/aio/e2e/fibers || return 1
+  if [ "$(uname -s)" = Linux ]; then aio_fibers_boxed "$f" >"$f.boxed" 2>&1 & boxed=$!; else boxed=; fi
+  PION_AIO_REQUIRE_URING=1 sh packages/aio/e2e/fibers/run.sh "$f" || return 1
+  [ -z "$boxed" ] || { wait "$boxed" && r=0 || r=1; echo "in a container:"; cat "$f.boxed"; return "$r"; }
+}
+
+# The same program where Docker's own rules refuse io_uring, so that its tasks wait with epoll. The image is empty: nothing
+# is downloaded, and the libraries are those of this machine.
+aio_fibers_boxed() { # program
+  set -- -v "$1:/fibers:ro"
+  for d in /usr /lib /lib64; do [ ! -d "$d" ] || set -- "$@" -v "$d:$d:ro"; done # arm64 has no /lib64
+  tar c -T /dev/null | docker import - pion-empty &&
+    docker run --rm --network none -e PION_AIO_REQUIRE_EPOLL=1 "$@" pion-empty /fibers
 }
 
 # What Android links has every function that the package calls. A refused start must leave the closure alone.

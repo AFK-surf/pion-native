@@ -31,17 +31,10 @@ static int file_at_once(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t 
   }
   return 1;
 }
-static int32_t fiber_pool(int64_t io, int32_t (*f)(void *), void *with);
-typedef struct { int32_t kind, len; slot *s; uint8_t *p; int64_t at; } file_job;
-static int32_t file_run(void *v) {
-  const file_job *j = v;
-  return file_now(j->kind, j->s, j->p, j->len, j->at);
-}
 /* As `pread`, `pwrite` and `fsync` answer, or -errno. A cancel does not end it, as it does not end those. */
 static int32_t fiber_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
   int32_t n;
-  if (!file_at_once(kind, s, p, len, at, &n))
-    return fiber_pool(atomic_load(&s->owner), file_run, &(file_job){.kind = kind, .len = len, .s = s, .p = p, .at = at});
+  if (!file_at_once(kind, s, p, len, at, &n)) return file_elsewhere(kind, s, p, len, at);
   AT_ONCE();
   fiber_turn_amid();
   return n;

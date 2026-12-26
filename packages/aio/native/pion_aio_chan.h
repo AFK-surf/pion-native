@@ -374,6 +374,14 @@ static __attribute__((noinline)) uint64_t party_new(void) { /* threads with the 
   static _Atomic uint32_t given;
   return t_party = UINT64_C(2) << atomic_fetch_add(&given, 1) % 62;
 }
+#ifdef PION_AIO_TESTING
+/* That of this thread. Another one than `but`: after 62 threads they are given out anew. */
+uint64_t pion_aio_test_party(uint64_t but);
+uint64_t pion_aio_test_party(uint64_t but) {
+  while (!t_party || t_party == but) party_new();
+  return t_party;
+}
+#endif
 static waiter *party_in(const channel *c, int side, uint64_t some) { /* the first one that has any of these bits */
   waiter *w = c->first[side];
   while (!(w->party & some)) {

@@ -36,9 +36,10 @@ static void ring_ask(sched *s, int64_t wait) {
   }
   unsigned told = ring_ready(r);
   int later = has_enough(s); /* then the kernel only takes what is new */
-  if (!r->broken && (r->tail != r->sent || !told || !later)) {
-    if (!told) wait = timer_wait(s, wait);
-    int32_t sleeps = !told && wait;
+  if (!told) wait = timer_wait(s, wait);
+  int32_t sleeps = !told && wait;
+  int quiet = ring_quiet(r) && !s->batches; /* what comes for a batch waits until this thread enters the kernel, and shows nowhere */
+  if (!r->broken && (sleeps || r->tail != r->sent || !(later || quiet))) {
     if (sleeps) atomic_store_explicit(&s->asleep, 1, memory_order_relaxed);
     r->broken = ring_enter(r, sleeps, wait == FOREVER ? -1 : wait, later ? 0 : IORING_ENTER_GETEVENTS);
     if (sleeps) atomic_store_explicit(&s->asleep, 0, memory_order_relaxed);

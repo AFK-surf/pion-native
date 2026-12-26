@@ -326,7 +326,7 @@ class Reader {
   }
 }
 
-export const STEP = { DONE: 0, MORE: 1, PACKET: 2, PART: 3, PATCH: 4 };
+export const STEP = { DONE: 0, MORE: 1, PACKET: 2, PART: 3, PATCH: 4, PAUSED: 5 };
 
 class Job {
   constructor(ff, handle, files) {
@@ -497,9 +497,15 @@ class Job {
     ff.withNumbers(pairs, (p) => this.check(ff.core._pion_ffmpeg_web_job_copy_windows(this.handle, p, windows.length)));
   }
 
-  /** Next copy window index (1..count-1) announced by `STEP.PATCH`. */
+  /** Next copy window index (1..count-1) announced by `STEP.PATCH`, or `-1` for a trailing dirty span. */
   patchWindow() {
     return this.ff.cell(0);
+  }
+
+  /** Bounds audio advancement during a dirty span to `limitUs` (output us) while gating clean video; `< 0` clears. */
+  setPatchAudioLimit(limitUs) {
+    const lim = limitUs < 0 ? -1n : BigInt(Math.round(limitUs));
+    this.check(this.ff.core._pion_ffmpeg_web_job_patch_audio_limit(this.handle, lim));
   }
 
   /** Writes one H.264 Annex B bridge packet into a smart-video copy job at output `ptsUs` with duration `durUs`. */

@@ -2577,12 +2577,17 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     assert.equal(overCapRaw.possible, false);
     assert.equal(overCapRaw.because, 'too-much');
 
-    // Rotated, HDR, 10-bit/non-H264/HEVC streams report exact refusal reason.
+    // Rotated, HDR, 10-bit/non-H264/HEVC, and unrecognized color-matrix streams report exact refusal reason.
     const ov = [completeOverlay({ fromUs: 0, untilUs: 2 * S, width: 0.4, height: 0.2 }, 0)];
     assert.equal((await planPatch(ffFake, makeGiven({ rotation: 90 }, {}, ov))).because, 'rotated');
     assert.equal((await planPatch(ffFake, makeGiven({ hdr: true }, {}, ov))).because, 'hdr');
     assert.equal((await planPatch(ffFake, makeGiven({ pixelFormat: 'yuv420p10le' }, {}, ov))).because, 'codec');
     assert.equal((await planPatch(ffFake, makeGiven({ codec: 'vp9' }, {}, ov))).because, 'codec');
+    for (const badMatrix of [9, 7, 4, 8, 0]) {
+      const res = await planPatch(ffFake, makeGiven({ matrix: badMatrix }, {}, ov));
+      assert.equal(res.possible, false, `matrix ${badMatrix} must be refused`);
+      assert.equal(res.because, 'changed', `matrix ${badMatrix} refusal reason`);
+    }
   } finally {
     globalThis.VideoEncoder = prevVE;
     globalThis.VideoFrame = prevVF;

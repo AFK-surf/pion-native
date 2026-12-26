@@ -1070,13 +1070,14 @@ export function openAudioPipe(job, { mix, soundEncoderInfo, total, hasOwnSound, 
     }
   };
 
-  const drain = async (wrap = (f) => f()) => {
+  const drain = async (wrap = (f) => f(), untilUs = null) => {
     drainPackets(wrap);
     if (mix !== null) {
       for (let n = 1; !mix.done; n++) {
         for (let own = null; !mix.ended && (own = wrap(() => job.pullSound())) !== null; ) mix.take(own);
         // Where the video has no sound of its own, this keeps in step with the pictures, for the order in the file.
-        const piece = mix.next(mix.ended ? total : hasOwnSound ? 0 : wrap(() => job.positionUs()) + 1e6);
+        const targetUs = untilUs !== null ? untilUs : wrap(() => job.positionUs()) + 1e6;
+        const piece = mix.next(mix.ended ? total : hasOwnSound ? 0 : targetUs);
         if (piece === null) break;
         if (soundEncoder !== null) {
           await soundEncoder.encode(piece);

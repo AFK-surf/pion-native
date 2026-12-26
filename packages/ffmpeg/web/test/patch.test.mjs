@@ -71,6 +71,32 @@ function seamDiff(a, b) {
   };
 }
 
+/** Returns the maximum timestamp skew (seconds) between interleaved video and audio packets in file byte order. */
+async function maxAvInterleaveSkewSec(path) {
+  const { stdout } = await run('ffprobe', [
+    '-v', 'error', '-show_packets', '-show_entries', 'packet=codec_type,pts_time,pos',
+    '-of', 'json', path,
+  ], { maxBuffer: 1 << 27 });
+  const pkts = JSON.parse(stdout).packets
+    .filter((p) => (p.codec_type === 'video' || p.codec_type === 'audio') && p.pos !== undefined && p.pts_time !== undefined)
+    .map((p) => ({ type: p.codec_type, pts: Number(p.pts_time), pos: Number(p.pos) }))
+    .filter((p) => Number.isFinite(p.pts) && Number.isFinite(p.pos))
+    .sort((a, b) => a.pos - b.pos);
+  let lastV = null;
+  let lastA = null;
+  let maxSkew = 0;
+  for (const p of pkts) {
+    if (p.type === 'video') lastV = p.pts;
+    else lastA = p.pts;
+    if (lastV !== null && lastA !== null) {
+      const skew = Math.abs(lastV - lastA);
+      if (skew > maxSkew) maxSkew = skew;
+    }
+  }
+  assert.ok(lastV !== null && lastA !== null, `${path}: expected both video and audio packets`);
+  return maxSkew;
+}
+
 /** Checks Chrome `<video>` playback + 10 seeks around seams without decode errors. */
 async function playAndSeekInChrome(mp4Name, seekTimes) {
   return page.run(async (mp4Name, seekTimes) => {
@@ -498,4 +524,62 @@ test('cancel mid-patch export leaves no stale state and truncated input fails cl
   await writeFile(fsOut, Buffer.from(fsTrunc.data, 'base64'));
   const { stderr: fsErr } = await ffmpeg('-xerror', '-i', fsOut, '-f', 'null', '-');
   assert.equal(fsErr.toString(), '', `truncated-mdat output had ffmpeg errors: ${fsErr.toString()}`);
+});
+
+test('MP4 A/V file-order interleaving stays <= 2 s across long mid & trailing dirty spans (COPY.PARTS and COPY.PICTURES)', async () => {
+  // 1. Mid-clip 6s dirty span [2s..8s) on 12s clip (COPY.PARTS lossless audio) vs full re-encode.
+  const midOv = [{ color: '#cc3322', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 2 * S, untilUs: 8 * S }];
+  const midPatch = await runSingle('clip-a.mp4', {}, { overlaySpecs: midOv });
+  const midFull = await runSingle('clip-a.mp4', {}, { overlaySpecs: midOv, copy: 'never' });
+  assert.deepEqual([midPatch.copied, midPatch.patch, midPatch.sound, midPatch.fellBack], [true, true, 'copy', null]);
+  const [midPatchSkew, midFullSkew] = await Promise.all([
+    maxAvInterleaveSkewSec(midPatch.path),
+    maxAvInterleaveSkewSec(midFull.path),
+  ]);
+  assert.ok(midPatchSkew <= 2.0, `mid dirty span COPY.PARTS A/V skew ${midPatchSkew.toFixed(3)}s > 2.0s (full=${midFullSkew.toFixed(3)}s)`);
+
+  // 2. Trailing 6s dirty span [6s..12s) at the end of 12s clip (COPY.PARTS lossless audio).
+  const tailOv = [{ color: '#22aa66', x: 0.5, y: 0.5, width: 0.3, height: 0.2, fromUs: 6 * S, untilUs: 12 * S }];
+  const tailPatch = await runSingle('clip-a.mp4', {}, { overlaySpecs: tailOv });
+  assert.deepEqual([tailPatch.copied, tailPatch.patch, tailPatch.sound, tailPatch.fellBack], [true, true, 'copy', null]);
+  const [srcA, tailFrames, tailSkew] = await Promise.all([
+    rawFrames(at('clip-a.mp4')),
+    rawFrames(tailPatch.path),
+    maxAvInterleaveSkewSec(tailPatch.path),
+  ]);
+  assert.equal(tailFrames.length, 300);
+  for (let i = 0; i < 150; i++) assert.equal(sha256(tailFrames[i]), sha256(srcA[i]), `tail-patch clean frame ${i}`);
+  assert.ok(tailSkew <= 2.0, `trailing dirty span COPY.PARTS A/V skew ${tailSkew.toFixed(3)}s > 2.0s`);
+
+  // 3. Mid-clip 6s dirty span [2s..8s) with added BGM (COPY.PICTURES re-encoded audio).
+  const musicPatch = await runSingle('clip-a.mp4', {}, {
+    overlaySpecs: midOv,
+    soundSpecs: [{ file: 'bgm.m4a', atUs: 0, volume: 0.5 }],
+  });
+  assert.deepEqual([musicPatch.copied, musicPatch.patch, musicPatch.sound, musicPatch.fellBack], [true, true, 'encode', null]);
+  const musicSkew = await maxAvInterleaveSkewSec(musicPatch.path);
+  assert.ok(musicSkew <= 2.0, `mid dirty span COPY.PICTURES A/V skew ${musicSkew.toFixed(3)}s > 2.0s`);
+});
+
+test('8-bit unrecognized color matrix (BT.2020 matrix=9) refuses patch with because=changed', async () => {
+  await ffmpeg(
+    '-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=${FPS}:d=12`,
+    '-f', 'lavfi', '-i', 'aevalsrc=0.3*sin(2*PI*t*440):s=48000:d=12',
+    '-vf', 'format=yuv420p,setparams=color_primaries=bt2020:color_trc=bt709:colorspace=bt2020nc',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-g', '50', '-keyint_min', '50', '-sc_threshold', '0',
+    '-colorspace', 'bt2020nc', '-color_primaries', 'bt2020', '-color_trc', 'bt709', '-color_range', 'tv',
+    '-c:a', 'aac', '-b:a', '128k', '-shortest', at('bt2020-8bit.mp4'),
+  );
+  const res = await page.run(async () => {
+    const media = await engine.open(await bytes('bt2020-8bit.mp4'));
+    try {
+      const ov = [{ image: await makeBadge('#cc2222'), x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 0, untilUs: 2e6 }];
+      const plan = await media.plan({}, { overlays: ov });
+      return { planCopy: plan.copy };
+    } finally {
+      await media.close();
+    }
+  });
+  assert.equal(res.planCopy.possible, false, `BT.2020 8-bit must refuse patch, got ${JSON.stringify(res)}`);
+  assert.equal(res.planCopy.because, 'changed', `BT.2020 8-bit refusal reason, got ${JSON.stringify(res)}`);
 });

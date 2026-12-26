@@ -409,6 +409,7 @@ static void test_sha256(void) {
         pion_whisper_test_sha256(p, n, 1, other);
         CHECK(strcmp(hex, other) == 0);
     }
+    CHECK(pion_whisper_test_sha256_upper() != 1); // else some of Intel's processors take 100 times as long
     free(p);
 }
 

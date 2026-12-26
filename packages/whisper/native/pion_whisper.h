@@ -70,6 +70,8 @@ void pion_whisper_own(int64_t h, void *out);
 #if defined(PION_WHISPER_TESTING)
 int64_t pion_whisper_test_live(void); // models and jobs whose memory is not free yet
 void pion_whisper_test_sha256(const void *p, int64_t n, int32_t plain, char *hex65);
+// Do the processor's SHA steps run with upper halves of AVX registers in use, where a caller left them so? -1: unknown.
+int32_t pion_whisper_test_sha256_upper(void);
 int64_t pion_whisper_test_simplify(const char *in, char *out, int64_t cap);
 #endif
 

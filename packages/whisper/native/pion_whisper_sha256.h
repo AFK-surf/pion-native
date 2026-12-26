@@ -55,6 +55,12 @@ static int pw_sha_has_fast(void) {
     return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 29)) != 0;
 }
 __attribute__((target("sha,sse4.1,ssse3"))) static void pw_sha_fast(uint32_t h[8], const uint8_t *p, size_t blocks) {
+#if defined(__AVX__)
+    // The SHA steps have only the old encoding; the compiler may write what is around them in that of AVX. While upper halves
+    // of registers are in use (below -O2, GCC leaves them so), a Xeon 8573C stalls at each change between the two: a block
+    // takes 7 us then, not 0.05.
+    _mm256_zeroupper();
+#endif
     const __m128i swap = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
     __m128i t = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(const void *)h), 0xB1);
     __m128i s1 = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(const void *)(h + 4)), 0x1B);

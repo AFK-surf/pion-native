@@ -305,6 +305,7 @@ static FILE *open_file(const char *path, int64_t len, int64_t *size) {
         return NULL;
     }
     MultiByteToWideChar(CP_UTF8, 0, path, (int)len, w, n);
+    // Not while somebody writes it: what was checked is what the engine reads.
     HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     free(w);
     LARGE_INTEGER bytes;

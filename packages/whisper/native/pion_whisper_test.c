@@ -189,16 +189,19 @@ static void save(const char *path, const void *p, size_t n) {
 
 static int32_t check(const char *path, int32_t flags) { return pion_whisper_model_check(path, (int64_t)strlen(path), flags); }
 static int64_t open_model(const char *path, int32_t flags) { return pion_whisper_model_open(path, (int64_t)strlen(path), flags); }
-// The answer for the file at g_bad, which holds g_bytes, with some bytes changed; then puts them back.
-static int32_t check_patch(size_t at, const void *p, size_t n) {
+// Changes some bytes of the file at g_bad, and closes it: Windows opens no model that somebody else may write.
+static void patch(size_t at, const void *p, size_t n) {
     FILE *f = fopen(g_bad, "r+b");
-    if (f == NULL || fseek(f, (long)at, SEEK_SET) != 0 || fwrite(p, 1, n, f) != n || fflush(f) != 0) {
+    if (f == NULL || fseek(f, (long)at, SEEK_SET) != 0 || fwrite(p, 1, n, f) != n || fclose(f) != 0) {
+        perror(g_bad);
         abort();
     }
+}
+// The answer for that file, which holds g_bytes, with some bytes changed; then puts them back.
+static int32_t check_patch(size_t at, const void *p, size_t n) {
+    patch(at, p, n);
     const int32_t rc = check(g_bad, PION_WHISPER_OTHER);
-    if (fseek(f, (long)at, SEEK_SET) != 0 || fwrite(g_bytes + at, 1, n, f) != n || fclose(f) != 0) {
-        abort();
-    }
+    patch(at, g_bytes + at, n);
     return rc;
 }
 static int32_t check_bytes(size_t n) {
@@ -331,8 +334,6 @@ static void test_model_random(void) {
     const size_t whole = g_size;
     const size_t places[5][2] = {{0, 48}, {48, 8}, {48 + 8 + 80 * 201 * 4, 40}, {g_tensor[0], 48}, {g_tensor[1], 48}};
     save(g_bad, g_bytes, whole);
-    FILE *f = fopen(g_bad, "r+b");
-    CHECK(f != NULL);
     for (int i = 0; i < 600; i++) {
         const size_t *p = places[rnd() % 5];
         const uint32_t seed = g_seed;
@@ -344,17 +345,13 @@ static void test_model_random(void) {
         for (size_t k = 0; k < n; k++) {
             now[k] = rnd() % 3 == 0 ? 0xFF : (uint8_t)rnd();
         }
-        CHECK(fseek(f, (long)at, SEEK_SET) == 0 && fwrite(now, 1, 4, f) == 4 && fflush(f) == 0);
-        const int32_t rc = check(g_bad, PION_WHISPER_OTHER);
+        const int32_t rc = check_patch(at, now, 4);
         const int is_text = rc == 0 && at >= places[2][0]; // the letters of a word may be any
         if (rc != PION_WHISPER_E_NOT_A_MODEL && rc != PION_WHISPER_E_DAMAGED && !is_text && memcmp(was, now, 4) != 0) {
             fprintf(stderr, "seed %u: %d bytes at %d: %d\n", seed, (int)n, (int)at, (int)rc);
-            fclose(f);
             CHECK(0);
         }
-        CHECK(fseek(f, (long)at, SEEK_SET) == 0 && fwrite(was, 1, 4, f) == 4 && fflush(f) == 0);
     }
-    fclose(f);
     EQ(check(g_bad, PION_WHISPER_OTHER), 0);
 }
 

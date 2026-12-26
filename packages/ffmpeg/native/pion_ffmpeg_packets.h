@@ -288,14 +288,9 @@ int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8
         inspect_free(in);
         return PION_FFMPEG_E_NOMEM;
     }
-    if (path == NULL) {
-        r->mem = malloc((size_t)data_len);
-        if (r->mem == NULL) {
-            inspect_free(in);
-            return PION_FFMPEG_E_NOMEM;
-        }
-        memcpy(r->mem, data, (size_t)data_len);
-        r->mem_len = data_len;
+    if (path == NULL && read_copy(r, data, data_len) != 0) {
+        inspect_free(in);
+        return PION_FFMPEG_E_NOMEM;
     }
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0, 0, 0, 0, 0, 0, threads};
     st = reader_start(r, url, cfg);
@@ -386,19 +381,17 @@ int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8
                 }
             } else {
                 // Seeking failed (e.g. unindexed or negative-timestamp container): reopen cleanly at byte 0.
-                int64_t saved_mem_len = r->mem_len;
-                uint8_t *saved_mem = r->mem;
-                r->mem = NULL;
-                r->mem_len = 0;
-                reader_free(r);
-                r = calloc(1, sizeof(*r));
-                in->r = r;
-                if (r == NULL) {
-                    free(saved_mem);
+                reader_t *again = calloc(1, sizeof(*again));
+                if (again == NULL) {
                     st = PION_FFMPEG_E_NOMEM;
                 } else {
-                    r->mem = saved_mem;
-                    r->mem_len = saved_mem_len;
+                    again->mem = r->mem;
+                    again->mem_len = r->mem_len;
+                    again->let_go = r->let_go;
+                    again->keeper = r->keeper;
+                    r->let_go = NULL; // that is up to the new one
+                    reader_free(r);
+                    in->r = r = again;
                     st = reader_start(r, url, cfg);
                     if (st == 0) {
                         r->fmt->error_recognition |= AV_EF_EXPLODE;

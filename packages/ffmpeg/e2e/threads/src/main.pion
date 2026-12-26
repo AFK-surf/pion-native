@@ -283,6 +283,7 @@ pub fn main(world : World) -> Int {
   }
   check_reading_the_last(world, film)
   check_memory_goes_back(world, film)
+  check_imm(world, film)
   io_println(world, "ffmpeg e2e/threads: ok")
   0
 }

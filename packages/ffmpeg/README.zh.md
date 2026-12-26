@@ -48,7 +48,7 @@
 | 改正视频里写错的颜色、像素形状等标记，不重新编码 | [`remux` 的 `bsf`](#复制时改数据包bsf) |
 | 说明哪条声音或字幕是默认的、强制显示的、评论音轨等等 | `remux` 和 `WriterConfig` 的 [`dispositions`](#标记附件和时间码dispositionsattachments) |
 | 把字幕要用的字体放进 Matroska 文件，或者取出来 | `remux` 和 `WriterConfig` 的 [`attachments`](#标记附件和时间码dispositionsattachments)；`read_attachment` |
-| 从内存读，写进内存 | `Reader::open_bytes`；`Writer::open_memory` |
+| 从内存读，写进内存 | `Reader::open_imm`、`Reader::open_bytes`；`Writer::open_memory` |
 | 一边编码一边拿到数据，例如直接送给网页 | [`Writer::open_outlet`](#一边编码一边拿到数据outletwriteropen_outlet) |
 | 读网络摄像头或直播流，把直播推出去 | `Reader::open_url`、`Writer::open_url` |
 | 录摄像头、麦克风或屏幕 | [`ffmpeg_devices`](../ffmpeg_devices/README.zh.md)（Linux、Windows、macOS） |
@@ -540,7 +540,8 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **错误，以及默认不打印**：出了什么问题都在错误里，`message()` 用一句话说明；FFmpeg 自己给了原因的，会接在错误种类后面，例如 `Invalid argument: crop: Invalid too big or non positive size for width '6400' or height '10'`。请在得到错误的那个线程上、下一次调用之前问。FFmpeg 自己默认不往 stderr 打印任何东西；查问题时用 `set_log_level(ffmpeg::LogLevel::Error)`，就能看到它说的全部错误。
   - 有两个编码器会绕过 FFmpeg 自己打印：`libx265` 加选项 `x265-params=log-level=none` 就安静了，`libsvtav1` 要在环境变量里设 `SVT_LOG=0`。
   - FFmpeg 整个进程只有一个日志回调函数。这个包第一次打开东西时会装上自己的，并把所有日志继续转给 FFmpeg 自带的那个；程序在那之前装过的会被换掉。FFmpeg 读取这个回调时不加锁，所以如果程序里还有别的代码在其他线程上用 FFmpeg，请先用这个包打开一次东西。程序在那之后装上的回调会保留，只是 `message()` 里就没有 FFmpeg 给的原因了。
-- **读（`Reader`）**：`Reader::open`（文件）或 `open_bytes`（会复制一份字节）解码最合适的一条视频流和一条声音流；也可以只要其中一种，或者用 `video_stream` 和 `audio_streams` 指定（声音最多 32 条）。指定的流不存在时返回 `NoStream`。各帧按文件里存放的顺序给出，时间从文件开头算起。`seek` 可以跳到任意时间，不限于关键帧：下一张就是那个时刻正在显示的画面。
+- **读（`Reader`）**：片子在硬盘上，用 `Reader::open`。在内存里、以后不改，用 `open_imm`：收 `ImmBytes` 或其中一段，不复制。在内存里、还可能改，用 `open_bytes`：收 `Bytes`，复制一份。三个都解码最合适的一条视频流和一条声音流；也可以只要其中一种，或者用 `video_stream` 和 `audio_streams` 指定（声音最多 32 条）。指定的流不存在时返回 `NoStream`。各帧按文件里存放的顺序给出，时间从文件开头算起。`seek` 可以跳到任意时间，不限于关键帧：下一张就是那个时刻正在显示的画面。
+  - `Bytes` 用 `take_imm()` 变成 `ImmBytes`。这时如果还有别的东西拿着这份 `Bytes`，就会复制一份；装着它的那个 `Result` 也算，所以请在 `match` 里直接取：`Ok(b) => Reader::open_imm(b.take_imm(), options)`。
 - **画面**是 RGBA，按视频流自己写明的颜色矩阵和数值范围换算；没写的话，高 720 像素及以上按 BT.709，以下按 BT.601，灰度按全范围。HDR（PQ 和 HLG 两种）默认转成 SDR，适合 sRGB 屏幕：约 100 cd/m² 以内亮度不变，HDR 的白色（203 cd/m²）落在最大亮度的 90%，更亮的部分压进剩下的 10%，SDR 没有的颜色会变淡。峰值亮度用文件里写的，没写就按 1,000 cd/m²。
   - 在 `ReadOptions` 里写 `hdr: ffmpeg::Hdr::Keep`，得到的是原样存储的颜色，和 0.5.0 之前的所有版本一样，适合自己做转换的程序。`StreamInfo.hdr` 说明源文件是不是 HDR。
   - 读 Dolby Vision 时不使用它自己的附加数据，所以 profile 5（它不带给其他播放器看的画面）颜色是错的；HDR10+ 当作 HDR10 读。

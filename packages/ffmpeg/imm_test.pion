@@ -1,0 +1,57 @@
+// `Reader::open_imm`. Who holds the bytes until when is looked at in native/pion_ffmpeg_imm_test.h, threads in e2e/threads.
+
+// `film` behind `before` other bytes.
+fn behind(film : Bytes, before : Int) -> ImmBytes {
+  let all = Bytes::new(before + film.length() + 1)
+  film.blit_to(all, 0, before, film.length())
+  all.take_imm()
+}
+
+fn open_piece(film : Bytes, before : Int) -> Reader {
+  let all = behind(film, before)
+  ok_or_panic(Reader::open_imm(all.view(before, before + film.length()), read_options()), "open_imm")
+}
+
+test "open_imm: a piece reads like a copy of it, when nobody else has the whole any more" {
+  let film = ts_film()
+  for before in [0, 1, 70001] {
+    let copy = ok_or_panic(Reader::open_bytes(film, read_options()), "open_bytes")
+    let piece = open_piece(film, before)
+    let others = [] // where the whole lay, if it were free
+    for _ in 0..<8 {
+      others.push(Bytes::new(before + film.length() + 1))
+    }
+    for round in 0..<2 {
+      let mut n = 0
+      while true {
+        match (ok_or_panic(copy.read_frame(), "read a copy"), ok_or_panic(piece.read_frame(), "read a piece")) {
+          (Some(Video(a)), Some(Video(b))) => expect(a.pts_us == b.pts_us && a.rgba == b.rgba, "picture \{n}")
+          (None, None) => break
+          _ => panic("not the same frames")
+        }
+        n = n + 1
+      }
+      expect(n == if round == 0 { 25 } else { 13 }, "\{n} pictures")
+      ok_or_panic(copy.seek(480000L), "seek")
+      ok_or_panic(piece.seek(480000L), "seek")
+    }
+    expect(others.length() == 8, "they are there until now")
+    ok_or_panic(copy.close(), "close")
+    ok_or_panic(piece.close(), "close")
+    expect_err(piece.read_frame(), FfmpegError::BadHandle, "read after close")
+  }
+}
+
+test "open_imm: a whole one, and refusals" {
+  let film = behind(ts_film(), 0)
+  let a = ok_or_panic(Reader::open_imm(film, read_options()), "open_imm")
+  let b = ok_or_panic(Reader::open_imm(film, read_options()), "open_imm twice")
+  ok_or_panic(a.close(), "close")
+  expect(ok_or_panic(b.read_frame(), "read") is Some(Video(_)), "the other goes on")
+  ok_or_panic(b.close(), "close")
+  expect_err(Reader::open_imm(film, ReadOptions::{ ..read_options(), width: -1 }), FfmpegError::BadArg, "a wrong option")
+  expect_err(Reader::open_imm(film.view(5, 5), read_options()), FfmpegError::BadArg, "nothing")
+  expect_err(Reader::open_imm(ImmBytes::new(), read_options()), FfmpegError::BadArg, "no bytes")
+  expect_err(Reader::open_imm("no media at all".to_bytes().take_imm(), read_options()), FfmpegError::InvalidData, "text")
+  expect(film.length() > 1000 && film[0] == 71.to_byte(), "still the caller's")
+}

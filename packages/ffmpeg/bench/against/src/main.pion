@@ -341,11 +341,11 @@ fn from_feed(world : World, path : String) -> Result[Unit, ffmpeg::FfmpegError] 
 }
 
 fn from_memory(world : World, path : String) -> Result[Unit, ffmpeg::FfmpegError] {
-  let data = match fs_read_bytes(world, path) {
-    Ok(b) => b
+  match fs_read_bytes(world, path) {
+    // Taken in here: behind the `match` the `Result` would still hold the bytes too, and they would be copied.
+    Ok(data) => frames(ffmpeg::Reader::open_imm(data.take_imm(), sound_only())?)
     Err(e) => panic(e)
   }
-  frames(ffmpeg::Reader::open_bytes(data, sound_only())?)
 }
 
 fn run(world : World, a : Array[String]) -> Result[Unit, ffmpeg::FfmpegError] {

@@ -1,0 +1,66 @@
+///| `Reader::open_imm`: one `ImmBytes` under the readers of several threads, and gone with the last of them.
+
+import "ffmpeg"
+
+// So much that nothing else in this process counts beside it: glibc keeps some 20 MB more for the threads of each round.
+let OTHER : Int = 128 << 20
+
+fn all_pictures(r : ffmpeg::Reader) -> Array[Int64] {
+  let sums = []
+  while true {
+    match ok(r.read_frame(), "read_frame") {
+      Some(Video(f)) => sums.push(sum_of(f.rgba.take_imm()))
+      Some(_) => ()
+      None => break
+    }
+  }
+  ok(r.close(), "close")
+  sums
+}
+
+fn check_imm(world : World, film : Bytes) -> Unit {
+  let options = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), audio: false }
+  let want = ImmArray::from_array(all_pictures(ok(ffmpeg::Reader::open_bytes(film, options), "open_bytes")))
+  let mut before = None
+  for round in 0..<4 { // what the libraries keep, they have after the first
+    if round == 1 {
+      before = resident(world)
+    }
+    let good = AtomicInt::new(0)
+    scope(world, fn(s : Scope) -> Unit {
+      let all = Bytes::new(OTHER + film.length())
+      let mut i = 0
+      while i < OTHER { // or the system gives no memory for it
+        all[i] = 1.to_byte()
+        i = i + 4096
+      }
+      film.blit_to(all, 0, OTHER, film.length())
+      let kept = all.take_imm()
+      for _ in 0..<4 {
+        spawn(s, fn() -> Unit {
+          let r = ok(ffmpeg::Reader::open_imm(kept.view(OTHER, kept.length()), options), "open_imm")
+          let got = all_pictures(r)
+          let mut same = got.length() == want.length() && got.length() == 100
+          for i in 0..<got.length() {
+            same = same && got[i] == want[i]
+          }
+          if same {
+            let _ = good.fetch_add(1)
+          }
+        })
+      }
+    })
+    if good.load() != 4 {
+      panic("\{4 - good.load()} of 4 readers of one ImmBytes gave other pictures")
+    }
+  }
+  match (before, resident(world)) {
+    (Some(b), Some(a)) => {
+      io_println(world, "open_imm: in memory before \{b / 1024L} KiB, after \{a / 1024L} KiB")
+      if a - b > OTHER.to_int64() { // three stayed, if any does
+        panic("an ImmBytes stayed: \{b} before, \{a} after")
+      }
+    }
+    _ => ()
+  }
+}

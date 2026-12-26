@@ -628,6 +628,50 @@ static void test_inspect_corrupt_and_long(void) {
     EQ(pion_ffmpeg_inspect_close(ph), 0);
 }
 
+// In a stream without a packet there is no place to go to, so the input is opened once more: its bytes stay the same ones.
+static void test_inspect_again(void) {
+    char path[512];
+    AVFormatContext *oc = NULL;
+    CHECK(avformat_alloc_output_context2(&oc, NULL, "matroska", at(path, "insp_again.mkv")) >= 0);
+    AVStream *pictures = avformat_new_stream(oc, NULL), *sound = avformat_new_stream(oc, NULL);
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pictures != NULL && sound != NULL && pkt != NULL);
+    pictures->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    pictures->codecpar->codec_id = AV_CODEC_ID_MPEG4;
+    pictures->codecpar->width = 64;
+    pictures->codecpar->height = 48;
+    sound->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+    sound->codecpar->codec_id = AV_CODEC_ID_PCM_S16LE;
+    sound->codecpar->sample_rate = 8000;
+    av_channel_layout_default(&sound->codecpar->ch_layout, 1);
+    CHECK(avio_open(&oc->pb, path, AVIO_FLAG_WRITE) >= 0);
+    CHECK(avformat_write_header(oc, NULL) >= 0);
+    static const uint8_t tiny[8] = {0, 0, 1, 0xb6, 1, 2, 3, 4};
+    for (int i = 0; i < 10; i++) {
+        CHECK(av_new_packet(pkt, sizeof(tiny)) == 0);
+        memcpy(pkt->data, tiny, sizeof(tiny));
+        pkt->pts = pkt->dts = i * 40;
+        pkt->flags = AV_PKT_FLAG_KEY;
+        CHECK(av_write_frame(oc, pkt) >= 0);
+        av_packet_unref(pkt);
+    }
+    CHECK(av_write_trailer(oc) >= 0);
+    av_packet_free(&pkt);
+    avio_closep(&oc->pb);
+    avformat_free_context(oc);
+    for (int i = 0; i < 4; i++) {
+        int64_t len = 0, info[11];
+        uint8_t *data = i < 2 ? NULL : slurp(path, &len);
+        char names[5 * PION_FFMPEG_NAME_CAP];
+        int64_t h = pion_ffmpeg_inspect_open(data == NULL ? path : NULL, data == NULL ? (int64_t)strlen(path) : 0, data, len,
+                                             i % 2, 1, 200000, PION_FFMPEG_UNKNOWN, 0);
+        free(data);
+        CHECK(h > 0);
+        EQ(i % 2 == 0 ? pion_ffmpeg_inspect_next_packet(h, info) : pion_ffmpeg_inspect_next_frame(h, info, names), 0);
+        EQ(pion_ffmpeg_inspect_close(h), 0);
+    }
+}
+
 static void *race_inspect(void *arg) {
     int64_t h = *(int64_t *)arg;
     for (int i = 0; i < 10000; i++) {

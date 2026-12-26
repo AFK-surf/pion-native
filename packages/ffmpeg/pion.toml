@@ -11,27 +11,27 @@ description = "Audio and video files for Pion over the FFmpeg libraries, which c
 # see README), or its own. The system's directories are searched last (`-idirafter`, and `flags` rather than
 # `search_paths`), so that these two win.
 [link.linux]
-c_sources = ["native/pion_ffmpeg.c"]
+c_sources = ["native/pion_ffmpeg.c", "native/pion_ffmpeg_imm.c"]
 cc_flags = ["-idirafter/usr/include/ffmpeg"]
 libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil", "m", "pthread", "dl"]
 
 [link.macos]
-c_sources = ["native/pion_ffmpeg.c"]
+c_sources = ["native/pion_ffmpeg.c", "native/pion_ffmpeg_imm.c"]
 cc_flags = ["-idirafter/opt/homebrew/include", "-idirafter/usr/local/include"]
 flags = ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
 libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil"]
 
 [link.windows]
-c_sources = ["native/pion_ffmpeg.c"]
+c_sources = ["native/pion_ffmpeg.c", "native/pion_ffmpeg_imm.c"]
 libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil"]
 
 # Neither these systems nor the tables below have an FFmpeg for them: the program brings one (bundled/).
 [link.ios]
-c_sources = ["native/pion_ffmpeg.c"]
+c_sources = ["native/pion_ffmpeg.c", "native/pion_ffmpeg_imm.c"]
 libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil"]
 
 [link.android]
-c_sources = ["native/pion_ffmpeg.c"]
+c_sources = ["native/pion_ffmpeg.c", "native/pion_ffmpeg_imm.c"]
 libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil", "m"]
 
 [link.test]

@@ -15,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+// now: seconds. cpu: what the program used of the processors, in seconds. end_after: who still waits then waits for ever,
+// so the program ends; 0 calls that off.
 #if defined(_WIN32)
 #include <windows.h>
 static double now(void) {
@@ -23,13 +25,37 @@ static double now(void) {
     QueryPerformanceFrequency(&second);
     return (double)t.QuadPart / (double)second.QuadPart;
 }
+static double cpu(void) {
+    FILETIME t[4];
+    GetProcessTimes(GetCurrentProcess(), &t[0], &t[1], &t[2], &t[3]);
+    return ((double)t[2].dwHighDateTime + t[3].dwHighDateTime) * 429.4967296 + ((double)t[2].dwLowDateTime + t[3].dwLowDateTime) * 1e-7;
+}
+static HANDLE g_done;
+static DWORD WINAPI end_main(void *seconds) {
+    if (WaitForSingleObject(g_done, 1000 * (DWORD)(size_t)seconds) == WAIT_TIMEOUT) {
+        fprintf(stderr, "FAIL: not done in time\n");
+        ExitProcess(1);
+    }
+    return 0;
+}
+static void end_after(unsigned seconds) {
+    if (seconds == 0) {
+        SetEvent(g_done);
+        return;
+    }
+    g_done = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CloseHandle(CreateThread(NULL, 0, end_main, (void *)(size_t)seconds, 0, NULL));
+}
 #else
 #include <time.h>
+#include <unistd.h>
 static double now(void) {
     struct timespec t;
     timespec_get(&t, TIME_UTC);
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
+static double cpu(void) { return (double)clock() / CLOCKS_PER_SEC; }
+static void end_after(unsigned seconds) { alarm(seconds); }
 #endif
 
 static int g_fails = 0;
@@ -71,9 +97,17 @@ static void *read_all(const char *path, size_t *size) {
 }
 static int64_t open_model(const char *path, int32_t flags) { return pion_whisper_model_open(path, (int64_t)strlen(path), flags); }
 
+static int64_t begin(int64_t model, const char *language, int times, int32_t threads, int32_t flags) {
+    const int64_t h = pion_whisper_job_open(model, language, (int64_t)strlen(language), "", 0, threads, flags);
+    for (int i = 0; i < times && h > 0; i++) {
+        pion_whisper_job_send(h, g_pcm, g_samples, -1);
+    }
+    pion_whisper_job_end(h);
+    return h;
+}
+
 // Hears `times` times the voice; the text of all sentences, and how many there are. The result of the last `next`.
-static int32_t hear(int64_t model, const char *language, int times, int32_t flags, char *all, size_t cap, int *count) {
-    const int64_t h = pion_whisper_job_open(model, language, (int64_t)strlen(language), "", 0, 0, flags);
+static int32_t hear(int64_t h, int times, char *all, size_t cap, int *count) {
     int64_t out[3], end = 0;
     char *text;
     int32_t rc;
@@ -82,10 +116,6 @@ static int32_t hear(int64_t model, const char *language, int times, int32_t flag
     if (h < 0) {
         return (int32_t)h;
     }
-    for (int i = 0; i < times; i++) {
-        pion_whisper_job_send(h, g_pcm, g_samples, -1);
-    }
-    pion_whisper_job_end(h);
     while ((rc = pion_whisper_job_next(h, -1, out, &text)) == PION_WHISPER_SENTENCE) {
         if (out[0] < end || out[1] < out[0] || out[1] > g_samples * times * 125 / 2) {
             fprintf(stderr, "FAIL: a sentence from %lld to %lld after one until %lld\n", (long long)out[0], (long long)out[1], (long long)end);
@@ -123,12 +153,12 @@ static void test_voice(int flags) {
     printf("%s on the %s (%s code), opened in %.2f s\n", name, out[1] ? "graphics card" : "processor", pwe_cpu(), now() - t);
     CHECK(strcmp(name, "tiny-q5_1") == 0 && out[0] == 1);
     t = now();
-    CHECK(hear(m, "", 1, 0, all, sizeof all, &n) == PION_WHISPER_END);
+    CHECK(hear(begin(m, "", 1, 0, 0), 1, all, sizeof all, &n) == PION_WHISPER_END);
     printf("11 s of sound in %.2f s: %s\n", now() - t, all);
     CHECK(count_of(all, "what your country can do for you") == 1 && count_of(all, "what you can do for your country") == 1);
     // Longer than what the engine hears at once: every time is there, each once.
     t = now();
-    CHECK(hear(m, "en", 13, 0, all, sizeof all, &n) == PION_WHISPER_END);
+    CHECK(hear(begin(m, "en", 13, 0, 0), 13, all, sizeof all, &n) == PION_WHISPER_END);
     printf("143 s of sound in %.2f s: %d sentences\n", now() - t, n);
     const int seen = count_of(all, "country can do for you");
     if (seen < 12 || seen > 13) {
@@ -157,6 +187,46 @@ static void test_close(void) {
     CHECK(pion_whisper_model_close(m) == 0);
 }
 
+// Several at once, with more threads than there are processors and another number of them for each: first called off in
+// the middle, then to the end. ggml alone lets the threads turn until the last one is there (`pion_whisper_wait.h`), and
+// then this takes a hundred times as long.
+static void test_crowd(void) {
+    enum { JOBS = 4 };
+    static const int32_t THREADS[2][JOBS] = {{16, 3, 32, 7}, {4, 9, 2, 16}};
+    static char alone[2000], all[2000];
+    int64_t h[JOBS], out[3];
+    char *text;
+    int n;
+    const int64_t m = open_model(g_path, PION_WHISPER_NO_GPU);
+    end_after(100);
+    double t = cpu();
+    CHECK(hear(begin(m, "en", 1, 1, 0), 1, alone, sizeof alone, &n) == PION_WHISPER_END);
+    const double one = cpu() - t;
+    for (int i = 0; i < JOBS; i++) {
+        h[i] = begin(m, "en", 1, THREADS[0][i], 0);
+    }
+    for (int i = 0; i < JOBS; i++) {
+        text = NULL;
+        CHECK(pion_whisper_job_next(h[i], 100, out, &text) >= 0);
+        pion_whisper_free(text);
+        CHECK(pion_whisper_job_close(h[i]) == 0);
+    }
+    t = cpu();
+    const double from = now();
+    for (int i = 0; i < JOBS; i++) {
+        h[i] = begin(m, "en", 1, THREADS[1][i], 0);
+    }
+    for (int i = 0; i < JOBS; i++) {
+        CHECK(hear(h[i], 1, all, sizeof all, &n) == PION_WHISPER_END);
+        CHECK(strcmp(all, alone) == 0);
+    }
+    const double each = (cpu() - t) / JOBS;
+    printf("one with one thread took %.2f s of the processors, each of %d with up to %d threads %.2f, all of them %.2f s\n", one, JOBS, (int)THREADS[1][JOBS - 1], each, now() - from);
+    CHECK(each < 3 * one);
+    CHECK(pion_whisper_model_close(m) == 0);
+    end_after(0);
+}
+
 static void save(size_t n) {
     FILE *f = fopen(g_bad, "wb");
     if (f == NULL || fwrite(g_model, 1, n, f) != n || fclose(f) != 0) {
@@ -178,7 +248,7 @@ static int32_t try_bad(void) {
     if (m < 0) {
         return (int32_t)m;
     }
-    const int32_t rc = hear(m, "", 1, 0, all, sizeof all, &n);
+    const int32_t rc = hear(begin(m, "", 1, 0, 0), 1, all, sizeof all, &n);
     pion_whisper_model_close(m);
     return rc;
 }
@@ -288,6 +358,7 @@ int main(int argc, char **argv) {
         test_voice(0);
     }
     test_close();
+    test_crowd();
     test_damage();
     test_random();
     test_nonsense();

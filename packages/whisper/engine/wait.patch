@@ -1,0 +1,99 @@
+Puts native/pion_whisper_wait.h in the place of what ggml's threads wait with. Made for whisper.cpp 1.9.6. build.sh stops
+when a line of it does not fit any more: then look how the new release waits, and make it anew.
+
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -486,6 +486,8 @@
+ 
+ #endif
+ 
++#include "pion_whisper_wait.h"
++
+ // Threadpool def
+ struct ggml_threadpool {
+     ggml_mutex_t mutex;       // mutex for cond.var
+@@ -496,8 +498,7 @@
+ 
+     // synchronization primitives
+     atomic_int n_graph;       // updated when there is work to be done (i.e each graph) holds graph and active thread counts.
+-    atomic_int GGML_CACHE_ALIGN n_barrier;
+-    atomic_int GGML_CACHE_ALIGN n_barrier_passed;
++    pw_gate gate;             // where the threads wait for each other
+     atomic_int GGML_CACHE_ALIGN current_chunk; // currently processing chunk during Mat_Mul, shared between all the threads.
+ 
+     // these are atomic as an annotation for thread-sanitizer
+@@ -591,32 +592,7 @@
+ #ifdef GGML_USE_OPENMP
+     #pragma omp barrier
+ #else
+-    int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
+-
+-    // enter barrier (full seq-cst fence)
+-    int n_barrier = atomic_fetch_add_explicit(&tp->n_barrier, 1, memory_order_seq_cst);
+-
+-    if (n_barrier == (n_threads - 1)) {
+-        // last thread
+-        atomic_store_explicit(&tp->n_barrier, 0, memory_order_relaxed);
+-
+-        // exit barrier (full seq-cst fence)
+-        atomic_fetch_add_explicit(&tp->n_barrier_passed, 1, memory_order_seq_cst);
+-        return;
+-    }
+-
+-    // wait for other threads
+-    while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
+-        ggml_thread_cpu_relax();
+-    }
+-
+-    // exit barrier (full seq-cst fence)
+-    // TSAN doesn't support standalone fence yet, we use a dummy read-modify-write instead
+-    #ifdef GGML_TSAN_ENABLED
+-    atomic_fetch_add_explicit(&tp->n_barrier_passed, 0, memory_order_seq_cst);
+-    #else
+-    atomic_thread_fence(memory_order_seq_cst);
+-    #endif
++    pw_gate_pass(&tp->gate, n_threads);
+ #endif
+ }
+ 
+@@ -2772,6 +2748,7 @@
+ 
+     ggml_mutex_destroy(&threadpool->mutex);
+     ggml_cond_destroy(&threadpool->cond);
++    pw_gate_drop(&threadpool->gate);
+ #endif // GGML_USE_OPENMP
+ 
+     const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
+@@ -3217,13 +3194,9 @@
+ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state * state) {
+     struct ggml_threadpool * threadpool = state->threadpool;
+ 
+-    // This seems to make 0 ... 100 a decent range for polling level across modern processors.
+-    // Perhaps, we can adjust it dynamically based on load and things.
+-    const uint64_t n_rounds = 1024UL * 128 * threadpool->poll;
+-
+-    for (uint64_t i=0; !ggml_graph_compute_thread_ready(state) && i < n_rounds; i++) {
++    pw_wait w = {0};
++    while (!ggml_graph_compute_thread_ready(state) && threadpool->poll != 0 && pw_turn(&w)) {
+         // No new work. Keep polling.
+-        ggml_thread_cpu_relax();
+     }
+ 
+     return state->pending;
+@@ -3331,8 +3304,6 @@
+         threadpool->cgraph           = cgraph;
+         threadpool->cplan            = cplan;
+         threadpool->n_graph          = 0;
+-        threadpool->n_barrier        = 0;
+-        threadpool->n_barrier_passed = 0;
+         threadpool->current_chunk    = 0;
+         threadpool->stop             = false;
+         threadpool->pause            = tpp->paused;
+@@ -3366,6 +3337,7 @@
+ #else // GGML_USE_OPENMP
+     ggml_mutex_init(&threadpool->mutex);
+     ggml_cond_init(&threadpool->cond);
++    pw_gate_init(&threadpool->gate);
+ 
+     // Spin the threads for all workers, and update CPU placements.
+     // Place the main thread last (towards the higher numbered CPU cores).

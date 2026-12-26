@@ -73,6 +73,8 @@ static int g_fails = 0;
         }                                                                                 \
     } while (0)
 
+#include "pion_whisper_wait_test.h"
+
 // The runtime's, in small: what `pion_whisper_own` makes is dropped by hand.
 static void (*g_drop)(void *);
 void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *)) {
@@ -797,6 +799,7 @@ int main(int argc, char **argv) {
     save(g_english, g_bytes, g_size);
     make_bytes(51865, TINY);
     save(g_model, g_bytes, g_size);
+    test_wait();
     test_sha256();
     test_text();
     test_model();

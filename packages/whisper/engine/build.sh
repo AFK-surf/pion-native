@@ -19,6 +19,8 @@ version=$(cut -f 1 "$HERE/source.tsv" | tail -1) want=$(cut -f 2 "$HERE/source.t
 [ "$(sha "$DL/$version.tar.gz")" = "$want" ] || { echo "$DL/$version.tar.gz: not the pinned source" >&2; exit 1; }
 tar xzf "$DL/$version.tar.gz" -C "$WORK/src" --strip-components=1
 S="$WORK/src" G="$WORK/src/ggml/src"
+patch -s -F 0 -p 1 -d "$S" <"$HERE/wait.patch"
+! grep -n 'ggml_thread_cpu_relax();' "$G"/ggml-cpu/*.c "$G"/ggml-cpu/*.cpp || { echo "wait.patch: here threads still turn until others come" >&2; exit 1; }
 OS=${TARGET%-*} CROSS="" FAST="" BASE="" LD="" SO=libwhisper_engine.so EXTRA="" DEFS="" GC="-Wl,--gc-sections"
 case "$TARGET" in *x86_64) A=x86 ;; *) A=arm ;; esac
 [ "$A" = arm ] || { BASE="-msse4.2 -mno-avx" ; FAST="-mavx2 -mfma -mf16c -mbmi2"; }

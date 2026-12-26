@@ -5,7 +5,7 @@ FROM docker.io/library/debian@sha256:70509c95d1857a3704c0a5d92ee2e0adac95f612a93
 ARG SNAPSHOT=http://snapshot.debian.org/archive
 RUN printf 'deb [check-valid-until=no] %s/debian/20260801T000000Z bullseye main\ndeb [check-valid-until=no] %s/debian-security/20260801T000000Z bullseye-security main\n' "$SNAPSHOT" "$SNAPSHOT" >/etc/apt/sources.list \
   && apt-get update && apt-get install -y --no-install-recommends --allow-downgrades \
-    ca-certificates curl xz-utils make gcc g++ libc6-dev diffutils \
+    ca-certificates curl xz-utils make gcc g++ libc6-dev diffutils patch \
     gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross \
     gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
   && rm -rf /var/lib/apt/lists/*

@@ -201,6 +201,15 @@ fn run(world : World, option : String) -> Result[Unit, ffmpeg::FfmpegError] {
     "-tag" => {
       let _ = ffmpeg::remux("out.avi", [ffmpeg::clip("in.mp4")], codec_tags=[("v", "DIVX")])?
     }
+    // -tag-raw: ffmpeg -i in.mp4 -t 0.2 -an -pix_fmt yuyv422 -c:v rawvideo -tag:v yuv2 out.mov
+    "-tag-raw" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "rawvideo", pixel_format: "yuyv422" }
+      let config = ffmpeg::WriterConfig::{ ..writer(Some(video), []), codec_tags: [("v", "yuv2")] }
+      ffmpeg::Transcoder::open(
+        [ffmpeg::Clip::{ ..ffmpeg::clip("in.mp4"), end_us: Some(200000L) }],
+        [ffmpeg::output("out.mov", config=config, map=["0:v"])],
+      )?.run()?
+    }
     // -r: ffmpeg -i in.mp4 -r 10 out.mp4
     "-r" => ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::video_config(fps=10)))?
     // -r before -i: ffmpeg -r 60 -i in.mp4 -an out.mp4

@@ -15,7 +15,7 @@
 
 | 想做什么 | 用哪个 |
 | --- | --- |
-| 打开片子 | 文件用 `Player::open`，内存里的用 `Player::open_bytes` |
+| 打开片子 | 文件用 `Player::open`，内存里的用 `Player::open_bytes` / `Player::open_imm` |
 | 播放网络上的片子 | HLS 和 DASH 用 `Player::open_stream`；数据由你的程序去取，用 `Player::open_feed` |
 | 播放、暂停 | `play`、`pause` |
 | 现在该画什么 | `picture`：`New` 是新画面，`Unchanged` 是接着显示上一张，`Empty` 是还没有画面 |

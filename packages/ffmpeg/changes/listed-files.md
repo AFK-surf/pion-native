@@ -1,2 +1,0 @@
-| A listed file that is not there, or cannot be read, was refused without that reason. Of a file listed twice, under its own name and as a link, a filter got the name that stood first, and `lut3d` goes by how it ends | `message()` says that it is not there, or what the system says. The filter gets the very name that stands in its description | Nothing |
-| 列给滤镜的文件不存在或者读不了时，报错里没有说原因。同一个文件列了两次（本名和链接），滤镜拿到的总是写在前面的那个名字，而 `lut3d` 靠文件名的结尾认格式 | `message()` 会说它不存在，或者系统给的原因。滤镜拿到的就是描述里写的那个名字 | 不用改 |

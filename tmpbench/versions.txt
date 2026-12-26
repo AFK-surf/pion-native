@@ -1,0 +1,3 @@
+main aa2e0e6babc99b2a18d1676605afa3ca8957b753
+fair 50cf30a003ded26ee9d191cc015feed88ceed6f7
+both, fairboth: with exp/a1.py and exp/e1.py

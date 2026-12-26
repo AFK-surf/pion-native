@@ -303,7 +303,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
   };
   let stands = { number: -1, since: 0 };
   const isPatient = (number) => {
-    if (playhead.moving) return frameStartUs(size, number) > playhead.us + LAST_CALL_US;
+    if (playhead.moving && !playhead.waits) return frameStartUs(size, number) > playhead.us + LAST_CALL_US;
     if (stands.number !== number) {
       stands = { number, since: performance.now() };
       setTimeout(pump.bell.ring, STILL_MS + 1); // nothing else may ring by then

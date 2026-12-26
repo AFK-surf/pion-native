@@ -73,7 +73,7 @@ export class Pace {
 
   /** Whether the pictures that a decoder still has are to be given up, at the end of a part. */
   isLost() {
-    return this.playhead.moving && this.soundInHandUs < HARDLY_US && this.isShort();
+    return this.playhead.moving && !this.playhead.waits && this.soundInHandUs < HARDLY_US && this.isShort();
   }
 
   /**
@@ -109,7 +109,7 @@ export class Pace {
   leaveOut(pictures, rest) {
     const { atUs, endUs } = this.parts[this.part];
     let late = this.held ? Math.max(atUs, this.playhead.us) : atUs;
-    if (this.playhead.moving) late = rest !== null && this.isShort() ? Infinity : Math.max(atUs, this.lateUs);
+    if (this.playhead.moving) late = rest !== null && this.isShort() && !this.playhead.waits ? Infinity : Math.max(atUs, this.lateUs);
     while (pictures.length > 1 && this.at(pictures[1].timestamp) <= late && pictures[1].timestamp < endUs) {
       this.passed(pictures[0].timestamp);
       pictures.shift().close();

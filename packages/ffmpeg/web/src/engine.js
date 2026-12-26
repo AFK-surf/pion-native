@@ -114,6 +114,7 @@ export class Engine {
   player = new Remote();
   exporter = new Remote();
   last = 0;
+  readyMs = 120;
   closed = false;
   denoisedPlaces = new Set();
 
@@ -642,9 +643,9 @@ class Media {
   /**
    * Plays the edited video from `fromUs` on, with its sound; it ends what played before. Call it in a
    * click: browsers let no page make a sound by itself. `onPicture(picture, atUs, { width, height })` gets
-   * each picture when it is due, an ImageBitmap or a VideoFrame, and has to close it. Gives a `Playback`: `pause()`, `resume()`, `stop()`, `positionUs`, `state`, `done`. To play an edit that has changed, play again from `positionUs`.
+   * each picture when it is due, an ImageBitmap or a VideoFrame, and has to close it. Gives a `Playback`: `pause()`, `resume()`, `stop()`, `positionUs`, `state`, `done`. To play an edit that has changed, play again from `positionUs`, or pass `takesOver: playback` to crossfade seamlessly once ready.
    */
-  play(edit = {}, { fromUs = 0, maxWidth = 1280, maxHeight = 1280, sounds, onPicture, onState } = {}) {
+  play(edit = {}, { takesOver, fromUs = takesOver?.positionUs ?? 0, maxWidth = 1280, maxHeight = 1280, sounds, onPicture, onState } = {}) {
     this.check();
     const others = this.under(sounds ?? [], edit);
     const { engine } = this;
@@ -656,12 +657,30 @@ class Media {
     const last = Math.max(0, framesUntil(size, length) - 1);
     const numberAt = (us) => Math.min(last, frameNumberAt(size, us));
     const align = (us) => frameStartUs(size, numberAt(us));
-    engine.playing?.stop();
+    let prior = null;
+    if (takesOver && takesOver === engine.playing && !takesOver.finished) {
+      if (takesOver.moving) {
+        prior = takesOver;
+      } else if (takesOver.takingOver?.moving && !takesOver.takingOver.finished) {
+        prior = takesOver.takingOver;
+        takesOver.abandon();
+      }
+    }
+    if (prior) {
+      prior.yieldMaker();
+    } else {
+      engine.playing?.stop();
+    }
+    const startFromUs = prior
+      ? align(Math.min(length, prior.positionUs + engine.readyMs * 1000, prior.over ? length : Math.max(prior.positionUs, prior.untilUs - 60_000)))
+      : align(fromUs);
     engine.screen.tell('rest'); // the memory of single pictures is for what plays now
     engine.sound ??= new AudioContext({ sampleRate: SOUND_RATE, latencyHint: 'playback' });
     const playback = ++engine.last;
     engine.playing = new Playback({
-      context: engine.sound, fromUs: align(fromUs), align, lengthUs: length, hasSound: (us) => hasSound || heard(others, all, us).length > 0, onState,
+      context: engine.sound, fromUs: startFromUs, align, lengthUs: length, hasSound: (us) => hasSound || heard(others, all, us).length > 0, onState,
+      takesOver: prior,
+      onReady: (ms) => { engine.readyMs = Math.max(60, Math.min(300, Math.round(ms))); },
       onPicture: onPicture && ((picture, atUs) => onPicture(picture, atUs, { width: size.width, height: size.height })),
       make: async ({ fromUs, without, ...how }) => {
         this.noCard ||= without.includes('draw'); // nor for what plays next
@@ -678,7 +697,7 @@ class Media {
           releaseDenoised();
         }
       },
-      tellPlayhead: (us, moving) => engine.player.tell('playhead', { playback, us, moving }),
+      tellPlayhead: (us, moving, waits = false) => engine.player.tell('playhead', { playback, us, moving, waits }),
     });
     Object.assign(engine.playing, { media: this, edit: all });
     return engine.playing;
@@ -790,7 +809,8 @@ class Media {
   /** Ends what is made of the file, but not an export. */
   close() {
     this.asked?.abort();
-    if (this.engine.playing?.media.uses(this, this.engine.playing.edit)) this.engine.playing.stop();
+    const { playing } = this.engine;
+    if (playing?.media.uses(this, playing.edit) || playing?.takingOver?.media.uses(this, playing.takingOver.edit)) playing.stop();
     const { screen } = this.engine;
     this.closing ??= screen.worker === undefined ? Promise.resolve() : screen.call('close', { media: this.id });
     this._denoiseJob?.abort.abort();

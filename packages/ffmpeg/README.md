@@ -458,7 +458,7 @@ for m in burnt.missing_text()? {
 
 ### Every picture yourself
 
-For programs that look at the pixels or change them. This also makes a film into another, but each picture comes as RGBA and goes back so, which is one and a half to three times the work, most with fast encoders, and costs the colours a little. The program has to say the size, the rate and the bits, too:
+For programs that look at the pixels or change them. This also makes a film into another, but each picture comes as RGBA and goes back so, which is more work, most of all with fast encoders and films that are easy to decode, and costs the colours a little. One measurement: 1.15 times the processor time of the `ffmpeg` command with the preset `veryfast` of `libx264`, 1.34 times with `ultrafast` (a grainy H.264 film of 1920 x 1080, 29 Mbit/s, at the same size; Linux, x86-64, FFmpeg 7.1, mean of three runs). The program has to say the size, the rate and the bits, too:
 
 ```pion
 // Writes the pictures that the filter has ready.
@@ -1014,9 +1014,9 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.25.0 | Pictures of 8 bits a colour (`Rgba8`) from the usual YUV formats were made by swscale: single pixels were far off where neighbours differ sharply, and 10-bit pictures of the full range were 0.35 of a step too dark on average | Each colour is within one step of the exact value at the size of the video, and a `Reader` that gives RGBA takes far less processor time: 9.9 ms a picture instead of 27.2 (Linux, x86-64), 4.3 instead of 10.9 (Apple M5 Pro), decoding included, for H.264 of 1920 x 1080. In 4K (8 bits, no HDR to convert) a picture takes at most 6 % more than with the `ffmpeg` command, on six Linux machines | Nothing, unless a program compares pictures with stored ones byte for byte: most films differ by one step in a few pixels |
 | 0.25.0 | FFmpeg printed its errors to the program's stderr, for a file that breaks off hundreds of lines | It prints nothing by itself, and `message()` has the reason ([more](#behaviour)) | Nothing. `set_log_level(ffmpeg::LogLevel::Error)` for the old way |
 | 0.25.0 | Only `check_text` and connections replaced a log callback that the program had set | The first call that opens something does | Set yours after that call |
-| 0.25.0 | Pictures of 8 bits a colour (`Rgba8`) from the usual YUV formats were made by swscale: single pixels were far off where neighbours differ sharply, and 10-bit pictures of the full range were 0.35 of a step too dark on average | Each colour is within one step of the exact value at the size of the video, and it takes a fraction of the time | Nothing, unless a program compares pictures with stored ones byte for byte: most films differ by one step in a few pixels |
 | 0.25.0 | With FFmpeg 9.1, a Matroska film (MKV, WebM) sounded from about -21 ms on after `seek(0)`: what the sound's encoder had put before the beginning | It begins at 0 as when it was opened, with the same samples | Nothing |
 | 0.24.0 | `Reader` ended with `None` where an MP4, MOV, Matroska, AVI or FLV file breaks off, sometimes behind a damaged picture | It ends with `Err(Other(INPUT_CUT))`, behind everything that is whole ([which files](#files-that-break-off-input_cut-keep_cut)) | To take it for the end as before, treat that error like `None` |
 | 0.24.0 | `picture_at` gave `None` behind the place where such a file breaks off | `Err(Other(INPUT_CUT))` | The same |

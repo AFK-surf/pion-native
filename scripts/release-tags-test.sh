@@ -22,7 +22,11 @@ tags() { git ls-remote origin 'refs/tags/*' | sed 's,refs/tags/,,' | awk '{ prin
 id() { git rev-parse "$1" | cut -c1-12; }
 expect() { # what exit-code tags [words of the output]
   got=0
-  out=$(sh "$script" "$before" "$(git rev-parse HEAD)" 2>&1) || got=$?
+  if [ "$before" = check ]; then
+    out=$(sh "$script" check 2>&1) || got=$?
+  else
+    out=$(sh "$script" "$before" "$(git rev-parse HEAD)" 2>&1) || got=$?
+  fi
   if [ "$got" != "$2" ] || [ "$(tags)" != "$3" ] || ! printf '%s' "$out" | grep -qF -- "${4:-}"; then
     echo "FAIL $1: exit $got, tags $(tags)"
     printf '%s\n' "$out"
@@ -60,6 +64,14 @@ write b_c 0.2.0 0.1.0
 commit
 expect "one wrong version: no tag at all" 1 "$all" "index/b_c.toml says 0.2.0, packages/b_c/pion.toml says 0.1.0"
 
+released=$before
+before=check
+expect "the check of a pull request finds it too" 1 "$all" "index/b_c.toml says 0.2.0, packages/b_c/pion.toml says 0.1.0"
+write b_c 0.2.0 0.2.0
+commit
+expect "the check of right entries" 0 "$all" "looked at 2 entries"
+before=$released
+
 write b_c 0.2.0 0.2.0 b_c-v0.1.0
 commit
 expect "an entry with an old tag" 1 "$all" "its tag is not b_c-v0.2.0"
@@ -76,6 +88,16 @@ commit
 expect "no version" 1 "$all" "is no version"
 
 write a 1.2.0 1.2.0
+mkdir index/sub
+echo 'version = "1.0.0"' >index/sub/x.toml
+commit
+expect "a file in a folder of the index is no entry" 0 "$all" "no version changed"
+
+write A.b 1.0.0 1.0.0
+commit
+expect "no name of a package" 1 "$all" "is no name of a package"
+git rm -q index/A.b.toml
+
 git rm -q --cached index/new.toml
 rm index/new.toml
 commit

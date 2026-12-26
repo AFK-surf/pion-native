@@ -1,0 +1,2 @@
+| On Linux, threads starting many tasks at once could block one another while setting up stack guards | With several cores, `Fibers` prepares up to 64 stacks together, which shortens startup. The memory mappings of a batch go back together with its last stack, so there may be more of them than the tasks need just then | Nothing |
+| 在 Linux 上同时启动很多任务时，几条线程为栈设置保护区，要互相等待 | 用几个核时，`Fibers` 一次最多准备 64 个栈，启动更快。这批栈全部归还后，内存映射才一起收回，所以占着的映射可能比当时的任务需要的多 | 不用改 |

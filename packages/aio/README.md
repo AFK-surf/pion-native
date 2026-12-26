@@ -379,8 +379,11 @@ try it:
 - A task has its stack from its first step to its last, so ten thousand that never wait need one, for all of them. Whoever
   starts a task may let others go first, once 64 it started have not begun.
   A thread keeps up to 64 idle stacks once others have gone unused for a while.
-- On Linux, `mprotect` gives each stack a guard at the cost of two memory mappings per stack. After about 16,000 stacks
-  in the process, `Fibers` tries `MADV_GUARD_INSTALL` (Linux 6.13 and later). It protects the same 1 MiB without splitting
+- On Linux, `mprotect` gives each stack a guard at the cost of two memory mappings per stack. With several cores,
+  after the first few stacks, `Fibers` prepares up to 64 at a time. The mappings of such a batch go back together with
+  its last stack, so there may be more of them than the tasks need just then. From Linux 6.13 on, `Fibers` can use
+  `MADV_GUARD_INSTALL` for some of the guards, and for all new stacks once about 16,000 have a guard from `mprotect`.
+  It protects the same 1 MiB without splitting
   the mapping. On Linux 7.0 we ran 500,000 tasks waiting on channels at once. Even with very little on each stack, the
   process and its page tables together took about 5 GiB. A task with a connection also needs two handles.
 - Where the kernel refuses that call, `Fibers` keeps using `mprotect`. With `vm.max_map_count` at 65530, other mappings
@@ -625,6 +628,27 @@ measured. By now `Fibers` also lets some go on again and again, but nobody waits
 | 30,000 | 6.8 | 12.4 µs | 7% more | 8% more |
 | 50,000 | 7.0 | 16.9 µs | 5% more | 6% more |
 | 50,000 | 6.8 | 11.1 µs | 6% more | 5% more |
+
+#### Passing messages on four cores
+
+In [zio's queue benchmark](bench/zio/README.md), 100 pairs of tasks pass 100,000 messages in all. The clock includes
+starting the tasks and waiting for them to finish. Preparing stack guards together saves time at the start, so the
+saving is smaller when the same tasks go on for longer: with a million messages it was 2 to 5%.
+
+Time in milliseconds on four logical CPUs, with release builds and the default alignment, on 26 December 2026.
+Each machine ran each version of `Fibers` 108 times and both versions of the zio 0.20.1 program 54 times each.
+We took the median for each program and the faster of the two for zio. The last two columns compare times on
+the same machine. Each row gives the median across machines of that kind. A positive difference means `Fibers` took longer.
+
+| Processor | Linux | Machines | Before | Now | zio | Change | Against zio |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Xeon 6973P-C | 6.8 | 2 | 4.26 | 3.81 | 4.44 | −10.6% | −14.3% |
+| EPYC 7763 | 6.8 | 2 | 7.21 | 6.11 | 6.12 | −15.2% | 0.0% |
+| EPYC 9V74 | 6.8 | 4 | 5.16 | 4.78 | 4.71 | −7.3% | −0.7% |
+| EPYC 7763 | 7.0 | 1 | 6.56 | 5.16 | 5.37 | −21.4% | −4.0% |
+| Xeon 8573C | 7.0 | 3 | 5.14 | 4.59 | 5.39 | −10.2% | −14.8% |
+| EPYC 9V45 | 7.0 | 2 | 3.93 | 3.46 | 3.27 | −11.8% | +5.8% |
+| EPYC 9V74 | 7.0 | 1 | 4.60 | 3.98 | 3.95 | −13.5% | +0.9% |
 
 #### Without io_uring
 

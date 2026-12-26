@@ -236,6 +236,7 @@ struct RelayClientConn {
   mut ws_upgraded : Bool
   mut sec_key : String
   wq : net::WriteQueue
+  mut in_poller : Bool
   mut read_credit : Int
   mut pending_rx : Bytes
   mut pending_forwarded : Array[Int]
@@ -330,7 +331,17 @@ fn relay_update_interest(
   })
   let want_write = !net::wq_is_empty(c.wq)
   let mask = net::interest(want_read, want_write)
-  let _ = net::poller_mod(w, poller, c.fd, mask)
+  if !want_read && !want_write {
+    // epoll reports ERR and HUP even with an empty interest mask.
+    if c.in_poller {
+      let _ = net::poller_del(w, poller, c.fd)
+      c.in_poller = false
+    }
+  } else if c.in_poller {
+    let _ = net::poller_mod(w, poller, c.fd, mask)
+  } else {
+    c.in_poller = net::poller_add(w, poller, c.fd, mask)
+  }
 }
 
 fn relay_write_wire_nb(w : World, c : RelayClientConn, wire : Bytes) -> Bool {
@@ -393,7 +404,7 @@ fn relay_close_conn(
 ) -> Unit {
   match conns.get(id) {
     Some(c) => {
-      let _ = net::poller_del(w, poller, c.fd)
+      if c.in_poller { let _ = net::poller_del(w, poller, c.fd) }
       tcp_close(w, c.fd)
       fd_to_id.remove(c.fd)
       conns.remove(id)
@@ -997,11 +1008,15 @@ fn relay_drain_pkt_events(
           guard pkt_to_id.get(pconn) is Some(cid) && conns.get(cid) is Some(c) else { continue }
           relay_drain_pkt_conn(w, poller, conns, fd_to_id, pkt_to_id, pkt_server, c, pconn, now)
         }
-        seep_quic::RelayServerEvent::Closed(pconn, _) => {
+        seep_quic::RelayServerEvent::Closed(pconn, reason) => {
           if pkt_to_id.get(pconn) is Some(cid) {
             pkt_to_id.remove(pconn)
             if conns.get(cid) is Some(c) {
               c.pkt_conn = 0UL
+              if reason is seep_quic::RelayError::Replaced {
+                let close = websocket::CloseFrame::new(seep_quic::relay_close_replaced, "replaced")
+                let _ = relay_queue_wire(w, c, websocket::encode_frame(websocket::Frame::close(Some(close), None)))
+              }
               relay_mark_closing(c, now)
               if net::wq_is_empty(c.wq) {
                 relay_close_conn(w, poller, conns, fd_to_id, cid)
@@ -1136,6 +1151,10 @@ pub fn serve_relay_loop_with_tls(
                     }
                     None => None
                   }
+                  if !net::poller_add(w, poller, cfd, net::EV_READ) {
+                    tcp_close(w, cfd)
+                    continue
+                  }
                   let conn = RelayClientConn::{
                     id: id,
                     fd: cfd,
@@ -1149,6 +1168,7 @@ pub fn serve_relay_loop_with_tls(
                     ws_upgraded: false,
                     sec_key: "",
                     wq: net::write_queue_new(),
+                    in_poller: true,
                     read_credit: 4096,
                     pending_rx: Bytes::new(0),
                     pending_forwarded: [],
@@ -1159,7 +1179,6 @@ pub fn serve_relay_loop_with_tls(
                   }
                   conns.set(id, conn)
                   fd_to_id.set(cfd, id)
-                  let _ = net::poller_add(w, poller, cfd, net::EV_READ)
                 }
                 net::AcceptResult::WouldBlock => break
                 net::AcceptResult::Error => break

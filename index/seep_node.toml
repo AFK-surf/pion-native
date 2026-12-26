@@ -1,5 +1,5 @@
 name = "seep_node"
-version = "0.1.7"
+version = "0.1.8"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "seep_node-v0.1.7"
+tag = "seep_node-v0.1.8"
 subdir = "packages/seep_node"

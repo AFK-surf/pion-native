@@ -48,6 +48,7 @@ fn relay_test_conn(id : Int, fd : Int) -> RelayClientConn {
     ws_upgraded: false,
     sec_key: "",
     wq: net::write_queue_new(),
+    in_poller: false,
     read_credit: 4096,
     pending_rx: Bytes::new(0),
     pending_forwarded: [],
@@ -160,6 +161,8 @@ fn relay_test_pair(
   fd_to_id.set(b_fd, 2)
   expect(net::poller_add(w, poller, a_fd, net::EV_READ), "poller_add a")
   expect(net::poller_add(w, poller, b_fd, net::EV_READ), "poller_add b")
+  ca.in_poller = true
+  cb.in_poller = true
   let slot = Bytes::new(32)
   for i in 0..<32 {
     slot[i] = (i + 1).to_byte()
@@ -412,6 +415,7 @@ fn run_reply_matched_failure(w : World, ws : Bool, fail_listen : Bool) -> Unit {
   conns.set(2, b)
   fd_to_id.set(good_fd, if fail_listen { 2 } else { 1 })
   expect(net::poller_add(w, poller, good_fd, net::EV_READ), "poller_add survivor")
+  if fail_listen { b.in_poller = true } else { a.in_poller = true }
   let slot = relay_test_pattern(32, if ws { 11 } else { 12 })
   let at = 1000L
   // Use Listening on a live conn first when fail_listen=true so listener registers cleanly, then swap fd=-1.
@@ -425,6 +429,7 @@ fn run_reply_matched_failure(w : World, ws : Bool, fail_listen : Bool) -> Unit {
     conns.set(1, a_live)
     fd_to_id.set(tmp_fd, 1)
     expect(net::poller_add(w, poller, tmp_fd, net::EV_READ), "poller_add listener")
+    a_live.in_poller = true
     let ls = core.step(
       seep::RelayEvent::Open(1, a_live.peer_ip, seep::MeetRequest::{ role: .Listen, slot: slot, mac: None }),
       at,
@@ -492,6 +497,8 @@ fn run_keepalive_fail_same_batch(w : World, ws : Bool) -> Unit {
   fd_to_id.set(b_fd, 2)
   expect(net::poller_add(w, poller, tmp_a_fd, net::EV_READ), "poller_add a")
   expect(net::poller_add(w, poller, b_fd, net::EV_READ), "poller_add b")
+  a_live.in_poller = true
+  b.in_poller = true
   let slot = relay_test_pattern(32, if ws { 21 } else { 22 })
   let at = 1000L
   let ls = core.step(
@@ -644,6 +651,7 @@ test "unpaired TCP listener keeps read_credit across 17+ valid keepalives" (w : 
   conns.set(a.id, a)
   fd_to_id.set(fd, a.id)
   expect(net::poller_add(w, poller, fd, net::EV_READ), "add listener")
+  a.in_poller = true
   let req = seep::MeetRequest::{ role: .Listen, slot: Bytes::new(32), mac: None }
   let mut at = 1000L
   let acts = core.step(seep::RelayEvent::Open(1, a.peer_ip, req), at)
@@ -1080,6 +1088,7 @@ fn run_unpaired_trailing_zero_no_renew(w : World, ws : Bool, payload_len : Int) 
   conns.set(1, a)
   fd_to_id.set(fd, 1)
   expect(net::poller_add(w, poller, fd, net::EV_READ), "poller_add listener")
+  a.in_poller = true
   let t0 = 1000L
   let ls = core.step(
     seep::RelayEvent::Open(1, a.peer_ip, seep::MeetRequest::{ role: .Listen, slot: relay_test_pattern(32, payload_len), mac: None }),
@@ -1118,4 +1127,36 @@ test "unpaired listener rejects 17B and 33B trailing-zero payloads without renew
   run_unpaired_trailing_zero_no_renew(w, true, 17)
   run_unpaired_trailing_zero_no_renew(w, true, 33)
   run_unpaired_trailing_zero_no_renew(w, false, 17)
+}
+
+extern "C" fn relay_test_linger_reset(fd : Int) -> Int = "pion_seep_test_linger_reset"
+
+test "paused relay read ignores a peer reset until credit returns" (w : World) {
+  let (fd, peer) = relay_test_socketpair(w)
+  guard net::poller_new(w) is Ok(poller) else { panic("poller") }
+  let conn = relay_test_conn(1, fd)
+  let conns : Map[Int, RelayClientConn] = Map::new()
+  let fd_to_id : Map[Int, Int] = Map::new()
+  conns.set(1, conn)
+  fd_to_id.set(fd, 1)
+  relay_update_interest(w, poller, conns, conn)
+  expect(conn.in_poller, "initial read registration")
+
+  conn.read_credit = 0
+  relay_update_interest(w, poller, conns, conn)
+  expect(!conn.in_poller, "paused read removed from poller")
+  let reset = unsafe { relay_test_linger_reset(peer) }
+  expect(reset == 0, "set peer reset on close")
+  tcp_close(w, peer)
+  expect(net::poller_wait_result(w, poller, 30) is net::WaitResult::Timeout, "reset must not wake paused read")
+
+  conn.read_credit = 1
+  relay_update_interest(w, poller, conns, conn)
+  expect(conn.in_poller, "read re-registered")
+  expect(net::poller_wait_result(w, poller, 1000) is net::WaitResult::Ready(_), "reset wakes restored read")
+  let outcome = net::tcp_read_nb_result(w, fd, StringBuilder::with_capacity(1), 1)
+  expect(outcome is net::IoResult::Error || outcome is net::IoResult::Eof, "restored read sees reset")
+  relay_close_conn(w, poller, conns, fd_to_id, 1)
+  expect(conns.length() == 0 && fd_to_id.length() == 0, "reset connection cleaned up")
+  net::poller_close(w, poller)
 }

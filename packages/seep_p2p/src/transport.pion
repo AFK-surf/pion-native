@@ -79,6 +79,8 @@ pub enum NetEvent {
   LocalAddrs(Array[netaddr::SocketAddr])
   RelayReady(String)
   RelayDisconnected(String)
+  ///| The relay admitted a newer connection for this endpoint. SetRelays can re-enable it.
+  RelayReplaced(String)
   LanPeerFound(seep_lan::LanPeer)
   LanPeerLost(seep_lan::LanPeer)
   NetworkChanged
@@ -441,7 +443,7 @@ pub fn NetDriver::poll(self : NetDriver, w : World, now_us : Int64) -> Array[Net
   for url in relay_keys {
     if self.relays.get(url) is Some(rc) {
       let r_events : Array[seep_quic::RelayClientEvent] = []
-      let (became_ready, became_disc) = rc.poll(w, now_us, self.entropy, r_events)
+      let (became_ready, became_disc, became_replaced) = rc.poll(w, now_us, self.entropy, r_events)
       if became_ready {
         events.push(NetEvent::RelayReady(url))
       }
@@ -453,6 +455,7 @@ pub fn NetDriver::poll(self : NetDriver, w : World, now_us : Int64) -> Array[Net
       if became_disc {
         events.push(NetEvent::RelayDisconnected(url))
       }
+      if became_replaced { events.push(NetEvent::RelayReplaced(url)) }
     }
   }
 
@@ -595,9 +598,11 @@ fn NetDriver::set_relays(self : NetDriver, w : World, now_us : Int64, urls : Arr
       self.relays.remove(old)
     }
   }
-  // Add new relays.
+  // Add new relays and rearm explicitly requested replacements.
   for u in urls {
-    if self.relays.get(u).is_none() {
+    if self.relays.get(u) is Some(rc) {
+      rc.rearm_if_replaced(now_us)
+    } else {
       match RelayWsConn::new(u, self.secret, self.relay_trust, now_us) {
         Some(rc) => self.relays.set(u, rc)
         None => return Err(NetError::InvalidRelayUrl(u))

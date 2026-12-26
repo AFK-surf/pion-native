@@ -1350,3 +1350,21 @@ test "an idle hosted group wakes again when its tick budget runs out" (w : World
   expect(ticks == 17 && node.next_timeout_us() is None, "an idle host kept scheduling polls")
   node.close(w, now)
 }
+
+test "relay replacement notifications retain the last 64 URLs and drain once" (w : World) {
+  let id = make_identity(test_domain(), 6002)
+  guard NodeStore::open_in_memory() is Ok(store) else { panic("open store") }
+  let node = bind_node(w, id, store, [], KeepAliveProfile::Desktop, 6003)
+  let t = now_us()
+  for i in 0..<70 {
+    let url = "ws://127.0.0.1:" + (10000 + i).to_string()
+    expect(node.handle_net_event(w, seep_p2p::NetEvent::RelayReplaced(url), t).is_ok(), "replacement event")
+  }
+  let urls = node.take_replaced_relays()
+  expect(urls.length() == 64, "bounded replacement queue")
+  for i in 0..<urls.length() {
+    expect(urls[i] == "ws://127.0.0.1:" + (10006 + i).to_string(), "replacement order")
+  }
+  expect(node.take_replaced_relays().length() == 0, "queue drained")
+  node.close(w, t)
+}

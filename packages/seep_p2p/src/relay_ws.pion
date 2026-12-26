@@ -209,6 +209,7 @@ fn encode_ws_client_binary(payload : Bytes, mask : UInt) -> Bytes {
 
 enum RelayWsState {
   Disconnected
+  Replaced
   Connecting
   TlsHandshake
   WsUpgrade
@@ -304,6 +305,13 @@ fn RelayWsConn::reset_backoff(self : RelayWsConn, now_us : Int64) -> Unit {
   self.backoff_ms = relay_backoff_min_ms
   if self.state is RelayWsState::Disconnected {
     self.next_retry_us = now_us
+  }
+}
+
+fn RelayWsConn::rearm_if_replaced(self : RelayWsConn, now_us : Int64) -> Unit {
+  if self.state is RelayWsState::Replaced {
+    self.state = RelayWsState::Disconnected
+    self.reset_backoff(now_us)
   }
 }
 
@@ -480,7 +488,14 @@ fn RelayWsConn::handle_plain_bytes(
           let pong = websocket::encode_frame(websocket::Frame::pong(p, Some(mask_key_from_entropy(entropy))))
           if !self.queue_raw(pong) { return false }
         }
-        Ok(Some(websocket::Message::Close(_))) => return false
+        Ok(Some(websocket::Message::Close(cf))) => {
+          if cf is Some(frame) && frame.code == seep_quic::relay_close_replaced {
+            c.close_with_reason(seep_quic::RelayError::Replaced)
+            for ev in c.drain_events() { out_events.push(ev) }
+            self.state = RelayWsState::Replaced
+          }
+          return false
+        }
         Ok(Some(_)) => ()
         Ok(None) => break
         Err(_) => return false
@@ -497,19 +512,20 @@ fn RelayWsConn::poll(
   now_us : Int64,
   entropy : dyn quic::EntropySource,
   out_events : Array[seep_quic::RelayClientEvent],
-) -> (Bool, Bool) {
+) -> (Bool, Bool, Bool) {
+  if self.state is RelayWsState::Replaced { return (false, false, false) }
   let mut became_ready = false
   let mut became_disconnected = false
   if self.state is RelayWsState::Disconnected {
     if now_us >= self.next_retry_us {
       self.start_dial(now_us, entropy)
     }
-    return (false, false)
+    return (false, false, false)
   }
   if self.state is RelayWsState::Connecting {
     guard self.dial is Some(d) else {
       became_disconnected = self.close_socket(now_us, true, entropy)
-      return (false, became_disconnected)
+      return (false, became_disconnected, false)
     }
     match d.try_take() {
       Ok(stream) => {
@@ -520,22 +536,22 @@ fn RelayWsConn::poll(
       Err(e) => {
         if !e.is_would_block() || now_us >= self.upgrade_deadline_us {
           became_disconnected = self.close_socket(now_us, true, entropy)
-          return (false, became_disconnected)
+          return (false, became_disconnected, false)
         }
-        return (false, false)
+        return (false, false, false)
       }
     }
     if self.state is RelayWsState::Disconnected {
-      return (false, false)
+      return (false, false, false)
     }
   }
   if (self.state is RelayWsState::TlsHandshake || self.state is RelayWsState::WsUpgrade) && now_us >= self.upgrade_deadline_us {
     became_disconnected = self.close_socket(now_us, true, entropy)
-    return (false, became_disconnected)
+    return (false, became_disconnected, false)
   }
   if !self.flush_write() {
     became_disconnected = self.close_socket(now_us, true, entropy)
-    return (false, became_disconnected)
+    return (false, became_disconnected, false)
   }
   // Read all available non-blocking bytes.
   let mut alive = true
@@ -611,15 +627,18 @@ fn RelayWsConn::poll(
       _ => ()
     }
   }
+  let became_replaced = self.state is RelayWsState::Replaced
   if !alive {
-    became_disconnected = self.close_socket(now_us, true, entropy)
+    became_disconnected = self.close_socket(now_us, !became_replaced, entropy)
+    if became_replaced { self.state = RelayWsState::Replaced }
   }
-  (became_ready, became_disconnected)
+  (became_ready, became_disconnected, became_replaced)
 }
 
 fn RelayWsConn::next_timeout_us(self : RelayWsConn) -> Option[Int64] {
   match self.state {
     RelayWsState::Disconnected => Some(self.next_retry_us)
+    RelayWsState::Replaced => None
     RelayWsState::Connecting | RelayWsState::TlsHandshake | RelayWsState::WsUpgrade => Some(self.upgrade_deadline_us)
     RelayWsState::Active =>
     match self.client {

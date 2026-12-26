@@ -298,14 +298,19 @@ try it:
   four, `cores=0` as many as the process may use, by its affinity and by the limit of its container (`cpu.max`; on macOS all the machine has), and the
   program stays the same. The threads come when there is work for them and stay until `shutdown`. It is worth it for thousands
   of connections, or where each task computes for more than some 10 to 20 µs; [smaller ones](#more-than-one-core) get slower.
-- **A task that has begun stays on its thread**, also with more than one core. When its turn comes a new one goes where the
-  fewest have begun, unless tasks of late were over without ever waiting; and a thread with nothing to do takes one that has
-  not begun from a thread that does not get on. So the connections of a server spread evenly, but not by how busy each one
-  turns out to be: when all who talk happen to be on one core, the others cannot help it.
+- **With more than one core a task may change its thread** (since 0.12.0), but only while it waits: in `recv` or `send` for its connection
+  (on macOS in `recv`), in `sleep`, for a `Channel` without a time limit, in `io.take` or `io.put`, or for a lock. When those who are busy happen to be on
+  one core, some of them go on at another. And two that wake each other all the time, with little to do in between, soon run on the
+  same one, since a word from core to core takes longer than what they do. When its turn comes a new
+  task goes where the fewest have begun, unless tasks of late were over without ever waiting; and a thread with nothing to do
+  takes one that has not begun from a thread that does not get on. You need not know of it: a task that holds a `Mutex`, or has
+  a `Batch` or a group of its own open, stays where it is. Only who writes a binding to a C library that keeps something per
+  thread between two calls, as OpenGL does, puts both, with the wait in between, into `aio::on_one_thread`. A program built with a
+  `pionc` from before 26 December 2026 works, but nothing moves there, and the tasks of a thread share a `#thread_local` value with several cores too.
 - **Whoever does not wait holds up the others on its thread**: a long computation (`io.check()` in it lets them go on), and a C library
   that sleeps, SQLite for instance. Put that into `io.blocking`, which gives it a thread meanwhile. When one task has kept its thread for 5 seconds, a line on stderr says so.
-- A `#thread_local` value belongs to the thread, so the tasks there share it, as they share what a C library keeps there. Which
-  tasks those are nobody can tell beforehand, unless there is one core: then it is all of a group.
+- **With one core all tasks of a group share a `#thread_local` value; with more each task has its own**, as each has with
+  `Threads`. What a C library keeps for a thread is shared by the tasks that happen to be there.
 - Another task may run wherever yours waits. A `Mutex` keeps them out all the same.
 - A task has 8 MiB of stack, as a thread does, and only what it used takes memory. One that needs more ends the program with
   a message that says so, unless the program handles `SIGSEGV` (on macOS `SIGBUS`) itself. A single C function whose own variables take more than
@@ -388,28 +393,28 @@ Processor time for 4 KB of a file on ext4, through the page cache unless it says
 
 #### More than one core
 
-The same server with `cores=2` and Zig 0.18-dev `Evented` on the same two cores, answers a second, medians of 30 rounds and
-more on three machines for each kernel. Compare within a row only, since not all of them come from the same machines:
+The same server with `cores=2` and Zig 0.18-dev `Evented` on the same two cores, answers a second, medians of 27 rounds
+on three machines for each kernel. "The same" is where the rounds do not tell which is faster:
 
 | Clients | Who talks | Linux | `Fibers` | Zig 0.18-dev `Evented` | |
 | --- | --- | --- | --- | --- | --- |
-| 100 | all | 7.0 | 270,000 | 248,000 | 9% more |
-| 100 | all | 6.8 | 309,000 | 276,000 | 7% more |
-| 100 | half of them, drawn at random | 7.0 | 271,000 | 252,000 | 10% more |
-| 100 | half of them, drawn at random | 6.8 | 239,000 | 235,000 | 3% more |
-| 100 | half of them, all on one core | 7.0 | 168,000 | 248,000 | **32% less** |
-| 100 | half of them, all on one core | 6.8 | 152,000 | 235,000 | **33% less** |
-| 5000 | all | 7.0 | 176,000 | 112,000 | 49% more |
-| 5000 | all | 6.8 | 209,000 | 161,000 | 28% more |
-| 5000 | half of them, drawn at random | 7.0 | 218,000 | 193,000 | 12% more |
-| 5000 | half of them, drawn at random | 6.8 | 168,000 | 159,000 | 10% more |
-| 5000 | half of them, all on one core | 7.0 | 134,000 | 199,000 | **33% less** |
-| 5000 | half of them, all on one core | 6.8 | 107,000 | 162,000 | **35% less** |
+| 100 | all | 7.0 | 272,000 | 251,000 | 10% more |
+| 100 | all | 6.8 | 238,000 | 239,000 | the same |
+| 100 | half of them, drawn at random | 7.0 | 271,000 | 256,000 | 7% more |
+| 100 | half of them, drawn at random | 6.8 | 236,000 | 238,000 | the same |
+| 100 | half of them, all on one core | 7.0 | 269,000 | 255,000 | 7% more |
+| 100 | half of them, all on one core | 6.8 | 236,000 | 238,000 | the same |
+| 5000 | all | 7.0 | 189,000 | 144,000 | 35% more |
+| 5000 | all | 6.8 | 168,000 | 130,000 | 35% more |
+| 5000 | half of them, drawn at random | 7.0 | 222,000 | 189,000 | 15% more |
+| 5000 | half of them, drawn at random | 6.8 | 173,000 | 168,000 | the same |
+| 5000 | half of them, all on one core | 7.0 | 218,000 | 206,000 | 11% more |
+| 5000 | half of them, all on one core | 6.8 | 176,000 | 170,000 | the same |
 
-Half of them, all on one core, is the worst there is: a task that has begun stays where it is, so one core does all the work and
-the other sleeps. Zig moves tasks. Drawn at random is what a program sees as a rule. Where a few clients make most of the work,
-let the handler start new tasks for what it computes: those do go to the other core. Several `Io`s with one core each help only
-if the program itself decides which client goes where.
+Drawn at random is what a program sees as a rule. All on one core is an accident: nobody knows beforehand which clients will
+talk. Then some of those tasks go on at the other core, once a round over all of its tasks took one core half as long again as
+the other, twice in a row; measuring that takes some 40 ms, up to 0.2 s with thousands of clients, and the numbers here are from after that.
+Where a few tasks compute a lot, let them start new tasks for that: those go to whoever has time at once.
 
 Small tasks that never wait, all of one `io.all` in a group that is open already, µs for the whole call:
 
@@ -437,7 +442,7 @@ while you compute yourself goes to another core: 20 ms there and 20 ms here take
 #### Against zio
 
 [zio](https://github.com/lalinsky/zio) is another `std.Io` written in Zig, here its release 0.20.1 built with Zig 0.17.1. Pinned means
-`.scheduling = .pinned`: a task that has begun stays on its thread, as with `Fibers`. The rest is what zio does by default. Measured as above, 18 or 36 rounds
+`.scheduling = .pinned`: a task that has begun stays on its thread, as with `Fibers` before 0.12.0. The rest is what zio does by default. Measured as above, 18 or 36 rounds
 for each number; answers a second against `Fibers` in the same round, and "the same" where the rounds do not tell which is faster. Measured on 26 December 2026.
 
 | Cores | Clients | Who talks | Linux | `zio` | `zio`, pinned | The slowest 1%: `Fibers` | `zio` |
@@ -537,7 +542,8 @@ core for the server:
   44,300, there with 9% of the clients left without any answer for 2 s.
 - **`recv_all` costs 15% more than `recv`** (6.1 µs an answer against 5.3), where it had cost less on 6.8 and 7.0.
 - With two cores `Fibers` gave 281,000 answers a second when all talk (Zig's `Evented`: 232,000), 276,000 when a half drawn at
-  random does (260,000), and 123,000 when all who talk are on one core (250,000: **half of Zig's**).
+  random does (260,000), and 123,000 when all who talk are on one core (250,000: **half of Zig's**). That was before 0.12.0,
+  when a task never changed its core; nobody has measured it there since.
 
 Processor time for 4 KB of a file through the page cache, µs: btrfs does far more for a write than ext4, so there is less to gain.
 
@@ -550,9 +556,8 @@ Processor time for 4 KB of a file through the page cache, µs: btrfs does far mo
 
 Where it loses:
 
-- **More than one core, when those who talk happen to be on one of them**: a third to a half fewer answers than Zig's `Evented`, as in
-  [the table](#more-than-one-core) and on [the other machine](#one-more-machine). Small tasks take longer with several cores than with one.
-- **Against zio**: a third to a half fewer answers when those who talk are on one of two cores; 16 to 21% fewer with 5000 busy clients on one core, where
+- **Small tasks take longer with several cores than with one**, see [the table](#more-than-one-core).
+- **Against zio**: a third to a half fewer answers when those who talk are on one of two cores (before 0.12.0, when no task changed its core; not measured again since); 16 to 21% fewer with 5000 busy clients on one core, where
   zio lets some of them wait far longer; up to 14% fewer with 100 clients on one core. See [the tables](#against-zio).
 - **Against a loop by hand** it takes some 7% more with 5000 busy clients, up to 15% more when they are not busy, and
   some 13 KB for each client where that takes nothing.

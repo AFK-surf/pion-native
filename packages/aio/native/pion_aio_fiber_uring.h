@@ -72,7 +72,7 @@ static void ring_ask(sched *s, int64_t wait) {
 /* One operation of the kernel: what it answered. `deadline`: it is canceled then. The kernel is not told of that: a second
  * entry for a limit that hardly ever passes would cost two thirds of the wait. Nothing here asks the ring, so what others
  * tell this thread meanwhile is heard once the task has stopped. */
-static int32_t fiber_op(int32_t opcode, int fd, uint64_t addr, uint32_t len, uint64_t off, uint32_t flags, int64_t deadline) {
+static AWAY int32_t fiber_op(int32_t opcode, int fd, uint64_t addr, uint32_t len, uint64_t off, uint32_t flags, int64_t deadline) {
   sched *s = t_sched;
   ring *r = &s->r;
   fiber *me = s->cur;
@@ -92,7 +92,7 @@ static int32_t fiber_op(int32_t opcode, int fd, uint64_t addr, uint32_t len, uin
   return me->res;
 }
 
-static int32_t fiber_sleep(int64_t deadline) {
+static AWAY int32_t fiber_sleep(int64_t deadline) {
   sched *s = t_sched;
   fiber *me = s->cur;
   timer_on(s, me, deadline);
@@ -105,13 +105,16 @@ static int32_t fiber_poll(int fd, short events, int bell, int64_t deadline) {
   int32_t r = fiber_op(IORING_OP_POLL_ADD, fd, 0, 0, 0, (uint32_t)events, deadline);
   return r > 0 ? 0 : r;
 }
-static int32_t fiber_why(int32_t res, slot *s, io_t *io, task *t, int64_t deadline);
+static AWAY int32_t fiber_why(int32_t res, slot *s, io_t *io, task *t, int64_t deadline);
 static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline) {
+  fiber *me = t_sched->cur;
+  if (take_cancel(t)) return CANCELED; /* behind a wait `fiber_why` asks for that */
   for (int32_t done = 0; done < len;) {
-    if (take_cancel(t)) return CANCELED;
+    me->roams = 1;
     int32_t n = fiber_op(IORING_OP_SEND, s->fd, (uint64_t)(uintptr_t)(p + done), (uint32_t)(len - done), 0, MSG_NOSIGNAL, deadline);
-    if (n >= 0) done += n;
-    else if ((n = fiber_why(n, s, NULL, t, deadline))) return n;
+    me->roams = 0;
+    if (n > 0 && (done += n) == len) break;
+    if ((n = fiber_why(n < 0 ? n : 0, s, NULL, t, deadline))) return n;
   }
   return 0;
 }

@@ -261,7 +261,9 @@ static __attribute__((noinline)) void ring_bell(bell *b) {
 #ifdef PION_AIO_TESTING
     if (atomic_load(&g_post_gap)) usleep((useconds_t)atomic_load(&g_post_gap));
 #endif
+    int64_t from = telling();
     poke(b->s->wake_fd);
+    told_since(from);
     atomic_fetch_sub(&b->s->posting, 1);
   }
   if (b->thread) {
@@ -282,6 +284,7 @@ static void wake(waiter *w, int32_t got, bell *b) {
   fiber *f = w->f;
   w->far = !f || f->on != t_sched;
   if (w->up) {
+    if (t_sched && t_sched->cur->as && !t_sched->cur->since) t_sched->cur->since = now_ns();
   } else if (!f) {
     if (w->fd >= 0) poke(w->fd);
     else {
@@ -290,6 +293,8 @@ static void wake(waiter *w, int32_t got, bell *b) {
     }
   } else if (f->on == t_sched) {
     fiber_first(f);
+  } else if (fiber_pull(f)) { /* it goes on here */
+    w->far = 0;
   } else { /* as `fiber_post`, but for the signal */
     sched *s = f->on;
     if (b->s) ring_bell(b);
@@ -458,10 +463,12 @@ static int side_by_side(void) {
   if (!n) atomic_store_explicit(&g_beside, n = usable_cores(), memory_order_relaxed);
   return n > 1;
 }
-static int may_look_on(void) {
-  if (!t_sched || !t_far || (t_pass && t_pass--)) return 0;
+static AWAY int may_look_far(void) {
+  waits_now(t_sched->cur);
+  if (may_come(t_sched->cur) || (t_pass && t_pass--)) return 0;
   return !(t_sched->ready || atomic_load_explicit(&t_sched->posted, memory_order_relaxed));
 }
+static int may_look_on(void) { return t_sched && t_far && may_look_far(); }
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_looked;
 int32_t pion_aio_test_looked(void);
@@ -485,24 +492,56 @@ static void look_on(channel *c, waiter *w) {
   w->up = 0; /* from here on it has to be called */
   leave_it(c, own);
 }
-/* It is in the ring and the lock is free. `until`: FOREVER, or when it gives up. */
-static int32_t chan_wait(channel *c, waiter *w, int side, int64_t until, task *soft) {
+QUICK void chan_woken(channel *c, const waiter *w, int side) {
+  get_up(w);
+  t_far = w->far && side_by_side();
+  /* Something else may have ended the wait at the same moment: nothing of this one may reach the next. */
+  if (w->f && atomic_load(&t_sched->posted)) sched_posted(t_sched, w->f);
+  arrive(c, w, side);
+}
+static AWAY void chan_woken_away(channel *c, const waiter *w, int side) {
+  if (w->far && !w->f->since) w->f->since = now_ns(); /* it did not even sleep */
+  chan_woken(c, w, side);
+}
+/* It goes on, and nobody seems to have woken it: 0, it has to wait again. Else its call is over, all of it is done, and
+ * `got` is what it answers: its wake came just now, or it gives up. */
+static AWAY int chan_vain(channel *c, waiter *w, int side, int64_t until, task *soft, int32_t *got) {
+  bell b = {.own = enter(c)};
+  if ((*got = atomic_load_explicit(&w->got, memory_order_relaxed)) != WAITING) {
+    leave_it(c, b.own);
+    if (w->f && w->f->as) chan_woken_away(c, w, side);
+    else chan_woken(c, w, side);
+    return 1;
+  }
+  if (!(soft ? soft_over(soft) : until != FOREVER && now_ns() >= until)) {
+    leave_it(c, b.own);
+    return 0;
+  }
+  leave(c, w, side);
+  if (!soft && c->count) { /* it was left for one on its way, but this one is here */
+    w->v = take_out(c);
+    *got = 1;
+    even_out(c, &b);
+  }
+  unlock_and_ring(c, &b);
+  get_up(w);
+  return 1;
+}
+/* It is in the ring and the lock is free. `until`: FOREVER, or when it gives up. `away`: it may come back on another thread,
+ * so nothing here asks for the thread then (`pion_aio_move.h`). */
+QUICK int32_t chan_waits(channel *c, waiter *w, int side, int64_t until, task *soft, const int away) {
   fiber *f = w->f;
   int32_t got;
-  gap(1);
-  t_straight = 0;
-  if (w->up) look_on(c, w);
   for (;;) {
     if ((got = atomic_load_explicit(&w->got, memory_order_acquire)) != WAITING) break;
     gap(5);
-    if (f) {
-      if (soft) fiber_sleep(until);
-      else if (until == FOREVER) fiber_park(t_sched);
-      else {
-        f->firm = 1; /* a cancel wakes nobody, as with a thread */
-        fiber_sleep(until);
-        f->firm = 0;
-      }
+    if (away && (until == FOREVER || soft)) fiber_wait(f, soft != NULL);
+    else if (f && soft) fiber_sleep(until);
+    else if (f && until == FOREVER) fiber_park(t_sched); /* not with `away` */
+    else if (f) {
+      f->firm = 1; /* a cancel wakes nobody, as with a thread */
+      fiber_sleep(until);
+      f->firm = 0;
     } else if (soft) {
       struct pollfd p = {.fd = w->fd, .events = POLLIN};
       if (w->fd < 0) gap(11);
@@ -511,27 +550,18 @@ static int32_t chan_wait(channel *c, waiter *w, int side, int64_t until, task *s
     gap(3);
     if ((got = atomic_load_explicit(&w->got, memory_order_acquire)) != WAITING) break;
     gap(9);
-    bell b = {.own = enter(c)};
-    if ((got = atomic_load_explicit(&w->got, memory_order_relaxed)) != WAITING) { leave_it(c, b.own); break; }
-    if (soft ? soft_over(soft) : until != FOREVER && now_ns() >= until) {
-      leave(c, w, side);
-      if (!soft && c->count) { /* it was left for one on its way, but this one is here */
-        w->v = take_out(c);
-        got = 1;
-        even_out(c, &b);
-      }
-      unlock_and_ring(c, &b);
-      get_up(w);
-      return got;
-    }
-    leave_it(c, b.own);
+    if (chan_vain(c, w, side, until, soft, &got)) return got;
   }
-  get_up(w);
-  t_far = w->far && side_by_side();
-  /* Something else may have ended the wait at the same moment: nothing of this one may reach the next. */
-  if (f && atomic_load(&t_sched->posted)) sched_posted(t_sched, f);
-  arrive(c, w, side);
+  if (away) chan_woken_away(c, w, side);
+  else chan_woken(c, w, side);
   return got;
+}
+static AWAY int32_t chan_wait_away(channel *c, waiter *w, int side, int64_t until, task *soft) { return chan_waits(c, w, side, until, soft, 1); }
+static int32_t chan_wait(channel *c, waiter *w, int side, int64_t until, task *soft) {
+  gap(1);
+  t_straight = 0;
+  if (w->up) look_on(c, w);
+  return w->f && w->f->as ? chan_wait_away(c, w, side, until, soft) : chan_waits(c, w, side, until, soft, 0);
 }
 QUICK void waiter_new(waiter *w, int64_t v, task *soft) {
   w->f = t_sched ? t_sched->cur : NULL;

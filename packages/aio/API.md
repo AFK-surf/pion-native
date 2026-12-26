@@ -281,6 +281,14 @@ Runs a blocking or stack-hungry call (SQLite, FFmpeg) where it holds nobody up: 
 
 - **Errors**: `Canceled`, `Closed` (the `Io` was shut down). `f` was not run then.
 
+### `on_one_thread`
+
+```pion
+pub fn on_one_thread[T](f : () -> T) -> T
+```
+
+Runs `f` with the whole of it at one thread. Only for who writes a binding to a C library that keeps something per thread from one call to the next, when a task waits in between: what is current (OpenGL, EGL), a set-up or a pool per thread (COM, autorelease pools), a lock the same thread has to unlock. With `Fibers` and more than one core a task may otherwise go on at another thread after it waited. Other tasks may still run at that thread while `f` waits, so make current again what they may change. Without `Fibers` it only calls `f`.
+
 ## Direct calls
 
 They return when done, and the buffer is the caller's own `Bytes`: nobody touches it any more once the call has returned, whatever the result. `from` and `len` choose a part of the buffer; by default all of it.

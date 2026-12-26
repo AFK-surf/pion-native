@@ -10,6 +10,7 @@
 #endif
 static _Thread_local int32_t t_count;
 int32_t foreign_count(void) { return ++t_count; }
+int64_t foreign_thread(void) { return (int64_t)(intptr_t)&t_count; }
 int32_t foreign_nap(int32_t ms) {
   struct timespec t = {ms / 1000, ms % 1000 * 1000000L};
   errno = 0;

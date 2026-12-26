@@ -4,6 +4,7 @@
 import "aio"
 
 extern "C" fn foreign_count() -> Int
+extern "C" fn foreign_thread() -> Int64
 extern "C" fn foreign_nap(ms : Int) -> Int
 extern "C" fn foreign_use(what : Int) -> Int64
 
@@ -96,6 +97,135 @@ fn locals(io : aio::Io, w : World) -> Unit {
   expect(count() == before + 101, "C's own for this thread")
   expect(MINE.load() == was + 100, "Pion's own for this thread")
   scope(w, fn(s) { spawn(s, fn() { expect(count() == 1 && MINE.load() == 0, "another thread has others") }) })
+}
+
+/// With more cores each task has its own thread-local values, and takes them along when it goes on at another thread. Only
+/// those talk that begin at one thread, whichever has more. So with two cores the other thread has nothing to do, and some
+/// have to go on there. Fifty or more, since the system is asked after 32: the full thread then never runs out of tasks that
+/// can go on, which would tell it that it has time left. How little of its core other programs leave it does not matter.
+fn moves(io : aio::Io, w : World, cores : Int) -> Unit {
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  let port = must(io.port(l), "port")
+  let clients = must(aio::Io::open(w, backend=aio::Backend::Threads), "clients")
+  let went = io.group(fn(g) {
+    let all = []
+    let conns = must(
+      io.blocking(fn() {
+        let all = []
+        for _ in 0..<100 {
+          all.push(must(clients.connect("127.0.0.1", port), "connect"))
+        }
+        ImmArray::from_array(all)
+      }),
+      "connect all",
+    )
+    for i in 0..<conns.length() {
+      let c = must(io.accept(l), "accept")
+      all.push(must(
+        io.concurrent(
+          g,
+          fn() {
+            let b = Bytes::new(8)
+            let names : Map[Int, String] = Map::new()
+            let mut went = 0
+            let mut at = unsafe { foreign_thread() }
+            for round in 0..<1000000 {
+              let n = if round % 5 == 4 {
+                aio::on_one_thread(fn() {
+                  let was = unsafe { foreign_thread() }
+                  let r = must(io.recv(c, b), "recv")
+                  expect(unsafe { foreign_thread() } == was, "at one thread")
+                  r
+                })
+              } else {
+                must(io.recv(c, b), "recv")
+              }
+              if unsafe { foreign_thread() } != at { // since the last answer, so in `recv` or in `send`
+                went = went + 1
+                at = unsafe { foreign_thread() }
+              }
+              expect(MINE.fetch_add(1) == round, "a task's own value")
+              names[round % 10] = i.to_string() + "/" + round.to_string()
+              expect(round < 10 || names[(round + 1) % 10] == i.to_string() + "/" + (round - 9).to_string(), "what a task made")
+              if n == 0 {
+                break
+              }
+              let until = clock_monotonic_us() + 100L
+              while clock_monotonic_us() < until {
+                ()
+              }
+              for k in 0..<8 {
+                b[k] = ((at >> (8 * k)).to_int() & 0xFF).to_byte()
+              }
+              must(io.send(c, b, len=n), "send")
+            }
+            went
+          },
+        ),
+        "task",
+      ))
+    }
+    must(
+      io.blocking(fn() {
+        let mut one = 0L
+        let mut there = 0
+        let at = []
+        for c in conns.to_array() {
+          let b = Bytes::new(8)
+          must(clients.send(c, b), "ask where")
+          expect(must(clients.recv(c, b), "where") == 8, "all of where")
+          let mut id = 0L
+          for k in 0..<8 {
+            id = id | (b[k].to_int().to_int64() << (8 * k))
+          }
+          at.push(id)
+        }
+        let places = ImmArray::from_array(at)
+        for id in at {
+          if one == 0L {
+            one = id
+          }
+          if id == one {
+            there = there + 1
+          }
+        }
+        let first = 2 * there >= conns.length()
+        clients.group(fn(g) {
+          for i in 0..<conns.length() {
+            let c = conns[i]
+            let talks = (places[i] == one) == first
+            let _ = must(
+              clients.concurrent(
+                g,
+                fn() {
+                  let mut left = if talks { 960 } else { 8 }
+                  let b = Bytes::new(left)
+                  must(clients.send(c, b), "ask") // all at once, so that however slow a machine is, nobody waits for the next
+                  while left > 0 {
+                    let n = must(clients.recv(c, b), "answer")
+                    expect(n > 0, "too few answers")
+                    left = left - n
+                  }
+                  clients.close(c)
+                },
+              ),
+              "client",
+            )
+          }
+        })
+      }),
+      "clients",
+    )
+    let mut went = 0
+    for f in all {
+      went = went + io.wait(f)
+    }
+    went
+  })
+  must(clients.shutdown(), "shutdown")
+  io.close_listener(l)
+  io_println(w, "  tasks changed their thread " + went.to_string() + " times")
+  expect(cores > 2 || went > 0, "nobody changed it")
 }
 
 /// Channels between tasks of one thread, full ones, and those of other threads.
@@ -511,6 +641,8 @@ fn all(io : aio::Io, world : World, cores : Int) -> Unit {
   ]
   if cores == 1 {
     parts.push(("thread-local values", fn() { locals(io, world) }))
+  } else {
+    parts.push(("changes of thread", fn() { moves(io, world, cores) }))
   }
   for p in parts {
     let (name, f) = p

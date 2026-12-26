@@ -11,14 +11,123 @@ const AHEAD = SOUND_RATE / 200; // from full volume to none, in samples
 const BACK = SOUND_RATE / 5; // and from none to full
 const samplesIn = (us) => Math.round((us * SOUND_RATE) / 1e6);
 
+// Speech-triggered music ducking: 20 ms sliding-window RMS detector (-34 dBFS open / -37 dBFS close hysteresis),
+// -12 dB attenuation, 35 ms attack, 350 ms hold (bridges inter-word pauses without pumping), 400 ms release.
+// Hysteresis prevents pumping when background noise hovers around -35 dBFS. Because a signal staying strictly between
+// -37 and -34 dBFS remembers its prior state, playback warmup runs two bracketing envelopes (un-ducked and
+// already-ducked) over widening spans until they converge or reach t = 0.
+export const DUCK_WARMUP_SPANS_US = [1_000_000, 4_000_000, 16_000_000, 64_000_000];
+const DUCK_WIN = Math.round(SOUND_RATE * 0.02);
+const DUCK_OPEN = DUCK_WIN * 10 ** (-34 / 10);
+const DUCK_CLOSE = DUCK_WIN * 10 ** (-37 / 10);
+const DUCK_DB = 12;
+const DUCK_ATTACK = DUCK_DB / (SOUND_RATE * 0.035);
+const DUCK_HOLD = Math.round(SOUND_RATE * 0.35);
+const DUCK_RELEASE = DUCK_DB / (SOUND_RATE * 0.4);
+const LN10_20 = Math.LN10 / 20;
+
 /** Those of `sounds` that are heard in the edited video from `fromUs` on. */
 export const heard = (sounds, edit, fromUs = 0) => sounds.filter((s) => samplesIn(soundEndUs(s, edit) - fromUs) > samplesIn(Math.max(s.atUs, fromUs) - fromUs));
 
 /** Adds `count` samples of `piece` to both sides of `out`; a single channel is heard on both, as browsers play it. */
-function add(out, at, piece, from, count) {
+function add(out, at, piece, from, count, gains = null) {
   for (const [side, samples] of out.entries()) {
     const more = piece[side] ?? piece[0];
-    for (let i = 0; i < count; i++) samples[at + i] += more[from + i];
+    if (gains === null) for (let i = 0; i < count; i++) samples[at + i] += more[from + i];
+    else for (let i = 0; i < count; i++) samples[at + i] += more[from + i] * gains[at + i];
+  }
+}
+
+/** Envelope follower on the video's own sound that lowers music tracks marked `duck: true` while speech is present. */
+export class Duck {
+  ring = new Float32Array(DUCK_WIN);
+  pos = 0;
+  sum = 0;
+  active = false;
+  hold = 0;
+  attDb = 0;
+
+  /** Upper-bound starting state for bracketing warmup (`hold` includes `DUCK_WIN` while the initial 20 ms window fills). */
+  static ducked() {
+    const duck = new Duck();
+    duck.active = true;
+    duck.hold = DUCK_HOLD + DUCK_WIN;
+    duck.attDb = -DUCK_DB;
+    return duck;
+  }
+
+  /** Whether two envelopes fed the same pre-roll have converged to the same ducking state. */
+  matches(other) {
+    return this.active === other.active && this.hold === other.hold && Math.abs(this.attDb - other.attDb) < 1e-4;
+  }
+
+  /** Copies the warmed envelope state from `other`. */
+  copyFrom(other) {
+    this.ring.set(other.ring);
+    this.pos = other.pos;
+    this.sum = other.sum;
+    this.active = other.active;
+    this.hold = other.hold;
+    this.attDb = other.attDb;
+  }
+
+  /** Advances through `count` samples of `(left, right)`, writing linear gains into `out` when non-null. */
+  step(left, right, count, out = null) {
+    const { ring } = this;
+    let { pos, sum, active, hold, attDb } = this;
+    for (let i = 0; i < count; i++) {
+      const l = left[i];
+      const r = right[i];
+      const lp = l * l;
+      const rp = r * r;
+      const p = lp > rp ? lp : rp;
+      sum += p - ring[pos];
+      ring[pos] = p;
+      if (++pos === DUCK_WIN) pos = 0;
+      if (sum < 0) sum = 0;
+      if (sum >= DUCK_OPEN || (active && sum >= DUCK_CLOSE)) {
+        active = true;
+        hold = hold > DUCK_HOLD ? hold - 1 : DUCK_HOLD;
+      } else if (hold > 0) {
+        hold--;
+      } else {
+        active = false;
+      }
+      if (active) attDb = attDb > -DUCK_DB ? Math.max(-DUCK_DB, attDb - DUCK_ATTACK) : -DUCK_DB;
+      else if (attDb < 0) attDb = Math.min(0, attDb + DUCK_RELEASE);
+      if (out !== null) out[i] = attDb === 0 ? 1 : Math.exp(attDb * LN10_20);
+    }
+    // Re-sum the 960-slot ring once per chunk so floating-point cancellation never drifts on long files.
+    let exact = 0;
+    for (let i = 0; i < DUCK_WIN; i++) exact += ring[i];
+    this.pos = pos;
+    this.sum = exact;
+    this.active = active;
+    this.hold = hold;
+    this.attDb = attDb;
+  }
+
+  /** Warms the envelope with `count` samples of the video's own sound preceding `fromUs`. */
+  warm(piece, count = piece[0].length) {
+    if (count > 0) this.step(piece[0], piece[1] ?? piece[0], count, null);
+  }
+
+  /** Advances the envelope through `count` silent samples (when warmup audio ends before `fromUs`). */
+  warmSilence(count) {
+    if (count <= 0) return;
+    const zeros = new Float32Array(Math.min(count, CHUNK));
+    for (let left = count; left > 0; ) {
+      const n = Math.min(left, zeros.length);
+      this.step(zeros, zeros, n, null);
+      left -= n;
+    }
+  }
+
+  /** Returns per-sample linear gains for `sides` (the video's own sound before any added tracks). */
+  gains(sides) {
+    const out = new Float32Array(sides[0].length);
+    this.step(sides[0], sides[1] ?? sides[0], out.length, out);
+    return out;
   }
 }
 
@@ -53,7 +162,7 @@ class Sound {
   }
 
   /** Adds it to `out`, whose first sample is number `from`. Each call goes on where the one before ended. */
-  addTo(out, from) {
+  addTo(out, from, gains = null) {
     const end = Math.min(this.until, from + out[0].length);
     try {
       for (let i = Math.max(this.at, from); i < end && !this.over; ) {
@@ -64,7 +173,7 @@ class Sound {
           continue;
         }
         const count = Math.min(end - i, this.piece[0].length - this.used);
-        add(out, i - from, this.piece, this.used, count);
+        add(out, i - from, this.piece, this.used, count, gains);
         this.used += count;
         i += count;
       }
@@ -115,6 +224,16 @@ export class Mix {
     this.fromUs = fromUs;
     this.total = samplesIn(lengthUs(edit) - fromUs);
     this.sounds = sounds.map((sound) => new Sound(ff, sound, edit, fromUs));
+    this.duck = sounds.some((sound) => sound.duck) ? new Duck() : null;
+  }
+
+  get needsWarmup() {
+    return this.duck !== null;
+  }
+
+  /** Replaces the ducking envelope state with the converged warmup envelope. */
+  setDuck(duck) {
+    this.duck?.copyFrom(duck);
   }
 
   get untilUs() {
@@ -156,7 +275,10 @@ export class Mix {
       if (first < last) add(added, first - from, piece, first - at, last - first);
     }
     this.own = this.own.filter(({ at, piece }) => at + piece[0].length > end);
-    if (end > from) for (const sound of this.sounds) if (!sound.over) sound.addTo(added, from);
+    if (end > from) {
+      const gains = this.duck !== null ? this.duck.gains(added) : null;
+      for (const sound of this.sounds) if (!sound.over) sound.addTo(added, from, sound.sound.duck ? gains : null);
+    }
     this.mixed = out.map((side) => side.slice(count));
     this.limiter.turn(out, count);
     this.made += count;

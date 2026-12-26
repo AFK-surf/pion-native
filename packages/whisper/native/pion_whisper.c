@@ -723,8 +723,7 @@ static void join_thread(job_t *j) { pthread_join(j->thread, NULL); }
 // Jobs, as the program sees them
 // ---------------------------------------------------------------------------------------------
 
-// The engine's threads wait for each other by turning: one more than there are free cores, and all wait for the one
-// that the system took away. With all 15 cores of a Mac it took nine times as long as with 4.
+// Half of them, since two that share a core are hardly faster than one, and at most 4: each further one gains less.
 int32_t pion_whisper_default_threads(void) {
     int n = 0;
 #if defined(_WIN32)

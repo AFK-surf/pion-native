@@ -80,7 +80,7 @@ jobs:
           (
             rc=0
             whisper-libs/lib/real voice/ggml-tiny-q5_1.bin voice/jfk.wav || rc=$?
-            [ "$TARGET" != windows-x86_64 ] || ./fake || rc=$? # ci.yml runs it on the others
+            case $TARGET in windows-*|linux-arm64) ./fake || rc=$? ;; esac # ci.yml runs it on the others
             echo "$rc" >real.rc.part
             mv real.rc.part real.rc
           ) >real.log 2>&1 </dev/null &

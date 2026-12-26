@@ -2659,6 +2659,9 @@ static _Thread_local int t_no_scaler; // swscale cannot do what it is asked for
 void pion_ffmpeg_test_no_scaler(int fails) { t_no_scaler = fails; }
 static _Thread_local int t_uncut; // readers opened from now on leave the edge on, as the transcoder's do
 void pion_ffmpeg_test_uncut(int on) { t_uncut = on; }
+
+static int g_rgba_threads; // so many make each picture, however small; 0: as ever
+void pion_ffmpeg_test_rgba_threads(int n) { __atomic_store_n(&g_rgba_threads, n, __ATOMIC_RELEASE); }
 #define NO_SCALER t_no_scaler
 #define UNCUT t_uncut
 #define FAILS_AT_PICTURE(r) test_fails(r, &t_fail_picture)
@@ -4385,7 +4388,12 @@ static int32_t setup_sws(reader_t *r) {
     rgba_free(&r->rgba);
     r->rgba_made++; // whatever comes now, also a failure: one that is lent is of no use any more
     if (ours) {
-        r->rgba = rgba_open(format, f->width, f->height, (int)w, (int)h, sws_getCoefficients(matrix), full, tone);
+        int threads = rgba_threads((int)w, (int)h, tone, r->threads, av_cpu_count());
+#if defined(PION_FFMPEG_TESTING)
+        const int wished = __atomic_load_n(&g_rgba_threads, __ATOMIC_ACQUIRE);
+        threads = wished != 0 ? wished : threads;
+#endif
+        r->rgba = rgba_open(format, f->width, f->height, (int)w, (int)h, sws_getCoefficients(matrix), full, tone, threads);
         if (r->rgba == NULL) {
             return PION_FFMPEG_E_NOMEM;
         }

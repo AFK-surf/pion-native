@@ -439,7 +439,8 @@ pub val struct ReadOptions {
   pub sample_rate : Int
   pub channels : Int
   pub sample_format : SampleFormat
-  /// Decoder threads. 0 is automatic.
+  /// Threads that decode, and at most so many make one large picture RGBA. 0 is automatic; with 1 all is done on the
+  /// thread that reads.
   pub threads : Int
   /// Pictures as players show them: turned the way the recording says (phones), mirrored where it says so, and
   /// with square pixels: the side that is too short for that gets longer. The size may be odd, which most encoders

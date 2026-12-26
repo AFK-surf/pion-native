@@ -4,8 +4,38 @@
 #include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
+
+// As `crew_share`, but the first pieces wait for each other, so that as many threads as may help really do.
+typedef struct {
+    crew_plan_t plan;
+    crew_piece_t piece;
+    void *of;
+    int want;
+    atomic_int came;
+} met_t;
+static int plan_met(void *of, int threads) {
+    met_t *m = of;
+    const int n = m->plan(m->of, threads);
+    m->want = FFMIN(threads, n);
+    return n;
+}
+static void piece_met(void *of, int i, int who) {
+    met_t *m = of;
+    if (i < m->want) {
+        atomic_fetch_add(&m->came, 1);
+        IN_TIME(&m->came, m->want);
+    }
+    m->piece(m->of, i, who);
+}
+static void share_met(crew_t *c, int threads, crew_plan_t plan, crew_piece_t piece, void *of) {
+    met_t m = {.plan = plan, .piece = piece, .of = of};
+    crew_share(c, threads, plan_met, piece_met, &m);
+}
+
 #define RGBA_PLAIN // the plain loops too
+#define crew_share share_met
 #include "pion_ffmpeg_rgba.h"
+#undef crew_share
 
 // ---------------------------------------------------------------------------------------------
 // What is exact, in double precision and worked out apart from the code: a cubic curve (-0.6) through the numbers of a
@@ -220,7 +250,7 @@ static void raw_free(raw_t *p) {
 // By our own loops, `loops` or the best, HDR to SDR as `tone` says if it is not NULL; memory that ends with the picture.
 static uint8_t *toned_by_us(const raw_t *p, int w, int h, const rgba_loops_t *loops, const tone_t *tone) {
     uint8_t *out = malloc((size_t)w * (size_t)h * 4);
-    rgba_t *c = rgba_open(p->format, p->w, p->h, w, h, p->table, p->full, tone != NULL);
+    rgba_t *c = rgba_open(p->format, p->w, p->h, w, h, p->table, p->full, tone != NULL, 1);
     CHECK(out != NULL && c != NULL);
     tone_t *shared = NULL;
     if (tone != NULL) {
@@ -389,7 +419,7 @@ static void test_rgba_turned(void) {
         for (size_t s = 0; s < FF_ARRAY_ELEMS(sizes); s++) {
             const int w = sizes[s][0], h = sizes[s][1], by = cases[k].smaller;
             raw_t p = raw_picture(cases[k].format, w * by, h * by, 0, SWS_CS_BT2020, RAW_FILM, (int)s, 0);
-            rgba_t *c = rgba_open(p.format, p.w, p.h, w, h, p.table, p.full, tone != NULL);
+            rgba_t *c = rgba_open(p.format, p.w, p.h, w, h, p.table, p.full, tone != NULL, 1);
             CHECK(c != NULL);
             if (tone != NULL) {
                 rgba_tone(c, tone);
@@ -414,6 +444,54 @@ static void test_rgba_turned(void) {
         tone_drop(&tone);
     }
     printf("ok rgba turned\n");
+}
+
+// A picture that several threads make is the one that a single thread makes, by all eight ways.
+static void test_rgba_threads(void) {
+    static const int sizes[][2] = {{1, RGBA_PIECE + 1}, {37, RGBA_PIECE * 2}, {64, RGBA_PIECE * 3 + 1}, {RGBA_BLOCK + 7, 200}};
+    static const struct {
+        enum AVPixelFormat format;
+        int hdr;     // its transfer, 0: SDR
+        int smaller; // than the video by this
+    } cases[] = {{AV_PIX_FMT_YUV420P, 0, 1},       {AV_PIX_FMT_YUV422P10LE, 0, 1},
+                 {AV_PIX_FMT_GRAY8, 0, 1},         {AV_PIX_FMT_P010LE, AVCOL_TRC_SMPTE2084, 1},
+                 {AV_PIX_FMT_NV12, 0, 2},          {AV_PIX_FMT_YUV420P10LE, AVCOL_TRC_ARIB_STD_B67, 2}};
+    for (size_t k = 0; k < FF_ARRAY_ELEMS(cases) * FF_ARRAY_ELEMS(sizes); k++) {
+        const int *size = sizes[k % FF_ARRAY_ELEMS(sizes)], w = size[0], h = size[1];
+        const int hdr = cases[k / FF_ARRAY_ELEMS(sizes)].hdr, by = cases[k / FF_ARRAY_ELEMS(sizes)].smaller;
+        const size_t bytes = (size_t)w * (size_t)h * 4;
+        raw_t p = raw_picture(cases[k / FF_ARRAY_ELEMS(sizes)].format, w * by, h * by, 0, SWS_CS_BT2020, RAW_FILM, (int)k, 0);
+        tone_t *tone = NULL;
+        uint8_t *want[8];
+        CHECK(hdr == 0 || tone_ready(&tone, hdr, AVCOL_PRI_BT2020, 1000));
+        for (int threads = 1; threads <= CREW_MOST; threads += SANITIZED ? CREW_MOST - 1 : 1) { // which is slow
+            rgba_t *c = rgba_open(p.format, p.w, p.h, w, h, p.table, p.full, tone != NULL, threads);
+            CHECK(c != NULL);
+            if (tone != NULL) {
+                rgba_tone(c, tone);
+            }
+            for (int way = 0; way < 8; way++) {
+                uint8_t *got = malloc(bytes); // it ends with the picture
+                CHECK(got != NULL);
+                memset(got, 1, bytes);
+                EQ(rgba_convert(c, p.data, p.stride, p.h, (turn_t){way >> 2, way >> 1 & 1, way & 1}, got), 0);
+                if (threads == 1) {
+                    want[way] = got;
+                    continue;
+                }
+                CHECK(memcmp(got, want[way], bytes) == 0);
+                free(got);
+            }
+            rgba_free(&c);
+        }
+        for (int way = 0; way < 8; way++) {
+            free(want[way]);
+        }
+        tone_drop(&tone);
+        raw_free(&p);
+    }
+    EQ(atomic_load(&g_crew_there), 0);
+    printf("ok rgba threads\n");
 }
 
 // HDR as SDR: near the formulas, and the same bytes on all processors, for any width (blocks are of RGBA_BLOCK pixels).
@@ -875,14 +953,34 @@ static void test_rgba_late_change(void) {
 static void test_rgba_late_change(void) { printf("skipped: rgba late change, needs PION_FFMPEG_TESTING\n"); }
 #endif
 
+// A film for `put_mpeg2`. MPEG-TS: the small build of FFmpeg cannot read MPEG-2 without a container.
+static AVFormatContext *begin_mpeg2(const char *path, int w, int h) {
+    AVFormatContext *out = NULL;
+    CHECK(avformat_alloc_output_context2(&out, NULL, "mpegts", path) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL);
+    st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    st->codecpar->codec_id = AV_CODEC_ID_MPEG2VIDEO;
+    st->codecpar->width = w;
+    st->codecpar->height = h;
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    return out;
+}
+
+static void end_mpeg2(AVFormatContext *out) {
+    EQ(av_write_trailer(out), 0);
+    CHECK(avio_closep(&out->pb) >= 0);
+    avformat_free_context(out);
+}
+
 // `n` pictures of the same colours, marked as `transfer`, from time `from` on.
-static void put_mpeg2(AVFormatContext *out, enum AVColorTransferCharacteristic transfer, int from, int n) {
+static void put_mpeg2(AVFormatContext *out, enum AVColorTransferCharacteristic transfer, int w, int h, int from, int n) {
     AVCodecContext *c = avcodec_alloc_context3(avcodec_find_encoder(AV_CODEC_ID_MPEG2VIDEO));
     AVFrame *p = av_frame_alloc();
     AVPacket *pkt = av_packet_alloc();
     CHECK(c != NULL && p != NULL && pkt != NULL);
-    c->width = p->width = 64;
-    c->height = p->height = 48;
+    c->width = p->width = w;
+    c->height = p->height = h;
     c->pix_fmt = AV_PIX_FMT_YUV420P;
     p->format = AV_PIX_FMT_YUV420P;
     c->color_trc = p->color_trc = transfer;
@@ -892,9 +990,9 @@ static void put_mpeg2(AVFormatContext *out, enum AVColorTransferCharacteristic t
     EQ(avcodec_open2(c, c->codec, NULL), 0);
     EQ(av_frame_get_buffer(p, 0), 0);
     for (int k = 0; k < 3; k++) {
-        for (int y = 0; y < (k == 0 ? 48 : 24); y++) {
-            for (int x = 0; x < (k == 0 ? 64 : 32); x++) {
-                p->data[k][y * p->linesize[k] + x] = (uint8_t)(k == 0 ? 40 + 2 * x + y / 2 : 110 + k * y / 2);
+        for (int y = 0; y < (k == 0 ? h : h / 2); y++) {
+            for (int x = 0; x < (k == 0 ? w : w / 2); x++) {
+                p->data[k][y * p->linesize[k] + x] = (uint8_t)(k == 0 ? 40 + 2 * (x % 64) + y % 48 / 2 : 110 + k * (y % 24) / 2);
             }
         }
     }
@@ -921,21 +1019,11 @@ static void test_rgba_late_hdr(void) {
                                                                AVCOL_TRC_BT709};
     enum { EACH = 3, ALL_OF_THEM = 4 * EACH, WIDTH = 64, HEIGHT = 48, BYTES = WIDTH * HEIGHT * 4 };
     char paths[2][512];
-    AVFormatContext *out = NULL; // MPEG-TS: the small build of FFmpeg cannot read MPEG-2 without a container
-    CHECK(avformat_alloc_output_context2(&out, NULL, "mpegts", at(paths[0], "late.ts")) >= 0);
-    AVStream *st = avformat_new_stream(out, NULL);
-    CHECK(st != NULL);
-    st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
-    st->codecpar->codec_id = AV_CODEC_ID_MPEG2VIDEO;
-    st->codecpar->width = WIDTH;
-    st->codecpar->height = HEIGHT;
-    CHECK(avio_open(&out->pb, paths[0], AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    AVFormatContext *out = begin_mpeg2(at(paths[0], "late.ts"), WIDTH, HEIGHT);
     for (int k = 0; k < 4; k++) {
-        put_mpeg2(out, kinds[k], k * EACH, EACH);
+        put_mpeg2(out, kinds[k], WIDTH, HEIGHT, k * EACH, EACH);
     }
-    EQ(av_write_trailer(out), 0);
-    CHECK(avio_closep(&out->pb) >= 0);
-    avformat_free_context(out);
+    end_mpeg2(out);
     lay(paths[0], at(paths[1], "late.mov"), CLOCKWISE, SQUARE);
     uint8_t *flat[ALL_OF_THEM], *want[ALL_OF_THEM], *late[ALL_OF_THEM], *got = malloc(BYTES);
     CHECK(got != NULL);
@@ -970,6 +1058,191 @@ static void test_rgba_late_hdr(void) {
     free(got);
     printf("ok rgba late hdr\n");
 }
+
+// How many threads make a picture: only where a whole film is read faster for it.
+static void test_rgba_who(void) {
+    static const struct {
+        int w, h, hdr, wanted, cores, threads;
+    } rows[] = {
+        {3840, 2160, 1, 0, 1, 1},  {3840, 2160, 1, 0, 2, 1},  {3840, 2160, 1, 0, 4, 2},    {3840, 2160, 1, 0, 6, 3},
+        {3840, 2160, 1, 0, 8, 4},  {3840, 2160, 1, 0, 64, 4}, {1920, 1080, 1, 0, 4, 2},    {1920, 1080, 1, 0, 8, 4},
+        {1280, 720, 1, 0, 64, 1}, // small
+        {3840, 2160, 0, 0, 1, 1},  {3840, 2160, 0, 0, 4, 1},  {3840, 2160, 0, 0, 6, 2},    {3840, 2160, 0, 0, 8, 2},
+        {3840, 2160, 0, 0, 16, 4}, {3840, 1600, 0, 0, 8, 2},  {2160, 3840, 0, 0, 8, 2},    {7680, 4320, 0, 0, 64, 4},
+        {2560, 1440, 0, 0, 64, 1}, {1920, 1080, 0, 0, 64, 1}, // small
+        {3840, 2160, 1, 1, 64, 1}, {3840, 2160, 1, 2, 64, 2}, {3840, 2160, 1, 16, 64, 4}, // what the caller says
+        {3840, 2160, 1, 16, 4, 2}, {3840, 2160, 0, 16, 4, 1}, // but not more than there is room for
+        {1 << 20, 32, 1, 0, 64, 1}, {1 << 20, 96, 1, 0, 64, 3}, // a few rows
+    };
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(rows); i++) {
+        EQ(rgba_threads(rows[i].w, rows[i].h, rows[i].hdr, rows[i].wanted, rows[i].cores), rows[i].threads);
+    }
+    printf("ok rgba who\n");
+}
+
+#if !SANITIZED || defined(PION_FFMPEG_TESTING)
+static int64_t sdr_reader(const char *path, int threads) {
+    const int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {
+        [PION_FFMPEG_RCFG_VIDEO] = 1, [PION_FFMPEG_RCFG_THREADS] = threads, [PION_FFMPEG_RCFG_TO_SDR] = 1};
+    int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(r > 0);
+    return r;
+}
+
+// Whether the next picture is `want`, `bytes` long. Returns how many threads were started for it, if anybody counts them.
+static int next_is(int64_t r, const uint8_t *want, int64_t bytes) {
+    const int before = atomic_load(&g_started);
+    int64_t info[9];
+    uint8_t *got;
+    EQ(pion_ffmpeg_reader_next(r, &got, info), bytes);
+    CHECK(memcmp(got, want, (size_t)bytes) == 0);
+    pion_ffmpeg_free(got);
+    return atomic_load(&g_started) - before;
+}
+#endif
+
+// Who makes the pictures of a large film: as many threads as `rgba_threads` says, which are started once and not for each
+// picture, and end with the last reader. None where the caller wants one thread, where the system gives none and where
+// this thread has one processor. The pictures are the same, also on systems where nobody counts the threads.
+#if SANITIZED
+static void test_rgba_large(void) { printf("skipped: rgba large, takes long with a sanitizer\n"); }
+#else
+#if COUNTS_THREADS
+#define STARTED(got, want) EQ(got, want)
+static int threads_there(void) { // as the system counts them
+    int n = 0;
+    DIR *d = opendir("/proc/self/task");
+    CHECK(d != NULL);
+    for (const struct dirent *e; (e = readdir(d)) != NULL;) {
+        n += e->d_name[0] != '.';
+    }
+    closedir(d);
+    return n;
+}
+#else
+#define STARTED(got, want) (void)(got)
+static int threads_there(void) { return 0; }
+#endif
+
+static void test_rgba_large(void) {
+    enum { WIDE = 3840, HIGH = 2160, PICTURES = 3, BYTES = WIDE * HIGH * 4 };
+    char path[512];
+    AVFormatContext *out = begin_mpeg2(at(path, "large.ts"), WIDE, HIGH);
+    put_mpeg2(out, AVCOL_TRC_SMPTE2084, WIDE, HIGH, 0, PICTURES);
+    end_mpeg2(out);
+    const int before = threads_there(), helpers = rgba_threads(WIDE, HIGH, 1, 0, av_cpu_count()) - 1;
+    const int64_t one = sdr_reader(path, 1), two = sdr_reader(path, 2);
+    int64_t r = sdr_reader(path, 0), info[9]; // FFmpeg's own threads are there from now on
+    uint8_t *want[PICTURES], *late, *got = malloc(BYTES);
+    CHECK(got != NULL);
+    const int started = atomic_load(&g_started);
+    for (int i = 0; i < PICTURES; i++) {
+        EQ(pion_ffmpeg_reader_next(one, &want[i], info), BYTES);
+    }
+    EQ(atomic_load(&g_started), started);
+    STARTED(next_is(two, want[0], BYTES), FFMIN(helpers, 1));
+    STARTED(next_is(r, want[0], BYTES), helpers - FFMIN(helpers, 1)); // those that the other one did not need
+    EQ(next_is(two, want[1], BYTES), 0);
+    EQ(next_is(r, want[1], BYTES), 0);
+    EQ(pion_ffmpeg_reader_next_late(r, &late, info), BYTES);
+    CHECK(pion_ffmpeg_reader_close(one) == 0 && pion_ffmpeg_reader_close(two) == 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    EQ(pion_ffmpeg_reader_picture(r, late, got, BYTES), 0); // the last that has the threads
+    CHECK(memcmp(got, want[2], BYTES) == 0);
+    for (int64_t end = now_us() + 30000000; threads_there() > before; sleep_ms(1)) { // the system counts one that ends a bit longer
+        CHECK(now_us() < end);
+    }
+
+#if COUNTS_THREADS
+    r = sdr_reader(path, 0);
+    atomic_store(&g_refused, 0);
+    EQ(next_is(r, want[0], BYTES), 0);
+    CHECK((atomic_exchange(&g_refused, -1) > 0) == (helpers > 0));
+    EQ(pion_ffmpeg_reader_close(r), 0);
+
+    cpu_set_t all, own;
+    CHECK(sched_getaffinity(0, sizeof(all), &all) == 0);
+    CPU_ZERO(&own);
+    for (int i = 0; CPU_COUNT(&own) == 0; i++) {
+        if (CPU_ISSET(i, &all)) {
+            CPU_SET(i, &own);
+        }
+    }
+    r = sdr_reader(path, 0);
+    CHECK(sched_setaffinity(0, sizeof(own), &own) == 0);
+    EQ(next_is(r, want[0], BYTES), 0);
+    CHECK(sched_setaffinity(0, sizeof(all), &all) == 0 && pion_ffmpeg_reader_close(r) == 0);
+#endif
+    for (int i = 0; i < PICTURES; i++) {
+        pion_ffmpeg_free(want[i]);
+    }
+    free(got);
+    CHECK(unlink(path) == 0);
+    printf("ok rgba large, with %d helpers\n", helpers);
+}
+#endif
+
+#if defined(PION_FFMPEG_TESTING)
+void pion_ffmpeg_test_rgba_threads(int n);
+
+typedef struct {
+    const char *path;
+    uint8_t *want[2];
+    int64_t bytes;
+} racing_t;
+
+static void *read_and_close(void *arg) {
+    const racing_t *a = arg;
+    uint8_t *got = malloc((size_t)a->bytes), *late;
+    CHECK(got != NULL);
+    for (int i = 0; i < (SANITIZED ? 15 : 60); i++) {
+        int64_t r = sdr_reader(a->path, 1), info[9];
+        next_is(r, a->want[0], a->bytes);
+        EQ(pion_ffmpeg_reader_next_late(r, &late, info), a->bytes);
+        if (i % 2 == 0) {
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+        EQ(pion_ffmpeg_reader_picture(r, late, got, a->bytes), 0);
+        CHECK(memcmp(got, a->want[1], (size_t)a->bytes) == 0);
+        if (i % 2 != 0) {
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+    }
+    free(got);
+    return NULL;
+}
+
+// Readers that come and go in several threads, each of whose pictures is made by several more: the last one closes while
+// another opens.
+static void test_rgba_races(void) {
+    enum { WIDE = 96, HIGH = 4 * RGBA_PIECE, MANY = 4 };
+    char path[512];
+    AVFormatContext *out = begin_mpeg2(at(path, "races.ts"), WIDE, HIGH);
+    put_mpeg2(out, AVCOL_TRC_ARIB_STD_B67, WIDE, HIGH, 0, 2);
+    end_mpeg2(out);
+    racing_t a = {path, {NULL, NULL}, WIDE * HIGH * 4};
+    int64_t r = sdr_reader(path, 1), info[9];
+    for (int i = 0; i < 2; i++) {
+        EQ(pion_ffmpeg_reader_next(r, &a.want[i], info), a.bytes);
+    }
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    pthread_t t[MANY];
+    pion_ffmpeg_test_rgba_threads(CREW_MOST);
+    for (int i = 0; i < MANY; i++) {
+        CHECK(pthread_create(&t[i], NULL, read_and_close, &a) == 0);
+    }
+    for (int i = 0; i < MANY; i++) {
+        CHECK(pthread_join(t[i], NULL) == 0);
+    }
+    pion_ffmpeg_test_rgba_threads(0);
+    pion_ffmpeg_free(a.want[0]);
+    pion_ffmpeg_free(a.want[1]);
+    CHECK(unlink(path) == 0);
+    printf("ok rgba races\n");
+}
+#else
+static void test_rgba_races(void) { printf("skipped: rgba races, needs PION_FFMPEG_TESTING\n"); }
+#endif
 
 // Photos one after the other, each of which says itself how it is turned: one that is made RGBA later has its own turn, not
 // that of the last one read.

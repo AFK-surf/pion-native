@@ -42,6 +42,7 @@ MACOS_EXCLUDED_FILES = frozenset({
     "index/ffmpeg_devices.toml",
     "index/whisper.toml",
     "scripts/ci-apt.sh",
+    "scripts/ci-c-suite-linux.sh",
     "scripts/ci-windows.sh",
     "scripts/ci-windows-msvc.cmd",
     "scripts/devices-test.sh",

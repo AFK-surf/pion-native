@@ -343,6 +343,12 @@ ffmpeg_versions() {
     release_slot && "$WORK/ffmpeg_versions"
 }
 
+# The bridge as the browser's engine includes it (packages/ffmpeg/web), which CI does not build.
+ffmpeg_for_web() {
+  # shellcheck disable=SC2086 # word-split flag lists on purpose
+  $CC -std=c11 -fsyntax-only -D__EMSCRIPTEN__ -Wall -Wextra -Werror $FFMPEG_CFLAGS "$ROOT/packages/ffmpeg/native/pion_ffmpeg.c"
+}
+
 ffmpeg_compile() { # unit flags...
   unit=$1
   shift
@@ -926,6 +932,7 @@ fi
 # {{{ ffmpeg
 if has ffmpeg; then
   submit ffmpeg piece "$WORK/ffmpeg_versions.o2" ffmpeg_versions
+  submit ffmpeg piece "$WORK/ffmpeg_for_web.syntax" ffmpeg_for_web
 fi
 # }}}
 # {{{ fs_ops
@@ -966,6 +973,7 @@ fi
 # {{{ ffmpeg
 if has ffmpeg; then
   summarize "$WORK/ffmpeg_versions" "ffmpeg versions" "libraries of another major version refused"
+  summarize "$WORK/ffmpeg_for_web" "ffmpeg for the browser" "the bridge compiles without what the browser has not"
   summarize "$WORK/ffmpeg_net" "ffmpeg network" "servers near and far, honest and not (o2, asan, tsan)"
   summarize "$WORK/ffmpeg_device" "ffmpeg devices" "clocks that drift, silent, slow and unplugged devices (o2, asan, tsan); o2 $(
     grep -ho 'in [0-9.]* s, [0-9.]* s of it the clocks' "$WORK/ffmpeg_device.o2.log")"

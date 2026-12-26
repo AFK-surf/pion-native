@@ -3265,8 +3265,13 @@ static int32_t reader_info_of(const reader_t *r, int64_t *info, char *format) {
     info[1] = r->fmt->bit_rate > 0 ? r->fmt->bit_rate : 0;
     info[2] = r->video.index;
     info[3] = r->audio[0].index;
+#if defined(__EMSCRIPTEN__) // which has no devices
+    const char *name = r->fmt->iformat->name;
+#else
     // Devices that FFmpeg does not read have no format of its own.
-    av_strlcpy(format, r->fmt->iformat != NULL ? r->fmt->iformat->name : r->capture->grabs[0].format, PION_FFMPEG_NAME_CAP);
+    const char *name = r->fmt->iformat != NULL ? r->fmt->iformat->name : r->capture->grabs[0].format;
+#endif
+    av_strlcpy(format, name, PION_FFMPEG_NAME_CAP);
     return (int32_t)r->fmt->nb_streams;
 }
 

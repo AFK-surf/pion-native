@@ -83,6 +83,7 @@ jobs:
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 2 # scripts/changes.py compares with the commit before
           persist-credentials: false
 
       # libsqlite3-dev, libzstd-dev, FFmpeg, libpulse0 and Mesa EGL / GLES, from the cache where it has them for this

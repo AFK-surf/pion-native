@@ -49,6 +49,8 @@ MACOS_EXCLUDED_FILES = frozenset({
     "scripts/web-check.sh",
     "scripts/release-tags.sh",
     "scripts/release-tags-test.sh",
+    "scripts/changes.py",
+    "scripts/test_changes.py",
 }) | FFMPEG_WORKFLOWS
 CAS_MACOS_RE = re.compile(
     r"pion-native-cas-macos-darwin-arm64-[0-9a-f]{16}-[0-9a-f]{16}-"

@@ -328,13 +328,25 @@ static uint32_t rnd(void) {
     return g_seed;
 }
 
+// Nothing here has a second thread, and ThreadSanitizer takes 15 seconds for all of it.
+#if defined(__SANITIZE_THREAD__)
+#define ROUNDS 30
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define ROUNDS 30
+#endif
+#endif
+#ifndef ROUNDS
+#define ROUNDS 600
+#endif
+
 // Bytes changed at random in the numbers at the start and in those before the first tensors: refused, or a model.
 static void test_model_random(void) {
     make_bytes(51865, TINY);
     const size_t whole = g_size;
     const size_t places[5][2] = {{0, 48}, {48, 8}, {48 + 8 + 80 * 201 * 4, 40}, {g_tensor[0], 48}, {g_tensor[1], 48}};
     save(g_bad, g_bytes, whole);
-    for (int i = 0; i < 600; i++) {
+    for (int i = 0; i < ROUNDS; i++) {
         const size_t *p = places[rnd() % 5];
         const uint32_t seed = g_seed;
         const size_t at = p[0] + rnd() % p[1];

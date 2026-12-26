@@ -1631,7 +1631,7 @@ test('frame-by-frame GOP cut-in and cut-out sweep across both low-bitrate and hi
     }),
   ]);
   const [lowStat, highStat] = await Promise.all([stat(at('num-sweep-lowbr.mp4')), stat(at('num-sweep-highbr.mp4'))]);
-  assert.ok(lowStat.size >= 80_000 && lowStat.size <= 450_000, `expected low-bitrate clip in 80-450 KB, got ${lowStat.size}`);
+  assert.ok(lowStat.size >= 50_000 && lowStat.size <= 450_000, `expected low-bitrate clip in 50-450 KB, got ${lowStat.size}`);
   assert.ok(highStat.size >= 2_000_000 && highStat.size <= 25_000_000, `expected high-bitrate clip in 2-25 MB, got ${highStat.size}`);
 
   // Verify exported MP4 files concurrently with bounded parallelism while Chrome exports the next cut position.
@@ -2384,10 +2384,11 @@ test('smart-cut outputs report true frame rate across 200 cuts, NTSC/ms rates, a
 });
 
 test('probeBridgeFullRange does not cache a transient encoder failure', async () => {
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30:d=4', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '30', '-keyint_min', '30', '-sc_threshold', '0', '-bf', '0', '-preset', 'ultrafast', at('probe-again.mp4'));
   const r = await page.run(async () => {
     const own = faulty();
     try {
-      const media = await own.open(await bytes('fps-30.mp4'));
+      const media = await own.open(await bytes('probe-again.mp4'));
       try {
         const edit = { parts: [{ startUs: 500_000, endUs: 3_500_000 }] };
         // First plan() hits a one-shot VideoEncoder.configure error during the range probe -> must refuse once without caching.

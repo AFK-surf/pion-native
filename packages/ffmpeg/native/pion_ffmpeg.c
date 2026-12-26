@@ -5798,8 +5798,9 @@ static void kf_spec_free(struct kf_spec **kf);
 static void kf_free(struct kf_state **kf);
 static int kf_has_spec(const void *extras);
 static int32_t kf_init_state(struct kf_state **out, const void *extras, const AVCodec *codec, int allow_source);
-static int32_t kf_prepare_encoder(const AVCodec *codec, const char *options, AVDictionary **more);
-static int kf_should_force(struct kf_state *kf, int64_t pts_us, int src_is_key);
+static int32_t kf_prepare_encoder(struct kf_state *kf, const AVCodec *codec, const char *options, AVDictionary **more);
+static int32_t kf_mark_frame(struct kf_state *kf, AVFrame *frame, int64_t pts, int64_t pts_us, int src_key, int verify);
+static int32_t kf_check_packet(struct kf_state *kf, const AVCodec *codec, AVRational clock, const AVPacket *pkt);
 
 typedef struct encoder {
     AVCodecContext *ctx; // NULL = no such stream
@@ -6975,7 +6976,7 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     if (st == 0) {
         AVDictionary *more = NULL;
         st = stats != NULL ? set_pass(e, codec, (int)cfg[PION_FFMPEG_WCFG_PASS], stats, &more) : 0;
-        st = st == 0 && e->kf != NULL ? kf_prepare_encoder(codec, options, &more) : st;
+        st = st == 0 && e->kf != NULL ? kf_prepare_encoder(e->kf, codec, options, &more) : st;
         st = st == 0 ? open_encoder(w->fmt->oformat, e, codec, options, more) : st;
         av_dict_free(&more);
         c = e->ctx;
@@ -7837,6 +7838,11 @@ static int encode(writer_t *w, encoder_t *e, const AVFrame *frame) {
             w->pkt->dts = time_of(e, w->pkt->dts);
             w->pkt->duration = 0;
         }
+        rc = kf_check_packet(e->kf, e->ctx->codec, e->clock, w->pkt);
+        if (rc < 0) {
+            av_packet_unref(w->pkt);
+            break;
+        }
         if (w->pkt->duration == 0 && e == &w->video) {
             w->pkt->duration = e->shown; // else the last picture lasts no time
         }
@@ -7931,7 +7937,10 @@ static int32_t write_video(writer_t *w, const uint8_t *rgba, int64_t len, int64_
         return status_of(rc);
     }
     e->frame->pts = pts;
-    e->frame->pict_type = kf_should_force(e->kf, av_rescale_q(pts, e->clock, US), 0) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    int32_t kf_st = kf_mark_frame(e->kf, e->frame, pts, av_rescale_q(pts, e->clock, US), 0, w->measured == NULL);
+    if (kf_st != 0) {
+        return kf_st;
+    }
     if (e->times != NULL) {
         e->times[e->count % TIMES] = pts;
         e->frame->pts = e->count++;

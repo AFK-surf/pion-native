@@ -1,0 +1,381 @@
+// Speech to text over whisper.cpp, which runs in a library of its own (engine/).
+//
+// Handles are checked against a generation table in the native bridge. A `Model` or `Job` closes when nobody has it any
+// more: the C side makes these values (`pion_whisper_own`), so that it hears of that.
+
+extern "C" fn pion_whisper_default_threads() -> Int
+extern "C" fn pion_whisper_model_check(path : Ptr, len : Int64, flags : Int) -> Int
+extern "C" fn pion_whisper_model_open(path : Ptr, len : Int64, flags : Int) -> Int64
+extern "C" fn pion_whisper_model_info(h : Int64, out : Ptr, name : Ptr) -> Int
+extern "C" fn pion_whisper_model_close(h : Int64) -> Int
+extern "C" fn pion_whisper_job_open(model : Int64, language : Ptr, language_len : Int64, prompt : Ptr, prompt_len : Int64, threads : Int, flags : Int) -> Int64
+extern "C" fn pion_whisper_job_send(h : Int64, pcm : Ptr, samples : Int64, timeout_ms : Int) -> Int64
+extern "C" fn pion_whisper_job_end(h : Int64) -> Int
+extern "C" fn pion_whisper_job_next(h : Int64, timeout_ms : Int, out : Ptr, text : Ptr) -> Int
+extern "C" fn pion_whisper_job_progress(h : Int64, out : Ptr, language : Ptr) -> Int
+extern "C" fn pion_whisper_job_cancel(h : Int64) -> Int
+extern "C" fn pion_whisper_job_close(h : Int64) -> Int
+extern "C" fn pion_whisper_free(p : Ptr) -> Unit
+extern "C" fn pion_whisper_own(h : Int64, out : Ptr) -> Unit
+
+#derive(Eq)
+pub enum WhisperError {
+  /// An argument that cannot be: an empty path, half a sample, more than 256 threads.
+  InvalidArg
+  /// `close` is under way in another thread.
+  Closed
+  /// It was closed.
+  BadHandle
+  /// The engine library is of another version than this package. Take the one that `engine/prebuilt.tsv` names.
+  Unsupported
+  NoMemory
+  /// 64 models and jobs are open at once.
+  TableFull
+  /// There is no such file, it cannot be read, or it is no regular file.
+  NoFile
+  /// The file is something else: no model for whisper.cpp, or one of a kind that is not supported.
+  NotAModel
+  /// A model of which a part is missing or wrong. Load it down again.
+  Damaged
+  /// A sound model, but none of the known ones. `other=true` allows it.
+  UnknownModel
+  /// There is no such language, or the model knows English alone.
+  Language
+  /// The engine gave up, mostly for want of memory.
+  Engine
+  /// `cancel` was called.
+  Cancelled
+  /// `end` was called before.
+  Ended
+  Other(Int)
+}
+
+/// The native number of this error.
+pub fn WhisperError::status(self : WhisperError) -> Int {
+  match self {
+    InvalidArg => -1
+    Closed => -2
+    BadHandle => -3
+    Unsupported => -4
+    NoMemory => -5
+    TableFull => -6
+    NoFile => -8
+    NotAModel => -9
+    Damaged => -10
+    UnknownModel => -11
+    Language => -12
+    Engine => -13
+    Cancelled => -14
+    Ended => -15
+    Other(rc) => rc
+  }
+}
+
+fn error_of(rc : Int) -> WhisperError {
+  match rc {
+    -1 => WhisperError::InvalidArg
+    -2 => WhisperError::Closed
+    -3 => WhisperError::BadHandle
+    -4 => WhisperError::Unsupported
+    -5 => WhisperError::NoMemory
+    -6 => WhisperError::TableFull
+    -8 => WhisperError::NoFile
+    -9 => WhisperError::NotAModel
+    -10 => WhisperError::Damaged
+    -11 => WhisperError::UnknownModel
+    -12 => WhisperError::Language
+    -13 => WhisperError::Engine
+    -14 => WhisperError::Cancelled
+    -15 => WhisperError::Ended
+    _ => WhisperError::Other(rc)
+  }
+}
+
+/// A short English description.
+pub fn WhisperError::message(self : WhisperError) -> String {
+  match self {
+    InvalidArg => "invalid argument"
+    Closed => "it is being closed"
+    BadHandle => "it was closed"
+    Unsupported => "the engine library is of another version than the package"
+    NoMemory => "out of memory"
+    TableFull => "too many models and jobs are open"
+    NoFile => "the model's file is not there or cannot be read"
+    NotAModel => "the file is no Whisper model"
+    Damaged => "the model is damaged"
+    UnknownModel => "the model is none of the known ones"
+    Language => "the model does not know this language"
+    Engine => "the engine gave up"
+    Cancelled => "cancelled"
+    Ended => "the sound has ended already"
+    Other(rc) => "error \{rc}"
+  }
+}
+
+fn done(rc : Int) -> Result[Unit, WhisperError] {
+  if rc < 0 { Err(error_of(rc)) } else { Ok(()) }
+}
+
+fn taken[T](x : Option[T]) -> T {
+  match x {
+    Some(x) => x
+    None => panic("whisper: a handle without a value")
+  }
+}
+
+// ---- Models ----
+
+/// A model in memory. `Send`; copies are the same model. Several jobs can run on it at once. It closes when nobody has it
+/// any more, neither the program nor a job.
+#derive(Eq)
+pub struct Model {
+  priv h : Int64
+}
+
+fn model_flags(other : Bool, gpu : Bool) -> Int {
+  (if other { 1 } else { 0 }) + (if gpu { 0 } else { 2 })
+}
+
+/// Is this file a model that `Model::open` takes? Reads all of it and loads nothing. For a file that was just loaded down.
+pub fn check_model(path : String, other : Bool = false) -> Result[Unit, WhisperError] {
+  let rc = unsafe { pion_whisper_model_check(str_data_ptr(path), path.length().to_int64(), model_flags(other, true)) }
+  let _ = path.length()
+  done(rc)
+}
+
+/// Loads a model in the format of whisper.cpp (`ggml-*.bin`). The file need not be trusted: all of it is checked before
+/// the engine sees any. Nobody may write to it meanwhile, so load it down elsewhere and rename it when it is whole.
+///
+/// `other`: also one that is not among the known models, by its SHA-256. It has to have the shape of a Whisper model, with
+/// every part whole and only finite numbers; what it answers is its own affair.
+///
+/// `gpu`: use the graphics card where there is one for it (Metal on Apple's systems). Without one the processor does it.
+///
+/// Reads the whole file twice, which takes seconds for the large ones, so do it on a thread of its own where that matters.
+pub fn Model::open(path : String, other : Bool = false, gpu : Bool = true) -> Result[Model, WhisperError] {
+  let h = unsafe { pion_whisper_model_open(str_data_ptr(path), path.length().to_int64(), model_flags(other, gpu)) }
+  let _ = path.length()
+  if h < 0L {
+    return Err(error_of(h.to_int()))
+  }
+  let out : Array[Option[Model]] = [None]
+  unsafe { pion_whisper_own(h, array_data_ptr(out)) }
+  Ok(taken(out[0]))
+}
+
+/// What is known of a model.
+pub val struct ModelInfo {
+  /// The name of a known model (`base-q5_1`), or empty.
+  pub name : String
+  /// It knows all languages and can translate. Otherwise English alone.
+  pub multilingual : Bool
+  /// It runs on the graphics card.
+  pub on_gpu : Bool
+}
+
+pub fn Model::info(self : Model) -> Result[ModelInfo, WhisperError] {
+  unsafe {
+    let buf = ptr_alloc(24L)
+    let rc = pion_whisper_model_info(self.h, buf, ptr_offset(buf, 16L))
+    let _ = self.h
+    let info = if rc < 0 {
+      Err(error_of(rc))
+    } else {
+      Ok(
+        ModelInfo::{
+          name: cstr_to_str(ptr_read_ptr(buf, 16L)),
+          multilingual: ptr_read_i64(buf, 0L) != 0L,
+          on_gpu: ptr_read_i64(buf, 8L) != 0L,
+        },
+      )
+    }
+    ptr_free(buf)
+    info
+  }
+}
+
+/// Lets go of the model now. Jobs that run go on, and its memory is free once the last of them is closed.
+pub fn Model::close(self : Model) -> Result[Unit, WhisperError] {
+  let rc = unsafe { pion_whisper_model_close(self.h) }
+  let _ = self.h
+  done(rc)
+}
+
+// ---- Hearing ----
+
+/// How to hear. Make one with `options`.
+pub val struct Options {
+  /// The code of the language: `en`, `zh`, `ja`, `de`. Empty: found out from the sound, anew every two minutes or so. Name
+  /// it when you know it: a wrong guess spoils all the text.
+  pub language : String
+  /// Chinese in simplified characters, whatever the model writes. Other languages stay as they are.
+  pub simplified : Bool
+  /// Into English. The large models that end in `turbo` cannot do it and go on in the language they hear.
+  pub translate : Bool
+  /// Text as it could stand before the sound begins, at most 4096 bytes: names and words of the trade, spelled as they
+  /// should come out.
+  pub prompt : String
+  /// Threads of the processor, 1 to 256. 0 takes `default_threads()`. More are often slower, and all there are can be ten
+  /// times slower, since each waits for the last.
+  pub threads : Int
+}
+
+/// The language is found out, the text stays as the model writes it.
+pub fn options() -> Options {
+  Options::{ language: "", simplified: false, translate: false, prompt: "", threads: 0 }
+}
+
+/// Half of what the processor can run at once, at least 1 and at most 4.
+pub fn default_threads() -> Int {
+  unsafe { pion_whisper_default_threads() }
+}
+
+/// One sentence, or a part of a long one.
+pub val struct Sentence {
+  /// From the first sample that was sent.
+  pub start_us : Int64
+  pub end_us : Int64
+  /// Never empty, without spaces at its ends.
+  pub text : String
+}
+
+pub enum Next {
+  Sentence(Sentence)
+  /// None within the time.
+  Nothing
+  /// All that was sent is heard.
+  End
+}
+
+pub val struct Progress {
+  /// How much sound was sent.
+  pub sent_us : Int64
+  /// How much of it is heard. Never goes back.
+  pub done_us : Int64
+  /// The language, `zh` for example, once the first sentence is there.
+  pub language : String
+}
+
+/// One stream of sound that becomes text. `Send`; copies are the same job. It hears in a thread of its own, so nothing here
+/// takes longer than the time it is given. It closes when nobody has it any more.
+#derive(Eq)
+pub struct Job {
+  priv h : Int64
+}
+
+/// Begins to hear.
+pub fn Model::start(self : Model, options : Options) -> Result[Job, WhisperError] {
+  let flags = (if options.translate { 1 } else { 0 }) + (if options.simplified { 2 } else { 0 })
+  let h = unsafe {
+    pion_whisper_job_open(
+      self.h,
+      str_data_ptr(options.language),
+      options.language.length().to_int64(),
+      str_data_ptr(options.prompt),
+      options.prompt.length().to_int64(),
+      options.threads,
+      flags,
+    )
+  }
+  let _ = options.language.length() + options.prompt.length()
+  let _ = self.h
+  if h < 0L {
+    return Err(error_of(h.to_int()))
+  }
+  let out : Array[Option[Job]] = [None]
+  unsafe { pion_whisper_own(h, array_data_ptr(out)) }
+  Ok(taken(out[0]))
+}
+
+/// Sends sound: signed 16-bit samples, 16,000 a second, one channel. Pieces of any length. Two minutes of it wait at most;
+/// while there is no room this waits, but never for `next`: sentences wait without a limit.
+pub fn Job::send(self : Job, pcm : Bytes) -> Result[Unit, WhisperError] {
+  let _ = self.try_send(pcm, timeout_ms=-1)?
+  Ok(())
+}
+
+/// `send` that waits at most `timeout_ms` for room, by default not at all. The number of samples that were taken, from the
+/// beginning of `pcm`.
+pub fn Job::try_send(self : Job, pcm : Bytes, timeout_ms : Int = 0) -> Result[Int, WhisperError] {
+  if pcm.length() % 2 != 0 {
+    return Err(WhisperError::InvalidArg)
+  }
+  let n = unsafe { pion_whisper_job_send(self.h, bytes_data_ptr(pcm), (pcm.length() / 2).to_int64(), timeout_ms) }
+  let _ = pcm.length()
+  let _ = self.h
+  if n < 0L { Err(error_of(n.to_int())) } else { Ok(n.to_int()) }
+}
+
+/// The sound is over. Without this the last sentences do not come.
+pub fn Job::end(self : Job) -> Result[Unit, WhisperError] {
+  let rc = unsafe { pion_whisper_job_end(self.h) }
+  let _ = self.h
+  done(rc)
+}
+
+/// The next sentence, in the order they were said. Waits at most `timeout_ms`, by default until there is one, and with 0 not
+/// at all.
+///
+/// The first comes once two minutes of sound were sent, or all of it.
+pub fn Job::next(self : Job, timeout_ms : Int = -1) -> Result[Next, WhisperError] {
+  unsafe {
+    let buf = ptr_alloc(32L)
+    let rc = pion_whisper_job_next(self.h, timeout_ms, buf, ptr_offset(buf, 24L))
+    let _ = self.h
+    let next = if rc < 0 {
+      Err(error_of(rc))
+    } else if rc == 1 {
+      let text = ptr_read_ptr(buf, 24L)
+      let s = Sentence::{
+        start_us: ptr_read_i64(buf, 0L),
+        end_us: ptr_read_i64(buf, 8L),
+        text: cstr_to_str(text),
+      }
+      pion_whisper_free(text)
+      Ok(Next::Sentence(s))
+    } else if rc == 0 {
+      Ok(Next::Nothing)
+    } else {
+      Ok(Next::End)
+    }
+    ptr_free(buf)
+    next
+  }
+}
+
+pub fn Job::progress(self : Job) -> Result[Progress, WhisperError] {
+  unsafe {
+    let buf = ptr_alloc(32L)
+    let rc = pion_whisper_job_progress(self.h, buf, ptr_offset(buf, 16L))
+    let _ = self.h
+    let progress = if rc < 0 {
+      Err(error_of(rc))
+    } else {
+      Ok(
+        Progress::{
+          sent_us: ptr_read_i64(buf, 0L),
+          done_us: ptr_read_i64(buf, 8L),
+          language: cstr_to_str(ptr_offset(buf, 16L)),
+        },
+      )
+    }
+    ptr_free(buf)
+    progress
+  }
+}
+
+/// Stops soon, from any thread, and waits for nothing. Calls that wait end with `Cancelled`, as all later ones do, and
+/// sentences that nobody took are lost.
+pub fn Job::cancel(self : Job) -> Result[Unit, WhisperError] {
+  let rc = unsafe { pion_whisper_job_cancel(self.h) }
+  let _ = self.h
+  done(rc)
+}
+
+/// Cancels, waits for the job's thread to stop and frees its memory. The engine finishes the step it is at, which takes less
+/// than a second as a rule, and longer with a large model on a slow processor.
+pub fn Job::close(self : Job) -> Result[Unit, WhisperError] {
+  let rc = unsafe { pion_whisper_job_close(self.h) }
+  let _ = self.h
+  done(rc)
+}

@@ -1,0 +1,35 @@
+fn expect(cond : Bool) -> Unit {
+  if !cond {
+    panic("not as expected")
+  }
+}
+
+fn error[T](r : Result[T, WhisperError]) -> WhisperError {
+  match r {
+    Ok(_) => panic("this should have failed")
+    Err(e) => e
+  }
+}
+
+test "no model without a file" {
+  expect(error(Model::open("/no/such/model.bin")).status() == WhisperError::NoFile.status())
+  expect(error(Model::open("")).status() == WhisperError::InvalidArg.status())
+  expect(error(check_model("/no/such/model.bin")).status() == WhisperError::NoFile.status())
+  expect(error(check_model("/", other=true)).status() == WhisperError::NoFile.status())
+}
+
+test "every error keeps its number and has words of its own" {
+  let seen : Array[String] = []
+  for n in 1..<17 {
+    let e = error_of(-n)
+    expect(e.status() == -n)
+    expect(!seen.contains(e.message()))
+    seen.push(e.message())
+  }
+}
+
+test "a careful number of threads" {
+  let n = default_threads()
+  expect(n >= 1 && n <= 4)
+  expect(options().threads == 0)
+}

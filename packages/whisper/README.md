@@ -176,7 +176,7 @@ This puts the library of the engine and a folder `licenses/` beside the program.
   ```
 
 - **The same line without `.ios`** is for a program that brings an engine of its own on every system.
-- **Coming from 0.1.0**: take the `search_paths` and `rpaths` for `whisper-libs` out of `pion.toml`, and the library that you copied beside the program away.
+- **Coming from 0.1.0**: you need a `pionc` of 24 December 2026 or later; an older one passes over the new table, and the link ends with `whisper_engine` not found. Take the `search_paths` and `rpaths` for `whisper-libs` out of `pion.toml`, and the library that you copied beside the program away.
 
 ## Subtitles for a film
 
@@ -279,7 +279,17 @@ A model is checked before the engine sees any of it, because whisper.cpp itself 
 
 Whisper writes simplified and traditional characters as it likes, often both in one film. With `simplified: true` every sentence comes in simplified ones, by the tables of [OpenCC](https://github.com/BYVoid/OpenCC): words first (乾坤 stays), then single characters. Name the language too, `language: "zh"`: then Whisper is also led to write that way with punctuation. `simplified` changes nothing in any other language, so Japanese keeps its characters.
 
-`base` makes many mistakes in Chinese. Take `small` or larger.
+For Chinese take `large-v3-turbo-q5_0`. `small` is the least to try, with many wrong characters that sound alike. This is what three models made of a public recording of 5 seconds, in which someone says 「欢迎大家来体验达摩院推出的语音识别模型。」:
+
+| Model | Size | Heard (wrong characters in bold) | Mac, M5 Pro | 4 CPU cores in the cloud |
+|---|---|---|---|---|
+| `tiny-q5_1` | 32 MB | 欢迎大家来体验**打**摩**袁**推出的**与石**别模型。 | 1 s | 9 s |
+| `small-q5_1` | 190 MB | 欢迎大家来体验**打摸**院推出的语音识别模型。 | 2 s | 50 s |
+| `large-v3-turbo-q5_0` | 574 MB | 欢迎大家来体验达摩院推出的语音识别模型。 | 4 s | 92 s |
+
+The last two columns are the seconds for one minute of sound, loading the model included, from a lecture of 70 seconds. The Mac used its GPU. The cloud machine was an Intel Xeon 8370C without one, and there `large-v3-turbo-q5_0` is slower than the speech itself.
+
+Only these two recordings were tried, so this is no error rate. In the lecture too `large-v3-turbo-q5_0` was much the best, with whole sentences and punctuation, but it wrote the same name as 昌学卡 once and as 仓学卡 later. Check names by hand.
 
 ## What the errors mean
 

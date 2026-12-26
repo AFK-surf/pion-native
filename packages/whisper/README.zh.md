@@ -176,7 +176,7 @@ pionc build -o dist/hear .
   ```
 
 - **去掉 `.ios` 的同一行**，用于在所有系统上都自带引擎的程序。
-- **从 0.1.0 升级**：删掉 `pion.toml` 里给 `whisper-libs` 写的 `search_paths` 和 `rpaths`，以及你拷到程序旁边的库。
+- **从 0.1.0 升级**：`pionc` 要 2026 年 12 月 24 日或之后的，更早的不认识新写法也不会说，链接时才报找不到 `whisper_engine`。然后删掉 `pion.toml` 里给 `whisper-libs` 写的 `search_paths` 和 `rpaths`，以及你拷到程序旁边的库。
 
 ## 给片子配字幕
 
@@ -279,7 +279,17 @@ fn subtitle(from : String, model : String, language : String, to : String) -> Re
 
 Whisper 写简体还是繁体全凭它自己，一部片子里常常混着来。设 `simplified: true`，每句都会变成简体，用的是 [OpenCC](https://github.com/BYVoid/OpenCC) 的对照表：先按词转（乾坤不变），再按字转。语言也请写明：`language: "zh"`，这样 Whisper 自己也会倾向于写简体、加标点。`simplified` 不改动别的语言，日文的汉字保持原样。
 
-`base` 听中文错字很多，请用 `small` 或更大的。
+听中文用 `large-v3-turbo-q5_0`。最低从 `small` 起步，它的同音错字不少。下面是三个模型听同一段 5 秒公开录音的结果，原话是「欢迎大家来体验达摩院推出的语音识别模型。」：
+
+| 模型 | 大小 | 听出来的（错字加粗） | Mac，M5 Pro | 云上 4 核 CPU |
+|---|---|---|---|---|
+| `tiny-q5_1` | 32 MB | 欢迎大家来体验**打**摩**袁**推出的**与石**别模型。 | 1 秒 | 9 秒 |
+| `small-q5_1` | 190 MB | 欢迎大家来体验**打摸**院推出的语音识别模型。 | 2 秒 | 50 秒 |
+| `large-v3-turbo-q5_0` | 574 MB | 欢迎大家来体验达摩院推出的语音识别模型。 | 4 秒 | 92 秒 |
+
+后两列是听一分钟声音要用的秒数，包括载入模型，用一段 70 秒的讲课录音量的。Mac 用上了显卡；云上那台是 Intel Xeon 8370C，没有显卡，`large-v3-turbo-q5_0` 在上面比人说话还慢。
+
+只试了这两段录音，不能当错误率看。讲课那段也是 `large-v3-turbo-q5_0` 好得多，句子完整，有标点，但同一个名字前面写成昌学卡，后面写成仓学卡。人名和专名请自己核对。
 
 ## 错误是什么意思
 

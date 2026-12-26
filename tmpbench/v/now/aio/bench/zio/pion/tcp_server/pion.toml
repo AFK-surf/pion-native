@@ -1,0 +1,9 @@
+[package]
+name = "zio_tcp_server"
+version = "0.1.0"
+
+[dependencies]
+aio = { path = "../../../.." }
+
+[native]
+allow_deps = ["aio"]

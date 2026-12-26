@@ -313,14 +313,17 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
 ```
 
 With this line the server above, not a word of it changed, holds thousands of clients on one thread, and io_uring does all
-its waiting, on macOS (since 0.11.0) a kqueue, on [Windows](#fibers-on-windows) (after 0.12.1) a completion port. Every task has a stack of its own. While it waits, others run: in a call of this library, and also in Pion's
+its waiting, on macOS (since 0.11.0) a kqueue, on [Windows](#fibers-on-windows) (since 0.13.0) a completion port. Every task has a stack of its own. While it waits, others run: in a call of this library, and also in Pion's
 own `Channel`, `Mutex`, `scope` and `sleep_ms`. `Auto` never takes it, and it may change or go. What to know before you
 try it:
 
-- **Use 0.12.1 or later.** In 0.12.0, if a thread changed its floating-point rounding mode, a task could use another
-  thread's mode. This could happen when `Fibers` used more than one core, or inside `io.blocking` even on one core.
-  The last bit of a result could change without warning. Since 0.12.1 a task uses the rounding mode of the caller that
-  started it. If neither your program nor its libraries change the rounding mode, this rounding bug does not affect you.
+- **Use 0.13.0 or later.** Before that, on macOS, a `close` could now and then hang for good in a program with more than one
+  thread, just after a cancel or a time limit had ended a wait for the same connection or listener. Killing such a program does
+  not end it either, only the machine's next start does.
+- In 0.12.0, if a thread changed its floating-point rounding mode, a task could use another thread's mode. This could happen
+  when `Fibers` used more than one core, or inside `io.blocking` even on one core. The last bit of a result could change
+  without warning. Since 0.12.1 a task uses the rounding mode of the caller that started it. If neither your program nor its
+  libraries change the rounding mode, this rounding bug does not affect you.
 - Up to 0.11.0 every group, `Batch` and `Io` opened a ring of its own, which Linux frees only a while
   after it is closed, with no program charged for it: one thread that opened a group after the other without a pause took 0.8 to
   5 GB of the machine's memory within two seconds. Up to 0.9.1 a task that waited for a `Channel` with `recv_timeout` could run twice,
@@ -329,7 +332,7 @@ try it:
   four, `cores=0` as many as the process may use, by its affinity and by the limit of its container (`cpu.max`; on macOS all the machine has), and the
   program stays the same. On Windows it is one for now, whatever `cores` says. The threads come when there is work for them and stay until `shutdown`. It is worth it for thousands
   of connections, or where each task computes for more than some 10 to 20 µs; [smaller ones](#more-than-one-core) get slower.
-- **On one core, tasks go on in groups when many are busy** (after 0.12.1). Once 112 can go on at once, 64 of
+- **On one core, tasks go on in groups when many are busy** (since 0.13.0). Once 112 can go on at once, 64 of
   them go on again and again for 1 to 4 ms, then the next ones, since what they need is still in the processor's cache. When fewer than 96 can,
   each has its turn in order again. With 500 to 5000 busy connections that gives 3 to 38% more answers a second, and [some come later](#many-busy-connections-on-one-core).
   With `cores=` all take turns in order, as before.
@@ -400,7 +403,7 @@ The program stays the same there too. What is particular to it, beside what stan
   machines, one core serving). A program on this library was not measured yet. The next step is to wait by `ProcessSocketNotifications`:
   in that echo server it gave 9% and 11% more answers than theirs with 16 and 256 connections, and 5% fewer with 2048. Microsoft has a document for that
   one and none for AFD, which then stays for older systems.
-- Windows Server 2025 is what the tests run on. **Nothing was tried on Windows 10 or 11**, nor on arm64, where `open` answers `Unsupported`.
+- Windows Server 2025 is what the tests run on; Windows Server 2022 passed them too, on 26 December 2026. **Nothing was tried on Windows 10 or 11**, nor on arm64, where `open` answers `Unsupported`.
 - One core serves all tasks for now.
 - A task that waits for a `Batch` of its own keeps a thread for as long as it waits; the other tasks go on. With no thread
   left `wait` answers `NoConcurrency`, and what is under way goes on.
@@ -837,6 +840,22 @@ What only `Fibers` has is [above](#fibers-an-experiment).
   are closed within a second.
 - When io_uring itself fails under a batch, `wait` gives what had finished, then that error every time: close the batch
   and open another.
+
+## Changed behaviour
+
+What a program written for an older version may notice, and what to do about it.
+
+| Version | Before | Now | What to change |
+| --- | --- | --- | --- |
+| 0.13.0 | With `Fibers` on macOS, `close` could now and then hang for good in a program with more than one thread, just after a cancel or a time limit had ended a wait for the same connection or listener. Killing the program did not end it either, only the machine's next start | It always comes back | Nothing |
+| 0.13.0 | When several tasks sent on one connection at once without a lock, their messages could get mixed | Each `send` goes out whole, in the order of the calls. After a cancel or a time limit the message may still arrive, and when more than 1 MiB of it is left by then, nothing can be sent there any more ([more](#several-tasks-send-on-one-connection)) | Nothing. A lock that is only there for this can go. Close a connection that answers `Os(32)` |
+| 0.13.0 | With `cores=`, a task that another one woke went on at the thread where it had waited | It goes on at the thread of whoever woke it, or at one that has nothing to do. Two tasks that wake each other take 6% less time for it, 1000 that send to one 62% less | Nothing. A task still changes its thread only while it waits |
+| 0.13.0 | With `Fibers` on one core, busy tasks took turns one by one | Once 112 can go on at once, they do so in groups of 64. With 500 to 5000 busy connections that gives 3 to 38% more answers a second, but the slowest 1% come up to 3.5 times as late, within 0.3 s ([more](#many-busy-connections-on-one-core)) | Nothing |
+| 0.13.0 | `Backend::Fibers` did not open on Windows: `Unsupported` | It opens there, in a program for x86-64 that MinGW builds. It needs Windows 10 or Windows Server 2016 at least; Windows Server 2022 and 2025 were tried. **One core serves all tasks for now**, whatever `cores` says: `cores=4` is no error and changes nothing yet. [What else is particular there](#fibers-on-windows) | Nothing. A program that asks for `Fibers` first, and takes another backend where that is refused, now gets `Fibers` there too. `cores=` may stand as on the other systems: once Windows can use several cores, it counts there as well, and the program stays the same |
+| 0.13.0 | On Windows, a program that uses this package had the `Channel` of Pion's runtime. `io.take` and `io.put` heard of a cancel up to 50 ms late there | Built with MinGW, it has this library's own, as on Linux and macOS, also without `Fibers`. That one does what Pion's does, and `io.take` and `io.put` hear of a cancel at once | Nothing |
+| 0.13.0 | `tasks` was 32,768 at most | It may be up to 1,048,574. How many can wait at once with `Fibers` is up to the memory and the kernel ([more](#fibers-an-experiment)) | Nothing: it is still 1024 where you do not say |
+| 0.13.0 | Without `Fibers`, `shutdown` could be back while a task still held the port that it had listened on | It waits until that is closed too | Nothing |
+| 0.13.0 | On macOS a listener or a UDP socket at `::` that asked for any free port could get one that an IPv4 socket had already, and then heard nothing by IPv4 | It gets a port of its own | Nothing |
 
 ## Tests
 

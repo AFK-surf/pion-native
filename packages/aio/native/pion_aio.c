@@ -89,6 +89,7 @@ typedef struct {
   int32_t fd, next_free, at; /* at: which slot this is */
   uint8_t direct, six, over; /* six: an IPv6 listener; over: an Io that takes no new handles, under the table's lock */
   uint8_t asked;             /* a listener: see `turn_wait` */
+  _Atomic int32_t has;       /* an Io: so many things open that its `shutdown` closes, so 0 in the end; changed under the table's lock */
   void *p; /* an io, task, batch or fake object */
 #ifdef __APPLE__
   _Atomic int32_t bell; /* of a listener, rung by its close: `shutdown` wakes nobody who waits for clients there */
@@ -108,7 +109,6 @@ void pion_aio_test_on_sweep(void (*f)(void)) { atomic_store(&g_on_sweep, f); }
 #endif
 #ifdef PION_AIO_TESTING
 static _Atomic int64_t g_passed; /* steps that must not grow with how many wait: past others, or in vain */
-int64_t pion_aio_test_passed(void);
 int64_t pion_aio_test_passed(void) { return atomic_load(&g_passed); }
 #define PASSED() atomic_fetch_add(&g_passed, 1)
 #else
@@ -116,6 +116,12 @@ int64_t pion_aio_test_passed(void) { return atomic_load(&g_passed); }
 #endif
 static mu g_table_lock = MU_INIT; /* a leaf: nothing is locked under it */
 static int32_t g_free = -1, g_used = 1;                          /* slot 0 stays unused, so 0 is no handle */
+#ifdef PION_AIO_TESTING
+static int32_t g_nfree; /* how many there are from `g_free` on */
+#define FREED(n) (g_nfree += (n))
+#else
+#define FREED(n) ((void)0)
+#endif
 static void destroy(slot *s);
 static void close_handle(int64_t h);
 /* Pion's own, `pion_rt.h`. */
@@ -148,21 +154,25 @@ static int table_full(void) {
 
 static int64_t handle_of(const slot *s, uint64_t state) { return (int64_t)(state >> GEN_AT << SLOT_BITS) | s->at; }
 
+/* What `shutdown` closes: tasks and batches it only tells. */
+static int is_thing(int32_t kind) { return kind == K_CONN || kind == K_LISTENER || kind == K_UDP || kind == K_FILE; }
+
 /* Takes over `fd` / `p` only when it succeeds. The new handle starts with `pins` pins. All under the lock, so that
  * `shutdown` finds every handle of its Io whole, and none comes after it looked. */
 static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned pins) {
   int64_t h = -ENFILE;
   mu_lock(&g_table_lock);
-  const slot *io = slot_at(owner);
+  slot *io = slot_at(owner);
   if (owner && (!io || atomic_load(&io->state) >> GEN_AT != (uint64_t)owner >> SLOT_BITS || io->over)) h = CLOSED;
   else if (has_slot()) {
     slot *s = slot_at(g_free >= 0 ? g_free : g_used);
-    if (g_free >= 0) g_free = s->next_free;
+    if (g_free >= 0) { g_free = s->next_free; FREED(-1); }
     else s->at = g_used++; /* once: `shutdown` reads it without the lock */
     uint64_t gen = (atomic_load(&s->state) >> GEN_AT) + 1;
     s->fd = fd;
     s->p = p;
     s->direct = s->six = s->over = s->asked = 0;
+    if (is_thing(kind)) atomic_fetch_add(&io->has, 1);
 #ifdef __APPLE__
     atomic_store(&s->bell, -1);
 #endif
@@ -210,6 +220,7 @@ static void unpin(slot *s) {
   if (gen < (uint64_t)MAX_GEN) { /* a slot whose generations are used up is retired, never reused */
     s->next_free = g_free;
     g_free = s->at;
+    FREED(1);
   }
   mu_unlock(&g_table_lock);
 }
@@ -2408,8 +2419,19 @@ static void tell_parked(slot *s) {
   }
   unpin(si);
 }
-static void close_handle(int64_t h) {
+/* A thing is closed and no longer counted in one hold of the lock, so that `shutdown` neither misses one nor looks for one that
+ * is gone. Its Io is still there: the `shutdown` of that would have closed it. */
+static slot *pin_to_close(int64_t h) {
+  const slot *o = slot_at(h);
+  if (!o || !is_thing(atomic_load(&o->kind))) return pin_with(h, 0, CLOSING); /* a place that has another one by now has another generation */
+  mu_lock(&g_table_lock);
   slot *s = pin_with(h, 0, CLOSING);
+  if (s) atomic_fetch_sub(&slot_at(atomic_load(&s->owner))->has, 1);
+  mu_unlock(&g_table_lock);
+  return s;
+}
+static void close_handle(int64_t h) {
+  slot *s = pin_to_close(h);
   if (!s) return;
   int32_t k = atomic_load(&s->kind);
   if (k == K_CONN) tell_parked(s);
@@ -2429,7 +2451,7 @@ void pion_aio_close(int64_t h, int64_t what) {
   if (h <= 0 || !w) return;
   /* Whoever got the slot since then has another generation, which `close_handle` sees. */
   int32_t k = atomic_load(&w->kind);
-  if ((k != K_CONN && k != K_LISTENER && k != K_UDP && k != K_FILE) || atomic_load(&w->owner) != h) return;
+  if (!is_thing(k) || atomic_load(&w->owner) != h) return;
   close_handle(what);
   slot *s = pin(h, K_IO); /* a fake wait sleeps on the Io's condition */
   if (!s) return;
@@ -2489,11 +2511,11 @@ int32_t pion_aio_shutdown(int64_t h) {
   s->over = 1; /* from here on nobody gets a new handle of this Io */
   int32_t used = g_used;
   mu_unlock(&g_table_lock);
-  for (int32_t i = 1; i < used; i++) {
+  for (int32_t i = 1; atomic_load(&s->has) > 0 && i < used; i++) { /* the table never shrinks, so nobody goes on for nothing */
+    PASSED();
     const slot *o = slot_at(i);
     uint64_t v = atomic_load(&o->state); /* first: closing checks that the owner was of this generation */
-    int32_t k = atomic_load(&o->kind);
-    if (atomic_load(&o->owner) == h && !(v & CLOSING) && (k == K_CONN || k == K_LISTENER || k == K_UDP || k == K_FILE)) {
+    if (atomic_load(&o->owner) == h && !(v & CLOSING) && is_thing(atomic_load(&o->kind))) {
 #ifdef PION_AIO_TESTING
       void (*f)(void) = atomic_exchange(&g_on_sweep, NULL);
       if (f) f();
@@ -3579,6 +3601,7 @@ void pion_aio_test_skip_slots(int32_t to) {
     slot *s = slot_at(i);
     int32_t next = s->next_free;
     if (i >= to) { s->next_free = keep; keep = i; }
+    else FREED(-1);
     i = next;
   }
   g_free = -1;
@@ -3628,8 +3651,7 @@ int32_t pion_aio_test_batch(int64_t h, int32_t idle) {
 int32_t pion_aio_test_fd(int64_t h) { return slot_at(h)->fd; }
 int32_t pion_aio_test_open_handles(void) {
   mu_lock(&g_table_lock);
-  int32_t n = g_used - 1;
-  for (int32_t i = g_free; i >= 0; i = slot_at(i)->next_free) n--;
+  int32_t n = g_used - 1 - g_nfree;
   mu_unlock(&g_table_lock);
   return n;
 }

@@ -284,6 +284,48 @@ static void test_shutdown_reuse(void) {
   IS(pion_aio_is_open(g_reuse.got), 1);
   IS(pion_aio_shutdown(g_reuse.other), 0);
 }
+/* `shutdown` looks for what its Io has open and stops once all of that is closed, also when another thread closes some of it just
+ * then: the table never shrinks, and with a million places it took 2 ms to go through all of it. */
+enum { THINGS = 300 };
+static struct { int64_t io, h[THINGS]; pthread_t t; int began; } g_closing; /* in the order of their places */
+static int64_t place(int64_t h) { return h & 0xfffff; }
+static int by_place(const void *a, const void *b) {
+  int64_t x = place(*(const int64_t *)a), y = place(*(const int64_t *)b);
+  return (x > y) - (x < y);
+}
+static void close_last(void) { pion_aio_close(g_closing.io, g_closing.h[THINGS - 1]); }
+static void *close_all(void *p) {
+  for (int i = THINGS - 1; i >= 0; i--) pion_aio_close(g_closing.io, g_closing.h[i]);
+  return p;
+}
+static void others_close(void) { CHECK(!pthread_create(&g_closing.t, NULL, close_all, NULL)); g_closing.began = 1; }
+static int64_t looks(int64_t other, int open, void (*meanwhile)(void)) { /* at so many places, with the last `open` of them open */
+  int64_t *h = g_closing.h, behind, n;
+  g_closing.io = pion_aio_fake_open(NULL, 0, 4);
+  for (int i = 0; i < THINGS; i++) CHECK((h[i] = pion_aio_fake_conn(g_closing.io, -1)) > 0);
+  qsort(h, THINGS, sizeof *h, by_place);
+  int64_t b = pion_aio_batch_open(g_closing.io, 1, 4);
+  CHECK(pion_aio_batch_submit(b, PION_AIO_RECV, h[0], buf_of(b), 0, -1, 0, 0) > 0); /* closed, it stays in use */
+  do CHECK((behind = pion_aio_fake_conn(other, -1)) > 0); while (place(behind) < place(h[THINGS - 1]));
+  for (int i = 0; i < THINGS - open; i++) pion_aio_close(g_closing.io, h[i]);
+  pion_aio_test_on_sweep(meanwhile); /* as it found the first one */
+  n = pion_aio_test_passed();
+  IS(pion_aio_shutdown(g_closing.io), 0);
+  n = pion_aio_test_passed() - n;
+  if (g_closing.began) { pthread_join(g_closing.t, NULL); g_closing.began = 0; }
+  for (int i = 0; i < THINGS; i++) IS(pion_aio_is_open(h[i]), 0);
+  IS(pion_aio_is_open(behind), 1);
+  pion_aio_batch_close(b);
+  return n;
+}
+static void test_shutdown_looks(void) {
+  int64_t other = pion_aio_fake_open(NULL, 0, 4), *h = g_closing.h;
+  IS(looks(other, 0, NULL), 0);
+  IS(looks(other, 2, NULL), place(h[THINGS - 1]));
+  IS(looks(other, 2, close_last), place(h[THINGS - 2]));
+  for (int round = 0; round < 100; round++) CHECK(looks(other, THINGS, others_close) <= place(h[THINGS - 1]));
+  IS(pion_aio_shutdown(other), 0);
+}
 static void test_handles(void) {
   g_name = "handles";
   IS(pion_aio_is_open(60000), 0); /* a place never used, generation 0 */
@@ -292,6 +334,7 @@ static void test_handles(void) {
   pion_aio_close(1, (INT64_C(1) << 20) + 1000000);
   for (int i = 0; i < 30; i++) shutdown_against(pion_aio_fake_open(NULL, 0, 4), 0);
   test_shutdown_reuse();
+  test_shutdown_looks();
   /* The place of a closed one is used again: its old handle reaches nothing. */
   int64_t io = pion_aio_fake_open(NULL, 0, 4), a = pion_aio_fake_file(io, "old", 3, -1);
   char p[4];

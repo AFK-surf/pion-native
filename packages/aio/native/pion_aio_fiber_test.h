@@ -1240,7 +1240,6 @@ static void test_soft(int64_t io) {
 
 /* Many wait for the same: the one that waits longest gets it, whoever left before, and nobody has to go past the others. */
 #define CROWD 300
-int64_t pion_aio_test_passed(void);
 static _Atomic int64_t g_came;
 static void in_crowd(fjob *j) {
   int64_t v = -1;

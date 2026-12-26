@@ -1477,11 +1477,12 @@ static void test_cores_hired_late(void) {
   }
 }
 /* One that does not get on is helped by an idle thread, however much that has, never by one that computes too. */
-typedef struct { _Atomic int64_t clear; _Atomic int over, met; } crowded;
+typedef struct { _Atomic int64_t clear; _Atomic int over, met, left; } crowded;
 static void sits(fjob *j) {
   crowded *w = (crowded *)(uintptr_t)j->a;
   here(j);
   while (!atomic_load(&w->over) && atomic_load(&w->clear) != j->got) IS(pion_aio_sleep(j->io, 1), 0);
+  atomic_fetch_add(&w->left, 1);
 }
 static void test_cores_idle_helps(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 200), me = (int64_t)pthread_self();
@@ -1494,8 +1495,11 @@ static void test_cores_idle_helps(void) {
     for (int i = 0; i < 24; i++) while (!j[i].got) IS(pion_aio_sleep(io, 1), 0);
     for (int i = 0; i < 24; i++) if (j[i].got != me) other = j[i].got;
     CHECK(other);
-    atomic_store(&w.clear, other); /* that thread has the least now */
-    IS(pion_aio_sleep(io, 5), 0);
+    int there = 0;
+    for (int i = 0; i < 24; i++) there += j[i].got == other;
+    /* That thread has the least once those are over. Before that the next one may stay here, and wait for this very thread. */
+    atomic_store(&w.clear, other);
+    while (atomic_load(&w.left) < there) IS(pion_aio_sleep(io, 1), 0);
     k[0] = (fjob){.f = meets, .io = io, .a = (int64_t)(uintptr_t)&w.met, .limit = 2};
     k[1] = k[0];
     fgo(&k[0]);

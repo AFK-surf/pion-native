@@ -1,24 +1,60 @@
 import "ffmpeg_player"
 
-fn main(world : World) -> Unit {
-  let p = match ffmpeg_player::Player::open("film.mkv", ffmpeg_player::player_options()) {
-    Ok(p) => p
-    Err(e) => {
-      io_println(world, e.message())
-      return
+/// Plays a film to its end, as a window would: it asks every 5 ms whether there is a new picture.
+fn play(world : World, path : String) -> Result[Unit, ffmpeg_player::PlayerError] {
+  let p = ffmpeg_player::Player::open(path)?
+  p.play()?
+  let mut pictures = 0
+  let mut sum = 0L
+  let mut most = 0L
+  while true {
+    match p.picture() {
+      New(f) => {
+        // Here a window hands `f.rgba` (f.width x f.height) to the graphics card.
+        let late = p.state().position_us - f.pts_us // how far the sound is ahead of this picture
+        if pictures > 0 { // the first one is shown before the sound begins
+          sum = sum + late
+          if late > most { most = late }
+        }
+        pictures = pictures + 1
+      }
+      Unchanged => () // go on showing the last one
+      Empty => () // nothing to show yet
+    }
+    match p.state().status {
+      Ended => break
+      Failed => break
+      _ => sleep_ms(world, 5)
     }
   }
-  let _ = p.play()
-  // In your UI frame loop (non-blocking):
-  match p.picture() {
-    ffmpeg_player::PictureResult::New(frame) => {
-      // Upload `frame.rgba` (frame.width x frame.height) to your GPU texture.
-      let _ = frame.pts_us
-    }
-    ffmpeg_player::PictureResult::Unchanged => ()
-    ffmpeg_player::PictureResult::Empty => ()
-  }
-  let st = p.state()
-  let _ = st.position_us
+  let s = p.state()
   p.close()
+  match s.error {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  io_println(world, "played \{s.position_us / 1000L} ms of \{s.duration_us.unwrap_or(0L) / 1000L} ms")
+  io_println(world, "\{pictures} pictures shown, \{s.dropped_frames} left out because they were late")
+  if pictures > 1 {
+    io_println(world, "the pictures came \{sum / (pictures - 1).to_int64() / 1000L} ms after their sound on average, \{most / 1000L} ms at most")
+  }
+  if s.no_audio_device {
+    io_println(world, "there is no sound card here: it played in silence, in the same time")
+  }
+  Ok(())
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() != 2 {
+    io_eprintln(world, "usage: play FILM")
+    return 2
+  }
+  match play(world, args[1]) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, args[1] + ": " + e.message())
+      1
+    }
+  }
 }

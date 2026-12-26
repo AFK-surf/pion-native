@@ -1,6 +1,6 @@
 # The engine
 
-whisper.cpp as one shared library with ten functions of its own ([`pion_whisper_engine.h`](../native/pion_whisper_engine.h)), for programs to ship. `fetch.sh` gets the one of a target from the release page, checked by its SHA-256:
+whisper.cpp as one shared library with ten functions of its own ([`pion_whisper_engine.h`](../native/pion_whisper_engine.h)), for programs to ship. `pionc` gets the one of the system it builds for by itself, except for iOS: `[prebuilt.default.*]` in this package's `pion.toml` names it with its SHA-256. `fetch.sh` gets any of them by hand, checked too. It lies in this folder, next to `prebuilt.tsv`, which it needs:
 
 ```sh
 sh fetch.sh <target> whisper-libs
@@ -31,4 +31,4 @@ sh fetch.sh <target> whisper-libs
 
 1. Name the release and its SHA-256 in `source.tsv`, build every target, and run `native/pion_whisper_real_test.c` with each.
 2. Read what changed in `whisper_model_load` and hold `native/pion_whisper_model.h` against it.
-3. Put the archives on a release page of their own, and their SHA-256 into `prebuilt.tsv`. Never change an archive that is there already.
+3. Put the archives on a release page of their own, and their SHA-256 into `prebuilt.tsv` and `../pion.toml`; CI compares the two. Never change an archive that is there already.

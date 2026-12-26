@@ -118,6 +118,7 @@ check() {
     ok_json "$PIONC" check --json packages/aio/examples/fetch &&
     ok_json "$PIONC" check --json packages/whisper &&
     ok_json "$PIONC" check --json packages/whisper/e2e/hear &&
+    ok_json "$PIONC" check --json packages/whisper/e2e/start &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke
 }

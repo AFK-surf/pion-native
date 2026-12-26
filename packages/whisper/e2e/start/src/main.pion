@@ -1,0 +1,70 @@
+import "whisper"
+
+/// The samples of a WAV file with 16,000 samples a second, one channel and 16 bits.
+fn samples(wav : Bytes) -> Result[Bytes, String] {
+  if wav.length() < 12 || wav.slice(0, 4).to_string() != "RIFF" {
+    return Err("this is no WAV file")
+  }
+  let mut at = 12 // a WAV file is a row of parts: a name, a length, what is in it
+  let mut right = false
+  while at + 8 <= wav.length() {
+    let name = wav.slice(at, at + 4).to_string()
+    let size = wav.read_u32_le(at + 4).to_int64()
+    let left = (wav.length() - at - 8).to_int64()
+    let length = if size < left { size.to_int() } else { left.to_int() }
+    if name == "fmt " && length >= 16 {
+      right = wav.read_u16_le(at + 8).to_int() == 1 && wav.read_u16_le(at + 10).to_int() == 1 && wav.read_u32_le(at + 12).to_int64() == 16000L && wav.read_u16_le(at + 22).to_int() == 16
+    }
+    if name == "data" {
+      return if right { Ok(wav.slice(at + 8, at + 8 + length / 2 * 2)) } else { Err("the sound has to be 16,000 Hz, one channel, 16 bits") }
+    }
+    if size > left { break }
+    at = at + 8 + length + length % 2
+  }
+  Err("no sound in this file")
+}
+
+fn hear(world : World, model_file : String, pcm : Bytes) -> Result[Unit, whisper::WhisperError] {
+  let model = whisper::Model::open(model_file)?
+  let job = model.start(whisper::options())?
+  job.send(pcm)?
+  job.end()?
+  while true {
+    match job.next()? {
+      Sentence(s) => io_println(world, "\{s.start_us / 1000L} ms to \{s.end_us / 1000L} ms: \{s.text}")
+      Nothing => ()
+      End => break
+    }
+  }
+  job.close()?
+  model.close()
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() != 3 {
+    io_eprintln(world, "usage: hear MODEL.bin SOUND.wav")
+    return 2
+  }
+  let wav = match fs_read_bytes(world, args[2]) {
+    Ok(b) => b
+    Err(e) => {
+      io_eprintln(world, args[2] + ": " + e)
+      return 1
+    }
+  }
+  let pcm = match samples(wav) {
+    Ok(p) => p
+    Err(e) => {
+      io_eprintln(world, args[2] + ": " + e)
+      return 1
+    }
+  }
+  match hear(world, args[1], pcm) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, e.message())
+      1
+    }
+  }
+}

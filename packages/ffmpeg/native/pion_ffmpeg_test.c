@@ -8909,6 +8909,49 @@ static void test_video_decode_catchup(void) {
         }
         CHECK(first_v_pts >= 200000 && first_v_pts < 1500000);
         EQ(pion_ffmpeg_reader_close(rh), 0);
+
+        // (c) Jump-succeed -> read 0 frames -> second jump misses: output must match a single jump.
+        int64_t j1_v_pts[FRAMES + 16];
+        int64_t j1_a_pts[512];
+        rh = pion_ffmpeg_reader_open(files[fi], (int64_t)strlen(files[fi]), avcfg);
+        CHECK(rh > 0);
+        EQ(pion_ffmpeg_reader_seek_keyframe(rh, 200000), 1);
+        int j1v = 0, j1a = 0;
+        while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+            if (info[0] == 1) {
+                CHECK(j1v < FRAMES + 16);
+                j1_v_pts[j1v++] = info[1];
+            } else if (info[0] == 2) {
+                CHECK(j1a < 512);
+                j1_a_pts[j1a++] = info[1];
+            }
+            pion_ffmpeg_free(out);
+        }
+        EQ(got, 0);
+        CHECK(j1v > 0 && j1v < rv);
+        EQ(pion_ffmpeg_reader_close(rh), 0);
+
+        rh = pion_ffmpeg_reader_open(files[fi], (int64_t)strlen(files[fi]), avcfg);
+        CHECK(rh > 0);
+        EQ(pion_ffmpeg_reader_seek_keyframe(rh, 200000), 1);
+        EQ(pion_ffmpeg_reader_seek_keyframe(rh, 1760000), 0);
+        int j2v = 0, j2a = 0;
+        while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+            if (info[0] == 1) {
+                CHECK(j2v < j1v);
+                EQ(info[1], j1_v_pts[j2v]);
+                j2v++;
+            } else if (info[0] == 2) {
+                CHECK(j2a < j1a);
+                EQ(info[1], j1_a_pts[j2a]);
+                j2a++;
+            }
+            pion_ffmpeg_free(out);
+        }
+        EQ(got, 0);
+        EQ(j2v, j1v);
+        EQ(j2a, j1a);
+        EQ(pion_ffmpeg_reader_close(rh), 0);
     }
 
     // 8. Single-keyframe MPEG-TS: seek_keyframe past keyframe 0 must return 0 (never 1 with 0 video frames).

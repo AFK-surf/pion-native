@@ -27,11 +27,12 @@ struct pwe_job {
     pwe_model *m;
 };
 
-static atomic_int g_models, g_jobs, g_threads;
+static atomic_int g_models, g_jobs, g_threads, g_processors;
 static atomic_llong g_heard;
 int fake_models(void) { return g_models; }
 int fake_jobs(void) { return g_jobs; }
 int fake_threads(void) { return g_threads; }
+int fake_processors(void) { return g_processors; }
 long long fake_heard_samples(void) { return g_heard; }
 
 int32_t pwe_abi(void) { return PWE_ABI; }
@@ -84,6 +85,7 @@ int32_t pwe_job_run(pwe_job *j, pwe_run *r) {
     int percent = -1;
     (void)j;
     g_threads = r->threads;
+    g_processors = r->processors;
     g_heard += r->samples;
     strcpy(r->found, r->language[0] != 0 ? r->language : "zh");
     for (int32_t i = 0; i < r->samples;) {

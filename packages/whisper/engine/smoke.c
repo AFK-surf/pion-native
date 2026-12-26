@@ -23,7 +23,7 @@ int main(int argc, char **argv) {
     pwe_job *j = x != NULL ? pwe_job_open(x) : NULL;
     if (j == NULL) return 1;
     double b = now();
-    pwe_run r = {f, n, argc > 3 ? atoi(argv[3]) : 2, 0, argc > 5 ? argv[5] : "zh", "", NULL, stop, heard, progress, ""};
+    pwe_run r = {f, n, argc > 3 ? atoi(argv[3]) : 2, 0, 0, argc > 5 ? argv[5] : "zh", "", NULL, stop, heard, progress, ""};
     int rc = pwe_job_run(j, &r);
     printf("abi %d cpu %s gpu %d rc %d language %s opened %.2f s ran %.2f s\n", pwe_abi(), pwe_cpu(), pwe_model_on_gpu(x), rc, r.found, b - a, now() - b);
     pwe_job_close(j);

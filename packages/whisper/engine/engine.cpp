@@ -10,7 +10,11 @@
 #include "ggml-backend.h"
 #include "whisper.h"
 
-extern "C" const char *pw_cpu_name(void);
+extern "C" {
+const char *pw_cpu_name(void);
+// For pion_whisper_share.h, which ggml asks in the thread that calls it. Not `thread_local`: on Apple's systems C cannot see that.
+__thread int pw_processors = 0;
+}
 
 struct pwe_model {
     whisper_context *c;
@@ -143,6 +147,7 @@ int32_t pwe_job_run(pwe_job *j, pwe_run *r) {
         }
         whisper_full_params p = whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH);
         p.n_threads = r->threads;
+        pw_processors = r->processors;
         p.translate = r->translate != 0;
         p.print_progress = p.print_realtime = p.print_special = p.print_timestamps = false;
         p.language = !whisper_is_multilingual(j->m->c) ? "en" : r->language[0] != '\0' ? r->language : "auto";

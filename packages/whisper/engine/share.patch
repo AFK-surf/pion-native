@@ -1,0 +1,45 @@
+Gives each piece of ggml's work its share of the processors, see native/pion_whisper_share.h. Goes on top of wait.patch,
+made for whisper.cpp 1.9.6 like it.
+
+The second file: for a single token ggml cuts the sound into as many parts as there are threads and adds up what comes
+of each, so another number of threads would give slightly other numbers, and in the end maybe another word. Without that
+it shares out the heads, as it does for more tokens: the numbers are the same with any number of threads.
+
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -487,6 +487,7 @@
+ #endif
+ 
+ #include "pion_whisper_wait.h"
++#include "pion_whisper_share.h"
+ 
+ // Threadpool def
+ struct ggml_threadpool {
+@@ -3376,7 +3377,7 @@
+     GGML_ASSERT(cplan->n_threads > 0);
+     GGML_ASSERT(cplan->work_size == 0 || cplan->work_data != NULL);
+ 
+-    int n_threads                               = cplan->n_threads;
++    int n_threads                               = pw_share_take(cplan->n_threads, pw_processors);
+     struct ggml_threadpool * threadpool = cplan->threadpool;
+ 
+     bool disposable_threadpool = false;
+@@ -3442,6 +3443,7 @@
+     if (disposable_threadpool) {
+         ggml_threadpool_free(threadpool);
+     }
++    pw_share_give();
+ 
+     return ret;
+ }
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9365,7 +9365,7 @@
+     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
+ 
+     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
+-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
++    const bool use_split_kv_path = false && !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+ 
+     if (use_split_kv_path) {
+         const int64_t chunk_size = (nek1 + nth - 1) / nth;

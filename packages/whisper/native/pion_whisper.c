@@ -161,7 +161,7 @@ typedef struct {
     model_t *model;
     pw_thread_t thread;
     int synced; // how many of lock, room, news and work there are
-    int32_t threads, flags;
+    int32_t threads, processors, flags;
     char language[16];
     char *prompt;
 
@@ -652,6 +652,7 @@ static void job_main(job_t *j) {
         j->run = (pwe_run){.pcm = j->pcm,
                      .samples = (int32_t)j->n,
                      .threads = j->threads,
+                     .processors = j->processors,
                      .translate = (j->flags & PION_WHISPER_TRANSLATE) != 0,
                      .language = j->language,
                      .prompt = j->prompt,
@@ -723,8 +724,8 @@ static void join_thread(job_t *j) { pthread_join(j->thread, NULL); }
 // Jobs, as the program sees them
 // ---------------------------------------------------------------------------------------------
 
-// Half of them, since two that share a core are hardly faster than one, and at most 4: each further one gains less.
-int32_t pion_whisper_default_threads(void) {
+// Those the program may use, at least 1.
+static int32_t processors(void) {
     int n = 0;
 #if defined(_WIN32)
     SYSTEM_INFO i;
@@ -739,6 +740,12 @@ int32_t pion_whisper_default_threads(void) {
 #endif
     n = n > 0 ? n : (int)sysconf(_SC_NPROCESSORS_ONLN);
 #endif
+    return n > 0 ? n : 1;
+}
+
+// Half of them, since two that share a core are hardly faster than one, and at most 4: each further one gains less.
+int32_t pion_whisper_default_threads(void) {
+    const int32_t n = processors();
     return n >= 8 ? 4 : n >= 4 ? n / 2 : 1;
 }
 
@@ -814,6 +821,7 @@ int64_t pion_whisper_job_open(int64_t model, const char *language, int64_t langu
     }
     count_live(1);
     j->threads = threads > 0 ? threads : pion_whisper_default_threads();
+    j->processors = threads > 0 ? 0 : processors(); // who names a number gets it
     j->flags = flags;
     rc = job_fill(j, s->p, language, language_len, prompt, prompt_len);
     unpin(s);

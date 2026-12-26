@@ -35,6 +35,7 @@ typedef struct {
 } pion_aio_done;
 
 int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores);
+int32_t pion_aio_why_not(int32_t backend, void *out, int32_t cap); /* how long the reason is; 0: it can be opened */
 int32_t pion_aio_backend(int64_t io);
 int32_t pion_aio_reason(int64_t io, void *out, int32_t cap);
 int32_t pion_aio_shutdown(int64_t io);
@@ -162,6 +163,7 @@ void pion_aio_test_full(int32_t full);
 void pion_aio_test_skip_slots(int32_t to); /* no new handle gets a slot below `to` */
 int32_t pion_aio_test_parked(int64_t io);
 void pion_aio_test_on_full(void (*f)(void));
+int32_t pion_aio_test_asked(void); /* Windows: so many questions of this thread's tasks the system still has */
 const char *pion_aio_test_why(void);
 int64_t pion_aio_test_copied(void); /* how many direct calls went through a buffer of the library's */
 int64_t pion_aio_test_pool_ops(void); /* how many operations batches gave to threads */

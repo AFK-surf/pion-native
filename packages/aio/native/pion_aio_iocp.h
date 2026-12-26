@@ -91,6 +91,9 @@ static int wake_fd_of(task *t) {
 }
 /* Nothing but time, a cancel or the end of the Io ends this. */
 static int32_t rest(io_t *io, task *t, int64_t deadline) {
+#ifdef FIBERS
+  if (t_sched && deadline) return fiber_wait_fd(-1, 0, NULL, io, t, deadline);
+#endif
   int fd = t ? wake_fd_of(t) : -1;
   if (t && fd < 0) return fd;
   for (;;) {
@@ -105,7 +108,7 @@ static int32_t rest(io_t *io, task *t, int64_t deadline) {
 
 /* When one receive on a socket is canceled, Windows aborts all the others that wait there. Whoever asked for nothing
  * starts again. */
-#define AGAIN (-6002)
+#define ANEW (-6002)
 
 /* One overlapped operation of a direct call. The lowest bit of its event keeps it out of the completion port. */
 typedef struct { OVERLAPPED ov; HANDLE ended; } single;
@@ -161,7 +164,7 @@ static int32_t single_end(single *o, int ok, slot *s, task *t, int64_t deadline)
   if (!e) return (int32_t)n;
   if (why) return why;
   if (net && is_closing(s)) return CLOSED;
-  return net && waited && e == ERROR_OPERATION_ABORTED ? (n ? (int32_t)n : AGAIN) : win_error(e);
+  return net && waited && e == ERROR_OPERATION_ABORTED ? (n ? (int32_t)n : ANEW) : win_error(e);
 }
 
 /* Errors of an accept that belong to one client, not to the listener. ENOTCONN: it left before `accepted`. */
@@ -247,6 +250,10 @@ static int64_t do_accept(slot *s, task *t, int64_t deadline) {
   slot *si = pin(owner, K_IO);
   if (!si) return CLOSED;
   int64_t r = 0;
+#ifdef FIBERS
+  int mine = 0; /* see `accept_next` in `pion_aio.c` */
+  if (t_sched) door_open();
+#endif
   while (!r) {
     if (take_cancel(t)) { r = CANCELED; break; }
     if (table_full()) { r = is_closing(s) ? CLOSED : -ENFILE; break; }
@@ -262,6 +269,17 @@ static int64_t do_accept(slot *s, task *t, int64_t deadline) {
     if (!e) { /* what comes from `accept` may be inherited by a child process; AcceptEx's may not */
       SetHandleInformation((HANDLE)got, HANDLE_FLAG_INHERIT, 0);
       e = sock_setup(si->p, got);
+#ifdef FIBERS
+    } else if (e == -EAGAIN && deadline != 0 && t_sched) {
+      if (!mine) {
+        r = turn_wait(s, t, deadline);
+        mine = !r;
+        continue; /* somebody may have come meanwhile */
+      }
+      PASSED();
+      r = fiber_wait_fd(s->fd, POLLIN, s, NULL, t, deadline);
+      continue;
+#endif
     } else if (e == -EAGAIN && deadline != 0) {
       uint8_t room[2 * ACCEPT_ROOM];
       single o;
@@ -278,9 +296,13 @@ static int64_t do_accept(slot *s, task *t, int64_t deadline) {
     if (!e) r = conn_new(owner, fd);
     else {
       if (fd >= 0) sock_close(fd);
-      if (e != AGAIN && !client_gone(e)) r = e;
+      if (e != ANEW && !client_gone(e)) r = e;
     }
   }
+#ifdef FIBERS
+  if (mine) turn_over(s);
+  if (t_sched) door_shut();
+#endif
   unpin(si);
   return r;
 }
@@ -294,9 +316,13 @@ static int32_t until_readable(slot *s, task *t) {
   single o;
   int32_t e = single_new(&o, 0);
   if (!e) e = single_end(&o, start_recv(s->fd, NULL, 0, &o.ov), s, t, FOREVER);
-  return e == AGAIN ? 0 : e;
+  return e == ANEW ? 0 : e;
 }
 static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline) {
+#ifdef FIBERS
+  if (t_sched && deadline) return fiber_recv(s, t, p, len, deadline);
+  if (t_sched) fiber_turn();
+#endif
   for (;;) {
     if (take_cancel(t)) return CANCELED;
     int n = recv(sock_of(s->fd), (char *)p, len, 0);
@@ -308,7 +334,7 @@ static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadli
     single o;
     e = single_new(&o, 0);
     if (!e) e = single_end(&o, start_recv(s->fd, p, len, &o.ov), s, t, deadline);
-    if (e != AGAIN) return e == 0 && is_closing(s) ? CLOSED : e;
+    if (e != ANEW) return e == 0 && is_closing(s) ? CLOSED : e;
   }
 }
 /* It rings once the peer has made room for one that was refused, when the connection broke or ends here, and now and then
@@ -333,6 +359,9 @@ static int room_bell(slot *s) {
 static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline, int32_t *done) {
   HANDLE on[2];
   int ready = 0;
+#ifdef FIBERS
+  if (t_sched) fiber_turn_amid();
+#endif
   for (*done = 0; *done < len;) {
     if (take_cancel(t)) return CANCELED;
     int32_t left = len - *done, n = send(sock_of(s->fd), (const char *)p + *done, left < SEND_PIECE ? left : SEND_PIECE, 0);
@@ -340,6 +369,12 @@ static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t 
     n = last_error();
     if (is_closing(s)) return CLOSED;
     if (n != -EAGAIN) return n;
+#ifdef FIBERS
+    if (t_sched && deadline) {
+      if ((n = fiber_wait_fd(s->fd, POLLOUT, s, NULL, t, deadline))) return n;
+      continue;
+    }
+#endif
     DWORD ms = ms_until(deadline), w = WAIT_OBJECT_0;
     if (!ms) return TIMED_OUT;
     if (ready) w = WaitForMultipleObjects(t ? 2 : 1, on, FALSE, ms);
@@ -355,6 +390,16 @@ static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t 
   }
   return 0;
 }
+#ifdef FIBERS
+static int32_t fiber_connect(slot *s, task *t, const struct sockaddr_storage *a, int len, int64_t deadline) {
+  int err = 0, n = sizeof err;
+  int32_t e = connect(sock_of(s->fd), (const struct sockaddr *)a, len) ? last_error() : 0;
+  if (e != -EAGAIN) return e;
+  if ((e = fiber_wait_fd(s->fd, POLLOUT, s, NULL, t, deadline))) return e;
+  if (getsockopt(sock_of(s->fd), SOL_SOCKET, SO_ERROR, (char *)&err, &n)) return last_error();
+  return err ? win_error((DWORD)err) : 0;
+}
+#endif
 static int64_t do_connect(int64_t io, task *t, const struct sockaddr_storage *a, int len, int64_t deadline) {
   if (take_cancel(t)) return CANCELED;
   slot *si = pin(io, K_IO);
@@ -366,43 +411,36 @@ static int64_t do_connect(int64_t io, task *t, const struct sockaddr_storage *a,
   int64_t h = slot_new(K_CONN, io, fd, NULL, 1);
   if (h < 0) { sock_close(fd); return h; }
   slot *s = slot_at(h);
+  s->ours = 1;
   single o;
   int32_t e = connect_ready(fd, a);
-  if (!e) e = single_new(&o, 0);
-  if (!e) e = single_end(&o, start_connect(fd, a, len, &o.ov), s, t, deadline);
-  if (!e) e = connected(fd);
+#ifdef FIBERS
+  if (!e && t_sched && deadline) e = fiber_connect(s, t, a, len, deadline);
+  else
+#endif
+  {
+    if (!e) e = single_new(&o, 0);
+    if (!e) e = single_end(&o, start_connect(fd, a, len, &o.ov), s, t, deadline);
+    if (!e) e = connected(fd);
+  }
   if (is_closing(s)) e = CLOSED;
-  if (e == AGAIN) e = -ECONNABORTED; /* nobody else waits on this socket */
+  if (e == ANEW) e = -ECONNABORTED; /* nobody else waits on this socket */
   if (e) close_handle(h);
   unpin(s);
   return e ? e : h;
 }
-static int32_t do_read(slot *s, uint8_t *p, int32_t len, int64_t at) {
-  int32_t done = 0;
-  while (done < len) {
+/* One call, or an error. */
+static int32_t file_now(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
+  HANDLE f = file_of(s->fd);
+  int32_t n;
+  if (kind == PION_AIO_SYNC) n = FlushFileBuffers(f) ? 0 : last_error();
+  else {
     single o;
-    int32_t n = single_new(&o, at + done);
-    if (!n) n = single_end(&o, ReadFile(file_of(s->fd), p + done, (DWORD)(len - done), NULL, &o.ov), s, NULL, FOREVER);
-    if (n < 0) return n;
-    done += n;
-    if (n == 0 || (s->direct && (n & 511))) break;
+    n = single_new(&o, at);
+    if (!n && kind == PION_AIO_READ) return single_end(&o, ReadFile(f, p, (DWORD)len, NULL, &o.ov), s, NULL, FOREVER);
+    if (!n) n = single_end(&o, WriteFile(f, p, (DWORD)len, NULL, &o.ov), s, NULL, FOREVER);
   }
-  return done;
-}
-static int32_t do_write(slot *s, const uint8_t *p, int32_t len, int64_t at) {
-  for (int32_t done = 0; done < len;) {
-    single o;
-    int32_t n = single_new(&o, at + done);
-    if (!n) n = single_end(&o, WriteFile(file_of(s->fd), p + done, (DWORD)(len - done), NULL, &o.ov), s, NULL, FOREVER);
-    if (n <= 0) return n == 0 ? -EIO : n == -EACCES ? -EBADF : n; /* opened for reading */
-    done += n;
-  }
-  return 0;
-}
-static int32_t do_sync(slot *s) {
-  if (FlushFileBuffers(file_of(s->fd))) return 0;
-  int32_t e = last_error();
-  return e == -EACCES ? -EBADF : e;
+  return n == -EACCES ? -EBADF : n; /* opened for reading */
 }
 
 /* ---- Listening, opening ---- */
@@ -441,7 +479,7 @@ static int open_path(io_t *io, const char *name, int write, int *direct) {
     return e;
   }
   /* First the mode: once on the port, a file that sends packets for what ended at once could not be used. */
-  if (*direct && io->mode == PION_AIO_IOCP && SetFileCompletionNotificationModes(f, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) &&
+  if (*direct && (io->mode == PION_AIO_IOCP || io->mode == PION_AIO_FIBERS) && SetFileCompletionNotificationModes(f, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) &&
       CreateIoCompletionPort(f, io->port, 0, 0))
     *direct = 2;
   return (int)(intptr_t)f;
@@ -526,7 +564,7 @@ static void port_ended(batch *b, int32_t i) {
 #ifdef PION_AIO_TESTING
   if (net && !e && atomic_exchange(&g_abort_next, 0)) e = ERROR_OPERATION_ABORTED;
 #endif
-  if (e == ERROR_OPERATION_ABORTED && net && o->s && !o->canceled && !is_closing(o->s)) { /* see AGAIN */
+  if (e == ERROR_OPERATION_ABORTED && net && o->s && !o->canceled && !is_closing(o->s)) { /* see ANEW */
     if (!n) {
       o->flying = 0;
       if (o->fd >= 0) sock_close(o->fd);
@@ -541,13 +579,15 @@ static void port_ended(batch *b, int32_t i) {
 }
 
 /* Until something ended for this batch, somebody woke it or `until`. One of the threads that wait looks at the port
- * for all of them, and tells each batch what ended for it; when it leaves, another one takes over. */
-static int32_t port_step(batch *b, task *t, int64_t until, int last) {
+ * for all of them, and tells each batch what ended for it; when it leaves, another one takes over. `came`: whether it
+ * ended for anything but the time. */
+static int32_t port_wait(batch *b, task *t, int64_t until, int last, int *came) {
   io_t *io = b->io;
   int32_t e = 0;
   mu_lock(&io->lock);
   if (t) t->waits_in = b;
-  for (int looked = 0; !b->over && !b->woken && !(t && atomic_load(&t->cancel) == 1) && (last || !atomic_load(&io->closing)); looked = 1) {
+  *came = 0;
+  for (int looked = 0; !(*came = b->over || b->woken || (t && atomic_load(&t->cancel) == 1) || (!last && atomic_load(&io->closing))); looked = 1) {
     DWORD ms = ms_until(until);
     if (ms > 5000) ms = 5000;
     if (!ms && looked) break;
@@ -584,4 +624,23 @@ static int32_t port_step(batch *b, task *t, int64_t until, int last) {
     if (x->sleeping) { cv_all(&x->cond); break; }
   mu_unlock(&io->lock);
   return e;
+}
+#ifdef FIBERS
+typedef struct { batch *b; task *t; int64_t until; int last; } port_job;
+static int32_t port_aside(void *v) {
+  const port_job *j = v;
+  int came;
+  return port_wait(j->b, j->t, j->until, j->last, &came);
+}
+#endif
+static int32_t port_step(batch *b, task *t, int64_t until, int last) {
+  int came;
+#ifdef FIBERS
+  if (t_sched) { /* whoever looks at the port sleeps there, and what it waits for may have to come from another task of
+                  * this thread. What was canceled (`last`) comes from the system, which needs none of them */
+    int32_t e = port_wait(b, t, 0, last, &came);
+    return e || came || !until ? e : fiber_aside_or(port_aside, &(port_job){b, t, until, last}, last ? 0 : PION_AIO_E_NO_CONCURRENCY);
+  }
+#endif
+  return port_wait(b, t, until, last, &came);
 }

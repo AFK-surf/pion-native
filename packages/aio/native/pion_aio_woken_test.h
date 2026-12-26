@@ -41,11 +41,11 @@ static void is_called(chan *to, chan *back) {
 }
 
 /* One that waited at the waker's own thread need not wait until the waker is done with what it computes, while another thread
- * has nothing to do, whatever the waker did (`LONG` to `KEPT`): it goes on for long after each wake, so another thread is
+ * has nothing to do, whatever the waker did (`GOES_ON` to `KEPT`): it goes on for long after each wake, so another thread is
  * called at once, and roused if it `dozes`; or for once, and then another one is called when it uses a channel again, or wakes
  * one more. The last one that it woke is taken out of its hand by whoever looks, and when nobody does, within 40 ms (`KEPT`):
  * the others must not need that, so what they took is only counted when they did without. */
-enum { LONG, BY_LOCK, ROUSES, AGAIN, ONE_MORE, KEPT, WAYS };
+enum { GOES_ON, BY_LOCK, ROUSES, AGAIN, ONE_MORE, KEPT, WAYS };
 #define GOT_ROBBED (INT64_MAX - 1) /* such a round tells nothing, nor does one that did not begin with both of them here */
 #define NOT_HERE INT64_MAX
 typedef struct { chan *to[2], *there, *back; lock m; int way, alone; int64_t took, at[2]; _Atomic int wait, ran; } waker;

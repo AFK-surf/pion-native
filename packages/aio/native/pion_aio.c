@@ -48,6 +48,14 @@
 #define UNSUPPORTED PION_AIO_E_UNSUPPORTED
 #define HANGS (-6001) /* fake: this operation does not end by itself */
 #define FOREVER INT64_MAX
+/* Tasks that are no threads. On Windows only where MinGW's linker, or one with its rules, made the program: MSVC's cannot
+ * lead what Pion itself waits with to this library (`pion_aio_waits.h`). */
+#if (defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)) && (defined(__x86_64__) || defined(__aarch64__))
+#define FIBERS 1
+#elif defined(_WIN32) && defined(__MINGW32__) && defined(__x86_64__)
+#define FIBERS 1
+#include "pion_aio_win_fibers.h"
+#endif
 
 #ifndef _WIN32
 typedef pthread_mutex_t mu;
@@ -85,7 +93,11 @@ enum { K_IO = 1, K_TASK, K_LISTENER, K_CONN, K_FILE, K_BATCH, K_UDP };
 #if defined(__APPLE__) || defined(_WIN32)
 #define HAS_BELLS
 #endif
+#if defined(_WIN32) && defined(FIBERS)
+#define SLOT_SIZE 128 /* the second line is for tasks that wait there */
+#else
 #define SLOT_SIZE 64 /* a line of the cache (one of Apple's holds two slots): a call finds there all that it asks of a connection */
+#endif
 typedef struct {
   _Alignas(SLOT_SIZE) _Atomic uint64_t state;
   _Atomic int64_t owner; /* handle of the Io it belongs to */
@@ -103,8 +115,13 @@ typedef struct {
    * `shutdown` wakes nobody who waits there. Windows: of a connection, see `room_bell`. */
   _Atomic int32_t bell;
 #endif
+#if defined(_WIN32) && defined(FIBERS)
+  _Alignas(64) mu mu;  /* of the next. A leaf */
+  struct asked *asks;  /* what tasks have asked about this socket, for its close: see `asks_end` */
+  int32_t mute;        /* this side sends no more: nobody waits until it can */
+#endif
 } slot;
-_Static_assert(sizeof(slot) == SLOT_SIZE, "one line for each");
+_Static_assert(sizeof(slot) == SLOT_SIZE, "whole lines for each");
 static slot g_first[CHUNK];
 static slot *_Atomic g_slots[CHUNKS] = {g_first}; /* made when they are needed, never freed: a handle may outlive all else */
 static slot *slot_at(int64_t h) {
@@ -196,6 +213,9 @@ static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned p
     s->direct = s->six = s->over = s->asked = s->ours = 0;
     s->first = NULL;
     atomic_store(&s->line, 0);
+#if defined(_WIN32) && defined(FIBERS)
+    s->mute = 0;
+#endif
     if (is_thing(kind)) atomic_fetch_add(&io->has, 1);
 #ifdef HAS_BELLS
     atomic_store(&s->bell, -1);
@@ -357,16 +377,25 @@ struct task {
 #endif
   fiber *fib; /* fibers: what runs it */
 };
+/* `t_sched`: of a thread that is in a group of `PION_AIO_FIBERS`. */
+#if defined(_WIN32) && defined(FIBERS)
+typedef struct asked asked;
+#define t_task (*(task **)my_word(MY_TASK))
+#define t_group (*(group **)my_word(MY_GROUP))
+#define t_sched (*(sched **)my_word(MY_SCHED))
+#else
 static _Thread_local task *t_task;
 static _Thread_local group *t_group;
+#ifdef FIBERS
+static _Thread_local sched *t_sched;
+#endif
+#endif
 static _Thread_local group *t_holds; /* of a task's thread: the group that waits until its closure is gone too */
-#if (defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)) && (defined(__x86_64__) || defined(__aarch64__))
-#define FIBERS 1
-static _Thread_local sched *t_sched; /* of a thread that is in a group of `PION_AIO_FIBERS` */
+#ifdef FIBERS
 static void fiber_tell(task *t);
 static int32_t fiber_wait_fd(int fd, short events, slot *s, io_t *io, task *t, int64_t deadline);
 static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline);
-#ifndef __APPLE__
+#ifdef __linux__
 static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline, int32_t *done);
 #endif
 static int32_t fiber_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at);
@@ -374,7 +403,7 @@ static void fiber_turn(void);
 static void door_open(void), door_shut(void);
 static void fiber_turn_amid(void);
 static int in_crowd(void);
-static int waits_linked(void);
+static const char *waits_lack(void);
 static int32_t turn_wait(slot *s, task *t, int64_t deadline);
 static void turn_over(slot *s);
 static _Atomic int32_t g_fiber_ios; /* so many Ios have such tasks */
@@ -385,8 +414,9 @@ static void rings_back(int room);
 static int rings_give_way(int err);
 #endif
 #ifdef PION_AIO_TESTING
-/* 0: a task is about to go on the list of a wait, 1: about to stop; 2: somebody is about to cancel one. What others do right
- * then is what the tests are after. */
+/* 0: a task is about to go on the list of a wait, 1: about to stop; 2: somebody is about to cancel one; 12: the system has
+ * been asked, and the task is about to stop; 13: it answered, and the task has not gone on yet. What others do right then is
+ * what the tests are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
 void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }
@@ -398,7 +428,12 @@ static void gap(int32_t at) {
 #define gap(at) ((void)0)
 #endif
 static void fiber_rest(void);
+#ifdef _WIN32
+static int32_t fiber_aside(int32_t (*f)(void *), void *with), fiber_aside_or(int32_t (*f)(void *), void *with, int32_t or_else);
+static void asks_end(slot *s, int mute);
+#else
 static int32_t fiber_until(int fd, int64_t deadline);
+#endif
 struct addrinfo;
 static int fiber_lookup(const char *name, const char *service, const struct addrinfo *hints, struct addrinfo **out);
 #endif
@@ -640,19 +675,23 @@ static int32_t client_came(void) { return 0; }
 /* ---- Direct calls ----
  * Try first, wait only when the kernel has nothing: with one operation under way there is nothing to gain from
  * io_uring. The task is given, since a pool thread works for an operation of a batch, not for a task. */
-static int32_t backend_refuses(int32_t mode) {
-  if (mode < PION_AIO_AUTO || mode > PION_AIO_FIBERS || mode == PION_AIO_FAKE) return INVALID;
-#ifdef FIBERS
-  if (mode == PION_AIO_FIBERS && !waits_linked()) return UNSUPPORTED;
-#else
-  if (mode == PION_AIO_FIBERS) return UNSUPPORTED;
-#endif
+static int is_backend(int32_t mode) { return mode >= PION_AIO_AUTO && mode <= PION_AIO_FIBERS && mode != PION_AIO_FAKE; }
+/* Why this program cannot have it, whatever the system says when it is asked. "": nothing. */
+static const char *backend_lacks(int32_t mode) {
 #if defined(_WIN32)
-  return mode == PION_AIO_URING || mode == PION_AIO_EPOLL || mode == PION_AIO_KQUEUE ? UNSUPPORTED : 0;
+  if (mode == PION_AIO_URING || mode == PION_AIO_EPOLL || mode == PION_AIO_KQUEUE) return "it belongs to another system";
 #elif defined(__APPLE__)
-  return mode == PION_AIO_URING || mode == PION_AIO_EPOLL || mode == PION_AIO_IOCP ? UNSUPPORTED : 0;
+  if (mode == PION_AIO_URING || mode == PION_AIO_EPOLL || mode == PION_AIO_IOCP) return "it belongs to another system";
 #else
-  return mode == PION_AIO_IOCP || mode == PION_AIO_KQUEUE ? UNSUPPORTED : 0;
+  if (mode == PION_AIO_IOCP || mode == PION_AIO_KQUEUE) return "it belongs to another system";
+#endif
+  if (mode != PION_AIO_FIBERS) return "";
+#ifdef FIBERS
+  return waits_lack();
+#elif defined(_MSC_VER)
+  return "linked as MSVC does it, a program cannot lead what Pion itself waits with to this library yet: build it with MinGW";
+#else
+  return "there are none for this processor or system yet";
 #endif
 }
 
@@ -823,7 +862,7 @@ static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadli
 /* `done`: how much went, whatever became of the rest. */
 static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline, int32_t *done) {
 #ifdef FIBERS
-#ifndef __APPLE__
+#ifdef __linux__
   if (t_sched && deadline) return fiber_send(s, t, p, len, deadline, done);
 #endif
   if (t_sched) fiber_turn_amid();
@@ -883,37 +922,6 @@ static int32_t file_now(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t 
 #endif
   n = kind == PION_AIO_READ ? pread(s->fd, p, (size_t)len, at) : kind == PION_AIO_WRITE ? pwrite(s->fd, p, (size_t)len, at) : fsync(s->fd);
   return n < 0 ? -errno : (int32_t)n;
-}
-static int32_t file_step(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
-#ifdef FIBERS
-  if (t_sched) return fiber_file(kind, s, p, len, at);
-#endif
-  return file_now(kind, s, p, len, at);
-}
-static int32_t do_read(slot *s, uint8_t *p, int32_t len, int64_t at) {
-  int32_t done = 0;
-  while (done < len) {
-    int32_t n = file_step(PION_AIO_READ, s, p + done, len - done, at + done);
-    if (n == -EINTR) continue;
-    if (n < 0) return n;
-    done += n;
-    if (n == 0 || (s->direct && (n & 511))) break;
-  }
-  return done;
-}
-static int32_t do_write(slot *s, const uint8_t *p, int32_t len, int64_t at) {
-  for (int32_t done = 0; done < len;) {
-    int32_t n = file_step(PION_AIO_WRITE, s, (uint8_t *)(uintptr_t)(p + done), len - done, at + done);
-    if (n == -EINTR) continue;
-    if (n <= 0) return n < 0 ? n : -EIO;
-    done += n;
-  }
-  return 0;
-}
-static int32_t do_sync(slot *s) {
-  int32_t n;
-  do n = file_step(PION_AIO_SYNC, s, NULL, 0, 0); while (n == -EINTR);
-  return n < 0 ? n : 0;
 }
 
 /* ---- Listening, opening ---- */
@@ -1143,6 +1151,8 @@ struct batch {
   int32_t woken, sleeping;
 #else
   pthread_t thread;
+#endif
+#ifdef FIBERS
   struct fiber *keeps; /* the task that made it stays at its thread while the batch is open */
 #endif
   /* `nops` buffers, and `nops` operations without one: so whoever holds a buffer can always start something with it. */
@@ -1212,7 +1222,7 @@ static int side_of(int32_t kind) { return kind == PION_AIO_SEND ? 1 : kind == PI
  * would take one client a turn. Epoll and kqueue go through the chain when one comes; a thread holds one accept. */
 static int chain_of(const batch *b, int32_t kind) {
 #ifdef _WIN32
-  int all = b->io->mode == PION_AIO_IOCP || b->io->mode == PION_AIO_SINGLE; /* both have the port */
+  int all = b->io->port != NULL;
 #else
   int all = on_ring(b->io);
 #endif
@@ -1423,6 +1433,39 @@ static _Atomic int32_t g_lost_port, g_abort_next;
 #ifdef _WIN32
 #include "pion_aio_iocp.h"
 #endif
+
+/* ---- Files ---- */
+static int32_t file_step(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
+#ifdef FIBERS
+  if (t_sched) return fiber_file(kind, s, p, len, at);
+#endif
+  return file_now(kind, s, p, len, at);
+}
+static int32_t do_read(slot *s, uint8_t *p, int32_t len, int64_t at) {
+  int32_t done = 0;
+  while (done < len) {
+    int32_t n = file_step(PION_AIO_READ, s, p + done, len - done, at + done);
+    if (n == -EINTR) continue;
+    if (n < 0) return n;
+    done += n;
+    if (n == 0 || (s->direct && (n & 511))) break;
+  }
+  return done;
+}
+static int32_t do_write(slot *s, const uint8_t *p, int32_t len, int64_t at) {
+  for (int32_t done = 0; done < len;) {
+    int32_t n = file_step(PION_AIO_WRITE, s, (uint8_t *)(uintptr_t)(p + done), len - done, at + done);
+    if (n == -EINTR) continue;
+    if (n <= 0) return n < 0 ? n : -EIO;
+    done += n;
+  }
+  return 0;
+}
+static int32_t do_sync(slot *s) {
+  int32_t n;
+  do n = file_step(PION_AIO_SYNC, s, NULL, 0, 0); while (n == -EINTR);
+  return n < 0 ? n : 0;
+}
 
 /* ---- The thread pool: files of an epoll or IOCP batch, everything of a threads batch ---- */
 static int32_t send_part(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline);
@@ -2466,10 +2509,15 @@ static void destroy(slot *s) {
 }
 
 #ifdef FIBERS
+#ifdef _WIN32
+#define pause_us(us) Sleep(((DWORD)(us) + 999) / 1000)
+#else
+#define pause_us(us) usleep((useconds_t)(us))
+#endif
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_post_gap; /* so many us pass between a wake on the list and its signal */
 void pion_aio_test_post_gap(int32_t us) { atomic_store(&g_post_gap, us); }
-#define POST_GAP() (atomic_load(&g_post_gap) ? (void)usleep((useconds_t)atomic_load(&g_post_gap)) : (void)0)
+#define POST_GAP() (atomic_load(&g_post_gap) ? (void)pause_us(atomic_load(&g_post_gap)) : (void)0)
 #else
 #define POST_GAP() ((void)0)
 #endif
@@ -2564,7 +2612,7 @@ static int64_t io_new(int32_t mode, int32_t tasks, int32_t cores, const char *re
   cv_init(&io->cond);
   cv_init(&io->work);
 #ifdef _WIN32
-  if ((mode == PION_AIO_IOCP || mode == PION_AIO_SINGLE) && !(io->port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0))) {
+  if ((mode == PION_AIO_IOCP || mode == PION_AIO_SINGLE || mode == PION_AIO_FIBERS) && !(io->port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0))) {
     int32_t e = last_error();
     io->order = NULL;
     io_unref(io);
@@ -2583,8 +2631,9 @@ static int64_t io_new(int32_t mode, int32_t tasks, int32_t cores, const char *re
 int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
   /* A task needs a handle. Slot zero and one for the Io itself are already spoken for. */
   if (tasks < 1 || tasks > SLOTS - 2 || cores < 0 || cores > 1024) return INVALID;
-  int32_t e = backend_refuses(backend);
-  if (e) return e;
+  if (!is_backend(backend)) return INVALID;
+  if (*backend_lacks(backend)) return UNSUPPORTED;
+  int32_t e;
   char why[96] = "";
 #ifdef __linux__
   if (backend == PION_AIO_AUTO || backend == PION_AIO_URING || backend == PION_AIO_FIBERS) {
@@ -2600,10 +2649,25 @@ int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
   if (backend == PION_AIO_AUTO) backend = PION_AIO_KQUEUE;
 #endif
 #endif
-#ifdef FIBERS
+/* On Windows all tasks stay on the thread of their group so far. So no thread has `seats` there, and what only such a one
+ * reaches is compiled but never run. */
+#if defined(FIBERS) && !defined(_WIN32)
   cores = backend != PION_AIO_FIBERS ? 1 : cores ? cores : usable_cores();
+#else
+  cores = 1;
 #endif
   return io_new(backend, tasks, cores, why, NULL, 0);
+}
+int32_t pion_aio_why_not(int32_t backend, void *out, int32_t cap) {
+  const char *says = is_backend(backend) ? backend_lacks(backend) : "it cannot be opened by its name";
+#ifdef __linux__
+  char why[96] = "";
+  if (!*says && (backend == PION_AIO_URING || backend == PION_AIO_FIBERS) && uring_tried(why, sizeof why) < 0) says = why;
+#endif
+  int32_t n = (int32_t)strlen(says);
+  if (n > cap) n = cap < 0 ? 0 : cap;
+  memcpy(out, says, (size_t)n);
+  return n;
 }
 int32_t pion_aio_backend(int64_t h) {
   slot *s = pin(h, K_IO);
@@ -2657,7 +2721,12 @@ static void close_handle(int64_t h) {
 #endif
 #else
   /* Who starts something after this sees the close itself. */
-  if ((k == K_CONN || k == K_LISTENER || k == K_UDP) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) CancelIoEx((HANDLE)sock_of(s->fd), NULL);
+  if ((k == K_CONN || k == K_LISTENER || k == K_UDP) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) {
+    CancelIoEx((HANDLE)sock_of(s->fd), NULL);
+#ifdef FIBERS
+    asks_end(s, 0);
+#endif
+  }
   if (k == K_CONN) poke(atomic_load(&s->bell));
 #endif
   unpin(s);

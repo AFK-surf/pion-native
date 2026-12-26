@@ -4,10 +4,16 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #endif
+#ifdef _WIN32
+#include <psapi.h>
+#include <tlhelp32.h>
+#define poll WSAPoll
+#else
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
+#endif
 #include "pion_aio_sanitize.h"
 #if defined(__SANITIZE_ADDRESS__)
 #include <sanitizer/asan_interface.h>
@@ -314,6 +320,60 @@ static void test_fiber_batches(int64_t io) {
   CHECK(best < 5000);
   pion_aio_batch_close(b);
   for (int i = 0; i < 10; i++) { IS(j[i].got, 5); hang_up(raw[i]); pion_aio_close(io, j[i].a); }
+  pion_aio_close(io, l);
+}
+/* What a batch waits for may have to come from another task of its thread, so it never holds that one up: where it takes a
+ * thread to wait (Windows) and none is left, it is refused. Only its close waits there itself. */
+int32_t pion_aio_test_asides(void);
+int32_t pion_aio_test_hands(int32_t ms, int32_t *made);
+static _Atomic int g_may_say;
+static void says_later(fjob *j) {
+  while (!atomic_load(&g_may_say)) IS(pion_aio_sleep(j->io, 1), 0);
+  CHECK(put((int)j->a, "hello", 5) == 5);
+}
+static void no_hands(void) {
+  int32_t made;
+  IS(pion_aio_shutdown(pion_aio_open(PION_AIO_FIBERS, 10)), 0); /* with an Io go all that have nothing to do */
+  IS(pion_aio_test_hands(-1, &made), 0);
+}
+static void goes_outside(fjob *j);
+static void test_fiber_batch_alone(int64_t io) {
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), b = pion_aio_batch_open(io, 2, 64);
+  int raw;
+  fjob j = {.f = says_later, .io = io};
+  int64_t c = pair(io, l, &raw);
+  pion_aio_done d;
+  CHECK(pion_aio_batch_submit(b, PION_AIO_RECV, c, buf_of(b), 0, -1, 0, 0) > 0);
+  atomic_store(&g_may_say, 0);
+  j.a = raw;
+  no_hands();
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+#ifdef _WIN32
+  pion_aio_test_no_thread();
+  IS(pion_aio_batch_wait(b, &d, 1, 20000), PION_AIO_E_NO_CONCURRENCY);
+#else
+  int32_t asides = pion_aio_test_asides();
+#endif
+  atomic_store(&g_may_say, 1);
+  IS(pion_aio_batch_wait(b, &d, 1, 20000), 1); /* what it waits for was not given up meanwhile */
+  IS(d.res, 5);
+  pion_aio_batch_free(b, d.buf);
+  pion_aio_group_exit();
+#ifndef _WIN32
+  IS(pion_aio_test_asides(), asides); /* it takes none there */
+#endif
+  CHECK(pion_aio_batch_submit(b, PION_AIO_RECV, c, buf_of(b), 0, -1, 0, 0) > 0);
+  no_hands();
+  IS(pion_aio_group_enter(io), 0);
+  pion_aio_test_no_thread();
+  pion_aio_batch_close(b);
+  j = (fjob){.f = goes_outside, .io = io};
+  fgo(&j); /* if not the close, then this one is the one without a thread */
+  pion_aio_group_exit();
+  IS(j.got, 100);
+  hang_up(raw);
+  pion_aio_close(io, c);
   pion_aio_close(io, l);
 }
 static void idle_once(fjob *j) { j->got = pion_aio_sleep(j->io, 1); }
@@ -662,7 +722,10 @@ static void outside_rounds(void *p) {
   j->got += rounds_as((int)j->a);
 }
 static void forgets(fjob *j) {
+  volatile double one = 1.0, zero = 0.0, inf;
   j->got = !fesetround(FE_DOWNWARD) && rounds_as(FE_DOWNWARD);
+  inf = one / zero; /* some `fesetround` take the flags away */
+  j->got &= inf > one;
   if (j->a) j->got &= !pion_aio_sleep(j->io, 1) && rounds_as(FE_UPWARD);
 }
 static void after_forgetful(fjob *j) {
@@ -940,6 +1003,7 @@ static void by_net(fjob *j) {
   IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
   has_come(0);
 }
+#ifndef _WIN32 /* there another thread waits for it, and nobody knows when that one gets its turn */
 static void by_batch(fjob *j) { /* a ring of its own, for which the thread waits in the other one */
   int64_t b = pion_aio_batch_open(j->io, 4, 64);
   pion_aio_done d;
@@ -948,6 +1012,9 @@ static void by_batch(fjob *j) { /* a ring of its own, for which the thread waits
   has_come(1);
   pion_aio_batch_close(b);
 }
+#else
+#define by_batch NULL
+#endif
 static void by_thread(fjob *j) {
   int64_t v;
   IS(__wrap_pion_chan_recv(j->in, &v), 1);
@@ -990,7 +1057,9 @@ static void test_fiber_looked_for(int64_t io) {
   for (int i = 0; i < COMING; i++) c[i] = pair(io, l, &raw[i]);
   static const struct { const char *what; void (*f)(fjob *); int all, looks, limit, room; } ways[] = {
       {"from the net", by_net, 1, 1, 0, 0}, {"much from the net", by_net, COMING, 2, 0, 0},
+#ifndef _WIN32
       {"from the net in a batch", by_batch, 1, 2, 0, 0},
+#endif
       {"from a thread", by_thread, 1, 1, 0, 0}, {"a time", by_time, 1, 1, 3, 0}, {"a limit", by_limit, 1, 2, 30, 0},
       /* Two answers for each, and the kernel keeps for itself what has no place. */
       {"more limits than places", by_limit, COMING, 4 + 2 * COMING / FEW, 30, FEW}};
@@ -1098,10 +1167,16 @@ static int at_once(int64_t io, int64_t f, int n, int32_t slow, int32_t waited) {
 }
 static void test_fiber_files(int64_t io) {
   static char big[1 << 20];
+#ifdef _WIN32
+  char p[8], path[sizeof g_path + 8];
+  snprintf(path, sizeof path, "%s.small", g_path);
+  FILE *made = fopen(path, "w");
+  CHECK(made && !fclose(made));
+#else
   char p[8], path[] = "/var/tmp/aio-fiber-XXXXXX";
   int fd = mkstemp(path);
-  CHECK(fd >= 0);
-  close(fd);
+  CHECK(fd >= 0 && !close(fd));
+#endif
   int64_t f = pion_aio_open_file(io, path, (int32_t)strlen(path), 0, 1);
   CHECK(f > 0);
   IS(pion_aio_group_enter(io), 0);
@@ -1156,12 +1231,29 @@ static void test_fiber_same(int64_t io) {
   pion_aio_group_exit();
   pion_aio_close(io, l);
 }
-/* What comes for a wait that ended early keeps the thread awake once at most. */
+/* So long has this thread worked. On Windows `clock_gettime` tells it in steps of 15.6 ms; where the system counts the
+ * thread's cycles, they tell more. */
 static int64_t worked_us(void) {
+#ifdef _WIN32
+  static double in_us; /* so many cycles */
+  ULONG64 mine = 0;
+  if (QueryThreadCycleTime(GetCurrentThread(), &mine) && mine) {
+    if (in_us == 0) {
+      int64_t us = now_us();
+      uint64_t from = __builtin_ia32_rdtsc();
+      Sleep(20);
+      in_us = (double)(__builtin_ia32_rdtsc() - from) / (double)(now_us() - us);
+    }
+    return (int64_t)((double)mine / in_us);
+  }
+#endif
   struct timespec t;
   CHECK(!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t));
   return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
+/* A little work. By the clock on the wall, which goes on evenly everywhere. */
+static void works(int us) { for (int64_t until = now_us() + us; now_us() < until;) {} }
+/* What comes for a wait that ended early keeps the thread awake once at most. */
 static void test_fiber_left(int64_t io) {
   int raw;
   char x;
@@ -1308,7 +1400,7 @@ static int rush(fjob *j) {
   int64_t v;
   if (g_rush.kind == TALKS || (g_rush.kind == HALVES && !(j->nth & 2))) return __wrap_pion_chan_send(g_talk[j->nth ^ 1], 1) == 1 && __wrap_pion_chan_recv(g_talk[j->nth], &v) == 1;
   if (g_rush.kind == COMPUTES) {
-    for (int64_t until = g_rush.tick ? 0 : worked_us() + 2; until && worked_us() < until;) {}
+    if (!g_rush.tick) works(2);
     return !pion_aio_check(j->io);
   }
   IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
@@ -1436,25 +1528,37 @@ static void *reads_all(void *p) { /* the peers: all at once, from when everybody
   usleep(50000);
   for (int64_t left = (int64_t)g_own.n << 20; left;)
     for (int i = 0; i < g_own.conns; i++) {
-      ssize_t n = recv(g_own.raw[i], into, sizeof into, MSG_DONTWAIT);
+      int n = get(g_own.raw[i], into, sizeof into);
       if (n > 0) left -= n;
     }
   return NULL;
+}
+/* A file of `n` bytes for one test. Its name goes at once, or on Windows once it is closed (`remove`). */
+static int64_t own_file(int64_t io, char name[320], int n, int32_t how) {
+#ifdef _WIN32
+  snprintf(name, 320, "%s.own", g_path);
+  FILE *f = fopen(name, "wb");
+#else
+  strcpy(name, "/tmp/pion_aio_own_XXXXXX");
+  FILE *f = fdopen(mkstemp(name), "wb");
+#endif
+  CHECK(f);
+  for (int i = 0; i < n; i++) CHECK(putc('1' + i % 8, f) != EOF);
+  CHECK(!fclose(f));
+  int64_t h = pion_aio_open_file(io, name, (int32_t)strlen(name), 0, how);
+  CHECK(h > 0);
+#ifndef _WIN32
+  unlink(name);
+#endif
+  return h;
 }
 static void test_fiber_own_work(int64_t io, int kind, int n) {
   static fjob j[400];
   static int64_t to[400];
   fjob fed = {.f = is_fed, .io = io};
   int64_t f = 0, l = pion_aio_listen(io, "127.0.0.1", 9, 0);
-  char at[] = "/tmp/pion_aio_own_XXXXXX";
-  if (!kind) {
-    int fd = mkstemp(at);
-    CHECK(fd >= 0);
-    for (int i = 0; i < 100; i++) IS(write(fd, "12345678", 8), 8);
-    close(fd);
-    CHECK((f = pion_aio_open_file(io, at, (int32_t)strlen(at), 0, 1)) > 0);
-    unlink(at);
-  }
+  char at[320];
+  if (!kind) f = own_file(io, at, 800, 1);
   g_own.kind = kind;
   g_own.n = n;
 #ifdef __APPLE__ /* where nobody reads a connection holds half a megabyte there, and a Mac in the CI has 96 for everybody: then `send` says ENOBUFS */
@@ -1464,7 +1568,8 @@ static void test_fiber_own_work(int64_t io, int kind, int n) {
 #endif
   for (int i = 0, few = 1 << 16; i < g_own.conns; i++) {
     to[i] = pair(io, l, &g_own.raw[i]);
-    IS(setsockopt(pion_aio_test_fd(to[i]), SOL_SOCKET, SO_SNDBUF, &few, sizeof few), 0); /* so that no `send` fits */
+    no_wait(g_own.raw[i]);
+    IS(setsockopt(pion_aio_test_fd(to[i]), SOL_SOCKET, SO_SNDBUF, (void *)&few, sizeof few), 0); /* so that no `send` fits */
   }
   for (int i = 0; i < n; i++) j[i] = (fjob){.f = own_work, .io = io, .a = kind ? to[i % g_own.conns] : f, .nth = i};
   g_own.until = now_us() + 100000;
@@ -1481,6 +1586,9 @@ static void test_fiber_own_work(int64_t io, int kind, int n) {
   for (int i = 0; i < n; i++) CHECK(j[i].got > 0);
   for (int i = 0; i < g_own.conns; i++) { pion_aio_close(io, to[i]); hang_up(g_own.raw[i]); }
   if (!kind) pion_aio_close(io, f);
+#ifdef _WIN32
+  if (!kind) CHECK(!remove(at));
+#endif
   pion_aio_close(io, l);
 }
 /* Among 300 that compute and one that is told of something one starts many more, and after every `AHEAD` lets them go first. They
@@ -1509,7 +1617,7 @@ static void starts_all(fjob *j) {
 }
 static void computes_till_then(fjob *j) {
   while (!atomic_load(&g_births.over)) {
-    for (int64_t until = worked_us() + 2; worked_us() < until;) {}
+    works(2);
     IS(pion_aio_check(j->io), 0);
   }
 }
@@ -1609,12 +1717,8 @@ static void test_fiber_amid(int64_t io) {
   static char much[20000];
   static fjob j[CROWDED + 1];
   static int raw[CROWDED];
-  char at[] = "/tmp/pion_aio_amid_XXXXXX";
-  int fd = mkstemp(at);
-  CHECK(fd >= 0 && write(fd, much, 8 * PIECES) == 8 * PIECES);
-  close(fd);
-  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), f = pion_aio_open_file(io, at, (int32_t)strlen(at), 0, 0);
-  unlink(at);
+  char at[320];
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), f = own_file(io, at, 8 * PIECES, 0);
   int64_t mine = pion_aio_connect(io, "127.0.0.1", 9, pion_aio_port(io, l), 5000), peer = pion_aio_accept(io, l, 5000);
   int64_t to[4], from = pion_aio_udp_open(io, "127.0.0.1", 9, 0), nobody = udp_at(io, "127.0.0.1", to); /* who never looks */
   CHECK(f > 0 && mine > 0 && peer > 0 && from > 0 && nobody > 0);
@@ -1636,6 +1740,9 @@ static void test_fiber_amid(int64_t io) {
   }
   for (int i = 0; i < CROWDED; i++) { pion_aio_close(io, j[i].a); hang_up(raw[i]); }
   for (int i = 0; i < 5; i++) pion_aio_close(io, (int64_t[]){mine, peer, f, from, nobody}[i]);
+#ifdef _WIN32
+  CHECK(!remove(at));
+#endif
   pion_aio_close(io, l);
 }
 /* Four that go on among 300 that all wait: few can go on, however many there are. So there is no crew, and the kernel is not asked
@@ -1763,18 +1870,283 @@ static void test_fiber_told(int64_t io) {
   }
 }
 #endif
-static int64_t memory_pages(void) {
-#ifdef __APPLE__
+/* ---- What goes along when a thread turns to another task ----
+ * All that a call leaves as it was: the registers that the system's rules name, both floating-point controls, and on Windows
+ * what the thread's own block says of the stack, by which the system makes more of it and finds its way for exceptions. */
+#ifdef __x86_64__
+typedef struct { uint64_t whole[8]; _Alignas(16) uint8_t wide[10][16]; } regs;
+/* Puts `r[0]` into the registers, calls `f(v)`, and writes down in `r[1]` what is in them then. */
+static __attribute__((noinline)) void call_with(regs *r, void (*f)(void *), void *v) {
+  void *with[3] = {r, (void *)(uintptr_t)f, v}, *at = with;
+  __asm__ volatile(
+      "movq %%rsp, %%rax\n\tleaq -512(%%rsp), %%rsp\n\tandq $-64, %%rsp\n\t"
+      "movq %%rax, 64(%%rsp)\n\tmovq %%rbp, 72(%%rsp)\n\t"
+      "movq 0(%%rdx), %%rax\n\tmovq %%rax, 80(%%rsp)\n\tmovq 8(%%rdx), %%r10\n\t"
+#ifdef _WIN32
+      "movq 16(%%rdx), %%rcx\n\tmovq 48(%%rax), %%rdi\n\tmovq 56(%%rax), %%rsi\n\t"
+      "movups 64(%%rax), %%xmm6\n\tmovups 80(%%rax), %%xmm7\n\tmovups 96(%%rax), %%xmm8\n\tmovups 112(%%rax), %%xmm9\n\t"
+      "movups 128(%%rax), %%xmm10\n\tmovups 144(%%rax), %%xmm11\n\tmovups 160(%%rax), %%xmm12\n\tmovups 176(%%rax), %%xmm13\n\t"
+      "movups 192(%%rax), %%xmm14\n\tmovups 208(%%rax), %%xmm15\n\t"
+#else
+      "movq 16(%%rdx), %%rdi\n\t"
+#endif
+      "movq 0(%%rax), %%rbx\n\tmovq 8(%%rax), %%rbp\n\tmovq 16(%%rax), %%r12\n\tmovq 24(%%rax), %%r13\n\t"
+      "movq 32(%%rax), %%r14\n\tmovq 40(%%rax), %%r15\n\t"
+      "callq *%%r10\n\t"
+      "movq 80(%%rsp), %%rax\n\tleaq 224(%%rax), %%rax\n\t"
+      "movq %%rbx, 0(%%rax)\n\tmovq %%rbp, 8(%%rax)\n\tmovq %%r12, 16(%%rax)\n\tmovq %%r13, 24(%%rax)\n\t"
+      "movq %%r14, 32(%%rax)\n\tmovq %%r15, 40(%%rax)\n\t"
+#ifdef _WIN32
+      "movq %%rdi, 48(%%rax)\n\tmovq %%rsi, 56(%%rax)\n\t"
+      "movups %%xmm6, 64(%%rax)\n\tmovups %%xmm7, 80(%%rax)\n\tmovups %%xmm8, 96(%%rax)\n\tmovups %%xmm9, 112(%%rax)\n\t"
+      "movups %%xmm10, 128(%%rax)\n\tmovups %%xmm11, 144(%%rax)\n\tmovups %%xmm12, 160(%%rax)\n\tmovups %%xmm13, 176(%%rax)\n\t"
+      "movups %%xmm14, 192(%%rax)\n\tmovups %%xmm15, 208(%%rax)\n\t"
+#endif
+      "movq 72(%%rsp), %%rbp\n\tmovq 64(%%rsp), %%rsp\n"
+      : "+d"(at)
+      :
+      : "rax", "rbx", "rcx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
+        "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "cc", "memory");
+}
+_Static_assert(sizeof(regs) == 224, "`call_with`");
+static uint64_t controls(void) {
+  uint32_t sse;
+  uint16_t x87;
+  __asm__ volatile("stmxcsr %0\n\tfnstcw %1" : "=m"(sse), "=m"(x87));
+  return (uint64_t)x87 << 32 | (sse & ~0x3fu);
+}
+static void set_controls(uint64_t v) {
+  uint32_t sse = (uint32_t)v;
+  uint16_t x87 = (uint16_t)(v >> 32);
+  __asm__ volatile("ldmxcsr %0\n\tfldcw %1" : : "m"(sse), "m"(x87));
+}
+#ifdef _WIN32
+typedef struct { char *high, *limit, *low; } bounds;
+static __attribute__((noinline)) bounds my_bounds(void) {
+  bounds b;
+  __asm__ volatile("movq %%gs:0x08, %0\n\tmovq %%gs:0x10, %1\n\tmovq %%gs:0x1478, %2" : "=r"(b.high), "=r"(b.limit), "=r"(b.low));
+  return b;
+}
+static bounds on_it(void) { /* and this very call is there */
+  bounds b = my_bounds();
+  char here;
+  CHECK(b.low < b.limit && b.limit <= &here && &here < b.high);
+  return b;
+}
+static __attribute__((noinline)) int deep(int n) { /* 64 KB each */
+  volatile char some[64 << 10];
+  some[0] = some[sizeof some - 1] = (char)n;
+  return n ? deep(n - 1) + some[0] - (char)n + 1 : 1;
+}
+static _Atomic int g_raised;
+static LONG CALLBACK sees_raised(EXCEPTION_POINTERS *e) {
+  if (e->ExceptionRecord->ExceptionCode != 0xE0000A10) return EXCEPTION_CONTINUE_SEARCH;
+  atomic_fetch_add(&g_raised, 1);
+  return EXCEPTION_CONTINUE_EXECUTION;
+}
+#endif
+static void naps_once(void *p) { const fjob *j = p; IS(pion_aio_sleep(j->io, j->limit & 1), 0); }
+static void goes_along(fjob *j) {
+  regs r[2];
+#ifdef _WIN32
+  bounds at = on_it();
+  IS(at.high - at.low, 8 * 1024 * 1024 + 64 * 1024);
+#endif
+  for (int round = 0; round < 20; round++) {
+    for (size_t i = 0; i < sizeof *r; i++) ((uint8_t *)&r[0])[i] = (uint8_t)(j->nth * 31 + round * 7 + (int)i + 1);
+    r[1] = r[0];
+    ((uint8_t *)&r[1])[0]++; /* or a call that writes nothing down would do */
+    j->limit = j->nth + round;
+    call_with(r, naps_once, j);
+#ifndef _WIN32 /* a call there may change these */
+    memcpy(&r[1].whole[6], &r[0].whole[6], sizeof *r - 6 * 8);
+#endif
+    CHECK(!memcmp(&r[0], &r[1], sizeof *r));
+    CHECK(controls() == (uint64_t)j->a);
+#ifdef _WIN32
+    bounds now = on_it();
+    CHECK(now.high == at.high && now.low == at.low && now.limit <= at.limit);
+    if (round == 5 && j->nth % 3 == 0) {
+      IS(deep(60), 61); /* 4 MB more, which the system makes as they are used */
+      CHECK(my_bounds().limit < at.high - (3 << 20));
+    }
+    at = my_bounds();
+    if (round == 10) RaiseException(0xE0000A10, 0, 0, NULL); /* one that somebody deals with */
+#endif
+  }
+  j->got = 1;
+}
+static void test_fiber_goes_along(int64_t io) {
+  /* To zero, without what is too small for a number, and 53 bits on the x87: nothing that somebody has by himself. */
+  const uint64_t was = controls(), other = (uint64_t)0x0e7f << 32 | 0xffc0;
+  enum { SOME = 20 };
+  fjob j[2 * SOME];
+#ifdef _WIN32
+  bounds before = on_it();
+  void *h = AddVectoredExceptionHandler(1, sees_raised);
+  g_raised = 0;
+#endif
+  set_controls(other);
+  CHECK(controls() == other);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 2 * SOME; i++) { /* the later ones have the stacks of those that are over */
+    j[i] = (fjob){.f = goes_along, .io = io, .a = (int64_t)other, .nth = i};
+    fgo(&j[i]);
+    if (i == SOME) while (!j[0].got) IS(pion_aio_sleep(io, 1), 0);
+  }
+  pion_aio_group_exit();
+  CHECK(controls() == other);
+  set_controls(was);
+  for (int i = 0; i < 2 * SOME; i++) IS(j[i].got, 1);
+#ifdef _WIN32
+  bounds now = on_it();
+  CHECK(now.high == before.high && now.low == before.low && now.limit <= before.limit);
+  IS(g_raised, 2 * SOME);
+  CHECK(RemoveVectoredExceptionHandler(h));
+#endif
+}
+#endif
+
+/* ---- Something ends the wait for a connection ----
+ * by another thread, at the two moments when that is hardest: the system has been asked and the task has not stopped yet, and
+ * it has answered and the task has not gone on yet. In the second one what was waited for is there, too. Then either may
+ * win, but the cancel is told once, and nothing is left open. */
+enum { BY_CANCEL, BY_CLOSE, BY_SHUTDOWN, BY_ALL };
+static struct {
+  _Atomic int at;           /* at which moment; 0: that was */
+  int by;
+  int64_t io, h, last;      /* `last`: `shutdown` closes it behind all others */
+  _Atomic int64_t task;
+  _Atomic int now, done;
+} g_end;
+static void *ends_wait(void *p) {
+  UNTIL(atomic_load(&g_end.now));
+  if (g_end.by == BY_CANCEL) pion_aio_task_cancel(atomic_load(&g_end.task));
+  if (g_end.by == BY_CLOSE) pion_aio_close(g_end.io, g_end.h);
+  atomic_store(&g_end.done, 1);
+  if (g_end.by == BY_SHUTDOWN) IS(pion_aio_shutdown(g_end.io), 0);
+  return p;
+}
+static void ends_right_then(int32_t at) {
+  if (!at || at != atomic_load(&g_end.at)) return;
+  atomic_store(&g_end.at, 0);
+  atomic_store(&g_end.now, 1);
+  UNTIL(atomic_load(&g_end.done) && (g_end.by != BY_SHUTDOWN || pion_aio_port(g_end.io, g_end.last) < 0));
+}
+static void waits_client(fjob *j) {
+  j->got = pion_aio_accept(j->io, j->a, 20000);
+  if (j->got > 0) pion_aio_close(j->io, j->got);
+  j->waits = pion_aio_check(j->io);
+}
+static void waits_bytes(fjob *j) {
+  char p[4];
+  j->got = pion_aio_recv(j->io, j->a, p, 4, 20000);
+  j->waits = pion_aio_check(j->io);
+}
+static void waits_room(fjob *j) {
+  static char much[32 << 20];
+  j->got = pion_aio_send(j->io, j->a, much, sizeof much, 20000);
+  j->waits = pion_aio_check(j->io);
+}
+static void waits_answer(fjob *j) {
+  j->got = pion_aio_connect(j->io, "127.0.0.1", 9, j->nth, 20000);
+  j->waits = pion_aio_check(j->io);
+}
+static void *reads_on(void *p) {
+  static char much[1 << 16];
+  while (get(*(int *)p, much, sizeof much) > 0) {}
+  return p;
+}
+static void test_fiber_ended(void) {
+  static const struct { const char *what; void (*f)(fjob *); } ways[] = {{"a client", waits_client}, {"bytes", waits_bytes}, {"room", waits_room}, {"an answer", waits_answer}};
+  static const char *by[] = {"a cancel", "a close", "`shutdown`"};
+  for (int way = 0; way < 4; way++) for (int at = 12; at <= 13; at++) for (int k = 0; k < BY_ALL; k++) {
+    if (way == 3 && (at == 13 || k == BY_CLOSE)) continue; /* nobody has it yet, and the answer may be there before it is asked for */
+    if (getenv("SHOW")) fprintf(stderr, "%s, ended by %s when the system %s\n", ways[way].what, by[k], at == 12 ? "was asked" : "had answered");
+    int raw = -1;
+    int64_t io = pion_aio_open(PION_AIO_FIBERS, 100), l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = way % 3 ? pair(io, l, &raw) : l;
+    pthread_t t, reader;
+    CHECK(io > 0 && l > 0 && c > 0);
+    g_end.by = k, g_end.io = io, g_end.h = c, g_end.last = pion_aio_listen(io, "127.0.0.1", 9, 0);
+    atomic_store(&g_end.now, 0);
+    atomic_store(&g_end.done, 0);
+    fjob j = {.f = ways[way].f, .io = io, .a = c, .nth = pion_aio_port(io, l)};
+    if (way == 3) pion_aio_close(io, l); /* nobody listens: Windows asks again for 2 s */
+    CHECK(!pthread_create(&t, NULL, ends_wait, NULL));
+    IS(pion_aio_group_enter(io), 0);
+    atomic_store(&g_end.at, at == 12 ? 12 : 0);
+    pion_aio_test_gap(ends_right_then);
+    fgo(&j);
+    atomic_store(&g_end.task, j.id);
+    if (at == 13) {
+      IS(pion_aio_sleep(io, 1), 0); /* it waits by now */
+      atomic_store(&g_end.at, 13);
+      if (way == 0) raw = raw_to(pion_aio_port(io, l));
+      if (way == 1) CHECK(put(raw, "abcd", 4) == 4);
+      if (way == 2) CHECK(!pthread_create(&reader, NULL, reads_on, &raw));
+    }
+    pion_aio_group_exit();
+    int never = atomic_exchange(&g_end.at, 0); /* it did not have to wait */
+    atomic_store(&g_end.now, 1);
+    CHECK(!pthread_join(t, NULL));
+    pion_aio_test_gap(NULL);
+    if (getenv("SHOW")) fprintf(stderr, "  it answers %lld, and the next call %d\n", (long long)j.got, j.waits);
+    if (never) CHECK(way == 3 && j.got == -ECONNREFUSED && !j.waits);
+    else if (j.got == PION_AIO_E_CLOSED) CHECK(k == BY_SHUTDOWN ? j.waits == PION_AIO_E_CANCELED : k == BY_CLOSE && !j.waits);
+    else if (j.got == PION_AIO_E_CANCELED) CHECK(k != BY_CLOSE && (k == BY_SHUTDOWN || !j.waits)); /* told once */
+    else {
+      CHECK(way == 3 ? j.got == -ECONNREFUSED : at == 13 && (way < 2 ? j.got > 0 : j.got == 0)); /* what came was faster, or all of it went */
+      IS(j.waits, k == BY_CLOSE ? 0 : PION_AIO_E_CANCELED);
+    }
+    if (k != BY_SHUTDOWN) {
+      pion_aio_close(io, c);
+      pion_aio_close(io, l);
+      IS(pion_aio_shutdown(io), 0);
+    }
+    if (way == 2 && at == 13) CHECK(!pthread_join(reader, NULL));
+    if (raw >= 0) hang_up(raw);
+  }
+}
+
+#ifdef _WIN32
+/* A wait that is over early takes back what it asked the system, or each one on a quiet connection would leave something. */
+static void waits_short(fjob *j) {
+  char x;
+  IS(pion_aio_recv(j->io, j->a, &x, 1, 1 + j->nth % 3), PION_AIO_E_TIMED_OUT);
+  j->got = 1;
+}
+static void test_fiber_takes_back(int64_t io) {
+  int raw;
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pair(io, l, &raw);
+  fjob j[100];
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 100; i++) { j[i] = (fjob){.f = waits_short, .io = io, .a = c, .nth = i}; fgo(&j[i]); }
+  for (int i = 0; i < 100; i++) while (!j[i].got) IS(pion_aio_sleep(io, 1), 0);
+  for (int i = 0; i < 1000 && pion_aio_test_asked(); i++) IS(pion_aio_sleep(io, 1), 0); /* the system says so of each */
+  IS(pion_aio_test_asked(), 0);
+  pion_aio_group_exit();
+  pion_aio_close(io, c);
+  pion_aio_close(io, l);
+  hang_up(raw);
+}
+#endif
+
+static int64_t memory_taken(void) { /* of addresses that may be written to; on Windows of memory that was promised */
+#ifdef _WIN32
+  PROCESS_MEMORY_COUNTERS i;
+  CHECK(K32GetProcessMemoryInfo(GetCurrentProcess(), &i, sizeof i));
+  return (int64_t)i.PagefileUsage;
+#elif defined(__APPLE__)
   struct mach_task_basic_info i;
   mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
   CHECK(task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&i, &n) == KERN_SUCCESS);
-  return (int64_t)i.virtual_size / sysconf(_SC_PAGESIZE);
+  return (int64_t)i.virtual_size;
 #else
-  long all = 0, here = 0;
+  long all = 0;
   FILE *f = fopen("/proc/self/statm", "r");
-  CHECK(f && fscanf(f, "%ld %ld", &all, &here) == 2);
+  CHECK(f && fscanf(f, "%*d %*d %*d %*d %*d %ld", &all) == 1);
   fclose(f);
-  return all;
+  return all * (int64_t)sysconf(_SC_PAGESIZE);
 #endif
 }
 static void uses_stack(fjob *j) {
@@ -1788,13 +2160,13 @@ static void test_fiber_memory(int64_t io) {
   fjob j[16];
   int64_t before = 0;
   for (int round = 0; round < 12; round++) {
-    if (round == 2) before = memory_pages();
+    if (round == 2) before = memory_taken();
     IS(pion_aio_group_enter(io), 0);
     for (int i = 0; i < 16; i++) { j[i] = (fjob){.f = uses_stack, .io = io, .a = i}; fgo(&j[i]); }
     pion_aio_group_exit();
     for (int i = 0; i < 16; i++) IS(j[i].got, 1);
   }
-  CHECK((memory_pages() - before) * sysconf(_SC_PAGESIZE) < 60 << 20);
+  CHECK(memory_taken() - before < 60 << 20);
 }
 /* Letting go of what a task held may take time, or wait: whoever waits for the task's group or for the end of the Io waits
  * for that too, a cancel then finds no task any more, and yet there is room for the next one. */
@@ -2573,9 +2945,122 @@ static void test_cores_slot_rounding(int64_t io) {
   for (int i = 0; i < 2; i++) CHECK(!pthread_join(t[i], NULL));
   IS(pion_aio_shutdown(g_inner), 0);
 }
+/* ---- What is left when an Io is gone ----
+ * Nothing: the system's handles, the threads and the memory are as before, whatever its tasks did and however many there
+ * were. The first round is not compared, since `stall_watch` stays, and what the system keeps for itself. */
+#define THINGS 400 /* tasks in each round, whose stacks are 3200 MB of addresses, or 27 MB of memory */
+#ifdef _WIN32
+#define MUCH (4 << 20)
+#else
+#define MUCH (40 << 20)
+#endif
+static int count_threads(void) {
+#ifdef _WIN32
+  THREADENTRY32 e = {.dwSize = sizeof e};
+  HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  int n = 0;
+  CHECK(all != INVALID_HANDLE_VALUE);
+  for (BOOL is = Thread32First(all, &e); is; is = Thread32Next(all, &e)) n += e.th32OwnerProcessID == GetCurrentProcessId();
+  CHECK(CloseHandle(all));
+  return n;
+#elif defined(__APPLE__)
+  thread_act_array_t all;
+  mach_msg_type_number_t n;
+  CHECK(task_threads(mach_task_self(), &all, &n) == KERN_SUCCESS);
+  for (mach_msg_type_number_t i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), all[i]);
+  CHECK(vm_deallocate(mach_task_self(), (vm_address_t)all, n * sizeof *all) == KERN_SUCCESS);
+  return (int)n;
+#else
+  DIR *d = opendir("/proc/self/task");
+  int n = 0;
+  CHECK(d);
+  for (const struct dirent *e; (e = readdir(d));) {
+    char path[300], name[8] = "";
+    snprintf(path, sizeof path, "/proc/self/task/%s/comm", e->d_name);
+    FILE *f = *e->d_name == '.' ? NULL : fopen(path, "r");
+    if (!f) continue;
+    if (fgets(name, sizeof name, f) && strncmp(name, "iou-", 4)) n++; /* those of the kernel's come and go as it likes */
+    fclose(f);
+  }
+  closedir(d);
+  return n;
+#endif
+}
+static struct { int64_t l, quiet, file; _Atomic int over; } g_left;
+static __attribute__((noinline)) int goes_deep(int n) { /* 4 KB of the stack each time */
+  volatile char some[4000];
+  some[n] = 1;
+  return n ? some[n] + goes_deep(n - 1) : 0;
+}
+static void does_one(fjob *j) {
+  char p[8] = "abcd";
+  int64_t c, v = 1;
+  IS(goes_deep(16), 16);
+  switch (j->nth % 8) {
+  case 0: IS(pion_aio_sleep(j->io, 1 + j->nth % 5), 0); break;
+  case 1: case 2:
+    c = j->nth % 8 == 1 ? pion_aio_accept(j->io, g_left.l, 20000) : pion_aio_connect(j->io, "127.0.0.1", 9, pion_aio_port(j->io, g_left.l), 20000);
+    CHECK(c > 0);
+    IS(pion_aio_send(j->io, c, p, 4, 20000), 0);
+    IS(pion_aio_recv(j->io, c, p, 8, 20000), 4);
+    v = pion_aio_recv(j->io, c, p, 8, 1); /* what it asked the system is taken back, unless the other one was faster */
+    CHECK(v == PION_AIO_E_TIMED_OUT || !v);
+    if (j->nth % 3) pion_aio_close(j->io, c); /* else the end of the Io does */
+    break;
+  case 3: IS(pion_aio_read_at(j->io, g_left.file, 0, p, 8), 8); break;
+  case 4: goes_outside(j); break;
+  case 5: IS(__wrap_pion_chan_send(j->out, 7), 1); break;
+  case 6: IS(__wrap_pion_chan_recv(j->in, &v), 1); IS(v, 7); break;
+  default: /* nothing comes, and a cancel ends it */
+    if (j->nth % 3 == 0) IS(pion_aio_accept(j->io, g_left.quiet, -1), PION_AIO_E_CANCELED);
+    if (j->nth % 3 == 1) IS(pion_aio_sleep(j->io, 60000), PION_AIO_E_CANCELED);
+    if (j->nth % 3 == 2) {
+      pion_aio_done d;
+      int64_t b = pion_aio_batch_open(j->io, 4, 64);
+      v = pion_aio_batch_wait(b, &d, 1, 1);
+      CHECK(!v || v == PION_AIO_E_CANCELED);
+      pion_aio_batch_close(b);
+    }
+    return;
+  }
+  atomic_fetch_add(&g_left.over, 1);
+}
+static void test_fiber_gives_back(void) {
+  static fjob j[THINGS];
+  int handles = pion_aio_test_open_handles(), fds = 0, threads = 0;
+  int64_t memory = 0;
+  for (int round = 0; round < 5; round++) {
+    int64_t io = pion_aio_open(PION_AIO_FIBERS, THINGS);
+    chan *c = CHAN(1);
+    CHECK(io > 0);
+    g_left.l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+    g_left.quiet = pion_aio_listen(io, "127.0.0.1", 9, 0);
+    g_left.file = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 0, 0);
+    CHECK(g_left.l > 0 && g_left.quiet > 0 && g_left.file > 0);
+    atomic_store(&g_left.over, 0);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < THINGS; i++) { j[i] = (fjob){.f = does_one, .io = io, .nth = i, .in = c, .out = c}; fgo(&j[i]); }
+    while (atomic_load(&g_left.over) < THINGS / 8 * 7) IS(pion_aio_sleep(io, 1), 0);
+    IS(pion_aio_group_cancel(io), 0);
+    pion_aio_group_exit();
+    pion_rc_dec(c);
+    IS(pion_aio_shutdown(io), 0);
+    no_stacks(); /* these go a moment later, unless somebody needs one */
+    IS(pion_aio_test_open_handles(), handles);
+    if (!round) { fds = count_fds(); threads = count_threads(); memory = memory_taken(); }
+  }
+  for (int i = 0; i < 2000 && (count_fds() > fds || count_threads() > threads); i++) nap(1); /* the system takes a moment for a thread */
+  IS(count_fds(), fds);
+  CHECK(count_threads() <= threads);
+  if (getenv("SHOW")) fprintf(stderr, "%d handles, %d threads (%d before), %lld KB more\n", count_fds(), count_threads(), threads, (long long)(memory_taken() - memory) / 1024);
+  CHECK(memory_taken() - memory < MUCH);
+}
 static void test_fibers(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
-  int handles = pion_aio_test_open_handles(), fds = count_fds();
+  int handles = pion_aio_test_open_handles();
+#ifndef _WIN32
+  int fds = count_fds();
+#endif
   CHECK(io > 0);
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
   RUN(test_fiber_told(io));
@@ -2586,6 +3071,13 @@ static void test_fibers(void) {
   for (int i = 0; i < 3; i++) { of[i] = (fjob){.io = io, .m = &m}; CHECK(!pthread_create(&t[i], NULL, busy_thread, &of[i])); }
   for (int i = 0; i < 3; i++) CHECK(!pthread_join(t[i], NULL));
   IS(m.v, of[0].got + of[1].got + of[2].got);
+#ifdef __x86_64__
+  RUN(test_fiber_goes_along(io));
+#endif
+  RUN(test_fiber_ended());
+#ifdef _WIN32
+  RUN(test_fiber_takes_back(io));
+#endif
   RUN(test_fiber_memory(io));
 #ifdef __linux__
   RUN(test_fiber_guards());
@@ -2653,14 +3145,18 @@ static void test_fibers(void) {
   RUN(test_fiber_scope(io));
   RUN(test_fiber_scope_shared(io));
   RUN(test_fiber_batches(io));
+  RUN(test_fiber_batch_alone(io));
   test_sends(io, FIBER);
   RUN(test_fiber_no_stack());
   IS(g_held, 0);
   IS(pion_aio_test_owned(), 0);
   IS(pion_aio_test_open_handles(), handles);
+#ifndef _WIN32 /* each thread that waits there for more to do has a handle: `test_fiber_gives_back` counts them all */
   IS(count_fds(), fds);
+#endif
   IS(pion_aio_shutdown(io), 0);
   RUN(test_fiber_hands());
+  RUN(test_fiber_gives_back());
 }
 /* ---- More than one core ---- */
 static void here(fjob *j) { j->got = (int64_t)pthread_self(); }
@@ -3361,6 +3857,7 @@ static void test_cores_no_thread(void) {
   pion_aio_test_threads_left(-1);
   IS(on_threads(j, 20, &most), 2);
   IS(pion_aio_shutdown(io), 0);
+#ifndef _WIN32 /* it has no limit to try that with */
   io = pion_aio_open(PION_AIO_FIBERS, 200); /* there is a thread, but no descriptor for its ring */
   IS(pion_aio_group_enter(io), 0);
   int next = dup(0);
@@ -3374,6 +3871,7 @@ static void test_cores_no_thread(void) {
   CHECK(!setrlimit(RLIMIT_NOFILE, &was));
   IS(on_threads(j, 20, &most), 1);
   IS(pion_aio_shutdown(io), 0);
+#endif
 }
 /* Tasks that go on at another thread after each wait for their connection, but not while they may not: with a lock, a batch, a
  * group of their own or `pion_aio_stay`. What is theirs as if they were threads goes along. */
@@ -3903,6 +4401,9 @@ static void test_cores_usable(void) {
 }
 #endif
 #include "pion_aio_woken_test.h"
+#ifdef _WIN32
+__attribute__((unused)) /* one core there so far */
+#endif
 static void test_cores(int32_t cores) {
   g_cores = cores;
   int fds = count_fds();
@@ -3972,6 +4473,7 @@ static void test_cores(int32_t cores) {
   RUN(test_fiber_scope(io));
   RUN(test_fiber_scope_shared(io));
   RUN(test_fiber_batches(io));
+  RUN(test_fiber_batch_alone(io));
   test_sends(io, FIBER);
   RUN(test_soft(io));
   RUN(test_chan_answers(io));
@@ -4001,6 +4503,7 @@ static void test_fibers_old(void) {
   RUN(test_fiber_quiet(io, 1));
   RUN(test_fiber_looked_for(io));
   RUN(test_fiber_batches(io));
+  RUN(test_fiber_batch_alone(io));
   RUN(test_fiber_calls(io));
   IS(pion_aio_shutdown(io), 0);
   pion_aio_test_old_ring(0);

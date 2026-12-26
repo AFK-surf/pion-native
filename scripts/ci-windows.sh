@@ -12,7 +12,7 @@
 #
 # `C_SUITE_PASSED=<dir>` (CI) skips a package whose whole C suite already passed on the same inputs (sources, this
 # script without what belongs to other packages, the Windows build, and the compilers it uses), for at most 14 days.
-# `pionc check`, `pionc test` and `aio/e2e/threads` are never skipped.
+# `pionc check`, `pionc test` and the programs of `aio/e2e` are never skipped.
 #
 # What belongs to a package `x`: the lines from `# {{{ x` to `# }}}`, and case arms of one line, `x) ... ;;`. They may
 # only set and use what is `x`'s own, since a change there reruns `x` alone. Everything else is shared: a change there
@@ -337,8 +337,13 @@ build() { # package test program flags and libraries..
 
 aio_pion_build() {
   PATH="${CC%/*}:$PATH" # for pionc, which calls the C compiler by name
-  pionc test --no-run --json packages/aio
-  pionc build -o "$DIR/aio-e2e.exe" packages/aio/e2e/threads
+  local one pids=""
+  pionc test --no-run --json packages/aio # the C part is compiled once, before the others want it
+  for one in threads fibers least; do
+    pionc build -o "$DIR/aio-$one.exe" "packages/aio/e2e/$one" &
+    pids="$pids $!"
+  done
+  all $pids
 }
 
 # The packages of Seep use what differs on Windows of `udp`, `fs_ops`, `netwatch` and `sqlite`. A check compiles no C.
@@ -425,8 +430,10 @@ aio_pion() {
   out=$(pionc test --json packages/aio) || { printf '%s\n' "$out"; return 1; }
   printf '%s\n' "$out"
   case "$out" in *'"ok":true'*) ;; *) return 1 ;; esac
-  "$DIR/aio-e2e.exe" | tee "$DIR/aio-e2e.txt"
-  tr -d '\r' <"$DIR/aio-e2e.txt" | grep '^iocp: ok' >/dev/null
+  "$DIR/aio-threads.exe" | tee "$DIR/aio-threads.txt"
+  tr -d '\r' <"$DIR/aio-threads.txt" | grep '^iocp: ok' >/dev/null
+  "$DIR/aio-least.exe" # fails where a program may not have `Fibers`
+  sh packages/aio/e2e/fibers/run.sh "$DIR/aio-fibers"
 }
 
 short() {
@@ -463,7 +470,10 @@ fi
 # }}}
 # {{{ aio
 if has aio; then
-  start_for aio aio "$DIR/aio.exe"
+  # Its tests mostly wait, so two programs share them (`is_mine` in `pion_aio_test.c`).
+  mkdir "$DIR/aio-shared"
+  start_for aio aio-1 "$DIR/aio.exe" "$(cygpath -m "$DIR/aio-shared")"
+  start_for aio aio-2 "$DIR/aio.exe" "$(cygpath -m "$DIR/aio-shared")"
 fi
 # }}}
 start aio-pion aio_pion

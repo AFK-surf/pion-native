@@ -208,7 +208,7 @@ static int32_t path_run(void *with) {
   }
 }
 #ifdef FIBERS
-#ifdef __APPLE__
+#ifndef __linux__
 static int32_t path_fiber(int64_t io, path_job *j) { return fiber_pool(io, path_run, j); }
 #else
 /* What the ring has an operation for; -EINVAL is also what a kernel says that lacks it, and then the other way tells. */

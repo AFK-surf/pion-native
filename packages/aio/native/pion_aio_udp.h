@@ -108,6 +108,9 @@ int32_t pion_aio_shutdown_send(int64_t io, int64_t c) {
 #ifdef _WIN32
   else if (shutdown(SOCK(s->fd), SD_SEND)) e = last_error();
   poke(atomic_load(&s->bell)); /* one that waits until it can send: the system lets it sleep on */
+#ifdef FIBERS
+  if (!s->p) asks_end(s, !e);
+#endif
 #else
   else if (shutdown(s->fd, SHUT_WR)) e = -errno;
 #endif
@@ -189,11 +192,17 @@ static int32_t udp_send(slot *s, task *t, const uint8_t *p, int32_t len, const s
     if (is_closing(s)) return CLOSED;
     if (e != -EAGAIN) return e;
     if (deadline == 0) return TIMED_OUT;
+#ifdef FIBERS
+    if (t_sched) {
+      if ((e = fiber_wait_fd(s->fd, POLLOUT, s, NULL, t, deadline))) return e;
+      continue;
+    }
+#endif
     single o;
     WSABUF v = {(ULONG)len, (char *)(uintptr_t)p};
     e = single_new(&o, 0);
     if (!e) e = single_end(&o, !WSASendTo(sock_of(s->fd), &v, 1, NULL, 0, a, alen, &o.ov, NULL), s, t, deadline);
-    if (e != AGAIN) return e < 0 ? e : 0;
+    if (e != ANEW) return e < 0 ? e : 0;
   }
 }
 static int32_t udp_recv(slot *s, task *t, uint8_t *p, int32_t len, struct sockaddr_storage *from, int32_t *cut, int64_t deadline) {
@@ -207,6 +216,13 @@ static int32_t udp_recv(slot *s, task *t, uint8_t *p, int32_t len, struct sockad
     if (bad == WSAECONNRESET || bad == WSAENETRESET) continue; /* one that this socket sent reached nobody */
     if (bad != WSAEWOULDBLOCK) return win_error(bad);
     if (deadline == 0) return TIMED_OUT;
+#ifdef FIBERS
+    if (t_sched) {
+      int32_t w = fiber_wait_fd(s->fd, POLLIN, s, NULL, t, deadline);
+      if (w) return w;
+      continue;
+    }
+#endif
     /* Only to wait: one that is there stays, and the call above takes it. */
     single o;
     char one;
@@ -214,7 +230,7 @@ static int32_t udp_recv(slot *s, task *t, uint8_t *p, int32_t len, struct sockad
     DWORD flags = MSG_PEEK;
     int32_t e = single_new(&o, 0);
     if (!e) e = single_end(&o, !WSARecvFrom(sock_of(s->fd), &v, 1, NULL, &flags, NULL, NULL, &o.ov, NULL), s, t, deadline);
-    if (e < 0 && e != AGAIN && e != -EMSGSIZE && e != -ECONNRESET) return e;
+    if (e < 0 && e != ANEW && e != -EMSGSIZE && e != -ECONNRESET) return e;
   }
 }
 #else

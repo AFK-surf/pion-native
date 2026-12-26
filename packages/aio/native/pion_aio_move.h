@@ -48,10 +48,14 @@ static void still_rests(const sched *s) { /* with its `mu` */
 #define still_rests(s) ((void)0)
 #endif
 
+#ifdef _WIN32
+#define busy_time() thread_ns()
+#else
 static int64_t busy_time(void) {
   struct timespec t;
   return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) ? 0 : (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
+#endif
 static void lap_begin(sched *s, int64_t now) {
   s->lap.since = now;
   s->lap.busy = busy_time();

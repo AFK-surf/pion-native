@@ -15,7 +15,7 @@
  * are a ring, and whether there is anybody to wake is one look at two words, however many wait. */
 #ifdef __APPLE__
 #include <os/lock.h>
-#else
+#elif defined(__linux__)
 #include <linux/futex.h>
 #endif
 enum { RECV, SEND };
@@ -44,11 +44,22 @@ QUICK void lock_take(lock *l) { os_unfair_lock_lock(l); }
 QUICK void lock_leave(lock *l) { os_unfair_lock_unlock(l); }
 #else
 typedef _Atomic int32_t lock; /* 0: free, 1: taken, 2: and somebody may sleep for it */
+/* Sleeps while `at` holds `is`, until it is called or `until`: it may also wake for nothing. */
+#ifdef _WIN32
+static void word_wait(_Atomic int32_t *at, int32_t is, int64_t until) { g_win.wait(at, &is, sizeof is, until == FOREVER ? INFINITE : ms_until(until)); }
+static void word_call(_Atomic int32_t *at) { g_win.call(at); }
+#else
+static void word_wait(_Atomic int32_t *at, int32_t is, int64_t until) {
+  struct timespec t = {.tv_sec = (time_t)(until / 1000000000), .tv_nsec = (long)(until % 1000000000)};
+  syscall(SYS_futex, at, FUTEX_WAIT_BITSET_PRIVATE, is, until == FOREVER ? NULL : &t, NULL, FUTEX_BITSET_MATCH_ANY);
+}
+static void word_call(_Atomic int32_t *at) { syscall(SYS_futex, at, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
+#endif
 static void lock_new(lock *l) { atomic_init(l, 0); }
 static __attribute__((noinline)) void lock_wait(lock *l) {
-  while (atomic_exchange_explicit(l, 2, memory_order_acquire)) syscall(SYS_futex, l, FUTEX_WAIT_PRIVATE, 2, NULL, NULL, 0);
+  while (atomic_exchange_explicit(l, 2, memory_order_acquire)) word_wait(l, 2, FOREVER);
 }
-static __attribute__((noinline)) void lock_call(lock *l) { syscall(SYS_futex, l, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
+static __attribute__((noinline)) void lock_call(lock *l) { word_call(l); }
 QUICK void lock_take(lock *l) {
   int32_t was = 0;
   if (__builtin_expect(!atomic_compare_exchange_strong_explicit(l, &was, 1, memory_order_acquire, memory_order_relaxed), 0)) lock_wait(l);
@@ -110,10 +121,10 @@ QUICK channel *known(void *p) {
  * first thread with tasks that uses one has it for itself. It says so with two plain writes instead of the four locked ones
  * of a lock taken twice for each value, which were more than half of what a value costs. When another thread does come, that
  * one takes the lock, writes that the channel is EVERYBODY's, and has the system stop all others for a moment
- * (`membarrier`): whoever goes on behind that has either said `inside` before, and is waited for, or sees that it is no
- * longer the owner. That happens once in the life of a channel. */
+ * (`all_halt`): whoever goes on behind that has either said `inside` before, and is waited for, or sees that it is no longer
+ * the owner. That happens once in the life of a channel. */
 enum { NOBODY, EVERYBODY };
-#ifdef __linux__
+#ifndef __APPLE__
 static __attribute__((noinline)) void own_sort(channel *c, sched *me) { /* with the lock */
   uintptr_t was = atomic_load_explicit(&c->whose, memory_order_relaxed);
   if (was == NOBODY) { /* with more cores it is not worth it */
@@ -129,7 +140,7 @@ static __attribute__((noinline)) void own_sort(channel *c, sched *me) { /* with 
 }
 #endif
 QUICK int enter_own(channel *c) {
-#ifdef __linux__
+#ifndef __APPLE__
   sched *me = t_sched;
   if (__builtin_expect(me && atomic_load_explicit(&c->whose, memory_order_relaxed) == (uintptr_t)me, 1)) {
     gap(6);
@@ -148,7 +159,7 @@ QUICK int enter_own(channel *c) {
   return 0;
 }
 QUICK int enter_locked(channel *c) {
-#ifdef __linux__
+#ifndef __APPLE__
   sched *me = t_sched;
   lock_take(&c->mu);
   uintptr_t w = atomic_load_explicit(&c->whose, memory_order_relaxed);
@@ -256,11 +267,8 @@ typedef _Atomic int32_t *thread_at;
 #define THREAD_AT(w) (&(w)->got)
 #define lie_down(w, sleeps) ((void)(sleeps))
 #define get_up(w) ((void)0)
-static void thread_wake(_Atomic int32_t *at) { syscall(SYS_futex, at, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
-static void thread_sleep(waiter *w, int64_t until) {
-  struct timespec t = {.tv_sec = (time_t)(until / 1000000000), .tv_nsec = (long)(until % 1000000000)};
-  syscall(SYS_futex, &w->got, FUTEX_WAIT_BITSET_PRIVATE, WAITING, until == FOREVER ? NULL : &t, NULL, FUTEX_BITSET_MATCH_ANY);
-}
+static void thread_wake(_Atomic int32_t *at) { word_call(at); }
+static void thread_sleep(waiter *w, int64_t until) { word_wait(&w->got, WAITING, until); }
 #endif
 /* What is left to do for a woken one once the lock is free: a call of the system. Where several are woken in one go (`close`,
  * a drain) only the last one's waits that long. */
@@ -276,9 +284,9 @@ static __attribute__((noinline)) void ring_now(bell *b) { /* with the lock only 
   int64_t from = t_sched ? now_ns() : 0;
   if (b->s) {
 #ifdef PION_AIO_TESTING
-    if (atomic_load(&g_post_gap)) usleep((useconds_t)atomic_load(&g_post_gap));
+    if (atomic_load(&g_post_gap)) pause_us(atomic_load(&g_post_gap));
 #endif
-    poke(b->s->wake_fd);
+    sched_poke(b->s);
     atomic_fetch_sub(&b->s->posting, 1);
   }
   if (b->thread) {
@@ -352,7 +360,11 @@ QUICK void wake(waiter *w, int32_t got, bell *b) {
 }
 
 /* ---- Who waits, with the lock ---- */
+#ifdef _WIN32
+#define t_party (*(uint64_t *)(void *)my_word(MY_PARTY))
+#else
 static _Thread_local uint64_t t_party; /* that of this thread's tasks, once one of them waited */
+#endif
 static __attribute__((noinline)) uint64_t party_new(void) { /* threads with the same one are one party, and only wake a little less */
   static _Atomic uint32_t given;
   return t_party = UINT64_C(2) << atomic_fetch_add(&given, 1) % 62;
@@ -462,7 +474,11 @@ static void arrive(channel *c, const waiter *w, int side) {
 /* ---- Waiting ----
  * `io.take` and `io.put` say with `pion_aio_doze`, right before they ask the channel, that this one wait may end when their
  * task is canceled. It then answers as if the time were over, and they look why. */
+#ifdef _WIN32
+#define t_soft (*(task **)(void *)my_word(MY_SOFT))
+#else
 static _Thread_local task *t_soft; /* that task, until the call right behind */
+#endif
 /* A task that never has to wait lets others go on after so many calls, some 5 us of nothing but this. With 32 it costs a
  * tenth more, since each switch then serves fewer values, and what would have been done in one go stops in the middle and
  * keeps its stack; with 256 nothing is won any more. */
@@ -506,8 +522,14 @@ static int64_t soft_begin(int64_t io) {
 #ifndef LOOK_ON_NS
 #define LOOK_ON_NS 20000
 #endif
+#ifdef _WIN32 /* the three share one word */
+#define t_far (((int32_t *)(void *)my_word(MY_FAR))[0])
+#define t_pass (((int16_t *)(void *)my_word(MY_FAR))[2])
+#define t_vain (((int16_t *)(void *)my_word(MY_FAR))[3])
+#else
 static _Thread_local int32_t t_pass, t_vain; /* waits to let pass, the first one too; and how many the next time */
 static _Thread_local int32_t t_far;
+#endif
 /* Whether two threads of this program may run at the same moment. If not, who looks on only keeps the other from coming. */
 static _Atomic int32_t g_beside; /* the cores, once somebody asked */
 static int side_by_side(void) {
@@ -595,10 +617,15 @@ QUICK int32_t chan_waits(channel *c, waiter *w, int side, int64_t until, task *s
       f->firm = 1; /* a cancel wakes nobody, as with a thread */
       fiber_sleep(until);
       f->firm = 0;
-    } else if (soft) {
-      struct pollfd p = {.fd = w->fd, .events = POLLIN};
+    } else if (soft) { /* no descriptor left: it looks now and then */
       if (w->fd < 0) gap(11);
-      if (poll(&p, 1, w->fd < 0 ? 20 : -1) > 0) drain(w->fd); /* no descriptor left: it looks now and then */
+#ifdef _WIN32
+      if (w->fd < 0) Sleep(20);
+      else if (WaitForSingleObject(file_of(w->fd), INFINITE) == WAIT_OBJECT_0) drain(w->fd);
+#else
+      struct pollfd p = {.fd = w->fd, .events = POLLIN};
+      if (poll(&p, 1, w->fd < 0 ? 20 : -1) > 0) drain(w->fd);
+#endif
     } else thread_sleep(w, until);
     gap(3);
     if ((got = atomic_load_explicit(&w->got, memory_order_acquire)) != WAITING) break;

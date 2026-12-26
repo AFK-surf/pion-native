@@ -1,5 +1,5 @@
 ///| Tasks that are no threads (`Backend::Fibers`): what holds for threads by itself and has to hold here too. With an
-///| argument it does something wrong on purpose: `deep`, `panic`, `stall`. `scripts/ci-tests.sh` looks at how that ends.
+///| argument it does something wrong on purpose: `deep`, `panic`, `stall`. `run.sh` looks at how that ends.
 
 import "aio"
 
@@ -726,7 +726,7 @@ pub fn main(world : World) -> Int {
   let io = match aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores=1) {
     Ok(io) => io
     Err(e) => {
-      io_println(world, "fibers: left out, " + e.message())
+      io_println(world, "fibers: left out, " + e.message() + ": " + aio::Backend::Fibers.why_not())
       return if e == aio::IoError::Unsupported { 0 } else { 1 }
     }
   }
@@ -756,7 +756,8 @@ pub fn main(world : World) -> Int {
   }
   all(io, world, 1)
   must(io.shutdown(), "shutdown")
-  for cores in [2, 5] {
+  expect(aio::Backend::Fibers.why_not() == "", "nothing speaks against them")
+  for cores in if used(5) == 1L { [] } else { [2, 5] } {
     let io = open(world, cores~)
     io_println(world, "with " + cores.to_string() + " cores:")
     all(io, world, cores)

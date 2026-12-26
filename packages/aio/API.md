@@ -24,7 +24,7 @@ pub enum Backend {
   Threads
   /// The calling thread alone: nothing runs in the background.
   Single
-  /// An experiment, on Linux and macOS (x86-64 and arm64): tasks that are no threads, and io_uring or a kqueue for direct calls too. Read what the README says of it first.
+  /// An experiment, on Linux and macOS (x86-64 and arm64) and on Windows (x86-64, built with MinGW): tasks that are no threads, and io_uring, a kqueue or a completion port for direct calls too. Read what the README says of it first.
   /// Tasks inherit the caller's floating-point controls, even when they change threads or use `io.blocking`.
   /// If C code changes rounding, FTZ/DAZ, exception masks or x87 precision, it must restore them before calling any function in this library (including `io.check()`), waiting or returning. Otherwise another task on the thread may use the changed settings until the next check.
   Fibers
@@ -66,7 +66,7 @@ pub enum IoError {
   Full
   /// An argument out of range, or a buffer or position not aligned for direct IO.
   Invalid
-  /// This system has no implementation yet.
+  /// This system has no implementation yet, or this program cannot have it: `Backend::why_not` says why.
   Unsupported
   /// An `errno` of the system, with the numbers of Linux everywhere; what has none there is 20000 + the system's own.
   Os(Int)
@@ -105,9 +105,17 @@ The interface itself. Immutable and `Send`: hand it to any function or task.
 pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024, cores~ : Int = 1) -> Result[Io, IoError]
 ```
 
-Opens an implementation. `Auto` takes io_uring where it works, else epoll; `Kqueue` on macOS and iOS, `Iocp` on Windows. `tasks`: how many may run at once, 1 to 1048574. Each task needs a free handle. The limit reserves no memory. `cores`: on how many threads `Fibers` runs them, 1 to 1024; 0 is as many as the program may use (its CPU affinity and the limit of its container, rounded up). The others take no notice of it. With more than one, a task that another one woke through a `Channel` or a lock waits some 40 ms at most while one of the threads that this `Io` started has nothing to do, even if whoever woke it computes on and on. Not so, until that one stops, for a task that has to stay at its thread (one with a group, a `Batch` or a `Mutex` of its own, or in `recv_timeout`), nor for those behind it that wait for the same `Channel` at the same thread.
+Opens an implementation. `Auto` takes io_uring where it works, else epoll; `Kqueue` on macOS and iOS, `Iocp` on Windows. `tasks`: how many may run at once, 1 to 1048574. Each task needs a free handle. The limit reserves no memory. `cores`: on how many threads `Fibers` runs them, 1 to 1024; 0 is as many as the program may use (its CPU affinity and the limit of its container, rounded up). The others take no notice of it, and on Windows `Fibers` does not yet: there it is one. With more than one, a task that another one woke through a `Channel` or a lock waits some 40 ms at most while one of the threads that this `Io` started has nothing to do, even if whoever woke it computes on and on. Not so, until that one stops, for a task that has to stay at its thread (one with a group, a `Batch` or a `Mutex` of its own, or in `recv_timeout`), nor for those behind it that wait for the same `Channel` at the same thread.
 
 - **Errors**: `Invalid` (`tasks` or `cores` out of range, or `Scripted`), `Unsupported` (one of another system; on Android every one), `Os` (the system refuses it: no io_uring, descriptors or memory).
+
+### `Backend::why_not`
+
+```pion
+pub fn Backend::why_not(self : Backend) -> String
+```
+
+Why `Io::open` fails for it here, in English for a log: another system's, a flag that is missing at the link, an io_uring that the system refuses. "" where nothing speaks against it.
 
 ### `Io::info`
 
@@ -243,7 +251,7 @@ Waits for that long; on `Fake` it returns at once.
 pub fn Io::take[T : Send](self : Io, ch : Channel[T]) -> Result[Option[T], IoError]
 ```
 
-The next value of a Pion `Channel`, as its own `recv` gives it (`None`: closed, and nothing is left), but a cancel ends the wait. Nothing is lost then: the value stays in the channel. On Windows and iOS the task hears of a cancel up to 50 ms late.
+The next value of a Pion `Channel`, as its own `recv` gives it (`None`: closed, and nothing is left), but a cancel ends the wait. Nothing is lost then: the value stays in the channel. On iOS, and on Windows in a program built with MSVC, the task hears of a cancel up to 50 ms late.
 
 - **Errors**: `Canceled`, `Closed` (the `Io` was shut down).
 
@@ -253,7 +261,7 @@ The next value of a Pion `Channel`, as its own `recv` gives it (`None`: closed, 
 pub fn Io::put[T : Send](self : Io, ch : Channel[T], v : T) -> Result[Bool, IoError]
 ```
 
-Puts a value into a Pion `Channel`, as its own `send` does (`false`: it is closed), but a cancel ends the wait for room. The value is not in the channel then. On Windows and iOS a task that waits looks for room every millisecond. In a program with this library a `Channel` holds up to 536,870,911 values; one more ends the program, as when its memory is used up.
+Puts a value into a Pion `Channel`, as its own `send` does (`false`: it is closed), but a cancel ends the wait for room. The value is not in the channel then. On iOS, and on Windows in a program built with MSVC, a task that waits looks for room every millisecond. In a program with this library a `Channel` holds up to 536,870,911 values; one more ends the program, as when its memory is used up.
 
 - **Errors**: `Canceled`, `Closed` (the `Io` was shut down).
 
@@ -1098,7 +1106,7 @@ pub fn Batch::wait(self : Batch, timeout_ms~ : Int64 = -1L) -> Result[Array[Done
 
 What has finished; waits for the first one. Empty: nothing under way, or the time is over. It gives a few dozen at most, so that everyone has a turn: call it again for the rest.
 
-- **Errors**: `Canceled` (the task that waits; its operations go on), `Closed` (also when the `Io` was shut down), `Full` (without a limit of time only: receives of `Batch::recv_all` wait for a free buffer, and nothing else is under way), `Os` (the waiting itself failed; when io_uring did, it stays so: close the batch).
+- **Errors**: `Canceled` (the task that waits; its operations go on), `Closed` (also when the `Io` was shut down), `Full` (without a limit of time only: receives of `Batch::recv_all` wait for a free buffer, and nothing else is under way), `NoConcurrency` (`Fibers` on Windows only, where a task needs a thread to wait here: there was none; its operations go on), `Os` (the waiting itself failed; when io_uring did, it stays so: close the batch).
 - **Buffer**: each event brings back the one of its operation.
 
 ### `Batch::close`

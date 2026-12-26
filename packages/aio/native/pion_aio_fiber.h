@@ -1,15 +1,19 @@
 /* Tasks that are no threads: a stack of their own each, on the thread that opened the group or on one of those that the Io
- * has for its other cores (`seat`). A part of `pion_aio.c`, included once. EXPERIMENT, Linux and macOS on x86-64 and arm64.
+ * has for its other cores (`seat`). A part of `pion_aio.c`, included once. EXPERIMENT, Linux and macOS on x86-64 and arm64,
+ * Windows on x86-64 where MinGW's linker or a like one made the program, and with one core only.
  *
  * With one core a task never leaves its thread. So the thread's own state (Pion's owner of a count, `#thread_local`, what C
  * libraries keep there) is the right one by itself. With more it may go on elsewhere after a wait for its socket, and has the
  * first two for itself (`pion_aio_move.h`). A scheduler is its thread's, and needs no lock. What waits hands an entry
  * to the thread's ring and goes on with another task; the ring is asked when none can go on. The ring is io_uring
- * (`pion_aio_fiber_uring.h`), or on macOS what `pion_aio_fiber_kqueue.h` makes of a kqueue. `pion_aio_waits.h` does the same
- * for what Pion itself waits with. C code that sleeps holds up the whole thread, and `stall_watch` says so. */
+ * (`pion_aio_fiber_uring.h`), or what `pion_aio_fiber_kqueue.h` makes of a kqueue on macOS and `pion_aio_fiber_afd.h` of a
+ * completion port on Windows. `pion_aio_waits.h` does the same for what Pion itself waits with. C code that sleeps holds up
+ * the whole thread, and `stall_watch` says so. */
+#ifndef _WIN32
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#endif
 #include "pion_aio_sanitize.h"
 #if defined(__SANITIZE_ADDRESS__)
 #include <sanitizer/asan_interface.h>
@@ -20,6 +24,9 @@
 
 typedef struct {
   void *sp, *bp, *ip;
+#ifdef _WIN32
+  void *high, *limit, *low; /* the stack, as the thread's own block has it: `StackBase`, `StackLimit`, `DeallocationStack` */
+#endif
 } place;
 /* Until when a task waits: see `timer_meld`. */
 typedef struct {
@@ -41,6 +48,19 @@ typedef struct {
   int32_t broken, nchanges, nfds;
   struct kevent changes[256];
   on_fd *(*fds)[2]; /* by descriptor, who waits to read and to write, the last one: its `next` is the first */
+} ring;
+#elif defined(_WIN32)
+typedef asked *waits_for; /* the question that the system has about it */
+typedef struct {
+  HANDLE port;
+  _Atomic int32_t rung;       /* a packet that wakes the thread is on its way */
+  int32_t flying;             /* so many questions the system still has, also those that nobody waits for any more */
+  asked *spare;
+  struct asked_block *blocks; /* all there are */
+  HANDLE timer, packet;       /* what ends a short sleep, see `fine_set`; made with the first one */
+  int32_t fed;                /* a question was answered at once, which no packet tells: see `crews_fed` */
+  int64_t goes_at;            /* when it does, 0: it is not set */
+  int32_t coarse;             /* it was tried: with no `timer` there is none here */
 } ring;
 #endif
 /* What a task runs on. It gets one when it begins and leaves it when it is over, so tasks that wait to begin need none, and
@@ -97,7 +117,7 @@ struct fiber {
   limit lim;
   int32_t roams, moves; /* what it waits for lets it move: 1, only the kernel ends the wait, 2, only another task; it is on its way to another thread */
   _Atomic int32_t loose; /* with 2: its stack is at rest, so whoever wakes it may take it along, see `fiber_along` */
-#ifdef __APPLE__
+#ifndef __linux__
   waits_for w;
 #endif
 };
@@ -124,6 +144,9 @@ static int g_own_ok; /* whether `membarrier` is there. Written before `main` */
 static __attribute__((constructor)) void own_ask(void) { g_own_ok = !syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0); }
 static int all_halt(void) { return !syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0); }
 #define HALTS g_own_ok
+#elif defined(_WIN32)
+static int all_halt(void) { FlushProcessWriteBuffers(); return 1; }
+#define HALTS 1
 #else
 static int all_halt(void) { return 0; }
 #define HALTS 0
@@ -274,7 +297,11 @@ static uint64_t own_get(struct fiber *f, uint32_t *of, uint64_t (*init)(void), i
 #ifndef FIBER_ROOM
 #define FIBER_ROOM ((size_t)8 << 20) /* as a thread's: only what was used takes memory */
 #endif
+#ifdef _WIN32
+#define FIBER_GUARD ((size_t)64 << 10) /* below it: compilers touch each page of a big frame there, so none steps over it */
+#else
 #define FIBER_GUARD ((size_t)1 << 20) /* below it, and wide, since a big frame may step over a narrow one */
+#endif
 #define FIBER_STACK (FIBER_GUARD + FIBER_ROOM)
 #define FIBER_WARM 64  /* so many idle stacks are kept for good */
 #define STACKS_AT_ONCE 64 /* at most, of which the system is asked for the room */
@@ -319,6 +346,26 @@ static JUMP void fiber_jump(place *from, place *to) {
         "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
         "v26", "v27", "v28", "v29", "v30", "v31", "cc", "memory");
 }
+#elif defined(_WIN32)
+/* The system asks the thread's own block where its stack is: to make more of it there when it is used further down, to tell
+ * who needs more than there is, and for exceptions. So that goes along, and the limit is written down before, since the
+ * system has moved it. */
+static JUMP void fiber_jump(place *from, place *to) {
+  __asm__ volatile(
+      "leaq 1f(%%rip), %%rax\n\t"
+      "movq %%rsp, 0(%%rcx)\n\tmovq %%rbp, 8(%%rcx)\n\tmovq %%rax, 16(%%rcx)\n\t"
+      "movq %%gs:0x10, %%rax\n\tmovq %%rax, 32(%%rcx)\n\t"
+      "movq 24(%%rdx), %%rax\n\tmovq %%rax, %%gs:0x08\n\t"
+      "movq 32(%%rdx), %%rax\n\tmovq %%rax, %%gs:0x10\n\t"
+      "movq 40(%%rdx), %%rax\n\tmovq %%rax, %%gs:0x1478\n\t"
+      "movq 0(%%rdx), %%rsp\n\tmovq 8(%%rdx), %%rbp\n\tjmpq *16(%%rdx)\n"
+      "1:\tendbr64\n"
+      : "+c"(from), "+d"(to)
+      :
+      : "rax", "rbx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "xmm0", "xmm1", "xmm2", "xmm3",
+        "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "cc", "memory");
+}
+_Static_assert(offsetof(place, high) == 24 && offsetof(place, limit) == 32 && offsetof(place, low) == 40, "`fiber_jump`");
 #else
 static JUMP void fiber_jump(place *from, place *to) {
   __asm__ volatile(
@@ -427,6 +474,10 @@ static void counts_of(sched *s, const fiber *to) { if (to->as != s->as) pion_rc_
 static void fp_of(sched *s, const fiber *to) { if (to->fp != s->fp && to != &s->idler) fp_set(s->fp = to->fp); }
 static void stack_lend(fiber *f, stack *k) {
   f->stack = k;
+#ifdef _WIN32 /* it may take over from the one before without a switch */
+  f->at.high = k->at.high;
+  f->at.low = k->at.low;
+#endif
   if (!f->of->in->at) return; /* it never leaves this thread */
   if (!k->tid) k->tid = tid_new();
   f->as = k->tid;
@@ -515,7 +566,7 @@ static void sched_ask(sched *s, int64_t wait) {
   ring_ask(s, wait);
   starved_next(s);
 }
-#ifdef __APPLE__
+#ifndef __linux__
 static unsigned ring_ready(const ring *r);
 #endif
 static int fresh_begin(sched *s);
@@ -775,6 +826,11 @@ static inline __attribute__((always_inline)) void fiber_first(sched *s, fiber *f
   f->next = s->ready;
   s->ready = f;
 }
+#ifdef _WIN32
+static void sched_poke(sched *s);
+#else
+#define sched_poke(s) poke((s)->wake_fd)
+#endif
 static int fiber_list(sched *s, fiber *f) { /* 1: the caller has to tell that thread, and then takes back `posting` */
   atomic_fetch_add(&s->posting, 1); /* once it is on the list that thread may go on, and be over, before it was woken */
   fiber *had = atomic_load(&s->posted);
@@ -784,9 +840,9 @@ static int fiber_list(sched *s, fiber *f) { /* 1: the caller has to tell that th
 }
 static void fiber_told(sched *s) {
 #ifdef PION_AIO_TESTING
-  if (atomic_load(&g_post_gap)) usleep((useconds_t)atomic_load(&g_post_gap));
+  if (atomic_load(&g_post_gap)) pause_us(atomic_load(&g_post_gap));
 #endif
-  poke(s->wake_fd);
+  sched_poke(s);
   atomic_fetch_sub(&s->posting, 1);
 }
 static void fiber_post(sched *s, fiber *f) {
@@ -826,7 +882,7 @@ static void fiber_tell(task *t) {
     pthread_mutex_unlock(&s->mu);
   } else {
     atomic_store(&s->told, 1);
-    poke(s->wake_fd);
+    sched_poke(s);
   }
 }
 /* A signal came for this thread's ring. */
@@ -838,7 +894,7 @@ static void sched_heard(sched *s) {
     if (f->in_ring && f->of && (atomic_load(&f->of->cancel) == 1 || atomic_load(&f->of->io->closing))) fiber_cancel(f);
   pthread_mutex_unlock(&s->mu);
 }
-#if defined(PION_AIO_TESTING) && defined(__APPLE__)
+#if defined(PION_AIO_TESTING) && !defined(__linux__)
 static void (*_Atomic g_on_full)(void); /* as if the ring had no room left right now */
 void pion_aio_test_on_full(void (*f)(void)) { atomic_store(&g_on_full, f); }
 #endif
@@ -890,10 +946,12 @@ int32_t pion_aio_test_at_once(int32_t slow, int32_t waited) {
 #define OWN_ERRNO errno
 #endif
 #include "pion_aio_fiber_timers.h"
-/* What each of the two rings has: `sched_ask`, `op_cancel`, `fiber_sleep` until a time, `fiber_poll` until something can be
- * read or written (0 or an error; `bell`: a second descriptor, or -1, that ends it too), `fiber_send`, `fiber_file`. */
+/* What each of the three rings has: `ring_ask`, `op_cancel`, `fiber_sleep` until a time, `fiber_poll` until something can be
+ * read or written (0 or an error; `bell`, see `bell_of`, ends it too), `fiber_file`, and that of Linux `fiber_send`. */
 #ifdef __APPLE__
 #include "pion_aio_fiber_kqueue.h"
+#elif defined(_WIN32)
+#include "pion_aio_fiber_afd.h"
 #else
 #include "pion_aio_fiber_uring.h"
 #endif
@@ -906,8 +964,12 @@ static AWAY int32_t fiber_why(int32_t res, slot *s, io_t *io, task *t, int64_t d
   if (deadline != FOREVER && now_ns() >= deadline) return TIMED_OUT;
   return res == -ECANCELED || res == -EINTR || res == -EAGAIN || res == -ETIME ? 0 : res;
 }
+/* What tells a task that waits for a socket that somebody closed it, where that alone does not end the wait: a descriptor,
+ * which only a listener has, or on Windows the number of its slot (`asks_end`). */
 #ifdef __APPLE__
 static int bell_of(slot *s) { return s ? atomic_load(&s->bell) : -1; }
+#elif defined(_WIN32)
+static int bell_of(const slot *s) { return s ? s->at : -1; }
 #else
 #define bell_of(s) (-1)
 #endif
@@ -930,13 +992,13 @@ static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t dea
     int32_t n;
     fiber_asked(me, s);
     me->roams = 1;
-#ifndef __APPLE__
+#ifdef __linux__
     const sched *on = atomic_load(&me->on);
     if (!on->far || is_hot(on, me)) n = fiber_op(IORING_OP_RECV, s->fd, (uint64_t)(uintptr_t)p, (uint32_t)len, 0, 0, deadline);
     else
 #endif
     { /* the kernel only waits, and it is read when its turn has come */
-      n = fiber_poll(s->fd, POLLIN, -1, deadline);
+      n = fiber_poll(s->fd, POLLIN, bell_of(s), deadline);
       if (n >= 0) n = is_closing(s) ? 0 : recv_away(s->fd, p, len);
     }
     me->roams = 0;
@@ -945,6 +1007,7 @@ static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t dea
     if ((n = fiber_why(n, s, NULL, t, deadline))) return n;
   }
 }
+#ifndef _WIN32
 /* Until `fd` of a batch has something, the time is over or the task was canceled: the caller looks which. */
 static int32_t fiber_until(int fd, int64_t deadline) {
   t_sched->batches++;
@@ -952,6 +1015,7 @@ static int32_t fiber_until(int fd, int64_t deadline) {
   t_sched->batches--;
   return r >= 0 || r == -ECANCELED || r == -EINTR || r == -EAGAIN ? 0 : r;
 }
+#endif
 static AWAY int32_t fiber_nap(io_t *io, task *t, int64_t deadline) {
   fiber *me = t_sched->cur;
   me->roams = 1;
@@ -967,23 +1031,24 @@ int32_t pion_aio_test_asides(void);
 int32_t pion_aio_test_asides(void) { return atomic_load(&g_asides); }
 #endif
 /* What sleeps in its own way (the system's resolver, `blocking`) gets a thread, and the task waits for that. With no
- * thread left it runs here, and holds up the others. */
-static int32_t fiber_aside(int32_t (*f)(void *), void *with) {
+ * thread left it runs here, and holds up the others: never what may wait for one of them (`or_else`, the answer then). */
+static int32_t fiber_aside_or(int32_t (*f)(void *), void *with, int32_t or_else) {
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_asides, 1);
 #endif
   aside a = {.f = f, .with = with, .who = t_sched->cur, .fp = t_sched->fp};
-  if (hand_take(&a)) return f(with);
+  if (hand_take(&a)) return or_else ? or_else : f(with);
   fiber_park(t_sched); /* a cancel does not end it */
   if (a.leaves) hands_join(a.leaves);
   OWN_ERRNO = a.err;
   return a.r;
 }
+static int32_t fiber_aside(int32_t (*f)(void *), void *with) { return fiber_aside_or(f, with, 0); }
 static void aside_run(aside *a) {
   aside_do(a);
   fiber_wake(a->who); /* and nothing of `a` from here on: who waits goes on */
 }
-#ifdef __APPLE__
+#ifndef __linux__
 /* The same on one of the few threads that the `Io` has for the files of its batches, for what ends soon. */
 static int32_t fiber_pool(int64_t io, int32_t (*f)(void *), void *with) {
 #ifdef PION_AIO_TESTING
@@ -1013,6 +1078,18 @@ static int fiber_lookup(const char *name, const char *service, const struct addr
 }
 
 /* ---- A task that needs more stack than it has ---- */
+#define OUT_OF_STACK "aio: a task needs more stack than the 8 MiB it has (recursion without an end?)\n"
+#ifdef _WIN32
+#define STACK_LEFT (64 << 10) /* what stays to say so */
+/* The program ends then as it would when a thread has no more, but Windows would do it without a word. */
+static LONG CALLBACK out_of_stack(EXCEPTION_POINTERS *e) {
+  DWORD n;
+  if (e->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW && t_sched && t_sched->cur->stack)
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), OUT_OF_STACK, sizeof OUT_OF_STACK - 1, &n, NULL);
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+static void watch_stacks(void) { AddVectoredExceptionHandler(0, out_of_stack); }
+#else
 #ifdef __APPLE__
 #define GUARD_HIT SIGBUS
 #else
@@ -1024,8 +1101,7 @@ static void out_of_stack(int sig, siginfo_t *what, void *context) {
   const sched *s = t_sched;
   uintptr_t at = (uintptr_t)what->si_addr, low = s && s->cur->stack ? (uintptr_t)s->cur->stack->low : 0;
   if (low && at >= low && at < low + FIBER_GUARD) {
-    static const char text[] = "aio: a task needs more stack than the 8 MiB it has (recursion without an end?)\n";
-    if (write(2, text, sizeof text - 1) < 0) {}
+    if (write(2, OUT_OF_STACK, sizeof OUT_OF_STACK - 1) < 0) {}
   }
   sigaction(sig, &g_hit_before, NULL); /* it happens again, and ends the program as it always would */
 }
@@ -1039,6 +1115,7 @@ static void watch_stacks(void) {
   sigaction(GUARD_HIT, &ours, NULL);
 }
 #define ALT_STACK ((size_t)64 << 10)
+#endif
 
 /* ---- A task that holds up the others ----
  * It computes for long, or sleeps in something this library knows nothing of. Nothing can be done about it from outside,
@@ -1060,7 +1137,12 @@ static struct {
 } g_stacks;
 static stack *stacks_unused(void);
 static void stacks_free(stack *k);
+#ifdef _WIN32 /* a port goes at once, so nobody keeps one */
+static void rings_look(void) {}
+static int rings_left(void) { return 0; }
+#else
 #include "pion_aio_rings.h"
+#endif
 /* Once a second, but every `HELD_MOST` while a thread with several cores runs tasks: what a task woke waits for it, and when
  * that one does not stop, and nobody looks for something to do, nobody but this thread is there to see it (`soon_seen`). */
 #define HELD_MOST 20000000 /* ns */
@@ -1100,7 +1182,10 @@ int64_t pion_aio_test_watch_calls(void) { return atomic_load(&g_watch_calls); }
 #endif
 /* With `g_watch_lock`: until then, or until something changed. */
 static void watch_until(int64_t at) {
-#ifdef __APPLE__
+#ifdef _WIN32
+  int64_t left = at - now_ns();
+  if (left > 0) cv_wait_ms(&g_watch_call, &g_watch_lock, (DWORD)(left / 1000000) + 1);
+#elif defined(__APPLE__)
   int64_t left = at - now_ns();
   if (left > 0) pthread_cond_timedwait_relative_np(&g_watch_call, &g_watch_lock, &(struct timespec){(time_t)(left / 1000000000), (long)(left % 1000000000)});
 #else
@@ -1121,7 +1206,7 @@ static void soon_seen(void) {
   }
   if (runs) atomic_store(&g_brisk, 1);
   for (sched *s = g_watched; kept && s; s = s->next)
-    if (atomic_load(&s->rests)) { atomic_store(&s->find, 1); poke(s->wake_fd); }
+    if (atomic_load(&s->rests)) { atomic_store(&s->find, 1); sched_poke(s); }
 }
 static void *stall_watch(void *v) {
   (void)v;
@@ -1155,10 +1240,9 @@ static void *stall_watch(void *v) {
 static int watch_begin(void) {
   pthread_t th;
   pthread_attr_t a;
-  sigset_t all, had;
   if (g_watching) return 1;
   if (pthread_attr_init(&a)) return 0;
-#ifndef __APPLE__
+#ifdef __linux__
   pthread_condattr_t c; /* nobody waits for it: also not in the child of a `fork`, though it may say so there */
   pthread_condattr_init(&c);
   pthread_condattr_setclock(&c, CLOCK_MONOTONIC);
@@ -1167,10 +1251,15 @@ static int watch_begin(void) {
 #endif
   pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&a, 128 << 10);
+#ifndef _WIN32
+  sigset_t all, had;
   sigfillset(&all);
   pthread_sigmask(SIG_SETMASK, &all, &had); /* the program's signals are for its own threads */
+#endif
   g_watching = !pthread_create(&th, &a, stall_watch, NULL);
+#ifndef _WIN32
   pthread_sigmask(SIG_SETMASK, &had, NULL);
+#endif
   pthread_attr_destroy(&a);
   return g_watching;
 }
@@ -1193,6 +1282,7 @@ int32_t pion_aio_test_stacks_left(int32_t n) { return atomic_exchange(&g_stacks_
 #else
 #define MAPPED(n) ((void)0)
 #endif
+#ifndef _WIN32
 #ifdef __APPLE__
 #define STACK_FLAG 0
 #else
@@ -1208,6 +1298,7 @@ static char *stack_room(int32_t *n) {
 #endif
   return m;
 }
+#endif
 
 #ifdef __linux__
 /* mprotect costs less but needs two mappings per stack. Leave half of the usual 65530 to the rest of the
@@ -1290,7 +1381,9 @@ static void stack_free(stack *k) {
 #if defined(__SANITIZE_ADDRESS__)
   __asan_unpoison_memory_region(low, FIBER_STACK); /* it ends in the middle; GCC 11 keeps that for the next `mmap` */
 #endif
-#ifdef __linux__
+#ifdef _WIN32
+  VirtualFree(low, 0, MEM_RELEASE);
+#elif defined(__linux__)
   area *a = k->area;
   if (a) {
     madvise(low + FIBER_GUARD, FIBER_ROOM, MADV_DONTNEED);
@@ -1350,7 +1443,7 @@ static void stacks_tidy(sched *s) {
 /* Another thread may keep idle ones, and sleep: it hears of it, and lets go of them. It is there while it is on that list. */
 static void stacks_lack(void) {
   pthread_mutex_lock(&g_watch_lock);
-  for (sched *s = g_watched; s; s = s->next) if (s != t_sched) poke(s->wake_fd);
+  for (sched *s = g_watched; s; s = s->next) if (s != t_sched) sched_poke(s);
   pthread_mutex_unlock(&g_watch_lock);
 }
 static void stacks_share(sched *s) {
@@ -1370,6 +1463,30 @@ static void stack_put(sched *s, stack *k) {
   s->idle = k;
 }
 static void fiber_main(void);
+#define STACK_TOP ((sizeof(stack) + 63) & ~(size_t)63)
+#ifdef _WIN32
+/* A new one. Its room is only reserved. The upper end is there, a page below that tells the system when more is needed, and
+ * from then on it makes more as for a thread's own stack (`fiber_jump` says where that is). */
+#define STACK_THERE ((size_t)12 << 10)
+#define PAGE ((size_t)4 << 10)
+static stack *stack_map(sched *s) {
+  char *m = VirtualAlloc(NULL, FIBER_STACK, MEM_RESERVE, PAGE_READWRITE), *high = m + FIBER_STACK, *limit = high - STACK_THERE;
+  DWORD was;
+  (void)s;
+  if (!m) return NULL;
+  if (!VirtualAlloc(limit - PAGE, PAGE + STACK_THERE, MEM_COMMIT, PAGE_READWRITE) || !VirtualProtect(limit - PAGE, PAGE, PAGE_READWRITE | PAGE_GUARD, &was)) {
+    VirtualFree(m, 0, MEM_RELEASE);
+    return NULL;
+  }
+  MAPPED(1);
+  stack *k = (stack *)(void *)(high - STACK_TOP);
+  k->low = m;
+  void **top = (void **)(void *)k - 7; /* where a caller would be, and above it the four places that each function has there */
+  *top = NULL;
+  k->at = (place){.sp = top, .ip = (void *)(uintptr_t)fiber_main, .high = high, .limit = limit, .low = m};
+  return k;
+}
+#else
 /* A new one. The room for several is taken at once, twice as many each time; what lies there costs nothing yet. */
 static char *protected_stack(sched *s) {
   if (!s->nroom) {
@@ -1397,7 +1514,7 @@ static stack *stack_map(sched *s) {
   if (!m) return NULL;
   s->nmade++;
   MAPPED(1);
-  stack *k = (stack *)(void *)(m + FIBER_STACK - ((sizeof(stack) + 63) & ~(size_t)63));
+  stack *k = (stack *)(void *)(m + FIBER_STACK - STACK_TOP);
 #ifdef __linux__
   k->area = a;
   k->tid = 0;
@@ -1418,6 +1535,7 @@ static stack *stack_map(sched *s) {
 #endif
   return k;
 }
+#endif
 #if defined(PION_AIO_TESTING) && defined(__linux__)
 /* Try the first stack and the ones after FIRST_STACKS without mapping 144 GB in each test.
  * An empty scheduler asks for just one ordinary stack and has no room left over. */
@@ -1435,6 +1553,13 @@ void *pion_aio_test_map(int many, int old, char **low, int *light) {
 }
 void pion_aio_test_unmap(void *p) { stack_free(p); }
 #endif
+static void room_back(sched *s) {
+#ifdef _WIN32
+  (void)s; /* each has a room of its own */
+#else
+  if (s->nroom) munmap(s->room, (size_t)s->nroom * FIBER_STACK);
+#endif
+}
 static stack *stack_try(sched *s) {
 #ifdef PION_AIO_TESTING
   int32_t left = atomic_load(&g_stacks_left);
@@ -1592,16 +1717,22 @@ static int32_t sched_enter(void) {
     int32_t e = ring_begin(s);
     if (e < 0) { free(s); return e; }
     if (!idler_new(s)) {
-      if (s->nroom) munmap(s->room, (size_t)s->nroom * FIBER_STACK);
+      room_back(s);
       ring_end(s);
       free(s);
       return -ENOMEM;
     }
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, watch_stacks);
+#ifdef _WIN32
+    ULONG left = STACK_LEFT;
+    SetThreadStackGuarantee(&left); /* of whichever stack the thread is on */
+    __asm__("movq %%gs:0x08, %0\n\tmovq %%gs:0x1478, %1" : "=r"(s->first.at.high), "=r"(s->first.at.low));
+#else
     stack_t had;
     if (!sigaltstack(NULL, &had) && (had.ss_flags & SS_DISABLE) && (s->alt = malloc(ALT_STACK)))
       sigaltstack(&(stack_t){.ss_sp = s->alt, .ss_size = ALT_STACK}, NULL);
+#endif
     s->cur = &s->first;
     s->held_at = -1;
     pthread_mutex_init(&s->mu, NULL);
@@ -1631,10 +1762,12 @@ static void sched_exit(void) {
   pthread_mutex_unlock(&g_watch_lock);
   idler_leave(s);
   stacks_leave(s->idle, s->idle_last, s->nidle); /* the next one to open a group may want them; else `stall_watch` gives them back */
-  if (s->nroom) munmap(s->room, (size_t)s->nroom * FIBER_STACK);
+  room_back(s);
   while (atomic_load(&s->posting)) sched_yield(); /* `fiber_post` */
+#ifndef _WIN32
   if (s->alt) sigaltstack(&(stack_t){.ss_flags = SS_DISABLE}, NULL);
   free(s->alt);
+#endif
   ring_end(s);
   for (fiber *f = s->spare, *next; f; f = next) { next = f->next; free(f); }
   t_sched = NULL;

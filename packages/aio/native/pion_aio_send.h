@@ -154,7 +154,7 @@ static void news_signal(news *w) {
   if (!w->n) return;
   POST_GAP();
   for (int32_t i = 0; i < w->n; i++) {
-    poke(w->to[i].s->wake_fd);
+    sched_poke(w->to[i].s);
     atomic_fetch_sub(&w->to[i].s->posting, 1);
   }
   w->n = 0;

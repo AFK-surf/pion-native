@@ -72,11 +72,12 @@ let scripted = aio::Fake::new().io() // or a test writes down what happens
 | `Iocp` | the I/O completion port of Windows for batches, and a thread pool for files |
 | `Threads` | a thread for every operation that waits |
 | `Single` | the calling thread alone; nothing runs in the background |
-| `Fibers` | an experiment on Linux and macOS: many tasks on one thread, or on several with `cores=`, and io_uring or a kqueue for everything that waits |
+| `Fibers` | an experiment on Linux, macOS and Windows: many tasks on one thread, or on several with `cores=` (not on Windows yet), and io_uring, a kqueue or a completion port for everything that waits |
 | `Fake` | no kernel, no network, no disk: the test decides what arrives and what finishes first |
 
-Linux has `Uring`, `Epoll` and `Fibers` (x86-64 and arm64), macOS has `Kqueue` and `Fibers`, iOS has `Kqueue`, Windows (10 and later) has `Iocp`, and all of them have
-`Threads` and `Single`; asking for one of another system answers `Unsupported`. On Android the package builds and every
+Linux has `Uring`, `Epoll` and `Fibers` (x86-64 and arm64), macOS has `Kqueue` and `Fibers`, iOS has `Kqueue`, Windows (10 and later) has `Iocp` and,
+in a program for x86-64 that MinGW builds, `Fibers`, and all of them have `Threads` and `Single`; asking for one of another system answers
+`Unsupported`, and `aio::Backend::Fibers.why_not()` says why in a sentence for a log. On Android the package builds and every
 `Io::open` answers that; `Fake::new` panics there and says so. A program cannot plug in an implementation of its own yet.
 
 ## Direct calls and tasks
@@ -312,7 +313,7 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
 ```
 
 With this line the server above, not a word of it changed, holds thousands of clients on one thread, and io_uring does all
-its waiting, on macOS (since 0.11.0) a kqueue. Every task has a stack of its own. While it waits, others run: in a call of this library, and also in Pion's
+its waiting, on macOS (since 0.11.0) a kqueue, on [Windows](#fibers-on-windows) (after 0.12.1) a completion port. Every task has a stack of its own. While it waits, others run: in a call of this library, and also in Pion's
 own `Channel`, `Mutex`, `scope` and `sleep_ms`. `Auto` never takes it, and it may change or go. What to know before you
 try it:
 
@@ -326,7 +327,7 @@ try it:
   and the program's memory was damaged, when another thread sent to it just as some 255 operations of its thread had not gone to the system yet.
 - **By itself it uses one core**: every task runs on the thread that opened its group. `open(.., cores=4)` lets it use up to
   four, `cores=0` as many as the process may use, by its affinity and by the limit of its container (`cpu.max`; on macOS all the machine has), and the
-  program stays the same. The threads come when there is work for them and stay until `shutdown`. It is worth it for thousands
+  program stays the same. On Windows it is one for now, whatever `cores` says. The threads come when there is work for them and stay until `shutdown`. It is worth it for thousands
   of connections, or where each task computes for more than some 10 to 20 µs; [smaller ones](#more-than-one-core) get slower.
 - **On one core, tasks go on in groups when many are busy** (after 0.12.1). Once 112 can go on at once, 64 of
   them go on again and again for 1 to 4 ms, then the next ones, since what they need is still in the processor's cache. When fewer than 96 can,
@@ -353,13 +354,13 @@ try it:
 - Another task may run wherever yours waits. A `Mutex` keeps them out all the same.
 - A task has 8 MiB of stack, as a thread does, and only what it used takes memory. One that needs more ends the program with
   a message that says so, unless the program handles `SIGSEGV` (on macOS `SIGBUS`) itself. A single C function whose own variables take more than
-  1 MiB may step over the guard below the stack and write into something else, as on any thread.
+  1 MiB may step over the guard below the stack and write into something else, as on any thread (not on Windows, whose compilers touch each page).
 - A `Mutex` that somebody took while no `Io` with `Fibers` was open, and still has, is one this library knows nothing of: a
   task that wants it keeps its thread asleep until it is free. Open the `Io` first.
 - Files: a read that the page cache can answer and a write of up to 64 KiB through the cache are done at once, since the ring
   takes some ten times as long for a small write. Everything else waits in the ring. The system may keep a write waiting when
   too much is not on the disk yet; when that kept the thread for more than 1 ms, twice in a row, writes go through the ring
-  for a hundred times as long, then it tries again. On macOS nothing can wait for a file but a thread: a small read and a small
+  for a hundred times as long, then it tries again. On macOS and Windows nothing can wait for a file but a thread: a small read and a small
   write are done at once, and go to one of the threads for files (32 at most) for as long as such a call was seen to wait; large
   ones, `sync` and `direct` always do.
 - A task has its stack from its first step to its last, so ten thousand that never wait need one, for all of them. Whoever
@@ -372,19 +373,39 @@ try it:
 - Where the kernel refuses that call, `Fibers` keeps using `mprotect`. With `vm.max_map_count` at 65530, other mappings
   leave room for about 32,000 stacks. If `start` or `concurrent` reports `Os(12)`, check available memory and that limit.
   Use fewer tasks at once, raise the mapping limit if appropriate, or use a kernel with the new call. A task already
-  accepted waits for a free stack. On macOS we tried 20,000 tasks at once.
+  accepted waits for a free stack. On macOS we tried 20,000 tasks at once, on Windows 10,000.
 - A read or write of a file goes on to its end when its task is canceled, as with threads.
-- If io_uring itself fails, or on macOS the kqueue, the program ends: with io_uring the kernel may still be writing to
-  what the tasks gave it, and without a kqueue no task could be told to go on.
+- If io_uring itself fails, or on macOS the kqueue, on Windows the completion port, the program ends: with io_uring the kernel may still be
+  writing to what the tasks gave it, and without the other two no task could be told to go on.
 - AddressSanitizer and ThreadSanitizer have to be told of each change of the stack. That is done where the C part is built
   with one of them (GCC's `-fsanitize=address` or `thread`), and nothing is known of other such tools.
 - **It needs `pionc` to link the program.** Pion's own waits come to this library through the linker (`--wrap`, on macOS
-  `-interposable`, in this package's `pion.toml`). A program that something else links gets `Unsupported` from `open`.
+  `-interposable`, in this package's `pion.toml`). A program that something else links gets `Unsupported` from `open`, and so does one
+  for Windows that is built with MSVC, whose linker has no such flag.
   So does one that is linked for a macOS before 12 (`MACOSX_DEPLOYMENT_TARGET`), unless its own `pion.toml` adds
   `-Wl,-bind_at_load` to the `flags` of `[link.macos]`. In every program with this package a `Channel` is
-  this library's own on Linux and macOS because of that, also without `Fibers`, and does what Pion's does; between threads
+  this library's own on Linux, macOS and Windows (with MinGW) because of that, also without `Fibers`, and does what Pion's does; between threads
   a value took 13 to 37% less time than with Pion's (Linux, four of GitHub's machines). A call of a `Mutex` goes through this
-  library: 2 to 4 ns more on Linux; on macOS neither was measured.
+  library: 2 to 4 ns more on Linux; on macOS and Windows neither was measured.
+
+### `Fibers` on Windows
+
+The program stays the same there too. What is particular to it, beside what stands above:
+
+- **It is slower than Go or `zio` there for now**, by some 10 to 20% with small messages. A task waits for its socket by a question
+  to AFD, the driver behind Windows' sockets, as libuv and Rust's `mio` do. An echo server in C that waits that way gave 7.5% fewer answers with 16
+  connections, 13% with 256 and 19% with 2048 than one that waits as Go and `zio` do (medians of six of GitHub's
+  machines, one core serving). A program on this library was not measured yet. The next step is to wait by `ProcessSocketNotifications`:
+  in that echo server it gave 9% and 11% more answers than theirs with 16 and 256 connections, and 5% fewer with 2048. Microsoft has a document for that
+  one and none for AFD, which then stays for older systems.
+- Windows Server 2025 is what the tests run on. **Nothing was tried on Windows 10 or 11**, nor on arm64, where `open` answers `Unsupported`.
+- One core serves all tasks for now.
+- A task that waits for a `Batch` of its own keeps a thread for as long as it waits; the other tasks go on. With no thread
+  left `wait` answers `NoConcurrency`, and what is under way goes on.
+- A time limit or a `sleep` of up to a second ended at most 0.6 ms late there; longer ones end up to a clock tick late (16 ms), as all do without
+  `Fibers`.
+- `open` answers `Unsupported` as well in a program for which the processor keeps a second list of where its calls return to (a "hardware-enforced
+  stack protection" that somebody turned on for it): no task could have a stack of its own there.
 
 ### What was measured of `Fibers`
 
@@ -681,7 +702,7 @@ On macOS and iOS, whichever implementation runs:
 - `direct=true` reads and writes past the cache, but the system may still use what the cache already holds.
 - A block device cannot be opened (`Invalid`).
 - Only on iOS, and where something else than `pionc` linked the program: `io.take` and `io.put` hear of a cancel up to 50 ms
-  late, and a `put` that waits for room looks once a millisecond. On Windows that is always so.
+  late, and a `put` that waits for room looks once a millisecond. On Windows that is so in a program built with MSVC.
 - A listener keeps at most 128 clients waiting, unless the system was told otherwise (`kern.ipc.somaxconn`).
 
 On Windows, whichever implementation runs:
@@ -690,7 +711,7 @@ On Windows, whichever implementation runs:
   in the connection's buffer: of a direct `send` that is 128 KiB at a time, of a batch the whole. So a peer that does not
   read is noticed a little later than on Linux.
 - After a connection broke, `send` may say `Os(104)` or `Os(103)` where Linux says `Os(32)`.
-- Time limits end up to a clock tick late (about 16 ms, unless the program asked the system for a finer one).
+- Time limits end up to a clock tick late (about 16 ms, unless the program asked the system for a finer one), except those of a task of `Fibers`.
 - `sync` needs a file opened for writing, else `Os(9)`.
 - `rename` never replaces a directory, not even an empty one, and may be refused while somebody has the file open that it
   would replace: `Os(13)`. A path longer than 259 characters needs Windows' own setting for long paths.
@@ -705,7 +726,7 @@ called `shutdown` on the `Io` it runs in.
 
 `Auto` tries io_uring with a real operation, and takes epoll where the kernel or a container refuses it. Many containers do:
 the rules that Docker and others have for system calls (seccomp) leave io_uring out. On Linux `Fibers` cannot be opened there. On Windows
-it takes `Iocp`, on macOS and iOS `Kqueue`. `io.info()` tells which one runs and why. Asking for `Uring` by name fails instead of quietly taking another. Direct calls are the
+it takes `Iocp`, on macOS and iOS `Kqueue`. `io.info()` tells which one runs and why, and `why_not()` of a backend why it cannot be opened. Asking for `Uring` by name fails instead of quietly taking another. Direct calls are the
 same code on every backend: one thread that waits for one thing gains nothing from io_uring.
 
 `Auto` prefers io_uring because many `direct` reads at once cost a fraction of what they cost with epoll and threads, and
@@ -776,10 +797,10 @@ Processor time for one read of 4 KB at a random place, in µs (range over three 
 Reading a file from front to back is no faster with io_uring. The numbers for reading are those of the C part;
 the Pion side adds a little to each operation.
 
-On Windows and macOS nothing about speed has been measured at all. What was checked there is that it works: the test suite
+On macOS nothing about speed has been measured at all, and on Windows no more than [stands above](#fibers-on-windows). What was checked there is that it works: the test suite
 runs on GitHub's Windows Server 2025 and macOS 15 machines, for every change, the C part and a program in Pion on every
-implementation, and ran on a Mac with macOS 27.3. `Fibers` runs in the same tests on macOS, on
-arm64 alone; for a Mac with an Intel processor it was only compiled. For iOS the
+implementation, and ran on a Mac with macOS 27.3. `Fibers` runs in the same tests, on macOS on
+arm64 alone (for a Mac with an Intel processor it was only compiled), on Windows on x86-64 with MinGW. For iOS the
 C part was compiled, for devices and for the simulator; nothing ever ran there, neither on a device nor in the simulator.
 
 ## Limits

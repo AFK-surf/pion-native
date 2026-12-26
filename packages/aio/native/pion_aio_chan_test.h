@@ -166,11 +166,21 @@ static void test_chan_drain(void) {
 static pthread_t g_sleeper;
 static void *g_sleeper_stack;
 enum { GONE = 1 << 20 };
+#ifdef _WIN32 /* the system's own stacks go with their threads */
+#define stack_for(at, from) (*(from) = NULL, (void)(at))
+#define stack_gone(from) ((void)(from))
+#else
+static void stack_for(pthread_attr_t *at, void **from) {
+  *from = mmap(NULL, GONE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(*from != MAP_FAILED && !pthread_attr_setstack(at, *from, GONE));
+}
+static void stack_gone(void *from) { CHECK(!munmap(from, GONE)); }
+#endif
 static void lets_it_go(int32_t at) {
   if (at == 1) g_waits++;
   if (at != 4) return;
   CHECK(!pthread_join(g_sleeper, NULL)); /* its time was over */
-  CHECK(!munmap(g_sleeper_stack, GONE));
+  stack_gone(g_sleeper_stack);
 }
 static void test_chan_stack_gone(void) {
   chan *c = CHAN(1);
@@ -178,14 +188,15 @@ static void test_chan_stack_gone(void) {
   pthread_attr_t at;
   g_waits = 0;
   pion_aio_test_gap(lets_it_go);
-  g_sleeper_stack = mmap(NULL, GONE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  CHECK(g_sleeper_stack != MAP_FAILED && !pthread_attr_init(&at) && !pthread_attr_setstack(&at, g_sleeper_stack, GONE));
+  CHECK(!pthread_attr_init(&at));
+  stack_for(&at, &g_sleeper_stack);
   CHECK(!pthread_create(&g_sleeper, &at, takes_one, &a));
   until_waits(1);
   int32_t r = __wrap_pion_chan_try_send(c, 5);
   IS(r, 1);
   if (a.r < 0) { /* this thread was held up until the other had left: nothing was shown */
-    CHECK(!pthread_join(g_sleeper, NULL) && !munmap(g_sleeper_stack, GONE));
+    CHECK(!pthread_join(g_sleeper, NULL));
+    stack_gone(g_sleeper_stack);
   } else IS(a.v, 5);
   pion_aio_test_gap(NULL);
   pthread_attr_destroy(&at);
@@ -222,8 +233,8 @@ static void test_chan_idle(void) { /* what a thread keeps back for itself goes b
   CHECK(!pthread_join(t, NULL));
   pion_rc_dec(c);
 }
-/* What ends the program, and what it says then. */
-#if !defined(__SANITIZE_THREAD__)
+/* What ends the program, and what it says then: seen in the child of a `fork`. */
+#if !defined(__SANITIZE_THREAD__) && !defined(_WIN32)
 static void ends_with(void (*f)(void), const char *why) {
   char said[200] = {0};
   int p[2], how;
@@ -1118,7 +1129,7 @@ static void test_chan_alone(void) {
 #ifdef __linux__
   RUN(test_chan_signal());
 #endif
-#if !defined(__SANITIZE_THREAD__)
+#if !defined(__SANITIZE_THREAD__) && !defined(_WIN32)
   RUN(test_chan_ends());
 #endif
   pion_aio_test_gap(NULL);

@@ -1457,6 +1457,46 @@ static void test_poller_wait_us(void) {
     CHECK(pion_udp_poller_wait_us(p, ev, 4, 1000) == PION_UDP_E_BAD_HANDLE, "closed poller");
 }
 
+#if defined(__APPLE__)
+static void *poller_background_thread(void *unused) {
+    (void)unused;
+    CHECK(pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0) == 0, "set background QoS");
+    int64_t p = open_poller();
+    int64_t rx = bind_v4();
+    int64_t tx = bind_v4();
+    pion_udp_event_t ev[2];
+    CHECK(pion_udp_poller_add(p, rx, 7, PION_UDP_EVENT_READ) == 0, "add");
+
+    CHECK(send_simple(tx, local_addr(rx), -1, (const uint8_t *)"a", 1, 0) == 0, "send");
+    CHECK(pion_udp_poller_wait_us(p, ev, 2, 1000000) == 1 && ev[0].token == 7 &&
+              ev[0].events == PION_UDP_EVENT_READ, "readable socket ends the wait");
+    drain_socket(rx);
+    CHECK(pion_udp_poller_wake(p) == 0, "wake");
+    CHECK(pion_udp_poller_wait_us(p, ev, 2, 1000000) == 1 && ev[0].events == PION_UDP_EVENT_WAKE,
+          "waker ends the wait");
+
+    int timely = 0;
+    for (int i = 0; i < 15; i++) {
+        int64_t start = pion_udp_monotonic_ns();
+        CHECK(pion_udp_poller_wait_us(p, ev, 2, 5000) == 0, "5 ms idle wait");
+        int64_t elapsed = pion_udp_monotonic_ns() - start;
+        CHECK(elapsed >= 5000000LL, "early timeout after %lld ns", (long long)elapsed);
+        timely += elapsed < 22000000LL;
+    }
+    // Ignore occasional scheduler delays while catching systematic timer coalescing.
+    CHECK(timely >= 8, "only %d of 15 background waits finished within 22 ms", timely);
+    CHECK(pion_udp_poller_close(p) == 0, "close poller");
+    CHECK(pion_udp_close(tx) == 0 && pion_udp_close(rx) == 0, "close sockets");
+    return NULL;
+}
+
+static void test_poller_background(void) {
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, poller_background_thread, NULL) == 0, "start background waiter");
+    CHECK(pthread_join(thread, NULL) == 0, "join background waiter");
+}
+#endif
+
 typedef struct wait_ctx {
     int done;                       // atomic: the thread is about to end
     int64_t poller;
@@ -2956,6 +2996,9 @@ int main(int argc, char **argv) {
         {"poller_wake_before_wait", test_poller_wake_before_wait},
         {"poller_idle_without_slices", test_poller_idle},
         {"poller_wait_us", test_poller_wait_us},
+#if defined(__APPLE__)
+        {"poller_background", test_poller_background},
+#endif
         {"poller_ends_infinite_wait", test_poller_ends_infinite_wait},
         {"poller_wait_us_ends", test_poller_wait_us_ends},
         {"poller_wait_us_longest", test_poller_wait_us_longest},

@@ -137,6 +137,7 @@ static void pion_udp_cond_broadcast(pion_udp_cond_t *c) { WakeAllConditionVariab
 #if defined(PION_UDP_APPLE)
 #include <TargetConditionals.h>
 #include <dlfcn.h>
+#include <sys/event.h>
 #endif
 
 // Never raise SIGPIPE from a send after shutdown (Apple sets SO_NOSIGPIPE on the socket).
@@ -646,6 +647,7 @@ typedef struct pollfd pion_udp_pollfd_t;
 static int os_poll(pion_udp_pollfd_t *fds, int n, int timeout_ms) { return poll(fds, (nfds_t)n, timeout_ms); }
 #endif
 
+#if !defined(PION_UDP_APPLE)
 // os_poll for `left_ns` nanoseconds (0 or less: does not wait), as finely as the system can: `ppoll`, or on systems
 // without it `select` for what is left below 20 ms when every descriptor fits its set. Otherwise whole milliseconds,
 // rounded up. `forever` ignores `left_ns`.
@@ -715,6 +717,8 @@ static int os_poll_ns(pion_udp_pollfd_t *fds, int n, int64_t left_ns, int foreve
     return os_poll(fds, n, ms > INT_MAX ? INT_MAX : (int)ms);
 #endif
 }
+
+#endif
 
 // `events`: bit 0 readable, bit 1 writable.
 static void set_pollfd(pion_udp_pollfd_t *pfd, pion_udp_fd_t fd, int32_t events) {
@@ -1188,6 +1192,9 @@ typedef struct pion_udp_poller {
     pion_udp_lock_t lock;
     pion_udp_fd_t wake_rx;
     pion_udp_fd_t wake_tx;          // PION_UDP_BAD_FD once closed by wake_break
+#if defined(PION_UDP_APPLE)
+    int kq;                         // owned by the sole waiter until its pin drains
+#endif
     int32_t broken;                 // the status that ended the channel, or 0
     uint8_t waiting;                // a thread is inside pion_udp_poller_wait
     uint8_t signaled;               // the channel was written since the last drain
@@ -1328,6 +1335,107 @@ static int32_t wake_open(pion_udp_fd_t *rx, pion_udp_fd_t *tx) {
     return 0;
 #endif
 }
+
+#if defined(PION_UDP_APPLE)
+static int open_kqueue(int wake_rx) {
+    int kq = kqueue();
+    if (kq < 0) {
+        return -1;
+    }
+    struct kevent wake;
+    EV_SET(&wake, wake_rx, EVFILT_READ, EV_ADD, 0, 0, NULL);
+    if (fcntl(kq, F_SETFD, FD_CLOEXEC) < 0 || kevent(kq, &wake, 1, NULL, 0, NULL) < 0) {
+        int e = errno;
+        close_fd(kq);
+        errno = e;
+        return -1;
+    }
+    return kq;
+}
+
+// Install just the pinned snapshot. Registry edits wake this pass, and the next pass
+// installs the edited interests. Drop the filters before releasing the pins, while
+// the descriptors and their udata indices still identify the same sockets.
+static int poller_kqueue_wait(pion_udp_poller_t *p, pion_udp_pollfd_t *fds, int n, int64_t left, int forever) {
+    if (p->kq < 0) {
+        p->kq = open_kqueue(fds[0].fd);
+        if (p->kq < 0) {
+            return -1;
+        }
+    }
+    struct kevent changes[2 * PION_UDP_POLLER_MAX_SOCKETS + 1];
+    struct kevent events[2 * PION_UDP_POLLER_MAX_SOCKETS + 2];
+    int count = 0;
+    for (int i = 1; i < n; i++) {
+        void *index = (void *)(uintptr_t)i;
+        if (fds[i].events & POLLIN) {
+            EV_SET(&changes[count], fds[i].fd, EVFILT_READ, EV_ADD, 0, 0, index);
+            count++;
+        }
+        if (fds[i].events & POLLOUT) {
+            EV_SET(&changes[count], fds[i].fd, EVFILT_WRITE, EV_ADD, 0, 0, index);
+            count++;
+        }
+    }
+    const struct timespec zero = {0, 0};
+    if (!forever && left > 0) {
+        // A relative kevent timeout is coalesced on background threads.
+        EV_SET(&changes[count], 0, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, left, NULL);
+        count++;
+    }
+    int hits = kevent(p->kq, changes, count, events, (int)(sizeof(events) / sizeof(events[0])),
+                      !forever && left <= 0 ? &zero : NULL);
+    int e = hits < 0 ? errno : 0;
+    for (int i = 0; i < hits; i++) {
+        const struct kevent *event = &events[i];
+        uintptr_t index = (uintptr_t)event->udata;
+        if (event->flags & EV_ERROR) {
+            if (index > 0 && index < (uintptr_t)n && event->data == EBADF) {
+                fds[index].revents |= POLLNVAL;
+            } else if (e == 0) {
+                e = (int)event->data;
+            }
+        } else if (event->filter != EVFILT_TIMER && index < (uintptr_t)n && event->ident == (uintptr_t)fds[index].fd) {
+            fds[index].revents |= event->filter == EVFILT_READ ? POLLIN : POLLOUT;
+            if (event->flags & EV_EOF) {
+                fds[index].revents |= POLLHUP;
+            }
+        }
+    }
+
+    if (count != 0) {
+        // Changes may have been applied even on EINTR. Receipt mode checks every
+        // deletion, including a one-shot timer that already removed itself.
+        for (int i = 0; i < count; i++) {
+            changes[i].flags = EV_DELETE | EV_RECEIPT;
+            changes[i].fflags = 0;
+            changes[i].data = 0;
+        }
+        int removed = kevent(p->kq, changes, count, events, count, &zero);
+        int cleanup = removed < 0 ? errno : removed != count ? EIO : 0;
+        for (int i = 0; i < removed; i++) {
+            if ((events[i].flags & EV_ERROR) == 0) {
+                cleanup = EIO;
+            } else if (events[i].data != 0 && events[i].data != ENOENT && events[i].data != EBADF) {
+                cleanup = (int)events[i].data;
+            }
+        }
+        if (cleanup != 0) {
+            // Discard the queue if it might still contain an old registration.
+            close_fd(p->kq);
+            p->kq = -1;
+            if (e == 0 && cleanup != EINTR) {
+                e = cleanup;
+            }
+        }
+    }
+    if (e != 0) {
+        errno = e;
+        return -1;
+    }
+    return hits;
+}
+#endif
 
 // Ends the channel for good (`p->lock` held): the write end closes, so the OS poll in progress and
 // every later one return at once. All writes happen under the same lock, so none can reach a reused
@@ -1537,6 +1645,14 @@ int64_t pion_udp_poller_open(void) {
     if (rc != 0) {
         return rc;
     }
+#if defined(PION_UDP_APPLE)
+    int kq = open_kqueue(rx);
+    if (kq < 0) {
+        int e = errno;
+        wake_close(rx, tx);
+        return os_status(e);
+    }
+#endif
     poller_locks_init();
     pion_udp_poller_t *p = NULL;
     uint32_t idx = 0;
@@ -1552,12 +1668,18 @@ int64_t pion_udp_poller_open(void) {
     }
     pion_udp_unlock(&g_table_lock);
     if (p == NULL) {
+#if defined(PION_UDP_APPLE)
+        close_fd(kq);
+#endif
         wake_close(rx, tx);
         return PION_UDP_E_TABLE_FULL;
     }
     pion_udp_lock(&p->lock);
     p->wake_rx = rx;
     p->wake_tx = tx;
+#if defined(PION_UDP_APPLE)
+    p->kq = kq;
+#endif
     p->broken = 0;
     p->waiting = 0;
     p->signaled = 0;
@@ -1597,8 +1719,17 @@ int32_t pion_udp_poller_close(int64_t poller) {
     pion_udp_lock(&p->lock);
     pion_udp_fd_t rx = p->wake_rx;
     p->wake_rx = PION_UDP_BAD_FD;
+#if defined(PION_UDP_APPLE)
+    int kq = p->kq;
+    p->kq = -1;
+#endif
     p->count = 0;
     pion_udp_unlock(&p->lock);
+#if defined(PION_UDP_APPLE)
+    if (kq >= 0) {
+        close_fd(kq);
+    }
+#endif
     close_fd(rx);
 
     pion_udp_lock(&g_table_lock);
@@ -1824,7 +1955,11 @@ static int32_t poller_wait_ns(int64_t poller, pion_udp_event_t *out_events, int3
 #if defined(PION_UDP_TESTING)
             (void)__atomic_fetch_add(&g_test_poller_os_polls, 1, __ATOMIC_SEQ_CST);
 #endif
+#if defined(PION_UDP_APPLE)
+            rc = poller_kqueue_wait(p, fds, npin + 1, ready ? 0 : left, forever && !ready);
+#else
             rc = os_poll_ns(fds, npin + 1, ready ? 0 : left, forever && !ready);
+#endif
             e = rc < 0 ? last_error() : 0;
         }
         wake_ready = rc > 0 && fds[0].revents != 0;

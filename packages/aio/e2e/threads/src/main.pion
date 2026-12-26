@@ -771,6 +771,76 @@ fn network(io : aio::Io) -> Unit {
   refused(io.receive_from(a, room, timeout_ms=20L), aio::IoError::TimedOut, "nobody answers")
 }
 
+/// The message `n` of the task `id`: both numbers, then what only this one has, as long as only this one is.
+fn message(id : Int, n : Int) -> Bytes {
+  let m = Bytes::new(2 + (id * 1009 + n * 4001) % 5000)
+  fill(m, id * 100 + n)
+  m[0] = id.to_byte()
+  m[1] = n.to_byte()
+  m
+}
+
+fn receive_whole(io : aio::Io, c : aio::Conn, len : Int) -> Bytes {
+  let all = Bytes::new(len)
+  let mut got = 0
+  while got < len {
+    let n = must(io.recv(c, all, from=got, timeout_ms=20000L), "recv")
+    expect(n > 0, "the end came too early")
+    got = got + n
+  }
+  all
+}
+
+// Several tasks send on one connection at once: each message arrives whole, and those of one task in their order. A limit
+// that passes meanwhile leaves no half of one either.
+fn together(io : aio::Io) -> Unit {
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  let c = must(io.connect("127.0.0.1", must(io.port(l), "port")), "connect")
+  let s = must(io.accept(l), "accept")
+  io.group(fn(g) {
+    for id in 0..<CLIENTS {
+      let _ = must(
+        io.concurrent(g, fn() {
+          for n in 0..<ROUNDS {
+            must(io.send(c, message(id, n)), "send")
+          }
+        }),
+        "concurrent",
+      )
+    }
+    let next = Array::make(CLIENTS, 0)
+    for _ in 0..<CLIENTS * ROUNDS {
+      let head = receive_whole(io, s, 2)
+      let id = head[0].to_int()
+      let n = head[1].to_int()
+      expect(id < CLIENTS && n == next[id], "the next one of its task")
+      let want = message(id, n)
+      expect(want.length() == 2 || receive_whole(io, s, want.length() - 2) == want.slice(2, want.length()), "a whole one")
+      next[id] = n + 1
+    }
+  })
+  // Nobody reads: at some time one no longer goes out in time. What has begun goes on in front of the next one.
+  let part = Bytes::new(100000)
+  fill(part, 7)
+  let mut sent = 0
+  while io.send(c, part, timeout_ms=20L) is Ok(_) {
+    sent = sent + 1
+  }
+  io.group(fn(g) {
+    let last = must(io.concurrent(g, fn() { io.send(c, "last".to_bytes()) }), "concurrent")
+    for _ in 0..<sent {
+      expect(receive_whole(io, s, part.length()) == part, "one that was sent")
+    }
+    let rest = receive_whole(io, s, 4)
+    if rest != "last".to_bytes() {
+      expect(rest == part.slice(0, 4), "either nothing of it")
+      expect(receive_whole(io, s, part.length() - 4) == part.slice(4, part.length()), "or all")
+      expect(receive_whole(io, s, 4) == "last".to_bytes(), "and the next one behind it")
+    }
+    must(io.wait(last), "the last one")
+  })
+}
+
 // A wait for a datagram ends when somebody cancels it, or closes the socket.
 fn network_waits(io : aio::Io) -> Unit {
   let s = must(io.bind("127.0.0.1", 0), "bind")
@@ -929,12 +999,14 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
     expect(r, "one thread cannot promise side by side")
   } else {
     tasks(io, w)
+    together(io)
     network_waits(io)
     queues(io)
     if backend == aio::Backend::Fibers {
       io.group(fn(g) {
         io.wait(must(io.concurrent(g, fn() { names(io, dir + "/names-in-a-task") }), "concurrent"))
         io.wait(must(io.concurrent(g, fn() { network(io) }), "concurrent"))
+        io.wait(must(io.concurrent(g, fn() { together(io) }), "concurrent"))
         io.wait(must(io.concurrent(g, fn() { queues(io) }), "concurrent"))
       })
     }

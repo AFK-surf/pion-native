@@ -21,6 +21,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #endif
@@ -791,23 +792,17 @@ static void test_direct(int64_t io, int64_t l) {
   size_t big = 8 << 20;
   char *x = calloc(1, big);
   int32_t r = pion_aio_send(io, c, x, (int32_t)big, 50);
-#ifdef _WIN32
-  /* Windows takes one of any size while there is room at all: two, when this was written. */
-  for (int i = 0; !r && i < 8; i++) r = pion_aio_send(io, c, x, (int32_t)big, 50);
-#endif
   IS(r, PION_AIO_E_TIMED_OUT);
   reset_by_peer(raw);
   while ((r = pion_aio_recv(io, c, p, 64, 5000)) > 0) {}
 #ifdef _WIN32
   /* wine now and then tells the end of the stream instead: its server took the error. */
   CHECK(r == -ECONNRESET || r == -ECONNABORTED || (!r && GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version")));
-  r = pion_aio_send(io, c, x, (int32_t)big, 5000);
-  CHECK(r == -ECONNRESET || r == -ECONNABORTED);
 #else
   IS(r, -ECONNRESET);
-  r = pion_aio_send(io, c, x, (int32_t)big, 5000);
-  IS(r, -EPIPE);
 #endif
+  r = pion_aio_send(io, c, x, (int32_t)big, 5000);
+  IS(r, -EPIPE); /* the one before had begun, and too much of it was left to keep */
   free(x);
   pion_aio_close(io, c);
   IS(pion_aio_recv(io, c, p, 1, -1), PION_AIO_E_CLOSED);
@@ -3170,6 +3165,7 @@ static void test_far(void) {
 #endif
 
 #include "pion_aio_names_test.h"
+#include "pion_aio_send_test.h"
 #if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
 #include "pion_aio_fiber_test.h"
 #ifdef __linux__
@@ -3227,6 +3223,8 @@ static void test_backend(void) {
   RUN(test_full(io));
   RUN(test_six(io));
   RUN(test_direct_write(io));
+  test_sends(io, PLAIN);
+  if (mode != PION_AIO_SINGLE) test_sends(io, TASK);
   if (mode != PION_AIO_SINGLE && mode != PION_AIO_FIBERS) RUN(test_start(io));
   if (mode != PION_AIO_SINGLE) RUN(test_future(io));
   IS(pion_aio_shutdown(io), 0);

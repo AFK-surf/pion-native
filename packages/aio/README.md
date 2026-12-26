@@ -152,6 +152,28 @@ back once all of them have ended.
 **Today each task is a thread**, except with `Fibers`. `tasks~` (1024 unless you say otherwise) limits how many run at
 once: the server above turns away 976 of 2000 clients until you open its `Io` with more. For thousands of connections use a batch.
 
+### Several tasks send on one connection
+
+**They may do so at once** (since 0.13.0), without a lock around it: each `send` goes out whole, in the order of the calls. Those
+that had to wait go out together, in one call to the system, so it is also faster than a lock of your own.
+
+- One message is one `send`. Between two of them another task's may come.
+- After a cancel or a time limit **the message may still arrive**: either nothing of it was sent, or the rest goes out with
+  the next one, in front of it. You are not told which, so whoever tries again may send it twice.
+- When more than 1 MiB of it is left then, nothing can be sent on that connection any more: each `send` fails with
+  `Os(32)`. Close it.
+- A `Batch` does not wait for these. Send on a connection with one or the other.
+
+| µs for each `send` on one connection, Linux | `io.lock` around it, 0.12.1 | 0.13.0 |
+| --- | --- | --- |
+| One task alone | 5.6 | 5.7 |
+| 100 tasks of `Fibers` on one core, 200 bytes each | 5.6 | 0.30 |
+| 100 tasks of `Fibers` on one core, 3000 bytes each | 6.8 | 0.69 |
+| 100 tasks of `Fibers` on four cores, 200 bytes each | 23.3 | 0.76 |
+| 30 tasks that are threads, 8 bytes each | 20.1 | 8.3 |
+
+The middle one of 8 machines of GitHub with 4 cores, Linux 6.8 and 7.0, `bench/send.c`.
+
 ## Files by name
 
 ```pion
@@ -587,7 +609,8 @@ of the releases 0.17.0 and 0.17.1 does not compile on Linux.
 - Each operation ends exactly once. When a direct call has returned, or an event has given the buffer back, nobody
   touches that memory any more.
 - The same errors, the same short reads (`recv`: at least one byte, 0 when the peer has finished; `read_at`: short only
-  at the end of the file), the same results of cancel, close and time limits. `send` and `write_at` do all or fail.
+  at the end of the file), the same results of cancel, close and time limits. `send` and `write_at` do all or fail, and what
+  [several tasks send at once](#several-tasks-send-on-one-connection) never gets mixed up.
 - A client that gives up before it is accepted is skipped.
 - A connection, listener or file closes with the last one who has it; an operation of a batch and its event count, too.
 - `close` never waits. The handle is over at once, calls under way on it end with `Closed`, and the descriptor is closed
@@ -627,8 +650,9 @@ On macOS and iOS, whichever implementation runs:
 
 On Windows, whichever implementation runs:
 
-- A `send` has ended once the system took the data. Windows takes a whole one, however large, while there is any room in
-  the connection's buffer, so a peer that does not read is noticed a `send` or two later than on Linux.
+- A `send` has ended once the system took the data. Windows takes all that it is given, however much, while there is any room
+  in the connection's buffer: of a direct `send` that is 128 KiB at a time, of a batch the whole. So a peer that does not
+  read is noticed a little later than on Linux.
 - After a connection broke, `send` may say `Os(104)` or `Os(103)` where Linux says `Os(32)`.
 - Time limits end up to a clock tick late (about 16 ms, unless the program asked the system for a finer one).
 - `sync` needs a file opened for writing, else `Os(9)`.

@@ -1,9 +1,26 @@
-// What `pion_aio.c` uses of Pion's runtime, to start tasks and to make connections. Nothing here starts a task.
+// What `pion_aio.c` uses of Pion's runtime, as little of it as these programs need: nothing is counted and nothing freed.
+#include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 void pion_enter_mt(void) {}
 void pion_rc_freeze(void *p) { (void)p; }
 void pion_rc_inc(void *p) { (void)p; }
 void pion_rc_dec(void *p) { (void)p; }
+void pion_rc_inc_mask(void *p, uint64_t m) { (void)p, (void)m; }
 void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *));
 void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *)) { (void)tag, (void)drop; return calloc(1, size); }
+void *pion_alloc_uninit(uint32_t size, uint16_t tag, void (*drop)(void *));
+void *pion_alloc_uninit(uint32_t size, uint16_t tag, void (*drop)(void *)) { return pion_alloc(size, tag, drop); }
+void pion_arr_push_owned(void *a, int64_t v) { (void)a, (void)v; }
+void *pion_arr_push_flat_grow(void *a) { return a; }
+void pion_panic(const char *what, const char *file, int32_t line);
+void pion_panic(const char *what, const char *file, int32_t line) { fprintf(stderr, "%s %s:%d\n", what, file, line), abort(); }
+// `Fibers` runs only where these are there.
+int64_t __real_pion_mutex_lock(void *m) { return pthread_mutex_lock(m); }
+void __real_pion_mutex_unlock(void *m) { pthread_mutex_unlock(m); }
+void __real_pion_mutex_set(void *m, int64_t v) { (void)m, (void)v; }
+void __real_pion_mutex_set_and_unlock(void *m, int64_t v) { (void)v, pthread_mutex_unlock(m); }
+void __real_pion_scope_spawn(void *s, void (*f)(void *), void *v) { (void)s, (void)f, (void)v; }
+void __real_pion_scope_end(void *s) { (void)s; }
+uint64_t __real_pion_tl_get(uint32_t *id, uint64_t (*init)(void), int32_t object) { (void)id, (void)object; return init(); }

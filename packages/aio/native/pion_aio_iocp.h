@@ -80,13 +80,13 @@ static DWORD ms_until(int64_t deadline) {
 }
 
 /* ---- Direct calls ---- */
+static int wake_new(void) {
+  HANDLE e = CreateEventW(NULL, TRUE, FALSE, NULL);
+  return e ? (int)(intptr_t)e : last_error();
+}
 static int wake_fd_of(task *t) {
   int fd = atomic_load(&t->wake_fd);
-  if (fd < 0) {
-    HANDLE e = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!e) return last_error();
-    atomic_store(&t->wake_fd, fd = (int)(intptr_t)e); /* a cancel before this is seen by the check after it */
-  }
+  if (fd < 0 && (fd = wake_new()) >= 0) atomic_store(&t->wake_fd, fd); /* a cancel before this is seen by the check after it */
   return fd;
 }
 /* Nothing but time, a cancel or the end of the Io ends this. */
@@ -311,24 +311,47 @@ static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadli
     if (e != AGAIN) return e == 0 && is_closing(s) ? CLOSED : e;
   }
 }
-static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline) {
-  for (int32_t done = 0; done < len;) {
+/* It rings once the peer has made room for one that was refused, when the connection broke or ends here, and now and then
+ * for nothing. Of those that send on a connection only one waits for that at a time, so it may take the ring. */
+static int room_bell(slot *s) {
+  int fd = atomic_load(&s->bell);
+  if (fd >= 0) return fd;
+  HANDLE e = CreateEventW(NULL, FALSE, FALSE, NULL);
+  if (!e) return last_error();
+  if (WSAEventSelect(sock_of(s->fd), e, FD_WRITE | FD_CLOSE)) {
+    fd = last_error();
+    CloseHandle(e);
+    return fd;
+  }
+  atomic_store(&s->bell, fd = (int)(intptr_t)e); /* a close before this is seen by the check after it */
+  return fd;
+}
+/* Never an overlapped one: canceled, it says that nothing went, and the peer gets all of it. Windows copies whatever it is
+ * given at once, however much waits already, so a large part goes in pieces, and with these that is also faster. */
+#define SEND_PIECE (128 << 10)
+/* `done`: how much went, whatever became of the rest. */
+static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline, int32_t *done) {
+  HANDLE on[2];
+  int ready = 0;
+  for (*done = 0; *done < len;) {
     if (take_cancel(t)) return CANCELED;
-    int32_t rest_of = len - done, n = -EAGAIN;
-    if (rest_of <= 65536) { /* Windows would copy a larger one whole, however much waits already */
-      n = send(sock_of(s->fd), (const char *)p + done, rest_of, 0);
-      if (n < 0) n = last_error();
+    int32_t left = len - *done, n = send(sock_of(s->fd), (const char *)p + *done, left < SEND_PIECE ? left : SEND_PIECE, 0);
+    if (n >= 0) { *done += n; continue; }
+    n = last_error();
+    if (is_closing(s)) return CLOSED;
+    if (n != -EAGAIN) return n;
+    DWORD ms = ms_until(deadline), w = WAIT_OBJECT_0;
+    if (!ms) return TIMED_OUT;
+    if (ready) w = WaitForMultipleObjects(t ? 2 : 1, on, FALSE, ms);
+    else { /* it rings for what is refused from here on, so it has to try once more */
+      int bell = room_bell(s), wake = t ? wake_fd_of(t) : 0;
+      if (bell < 0 || wake < 0) return bell < 0 ? bell : wake;
+      on[0] = file_of(bell);
+      on[1] = file_of(wake);
+      ready = 1;
     }
-    if (n < 0 && is_closing(s)) return CLOSED;
-    if (n == -EAGAIN) {
-      if (deadline == 0 && rest_of <= 65536) return TIMED_OUT;
-      single o;
-      n = single_new(&o, 0);
-      if (!n) n = single_end(&o, start_send(s->fd, p + done, rest_of, &o.ov), s, t, deadline);
-    }
-    if (n == AGAIN) continue;
-    if (n < 0) return n;
-    done += n;
+    if (w == WAIT_OBJECT_0 + 1) ResetEvent(on[1]);
+    else if (w == WAIT_FAILED) return last_error();
   }
   return 0;
 }

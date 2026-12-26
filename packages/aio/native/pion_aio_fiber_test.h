@@ -2024,6 +2024,7 @@ static void test_fibers(void) {
   RUN(test_fiber_scope(io));
   RUN(test_fiber_scope_shared(io));
   RUN(test_fiber_batches(io));
+  test_sends(io, FIBER);
   RUN(test_fiber_no_stack());
   IS(g_held, 0);
   IS(pion_aio_test_owned(), 0);
@@ -2943,6 +2944,59 @@ static void test_cores_apart(int64_t io) {
   CHECK(j[ROUND_IT].got <= (ROUND_IT + 1) / 2 + 4);
   for (int i = 0; i <= ROUND_IT; i++) pion_rc_dec(g_round[i]);
 }
+/* So do those that send on one connection in between: how long one waits there for the others says nothing of how long it computes. */
+enum { SHARERS = 3 };
+static struct { int64_t c; int fd; chan *in[SHARERS], *out; _Atomic int over; } g_sharers;
+static void *reads_it_all(void *p) {
+  static char x[1 << 16];
+  while (get(g_sharers.fd, x, sizeof x) > 0) {}
+  return p;
+}
+static void keeps_it_busy(fjob *j) {
+  static uint8_t p[1 << 16];
+  while (!g_sharers.over) IS(pion_aio_send(j->io, g_sharers.c, p, sizeof p, -1), 0);
+}
+static void computes_then_sends(fjob *j) {
+  int64_t v;
+  while (__wrap_pion_chan_recv(g_sharers.in[j->nth], &v) > 0) {
+    for (int64_t end = now_us() + LONG_ENOUGH; now_us() < end;) {}
+    IS(pion_aio_send(j->io, g_sharers.c, "a", 1, -1), 0);
+    IS(__wrap_pion_chan_send(g_sharers.out, j->nth), 1);
+  }
+}
+static void gives_them_work(fjob *j) {
+  int64_t who;
+  for (int i = 0; i < j->limit + SHARERS; i++) {
+    if (i < SHARERS) who = i;
+    else IS(__wrap_pion_chan_recv(g_sharers.out, &who), 1);
+    if (i < j->limit) IS(__wrap_pion_chan_send(g_sharers.in[who], 0), 1);
+    else __wrap_pion_chan_close(g_sharers.in[who]);
+  }
+  g_sharers.over = 1;
+}
+static void test_cores_apart_sending(int64_t io) {
+  static void (*const does[])(fjob *) = {computes_then_sends, computes_then_sends, computes_then_sends, keeps_it_busy, gives_them_work};
+  int64_t pulled = pion_aio_test_pulled(), came = s_count(S_CAME), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  int small = 8 << 10;
+  fjob j[SHARERS + 2];
+  pthread_t t;
+  g_sharers.over = 0;
+  g_sharers.c = pair(io, l, &g_sharers.fd);
+  CHECK(!setsockopt(pion_aio_test_fd(g_sharers.c), SOL_SOCKET, SO_SNDBUF, &small, sizeof small) && !pthread_create(&t, NULL, reads_it_all, NULL));
+  g_sharers.out = CHAN(SHARERS); /* nobody waits there after having computed, and looks quick for that */
+  for (int i = 0; i < SHARERS; i++) g_sharers.in[i] = CHAN(1);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < SHARERS + 2; i++) { j[i] = (fjob){.f = does[i], .io = io, .nth = i, .limit = 120}; fgo(&j[i]); }
+  pion_aio_group_exit();
+  IS(pion_aio_test_pulled(), pulled);
+  CHECK(s_count(S_CAME) - came > 30); /* they did wait there */
+  pion_aio_close(io, g_sharers.c);
+  CHECK(!pthread_join(t, NULL));
+  hang_up(g_sharers.fd);
+  pion_aio_close(io, l);
+  for (int i = 0; i < SHARERS; i++) pion_rc_dec(g_sharers.in[i]);
+  pion_rc_dec(g_sharers.out);
+}
 /* A cancel and what is waited for come at the same moment, and with that a wake that would take the task along: nothing that
  * was sent is lost or comes twice, and the cancel is told once. */
 static void takes_till_canceled(fjob *j) {
@@ -3234,6 +3288,7 @@ static void test_cores(int32_t cores) {
   RUN(test_cores_let_go(io));
   RUN(test_cores_set(io));
   RUN(test_cores_apart(io));
+  RUN(test_cores_apart_sending(io));
   RUN(test_cores_crowd(io));
   RUN(test_fiber_among_pairs(io, 2, 0));
   RUN(test_fiber_among_pairs(io, 16, 1));
@@ -3265,6 +3320,7 @@ static void test_cores(int32_t cores) {
   RUN(test_fiber_scope(io));
   RUN(test_fiber_scope_shared(io));
   RUN(test_fiber_batches(io));
+  test_sends(io, FIBER);
   RUN(test_soft(io));
   RUN(test_chan_answers(io));
   RUN(test_cores_stacks(io));

@@ -224,7 +224,7 @@ async function onScreen(files, edit, by, { numbers = null, fromUs = 0, untilUs =
  */
 async function playedOff(play, wanted, isRight, least, among = null) {
   const off = new Map();
-  for (let again = 0; again < 4; again++) {
+  for (let again = 0; again < 8; again++) {
     for (const [n, picture] of await play()) {
       const due = wanted(n);
       const one = due && apart(picture, due);
@@ -500,7 +500,7 @@ test('a decoder that dies in a transition, whichever it is, costs no picture', a
     await fail('filters', 'screen', { fault: 'dies', after: 3, of });
     check(`single, decoder ${of} dies`, await onScreen(names, DISSOLVE, 'filters', { numbers: [27, 32] }));
   }
-  for (const [by, who] of [['decoder', 'exporter'], ['filters', 'player'], ['filters', 'screen']]) await fail(by, who, { fault: 'dies', after: Infinity });
+  for (const [by, who] of [['decoder', 'exporter'], ['filters', 'player'], ['filters', 'screen']]) await fail(by, who, { fault: 'dies', after: 1e9 }); // JSON has no Infinity
   assert.ok(again >= 3, `${again} exports made again`);
   assert.equal(whole, 4);
 });
@@ -516,8 +516,9 @@ test('a second picture that comes late holds up neither the sound nor the first,
   await fail('decoder', 'exporter', { fault: 'slowly', ms: 0, of: 0 });
   for (const [n, picture] of (await frames('waited.mp4')).entries()) assert.ok(apart(picture, wanted(n)).mean < 1.5, `frame ${n}`);
   await fail('filters', 'player', { ...slow, ms: 600 });
-  const { states, tookMs, joint } = await page.run(async (names, edit) => {
+  const { states, tookMs, joint, decoded } = await page.run(async (names, edit) => {
     const engine = engines.filters;
+    const before = (await counts(engine, 'player')).decoded;
     const medias = await Promise.all(names.map(async (name) => engine.open(await bytes(name))));
     const reel = engine.join({ 1: medias[0] });
     const states = [];
@@ -526,9 +527,10 @@ test('a second picture that comes late holds up neither the sound nor the first,
     const tookMs = performance.now() - from;
     await reel.close();
     for (const media of medias) await media.close();
-    return { states, tookMs, joint };
+    return { states, tookMs, joint, decoded: (await counts(engine, 'player')).decoded - before };
   }, names, edit);
   await fail('filters', 'player', { fault: 'slowly', ms: 0, of: 0 });
+  assert.ok(decoded >= 60, `the browser decoded ${decoded} pictures`); // not FFmpeg, which nothing slows down
   assert.deepEqual(states, ['playing', 'ended']);
   assert.ok(joint >= 5, `${joint} of the 10 pictures of the transition`);
   assert.ok(tookMs < 3400, `${tookMs} ms for 2400`);

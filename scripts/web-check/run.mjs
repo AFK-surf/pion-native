@@ -123,6 +123,11 @@ const counts = files.map(({ file, count, tests, troubles, seconds }) => {
   for (const trouble of troubles) console.log(`\n✖ ${file}: ${trouble}`);
   for (const test of skipped) console.log(`\n﹣ ${file}: skipped: ${test.name}`);
   for (const test of file === 'WebKit' ? passed : []) console.log(`\n✔ ${file}: ${test.name}`);
+  const timed = tests.filter((t) => typeof t.ms === 'number').sort((a, b) => b.ms - a.ms);
+  if (timed.length > 0) {
+    console.log(`\n${file} timings (slowest first):`);
+    for (const t of timed) console.log(`  ${(t.ms / 1000).toFixed(1).padStart(5)} s  #${t.n} ${t.name}`);
+  }
   const isGreen = failed.length === 0 && troubles.length === 0 && passed.length + skipped.length === count;
   const alone = failed.filter((test) => test.again === 'passed').length;
   const notes = [failed.length && `${failed.length} red${alone ? `, ${alone === failed.length ? 'but' : `${alone} of them`} green ${AGAIN} times alone` : ''}`, skipped.length && `${skipped.length} skipped`, count - tests.length > 0 && `${count - tests.length} not run`, count === 0 && 'not run'].filter(Boolean);

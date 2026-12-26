@@ -309,6 +309,77 @@ jobs:
             echo "::warning title=CI duration > 60s::ffmpeg-web tests-chrome took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi
 
+  # Cover/mosaic leak checks on headless Ubuntu (SwiftShader WebGL + FFmpeg filters + export).
+  covers-chrome:
+    name: Tests of covers in chrome
+    needs: pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-web
+          path: got
+
+      - name: Name missing ffmpeg package
+        id: apt
+        run: sh scripts/ci-apt.sh missing ffmpeg
+
+      - name: Restore ffmpeg package cache
+        id: debs
+        if: steps.apt.outputs.packages != ''
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/debs
+          key: ${{ steps.apt.outputs.key }}
+
+      - name: Run covers.test.mjs
+        env:
+          PACKAGES: ${{ steps.apt.outputs.packages }}
+        run: |
+          set -euo pipefail
+          APT_T0=$(date +%s)
+          ( [ -z "$PACKAGES" ] || sh "$GITHUB_WORKSPACE/scripts/ci-apt.sh" install "$RUNNER_TEMP/debs" "$PACKAGES" ) >"$RUNNER_TEMP/apt.log" 2>&1 || { cat "$RUNNER_TEMP/apt.log"; exit 1; }
+          grep -E '^(apt-get|dpkg|apt:|installed from)' "$RUNNER_TEMP/apt.log" || true
+          echo "ci-apt ffmpeg done in $(( $(date +%s) - APT_T0 ))s"
+          tar xzf got/ffmpeg-web-*.tgz -C packages/ffmpeg/web --strip-components=1 package/dist
+          mkdir -p "$RUNNER_TEMP/run"
+          CHROME=google-chrome COVERS_CI=1 COVERS_ROUNDS=4 node scripts/web-check/run.mjs "$(git rev-parse --short HEAD)" "$JOB_START_EPOCH" packages/ffmpeg/web "$RUNNER_TEMP/run" covers:4
+
+      - name: Diagnose timeout or failure
+        if: failure() || cancelled()
+        run: |
+          if [ -f "$RUNNER_TEMP/apt.log" ]; then
+            echo "=== apt.log (tail) ==="
+            tail -n 30 "$RUNNER_TEMP/apt.log"
+          fi
+          for f in "$RUNNER_TEMP/run"/*.ndjson; do
+            [ -f "$f" ] || continue
+            echo "=== $(basename "$f") (lines=$(wc -l < "$f")) ==="
+            tail -n 5 "$f"
+          done
+          for f in "$RUNNER_TEMP/run"/*.log; do
+            [ -f "$f" ] || continue
+            echo "=== $(basename "$f") (tail) ==="
+            tail -n 20 "$f"
+          done
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job covers-chrome duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::ffmpeg-web covers-chrome took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
   # On GitHub's ARM Macs Safari fails to read back any canvas that it drew a bitmap or a video frame on, also without
   # anything of ours: InvalidStateError. The Intel ones have no WebGL, and there it draws.
   readme-safari:
@@ -380,8 +451,8 @@ jobs:
 
   release:
     name: Release a new version
-    needs: [readme-chrome, readme-safari, tests-chrome]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.readme-chrome.result == 'success' && needs.readme-safari.result == 'success' && needs.tests-chrome.result == 'success' }}
+    needs: [readme-chrome, readme-safari, tests-chrome, covers-chrome]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.readme-chrome.result == 'success' && needs.readme-safari.result == 'success' && needs.tests-chrome.result == 'success' && needs.covers-chrome.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:

@@ -1,0 +1,75 @@
+// What README.md and README.zh.md show and no example has. It only has to compile.
+
+import "aio"
+
+pub fn choose(world : World) -> Result[Array[aio::Io], aio::IoError] {
+  let chosen = aio::Io::open(world)? // the library chooses
+  let yours = aio::Io::open(world, backend=aio::Backend::Epoll)? // or you do
+  let scripted = aio::Fake::new().io() // or a test writes down what happens
+  let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
+  Ok([chosen, yours, scripted, many])
+}
+
+/// The first 32 KB of a file, in two reads that go on together.
+pub fn read_two(io : aio::Io, file : aio::File, into : Bytes) -> Result[Unit, aio::IoError] {
+  let b = io.batch(ops=64, buf_size=16384)?
+  let _ = b.read_at(file, 0L, b.buf()?, tag=1L)?
+  let _ = b.read_at(file, 16384L, b.buf()?, tag=2L)?
+  while b.pending() > 0 {
+    for d in b.wait()? {
+      match d.event {
+        aio::Event::Read(_, at, buf, Ok(n)) => {
+          b.copy_out(buf, n, into, to=at.to_int())?
+          b.free(move buf)
+        }
+        aio::Event::Read(_, _, buf, Err(_)) => b.free(move buf)
+        _ => ()
+      }
+    }
+  }
+  b.close()
+  Ok(())
+}
+
+/// How long some files are.
+pub fn sizes(io : aio::Io, files : Array[aio::File]) -> Result[Array[Int64], aio::IoError] {
+  let sizes = io.all(files, fn(f) { io.size(f) })?
+  Ok(sizes)
+}
+
+/// Keeps `data` under a name: whoever reads it finds all of the old content or all of the new.
+pub fn save(io : aio::Io, dir : String, data : Bytes) -> Result[Unit, aio::IoError] {
+  io.create_dir_path(dir)?
+  let f = io.open_file(dir + "/state.new", write=true, truncate=true)?
+  io.write_at(f, 0L, data)?
+  io.sync(f)?
+  io.close_file(f)
+  io.rename(dir + "/state.new", dir + "/state")
+}
+
+/// Sends each datagram back to where it came from.
+pub fn answer(io : aio::Io, port : Int) -> aio::IoError {
+  let s = match io.bind("::", port) {
+    Ok(s) => s
+    Err(e) => return e
+  }
+  let buf = Bytes::new(2048)
+  while true {
+    match io.receive_from(s, buf) {
+      Ok(d) => {
+        let _ = io.send_to(s, d.from, buf, len=d.len)
+      }
+      Err(e) => return e
+    }
+  }
+  aio::IoError::Closed
+}
+
+/// Adds up how long the files are whose names come through `names`, until that is closed or the task is canceled.
+pub fn count_up(io : aio::Io, names : Channel[String], total : aio::Lock[Int64]) -> Result[Unit, aio::IoError] {
+  while io.take(names)? is Some(name) {
+    let size = io.stat_file(name)?.size
+    io.lock(total, fn(t) { (t + size, ()) })?
+  }
+  Ok(())
+}

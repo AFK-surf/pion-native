@@ -185,6 +185,9 @@ class Media {
     Object.assign(this, { engine, blob, info, config });
     this.id = id;
     this.closing = null;
+    this._loudness = undefined;
+    this._peaksLoudness = null;
+    this._loudnessPending = null;
     const video = info.video === null ? null : info.streams[info.video];
     const audio = info.audio === null ? null : info.streams[info.audio];
     this.stream = video;
@@ -276,7 +279,70 @@ class Media {
   async peaks(count, { onProgress, signal } = {}) {
     this.check();
     if (!this.audio) throw new EngineError({ reason: 'no-sound', message: 'The file has no sound.' });
-    return this.ask('peaks', { count }, { onProgress, signal });
+    const call = this.ask('peaks', { count }, { onProgress, signal });
+    const measuring = call.then(({ loudness }) => {
+      this._loudness = loudness;
+      return loudness;
+    });
+    measuring.catch(() => {});
+    this._peaksLoudness = measuring;
+    try {
+      return (await call).peaks;
+    } finally {
+      if (this._peaksLoudness === measuring) this._peaksLoudness = null;
+    }
+  }
+
+  /** Integrated loudness of the file in LUFS (ITU-R BS.1770-4), or null where there is no sound, less than 0.4 s, or silence. */
+  async loudness({ signal } = {}) {
+    this.check();
+    if (signal?.aborted) throw cancelled();
+    if (!this.audio?.decodable) return null;
+    if (this._loudness !== undefined) return this._loudness;
+    const waitShared = (pending) => {
+      if (!signal) return pending;
+      let onAbort;
+      return new Promise((resolve, reject) => {
+        onAbort = () => reject(cancelled());
+        signal.addEventListener('abort', onAbort, { once: true });
+        pending.then(resolve, reject);
+      }).finally(() => signal.removeEventListener('abort', onAbort));
+    };
+    if (this._peaksLoudness !== null) {
+      try {
+        return await waitShared(this._peaksLoudness);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        this.check();
+        if (this._loudness !== undefined) return this._loudness;
+      }
+    }
+    if (this._loudnessPending !== null) {
+      try {
+        return await waitShared(this._loudnessPending);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        this.check();
+        if (this._loudness !== undefined) return this._loudness;
+      }
+    }
+    const call = this.ask('loudness', {}, { signal }).then((value) => {
+      this._loudness = value;
+      return value;
+    }, (error) => {
+      if (error.reason === 'no-sound') {
+        this._loudness = null;
+        return null;
+      }
+      throw error;
+    });
+    call.catch(() => {});
+    this._loudnessPending = call;
+    try {
+      return await call;
+    } finally {
+      if (this._loudnessPending === call) this._loudnessPending = null;
+    }
   }
 
   /**
@@ -534,6 +600,10 @@ class Reel extends Media {
 
   peaks() {
     throw new EngineError({ reason: 'failed', message: 'Ask each file for its own.' });
+  }
+
+  loudness() {
+    this.peaks();
   }
 
   samples() {

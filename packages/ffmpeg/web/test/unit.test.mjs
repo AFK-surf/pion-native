@@ -17,6 +17,7 @@ import { copyPictures, transcode } from '../src/transcode.js';
 import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, cubicOf, editedSize, entersOf, fadedTo, flipped, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, oversOf, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { heard, Mix, mixFor } from '../src/mix.js';
+import { biquadCoeffs, LOUDNESS_RATE, LoudnessMeter } from '../src/loudness.js';
 import { Pace } from '../src/pace.js';
 import { Playback } from '../src/playback.js';
 import { samplesOf, Thinner } from '../src/samples.js';
@@ -1166,8 +1167,9 @@ test('a sound under the video that cannot be is refused, and what it leaves out 
   assert.deepEqual(completeSound({}, 0, 3 * S), { startUs: 0, endUs: 3 * S, atUs: 0, volume: 1, fadeInUs: 0, fadeOutUs: 0 });
   assert.equal(completeSound({ endUs: 99 * S }, 0, 3 * S).endUs, 3 * S);
   for (const sound of [
-    { atUs: -1 }, { atUs: '0' }, { startUs: NaN }, { endUs: Infinity }, { endUs: 0 }, { startUs: 3 * S }, { volume: 5 }, { volume: null }, { fadeInUs: -1 }, { speed: 2 },
+    { atUs: -1 }, { atUs: '0' }, { startUs: NaN }, { endUs: Infinity }, { endUs: 0 }, { startUs: 3 * S }, { volume: 13 }, { volume: null }, { fadeInUs: -1 }, { speed: 2 },
   ]) assert.throws(() => completeSound(sound, 4, 3 * S), { name: 'RangeError', message: /^edit\.sounds\[4\].* is not possible$/ }, JSON.stringify(sound));
+  assert.equal(completeSound({ volume: 12 }, 0, 3 * S).volume, 12);
 });
 
 // An FFmpeg whose jobs give `value` in pieces of `size` samples, and notes which are open.
@@ -1290,9 +1292,11 @@ test('only what can be too loud goes through the mix: sounds under the video, an
     assert.deepEqual([isMixed([], one, true), isMixed([], one, false), isMixed(under, one, true), isMixed(under, one, false)], [false, false, true, true]);
     assert.equal(isMixed(under, one, true, S), false); // it is over by then
   }
-  for (const one of [edit({ all: { volume: 1.01 } }), edit({ part: { volume: 2 } })]) assert.deepEqual([isMixed([], one, true), isMixed([], one, false)], [true, false]);
-  const mix = mixFor(tones(), [], edit({ all: { volume: 2 } }), true);
-  mix.take([new Float32Array(48000).fill(1.5)]);
+  for (const one of [edit({ all: { volume: 1.01 } }), edit({ part: { volume: 2 } }), edit({ all: { volume: 12 } }), edit({ part: { volume: 12 } })]) {
+    assert.deepEqual([isMixed([], one, true), isMixed([], one, false)], [true, false]);
+  }
+  const mix = mixFor(tones(), [], edit({ all: { volume: 12 } }), true);
+  mix.take([new Float32Array(48000).fill(6.0)]);
   mix.take(false);
   assert.ok(everything(mix)[0].slice(0, 48000).every((x) => Math.abs(x - 10 ** (-3 / 20)) < 1e-6));
 });
@@ -2959,4 +2963,87 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     globalThis.VideoFrame = prevVF;
     globalThis.EncodedVideoChunk = prevEVC;
   }
+});
+
+test('BS.1770 loudness meter: dual-mono, stereo, gating, subnormal flush, fused peaks, and volume up to 12', () => {
+  assert.equal(LOUDNESS_RATE, 48000);
+  // 1 kHz sine at amplitude 0.5 (-6.02 dBFS): K-weighting cancels the -0.691 offset so stereo reads ~ -6.02 LUFS,
+  // and mono measured as dual-mono (matching playback/export duplicating mono to both sides) reads the same.
+  const makeSine = (sec, ch, amp, freq = 1000, rate = 48000) => {
+    const frames = Math.round(sec * rate);
+    const out = new Float32Array(frames * ch);
+    for (let i = 0; i < frames; i++) {
+      const v = amp * Math.sin((2 * Math.PI * freq * i) / rate);
+      for (let c = 0; c < ch; c++) out[i * ch + c] = v;
+    }
+    return { samples: out, frames };
+  };
+
+  const mono = new LoudnessMeter(48000, 1);
+  const sMono = makeSine(2, 1, 0.5);
+  const pMono = new Float32Array(10);
+  mono.pushFloat32(sMono.samples, sMono.frames, pMono, 0, 2 * S);
+  const lMono = mono.integrated();
+  assert.ok(lMono !== null && Math.abs(lMono - -6.02) < 0.08, `dual-mono 1 kHz LUFS: ${lMono}`);
+  assert.ok(pMono.every((v) => v > 0.49 && v < 0.51), `mono fused peaks: ${[...pMono]}`);
+
+  const stereo = new LoudnessMeter(48000, 2);
+  const sStereo = makeSine(2, 2, 0.5);
+  const pStereo = new Float32Array(10);
+  stereo.pushFloat32(sStereo.samples, sStereo.frames, pStereo, 0, 2 * S);
+  const lStereo = stereo.integrated();
+  assert.ok(lStereo !== null && Math.abs(lStereo - lMono) < 0.02, `stereo vs dual-mono: ${lStereo} vs ${lMono}`);
+  assert.ok(pStereo.every((v) => v > 0.49 && v < 0.51), `stereo fused peaks: ${[...pStereo]}`);
+
+  // Float peaks above 1.0 (e.g. unnormalized 5.1 downmix) clamp peaks to 1.0 while loudness uses unclamped float.
+  const hot = new LoudnessMeter(48000, 2);
+  const sHot = makeSine(1, 2, 1.4);
+  const pHot = new Float32Array(4);
+  hot.pushFloat32(sHot.samples, sHot.frames, pHot, 0, S);
+  assert.ok(pHot.every((v) => v === 1), `hot peaks must clamp to 1: ${[...pHot]}`);
+  assert.ok(hot.integrated() > lStereo + 8, `unclamped loudness: ${hot.integrated()}`);
+  assert.throws(() => new LoudnessMeter(48000, 6), RangeError);
+
+  // Short (< 0.4 s) and pure silence return null.
+  const shortM = new LoudnessMeter(48000, 2);
+  const sShort = makeSine(0.35, 2, 0.5);
+  shortM.pushFloat32(sShort.samples, sShort.frames);
+  assert.equal(shortM.integrated(), null);
+  const silentM = new LoudnessMeter(48000, 2);
+  silentM.pushFloat32(new Float32Array(48000 * 2 * 2), 48000 * 2);
+  assert.equal(silentM.integrated(), null);
+
+  // Relative -10 LU gate: 4 s of quiet (-37 LUFS) + 1 s of loud (-6 LUFS) gates out the quiet prefix.
+  const gated = new LoudnessMeter(48000, 1);
+  const quiet = makeSine(4, 1, 0.015);
+  const loud = makeSine(1, 1, 0.5);
+  gated.pushFloat32(quiet.samples, quiet.frames);
+  gated.pushFloat32(loud.samples, loud.frames);
+  const lGated = gated.integrated();
+  assert.ok(lGated !== null && Math.abs(lGated - lMono) < 0.8, `relative gate should ignore -30 dB quiet prefix: ${lGated} vs ${lMono}`);
+
+  // Long silence after a loud burst flushes biquad states to exact zero (prevents x86 subnormal slowdown).
+  const flushM = new LoudnessMeter(48000, 2);
+  const burst = makeSine(1, 2, 0.5);
+  flushM.pushFloat32(burst.samples, burst.frames);
+  flushM.pushFloat32(new Float32Array(48000 * 2 * 2), 48000 * 2);
+  for (const arr of [flushM.z1a, flushM.z1b, flushM.z2a, flushM.z2b]) {
+    assert.deepEqual([...arr], [0, 0], 'biquad state must flush to zero after silence');
+  }
+
+  // Non-48k bilinear coefficients agree with 48k on 1 kHz sine.
+  assert.equal(biquadCoeffs(48000).s1.length, 5);
+  const m24 = new LoudnessMeter(24000, 1);
+  const s24 = makeSine(2, 1, 0.5, 1000, 24000);
+  m24.pushFloat32(s24.samples, s24.frames);
+  assert.ok(Math.abs(m24.integrated() - lMono) < 0.15, `24 kHz vs 48 kHz: ${m24.integrated()} vs ${lMono}`);
+
+  // Volume cap relaxed to 12 on edit, part, and completeSound; > 12 refused; picturesStay unaffected.
+  assert.equal(complete({ volume: 12 }, 2 * S).volume, 12);
+  assert.equal(complete({ parts: [{ startUs: 0, endUs: S, volume: 11.25 }] }, 2 * S).parts[0].volume, 11.25);
+  assert.throws(() => complete({ volume: 12.01 }, 2 * S), RangeError);
+  assert.throws(() => complete({ parts: [{ startUs: 0, endUs: S, volume: 12.5 }] }, 2 * S), RangeError);
+  const st = { width: 1280, height: 720, rotation: 0, sarNum: 1, sarDen: 1, fpsNum: 30, fpsDen: 1 };
+  assert.equal(picturesStay(st, complete({ volume: 12 }, 2 * S)), true);
+  assert.deepEqual(dirtyIntervalsOf(complete({ volume: 12 }, 2 * S), { width: 1280, height: 720, fpsNum: 30, fpsDen: 1 }, [], () => st), []);
 });

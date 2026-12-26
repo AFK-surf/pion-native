@@ -101,13 +101,14 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `media.frame(atUs, { edit, maxWidth, maxHeight, quick })` | 剪辑后的视频在那个时间的画面，是一个 `ImageBitmap`；如果后来又调用了一次，前一次就作废，得到 null。画中画只改位置、圆角、不透明度时不用再解码。拖动改大小的过程中传 `quick: true`：这时只把已有的画面拉伸，所以松手后要不带它再要一次 |
 | `media.play(edit, { fromUs, maxWidth, maxHeight, sounds, onPicture, onState })` | 一个 `Playback`，见下文；它会结束上一个 |
 | `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | 对每个时间调用一次 `onPicture({ index, atUs, bitmap })`；如果要由 FFmpeg 解码，给的是那个时间之前的关键帧 |
-| `media.peaks(count, { onProgress, signal })` | 一个 `Float32Array`：把文件分成若干段，每段最响的值，0 到 1；没有声音就报 `no-sound` |
+| `media.peaks(count, { onProgress, signal })` | 一个 `Float32Array`：把文件分成若干段，每段按 48 kHz 全声道取最响的值，0 到 1；没有声音就报 `no-sound` |
+| `media.loudness({ signal })` | 文件按成片声道混音后的积分响度（ITU-R BS.1770-4，单位 LUFS；单声道按双声道同放、多声道按浮点缩成立体声），没有声音、不足 0.4 秒或全片静音时返回 `null`；跑过 `peaks()` 时直接复用同一遍结果 |
 | `media.samples({ startUs, endUs, signal })` | 一个 `Float32Array`：文件里这一段的声音，最多十分钟，格式是语音识别要的：单声道、每秒 16000 个采样，没有声音的地方是静音；整个文件没有声音就报 `no-sound`，文件在这一段里断掉就报 `incomplete` |
 | `media.lengthUs(edit)` | 剪辑后的视频有多长 |
 | `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`、`height`、`lengthUs`、`bytes`（估计值）、`decodedBy` 和 `encodedBy`（`browser` 或 `ffmpeg`）、`roomBytes`、`copy`（`{ possible: true, sound, bytes, encodedUs, patch? }`，其中 `sound` 是 `'copy'`、`'encode'` 或 `'none'`，`encodedUs` 是非关键帧剪口或改动段落附近需要重编的成片时间线微秒数，画面全部原样复制时为 0，`patch` 为 `true` 表示仅重编改动段落、未改 GOP 原样复制；或 `{ possible: false, because, sound, at? }`） |
 | `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`、`bytes`、`lengthUs`、`width`、`height`、`ms`、`copied`、`patch`（为 `true` 表示仅重编改动段落、未改 GOP 原样复制）、`because`（未走直拷的原因，直拷成功时为 `null`）、`sound`（`'copy'`、`'encode'` 或 `'none'`，反映实际走的声音路径）、`soundBy`（`'browser'`、`'ffmpeg'`，拷贝或无声时为 `null`）、`encodedUs`、`decodedBy`、`encodedBy`、`storedIn`、`fellBack`（复制或浏览器的编解码器在哪一步失败、因此换了别的办法；没有就是 null）、`release()`；同一时间只能导出一个。`copy` 默认是 `'auto'`：原样复制没有改动的画面，非关键帧 H.264/HEVC 剪切点仅重编边界 GOP 桥接，在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时对叠图（`overlays`）、画中画（`over`）、转场（`enter`）、放大局部（`zooms`）、淡入淡出和单段滤镜仅重编改动段落、其余 GOP 原样复制，声音未改动时对 AAC-LC 只重编剪切处，加了配乐（`sounds`）、调了音量或拼接含无声片段时仍原样复制画面、只重编声音（缺少索引结尾的截断输入会闭环报错，损坏的 NAL 长度会回退到重编，而 NAL 长度完好的包内负载损坏仅在重编时检出）；`'never'` 则一律重新编码，用在 `plan` 里还可以免去为此读文件。凡是需要重新编码声音的导出（包括只转了画面、调低音量等情况），只要浏览器支持，均优先使用 WebCodecs `AudioEncoder` 编码为 48 kHz 双声道 AAC-LC（单声道或 44.1 kHz 源片会转为 48 kHz 双声道），不支持或失败时自动回退 FFmpeg AAC；未改动声音的原样复制保持逐字节不变 |
 | `media.plan(edit, { format: 'gif', longSide, fps, … })`、`media.export(edit, { format: 'gif', longSide, fps, overlays, handle, onProgress, signal })` | 换成 GIF 动图，见下文 |
-| `engine.join({ 1: media, 2: another })` | 把几个文件当成一个用，media 的调用除了 `peaks` 和 `samples` 都有；见下文 |
+| `engine.join({ 1: media, 2: another })` | 把几个文件当成一个用，media 的调用除了 `peaks`、`loudness` 和 `samples` 都有；见下文 |
 | `media.close()`、`engine.close()` | 之后再用就会抛出 `closed` |
 
 **播放**：每张画面到该显示的时候，会交给 `onPicture(picture, atUs, { width, height })`。画面是 `ImageBitmap` 或 `VideoFrame`，用完**必须调用它的 `close()`**，否则存放画面的内存很快就会用光。两种都能画到 canvas 上。声音由引擎播放，画面跟着声音的时钟走。来不及做出画面时，声音继续，跳过一些画面，但大约每半秒仍会有一张（如果由 FFmpeg 解码，而且光解码就太慢，那就是每个关键帧一张）；结尾的最后一张会等，最多等两秒。这时画面可能会晚：一台处理起来要花视频时长九倍时间的设备，会晚 0.2 到 0.3 秒左右。
@@ -136,7 +137,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `look` | `none`、`film`、`warm`、`cool`、`fade`、`mono`；下面两行会叠加在它上面 |
 | `brightness`、`warmth` | -1 到 1 |
 | `contrast`、`saturation` | 0 到 2，1 表示不变 |
-| `volume` | 0 到 4 |
+| `volume` | 0 到 12 |
 | `fadeInUs`、`fadeOutUs` | 整个视频开头和结尾的淡入淡出，画面和声音都有 |
 
 **每一段可以有自己的设置**：段里写了 `look`、`brightness`、`contrast`、`saturation`、`warmth`、`volume`、`zoom`、`center` 和 `tilt`，就代替整个剪辑的同名设置。段里的 `fadeInUs` 和 `fadeOutUs` 是这一段自己的淡入淡出，按剪辑后视频的时间算，和整个视频的淡入淡出叠加。`aspect`、`rotate` 和 `flip` 只能用于整个视频，写在段里会报 `bad-edit`。设置从这一段的第一帧开始生效。在设置改变的地方，或者一段在文件里不是紧接着上一段的结尾，两边各有 5 毫秒的音量渐变，免得声音「咔」的一响；这不占用时间。其他的段直接接上。

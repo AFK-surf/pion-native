@@ -39,7 +39,7 @@ export const NO_CHANGE = {
   zoom: 1, // 1..8, into the largest part of the picture that has this shape
   center: { x: 0.5, y: 0.5 }, // of what is shown, 0..1 in the turned and flipped picture; as near as it gets
   tilt: 0, // degrees clockwise, -45..45; zooms in as far as the corners need it
-  volume: 1, // 0..4
+  volume: 1, // 0..12
   fadeInUs: 0,
   fadeOutUs: 0,
   look: 'none', // one of LOOKS, below the four that follow
@@ -75,7 +75,7 @@ const NO_TURN = { sarNum: 1, sarDen: 1, rotation: 0 };
 export const SPEEDS = { min: 1 / 16, max: 16 };
 export const MAX_PARTS = 10_000;
 
-const RANGES = { zoom: [1, 8], tilt: [-45, 45], volume: [0, 4], fadeInUs: [0, Infinity], fadeOutUs: [0, Infinity], brightness: [-1, 1], contrast: [0, 2], saturation: [0, 2], warmth: [-1, 1] };
+const RANGES = { zoom: [1, 8], tilt: [-45, 45], volume: [0, 12], fadeInUs: [0, Infinity], fadeOutUs: [0, Infinity], brightness: [-1, 1], contrast: [0, 2], saturation: [0, 2], warmth: [-1, 1] };
 
 /** `enter` of part `index` with the side that it leaves out, or undefined where it cannot be. */
 function completeEnter(enter, index) {

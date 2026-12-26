@@ -6,6 +6,7 @@ import { isWholeFile, planCopy, soundStays } from './copy.js';
 import { patchExport, planPatch } from './patch.js';
 import { COPY, CUT_SHORT, EOF, FfmpegError, INVALID_DATA, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
 import { loadFfmpeg } from './load.js';
+import { LOUDNESS_RATE, LoudnessMeter } from './loudness.js';
 import { openOutput } from './files.js';
 import { besideAt, besideEdit, canvasOf, complete, editedSize, fadedTo, fitInside, joinOf, outputRate, overAt, shownAt } from './edit.js';
 import { decoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder } from './codecs.js';
@@ -406,37 +407,14 @@ const ops = {
     }
   },
 
-  /** The loudest sample of each of `count` equal stretches of the file, 0..1. */
+  /** The loudest sample of each of `count` equal stretches of the file (0..1), with BS.1770 loudness from the same pass. */
   peaks({ file: { blob, info }, count, signal, tell }) {
-    return outliving(async () => {
-      const out = new Float32Array(count);
-      const ff = await ffmpeg();
-      let reader;
-      try {
-        reader = ff.openReader(blob, { video: false, sampleRate: 8000, channels: 1 });
-      } catch (error) {
-        throw error.code === NO_STREAM ? new FfmpegError(NO_SOUND, 'there is no sound that says what it is') : error;
-      }
-      try {
-        let told = performance.now();
-        for (let f; (f = reader.readSound()) !== null; ) {
-          const samples = new Int16Array(f.pcm.buffer, 0, f.pcm.length >> 1);
-          for (let i = 0; i < samples.length; i++) {
-            const at = Math.floor(((f.ptsUs + i * 125) / info.durationUs) * count);
-            if (at >= 0 && at < count) out[at] = Math.max(out[at], Math.abs(samples[i]) / 32768);
-          }
-          if (performance.now() - told > 200) {
-            tell({ peaks: out.slice(), untilUs: f.ptsUs });
-            await breathe();
-            signal.throwIfAborted();
-            told = performance.now();
-          }
-        }
-        return out;
-      } finally {
-        reader.close();
-      }
-    });
+    return outliving(() => measureSound({ blob, info }, count, { signal, tell }));
+  },
+
+  /** Integrated loudness of the file in LUFS (ITU-R BS.1770-4), or null where silent / < 0.4 s. */
+  loudness({ file: { blob, info }, signal }) {
+    return outliving(async () => (await measureSound({ blob, info }, null, { signal })).loudness);
   },
 
   /** A stretch of the sound, for what recognizes speech. */
@@ -578,6 +556,41 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
   }
 }
 
+async function measureSound({ blob, info }, count, { signal, tell } = {}) {
+  const out = count === null ? null : new Float32Array(count);
+  const ff = await ffmpeg();
+  // Match playback and export: mono duplicates to both sides (dual-mono), while 2+ channels downmix to float stereo
+  // without integer attenuation so applying `-16 - loudness()` hits -16 LUFS on export.
+  const srcChannels = info.audio === null ? 0 : (info.streams[info.audio]?.channels || 0);
+  const wantedChannels = srcChannels === 1 ? 1 : 2;
+  let reader;
+  try {
+    reader = ff.openReader(blob, { video: false, sampleRate: LOUDNESS_RATE, channels: wantedChannels, float: true });
+  } catch (error) {
+    throw error.code === NO_STREAM ? new FfmpegError(NO_SOUND, 'there is no sound that says what it is') : error;
+  }
+  try {
+    let meter = null;
+    let told = performance.now();
+    for (let f; (f = reader.readSound()) !== null; ) {
+      const samples = new Float32Array(f.pcm.buffer, f.pcm.byteOffset, f.pcm.byteLength >> 2);
+      if (meter === null || meter.channels !== f.channels || meter.sampleRate !== f.sampleRate) {
+        meter = new LoudnessMeter(f.sampleRate, f.channels);
+      }
+      meter.pushFloat32(samples, f.samples, out, f.ptsUs, info.durationUs);
+      if (performance.now() - told > 200) {
+        if (out !== null && tell) tell({ peaks: out.slice(), untilUs: f.ptsUs });
+        await breathe();
+        signal.throwIfAborted();
+        told = performance.now();
+      }
+    }
+    return { peaks: out, loudness: meter === null ? null : meter.integrated() };
+  } finally {
+    reader.close();
+  }
+}
+
 const inputsFor = (file, edit) => inputsOf(sourcesOf(file), complete(edit, durations(file)), file.prefer);
 
 /** Does `work` on `inputs`; an error of one of them says its number. */
@@ -626,7 +639,10 @@ onmessage = async ({ data: { id, op, ...message } }) => {
   try {
     const tell = (progress, move = []) => postMessage({ id, progress }, move);
     const result = await ops[op]({ ...message, signal: abort.signal, tell });
-    postMessage({ id, result }, result instanceof ImageBitmap ? [result] : result instanceof Float32Array ? [result.buffer] : []);
+    const move = result instanceof ImageBitmap ? [result]
+      : result instanceof Float32Array ? [result.buffer]
+        : result?.peaks instanceof Float32Array ? [result.peaks.buffer] : [];
+    postMessage({ id, result }, move);
   } catch (error) {
     const { number: file, atUs = null } = error; // `file`: of joined ones, the one that it is about
     postMessage({ id, error: { reason: reason(error), code: error.code, outside: error.outside, file, atUs, sound: error.sound, message: `${file === undefined ? '' : `file ${file}: `}${error.message}${atUs === null ? '' : `, ${(atUs / 1e6).toFixed(1)} s into it`}${error.cause ? ` (${error.cause.message})` : ''}` } });

@@ -153,12 +153,13 @@ export class Ffmpeg {
   }
 
   openReader(blob, options = {}) {
-    const o = { video: true, audio: true, width: 0, height: 0, sampleRate: 0, channels: 0, threads: 1, upright: false, ...options };
+    const o = { video: true, audio: true, width: 0, height: 0, sampleRate: 0, channels: 0, threads: 1, upright: false, float: false, ...options };
     const file = this.files.add(inputFile(blob));
     try {
       // The options after these stay off. `upright` is for tests: here edit.js turns the pictures.
       const cfg = new Array(READER_CELLS).fill(0);
       [o.video, o.audio, o.width, o.height, o.sampleRate, o.channels, o.threads, o.upright].forEach((v, i) => { cfg[i] = Number(v); });
+      cfg[11] = Number(o.float);
       const h = this.withBytes(encode(file.path), (p, n) =>
         this.withNumbers(cfg, (c) => this.check(this.core._pion_ffmpeg_reader_open(p, n, c), [file])));
       return new Reader(this, h, file);

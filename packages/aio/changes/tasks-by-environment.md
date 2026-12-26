@@ -1,0 +1,2 @@
+| To try `Fibers` in a program that leaves the choice to `Auto`, or to go back, it had to be changed | The environment variable [`PION_AIO_TASKS`](#pion_aio_tasks) does it: with `fibers` `Auto` takes them where the program can have them, with `threads` it does not. `io.info()` tells what came of it | Nothing. Where the variable is not set, `Auto` takes what it took before |
+| 程序用的是 `Auto` 时，想试 `Fibers`，或者想退回去，都要改程序 | 用环境变量 [`PION_AIO_TASKS`](#pion_aio_tasks) 就行：设成 `fibers`，程序能用时 `Auto` 就选它；设成 `threads` 就不选。结果写在 `io.info()` 里 | 不用改。没设这个变量时，`Auto` 选的和以前一样 |

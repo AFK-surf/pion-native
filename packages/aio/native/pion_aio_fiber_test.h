@@ -945,7 +945,7 @@ static void test_fiber_rounding(int64_t io) {
   IS(fesetround(FE_UPWARD), 0);
   FILE *out = tmpfile();
   CHECK(out);
-  pion_aio_test_fp_log = out;
+  pion_aio_test_log = out;
   /* Inexact arithmetic changes an exception flag, never a control. */
   IS(feclearexcept(FE_ALL_EXCEPT), 0);
   IS(pion_aio_group_enter(io), 0);
@@ -974,7 +974,7 @@ static void test_fiber_rounding(int64_t io) {
   rewind(out);
   CHECK(fgets(line, sizeof line, out) && strstr(line, "a task changed the floating-point controls"));
   CHECK(!fgets(line, sizeof line, out)); /* said once, corrected three times */
-  pion_aio_test_fp_log = NULL;
+  pion_aio_test_log = NULL;
   fclose(out);
   rounding_group(&up);
   /* A thread kept for io.blocking has to change rounding with its caller. */

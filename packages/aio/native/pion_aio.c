@@ -58,6 +58,33 @@
 #include "pion_aio_win_fibers.h"
 #endif
 
+/* What this library has to say goes to stderr, and in a test to where that reads it. */
+#ifdef PION_AIO_TESTING
+extern _Thread_local FILE *pion_aio_test_log;
+#define SAY_TO (pion_aio_test_log ? pion_aio_test_log : stderr)
+#else
+#define SAY_TO stderr
+#endif
+/* A line of it. Where nobody reads stderr any more, writing there brings a `SIGPIPE`, which would end the program over a hint. So
+ * this one is taken back, and no other. */
+static void say(const char *line) {
+#ifdef _WIN32
+  fputs(line, SAY_TO);
+#elif defined(__APPLE__) /* there any thread may get it, whatever this one keeps out */
+  int fd = fileno(SAY_TO), never = fcntl(fd, F_GETNOSIGPIPE);
+  fcntl(fd, F_SETNOSIGPIPE, 1);
+  fputs(line, SAY_TO);
+  if (!never) fcntl(fd, F_SETNOSIGPIPE, 0);
+#else
+  sigset_t pipes, had, due;
+  sigemptyset(&pipes);
+  sigaddset(&pipes, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &pipes, &had);
+  sigpending(&due);
+  if (fputs(line, SAY_TO) < 0 && !sigismember(&due, SIGPIPE)) sigtimedwait(&pipes, NULL, &(struct timespec){0});
+  pthread_sigmask(SIG_SETMASK, &had, NULL);
+#endif
+}
 /* Whoever opens something first: from then on a `fork` leaves the child what it can use, see `pion_aio_fork.h`. */
 #ifdef _WIN32
 #define hear_forks() ((void)0)
@@ -325,10 +352,11 @@ typedef struct fobj fobj;
 typedef struct fiber fiber;
 typedef struct sched sched;
 typedef struct seat seat;
+#define REASON 224 /* as `Io::info` has room for. It was 96: two lines of the cache more, so what stands behind it lies as it did */
 typedef struct {
   _Atomic int32_t refs, closing;
   int32_t mode, max_tasks;
-  char reason[96];
+  char reason[REASON];
   int64_t self;
   mu lock; /* everything below, every list of tasks, groups and pool work, every fake object */
   cv cond;  /* a task ended, a pool thread ended, something was canceled or closed */
@@ -729,6 +757,10 @@ static int32_t client_came(void) { return 0; }
  * Try first, wait only when the kernel has nothing: with one operation under way there is nothing to gain from
  * io_uring. The task is given, since a pool thread works for an operation of a batch, not for a task. */
 static int is_backend(int32_t mode) { return mode >= PION_AIO_AUTO && mode <= PION_AIO_FIBERS && mode != PION_AIO_FAKE; }
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_no_fibers;
+void pion_aio_test_no_fibers(int32_t yes) { atomic_store(&g_no_fibers, yes); }
+#endif
 /* Why this program cannot have it, whatever the system says when it is asked. "": nothing. */
 static const char *backend_lacks(int32_t mode) {
 #if defined(_WIN32)
@@ -739,6 +771,9 @@ static const char *backend_lacks(int32_t mode) {
   if (mode == PION_AIO_IOCP || mode == PION_AIO_KQUEUE) return "it belongs to another system";
 #endif
   if (mode != PION_AIO_FIBERS) return "";
+#ifdef PION_AIO_TESTING
+  if (atomic_load(&g_no_fibers)) return "a test has it so";
+#endif
 #ifdef FIBERS
   return waits_lack();
 #elif defined(_MSC_VER)
@@ -2835,20 +2870,63 @@ static int64_t io_new(int32_t mode, int32_t no_ring, int32_t tasks, int32_t core
   unpin(slot_at(h));
   return h;
 }
+/* What PION_AIO_TASKS says; "" when there is nothing. It may be anything, and goes into a log: so no more of it than this, and only
+ * what can be printed. */
+static void tasks_said(char said[40]) {
+#ifdef _WIN32
+  char is[200] = ""; /* `getenv` only knows there what was so when the program began */
+  if (GetEnvironmentVariableA("PION_AIO_TASKS", is, sizeof is) >= sizeof is) memcpy(is, "...", 4); /* and this gives nothing of a longer one */
+#else
+  const char *is = getenv("PION_AIO_TASKS");
+  if (!is) is = "";
+#endif
+  if (snprintf(said, 40, "%s", is) >= 40) memcpy(said + 36, "...", 4);
+  for (; *said; said++) if (*said < ' ' || *said > '~') *said = '?';
+}
+/* Whether `Auto` is to take `Fibers`. Whoever runs a program says so, to try them or to get away from them at once, without a change
+ * to it. So nobody but `Auto` asks, each time, and nothing that stands there lets `open` fail. What came of it goes into `why`;
+ * `*unmet` when that is not what it says. */
+static int fibers_said(char why[REASON], int *unmet) {
+  char said[40];
+  tasks_said(said);
+  if (!*said) return 0;
+  int fibers = !strcmp(said, "fibers"), known = fibers || !strcmp(said, "threads");
+  const char *lacks = fibers ? backend_lacks(PION_AIO_FIBERS) : "";
+  if (known) snprintf(why, REASON, "PION_AIO_TASKS=%s%s%s", said, *lacks ? ", but " : "", lacks);
+  else snprintf(why, REASON, "PION_AIO_TASKS is \"%s\", neither `fibers` nor `threads`", said);
+  *unmet = !known || *lacks;
+  return fibers && !*lacks;
+}
+/* Few programs log what `Io::info` tells, and whoever set the variable would think that it did what it says. Once in a process,
+ * since some open an `Io` for each thing they do. */
+static atomic_flag g_unmet_said = ATOMIC_FLAG_INIT;
+#ifdef PION_AIO_TESTING
+void pion_aio_test_unmet_unsaid(void) { atomic_flag_clear(&g_unmet_said); }
+#endif
+static void say_unmet(const char *why, int32_t took) {
+  if (atomic_flag_test_and_set(&g_unmet_said)) return;
+  char line[REASON + 80];
+  const char *name = took == PION_AIO_URING ? "Uring" : took == PION_AIO_EPOLL ? "Epoll" : took == PION_AIO_IOCP ? "Iocp" : "Kqueue";
+  snprintf(line, sizeof line, "aio: %s. So `Auto` took `%s`, where each task has a thread\n", why, name);
+  say(line);
+}
 int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
   /* A task needs a handle. Slot zero and one for the Io itself are already spoken for. */
   if (tasks < 1 || tasks > SLOTS - 2 || cores < 0 || cores > 1024) return INVALID;
   if (!is_backend(backend)) return INVALID;
   if (*backend_lacks(backend)) return UNSUPPORTED;
   int32_t e, no_ring = 0;
-  char why[96] = "";
+  int unmet = 0;
+  char why[REASON] = "";
+  if (backend == PION_AIO_AUTO && fibers_said(why, &unmet)) backend = PION_AIO_FIBERS;
 #ifdef __linux__
   if (backend == PION_AIO_AUTO || backend == PION_AIO_URING || backend == PION_AIO_FIBERS) {
     char no[80] = "";
     e = uring_tried(no, sizeof no);
     if (e < 0 && backend == PION_AIO_URING) return e;
     no_ring = e < 0;
-    if (no_ring) snprintf(why, sizeof why, "%s%s", backend == PION_AIO_FIBERS ? "epoll, since " : "", no); /* that is no backend of its own */
+    size_t n = strlen(why);
+    if (no_ring) snprintf(why + n, sizeof why - n, "%s%s%s", n ? "; " : "", backend == PION_AIO_FIBERS ? "epoll, since " : "", no); /* that is no backend of its own */
     if (backend == PION_AIO_AUTO) backend = no_ring ? PION_AIO_EPOLL : PION_AIO_URING;
   }
 #else
@@ -2866,7 +2944,9 @@ int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
 #else
   cores = 1;
 #endif
-  return io_new(backend, no_ring, tasks, cores, why, NULL, 0);
+  int64_t io = io_new(backend, no_ring, tasks, cores, why, NULL, 0);
+  if (unmet && io > 0) say_unmet(why, backend);
+  return io;
 }
 int32_t pion_aio_why_not(int32_t backend, void *out, int32_t cap) {
   const char *says = is_backend(backend) ? backend_lacks(backend) : "it cannot be opened by its name";

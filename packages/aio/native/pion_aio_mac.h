@@ -25,6 +25,7 @@ static inline int linux_error(int e) {
   return 20000 + e;
 }
 static inline int linux_errno(void) { return linux_error(errno); }
+#define OWN_ERRNO (*__error()) /* the system's own number, which can be set */
 
 /* From here on `errno` is only read, and in those numbers. */
 #undef errno

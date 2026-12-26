@@ -1,6 +1,6 @@
 [package]
 name = "aio"
-version = "0.10.0"
+version = "0.11.0"
 license = "MIT"
 description = "One IO interface for sockets, files and tasks over io_uring, epoll, kqueue, IOCP, threads or a single thread, with a scripted fake for tests"
 
@@ -28,6 +28,8 @@ flags = [
 
 [link.macos]
 c_sources = ["native/pion_aio.c"]
+# The same for the linker of macOS, see `waits_lead` there.
+flags = ["-Wl,-interposable"]
 
 [link.ios]
 c_sources = ["native/pion_aio.c"]

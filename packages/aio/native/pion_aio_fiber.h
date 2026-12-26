@@ -1,9 +1,10 @@
 /* Tasks that are no threads: a stack of their own each, on the thread that opened the group or on one of those that the Io
- * has for its other cores (`seat`). A part of `pion_aio.c`, included once. EXPERIMENT, Linux on x86-64 and arm64.
+ * has for its other cores (`seat`). A part of `pion_aio.c`, included once. EXPERIMENT, Linux and macOS on x86-64 and arm64.
  *
  * A task that has begun never leaves its thread. So the thread's own state (Pion's owner of a count, `#thread_local`, what C libraries
  * keep there) is the right one by itself, and nothing in here needs a lock against another task. What waits hands an entry
- * to the thread's ring and goes on with another task; the ring is asked when none can go on. `pion_aio_waits.h` does the same
+ * to the thread's ring and goes on with another task; the ring is asked when none can go on. The ring is io_uring
+ * (`pion_aio_fiber_uring.h`), or on macOS what `pion_aio_fiber_kqueue.h` makes of a kqueue. `pion_aio_waits.h` does the same
  * for what Pion itself waits with. C code that sleeps holds up the whole thread, and `stall_watch` says so. */
 #include <signal.h>
 #include <sys/mman.h>
@@ -19,6 +20,26 @@ typedef struct {
   void *sp, *bp, *ip;
   uint64_t fp; /* how numbers are rounded: a call keeps that, so a switch does */
 } place;
+#ifdef __APPLE__
+/* What a task waits for in a kqueue: a descriptor, a second one that says that it is over, a time. */
+typedef struct on_fd {
+  struct on_fd *next, *prev;
+  fiber *f;
+  int fd, side; /* side: 0 to read, 1 to write, -1 not in use */
+} on_fd;
+typedef struct {
+  on_fd fds[2];
+  int64_t until;                /* FOREVER: it is not among the timers */
+  fiber *child, *beside, *over; /* there: see `timer_meld` */
+} waits_for;
+typedef struct {
+  int fd; /* the kqueue, which is also what wakes the thread */
+  int32_t broken, nchanges, nfds;
+  struct kevent changes[256];
+  on_fd *(*fds)[2]; /* by descriptor, who waits to read and to write, the last one: its `next` is the first */
+  fiber *timers;    /* whose time is over first */
+} ring;
+#endif
 struct fiber {
   place at;
   _Atomic(sched *) on; /* where it runs; until it begins others may take it */
@@ -38,6 +59,10 @@ struct fiber {
   int32_t firm;   /* what it waits for runs to its end, also when the task is canceled */
   char *stack;
   void *shadow;   /* of the sanitizers */
+#ifdef __APPLE__
+  waits_for w;
+  size_t lent;    /* so much of its stack, from below, the system may take back */
+#endif
 };
 struct sched {
   ring r;
@@ -80,6 +105,11 @@ struct sched {
 #define JUMP __attribute__((noinline))
 #endif
 #ifdef __aarch64__
+#ifdef __APPLE__
+#define X18 /* the system's own: no code there uses it */
+#else
+#define X18 "x18",
+#endif
 static JUMP void fiber_jump(place *from, place *to) {
   register place *a __asm__("x0") = from;
   register place *b __asm__("x1") = to;
@@ -89,7 +119,7 @@ static JUMP void fiber_jump(place *from, place *to) {
       "1:\thint #36\n" /* `bti j` */
       : "+r"(a), "+r"(b)
       :
-      : "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18", "x19", "x20",
+      : "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", X18 "x19", "x20",
         "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x30", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8",
         "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
         "v26", "v27", "v28", "v29", "v30", "v31", "cc", "memory");
@@ -152,10 +182,15 @@ static JUMP void fiber_landed(fiber *me) {
 /* These run on while what the sanitizer has for this stack goes, so they must have nothing there. */
 #define PLAIN __attribute__((noinline, no_sanitize_address))
 static __attribute__((noinline)) void own_stack(void **low, size_t *n) {
+#ifdef __APPLE__
+  *n = pthread_get_stacksize_np(pthread_self());
+  *low = (char *)pthread_get_stackaddr_np(pthread_self()) - *n;
+#else
   pthread_attr_t a;
   pthread_getattr_np(pthread_self(), &a);
   pthread_attr_getstack(&a, low, n);
   pthread_attr_destroy(&a);
+#endif
 }
 #else
 #define PLAIN
@@ -186,6 +221,9 @@ static PLAIN void fiber_go(sched *s, fiber *to, int over) {
   fiber_landed(me);
 }
 static void sched_ask(sched *s, int64_t wait);
+#ifdef __APPLE__
+static unsigned ring_ready(const ring *r);
+#endif
 static int fresh_begin(sched *s);
 static void sched_idle(sched *s);
 static void sched_busy(sched *s);
@@ -230,21 +268,7 @@ static void fiber_turn(void) {
   fiber_ready(s->cur);
   fiber_park(s);
 }
-/* The kernel may still write to the buffers of its tasks, so nobody can be told to go on. */
-static _Noreturn void ring_lost(const ring *r) {
-  fprintf(stderr, "aio: io_uring failed: %s\n", strerror(-r->broken));
-  abort();
-}
-static struct io_uring_sqe *fiber_sqe(ring *r) {
-  struct io_uring_sqe *q = ring_sqe(r);
-  if (!q) ring_lost(r);
-  return q;
-}
-static void op_cancel(fiber *f) {
-  struct io_uring_sqe *q = fiber_sqe(&f->on->r);
-  q->opcode = IORING_OP_ASYNC_CANCEL;
-  q->addr = (uint64_t)(uintptr_t)f;
-}
+static void op_cancel(fiber *f);
 static void fiber_cancel(fiber *f) {
   if (f->in_ring && !f->firm) op_cancel(f);
 }
@@ -283,157 +307,19 @@ static void fiber_tell(task *t) {
     poke(s->wake_fd);
   }
 }
-/* `wait`: so long until something came, at most, in ns; 0 not at all. */
-static void sched_ask(sched *s, int64_t wait) {
-  ring *r = &s->r;
-  s->unasked = 0;
-  if (!s->armed) {
-    struct io_uring_sqe *q = fiber_sqe(r);
-    q->opcode = IORING_OP_POLL_ADD;
-    q->fd = s->wake_fd;
-    q->poll32_events = POLLIN;
-    q->user_data = UD_BELL;
-    s->armed = 1;
-  }
-  unsigned told = ring_ready(r);
-  int later = has_enough(s); /* then the kernel only takes what is new */
-  if (!r->broken && (r->tail != r->sent || !told || !later)) {
-    int32_t sleeps = !told && wait;
-    if (sleeps) atomic_store_explicit(&s->asleep, 1, memory_order_relaxed);
-    r->broken = ring_enter(r, sleeps, wait == FOREVER ? -1 : wait, later ? 0 : IORING_ENTER_GETEVENTS);
-    if (sleeps) atomic_store_explicit(&s->asleep, 0, memory_order_relaxed);
-    s->enters++;
-    told = ring_ready(r);
-    if (!later) {
-      s->owed = 2 * (int32_t)(told > TURN ? told : TURN);
-      s->far = !r->few && told > 2 * TURN; /* see `uring_step` */
-    }
-  }
-  if (r->broken) ring_lost(r);
-  for (unsigned n = told < TURN ? told : TURN; n > 0; n--) {
-    struct io_uring_cqe c = r->cqes[*r->cq_head & r->cq_mask];
-    atomic_store_explicit((_Atomic unsigned *)r->cq_head, *r->cq_head + 1, memory_order_release);
-    if (c.user_data == UD_BELL) {
-      s->armed = 0;
-      drain(s->wake_fd);
-      sched_posted(s, NULL);
-      for (fiber *f = atomic_exchange(&s->told, 0) ? s->here : NULL; f; f = f->behind)
-        if (f->in_ring && f->of && (atomic_load(&f->of->cancel) == 1 || atomic_load(&f->of->io->closing))) fiber_cancel(f);
-    } else if (c.user_data) {
-      fiber *f = (fiber *)(uintptr_t)c.user_data;
-      f->res = c.res;
-      f->in_ring = 0;
-      fiber_ready(f);
-    }
-  }
+/* A signal came for this thread's ring. */
+static void sched_heard(sched *s) {
+  sched_posted(s, NULL);
+  for (fiber *f = atomic_exchange(&s->told, 0) ? s->here : NULL; f; f = f->behind)
+    if (f->in_ring && f->of && (atomic_load(&f->of->cancel) == 1 || atomic_load(&f->of->io->closing))) fiber_cancel(f);
 }
-
 #ifdef PION_AIO_TESTING
 static void (*_Atomic g_on_full)(void); /* as if the ring had no room left right now */
 void pion_aio_test_on_full(void (*f)(void)) { atomic_store(&g_on_full, f); }
 #endif
-/* One operation of the kernel: what it answered. `deadline`: it is canceled then. */
-static int32_t fiber_op(int32_t opcode, int fd, uint64_t addr, uint32_t len, uint64_t off, uint32_t flags, int64_t deadline) {
-  sched *s = t_sched;
-  ring *r = &s->r;
-  fiber *me = s->cur;
-  int asked = 0;
-  struct __kernel_timespec ts = {.tv_sec = 3600}; /* whoever only sleeps, and has no limit, does that again */
-  if (deadline != FOREVER) {
-    int64_t left = deadline - now_ns();
-    if (left < 0) left = 0;
-    ts.tv_sec = left / 1000000000;
-    ts.tv_nsec = left % 1000000000;
-#ifdef PION_AIO_TESTING
-    void (*full)(void) = atomic_exchange(&g_on_full, NULL);
-    if (full) { full(); sched_ask(s, 0); asked = 1; }
-#endif
-    for (; r->tail - r->sent + 2 > r->sq_size; asked = 1) sched_ask(s, 0); /* both go in one, or the kernel takes them for strangers */
-  }
-  /* Up there it may have been woken from what it is about to wait for, and is on its way already: then nothing may be under
-   * way for it, or the end of that would wake it from something else, later on. */
-  if (me->queued) { fiber_park(s); return -ECANCELED; }
-  if (opcode == IORING_OP_TIMEOUT) { addr = (uint64_t)(uintptr_t)&ts; len = 1; }
-  struct io_uring_sqe *q = fiber_sqe(r);
-  q->opcode = (uint8_t)opcode;
-  q->fd = fd;
-  q->addr = addr;
-  q->len = len;
-  q->off = off;
-  q->msg_flags = flags;
-  /* Never at once, though something may lie there: that would let it go in front of all who wait. Not known before 5.19. */
-  if (opcode == IORING_OP_RECV && r->tells) q->ioprio = IORING_RECVSEND_POLL_FIRST;
-  q->user_data = (uint64_t)(uintptr_t)me;
-  if (deadline != FOREVER && opcode != IORING_OP_TIMEOUT) {
-    q->flags = IOSQE_IO_LINK;
-    q = fiber_sqe(r);
-    q->opcode = IORING_OP_LINK_TIMEOUT;
-    q->addr = (uint64_t)(uintptr_t)&ts;
-    q->len = 1;
-  }
-  me->in_ring = 1;
-  /* A cancel from another thread that was told of up there found nothing of this task under way. */
-  if (asked && me->of && (atomic_load(&me->of->cancel) == 1 || atomic_load(&me->of->io->closing))) fiber_cancel(me);
-  fiber_park(s);
-  return me->res;
-}
-/* Why a wait ended that brought nothing: 0, it has to be tried again. */
-static int32_t fiber_why(int32_t res, slot *s, io_t *io, task *t, int64_t deadline) {
-  if (take_cancel(t)) return CANCELED;
-  if (s ? is_closing(s) : io && atomic_load(&io->closing)) return CLOSED;
-  if (t && atomic_load(&t->io->closing)) return CLOSED;
-  if (deadline != FOREVER && now_ns() >= deadline) return TIMED_OUT;
-  return res == -ECANCELED || res == -EINTR || res == -EAGAIN || res == -ETIME ? 0 : res;
-}
-static int32_t fiber_wait_fd(int fd, short events, slot *s, io_t *io, task *t, int64_t deadline) {
-  for (;;) {
-    int32_t e = fiber_why(0, s, io, t, FOREVER);
-    if (e) return e;
-    int32_t r = fd < 0 ? fiber_op(IORING_OP_TIMEOUT, -1, 0, 0, 0, 0, deadline)
-                       : fiber_op(IORING_OP_POLL_ADD, fd, 0, 0, 0, (uint32_t)events, deadline);
-    if (r >= 0) return s && is_closing(s) ? CLOSED : 0;
-    if ((e = fiber_why(r, s, io, t, deadline))) return e;
-  }
-}
-static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline) {
-  for (;;) {
-    if (take_cancel(t)) return CANCELED;
-    int32_t n;
-    if (t_sched->far) { /* the kernel only waits, and it is read when its turn has come */
-      n = fiber_op(IORING_OP_POLL_ADD, s->fd, 0, 0, 0, POLLIN, deadline);
-      if (n >= 0) {
-        ssize_t k = is_closing(s) ? 0 : recv(s->fd, p, (size_t)len, MSG_DONTWAIT);
-        n = k < 0 ? -errno : (int32_t)k;
-      }
-    } else n = fiber_op(IORING_OP_RECV, s->fd, (uint64_t)(uintptr_t)p, (uint32_t)len, 0, 0, deadline);
-    if (n > 0) return n;
-    if (n == 0) return is_closing(s) ? CLOSED : 0;
-    if ((n = fiber_why(n, s, NULL, t, deadline))) return n;
-  }
-}
-static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline) {
-  for (int32_t done = 0; done < len;) {
-    if (take_cancel(t)) return CANCELED;
-    int32_t n = fiber_op(IORING_OP_SEND, s->fd, (uint64_t)(uintptr_t)(p + done), (uint32_t)(len - done), 0, MSG_NOSIGNAL, deadline);
-    if (n >= 0) done += n;
-    else if ((n = fiber_why(n, s, NULL, t, deadline))) return n;
-  }
-  return 0;
-}
-/* Until `fd` has something, the time is over or the task was canceled: the caller looks which. */
-static int32_t fiber_until(int fd, int64_t deadline) {
-  int32_t r = fiber_op(IORING_OP_POLL_ADD, fd, 0, 0, 0, POLLIN, deadline);
-  return r >= 0 || r == -ECANCELED || r == -EINTR || r == -EAGAIN ? 0 : r;
-}
-static void fiber_rest(void) { fiber_op(IORING_OP_TIMEOUT, -1, 0, 0, 0, 0, now_ns() + 1000000); }
-/* What goes through the page cache is done at once: the ring gives a write to one of the kernel's threads, some ten times
- * the work of a small one. A read that would wait for the disk says so. For a write ext4 has no such answer and btrfs gives
- * it always, yet one may wait, behind too much that is not on the disk yet. After one that took longer than `WRITE_LONG` the
- * next ones are watched, and once one of those really slept (on a busy machine the thread may just not have had its turn),
- * the ring gets them for a hundred times as long: the thread stands still for some hundredth of the time. */
-#define WRITE_SMALL (64 << 10)
+/* What a file does at once, see `file_at_once`. */
 #define WRITE_LONG 1000000 /* ns */
-#define READ_TOGETHER 8 /* with so many others ready their reads go to the ring in one call, which is cheaper than a call each */
+#define WRITE_SMALL (64 << 10)
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_at_once, g_slow_write; /* so many went without the ring; how long one takes, in ms */
 #define AT_ONCE() atomic_fetch_add(&g_at_once, 1)
@@ -451,68 +337,78 @@ int32_t pion_aio_test_at_once(int32_t slow) {
 #define AT_ONCE() ((void)0)
 #define SLOW_WRITE() 0
 #endif
-/* How often this thread gave up its turn by itself. */
-static int64_t naps(void) {
-  struct rusage u;
-  return getrusage(RUSAGE_THREAD, &u) ? 0 : u.ru_nvcsw;
+#ifndef OWN_ERRNO
+#define OWN_ERRNO errno
+#endif
+/* What each of the two rings has: `sched_ask`, `op_cancel`, `fiber_sleep` until a time, `fiber_poll` until something can be
+ * read or written (0 or an error; `bell`: a second descriptor, or -1, that ends it too), `fiber_send`, `fiber_file`. */
+#ifdef __APPLE__
+#include "pion_aio_fiber_kqueue.h"
+#else
+#include "pion_aio_fiber_uring.h"
+#endif
+
+/* Why a wait ended that brought nothing: 0, it has to be tried again. */
+static int32_t fiber_why(int32_t res, slot *s, io_t *io, task *t, int64_t deadline) {
+  if (take_cancel(t)) return CANCELED;
+  if (s ? is_closing(s) : io && atomic_load(&io->closing)) return CLOSED;
+  if (t && atomic_load(&t->io->closing)) return CLOSED;
+  if (deadline != FOREVER && now_ns() >= deadline) return TIMED_OUT;
+  return res == -ECANCELED || res == -EINTR || res == -EAGAIN || res == -ETIME ? 0 : res;
 }
-/* Whether it was done, `n` as the system call answered. */
-static int file_at_once(int32_t opcode, slot *s, uint8_t *p, int32_t len, int64_t at, int32_t *n) {
-  if (s->direct) return 0;
-  if (opcode == IORING_OP_READ) {
-    if (t_sched->nready >= READ_TOGETHER) return 0;
-    *n = (int32_t)preadv2(s->fd, &(struct iovec){p, (size_t)len}, 1, at, RWF_NOWAIT);
-    return *n >= 0;
+#ifdef __APPLE__
+static int bell_of(slot *s) { return s ? atomic_load(&s->bell) : -1; }
+#else
+#define bell_of(s) (-1)
+#endif
+static int32_t fiber_wait_fd(int fd, short events, slot *s, io_t *io, task *t, int64_t deadline) {
+  for (;;) {
+    int32_t e = fiber_why(0, s, io, t, FOREVER);
+    if (e) return e;
+    int32_t r = fd < 0 ? fiber_sleep(deadline) : fiber_poll(fd, events, bell_of(s), deadline);
+    if (r >= 0) return s && is_closing(s) ? CLOSED : 0;
+    if ((e = fiber_why(r, s, io, t, deadline))) return e;
   }
-  sched *w = t_sched;
-  int64_t t = now_ns();
-  if (opcode != IORING_OP_WRITE || len > WRITE_SMALL || t < w->write_rest) return 0;
-  int64_t slept = t < w->write_watch ? naps() : -1;
-  *n = (int32_t)pwrite(s->fd, p, (size_t)len, at);
-  int e = errno;
-  if (SLOW_WRITE() > 0) usleep((useconds_t)SLOW_WRITE() * 1000);
-  while (SLOW_WRITE() < 0 && now_ns() - t < 2 * WRITE_LONG) {}
-  int64_t now = now_ns(), took = now - t;
-  if (took > WRITE_LONG) {
-    if (slept >= 0 && naps() > slept) w->write_rest = now + 100 * took;
-    w->write_watch = now + 200 * took;
-  }
-  errno = e;
-  return 1; /* also if it failed: then it is known why */
 }
-/* As `pread`, `pwrite` and `fsync` answer. A cancel does not end it, as it does not end those. */
-static int32_t fiber_file(int32_t opcode, slot *s, uint8_t *p, int32_t len, int64_t at) {
-  fiber *me = t_sched->cur;
-  int32_t n;
-  if (file_at_once(opcode, s, p, len, at, &n)) {
-    int e = errno;
-    AT_ONCE();
-    fiber_turn();
-    errno = e;
-    return n;
+static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline) {
+  for (;;) {
+    if (take_cancel(t)) return CANCELED;
+    int32_t n;
+#ifndef __APPLE__
+    if (!t_sched->far) n = fiber_op(IORING_OP_RECV, s->fd, (uint64_t)(uintptr_t)p, (uint32_t)len, 0, 0, deadline);
+    else
+#endif
+    { /* the kernel only waits, and it is read when its turn has come */
+      n = fiber_poll(s->fd, POLLIN, -1, deadline);
+      if (n >= 0) n = is_closing(s) ? 0 : recv_now(s->fd, p, len);
+    }
+    if (n > 0) return n;
+    if (n == 0) return is_closing(s) ? CLOSED : 0;
+    if ((n = fiber_why(n, s, NULL, t, deadline))) return n;
   }
-  me->firm = 1;
-  n = fiber_op(opcode, s->fd, (uint64_t)(uintptr_t)p, (uint32_t)len, (uint64_t)at, 0, FOREVER);
-  me->firm = 0;
-  if (n == -EAGAIN) /* a file system that cannot start it without waiting */
-    return (int32_t)(opcode == IORING_OP_READ ? pread(s->fd, p, (size_t)len, at) : opcode == IORING_OP_WRITE ? pwrite(s->fd, p, (size_t)len, at) : fsync(s->fd));
-  if (n >= 0) return n;
-  errno = -n;
-  return -1;
 }
+/* Until `fd` has something, the time is over or the task was canceled: the caller looks which. */
+static int32_t fiber_until(int fd, int64_t deadline) {
+  int32_t r = fiber_poll(fd, POLLIN, -1, deadline);
+  return r >= 0 || r == -ECANCELED || r == -EINTR || r == -EAGAIN ? 0 : r;
+}
+static void fiber_rest(void) { fiber_sleep(now_ns() + 1000000); }
 /* What sleeps in its own way (the system's resolver, `blocking`) gets a thread, and the task waits for that. With no
  * thread left it runs here, and holds up the others. */
-typedef struct {
+typedef struct aside {
   int32_t (*f)(void *);
   void *with;
-  int over, err;
+  fiber *who;
+  int err;
   int32_t r;
 } aside;
-static void *aside_main(void *v) {
-  aside *a = v;
+static void aside_run(aside *a) {
   a->r = a->f(a->with);
-  a->err = errno;
-  poke(a->over);
+  a->err = OWN_ERRNO;
+  fiber_wake(a->who); /* and nothing of `a` from here on: who waits goes on */
+}
+static void *aside_main(void *v) {
+  aside_run(v);
   return NULL;
 }
 #ifdef PION_AIO_TESTING
@@ -524,27 +420,36 @@ static int32_t fiber_aside(int32_t (*f)(void *), void *with) {
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_asides, 1);
 #endif
-  aside a = {.f = f, .with = with, .over = wake_new()};
+  aside a = {.f = f, .with = with, .who = t_sched->cur};
   pthread_t th;
   pthread_attr_t how;
-  int bad = a.over < 0 || pthread_attr_init(&how);
+  int bad = pthread_attr_init(&how);
   if (!bad) {
     bad = pthread_attr_setstacksize(&how, WORKER_STACK) || pthread_create(&th, &how, aside_main, &a);
     pthread_attr_destroy(&how);
   }
-  if (bad) {
-    if (a.over >= 0) close(a.over);
-    return f(with);
-  }
-  fiber *me = t_sched->cur;
-  me->firm = 1;
-  fiber_op(IORING_OP_POLL_ADD, a.over, 0, 0, 0, POLLIN, FOREVER);
-  me->firm = 0;
-  pthread_join(th, NULL); /* also when the wait failed */
-  close(a.over);
-  errno = a.err;
+  if (bad) return f(with);
+  fiber_park(t_sched); /* a cancel does not end it */
+  pthread_join(th, NULL);
+  OWN_ERRNO = a.err;
   return a.r;
 }
+#ifdef __APPLE__
+/* The same on one of the few threads that the `Io` has for the files of its batches, for what ends soon. */
+static int32_t fiber_pool(int64_t io, int32_t (*f)(void *), void *with) {
+#ifdef PION_AIO_TESTING
+  atomic_fetch_add(&g_asides, 1);
+#endif
+  slot *s = pin(io, K_IO);
+  if (!s) return CLOSED;
+  aside a = {.f = f, .with = with, .who = t_sched->cur};
+  op o = {.aside = &a};
+  if (pool_add(s->p, &o)) a.r = f(with);
+  else fiber_park(t_sched);
+  unpin(s);
+  return a.r;
+}
+#endif
 typedef struct {
   const char *name, *service;
   const struct addrinfo *hints;
@@ -559,7 +464,12 @@ static int fiber_lookup(const char *name, const char *service, const struct addr
 }
 
 /* ---- A task that needs more stack than it has ---- */
-static struct sigaction g_segv_before;
+#ifdef __APPLE__
+#define GUARD_HIT SIGBUS
+#else
+#define GUARD_HIT SIGSEGV
+#endif
+static struct sigaction g_hit_before;
 static void out_of_stack(int sig, siginfo_t *what, void *context) {
   (void)context;
   const sched *s = t_sched;
@@ -568,15 +478,16 @@ static void out_of_stack(int sig, siginfo_t *what, void *context) {
     static const char text[] = "aio: a task needs more stack than the 8 MiB it has (recursion without an end?)\n";
     if (write(2, text, sizeof text - 1) < 0) {}
   }
-  sigaction(sig, &g_segv_before, NULL); /* it happens again, and ends the program as it always would */
+  sigaction(sig, &g_hit_before, NULL); /* it happens again, and ends the program as it always would */
 }
 static void watch_stacks(void) {
   struct sigaction now;
-  if (sigaction(SIGSEGV, NULL, &now) || (now.sa_flags & SA_SIGINFO) || now.sa_handler != SIG_DFL) return; /* somebody else's */
-  g_segv_before = now;
+  /* Both kinds of handler lie in the same place; macOS says SA_SIGINFO where there is none. */
+  if (sigaction(GUARD_HIT, NULL, &now) || now.sa_handler != SIG_DFL) return; /* somebody else's */
+  g_hit_before = now;
   struct sigaction ours = {.sa_sigaction = out_of_stack, .sa_flags = SA_SIGINFO | SA_ONSTACK};
   sigemptyset(&ours.sa_mask);
-  sigaction(SIGSEGV, &ours, NULL);
+  sigaction(GUARD_HIT, &ours, NULL);
 }
 #define ALT_STACK ((size_t)64 << 10)
 
@@ -683,7 +594,12 @@ static JUMP void fiber_once(void) {
 #ifdef PION_AIO_TESTING
     volatile uint64_t mark = 0x5afe5afe; /* a wrong page size would have the system round up, over what still runs here */
 #endif
+#ifdef __APPLE__
+    int e = madvise((void *)low, here - low, MADV_FREE_REUSABLE);
+    me->lent = here - low;
+#else
     int e = madvise((void *)low, here - low, MADV_DONTNEED);
+#endif
 #ifdef PION_AIO_TESTING
     if (e || mark != 0x5afe5afe) abort();
 #endif
@@ -697,6 +613,11 @@ static void fiber_main(void) {
   fiber_landed(t_sched->cur);
   for (;;) fiber_once();
 }
+#ifdef __APPLE__
+#define STACK_FLAG 0
+#else
+#define STACK_FLAG MAP_STACK
+#endif
 static fiber *fiber_new(sched *s) {
   if (!s->idle && s->seats) {
     pthread_mutex_lock(&g_watch_lock);
@@ -711,15 +632,21 @@ static fiber *fiber_new(sched *s) {
   if (f) {
     s->idle = f->next;
     s->nidle--;
+#ifdef __APPLE__
+    if (f->lent) madvise(f->stack + FIBER_GUARD, f->lent, MADV_FREE_REUSE); /* it counts as this program's again */
+    f->lent = 0;
+#endif
   } else {
     if (!(f = calloc(1, sizeof *f))) return NULL;
-    char *m = mmap(NULL, FIBER_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
+    char *m = mmap(NULL, FIBER_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | STACK_FLAG, -1, 0);
     if (m == MAP_FAILED || mprotect(m, FIBER_GUARD, PROT_NONE)) {
       if (m != MAP_FAILED) munmap(m, FIBER_STACK);
       free(f);
       return NULL;
     }
+#ifndef __APPLE__
     madvise(m, FIBER_STACK, MADV_NOHUGEPAGE); /* else each one could take 2 MiB */
+#endif
     f->stack = m;
     void **top = (void **)(void *)(m + FIBER_STACK) - 2;
 #ifdef __x86_64__
@@ -760,7 +687,12 @@ static int32_t sched_enter(void) {
   if (!s) {
     if (!(s = calloc(1, sizeof *s))) return -ENOMEM;
     if ((s->wake_fd = wake_new()) < 0) { int32_t e = s->wake_fd; free(s); return e; }
+#ifdef __APPLE__
+    int32_t e = 0;
+    s->r.fd = s->wake_fd;
+#else
     int32_t e = ring_open(&s->r, 256, 8192, 0);
+#endif
     if (e < 0) { close(s->wake_fd); free(s); return e; }
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, watch_stacks);
@@ -799,7 +731,11 @@ static void sched_exit(void) {
   while (atomic_load(&s->posting)) sched_yield(); /* `fiber_post` */
   if (s->alt) sigaltstack(&(stack_t){.ss_flags = SS_DISABLE}, NULL);
   free(s->alt);
+#ifdef __APPLE__
+  free(s->r.fds);
+#else
   ring_close(&s->r);
+#endif
   close(s->wake_fd);
   for (fiber *f = s->idle, *next; f; f = next) { next = f->next; fiber_free(f); }
   t_sched = NULL;

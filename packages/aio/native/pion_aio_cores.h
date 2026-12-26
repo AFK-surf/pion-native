@@ -45,6 +45,12 @@ struct seat {
 #define STUCK_FOR 5000000 /* so long nothing went on there: then also a thread that has more to do than that one takes a task */
 #define BRIEF 5000 /* a thread that gets on faster than that with each of its tasks needs no help */
 
+#ifdef __APPLE__
+static int32_t usable_cores(void) { /* no limit but the machine's */
+  long n = sysconf(_SC_NPROCESSORS_ONLN);
+  return n < 1 ? 1 : n > 1024 ? 1024 : (int32_t)n;
+}
+#else
 /* As many as may run at once: the threads' own limit and that of the containers around, whichever is less. */
 static int32_t quota_in(const char *dir) {
   char path[600], text[64];
@@ -117,6 +123,7 @@ int32_t pion_aio_test_cores(const char *root, const char *path) {
   snprintf(at, sizeof at, "%s", path);
   return cores_under(root, at);
 }
+#endif
 #endif
 
 #ifdef PION_AIO_TESTING

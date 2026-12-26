@@ -2932,7 +2932,7 @@ static void test_far(void) {
 #endif
 
 #include "pion_aio_names_test.h"
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
 #include "pion_aio_fiber_test.h"
 #define FIBERS 1
 #endif
@@ -3281,6 +3281,13 @@ int main(int argc, char **argv) {
   IS(pion_aio_shutdown(io), 0);
   RUN(test_system_opens(PION_AIO_KQUEUE));
   test_backend(PION_AIO_KQUEUE, "kqueue");
+#ifdef FIBERS
+  g_name = "fibers";
+  RUN(test_fibers());
+  RUN(test_cores(2));
+  RUN(test_cores(4));
+  test_backend(PION_AIO_FIBERS, "fibers");
+#endif
 #endif
   test_backend(PION_AIO_THREADS, "threads");
   test_backend(PION_AIO_SINGLE, "single");

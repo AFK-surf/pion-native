@@ -261,9 +261,9 @@ run_aio() {
   # Where the system lets no thread start. Linux alone counts threads there.
   if [ "$(uname -s)" = Linux ]; then
     "$PIONC" build -o "$DIR/e2e-aio" packages/aio/e2e/threads &&
-      PION_AIO_NO_THREADS=1 prlimit --nproc=1 "$DIR/e2e-aio" &&
-      aio_fibers
+      PION_AIO_NO_THREADS=1 prlimit --nproc=1 "$DIR/e2e-aio" || return 1
   fi
+  aio_fibers
 }
 
 # The tasks that are no threads, and how a program ends that asks too much of them.
@@ -271,7 +271,7 @@ aio_fibers() {
   f="$DIR/e2e-fibers"
   "$PIONC" run packages/aio/e2e/least || return 1
   "$PIONC" build -o "$f" packages/aio/e2e/fibers || return 1
-  PION_AIO_FIBERS_DO=stall "$f" >"$f.stall" 2>&1 & # takes 7 s, asleep
+  PION_AIO_FIBERS_DO=stall "$f" >"$f.stall" 2>&1 & # takes 8 s, asleep
   stall=$!
   "$f" && PION_AIO_FIBERS_DO=fits "$f" || return 1
   if (ulimit -c 0; PION_AIO_FIBERS_DO=deep "$f" >"$f.deep" 2>&1); then echo "deep: did not end"; return 1; fi

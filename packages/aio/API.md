@@ -24,7 +24,7 @@ pub enum Backend {
   Threads
   /// The calling thread alone: nothing runs in the background.
   Single
-  /// An experiment, on Linux only (x86-64 and arm64): tasks that are no threads, and io_uring for direct calls too. Read what the README says of it first.
+  /// An experiment, on Linux and macOS (x86-64 and arm64): tasks that are no threads, and io_uring or a kqueue for direct calls too. Read what the README says of it first.
   Fibers
   /// `Fake`. `Io::info` tells it; only `Fake::new` opens one.
   Scripted
@@ -231,7 +231,7 @@ Waits for that long; on `Fake` it returns at once.
 pub fn Io::take[T : Send](self : Io, ch : Channel[T]) -> Result[Option[T], IoError]
 ```
 
-The next value of a Pion `Channel`, as its own `recv` gives it (`None`: closed, and nothing is left), but a cancel ends the wait. Nothing is lost then: the value stays in the channel. On macOS and Windows the task hears of a cancel up to 50 ms late.
+The next value of a Pion `Channel`, as its own `recv` gives it (`None`: closed, and nothing is left), but a cancel ends the wait. Nothing is lost then: the value stays in the channel. On Windows and iOS the task hears of a cancel up to 50 ms late.
 
 - **Errors**: `Canceled`, `Closed` (the `Io` was shut down).
 
@@ -241,7 +241,7 @@ The next value of a Pion `Channel`, as its own `recv` gives it (`None`: closed, 
 pub fn Io::put[T : Send](self : Io, ch : Channel[T], v : T) -> Result[Bool, IoError]
 ```
 
-Puts a value into a Pion `Channel`, as its own `send` does (`false`: it is closed), but a cancel ends the wait for room. The value is not in the channel then. On macOS and Windows a task that waits looks for room every millisecond.
+Puts a value into a Pion `Channel`, as its own `send` does (`false`: it is closed), but a cancel ends the wait for room. The value is not in the channel then. On Windows and iOS a task that waits looks for room every millisecond.
 
 - **Errors**: `Canceled`, `Closed` (the `Io` was shut down).
 

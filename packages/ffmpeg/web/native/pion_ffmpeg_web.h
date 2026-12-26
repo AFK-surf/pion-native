@@ -21,11 +21,13 @@
 // export: pion_ffmpeg_web_job_overlay pion_ffmpeg_web_job_copy_window pion_ffmpeg_web_job_bridge_packet
 // export: pion_ffmpeg_web_job_video_frames pion_ffmpeg_web_job_join
 // export: pion_ffmpeg_web_job_position pion_ffmpeg_web_job_finish pion_ffmpeg_web_job_close
-// export: pion_ffmpeg_web_ran_out
+// export: pion_ffmpeg_web_ran_out pion_ffmpeg_web_last_why
 
 // Whether FFmpeg was refused memory since this was asked last. If so during a call, what that call gives cannot be
 // relied on, whatever its status says.
 int32_t pion_ffmpeg_web_ran_out(void);
+// Specific reason string for the last bridge failure, if one was recorded (0 = none, use pion_ffmpeg_strerror).
+int32_t pion_ffmpeg_web_last_why(char *out, int32_t cap);
 
 // The configuration record of stream `index` (`avcC`, `hvcC`, ...) into `*out`, freed with
 // pion_ffmpeg_free. info[10]: profile, level, bits per sample (each -1 = unknown), AVColorPrimaries and

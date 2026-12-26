@@ -91,6 +91,36 @@ int32_t pion_ffmpeg_web_ran_out(void) {
     return before;
 }
 
+static char g_last_why[160];
+
+static void web_clear_why(void) {
+    g_last_why[0] = '\0';
+}
+
+static int web_fail(int rc, const char *why) {
+    if (why != NULL && why[0] != '\0') {
+        snprintf(g_last_why, sizeof(g_last_why), "%s", why);
+    }
+    return rc;
+}
+
+int32_t pion_ffmpeg_web_last_why(char *out, int32_t cap) {
+    if (out == NULL || cap <= 0) {
+        return 0;
+    }
+    size_t n = strlen(g_last_why);
+    if (n == 0) {
+        out[0] = '\0';
+        return 0;
+    }
+    if (n >= (size_t)cap) {
+        n = (size_t)cap - 1;
+    }
+    memcpy(out, g_last_why, n);
+    out[n] = '\0';
+    return (int32_t)n;
+}
+
 // How bright HDR is shown, 0 to 1 for light in cd/m2, as browsers show it on a plain screen: up to SDR's white at one
 // scale, that white at `HALF_WHITE` of full, and what is brighter by its logarithm above, up to HDR's peak. swscale's own
 // tone curve leaves nothing above SDR's white, so that skies and lamps come out as one flat white, and a picture that
@@ -237,11 +267,12 @@ typedef struct chain {
 // have no way to hide that. It is then shown from the start on, as in every other export.
 #define CUT_LATE_US 100000
 
-#define SMART_PRE_FRAMES 4     // rolling copied packets kept for AAC decoder priming (1) + encoder pre-context (3)
-#define SMART_POST_FRAMES 4    // copied packets buffered after a splice for AAC encoder post-context
-#define SMART_MAX_SLIDE 12     // max packets slid outward to match long window sequence & window_shape
-#define SMART_FRAME_SIZE 1024  // AAC-LC fixed frame size
-#define SMART_RAMP_US 5000     // 5 ms linear fade on each side of a cut
+#define SMART_PRE_FRAMES 4      // rolling copied packets kept for AAC decoder priming (1) + encoder pre-context (3)
+#define SMART_POST_FRAMES 4     // copied packets buffered after a splice for AAC encoder post-context
+#define SMART_MAX_SLIDE 24      // max packets buffered in tail lookback (~512 ms) to find a long right half
+#define SMART_MAX_HEAD_SLIDE 48 // max packets slid outward at head splice (~1.02 s) to match long window & shape
+#define SMART_FRAME_SIZE 1024   // AAC-LC fixed frame size
+#define SMART_RAMP_US 5000      // 5 ms linear fade on each side of a cut
 #define SMART_MAX_CH 2
 
 typedef struct smart_audio {
@@ -264,9 +295,10 @@ typedef struct smart_audio {
     int64_t last_copied_end_s; // C_A: input sample end of last directly copied packet
 
     // Lookback buffer of up to SMART_MAX_SLIDE candidate packets held before flushing to the muxer
-    // so run-end can slide P_A earlier inside kept run A to a packet ending with a long right half.
+    // so run-end (or a mid-run discontinuity) can slide P_A earlier inside kept run A to a packet ending with a long right half.
     AVPacket *tail_cand[SMART_MAX_SLIDE];
     int64_t tail_cand_end_s[SMART_MAX_SLIDE];
+    int64_t tail_cand_dur_s[SMART_MAX_SLIDE];
     int n_tail_cand;
 
     // Per-run state (all sample positions are in {1, sample_rate}, relative to r->start_us for input).
@@ -274,6 +306,9 @@ typedef struct smart_audio {
     int64_t run_in_start_s;    // S_k
     int64_t run_in_end_s;      // E_k
     int64_t run_out_start_s;   // O_target_k
+    int64_t splice_in_start_s; // current head-splice input sample anchor (run_in_start_s or mid-run discontinuity target)
+    int64_t splice_out_start_s;// current head-splice output sample anchor (keeps 0 cumulative A/V drift across seams)
+    int copy_to_eof;           // 1 when final run reaches source audio EOF (within 2 packets): copy tail verbatim
     int have_in_s;             // 1 once next_in_s is anchored in the current run
     int64_t next_in_s;         // contiguous expected input sample position for the next AAC-LC packet
     int has_pending;           // 1 while holding pre_pcm + tail_pcm from an earlier run across a cut
@@ -293,6 +328,7 @@ typedef struct smart_audio {
     int n_pre_pcm;
     float *tail_pcm[SMART_MAX_CH];
     int n_tail_pcm;
+    int tail_gap_zeros;
     int cap_tail_pcm;
 
     // Temporary packet queues around splices (a few packets each).
@@ -493,6 +529,7 @@ static void smart_free(smart_audio_t *sa) {
     }
     sa->n_pre_pcm = 0;
     sa->n_tail_pcm = 0;
+    sa->tail_gap_zeros = 0;
     sa->cap_tail_pcm = 0;
 }
 
@@ -2205,38 +2242,32 @@ static int h264_parse_sps(const uint8_t *nalu, int nalu_len, h264_sps_info_t *ou
     return !br.err;
 }
 
-static int smart_record_src_sps(copied_t *c, const AVCodecParameters *par, const uint8_t *nalu, int nalu_len) {
-    uint8_t rbsp[4096];
-    h264_sps_info_t sps;
-    if (!h264_parse_sps(nalu, nalu_len, &sps, rbsp, (int)sizeof(rbsp), NULL)) {
-        return 0;
-    }
-    if (!sps.frame_mbs_only) {
-        return PION_FFMPEG_E_JOIN_OPEN; // interlaced H.264 cannot mix with progressive WebCodecs bridges
-    }
-    c->src_sps_parsed = 1;
-    if (sps.level_idc > c->src_max_level) {
-        c->src_max_level = sps.level_idc;
-    }
+static int smart_sps_bounds(const h264_sps_info_t *sps, const AVCodecParameters *par, int *out_reorder, int *out_dpb) {
     int reorder = 0;
     int dpb = 1;
-    if (sps.has_br) {
-        reorder = sps.max_num_reorder_frames;
-        dpb = sps.max_dec_frame_buffering;
+    if (sps->has_br) {
+        reorder = sps->max_num_reorder_frames;
+        dpb = sps->max_dec_frame_buffering;
     } else {
-        int intra_only = (sps.profile_idc == 44 || sps.profile_idc == 86 || sps.profile_idc == 100 ||
-                          sps.profile_idc == 110 || sps.profile_idc == 122 || sps.profile_idc == 244) &&
-                         (sps.constraint_flags & 0x10) != 0;
-        if (sps.profile_idc == 66 || sps.pic_order_cnt_type == 2 || intra_only) {
+        int intra_only = (sps->profile_idc == 44 || sps->profile_idc == 86 || sps->profile_idc == 100 ||
+                          sps->profile_idc == 110 || sps->profile_idc == 122 || sps->profile_idc == 244) &&
+                         (sps->constraint_flags & 0x10) != 0;
+        if (sps->profile_idc == 66 || sps->pic_order_cnt_type == 2 || intra_only) {
             reorder = 0;
-            dpb = sps.max_num_ref_frames > 1 ? sps.max_num_ref_frames : 1;
+            dpb = sps->max_num_ref_frames > 1 ? sps->max_num_ref_frames : 1;
         } else {
             // Non-Baseline streams omitting VUI bitstream_restriction (e.g. VideoToolbox) still reorder B-frames.
             // Keep an explicit bound (>= actual video_delay, at least 2) so bridge SPS always declares
             // bitstream_restriction_flag=1 instead of dropping it and triggering FFmpeg DPB resets on mixed joins.
             int vd = par != NULL && par->video_delay > 0 ? par->video_delay : 0;
             reorder = vd > 2 ? vd : 2;
-            dpb = sps.max_num_ref_frames > reorder + 1 ? sps.max_num_ref_frames : reorder + 1;
+            dpb = sps->max_num_ref_frames > reorder + 1 ? sps->max_num_ref_frames : reorder + 1;
+        }
+    }
+    if (par != NULL && par->video_delay > reorder) {
+        reorder = par->video_delay;
+        if (dpb < reorder + 1) {
+            dpb = reorder + 1;
         }
     }
     if (reorder > 16) {
@@ -2248,6 +2279,26 @@ static int smart_record_src_sps(copied_t *c, const AVCodecParameters *par, const
     if (dpb > 16) {
         dpb = 16;
     }
+    *out_reorder = reorder;
+    *out_dpb = dpb;
+    return 0;
+}
+
+static int smart_record_src_sps(copied_t *c, const AVCodecParameters *par, const uint8_t *nalu, int nalu_len) {
+    uint8_t rbsp[4096];
+    h264_sps_info_t sps;
+    if (!h264_parse_sps(nalu, nalu_len, &sps, rbsp, (int)sizeof(rbsp), NULL)) {
+        return 0;
+    }
+    if (!sps.frame_mbs_only) {
+        return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: interlaced H.264 stream cannot mix with progressive bridges");
+    }
+    c->src_sps_parsed = 1;
+    if (sps.level_idc > c->src_max_level) {
+        c->src_max_level = sps.level_idc;
+    }
+    int reorder = 0, dpb = 1;
+    smart_sps_bounds(&sps, par, &reorder, &dpb);
     if (reorder > c->src_max_reorder) {
         c->src_max_reorder = reorder;
     }
@@ -2660,7 +2711,7 @@ static int smart_extract_h264_sps_pps(copied_t *c, const AVCodecParameters *par)
         }
         if (c->src_sps_pps != NULL && !c->is_avcc) {
             free(buf);
-            return PION_FFMPEG_E_JOIN_OPEN; // cannot mix AVCC and Annex B framing in one MP4 track
+            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: cannot mix AVCC and Annex B framing");
         }
         free(c->src_sps_pps);
         c->is_avcc = 1;
@@ -2738,13 +2789,298 @@ static int smart_extract_h264_sps_pps(copied_t *c, const AVCodecParameters *par)
     }
     if (c->src_sps_pps != NULL && c->is_avcc) {
         free(buf);
-        return PION_FFMPEG_E_JOIN_OPEN; // cannot mix Annex B and AVCC framing in one MP4 track
+        return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: cannot mix Annex B and AVCC framing");
     }
     free(c->src_sps_pps);
     c->is_avcc = 0;
     c->src_sps_pps = buf;
     c->src_sps_pps_len = dst;
     return 0;
+}
+
+// Inspects inline H.264 SPS NALUs (before the first VCL slice) in a keyframe buffer.
+// When `runtime_check` is 0 (pre-scan), records max reorder/DPB/level into `c`.
+// When `runtime_check` is 1 (copy_video), rejects interlaced inline SPS and, if a bridge was already written,
+// rejects any inline SPS whose reorder/DPB/level exceeds what earlier bridges were patched for.
+static int smart_check_packet_inline_sps(copied_t *c, const AVCodecParameters *par, const uint8_t *data, int len,
+                                         int is_avcc, int runtime_check, int *found_sps) {
+    if (data == NULL || len < 5) {
+        return 0;
+    }
+    if (is_avcc) {
+        int pos = 0;
+        while (pos + 4 <= len) {
+            uint32_t n = ((uint32_t)data[pos] << 24) | ((uint32_t)data[pos + 1] << 16) |
+                         ((uint32_t)data[pos + 2] << 8) | (uint32_t)data[pos + 3];
+            pos += 4;
+            if (n == 0 || n > (uint32_t)(len - pos)) {
+                break;
+            }
+            int nt = data[pos] & 0x1f;
+            if (nt == 7) {
+                if (found_sps != NULL) {
+                    *found_sps = 1;
+                }
+                if (!runtime_check || c->bridge_packets_written == 0) {
+                    int rc = smart_record_src_sps(c, par, data + pos, (int)n);
+                    if (rc < 0) {
+                        return rc;
+                    }
+                } else {
+                    uint8_t rbsp[4096];
+                    h264_sps_info_t sps;
+                    if (h264_parse_sps(data + pos, (int)n, &sps, rbsp, (int)sizeof(rbsp), NULL)) {
+                        if (!sps.frame_mbs_only) {
+                            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: interlaced inline SPS in copied keyframe");
+                        }
+                        int reorder = 0, dpb = 1;
+                        smart_sps_bounds(&sps, par, &reorder, &dpb);
+                        if (reorder > c->src_max_reorder || dpb > c->src_max_dpb || sps.level_idc > c->src_max_level) {
+                            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: inline SPS reorder depth exceeded pre-scanned bound");
+                        }
+                    }
+                }
+            } else if (nt >= 1 && nt <= 5) {
+                break;
+            }
+            pos += (int)n;
+        }
+        return 0;
+    }
+    int sc_len = 0;
+    int p = smart_h264_find_start_code(data, len, 0, &sc_len);
+    while (p >= 0) {
+        int nalu_start = p + sc_len;
+        int next_sc = 0;
+        int next = smart_h264_find_start_code(data, len, nalu_start, &next_sc);
+        int nalu_end = next >= 0 ? next : len;
+        while (nalu_end > nalu_start && data[nalu_end - 1] == 0) {
+            nalu_end--;
+        }
+        int n = nalu_end - nalu_start;
+        if (n > 0) {
+            int nt = data[nalu_start] & 0x1f;
+            if (nt == 7) {
+                if (found_sps != NULL) {
+                    *found_sps = 1;
+                }
+                if (!runtime_check || c->bridge_packets_written == 0) {
+                    int rc = smart_record_src_sps(c, par, data + nalu_start, n);
+                    if (rc < 0) {
+                        return rc;
+                    }
+                } else {
+                    uint8_t rbsp[4096];
+                    h264_sps_info_t sps;
+                    if (h264_parse_sps(data + nalu_start, n, &sps, rbsp, (int)sizeof(rbsp), NULL)) {
+                        if (!sps.frame_mbs_only) {
+                            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: interlaced inline SPS in copied keyframe");
+                        }
+                        int reorder = 0, dpb = 1;
+                        smart_sps_bounds(&sps, par, &reorder, &dpb);
+                        if (reorder > c->src_max_reorder || dpb > c->src_max_dpb || sps.level_idc > c->src_max_level) {
+                            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: inline SPS reorder depth exceeded pre-scanned bound");
+                        }
+                    }
+                }
+            } else if (nt >= 1 && nt <= 5) {
+                break;
+            }
+        }
+        p = next;
+        sc_len = next_sc;
+    }
+    return 0;
+}
+
+static int smart_probe_mp4_keyframe_sps(copied_t *c, AVIOContext *pb, const AVCodecParameters *par, int is_avcc,
+                                        const AVIndexEntry *e, int *found_sps) {
+    if (e == NULL || e->pos < 0 || e->size < 5) {
+        return 0;
+    }
+    uint8_t buf[4096];
+    int64_t off = e->pos;
+    int64_t rem = e->size;
+    int to_read = rem < (int64_t)sizeof(buf) ? (int)rem : (int)sizeof(buf);
+    if (avio_seek(pb, off, SEEK_SET) < 0) {
+        return 0;
+    }
+    int got = avio_read(pb, buf, to_read);
+    if (got < 5) {
+        return 0;
+    }
+    int rc = smart_check_packet_inline_sps(c, par, buf, got, is_avcc, 0, found_sps);
+    if (rc < 0 || !is_avcc || got == rem) {
+        return rc;
+    }
+    // If an AVCC keyframe begins with a large non-VCL NALU (e.g. >4 KiB SEI), skip up to 8 non-VCL NALUs to reach any SPS.
+    int pos = 0;
+    int skipped = 0;
+    while (skipped < 8) {
+        if (pos + 4 > got) {
+            break;
+        }
+        uint32_t n = ((uint32_t)buf[pos] << 24) | ((uint32_t)buf[pos + 1] << 16) |
+                     ((uint32_t)buf[pos + 2] << 8) | (uint32_t)buf[pos + 3];
+        if (n == 0) {
+            break;
+        }
+        if (pos + 4 + (int64_t)n <= got) {
+            int nt = buf[pos + 4] & 0x1f;
+            if (nt >= 1 && nt <= 5) {
+                break;
+            }
+            pos += 4 + (int)n;
+            continue;
+        }
+        int nt = pos + 4 < got ? (buf[pos + 4] & 0x1f) : 0;
+        if (nt >= 1 && nt <= 5) {
+            break;
+        }
+        int64_t next_off = off + pos + 4 + (int64_t)n;
+        int64_t pkt_end = e->pos + e->size;
+        if (next_off >= pkt_end) {
+            break;
+        }
+        off = next_off;
+        rem = pkt_end - off;
+        to_read = rem < (int64_t)sizeof(buf) ? (int)rem : (int)sizeof(buf);
+        if (avio_seek(pb, off, SEEK_SET) < 0) {
+            break;
+        }
+        got = avio_read(pb, buf, to_read);
+        if (got < 5) {
+            break;
+        }
+        rc = smart_check_packet_inline_sps(c, par, buf, got, 1, 0, found_sps);
+        if (rc < 0) {
+            return rc;
+        }
+        pos = 0;
+        skipped++;
+    }
+    return 0;
+}
+
+// Fast pre-scan of inline H.264 SPS NALUs in seekable MP4/MOV keyframes (such as re-cuts of previously joined exports,
+// whose avcC carries the first segment's SPS while later segments carry higher-reorder SPS NALUs inline).
+// Probes keyframe 0, mid, last, and each kept part's starting keyframe first (<= ~3 extra reads on normal MP4s with
+// zero inline SPS); only if an inline SPS is present does it scan up to 64 evenly spaced keyframes across the file.
+static int smart_scan_h264_inline_sps(copied_t *c, AVFormatContext *fmt, AVStream *st, int64_t r_start_us,
+                                      const int64_t *parts, int n_parts, int input_idx) {
+    if (fmt == NULL || fmt->pb == NULL || fmt->iformat == NULL || st == NULL ||
+        strstr(fmt->iformat->name, "mp4") == NULL || (fmt->pb->seekable & AVIO_SEEKABLE_NORMAL) == 0) {
+        return 0;
+    }
+    const AVCodecParameters *par = st->codecpar;
+    if (par == NULL || par->codec_id != AV_CODEC_ID_H264) {
+        return 0;
+    }
+    int is_avcc = par->extradata != NULL && par->extradata_size >= 7 && par->extradata[0] == 1;
+    int n_idx = avformat_index_get_entries_count(st);
+    if (n_idx <= 0) {
+        return 0;
+    }
+    int n_kf = 0;
+    for (int i = 0; i < n_idx; i++) {
+        const AVIndexEntry *e = avformat_index_get_entry(st, i);
+        if (e != NULL && (e->flags & AVINDEX_KEYFRAME) != 0 && e->pos >= 0 && e->size >= 5) {
+            n_kf++;
+        }
+    }
+    if (n_kf <= 0) {
+        return 0;
+    }
+    int *kfs = malloc((size_t)n_kf * sizeof(*kfs));
+    if (kfs == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    int k = 0;
+    for (int i = 0; i < n_idx; i++) {
+        const AVIndexEntry *e = avformat_index_get_entry(st, i);
+        if (e != NULL && (e->flags & AVINDEX_KEYFRAME) != 0 && e->pos >= 0 && e->size >= 5) {
+            kfs[k++] = i;
+        }
+    }
+
+    int64_t saved_pos = avio_tell(fmt->pb);
+    int probe_list[24];
+    int n_probe = 0;
+    int initial[3] = {0, n_kf / 2, n_kf - 1};
+    for (int i = 0; i < 3; i++) {
+        int idx = initial[i];
+        int dup = 0;
+        for (int m = 0; m < n_probe; m++) {
+            if (probe_list[m] == idx) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) {
+            probe_list[n_probe++] = idx;
+        }
+    }
+    if (parts != NULL && n_parts > 0) {
+        for (int p = 0; p < n_parts && n_probe < 20; p++) {
+            const int64_t *pc = parts + (size_t)p * PION_FFMPEG_PART_CELLS;
+            if ((int)pc[6] != input_idx) {
+                continue;
+            }
+            int64_t target_ts = av_rescale_q(pc[0] + r_start_us, US, st->time_base);
+            int lo = 0, hi = n_kf - 1, best = 0;
+            while (lo <= hi) {
+                int mid = lo + (hi - lo) / 2;
+                const AVIndexEntry *em = avformat_index_get_entry(st, kfs[mid]);
+                if (em != NULL && em->timestamp <= target_ts) {
+                    best = mid;
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            int dup = 0;
+            for (int m = 0; m < n_probe; m++) {
+                if (probe_list[m] == best) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup) {
+                probe_list[n_probe++] = best;
+            }
+        }
+    }
+
+    int rc = 0;
+    int any_inline = 0;
+    for (int i = 0; i < n_probe && rc >= 0; i++) {
+        const AVIndexEntry *e = avformat_index_get_entry(st, kfs[probe_list[i]]);
+        rc = smart_probe_mp4_keyframe_sps(c, fmt->pb, par, is_avcc, e, &any_inline);
+    }
+    if (rc >= 0 && any_inline && n_kf > n_probe) {
+        int samples = n_kf <= 64 ? n_kf : 64;
+        for (int s = 0; s < samples && rc >= 0; s++) {
+            int kf_pos = samples == n_kf ? s : (int)((int64_t)s * (n_kf - 1) / (samples - 1));
+            int dup = 0;
+            for (int m = 0; m < n_probe; m++) {
+                if (probe_list[m] == kf_pos) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            const AVIndexEntry *e = avformat_index_get_entry(st, kfs[kf_pos]);
+            rc = smart_probe_mp4_keyframe_sps(c, fmt->pb, par, is_avcc, e, &any_inline);
+        }
+    }
+
+    if (saved_pos >= 0) {
+        avio_seek(fmt->pb, saved_pos, SEEK_SET);
+    }
+    free(kfs);
+    return rc;
 }
 
 static int smart_prepend_sps_pps(const copied_t *c, AVPacket *p) {
@@ -2855,7 +3191,7 @@ static int copy_video(job_t *j, AVPacket *p) {
         int allow_first = j->part == 0 && !c->has_head_bridge;
         if (t > want_start + (c->earlier || c->has_head_bridge ? CUT_NEAR_US : CUT_LATE_US) ||
             !can_start(in->codecpar, p, allow_first)) {
-            return PION_FFMPEG_E_JOIN_OPEN;
+            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: cut start does not land on a clean keyframe");
         }
         c->started = 1;
         c->first_pts = p->pts;
@@ -2874,10 +3210,10 @@ static int copy_video(job_t *j, AVPacket *p) {
         return 0;
     }
     int64_t end_cut = want_end - CUT_NEAR_US;
-    // On no-B-frame streams (video_delay == 0 and dts == pts), drop a <0.5-frame tail sliver immediately before the
-    // next run so adjacent runs never round onto the same CFR frame tick (never done when B-frames may reorder).
+    // On no-B-frame streams (video_delay == 0, src_max_reorder == 0, and dts == pts), drop a <0.5-frame tail sliver
+    // immediately before the next run so adjacent runs never round onto the same CFR frame tick.
     if (c->has_next_run && (!c->smart_video || c->copy_end_us == c->run_end_us) &&
-        in->codecpar->video_delay == 0 && p->pts != AV_NOPTS_VALUE && p->dts == p->pts) {
+        in->codecpar->video_delay == 0 && c->src_max_reorder == 0 && p->pts != AV_NOPTS_VALUE && p->dts == p->pts) {
         AVRational fr = c->rate;
         if (fr.num > 0 && fr.den > 0) {
             int64_t half_frame = av_rescale_q(1, (AVRational){fr.den, fr.num}, US) / 2;
@@ -2898,7 +3234,7 @@ static int copy_video(job_t *j, AVPacket *p) {
         return 0;
     }
     if (c->passed) {
-        return PION_FFMPEG_E_JOIN_OPEN; // it may need the one that was left out
+        return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: frame after cut end reordered before cut");
     }
     c->copied_packets_seen++;
     c->run_copied_seen++;
@@ -2921,6 +3257,12 @@ static int copy_video(job_t *j, AVPacket *p) {
         // Up to where the next run or tail bridge begins.
         int64_t room = av_rescale_q(c->run_from_us + want_end - rel_us(j->r, in, c->from_pts), US, tb) - p->pts;
         p->duration = room > 0 && p->duration > room ? room : p->duration;
+    }
+    if (c->smart_video && (p->flags & AV_PKT_FLAG_KEY) != 0) {
+        rc = smart_check_packet_inline_sps(c, in->codecpar, p->data, p->size, c->is_avcc, 1, NULL);
+        if (rc < 0) {
+            return rc;
+        }
     }
     rc = smart_prepend_sps_pps(c, p);
     if (rc < 0) {
@@ -3175,7 +3517,7 @@ static int smart_asc_compatible(const AVCodecParameters *in_par, const AVCodecCo
     return 1;
 }
 
-static AVCodecContext *smart_open_enc(const AVCodecParameters *par, int64_t bit_rate, int win_shape) {
+static AVCodecContext *smart_open_enc(const AVCodecParameters *par, int64_t bit_rate, int win_shape, int long_only) {
     const AVCodec *codec = avcodec_find_encoder(AV_CODEC_ID_AAC);
     if (codec == NULL) {
         return NULL;
@@ -3190,6 +3532,10 @@ static AVCodecContext *smart_open_enc(const AVCodecParameters *par, int64_t bit_
     enc->bit_rate = bit_rate;
     enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     if (win_shape >= 0 && av_opt_set_int(enc->priv_data, "aac_window_shape", win_shape, 0) < 0) {
+        avcodec_free_context(&enc);
+        return NULL;
+    }
+    if (long_only != 0 && av_opt_set_int(enc->priv_data, "aac_window_long_only", 1, 0) < 0) {
         avcodec_free_context(&enc);
         return NULL;
     }
@@ -3307,7 +3653,7 @@ static int smart_init(job_t *j, const char *in_url, const AVCodecParameters *par
     } else if (br > 320000) {
         br = 320000;
     }
-    AVCodecContext *probe = smart_open_enc(par, br, 0);
+    AVCodecContext *probe = smart_open_enc(par, br, 0, 0);
     if (probe == NULL) {
         return 0;
     }
@@ -3511,109 +3857,148 @@ static void smart_apply_ramp(float *pcm[SMART_MAX_CH], int channels, int start, 
 // (-1 = default psychoacoustic, 0 = SINE, 1 = KBD), verifies emitted boundary packets' window
 // sequence & shape before writing, and writes only the `emit_count` frames starting at
 // `emit_first_frame` (plus optional priming packet at -1024 when `include_priming` is set).
+// If psychoacoustic windowing chooses a short/mismatched window at either boundary, retries once
+// with `aac_window_long_only = 1` (ONLY_LONG_SEQUENCE + common_window=1) so a transient near a seam
+// never triggers a full audio track re-encode.
 static int smart_encode_emit(job_t *j, float *buf[SMART_MAX_CH], int total_frames, int emit_first_frame,
                              int emit_count, int include_priming, int64_t out_start_s,
                              int win_shape, int check_left, int check_right) {
     copied_t *c = &j->copy;
     smart_audio_t *sa = &c->smart;
-    AVCodecContext *enc = smart_open_enc(c->audio->codecpar, sa->bit_rate, win_shape);
-    if (enc == NULL) {
-        return PION_FFMPEG_E_JOIN_OPEN;
-    }
     AVRational sr_tb = {1, sa->sample_rate};
     AVRational out_tb = c->audio->time_base;
     AVPacket *priming_pkt = NULL;
-    AVPacket **bridge = emit_count > 0 ? calloc((size_t)emit_count, sizeof(*bridge)) : NULL;
-    int rc = emit_count > 0 && bridge == NULL ? AVERROR(ENOMEM) : 0;
+    AVPacket **bridge = NULL;
     int emitted = 0;
+    int rc = 0;
+    const char *fail_why = NULL;
 
-    for (int f = 0; f <= total_frames && rc >= 0; f++) {
-        AVFrame *send_f = NULL;
-        if (f < total_frames) {
-            av_frame_unref(sa->ef);
-            sa->ef->format = AV_SAMPLE_FMT_FLTP;
-            sa->ef->sample_rate = sa->sample_rate;
-            sa->ef->nb_samples = SMART_FRAME_SIZE;
-            rc = av_channel_layout_copy(&sa->ef->ch_layout, &enc->ch_layout);
-            if (rc >= 0) {
-                rc = av_frame_get_buffer(sa->ef, 0);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        av_packet_free(&priming_pkt);
+        if (bridge != NULL) {
+            for (int i = 0; i < emit_count; i++) {
+                av_packet_free(&bridge[i]);
             }
-            if (rc < 0) {
-                break;
-            }
-            for (int ch = 0; ch < sa->channels; ch++) {
-                memcpy(sa->ef->extended_data[ch], buf[ch] + (size_t)f * SMART_FRAME_SIZE,
-                       SMART_FRAME_SIZE * sizeof(float));
-            }
-            sa->ef->pts = (int64_t)f * SMART_FRAME_SIZE;
-            send_f = sa->ef;
+            free(bridge);
+            bridge = NULL;
         }
-        rc = avcodec_send_frame(enc, send_f);
-        if (rc < 0 && rc != AVERROR_EOF) {
+        emitted = 0;
+        rc = 0;
+        fail_why = NULL;
+
+        AVCodecContext *enc = smart_open_enc(c->audio->codecpar, sa->bit_rate, win_shape, attempt);
+        if (enc == NULL) {
+            rc = PION_FFMPEG_E_JOIN_OPEN;
+            fail_why = "audio: AAC bridge encoder init failed";
             break;
         }
-        rc = 0;
-        for (;;) {
-            av_packet_unref(sa->epkt);
-            int gr = avcodec_receive_packet(enc, sa->epkt);
-            if (gr == AVERROR(EAGAIN) || gr == AVERROR_EOF) {
-                break;
-            }
-            if (gr < 0) {
-                rc = gr;
-                break;
-            }
-            int64_t p_s = sa->epkt->pts;
-            if (include_priming && p_s == -SMART_FRAME_SIZE && priming_pkt == NULL) {
-                priming_pkt = av_packet_alloc();
-                if (priming_pkt == NULL) {
-                    rc = AVERROR(ENOMEM);
+        bridge = emit_count > 0 ? calloc((size_t)emit_count, sizeof(*bridge)) : NULL;
+        rc = emit_count > 0 && bridge == NULL ? AVERROR(ENOMEM) : 0;
+
+        for (int f = 0; f <= total_frames && rc >= 0; f++) {
+            AVFrame *send_f = NULL;
+            if (f < total_frames) {
+                av_frame_unref(sa->ef);
+                sa->ef->format = AV_SAMPLE_FMT_FLTP;
+                sa->ef->sample_rate = sa->sample_rate;
+                sa->ef->nb_samples = SMART_FRAME_SIZE;
+                rc = av_channel_layout_copy(&sa->ef->ch_layout, &enc->ch_layout);
+                if (rc >= 0) {
+                    rc = av_frame_get_buffer(sa->ef, 0);
+                }
+                if (rc < 0) {
                     break;
                 }
-                av_packet_move_ref(priming_pkt, sa->epkt);
-                priming_pkt->pts = av_rescale_q(out_start_s - SMART_FRAME_SIZE, sr_tb, out_tb);
-                priming_pkt->dts = priming_pkt->pts;
-                priming_pkt->duration = av_rescale_q(SMART_FRAME_SIZE, sr_tb, out_tb);
-                priming_pkt->flags |= AV_PKT_FLAG_DISCARD;
-            } else if (p_s >= (int64_t)emit_first_frame * SMART_FRAME_SIZE &&
-                       p_s < (int64_t)(emit_first_frame + emit_count) * SMART_FRAME_SIZE) {
-                int idx = (int)((p_s / SMART_FRAME_SIZE) - emit_first_frame);
-                if (idx >= 0 && idx < emit_count && bridge[idx] == NULL) {
-                    bridge[idx] = av_packet_alloc();
-                    if (bridge[idx] == NULL) {
+                for (int ch = 0; ch < sa->channels; ch++) {
+                    memcpy(sa->ef->extended_data[ch], buf[ch] + (size_t)f * SMART_FRAME_SIZE,
+                           SMART_FRAME_SIZE * sizeof(float));
+                }
+                sa->ef->pts = (int64_t)f * SMART_FRAME_SIZE;
+                send_f = sa->ef;
+            }
+            rc = avcodec_send_frame(enc, send_f);
+            if (rc < 0 && rc != AVERROR_EOF) {
+                break;
+            }
+            rc = 0;
+            for (;;) {
+                av_packet_unref(sa->epkt);
+                int gr = avcodec_receive_packet(enc, sa->epkt);
+                if (gr == AVERROR(EAGAIN) || gr == AVERROR_EOF) {
+                    break;
+                }
+                if (gr < 0) {
+                    rc = gr;
+                    break;
+                }
+                int64_t p_s = sa->epkt->pts;
+                if (include_priming && p_s == -SMART_FRAME_SIZE && priming_pkt == NULL) {
+                    priming_pkt = av_packet_alloc();
+                    if (priming_pkt == NULL) {
                         rc = AVERROR(ENOMEM);
                         break;
                     }
-                    av_packet_move_ref(bridge[idx], sa->epkt);
-                    int64_t s_pos = out_start_s + (int64_t)idx * SMART_FRAME_SIZE;
-                    bridge[idx]->pts = av_rescale_q(s_pos, sr_tb, out_tb);
-                    bridge[idx]->dts = bridge[idx]->pts;
-                    bridge[idx]->duration = av_rescale_q(SMART_FRAME_SIZE, sr_tb, out_tb);
-                    emitted++;
+                    av_packet_move_ref(priming_pkt, sa->epkt);
+                    priming_pkt->pts = av_rescale_q(out_start_s - SMART_FRAME_SIZE, sr_tb, out_tb);
+                    priming_pkt->dts = priming_pkt->pts;
+                    priming_pkt->duration = av_rescale_q(SMART_FRAME_SIZE, sr_tb, out_tb);
+                    priming_pkt->flags |= AV_PKT_FLAG_DISCARD;
+                } else if (p_s >= (int64_t)emit_first_frame * SMART_FRAME_SIZE &&
+                           p_s < (int64_t)(emit_first_frame + emit_count) * SMART_FRAME_SIZE) {
+                    int idx = (int)((p_s / SMART_FRAME_SIZE) - emit_first_frame);
+                    if (idx >= 0 && idx < emit_count && bridge[idx] == NULL) {
+                        bridge[idx] = av_packet_alloc();
+                        if (bridge[idx] == NULL) {
+                            rc = AVERROR(ENOMEM);
+                            break;
+                        }
+                        av_packet_move_ref(bridge[idx], sa->epkt);
+                        int64_t s_pos = out_start_s + (int64_t)idx * SMART_FRAME_SIZE;
+                        bridge[idx]->pts = av_rescale_q(s_pos, sr_tb, out_tb);
+                        bridge[idx]->dts = bridge[idx]->pts;
+                        bridge[idx]->duration = av_rescale_q(SMART_FRAME_SIZE, sr_tb, out_tb);
+                        emitted++;
+                    }
                 }
             }
         }
-    }
-    avcodec_free_context(&enc);
+        avcodec_free_context(&enc);
 
-    // Verify emitted bridge boundary frames before writing anything to the output file.
-    if (rc >= 0 && emitted != emit_count) {
-        rc = PION_FFMPEG_E_JOIN_OPEN;
-    }
-    if (rc >= 0 && emit_count > 0 && check_left) {
-        int seq0 = 0, shp0 = 0;
-        if (bridge[0] == NULL || !smart_parse_aac_window(bridge[0]->data, bridge[0]->size, &seq0, &shp0) ||
-            !smart_left_long(seq0)) {
+        if (rc < 0) {
+            break; // hard encoder / OOM error: do not retry
+        }
+        int need_retry = 0;
+        if (emitted != emit_count) {
             rc = PION_FFMPEG_E_JOIN_OPEN;
+            fail_why = "audio: bridge encoder packet count mismatch";
+            need_retry = 1;
+        }
+        if (rc >= 0 && emit_count > 0 && check_left) {
+            int seq0 = 0, shp0 = 0;
+            if (bridge[0] == NULL || !smart_parse_aac_window(bridge[0]->data, bridge[0]->size, &seq0, &shp0) ||
+                !smart_left_long(seq0) || (win_shape >= 0 && shp0 != win_shape)) {
+                rc = PION_FFMPEG_E_JOIN_OPEN;
+                fail_why = "audio: bridge left boundary window check failed";
+                need_retry = 1;
+            }
+        }
+        if (rc >= 0 && emit_count > 0 && check_right) {
+            int seqL = 0, shpL = 0;
+            AVPacket *last = bridge[emit_count - 1];
+            if (last == NULL || !smart_parse_aac_window(last->data, last->size, &seqL, &shpL) ||
+                !smart_right_long(seqL) || (win_shape >= 0 && shpL != win_shape)) {
+                rc = PION_FFMPEG_E_JOIN_OPEN;
+                fail_why = "audio: bridge right boundary window check failed";
+                need_retry = 1;
+            }
+        }
+        if (!need_retry) {
+            break;
         }
     }
-    if (rc >= 0 && emit_count > 0 && check_right) {
-        int seqL = 0, shpL = 0;
-        AVPacket *last = bridge[emit_count - 1];
-        if (last == NULL || !smart_parse_aac_window(last->data, last->size, &seqL, &shpL) ||
-            !smart_right_long(seqL) || (win_shape >= 0 && shpL != win_shape)) {
-            rc = PION_FFMPEG_E_JOIN_OPEN;
-        }
+
+    if (rc < 0 && fail_why != NULL) {
+        web_fail(rc, fail_why);
     }
     if (rc >= 0 && priming_pkt != NULL) {
         rc = put_copied(j, c->audio, priming_pkt, &c->audio_dts);
@@ -3624,17 +4009,19 @@ static int smart_encode_emit(job_t *j, float *buf[SMART_MAX_CH], int total_frame
         sa->emitted_any = 1;
     }
     av_packet_free(&priming_pkt);
-    for (int i = 0; i < emit_count; i++) {
-        av_packet_free(&bridge[i]);
+    if (bridge != NULL) {
+        for (int i = 0; i < emit_count; i++) {
+            av_packet_free(&bridge[i]);
+        }
+        free(bridge);
     }
-    free(bridge);
     if (rc >= 0) {
         sa->out_cursor_s = out_start_s + (int64_t)emitted * SMART_FRAME_SIZE;
     }
     return rc;
 }
 
-static int smart_emit_raw_copied(job_t *j, AVPacket *p, int64_t p_e) {
+static int smart_emit_raw_copied_dur(job_t *j, AVPacket *p, int64_t p_e, int64_t dur_s) {
     copied_t *c = &j->copy;
     smart_audio_t *sa = &c->smart;
     AVRational sr_tb = {1, sa->sample_rate};
@@ -3644,17 +4031,22 @@ static int smart_emit_raw_copied(job_t *j, AVPacket *p, int64_t p_e) {
         return rc;
     }
     int64_t s_pos = sa->out_cursor_s;
+    int64_t use_dur = dur_s > 0 && dur_s <= SMART_FRAME_SIZE ? dur_s : SMART_FRAME_SIZE;
     p->pts = av_rescale_q(s_pos, sr_tb, out_tb);
     p->dts = p->pts;
-    p->duration = av_rescale_q(SMART_FRAME_SIZE, sr_tb, out_tb);
+    p->duration = av_rescale_q(use_dur, sr_tb, out_tb);
     rc = put_copied(j, c->audio, p, &c->audio_dts);
     if (rc >= 0) {
-        sa->out_cursor_s = s_pos + SMART_FRAME_SIZE;
+        sa->out_cursor_s = s_pos + use_dur;
         sa->last_copied_end_s = p_e;
         sa->run_copied_any = 1;
         sa->emitted_any = 1;
     }
     return rc;
+}
+
+static int smart_emit_raw_copied(job_t *j, AVPacket *p, int64_t p_e) {
+    return smart_emit_raw_copied_dur(j, p, p_e, SMART_FRAME_SIZE);
 }
 
 // Emits the pending bridge (pre_pcm + tail_pcm + head_pcm + post_pcm) and then directly copies post_pkts[0..3].
@@ -3674,7 +4066,7 @@ static int smart_emit_bridge(job_t *j) {
     for (int i = 0; i < sa->n_post_pkts; i++) {
         all[sa->n_head_pkts + i] = sa->post_pkts[i];
     }
-    int64_t dec_from = sa->run_in_start_s;
+    int64_t dec_from = sa->splice_in_start_s;
     int64_t dec_to = sa->post_start_s + (int64_t)sa->n_post_pkts * SMART_FRAME_SIZE;
     float *hp[SMART_MAX_CH] = {NULL, NULL};
     int rc = smart_decode_range(j, all, n_all, dec_from, dec_to, hp);
@@ -3692,17 +4084,23 @@ static int smart_emit_bridge(job_t *j) {
     int pre_n = sa->has_pending ? sa->n_pre_pcm : 0;
 
     // Target output sample where post_pkts[0] (C_B) should land.
-    int64_t target_cb = sa->run_out_start_s + (sa->post_start_s - sa->run_in_start_s);
+    int64_t target_cb = sa->splice_out_start_s + (sa->post_start_s - sa->splice_in_start_s);
     int64_t ideal_bridge = target_cb - sa->out_cursor_s;
     int64_t k_frames = ideal_bridge > 0 ? (ideal_bridge + SMART_FRAME_SIZE / 2) / SMART_FRAME_SIZE : 0;
     if (k_frames < 1 && (tail_n + head_n) > 0) {
         k_frames = 1;
     }
     // Preserve intact 2-frame (2048-sample) MDCT + psychoacoustic lookahead + ramp room on both sides of the bridge
-    // so the 5 ms fade cannot trigger a short-block transition on B_0 or B_{k-1}.
+    // so the 5 ms fade cannot trigger a short-block transition on B_0 or B_{k-1}. Trailing silence appended for a
+    // mid-run gap (`tail_gap_zeros`) is trimmed first before touching real audio.
+    int tail_gap = sa->has_pending && sa->tail_gap_zeros > 0 ? sa->tail_gap_zeros : 0;
+    if (tail_gap > tail_n) {
+        tail_gap = tail_n;
+    }
+    int tail_audio_n = tail_n - tail_gap;
     int tail_min = pre_n > 0 ? 2 * SMART_FRAME_SIZE + sa->ramp_samples : 0;
-    if (tail_min > tail_n) {
-        tail_min = tail_n;
+    if (tail_min > tail_audio_n) {
+        tail_min = tail_audio_n;
     }
     int head_min_keep = 2 * SMART_FRAME_SIZE + (sa->has_pending ? sa->ramp_samples : 0);
     if (head_min_keep > head_n) {
@@ -3714,39 +4112,47 @@ static int smart_emit_bridge(job_t *j) {
     int body_n = (int)(k_frames * SMART_FRAME_SIZE);
     int delta = body_n - (tail_n + head_n);
 
-    // Trim strictly inside tail_n / head_n if delta < 0, keeping MDCT boundary frames + ramps untouched.
+    // Trim strictly inside tail_gap, then tail_audio_n / head_n if delta < 0, keeping MDCT boundary frames untouched.
     int tail_keep = tail_n;
     int head_skip = 0;
     int head_keep = head_n;
     if (delta < 0) {
         int trim = -delta;
-        int tail_room = tail_keep - tail_min;
-        int head_room = head_keep - head_min_keep;
-        int t_cut = trim / 2;
-        if (t_cut > tail_room) {
-            t_cut = tail_room;
-        }
-        int h_cut = trim - t_cut;
-        if (h_cut > head_room) {
-            h_cut = head_room;
-            t_cut = trim - h_cut;
+        int gap_cut = trim < tail_gap ? trim : tail_gap;
+        tail_keep -= gap_cut;
+        tail_gap -= gap_cut;
+        trim -= gap_cut;
+        if (trim > 0) {
+            int tail_room = (tail_keep - tail_gap) - tail_min;
+            if (tail_room < 0) {
+                tail_room = 0;
+            }
+            int head_room = head_keep - head_min_keep;
+            int t_cut = trim / 2;
             if (t_cut > tail_room) {
                 t_cut = tail_room;
             }
+            int h_cut = trim - t_cut;
+            if (h_cut > head_room) {
+                h_cut = head_room;
+                t_cut = trim - h_cut;
+                if (t_cut > tail_room) {
+                    t_cut = tail_room;
+                }
+            }
+            tail_keep -= t_cut;
+            head_skip = h_cut;
+            head_keep -= h_cut;
         }
-        tail_keep -= t_cut;
-        head_skip = h_cut;
-        head_keep -= h_cut;
     }
     int pad = body_n - (tail_keep + head_keep);
     if (pad < 0) {
         pad = 0;
     }
-    // Fill alignment padding (<= 512 samples) by mirroring strictly kept samples across the cut
-    // under the 5 ms fades instead of inserting silence, keeping the cut dip duration aligned
-    // with a full re-encode and introducing zero deleted audio or splice discontinuities.
+    // Fill alignment padding (<= 512 samples) by mirroring strictly kept samples across a regular cut under the
+    // 5 ms fades; for a mid-run silence gap (`tail_gap > 0`), extend the silence gap directly.
     int pad_l = 0, pad_r = 0;
-    if (pad > 0) {
+    if (pad > 0 && tail_gap == 0) {
         if (sa->has_pending && tail_keep > 0 && head_keep > 0) {
             pad_l = pad / 2;
             pad_r = pad - pad_l;
@@ -3827,6 +4233,7 @@ static int smart_emit_bridge(job_t *j) {
     sa->bridge_win_shape = -1;
     sa->n_pre_pcm = 0;
     sa->n_tail_pcm = 0;
+    sa->tail_gap_zeros = 0;
     smart_free_pkts(&sa->head_pkts, &sa->n_head_pkts, &sa->cap_head_pkts);
     smart_clear_fixed(sa->pre_pkts, &sa->n_pre_pkts);
 
@@ -3841,6 +4248,148 @@ static int smart_emit_bridge(job_t *j) {
     return rc;
 }
 
+// Closes the left side of a cut or mid-run audio discontinuity: picks the latest long-right-half packet P_A
+// in `tail_cand[]` ending at or before `seam_end_s`, emits `tail_cand[0..cut_idx]` verbatim, decodes
+// `pre_pcm + tail_pcm` up to `seam_end_s`, and (when `gap_zeros > 0`) fades out the left tail and appends
+// `gap_zeros` silence samples so a mid-run gap preserves exact A/V timing with zero mirrored audio.
+static int smart_close_left_tail(job_t *j, int64_t seam_end_s, int64_t gap_zeros) {
+    smart_audio_t *sa = &j->copy.smart;
+    int rc = 0;
+    int cut_idx = -1;
+    int left_shape = -1;
+    int fallback_idx = -1;
+    int fallback_shape = -1;
+    for (int i = sa->n_tail_cand - 1; i >= 0; i--) {
+        if (sa->tail_cand_end_s[i] > seam_end_s) {
+            continue;
+        }
+        int seq = 0, shp = 0;
+        if (smart_parse_aac_window(sa->tail_cand[i]->data, sa->tail_cand[i]->size, &seq, &shp) &&
+            smart_right_long(seq)) {
+            if (seq == 0) {
+                cut_idx = i;
+                left_shape = shp;
+                break;
+            }
+            if (fallback_idx < 0) {
+                fallback_idx = i;
+                fallback_shape = shp;
+            }
+        }
+    }
+    if (cut_idx < 0 && fallback_idx >= 0) {
+        cut_idx = fallback_idx;
+        left_shape = fallback_shape;
+    }
+    if (sa->n_pre_pkts == 0 && cut_idx == 0) {
+        cut_idx = -1;
+        left_shape = -1;
+    }
+    if (cut_idx >= 0) {
+        for (int i = 0; i <= cut_idx && rc >= 0; i++) {
+            rc = smart_emit_raw_copied(j, sa->tail_cand[i], sa->tail_cand_end_s[i]);
+        }
+        if (rc < 0) {
+            smart_clear_fixed(sa->tail_cand, &sa->n_tail_cand);
+            return rc;
+        }
+    } else if (sa->run_copied_any) {
+        // None of tail_cand[] had a long right half; check the last already-emitted packet in pre_pkts.
+        int seq = 0, shp = 0;
+        if (sa->n_pre_pkts <= 0 ||
+            !smart_parse_aac_window(sa->pre_pkts[sa->n_pre_pkts - 1]->data, sa->pre_pkts[sa->n_pre_pkts - 1]->size, &seq, &shp) ||
+            !smart_right_long(seq)) {
+            smart_clear_fixed(sa->tail_cand, &sa->n_tail_cand);
+            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: no long-window packet before cut boundary");
+        }
+        left_shape = shp;
+    }
+
+    // Remaining un-emitted tail_cand[cut_idx + 1 .. n_tail_cand - 1] become the front of tail_pkts.
+    int extra_tail = sa->n_tail_cand - (cut_idx + 1);
+    int n_all = sa->n_pre_pkts + extra_tail + sa->n_tail_pkts;
+    AVPacket **all = n_all > 0 ? malloc((size_t)n_all * sizeof(*all)) : NULL;
+    if (n_all > 0 && all == NULL) {
+        smart_clear_fixed(sa->tail_cand, &sa->n_tail_cand);
+        return AVERROR(ENOMEM);
+    }
+    int k = 0;
+    for (int i = 0; i < sa->n_pre_pkts; i++) {
+        all[k++] = sa->pre_pkts[i];
+    }
+    for (int i = cut_idx + 1; i < sa->n_tail_cand; i++) {
+        all[k++] = sa->tail_cand[i];
+    }
+    for (int i = 0; i < sa->n_tail_pkts; i++) {
+        all[k++] = sa->tail_pkts[i];
+    }
+
+    int pre_frames = sa->run_copied_any && sa->n_pre_pkts > 1 ? sa->n_pre_pkts - 1 : 0;
+    int64_t pre_from_s = pre_frames > 0
+                             ? sa->pre_pkts[1]->pts
+                             : (sa->run_copied_any ? sa->last_copied_end_s : sa->splice_in_start_s);
+    int64_t pre_end_s = pre_from_s + (int64_t)pre_frames * SMART_FRAME_SIZE;
+    int64_t want_to_s = seam_end_s > pre_end_s ? seam_end_s : pre_end_s;
+    float *decoded[SMART_MAX_CH] = {NULL, NULL};
+    if (want_to_s > pre_from_s) {
+        rc = smart_decode_range(j, all, n_all, pre_from_s, want_to_s, decoded);
+    }
+    free(all);
+    smart_clear_fixed(sa->pre_pkts, &sa->n_pre_pkts);
+    smart_clear_fixed(sa->tail_cand, &sa->n_tail_cand);
+    smart_free_pkts(&sa->tail_pkts, &sa->n_tail_pkts, &sa->cap_tail_pkts);
+    if (rc < 0) {
+        return rc;
+    }
+    int pre_n = pre_frames * SMART_FRAME_SIZE;
+    int tail_n = (int)(want_to_s - pre_end_s);
+    int total_tail = tail_n + (gap_zeros > 0 ? (int)gap_zeros : 0);
+    for (int ch = 0; ch < sa->channels; ch++) {
+        free(sa->pre_pcm[ch]);
+        sa->pre_pcm[ch] = NULL;
+        if (pre_n > 0) {
+            sa->pre_pcm[ch] = malloc((size_t)pre_n * sizeof(float));
+            if (sa->pre_pcm[ch] == NULL) {
+                rc = AVERROR(ENOMEM);
+                break;
+            }
+            memcpy(sa->pre_pcm[ch], decoded[ch], (size_t)pre_n * sizeof(float));
+        }
+    }
+    sa->n_pre_pcm = rc >= 0 ? pre_n : 0;
+    if (rc >= 0 && total_tail > 0) {
+        rc = smart_pcm_ensure(sa->tail_pcm, &sa->cap_tail_pcm, sa->channels, total_tail);
+        if (rc >= 0) {
+            for (int ch = 0; ch < sa->channels; ch++) {
+                if (tail_n > 0) {
+                    memcpy(sa->tail_pcm[ch], decoded[ch] + pre_n, (size_t)tail_n * sizeof(float));
+                }
+                if (gap_zeros > 0) {
+                    memset(sa->tail_pcm[ch] + tail_n, 0, (size_t)gap_zeros * sizeof(float));
+                }
+            }
+            if (gap_zeros > 0 && tail_n > 0) {
+                int r_out = sa->ramp_samples < tail_n ? sa->ramp_samples : tail_n;
+                smart_apply_ramp(sa->tail_pcm, sa->channels, tail_n - r_out, r_out, 0);
+            }
+            sa->n_tail_pcm = total_tail;
+            sa->tail_gap_zeros = gap_zeros > 0 ? (int)gap_zeros : 0;
+        }
+    } else {
+        sa->n_tail_pcm = 0;
+        sa->tail_gap_zeros = 0;
+    }
+    for (int ch = 0; ch < SMART_MAX_CH; ch++) {
+        free(decoded[ch]);
+    }
+    if (rc < 0) {
+        return rc;
+    }
+    sa->pending_left_shape = pre_n > 0 ? left_shape : -1;
+    sa->has_pending = 1;
+    return 0;
+}
+
 // Finishes the current run's audio tail; if `is_final`, flushes the final audio packets immediately.
 static int smart_finish_run(job_t *j, int is_final) {
     smart_audio_t *sa = &j->copy.smart;
@@ -3849,13 +4398,13 @@ static int smart_finish_run(job_t *j, int is_final) {
     }
     if (!sa->have_in_s || sa->run_in_end_s - sa->next_in_s > sa->sample_rate ||
         (!is_final && sa->run_in_end_s - sa->next_in_s > 2 * SMART_FRAME_SIZE + 128)) {
-        return PION_FFMPEG_E_JOIN_OPEN;
+        return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: stream ended before cut end");
     }
     int rc = 0;
 
     if (sa->need_head_splice) {
-        // Ultra-short run that ended before accumulating SMART_POST_FRAMES packets:
-        // decode exact [S_k, E_k) and append into pending tail_pcm (with ramps on seam).
+        // Ultra-short run (or discontinuity right before EOF) that ended before accumulating SMART_POST_FRAMES packets:
+        // decode exact [splice_in_start_s, E_k) and append into pending tail_pcm (with ramps on seam).
         int n_all = sa->n_head_pkts + sa->n_post_pkts;
         AVPacket **all = n_all > 0 ? malloc((size_t)n_all * sizeof(*all)) : NULL;
         if (n_all > 0 && all == NULL) {
@@ -3867,10 +4416,11 @@ static int smart_finish_run(job_t *j, int is_final) {
         for (int i = 0; i < sa->n_post_pkts; i++) {
             all[sa->n_head_pkts + i] = sa->post_pkts[i];
         }
-        int64_t run_len = sa->run_in_end_s - sa->run_in_start_s;
+        int64_t end_s = sa->copy_to_eof && sa->next_in_s > sa->run_in_end_s ? sa->next_in_s : sa->run_in_end_s;
+        int64_t run_len = end_s - sa->splice_in_start_s;
         float *seg[SMART_MAX_CH] = {NULL, NULL};
         if (run_len > 0) {
-            rc = smart_decode_range(j, all, n_all, sa->run_in_start_s, sa->run_in_end_s, seg);
+            rc = smart_decode_range(j, all, n_all, sa->splice_in_start_s, end_s, seg);
         }
         free(all);
         smart_free_pkts(&sa->head_pkts, &sa->n_head_pkts, &sa->cap_head_pkts);
@@ -3892,6 +4442,7 @@ static int smart_finish_run(job_t *j, int is_final) {
                     memcpy(sa->tail_pcm[ch] + sa->n_tail_pcm, seg[ch], (size_t)run_len * sizeof(float));
                 }
                 sa->n_tail_pcm += (int)run_len;
+                sa->tail_gap_zeros = 0;
                 sa->has_pending = 1;
             }
         }
@@ -3901,127 +4452,21 @@ static int smart_finish_run(job_t *j, int is_final) {
         if (rc < 0) {
             return rc;
         }
-    } else if (sa->run_copied_any || sa->n_tail_cand > 0) {
-        // Choose P_A as the latest packet in tail_cand[] ending with a long right half (preferring ONLY_LONG),
-        // sliding earlier inside kept run A. Ensure at least 2 copied packets exist when emitting from tail_cand
-        // so pre_pkts always retains a priming packet before pre_pcm.
-        int cut_idx = -1;
-        int left_shape = -1;
-        int fallback_idx = -1;
-        int fallback_shape = -1;
-        for (int i = sa->n_tail_cand - 1; i >= 0; i--) {
-            int seq = 0, shp = 0;
-            if (smart_parse_aac_window(sa->tail_cand[i]->data, sa->tail_cand[i]->size, &seq, &shp) &&
-                smart_right_long(seq)) {
-                if (seq == 0) {
-                    cut_idx = i;
-                    left_shape = shp;
-                    break;
-                }
-                if (fallback_idx < 0) {
-                    fallback_idx = i;
-                    fallback_shape = shp;
-                }
-            }
+    } else if (is_final && sa->copy_to_eof && !sa->tail_active) {
+        // Final run reaches source audio EOF: flush all remaining buffered packets verbatim with zero tail re-encode.
+        for (int i = 0; i < sa->n_tail_cand && rc >= 0; i++) {
+            int64_t dur = i == sa->n_tail_cand - 1 ? sa->tail_cand_dur_s[i] : SMART_FRAME_SIZE;
+            rc = smart_emit_raw_copied_dur(j, sa->tail_cand[i], sa->tail_cand_end_s[i], dur);
         }
-        if (cut_idx < 0 && fallback_idx >= 0) {
-            cut_idx = fallback_idx;
-            left_shape = fallback_shape;
-        }
-        if (sa->n_pre_pkts == 0 && cut_idx == 0) {
-            cut_idx = -1;
-            left_shape = -1;
-        }
-        if (cut_idx >= 0) {
-            for (int i = 0; i <= cut_idx && rc >= 0; i++) {
-                rc = smart_emit_raw_copied(j, sa->tail_cand[i], sa->tail_cand_end_s[i]);
-            }
-            if (rc < 0) {
-                smart_clear_fixed(sa->tail_cand, &sa->n_tail_cand);
-                return rc;
-            }
-        } else if (sa->run_copied_any) {
-            // None of tail_cand[] had a long right half; check the last already-emitted packet in pre_pkts.
-            int seq = 0, shp = 0;
-            if (sa->n_pre_pkts <= 0 ||
-                !smart_parse_aac_window(sa->pre_pkts[sa->n_pre_pkts - 1]->data, sa->pre_pkts[sa->n_pre_pkts - 1]->size, &seq, &shp) ||
-                !smart_right_long(seq)) {
-                smart_clear_fixed(sa->tail_cand, &sa->n_tail_cand);
-                return PION_FFMPEG_E_JOIN_OPEN;
-            }
-            left_shape = shp;
-        }
-
-        // Remaining un-emitted tail_cand[cut_idx + 1 .. n_tail_cand - 1] become the front of tail_pkts.
-        int extra_tail = sa->n_tail_cand - (cut_idx + 1);
-        int n_all = sa->n_pre_pkts + extra_tail + sa->n_tail_pkts;
-        AVPacket **all = n_all > 0 ? malloc((size_t)n_all * sizeof(*all)) : NULL;
-        if (n_all > 0 && all == NULL) {
-            smart_clear_fixed(sa->tail_cand, &sa->n_tail_cand);
-            return AVERROR(ENOMEM);
-        }
-        int k = 0;
-        for (int i = 0; i < sa->n_pre_pkts; i++) {
-            all[k++] = sa->pre_pkts[i];
-        }
-        for (int i = cut_idx + 1; i < sa->n_tail_cand; i++) {
-            all[k++] = sa->tail_cand[i];
-        }
-        for (int i = 0; i < sa->n_tail_pkts; i++) {
-            all[k++] = sa->tail_pkts[i];
-        }
-
-        int pre_frames = sa->run_copied_any && sa->n_pre_pkts > 1 ? sa->n_pre_pkts - 1 : 0;
-        int64_t pre_from_s = pre_frames > 0
-                                 ? sa->pre_pkts[1]->pts
-                                 : (sa->run_copied_any ? sa->last_copied_end_s : sa->run_in_start_s);
-        int64_t pre_end_s = pre_from_s + (int64_t)pre_frames * SMART_FRAME_SIZE;
-        int64_t want_to_s = sa->run_in_end_s > pre_end_s ? sa->run_in_end_s : pre_end_s;
-        float *decoded[SMART_MAX_CH] = {NULL, NULL};
-        if (want_to_s > pre_from_s) {
-            rc = smart_decode_range(j, all, n_all, pre_from_s, want_to_s, decoded);
-        }
-        free(all);
         smart_clear_fixed(sa->pre_pkts, &sa->n_pre_pkts);
         smart_clear_fixed(sa->tail_cand, &sa->n_tail_cand);
         smart_free_pkts(&sa->tail_pkts, &sa->n_tail_pkts, &sa->cap_tail_pkts);
+        return rc;
+    } else if (sa->run_copied_any || sa->n_tail_cand > 0) {
+        rc = smart_close_left_tail(j, sa->run_in_end_s, 0);
         if (rc < 0) {
             return rc;
         }
-        int pre_n = pre_frames * SMART_FRAME_SIZE;
-        int tail_n = (int)(want_to_s - pre_end_s);
-        for (int ch = 0; ch < sa->channels; ch++) {
-            free(sa->pre_pcm[ch]);
-            sa->pre_pcm[ch] = NULL;
-            if (pre_n > 0) {
-                sa->pre_pcm[ch] = malloc((size_t)pre_n * sizeof(float));
-                if (sa->pre_pcm[ch] == NULL) {
-                    rc = AVERROR(ENOMEM);
-                    break;
-                }
-                memcpy(sa->pre_pcm[ch], decoded[ch], (size_t)pre_n * sizeof(float));
-            }
-        }
-        sa->n_pre_pcm = rc >= 0 ? pre_n : 0;
-        if (rc >= 0 && tail_n > 0) {
-            rc = smart_pcm_ensure(sa->tail_pcm, &sa->cap_tail_pcm, sa->channels, tail_n);
-            if (rc >= 0) {
-                for (int ch = 0; ch < sa->channels; ch++) {
-                    memcpy(sa->tail_pcm[ch], decoded[ch] + pre_n, (size_t)tail_n * sizeof(float));
-                }
-                sa->n_tail_pcm = tail_n;
-            }
-        } else {
-            sa->n_tail_pcm = 0;
-        }
-        for (int ch = 0; ch < SMART_MAX_CH; ch++) {
-            free(decoded[ch]);
-        }
-        if (rc < 0) {
-            return rc;
-        }
-        sa->pending_left_shape = pre_n > 0 ? left_shape : -1;
-        sa->has_pending = 1;
     }
 
     if (is_final && sa->has_pending && sa->n_tail_pcm > 0) {
@@ -4051,6 +4496,7 @@ static int smart_finish_run(job_t *j, int is_final) {
         sa->pending_left_shape = -1;
         sa->n_pre_pcm = 0;
         sa->n_tail_pcm = 0;
+        sa->tail_gap_zeros = 0;
     }
     return rc;
 }
@@ -4078,7 +4524,7 @@ static int copy_audio(job_t *j, AVPacket *p) {
             return 0;
         }
         if (t < -200000) {
-            return PION_FFMPEG_E_JOIN_OPEN; // more than a decoder needs to get going: sound that the input hides
+            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: hidden priming exceeds 200 ms");
         }
         p->pts = av_rescale_q(p->pts - av_rescale_q(j->r->start_us, US, in->time_base), in->time_base, tb);
         if (is_far(p->pts)) {
@@ -4104,9 +4550,13 @@ static int copy_audio(job_t *j, AVPacket *p) {
     AVRational sr_tb = {1, sa->sample_rate};
     int64_t start_s = av_rescale_q(j->r->start_us, US, sr_tb);
     int64_t raw_s = av_rescale_q(p->pts, in->time_base, sr_tb) - start_s;
+    int64_t raw_dur_s = p->duration > 0 ? av_rescale_q(p->duration, in->time_base, sr_tb) : SMART_FRAME_SIZE;
+    if (raw_dur_s <= 0 || raw_dur_s > SMART_FRAME_SIZE) {
+        raw_dur_s = SMART_FRAME_SIZE;
+    }
     // Absorb coarse container tick quantization (e.g. Matroska 1 ms = 48 samples @ 48 kHz) across contiguous
-    // 1024-sample AAC-LC packets, while rejecting genuine timeline gaps/jumps or late-starting audio so
-    // COPY_PARTS falls back cleanly to COPY_PICTURES (copied video + re-encoded audio with 0 ms A/V sync).
+    // 1024-sample AAC-LC packets. Genuine mid-run gaps/overlaps are bridged as a local seam so both sides
+    // still copy verbatim with zero cumulative A/V drift.
     int64_t tick_s = av_rescale_rnd(1, (int64_t)sa->sample_rate * in->time_base.num, in->time_base.den, AV_ROUND_UP);
     int64_t tick_tol = tick_s > 0 ? tick_s * 2 : 2;
     if (tick_tol < 64) {
@@ -4115,29 +4565,110 @@ static int copy_audio(job_t *j, AVPacket *p) {
         tick_tol = SMART_FRAME_SIZE / 2;
     }
     int first_in_run = !sa->have_in_s;
-    if (!first_in_run && llabs(raw_s - sa->next_in_s) > tick_tol) {
-        return PION_FFMPEG_E_JOIN_OPEN;
-    }
     int64_t p_s = first_in_run ? raw_s : sa->next_in_s;
+    if (!first_in_run && llabs(raw_s - sa->next_in_s) > tick_tol) {
+        int64_t gap_s = raw_s - sa->next_in_s;
+        if (gap_s > 2 * sa->sample_rate || gap_s < -4 * SMART_FRAME_SIZE) {
+            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: mid-run timestamp jump too large for splice");
+        }
+        if (sa->tail_active) {
+            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: timestamp discontinuity in tail splice");
+        }
+        if (!sa->need_head_splice) {
+            if (sa->run_copied_any || sa->n_tail_cand > 0) {
+                int64_t seam_end_s = gap_s < 0 ? raw_s : sa->next_in_s;
+                if (sa->run_copied_any && seam_end_s < sa->last_copied_end_s) {
+                    return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: backward timestamp jump past emitted packet");
+                }
+                rc = smart_close_left_tail(j, seam_end_s, gap_s > 0 ? gap_s : 0);
+                if (rc < 0) {
+                    return rc;
+                }
+                sa->need_head_splice = 1;
+                sa->splice_in_start_s = raw_s;
+                sa->splice_out_start_s = sa->run_out_start_s + (raw_s - sa->run_in_start_s);
+                sa->head_slide_count = 0;
+                sa->prev_pkt_valid = 0;
+                sa->bridge_win_shape = -1;
+            }
+            p_s = raw_s;
+        } else if (sa->n_post_pkts == 0 && raw_s <= sa->splice_in_start_s) {
+            smart_free_pkts(&sa->head_pkts, &sa->n_head_pkts, &sa->cap_head_pkts);
+            sa->prev_pkt_valid = 0;
+            p_s = raw_s;
+        } else if (sa->n_post_pkts == 0 && raw_s > sa->splice_in_start_s && raw_s < sa->run_in_end_s) {
+            int64_t seg_end_s = gap_s < 0 ? raw_s : sa->next_in_s;
+            int64_t seg_len = seg_end_s > sa->splice_in_start_s ? seg_end_s - sa->splice_in_start_s : 0;
+            float *seg[SMART_MAX_CH] = {NULL, NULL};
+            if (seg_len > 0) {
+                rc = smart_decode_range(j, sa->head_pkts, sa->n_head_pkts, sa->splice_in_start_s, seg_end_s, seg);
+                if (rc < 0) {
+                    return rc;
+                }
+            }
+            smart_free_pkts(&sa->head_pkts, &sa->n_head_pkts, &sa->cap_head_pkts);
+            int add_zeros = gap_s > 0 ? (int)gap_s : 0;
+            int add_n = (int)seg_len + add_zeros;
+            if (add_n > 0) {
+                if (sa->has_pending && sa->n_tail_pcm > 0 && seg_len > 0) {
+                    int r_out = sa->ramp_samples < sa->n_tail_pcm ? sa->ramp_samples : sa->n_tail_pcm;
+                    smart_apply_ramp(sa->tail_pcm, sa->channels, sa->n_tail_pcm - r_out, r_out, 0);
+                    int r_in = sa->ramp_samples < (int)seg_len ? sa->ramp_samples : (int)seg_len;
+                    smart_apply_ramp(seg, sa->channels, 0, r_in, 1);
+                }
+                if (add_zeros > 0 && seg_len > 0) {
+                    int r_out = sa->ramp_samples < (int)seg_len ? sa->ramp_samples : (int)seg_len;
+                    smart_apply_ramp(seg, sa->channels, (int)seg_len - r_out, r_out, 0);
+                }
+                rc = smart_pcm_ensure(sa->tail_pcm, &sa->cap_tail_pcm, sa->channels, sa->n_tail_pcm + add_n);
+                if (rc >= 0) {
+                    for (int ch = 0; ch < sa->channels; ch++) {
+                        if (seg_len > 0) {
+                            memcpy(sa->tail_pcm[ch] + sa->n_tail_pcm, seg[ch], (size_t)seg_len * sizeof(float));
+                        }
+                        if (add_zeros > 0) {
+                            memset(sa->tail_pcm[ch] + sa->n_tail_pcm + seg_len, 0, (size_t)add_zeros * sizeof(float));
+                        }
+                    }
+                    sa->n_tail_pcm += add_n;
+                    sa->tail_gap_zeros = add_zeros;
+                    sa->has_pending = 1;
+                }
+            }
+            for (int ch = 0; ch < SMART_MAX_CH; ch++) {
+                free(seg[ch]);
+            }
+            if (rc < 0) {
+                return rc;
+            }
+            sa->splice_in_start_s = raw_s;
+            sa->splice_out_start_s = sa->run_out_start_s + (raw_s - sa->run_in_start_s);
+            sa->head_slide_count = 0;
+            sa->prev_pkt_valid = 0;
+            p_s = raw_s;
+        } else {
+            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: timestamp discontinuity inside post-splice packets");
+        }
+    }
     if (first_in_run && p_s > sa->run_in_start_s + (sa->need_head_splice ? 2 * SMART_FRAME_SIZE : tick_tol)) {
-        return PION_FFMPEG_E_JOIN_OPEN;
+        return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: first packet starts too late for splice");
     }
     sa->have_in_s = 1;
     sa->next_in_s = p_s + SMART_FRAME_SIZE;
     int64_t p_e = p_s + SMART_FRAME_SIZE;
     // Stop copying at least 2048 + ramp + 512 samples before E_k so P_A's right MDCT half and B_0's
-    // psychoacoustic lookahead stay untouched by the 5 ms fade-out or alignment trim.
-    int64_t stop_margin = 2 * SMART_FRAME_SIZE + sa->ramp_samples + SMART_FRAME_SIZE / 2;
+    // psychoacoustic lookahead stay untouched by the 5 ms fade-out or alignment trim (0 when copying to EOF).
+    int64_t stop_margin = sa->copy_to_eof ? 0 : (2 * SMART_FRAME_SIZE + sa->ramp_samples + SMART_FRAME_SIZE / 2);
 
     if (sa->need_head_splice) {
-        if (p_s >= sa->run_in_end_s) {
+        if (!sa->copy_to_eof && p_s >= sa->run_in_end_s) {
             j->audio_over = 1;
             return 0;
         }
         int cur_seq = 0, cur_shp = 0;
         int cur_valid = smart_parse_aac_window(p->data, p->size, &cur_seq, &cur_shp);
-        if (p_e <= sa->run_in_start_s) {
-            // Keep at most 2 packets immediately before S_k for AAC decoder MDCT priming.
+        if (p_e <= sa->splice_in_start_s) {
+            // Keep at most 2 packets immediately before splice_in_start_s for AAC decoder MDCT priming.
             if (sa->n_head_pkts >= 2) {
                 av_packet_free(&sa->head_pkts[0]);
                 memmove(&sa->head_pkts[0], &sa->head_pkts[1], (size_t)(sa->n_head_pkts - 1) * sizeof(*sa->head_pkts));
@@ -4148,9 +4679,9 @@ static int copy_audio(job_t *j, AVPacket *p) {
             sa->prev_pkt_shape = cur_shp;
             return smart_pkt_push(&sa->head_pkts, &sa->n_head_pkts, &sa->cap_head_pkts, p, p_s);
         }
-        // Require at least (ramp + 2048 + 512) samples after S_B before P_B so fade-in & alignment trim
+        // Require at least (ramp + 2048 + 512) samples after splice_in_start_s before P_B so fade-in & alignment trim
         // stay well before B_{k-1}'s psychoacoustic lookahead and right MDCT half.
-        int64_t head_min = sa->run_in_start_s + 2 * SMART_FRAME_SIZE + SMART_FRAME_SIZE / 2 +
+        int64_t head_min = sa->splice_in_start_s + 2 * SMART_FRAME_SIZE + SMART_FRAME_SIZE / 2 +
                            (sa->has_pending ? sa->ramp_samples : 0);
         if (sa->n_post_pkts == 0) {
             int64_t post_end = p_s + (int64_t)SMART_POST_FRAMES * SMART_FRAME_SIZE;
@@ -4161,15 +4692,14 @@ static int copy_audio(job_t *j, AVPacket *p) {
                 return smart_pkt_push(&sa->head_pkts, &sa->n_head_pkts, &sa->cap_head_pkts, p, p_s);
             }
             // Right seam match: P_{B-1} must end with a long right half of the same window_shape as P_A,
-            // and P_B must start with a long left half (preferring ONLY_LONG during the first half of the
-            // slide budget so a transient in P_B does not push B_{k-1} into LONG_START).
-            int cur_ok = cur_valid && (sa->head_slide_count < SMART_MAX_SLIDE / 2 ? cur_seq == 0 : smart_left_long(cur_seq));
+            // and P_B must start with a long left half (preferring ONLY_LONG for the first 6 packets).
+            int cur_ok = cur_valid && (sa->head_slide_count < 6 ? cur_seq == 0 : smart_left_long(cur_seq));
             int seam_ok = sa->prev_pkt_valid && smart_right_long(sa->prev_pkt_seq) && cur_ok &&
                           (sa->pending_left_shape < 0 || sa->prev_pkt_shape == sa->pending_left_shape);
             if (!seam_ok) {
                 sa->head_slide_count++;
-                if (sa->head_slide_count > SMART_MAX_SLIDE) {
-                    return PION_FFMPEG_E_JOIN_OPEN;
+                if (sa->head_slide_count > SMART_MAX_HEAD_SLIDE) {
+                    return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: head splice window search exceeded limit");
                 }
                 sa->prev_pkt_valid = cur_valid;
                 sa->prev_pkt_seq = cur_seq;
@@ -4203,9 +4733,9 @@ static int copy_audio(job_t *j, AVPacket *p) {
 
     if (!sa->tail_active) {
         if (sa->n_tail_cand == 0 && j->part == 0 && j->start_us == 0 && p_s < 0 &&
-            (p_e <= 0 || p_e <= sa->run_in_end_s - stop_margin)) {
+            (p_e <= 0 || sa->copy_to_eof || p_e <= sa->run_in_end_s - stop_margin)) {
             if (t < -200000) {
-                return PION_FFMPEG_E_JOIN_OPEN;
+                return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: priming packet precedes start by more than 200 ms");
             }
             // Copy initial priming packet(s) verbatim (e.g. FFmpeg 1024-sample or CoreAudio 2112-sample priming).
             rc = smart_pre_push(sa, p, p_s);
@@ -4224,13 +4754,15 @@ static int copy_audio(job_t *j, AVPacket *p) {
             }
             return rc;
         }
-        if (p_e <= sa->run_in_end_s - stop_margin) {
-            // Buffer the last SMART_MAX_SLIDE packets in tail_cand[] so run-end can pick a long-right-half P_A.
+        if (sa->copy_to_eof || p_e <= sa->run_in_end_s - stop_margin) {
+            // Buffer the last SMART_MAX_SLIDE packets in tail_cand[] so run-end (or a mid-run discontinuity)
+            // can pick a long-right-half P_A; when copy_to_eof is set, remaining packets flush verbatim at EOF.
             if (sa->n_tail_cand == SMART_MAX_SLIDE) {
                 rc = smart_emit_raw_copied(j, sa->tail_cand[0], sa->tail_cand_end_s[0]);
                 av_packet_free(&sa->tail_cand[0]);
                 memmove(&sa->tail_cand[0], &sa->tail_cand[1], (SMART_MAX_SLIDE - 1) * sizeof(*sa->tail_cand));
                 memmove(&sa->tail_cand_end_s[0], &sa->tail_cand_end_s[1], (SMART_MAX_SLIDE - 1) * sizeof(*sa->tail_cand_end_s));
+                memmove(&sa->tail_cand_dur_s[0], &sa->tail_cand_dur_s[1], (SMART_MAX_SLIDE - 1) * sizeof(*sa->tail_cand_dur_s));
                 sa->n_tail_cand--;
                 if (rc < 0) {
                     return rc;
@@ -4250,6 +4782,7 @@ static int copy_audio(job_t *j, AVPacket *p) {
             cp->duration = SMART_FRAME_SIZE;
             sa->tail_cand[sa->n_tail_cand] = cp;
             sa->tail_cand_end_s[sa->n_tail_cand] = p_e;
+            sa->tail_cand_dur_s[sa->n_tail_cand] = raw_dur_s;
             sa->n_tail_cand++;
             return 0;
         }
@@ -4316,6 +4849,40 @@ static void enter_copy(job_t *j) {
         sa->run_in_start_s = av_rescale_q(j->start_us, US, sr_tb);
         sa->run_in_end_s = av_rescale_q(c->run_end_us, US, sr_tb);
         sa->run_out_start_s = av_rescale_q(c->run_from_us, US, sr_tb);
+        sa->splice_in_start_s = sa->run_in_start_s;
+        sa->splice_out_start_s = sa->run_out_start_s;
+        sa->copy_to_eof = 0;
+        if (!c->has_next_run && (j->inputs[j->input] & PION_FFMPEG_INPUT_CUT_SHORT) == 0 && j->r->audio[0].index >= 0) {
+            AVStream *ast = j->r->fmt->streams[j->r->audio[0].index];
+            int64_t start_s = av_rescale_q(j->r->start_us, US, sr_tb);
+            int64_t fmt_dur_s = j->r->fmt->duration > 0 && j->r->fmt->duration != AV_NOPTS_VALUE
+                ? av_rescale_q(j->r->fmt->duration, US, sr_tb)
+                : -1;
+            if (fmt_dur_s > 0) {
+                int64_t a_end_s = fmt_dur_s;
+                int n_aidx = avformat_index_get_entries_count(ast);
+                if (n_aidx > 0 && strstr(j->r->fmt->iformat->name, "mp4") != NULL) {
+                    const AVIndexEntry *last = avformat_index_get_entry(ast, n_aidx - 1);
+                    if (last != NULL && last->timestamp != AV_NOPTS_VALUE) {
+                        int64_t idx_end_s = av_rescale_q(last->timestamp, ast->time_base, sr_tb) - start_s + SMART_FRAME_SIZE;
+                        if (idx_end_s > a_end_s) {
+                            a_end_s = idx_end_s;
+                        }
+                    }
+                }
+                if (ast->duration > 0 && ast->duration != AV_NOPTS_VALUE) {
+                    int64_t ast_start = ast->start_time != AV_NOPTS_VALUE ? ast->start_time : 0;
+                    int64_t st_end_s = av_rescale_q(ast_start + ast->duration, ast->time_base, sr_tb) - start_s;
+                    if (st_end_s > a_end_s) {
+                        a_end_s = st_end_s;
+                    }
+                }
+                if (sa->run_in_end_s >= a_end_s - 2 * SMART_FRAME_SIZE &&
+                    sa->run_in_end_s <= a_end_s + sa->sample_rate) {
+                    sa->copy_to_eof = 1;
+                }
+            }
+        }
         sa->have_in_s = 0;
         sa->next_in_s = 0;
         sa->need_head_splice = sa->has_pending || sa->run_in_start_s > 0;
@@ -4459,12 +5026,12 @@ static int32_t open_file(job_t *j, int i) {
     }
     if (st == 0 && j->copy.mode != 0 && j->copy.video != NULL) {
         if (j->video_index < 0) {
-            st = PION_FFMPEG_E_JOIN_OPEN;
+            st = web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: joined input has no video stream");
         } else {
             AVStream *vst = j->r->fmt->streams[j->video_index];
             const AVCodecParameters *vpar = vst->codecpar;
             if (vpar->codec_id != j->copy.video->codecpar->codec_id) {
-                st = PION_FFMPEG_E_JOIN_OPEN;
+                st = web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: joined input codec differs from first input");
             } else {
                 j->copy.rate = stream_frame_rate(j->r->fmt, vst);
                 if (j->copy.smart_video) {
@@ -4480,16 +5047,16 @@ static int32_t open_file(job_t *j, int i) {
         }
         if (st == 0 && j->copy.audio != NULL) {
             if (j->r->audio[0].index < 0) {
-                st = PION_FFMPEG_E_JOIN_OPEN;
+                st = web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: joined input has no audio stream");
             } else {
                 const AVCodecParameters *apar = j->r->fmt->streams[j->r->audio[0].index]->codecpar;
                 if (!smart_par_compatible(apar, j->copy.audio->codecpar) ||
                     !smart_probe_plain_aac_lc(url, j->r->audio[0].index, apar)) {
-                    st = PION_FFMPEG_E_JOIN_OPEN;
+                    st = web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: joined input AAC parameters differ from first input");
                 }
             }
         } else if (st == 0 && j->w != NULL && j->w->n_audio > 0 && j->r->audio[0].index < 0 && !j->joined) {
-            st = PION_FFMPEG_E_JOIN_OPEN;
+            st = web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: input missing audio stream");
         }
     }
     av_free(url);
@@ -4657,7 +5224,12 @@ static int job_step(job_t *j, int64_t *info) {
     }
     int64_t end_us = p->stream_index == r->audio[0].index
                          ? (j->copy.audio != NULL && j->copy.mode == PION_FFMPEG_JOB_COPY_PARTS
-                                ? (goes_on(j, j->part + 1) ? j->end_us : j->copy.run_end_us + 50000)
+                                ? (goes_on(j, j->part + 1)
+                                       ? j->end_us
+                                       : (j->copy.smart.copy_to_eof
+                                              ? j->copy.run_end_us +
+                                                    av_rescale_q(3 * SMART_FRAME_SIZE, (AVRational){1, j->copy.smart.sample_rate}, US)
+                                              : j->copy.run_end_us + 50000))
                                 : j->sound_end_us)
                          : (j->copy.smart_video && j->copy.video_has_copy && j->copy.copy_end_us < j->end_us
                                 ? j->copy.copy_end_us
@@ -4819,7 +5391,12 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
         if (rc < 0) {
             return rc == PION_FFMPEG_E_JOIN_OPEN ? rc : status_of(rc);
         }
-        int64_t shift0 = smart_video_dts_shift(j->r->fmt->streams[j->video_index], c->rate, c->video->time_base);
+        AVStream *vst0 = j->r->fmt->streams[j->video_index];
+        rc = smart_scan_h264_inline_sps(c, j->r->fmt, vst0, j->r->start_us, j->parts, j->n_parts, j->input);
+        if (rc < 0) {
+            return rc == PION_FFMPEG_E_JOIN_OPEN ? rc : status_of(rc);
+        }
+        int64_t shift0 = smart_video_dts_shift(vst0, c->rate, c->video->time_base);
         c->bridge_dts_shift = shift0;
         // Pre-scan all other joined inputs so every bridge SPS (including the very first run) uses the
         // global maximum reorder/DPB/level and DTS reorder shift across all inputs in the export.
@@ -4842,11 +5419,14 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
             }
             int vi = ost == 0 ? av_find_best_stream(tmp->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0) : -1;
             if (ost == 0 && (vi < 0 || tmp->fmt->streams[vi]->codecpar->codec_id != AV_CODEC_ID_H264)) {
-                ost = PION_FFMPEG_E_JOIN_OPEN;
+                ost = web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: joined input is not H.264");
             }
             if (ost == 0) {
                 AVStream *vst = tmp->fmt->streams[vi];
                 int sps_rc = smart_scan_h264_sps_info(c, vst->codecpar);
+                if (sps_rc >= 0) {
+                    sps_rc = smart_scan_h264_inline_sps(c, tmp->fmt, vst, tmp->start_us, j->parts, j->n_parts, idx);
+                }
                 if (sps_rc < 0) {
                     ost = sps_rc == PION_FFMPEG_E_JOIN_OPEN ? sps_rc : status_of(sps_rc);
                 } else {
@@ -4864,6 +5444,15 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
             av_free(other_url);
             if (ost != 0) {
                 return ost;
+            }
+        }
+        if (c->src_max_reorder > c->video->codecpar->video_delay) {
+            c->video->codecpar->video_delay = c->src_max_reorder;
+        }
+        if (c->src_max_reorder > 0 && c->rate.num > 0 && c->rate.den > 0) {
+            int64_t min_shift = av_rescale_q(c->src_max_reorder, (AVRational){c->rate.den, c->rate.num}, c->video->time_base);
+            if (min_shift > c->bridge_dts_shift) {
+                c->bridge_dts_shift = min_shift;
             }
         }
         c->input_dts_extra = c->bridge_dts_shift > shift0 ? c->bridge_dts_shift - shift0 : 0;
@@ -5076,6 +5665,7 @@ static int32_t set_work(job_t *j, const char *texts, int64_t len, int own, const
 
 int64_t pion_ffmpeg_web_job_open(const char *texts, int64_t texts_len, const int64_t *parts, int32_t n_parts,
                                  const int64_t *cfg) {
+    web_clear_why();
     if (cfg == NULL || cfg[PION_FFMPEG_JCFG_THREADS] < 0 || cfg[PION_FFMPEG_JCFG_THREADS] > 1024 ||
         cfg[PION_FFMPEG_JCFG_INPUTS] < 0 || cfg[PION_FFMPEG_JCFG_INPUTS] > PION_FFMPEG_JOB_MAX_PARTS ||
         (cfg[PION_FFMPEG_JCFG_INPUTS] > 0 && cfg[PION_FFMPEG_JCFG_VIDEO] == 0)) {
@@ -5141,6 +5731,7 @@ static int32_t leave(pion_ffmpeg_slot_t *s, int rc) {
 
 int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_len, const int64_t *parts,
                                     int32_t n_parts, int32_t near_ok) {
+    web_clear_why();
     ENTER_JOB(j)
     if (!j->preview || j->sounds || j->n_inputs != 1) {
         return leave(s, PION_FFMPEG_E_BAD_ARG);
@@ -5175,6 +5766,7 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
 }
 
 int32_t pion_ffmpeg_web_job_step(int64_t h, int64_t *info) {
+    web_clear_why();
     if (info == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
     }
@@ -5489,6 +6081,7 @@ int32_t pion_ffmpeg_web_job_copy_window(int64_t h, int64_t copy_start_us, int64_
 
 int32_t pion_ffmpeg_web_job_bridge_packet(int64_t h, const uint8_t *data, int64_t len, int64_t pts_us,
                                           int64_t dur_us, int32_t key) {
+    web_clear_why();
     if (data == NULL || len <= 0 || len > INT32_MAX - AV_INPUT_BUFFER_PADDING_SIZE || pts_us < 0 ||
         pts_us > FAR_US / 2 || dur_us < 0 || dur_us > FAR_US / 2) {
         return PION_FFMPEG_E_BAD_ARG;
@@ -5636,6 +6229,7 @@ int64_t pion_ffmpeg_web_job_position(int64_t h) {
 }
 
 int32_t pion_ffmpeg_web_job_finish(int64_t h) {
+    web_clear_why();
     ENTER_JOB(j)
     writer_t *w = j->w;
     if (!j->over || !j->video.done || j->preview) {

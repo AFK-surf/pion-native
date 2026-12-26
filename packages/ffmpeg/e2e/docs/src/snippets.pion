@@ -252,6 +252,19 @@ pub fn files(cube : String, srt : String) -> Result[Unit, ffmpeg::FfmpegError] {
   Ok(())
 }
 
+/// A filter that is changed while it runs.
+pub fn changes(font : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  let f = ffmpeg::Filter::open(
+    "eq=brightness=0,drawtext=fontfile=\{ffmpeg::filter_path(font)}:text=0\\:00:x=20:y=20",
+    [ffmpeg::video_input(1280, 720, 30)],
+    files=[font],
+  )?
+  // Whenever `f.receive()` says `Needs(_)`, so that it holds from the next picture on:
+  f.command("eq", "brightness", "0.2")?
+  f.command("drawtext", "text", "0:01")? // not escaped
+  Ok(())
+}
+
 /// Letters that a font lacks.
 pub fn missing(world : World, graph : String, video : ffmpeg::FilterInput, srt : String, fonts : String) -> Result[Unit, ffmpeg::FfmpegError] {
   let burnt = ffmpeg::Filter::open(graph, [video], files=[srt, fonts], check_text=true)?

@@ -11,7 +11,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `FfmpegError`: [`status`](#ffmpegerrorstatus), [`message`](#ffmpegerrormessage)
 
 - **[Codes in `FfmpegError::Other`](#codes-in-ffmpegerrorother)**
-  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`NO_DEVICES`](#no_devices), [`DEVICE_MODE`](#device_mode), [`DEVICE_SILENT`](#device_silent), [`DEVICE_GONE`](#device_gone), [`NO_ACCESS`](#no_access), [`NO_CAPTURE`](#no_capture), [`NO_PURPOSE`](#no_purpose), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_CUT`](#input_cut), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`NO_CAPTIONS`](#no_captions), [`CAPTIONS_708`](#captions_708), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken), [`DISPOSITION_NAME`](#disposition_name), [`DISPOSITION_STREAM`](#disposition_stream), [`DISPOSITION_FORMAT`](#disposition_format), [`ATTACHMENT_REFUSED`](#attachment_refused), [`ATTACHMENT_LIMIT`](#attachment_limit)
+  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`NO_DEVICES`](#no_devices), [`DEVICE_MODE`](#device_mode), [`DEVICE_SILENT`](#device_silent), [`DEVICE_GONE`](#device_gone), [`NO_ACCESS`](#no_access), [`NO_CAPTURE`](#no_capture), [`NO_PURPOSE`](#no_purpose), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_CUT`](#input_cut), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`COMMAND_TARGET`](#command_target), [`COMMAND_VALUE`](#command_value), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`NO_CAPTIONS`](#no_captions), [`CAPTIONS_708`](#captions_708), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken), [`DISPOSITION_NAME`](#disposition_name), [`DISPOSITION_STREAM`](#disposition_stream), [`DISPOSITION_FORMAT`](#disposition_format), [`ATTACHMENT_REFUSED`](#attachment_refused), [`ATTACHMENT_LIMIT`](#attachment_limit)
 
 - **[The FFmpeg build](#the-ffmpeg-build)**
   - Types: [`LogLevel`](#loglevel)
@@ -50,6 +50,9 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
 
 - **[Changing packets while copying](#changing-packets-while-copying)**
   - Functions: [`has_bsf`](#has_bsf)
+
+- **[Changing a filter while it runs](#changing-a-filter-while-it-runs)**
+  - `Filter`: [`command`](#filtercommand)
 
 - **[Subtitles that are pictures](#subtitles-that-are-pictures)**
   - Types: [`BitmapSubtitle`](#bitmapsubtitle), [`SubtitleRect`](#subtitlerect), [`SubtitleReader`](#subtitlereader)
@@ -494,6 +497,22 @@ pub let BSF_FAILED : Int = -10075
 ```
 
 The bitstream filter failed on a packet, left nothing of the stream, or gave times that no file can have.
+
+### `COMMAND_TARGET`
+
+```pion
+pub let COMMAND_TARGET : Int = -10025
+```
+
+Code in `FfmpegError::Other`: no filter of the graph has the name that `Filter::command` was given, or several have.
+
+### `COMMAND_VALUE`
+
+```pion
+pub let COMMAND_VALUE : Int = -10026
+```
+
+Code in `FfmpegError::Other`: the option cannot have the value that `Filter::command` was given, or not while the graph runs.
 
 ### `NO_BITMAPS`
 
@@ -2295,6 +2314,20 @@ pub fn has_bsf(name : String) -> Bool
 ```
 
 Whether `remux` can use the bitstream filter of that name: this FFmpeg build has it, and it is one of those allowed.
+
+## Changing a filter while it runs
+
+### `Filter::command`
+
+```pion
+pub fn Filter::command(self : Filter, filter : String, option : String, value : String) -> Result[Unit, FfmpegError]
+```
+
+Gives an option of a filter another value while the graph runs: louder, brighter, another text, another place. It holds for all that the filter does from now on, which begins with the next frame sent once `receive` said `Needs`.
+
+`filter` is its name (`"volume"`), or where the graph has several of them the one it was given there (`"music"` for `volume@music=0.5`, or `"volume@music"`). `option` and `value` are what the graph would say, but `value` is not escaped: `f.command("drawtext", "text", "3:05")`. With the option `"enable"`, `"0"` turns a filter off and `"1"` on again, where FFmpeg lets it have that option at all.
+
+The README lists what can be changed. Anything else is `FilterRefused`: FFmpeg would take more, but some of it ends the process or goes past its memory. `BadFilterOption` is an option that the filter does not have, `Other(COMMAND_TARGET)` a filter that is not there or not the only one, `Other(COMMAND_VALUE)` a value that cannot be. After an error the filter goes on with the value it had.
 
 ## Subtitles that are pictures
 

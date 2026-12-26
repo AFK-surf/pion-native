@@ -1,0 +1,75 @@
+// Tests for `src/command.pion`. What can be changed and to what is checked in `native/pion_ffmpeg_command_test.h`; here that
+// it reaches the filter, from which frame on, and what comes back.
+
+fn loudest(frames : Array[Frame]) -> Int {
+  let mut most = 0
+  for f in frames {
+    match f {
+      Audio(a) => {
+        for i in 0..<a.samples {
+          most = most.max(sample_at(a.pcm, i).abs())
+        }
+      }
+      Video(_) => panic("a picture among sounds")
+    }
+  }
+  most
+}
+
+// One block after another, 960 samples as loud as 8000, and what comes out while the filter wants no more.
+fn through(f : Filter, i : Int) -> Array[Frame] {
+  let pcm = Bytes::new(1920)
+  for k in 0..<960 {
+    pcm[k * 2] = 64.to_byte() // 8000 = 31 * 256 + 64
+    pcm[k * 2 + 1] = 31.to_byte()
+  }
+  let frame = Frame::Audio(
+    AudioFrame::{ pts_us: (i * 20000).to_int64(), duration_us: 20000L, sample_rate: 48000, channels: 1, samples: 960, pcm },
+  )
+  expect(ok_or_panic(f.send(frame), "send"), "taken")
+  let out : Array[Frame] = []
+  while true {
+    match ok_or_panic(f.receive(), "receive") {
+      Out(got) => out.push(got)
+      _ => break
+    }
+  }
+  out
+}
+
+test "a filter is changed while its graph runs" {
+  let f = ok_or_panic(Filter::open("volume@music=1,volume@all=1", [audio_input(48000, 1)]), "open")
+  expect(loudest(through(f, 0)) == 8000, "as it starts")
+  ok_or_panic(f.command("music", "volume", "0.5"), "by the name it has in the graph")
+  expect(loudest(through(f, 1)) == 4000, "half, from the next frame on")
+  ok_or_panic(f.command("volume@all", "volume", "0.25"), "by both")
+  expect(loudest(through(f, 2)) == 1000, "an eighth")
+  expect_err(f.command("volume", "volume", "1"), FfmpegError::Other(COMMAND_TARGET), "which one?")
+  expect_err(f.command("sound", "volume", "1"), FfmpegError::Other(COMMAND_TARGET), "none")
+  expect_err(f.command("music", "loudness", "1"), FfmpegError::BadFilterOption, "no such option")
+  expect_err(f.command("music", "precision", "fixed"), FfmpegError::FilterRefused, "not while it runs")
+  expect_err(f.command("music", "volume", "loud"), FfmpegError::Other(COMMAND_VALUE), "no number")
+  expect_err(f.command("music", "vol\u{0}ume", "1"), FfmpegError::BadArg, "a NUL")
+  expect(loudest(through(f, 3)) == 1000, "errors change nothing")
+  ok_or_panic(f.command("music", "enable", "0"), "off")
+  expect(loudest(through(f, 4)) == 2000, "without the first")
+  ok_or_panic(f.close(), "close")
+  expect_err(f.command("music", "volume", "1"), FfmpegError::BadHandle, "closed")
+}
+
+test "a picture is moved while its graph runs" {
+  let f = ok_or_panic(
+    Filter::open("drawbox=x=0:y=0:w=8:h=8:color=white:t=fill", [video_input(W, H, 25)]),
+    "open",
+  )
+  let white = (255, 255, 255)
+  let black = (0, 0, 0)
+  let before = one_through(f, still(0, 0, 0))
+  expect_pixel(before, 4, 4, white, 1, "the box")
+  expect_pixel(before, 24, 4, black, 1, "beside it")
+  ok_or_panic(f.command("drawbox", "x", "20"), "moved")
+  let after = one_through(f, still(0, 0, 0))
+  expect_pixel(after, 4, 4, black, 1, "where it was")
+  expect_pixel(after, 24, 4, white, 1, "the box")
+  ok_or_panic(f.close(), "close")
+}

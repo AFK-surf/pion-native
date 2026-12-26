@@ -30,6 +30,7 @@
 | 读写字幕文件 | `read_subtitles`、`write_subtitles` |
 | 把字幕放进视频，观众可以开关 | 现成的视频：`remux` 加一个 `Track`；正在写的新文件：`SubtitlesConfig` |
 | 把字幕或文字画在画面上 | `Filter` 的 `subtitles`、`drawtext` 滤镜 |
+| 处理过程中改音量、颜色或文字 | `Filter::command` |
 | 把蓝光、DVD 的字幕（它们是图片）画到画面上 | `SubtitleReader`、`Filter::send_subtitle`，完整的程序见 [`examples/burn`](examples/burn/src/main.pion) |
 | 把图片字幕一条一条读出来，得到图片和时间 | `SubtitleReader` |
 | 读出美国电视节目的隐藏字幕（closed captions，藏在画面数据里） | `read_captions` |
@@ -734,6 +735,98 @@ match s.next()? {
 - **和 `ffmpeg` 命令比较**：和 `ffmpeg -filter_complex overlay`（7.1）得到的画面相同，最多差 255 级里的 1 级，时间也相同。有三处例外：命令行会在第一张画面上漏掉从 0 秒开始的字幕；字幕正好在某张画面的时刻结束时，命令行可能让它在那张画面上多留一次；不写 `eof_action=pass` 时，命令行会在末尾多加一张画面。
 - **速度**：其他流直接跳过，不解码。在一台繁忙的 8 核 x86_64 Linux 机器上，文件已经在内存里，打开一个 1 GB（400 秒）的 Matroska 文件最多用了 12 毫秒，读完里面全部 134 条字幕用了 0.8 到 1.0 秒：文件要从头到尾读一遍。
 - **做不到的**：得不到文字，那需要另外的文字识别程序。蓝光有时要求只显示图片的一部分（很少见），FFmpeg 不会裁，所以会显示整张。一条 DVB 流里装着好几套字幕时，会一起给出，和 `ffmpeg` 一样。`.idx` 需要旁边有对应的 `.sub`，所以只能用 `File` 打开。`send_subtitle` 只去掉超出画面的部分；`ffmpeg` 会丢掉那一整块图片。
+
+### 运行中改滤镜参数（`Filter::command`）
+
+拖动滑块调亮度、角落里的时钟、有人说话时把音乐压低：`command` 直接改滤镜的一个参数，不用重新建滤镜图。
+
+```pion
+let f = ffmpeg::Filter::open(
+  "eq=brightness=0,drawtext=fontfile=\{ffmpeg::filter_path(font)}:text=0\\:00:x=20:y=20",
+  [ffmpeg::video_input(1280, 720, 30)],
+  files=[font],
+)?
+// Whenever `f.receive()` says `Needs(_)`, so that it holds from the next picture on:
+f.command("eq", "brightness", "0.2")?
+f.command("drawtext", "text", "0:01")? // not escaped
+```
+
+- **从什么时候起生效**：调用之后，这个滤镜收到的每一帧。`receive` 会先把已经有的都给你，然后才说 `Needs`，所以在这时改，就从下一张送进去的画面开始。滤镜自己攒着帧、或者用了 `threads` 时，会错开攒着的那几帧。
+- **改哪个滤镜**：滤镜图里只有一个时，写它的名字。有几个同名的，就在滤镜图里给它起个名字，`volume@music=0.5`，然后写 `"music"` 或 `"volume@music"`。没有这个名字，或者有好几个，是 `Other(COMMAND_TARGET)`。
+- **值**和滤镜图里的写法一样，但不用转义。不能用的值是 `Other(COMMAND_VALUE)`，滤镜照原来的值继续。滤镜没有这个参数，是 `BadFilterOption`。
+- **开和关**：`f.command("negate", "enable", "0")`，凡是 FFmpeg 给了 `enable` 的滤镜都行（关掉时跳过它）。
+- **只能改下面列出的参数**，其他的会得到 `FilterRefused`。FFmpeg 本身允许改更多，但在 5.1 到 9.1 里，有一些会让进程直接退出，或者读到内存之外。画面尺寸不能改，因为后面的滤镜不会知道；要改尺寸，请新建一个 `Filter`。
+- **`drawtext`**：`x`、`y`、`fontsize` 等数字在这里只能写数字，不能写 `w/2` 这样的算式，而且有范围：`fontsize` 1 到 1000，`borderw` 0 到 100，`alpha` 0 到 1，`x` 和 `y` 不超过 ±16384，阴影和 `line_spacing` 不超过 ±1000。9.1 之前的 FFmpeg 有些改动会漏掉几百字节内存，6.1 之前每次都漏：如果文字一秒变很多次、连续几个小时，用 `%{pts}` 之类的写法更好。
+- **`atempo`** 最高只能改到 2；一开始就高于 2 的，不能再改。
+- **`streamselect`、`astreamselect`**：只能在尺寸和格式都相同的几路输入之间切换。
+- **`curves`**：可以改各个颜色的点，不能改 `preset` 或文件。
+- **`gblur`**：`sigma` 和 `sigmaV` 相等时，改 `sigma` 会两个一起改，哪怕滤镜图里两个都写了。想让 `sigmaV` 保持原来的值，改完再设一次 `sigmaV`。
+
+<details>
+<summary>可以改的参数</summary>
+
+| 声音 | 参数 |
+|---|---|
+| `acompressor`、`sidechaincompress` | `level_in`、`threshold`、`ratio`、`attack`、`release`、`makeup`、`knee`、`mix` |
+| `acrusher` | `level_in`、`level_out`、`bits`、`mix` |
+| `aexciter` | `level_in`、`level_out`、`amount`、`drive`、`blend` |
+| `afftdn` | `noise_reduction`、`noise_floor` |
+| `agate`、`sidechaingate` | `level_in`、`range`、`ratio`、`makeup` |
+| `alimiter` | `level_in`、`level_out`、`limit` |
+| `allpass`、`bandpass`、`bandreject`、`highpass`、`lowpass` | `frequency`、`width`、`mix` |
+| `amix` | `weights` |
+| `asubboost` | `dry`、`wet`、`boost`、`decay`、`feedback`、`cutoff`、`slope` |
+| `atempo` | `tempo` |
+| `bass`、`equalizer`、`highshelf`、`lowshelf`、`tiltshelf`、`treble` | `frequency`、`width`、`gain`、`mix` |
+| `crossfeed` | `strength`、`range`、`slope`、`level_in`、`level_out` |
+| `crystalizer` | `i` |
+| `dialoguenhance` | `original`、`enhance`、`voice` |
+| `extrastereo` | `m` |
+| `stereotools` | `level_in`、`level_out`、`balance_in`、`balance_out`、`slev`、`sbal`、`mlev`、`mpan`、`base` |
+| `stereowiden` | `feedback`、`crossfeed`、`drymix` |
+| `virtualbass` | `strength` |
+| `volume` | `volume` |
+
+| 画面 | 参数 |
+|---|---|
+| `backgroundkey` | `threshold`、`similarity`、`blend` |
+| `blend` | `all_opacity`、`c0_opacity`、`c1_opacity`、`c2_opacity`、`c3_opacity` |
+| `cas` | `strength` |
+| `chromahold`、`chromakey`、`colorhold`、`colorkey` | `color`、`similarity`、`blend` |
+| `chromashift` | `cbh`、`cbv`、`crh`、`crv` |
+| `colorbalance` | `rs`、`gs`、`bs`、`rm`、`gm`、`bm`、`rh`、`gh`、`bh` |
+| `colorchannelmixer` | `rr`、`rg`、`rb`、`ra`、`gr`、`gg`、`gb`、`ga`、`br`、`bg`、`bb`、`ba`、`ar`、`ag`、`ab`、`aa` |
+| `colorcontrast` | `rc`、`gm`、`by`、`rcw`、`gmw`、`byw`、`pl` |
+| `colorize` | `hue`、`saturation`、`lightness`、`mix` |
+| `colorlevels` | `rimin`、`gimin`、`bimin`、`aimin`、`rimax`、`gimax`、`bimax`、`aimax`、`romin`、`gomin`、`bomin`、`aomin`、`romax`、`gomax`、`bomax`、`aomax` |
+| `colortemperature` | `temperature`、`mix`、`pl` |
+| `crop`、`overlay` | `x`、`y` |
+| `curves` | `master`、`red`、`green`、`blue` |
+| `despill` | `mix`、`expand`、`red`、`green`、`blue`、`brightness` |
+| `drawbox`、`drawgrid` | `x`、`y`、`width`、`height`、`color`、`thickness` |
+| `drawtext` | `text`、`x`、`y`、`alpha`、`fontsize`、`fontcolor`、`boxcolor`、`box`、`bordercolor`、`borderw`、`shadowcolor`、`shadowx`、`shadowy`、`line_spacing` |
+| `eq` | `contrast`、`brightness`、`saturation`、`gamma`、`gamma_r`、`gamma_g`、`gamma_b`、`gamma_weight` |
+| `exposure` | `exposure`、`black` |
+| `gblur` | `sigma`、`sigmaV` |
+| `hsvhold`、`hsvkey` | `hue`、`sat`、`val`、`similarity`、`blend` |
+| `hue` | `h`、`s`、`H`、`b` |
+| `huesaturation` | `hue`、`saturation`、`intensity`、`strength` |
+| `lagfun` | `decay` |
+| `lenscorrection` | `cx`、`cy`、`k1`、`k2` |
+| `lumakey` | `threshold`、`tolerance`、`softness` |
+| `monochrome` | `cb`、`cr`、`size`、`high` |
+| `negate` | `negate_alpha` |
+| `pixelize` | `width`、`height` |
+| `rgbashift` | `rh`、`rv`、`gh`、`gv`、`bh`、`bv`、`ah`、`av` |
+| `rotate` | `angle` |
+| `scroll` | `horizontal`、`vertical` |
+| `shear` | `shx`、`shy` |
+| `streamselect`、`astreamselect` | `map` |
+| `vibrance` | `intensity`、`rbal`、`gbal`、`bbal`、`rlum`、`glum`、`blum` |
+
+同一个参数的别名也行，比如 `f` 就是 `frequency`。有哪些滤镜和参数，要看链接的是哪一版 FFmpeg。
+
+</details>
 
 ### 隐藏字幕（`read_captions`）
 

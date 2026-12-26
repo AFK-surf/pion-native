@@ -495,6 +495,8 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_FILTER_REFUSED: own = "a filter or filter option that is not allowed"; break;
     case PION_FFMPEG_E_NO_FILTER: own = "this FFmpeg build has no such filter"; break;
     case PION_FFMPEG_E_FILTER_OPTION: own = "unknown filter option"; break;
+    case PION_FFMPEG_E_COMMAND_TARGET: own = "no filter of the graph has that name, or several have"; break;
+    case PION_FFMPEG_E_COMMAND_VALUE: own = "the option cannot have that value, or not while the filter runs"; break;
     case PION_FFMPEG_E_OUTPUT_FULL: own = "too much waits in the filter's other outputs"; break;
     case PION_FFMPEG_E_BAD_GRAPH: own = "malformed filter graph, or inputs and outputs left open"; break;
     case PION_FFMPEG_E_VERSION: own = "an FFmpeg library of another major version than its headers"; break;
@@ -8344,6 +8346,7 @@ typedef struct filter {
     int queued;      // what comes out goes through `held`: the outputs were named, or the caller asked for any
     int64_t held;    // bytes of the frames that wait in them
     int32_t failed;  // what the graph failed with: what waits still comes, then this
+    int broken;      // a filter is left without a value it needs (`change_option`): the graph never runs again
     int n_out;
     filter_output_t out[PION_FFMPEG_MAX_OUTPUTS];
 } filter_t;
@@ -8818,6 +8821,9 @@ static int32_t filter_send(filter_t *f, filter_input_t *in, const uint8_t *data,
     AVFrame *frame = f->frame;
     int video = in->kind == PION_FFMPEG_KIND_VIDEO;
     int64_t pts = input_next(in);
+    if (f->broken) {
+        return f->failed;
+    }
     if (pts_us != PION_FFMPEG_UNKNOWN) {
         if (clamp_us(pts_us) != pts_us) {
             return PION_FFMPEG_E_BAD_ARG;
@@ -8911,9 +8917,10 @@ int32_t pion_ffmpeg_filter_end(int64_t h, int32_t index) {
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
+    const filter_t *f = s->obj;
     filter_input_t *in = input_at(s->obj, index, 0);
-    int rc = in == NULL ? PION_FFMPEG_E_BAD_ARG : 0;
-    if (in != NULL && !in->over) {
+    int rc = in == NULL ? PION_FFMPEG_E_BAD_ARG : f->broken ? f->failed : 0;
+    if (rc == 0 && !in->over) {
         refresh(s->obj);
         t_lost = ((filter_t *)s->obj)->lost;
         int32_t cleared = send_clear(s->obj, in, PION_FFMPEG_UNKNOWN);
@@ -9257,7 +9264,9 @@ int32_t pion_ffmpeg_filter_close_output(int64_t h, int32_t index) {
         drop_waiting(f, &f->out[index]);
         f->out[index].closed = 1;
         f->queued = 1;
-        end_inputs(f);
+        if (!f->broken) {
+            end_inputs(f);
+        }
     }
     release(s);
     return st;
@@ -11715,6 +11724,7 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 
 #include "pion_ffmpeg_bsf.h"
 #include "pion_ffmpeg_captions.h"
+#include "pion_ffmpeg_command.h"
 #include "pion_ffmpeg_pieces.h"
 #include "pion_ffmpeg_streams.h"
 #if !defined(__EMSCRIPTEN__)

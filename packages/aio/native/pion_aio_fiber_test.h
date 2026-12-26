@@ -341,15 +341,17 @@ static void *has_some(void *p) {
   return NULL;
 }
 static void cancels_three(fjob *j) { for (int i = 1; i <= 3; i++) pion_aio_task_cancel(j[-i].id); }
-static _Atomic int g_lacks, g_enough;
-static void *lacks_one(void *p) { /* a thread with one stack for two tasks */
-  fjob j[2];
-  int64_t io = (int64_t)(uintptr_t)p;
-  IS(pion_aio_group_enter(io), 0);
-  for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = waits_until, .io = io, .a = (int64_t)(uintptr_t)&g_enough}; fgo(&j[i]); }
-  IS(pion_aio_sleep(io, 1), 0);
-  atomic_store(&g_lacks, 1);
+static void opens(fjob *j) { atomic_store((_Atomic int *)(uintptr_t)j->a, 1); }
+typedef struct { int64_t io; chan *over; } lacks;
+static void *lacks_one(void *p) { /* a thread with one stack for two tasks, the first of which waits for the second */
+  const lacks *l = p;
+  _Atomic int go_on = 0;
+  fjob j[2] = {{.f = waits_until, .io = l->io, .a = (int64_t)(uintptr_t)&go_on}, {.f = opens, .io = l->io, .a = (int64_t)(uintptr_t)&go_on}};
+  IS(pion_aio_group_enter(l->io), 0);
+  fgo(&j[0]);
+  fgo(&j[1]);
   pion_aio_group_exit();
+  IS(__wrap_pion_chan_send(l->over, 1), 1);
   return NULL;
 }
 static void test_fiber_no_stack(void) {
@@ -387,27 +389,33 @@ static void test_fiber_no_stack(void) {
   CHECK(atomic_load(&had));
   for (int i = 0; i < 3; i++) IS(j[i].got, PION_AIO_E_CANCELED);
   pthread_join(th, NULL);
-  /* This thread has one to spare, another one lacks one: no more are taken here either, until that is over. */
+  /* This thread has one to spare and sleeps, another one lacks one. */
   while (pion_aio_test_stacks(0)) usleep(10000);
+  chan *over = CHAN(1);
+  lacks one = {io, over};
+  int64_t v;
   IS(pion_aio_group_enter(io), 0);
   j[0] = (fjob){.f = idle_once, .io = io, .got = 1};
   fgo(&j[0]);
   while (j[0].got) IS(pion_aio_sleep(io, 1), 0);
   pion_aio_test_stacks_left(1);
-  atomic_store(&g_lacks, 0);
-  atomic_store(&g_enough, 0);
-  IS(pthread_create(&th, NULL, lacks_one, (void *)(uintptr_t)io), 0);
-  while (!atomic_load(&g_lacks)) usleep(1000);
-  int tries = 0; /* now and then that one looks for a stack once more, and does not wait then */
-  for (more.id = 0; more.id != -ENOMEM; tries++) {
-    CHECK(tries < 50);
-    more = (fjob){.f = idle_once, .io = io, .got = 1};
-    fbegin(more.io, &more, fjob_run);
-    while (more.id > 0 && more.got) IS(pion_aio_sleep(io, 1), 0);
-  }
-  atomic_store(&g_enough, 1);
+  IS(pthread_create(&th, NULL, lacks_one, &one), 0);
+  IS(__wrap_pion_chan_recv(over, &v), 1);
   pthread_join(th, NULL);
-  fgo(&more);
+  pion_rc_dec(over);
+  pion_aio_group_exit();
+  /* A stack goes to the one that waits for it as soon as it is free, not when that one looks the next time. */
+  while (pion_aio_test_stacks(0)) usleep(10000);
+  int64_t least = INT64_MAX;
+  IS(pion_aio_group_enter(io), 0);
+  pion_aio_test_stacks_left(1);
+  for (int round = 0; round < 30; round++) {
+    int64_t t = now_us();
+    for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = idle_once, .io = io, .got = 1}; fgo(&j[i]); }
+    for (int i = 0; i < 2; i++) pion_aio_task_wait(j[i].id);
+    if ((t = now_us() - t) < least) least = t;
+  }
+  CHECK(least < 9000);
   pion_aio_group_exit();
   pion_aio_test_stacks_left(-1);
   IS(pion_aio_test_open_handles(), handles);
@@ -1979,6 +1987,25 @@ static void test_cores_close(int64_t io) {
   pion_aio_close(io, s.l);
 }
 /* The system has no thread left: those that are there do it. */
+/* A task goes to a thread that has no stack for it, and the one that has some sleeps. */
+static void test_cores_no_stack(void) {
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 200);
+  fjob j[4];
+  while (pion_aio_test_stacks(0)) usleep(10000);
+  IS(pion_aio_group_enter(io), 0);
+  pion_aio_test_stacks_left(1);
+  for (int round = 0; round < 10; round++) {
+    j[0] = (fjob){.f = waits_here, .io = io, .waits = 1};
+    fbegin(io, &j[0], fjob_run);
+    if (j[0].id > 0) pion_aio_task_wait(j[0].id);
+    else CHECK(round && j[0].id == -ENOMEM); /* the only one is at the other thread by now */
+    for (int i = 0; i < 4; i++) { j[i] = (fjob){.f = waits_here, .io = io}; fbegin(io, &j[i], fjob_run); CHECK(j[i].id > 0 || ((round || i) && j[i].id == -ENOMEM)); }
+    for (int i = 0; i < 4; i++) if (j[i].id > 0) pion_aio_task_wait(j[i].id);
+  }
+  pion_aio_group_exit();
+  pion_aio_test_stacks_left(-1);
+  IS(pion_aio_shutdown(io), 0);
+}
 static void test_cores_no_thread(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 200);
   fjob j[20];
@@ -2055,50 +2082,51 @@ static void test_cores(int32_t cores) {
     for (int i = 0; i < 3; i++) CHECK(!pthread_join(t[i], NULL));
     IS(m.v, of[0].got + of[1].got + of[2].got);
   }
-  test_cores_spread(io);
-  test_cores_ahead(io);
-  test_cores_lone(io);
-  test_cores_compute(io);
-  test_cores_half();
-  test_cores_guests(io);
-  test_cores_guest_idle(io);
-  test_cores_whose(io);
-  test_cores_cancel(io);
-  test_cores_cancel_one(io);
-  test_cores_shutdown();
-  test_cores_close(io);
-  test_cores_two(io);
-  if (cores == 2) test_cores_two_looks();
-  if (cores == 2) test_cores_handed_on();
-  if (cores == 2) test_cores_behind();
-  if (cores > 2) test_cores_hired_late();
-  if (cores > 2) test_cores_idle_helps();
-  if (cores > 2) test_cores_no_thread();
-  test_fiber_cancel_late(io);
-  test_fiber_held_before(io);
-  test_fiber_held_across(io);
-  test_fiber_exit_wake(io);
-  test_fiber_sleep(io);
-  test_fiber_rounding(io);
-  test_fiber_full_ring(io);
-  test_fiber_times(io);
-  test_fiber_time_among_busy(io);
-  test_fiber_channels(io);
-  test_fiber_cancels(io);
+  RUN(test_cores_spread(io));
+  RUN(test_cores_ahead(io));
+  RUN(test_cores_lone(io));
+  RUN(test_cores_compute(io));
+  RUN(test_cores_half());
+  RUN(test_cores_guests(io));
+  RUN(test_cores_guest_idle(io));
+  RUN(test_cores_whose(io));
+  RUN(test_cores_cancel(io));
+  RUN(test_cores_cancel_one(io));
+  RUN(test_cores_shutdown());
+  RUN(test_cores_close(io));
+  RUN(test_cores_two(io));
+  if (cores == 2) RUN(test_cores_two_looks());
+  if (cores == 2) RUN(test_cores_handed_on());
+  if (cores == 2) RUN(test_cores_behind());
+  if (cores > 2) RUN(test_cores_hired_late());
+  if (cores > 2) RUN(test_cores_idle_helps());
+  if (cores > 2) RUN(test_cores_no_thread());
+  RUN(test_fiber_cancel_late(io));
+  RUN(test_fiber_held_before(io));
+  RUN(test_fiber_held_across(io));
+  RUN(test_fiber_exit_wake(io));
+  RUN(test_fiber_sleep(io));
+  RUN(test_fiber_rounding(io));
+  RUN(test_fiber_full_ring(io));
+  RUN(test_fiber_times(io));
+  RUN(test_fiber_time_among_busy(io));
+  RUN(test_fiber_channels(io));
+  RUN(test_fiber_cancels(io));
 #ifdef __APPLE__
-  test_fiber_cancel_in_full(io);
+  RUN(test_fiber_cancel_in_full(io));
 #endif
-  test_fiber_calls(io);
-  test_fiber_let_go(io);
-  test_fiber_scope(io);
-  test_fiber_scope_shared(io);
-  test_fiber_batches(io);
-  test_soft(io);
-  test_cores_stacks(io);
+  RUN(test_fiber_calls(io));
+  RUN(test_fiber_let_go(io));
+  RUN(test_fiber_scope(io));
+  RUN(test_fiber_scope_shared(io));
+  RUN(test_fiber_batches(io));
+  RUN(test_soft(io));
+  RUN(test_cores_stacks(io));
   IS(g_held, 0);
   IS(pion_aio_test_owned(), 0);
   IS(pion_aio_test_open_handles(), handles);
   IS(pion_aio_shutdown(io), 0);
+  RUN(test_cores_no_stack());
   IS(count_fds(), fds);
   IS(pion_aio_test_missed(), 0);
   g_cores = 1;

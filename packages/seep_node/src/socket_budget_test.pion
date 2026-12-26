@@ -1,0 +1,514 @@
+///| Budgets of whole nodes over real UDP sockets of the loopback interface, driven by the clock and the
+///| sleep of the system as an application's event loop would. Each run prints one line of what it measured.
+import "base64"
+import "dstate_sync"
+import "fs_ops"
+import "netaddr"
+import "quic"
+import "seep"
+import "seep_p2p"
+import "seep_quic"
+import "udp"
+
+///| A transfer that brings nothing new for this long has stalled. The pauses that belong to it (the
+///| handshake, a page being merged and flushed to the disk) take a fraction of that on a busy machine.
+let stall_budget_ms : Int64 = 2500L
+///| Every transfer goes well above this: about 4 MB/s where `sleep_ms(5)` sleeps 5 ms, and 1.3 MB/s where the
+///| system stretches it to 30 to 45 ms, as macOS does to a process in the background. The defects this is
+///| here for (a window that never opened, a few datagrams taken per poll) stayed below 0.6 MB/s.
+let min_kb_per_s : Int64 = 800L
+///| The window a peer grants to one stream. A congestion window beyond it is no estimate of anything.
+let max_cwnd_bytes : Int64 = 4194304L
+///| What has to arrive to count as progress: more than keep-alives, probes and acknowledgements bring
+///| within the budget above.
+let progress_bytes : UInt64 = 16384UL
+
+fn file_kb(path : String) -> Int64 {
+  match fs_ops::stat_ex(path) {
+    Ok(info) => (info.size + 1023L) / 1024L
+    Err(_) => 0L
+  }
+}
+
+fn max_of(a : Int64, b : Int64) -> Int64 {
+  if a > b { a } else { b }
+}
+
+///| `n` rows of `size` characters, every one different.
+fn bulk_delta(actor : Bytes, n : Int, size : Int) -> dstate_sync::DeltaBatch {
+  let st = dstate_sync::SyncStore::new()
+  for i in 0..<n {
+    let seq = i.to_int64() * 2L + 1L
+    let row = "bulk/" + i.to_string()
+    let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq, seq, actor)
+    let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1001L + seq, seq + 1L, actor)
+    let _ = st.apply_local_entity(row, dstate_sync::EntityLifecycle::live(c1))
+    let text = base64::hex_encode(det_bytes(i, size / 2))
+    let _ = st.apply_local_cell(dstate_sync::Cell::new(row, "v", c1, c2, dstate_sync::CellValue::Str(text)))
+  }
+  dstate_sync::extract_delta_ctx(st, dstate_sync::DotContext::new())
+}
+
+///| A node on a free port of `ip`.
+fn node_on(w : World, id : seep::DeviceIdentity, store : NodeStore, seed : Int, ip : udp::IpAddr) -> SeepNode {
+  let entropy = NodeTestEntropy::{ state: (seed.to_int64().to_uint64() + 1UL) * 0x9e3779b97f4a7c15UL }
+  ok(SeepNode::start(w, NodeConfig::new(make_secret_for(id)), store, entropy, udp::SocketAddr::new(ip, 0), now_us()))
+}
+
+///| Two nodes with stores on the disk. `a` holds everything, `b` nothing.
+struct Transfer {
+  a : SeepNode
+  b : SeepNode
+  id_b : seep::DeviceIdentity
+  group : Bytes
+  dir : String
+  digest : Bytes
+  blob : Bytes
+  ///| Content that has to cross: the text of the rows and the blob.
+  payload : Int64
+}
+
+fn make_transfer(
+  w : World,
+  dir : String,
+  seed : Int,
+  rows : Int,
+  row_size : Int,
+  blob_size : Int,
+  b_ip : udp::IpAddr = udp::IpAddr::localhost_v4(),
+) -> Transfer {
+  let domain = test_domain()
+  let id_a = make_identity(domain, seed)
+  let id_b = make_identity(domain, seed + 100)
+  let (roster, keys) = make_group(domain, id_a, id_b, seed + 200)
+  let group = roster.group_id()
+  let a = node_on(w, id_a, ok(NodeStore::open(dir + "/a.db")), seed + 1, udp::IpAddr::localhost_v4())
+  let b = node_on(w, id_b, ok(NodeStore::open(dir + "/b.db")), seed + 2, b_ip)
+  let _ = ok(a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now_us()))
+  let _ = ok(b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now_us()))
+  let actor = id_a.device_card().actor_id()
+  ok(a.apply_local_delta(w, group, bulk_delta(actor, rows, row_size), now_us()))
+  let blob = det_bytes(seed + 3, blob_size)
+  let manifest = ok(a.put_local_blob(w, group, blob, now_us()))
+  guard manifest.blob_ref() is Ok(reference) else { panic("reference") }
+  ok(a.apply_local_delta(w, group, make_blob_delta(actor, rows.to_int64() + 1L, "file", "content", reference), now_us()))
+  Transfer::{
+    a, b, id_b, group, dir, blob,
+    digest: manifest.digest,
+    payload: rows.to_int64() * row_size.to_int64() + blob_size.to_int64(),
+  }
+}
+
+///| What one transfer did.
+struct Measured {
+  mut synced : Bool
+  mut elapsed_ms : Int64
+  mut max_stall_ms : Int64
+  ///| The longest a single `poll` took: work and the disk, not the network.
+  mut max_poll_ms : Int64
+  ///| UDP payload that reached `b`.
+  mut received : UInt64
+  mut stream_resets : Int
+  mut connections : Int
+  mut peak_cwnd : Int64
+  mut packets_sent : UInt64
+  mut packets_lost : UInt64
+  mut db_kb : Int64
+  mut wal_kb : Int64
+}
+
+///| Of all UDP payload that arrived, so a transfer that was given up counts for what it did.
+fn Measured::kb_per_s(self : Measured) -> Int64 {
+  self.received.to_int64() / max_of(self.elapsed_ms, 1L)
+}
+
+fn Measured::line(self : Measured, name : String, payload : Int64) -> String {
+  let hundredths = self.kb_per_s() / 10L
+  let rest = hundredths % 100L
+  "seep_budget run=" + name + " synced=" + self.synced.to_string() + " payload_kb=" + (payload / 1000L).to_string() +
+  " elapsed_ms=" + self.elapsed_ms.to_string() + " throughput_mb_s=" + (hundredths / 100L).to_string() + "." +
+  (if rest < 10L { "0" } else { "" }) + rest.to_string() + " max_stall_ms=" + self.max_stall_ms.to_string() + " max_poll_ms=" + self.max_poll_ms.to_string() +
+  " stream_resets=" + self.stream_resets.to_string() + " peak_cwnd_kb=" + (self.peak_cwnd / 1024L).to_string() +
+  " packets_sent=" + self.packets_sent.to_string() + " packets_lost=" + self.packets_lost.to_string() +
+  " db_kb=" + self.db_kb.to_string() + " wal_kb=" + self.wal_kb.to_string()
+}
+
+///| Connect the pair, with `b` at `at`, and drive it until `b` has everything, it stalls or `limit_ms` is
+///| over. `carry` runs after each poll and moves what a link between the nodes holds.
+fn Transfer::run(
+  self : Transfer,
+  w : World,
+  at : netaddr::SocketAddr,
+  tick_ms : Int,
+  limit_ms : Int64,
+  carry : () -> Unit,
+) -> Measured {
+  let m = Measured::{
+    synced: false, elapsed_ms: 0L, max_stall_ms: 0L, max_poll_ms: 0L, received: 0UL, stream_resets: 0, connections: 0, peak_cwnd: 0L,
+    packets_sent: 0UL, packets_lost: 0UL, db_kb: 0L, wal_kb: 0L,
+  }
+  let start = now_us()
+  let addr = seep_quic::EndpointAddr::new(self.b.id()).with_addrs([at])
+  ok(self.a.add_peer(w, addr, Some(self.id_b.device_card().fingerprint()), [self.group], start))
+  let mut progress_us = start
+  let mut received = 0UL
+  let mut compared = 0
+  while !m.synced && m.elapsed_ms < limit_ms && m.max_stall_ms < stall_budget_ms {
+    for node in [self.a, self.b] {
+      let from = now_us()
+      ok(node.poll(w, from))
+      m.max_poll_ms = max_of(m.max_poll_ms, (now_us() - from) / 1000L)
+      carry()
+    }
+
+    let mut sent = 0UL
+    let mut lost = 0UL
+    for node in [self.a, self.b] {
+      let handles = node.conn_peer.keys()
+      if handles.length() > m.connections { m.connections = handles.length() }
+      for handle in handles {
+        guard node.driver.connection_stats(handle) is Some(stats) else { continue }
+        m.peak_cwnd = max_of(m.peak_cwnd, stats.congestion_window)
+        sent = sent + stats.packets_sent
+        lost = lost + stats.packets_lost
+      }
+    }
+    let mut arrived = 0UL
+    for handle in self.b.conn_peer.keys() {
+      if self.b.driver.connection_stats(handle) is Some(stats) { arrived = arrived + stats.bytes_received }
+    }
+    // A connection that is gone takes its count with it.
+    if arrived > m.received { m.received = arrived }
+    m.packets_sent = sent
+    m.packets_lost = lost
+    // Comparing the states takes a while, so it is done only when another part of them was stored.
+    if self.b.group_stats(self.group) is Some(stats) && stats.deltas_persisted > compared &&
+    ok(self.b.has_complete_blob(self.group, self.digest)) {
+      compared = stats.deltas_persisted
+      m.synced = ok(self.a.group_projection(self.group)) == ok(self.b.group_projection(self.group))
+    }
+    let now = now_us()
+    m.max_stall_ms = max_of(m.max_stall_ms, (now - progress_us) / 1000L)
+    if m.received >= received + progress_bytes {
+      received = m.received
+      progress_us = now
+    }
+    m.elapsed_ms = (now - start) / 1000L
+    if !m.synced { sleep_ms(w, tick_ms) }
+  }
+  // `next_stream_id` counts every stream a node ever had, and the first one leaves it at 2.
+  m.stream_resets = self.a.next_stream_id - 2 + self.b.next_stream_id - 2
+  for name in ["a", "b"] {
+    m.db_kb = max_of(m.db_kb, file_kb(self.dir + "/" + name + ".db"))
+    m.wal_kb = max_of(m.wal_kb, file_kb(self.dir + "/" + name + ".db-wal"))
+  }
+  m
+}
+
+///| What holds for every transfer, however slow the network is.
+fn Transfer::check(self : Transfer, m : Measured, line : String) -> Unit {
+  expect(m.max_stall_ms < stall_budget_ms, "a transfer stalled: " + line)
+  expect(m.synced, "a transfer did not end: " + line)
+  expect(ok(self.b.read_blob_bytes(self.group, self.digest)) == Some(self.blob), "the blob differs: " + line)
+  expect(
+    self.a.next_stream_id == 2 && self.b.next_stream_id == 2 && m.connections == 1,
+    "one stream of one connection carries everything: " + line,
+  )
+  expect(m.peak_cwnd <= max_cwnd_bytes, "the congestion window ran away: " + line)
+  // The write-ahead log holds the largest commit and what came before the next checkpoint.
+  let payload_kb = self.payload / 1024L
+  expect(m.db_kb <= payload_kb * 2L, "the database outgrew its content: " + line)
+  expect(m.wal_kb <= payload_kb * 3L / 2L, "the write-ahead log was not checkpointed: " + line)
+}
+
+fn Transfer::close(self : Transfer, w : World) -> Unit {
+  self.a.close(w, now_us())
+  self.b.close(w, now_us())
+}
+
+fn net_addr(socket : udp::UdpSocket) -> netaddr::SocketAddr {
+  guard socket.local_addr() is Ok(at) && netaddr::SocketAddr::parse(at.to_string()) is Some(out) else { panic("local address") }
+  out
+}
+
+fn socket_on(ip : udp::IpAddr) -> udp::UdpSocket {
+  match udp::UdpSocket::bind(udp::SocketAddr::new(ip, 0)) {
+    Ok(socket) => socket
+    Err(e) => panic(e.message())
+  }
+}
+
+fn bound_addr(node : SeepNode) -> udp::SocketAddr {
+  match node.driver.local_addr() {
+    Ok(at) => at
+    Err(e) => panic(e.to_string())
+  }
+}
+
+test "a large first sync over loopback sockets keeps its budgets" (w : World) {
+  with_scratch(fn(dir) {
+    let pair = make_transfer(w, dir, 6000, 9000, 900, 2097152)
+    guard netaddr::SocketAddr::parse(bound_addr(pair.b).to_string()) is Some(at) else { panic("address") }
+    let m = pair.run(w, at, 5, 15000L, fn() { () })
+    let line = m.line("loopback", pair.payload)
+    io_println(w, line)
+    pair.check(m, line)
+    expect(m.kb_per_s() >= min_kb_per_s, "a transfer was slow: " + line)
+    pair.close(w)
+  })
+}
+
+///| A datagram on its way through an `ImpairedLink`.
+struct Underway {
+  due_us : Int64
+  to_b : Bool
+  data : Bytes
+}
+
+///| A bad network between two nodes, made of two ordinary sockets: what arrives at `front` leaves from
+///| `back` for `b`, and the other way round. It delays, drops and reorders by a seeded sequence.
+///| The nodes tell each other their own addresses and would soon talk past it, so `a` has a socket of
+///| 127.0.0.1 and `b` one of [::1]: neither can send to the other.
+struct ImpairedLink {
+  front : udp::UdpSocket
+  back : udp::UdpSocket
+  a : udp::SocketAddr
+  b : udp::SocketAddr
+  recv : udp::RecvBuffers
+  delay_us : Int64
+  loss_permille : Int
+  reorder_permille : Int
+  mut state : UInt64
+  mut underway : Array[Underway]
+  mut late : Array[Underway]
+  mut passed : Int
+  mut dropped : Int
+  mut reordered : Int
+}
+
+///| How much longer a datagram takes that others overtake.
+let overtaken_us : Int64 = 8000L
+
+fn ImpairedLink::between(a : SeepNode, b : SeepNode, seed : Int) -> ImpairedLink {
+  ImpairedLink::{
+    front: socket_on(udp::IpAddr::localhost_v4()), back: socket_on(udp::IpAddr::localhost_v6()), a: bound_addr(a), b: bound_addr(b),
+    recv: udp::RecvBuffers::new(32, 2048),
+    delay_us: 20000L, loss_permille: 10, reorder_permille: 20,
+    state: (seed.to_int64().to_uint64() + 1UL) * 0x9e3779b97f4a7c15UL,
+    underway: [], late: [], passed: 0, dropped: 0, reordered: 0,
+  }
+}
+
+fn ImpairedLink::roll(self : ImpairedLink, permille : Int) -> Bool {
+  self.state = self.state * 6364136223846793005UL + 1442695040888963407UL
+  ((self.state >> 33) % 1000UL).to_int() < permille
+}
+
+fn ImpairedLink::take(self : ImpairedLink, socket : udp::UdpSocket, to_b : Bool) -> Unit {
+  while socket.recv(self.recv) is Ok(count) && count > 0 {
+    let now = now_us()
+    for i in 0..<count {
+      let lost = self.roll(self.loss_permille)
+      let overtaken = self.roll(self.reorder_permille)
+      if lost {
+        self.dropped = self.dropped + 1
+      } else if overtaken {
+        self.reordered = self.reordered + 1
+        self.late.push(Underway::{ due_us: now + self.delay_us + overtaken_us, to_b, data: self.recv.payload_bytes(i) })
+      } else {
+        self.underway.push(Underway::{ due_us: now + self.delay_us, to_b, data: self.recv.payload_bytes(i) })
+      }
+    }
+  }
+}
+
+///| Send what is due, and return the rest.
+fn ImpairedLink::release(self : ImpairedLink, waiting : Array[Underway]) -> Array[Underway] {
+  let rest : Array[Underway] = []
+  let now = now_us()
+  for d in waiting {
+    if d.due_us > now {
+      rest.push(d)
+      continue
+    }
+    let (socket, to) = if d.to_b { (self.back, self.b) } else { (self.front, self.a) }
+    // A full socket buffer drops it, as a router would.
+    if socket.send_to(to, d.data, 0, d.data.length()) is Ok(_) { self.passed = self.passed + 1 }
+  }
+  rest
+}
+
+fn ImpairedLink::carry(self : ImpairedLink) -> Unit {
+  self.take(self.front, true)
+  self.take(self.back, false)
+  self.underway = self.release(self.underway)
+  self.late = self.release(self.late)
+}
+
+fn ImpairedLink::close(self : ImpairedLink) -> Unit {
+  let _ = self.front.close()
+  let _ = self.back.close()
+}
+
+test "a first sync gets through a link with delay, loss and reordering" (w : World) {
+  with_scratch(fn(dir) {
+    let pair = make_transfer(w, dir, 6400, 2300, 900, 262144, b_ip=udp::IpAddr::localhost_v6())
+    let link = ImpairedLink::between(pair.a, pair.b, 6450)
+    let m = pair.run(w, net_addr(link.front), 1, 30000L, fn() { link.carry() })
+    let line = m.line("impaired", pair.payload) + " link_passed=" + link.passed.to_string() + " link_dropped=" +
+    link.dropped.to_string() + " link_reordered=" + link.reordered.to_string()
+    io_println(w, line)
+    pair.check(m, line)
+    expect(link.dropped > 0 && link.reordered > 0 && m.packets_lost > 0UL, "the link did no harm: " + line)
+    expect(link.passed.to_int64() * 1200L > pair.payload, "the nodes talked past the link: " + line)
+    pair.close(w)
+    link.close()
+  })
+}
+
+///| One device that stays and one that restarts under it, again and again.
+struct Restarts {
+  name : String
+  domain : seep::AppDomain
+  id_stays : seep::DeviceIdentity
+  id_moves : seep::DeviceIdentity
+  roster : seep::SignedRoster
+  keys : seep::EpochKeys
+  group : Bytes
+  dir : String
+  seed : Int
+  ///| Whether the peer is told of the end with a CONNECTION_CLOSE.
+  is_silent : Bool
+  stays : SeepNode
+  mut moves : SeepNode
+  mut round : Int
+  mut begun_us : Int64
+  mut took : Array[Int64]
+  mut max_poll_ms : Int64
+}
+
+///| Restarts in a row, each while the peer still remembers the connection before.
+let restart_rounds : Int = 3
+let restart_budget_ms : Int64 = 3000L
+
+fn Restarts::new(w : World, dir : String, seed : Int, moves_first : Bool, is_silent : Bool) -> Restarts {
+  let domain = test_domain()
+  let (low, high) = make_ordered_identities(w, domain, seed, seed + 100)
+  let (id_moves, id_stays) = if moves_first { (low, high) } else { (high, low) }
+  let (roster, keys) = make_group(domain, id_stays, id_moves, seed + 200)
+  let name = (if moves_first { "low" } else { "high" }) + (if is_silent { "_silent" } else { "_close" })
+  let own = dir + "/" + name
+  on_disk(fs_ops::mkdir_exclusive(own))
+  let group = roster.group_id()
+  let ip = udp::IpAddr::localhost_v4()
+  let stays = node_on(w, id_stays, ok(NodeStore::open_in_memory()), seed + 1, ip)
+  let moves = node_on(w, id_moves, ok(NodeStore::open(own + "/moves.db")), seed + 2, ip)
+  let _ = ok(stays.add_group(GroupConfig::{ domain, identity: id_stays, roster, keys }, now_us()))
+  let run = Restarts::{
+    name, domain, id_stays, id_moves, roster, keys, group, dir: own, seed, is_silent, stays, moves, round: 0, begun_us: now_us(), took: [], max_poll_ms: 0L,
+  }
+  run.join(w)
+  // The one that stays dials too, so later it keeps trying an address where nobody listens any more.
+  ok(stays.add_peer(w, moves.addr(), Some(id_moves.device_card().fingerprint()), [group], now_us()))
+  run
+}
+
+///| The device that moves comes up, and both write something the other has never seen.
+fn Restarts::join(self : Restarts, w : World) -> Unit {
+  let _ = ok(self.moves.add_group(GroupConfig::{ domain: self.domain, identity: self.id_moves, roster: self.roster, keys: self.keys }, now_us()))
+  ok(self.moves.add_peer(w, self.stays.addr(), Some(self.id_stays.device_card().fingerprint()), [self.group], now_us()))
+  let n = self.round.to_string()
+  let seq = self.round.to_int64() + 1L
+  ok(self.moves.apply_local_delta(w, self.group, make_text_delta(self.id_moves.device_card().actor_id(), seq, "moves/" + n, "v", "round " + n), now_us()))
+  ok(self.stays.apply_local_delta(w, self.group, make_text_delta(self.id_stays.device_card().actor_id(), seq, "stays/" + n, "v", "round " + n), now_us()))
+}
+
+fn Restarts::restart(self : Restarts, w : World) -> Unit {
+  let old = self.moves.addr()
+  self.round = self.round + 1
+  self.begun_us = now_us()
+  if self.is_silent { ok(self.moves.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true))) }
+  self.moves.close(w, now_us())
+  // The last time it has lost its store, and gets back from the peer what it wrote itself.
+  let store = if self.round == restart_rounds { NodeStore::open_in_memory() } else { NodeStore::open(self.dir + "/moves.db") }
+  self.moves = node_on(w, self.id_moves, ok(store), self.seed + 10 + self.round, udp::IpAddr::localhost_v4())
+  expect(self.moves.id() == old.id, "a restart keeps the identity")
+  self.join(w)
+}
+
+///| Poll both once. After `restart_rounds` restarts that all converged it does nothing more than that.
+fn Restarts::step(self : Restarts, w : World) -> Unit {
+  for node in [self.stays, self.moves] {
+    let from = now_us()
+    ok(node.poll(w, from))
+    self.max_poll_ms = max_of(self.max_poll_ms, (now_us() - from) / 1000L)
+  }
+  if self.took.length() > self.round { return }
+  let ms = (now_us() - self.begun_us) / 1000L
+  expect(
+    ms < restart_budget_ms,
+    self.name + ": round " + self.round.to_string() + " took over " + ms.to_string() + " ms, the longest poll " + self.max_poll_ms.to_string() + " ms",
+  )
+  // Each holds a row of its own, so equal states mean that both rows crossed.
+  if ok(self.stays.group_projection(self.group)) == ok(self.moves.group_projection(self.group)) {
+    self.took.push(ms)
+    if self.round < restart_rounds { self.restart(w) }
+  }
+}
+
+fn Restarts::is_done(self : Restarts) -> Bool { self.took.length() > restart_rounds }
+
+///| Every stream either node ever had, and the connections it has.
+fn Restarts::shape(self : Restarts) -> String {
+  let parts : Array[String] = []
+  for node in [self.stays, self.moves] {
+    parts.push(node.next_stream_id.to_string())
+    for peer in node.peers.keys() {
+      if node.peers.get(peer) is Some(p) { parts.push(match p.active_conn { Some(h) => "conn " + h.to_string(); None => "none" }) }
+    }
+  }
+  parts.join(" ")
+}
+
+test "three quick restarts in a row converge, closed or silent, for both orders of the keys" (w : World) {
+  with_scratch(fn(dir) {
+    // Side by side, so the test takes as long as the slowest of them.
+    let runs = [
+      Restarts::new(w, dir, 6600, true, false), Restarts::new(w, dir, 7000, true, true),
+      Restarts::new(w, dir, 7400, false, false), Restarts::new(w, dir, 7800, false, true),
+    ]
+    // Setting up is not a part of the first round.
+    for run in runs { run.begun_us = now_us() }
+    let mut left = runs.length()
+    while left > 0 {
+      left = 0
+      for run in runs {
+        run.step(w)
+        if !run.is_done() { left = left + 1 }
+      }
+      sleep_ms(w, 5)
+    }
+    let shapes : Array[String] = []
+    for run in runs {
+      let times : Array[String] = []
+      for ms in run.took { times.push(ms.to_string()) }
+      io_println(
+        w,
+        "seep_budget run=restart_" + run.name + " converged_ms=" + times.join(",") + " max_poll_ms=" + run.max_poll_ms.to_string(),
+      )
+      shapes.push(run.shape())
+    }
+    // Neither side dials, drops or opens anything once they agree.
+    let end = now_ms() + 1000L
+    while now_ms() < end {
+      for run in runs { run.step(w) }
+      sleep_ms(w, 5)
+    }
+    for i, run in runs {
+      expect(run.shape() == shapes[i], run.name + " did not settle: " + shapes[i] + " became " + run.shape())
+      expect(run.stays.is_peer_connected(run.moves.id()) && run.moves.is_peer_connected(run.stays.id()), run.name + ": connected")
+      run.stays.close(w, now_us())
+      run.moves.close(w, now_us())
+    }
+  })
+}

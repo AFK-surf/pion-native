@@ -2,9 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
+    branches: [tmp/aio-arena-s2]
 
 permissions:
   contents: read

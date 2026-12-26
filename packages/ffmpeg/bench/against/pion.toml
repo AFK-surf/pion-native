@@ -1,0 +1,12 @@
+[package]
+name = "ffmpeg_against"
+version = "0.1.0"
+
+[dependencies]
+ffmpeg = { path = "../.." }
+
+[link.linux]
+c_sources = ["native/io.c"]
+
+[link.macos]
+c_sources = ["native/io.c"]

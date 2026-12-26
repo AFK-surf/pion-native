@@ -10,14 +10,25 @@
 # 3. The `last_port` tests, one after the other and nothing beside them: each leads the machine's one counter of ports to
 #    its end, and another program that takes ports meanwhile takes the moment they wait for.
 #
+# `C_SUITE_PASSED=<dir>` (CI) skips a package whose whole C suite already passed on the same inputs (sources, this
+# script without what belongs to other packages, the Windows build, and the compilers it uses), for at most 14 days.
+# `pionc test` and `aio/e2e/threads` are never skipped.
+#
+# What belongs to a package `x`: the lines from `# {{{ x` to `# }}}`, and case arms of one line, `x) ... ;;`. They may
+# only set and use what is `x`'s own, since a change there reruns `x` alone. Everything else is shared: a change there
+# reruns every package.
+#
 # `pionc` is on PATH. Each piece has a log of its own, printed as soon as it ends, so a job that is cut off shows what
 # was missing. A piece that fails fails the job, but never keeps the others from running, except that no round starts
 # after a failure in the one before.
 set -euo pipefail
 
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 DIR=$(cygpath -u "$1")
 T0=$(date +%s)
 STRICT="-std=c11 -O2 -Wall -Wextra -Werror"
+ALL_PKGS="gpu keyring sqlite opus aio tcp udp netwatch fs_ops audio_out"
+PKGS=$ALL_PKGS
 
 CC=""
 for cand in /c/msys64/ucrt64/bin/gcc.exe /c/msys64/mingw64/bin/gcc.exe; do
@@ -28,17 +39,147 @@ for cand in /c/msys64/ucrt64/bin/gcc.exe /c/msys64/mingw64/bin/gcc.exe; do
 done
 [ -n "$CC" ] || CC=$(command -v gcc)
 "$CC" --version | sed -n 1p
+# {{{ gpu
+VSWHERE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+# }}}
+# {{{ opus
 # LLVM's clang targets the MSVC ABI, headers and libraries (no VLAs, no pthreads there).
 CLANG="/c/Program Files/LLVM/bin/clang.exe"
+# }}}
+
+# This script as package $1 sees it: without what belongs to other packages (see the top). A marker that is not
+# closed, not opened or names no package is an error.
+script_for() {
+  awk -v self="$1" -v all="$ALL_PKGS" '
+    BEGIN { n = split(all, names, " "); for (i = 1; i <= n; i++) known[names[i]] = 1 }
+    function bad(why) { print FILENAME ":" FNR ": " why >"/dev/stderr"; failed = 1; exit 1 }
+    /^ *# [{][{][{]/ { if (owner != "" || NF != 3 || !($3 in known)) bad("bad package marker"); owner = $3; next }
+    /^ *# [}][}][}]/ { if (owner == "") bad("no package part to close"); owner = ""; next }
+    owner != "" && owner != self { next }
+    /^ALL_PKGS=/ { next } # another package in the list changes nothing for this one
+    /^ *[a-z_0-9]+[)] .*;;( #.*)?$/ { name = $1; sub(/[)].*/, "", name); if (name in known && name != self) next }
+    { print }
+    END { if (!failed && owner != "") bad("package part is not closed") }
+  ' "$ROOT/scripts/ci-windows.sh"
+}
+
+suite_env() {
+  cmd //d //c ver | tr -d '\r'
+  "$CC" --version
+  "$CC" -dumpmachine
+}
+
+pkg_env() {
+  case "$1" in
+    gpu) cat "$ROOT/scripts/ci-windows-msvc.cmd"; "$VSWHERE" -latest -products '*' -property catalog_productDisplayVersion 2>/dev/null | tr -d '\r' || true ;;
+    opus) "$CLANG" --version 2>/dev/null || echo no-clang; "$CLANG" -print-target-triple 2>/dev/null || true ;;
+  esac
+}
+
+passed_key() { # pkg
+  (
+    cd "$ROOT/packages/$1"
+    cat "$DIR/env.sum" "$DIR/script"
+    pkg_env "$1"
+    find native -type f | LC_ALL=C sort | tr '\n' '\0' | xargs -0 sha256sum -b
+  ) | sha256sum -b | cut -d ' ' -f 1
+}
+
+# Whether a file is the whole record of a pass (see `record_passed`) under its own name, made in the last 14 days.
+pass_holds() { # file
+  local key at run id age
+  read -r key at run id <"$1" || return 1
+  [ "$key" = "${1##*/}" ] && [ "$run" = run ] && [ -n "$id" ] || return 1
+  case "$at" in ''|*[!0-9]*|0*|???????????*) return 1 ;; esac
+  age=$(($(date +%s) - at))
+  [ "$age" -ge -300 ] && [ "$age" -lt 1209600 ]
+}
+
+# Drops from PKGS every package with a recorded pass, and lists the keys to record in $DIR/keys.
+reuse_passed() {
+  mkdir -p "$C_SUITE_PASSED"
+  local file pkg key left=""
+  for file in "$C_SUITE_PASSED"/*; do
+    if [ -f "$file" ] && ! pass_holds "$file"; then rm -f "$file"; fi
+  done
+  suite_env | sha256sum -b >"$DIR/env.sum"
+  : >"$DIR/keys"
+  for pkg in $PKGS; do
+    script_for "$pkg" >"$DIR/script" || exit 2
+    key="$pkg-$(passed_key "$pkg")"
+    if [ -f "$C_SUITE_PASSED/$key" ]; then
+      echo "same $pkg: passed before on the same inputs ($(cut -d ' ' -f 3- "$C_SUITE_PASSED/$key"))"
+    else
+      echo "$key" >>"$DIR/keys"
+      left="$left $pkg"
+    fi
+  done
+  PKGS=$left
+}
+
+# Records the pass of package $1 once all its pieces have succeeded, so a failure or timeout elsewhere keeps it.
+record_passed() { # pkg
+  [ -n "${C_SUITE_PASSED:-}" ] || return 0
+  [ ! -e "$DIR/todo/$1.all" ] || return 0
+  local left key record
+  for left in "$DIR/todo/$1".*; do
+    [ ! -e "$left" ] || return 0
+  done
+  until mkdir "$DIR/recording" 2>/dev/null; do sleep 0.05; done
+  while read -r key; do
+    case "$key" in
+      "$1"-*)
+        if [ ! -f "$C_SUITE_PASSED/$key" ]; then
+          record=$(mktemp "${C_SUITE_PASSED%/}.XXXXXX")
+          echo "$key $(date +%s) run ${GITHUB_RUN_ID:-local}" >"$record"
+          mv -f "$record" "$C_SUITE_PASSED/$key"
+        fi ;;
+    esac
+  done <"$DIR/keys"
+  rmdir "$DIR/recording"
+}
+
+package_submitted() { # pkg
+  rm -f "$DIR/todo/$1.all"
+  record_passed "$1"
+}
+
+has() {
+  case " $PKGS " in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+mkdir -p "$DIR/todo"
+workers=0
+if [ -n "${C_SUITE_PASSED:-}" ]; then
+  C_SUITE_PASSED=$(cygpath -u "$C_SUITE_PASSED")
+  reuse_passed
+fi
+for pkg in $PKGS; do
+  : >"$DIR/todo/$pkg.all"
+done
 
 pids=""
-start() { # name command...
+start_for() { # pkg name command...
+  local pkg=$1
+  shift
+  workers=$((workers + 1))
+  local w=$workers
+  if [ -n "$pkg" ]; then
+    : >"$DIR/todo/$pkg.$w"
+  fi
   (
     name=$1 began=$(date +%s) status=0
     shift
     # A shell of its own: `set -e` does not hold in a function whose status is asked for.
     (set -e; "$@") >"$DIR/$name.log" 2>&1 &
     wait "$!" || status=$?
+    if [ "$status" = 0 ] && [ -n "$pkg" ]; then
+      rm -f "$DIR/todo/$pkg.$w"
+      record_passed "$pkg"
+    fi
     result=ok
     [ "$status" = 0 ] || result=FAIL
     {
@@ -53,6 +194,10 @@ start() { # name command...
     exit "$status"
   ) &
   pids="$pids $!"
+}
+
+start() { # name command...
+  start_for "" "$@"
 }
 
 finish() { # waits for all that was started
@@ -80,6 +225,7 @@ no_symbols() { # pattern object...
 }
 
 # Round 1
+# {{{ gpu
 gpu() {
   local n=packages/gpu/native d="$DIR/gpu" pids=""
   mkdir "$d"
@@ -111,12 +257,16 @@ gpu_msvc() { # with MSVC's default C, as hosts do
   mkdir "$DIR/msvc" "$DIR/msvc/full" "$DIR/msvc/host"
   OUT=$(cygpath -w "$DIR/msvc") cmd //d //c 'scripts\ci-windows-msvc.cmd'
 }
+# }}}
 
+# {{{ keyring
 keyring() {
   "$CC" $STRICT packages/keyring/native/pion_keyring_win_test.c -lcrypt32 -o "$DIR/keyring.exe"
   "$DIR/keyring.exe"
 }
+# }}}
 
+# {{{ sqlite
 sqlite() {
   local n=packages/sqlite/native d="$DIR/sqlite" pids=""
   local flags="-DPION_SQLITE_BUNDLED -DSQLITE_THREADSAFE=1 -DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 -DSQLITE_TEMP_STORE=3"
@@ -137,7 +287,9 @@ sqlite() {
   "$CC" $STRICT "$d/bridge.o" "$d/amalgamation.o" "$n/pion_sqlite_win_test.c" -o "$d/test.exe"
   "$d/test.exe"
 }
+# }}}
 
+# {{{ opus
 opus() { # name compiler
   local n=packages/opus/native d="$DIR/opus-$1" cc=$2 pids=""
   local inc="-I$n/vendor/include -I$n/vendor/celt -I$n/vendor/silk -I$n/vendor/silk/float"
@@ -166,6 +318,7 @@ opus_external() {
     no_symbols '(opus|celt|silk)_' "$DIR/opus-external-$unit.o"
   done
 }
+# }}}
 
 build() { # package test program flags and libraries..
   local n=packages/$1/native test=$2 exe=$3 pids=""
@@ -188,20 +341,73 @@ aio_pion_build() {
   pionc build -o "$DIR/aio-e2e.exe" packages/aio/e2e/threads
 }
 
-start gpu gpu
-start gpu-msvc gpu_msvc
+short_needed=0
+last_needed=0
+# {{{ gpu
+if has gpu; then
+  start_for gpu gpu gpu
+  start_for gpu gpu-msvc gpu_msvc
+  package_submitted gpu
+fi
+# }}}
 start aio-pion-build aio_pion_build
-start aio-build build aio pion_aio_test aio -static -DPION_AIO_TESTING -lws2_32 -lpthread
-start tcp-build build tcp pion_tcp_test tcp -static -DPION_TCP_TESTING -lws2_32 -lpthread
-start udp-build build udp pion_udp_test udp -static -DPION_UDP_TESTING -lws2_32 -lpthread
-start netwatch-build build netwatch pion_netwatch_test netwatch -static -DPION_NETWATCH_TESTING -liphlpapi -lws2_32 -lpthread
-start fs-ops-build build fs_ops pion_fs_ops_watch_win_test fs_ops -lbcrypt -lshell32 -lole32
-start audio-out-build build audio_out pion_audio_out_test audio_out -DPION_AUDIO_OUT_TESTING -lole32
-start keyring keyring
-start sqlite sqlite
-start opus-mingw opus mingw "$CC"
-start opus-msvc opus_msvc
-start opus-external opus_external
+# {{{ aio
+if has aio; then
+  last_needed=1
+  start_for aio aio-build build aio pion_aio_test aio -static -DPION_AIO_TESTING -lws2_32 -lpthread
+fi
+# }}}
+# {{{ tcp
+if has tcp; then
+  last_needed=1
+  start_for tcp tcp-build build tcp pion_tcp_test tcp -static -DPION_TCP_TESTING -lws2_32 -lpthread
+fi
+# }}}
+# {{{ udp
+if has udp; then
+  short_needed=1
+  last_needed=1
+  start_for udp udp-build build udp pion_udp_test udp -static -DPION_UDP_TESTING -lws2_32 -lpthread
+fi
+# }}}
+# {{{ netwatch
+if has netwatch; then
+  short_needed=1
+  start_for netwatch netwatch-build build netwatch pion_netwatch_test netwatch -static -DPION_NETWATCH_TESTING -liphlpapi -lws2_32 -lpthread
+fi
+# }}}
+# {{{ fs_ops
+if has fs_ops; then
+  short_needed=1
+  start_for fs_ops fs-ops-build build fs_ops pion_fs_ops_watch_win_test fs_ops -lbcrypt -lshell32 -lole32
+fi
+# }}}
+# {{{ audio_out
+if has audio_out; then
+  short_needed=1
+  start_for audio_out audio-out-build build audio_out pion_audio_out_test audio_out -DPION_AUDIO_OUT_TESTING -lole32
+fi
+# }}}
+# {{{ keyring
+if has keyring; then
+  start_for keyring keyring keyring
+  package_submitted keyring
+fi
+# }}}
+# {{{ sqlite
+if has sqlite; then
+  start_for sqlite sqlite sqlite
+  package_submitted sqlite
+fi
+# }}}
+# {{{ opus
+if has opus; then
+  start_for opus opus-mingw opus mingw "$CC"
+  start_for opus opus-msvc opus_msvc
+  start_for opus opus-external opus_external
+  package_submitted opus
+fi
+# }}}
 finish "built, and tested but for what must not be disturbed"
 
 # Round 2
@@ -217,26 +423,72 @@ aio_pion() {
 }
 
 short() {
-  "$DIR/udp.exe" poller
-  "$DIR/udp.exe" multicast
-  "$DIR/netwatch.exe" multicast
-  "$DIR/audio_out.exe"
-  "$DIR/fs_ops.exe"
+  # {{{ udp
+  if has udp; then
+    "$DIR/udp.exe" poller
+    "$DIR/udp.exe" multicast
+  fi
+  # }}}
+  # {{{ netwatch
+  if has netwatch; then
+    "$DIR/netwatch.exe" multicast
+    package_submitted netwatch
+  fi
+  # }}}
+  # {{{ audio_out
+  if has audio_out; then
+    "$DIR/audio_out.exe"
+    package_submitted audio_out
+  fi
+  # }}}
+  # {{{ fs_ops
+  if has fs_ops; then
+    "$DIR/fs_ops.exe"
+    package_submitted fs_ops
+  fi
+  # }}}
 }
 
-start tcp "$DIR/tcp.exe"
-start aio "$DIR/aio.exe"
+# {{{ tcp
+if has tcp; then
+  start_for tcp tcp "$DIR/tcp.exe"
+fi
+# }}}
+# {{{ aio
+if has aio; then
+  start_for aio aio "$DIR/aio.exe"
+fi
+# }}}
 start aio-pion aio_pion
-start udp-netwatch-audio_out-fs_ops short
+if [ "$short_needed" = 1 ]; then
+  start udp-netwatch-audio_out-fs_ops short
+fi
 finish "all but the last ports"
 
 # Round 3
 last_ports() {
   unset PION_SKIP_LAST_PORT
-  "$DIR/udp.exe" poller_last_port
-  "$DIR/tcp.exe" last_port
-  "$DIR/aio.exe" last_port
+  # {{{ udp
+  if has udp; then
+    "$DIR/udp.exe" poller_last_port
+    package_submitted udp
+  fi
+  # }}}
+  # {{{ tcp
+  if has tcp; then
+    "$DIR/tcp.exe" last_port
+    package_submitted tcp
+  fi
+  # }}}
+  # {{{ aio
+  if has aio; then
+    "$DIR/aio.exe" last_port
+    package_submitted aio
+  fi
+  # }}}
 }
 
-start last-ports last_ports
+if [ "$last_needed" = 1 ]; then
+  start last-ports last_ports
+fi
 finish "all done"

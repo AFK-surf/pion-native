@@ -1,0 +1,23 @@
+import "aio"
+
+fn hello(world : World) -> Result[Unit, aio::IoError] {
+  let io = aio::Io::open(world)?
+  let l = io.listen("127.0.0.1", 0)?
+  let client = io.connect("127.0.0.1", io.port(l)?)?
+  let server = io.accept(l)?
+  io.send(client, "hello".to_bytes())?
+  let buf = Bytes::new(64)
+  let n = io.recv(server, buf)?
+  io_println(world, buf.slice(0, n).to_string())
+  io.shutdown()
+}
+
+pub fn main(world : World) -> Int {
+  match hello(world) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, e.message())
+      1
+    }
+  }
+}

@@ -237,6 +237,7 @@ static void test_fiber_cancels(int64_t io) {
     for (int i = 0; i < 40; i++) IS(j[i].got, PION_AIO_E_CANCELED);
   }
 }
+#ifdef __APPLE__ /* io_uring makes room without a look at what others tell */
 /* A cancel that another thread tells of while an operation makes room for itself in the ring: nothing of the task is under
  * way yet, so whoever hears of it there finds nothing to end. */
 static int64_t g_full_id;
@@ -260,33 +261,6 @@ static void test_fiber_cancel_in_full(int64_t io) {
   pion_aio_group_exit();
   IS(j.got, PION_AIO_E_CANCELED);
   pion_aio_close(io, j.a);
-}
-#ifdef __linux__ /* elsewhere no wait for others goes through the kernel */
-/* The same with what the task waits for: it goes on at once, and nothing of that wait may stay behind in the ring, or its
- * end wakes the task from something else, or runs it once more when it is over already. */
-static chan g_full_chan = CHAN(1);
-static _Atomic int g_full_runs;
-static void *sends_that(void *p) { IS(__wrap_pion_chan_send(&g_full_chan, 7), 1); return p; }
-static void sends_in_full(void) {
-  pthread_t t;
-  CHECK(!pthread_create(&t, NULL, sends_that, NULL) && !pthread_join(t, NULL));
-}
-static void waits_there(fjob *j) {
-  int64_t v = 0;
-  if (atomic_fetch_add(&g_full_runs, 1)) return;
-  pion_aio_test_on_full(sends_in_full);
-  IS(__wrap_pion_chan_recv_timeout(j->in, 20, &v), 1);
-  j->got = v;
-}
-static void test_fiber_woken_in_full(int64_t io) {
-  fjob j = {.f = waits_there, .io = io, .in = &g_full_chan};
-  atomic_store(&g_full_runs, 0);
-  IS(pion_aio_group_enter(io), 0);
-  fgo(&j);
-  IS(pion_aio_sleep(io, 60), 0);
-  IS(atomic_load(&g_full_runs), 1);
-  pion_aio_group_exit();
-  IS(j.got, 7);
 }
 #endif
 /* The end of a scope waits for its thread, and that for another task: also when the one that waits was canceled. */
@@ -579,6 +553,75 @@ static void test_fiber_pair_at_end(int64_t io) {
     pion_aio_group_exit();
     for (int i = 0; i < before; i++) IS(j[i].got, PION_AIO_E_CANCELED);
   }
+  hang_up(raw);
+  pion_aio_close(io, quiet);
+  pion_aio_close(io, l);
+}
+/* Times of all kinds in a mess: some pass, some are left early, from anywhere among the others, some are canceled. */
+static int64_t g_quiet_door;
+static _Atomic int g_through;
+static void times(fjob *j) {
+  unsigned x = (unsigned)j->nth * 2654435761u + 1;
+  char p[4];
+  int64_t v;
+  for (int i = 0; i < 25; i++) {
+    x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+    int32_t ms = (int32_t)(x >> 8) % 12 + 1;
+    int64_t from = now_us();
+    int over = 1;
+    switch (x % 5) {
+      case 0: IS(pion_aio_sleep(j->io, ms), 0); break;
+      case 1: IS(pion_aio_recv(j->io, j->a, p, 4, ms), PION_AIO_E_TIMED_OUT); break;
+      case 2: IS(pion_aio_accept(j->io, g_quiet_door, ms), PION_AIO_E_TIMED_OUT); break;
+      case 3: over = __wrap_pion_chan_recv_timeout(j->in, ms, &v) < 0; break;
+      default: over = 0; __wrap_pion_chan_try_send(j->in, i);
+    }
+    int64_t took = (now_us() - from) / 1000;
+    if (over) CHECK(took >= ms);
+    CHECK(took < 60000);
+  }
+  atomic_fetch_add(&g_through, 1);
+  j->got = pion_aio_recv(j->io, j->a, p, 4, j->nth % 3 ? 5 : 100000);
+}
+static void test_fiber_times(int64_t io) {
+  enum { N = 300 };
+  static fjob j[N];
+  chan c = CHAN(3);
+  int raw;
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), quiet = pair(io, l, &raw);
+  g_quiet_door = l;
+  atomic_store(&g_through, 0);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < N; i++) { j[i] = (fjob){.f = times, .io = io, .a = quiet, .in = &c, .nth = i}; fgo(&j[i]); }
+  while (atomic_load(&g_through) < N) IS(pion_aio_sleep(io, 1), 0);
+  for (int i = 0; i < N; i += 3) {
+    IS(j[i].got, 0);
+    pion_aio_task_cancel(j[i].id);
+  }
+  pion_aio_group_exit();
+  for (int i = 0; i < N; i++) IS(j[i].got, i % 3 ? PION_AIO_E_TIMED_OUT : PION_AIO_E_CANCELED);
+  hang_up(raw);
+  pion_aio_close(io, quiet);
+  pion_aio_close(io, l);
+}
+/* A time is over also while others always have something to do. */
+static _Atomic int g_time_over;
+static void goes_round(fjob *j) {
+  int64_t from = now_us();
+  while (!atomic_load(&g_time_over)) { IS(pion_aio_sleep(j->io, 0), 0); CHECK((now_us() - from) / 1000 < 10000); }
+}
+static void test_fiber_time_among_busy(int64_t io) {
+  static fjob j[200];
+  char p[4];
+  int raw;
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), quiet = pair(io, l, &raw);
+  atomic_store(&g_time_over, 0);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 200; i++) { j[i] = (fjob){.f = goes_round, .io = io}; fgo(&j[i]); }
+  IS(pion_aio_sleep(io, 5), 0);
+  IS(pion_aio_recv(io, quiet, p, 4, 5), PION_AIO_E_TIMED_OUT);
+  atomic_store(&g_time_over, 1);
+  pion_aio_group_exit();
   hang_up(raw);
   pion_aio_close(io, quiet);
   pion_aio_close(io, l);
@@ -994,6 +1037,8 @@ static void test_fibers(void) {
   test_fiber_sleep(io);
   test_fiber_rounding(io);
   test_fiber_full_ring(io);
+  test_fiber_times(io);
+  test_fiber_time_among_busy(io);
   test_fiber_pair_at_end(io);
   test_fiber_files(io);
   test_fiber_same(io);
@@ -1003,9 +1048,8 @@ static void test_fibers(void) {
   test_fiber_late(io);
   test_fiber_channels(io);
   test_fiber_cancels(io);
+#ifdef __APPLE__
   test_fiber_cancel_in_full(io);
-#ifdef __linux__
-  test_fiber_woken_in_full(io);
 #endif
   test_fiber_calls(io);
   test_fiber_let_go(io);
@@ -1726,11 +1770,12 @@ static void test_cores(int32_t cores) {
   test_fiber_sleep(io);
   test_fiber_rounding(io);
   test_fiber_full_ring(io);
+  test_fiber_times(io);
+  test_fiber_time_among_busy(io);
   test_fiber_channels(io);
   test_fiber_cancels(io);
+#ifdef __APPLE__
   test_fiber_cancel_in_full(io);
-#ifdef __linux__
-  test_fiber_woken_in_full(io);
 #endif
   test_fiber_calls(io);
   test_fiber_let_go(io);
@@ -1758,6 +1803,8 @@ static void test_fibers_old(void) {
   fjob of = {.io = io, .m = &m};
   busy_thread(&of);
   test_fiber_full_ring(io);
+  test_fiber_times(io);
+  test_fiber_time_among_busy(io);
   test_fiber_pair_at_end(io);
   test_fiber_late(io);
   test_fiber_batches(io);

@@ -137,11 +137,12 @@ export async function smoke(web, dir, open) {
       return made.length === wanted.length && made.every((light, i) => Math.abs(light - wanted[i]) <= 4) ? [] : [`its pictures are ${made.join(' ')} light, not ${wanted.join(' ')}`];
     }));
 
-    // What is only cut is not made anew, but for a few pictures at the cuts.
+    // What is only cut or only partially touched (like a timed caption) is copied where unchanged,
+    // re-encoding only the touched span and bridge pictures.
     const byWhom = (name) => {
       const { decodedBy, encodedBy, copied, fellBack } = told[name];
       const how = copied ? 'copied' : `decoded by ${decodedBy}, encoded by ${encodedBy}`;
-      const isRight = !fellBack && (name === 'cut' ? copied : decodedBy === 'browser' && encodedBy === 'browser');
+      const isRight = !fellBack && ((name === 'cut' || name === 'captioned') ? copied : decodedBy === 'browser' && encodedBy === 'browser');
       return [how, isRight ? [] : [`${how}, fell back at ${fellBack}`]];
     };
     return [

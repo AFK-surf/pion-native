@@ -1,0 +1,63 @@
+///| Counterpart of zio-benchmarks' `sleep`: `--tasks` tasks that each sleep `--sleep-ms`, and wait for all of them.
+///| `--sleep-ms=0` only starts and ends tasks.
+
+import "aio"
+
+fn sleep_task(io : aio::Io, ms : Int64, ran : AtomicInt) -> Unit {
+  if ms > 0L && io.sleep(ms) is Err(_) {
+    return
+  }
+  let _ = ran.fetch_add(1)
+}
+
+fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
+  let tasks = arg(args, "--tasks", 10000)
+  let ms = arg(args, "--sleep-ms", 1).to_int64()
+  let io = aio::Io::open(world, backend=aio::Backend::Fibers, tasks~, cores=cores(args))?
+  let ran = AtomicInt::new(0)
+
+  let start = clock_monotonic_us()
+  io.group(fn(g) -> Result[Unit, aio::IoError] {
+    for _ in 0..<tasks {
+      let _ = io.concurrent(g, fn() { sleep_task(io, ms, ran) })?
+    }
+    Ok(())
+  })?
+  let took = clock_monotonic_us() - start
+
+  if ran.load() != tasks {
+    panic("only " + ran.load().to_string() + "/" + tasks.to_string() + " tasks completed")
+  }
+  io_println(world, "Duration: \{in_ms(took)} (\{tasks} tasks, sleep \{ms}ms)")
+  io.shutdown()
+}
+
+/// The value of `--name=N`, or `other`.
+fn arg(args : Array[String], name : String, other : Int) -> Int {
+  for a in args {
+    let kv = a.split("=")
+    if kv.length() == 2 && kv[0] == name {
+      return kv[1].to_int().unwrap_or(other)
+    }
+  }
+  other
+}
+
+fn in_ms(us : Int64) -> String {
+  (us / 1000L).to_string() + "." + (1000L + us % 1000L).to_string().slice(1, 4) + "ms"
+}
+
+/// `--st`: one core, `--mt`: all of them.
+fn cores(args : Array[String]) -> Int {
+  if args.contains("--mt") { 0 } else { 1 }
+}
+
+pub fn main(world : World) -> Int {
+  match run(world, args_get(world)) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "error: " + e.message())
+      1
+    }
+  }
+}

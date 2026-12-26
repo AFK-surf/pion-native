@@ -132,10 +132,10 @@ static __attribute__((noinline)) void own_sort(channel *c, sched *me) { /* with 
   }
 }
 #endif
-QUICK int enter(channel *c) { /* 1: without the lock. `leave_it` has to know */
+QUICK int enter_own(channel *c) {
 #ifdef __linux__
   sched *me = t_sched;
-  if (me && atomic_load_explicit(&c->whose, memory_order_relaxed) == (uintptr_t)me) {
+  if (__builtin_expect(me && atomic_load_explicit(&c->whose, memory_order_relaxed) == (uintptr_t)me, 1)) {
     gap(6);
     atomic_store_explicit(&c->inside, 1, memory_order_relaxed);
     atomic_signal_fence(memory_order_seq_cst); /* the other half is `membarrier` */
@@ -145,6 +145,14 @@ QUICK int enter(channel *c) { /* 1: without the lock. `leave_it` has to know */
     }
     atomic_store_explicit(&c->inside, 0, memory_order_release);
   }
+#else
+  (void)c;
+#endif
+  return 0;
+}
+QUICK int enter_locked(channel *c) {
+#ifdef __linux__
+  sched *me = t_sched;
   lock_take(&c->mu);
   uintptr_t w = atomic_load_explicit(&c->whose, memory_order_relaxed);
   if (w != EVERYBODY && (w || me)) own_sort(c, me);
@@ -152,6 +160,9 @@ QUICK int enter(channel *c) { /* 1: without the lock. `leave_it` has to know */
   lock_take(&c->mu);
 #endif
   return 0;
+}
+QUICK int enter(channel *c) {
+  return enter_own(c) || enter_locked(c);
 }
 QUICK void leave_it(channel *c, int own) {
   if (own) atomic_store_explicit(&c->inside, 0, memory_order_release);
@@ -172,14 +183,17 @@ static void grow(channel *c) {
   c->head = 0;
   c->room = room;
 }
+QUICK void put_here(channel *c, int64_t v) {
+  int64_t at = c->head + c->count;
+  if (at >= c->room) at -= c->room;
+  c->at[at] = v;
+  c->count++;
+}
 /* Its count goes up only here: a value that is not taken stays as it was. */
 QUICK void put_in(channel *c, int64_t v) {
   if (__builtin_expect(c->count == c->room, 0)) grow(c);
-  int64_t at = c->head + c->count;
-  if (at >= c->room) at -= c->room;
   if (c->objects && v) pion_rc_inc((void *)(uintptr_t)v);
-  c->at[at] = v;
-  c->count++;
+  put_here(c, v);
 }
 QUICK int64_t take_out(channel *c) {
   int64_t v = c->at[c->head];
@@ -422,23 +436,32 @@ static _Thread_local task *t_soft; /* that task, until the call right behind */
 #ifndef STRAIGHT
 #define STRAIGHT 128
 #endif
-static _Thread_local int32_t t_straight; /* so many calls of the task that called last, since it waited */
-static _Thread_local const fiber *t_straight_of;
 static task *soft_task(void) {
   task *t = t_soft;
   t_soft = NULL; /* others may run on this thread before the wait is over */
   return t;
 }
 QUICK int soft_over(task *t) { return atomic_load(&t->cancel) == 1 || atomic_load(&t->io->closing); }
-/* What `pion_aio_doze` answers for a task; 0: the caller is none, and has to look now and then. */
-static int64_t soft_begin(int64_t io) {
-  task *t = task_in(io);
-  if (!t || (!t_sched && !waits_linked())) return 0;
-  if (t_sched) {
-    if (t_straight_of != t_sched->cur) { t_straight_of = t_sched->cur; t_straight = 0; }
-    if (++t_straight >= STRAIGHT) { t_straight = 0; fiber_turn(); }
-  } else wake_fd_of(t); /* before the look: whoever cancels it behind that has to find something to wake it with */
+static __attribute__((noinline)) int64_t soft_other(int64_t io, task *t) {
+  if (!t || (!t_sched && !waits_linked())) {
+    int32_t r = pion_aio_check(io);
+    return r ? r : 50;
+  }
+  if (!t_sched) wake_fd_of(t);
+  else if (t->straight >= STRAIGHT) {
+    t->straight = 0;
+    fiber_turn();
+  }
   if (soft_over(t)) return take_cancel(t) ? CANCELED : CLOSED;
+  t_soft = t;
+  return INT64_MAX;
+}
+static int64_t soft_begin(int64_t io) {
+  task *t = t_task;
+  io_t *here;
+  if (__builtin_expect(!t || (here = t->io)->self != io, 0)) return soft_other(io, NULL);
+  if (__builtin_expect(!t_sched || ++t->straight >= STRAIGHT, 0)) return soft_other(io, t);
+  if (__builtin_expect(atomic_load(&t->cancel) == 1 || atomic_load(&here->closing), 0)) return soft_other(io, t);
   t_soft = t;
   return INT64_MAX;
 }
@@ -536,8 +559,10 @@ QUICK int32_t chan_waits(channel *c, waiter *w, int side, int64_t until, task *s
     if ((got = atomic_load_explicit(&w->got, memory_order_acquire)) != WAITING) break;
     gap(5);
     if (away && (until == FOREVER || soft)) fiber_wait(f, soft != NULL);
-    else if (f && soft) fiber_sleep(until);
-    else if (f && until == FOREVER) fiber_park(t_sched); /* not with `away` */
+    else if (f && until == FOREVER) {
+      if (soft) f->in_ring = ONLY_TIME;
+      fiber_park(t_sched);
+    }
     else if (f) {
       f->firm = 1; /* a cancel wakes nobody, as with a thread */
       fiber_sleep(until);
@@ -550,16 +575,16 @@ QUICK int32_t chan_waits(channel *c, waiter *w, int side, int64_t until, task *s
     gap(3);
     if ((got = atomic_load_explicit(&w->got, memory_order_acquire)) != WAITING) break;
     gap(9);
-    if (chan_vain(c, w, side, until, soft, &got)) return got;
+    if (chan_vain(c, w, side, until, soft, &got)) return soft ? got > 0 : got;
   }
   if (away) chan_woken_away(c, w, side);
   else chan_woken(c, w, side);
   return got;
 }
 static AWAY int32_t chan_wait_away(channel *c, waiter *w, int side, int64_t until, task *soft) { return chan_waits(c, w, side, until, soft, 1); }
-static int32_t chan_wait(channel *c, waiter *w, int side, int64_t until, task *soft) {
+QUICK int32_t chan_wait(channel *c, waiter *w, int side, int64_t until, task *soft) {
   gap(1);
-  t_straight = 0;
+  if (t_task) t_task->straight = 0;
   if (w->up) look_on(c, w);
   return w->f && w->f->as ? chan_wait_away(c, w, side, until, soft) : chan_waits(c, w, side, until, soft, 0);
 }
@@ -579,11 +604,11 @@ QUICK void waiter_new(waiter *w, int64_t v, task *soft) {
 
 /* ---- The calls ---- */
 enum { NOT_AT_ALL = 0 };
-static int32_t chan_send(channel *c, int64_t v, int64_t until, task *soft) {
+static int32_t chan_send(channel *c, int64_t v, int64_t until, task *soft, int own) {
   waiter w;
   bell b = {0};
   if (c->objects && v) pion_rc_freeze((void *)(uintptr_t)v);
-  b.own = enter(c);
+  b.own = own || (c->objects || until == NOT_AT_ALL ? enter(c) : enter_locked(c));
   int32_t r = c->closed ? 0 : c->count < c->most ? 1 : WAITING;
   waiter *one = c->first[RECV];
   if (r > 0 && one && !c->count && one->next == one && one->right == one) { /* two that take turns: as below, but shorter */
@@ -599,17 +624,17 @@ static int32_t chan_send(channel *c, int64_t v, int64_t until, task *soft) {
   if (r != WAITING || until == NOT_AT_ALL || (soft && soft_over(soft))) {
     unlock_and_ring(c, &b);
     if (r == WAITING && t_sched) fiber_turn(); /* it may be asked again and again */
-    return r;
+    return soft ? r > 0 : r;
   }
   waiter_new(&w, v, soft);
   queue(c, &w, SEND);
   leave_it(c, b.own);
   return chan_wait(c, &w, SEND, until, soft);
 }
-static int32_t chan_recv(channel *c, int64_t *out, int64_t until, task *soft) {
+static int32_t chan_recv(channel *c, int64_t *out, int64_t until, task *soft, int own) {
   waiter w;
   bell b = {0};
-  b.own = enter(c);
+  b.own = own || (until != FOREVER ? enter(c) : enter_locked(c));
   int32_t r = c->count ? 1 : c->closed ? 0 : WAITING;
   if (r > 0) {
     int64_t v = take_out(c);
@@ -621,7 +646,7 @@ static int32_t chan_recv(channel *c, int64_t *out, int64_t until, task *soft) {
   if (!r || until == NOT_AT_ALL || (soft && soft_over(soft))) {
     leave_it(c, b.own);
     if (r && t_sched) fiber_turn();
-    return r;
+    return soft ? r > 0 : r;
   }
   waiter_new(&w, 0, soft);
   queue(c, &w, RECV);
@@ -660,12 +685,33 @@ void *__wrap_pion_chan_new(int64_t most, int32_t objects) {
   pion_rc_freeze(c);
   return c;
 }
-int32_t __wrap_pion_chan_send(void *ch, int64_t v) { return chan_send(known(ch), v, FOREVER, soft_task()) > 0; }
-int32_t __wrap_pion_chan_try_send(void *ch, int64_t v) { return chan_send(known(ch), v, NOT_AT_ALL, NULL); }
-int32_t __wrap_pion_chan_recv(void *ch, int64_t *out) { return chan_recv(known(ch), out, FOREVER, soft_task()) > 0; }
+int32_t __wrap_pion_chan_send(void *ch, int64_t v) {
+  channel *c = known(ch);
+  int own = !c->objects && enter_own(c);
+  if (__builtin_expect(own && !c->closed && c->count < c->room && !c->first[RECV], 1)) {
+    t_soft = NULL;
+    put_here(c, v);
+    leave_it(c, 1);
+    return 1;
+  }
+  return chan_send(c, v, FOREVER, soft_task(), own);
+}
+int32_t __wrap_pion_chan_try_send(void *ch, int64_t v) { return chan_send(known(ch), v, NOT_AT_ALL, NULL, 0); }
+int32_t __wrap_pion_chan_recv(void *ch, int64_t *out) {
+  channel *c = known(ch);
+  int own = enter_own(c);
+  if (__builtin_expect(own && c->count && all_told(c, SEND), 1)) {
+    t_soft = NULL;
+    int64_t v = take_out(c);
+    leave_it(c, 1);
+    if (out) *out = v;
+    return 1;
+  }
+  return chan_recv(c, out, FOREVER, soft_task(), own);
+}
 int32_t __wrap_pion_chan_recv_timeout(void *ch, int64_t ms, int64_t *out) {
   int64_t until = ms <= 0 ? NOT_AT_ALL : now_ns() + (ms > INT64_MAX / 2000000 ? INT64_MAX / 2 : ms * 1000000);
-  return chan_recv(known(ch), out, until, NULL);
+  return chan_recv(known(ch), out, until, NULL, 0);
 }
 /* Takes what lies there and no more; those that wait to send then fill it again, as many as there is room for. */
 int32_t __wrap_pion_chan_try_drain(void *ch, void *into, int64_t max) {

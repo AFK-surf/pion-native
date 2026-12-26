@@ -3015,6 +3015,7 @@ static void test_cores(int32_t cores) {
   RUN(test_fiber_scope_shared(io));
   RUN(test_fiber_batches(io));
   RUN(test_soft(io));
+  RUN(test_chan_answers(io));
   RUN(test_cores_stacks(io));
   IS(g_held, 0);
   IS(pion_aio_test_owned(), 0);

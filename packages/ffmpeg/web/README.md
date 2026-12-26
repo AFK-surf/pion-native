@@ -438,8 +438,9 @@ change on the way, all of it is brought to those of the beginning.
 
 **Known limits**
 
-- A long silence in the sound of a file, where it has no packets at all, is made in memory as one piece: 30 minutes
-  take about 1 GB, 60 minutes about 2 GB, and more than that can end as `out-of-memory`.
+- A long silence in the sound of a file, where it has no packets at all, is made in memory as one piece, as long as it is
+  in the edit (at half the speed twice as long): 30 minutes take about 1 GB, 60 minutes about 2 GB, and more than that can
+  end as `out-of-memory`.
 - An edit in which every part fades (`fadeInUs`, `fadeOutUs`) fails with more than about 500 parts: each fade is a
   filter, and their number is bounded.
 

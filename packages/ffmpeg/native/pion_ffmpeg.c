@@ -5510,6 +5510,7 @@ typedef struct encoder {
     AVRational clock; // what the times here count in, `ctx->time_base` but for an encoder that gets numbers
     int64_t next_pts; // where a picture without a time goes, or the next samples
     int is_fed;       // it got a picture, or samples
+    int is_sw_said;   // `says_software`, for the transcoder
 
     // Of pictures.
     int64_t shown;     // how long one of the configured rate is
@@ -5977,6 +5978,51 @@ static int is_list_wrong(const AVCodecContext *c, const AVCodec *codec, AVDictio
     return rc >= 0;
 }
 
+// Sizes that an encoder does not refuse itself. SVT-AV1 4 has 3 bytes for 8 pixels to write the header of a picture into,
+// and does not look: it writes on behind. Those before take nothing below 64 x 64. OpenH264 fails with the first picture.
+static int32_t check_size(const AVCodec *codec, int width, int height) {
+    if (is_svt(codec) && (int64_t)width * height < 64 * 64) {
+        return why_says(PION_FFMPEG_E_BAD_ARG, "libsvtav1 takes no fewer pixels than 64x64 has, and these pictures are %dx%d. Make them larger",
+                        width, height);
+    }
+    if (strcmp(codec->name, "libopenh264") == 0 && (width < 16 || height < 16)) {
+        return why_says(PION_FFMPEG_E_BAD_ARG, "libopenh264 takes nothing below 16x16, and these pictures are %dx%d. Make them larger%s", width,
+                        height, PION_FFMPEG_OR_X264);
+    }
+    return 0;
+}
+
+// Why an encoder did not open. OpenH264 and Windows' own leave out what to do about pictures of a size they do not take, if
+// they say anything of it, and Apple's software says a number when it is asked for a quality. `in_software`: `require_sw`.
+static int32_t refused(const AVCodecContext *c, const AVCodec *codec, int rc, int in_software) {
+    const char *av1 = avcodec_find_encoder_by_name("libsvtav1") != NULL ? ", such as libsvtav1" : "";
+    int is_large = (int64_t)FFALIGN(c->width, 16) * FFALIGN(c->height, 16) > 4096 * 2304; // H.264 counts in blocks
+    if (strcmp(codec->name, "libopenh264") == 0 && is_large) {
+        return why_says(PION_FFMPEG_E_BAD_ARG, "libopenh264 takes at most as many pixels as 4096x2304 has, and these pictures are %dx%d. Make "
+                        "them smaller, or name another encoder%s%s", c->width, c->height, av1, PION_FFMPEG_OR_X264);
+    }
+    if (strcmp(codec->name, "h264_mf") == 0 && strstr(t_why.text, "output type") != NULL) { // what it says to a size
+        if (c->width <= 32 || c->height <= 32) {
+            return why_says(PION_FFMPEG_E_BAD_ARG, "h264_mf, the encoder of Windows, takes nothing of 32 pixels or fewer either way, and these "
+                            "pictures are %dx%d. Make them larger%s", c->width, c->height,
+                            avcodec_find_encoder_by_name("libopenh264") != NULL ? ", or name libopenh264" : "");
+        }
+        if (is_large || c->width > 4096 || c->height > 4096) {
+            return why_says(PION_FFMPEG_E_BAD_ARG, "h264_mf, the encoder of Windows, takes at most 8192x4320, an older Windows less, and these "
+                            "pictures are %dx%d. Make them smaller, or name another encoder%s%s", c->width, c->height, av1, PION_FFMPEG_OR_X264);
+        }
+    }
+    int is_apple = strcmp(codec->name, "h264_videotoolbox") == 0 || strcmp(codec->name, "hevc_videotoolbox") == 0;
+    int by_quality = (c->flags & AV_CODEC_FLAG_QSCALE) != 0 || c->global_quality > 0;
+    if (is_apple && by_quality && strstr(t_why.text, "-12900") != NULL) {
+        return in_software ? why_says(PION_FFMPEG_E_BAD_ARG, "Apple's software, which require_sw asks for, knows no quality: say a bit_rate instead")
+                           : why_says(PION_FFMPEG_E_BAD_ARG, "this Mac has no chip that encodes %s of %dx%d, and Apple's software, which does it, "
+                                      "knows no quality: say a bit_rate instead", codec->id == AV_CODEC_ID_HEVC ? "HEVC" : "H.264", c->width,
+                                      c->height);
+    }
+    return status_of(rc);
+}
+
 // `more` goes over the caller's `options`, but in x265's list of its own, where it goes behind.
 static int32_t open_context(AVCodecContext *c, const AVCodec *codec, const char *options, const AVDictionary *more) {
     AVDictionary *dict = NULL;
@@ -5999,13 +6045,15 @@ static int32_t open_context(AVCodecContext *c, const AVCodec *codec, const char 
         st = st == 0 && rc < 0 ? status_of(rc) : st;
     }
     if (st == 0) {
+        int64_t in_software = 0; // read here: an encoder that did not open has lost its options
+        (void)av_opt_get_int(c->priv_data, "require_sw", 0, &in_software);
         int rc = WHY(avcodec_open2(c, codec, &dict));
         if (rc >= 0 && av_dict_count(dict) != 0) {
             st = unknown_option(codec->name, dict);
         } else if (rc == AVERROR_OPTION_NOT_FOUND || (rc == AVERROR(EINVAL) && is_svt(codec) && is_list_wrong(c, codec, &all))) {
             st = why_is(PION_FFMPEG_E_BAD_OPTION);
         } else if (rc < 0) {
-            st = status_of(rc);
+            st = refused(c, codec, rc, in_software != 0);
         }
     }
     av_dict_free(&all);
@@ -6420,6 +6468,66 @@ static int is_quality_said(const AVCodec *codec, const AVCodecContext *c, const 
     return 0;
 }
 
+// What says who encodes on a Mac, the chip or Apple's software.
+static const char *const SOFTWARE[] = {"allow_sw", "require_sw"};
+enum { SOFTWARE_WORDS = sizeof(SOFTWARE) / sizeof(SOFTWARE[0]) };
+
+// Whether the caller says so. It is set right away, since `or_in_software` and `refused` go by it.
+static int says_software(AVCodecContext *c, const AVDictionary *said) {
+    int n = 0;
+    for (int i = 0; i < SOFTWARE_WORDS; i++) {
+        const AVDictionaryEntry *one = av_dict_get(said, SOFTWARE[i], NULL, 0);
+        if (one != NULL) {
+            (void)av_opt_set(c->priv_data, SOFTWARE[i], one->value, 0); // a wrong one is refused when the encoder opens
+            n++;
+        }
+    }
+    return n > 0;
+}
+
+// The chip of a Mac takes H.264 of at most 4096 pixels either way, and a virtual machine may have none. Apple's software
+// does the rest, but FFmpeg asks it only when told to, and it knows no quality, only a rate. So an encoder of that size is
+// opened to see (6 ms). `is_usual`: it is `set_usual_rate` that said how good. `is_said`: `says_software`, and then only a
+// quality of ours has to go. That is all for HEVC: there Apple's software makes 10 bits of `yuv420p`, a little brighter.
+static void or_in_software(AVCodecContext *c, const AVCodec *codec, int is_usual, int is_said) {
+#if defined(__APPLE__) && TARGET_OS_OSX
+    int by_quality = is_usual && (c->flags & AV_CODEC_FLAG_QSCALE) != 0;
+    int is_asked = is_said ? by_quality : strcmp(codec->name, "h264_videotoolbox") == 0;
+    AVCodecContext *t = is_asked ? avcodec_alloc_context3(codec) : NULL;
+    if (t == NULL) {
+        return;
+    }
+    t->width = c->width;
+    t->height = c->height;
+    t->pix_fmt = c->pix_fmt;
+    t->time_base = (AVRational){1, 25};
+    t->log_level_offset = AV_LOG_MAX_OFFSET; // that it failed is no news
+    for (int i = 0; i < SOFTWARE_WORDS; i++) {
+        int64_t value = 0;
+        (void)av_opt_get_int(c->priv_data, SOFTWARE[i], 0, &value);
+        (void)av_opt_set_int(t->priv_data, SOFTWARE[i], value, 0);
+    }
+    if (by_quality) {
+        t->flags |= AV_CODEC_FLAG_QSCALE;
+        t->global_quality = c->global_quality;
+    }
+    int is_there = avcodec_open2(t, codec, NULL) >= 0;
+    avcodec_free_context(&t);
+    if (is_there) {
+        return;
+    }
+    if (!is_said) {
+        (void)av_opt_set_int(c->priv_data, "allow_sw", 1, 0);
+    }
+    if (by_quality) {
+        c->flags &= ~AV_CODEC_FLAG_QSCALE;
+        c->global_quality = 0;
+    }
+#else
+    (void)c, (void)codec, (void)is_usual, (void)is_said;
+#endif
+}
+
 // `stats`: the file of the statistics, with two passes.
 static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, const char *pixel_format,
                           const char *options, const char *stats) {
@@ -6462,10 +6570,9 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
         (c->height & ((1 << desc->log2_chroma_h) - 1)) != 0) {
         return PION_FFMPEG_E_BAD_ARG; // 4:2:0 has no odd sizes
     }
-    if (is_svt(codec) && (int64_t)c->width * c->height < 64 * 64) {
-        // SVT-AV1 4 takes them, but has 3 bytes for 8 pixels to write the header of a picture into, and does not look:
-        // it writes on behind. Those before take nothing below 64 x 64.
-        return PION_FFMPEG_E_BAD_ARG;
+    st = check_size(codec, c->width, c->height);
+    if (st != 0) {
+        return st;
     }
     c->framerate = (AVRational){(int)cfg[PION_FFMPEG_WCFG_FPS_NUM], (int)cfg[PION_FFMPEG_WCFG_FPS_DEN]};
     c->time_base = av_inv_q(c->framerate);
@@ -6487,28 +6594,23 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     }
     c->sample_aspect_ratio = (AVRational){1, 1};
     c->thread_count = (int)cfg[PION_FFMPEG_WCFG_THREADS];
+    AVDictionary *said = NULL;
+    st = parse_options(options, &said);
+    if (st != 0) {
+        av_dict_free(&said);
+        return st;
+    }
+    int is_usual = cfg[PION_FFMPEG_WCFG_VBITRATE] <= 0 && is_blind(codec) && !is_quality_said(codec, c, said);
     if (cfg[PION_FFMPEG_WCFG_VBITRATE] > 0) {
         c->bit_rate = cfg[PION_FFMPEG_WCFG_VBITRATE];
-    } else if (is_blind(codec)) {
-        AVDictionary *said = NULL;
-        st = parse_options(options, &said);
-        if (st == 0 && !is_quality_said(codec, c, said)) {
-            set_usual_rate(c, codec, c->width, c->height, c->framerate);
-        }
-        av_dict_free(&said);
-        if (st != 0) {
-            return st;
-        }
+    } else if (is_usual) {
+        set_usual_rate(c, codec, c->width, c->height, c->framerate);
     }
     if (strcmp(codec->name, "libopenh264") == 0) {
-        AVDictionary *said = NULL;
-        st = parse_options(options, &said);
         set_openh264(c, said);
-        av_dict_free(&said);
-        if (st != 0) {
-            return st;
-        }
     }
+    or_in_software(c, codec, is_usual, says_software(c, said));
+    av_dict_free(&said);
     int full = 0;
     enum AVPixelFormat plain = plain_format(format, &full);
     enum AVColorSpace matrix = matrix_or_default(AVCOL_SPC_UNSPECIFIED, c->height);

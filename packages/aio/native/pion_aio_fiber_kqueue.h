@@ -129,8 +129,11 @@ static void sched_ask(sched *s, int64_t wait) {
     }
     int32_t all = r->nchanges;
     r->nchanges = 0;
-    for (int32_t i = 0; i < all; i++)
-      if (kevent(r->fd, &r->changes[i], 1, NULL, 0, NULL) < 0 && errno != EINTR) fd_told(r, &r->changes[i], -errno);
+    for (int32_t i = 0; i < all; i++) {
+      int k;
+      while ((k = kevent(r->fd, &r->changes[i], 1, NULL, 0, NULL)) < 0 && errno == EINTR) {}
+      if (k < 0) fd_told(r, &r->changes[i], -errno);
+    }
   }
   s->owed = 2 * TURN;
   for (int i = 0; i < n; i++) {
@@ -173,8 +176,10 @@ static int32_t fiber_poll(int fd, short events, int bell, int64_t deadline) {
 /* ---- Files ----
  * What goes through the system's memory is done at once: a thread for each small read would be several times its work.
  * Nothing says beforehand whether one has to wait for the disk. So after one that took long the next ones are watched, and
- * once one of those was not busy but waited, all go to the threads for a hundred times as long: this one stands still for
- * some hundredth of the time. */
+ * once one of those waited, all go to the threads for a hundred times as long: this one stands still for some hundredth of
+ * the time. To wait is to have used hardly any of that time: a call that worked for long and lost its turn meanwhile did not.
+ * One that lost its turn just as it began looks the same as one that waited, since macOS does not count for a thread how
+ * often it slept. That costs a busy machine some calls through the threads, and nothing else. */
 #define READ_LONG 50000 /* ns: a small one from memory takes a tenth of that, one from the disk more */
 static int64_t busy_ns(void) {
   struct timespec t;
@@ -188,10 +193,10 @@ static int file_at_once(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t 
   int64_t busy = t < w->write_watch ? busy_ns() : -1;
   *n = file_now(kind, s, p, len, at);
   if (SLOW_WRITE() > 0) usleep((useconds_t)SLOW_WRITE() * 1000);
-  while (SLOW_WRITE() < 0 && now_ns() - t < 2 * WRITE_LONG) {}
+  if (SLOW_WRITE() < 0) for (int64_t b = busy_ns(); busy_ns() - b < 2 * WRITE_LONG;) {}
   int64_t now = now_ns(), took = now - t;
   if (took > most) {
-    if (busy >= 0 && took - (busy_ns() - busy) > most / 2) w->write_rest = now + 100 * took;
+    if (busy >= 0 && busy_ns() - busy < most / 2) w->write_rest = now + 100 * took;
     w->write_watch = now + 200 * took;
   }
   return 1;

@@ -2208,7 +2208,8 @@ test "large pictures: H.264 of 5120x2880 is made, or the error says what to do" 
     Err(e) => {
       let said = e.message()
       expect(e == FfmpegError::BadArg && said.contains("4096x2304") && said.contains("5120x2880"), "how large: " + said)
-      expect(said.contains("prebuilt = \"none\"") && said.contains("libsvtav1") == has_encoder("libsvtav1"), "what else: " + said)
+      expect(said.contains("prebuilt = \"gpl\"") && said.contains("under the GPL"), "what else: " + said)
+      expect(said.contains("libsvtav1") == has_encoder("libsvtav1"), "or AV1: " + said)
       expect_err(probe(path), FfmpegError::NotFound, "and no file")
     }
   }

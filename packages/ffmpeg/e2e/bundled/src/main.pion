@@ -1,5 +1,6 @@
 // A program that brings its own FFmpeg: writes an MP4 into the working directory, transcodes it with
-// what the bundled build has, and reads the copy back. Panics unless the libraries in use are the LGPL ones.
+// what the bundled build has, and reads the copy back. Panics unless the libraries in use have the licence that
+// PION_FFMPEG_TEST_LICENSE names, or the LGPL when it names none: those of the system are GPL as a rule.
 import "ffmpeg"
 
 let W : Int = 320
@@ -69,10 +70,10 @@ fn transcode(from : String, to : String, video : String, audio : String) -> Unit
 
 pub fn main(world : World) -> Unit {
   let license = ffmpeg::license()
-  if license != "LGPL version 2.1 or later" {
+  if license != env_get(world, "PION_FFMPEG_TEST_LICENSE").unwrap_or("LGPL version 2.1 or later") {
     panic("not the bundled FFmpeg: " + license)
   }
-  let video = first_encoder(["h264_videotoolbox", "h264_mf", "h264_mediacodec", "libvpx-vp9", "mpeg2video"])
+  let video = first_encoder(["libx264", "h264_videotoolbox", "h264_mf", "h264_mediacodec", "libvpx-vp9", "mpeg2video"])
   let audio = first_encoder(["libopus", "flac"])
   make("in.mp4")
   transcode("in.mp4", "out.mkv", video, audio)

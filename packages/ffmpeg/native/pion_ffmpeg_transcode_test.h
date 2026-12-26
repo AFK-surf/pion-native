@@ -453,7 +453,7 @@ static void is_sized(const char *path, int w, int h) {
 static void test_large_h264(void) {
 #if defined(PION_FFMPEG_BUILD)
     char to[512], why[512];
-    int by_mf = 0;
+    int by_mf = 0, by_x264 = avcodec_find_encoder_by_name("libx264") != NULL;
     at(to, "large.mp4");
 #if defined(_WIN32)
     by_mf = sized_h264(to, 1, "h264_mf", "", 640, 480, why) == 0; // where there is none OpenH264 does it
@@ -487,22 +487,25 @@ static void test_large_h264(void) {
         CHECK(strstr(why, "no chip") == NULL && strstr(why, "require_sw") != NULL && strstr(why, "bit_rate") != NULL);
 #endif
 #else
+        // x264 takes every size, and where it is there it is the usual one: then the others are asked by their names.
+        const char *has_limit = !by_x264 ? "" : by_mf ? "h264_mf" : "libopenh264";
         int w = by_mf ? 8194 : 5120, h = by_mf ? 4320 : 2880;
-        if (by_mf) {
+        if (by_mf || by_x264) {
             EQ(sized_h264(to, by_writer, "", "", 5120, 2880, why), 0);
             is_sized(to, 5120, 2880);
         }
-        EQ(sized_h264(to, by_writer, "", "", w, h, why), PION_FFMPEG_E_BAD_ARG);
+        EQ(sized_h264(to, by_writer, has_limit, "", w, h, why), PION_FFMPEG_E_BAD_ARG);
         printf("%dx%d: %s\n", w, h, why);
         CHECK(strstr(why, by_mf ? "8192x4320" : "4096x2304") != NULL && strstr(why, by_mf ? "8194x4320" : "5120x2880") != NULL);
-        CHECK(strstr(why, "prebuilt = \"none\"") != NULL);
+        CHECK(strstr(why, by_x264 ? "name libx264" : "prebuilt = \"gpl\"") != NULL);
         CHECK((strstr(why, "libsvtav1") != NULL) == (avcodec_find_encoder_by_name("libsvtav1") != NULL));
         CHECK(access(to, F_OK) != 0);
 #endif
         static const int SMALL[][2] = {{64, 64}, {48, 32}, {16, 16}, {8, 8}, {64, 14}};
         for (size_t i = 0; i < sizeof(SMALL) / sizeof(SMALL[0]); i++) {
             int32_t st = sized_h264(to, by_writer, "", "", SMALL[i][0], SMALL[i][1], why);
-            if (by_mf && SMALL[i][1] <= 32) {
+            CHECK(!by_x264 || st == 0);
+            if (by_mf && !by_x264 && SMALL[i][1] <= 32) {
                 EQ(st, PION_FFMPEG_E_BAD_ARG);
                 CHECK(strstr(why, "32 pixels") != NULL && strstr(why, "name libopenh264") != NULL);
                 st = sized_h264(to, by_writer, "libopenh264", "", SMALL[i][0], SMALL[i][1], why);

@@ -57,6 +57,8 @@ jobs:
           sh packages/whisper/engine/fetch.sh test voice
           wait $!
           ls -l whisper-libs/lib voice
+          # pion.toml looks for the engine beside itself.
+          for e in hear docs; do cp -R whisper-libs "packages/whisper/e2e/$e/"; done
 
       - name: Start the C tests
         run: |
@@ -64,8 +66,8 @@ jobs:
           N=packages/whisper/native
           CC="cc -Wl,-rpath,$PWD/whisper-libs/lib"
           if [ "$TARGET" = windows-x86_64 ]; then
-            CC="/c/msys64/ucrt64/bin/gcc -static"
-            export PATH="/c/msys64/ucrt64/bin:$PATH"
+            export PATH="/c/msys64/ucrt64/bin:/c/msys64/mingw64/bin:$PATH"
+            CC="gcc -static"
           fi
           CC="$CC -std=c11 -O2 -Wall -Wextra -Werror"
           $CC -DPION_WHISPER_TESTING "$N/pion_whisper.c" "$N/pion_whisper_fake.c" "$N/pion_whisper_test.c" -lpthread -o fake &
@@ -113,7 +115,7 @@ jobs:
         if: matrix.pion
         run: |
           set -euo pipefail
-          export PATH="/c/msys64/ucrt64/bin:$PATH"
+          [ "$TARGET" != windows-x86_64 ] || export PATH="/c/msys64/ucrt64/bin:/c/msys64/mingw64/bin:$PATH"
           PIONC="${PIONC:-pionc}"
           mkdir -p app
           "$PIONC" build -o app/hear packages/whisper/e2e/hear

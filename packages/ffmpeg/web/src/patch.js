@@ -173,7 +173,7 @@ export async function planPatch(ff, given, baseRefusal = null) {
     const stream = src.info.video === null ? null : src.info.streams[src.info.video];
     if (stream === null) return no('codec');
     if (stream.hdr) return no('hdr');
-    if (stream.rotation !== 0) return no('rotated');
+    if (stream.rotation !== 0 || stream.mirrored) return no('rotated'); // (what is laid on would be turned with it)
     if ((stream.codec !== 'h264' && stream.codec !== 'hevc') || stream.pixelFormat !== 'yuv420p') return no('codec');
     if (stream.fullRange) return no('changed');
     if (colorSpaceOf(stream) === undefined) return no('changed');
@@ -299,13 +299,11 @@ export async function planPatch(ff, given, baseRefusal = null) {
     }
     if (dirtySpans.length === 0) return baseRefusal ?? no('changed');
 
-    const maxBitRate = Math.max(
-      ...used.map((src) => {
-        const st = src.info.streams[src.info.video];
-        return st.bitRate > 0 ? st.bitRate : (src.blob.size * 8e6) / src.info.durationUs;
-      }),
-      videoBitRate(size, true),
-    );
+    const sourceBitRate = Math.max(...used.map((src) => {
+      const st = src.info.streams[src.info.video];
+      return st.bitRate > 0 ? st.bitRate : (src.blob.size * 8e6) / src.info.durationUs;
+    }));
+    const maxBitRate = Math.max(sourceBitRate, videoBitRate(size, true));
     const enc = await bridgeEncoderFor(s0, used[0].config, {
       fps: rate0.fpsNum / rate0.fpsDen,
       bitRate: maxBitRate,
@@ -360,7 +358,8 @@ export async function planPatch(ff, given, baseRefusal = null) {
       videoBytes += vb;
     }
     if (indexed) {
-      videoBytes += Math.round(((picked.bitrate ?? maxBitRate) * encodedUs) / 8e6);
+      // (the encoder may take far more than a film of few bits needs, and does not: this is the most that it was seen to take)
+      videoBytes += Math.round((Math.min(picked.bitrate ?? maxBitRate, 2 * sourceBitRate + videoBitRate(size, true) / 4) * encodedUs) / 8e6);
       if (copySound === 'copy') {
         for (const run of runs) {
           const key = joined ? run.file : undefined;

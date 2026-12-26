@@ -481,7 +481,7 @@ export async function planCopy(ff, given) {
       const f = smartFraming(s.codec, used[i].config?.description);
       const t = used[i].config?.transfer ?? 2;
       if (s.codec !== s0.codec || s.pixelFormat !== 'yuv420p' || s.fullRange || f !== f0) return noCopy('changed');
-      if (s.width !== s0.width || s.height !== s0.height || s.rotation !== s0.rotation || !sameSar(s, s0)) return noCopy('changed');
+      if (s.width !== s0.width || s.height !== s0.height || s.rotation !== s0.rotation || s.mirrored !== s0.mirrored || !sameSar(s, s0)) return noCopy('changed');
       if (s.matrix !== s0.matrix || s.primaries !== s0.primaries || t !== t0) return noCopy('changed');
     }
   }

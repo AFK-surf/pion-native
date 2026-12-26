@@ -252,10 +252,12 @@ class Reader {
     };
     for (let i = 0; i < count; i++) {
       ff.check(c._pion_ffmpeg_reader_stream(handle, i, ff.cells, names, names + NAME_CAP));
+      const mirrored = ff.cell(15) === 1; // left and right changed first, then turned by `rotation`
       out.streams.push({
         index: i, kind: KINDS[ff.cell(0)] ?? 'other', codec: ff.text(names), pixelFormat: ff.text(names + NAME_CAP),
         width: ff.cell(1), height: ff.cell(2), fpsNum: ff.cell(3), fpsDen: ff.cell(4), sarNum: ff.cell(5), sarDen: ff.cell(6),
-        rotation: ff.cell(7), sampleRate: ff.cell(8), channels: ff.cell(9), durationUs: ff.known(10), bitRate: ff.cell(11),
+        // Nothing here mirrors a picture: what is left out changes which way round it has to be turned to be upright.
+        rotation: mirrored ? (360 - ff.cell(7)) % 360 : ff.cell(7), mirrored, sampleRate: ff.cell(8), channels: ff.cell(9), durationUs: ff.known(10), bitRate: ff.cell(11),
         attachedPicture: ff.cell(12) === 1, isDefault: ff.cell(13) === 1,
       });
     }

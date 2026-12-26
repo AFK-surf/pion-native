@@ -7,8 +7,9 @@
  * first two for itself (`pion_aio_move.h`). A scheduler is its thread's, and needs no lock. What waits hands an entry
  * to the thread's ring and goes on with another task; the ring is asked when none can go on. The ring is io_uring
  * (`pion_aio_fiber_uring.h`), or what `pion_aio_fiber_kqueue.h` makes of a kqueue on macOS and `pion_aio_fiber_afd.h` of a
- * completion port on Windows. `pion_aio_waits.h` does the same for what Pion itself waits with. C code that sleeps holds up
- * the whole thread, and `stall_watch` says so. */
+ * completion port on Windows. A thread that Linux gives none has an epoll set in its place (`pion_aio_fiber_epoll.h`).
+ * `pion_aio_waits.h` does the same for what Pion itself waits with. C code that sleeps holds up the whole thread, and
+ * `stall_watch` says so. */
 #ifndef _WIN32
 #include <signal.h>
 #include <sys/mman.h>
@@ -36,13 +37,11 @@ typedef struct {
   int64_t until;                /* 0: it is not among the thread's `timers` */
   fiber *child, *beside, *over;
 } limit;
+#ifndef _WIN32
+#include "pion_aio_fiber_fds.h"
+#endif
 #ifdef __APPLE__
 /* What a task waits for in a kqueue: a descriptor, a second one that says that it is over. */
-typedef struct on_fd {
-  struct on_fd *next, *prev;
-  fiber *f;
-  int fd, side; /* side: 0 to read, 1 to write, -1 not in use */
-} on_fd;
 typedef struct {
   on_fd fds[2];
 } waits_for;
@@ -50,7 +49,7 @@ typedef struct {
   int fd; /* the kqueue, which is also what wakes the thread */
   int32_t broken, nchanges, nfds;
   struct kevent changes[256];
-  on_fd *(*fds)[2]; /* by descriptor, who waits to read and to write, the last one: its `next` is the first */
+  on_fd *(*fds)[2]; /* by descriptor, who waits to read and to write, the last one */
 } ring;
 #elif defined(_WIN32)
 typedef asked *waits_for; /* the question that the system has about it */
@@ -65,6 +64,19 @@ typedef struct {
   int64_t goes_at;            /* when it does, 0: it is not set */
   int32_t coarse;             /* it was tried: with no `timer` there is none here */
 } ring;
+#else
+/* See `pion_aio_fiber_epoll.h`. */
+typedef struct in_set {
+  uint64_t of; /* the handle whose descriptor is in the set, times `IN_VAIN`, and how many events in a row found nobody; 0: none is */
+  on_fd *last; /* who waits for it here, the last one; NULL: nobody */
+} in_set;
+typedef struct {
+  int fd;
+  int32_t waits;          /* so many wait for a descriptor */
+  int32_t tried;          /* since it was asked last a task was about to receive or send */
+  int64_t asked;          /* when; 0: the next look asks in any case */
+  in_set *places[CHUNKS]; /* by the slot of the handle, as `watch_of` of a batch */
+} epoll_set;
 #endif
 /* What a task runs on. It gets one when it begins and leaves it when it is over, so tasks that wait to begin need none, and
  * those that never wait have one after the other the same. This lies at its upper end. */
@@ -88,7 +100,10 @@ struct fiber {
 #ifdef PION_AIO_TESTING
   int lone;
 #endif
-  fiber *next;    /* ready ones or idle ones */
+  union {
+    fiber *next;  /* ready ones or idle ones */
+    struct on_fd *wait; /* while `in_ring` is IN_SET: on its stack */
+  };
   /* Up to `own` lies what is written for each task that is started, so that as little as possible has to come from the core of
    * the thread that started it. */
   int8_t asked;   /* what it waits for is new: a question of a client, or its next turn */
@@ -116,7 +131,7 @@ struct fiber {
   struct own *own;
   fiber *posted;  /* woken by another thread */
   fiber *before, *behind; /* `here`: those that run a task on this thread, once `waited` */
-  int32_t res, in_ring; /* in_ring: 1 the kernel tells when it goes on, ONLY_TIME it waits for `lim` alone */
+  int32_t res, in_ring; /* in_ring: 1 the kernel tells when it goes on, ONLY_TIME it waits for `lim` alone, IN_SET it is in the list of an `in_set` */
   limit lim;
   int32_t roams, moves; /* what it waits for lets it move: 1, only the kernel ends the wait, 2, only another task; it is on its way to another thread */
   _Atomic int32_t loose; /* with 2: its stack is at rest, so whoever wakes it may take it along, see `fiber_along` */
@@ -167,7 +182,7 @@ struct sched {
   int32_t nled;                 /* so many went in front since one had its turn from the queue */
   uint64_t fp;                  /* the controls that the current task must put back */
   int64_t write_rest, write_watch; /* no write is done at once before the first, see `file_at_once` */
-  int32_t far;                  /* the kernel tells of more at once than a turn has room for */
+  int32_t far;                  /* the kernel tells of more at once than a turn has room for, or there is no ring: a task does itself what it waited for */
   _Atomic(fiber *) posted;
   _Atomic int32_t posting;      /* threads that still use this one's `wake_fd` for that */
   _Atomic int32_t told;         /* another thread canceled something here */
@@ -235,7 +250,15 @@ struct sched {
     _Atomic int32_t used;       /* of its time, in 1/1024 */
   } lap;
   saved_tasks saved;
+#ifdef __linux__
+  epoll_set set;                /* RINGLESS */
+#endif
 };
+#ifdef __linux__
+#define RINGLESS(s) ((s)->r.fd < 0) /* it has an epoll set */
+#else
+#define RINGLESS(s) 0
+#endif
 static saved_tasks *g_saved; /* under the table's lock */
 static void slots_back(saved_tasks *a, int n) {
   for (int i = 0; i < n; i++) {
@@ -315,6 +338,7 @@ static uint64_t own_get(struct fiber *f, uint32_t *of, uint64_t (*init)(void), i
 #define STARVED 10000000     /* ns until a task tries again to get a stack */
 #define ONLY_TIME 2
 #define FIRST 2
+#define IN_SET 3
 #define UD_BELL 1 /* 0: nobody asks; else the fiber */
 
 /* The compiler keeps what it still needs on the stack, since every register is told to be lost. GCC would else look into
@@ -407,7 +431,9 @@ static void fp_set(uint64_t v) {
   __asm__ volatile("ldmxcsr %0\n\tfldcw %1" : : "m"(sse), "m"(x87));
 #endif
 }
+static atomic_flag g_fp_said = ATOMIC_FLAG_INIT;
 #ifdef PION_AIO_TESTING
+void pion_aio_test_fp_unsaid(void) { atomic_flag_clear(&g_fp_said); }
 extern _Thread_local FILE *pion_aio_test_fp_log;
 #define FP_LOG (pion_aio_test_fp_log ? pion_aio_test_fp_log : stderr)
 #else
@@ -416,8 +442,7 @@ extern _Thread_local FILE *pion_aio_test_fp_log;
 static void fp_check(const sched *s) {
   if (fp_now() == s->fp) return;
   fp_set(s->fp);
-  static atomic_flag said = ATOMIC_FLAG_INIT;
-  if (!atomic_flag_test_and_set(&said))
+  if (!atomic_flag_test_and_set(&g_fp_said))
     fputs("aio: a task changed the floating-point controls of its thread. Restore them before calling aio, waiting or returning.\n", FP_LOG);
 }
 #include "pion_aio_fiber_turns.h"
@@ -955,14 +980,26 @@ int32_t pion_aio_test_at_once(int32_t slow, int32_t waited) {
 #define OWN_ERRNO errno
 #endif
 #include "pion_aio_fiber_timers.h"
+/* As `pread`, `pwrite` and `fsync` answer, or -errno: on one of the threads of the `Io`. */
+static int32_t file_elsewhere(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at);
+#ifndef _WIN32
+/* Can be read once something came for the batch: its ring, epoll set or kqueue. */
+static int batch_fd(const batch *b) {
+#ifdef __linux__
+  if (on_ring(b->io)) return b->r.fd;
+#endif
+  return b->ep;
+}
+#endif
 /* What each of the three rings has: `ring_ask`, `op_cancel`, `fiber_sleep` until a time, `fiber_poll` until something can be
- * read or written (0 or an error; `bell`, see `bell_of`, ends it too), `fiber_file`, and that of Linux `fiber_send`. */
+ * read or written (0 or an error; `fd` is of the handle of `of`, whose close ends it too), `fiber_file`. */
 #ifdef __APPLE__
 #include "pion_aio_fiber_kqueue.h"
 #elif defined(_WIN32)
 #include "pion_aio_fiber_afd.h"
 #else
 #include "pion_aio_fiber_uring.h"
+#include "pion_aio_fiber_epoll.h"
 #endif
 
 /* Why a wait ended that brought nothing: 0, it has to be tried again. */
@@ -973,54 +1010,81 @@ static AWAY int32_t fiber_why(int32_t res, slot *s, io_t *io, task *t, int64_t d
   if (deadline != FOREVER && now_ns() >= deadline) return TIMED_OUT;
   return res == -ECANCELED || res == -EINTR || res == -EAGAIN || res == -ETIME ? 0 : res;
 }
-/* What tells a task that waits for a socket that somebody closed it, where that alone does not end the wait: a descriptor,
- * which only a listener has, or on Windows the number of its slot (`asks_end`). */
-#ifdef __APPLE__
-static int bell_of(slot *s) { return s ? atomic_load(&s->bell) : -1; }
-#elif defined(_WIN32)
-static int bell_of(const slot *s) { return s ? s->at : -1; }
-#else
-#define bell_of(s) (-1)
-#endif
 static int32_t fiber_wait_fd(int fd, short events, slot *s, io_t *io, task *t, int64_t deadline) {
   fiber *me = t_sched->cur;
   for (;;) {
     int32_t e = fiber_why(0, s, io, t, FOREVER);
     if (e) return e;
     if (events & POLLIN) fiber_asked(me, s);
-    int32_t r = fd < 0 ? fiber_sleep(deadline) : fiber_poll(fd, events, bell_of(s), deadline);
+    int32_t r = fd < 0 ? fiber_sleep(deadline) : fiber_poll(fd, events, s, deadline);
     if (r >= 0) return s && is_closing(s) ? CLOSED : 0;
     if ((e = fiber_why(r, s, io, t, deadline))) return e;
+#ifdef __linux__ /* it may have come meanwhile, and an epoll set does not tell of it again */
+    if (fd >= 0 && poll(&(struct pollfd){.fd = fd, .events = events}, 1, 0) > 0) return s && is_closing(s) ? CLOSED : 0;
+#endif
   }
 }
+/* Behind a wait that may come back on another thread. */
 static AWAY int32_t recv_away(int fd, uint8_t *p, int32_t len) { return recv_now(fd, p, len); }
+/* Without a ring a task tries at once, but the others go first: 0. */
+static AWAY int32_t turn_away(int asked) {
+#ifdef __linux__
+  t_sched->set.tried = 1;
+#endif
+  turn_for(asked);
+  return 0;
+}
 static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline) {
   fiber *me = t_sched->cur;
   if (take_cancel(t)) return CANCELED; /* behind a wait `fiber_why` asks for that */
-  for (;;) {
-    int32_t n;
-    fiber_asked(me, s);
+  fiber_asked(me, s);
+  for (int32_t n = 0, e, asked = me->asked;; me->asked = (int8_t)asked) {
     me->roams = 1;
 #ifdef __linux__
     const sched *on = atomic_load(&me->on);
-    if (!on->far || is_hot(on, me)) n = fiber_op(IORING_OP_RECV, s->fd, (uint64_t)(uintptr_t)p, (uint32_t)len, 0, 0, deadline);
+    if (!on->far || (is_hot(on, me) && !RINGLESS(on))) n = fiber_op(IORING_OP_RECV, s->fd, (uint64_t)(uintptr_t)p, (uint32_t)len, 0, 0, deadline);
     else
 #endif
     { /* the kernel only waits, and it is read when its turn has come */
-      n = fiber_poll(s->fd, POLLIN, bell_of(s), deadline);
+      n = RINGLESS(atomic_load(&me->on)) && n != -EAGAIN ? turn_away(asked) : fiber_poll(s->fd, POLLIN, s, deadline);
       if (n >= 0) n = is_closing(s) ? 0 : recv_away(s->fd, p, len);
     }
     me->roams = 0;
     if (n > 0) return n;
     if (n == 0) return is_closing(s) ? CLOSED : 0;
-    if ((n = fiber_why(n, s, NULL, t, deadline))) return n;
+    if ((e = fiber_why(n, s, NULL, t, deadline))) return e;
   }
 }
+#ifdef __linux__
+static AWAY int32_t send_away(int fd, const uint8_t *p, int32_t len) {
+  ssize_t n;
+  do n = send(fd, p, (size_t)len, SEND_FLAGS);
+  while (n < 0 && errno == EINTR);
+  return n < 0 ? -errno : (int32_t)n;
+}
+static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline, int32_t *done) {
+  fiber *me = t_sched->cur;
+  *done = 0;
+  if (take_cancel(t)) return CANCELED; /* behind a wait `fiber_why` asks for that */
+  for (int32_t n = 0, e; *done < len;) {
+    me->roams = 1;
+    if (!RINGLESS(atomic_load(&me->on))) n = fiber_op(IORING_OP_SEND, s->fd, (uint64_t)(uintptr_t)(p + *done), (uint32_t)(len - *done), 0, MSG_NOSIGNAL, deadline);
+    else {
+      n = n == -EAGAIN ? fiber_poll(s->fd, POLLOUT, s, deadline) : turn_away(0);
+      if (n >= 0) n = is_closing(s) ? 0 : send_away(s->fd, p + *done, len - *done);
+    }
+    me->roams = 0;
+    if (n > 0 && (*done += n) == len) break;
+    if ((e = fiber_why(n < 0 ? n : 0, s, NULL, t, deadline))) return e;
+  }
+  return 0;
+}
+#endif
 #ifndef _WIN32
-/* Until `fd` of a batch has something, the time is over or the task was canceled: the caller looks which. */
-static int32_t fiber_until(int fd, int64_t deadline) {
+/* Until something came for the batch, the time is over or the task was canceled: the caller looks which. */
+static int32_t fiber_until(batch *b, int64_t deadline) {
   t_sched->batches++;
-  int32_t r = fiber_poll(fd, POLLIN, -1, deadline);
+  int32_t r = fiber_poll(batch_fd(b), POLLIN, slot_at(b->self), deadline);
   t_sched->batches--;
   return r >= 0 || r == -ECANCELED || r == -EINTR || r == -EAGAIN ? 0 : r;
 }
@@ -1057,7 +1121,6 @@ static void aside_run(aside *a) {
   aside_do(a);
   fiber_wake(a->who); /* and nothing of `a` from here on: who waits goes on */
 }
-#ifndef __linux__
 /* The same on one of the few threads that the `Io` has for the files of its batches, for what ends soon. */
 static int32_t fiber_pool(int64_t io, int32_t (*f)(void *), void *with) {
 #ifdef PION_AIO_TESTING
@@ -1072,7 +1135,14 @@ static int32_t fiber_pool(int64_t io, int32_t (*f)(void *), void *with) {
   unpin(s);
   return a.r;
 }
-#endif
+typedef struct { int32_t kind, len; slot *s; uint8_t *p; int64_t at; } file_job;
+static int32_t file_run(void *v) {
+  const file_job *j = v;
+  return file_now(j->kind, j->s, j->p, j->len, j->at);
+}
+static int32_t file_elsewhere(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
+  return fiber_pool(atomic_load(&s->owner), file_run, &(file_job){.kind = kind, .len = len, .s = s, .p = p, .at = at});
+}
 typedef struct {
   const char *name, *service;
   const struct addrinfo *hints;
@@ -1813,11 +1883,11 @@ static void fiber_start(fiber *f, void *run, void *closure, int waits) {
   fiber_ready(f);
   if (++s->nahead >= AHEAD) fiber_turn_amid();
 }
-static int32_t sched_enter(void) {
+static int32_t sched_enter(int no_ring) {
   sched *s = t_sched;
   if (!s) {
     if (!(s = calloc(1, sizeof *s))) return -ENOMEM;
-    int32_t e = ring_begin(s);
+    int32_t e = ring_begin(s, no_ring);
     if (e < 0) { free(s); return e; }
     if (!idler_new(s)) {
       room_back(s);

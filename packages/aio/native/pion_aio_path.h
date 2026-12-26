@@ -213,7 +213,7 @@ static int32_t path_fiber(int64_t io, path_job *j) { return fiber_pool(io, path_
 #else
 /* What the ring has an operation for; -EINVAL is also what a kernel says that lacks it, and then the other way tells. */
 static int32_t path_fiber(int64_t io, path_job *j) {
-  (void)io;
+  if (RINGLESS(t_sched)) return fiber_pool(io, path_run, j);
   uint64_t a = (uint64_t)(uintptr_t)j->a.name, b = (uint64_t)(uintptr_t)j->b.name;
   fiber *me = t_sched->cur;
   struct statx sx = {0};

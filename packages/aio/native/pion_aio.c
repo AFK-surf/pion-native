@@ -290,6 +290,7 @@ typedef struct {
   cv cond;  /* a task ended, a pool thread ended, something was canceled or closed */
   int32_t live, placed; /* tasks; places kept for operations of a threads batch. `max_tasks` holds for both */
   int32_t active; /* what the groups wait for, including closures still being let go of */
+  int32_t no_ring; /* fibers: the kernel gives it no io_uring, so whoever begins with it gets an epoll set; never changes */
   group *groups;
   batch *batches;
   _Atomic int32_t nparked; /* in all batches, see `park` */
@@ -322,7 +323,7 @@ typedef struct {
 /* Whether its batches have a ring each. */
 static int on_ring(const io_t *io) {
 #ifdef __linux__
-  return io->mode == PION_AIO_URING || io->mode == PION_AIO_FIBERS;
+  return io->mode == PION_AIO_URING || (io->mode == PION_AIO_FIBERS && !io->no_ring);
 #else
   (void)io;
   return 0;
@@ -432,7 +433,7 @@ static void fiber_rest(void);
 static int32_t fiber_aside(int32_t (*f)(void *), void *with), fiber_aside_or(int32_t (*f)(void *), void *with, int32_t or_else);
 static void asks_end(slot *s, int mute);
 #else
-static int32_t fiber_until(int fd, int64_t deadline);
+static int32_t fiber_until(batch *b, int64_t deadline);
 #endif
 struct addrinfo;
 static int fiber_lookup(const char *name, const char *service, const struct addrinfo *hints, struct addrinfo **out);
@@ -1785,7 +1786,7 @@ static int32_t set_step(batch *b, int64_t deadline) {
   if (t_sched && left) { /* the thread has more to do than this batch */
     n = set_events(b, most, 0);
     if (n == 0) {
-      int32_t e = fiber_until(b->ep, deadline);
+      int32_t e = fiber_until(b, deadline);
       if (e < 0) return e;
       n = set_events(b, most, 0);
     }
@@ -2185,7 +2186,7 @@ static int32_t uring_step(batch *b, int64_t deadline) {
 #ifdef FIBERS
     if (want && t_sched) { /* the thread has more to do than this batch */
       e = ring_enter(r, 0, -1, IORING_ENTER_GETEVENTS);
-      if (!e && !ring_ready(r)) e = fiber_until(r->fd, deadline);
+      if (!e && !ring_ready(r)) e = fiber_until(b, deadline);
       if (!e) e = ring_enter(r, 0, -1, IORING_ENTER_GETEVENTS);
     } else
 #endif
@@ -2265,13 +2266,12 @@ static void start(batch *b, int32_t i) {
   if (o->kind == PION_AIO_ACCEPT && b->io->mode != PION_AIO_FAKE && table_full()) { finish(b, i, -ENFILE); return; }
   o->state = RUN;
   switch (b->io->mode) {
-#ifdef __linux__
-    case PION_AIO_URING: case PION_AIO_FIBERS: uring_start(b, i); break;
-#endif
     case PION_AIO_THREADS: if (!o->all || take(b, i)) to_pool(b, i); break;
     case PION_AIO_FAKE: break;
 #ifdef _WIN32
     default: if (!o->all || take(b, i)) port_start(b, i);
+#elif defined(__linux__)
+    default: if (on_ring(b->io)) uring_start(b, i); else set_start(b, i);
 #else
     default: set_start(b, i);
 #endif
@@ -2376,10 +2376,11 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
       b->watched_task = t->self;
       if (take_cancel(t)) return CANCELED;
     }
-    switch (io->mode) {
 #ifdef __linux__
-      case PION_AIO_URING: case PION_AIO_FIBERS: e = uring_step(b, until); break;
+    if (on_ring(io)) e = uring_step(b, until);
+    else
 #endif
+    switch (io->mode) {
       case PION_AIO_THREADS: {
         if (have) break;
         struct pollfd p[2] = {{.fd = b->wake_fd, .events = POLLIN}, {.fd = t ? wake_fd_of(t) : -1, .events = POLLIN}};
@@ -2590,11 +2591,12 @@ static void batch_ring_keep(batch *b) {
 #endif
 
 /* ---- Entry points: Io, tasks ---- */
-static int64_t io_new(int32_t mode, int32_t tasks, int32_t cores, const char *reason, int32_t *order, int32_t order_len) {
+static int64_t io_new(int32_t mode, int32_t no_ring, int32_t tasks, int32_t cores, const char *reason, int32_t *order, int32_t order_len) {
   io_t *io = calloc(1, sizeof *io);
   if (!io) return -ENOMEM;
   atomic_store(&io->refs, 1);
   io->mode = mode;
+  io->no_ring = no_ring;
 #ifdef FIBERS
   if (mode == PION_AIO_FIBERS) atomic_fetch_add(&g_fiber_ios, 1);
 #ifdef __linux__
@@ -2633,13 +2635,16 @@ int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
   if (tasks < 1 || tasks > SLOTS - 2 || cores < 0 || cores > 1024) return INVALID;
   if (!is_backend(backend)) return INVALID;
   if (*backend_lacks(backend)) return UNSUPPORTED;
-  int32_t e;
+  int32_t e, no_ring = 0;
   char why[96] = "";
 #ifdef __linux__
   if (backend == PION_AIO_AUTO || backend == PION_AIO_URING || backend == PION_AIO_FIBERS) {
-    e = uring_tried(why, sizeof why);
-    if (e < 0 && backend != PION_AIO_AUTO) return e;
-    if (backend == PION_AIO_AUTO) backend = e < 0 ? PION_AIO_EPOLL : PION_AIO_URING;
+    char no[80] = "";
+    e = uring_tried(no, sizeof no);
+    if (e < 0 && backend == PION_AIO_URING) return e;
+    no_ring = e < 0;
+    if (no_ring) snprintf(why, sizeof why, "%s%s", backend == PION_AIO_FIBERS ? "epoll, since " : "", no); /* that is no backend of its own */
+    if (backend == PION_AIO_AUTO) backend = no_ring ? PION_AIO_EPOLL : PION_AIO_URING;
   }
 #else
   if ((e = net_init())) return e;
@@ -2656,13 +2661,13 @@ int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
 #else
   cores = 1;
 #endif
-  return io_new(backend, tasks, cores, why, NULL, 0);
+  return io_new(backend, no_ring, tasks, cores, why, NULL, 0);
 }
 int32_t pion_aio_why_not(int32_t backend, void *out, int32_t cap) {
   const char *says = is_backend(backend) ? backend_lacks(backend) : "it cannot be opened by its name";
 #ifdef __linux__
   char why[96] = "";
-  if (!*says && (backend == PION_AIO_URING || backend == PION_AIO_FIBERS) && uring_tried(why, sizeof why) < 0) says = why;
+  if (!*says && backend == PION_AIO_URING && uring_tried(why, sizeof why) < 0) says = why;
 #endif
   int32_t n = (int32_t)strlen(says);
   if (n > cap) n = cap < 0 ? 0 : cap;
@@ -2868,7 +2873,7 @@ int32_t pion_aio_group_enter(int64_t h) {
 #ifdef FIBERS
   seat *spare = NULL;
   if (io->mode == PION_AIO_FIBERS) {
-    int32_t e = io->hired && !(spare = seat_new(io)) ? -ENOMEM : sched_enter();
+    int32_t e = io->hired && !(spare = seat_new(io)) ? -ENOMEM : sched_enter(io->no_ring);
     if (e) { seat_free(spare); free(g); unpin(s); return e; }
     if (spare) soon_none(t_sched, io);
   }
@@ -3824,7 +3829,7 @@ int64_t pion_aio_fake_open(const void *order, int32_t count, int32_t tasks) {
     if (!(copy_of = malloc((size_t)count * sizeof *copy_of))) return -ENOMEM;
     memcpy(copy_of, order, (size_t)count * sizeof *copy_of);
   }
-  int64_t h = io_new(PION_AIO_FAKE, tasks, 1, "", copy_of, count);
+  int64_t h = io_new(PION_AIO_FAKE, 0, tasks, 1, "", copy_of, count);
   if (h < 0) free(copy_of);
   return h;
 }

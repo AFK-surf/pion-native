@@ -63,6 +63,7 @@ for part; do
       grep -Fq 'io.start(g,' "$b/pion/sleep/src/main.pion"
       "$p/bin/pionc" build --release -o "$out/pion/$n/sleep_start" "$b/pion/sleep"
     fi
+    cc -O2 -shared -fPIC -o "$out/no_uring.so" "$here/no_uring.c"
     # A Pion toolchain wants a newer C library than Ubuntu 22.04 has: there the programs run with the one of this machine.
     mkdir -p "$out/pionlib"; getconf GNU_LIBC_VERSION | cut -d' ' -f2 > "$out/pionlib/version"
     cp -L /lib64/ld-linux-x86-64.so.2 /lib/x86_64-linux-gnu/{libc,libm,libpthread}.so.? "$out/pionlib/" ;;

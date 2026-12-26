@@ -24,7 +24,7 @@ pub enum Backend {
   Threads
   /// The calling thread alone: nothing runs in the background.
   Single
-  /// An experiment, on Linux and macOS (x86-64 and arm64) and on Windows (x86-64, built with MinGW): tasks that are no threads, and io_uring, a kqueue or a completion port for direct calls too. Read what the README says of it first.
+  /// An experiment, on Linux and macOS (x86-64 and arm64) and on Windows (x86-64, built with MinGW): tasks that are no threads, and io_uring, epoll, a kqueue or a completion port for direct calls too. Read what the README says of it first.
   /// Tasks inherit the caller's floating-point controls, even when they change threads or use `io.blocking`.
   /// If C code changes rounding, FTZ/DAZ, exception masks or x87 precision, it must restore them before calling any function in this library (including `io.check()`), waiting or returning. Otherwise another task on the thread may use the changed settings until the next check.
   Fibers
@@ -44,7 +44,7 @@ pub struct Info {
 }
 ```
 
-What an `Io` works with, as `Io::info` tells it, and why `Auto` did not take io_uring ("io_uring_setup: Operation not permitted").
+What an `Io` works with, as `Io::info` tells it, and why that is not io_uring: with `Auto` "io_uring_setup: Operation not permitted", with `Fibers` "epoll, since io_uring_setup: Operation not permitted".
 
 ### `IoError`
 
@@ -105,7 +105,7 @@ The interface itself. Immutable and `Send`: hand it to any function or task.
 pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024, cores~ : Int = 1) -> Result[Io, IoError]
 ```
 
-Opens an implementation. `Auto` takes io_uring where it works, else epoll; `Kqueue` on macOS and iOS, `Iocp` on Windows. `tasks`: how many may run at once, 1 to 1048574. Each task needs a free handle. The limit reserves no memory. `cores`: on how many threads `Fibers` runs them, 1 to 1024; 0 is as many as the program may use (its CPU affinity and the limit of its container, rounded up). The others take no notice of it, and on Windows `Fibers` does not yet: there it is one. With more than one, a task that another one woke through a `Channel` or a lock waits some 40 ms at most while one of the threads that this `Io` started has nothing to do, even if whoever woke it computes on and on. Not so, until that one stops, for a task that has to stay at its thread (one with a group, a `Batch` or a `Mutex` of its own, or in `recv_timeout`), nor for those behind it that wait for the same `Channel` at the same thread.
+Opens an implementation. `Auto` takes io_uring where it works, else epoll; `Kqueue` on macOS and iOS, `Iocp` on Windows. On Linux `Fibers` chooses in the same way. With epoll, what comes from the network is seen up to 10 µs later while other tasks keep the thread busy. `tasks`: how many may run at once, 1 to 1048574. Each task needs a free handle. The limit reserves no memory. `cores`: on how many threads `Fibers` runs them, 1 to 1024; 0 is as many as the program may use (its CPU affinity and the limit of its container, rounded up). The others take no notice of it, and on Windows `Fibers` does not yet: there it is one. With more than one, a task that another one woke through a `Channel` or a lock waits some 40 ms at most while one of the threads that this `Io` started has nothing to do, even if whoever woke it computes on and on. Not so, until that one stops, for a task that has to stay at its thread (one with a group, a `Batch` or a `Mutex` of its own, or in `recv_timeout`), nor for those behind it that wait for the same `Channel` at the same thread.
 
 - **Errors**: `Invalid` (`tasks` or `cores` out of range, or `Scripted`), `Unsupported` (one of another system; on Android every one), `Os` (the system refuses it: no io_uring, descriptors or memory).
 
@@ -123,7 +123,7 @@ Why `Io::open` fails for it here, in English for a log: another system's, a flag
 pub fn Io::info(self : Io) -> Info
 ```
 
-Which implementation runs, and why it is not io_uring where `Auto` could not take that.
+Which implementation runs, and why it is not io_uring where `Auto` or `Fibers` could not take that.
 
 ### `Io::shutdown`
 

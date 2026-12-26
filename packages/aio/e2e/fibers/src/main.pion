@@ -1,5 +1,6 @@
 ///| Tasks that are no threads (`Backend::Fibers`): what holds for threads by itself and has to hold here too. With an
 ///| argument it does something wrong on purpose: `deep`, `panic`, `stall`. `run.sh` looks at how that ends.
+///| PION_AIO_REQUIRE_URING=1 and PION_AIO_REQUIRE_EPOLL=1 say what the tasks have to wait with, where that is known.
 
 import "aio"
 
@@ -757,6 +758,12 @@ pub fn main(world : World) -> Int {
       return if e == aio::IoError::Unsupported { 0 } else { 1 }
     }
   }
+  let why = io.info().reason
+  if why != "" {
+    io_println(world, "fibers: " + why)
+  }
+  expect(why == "" || env_get(world, "PION_AIO_REQUIRE_URING") != Some("1"), "io_uring is refused here")
+  expect(why.starts_with("epoll, since ") || env_get(world, "PION_AIO_REQUIRE_EPOLL") != Some("1"), "io_uring is not refused here")
   let what = env_get(world, "PION_AIO_FIBERS_DO").unwrap_or("")
   if what != "" {
     io.group(fn(g) {

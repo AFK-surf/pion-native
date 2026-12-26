@@ -115,7 +115,7 @@ pub enum Backend {
   Threads
   /// The calling thread alone: nothing runs in the background.
   Single
-  /// An experiment, on Linux and macOS (x86-64 and arm64) and on Windows (x86-64, built with MinGW): tasks that are no threads, and io_uring, a kqueue or a completion port for direct calls too. Read what the README says of it first.
+  /// An experiment, on Linux and macOS (x86-64 and arm64) and on Windows (x86-64, built with MinGW): tasks that are no threads, and io_uring, epoll, a kqueue or a completion port for direct calls too. Read what the README says of it first.
   /// Tasks inherit the caller's floating-point controls, even when they change threads or use `io.blocking`.
   /// If C code changes rounding, FTZ/DAZ, exception masks or x87 precision, it must restore them before calling any function in this library (including `io.check()`), waiting or returning. Otherwise another task on the thread may use the changed settings until the next check.
   Fibers
@@ -123,7 +123,7 @@ pub enum Backend {
   Scripted
 }
 
-/// What an `Io` works with, as `Io::info` tells it, and why `Auto` did not take io_uring ("io_uring_setup: Operation not permitted").
+/// What an `Io` works with, as `Io::info` tells it, and why that is not io_uring: with `Auto` "io_uring_setup: Operation not permitted", with `Fibers` "epoll, since io_uring_setup: Operation not permitted".
 pub struct Info {
   pub backend : Backend
   pub reason : String
@@ -244,6 +244,7 @@ pub struct Io {
 }
 
 /// Opens an implementation. `Auto` takes io_uring where it works, else epoll; `Kqueue` on macOS and iOS, `Iocp` on Windows.
+/// On Linux `Fibers` chooses in the same way. With epoll, what comes from the network is seen up to 10 µs later while other tasks keep the thread busy.
 /// `tasks`: how many may run at once, 1 to 1048574. Each task needs a free handle. The limit reserves no memory.
 /// `cores`: on how many threads `Fibers` runs them, 1 to 1024; 0 is as many as
 /// the program may use (its CPU affinity and the limit of its container, rounded up). The others take no notice of it, and on
@@ -280,7 +281,7 @@ pub fn Backend::why_not(self : Backend) -> String {
   text.slice(0, n).to_string()
 }
 
-/// Which implementation runs, and why it is not io_uring where `Auto` could not take that.
+/// Which implementation runs, and why it is not io_uring where `Auto` or `Fibers` could not take that.
 pub fn Io::info(self : Io) -> Info {
   let text = Bytes::new(96)
   let n = unsafe { pion_aio_reason(self.h, bytes_data_ptr(text), 96) }

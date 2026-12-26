@@ -2,7 +2,7 @@
 ///| for each client, the same service in one batch, a file summed by eight tasks and by a batch, then cancel, close,
 ///| groups, a thread outside of the Io that wakes a task late, and shutdown from the inside. None of the functions
 ///| below asks what it runs on; where an implementation cannot run things side by side, it has to say so.
-///| An implementation that the system refuses is named and left out, unless PION_AIO_REQUIRE_URING=1.
+///| An implementation that the system refuses is named and left out, unless PION_AIO_REQUIRE_URING=1. Nor may one take epoll then.
 ///|
 ///|   pionc run packages/aio/e2e/threads
 
@@ -1040,6 +1040,12 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
         return backend != aio::Backend::Auto && backend != aio::Backend::Threads && backend != aio::Backend::Single
       }
       return backend == aio::Backend::Uring && env_get(w, "PION_AIO_REQUIRE_URING") != Some("1")
+    }
+  }
+  if io.info().reason != "" {
+    io_println(w, name + ": " + io.info().reason)
+    if env_get(w, "PION_AIO_REQUIRE_URING") == Some("1") {
+      return false
     }
   }
   let t = clock_monotonic_us()

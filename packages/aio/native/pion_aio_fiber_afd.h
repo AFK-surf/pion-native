@@ -190,7 +190,8 @@ static void ring_ask(sched *s, int64_t wait) {
   for (int left = timer_turn(told); (f = timer_due(s, left)); left--) fiber_got(f, -ECANCELED);
   if (s->crewed) s->owed = 0; /* it is asked each turn */
 }
-static int32_t ring_begin(sched *s) {
+static int32_t ring_begin(sched *s, int no_ring) {
+  (void)no_ring;
   s->wake_fd = -1;
   s->r.port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
   return s->r.port ? 0 : last_error();
@@ -244,12 +245,10 @@ static HANDLE base_of(int fd) {
       if (!WSAIoctl(s, ways[i], NULL, 0, &base, sizeof base, &n, NULL, NULL)) return (HANDLE)base;
   return (HANDLE)s;
 }
-/* `bell`: the number of the socket's slot, whose close ends this; -1: nobody closes it meanwhile. */
-static AWAY int32_t fiber_poll(int fd, short events, int bell, int64_t deadline) {
+static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline) {
   sched *s = t_sched;
   ring *r = &s->r;
   fiber *me = s->cur;
-  slot *of = bell < 0 ? NULL : slot_at(bell);
 #ifdef PION_AIO_TESTING
   void (*full)(void) = deadline == FOREVER ? NULL : atomic_exchange(&g_on_full, NULL);
   if (full) { /* as on the other systems: what it does is heard of before the question is asked */

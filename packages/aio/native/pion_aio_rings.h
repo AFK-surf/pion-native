@@ -54,7 +54,8 @@ static void hear_forks(void) {
 static void rings_forked(void) {}
 static void rings_look(void) {}
 static int rings_left(void) { return 0; }
-static int32_t ring_begin(sched *s) {
+static int32_t ring_begin(sched *s, int no_ring) {
+  (void)no_ring;
   hear_forks();
   s->r.fd = s->wake_fd = wake_new();
   return s->wake_fd < 0 ? s->wake_fd : 0;
@@ -144,6 +145,9 @@ static void rings_forked(void) {
   g_kept.all = NULL;
   if (t_keeper) keeper_in(t_keeper);
   g_forks++;
+  /* An epoll set is one and the same in both: what the child is told of its parent never hears. Those of all threads go, unless
+   * the parent was such a child itself. */
+  for (sched *s = g_watched; s; s = s->next) if (RINGLESS(s) && s->set.fd >= 0) { close(s->set.fd); s->set.fd = -1; }
 }
 /* Without it. Whether one more may be opened that is closed at once: that counts too. */
 static int ring_to_try(void) {
@@ -227,9 +231,9 @@ static void ring_keep(ring *r, int wake_fd, int32_t armed) {
   close(wake_fd);
 }
 
-/* What a thread with tasks of its own waits in. */
-static int32_t ring_begin(sched *s) {
-  kept *x = ring_take(OF_TASKS, ROOM(256), ROOM(8192));
+/* What a thread with tasks of its own waits in. An epoll set, if there is no ring, is not kept: the kernel frees it at once. */
+static int32_t ring_begin(sched *s, int no_ring) {
+  kept *x = no_ring ? NULL : ring_take(OF_TASKS, ROOM(256), ROOM(8192));
   if (x) {
     s->r = x->r;
     s->wake_fd = x->wake_fd;
@@ -237,12 +241,18 @@ static int32_t ring_begin(sched *s) {
     free(x);
     return 0;
   }
+  hear_forks();
+  s->r.fd = s->set.fd = -1;
   if ((s->wake_fd = wake_new()) < 0) return s->wake_fd;
-  int32_t e = ring_open(&s->r, ROOM(256), ROOM(8192), OF_TASKS);
+  int32_t e = no_ring ? epoll_open(s) : ring_open(&s->r, ROOM(256), ROOM(8192), OF_TASKS);
   if (e < 0) close(s->wake_fd);
   return e;
 }
-static void ring_end(sched *s) { ring_keep(&s->r, s->wake_fd, s->armed); }
+static void ring_end(sched *s) {
+  if (!RINGLESS(s)) { ring_keep(&s->r, s->wake_fd, s->armed); return; }
+  epoll_close(&s->set);
+  close(s->wake_fd);
+}
 
 #ifdef PION_AIO_TESTING
 int32_t pion_aio_test_rings_kept(void), pion_aio_test_rings_unused(int32_t most), pion_aio_test_give_way(int32_t err),

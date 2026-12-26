@@ -22,15 +22,8 @@ static int32_t fd_room(ring *r, int fd) {
   return 0;
 }
 static void fd_on(ring *r, fiber *f, on_fd *x, int fd, int side) { /* there is room for a change */
-  on_fd **last = &r->fds[fd][side], *l = *last;
-  *x = (on_fd){.f = f, .fd = fd, .side = side, .next = x, .prev = x};
-  if (l) {
-    x->next = l->next;
-    x->prev = l;
-    l->next->prev = x;
-    l->next = x;
-  } else EV_SET(&r->changes[r->nchanges++], (uintptr_t)fd, side ? EVFILT_WRITE : EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
-  *last = x;
+  *x = (on_fd){.f = f, .fd = fd, .side = side};
+  if (fd_join(&r->fds[fd][side], x)) EV_SET(&r->changes[r->nchanges++], (uintptr_t)fd, side ? EVFILT_WRITE : EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
 }
 /* Whoever waits for a descriptor keeps it open. So once nobody does the kernel must not be asked for it: another thread may be
  * closing it, or what has its number by now. `close` first drops what kqueues hold of a descriptor and then waits for whoever
@@ -44,17 +37,7 @@ static void fd_unasked(ring *r, int fd, int side) {
     }
 }
 static void fd_off(ring *r, on_fd *x) {
-  if (!x->next) return;
-  on_fd **last = &r->fds[x->fd][x->side];
-  if (x->next == x) {
-    *last = NULL;
-    fd_unasked(r, x->fd, x->side);
-  } else {
-    if (*last == x) *last = x->prev;
-    x->next->prev = x->prev;
-    x->prev->next = x->next;
-  }
-  x->next = NULL;
+  if (x->next && fd_part(&r->fds[x->fd][x->side], x)) fd_unasked(r, x->fd, x->side);
 }
 static void fiber_got(fiber *f, int32_t res) {
   ring *r = &f->on->r;
@@ -123,7 +106,8 @@ static int32_t fiber_stop(sched *s, int64_t deadline) {
   return me->res;
 }
 static AWAY int32_t fiber_sleep(int64_t deadline) { return fiber_stop(t_sched, deadline); }
-static AWAY int32_t fiber_poll(int fd, short events, int bell, int64_t deadline) {
+static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline) {
+  int bell = atomic_load(&of->bell);
   sched *s = t_sched;
   ring *r = &s->r;
   fiber *me = s->cur;

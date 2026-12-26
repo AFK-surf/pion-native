@@ -1,0 +1,2 @@
+| Where Linux refuses io_uring, as in most containers, `Backend::Fibers` did not open: `Unsupported` | It opens there and waits with epoll, and `io.info()` says why in `reason`. [What is different then](#what-differs) | Nothing. A program that asks for `Fibers` first, and takes another backend where that is refused, now gets `Fibers` there too |
+| Linux 不让用 io_uring 的地方（大多数容器都是这样），打不开 `Backend::Fibers`，返回 `Unsupported` | 能打开了，改用 epoll 来等，原因写在 `io.info()` 的 `reason` 里。[那时有几处不同](#哪些地方不一样) | 不用改。如果程序先试 `Fibers`、打不开再换别的，现在在那里也会用上 `Fibers` |

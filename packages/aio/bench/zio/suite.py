@@ -4,10 +4,11 @@
     suite.py TREE LOG [--bench sleep,queue_ping_pong,worker_pool,tcp,http] [--rounds 9] [--minutes 0] [--rows REGEX]
 
 TREE is what build.sh makes: bench.py and the programs where it looks for them, `pion/NAME/` for each `aio` that is
-measured (rows NAME-st and NAME-mt) and `zio/NAME/` for each further zio. A cell that needs more than SLOW ms is run
+measured (rows NAME-st and NAME-mt, and without io_uring NAME-epoll-st and NAME-epoll-mt) and `zio/NAME/` for each
+further zio. A cell that needs more than SLOW ms is run
 three times only, and says so by its number of results.
 """
-import argparse, importlib.util, json, os, re, shlex, subprocess, sys, time
+import argparse, importlib.util, json, os, random, re, shlex, subprocess, sys, time
 
 SLOW = 3000
 LIMIT = 60
@@ -62,20 +63,22 @@ for n in names("pion"):
                 f.write("#!/bin/sh\nexec " + shlex.join([f"{lib}/ld-linux-x86-64.so.2", "--library-path", lib, f"{p}/{prog}"]) + ' "$@"\n')
             os.chmod(f"{p}/here/{prog}", 0o755)
         p += "/here"
-    for prog, engines in (("sleep", bench._SLEEP_ENGINES), ("queue_ping_pong", bench._PING_PONG_ENGINES),
-                          ("worker_pool", bench._WORKER_POOL_ENGINES)):
-        engines += [E(f"{n}-st", "st", [f"{p}/{prog}", "--st"]), E(f"{n}-mt", "mt", [f"{p}/{prog}", "--mt"])]
-    if start and n + "-start" in names("pion"):
-        ap.error(f"both {n} and {n}-start would give a row called {n}-start-st")
-    if start:
-        bench._SLEEP_ENGINES += [E(f"{n}-start-{m}", m, [f"{p}/sleep_start", f"--{m}"]) for m in ("st", "mt")]
-    if not args.net or n in args.net.split(","):
-        for m in ("st", "mt"):
-            bench._TCP_SERVERS += [E(f"{n}-{m}", "mt", [f"{p}/tcp_server", f"--{m}"])]
-            bench._HTTP_SERVERS += [E(f"{n}-{m}", "mt", [f"{p}/tcp_server", f"--{m}", "--mode=http"])]
+    for row, begin in ((n, []), (f"{n}-epoll", ["/usr/bin/env", f"LD_PRELOAD={tree}/no_uring.so"])):
+        for prog, engines in (("sleep", bench._SLEEP_ENGINES), ("queue_ping_pong", bench._PING_PONG_ENGINES),
+                              ("worker_pool", bench._WORKER_POOL_ENGINES)):
+            engines += [E(f"{row}-{m}", m, [*begin, f"{p}/{prog}", f"--{m}"]) for m in ("st", "mt")]
+        if start and row + "-start" in names("pion"):
+            ap.error(f"both {n} and {row}-start would give a row called {row}-start-st")
+        if start:
+            bench._SLEEP_ENGINES += [E(f"{row}-start-{m}", m, [*begin, f"{p}/sleep_start", f"--{m}"]) for m in ("st", "mt")]
+        if not args.net or n in args.net.split(","):
+            for m in ("st", "mt"):
+                bench._TCP_SERVERS += [E(f"{row}-{m}", "mt", [*begin, f"{p}/tcp_server", f"--{m}"])]
+                bench._HTTP_SERVERS += [E(f"{row}-{m}", "mt", [*begin, f"{p}/tcp_server", f"--{m}", "--mode=http"])]
 
+tables = (bench._SLEEP_ENGINES, bench._PING_PONG_ENGINES, bench._WORKER_POOL_ENGINES, bench._TCP_SERVERS, bench._HTTP_SERVERS)
 if args.rows:
-    for rows in (bench._SLEEP_ENGINES, bench._PING_PONG_ENGINES, bench._WORKER_POOL_ENGINES, bench._TCP_SERVERS, bench._HTTP_SERVERS):
+    for rows in tables:
         rows[:] = [e for e in rows if re.search(args.rows, e.label)]
 
 # --- every result to the log
@@ -141,6 +144,8 @@ for r in range(1, args.rounds + 1):
     if args.minutes and time.time() - begun > args.minutes * 60:
         print(f"no time for round {r}", flush=True)
         break
+    for rows in tables:
+        random.shuffle(rows)  # or one row would always run right behind the same other one
     for b in todo:
         now.update(bench=b, round=r)
         if b == "tcp":

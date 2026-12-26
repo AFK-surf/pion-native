@@ -274,10 +274,12 @@ static int64_t asks_for(int what, int64_t io, int64_t l, int64_t b) {
   return d.res < 0 ? d.res : d.made;
 }
 /* What is kept for later never keeps anything else from getting a descriptor. `spare`: of the two or three that this one wants
- * so many are there still, so that another call of it finds none. */
-static void test_rings_give_way(int mode) {
-  int64_t keeps = pion_aio_open(PION_AIO_FIBERS, 100), io = pion_aio_open(mode, 100), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
-  int64_t b = pion_aio_batch_open(io, 4, 64), addr[4];
+ * so many are there still, so that another call of it finds none. `no_ring`: this `Io` has none, but another one does. */
+static void test_rings_give_way(int mode, int no_ring) {
+  int64_t keeps = pion_aio_open(PION_AIO_FIBERS, 100);
+  pion_aio_test_refuse_uring(no_ring);
+  int64_t io = pion_aio_open(mode, 100), l = pion_aio_listen(io, "127.0.0.1", 9, 0), b = pion_aio_batch_open(io, 4, 64), addr[4];
+  pion_aio_test_refuse_uring(0);
   fjob j = {.io = keeps};
   CHECK(keeps > 0 && io > 0 && l > 0 && b > 0);
   CHECK(pion_aio_lookup(io, "localhost", 9, 1, 1, addr, 1) > 0); /* the resolver has read by now how to go about it */
@@ -333,24 +335,48 @@ static void test_rings_give_way(int mode) {
 }
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) /* they have more than any limit allows */
 /* Nor from getting memory. */
+static struct { struct rlimit had; int32_t kept; } g_memory;
+static void no_more_memory(void) {
+  long pages;
+  FILE *f = fopen("/proc/self/statm", "r");
+  CHECK(f && fscanf(f, "%ld", &pages) == 1 && !fclose(f) && !getrlimit(RLIMIT_AS, &g_memory.had));
+  CHECK(!setrlimit(RLIMIT_AS, &(struct rlimit){(rlim_t)(pages * sysconf(_SC_PAGESIZE)), g_memory.had.rlim_max}));
+  g_memory.kept = pion_aio_test_rings_kept();
+}
+static void memory_again(void) { CHECK(!setrlimit(RLIMIT_AS, &g_memory.had)); }
+static void waits_first(fjob *j) { /* without a ring: a thread's table of who waits is as large as many rings */
+  char x;
+  no_more_memory();
+  j->got = pion_aio_recv(j->io, j->a, &x, 1, 1);
+  memory_again();
+}
 static void test_rings_give_way_memory(void) {
-  int64_t io = pion_aio_open(PION_AIO_FIBERS, 100);
-  CHECK(io > 0);
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 100), many[8];
+  pion_aio_test_refuse_uring(1);
+  int64_t without = pion_aio_open(PION_AIO_FIBERS, 100), l = pion_aio_listen(without, "127.0.0.1", 9, 0);
+  pion_aio_test_refuse_uring(0);
+  CHECK(io > 0 && without > 0);
+  int raw;
+  fjob j = {.f = waits_first, .io = without, .a = pair(without, l, &raw)};
   for (int keeps = 1; keeps >= 0; keeps--) {
-    struct rlimit had;
-    long pages;
     free(malloc(100000)); /* this much `malloc` has for itself then */
     pion_aio_test_rings_back();
     if (keeps) one_group(io, -1);
-    FILE *f = fopen("/proc/self/statm", "r");
-    CHECK(f && fscanf(f, "%ld", &pages) == 1 && !fclose(f) && !getrlimit(RLIMIT_AS, &had));
-    CHECK(!setrlimit(RLIMIT_AS, &(struct rlimit){(rlim_t)(pages * sysconf(_SC_PAGESIZE)), had.rlim_max}));
-    int32_t kept = pion_aio_test_rings_kept();
+    no_more_memory();
     int64_t b = pion_aio_batch_open(io, 4, 64);
-    CHECK(!setrlimit(RLIMIT_AS, &had));
-    if (kept || !keeps) CHECK(kept ? b > 0 : b == -ENOMEM);
+    memory_again();
+    if (g_memory.kept || !keeps) CHECK(g_memory.kept ? b > 0 : b == -ENOMEM);
     if (b > 0) pion_aio_batch_close(b);
+    pion_aio_test_rings_back();
+    for (int i = 0; keeps && i < 8; i++) CHECK((many[i] = pion_aio_batch_open(io, 3000, 64)) > 0);
+    for (int i = 0; keeps && i < 8; i++) pion_aio_batch_close(many[i]);
+    IS(pion_aio_group_enter(without), 0);
+    fgo(&j);
+    pion_aio_group_exit();
+    if (g_memory.kept == 8 || !keeps) IS(j.got, keeps ? PION_AIO_E_TIMED_OUT : -ENOMEM);
   }
+  hang_up(raw);
+  IS(pion_aio_shutdown(without), 0);
   IS(pion_aio_shutdown(io), 0);
 }
 #endif
@@ -540,6 +566,115 @@ static void test_rings_fork(void) {
   CHECK(!pthread_join(t, NULL));
   IS(pion_aio_shutdown(io), 0);
 }
+/* How a task waits goes by its thread, and what a batch works with by its `Io`: each kind in a group of the other. There the
+ * second batch gets the ring of the first, which the epoll set of the thread knows already. */
+static void test_rings_two_kinds(void) {
+  int64_t io[2];
+  for (int i = 0; i < 2; i++) {
+    pion_aio_test_refuse_uring(i);
+    CHECK((io[i] = pion_aio_open(PION_AIO_FIBERS, 100)) > 0);
+  }
+  pion_aio_test_refuse_uring(0);
+  for (int in = 0; in < 2; in++) {
+    int64_t of = io[!in], l = pion_aio_listen(of, "127.0.0.1", 9, 0);
+    int raw;
+    int64_t c = pair(of, l, &raw);
+    IS(pion_aio_group_enter(io[in]), 0);
+    for (int i = 0; i < 3; i++) {
+      int64_t b = pion_aio_batch_open(of, 4, 64);
+      pion_aio_done d;
+      fjob k = {.f = says, .io = io[in], .a = raw};
+      CHECK(b > 0 && pion_aio_batch_submit(b, PION_AIO_RECV, c, buf_of(b), 0, -1, 0, 0) > 0);
+      IS(pion_aio_batch_wait(b, &d, 1, 1), 0);
+      fgo(&k);
+      IS(pion_aio_batch_wait(b, &d, 1, 20000), 1);
+      IS(d.res, 5);
+      pion_aio_batch_close(b);
+    }
+    pion_aio_group_exit();
+    hang_up(raw);
+  }
+  for (int i = 0; i < 2; i++) IS(pion_aio_shutdown(io[i]), 0);
+}
+/* And with several cores: whoever has such a group open keeps its kind, and all others have that of the `Io`. So a task comes
+ * from one kind to the other, wherever it goes on. */
+static void test_rings_mixed(void) {
+  int64_t io[2];
+  g_cores = 4;
+  for (int i = 0; i < 2; i++) {
+    pion_aio_test_refuse_uring(i);
+    CHECK((io[i] = pion_aio_open(PION_AIO_FIBERS, 400)) > 0);
+  }
+  pion_aio_test_refuse_uring(0);
+  for (int in = 0; in < 2; in++) {
+    IS(pion_aio_group_enter(io[!in]), 0);
+    test_cores_move(io[in]);
+    CHECK(has_any("io_uring") && has_any("eventpoll"));
+    pion_aio_group_exit();
+  }
+  for (int i = 0; i < 2; i++) IS(pion_aio_shutdown(io[i]), 0);
+  g_cores = 1;
+}
+/* An epoll set is one and the same in the child, which would take what its parent is told of. So the child closes it, and
+ * those of all other threads, and makes its own for what it begins. */
+#if !defined(__SANITIZE_THREAD__) /* it allows no thread there */
+static struct { int64_t io; int raw, fds; } g_child;
+static void asks_in_child(void) {
+  IS(open_now(), g_child.fds + 2 - 2); /* two are of `ends_with` */
+  CHECK(put(g_child.raw, "x", 1) == 1);
+  pion_aio_sleep(g_child.io, 1);
+}
+static void hears_in_time(fjob *j) { char x; j->got = pion_aio_recv(j->io, j->a, &x, 1, 10000); }
+static void one_hears(int64_t io, int64_t c, int raw) {
+  fjob j = {.f = hears_in_time, .io = io, .a = c};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  IS(pion_aio_sleep(io, 1), 0);
+  if (raw < 0) ends_with(asks_in_child, "epoll failed");
+  else CHECK(put(raw, "x", 1) == 1);
+  pion_aio_group_exit();
+  IS(j.got, 1);
+}
+static void *has_a_set(void *p) {
+  fjob *j = p;
+  IS(pion_aio_group_enter(j->io), 0);
+  j->got = 1;
+  while (!j->id) nap(1);
+  pion_aio_group_exit();
+  return NULL;
+}
+static void test_set_fork(void) {
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 100), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  int raw, st;
+  int64_t c = pair(io, l, &raw);
+  fjob other = {.io = io};
+  pthread_t t;
+  CHECK(!pthread_create(&t, NULL, has_a_set, &other));
+  while (!other.got) nap(1);
+  g_child.io = io;
+  g_child.raw = raw;
+  IS(pion_aio_group_enter(io), 0); /* its set, that of the other thread, and no other thing, are open meanwhile */
+  g_child.fds = open_now();
+  one_hears(io, c, -1);
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    alarm(30);
+    pion_aio_group_exit();
+    for (int i = 0; i < 2; i++) one_hears(io, c, raw);
+    IS(open_now(), g_child.fds - 3);
+    _exit(0);
+  }
+  CHECK(waitpid(child, &st, 0) == child);
+  IS(st, 0);
+  one_hears(io, c, raw);
+  pion_aio_group_exit();
+  other.id = 1;
+  CHECK(!pthread_join(t, NULL));
+  hang_up(raw);
+  IS(pion_aio_shutdown(io), 0);
+}
+#endif
 static void test_rings(void) {
   RUN(test_rings_few(PION_AIO_FIBERS, 1));
   RUN(test_rings_few(PION_AIO_FIBERS, 2));
@@ -549,10 +684,13 @@ static void test_rings(void) {
   RUN(test_rings_io_each());
   RUN(test_rings_taken_away());
   RUN(test_rings_fork());
-  RUN(test_rings_give_way(PION_AIO_FIBERS));
-  RUN(test_rings_give_way(PION_AIO_URING));
-  RUN(test_rings_give_way(PION_AIO_EPOLL));
-  RUN(test_rings_give_way(PION_AIO_THREADS));
+  RUN(test_rings_two_kinds());
+  RUN(test_rings_mixed());
+  RUN(test_rings_give_way(PION_AIO_FIBERS, 0));
+  RUN(test_rings_give_way(PION_AIO_FIBERS, 1));
+  RUN(test_rings_give_way(PION_AIO_URING, 0));
+  RUN(test_rings_give_way(PION_AIO_EPOLL, 0));
+  RUN(test_rings_give_way(PION_AIO_THREADS, 0));
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
   RUN(test_rings_give_way_memory());
 #endif

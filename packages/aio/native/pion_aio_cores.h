@@ -219,7 +219,7 @@ static void *hired_main(void *p) {
 #ifdef PION_AIO_TESTING
   if (atomic_load(&g_post_gap)) pause_us(atomic_load(&g_post_gap)); /* it comes late */
 #endif
-  int32_t e = sched_enter();
+  int32_t e = sched_enter(io->no_ring);
   mu_lock(&io->lock);
   if (e) v->failed = 1;
   else {

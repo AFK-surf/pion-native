@@ -136,6 +136,10 @@ void pion_aio_test_uring_answer(int32_t res);
 void pion_aio_test_lose_ring(void);
 void pion_aio_test_old_ring(int32_t old); /* rings are opened as Linux 5.15 has them */
 void pion_aio_test_rings_back(void); /* closes the rings that threads keep for their next group or batch */
+/* `Fibers` without io_uring: so often an epoll set told of something for which no task waited there; and there is no
+ * `epoll_pwait2` (before Linux 5.11). */
+int64_t pion_aio_test_in_vain(void);
+void pion_aio_test_no_pwait2(int32_t yes);
 /* `f` runs once, when the next client has come and before the library looks whether the listener is still open. Unless
  * it gives 0, Windows is taken to answer that when it is told which listener the client came from. */
 void pion_aio_test_on_client(int32_t (*f)(void));

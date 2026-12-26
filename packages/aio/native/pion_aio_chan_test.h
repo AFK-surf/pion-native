@@ -630,6 +630,8 @@ static void test_chan_asks(int64_t io) {
 /* The next value does not wait for one that was told of the last and cannot run, since its thread computes: another thread
  * has somebody for it. */
 static _Atomic int g_second;
+static uint64_t g_party;
+uint64_t pion_aio_test_party(uint64_t but);
 static void keeps_busy(fjob *j) {
   (void)j;
   g_second = 1;
@@ -641,6 +643,7 @@ static void second_goes(fjob *j) {
 }
 static void *two_wait(void *p) {
   fjob *of = p, j[3] = {{.f = once, .io = of->io, .in = of->in}, {.f = once, .io = of->io, .in = of->in}, {.f = keeps_busy, .io = of->io}};
+  pion_aio_test_party(g_party); /* of one party only one is called at a time, and here that one cannot run */
   IS(pion_aio_group_enter(of->io), 0);
   for (int i = 0; i < 2; i++) fgo(&j[i]);
   while (g_waits < 2) IS(pion_aio_check(of->io), 0);
@@ -654,6 +657,7 @@ static void test_chan_busy(int64_t io) {
   fjob of = {.io = io, .in = c}, j = {.f = second_goes, .io = io, .in = c};
   pthread_t t;
   g_second = 0;
+  g_party = pion_aio_test_party(0);
   watch_waits();
   CHECK(!pthread_create(&t, NULL, two_wait, &of));
   UNTIL(g_second);

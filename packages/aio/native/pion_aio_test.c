@@ -67,6 +67,11 @@ static _Noreturn void test_failed(void) {
   }
   abort();
 }
+#ifdef __linux__
+static int g_ringless; /* `PION_AIO_FIBERS` has an epoll set here, since io_uring is refused */
+#else
+#define g_ringless 0
+#endif
 #define pion_aio_open(backend, tasks) pion_aio_open(backend, tasks, g_cores)
 #define CHECK(x) \
   do { \
@@ -3299,41 +3304,60 @@ static void test_system_opens(int mode) {
 }
 #else
 /* ---- When io_uring is refused ---- */
-static void expect_fallback(const char *why, int32_t error) {
+static void expect_backend(int asked, int got, const char *first, const char *why, int use) {
   char p[96] = "";
-  int64_t io = pion_aio_open(PION_AIO_AUTO, 4);
+  int64_t io = pion_aio_open(asked, 4);
   CHECK(io > 0);
-  IS(pion_aio_backend(io), PION_AIO_EPOLL);
+  IS(pion_aio_backend(io), got);
   int32_t n = pion_aio_reason(io, p, 95);
   p[n] = 0;
-  if (!strstr(p, why)) { fprintf(stderr, "reason: %s\n", p); abort(); }
-  IS(pion_aio_open(PION_AIO_URING, 4), error); /* asked for by name: never another one in silence */
+  if (strncmp(p, first, strlen(first)) || !strstr(p, why)) { fprintf(stderr, "reason: %s\n", p); abort(); }
+#ifdef FIBERS
+  if (use) test_fiber_same(io);
+#endif
+  (void)use;
   IS(pion_aio_shutdown(io), 0);
+}
+static void expect_fallback(const char *why, int32_t error, int use) {
+  expect_backend(PION_AIO_AUTO, PION_AIO_EPOLL, "", why, 0);
+#ifdef FIBERS
+  expect_backend(PION_AIO_FIBERS, PION_AIO_FIBERS, "epoll, since ", why, use);
+#endif
+  IS(pion_aio_open(PION_AIO_URING, 4), error); /* asked for by name: never another one in silence */
 }
 static void test_fallback(int uring) {
   pion_aio_test_refuse_uring(1);
-  expect_fallback("io_uring_setup", -EPERM);
+  expect_fallback("io_uring_setup", -EPERM, 1);
   if (uring) {
     pion_aio_test_refuse_uring(2);
-    expect_fallback("io_uring_enter", -EPERM);
+    expect_fallback("io_uring_enter", -EPERM, 1);
     pion_aio_test_refuse_uring(6);
-    expect_fallback("lacks an operation", -EOPNOTSUPP);
+    expect_fallback("lacks an operation", -EOPNOTSUPP, 1);
   }
   pion_aio_test_refuse_uring(0);
-  /* As a container does it. */
-  for (int nr = 0; nr < (uring ? 2 : 1); nr++) {
+  /* As a container does it. Its rules may not know `epoll_pwait2` either, and say so in one way or another. */
+  static const struct { int nr, pwait2; } rules[] = {{__NR_io_uring_setup, 0}, {__NR_io_uring_setup, EPERM}, {__NR_io_uring_setup, ENOSYS}, {__NR_io_uring_setup, EACCES}, {__NR_io_uring_enter, 0}};
+  for (int i = 0; i < (uring ? 5 : 4); i++) {
+    int enter = rules[i].nr == __NR_io_uring_enter, no = rules[i].pwait2;
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
       struct sock_filter f[] = {
           BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-          BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr ? __NR_io_uring_enter : __NR_io_uring_setup, 0, 1),
+          BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, rules[i].nr, 0, 1),
           BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+          BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 441 /* `epoll_pwait2`, everywhere */, 0, 1),
+          BPF_STMT(BPF_RET | BPF_K, no ? SECCOMP_RET_ERRNO | no : SECCOMP_RET_ALLOW),
           BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
       };
-      struct sock_fprog prog = {4, f};
+      struct sock_fprog prog = {sizeof f / sizeof *f, f};
       if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)) _exit(77);
-      expect_fallback(nr ? "io_uring_enter" : "io_uring_setup", -EPERM);
+#ifdef __SANITIZE_THREAD__
+      int use = 0; /* it hears of no stack in a process that had more than one when it was forked */
+#else
+      int use = 1;
+#endif
+      expect_fallback(enter ? "io_uring_enter" : "io_uring_setup", -EPERM, use);
       _exit(0);
     }
     int st;
@@ -3350,7 +3374,7 @@ static void test_fallback(int uring) {
       CHECK(next >= 0 && !close(next));
       struct rlimit most = {(rlim_t)next + 1, (rlim_t)next + 1};
       CHECK(!setrlimit(RLIMIT_NOFILE, &most));
-      expect_fallback("no sockets", -EMFILE);
+      expect_fallback("no sockets", -EMFILE, 0);
       _exit(0);
     }
     int st;
@@ -3532,6 +3556,8 @@ static void test_why_not(void) {
 /* PION_AIO_ONLY=fibers, for whoever works on them: the sections of that name alone. */
 static int is_asked(const char *name) { const char *only = getenv("PION_AIO_ONLY"); return !only || !strcmp(only, name); }
 #define SECTION(mode, name, what) do { if (is_asked(name) && is_mine(__LINE__)) { g_mode = mode; g_name = name; what; } } while (0)
+/* `Fibers` as where the kernel gives no io_uring. */
+#define without_ring(what) do { pion_aio_test_refuse_uring(g_ringless = 1); what; pion_aio_test_refuse_uring(g_ringless = 0); } while (0)
 
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -3595,6 +3621,16 @@ int main(int argc, char **argv) {
     SECTION(PION_AIO_URING, "uring", test_backend());
     SECTION(PION_AIO_URING, "uring", test_kernels());
   }
+#ifdef FIBERS
+  SECTION(PION_AIO_EPOLL, "fibers on epoll", without_ring(RUN(test_fibers())));
+  SECTION(PION_AIO_EPOLL, "2 cores on epoll", without_ring(RUN(test_cores(2))));
+  SECTION(PION_AIO_EPOLL, "4 cores on epoll", without_ring(RUN(test_cores(4))));
+  SECTION(PION_AIO_FIBERS, "fibers on epoll", without_ring(RUN(test_why_not()); test_backend()));
+  SECTION(PION_AIO_EPOLL, "old fibers on epoll", without_ring(RUN(test_fibers_old())));
+#if !defined(__SANITIZE_THREAD__)
+  SECTION(PION_AIO_EPOLL, "fork on epoll", without_ring(RUN(test_set_fork())));
+#endif
+#endif
   SECTION(PION_AIO_EPOLL, "epoll", test_backend());
 #elif defined(_WIN32)
   g_name = "iocp";
@@ -3639,6 +3675,7 @@ int main(int argc, char **argv) {
 #endif
 #ifdef FIBERS
 #ifdef __linux__
+  SECTION(PION_AIO_FIBERS, "taken slots on epoll", without_ring(RUN(test_fiber_slots_taken())));
   if (io > 0)
 #endif
     SECTION(PION_AIO_FIBERS, "taken slots", RUN(test_fiber_slots_taken()));
@@ -3646,6 +3683,7 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_FAKE, "skip slots", RUN(test_skip_slots_keeps_free())); /* these last ones leave hardly any */
 #ifdef FIBERS
 #ifdef __linux__
+  SECTION(PION_AIO_FIBERS, "task slots on epoll", without_ring(RUN(test_fiber_slots())));
   if (io > 0)
 #endif
     SECTION(PION_AIO_FIBERS, "task slots", RUN(test_fiber_slots()));

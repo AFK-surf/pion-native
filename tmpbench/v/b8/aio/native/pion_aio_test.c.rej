@@ -1,0 +1,24 @@
+--- packages/aio/native/pion_aio_test.c
++++ packages/aio/native/pion_aio_test.c
+@@ -103,7 +103,7 @@ static void *watch_over(void *p) {
+ 
+ /* Pion's own, which a program has from its runtime. Closures here are plain memory; what is held is counted. */
+ static _Atomic int g_held;
+-typedef struct made { struct made *next; void (*drop)(void *); int refs; int64_t h; } made;
++typedef struct made { struct made *next; void (*drop)(void *); int refs; _Alignas(16) int64_t h; } made;
+ static made *g_made; /* what Pion has for a handle */
+ static pthread_mutex_t g_made_lock = PTHREAD_MUTEX_INITIALIZER;
+ void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *));
+@@ -113,9 +113,9 @@ void pion_rc_inc(void *o);
+ void pion_rc_dec(void *o);
+ void pion_enter_mt(void) {}
+ void pion_rc_freeze(void *o) { (void)o; }
+-void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *)) {
+-  made *m = calloc(1, sizeof *m);
+-  CHECK(m && size == 8 && tag == 4);
++void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *)) { /* a handle, or a channel */
++  made *m = calloc(1, sizeof *m + size);
++  CHECK(m && (tag == 8 || (size == 8 && tag == 4)));
+   *m = (made){.drop = drop, .refs = 1};
+   pthread_mutex_lock(&g_made_lock);
+   m->next = g_made;

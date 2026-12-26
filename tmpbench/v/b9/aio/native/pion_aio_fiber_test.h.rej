@@ -1,0 +1,45 @@
+--- packages/aio/native/pion_aio_fiber_test.h
++++ packages/aio/native/pion_aio_fiber_test.h
+@@ -786,18 +717,19 @@ static void test_fiber_let_go(int64_t io) {
+   atomic_store(&g_on_dec, lets_go);
+   IS(atomic_load(&g_ends), PION_AIO_E_STUCK);
+   IS(pion_aio_group_enter(one), 0);
+-  chan c[8]; /* a task may still be about to leave its own when the next one begins */
++  chan *c[8]; /* a task may still be about to leave its own when the next one begins */
+   for (int i = 0; i < 8; i++) {
+-    c[i] = (chan)CHAN(1);
+-    j[i] = (fjob){.io = one, .in = &c[i]};
++    c[i] = CHAN(1);
++    j[i] = (fjob){.io = one, .in = c[i]};
+     void *cell = &j[i];
+     CHECK((j[i].id = pion_aio_task_new(one)) > 0);
+     IS(pion_aio_task_start(j[i].id, (void *)(uintptr_t)ends_and_tells, &cell, 0), 0);
+-    IS(__wrap_pion_chan_recv(&c[i], &v), 0);
++    IS(__wrap_pion_chan_recv(c[i], &v), 0);
+   }
+   pion_aio_group_exit();
+   IS(pion_aio_shutdown(one), 0);
+   atomic_store(&g_on_dec, NULL);
++  for (int i = 0; i < 8; i++) pion_rc_dec(c[i]);
+ }
+ 
+ /* ---- `io.take` and `io.put`, with tasks of every kind ---- */
+@@ -1184,9 +1122,9 @@ static void test_fibers(void) {
+   test_fiber_left(io);
+   test_fiber_fair(io, 100);
+   test_fiber_fair(io, 300);
+-  test_fiber_late(io);
+   test_fiber_channels(io);
+   test_fiber_crowd(io);
++  test_chan(io);
+   test_fiber_door(io);
+   test_fiber_nested_cancel(io);
+   test_fiber_cancels(io);
+@@ -1952,7 +1893,6 @@ static void test_fibers_old(void) {
+   test_fiber_times(io);
+   test_fiber_time_among_busy(io);
+   test_fiber_pair_at_end(io);
+-  test_fiber_late(io);
+   test_fiber_batches(io);
+   test_fiber_calls(io);
+   IS(pion_aio_shutdown(io), 0);

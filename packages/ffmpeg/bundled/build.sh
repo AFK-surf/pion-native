@@ -493,10 +493,6 @@ fi
 # Where the source is: with the licences, since a program ships those.
 cp "$HERE/sources.tsv" "$P/licenses/"
 sed "s/@VERSION@/$(row ffmpeg | cut -f 2)/g" "$HERE/SOURCE.txt" >"$P/licenses/SOURCE.txt"
-[ -z "$AV1" ] || cat >>"$P/licenses/SOURCE.txt" <<'E'
-
-SVT-AV1 is the exception to that: this build makes two of its buffers larger (build_svtav1 in build.sh).
-E
 [ -z "$TEXT" ] || cat >>"$P/licenses/SOURCE.txt" <<'E'
 
 This build contains FreeType and is passed on under version 3 of the GNU Lesser General Public License

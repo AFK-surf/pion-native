@@ -449,6 +449,67 @@ test "http hop zero-byte dead pooled fd does not inflate request_count or retry_
   expect(ok_flag.load() == 1, "dead-pool test did not complete")
 }
 
+test "a 303 after a POST is followed by a GET without the headers of the body" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen redirect server")
+  let port = tcp_local_port(w, lfd)
+  let ok_flag = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          // The second answer is what the server saw, or nothing when the client gave up before it.
+          let answers = ["HTTP/1.1 303 See Other\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", ""]
+          for answer in answers {
+            let cfd = tcp_accept(w, lfd)
+            if cfd < 0 { break }
+            let mut raw = Bytes::new(0)
+            while find_header_end(raw) < 0 || (answer.length() > 0 && !bytes_to_raw_string(raw).ends_with("{\"a\":1}")) {
+              let chunk = tcp_read(w, cfd, 4096)
+              if chunk.length() == 0 { break }
+              raw = raw.concat(chunk.to_bytes())
+            }
+            let reply = if answer.length() > 0 { answer } else {
+              "HTTP/1.1 200 OK\r\nContent-Length: " + raw.length().to_string() + "\r\nConnection: close\r\n\r\n" + bytes_to_raw_string(raw)
+            }
+            let _ = tcp_write(w, cfd, reply)
+            tcp_close(w, cfd)
+          }
+          tcp_close(w, lfd)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let hop = HttpHop::new(HttpHopPolicy::{ ..HttpHopPolicy::local_http(), allow_redirects: true })
+          let resp = match hop.send(
+            w,
+            HttpHopRequest::{
+              method: "POST",
+              url: "http://127.0.0.1:" + port.to_string() + "/submit",
+              headers: [("Content-Length", "7"), ("Content-Type", "application/json"), ("Content-Encoding", "identity"), ("X-Kept", "yes")],
+              body: "{\"a\":1}".to_bytes(),
+              allow_redirects: true,
+            },
+          ) {
+            Ok(r) => r
+            Err(e) => panic("redirect to GET failed: " + e.to_string())
+          }
+          let seen = bytes_to_raw_string(resp.body)
+          expect(resp.status == 200 && seen.starts_with("GET /done HTTP/1.1\r\n"), "a GET follows: " + seen)
+          expect(seen.contains("X-Kept: yes\r\n"), "other headers stay: " + seen)
+          expect(!seen.contains("Content-Type") && !seen.contains("Content-Encoding") && !seen.contains("Content-Length: 7"), "headers of the body are gone: " + seen)
+          hop.close(w)
+          ok_flag.store(1)
+        }
+      )
+    }
+  )
+  expect(ok_flag.load() == 1, "redirect test did not complete")
+}
+
 test "http hop send_stream streams multi-chunk request and response bodies" (w : World) {
   let lfd = tcp_listen(w, "127.0.0.1", 0)
   expect(lfd >= 0, "listen stream server")

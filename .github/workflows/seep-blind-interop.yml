@@ -5,11 +5,19 @@ on:
     branches: [main]
     paths:
       - 'packages/seep_blind_host/**'
+      - 'packages/seep_runtime/**'
+      - 'packages/sqlite/**'
+      - 'packages/fs_ops/**'
+      - 'pion.lock'
       - 'scripts/seep-blind-interop*'
       - '.github/workflows/seep-blind-interop.yml'
   pull_request:
     paths:
       - 'packages/seep_blind_host/**'
+      - 'packages/seep_runtime/**'
+      - 'packages/sqlite/**'
+      - 'packages/fs_ops/**'
+      - 'pion.lock'
       - 'scripts/seep-blind-interop*'
       - '.github/workflows/seep-blind-interop.yml'
   workflow_dispatch:

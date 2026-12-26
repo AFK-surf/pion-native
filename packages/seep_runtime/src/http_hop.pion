@@ -2015,6 +2015,18 @@ fn strip_host_header(headers : Array[(String, String)]) -> Array[(String, String
   out
 }
 
+///| Without the headers that describe the body a request no longer has (RFC 9110, section 15.4.4).
+fn strip_body_headers(headers : Array[(String, String)]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for header in headers {
+    let (k, _) = header
+    if !ascii_eq_icase(k, "content-length") && !ascii_eq_icase(k, "content-type") && !ascii_eq_icase(k, "content-encoding") {
+      out.push(header)
+    }
+  }
+  out
+}
+
 fn retry_delay_ms(w : World, resp : HttpHopResponse, attempt : Int, max_delay : Int64) -> Int64 {
   match resp.header("retry-after") {
     Some(raw) =>
@@ -2129,6 +2141,7 @@ pub fn HttpHop::send_with_attempts(
       if final_resp.status == 303 {
         cur_method = "GET"
         cur_body = Bytes::new(0)
+        cur_headers = strip_body_headers(cur_headers)
       }
       cur_url = next_url
       redirects = redirects + 1

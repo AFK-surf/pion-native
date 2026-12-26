@@ -122,12 +122,19 @@ fn Measured::kb_per_s(self : Measured) -> Int64 {
   self.received.to_int64() / max_of(self.elapsed_ms, 1L)
 }
 
-fn Measured::line(self : Measured, name : String, payload : Int64) -> String {
-  let hundredths = self.kb_per_s() / 10L
+///| Bytes in a time, as MB/s with two decimals.
+fn mb_per_s(bytes : Int64, ms : Int64) -> String {
+  let hundredths = bytes / max_of(ms, 1L) / 10L
   let rest = hundredths % 100L
+  (hundredths / 100L).to_string() + "." + (if rest < 10L { "0" } else { "" }) + rest.to_string()
+}
+
+///| `logical_mb_s` counts the content, which is there only at the end, and `udp_mb_s` everything that
+///| arrived for it: headers, acknowledgements and what was sent twice too.
+fn Measured::line(self : Measured, name : String, payload : Int64) -> String {
   "seep_budget run=" + name + " synced=" + self.synced.to_string() + " payload_kb=" + (payload / 1000L).to_string() +
-  " elapsed_ms=" + self.elapsed_ms.to_string() + " throughput_mb_s=" + (hundredths / 100L).to_string() + "." +
-  (if rest < 10L { "0" } else { "" }) + rest.to_string() + " max_stall_ms=" + self.max_stall_ms.to_string() + " max_poll_ms=" + self.max_poll_ms.to_string() +
+  " elapsed_ms=" + self.elapsed_ms.to_string() + " logical_mb_s=" + mb_per_s(if self.synced { payload } else { 0L }, self.elapsed_ms) +
+  " udp_mb_s=" + mb_per_s(self.received.to_int64(), self.elapsed_ms) + " max_stall_ms=" + self.max_stall_ms.to_string() + " max_poll_ms=" + self.max_poll_ms.to_string() +
   " stream_resets=" + self.stream_resets.to_string() + " peak_cwnd_kb=" + (self.peak_cwnd / 1024L).to_string() +
   " packets_sent=" + self.packets_sent.to_string() + " packets_lost=" + self.packets_lost.to_string() +
   " db_kb=" + self.db_kb.to_string() + " wal_kb=" + self.wal_kb.to_string()
@@ -383,13 +390,17 @@ struct Restarts {
   mut moves : SeepNode
   mut round : Int
   mut begun_us : Int64
+  ///| What each had stored once it wrote its own row of the round.
+  mut stored : (Int, Int)
   mut took : Array[Int64]
   mut max_poll_ms : Int64
 }
 
 ///| Restarts in a row, each while the peer still remembers the connection before.
 let restart_rounds : Int = 3
-let restart_budget_ms : Int64 = 3000L
+///| How long a round may take when the peer was told of the end, and when it was not.
+let close_budget_ms : Int64 = 2500L
+let silent_budget_ms : Int64 = 3000L
 
 fn Restarts::new(w : World, dir : String, seed : Int, moves_first : Bool, is_silent : Bool) -> Restarts {
   let domain = test_domain()
@@ -405,7 +416,7 @@ fn Restarts::new(w : World, dir : String, seed : Int, moves_first : Bool, is_sil
   let moves = node_on(w, id_moves, ok(NodeStore::open(own + "/moves.db")), seed + 2, ip)
   let _ = ok(stays.add_group(GroupConfig::{ domain, identity: id_stays, roster, keys }, now_us()))
   let run = Restarts::{
-    name, domain, id_stays, id_moves, roster, keys, group, dir: own, seed, is_silent, stays, moves, round: 0, begun_us: now_us(), took: [], max_poll_ms: 0L,
+    name, domain, id_stays, id_moves, roster, keys, group, dir: own, seed, is_silent, stays, moves, round: 0, begun_us: now_us(), stored: (0, 0), took: [], max_poll_ms: 0L,
   }
   run.join(w)
   // The one that stays dials too, so later it keeps trying an address where nobody listens any more.
@@ -421,6 +432,12 @@ fn Restarts::join(self : Restarts, w : World) -> Unit {
   let seq = self.round.to_int64() + 1L
   ok(self.moves.apply_local_delta(w, self.group, make_text_delta(self.id_moves.device_card().actor_id(), seq, "moves/" + n, "v", "round " + n), now_us()))
   ok(self.stays.apply_local_delta(w, self.group, make_text_delta(self.id_stays.device_card().actor_id(), seq, "stays/" + n, "v", "round " + n), now_us()))
+  self.stored = self.deltas()
+}
+
+fn Restarts::deltas(self : Restarts) -> (Int, Int) {
+  guard self.stays.group_stats(self.group) is Some(stays) && self.moves.group_stats(self.group) is Some(moves) else { panic("stats") }
+  (stays.deltas_persisted, moves.deltas_persisted)
 }
 
 fn Restarts::restart(self : Restarts, w : World) -> Unit {
@@ -445,12 +462,15 @@ fn Restarts::step(self : Restarts, w : World) -> Unit {
   }
   if self.took.length() > self.round { return }
   let ms = (now_us() - self.begun_us) / 1000L
+  let (stays, moves) = self.deltas()
   expect(
-    ms < restart_budget_ms,
-    self.name + ": round " + self.round.to_string() + " took over " + ms.to_string() + " ms, the longest poll " + self.max_poll_ms.to_string() + " ms",
+    ms < (if self.is_silent { silent_budget_ms } else { close_budget_ms }),
+    self.name + ": round " + self.round.to_string() + " took over " + ms.to_string() + " ms, the longest poll " + self.max_poll_ms.to_string() +
+    " ms, deltas stored " + stays.to_string() + " and " + moves.to_string() + " after " + self.stored.0.to_string() + " and " + self.stored.1.to_string(),
   )
-  // Each holds a row of its own, so equal states mean that both rows crossed.
-  if ok(self.stays.group_projection(self.group)) == ok(self.moves.group_projection(self.group)) {
+  // Each holds a row of its own, so equal states mean that both rows crossed, and both were stored.
+  if stays > self.stored.0 && moves > self.stored.1 &&
+  ok(self.stays.group_projection(self.group)) == ok(self.moves.group_projection(self.group)) {
     self.took.push(ms)
     if self.round < restart_rounds { self.restart(w) }
   }

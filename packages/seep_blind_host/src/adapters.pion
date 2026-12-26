@@ -1374,20 +1374,14 @@ fn WebDavBlindStore::put_stream_op(
     Ok(b) => base64::hex_encode(b)
     Err(e) => return Err(local_failure(BlindHostError::Fs(e)))
   }
-  let plan = match seep_webdav::plan_atomic_publish(self.cfg, ".tmp", "blind", rnd, name, Bytes::new(0), false) {
+  let plan = match seep_webdav::plan_atomic_publish_stream(self.cfg, ".tmp", "blind", rnd, name, content_length, false) {
     Ok(p) => p
     Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
   }
   if self.ensure_parent_dirs(plan.temp_rel_path) is Err(e) {
     return Err(e)
   }
-  // The empty planning body does not describe the actual stream length.
-  let headers : Array[(String, String)] = []
-  for header in plan.put_request.headers {
-    if ascii_lower_str(header.name) != "content-length" {
-      headers.push((header.name, header.value))
-    }
-  }
+  let headers = hop_headers_from_webdav(plan.put_request.headers)
   let put_headers = merge_extra_headers(headers, self.extra_headers)
   let (put_res, put_attempts) = self.hop.send_stream_with_attempts(
     self.world,

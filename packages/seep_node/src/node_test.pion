@@ -142,6 +142,7 @@ fn bind_node(
   profile : KeepAliveProfile,
   ent_seed : Int,
   relay_trust : seep_p2p::RelayTrustMode = seep_p2p::RelayTrustMode::WebPki,
+  at : String = "127.0.0.1:0",
 ) -> SeepNode {
   let cfg = NodeConfig::{
     ..NodeConfig::new(make_secret_for(id)),
@@ -149,7 +150,7 @@ fn bind_node(
     relay_trust: relay_trust,
     profile: profile,
   }
-  let bind_addr = match udp::SocketAddr::parse("127.0.0.1:0") {
+  let bind_addr = match udp::SocketAddr::parse(at) {
     Some(a) => a
     None => panic("loopback addr")
   }
@@ -992,4 +993,224 @@ test "a peer known only by its ID connects once the LAN beacon finds it" (w : Wo
   expect(poll_pair_until(w, a, b, 5000L, fn() -> Bool { a.peer_path(b.id()).is_some() }), "connected")
   a.close(w, now_us())
   b.close(w, now_us())
+}
+
+///| A pair without a relay of which `a` went away with a CONNECTION_CLOSE after both agreed. `b` got its
+///| address from the LAN beacon, or with `is_manual` from `add_peer`, and waits before it dials again.
+struct Gone {
+  domain : seep::AppDomain
+  id_a : seep::DeviceIdentity
+  roster : seep::SignedRoster
+  keys : seep::EpochKeys
+  group : Bytes
+  b : SeepNode
+  a_id : seep_quic::EndpointId
+  a_port : Int
+}
+
+///| A peer that is gone is dialed again after 30 s.
+let slow_redial : KeepAliveProfile = KeepAliveProfile::Custom(250L, 1200L, 1500L, 30000L, 60000L)
+
+fn Gone::new(w : World, seed : Int, profile : KeepAliveProfile, is_manual : Bool) -> Gone {
+  let domain = test_domain()
+  let id_a = make_identity(domain, seed)
+  let id_b = make_identity(domain, seed + 100)
+  let (roster, keys) = make_group(domain, id_a, id_b, seed + 200)
+  let group = roster.group_id()
+  let store = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let b = bind_node(w, id_b, store, [], profile, seed + 1)
+  expect(b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now_us()).is_ok(), "group b")
+  let a = bind_node(w, id_a, match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }, [], KeepAliveProfile::Desktop, seed + 2)
+  let a_port = match a.driver.local_addr() { Ok(at) => at.port; Err(e) => panic(e.to_string()) }
+  let gone = Gone::{ domain, id_a, roster, keys, group, b, a_id: a.id(), a_port }
+  gone.write(w, a, 1L)
+  let print = id_a.device_card().fingerprint()
+  let addr = if is_manual { a.addr() } else { seep_quic::EndpointAddr::new(a.id()) }
+  expect(b.add_peer(w, addr, Some(print), [group], now_us()).is_ok(), "peer")
+  if !is_manual {
+    // The first of them leads nowhere.
+    gone.find(w, "192.0.2.10", 7001)
+    gone.find(w, "127.0.0.1", a_port)
+  }
+  expect(poll_pair_until(w, a, b, 5000L, fn() -> Bool { gone.agree(a) }), "the first sync")
+  a.close(w, now_us())
+  let until = now_ms() + 5000L
+  while b.is_peer_connected(gone.a_id) && now_ms() < until {
+    expect(b.poll(w, now_us()).is_ok(), "poll")
+    sleep_ms(w, 2)
+  }
+  let p = gone.peer()
+  expect(p.active_conn.is_none() && p.dialing_conn.is_none() && p.next_dial_us > now_us(), "it waits")
+  gone
+}
+
+///| The LAN beacon of `b` finds `a`.
+fn Gone::find(self : Gone, w : World, ip : String, port : Int) -> Unit {
+  let peer = lan_peer(seep_lan::BeaconMode::GroupPeer, self.id_a.device_card().fingerprint(), ip, port)
+  expect(self.b.handle_net_event(w, seep_p2p::NetEvent::LanPeerFound(peer), now_us()).is_ok(), "found")
+}
+
+///| Take the port that `a` had, so that nothing answers there and nobody else gets it.
+fn Gone::mute_port(self : Gone) -> udp::UdpSocket {
+  guard udp::SocketAddr::parse("127.0.0.1:" + self.a_port.to_string()) is Some(old) && udp::UdpSocket::bind(old) is Ok(mute) else {
+    panic("hold the old port")
+  }
+  mute
+}
+
+///| Wait until `b` dials the port that `a` had, and return that dial.
+fn Gone::dial_of_old_port(self : Gone, w : World) -> UInt64 {
+  let until = now_ms() + 5000L
+  while now_ms() < until {
+    expect(self.b.poll(w, now_us()).is_ok(), "poll")
+    if self.peer().dialing_conn is Some(h) {
+      guard self.b.driver.connection_path(h) is Some(seep_quic::PathKind::Direct(at)) else { panic("no direct dial") }
+      expect(at.to_string() == "127.0.0.1:" + self.a_port.to_string(), "dials " + at.to_string())
+      return h
+    }
+    sleep_ms(w, 2)
+  }
+  panic("no dial of the old port")
+}
+
+///| The dial `old` was given up at `t` or later, and one of where `a` is now takes its place and syncs soon.
+fn Gone::expect_moved(self : Gone, w : World, a : SeepNode, old : UInt64, t : Int64) -> Unit {
+  let p = self.peer()
+  expect(p.dialing_conn.is_none() && self.b.conn_peer.get(old).is_none() && self.b.driver.connection_path(old).is_none(), "the old dial is given up")
+  expect(p.next_dial_us >= t && p.next_dial_us <= now_us() && p.backoff_ms == self.b.reconnect_min_ms, "the backoff is over")
+  expect(self.b.poll(w, now_us()).is_ok(), "poll")
+  self.expect_dialing()
+  let next = p.dialing_conn
+  // An application gives what the beacon found to `add_peer`, and some give the same address again and again.
+  for _ in 0..<2 { expect(self.b.add_peer(w, a.addr(), None, [self.group], now_us()).is_ok(), "the same address") }
+  expect(p.dialing_conn == next, "the new dial goes on")
+  expect(poll_pair_until(w, a, self.b, 2000L, fn() -> Bool { self.agree(a) }), "synced within 2 s")
+}
+
+///| `a` comes up again with an empty store, at `at`, and writes something new. It does not know `b`.
+fn Gone::back(self : Gone, w : World, at : String, seed : Int) -> SeepNode {
+  let store = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let a = bind_node(w, self.id_a, store, [], KeepAliveProfile::Desktop, seed, at=at)
+  self.write(w, a, 2L)
+  a
+}
+
+fn Gone::write(self : Gone, w : World, a : SeepNode, seq : Int64) -> Unit {
+  expect(a.add_group(GroupConfig::{ domain: self.domain, identity: self.id_a, roster: self.roster, keys: self.keys }, now_us()).is_ok(), "group a")
+  let delta = make_text_delta(self.id_a.device_card().actor_id(), seq, "k/" + seq.to_string(), "v", "text")
+  expect(a.apply_local_delta(w, self.group, delta, now_us()).is_ok(), "write")
+}
+
+fn Gone::peer(self : Gone) -> PeerRecord {
+  match self.b.peers.get(self.a_id.to_hex()) { Some(p) => p; None => panic("record") }
+}
+
+fn Gone::agree(self : Gone, a : SeepNode) -> Bool {
+  match (a.group_projection(self.group), self.b.group_projection(self.group)) {
+    (Ok(pa), Ok(pb)) => pa == pb
+    _ => false
+  }
+}
+
+///| `b` dials, and the peer and the connection know each other.
+fn Gone::expect_dialing(self : Gone) -> Unit {
+  guard self.peer().dialing_conn is Some(h) else { panic("no dial has begun") }
+  expect(self.b.conn_peer.get(h) is Some(id) && id.to_hex() == self.a_id.to_hex(), "the dial is not known as one to the peer")
+}
+
+test "a new address for a known peer is dialed at once, not after its backoff" (w : World) {
+  let gone = Gone::new(w, 6800, slow_redial, false)
+  let mute = gone.mute_port()
+  let a = gone.back(w, "127.0.0.1:0", 6803)
+  let print = gone.id_a.device_card().fingerprint()
+  let t = now_us()
+  expect(gone.b.add_peer(w, a.addr(), Some(print), [gone.group], t).is_ok(), "new address")
+  expect(addrs_text(gone.b, gone.a_id).contains("127.0.0.1:" + gone.a_port.to_string()), "the old address is still known")
+  let p = gone.peer()
+  expect(p.next_dial_us == t && p.backoff_ms == gone.b.reconnect_min_ms, "the backoff is over")
+  expect(gone.b.poll(w, t).is_ok(), "poll")
+  gone.expect_dialing()
+  expect(poll_pair_until(w, a, gone.b, 5000L, fn() -> Bool { gone.agree(a) }), "synced through the new address")
+  a.close(w, now_us())
+  gone.b.close(w, now_us())
+  let _ = mute.close()
+}
+
+test "dial_peer dials a peer at once, and only one that is neither connected nor dialed" (w : World) {
+  let gone = Gone::new(w, 7100, slow_redial, false)
+  let a = gone.back(w, "127.0.0.1:" + gone.a_port.to_string(), 7103)
+  let dial = fn(id : seep_quic::EndpointId) -> Bool {
+    match gone.b.dial_peer(w, id, now_us()) { Ok(begun) => begun; Err(e) => panic(e.to_string()) }
+  }
+  expect(!dial(gone.b.id()), "an unknown peer")
+  expect(dial(gone.a_id), "a peer that waits")
+  gone.expect_dialing()
+  let handles = gone.b.conn_peer.length()
+  expect(!dial(gone.a_id) && gone.b.conn_peer.length() == handles, "a peer that is being dialed")
+  expect(poll_pair_until(w, a, gone.b, 5000L, fn() -> Bool { gone.agree(a) }), "synced")
+  let p = gone.peer()
+  expect(p.active_conn.is_some() && p.dialing_conn.is_none() && p.backoff_ms == gone.b.reconnect_min_ms, "the dial has ended")
+  expect(!dial(gone.a_id), "a connected peer")
+  a.close(w, now_us())
+  gone.b.close(w, now_us())
+}
+
+test "a dial that cannot begin is an error and counts as a failed attempt" (w : World) {
+  let domain = test_domain()
+  let store = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
+  let n = bind_node(w, make_identity(domain, 7400), store, [], KeepAliveProfile::Desktop, 7401)
+  let id = make_secret_for(make_identity(domain, 7500)).public()
+  let t = now_us()
+  expect(n.add_peer(w, seep_quic::EndpointAddr::new(id), None, [], t).is_ok(), "a peer without an address")
+  expect(n.dial_peer(w, id, t) is Err(NodeError::Net(_)), "no way there")
+  guard n.peers.get(id.to_hex()) is Some(p) else { panic("record") }
+  expect(p.dialing_conn.is_none() && n.conn_peer.length() == 0, "nothing is left of it")
+  expect(p.next_dial_us == t + n.reconnect_min_ms * 1000L && p.backoff_ms > n.reconnect_min_ms, "the next attempt waits")
+  n.close(w, t)
+}
+
+test "a new address takes the place of a dial of the old one" (w : World) {
+  let gone = Gone::new(w, 7600, KeepAliveProfile::Desktop, true)
+  let mute = gone.mute_port()
+  let old = gone.dial_of_old_port(w)
+  let a = gone.back(w, "127.0.0.1:0", 7603)
+  let t = now_us()
+  expect(gone.b.add_peer(w, a.addr(), None, [gone.group], t).is_ok(), "new address")
+  gone.expect_moved(w, a, old, t)
+  a.close(w, now_us())
+  gone.b.close(w, now_us())
+  let _ = mute.close()
+}
+
+test "a new port on the LAN takes the place of a dial of the old one" (w : World) {
+  let gone = Gone::new(w, 7900, KeepAliveProfile::Desktop, false)
+  let mute = gone.mute_port()
+  let old = gone.dial_of_old_port(w)
+  let a = gone.back(w, "127.0.0.1:0", 7903)
+  let port = match a.driver.local_addr() { Ok(at) => at.port; Err(e) => panic(e.to_string()) }
+  // What is known already changes nothing.
+  gone.find(w, "127.0.0.1", gone.a_port)
+  expect(gone.peer().dialing_conn == Some(old), "the dial goes on")
+  let t = now_us()
+  gone.find(w, "127.0.0.1", port)
+  gone.expect_moved(w, a, old, t)
+  a.close(w, now_us())
+  gone.b.close(w, now_us())
+  let _ = mute.close()
+}
+
+test "the same address again, or none, leaves the backoff as it is" (w : World) {
+  let gone = Gone::new(w, 8200, slow_redial, true)
+  let p = gone.peer()
+  let (next, backoff) = (p.next_dial_us, p.backoff_ms)
+  expect(backoff > gone.b.reconnect_min_ms, "it has grown")
+  let other = det_bytes(8203, 32)
+  let same = p.addr
+  for addr in [same, seep_quic::EndpointAddr::new(gone.a_id)] {
+    expect(gone.b.add_peer(w, addr, None, [gone.group, other], now_us()).is_ok(), "again")
+    expect(gone.b.poll(w, now_us()).is_ok(), "poll")
+    expect(p.next_dial_us == next && p.backoff_ms == backoff && p.dialing_conn.is_none(), "it still waits")
+  }
+  expect(p.groups.length() == 2, "the second group is there")
+  gone.b.close(w, now_us())
 }

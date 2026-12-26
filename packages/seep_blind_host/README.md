@@ -8,7 +8,7 @@ Native passive-storage host for [Seep](https://github.com/AFK-surf/pion-packages
 
 - **Storage adapters (`seep::BlindStore`)**:
   - `S3BlindStore`: AWS SigV4 over `seep_runtime::HttpHop`, `HEAD` existence checks, `Range` reads, clock-skew recovery, and streaming `put_stream` / `get_stream`.
-  - `WebDavBlindStore`: `PROPFIND Depth: 0` existence checks, atomic `PUT temp` + `MOVE` (`Overwrite: F`), recursive listing, `Range` reads, and streaming `put_stream` / `get_stream`.
+  - `WebDavBlindStore`: `PROPFIND Depth: 0` existence checks, atomic `PUT temp` + `MOVE` (`Overwrite: F`), recursive listing, `Range` reads, and streaming `put_stream` / `get_stream`. With several writers, atomic publishing depends on a server whose `MOVE` with `Overwrite: F` is itself atomic, such as `rclone` or Go `x/net/webdav`; a light single-writer server such as `dufs` 0.49.0 honors `Overwrite: F` only for requests that come one after another.
   - `MailboxBlindStore`: Relay `/v1/mailbox/` adapter over `seep_mailbox::MailboxStore` (`can_delete() == false`, automatically disabling client-side garbage collection).
   - `seep::SeepError` cannot say why a server refused, so every adapter keeps it: `last_error()` gives the `BlindHostError` of the last operation and `last_http_status()` the status it failed with. Both are `None` after an operation that succeeded. Threads that share a store share them too.
 - **Durable SQLite row persistence (`BlindStateDb`)**:

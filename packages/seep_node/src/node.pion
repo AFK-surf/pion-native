@@ -411,7 +411,10 @@ fn SeepNode::start_group(
   Ok(gs)
 }
 
-///| Register a peer for one or more sync groups and initiate connection if needed.
+///| Register a peer for one or more sync groups and initiate connection if needed. For a peer that is
+///| already registered `addr` replaces the address given before. If it names a new way to a peer that is
+///| not connected, a dial of the old address is given up and the next `poll` dials without waiting out the
+///| backoff. The same address again, or none, leaves the dial and the backoff as they are.
 pub fn SeepNode::add_peer(
   self : SeepNode,
   w : World,
@@ -425,6 +428,7 @@ pub fn SeepNode::add_peer(
   for g in group_ids { g_hexes.push(base64::hex_encode(g)) }
   match self.peers.get(peer_hex) {
     Some(existing) => {
+      let is_new = has_addr_target(addr) && !same_endpoint_addr(existing.addr, addr)
       existing.addr = addr
       for gh in g_hexes {
         if !existing.groups.contains(gh) {
@@ -434,7 +438,14 @@ pub fn SeepNode::add_peer(
           self.stream_backoff_ms.remove(rk)
         }
       }
+      let is_redial = is_new && existing.active_conn.is_none()
+      // Before the network learns the address, because a dial that fails later moves on from the first one.
+      if is_redial {
+        let direct = if addr.addrs.length() > 0 { Some(addr.addrs[0]) } else { None }
+        self.cancel_superseded_dial(w, existing, addr.relay_url, direct, now_us)
+      }
       let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::AddPeerAddr(addr, seep_quic::AddrSource::Manual))
+      if is_redial { self.reset_peer_backoff(existing, now_us) }
     }
     None => {
       let rec = PeerRecord::{
@@ -453,6 +464,76 @@ pub fn SeepNode::add_peer(
     }
   }
   Ok(())
+}
+
+fn has_addr_target(addr : seep_quic::EndpointAddr) -> Bool {
+  addr.relay_url.is_some() || addr.addrs.length() > 0
+}
+
+fn same_endpoint_addr(a : seep_quic::EndpointAddr, b : seep_quic::EndpointAddr) -> Bool {
+  if a.relay_url != b.relay_url || a.addrs.length() != b.addrs.length() { return false }
+  for i in 0..<a.addrs.length() {
+    if a.addrs[i].to_string() != b.addrs[i].to_string() { return false }
+  }
+  true
+}
+
+///| Give up the dial of `p` if it goes elsewhere than the next one would: through `relay`, or else to
+///| `direct`. A dial of an address where nobody listens any more would last until its idle timeout.
+fn SeepNode::cancel_superseded_dial(
+  self : SeepNode,
+  w : World,
+  p : PeerRecord,
+  relay : Option[String],
+  direct : Option[netaddr::SocketAddr],
+  now_us : Int64,
+) -> Unit {
+  guard p.dialing_conn is Some(h) else { return }
+  let is_superseded = match self.driver.connection_path(h) {
+    Some(seep_quic::PathKind::Direct(at)) => relay.is_some() || (direct is Some(next) && next.to_string() != at.to_string())
+    Some(seep_quic::PathKind::Relay(at)) => relay is Some(next) && next != at
+    _ => false
+  }
+  if !is_superseded { return }
+  p.dialing_conn = None
+  self.conn_peer.remove(h)
+  let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::CloseConnection(h, 0UL, "peer address updated"))
+}
+
+///| Start the backoff of `p` anew, and dial at the next `poll` unless a dial is still on its way.
+fn SeepNode::reset_peer_backoff(self : SeepNode, p : PeerRecord, now_us : Int64) -> Unit {
+  p.backoff_ms = self.reconnect_min_ms
+  if p.dialing_conn.is_none() { p.next_dial_us = now_us }
+}
+
+///| Dial a registered peer now, whatever its backoff says. `Ok(true)` means that a dial has begun, and
+///| `Ok(false)` that there is nothing to do: the peer is unknown, connected or being dialed. A dial that
+///| cannot begin is an error and, as in `poll`, counts as a failed attempt.
+pub fn SeepNode::dial_peer(
+  self : SeepNode,
+  w : World,
+  peer_id : seep_quic::EndpointId,
+  now_us : Int64,
+) -> Result[Bool, NodeError] {
+  guard self.peers.get(peer_id.to_hex()) is Some(p) else { return Ok(false) }
+  if p.active_conn.is_some() || p.dialing_conn.is_some() { return Ok(false) }
+  self.start_peer_dial(w, p, now_us)?
+  Ok(true)
+}
+
+///| The only way a dial begins, which keeps the record of the peer and `conn_peer` in step.
+fn SeepNode::start_peer_dial(self : SeepNode, w : World, p : PeerRecord, now_us : Int64) -> Result[Unit, NodeError] {
+  match self.driver.connect(w, now_us, p.addr, seep::seep_alpn) {
+    Ok(h) => {
+      p.dialing_conn = Some(h)
+      self.conn_peer.set(h, p.peer_id)
+      Ok(())
+    }
+    Err(e) => {
+      self.schedule_peer_backoff(p, now_us)
+      Err(NodeError::Net(e.to_string()))
+    }
+  }
 }
 
 ///| Apply a local CRDT delta batch to `group_id`, persisting it durably and broadcasting to peers.
@@ -574,13 +655,8 @@ pub fn SeepNode::poll(self : SeepNode, w : World, now_us : Int64) -> Result[Unit
   // 1. Dial disconnected peers whose backoff timer has elapsed.
   for peer_hex in self.peers.keys() {
     if self.peers.get(peer_hex) is Some(p) && p.active_conn.is_none() && p.dialing_conn.is_none() && now_us >= p.next_dial_us {
-      match self.driver.connect(w, now_us, p.addr, seep::seep_alpn) {
-        Ok(h) => {
-          p.dialing_conn = Some(h)
-          self.conn_peer.set(h, p.peer_id)
-        }
-        Err(_) => self.schedule_peer_backoff(p, now_us)
-      }
+      // One that cannot begin is tried again after the backoff.
+      let _ = self.start_peer_dial(w, p, now_us)
     }
   }
 
@@ -793,18 +869,23 @@ fn SeepNode::update_lan_peer(self : SeepNode, w : World, peer : seep_lan::LanPee
   for peer_hex in self.peers.keys() {
     guard self.peers.get(peer_hex) is Some(p) else { continue }
     if p.peer_id.to_bytes() != peer.id && p.expected_fingerprint != Some(peer.id) { continue }
-    let addrs : Array[netaddr::SocketAddr] = []
+    // What was just found goes first, so that it is what the next dial tries.
+    let addrs : Array[netaddr::SocketAddr] = if found { [at] } else { [] }
+    let mut is_known = false
     if self.lan_peer_addrs.get(peer_hex) is Some(known) {
       for a in known {
+        if a.to_string() == at.to_string() { is_known = true }
         // One device listens on one port of an address. The beacon reports a new port without
         // taking the old one back, so what it finds replaces that.
         let same = if found { a.ip().eq(at.ip()) } else { a.to_string() == at.to_string() }
         if !same { addrs.push(a) }
       }
     }
-    if found { addrs.push(at) }
     if addrs.length() == 0 { self.lan_peer_addrs.remove(peer_hex) } else { self.lan_peer_addrs.set(peer_hex, addrs) }
 
+    let is_redial = found && !is_known && p.active_conn.is_none()
+    // An address or relay given to `add_peer` is dialed before what the beacon finds.
+    if is_redial && !has_addr_target(p.addr) { self.cancel_superseded_dial(w, p, None, Some(at), now_us) }
     let source = seep_quic::AddrSource::Discovery
     let command = if addrs.length() == 0 {
       seep_p2p::NetCommand::RemovePeerAddrs(p.peer_id, source)
@@ -813,10 +894,7 @@ fn SeepNode::update_lan_peer(self : SeepNode, w : World, peer : seep_lan::LanPee
       seep_p2p::NetCommand::AddPeerAddr(seep_quic::EndpointAddr::new(p.peer_id).with_addrs(addrs), source)
     }
     let _ = self.driver.apply(w, now_us, command)
-    if found && p.active_conn.is_none() && p.dialing_conn.is_none() {
-      p.backoff_ms = self.reconnect_min_ms
-      p.next_dial_us = now_us
-    }
+    if is_redial { self.reset_peer_backoff(p, now_us) }
   }
 }
 

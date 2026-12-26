@@ -1370,7 +1370,8 @@ export async function copyPictures(ff, {
       throw Object.assign(browserError('encode', new Error(msg)), { copying: true, videoCopyFailed: true });
     }
     onProgress?.(1);
-    const soundKind = !hasOutSound ? 'none' : copy === COPY.PICTURES ? 'encode' : 'copy';
+    const copiedSound = typeof job.soundCopied === 'function' ? job.soundCopied() : copy !== COPY.PICTURES;
+    const soundKind = !hasOutSound ? 'none' : copiedSound ? 'copy' : 'encode';
     return {
       memoryBytes: Math.max(peak, ff.memoryBytes), decodedBy: null, encodedBy: null, lengthUs: total,
       sound: soundKind,

@@ -116,6 +116,7 @@ export class Engine {
   last = 0;
   closed = false;
   denoisedPlaces = new Set();
+  probeCache = {};
 
   /** `prefer`: `{ decode: 'ffmpeg', encode: 'ffmpeg' }` leaves the browser's codecs alone, `draw: 'ffmpeg'` the graphics card. */
   constructor({ prefer = {} } = {}) {
@@ -621,7 +622,8 @@ class Media {
     const ownSound = this.hasSound(all);
     const hasSound = others.length > 0 || ownSound;
     const length = lengthUs(all);
-    const how = await this.ask('plan', { edit: this.given(edit), size, format, sound: ownSound, sounds: others, overlays: places, copy });
+    const { _probeCache, ...how } = await this.ask('plan', { edit: this.given(edit), size, format, sound: ownSound, sounds: others, overlays: places, copy, probeCache: this.engine.probeCache });
+    if (_probeCache) Object.assign(this.engine.probeCache, _probeCache);
     if (how.copy.possible && how.copy.bytes === undefined) {
       if (this.blob !== null) {
         how.copy.bytes = Math.round((this.blob.size * length) / this.durationUs);
@@ -762,8 +764,8 @@ class Media {
       }
       const readySounds = extra.length > 0 ? this.under(rawSounds, edit) : sounds;
       if (format !== 'gif') releaseDenoised = this.holdDenoised(all, extra);
-      result = await engine.exporter.call('export', {
-        file: this.fileFor(all), edit: this.given(edit), size, format, copy, sound: format !== 'gif' && this.hasSound(all), sounds: readySounds, overlays, handle, name: place?.name, sink,
+      const rawResult = await engine.exporter.call('export', {
+        file: this.fileFor(all), edit: this.given(edit), size, format, copy, sound: format !== 'gif' && this.hasSound(all), sounds: readySounds, overlays, handle, name: place?.name, sink, probeCache: engine.probeCache,
       }, {
         onProgress: emitProgress && denoiseShare > 0
           ? (info) => emitProgress({ ...info, progress: denoiseShare + (info.progress ?? 0) * (1 - denoiseShare) })
@@ -771,6 +773,9 @@ class Media {
         signal,
         settle: true,
       });
+      const { _probeCache, ...cleanResult } = rawResult;
+      if (_probeCache) Object.assign(engine.probeCache, _probeCache);
+      result = cleanResult;
     } catch (error) {
       await place?.letGo();
       throw error;

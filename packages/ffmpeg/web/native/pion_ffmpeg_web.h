@@ -14,7 +14,7 @@
 // export: pion_ffmpeg_set_log_level pion_ffmpeg_reader_open pion_ffmpeg_reader_close pion_ffmpeg_reader_info
 // export: pion_ffmpeg_reader_stream pion_ffmpeg_web_reader_sound
 // export: pion_ffmpeg_web_reader_seek_video pion_ffmpeg_web_reader_video
-// export: pion_ffmpeg_web_reader_cut pion_ffmpeg_web_reader_next_to pion_ffmpeg_web_reader_bytes
+// export: pion_ffmpeg_web_reader_cut pion_ffmpeg_web_reader_next_to pion_ffmpeg_web_reader_bytes pion_ffmpeg_web_reader_keyframe_bytes pion_ffmpeg_web_sound_plan
 // export: pion_ffmpeg_web_reader_config pion_ffmpeg_web_reader_scan pion_ffmpeg_web_job_open pion_ffmpeg_web_job_restart
 // export: pion_ffmpeg_web_job_step pion_ffmpeg_web_job_hurry pion_ffmpeg_web_job_views pion_ffmpeg_web_job_waiting
 // export: pion_ffmpeg_web_job_hide pion_ffmpeg_web_job_pass pion_ffmpeg_web_job_after
@@ -22,7 +22,7 @@
 // export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_push_sound pion_ffmpeg_web_job_packet
 // export: pion_ffmpeg_web_job_audio_packet
 // export: pion_ffmpeg_web_job_overlay pion_ffmpeg_web_job_copy_window pion_ffmpeg_web_job_copy_windows pion_ffmpeg_web_job_patch_audio_limit pion_ffmpeg_web_job_bridge_packet
-// export: pion_ffmpeg_web_job_video_frames pion_ffmpeg_web_job_join pion_ffmpeg_web_job_cover
+// export: pion_ffmpeg_web_job_video_frames pion_ffmpeg_web_job_sound_copied pion_ffmpeg_web_job_join pion_ffmpeg_web_job_cover
 // export: pion_ffmpeg_web_job_position pion_ffmpeg_web_job_finish pion_ffmpeg_web_job_close
 // export: pion_ffmpeg_web_gif_open pion_ffmpeg_web_gif_push pion_ffmpeg_web_gif_colours pion_ffmpeg_web_gif_finish
 // export: pion_ffmpeg_web_gif_close
@@ -67,6 +67,18 @@ int32_t pion_ffmpeg_web_reader_next_to(int64_t reader, int32_t index, int64_t at
 // Estimated output bytes of stream `index` between `start_us` and `end_us` from the container's packet index,
 // or -1 when the container does not expose per-packet sizes.
 int64_t pion_ffmpeg_web_reader_bytes(int64_t reader, int32_t index, int64_t start_us, int64_t end_us);
+
+// Byte size of a keyframe of stream `index` near `at_us` (max of nearest keyframe at/before and after `at_us`)
+// from the container's packet index, or -1 when the container does not expose per-packet sizes.
+int64_t pion_ffmpeg_web_reader_keyframe_bytes(int64_t reader, int32_t index, int64_t at_us);
+
+// Whether copying the sound of `n_runs` runs across `n_readers` open readers will succeed under COPY_ALL (`whole != 0`)
+// or COPY_PARTS AAC-LC smart-cut (`whole == 0`), using the exact same rules as `smart_init`, `copy_audio`,
+// `smart_close_left_tail`, and `smart_finish_run`. `runs` holds `n_runs * 3` int64_t values: `{ reader_idx, start_us, end_us }`.
+// `byte_budget` caps unindexed interior reads before jumping directly to the run tail (`< 0`: default 16 MiB).
+// Returns 1 if sound copy will succeed, 0 if sound must be re-encoded, or < 0 on bad args / OOM.
+int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, const int64_t *runs, int32_t n_runs,
+                                   int32_t whole, int64_t byte_budget);
 
 // The next sound of a reader, as pion_ffmpeg_reader_next gives it, but a damaged packet is left out where that one
 // fails. PION_FFMPEG_E_NO_STREAM: the input has none, or the reader was opened without.
@@ -276,6 +288,8 @@ int32_t pion_ffmpeg_web_job_bridge_packet(int64_t h, const uint8_t *data, int64_
 // Video packet accounting for a finished job: info[3] = { bridge_written, copied_written, muxed_nb_frames } for copy jobs,
 // or { 0, video_frames_in, muxed_nb_frames } for transcode jobs.
 int32_t pion_ffmpeg_web_job_video_frames(int64_t h, int64_t *info);
+// Whether a copy job kept the input's sound without re-encoding it (1 = copied, 0 = re-encoded or none).
+int32_t pion_ffmpeg_web_job_sound_copied(int64_t h);
 
 // How much of the output (us) is made.
 int64_t pion_ffmpeg_web_job_position(int64_t h);

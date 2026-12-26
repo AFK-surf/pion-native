@@ -13,8 +13,8 @@ import { isHevcBridgeWorthwhile, planCopy, probeBridgeFullRange, soundStays } fr
 import { cellsOf, coverContains, coverGrid, coverRect, coverStrength, heldBy } from '../src/cover.js';
 import { encodeWavInt16, interleaveInt16, isIdenticalChannels, makeSilentWavBlob, makeWavHeader, planChunks, prependReverseWarmup, RNNOISE_FRAME, WARMUP_FRAMES } from '../src/denoise.js';
 import { sweepPrivate } from '../src/files.js';
-import { dirtyIntervalsOf, planPatch } from '../src/patch.js';
-import { COPY, CUT, STEP } from '../src/ffmpeg.js';
+import { dirtyIntervalsOf, patchExport, planPatch } from '../src/patch.js';
+import { COPY, CUT, FfmpegError, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { copyPictures, transcode } from '../src/transcode.js';
 import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
@@ -3231,7 +3231,8 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     assert.equal(small.cleanWindows.length, 1);
     assert.deepEqual([small.cleanWindows[0].inStart, small.cleanWindows[0].inEnd], [4 * S, 20 * S]);
 
-    // Low-bitrate 1080p stream caps estimated encoded bytes at 2*sourceBitRate + videoBitRate/4 instead of full target bitrate.
+    // Low-bitrate 1080p stream caps bridge encoder target at 2*sourceBitRate + fullBitRate/4 instead of
+    // fullBitRate (keeping both encoder target and plan.copy.bytes proportional to low-bitrate sources).
     const lowBrGiven = {
       blob: { size: 1_750_000 },
       info: { video: 0, audio: null, durationUs: 20 * S, missing: null, streams: [makeStream({ width: 1920, height: 1080, fpsNum: 30, fpsDen: 1, bitRate: 700_000 })] },
@@ -3245,7 +3246,171 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     const lowBrPlan = await planPatch(ffFake, lowBrGiven, { possible: false, because: 'overlays', sound: 'none' });
     assert.equal(lowBrPlan.possible, true);
     assert.equal(lowBrPlan.patch, true);
-    assert.ok(lowBrPlan.bytes < 7_000_000, `low-bitrate 1080p estimate should not use full ~7.8 Mbps target, got ${lowBrPlan.bytes}`);
+    const expectedFloor = Math.round(700_000 * 2 + 8_000_000 / 4);
+    assert.equal(lowBrPlan.smartEncoder.bitrate, expectedFloor);
+    const copiedEst = Math.round((10 * S * 2_000_000) / 8e6);
+    const minHonest = copiedEst + Math.round((expectedFloor * 10 * S) / 8e6);
+    assert.ok(lowBrPlan.bytes >= minHonest, `patch estimate ${lowBrPlan.bytes} must never undercut configured encoder bitrate (${minHonest})`);
+    assert.ok(lowBrPlan.bytes < 8_500_000, `low-bitrate 1080p estimate should stay well below full 8 Mbps target, got ${lowBrPlan.bytes}`);
+
+    // Sound-copy delegation to C (`ff.soundPlan`) and unindexed byte estimates in planPatch and planCopy.
+    const soundCalls = [];
+    const audioReader = (soundOk, indexed = true) => ({
+      soundPlan(readers, runs, whole) {
+        soundCalls.push({ readers: readers.length, runs, whole });
+        return soundOk;
+      },
+      openReader() {
+        return {
+          cut(_idx, atUs) {
+            const gop = 2 * S;
+            const prev = Math.floor(atUs / gop) * gop;
+            const next = Math.ceil(atUs / gop) * gop;
+            return atUs % gop === 0 ? { answer: CUT.OK, nearest: [atUs, atUs] } : { answer: CUT.NO, nearest: [prev, next] };
+          },
+          bytes(idx, a, b) {
+            if (!indexed) return null;
+            return Math.max(0, Math.round(((b - a) * (idx === 1 ? 128_000 : 400_000)) / 8e6));
+          },
+          keyframeBytes() {
+            return indexed ? 40_000 : null;
+          },
+          close() {},
+        };
+      },
+    });
+    const makeAudioGiven = (parts, audioStream = {}, editMore = {}) => ({
+      blob: { size: 2_500_000 },
+      info: {
+        video: 0, audio: 1, durationUs: 40 * S, missing: null,
+        streams: [
+          makeStream({ width: 1280, height: 720, bitRate: 400_000 }),
+          { kind: 'audio', codec: 'aac', sampleRate: 48_000, channels: 2, durationUs: 34 * S, bitRate: 128_000, ...audioStream },
+        ],
+      },
+      config: { depth: 8, transfer: 1, description: avccLim },
+      edit: complete({ parts, ...editMore }, 40 * S),
+      size: { width: 1280, height: 720, fpsNum: 25, fpsDen: 1, bitRate: 800_000 },
+      sound: true,
+      overlays: [],
+      prefer: { decode: 'ffmpeg' },
+    });
+    const tailPatch = await planPatch(
+      audioReader(false),
+      makeAudioGiven([{ startUs: 34 * S, endUs: 40 * S, brightness: 0.15 }, { startUs: 0, endUs: 34 * S }]),
+      { possible: false, because: 'changed', sound: 'encode' },
+    );
+    assert.deepEqual([tailPatch.possible, tailPatch.patch, tailPatch.sound], [true, true, 'encode']);
+    assert.deepEqual(soundCalls.at(-1), {
+      readers: 1,
+      runs: [{ readerIdx: 0, startUs: 34 * S, endUs: 40 * S }, { readerIdx: 0, startUs: 0, endUs: 34 * S }],
+      whole: false,
+    });
+    const coveredPatch = await planPatch(
+      audioReader(true),
+      makeAudioGiven([{ startUs: 0, endUs: 10 * S, brightness: 0.15 }, { startUs: 10 * S, endUs: 34 * S }]),
+      { possible: false, because: 'changed', sound: 'encode' },
+    );
+    assert.deepEqual([coveredPatch.possible, coveredPatch.patch, coveredPatch.sound], [true, true, 'copy']);
+    const wholeCopy = await planCopy(
+      audioReader(true),
+      makeAudioGiven([{ startUs: 0, endUs: 40 * S }], { channels: 6, durationUs: 40 * S }),
+    );
+    assert.deepEqual([wholeCopy.possible, wholeCopy.sound], [true, 'copy']);
+    assert.equal(soundCalls.at(-1).whole, true);
+    const unindexedPatch = await planPatch(
+      audioReader(false, false),
+      makeAudioGiven([{ startUs: 0, endUs: 10 * S, brightness: 0.15 }, { startUs: 10 * S, endUs: 40 * S }]),
+      { possible: false, because: 'changed', sound: 'encode' },
+    );
+    assert.deepEqual([unindexedPatch.possible, unindexedPatch.patch, unindexedPatch.sound], [true, true, 'encode']);
+    assert.ok(unindexedPatch.bytes >= Math.round((400_000 * 30 * S + 800_000 * 10 * S + 160_000 * 40 * S) / 8e6),
+      `unindexed patch bytes ${unindexedPatch.bytes} must include copied + encoded video + encoded audio`);
+
+    // Bug 1A guard: a COPY.PARTS audio-copy refusal thrown during advanceAudio inside encodeDirtySpan must keep
+    // copying=true without videoCopyFailed=true so export retries COPY.PICTURES instead of falling back to full transcode;
+    // by contrast, a video writeBridgePacket failure must still set videoCopyFailed=true.
+    const runAudioFaultTest = async (failWhere) => {
+      let openCount = 0;
+      const w = 64, h = 64;
+      const yPlane = w * h, uvPlane = (w * h) >> 2;
+      const heap = new Uint8Array(yPlane + uvPlane * 2);
+      const ffPatch = {
+        memoryBytes: 1024,
+        heap,
+        openJob() {
+          const isMain = openCount++ === 0;
+          let pulled = 0;
+          return {
+            enablePrefetch() {},
+            setCopyWindows() {},
+            setPatchAudioLimit() {},
+            settleInputs() { return null; },
+            positionUs() { return 0; },
+            writeBridgePacket() {
+              if (failWhere === 'bridge') throw new FfmpegError(-10010, 'video: bridge mux failed');
+            },
+            step() {
+              if (isMain) throw new FfmpegError(-10010, 'audio: stream ended before cut end');
+              return pulled >= 30 ? STEP.DONE : STEP.MORE;
+            },
+            pull() {
+              if (pulled >= 30) return false;
+              const num = pulled++;
+              return {
+                number: num,
+                planes: [
+                  { offset: 0, stride: w },
+                  { offset: yPlane, stride: w >> 1 },
+                  { offset: yPlane + uvPlane, stride: w >> 1 },
+                ],
+              };
+            },
+            finish() {},
+            close() {},
+          };
+        },
+      };
+      const fileObj = {
+        blob: { size: 500_000 },
+        info: {
+          video: 0, audio: 1, durationUs: 4 * S, missing: null,
+          streams: [
+            makeStream({ width: w, height: h, fpsNum: 25, fpsDen: 1, bitRate: 400_000 }),
+            { kind: 'audio', codec: 'aac', sampleRate: 48_000, channels: 2, durationUs: 4 * S, bitRate: 128_000 },
+          ],
+        },
+        config: { depth: 8, transfer: 1, description: avccLim },
+        prefer: { decode: 'ffmpeg' },
+      };
+      const editObj = complete({ parts: [{ startUs: 0, endUs: 2 * S, brightness: 0.15 }, { startUs: 2 * S, endUs: 4 * S }] }, 4 * S);
+      const planObj = {
+        inputs: [{ number: undefined, ...fileObj }],
+        runs: [{ input: 0, first: 0, last: 1, startUs: 0, endUs: 4 * S, speed: 1, outStartUs: 0, outEndUs: 4 * S, windows: [{ cleanIdx: 0, runIdx: 0, inStart: 2 * S, inEnd: 4 * S, outStartUs: 2 * S, outEndUs: 4 * S }] }],
+        cleanWindows: [{ cleanIdx: 0, runIdx: 0, inStart: 2 * S, inEnd: 4 * S, outStartUs: 2 * S, outEndUs: 4 * S }],
+        dirtySpans: [{ outStartUs: 0, outEndUs: 2 * S, beforeCleanIdx: 0 }],
+        smartEncoder: { codec: 'avc1.64001e', width: w, height: h, framerate: 25, bitrate: 400_000, latencyMode: 'quality', avc: { format: 'annexb' } },
+        smartBridgeDecode: 'ffmpeg',
+        patchColorSpace: { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: false },
+      };
+      const output = { settle() { return null; } };
+      try {
+        await patchExport(ffPatch, {
+          file: fileObj, plan: planObj, output, edit: editObj,
+          size: { width: w, height: h, fpsNum: 25, fpsDen: 1, bitRate: 400_000 },
+          copy: COPY.PARTS, sound: true,
+        });
+        assert.fail(`expected ${failWhere} fault to throw`);
+      } catch (err) {
+        return err;
+      }
+    };
+    const audioErr = await runAudioFaultTest('audio');
+    assert.equal(audioErr.copying, true, `advanceAudio error should stay copying=true: ${audioErr}`);
+    assert.ok(!audioErr.videoCopyFailed, `advanceAudio error must NOT set videoCopyFailed=true: ${audioErr}`);
+    const bridgeErr = await runAudioFaultTest('bridge');
+    assert.equal(bridgeErr.copying, true, `writeBridgePacket error should set copying=true: ${bridgeErr}`);
+    assert.equal(bridgeErr.videoCopyFailed, true, `writeBridgePacket error must set videoCopyFailed=true: ${bridgeErr}`);
 
     // A zoom at [5s, 7s) lies within the groups [4s, 8s); the pictures around them stay. One of 13s of 20s is too much.
     const zoomOf = (fromUs, untilUs) => makeGiven({}, { zooms: [{ fromUs, untilUs, x: 0.2, y: 0.2, width: 0.5 }] });

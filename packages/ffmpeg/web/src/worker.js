@@ -2,7 +2,7 @@
 // and { id, progress } on the way. One worker answers what the page shows, one plays and one exports.
 
 import { cardFor } from './card.js';
-import { isWholeFile, planCopy, soundStays } from './copy.js';
+import { isWholeFile, planCopy } from './copy.js';
 import { streamDenoise } from './denoise.js';
 import { patchExport, planPatch } from './patch.js';
 import { COPY, CUT_SHORT, EOF, FfmpegError, INVALID_DATA, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
@@ -388,6 +388,18 @@ function single(file, { use, edit, size, shown, near, signal }) {
   });
 }
 
+function seedProbeCache(ff, probeCache) {
+  if (!probeCache || typeof probeCache !== 'object') return;
+  const cache = (ff._bridgeRangeCache ??= new Map());
+  for (const [k, v] of Object.entries(probeCache)) {
+    if (!cache.has(k)) cache.set(k, v);
+  }
+}
+
+function readProbeCache(ff) {
+  return ff?._bridgeRangeCache?.size ? Object.fromEntries(ff._bridgeRangeCache) : null;
+}
+
 const ops = {
   /** `draws`: `{ stream, prefer }` of what is likely to play, for which the graphics card is made ready. */
   async load({ draws }) {
@@ -505,19 +517,23 @@ const ops = {
     return outliving(async () => samplesOf(await ffmpeg(), { blob, cutShort }, { startUs, endUs, signal, breathe }));
   },
 
-  async plan({ file, edit, size, format, sound = true, sounds = [], overlays = [], copy: wanted, signal }) {
+  async plan({ file, edit, size, format, sound = true, sounds = [], overlays = [], copy: wanted, probeCache = null, signal }) {
     const { inputs } = await inputsFor(file, edit);
     const hasOutSound = format !== 'gif' && (sounds.length > 0 || (sound && sourcesOf(file).some((s) => s.info.audio !== null)));
     const all = await completed(file, edit);
+    let outCache = null;
     const raw = wanted === 'never'
       ? { possible: false, because: 'never', sound: hasOutSound ? 'encode' : 'none' }
       : await outliving(async () => {
         const ff = await ffmpeg();
+        seedProbeCache(ff, probeCache);
         const plan = await planCopy(ff, { ...file, edit: all, size, sound, sounds, overlays, signal });
-        return plan.possible || format === 'gif' ? plan : planPatch(ff, { ...file, edit: all, size, sound, sounds, overlays, signal }, plan);
+        const finalPlan = plan.possible || format === 'gif' ? plan : await planPatch(ff, { ...file, edit: all, size, sound, sounds, overlays, signal }, plan);
+        outCache = readProbeCache(ff);
+        return finalPlan;
       });
     const { runs, inputs: copyInputs, smartDecoders, smartEncoder, smartBridgeDecode, cleanWindows, dirtySpans, patchColorSpace, ...copy } = raw;
-    return { ...madeBy(inputs, format === 'gif' ? null : await outsideEncoder(size, file.prefer)), copy };
+    return { ...madeBy(inputs, format === 'gif' ? null : await outsideEncoder(size, file.prefer)), copy, _probeCache: outCache };
   },
 
   async play({ playback, file, prefer, edit, ...what }) {
@@ -541,8 +557,9 @@ const ops = {
   },
 };
 
-async function exported({ file, edit: given, size, format, copy, sound, sounds = [], overlays = [], handle, name, sink, signal, tell }) {
+async function exported({ file, edit: given, size, format, copy, sound, sounds = [], overlays = [], handle, name, sink, probeCache = null, signal, tell }) {
   const ff = await ffmpeg();
+  seedProbeCache(ff, probeCache);
   const started = performance.now();
   const edit = await completed(file, given);
   let fellBack = null;
@@ -555,7 +572,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
   }
   const can = copyPlan.possible;
   const copyReason = can ? null : (copyPlan.because ?? 'changed');
-  const lossless = can && sound && sounds.length === 0 && soundStays(file, edit) ? [!copyPlan.smart && isWholeFile(file, edit) ? COPY.ALL : COPY.PARTS] : [];
+  const lossless = can && copyPlan.sound === 'copy' ? [!copyPlan.smart && isWholeFile(file, edit) ? COPY.ALL : COPY.PARTS] : [];
   let audioInfo = file.prefer?.encode === 'ffmpeg' ? null : undefined;
   const getAudioInfo = async () => {
     if (audioInfo !== undefined) return audioInfo;
@@ -587,7 +604,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
             onProgress: (progress) => tell({ progress, bytes: output.size, decodedBy: null, encodedBy: null }),
           });
         const made = await output.close();
-        return { ...done, copied: true, patch: Boolean(copyPlan.patch), because: null, encodedUs: copyPlan.encodedUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
+        return { ...done, copied: true, patch: Boolean(copyPlan.patch), because: null, encodedUs: copyPlan.encodedUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack, _probeCache: readProbeCache(ff) };
       } catch (error) {
         await output.abort();
         signal.throwIfAborted();
@@ -619,7 +636,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
       }));
       const made = await output.close();
       if (firstBroken !== null && encoder !== null) rememberGoodEncoder(firstBroken, encoder);
-      return { ...done, copied: false, patch: false, because: copyReason ?? (fellBack ? 'fallback' : null), encodedUs: done.lengthUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
+      return { ...done, copied: false, patch: false, because: copyReason ?? (fellBack ? 'fallback' : null), encodedUs: done.lengthUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack, _probeCache: readProbeCache(ff) };
     } catch (error) {
       await output.abort();
       signal.throwIfAborted();

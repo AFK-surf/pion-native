@@ -5044,7 +5044,8 @@ static int check_copy_window_count(job_t *j) {
     if (c->smart_video && c->video_has_copy) {
         int64_t expected_end = c->copy_end_us;
         int64_t fmt_dur_us = (j->r->fmt->duration > 0 && j->r->fmt->duration != AV_NOPTS_VALUE) ? j->r->fmt->duration : 0;
-        int64_t v_dur_us = (in->duration > 0 && in->duration != AV_NOPTS_VALUE) ? near_us(in->duration, in->time_base) : fmt_dur_us;
+        int has_v_dur = in->duration > 0 && in->duration != AV_NOPTS_VALUE;
+        int64_t v_dur_us = has_v_dur ? near_us(in->duration, in->time_base) : fmt_dur_us;
         if (v_dur_us > 0 && expected_end > v_dur_us) {
             expected_end = v_dur_us;
         }
@@ -5053,7 +5054,10 @@ static int check_copy_window_count(job_t *j) {
         if (margin < 120000) {
             margin = 120000;
         }
-        int64_t reached_us = c->run_end_seen_us != AV_NOPTS_VALUE ? c->run_end_seen_us : c->last_end_us;
+        // MKV/TS omit per-stream video duration so fmt->duration reflects the longest stream (which may be audio).
+        int64_t reached_us = c->run_end_seen_us != AV_NOPTS_VALUE
+                                 ? c->run_end_seen_us
+                                 : (has_v_dur ? c->last_end_us : FFMAX(c->last_end_us, j->read_us[1]));
         if ((c->passed && c->run_end_seen_us == AV_NOPTS_VALUE) ||
             (expected_end > margin && reached_us < expected_end - margin)) {
             return PION_FFMPEG_E_FRAME_COUNT;
@@ -5619,23 +5623,15 @@ static AVCodecContext *smart_open_enc(const AVCodecParameters *par, int64_t bit_
     return enc;
 }
 
-// Decodes up to 3 audio packets through a separate reader to detect implicit HE-AAC (SBR/PS)
+// Decodes up to 3 audio packets from an already-open AVFormatContext to detect implicit HE-AAC (SBR/PS)
 // or non-1024 frame sizes that are not flagged in the 2-byte AudioSpecificConfig.
 // Returns 1 if genuine plain AAC-LC (1024 samples, same sample_rate & channels), 0 otherwise.
-static int smart_probe_plain_aac_lc(const char *in_url, int audio_index, const AVCodecParameters *par) {
-    AVFormatContext *pfmt = NULL;
+static int smart_probe_plain_aac_lc_fmt(AVFormatContext *pfmt, int audio_index, const AVCodecParameters *par) {
     AVCodecContext *pdec = NULL;
     AVPacket *pkt = NULL;
     AVFrame *f = NULL;
     int ok = 0;
 
-    AVDictionary *opts = NULL;
-    av_dict_set(&opts, "protocol_whitelist", "file", 0);
-    int orc = avformat_open_input(&pfmt, in_url, NULL, &opts);
-    av_dict_free(&opts);
-    if (orc < 0 || avformat_find_stream_info(pfmt, NULL) < 0) {
-        goto done;
-    }
     if (audio_index < 0 || (unsigned)audio_index >= pfmt->nb_streams) {
         goto done;
     }
@@ -5704,12 +5700,94 @@ done:
     av_frame_free(&f);
     av_packet_free(&pkt);
     avcodec_free_context(&pdec);
+    return ok;
+}
+
+static int smart_probe_plain_aac_lc(const char *in_url, int audio_index, const AVCodecParameters *par) {
+    AVFormatContext *pfmt = NULL;
+    AVDictionary *opts = NULL;
+    av_dict_set(&opts, "protocol_whitelist", "file", 0);
+    int orc = avformat_open_input(&pfmt, in_url, NULL, &opts);
+    av_dict_free(&opts);
+    int ok = 0;
+    if (orc >= 0 && avformat_find_stream_info(pfmt, NULL) >= 0) {
+        ok = smart_probe_plain_aac_lc_fmt(pfmt, audio_index, par);
+    }
     avformat_close_input(&pfmt);
     return ok;
 }
 
-// Returns 1 if smart-cut is eligible and initialized, 0 if incompatible (caller falls back to COPY_PICTURES), < 0 on OOM.
-static int smart_init(job_t *j, const char *in_url, const AVCodecParameters *par, int64_t fallback_bitrate) {
+// Shared constants & helpers used by both `smart_init` / `enter_copy` / `copy_audio` / `smart_finish_run`
+// and `pion_ffmpeg_web_sound_plan` so planning and exporting obey the exact same rules.
+static int smart_ramp_samples(int sample_rate) {
+    int r = (int)av_rescale(SMART_RAMP_US, sample_rate, 1000000);
+    return r < 1 ? 1 : r;
+}
+
+static int64_t smart_tick_tol(int sample_rate, AVRational tb) {
+    int64_t tick_s = av_rescale_rnd(1, (int64_t)sample_rate * tb.num, tb.den, AV_ROUND_UP);
+    int64_t tol = tick_s > 0 ? tick_s * 2 : 2;
+    if (tol < 64) {
+        tol = 64;
+    } else if (tol > SMART_FRAME_SIZE / 2) {
+        tol = SMART_FRAME_SIZE / 2;
+    }
+    return tol;
+}
+
+static int64_t smart_stop_margin(int sample_rate, int copy_to_eof) {
+    return copy_to_eof ? 0 : (2 * SMART_FRAME_SIZE + smart_ramp_samples(sample_rate) + SMART_FRAME_SIZE / 2);
+}
+
+static int smart_first_pkt_ok(int64_t p_s, int64_t run_in_start_s, int need_head_splice, int64_t tick_tol) {
+    return p_s <= run_in_start_s + (need_head_splice ? 2 * SMART_FRAME_SIZE : tick_tol);
+}
+
+static int smart_gap_ok(int64_t gap_s, int sample_rate) {
+    return !(gap_s > 2 * (int64_t)sample_rate || gap_s < -4 * SMART_FRAME_SIZE);
+}
+
+static int smart_tail_gap_ok(int64_t run_in_end_s, int64_t next_in_s, int sample_rate, int is_final) {
+    return !(run_in_end_s - next_in_s > sample_rate ||
+             (!is_final && run_in_end_s - next_in_s > 2 * SMART_FRAME_SIZE + 128));
+}
+
+static int smart_is_copy_to_eof(const reader_t *r, int audio_index, int sample_rate, int64_t run_in_end_s,
+                                int is_final, int cut_short) {
+    if (!is_final || cut_short || audio_index < 0) {
+        return 0;
+    }
+    AVStream *ast = r->fmt->streams[audio_index];
+    AVRational sr_tb = {1, sample_rate};
+    int64_t start_s = av_rescale_q(r->start_us, US, sr_tb);
+    int64_t fmt_dur_s = r->fmt->duration > 0 && r->fmt->duration != AV_NOPTS_VALUE
+                            ? av_rescale_q(r->fmt->duration, US, sr_tb)
+                            : -1;
+    if (fmt_dur_s <= 0) {
+        return 0;
+    }
+    int64_t a_end_s = fmt_dur_s;
+    int n_aidx = avformat_index_get_entries_count(ast);
+    if (n_aidx > 0 && strstr(r->fmt->iformat->name, "mp4") != NULL) {
+        const AVIndexEntry *last = avformat_index_get_entry(ast, n_aidx - 1);
+        if (last != NULL && last->timestamp != AV_NOPTS_VALUE) {
+            int64_t idx_end_s = av_rescale_q(last->timestamp, ast->time_base, sr_tb) - start_s + SMART_FRAME_SIZE;
+            if (idx_end_s > a_end_s) {
+                a_end_s = idx_end_s;
+            }
+        }
+    }
+    if (ast->duration > 0 && ast->duration != AV_NOPTS_VALUE) {
+        int64_t ast_start = ast->start_time != AV_NOPTS_VALUE ? ast->start_time : 0;
+        int64_t st_end_s = av_rescale_q(ast_start + ast->duration, ast->time_base, sr_tb) - start_s;
+        if (st_end_s > a_end_s) {
+            a_end_s = st_end_s;
+        }
+    }
+    return run_in_end_s >= a_end_s - 2 * SMART_FRAME_SIZE && run_in_end_s <= a_end_s + sample_rate;
+}
+
+static int smart_aac_eligible(const AVCodecParameters *par, int64_t fallback_bitrate, int64_t *out_br) {
     if (par->codec_id != AV_CODEC_ID_AAC || par->sample_rate <= 0 ||
         (par->ch_layout.nb_channels != 1 && par->ch_layout.nb_channels != 2) ||
         (par->profile != AV_PROFILE_AAC_LOW && par->profile != AV_PROFILE_UNKNOWN)) {
@@ -5727,6 +5805,18 @@ static int smart_init(job_t *j, const char *in_url, const AVCodecParameters *par
         return 0;
     }
     avcodec_free_context(&probe);
+    if (out_br != NULL) {
+        *out_br = br;
+    }
+    return 1;
+}
+
+// Returns 1 if smart-cut is eligible and initialized, 0 if incompatible (caller falls back to COPY_PICTURES), < 0 on OOM.
+static int smart_init(job_t *j, const char *in_url, const AVCodecParameters *par, int64_t fallback_bitrate) {
+    int64_t br = 0;
+    if (!smart_aac_eligible(par, fallback_bitrate, &br)) {
+        return 0;
+    }
     if (!smart_probe_plain_aac_lc(in_url, j->r->audio[0].index, par)) {
         return 0;
     }
@@ -5742,10 +5832,7 @@ static int smart_init(job_t *j, const char *in_url, const AVCodecParameters *par
     sa->enabled = 1;
     sa->sample_rate = par->sample_rate;
     sa->channels = par->ch_layout.nb_channels;
-    sa->ramp_samples = (int)av_rescale(SMART_RAMP_US, par->sample_rate, 1000000);
-    if (sa->ramp_samples < 1) {
-        sa->ramp_samples = 1;
-    }
+    sa->ramp_samples = smart_ramp_samples(par->sample_rate);
     sa->bit_rate = br;
     sa->pending_left_shape = -1;
     sa->bridge_win_shape = -1;
@@ -6465,8 +6552,7 @@ static int smart_finish_run(job_t *j, int is_final) {
     if (!sa->enabled) {
         return 0;
     }
-    if (!sa->have_in_s || sa->run_in_end_s - sa->next_in_s > sa->sample_rate ||
-        (!is_final && sa->run_in_end_s - sa->next_in_s > 2 * SMART_FRAME_SIZE + 128)) {
+    if (!sa->have_in_s || !smart_tail_gap_ok(sa->run_in_end_s, sa->next_in_s, sa->sample_rate, is_final)) {
         return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: stream ended before cut end");
     }
     int rc = 0;
@@ -6626,18 +6712,12 @@ static int copy_audio(job_t *j, AVPacket *p) {
     // Absorb coarse container tick quantization (e.g. Matroska 1 ms = 48 samples @ 48 kHz) across contiguous
     // 1024-sample AAC-LC packets. Genuine mid-run gaps/overlaps are bridged as a local seam so both sides
     // still copy verbatim with zero cumulative A/V drift.
-    int64_t tick_s = av_rescale_rnd(1, (int64_t)sa->sample_rate * in->time_base.num, in->time_base.den, AV_ROUND_UP);
-    int64_t tick_tol = tick_s > 0 ? tick_s * 2 : 2;
-    if (tick_tol < 64) {
-        tick_tol = 64;
-    } else if (tick_tol > SMART_FRAME_SIZE / 2) {
-        tick_tol = SMART_FRAME_SIZE / 2;
-    }
+    int64_t tick_tol = smart_tick_tol(sa->sample_rate, in->time_base);
     int first_in_run = !sa->have_in_s;
     int64_t p_s = first_in_run ? raw_s : sa->next_in_s;
     if (!first_in_run && llabs(raw_s - sa->next_in_s) > tick_tol) {
         int64_t gap_s = raw_s - sa->next_in_s;
-        if (gap_s > 2 * sa->sample_rate || gap_s < -4 * SMART_FRAME_SIZE) {
+        if (!smart_gap_ok(gap_s, sa->sample_rate)) {
             return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: mid-run timestamp jump too large for splice");
         }
         if (sa->tail_active) {
@@ -6719,7 +6799,7 @@ static int copy_audio(job_t *j, AVPacket *p) {
             return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: timestamp discontinuity inside post-splice packets");
         }
     }
-    if (first_in_run && p_s > sa->run_in_start_s + (sa->need_head_splice ? 2 * SMART_FRAME_SIZE : tick_tol)) {
+    if (first_in_run && !smart_first_pkt_ok(p_s, sa->run_in_start_s, sa->need_head_splice, tick_tol)) {
         return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: first packet starts too late for splice");
     }
     sa->have_in_s = 1;
@@ -6727,7 +6807,7 @@ static int copy_audio(job_t *j, AVPacket *p) {
     int64_t p_e = p_s + SMART_FRAME_SIZE;
     // Stop copying at least 2048 + ramp + 512 samples before E_k so P_A's right MDCT half and B_0's
     // psychoacoustic lookahead stay untouched by the 5 ms fade-out or alignment trim (0 when copying to EOF).
-    int64_t stop_margin = sa->copy_to_eof ? 0 : (2 * SMART_FRAME_SIZE + sa->ramp_samples + SMART_FRAME_SIZE / 2);
+    int64_t stop_margin = smart_stop_margin(sa->sample_rate, sa->copy_to_eof);
 
     if (sa->need_head_splice) {
         if (!sa->copy_to_eof && p_s >= sa->run_in_end_s) {
@@ -6975,38 +7055,9 @@ static void enter_copy(job_t *j) {
         sa->run_out_start_s = av_rescale_q(c->run_from_us, US, sr_tb);
         sa->splice_in_start_s = sa->run_in_start_s;
         sa->splice_out_start_s = sa->run_out_start_s;
-        sa->copy_to_eof = 0;
-        if (!c->has_next_run && (j->inputs[j->input] & PION_FFMPEG_INPUT_CUT_SHORT) == 0 && j->r->audio[0].index >= 0) {
-            AVStream *ast = j->r->fmt->streams[j->r->audio[0].index];
-            int64_t start_s = av_rescale_q(j->r->start_us, US, sr_tb);
-            int64_t fmt_dur_s = j->r->fmt->duration > 0 && j->r->fmt->duration != AV_NOPTS_VALUE
-                ? av_rescale_q(j->r->fmt->duration, US, sr_tb)
-                : -1;
-            if (fmt_dur_s > 0) {
-                int64_t a_end_s = fmt_dur_s;
-                int n_aidx = avformat_index_get_entries_count(ast);
-                if (n_aidx > 0 && strstr(j->r->fmt->iformat->name, "mp4") != NULL) {
-                    const AVIndexEntry *last = avformat_index_get_entry(ast, n_aidx - 1);
-                    if (last != NULL && last->timestamp != AV_NOPTS_VALUE) {
-                        int64_t idx_end_s = av_rescale_q(last->timestamp, ast->time_base, sr_tb) - start_s + SMART_FRAME_SIZE;
-                        if (idx_end_s > a_end_s) {
-                            a_end_s = idx_end_s;
-                        }
-                    }
-                }
-                if (ast->duration > 0 && ast->duration != AV_NOPTS_VALUE) {
-                    int64_t ast_start = ast->start_time != AV_NOPTS_VALUE ? ast->start_time : 0;
-                    int64_t st_end_s = av_rescale_q(ast_start + ast->duration, ast->time_base, sr_tb) - start_s;
-                    if (st_end_s > a_end_s) {
-                        a_end_s = st_end_s;
-                    }
-                }
-                if (sa->run_in_end_s >= a_end_s - 2 * SMART_FRAME_SIZE &&
-                    sa->run_in_end_s <= a_end_s + sa->sample_rate) {
-                    sa->copy_to_eof = 1;
-                }
-            }
-        }
+        sa->copy_to_eof = smart_is_copy_to_eof(j->r, j->r->audio[0].index, sa->sample_rate, sa->run_in_end_s,
+                                               !c->has_next_run,
+                                               (j->inputs[j->input] & PION_FFMPEG_INPUT_CUT_SHORT) != 0);
         sa->have_in_s = 0;
         sa->next_in_s = 0;
         sa->need_head_splice = sa->has_pending || sa->run_in_start_s > 0;
@@ -7038,11 +7089,14 @@ static int end_copy(job_t *j) {
         const AVStream *in = j->r->fmt->streams[j->video_index];
         int64_t expected_end = c->smart_video ? c->copy_end_us : c->run_end_us;
         int64_t fmt_dur_us = (j->r->fmt->duration > 0 && j->r->fmt->duration != AV_NOPTS_VALUE) ? j->r->fmt->duration : 0;
-        int64_t v_dur_us = (in->duration > 0 && in->duration != AV_NOPTS_VALUE) ? near_us(in->duration, in->time_base) : fmt_dur_us;
+        int has_v_dur = in->duration > 0 && in->duration != AV_NOPTS_VALUE;
+        int64_t v_dur_us = has_v_dur ? near_us(in->duration, in->time_base) : fmt_dur_us;
         if (v_dur_us > 0 && expected_end > v_dur_us) {
             expected_end = v_dur_us;
         }
-        if (expected_end > 120000 && c->last_end_us < expected_end - 120000) {
+        // MKV/TS omit per-stream video duration so fmt->duration reflects the longest stream (which may be audio).
+        int64_t reached_us = has_v_dur ? c->last_end_us : FFMAX(c->last_end_us, j->read_us[1]);
+        if (expected_end > 120000 && reached_us < expected_end - 120000) {
             return AVERROR_INVALIDDATA; // truncated input ended before the requested cut end
         }
     }
@@ -8674,6 +8728,17 @@ int32_t pion_ffmpeg_web_job_video_frames(int64_t h, int64_t *info) {
     return 0;
 }
 
+int32_t pion_ffmpeg_web_job_sound_copied(int64_t h) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_JOB);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    const job_t *j = s->obj;
+    int32_t copied = j->copy.audio != NULL ? 1 : 0;
+    release(s);
+    return copied;
+}
+
 // What `side` pulled last, or NULL without one. The jobs are never held at once.
 static int32_t pulled_of(int64_t side, AVFrame **out) {
     *out = NULL;
@@ -9108,7 +9173,7 @@ int64_t pion_ffmpeg_web_reader_bytes(int64_t h, int32_t index, int64_t start_us,
     int64_t total = -1;
     if (index >= 0 && (unsigned)index < r->fmt->nb_streams) {
         AVStream *st = r->fmt->streams[index];
-        int n = avformat_index_get_entries_count(st);
+        int n = knows_order(r->fmt, st) ? avformat_index_get_entries_count(st) : 0;
         if (n > 0) {
             const AVIndexEntry *first = avformat_index_get_entry(st, 0);
             if (first != NULL && first->size > 0) {
@@ -9146,6 +9211,914 @@ int64_t pion_ffmpeg_web_reader_bytes(int64_t h, int32_t index, int64_t start_us,
     }
     release(s);
     return total;
+}
+
+int64_t pion_ffmpeg_web_reader_keyframe_bytes(int64_t h, int32_t index, int64_t at_us) {
+    if (at_us < 0 || at_us > FAR_US / 2) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    const reader_t *r = s->obj;
+    int64_t best = -1;
+    if (index >= 0 && (unsigned)index < r->fmt->nb_streams) {
+        AVStream *st = r->fmt->streams[index];
+        int n = knows_order(r->fmt, st) ? avformat_index_get_entries_count(st) : 0;
+        if (n > 0) {
+            const AVIndexEntry *first = avformat_index_get_entry(st, 0);
+            if (first != NULL && first->size > 0) {
+                int lo = 0, hi = n;
+                while (lo < hi) {
+                    int mid = lo + (hi - lo) / 2;
+                    const AVIndexEntry *e = avformat_index_get_entry(st, mid);
+                    if (e != NULL && rel_us(r, st, e->timestamp) < at_us) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                int64_t prev_sz = -1;
+                for (int i = lo < n ? lo : n - 1; i >= 0; i--) {
+                    const AVIndexEntry *e = avformat_index_get_entry(st, i);
+                    if (e != NULL && (e->flags & AVINDEX_KEYFRAME) != 0 && e->size > 0) {
+                        prev_sz = e->size;
+                        break;
+                    }
+                }
+                int64_t next_sz = -1;
+                for (int i = lo; i < n; i++) {
+                    const AVIndexEntry *e = avformat_index_get_entry(st, i);
+                    if (e != NULL && (e->flags & AVINDEX_KEYFRAME) != 0 && e->size > 0) {
+                        next_sz = e->size;
+                        break;
+                    }
+                }
+                best = prev_sz > next_sz ? prev_sz : next_sz;
+            }
+        }
+    }
+    release(s);
+    return best;
+}
+
+typedef struct plan_pkt_meta {
+    int64_t end_s;
+    int valid;
+    int seq;
+    int shape;
+} plan_pkt_meta_t;
+
+typedef struct plan_gap {
+    int64_t prev_s;
+    int64_t cur_s;
+    int64_t gap_s;
+} plan_gap_t;
+
+typedef struct plan_reader {
+    pion_ffmpeg_slot_t *slot;
+    reader_t *r;
+    int audio_idx;
+    int video_idx;
+    int saved_video_idx;
+    int saved_audio_idx;
+    int saved_n_audio;
+    enum AVDiscard *saved_discard;
+    unsigned n_streams;
+    int is_mp4;
+    int n_aidx;
+    int64_t last_idx_s;
+    plan_gap_t *gaps;
+    int n_gaps;
+} plan_reader_t;
+
+typedef struct plan_sim {
+    int sr;
+    int64_t start_s;
+    int64_t tick_tol;
+    int ramp_samples;
+    int is_first_run;
+    int64_t start_us;
+    int64_t run_in_start_s;
+    int64_t run_in_end_s;
+    int64_t splice_in_start_s;
+    int64_t stop_margin;
+    int copy_to_eof;
+    int have_in_s;
+    int64_t next_in_s;
+    int have_anchor;
+    int64_t anchor_s;
+    int sought_tail;
+    int snap_after_jump;
+    int need_head_splice;
+    int head_slide_count;
+    int prev_pkt_valid;
+    int prev_pkt_seq;
+    int prev_pkt_shape;
+    int tail_active;
+    int run_copied_any;
+    int64_t last_copied_end_s;
+    int has_pending;
+    int pending_left_shape;
+    int audio_over;
+    plan_pkt_meta_t pre_meta[SMART_PRE_FRAMES];
+    int n_pre_pkts;
+    plan_pkt_meta_t tail_meta[SMART_MAX_SLIDE];
+    int n_tail_cand;
+    plan_pkt_meta_t post_meta[SMART_POST_FRAMES];
+    int n_post_pkts;
+} plan_sim_t;
+
+static void plan_pre_push(plan_sim_t *sim, plan_pkt_meta_t m) {
+    if (sim->n_pre_pkts == SMART_PRE_FRAMES) {
+        memmove(&sim->pre_meta[0], &sim->pre_meta[1], (SMART_PRE_FRAMES - 1) * sizeof(*sim->pre_meta));
+        sim->pre_meta[SMART_PRE_FRAMES - 1] = m;
+    } else {
+        sim->pre_meta[sim->n_pre_pkts++] = m;
+    }
+    sim->last_copied_end_s = m.end_s;
+    sim->run_copied_any = 1;
+}
+
+static int plan_close_left_tail(plan_sim_t *sim, int64_t seam_end_s) {
+    int cut_idx = -1, left_shape = -1;
+    int fallback_idx = -1, fallback_shape = -1;
+    for (int i = sim->n_tail_cand - 1; i >= 0; i--) {
+        if (sim->tail_meta[i].end_s > seam_end_s) {
+            continue;
+        }
+        if (sim->tail_meta[i].valid && smart_right_long(sim->tail_meta[i].seq)) {
+            if (sim->tail_meta[i].seq == 0) {
+                cut_idx = i;
+                left_shape = sim->tail_meta[i].shape;
+                break;
+            }
+            if (fallback_idx < 0) {
+                fallback_idx = i;
+                fallback_shape = sim->tail_meta[i].shape;
+            }
+        }
+    }
+    if (cut_idx < 0 && fallback_idx >= 0) {
+        cut_idx = fallback_idx;
+        left_shape = fallback_shape;
+    }
+    if (sim->n_pre_pkts == 0 && cut_idx == 0) {
+        cut_idx = -1;
+        left_shape = -1;
+    }
+    if (cut_idx >= 0) {
+        for (int i = 0; i <= cut_idx; i++) {
+            plan_pre_push(sim, sim->tail_meta[i]);
+        }
+    } else if (sim->run_copied_any) {
+        if (sim->n_pre_pkts <= 0 || !sim->pre_meta[sim->n_pre_pkts - 1].valid ||
+            !smart_right_long(sim->pre_meta[sim->n_pre_pkts - 1].seq)) {
+            sim->n_tail_cand = 0;
+            return 0;
+        }
+        left_shape = sim->pre_meta[sim->n_pre_pkts - 1].shape;
+    }
+    int pre_frames = sim->run_copied_any && sim->n_pre_pkts > 1 ? sim->n_pre_pkts - 1 : 0;
+    sim->n_pre_pkts = 0;
+    sim->n_tail_cand = 0;
+    sim->pending_left_shape = pre_frames > 0 ? left_shape : -1;
+    sim->has_pending = 1;
+    return 1;
+}
+
+static int plan_sim_step(plan_sim_t *sim, const reader_t *r, const AVStream *in, AVPacket *p) {
+    if (p->size <= 0) {
+        return 1;
+    }
+    if ((p->flags & AV_PKT_FLAG_CORRUPT) != 0) {
+        return 0;
+    }
+    if (check_copied(in, p) < 0) {
+        return 0;
+    }
+    if (!smart_valid_length_prefixed_nalus(in->codecpar, p->data, p->size)) {
+        return 0;
+    }
+    AVRational sr_tb = {1, sim->sr};
+    int64_t t = rel_us(r, in, p->pts);
+    int64_t raw_s = av_rescale_q(p->pts, in->time_base, sr_tb) - sim->start_s;
+    int first_in_run = !sim->have_in_s;
+    int64_t p_s = first_in_run ? raw_s : sim->next_in_s;
+    if (first_in_run && sim->snap_after_jump) {
+        if (sim->have_anchor) {
+            int64_t delta = raw_s - sim->anchor_s;
+            int64_t q = delta >= 0 ? (delta + SMART_FRAME_SIZE / 2) / SMART_FRAME_SIZE
+                                   : -((-delta + SMART_FRAME_SIZE / 2) / SMART_FRAME_SIZE);
+            int64_t snapped = sim->anchor_s + q * SMART_FRAME_SIZE;
+            if (llabs(snapped - raw_s) <= sim->tick_tol) {
+                p_s = snapped;
+            }
+        }
+        sim->snap_after_jump = 0;
+    }
+    if (!first_in_run && llabs(raw_s - sim->next_in_s) > sim->tick_tol) {
+        int64_t gap_s = raw_s - sim->next_in_s;
+        if (!smart_gap_ok(gap_s, sim->sr)) {
+            return 0;
+        }
+        if (sim->tail_active) {
+            return 0;
+        }
+        if (!sim->need_head_splice) {
+            if (sim->run_copied_any || sim->n_tail_cand > 0) {
+                int64_t seam_end_s = gap_s < 0 ? raw_s : sim->next_in_s;
+                if (sim->run_copied_any && seam_end_s < sim->last_copied_end_s) {
+                    return 0;
+                }
+                if (!plan_close_left_tail(sim, seam_end_s)) {
+                    return 0;
+                }
+                sim->need_head_splice = 1;
+                sim->splice_in_start_s = raw_s;
+                sim->head_slide_count = 0;
+                sim->prev_pkt_valid = 0;
+            }
+            p_s = raw_s;
+        } else if (sim->n_post_pkts == 0 && raw_s <= sim->splice_in_start_s) {
+            sim->prev_pkt_valid = 0;
+            p_s = raw_s;
+        } else if (sim->n_post_pkts == 0 && raw_s > sim->splice_in_start_s && raw_s < sim->run_in_end_s) {
+            int64_t seg_end_s = gap_s < 0 ? raw_s : sim->next_in_s;
+            int64_t seg_len = seg_end_s > sim->splice_in_start_s ? seg_end_s - sim->splice_in_start_s : 0;
+            int add_zeros = gap_s > 0 ? (int)gap_s : 0;
+            if ((int)seg_len + add_zeros > 0) {
+                sim->has_pending = 1;
+            }
+            sim->splice_in_start_s = raw_s;
+            sim->head_slide_count = 0;
+            sim->prev_pkt_valid = 0;
+            p_s = raw_s;
+        } else {
+            return 0;
+        }
+    }
+    if (first_in_run && !sim->sought_tail &&
+        !smart_first_pkt_ok(p_s, sim->run_in_start_s, sim->need_head_splice, sim->tick_tol)) {
+        return 0;
+    }
+    sim->have_in_s = 1;
+    sim->next_in_s = p_s + SMART_FRAME_SIZE;
+    sim->have_anchor = 1;
+    sim->anchor_s = p_s;
+    int64_t p_e = p_s + SMART_FRAME_SIZE;
+    int cur_seq = 0, cur_shp = 0;
+    int cur_valid = smart_parse_aac_window(p->data, p->size, &cur_seq, &cur_shp);
+    plan_pkt_meta_t m = {p_e, cur_valid, cur_seq, cur_shp};
+
+    if (sim->need_head_splice) {
+        if (!sim->copy_to_eof && p_s >= sim->run_in_end_s) {
+            sim->audio_over = 1;
+            return 1;
+        }
+        if (p_e <= sim->splice_in_start_s) {
+            sim->prev_pkt_valid = cur_valid;
+            sim->prev_pkt_seq = cur_seq;
+            sim->prev_pkt_shape = cur_shp;
+            return 1;
+        }
+        int64_t head_min = sim->splice_in_start_s + 2 * SMART_FRAME_SIZE + SMART_FRAME_SIZE / 2 +
+                           (sim->has_pending ? sim->ramp_samples : 0);
+        if (sim->n_post_pkts == 0) {
+            int64_t post_end = p_s + (int64_t)SMART_POST_FRAMES * SMART_FRAME_SIZE;
+            if (p_s < head_min || post_end > sim->run_in_end_s - sim->stop_margin) {
+                sim->prev_pkt_valid = cur_valid;
+                sim->prev_pkt_seq = cur_seq;
+                sim->prev_pkt_shape = cur_shp;
+                return 1;
+            }
+            int cur_ok = cur_valid && (sim->head_slide_count < 6 ? cur_seq == 0 : smart_left_long(cur_seq));
+            int seam_ok = sim->prev_pkt_valid && smart_right_long(sim->prev_pkt_seq) && cur_ok &&
+                          (sim->pending_left_shape < 0 || sim->prev_pkt_shape == sim->pending_left_shape);
+            if (!seam_ok) {
+                sim->head_slide_count++;
+                if (sim->head_slide_count > SMART_MAX_HEAD_SLIDE) {
+                    return 0;
+                }
+                sim->prev_pkt_valid = cur_valid;
+                sim->prev_pkt_seq = cur_seq;
+                sim->prev_pkt_shape = cur_shp;
+                return 1;
+            }
+        }
+        sim->prev_pkt_valid = cur_valid;
+        sim->prev_pkt_seq = cur_seq;
+        sim->prev_pkt_shape = cur_shp;
+        sim->post_meta[sim->n_post_pkts++] = m;
+        if (sim->n_post_pkts == SMART_POST_FRAMES) {
+            sim->has_pending = 0;
+            sim->pending_left_shape = -1;
+            sim->n_pre_pkts = 0;
+            for (int i = 0; i < SMART_POST_FRAMES; i++) {
+                plan_pre_push(sim, sim->post_meta[i]);
+            }
+            sim->n_post_pkts = 0;
+            sim->need_head_splice = 0;
+        }
+        return 1;
+    }
+
+    if (!sim->tail_active) {
+        if (sim->n_tail_cand == 0 && sim->is_first_run && sim->start_us == 0 && p_s < 0 &&
+            (p_e <= 0 || sim->copy_to_eof || p_e <= sim->run_in_end_s - sim->stop_margin)) {
+            if (t < -200000) {
+                return 0;
+            }
+            plan_pre_push(sim, m);
+            return 1;
+        }
+        if (sim->copy_to_eof || p_e <= sim->run_in_end_s - sim->stop_margin) {
+            if (sim->n_tail_cand == SMART_MAX_SLIDE) {
+                plan_pre_push(sim, sim->tail_meta[0]);
+                memmove(&sim->tail_meta[0], &sim->tail_meta[1], (SMART_MAX_SLIDE - 1) * sizeof(*sim->tail_meta));
+                sim->n_tail_cand--;
+            }
+            sim->tail_meta[sim->n_tail_cand++] = m;
+            return 1;
+        }
+        sim->tail_active = 1;
+    }
+
+    if (p_s >= sim->run_in_end_s) {
+        sim->audio_over = 1;
+        return 1;
+    }
+    return 1;
+}
+
+static int plan_finish_run(plan_sim_t *sim, int is_final) {
+    if (!sim->have_in_s || !smart_tail_gap_ok(sim->run_in_end_s, sim->next_in_s, sim->sr, is_final)) {
+        return 0;
+    }
+    if (sim->need_head_splice) {
+        int64_t end_s = sim->copy_to_eof && sim->next_in_s > sim->run_in_end_s ? sim->next_in_s : sim->run_in_end_s;
+        if (end_s > sim->splice_in_start_s) {
+            sim->has_pending = 1;
+        }
+        return 1;
+    }
+    if (is_final && sim->copy_to_eof && !sim->tail_active) {
+        sim->has_pending = 0;
+        sim->pending_left_shape = -1;
+        return 1;
+    }
+    if (sim->run_copied_any || sim->n_tail_cand > 0) {
+        return plan_close_left_tail(sim, sim->run_in_end_s);
+    }
+    return 1;
+}
+
+static int plan_seek_start(reader_t *r, int ai, int vi) {
+    r->audio[0].index = ai;
+    r->n_audio = 1;
+    r->video.index = vi;
+    before_seek(r);
+    int base_idx = av_find_default_stream_index(r->fmt);
+    AVStream *base = base_idx >= 0 ? r->fmt->streams[base_idx] : NULL;
+    int rc = to_beginning(r, base);
+    if (rc < 0) {
+        forget_end(r);
+        rc = avformat_seek_file(r->fmt, ai, INT64_MIN, INT64_MIN / 2, INT64_MIN / 2, 0);
+    }
+    if (rc < 0 && r->fmt->pb != NULL && (r->fmt->pb->seekable & AVIO_SEEKABLE_NORMAL) != 0) {
+        forget_end(r);
+        rc = avformat_seek_file(r->fmt, -1, 0, 0, 0, AVSEEK_FLAG_BYTE);
+    }
+    return rc;
+}
+
+static int plan_seek_run(reader_t *r, int ai, int vi, int64_t start_us, int fresh_at_zero) {
+    if (fresh_at_zero) {
+        return plan_seek_start(r, ai, vi);
+    }
+    r->audio[0].index = ai;
+    r->n_audio = 1;
+    r->video.index = vi;
+    return go_to(r, start_us + r->start_us);
+}
+
+int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, const int64_t *runs, int32_t n_runs,
+                                   int32_t whole, int64_t byte_budget) {
+    if (readers == NULL || runs == NULL || n_readers <= 0 || (unsigned)n_readers > PION_FFMPEG_MAX_HANDLES ||
+        n_runs <= 0 || n_runs > PION_FFMPEG_JOB_MAX_PARTS) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    for (int i = 0; i < n_readers; i++) {
+        for (int j = i + 1; j < n_readers; j++) {
+            if (readers[i] == readers[j]) {
+                return PION_FFMPEG_E_BAD_ARG;
+            }
+        }
+    }
+    for (int k = 0; k < n_runs; k++) {
+        int64_t ri = runs[(size_t)k * 3];
+        int64_t a = runs[(size_t)k * 3 + 1];
+        int64_t b = runs[(size_t)k * 3 + 2];
+        if (ri < 0 || ri >= n_readers || a < 0 || b <= a || b > FAR_US / 2) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
+    }
+    if (whole && (n_readers != 1 || n_runs != 1)) {
+        return 0;
+    }
+
+    plan_reader_t *rds = calloc((size_t)n_readers, sizeof(*rds));
+    if (rds == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    int32_t res = 1;
+    for (int i = 0; i < n_readers; i++) {
+        rds[i].slot = acquire(readers[i], PION_FFMPEG_SLOT_READER);
+        if (rds[i].slot == NULL) {
+            res = PION_FFMPEG_E_BAD_HANDLE;
+            goto cleanup;
+        }
+        reader_t *r = rds[i].slot->obj;
+        rds[i].r = r;
+        rds[i].saved_video_idx = r->video.index;
+        rds[i].saved_audio_idx = r->audio[0].index;
+        rds[i].saved_n_audio = r->n_audio;
+        rds[i].n_streams = r->fmt->nb_streams;
+        rds[i].saved_discard = malloc(rds[i].n_streams * sizeof(*rds[i].saved_discard));
+        if (rds[i].saved_discard == NULL) {
+            res = PION_FFMPEG_E_NOMEM;
+            goto cleanup;
+        }
+        for (unsigned s = 0; s < rds[i].n_streams; s++) {
+            rds[i].saved_discard[s] = r->fmt->streams[s]->discard;
+        }
+        rds[i].audio_idx = av_find_best_stream(r->fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+        rds[i].video_idx = av_find_best_stream(r->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+        if (rds[i].audio_idx < 0) {
+            res = 0;
+            goto cleanup;
+        }
+        for (unsigned s = 0; s < rds[i].n_streams; s++) {
+            r->fmt->streams[s]->discard = (int)s == rds[i].audio_idx ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+        }
+    }
+
+    if (whole) {
+        reader_t *r = rds[0].r;
+        int ai = rds[0].audio_idx;
+        const AVStream *in = r->fmt->streams[ai];
+        enum AVCodecID cid = in->codecpar->codec_id;
+        if (cid != AV_CODEC_ID_AAC && cid != AV_CODEC_ID_MP3 && cid != AV_CODEC_ID_OPUS) {
+            res = 0;
+            goto cleanup;
+        }
+        if (plan_seek_start(r, ai, rds[0].video_idx) < 0) {
+            res = 0;
+            goto cleanup;
+        }
+        int saw = 0;
+        for (int tries = 0; tries < 256; tries++) {
+            av_packet_unref(r->pkt);
+            int rc = av_read_frame(r->fmt, r->pkt);
+            if (rc < 0) {
+                break;
+            }
+            if (r->pkt->stream_index != ai || r->pkt->size <= 0) {
+                continue;
+            }
+            if ((r->pkt->flags & AV_PKT_FLAG_CORRUPT) != 0 || check_copied(in, r->pkt) < 0 ||
+                !smart_valid_length_prefixed_nalus(in->codecpar, r->pkt->data, r->pkt->size) ||
+                rel_us(r, in, r->pkt->pts) < -200000) {
+                res = 0;
+                goto cleanup;
+            }
+            saw = 1;
+            break;
+        }
+        res = saw ? 1 : 0;
+        goto cleanup;
+    }
+
+    // COPY_PARTS: validate every unique reader's AAC-LC compatibility and scan indexed audio gaps once.
+    const AVCodecParameters *par0 = rds[0].r->fmt->streams[rds[0].audio_idx]->codecpar;
+    for (int i = 0; i < n_readers; i++) {
+        reader_t *r = rds[i].r;
+        int ai = rds[i].audio_idx;
+        AVStream *in = r->fmt->streams[ai];
+        const AVCodecParameters *par = in->codecpar;
+        if (!smart_aac_eligible(par, 160000, NULL)) {
+            res = 0;
+            goto cleanup;
+        }
+        if (i > 0 && !smart_par_compatible(par, par0)) {
+            res = 0;
+            goto cleanup;
+        }
+        if (plan_seek_start(r, ai, rds[i].video_idx) < 0 ||
+            !smart_probe_plain_aac_lc_fmt(r->fmt, ai, par)) {
+            res = 0;
+            goto cleanup;
+        }
+        rds[i].is_mp4 = knows_order(r->fmt, in);
+        rds[i].n_aidx = rds[i].is_mp4 ? avformat_index_get_entries_count(in) : 0;
+        if (rds[i].is_mp4 && rds[i].n_aidx > 1) {
+            int sr = par->sample_rate;
+            AVRational sr_tb = {1, sr};
+            int64_t start_s = av_rescale_q(r->start_us, US, sr_tb);
+            int64_t tick_tol = smart_tick_tol(sr, in->time_base);
+            int unit_tb = in->time_base.num == 1 && in->time_base.den == sr;
+            int cap_gaps = 0;
+            int64_t next_s = 0;
+            int have = 0;
+            for (int e_i = 0; e_i < rds[i].n_aidx; e_i++) {
+                const AVIndexEntry *e = avformat_index_get_entry(in, e_i);
+                if (e == NULL || e->timestamp == AV_NOPTS_VALUE) {
+                    continue;
+                }
+                int64_t raw_s = (unit_tb ? e->timestamp : av_rescale_q(e->timestamp, in->time_base, sr_tb)) - start_s;
+                if (have && llabs(raw_s - next_s) > tick_tol) {
+                    if (rds[i].n_gaps == cap_gaps) {
+                        int ncap = cap_gaps > 0 ? cap_gaps * 2 : 8;
+                        plan_gap_t *ng = realloc(rds[i].gaps, (size_t)ncap * sizeof(*ng));
+                        if (ng == NULL) {
+                            res = PION_FFMPEG_E_NOMEM;
+                            goto cleanup;
+                        }
+                        rds[i].gaps = ng;
+                        cap_gaps = ncap;
+                    }
+                    rds[i].gaps[rds[i].n_gaps++] = (plan_gap_t){next_s, raw_s, raw_s - next_s};
+                    next_s = raw_s + SMART_FRAME_SIZE;
+                } else if (!have) {
+                    have = 1;
+                    next_s = raw_s + SMART_FRAME_SIZE;
+                } else {
+                    next_s += SMART_FRAME_SIZE;
+                }
+            }
+            rds[i].last_idx_s = have ? next_s : 0;
+        }
+    }
+
+    int has_pending = 0;
+    int pending_left_shape = -1;
+    int last_r_idx = -1;
+    int64_t unindexed_bytes = 0;
+    const int64_t budget = byte_budget < 0 ? (16LL << 20) : byte_budget;
+
+    for (int k = 0; k < n_runs; k++) {
+        int r_idx = (int)runs[(size_t)k * 3];
+        int64_t start_us = runs[(size_t)k * 3 + 1];
+        int64_t end_us = runs[(size_t)k * 3 + 2];
+        int is_final = k == n_runs - 1;
+        plan_reader_t *rd = &rds[r_idx];
+        reader_t *r = rd->r;
+        int ai = rd->audio_idx;
+        AVStream *in = r->fmt->streams[ai];
+        int sr = in->codecpar->sample_rate;
+        AVRational sr_tb = {1, sr};
+        int64_t start_s = av_rescale_q(r->start_us, US, sr_tb);
+        int64_t run_in_start_s = av_rescale_q(start_us, US, sr_tb);
+        int64_t run_in_end_s = av_rescale_q(end_us, US, sr_tb);
+        int copy_to_eof = smart_is_copy_to_eof(r, ai, sr, run_in_end_s, is_final, 0);
+        int64_t tick_tol = smart_tick_tol(sr, in->time_base);
+        int64_t stop_margin = smart_stop_margin(sr, copy_to_eof);
+        int64_t pkt_end_us = copy_to_eof
+                                 ? end_us + av_rescale_q(3 * SMART_FRAME_SIZE, sr_tb, US)
+                                 : end_us + 50000;
+        int64_t tail_seek_s = (is_final && copy_to_eof)
+                                  ? (run_in_end_s - sr - 4 * SMART_FRAME_SIZE)
+                                  : (run_in_end_s - stop_margin - (SMART_MAX_SLIDE + 4) * SMART_FRAME_SIZE);
+
+        int indexed_ok = rd->is_mp4 && rd->n_aidx > 1 && rd->last_idx_s >= run_in_end_s - sr;
+        int has_tail_gap = 0;
+        if (indexed_ok && rd->n_gaps > 0) {
+            for (int g = 0; g < rd->n_gaps; g++) {
+                int64_t gp = rd->gaps[g].prev_s;
+                int64_t gc = rd->gaps[g].cur_s;
+                if (gc > run_in_start_s && gp < run_in_end_s) {
+                    if (!smart_gap_ok(rd->gaps[g].gap_s, sr)) {
+                        res = 0;
+                        goto cleanup;
+                    }
+                    if (gp >= tail_seek_s) {
+                        has_tail_gap = 1;
+                    }
+                }
+            }
+        }
+
+        int fresh_at_zero = start_us == 0 && r_idx != last_r_idx;
+        last_r_idx = r_idx;
+
+        plan_sim_t sim;
+        memset(&sim, 0, sizeof(sim));
+        sim.sr = sr;
+        sim.start_s = start_s;
+        sim.tick_tol = tick_tol;
+        sim.ramp_samples = smart_ramp_samples(sr);
+        sim.is_first_run = k == 0;
+        sim.start_us = start_us;
+        sim.run_in_start_s = run_in_start_s;
+        sim.run_in_end_s = run_in_end_s;
+        sim.splice_in_start_s = run_in_start_s;
+        sim.stop_margin = stop_margin;
+        sim.copy_to_eof = copy_to_eof;
+        sim.need_head_splice = has_pending || run_in_start_s > 0;
+        sim.has_pending = has_pending;
+        sim.pending_left_shape = pending_left_shape;
+
+        if (indexed_ok) {
+            // Seek the audio stream directly (video remains AVDISCARD_ALL) to avoid reading unused video payloads
+            // or crossing the preceding MP4 audio chunk boundary on aligned cuts.
+            const AVIndexEntry *e0 = avformat_index_get_entry(in, 0);
+            int64_t seek_ts = !sim.need_head_splice
+                                  ? (e0 != NULL && e0->timestamp != AV_NOPTS_VALUE ? e0->timestamp : INT64_MIN / 2)
+                                  : av_rescale_q(run_in_start_s + start_s, sr_tb, in->time_base);
+            forget_end(r);
+            if (avformat_seek_file(r->fmt, ai, INT64_MIN, seek_ts, seek_ts, AVSEEK_FLAG_BACKWARD) < 0) {
+                res = 0;
+                goto cleanup;
+            }
+        } else {
+            if (rd->video_idx >= 0) {
+                r->fmt->streams[rd->video_idx]->discard = AVDISCARD_DEFAULT;
+            }
+            int seek_rc = plan_seek_run(r, ai, rd->video_idx, start_us, fresh_at_zero);
+            if (rd->video_idx >= 0) {
+                r->fmt->streams[rd->video_idx]->discard = AVDISCARD_ALL;
+            }
+            if (seek_rc < 0) {
+                res = 0;
+                goto cleanup;
+            }
+        }
+
+        int64_t pos_before = r->fmt->pb != NULL ? avio_tell(r->fmt->pb) : -1;
+        int eof_or_past = 0;
+        if (indexed_ok) {
+            // Phase 1: walk head packets until head splice completes (or first non-priming packet accepted).
+            for (;;) {
+                av_packet_unref(r->pkt);
+                int rc = av_read_frame(r->fmt, r->pkt);
+                if (rc == AVERROR_EOF) {
+                    eof_or_past = 1;
+                    break;
+                }
+                if (rc < 0) {
+                    res = 0;
+                    goto cleanup;
+                }
+                if (is_mp4_eof_half_packet(r, r->pkt)) {
+                    continue;
+                }
+                if (r->pkt->stream_index != ai) {
+                    continue;
+                }
+                int64_t ts = r->pkt->dts != AV_NOPTS_VALUE ? r->pkt->dts : r->pkt->pts;
+                if (ts != AV_NOPTS_VALUE && near_us(ts, in->time_base) - r->start_us >= pkt_end_us) {
+                    eof_or_past = 1;
+                    break;
+                }
+                if (!plan_sim_step(&sim, r, in, r->pkt)) {
+                    res = 0;
+                    goto cleanup;
+                }
+                if (sim.audio_over) {
+                    eof_or_past = 1;
+                    break;
+                }
+                if (!sim.need_head_splice && sim.have_in_s && sim.next_in_s > sim.run_in_start_s) {
+                    break;
+                }
+            }
+            // Phase 1.5: jump directly to each indexed mid-run small gap, validate closing the left tail and
+            // reopening the head splice across the gap without walking the clean interior between gaps.
+            for (int g = 0; !eof_or_past && g < rd->n_gaps; g++) {
+                int64_t gp = rd->gaps[g].prev_s;
+                int64_t gc = rd->gaps[g].cur_s;
+                if (gc <= run_in_start_s || gp >= run_in_end_s) {
+                    continue;
+                }
+                if (!sim.need_head_splice && sim.have_in_s && sim.next_in_s > gc) {
+                    continue;
+                }
+                int64_t gap_seek_s = gp - (SMART_MAX_SLIDE + SMART_PRE_FRAMES + 4) * SMART_FRAME_SIZE;
+                if (!sim.need_head_splice && sim.have_in_s && gap_seek_s > sim.next_in_s) {
+                    int64_t target_ts = av_rescale_q(gap_seek_s + start_s, sr_tb, in->time_base);
+                    forget_end(r);
+                    if (avformat_seek_file(r->fmt, ai, INT64_MIN, target_ts, target_ts, AVSEEK_FLAG_BACKWARD) < 0) {
+                        res = 0;
+                        goto cleanup;
+                    }
+                    sim.have_in_s = 0;
+                    sim.sought_tail = 1;
+                    sim.n_tail_cand = 0;
+                    sim.n_pre_pkts = 0;
+                    sim.run_copied_any = 1;
+                }
+                for (;;) {
+                    av_packet_unref(r->pkt);
+                    int rc = av_read_frame(r->fmt, r->pkt);
+                    if (rc == AVERROR_EOF) {
+                        eof_or_past = 1;
+                        break;
+                    }
+                    if (rc < 0) {
+                        res = 0;
+                        goto cleanup;
+                    }
+                    if (is_mp4_eof_half_packet(r, r->pkt)) {
+                        continue;
+                    }
+                    if (r->pkt->stream_index != ai) {
+                        continue;
+                    }
+                    int64_t ts = r->pkt->dts != AV_NOPTS_VALUE ? r->pkt->dts : r->pkt->pts;
+                    if (ts != AV_NOPTS_VALUE && near_us(ts, in->time_base) - r->start_us >= pkt_end_us) {
+                        eof_or_past = 1;
+                        break;
+                    }
+                    if (!plan_sim_step(&sim, r, in, r->pkt)) {
+                        res = 0;
+                        goto cleanup;
+                    }
+                    if (sim.audio_over) {
+                        eof_or_past = 1;
+                        break;
+                    }
+                    if (!sim.need_head_splice && sim.have_in_s && sim.next_in_s > gc) {
+                        break;
+                    }
+                }
+            }
+            // Phase 2: jump directly to tail window (skipping interior I/O) and validate tail splice & coverage.
+            if (!eof_or_past) {
+                if (!sim.need_head_splice && sim.have_in_s && tail_seek_s > sim.next_in_s) {
+                    int64_t target_ts = av_rescale_q(tail_seek_s + start_s, sr_tb, in->time_base);
+                    forget_end(r);
+                    if (avformat_seek_file(r->fmt, ai, INT64_MIN, target_ts, target_ts, AVSEEK_FLAG_BACKWARD) < 0) {
+                        res = 0;
+                        goto cleanup;
+                    }
+                    sim.have_in_s = 0;
+                    sim.sought_tail = 1;
+                    sim.n_tail_cand = 0;
+                    sim.n_pre_pkts = 0;
+                    sim.run_copied_any = 1;
+                }
+                for (;;) {
+                    av_packet_unref(r->pkt);
+                    int rc = av_read_frame(r->fmt, r->pkt);
+                    if (rc == AVERROR_EOF) {
+                        break;
+                    }
+                    if (rc < 0) {
+                        res = 0;
+                        goto cleanup;
+                    }
+                    if (is_mp4_eof_half_packet(r, r->pkt)) {
+                        continue;
+                    }
+                    if (r->pkt->stream_index != ai) {
+                        continue;
+                    }
+                    int64_t ts = r->pkt->dts != AV_NOPTS_VALUE ? r->pkt->dts : r->pkt->pts;
+                    if (ts != AV_NOPTS_VALUE && near_us(ts, in->time_base) - r->start_us >= pkt_end_us) {
+                        break;
+                    }
+                    if (!plan_sim_step(&sim, r, in, r->pkt)) {
+                        res = 0;
+                        goto cleanup;
+                    }
+                    if (sim.audio_over) {
+                        break;
+                    }
+                    // Indexed MP4 has no gaps in the tail window: once tail_active is entered, all tail_meta
+                    // candidates are collected and reading past run_in_end_s only crosses into the next chunk.
+                    if (!has_tail_gap && sim.tail_active && rd->last_idx_s >= run_in_end_s) {
+                        if (sim.next_in_s < run_in_end_s) {
+                            sim.next_in_s = run_in_end_s;
+                        }
+                        break;
+                    }
+                }
+            }
+        } else {
+            // Unindexed container (MKV, fragmented MP4, TS): walk head linearly, and once `budget` bytes are spent
+            // after the head splice completes, jump directly to the tail window and snap back onto the 1024-sample grid.
+            int jumped_tail = 0;
+            int64_t skip_before_s = INT64_MIN;
+            int64_t phase_bytes = 0;
+            const int64_t PHASE_CAP = 32LL << 20;
+            for (;;) {
+                if (!jumped_tail && unindexed_bytes >= budget && !sim.need_head_splice && sim.have_in_s &&
+                    sim.next_in_s > sim.run_in_start_s) {
+                    jumped_tail = 1;
+                    phase_bytes = 0;
+                    if (tail_seek_s > sim.next_in_s) {
+                        int64_t prev_next_s = sim.next_in_s;
+                        int64_t tail_seek_us = av_rescale_q(tail_seek_s, sr_tb, US);
+                        if (rd->video_idx >= 0) {
+                            r->fmt->streams[rd->video_idx]->discard = AVDISCARD_DEFAULT;
+                        }
+                        int seek_rc = plan_seek_run(r, ai, rd->video_idx, tail_seek_us, 0);
+                        if (rd->video_idx >= 0) {
+                            r->fmt->streams[rd->video_idx]->discard = AVDISCARD_ALL;
+                        }
+                        if (seek_rc < 0) {
+                            res = 0;
+                            goto cleanup;
+                        }
+                        pos_before = r->fmt->pb != NULL ? avio_tell(r->fmt->pb) : -1;
+                        skip_before_s = prev_next_s - tick_tol;
+                        sim.have_in_s = 0;
+                        sim.sought_tail = 1;
+                        sim.snap_after_jump = 1;
+                        sim.n_tail_cand = 0;
+                        sim.n_pre_pkts = 0;
+                        sim.run_copied_any = 1;
+                    }
+                }
+                av_packet_unref(r->pkt);
+                int rc = av_read_frame(r->fmt, r->pkt);
+                if (rc == AVERROR_EOF) {
+                    break;
+                }
+                if (rc < 0) {
+                    res = 0;
+                    goto cleanup;
+                }
+                if (is_mp4_eof_half_packet(r, r->pkt)) {
+                    continue;
+                }
+                if (r->fmt->pb != NULL && pos_before >= 0) {
+                    int64_t cur_pos = avio_tell(r->fmt->pb);
+                    if (cur_pos > pos_before) {
+                        int64_t delta = cur_pos - pos_before;
+                        unindexed_bytes += delta;
+                        phase_bytes += delta;
+                        pos_before = cur_pos;
+                        if (phase_bytes > PHASE_CAP && (jumped_tail || sim.need_head_splice || !sim.have_in_s)) {
+                            res = 0;
+                            goto cleanup;
+                        }
+                    }
+                }
+                if (r->pkt->stream_index != ai) {
+                    continue;
+                }
+                int64_t ts = r->pkt->dts != AV_NOPTS_VALUE ? r->pkt->dts : r->pkt->pts;
+                if (ts != AV_NOPTS_VALUE && near_us(ts, in->time_base) - r->start_us >= pkt_end_us) {
+                    break;
+                }
+                if (skip_before_s != INT64_MIN && r->pkt->pts != AV_NOPTS_VALUE) {
+                    int64_t raw_s = av_rescale_q(r->pkt->pts, in->time_base, sr_tb) - start_s;
+                    if (raw_s < skip_before_s) {
+                        continue;
+                    }
+                    skip_before_s = INT64_MIN;
+                }
+                if (!plan_sim_step(&sim, r, in, r->pkt)) {
+                    res = 0;
+                    goto cleanup;
+                }
+                if (sim.audio_over) {
+                    break;
+                }
+            }
+        }
+
+        if (!plan_finish_run(&sim, is_final)) {
+            res = 0;
+            goto cleanup;
+        }
+        has_pending = sim.has_pending;
+        pending_left_shape = sim.pending_left_shape;
+    }
+
+cleanup:
+    for (int i = n_readers - 1; i >= 0; i--) {
+        free(rds[i].gaps);
+        if (rds[i].r != NULL) {
+            av_packet_unref(rds[i].r->pkt);
+            rds[i].r->video.index = rds[i].saved_video_idx;
+            rds[i].r->audio[0].index = rds[i].saved_audio_idx;
+            rds[i].r->n_audio = rds[i].saved_n_audio;
+            if (rds[i].saved_discard != NULL) {
+                for (unsigned s = 0; s < rds[i].n_streams; s++) {
+                    rds[i].r->fmt->streams[s]->discard = rds[i].saved_discard[s];
+                }
+            }
+        }
+        free(rds[i].saved_discard);
+        if (rds[i].slot != NULL) {
+            release(rds[i].slot);
+        }
+    }
+    free(rds);
+    return res;
 }
 
 int64_t pion_ffmpeg_web_reader_sound(int64_t h, uint8_t **out, int64_t *info) {

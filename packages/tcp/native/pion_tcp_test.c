@@ -2450,6 +2450,7 @@ int main(int argc, char **argv) {
     };
     size_t n = sizeof(tests) / sizeof(tests[0]);
     const char *prefix = argc > 1 ? argv[1] : "";
+    int no_last_port = getenv("PION_SKIP_LAST_PORT") != NULL; // they need the ports of the machine for themselves
     size_t ran = 0;
     pthread_t w;
 #if defined(_WIN32)
@@ -2459,7 +2460,7 @@ int main(int argc, char **argv) {
     __atomic_store_n(&g_deadline_ns, INT64_MAX, __ATOMIC_RELEASE);
     CHECK(pthread_create(&w, NULL, watchdog, NULL) == 0 && pthread_detach(w) == 0, "watchdog");
     for (size_t i = 0; i < n; i++) {
-        if (strncmp(tests[i].name, prefix, strlen(prefix)) != 0) {
+        if (strncmp(tests[i].name, prefix, strlen(prefix)) != 0 || (no_last_port && strstr(tests[i].name, "last_port") != NULL)) {
             continue;
         }
         int64_t t0 = now_ns();

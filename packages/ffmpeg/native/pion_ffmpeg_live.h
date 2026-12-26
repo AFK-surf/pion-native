@@ -29,7 +29,7 @@ static int is_left(const remux_t *m) { return m->outlet != NULL && a_load64(&m->
 static int live_read(remux_t *m, AVPacket *pkt) {
     reader_t *r = m->in;
     net_enter(r->net);
-    int rc = input_read(r, pkt);
+    int rc = read_whole(r, pkt);
     NET_LOOK(r);
     int32_t lost = lost_in(r, rc);
     int64_t st = net_leave(r->net, lost != 0 ? lost : rc);
@@ -45,6 +45,13 @@ static int live_read(remux_t *m, AVPacket *pkt) {
         av_packet_unref(pkt);
     }
     return (int)st;
+}
+
+// The film on the server is itself broken off. As with a connection that breaks, `stop` keeps what came.
+static int32_t live_cut(remux_t *m) {
+    m->was_cut = 1;
+    return m->in->cut > 0 ? cut_says(m->in, NULL)
+                          : bsf_says(PION_FFMPEG_E_INPUT_CUT, "what the address gives breaks off before its end; `stop`, and the steps after it, keep what came");
 }
 
 // The same as before, with the words for it.

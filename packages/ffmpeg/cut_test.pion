@@ -1,0 +1,74 @@
+// Tests for `src/cut.pion`. Where a file may break off is gone through in `native/pion_ffmpeg_cut_test.h`; here that every
+// part of the package says the same of it.
+
+// The first `n` bytes as a file.
+fn write_front(path : String, data : Bytes, n : Int) -> Unit {
+  let front = Bytes::new(n)
+  for i in 0..<n {
+    front[i] = data[i]
+  }
+  let rc = unsafe { pion_ffmpeg_test_write(path.as_cstr(), bytes_data_ptr(front), n.to_int64()) }
+  let _ = path.length()
+  let _ = front.length()
+  expect(rc == 0, "write")
+}
+
+// How many pictures there are, and the error they end with.
+fn count_pictures(path : String) -> (Int, Option[FfmpegError]) {
+  let r = ok_or_panic(Reader::open(path, ReadOptions::{ ..read_options(), audio: false }), "open")
+  let mut n = 0
+  let mut end : Option[FfmpegError] = None
+  let mut open = true
+  while open {
+    match r.read_frame() {
+      Ok(Some(_)) => n = n + 1
+      Ok(None) => open = false
+      Err(e) => {
+        end = Some(e)
+        open = false
+      }
+    }
+  }
+  ok_or_panic(r.close(), "close")
+  (n, end)
+}
+
+test "a film that breaks off" {
+  let dir = tmp_dir()
+  let from = dir + "/whole.mkv"
+  let broken = dir + "/broken.mkv"
+  let to = dir + "/out.mp4"
+  make(from, VideoConfig::{ ..video_config(W, H, 25), encoder: "mpeg4" }, audio_config(48000, 2))
+  let data = slurp(from)
+  write_front(broken, data, data.length() * 6 / 10)
+
+  let (n, end) = count_pictures(broken)
+  expect(0 < n && n < FRAMES, "some of the pictures")
+  expect(end == Some(FfmpegError::Other(INPUT_CUT)), "and then why there are no more")
+
+  expect_says(remux(to, [clip(broken)]), INPUT_CUT, ["clip 1", "`keep_cut`"], "a copy")
+  expect(!exists(to), "nothing is written")
+
+  let kept = ok_or_panic(remux_keep_cut(to, [clip(broken)]), "keep_cut")
+  expect(kept.cut && kept.starts == [0L], "it says that something is missing")
+  expect(count_pictures(to) == (n, None), "all pictures that are there, in a whole file")
+
+  let whole = ok_or_panic(remux_keep_cut(to, [clip(from)]), "a whole film")
+  expect(!whole.cut && count_pictures(to) == (FRAMES, None), "nothing is missing")
+
+  // A piece that ends before that place lacks nothing.
+  ok_or_panic(remux(to, [Clip::{ ..clip(broken), end_us: Some(400000L) }]), "a piece")
+
+  let m = ok_or_panic(Remuxer::create(to, [clip(broken), clip(from)], keep_cut=true), "create")
+  let last = ok_or_panic(m.run_out(), "steps")
+  expect(last.done && last.cut, "joined")
+  ok_or_panic(m.close(), "close")
+  expect(count_pictures(to) == (n + FRAMES, None), "both")
+
+  let o = ok_or_panic(Outlet::new(), "outlet")
+  let piped = ok_or_panic(Remuxer::create_outlet(o, [clip(broken)], "matroska", keep_cut=true), "outlet")
+  expect(ok_or_panic(piped.run_out(), "steps").cut, "into an outlet")
+  ok_or_panic(piped.close(), "close")
+  ok_or_panic(o.close(), "close")
+  clean(dir, ["whole.mkv", "broken.mkv", "out.mp4"])
+}

@@ -567,9 +567,27 @@ static void test_input_copied(void) {
     EQ(remux_says(h, SIZE), 0);
     EQ(add(h, yuv, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
     put_file(yuv, data, 2 * unit + 5);
-    EQ(run(h), PION_FFMPEG_E_INPUT_CUT);
+    SAYS(run(h), PION_FFMPEG_E_INPUT_CUT, "5 bytes are left", "with `keep_cut`");
     EQ(pion_ffmpeg_remux_close(h), 0);
     no_trace("raw.nut");
+    h = remuxer(to, PION_FFMPEG_COPY_ALL);
+    EQ(pion_ffmpeg_remux_keep_cut(h), 0);
+    EQ(remux_says(h, SIZE), 0);
+    EQ(add(h, yuv, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_was_cut(h), 1);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    media_t *kept = load(to);
+    EQ(kept->n, 2);
+    CHECK(kept->p[1].size == unit && kept->p[1].sum == sum_of(data + unit, (int)unit));
+    unload(kept);
+    put_file(yuv, data, 0); // nothing to keep
+    h = remuxer(to, PION_FFMPEG_COPY_ALL);
+    EQ(pion_ffmpeg_remux_keep_cut(h), 0);
+    EQ(remux_says(h, SIZE), 0);
+    EQ(add(h, yuv, 0, PION_FFMPEG_UNKNOWN, &actual), PION_FFMPEG_E_INPUT_CUT);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    unlink(to);
     unlink(yuv);
     unlink(pcm_path);
     free(data);

@@ -1084,7 +1084,7 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
         if let Ok(Some(kf_us)) = ffmpeg::keyframe_before(ffmpeg::Source::File(path), target_us) {
           if target_us - kf_us > 2000000L {
             if r.seek(kf_us) is Ok(()) {
-              if let Ok(Some(ffmpeg::Frame::Video(kf))) = r.read_frame() {
+              if let Ok(Some(ffmpeg::Frame::Video(kf))) = next_frame(r) {
                 let qkf = QueuedVideo::from_frame(kf, gen, true)
                 let qkf_bytes = qkf.rgba.length().to_int64()
                 let still_same = core.with_lock(fn(c) {
@@ -1132,7 +1132,7 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
           let mut read_err : Option[ffmpeg::FfmpegError] = None
           let mut tail_aborted = false
           let mut tail_frames = 0
-          match r.read_frame() {
+          match next_frame(r) {
             Ok(Some(ffmpeg::Frame::Video(vf))) => first_frame = Some(vf)
             Ok(Some(_)) => ()
             Ok(None) => {
@@ -1186,7 +1186,7 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
                       tail_aborted = true
                       break
                     }
-                    match r.read_frame() {
+                    match next_frame(r) {
                       Ok(Some(ffmpeg::Frame::Video(vf))) => {
                         tail_frames = tail_frames + 1
                         last_vf = Some(vf)
@@ -1217,7 +1217,7 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
                         tail_aborted = true
                         break
                       }
-                      match r.read_frame() {
+                      match next_frame(r) {
                         Ok(Some(ffmpeg::Frame::Video(vf))) => {
                           tail_frames = tail_frames + 1
                           last_vf = Some(vf)
@@ -1302,7 +1302,7 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
       continue
     }
 
-    match r.read_frame() {
+    match next_frame(r) {
       Ok(Some(ffmpeg::Frame::Video(vf))) => {
         let qvf = QueuedVideo::from_frame(vf, my_seek_gen, false)
         let now = sink.now_us()
@@ -1361,6 +1361,14 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
     }
   }
   let _ = r.close()
+}
+
+// The next frame. A film that breaks off (`INPUT_CUT`) plays as far as it goes and ends there.
+fn next_frame(r : ffmpeg::Reader) -> Result[Option[ffmpeg::Frame], ffmpeg::FfmpegError] {
+  match r.read_frame() {
+    Err(ffmpeg::FfmpegError::Other(code)) if code == ffmpeg::INPUT_CUT => Ok(None)
+    got => got
+  }
 }
 
 /// Audio worker for File / Bytes (separate reader, runs `atempo` when rate != 1.0).
@@ -1541,7 +1549,7 @@ fn audio_worker_loop(
       continue
     }
 
-    match r.read_frame() {
+    match next_frame(r) {
       Ok(Some(ffmpeg::Frame::Audio(af))) => {
         let (_, next_ns) = write_timed_audio_frame(
           core,
@@ -1657,7 +1665,7 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
       }
       continue
     }
-    match r.read_frame() {
+    match next_frame(r) {
       Ok(Some(ffmpeg::Frame::Video(vf))) => {
         let qvf = QueuedVideo::from_frame(vf, my_seek_gen, false)
         core.with_lock(fn(c) {

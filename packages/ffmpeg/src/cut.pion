@@ -1,0 +1,72 @@
+///| Inputs that break off before their end: a recording whose program crashed, a download that ended early.
+
+extern "C" fn pion_ffmpeg_remux_keep_cut(h : Int64) -> Int
+
+extern "C" fn pion_ffmpeg_remux_was_cut(h : Int64) -> Int
+
+/// `FfmpegError::Other` with this code: the input breaks off before its end. A `Reader` first gives every picture and all
+/// sound that is whole, then this error in place of `None`, and again at each further call; after a `seek` it reads on.
+/// `remux` and `Remuxer` write nothing, unless they are told to keep what is there: `keep_cut`. Only what is needed has to be
+/// there: a clip that ends before that place is copied, and so are streams that are whole.
+///
+/// Data without a header is also refused with it when there is none at all. Of such a file, bytes or a `Feed` it is known when
+/// it is opened; of `Parts` and a pipe only at the end.
+///
+/// Nobody can tell this of MPEG-TS and of Matroska that does not say how long it is: they end there as if they were whole. The
+/// README lists the formats. After this code and the next three, `message()` says what is wrong, as long as the same thread
+/// had no newer such error.
+pub let INPUT_CUT : Int = -10084
+
+/// What `remux_keep_cut` made.
+pub struct Remuxed {
+  /// Where each clip really starts, as `remux` says it.
+  pub starts : Array[Int64]
+  /// An input broke off (`INPUT_CUT`): what it lacks is missing in the new file too.
+  pub cut : Bool
+}
+
+// Before the first input. 0 or an error.
+fn keep_cut_of(h : Int64, keep_cut : Bool) -> Int {
+  if keep_cut {
+    unsafe { pion_ffmpeg_remux_keep_cut(h) }
+  } else {
+    0
+  }
+}
+
+/// `remux` for files that may break off, to save what can be read of them: each input is copied up to its last whole packet
+/// and the new file is finished as ever. `cut` says whether something is missing. Fails with `COPY_EMPTY` when there
+/// is nothing to save.
+///
+/// An MP4 or MOV has its index at the end as a rule. One that lost it cannot be opened, and nothing of it can be saved here.
+pub fn remux_keep_cut(
+  path : String,
+  clips : Array[Clip],
+  streams : Streams = Streams::All,
+  format : String = "",
+  index_first : Bool = false,
+  metadata : Option[Metadata] = None,
+  tracks : Array[Track] = [],
+  bsf : Array[(String, String)] = [],
+  dispositions : Array[(String, String)] = [],
+  attachments : Array[Attachment] = [],
+  options : Array[(String, String)] = [],
+) -> Result[Remuxed, FfmpegError] {
+  let m = Remuxer::create(
+    path,
+    clips,
+    streams=streams,
+    format=format,
+    index_first=index_first,
+    metadata=metadata,
+    tracks=tracks,
+    bsf=bsf,
+    dispositions=dispositions,
+    attachments=attachments,
+    options=options,
+    keep_cut=true,
+  )?
+  let last = m.run_out()
+  let _ = m.close()
+  Ok(Remuxed::{ starts: m.starts, cut: last?.cut })
+}

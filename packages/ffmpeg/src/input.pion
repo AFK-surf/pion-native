@@ -2,12 +2,6 @@
 
 extern "C" fn pion_ffmpeg_remux_input(h : Int64, text : Ptr, len : Int64) -> Int
 
-/// `FfmpegError::Other` with this code: the input is not whole. Data without a header ends within a picture or a
-/// sample, or there is none at all. Of a file, bytes or a `Feed` this is known when it is opened; of `Parts` and a pipe,
-/// whose length nobody knows, only at the end: all that is whole comes first, then this error instead of `None`.
-/// After this one and the next three, `message()` says what is wrong, as long as the same thread had no newer such error.
-pub let INPUT_CUT : Int = -10084
-
 /// An option or format that opens other files, connects, or was not looked at. `message()` says why, and what to do
 /// instead.
 pub let INPUT_REFUSED : Int = -10081

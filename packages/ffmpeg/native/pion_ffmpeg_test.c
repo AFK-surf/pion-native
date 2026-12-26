@@ -4101,7 +4101,7 @@ static void test_parts(void) {
 
     // The same as from memory, whatever the pieces; a seek leaves out what ends before it.
     static const char *const files[] = {"c.ts", "frag.mp4"}, *const formats[] = {"mpegts", "mov"};
-    static const int64_t pieces[] = {977, 65536, 1 << 24};
+    static const int64_t pieces[] = {491, 65536, 1 << 24}; // 491: the first ends within the description of a stream
     for (int i = 0; i < 12; i++) {
         giver_t g = {.piece = pieces[i % 3], .most = 1 + i % 2};
         uint8_t *data = slurp(at(path, files[i / 6]), &g.len);
@@ -8295,6 +8295,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_captions_test.h"
 #include "pion_ffmpeg_command_test.h"
 #include "pion_ffmpeg_input_test.h"
+#include "pion_ffmpeg_cut_test.h"
 #include "pion_ffmpeg_subs_test.h"
 #include "pion_ffmpeg_outlet_test.h"
 #include "pion_ffmpeg_streams_test.h"
@@ -8598,6 +8599,11 @@ static const test_t TESTS[] = {
     {test_command_broken, "command broken", 0},
     {test_command_race, "command race", 0},
     {test_input, "input", 0},
+    {test_broken_off, "broken off", 0},
+    {test_broken_exactly, "broken exactly", 0},
+    {test_broken_empty, "broken empty", 0},
+    {test_broken_needed, "broken needed", ONE_THREAD},
+    {test_broken_chapters, "broken chapters", ONE_THREAD},
     {test_marks_table, "marks table", ONE_THREAD},
     {test_marks, "marks", ONE_THREAD},
     {test_attachments, "attachments", ONE_THREAD},

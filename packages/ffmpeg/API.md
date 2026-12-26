@@ -11,7 +11,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `FfmpegError`: [`status`](#ffmpegerrorstatus), [`message`](#ffmpegerrormessage)
 
 - **[Codes in `FfmpegError::Other`](#codes-in-ffmpegerrorother)**
-  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`NO_DEVICES`](#no_devices), [`DEVICE_MODE`](#device_mode), [`DEVICE_SILENT`](#device_silent), [`DEVICE_GONE`](#device_gone), [`NO_ACCESS`](#no_access), [`NO_CAPTURE`](#no_capture), [`NO_PURPOSE`](#no_purpose), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_CUT`](#input_cut), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`COMMAND_TARGET`](#command_target), [`COMMAND_VALUE`](#command_value), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`NO_CAPTIONS`](#no_captions), [`CAPTIONS_708`](#captions_708), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken), [`DISPOSITION_NAME`](#disposition_name), [`DISPOSITION_STREAM`](#disposition_stream), [`DISPOSITION_FORMAT`](#disposition_format), [`ATTACHMENT_REFUSED`](#attachment_refused), [`ATTACHMENT_LIMIT`](#attachment_limit)
+  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`NO_DEVICES`](#no_devices), [`DEVICE_MODE`](#device_mode), [`DEVICE_SILENT`](#device_silent), [`DEVICE_GONE`](#device_gone), [`NO_ACCESS`](#no_access), [`NO_CAPTURE`](#no_capture), [`NO_PURPOSE`](#no_purpose), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`COMMAND_TARGET`](#command_target), [`COMMAND_VALUE`](#command_value), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`NO_CAPTIONS`](#no_captions), [`CAPTIONS_708`](#captions_708), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken), [`DISPOSITION_NAME`](#disposition_name), [`DISPOSITION_STREAM`](#disposition_stream), [`DISPOSITION_FORMAT`](#disposition_format), [`ATTACHMENT_REFUSED`](#attachment_refused), [`ATTACHMENT_LIMIT`](#attachment_limit), [`INPUT_CUT`](#input_cut)
 
 - **[The FFmpeg build](#the-ffmpeg-build)**
   - Types: [`LogLevel`](#loglevel)
@@ -82,6 +82,10 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - Types: [`Output`](#output), [`Transcoder`](#transcoder)
   - Functions: [`output`](#output-1), [`transcode`](#transcode), [`measure`](#measure)
   - `Transcoder`: [`open`](#transcoderopen), [`measure`](#transcodermeasure), [`step`](#transcoderstep), [`stop`](#transcoderstop), [`close`](#transcoderclose), [`run`](#transcoderrun)
+
+- **[cut](#cut)**
+  - Types: [`Remuxed`](#remuxed)
+  - Functions: [`remux_keep_cut`](#remux_keep_cut)
 
 - **[live](#live)**
   - Types: [`CopyTo`](#copyto)
@@ -431,14 +435,6 @@ pub let JOIN_OPEN_GOP : Int = -10038
 
 A clip after the first would start at an open GOP's keyframe (H.264 and HEVC): pictures behind it would decode wrongly. As the first clip it is fine.
 
-### `INPUT_CUT`
-
-```pion
-pub let INPUT_CUT : Int = -10084
-```
-
-`FfmpegError::Other` with this code: the input is not whole. Data without a header ends within a picture or a sample, or there is none at all. Of a file, bytes or a `Feed` this is known when it is opened; of `Parts` and a pipe, whose length nobody knows, only at the end: all that is whole comes first, then this error instead of `None`. After this one and the next three, `message()` says what is wrong, as long as the same thread had no newer such error.
-
 ### `INPUT_REFUSED`
 
 ```pion
@@ -614,6 +610,18 @@ pub let ATTACHMENT_LIMIT : Int = -10089
 ```
 
 More than 256 MiB or 1000 attachments for one file, those of the inputs included; or, for `read_attachment`, one larger than `max_bytes`.
+
+### `INPUT_CUT`
+
+```pion
+pub let INPUT_CUT : Int = -10084
+```
+
+`FfmpegError::Other` with this code: the input breaks off before its end. A `Reader` first gives every picture and all sound that is whole, then this error in place of `None`, and again at each further call; after a `seek` it reads on. `remux` and `Remuxer` write nothing, unless they are told to keep what is there: `keep_cut`. Only what is needed has to be there: a clip that ends before that place is copied, and so are streams that are whole.
+
+Data without a header is also refused with it when there is none at all. Of such a file, bytes or a `Feed` it is known when it is opened; of `Parts` and a pipe only at the end.
+
+Nobody can tell this of MPEG-TS and of Matroska that does not say how long it is: they end there as if they were whole. The README lists the formats. After this code and the next three, `message()` says what is wrong, as long as the same thread had no newer such error.
 
 ## The FFmpeg build
 
@@ -1429,7 +1437,7 @@ Describes the container and every stream of it.
 pub fn Reader::read_frame(self : Reader) -> Result[Option[Frame], FfmpegError]
 ```
 
-Decodes the next frame, video and audio as they come in the input; `None` at the end. After `InvalidData` the next call goes on behind the damage.
+Decodes the next frame, video and audio as they come in the input; `None` at the end. After `InvalidData` the next call goes on behind the damage. An input that breaks off ends with `Other(INPUT_CUT)` instead of `None`, behind all that is whole.
 
 ### `Reader::read_from`
 
@@ -2137,6 +2145,8 @@ pub val struct CopyProgress {
   /// An estimate until `done`.
   pub total_us : Int64
   pub bytes_written : Int64
+  /// With `keep_cut`: an input broke off, and what it lacks is missing in the new file too. Known for certain once `done`.
+  pub cut : Bool
 }
 ```
 
@@ -2165,6 +2175,7 @@ pub fn Remuxer::create(
   dispositions : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
+  keep_cut : Bool = false,
 ) -> Result[Remuxer, FfmpegError]
 ```
 
@@ -2183,6 +2194,8 @@ The new file takes over tags, chapters and covers from its clips, of the tags an
 The files inside Matroska clips and tracks go along into a Matroska file with `Streams::All`, the same one (name and bytes) once; `attachments` go in behind them, which other containers refuse (`ATTACHMENT_REFUSED`). A timecode of the first clip is moved on to where the new file begins.
 
 `options` are the container's, as in `WriterConfig`: `[("movflags", "+frag_keyframe")]`.
+
+An input that breaks off before its end makes `step`, or `create` where nothing of it can be copied, fail with `INPUT_CUT`, and nothing is written. With `keep_cut` it is copied up to its last whole packet instead, the file is finished as ever, and `CopyProgress.cut` says so.
 
 The data goes to a temporary file beside `path`, which takes its place only once complete: until then, and after a failure or an early `close`, whatever was at `path` is untouched.
 
@@ -2986,7 +2999,7 @@ The first of two passes, as `Writer::measure`: finds out how hard the pictures a
 pub fn Transcoder::step(self : Transcoder, budget_ms : Int = 50) -> Result[CopyProgress, FfmpegError]
 ```
 
-Works for about `budget_ms` and says how far it is: `copied_us` of the first output, `bytes_written` of all. The last step finishes the files, with `index_first` longer than its budget. Call it until `done`, then `close`. A full disk ends all outputs, and leaves no file. `InvalidData` says that a piece of an input is damaged: `close`, or go on calling it for a film without that piece, which is what the `ffmpeg` command makes. Damage that FFmpeg's decoders hide, and a file that ends too early, are no error, as with a `Reader`: see whether `copied_us` comes to `total_us`. Several damaged pieces close together may be told as one. `COPY_EMPTY` when nothing came for one of the outputs, for instance since its filter took all away: then no output is kept. While an outlet is full it waits, as `Remuxer::step`.
+Works for about `budget_ms` and says how far it is: `copied_us` of the first output, `bytes_written` of all. The last step finishes the files, with `index_first` longer than its budget. Call it until `done`, then `close`. A full disk ends all outputs, and leaves no file. `InvalidData` says that a piece of an input is damaged: `close`, or go on calling it for a film without that piece, which is what the `ffmpeg` command makes. Damage that FFmpeg's decoders hide is no error, and neither is a file that breaks off, which a `Reader` tells (`INPUT_CUT`): see whether `copied_us` comes to `total_us`. Several damaged pieces close together may be told as one. `COPY_EMPTY` when nothing came for one of the outputs, for instance since its filter took all away: then no output is kept. While an outlet is full it waits, as `Remuxer::step`.
 
 ### `Transcoder::stop`
 
@@ -3047,6 +3060,43 @@ pub fn measure(
 
 `Transcoder::measure` from beginning to end, for one film: before `transcode` with the same parameters and `VideoConfig.measured`.
 
+## cut
+
+### `Remuxed`
+
+```pion
+pub struct Remuxed {
+  /// Where each clip really starts, as `remux` says it.
+  pub starts : Array[Int64]
+  /// An input broke off (`INPUT_CUT`): what it lacks is missing in the new file too.
+  pub cut : Bool
+}
+```
+
+What `remux_keep_cut` made.
+
+### `remux_keep_cut`
+
+```pion
+pub fn remux_keep_cut(
+  path : String,
+  clips : Array[Clip],
+  streams : Streams = Streams::All,
+  format : String = "",
+  index_first : Bool = false,
+  metadata : Option[Metadata] = None,
+  tracks : Array[Track] = [],
+  bsf : Array[(String, String)] = [],
+  dispositions : Array[(String, String)] = [],
+  attachments : Array[Attachment] = [],
+  options : Array[(String, String)] = [],
+) -> Result[Remuxed, FfmpegError]
+```
+
+`remux` for files that may break off, to save what can be read of them: each input is copied up to its last whole packet and the new file is finished as ever. `cut` says whether something is missing. Fails with `COPY_EMPTY` when there is nothing to save.
+
+An MP4 or MOV has its index at the end as a rule. One that lost it cannot be opened, and nothing of it can be saved here.
+
 ## live
 
 ### `CopyTo`
@@ -3076,6 +3126,7 @@ pub fn Remuxer::create_outlet(
   dispositions : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
+  keep_cut : Bool = false,
 ) -> Result[Remuxer, FfmpegError]
 ```
 
@@ -3102,7 +3153,7 @@ pub fn Remuxer::open_url(
 
 Copies what an address gives, without decoding it: a camera into a file, or on into a page. `network` and the errors are as for `Reader::open_url`, and so are `input` and whom to trust. `format`, `streams` and the rest are as in `create`; only an outlet has to have a `format`.
 
-The address is asked once and read as it comes. A copy of a stream that is under way starts with the first keyframe that comes, at time 0; pictures before it are left out. A timecode stays as the server says it, since the output begins before that keyframe is known. Each `step` waits for the other side for up to `Network.timeout_ms`. When a step fails because the connection broke or nothing came, what was copied is not lost: `stop`, and the steps after it finish the output. `close` instead removes it.
+The address is asked once and read as it comes. A copy of a stream that is under way starts with the first keyframe that comes, at time 0; pictures before it are left out. A timecode stays as the server says it, since the output begins before that keyframe is known. Each `step` waits for the other side for up to `Network.timeout_ms`. When a step fails because the connection broke or nothing came, what was copied is not lost: `stop`, and the steps after it finish the output. `close` instead removes it. The same holds for a film that is itself broken off on the server (`INPUT_CUT`).
 
 ### `Remuxer::stop`
 

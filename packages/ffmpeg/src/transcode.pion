@@ -260,9 +260,9 @@ fn start_transcoder(
 /// Works for about `budget_ms` and says how far it is: `copied_us` of the first output, `bytes_written` of all. The last
 /// step finishes the files, with `index_first` longer than its budget. Call it until `done`, then `close`. A full
 /// disk ends all outputs, and leaves no file. `InvalidData` says that a piece of an input is damaged: `close`, or go on
-/// calling it for a film without that piece, which is what the `ffmpeg` command makes. Damage that FFmpeg's decoders hide,
-/// and a file that ends too early, are no error, as with a `Reader`: see whether `copied_us` comes to `total_us`. Several
-/// damaged pieces close together may be told as one. `COPY_EMPTY` when nothing came for one of the outputs, for instance
+/// calling it for a film without that piece, which is what the `ffmpeg` command makes. Damage that FFmpeg's decoders hide
+/// is no error, and neither is a file that breaks off, which a `Reader` tells (`INPUT_CUT`): see whether `copied_us` comes
+/// to `total_us`. Several damaged pieces close together may be told as one. `COPY_EMPTY` when nothing came for one of the outputs, for instance
 /// since its filter took all away: then no output is kept. While an outlet is full it waits, as `Remuxer::step`.
 pub fn Transcoder::step(self : Transcoder, budget_ms : Int = 50) -> Result[CopyProgress, FfmpegError] {
   let info = unsafe { ptr_alloc(24L) }
@@ -276,6 +276,7 @@ pub fn Transcoder::step(self : Transcoder, budget_ms : Int = 50) -> Result[CopyP
         copied_us: unsafe { ptr_read_i64(info, 0L) },
         total_us: unsafe { ptr_read_i64(info, 8L) },
         bytes_written: unsafe { ptr_read_i64(info, 16L) },
+        cut: false, // it does not tell
       },
     )
   }

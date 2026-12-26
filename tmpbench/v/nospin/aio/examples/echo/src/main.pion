@@ -1,0 +1,190 @@
+///| An echo server, written three times against the same `Io`: a task for each client (simple, for hundreds), one batch
+///| (one thread, for thousands), and a batch with one standing receive for each client (less work for the processor).
+///| It says what it runs on and serves until it is stopped.
+///|
+///|   pionc run packages/aio/examples/echo -- [auto|uring|epoll|kqueue|iocp|threads|single|fibers] [tasks|batch|standing] [port]
+///|   nc 127.0.0.1 7000
+
+import "aio"
+
+/// How many clients are served at once: a batch has one operation under way for each, else each has a task.
+let CLIENTS : Int = 10000
+
+/// How many of a crowd the batch lets in at a time.
+let DOORS : Int = 64
+
+fn serve(io : aio::Io, l : aio::Listener) -> aio::IoError {
+  io.group(fn(g) {
+    let why = accept_loop(io, l, g)
+    io.cancel_group(g)
+    why
+  })
+}
+
+fn accept_loop(io : aio::Io, l : aio::Listener, g : Option[Scope]) -> aio::IoError {
+  while true {
+    match io.accept(l) {
+      Ok(c) => {
+        // No room for another task: this client is turned away, the others go on.
+        let _ = io.concurrent(g, fn() { echo(io, c) })
+      }
+      Err(e) => {
+        // Out of descriptors or memory for now; anything else ends the service.
+        if !e.busy() || io.sleep(50L) is Err(_) {
+          return e
+        }
+      }
+    }
+  }
+  aio::IoError::Closed
+}
+
+fn echo(io : aio::Io, c : aio::Conn) -> Unit {
+  let buf = Bytes::new(4096)
+  while io.recv(c, buf) is Ok(n) && n > 0 {
+    if io.send(c, buf, len=n) is Err(_) {
+      break
+    }
+  }
+}
+
+fn serve_batch(io : aio::Io, l : aio::Listener, standing : Bool) -> aio::IoError {
+  match io.batch(ops=CLIENTS + DOORS) {
+    Ok(b) => {
+      let why = match if standing { standing_loop(io, b, l) } else { batch_loop(io, b, l) } {
+        Ok(_) => aio::IoError::Closed
+        Err(e) => e
+      }
+      b.close()
+      why
+    }
+    Err(e) => e
+  }
+}
+
+fn batch_loop(io : aio::Io, b : aio::Batch, l : aio::Listener) -> Result[Unit, aio::IoError] {
+  for _ in 0..<DOORS {
+    let _ = b.accept(l)?
+  }
+  while true {
+    for d in b.wait()? {
+      match d.event {
+        aio::Event::Accepted(_, Ok(c)) => {
+          // Whatever fails here and below: nothing is under way for this client then, so its connection closes.
+          if b.buf() is Ok(buf) {
+            let _ = b.recv(c, move buf)
+          }
+          let _ = b.accept(l)?
+        }
+        aio::Event::Accepted(_, Err(e)) => {
+          if !e.busy() {
+            return Err(e)
+          }
+          let _ = b.timer(50L)?
+        }
+        aio::Event::Elapsed(_) => {
+          let _ = b.accept(l)?
+        }
+        aio::Event::Received(c, buf, Ok(n)) if n > 0 => {
+          let _ = b.send(c, move buf, len=n)
+        }
+        aio::Event::Sent(c, buf, Ok(_)) => {
+          let _ = b.recv(c, move buf)
+        }
+        aio::Event::Received(_, buf, _) => b.free(move buf)
+        aio::Event::Sent(_, buf, _) => b.free(move buf)
+        _ => ()
+      }
+    }
+  }
+  Ok(())
+}
+
+fn standing_loop(io : aio::Io, b : aio::Batch, l : aio::Listener) -> Result[Unit, aio::IoError] {
+  for _ in 0..<DOORS {
+    let _ = b.accept(l)?
+  }
+  while true {
+    for d in b.wait()? {
+      match d.event {
+        aio::Event::Accepted(_, Ok(c)) => {
+          // The door first: a client too many is then turned away, and the others go on.
+          let _ = b.accept(l)?
+          let _ = b.recv_all(c)
+        }
+        aio::Event::Accepted(_, Err(e)) => {
+          if !e.busy() {
+            return Err(e)
+          }
+          let _ = b.timer(50L)?
+        }
+        aio::Event::Elapsed(_) => {
+          let _ = b.accept(l)?
+        }
+        aio::Event::Received(c, buf, Ok(n)) if n > 0 => {
+          if b.send(c, move buf, len=n) is Err(_) {
+            io.close(c) // ends its receive as well
+          }
+        }
+        // The client has finished: its connection closes after the last answer.
+        aio::Event::Received(_, _, _) => ()
+        aio::Event::Sent(c, buf, sent) => {
+          b.free(move buf)
+          if sent is Err(_) {
+            io.close(c)
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  Ok(())
+}
+
+fn name_of(b : aio::Backend) -> String {
+  match b {
+    aio::Backend::Auto => "auto"
+    aio::Backend::Uring => "uring"
+    aio::Backend::Epoll => "epoll"
+    aio::Backend::Kqueue => "kqueue"
+    aio::Backend::Iocp => "iocp"
+    aio::Backend::Threads => "threads"
+    aio::Backend::Single => "single"
+    aio::Backend::Fibers => "fibers"
+    aio::Backend::Scripted => "scripted"
+  }
+}
+
+fn run(w : World) -> Result[Unit, aio::IoError] {
+  let args = args_get(w)
+  let at = fn(i : Int, other : String) -> String { if i < args.length() { args[i] } else { other } }
+  let backend = match at(1, "auto") {
+    "uring" => aio::Backend::Uring
+    "epoll" => aio::Backend::Epoll
+    "kqueue" => aio::Backend::Kqueue
+    "iocp" => aio::Backend::Iocp
+    "threads" => aio::Backend::Threads
+    "single" => aio::Backend::Single
+    "fibers" => aio::Backend::Fibers
+    _ => aio::Backend::Auto
+  }
+  let io = aio::Io::open(w, backend~, tasks=CLIENTS)?
+  let info = io.info()
+  let l = io.listen("127.0.0.1", at(3, "7000").to_int().unwrap_or(7000))?
+  let how = at(2, "batch")
+  let on = name_of(info.backend) + (if info.reason == "" { "" } else { " (" + info.reason + ")" })
+  io_println(w, "echo on 127.0.0.1:" + io.port(l)?.to_string() + ", " + how + ", " + on)
+  let why = if how == "tasks" { serve(io, l) } else { serve_batch(io, l, how == "standing") }
+  io_println(w, "stopped: " + why.message())
+  io.shutdown()
+}
+
+pub fn main(world : World) -> Int {
+  match run(world) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "echo: " + e.message())
+      1
+    }
+  }
+}

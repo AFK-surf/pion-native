@@ -1,0 +1,135 @@
+///| Counterpart of zio-benchmarks' `tcp_server`: one task for each connection, until it is killed.
+///|
+///|   echo    writes back what arrives
+///|   sink    reads until the client ends
+///|   source  writes zeros until the client closes
+///|   http    one fixed answer for each request, over kept connections
+
+import "aio"
+
+let SIZE : Int = 65536
+
+let ANSWER : String = "HTTP/1.1 200 Ok\r\nContent-Length: 10\r\nContent-Type: text/plain; charset=utf8\r\n\r\nHelloWorld"
+
+fn echo(io : aio::Io, c : aio::Conn) -> Unit {
+  let buf = Bytes::new(SIZE)
+  while io.recv(c, buf) is Ok(n) && n > 0 {
+    if io.send(c, buf, len=n) is Err(_) {
+      return
+    }
+  }
+}
+
+fn sink(io : aio::Io, c : aio::Conn) -> Unit {
+  let buf = Bytes::new(SIZE)
+  while io.recv(c, buf) is Ok(n) && n > 0 {
+    ()
+  }
+}
+
+fn source(io : aio::Io, c : aio::Conn) -> Unit {
+  let buf = Bytes::new(SIZE)
+  while io.send(c, buf) is Ok(_) {
+    ()
+  }
+}
+
+/// Where the first request in `buf` ends, -1: not yet.
+fn request_end(buf : Bytes, len : Int) -> Int {
+  for i in 0..<len - 3 {
+    if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
+      return i + 4
+    }
+  }
+  -1
+}
+
+fn http(io : aio::Io, c : aio::Conn) -> Unit {
+  let buf = Bytes::new(SIZE)
+  let answer = ANSWER.to_bytes()
+  let mut have = 0
+  while true {
+    let mut used = request_end(buf, have)
+    while used > 0 {
+      buf.blit_to(buf, used, 0, have - used)
+      have = have - used
+      if io.send(c, answer) is Err(_) {
+        return
+      }
+      used = request_end(buf, have)
+    }
+    match io.recv(c, buf, from=have) {
+      Ok(n) if n > 0 => have = have + n
+      _ => return
+    }
+  }
+}
+
+fn serve(io : aio::Io, c : aio::Conn, mode : String) -> Unit {
+  match mode {
+    "sink" => sink(io, c)
+    "source" => source(io, c)
+    "http" => http(io, c)
+    _ => echo(io, c)
+  }
+}
+
+fn accept_loop(io : aio::Io, l : aio::Listener, g : Option[Scope], mode : String) -> aio::IoError {
+  while true {
+    match io.accept(l) {
+      Ok(c) => {
+        let _ = io.concurrent(g, fn() { serve(io, c, mode) })
+      }
+      Err(e) => {
+        if !e.busy() || io.sleep(50L) is Err(_) {
+          return e
+        }
+      }
+    }
+  }
+  aio::IoError::Closed
+}
+
+fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
+  let mut mode = "echo"
+  for a in args {
+    if a.starts_with("--mode=") {
+      mode = a.slice(7, a.length())
+    }
+  }
+  let mode = mode
+  let io = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=10000, cores=cores(args))?
+  let l = io.listen("127.0.0.1", arg(args, "--port", 18800))?
+  let why = io.group(fn(g) {
+    let why = accept_loop(io, l, g, mode)
+    io.cancel_group(g)
+    why
+  })
+  Err(why)
+}
+
+/// The value of `--name=N`, or `other`.
+fn arg(args : Array[String], name : String, other : Int) -> Int {
+  for a in args {
+    let kv = a.split("=")
+    if kv.length() == 2 && kv[0] == name {
+      return kv[1].to_int().unwrap_or(other)
+    }
+  }
+  other
+}
+
+/// `--st`: one core, `--mt`: all of them.
+fn cores(args : Array[String]) -> Int {
+  if args.contains("--mt") { 0 } else { 1 }
+}
+
+pub fn main(world : World) -> Int {
+  match run(world, args_get(world)) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "error: " + e.message())
+      1
+    }
+  }
+}

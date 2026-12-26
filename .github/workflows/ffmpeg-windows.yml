@@ -67,8 +67,10 @@ jobs:
           gcc -std=c11 -O2 -Wall -Wextra -Werror -Iff/include "$N/pion_ffmpeg.c" "$N/pion_ffmpeg_test.c" -Lff/lib \
             -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lpthread -o ff/lib/test.exe
           export PION_FFMPEG_TEST_ENCODER=h264_mf PION_FFMPEG_TEST_KEEP=h264_mf.mp4
-          ff/lib/test.exe 2>&1 | tee test.log
-          grep -q "MFT name: 'H264 Encoder MFT'" test.log # Windows' own software encoder
+          # A file for each: Windows writes both in blocks, which would tear each other's lines
+          ff/lib/test.exe >test.log 2>mf.log || { cat test.log mf.log; exit 1; }
+          cat mf.log test.log
+          grep -q "MFT name: 'H264 Encoder MFT'" mf.log # Windows' own software encoder
           grep -q '^ok decode, filter, h264_mf, MP4 and back' test.log
 
       - name: Keep the MP4

@@ -1972,8 +1972,9 @@ static int32_t open_lane(tc_lane_t *l, const AVFrame *f, int bits) {
             c->framerate = fps;
             c->time_base = av_inv_q(fps);
         }
-        if (is_svt(l->codec) && (int64_t)f->width * f->height < 64 * 64) {
-            return PION_FFMPEG_E_BAD_ARG; // as in `open_video`
+        int32_t size = check_size(l->codec, f->width, f->height);
+        if (size != 0) {
+            return size;
         }
         c->width = f->width;
         c->height = f->height;
@@ -2011,6 +2012,9 @@ static int32_t open_lane(tc_lane_t *l, const AVFrame *f, int bits) {
     }
     if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO && e->in_rate != 0) { // `prepare_lane` found nothing said
         set_usual_rate(c, l->codec, f->width, f->height, l->fps);
+    }
+    if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO) {
+        or_in_software(c, l->codec, e->in_rate != 0, e->is_sw_said);
     }
     st = st == 0 ? open_encoder(o->w->fmt->oformat, e, l->codec, "", more) : st;
     av_dict_free(&more);
@@ -2911,6 +2915,7 @@ static int32_t prepare_lane(tc_lane_t *l, const char *name, const char *options,
     if (strcmp(l->codec->name, "libopenh264") == 0) {
         set_openh264(c, dict); // what `dict` says itself comes after it
     }
+    e->is_sw_said = says_software(c, dict);
     if (st == 0) {
         int rc = WHY(av_opt_set_dict2(c, &dict, AV_OPT_SEARCH_CHILDREN));
         st = rc < 0 ? status_of(rc) : av_dict_count(dict) != 0 ? unknown_option(l->codec->name, dict) : 0;

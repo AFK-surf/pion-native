@@ -1578,6 +1578,8 @@ static void test_encoder(const char *encoder, const char *format) {
     }
 }
 
+static int g_apple_calm = 1; // 16 where Apple's software encodes: see `noisy_film`
+
 // Ten pictures of 640x360 that are hard to make small.
 static void noisy_film(const char *path, const char *format, const char *encoder, const char *options, int64_t bits) {
     enum { NW = 640, NH = 360 };
@@ -1588,7 +1590,8 @@ static void noisy_film(const char *path, const char *format, const char *encoder
     CHECK(w > 0);
     static uint8_t rgba[NW * NH * 4];
     uint32_t dice = 1;
-    int calm = strcmp(encoder, "libopenh264") == 0 ? 4 : 1; // of more noise it makes as much with any number of bits
+    // Of the most noise an encoder in software makes as much with any number of bits.
+    int calm = strcmp(encoder, "libopenh264") == 0 ? 4 : strcmp(encoder, "h264_videotoolbox") == 0 ? g_apple_calm : 1;
     for (int i = 0; i < 10; i++) {
         for (size_t k = 0; k < sizeof(rgba); k++) {
             dice = dice * 1664525u + 1013904223u;
@@ -1618,10 +1621,21 @@ static int64_t noisy(const char *encoder, const char *options, int64_t bits) {
 // The H.264 encoders that take one number of bits for every size, or a very small one, when nobody says how many: they get
 // some that fit the size. Whatever a caller says of it stands.
 static void test_usual_bits(void) {
-#if defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__)
-    const char *vt = "flags=+qscale\nglobal_quality=7670"; // 65
-#else
     const char *vt = "";
+#if defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__)
+    char path[512];
+    int64_t chip = writer(at(path, "chip.mp4"), NAMES("mp4\0\0h264_videotoolbox\0\0allow_sw=0"),
+                          (int64_t[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS]){1, 640, 360, FPS, 1, 0, 1});
+    int is_chip = chip > 0; // a virtual machine may have none, and Apple's software knows no quality
+    if (is_chip) {
+        vt = "flags=+qscale\nglobal_quality=7670"; // 65
+        EQ(pion_ffmpeg_writer_close(chip), 0);
+        CHECK(unlink(path) == 0);
+    } else {
+        g_apple_calm = 16;
+    }
+#else
+    const int is_chip = 1;
 #endif
     const struct {
         const char *encoder, *options;
@@ -1636,7 +1650,7 @@ static void test_usual_bits(void) {
             continue;
         }
 #endif
-        if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
+        if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1) || (i == 3 && !is_chip)) {
             continue;
         }
         int64_t usual = (int64_t)(BLIND[i].much * pow(640.0 * 360 / (1920 * 1080), 0.75) * pow(FPS / 30.0, 0.75));
@@ -9274,6 +9288,7 @@ static const test_t TESTS[] = {
     {test_usual_h264, "usual H.264", 0},
     {test_usual_sound, "usual sound", 0},
     {test_said_rate, "said rate", 0},
+    {test_large_h264, "large H.264", 0},
     {test_elsewhere, "elsewhere", 0},
     {test_refusals, "refusals", 0},
     {test_times, "times", 0},

@@ -2200,6 +2200,21 @@ test "AV1: written where the build can, and else the error says which build does
   clean(dir, ["av1.mp4"])
 }
 
+test "large pictures: H.264 of 5120x2880 is made, or the error says what to do" {
+  let dir = tmp_dir()
+  let path = dir + "/large.mp4"
+  match Writer::create(path, Some(video_config(5120, 2880, 25)), None) {
+    Ok(w) => ok_or_panic(w.close(), "close")
+    Err(e) => {
+      let said = e.message()
+      expect(e == FfmpegError::BadArg && said.contains("4096x2304") && said.contains("5120x2880"), "how large: " + said)
+      expect(said.contains("prebuilt = \"none\"") && said.contains("libsvtav1") == has_encoder("libsvtav1"), "what else: " + said)
+      expect_err(probe(path), FfmpegError::NotFound, "and no file")
+    }
+  }
+  clean(dir, ["large.mp4"])
+}
+
 // How threads wait for each other over parts and a bell is in native/pion_ffmpeg_test.c.
 test "parts: a film in pieces, and refusals" {
   let film = ts_film()

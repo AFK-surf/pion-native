@@ -396,6 +396,129 @@ static void test_said_rate(void) {
     CHECK(size[1] < size[0]);
 }
 
+#if defined(PION_FFMPEG_BUILD)
+// Two pictures of that size as H.264, from the writer or from the transcoder. 0, or the error, whose words go to `why`.
+static int32_t sized_h264(const char *path, int by_writer, const char *encoder, const char *options, int w, int h, char *why) {
+    int64_t st;
+    why[0] = 0;
+    if (by_writer) {
+        const int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, w, h, FPS, 1, 0, 1};
+        char names[256];
+        int len = snprintf(names, sizeof(names), "mp4%c%c%s%c%c%s", 0, 0, encoder, 0, 0, options);
+        st = writer(path, names, len + 1, cfg);
+        if (st > 0) {
+            int64_t to = st, size = (int64_t)w * h * 4;
+            uint8_t *rgba = calloc(1, (size_t)size);
+            CHECK(rgba != NULL);
+            for (int i = 0; i < 2; i++) {
+                EQ(pion_ffmpeg_writer_video(to, rgba, size, -1), 1);
+            }
+            free(rgba);
+            EQ(pion_ffmpeg_writer_finish(to), 0);
+            EQ(pion_ffmpeg_writer_close(to), 0);
+            st = 0;
+        }
+    } else {
+        char from[512], scale[64];
+        int64_t t = pion_ffmpeg_transcode_open(1), info[4];
+        CHECK(t > 0);
+        snprintf(scale, sizeof(scale), "trim=end_frame=2,scale=%d:%d", w, h);
+        noisy_film(at(from, "sized.mkv"), "matroska", "ffv1", "", 0);
+        EQ(tc_output(t, &(tc_out_t){.path = path, .video = encoder, .video_options = options, .vf = scale}), 0);
+        EQ(tc_input(t, from, 0, 0), 0);
+        EQ(tc_start(t, ""), 0);
+        st = tc_steps(t, info);
+        pion_ffmpeg_strerror((int32_t)st, why, 512);
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+        CHECK(unlink(from) == 0);
+    }
+    if (by_writer) {
+        pion_ffmpeg_strerror((int32_t)st, why, 512);
+    }
+    return (int32_t)st;
+}
+
+static void is_sized(const char *path, int w, int h) {
+    AVFormatContext *in = NULL;
+    CHECK(avformat_open_input(&in, path, NULL, NULL) == 0);
+    CHECK(in->streams[0]->codecpar->codec_id == AV_CODEC_ID_H264 || in->streams[0]->codecpar->codec_id == AV_CODEC_ID_HEVC);
+    CHECK(in->streams[0]->codecpar->width == w && in->streams[0]->codecpar->height == h);
+    avformat_close_input(&in);
+    CHECK(unlink(path) == 0);
+}
+#endif
+
+// Pictures larger, or smaller, than what the usual encoder of H.264 takes. On a Mac Apple's software goes on where the chip
+// ends, and where there is none, unless the caller says `allow_sw`. Elsewhere the error says how large they may be and what to do.
+static void test_large_h264(void) {
+#if defined(PION_FFMPEG_BUILD)
+    char to[512], why[512];
+    int by_mf = 0;
+    at(to, "large.mp4");
+#if defined(_WIN32)
+    by_mf = sized_h264(to, 1, "h264_mf", "", 640, 480, why) == 0; // where there is none OpenH264 does it
+    CHECK(!by_mf || unlink(to) == 0);
+#endif
+    for (int by_writer = 0; by_writer < 2; by_writer++) {
+        EQ(sized_h264(to, by_writer, "", "", 4096, 2304, why), 0);
+        is_sized(to, 4096, 2304);
+#if defined(__APPLE__) && TARGET_OS_OSX
+        EQ(sized_h264(to, by_writer, "", "", 5120, 2880, why), 0);
+        is_sized(to, 5120, 2880);
+        EQ(sized_h264(to, by_writer, "h264_videotoolbox", "b=8000000", 5120, 2880, why), 0);
+        is_sized(to, 5120, 2880);
+        CHECK(sized_h264(to, by_writer, "h264_videotoolbox", "allow_sw=0", 5120, 2880, why) < 0);
+        printf("5120x2880 by the chip alone: %s\n", why);
+        // Whoever asks for the software gets it, and no quality of ours stands in the way.
+        static const struct {
+            const char *encoder, *options;
+            int w, h;
+        } ASKED[] = {{"h264_videotoolbox", "require_sw=1", 1920, 1080}, {"h264_videotoolbox", "allow_sw=1", 1920, 1080},
+                     {"h264_videotoolbox", "allow_sw=true", 5120, 2880}, {"hevc_videotoolbox", "require_sw=1", 1920, 1080},
+                     {"hevc_videotoolbox", "allow_sw=1", 1920, 1080}};
+        for (size_t i = 0; i < sizeof(ASKED) / sizeof(ASKED[0]); i++) {
+            EQ(sized_h264(to, by_writer, ASKED[i].encoder, ASKED[i].options, ASKED[i].w, ASKED[i].h, why), 0);
+            is_sized(to, ASKED[i].w, ASKED[i].h);
+        }
+#if defined(__aarch64__) // with a quality, which FFmpeg takes for Apple's processors only
+        EQ(sized_h264(to, by_writer, "h264_videotoolbox", "flags=+qscale\nglobal_quality=7670", 5120, 2880, why), PION_FFMPEG_E_BAD_ARG);
+        CHECK(strstr(why, "no chip") != NULL && strstr(why, "5120x2880") != NULL && strstr(why, "bit_rate") != NULL);
+        EQ(sized_h264(to, by_writer, "h264_videotoolbox", "require_sw=1\nflags=+qscale\nglobal_quality=7670", 1920, 1080, why), PION_FFMPEG_E_BAD_ARG);
+        CHECK(strstr(why, "no chip") == NULL && strstr(why, "require_sw") != NULL && strstr(why, "bit_rate") != NULL);
+#endif
+#else
+        int w = by_mf ? 8194 : 5120, h = by_mf ? 4320 : 2880;
+        if (by_mf) {
+            EQ(sized_h264(to, by_writer, "", "", 5120, 2880, why), 0);
+            is_sized(to, 5120, 2880);
+        }
+        EQ(sized_h264(to, by_writer, "", "", w, h, why), PION_FFMPEG_E_BAD_ARG);
+        printf("%dx%d: %s\n", w, h, why);
+        CHECK(strstr(why, by_mf ? "8192x4320" : "4096x2304") != NULL && strstr(why, by_mf ? "8194x4320" : "5120x2880") != NULL);
+        CHECK(strstr(why, "prebuilt = \"none\"") != NULL);
+        CHECK((strstr(why, "libsvtav1") != NULL) == (avcodec_find_encoder_by_name("libsvtav1") != NULL));
+        CHECK(access(to, F_OK) != 0);
+#endif
+        static const int SMALL[][2] = {{64, 64}, {48, 32}, {16, 16}, {8, 8}, {64, 14}};
+        for (size_t i = 0; i < sizeof(SMALL) / sizeof(SMALL[0]); i++) {
+            int32_t st = sized_h264(to, by_writer, "", "", SMALL[i][0], SMALL[i][1], why);
+            if (by_mf && SMALL[i][1] <= 32) {
+                EQ(st, PION_FFMPEG_E_BAD_ARG);
+                CHECK(strstr(why, "32 pixels") != NULL && strstr(why, "name libopenh264") != NULL);
+                st = sized_h264(to, by_writer, "libopenh264", "", SMALL[i][0], SMALL[i][1], why);
+            }
+            if (st == 0) {
+                is_sized(to, SMALL[i][0], SMALL[i][1]);
+            } else {
+                printf("%dx%d: %s\n", SMALL[i][0], SMALL[i][1], why);
+                CHECK(st == PION_FFMPEG_E_BAD_ARG && SMALL[i][1] < 16 && strstr(why, "16x16") != NULL);
+                CHECK(access(to, F_OK) != 0);
+            }
+        }
+    }
+#endif
+}
+
 static int tc_files(void) {
     int n = 0;
 #if defined(_WIN32)

@@ -598,9 +598,11 @@ async function measureSound({ blob, info }, count, { signal, tell } = {}) {
   // without integer attenuation so applying `-16 - loudness()` hits -16 LUFS on export.
   const srcChannels = info.audio === null ? 0 : (info.streams[info.audio]?.channels || 0);
   const wantedChannels = srcChannels === 1 ? 1 : 2;
+  // What is sampled 44100 times a second is measured as it is: that is as right, and making 48000 of them takes longer than the decoding.
+  const sampleRate = info.streams[info.audio]?.sampleRate === 44100 ? 44100 : LOUDNESS_RATE;
   let reader;
   try {
-    reader = ff.openReader(blob, { video: false, sampleRate: LOUDNESS_RATE, channels: wantedChannels, float: true });
+    reader = ff.openReader(blob, { video: false, sampleRate, channels: wantedChannels, float: true });
   } catch (error) {
     throw error.code === NO_STREAM ? new FfmpegError(NO_SOUND, 'there is no sound that says what it is') : error;
   }

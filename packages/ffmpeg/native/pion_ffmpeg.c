@@ -78,7 +78,9 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#elif defined(__linux__) && !defined(__ANDROID__)
 #include <dlfcn.h>
 #include <link.h>
 #include <unistd.h>
@@ -2846,6 +2848,37 @@ static int copy_from_cuda(AVFrame *to, const AVFrame *from, const AVCodecContext
     return copy_from_cuda_flags(to, from, odd_h, trim_w);
 }
 
+#if defined(PION_FFMPEG_TESTING)
+static _Atomic int g_chip_lacks; // a codec that the chip seems not to know, 0 = none
+
+void pion_ffmpeg_test_chip_lacks(int codec_id) { g_chip_lacks = codec_id; }
+
+#define seems_lacking(id) ((int)(id) == g_chip_lacks)
+#else
+#define seems_lacking(id) 0
+#endif
+
+// Whether a chip decodes for `c` what comes as pictures of a device. FFmpeg has VideoToolbox take the chip or fail, but not for
+// HEVC, nor from 9.1 on for ProRes and ProRes RAW: what the chip does not know of these, Apple's software decodes, as in a virtual
+// machine. Who it is, the system says for all films of a codec alike (20 us), since macOS 10.13 and iOS 11.
+static int chip_decodes(const AVCodecContext *c) {
+    if (seems_lacking(c->codec_id)) {
+        return 0;
+    }
+#if defined(__APPLE__)
+    int is_prores = strncmp(avcodec_get_name(c->codec_id), "prores", 6) == 0;
+    if (c->codec_id != AV_CODEC_ID_HEVC && !is_prores) {
+        return 1;
+    }
+    unsigned char (*has)(uint32_t) = NULL;
+    *(void **)&has = dlsym(RTLD_DEFAULT, "VTIsHardwareDecodeSupported"); // FFmpeg's libraries have VideoToolbox loaded
+    return has == NULL || has(is_prores ? av_bswap32(c->codec_tag) : MKBETAG('h', 'v', 'c', '1')) != 0;
+#else
+    (void)c;
+    return 1;
+#endif
+}
+
 // Brings the picture in `r->frame` out of the device's memory, if it lies there.
 static int fetch(reader_t *r) {
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(r->frame->format);
@@ -5277,9 +5310,10 @@ int32_t pion_ffmpeg_reader_hardware(int64_t h) {
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
-    int by_device = ((const reader_t *)s->obj)->by_device;
+    const reader_t *r = s->obj;
+    int by_chip = r->by_device && (r->video.ctx == NULL || chip_decodes(r->video.ctx));
     release(s);
-    return by_device;
+    return by_chip;
 }
 
 #if defined(PION_FFMPEG_TESTING)
@@ -6226,9 +6260,11 @@ static const AVCodecHWConfig *device_config(const AVCodec *codec, const char *na
 // the format `c` has so far.
 static int32_t use_device(writer_t *w, AVCodecContext *c, const AVCodecHWConfig *hw) {
     AVBufferRef *device = NULL;
-    int rc = av_hwdevice_ctx_create(&device, hw->device_type, NULL, NULL, 0);
-    if (rc < 0) {
-        return status_of(rc);
+    int rc = WHY(av_hwdevice_ctx_create(&device, hw->device_type, NULL, NULL, 0));
+    if (rc < 0) { // that there is no card at all, FFmpeg logs as a mere remark
+        return t_why.code != 0 ? status_of(rc)
+                               : why_says(status_of(rc), "%s encodes on a graphics card, and there is none here that %s can use",
+                                          c->codec->name, av_hwdevice_get_type_name(hw->device_type));
     }
     c->hw_frames_ctx = av_hwframe_ctx_alloc(device);
     av_buffer_unref(&device);
@@ -6242,7 +6278,7 @@ static int32_t use_device(writer_t *w, AVCodecContext *c, const AVCodecHWConfig 
     frames->width = c->width;
     frames->height = c->height;
     c->pix_fmt = hw->pix_fmt;
-    rc = av_hwframe_ctx_init(c->hw_frames_ctx);
+    rc = WHY(av_hwframe_ctx_init(c->hw_frames_ctx));
     return rc < 0 ? status_of(rc) : 0;
 }
 

@@ -95,7 +95,7 @@ static int64_t next_picture(walk_t *x, int decoded) {
         int sound = info[0] == PION_FFMPEG_KIND_AUDIO, stays = !sound && info[5] == 1;
         if (stays) {
             CHECK(decoded && n == 1 && out == NULL && info[6] > 1);
-            EQ(pion_ffmpeg_reader_hardware(x->h), 1);
+            CHECK(pion_ffmpeg_reader_hardware(x->h) == 1 || lacks_chip(1)); // `test_who_decodes`
         }
         uint32_t sum = stays ? sum_surface(info[6], again) : sum_up(x->h, out, n, decoded && !sound);
         if (stays) {
@@ -154,6 +154,9 @@ static int all_as_surfaces(const char *path, const int64_t *how, int threads) {
     return kind == 2 ? -1 : n;
 }
 
+// Whether the pictures of a film by `make_tiny` can be surfaces, where there are any.
+static int can_stay(int hevc) { return hevc || !lacks_chip(0); }
+
 static void test_surface_film(void) {
     static const struct {
         const char *names;
@@ -197,7 +200,7 @@ static void test_surface_film(void) {
         for (int several = 0; several < 2; several++) {
             if (has_threads(several)) {
                 int n = all_as_surfaces(path, PICTURES, several ? THREADS : 1);
-                CHECK(n == SHOWN || n < 0);
+                CHECK(n == (can_stay(hevc) ? SHOWN : 0) || n < 0);
             }
         }
     }
@@ -448,11 +451,11 @@ static void test_surface_change(void) {
             cut_edges(tiny, b, hevc, smaller);
             join_bytes(joined, a, b);
             int n = all_as_surfaces(joined, PICTURES, threads);
-            CHECK(n == 2 * SHOWN || n < 0);
+            CHECK(n == (can_stay(hevc) ? 2 * SHOWN : 0) || n < 0);
             cut_edges(tiny, b, hevc, inside); // as RGBA from there on, or a little earlier
             join_bytes(joined, a, b);
             n = all_as_surfaces(joined, PICTURES, threads);
-            CHECK((n > SHOWN / 2 && n <= SHOWN) || n < 0);
+            CHECK((can_stay(hevc) ? n > SHOWN / 2 && n <= SHOWN : n == 0) || n < 0);
             n = all_as_surfaces(b, PICTURES, threads);
             CHECK(n == 0 || n < 0);
         }
@@ -687,7 +690,7 @@ static void test_surface_labels(void) {
     int seen = 0;
     for (int hevc = 0; hevc < 2; hevc++) {
         for (size_t i = 0; i < sizeof(FILMS) / sizeof(FILMS[0]); i++) {
-            if (FILMS[i].container != 0 && !keeps_label(hevc)) {
+            if (!can_stay(hevc) || (FILMS[i].container != 0 && !keeps_label(hevc))) {
                 continue;
             }
             make_tiny(at(tiny, "surface.mp4"), hevc, 1, FILMS[i].container, 12800);

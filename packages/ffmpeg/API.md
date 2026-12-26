@@ -1506,7 +1506,7 @@ pub fn Reader::read_from(self : Reader) -> Result[Option[(Int, Frame)], FfmpegEr
 pub fn Reader::uses_hardware(self : Reader) -> Bool
 ```
 
-Whether the last picture was decoded in hardware. `false` before the first one.
+Whether a chip or a graphics card decoded the last picture. `false` before the first one, and where Apple's software did it, as with HEVC on a Mac that has no chip for it (a virtual machine).
 
 ### `Reader::seek`
 
@@ -2237,11 +2237,13 @@ The whole file at `path`.
 
 ```pion
 pub val struct TranscodeHardware {
-  /// At least one video stream decoded on hardware.
+  /// At least one video stream was decoded by a chip or a graphics card. `false` where Apple's software did it, as with HEVC on a
+  /// Mac that has no chip for it (a virtual machine).
   pub decode : Bool
   /// At least one video stream scaled on hardware (`scale_cuda`, `scale_vaapi`; macOS downloads to CPU memory for scaling).
   pub scale : Bool
-  /// At least one video stream encoded on hardware.
+  /// At least one video stream was encoded by a chip or a graphics card. `false` where the software of the system did it, whatever
+  /// the encoder is called: on a Mac for what the chip does not take, on Windows for `h264_mf` without `hw_encoding`.
   pub encode : Bool
   /// Frames went from hardware decode to hardware encode without copying through main memory.
   pub zero_copy : Bool

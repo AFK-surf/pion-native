@@ -47,7 +47,7 @@ typedef struct tc_stream {
     int taken; // of them
     int flushed, unwrapped;
     int hurt, broken, whole; // the decoder refused this packet; what it said of the first one; it has given a frame
-    int hw_active;
+    int hw_active, hw_asked; // whether it is a chip that decodes, `by_chip`
     hw_keep_t hw_keep;
 #if defined(PION_FFMPEG_TESTING)
     int hw_got;
@@ -62,6 +62,7 @@ typedef struct tc_stream {
     // Under the lock.
     AVFrame *frames[TC_BLOCKS];
     int first, n;
+    int by_chip; // the frames that come in a device's memory
     int asked; // how often: the second time on it is worth working ahead
     int ended; // nothing comes behind the frames
     int over;  // nobody wants any more
@@ -330,10 +331,20 @@ static AVBufferRef *tc_get_hw_device(void *opaque, enum AVHWDeviceType type) {
     return fresh;
 }
 
-static int tc_encoder_is_hw(const AVCodec *codec) {
-    if (codec == NULL) {
-        return 0;
+// Whether a chip encodes the pictures of `c`, which is open. FFmpeg marks its encoders for that, but behind two kinds of them
+// there may be software of the system instead. Neither system is ever asked for both at once, so the options say which one it
+// is: of a Mac `open_either` takes one of the two, of Windows FFmpeg the encoders of its graphics cards or its own software.
+static int chip_encodes(const AVCodecContext *c, const AVCodec *codec) {
+    const char *kind = strrchr(codec->name, '_');
+    int64_t said = 0;
+    if (kind != NULL && strcmp(kind, "_mf") == 0) {
+        return av_opt_get_int(c->priv_data, "hw_encoding", 0, &said) >= 0 && said != 0;
     }
+#if defined(__APPLE__) && TARGET_OS_OSX
+    if (kind != NULL && strcmp(kind, "_videotoolbox") == 0) {
+        return !is_apples_software(c, codec);
+    }
+#endif
     return (codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID)) != 0 || avcodec_get_hw_config(codec, 0) != NULL;
 }
 
@@ -957,9 +968,12 @@ static int decode_one(transcode_t *t, tc_stream_t *s, AVFrame *f) {
                     return AVERROR_EXTERNAL;
                 }
                 hw_keep_shown(&s->hw_keep, hw_keep_packet_of(&s->hw_keep, f));
-                if (tc_is_hw_frame(f)) {
+                if (tc_is_hw_frame(f) && !s->hw_asked) {
+                    int by_chip = chip_decodes(s->ctx);
+                    s->hw_asked = 1;
                     pion_ffmpeg_lock(&t->lock);
-                    t->hw_decode = 1;
+                    s->by_chip = by_chip;
+                    t->hw_decode |= by_chip;
                     pion_ffmpeg_unlock(&t->lock);
                 }
             }
@@ -2639,13 +2653,10 @@ static int32_t open_lane(tc_lane_t *l, const AVFrame *f, int bits) {
     st = st == 0 ? (l->type == AVMEDIA_TYPE_VIDEO ? open_pictures : open_encoder)(o->w->fmt->oformat, e, l->codec, "", more) : st;
     av_dict_free(&more);
     c = e->ctx;
-    int is_hw = l->hw_zero_copy || l->hw != NULL || tc_encoder_is_hw(l->codec);
-    if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO && is_hw && !is_apples_software(c, l->codec)) {
+    if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO && chip_encodes(c, l->codec)) {
         pion_ffmpeg_lock(&o->t->lock);
         o->t->hw_encode = 1;
-        if (l->hw_zero_copy) {
-            o->t->hw_zero_copy = 1;
-        }
+        o->t->hw_zero_copy |= l->hw_zero_copy && l->from >= 0 && o->t->streams[l->from].by_chip;
         pion_ffmpeg_unlock(&o->t->lock);
     }
     if (st == 0 && (f->color_trc == AVCOL_TRC_SMPTE2084 || f->color_trc == AVCOL_TRC_ARIB_STD_B67)) {

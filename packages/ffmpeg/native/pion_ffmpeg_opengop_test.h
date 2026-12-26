@@ -2284,7 +2284,7 @@ static void test_hw_open_gop_seek(void) {
 
     int expect_hw = 0;
 #if defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__)
-    expect_hw = 1;
+    expect_hw = !lacks_chip(0);
 #endif
     cfg[PION_FFMPEG_RCFG_HARDWARE] = 1;
     for (int mode = 0; mode < 2; mode++) {

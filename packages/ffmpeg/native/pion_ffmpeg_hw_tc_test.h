@@ -5,6 +5,7 @@
 
 #if defined(PION_FFMPEG_TESTING)
 void pion_ffmpeg_test_tc_hw_fails(int frame);
+void pion_ffmpeg_test_chip_lacks(int codec_id);
 #endif
 
 static int32_t hw_tc_make_bars_clip(const char *path, const char *venc, int w, int h, int frames, int transfer,
@@ -19,7 +20,7 @@ static int32_t hw_tc_make_bars_clip(const char *path, const char *venc, int w, i
     cfg[PION_FFMPEG_WCFG_TRANSFER] = transfer;
     char names[256];
     int nlen = 0;
-    memcpy(names + nlen, "mp4", 4);
+    memcpy(names + nlen, strncmp(venc, "prores", 6) == 0 ? "mov" : "mp4", 4);
     nlen += 4;
     names[nlen++] = 0; // container options
     memcpy(names + nlen, venc, strlen(venc) + 1);
@@ -73,8 +74,11 @@ static int32_t hw_tc_make_bars_clip(const char *path, const char *venc, int w, i
     return rc < 0 ? rc : fc != 0 ? fc : cc;
 }
 
-static int32_t hw_tc_run_threads(const char *in_path, const char *out_path, const char *venc, int w, int h, int hw_on,
-                                 int threads, const char *vfilter, const char *graph, int64_t hw_out[4]) {
+static char g_hw_tc_said[512]; // what the last error was in words, which the next call forgets
+
+// `pixels`: the format of its pictures, "" = as it likes. `vopts`: options of the encoder, "" = none.
+static int32_t hw_tc_run_so(const char *in_path, const char *out_path, const char *venc, const char *pixels, const char *vopts,
+                            int w, int h, int hw_on, int threads, const char *vfilter, const char *graph, int64_t hw_out[4]) {
     int64_t t = pion_ffmpeg_transcode_open(threads);
     if (t <= 0) {
         return (int32_t)t;
@@ -96,8 +100,10 @@ static int32_t hw_tc_run_threads(const char *in_path, const char *out_path, cons
     onames[nlen++] = 0; // container options
     memcpy(onames + nlen, venc, strlen(venc) + 1);
     nlen += (int)strlen(venc) + 1;
-    onames[nlen++] = 0; // pixel_format
-    onames[nlen++] = 0; // video options
+    memcpy(onames + nlen, pixels, strlen(pixels) + 1);
+    nlen += (int)strlen(pixels) + 1;
+    memcpy(onames + nlen, vopts, strlen(vopts) + 1);
+    nlen += (int)strlen(vopts) + 1;
     char omaps[128];
     int mlen = 0;
     if (vfilter != NULL && vfilter[0] != 0) {
@@ -124,11 +130,17 @@ static int32_t hw_tc_run_threads(const char *in_path, const char *out_path, cons
     while (st == 1) {
         st = pion_ffmpeg_transcode_step(t, 1000, info);
     }
+    pion_ffmpeg_strerror(st, g_hw_tc_said, sizeof(g_hw_tc_said));
     if (hw_out != NULL) {
         pion_ffmpeg_transcode_hardware(t, hw_out);
     }
     pion_ffmpeg_transcode_close(t);
     return st;
+}
+
+static int32_t hw_tc_run_threads(const char *in_path, const char *out_path, const char *venc, int w, int h, int hw_on,
+                                 int threads, const char *vfilter, const char *graph, int64_t hw_out[4]) {
+    return hw_tc_run_so(in_path, out_path, venc, "", "", w, h, hw_on, threads, vfilter, graph, hw_out);
 }
 
 static int32_t hw_tc_run(const char *in_path, const char *out_path, const char *venc, int w, int h, int hw_on,
@@ -179,6 +191,192 @@ static void hw_tc_compare_all_frames(const char *path_a, const char *path_b, dou
     EQ(pion_ffmpeg_reader_close(rb), 0);
 }
 
+#if defined(__APPLE__) && TARGET_OS_OSX
+enum { ONLY_CHIP, ONLY_SOFTWARE };
+
+// What the system says of the encoder that it makes for such pictures, when it is told what FFmpeg tells it: 1 = it is one of
+// the chip, 0 = it is software, -1 = there is none. The libraries of FFmpeg have VideoToolbox loaded.
+static int vt_who(CMVideoCodecType codec, int w, int h, int ask) {
+    __typeof__(&VTCompressionSessionCreate) create;
+    __typeof__(&VTCompressionSessionInvalidate) invalidate;
+    __typeof__(&VTSessionCopyProperty) copy;
+    void *found[] = {dlsym(RTLD_DEFAULT, "VTCompressionSessionCreate"), dlsym(RTLD_DEFAULT, "VTCompressionSessionInvalidate"),
+                     dlsym(RTLD_DEFAULT, "VTSessionCopyProperty"),
+                     dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder"),
+                     dlsym(RTLD_DEFAULT, ask == ONLY_CHIP ? "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder"
+                                                          : "kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder")};
+    for (size_t i = 0; i < sizeof(found) / sizeof(found[0]); i++) {
+        CHECK(found[i] != NULL);
+    }
+    memcpy(&create, &found[0], sizeof(create));
+    memcpy(&invalidate, &found[1], sizeof(invalidate));
+    memcpy(&copy, &found[2], sizeof(copy));
+    const void *key = *(const CFStringRef *)found[4], *value = ask == ONLY_CHIP ? kCFBooleanTrue : kCFBooleanFalse;
+    CFDictionaryRef told = CFDictionaryCreate(NULL, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    VTCompressionSessionRef session = NULL;
+    int who = -1;
+    if (create(NULL, w, h, codec, told, NULL, NULL, NULL, NULL, &session) == noErr) {
+        CFTypeRef says = NULL;
+        OSStatus asked = copy(session, *(const CFStringRef *)found[3], NULL, &says);
+        CHECK(asked == kVTPropertyNotSupportedErr || (asked == noErr && says != NULL)); // Apple's software does not know the question
+        who = says != NULL && CFBooleanGetValue(says);
+        if (says != NULL) {
+            CFRelease(says);
+        }
+        invalidate(session);
+        CFRelease(session);
+    }
+    CFRelease(told);
+    return who;
+}
+
+#if defined(PION_FFMPEG_TESTING)
+// Of two films in one job each counts for itself: that a chip decodes the first, which a filter turns in memory, says nothing of
+// the second, whose pictures go from the decoder to the encoder in the device's memory.
+static void who_decodes_which(void) {
+    static const int LACKS[] = {AV_CODEC_ID_NONE, AV_CODEC_ID_HEVC, AV_CODEC_ID_H264};
+    char from[2][512], to[2][512];
+    if (!pion_ffmpeg_has_codec("h264_videotoolbox", 17, 1) || !pion_ffmpeg_has_codec("hevc_videotoolbox", 17, 1)) {
+        return;
+    }
+    EQ(hw_tc_make_bars_clip(at(from[0], "which_h264.mp4"), "h264_videotoolbox", 320, 180, 5, PION_FFMPEG_TRANSFER_SDR, NULL), 0);
+    EQ(hw_tc_make_bars_clip(at(from[1], "which_hevc.mp4"), "hevc_videotoolbox", 320, 180, 5, PION_FFMPEG_TRANSFER_SDR, "allow_sw=1"), 0);
+    tc_out_t turned = {.path = at(to[0], "which_turned.mp4"), .video = "h264_videotoolbox", .vf = "hflip", .maps = {"0:v"}};
+    tc_out_t stays = {.path = at(to[1], "which_stays.mp4"), .video = "h264_videotoolbox", .maps = {"1:v"}};
+    int by_chip = vt_who(kCMVideoCodecType_H264, 320, 180, ONLY_CHIP) == 1;
+    for (int i = 0; i < 3; i++) {
+        int first = LACKS[i] != AV_CODEC_ID_H264 && vt_decodes(kCMVideoCodecType_H264);
+        int second = LACKS[i] != AV_CODEC_ID_HEVC && vt_decodes(kCMVideoCodecType_HEVC);
+        int64_t t = pion_ffmpeg_transcode_open(0), info[4], says[4] = {-1, -1, -1, -1};
+        CHECK(t > 0 && tc_output(t, &turned) == 0 && tc_output(t, &stays) == 0);
+        for (int k = 0; k < 2; k++) {
+            CHECK(tc_input(t, from[k], 0, 0) == 0 && pion_ffmpeg_transcode_set_hardware(t, k, 1) == 0);
+        }
+        pion_ffmpeg_test_chip_lacks(LACKS[i]);
+        EQ(tc_start(t, ""), 0);
+        EQ(tc_steps(t, info), 0);
+        pion_ffmpeg_test_chip_lacks(AV_CODEC_ID_NONE);
+        EQ(pion_ffmpeg_transcode_hardware(t, says), 0);
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+        printf("two films, the first turned, chip %d and %d: decode %d, encode %d, zero copy %d\n", first, second, (int)says[0],
+               (int)says[2], (int)says[3]);
+        EQ(says[0], first || second);
+        EQ(says[2], by_chip);
+        EQ(says[3], by_chip && second);
+        CHECK(unlink(to[0]) == 0 && unlink(to[1]) == 0);
+    }
+    CHECK(unlink(from[0]) == 0 && unlink(from[1]) == 0);
+}
+#endif
+
+// Whether a chip decodes, as the transcoder and a reader say it: behind the device of a Mac there may be Apple's software.
+static void test_who_decodes(void) {
+    static const struct {
+        const char *encoder;
+        CMVideoCodecType codec;
+    } FILMS[] = {{"h264_videotoolbox", kCMVideoCodecType_H264},
+                 {"hevc_videotoolbox", kCMVideoCodecType_HEVC},
+                 {"prores_ks", kCMVideoCodecType_AppleProRes422HQ}};
+    char src[512], dst[512];
+    for (size_t i = 0; i < sizeof(FILMS) / sizeof(FILMS[0]); i++) {
+        const char *encoder = FILMS[i].encoder;
+        if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
+            continue;
+        }
+        int want = vt_decodes(FILMS[i].codec);
+        const char *options = strstr(encoder, "_videotoolbox") != NULL ? "allow_sw=1" : NULL;
+        EQ(hw_tc_make_bars_clip(at(src, "who_src.mov"), encoder, 320, 180, 3, PION_FFMPEG_TRANSFER_SDR, options), 0);
+        int64_t says[4] = {-1, -1, -1, -1};
+        EQ(hw_tc_run(src, at(dst, "who_dst.mp4"), "h264_videotoolbox", 0, 0, 1, NULL, NULL, says), 0);
+        int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0}, info[9] = {0};
+        cfg[PION_FFMPEG_RCFG_VIDEO] = 1;
+        cfg[PION_FFMPEG_RCFG_HARDWARE] = 1;
+        uint8_t *picture = NULL;
+        int64_t r = pion_ffmpeg_reader_open(src, (int64_t)strlen(src), cfg);
+        CHECK(r > 0);
+        EQ(pion_ffmpeg_reader_hardware(r), 0); // not yet
+        EQ(pion_ffmpeg_reader_next(r, &picture, info), 320 * 180 * 4);
+        printf("%s: decode %d for the transcoder and %d for a reader, zero copy %d\n", encoder, (int)says[0],
+               (int)pion_ffmpeg_reader_hardware(r), (int)says[3]);
+        EQ(says[0], want);
+        EQ(pion_ffmpeg_reader_hardware(r), want);
+        CHECK(says[3] == 0 || (says[0] == 1 && says[2] == 1));
+        pion_ffmpeg_free(picture);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        CHECK(unlink(src) == 0 && unlink(dst) == 0);
+    }
+#if defined(PION_FFMPEG_TESTING)
+    who_decodes_which();
+#endif
+}
+#endif
+
+// Whether a chip encodes, as the transcoder says it. FFmpeg calls encoders hardware that have software of the system behind
+// them too: on a Mac for pictures that the chip does not take, on Windows for as long as nobody asks for more.
+static void test_who_encodes(void) {
+    static const struct {
+        const char *encoder, *pixels, *options;
+        int w, h; // 0 = as the film, and then the pictures may stay on the chip that decoded them
+    } ROWS[] = {{"mpeg4", "", "", 0, 0},
+                {"mpeg4", "", "", 5120, 2880},
+                {"libopenh264", "", "", 0, 0},
+                {"h264_videotoolbox", "", "", 0, 0},
+                {"h264_videotoolbox", "", "", 5120, 2880},
+                {"h264_videotoolbox", "", "allow_sw=1", 0, 0},
+                {"h264_videotoolbox", "", "allow_sw=1", 5120, 2880},
+                {"h264_videotoolbox", "", "require_sw=1", 0, 0},
+                {"hevc_videotoolbox", "", "", 0, 0},
+                {"hevc_videotoolbox", "", "allow_sw=1", 0, 0},
+                {"hevc_videotoolbox", "", "allow_sw=1", 5120, 2880},
+                {"hevc_videotoolbox", "", "require_sw=1", 0, 0},
+#if LIBAVCODEC_VERSION_MAJOR != 60 // FFmpeg 6 calls RGB a picture of limited range, and then has no such format
+                {"hevc_videotoolbox", "bgra", "allow_sw=1", 0, 0},
+                {"hevc_videotoolbox", "bgra", "allow_sw=1\nalpha_quality=0.5", 0, 0},
+#endif
+                {"h264_mf", "", "", 0, 0},
+                {"h264_mf", "", "hw_encoding=1", 0, 0},
+                {"h264_vaapi", "", "", 0, 0},
+                {"h264_nvenc", "", "", 0, 0}};
+    char src[512], dst[512];
+    const char *venc = pion_ffmpeg_has_codec("h264_videotoolbox", 17, 1) ? "h264_videotoolbox" : "mpeg4";
+    EQ(hw_tc_make_bars_clip(at(src, "who_src.mp4"), venc, 320, 180, 1, PION_FFMPEG_TRANSFER_SDR, NULL), 0);
+    at(dst, "who_dst.mp4");
+    for (size_t i = 0; i < sizeof(ROWS) / sizeof(ROWS[0]); i++) {
+        const char *encoder = ROWS[i].encoder, *pixels = ROWS[i].pixels, *options = ROWS[i].options;
+        if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1) || (ROWS[i].w > 0 && !has_all(PLAIN))) {
+            continue;
+        }
+        int64_t says[4] = {-1, -1, -1, -1};
+        int32_t st = hw_tc_run_so(src, dst, encoder, pixels, options, ROWS[i].w, ROWS[i].h, 1, 0, NULL, NULL, says);
+        int want = strstr(encoder, "_vaapi") != NULL || strstr(encoder, "_nvenc") != NULL || strcmp(options, "hw_encoding=1") == 0;
+#if defined(__APPLE__) && TARGET_OS_OSX
+        if (strstr(encoder, "_videotoolbox") != NULL) { // the chip is asked first, and then the software, unless one alone may
+            int w = ROWS[i].w != 0 ? ROWS[i].w : 320, h = ROWS[i].h != 0 ? ROWS[i].h : 180, is_h264 = strncmp(encoder, "h264", 4) == 0;
+            CMVideoCodecType codec = is_h264                                    ? kCMVideoCodecType_H264
+                                     : strstr(options, "alpha_quality") != NULL ? kCMVideoCodecType_HEVCWithAlpha
+                                                                                : kCMVideoCodecType_HEVC;
+            int no_chip = strstr(options, "require_sw") != NULL, no_software = options[0] == 0 && !is_h264;
+            want = no_chip ? -1 : vt_who(codec, w, h, ONLY_CHIP);
+            want = want >= 0 || no_software ? want : vt_who(codec, w, h, ONLY_SOFTWARE);
+            EQ(st == 0, want >= 0);
+        }
+#endif
+        if (st != 0) { // no such chip or card, or no library for it: a film without anybody to encode it says nothing
+            char status[256];
+            av_strerror(st, status, sizeof(status));
+            printf("%s %s %s %dx%d: none here (%s)\n", encoder, pixels, options, ROWS[i].w, ROWS[i].h, g_hw_tc_said);
+            CHECK(strcmp(encoder, "mpeg4") != 0 && says[2] == 0 && says[3] == 0 && strcmp(g_hw_tc_said, status) != 0);
+            continue;
+        }
+        printf("%s %s %s %dx%d: decode %d, encode %d, zero copy %d\n", encoder, pixels, options, ROWS[i].w, ROWS[i].h, (int)says[0],
+               (int)says[2], (int)says[3]);
+        EQ(says[2], want);
+        CHECK(says[3] == 0 || (says[0] == 1 && says[2] == 1));
+        CHECK(unlink(dst) == 0);
+    }
+    CHECK(unlink(src) == 0);
+}
+
 static void test_transcode_hardware(void) {
     char src[512], dst_sw[512], dst_hw[512], dst_fb[512], dst_sc_sw[512], dst_sc_hw[512], dst_flt[512];
     at(src, "hw_tc_src.mp4");
@@ -191,11 +389,12 @@ static void test_transcode_hardware(void) {
 
     // Pick an available H.264 encoder (prefer VideoToolbox on macOS so zero-copy is exercised in CI).
     const char *venc = NULL;
-    int expect_vt_zc = 0;
-#if defined(__APPLE__)
+    int by_chip = 0;
+#if defined(__APPLE__) && TARGET_OS_OSX
+    int from_chip = !lacks_chip(0);
     if (pion_ffmpeg_has_codec("h264_videotoolbox", 17, 1)) {
         venc = "h264_videotoolbox";
-        expect_vt_zc = 1;
+        by_chip = vt_who(kCMVideoCodecType_H264, 320, 180, ONLY_CHIP) == 1;
     }
 #endif
     if (venc == NULL && pion_ffmpeg_has_codec("libopenh264", 11, 1)) {
@@ -212,16 +411,19 @@ static void test_transcode_hardware(void) {
     EQ(hw_tc_run(src, dst_sw, venc, 0, 0, 0, NULL, NULL, hw_off), 0);
     EQ(hw_off[0], 0); // decode
     EQ(hw_off[1], 0); // scale
+    EQ(hw_off[2], by_chip); // encode
     EQ(hw_off[3], 0); // zero_copy
 
     int64_t hw_on[4] = {-1, -1, -1, -1};
     EQ(hw_tc_run(src, dst_hw, venc, 0, 0, 1, NULL, NULL, hw_on), 0);
-    if (expect_vt_zc) {
-        EQ(hw_on[0], 1);
+    EQ(hw_on[2], by_chip);
+#if defined(__APPLE__) && TARGET_OS_OSX
+    if (strcmp(venc, "h264_videotoolbox") == 0) {
+        EQ(hw_on[0], from_chip);
         EQ(hw_on[1], 0);
-        EQ(hw_on[2], 1);
-        EQ(hw_on[3], 1);
+        EQ(hw_on[3], from_chip && by_chip);
     }
+#endif
 
     // 2. Scaled transcode (320x180 -> 160x90): verify color bars & alignment match SW.
     int64_t hw_sc_sw[4] = {0}, hw_sc_hw[4] = {0};

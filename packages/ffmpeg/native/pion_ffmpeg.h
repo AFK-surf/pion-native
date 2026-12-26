@@ -395,7 +395,7 @@ int64_t pion_ffmpeg_surface_rgba(int64_t h, uint8_t **out, int64_t *info);
 // From here on the hardware may write into that memory again. Waits for nobody.
 int32_t pion_ffmpeg_surface_close(int64_t h);
 
-// Whether the last picture was decoded in hardware (0 / 1).
+// Whether the last picture was decoded in hardware (0 / 1), and not by software of the system either.
 int32_t pion_ffmpeg_reader_hardware(int64_t h);
 
 // Moves to `pos_us` (>= 0): the next frame of each stream is the first one that ends after it.

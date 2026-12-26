@@ -1590,6 +1590,9 @@ test "WebDAV adapter UploadCheck respects atomic_put, skips GET on v4/p/, guards
   expect(lfd >= 0, "listen mock webdav")
   let port = tcp_local_port(w, lfd)
   let stop_flag = AtomicInt::new(0)
+  let streamed = "stream upload".to_bytes().to_imm()
+  let stream_length = streamed.to_bytes().length()
+  let correct_put_length = AtomicInt::new(0)
   let state_mu : Mutex[MockDavState] = Mutex::new(
     MockDavState::{
       objects: Map::new(),
@@ -1630,6 +1633,11 @@ test "WebDAV adapter UploadCheck respects atomic_put, skips GET on v4/p/, guards
             if req.method == "MKCOL" {
               let _ = tcp_write(w, cfd, "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
             } else if req.method == "PUT" {
+              for k in req.headers.keys() {
+                if ascii_lower_str(k) == "content-length" {
+                  correct_put_length.store(if req.headers.get(k) == Some(stream_length.to_string()) { 1 } else { 0 })
+                }
+              }
               let body_imm = req.body.to_bytes().to_imm()
               state_mu.with_lock(fn(st : MockDavState) -> Unit {
                 st.put_count = st.put_count + 1
@@ -1850,6 +1858,15 @@ test "WebDAV adapter UploadCheck respects atomic_put, skips GET on v4/p/, guards
       let fo_conflict = dav_atomic.create(failopen_key, large_dav)
       expect(fo_conflict == Ok(seep::BlindCreate::Exists), "PROPFIND 500 after MOVE 412 must fail-open to Exists")
       state_mu.with_lock(fn(st : MockDavState) -> Unit { st.fail_propfind_500 = false })
+
+      let stream_key = "v4/e/stream-contract"
+      let result = dav_default.put_stream(stream_key, stream_length.to_int64(), one_chunk(streamed.to_bytes()))
+      expect(result is Ok(seep::BlindCreate::Created), "nonempty streaming PUT succeeds")
+      expect(correct_put_length.load() == 1, "stream advertises its full content length")
+      let received = state_mu.with_lock(fn(st : MockDavState) -> Bool {
+        st.objects.get(stream_key) is Some(body) && body.to_bytes() == streamed.to_bytes()
+      })
+      expect(received, "server received the entire streaming request body")
 
       dav_default.close()
       dav_atomic.close()
@@ -2334,4 +2351,96 @@ test "MailboxBlindStore tells why its last operation failed" (w : World) {
 
 test "an HTTP status reads as one" {
   expect(BlindHostError::HttpStatus(507, "full").to_string() == "http status 507: full", "to_string")
+}
+
+test "WebDAV distinguishes a missing root from a missing child collection" (w : World) {
+  with_status_server(w, fn(endpoint : String, _gone : String, status : AtomicInt) -> Unit {
+    let config = seep_webdav::WebDavConfig::new(endpoint + "/dav", seep_webdav::WebDavAuth::NoAuth)
+    .with_policy(seep_webdav::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+    let store = match WebDavBlindStore::new(w, config, seep_runtime::HttpHopPolicy::local_http()) {
+      Ok(store) => store
+      Err(error) => panic(error.to_string())
+    }
+    for code in [404, 410] {
+      status.store(code)
+      expect(store.list("", None, 10) is Err(seep::SeepError::Storage), "missing root is a storage error")
+      expect(store.last_error().is_some() && store.last_http_status() == Some(code), "missing root records the HTTP status")
+      let child = store.list("child/", None, 10)
+      expect(child is Ok(page) && page.names.length() == 0 && page.next.is_none(), "missing child is empty")
+      expect(store.last_error().is_none() && store.last_http_status().is_none(), "successful child listing clears diagnostics")
+    }
+    store.close()
+  })
+}
+
+test "WebDAV create retries a locked MOVE and cleans up on conflict" (w : World) {
+  with_locked_move(w, false)
+}
+
+test "WebDAV streaming create bounds locked MOVE retries and cleans up" (w : World) {
+  with_locked_move(w, true)
+}
+
+fn with_locked_move(w : World, persistent : Bool) -> Unit {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen for locked MOVE")
+  let port = tcp_local_port(w, lfd)
+  let stop = AtomicInt::new(0)
+  let moves = AtomicInt::new(0)
+  let cleanup = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      let mut temp = ""
+      while stop.load() == 0 {
+        let fd = tcp_accept_nb(w, lfd)
+        if fd < 0 {
+          sleep_ms(w, 1)
+          continue
+        }
+        let _ = tcp_set_nonblock(w, fd, false)
+        if http::conn_read_request(w, http::new_conn(fd)) is Ok(Some(req)) {
+          let status = match req.method {
+            "MKCOL" => "201 Created"
+            "PUT" => {
+              temp = req.path
+              "201 Created"
+            }
+            "MOVE" => {
+              let count = moves.load() + 1
+              moves.store(count)
+              if persistent || count == 1 { "423 Locked" } else { "412 Precondition Failed" }
+            }
+            "DELETE" => {
+              if temp != "" && req.path == temp { cleanup.store(1) }
+              "204 No Content"
+            }
+            _ => "500 Unexpected Request"
+          }
+          let _ = tcp_write(w, fd, "HTTP/1.1 " + status + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        }
+        tcp_close(w, fd)
+      }
+      tcp_close(w, lfd)
+    })
+    let endpoint = "http://127.0.0.1:" + port.to_string()
+    let config = seep_webdav::WebDavConfig::new(endpoint, seep_webdav::WebDavAuth::NoAuth)
+    .with_policy(seep_webdav::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+    let dav = match WebDavBlindStore::new(w, config, seep_runtime::HttpHopPolicy::local_http()) {
+      Ok(store) => store
+      Err(error) => panic(error.to_string())
+    }
+    if persistent {
+      expect(dav.put_stream("slot", 4L, one_chunk("body".to_bytes())).is_err(), "persistent lock remains an error")
+      expect(dav.last_http_status() == Some(423), "cleanup preserves the locked MOVE status")
+      expect(moves.load() == 4, "initial MOVE and three retries")
+    } else {
+      expect(dav.create("slot", "body".to_bytes()) is Ok(seep::BlindCreate::Exists), "retry discovers the winner")
+      expect(dav.last_error().is_none() && dav.last_http_status().is_none(), "conflict leaves no error")
+      expect(moves.load() == 2, "one MOVE retry")
+    }
+    expect(cleanup.load() == 1, "cleaned up the staged file")
+    dav.close()
+    stop.store(1)
+  })
 }

@@ -1,6 +1,6 @@
 [package]
 name = "seep_runtime"
-version = "0.4.3"
+version = "0.4.4"
 license = "MIT"
 description = "Cross-platform host runtime for Seep: HttpHop TLS/HTTP/1.1 Keep-Alive client, meet/1 pairing and TCP/WebSocket relay host, and share host"
 

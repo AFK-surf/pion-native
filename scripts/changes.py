@@ -53,7 +53,7 @@ def files(package):
 
 def wrong_files(package):
     for path in files(package):
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
         rows = [[cell.strip() for cell in re.split(r"(?<!\\)\|", line)] for line in lines]
         names = [[sorted(cell.split("`")[1::2]) for cell in row] for row in rows]
         a_row = [False, True, True, True, False]
@@ -101,7 +101,7 @@ def release(package):
     for language, (page, head) in enumerate(readmes(package).items()):
         lines = texts[page].split("\n")
         start, _ = table(texts[page], head)
-        lines[start:start] = [f"| {new} {row[language]}" for row in rows]
+        lines[start:start] = [f"| {new} {row[language].strip()}" for row in rows]
         page.write_text("\n".join(lines), encoding="utf-8")
     for path in files(package):
         path.unlink()

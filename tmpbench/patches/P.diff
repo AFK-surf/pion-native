@@ -1,0 +1,12 @@
+diff --git a/native/pion_aio_fiber_uring.h b/native/pion_aio_fiber_uring.h
+index 6958379..e031796 100644
+--- a/native/pion_aio_fiber_uring.h
++++ b/native/pion_aio_fiber_uring.h
+@@ -84,7 +84,6 @@ static int32_t fiber_op(int32_t opcode, int fd, uint64_t addr, uint32_t len, uin
+   q->off = off;
+   q->msg_flags = flags;
+   /* Never at once, though something may lie there: that would let it go in front of all who wait. Not known before 5.19. */
+-  if (opcode == IORING_OP_RECV && r->tells) q->ioprio = IORING_RECVSEND_POLL_FIRST;
+   q->user_data = (uint64_t)(uintptr_t)me;
+   timer_on(s, me, deadline);
+   me->in_ring = 1;

@@ -1,0 +1,13 @@
+diff --git a/native/pion_aio.c b/native/pion_aio.c
+index 0240c45..e07c2a7 100644
+--- a/native/pion_aio.c
++++ b/native/pion_aio.c
+@@ -422,7 +422,7 @@ static void cancel_group_tasks(group *g) {
+ /* Whether the current call has to end with `Canceled`: once for each request. */
+ static int take_cancel(task *t) {
+   int32_t asked = 1;
+-  if (!t || !atomic_compare_exchange_strong(&t->cancel, &asked, 2)) return 0;
++  if (!t || atomic_load(&t->cancel) != 1 || !atomic_compare_exchange_strong(&t->cancel, &asked, 2)) return 0;
+   int fd = atomic_load(&t->wake_fd);
+   if (fd >= 0) drain(fd);
+   return 1;

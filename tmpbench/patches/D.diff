@@ -1,0 +1,43 @@
+diff --git a/native/pion_aio_fiber.h b/native/pion_aio_fiber.h
+index 8362cae..03e6262 100644
+--- a/native/pion_aio_fiber.h
++++ b/native/pion_aio_fiber.h
+@@ -58,6 +58,7 @@ struct fiber {
+   int32_t res, in_ring; /* in_ring: 1 the kernel tells when it goes on, ONLY_TIME it waits for `lim` alone */
+   limit lim;
+   int32_t queued;
++  int32_t sent; /* without a stop */
+   int32_t waited; /* the task has given up its turn once */
+   int32_t firm;   /* what it waits for runs to its end, also when the task is canceled */
+   char *stack;
+diff --git a/native/pion_aio_fiber_uring.h b/native/pion_aio_fiber_uring.h
+index 6958379..9694044 100644
+--- a/native/pion_aio_fiber_uring.h
++++ b/native/pion_aio_fiber_uring.h
+@@ -88,6 +88,7 @@ static int32_t fiber_op(int32_t opcode, int fd, uint64_t addr, uint32_t len, uin
+   q->user_data = (uint64_t)(uintptr_t)me;
+   timer_on(s, me, deadline);
+   me->in_ring = 1;
++  me->sent = 0;
+   fiber_park(s);
+   return me->res;
+ }
+@@ -106,10 +107,17 @@ static int32_t fiber_poll(int fd, short events, int bell, int64_t deadline) {
+   return r > 0 ? 0 : r;
+ }
+ static int32_t fiber_why(int32_t res, slot *s, io_t *io, task *t, int64_t deadline);
++#define SENDS 16 /* so many in a row, then the others have their turn */
+ static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline) {
+   for (int32_t done = 0; done < len;) {
+     if (take_cancel(t)) return CANCELED;
+-    int32_t n = fiber_op(IORING_OP_SEND, s->fd, (uint64_t)(uintptr_t)(p + done), (uint32_t)(len - done), 0, MSG_NOSIGNAL, deadline);
++    int32_t n = -EAGAIN;
++    if (t_sched->cur->sent < SENDS) { /* there is nearly always room */
++      t_sched->cur->sent++;
++      n = (int32_t)send(s->fd, p + done, (size_t)(len - done), MSG_NOSIGNAL | MSG_DONTWAIT);
++      if (n < 0) n = -errno;
++    }
++    if (n == -EAGAIN) n = fiber_op(IORING_OP_SEND, s->fd, (uint64_t)(uintptr_t)(p + done), (uint32_t)(len - done), 0, MSG_NOSIGNAL, deadline);
+     if (n >= 0) done += n;
+     else if ((n = fiber_why(n, s, NULL, t, deadline))) return n;
+   }

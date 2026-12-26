@@ -1,0 +1,14 @@
+diff --git a/native/pion_aio_fiber.h b/native/pion_aio_fiber.h
+index 8362cae..b8f8eab 100644
+--- a/native/pion_aio_fiber.h
++++ b/native/pion_aio_fiber.h
+@@ -636,7 +636,8 @@ static fiber *fiber_new(sched *s) {
+     madvise(m, FIBER_STACK, MADV_NOHUGEPAGE); /* else each one could take 2 MiB */
+ #endif
+     f->stack = m;
+-    void **top = (void **)(void *)(m + FIBER_STACK) - 2;
++    static _Atomic unsigned made;
++    void **top = (void **)(void *)(m + FIBER_STACK - atomic_fetch_add(&made, 1) % 16 * 128) - 2;
+ #ifdef __x86_64__
+     *--top = NULL; /* where a caller would be */
+ #endif

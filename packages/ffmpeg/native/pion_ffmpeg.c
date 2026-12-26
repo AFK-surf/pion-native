@@ -2500,6 +2500,8 @@ typedef struct reader {
     void (*let_go)(void *); // called with `keeper` once the reader is over; NULL: `mem` is somebody's who outlives it
     void *keeper;
     input_t *input;       // what the caller says of the input, or NULL
+    enum AVCodecID *orig_codecs; // original container codec_id per stream when `input->decoders` overrode it
+    unsigned n_orig_codecs;
     int64_t unit;         // bytes of each picture (or sample of all channels) when the input has nothing else; 0: it has
     int64_t cut;          // how many are left behind the last whole one
     int units;            // there was a whole one
@@ -2703,11 +2705,21 @@ static int input_options(const reader_t *r, AVDictionary **opts);
 static int32_t input_opened(reader_t *r, const AVDictionary *left);
 static int32_t input_of_network(const net_t *n);
 static int input_read(reader_t *r, AVPacket *pkt);
+static int32_t input_apply_decoders(reader_t *r, int final);
+static const AVCodec *input_decoder_for(const reader_t *r, const AVStream *st);
+static int32_t input_decode_err(const reader_t *r, const AVStream *st, const AVCodec *codec, int32_t status);
 #else
 static int input_read(reader_t *r, AVPacket *pkt) { return av_read_frame(r->fmt, pkt); }
 static void input_drop(input_t **in) { *in = NULL; }
 static int32_t input_cut(const reader_t *r, int64_t rest) { return (void)r, (void)rest, PION_FFMPEG_E_INPUT_CUT; }
 static void input_copied(input_t *in, int keep_cut) { (void)in, (void)keep_cut; }
+static int32_t input_apply_decoders(reader_t *r, int final) { return (void)r, (void)final, 0; }
+static const AVCodec *input_decoder_for(const reader_t *r, const AVStream *st) {
+    return (void)r, avcodec_find_decoder(st->codecpar->codec_id);
+}
+static int32_t input_decode_err(const reader_t *r, const AVStream *st, const AVCodec *codec, int32_t status) {
+    return (void)r, (void)st, (void)codec, status;
+}
 #endif
 
 static void reader_free(reader_t *r) {
@@ -2724,6 +2736,9 @@ static void reader_free(reader_t *r) {
         parts_drop(r->parts);
     }
     input_drop(&r->input);
+    free(r->orig_codecs);
+    r->orig_codecs = NULL;
+    r->n_orig_codecs = 0;
     net_farewell(r->net);
     if (r->capture != NULL) {
         capture_free(r->capture);
@@ -2903,7 +2918,7 @@ static int fetch(reader_t *r) {
 
 // A decoder for `st` into `*out`, which the caller frees whatever comes back. `device`: offer it one.
 static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecContext **out) {
-    const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
+    const AVCodec *codec = input_decoder_for(r, st);
     if (codec == NULL) {
         return no_decoder(st->codecpar->codec_id);
     }
@@ -2932,7 +2947,7 @@ static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecC
         return offered;
     }
     rc = WHY(avcodec_open2(c, codec, NULL));
-    return rc < 0 ? status_of(rc) : 0;
+    return rc < 0 ? input_decode_err(r, st, codec, status_of(rc)) : 0;
 }
 
 // Gives the video decoder the packet with the number `n`, which its pictures then carry (`packet_of`). Times would not
@@ -3374,11 +3389,21 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     }
 #endif
     if (rc >= 0) {
+        int32_t dec_st = input_apply_decoders(r, 0);
+        if (dec_st != 0) {
+            return dec_st;
+        }
         rc = WHY(avformat_find_stream_info(r->fmt, NULL));
         NET_LOOK(r); // it may have gone to the end of the file and back
     }
     if (rc < 0) {
         return status_of(rc);
+    }
+    {
+        int32_t dec_st = input_apply_decoders(r, 1);
+        if (dec_st != 0) {
+            return dec_st;
+        }
     }
     r->start_us = r->fmt->start_time == AV_NOPTS_VALUE ? 0 : r->fmt->start_time;
     // Of H.264 that does not say how far its pictures are out of order FFmpeg looks at seven before it knows when they
@@ -4877,7 +4902,8 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
             rc = AVERROR_EXTERNAL;
         }
         if (rc < 0) {
-            return d == &r->video && leave_device(r) ? 0 : status_of(rc);
+            return d == &r->video && leave_device(r) ? 0
+                                                     : input_decode_err(r, r->fmt->streams[d->index], d->ctx->codec, status_of(rc));
         }
         r->waits = 0;
         kept_t *k = d == &r->video ? packet_of(r) : NULL;
@@ -5109,7 +5135,9 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             rc = AVERROR_EXTERNAL;
         }
         if (kept != 0 || (rc < 0 && !(d == &r->video && leave_device(r)))) {
-            return kept != 0 ? kept : status_of(rc);
+            return kept != 0 ? kept
+                             : input_decode_err(r, d != NULL ? r->fmt->streams[d->index] : NULL,
+                                                d != NULL && d->ctx != NULL ? d->ctx->codec : NULL, status_of(rc));
         }
     }
 }
@@ -11184,14 +11212,14 @@ int64_t pion_ffmpeg_keyframes(const char *path, int64_t path_len, const uint8_t 
 }
 
 // The decoder of a stream whose cues are text, else a status.
-static int32_t open_cue_decoder(const AVStream *st, AVCodecContext **out) {
-    const AVCodecDescriptor *d = avcodec_descriptor_get(st->codecpar->codec_id);
+static int32_t open_cue_decoder(const reader_t *r, const AVStream *st, AVCodecContext **out) {
+    const AVCodec *codec = input_decoder_for(r, st);
+    const AVCodecDescriptor *d = avcodec_descriptor_get(codec != NULL ? codec->id : st->codecpar->codec_id);
     // The last two time their text themselves, or need a library.
     if (d == NULL || (d->props & AV_CODEC_PROP_TEXT_SUB) == 0 || d->id == AV_CODEC_ID_EIA_608 ||
         d->id == AV_CODEC_ID_DVB_TELETEXT) {
         return PION_FFMPEG_E_NO_TEXT;
     }
-    const AVCodec *codec = avcodec_find_decoder(d->id);
     if (codec == NULL) {
         return no_decoder(d->id);
     }
@@ -11201,10 +11229,11 @@ static int32_t open_cue_decoder(const AVStream *st, AVCodecContext **out) {
         (*out)->pkt_timebase = st->time_base;
         rc = avcodec_open2(*out, codec, NULL);
     }
-    return rc < 0 ? status_of(rc) : 0;
+    return rc < 0 ? input_decode_err(r, st, codec, status_of(rc)) : 0;
 }
 
-static int32_t choose_cues(const AVFormatContext *in, int32_t stream, int *found, AVCodecContext **out) {
+static int32_t choose_cues(const reader_t *r, int32_t stream, int *found, AVCodecContext **out) {
+    const AVFormatContext *in = r->fmt;
     int32_t st = PION_FFMPEG_E_NO_STREAM;
     for (int need = AV_DISPOSITION_DEFAULT;; need = 0) {
         for (int i = 0; i < (int)in->nb_streams; i++) {
@@ -11213,7 +11242,7 @@ static int32_t choose_cues(const AVFormatContext *in, int32_t stream, int *found
                 continue;
             }
             avcodec_free_context(out);
-            st = open_cue_decoder(s, out);
+            st = open_cue_decoder(r, s, out);
             *found = i;
             if (st == 0 || stream >= 0) {
                 return st;
@@ -11335,7 +11364,7 @@ int64_t pion_ffmpeg_subtitles(const char *path, int64_t path_len, const uint8_t 
                      ? PION_FFMPEG_E_NOMEM
                      : open_source(url, (uint8_t *)(uintptr_t)data, data_len, NULL, &r);
     av_free(url);
-    st = st == 0 ? choose_cues(r->fmt, stream, &from, &c) : st;
+    st = st == 0 ? choose_cues(r, stream, &from, &c) : st;
     if (st == 0) {
         read_only(r, from);
     }

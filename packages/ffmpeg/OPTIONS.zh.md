@@ -68,7 +68,7 @@
 
 | 选项 | 干什么 | 我们怎么写 | 状态 |
 | --- | --- | --- | --- |
-| `-c` | 指定编码器，或者 `copy`；写在 `-i` 前是指定解码器 | [`VideoConfig`](API.md#videoconfig)、[`AudioConfig`](API.md#audioconfig) 里 `encoder: "libx264"`，也可以写 `"copy"`；全都不编码就 `ffmpeg::remux("out.mkv", [ffmpeg::clip("in.mp4")])`。**解码器还不能指定** | 能，比过 |
+| `-c` | 指定编码器，或者 `copy`；写在 `-i` 前是指定解码器 | [`VideoConfig`](API.md#videoconfig)、[`AudioConfig`](API.md#audioconfig) 里 `encoder: "libx264"`，也可以写 `"copy"`；全都不编码就 `ffmpeg::remux("out.mkv", [ffmpeg::clip("in.mp4")])`；写在 `-i` 前：[`Input`](API.md#input) 里 `input(decoders=[("v", "h264"), ("a", "aac")])` | 能，比过 |
 | `-codec` | 同 `-c` | 同 `-c` | 能，比过 |
 | `-vcodec` | 同 `-c:v` | [`VideoConfig`](API.md#videoconfig) 里 `encoder: "libx265"` | 能，比过 |
 | `-acodec` | 同 `-c:a` | [`AudioConfig`](API.md#audioconfig) 里 `encoder: "libmp3lame"` | 能，比过 |

@@ -2403,6 +2403,13 @@ pub val struct Input {
   /// FFmpeg's name of the format (`-f`). Empty: it is found by the data.
   pub format : String
   pub options : ImmArray[(String, String)]
+  /// Decoders by FFmpeg's name (`-c` before `-i`), each as `(stream, decoder)` where `stream` is `"v"`, `"a"`,
+  /// `"s"`, `"v:0"`, `"1"` or `""` for all streams — the same specifiers as `dispositions` and `codec_tags`.
+  /// Unknown decoder names fail with `NoCodec` upfront (even on stream copy); unmatched specifiers fail with
+  /// `NoStream`; a decoder of another media type fails with `BadArg`. A decoder of the same media type overrides
+  /// the container's codec id, and `ReadOptions.hardware` still applies (`Hardware::Auto` offers hardware decoding
+  /// when the chosen decoder supports it).
+  pub decoders : ImmArray[(String, String)]
 }
 ```
 
@@ -2411,10 +2418,14 @@ What FFmpeg's command takes before `-i`. Make one with `input`, `raw_video` or `
 ### `input`
 
 ```pion
-pub fn input(format : String, options : ImmArray[(String, String)]) -> Input
+pub fn input(
+  format : String = "",
+  options : ImmArray[(String, String)] = [],
+  decoders : ImmArray[(String, String)] = [],
+) -> Input
 ```
 
-A format by FFmpeg's name, and options of its demuxer by theirs. An option that the format turns out not to have is an error; so is one that names a file, connects, or takes a check away. The README says which.
+A format by FFmpeg's name, options of its demuxer by theirs, and optional per-stream decoders (`-c` before `-i`). An option that the format turns out not to have is an error; so is one that names a file, connects, or takes a check away. The README says which.
 
 ### `raw_video`
 

@@ -65,7 +65,7 @@ void pion_rc_set_tid(uint64_t tid) {
 
 int32_t pion_aio_test_at_once(int32_t slow, int32_t waited), pion_aio_test_switches(void), pion_aio_test_asks(int32_t *shown);
 void pion_aio_test_small_ring(int32_t room);
-int32_t pion_aio_test_owned(void);
+int32_t pion_aio_test_owned(void), pion_aio_test_looks_after(int fd);
 void pion_aio_test_turns(int32_t crowd, int64_t round), pion_aio_test_tick(int64_t ns);
 int64_t pion_aio_test_now(int64_t more);
 int64_t pion_aio_test_crew(int32_t n, int32_t before, int32_t early, int64_t us);
@@ -228,6 +228,49 @@ static void test_fiber_cancel_in_full(int64_t io) {
   pion_aio_group_exit();
   IS(j.got, PION_AIO_E_CANCELED);
   pion_aio_close(io, j.a);
+}
+/* What a task waits for goes to the kernel only with the next question. One that has left by then no longer keeps its descriptor
+ * open: the number may be another one's, and macOS never comes back from closing that if it is asked for just then. */
+static void hears_there(fjob *j) { char p[4]; j->got = pion_aio_recv(j->io, j->a, p, 4, 20000); }
+static void test_fiber_left_before(int64_t io) {
+  enum { LEFT, SHUT, TWO, ONE, N };
+  static const int at[] = {LEFT, SHUT, TWO, TWO, ONE};
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c[N];
+  int raw[N], fd[N];
+  int32_t shown;
+  fjob j[5];
+  for (int i = 0; i < N; i++) { c[i] = pair(io, l, &raw[i]); fd[i] = pion_aio_test_fd(c[i]); }
+  IS(pion_aio_group_enter(io), 0);
+  IS(pion_aio_sleep(io, 1), 0);
+  int32_t asks = pion_aio_test_asks(&shown);
+  for (int i = 0; i < 5; i++) { j[i] = (fjob){.f = hears_there, .io = io, .a = c[at[i]]}; fgo(&j[i]); }
+  IS(pion_aio_sleep(io, 0), 0); /* now all of them wait */
+  pion_aio_task_cancel(j[0].id);
+  pion_aio_task_cancel(j[2].id);
+  IS(pion_aio_sleep(io, 0), 0);
+  IS(j[0].got, PION_AIO_E_CANCELED);
+  IS(j[2].got, PION_AIO_E_CANCELED);
+  pion_aio_close(io, c[LEFT]);
+  CHECK(fcntl(fd[LEFT], F_GETFD) < 0);
+  CHECK(dup2(pion_aio_test_fd(l), fd[LEFT]) == fd[LEFT]); /* nobody comes to that door */
+  pion_aio_close(io, c[SHUT]);
+  CHECK(fcntl(fd[SHUT], F_GETFD) >= 0); /* somebody still waits */
+  IS(pion_aio_test_asks(&shown), asks);
+  IS(pion_aio_sleep(io, 1), 0);
+  IS(pion_aio_test_looks_after(fd[LEFT]), 0);
+  close(fd[LEFT]);
+  while (!j[1].got) IS(pion_aio_sleep(io, 1), 0);
+  IS(j[1].got, PION_AIO_E_CLOSED);
+  CHECK(fcntl(fd[SHUT], F_GETFD) < 0);
+  IS(j[3].got, 0); /* the other one of two still waits, and so does one whose place in the list is another now */
+  IS(j[4].got, 0);
+  CHECK(put(raw[TWO], "x", 1) == 1);
+  CHECK(put(raw[ONE], "xy", 2) == 2);
+  pion_aio_group_exit();
+  IS(j[3].got, 1);
+  IS(j[4].got, 2);
+  for (int i = 0; i < N; i++) { if (i >= TWO) pion_aio_close(io, c[i]); hang_up(raw[i]); }
+  pion_aio_close(io, l);
 }
 #endif
 /* The end of a scope waits for its thread, and that for another task: also when the one that waits was canceled. */
@@ -443,7 +486,7 @@ static void test_fiber_stacks(int64_t io) {
     if (i == 500) ahead = 0;
   }
   IS(ahead, 63);
-  IS(pion_aio_test_stacks(0), before + !before);
+  CHECK(pion_aio_test_stacks(0) <= before + !before); /* fewer where this took so long that idle ones went back meanwhile */
   IS(pion_aio_sleep(io, 0), 0);
   for (int i = 0; i < 1000; i++) IS(j[i].got, i + 1); /* in the order in which they were started */
   CHECK(pion_aio_test_stacks(0) <= before + 1);
@@ -3136,6 +3179,7 @@ static void test_fibers(void) {
   RUN(test_fiber_cancels(io));
 #ifdef __APPLE__
   RUN(test_fiber_cancel_in_full(io));
+  RUN(test_fiber_left_before(io));
 #endif
   RUN(test_fiber_calls(io));
   RUN(test_transfer());

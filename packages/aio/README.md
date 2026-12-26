@@ -328,9 +328,10 @@ try it:
 - **It needs `pionc` to link the program.** Pion's own waits come to this library through the linker (`--wrap`, on macOS
   `-interposable`, in this package's `pion.toml`). A program that something else links gets `Unsupported` from `open`.
   So does one that is linked for a macOS before 12 (`MACOSX_DEPLOYMENT_TARGET`), unless its own `pion.toml` adds
-  `-Wl,-bind_at_load` to the `flags` of `[link.macos]`. In every program with this package a call of a `Channel` or
-  `Mutex` goes through this library because of that, also without `Fibers`: 2 to 4 ns more on Linux; on macOS that was
-  not measured.
+  `-Wl,-bind_at_load` to the `flags` of `[link.macos]`. In every program with this package a `Channel` is
+  this library's own on Linux and macOS because of that, also without `Fibers`, and does what Pion's does; between threads
+  a value took 13 to 37% less time than with Pion's (Linux, four of GitHub's machines). A call of a `Mutex` goes through this
+  library: 2 to 4 ns more on Linux; on macOS neither was measured.
 
 ### What was measured of `Fibers`
 

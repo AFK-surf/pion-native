@@ -11,6 +11,7 @@ c_sources = ["native/pion_aio.c"]
 libs = ["pthread"]
 # What Pion waits with goes through `native/pion_aio_waits.h`, for `Backend::Fibers`.
 flags = [
+  "-Wl,--wrap=pion_chan_new",
   "-Wl,--wrap=pion_chan_send",
   "-Wl,--wrap=pion_chan_try_send",
   "-Wl,--wrap=pion_chan_recv",

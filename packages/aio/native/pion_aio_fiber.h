@@ -59,6 +59,7 @@ struct fiber {
   int32_t res, in_ring; /* in_ring: 1 the kernel tells when it goes on, ONLY_TIME it waits for `lim` alone */
   limit lim;
   int32_t queued;
+  int32_t led;    /* its turn did not come from the queue, or it has begun a new count: see `fiber_first` */
   int32_t waited; /* the task has given up its turn once */
   int32_t firm;   /* what it waits for runs to its end, also when the task is canceled */
   char *stack;
@@ -73,6 +74,7 @@ struct sched {
   int wake_fd, armed;
   int32_t groups, unasked, nidle;
   int32_t nready, owed;         /* so many can go on; so many do before the ring has to be asked again */
+  int32_t nled;                 /* so many went in front since one had its turn from the queue */
   int64_t write_rest, write_watch; /* no write is done at once before the first, see `file_at_once` */
   int32_t far;                  /* the kernel tells of more at once than a turn has room for */
   _Atomic(fiber *) posted;
@@ -169,6 +171,7 @@ static void fiber_ready(fiber *f) {
   sched *s = f->on;
   if (f->queued) return;
   f->queued = 1;
+  f->led = 0;
   s->nready++;
   f->next = NULL;
   if (s->ready) s->ready_last->next = f;
@@ -282,6 +285,30 @@ static void fiber_resume(fiber *f) {
   if (f->in_ring) op_cancel(f); /* it only waits for the time there */
   else fiber_ready(f);
 }
+/* The same for one that the running task wakes, but it goes on as soon as that one stops, in front of all others: what it is
+ * told of is still at hand, and a task that has begun gets done before the next one begins, which would only take its place in
+ * the same queue and a stack for it. Those that wake each other would keep all others out like that, so at most so many go in
+ * front for each turn that somebody has from the queue: of `n` that can go on each has its own within `n * (IN_A_ROW + 1)`
+ * switches. */
+#ifndef IN_A_ROW
+#define IN_A_ROW TURN
+#endif
+static void fiber_first(fiber *f) {
+  sched *s = t_sched;
+  fiber *last = s->ready ? s->ready_last : NULL;
+  if (f->queued) return;
+  fiber_resume(f);
+  if (!s->cur->led) { /* it had its turn from the queue, and that counts once, however many it wakes */
+    s->cur->led = 1;
+    s->nled = 0;
+  }
+  if (!last || ++s->nled > IN_A_ROW) return;
+  f->led = 1;
+  last->next = NULL;
+  s->ready_last = last;
+  f->next = s->ready;
+  s->ready = f;
+}
 static void fiber_post(sched *s, fiber *f) {
   atomic_fetch_add(&s->posting, 1); /* once it is on the list that thread may go on, and be over, before it was woken */
   fiber *had = atomic_load(&s->posted);
@@ -333,6 +360,8 @@ static _Atomic int32_t g_at_once, g_slow_write; /* so many went without the ring
 /* How many since it was asked last; from now on a write sleeps that long, or below 0 it is busy for 2 ms. */
 int32_t pion_aio_test_switches(void);
 int32_t pion_aio_test_switches(void) { return (int32_t)t_sched->switches; }
+int32_t pion_aio_test_ready(void); /* and how many can go on */
+int32_t pion_aio_test_ready(void) { return t_sched->nready; }
 int32_t pion_aio_test_at_once(int32_t slow);
 int32_t pion_aio_test_at_once(int32_t slow) {
   atomic_store(&g_slow_write, slow);

@@ -261,7 +261,7 @@ int32_t pion_aio_send_to(int64_t io, int64_t h, const void *p, int32_t len, cons
   socklen_t alen = addr_in(a, s->six, &at);
   int32_t r = len < 0 ? INVALID : alen == 0 ? -EAFNOSUPPORT : 0;
 #ifdef FIBERS
-  if (t_sched) fiber_turn();
+  if (t_sched) fiber_turn_amid();
 #endif
   if (!r) r = udp_send(s, task_in(io), p, len, (const struct sockaddr *)&at, alen, deadline_of(ms));
   unpin(s);

@@ -34,8 +34,8 @@ static void sched_ask(sched *s, int64_t wait) {
     q->user_data = UD_BELL;
     s->armed = 1;
   }
-  unsigned told = ring_ready(r);
-  int later = has_enough(s); /* then the kernel only takes what is new */
+  unsigned told = ring_ready(r), had = told;
+  int many = has_many(s), later = !s->crewed && has_enough(s); /* then the kernel only takes what is new */
   if (!r->broken && (r->tail != r->sent || !told || !later)) {
     if (!told) wait = timer_wait(s, wait);
     int32_t sleeps = !told && wait;
@@ -48,9 +48,16 @@ static void sched_ask(sched *s, int64_t wait) {
       s->owed = 2 * (int32_t)(told > TURN ? told : TURN);
       s->far = !r->few && told > 2 * TURN; /* see `uring_step` */
     }
+    while (many && !later && !r->broken && told - had >= 16) { /* Linux 7.0 tells of some 20 at a time */
+      had = told;
+      r->broken = ring_enter(r, 0, 0, IORING_ENTER_GETEVENTS);
+      s->enters++;
+      told = ring_ready(r);
+    }
   }
   if (r->broken) ring_lost(r);
-  for (unsigned n = told < TURN ? told : TURN; n > 0; n--) {
+  s->now = now_ns();
+  for (unsigned n = told < TURN || many ? told : TURN; n > 0; n--) {
     struct io_uring_cqe c = r->cqes[*r->cq_head & r->cq_mask];
     atomic_store_explicit((_Atomic unsigned *)r->cq_head, *r->cq_head + 1, memory_order_release);
     if (c.user_data == UD_BELL) {
@@ -61,9 +68,7 @@ static void sched_ask(sched *s, int64_t wait) {
       fiber_got((fiber *)(uintptr_t)c.user_data, c.res);
     }
   }
-  if (!s->timers) return;
-  int64_t now = now_ns();
-  for (fiber *f; (f = s->timers) && f->lim.until <= now;) {
+  for (fiber *f; (f = s->timers) && f->lim.until <= s->now;) {
     timer_off(s, f); /* the kernel takes it back with the next question, and only then the task goes on */
     op_cancel(f);
   }
@@ -83,11 +88,13 @@ static int32_t fiber_op(int32_t opcode, int fd, uint64_t addr, uint32_t len, uin
   q->len = len;
   q->off = off;
   q->msg_flags = flags;
-  /* Never at once, though something may lie there: that would let it go in front of all who wait. Not known before 5.19. */
-  if (opcode == IORING_OP_RECV && r->tells) q->ioprio = IORING_RECVSEND_POLL_FIRST;
+  /* Never at once, though something may lie there: that would let it go in front of all who wait. In a crew it may, since
+   * that has its time and no more. Not known before 5.19. */
+  if (opcode == IORING_OP_RECV && r->tells && !in_crew(s, me)) q->ioprio = IORING_RECVSEND_POLL_FIRST;
   q->user_data = (uint64_t)(uintptr_t)me;
   timer_on(s, me, deadline);
   me->in_ring = 1;
+  me->amid = opcode == IORING_OP_POLL_ADD ? (flags & POLLOUT) != 0 : opcode != IORING_OP_RECV && opcode != IORING_OP_ACCEPT;
   fiber_park(s);
   return me->res;
 }
@@ -156,7 +163,7 @@ static int32_t fiber_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_
   int32_t n;
   if (file_at_once(kind, s, p, len, at, &n)) {
     AT_ONCE();
-    fiber_turn();
+    fiber_turn_amid();
     return n;
   }
   me->firm = 1;

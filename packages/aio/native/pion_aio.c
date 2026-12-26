@@ -76,6 +76,18 @@ static int64_t now_ns(void) {
   return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 #endif
+#ifdef PION_AIO_TESTING
+/* So often this thread slept in what may end late on macOS, see `poll_until`. */
+int32_t pion_aio_test_late_sleeps(void);
+#ifdef __APPLE__
+static _Thread_local int32_t t_late_sleeps;
+int32_t pion_aio_test_late_sleeps(void) { return t_late_sleeps; }
+#define nanosleep(...) (t_late_sleeps++, nanosleep(__VA_ARGS__))
+#define pthread_cond_timedwait_relative_np(...) (t_late_sleeps++, pthread_cond_timedwait_relative_np(__VA_ARGS__))
+#else
+int32_t pion_aio_test_late_sleeps(void) { return 0; }
+#endif
+#endif
 
 /* ---- Handles ----
  * handle = generation << SLOT_BITS | slot. A slot's state word is generation << GEN_AT | closing | pins.
@@ -734,7 +746,10 @@ static int take_client(int listener) {
 /* Connected, or opened: from here on it blocks. io_uring would take the other as an answer EAGAIN. */
 static int settle(int fd) { return fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK) ? -errno : 0; }
 #endif
-/* `poll` with a deadline. */
+/* `poll` with a deadline. In a program that `launchd` started, as a service is, macOS lets whoever sleeps go on late, to save
+ * power: a sleep of 20 ms may end some 150 ms late, and it changes nothing when the thread says that it is urgent. It is so for
+ * `nanosleep`, for a condition and for the timers of a kqueue, but not for the limits of `poll` and `kevent`, nor for whoever waits
+ * for a word (`word_wait`): who has to go on in time there sleeps in one of these, even with nothing to look at. */
 static int poll_until(struct pollfd *p, nfds_t n, int64_t deadline) {
   int64_t left = deadline == FOREVER ? -1 : deadline == 0 ? 0 : deadline - now_ns();
   if (deadline != FOREVER && left < 0) left = 0;

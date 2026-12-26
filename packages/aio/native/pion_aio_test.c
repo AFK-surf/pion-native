@@ -41,6 +41,7 @@
 #include <sys/wait.h>
 #endif
 #ifdef __APPLE__
+#include <signal.h>
 #include "pion_aio_mac.h"
 #endif
 #include "pion_aio_sanitize.h"
@@ -3660,7 +3661,8 @@ int main(int argc, char **argv) {
   IS(pion_aio_shutdown(io), 0);
   RUN(test_system_opens(PION_AIO_KQUEUE));
 #ifdef FIBERS
-  SECTION(PION_AIO_KQUEUE, "channels", test_chan_alone());
+  SECTION(PION_AIO_KQUEUE, "channels", g_in_words = pion_aio_test_words(1); test_chan_alone());
+  SECTION(PION_AIO_KQUEUE, "channels in beds", test_chan_in_beds());
   SECTION(PION_AIO_KQUEUE, "fibers", RUN(test_fibers()));
   SECTION(PION_AIO_KQUEUE, "2 cores", RUN(test_cores(2)));
   SECTION(PION_AIO_KQUEUE, "4 cores", RUN(test_cores(4)));

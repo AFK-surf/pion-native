@@ -51,7 +51,7 @@ static void is_called(chan *to, chan *back) {
  * does what a way should do itself, or it takes another call: so not each round has to go as it should, but one. */
 enum { GOES_ON, BY_LOCK, ROUSES, AGAIN, ONE_MORE, KEPT, WAYS };
 enum { NOT_HERE, HELPED, ITS_WAY, WENT }; /* it did not begin with both of them here; it did not go as it should */
-enum { SAW, FIRST, CALLS, NAP, SOON }; /* of `pion_aio_test_soon` */
+enum { SAW, FIRST, CALLS, NAP, NAPS, LATE, SOON }; /* of `pion_aio_test_soon` */
 typedef struct { chan *to[2], *there, *back; lock m; int way, alone, went; int64_t at[2]; _Atomic int wait, ran; } waker;
 static void is_woken(fjob *j) {
   waker *w = (waker *)(uintptr_t)j->a;
@@ -67,6 +67,13 @@ static void is_woken(fjob *j) {
 static void says_so(fjob *j) {
   int64_t v;
   while (__wrap_pion_chan_recv(j->in, &v) > 0) { j->got++; IS(__wrap_pion_chan_send(j->out, this_thread()), 1); }
+}
+/* The others have nothing to do: one of them looks and `dozes`, or none looks. With `KEPT` the only other one has given that up
+ * too: one that has not looks by itself as soon as it is woken, whatever `stall_watch` told it (`find`). Of several, only one is
+ * woken here, so not all of them get as far as that. */
+static int are_away(const waker *w) {
+  if (w->way == ROUSES) return HERE(IDLE) && HERE(DOZES);
+  return HERE(IDLE) && !HERE(LOOKS) && (w->way != KEPT || w->alone || g_cores > 2 || HERE(GAVE_UP));
 }
 static void wakes_one(fjob *j) {
   waker *w = (waker *)(uintptr_t)j->a;
@@ -84,8 +91,8 @@ static void wakes_one(fjob *j) {
     IS(__wrap_pion_chan_send(w->there, 0), 1);
     if (!quick) computes_for(LONG_ENOUGH);
     IS(__wrap_pion_chan_recv(w->back, &v), 1);
-    for (int64_t end = now_us() + 2000; now_us() < end && (!HERE(IDLE) || (dozes ? !HERE(DOZES) : HERE(LOOKS)));) {}
-  } while (!HERE(IDLE) || (dozes ? !HERE(DOZES) : HERE(LOOKS)));
+    for (int64_t end = now_us() + 2000; now_us() < end && !are_away(w);) {}
+  } while (!are_away(w));
   pion_aio_test_quick(quick);
   int64_t robbed = pion_aio_test_unstuck(), seen[SOON], from = now_us(), most = !w->alone ? INT64_MAX : way == KEPT ? 50000 : 5000;
   pion_aio_test_soon(NULL);
@@ -490,6 +497,14 @@ static void test_woken_watch(int64_t io) {
     CHECK(since < end);
   }
 }
+/* And in between it does not sleep in what may end late on macOS (`poll_until`). */
+static void test_woken_watch_in_time(int64_t io) {
+  int64_t seen[SOON] = {0};
+  IS(pion_aio_group_enter(io), 0);
+  for (pion_aio_test_soon(NULL); seen[NAPS] < 3; nap(1)) pion_aio_test_soon(seen);
+  IS(seen[LATE], 0);
+  pion_aio_group_exit();
+}
 /* One task that only waits for the kernel, while no other thread has anything to do. Nobody looks for what was woken, its own
  * thread neither when it stops; `stall_watch` is not called each time that it goes on, which costs more than a small `send`; and
  * as long as no task here waited for another one its thread takes no lock for that, nor reads the clock (`sched_talks`). */
@@ -741,6 +756,7 @@ static void test_woken(int64_t io) {
   RUN(test_woken_slower(io, 0));
   RUN(test_woken_slower(io, 400));
   RUN(test_woken_watch(io));
+  RUN(test_woken_watch_in_time(io));
   RUN(test_woken_alone());
   RUN(test_woken_robbed());
   if (g_cores == 2) RUN(test_woken_of_two());

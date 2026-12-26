@@ -347,7 +347,7 @@ try it:
   (on macOS in a `send` only while it waits for others that send there, after 0.13.0), in `sleep`, for a `Channel` without a time limit, in `io.take` or `io.put`, or for a lock. When those who are busy happen to be on
   one core, some of them go on at another. One that another task wakes goes on at the thread of that task, if that one does little after each wake
   (less than some 5 µs), since a word from core to core takes longer; and those who would have to wait there are taken by whichever thread
-  has nothing to do. Should whoever woke it compute on for once, that takes some 40 ms at most. When its turn comes a new
+  has nothing to do. Should whoever woke it compute on for once, that takes some 40 ms at most, on macOS some 60. When its turn comes a new
   task goes where the fewest have begun, unless tasks of late were over without ever waiting; and a thread with nothing to do
   takes one that has not begun from a thread that does not get on. You need not know of it: a task that holds a `Mutex`, or has
   a `Batch` or a group of its own open, stays where it is. Only who writes a binding to a C library that keeps something per

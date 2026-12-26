@@ -92,6 +92,7 @@ struct sched {
   ring r;
   int wake_fd, armed;
   int32_t groups, unasked;
+  int32_t batches; /* so many of its tasks wait for one: see `ring_ask` */
   int32_t nahead;               /* started here, only for here, and not begun */
   int32_t nready, owed;         /* so many can go on; so many do before the ring has to be asked again */
   int32_t nled;                 /* so many went in front since one had its turn from the queue */
@@ -596,6 +597,15 @@ int32_t pion_aio_test_switches(void);
 int32_t pion_aio_test_switches(void) { return (int32_t)t_sched->switches; }
 int32_t pion_aio_test_ready(void); /* and how many can go on */
 int32_t pion_aio_test_ready(void) { return t_sched->nready; }
+int32_t pion_aio_test_asks(int32_t *shown); /* how often the kernel was asked, and whether it shows when that is worth it */
+int32_t pion_aio_test_asks(int32_t *shown) {
+#ifdef __linux__
+  *shown = t_sched->r.shown != NULL;
+#else
+  *shown = 0;
+#endif
+  return (int32_t)t_sched->enters;
+}
 int32_t pion_aio_test_at_once(int32_t slow);
 int32_t pion_aio_test_at_once(int32_t slow) {
   atomic_store(&g_slow_write, slow);
@@ -661,9 +671,11 @@ static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t dea
     if ((n = fiber_why(n, s, NULL, t, deadline))) return n;
   }
 }
-/* Until `fd` has something, the time is over or the task was canceled: the caller looks which. */
+/* Until `fd` of a batch has something, the time is over or the task was canceled: the caller looks which. */
 static int32_t fiber_until(int fd, int64_t deadline) {
+  t_sched->batches++;
   int32_t r = fiber_poll(fd, POLLIN, -1, deadline);
+  t_sched->batches--;
   return r >= 0 || r == -ECANCELED || r == -EINTR || r == -EAGAIN ? 0 : r;
 }
 static AWAY int32_t fiber_nap(io_t *io, task *t, int64_t deadline) {
@@ -1086,7 +1098,7 @@ static int32_t sched_enter(void) {
     int32_t e = 0;
     s->r.fd = s->wake_fd;
 #else
-    int32_t e = ring_open(&s->r, 256, 8192, 0);
+    int32_t e = ring_open(&s->r, ROOM(256), ROOM(8192), OF_TASKS);
 #endif
     if (e < 0) { close(s->wake_fd); free(s); return e; }
     if (!idler_new(s)) {

@@ -1024,6 +1024,7 @@ typedef struct { int32_t op, len, next; } piece;
 typedef struct {
   int fd;
   unsigned *sq_head, *sq_tail, *cq_head, *cq_tail, sq_mask, sq_size, cq_mask, tail, sent;
+  unsigned *shown; /* where the kernel shows that it has something to tell to one who asks; NULL: it does not */
   int32_t tells; /* whether something lies behind what was received */
   int32_t few;   /* that it moves only some 20 operations when asked, see `uring_step` */
   int32_t broken; /* why the kernel takes no more operations; for good */
@@ -1663,6 +1664,12 @@ static int32_t set_step(batch *b, int64_t deadline) {
 #ifndef IORING_SETUP_COOP_TASKRUN
 #define IORING_SETUP_COOP_TASKRUN (1U << 8)
 #endif
+#ifndef IORING_SETUP_TASKRUN_FLAG
+#define IORING_SETUP_TASKRUN_FLAG (1U << 9)
+#endif
+#ifndef IORING_SQ_TASKRUN
+#define IORING_SQ_TASKRUN (1U << 2)
+#endif
 #ifndef IORING_SETUP_SINGLE_ISSUER
 #define IORING_SETUP_SINGLE_ISSUER (1U << 12)
 #endif
@@ -1685,10 +1692,12 @@ static int32_t set_step(batch *b, int64_t deadline) {
 #define UD_TASK (UINT64_MAX - 2)
 static _Atomic int32_t g_refuse_uring;
 #ifdef PION_AIO_TESTING
-static _Atomic int32_t g_uring_answer, g_lose_ring, g_old_ring;
+static _Atomic int32_t g_uring_answer, g_lose_ring, g_old_ring, g_small_ring;
 #define OLD_RING() atomic_load(&g_old_ring) /* as Linux 5.15 has it */
+#define ROOM(n) (atomic_load(&g_small_ring) ? (unsigned)atomic_load(&g_small_ring) : (n))
 #else
 #define OLD_RING() 0
+#define ROOM(n) (n)
 #endif
 
 static void ring_close(ring *r) {
@@ -1698,23 +1707,33 @@ static void ring_close(ring *r) {
   memset(r, 0, sizeof *r);
   r->fd = -1;
 }
-/* `watched`: the thread waits for it in another ring. Then no DEFER_TASKRUN: with that the kernel tells whoever polls the
+/* What a ring is for, and what is asked for then: the first from there on that the kernel knows.
+ * OF_TASKS: a thread asks it again and again though it need not wait. So the kernel shows when that is worth it (`shown`),
+ * but only here: with COOP_TASKRUN what is to be told lies in one list for all rings of a thread, and shows in the ring
+ * alone that was first (seen in Linux 5.19 to 6.17).
+ * WATCHED: the thread waits for it in another ring. Then no DEFER_TASKRUN: with that the kernel tells whoever polls the
  * ring's descriptor (or its eventfd) some 20 ms late, seen on 6.12. */
-static int32_t ring_open(ring *r, unsigned entries, unsigned completions, int watched) {
-  static const unsigned flags[] = {IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN, IORING_SETUP_COOP_TASKRUN, 0};
+enum { OF_TASKS, OF_BATCH, WATCHED, AS_BEFORE_5_19 };
+static int32_t ring_open(ring *r, unsigned entries, unsigned completions, int use) {
+  static const unsigned flags[] = {
+      [OF_TASKS] = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG,
+      [OF_BATCH] = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN,
+      [WATCHED] = IORING_SETUP_COOP_TASKRUN,
+      [AS_BEFORE_5_19] = 0};
   const unsigned need = IORING_FEAT_SINGLE_MMAP | IORING_FEAT_NODROP | IORING_FEAT_SUBMIT_STABLE | IORING_FEAT_FAST_POLL |
                         IORING_FEAT_EXT_ARG;
   struct io_uring_params p;
   memset(r, 0, sizeof *r);
   r->fd = -1;
   if (atomic_load(&g_refuse_uring) == 1) return -EPERM;
-  for (size_t k = OLD_RING() ? 2 : watched != 0; k < sizeof flags / sizeof *flags && r->fd < 0; k++) {
+  if (OLD_RING()) use = AS_BEFORE_5_19;
+  for (; use <= AS_BEFORE_5_19 && r->fd < 0; use++) {
     memset(&p, 0, sizeof p);
-    p.flags = flags[k] | IORING_SETUP_CLAMP | IORING_SETUP_CQSIZE;
+    p.flags = flags[use] | IORING_SETUP_CLAMP | IORING_SETUP_CQSIZE;
     p.cq_entries = completions;
     r->fd = (int)syscall(__NR_io_uring_setup, entries, &p);
     if (r->fd < 0 && errno != EINVAL) return -errno;
-    r->tells = flags[k] != 0; /* Linux 5.19, as the oldest of these flags */
+    r->tells = flags[use] != 0; /* Linux 5.19, as the oldest of these flags */
   }
   if (r->fd < 0) return -errno;
   r->few = (p.features & FEAT_RW_ATTR) != 0;
@@ -1732,6 +1751,7 @@ static int32_t ring_open(ring *r, unsigned entries, unsigned completions, int wa
   r->sq_tail = (unsigned *)(void *)(m + p.sq_off.tail);
   r->cq_head = (unsigned *)(void *)(m + p.cq_off.head);
   r->cq_tail = (unsigned *)(void *)(m + p.cq_off.tail);
+  if (p.flags & IORING_SETUP_TASKRUN_FLAG) r->shown = (unsigned *)(void *)(m + p.sq_off.flags);
   r->cqes = (struct io_uring_cqe *)(void *)(m + p.cq_off.cqes);
   r->sq_mask = p.sq_entries - 1;
   r->sq_size = p.sq_entries;
@@ -1742,6 +1762,11 @@ static int32_t ring_open(ring *r, unsigned entries, unsigned completions, int wa
 }
 static unsigned ring_ready(ring *r) {
   return atomic_load_explicit((_Atomic unsigned *)r->cq_tail, memory_order_acquire) - *r->cq_head;
+}
+/* The kernel has nothing to tell, and that is known without asking it. Only a glance: what comes just then is seen by the
+ * next one. */
+static int ring_quiet(ring *r) {
+  return r->shown && !(atomic_load_explicit((_Atomic unsigned *)r->shown, memory_order_relaxed) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW));
 }
 /* Hands over what was prepared and waits for `want` completions, at most `left` ns (negative: no limit). Without the flag
  * GETEVENTS it only hands over: the kernel then moves nothing for operations that waited. */
@@ -2028,7 +2053,7 @@ static int32_t uring_works(char *why, size_t cap) {
   static const uint8_t used[] = {IORING_OP_ACCEPT, IORING_OP_CONNECT, IORING_OP_RECV, IORING_OP_SEND, IORING_OP_READ,
                                  IORING_OP_WRITE, IORING_OP_FSYNC, IORING_OP_POLL_ADD, IORING_OP_ASYNC_CANCEL};
   ring r;
-  int32_t e = ring_open(&r, 4, 8, 0);
+  int32_t e = ring_open(&r, 4, 8, OF_BATCH);
   if (e < 0) { snprintf(why, cap, "io_uring_setup: %s", strerror(-e)); return e; }
   union { struct io_uring_probe p; uint8_t room[sizeof(struct io_uring_probe) + 256 * sizeof(struct io_uring_probe_op)]; } pr;
   memset(&pr, 0, sizeof pr);
@@ -3168,11 +3193,11 @@ int64_t pion_aio_batch_open(int64_t h, int32_t ops, int32_t buf_size) {
 #endif
 #ifdef __linux__
   if (!e && on_ring(io)) {
-    int watched = 0;
+    int use = OF_BATCH;
 #ifdef FIBERS
-    watched = t_sched || io->mode == PION_AIO_FIBERS;
+    if (t_sched || io->mode == PION_AIO_FIBERS) use = WATCHED;
 #endif
-    e = ring_open(&b->r, ops < 4094 ? (unsigned)ops + 2 : 4096, (unsigned)b->nslots + 8, watched);
+    e = ring_open(&b->r, ops < 4094 ? (unsigned)ops + 2 : 4096, (unsigned)b->nslots + 8, use);
     if (!e) uring_poll(b, b->wake_fd, POLLIN, UD_WAKE);
   }
 #endif
@@ -3570,6 +3595,13 @@ void pion_aio_test_old_ring(int32_t old) {
   atomic_store(&g_old_ring, old);
 #else
   (void)old;
+#endif
+}
+void pion_aio_test_small_ring(int32_t room) { /* of the threads with tasks; 0: as ever */
+#ifdef __linux__
+  atomic_store(&g_small_ring, room);
+#else
+  (void)room;
 #endif
 }
 void pion_aio_test_lose_ring(void) {

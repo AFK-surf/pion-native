@@ -113,7 +113,15 @@ before(async () => {
   page = await chrome.page(`http://localhost:${server.address().port}/test/engine.html`);
   await page.until(() => window.ready);
   await page.run(() => {
+    const others = new Map();
+    /** An engine with `prefer`, which holds for all that an engine does and is no option of a plan or an export. */
+    const engineWith = (prefer) => {
+      const key = JSON.stringify(prefer);
+      if (!others.has(key)) others.set(key, new Engine({ prefer }));
+      return others.get(key);
+    };
     window.load = async (name) => engine.open(await (await fetch(`/media/${name}`)).blob());
+    window.loadWith = async (prefer, name) => (prefer ? engineWith(prefer) : engine).open(await bytes(name));
     window.bytes = async (name) => (await fetch(`/media/${name}`)).blob();
     window.faulty = (prefer) => {
       const [eng, Real] = [new Engine({ prefer }), Worker];
@@ -142,20 +150,20 @@ after(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-const plan = (name, edit = {}, options = {}) => page.run(async (name, edit, options) => {
-  const media = await load(name);
+const plan = (name, edit = {}, options = {}, prefer = null) => page.run(async (name, edit, options, prefer) => {
+  const media = await loadWith(prefer, name);
   try {
     return (await media.plan(edit, options)).copy;
   } finally {
     await media.close();
   }
-}, name, edit, options);
+}, name, edit, options, prefer);
 
 let made = 0;
 /** Exports, checks the file with a full decode, and gives what the engine and ffprobe say of it. */
-async function exported(name, edit = {}, options = {}) {
-  const { data, ...result } = await page.run(async (name, edit, options) => {
-    const media = await load(name);
+async function exported(name, edit = {}, options = {}, prefer = null) {
+  const { data, ...result } = await page.run(async (name, edit, options, prefer) => {
+    const media = await loadWith(prefer, name);
     try {
       const plan = await media.plan(edit, options);
       const { file, ...done } = await media.export(edit, options);
@@ -168,7 +176,7 @@ async function exported(name, edit = {}, options = {}) {
     } finally {
       await media.close();
     }
-  }, name, edit, options);
+  }, name, edit, options, prefer);
   const path = at(`out-${++made}.mp4`);
   await writeFile(path, Buffer.from(data, 'base64'));
   const { stderr } = await ffmpeg('-xerror', '-i', path, '-f', 'null', '-');
@@ -204,6 +212,9 @@ async function expected(name, parts) {
 }
 
 const edit = (parts, more) => ({ parts: parts.map(([startUs, endUs, own]) => ({ startUs, endUs, ...own })), ...more });
+
+/** For a plan of a copy without a new picture: a browser that encodes HEVC, as on a Mac, makes those around a cut anew. */
+const NO_NEW_ONES = { encode: 'ffmpeg' };
 
 /** That a file shows `hashes`, one each 40 ms from 0 on, those after the first `behind` seconds later. */
 async function shows(path, hashes, what, near = 0.0006, behind = 0) {
@@ -476,7 +487,7 @@ test('an end may lie anywhere that needs no picture after it', async () => {
   for (const [name, us, nearest] of [
     ['closed264', 480_000, null], ['closed265', 480_000, null], ['open265', 480_000, [360_000, 520_000]],
   ]) {
-    const copy = await plan(`${name}.mp4`, edit([[0, us]]));
+    const copy = await plan(`${name}.mp4`, edit([[0, us]]), {}, NO_NEW_ONES);
     if (nearest === null) {
       assert.equal(copy.possible, true, name);
       continue;
@@ -503,7 +514,7 @@ test('the first part may start at an open group of HEVC, others and H.264 may no
   const out = await exported('open265.mp4', edit([[480_000, END]]));
   assert.equal(out.copied, true);
   await shows(out.path, await expected('open265', [[480_000, END]]), 'without the three that need what is cut away');
-  assert.deepEqual(await plan('open265.mp4', edit([[0, 360_000], [480_000, END]])),
+  assert.deepEqual(await plan('open265.mp4', edit([[0, 360_000], [480_000, END]]), {}, NO_NEW_ONES),
     { possible: false, because: 'cut', sound: 'encode', at: { part: 1, edge: 'start', us: 480_000, nearest: [0, null] } });
   // Open-GOP HEVC (CRA with RASL) at non-zero cut never smart-cuts.
   assert.deepEqual(await plan('open265.mp4', edit([[100_000, 900_000]])),
@@ -546,16 +557,16 @@ test('a matching canvas or single-file reel copies, while a differing canvas enc
 
 test('a cut elsewhere says where it would do', async () => {
   for (const name of ['closed265.mkv', 'closed265.ts']) {
-    assert.deepEqual(await plan(name, edit([[0, 480_000], [700_000, END]])),
+    assert.deepEqual(await plan(name, edit([[0, 480_000], [700_000, END]]), {}, NO_NEW_ONES),
       { possible: false, because: 'cut', sound: 'encode', at: { part: 1, edge: 'start', us: 700_000, nearest: [480_000, 960_000] } }, name);
-    assert.equal((await plan(name, edit([[0, 480_000], [960_000, END]]))).possible, true, name);
+    assert.equal((await plan(name, edit([[0, 480_000], [960_000, END]]), {}, NO_NEW_ONES)).possible, true, name);
   }
   // MPEG-TS H.264 with Annex B packets also smart-cuts across non-keyframe boundaries.
   const tsOut = await exported('closed264.ts', edit([[0, 480_000], [700_000, END]]));
   assert.deepEqual([tsOut.copied, tsOut.fellBack, tsOut.plan.copy.smart], [true, null, true]);
   assert.equal((await pictures(tsOut.path)).length, 43);
   // It names the part of the edit, though two that follow each other are one piece.
-  assert.equal((await plan('closed265.mp4', edit([[0, 200_000], [200_000, 480_000], [500_000, END]]))).at.part, 2);
+  assert.equal((await plan('closed265.mp4', edit([[0, 200_000], [200_000, 480_000], [500_000, END]]), {}, NO_NEW_ONES)).at.part, 2);
   // A cut with no interior clean keyframe (all within one GOP) still refuses copy and encodes cleanly.
   assert.deepEqual(await plan('closed264.mp4', edit([[100_000, 400_000]])),
     { possible: false, because: 'cut', sound: 'encode', at: { part: 0, edge: 'start', us: 100_000, nearest: [0, null] } });
@@ -2940,7 +2951,7 @@ test('WASM FFmpeg raw bridge decode (prefer.decode=ffmpeg) and HEVC smart-cut pr
       '-colorspace', cs, '-color_primaries', cp, '-color_trc', trc, '-color_range', 'tv',
       '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', at(fn),
     );
-    const out = await exported(fn, edit([[1_300_000, 4_700_000]]), { prefer: { decode: 'ffmpeg' } });
+    const out = await exported(fn, edit([[1_300_000, 4_700_000]]), {}, { decode: 'ffmpeg' });
     assert.deepEqual([out.copied, out.fellBack], [true, null], `${tag} prefer.decode=ffmpeg must smart-cut copy`);
     const { stderr } = await ffmpeg('-xerror', '-i', out.path, '-f', 'null', '-');
     assert.equal(stderr.toString(), '', `${tag} ffmpeg -xerror`);
@@ -3111,18 +3122,23 @@ test('WASM FFmpeg raw bridge decode (prefer.decode=ffmpeg) and HEVC smart-cut pr
         '-x265-params', 'keyint=60:min-keyint=60:scenecut=0:open-gop=0:bframes=2:ctu=32:log-level=error',
         '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', at('hevc-sdr-b.mp4'),
       );
-      const joinEdit = {
-        parts: [
-          { input: 0, startUs: 1_300_000, endUs: 3_300_000, speed: 1, volume: 1 },
-          { input: 1, startUs: 1_300_000, endUs: 3_300_000, speed: 1, volume: 1 },
-        ],
-        size: { width: 320, height: 180, fps: 30 },
-        audio: { sampleRate: 48000, channels: 2 },
-      };
-      const joinOut = await exported(['hevc-sdr.mp4', 'hevc-sdr-b.mp4'], joinEdit);
-      assert.deepEqual([joinOut.copied, joinOut.fellBack], [true, null], 'HEVC 2-file join copy');
-      const { stderr: jErr } = await ffmpeg('-xerror', '-i', joinOut.path, '-f', 'null', '-');
+      const joined = await page.run(async () => {
+        const [a, b] = await Promise.all(['hevc-sdr.mp4', 'hevc-sdr-b.mp4'].map(load));
+        const reel = engine.join({ 1: a, 2: b });
+        try {
+          const parts = [1, 2].map((file) => ({ file, startUs: 1_300_000, endUs: 3_300_000 }));
+          const { file, copied, fellBack } = await reel.export({ parts }, { sink: 'memory' });
+          return { copied, fellBack, bytes: Array.from(new Uint8Array(await file.arrayBuffer())) };
+        } finally {
+          await reel.close();
+          await Promise.all([a, b].map((m) => m.close()));
+        }
+      });
+      assert.deepEqual([joined.copied, joined.fellBack], [true, null], 'HEVC 2-file join copy');
+      await writeFile(at('hevc-join.mp4'), Buffer.from(joined.bytes));
+      const { stderr: jErr } = await ffmpeg('-xerror', '-i', at('hevc-join.mp4'), '-f', 'null', '-');
       assert.equal(jErr.toString(), '', 'HEVC 2-file join ffmpeg -xerror');
+      assert.equal((await pictures(at('hevc-join.mp4'))).length, 120, 'HEVC 2-file join: 2 s of each, 30 pictures a second');
 
       const playCheck = async (label, filePath) => {
         const name = filePath.slice(dir.length + 1);
@@ -3172,7 +3188,7 @@ test('WASM FFmpeg raw bridge decode (prefer.decode=ffmpeg) and HEVC smart-cut pr
       await playCheck('HEVC MP4 smart-cut', smartOut.path);
       await playCheck('HEVC MPEG-TS smart-cut', tsOut.path);
       await playCheck('HEVC 1-frame bridge', oneFrameOut.path);
-      await playCheck('HEVC 2-file join', joinOut.path);
+      await playCheck('HEVC 2-file join', at('hevc-join.mp4'));
     }
   }
 });

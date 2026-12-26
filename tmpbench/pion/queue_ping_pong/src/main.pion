@@ -1,0 +1,90 @@
+///| Counterpart of zio-benchmarks' `queue_ping_pong`: `--pairs` pairs of tasks, each with two queues of one place,
+///| that share 100000 messages.
+
+import "aio"
+
+let TOTAL : Int = 100000
+
+/// Passes on what comes in, one more each time, until `limit`. How many it passed on.
+fn bounce(io : aio::Io, from : Channel[UInt64], to : Channel[UInt64], limit : UInt64) -> Result[Int, aio::IoError] {
+  let mut n = 0
+  while io.take(from)? is Some(v) {
+    let next = v + 1UL
+    if next >= limit {
+      to.close()
+      return Ok(n)
+    }
+    let _ = io.put(to, next)?
+    n = n + 1
+  }
+  Ok(n)
+}
+
+fn pair(io : aio::Io, limit : UInt64) -> Result[Int, aio::IoError] {
+  let a_to_b : Channel[UInt64] = Channel::new(1)
+  let b_to_a : Channel[UInt64] = Channel::new(1)
+  io.group(fn(g) -> Result[Int, aio::IoError] {
+    let a = io.concurrent(g, fn() -> Result[Int, aio::IoError] {
+      let _ = io.put(a_to_b, 0UL)?
+      bounce(io, b_to_a, a_to_b, limit)
+    })?
+    let b = io.concurrent(g, fn() { bounce(io, a_to_b, b_to_a, limit) })?
+    Ok(1 + io.wait(a)? + io.wait(b)?)
+  })
+}
+
+fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
+  let pairs = arg(args, "--pairs", 1)
+  let each = arg(args, "--total", TOTAL) / pairs
+  let io = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=3 * pairs, cores=cores(args))?
+  let passed = AtomicInt::new(0)
+
+  let start = clock_monotonic_us()
+  io.group(fn(g) -> Result[Unit, aio::IoError] {
+    for _ in 0..<pairs {
+      let _ = io.concurrent(g, fn() {
+        if pair(io, each.to_int64().to_uint64()) is Ok(n) {
+          let _ = passed.fetch_add(n)
+        }
+      })?
+    }
+    Ok(())
+  })?
+  let took = clock_monotonic_us() - start
+
+  if passed.load() != pairs * each {
+    panic("only " + passed.load().to_string() + " messages")
+  }
+  io_println(world, "Duration: \{in_ms(took)} (\{pairs} pairs, \{each} msgs each)")
+  io.shutdown()
+}
+
+/// The value of `--name=N`, or `other`.
+fn arg(args : Array[String], name : String, other : Int) -> Int {
+  for a in args {
+    let kv = a.split("=")
+    if kv.length() == 2 && kv[0] == name {
+      return kv[1].to_int().unwrap_or(other)
+    }
+  }
+  other
+}
+
+fn in_ms(us : Int64) -> String {
+  (us / 1000L).to_string() + "." + (1000L + us % 1000L).to_string().slice(1, 4) + "ms"
+}
+
+/// `--st`: one core, `--mt`: all of them.
+fn cores(args : Array[String]) -> Int {
+  if args.contains("--mt") { 0 } else { 1 }
+}
+
+pub fn main(world : World) -> Int {
+  match run(world, args_get(world)) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "error: " + e.message())
+      1
+    }
+  }
+}

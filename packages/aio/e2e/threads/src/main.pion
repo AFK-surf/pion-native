@@ -892,11 +892,30 @@ fn network_waits(io : aio::Io) -> Unit {
   })
 }
 
+// Try the second channel only if the first would block. A closed channel has an answer too.
+fn take_ready(first : Channel[String], second : Channel[String]) -> Option[String] {
+  if first.try_recv() is Ok(v) {
+    return v
+  }
+  second.try_recv().unwrap_or(None)
+}
+
 // Channels and a lock whose waits a cancel ends.
 fn queues(io : aio::Io) -> Unit {
   let some : Channel[String] = Channel::new(1)
   expect(must(io.put(some, "one"), "put"), "put into an open one")
   expect(must(io.take(some), "take") == Some("one"), "take")
+  let other : Channel[String] = Channel::new(1)
+  expect(other.send("a"), "fill the second channel")
+  expect(take_ready(some, other) == Some("a"), "only the second is ready")
+  expect(some.send("b") && other.send("c"), "fill both channels")
+  expect(take_ready(some, other) == Some("b"), "the first is ready")
+  other.close()
+  expect(other.try_recv().unwrap_or(None) == Some("c"), "the second kept its value")
+  expect(some.send("d"), "fill only the open channel")
+  expect(take_ready(other, some) is None, "a closed channel is ready")
+  expect(some.recv_timeout(1L).unwrap_or(None) == Some("d"), "the other value stayed put")
+  expect(some.recv_timeout(1L) is Err(_), "no more values")
   let l = aio::Lock::new(0)
   io.group(fn(g) {
     let taker = must(io.concurrent(g, fn() { io.take(some) }), "concurrent")

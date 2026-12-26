@@ -412,12 +412,6 @@ static void test_chan_answer(int64_t io, int how) {
     pion_rc_dec(c);
   }
 }
-static void test_chan_answers(int64_t io) {
-  RUN(test_chan_answer(io, GIVE_UP));
-  RUN(test_chan_answer(io, SHUT));
-  RUN(test_chan_answer(io, TIME_UP));
-  RUN(test_chan_answer(io, HAND_OVER));
-}
 static void once(fjob *j) {
   int64_t v = 7;
   switch (j->a) {
@@ -430,19 +424,44 @@ static void once(fjob *j) {
   IS(pion_aio_sleep(j->io, 2), j->nth); /* nothing of that wait ends the next one */
   CHECK(j->nth || now_us() - from >= 2000);
 }
-static void test_chan_between(int64_t io) {
+/* On an empty list, let the other thread finish just after we leave the channel (1), or after we have seen WAITING
+ * but before we sleep (5). In the first case we must see its answer at once. In the second the wake must last. */
+static void answered_early(int32_t at) {
+  CHECK(at != 5);
+  if (at != 1) return;
+  IS(++g_waits, 1);
+  between(at); /* joins the thread and turns the hook off */
+  pion_aio_test_gap(answered_early);
+}
+static void answered_late(int32_t at) {
+  counts_waits(at);
+  if (at == 5) between(1);
+}
+static void test_chan_between(int64_t io, int late) {
   for (int way = 0; way < 6; way++) {
     g_between.c = CHAN(1);
     if ((g_between.sends = way & 1)) IS(__wrap_pion_chan_send(g_between.c, 7), 1);
     fjob j = {.f = once, .io = io, .in = g_between.c, .limit = way & 1, .a = way / 2};
-    pion_aio_test_gap(between);
+    g_waits = g_parks = 0;
+    pion_aio_test_gap(late ? answered_late : answered_early);
     IS(pion_aio_group_enter(io), 0);
     fgo(&j);
     pion_aio_group_exit();
+    pion_aio_test_gap(NULL);
+    IS(g_waits, 1);
+    IS(g_parks, late);
     IS(j.got, 7);
     IS(chan_holds(g_between.c), way & 1);
     pion_rc_dec(g_between.c);
   }
+}
+static void test_chan_answers(int64_t io) {
+  RUN(test_chan_between(io, 0));
+  RUN(test_chan_between(io, 1));
+  RUN(test_chan_answer(io, GIVE_UP));
+  RUN(test_chan_answer(io, SHUT));
+  RUN(test_chan_answer(io, TIME_UP));
+  RUN(test_chan_answer(io, HAND_OVER));
 }
 /* The same task again at once, before its thread has looked at what others left for it: a wake that stayed there would have
  * itself behind it, a list without an end. */
@@ -1138,7 +1157,6 @@ static void test_chan(int64_t io) {
   RUN(test_chan_own_object(io));
   RUN(test_chan_buffered(io));
   RUN(test_chan_answers(io));
-  RUN(test_chan_between(io));
   RUN(test_chan_between_again(io));
   RUN(test_chan_passed_on(io));
   RUN(test_chan_in_time(io));

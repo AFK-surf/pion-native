@@ -655,10 +655,10 @@ void pion_aio_test_on_full(void (*f)(void)) { atomic_store(&g_on_full, f); }
 #define WRITE_LONG 1000000 /* ns */
 #define WRITE_SMALL (64 << 10)
 #ifdef PION_AIO_TESTING
-static _Atomic int32_t g_at_once, g_slow_write; /* so many went without the ring; how long one takes, in ms */
+static _Atomic int32_t g_at_once, g_slow_write, g_waited; /* so many went without the ring; how long one takes, in ms */
 #define AT_ONCE() atomic_fetch_add(&g_at_once, 1)
 #define SLOW_WRITE() atomic_load(&g_slow_write)
-/* How many since it was asked last; from now on a write sleeps that long, or below 0 it is busy for 2 ms. */
+#define WAITED(is) (atomic_load(&g_waited) ? atomic_load(&g_waited) > 0 : (is))
 int32_t pion_aio_test_switches(void);
 int32_t pion_aio_test_switches(void) { return (int32_t)t_sched->switches; }
 int32_t pion_aio_test_ready(void); /* and how many can go on */
@@ -672,15 +672,19 @@ int32_t pion_aio_test_asks(int32_t *shown) {
 #endif
   return (int32_t)t_sched->enters;
 }
-int32_t pion_aio_test_at_once(int32_t slow);
-int32_t pion_aio_test_at_once(int32_t slow) {
+/* How many since it was asked last. From now on a write sleeps for `slow` ms, or below 0 it is busy for 2. Whether it waited is
+ * said by `waited`, above 0 that it did and below that it worked; 0 asks the system, which a machine with too much to do blurs. */
+int32_t pion_aio_test_at_once(int32_t slow, int32_t waited);
+int32_t pion_aio_test_at_once(int32_t slow, int32_t waited) {
   atomic_store(&g_slow_write, slow);
+  atomic_store(&g_waited, waited);
   t_sched->write_rest = t_sched->write_watch = 0;
   return atomic_exchange(&g_at_once, 0);
 }
 #else
 #define AT_ONCE() ((void)0)
 #define SLOW_WRITE() 0
+#define WAITED(is) (is)
 #endif
 #ifndef OWN_ERRNO
 #define OWN_ERRNO errno

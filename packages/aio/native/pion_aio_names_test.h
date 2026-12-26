@@ -276,6 +276,35 @@ static void udp_calls(int64_t io) {
   free(big);
   free(got);
 }
+/* What is at `::` hears both kinds, so it never gets the port of an IPv4 socket, which would hear all that comes by IPv4. */
+static void both_kinds(int64_t io) {
+  enum { HELD = 100, TRIES = 500 };
+  static uint8_t has[65536];
+  int held[HELD];
+  int64_t a[4], l = pion_aio_listen(io, "::", 2, 0);
+  if (l < 0) return; /* no IPv6 here */
+  for (int six = 0; six < 2; six++) {
+    int64_t c = pion_aio_connect(io, six ? "::1" : "127.0.0.1", six ? 3 : 9, pion_aio_port(io, l), 5000), s = pion_aio_accept(io, l, 5000);
+    CHECK(c > 0 && s > 0);
+    pion_aio_close(io, c);
+    pion_aio_close(io, s);
+  }
+  pion_aio_close(io, l);
+  memset(has, 0, sizeof has);
+  for (int i = 0; i < HELD; i++) {
+    struct sockaddr_in four = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t n = sizeof four;
+    held[i] = (int)socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(held[i] >= 0 && !bind(held[i], (struct sockaddr *)&four, n) && !getsockname(held[i], (struct sockaddr *)&four, &n));
+    has[ntohs(four.sin_port)] = 1;
+  }
+  for (int i = 0; i < TRIES; i++) {
+    int64_t s = udp_at(io, "::", a);
+    CHECK(s > 0 && (a[2] & 65535) && !has[a[2] & 65535]);
+    pion_aio_close(io, s);
+  }
+  for (int i = 0; i < HELD; i++) hang_up(held[i]);
+}
 
 /* Waits that somebody else ends: with a cancel, by closing the socket, by shutting the Io down. */
 static void waits_for_one(void *v) {
@@ -305,6 +334,7 @@ static void test_names_and_datagrams(int64_t io) {
   names_calls(io);
   address_calls(io);
   udp_calls(io);
+  both_kinds(io);
   if (g_mode == PION_AIO_SINGLE) return; /* no task runs beside another one there */
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i < 60; i++) {

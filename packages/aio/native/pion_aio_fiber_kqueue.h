@@ -146,7 +146,7 @@ static int file_at_once(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t 
   if (SLOW_WRITE() < 0) for (int64_t b = busy_ns(); busy_ns() - b < 2 * WRITE_LONG;) {}
   int64_t now = now_ns(), took = now - t;
   if (took > most) {
-    if (busy >= 0 && busy_ns() - busy < most / 2) w->write_rest = now + 100 * took;
+    if (busy >= 0 && WAITED(busy_ns() - busy < most / 2)) w->write_rest = now + 100 * took;
     w->write_watch = now + 200 * took;
   }
   return 1;

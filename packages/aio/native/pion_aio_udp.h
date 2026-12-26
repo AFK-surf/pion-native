@@ -141,13 +141,13 @@ static int udp_socket(io_t *io, const struct sockaddr *a, socklen_t len) {
   int all = 65535; /* the room to send is also the longest datagram, and that is 9216 there */
   setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &all, sizeof all);
 #endif
-  if (fcntl(fd, F_SETFD, FD_CLOEXEC) || fcntl(fd, F_SETFL, O_NONBLOCK) || /* the flag of `sendto` is not enough on macOS */
-      (a->sa_family == AF_INET6 && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof no)) || bind(fd, a, len)) {
-    e = -errno;
-    close(fd);
-    return e;
-  }
-  return fd;
+  e = fcntl(fd, F_SETFD, FD_CLOEXEC) || fcntl(fd, F_SETFL, O_NONBLOCK) || /* the flag of `sendto` is not enough on macOS */
+              (a->sa_family == AF_INET6 && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof no))
+          ? -errno
+          : bind_to(fd, a, len);
+  if (!e) return fd;
+  close(fd);
+  return e;
 #endif
 }
 int64_t pion_aio_udp_open(int64_t io, const void *host, int32_t len, int32_t port) {

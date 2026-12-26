@@ -92,6 +92,7 @@ extern "C" {
 #define PION_FFMPEG_E_OUTPUT_FULL    (-10024) // take from the other outputs first, or close them
 #define PION_FFMPEG_E_COMMAND_TARGET (-10025) // no filter of the graph has that name, or several have
 #define PION_FFMPEG_E_COMMAND_VALUE  (-10026) // the option cannot have that value, or not while the filter runs
+#define PION_FFMPEG_E_NO_FONT        (-10027) // `subtitles` or `ass` has text to draw, and there is no font at all
 
 // How streams are marked, and files inside a file. Right after one of these, `strerror` on the same thread says which.
 #define PION_FFMPEG_E_MARK           (-10085) // no disposition, or one that nobody can give
@@ -588,7 +589,8 @@ int32_t pion_ffmpeg_filter_bitmap(int64_t h, int32_t index, const uint8_t *data,
 // No more comes to input `index`.
 int32_t pion_ffmpeg_filter_end(int64_t h, int32_t index);
 // The next frame out, as pion_ffmpeg_reader_next gives it. 0 with info[0] = 0 at the end, or with
-// info[0] = -1 when the graph first needs input info[1].
+// info[0] = -1 when the graph first needs input info[1]. E_NO_FONT in place of the first picture that lacks its
+// subtitles because there is no font, and from there on; not with CHECK_TEXT, where pion_ffmpeg_filter_missing says so.
 int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info);
 // The same of output `index`, whose own end is info[0] = 0. E_OUTPUT_FULL when more than FILTER_HELD_BYTES wait in the
 // others: nothing is lost, take those or close them, then go on. With index -1 the next frame of any, the earliest
@@ -608,10 +610,16 @@ int64_t pion_ffmpeg_filter_notes(int64_t h, uint8_t **out);
 // What `subtitles`, `ass` and `drawtext` had to write so far and their fonts have no shapes for, as
 // pion_ffmpeg_reader_tags gives tags: the font (of `drawtext` its file), then "c" with the characters, "a" when there
 // was no font at all and so every line that uses it is missing, or "u" when it cannot be told what the font has. Needs
-// CHECK_TEXT (else E_BAD_ARG), which puts a log callback of its own into FFmpeg, for the whole process, unless it is
-// there already: it hands all on to FFmpeg's default one. FFmpeg reads that callback without a lock, so open the first
-// such filter before other threads use FFmpeg. If the program puts another one there, "u" with no font. At most 4096 characters are kept, and 256 fonts.
+// CHECK_TEXT (else E_BAD_ARG). What `subtitles` and `ass` lack only FFmpeg's log says, so whenever they draw the bridge's
+// callback takes its place there again, for the whole process, and hands all on to FFmpeg's default one. FFmpeg reads that
+// callback without a lock: open something before other threads use FFmpeg, and set none meanwhile. "u" with no font: another
+// thread has set one while a picture was made. At most 4096 characters are kept, and 256 fonts.
 int64_t pion_ffmpeg_filter_missing(int64_t h, uint8_t **out);
+// Which fonts `subtitles` and `ass` drew with so far, as pion_ffmpeg_reader_tags gives tags, but three for each: the name the
+// text asks for ("Arial" where it names none), the PostScript name of the font it got, and that one's file, empty when
+// it came out of the subtitles or `fontsdir`, and on Windows. A name comes again where characters were taken from another
+// font. Heard from FFmpeg's log as well. At most 256.
+int64_t pion_ffmpeg_filter_fonts(int64_t h, uint8_t **out);
 // Gives an option of a filter another value, from the next frame on that the filter takes. `target` is the filter's name
 // ("volume"), its own in the graph ("music" of "volume@music") or both, and has to be that of one filter alone; `option`
 // one of those that `COMMANDS` lists (else E_FILTER_REFUSED), or "enable" with filters that have it; `value` as in a graph,
@@ -763,6 +771,10 @@ int32_t pion_ffmpeg_transcode_start(int64_t h, const char *names, int64_t names_
 int32_t pion_ffmpeg_transcode_step(int64_t h, int32_t budget_ms, int64_t *info);
 // The outputs end with what is encoded by now: the next step finishes them. From any thread.
 int32_t pion_ffmpeg_transcode_stop(int64_t h);
+// What the filters of all graphs had to write so far, as pion_ffmpeg_filter_missing and pion_ffmpeg_filter_fonts tell it, from any
+// thread until it is closed. `drawtext` is looked up when a graph is built. Without any font at all `step` fails with E_NO_FONT.
+int64_t pion_ffmpeg_transcode_missing(int64_t h, uint8_t **out);
+int64_t pion_ffmpeg_transcode_fonts(int64_t h, uint8_t **out);
 // Ends a step that runs on another thread at its next frame. Removes the temporary files unless complete.
 int32_t pion_ffmpeg_transcode_close(int64_t h);
 

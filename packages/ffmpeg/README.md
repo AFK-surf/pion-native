@@ -30,7 +30,7 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 | Bring sound to an even loudness; find silence, black pictures and cuts | `Filter`, and `note` for what it found |
 | Read and write subtitle files | `read_subtitles`, `write_subtitles` |
 | Subtitles in a video that viewers turn on and off | A film that is there: `remux` with a `Track`. One being written: `SubtitlesConfig` |
-| Subtitles or text drawn into the picture | The filters `subtitles` and `drawtext`, in `transcode` or a `Filter`, with the line [`prebuilt = "text"`](#which-ffmpeg-comes-along) in your `pion.toml` |
+| Subtitles or text drawn into the picture | The filters `subtitles` and `drawtext`, in `transcode` or a `Filter`, with the line [`prebuilt = "text"`](#which-ffmpeg-comes-along) in your `pion.toml`; [which font they take](#fonts-of-drawn-subtitles) |
 | Change the volume, a colour or a text while the film runs | `Filter::command` |
 | Subtitles of a Blu-ray or DVD, which are pictures, drawn into the film | `SubtitleReader`, `Filter::send_subtitle`: a whole program is in [`examples/burn`](examples/burn/src/main.pion) |
 | Those subtitles one by one, as pictures with times | `SubtitleReader` |
@@ -449,33 +449,44 @@ let look = ffmpeg::Filter::open(
 )?
 ```
 
-The builds `text` and `gpl` bring no fonts; where those come from depends on the system. What has to be added goes after `subtitles=…` in the filter:
-
-| | Where fonts come from | Chinese |
-| --- | --- | --- |
-| Windows | the system | drawn as it is |
-| macOS | the system | add `:force_style='FontName=Hiragino Sans GB'`, or it comes as boxes, sometimes without the whole line |
-| Linux | only the folder that you name, by the name of the font. Without one **no text appears at all, and that is no error**. Add `:fontsdir=/usr/share/fonts/truetype/dejavu:force_style='FontName=DejaVu Sans'`, and list the folder in `files` too | take a font that has it, Noto Sans CJK SC for example |
-
-On macOS name only fonts that are on the computer: for one that is not, but that Apple offers for download, the system asks in a window, and the program goes on once somebody has answered.
-
-A font that lacks characters is no error to FFmpeg: it draws boxes, or leaves out the whole line when it finds no font at all. So ask, once the last picture came out:
-
-```pion
-let burnt = ffmpeg::Filter::open(graph, [video], files=[srt, fonts], check_text=true)?
-// ... all pictures through it, as in the example below
-for m in burnt.missing_text()? {
-  match m.what {
-    Characters(text) => io_println(world, "\{m.font} has no \{text}")
-    Everything => io_println(world, "no font \{m.font}: the lines that use it are not in the film")
-    Unknown => io_println(world, "cannot tell what \{m.font} has")
-  }
-}
-```
-
 `filter_path` escapes what a path may have and the filter language reads in its own way: `:`, `=`, `'`, `,`, `[`, spaces and so on.
 
 [`examples/transcode`](examples/transcode/src/main.pion) is the whole way, with sound: file, decoder, filters, encoder, MP4.
+
+### Fonts of drawn subtitles
+
+The builds `text` and `gpl` bring no fonts, they take those of the system. Where the font that the subtitles ask for is not there, cannot be drawn or lacks characters, one that has them stands in, so Chinese needs no name of a font:
+
+| | Is there a Chinese font |
+| --- | --- |
+| Windows, macOS | yes, it is drawn as it is. Only a container of Windows Server Core has none, it has Lucida Console alone: bring a font there |
+| Linux | when one is installed: on Debian and Ubuntu `apt install fonts-noto-cjk` has Latin, Chinese, Japanese and Korean. Slim containers often have no font at all |
+
+Where no font at all is found, `transcode`, `Transcoder` and `Filter` fail with `Other(ffmpeg::NO_FONT)`, and `message()` says what to install: nobody gets a film without its subtitles.
+
+- **One font by its name**: add `:force_style='FontName=Noto Sans CJK SC'` behind `subtitles=…`.
+- **Which shapes Chinese characters have**: on Linux without a language (`LANG`) Noto CJK draws them as Japanese writes them, some of them differ. The name as above, or `LANG=zh_CN.UTF-8`, gives the Chinese ones.
+- **The same on every machine**: bring the font. Put it into a folder, add `:fontsdir=/opt/app/fonts:force_style='FontName=…'`, and list the folder in `files` too.
+
+Characters that no font has are no error to FFmpeg: it draws boxes, or nothing. Once all is drawn, ask which they were, and which fonts it took:
+
+```pion
+let graph = "subtitles=\{ffmpeg::filter_path(srt)}"
+let t = ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [ffmpeg::output("out.mp4", filter=graph)], files=[srt])?
+while !t.step()?.done {
+}
+for m in t.missing_text()? {
+  if m.what is Characters(text) {
+    io_println(world, "no font has \{text}")
+  }
+}
+for f in t.fonts()? {
+  io_println(world, "\{f.asked} was drawn with \{f.used}")
+}
+t.close()?
+```
+
+Who goes through every picture with a `Filter` opens it with `check_text=true` and asks its `missing_text()` once the last one came out.
 
 ### Every picture yourself
 
@@ -542,7 +553,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 
 - **Errors, and nothing printed**: what went wrong is in the error, and `message()` says it in words, with FFmpeg's own behind the kind of error where it gave any: `Invalid argument: crop: Invalid too big or non positive size for width '6400' or height '10'`. Ask on the thread that got the error, before the next call. FFmpeg itself prints nothing to stderr; `set_log_level(ffmpeg::LogLevel::Error)` shows everything it has to say while you look for something.
   - Two encoders print by themselves, past FFmpeg: `libx265` is quiet with the option `x265-params=log-level=none`, `libsvtav1` where the environment has `SVT_LOG=0`.
-  - FFmpeg has one log callback for the whole process. The first call that opens something puts one there, which hands all on to FFmpeg's own; one that the program had set before is replaced. FFmpeg reads it without a lock, so if other code of the program uses FFmpeg on other threads, open something here first. A callback that the program sets afterwards stays, and `message()` then lacks FFmpeg's words.
+  - FFmpeg has one log callback for the whole process. The first call that opens something puts one there, which hands all on to FFmpeg's own; one that the program had set before is replaced. FFmpeg reads it without a lock, so if other code of the program uses FFmpeg on other threads, open something here first. A callback that the program sets afterwards stays, and `message()` then lacks FFmpeg's words. Three things put this package's back: a connection, the format `tee`, and a graph with `subtitles` or `ass` (only libass's log says that there is no font).
 - **Reader**: `Reader::open` is for a file. `open_imm` is for a film in memory that stays as it is: it takes an `ImmBytes` or a piece of one, and copies nothing. `open_bytes` is for one in memory that the program may still change: it takes a `Bytes`, and copies it. Each decodes the best video and the best audio stream, or only one of them, or those that `video_stream` and `audio_streams` list (up to 32 of sound). One that is listed and not there is `NoStream`. Frames come in the order the input holds them, with times from its start. `seek` goes to any time, not only to keyframes: the next picture is the one shown then.
   - `Bytes::take_imm` makes an `ImmBytes`. It copies when anything else still holds the `Bytes`, and the `Result` that it came in counts, so take it within the `match`: `Ok(b) => Reader::open_imm(b.take_imm(), options)`.
 - **Pictures** are RGBA, converted with the matrix and range the stream names; without one, BT.709 from 720 lines up and BT.601 below, and full range for grey. HDR (PQ and HLG) comes as SDR, for sRGB screens: up to about 100 cd/m² as bright as it was, HDR's white (203 cd/m²) at 90 % of full, highlights squeezed in above, and colours that SDR does not have paler. The peak is the one the file names, else 1,000 cd/m². `hdr: ffmpeg::Hdr::Keep` in `ReadOptions` gives the colours as they are stored, as every version before 0.5.0 did: for programs that convert them themselves. `StreamInfo.hdr` tells what the source is. Dolby Vision is read without its own data, so profile 5, which has no picture for others, has wrong colours; HDR10+ is read as HDR10. The conversion takes time, on top of decoding (about 6 to 13 ms for a picture of 1920 x 1080 on one core, 15 to 40 ms with `Rgba16`): ask for a smaller size where you need no more, since it comes after scaling. Without a conversion of HDR, pictures of 3840 x 2160 with 8 bits a colour cost about as much processor time as with `ffmpeg -vf format=rgba`, decoding included: at most 6 % more on six Linux machines. On Windows each of that size takes 4 to 11 ms more, for new memory. `ReadOptions.upright` (and `upright=true` of `picture_at`) gives them as players show them: turned and mirrored as the recording says, with square pixels (the side that is too short for that gets longer; above the limit the other one gets shorter); `Reader::info` then tells that size and a `rotation` of 0. A film that a phone took upright costs about as much processor time as with the `ffmpeg` command, which turns it too: on one Linux machine 3 % more for 3840 x 2160 with 8 bits a colour, decoding included, and 41 % less where HDR becomes SDR. `Rgba16` takes longer, since there each picture is made whole and turned after that. A photo says so in its EXIF data, which is followed too, but `info` does not know it beforehand. It is off by default: a program that turns pictures by `StreamInfo.rotation` itself would turn them twice. Turned at an angle that is no quarter, they are left as they are, and `rotation` says it.
@@ -559,7 +570,8 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - `close_output` frees what waits and drops what comes. That saves memory, not work, except where an input led nowhere else: that one is then over, and `send` answers `false`.
   - An output that ends early (`trim`) ends alone. When something in the graph fails, the frames that had come out can still be taken, and then every output gives that same error.
   - Pictures that the graph makes itself have no input to wait for. While FFmpeg looks for the next frame of one output it does not come back before it has it, and what a `movie` or `testsrc` sends to another output meanwhile is neither counted nor stopped by this package: `movie=a.mkv,split[x][y];[x]select=0[none]` reads the whole film into memory. So read files with a `Reader` and `send` the frames, as any other input, and give `testsrc`, `color` and the like a `duration` or a `trim` behind them.
-- **Characters that no font has** (`check_text`, `missing_text`): for `subtitles` and `ass` it is what libass says while it draws, so of the lines that were on in the pictures made so far; fonts that stand in for the one asked for count as well. For `drawtext`, which says nothing itself, the text it has when you ask is looked up in `fontfile`: not what `%{...}` stands for, nor `%Y` and the like with `expansion=strftime`. A `timecode` counts as all ten digits. Without a `fontfile` (some systems look for one themselves), with one whose table of characters is damaged, or with `text_source`, the answer is `Unknown`. It needs this package's log callback (above), and sets it again if the program has replaced it. A program that sets its own once the filter is open takes it away: subtitles then answer `Unknown`, with no font named.
+- **Characters that no font has** (`Transcoder::missing_text`, and `Filter::missing_text` of one that was opened with `check_text=true`): for `subtitles` and `ass` it is what libass says while it draws, so of the lines that were on in the pictures made so far; fonts that stand in for the one asked for count as well. For `drawtext`, which says nothing itself, the text it has when you ask is looked up in `fontfile`: not what `%{...}` stands for, nor `%Y` and the like with `expansion=strftime`. A `timecode` counts as all ten digits. Without a `fontfile` (some systems look for one themselves), with one whose table of characters is damaged, or with `text_source`, the answer is `Unknown`. While `subtitles` and `ass` draw, this package's log callback is in place (above), also where the program has set its own. If another thread sets one in the middle of a picture, the answer is `Unknown`, with no font named. To a `Filter` with `check_text=true` it is no error (`NO_FONT`) that there is no font at all: `missing_text` answers `Everything` then, and the lines are not in the pictures.
+- **Which fonts were taken** (`Transcoder::fonts`, `Filter::fonts`): `asked` is the name that the subtitles ask for, `Arial` when an SRT file names none, `used` the one they got, by its PostScript name, and `file` its file, empty for those out of the subtitles or `fontsdir` and on Windows. One name may have several lines: one for Latin letters, another for the Chinese ones that the first lacks.
 - **Subtitles**: `read_subtitles` gives plain text and, in `styled`, the same with the codes of ASS (italics, colours, places) where there are any; the writers turn these into what the format has. Lost on the way through cues are the styles, fonts and comments of an ASS script, and all but one of a line's fields: copy the stream to keep them. SubRip and WebVTT end a cue at an empty line, so empty lines are left out there (in SubRip those of spaces, too). SubRip has no way to write a literal `<b>`: it is read as bold again. MP4 shows one cue at a time: where some overlap, it gets one with the text of all. A cue that began before its file does starts with the file, and one that was over by then is left out. Subtitles alone need at least one that shows text, else there is no file (`COPY_EMPTY`). ASS keeps times to 10 ms, SubRip and WebVTT to 1 ms. Text has to be UTF-8 (or UTF-16 with a byte order mark), else `InvalidData`. Closed captions within the data of the pictures are read by [`read_captions`](#closed-captions-read_captions).
 - **Colours of ASS scripts**: from FFmpeg 8 on, `subtitles` and `ass` give the text of a script without `YCbCr Matrix: None` in its `[Script Info]` the colours of limited range, on RGBA pictures too: white comes out as 235, black as 16. Put `format=yuv444p,` in front of the filter, or that line into the script. SRT files are not affected.
 - **Hardware encoders**: `h264_videotoolbox`, `h264_mf` and the like take pictures as any encoder does. On Windows, `h264_mf` is chosen by itself only after it has opened once in this process; where it cannot, `libopenh264` takes its place. On a Mac, H.264 that the chip does not take goes to Apple's software encoder by itself, also when you name `h264_videotoolbox`: pictures wider or taller than 4096, and all of them where there is no such chip, as in a virtual machine. It is slower and knows no quality, only a bit rate. With `options: [("allow_sw", "0")]` such pictures are an error instead. One that only takes pictures in the device's memory (`h264_vaapi`) gets them copied there, on the system's default device; without such a device `Writer::create` fails. `h264_nvenc` and `hevc_nvenc` (8 and 10 bits) were tested on a Tesla T4. Encoding through VAAPI has not been tried on a real device yet.
@@ -1112,6 +1124,9 @@ What a program written for an older version may notice, and what to do about it.
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
 | 0.31.0 | An MP4 with its index at the end, from a server that gives no ranges or out of a pipe: `Reader` and `Remuxer` failed with `Other(-5)` (`Input/output error`), `Transcoder` with `InvalidData`; with pictures in H.263 or MPEG-4 Part 2, `Remuxer` with `Other(-22)` and `Transcoder` with `NoStream` | `Other(INDEX_LAST)`, whose message says why and what to do ([more](#behaviour)); after it `seek`, which used to succeed, fails with the same | Nothing |
+| 0.31.0 | To draw Chinese subtitles with `text` or `gpl` a program had to bring the font. On Linux the system's fonts were not looked at: without `fontsdir` nothing was drawn, and no error said so. macOS (15, 26 and 27) drew boxes. And where the subtitles named a font that this Mac lacks and Apple offers for download, the program stood still behind a window that asked for it | The system's fonts are taken on Windows, macOS and Linux. Where the one asked for is not there, cannot be drawn or lacks characters, one that has them stands in, and no window opens ([fonts](#fonts-of-drawn-subtitles)) | Nothing: `fontsdir` and `FontName` work as before |
+| 0.31.0 | Without any font `subtitles` and `ass` left the lines out and called it a success, with the system's FFmpeg too | `Other(ffmpeg::NO_FONT)`, whose `message()` says what to install | Install a font, or bring one. Who wants the pictures without their text takes a `Filter` with `check_text=true` |
+| 0.31.0 | A log callback that the program had set after its first call stayed while `subtitles` or `ass` drew | Whenever one of the two draws, this package's takes its place again: only libass's log says that there is no font | Nothing. Who needs all that FFmpeg logs sets theirs again once the graph is closed |
 | 0.30.0 | `Input` had no `decoders` field and `input` required two arguments | Added `Input.decoders` (`-c` before `-i`) and defaults on `input()` | Programs writing `Input::{ .. }` directly switch to `input()`; callers of `input(format, options)` need no change |
 | 0.30.0 | `VideoConfig` had no `rotation` / `mirrored` and `StreamInfo` had no `mirrored` | Both are fields on `VideoConfig` (for `encoder = "copy"`) and `StreamInfo.mirrored` is read back | Code that writes `VideoConfig::{ .. }` in full adds `rotation: None, mirrored: None`; code using `..video_config()` needs no change |
 | 0.30.0 | `VideoConfig` had no `keyframes` field | Added `VideoConfig.keyframes` (`Keyframes::Auto` in `video_config()`) | Programs writing `VideoConfig` in full add `keyframes: Keyframes::Auto`; those using `..video_config()` need no change |
@@ -1211,11 +1226,11 @@ export PION_PREBUILT_MIRROR=https://gh-proxy.com/
 
 On 26 December 2026 GitHub answered 35 of 46 requests from there, and this mirror 45. It is not ours and may go away, but it cannot pass off another file: the SHA-256 is compared all the same. In PowerShell the line is `$env:PION_PREBUILT_MIRROR = "https://gh-proxy.com/"`.
 
-Where neither helps, bring the archive of your system from [the release](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg-bundled-9.0.3-6) there some other way, and put it into a folder under its whole address. The one with `-full` in its name is what you get without a line, `-full-text` is `text`, and `-full-gpl` is `gpl`. With `/srv/mirror` as that folder:
+Where neither helps, bring the archive of your system from [the release](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg-bundled-9.0.3-7) there some other way, and put it into a folder under its whole address. The one with `-full` in its name is what you get without a line, `-full-text` is `text`, and `-full-gpl` is `gpl`. With `/srv/mirror` as that folder:
 
 ```sh
-mkdir -p /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6
-cp ffmpeg-linux-x86_64-full.tar.xz /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-6/
+mkdir -p /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-7
+cp ffmpeg-linux-x86_64-full.tar.xz /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-7/
 export PION_PREBUILT_MIRROR=file:///srv/mirror/
 ```
 

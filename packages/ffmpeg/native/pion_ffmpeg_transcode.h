@@ -228,6 +228,7 @@ typedef struct transcode {
     int cut_at;       // the source that breaks off, when that is the reason
     int looked;       // whether one does
     int damage;       // a decoder refused a packet, and no step has said so yet
+    lost_text_t text; // what its filters drew; the filtering thread writes it, under `lock`
     int filter_ended; // nothing comes behind the items; `status` says why
     why_t why;        // what the filtering thread knows of `status`, for the thread that calls `step`
     int32_t status;
@@ -1266,7 +1267,7 @@ static int is_like(const tc_end_t *in, const AVFrame *f) {
            (own == NULL || own->size < sizeof(in->matrix) || (in->has_matrix && memcmp(own->data, in->matrix, sizeof(in->matrix)) == 0));
 }
 
-static int give_source(tc_end_t *in, AVFrame *f) {
+static int give_source(transcode_t *t, tc_end_t *in, AVFrame *f) {
     if (in->turned) {
         av_frame_remove_side_data(f, AV_FRAME_DATA_DISPLAYMATRIX);
     }
@@ -1275,7 +1276,7 @@ static int give_source(tc_end_t *in, AVFrame *f) {
     f->pts = av_rescale_q(f->pts, f->time_base, in->like->time_base);
     *frame_ticks(f) = av_rescale_q(*frame_ticks(f), f->time_base, in->like->time_base);
     f->time_base = in->like->time_base;
-    return av_buffersrc_add_frame_flags(in->src, f, AV_BUFFERSRC_FLAG_PUSH);
+    return HEAR(&t->text, av_buffersrc_add_frame_flags(in->src, f, AV_BUFFERSRC_FLAG_PUSH));
 }
 
 static void fix_lane(tc_lane_t *l, AVFilterContext *sink) {
@@ -1334,13 +1335,17 @@ static int32_t build_graph(transcode_t *t, tc_graph_t *g) {
         const AVFilterContext *f = g->graph->filters[k];
         int source = strcmp(f->filter->name, "buffer") == 0 || strcmp(f->filter->name, "abuffer") == 0;
         g->plain &= source || f->nb_outputs == 0 || (f->filter->flags & AVFILTER_FLAG_METADATA_ONLY) != 0;
+        t->text.draws |= is_libass(f->filter->name);
+        if (strcmp(f->filter->name, "drawtext") == 0 && (st = look_up(&t->text, g->graph->filters[k])) != 0) {
+            return st;
+        }
     }
     for (i = 0; i < g->n_outs; i++) {
         fix_lane(g->outs[i], g->sinks[i]);
     }
     for (i = 0; i < g->n_ins && rc >= 0; i++) {
         tc_end_t *in = &g->ins[i];
-        rc = in->held != NULL ? give_source(in, in->held) : 0;
+        rc = in->held != NULL ? give_source(t, in, in->held) : 0;
         av_frame_free(&in->held);
         if (rc >= 0 && in->ended) {
             rc = av_buffersrc_add_frame(in->src, NULL);
@@ -1604,7 +1609,7 @@ static int32_t feed_end(transcode_t *t, tc_graph_t *g, tc_end_t *in, const AVFra
         leave_stream(t, in);
         if (g->graph != NULL) {
             int64_t end = s->end_pts == AV_NOPTS_VALUE ? AV_NOPTS_VALUE : av_rescale_q(s->end_pts, s->end_tick, in->like->time_base);
-            rc = av_buffersrc_close(in->src, end, AV_BUFFERSRC_FLAG_PUSH);
+            rc = HEAR(&t->text, av_buffersrc_close(in->src, end, AV_BUFFERSRC_FLAG_PUSH));
         } else if (!in->known) { // nothing ever came: what the container says has to do
             const AVCodecParameters *par = s->st->codecpar;
             spare->format = par->format;
@@ -1629,7 +1634,7 @@ static int32_t feed_end(transcode_t *t, tc_graph_t *g, tc_end_t *in, const AVFra
     int changed = !in->known || !is_like(in, f);
     if (changed && g->graph != NULL) { // what went in before comes out first
         int32_t st = 0;
-        while (st == 0 && !g->over && (rc = avfilter_graph_request_oldest(g->graph)) >= 0 && !g->endless) {
+        while (st == 0 && !g->over && (rc = HEAR(&t->text, avfilter_graph_request_oldest(g->graph))) >= 0 && !g->endless) {
             st = empty_sinks(t, g, spare);
         }
         if (st != 0 || g->over) {
@@ -1646,7 +1651,7 @@ static int32_t feed_end(transcode_t *t, tc_graph_t *g, tc_end_t *in, const AVFra
         in->held = f;
         return all_known(g) ? build_graph(t, g) : 0;
     }
-    rc = rc < 0 ? rc : give_source(in, f);
+    rc = rc < 0 ? rc : give_source(t, in, f);
     av_frame_free(&f);
     if (rc == AVERROR_EOF) { // a `trim` that has all it wants
         leave_stream(t, in);
@@ -1719,7 +1724,7 @@ static int32_t filter_round(transcode_t *t, AVFrame *f) {
     for (int i = 0; i < t->n_graphs; i++) {
         tc_graph_t *g = &t->graphs[i];
         while (!g->over && !g->waits && !g->endless && g->graph != NULL) {
-            int rc = WHY(avfilter_graph_request_oldest(g->graph));
+            int rc = WHY(HEAR(&t->text, avfilter_graph_request_oldest(g->graph)));
             if (rc < 0 && rc != AVERROR(EAGAIN) && rc != AVERROR_EOF) {
                 return status_of(rc);
             }
@@ -1745,7 +1750,7 @@ static int32_t filter_round(transcode_t *t, AVFrame *f) {
         return 0;
     }
     if (next->endless && next->graph != NULL && !next->waits) {
-        int rc = WHY(avfilter_graph_request_oldest(next->graph));
+        int rc = WHY(HEAR(&t->text, avfilter_graph_request_oldest(next->graph)));
         if (rc < 0 && rc != AVERROR(EAGAIN) && rc != AVERROR_EOF) {
             return status_of(rc);
         }
@@ -1770,6 +1775,7 @@ static void filter_thread(transcode_t *t) {
     }
     while (st == 1 && !tc_is_over(t)) {
         st = filter_round(t, f);
+        st = st >= 0 && t->text.none != 0 ? no_font(&t->text) : st;
     }
     av_frame_free(&f);
     pion_ffmpeg_lock(&t->lock);
@@ -2679,6 +2685,7 @@ static void transcode_free(transcode_t *t) {
     free(t->copies);
     free_files(&t->files);
     free(t->names);
+    lost_clear(&t->text);
     av_packet_free(&t->pkt);
     pion_ffmpeg_cond_free(&t->cond);
     pion_ffmpeg_lock_free(&t->lock);
@@ -3643,6 +3650,7 @@ int64_t pion_ffmpeg_transcode_open(int32_t threads) {
         return st != 0 ? st : PION_FFMPEG_E_NOMEM;
     }
     t->threads = threads;
+    t->text.lock = &t->lock;
     t->wanted = -1;
     if (!pion_ffmpeg_lock_init(&t->lock)) {
         free(t);
@@ -4046,6 +4054,26 @@ int32_t pion_ffmpeg_transcode_stop(int64_t h) {
     unpin(s);
     return 0;
 }
+
+static int64_t give_drawn(int64_t h, int64_t (*give)(const lost_text_t *l, uint8_t **out), uint8_t **out) {
+    if (out == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    pion_ffmpeg_slot_t *s = pin(h, PION_FFMPEG_SLOT_TRANSCODE);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    transcode_t *t = s->obj;
+    pion_ffmpeg_lock(&t->lock);
+    int64_t n = give(&t->text, out);
+    pion_ffmpeg_unlock(&t->lock);
+    unpin(s);
+    return n;
+}
+
+int64_t pion_ffmpeg_transcode_missing(int64_t h, uint8_t **out) { return give_drawn(h, give_lost, out); }
+int64_t pion_ffmpeg_transcode_fonts(int64_t h, uint8_t **out) { return give_drawn(h, give_used, out); }
 
 int32_t pion_ffmpeg_transcode_close(int64_t h) {
     int32_t rc = 0;

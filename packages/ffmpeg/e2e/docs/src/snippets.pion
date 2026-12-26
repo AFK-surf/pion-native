@@ -306,17 +306,21 @@ pub fn changes(font : String) -> Result[Unit, ffmpeg::FfmpegError] {
   Ok(())
 }
 
-/// Letters that a font lacks.
-pub fn missing(world : World, graph : String, video : ffmpeg::FilterInput, srt : String, fonts : String) -> Result[Unit, ffmpeg::FfmpegError] {
-  let burnt = ffmpeg::Filter::open(graph, [video], files=[srt, fonts], check_text=true)?
-  // ... all pictures through it, as in the example below
-  for m in burnt.missing_text()? {
-    match m.what {
-      Characters(text) => io_println(world, "\{m.font} has no \{text}")
-      Everything => io_println(world, "no font \{m.font}: the lines that use it are not in the film")
-      Unknown => io_println(world, "cannot tell what \{m.font} has")
+/// Subtitles that are drawn: which characters no font has, and which fonts it took.
+pub fn missing(world : World, srt : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  let graph = "subtitles=\{ffmpeg::filter_path(srt)}"
+  let t = ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [ffmpeg::output("out.mp4", filter=graph)], files=[srt])?
+  while !t.step()?.done {
+  }
+  for m in t.missing_text()? {
+    if m.what is Characters(text) {
+      io_println(world, "no font has \{text}")
     }
   }
+  for f in t.fonts()? {
+    io_println(world, "\{f.asked} was drawn with \{f.used}")
+  }
+  t.close()?
   Ok(())
 }
 

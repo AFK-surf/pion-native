@@ -1,0 +1,124 @@
+# Burns a Chinese subtitle into a film on each kind of system that GitHub has and looks at the picture, as
+# packages/ffmpeg/e2e/text says: which font is taken is another matter on each of them, and FFmpeg calls it a success when
+# there is none. The archives are the ones that packages/ffmpeg/pion.toml names. They are not built here: that takes longer
+# than a job may.
+name: ffmpeg-text
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/ffmpeg/bundled/**"
+      - "packages/ffmpeg/pion.toml"
+      - "packages/ffmpeg/e2e/text/**"
+      - ".github/workflows/ffmpeg-text.yml"
+  pull_request:
+    paths:
+      - "packages/ffmpeg/bundled/**"
+      - "packages/ffmpeg/pion.toml"
+      - "packages/ffmpeg/e2e/text/**"
+      - ".github/workflows/ffmpeg-text.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ffmpeg-text-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  PION_REV: cdb67f0a341e189b20d0e55d9bb7cae9140f30ed # as in ci.yml
+
+jobs:
+  text:
+    name: Subtitles on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 3
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, macos-26, windows-2022]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Keep line endings as they are
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch pionc
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+          self-test: version
+          toolchain-sha256: |
+            linux-x86_64 3f8474761f40df031f88d182cdbf3c877a73644ef5add49f222447f693e91382
+            darwin-arm64 a80de6df9828be23f0090190f1e401d8518688fa5ca6ce9fbb0f116d6bc88c87
+            windows-x86_64 7eab53a8c5992511702fb7fb3a1157288ce90d2109e7ecd7043fd37911777c2c
+
+      - name: Build the program
+        run: |
+          set -euo pipefail
+          [ "$RUNNER_OS" != Windows ] || export PATH="/c/msys64/ucrt64/bin:/c/msys64/mingw64/bin:$PATH"
+          mkdir app run
+          "${PIONC:-pionc}" build -o app/text packages/ffmpeg/e2e/text
+
+      # Any font that is asked for and not there has to be replaced, on a Mac without the window that offers to load it.
+      - name: With the fonts of the system
+        if: runner.os != 'Linux'
+        run: |
+          set -euo pipefail
+          cd run
+          ../app/text
+          ../app/text "STHeiti"
+
+      # The runner's image has no Chinese font, so one of 2 MB comes from Debian.
+      - name: Fetch a font
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          deb=fonts-wqy-microhei_0.2.0-beta-3.1_all.deb
+          curl -fsSL --retry 3 -o "$deb" "https://deb.debian.org/debian/pool/main/f/fonts-wqy-microhei/$deb" ||
+            curl -fsSL --retry 3 -o "$deb" https://snapshot.debian.org/file/5f6730e30eaddeb0e589c86b993e9fd1197d42d4
+          echo "239163df984eea5c9da3b551aee374936222cdbd67f1a1be3cdcf3d76143ad66  $deb" | sha256sum -c
+          dpkg-deb -x "$deb" font
+
+      - name: With fontconfig, which alone knows where the font is
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          printf '<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd"><fontconfig><dir>%s</dir><cachedir>%s</cachedir></fontconfig>\n' \
+            "$PWD/font" "$RUNNER_TEMP/fontconfig" >run/fonts.conf
+          cd run
+          export FONTCONFIG_FILE="$PWD/fonts.conf"
+          ../app/text
+          ../app/text "No Such Font"
+
+      # A system as small as they get, which has neither fontconfig nor a file that tells it anything.
+      - name: Without fontconfig, and without any font
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          small() { docker run --rm --network none -v "$PWD/app:/app:ro" -w /tmp "$@"; }
+          image="ubuntu:$(. /etc/os-release && echo "$VERSION_ID")" # the program needs the C library that it was built with
+          docker pull -q "$image"
+          small "$image" sh -c '[ ! -e /etc/fonts ] && [ ! -e /usr/share/fonts ] && ! ldconfig -p | grep fontconfig'
+          small -v "$PWD/font/usr/share/fonts:/usr/share/fonts:ro" "$image" /app/text
+          small "$image" /app/text --none
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::ffmpeg-text on $RUNNER_OS took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi

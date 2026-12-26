@@ -385,11 +385,9 @@ int32_t pion_ffmpeg_filter_command(int64_t h, const char *target, int64_t target
         return failed;
     }
     AVFilterContext *ctx = find_target(f->graph, target);
-    t_lost = f->lost;
     int32_t st = ctx == NULL                      ? PION_FFMPEG_E_COMMAND_TARGET
                  : strcmp(option, "enable") == 0 ? change_enable(ctx, value)
                                                  : change_option(f, ctx, option, value);
-    t_lost = NULL;
     release(s);
     return st;
 }

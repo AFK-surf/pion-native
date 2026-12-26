@@ -66,6 +66,7 @@ How far each target is proven:
 | Windows x86_64 | the C tests on Windows Server, encoding H.264 with Media Foundation in software: `slim` in CI, `full` in one separate run, with the example; no graphics card |
 | Linux arm64 | the C tests, those of connections included, and a program that `pionc` builds with it, on Ubuntu 24.04: `full`, `slim`, and the two of the next row |
 | `full-text`, `full-gpl` | the C tests, those of connections and Chinese drawn by `subtitles` and `drawtext` included, on Linux x86_64, macOS arm64, and macOS x86_64 under Rosetta. Linux arm64: the same, on Ubuntu 24.04. Windows x86_64, on Windows Server 2022 and 2025: the C tests without those of connections, and a program built by `pionc` that draws Chinese and encodes H.264 |
+| The system's own fonts, in the same two | two Chinese characters drawn without naming a font, and the pictures looked at. By CI: Ubuntu 26.04 with fontconfig, and a container without it; macOS 15 and 26; Windows Server 2022. By hand: Debian 12, Ubuntu 20.04 and 24.04, Fedora, macOS 27 |
 | `slim-text` | Linux x86_64: all of the tests above, and Chinese drawn by `subtitles` and `drawtext`. macOS arm64: the C tests, Chinese included. Windows x86_64: the same under wine, but for one refusal that wine words otherwise. iOS, Android, Linux arm64: built; not run, nor is `full-text` for iOS and Android |
 | AV1 encoding (`full`, `slim-av1`) | Linux x86_64, macOS arm64: the C tests with both. Windows x86_64: the same under wine. macOS x86_64: the same under Rosetta. Linux arm64: the C tests with `full`. iOS, Android: `full` built; not run |
 | VAAPI encoding | not verified on a device; copying pictures to one and back is tested with a mock libva, as before 2.21 (Debian 12, Ubuntu 24.04) and newer |
@@ -143,11 +144,16 @@ A font is never part of it:
 
 | | Where fonts come from |
 | --- | --- |
-| `subtitles`, `ass` on Windows, macOS, iOS | the system's, and the folder `fontsdir` if one is given |
-| `subtitles`, `ass` on Linux, Android | only the folder `fontsdir`, and fonts that the subtitle file brings, by the name the subtitles ask for |
+| `subtitles`, `ass` on Windows, macOS, iOS, Linux | what the subtitle file brings, the folder `fontsdir` if one is given, and the system's |
+| `subtitles`, `ass` on Android | only the first two |
 | `drawtext` everywhere | the file `fontfile`, which has to be named. Of a `.ttc` with several fonts it takes the first, which in `NotoSansCJK-Regular.ttc` is the Japanese one: for Chinese shapes name a file with that font alone |
 
-Name the font of Chinese, Japanese or Korean text yourself, on every system. An SRT file asks for Arial, which has none of these characters. On Linux and Android nothing stands in for a font that is not there, and macOS (seen on 27) offers one in its place that FreeType cannot open. The whole text is then missing from the picture, Latin letters too. A font that is there but lacks the characters shows boxes in their place. Neither is an error to FFmpeg, so open the filter with `check_text=true` and ask `missing_text` after the last picture: it names the font and the characters, or says that there was no font. `force_style` names the font. On macOS it can be one of the system's, `Heiti SC` or `Hiragino Sans GB`, and needs no `fontsdir` then. The styles of an ASS script name their own, and `force_style` replaces those too:
+An SRT file asks for Arial, an ASS script for what its styles name. Where that font is not there, cannot be drawn or lacks characters, another one that has them stands in:
+
+- **Windows** (DirectWrite) and **macOS, iOS** (Core Text) have fonts for nearly every script and say which one to take, but a container of Windows Server Core has Lucida Console alone. For Chinese newer systems of Apple name PingFang, whose outlines nobody else can draw (boxes, on macOS 15, 26 and 27), so the next one in their list is taken. A font that Apple only offers for download is not fetched: that opens a window, and the program waits until somebody clicks.
+- **Linux** has the fonts that are installed. The system's fontconfig says which one to take; it is opened when a program first draws a text, so a program starts without it too. Where there is none, or no configuration for it, as in slim containers, the package looks itself: in `~/.local/share/fonts`, `~/.fonts`, `/usr/local/share/fonts` and `/usr/share/fonts`. One package has Latin, Chinese, Japanese and Korean: `fonts-noto-cjk` on Debian and Ubuntu, `google-noto-sans-cjk-vf-fonts` on Fedora. Where fontconfig finds no folder to keep its list of the fonts in (a container whose user has no home), it writes `Fontconfig error: No writable cache directories` to stderr and goes through all of them anew in every program: that takes longer, and the text is drawn all the same.
+
+Without any font for a text the filter fails with `NO_FONT`, which FFmpeg itself does not: it leaves the text out. Characters that no font has are no error, `missing_text` names them, and `fonts` says which fonts were taken ([more](../README.md#fonts-of-drawn-subtitles)). To have the same pictures on every machine, bring the font and name it. The styles of an ASS script name their own, and `force_style` replaces those too:
 
 ```pion
 let fonts = "/opt/app/fonts" // with NotoSansCJK-Regular.ttc in it, for example
@@ -172,7 +178,7 @@ What they add, in KB (1024 bytes):
 
 The builds without `-text` are as before.
 
-The table was made with 0.12. What `slim` got since (subtitles that are pictures, closed captions, raw streams, DASH, segments) adds 147 KB to the six libraries on macOS arm64, 156 on Windows and 164 on Linux.
+The table was made with 0.12. What `slim` got since (subtitles that are pictures, closed captions, raw streams, DASH, segments) adds 147 KB to the six libraries on macOS arm64, 156 on Windows and 164 on Linux. Finding the fonts of the system adds 12 KB more to the builds with text on Linux, and less than 1 on macOS and Windows.
 
 | Library | Version | Licence |
 | --- | --- | --- |
@@ -181,6 +187,7 @@ The table was made with 0.12. What `slim` got since (subtitles that are pictures
 | HarfBuzz | 15.2.0 | "Old MIT" |
 | FriBidi | 1.0.18 | LGPL 2.1 or later |
 | libunibreak | 8.0.1 | zlib |
+| fontconfig, on Linux | 2.15.0 | its own, like MIT. Only its headers are used: the library is the system's |
 
 FFmpeg's configure counts none of them as GPL or nonfree, nor asks for LGPL 3 because of one. FriBidi asks for the same as FFmpeg does, and since it lies in `avfilter`, which the user can replace, the same steps satisfy it. The others ask only that their notices go along: they are in `licenses/`, with those of single files that have their own.
 
@@ -196,11 +203,11 @@ What it has more than `full-text`, in KB (1024 bytes):
 
 | | `full-text` | `full-gpl` | More | The packed archive |
 | --- | ---: | ---: | ---: | ---: |
-| Linux x86_64 | 37,642 | 52,986 | +15,344 (+41%) | +2,008 |
-| Linux arm64 | 30,270 | 38,324 | +8,054 (+27%) | +2,142 |
-| macOS arm64 | 30,413 | 38,305 | +7,892 (+26%) | +1,528 |
-| macOS x86_64 | 39,898 | 54,507 | +14,609 (+37%) | +1,851 |
-| Windows x86_64 | 37,209 | 52,839 | +15,630 (+42%) | +3,228 |
+| Linux x86_64 | 37,655 | 52,998 | +15,343 (+41%) | +2,007 |
+| Linux arm64 | 30,282 | 38,344 | +8,062 (+27%) | +2,145 |
+| macOS arm64 | 30,413 | 38,306 | +7,893 (+26%) | +1,529 |
+| macOS x86_64 | 39,898 | 54,512 | +14,614 (+37%) | +1,849 |
+| Windows x86_64 | 37,210 | 52,840 | +15,630 (+42%) | +3,227 |
 
 | Library | Version | Licence |
 | --- | --- | --- |

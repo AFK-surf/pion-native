@@ -18,6 +18,7 @@ HEX64 = re.compile("[0-9a-f]{64}")
 
 CI_LINUX_EXCLUDED_WORKFLOWS = frozenset({
     ".github/workflows/ffmpeg-oldest.yml",
+    ".github/workflows/ffmpeg-text.yml",
     ".github/workflows/whisper.yml",
     ".github/workflows/tag.yml",
 })

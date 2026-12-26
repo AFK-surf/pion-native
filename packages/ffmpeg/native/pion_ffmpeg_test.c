@@ -1208,6 +1208,7 @@ void pion_ffmpeg_test_device_fails(int picture, int packet, int64_t kept_bytes);
 int pion_ffmpeg_test_has_device(int64_t h);
 void pion_ffmpeg_test_uncut(int on);
 void pion_ffmpeg_test_told(int64_t h, const char *option, int64_t told[4]);
+void pion_ffmpeg_test_take_log(int on);
 
 // What a reader gives: the time of everything, and of a picture what is on it and how bright it is (16 = one step).
 enum { MOST = 400 };
@@ -8425,9 +8426,9 @@ static void write_font(const char *path, int format, int in_collection) {
         default:
             PUT16(&t, 0, 4, 6 + 4 * 12);
             for (int id = 1; id <= 6; id += id == 2 ? 2 : id == 4 ? 2 : 1) {
-                PUT16(&t, 3, 1, 0x409, id, id == 2 ? 14 : 18, id == 2 ? 18 : 0);
+                PUT16(&t, 3, 1, 0x409, id, id == 2 ? 14 : id == 6 ? 16 : 18, id == 2 ? 18 : id == 6 ? 32 : 0);
             }
-            for (const char *p = "Pion TestRegular"; *p != 0; p++) {
+            for (const char *p = "Pion TestRegularPionTest"; *p != 0; p++) {
                 put_be(&t, 2, (uint8_t)*p);
             }
         }
@@ -8503,6 +8504,7 @@ static void expect_said(const char *what, const char *got, const char *want) {
 #define PRIVATE2 "\xEE\x80\x91"     // U+E011, only with format 13
 #define SMILE    "\xF0\x9F\x98\x80" // U+1F600, only with format 12
 #define NOWHERE  "\xF4\x8A\xAF\x8D" // U+10ABCD, in no font at all
+#define NOWHERE2 "\xF4\x8A\xAF\x8E"
 
 static void test_missing_drawtext(const char *fonts) {
     static const struct {
@@ -8589,7 +8591,9 @@ static void test_missing_subtitles(const char *fonts) {
             expect_said(TEXTS[i].text, said, "");
             printf("another font stands in for %s\n", TEXTS[i].font);
         } else {
-            expect_said(TEXTS[i].text, said, TEXTS[i].lacks);
+            char other[64]; // our libass takes the font of `fontsdir` then, which has no such letter
+            snprintf(other, sizeof(other), "%s|c%.1s;", TEXTS[i].font, TEXTS[i].text);
+            expect_said(TEXTS[i].text, said, i >= 4 && strcmp(said, other) == 0 ? other : TEXTS[i].lacks);
             CHECK(i == 0 || i == 1 ? light > 1000 : light == 0);
         }
     }
@@ -8736,29 +8740,37 @@ static void test_missing_damaged(const char *fonts) {
     }
 }
 
-// The program puts a log callback of its own in the place of the bridge's: what libass says is not heard any more.
+// The program puts a log callback of its own in the place of the bridge's, once the graph is open and between two pictures:
+// what libass says while it draws is heard all the same. In the middle of a picture: `test_fonts_taken`.
 static void test_missing_unheard(const char *fonts) {
     static const int64_t cfg[] = {1, 1, 2, PION_FFMPEG_CHECK_TEXT, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, 0};
-    char script[512], names[4096], quoted_script[1024];
+    static const char LACKS[] = "Pion Test\0c" NOWHERE NOWHERE2;
+    static uint8_t rgba[W * H * 4];
+    char script[512], font[1024], names[4096], quoted_script[1024];
+    int64_t info[9];
     uint8_t *out = NULL;
+    snprintf(font, sizeof(font), "%s/read.ttf", fonts);
+    write_font(font, 12, 0);
     FILE *file = fopen(at(script, "unheard.srt"), "wb");
-    CHECK(file != NULL && fputs("1\n00:00:00,000 --> 00:00:01,000\nA\n", file) >= 0 && fclose(file) == 0);
+    CHECK(file != NULL && fputs("1\n00:00:00,000 --> 00:00:01,000\nA" NOWHERE "\n\n2\n00:00:01,000 --> 00:00:02,000\nA" NOWHERE2 "\n", file) >= 0);
+    CHECK(fclose(file) == 0);
     snprintf(quoted_script, sizeof(quoted_script), "%s", quoted(script));
-    int len = snprintf(names, sizeof(names), "subtitles=%s:fontsdir=%s%cin%c%s%c%s", quoted_script, quoted(fonts), 0, 0, script, 0, fonts) + 1;
-    for (int round = 0; round < 3; round++) { // the next one to open is heard again
-        int64_t f = pion_ffmpeg_filter_open(names, len, cfg);
-        CHECK(f > 0);
-        EQ(pion_ffmpeg_filter_missing(f, &out), 0);
+    int len = snprintf(names, sizeof(names), "subtitles=%s:fontsdir=%s:force_style='FontName=Pion Test'%cin%c%s%c%s", quoted_script, quoted(fonts),
+                       0, 0, script, 0, fonts) + 1;
+    int64_t f = pion_ffmpeg_filter_open(names, len, cfg);
+    CHECK(f > 0);
+    for (int i = 0; i < 2; i++) {
+        av_log_set_callback(av_log_default_callback);
+        EQ(pion_ffmpeg_filter_video(f, 0, rgba, sizeof(rgba), W, H, i * 1000000), 1);
+        EQ(pion_ffmpeg_filter_next(f, &out, info), sizeof(rgba));
         pion_ffmpeg_free(out);
-        if (round < 2) { // the last one leaves the bridge's in place, which later tests need (`test_why`)
-            av_log_set_callback(av_log_default_callback);
-            EQ(pion_ffmpeg_filter_missing(f, &out), 3);
-            CHECK(memcmp(out, "\0u", 3) == 0);
-            pion_ffmpeg_free(out);
-        }
-        EQ(pion_ffmpeg_filter_close(f), 0);
+        int64_t known = (int64_t)sizeof(LACKS) - (i == 0 ? (int)strlen(NOWHERE2) : 0);
+        EQ(pion_ffmpeg_filter_missing(f, &out), known);
+        CHECK(memcmp(out, LACKS, (size_t)known - 1) == 0);
+        pion_ffmpeg_free(out);
     }
-    CHECK(unlink(script) == 0);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+    CHECK(unlink(script) == 0 && unlink(font) == 0);
 }
 
 // A program that asks which characters are missing hears of them just when the picture lacks them.
@@ -8929,6 +8941,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_imm_test.h"
 #include "pion_ffmpeg_list_test.h"
 #include "pion_ffmpeg_keyframes_test.h"
+#include "pion_ffmpeg_fonts_test.h"
 
 static void test_encoders(void) {
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
@@ -9745,6 +9758,7 @@ static const test_t TESTS[] = {
     {test_list_caps, "list capabilities", 0},
     {test_keyframes, "forced keyframes", 0},
     {test_display_matrix, "display matrix", 0},
+    {test_fonts, "fonts", 0},
 };
 
 // `pion_ffmpeg_test` runs all tests. Several `pion_ffmpeg_test <empty directory>` side by side run each of them once.

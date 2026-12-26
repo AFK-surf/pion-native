@@ -152,6 +152,42 @@ test "subtitles that come along" {
   clean(dir, ["a.mkv", "b.mkv", "c.mp4"])
 }
 
+test "which fonts a transcoder took, and what none of them has" {
+  let dir = tmp_dir()
+  let from = dir + "/a.mkv"
+  make_whole(from)
+  let config = WriterConfig::{ ..writer_config(), video: whole_video() }
+  let t = ok_or_panic(Transcoder::open([clip(from)], [output(dir + "/b.mkv", filter="hflip", config=config)]), "open")
+  let _ = ok_or_panic(all_steps(t), "all steps")
+  expect(ok_or_panic(t.fonts(), "fonts").length() == 0, "no text, no font")
+  expect(ok_or_panic(t.missing_text(), "missing_text").length() == 0, "no text at all")
+  ok_or_panic(t.close(), "close")
+  expect_err(t.fonts(), FfmpegError::BadHandle, "closed")
+  expect_err(t.missing_text(), FfmpegError::BadHandle, "closed")
+  // U+10ABCD belongs to nobody, so no font has it; where there is no font at all the film is an error, not one without text.
+  let script = dir + "/s.srt"
+  let to = dir + "/c.mkv"
+  write_text(script, "1\n00:00:00,000 --> 00:00:01,000\nPion \u{10ABCD}\n")
+  let filter = "subtitles=\{script}:force_style='FontName=No Such Font'"
+  match Transcoder::open([clip(from)], [output(to, filter=filter, config=config)], files=[script]) {
+    Ok(t) => {
+      match all_steps(t) {
+        Ok(_) => {
+          let fonts = ok_or_panic(t.fonts(), "fonts")
+          expect(fonts.length() > 0 && fonts[0].asked == "No Such Font" && fonts[0].used != "No Such Font", "the font that stands in")
+          let missing = ok_or_panic(t.missing_text(), "missing_text")
+          expect(missing.length() == 1 && missing[0].font == "No Such Font", "\{missing.length()} fonts")
+          expect(missing[0].what is Characters(text) && text == "\u{10ABCD}", "the one character")
+        }
+        Err(e) => expect(e == FfmpegError::Other(NO_FONT), e.message())
+      }
+      ok_or_panic(t.close(), "close")
+    }
+    Err(e) => expect(e == FfmpegError::NoFilter, e.message())
+  }
+  clean(dir, ["a.mkv", "b.mkv", "c.mkv", "s.srt"])
+}
+
 test "two passes" {
   let dir = tmp_dir()
   let from = dir + "/a.mkv"

@@ -22,6 +22,14 @@ synchronous=FULL`).
 it to a `GroupHost` instead, such as a folder of `seep_fs_host`. The node then hands the host every
 storage effect of the engine and feeds the host's events back.
 
+Each change of such a group is one row of `versions`. After 64 rows, or twice as many as the last
+snapshot has if that is more, the node replaces them by a snapshot of the state in one transaction, so
+neither the file nor the time of a restart grows with the number of changes made. `compact_group` does
+the same at any time. A row that cannot be replayed makes `add_group` fail instead of being skipped.
+
+The store has a schema version. `NodeStore::open` refuses a database of another version, also one that
+an earlier release wrote without a version, and leaves it as it is.
+
 Every chunk is hashed before it is sent. If it does not match, the node drops it, tells the engine
 that it is missing and fetches it again from another peer. A peer never gets the damaged bytes.
 

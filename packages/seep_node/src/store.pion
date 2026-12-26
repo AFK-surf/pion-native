@@ -57,74 +57,106 @@ pub struct NodeStore {
   priv db : sqlite::Db
 }
 
+///| Raise this with every change of a table. A database of any other version is refused, never converted.
+let node_store_schema_version : Int64 = 1L
+
+let node_store_schema : String =
+"CREATE TABLE IF NOT EXISTS versions (" +
+"  group_id BLOB NOT NULL," +
+"  seq INTEGER NOT NULL," +
+"  batch BLOB NOT NULL," +
+"  PRIMARY KEY (group_id, seq)" +
+"); " +
+"CREATE TABLE IF NOT EXISTS ctx (" +
+"  group_id BLOB PRIMARY KEY," +
+"  dot_context BLOB NOT NULL," +
+"  roster BLOB NOT NULL" +
+"); " +
+"CREATE TABLE IF NOT EXISTS blobs (" +
+"  group_id BLOB NOT NULL," +
+"  digest BLOB NOT NULL," +
+"  total_bytes INTEGER NOT NULL DEFAULT 0," +
+"  chunking INTEGER NOT NULL DEFAULT 0," +
+"  chunk_count INTEGER NOT NULL DEFAULT 0," +
+"  refcount INTEGER NOT NULL DEFAULT 0," +
+"  bitfield BLOB NOT NULL," +
+"  manifest BLOB NOT NULL," +
+"  PRIMARY KEY (group_id, digest)" +
+"); " +
+"CREATE TABLE IF NOT EXISTS manifest_pages (" +
+"  group_id BLOB NOT NULL," +
+"  digest BLOB NOT NULL," +
+"  page_index INTEGER NOT NULL," +
+"  data BLOB NOT NULL," +
+"  PRIMARY KEY (group_id, digest, page_index)" +
+"); " +
+"CREATE TABLE IF NOT EXISTS stages (" +
+"  group_id BLOB NOT NULL," +
+"  digest BLOB NOT NULL," +
+"  chunk_index INTEGER NOT NULL," +
+"  committed INTEGER NOT NULL DEFAULT 0," +
+"  data BLOB NOT NULL," +
+"  PRIMARY KEY (group_id, digest, chunk_index)" +
+");"
+
+///| Refuse a database this package did not write before anything in it changes. Returns whether it is empty.
+fn NodeStore::check_version(self : NodeStore) -> Result[Bool, NodeError] {
+  let version = sq(self.db.pragma_int("user_version"))?
+  if version == node_store_schema_version { return Ok(false) }
+  if version == 0L && self.count("SELECT count(*) FROM sqlite_master;", sqlite::Params::new())? == 0L { return Ok(true) }
+  Err(NodeError::Invalid(
+    "the store has schema version " + version.to_string() + ", but only version " +
+    node_store_schema_version.to_string() + " is supported"
+  ))
+}
+
+///| The integer that a query for one value returns.
+fn NodeStore::count(self : NodeStore, sql : String, params : sqlite::Params) -> Result[Int64, NodeError] {
+  let stmt = sq(self.db.prepare(sql))?
+  let rows = stmt.query_all_binary(params=params)
+  let _ = stmt.finalize()
+  match sq(rows)?.int64(0, 0) {
+    Some(value) => Ok(value)
+    None => Err(NodeError::Sqlite("the query returned no integer"))
+  }
+}
+
 fn NodeStore::init_schema(self : NodeStore) -> Result[Unit, NodeError] {
-  sq(self.db.exec("PRAGMA journal_mode=WAL;"))?
-  sq(self.db.exec("PRAGMA synchronous=FULL;"))?
-  sq(self.db.exec("PRAGMA foreign_keys=ON;"))?
-  sq(self.db.exec(
-    "CREATE TABLE IF NOT EXISTS versions (" +
-    "  group_id BLOB NOT NULL," +
-    "  seq INTEGER NOT NULL," +
-    "  batch BLOB NOT NULL," +
-    "  PRIMARY KEY (group_id, seq)" +
-    ");"
-  ))?
-  sq(self.db.exec(
-    "CREATE TABLE IF NOT EXISTS ctx (" +
-    "  group_id BLOB PRIMARY KEY," +
-    "  dot_context BLOB NOT NULL," +
-    "  roster BLOB NOT NULL" +
-    ");"
-  ))?
-  sq(self.db.exec(
-    "CREATE TABLE IF NOT EXISTS blobs (" +
-    "  group_id BLOB NOT NULL," +
-    "  digest BLOB NOT NULL," +
-    "  total_bytes INTEGER NOT NULL DEFAULT 0," +
-    "  chunking INTEGER NOT NULL DEFAULT 0," +
-    "  chunk_count INTEGER NOT NULL DEFAULT 0," +
-    "  refcount INTEGER NOT NULL DEFAULT 0," +
-    "  bitfield BLOB NOT NULL," +
-    "  manifest BLOB NOT NULL," +
-    "  PRIMARY KEY (group_id, digest)" +
-    ");"
-  ))?
-  sq(self.db.exec(
-    "CREATE TABLE IF NOT EXISTS manifest_pages (" +
-    "  group_id BLOB NOT NULL," +
-    "  digest BLOB NOT NULL," +
-    "  page_index INTEGER NOT NULL," +
-    "  data BLOB NOT NULL," +
-    "  PRIMARY KEY (group_id, digest, page_index)" +
-    ");"
-  ))?
-  sq(self.db.exec(
-    "CREATE TABLE IF NOT EXISTS stages (" +
-    "  group_id BLOB NOT NULL," +
-    "  digest BLOB NOT NULL," +
-    "  chunk_index INTEGER NOT NULL," +
-    "  committed INTEGER NOT NULL DEFAULT 0," +
-    "  data BLOB NOT NULL," +
-    "  PRIMARY KEY (group_id, digest, chunk_index)" +
-    ");"
-  ))?
-  Ok(())
+  let _ = self.check_version()?
+  sq(self.db.exec_all("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"))?
+  if sq(self.db.pragma_int("synchronous"))? != 2L {
+    return Err(NodeError::Sqlite("synchronous=FULL was refused"))
+  }
+  // Looked at again under the write lock, since another process may have made the tables meanwhile.
+  self.db.transaction_err(fn(db) -> Result[Unit, NodeError] {
+    if self.check_version()? {
+      sq(db.exec_all(node_store_schema + " PRAGMA user_version=" + node_store_schema_version.to_string() + ";"))?
+    }
+    Ok(())
+  }, sq_err)
+}
+
+///| Wrap an open connection, which is closed again if it cannot be used.
+fn NodeStore::from_db(db : sqlite::Db) -> Result[NodeStore, NodeError] {
+  let store = NodeStore::{ db }
+  match store.init_schema() {
+    Ok(_) => Ok(store)
+    Err(e) => {
+      let _ = db.close()
+      Err(e)
+    }
+  }
 }
 
 ///| Open a durable file-backed SQLite store at `path` with `WAL + synchronous=FULL`.
+///| A database of another schema version is refused and left as it is.
 pub fn NodeStore::open(path : String) -> Result[NodeStore, NodeError] {
-  let db = sq(sqlite::Db::open(path))?
-  let store = NodeStore::{ db }
-  store.init_schema()?
-  Ok(store)
+  NodeStore::from_db(sq(sqlite::Db::open(path))?)
 }
 
 ///| Open an in-memory SQLite store (useful for ephemeral or unit tests).
 pub fn NodeStore::open_in_memory() -> Result[NodeStore, NodeError] {
-  let db = sq(sqlite::Db::open_in_memory())?
-  let store = NodeStore::{ db }
-  store.init_schema()?
-  Ok(store)
+  NodeStore::from_db(sq(sqlite::Db::open_in_memory())?)
 }
 
 ///| Close the underlying SQLite connection.
@@ -286,6 +318,7 @@ pub fn NodeStore::load_roster(self : NodeStore, domain : seep::AppDomain, group_
 }
 
 ///| Replay all persisted `versions` rows for `group_id` into a fresh `dstate_sync::SyncStore`.
+///| A row that cannot be decoded or applied is an error, since the state would lack what it says.
 pub fn NodeStore::load_sync_store(self : NodeStore, group_id : Bytes) -> Result[dstate_sync::SyncStore, NodeError] {
   let sync_store = dstate_sync::SyncStore::new()
   let stmt = sq(self.db.prepare("SELECT batch FROM versions WHERE group_id = ? ORDER BY seq ASC;"))?
@@ -293,7 +326,13 @@ pub fn NodeStore::load_sync_store(self : NodeStore, group_id : Bytes) -> Result[
   while sq(stmt.step())? is sqlite::StepResult::Row {
     let raw = sq(stmt.column_blob(0))?
     match seep::decode_delta_batch(raw) {
-      Ok(batch) => { let _ = sync_store.apply_batch(batch) }
+      Ok(batch) => match sync_store.apply_batch_checked(batch) {
+        Ok(_) => ()
+        Err(e) => {
+          let _ = stmt.finalize()
+          return Err(NodeError::Invalid("corrupt persisted delta batch: " + e.to_string()))
+        }
+      }
       Err(e) => {
         let _ = stmt.finalize()
         return Err(NodeError::Seep(e))
@@ -404,6 +443,104 @@ pub fn NodeStore::persist_delta(
     Ok(())
   }, sq_err)?
   Ok(DeltaCommitResult::{ newly_wanted, newly_forgotten })
+}
+
+///| How many rows of `versions` a restart has to replay for `group_id`.
+pub fn NodeStore::version_row_count(self : NodeStore, group_id : Bytes) -> Result[Int64, NodeError] {
+  self.count("SELECT count(*) FROM versions WHERE group_id = ?;", sqlite::Params::new().push_blob(group_id.as_view()))
+}
+
+///| About how many bytes one row of a snapshot holds. A single record may be larger.
+let snapshot_row_bytes : Int = 65536
+
+///| About how many bytes a value takes in a row, never less than it does.
+fn value_bytes(value : dstate_sync::CellValue) -> Int {
+  match value {
+    Str(text) => text.to_bytes().length() + 8
+    Bytes(data) => data.length() + 8
+    AnnotatedBlob(_, meta) => meta.length() + 144
+    _ => 144
+  }
+}
+
+///| Split the state of `store` into batches that rebuild it when they are applied in order: first all live
+///| births and cells, each birth before its cells, then the dots that are observed but not live. The live
+///| dots are in no context: a batch that covered one without carrying it would delete it.
+fn snapshot_batches(store : dstate_sync::SyncStore) -> Array[dstate_sync::DeltaBatch] {
+  let batches : Array[dstate_sync::DeltaBatch] = []
+  let mut batch = dstate_sync::DeltaBatch::empty()
+  let mut size = 0
+  let make_room = fn(bytes : Int) {
+    if size > 0 && size + bytes > snapshot_row_bytes {
+      batches.push(batch)
+      batch = dstate_sync::DeltaBatch::empty()
+      size = 0
+    }
+    size = size + bytes
+  }
+  for key in store.sorted_entity_keys() {
+    let key_bytes = key.to_bytes().length()
+    for birth in store.all_births(key) {
+      make_room(key_bytes + 48)
+      batch.entities.push((key, dstate_sync::EntityLifecycle::live(birth)))
+    }
+    for cell in store.all_cells(key) {
+      make_room(key_bytes + cell.field_key.to_bytes().length() + 80 + value_bytes(cell.value))
+      batch.cells.push(cell)
+    }
+  }
+  // Against its own context a store has nothing to send but its retired dots.
+  let retired = dstate_sync::extract_delta_ctx(store, store.causal_context()).ctx
+  for range in retired.ranges() {
+    let (actor, first, last) = range
+    make_room(32)
+    let _ = batch.ctx.insert_range(actor, first, last)
+  }
+  if size > 0 { batches.push(batch) }
+  batches
+}
+
+///| Replace the rows of `versions` for `group_id` by a snapshot of `store`, which has to hold everything
+///| that was persisted for the group. All of it happens in one transaction, and only after the snapshot
+///| was found to rebuild `store`. Returns the number of rows written.
+pub fn NodeStore::compact_group(self : NodeStore, group_id : Bytes, store : dstate_sync::SyncStore) -> Result[Int, NodeError] {
+  let rows : Array[Bytes] = []
+  let rebuilt = dstate_sync::SyncStore::new()
+  for batch in snapshot_batches(store) {
+    let row = match seep::encode_delta_batch(batch) {
+      Ok(bytes) => bytes
+      Err(e) => return Err(NodeError::Seep(e))
+    }
+    let read = match seep::decode_delta_batch(row) {
+      Ok(decoded) => decoded
+      Err(e) => return Err(NodeError::Seep(e))
+    }
+    if rebuilt.apply_batch_checked(read) is Err(e) {
+      return Err(NodeError::Invalid("the snapshot cannot be applied: " + e.to_string()))
+    }
+    rows.push(row)
+  }
+  let context = store.causal_context()
+  if !rebuilt.has_causal_context(context) || rebuilt.live_state_digest() != store.live_state_digest() {
+    return Err(NodeError::Invalid("the snapshot does not rebuild the state"))
+  }
+  self.db.transaction_err(fn(db) -> Result[Unit, NodeError] {
+    let run = fn(sql : String, params : sqlite::Params) -> Result[Unit, NodeError] {
+      let stmt = sq(db.prepare(sql))?
+      let done = stmt.execute(params=params)
+      let _ = stmt.finalize()
+      let _ = sq(done)?
+      Ok(())
+    }
+    run("DELETE FROM versions WHERE group_id = ?;", sqlite::Params::new().push_blob(group_id.as_view()))?
+    for i in 0..<rows.length() {
+      run("INSERT INTO versions (group_id, seq, batch) VALUES (?, ?, ?);",
+        sqlite::Params::new().push_blob(group_id.as_view()).push_int(i + 1).push_blob(rows[i].as_view()))?
+    }
+    run("UPDATE ctx SET dot_context = ? WHERE group_id = ?;",
+      sqlite::Params::new().push_blob(context.encode_binary().as_view()).push_blob(group_id.as_view()))
+  }, sq_err)?
+  Ok(rows.length())
 }
 
 ///| Save a blob's manifest and its packed pages in `blobs` and `manifest_pages`.

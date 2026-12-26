@@ -12,7 +12,7 @@
 #
 # `C_SUITE_PASSED=<dir>` (CI) skips a package whose whole C suite already passed on the same inputs (sources, this
 # script without what belongs to other packages, the Windows build, and the compilers it uses), for at most 14 days.
-# `pionc test` and `aio/e2e/threads` are never skipped.
+# `pionc check`, `pionc test` and `aio/e2e/threads` are never skipped.
 #
 # What belongs to a package `x`: the lines from `# {{{ x` to `# }}}`, and case arms of one line, `x) ... ;;`. They may
 # only set and use what is `x`'s own, since a change there reruns `x` alone. Everything else is shared: a change there
@@ -341,6 +341,12 @@ aio_pion_build() {
   pionc build -o "$DIR/aio-e2e.exe" packages/aio/e2e/threads
 }
 
+# The packages of Seep use what differs on Windows of `udp`, `fs_ops`, `netwatch` and `sqlite`. A check compiles no C.
+seep_check() {
+  pionc check --json --package seep_p2p --package seep_node --package seep_fs_host --package seep_blind_host \
+    --package seep_runtime .
+}
+
 short_needed=0
 last_needed=0
 # {{{ gpu
@@ -351,6 +357,7 @@ if has gpu; then
 fi
 # }}}
 start aio-pion-build aio_pion_build
+start seep-check seep_check
 # {{{ aio
 if has aio; then
   last_needed=1

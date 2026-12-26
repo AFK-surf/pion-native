@@ -17,6 +17,31 @@ fn manifest_of(data : Bytes) -> dstate_sync::PackedBlobManifest {
   must(sync_result(dstate_sync::PackedBlobManifest::from_bytes(data)))
 }
 
+///| Make the locations of all chunks anew from the manifests.
+fn Index::rebuild_locations(self : Index) -> Result[Unit, String] {
+  self.transaction(fn() {
+    // What forgotten blobs left would come back, and `sweep_step` never removes the same rows twice.
+    self.exec("DELETE FROM manifest_pages WHERE blob IN (SELECT blob FROM orphans)", params())?
+    self.exec("DELETE FROM orphans", params())?
+    self.exec("DELETE FROM chunk_locations", params())?
+    let mut after = (0L, -1L)
+    while true {
+      let (blob, page) = after
+      let rows = self.query("SELECT blob,page,data FROM manifest_pages WHERE (blob,page)>(?,?) ORDER BY blob,page LIMIT 16",
+        params().push_int64(blob).push_int64(page))?
+      if rows.rows() == 0 { return Ok(()) }
+      for r in 0..<rows.rows() {
+        guard rows.int64(r, 0) is Some(id) && rows.int64(r, 1) is Some(number) && rows.bytes(r, 2) is Some(data) else {
+          return Err("invalid manifest page")
+        }
+        self.add_locations(id, number.to_int() * dstate_sync::manifest_page_max_entries, data)?
+        after = (id, number)
+      }
+    }
+    Ok(())
+  })
+}
+
 ///| What the table should hold for the manifests that are there.
 fn expect_locations(index : Index) -> Unit {
   let kept = locations(index)
@@ -166,25 +191,6 @@ test "a deleted file leaves no location once the folder was scanned" {
     }
   }
   net.close()
-}
-
-test "an index of the version before gets its locations, or stays as it was" {
-  let dir = scratch_dir()
-  let path = dir + "/index.db"
-  let old = must(Index::open(path, fn() { true }))
-  let manifest = manifest_of(film(640))
-  must(old.transaction(fn() { let _ = old.save_manifest(manifest)?; Ok(()) }))
-  let expected = locations(old)
-  must(sql_result(old.stmts.close()))
-  must(sql_result(old.db.exec_all("DROP TABLE chunk_locations; DROP TABLE orphans; ALTER TABLE blobs DROP COLUMN sealed_ns; " +
-    "ALTER TABLE trash DROP COLUMN fresh; PRAGMA user_version=2;")))
-  must(sql_result(old.db.close()))
-  check(Index::open(path, fn() { false }) is Err(_), "an update that was not committed passed for one")
-  let index = must(Index::open(path, fn() { true }))
-  check(locations(index) == expected && expected.length() == manifest.chunk_count(), "the locations are not complete")
-  check(must(index.manifest(manifest.digest)) == Some(manifest), "the manifest changed")
-  must(index.close())
-  must(fs_result(fs_ops::remove(dir, true)))
 }
 
 test "names are filed by the old rule until the new one is committed" {

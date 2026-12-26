@@ -107,6 +107,9 @@ struct GroupState {
   mut want_issued : Int
   mut forget_issued : Int
   mut last_fault : String
+  ///| Rows of `versions` for this group, and how many of them there may be until they are compacted.
+  mut uncompacted_batches : Int
+  mut compact_at : Int
 }
 
 struct PeerRecord {
@@ -304,7 +307,9 @@ pub fn SeepNode::add_group(self : SeepNode, cfg : GroupConfig, now_us : Int64) -
   }
   let roster = self.saved_roster(cfg, group_id)?
   let sync_store = self.store.load_sync_store(group_id)?
+  let persisted = self.store.version_row_count(group_id)?
   let gs = self.start_group(cfg, group_id, roster, sync_store, None)?
+  gs.uncompacted_batches = persisted.to_int()
 
   // Register any previously persisted blob manifests (incomplete bitfield does NOT imply want).
   let now_ms = now_us / 1000L
@@ -376,6 +381,8 @@ fn SeepNode::start_group(
     want_issued: 0,
     forget_issued: 0,
     last_fault: "",
+    uncompacted_batches: 0,
+    compact_at: compact_after_batches,
   }
   self.groups.set(group_hex, gs)
 
@@ -1169,6 +1176,47 @@ fn GroupState::count_host_effect(self : GroupState, effect : seep::SeepEffect) -
   }
 }
 
+///| A group is compacted once it has this many rows, or twice those of its last snapshot if that is more.
+///| So a restart replays a number of rows that depends on the state and not on the writes before it, and
+///| a large state is not written anew too often.
+let compact_after_batches : Int = 64
+
+///| Persist one delta and bring `gs.sync_store` up to it. A delta that does not apply is never written,
+///| since no later start could replay it.
+fn SeepNode::persist_group_delta(
+  self : SeepNode,
+  gs : GroupState,
+  batch : dstate_sync::DeltaBatch,
+  added_refs : Array[dstate_sync::BlobRef],
+  removed_refs : Array[dstate_sync::BlobRef],
+) -> Result[DeltaCommitResult, NodeError] {
+  let prepared = match gs.sync_store.prepare_batch_checked(batch) {
+    Ok(p) => p
+    Err(e) => return Err(NodeError::Invalid("the delta does not apply: " + e.to_string()))
+  }
+  let commit = self.store.persist_delta(gs.group_id, batch, added_refs, removed_refs)?
+  gs.uncompacted_batches = gs.uncompacted_batches + 1
+  if gs.sync_store.commit_prepared(prepared) is Err(e) {
+    // The rows hold more than `sync_store` now, so they must not be replaced by a snapshot of it.
+    gs.compact_at = 2147483647
+    gs.last_fault = "the persisted delta was not applied: " + e.to_string()
+  }
+  if gs.uncompacted_batches >= gs.compact_at {
+    match self.store.compact_group(gs.group_id, gs.sync_store) {
+      Ok(rows) => {
+        gs.uncompacted_batches = rows
+        gs.compact_at = if rows * 2 > compact_after_batches { rows * 2 } else { compact_after_batches }
+      }
+      Err(e) => {
+        // Every row is still there. Later writes try again, but not each of them.
+        gs.compact_at = gs.uncompacted_batches + compact_after_batches
+        gs.last_fault = "compaction failed: " + e.to_string()
+      }
+    }
+  }
+  Ok(commit)
+}
+
 fn SeepNode::process_engine_effects(
   self : SeepNode,
   w : World,
@@ -1211,9 +1259,8 @@ fn SeepNode::process_engine_effects(
         let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::StopSending(st.conn_handle, st.quic_stream, 0UL))
       }
       seep::SeepEffect::PersistDelta(token, batch, _changed_keys, added_refs, removed_refs) => {
-        match self.store.persist_delta(gs.group_id, batch, added_refs, removed_refs) {
+        match self.persist_group_delta(gs, batch, added_refs, removed_refs) {
           Ok(commit) => {
-            let _ = gs.sync_store.apply_batch(batch)
             gs.deltas_persisted = gs.deltas_persisted + 1
             for more in gs.engine.step(seep::SeepEvent::DurableAck(token, true), now_ms) {
               queue.push(more)
@@ -1231,7 +1278,8 @@ fn SeepNode::process_engine_effects(
               }
             }
           }
-          Err(_) => {
+          Err(e) => {
+            gs.last_fault = e.to_string()
             for more in gs.engine.step(seep::SeepEvent::DurableAck(token, false), now_ms) {
               queue.push(more)
             }

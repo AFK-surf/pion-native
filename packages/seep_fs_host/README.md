@@ -31,8 +31,19 @@ node.add_hosted_group(config, store, seep_node::GroupHost::{
 ```
 
 Reading, hashing, copying and flushing happen on the threads of `Workers`, which several hosts
-can share. Without workers `tick` does that work itself. The index has to lie outside the tree.
-Use one host for each tree, and close it before you open it again.
+can share. The index has to lie outside the tree. Use one host for each tree, and close it before you
+open it again.
+
+**An application has to pass `workers`.** `Host::open` takes `workers=None` by default, and then `tick`
+reads, hashes, copies and flushes files itself, on the thread that calls it. A large file or a slow disk
+then holds up the event loop, and with `seep_node` also the connections of every other group. Start the
+threads in a scope that outlives the hosts:
+
+```pion
+let workers = seep_fs_host::Workers::new()
+workers.start(s, 2) // `s` is the `Scope`.
+// Give `workers=Some(workers)` to each `Host::open`. At the end call `workers.close()`, then close the hosts.
+```
 
 A device that may read the group but not write to it needs `Direction::ReceiveOnly`, since its
 peers refuse its deltas.
@@ -85,5 +96,5 @@ at most 256 downloads at a time.
   `Permissions`, their mode. Owners, extended attributes and special files are not.
 - Two names that differ only in case, or that Windows cannot store, are kept apart or reported as
   `seep_fs` says.
-- The index of the version before is brought up to date when it is opened, and older versions of this
-  package then refuse it. Any other index is refused and left as it is. Remove it to start anew. The folder is then compared with its peers, and equal files are not downloaded again.
+- An index of another version of the schema is refused and left as it is. Remove it to start anew. The
+  folder is then compared with its peers, and equal files are not downloaded again.

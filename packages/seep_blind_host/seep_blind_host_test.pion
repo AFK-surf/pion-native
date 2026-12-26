@@ -10,6 +10,7 @@ import "seep_mailbox"
 import "seep_runtime"
 import "seep_s3"
 import "seep_webdav"
+import "sqlite"
 
 fn expect(cond : Bool, msg : String) -> Unit {
   if !cond {
@@ -2066,4 +2067,38 @@ test "MailboxBlindStore passes through X-Seep-Conflict match/mismatch and legacy
       stop_flag.store(1)
     })
   })
+}
+
+test "a state database of another schema version is refused and left as it is" {
+  let must = fn(result : Result[Unit, sqlite::SqliteError]) {
+    if result is Err(e) { panic(e.message) }
+  }
+  let dir = match fs_ops::known_dir(fs_ops::KnownDir::Temp) { Ok(d) => d; Err(e) => panic(e.message()) }
+  let name = match fs_ops::random_bytes(8) { Ok(b) => base64::hex_encode(b); Err(e) => panic(e.message()) }
+  let base = dir + "/seep-blind-" + name
+  if fs_ops::mkdir_exclusive(base) is Err(e) { panic(e.message()) }
+  let path = base + "/state.db"
+  let first = match BlindStateDb::open(path) { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  expect(first.synchronous_mode() == Ok(2L), "synchronous is not FULL")
+  expect(first.db.pragma_int("user_version") is Ok(1L), "a new database has no version")
+  must(first.db.exec("INSERT INTO blind_meta VALUES (1, x'01', 77);"))
+  expect(first.close().is_ok(), "close")
+  let again = match BlindStateDb::open(path) { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  expect(again.last_now_ms() == 77L, "the clock did not survive")
+  expect(again.close().is_ok(), "close again")
+  // 0 is what a database with tables has that was written without a version.
+  for version in [0L, 2L, 99L] {
+    let raw = match sqlite::Db::open(path) { Ok(d) => d; Err(e) => panic(e.message) }
+    must(raw.exec_all("PRAGMA journal_mode=DELETE; PRAGMA user_version=" + version.to_string()))
+    must(raw.close())
+    match BlindStateDb::open(path) {
+      Err(BlindHostError::InvalidState(message)) => expect(message.contains("version " + version.to_string() + ","), message)
+      _ => panic("version " + version.to_string() + " was opened")
+    }
+    let after = match sqlite::Db::open(path) { Ok(d) => d; Err(e) => panic(e.message) }
+    expect(after.pragma_int("user_version") is Ok(found) && found == version, "the version was changed")
+    expect(after.pragma_text("journal_mode") is Ok("delete"), "the journal mode was changed")
+    must(after.close())
+  }
+  if fs_ops::remove(base, true) is Err(e) { panic(e.message()) }
 }

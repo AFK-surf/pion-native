@@ -8,20 +8,20 @@ import { STALL_TICK_MS, StallWatch } from './stall.js';
 import { breathe } from './transcode.js';
 
 // What browsers play and MP4 holds, with the pixel formats that decoders of browsers take.
-const PICTURES = { h264: /^yuvj?420p$/, hevc: /^yuvj?420p(10le)?$/, vp9: /^yuvj?420p(10le)?$/, av1: /^(|gray|yuvj?420p|yuv420p10le)$/ };
+export const PICTURES = { h264: /^yuvj?420p$/, hevc: /^yuvj?420p(10le)?$/, vp9: /^yuvj?420p(10le)?$/, av1: /^(|gray|yuvj?420p|yuv420p10le)$/ };
 const SOUNDS = ['aac', 'mp3', 'opus'];
 
-const WHY = { [CUT.HIDDEN]: 'hidden', [CUT.LATE]: 'late-picture', [CUT.TIMES]: 'times' };
+export const WHY = { [CUT.HIDDEN]: 'hidden', [CUT.LATE]: 'late-picture', [CUT.TIMES]: 'times' };
 const no = (because, more) => ({ possible: false, because, ...more });
 
 /** Normalizes single-file `{ blob, info, config }` or joined `{ files }` into an array of source entries. */
-function sourcesOf(given) {
+export function sourcesOf(given) {
   if (Array.isArray(given?.files)) return given.files;
   return [{ number: undefined, blob: given.blob, info: given.info, config: given.config }];
 }
 
 /** The distinct sources referenced by `edit.parts`, in order of first appearance, plus `byFile` and `inputOf` maps. */
-function usedSources(given, edit) {
+export function usedSources(given, edit) {
   const sources = sourcesOf(given);
   const joined = Array.isArray(given?.files);
   const byFile = new Map(sources.map((s) => [joined ? s.number : undefined, s]));
@@ -86,7 +86,7 @@ function hevcFraming(description) {
   return null;
 }
 
-const smartFraming = (codec, description) => (codec === 'hevc' ? hevcFraming(description) : codec === 'h264' ? h264Framing(description) : null);
+export const smartFraming = (codec, description) => (codec === 'hevc' ? hevcFraming(description) : codec === 'h264' ? h264Framing(description) : null);
 
 /**
  * Probes whether the browser's `VideoEncoder` (and optionally `VideoDecoder`) preserves the source stream's
@@ -97,7 +97,7 @@ const smartFraming = (codec, description) => (codec === 'hevc' ? hevcFraming(des
  *   `VideoDecoder` converting limited-range H.264/HEVC to full-range NV12) or browser decode is unavailable/disabled;
  * - `false` when `VideoEncoder` itself cannot preserve the source range (caller falls back to full re-encode).
  */
-async function probeBridgeFullRange(ff, codec, encoderCfg, stream, decoderCfg, preferDecode, signal) {
+export async function probeBridgeFullRange(ff, codec, encoderCfg, stream, decoderCfg, preferDecode, signal) {
   if (
     typeof VideoEncoder === 'undefined' ||
     typeof VideoFrame === 'undefined' ||
@@ -267,7 +267,7 @@ export function isHevcBridgeWorthwhile({ encodedUs, totalOutUs, bridgeCount, spe
  * on 6 small textured I420 frames (cached per engine and encoder family). Returns `1` whenever HEVC is fast
  * (< 60 ms total, i.e. hardware-speed) or no browser H.264 encoder is available.
  */
-async function probeHevcBridgeSpeedRatio(ff, hevcCfg, stream, signal) {
+export async function probeHevcBridgeSpeedRatio(ff, hevcCfg, stream, signal) {
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return 1;
   const cache = (ff._bridgeRangeCache ??= new Map());
   const w = Math.max(64, Math.min(256, (hevcCfg.width ?? 256) & ~1));
@@ -369,7 +369,7 @@ async function probeHevcBridgeSpeedRatio(ff, hevcCfg, stream, signal) {
   }
 }
 
-const sameSar = (a, b) => (a.sarNum || 1) * (b.sarDen || 1) === (b.sarNum || 1) * (a.sarDen || 1);
+export const sameSar = (a, b) => (a.sarNum || 1) * (b.sarDen || 1) === (b.sarNum || 1) * (a.sarDen || 1);
 
 /** Whether the sound can go into the file as it is too: unchanged volume, speed 1, no fades, compatible codec. */
 export function soundStays(infoOrFile, edit) {
@@ -642,7 +642,7 @@ export async function planCopy(ff, given) {
           const speedRatio = await probeHevcBridgeSpeedRatio(ff, picked, s0, signal);
           const bridgeCount = runs.reduce((n, r) => n + (r.headBridge ? 1 : 0) + (r.tailBridge ? 1 : 0), 0);
           if (!isHevcBridgeWorthwhile({ encodedUs, totalOutUs: outOffsetUs, bridgeCount, speedRatio, bridgeDecode })) {
-            return noCopy('cut', firstCutNo !== null ? { at: firstCutNo } : undefined);
+            return noCopy('slow-encoder', firstCutNo !== null ? { at: firstCutNo } : undefined);
           }
         }
         if (picked !== enc) rememberGoodEncoder(enc, picked);

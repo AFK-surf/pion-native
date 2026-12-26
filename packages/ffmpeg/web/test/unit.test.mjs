@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bridgeEncoderFor, bridgeRangeMatches, Decoder, decoderFor, encoderFor, h264SpsInfo, hevcSpsInfo, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders } from '../src/codecs.js';
 import { isHevcBridgeWorthwhile, planCopy } from '../src/copy.js';
+import { dirtyIntervalsOf, planPatch } from '../src/patch.js';
 import { COPY, CUT, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { copyPictures, transcode } from '../src/transcode.js';
@@ -2353,7 +2354,7 @@ test('isHevcBridgeWorthwhile and planCopy skip slow HEVC bridges on short clips 
       size: { width: 320, height: 180, fpsNum: 30, fpsDen: 1, bitRate: 2_000_000 }, sound: false, prefer: { decode: 'ffmpeg' },
     });
     assert.equal(shortPlan.possible, false);
-    assert.equal(shortPlan.because, 'cut');
+    assert.equal(shortPlan.because, 'slow-encoder');
     assert.equal(hevcSpeedProbes, 1);
 
     // Long 120s clip (1.3s..120s, same 0.7s bridge) reuses cached speed ratio and still smart-cuts.
@@ -2469,5 +2470,122 @@ test('copyPictures reports monotonic progress during slow bridge encoding before
   } finally {
     globalThis.VideoEncoder = prevVE;
     globalThis.VideoFrame = prevVF;
+  }
+});
+
+test('dirtyIntervalsOf marks overlays, PiP, transitions, fades, per-part changes and merges adjacent captions', () => {
+  const size = { width: 320, height: 180, fpsNum: 25, fpsDen: 1 };
+  const stream = { width: 320, height: 180, sarNum: 1, sarDen: 1, rotation: 0, fpsNum: 25, fpsDen: 1, primaries: 1, matrix: 1, hdr: false, fullRange: false };
+  const streamOf = () => stream;
+
+  // Dense captions separated by <= 1 frame (40 ms) merge into one span; distant ones stay separate.
+  const base = complete({ parts: [{ startUs: 0, endUs: 20 * S }] }, 20 * S);
+  const overlays = [
+    completeOverlay({ fromUs: 1 * S, untilUs: 2 * S, width: 0.5, height: 0.1 }, 0),
+    completeOverlay({ fromUs: 2 * S + 30_000, untilUs: 3.5 * S, width: 0.5, height: 0.1 }, 1),
+    completeOverlay({ fromUs: 10 * S, untilUs: 12 * S, width: 0.5, height: 0.1 }, 2),
+    completeOverlay({ fromUs: 15 * S, untilUs: 16 * S, x: 2, width: 0.5, height: 0.1 }, 3), // off-screen: ignored
+  ];
+  assert.deepEqual(dirtyIntervalsOf(base, size, overlays, streamOf), [
+    { fromUs: 1 * S, untilUs: 3.5 * S },
+    { fromUs: 10 * S, untilUs: 12 * S },
+  ]);
+
+  // Global fades, per-part fades, PiP, transitions, and per-part colour/zoom/tilt/fit/speed.
+  const mixed = complete({
+    canvas: { width: 320, height: 180, fps: 25 },
+    fadeInUs: 0.4 * S,
+    parts: [
+      { file: 1, startUs: 0, endUs: 5 * S },
+      { file: 2, startUs: 0, endUs: 5 * S, enter: { kind: 'dissolve', lengthUs: 0.4 * S } },
+      { file: 1, startUs: 5 * S, endUs: 9 * S, speed: 2 }, // 2s output at [10s, 12s)
+      { file: 1, startUs: 9 * S, endUs: 14 * S },
+      { file: 1, startUs: 14 * S, endUs: 16 * S, look: 'mono' }, // 2s output at [17s, 19s)
+    ],
+    over: [{ file: 2, startUs: 0, endUs: 1 * S, atUs: 13 * S, box: { x: 0.6, y: 0.6, width: 0.3, height: 0.3 } }],
+  }, { 1: 20 * S, 2: 20 * S });
+  assert.deepEqual(dirtyIntervalsOf(mixed, size, [], streamOf), [
+    { fromUs: 0, untilUs: 0.4 * S },
+    { fromUs: 4.8 * S, untilUs: 5.2 * S },
+    { fromUs: 10 * S, untilUs: 12 * S },
+    { fromUs: 13 * S, untilUs: 14 * S },
+    { fromUs: 17 * S, untilUs: 19 * S },
+  ]);
+});
+
+test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotated/hdr/bad-codec streams', async () => {
+  const prevVE = globalThis.VideoEncoder;
+  const prevVF = globalThis.VideoFrame;
+  const prevEVC = globalThis.EncodedVideoChunk;
+  const spsNal = Uint8Array.from([0x67, 0x64, 0x00, 0x1e, 0xac, 0xd9, 0x40, 0xa0, 0x2f, 0x97, 0x01, 0x6a, 0x02, 0x02, 0x02, 0x80]);
+  const avccLim = Uint8Array.from([1, spsNal[1], spsNal[2], spsNal[3], 0xff, 0xe1, 0, spsNal.length, ...spsNal, 1, 0, 4, 0x68, 0xee, 0x3c, 0x80]);
+  const spsLim = Uint8Array.from([0, 0, 0, 1, ...spsNal, 0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80, 0, 0, 0, 1, 0x65, 0x88]);
+  globalThis.VideoFrame = class FakeVF { constructor(_d, i) { this.timestamp = i.timestamp; } close() {} };
+  globalThis.EncodedVideoChunk = class FakeEVC { constructor(i) { Object.assign(this, i); } };
+  globalThis.VideoEncoder = class FakeVE {
+    static async isConfigSupported(cfg) { return { supported: true, config: cfg }; }
+    constructor({ output }) { this._out = output; this.state = 'unconfigured'; this.encodeQueueSize = 0; }
+    configure() { this.state = 'configured'; }
+    encode(vf) { this._out({ type: 'key', timestamp: vf.timestamp, byteLength: spsLim.byteLength, copyTo: (d) => d.set(spsLim) }, {}); }
+    async flush() {}
+    close() { this.state = 'closed'; }
+  };
+  try {
+    const ffFake = {
+      openReader() {
+        return {
+          cut(_idx, atUs, edgeCode) {
+            const gop = 2 * S;
+            const prev = Math.floor(atUs / gop) * gop;
+            const next = Math.ceil(atUs / gop) * gop;
+            if (atUs % gop === 0) return { answer: CUT.OK, nearest: [atUs, atUs] };
+            return { answer: CUT.NO, nearest: [prev, edgeCode === 0 ? next : next] };
+          },
+          bytes(_idx, a, b) { return Math.max(0, Math.round(((b - a) * 2_000_000) / 8e6)); },
+          close() {},
+        };
+      },
+    };
+    const makeStream = (more = {}) => ({
+      codec: 'h264', width: 320, height: 180, pixelFormat: 'yuv420p', hdr: false, fullRange: false,
+      rotation: 0, fpsNum: 25, fpsDen: 1, bitRate: 2_000_000, sarNum: 1, sarDen: 1, primaries: 1, matrix: 1, ...more,
+    });
+    const makeGiven = (streamMore, editMore, overlays = []) => ({
+      blob: { size: 5_000_000 },
+      info: { video: 0, audio: null, durationUs: 20 * S, missing: null, streams: [makeStream(streamMore)] },
+      config: { depth: 8, transfer: 1, description: avccLim },
+      edit: complete({ parts: [{ startUs: 0, endUs: 20 * S }], ...editMore }, 20 * S),
+      size: { width: 320, height: 180, fpsNum: 25, fpsDen: 1, bitRate: 2_000_000 },
+      sound: false,
+      overlays,
+      prefer: { decode: 'ffmpeg' },
+    });
+
+    // Small 3s title overlay on 20s clip -> expands to [0, 4s) on 2s GOP -> possible, patch: true, encodedUs = 4s.
+    const small = await planPatch(ffFake, makeGiven({}, {}, [completeOverlay({ fromUs: 0, untilUs: 3 * S, width: 0.4, height: 0.2 }, 0)]), { possible: false, because: 'overlays', sound: 'none' });
+    assert.equal(small.possible, true);
+    assert.equal(small.patch, true);
+    assert.equal(small.encodedUs, 4 * S);
+    assert.equal(small.cleanWindows.length, 1);
+    assert.deepEqual([small.cleanWindows[0].inStart, small.cleanWindows[0].inEnd], [4 * S, 20 * S]);
+
+    // > 60% dirty (13s of 20s) -> refused with base refusal ('overlays') or 'too-much' when called standalone.
+    const bigOv = [completeOverlay({ fromUs: 0, untilUs: 13 * S, width: 0.4, height: 0.2 }, 0)];
+    const overCapWithBase = await planPatch(ffFake, makeGiven({}, {}, bigOv), { possible: false, because: 'overlays', sound: 'none' });
+    assert.deepEqual(overCapWithBase, { possible: false, because: 'overlays', sound: 'none' });
+    const overCapRaw = await planPatch(ffFake, makeGiven({}, {}, bigOv));
+    assert.equal(overCapRaw.possible, false);
+    assert.equal(overCapRaw.because, 'too-much');
+
+    // Rotated, HDR, 10-bit/non-H264/HEVC streams report exact refusal reason.
+    const ov = [completeOverlay({ fromUs: 0, untilUs: 2 * S, width: 0.4, height: 0.2 }, 0)];
+    assert.equal((await planPatch(ffFake, makeGiven({ rotation: 90 }, {}, ov))).because, 'rotated');
+    assert.equal((await planPatch(ffFake, makeGiven({ hdr: true }, {}, ov))).because, 'hdr');
+    assert.equal((await planPatch(ffFake, makeGiven({ pixelFormat: 'yuv420p10le' }, {}, ov))).because, 'codec');
+    assert.equal((await planPatch(ffFake, makeGiven({ codec: 'vp9' }, {}, ov))).because, 'codec');
+  } finally {
+    globalThis.VideoEncoder = prevVE;
+    globalThis.VideoFrame = prevVF;
+    globalThis.EncodedVideoChunk = prevEVC;
   }
 });

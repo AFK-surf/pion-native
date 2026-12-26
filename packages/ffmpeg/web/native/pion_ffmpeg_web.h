@@ -20,7 +20,7 @@
 // export: pion_ffmpeg_web_job_frame pion_ffmpeg_web_job_push pion_ffmpeg_web_job_push_end
 // export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_push_sound pion_ffmpeg_web_job_packet
 // export: pion_ffmpeg_web_job_audio_packet
-// export: pion_ffmpeg_web_job_overlay pion_ffmpeg_web_job_copy_window pion_ffmpeg_web_job_bridge_packet
+// export: pion_ffmpeg_web_job_overlay pion_ffmpeg_web_job_copy_window pion_ffmpeg_web_job_copy_windows pion_ffmpeg_web_job_bridge_packet
 // export: pion_ffmpeg_web_job_video_frames pion_ffmpeg_web_job_join pion_ffmpeg_web_job_cover
 // export: pion_ffmpeg_web_job_position pion_ffmpeg_web_job_finish pion_ffmpeg_web_job_close
 // export: pion_ffmpeg_web_gif_open pion_ffmpeg_web_gif_push pion_ffmpeg_web_gif_colours pion_ffmpeg_web_gif_finish
@@ -78,7 +78,7 @@ int32_t pion_ffmpeg_web_reader_video(int64_t reader, int64_t cut_end_us, int64_t
 
 // Job configuration cells.
 #define PION_FFMPEG_JCFG_DECODE    0 // 1: the caller decodes the video, 0: FFmpeg
-#define PION_FFMPEG_JCFG_ENCODE    1 // 1: the caller encodes the video, as H.264 in Annex B; 0: FFmpeg
+#define PION_FFMPEG_JCFG_ENCODE    1 // 1: the caller encodes the video (default matrix); 2: BT.601; 3: BT.709; 0: FFmpeg
 #define PION_FFMPEG_JCFG_VIDEO     2 // take the video / the sound, where the input has them
 #define PION_FFMPEG_JCFG_AUDIO     3
 #define PION_FFMPEG_JCFG_WIDTH     4 // of the output; the video filters must end in this size
@@ -111,6 +111,8 @@ int32_t pion_ffmpeg_web_reader_video(int64_t reader, int64_t cut_end_us, int64_t
 #define PION_FFMPEG_JOB_PACKET 2 // a video packet for the caller's decoder
 #define PION_FFMPEG_JOB_PART   3 // a part of the input ended: before the next step the caller's decoder
                                  // has to give all its pictures, and starts anew with a key picture
+#define PION_FFMPEG_JOB_PATCH  4 // a smart-video copy window ended before the next copy window in the same run;
+                                 // info[0] is the next window index (1..count-1); write patch packets then step()
 
 #define PION_FFMPEG_JOB_MAX_PARTS 10000
 #define PION_FFMPEG_JOB_MOST_BEFORE_US 60000000 // so far ahead of its input may a part begin: its first picture stands in
@@ -222,6 +224,11 @@ int32_t pion_ffmpeg_web_job_audio_packet(int64_t h, const uint8_t *data, int64_t
 // when paused at PION_FFMPEG_JOB_PART) run to `[copy_start_us, copy_end_us)` in input microseconds.
 // Setting `copy_start_us >= copy_end_us` skips verbatim video copying for that run (bridge-only run).
 int32_t pion_ffmpeg_web_job_copy_window(int64_t h, int64_t copy_start_us, int64_t copy_end_us);
+// Configures `count` sorted, disjoint verbatim copy windows `[pairs[2*k], pairs[2*k+1])` (input us)
+// within the current (or pending) smart-video copy run. When `count > 1`, `job_step` returns
+// `PION_FFMPEG_JOB_PATCH` with `info[0]` = next window index (1..count-1) between adjacent windows
+// so the caller can write re-encoded patch packets in-place without interrupting continuous audio.
+int32_t pion_ffmpeg_web_job_copy_windows(int64_t h, const int64_t *pairs, int32_t count);
 // Writes one H.264 or HEVC Annex B bridge packet (key packets must contain inline parameter sets + IRAP/IDR) into a
 // smart-video copy job at `pts_us` with `dur_us` in output microseconds; converts to 4-byte AVCC/HVCC automatically
 // when the source stream uses length-prefixed framing.

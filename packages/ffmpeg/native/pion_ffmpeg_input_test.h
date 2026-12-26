@@ -450,7 +450,7 @@ static void test_input_raw(void) {
 static void test_input_options(void) {
     char path[512], other[512];
     int64_t len = 0;
-    make(at(path, "opt.mp4"), NAMES("\0\0mpeg4\0\0g=12\0aac\0"), 1000000);
+    make(at(path, "opt.mp4"), NAMES("\0\0mpeg4\0\0g=12\0" AAC), 1000000);
     uint8_t *data = slurp(path, &len);
     // One of these flags says that the bridge closes what it reads from: `0` must not clear it.
     static const char *const flags[] = {"0", "+genpts", "bitexact", "+discardcorrupt+fastseek", "-autobsf"};
@@ -725,7 +725,7 @@ static void test_input_pieces(void) {
     }
     if (has_muxer("dash")) {
         make(at(list, "d.mpd"), NAMES("dash\0seg_duration=0.4\nuse_template=1\nuse_timeline=1\ninit_seg_name=d$RepresentationID$_00.m4s\n"
-                                      "media_seg_name=d$RepresentationID$_$Number%02d$.m4s\0mpeg4\0\0g=10\0aac\0"), 1000000);
+                                      "media_seg_name=d$RepresentationID$_$Number%02d$.m4s\0mpeg4\0\0g=10\0" AAC), 1000000);
         frames = 0;
         samples = 0;
         for (int i = 0; i < 2; i++) { // a stream each: its head and its pieces

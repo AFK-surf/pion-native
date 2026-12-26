@@ -166,6 +166,20 @@ static inline void ask_for_large_pages(uint8_t *to, size_t len) {
 #define RGBA_NEON
 #endif
 
+// A few instructions that belong in their loop, in a build that puts nothing else there too.
+#if defined(__GNUC__)
+#define RGBA_INLINE static inline __attribute__((always_inline))
+#else
+#define RGBA_INLINE static inline
+#endif
+
+// The tests are built without optimization, which spares the compiler more than it costs them, but for these loops. It is
+// asked here, once: the pragma defines `__OPTIMIZE__`, and to take it back does not. GCC 13 and 14 then refuse to put what
+// `immintrin.h` has into the loops; Clang calls itself GCC 4.
+#if defined(PION_FFMPEG_TESTING) && defined(__GNUC__) && __GNUC__ >= 15 && !defined(__OPTIMIZE__)
+#define RGBA_FAST
+#endif
+
 #if defined(RGBA_PLAIN) || !(defined(RGBA_SSE2) || defined(RGBA_NEON))
 // One number at a time, for any processor; what the others are tested against.
 typedef struct {
@@ -238,13 +252,13 @@ typedef struct {
 typedef struct {
     V low, high;
 } W;
-TARGET static inline W rgba_sse2_dot(V a, V b, V f) {
+TARGET RGBA_INLINE W rgba_sse2_dot(V a, V b, V f) {
     return (W){_mm_madd_epi16(_mm_unpacklo_epi16(a, b), f), _mm_madd_epi16(_mm_unpackhi_epi16(a, b), f)};
 }
-TARGET static inline W rgba_sse2_plus(W a, W b) {
+TARGET RGBA_INLINE W rgba_sse2_plus(W a, W b) {
     return (W){_mm_add_epi32(a.low, b.low), _mm_add_epi32(a.high, b.high)};
 }
-TARGET static inline V rgba_sse2_round(W x) {
+TARGET RGBA_INLINE V rgba_sse2_round(W x) {
     V half = _mm_set1_epi32(1 << 14);
     x = rgba_sse2_plus(x, (W){half, half});
     return NARROW(x, 15);
@@ -327,13 +341,13 @@ TARGET static inline V rgba_sse2_round(W x) {
 typedef struct {
     V low, high;
 } W;
-TARGET static inline W rgba_avx2_dot(V a, V b, V f) {
+TARGET RGBA_INLINE W rgba_avx2_dot(V a, V b, V f) {
     return (W){_mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), f), _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), f)};
 }
-TARGET static inline W rgba_avx2_plus(W a, W b) {
+TARGET RGBA_INLINE W rgba_avx2_plus(W a, W b) {
     return (W){_mm256_add_epi32(a.low, b.low), _mm256_add_epi32(a.high, b.high)};
 }
-TARGET static inline V rgba_avx2_round(W x) {
+TARGET RGBA_INLINE V rgba_avx2_round(W x) {
     V half = _mm256_set1_epi32(1 << 14);
     x = rgba_avx2_plus(x, (W){half, half});
     return NARROW(x, 15);
@@ -422,18 +436,18 @@ TARGET static inline V rgba_avx2_round(W x) {
 #define ADDS(a, b) vqaddq_s16(a, b)
 #define ROUND(x) rgba_neon_round(x)
 #define F int16x4_t
-static inline W rgba_neon_dot(V a, V b, F f) {
+RGBA_INLINE W rgba_neon_dot(V a, V b, F f) {
     return (W){{vmlal_lane_s16(vmull_lane_s16(vget_low_s16(a), f, 0), vget_low_s16(b), f, 1),
                 vmlal_high_lane_s16(vmull_high_lane_s16(a, f, 0), b, f, 1)}};
 }
-static inline W rgba_neon_second(W sum, V b, F f) {
+RGBA_INLINE W rgba_neon_second(W sum, V b, F f) {
     return (W){{vmlal_lane_s16(sum.val[0], vget_low_s16(b), f, 1), vmlal_high_lane_s16(sum.val[1], b, f, 1)}};
 }
-static inline W rgba_neon_more(W sum, V a, V b, F f) {
+RGBA_INLINE W rgba_neon_more(W sum, V a, V b, F f) {
     sum = (W){{vmlal_lane_s16(sum.val[0], vget_low_s16(a), f, 0), vmlal_high_lane_s16(sum.val[1], a, f, 0)}};
     return rgba_neon_second(sum, b, f);
 }
-static inline V rgba_neon_round(W x) { return vqrshrn_high_n_s32(vqrshrn_n_s32(x.val[0], 15), x.val[1], 15); }
+RGBA_INLINE V rgba_neon_round(W x) { return vqrshrn_high_n_s32(vqrshrn_n_s32(x.val[0], 15), x.val[1], 15); }
 #define SIGNED(x) vreinterpretq_s16_u16(veorq_u16(x, vdupq_n_u16(0x8000)))
 #define GET8(p) SIGNED(vshll_n_u8(vld1_u8(p), 8))
 #define GET8_PAIRS(p, u, v)                                                                                                    \
@@ -1030,6 +1044,11 @@ static int rgba_convert(rgba_t *c, const uint8_t *const *data, const int *stride
 #endif
 #else
 
+#if defined(RGBA_FAST)
+#pragma GCC push_options
+#pragma GCC optimize("O2")
+#endif
+
 // The loops, for vectors `V` of `N` numbers. They write whole vectors into rows of `rgba_t`, which have room for it, but
 // read and write a picture only as far as it goes: its last pixels take the way through `last`.
 
@@ -1183,7 +1202,7 @@ TARGET static void FN(shown)(const tone_t *t, rgba_block_t *b, int n) {
 }
 
 // XN pixels of light times its gain, in BT.709, as steps of the code.
-TARGET static inline void FN(mixed)(const tone_t *t, const rgba_block_t *b, int i, X *out) {
+TARGET RGBA_INLINE void FN(mixed)(const tone_t *t, const rgba_block_t *b, int i, X *out) {
     const float *m = t->to_709;
     X by = LOADX(b->light[3] + i) * ALLX(CODE_STEPS);
     X red = LOADX(b->light[0] + i) * by, green = LOADX(b->light[1] + i) * by, blue = LOADX(b->light[2] + i) * by;
@@ -1195,7 +1214,7 @@ TARGET static inline void FN(mixed)(const tone_t *t, const rgba_block_t *b, int 
 }
 
 // The same without what is below 0 or above 1: as near to a grey of the same luminance as that takes.
-TARGET static inline void FN(paler)(X *c) {
+TARGET RGBA_INLINE void FN(paler)(X *c) {
     X none = ALLX(0), all = ALLX(CODE_STEPS), one = ALLX(1), y = ALLX(0.2126f) * c[0], more = ALLX(0.7152f) * c[1];
     y = y + more;
     more = ALLX(0.0722f) * c[2];
@@ -1278,4 +1297,7 @@ static const rgba_loops_t FN(rgba_loops) = {FN(fetch8), FN(fetch8_pairs), FN(fet
 #undef MAXX
 #undef ROUNDX
 #undef BITS16
+#if defined(RGBA_FAST)
+#pragma GCC pop_options
+#endif
 #endif

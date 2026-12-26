@@ -6,6 +6,7 @@
 
 #include "pion_ffmpeg.h"
 #include "pion_ffmpeg_build.h"
+#include "pion_ffmpeg_share_test.h"
 
 #include <libavformat/avformat.h>
 #include <libavutil/adler32.h>
@@ -130,19 +131,13 @@ static int64_t write_url(const char *url, const char *protocols, const char *opt
 }
 // How long a server that fell silent is waited for. The same limit holds while it still answers, so with ThreadSanitizer, on
 // a machine with much else to do, 600 ms were too few for that.
-#if defined(__SANITIZE_THREAD__)
-#define SILENT_MS 1500
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define SILENT_MS 1500
-#endif
-#endif
-#if !defined(SILENT_MS)
-#define SILENT_MS 600
-#endif
+enum { SILENT_MS = WITH_TSAN ? 1500 : 600 };
 
 #define NAMES(s) s, (int64_t)sizeof(s) // the literal's own NUL is the last one
-#define FLV "\0\0flv\0\0\0aac\0"
+// AAC for a film whose sound only has to be there. FFmpeg looks for the best way to write each piece of it, which takes
+// longer than all the pictures of such a film together, unless it is told to take the first good one.
+#define AAC "aac\0aac_coder=fast"
+#define FLV "\0\0flv\0\0\0" AAC
 #define TS "mpegts\0\0mpeg2video\0\0\0mp2\0"
 
 static int64_t write_file(const char *path, const char *names, int64_t names_len) {
@@ -287,7 +282,7 @@ static void rtsp(int fd, char kind) {
             return;
         }
         if (kind == 'l') {
-            char chunk[4096];
+            char chunk[256]; // FFmpeg asks the system for each byte
             memset(chunk, 'A', sizeof(chunk));
             say(fd, "RTSP/1.0 200 OK\r\nPublic: ");
             while (!atomic_load(&g_stop) && send_all(fd, chunk, (int64_t)sizeof(chunk)) == 0) {
@@ -1148,7 +1143,7 @@ static void test_tee(void) {
     EQ(write_url("[f=rtsp]tcp://127.0.0.1:1", "", "", 5000, 0, TEE), PION_FFMPEG_E_BAD_ARG);
     EQ(write_url("[f=dash:single_file=1]http://127.0.0.1:1/d.mpd", "", "", 5000, 0, TEE), PION_FFMPEG_E_BAD_ARG);
     if (LIBAVFORMAT_VERSION_MAJOR < 63 && HAS("https")) { // as without `tee`
-        int64_t w0 = write_url("https://127.0.0.1:1/d.mpd", "", "tls_verify=0\n", 5000, 0, NAMES("dash\0\0mpeg4\0\0\0aac\0"));
+        int64_t w0 = write_url("https://127.0.0.1:1/d.mpd", "", "tls_verify=0\n", 5000, 0, NAMES("dash\0\0mpeg4\0\0\0" AAC));
         EQ(w0, PION_FFMPEG_E_NET_UNGUARDED);
         EQ(write_url("[f=dash]https://127.0.0.1:1/d.mpd", "", "tls_verify=0\n", 5000, 0, TEE), PION_FFMPEG_E_NET_UNGUARDED);
     }
@@ -1260,6 +1255,9 @@ static void *race_cancel(void *arg) {
 // One thread uses what another one closes or cancels, and the place in the table is taken again at once.
 static void test_races(void) {
     for (int i = 0; i < 60; i++) {
+        if (!has_try(i / 6)) {
+            continue;
+        }
         pthread_t t, u;
         race_t x = {open_url(url("http", "film.ts"), "", "", 5000, 0), 0, 0};
         OPEN(x.h);
@@ -1376,7 +1374,7 @@ static void test_rtsp_push(void) {
     snprintf(u, sizeof(u), "rtsp://127.0.0.1:%d/x", free_port());
     taker_t x = {u, "", "rtsp_flags=listen\n", 0, 0};
     CHECK(pthread_create(&t, NULL, take, &x) == 0);
-    int64_t w = write_soon(u, "", "rtsp_transport=tcp\n", NAMES("\0\0mpeg4\0\0\0aac\0"));
+    int64_t w = write_soon(u, "", "rtsp_transport=tcp\n", NAMES("\0\0mpeg4\0\0\0" AAC));
     put_film(w);
     EQ(pion_ffmpeg_writer_close(w), 0);
     pthread_join(t, NULL);
@@ -1731,6 +1729,9 @@ static void test_copies(void) {
     static const char *const formats[] = {"mpegts", "mp4", "matroska"};
     for (int late = 0; late < 2; late++) {
         for (int k = 0; k < 7; k++) {
+            if (!takes(PLAIN, late * 7 + k, 3)) {
+                continue;
+            }
             int64_t outlet = k < 4 ? 0 : pion_ffmpeg_outlet_new(INT64_C(1) << 22, 1000);
             int64_t m = k < 4 ? copy_to(at(p, names[k]))
                               : pion_ffmpeg_remux_open_outlet(outlet, formats[k - 4], (int64_t)strlen(formats[k - 4]), PION_FFMPEG_COPY_ALL, NULL, 0);
@@ -1802,6 +1803,9 @@ static void test_copy_breaks(void) {
     char p[512];
     int64_t info[3];
     for (int k = 0; k < (g_flv != NULL ? 8 : 6); k++) {
+        if (!takes(ASAN, k, 3)) {
+            continue;
+        }
         int is_silent = k % 2 == 0 && k < 6, is_kept = k < 4 || k == 6;
         const char *name = k < 2 ? "broken.mp4" : k < 6 ? "broken.ts" : "broken.flv";
         int64_t m = copy_to(at(p, name)), since = now_ms();
@@ -1969,7 +1973,7 @@ static void test_broken(void) {
     static const struct {
         const char *name, *names;
         int64_t len;
-    } all[] = {{"i.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0aac\0")}, {"i.mkv", NAMES("matroska\0\0mpeg4\0\0g=12\n\0aac\0")}};
+    } all[] = {{"i.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0" AAC)}, {"i.mkv", NAMES("matroska\0\0mpeg4\0\0g=12\n\0" AAC)}};
     char p[512], to[512];
     for (size_t i = 0; i < FF_ARRAY_ELEMS(all); i++) {
         int64_t w = write_file(at(p, all[i].name), all[i].names, all[i].len);
@@ -2316,6 +2320,9 @@ static void test_copy_races(void) {
     at(p, "race.ts");
     int before = open_files();
     for (int i = 0; i < 90; i++) {
+        if (!has_try(i / 6 + i / 18)) { // not always the same moments
+            continue;
+        }
         int64_t info[3], m = copy_to(p);
         int kind = i % 2 == 0 ? 3 : 4;
         moment_t l = {{m, kind}, i / 2 % 9};
@@ -2330,6 +2337,9 @@ static void test_copy_races(void) {
         unlink(p);
     }
     for (int i = 0; i < 45; i++) {
+        if (!has_try(i / 3 + i / 9)) {
+            continue;
+        }
         int64_t info[3], outlet = pion_ffmpeg_outlet_new(INT64_C(1) << 22, 1000);
         int64_t m = pion_ffmpeg_remux_open_outlet(outlet, "mpegts", 6, PION_FFMPEG_COPY_ALL, NULL, 0);
         OPEN(m);
@@ -2455,6 +2465,9 @@ static void test_turns(void) {
         }
         for (int copied = 0; copied < 4; copied++) {
             for (int k = 0; k < 2; k++) { // into a file, into an outlet
+                if (!takes(PLAIN, late * 8 + copied * 2 + k, 5)) {
+                    continue;
+                }
                 int64_t outlet = k == 0 ? 0 : pion_ffmpeg_outlet_new(INT64_C(1) << 22, 1000), len = 0, end = 0;
                 int64_t t = turn_to(k == 0 ? at(p, "turned.mkv") : NULL, outlet, copied);
                 EQ(turn_from(t, url("http", late ? "later" : "film.ts"), 0, 10000, late), 0);
@@ -2529,6 +2542,9 @@ static void test_turn_breaks(void) {
     char p[512];
     int64_t info[4];
     for (int k = 0; k < 16; k++) {
+        if (!takes(ASAN, k, 5)) {
+            continue;
+        }
         int is_silent = k % 2 == 0, is_kept = k < 8, copied = k / 2 % 4;
         int64_t t = turn_to(at(p, "broken.mkv"), 0, copied), since = now_ms();
         EQ(turn_from(t, url("http", is_silent ? "stall" : "half"), 0, is_silent ? SILENT_MS : 5000, 1), 0);
@@ -2573,7 +2589,7 @@ static void test_turn_broken_off(void) {
     static const struct {
         const char *name, *names;
         int64_t len;
-    } all[] = {{"i.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0aac\0")}, {"i.mkv", NAMES("matroska\0\0mpeg4\0\0g=12\n\0aac\0")}};
+    } all[] = {{"i.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0" AAC)}, {"i.mkv", NAMES("matroska\0\0mpeg4\0\0g=12\n\0" AAC)}};
     char p[512], to[512];
     at(to, "to.mkv");
     for (int k = 0; k < 32; k++) {
@@ -2585,6 +2601,9 @@ static void test_turn_broken_off(void) {
             EQ(pion_ffmpeg_writer_close(w), 0);
             give_file(p, part);
             EQ(unlink(p), 0);
+        }
+        if (!takes(ASAN, k, 5)) {
+            continue;
         }
         int64_t info[4], t = turn_to(to, 0, copied);
         EQ(turn_from(t, url("http", "broken.any"), 0, 10000, 0), 0);
@@ -2724,6 +2743,9 @@ static void test_turn_races(void) {
     turned_are_gone();
     int before = open_files();
     for (int i = 0; i < 60; i++) {
+        if (!has_try(i / 3)) {
+            continue;
+        }
         int kind = 5 + i % 3;
         int64_t info[4], outlet = kind == 5 ? pion_ffmpeg_outlet_new(INT64_C(1) << 22, 1000) : 0;
         int64_t t = turn_to(kind == 5 ? NULL : p, outlet, i % 4);
@@ -2747,7 +2769,8 @@ static void test_turn_races(void) {
     CHECK(after <= before);
 }
 
-int main(void) {
+// Each test has servers of its own on ports of its own, so several of these programs can share the tests over a directory.
+int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     unsetenv("http_proxy");
     snprintf(g_dir, sizeof(g_dir), "%s/pion-ffmpeg-net-XXXXXX", getenv("TMPDIR") != NULL ? getenv("TMPDIR") : "/tmp");
@@ -2760,7 +2783,7 @@ int main(void) {
     CHECK(g_film_len > 0);
     g_film = film;
     EQ(pion_ffmpeg_writer_close(w), 0);
-    w = write_file(NULL, NAMES("flv\0\0flv\0\0g=12\nsc_threshold=1000000000\0aac\0"));
+    w = write_file(NULL, NAMES("flv\0\0flv\0\0g=12\nsc_threshold=1000000000\0" AAC));
     if (w > 0) {
         put_film(w);
         g_flv_len = pion_ffmpeg_writer_take(w, &g_flv);
@@ -2774,27 +2797,35 @@ int main(void) {
     CHECK(pthread_create(&t, NULL, accept_all, &fd) == 0);
 #define RUN(f)                                                                                                         \
     do {                                                                                                               \
+        if (argc > 1 && !is_mine(argv[1], __LINE__)) {                                                                 \
+            break;                                                                                                     \
+        }                                                                                                              \
         int64_t t_ = now_ms();                                                                                         \
         f();                                                                                                           \
         printf("ok %s %lld ms\n", #f, (long long)(now_ms() - t_));                                                     \
         fflush(stdout);                                                                                                \
     } while (0)
+    // Those that wait longest come first, so that no process is left alone with one of them.
+    RUN(test_tee);
+    RUN(test_turn_breaks);
+    RUN(test_copy_quiet);
+    RUN(test_ends_waiting);
+    RUN(test_copy_breaks);
+    RUN(test_turn_stopped);
+    RUN(test_copy_races);
     RUN(test_named);
     RUN(test_reads);
     RUN(test_refused);
     RUN(test_strays);
     RUN(test_bad_servers);
-    RUN(test_ends_waiting);
     RUN(test_gone);
     RUN(test_pushes);
     RUN(test_no_way_round);
     RUN(test_secrets);
-    RUN(test_tee);
     RUN(test_races);
     RUN(test_rtsp_push);
     RUN(test_tls);
     RUN(test_copies);
-    RUN(test_copy_breaks);
     RUN(test_copy_ends_waiting);
     RUN(test_copy_left);
     RUN(test_copy_pictures_late);
@@ -2805,14 +2836,10 @@ int main(void) {
     RUN(test_copy_extras);
     RUN(test_copy_bare);
     RUN(test_copy_half);
-    RUN(test_copy_quiet);
     RUN(test_copy_odd);
-    RUN(test_copy_races);
     RUN(test_turns);
-    RUN(test_turn_breaks);
     RUN(test_turn_broken_off);
     RUN(test_turn_ends_waiting);
-    RUN(test_turn_stopped);
     RUN(test_turn_refused);
     RUN(test_turn_races);
     atomic_store(&g_stop, 1);

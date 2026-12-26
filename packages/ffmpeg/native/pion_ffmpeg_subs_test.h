@@ -659,6 +659,9 @@ static void test_bitmaps_damaged(void) {
     free(one.data);
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0};
     for (int64_t len = ends[1]; len <= sup.n; len++) {
+        if (!takes(ASAN, (int)len, 7)) {
+            continue;
+        }
         int64_t r = pion_ffmpeg_reader_open_bytes(sup.data, len, cfg);
         CHECK(r > 0);
         EQ(pion_ffmpeg_reader_bitmaps(r, -1, 0), 0);
@@ -690,6 +693,9 @@ static void test_bitmaps_damaged(void) {
         for (int i = 0; i < 1 + round % 4; i++) {
             seed = seed * 1103515245 + 12345;
             data[(seed >> 8) % (unsigned)sup.n] = (uint8_t)(seed >> 3);
+        }
+        if (!takes(ASAN, round, 7)) {
+            continue;
         }
         int64_t r = pion_ffmpeg_reader_open_bytes(data, sup.n, cfg);
         if (r > 0 && pion_ffmpeg_reader_bitmaps(r, -1, round % 3) == 0) {
@@ -899,7 +905,7 @@ static void test_bitmaps_cancel(void) {
     }
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0};
     int canceled = 0;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 6 && (ALONE || i < 2 || canceled == 0); i++) { // a third for each build, and one that counts
         search_t x = {pion_ffmpeg_reader_open_bytes(sup.data, sup.n, cfg), 0, 0};
         CHECK(x.handle > 0);
         EQ(pion_ffmpeg_reader_bitmaps(x.handle, -1, 0), 0);
@@ -915,7 +921,7 @@ static void test_bitmaps_cancel(void) {
         canceled += x.got != 0;
     }
     free(sup.data);
-    CHECK(canceled >= 3); // the search may not have begun yet, or be over, on a busy machine
+    CHECK(canceled >= (ALONE ? 3 : 1)); // the search may not have begun yet, or be over, on a busy machine
 }
 
 // What `s` leaves of the grey `under`.

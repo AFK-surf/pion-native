@@ -112,6 +112,9 @@ static void test_marks_table(void) {
     };
     int bad = 0, tried = 0;
     for (size_t k = 0; k < sizeof(in) / sizeof(in[0]); k++) {
+        if (!takes(PLAIN, (int)k, 5)) {
+            continue;
+        }
         if (av_guess_format(in[k].format, NULL, NULL) == NULL) {
             printf("skipped %s: this FFmpeg cannot write it\n", in[k].format);
             continue;
@@ -218,7 +221,7 @@ static int32_t copy_marked(const char *from, const char *to, const char *spec, c
 static void test_marks(void) {
     char from[512], to[512];
     make_tracks(at(from, "tracks.mkv"),
-                NAMES("matroska\0\0mpeg4\0\0\0" VIDEO_TAG TRACK_TAGS("aac", "aac", "aac")), 0);
+                NAMES("matroska\0\0mpeg4\0\0\0" VIDEO_TAG TRACK_TAGS(AAC, AAC, AAC)), 0);
     at(to, "marked.mkv");
     EQ(copy_marked(from, to, "a:1", "forced+dub"), 0);
     SAME(marks_of(to, 2), "dub+forced");
@@ -295,7 +298,7 @@ static void test_marks(void) {
 
     // A cover is a picture too, but no `v`, also where it comes first: `udta`, which holds it, goes before the tracks.
     char covered[512];
-    EQ(described(at(covered, "covered.mp4"), NAMES("mp4\0\0mpeg4\0\0\0aac\0"), 0, RED, sizeof(RED)), 0);
+    EQ(described(at(covered, "covered.mp4"), NAMES("mp4\0\0mpeg4\0\0\0" AAC), 0, RED, sizeof(RED)), 0);
     int64_t len, trak = 0, udta = 0;
     uint8_t *data = slurp(covered, &len);
     for (int64_t i = 4; i + 4 <= len; i++) {
@@ -337,7 +340,7 @@ static void test_marks(void) {
     EQ(attach(x, "a.ttf", "", "font", 4), 0);
     unlink(to);
     static const int64_t cells[PION_FFMPEG_MCFG_CELLS];
-    h = pion_ffmpeg_writer_open_with(x, to, (int64_t)strlen(to), NULL, 0, 0, 0, NAMES("\0\0mpeg4\0\0\0aac\0"), cfg, NULL, 0, cells, NULL, 0);
+    h = pion_ffmpeg_writer_open_with(x, to, (int64_t)strlen(to), NULL, 0, 0, 0, NAMES("\0\0mpeg4\0\0\0" AAC), cfg, NULL, 0, cells, NULL, 0);
     CHECK(h > 0);
     for (int i = 0; i < 5; i++) {
         paint(rgba, i);
@@ -350,7 +353,7 @@ static void test_marks(void) {
     x = pion_ffmpeg_extras_new();
     EQ(mark(x, "a", "lyrics"), 0);
     put_old(to);
-    EQ(pion_ffmpeg_writer_open_with(x, to, (int64_t)strlen(to), NULL, 0, 0, 0, NAMES("\0\0mpeg4\0\0\0aac\0"), cfg, NULL, 0, cells, NULL, 0),
+    EQ(pion_ffmpeg_writer_open_with(x, to, (int64_t)strlen(to), NULL, 0, 0, 0, NAMES("\0\0mpeg4\0\0\0" AAC), cfg, NULL, 0, cells, NULL, 0),
        PION_FFMPEG_E_MARK_FORMAT);
     EQ(bytes_of_file(to), 3);
     CHECK(unlink(to) == 0 && unlink(again) == 0 && unlink(mp4) == 0);
@@ -467,7 +470,7 @@ static void test_attachments(void) {
 
     // Containers without attachments: those of the input stay behind, those asked for are an error, before any file.
     char mp4[512], source[512];
-    make(at(source, "t.mkv"), NAMES("matroska\0\0mpeg4\0\0\0aac\0"), 1000000);
+    make(at(source, "t.mkv"), NAMES("matroska\0\0mpeg4\0\0\0" AAC), 1000000);
     EQ(copy_extras(source, a, extras_of(first, 3)), 0);
     EQ(copy(a, at(mp4, "fonts.mp4"), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
     has_files(mp4, NULL, 0, __LINE__);
@@ -667,6 +670,9 @@ static void test_timecode(void) {
     for (size_t k = 0; k < sizeof(in) / sizeof(in[0]); k++) {
         int fps = (in[k].rate.num + in[k].rate.den / 2) / in[k].rate.den;
         for (int tagged = 0; tagged < 2; tagged++) { // a track, a tag
+            if (!takes(PLAIN, (int)k * 2 + tagged, 7)) {
+                continue;
+            }
             make_clocked(at(from, tagged ? "clock_in.mkv" : "clock_in.mov"), in[k].rate, 30, 100, 0, in[k].starts);
             for (int t = 0; t < 3; t++) {
                 char key[16], asked[16];
@@ -730,9 +736,9 @@ static void test_streams_outlet(void) {
         EQ(mark(x, bad == 1 ? "a:3" : "a", "comment"), 0);
         int64_t outlet = pion_ffmpeg_outlet_new(INT64_C(16) << 20, 1000), w;
         if (bad == 2) { // MP4 holds none
-            w = pion_ffmpeg_writer_open_outlet_with(x, outlet, NAMES("mp4\0\0mpeg4\0\0\0aac\0"), cfg, NULL, 0, (int64_t[2]){0}, NULL, 0);
+            w = pion_ffmpeg_writer_open_outlet_with(x, outlet, NAMES("mp4\0\0mpeg4\0\0\0" AAC), cfg, NULL, 0, (int64_t[2]){0}, NULL, 0);
         } else {
-            w = pion_ffmpeg_writer_open_outlet_with(x, outlet, NAMES("matroska\0\0mpeg4\0\0g=10\0aac\0"), cfg, NULL, 0, (int64_t[2]){0}, NULL, 0);
+            w = pion_ffmpeg_writer_open_outlet_with(x, outlet, NAMES("matroska\0\0mpeg4\0\0g=10\0" AAC), cfg, NULL, 0, (int64_t[2]){0}, NULL, 0);
         }
         taken_t t = {0};
         if (bad == 0) {

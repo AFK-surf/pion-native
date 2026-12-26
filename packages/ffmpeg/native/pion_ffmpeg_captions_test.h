@@ -266,6 +266,9 @@ static void test_captions_ways(void) {
     static const cc_said_t want[] = {{11, 19, "Hello you"}, {19, 21, "Bye"}, {25, 31, "One "}, {31, 35, "One \nTwo "}, {0, 0, NULL}};
     for (int i = 0; i < 6; i++) {
         char path[512];
+        if (!takes(PLAIN, i, 3)) {
+            continue;
+        }
         cc_make(at(path, files[i / 2]), i % 2, &f, 0);
         cc_want(path, -1, 0, want);
         CHECK(cc_about[0] == 1 && cc_about[1] == 0);
@@ -366,6 +369,9 @@ static void test_captions_open(void) {
     static const cc_said_t rolled[] = {{2, 8, "One "}, {8, CC_PICTURES, "One \nTwo "}, {0, 0, NULL}};
     char path[512];
     for (int i = 0; i < 6; i++) {
+        if (!takes(PLAIN, i, 3)) {
+            continue;
+        }
         cc_film_t f = {.raw_len = {sizeof(hi)}};
         memcpy(f.raw[0], hi, sizeof(hi));
         cc_make(at(path, files[i / 2]), i % 2, &f, 0);
@@ -594,6 +600,9 @@ static void test_captions_damaged(void) {
     len = cc_load(path, bytes, sizeof(bytes));
     int good = 0, bad = 0;
     for (int64_t i = 1; i < 60; i++) {
+        if (!takes(ASAN, (int)i, 7)) {
+            continue;
+        }
         uint8_t *some = malloc((size_t)(len * i / 60));
         data = NULL;
         CHECK(some != NULL);
@@ -606,7 +615,7 @@ static void test_captions_damaged(void) {
         pion_ffmpeg_free(data);
         free(some);
     }
-    CHECK(good > 0 && bad > 0);
+    CHECK(!has_all(ASAN) || (good > 0 && bad > 0));
 }
 
 // Where a packet of the only video of an MPEG-TS is, in the last fifth of the file.
@@ -632,13 +641,17 @@ static void test_captions_cut(void) {
     for (int hevc = 0; hevc < 2; hevc++) {
         cc_make(at(path, "cut.mp4"), hevc, &f, 0);
         int64_t len = cc_load(path, bytes, sizeof(bytes));
-        int told = 0;
+        int told = 0, tried = 0;
         for (int i = 0; i < 40; i++) {
+            if (!takes(ASAN, i, 7)) {
+                continue;
+            }
             cc_store(path, bytes, len * 3 / 4 + i, 1);
             cc_want(path, -1, 0, all);
             told += (int)cc_about[1];
+            tried++;
         }
-        CHECK(told >= 39); // but for a cut right between two pictures, which FFmpeg takes for the end
+        CHECK(told >= tried - 1); // but for a cut right between two pictures, which FFmpeg takes for the end
         unlink(path);
         // Cannot be told: FFmpeg ends without a word where one of these breaks off.
         static const char *const quiet[] = {"cut.mkv", "cut.ts"};
@@ -943,6 +956,9 @@ static void test_captions_fields(void) {
     cc_code(&f, 3, 0x14, 0x2C);
     static const cc_said_t want[][2] = {{{7, 9, "first"}}, {{17, 19, "third"}}};
     for (int i = 0; i < 6; i++) {
+        if (!takes(PLAIN, i, 3)) {
+            continue;
+        }
         cc_fields(at(path, i / 2 == 0 ? "fields.mp4" : i / 2 == 1 ? "fields.mkv" : "fields.ts"), &f, i % 2, i / 2 == 0 ? 3 : -1);
         cc_want(path, -1, 1, want[0]);
         cc_want(path, -1, 3, want[1]);

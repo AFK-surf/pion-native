@@ -41,8 +41,8 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `media.peaks(count, { onProgress, signal })` | 一个 `Float32Array`：把文件分成若干段，每段最响的值，0 到 1；没有声音就报 `no-sound` |
 | `media.samples({ startUs, endUs, signal })` | 一个 `Float32Array`：文件里这一段的声音，最多十分钟，格式是语音识别要的：单声道、每秒 16000 个采样，没有声音的地方是静音；整个文件没有声音就报 `no-sound`，文件在这一段里断掉就报 `incomplete` |
 | `media.lengthUs(edit)` | 剪辑后的视频有多长 |
-| `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`、`height`、`lengthUs`、`bytes`（估计值）、`decodedBy` 和 `encodedBy`（`browser` 或 `ffmpeg`）、`roomBytes`、`copy`（`{ possible: true, bytes, encodedUs }`，其中 `encodedUs` 是非关键帧剪口附近需要重编的成片时间线微秒数，画面全部原样复制时为 0；或 `{ possible: false, because, at? }`） |
-| `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`、`bytes`、`lengthUs`、`width`、`height`、`ms`、`copied`、`encodedUs`、`decodedBy`、`encodedBy`、`storedIn`、`fellBack`（复制或浏览器的编解码器在哪一步失败、因此换了别的办法；没有就是 null）、`release()`；同一时间只能导出一个。`copy` 默认是 `'auto'`：原样复制没有改动的画面，非关键帧 H.264 剪切点仅重编边界 GOP 桥接，并在没有 `sounds`、没有 `overlays`、没有大于 1 的 `volume` 时对 AAC-LC 声音只重编剪切处（截断输入与损坏的 NAL 长度会回退到重编，而 NAL 长度完好的包内负载损坏仅在重编时检出）；`'never'` 则一律重新编码，用在 `plan` 里还可以免去为此读文件 |
+| `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`、`height`、`lengthUs`、`bytes`（估计值）、`decodedBy` 和 `encodedBy`（`browser` 或 `ffmpeg`）、`roomBytes`、`copy`（`{ possible: true, sound, bytes, encodedUs }`，其中 `sound` 是 `'copy'`、`'encode'` 或 `'none'`，`encodedUs` 是非关键帧剪口附近需要重编的成片时间线微秒数，画面全部原样复制时为 0；或 `{ possible: false, because, sound, at? }`） |
+| `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`、`bytes`、`lengthUs`、`width`、`height`、`ms`、`copied`、`sound`（`'copy'`、`'encode'` 或 `'none'`，反映实际走的声音路径）、`soundBy`（`'browser'`、`'ffmpeg'`，拷贝或无声时为 `null`）、`encodedUs`、`decodedBy`、`encodedBy`、`storedIn`、`fellBack`（复制或浏览器的编解码器在哪一步失败、因此换了别的办法；没有就是 null）、`release()`；同一时间只能导出一个。`copy` 默认是 `'auto'`：原样复制没有改动的画面，非关键帧 H.264 剪切点仅重编边界 GOP 桥接，声音未改动时对 AAC-LC 只重编剪切处，加了配乐（`sounds`）、调了音量或拼接含无声片段时仍原样复制画面、只重编声音（截断输入与损坏的 NAL 长度会回退到重编，而 NAL 长度完好的包内负载损坏仅在重编时检出）；`'never'` 则一律重新编码，用在 `plan` 里还可以免去为此读文件。凡是需要重新编码声音的导出（包括只转了画面、调低音量等情况），只要浏览器支持，均优先使用 WebCodecs `AudioEncoder` 编码为 48 kHz 双声道 AAC-LC（单声道或 44.1 kHz 源片会转为 48 kHz 双声道），不支持或失败时自动回退 FFmpeg AAC；未改动声音的原样复制保持逐字节不变 |
 | `media.plan(edit, { format: 'gif', longSide, fps, … })`、`media.export(edit, { format: 'gif', longSide, fps, overlays, handle, onProgress, signal })` | 换成 GIF 动图，见下文 |
 | `engine.join({ 1: media, 2: another })` | 把几个文件当成一个用，media 的调用除了 `peaks` 和 `samples` 都有；见下文 |
 | `media.close()`、`engine.close()` | 之后再用就会抛出 `closed` |
@@ -80,7 +80,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 
 **在视频下面垫声音**，比如音乐：`sounds` 是 `[{ media, startUs, endUs, atUs, volume, fadeInUs, fadeOutUs }]`，最多 100 个，`play`、`plan` 和 `export` 的写法一样。`media` 是一个打开的、有声音的文件；`startUs` 到 `endUs` 是取其中哪一段（不写就是全部）；`atUs` 是它在剪辑后的视频里什么时候开始。除了 `media` 都可以不写。它们可以重叠，和视频自己的声音相加；视频的 `volume` 不影响它们，整个视频的淡入淡出会影响。超出视频结尾的部分会剪掉，`fadeOutUs` 也就在那里结束。没有声音的视频这样就有了声音。这时导出的声音是双声道、48 kHz。其中某一个出错时，错误的 `sound` 里有它的编号；它的文件缺了后面，而要用的那一段超出了还在的部分，导出也会这样报 `incomplete`（见下文；播放时从那里起它没有声音）。它们不属于剪辑（edit），因为文件不是普通数据。
 
-**太响的地方**会压到 -3 dB：在它到来前 5 毫秒压下来，过后再慢慢恢复，而不是直接削掉。只在有 `sounds`，或者有大于 1 的 `volume` 时才这样做。这时导出的声音是双声道、48 kHz，画面会重新编码（问能不能复制时，`plan` 给的原因是 `volume`）。两样都没有，声音就保持原来的响度。
+**太响的地方**会压到 -3 dB：在它到来前 5 毫秒压下来，过后再慢慢恢复，而不是直接削掉。只在有 `sounds`，或者有大于 1 的 `volume` 时才这样做。这时导出的声音是双声道、48 kHz，未改动的画面仍原样复制（`plan` 返回 `copy.possible: true, sound: 'encode'`）。两样都没有，声音就保持原来的响度。
 
 **在视频上叠图片**，比如标题：`overlays` 是 `[{ image, x, y, width, height, fromUs, untilUs }]`，最多 10,000 个，用于 `plan` 和 `export`。`image` 是一个 `ImageBitmap`，仍然归网页所有；也可以是图片文件（PNG）的 `Blob`，像字幕那样有几百个时，占的内存少得多；位置按画面的比例写（0 到 1，可以伸出边缘，超出的部分剪掉）；时间是剪辑后视频的时间，不包含 `untilUs` 那一刻。都不写，就是从头到尾盖住整个画面。后面的叠在前面的上面。图片的像素数和它盖住的区域正好一样时，会原样放上去，所以网页应该按 `plan` 给的 `width` 和 `height` 来画标题，边缘对齐整数像素；不一样的会放大或缩小。**网页要自己显示同样的图片**，放在 `frame` 和 `play` 的画面上方：这样拖动图片时，不用每一步都重新取画面。视频的淡入淡出不影响它们。完全看不到的图片（在画面外，或者在视频结束后才开始）会略过。
 
@@ -129,7 +129,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 
 ## 它怎么工作
 
-FFmpeg 负责读写封装格式、运行滤镜和处理声音。只要浏览器做得到，就由 WebCodecs（浏览器自带的编解码接口）解码画面，再编码成 H.264；`src/codecs.js` 会拿这条流的具体参数去问浏览器。做不到，或者中途失败，就由 FFmpeg 接手。**它编码的 MPEG-4 Part 2 画面在桌面播放器里能放，在浏览器里放不了**：这份构建没有 H.264 编码器，因为 x264 是 GPL 许可。`encodedBy` 说明用的是哪一个。
+FFmpeg 负责读写封装格式和运行滤镜。只要浏览器做得到，就由 WebCodecs（浏览器自带的编解码接口）解码画面，再编码成 H.264；`src/codecs.js` 会拿这条流的具体参数去问浏览器。做不到，或者中途失败，就由 FFmpeg 接手。**它编码的 MPEG-4 Part 2 画面在桌面播放器里能放，在浏览器里放不了**：这份构建没有 H.264 编码器，因为 x264 是 GPL 许可。`encodedBy` 说明用的是哪一个。凡是需要重新编码声音的导出（包括只转了画面、调低音量，不仅限于配乐或放大音量），浏览器支持时优先用 WebCodecs `AudioEncoder`（`src/sound-encoder.js`）编成 48 kHz 双声道 AAC-LC（单声道或 44.1 kHz 源片会转为 48 kHz 双声道），否则自动回退到 FFmpeg 的 `aac`（`twoloop`）；`soundBy` 说明实际由谁编码，未动声音的原样复制仍逐字节不变。
 
 **颜色**：输出的画面是 8 位的 BT.601 或 BT.709，基色按文件写明的来，没写就当作 BT.709。HDR（HLG 和 PQ）会转成 BT.709，屏幕显示和导出都一样。由 FFmpeg 转换时，亮度和浏览器在普通屏幕上显示这种影片时一样：SDR 的白色（203 cd/m²）变成最大亮度的一半，也就是 255 里的 187，剩下的留给更亮的内容，最高到 1000 cd/m²。屏幕显示不了的鲜艳颜色，会比浏览器里淡一些；浏览器是直接截断。
 

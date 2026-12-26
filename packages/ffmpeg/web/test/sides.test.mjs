@@ -431,7 +431,7 @@ test('a transition changes neither the sound nor how long the film is, and its p
     const { copied } = await media.export(single);
     await media.close();
     return [copy, copied];
-  }, edit), [{ possible: false, because: 'transition' }, false]);
+  }, edit), [{ possible: false, because: 'transition', sound: 'encode' }, false]);
 });
 
 test('images lie on top of a transition', async () => {

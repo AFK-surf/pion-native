@@ -9,6 +9,7 @@ import { AHEAD_US } from './pace.js';
 import { framesOf } from './timeline.js';
 import { mixFor } from './mix.js';
 import { Sides } from './side.js';
+import { SoundEncoder } from './sound-encoder.js';
 import { mayBreakOff } from './whole.js';
 
 // WebCodecs' names for pixel formats, and FFmpeg's.
@@ -447,7 +448,7 @@ export class Pump {
       await this.runParts(tick);
     } catch (error) {
       // What the encoder failed at has nothing to do with the file that is read.
-      if (error.outside !== 'encode' && error !== this.signal?.reason) error.input ??= this.input;
+      if (error.outside !== 'encode' && error.outside !== 'audio-encode' && error !== this.signal?.reason) error.input ??= this.input;
       throw error;
     }
   }
@@ -916,13 +917,105 @@ class BridgeCoder {
 }
 
 /**
+ * Shared audio pipeline for both `copyPictures` (COPY.PICTURES) and `transcode`: pulls filtered 48 kHz
+ * PCM from `job`, optionally mixes added sound tracks / raised volume through `mix`, and feeds either
+ * WebCodecs `SoundEncoder` (queuing raw AAC-LC packets into `job.writeAudioPacket`) or FFmpeg's AAC
+ * encoder (`job.pushSound` when `mix !== null && soundEncoderInfo === null`).
+ */
+function openAudioPipe(job, { mix, soundEncoderInfo, total, hasOwnSound, signal, onError, check }) {
+  const audioPackets = [];
+  let audioDone = false;
+  const soundEncoder = soundEncoderInfo !== null
+    ? new SoundEncoder({
+        config: soundEncoderInfo.config,
+        priming: soundEncoderInfo.priming,
+        sampleRate: soundEncoderInfo.sampleRate,
+        channels: soundEncoderInfo.channels,
+        signal,
+        onPacket: (pkt) => audioPackets.push(pkt),
+      })
+    : null;
+  if (soundEncoder !== null && onError) soundEncoder.failed.catch(onError);
+
+  const drainPackets = (wrap = (f) => f()) => {
+    while (audioPackets.length > 0) {
+      const { bytes, ptsSamples, durSamples } = audioPackets.shift();
+      wrap(() => job.writeAudioPacket(bytes, ptsSamples, durSamples));
+    }
+  };
+
+  const drain = async (wrap = (f) => f()) => {
+    drainPackets(wrap);
+    if (mix !== null) {
+      for (let n = 1; !mix.done; n++) {
+        for (let own = null; !mix.ended && (own = wrap(() => job.pullSound())) !== null; ) mix.take(own);
+        // Where the video has no sound of its own, this keeps in step with the pictures, for the order in the file.
+        const piece = mix.next(mix.ended ? total : hasOwnSound ? 0 : wrap(() => job.positionUs()) + 1e6);
+        if (piece === null) break;
+        if (soundEncoder !== null) {
+          await soundEncoder.encode(piece);
+          drainPackets(wrap);
+        } else {
+          wrap(() => job.pushSound(piece));
+        }
+        if (n % 50 === 0) {
+          await breathe(); // it can be an hour of it at once, where the video's own sound ended early
+          check();
+        }
+      }
+      if (mix.done) audioDone = true;
+    } else if (soundEncoder !== null) {
+      for (let n = 1; !audioDone; n++) {
+        const own = wrap(() => job.pullSound());
+        if (own === null) break;
+        if (own === false) {
+          audioDone = true;
+          break;
+        }
+        await soundEncoder.encode(own);
+        drainPackets(wrap);
+        if (n % 50 === 0) {
+          await breathe();
+          check();
+        }
+      }
+    }
+    drainPackets(wrap);
+  };
+
+  const finish = async (wrap = (f) => f()) => {
+    await drain(wrap);
+    if (soundEncoder !== null) {
+      await soundEncoder.flush();
+      drainPackets(wrap);
+    }
+  };
+
+  const close = () => {
+    soundEncoder?.close();
+    audioPackets.length = 0;
+  };
+
+  return {
+    soundEncoder,
+    get done() {
+      return mix !== null ? mix.done : audioDone;
+    },
+    drain,
+    drainPackets,
+    finish,
+    close,
+  };
+}
+
+/**
  * Runs an export whose pictures go into `output` as they are, with the sound too where `copy` is COPY.ALL or COPY.PARTS.
  * Accepts either a single `{ blob, info }` or joined `{ inputs }` matching `edit.parts[{ file, ... }]`.
  * When `smartRuns` is given, non-keyframe H.264 boundaries are bridged via WebCodecs while interior GOPs are copied verbatim.
  * Gives what `transcode` gives. Where FFmpeg or a bridge codec finds on the way that it cannot be, the error has `copying`.
  */
 export async function copyPictures(ff, {
-  blob, output, info, inputs = null, edit, size, copy, sound, smartRuns = null, smartDecoders = null, smartDecoder = null, smartEncoder = null, signal, onProgress,
+  blob, output, info, inputs = null, edit, size, copy, sound, sounds = [], soundEncoder = null, smartRuns = null, smartDecoders = null, smartDecoder = null, smartEncoder = null, signal, onProgress,
 }) {
   const sources = inputs && inputs.length > 0 ? inputs : [{ number: undefined, blob, info }];
   const joined = inputs !== null && inputs.length > 0 && edit.parts.some((p) => p.file !== null && p.file !== undefined);
@@ -944,18 +1037,30 @@ export async function copyPictures(ff, {
       throw error;
     }
   };
+  const hasOwnSound = sound && sources.some((s) => s.info.audio !== null);
+  const mix = copy === COPY.PICTURES ? mixFor(ff, sounds, edit, hasOwnSound) : null;
+  const hasOutSound = copy === COPY.PICTURES ? (hasOwnSound || mix !== null) : hasOwnSound;
+  const audioInfo = copy === COPY.PICTURES && hasOutSound ? soundEncoder : null;
   const parts = jobParts(streamOf, edit, size, { input: (part) => inputOf.get(joined ? part.file : undefined) });
   const copyParts = copy === COPY.ALL ? [{ ...parts[0], endUs: parts.at(-1).endUs }] : parts;
   const copyFlags = smartRuns !== null || sources.length > 1 ? copy | COPY.SMART_VIDEO : copy;
   const from = sources.length > 1
     ? sources.map((s) => ({ blob: s.blob, decodeOutside: true, sound: sound && s.info.audio !== null, cutShort: mayBreakOff(s.info) }))
     : sources[0].blob;
-  const job = copying(() => ff.openJob(from, output, {
-    parts: copyParts, copy: copyFlags, joined: sources.length > 1, video: true, audio: sound && sources.some((s) => s.info.audio !== null),
-    cutShort: mayBreakOff(sources[0].info),
-    decodeOutside: false, encodeOutside: false, width: 0, height: 0, fpsNum: 0, fpsDen: 0, videoBitRate: 0, audioBitRate: AUDIO_BIT_RATE,
-    videoFilters: '', audioFilters: audioFilters(edit),
-  }));
+  let job;
+  try {
+    job = copying(() => ff.openJob(from, output, {
+      parts: copyParts, copy: copyFlags, joined: sources.length > 1, video: true, audio: hasOwnSound,
+      mix: mix !== null, encodeAudio: audioInfo !== null, audioPadding: audioInfo?.priming ?? 0,
+      cutShort: mayBreakOff(sources[0].info),
+      decodeOutside: false, encodeOutside: false, width: 0, height: 0, fpsNum: 0, fpsDen: 0, videoBitRate: 0,
+      audioBitRate: audioInfo?.bitRate ?? AUDIO_BIT_RATE,
+      videoFilters: '', audioFilters: audioFilters(edit),
+    }));
+  } catch (error) {
+    mix?.close();
+    throw error;
+  }
   job.enablePrefetch();
   const bridgeAbort = new AbortController();
   let abort;
@@ -971,6 +1076,17 @@ export async function copyPictures(ff, {
     bridgeAbort.signal.addEventListener('abort', () => reject(bridgeAbort.signal.reason));
   });
   bridgeAborted.catch(() => {});
+
+  let audioPipe = null;
+  const checkCopy = () => {
+    signal?.throwIfAborted();
+    audioPipe?.soundEncoder?.check();
+  };
+  const raceStop = (promise) => {
+    const racers = [promise, aborted];
+    if (audioPipe?.soundEncoder) racers.push(audioPipe.soundEncoder.failed);
+    return Promise.race(racers);
+  };
 
   // Build ordered bridge queue so the next bridge encodes on hardware Media Engine while the current run copies.
   const bridgeQueue = [];
@@ -1021,10 +1137,13 @@ export async function copyPictures(ff, {
     for (const pkt of packets) {
       copying(() => job.writeBridgePacket(pkt.bytes, pkt.ptsUs, pkt.durUs, pkt.key));
       const written = output.settle();
-      if (written) await Promise.race([written, aborted]);
+      if (written) await raceStop(written);
     }
   };
   try {
+    if (mix !== null || audioInfo !== null) {
+      audioPipe = openAudioPipe(job, { mix, soundEncoderInfo: audioInfo, total, hasOwnSound, signal, check: checkCopy });
+    }
     let peak = ff.memoryBytes;
     let told = performance.now();
     let runIdx = 0;
@@ -1036,12 +1155,13 @@ export async function copyPictures(ff, {
     }
     for (;;) {
       const step = copying(() => job.step());
+      if (audioPipe !== null) await audioPipe.drain(copying);
       const written = output.settle();
-      if (written) await Promise.race([written, aborted]);
+      if (written) await raceStop(written);
       const ready = job.settleInputs();
-      if (ready) await Promise.race([ready, aborted]);
+      if (ready) await raceStop(ready);
       await breathe();
-      signal?.throwIfAborted();
+      checkCopy();
       if (performance.now() - told > 100) {
         peak = Math.max(peak, ff.memoryBytes);
         onProgress?.(Math.min(1, job.positionUs() / total));
@@ -1065,6 +1185,11 @@ export async function copyPictures(ff, {
         break;
       }
     }
+    if (audioPipe !== null) {
+      await audioPipe.finish(copying);
+      const written = output.settle();
+      if (written) await raceStop(written);
+    }
     copying(() => job.finish());
     const counts = copying(() => job.videoFrames());
     const expectedTotal = expectedBridgePackets + counts.copied;
@@ -1074,11 +1199,18 @@ export async function copyPictures(ff, {
       throw Object.assign(browserError('encode', new Error(msg)), { copying: true, videoCopyFailed: true });
     }
     onProgress?.(1);
-    return { memoryBytes: Math.max(peak, ff.memoryBytes), decodedBy: null, encodedBy: null, lengthUs: total };
+    const soundKind = !hasOutSound ? 'none' : copy === COPY.PICTURES ? 'encode' : 'copy';
+    return {
+      memoryBytes: Math.max(peak, ff.memoryBytes), decodedBy: null, encodedBy: null, lengthUs: total,
+      sound: soundKind,
+      soundBy: soundKind === 'encode' ? (audioInfo !== null ? 'browser' : 'ffmpeg') : null,
+    };
   } finally {
     signal?.removeEventListener('abort', abort);
     if (!bridgeAbort.signal.aborted) bridgeAbort.abort(new DOMException('Export finished.', 'AbortError'));
     if (inflight !== null) await inflight.promise.catch(() => {});
+    audioPipe?.close();
+    mix?.close();
     coder?.close();
     job.close();
   }
@@ -1157,20 +1289,32 @@ export async function runExport(pump, { tick, isDone, flush, hasPictures }) {
  * Runs the export into `output`: `inputs`, `ofPart`, `joined` and `stream` are as `inputsOf` gives them. Returns what was
  * done; throws the signal's reason when it is aborted.
  */
-export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size, encoder, sound = true, sounds = [], overlays = [], signal, onProgress, stall: stallOpts = null }) {
+export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size, encoder, sound = true, sounds = [], soundEncoder = null, overlays = [], signal, onProgress, stall: stallOpts = null }) {
   const total = lengthUs(edit);
   const fps = size.fpsNum / size.fpsDen;
-  const mix = mixFor(ff, sounds, edit, sound);
-  const { job, parts } = openExport(ff, { inputs, ofPart, joined, stream, edit, size }, output, {
-    audio: sound, mix: mix !== null, encodeOutside: encoder !== null,
-    videoBitRate: videoBitRate(size, encoder !== null), audioBitRate: AUDIO_BIT_RATE, audioFilters: audioFilters(edit),
-  });
+  const hasOwnSound = sound && inputs.some((one) => one.info.audio !== null);
+  const mix = mixFor(ff, sounds, edit, hasOwnSound);
+  const hasOutSound = hasOwnSound || mix !== null;
+  const audioInfo = hasOutSound ? soundEncoder : null;
+  let job, parts;
+  try {
+    ({ job, parts } = openExport(ff, { inputs, ofPart, joined, stream, edit, size }, output, {
+      audio: hasOwnSound, mix: mix !== null, encodeOutside: encoder !== null,
+      encodeAudio: audioInfo !== null, audioPadding: audioInfo?.priming ?? 0,
+      videoBitRate: videoBitRate(size, encoder !== null), audioBitRate: audioInfo?.bitRate ?? AUDIO_BIT_RATE,
+      audioFilters: audioFilters(edit),
+    }));
+  } catch (error) {
+    mix?.close();
+    throw error;
+  }
 
   const packets = []; // encoded, not yet in the file
   let numberDue = 0; // no picture before this one can still go into the file
   let keyAt = -Infinity;
   let ended = stream === null || encoder === null;
   let enc = null;
+  let audioPipe = null;
   let encodedCount = 0;
   let receivedCount = 0;
   const pendingFrames = new Set();
@@ -1204,24 +1348,12 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
       }
     });
   };
-  const mixSound = async () => {
-    for (let n = 1; !mix.done; n++) {
-      for (let own = null; !mix.ended && (own = job.pullSound()) !== null; ) mix.take(own);
-      // Where the video has no sound of its own, this keeps in step with the pictures, for the order in the file.
-      const piece = mix.next(mix.ended ? total : sound ? 0 : job.positionUs() + 1e6);
-      if (piece === null) break;
-      job.pushSound(piece);
-      if (n % 50 > 0) continue;
-      await breathe(); // it can be an hour of it at once, where the video's own sound ended early
-      pump.check();
-    }
-  };
   const move = async () => {
     while (packets.length > 0) {
       const { bytes, number, key } = packets.shift();
       job.writePacket(bytes, number, key);
     }
-    if (mix !== null) await mixSound();
+    if (audioPipe !== null) await audioPipe.drain();
     // Where FFmpeg encodes, that goes on within `join`.
     if (sides !== null && encoder === null) while (job.waits && sides.join());
     while (!ended && enc.encodeQueueSize < STALL_QUEUE) {
@@ -1242,6 +1374,16 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
 
   try {
     await layOver(job, overlays, size, signal);
+    if (mix !== null || audioInfo !== null) {
+      audioPipe = openAudioPipe(job, {
+        mix, soundEncoderInfo: audioInfo, total, hasOwnSound, signal,
+        onError: (err) => pump.fail(err),
+        check: () => {
+          pump.check();
+          audioPipe?.soundEncoder?.check();
+        },
+      });
+    }
     sides?.begin(job);
     if (encoder !== null && stream !== null) {
       enc = encoding(() => new VideoEncoder({
@@ -1282,21 +1424,25 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
         peak = Math.max(peak, ff.memoryBytes);
         onProgress?.(Math.min(1, job.positionUs() / total));
       },
-      isDone: () => ended && mix?.done !== false && !(sides !== null && job.waits),
-      flush: enc && (async () => {
-        watch?.flushing(enc.encodeQueueSize, now());
-        await Promise.race([enc.flush(), aborted, stalled]).catch((error) => {
-          throw signal?.aborted ? signal.reason : (pump.failure ?? browserError('encode', error));
-        });
-        await pump.settle();
+      isDone: () => ended && (audioPipe === null || audioPipe.done) && !(sides !== null && job.waits),
+      flush: (audioPipe !== null || enc !== null) ? (async () => {
+        if (audioPipe !== null) await audioPipe.finish();
+        if (enc !== null) {
+          watch?.flushing(enc.encodeQueueSize, now());
+          await Promise.race([enc.flush(), aborted, stalled]).catch((error) => {
+            throw signal?.aborted ? signal.reason : (pump.failure ?? browserError('encode', error));
+          });
+          await pump.settle();
+        }
         pump.check();
+        audioPipe?.soundEncoder?.check();
         // Before it is asked whether there is any picture at all: an encoder that gave none is no decoder that did.
-        if (receivedCount === encodedCount && pendingFrames.size === 0 && packets.length === 0) return;
+        if (enc === null || (receivedCount === encodedCount && pendingFrames.size === 0 && packets.length === 0)) return;
         const missing = [...pendingFrames].slice(0, 8).join(',');
         const msg = `video encoder frame mismatch: fed ${encodedCount}, encoded ${receivedCount}, missing [${missing}]`;
         console.warn(`[ffmpeg/web] ${msg}`);
         throw Object.assign(browserError('encode', new Error(msg)), { retryEncode: true });
-      }),
+      }) : null,
       hasPictures: () => job.positionUs() > 0,
     });
     if (stream === null && job.positionUs() === 0) throw new FfmpegError(NO_SOUND, 'no sound could be decoded');
@@ -1311,6 +1457,8 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     onProgress?.(1);
     return {
       memoryBytes: Math.max(peak, ff.memoryBytes), ...madeBy(inputs, encoder), lengthUs: total,
+      sound: hasOutSound ? 'encode' : 'none',
+      soundBy: hasOutSound ? (audioInfo !== null ? 'browser' : 'ffmpeg') : null,
     };
   } finally {
     if (stallTimer !== null) clearInterval(stallTimer);
@@ -1318,6 +1466,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     pump.close();
     if (enc !== null && enc.state !== 'closed') enc.close();
     await sides?.close();
+    audioPipe?.close();
     mix?.close();
     job.close();
   }

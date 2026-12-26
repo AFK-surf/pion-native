@@ -18,6 +18,7 @@
 // export: pion_ffmpeg_web_job_step pion_ffmpeg_web_job_hurry
 // export: pion_ffmpeg_web_job_frame pion_ffmpeg_web_job_push pion_ffmpeg_web_job_push_end
 // export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_push_sound pion_ffmpeg_web_job_packet
+// export: pion_ffmpeg_web_job_audio_packet
 // export: pion_ffmpeg_web_job_overlay pion_ffmpeg_web_job_copy_window pion_ffmpeg_web_job_bridge_packet
 // export: pion_ffmpeg_web_job_video_frames pion_ffmpeg_web_job_join
 // export: pion_ffmpeg_web_job_position pion_ffmpeg_web_job_finish pion_ffmpeg_web_job_close
@@ -78,9 +79,11 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t reader, uint8_t **out, int64_t *inf
 #define PION_FFMPEG_JCFG_THREADS   10
 #define PION_FFMPEG_JCFG_COPY      11 // 0: encode, 1: copy pictures (re-encode sound), 2: copy both (whole file), 3: copy pictures + smart-cut AAC sound
 #define PION_FFMPEG_JCFG_INPUTS    12 // 0: one input as it is; else how many are joined, see job_open
-#define PION_FFMPEG_JCFG_MIX       13 // 1: the output has sound, whether the input has any or not, and the caller gives it; not with COPY
-#define PION_FFMPEG_JCFG_CUT_SHORT 14 // 1: the one input is known to lack its end, as PION_FFMPEG_INPUT_CUT_SHORT for joined ones
-#define PION_FFMPEG_JCFG_CELLS     15
+#define PION_FFMPEG_JCFG_MIX           13 // 1: the output has sound, whether the input has any or not, and the caller gives it (allowed with COPY_PICTURES, not COPY_ALL/COPY_PARTS)
+#define PION_FFMPEG_JCFG_CUT_SHORT     14 // 1: the one input is known to lack its end, as PION_FFMPEG_INPUT_CUT_SHORT for joined ones
+#define PION_FFMPEG_JCFG_ENCODE_AUDIO  15 // 1: the caller encodes the output sound as raw 48 kHz stereo AAC-LC packets via job_audio_packet
+#define PION_FFMPEG_JCFG_AUDIO_PADDING 16 // initial encoder priming samples (in 48 kHz ticks) when JCFG_ENCODE_AUDIO is 1
+#define PION_FFMPEG_JCFG_CELLS         17
 
 #define PION_FFMPEG_JOB_COPY_PICTURES    1
 #define PION_FFMPEG_JOB_COPY_ALL         2
@@ -187,6 +190,10 @@ int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t widt
 int32_t pion_ffmpeg_web_job_join(int64_t h, int64_t side, const int64_t *cells);
 // One encoded picture, in decoding order; `number` is the frame number `pull` gave.
 int32_t pion_ffmpeg_web_job_packet(int64_t h, const uint8_t *data, int64_t len, int64_t number, int32_t key);
+// One raw AAC-LC audio packet encoded outside FFmpeg (when PION_FFMPEG_JCFG_ENCODE_AUDIO is 1),
+// stamped in 48 kHz samples (`pts_samples` may be negative for priming frames; `dur_samples` in 1..4096).
+int32_t pion_ffmpeg_web_job_audio_packet(int64_t h, const uint8_t *data, int64_t len, int64_t pts_samples,
+                                         int32_t dur_samples);
 
 // For a PION_FFMPEG_JOB_COPY_SMART_VIDEO job: restricts verbatim video packet copying of the current (or upcoming,
 // when paused at PION_FFMPEG_JOB_PART) run to `[copy_start_us, copy_end_us)` in input microseconds.

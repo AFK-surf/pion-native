@@ -183,6 +183,7 @@ export class Ffmpeg {
       Number(inputs[0].decodeOutside), Number(o.encodeOutside), Number(o.video), Number(o.audio),
       o.width, o.height, o.fpsNum, o.fpsDen, o.videoBitRate, o.audioBitRate, o.threads ?? 1, o.copy ?? COPY.NONE, o.joined ? inputs.length : 0,
       Number(o.mix ?? false), Number(inputs[0].cutShort ?? false),
+      Number(o.encodeAudio ?? false), o.audioPadding ?? 0,
       ...(o.joined ? inputs.map(({ decodeOutside, sound, cutShort = false }) => Number(decodeOutside) + 2 * Number(sound) + 4 * Number(cutShort)) : []),
     ];
     try {
@@ -434,6 +435,12 @@ class Job {
   writePacket(bytes, number, key) {
     const { ff } = this;
     ff.withBytes(bytes, (p, n) => this.check(ff.core._pion_ffmpeg_web_job_packet(this.handle, p, n, BigInt(number), Number(key))));
+  }
+
+  /** Writes one raw AAC-LC audio packet encoded outside FFmpeg, stamped in 48 kHz samples. */
+  writeAudioPacket(bytes, ptsSamples, durSamples) {
+    const { ff } = this;
+    ff.withBytes(bytes, (p, n) => this.check(ff.core._pion_ffmpeg_web_job_audio_packet(this.handle, p, n, BigInt(Math.round(ptsSamples)), Math.round(durSamples))));
   }
 
   /** Restricts verbatim video copying of the current (or upcoming) run to `[copyStartUs, copyEndUs)` in input time. */

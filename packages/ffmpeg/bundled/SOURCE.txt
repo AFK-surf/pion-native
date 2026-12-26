@@ -2,10 +2,12 @@ This program uses libraries of the FFmpeg project (https://ffmpeg.org) under the
 License, version 2.1 or later (COPYING.LGPLv2.1). FFmpeg is a trademark of Fabrice Bellard, the originator of
 the FFmpeg project.
 
-FFmpeg @VERSION@ and what is linked into it are unmodified. sources.tsv lists the address and the SHA-256 of
-every source archive, BUILD.txt the compiler and the configure line. The scripts that build these libraries
-are in the directory packages/ffmpeg/bundled of https://github.com/AFK-surf/pion-native; the Linux and Windows
-libraries also contain files of its shims/, under the MIT licence.
+sources.tsv lists the address and the SHA-256 of the source archives of FFmpeg @VERSION@ and of what is linked
+into it, BUILD.txt the compiler and the configure line. The scripts that build these libraries are in the
+directory packages/ffmpeg/bundled of https://github.com/AFK-surf/pion-native; the Linux and Windows libraries
+also contain files of its shims/, under the MIT licence. The sources are unmodified but for the lines that
+build.sh changes there: two of SVT-AV1 (the sizes of two buffers) and, for macOS and iOS, one of FFmpeg's
+libavformat/tls_securetransport.c (it may read the file that the option ca_file names).
 
 You may replace the libraries by your own build of them. The other files here are the licences of what they
 contain.

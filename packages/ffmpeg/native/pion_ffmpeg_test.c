@@ -1614,8 +1614,8 @@ static void test_usual_bits(void) {
         if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
             continue;
         }
-        int64_t usual = (int64_t)((i == 0 ? 20e6 : 8e6) * pow(640.0 * 360 / (1920 * 1080), 0.75) * pow(FPS / 30.0, 0.75));
-        int64_t size = noisy(encoder, "", 0), same = noisy(encoder, i == 0 ? "qmin=24" : "", usual);
+        int64_t usual = (int64_t)(20e6 * pow(640.0 * 360 / (1920 * 1080), 0.75) * pow(FPS / 30.0, 0.75));
+        int64_t size = noisy(encoder, "", 0), same = noisy(encoder, i == 0 ? "qmin=24" : "rate_control=quality\nquality=65", usual);
         int64_t less = noisy(encoder, "", usual / 16);
         int64_t said = noisy(encoder, "b=400000", 0);
         printf("%s: %lld bytes when nothing is said, %lld with %lld bits, %lld with a sixteenth\n", encoder, (long long)size,

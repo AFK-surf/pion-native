@@ -6411,7 +6411,7 @@ static int64_t usual_bits(const AVCodec *codec, int width, int height, AVRationa
     double fps = rate.num > 0 && rate.den > 0 ? av_q2d(rate) : 25;
     double much = pow((double)width * height / (1920.0 * 1080.0), 0.75) * pow(fps / 30, 0.75);
     double each = d != NULL && (d->props & AV_CODEC_PROP_INTRA_ONLY) != 0 ? 60e6
-                  : strcmp(codec->name, "libopenh264") == 0               ? 20e6
+                  : strcmp(codec->name, "libopenh264") == 0 || strcmp(codec->name, "h264_mf") == 0 ? 20e6
                   : codec->id == AV_CODEC_ID_H264                         ? 8e6
                   : codec->id == AV_CODEC_ID_HEVC || codec->id == AV_CODEC_ID_AV1 || codec->id == AV_CODEC_ID_VP9 ? 5e6
                                                                           : 14e6;
@@ -6424,6 +6424,11 @@ static void set_usual_rate(AVCodecContext *c, const AVCodec *codec, int width, i
     c->bit_rate = usual_bits(codec, width, height, rate);
     if (strcmp(codec->name, "libopenh264") == 0) {
         c->qmin = 24;
+    } else if (strcmp(codec->name, "h264_mf") == 0) {
+        // Whatever rate it is told it fills, with easy films too, and hard ones need more. So by how good it looks; the
+        // rate is for an encoder of the graphics card that knows no such thing.
+        (void)av_opt_set(c->priv_data, "rate_control", "quality", 0);
+        (void)av_opt_set_int(c->priv_data, "quality", 65, 0);
     }
 }
 

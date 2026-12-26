@@ -315,6 +315,8 @@ SLIM_DEMUXERS="$SLIM_DEMUXERS nut"
 
 configure_ffmpeg() {
   s=$(source_of ffmpeg); mkdir -p "$WORK/ffmpeg"; cd "$WORK/ffmpeg"
+  # With SecureTransport FFmpeg opens `ca_file` by the rules for what the server names, and those allow no file.
+  case "$OS" in macos|ios*) in_source "$s/libavformat/tls_securetransport.c" 's|h->protocol_whitelist, h->protocol_blacklist|"file", NULL|' ;; esac
   set -- --prefix=/ffmpeg --libdir=/ffmpeg/lib --shlibdir=/ffmpeg/lib --arch="$ARCH" \
     --cc="$CC" --cxx="$CXX" --ar="$AR" --ranlib="$RANLIB" --nm="$NM" --strip="$STRIP" \
     --enable-shared --disable-static --enable-pic --disable-debug --disable-autodetect \

@@ -78,6 +78,11 @@ fn run(world : World, option : String) -> Result[Unit, ffmpeg::FfmpegError] {
         io_println(world, h)
       }
     }
+    // -hwaccel -hwaccel_output_format -init_hw_device -filter_hw_device: ffmpeg -hwaccel auto -i x264.mp4 -c:v mpeg4 -b:v 2M -c:a aac out.mp4
+    "-hwaccel" => {
+      let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "mpeg4", bit_rate: 2000000L }
+      ffmpeg::transcode("x264.mp4", "out.mp4", video=Some(video), hardware=ffmpeg::Hardware::Auto)?
+    }
     // -f: ffmpeg -i in.mp4 -f matroska out.dat
     "-f" => {
       let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "matroska" }

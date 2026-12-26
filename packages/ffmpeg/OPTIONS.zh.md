@@ -169,12 +169,12 @@
 
 | 选项 | 干什么 | 我们怎么写 | 状态 |
 | --- | --- | --- | --- |
-| `-hwaccel` | 用显卡解码 | 只有 `Reader` 可以，写 [`ReadOptions`](API.md#readoptions) 的 `hardware: ffmpeg::Hardware::Auto`；`transcode` 只用处理器解码 | 还不能（值得做） |
+| `-hwaccel` | 用显卡解码 | [`ReadOptions`](API.md#readoptions)、[`Clip`](API.md#clip) 或 [`transcode`](API.md#transcode) 里写 `hardware: ffmpeg::Hardware::Auto` | 能 |
 | `-hwaccels` | 列出这份 FFmpeg 认识哪几种 | `ffmpeg::hwaccels()` | 能，比过 |
 | `-hwaccel_device` | 用哪张显卡解码 | 用系统排第一的那张 | 还不能（先不做） |
-| `-hwaccel_output_format` | 画面留在显存里 | 只有 `Reader` 在 macOS 和 iOS 上可以，给要显示画面的程序用：[`ReadOptions`](API.md#readoptions) 的 `surfaces` 加 [`Reader::read_decoded`](API.md#readerread_decoded)。别的时候每一帧都会取回内存 | 还不能（值得做） |
-| `-init_hw_device` | 打开一张显卡，给解码、滤镜和编码一起用 | 各自打开排第一的那张；滤镜不能在显卡上跑 | 还不能（值得做） |
-| `-filter_hw_device` | 滤镜用其中哪一张 | 同 `-init_hw_device` | 还不能（值得做） |
+| `-hwaccel_output_format` | 画面留在显存里 | 给播放器显示：[`ReadOptions`](API.md#readoptions) 的 `surfaces` 加 [`Reader::read_decoded`](API.md#readerread_decoded)（macOS、iOS）。转码时在 [`Clip`](API.md#clip) 或 [`transcode`](API.md#transcode) 里写 `hardware: ffmpeg::Hardware::Auto`，解码器和编码器在同一张卡上且无用户滤镜或色彩转换时自动显存直通；[`Transcoder::hardware`](API.md#transcoderhardware) 返回 `decode`、`scale`、`encode`、`zero_copy` | 能 |
+| `-init_hw_device` | 打开一张显卡，给解码、滤镜和编码一起用 | [`Transcoder`](API.md#transcoder) 开 `hardware: ffmpeg::Hardware::Auto` 时自动共享同一设备（用默认那张，选不了） | 能 |
+| `-filter_hw_device` | 滤镜用其中哪一张 | 同 `-init_hw_device`：色彩一致时自动在显存内缩放（`scale_cuda`、`scale_vaapi`），有用户滤镜或色彩变化时取回内存 | 能 |
 | `-vaapi_device` | VAAPI 用哪张显卡 | 用系统排第一的那张 | 还不能（先不做） |
 | `-qsv_device` | Quick Sync 用哪张显卡 | 用系统排第一的那张 | 还不能（先不做） |
 

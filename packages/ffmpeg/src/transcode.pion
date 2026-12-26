@@ -47,6 +47,8 @@ extern "C" fn pion_ffmpeg_transcode_step(h : Int64, budget_ms : Int, info : Ptr)
 extern "C" fn pion_ffmpeg_transcode_stop(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_transcode_missing(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_transcode_fonts(h : Int64, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_transcode_set_hardware(h : Int64, index : Int, hardware : Int) -> Int
+extern "C" fn pion_ffmpeg_transcode_hardware(h : Int64, info : Ptr) -> Int
 extern "C" fn pion_ffmpeg_transcode_close(h : Int64) -> Int
 
 /// One of the files that a `Transcoder` makes. Make one with `output`.
@@ -151,8 +153,9 @@ pub fn Transcoder::open_url(
   files : Array[String] = [],
   threads : Int = 0,
   input : Option[Input] = None,
+  hardware : Hardware = Hardware::Off,
 ) -> Result[Transcoder, FfmpegError] {
-  start_transcoder(fn(h : Int64) -> Int { give_url(h, url, network, input) }, outputs, false, graph, files, threads)
+  start_transcoder(fn(h : Int64) -> Int { give_url(h, url, network, input, hardware) }, outputs, false, graph, files, threads)
 }
 
 /// The first of two passes, as `Writer::measure`: finds out how hard the pictures are to encode and writes that to the file
@@ -265,6 +268,17 @@ fn give_clip(h : Int64, c : Clip) -> Int {
     },
   )
   let _ = text.length()
+  if rc == 0 {
+    match c.hardware {
+      Hardware::Auto => {
+        let hrc = unsafe { pion_ffmpeg_transcode_set_hardware(h, -1, 1) }
+        if hrc != 0 {
+          return hrc
+        }
+      }
+      Hardware::Off => ()
+    }
+  }
   rc
 }
 
@@ -278,7 +292,7 @@ fn give_clips(h : Int64, clips : Array[Clip]) -> Int {
   rc
 }
 
-fn give_url(h : Int64, url : String, network : Network, input : Option[Input]) -> Int {
+fn give_url(h : Int64, url : String, network : Network, input : Option[Input], hardware : Hardware) -> Int {
   let options = match input {
     Some(i) => match input_text(i) {
       Some(text) => text
@@ -302,6 +316,12 @@ fn give_url(h : Int64, url : String, network : Network, input : Option[Input]) -
       let _ = url.length()
       let _ = text.length()
       let _ = options.length()
+      if rc == 0 {
+        match hardware {
+          Hardware::Auto => return unsafe { pion_ffmpeg_transcode_set_hardware(h, -1, 1) }
+          Hardware::Off => ()
+        }
+      }
       rc
     }
     Err(e) => e.status()
@@ -402,6 +422,26 @@ pub fn Transcoder::fonts(self : Transcoder) -> Result[Array[FontUsed], FfmpegErr
   unsafe { take_fonts(cell, n) }
 }
 
+/// Reports which stages (decode, scale, encode, zero-copy) used video hardware so far. Call before `close`.
+pub fn Transcoder::hardware(self : Transcoder) -> Result[TranscodeHardware, FfmpegError] {
+  let info = unsafe { ptr_alloc(32L) }
+  let rc = unsafe { pion_ffmpeg_transcode_hardware(self.handle, info) }
+  let out = if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(
+      TranscodeHardware::{
+        decode: unsafe { ptr_read_i64(info, 0L) } != 0L,
+        scale: unsafe { ptr_read_i64(info, 8L) } != 0L,
+        encode: unsafe { ptr_read_i64(info, 16L) } != 0L,
+        zero_copy: unsafe { ptr_read_i64(info, 24L) } != 0L,
+      },
+    )
+  }
+  unsafe { ptr_free(info) }
+  out
+}
+
 /// Closes the transcoder; later calls on any copy return `Err(BadHandle)`. Before `done` this cancels, from any thread, and
 /// removes the temporary files.
 pub fn Transcoder::close(self : Transcoder) -> Result[Unit, FfmpegError] {
@@ -441,6 +481,7 @@ pub fn transcode(
   start_us : Int64 = 0L,
   end_us : Option[Int64] = None,
   files : Array[String] = [],
+  hardware : Hardware = Hardware::Off,
 ) -> Result[Unit, FfmpegError] {
   let tracks : Array[AudioConfig] = match audio {
     Some(a) => [a]
@@ -448,7 +489,7 @@ pub fn transcode(
   }
   let config = WriterConfig::{ ..writer_config(), video, audio: tracks }
   let out = output(to, map=map, filter=filter, audio_filter=audio_filter, config=config)
-  Transcoder::open([Clip::{ ..clip(from), start_us, end_us }], [out], files=files)?.run()
+  Transcoder::open([Clip::{ ..clip(from), start_us, end_us, hardware }], [out], files=files)?.run()
 }
 
 /// `Transcoder::measure` from beginning to end, for one film: before `transcode` with the same parameters and
@@ -461,6 +502,7 @@ pub fn measure(
   start_us : Int64 = 0L,
   end_us : Option[Int64] = None,
   files : Array[String] = [],
+  hardware : Hardware = Hardware::Off,
 ) -> Result[Unit, FfmpegError] {
-  Transcoder::measure([Clip::{ ..clip(from), start_us, end_us }], stats, video, filter=filter, files=files)?.run()
+  Transcoder::measure([Clip::{ ..clip(from), start_us, end_us, hardware }], stats, video, filter=filter, files=files)?.run()
 }

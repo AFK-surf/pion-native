@@ -2507,6 +2507,19 @@ typedef struct kept {
     int shown;     // how many pictures of this packet the device has shown
 } kept_t;
 
+// While a device decodes: the video packets from the last keyframe that it has shown, for falling back to software.
+// Shared between `reader_t` and `tc_stream_t` so both handle replay, 1-based numbering, and FFmpeg 5.1 opaque identically.
+typedef struct hw_keep {
+    kept_t *at;
+    int n, cap;
+    int64_t bytes;
+    int gap;       // there were too many: a picture still to come may lack its packets
+    int catching;  // the software decoder gets `at` from `next` on, before anything new
+    int next;
+    int64_t sent;  // the number of the last video packet: they count from 1
+    int64_t first; // that of `at[0]`; the others follow without a gap
+} hw_keep_t;
+
 typedef struct input input_t; // pion_ffmpeg_input.h
 struct reader;
 struct bitmaps;
@@ -2555,14 +2568,7 @@ typedef struct reader {
     AVBufferRef *held; // one reference is the reader's, and one is of each of them, since they may outlive it
     int waits;         // there was no room for the one in `frame`
     // While a device decodes: the video packets from the last keyframe that it has shown, for `leave_device`.
-    kept_t *kept;
-    int n_kept, kept_cap;
-    int64_t kept_bytes;
-    int kept_gap;       // there were too many: a picture still to come may lack its packets
-    int catching_up;    // the software decoder gets `kept` from `kept_next` on, before anything new
-    int kept_next;
-    int64_t video_sent; // the number of the last video packet: they count from 1
-    int64_t kept_first; // that of `kept[0]`; the others follow without a gap
+    hw_keep_t keep;
     decoder_t video;
     decoder_t audio[PION_FFMPEG_MAX_TRACKS]; // the first is -1 when no sound is decoded
     int n_audio;
@@ -2708,23 +2714,35 @@ static int64_t kept_size(const AVPacket *pkt) {
     return n;
 }
 
-static void free_kept(reader_t *r, kept_t *k) {
+static void hw_keep_free_pkt(hw_keep_t *h, kept_t *k) {
     if (k->pkt != NULL) {
-        r->kept_bytes -= kept_size(k->pkt);
+        h->bytes -= kept_size(k->pkt);
         av_packet_free(&k->pkt);
     }
 }
 
-// Lets go of the first `n` packets of `r->kept`.
-static void forget_kept(reader_t *r, int n) {
+// Lets go of the first `n` packets of `h->at`.
+static void hw_keep_forget(hw_keep_t *h, int n) {
     for (int i = 0; i < n; i++) {
-        free_kept(r, &r->kept[i]);
+        hw_keep_free_pkt(h, &h->at[i]);
     }
-    r->n_kept -= n;
-    r->kept_first += n;
-    if (n > 0) {
-        memmove(r->kept, r->kept + n, (size_t)r->n_kept * sizeof(*r->kept));
+    h->n -= n;
+    h->first += n;
+    if (n > 0 && h->n > 0) {
+        memmove(h->at, h->at + n, (size_t)h->n * sizeof(*h->at));
     }
+}
+
+static void hw_keep_reset(hw_keep_t *h) {
+    hw_keep_forget(h, h->n);
+    h->gap = h->catching = 0;
+}
+
+static void hw_keep_destroy(hw_keep_t *h) {
+    hw_keep_forget(h, h->n);
+    free(h->at);
+    h->at = NULL;
+    h->cap = 0;
 }
 
 #if !defined(__EMSCRIPTEN__) // pion_ffmpeg_input.h
@@ -2779,8 +2797,7 @@ static void reader_free(reader_t *r) {
     }
 #endif
     bitmaps_free(r->bitmaps);
-    forget_kept(r, r->n_kept);
-    free(r->kept);
+    hw_keep_destroy(&r->keep);
     avcodec_free_context(&r->video.ctx);
     for (int i = 0; i < r->n_audio; i++) {
         avcodec_free_context(&r->audio[i].ctx);
@@ -2850,8 +2867,9 @@ void pion_ffmpeg_test_uncut(int on) { t_uncut = on; }
 // every stream it can do, and its own decoder for the others. Without a device nothing changes.
 // `inside` (`begins_inside`): such a film is not for VideoToolbox, which gives pictures of the right size, but from the
 // corner of the coded ones, and FFmpeg then says no more that something was to be cut off there.
-static int32_t offer_device(reader_t *r, AVCodecContext *c, const AVCodec *codec, int inside) {
-    if (r->video.ctx != NULL && r->video.ctx->hw_device_ctx != NULL) {
+static int32_t offer_device_with(reader_t *r, AVCodecContext *c, const AVCodec *codec, int inside,
+                                 AVBufferRef *(*get_dev)(void *, enum AVHWDeviceType), void *opaque) {
+    if (get_dev == NULL && r->video.ctx != NULL && r->video.ctx->hw_device_ctx != NULL) {
         c->hw_device_ctx = av_buffer_ref(r->video.ctx->hw_device_ctx);
         return c->hw_device_ctx == NULL ? PION_FFMPEG_E_NOMEM : 0;
     }
@@ -2860,14 +2878,26 @@ static int32_t offer_device(reader_t *r, AVCodecContext *c, const AVCodec *codec
         int known = (hw->device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX && !inside) ||
                     hw->device_type == AV_HWDEVICE_TYPE_VAAPI || hw->device_type == AV_HWDEVICE_TYPE_D3D11VA ||
                     (hw->device_type == AV_HWDEVICE_TYPE_CUDA && c->height % 2 == 0); // see `copy_from_cuda`
-        if (known && (hw->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0 &&
-            av_hwdevice_ctx_create(&c->hw_device_ctx, hw->device_type, NULL, NULL, 0) >= 0) {
-            r->from_corner = hw->device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
-            r->fetched = av_frame_alloc();
-            return r->fetched == NULL ? PION_FFMPEG_E_NOMEM : 0;
+        if (!known || (hw->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) == 0) {
+            continue;
+        }
+        AVBufferRef *dev = NULL;
+        if (get_dev != NULL) {
+            dev = get_dev(opaque, hw->device_type);
+        } else if (av_hwdevice_ctx_create(&dev, hw->device_type, NULL, NULL, 0) < 0) {
+            dev = NULL;
+        }
+        if (dev != NULL) {
+            c->hw_device_ctx = dev;
+            if (get_dev == NULL) {
+                r->from_corner = hw->device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
+                r->fetched = av_frame_alloc();
+                return r->fetched == NULL ? PION_FFMPEG_E_NOMEM : 0;
+            }
+            return 0;
         }
     }
-    if (PRETEND_DEVICE && !inside) {
+    if (get_dev == NULL && PRETEND_DEVICE && !inside) {
         r->from_corner = 1;
         if (r->fetched == NULL) {
             r->fetched = av_frame_alloc();
@@ -2901,9 +2931,9 @@ static int marks(AVFrame *f, int set) {
 // `c` decoded it. FFmpeg gives the pictures of an odd width as they lie on the card, one column larger; of those of an
 // odd height it takes the colours one line too high, so that they are no use: such a film is not offered the card, but
 // its size may change on the way.
-static int copy_from_cuda(AVFrame *to, const AVFrame *from, const AVCodecContext *c) {
+static int copy_from_cuda_flags(AVFrame *to, const AVFrame *from, int odd_h, int trim_w) {
     const AVHWFramesContext *in = (const void *)from->hw_frames_ctx->data;
-    if (c->height % 2 != 0 || from->height % 2 != 0) {
+    if (odd_h || from->height % 2 != 0) {
         return AVERROR(ENOSYS);
     }
     if (from->width <= 0 || from->height <= 0 || from->width > in->width || from->height > in->height) {
@@ -2923,8 +2953,14 @@ static int copy_from_cuda(AVFrame *to, const AVFrame *from, const AVCodecContext
     if (rc >= 0 && marks(to, 0)) {
         return AVERROR_EXTERNAL;
     }
-    to->width -= c->width % 2 != 0 && to->width == c->width + (int)from->crop_left + 1;
+    to->width -= trim_w ? 1 : 0;
     return rc;
+}
+
+static int copy_from_cuda(AVFrame *to, const AVFrame *from, const AVCodecContext *c) {
+    int odd_h = c->height % 2 != 0;
+    int trim_w = c->width % 2 != 0 && from->width == c->width + (int)from->crop_left + 1;
+    return copy_from_cuda_flags(to, from, odd_h, trim_w);
 }
 
 // Brings the picture in `r->frame` out of the device's memory, if it lies there.
@@ -2992,7 +3028,8 @@ static int give_delay(AVPacket *pkt, int samples) {
 
 // A decoder for `st` into `*out`, which the caller frees whatever comes back. `device`: offer it one. `*delay`: see
 // `take_delay`; NULL leaves it to the decoder, as the `ffmpeg` command does.
-static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecContext **out, int *delay) {
+static int32_t new_decoder_with(reader_t *r, const AVStream *st, int device, AVBufferRef *(*get_dev)(void *, enum AVHWDeviceType),
+                                void *opaque, AVCodecContext **out, int *delay) {
     const AVCodec *codec = input_decoder_for(r, st);
     if (codec == NULL) {
         return no_decoder(st->codecpar->codec_id);
@@ -3017,7 +3054,7 @@ static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecC
 #if LIBAVCODEC_VERSION_MAJOR >= 60
     c->flags |= AV_CODEC_FLAG_COPY_OPAQUE; // for `packet_of`
 #endif
-    int32_t offered = device ? offer_device(r, c, codec, begins_inside(st->codecpar, NULL)) : 0;
+    int32_t offered = device ? offer_device_with(r, c, codec, begins_inside(st->codecpar, NULL), get_dev, opaque) : 0;
     if (offered != 0) {
         return offered;
     }
@@ -3028,68 +3065,89 @@ static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecC
     return rc < 0 ? input_decode_err(r, st, codec, status_of(rc)) : 0;
 }
 
-// Gives the video decoder the packet with the number `n`, which its pictures then carry (`packet_of`). Times would not
-// tell one picture from another: two may have the same, a clock may be set back, and AVI has none for B-frames.
-static int send_video(reader_t *r, AVPacket *pkt, int64_t n) {
-#if LIBAVCODEC_VERSION_MAJOR >= 60
-    pkt->opaque = (void *)(intptr_t)n;
-#else
-    r->video.ctx->reordered_opaque = n;
-#endif
-    return avcodec_send_packet(r->video.ctx, pkt);
+static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecContext **out, int *delay) {
+    return new_decoder_with(r, st, device, NULL, NULL, out, delay);
 }
 
-// The kept packet that the picture in `r->frame` came with; NULL = it is not kept.
-static kept_t *packet_of(const reader_t *r) {
+// Gives the video decoder the packet with the number `n`, which its pictures then carry (`hw_keep_packet_of`). Times
+// would not tell one picture from another: two may have the same, a clock may be set back, and AVI has none for B-frames.
+static int hw_keep_send(AVCodecContext *c, AVPacket *pkt, int64_t n) {
 #if LIBAVCODEC_VERSION_MAJOR >= 60
-    int64_t n = (intptr_t)r->frame->opaque;
+    if (pkt != NULL) {
+        pkt->opaque = (void *)(intptr_t)n;
+    }
 #else
-    int64_t n = r->frame->reordered_opaque;
+    c->reordered_opaque = n;
 #endif
-    return n >= r->kept_first && n - r->kept_first < r->n_kept ? &r->kept[n - r->kept_first] : NULL;
+    return avcodec_send_packet(c, pkt);
+}
+
+// The kept packet that the picture `f` came with; NULL = it is not kept.
+static kept_t *hw_keep_packet_of(const hw_keep_t *h, const AVFrame *f) {
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+    int64_t n = (intptr_t)f->opaque;
+#else
+    int64_t n = f->reordered_opaque;
+#endif
+    return n > 0 && n >= h->first && n - h->first < h->n ? &h->at[n - h->first] : NULL;
 }
 
 // Keeps the video packet that a device is about to get as number `n`. Past KEPT_BYTES all are let go, and it starts
 // anew with the next keyframe.
-static int32_t keep(reader_t *r, const AVPacket *pkt, int64_t n) {
+static int32_t hw_keep_add(hw_keep_t *h, const AVPacket *pkt, int64_t n) {
     int64_t size = kept_size(pkt);
-    if (r->kept_bytes + size > KEPT_MAX) {
-        forget_kept(r, r->n_kept);
-        r->kept_gap = 1;
+    if (h->bytes + size > KEPT_MAX) {
+        hw_keep_forget(h, h->n);
+        h->gap = 1;
     }
-    if (size > KEPT_MAX || (r->kept_gap && r->n_kept == 0 && (pkt->flags & AV_PKT_FLAG_KEY) == 0)) {
+    if (size > KEPT_MAX || (h->gap && h->n == 0 && (pkt->flags & AV_PKT_FLAG_KEY) == 0)) {
         return 0;
     }
-    if (r->n_kept == r->kept_cap) {
-        int cap = r->kept_cap == 0 ? 64 : r->kept_cap * 2; // KEPT_BYTES bounds it
-        kept_t *more = realloc(r->kept, (size_t)cap * sizeof(*more));
+    if (h->n == h->cap) {
+        int cap = h->cap == 0 ? 64 : h->cap * 2; // KEPT_BYTES bounds it
+        kept_t *more = realloc(h->at, (size_t)cap * sizeof(*more));
         if (more == NULL) {
             return PION_FFMPEG_E_NOMEM;
         }
-        r->kept = more;
-        r->kept_cap = cap;
+        h->at = more;
+        h->cap = cap;
     }
     AVPacket *copy = av_packet_clone(pkt); // the same bytes, not a second time
     if (copy == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
-    r->kept_first = r->n_kept == 0 ? n : r->kept_first;
-    r->kept[r->n_kept++] = (kept_t){copy, 0};
-    r->kept_bytes += size;
+    h->first = h->n == 0 ? n : h->first;
+    h->at[h->n++] = (kept_t){copy, 0};
+    h->bytes += size;
     return 0;
 }
 
 // The device gave a picture of `k`: all that come later can be decoded from the last keyframe shown by then.
-static void shown(reader_t *r, kept_t *k) {
+static void hw_keep_shown(hw_keep_t *h, kept_t *k) {
     if (k == NULL) {
         return; // of a packet let go since
     }
     k->shown++;
-    int i = (int)(k - r->kept);
-    if ((k->pkt->flags & AV_PKT_FLAG_KEY) != 0 && (i > 0 || r->kept_gap)) {
-        forget_kept(r, i);
-        r->kept_gap = 0;
+    int i = (int)(k - h->at);
+    if ((k->pkt->flags & AV_PKT_FLAG_KEY) != 0 && (i > 0 || h->gap)) {
+        hw_keep_forget(h, i);
+        h->gap = 0;
     }
+}
+
+// After leaving a hardware device, returns 1 if `f` was already shown by the device and should be skipped.
+static int hw_keep_skip(const hw_keep_t *h, const AVFrame *f) {
+    kept_t *k = hw_keep_packet_of(h, f);
+    if (k != NULL && k->shown > 0) {
+        k->shown--;
+        return 1;
+    }
+    return 0;
+}
+
+static void hw_keep_start_replay(hw_keep_t *h) {
+    h->catching = 1;
+    h->next = 0;
 }
 
 // The device failed in the middle of the film, or is not for what comes now. Puts FFmpeg's own decoder in its place, for
@@ -3098,7 +3156,7 @@ static void shown(reader_t *r, kept_t *k) {
 static int leave_device(reader_t *r) {
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(r->video.ctx->pix_fmt);
     int device = r->unfit || ANY_DEVICE || (d != NULL && (d->flags & AV_PIX_FMT_FLAG_HWACCEL) != 0);
-    if (r->fetched == NULL || !device || r->kept_gap || r->n_kept == 0) {
+    if (r->fetched == NULL || !device || r->keep.gap || r->keep.n == 0) {
         return 0;
     }
     AVCodecContext *c = NULL;
@@ -3115,8 +3173,7 @@ static int leave_device(reader_t *r) {
         r->has_last_skipped = 0;
     }
     r->by_device = r->from_corner = r->unfit = 0;
-    r->catching_up = 1;
-    r->kept_next = 0;
+    hw_keep_start_replay(&r->keep);
     return 1;
 }
 
@@ -3165,8 +3222,7 @@ static void reopen_hw_video(reader_t *r) {
         }
         r->by_device = r->from_corner = r->unfit = 0;
         r->vt_dirty = 0;
-        forget_kept(r, r->n_kept);
-        r->kept_gap = r->catching_up = 0;
+        hw_keep_reset(&r->keep);
     } else {
         avcodec_free_context(&c);
     }
@@ -4994,12 +5050,11 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
                                                      : input_decode_err(r, r->fmt->streams[d->index], d->ctx->codec, status_of(rc));
         }
         r->waits = 0;
-        kept_t *k = d == &r->video ? packet_of(r) : NULL;
-        if (k != NULL && r->fetched == NULL && k->shown > 0) {
-            k->shown--;
+        if (d == &r->video && r->fetched == NULL && hw_keep_skip(&r->keep, r->frame)) {
             av_frame_unref(r->frame); // the device gave it before it failed
             continue;
         }
+        kept_t *k = d == &r->video && r->fetched != NULL ? hw_keep_packet_of(&r->keep, r->frame) : NULL;
         int64_t pts = 0;
         int64_t dur = 0;
         int64_t n = 0;
@@ -5056,7 +5111,7 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
         }
         av_frame_unref(r->frame);
         if (n >= 0 && r->fetched != NULL) {
-            shown(r, k);
+            hw_keep_shown(&r->keep, k);
         }
         if (n != 0) {
             return n;
@@ -5132,16 +5187,16 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
         if (n != 0) {
             return n;
         }
-        if (r->catching_up) {
-            int more = r->kept_next < r->n_kept;
+        if (r->keep.catching) {
+            int more = r->keep.next < r->keep.n;
             int rc = 0;
             if (more) {
-                kept_t *k = &r->kept[r->kept_next];
-                rc = send_video(r, k->pkt, r->kept_first + r->kept_next++);
-                free_kept(r, k); // but what it has shown is still to be left out
+                kept_t *k = &r->keep.at[r->keep.next];
+                rc = hw_keep_send(r->video.ctx, k->pkt, r->keep.first + r->keep.next++);
+                hw_keep_free_pkt(&r->keep, k); // but what it has shown is still to be left out
             } else {
                 rc = r->eof ? avcodec_send_packet(r->video.ctx, NULL) : 0;
-                r->catching_up = 0;
+                r->keep.catching = 0;
             }
             if (rc < 0) {
                 return status_of(rc);
@@ -5224,11 +5279,11 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             }
         }
         if (d == &r->video) {
-            r->video_sent++;
+            r->keep.sent++;
             r->vt_dirty = 1;
             r->unfit = r->unfit || (r->from_corner && begins_inside(r->fmt->streams[d->index]->codecpar, r->pkt));
-            kept = r->fetched != NULL ? keep(r, r->pkt, r->video_sent) : 0;
-            rc = kept == 0 && r->unfit && leave_device(r) ? 0 : send_video(r, r->pkt, r->video_sent);
+            kept = r->fetched != NULL ? hw_keep_add(&r->keep, r->pkt, r->keep.sent) : 0;
+            rc = kept == 0 && r->unfit && leave_device(r) ? 0 : hw_keep_send(r->video.ctx, r->pkt, r->keep.sent);
         } else {
             rc = d == NULL ? 0 : send_sound(r, d, r->pkt);
         }
@@ -5347,8 +5402,7 @@ int pion_ffmpeg_test_has_device(int64_t h) { // 2 = one that says where a pictur
 
 // The reader goes elsewhere: what it kept for the place where it was is of no use any more.
 static void forget_place(reader_t *r) {
-    forget_kept(r, r->n_kept);
-    r->kept_gap = r->catching_up = 0;
+    hw_keep_reset(&r->keep);
     if (r->waits) {
         av_frame_unref(r->frame);
         r->waits = 0;

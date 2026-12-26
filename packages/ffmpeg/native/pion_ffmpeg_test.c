@@ -9374,6 +9374,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_streams_test.h"
 #include "pion_ffmpeg_tag_test.h"
 #include "pion_ffmpeg_display_test.h"
+#include "pion_ffmpeg_hw_tc_test.h"
 #include "pion_ffmpeg_packets_test.h"
 #include "pion_ffmpeg_av1_test.h"
 #include "pion_ffmpeg_opengop_test.h"
@@ -10220,6 +10221,7 @@ static const test_t TESTS[] = {
     {test_keyframes, "forced keyframes", 0},
     {test_display_matrix, "display matrix", 0},
     {test_fonts, "fonts", 0},
+    {test_transcode_hardware, "transcode hardware", 0},
 };
 
 // `pion_ffmpeg_test` runs all tests. Several `pion_ffmpeg_test <empty directory>` side by side run each of them once.

@@ -1059,6 +1059,33 @@ static void test_input_decoders(void) {
         EQ(pion_ffmpeg_reader_close(r), 0);
     }
 
+    // 4b) Transcoder with wrong-codec decoder override must propagate "(the file says ...)" across read_thread.
+    if (avcodec_find_decoder_by_name("mjpeg") != NULL) {
+        char tc_bad[512];
+        at(tc_bad, "dec_tc_bad.mkv");
+        words_t w_in = words("|0|v|mjpeg");
+        int64_t t = pion_ffmpeg_transcode_open(1);
+        CHECK(t > 0);
+        EQ(pion_ffmpeg_transcode_input(t, avi, (int64_t)strlen(avi), NULL, 0, 0, PION_FFMPEG_UNKNOWN, 0, w_in.text, w_in.len), 0);
+        const int64_t ocfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 500000, 1};
+        const char onames[] = "matroska\0\0mpeg4\0\0";
+        const char omaps[] = "\0";
+        const int64_t ocells[2] = {0, 0};
+        EQ(pion_ffmpeg_transcode_output(NULL, t, tc_bad, (int64_t)strlen(tc_bad), 0, onames, (int64_t)sizeof(onames), ocfg, omaps,
+                                        (int64_t)sizeof(omaps), "", 0, ocells, NULL, 0, 0),
+           0);
+        EQ(pion_ffmpeg_transcode_start(t, "", 1, 0), 0);
+        int64_t tinfo[4] = {0};
+        int32_t st = 1;
+        while (st == 1) {
+            st = pion_ffmpeg_transcode_step(t, 1000, tinfo);
+        }
+        CHECK(st < 0);
+        SAYS(st, st, "mjpeg", "mpeg2video");
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+        unlink(tc_bad);
+    }
+
     // 5) Matroska bitmap subtitle with decoder override: rewind_input on seek must re-apply input decoders
     // so a second seek does not fail with EINVAL when reopening the bitmap decoder.
     if (avcodec_find_decoder_by_name("dvdsub") != NULL) {

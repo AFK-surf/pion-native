@@ -23,8 +23,11 @@
 #define TC_AHEAD    (INT64_C(32) << 20)  // packets held for other streams; beyond, only what is wanted is read
 #define TC_HELD     (INT64_C(512) << 20) // beyond that a file is too badly interleaved
 #define TC_DAMAGE   2                    // a word between functions here, no status
+#define TC_CUT      3                    // another: an input gives no more though it is not at its end
+#define TC_KEEP     " breaks off before its end; `stop`, and the steps after it, keep what came"
 #define TC_MAX_DUPS (30 * 108000)        // one picture is not shown again more often
 #define TC_LEAD_US  1000000              // what is copied is read this far ahead of the encoders
+#define TC_EARLY_US 2000000              // sound that belongs to a keyframe may come this long before it
 
 enum { SYNC_EACH, SYNC_VARIABLE, SYNC_CONSTANT, SYNC_CONSTANT_LATE }; // the last: without pictures before the first
 
@@ -53,6 +56,7 @@ typedef struct tc_stream {
     int asked; // how often: the second time on it is worth working ahead
     int ended; // nothing comes behind the frames
     int over;  // nobody wants any more
+    int ran_out; // somebody did when nothing came any more
     int64_t end_pts;
     AVRational end_tick;
 } tc_stream_t;
@@ -65,6 +69,10 @@ typedef struct tc_source {
     int hide;                 // the copied streams may begin earlier, for the player to skip
     int lead;                 // the stream of pictures that is copied, or -1
     int moved;                // looking for its keyframe has read some
+    int waits;                // of an address: the keyframe it starts with has not come yet
+    int passed;               // but a picture before it has
+    packets_t early;          // what came of the other streams meanwhile
+    int64_t early_bytes;
     int over;                 // the reading thread's, as those below
     int copying;              // so many streams still are
     int64_t at_us;            // how far it is read
@@ -211,11 +219,15 @@ typedef struct transcode {
     int64_t paced_us; // how far the slowest encoder is
     int32_t lost;     // why the reading thread gave up
     why_t lost_why;   // what it knows of that
+    int32_t cut;      // why an input gives no more; what came before is still worth keeping
+    int cut_at;       // the source that breaks off, when that is the reason
+    int looked;       // whether one does
     int damage;       // a decoder refused a packet, and no step has said so yet
     int filter_ended; // nothing comes behind the items; `status` says why
     why_t why;        // what the filtering thread knows of `status`, for the thread that calls `step`
     int32_t status;
     volatile uint64_t quit, stopped, closed;
+    int drained; // all that an address gave before `stop` is encoded
     int running;
 #if defined(_WIN32)
     HANDLE threads_at[2];
@@ -247,6 +259,9 @@ static int tc_is_closed(void *arg) { return a_load64(&((transcode_t *)arg)->clos
 // ---------------------------------------------------------------------------------------------
 // Reading and decoding: a thread of its own
 // ---------------------------------------------------------------------------------------------
+
+// Where a clip begins on the clock of its input.
+static int64_t shift_of(const tc_source_t *c) { return FFMAX(c->start_us, 0) + c->r->start_us; }
 
 static int tc_room(const tc_stream_t *s) {
     return !s->ended && !s->over && s->n < (s->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ? TC_PICTURES : TC_BLOCKS);
@@ -525,10 +540,17 @@ static int32_t end_copy(transcode_t *t, tc_stream_t *s) {
     return hand_copy(t, s, NULL);
 }
 
-static int32_t end_copies(transcode_t *t, int source) {
+// `ran_out`: they wanted more than there is.
+static int32_t end_copies(transcode_t *t, int source, int ran_out) {
     int32_t st = 0;
     for (int i = 0; i < t->n_streams && st == 0; i++) {
-        st = t->streams[i].source == source ? end_copy(t, &t->streams[i]) : 0;
+        tc_stream_t *s = &t->streams[i];
+        if (s->source == source && s->copying) {
+            pion_ffmpeg_lock(&t->lock);
+            s->ran_out |= ran_out;
+            pion_ffmpeg_unlock(&t->lock);
+            st = end_copy(t, s);
+        }
     }
     return st;
 }
@@ -606,15 +628,119 @@ static int32_t copy_packet(transcode_t *t, tc_source_t *c, tc_stream_t *s, AVPac
     return st;
 }
 
+// The next packet of a source. When an address gives no more, for whatever reason, that is its end here, so that all who
+// are behind it finish what they have; `step` then says why, until the caller says `stop`.
+static int tc_read(transcode_t *t, tc_source_t *c) {
+    reader_t *r = c->r;
+    if (r->net == NULL) {
+        return next_whole(r, t->pkt);
+    }
+    if (a_load64(&t->stopped) != 0) {
+        return AVERROR_EOF; // what came before is kept, as behind a connection that breaks
+    }
+    net_enter(r->net);
+    int rc = read_whole(r, t->pkt);
+    NET_LOOK(r);
+    int32_t lost = lost_in(r, rc);
+    int64_t st = net_leave(r->net, lost != 0 ? lost : rc);
+    if (tc_is_over(t)) {
+        st = AVERROR_EXIT;
+    } else if (a_load64(&t->stopped) != 0) {
+        st = AVERROR_EOF; // which may have cut this one short
+    } else if (st >= 0 && (t->pkt->flags & AV_PKT_FLAG_CORRUPT) != 0 && r->fmt->pb != NULL && r->fmt->pb->eof_reached) {
+        st = AVERROR(EAGAIN); // half a packet, which no decoder takes: the next read says why
+    }
+    if (st < 0) {
+        av_packet_unref(t->pkt);
+    }
+    if (st < 0 && st != AVERROR_EOF && st != AVERROR(EAGAIN) && st != AVERROR_EXIT && status_of((int)st) != PION_FFMPEG_E_NOMEM) {
+        pion_ffmpeg_lock(&t->lock);
+        t->cut = t->cut != 0 ? t->cut : st == AVERROR_INVALIDDATA ? AVERROR(EIO) : (int32_t)st; // the former is damage, behind which it goes on
+        pion_ffmpeg_unlock(&t->lock);
+        st = AVERROR_EOF;
+    }
+    return (int)st;
+}
+
+// Forgets the first `n` of what came early.
+static void drop_early(tc_source_t *c, int n) {
+    for (int i = 0; i < n; i++) {
+        if (c->early.at[i] != NULL) {
+            c->early_bytes -= (int64_t)c->early.at[i]->size + COPY_HELD_EACH;
+            av_packet_free(&c->early.at[i]);
+        }
+    }
+    c->early.n -= n;
+    if (n > 0 && c->early.n > 0) {
+        memmove(c->early.at, c->early.at + n, (size_t)c->early.n * sizeof(*c->early.at));
+    }
+}
+
+static int give_packet(transcode_t *t, int source, tc_stream_t *self);
+
+// An address cannot be asked for its beginning. One that is under way starts at the first keyframe that comes, as a clip
+// that was cut there; a film from its beginning stays as it is. Until then the last packets of the other streams are kept.
+static int find_first(transcode_t *t, int source) {
+    tc_source_t *c = &t->sources[source];
+    const reader_t *r = c->r;
+    const AVStream *st = r->fmt->streams[t->pkt->stream_index];
+    int64_t at = shown_at(t->pkt) == AV_NOPTS_VALUE ? AV_NOPTS_VALUE : near_us(shown_at(t->pkt), st->time_base) - r->start_us;
+    if (st->index != c->lead) {
+        int n = 0;
+        while (at != AV_NOPTS_VALUE && n < c->early.n) {
+            const AVPacket *old = c->early.at[n];
+            if (near_us(shown_at(old), r->fmt->streams[old->stream_index]->time_base) - r->start_us >= at - TC_EARLY_US) {
+                break;
+            }
+            n++;
+        }
+        drop_early(c, n);
+        return at == AV_NOPTS_VALUE || stream_at(t, source, st->index) == NULL ? 0 : keep_packet(&c->early_bytes, &c->early, t->pkt, TC_HELD);
+    }
+    if ((t->pkt->flags & AV_PKT_FLAG_KEY) == 0) {
+        c->passed = 1;
+        return 0;
+    }
+    c->waits = 0;
+    if (at != AV_NOPTS_VALUE && at > 0 && (c->passed || at > COPY_JOIN_US)) {
+        c->start_us = at;
+        c->offset_us = -shift_of(c);
+    }
+    int rc = keep_packet(&c->early_bytes, &c->early, t->pkt, INT64_MAX);
+    for (int i = 0; i < c->early.n && rc >= 0; i++) {
+        av_packet_move_ref(t->pkt, c->early.at[i]);
+        rc = give_packet(t, source, NULL);
+    }
+    c->early_bytes = 0;
+    for (int i = 0; i < c->early.n; i++) {
+        av_packet_free(&c->early.at[i]);
+    }
+    c->early.n = 0;
+    return rc;
+}
+
 // The next packet of a source goes to all who want it, and to the decoder of `self` at once.
 static int read_one(transcode_t *t, int source, tc_stream_t *self) {
     tc_source_t *c = &t->sources[source];
-    int rc = next_packet(c->r, t->pkt);
+    int rc = tc_read(t, c);
     if (rc == AVERROR_EOF) {
         c->over = 1;
-        return end_copies(t, source);
+        return end_copies(t, source, 1);
     }
-    tc_stream_t *to = rc < 0 ? NULL : stream_at(t, source, t->pkt->stream_index);
+    if (rc >= 0 && c->waits) {
+        rc = find_first(t, source);
+    } else if (rc >= 0) {
+        rc = give_packet(t, source, self);
+    }
+    av_packet_unref(t->pkt);
+    return rc == AVERROR(EAGAIN) ? 0 : rc;
+}
+
+// Takes `t->pkt`.
+static int give_packet(transcode_t *t, int source, tc_stream_t *self) {
+    tc_source_t *c = &t->sources[source];
+    int rc = 0;
+    tc_stream_t *to = stream_at(t, source, t->pkt->stream_index);
     int wanted = to != NULL && still_wanted(t, to);
     if (wanted || (to != NULL && c->copying > 0)) {
         rc = fix_times(c, to, t->pkt);
@@ -623,7 +749,7 @@ static int read_one(transcode_t *t, int source, tc_stream_t *self) {
             rc = copy_packet(t, c, to, t->pkt);
             // Subtitles may have nothing more to say for the rest of a long file.
             if (rc >= 0 && c->end_us != PION_FFMPEG_UNKNOWN && c->at_us - COPY_SLACK_US > c->end_us - FFMAX(c->start_us, 0)) {
-                rc = end_copies(t, source);
+                rc = end_copies(t, source, c->r->lacks); // or one that is due earlier has been passed over
             }
         }
         if ((c->r->fmt->iformat->flags & AVFMT_NOTIMESTAMPS) != 0) {
@@ -787,6 +913,7 @@ static int32_t wait_frame(transcode_t *t, int i, AVFrame **f) {
         s->n--;
         pion_ffmpeg_cond_broadcast(&t->cond); // there is room
     } else {
+        s->ran_out |= s->ended;
         st = s->ended ? 0 : t->lost;
         t_why = t->lost_why;
     }
@@ -2080,6 +2207,46 @@ static void tc_join(transcode_t *t) {
     t->pictures = 0;
 }
 
+// Whether an input breaks off before all was there that somebody wanted. Asked once the filters and copies are done, since
+// only then is it known what that was; how far ahead a decoder worked must not count, for that differs from run to run.
+static void look_for_cut(transcode_t *t) {
+    t->looked = 1;
+    tc_join(t);
+    for (int i = 0; i < t->n_sources && t->cut == 0; i++) {
+        reader_t *r = t->sources[i].r;
+        int wanted = 0;
+        for (unsigned k = 0; k < r->fmt->nb_streams; k++) {
+            const tc_stream_t *s = stream_at(t, i, (int)k);
+            if (s != NULL && s->ran_out) {
+                wanted = 1;
+            } else {
+                r->unread |= stream_bit((int)k);
+            }
+        }
+        if (wanted && breaks_off(r, t->sources[i].end_us)) {
+            t->cut = PION_FFMPEG_E_INPUT_CUT;
+            t->cut_at = i;
+        }
+    }
+}
+
+// Why an input gives no more, with the words for it.
+static int32_t cut_reason(transcode_t *t) {
+    if (t->cut == PION_FFMPEG_E_INPUT_CUT) {
+        reader_t *r = t->sources[t->cut_at].r;
+        if (r->cut > 0) {
+            return cut_says(r, NULL);
+        }
+        return r->net != NULL ? bsf_says(PION_FFMPEG_E_INPUT_CUT, "what the address gives" TC_KEEP)
+                              : bsf_says(PION_FFMPEG_E_INPUT_CUT, "clip %d" TC_KEEP, t->cut_at + 1);
+    }
+    int32_t st = t->cut;
+    for (int i = 0; i < t->n_sources; i++) {
+        st = t->sources[i].r->net == NULL ? st : (int32_t)net_leave(t->sources[i].r->net, st);
+    }
+    return st;
+}
+
 static void close_sources(transcode_t *t) {
     for (; t->copies_first < t->copies_end; t->copies_first++) {
         av_packet_free(&t->copies[t->copies_first].pkt);
@@ -2096,7 +2263,12 @@ static void close_sources(transcode_t *t) {
         avcodec_free_context(&s->ctx);
     }
     for (int i = 0; i < t->n_sources; i++) {
-        close_source(&t->sources[i].r);
+        tc_source_t *c = &t->sources[i];
+        drop_early(c, c->early.n);
+        if (c->r != NULL && c->r->net != NULL) {
+            c->r->net->stop = c->r->net->gone = NULL; // saying goodbye has a time of its own
+        }
+        close_source(&c->r);
     }
 }
 
@@ -2163,12 +2335,27 @@ static int32_t finish_output(transcode_t *t, tc_output_t *o) {
     return rc < 0 ? status_of(rc) : 0;
 }
 
+// Whether there is a picture, or sound where there are to be none. Of what an address gives a copy asks the same.
+static int has_begun(const tc_output_t *o) {
+    const tc_lane_t *lead = NULL;
+    for (int i = 0; i < o->n_lanes; i++) {
+        const tc_lane_t *l = o->lanes[i];
+        if (l->type == AVMEDIA_TYPE_VIDEO || (l->type == AVMEDIA_TYPE_AUDIO && (lead == NULL || lead->type != AVMEDIA_TYPE_VIDEO))) {
+            if (lead == NULL || lead->type != l->type || l->came || (l->copied && l->gave)) {
+                lead = l;
+            }
+        }
+    }
+    return lead == NULL || lead->came || (lead->copied && lead->gave);
+}
+
 // Every encoder is at its end. The inputs are closed first, since an output may take the place of one.
 static int32_t tc_finish(transcode_t *t) {
     tc_join(t);
     if (tc_is_closed(t)) { // the threads ended for that, not because there was no more
         return AVERROR_EXIT;
     }
+    int live = t->sources[0].r->net != NULL;
     close_sources(t);
     int32_t st = 0;
     for (int i = 0; i < t->n_outs && st == 0; i++) {
@@ -2176,7 +2363,7 @@ static int32_t tc_finish(transcode_t *t) {
         for (int k = 0; k < t->outs[i]->n_lanes; k++) {
             gave |= t->outs[i]->lanes[k]->gave;
         }
-        st = gave && t->outs[i]->header ? 0 : PION_FFMPEG_E_EMPTY;
+        st = gave && t->outs[i]->header && (!live || has_begun(t->outs[i])) ? 0 : PION_FFMPEG_E_EMPTY;
     }
     for (int i = 0; i < t->n_outs && st == 0; i++) {
         st = finish_output(t, t->outs[i]);
@@ -2289,21 +2476,40 @@ static int is_copy_due(const transcode_t *t) {
            near_us(one->pkt->dts, t->streams[one->to->from].st->time_base) <= t->paced_us;
 }
 
+// Whether the outputs end with what is encoded by now. An address gives nothing again, so there `stop` only ends the input,
+// and what came waits for nobody but the encoders; unless a filter would go on for ever behind the end.
+static int is_stop_due(transcode_t *t) {
+    if (a_load64(&t->stopped) == 0) {
+        return 0;
+    }
+    int drains = t->sources[0].r->net != NULL && !t->drained;
+    for (int i = 0; i < t->n_graphs; i++) {
+        drains &= !t->graphs[i].endless;
+    }
+    return !drains;
+}
+
 // One frame on, or waits for one until `until`. 1 = more, 0 = complete, EAGAIN = nothing came, TC_DAMAGE = a piece of an
-// input is lost, and the next step goes on behind it.
+// input is lost, and the next step goes on behind it. TC_CUT = all that came is encoded, but an input is not at its end.
 static int32_t tc_step_one(transcode_t *t, int64_t until) {
     tc_item_t item = {0};
     tc_copy_t copy = {NULL, NULL};
     int32_t st = 1;
     int copies = 0;
-    if (a_load64(&t->stopped) != 0) {
-        st = all_done(t) ? 0 : tc_stop_here(t);
+    if (is_stop_due(t)) {
+        if (all_done(t)) { // the connection broke, and all that came is encoded
+            for (int i = 0; i < t->n_outs; i++) {
+                cut_chapters(t->outs[i]->w->fmt, t->done_us);
+            }
+            st = 0;
+        } else {
+            st = tc_stop_here(t);
+        }
         st = st == 0 ? tc_finish(t) : st;
         return st;
     }
     pion_ffmpeg_lock(&t->lock);
-    while (t->n == 0 && !is_copy_due(t) && !is_all_there(t) && !t->damage && !tc_is_over(t) &&
-           a_load64(&t->stopped) == 0) {
+    while (t->n == 0 && !is_copy_due(t) && !is_all_there(t) && !t->damage && !tc_is_over(t) && !is_stop_due(t)) {
         int64_t left = until - now_us();
         if (left <= 0) {
             break;
@@ -2328,10 +2534,19 @@ static int32_t tc_step_one(transcode_t *t, int64_t until) {
         if (is_all_there(t)) {
             t_why = t->status != 0 ? t->why : t->lost_why;
         }
+        st = t->cut != 0 && (st == 0 || st == PION_FFMPEG_E_EMPTY) ? TC_CUT : st;
     }
-    copies = t->copying > 0;
+    copies = t->copying > 0 || t->copies_first < t->copies_end;
     pion_ffmpeg_unlock(&t->lock);
-    if (st < 0 || st == TC_DAMAGE) {
+    if (a_load64(&t->stopped) != 0 && (st == 0 || st == PION_FFMPEG_E_EMPTY || st == TC_CUT)) {
+        t->drained = 1;
+        return tc_step_one(t, until);
+    }
+    if (!t->looked && (st == 0 || st == PION_FFMPEG_E_EMPTY)) {
+        look_for_cut(t);
+        st = t->cut != 0 ? TC_CUT : st;
+    }
+    if (st < 0 || st == TC_DAMAGE || st == TC_CUT) {
         return st;
     }
     if (st == 0) {
@@ -2421,6 +2636,7 @@ static void transcode_free(transcode_t *t) {
     free(t->streams);
     for (int i = 0; i < t->n_sources; i++) {
         free(t->sources[i].mem);
+        free(t->sources[i].early.at);
         input_drop(&t->sources[i].input);
     }
     free(t->sources);
@@ -2666,8 +2882,6 @@ static int32_t read_graph(transcode_t *t, const char *text, AVFilterInOut **outs
     avfilter_graph_free(&graph);
     return st;
 }
-
-static int64_t shift_of(const tc_source_t *c) { return FFMAX(c->start_us, 0) + c->r->start_us; }
 
 // Whether the caller, or the encoder's own default, already says how good the pictures get.
 static int is_quality_said(const tc_lane_t *l, const AVDictionary *options) {
@@ -3292,6 +3506,11 @@ static int32_t seek_sources(transcode_t *t) {
         c->offset_us = -shift_of(c);
         c->last_us = AV_NOPTS_VALUE;
         lead = c->lead >= 0 ? c->lead : lead;
+        if (c->r->net != NULL && lead >= 0) {
+            const AVStream *st = c->r->fmt->streams[lead];
+            c->waits = st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !is_cover(st);
+            c->lead = lead;
+        }
         if (lead >= 0 && (c->start_us > 0 || c->moved)) {
             int rc = go_near(c->r, lead, c->start_us);
             if (rc < 0) {
@@ -3448,9 +3667,67 @@ int32_t pion_ffmpeg_transcode_input(int64_t h, const char *path, int64_t path_le
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     transcode_t *t = s->obj;
-    int32_t st = t->started || t->over ? PION_FFMPEG_E_STATE : t->n_sources >= PION_FFMPEG_MAX_INPUTS ? PION_FFMPEG_E_LIMIT : 0;
+    int32_t st = t->started || t->over                           ? PION_FFMPEG_E_STATE
+                 : t->n_sources > 0 && t->sources[0].r->net != NULL ? PION_FFMPEG_E_BAD_ARG // an address stands alone
+                 : t->n_sources >= PION_FFMPEG_MAX_INPUTS           ? PION_FFMPEG_E_LIMIT
+                                                                    : 0;
     if (st == 0) {
         st = add_input(t, path, data, data_len, start_us, end_us, hide != 0, input, input_len);
+        t->over = st != 0;
+    }
+    release(s);
+    return st;
+}
+
+static int32_t add_address(transcode_t *t, const char *url, const char *text, int64_t text_len, int32_t timeout_ms, int64_t cancel,
+                           const char *input, int64_t input_len) {
+    tc_source_t *c = calloc(1, sizeof(*c));
+    reader_t *r = calloc(1, sizeof(*r));
+    int32_t st = c == NULL || r == NULL ? PION_FFMPEG_E_NOMEM : input_len > 0 ? input_learn(input, input_len, &r->input) : 0;
+    st = st == 0 ? net_new(url, (int64_t)strlen(url), text, text_len, timeout_ms, cancel, 0, &r->net) : st;
+    if (st == 0) {
+        net_t *n = r->net;
+        r->by_command = r->uncut = 1;
+        r->threads = t->threads;
+        n->lost = &r->lost;
+        n->stop = &t->quit;
+        net_enter(n);
+        st = (int32_t)net_leave(n, start_source(r, url));
+        st = tc_is_closed(t) ? PION_FFMPEG_E_BAD_HANDLE : st; // FFmpeg may call half a look at the input a success
+        if (n->cancel != NULL) {
+            cancel_drop(n->cancel);
+            n->cancel = NULL;
+        }
+    }
+    if (st == 0) {
+        c->r = r;
+        c->end_us = PION_FFMPEG_UNKNOWN;
+        r->net->gone = &t->stopped;
+        t->sources = c;
+        t->n_sources = 1;
+        return 0;
+    }
+    if (r != NULL && r->net != NULL) {
+        r->net->stop = NULL;
+    }
+    reader_free(r);
+    free(c);
+    return st;
+}
+
+int32_t pion_ffmpeg_transcode_input_url(int64_t h, const char *url, int64_t url_len, const char *text, int64_t text_len,
+                                        int32_t timeout_ms, int64_t cancel, const char *input, int64_t input_len) {
+    if (!is_text(url, url_len) || input_len < 0 || (input == NULL && input_len > 0)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_TRANSCODE);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    transcode_t *t = s->obj;
+    int32_t st = t->started || t->over ? PION_FFMPEG_E_STATE : t->n_sources != 0 ? PION_FFMPEG_E_BAD_ARG : 0;
+    if (st == 0) {
+        st = add_address(t, url, text, text_len, timeout_ms, cancel, input, input_len);
         t->over = st != 0;
     }
     release(s);
@@ -3667,7 +3944,7 @@ int32_t pion_ffmpeg_transcode_step(int64_t h, int32_t budget_ms, int64_t *info) 
     if (info == NULL || budget_ms < 0) {
         return PION_FFMPEG_E_BAD_ARG;
     }
-    memset(info, 0, 3 * sizeof(*info));
+    memset(info, 0, 4 * sizeof(*info));
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_TRANSCODE);
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
@@ -3696,6 +3973,8 @@ int32_t pion_ffmpeg_transcode_step(int64_t h, int32_t budget_ms, int64_t *info) 
     int closed = st != 0 && tc_is_closed(t);
     if (st == TC_DAMAGE) {
         st = AVERROR_INVALIDDATA;
+    } else if (st == TC_CUT) {
+        st = cut_reason(t);
     } else if (st < 0 && !t->over) {
         tc_fail(t);
     }
@@ -3708,6 +3987,7 @@ int32_t pion_ffmpeg_transcode_step(int64_t h, int32_t budget_ms, int64_t *info) 
     for (int i = 0; i < t->n_outs; i++) {
         info[2] += output_bytes(t->outs[i]);
     }
+    info[3] = t->looked && t->cut == PION_FFMPEG_E_INPUT_CUT;
     release(s);
     return closed ? PION_FFMPEG_E_BAD_HANDLE : st;
 }

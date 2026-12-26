@@ -679,6 +679,12 @@ int64_t pion_ffmpeg_transcode_open(int32_t threads);
 // `reader_open_with`.
 int32_t pion_ffmpeg_transcode_input(int64_t h, const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
                                     int64_t start_us, int64_t end_us, int32_t hide, const char *input, int64_t input_len);
+// The only input, from an address: `url` to `cancel` as for `remux_add_url`, `input` as above. It is asked once and only read
+// forward. A film from its beginning goes in whole; one that is under way starts with its first keyframe, or without
+// pictures where it is. When it gives no more for a reason other than its end, `step` works on until all that came is
+// encoded, then says that reason each time until `transcode_stop`, and the one after that finishes the outputs.
+int32_t pion_ffmpeg_transcode_input_url(int64_t h, const char *url, int64_t url_len, const char *text, int64_t text_len,
+                                        int32_t timeout_ms, int64_t cancel, const char *input, int64_t input_len);
 // The next output: a file, an outlet, or with WCFG_PASS 1 neither. `names`, `cfg` and the description (`text` to
 // `cover_len`) are the writer's, with these differences: a size, rate or channel count of 0 is the input's, one track
 // stands for all sound that has none of its own, and what tells of the caller's samples (DEEP, TRANSFER, the light, FLOAT)
@@ -695,8 +701,9 @@ int32_t pion_ffmpeg_transcode_output(void *extras, int64_t h, const char *path, 
 // anything is written.
 int32_t pion_ffmpeg_transcode_start(int64_t h, const char *names, int64_t names_len, int32_t n_files);
 // Works for about `budget_ms`, answers as `remux_step`, but AVERROR_INVALIDDATA is not the end: a decoder could make
-// nothing of a piece of an input, and the next step goes on behind it. info[3]: done and estimated whole duration (us) of the first
-// output, bytes written to all of them.
+// nothing of a piece of an input, and the next step goes on behind it. Neither is PION_FFMPEG_E_INPUT_CUT: an input breaks off,
+// and all that came of it is encoded. Each step says so until `transcode_stop`, and the one after that finishes the outputs.
+// info[4]: done and estimated whole duration (us) of the first output, bytes written to all of them, whether it was INPUT_CUT.
 int32_t pion_ffmpeg_transcode_step(int64_t h, int32_t budget_ms, int64_t *info);
 // The outputs end with what is encoded by now: the next step finishes them. From any thread.
 int32_t pion_ffmpeg_transcode_stop(int64_t h);

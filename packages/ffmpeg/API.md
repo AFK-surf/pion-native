@@ -81,7 +81,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
 - **[From films to films](#from-films-to-films)**
   - Types: [`Output`](#output), [`Transcoder`](#transcoder)
   - Functions: [`output`](#output-1), [`transcode`](#transcode), [`measure`](#measure)
-  - `Transcoder`: [`open`](#transcoderopen), [`measure`](#transcodermeasure), [`step`](#transcoderstep), [`stop`](#transcoderstop), [`close`](#transcoderclose), [`run`](#transcoderrun)
+  - `Transcoder`: [`open`](#transcoderopen), [`open_url`](#transcoderopen_url), [`measure`](#transcodermeasure), [`step`](#transcoderstep), [`stop`](#transcoderstop), [`close`](#transcoderclose), [`run`](#transcoderrun)
 
 - **[cut](#cut)**
   - Types: [`Remuxed`](#remuxed)
@@ -2192,7 +2192,8 @@ pub val struct CopyProgress {
   /// An estimate until `done`.
   pub total_us : Int64
   pub bytes_written : Int64
-  /// With `keep_cut`: an input broke off, and what it lacks is missing in the new file too. Known for certain once `done`.
+  /// An input broke off, and what it lacks is missing in the new file too: of a copy with `keep_cut`, of a `Transcoder` that
+  /// was stopped after `INPUT_CUT`. Known for certain once `done`.
   pub cut : Bool
 }
 ```
@@ -3029,6 +3030,26 @@ Subtitles go along as `ffmpeg` has them do: with a `map` those it names, without
 
 `threads` is for the graph and for each decoder; `WriterConfig.threads` for the encoders and `Output.filter`.
 
+### `Transcoder::open_url`
+
+```pion
+pub fn Transcoder::open_url(
+  url : String,
+  outputs : Array[Output],
+  network : Network = network(),
+  graph : String = "",
+  files : Array[String] = [],
+  threads : Int = 0,
+  input : Option[Input] = None,
+) -> Result[Transcoder, FfmpegError]
+```
+
+`open` on what an address gives, a camera for instance: smaller into a file, on into a page (`Output.to`), or both. What is said there of `outputs`, `graph`, `files` and `threads` holds here too; the one input is `[0:v]`, `[0:a]`. `network`, `input`, the errors and whom to trust are as for `Reader::open_url`.
+
+The address is asked once and read as it comes, forward only, so a piece in the middle cannot be asked for. A stream that is under way starts with the first keyframe that comes, at time 0; pictures before it are left out.
+
+`step` does not wait for the other side longer than its `budget_ms`. When the connection breaks, or nothing came for `Network.timeout_ms`, the steps go on until all that came is encoded, and then each one fails with the reason. Nothing is lost by that: `stop`, and the steps after it finish the outputs. `close` instead removes them. `InvalidData` is a damaged piece here too, behind which it goes on; a connection that brings nonsense is an error of its own.
+
 ### `Transcoder::measure`
 
 ```pion
@@ -3052,7 +3073,11 @@ The first of two passes, as `Writer::measure`: finds out how hard the pictures a
 pub fn Transcoder::step(self : Transcoder, budget_ms : Int = 50) -> Result[CopyProgress, FfmpegError]
 ```
 
-Works for about `budget_ms` and says how far it is: `copied_us` of the first output, `bytes_written` of all. The last step finishes the files, with `index_first` longer than its budget. Call it until `done`, then `close`. A full disk ends all outputs, and leaves no file. `InvalidData` says that a piece of an input is damaged: `close`, or go on calling it for a film without that piece, which is what the `ffmpeg` command makes. Damage that FFmpeg's decoders hide is no error, and neither is a file that breaks off, which a `Reader` tells (`INPUT_CUT`): see whether `copied_us` comes to `total_us`. Several damaged pieces close together may be told as one. `COPY_EMPTY` when nothing came for one of the outputs, for instance since its filter took all away: then no output is kept. While an outlet is full it waits, as `Remuxer::step`.
+Works for about `budget_ms` and says how far it is: `copied_us` of the first output, `bytes_written` of all. The last step finishes the files, with `index_first` longer than its budget. Call it until `done`, then `close`. A full disk ends all outputs, and leaves no file. `InvalidData` says that a piece of an input is damaged: `close`, or go on calling it for a film without that piece, which is what the `ffmpeg` command makes. Damage that FFmpeg's decoders hide is no error. Several damaged pieces close together may be told as one.
+
+`INPUT_CUT` says that an input breaks off, once all that is whole in it and in the others is encoded; `message()` says which. `close` leaves nothing. `stop` keeps it: the steps after it finish the outputs, and `cut` is then `true`. The same two ways are open when the connection of `open_url` broke.
+
+`COPY_EMPTY` when nothing came for one of the outputs, for instance since its filter took all away: then no output is kept. While an outlet is full it waits, as `Remuxer::step`.
 
 ### `Transcoder::stop`
 
@@ -3060,7 +3085,7 @@ Works for about `budget_ms` and says how far it is: `copied_us` of the first out
 pub fn Transcoder::stop(self : Transcoder) -> Result[Unit, FfmpegError]
 ```
 
-Ends the outputs with what is encoded by now, from any thread: the next step finishes them. `COPY_EMPTY` from it when one has no picture or sound yet.
+Ends the outputs with what is encoded by now, from any thread: the next step finishes them. `COPY_EMPTY` from it when one has no picture or sound yet. Of `open_url` it ends the reading, and the steps encode what had come by then; with a filter that has no end, as `apad`, they do not.
 
 ### `Transcoder::close`
 
@@ -3076,7 +3101,7 @@ Closes the transcoder; later calls on any copy return `Err(BadHandle)`. Before `
 pub fn Transcoder::run(self : Transcoder) -> Result[Unit, FfmpegError]
 ```
 
-All that is left: steps until `done`, then closes it, also after an error, damage too. For whoever needs no progress; `close` on another thread cancels it.
+All that is left: steps until `done`, then closes it, also after an error, damage and `INPUT_CUT` too. For whoever needs no progress; `close` on another thread cancels it.
 
 ### `transcode`
 
@@ -3095,7 +3120,7 @@ pub fn transcode(
 ) -> Result[Unit, FfmpegError]
 ```
 
-Makes the film `to` from the film `from`: `transcode("in.mov", "out.mp4")` is `ffmpeg -i in.mov out.mp4`. The parameters are those of `Clip`, `Output` and `WriterConfig`; for more than one input or output, progress and a way to cancel take a `Transcoder`, whose description holds here too.
+Makes the film `to` from the film `from`: `transcode("in.mov", "out.mp4")` is `ffmpeg -i in.mov out.mp4`. The parameters are those of `Clip`, `Output` and `WriterConfig`; for more than one input or output, progress and a way to cancel take a `Transcoder`, whose description holds here too. After an error, `INPUT_CUT` too, there is no file.
 
 ### `measure`
 

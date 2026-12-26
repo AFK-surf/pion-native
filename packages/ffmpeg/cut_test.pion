@@ -65,10 +65,29 @@ test "a film that breaks off" {
   ok_or_panic(m.close(), "close")
   expect(count_pictures(to) == (n + FRAMES, None), "both")
 
+  // Encoded again: all that is whole first, then why there is no more.
+  let film = dir + "/again.mkv"
+  let ffv1 = VideoConfig::{ ..video_config(), encoder: "ffv1" }
+  expect_says(transcode(broken, film, video=Some(ffv1), map=["0:v"]), INPUT_CUT, ["clip 1", "`stop`"], "transcode")
+  expect(!exists(film), "nothing is written")
+  let config = WriterConfig::{ ..writer_config(), video: Some(ffv1) }
+  let t = ok_or_panic(Transcoder::open([clip(broken)], [output(film, map=["0:v"], config=config)]), "open")
+  let mut said = 0
+  while match t.step() {
+    Err(FfmpegError::Other(code)) if code == INPUT_CUT => {
+      said += 1
+      said < 2 || t.stop().is_ok()
+    }
+    p => !ok_or_panic(p, "step").done
+  } {}
+  expect(said == 2 && ok_or_panic(t.step(), "the end").cut, "it says that something is missing")
+  ok_or_panic(t.close(), "close")
+  expect(count_pictures(film) == (n, None), "all pictures that are there")
+
   let o = ok_or_panic(Outlet::new(), "outlet")
   let piped = ok_or_panic(Remuxer::create_outlet(o, [clip(broken)], "matroska", keep_cut=true), "outlet")
   expect(ok_or_panic(piped.run_out(), "steps").cut, "into an outlet")
   ok_or_panic(piped.close(), "close")
   ok_or_panic(o.close(), "close")
-  clean(dir, ["whole.mkv", "broken.mkv", "out.mp4"])
+  clean(dir, ["whole.mkv", "broken.mkv", "out.mp4", "again.mkv"])
 }

@@ -25,6 +25,13 @@
 #include <time.h>
 #include <unistd.h>
 
+// As in `pion_ffmpeg_test.c`: FFmpeg's libraries are not built for ThreadSanitizer, which then takes what their own
+// threads hand to each other for a race. Where one of ours is on both sides, that is still told.
+const char *__tsan_default_suppressions(void);
+const char *__tsan_default_suppressions(void) {
+    return "race:libavutil\nrace:libavcodec\nrace:libavfilter\nrace:libavformat\nrace:libswscale\n";
+}
+
 #define CHECK(c)                                                                                                       \
     do {                                                                                                               \
         if (!(c)) {                                                                                                    \
@@ -115,6 +122,19 @@ static int64_t write_url(const char *url, const char *protocols, const char *opt
     return pion_ffmpeg_writer_open_url(url, (int64_t)strlen(url), p.text, p.len, timeout_ms, cancel, names, names_len, WCFG,
                                        NULL, 0, (int64_t[2]){0}, NULL, 0);
 }
+// How long a server that fell silent is waited for. The same limit holds while it still answers, so with ThreadSanitizer, on
+// a machine with much else to do, 600 ms were too few for that.
+#if defined(__SANITIZE_THREAD__)
+#define SILENT_MS 1500
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define SILENT_MS 1500
+#endif
+#endif
+#if !defined(SILENT_MS)
+#define SILENT_MS 600
+#endif
+
 #define NAMES(s) s, (int64_t)sizeof(s) // the literal's own NUL is the last one
 #define FLV "\0\0flv\0\0\0aac\0"
 #define TS "mpegts\0\0mpeg2video\0\0\0mp2\0"
@@ -708,7 +728,8 @@ static void test_bad_servers(void) {
 
 typedef struct {
     int64_t h;
-    int kind; // 0 = cancel, 1 = close a reader, 2 = close a writer, 3 = close a remuxer, 4 = stop it, 5 = close an outlet
+    int kind; // 0 = cancel, 1 = close a reader, 2 = close a writer, 3 = close a remuxer, 4 = stop it, 5 = close an outlet,
+              // 6 = close a transcoder, 7 = stop it
 } later_t;
 
 static atomic_llong g_ended_at; // when `ends` began, in ms
@@ -721,7 +742,9 @@ static void ends(const later_t *l) {
                  : l->kind == 2 ? pion_ffmpeg_writer_close(l->h)
                  : l->kind == 3 ? pion_ffmpeg_remux_close(l->h)
                  : l->kind == 4 ? pion_ffmpeg_remux_stop(l->h)
-                                : pion_ffmpeg_outlet_close(l->h);
+                 : l->kind == 5 ? pion_ffmpeg_outlet_close(l->h)
+                 : l->kind == 6 ? pion_ffmpeg_transcode_close(l->h)
+                                : pion_ffmpeg_transcode_stop(l->h);
     EQ(rc, 0);
     CHECK(now_ms() - t < 5000);
 }
@@ -1674,10 +1697,11 @@ static void test_copy_breaks(void) {
         int is_silent = k % 2 == 0 && k < 6, is_kept = k < 4 || k == 6;
         const char *name = k < 2 ? "broken.mp4" : k < 6 ? "broken.ts" : "broken.flv";
         int64_t m = copy_to(at(p, name)), since = now_ms();
-        EQ(k >= 6 ? copy_from(m, url("http", "half.flv"), "", "", 600, 0) : copy_once(m, is_silent ? "stall" : "half", 600), 0);
+        EQ(k >= 6 ? copy_from(m, url("http", "half.flv"), "", "", 5000, 0)
+                  : copy_once(m, is_silent ? "stall" : "half", is_silent ? SILENT_MS : 5000), 0);
         int32_t rc = copy_all(m, info), again = 0;
         CHECK(is_silent ? rc == PION_FFMPEG_E_NET_TIMEOUT : rc < 0);
-        CHECK(!is_silent || (now_ms() - since >= 550 && now_ms() - since < 10000));
+        CHECK(!is_silent || (now_ms() - since >= SILENT_MS - 50 && now_ms() - since < 10000));
         CHECK(info[0] > 500000);
         CHECK(access(p, F_OK) != 0); // it has its name only once it is whole
         EQ(pion_ffmpeg_remux_step(m, 0, info), rc);
@@ -2116,7 +2140,7 @@ static void test_copy_quiet(void) {
     int64_t outlet = pion_ffmpeg_outlet_new(INT64_C(1) << 22, 1000), before[2], len = 0, end = 0;
     int64_t m = pion_ffmpeg_remux_open_outlet(outlet, "mpegts", 6, PION_FFMPEG_COPY_ALL, NULL, 0);
     OPEN(m);
-    EQ(copy_from(m, url("http", "quiet.flv"), "", "", 600, 0), 0);
+    EQ(copy_from(m, url("http", "quiet.flv"), "", "", SILENT_MS, 0), 0);
     EQ(copy_all(m, info), PION_FFMPEG_E_NET_TIMEOUT);
     EQ(pion_ffmpeg_outlet_waiting(outlet, before), 0);
     EQ(pion_ffmpeg_remux_stop(m), 0);
@@ -2130,7 +2154,7 @@ static void test_copy_quiet(void) {
     EQ(pion_ffmpeg_outlet_close(outlet), 0);
     char p[512];
     m = copy_to(at(p, "quiet.ts"));
-    EQ(copy_from(m, url("http", "quiet.flv"), "", "", 600, 0), 0);
+    EQ(copy_from(m, url("http", "quiet.flv"), "", "", SILENT_MS, 0), 0);
     EQ(pion_ffmpeg_remux_start(m), 0);
     int64_t some = 0;
     while ((rc = pion_ffmpeg_remux_step(m, 0, info)) == 1) {
@@ -2213,6 +2237,401 @@ static void test_copy_races(void) {
     CHECK(after <= before);
 }
 
+// ---------------------------------------------------------------------------------------------
+// An address, decoded and encoded again
+// ---------------------------------------------------------------------------------------------
+
+// What is copied, of an output that keeps every bit of the rest.
+enum { NONE = 0, PICTURES = 1, SOUND = 2 };
+
+static int64_t turn_through(const char *path, int64_t outlet, int copied, const char *maps, int64_t maps_len) {
+    char names[128];
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {[PION_FFMPEG_WCFG_VIDEO] = 1, [PION_FFMPEG_WCFG_THREADS] = 1, [PION_FFMPEG_WCFG_TRACKS] = 1};
+    int n = snprintf(names, sizeof(names), "%s|%s|%s|||%s||", outlet != 0 ? "matroska" : "", "", copied & PICTURES ? "copy" : "ffv1",
+                     copied & SOUND ? "copy" : "flac");
+    for (int i = 0; i < n; i++) {
+        names[i] = names[i] == '|' ? 0 : names[i];
+    }
+    int64_t t = pion_ffmpeg_transcode_open(1);
+    OPEN(t);
+    EQ(pion_ffmpeg_transcode_output(NULL, t, path, path != NULL ? (int64_t)strlen(path) : 0, outlet, names, n, cfg, maps, maps_len, NULL, 0,
+                                    (int64_t[2]){0}, NULL, 0, 0), 0);
+    return t;
+}
+static int64_t turn_to(const char *path, int64_t outlet, int copied) { return turn_through(path, outlet, copied, "\0", 2); }
+
+static int32_t turn_from(int64_t t, const char *from, int64_t cancel, int timeout_ms, int is_short) {
+    static const char look[] = "\0analyzeduration\0" "100000\0probesize\0" "40000";
+    pair_t p = pair("", "seekable=0\n");
+    return pion_ffmpeg_transcode_input_url(t, from, (int64_t)strlen(from), p.text, p.len, timeout_ms, cancel, is_short ? look : NULL,
+                                           is_short ? (int64_t)sizeof(look) : 0);
+}
+
+static int32_t turn_all(int64_t t, int64_t *info) {
+    int32_t rc = 0;
+    while ((rc = pion_ffmpeg_transcode_step(t, 20, info)) == 1) {
+    }
+    return rc;
+}
+
+static int32_t turn_start(int64_t t, int64_t *info) {
+    int32_t rc = pion_ffmpeg_transcode_start(t, "", 1, 0);
+    return rc != 0 ? rc : turn_all(t, info);
+}
+
+static void turned_are_gone(void) {
+#if defined(PION_FFMPEG_TESTING)
+    int pion_ffmpeg_transcode_left(void);
+    for (int i = 0; i < 1000 && pion_ffmpeg_transcode_left() > 0; i++) {
+        sleep_ms(10);
+    }
+    EQ(pion_ffmpeg_transcode_left(), 0);
+#else
+    sleep_ms(200);
+#endif
+}
+
+// How far the sound of two films is apart at most, in steps of 16 bits.
+static int sound_apart(const char *a, const char *b) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0, 1}, r[2], n[2] = {0}, info[15];
+    static int16_t pcm[2][RATE * 2 * 4];
+    for (int k = 0; k < 2; k++) {
+        const char *path = k == 0 ? a : b;
+        r[k] = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+        OPEN(r[k]);
+        uint8_t *out = NULL;
+        for (int64_t len = 0; (len = pion_ffmpeg_reader_next(r[k], &out, info)) > 0; n[k] += len) {
+            CHECK(n[k] + len <= (int64_t)sizeof(pcm[k]));
+            memcpy((uint8_t *)pcm[k] + n[k], out, (size_t)len);
+            pion_ffmpeg_free(out);
+        }
+        EQ(pion_ffmpeg_reader_close(r[k]), 0);
+    }
+    CHECK(n[0] == n[1] && n[0] > RATE);
+    int most = 0;
+    for (int64_t i = 0; i < n[0] / 2; i++) {
+        int d = abs(pcm[0][i] - pcm[1][i]);
+        most = d > most ? d : most;
+    }
+    return most;
+}
+
+// A film from its beginning comes out as from a file, and one that is under way as from a file cut at its first keyframe.
+static void test_turns(void) {
+    char p[512], q[512], file[512];
+    int64_t info[4];
+    static packets_of_t got, want;
+    for (int late = 0; late < 2; late++) {
+        int64_t from = late ? g_film_len / 188 * 2 / 5 * 188 : 0, at_us = 0;
+        FILE *f = fopen(at(file, "same.ts"), "wb");
+        CHECK(f != NULL && fwrite(g_film + from, 1, (size_t)(g_film_len - from), f) == (size_t)(g_film_len - from) && fclose(f) == 0);
+        if (late) { // where its first keyframe lies
+            AVFormatContext *in = NULL;
+            AVPacket *pkt = av_packet_alloc();
+            CHECK(pkt != NULL && avformat_open_input(&in, file, NULL, NULL) == 0 && avformat_find_stream_info(in, NULL) >= 0);
+            while (at_us == 0) {
+                CHECK(av_read_frame(in, pkt) >= 0);
+                const AVStream *st = in->streams[pkt->stream_index];
+                if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && (pkt->flags & AV_PKT_FLAG_KEY) != 0) {
+                    at_us = av_rescale_q(pkt->pts, st->time_base, AV_TIME_BASE_Q) - in->start_time;
+                }
+                av_packet_unref(pkt);
+            }
+            CHECK(at_us > 50000);
+            av_packet_free(&pkt);
+            avformat_close_input(&in);
+        }
+        for (int copied = 0; copied < 4; copied++) {
+            for (int k = 0; k < 2; k++) { // into a file, into an outlet
+                int64_t outlet = k == 0 ? 0 : pion_ffmpeg_outlet_new(INT64_C(1) << 22, 1000), len = 0, end = 0;
+                int64_t t = turn_to(k == 0 ? at(p, "turned.mkv") : NULL, outlet, copied);
+                EQ(turn_from(t, url("http", late ? "later" : "film.ts"), 0, 10000, late), 0);
+                EQ(turn_start(t, info), 0);
+                CHECK(info[0] > 0 && info[0] == info[1] && info[2] > 1000);
+                EQ(pion_ffmpeg_transcode_step(t, 0, info), 0);
+                EQ(pion_ffmpeg_transcode_close(t), 0);
+                if (k == 1) {
+                    uint8_t *all = drain(outlet, &len, &end);
+                    EQ(end, 0);
+                    FILE *out = fopen(at(p, "outlet"), "wb");
+                    CHECK(out != NULL && fwrite(all, 1, (size_t)len, out) == (size_t)len && fclose(out) == 0);
+                    free(all);
+                    EQ(pion_ffmpeg_outlet_close(outlet), 0);
+                }
+                int first = -1, n = in_order(open_file(p), &first);
+                EQ(first + n, FRAMES);
+                CHECK(late ? first > 0 && n > 10 : first == 0);
+                t = turn_to(at(q, "wanted.mkv"), 0, copied);
+                EQ(pion_ffmpeg_transcode_input(t, file, (int64_t)strlen(file), NULL, 0, at_us, PION_FFMPEG_UNKNOWN, 0, NULL, 0), 0);
+                EQ(turn_start(t, info), 0);
+                EQ(pion_ffmpeg_transcode_close(t), 0);
+                packets_of(p, &got);
+                packets_of(q, &want);
+                // From a file the decoder of the sound has heard more before that keyframe, and rounds otherwise.
+                int rounded = late && (copied & SOUND) == 0;
+                CHECK(!rounded || sound_apart(p, q) <= 1);
+                for (int s = 0; s < 2; s++) {
+                    EQ(got.n[s], want.n[s]);
+                    for (int i = 0; i < got.n[s]; i++) {
+                        CHECK(got.p[s][i].sum == want.p[s][i].sum || (s == 1 && rounded));
+                        EQ(got.p[s][i].at, want.p[s][i].at);
+                    }
+                }
+                EQ(unlink(p), 0);
+                EQ(unlink(q), 0);
+            }
+        }
+        EQ(unlink(file), 0);
+    }
+    // A camera whose sound is all it has.
+    int64_t t = turn_to(at(p, "camera.mkv"), 0, NONE);
+    pair_t o = pair("", "rtsp_transport=tcp\n");
+    const char *camera = url("rtsp", "end");
+    EQ(pion_ffmpeg_transcode_input_url(t, camera, (int64_t)strlen(camera), o.text, o.len, 10000, 0, NULL, 0), 0);
+    EQ(pion_ffmpeg_transcode_start(t, "", 1, 0), PION_FFMPEG_E_NO_STREAM); // it asks for pictures
+    EQ(pion_ffmpeg_transcode_close(t), 0);
+    t = pion_ffmpeg_transcode_open(0);
+    OPEN(t);
+    EQ(pion_ffmpeg_transcode_output(NULL, t, p, (int64_t)strlen(p), 0, "\0\0\0\0\0flac\0", 11,
+                                    (int64_t[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS]){[PION_FFMPEG_WCFG_TRACKS] = 1}, "\0", 2, NULL, 0,
+                                    (int64_t[2]){0}, NULL, 0, 0), 0);
+    camera = url("rtsp", "end");
+    EQ(pion_ffmpeg_transcode_input_url(t, camera, (int64_t)strlen(camera), o.text, o.len, 10000, 0, NULL, 0), 0);
+    int32_t rc = turn_start(t, info);
+    CHECK(rc <= 0);
+    if (rc < 0) {
+        EQ(pion_ffmpeg_transcode_stop(t), 0);
+        EQ(turn_all(t, info), 0);
+    }
+    CHECK(info[0] > 1900000 && info[0] <= 2000000);
+    EQ(pion_ffmpeg_transcode_close(t), 0);
+    EQ(unlink(p), 0);
+}
+
+// The server falls silent or goes: all that came is encoded, `step` says why there is no more, again and again, and `stop`
+// makes a whole film of it. Without it nothing is left.
+static void test_turn_breaks(void) {
+    char p[512];
+    int64_t info[4];
+    for (int k = 0; k < 16; k++) {
+        int is_silent = k % 2 == 0, is_kept = k < 8, copied = k / 2 % 4;
+        int64_t t = turn_to(at(p, "broken.mkv"), 0, copied), since = now_ms();
+        EQ(turn_from(t, url("http", is_silent ? "stall" : "half"), 0, is_silent ? SILENT_MS : 5000, 1), 0);
+        int32_t rc = turn_start(t, info);
+        CHECK(is_silent ? rc == PION_FFMPEG_E_NET_TIMEOUT : rc < 0);
+        says(rc, is_silent ? "in time" : "");
+        CHECK(!is_silent || (now_ms() - since >= SILENT_MS - 50 && now_ms() - since < 10000));
+        CHECK(info[0] > 1000000);
+        CHECK(access(p, F_OK) != 0);
+        EQ(pion_ffmpeg_transcode_step(t, 0, info), rc);
+        EQ(pion_ffmpeg_transcode_step(t, 1000, info), rc);
+        if (is_kept) {
+            EQ(pion_ffmpeg_transcode_stop(t), 0);
+            EQ(turn_all(t, info), 0);
+            CHECK(info[2] > 1000);
+        }
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+        if (is_kept) {
+            int first = -1, n = in_order(open_file(p), &first);
+            EQ(first, 0);
+            CHECK(n > 25 && n < FRAMES - 5);
+            static packets_of_t got;
+            packets_of(p, &got);
+            int64_t apart = got.p[0][got.n[0] - 1].ends - got.p[1][got.n[1] - 1].ends;
+            CHECK(apart > -400000 && apart < 400000);
+            EQ(unlink(p), 0);
+        }
+        CHECK(access(p, F_OK) != 0);
+    }
+    // No keyframe ever comes.
+    if (g_flv != NULL) {
+        int64_t t = turn_to(at(p, "nokey.flv"), 0, PICTURES | SOUND);
+        EQ(turn_from(t, url("http", "nokey.flv"), 0, 5000, 0), 0);
+        EQ(turn_start(t, info), PION_FFMPEG_E_EMPTY);
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+        CHECK(access(p, F_OK) != 0);
+    }
+}
+
+// The film on the server is itself broken off. Of Matroska nobody knows, since it is read forward only.
+static void test_turn_broken_off(void) {
+    static const struct {
+        const char *name, *names;
+        int64_t len;
+    } all[] = {{"i.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0aac\0")}, {"i.mkv", NAMES("matroska\0\0mpeg4\0\0g=12\n\0aac\0")}};
+    char p[512], to[512];
+    at(to, "to.mkv");
+    for (int k = 0; k < 32; k++) {
+        int i = k / 16, part = k / 8 % 2 ? 8 : 5, copied = k / 2 % 4, is_kept = k % 2, is_told = part < 8 && i == 0;
+        if (k % 8 == 0) {
+            int64_t w = write_file(at(p, all[i].name), all[i].names, all[i].len);
+            OPEN(w);
+            put_film(w);
+            EQ(pion_ffmpeg_writer_close(w), 0);
+            give_file(p, part);
+            EQ(unlink(p), 0);
+        }
+        int64_t info[4], t = turn_to(to, 0, copied);
+        EQ(turn_from(t, url("http", "broken.any"), 0, 10000, 0), 0);
+        int32_t rc = turn_start(t, info);
+        EQ(rc, is_told ? PION_FFMPEG_E_INPUT_CUT : 0);
+        if (is_told) {
+            says(rc, "`stop`");
+            EQ(pion_ffmpeg_transcode_step(t, 0, info), rc);
+        }
+        if (is_told && is_kept) {
+            EQ(pion_ffmpeg_transcode_stop(t), 0);
+            EQ(turn_all(t, info), 0);
+        }
+        EQ(info[3], is_told);
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+        CHECK((access(to, F_OK) == 0) == (!is_told || is_kept));
+        if (!is_told || is_kept) {
+            int first = -1, n = in_order(open_file(to), &first);
+            CHECK(first == 0 && (part == 8 ? n == FRAMES : n > 10 && n < FRAMES));
+            EQ(unlink(to), 0);
+        }
+    }
+}
+
+// While it waits for the server without a limit: stopped, closed, left. While it connects: too late, cancelled, closed.
+static void test_turn_ends_waiting(void) {
+    char p[512];
+    int64_t info[4];
+    pthread_t th;
+    for (int k = 0; k < 3; k++) {
+        int64_t outlet = k < 2 ? 0 : pion_ffmpeg_outlet_new(INT64_C(1) << 22, 60000);
+        int64_t t = turn_to(k < 2 ? at(p, "stopped.mkv") : NULL, outlet, k == 1 ? SOUND : NONE);
+        EQ(turn_from(t, url("http", "stall"), 0, 0, 1), 0);
+        later_t l = k == 0 ? (later_t){t, 7} : k == 1 ? (later_t){t, 6} : (later_t){outlet, 5};
+        CHECK(pthread_create(&th, NULL, later, &l) == 0);
+        EQ(turn_start(t, info), k == 0 ? 0 : k == 1 ? PION_FFMPEG_E_BAD_HANDLE : PION_FFMPEG_E_OUTLET_CLOSED);
+        CHECK(now_ms() - atomic_load(&g_ended_at) < 2000);
+        pthread_join(th, NULL);
+        EQ(pion_ffmpeg_transcode_close(t), k == 1 ? PION_FFMPEG_E_BAD_HANDLE : 0);
+        if (k == 0) {
+            int first = -1, n = in_order(open_file(p), &first);
+            CHECK(first == 0 && n > 3 && n < FRAMES - 5);
+            EQ(unlink(p), 0);
+        }
+        CHECK(access(p, F_OK) != 0);
+    }
+    for (int k = 0; k < 3; k++) {
+        int64_t t = turn_to(p, 0, NONE);
+        later_t l = k == 2 ? (later_t){t, 6} : (later_t){pion_ffmpeg_cancel_new(), 0};
+        CHECK(k == 0 || pthread_create(&th, NULL, later, &l) == 0);
+        EQ(turn_from(t, url("http", "silent"), k == 2 ? 0 : l.h, k == 0 ? 300 : 0, 0),
+           k == 0 ? PION_FFMPEG_E_NET_TIMEOUT : k == 1 ? PION_FFMPEG_E_NET_CANCELLED : PION_FFMPEG_E_BAD_HANDLE);
+        CHECK(k == 0 || pthread_join(th, NULL) == 0);
+        if (k < 2) {
+            EQ(turn_from(t, url("http", "film.ts"), 0, 1000, 0), PION_FFMPEG_E_STATE); // over
+            EQ(pion_ffmpeg_transcode_start(t, "", 1, 0), PION_FFMPEG_E_STATE);
+            EQ(pion_ffmpeg_transcode_close(t), 0);
+            EQ(pion_ffmpeg_cancel_close(l.h), 0);
+        }
+    }
+    // Stopped before there was anything.
+    int64_t t = turn_to(p, 0, NONE);
+    EQ(turn_from(t, url("http", "film.ts"), 0, 5000, 0), 0);
+    EQ(pion_ffmpeg_transcode_stop(t), 0);
+    EQ(turn_start(t, info), PION_FFMPEG_E_EMPTY);
+    EQ(pion_ffmpeg_transcode_close(t), 0);
+    CHECK(access(p, F_OK) != 0);
+}
+
+// `stop` keeps all that came, also what waited for its turn behind the server's silence; but a filter without an end does
+// not keep it from ending.
+static void test_turn_stopped(void) {
+    char p[512];
+    at(p, "all.mkv");
+    for (int k = 0; k < 5; k++) {
+        int64_t info[4], t = k < 4 ? turn_to(p, 0, k) : turn_through(p, 0, NONE, "\0apad", 6);
+        EQ(turn_from(t, url("http", "stall"), 0, 0, 1), 0);
+        EQ(pion_ffmpeg_transcode_start(t, "", 1, 0), 0);
+        int64_t since = now_ms(), moved = since, last = 0;
+        while (now_ms() - moved < (last > 0 ? 400 : 5000)) {
+            EQ(pion_ffmpeg_transcode_step(t, 20, info), 1);
+            moved = info[0] != last ? now_ms() : moved;
+            last = info[0];
+            CHECK(now_ms() - since < 30000);
+        }
+        EQ(pion_ffmpeg_transcode_stop(t), 0);
+        since = now_ms();
+        EQ(turn_all(t, info), 0);
+        CHECK(now_ms() - since < 10000);
+        EQ(info[3], 0);
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+        int first = -1, n = in_order(open_file(p), &first);
+        EQ(first, 0);
+        CHECK(k == 4 || (n > 25 && n < FRAMES - 5));
+        EQ(unlink(p), 0);
+    }
+}
+
+static void test_turn_refused(void) {
+    char p[512];
+    at(p, "refused.mkv");
+    static const struct {
+        const char *path, *protocols, *options, *part;
+        int32_t why;
+    } T[] = {
+        {"secure", "http,tcp", "", "s\" is not on the list", PION_FFMPEG_E_NET_NOT_ALLOWED},
+        {"film.ts", "https,tls,tcp", "", "\"http\"", PION_FFMPEG_E_NET_NOT_ALLOWED},
+        {"film.ts", "", "probesize=5000\n", "input", PION_FFMPEG_E_INPUT_OPTION},
+        {"film.ts", "", "nothing=1\n", "", PION_FFMPEG_E_BAD_OPTION},
+        {"garbage", "", "", "", 0},
+    };
+    for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        int64_t t = turn_to(p, 0, NONE);
+        pair_t o = pair(T[i].protocols, T[i].options);
+        const char *from = url("http", T[i].path);
+        int32_t rc = pion_ffmpeg_transcode_input_url(t, from, (int64_t)strlen(from), o.text, o.len, 5000, 0, NULL, 0);
+        CHECK(rc < 0 && (T[i].why == 0 || rc == T[i].why));
+        says(rc, T[i].part);
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+        CHECK(access(p, F_OK) != 0);
+    }
+    int64_t t = turn_to(p, 0, NONE);
+    EQ(pion_ffmpeg_transcode_input_url(t, "", 0, "\0", 2, 0, 0, NULL, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_transcode_close(t), 0);
+    t = turn_to(p, 0, NONE);
+    EQ(turn_from(t, url("http", "film.ts"), 0, 5000, 0), 0);
+    EQ(turn_from(t, url("http", "film.ts"), 0, 5000, 0), PION_FFMPEG_E_BAD_ARG); // there is one
+    EQ(pion_ffmpeg_transcode_input(t, NULL, 0, (const uint8_t *)"RIFF", 4, 0, PION_FFMPEG_UNKNOWN, 0, NULL, 0), PION_FFMPEG_E_BAD_ARG); // nor a file
+    EQ(pion_ffmpeg_transcode_close(t), 0);
+    EQ(turn_from(t, url("http", "film.ts"), 0, 5000, 0), PION_FFMPEG_E_BAD_HANDLE);
+}
+
+// Stopped, closed or left at any moment; every connection and file is closed then.
+static void test_turn_races(void) {
+    char p[512];
+    at(p, "race.mkv");
+    turned_are_gone();
+    int before = open_files();
+    for (int i = 0; i < 60; i++) {
+        int kind = 5 + i % 3;
+        int64_t info[4], outlet = kind == 5 ? pion_ffmpeg_outlet_new(INT64_C(1) << 22, 1000) : 0;
+        int64_t t = turn_to(kind == 5 ? NULL : p, outlet, i % 4);
+        moment_t l = {{kind == 5 ? outlet : t, kind}, i / 3 % 12};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, at_a_moment, &l) == 0);
+        int32_t rc = turn_from(t, url("http", i % 5 == 0 ? "stall" : i % 5 == 1 ? "half" : "later"), 0, 200, 1);
+        rc = rc == 0 ? turn_start(t, info) : rc;
+        CHECK(rc <= 0);
+        CHECK(kind != 6 || rc != PION_FFMPEG_E_STATE);
+        pthread_join(th, NULL);
+        EQ(kind == 6 ? 0 : pion_ffmpeg_transcode_close(t), 0);
+        CHECK(kind == 5 || (access(p, F_OK) == 0) == (rc == 0));
+        unlink(p);
+    }
+    turned_are_gone();
+    int after = before + 1;
+    for (int i = 0; i < 300 && (after = open_files()) > before; i++) {
+        sleep_ms(10);
+    }
+    CHECK(after <= before);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     unsetenv("http_proxy");
@@ -2273,6 +2692,13 @@ int main(void) {
     RUN(test_copy_quiet);
     RUN(test_copy_odd);
     RUN(test_copy_races);
+    RUN(test_turns);
+    RUN(test_turn_breaks);
+    RUN(test_turn_broken_off);
+    RUN(test_turn_ends_waiting);
+    RUN(test_turn_stopped);
+    RUN(test_turn_refused);
+    RUN(test_turn_races);
     atomic_store(&g_stop, 1);
     pthread_join(t, NULL);
     pion_ffmpeg_free(g_film);

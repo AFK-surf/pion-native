@@ -13,6 +13,17 @@ extern "C" fn pion_ffmpeg_transcode_input(
   input : Ptr,
   input_len : Int64,
 ) -> Int
+extern "C" fn pion_ffmpeg_transcode_input_url(
+  h : Int64,
+  url : Ptr,
+  url_len : Int64,
+  text : Ptr,
+  text_len : Int64,
+  timeout_ms : Int,
+  cancel : Int64,
+  input : Ptr,
+  input_len : Int64,
+) -> Int
 extern "C" fn pion_ffmpeg_transcode_output(
   extras : Ptr,
   h : Int64,
@@ -116,7 +127,30 @@ pub fn Transcoder::open(
   files : Array[String] = [],
   threads : Int = 0,
 ) -> Result[Transcoder, FfmpegError] {
-  start_transcoder(inputs, outputs, false, graph, files, threads)
+  start_transcoder(fn(h : Int64) -> Int { give_clips(h, inputs) }, outputs, false, graph, files, threads)
+}
+
+/// `open` on what an address gives, a camera for instance: smaller into a file, on into a page (`Output.to`), or both. What
+/// is said there of `outputs`, `graph`, `files` and `threads` holds here too; the one input is `[0:v]`, `[0:a]`. `network`,
+/// `input`, the errors and whom to trust are as for `Reader::open_url`.
+///
+/// The address is asked once and read as it comes, forward only, so a piece in the middle cannot be asked for. A stream that
+/// is under way starts with the first keyframe that comes, at time 0; pictures before it are left out.
+///
+/// `step` does not wait for the other side longer than its `budget_ms`. When the connection breaks, or nothing came for
+/// `Network.timeout_ms`, the steps go on until all that came is encoded, and then each one fails with the reason. Nothing is
+/// lost by that: `stop`, and the steps after it finish the outputs. `close` instead removes them. `InvalidData` is a damaged
+/// piece here too, behind which it goes on; a connection that brings nonsense is an error of its own.
+pub fn Transcoder::open_url(
+  url : String,
+  outputs : Array[Output],
+  network : Network = network(),
+  graph : String = "",
+  files : Array[String] = [],
+  threads : Int = 0,
+  input : Option[Input] = None,
+) -> Result[Transcoder, FfmpegError] {
+  start_transcoder(fn(h : Int64) -> Int { give_url(h, url, network, input) }, outputs, false, graph, files, threads)
 }
 
 /// The first of two passes, as `Writer::measure`: finds out how hard the pictures are to encode and writes that to the file
@@ -137,7 +171,8 @@ pub fn Transcoder::measure(
   }
   let config = WriterConfig::{ ..writer_config(), format: "matroska", video: Some(VideoConfig::{ ..video, measured: stats }), threads }
   let maps = if map.is_empty() { [] } else { [map] }
-  start_transcoder(inputs, [Output::{ ..output("", map=maps, filter=filter), config }], true, graph, files, threads)
+  let give = fn(h : Int64) -> Int { give_clips(h, inputs) }
+  start_transcoder(give, [Output::{ ..output("", map=maps, filter=filter), config }], true, graph, files, threads)
 }
 
 // Hands over one output. Also when an earlier call failed: whoever waits at its outlet has to hear of that.
@@ -226,8 +261,49 @@ fn give_clip(h : Int64, c : Clip) -> Int {
   rc
 }
 
+fn give_clips(h : Int64, clips : Array[Clip]) -> Int {
+  let mut rc = 0
+  for c in clips {
+    if rc == 0 {
+      rc = give_clip(h, c)
+    }
+  }
+  rc
+}
+
+fn give_url(h : Int64, url : String, network : Network, input : Option[Input]) -> Int {
+  let options = match input {
+    Some(i) => match input_text(i) {
+      Some(text) => text
+      None => return E_BAD_ARG
+    }
+    None => Bytes::new(0)
+  }
+  match network.text() {
+    Ok(text) => {
+      let rc = unsafe { pion_ffmpeg_transcode_input_url(
+        h,
+        str_data_ptr(url),
+        url.length().to_int64(),
+        bytes_data_ptr(text),
+        text.length().to_int64(),
+        network.timeout_ms,
+        network.cancel_handle(),
+        bytes_data_ptr(options),
+        options.length().to_int64(),
+      ) }
+      let _ = url.length()
+      let _ = text.length()
+      let _ = options.length()
+      rc
+    }
+    Err(e) => e.status()
+  }
+}
+
+// `give` hands over the inputs, once whoever waits at an outlet can hear of it.
 fn start_transcoder(
-  inputs : Array[Clip],
+  give : (Int64) -> Int,
   outputs : Array[Output],
   measures : Bool,
   graph : String,
@@ -242,10 +318,8 @@ fn start_transcoder(
       rc = given
     }
   }
-  for c in inputs {
-    if rc == 0 {
-      rc = give_clip(h, c)
-    }
+  if rc == 0 {
+    rc = give(h)
   }
   if rc == 0 {
     let list = [graph]
@@ -270,11 +344,16 @@ fn start_transcoder(
 /// step finishes the files, with `index_first` longer than its budget. Call it until `done`, then `close`. A full
 /// disk ends all outputs, and leaves no file. `InvalidData` says that a piece of an input is damaged: `close`, or go on
 /// calling it for a film without that piece, which is what the `ffmpeg` command makes. Damage that FFmpeg's decoders hide
-/// is no error, and neither is a file that breaks off, which a `Reader` tells (`INPUT_CUT`): see whether `copied_us` comes
-/// to `total_us`. Several damaged pieces close together may be told as one. `COPY_EMPTY` when nothing came for one of the outputs, for instance
-/// since its filter took all away: then no output is kept. While an outlet is full it waits, as `Remuxer::step`.
+/// is no error. Several damaged pieces close together may be told as one.
+///
+/// `INPUT_CUT` says that an input breaks off, once all that is whole in it and in the others is encoded; `message()` says
+/// which. `close` leaves nothing. `stop` keeps it: the steps after it finish the outputs, and `cut` is then `true`. The same
+/// two ways are open when the connection of `open_url` broke.
+///
+/// `COPY_EMPTY` when nothing came for one of the outputs, for instance since its filter took all away: then no output is
+/// kept. While an outlet is full it waits, as `Remuxer::step`.
 pub fn Transcoder::step(self : Transcoder, budget_ms : Int = 50) -> Result[CopyProgress, FfmpegError] {
-  let info = unsafe { ptr_alloc(24L) }
+  let info = unsafe { ptr_alloc(32L) }
   let rc = unsafe { pion_ffmpeg_transcode_step(self.handle, budget_ms, info) }
   let out = if rc < 0 {
     Err(error_from_status(rc))
@@ -285,7 +364,7 @@ pub fn Transcoder::step(self : Transcoder, budget_ms : Int = 50) -> Result[CopyP
         copied_us: unsafe { ptr_read_i64(info, 0L) },
         total_us: unsafe { ptr_read_i64(info, 8L) },
         bytes_written: unsafe { ptr_read_i64(info, 16L) },
-        cut: false, // it does not tell
+        cut: unsafe { ptr_read_i64(info, 24L) } == 1L,
       },
     )
   }
@@ -294,7 +373,8 @@ pub fn Transcoder::step(self : Transcoder, budget_ms : Int = 50) -> Result[CopyP
 }
 
 /// Ends the outputs with what is encoded by now, from any thread: the next step finishes them. `COPY_EMPTY` from it when
-/// one has no picture or sound yet.
+/// one has no picture or sound yet. Of `open_url` it ends the reading, and the steps encode what had come by then; with a
+/// filter that has no end, as `apad`, they do not.
 pub fn Transcoder::stop(self : Transcoder) -> Result[Unit, FfmpegError] {
   status_unit(unsafe { pion_ffmpeg_transcode_stop(self.handle) })
 }
@@ -305,8 +385,8 @@ pub fn Transcoder::close(self : Transcoder) -> Result[Unit, FfmpegError] {
   status_unit(unsafe { pion_ffmpeg_transcode_close(self.handle) })
 }
 
-/// All that is left: steps until `done`, then closes it, also after an error, damage too. For whoever needs no progress;
-/// `close` on another thread cancels it.
+/// All that is left: steps until `done`, then closes it, also after an error, damage and `INPUT_CUT` too. For whoever needs
+/// no progress; `close` on another thread cancels it.
 pub fn Transcoder::run(self : Transcoder) -> Result[Unit, FfmpegError] {
   let mut going = true
   while going {
@@ -325,7 +405,7 @@ pub fn Transcoder::run(self : Transcoder) -> Result[Unit, FfmpegError] {
 
 /// Makes the film `to` from the film `from`: `transcode("in.mov", "out.mp4")` is `ffmpeg -i in.mov out.mp4`. The parameters
 /// are those of `Clip`, `Output` and `WriterConfig`; for more than one input or output, progress and a way to cancel take a
-/// `Transcoder`, whose description holds here too.
+/// `Transcoder`, whose description holds here too. After an error, `INPUT_CUT` too, there is no file.
 pub fn transcode(
   from : String,
   to : String,

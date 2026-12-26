@@ -66,7 +66,7 @@ static void test_why(void) {
     CHECK(strstr(said, "moov") == NULL);
     free(data);
     // The transcoder builds its graphs in another thread.
-    int64_t h = pion_ffmpeg_transcode_open(1), info[3];
+    int64_t h = pion_ffmpeg_transcode_open(1), info[4];
     tc_out_t o = {.path = other, .video = "mpeg4", .maps = {"0:v"}, .vf = "crop=6400:10"};
     CHECK(h > 0);
     EQ(tc_output(h, &o), 0);

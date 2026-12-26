@@ -2455,6 +2455,7 @@ typedef struct reader {
     int units;            // there was a whole one
     int half;             // a packet that is cut short was left out (pion_ffmpeg_cut.h); `half_us` is its time
     int64_t half_us;
+    int half_of; // and its stream
     int lacks;            // the index was seen to know of packets behind the end: no need to look again before a seek
     struct place {        // of a packet in the input, for the first 64 streams each
         int64_t pos, size;

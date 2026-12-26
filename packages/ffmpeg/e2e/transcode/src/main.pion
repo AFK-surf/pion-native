@@ -34,6 +34,14 @@ fn run(row : String) -> Result[Unit, ffmpeg::FfmpegError] {
       ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [big, small])?.run()
     }
     "10" => ffmpeg::transcode("in.mp4", "out.m4a", map=["0:a"])
+    "11" => {
+      let same = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(), encoder: "copy" }
+      ffmpeg::transcode("in.mp4", "out.mp4", filter="scale=-2:720", audio=Some(same))
+    }
+    "12" => {
+      let kept = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "copy" }
+      ffmpeg::transcode("in.mp4", "out.mp4", video=Some(kept), audio_filter="loudnorm")
+    }
     _ => Err(ffmpeg::FfmpegError::BadArg)
   }
 }

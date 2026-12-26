@@ -17,6 +17,7 @@
 | --- | --- |
 | 看文件里有什么：时长、尺寸、编码、有几条声音和字幕 | `probe` |
 | 转码：换编码、尺寸或码率（会重新编码，通常会损失一些画质） | `transcode`；有几个输入和输出、要进度、要能取消时用 `Transcoder`。见[会用命令行的，照这张表写](#会用命令行的照这张表写) |
+| 只重新编码画面或只重新编码声音，另一样原样保留 | `transcode`，不动的那一样编码器写 `"copy"` |
 | 只换封装格式，不重新编码 | `remux` |
 | 剪一段，或把几段接起来，不重新编码（只能从关键帧开始） | `remux`，每一段写一个 `Clip`；要显示进度或中途取消，用 `Remuxer` |
 | 从准确的某一张画面剪起，前面的内容真正去掉 | `transcode`，写上 `start_us` 和 `end_us`，会重新编码 |
@@ -122,6 +123,8 @@
 | 指定大小，编码两遍 | `ffmpeg -i in.mp4 -c:v libx264 -b:v 1M -pass 1 -an -f mp4 /dev/null`<br>`ffmpeg -i in.mp4 -c:v libx264 -b:v 1M -pass 2 out.mp4` | `let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "libx264", bit_rate: 1000000L }`<br>`ffmpeg::measure("in.mp4", "stats.log", video)?`<br>`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..video, measured: "stats.log" }))` |
 | 一个文件出两种尺寸，只解码一次 | `ffmpeg -i in.mp4 -vf scale=-2:720 big.mp4 -vf scale=-2:360 small.mp4` | `let big = ffmpeg::output("big.mp4", filter="scale=-2:720")`<br>`let small = ffmpeg::output("small.mp4", filter="scale=-2:360")`<br>`ffmpeg::Transcoder::open([ffmpeg::clip("in.mp4")], [big, small])?.run()` |
 | 只留声音 | `ffmpeg -i in.mp4 -vn out.m4a` | `ffmpeg::transcode("in.mp4", "out.m4a", map=["0:a"])` |
+| 缩小画面，声音原样保留 | `ffmpeg -i in.mp4 -vf scale=-2:720 -c:a copy out.mp4` | `let same = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(), encoder: "copy" }`<br>`ffmpeg::transcode("in.mp4", "out.mp4", filter="scale=-2:720", audio=Some(same))` |
+| 调匀响度，画面原样保留 | `ffmpeg -i in.mp4 -c:v copy -af loudnorm out.mp4` | `let kept = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "copy" }`<br>`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(kept), audio_filter="loudnorm")` |
 
 右边的写法，以及后面的片段，都要放进一个返回 `Result[.., ffmpeg::FfmpegError]` 的函数里。
 
@@ -579,7 +582,9 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 ### 从文件到文件（`transcode`、`Transcoder`）
 
 - **跟着原片的**：尺寸；帧率，不均匀的也一样；编码器支持时的色彩位数和 4:2:2、4:4:4；颜色标记和 HDR10；隔行；不是正方形的像素；声道的排列；语言、标签和章节。只有手机的旋转标记会去掉，因为画面已经转正了。拍摄地点的标签（`location`）也会留下：在 `Output` 里写 `keep_metadata: false`，标签和章节就都不带。
-- **不带过去的**：输入里的字幕、封面、附件和其他数据。这里的每条流都会重新编码，还不能原样复制其中一条。一次写出很多文件的格式（`hls`、`dash`）是 `BadArg`，请用 `Writer`。除了编码，别的都不在显卡上做。
+- **原样复制其中一条**：把画面、声音或某一条音轨的编码器写成 `"copy"`，它就原样过去，没有损失，其余的照常编码。对这样的流再写尺寸、码率、选项或滤镜，都是 `BadArg`；这种格式放不下它的编码，返回 `COPY_CONTAINER`。画面是复制的时候，和 `remux` 一样只能从关键帧开始：整个影片从 `start_us` 之前的那个关键帧开始。在 `Clip` 里写 `hide_before_start`，播放器仍会从你要的时间开始放（限 MP4 和 MOV），藏起来的内容还在文件里。
+- **字幕、封面、附件**：不写 `map` 时，画面会带上第一条这种格式放得下的字幕，需要时转换格式；只有声音的 Matroska 和 WebM 也会带，和 `ffmpeg` 一样。有三种输出这时不带：自己的 `config` 里写了字幕的，用 `concat` 接起来的，写进 `Outlet` 的。写了 `map`，就要自己写上字幕（`"0:s"`）。格式能放封面就带封面；带 ASS 字幕时，附带的字体也一起带上。写 `keep_metadata: false`，封面和附件就不带。
+- **不带过去的**：输入里的其他数据。一次写出很多文件的格式（`hls`、`dash`）是 `BadArg`，请用 `Writer`。除了编码，别的都不在显卡上做。
 - **选哪条流**：不写 `map` 时，和 `ffmpeg` 一样，选画面最大的视频和声道最多的声音。
 - **画质**：没写 `bit_rate`，也没写编码器的画质选项时，和 `ffmpeg` 一样用编码器自己的默认值。`mpeg4` 和显卡编码器的默认值，是不管多大尺寸都用同一个很小的码率；对它们，这里按尺寸和帧率给一个合适的码率。
 - **没有这个编码器**：没写 `encoder` 时，用 FFmpeg 给这种容器选的编码器；这份 FFmpeg 里没有它，就返回 `NoCodec`。精简版写 Matroska 的声音就是这样，请自己指定一个，比如 `aac`。
@@ -588,7 +593,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **文件**：每个输出先写在目标旁边，全部完整了才换过去。出错、`close` 或者磁盘写满时什么都不留下，原来就有的文件也不变；`Transcoder::measure` 写的统计文件也一样。某个输出一点内容都没等到（比如全被滤镜去掉了），也算出错（`COPY_EMPTY`），这时所有输出都不留。`stop` 让影片到此为止，得到的是完整的文件。
 - **损坏的输入**：解码器认不出某一小段时，`step` 返回 `InvalidData`；再调用它，就跳过那一小段接着做，和 `ffmpeg` 命令一样。`transcode` 和 `run` 到这里就结束。解码器自己掩盖过去的损坏，以及提前结束的文件，都不算错误：请比较 `copied_us` 和 `total_us`。挨得很近的几处损坏可能合成一次报。录像开头、第一张完整画面之前的内容会直接跳过。
 - **线程和内存**：读和滤镜各用一个自己的线程，编码在 `step` 里做。不管影片多长，滤镜前面最多等着 8 张画面，编码器前面也最多 8 张。没人调用 `step` 时，全都停着。
-- **和 `ffmpeg` 命令不一样的有两处**：输入是 MP4 时，它的格式标记（`major_brand`）不会抄进 Matroska 文件；从 MPEG-TS 里截取的声音每个采样都准确，而命令偶尔会差 1。逐字节比较整个文件用的是 FFmpeg 7.1；6.1、8.0、9.1 比的是每个包和每个时间，也都相同，只有 9.1 的命令把 FLAC 切得更短。
+- **和 `ffmpeg` 命令不一样的有三处**：写 MP4 和 MOV 时字幕会自己带上，命令要写 `-c:s mov_text` 才带；输入是 MP4 时，它的格式标记（`major_brand`）不会抄进 Matroska 文件；从 MPEG-TS 里截取的声音每个采样都准确，而命令偶尔会差 1。逐字节比较整个文件用的是 FFmpeg 7.1；6.1、8.0、9.1 比的是每个包和每个时间，也都相同，只有 9.1 的命令把 FLAC 切得更短。
 - 浏览器里没有这个功能。
 
 ### 不重新编码的复制（`Remuxer`、`remux`）

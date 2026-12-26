@@ -146,11 +146,12 @@ enum { W = 64, H = 48, FPS = 25, FRAMES = 50, RATE = 48000, PER = RATE / FPS };
 static char g_dir[256];
 
 // What the leak checker is not to report: `drawtext` of FFmpeg 8.0 loses the picture of each shape it draws, libass
-// 0.17.1 a little for a font it cannot open, and fontconfig some of its configuration. The bridge calls none of them,
-// and a filter that it forgets to free is still found: the graph is libavfilter's.
+// 0.17.1 a little for a font it cannot open, fontconfig some of its configuration, and x265 3.5 the name of the file of a
+// two pass encoding. The bridge calls none of them, and what it forgets to free is still found: a graph is libavfilter's,
+// an encoder libavcodec's.
 const char *__lsan_default_suppressions(void);
 const char *__lsan_default_suppressions(void) {
-    return "leak:FT_Glyph_To_Bitmap\nleak:libass\nleak:libfontconfig\n";
+    return "leak:FT_Glyph_To_Bitmap\nleak:libass\nleak:libfontconfig\nleak:libx265\n";
 }
 
 // FFmpeg's libraries are not built for ThreadSanitizer, so it sees neither how they count who holds a frame nor how
@@ -8772,6 +8773,10 @@ static const test_t TESTS[] = {
     {test_transcode_broken, "transcode broken", 0},
     {test_transcode_outlet, "transcode outlet", 0},
     {test_transcode_kinds, "transcode kinds", 0},
+    {test_transcode_copied, "transcode copied", 0},
+    {test_transcode_ahead, "transcode ahead", 0},
+    {test_transcode_along, "transcode along", 0},
+    {test_copied_shape, "transcode shape", 0},
 };
 
 // `pion_ffmpeg_test` runs all tests. Several `pion_ffmpeg_test <empty directory>` side by side run each of them once.

@@ -103,6 +103,55 @@ test "several films in and out, step by step" {
   clean(dir, ["a.mkv", "both.mkv", "small.mkv", "sound.wav"])
 }
 
+test "one stream copied, the other encoded" {
+  let dir = tmp_dir()
+  let from = dir + "/a.mkv"
+  let to = dir + "/b.mkv"
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "mpeg4", options: [("g", "10")] }
+  make(from, video, AudioConfig::{ ..audio_config(48000, 2), encoder: "pcm_s16le" })
+  let copied = VideoConfig::{ ..video_config(), encoder: "copy" }
+  let same = AudioConfig::{ ..audio_config(), encoder: "copy" }
+  ok_or_panic(transcode(from, to, filter="scale=32:-2", video=whole_video(), audio=Some(same)), "the sound")
+  expect(packets(from, 1) == packets(to, 1) && info_of(to).streams[0].width == 32, "the same sound, smaller pictures")
+  ok_or_panic(transcode(from, to, video=Some(copied), audio=Some(AudioConfig::{ ..audio_config(), encoder: "flac" })), "the pictures")
+  expect(packets(from, 0) == packets(to, 0) && info_of(to).streams[1].codec == "flac", "the same pictures, other sound")
+
+  // From 0.5 s: the keyframe before that, and all of it stays in the file when the beginning is hidden.
+  let key = (ok_or_panic(keyframe_before(Source::File(from), 500000L), "keyframe_before").unwrap_or(0L) / 40000L).to_int()
+  expect(key > 0 && key < 13, "a keyframe on the way: \{key}")
+  let part = Clip::{ ..clip(from), start_us: 500000L }
+  let config = WriterConfig::{ ..writer_config(), video: Some(copied) }
+  ok_or_panic(ok_or_panic(Transcoder::open([part], [output(to, map=["0:v"], config=config)]), "a part").run(), "run")
+  expect(shown_pictures(to).length() == FRAMES - key, "from the keyframe on: " + shown_pictures(to).length().to_string())
+  let hidden = Clip::{ ..part, hide_before_start: true }
+  let short = dir + "/c.mp4"
+  ok_or_panic(ok_or_panic(Transcoder::open([hidden], [output(short, map=["0:v"], config=config)]), "hidden").run(), "run")
+  expect(packets(short, 0) == packets(to, 0), "all of it is in there")
+  let left = shown_pictures(short).length()
+  expect(left == FRAMES - 13 || left == FRAMES - 12, "from the moment on: " + left.to_string())
+  expect_err(Transcoder::open([hidden], [output(to, map=["0:v"], config=config)]), FfmpegError::Other(COPY_MP4_ONLY), "no MP4")
+
+  expect_err(transcode(from, to, filter="hflip", video=Some(copied)), FfmpegError::BadArg, "a filter for what is copied")
+  expect_err(transcode(from, to, video=Some(VideoConfig::{ ..copied, bit_rate: 1000L })), FfmpegError::BadArg, "a rate for it")
+  expect_err(transcode(from, dir + "/c.webm", video=Some(copied), map=["0:v"]), FfmpegError::Other(COPY_CONTAINER), "no place for it")
+  clean(dir, ["a.mkv", "b.mkv", "c.mp4"])
+}
+
+test "subtitles that come along" {
+  let dir = tmp_dir()
+  let from = dir + "/a.mkv"
+  make_whole(from)
+  let subtitles = [subtitles_config([cue(200000L, 700000L, "hello")])]
+  let said = WriterConfig::{ ..writer_config(), video: whole_video(), audio: [whole_audio()], subtitles }
+  ok_or_panic(ok_or_panic(Transcoder::open([clip(from)], [output(dir + "/b.mkv", config=said)]), "open").run(), "run")
+  let small = VideoConfig::{ ..video_config(), encoder: "mpeg4" }
+  let sound = AudioConfig::{ ..audio_config(), encoder: "aac" }
+  ok_or_panic(transcode(dir + "/b.mkv", dir + "/c.mp4", video=Some(small), audio=Some(sound)), "transcode")
+  let cues = ok_or_panic(read_subtitles(Source::File(dir + "/c.mp4")), "read_subtitles")
+  expect(cues.length() == 1 && cues[0].text == "hello" && cues[0].start_us == 200000L, "the same words")
+  clean(dir, ["a.mkv", "b.mkv", "c.mp4"])
+}
+
 test "two passes" {
   let dir = tmp_dir()
   let from = dir + "/a.mkv"

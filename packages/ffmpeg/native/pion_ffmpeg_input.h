@@ -535,8 +535,9 @@ static const AVCodec *input_decoder_for(const reader_t *r, const AVStream *st) {
 }
 
 static int32_t input_decode_err(const reader_t *r, const AVStream *st, const AVCodec *codec, int32_t status) {
-    if (status == PION_FFMPEG_E_NOMEM || status == PION_FFMPEG_E_INPUT_CUT || status == PION_FFMPEG_E_LIMIT ||
-        status == PION_FFMPEG_E_STATE || status == PION_FFMPEG_E_NET_TIMEOUT || status == PION_FFMPEG_E_NET_CANCELLED ||
+    if (status == PION_FFMPEG_E_NOMEM || status == PION_FFMPEG_E_INPUT_CUT || status == PION_FFMPEG_E_INDEX_LAST ||
+        status == PION_FFMPEG_E_LIMIT || status == PION_FFMPEG_E_STATE ||
+        status == PION_FFMPEG_E_NET_TIMEOUT || status == PION_FFMPEG_E_NET_CANCELLED ||
         status == PION_FFMPEG_E_NET_NO_PROTOCOL || status == PION_FFMPEG_E_NET_NOT_ALLOWED ||
         status == PION_FFMPEG_E_NET_UNVERIFIED || status == PION_FFMPEG_E_NET_UNGUARDED ||
         status == PION_FFMPEG_E_FEED_TIMEOUT || status == PION_FFMPEG_E_FEED_FAILED ||

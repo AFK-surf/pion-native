@@ -685,6 +685,10 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
               "it, open it by open_url with \"file\", \"http\", \"https\", \"tls\" and \"tcp\" allowed and tls_verify=0";
         break;
     case PION_FFMPEG_E_SCRIPT: own = "an AviSynth script: to open it is to run it"; break;
+    case PION_FFMPEG_E_INDEX_LAST:
+        own = "this MP4 has its index at the end, and the input cannot go back from there (a server that gives no ranges, a "
+              "pipe): download it first, or have the index put in front (index_first, or -movflags +faststart)";
+        break;
     case PION_FFMPEG_E_NO_DEVICES: own = "this FFmpeg has no such kind of device, or ffmpeg_devices did not open it"; break;
     case PION_FFMPEG_E_DEVICE_MODE: own = "the device does not give that size, rate or number of channels"; break;
     case PION_FFMPEG_E_DEVICE_SILENT: own = "the device gave nothing for too long"; break;
@@ -2514,6 +2518,7 @@ typedef struct reader {
         int64_t pos, size;
     } given[64], last[64]; // the last whole one that came, and the last whole one that is there (`is_all_given`)
     int64_t last_size;    // how long the input was when `last` was looked up; 0: not yet
+    int64_t reach;        // an MP4 that cannot be gone back in: what lies before this went by before its index was known
     uint64_t unread;      // a bit for each of the first 64 streams whose packets a copy passes over
     uint8_t head[256];    // the first bytes, as far as they were seen
     int n_head;
@@ -2581,8 +2586,11 @@ typedef struct reader {
 static int begins_inside(const AVCodecParameters *par, const AVPacket *pkt);
 // pion_ffmpeg_cut.h
 static void cut_learn(reader_t *r, int64_t at, const uint8_t *p, int n);
+static int read_any(reader_t *r, AVPacket *pkt);
 static int read_whole(reader_t *r, AVPacket *pkt);
 static void forget_end(reader_t *r);
+static void learn_reach(reader_t *r);
+static int went_by(const reader_t *r);
 #if !defined(__EMSCRIPTEN__) // where the end of the bytes is still the end of the film
 static int breaks_off(reader_t *r, int64_t end_us);
 static int lacks_all(const reader_t *r, int stream, int64_t end_us);
@@ -3390,6 +3398,7 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     }
 #endif
     if (rc >= 0) {
+        learn_reach(r);
         int32_t dec_st = input_apply_decoders(r, 0);
         if (dec_st != 0) {
             return dec_st;
@@ -10928,7 +10937,7 @@ static int failed_read(const reader_t *r, int rc) {
     return rc == AVERROR_EOF && pb != NULL && pb->error < 0 && pb->error != AVERROR_EOF ? pb->error : rc;
 }
 
-static int next_packet(reader_t *r, AVPacket *pkt) { return failed_read(r, input_read(r, pkt)); }
+static int next_packet(reader_t *r, AVPacket *pkt) { return failed_read(r, read_any(r, pkt)); }
 
 // Has the demuxer pass over all but `stream`: an MP4 is then read only where that one lies.
 static void read_only(reader_t *r, int stream) {
@@ -12300,6 +12309,17 @@ static int lacks_header(const remux_t *m) {
     return 0;
 }
 
+// Of some pictures (MPEG-4 Part 2, H.263) an MP4 does not say how large they are, only a packet does.
+static int lacks_size(const remux_t *m) {
+    for (unsigned i = 0; i < m->fmt->nb_streams; i++) {
+        const AVCodecParameters *par = m->fmt->streams[i]->codecpar;
+        if (par->codec_type == AVMEDIA_TYPE_VIDEO && par->width == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Creates the output, once its streams are there.
 static int create_output(remux_t *m) {
     if (m->live && m->fmt->max_interleave_delta == 10000000) { // FFmpeg's own: so long it would wait for a silent stream
@@ -12355,6 +12375,7 @@ static int32_t remux_start(remux_t *m) {
     m->fmt->nb_chapters = is_later ? 0 : n_chapters;
     if (rc >= 0) {
         rc = WHY(avformat_write_header(m->fmt, &opts));
+        rc = rc < 0 && m->live && lacks_size(m) && went_by(m->in) ? PION_FFMPEG_E_INDEX_LAST : rc;
     }
     m->fmt->nb_chapters = n_chapters;
     av_dict_free(&opts);

@@ -15,7 +15,10 @@ fn write_front(path : String, data : Bytes, n : Int) -> Unit {
 
 // How many pictures there are, and the error they end with.
 fn count_pictures(path : String) -> (Int, Option[FfmpegError]) {
-  let r = ok_or_panic(Reader::open(path, ReadOptions::{ ..read_options(), audio: false }), "open")
+  count_in(ok_or_panic(Reader::open(path, ReadOptions::{ ..read_options(), audio: false }), "open"))
+}
+
+fn count_in(r : Reader) -> (Int, Option[FfmpegError]) {
   let mut n = 0
   let mut end : Option[FfmpegError] = None
   let mut open = true
@@ -90,4 +93,28 @@ test "a film that breaks off" {
   ok_or_panic(piped.close(), "close")
   ok_or_panic(o.close(), "close")
   clean(dir, ["whole.mkv", "broken.mkv", "out.mp4", "again.mkv"])
+}
+
+// The servers and pipes that it comes from are in `native/pion_ffmpeg_net_test.c`; parts can go back no more than they can.
+test "an MP4 whose index comes when its pictures have gone by" {
+  let dir = tmp_dir()
+  let last = dir + "/last.mov"
+  let first = dir + "/first.mov"
+  let small = VideoConfig::{ ..video_config(W, H, 25), encoder: "mpeg4" }
+  make(last, small, AudioConfig::{ ..audio_config(48000, 2), encoder: "pcm_s16le" })
+  ok_or_panic(remux(first, [clip(last)], index_first=true), "index_first")
+  let bell = ok_or_panic(Bell::new(), "Bell::new")
+  for film in [(last, 0, Some(FfmpegError::Other(INDEX_LAST))), (first, FRAMES, None)] {
+    let (path, pictures, end) = film
+    let parts = ok_or_panic(Parts::new(bell, "mov"), "Parts::new")
+    expect(ok_or_panic(parts.give(slurp(path)), "give"), "taken")
+    ok_or_panic(parts.end(), "end")
+    let r = ok_or_panic(Reader::open_parts(parts, ReadOptions::{ ..read_options(), audio: false }), "it opens")
+    expect(count_in(r) == (pictures, end), path)
+    ok_or_panic(parts.close(), "close")
+  }
+  ok_or_panic(bell.close(), "close the bell")
+  let says = FfmpegError::Other(INDEX_LAST).message()
+  expect(says.contains("index_first") && says.contains("-movflags +faststart"), says)
+  clean(dir, ["last.mov", "first.mov"])
 }

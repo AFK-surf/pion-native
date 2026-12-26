@@ -658,7 +658,8 @@ static int tc_read(transcode_t *t, tc_source_t *c) {
     if (st < 0) {
         av_packet_unref(t->pkt);
     }
-    if (st < 0 && st != AVERROR_EOF && st != AVERROR(EAGAIN) && st != AVERROR_EXIT && status_of((int)st) != PION_FFMPEG_E_NOMEM) {
+    if (st < 0 && st != AVERROR_EOF && st != AVERROR(EAGAIN) && st != AVERROR_EXIT && status_of((int)st) != PION_FFMPEG_E_NOMEM &&
+        st != PION_FFMPEG_E_INDEX_LAST) { // of which nothing came nor ever will
         pion_ffmpeg_lock(&t->lock);
         t->cut = t->cut != 0 ? t->cut : st == AVERROR_INVALIDDATA ? AVERROR(EIO) : (int32_t)st; // the former is damage, behind which it goes on
         pion_ffmpeg_unlock(&t->lock);
@@ -2778,6 +2779,7 @@ static int find_stream(const transcode_t *t, int source, enum AVMediaType type, 
 // The stream that goes into a film when nobody names one: the largest picture, the sound with the most channels.
 static int32_t best_stream(const transcode_t *t, enum AVMediaType type, int *source, int *index) {
     int64_t best = 0;
+    int32_t none = PION_FFMPEG_E_NO_STREAM;
     *source = -1;
     for (int i = 0; i < t->n_sources; i++) {
         const AVFormatContext *fmt = t->sources[i].r->fmt;
@@ -2790,6 +2792,9 @@ static int32_t best_stream(const transcode_t *t, enum AVMediaType type, int *sou
                 continue;
             }
             int64_t size = type == AVMEDIA_TYPE_VIDEO ? par->width * (int64_t)par->height : par->ch_layout.nb_channels;
+            if (size == 0 && went_by(t->sources[i].r)) {
+                none = PION_FFMPEG_E_INDEX_LAST; // only a packet says how large MPEG-4 Part 2 is
+            }
             int64_t score = size + (st->disposition & AV_DISPOSITION_DEFAULT ? 5000000 : 0);
 #if defined(AVSTREAM_EVENT_FLAG_NEW_PACKETS)
             score += (st->event_flags & AVSTREAM_EVENT_FLAG_NEW_PACKETS) != 0 ? 100000000 : 0;
@@ -2806,7 +2811,7 @@ static int32_t best_stream(const transcode_t *t, enum AVMediaType type, int *sou
             *index = at;
         }
     }
-    return *source < 0 ? PION_FFMPEG_E_NO_STREAM : 0;
+    return *source < 0 ? none : 0;
 }
 
 static tc_graph_t *new_graph(transcode_t *t, const char *text, int threads, int simple) {
@@ -3325,7 +3330,7 @@ static int32_t map_output(transcode_t *t, tc_output_t *o, AVFilterInOut *outs) {
             }
             int source = 0, index = 0;
             st = best_stream(t, type, &source, &index);
-            st = st == 0 ? map_stream(t, o, source, index) : !asked ? 0 : st;
+            st = st == 0 ? map_stream(t, o, source, index) : st == PION_FFMPEG_E_NO_STREAM && !asked ? 0 : st;
         }
         st = st == 0 && !is_joined(t) ? map_cues(t, o) : st;
     }

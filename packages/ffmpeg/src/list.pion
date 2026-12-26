@@ -1,0 +1,61 @@
+///| Capability lists: demuxers, muxers, filters, pixel formats, sample formats, channel layouts and hardware accelerators
+///| known to the linked FFmpeg build and allowed by this package.
+
+extern "C" fn pion_ffmpeg_list(kind : Int, out : Ptr) -> Int64
+
+fn list_names(kind : Int) -> Array[String] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_list(kind, cell) }
+  let text = unsafe { ptr_read_ptr(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  let out : Array[String] = []
+  if n <= 0L {
+    return out
+  }
+  let mut at = 0L
+  while at < n {
+    let s = unsafe { cstr_to_str(ptr_offset(text, at)) }
+    out.push(s)
+    at = at + s.length().to_int64() + 1L
+  }
+  unsafe { pion_ffmpeg_free(text) }
+  out
+}
+
+/// Container formats that this FFmpeg build and package can read (`-demuxers`), sorted by name.
+/// Excludes capture devices and formats blocked by the bridge (such as `avisynth` and `vapoursynth`).
+pub fn demuxers() -> Array[String] {
+  list_names(1)
+}
+
+/// Container formats that this FFmpeg build and package can write (`-muxers`), sorted by name.
+/// Excludes output devices and formats blocked by the bridge (such as `fifo`).
+pub fn muxers() -> Array[String] {
+  list_names(2)
+}
+
+/// Filter names allowed by this package and present in the linked FFmpeg build (`-filters`), sorted by name.
+/// Includes file-reading filters (`ass`, `subtitles`, `lut3d`, `movie`, ...) that require `files`.
+pub fn filters() -> Array[String] {
+  list_names(3)
+}
+
+/// Pixel format names known to this FFmpeg build (`-pix_fmts`, `-show_pixel_formats`), sorted by name.
+pub fn pixel_formats() -> Array[String] {
+  list_names(4)
+}
+
+/// Audio sample format names known to this FFmpeg build (`-sample_fmts`), sorted by name.
+pub fn sample_formats() -> Array[String] {
+  list_names(5)
+}
+
+/// Standard channel layout names known to this FFmpeg build (`-layouts`), sorted by name.
+pub fn channel_layouts() -> Array[String] {
+  list_names(6)
+}
+
+/// Hardware acceleration kinds known to this FFmpeg build (`-hwaccels`), sorted by name.
+pub fn hwaccels() -> Array[String] {
+  list_names(7)
+}

@@ -8831,6 +8831,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_why_test.h"
 #include "pion_ffmpeg_rgba_test.h"
 #include "pion_ffmpeg_imm_test.h"
+#include "pion_ffmpeg_list_test.h"
 
 static void test_encoders(void) {
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
@@ -9642,6 +9643,7 @@ static const test_t TESTS[] = {
     {test_copied_shape, "transcode shape", 0},
     {test_why, "why", 0},
     {test_why_broken, "why broken", ONE_THREAD},
+    {test_list_caps, "list capabilities", 0},
 };
 
 // `pion_ffmpeg_test` runs all tests. Several `pion_ffmpeg_test <empty directory>` side by side run each of them once.

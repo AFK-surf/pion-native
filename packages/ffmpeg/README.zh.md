@@ -563,6 +563,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - MP4 和 MOV 里，一张画面最长约九小时（否则 `BadArg`）；如果画面的存放顺序和显示顺序不同（有 B 帧，也就是要参考后面画面的帧），连续几张加起来也不能那么长：这要等编码器交出数据时才发现，返回 `COPY_CONTAINER`，这个 `Writer` 也就不能再用了。GIF 一张最长显示 655 秒，一秒最多 100 张。
   - `Writer::open` 接收 `WriterConfig`：可以有几条声音轨（封装格式能放几条就放几条，FLV、WAV 等只能放一条）、每条流的标签、封装格式的选项和 `index_first`。`Writer::create` 是只有一条声音轨时的简短写法。
   - 编码器或选项被拒绝时，那个路径上原来的文件不受影响。封装格式自己拒绝的情况，要等原来的文件已经被替换之后才会发现。
+- **这份 FFmpeg 有什么**：`has_encoder`、`has_decoder`、`has_protocol`、`has_bsf` 按名字查；`demuxers()`、`muxers()`、`filters()`、`pixel_formats()`、`sample_formats()`、`channel_layouts()` 和 `hwaccels()` 列出当前链接的 FFmpeg 支持且本包允许的全部名字，按字母排序。
 - **标签、章节和封面**：用 `probe` 和 `cover` 读，用 `Metadata` 写。封面是 JPEG 或 PNG，能放进 MP4、M4A、MP3、FLAC 和 Matroska；其他格式（包括 MOV）会拒绝（`COPY_CONTAINER`）。封装格式没有地方放的标签和章节会被丢掉：MP4 只保留它认识的名字（`title`、`artist`、`album`、`date`、`comment`、`genre` 等；加上选项 `movflags=+use_metadata_tags` 就什么名字都行），FLAC 和 MPEG-TS 不保存章节。章节也算进 MP4 的长度：如果章节的结尾晚于画面，文件会变长。
 - **滤镜（`Filter`）**：用 FFmpeg 自己的[滤镜语言](https://ffmpeg.org/ffmpeg-filters.html)（英文）描述一张滤镜图，最多 64 路输入，每路是 RGBA 画面或 PCM 声音；输出是一路画面或声音，也可以在 `outputs` 里起名字，最多 64 路。时间进出都是微秒，所以 `setpts`、`atempo`、`fps` 和 `trim` 会照它们的意思改变时间。有哪些滤镜要看这份 FFmpeg：比如 `eq` 和 `boxblur` 只有 GPL 版本才有，`drawtext` 要有 FreeType，`subtitles` 和 `ass` 要有 libass（没有就是 `NoFilter`）。
 - **滤镜的多路输出**（`outputs`）：滤镜图里每个没接上的末端都要起名字，而且只起一次（否则 `BadGraph`）。名字的顺序就是 `output`、`receive`、`receive_any` 和 `close_output` 用的编号（编号不存在是 `BadArg`）。只写 `receive()` 就是第一路。`sample_format` 和 `pixels` 对所有输出都有效。

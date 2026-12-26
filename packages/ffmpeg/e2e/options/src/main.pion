@@ -30,6 +30,51 @@ fn run(world : World, option : String) -> Result[Unit, ffmpeg::FfmpegError] {
         io_println(world, "h264_metadata")
       }
     }
+    // -formats -demuxers -muxers: ffmpeg -demuxers | awk '$2 ~ /(^|,)mp4(,|$)/ { print "mp4" }'; ffmpeg -muxers | awk '$2 == "matroska" { print $2 }'
+    "-formats" => {
+      if ffmpeg::demuxers().contains("mp4") {
+        io_println(world, "mp4")
+      }
+      if ffmpeg::muxers().contains("matroska") {
+        io_println(world, "matroska")
+      }
+    }
+    // -filters: ffmpeg -filters | awk '$2 == "scale" { print $2 }'
+    "-filters" => {
+      if ffmpeg::filters().contains("scale") {
+        io_println(world, "scale")
+      }
+    }
+    // -pix_fmts: ffmpeg -pix_fmts | awk '$2 == "yuv420p" { print $2 }'
+    "-pix_fmts" => {
+      if ffmpeg::pixel_formats().contains("yuv420p") {
+        io_println(world, "yuv420p")
+      }
+    }
+    // -show_pixel_formats: ffprobe -show_pixel_formats | grep -m1 '^name=yuv420p$' | cut -d= -f2
+    "-show_pixel_formats" => {
+      if ffmpeg::pixel_formats().contains("yuv420p") {
+        io_println(world, "yuv420p")
+      }
+    }
+    // -sample_fmts: ffmpeg -sample_fmts | awk '$1 == "s16" { print $1 }'
+    "-sample_fmts" => {
+      if ffmpeg::sample_formats().contains("s16") {
+        io_println(world, "s16")
+      }
+    }
+    // -layouts: ffmpeg -layouts | awk '$1 == "stereo" { print $1 }'
+    "-layouts" => {
+      if ffmpeg::channel_layouts().contains("stereo") {
+        io_println(world, "stereo")
+      }
+    }
+    // -hwaccels: ffmpeg -hwaccels | awk 'NR > 1 && NF { print $1 }' | sort
+    "-hwaccels" => {
+      for h in ffmpeg::hwaccels() {
+        io_println(world, h)
+      }
+    }
     // -f: ffmpeg -i in.mp4 -f matroska out.dat
     "-f" => {
       let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "matroska" }

@@ -170,7 +170,7 @@ The lines are pieces of [one program](e2e/options/src/main.pion), each with its 
 | Option | What it does | With this package | State |
 | --- | --- | --- | --- |
 | `-hwaccel` | Decodes on the graphics card | Only a `Reader` does, by `hardware: ffmpeg::Hardware::Auto` in [`ReadOptions`](API.md#readoptions); `transcode` decodes on the processor | not yet (worth it) |
-| `-hwaccels` | Lists the kinds that this FFmpeg knows | No list; [`Reader::uses_hardware`](API.md#readeruses_hardware) says whether one is at work | not yet (worth it) |
+| `-hwaccels` | Lists the kinds that this FFmpeg knows | `ffmpeg::hwaccels()` | yes, compared |
 | `-hwaccel_device` | Which card decodes | The system's first one | not yet (not planned) |
 | `-hwaccel_output_format` | Leaves the pictures in the card's memory | Only a `Reader` does, on macOS and iOS, for a program that shows them: `surfaces` in [`ReadOptions`](API.md#readoptions) and [`Reader::read_decoded`](API.md#readerread_decoded). Otherwise each picture comes back to the program's memory | not yet (worth it) |
 | `-init_hw_device` | Opens a card for decoders, filters and encoders to share | Each opens the first one for itself; no filter runs on a card | not yet (worth it) |
@@ -260,13 +260,13 @@ The lines are pieces of [one program](e2e/options/src/main.pion), each with its 
 | `-codecs` | Lists both | As `-encoders` and `-decoders` | yes, compared |
 | `-bsfs` | Lists the bitstream filters | One by its name: `ffmpeg::has_bsf("h264_metadata")` | yes, compared |
 | `-protocols` | Lists the protocols | One by its name: `ffmpeg::has_protocol("https")` | yes, compared |
-| `-formats` | Lists the containers | No list; what is missing is an error that names it, before anything is written | not yet (worth it) |
-| `-muxers` | Those it can write | As `-formats` | not yet (worth it) |
-| `-demuxers` | Those it can read | As `-formats` | not yet (worth it) |
-| `-filters` | Lists the filters | As `-formats` | not yet (worth it) |
-| `-pix_fmts` | Lists the pixel formats | As `-formats` | not yet (worth it) |
-| `-sample_fmts` | Lists the formats of samples | As `-formats` | not yet (worth it) |
-| `-layouts` | Lists the layouts of channels | As `-formats` | not yet (worth it) |
+| `-formats` | Lists the containers | `ffmpeg::demuxers()` and `ffmpeg::muxers()` | yes, compared |
+| `-muxers` | Those it can write | `ffmpeg::muxers()` | yes, compared |
+| `-demuxers` | Those it can read | `ffmpeg::demuxers()` | yes, compared |
+| `-filters` | Lists the filters | `ffmpeg::filters()` | yes, compared |
+| `-pix_fmts` | Lists the pixel formats | `ffmpeg::pixel_formats()` | yes, compared |
+| `-sample_fmts` | Lists the formats of samples | `ffmpeg::sample_formats()` | yes, compared |
+| `-layouts` | Lists the layouts of channels | `ffmpeg::channel_layouts()` | yes, compared |
 | `-dispositions` | Lists the marks of `-disposition` | In the text of [`Remuxer::create`](API.md#remuxercreate) | not yet (not planned) |
 | `-colors` | Lists the names of colours for filters | A colour may be written as a number: `color=0x336699` | not yet (not planned) |
 | `-devices` | Lists the kinds of cameras, microphones and screens it can read | Cameras, microphones and screens: [`ffmpeg_devices`](../ffmpeg_devices/README.md) | yes |
@@ -316,7 +316,7 @@ The lines are pieces of [one program](e2e/options/src/main.pion), each with its 
 | `-show_program_version` | Which version it is | `ffmpeg::version()` | yes, compared |
 | `-show_library_versions` | The versions of its libraries | All of one build; `ffmpeg::version()` names it | yes, compared |
 | `-show_versions` | Both | `ffmpeg::version()` | yes, compared |
-| `-show_pixel_formats` | Lists the pixel formats | As `-pix_fmts` | not yet (worth it) |
+| `-show_pixel_formats` | Lists the pixel formats | `ffmpeg::pixel_formats()` | yes, compared |
 | `-show_log` | What decoders say, with the frame they say it of | [`set_log_level`](API.md#set_log_level) prints it, without the frame | not yet (not planned) |
 | `-show_private_data` | Fields of single codecs (that is so) | The fields are listed in [`StreamInfo`](API.md#streaminfo) | not needed |
 | `-private` | The same | As `-show_private_data` | not needed |

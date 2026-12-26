@@ -61,9 +61,13 @@ class Reuse(unittest.TestCase):
 
     def test_both_trees(self):
         self.assertEqual(self.skipped(), set(m.JOBS))
+        self.run["head_commit"]["tree_id"] = "e"*40
+        self.assertEqual(self.skipped(), set(m.JOBS))
         self.proofs["1"][0] = "e"*40
         self.assertEqual(self.skipped(), {"linux", "windows"})
-        self.run["head_commit"]["tree_id"] = "e"*40
+        self.run["head_commit"]["tree_id"] = self.tree
+        self.assertEqual(self.skipped(), {"linux", "windows"})
+        self.run["head_commit"]["id"] = "f"*40
         self.assertFalse(self.skipped())
 
     def test_fork(self):

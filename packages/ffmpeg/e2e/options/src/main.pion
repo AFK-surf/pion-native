@@ -30,46 +30,49 @@ fn run(world : World, option : String) -> Result[Unit, ffmpeg::FfmpegError] {
         io_println(world, "h264_metadata")
       }
     }
-    // -formats -demuxers -muxers: ffmpeg -demuxers | awk '$2 ~ /(^|,)mp4(,|$)/ { print "mp4" }'; ffmpeg -muxers | awk '$2 == "matroska" { print $2 }'
-    "-formats" => {
-      if ffmpeg::demuxers().contains("mp4") {
-        io_println(world, "mp4")
-      }
-      if ffmpeg::muxers().contains("matroska") {
-        io_println(world, "matroska")
+    // -formats -demuxers: ffmpeg -demuxers | awk 'p && substr($0, 1, 4) !~ /d/ && NF >= 2 { n = split($2, a, ","); for (i = 1; i <= n; i++) print a[i] } /^ --/ { p = 1 }' | LC_ALL=C sort -u | grep -vxE "avisynth|vapoursynth|dvdvideo|rtsp|rtp|sap|sdp$(ffmpeg -version | awk 'NR==1 { sub(/^[^0-9]*/, "", $3); if ($3+0 > 0 && $3+0 < 8) printf "|dash" }')"
+    "-demuxers" => {
+      for d in ffmpeg::demuxers() {
+        io_println(world, d)
       }
     }
-    // -filters: ffmpeg -filters | awk '$2 == "scale" { print $2 }'
+    // -muxers: ffmpeg -muxers | awk 'p && substr($0, 1, 4) !~ /d/ && NF >= 2 { n = split($2, a, ","); for (i = 1; i <= n; i++) print a[i] } /^ --/ { p = 1 }' | LC_ALL=C sort -u | grep -vxE 'fifo|sap|whip'
+    "-muxers" => {
+      for m in ffmpeg::muxers() {
+        io_println(world, m)
+      }
+    }
+    // -filters: ffmpeg -filters | awk '/^ [T.][S.][C.]? / && NF >= 2 { print $2 }' | LC_ALL=C sort -u | grep -vxE '.*_(cuda|opencl|qsv|vaapi|videotoolbox|vt|vulkan)|abuffer|abuffersink|acue|arealtime|asendcmd|asr|azmq|buffer|buffersink|coreimage|coreimagesrc|cover_rect|cue|feedback|fieldhint|find_rect|flite|frei0r|frei0r_src|fsync|hwdownload|hwmap|hwupload|ladspa|libplacebo|libvmaf|lv2|nnedi|openclsrc|realtime|removelogo|sendcmd|signature|sofalizer|vidstabdetect|vidstabtransform|zmq'
     "-filters" => {
-      if ffmpeg::filters().contains("scale") {
-        io_println(world, "scale")
+      for f in ffmpeg::filters() {
+        io_println(world, f)
       }
     }
-    // -pix_fmts: ffmpeg -pix_fmts | awk '$2 == "yuv420p" { print $2 }'
+    // -pix_fmts: ffmpeg -pix_fmts | awk 'p && NF >= 2 { print $2 } /^-----/ { p = 1 }' | LC_ALL=C sort -u
     "-pix_fmts" => {
-      if ffmpeg::pixel_formats().contains("yuv420p") {
-        io_println(world, "yuv420p")
+      for p in ffmpeg::pixel_formats() {
+        io_println(world, p)
       }
     }
-    // -show_pixel_formats: ffprobe -show_pixel_formats | grep -m1 '^name=yuv420p$' | cut -d= -f2
+    // -show_pixel_formats: ffprobe -show_pixel_formats | sed -n 's/^name=//p' | LC_ALL=C sort -u
     "-show_pixel_formats" => {
-      if ffmpeg::pixel_formats().contains("yuv420p") {
-        io_println(world, "yuv420p")
+      for p in ffmpeg::pixel_formats() {
+        io_println(world, p)
       }
     }
-    // -sample_fmts: ffmpeg -sample_fmts | awk '$1 == "s16" { print $1 }'
+    // -sample_fmts: ffmpeg -sample_fmts | awk 'NR > 1 && NF >= 1 { print $1 }' | LC_ALL=C sort -u
     "-sample_fmts" => {
-      if ffmpeg::sample_formats().contains("s16") {
-        io_println(world, "s16")
+      for s in ffmpeg::sample_formats() {
+        io_println(world, s)
       }
     }
-    // -layouts: ffmpeg -layouts | awk '$1 == "stereo" { print $1 }'
+    // -layouts: ffmpeg -layouts | awk 'p && NF >= 1 { print $1 } /^NAME / { if (s++) p = 1 }' | LC_ALL=C sort -u
     "-layouts" => {
-      if ffmpeg::channel_layouts().contains("stereo") {
-        io_println(world, "stereo")
+      for l in ffmpeg::channel_layouts() {
+        io_println(world, l)
       }
     }
-    // -hwaccels: ffmpeg -hwaccels | awk 'NR > 1 && NF { print $1 }' | sort
+    // -hwaccels: ffmpeg -hwaccels | awk 'NR > 1 && NF { print $1 }' | LC_ALL=C sort -u
     "-hwaccels" => {
       for h in ffmpeg::hwaccels() {
         io_println(world, h)

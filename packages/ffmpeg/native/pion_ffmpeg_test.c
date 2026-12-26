@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <libavcodec/avcodec.h>
 #include <libavfilter/avfilter.h>
+#include <libavfilter/buffersink.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avstring.h>
 #include <libavutil/crc.h>
@@ -10199,6 +10200,10 @@ static const test_t TESTS[] = {
     {test_command_race, "command race", 0},
     {test_half_answers, "half answers", ONE_THREAD},
     {test_small_blurs, "small blurs", ONE_THREAD},
+    {test_measured_pictures, "measured pictures", ONE_THREAD},
+    {test_stacked_pictures, "stacked pictures", ONE_THREAD},
+    {test_packed_pictures, "packed pictures", ONE_THREAD},
+    {test_pictures_between, "pictures between", ONE_THREAD},
     {test_input, "input", HEAVY},
     {test_broken_off, "broken off", ONE_THREAD | HEAVY},
     {test_broken_off_feed, "broken off feed", 0},

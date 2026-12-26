@@ -2,7 +2,16 @@
 
 [中文说明](README.zh.md) · [Every type and function](API.md)
 
-Plays sound (PCM) and says which frame is heard right now, so that pictures can keep step with it. It needs no UI framework.
+Plays sound and says which part of it is heard right now, so that pictures can keep step with it. It needs no UI framework. The sound is PCM: samples that are not compressed, as [`ffmpeg`](../ffmpeg) gives them, for one.
+
+- **Play**: 1 to 8 channels, 8 to 192 kHz, 16-bit integers or 32-bit floats, on the device that the system uses.
+- **A clock**: which frame is heard at this moment, or will be when the next picture appears. It never goes back.
+- **Control**: pause, jump, volume, and wait until all was heard.
+- **No device is no error**: without one, or when it is unplugged, playback goes on silently at the right speed, and is heard again once there is one.
+
+**Before you rely on it:** it has not been tried on a real Windows machine, nor on a sound card under Linux. What was tried where: [What was tried on which system](#what-was-tried-on-which-system).
+
+## What to use
 
 | You want to | Use |
 | --- | --- |
@@ -22,22 +31,30 @@ Plays sound (PCM) and says which frame is heard right now, so that pictures can 
 | Linux | PulseAudio, or PipeWire, which answers as PulseAudio does; without either, ALSA. Both are loaded at run time, so nothing has to be installed to build |
 | iOS, Android | Not supported: `Unsupported` |
 
+**Not there yet:**
+
+- iOS and Android
+- Choosing a device: it plays where the system plays, and moves along when that changes
+- Playing at another speed: the player has to stretch the sound itself
+
 ## Start
 
-1. Add the package to your project:
+1. Install [Pion](https://github.com/AFK-surf/pion). Make a project and add this package. It is not in the default index, so say where it is:
 
    ```sh
+   pionc init app
+   cd app
    pionc add audio_out --registry https://github.com/AFK-surf/pion-native.git
    ```
 
-2. Allow its C code, at the end of `pion.toml`:
+2. Allow its C code, at the end of `pion.toml`. Without it every build ends with `E_EXTERNAL_NATIVE_DENIED`:
 
    ```toml
    [native]
    allow_deps = ["audio_out"]
    ```
 
-3. This plays half a second of 440 Hz:
+3. Put this into `src/main.pion`. It plays half a second of 440 Hz:
 
    ```pion
    import "audio_out"
@@ -78,6 +95,8 @@ Plays sound (PCM) and says which frame is heard right now, so that pictures can 
      }
    }
    ```
+
+4. Run it: `pionc run .`
 
 ## Sound and picture in step
 
@@ -168,6 +187,14 @@ CI has no sound card. By hand, the clock was compared with what the sound server
 | WASAPI under Wine | Within 16 ms on a quiet machine, up to 130 ms behind the sound on a busy one |
 
 - **Next to gaps up to 30 ms ahead.** When a busy machine keeps the sound server from running for a moment, the sound has a gap, and nobody can know of it before the server runs again. Until then the clock goes on, at most to the end of what the server held. With a buffer of 40 ms that was up to 30 ms ahead, and once 41 ms behind: 256 of 517790 readings in two runs of 10 minutes were more than 20 ms off. It does not add up: after 100 stops in a row the clock was as right as after one. This server had no sound card, so its sound stops when the machine does.
-- **macOS:** Core Audio's own times were checked, not the sound in the air.
-- **PipeWire:** it plays, but the recorder's own times were too far off there to measure the clock.
-- **Not tried:** a real Windows machine, Bluetooth headsets, sound cards on Linux.
+
+## What was tried on which system
+
+| System | Tried | Not tried |
+| --- | --- | --- |
+| macOS | Played through Core Audio. Its own times were checked, not the sound in the air | Bluetooth headsets |
+| Windows | Under Wine only, a program that runs Windows programs on Linux (table above). In CI the tests in C, without a sound card | A real Windows machine |
+| Linux | PulseAudio and ALSA's `pulse` plugin (table above), on a server without a sound card | A real sound card, ALSA straight to one, Bluetooth headsets |
+| Linux with PipeWire | It plays | How exact the clock is: the recorder's own times were too far off there to measure it |
+
+CI has no sound card on any system. It runs the tests in C, and the examples of this page on a made-up device. By hand, on a sound server under Linux: pause, jump, another default device, a device that goes away, and a server that is ended, started anew or hangs.

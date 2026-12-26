@@ -1,0 +1,28 @@
+///| Display rotation and mirroring (display matrix) on stream copy.
+
+extern "C" fn pion_ffmpeg_extras_display(extras : Ptr, rotation : Int, mirrored : Int) -> Int
+
+unsafe fn push_display(extras : Ptr, rotation : Option[Int], mirrored : Option[Bool]) -> Int {
+  match (rotation, mirrored) {
+    (None, None) => 0
+    _ => {
+      let r = match rotation {
+        Some(deg) => deg
+        None => -1
+      }
+      let m = match mirrored {
+        Some(true) => 1
+        Some(false) => 0
+        None => -1
+      }
+      unsafe { pion_ffmpeg_extras_display(extras, r, m) }
+    }
+  }
+}
+
+fn video_display(video : Option[VideoConfig]) -> (Option[Int], Option[Bool]) {
+  match video {
+    Some(v) => (v.rotation, v.mirrored)
+    None => (None, None)
+  }
+}

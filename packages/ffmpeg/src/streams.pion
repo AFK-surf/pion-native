@@ -138,8 +138,10 @@ fn extras_of(
   codec_tags : Array[(String, String)],
   files : Array[Attachment],
   keyframes : Keyframes = Keyframes::Auto,
+  rotation : Option[Int] = None,
+  mirrored : Option[Bool] = None,
 ) -> Result[Ptr, FfmpegError] {
-  if dispositions.is_empty() && codec_tags.is_empty() && files.is_empty() && keyframes_is_auto(keyframes) {
+  if dispositions.is_empty() && codec_tags.is_empty() && files.is_empty() && keyframes_is_auto(keyframes) && rotation is None && mirrored is None {
     return Ok(ptr_null())
   }
   let extras = unsafe { pion_ffmpeg_extras_new() }
@@ -165,6 +167,9 @@ fn extras_of(
   }
   if rc == 0 {
     rc = unsafe { push_keyframes(extras, keyframes) }
+  }
+  if rc == 0 {
+    rc = unsafe { push_display(extras, rotation, mirrored) }
   }
   for f in files {
     if rc == 0 {
@@ -193,11 +198,13 @@ fn give_extras(
   dispositions : Array[(String, String)],
   codec_tags : Array[(String, String)],
   files : Array[Attachment],
+  rotation : Option[Int] = None,
+  mirrored : Option[Bool] = None,
 ) -> Int {
-  if dispositions.is_empty() && codec_tags.is_empty() && files.is_empty() {
+  if dispositions.is_empty() && codec_tags.is_empty() && files.is_empty() && rotation is None && mirrored is None {
     return 0
   }
-  match extras_of(dispositions, codec_tags, files) {
+  match extras_of(dispositions, codec_tags, files, rotation=rotation, mirrored=mirrored) {
     Ok(extras) => unsafe { pion_ffmpeg_remux_extras(h, extras) }
     Err(e) => e.status()
   }

@@ -3044,6 +3044,10 @@ static int32_t prepare_picture(tc_lane_t *l) {
     if (is_copy(o->video_encoder)) { // of what a graph made there are no packets
         return PION_FFMPEG_E_BAD_ARG;
     }
+    if (display_has_spec(o->extras)) {
+        return bsf_says(PION_FFMPEG_E_BAD_ARG,
+                        "rotation and mirrored are only for stream copy; use a filter or ReadOptions.upright when encoding");
+    }
     const AVOutputFormat *of = o->w->fmt->oformat;
     int32_t st = prepare_lane(l, o->video_encoder, o->video_options, cfg[PION_FFMPEG_WCFG_VBITRATE], o->video_tags);
     if (st != 0) {

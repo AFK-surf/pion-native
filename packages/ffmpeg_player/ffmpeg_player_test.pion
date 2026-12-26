@@ -3475,3 +3475,56 @@ test "Player::open_imm plays immutable buffer without copy and refuses empty" {
   p.close()
   assert_true(wait_workers_zero(2000))
 }
+
+test "Player displays remuxed display rotation and mirroring upright" {
+  let tag = mono_us().to_string()
+  let src = "/tmp/pion_player_disp_" + tag + "_src.mp4"
+  let rot = "/tmp/pion_player_disp_" + tag + "_rot.mp4"
+  let wcfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    video: Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(64, 48, 25), encoder: "mpeg4", bit_rate: 800000L }),
+  }
+  let w = ok_ff(ffmpeg::Writer::open(src, wcfg), "writer disp")
+  let rgba = Bytes::new(64 * 48 * 4)
+  for y in 0..<48 {
+    for x in 0..<64 {
+      let off = (y * 64 + x) * 4
+      let right = x >= 32
+      let bot = y >= 24
+      let (r, g, b) = if !right && !bot {
+        (240, 20, 20)
+      } else if right && !bot {
+        (20, 240, 20)
+      } else if !right && bot {
+        (20, 20, 240)
+      } else {
+        (240, 240, 20)
+      }
+      rgba[off] = r.to_byte()
+      rgba[off + 1] = g.to_byte()
+      rgba[off + 2] = b.to_byte()
+      rgba[off + 3] = 255.to_byte()
+    }
+  }
+  for _ in 0..<5 {
+    ok_ff(w.write_video(rgba), "write_video disp")
+  }
+  ok_ff(w.finish(), "finish disp")
+  ok_ff(w.close(), "close disp")
+  let _ = ok_ff(ffmpeg::remux(rot, [ffmpeg::clip(src)], rotation=Some(90), mirrored=Some(true)), "remux disp")
+
+  let p = ok_pl(Player::open(rot, player_options()), "open rotated")
+  let f0 = match wait_first_picture(p, 2000) {
+    Some(f) => f
+    None => panic("missing first picture on rotated film")
+  }
+  assert_true(f0.width == 48 && f0.height == 64)
+  let tl = (8 * 48 + 8) * 4
+  let tr = (8 * 48 + 36) * 4
+  assert_true(f0.rgba[tl].to_int() > 180 && f0.rgba[tl + 1].to_int() > 180 && f0.rgba[tl + 2].to_int() < 80)
+  assert_true(f0.rgba[tr].to_int() < 80 && f0.rgba[tr + 1].to_int() > 180 && f0.rgba[tr + 2].to_int() < 80)
+  p.close()
+  assert_true(wait_workers_zero(2000))
+  remove_file(src)
+  remove_file(rot)
+}

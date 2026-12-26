@@ -920,6 +920,8 @@ pub val struct StreamInfo {
   pub sar_den : Int
   /// Clockwise degrees (0..359) to turn the decoded pictures by; phones record this way.
   pub rotation : Int
+  /// Mirror left-to-right before applying `rotation`; matches `Surface.mirrored`.
+  pub mirrored : Bool
   pub sample_rate : Int
   pub channels : Int
   /// A cover picture, not a video. It is never decoded by `read_frame`.
@@ -1624,6 +1626,15 @@ pub struct VideoConfig {
   pub keyframes : Keyframes
   /// What the file says of the stream, such as `[("title", "Camera 1")]`. Containers keep the names they know.
   pub tags : Array[(String, String)]
+  /// Clockwise display rotation (0, 90, 180 or 270) written into the container without re-encoding; matches
+  /// `StreamInfo.rotation` and `Surface.rotation`. Only for `Transcoder` with `encoder = "copy"` (`BadArg` on
+  /// `Writer` or re-encoding: use a filter or `ReadOptions.upright`). `None` keeps the input's rotation.
+  /// Supported containers: MP4, MOV and Matroska (FFmpeg 6.0+).
+  pub rotation : Option[Int]
+  /// Mirror left-to-right before applying `rotation`, written into the container without re-encoding; matches
+  /// `StreamInfo.mirrored` and `Surface.mirrored`. Only for `Transcoder` with `encoder = "copy"`. `None` keeps
+  /// the input's mirroring. Supported containers: MP4, MOV and Matroska (FFmpeg 6.0+).
+  pub mirrored : Option[Bool]
 }
 ```
 
@@ -2265,6 +2276,8 @@ pub fn Remuxer::create(
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
   keep_cut : Bool = false,
+  rotation : Option[Int] = None,
+  mirrored : Option[Bool] = None,
 ) -> Result[Remuxer, FfmpegError]
 ```
 
@@ -2336,6 +2349,8 @@ pub fn remux(
   codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
+  rotation : Option[Int] = None,
+  mirrored : Option[Bool] = None,
 ) -> Result[Array[Int64], FfmpegError]
 ```
 
@@ -3313,6 +3328,8 @@ pub fn remux_keep_cut(
   codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
+  rotation : Option[Int] = None,
+  mirrored : Option[Bool] = None,
 ) -> Result[Remuxed, FfmpegError]
 ```
 
@@ -3432,6 +3449,8 @@ pub fn Remuxer::create_outlet(
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
   keep_cut : Bool = false,
+  rotation : Option[Int] = None,
+  mirrored : Option[Bool] = None,
 ) -> Result[Remuxer, FfmpegError]
 ```
 
@@ -3454,6 +3473,8 @@ pub fn Remuxer::open_url(
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
   input : Option[Input] = None,
+  rotation : Option[Int] = None,
+  mirrored : Option[Bool] = None,
 ) -> Result[Remuxer, FfmpegError]
 ```
 

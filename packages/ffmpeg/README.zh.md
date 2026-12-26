@@ -1150,6 +1150,7 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.30.0 | `VideoConfig` 没有 `rotation` / `mirrored`，`StreamInfo` 没有 `mirrored` | `VideoConfig` 新增两者（供 `encoder = "copy"` 用），并读回 `StreamInfo.mirrored` | 把 `VideoConfig::{ .. }` 写全的程序补上 `rotation: None, mirrored: None`；用 `..video_config()` 的不用动 |
 | 0.30.0 | `VideoConfig` 以前没有 `keyframes` 字段 | 新增 `VideoConfig.keyframes`（`video_config()` 默认 `Keyframes::Auto`） | 把 `VideoConfig` 写全的程序补上 `keyframes: Keyframes::Auto`；用 `..video_config()` 的不用动 |
 | 0.29.0 | 要往画面上画字（`subtitles`、`ass`、`drawtext`），或者用 x264、x265，得链接系统里的 FFmpeg，或者自己编一份，报错也是这样说的 | 两样都有现成的，写 `prebuilt = "text"` 或 `prebuilt = "gpl"` 就行（[各有什么](#带哪一份-ffmpeg)），报错会说该写哪一行 | 不用改。只为这几样写了 `prebuilt = "none"` 的，可以改成 `"text"`；程序是 GPL 的，可以改成 `"gpl"` |
 | 0.29.0 | 有的 Windows 自带的 `tar` 不认 xz，比如 Windows Server 2022。在那里第一次编译会报错；`PATH` 里有别的软件带来的 `xz` 时，会一直卡住 | 给 Windows 的压缩包改成 `.tar.gz`，Windows 自带的 `tar` 都认，什么都不用装。要多下 3 MB | 不用改 |

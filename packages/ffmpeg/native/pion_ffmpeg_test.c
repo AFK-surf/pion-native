@@ -291,7 +291,7 @@ static void test_lossless(void) {
     make(at(path, "a.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
     int64_t r = reader(path, 1, 1);
     CHECK(r > 0);
-    int64_t info[15];
+    int64_t info[16];
     char codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
     EQ(pion_ffmpeg_reader_info(r, info, codec), 2);
     CHECK(strstr(codec, "matroska") != NULL);
@@ -456,7 +456,7 @@ static void test_shapes(const char *path) {
         EQ(pion_ffmpeg_writer_finish(w), 0);
         EQ(pion_ffmpeg_writer_close(w), 0);
         for (int side = 0; side < 2; side++) {
-            int64_t info[9], stream[15];
+            int64_t info[9], stream[16];
             lay(strip, path, side ? matrix : NULL, (AVRational){rows[k].num, rows[k].den});
             pion_ffmpeg_free(third(path, 1, 0, info, stream));
             EQ(info[3], side ? rows[k].shown_h : rows[k].shown_w);
@@ -470,7 +470,7 @@ static void test_shapes(const char *path) {
 
 static void test_upright(void) {
     char from[512], path[512];
-    int64_t info[9], stream[15];
+    int64_t info[9], stream[16];
     static uint8_t want[W * H * 4];
     paint(want, 2);
     make(at(from, "flat.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
@@ -647,7 +647,7 @@ static void make_hdr(const char *path, enum AVPixelFormat format, enum AVColorSp
 
 // The first picture of `path`; its fields go to `got`, `deep` ones with 16 bits. Returns what kind of HDR it is.
 static int64_t read_fields(const char *path, int sdr, int deep, int (*got)[3], int n) {
-    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, 0, 0, sdr, 0, 0, deep}, info[15];
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, 0, 0, sdr, 0, 0, deep}, info[16];
     char codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
     int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
     CHECK(r > 0);
@@ -1508,7 +1508,7 @@ static void encoder_in(const char *encoder, const char *format, int variable_rat
     int64_t r = reader(path, 1, 0);
     CHECK(r > 0);
     int n = 0;
-    int64_t info[15], got = 0;
+    int64_t info[16], got = 0;
     uint8_t *out = NULL;
     for (; (got = pion_ffmpeg_reader_next(r, &out, info)) > 0; n++) {
         EQ(got, DW * DH * 4);
@@ -1896,7 +1896,7 @@ static int picture(int64_t r, int64_t *info, int *grey, uint8_t red[4]) {
 
 // All sound to the end, in bytes, and when the first of it begins.
 static int64_t all_sound(int64_t r, int64_t *first) {
-    int64_t info[15], n = 0, all = 0;
+    int64_t info[16], n = 0, all = 0;
     uint8_t *out = NULL;
     *first = -1;
     while ((n = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
@@ -1935,7 +1935,7 @@ static void test_delay(void) {
 
 static void test_lossy(void) {
     char path[512];
-    int64_t info[15];
+    int64_t info[16];
     int grey = 0;
     uint8_t red[4];
     make(at(path, "b.mp4"), NAMES("\0\0mpeg4\0\0g=12\nqmax=4\0aac\0"), 4000000);
@@ -1996,7 +1996,7 @@ static void test_lossy(void) {
 // MPEG-TS has no index, and B-frames come out of order: still the very picture, for every one.
 static void test_no_index(void) {
     char path[512];
-    int64_t info[15];
+    int64_t info[16];
     int grey = 0;
     uint8_t red[4];
     make(at(path, "c.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\nbf=2\nqmax=4\0mp2\0"), 4000000);
@@ -2066,7 +2066,7 @@ static void test_damaged(void) {
 
 static void test_refusals(void) {
     char path[512], other[1200];
-    int64_t info[15];
+    int64_t info[16];
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
     CHECK(reader("/nonexistent/x.mp4", 1, 1) == -2); // ENOENT
     // A path, never a URL: no such file, or on Windows no valid name.
@@ -2149,7 +2149,7 @@ static void test_times(void) {
     EQ(pion_ffmpeg_writer_finish(w), 0);
     EQ(pion_ffmpeg_writer_close(w), 0);
     int64_t r = reader(path, 1, 1);
-    int64_t info[15];
+    int64_t info[16];
     int grey = 0;
     uint8_t red[4];
     for (int i = 0; i < 4; i++) {
@@ -2283,7 +2283,7 @@ static void test_transcode(void) {
     if (w <= 0) {
         EQ(w, 1);
     }
-    int64_t info[15], got = 0;
+    int64_t info[16], got = 0;
     uint8_t *out = NULL;
     int sent = 0, ended = 0;
     for (;;) {
@@ -4320,7 +4320,7 @@ static void *close_reader(void *arg) {
 static void test_feed(void) {
     char path[512], other[1200];
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
-    int64_t info[15], range[2];
+    int64_t info[16], range[2];
     uint8_t *out = NULL;
     server_t v;
     pthread_t t, u;
@@ -4642,7 +4642,7 @@ static void *still_coming(void *arg) {
 static void test_parts(void) {
     char path[512];
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
-    int64_t info[15], clock = -1, other = -1;
+    int64_t info[16], clock = -1, other = -1;
     uint8_t *out = NULL;
     pthread_t t, u;
     make(at(path, "frag.mp4"), NAMES("\0movflags=+frag_keyframe+empty_moov+default_base_moof\0mpeg4\0\0g=12\nqmax=4\0aac\0"), 4000000);
@@ -5100,7 +5100,7 @@ static void test_copy_whole(void) {
 // Cuts `from` (FRAMES pictures from `first` on, a keyframe every 12) and compares with what is there.
 static void cut(const char *from, const char *to, int start, int end) {
     char path[512];
-    int64_t actual = -1, info[15];
+    int64_t actual = -1, info[16];
     media_t *m = load(from);
     int64_t origin = m->f->start_time, first = INT64_MAX;
     for (int i = 0; i < count(m, 0); i++) {
@@ -5350,7 +5350,7 @@ static const char *tag(const AVDictionary *d, const char *key) {
 
 static void test_carried(void) {
     char v[512], full[512], out[512];
-    int64_t actual = 0, info[15];
+    int64_t actual = 0, info[16];
     char codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
     dress(at(v, "v.mp4"), at(full, "full.mp4"), "mp4", DRESSED | SECOND_AUDIO | COVER | TURNED | TAGGED, 0);
     for (int k = 0; k < 2; k++) {
@@ -5630,7 +5630,7 @@ static int64_t offset_of(const uint8_t *data, int64_t len, const char *box) {
 // A beginning between two keyframes, hidden by an edit list; and the index in front.
 static void test_hidden(void) {
     char v[512], out[512];
-    int64_t actual = 0, info[15], len = 0;
+    int64_t actual = 0, info[16], len = 0;
     at(v, "v.mp4");
     media_t *m = load(v);
     static const int64_t asked[] = {700000, 680000, 480000, 960001, 20000};
@@ -8898,6 +8898,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_outlet_test.h"
 #include "pion_ffmpeg_streams_test.h"
 #include "pion_ffmpeg_tag_test.h"
+#include "pion_ffmpeg_display_test.h"
 #include "pion_ffmpeg_packets_test.h"
 #include "pion_ffmpeg_av1_test.h"
 #include "pion_ffmpeg_opengop_test.h"
@@ -8933,7 +8934,7 @@ static void probe_fps_file(const char *path, int64_t *num, int64_t *den, AVRatio
 
     int64_t r = reader(path, 0, 0);
     CHECK(r > 0);
-    int64_t info[15];
+    int64_t info[16];
     char codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
     EQ(pion_ffmpeg_reader_stream(r, 0, info, codec, pix), 0);
     *num = info[3];
@@ -9720,6 +9721,7 @@ static const test_t TESTS[] = {
     {test_why_broken, "why broken", ONE_THREAD},
     {test_list_caps, "list capabilities", 0},
     {test_keyframes, "forced keyframes", 0},
+    {test_display_matrix, "display matrix", 0},
 };
 
 // `pion_ffmpeg_test` runs all tests. Several `pion_ffmpeg_test <empty directory>` side by side run each of them once.

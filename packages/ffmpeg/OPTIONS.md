@@ -113,9 +113,9 @@ The lines are pieces of [one program](e2e/options/src/main.pion), each with its 
 | `-autorotate` | Turns films of phones upright (that is so) | Always, when it encodes. Not turned: [`Reader`](API.md#readeropen) without `upright` | yes, compared |
 | `-autoscale` | All pictures in the size of the first (that is so) | Always; it cannot be turned off | not yet (not planned) |
 | `-apply_cropping` from 7.1 | Cuts off the edges that the file says are not shown (that is so) | Always; it cannot be turned off | not yet (not planned) |
-| `-display_rotation` from 7.1 | Says how players should turn the film, without encoding | Only by encoding: `filter="transpose=1"` | not yet (worth it) |
-| `-display_hflip` from 7.1 | The same, mirrored left and right | Only by encoding: `filter="hflip"` | not yet (worth it) |
-| `-display_vflip` from 7.1 | The same, upside down | Only by encoding: `filter="vflip"` | not yet (worth it) |
+| `-display_rotation` from 7.1 | Says how players should turn the film, without encoding | `rotation` on [`remux`](API.md#remux) / [`Remuxer`](API.md#remuxercreate) or copy [`VideoConfig`](API.md#videoconfig) (clockwise; `-display_rotation 90` → `Some(270)`). Unset keeps the input's value (MP4, MOV, Matroska) | yes, compared |
+| `-display_hflip` from 7.1 | The same, mirrored left and right | `mirrored=Some(true), rotation=Some(0)` on [`remux`](API.md#remux) / [`Remuxer`](API.md#remuxercreate) or copy [`VideoConfig`](API.md#videoconfig). Unset keeps the input's value | yes, compared |
+| `-display_vflip` from 7.1 | The same, upside down | `mirrored=Some(true), rotation=Some(180)` on [`remux`](API.md#remux) / [`Remuxer`](API.md#remuxercreate) or copy [`VideoConfig`](API.md#videoconfig). Unset keeps the input's value | yes, compared |
 | `-mastering_display` from 9.0 | On which screen an HDR film was made | Goes along by itself. Another: `light` in the [`VideoConfig`](API.md#videoconfig) of a `Writer` | yes, compared |
 | `-content_light` from 9.0 | How bright an HDR film gets | As `-mastering_display` | yes, compared |
 

@@ -159,9 +159,14 @@ struct extras {
     attached_t *files;
     int n;
     int64_t bytes;
+    int display_set; // non-zero when display_rot or display_mir was requested
+    int display_rot; // -1 = keep, else 0 / 90 / 180 / 270
+    int display_mir; // -1 = keep, else 0 / 1
 };
 
 static int32_t tags_put(AVFormatContext *out, const bsf_rules_t *rules);
+static int32_t display_put(AVFormatContext *out, const extras_t *x);
+static int display_has_spec(const extras_t *x);
 
 static void attached_clear(attached_t *f) {
     av_dict_free(&f->tags);
@@ -278,6 +283,7 @@ static int32_t files_put(AVFormatContext *out, extras_t *x) {
 static int32_t extras_put(AVFormatContext *out, extras_t *x) {
     int32_t st = x != NULL && x->marks != NULL ? marks_put(out, x->marks) : 0;
     st = st != 0 || x == NULL || x->tags == NULL ? st : tags_put(out, x->tags);
+    st = st != 0 || x == NULL ? st : display_put(out, x);
     return st != 0 || x == NULL ? st : files_put(out, x);
 }
 

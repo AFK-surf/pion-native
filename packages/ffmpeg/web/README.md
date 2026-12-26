@@ -273,12 +273,40 @@ film of a screen:
 - `viewAt(zooms, atUs)` from `ffmpeg-web` says what is seen at that time, as `{ x, y, width }`: by the very numbers of the pictures,
   for what a page draws beside them.
 
+**Covers**: `covers` in an edit is a list of what nobody is to recognise in a file, a face or a telephone number:
+
+| Field | Values |
+| --- | --- |
+| `file` | which one it lies on, as in `parts`. It may be left out where there is only one |
+| `startUs`, `endUs` | from when until when, in the time of that file, `endUs` not included |
+| `x`, `y`, `width`, `height` | where it lies, in shares of the upright picture of the file: as that is by itself, before an edit cuts, turns or moves it |
+| `shape` | `box` (as without it) or `round`: the ellipse that fits into it |
+| `look` | `blocks` (as without it), each the mean of what is there; `blur`: out of focus; `plain`: all of it `colour` |
+| `strength` | 1, 2 (as without it) or 3: how large the blocks are, or how far the blur reaches |
+| `colour` | that of a `plain` one, `#000000` as without it |
+
+- **They belong to the file, not to the edited video.** However it is cut, put in order or sped up, what is covered is so wherever that
+  moment of the file is seen: in a transition, in a picture in the picture, in the blurred picture in the place of bars, in a still.
+- **First covered, then everything else**, zooms too: seen from nearer by, a cover grows with what it lies on, and nothing comes out at its edges.
+- **Rather too much than too little.** A picture is covered for as long as it is on screen, if a cover holds for any part of that. The first
+  one of a film is there from the start on, also where the sound begins before it. What a transition shows from beyond the end of a part is covered as the part is right there. A cover takes in each pixel of which it has any
+  part, a box up to three more on each side, since pictures have their colours by twos, and a `round` one ends within one pixel. Nothing shows through,
+  also where it meets an edge of the picture: there a blur goes on with the outermost row or column.
+- The strengths go by the size of the picture and by that of the cover, by whichever is more: so small a text is gone, and so is a face that fills the picture.
+  Where some lie on each other, the last one of the list is on top.
+- `frame`, `play`, `thumbnails` and `export` show them, a GIF too. No packet with a covered picture is copied: on compatible 8-bit limited-range H.264/HEVC video with at most 60% touched,
+  only the covered spans are re-encoded and untouched GOPs copy verbatim (`plan.copy` has `possible: true, patch: true`); otherwise it is not a copy (`plan` says
+  `changed`). Without covers in what the parts show, all is as if there were none.
+- `coverRect(cover, width, height)` from `ffmpeg-web` says which pixels of the upright picture of that size it takes in (`{ x0, y0, x1, y1, width, height }`),
+  `coverContains(cover, width, height, x, y)` whether it takes in one of them, `coverStrength(cover, width, height)` how large its blocks are at least and how far its blur
+  reaches (`{ block, sigma }`), and `coverGrid(cover, width, height)` where the blocks meet (`xs`, `ys`): by the very numbers of the pictures, for what a page draws beside them.
+
 **Errors** are `EngineError`s with a `reason`: `cancelled`, `closed` (the file or the engine), `busy` (an export is
 not done yet), `not-a-video`, `no-decoder`, `no-picture` (the file has none, or none that is whole), `no-sound` (likewise), `bad-edit`,
 `no-space`, `file-gone`, `incomplete` (see below), `out-of-memory`, `failed`. An edit with a field, a number or a type that is not in the
 tables is a `bad-edit`; nothing is guessed.
 
-**A GIF** shows everything an MP4 of the edit would, transitions, pictures in the picture and zooms too, without the sound (`sounds` may be given and are left out), and begins
+**A GIF** shows everything an MP4 of the edit would, transitions, pictures in the picture, zooms and covers too, without the sound (`sounds` may be given and are left out), and begins
 anew for ever. `longSide` is that of the picture, 16 to 1080, 480 where it is left out; none gets larger than the edited video. `fps` is 1 to 50, or
 12. `shortSide`, `videoBitRate` and `copy` belong to an MP4 and are a `bad-edit` here, as `longSide` and `fps` are there; `FORMATS` in
 `ffmpeg-web` lists what this engine can make. `encodedBy` is always `ffmpeg` and `copied` false. How large a GIF gets depends on what

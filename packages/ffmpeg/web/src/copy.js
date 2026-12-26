@@ -2,8 +2,9 @@
 // Supports both a single file and joined files sharing the same `files` + `parts[{ file, startUs, endUs, ... }]` model.
 
 import { bridgeEncoderFor, bridgeRangeMatches, colorSpaceOf, decoderFor, encoderFor, encoderKey, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, RGB, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
-import { AUDIO_BIT_RATE, editedSize, entering, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
-import { CUT, FfmpegError, NO_MEMORY } from './ffmpeg.js';
+import { heldBy } from './cover.js';
+import { AUDIO_BIT_RATE, coversOf, editedSize, entering, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
+import { CUT, CUT_NEAR_US, FfmpegError, NO_MEMORY } from './ffmpeg.js';
 import { STALL_TICK_MS, StallWatch } from './stall.js';
 import { breathe } from './transcode.js';
 
@@ -37,6 +38,48 @@ export function usedSources(given, edit) {
     }
   }
   return { joined, used, byFile, inputOf };
+}
+
+/**
+ * From when until when the pictures begin on which something lies from `startUs` to `endUs` of their file, `{ fromUs, untilUs }`: the
+ * second is when the next one does that is as it was, and the first of all is on screen from the start on. A cut there takes in or leaves out
+ * whatever is nearer than `CUT_NEAR_US`, so neither is at a picture that has another one so shortly before it. What a file does not tell of
+ * its pictures counts as covered.
+ */
+function spanOf(reader, index, { startUs, endUs }) {
+  let fromUs = reader.nextTo(index, startUs + 1)?.before ?? 0;
+  while (fromUs > 0) {
+    const before = reader.nextTo(index, fromUs)?.before ?? null;
+    if (before !== null && fromUs - before > CUT_NEAR_US) break;
+    fromUs = before ?? 0;
+  }
+  let untilUs = Infinity;
+  for (let atUs = endUs; atUs < Number.MAX_SAFE_INTEGER; atUs = untilUs + 1) {
+    const { before, after } = reader.nextTo(index, atUs) ?? { before: null, after: null };
+    untilUs = after ?? Infinity;
+    if (before !== null && untilUs - before > CUT_NEAR_US) break;
+  }
+  return { fromUs, untilUs };
+}
+
+/** What the covers of `edit` change of each file, by its key in `readers`: `[{ fromUs, untilUs }]`, see `spanOf`. */
+export async function coveredSpans(readers, { joined, byFile }, edit, signal) {
+  const all = new Map();
+  let told = performance.now();
+  for (const [key, reader] of readers) {
+    const index = byFile.get(key).info.video;
+    const spans = [];
+    for (const held of heldBy(coversOf(edit, edit.parts.find(({ file }) => !joined || file === key)))) {
+      spans.push(spanOf(reader, index, held));
+      if (performance.now() - told > 100) {
+        await breathe();
+        signal?.throwIfAborted();
+        told = performance.now();
+      }
+    }
+    all.set(key, spans);
+  }
+  return all;
 }
 
 /** The pieces of the file(s) that `parts` show, where adjacent parts from the same file merge into one; `first` and `last` number those. */
@@ -491,6 +534,11 @@ export async function planCopy(ff, given) {
   try {
     for (const src of used) {
       readers.set(joined ? src.number : undefined, ff.openReader(src.blob, { video: false, audio: false }));
+    }
+    if (edit.covers !== null) {
+      const spans = await coveredSpans(readers, ref, edit, signal);
+      const isCovered = ({ file, startUs, endUs }) => spans.get(joined ? file : undefined).some(({ fromUs, untilUs }) => startUs < untilUs && endUs > fromUs);
+      if (edit.parts.some(isCovered)) return noCopy('changed');
     }
     let told = performance.now();
     const pieces = piecesOf(edit.parts);

@@ -40,8 +40,9 @@ export class Pace {
   cleanUs = 0; // where the last key picture was with which it could go on
   held = false; // the clock is to wait for the decoder
 
-  constructor({ job, parts, fromUs, playhead, made, hasRoom, lacksPictures, isOutside }) {
-    Object.assign(this, { job, playhead, made, hasRoom, lacksPictures, isOutside, fromUs });
+  /** `passed(us)`: the picture that begins at `us` of its file is left out. */
+  constructor({ job, parts, fromUs, playhead, made, hasRoom, lacksPictures, isOutside, passed = () => {} }) {
+    Object.assign(this, { job, playhead, made, hasRoom, lacksPictures, isOutside, fromUs, passed });
     let at = fromUs;
     this.parts = parts.map(({ startUs, endUs, speed }) => {
       const part = { startUs, endUs, speed, atUs: at };
@@ -110,6 +111,7 @@ export class Pace {
     let late = this.held ? Math.max(atUs, this.playhead.us) : atUs;
     if (this.playhead.moving) late = rest !== null && this.isShort() ? Infinity : Math.max(atUs, this.lateUs);
     while (pictures.length > 1 && this.at(pictures[1].timestamp) <= late && pictures[1].timestamp < endUs) {
+      this.passed(pictures[0].timestamp);
       pictures.shift().close();
       const us = this.at(pictures[0].timestamp);
       this.made.pictures.untilUs = Math.max(this.made.pictures.untilUs, us);

@@ -10,11 +10,12 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bridgeEncoderFor, bridgeRangeMatches, Decoder, decoderFor, encoderFor, h264SpsInfo, hevcSpsInfo, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders } from '../src/codecs.js';
 import { isHevcBridgeWorthwhile, planCopy, probeBridgeFullRange } from '../src/copy.js';
+import { cellsOf, coverContains, coverGrid, coverRect, coverStrength, heldBy } from '../src/cover.js';
 import { dirtyIntervalsOf, planPatch } from '../src/patch.js';
 import { COPY, CUT, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { copyPictures, transcode } from '../src/transcode.js';
-import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, cubicOf, editedSize, entersOf, fadedTo, flipped, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, oversOf, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
+import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, coversBeyond, cubicOf, editedSize, entersOf, fadedTo, flipped, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { Duck, DUCK_WARMUP_SPANS_US, heard, Mix, mixFor } from '../src/mix.js';
 import { biquadCoeffs, LOUDNESS_RATE, LoudnessMeter } from '../src/loudness.js';
@@ -991,6 +992,16 @@ test('each picture is on screen from its own time to that of the next', () => {
   t.push(picture(120));
   t.end();
   assert.deepEqual(taken(t), [[120, 0, 5, 0]]);
+  // In the file one stays until the next that is there, also where that is not of the part; and the first of all does so from the start on.
+  for (const [ms, fromUs] of [[120, 0], [240, 0], [0, 0]]) {
+    t = timeline([{ startUs: 0, endUs: 0.2 * S }]);
+    t.push({ ...picture(ms), duration: 40_000 });
+    t.end((us) => {
+      assert.equal(us, ms * 1000);
+      return 2 * S;
+    });
+    assert.deepEqual(t.take().times, { fromUs, untilUs: 2 * S }, `${ms}`);
+  }
   // One that fades comes again for each frame, but for those that are over; and nothing is left open.
   t = timeline([{ startUs: 0, endUs: 0.4 * S }], { fadeInUs: 0.16 * S });
   t.push(picture(0));
@@ -2786,6 +2797,166 @@ test('copyPictures reports monotonic progress during slow bridge encoding before
     globalThis.VideoEncoder = prevVE;
     globalThis.VideoFrame = prevVF;
   }
+});
+
+const COVER = { startUs: S, endUs: 2 * S, x: 0.1, y: 0.2, width: 0.3, height: 0.4 };
+
+test('a cover that cannot be is refused, and what it leaves out is filled in', () => {
+  const full = { file: null, ...COVER, shape: 'box', look: 'blocks', strength: 2, colour: '#000000' };
+  const covered = (given, durationUs = 9 * S) => complete({ covers: given }, durationUs).covers;
+  assert.deepEqual(covered([COVER]), [full]);
+  const other = { ...COVER, shape: 'round', look: 'plain', strength: 3, colour: '#FFaa00' };
+  assert.deepEqual(covered([other, COVER]), [{ ...full, ...other, colour: '#ffaa00' }, full]); // in the order given: the last is on top
+  assert.deepEqual(complete(complete({ covers: [other] }, 9 * S), 9 * S).covers, covered([other]));
+  for (const none of [null, [], undefined]) assert.equal(complete(none === undefined ? {} : { covers: none }, 9 * S).covers, null);
+  // To the end of the film it goes on, however its length was rounded.
+  for (const endUs of [9 * S - 0.4, 9 * S, 20 * S, Infinity]) assert.equal(covered([{ ...COVER, endUs }])[0].endUs, Number.MAX_SAFE_INTEGER, `${endUs}`);
+  assert.equal(covered([{ ...COVER, endUs: 9 * S - 1 }])[0].endUs, 9 * S - 1);
+
+  for (const [given, what] of [
+    [{}, ''], ['all', ''], [[null], '[0]'], [[COVER, 7], '[1]'], [[{ ...COVER, color: '#ffffff' }], '[0].color'], [Array(10_001).fill(COVER), ''], [[{ ...COVER, file: 1 }], '[0].file'],
+    ...[{ startUs: -1 }, { startUs: NaN }, { startUs: '1' }, { startUs: 9 * S + 1, endUs: 10 * S }, { endUs: S }, { endUs: S - 1 }, { endUs: NaN }, { endUs: undefined }, { endUs: '9' }, { x: -0.01 }, { x: NaN },
+      { x: '0' }, { width: 0 }, { width: 0.91 }, { width: undefined }, { width: '0.3' }, { y: 0.61 }, { y: Infinity }, { height: -0.1 }].map((wrong) => [[{ ...COVER, ...wrong }], '[0]']),
+    [[{ ...COVER, shape: 'star' }], '[0].shape'], [[{ ...COVER, look: 'glass' }], '[0].look'], [[{ ...COVER, look: 0 }], '[0].look'],
+    ...[0, 4, 1.5, '2'].map((strength) => [[{ ...COVER, strength }], '[0].strength']), ...['black', '#fff', '#00000g', 0, ['#000000']].map((colour) => [[{ ...COVER, colour }], '[0].colour']),
+  ]) assert.throws(() => covered(given), { name: 'RangeError', message: `edit.covers${what} is not possible` }, JSON.stringify(given)?.slice(0, 200));
+
+  // Of files that are joined each says which one it is of; where there is only one, that is clear.
+  const files = { 1: 9 * S, 3: 4 * S };
+  const of = (given, files) => complete({ parts: [{ file: 3, startUs: 0, endUs: 4 * S }], covers: given }, files).covers;
+  assert.deepEqual(of([{ ...COVER, file: 3 }, { ...COVER, file: 1 }], files).map(({ file }) => file), [3, 1]);
+  assert.equal(of([COVER], { 3: 4 * S })[0].file, 3);
+  assert.equal(of([{ ...COVER, file: 3, endUs: 4 * S }], files)[0].endUs, Number.MAX_SAFE_INTEGER); // its own end, not that of another
+  for (const file of [undefined, null, 2, '3']) assert.throws(() => of([{ ...COVER, file }], files), { message: 'edit.covers[0].file is not possible' });
+});
+
+test('a cover takes in each pixel of which it has a part, in blocks that begin at its corner, the larger the stronger it is', () => {
+  const box = ({ x0, y0, x1, y1 }) => [x0, y0, x1, y1];
+  assert.deepEqual(box(coverRect({ x: 0.101, y: 0.25, width: 0.1, height: 0.5 }, 100, 80)), [10, 20, 21, 60]);
+  assert.deepEqual(box(coverRect({ x: 0.1 + 0.2, y: 0, width: 0.1, height: 1 }, 10, 10)), [3, 0, 4, 10]); // 0.30000000000000004
+  assert.deepEqual(box(coverRect({ x: 0.95, y: 0, width: 0.2, height: 2 }, 100, 80)), [95, 0, 100, 80]); // what a page has in hand
+  let seed = 7;
+  const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+  for (let i = 0; i < 400; i++) {
+    const [width, height] = [64 + Math.floor(random() * 4000), 64 + Math.floor(random() * 2200)];
+    const [w, h] = [Math.max(0.01, random() ** 2), Math.max(0.01, random() ** 2)];
+    const cover = { x: random() * (1 - w), y: random() * (1 - h), width: w, height: h };
+    const [rect, side] = [coverRect(cover, width, height), Math.min(width, height)];
+    const own = Math.min(rect.width, rect.height);
+    let last = null;
+    for (const strength of [1, 2, 3]) {
+      const what = `${JSON.stringify(cover)} in ${width}x${height}, ${strength}`;
+      const { block, sigma } = coverStrength({ ...cover, strength }, width, height);
+      assert.ok(last === null || (block > last.block && sigma > last.sigma), what);
+      // A text of 22 lines of 1080 is gone, and so is a face that fills the cover.
+      assert.ok(block > (side * 21.9) / 1080 && block > own / 5.1 && sigma > (side * 13.9) / 1080 && sigma > own / 7.1, what);
+      const { xs, ys } = coverGrid({ ...cover, strength }, width, height);
+      assert.deepEqual([xs[0], ys[0], xs.at(-1), ys.at(-1)], box(rect), what);
+      const sizes = (at) => at.slice(1).map((edge, i) => edge - at[i]);
+      // Only the last one along the longer side can be smaller, by half of it at most. A strip that is narrower than one has them as long.
+      for (const [all, length] of [[sizes(xs), rect.width], [sizes(ys), rect.height]]) {
+        const least = Math.min(length, block);
+        assert.ok(all.every((size) => size >= least / 2 - 1 && size > 0) && all.slice(0, -1).every((size) => size >= least - 1), `${what}: ${all}`);
+      }
+      last = { block, sigma };
+    }
+  }
+});
+
+test('nothing of what a cover has is left in the picture as it is stored, however that is turned and whatever its pixels are like', () => {
+  let seed = 11;
+  const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+  const pick = (of) => of[Math.floor(random() * of.length)];
+  for (let i = 0; i < 600; i++) {
+    const stream = { width: 16 + Math.floor(random() * 120), height: 16 + Math.floor(random() * 120), rotation: pick([0, 90, 180, 270]), ...pick([{ sarNum: 1, sarDen: 1 }, { sarNum: 4, sarDen: 3 }, { sarNum: 8, sarDen: 9 }, { sarNum: 0, sarDen: 1 }]) };
+    const { width: cw, height: ch } = uprightSize(stream);
+    const [w, h] = [Math.max(0.02, random()), Math.max(0.02, random())];
+    const given = { ...COVER, x: pick([0, 1 - w, random() * (1 - w)]), y: pick([0, 1 - h, random() * (1 - h)]), width: w, height: h, shape: pick(['box', 'round']), look: pick(['blocks', 'blur', 'plain']), strength: pick([1, 2, 3]) };
+    const [cover] = complete({ covers: [given] }, 9 * S).covers;
+    const paint = paintFor(stream, cover, stream);
+    const what = `${JSON.stringify(stream)} ${JSON.stringify(given)}: ${JSON.stringify(paint)}`;
+    const [along, down] = [stream.width / (stream.rotation % 180 ? ch : cw), stream.height / (stream.rotation % 180 ? cw : ch)];
+    // Where a corner of a pixel of the upright picture was before the picture was turned clockwise.
+    const before = { 0: (x, y) => [x, y], 90: (x, y) => [y, cw - x], 180: (x, y) => [cw - x, ch - y], 270: (x, y) => [ch - y, x] }[stream.rotation];
+    const isHidden = (x, y) => {
+      const [u, v] = before(x, y);
+      const [px, py] = [u * along, v * down];
+      const isIn = px >= paint.left - 1e-6 && px <= paint.right + 1e-6 && py >= paint.top - 1e-6 && py <= paint.bottom + 1e-6;
+      return isIn && (paint.round === null || ((px - paint.round.x) / paint.round.a) ** 2 + ((py - paint.round.y) / paint.round.b) ** 2 <= 1 + 1e-9);
+    };
+    const left = [];
+    for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+      if (coverContains(cover, cw, ch, x, y) && !(isHidden(x, y) && isHidden(x + 1, y) && isHidden(x, y + 1) && isHidden(x + 1, y + 1))) left.push(`${x},${y}`);
+    }
+    assert.deepEqual(left, [], what);
+    // The colours of a film are stored by twos: no block has only one of the two.
+    for (const [at, side] of [[paint.xs, stream.width], [paint.ys, stream.height]]) {
+      assert.ok(at.every((edge, k) => (edge % 2 === 0 || edge === side) && (k === 0 || edge > at[k - 1])) && at[0] >= 0 && at.at(-1) <= side, what);
+    }
+    const cells = cellsOf(paint, cover, stream, 2);
+    assert.ok(cells.every(Number.isFinite) && cells.length === 18 + paint.xs.length + paint.ys.length, what);
+  }
+});
+
+test('a cover holds for whatever is on screen in any of its time, and in a transition as at the end of the part', () => {
+  const size = { fpsNum: 25, fpsDen: 1 };
+  const [early, late, other] = [{ ...COVER, startUs: S, endUs: 2 * S }, { ...COVER, startUs: 6 * S, endUs: 6.2 * S }, { ...COVER, startUs: 3 * S, endUs: 4 * S }];
+  const cut = { parts: [{ startUs: 0.5 * S, endUs: 1.9 * S }, { startUs: 6.1 * S, endUs: 8 * S, enter: { kind: 'dissolve', lengthUs: S } }] };
+  const edit = complete({ ...cut, covers: [early, late, other] }, 9 * S);
+  const starts = (covers) => covers.map(({ x, startUs, endUs }) => [x, startUs, endUs]);
+  for (const [fromUs, untilUs, n] of [[0, S, 0], [0, S + 1, 1], [2 * S - 1, 3 * S, 1], [2 * S, 3 * S, 0], [2 * S - 1, 3 * S + 1, 2], [0, 9 * S, 3]]) {
+    assert.equal(coversAt(edit, edit.parts[0], { fromUs, untilUs }).length, n, `${fromUs} to ${untilUs}`);
+  }
+  assert.deepEqual(coversAt(complete({}, 9 * S), edit.parts[0], { fromUs: 0, untilUs: S }), []);
+  // The first part ends covered and the second begins so. Whatever comes from behind the one and from before the other is as well,
+  // though the covers are over there or have not begun, and they are as they were for all else.
+  const FAR = Number.MAX_SAFE_INTEGER;
+  const beside = besideOf(edit, size);
+  const asked = [];
+  const withStay = (before, after) => ({ part, beyond }) => starts(coversBeyond(edit, part, beyond, (us) => {
+    asked.push(us);
+    return { fromUs: us - before, untilUs: us + after };
+  }).covers);
+  const due = [
+    [[0.1, S, 2 * S], [0.1, -FAR, 6.2 * S], [0.1, 3 * S, 4 * S]],
+    [[0.1, S, FAR], [0.1, 6 * S, 6.2 * S], [0.1, 3 * S, 4 * S]],
+  ];
+  assert.deepEqual(beside.map(withStay(0, 40_000)), due);
+  const cutAt = (1.4 * S) / 40_000;
+  assert.deepEqual([cutAt - 5, cutAt + 5].map((number) => besideAt(edit, size, number, () => 9 * S).shown).map(withStay(0, 40_000)), due);
+  assert.deepEqual(asked, [6.1 * S, 1.9 * S - 1, 6.1 * S, 1.9 * S - 1]); // the first moment of the one and the last of the other
+  // A picture that stays for long is on screen at the end of a part though its cover is over, or has yet to come.
+  assert.deepEqual(beside.map(withStay(2.2 * S, 1.2 * S)), [
+    [[0.1, S, 2 * S], [0.1, -FAR, 6.2 * S], [0.1, -FAR, 4 * S]],
+    [[0.1, S, FAR], [0.1, 6 * S, 6.2 * S], [0.1, 3 * S, FAR]],
+  ]);
+  // Without covers nobody is asked.
+  assert.ok(besideOf(complete(cut, 9 * S), size).every(({ part, beyond }) => coversBeyond(complete(cut, 9 * S), part, beyond, null) === part));
+});
+
+test('an edit with covers changes the pictures that they lie on, and copies the others', () => {
+  const size = { width: 320, height: 180, fpsNum: 25, fpsDen: 1 };
+  const stream = { width: 320, height: 180, sarNum: 1, sarDen: 1, rotation: 0, fpsNum: 25, fpsDen: 1, primaries: 1, matrix: 1, hdr: false, fullRange: false };
+  assert.deepEqual(heldBy([{ startUs: 5, endUs: 9 }, { startUs: 0, endUs: 6 }, { startUs: S, endUs: 2 * S }, { startUs: 2.1 * S, endUs: 2.2 * S }, { startUs: S, endUs: 1.1 * S }]), [{ startUs: 0, endUs: 9 }, { startUs: S, endUs: 2.2 * S }]);
+  assert.deepEqual(heldBy([]), []);
+  const cover = (startUs, endUs, file) => ({ ...COVER, startUs, endUs, ...(file && { file }) });
+  const one = (parts, covers) => complete({ parts, covers }, 20 * S);
+  for (const [parts, covers, stays] of [
+    [[{ startUs: 0, endUs: 20 * S }], [cover(5 * S, 6 * S)], false], [[{ startUs: 0, endUs: 5 * S }, { startUs: 6 * S, endUs: 20 * S }], [cover(5 * S, 6 * S)], true],
+    [[{ startUs: 0, endUs: 5 * S + 1 }], [cover(5 * S, 6 * S)], false], [[{ startUs: 0, endUs: 5 * S }], null, true],
+  ]) assert.equal(picturesStay(stream, one(parts, covers)), stays, JSON.stringify([parts, covers]));
+  // What is covered of a file is told by the times there. It is changed wherever that is shown, and nothing else of the file is.
+  const files = { 1: 20 * S, 2: 20 * S };
+  const canvas = { width: 320, height: 180, fps: 25 };
+  const parts = [{ file: 1, startUs: 4 * S, endUs: 8 * S }, { file: 2, startUs: 4 * S, endUs: 8 * S }, { file: 1, startUs: 0, endUs: 5.5 * S }, { file: 1, startUs: 5.9 * S, endUs: 9 * S }];
+  const edit = complete({ canvas, parts, covers: [cover(5 * S, 6 * S, 1)] }, files);
+  const covered = ({ file }) => (file === 1 ? [{ fromUs: 5 * S, untilUs: 6.04 * S }] : []);
+  assert.deepEqual(dirtyIntervalsOf(edit, size, [], () => stream, covered), [
+    { fromUs: S, untilUs: 2_040_000 }, { fromUs: 13 * S, untilUs: 13_640_000 },
+  ]);
+  // Without that, all of a file that has any.
+  assert.deepEqual(dirtyIntervalsOf(edit, size, [], () => stream), [{ fromUs: 0, untilUs: 4 * S }, { fromUs: 8 * S, untilUs: 16_600_000 }]);
+  assert.deepEqual(dirtyIntervalsOf(complete({ canvas, parts }, files), size, [], () => stream), []);
 });
 
 test('dirtyIntervalsOf marks overlays, PiP, transitions, zooms, fades, per-part changes and merges adjacent captions', () => {

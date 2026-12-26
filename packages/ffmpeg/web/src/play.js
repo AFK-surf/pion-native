@@ -1,7 +1,7 @@
 // The making of what plays: an export's pictures and sound, only that they go to the page and no file.
 
 import { cardFor, Painter } from './card.js';
-import { audioFilters, besideOf, frameNumberAt, frameStartUs, isSameView, jobParts, jobViews, layered, oversOf, SOUND_RATE, videoFilters, viewsOf } from './edit.js';
+import { audioFilters, besideOf, coversAt, frameNumberAt, frameStartUs, isSameView, jobCovers, jobParts, jobViews, layered, oversOf, SOUND_RATE, videoFilters, viewsOf } from './edit.js';
 import { CrashError, STEP } from './ffmpeg.js';
 import { Duck, DUCK_WARMUP_SPANS_US, mixFor } from './mix.js';
 import { AHEAD_US, APART_US, Pace } from './pace.js';
@@ -89,7 +89,8 @@ function warmDuck(ff, { inputs, ofPart, joined, edit, size, fromUs, mix, signal 
 export async function play(ff, { inputs, ofPart, joined, stream, edit, size, prefer = {}, hasSound, sounds = [], fromNumber, playhead, signal, tell }) {
   const fromUs = frameStartUs(size, fromNumber);
   playhead.us = Math.max(playhead.us, fromUs);
-  const parts = jobParts((part) => inputs[ofPart(part)].stream, edit, size, { fromUs, scaler: SCALER, input: ofPart });
+  const streamOf = (part) => inputs[ofPart(part)].stream;
+  const parts = jobParts(streamOf, edit, size, { fromUs, scaler: SCALER, input: ofPart });
   const isOutside = inputs[parts[0].input].decoder !== null;
   // All of it or nothing: what the card cannot do of one file goes through the filters, and so does the rest. Of a transition
   // that began before `fromNumber`, one file may be there only beside what is played, and so may one that lies on it.
@@ -106,6 +107,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
     videoFilters: stream === null ? '' : videoFilters(edit, size, { fromNumber }), audioFilters: audioFilters(edit, fromUs),
     views: stream === null || card !== null ? [] : jobViews(edit, size, fromNumber),
+    covers: stream === null || card !== null ? [] : jobCovers(streamOf, edit, parts),
   });
   const pictures = { untilUs: stream === null ? Infinity : fromUs, ended: stream === null, none: true, gap: false };
   const mix = mixFor(ff, sounds.map((one) => ({ ...one, cutShort: false })), edit, hasSound, fromUs); // what is there of them, as of the video
@@ -132,7 +134,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
   // A gap may only look like one: a picture is made once the next one is there, and decoders give theirs later still. So
   // where pictures are seconds apart, the one that is due needs what lies far behind it in the file.
   const lacksPictures = () => !pictures.ended && !sides?.isWaiting && pictures.untilUs < playhead.us + AHEAD_US && sound.untilUs < playhead.us + FIRST_APART_US;
-  const pace = stream === null ? null : new Pace({ job, parts, fromUs, playhead, made: { pictures, sound, soundUntil }, hasRoom, lacksPictures, isOutside });
+  const pace = stream === null ? null : new Pace({ job, parts, fromUs, playhead, made: { pictures, sound, soundUntil }, hasRoom, lacksPictures, isOutside, passed: (us) => (timeline ?? job).pass(us) });
   const say = (what, move) => tell({ ...what, picturesUntilUs: until(pictures, sound), soundUntilUs: until(sound, pictures), held: (saidHeld = pace?.held ?? false) }, move);
 
   const due = () => (playhead.moving ? frameNumberAt(size, playhead.us) : 0); // no frame before it is of use
@@ -141,12 +143,12 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     if (card.isBusy) return null;
     const next = halfDone ?? timeline.take(due());
     if (next === null) return timeline.isDone ? false : null;
-    const { picture, isNew, part, number, until, light, view } = next;
+    const { picture, isNew, part, number, until, light, view, times } = next;
     if (isNew && halfDone === null) {
       painter.load(picture, inputs[parts[part].input].stream);
       picture.close(); // the decoder has only a few
     }
-    const paint = () => painter.paint(edit, parts[part].of, size, light, { view });
+    const paint = () => painter.paint(edit, parts[part].of, size, light, { view, covers: coversAt(edit, parts[part].of, times) });
     const drawn = sides === null ? paint() : sides.draw(number, paint);
     halfDone = drawn === null ? next : null;
     return drawn && { number, until, picture: drawn };

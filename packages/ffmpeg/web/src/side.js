@@ -7,10 +7,20 @@
 
 import { Painter } from './card.js';
 import { FfmpegError, NO_PICTURE } from './ffmpeg.js';
-import { besideEdit, besideOf, entersOf, fadedTo, framesUntil, frameStartUs, jobParts, jobViews, joinOf, oversOf, videoFilters } from './edit.js';
+import { besideEdit, besideOf, coversAt, coversBeyond, entersOf, fadedTo, framesUntil, frameStartUs, jobCovers, jobParts, jobViews, joinOf, oversOf, videoFilters } from './edit.js';
 import { canvasSpace, Joiner } from './join.js';
 import { framesOf, Timeline } from './timeline.js';
 import { jobInputs, Pump } from './transcode.js';
+
+/** `Reader.stayAt` for the pictures of a file. */
+function stayIn(ff, { blob, info }, us) {
+  const reader = ff.openReader(blob, { video: false, audio: false });
+  try {
+    return reader.stayAt(info.video, us);
+  } finally {
+    reader.close();
+  }
+}
 
 /** The pictures of one stretch (see `besideOf` and `oversOf`), in the numbers of the frames that they are for. */
 class Side {
@@ -22,14 +32,16 @@ class Side {
   error = null;
 
   /** `keep`: takes on what the job gave last. With a `card` the pictures never go through the filters, and `paint` gives them. */
-  constructor(ff, { first, end, part, edit, size }, { input, index, joined, scaler, signal, bell, card = null, giveWay = null, keep = null }) {
+  constructor(ff, { first, end, part, edit, size, beyond = null }, { input, index, joined, scaler, signal, bell, card = null, giveWay = null, keep = null }) {
     Object.assign(this, { ff, first, end, index, bell, keep, size, edit, stream: input.stream });
+    if (beyond !== null) part = coversBeyond(edit, part, beyond, (us) => stayIn(ff, input, us));
     this.parts = jobParts(input.stream, { ...edit, parts: [part] }, size, { scaler });
     this.isInside = input.decoder === null;
     this.job = ff.openJob(jobInputs([{ ...input, sound: false }]), null, {
       parts: this.parts, joined, video: true, audio: false, encodeOutside: true,
       width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
       videoFilters: videoFilters(edit, size, { fromNumber: first }), audioFilters: '', views: card === null ? jobViews(edit, size, first, end) : [],
+      covers: card === null ? jobCovers(input.stream, edit, this.parts) : [],
     });
     this.timeline = card && new Timeline({ parts: this.parts, edit, size, fromNumber: first });
     this.painter = card && new Painter(card);
@@ -78,6 +90,7 @@ class Side {
       if (next.isNew) {
         painter.load(next.picture, this.stream);
         next.picture.close(); // the decoder has only a few
+        this.covers = coversAt(this.edit, this.parts[0].of, next.times);
         this.isKept = true;
       }
       if (this.number >= this.wanted) this.bell.ring();
@@ -87,7 +100,7 @@ class Side {
 
   /** The picture that came last as it is in frame `number`, which the card draws. */
   paint(number) {
-    return this.painter.paint(this.edit, this.parts[0].of, this.size, fadedTo(this.edit, this.size, number), { view: this.timeline.viewOf(number) });
+    return this.painter.paint(this.edit, this.parts[0].of, this.size, fadedTo(this.edit, this.size, number), { view: this.timeline.viewOf(number), covers: this.covers });
   }
 
   /** Has the one of frame `number` made, and says whether it is there: then it is what the job gave last. */

@@ -785,7 +785,7 @@ static stack *stack_new(sched *s) {
 /* A thread that opens groups all the time takes the one again that it, or another, left: made anew each time, those of
  * ThreadSanitizer end the program sooner or later. */
 static struct { stack *all; int32_t n; } g_idlers; /* `g_watch_lock` */
-static JUMP void idler_once(void) { fiber_next(t_sched, 0); } /* its stack may come back on another thread */
+static JUMP PLAIN void idler_once(void) { fiber_next(t_sched, 0); } /* its stack may come back on another thread */
 static void idler_main(void) {
   fiber_landed();
   for (;;) idler_once();
@@ -856,8 +856,9 @@ static sched *fiber_over(fiber *me) {
   return s;
 }
 /* One task. `JUMP`: a part of nobody, since the compiler would keep where the thread's own things are (arm64 has that in a
- * register), and the next task may have this stack on another thread. So nothing in here uses any of them behind `fiber_next`. */
-static JUMP void fiber_once(void) {
+ * register), and the next task may have this stack on another thread. So nothing in here uses any of them behind `fiber_next`.
+ * `PLAIN`: nor what the sanitizer had for this stack, which by then belonged to another task. */
+static JUMP PLAIN void fiber_once(void) {
   sched *s = t_sched;
   fiber *me = s->cur;
   void (*run)(void *) = me->run;

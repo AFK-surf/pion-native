@@ -14,16 +14,19 @@
 # CI_CC (Linux) is a directory with C that was compiled before (scripts/ci-cc.sh): what is in there is not compiled again,
 # and what several programs want at the same time is compiled once.
 #
-# Some runs wait until what would disturb them has ended, and only their builds overlap earlier work:
-# - UDP_PKGS (`udp`, `seep_p2p`, `seep_node`): the udp C test floods the loopback interface, and macOS then silently
-#   drops datagrams of other processes (see `run_test` in c-suite.sh). They wait for all other tests and for that one
-#   (`c-suite-udp.done`, or `c-suite.rc` as fallback), and overlap slower C suites (aio, ffmpeg);
-# - LATE_E2E (`packages/tcp/e2e/threads`, `packages/seep_runtime/e2e/threads`), `packages/ffmpeg/e2e/net`, and the
-#   screen and the sound (`run_devices`, `record_both`): wait for the full C suite to end so relays (2 to 3 s limits)
-#   and live capture clocks are not starved. When C_SUITE_PASSED is set, the screen and the sound are skipped on
-#   identical inputs just like scripts/c-suite.sh.
-# On macOS they run one after the other, since the datagrams of one would be lost by another. On Linux a datagram is lost
-# only where its own socket is full, and they do little but wait, so they run side by side (`late`).
+# Some runs look at the clock:
+# - UDP_PKGS (`udp`, `seep_p2p`, `seep_node`): they wait for the udp C test (`c-suite-udp.done`, or `c-suite.rc` as
+#   fallback), which floods the loopback interface; macOS then silently drops datagrams of other processes (see `run_test`
+#   in c-suite.sh);
+# - after them LATE_E2E (`packages/tcp/e2e/threads`, `packages/seep_runtime/e2e/threads`, whose relays have limits of 2 to
+#   3 s), `packages/ffmpeg/e2e/net`, and the screen and the sound (`run_devices`, `record_both`), which measure live
+#   capture clocks. When C_SUITE_PASSED is set, the screen and the sound are skipped on identical inputs just like
+#   scripts/c-suite.sh.
+# On Linux they run as soon as they are built (`clocked`), whatever else goes on: side by side, since they do little but
+# wait, and each gets a processor before all else that wants one (`first`). A datagram is lost only where its own socket
+# is full.
+# On macOS UDP_PKGS wait for all other tests and the others for the end of the C suite too, and only their builds overlap
+# earlier work. They run one after the other, since the datagrams of one would be lost by another.
 set -eu
 
 DIR=$1
@@ -76,10 +79,20 @@ start() { # name command...
   jobs="$jobs $name:$!"
 }
 
-# What has to wait for the end of everything else: side by side on Linux, else one after the other.
+# What looks at the clock: side by side and before all else on Linux, else one after the other.
 late() { # name command...
-  start "$@"
-  [ "$(uname -s)" = Linux ] || finish
+  if [ "$(uname -s)" = Linux ]; then
+    name=$1
+    shift
+    start "$name" first "$@"
+  else
+    start "$@"
+    finish
+  fi
+}
+first() { # command...
+  [ -z "${GITHUB_ACTIONS:-}" ] || sudo -n renice -n -15 -p "$(exec sh -c 'echo $PPID')" >/dev/null
+  "$@"
 }
 
 finish() {
@@ -238,19 +251,20 @@ ffmpeg_options() {
   [ ! -s "$DIR/options.new" ] || { echo "$dir/lists does not know, nor does OPTIONS.md:"; cat "$DIR/options.new"; return 1; }
 }
 
-build_rest() {
+build_udp_pkgs() {
   # shellcheck disable=SC2046,SC2086 # word-split package lists on purpose
-  ok_json "$PIONC" test --no-run --json $(flags --package $UDP_PKGS) . || return 1
+  ok_json "$PIONC" test --no-run --json $(flags --package $UDP_PKGS) .
+}
+
+build_late() {
   for pkg in $LATE_E2E; do
     "$PIONC" build -o "$DIR/e2e-$pkg" "packages/$pkg/e2e/threads" || return 1
   done
-  if with_ffmpeg; then
-    "$PIONC" build -o "$DIR/e2e-ffmpeg-net" packages/ffmpeg/e2e/net || return 1
-    if [ -z "$DEVICES_SAME" ]; then
-      build_devices || return 1
-    fi
-  fi
-  "$PIONC" run packages/win_ops/e2e/threads
+  if with_ffmpeg; then "$PIONC" build -o "$DIR/e2e-ffmpeg-net" packages/ffmpeg/e2e/net; fi
+}
+
+build_rest() {
+  build_udp_pkgs && build_late
 }
 
 # {{{ devices
@@ -287,9 +301,11 @@ devices_key() {
   ) | shasum -a 256 | cut -d ' ' -f 1
 }
 
+build_record() {
+  "$PIONC" build -o "$DIR/record" packages/ffmpeg_devices/examples/record &&
+    c_is_kept packages/ffmpeg_devices/examples/record
+}
 build_devices() {
-  "$PIONC" build -o "$DIR/record" packages/ffmpeg_devices/examples/record || return 1
-  c_is_kept packages/ffmpeg_devices/examples/record || return 1
   # The bridge is not optimized: the C suite has that build, and here nearly all is waiting.
   libs="libavdevice libavfilter libavformat libavcodec libswscale libswresample libavutil"
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
@@ -376,6 +392,68 @@ run_udp_pkg() { # pkg
   no_failed "$PIONC" test --json --package "$@" .
 }
 
+run_udp_pkgs() {
+  while [ ! -e "$DIR/c-suite-udp.done" ] && [ ! -e "$DIR/c-suite.rc" ]; do
+    sleep 0.2
+  done
+  if [ -f "$DIR/c-suite.rc" ] && [ "$(cat "$DIR/c-suite.rc")" != 0 ]; then return; fi
+  for pkg in $UDP_PKGS; do
+    late "test-$pkg" run_udp_pkg "$pkg"
+  done
+}
+
+run_late() {
+  for pkg in $LATE_E2E; do
+    late "run-$pkg" "$DIR/e2e-$pkg"
+  done
+  if with_ffmpeg; then
+    late run-ffmpeg-net "$DIR/e2e-ffmpeg-net"
+    if [ -n "$DEVICES_SAME" ]; then
+      echo "same ffmpeg_devices_live: passed before on the same inputs ($DEVICES_SAME)"
+    else
+      late run-devices run_devices
+      late run-record record_both
+    fi
+  fi
+}
+
+# All that looks at the clock on Linux, from its builds on.
+clocked() {
+  jobs=""
+  packages_ready || return 1
+  DEVICES_KEY=""
+  DEVICES_SAME=""
+  if [ -n "${C_SUITE_PASSED:-}" ]; then
+    DEVICES_KEY="ffmpeg_devices_live-$(devices_key)"
+    if [ -f "$C_SUITE_PASSED/$DEVICES_KEY" ] && devices_pass_holds "$C_SUITE_PASSED/$DEVICES_KEY"; then
+      DEVICES_SAME=$(cut -d ' ' -f 3- "$C_SUITE_PASSED/$DEVICES_KEY")
+    fi
+  fi
+  start build-late build_late
+  if [ -z "$DEVICES_SAME" ]; then
+    start build-record build_record
+    start build-devices build_devices
+  fi
+  if build_udp_pkgs; then
+    say "UDP_PKGS are built"
+    run_udp_pkgs
+  else
+    rc=1
+  fi
+  finish
+  [ "$rc" -eq 0 ] || return 1
+  say "UDP_PKGS have ended, and the others are built"
+  run_late
+  finish
+  [ "$rc" -eq 0 ] || return 1
+  if [ -n "$DEVICES_KEY" ] && [ -z "$DEVICES_SAME" ]; then
+    mkdir -p "$C_SUITE_PASSED"
+    record=$(mktemp "${C_SUITE_PASSED%/}.XXXXXX")
+    echo "$DEVICES_KEY $(date +%s) run ${GITHUB_RUN_ID:-local}" >"$record"
+    mv -f "$record" "$C_SUITE_PASSED/$DEVICES_KEY"
+  fi
+}
+
 # The packages of the workspace whose tests open a library that Linux installs, and skip a part without a word
 # elsewhere, and all the others.
 LIB_PKGS="gpu audio_loopback audio_out"
@@ -456,6 +534,8 @@ start main_reuse python3 -B scripts/test_main_reuse.py
 start web run_web
 start test test_rest
 start aio run_aio
+start win_ops "$PIONC" run packages/win_ops/e2e/threads
+if [ "$(uname -s)" = Linux ]; then start clocked clocked; fi
 if with_ffmpeg; then
   start check_ffmpeg check_ffmpeg
   start ffmpeg_pinned ffmpeg_pinned
@@ -467,17 +547,8 @@ if ! packages_ready; then
 fi
 say "the system's packages are there"
 
-DEVICES_KEY=""
-DEVICES_SAME=""
-if with_ffmpeg && [ -n "${C_SUITE_PASSED:-}" ]; then
-  DEVICES_KEY="ffmpeg_devices_live-$(devices_key)"
-  if [ -f "$C_SUITE_PASSED/$DEVICES_KEY" ] && devices_pass_holds "$C_SUITE_PASSED/$DEVICES_KEY"; then
-    DEVICES_SAME=$(cut -d ' ' -f 3- "$C_SUITE_PASSED/$DEVICES_KEY")
-  fi
-fi
-
 start test_libs test_libs
-start build build_rest
+if [ "$(uname -s)" != Linux ]; then start build build_rest; fi
 start audio_out_docs ok_json "$PIONC" test --json packages/audio_out/e2e/docs
 if with_ffmpeg; then
   start ffmpeg run_ffmpeg
@@ -487,18 +558,11 @@ if with_ffmpeg; then
   start ffmpeg_options ffmpeg_options
 fi
 finish
-say "formatted, checked and tested, but for what comes last"
-
-# Overlap UDP_PKGS with any remaining non-UDP C suites once the udp C test has finished (or been skipped).
-if [ "$rc" -eq 0 ]; then
-  while [ ! -e "$DIR/c-suite-udp.done" ] && [ ! -e "$DIR/c-suite.rc" ]; do
-    sleep 0.2
-  done
-  if [ ! -f "$DIR/c-suite.rc" ] || [ "$(cat "$DIR/c-suite.rc")" = 0 ]; then
-    for pkg in $UDP_PKGS; do
-      late "test-$pkg" run_udp_pkg "$pkg"
-    done
-  fi
+if [ "$(uname -s)" = Linux ]; then
+  say "formatted, checked and tested"
+else
+  say "formatted, checked and tested, but for what comes last"
+  if [ "$rc" -eq 0 ]; then run_udp_pkgs; fi
 fi
 
 echo "== C suite"
@@ -518,27 +582,10 @@ if [ "$(cat "$DIR/c-suite.rc")" != 0 ]; then
   rc=1
 fi
 say "C suite ended"
-finish # of UDP_PKGS: they outlast a C suite that passed before, and would disturb what comes now
 [ "$rc" -eq 0 ] || exit 1
-
-for pkg in $LATE_E2E; do
-  late "run-$pkg" "$DIR/e2e-$pkg"
-done
-if with_ffmpeg; then
-  late run-ffmpeg-net "$DIR/e2e-ffmpeg-net"
-  if [ -n "$DEVICES_SAME" ]; then
-    echo "same ffmpeg_devices_live: passed before on the same inputs ($DEVICES_SAME)"
-  else
-    late run-devices run_devices
-    late run-record record_both
-  fi
-fi
-finish
-if [ "$rc" -eq 0 ] && [ -n "$DEVICES_KEY" ] && [ -z "$DEVICES_SAME" ]; then
-  mkdir -p "$C_SUITE_PASSED"
-  record=$(mktemp "${C_SUITE_PASSED%/}.XXXXXX")
-  echo "$DEVICES_KEY $(date +%s) run ${GITHUB_RUN_ID:-local}" >"$record"
-  mv -f "$record" "$C_SUITE_PASSED/$DEVICES_KEY"
+if [ "$(uname -s)" != Linux ]; then
+  run_late
+  finish
 fi
 [ -z "${CI_CC:-}" ] || sh scripts/ci-cc.sh told "$CI_CC"
 say "all done"

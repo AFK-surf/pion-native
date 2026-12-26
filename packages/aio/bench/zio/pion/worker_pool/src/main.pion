@@ -63,7 +63,7 @@ fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
     for p in 0..<producers {
       let from = p * items / producers
       let to = (p + 1) * items / producers
-      let _ = io.concurrent(g, fn() { producer(io, ch, from, to, left) })?
+      let _ = io.start(g, fn() { producer(io, ch, from, to, left) })?
     }
     let mut sum = 0UL
     for r in results {

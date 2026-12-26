@@ -78,7 +78,7 @@ fn accept_loop(io : aio::Io, l : aio::Listener, g : Option[Scope], mode : String
   while true {
     match io.accept(l) {
       Ok(c) => {
-        let _ = io.concurrent(g, fn() { serve(io, c, mode) })
+        let _ = io.start(g, fn() { serve(io, c, mode) })
       }
       Err(e) => {
         if !e.busy() || io.sleep(50L) is Err(_) {

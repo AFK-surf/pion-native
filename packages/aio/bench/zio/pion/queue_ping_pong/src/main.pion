@@ -20,16 +20,22 @@ fn bounce(io : aio::Io, from : Channel[UInt64], to : Channel[UInt64], limit : UI
   Ok(n)
 }
 
-fn pair(io : aio::Io, limit : UInt64) -> Result[Int, aio::IoError] {
+/// One pair, which counts what it passed on.
+fn pair(io : aio::Io, limit : UInt64, passed : AtomicInt) -> Result[Unit, aio::IoError] {
   let a_to_b : Channel[UInt64] = Channel::new(1)
   let b_to_a : Channel[UInt64] = Channel::new(1)
-  io.group(fn(g) -> Result[Int, aio::IoError] {
-    let a = io.concurrent(g, fn() -> Result[Int, aio::IoError] {
-      let _ = io.put(a_to_b, 0UL)?
-      bounce(io, b_to_a, a_to_b, limit)
+  io.group(fn(g) -> Result[Unit, aio::IoError] {
+    let _ = io.start(g, fn() {
+      if io.put(a_to_b, 0UL) is Ok(_) && bounce(io, b_to_a, a_to_b, limit) is Ok(n) {
+        let _ = passed.fetch_add(1 + n)
+      }
     })?
-    let b = io.concurrent(g, fn() { bounce(io, a_to_b, b_to_a, limit) })?
-    Ok(1 + io.wait(a)? + io.wait(b)?)
+    let _ = io.start(g, fn() {
+      if bounce(io, a_to_b, b_to_a, limit) is Ok(n) {
+        let _ = passed.fetch_add(n)
+      }
+    })?
+    Ok(())
   })
 }
 
@@ -42,10 +48,8 @@ fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
   let start = clock_monotonic_us()
   io.group(fn(g) -> Result[Unit, aio::IoError] {
     for _ in 0..<pairs {
-      let _ = io.concurrent(g, fn() {
-        if pair(io, each.to_int64().to_uint64()) is Ok(n) {
-          let _ = passed.fetch_add(n)
-        }
+      let _ = io.start(g, fn() {
+        let _ = pair(io, each.to_int64().to_uint64(), passed)
       })?
     }
     Ok(())

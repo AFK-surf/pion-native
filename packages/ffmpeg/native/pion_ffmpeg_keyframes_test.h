@@ -130,8 +130,16 @@ static void kf_check_file(const char *path, const int64_t *targets_us, int n_tar
     avformat_close_input(&fmt);
 }
 
-static int kf_write_film_fps(const char *path, const char *fmt_name, const char *encoder, const char *options, int32_t kf_mode,
-                             int64_t interval_us, const int64_t *times_us, int64_t n_times, int fps, int n_frames) {
+#if defined(PION_FFMPEG_TESTING)
+extern void pion_ffmpeg_test_kf_ignore(int on);
+#endif
+
+static int kf_write_film_msg(const char *path, const char *fmt_name, const char *encoder, const char *options, int32_t kf_mode,
+                             int64_t interval_us, const int64_t *times_us, int64_t n_times, int fps, int n_frames,
+                             char *msg, size_t msg_cap) {
+    if (msg != NULL && msg_cap > 0) {
+        msg[0] = 0;
+    }
     void *x = pion_ffmpeg_extras_new();
     CHECK(x != NULL);
     if (kf_mode != PION_FFMPEG_KF_AUTO) {
@@ -152,9 +160,13 @@ static int kf_write_film_fps(const char *path, const char *fmt_name, const char 
     int64_t w = pion_ffmpeg_writer_open_with(x, path, (int64_t)strlen(path), NULL, 0, 0, 0, names, pos, cfg, NULL, 0, cells,
                                              NULL, 0);
     if (w < 0) {
+        if (msg != NULL && msg_cap > 0) {
+            pion_ffmpeg_strerror((int32_t)w, msg, (int64_t)msg_cap);
+        }
         free(rgba);
         return (int)w;
     }
+    int rc = 0;
     for (int i = 0; i < n_frames; i++) {
         int bar = (i * 2) % 112;
         for (int y = 0; y < 96; y++) {
@@ -167,12 +179,27 @@ static int kf_write_film_fps(const char *path, const char *fmt_name, const char 
                 rgba[px * 4 + 3] = 255;
             }
         }
-        EQ(pion_ffmpeg_writer_video(w, rgba, 128 * 96 * 4, -1), 1);
+        int32_t wr = pion_ffmpeg_writer_video(w, rgba, 128 * 96 * 4, -1);
+        if (wr < 0) {
+            rc = wr;
+            break;
+        }
+        EQ(wr, 1);
     }
     free(rgba);
-    EQ(pion_ffmpeg_writer_finish(w), 0);
+    if (rc == 0) {
+        rc = pion_ffmpeg_writer_finish(w);
+    }
+    if (rc < 0 && msg != NULL && msg_cap > 0) {
+        pion_ffmpeg_strerror((int32_t)rc, msg, (int64_t)msg_cap);
+    }
     EQ(pion_ffmpeg_writer_close(w), 0);
-    return 0;
+    return rc;
+}
+
+static int kf_write_film_fps(const char *path, const char *fmt_name, const char *encoder, const char *options, int32_t kf_mode,
+                             int64_t interval_us, const int64_t *times_us, int64_t n_times, int fps, int n_frames) {
+    return kf_write_film_msg(path, fmt_name, encoder, options, kf_mode, interval_us, times_us, n_times, fps, n_frames, NULL, 0);
 }
 
 static void test_keyframes(void) {
@@ -208,9 +235,7 @@ static void test_keyframes(void) {
         {"libx264", "mp4", "g=250\npreset=ultrafast\nsc_threshold=0\n", 1, 0},
         {"libx265", "mp4", "g=250\npreset=ultrafast\nx265-params=pools=none:frame-threads=1:log-level=none\n", 0, 0},
         {"libopenh264", "mp4", "g=250\n", 0, 0},
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 0, 0)
         {"libsvtav1", "matroska", "g=250\npreset=8\n", 0, 0},
-#endif
         {"libvpx-vp9", "webm", "g=250\nspeed=8\ndeadline=realtime\n", 0, 0},
         {"h264_videotoolbox", "mp4", "g=250\n", 0, 1},
         {"hevc_videotoolbox", "mp4", "g=250\n", 0, 1},
@@ -224,11 +249,21 @@ static void test_keyframes(void) {
                      skipped_enc[0] ? "," : "", ENCS[i].enc);
             continue;
         }
-        int rc = kf_write_film_fps(p5, ENCS[i].fmt, ENCS[i].enc, ENCS[i].opts, PION_FFMPEG_KF_EVERY, 1000000, NULL, 0, 25, 75);
+        char emsg[256] = {0};
+        int rc = kf_write_film_msg(p5, ENCS[i].fmt, ENCS[i].enc, ENCS[i].opts, PION_FFMPEG_KF_EVERY, 1000000, NULL, 0, 25, 75,
+                                   emsg, sizeof(emsg));
         if (rc < 0 && ENCS[i].optional_hw) {
             unlink(p5);
             snprintf(skipped_enc + strlen(skipped_enc), sizeof(skipped_enc) - strlen(skipped_enc), "%s%s",
                      skipped_enc[0] ? "," : "", ENCS[i].enc);
+            continue;
+        }
+        if (rc < 0 && strcmp(ENCS[i].enc, "libsvtav1") == 0) {
+            // Older SVT-AV1 builds (e.g. 1.4.1 / 1.7) ignore AV_PICTURE_TYPE_I; runtime verification must catch and report it.
+            EQ(rc, PION_FFMPEG_E_BAD_ARG);
+            CHECK(strstr(emsg, "libsvtav1") != NULL && strstr(emsg, "forced keyframe") != NULL);
+            unlink(p5);
+            snprintf(ran + strlen(ran), sizeof(ran) - strlen(ran), "%s%s(caught)", ran[0] ? "," : "", ENCS[i].enc);
             continue;
         }
         EQ(rc, 0);
@@ -237,6 +272,48 @@ static void test_keyframes(void) {
         snprintf(ran + strlen(ran), sizeof(ran) - strlen(ran), "%s%s", ran[0] ? "," : "", ENCS[i].enc);
     }
     printf("ok forced keyframes (ran: %s; absent: %s)\n", ran, skipped_enc[0] ? skipped_enc : "none");
+
+#if defined(PION_FFMPEG_TESTING)
+    // 3b) Simulated encoder that silently ignores AV_PICTURE_TYPE_I: both Writer and Transcoder must stop and error
+    // naming the encoder and the missed timestamp (1.000s) instead of silently succeeding.
+    {
+        char emsg[256] = {0};
+        pion_ffmpeg_test_kf_ignore(1);
+        int rc_w = kf_write_film_msg(p5, "mp4", "mpeg4", "g=250\nsc_threshold=1000000000\n", PION_FFMPEG_KF_EVERY, 1000000,
+                                     NULL, 0, 25, 75, emsg, sizeof(emsg));
+        pion_ffmpeg_test_kf_ignore(0);
+        EQ(rc_w, PION_FFMPEG_E_BAD_ARG);
+        CHECK(strstr(emsg, "mpeg4") != NULL && strstr(emsg, "1.000s") != NULL);
+        unlink(p5);
+
+        int64_t t = pion_ffmpeg_transcode_open(0);
+        CHECK(t > 0);
+        EQ(pion_ffmpeg_transcode_input(t, p1, (int64_t)strlen(p1), NULL, 0, 0, PION_FFMPEG_UNKNOWN, 0, NULL, 0), 0);
+        void *x = pion_ffmpeg_extras_new();
+        CHECK(x != NULL);
+        EQ(pion_ffmpeg_extras_keyframes(x, PION_FFMPEG_KF_EVERY, 1000000, NULL, 0), 0);
+        int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, 0, 0, 0, 1, 0, 1, 0, 0, 0};
+        static const int64_t cells[PION_FFMPEG_MCFG_CELLS];
+        const char maps[] = "\0";
+        const char names[] = "mp4\0\0mpeg4\0\0g=250\nsc_threshold=1000000000\n";
+        EQ(pion_ffmpeg_transcode_output(x, t, p5, (int64_t)strlen(p5), 0, names, (int64_t)sizeof(names), cfg, maps,
+                                        (int64_t)sizeof(maps), NULL, 0, cells, NULL, 0, 0),
+           0);
+        EQ(pion_ffmpeg_transcode_start(t, "\0", 1, 0), 0);
+        pion_ffmpeg_test_kf_ignore(1);
+        int64_t info[4] = {0};
+        int32_t rc_t = tc_steps(t, info);
+        emsg[0] = 0;
+        if (rc_t < 0) {
+            pion_ffmpeg_strerror(rc_t, emsg, (int64_t)sizeof(emsg));
+        }
+        pion_ffmpeg_test_kf_ignore(0);
+        EQ(pion_ffmpeg_transcode_close(t), 0);
+        EQ(rc_t, PION_FFMPEG_E_BAD_ARG);
+        CHECK(strstr(emsg, "mpeg4") != NULL && strstr(emsg, "1.000s") != NULL);
+        unlink(p5);
+    }
+#endif
 
     // 4) Transcoder: Source (preserving p2's exact keyframes [0, 0.6s, 2.0s]).
     {
@@ -355,9 +432,6 @@ static void test_keyframes(void) {
         // Unsupported inter-frame encoder -> BAD_ARG, file not created.
         const char *unsupported = NULL;
         static const char *const CANDIDATES[] = {
-#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(60, 0, 0)
-            "libsvtav1",
-#endif
             "libtheora", "librav1e", "cinepak", "svq1", "roqvideo", "snow", "dirac"};
         for (size_t i = 0; i < sizeof(CANDIDATES) / sizeof(CANDIDATES[0]); i++) {
             const AVCodec *c = avcodec_find_encoder_by_name(CANDIDATES[i]);

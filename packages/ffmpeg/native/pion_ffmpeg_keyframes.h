@@ -17,7 +17,16 @@ typedef struct kf_state {
     int64_t *times_us;
     int64_t n_times;
     int64_t next_idx;
+    int64_t *pending_pts; // forced frame PTS (in encoder clock units) awaiting output packet
+    int64_t pending_len;
+    int64_t pending_cap;
+    int skip_verify;      // 1 for intra-only encoders or when caller explicitly disabled forced-idr
 } kf_state_t;
+
+#if defined(PION_FFMPEG_TESTING)
+static volatile uint64_t g_kf_ignore_enc = 0;
+void pion_ffmpeg_test_kf_ignore(int on) { a_store64(&g_kf_ignore_enc, on ? 1u : 0u); }
+#endif
 
 static void kf_spec_free(struct kf_spec **kf) {
     if (*kf != NULL) {
@@ -30,6 +39,7 @@ static void kf_spec_free(struct kf_spec **kf) {
 static void kf_free(struct kf_state **kf) {
     if (*kf != NULL) {
         free((*kf)->times_us);
+        free((*kf)->pending_pts);
         free(*kf);
         *kf = NULL;
     }
@@ -64,12 +74,9 @@ static int kf_encoder_supported(const AVCodec *codec) {
         return 1;
     }
     static const char *const KNOWN[] = {
-        // Software encoders verified in tests or FFmpeg source:
+        // Software encoders verified in tests or FFmpeg source (and verified per-packet at runtime):
         "libx264", "libx264rgb", "libx265", "libopenh264",
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 0, 0)
-        // libavcodec/libsvtav1.c added AV_PICTURE_TYPE_I -> EB_AV1_KEY_PICTURE in FFmpeg 6.0.
-        "libsvtav1",
-#endif
+        "libsvtav1",         // libavcodec/libsvtav1.c (older SVT-AV1 builds that ignore pict_type are caught by kf_check_packet)
         "libaom-av1",        // libavcodec/libaomenc.c
         "libvpx",            // libavcodec/libvpxenc.c
         "libvpx-vp9",        // libavcodec/libvpxenc.c
@@ -124,6 +131,38 @@ static int kf_param_has_key(const char *params, const char *key) {
     return 0;
 }
 
+static int kf_param_is_zero(const char *params, const char *key) {
+    if (params == NULL || key == NULL) {
+        return 0;
+    }
+    size_t klen = strlen(key);
+    for (const char *p = params; *p != 0;) {
+        const char *sep = strchr(p, ':');
+        size_t len = sep != NULL ? (size_t)(sep - p) : strlen(p);
+        if ((len == klen + 2 && strncmp(p, key, klen) == 0 && p[klen] == '=' && p[klen + 1] == '0') ||
+            (len == klen + 3 && strncmp(p, "no-", 3) == 0 && strncmp(p + 3, key, klen) == 0)) {
+            return 1;
+        }
+        p = sep != NULL ? sep + 1 : p + len;
+    }
+    return 0;
+}
+
+static int kf_dict_disables_idr(const AVDictionary *d) {
+    static const char *const IDR_KEYS[] = {"forced-idr", "forced_idr"};
+    for (size_t i = 0; i < sizeof(IDR_KEYS) / sizeof(IDR_KEYS[0]); i++) {
+        const AVDictionaryEntry *e = av_dict_get(d, IDR_KEYS[i], NULL, 0);
+        if (e != NULL && e->value != NULL &&
+            (strcmp(e->value, "0") == 0 || strcmp(e->value, "false") == 0 || strcmp(e->value, "no") == 0)) {
+            return 1;
+        }
+    }
+    const AVDictionaryEntry *x264 = av_dict_get(d, "x264-params", NULL, 0);
+    const AVDictionaryEntry *x265 = av_dict_get(d, "x265-params", NULL, 0);
+    return (x264 != NULL && kf_param_is_zero(x264->value, "forced-idr")) ||
+           (x265 != NULL && kf_param_is_zero(x265->value, "forced-idr"));
+}
+
 static int kf_dict_has_param(const AVDictionary *d, const char *opt_name, const char *param_key) {
     const AVDictionaryEntry *e = av_dict_get(d, opt_name, NULL, 0);
     return e != NULL && kf_param_has_key(e->value, param_key);
@@ -148,6 +187,7 @@ static int32_t kf_init_state(struct kf_state **out, const void *extras, const AV
     }
     st->mode = spec->mode;
     st->interval_us = spec->interval_us;
+    st->skip_verify = kf_is_intra_only(codec);
     if (spec->mode == PION_FFMPEG_KF_AT && spec->n_times > 0) {
         st->times_us = malloc((size_t)spec->n_times * sizeof(*st->times_us));
         if (st->times_us == NULL) {
@@ -163,7 +203,7 @@ static int32_t kf_init_state(struct kf_state **out, const void *extras, const AV
 
 // Enables forced-idr=1 where the encoder supports it so forced frames land on random-access/IDR boundaries
 // (matching `ffmpeg -forced-idr 1`), without overriding caller-supplied options.
-static int32_t kf_prepare_encoder(const AVCodec *codec, const char *options, AVDictionary **more) {
+static int32_t kf_prepare_encoder(struct kf_state *kf, const AVCodec *codec, const char *options, AVDictionary **more) {
     if (codec == NULL || kf_is_intra_only(codec)) {
         return 0;
     }
@@ -173,6 +213,9 @@ static int32_t kf_prepare_encoder(const AVCodec *codec, const char *options, AVD
         if (pst != 0) {
             return pst;
         }
+    }
+    if (kf != NULL && (kf_dict_disables_idr(user) || kf_dict_disables_idr(*more))) {
+        kf->skip_verify = 1;
     }
     int32_t st = 0;
     int user_idr = av_dict_get(user, "forced-idr", NULL, 0) != NULL ||
@@ -228,6 +271,78 @@ static int kf_should_force(struct kf_state *kf, int64_t pts_us, int src_is_key) 
             kf->next_idx++;
         }
         return forced;
+    }
+    return 0;
+}
+
+static int32_t kf_note_forced(struct kf_state *kf, int64_t pts) {
+    if (kf == NULL || kf->skip_verify || pts == AV_NOPTS_VALUE) {
+        return 0;
+    }
+    if (kf->pending_len == kf->pending_cap) {
+        int64_t next_cap = kf->pending_cap == 0 ? 16 : kf->pending_cap * 2;
+        int64_t *grown = realloc(kf->pending_pts, (size_t)next_cap * sizeof(*grown));
+        if (grown == NULL) {
+            return PION_FFMPEG_E_NOMEM;
+        }
+        kf->pending_pts = grown;
+        kf->pending_cap = next_cap;
+    }
+    kf->pending_pts[kf->pending_len++] = pts;
+    return 0;
+}
+
+static int32_t kf_mark_frame(struct kf_state *kf, AVFrame *frame, int64_t pts, int64_t pts_us, int src_key, int verify) {
+    if (!kf_should_force(kf, pts_us, src_key)) {
+        frame->pict_type = AV_PICTURE_TYPE_NONE;
+        return 0;
+    }
+    if (verify) {
+        int32_t rc = kf_note_forced(kf, pts);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+#if defined(PION_FFMPEG_TESTING)
+    if (a_load64(&g_kf_ignore_enc) != 0) {
+        frame->pict_type = AV_PICTURE_TYPE_NONE;
+        return 0;
+    }
+#endif
+    frame->pict_type = AV_PICTURE_TYPE_I;
+    return 0;
+}
+
+// Verifies that each frame marked as a forced keyframe actually came out of the encoder with AV_PKT_FLAG_KEY.
+// Catches encoders or library versions that silently ignore AV_PICTURE_TYPE_I instead of guessing by version macros.
+static int32_t kf_check_packet(struct kf_state *kf, const AVCodec *codec, AVRational clock, const AVPacket *pkt) {
+    if (kf == NULL || kf->skip_verify || kf->pending_len == 0 || pkt == NULL) {
+        return 0;
+    }
+    int64_t pts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+    if (pts == AV_NOPTS_VALUE) {
+        return 0;
+    }
+    for (int64_t i = 0; i < kf->pending_len; i++) {
+        if (kf->pending_pts[i] != pts) {
+            continue;
+        }
+        if (i + 1 < kf->pending_len) {
+            memmove(kf->pending_pts + i, kf->pending_pts + i + 1, (size_t)(kf->pending_len - i - 1) * sizeof(*kf->pending_pts));
+        }
+        kf->pending_len--;
+        if ((pkt->flags & AV_PKT_FLAG_KEY) == 0) {
+            int64_t pts_us = av_rescale_q(pts, clock, US);
+            int64_t abs_us = pts_us < 0 ? -pts_us : pts_us;
+            return why_says(PION_FFMPEG_E_BAD_ARG,
+                            "encoder \"%s\" did not honour forced keyframe at %s%lld.%03llds (%lld us)",
+                            codec != NULL ? codec->name : "",
+                            pts_us < 0 ? "-" : "",
+                            (long long)(abs_us / 1000000),
+                            (long long)((abs_us % 1000000) / 1000),
+                            (long long)pts_us);
+        }
+        return 0;
     }
     return 0;
 }

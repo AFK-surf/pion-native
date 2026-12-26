@@ -1835,7 +1835,10 @@ static int32_t tc_encode(tc_lane_t *l, AVFrame *f) {
         int src_key = frame_is_key(f);
         int64_t pts_us = f->pts != AV_NOPTS_VALUE ? av_rescale_q(f->pts, l->e.clock, US) : AV_NOPTS_VALUE;
         f->quality = c->global_quality;
-        f->pict_type = kf_should_force(l->e.kf, pts_us, src_key) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        int32_t kf_st = kf_mark_frame(l->e.kf, f, f->pts, pts_us, src_key, w->measured == NULL);
+        if (kf_st != 0) {
+            return kf_st;
+        }
         if (f->sample_aspect_ratio.num != 0) {
             c->sample_aspect_ratio = f->sample_aspect_ratio;
         }
@@ -1875,6 +1878,13 @@ static int32_t tc_encode(tc_lane_t *l, AVFrame *f) {
             w->pkt->pts = time_of(&l->e, w->pkt->pts);
             w->pkt->dts = time_of(&l->e, w->pkt->dts);
             w->pkt->duration = 0;
+        }
+        if (w->measured == NULL) {
+            int32_t kf_st = kf_check_packet(l->e.kf, c->codec, l->e.clock, w->pkt);
+            if (kf_st != 0) {
+                av_packet_unref(w->pkt);
+                return kf_st;
+            }
         }
         if (w->pkt->duration == 0 && l->type == AVMEDIA_TYPE_VIDEO) {
             w->pkt->duration = l->e.shown; // before 6.1 none says it
@@ -2041,7 +2051,7 @@ static int32_t open_lane(tc_lane_t *l, const AVFrame *f, int bits) {
         or_in_software(c, l->codec, e->in_rate != 0, e->is_sw_said);
     }
     if (st == 0 && l->type == AVMEDIA_TYPE_VIDEO && l->e.kf != NULL) {
-        st = kf_prepare_encoder(l->codec, o->video_options, &more);
+        st = kf_prepare_encoder(l->e.kf, l->codec, o->video_options, &more);
     }
     st = st == 0 ? open_encoder(o->w->fmt->oformat, e, l->codec, "", more) : st;
     av_dict_free(&more);

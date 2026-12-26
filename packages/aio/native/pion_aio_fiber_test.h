@@ -549,28 +549,69 @@ static void test_fiber_sleep(int64_t io) {
   pion_aio_group_exit();
   for (int i = 0; i < 2; i++) IS(j[i].got, PION_AIO_E_CANCELED);
 }
-/* How numbers are rounded is a task's own, and a new one has it from the one that starts it. */
+/* A task that puts the thread's controls back can wait, however many tasks do the same. */
 static void rounds(fjob *j) {
   static const int how[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
-  j->got = fegetround() == FE_UPWARD;
+  j->got = fegetround() == j->a;
   for (int i = 0; i < 8; i++) {
-    int mine = how[(j->a + i) & 3];
-    fesetround(mine);
+    int mine = how[i & 3];
+    IS(fesetround(mine), 0);
+    IS(fegetround(), mine);
+    IS(fesetround((int)j->a), 0);
     IS(pion_aio_check(j->io), 0);
     IS(pion_aio_sleep(j->io, i & 1), 0);
-    j->got &= fegetround() == mine;
+    j->got &= fegetround() == j->a;
   }
+}
+/* On x86-64 fegetround alone sees the x87 control word. The addition uses SSE. */
+static int rounds_up(void) {
+  volatile double one = 1.0, bit = 0x1p-54;
+  volatile double sum = one + bit;
+  return fegetround() == FE_UPWARD && sum > one;
+}
+static void forgets(fjob *j) {
+  j->got = !fesetround(FE_DOWNWARD) && !rounds_up();
+  if (j->a) j->got &= !pion_aio_sleep(j->io, 1) && rounds_up();
+}
+static void after_forgetful(fjob *j) {
+  fjob *first = (fjob *)(uintptr_t)j->a;
+  j->got = first->got && !pion_aio_sleep(j->io, 1) && rounds_up();
 }
 static void test_fiber_rounding(int64_t io) {
   fjob j[4];
-  int was = fegetround();
+  int was = fegetround(), how = g_cores == 1 ? FE_UPWARD : was;
+  IS(fesetround(how), 0);
   IS(pion_aio_group_enter(io), 0);
-  fesetround(FE_UPWARD);
-  for (int i = 0; i < 4; i++) { j[i] = (fjob){.f = rounds, .io = io, .a = i}; fgo(&j[i]); }
-  fesetround(was);
+  for (int i = 0; i < 4; i++) { j[i] = (fjob){.f = rounds, .io = io, .a = how}; fgo(&j[i]); }
   pion_aio_group_exit();
-  IS(fegetround(), was);
+  IS(fegetround(), how);
   for (int i = 0; i < 4; i++) IS(j[i].got, 1);
+  if (g_cores != 1) return;
+  /* One forgets and waits, one forgets and the next task waits, one leaves without a wait at all. */
+  FILE *out = tmpfile();
+  int err = dup(STDERR_FILENO);
+  CHECK(out && err >= 0 && dup2(fileno(out), STDERR_FILENO) >= 0);
+  fjob bad[3], next = {.f = after_forgetful, .io = io, .a = (int64_t)(uintptr_t)&bad[1]};
+  int restored[3];
+  for (int i = 0; i < 3; i++) {
+    IS(pion_aio_group_enter(io), 0);
+    bad[i] = (fjob){.f = forgets, .io = io, .a = i == 0};
+    fgo(&bad[i]);
+    if (i == 1) fgo(&next);
+    pion_aio_group_exit();
+    restored[i] = rounds_up();
+  }
+  fflush(stderr);
+  IS(dup2(err, STDERR_FILENO), STDERR_FILENO);
+  close(err);
+  IS(fesetround(was), 0);
+  IS(next.got, 1);
+  for (int i = 0; i < 3; i++) { IS(bad[i].got, 1); IS(restored[i], 1); }
+  char line[256];
+  rewind(out);
+  CHECK(fgets(line, sizeof line, out) && strstr(line, "a task changed the floating-point controls"));
+  CHECK(!fgets(line, sizeof line, out)); /* said once, corrected three times */
+  fclose(out);
 }
 /* More operations at once than the ring takes, each with its limit: none may lose that. */
 static void limited(fjob *j) {

@@ -1,0 +1,102 @@
+# Not for main: the Chinese README of packages/ffmpeg from nothing on macOS and Windows, and the C tests on a real arm64.
+name: try-clean
+on:
+  push:
+    branches: [try/clean-systems]
+permissions:
+  contents: read
+jobs:
+  film:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: |
+          set -eu
+          mkdir ff && curl -sfSL --retry 3 https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz | tar xJ -C ff --strip-components=1
+          ff/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1920x1080:r=30:d=8 -f lavfi -i mandelbrot=s=1920x1080:r=30 -f lavfi -i sine=f=440:d=8:r=48000 -filter_complex "[0:v][1:v]blend=all_mode=average,format=yuv420p[v]" -map "[v]" -map 2:a -t 8 -c:v libx264 -preset veryfast -crf 16 -c:a aac -ac 2 in.mov
+          ls -l in.mov
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: film, path: in.mov, retention-days: 1 }
+
+  macos:
+    needs: film
+    runs-on: macos-15
+    timeout-minutes: 3
+    steps: &walk
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: film, path: film }
+      - uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        with:
+          mode: fetch
+          pion-rev: b0c6c09c006da5fcb7d11fd93f533542337ca038
+          self-test: version
+          toolchain-sha256: |
+            darwin-arm64 f1e916b5ac6656c0dc75f18ca600de323d59a590124af22bd4808e526a22fba6
+            windows-x86_64 74dd4df707015b30561a0695b6a04fd044dd19728813bf2b93097823d3c249ae
+      - name: walk
+        shell: bash
+        run: |
+          set -eu
+          [ "$RUNNER_OS" != Windows ] || export PATH="/c/msys64/ucrt64/bin:/c/msys64/mingw64/bin:$PATH"
+          mkdir bin; [ -z "${PIONC:-}" ] || { P=$PIONC; [ "$RUNNER_OS" != Windows ] || P=$(cygpath -u "$P"); printf '#!/bin/sh\nexec "%s" "$@"\n' "$P" >bin/pionc; chmod +x bin/pionc; export PATH="$PWD/bin:$PATH"; }
+          python3 -I try/blocks.py packages/ffmpeg/README.zh.md blocks || python -I try/blocks.py packages/ffmpeg/README.zh.md blocks
+          bash try/walk.sh "$PWD" "$PWD/blocks" "$PWD/film/in.mov" "$PWD/o"
+          node try/play.mjs o/out.mp4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: "out-${{ runner.os }}", path: o/out.mp4, retention-days: 1 }
+  windows:
+    needs: film
+    runs-on: windows-latest
+    timeout-minutes: 3
+    steps: *walk
+
+  arm64-c:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
+      - run: |
+          set -u
+          sh packages/ffmpeg/bundled/fetch.sh linux-arm64 full ff
+          sh try/ctests.sh "$PWD/ff"
+
+  arm64-walk:
+    needs: film
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: film, path: film }
+      - run: |
+          set -eu
+          git clone -q https://github.com/AFK-surf/pion ../pion-src
+          (cd ../pion-src && git checkout -q b0c6c09c006da5fcb7d11fd93f533542337ca038 && time sh scripts/install.sh >install.log 2>&1 || { tail -40 install.log; exit 1; })
+          export PATH="$HOME/.pion/bin:$PATH"
+          python3 -I try/blocks.py packages/ffmpeg/README.zh.md blocks
+          bash try/walk.sh "$PWD" "$PWD/blocks" "$PWD/film/in.mov" "$PWD/o"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: out-arm64, path: o/out.mp4, retention-days: 1 }
+
+  look:
+    needs: [macos, windows, arm64-walk]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - run: |
+          mkdir ff && curl -sfSL --retry 3 https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz | tar xJ -C ff --strip-components=1
+          for f in out-*/out.mp4; do
+            echo "== $f $(wc -c <$f) bytes, the film $(wc -c <film/in.mov)"
+            ff/bin/ffprobe -v error -show_entries stream=codec_name,profile,width,height,nb_frames,duration -of csv $f
+            ff/bin/ffmpeg -v error -xerror -i $f -f null - && echo decodes
+            ff/bin/ffmpeg -v info -i $f -i film/in.mov -lavfi "[0:v][1:v]libvmaf=n_threads=4" -f null - 2>&1 | grep "VMAF score"
+          done

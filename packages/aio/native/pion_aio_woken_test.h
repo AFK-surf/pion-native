@@ -156,7 +156,7 @@ static void meets_woken(fjob *j) {
 static void test_woken_many(int64_t io) {
   static fjob j[MANY_WOKEN];
   meet(&(fjob){.io = io});
-  for (int round = 0; round < 5; round++) {
+  for (int round = 0; round < TIMES(5, 2); round++) {
     _Atomic int n = 0;
     chan *c = CHAN(1);
     atomic_store(&g_naps.held, 0);
@@ -185,7 +185,7 @@ static void has_a_core(fjob *j) {
 static void test_woken_here(int64_t io, int32_t many) {
   static fjob j[MANY_WOKEN], k[8];
   meet(&(fjob){.io = io});
-  for (int round = 0; round < 5; round++) {
+  for (int round = 0; round < TIMES(5, 2); round++) {
     _Atomic int n = 0;
     chan *back = CHAN(1);
     g_naps.hold[0] = CHAN(1);

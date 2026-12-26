@@ -744,9 +744,9 @@ static int s_all_at_once(int64_t io, int64_t l, int kind, unsigned seed, int end
   return whole;
 }
 static void test_send_many(int64_t io, int64_t l, int kind) {
-  int red = 0;
-  for (unsigned seed = 1; seed <= 4; seed++) CHECK(s_all_at_once(io, l, kind, seed, 0, (int)seed % 2));
-  for (unsigned seed = 1; seed <= 4; seed++) CHECK(s_all_at_once(io, l, kind, seed, 1 + (int)seed % 2, 0));
+  int red = TIMES(0, 1);
+  for (unsigned seed = 1; seed <= TIMES(4, 2); seed++) CHECK(s_all_at_once(io, l, kind, seed, 0, (int)seed % 2));
+  for (unsigned seed = 1; seed <= TIMES(4, 2); seed++) CHECK(s_all_at_once(io, l, kind, seed, 1 + (int)seed % 2, 0));
   pion_aio_test_send_breaks(1);
   for (unsigned seed = 1; seed <= 40 && !red; seed++) red = !s_all_at_once(io, l, kind, seed, 0, 1);
   pion_aio_test_send_breaks(0);

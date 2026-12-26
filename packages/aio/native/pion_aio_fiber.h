@@ -457,10 +457,16 @@ static __attribute__((noinline)) void own_stack(void **low, size_t *n) {
   *n = pthread_get_stacksize_np(pthread_self());
   *low = (char *)pthread_get_stackaddr_np(pthread_self()) - *n;
 #else
-  pthread_attr_t a;
-  pthread_getattr_np(pthread_self(), &a);
-  pthread_attr_getstack(&a, low, n);
-  pthread_attr_destroy(&a);
+  static _Thread_local void *at;
+  static _Thread_local size_t room;
+  if (!room) { /* glibc reads all of `/proc/self/maps` for the first thread: with 600 stacks that took 1.5 ms for each switch */
+    pthread_attr_t a;
+    pthread_getattr_np(pthread_self(), &a);
+    pthread_attr_getstack(&a, &at, &room);
+    pthread_attr_destroy(&a);
+  }
+  *low = at;
+  *n = room;
 #endif
 }
 #else

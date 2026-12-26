@@ -43,7 +43,16 @@
 #ifdef __APPLE__
 #include "pion_aio_mac.h"
 #endif
+#include "pion_aio_sanitize.h"
 
+/* So many rounds, or so few with a sanitizer. The plain build has to meet a rare moment, so its rounds are many. A sanitizer tells of
+ * what two threads share, or of memory that is gone, whenever a round comes by there at all, and takes several times as long for it.
+ * `test_close_in_use` is there for the sanitizers, so it has all of its rounds with them too. */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define TIMES(all, some) (some)
+#else
+#define TIMES(all, some) (all)
+#endif
 static const char *g_name = "";
 static int32_t g_cores = 1; /* of `PION_AIO_FIBERS` */
 /* Collect only the warning under test. Sanitizers and other threads still have stderr. */
@@ -2406,7 +2415,7 @@ static void *close_at(void *p) {
 static void test_standing_closed(int64_t io, int64_t l) {
   int64_t b = pion_aio_batch_open(io, 2, 16);
   CHECK(buf_of(b) > 0 && buf_of(b) > 0);
-  for (int i = 0; i < 600; i++) {
+  for (int i = 0; i < TIMES(600, 180); i++) { /* each time that lies between them ten times, or three */
     int raw, sleeps = i & 1;
     closing_at a = {io, pair(io, l, &raw), i % 60};
     pthread_t t;
@@ -3101,11 +3110,14 @@ static void then_taken(void) {
 }
 static void then_canceled(void) { pion_aio_batch_cancel(g_ready_batch, g_ready_op); }
 static void then_closed(void) { pion_aio_close(g_ready_io, g_ready_conn); }
-/* A batch learns from the first answer of the kernel that it reads far ahead. */
+/* A batch learns from the first answer of the kernel that it reads far ahead. Nobody asks the kernel for what is over already, as a
+ * short timer may be. */
 static int64_t far_batch(int64_t io, int ops) {
-  int64_t b = pion_aio_batch_open(io, ops, 16);
-  CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 1, 0) > 0);
-  IS(one(b).res, 0);
+  int64_t b = pion_aio_batch_open(io, ops, 16), o = pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 60000, 0);
+  pion_aio_done d;
+  IS(pion_aio_batch_wait(b, &d, 1, 1), 0);
+  pion_aio_batch_cancel(b, o);
+  IS(one(b).res, PION_AIO_E_CANCELED);
   return b;
 }
 /* The ring says that there is something, but by then another reader has it, or nobody wants it any more. */

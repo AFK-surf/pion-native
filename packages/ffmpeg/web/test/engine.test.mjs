@@ -3968,6 +3968,43 @@ test('what lies behind is the picture under a Gaussian, in a size that covers al
   assert.ok(off.reduce((sum, v) => sum + v, 0) / off.length < 1.5 && off.reduce((most, v) => Math.max(most, v)) < 10, `${off.reduce((sum, v) => sum + v, 0) / off.length}, ${off.reduce((most, v) => Math.max(most, v))}`);
 });
 
+test('one colour is as dark behind the picture on the screen as in an export, also one beyond what a screen can show', async () => {
+  // Y, U and V, by BT.709. The last three are the red, green and blue of BT.601, as of a file that says the wrong matrix.
+  const colours = [[63, 102, 240], [173, 42, 26], [32, 240, 118], [235, 128, 128], [126, 128, 128], [81, 90, 240], [145, 54, 34], [41, 240, 110]];
+  await Promise.all(colours.map(async ([y, u, v], i) => {
+    await ffmpeg('-f', 'lavfi', '-i', `color=c=black:s=640x360:r=25:d=0.4,format=yuv420p,lutyuv=y=${y}:u=${u}:v=${v},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv`, '-c:v', 'ffv1', join(dir, `one-${i}.mkv`));
+  }));
+  for (const i of colours.keys()) await exported(`one-${i}.mkv`, `one-${i}.mp4`, {});
+  const inRgb = ([y, u, v]) => {
+    const [light, b, r] = [(y - 16) / 219, (1.8556 * (u - 128)) / 224, (1.5748 * (v - 128)) / 224];
+    return [light + r, light - (0.2126 * r + 0.0722 * b) / 0.7152, light + b].map((x) => 255 * Math.min(1, Math.max(0, x)));
+  };
+  const seen = await runWithCard(async (names) => {
+    const engines = ['card', 'ffmpeg'].map((draw) => faulty({ draw }));
+    const beside = async (picture) => [...new Uint8Array(await pixels(picture).arrayBuffer()).subarray((60 * 180 + 90) * 4, (60 * 180 + 90) * 4 + 3)];
+    const edit = { canvas: { width: 180, height: 320, fps: 25 }, parts: [{ file: 1, startUs: 0, endUs: 0.32e6, fit: 'blur' }] };
+    const all = [];
+    for (const name of names) {
+      const reels = [];
+      for (const engine of engines) reels.push(engine.join({ 1: await engine.open(await bytes(name)) }));
+      const drawn = [];
+      for (const reel of reels) drawn.push(await beside(await reel.frame(0.16e6, { edit })));
+      const { file } = await reels[0].export(edit, { videoBitRate: 8e6 });
+      all.push([...drawn, await beside(await (await engines[0].open(file)).frame(0.16e6))]);
+    }
+    const { drawn } = await engines[0].counts('screen');
+    engines.forEach((engine) => engine.close());
+    return { all, drawn };
+  }, colours.map((_, i) => `one-${i}.mp4`));
+  assert.ok(seen.drawn > 0); // or both ways were FFmpeg's
+  for (const [i, ways] of seen.all.entries()) {
+    const wanted = inRgb(colours[i]).map((x) => x * 0.8);
+    // The files are H.264, of 8 bits: each may be a step off, which is two of red or blue.
+    for (const [n, rgb] of ways.entries()) assert.ok(rgb.every((x, c) => Math.abs(x - wanted[c]) <= (n < 2 ? 3 : 4)), `${colours[i]}: ${JSON.stringify(ways)} for ${wanted.map(Math.round)}`);
+    assert.ok(ways[0].every((x, c) => Math.abs(x - ways[1][c]) <= 2), `${colours[i]}: ${JSON.stringify(ways)}`);
+  }
+});
+
 test('one colour stays the same one in joined files, whichever matrix each of them has', async () => {
   const colour = [200, 60, 40]; // which is another one when BT.601 is taken for BT.709, by up to 20
   for (const [name, size, matrix] of [['small', '640x360', 'smpte170m'], ['big', '1280x720', 'bt709']]) {

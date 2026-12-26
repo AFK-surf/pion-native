@@ -26,7 +26,12 @@ these, nor these about it.
   `latency-10k` and `latency-1m` with 1024. `pion-aio` takes no part in those with TLS, a database, compression,
   WebSocket, HTTP/2 or 3, large answers (`8gbit`) or a million connections.
 - Four CPUs do not hold the rate of `latency-1m`. "Rate held" says how much of it an entry answered.
-- `benchmark.sh` sets the kernel up and restarts Docker before each run. Here that happens once, at the start.
+- HttpArena runs a test three times in a row (`RUNS`), rests 30 s before each test (`COOLDOWN_TEST`) and keeps the best
+  run. Here a test runs once, after 3 s, and comes again in each of the five rounds, every time with the entries in
+  another order: what the machine does meanwhile meets all of them. `table.py` takes the median.
+- `benchmark.sh` sets the kernel up and restarts Docker before each run. Here that happens once, at the start. At the end
+  the MTU of the loopback is put back, as HttpArena does; what it leaves (the CPU governor, the limits for sockets) lasts
+  until the machine starts again.
 - The load generator of the first three profiles, and the entry `httparena-io_uring`, need a kernel that lends buffers to
   the ring (`IORING_REGISTER_PBUF_RING`). The one of GitHub's `ubuntu-22.04` refuses that, `ubuntu-24.04` does not.
 
@@ -39,7 +44,8 @@ python3 compare.py compare.log
 
 This builds the server once with each copy of `packages/aio` and lets them take turns, with HttpArena's requests,
 connections and CPUs of `split`, but without its scripts around each run: a measurement takes 5 s, not 15. The server runs
-outside of the container that built it, so the machine's C library must be no older than that of Ubuntu 24.04.
+outside of the container that built it, so the machine's C library must be no older than that of Ubuntu 24.04. All copies
+are built by the compiler that `pion-aio/Dockerfile` names: when `aio` needs a newer one, raise `PION_REV` there.
 `WHERE="new"` adds where the time goes in that copy, by function and by line of the source. `OTHERS="velvet tokio"` lets
 other entries take turns with them, and `PROFILES="async async-8192"` has the second one with 8192 connections: what
 helps at one number may cost at another.

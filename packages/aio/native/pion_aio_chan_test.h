@@ -511,15 +511,14 @@ static void test_chan_passed_on(int64_t io) {
 }
 /* One whose time is over, on the thread of one that is told already and did not run yet: a value lies there for that one to
  * pass on, and the channel is full, so somebody waits to send. Who is here first takes it, and lets that one in at once. */
-static struct { chan *c; _Atomic int sent; pthread_t by; } g_in_time;
+static struct { chan *c; _Atomic int sent, done; pthread_t by; } g_in_time;
 static void *three_come(void *p) {
   for (int i = 0; i < 3; i++) { IS(__wrap_pion_chan_send(g_in_time.c, 7 + i), 1); g_in_time.sent++; }
   return p;
 }
 static void in_time(int32_t at) {
-  static _Atomic int done;
   if (at == 1) g_waits++;
-  if (at != 3 || atomic_exchange(&done, 1)) return;
+  if (at != 3 || atomic_exchange(&g_in_time.done, 1)) return;
   CHECK(!pthread_create(&g_in_time.by, NULL, three_come, NULL));
   until_waits(4);
 }
@@ -531,7 +530,7 @@ static void a_moment(fjob *j) {
 }
 static void test_chan_in_time(int64_t io) {
   g_in_time.c = CHAN(1);
-  g_in_time.sent = g_waits = 0;
+  g_in_time.sent = g_in_time.done = g_waits = 0;
   fjob j[3] = {{.f = once, .io = io, .in = g_in_time.c}, {.f = once, .io = io, .in = g_in_time.c}, {.f = a_moment, .io = io, .in = g_in_time.c}};
   pion_aio_test_gap(in_time);
   IS(pion_aio_group_enter(io), 0);
@@ -573,12 +572,12 @@ static void in_time_from_thread(void) {
 }
 /* The time is over, and before the channel is asked the value comes all the same. */
 static void just_then(int32_t at) {
-  static _Atomic int done;
-  if (at == 9 && !atomic_exchange(&done, 1)) in_time_from_thread();
+  if (at == 9 && !atomic_exchange(&g_in_time.done, 1)) in_time_from_thread();
 }
 static void in_the_end(fjob *j) { int64_t v; IS(__wrap_pion_chan_recv_timeout(j->in, 1, &v), 1); j->got = v; }
 static void test_chan_just_then(int64_t io) {
   g_in_time.c = CHAN(1);
+  g_in_time.done = 0;
   fjob j = {.f = in_the_end, .io = io, .in = g_in_time.c};
   pion_aio_test_gap(just_then);
   IS(pion_aio_group_enter(io), 0);

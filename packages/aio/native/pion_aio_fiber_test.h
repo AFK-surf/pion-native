@@ -334,8 +334,17 @@ static void waits_batch(fjob *j) {
 }
 static void says(fjob *j) {
   IS(pion_aio_sleep(j->io, 1), 0);
-  j->got = now_us();
   CHECK(put((int)j->a, "hello", 5) == 5);
+}
+/* `got` is when that had come, however late loopback is: something for a task was sent behind it, and is there. */
+static void says_and_sees(fjob *j) {
+  const int64_t *to = (const int64_t *)(uintptr_t)j->a; /* two raw ends, and the connection of the second one */
+  fjob k = {.io = j->io, .a = to[0]};
+  char p[4];
+  says(&k);
+  CHECK(put((int)to[1], "x", 1) == 1);
+  IS(pion_aio_recv(j->io, to[2], p, 4, 20000), 1);
+  j->got = now_us();
 }
 static void test_fiber_batches(int64_t io) {
   int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
@@ -347,18 +356,18 @@ static void test_fiber_batches(int64_t io) {
   for (int i = 9; i >= 0; i--) CHECK(put(raw[i], "hello", 5) == 5);
   pion_aio_group_exit();
   /* Told at once, not some 20 ms later: the best of many, since a machine may be busy. */
-  int64_t b = pion_aio_batch_open(io, 2, 64), best = INT64_MAX;
+  int64_t b = pion_aio_batch_open(io, 2, 64), best = INT64_MAX, to[3] = {raw[0], raw[1], j[1].a};
   pion_aio_done d;
   for (int i = 0; i < 50; i++) {
-    fjob k = {.f = says, .io = io, .a = raw[0]};
+    fjob k = {.f = says_and_sees, .io = io, .a = (int64_t)(uintptr_t)to};
     CHECK(pion_aio_batch_submit(b, PION_AIO_RECV, j[0].a, buf_of(b), 0, -1, 0, 0) > 0);
     IS(pion_aio_group_enter(io), 0);
     fgo(&k);
     IS(pion_aio_batch_wait(b, &d, 1, 20000), 1);
-    int64_t took = now_us() - k.got;
-    if (took < best) best = took;
+    int64_t told = now_us();
     pion_aio_batch_free(b, d.buf);
     pion_aio_group_exit();
+    if (told - k.got < best) best = told - k.got;
   }
   CHECK(best < 5000);
   pion_aio_batch_close(b);
@@ -1075,7 +1084,7 @@ static void *brings_there(void *p) {
   while (!atomic_load(&g_look.go)) {}
   if (j->in) IS(__wrap_pion_chan_send(j->in, 1), 1);
   for (int i = 0; raw && i < g_look.all; i++) CHECK(put(raw[i], "x", 1) == 1);
-  for (int i = 0; raw && i < g_look.all; i++) is_through(raw[i]);
+  if (raw) are_through(raw, g_look.all);
   atomic_store(&g_look.there, 1);
   return NULL;
 }
@@ -1161,7 +1170,7 @@ static void test_fiber_quiet(int64_t io, int old) {
     IS(pion_aio_sleep(io, 1), 0);
     sleeps += pion_aio_test_asks(&shown);
   }
-  CHECK(sleeps > 0 && sleeps <= 10); /* in the kernel, and does not go round */
+  if (sleeps < 1 || sleeps > 10) { fprintf(stderr, "a sleep of 1 ms asked %d times\n", sleeps); CHECK(0); } /* in the kernel, and does not go round */
   pion_aio_group_exit();
   CHECK(switches >= 100000);
   if (shown ? asks > 10 : asks < switches / 64) { fprintf(stderr, "asked %d times in %d switches\n", asks, switches); CHECK(0); }
@@ -2554,7 +2563,7 @@ static void test_fiber_door_busy(int64_t io) {
   static fjob j[HOT + 1];
   int raw[NEW];
   int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
-  for (int i = 0; i < NEW; i++) raw[i] = raw_to(pion_aio_port(io, l));
+  crowd_at(pion_aio_port(io, l), raw, NEW);
   atomic_store(&g_eaten, 0);
   g_row = g_longest = 0;
   pion_aio_test_turns(1 << 30, 0); /* with crews see `test_fiber_doors` */

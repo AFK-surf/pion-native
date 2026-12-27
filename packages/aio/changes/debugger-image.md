@@ -1,2 +1,0 @@
-| When a C program loaded a Pion shared library, `aio-tasks` could miss all the waits. A complete stack could also end in `...` after `main` | GDB and LLDB look for the code in the file with the task table and stop at the call to the program's `main` | Load the [updated script](#from-gdb-or-lldb) |
-| C 程序加载 Pion 动态库时，`aio-tasks` 可能找不到任务的等待位置。读完的栈也可能在 `main` 后面多一行 `...` | GDB 和 LLDB 从带任务表的文件里找代码，读到调用 `main` 的地方就停 | 加载[新脚本](#在-gdb-或-lldb-里看) |

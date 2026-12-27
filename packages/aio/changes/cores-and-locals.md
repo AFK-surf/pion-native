@@ -1,2 +1,0 @@
-| `Fibers` used one core by default and tasks on one core shared Pion's `#thread_local` values | It uses all available cores by default on Linux and macOS. Each task keeps its own values even on one core and inside `io.blocking` | Pass `cores=1` to stay on the thread that opened the group. To share a value, pass it to the tasks explicitly |
-| `Fibers` 默认只用一个核，单核上各个任务共用 Pion 的 `#thread_local` 值 | Linux 和 macOS 上默认用所有可用的核。每个任务都有自己的值，在单核上和 `io.blocking` 里也一样 | 要留在打开组的线程上，写 `cores=1`。要共享一个值，就把它传给各个任务 |

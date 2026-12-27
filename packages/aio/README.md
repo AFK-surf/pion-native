@@ -485,7 +485,7 @@ change or go. What to know before you try it:
   with one of them (GCC's `-fsanitize=address` or `thread`), and nothing is known of other such tools.
 - **The linker needs the flags in this package's `pion.toml`** (`--wrap`, on macOS `-interposable`): they lead Pion's own waits to
   this library. `pionc` gives them by itself. If something else links your program, `cc` or Xcode for instance, give it all that
-  stand there for your processor. With none of them `open` answers `Unsupported`, and with only some as well (after 0.13.1; before,
+  stand there for your processor. With none of them `open` answers `Unsupported`, and with only some as well (since 0.14.0; before,
   such a program could hang). `open` cannot see all of it. Never leave out only some of those for the `Channel` (`pion_chan_...`):
   it would not work without `Fibers` either. And without the one for `pion_sleep_ms`, a task that calls Pion's `sleep_ms` puts its
   whole thread to sleep. Three kinds of programs get `Unsupported` although `pionc` links them. For Windows with MSVC, since that
@@ -498,7 +498,7 @@ change or go. What to know before you try it:
 - **Not with a shadow stack**: some processors can keep a second list of where a program's calls return to, and end the program where
   the two differ. No task could have a stack of its own then, so `open` answers `Unsupported` in a program that has this turned on.
   Windows does that for a program when it is told to, and calls it "hardware-enforced stack protection". On Linux the C library or the
-  program itself does (after 0.13.1; before, the first task ended such a program).
+  program itself does (since 0.14.0; before, the first task ended such a program).
 
 ### `Fibers` on Windows
 
@@ -647,7 +647,7 @@ talk. Then some of those tasks go on at the other core, once a round over all of
 the other, twice in a row; measuring that takes some 40 ms, up to 0.2 s with thousands of clients, and the numbers here are from after that.
 Where a few tasks compute a lot, let them start new tasks for that: those go to whoever has time at once.
 
-Small tasks that never wait, all of one `io.all` in a group that is open already, µs for the whole call (after 0.13.1; medians of GitHub's machines,
+Small tasks that never wait, all of one `io.all` in a group that is open already, µs for the whole call (since 0.14.0; medians of GitHub's machines,
 with AMD and Intel processors and with Linux 6.8 and 7.0: six of them for one core, 16 for the others):
 
 | Tasks | Each computes | One core | `cores=2` | `cores=4` |
@@ -672,7 +672,7 @@ A group of its own around such a call adds 0.5 to 2 µs (up to 0.11.0 26 to 96 �
 So more cores are worth it for several tasks of some 10 µs or more at a time, for many of 5 µs, or with many connections. What takes less than
 about 5 µs is better not split up: with several cores each task costs some 0.5 µs more than with one, and to wake a thread that is to help takes 5 to 12 µs, longer than such a task itself.
 
-Where tasks last some 5 to 20 µs, a thread that is through with one stays awake for up to 10 µs for the next (after 0.13.1), but not on macOS, where that brought less than it cost.
+Where tasks last some 5 to 20 µs, a thread that is through with one stays awake for up to 10 µs for the next (since 0.14.0), but not on macOS, where that brought less than it cost.
 It takes processor time: calls as in the table, one behind the other without a pause, take 21 to 24% more of it in the same time with two cores than in 0.13.1, and 32 to 40% more with four.
 In a server on four cores that is half idle a request takes as much as before, to within 3% (10,000 and 100,000 requests a second, 2 µs of work in each). With an `io.all` of four
 tasks of 5 µs in each request half of the answers come 3 to 18% sooner, and the slowest 1% 10 to 31%. With 10,000 of these a second each takes 9% less to 4% more processor time, but 9 to 11%
@@ -879,7 +879,7 @@ because it serves standing receives for the least processor time.
 
 ### `PION_AIO_TASKS`
 
-Whoever runs a program can say what its tasks are to be, with this environment variable (after 0.13.1). It is there to try
+Whoever runs a program can say what its tasks are to be, with this environment variable (since 0.14.0). It is there to try
 [`Fibers`](#fibers-an-experiment), and to get away from them at once when something goes wrong, without a change to the program:
 
 ```sh
@@ -1012,6 +1012,35 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.14.0 | With `Fibers`, when several tasks of one thread waited to `send` on a full `Channel` and that thread then computed for long, only one of their values came through, and whoever wanted the next one had to wait until that thread was free | All of them can be taken at once | Nothing |
+| 0.14.0 | When several threads `send` on a `Channel` with room for only one or two values, whoever took from it and found it empty slept until one of them had been woken and had its turn | It takes the next value at once, which is 2 to 5 times as fast | Nothing |
+| 0.14.0 | `Fibers` used one core by default and tasks on one core shared Pion's `#thread_local` values | It uses all available cores by default on Linux and macOS. Each task keeps its own values even on one core and inside `io.blocking` | Pass `cores=1` to stay on the thread that opened the group. To share a value, pass it to the tasks explicitly |
+| 0.14.0 | When a C program loaded a Pion shared library, `aio-tasks` could miss all the waits. A complete stack could also end in `...` after `main` | GDB and LLDB look for the code in the file with the task table and stop at the call to the program's `main` | Load the [updated script](#from-gdb-or-lldb) |
+| 0.14.0 | A debugger could show a thread's stack but miss tasks waiting on other stacks | [`aio-tasks`](#from-gdb-or-lldb) in GDB or LLDB lists them in a stopped program or a core file | Nothing |
+| 0.14.0 | Each call to `io.take` or `io.put` told the runtime separately that a cancel could end the wait | One call checks for a cancel and passes the value through the channel | Use Pion 0.2.1 or later. The calls in your program stay the same |
+| 0.14.0 | With `cores=`, a few small tasks gained little from more cores, and often took longer than with one: whoever was through with one went to sleep, and to be called again takes as long as such a task. Two tasks of 5 µs in one `io.all` took 13 to 24 µs with two cores and 11 with one | Where tasks last some 5 to 20 µs, a thread stays awake for up to 10 µs for the next one, but not on macOS. On Linux with two cores two of 5 µs take 11 µs, 16 of 5 µs 61 where it was 98, 16 of 12 µs 118 where it was 159; one core is as fast as before. With four cores 2 or 4 tasks of 5 µs take 4 to 29% longer than before on Intel's processors, and less on AMD's. While such tasks run, Linux takes some 20% more processor time with two cores and a third more with four, macOS up to 7%. Tasks of 2 µs or less still take longer with several cores than with one | Nothing. Do not split up what takes less than about 5 µs |
+| 0.14.0 | In the child of a `fork`, whoever left a group from before it could stay there for ever, with a whole core, if another thread of the parent had just woken a task of that group and was not done with that | It leaves | Nothing |
+| 0.14.0 | With `Fibers` on one core, busy tasks went on in groups of 64 as soon as 112 of them could go on. With io_uring a receive first waited in the kernel, even if there was something already | Groups begin only where 700 others have a turn before a task has its next one. With fewer, all take turns in order, a receive takes at once what is there, and the kernel is asked once for a round of all instead of every 32 turns. An HTTP server on one core answers 5% more requests a second with 128 connections, and the slowest 1% take 44% less time. The middle one takes longer, since now all wait equally long. From 1000 connections on it is as before | Nothing |
+| 0.14.0 | In gVisor, which some services run containers in, closing a `Listener` did not wake whoever waited in `accept` there: they waited for ever | They get `Closed` at once, as on Linux | Nothing |
+| 0.14.0 | With `io.take` or `io.put` inlined, task reports could show `aio::Io::chan_recv` or `aio::Io::chan_send` | Both the program and the debugger show `aio::Io::take` or `aio::Io::put` | Rebuild and load the [updated script](#from-gdb-or-lldb) |
+| 0.14.0 | A Pion shared library on Linux could show only addresses in task reports even when the library had names | Both `io.tasks()` and the signal report read names from the loaded library | Rebuild the library and keep its `.so` readable |
+| 0.14.0 | On Linux with another processor than x86-64 or arm64, such as RISC-V, no program with this package could be linked: `undefined symbol: __wrap_pion_chan_new` | It links and runs. `Fibers` answers `Unsupported` there | Nothing |
+| 0.14.0 | On macOS, whenever a thread only wanted to look whether the network had something for it and there was nothing, the system put it to sleep for some 14 µs. With `Fibers` that happened every few dozen switches between tasks, with a `Batch` behind nearly every message | It looks without sleeping, and tasks that only talk to each other do not look at all. A value between two tasks takes a tenth of the time, starting a task too, and a `Batch` that answers 50 connections less than half | Nothing |
+| 0.14.0 | Every `Mutex` unlock paid for an atomic check even when no task had ever waited for a lock | On Linux and Windows, unlocks stay on the cheap path until the first task waits for a `Mutex`; after that, the wake-up path is enabled | Nothing |
+| 0.14.0 | With `Fibers`, waiting for a `Mutex` that a thread took before the first such `Io` opened could stop every task on the waiting thread | The other tasks go on | Use Pion 0.2.1 or later for `Fibers` |
+| 0.14.0 | When nobody read the program's stderr any more, a warning of `Fibers` (a task that holds up its thread, or changed the rounding mode) could end the program with `SIGPIPE`. Where `Fibers` had to end it, it ended with that as well and left no core | A warning ends no program, and one that has to end ends with `SIGABRT`, or with `SIGSEGV` (on macOS `SIGBUS`) where a stack is used up | Nothing |
+| 0.14.0 | `pionc run --profile` showed of a task only the function that it was in just then, not who had called it, and did not name the functions that allocated memory in tasks | With a Pion newer than 0.2.0 it shows as much of a task as of a thread ([more](#tasks-in-a-profiler)) | Nothing |
+| 0.14.0 | On Linux a program for which the processor keeps a shadow stack crashed with the first task of `Fibers` | `Fibers` answers `Unsupported`, `why_not()` says why, and with `PION_AIO_TASKS=fibers` `Auto` takes threads | Nothing |
+| 0.14.0 | Two different closures could both appear as `a closure` in a task report | When the compiler shares code between closures, the report includes the first eight digits of the symbol's hash, as in `a closure hbfab23bf` | Nothing |
+| 0.14.0 | A program that something else than `pionc` linked, with only some of the `--wrap` flags of this package, could open `Fibers` and then hang | `Fibers` answers `Unsupported`, `why_not()` says why, and with `PION_AIO_TASKS=fibers` `Auto` takes threads | Give the linker [all of these flags](#fibers-an-experiment) or none |
+| 0.14.0 | On Linux `Fibers` closed the guard below each stack with a call of its own (`mprotect`), and a stack took up to two memory mappings | From Linux 6.13 on, one call closes those of up to 64 stacks (`MADV_GUARD_INSTALL`), which lie in one mapping. To start 10,000 tasks that each sleep 10 ms, and wait for them, takes 11 to 20% less time on one core and 4 to 9% less on four. A guard is still 1 MiB, but only its upper and its lower 32 KiB are closed (64 KiB on arm64). A stack takes 10 MiB of addresses instead of 9 | Nothing, except in two cases. If the program has a library that was compiled without `-fstack-clash-protection`, compile it with that flag: when a stack is used up, a function there whose own variables take more than 32 KiB may get past the upper end, and the program goes on without a message. If a filter for system calls (seccomp) ends the program for each call that it does not know, let `pidfd_open` and `process_madvise` through. One that only refuses them needs no change |
+| 0.14.0 | On Linux arm64 with position-independent code, a complete stack in `io.tasks()` could end with `...` | Looking up a thread-local variable no longer looks like the start of a task. A malformed symbol name cannot shorten the preceding line either | Nothing |
+| 0.14.0 | To try `Fibers` in a program that leaves the choice to `Auto`, or to go back, it had to be changed | The environment variable [`PION_AIO_TASKS`](#pion_aio_tasks) does it: with `fibers` `Auto` takes them where the program can have them, with `threads` it does not. `io.info()` tells what came of it | Nothing. Where the variable is not set, `Auto` takes what it took before |
+| 0.14.0 | A program could not tell where its tasks were waiting | [`io.tasks()`](#what-the-tasks-wait-for) lists them, and on Linux and macOS `io.print_tasks_on` can print the list on a signal | Nothing |
+| 0.14.0 | On a thread working for two or more `Io`s with several cores, tasks that kept waking each other could keep a ready task waiting for ever | The thread gives the tasks in line their turns even when several groups keep sending messages | Nothing |
+| 0.14.0 | On Linux aio tries io_uring before it opens an `Io`. If the program stood still for a second just then, because the machine had far too much to do, that counted as no answer: `Auto` and `Fibers` went on with epoll, and `Uring` could not be opened (`Connection timed out`) | An answer that is there counts, however late the program looks | Nothing |
+| 0.14.0 | On Windows with `Fibers`, when several tasks waited to read from one connection, only one might wake up even when there was enough data for all of them or the peer had closed | All of them get their turn to read | Nothing |
+| 0.14.0 | On x86-64, once C code had enabled a floating-point trap (`feenableexcept`) for a task or its caller, `SIGFPE` could end the program for what another task on the same thread had done with `long double` while that trap was off | A trap comes only for what the task itself did | Nothing |
 | 0.13.1 | When `Io::start`, `Io::concurrent`, `Io::async` or `Io::all` started a task, it put the closure in an array to pass it to C | C borrows the closure directly. Each task saves one array | Build with [Pion 0.2.0](https://github.com/AFK-surf/pion/releases/tag/v0.2.0) or later (`pionc --version` tells). An older one refuses this version and says that a parameter "has non-C-ABI type". The calls stay the same |
 | 0.13.1 | With `cores=`, a task that waited for what another thread sends could keep its own thread busy with waiting, for up to 20 µs at a time, even while tasks lay there that had not begun. So of a few small tasks that `Io::all` started, the other thread did nearly all, one after the other | Its thread begins those tasks instead. With two cores `Io::all` takes 42 µs instead of 59 for 4 tasks of 12 µs, and 25 instead of 30 for 4 of 5 µs | Nothing |
 | 0.13.1 | With `Fibers`, once tasks of more than 62 threads had waited for a `Channel`, a value for one of them could lie there until another thread had stopped computing | It goes to that task at once, however many threads there are or were | Nothing |

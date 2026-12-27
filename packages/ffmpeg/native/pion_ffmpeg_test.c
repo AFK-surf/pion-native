@@ -10600,6 +10600,242 @@ static void test_next_first(void) {
     unlink(path);
     unlink(whole);
 }
+
+// Goes to `at_us` in a film, where picture number `n` is shown. How many packets the decoder of pictures gets for it.
+static int64_t taken_to(int64_t r, int64_t at_us, int n) {
+    int64_t before = SENT(r), info[16];
+    int grey = 0;
+    uint8_t red[4];
+    EQ(pion_ffmpeg_reader_seek(r, at_us), 0);
+    CHECK(picture(r, info, &grey, red));
+    CHECK(llabs(info[1] - at_us) <= 1000);
+    CHECK(near(grey, 20 + n * 4, 8));
+    return SENT(r) - before;
+}
+
+// Goes to every picture of a film at its own time, and holds what comes against the film as it is read from its beginning. Where
+// one edit of an MP4 follows another FFmpeg may give two pictures one time: either will do. No more than `most` packets are read for
+// nothing each time.
+static void check_every(const char *film, int most) {
+    int64_t when[FRAMES], info[16], r = reader(film, 1, 0);
+    int greys[FRAMES], n = 0, grey = 0;
+    uint8_t red[4];
+    CHECK(r > 0);
+    for (; n < FRAMES && picture(r, info, &grey, red); n++) {
+        when[n] = info[1];
+        greys[n] = grey;
+    }
+    for (int i = 0; i < n; i++) {
+        int before = READ(), found = 0;
+        EQ(pion_ffmpeg_reader_seek(r, when[i]), 0);
+        CHECK(READ() - before <= most);
+        CHECK(picture(r, info, &grey, red));
+        EQ(info[1], when[i]);
+        for (int k = 0; k < n; k++) {
+            found |= when[k] == when[i] && greys[k] == grey;
+        }
+        CHECK(found);
+        if (when[i] > 0) { // so does who reads packets, and asks for no sound
+            int64_t p[8], h = pion_ffmpeg_inspect_open(film, (int64_t)strlen(film), NULL, 0, 0, 0, when[i], PION_FFMPEG_UNKNOWN, 1);
+            CHECK(h > 0);
+            do {
+                EQ(pion_ffmpeg_inspect_next_packet(h, p), 1);
+            } while (p[2] != when[i] || (p[7] & PION_FFMPEG_PKT_FLAG_DISCARD) != 0);
+            EQ(pion_ffmpeg_inspect_close(h), 0);
+        }
+    }
+    EQ(pion_ffmpeg_reader_close(r), 0);
+}
+
+// A seek in an MP4 takes no more pictures than from the last keyframe on, wherever it goes: just before a keyframe that pictures
+// shown before it refer to, and just behind one in a film that was trimmed without encoding it anew. For both FFmpeg guesses
+// wrong when the keyframe is shown, since an index only says when it is decoded.
+static void test_seek_nearest(void) {
+    char v[512], out[512];
+    for (int closed = 0; closed < 2; closed++) { // no picture refers to a keyframe that is shown behind it
+        int64_t keys[NEXT_KEYS], actual = 0, cut = 0, info[16];
+        pkt_t pictures[NEXT_FRAMES + 16] = {0};
+        int count = 0;
+        at(v, closed ? "closed.mp4" : "v.mp4");
+        if (closed) {
+            make(v, NAMES("\0\0mpeg4\0\0g=12\nbf=2\nflags=+cgop\nsc_threshold=1000000000\0" AAC), 1000000);
+        }
+        int n_keys = keys_of(v, keys, pictures, &count, &cut);
+        EQ(count, FRAMES);
+        CHECK(n_keys >= 5);
+        for (int first = 0; first < 24; first += first == 11 ? 2 : 1) { // (12 begins with a keyframe that lasts for three pictures)
+            if (!takes(PLAIN, first, 5)) {
+                continue;
+            }
+            const char *film = first == 0 ? v : at(out, "trimmed.mp4");
+            if (first > 0) {
+                int64_t h = add_hidden(out, PION_FFMPEG_COPY_ALL, 0, v, first * 40000, PION_FFMPEG_UNKNOWN, &actual);
+                EQ(run(h), 0);
+                EQ(pion_ffmpeg_remux_close(h), 0);
+            }
+            int64_t r = reader(film, 1, 0), both = reader(film, 1, 1);
+            CHECK(r > 0 && both > 0);
+            for (int n = first, k = 0; n < FRAMES; n++) {
+                int seeks = SEEKS();
+                while (k + 1 < n_keys && keys[k + 1] <= n * 40000) {
+                    k++;
+                }
+                CHECK(taken_to(r, (n - first) * 40000, n) <= n - keys[k] / 40000 + 4); // it gives a picture once three more have come
+                // FFmpeg goes there itself, but for places close to a keyframe. Of an open film the first one is unlike all others.
+                int is_close = n < keys[k] / 40000 + 2 || (k + 1 < n_keys && n >= keys[k + 1] / 40000 - 2);
+                CHECK(SEEKS() - seeks <= (!is_close ? 1 : k == 0 && !closed ? 3 : 2));
+            }
+            if (first <= 1) {
+                int target = (int)(keys[1] / 40000) - (first == 0);
+                KEEP_SEEN(1); // as in a large film, where `go_nearer` cannot keep what it looked at
+                CHECK(taken_to(r, (target - first) * 40000, target) <= 16);
+                KEEP_SEEN(0);
+            }
+            for (int n = first; n < FRAMES; n += 5) { // and the sound begins there too
+                int64_t from = (n - first) * 40000 + 20000, len = 0;
+                uint8_t *data = NULL;
+                EQ(pion_ffmpeg_reader_seek(both, from), 0);
+                while ((len = pion_ffmpeg_reader_next(both, &data, info)) > 0 && info[0] != PION_FFMPEG_KIND_AUDIO) {
+                    pion_ffmpeg_free(data);
+                }
+                pion_ffmpeg_free(data);
+                CHECK(len > 0 && info[1] <= from + 1000 && info[1] + info[2] > from - 1000);
+            }
+            EQ(pion_ffmpeg_reader_close(both), 0);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+    }
+    unlink(out);
+    unlink(v);
+    // Of each of two pieces the first picture, and how many it has. Put {15, 1, 1, 10} first so its open-GOP
+    // case (i == 0) always runs under ASan too, not only in plain builds.
+    static const int edits[][4] = {{15, 1, 1, 10}, {16, 16, 34, 10}, {15, 9, 22, 9}, {0, 9, 19, 9}, {5, 19, 12, 9}, {25, 14, 40, 9}};
+    for (size_t i = 0; i < 2 * sizeof(edits) / sizeof(edits[0]); i++) {
+        if (!takes(PLAIN, (int)i, 3)) {
+            continue;
+        }
+        const int *e = edits[i / 2];
+        at(v, "whole.ts");
+        if (i % 2 != 0) { // closed GOP
+            make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\nflags=+cgop\nsc_threshold=1000000000\0mp2\0"), 4000000);
+        } else { // open GOP (no +cgop)
+            make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 4000000);
+        }
+        make_edits(v, at(out, "edits.mp4"), e[0] * 40, e[1] * 40, e[2] * 40, e[3] * 40);
+        check_every(out, 30);
+        KEEP_SEEN(1); // as in a large film, of which more is seen than is kept
+        check_every(out, 60);
+        KEEP_SEEN(0);
+    }
+    unlink(out);
+    // A multi-edit (!has_order) MP4 whose audio starts at 0.00 s while video starts at 0.60 s:
+    // early seeks (0 s, 100 ms) must preserve leading audio instead of jumping to video's first keyframe DTS.
+    {
+        at(v, "whole.ts");
+        make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 4000000);
+        at(out, "early_edits.mp4");
+        AVFormatContext *in = NULL, *dst = NULL;
+        AVPacket *pkt = av_packet_alloc();
+        const AVRational us = {1, 1000000};
+        EQ(avformat_open_input(&in, v, NULL, NULL), 0);
+        CHECK(avformat_find_stream_info(in, NULL) >= 0);
+        CHECK(avformat_alloc_output_context2(&dst, NULL, "mp4", out) >= 0);
+        int v_idx = -1;
+        for (unsigned s = 0; s < in->nb_streams; s++) {
+            AVStream *st = avformat_new_stream(dst, NULL);
+            CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[s]->codecpar) >= 0);
+            st->codecpar->codec_tag = 0;
+            st->time_base = in->streams[s]->time_base;
+            st->avg_frame_rate = in->streams[s]->avg_frame_rate;
+            if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+                v_idx = (int)s;
+            }
+        }
+        CHECK(v_idx >= 0);
+        CHECK(avio_open(&dst->pb, out, AVIO_FLAG_WRITE) >= 0);
+        CHECK(avformat_write_header(dst, NULL) >= 0);
+        while (av_read_frame(in, pkt) >= 0) {
+            AVRational from_tb = in->streams[pkt->stream_index]->time_base;
+            AVRational to_tb = dst->streams[pkt->stream_index]->time_base;
+            av_packet_rescale_ts(pkt, from_tb, to_tb);
+            if (pkt->stream_index == v_idx) {
+                int64_t shift = av_rescale_q(600000, us, to_tb);
+                if (pkt->pts != AV_NOPTS_VALUE) {
+                    pkt->pts += shift;
+                }
+                if (pkt->dts != AV_NOPTS_VALUE) {
+                    pkt->dts += shift;
+                }
+            }
+            pkt->pos = -1;
+            CHECK(av_interleaved_write_frame(dst, pkt) >= 0);
+            av_packet_unref(pkt);
+        }
+        CHECK(av_write_trailer(dst) >= 0);
+        avio_closep(&dst->pb);
+        avformat_free_context(dst);
+        avformat_close_input(&in);
+        av_packet_free(&pkt);
+
+        // Append a third (backward-jumping) edit entry to video's elst inside moov (after mdat, so stco stays valid).
+        int64_t len = 0;
+        uint8_t *raw = slurp(out, &len);
+        uint8_t *moov = find_box(raw, len, "moov");
+        uint8_t *mvhd = find_box(moov, raw + len - moov, "mvhd");
+        uint8_t *trak = find_box(moov, raw + len - moov, "trak");
+        uint8_t *edts = find_box(trak, raw + len - trak, "edts");
+        uint8_t *elst = find_box(edts, raw + len - edts, "elst");
+        uint8_t *mdhd = find_box(trak, raw + len - trak, "mdhd");
+        CHECK(elst[0] == 0 && elst[7] == 2 && mvhd[0] == 0 && mdhd[0] == 0);
+        uint32_t m_scale = read_be32(mvhd + 12), t_scale = read_be32(mdhd + 12);
+        int64_t begin = read_be32(elst + 24);
+        write_be32(elst + 20, (uint32_t)(600 * m_scale / 1000));
+        write_be32(elst + 24, (uint32_t)(begin + 1200 * (int64_t)t_scale / 1000));
+        write_be32(moov - 8, read_be32(moov - 8) + 12);
+        write_be32(trak - 8, read_be32(trak - 8) + 12);
+        write_be32(edts - 8, read_be32(edts - 8) + 12);
+        write_be32(elst - 8, read_be32(elst - 8) + 12);
+        elst[7] = 3;
+        size_t ins = (size_t)(elst + 32 - raw);
+        uint8_t extra[12];
+        write_be32(extra, (uint32_t)(600 * m_scale / 1000));
+        write_be32(extra + 4, (uint32_t)(begin + 200 * (int64_t)t_scale / 1000));
+        write_be32(extra + 8, 0x00010000u);
+        FILE *f = fopen(out, "wb");
+        CHECK(f != NULL && fwrite(raw, 1, ins, f) == ins && fwrite(extra, 1, 12, f) == 12 &&
+              fwrite(raw + ins, 1, (size_t)len - ins, f) == (size_t)len - ins && fclose(f) == 0);
+        free(raw);
+
+        static const int64_t both_cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
+        int64_t h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), both_cfg);
+        CHECK(h > 0);
+        static const int64_t seeks[3] = {-1, 0, 100000};
+        for (int k = 0; k < 3; k++) {
+            if (seeks[k] >= 0) {
+                EQ(pion_ffmpeg_reader_seek(h, seeks[k]), 0);
+            }
+            int64_t first_a = PION_FFMPEG_UNKNOWN, first_v = PION_FFMPEG_UNKNOWN;
+            int64_t einfo[16];
+            uint8_t *data = NULL;
+            while (first_a == PION_FFMPEG_UNKNOWN || first_v == PION_FFMPEG_UNKNOWN) {
+                int64_t n = pion_ffmpeg_reader_next(h, &data, einfo);
+                CHECK(n > 0);
+                pion_ffmpeg_free(data);
+                if (einfo[0] == PION_FFMPEG_KIND_AUDIO && first_a == PION_FFMPEG_UNKNOWN) {
+                    first_a = einfo[1];
+                } else if (einfo[0] == PION_FFMPEG_KIND_VIDEO && first_v == PION_FFMPEG_UNKNOWN) {
+                    first_v = einfo[1];
+                }
+            }
+            int64_t want_a = seeks[k] < 0 ? 0 : seeks[k];
+            CHECK(first_a >= want_a - 40000 && first_a <= want_a + 30000);
+            CHECK(first_v >= 550000 && first_v <= 650000);
+        }
+        EQ(pion_ffmpeg_reader_close(h), 0);
+    }
+    unlink(out);
+    unlink(v);
+}
 #endif // !WITH_TSAN
 
 // A search ends as soon as the input does not come any more, and nobody goes back to where the reader was: each jump would only ask for
@@ -10681,6 +10917,7 @@ static const test_t TESTS[] = {
 #if !WITH_TSAN
     {test_next_keyframe, "next keyframe", ONE_THREAD},
     {test_next_first, "next keyframe first", ONE_THREAD},
+    {test_seek_nearest, "seek nearest", ONE_THREAD},
 #endif
     {test_next_lost, "next keyframe lost", MAY_WAIT},
     {test_frame_rate, "frame rate", ONE_THREAD},

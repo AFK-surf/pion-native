@@ -282,11 +282,17 @@ static void test_sound_ahead(void) {
 #if defined(PION_FFMPEG_TESTING)
 int pion_ffmpeg_test_seeks(void);
 int pion_ffmpeg_test_read(void);
-#define SEEKS() pion_ffmpeg_test_seeks()
-#define READ()  pion_ffmpeg_test_read()
+int64_t pion_ffmpeg_test_sent(int64_t h);
+void pion_ffmpeg_test_look_bytes(int64_t n);
+#define SEEKS()      pion_ffmpeg_test_seeks()
+#define READ()       pion_ffmpeg_test_read()
+#define SENT(r)      pion_ffmpeg_test_sent(r)
+#define KEEP_SEEN(n) pion_ffmpeg_test_look_bytes(n)
 #else
-#define SEEKS() 0
-#define READ()  0
+#define SEEKS()      0
+#define READ()       0
+#define SENT(r)      ((void)(r), INT64_C(0))
+#define KEEP_SEEN(n) (void)(n)
 #endif
 
 #if !WITH_TSAN

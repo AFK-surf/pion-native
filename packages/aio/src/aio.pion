@@ -253,11 +253,11 @@ pub struct Io {
 /// `cores`: how many threads `Fibers` may use, 1 to 1024. By default (`cores=0`) it uses as many as the program may have
 /// (its CPU affinity and the limit of its container, rounded up). With `cores=1` all tasks of a group run on the thread
 /// that opened it, or on one beside it where `Auto` took `Fibers` with epoll. Each task has its own `#thread_local` values in either
-/// case. Other backends ignore `cores`, and on Windows `Fibers` does not yet: there it is one. With more than one, a task that another one woke through a `Channel` or a lock
-/// waits some 40 ms at most, on macOS some 60, while one of the threads that this `Io` started has nothing to do, even if whoever
-/// woke it computes on and on. Not so, until that one stops, for a task that has to stay at its thread (one with a group, a `Batch`
-/// or a `Mutex` of its own, or in `recv_timeout`), nor for those behind it that wait for the same `Channel` at the same thread. Tasks
-/// that `send` on one connection wait as little for one that computes; the README names the exceptions.
+/// case. Other backends ignore `cores`. With more than one, a task that another one woke through a `Channel` or a lock waits some 40 ms
+/// at most, on macOS and Windows some 60, while one of the threads that this `Io` started has nothing to do, even if whoever woke it
+/// computes on and on. Not so, until that one stops, for a task that has to stay at its thread (one with a group, a `Batch` or a `Mutex`
+/// of its own, or in `recv_timeout`), nor for those behind it that wait for the same `Channel` at the same thread. Tasks that `send` on
+/// one connection wait as little for one that computes; the README names the exceptions.
 /// On Linux with epoll another thread goes on with the others once a task has kept theirs for some 40 ms: with all of them where `Auto`
 /// took `Fibers`, else with those of the threads that this `Io` started ("A task that keeps its thread" in the README).
 /// Errors: `Invalid` (`tasks` or `cores` out of range, or `Scripted`), `Unsupported` (one of another system; on Android every one), `Os` (the system refuses it: no io_uring, descriptors or memory).

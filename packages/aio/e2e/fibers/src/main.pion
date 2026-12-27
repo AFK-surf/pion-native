@@ -1040,7 +1040,7 @@ pub fn main(world : World) -> Int {
   must(io.shutdown(), "shutdown")
   expect(aio::Backend::Fibers.why_not() == "", "nothing speaks against them")
   crowd(world, 1)
-  for cores in if used(5) == 1L { [] } else { [2, 5] } {
+  for cores in [2, 5] {
     let io = open(world, cores~)
     io_println(world, "with " + cores.to_string() + " cores:")
     all(io, world, cores)

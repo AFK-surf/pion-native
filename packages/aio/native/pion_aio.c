@@ -2843,8 +2843,22 @@ static void destroy(slot *s) {
   }
 }
 
+#if defined(_WIN32) && defined(PION_AIO_TESTING)
+/* `Sleep` goes on to a tick of the clock, up to 15.6 ms, and below a millisecond MinGW's `usleep` does not sleep at all. No
+ * handle stays, since the tests count them. */
+void pion_aio_test_pause(int64_t us) {
+  HANDLE t = CreateWaitableTimerExW(NULL, NULL, 2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+  LARGE_INTEGER due = {.QuadPart = -us * 10};
+  if (!t) t = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS); /* before Windows 10 1803 */
+  if (!t || !SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE) || WaitForSingleObject(t, INFINITE)) abort();
+  CloseHandle(t);
+}
+#endif
+
 #ifdef FIBERS
-#ifdef _WIN32
+#if defined(_WIN32) && defined(PION_AIO_TESTING)
+#define pause_us(us) pion_aio_test_pause(us)
+#elif defined(_WIN32)
 #define pause_us(us) Sleep(((DWORD)(us) + 999) / 1000)
 #else
 #define pause_us(us) usleep((useconds_t)(us))
@@ -3043,9 +3057,7 @@ int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
   if (backend == PION_AIO_AUTO) backend = PION_AIO_KQUEUE;
 #endif
 #endif
-/* On Windows all tasks stay on the thread of their group so far. So no thread has `seats` there, and what only such a one
- * reaches is compiled but never run. */
-#if defined(FIBERS) && !defined(_WIN32)
+#ifdef FIBERS
   cores = backend != PION_AIO_FIBERS ? 1 : cores ? cores : usable_cores();
   cores += strict; /* whoever opens a group runs none of its tasks there, so one more is hired */
 #else

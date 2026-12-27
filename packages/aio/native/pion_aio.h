@@ -188,6 +188,7 @@ int32_t pion_aio_test_no_memory_behind(int32_t bytes);
 int64_t pion_aio_test_chains(int64_t bytes);
 void pion_aio_test_threads_left(int32_t n);
 void pion_aio_test_post_gap(int32_t us); /* so long after a wake of `Fibers` is on the list comes its signal */
+void pion_aio_test_pause(int64_t us); /* Windows: waits that long */
 void pion_aio_test_late(int64_t ns); /* how late whoever slept has to be to go on in any case with `Fibers`; 0 is as without a test */
 void pion_aio_test_full(int32_t full);
 void pion_aio_test_skip_slots(int32_t to); /* no new handle gets a slot below `to` */

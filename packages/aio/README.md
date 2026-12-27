@@ -74,7 +74,7 @@ let scripted = aio::Fake::new().io() // or a test writes down what happens
 | `Iocp` | the I/O completion port of Windows for batches, and a thread pool for files |
 | `Threads` | a thread for every operation that waits |
 | `Single` | the calling thread alone; nothing runs in the background |
-| `Fibers` | experimental. Tasks share the available cores on Linux and macOS or a single thread on Windows. They wait with io_uring, epoll, a kqueue or a completion port |
+| `Fibers` | experimental. Tasks share the available cores. They wait with io_uring, epoll, a kqueue or a completion port |
 | `Fake` | no kernel, no network, no disk: the test decides what arrives and what finishes first |
 
 Linux has `Uring`, `Epoll` and `Fibers` (x86-64 and arm64), macOS has `Kqueue` and `Fibers`, iOS has `Kqueue`, Windows (10 and later) has `Iocp` and,
@@ -421,16 +421,16 @@ change or go. What to know before you try it:
   after it is closed, with no program charged for it: one thread that opened a group after the other without a pause took 0.8 to
   5 GB of the machine's memory within two seconds. Up to 0.9.1 a task that waited for a `Channel` with `recv_timeout` could run twice,
   and the program's memory was damaged, when another thread sent to it just as some 255 operations of its thread had not gone to the system yet.
-- **By default `Fibers` uses the cores available to the process** (`cores=0`). On Linux it takes account of CPU affinity and the container's CPU quota, rounded up. On macOS it uses the machine's logical cores. Windows still uses one thread per group. Threads start as needed and stay until `shutdown`. Use `cores=4` to allow up to four or `cores=1` to keep the tasks on the thread that opened the group, as in the example above (on Linux with epoll, where `Auto` took `Fibers`, on [one beside it](#a-task-that-keeps-its-thread)). One core can be faster for [small tasks](#more-than-one-core) that do little work between waits.
+- **By default `Fibers` uses the cores available to the process** (`cores=0`). On Linux it takes account of CPU affinity and the container's CPU quota, rounded up. On macOS it uses the machine's logical cores, on Windows those that the program may run on (after 0.14.0; before, one thread for each group). Threads start as needed and stay until `shutdown`. Use `cores=4` to allow up to four or `cores=1` to keep the tasks on the thread that opened the group, as in the example above (on Linux with epoll, where `Auto` took `Fibers`, on [one beside it](#a-task-that-keeps-its-thread)). One core can be faster for [small tasks](#more-than-one-core) that do little work between waits.
 - **On one core, tasks go on in groups when very many are busy** (since 0.13.0). Once 700 others have a turn before a task has its next one,
   most of what it needs is no longer in the processor's cache. So 64 of them go on again and again for 1 to 4 ms, then the next ones. Where the next turn comes
   sooner, all take turns in order. With 1000 to 5000 busy connections groups give 17 to 42% more answers a second, and [some come later](#many-busy-connections-on-one-core).
   Up to 0.13.1 there were groups from 112 busy tasks on. With more than one core all take turns in order, as before.
 - **With more than one core a task may change its thread** (since 0.12.0), but only while it waits: in `recv` or `send` for its connection
-  (on macOS in a `send` only while it waits for others that send there, since 0.13.1), in `sleep`, for a `Channel` without a time limit, in `io.take` or `io.put`, or for a lock. When those who are busy happen to be on
+  (on macOS and Windows in a `send` only while it waits for others that send there), in `sleep`, for a `Channel` without a time limit, in `io.take` or `io.put`, or for a lock. When those who are busy happen to be on
   one core, some of them go on at another. One that another task wakes goes on at the thread of that task, if that one does little after each wake
   (less than some 5 µs), since a word from core to core takes longer; and those who would have to wait there are taken by whichever thread
-  has nothing to do. Should whoever woke it compute on for once, that takes some 40 ms at most, on macOS some 60. When its turn comes a new
+  has nothing to do. Should whoever woke it compute on for once, that takes some 40 ms at most, on macOS and Windows some 60. When its turn comes a new
   task goes where the fewest have begun, unless tasks of late were over without ever waiting; and a thread with nothing to do
   takes one that has not begun from a thread that does not get on. You need not know of it: a task that holds a `Mutex`, or has
   a `Batch` or a group of its own open, stays where it is ([one exception](#a-task-that-keeps-its-thread)). Only who writes a binding to a C library that keeps something per
@@ -531,16 +531,49 @@ with io_uring, on macOS and on Windows not yet:
 
 ### `Fibers` on Windows
 
-The program stays the same there too. What is particular to it, beside what stands above:
+The program stays the same there too, and `cores` means the same (after 0.14.0; before, one core served all tasks). What is particular to it, beside what stands above:
 
-- **It is slower than Go or `zio` there for now**, by some 10 to 20% with small messages. A task waits for its socket by a question
-  to AFD, the driver behind Windows' sockets, as libuv and Rust's `mio` do. An echo server in C that waits that way gave 7.5% fewer answers with 16
-  connections, 13% with 256 and 19% with 2048 than one that waits as Go and `zio` do (medians of six of GitHub's
-  machines, one core serving). A program on this library was not measured yet. The next step is to wait by `ProcessSocketNotifications`:
-  in that echo server it gave 9% and 11% more answers than theirs with 16 and 256 connections, and 5% fewer with 2048. Microsoft has a document for that
-  one and none for AFD, which then stays for older systems.
-- Windows Server 2025 is what the tests run on; Windows Server 2022 passed them too, on 26 December 2026. **Nothing was tried on Windows 10 or 11**, nor on arm64, where `open` answers `Unsupported`.
-- One core serves all tasks for now.
+- **How fast it is.** An echo server on this library and what one writes for the same with Go 1.26 and with Tokio, each with its clients on
+  the same machine and one message of 64 bytes at a time on each connection. Answers a second, medians of GitHub's machines, three for each system:
+
+  | Connections | Cores | Server 2025: `Fibers` | Go | Tokio | Server 2022: `Fibers` | Go | Tokio |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 16 | 1 | 53,000 | 49,000 | 63,000 | 78,000 | 77,000 | 103,000 |
+  | 256 | 1 | 66,000 | 51,000 | 63,000 | 83,000 | 95,000 | 83,000 |
+  | 2048 | 1 | 61,000 | 49,000 | 40,000 | 74,000 | 58,000 | 44,000 |
+  | 16 | 2 | 102,000 | 102,000 | 76,000 | 166,000 | 150,000 | 113,000 |
+  | 256 | 2 | 119,000 | 105,000 | 89,000 | 175,000 | 152,000 | 111,000 |
+  | 2048 | 2 | 90,000 | 92,000 | 76,000 | 120,000 | 118,000 | 89,000 |
+
+  With two cores it gives as many answers as Go with 16 and with 2048 connections and 14% more with 256; that is 21 to 40% more than Tokio. With
+  one core it depends on the processor: with 16 connections it lies between 20% behind Go and 8% ahead, and 11 to 27% behind Tokio; the next
+  step below is for that. With 2048 it is 7 to 32% ahead of Go and 20 to 73% ahead of Tokio. Two cores give twice as many answers as one with
+  16 and 256 connections, and 1.5 to 2.1 times as many with 2048, on one machine of an earlier trial only 1.3 times. But the slowest 1% then
+  wait 46 ms and not 155 (Go 41 and 91, Tokio 130 and 69).
+  A task waits for its socket by a question to AFD, the driver behind Windows' sockets, as libuv and Rust's `mio` do. The next step is to wait
+  by `ProcessSocketNotifications`, for which Microsoft has a document and for AFD none. In an echo server in C that gave 9% more
+  answers with 16 connections, 11% with 256 and 5% fewer with 2048 than to wait as Go does. AFD then stays for older systems.
+- **Small tasks**, all of one `io.all` as in the table [above](#more-than-one-core), µs for the whole call, medians of those machines:
+
+  | Tasks | Each computes | One core | `cores=2` | `cores=4` |
+  | --- | --- | --- | --- | --- |
+  | 1 | nothing | 0.8 | 1.4 | 1.4 |
+  | 16 | nothing | 7.0 | 13.0 | 13.4 |
+  | 4 | 2 µs | 10.1 | 12.4 | 12.4 |
+  | 16 | 2 µs | 39.4 | 46.9 | 47.0 |
+  | 2 | 5 µs | 11.3 | 10.1 | 15.0 |
+  | 4 | 5 µs | 22.3 | 20.2 | 22.9 |
+  | 16 | 5 µs | 88.0 | 56.0 | 67.2 |
+  | 2 | 12 µs | 25.5 | 16.2 | 29.8 |
+  | 4 | 12 µs | 50.5 | 32.5 | 35.2 |
+  | 16 | 12 µs | 201 | 113 | 95.3 |
+
+  To wake a thread takes 15 to 24 µs there, on Linux 5 to 12. So what takes less than about 5 µs is better not split up, and with four cores two tasks of 5 or of 12 µs take longer than with one.
+  A thousand tasks of 20 µs take 48% less time with two cores and 73% less with four.
+- **What Windows keeps for a thread does not go along** when a task goes on at another one: a mutex of `CreateMutex` belongs to the
+  thread that took it, COM is opened for each thread, and the messages of a window come to the thread that made it. Put the calls that belong
+  together, with the waits between them, into `aio::on_one_thread`, or open with `cores=1`.
+- Windows Server 2025 is what the tests run on; Windows Server 2022 passed them too, on 27 December 2026. **Nothing was tried on Windows 10 or 11**, nor on arm64, where `open` answers `Unsupported`.
 - A task that waits for a `Batch` of its own keeps a thread for as long as it waits; the other tasks go on. With no thread
   left `wait` answers `NoConcurrency`, and what is under way goes on.
 - A time limit or a `sleep` of up to a second ended at most 0.6 ms late there; longer ones end up to a clock tick late (16 ms), as all do without
@@ -933,7 +966,7 @@ PION_AIO_TASKS=fibers ./server
 
 | `PION_AIO_TASKS` | What `Auto` takes | How `io.info().reason` begins |
 | --- | --- | --- |
-| `fibers` | `Fibers`. By default it uses all available cores on Linux and macOS, and one thread per group on Windows. Pass `cores=1` for one core | `PION_AIO_TASKS=fibers` |
+| `fibers` | `Fibers`. By default it uses all available cores. Pass `cores=1` for one core | `PION_AIO_TASKS=fibers` |
 | `fibers`, and this program cannot have them | the same as without the variable | `PION_AIO_TASKS=fibers, but`, then why |
 | `threads` | the same as without the variable. Should a later version choose `Fibers` by itself, this keeps it from that | `PION_AIO_TASKS=threads` |
 | anything else | the same as without the variable | `PION_AIO_TASKS is "fibres", neither` and so on |

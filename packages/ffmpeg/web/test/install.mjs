@@ -267,7 +267,9 @@ async function safari(tries = 3, signal) {
         text = (await readFile(path)).toString('base64');
         encoded.set(path, text);
       }
-      await run((name, data) => {
+      await run(async (name, data) => {
+        // Safari's driver may say that the page is there while its script is still on its way: then nobody hears of the file.
+        if (document.readyState !== 'complete') await new Promise((done) => addEventListener('load', done, { once: true }));
         const input = document.getElementById(name), files = new DataTransfer();
         files.items.add(new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], 'film.mp4', { type: 'video/mp4' }));
         input.files = files.files;

@@ -558,6 +558,12 @@ static const char *function_at(const program *g, uintptr_t a, uintptr_t *start) 
 static void put_name(text *t, const program *g, const char *raw, int deep) {
   span p = name_plain(raw), pkg, types = {NULL, 0};
   if (eat(&p, "pion_clo_")) {
+    /* A closure shared by several callers has a hash in place of its enclosing function. */
+    if (p.n == 33 && p.s[0] == 'h' && hex_run((span){p.s + 1, 32}) == 32) {
+      put(t, "a closure ");
+      put_part(t, (span){p.s, 9});
+      return;
+    }
     size_t nth;
     span q = p.n > 9 ? (span){p.s + 9, p.n - 9} : (span){p.s, 0};
     uint32_t hash = 0;
@@ -566,7 +572,7 @@ static void put_name(text *t, const program *g, const char *raw, int deep) {
       for (int k = 0; k < 8; k++) hash = hash << 4 | (uint32_t)hex_of(p.s[k]);
       i = keys_find(g->hashes, g->named, hash);
     }
-    if (i < 0 || g->hashes[i] >> 32 != hash || deep > 8) { put(t, "a closure"); return; } /* one for several of the same shape */
+    if (i < 0 || g->hashes[i] >> 32 != hash || deep > 8) { put(t, "a closure"); return; }
     const char *around = g->names + (uint32_t)g->hashes[i];
     put_name(t, g, around, deep + 1);
     put(t, find(name_plain(around), "pion_clo_") ? ", closure " : ".");

@@ -329,6 +329,9 @@ static void test_told_tables(void) {
   static const struct { const char *name, *want; } cases[] = {
     {"pion_pkg_test_fn_runs", "test::runs"},
     {"pion_pkg_test_fn_my_work", "test::my_work"},
+    {"pion_clo_h6cfac7d882c3af4f99c2b100d4b68a5b", "a closure h6cfac7d8"},
+    {"pion_clo_h6cfac7d882c3af4f99c2b100d4b68a5g", "a closure"},
+    {"pion_clo_h6cfac7d8", "a closure"},
     {"pion_pkg_0L12__xe8_xaf_xbb_fn_read", "读::read"},
   };
   for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {

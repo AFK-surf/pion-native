@@ -969,7 +969,9 @@ static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadli
 /* ---- A Mac without memory ----
  * What was sent and not read yet is kept in memory that all connections of a Mac share. Where many peers do not read, `send` says
  * ENOBUFS, or ENOMEM on newer ones, for a connection that has room of its own too, and nothing tells when that is over. So it is
- * tried again, 1 ms later at first and each time twice as long after that, up to `PAUSE_MOST`.
+ * tried again, 1 ms later at first and each time twice as long after that, up to `PAUSE_MOST`. (One case is not told apart: where
+ * a packet fails below TCP the data is in the connection's buffer already. TCP keeps ENOBUFS to itself then, but not ENOMEM, which
+ * only the system's own IPsec says there.)
  *
  * But macOS takes what it is given in chains of `CHAIN` bytes. When it has no memory for the second or a later one it says that
  * alone, not that the first ones went, and to try again would send them twice. A connection takes all or nothing only of what is no
@@ -977,7 +979,7 @@ static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadli
  * caller is told. From then on this process gives the system no more than what goes whole, on all connections, until `CALM` bytes
  * more went and it had memory for all of them. Always to do so would cost those who send 256 KB and more at once a quarter to two
  * fifths of what they get through. */
-#define CHAIN 65536                /* kern.ipc.sosendmaxchain */
+#define CHAIN 65536                /* `sosendmaxchain` in its kernel, which no sysctl tells */
 #define LEAST 2048                 /* SO_SNDLOWAT of a connection for which nobody asked */
 #define CALM (INT64_C(512) << 20)  /* a Mac has no more of that memory for all, unless it was started with another limit */
 #define PAUSE_MOST 64              /* ms */

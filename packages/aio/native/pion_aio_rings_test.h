@@ -90,9 +90,11 @@ static void several_wait(int64_t io, int64_t l) {
   CHECK(waits_in_rings() <= pion_aio_test_rings_kept());
 }
 /* One group or batch after the other needs one ring, not one each: the kernel frees those that are closed much later than a
- * program can open them, and that takes the memory of the whole machine. */
+ * program can open them, and that takes the memory of the whole machine. A thread that the system holds up for some 40 ms would
+ * lose its tasks to another one, which has to open a ring for them and those of their batches anew: so nobody takes over here. */
 static void test_rings_few(int mode, int32_t cores) {
   g_cores = cores;
+  pion_aio_test_takes(0);
   int64_t io = pion_aio_open(mode, 100), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   fjob j = {.f = many_batches, .io = io, .a = l};
   pthread_t t[8];
@@ -126,6 +128,7 @@ static void test_rings_few(int mode, int32_t cores) {
   if (mode == PION_AIO_FIBERS && cores == 1) several_wait(io, l);
   IS(pion_aio_shutdown(io), 0);
   IS(pion_aio_test_rings_kept(), 0);
+  pion_aio_test_takes(1);
   g_cores = 1;
 }
 static void *group_and_batch(void *p) {

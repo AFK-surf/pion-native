@@ -257,9 +257,8 @@ async function enginePage(chrome) {
     window.bytes = async (name) => (await fetch(`/media/${name}`)).blob();
     window.why = (work) => Promise.resolve().then(work).then(() => 'none', (error) => error.reason ?? String(error));
     window.storedFiles = async () => {
-      const names = [];
-      for await (const name of (await navigator.storage.getDirectory()).keys()) names.push(name);
-      return names.sort().join();
+      const names = await storedNames();
+      return names.join();
     };
     window.base64 = (blob) => new Promise((resolve) => {
       const reader = new FileReader();
@@ -788,8 +787,7 @@ test('cancelling ends the work and leaves nothing behind', async () => {
       const abort = new AbortController();
       const long = { parts: Array.from({ length: 200 }, () => ({ startUs: 0, endUs: 6e6 })), ...longZoom };
       const files = async () => {
-        const names = [];
-        for await (const name of (await navigator.storage.getDirectory()).keys()) names.push(name);
+        const names = await storedNames();
         return names;
       };
       const before = await files(); // the other engine's last export stays
@@ -1513,8 +1511,7 @@ test('an export stays until a later one is done or the page lets go of it', asyn
     const engine = faulty();
     const media = await engine.open(await bytes('mpeg4.mp4'));
     const files = async () => {
-      const names = [];
-      for await (const name of (await navigator.storage.getDirectory()).keys()) names.push(name);
+      const names = await storedNames();
       return names.length;
     };
     const readable = (file) => file.arrayBuffer().then((b) => b.byteLength === file.size && b.byteLength > 0, () => false);
@@ -1539,13 +1536,347 @@ test('an export stays until a later one is done or the page lets go of it', asyn
   assert.deepEqual(r, ['private', true, 'cancelled', true, 'file-gone', true, 'cancelled', true, 1, true, false, 1, false, 0]);
 });
 
+test('the wait for a private file starts after flushing and before closing, then uses a fresh directory', async () => {
+  const r = await page.run(async () => {
+    const engine = faulty();
+    const order = [];
+    try {
+      const media = await engine.open(await bytes('mpeg4.mp4'));
+      engine.exporter.worker.addEventListener('message', ({ data }) => {
+        if (data.progress?.closing) order.push('wait');
+        if (data.fault) order.push(data.fault);
+      });
+      engine.fail('exporter', { fault: 'trace-file' });
+      const result = await media.export({ parts: [{ startUs: 0, endUs: 2e5 }] });
+      await result.release();
+      return order;
+    } finally {
+      engine.close();
+    }
+  });
+  assert.deepEqual(r, ['flushed-file', 'wait', 'closed-file', 'new-root']);
+});
+
+test('temporary files use their own bucket when available and fall back when it cannot be opened', async () => {
+  const r = await page.run(async () => {
+    const engine = new Engine();
+    try {
+      const media = await engine.open(await bytes('mpeg4.mp4'));
+      const root = await navigator.storage.getDirectory();
+      const edit = { parts: [{ startUs: 0, endUs: 2e5 }] };
+      const first = await media.export(edit);
+      const buckets = navigator.storageBuckets;
+      const own = buckets ? await buckets.open('pion-ffmpeg') : null;
+      const dir = own ? await own.getDirectory() : root;
+      const locked = own
+        ? await dir.removeEntry(first.file.name + '.lock').then(() => false, (e) => e.name === 'NoModificationAllowedError')
+        : (await navigator.locks.query()).held.some((one) => one.name === first.file.name);
+      const kept = (where, file) => where.getFileHandle(file.name).then(() => true, () => false);
+      const inBucket = await kept(dir, first.file);
+      const inRoot = await kept(root, first.file);
+      Object.defineProperty(navigator, 'storageBuckets', { configurable: true, value: {
+        async open() {
+          delete navigator.storageBuckets;
+          throw new Error('unavailable');
+        },
+      } });
+      const second = await media.export(edit);
+      delete navigator.storageBuckets;
+      const saved = await kept(root, second.file);
+      await second.release();
+      const leftovers = [];
+      for await (const name of dir.keys()) if (name.startsWith(first.file.name)) leftovers.push(name);
+      return [inBucket, inRoot === !buckets, locked, saved, await kept(root, second.file), leftovers];
+    } finally {
+      delete navigator.storageBuckets;
+      engine.close();
+    }
+  });
+  assert.deepEqual(r, [true, true, true, true, false, []]);
+});
+
+test('a new page with no Web Locks in common leaves both the export and the cleaned speech alone', async () => {
+  const result = await page.run(async () => {
+    if (!navigator.storageBuckets) return null;
+    const { sweepPrivate } = await import('/src/files.js');
+    const engine = new Engine();
+    try {
+      const media = await engine.open(await bytes('mpeg4.mp4'));
+      const wav = await media.denoise();
+      const film = await media.export({ parts: [{ startUs: 0, endUs: 2e5 }] });
+      const root = await (await navigator.storageBuckets.open('pion-ffmpeg')).getDirectory();
+      const orphan = 'pion-ffmpeg-export-' + crypto.randomUUID();
+      const left = [orphan + '.mp4', orphan + '.mp4.lock', orphan + '.mp4.lock.crswap', orphan + '.wav.lock', orphan + '.gif'];
+      for (const name of left) await root.getFileHandle(name, { create: true });
+      const query = navigator.locks.query;
+      try {
+        navigator.locks.query = async () => ({ held: [] });
+        await sweepPrivate(root, true);
+      } finally {
+        navigator.locks.query = query;
+      }
+      const readable = (file) => file.slice(-1).arrayBuffer().then((b) => b.byteLength, () => 0);
+      const remaining = [];
+      for await (const name of root.keys()) if (name.startsWith(orphan)) remaining.push(name);
+      const out = [film.storedIn, await readable(film.file), await readable(wav), remaining];
+      await film.release();
+      return out;
+    } finally {
+      engine.close();
+    }
+  });
+  if (result) assert.deepEqual(result, ['private', 1, 1, []]);
+});
+
+test('an export survives a sweep between creating and holding its marker', async () => {
+  const result = await page.run(async () => {
+    if (!navigator.storageBuckets || !FileSystemFileHandle.prototype.createWritable) return null;
+    const { sweepPrivate } = await import('/src/files.js');
+    const root = await (await navigator.storageBuckets.open('pion-ffmpeg')).getDirectory();
+    const engine = new Engine();
+    const prototype = FileSystemFileHandle.prototype;
+    const { createWritable } = prototype;
+    let held;
+    try {
+      const media = await engine.open(await bytes('mpeg4.mp4'));
+      prototype.createWritable = async function (...args) {
+        if (this.name.endsWith('.mp4.lock')) {
+          held = this.name;
+          await sweepPrivate(root, true);
+          await root.getFileHandle(held).then(() => { throw new Error('marker still there'); }, (error) => {
+            if (error.name !== 'NotFoundError') throw error;
+          });
+        }
+        return createWritable.apply(this, args);
+      };
+      const film = await media.export({ parts: [{ startUs: 0, endUs: 2e5 }] });
+      await sweepPrivate(root, true);
+      const out = [film.storedIn, held === film.file.name + '.lock', (await film.file.slice(-1).arrayBuffer()).byteLength];
+      await film.release();
+      for await (const name of root.keys()) if (name.startsWith(film.file.name)) out.push(name);
+      return out;
+    } finally {
+      prototype.createWritable = createWritable;
+      engine.close();
+    }
+  });
+  if (result) assert.deepEqual(result, ['private', true, 1]);
+});
+
+test('a page that kept only the file can still read it after the engine is collected', async () => {
+  const tab = await chrome.page(`http://127.0.0.1:${server.address().port}/test/engine.html`);
+  try {
+    await tab.until(() => window.ready);
+    const size = await tab.run(async () => {
+      const own = new Engine();
+      try {
+        const media = await own.open(await (await fetch('/media/mpeg4.mp4')).blob());
+        const result = await media.export({ parts: [{ startUs: 0, endUs: 2e5 }] });
+        window.saved = result.file;
+        return result.storedIn === 'private' ? result.bytes : 0;
+      } finally {
+        own.close();
+      }
+    });
+    assert.ok(size > 0);
+    await tab.send('HeapProfiler.collectGarbage');
+    const read = await tab.run(async () => {
+      const { sweepPrivate } = await import('/src/files.js');
+      await sweepPrivate();
+      return (await saved.arrayBuffer()).byteLength;
+    });
+    assert.equal(read, size);
+  } finally {
+    await tab.send('Page.close');
+  }
+});
+
+test('stalled cleanup after a write failure cannot block the next export', async () => {
+  const r = await page.run(async () => {
+    const engine = faulty();
+    const media = await engine.open(await bytes('mpeg4.mp4'));
+    const edit = { parts: [{ startUs: 0, endUs: 2e6 }] };
+    const timeout = window.setTimeout;
+    const clear = window.clearTimeout;
+    const stop = new AbortController();
+    const guard = timeout(() => stop.abort(), 5000);
+    try {
+      const first = await media.export(edit);
+      engine.fail('exporter', { fault: 'flush', how: 'QuotaExceededError' });
+      engine.fail('exporter', { fault: 'no-cleanup' });
+      window.setTimeout = (f, ms, ...args) => timeout(f, ms === 30_000 ? 150 : ms, ...args);
+      const error = await why(() => media.export(edit, { signal: stop.signal }));
+      clear(guard);
+      window.setTimeout = timeout;
+      const good = (await first.file.arrayBuffer()).byteLength === first.bytes;
+      const next = await media.export(edit);
+      const read = (await next.file.arrayBuffer()).byteLength === next.bytes;
+      await next.release();
+      return [error, good, read];
+    } finally {
+      clear(guard);
+      window.setTimeout = timeout;
+      engine.close();
+    }
+  });
+  assert.deepEqual(r, ['file-gone', true, true]);
+});
+
+test('a retry has no timer left over from closing the first attempt', async () => {
+  const r = await page.run(async () => {
+    const engine = faulty();
+    const media = await engine.open(await bytes('mpeg4.mp4'));
+    const timers = new Set();
+    const timeout = window.setTimeout;
+    const clear = window.clearTimeout;
+    const after = [];
+    try {
+      window.setTimeout = (f, ms, ...args) => {
+        const id = timeout(f, ms, ...args);
+        if (ms === 30_000) timers.add(id);
+        return id;
+      };
+      window.clearTimeout = (id) => {
+        timers.delete(id);
+        clear(id);
+      };
+      engine.exporter.worker.addEventListener('message', ({ data }) => {
+        if (data.progress?.closing !== undefined) after.push(timers.size);
+      });
+      engine.fail('exporter', { fault: 'reorder', always: true });
+      const result = await media.export({ parts: [{ startUs: 0, endUs: 2e6 }] });
+      await result.release();
+      return [result.encodedBy, after, timers.size];
+    } finally {
+      window.setTimeout = timeout;
+      window.clearTimeout = clear;
+      engine.close();
+    }
+  });
+  assert.equal(r[0], 'ffmpeg');
+  assert.ok(r[1].length >= 3);
+  assert.deepEqual(r[1], r[1].map((_, i) => 1 - i % 2));
+  assert.equal(r[2], 0);
+});
+
+test('a private export is read before it replaces the last good one, even when the browser stalls at close', async () => {
+  const r = await page.run(async () => {
+    const engine = faulty();
+    const media = await engine.open(await bytes('mpeg4.mp4'));
+    const edit = { parts: [{ startUs: 0, endUs: 2e5 }] };
+    const first = await media.export(edit);
+    const files = await storedFiles();
+    const out = [];
+    const timeout = window.setTimeout;
+    try {
+      for (const how of ['empty', 'short', 'gone', 'hang']) {
+        engine.fail('exporter', { fault: 'receipt', how });
+        // Shorten only the wait for the reply. A missing deadline also fails this test.
+        if (how === 'hang') window.setTimeout = (f, ms, ...args) => timeout(f, ms === 30_000 ? 100 : ms, ...args);
+        const stop = new AbortController();
+        const guard = timeout(() => stop.abort(), 5000);
+        const result = await media.export(edit, { signal: stop.signal }).catch((e) => e);
+        clearTimeout(guard);
+        window.setTimeout = timeout;
+        out.push([how, result.reason, result.outside, await storedFiles() === files, (await first.file.arrayBuffer()).byteLength === first.bytes]);
+      }
+      const next = await media.export(edit);
+      out.push([next.storedIn, (await next.file.arrayBuffer()).byteLength === next.bytes, await storedFiles() !== files]);
+      await next.release();
+    } finally {
+      window.setTimeout = timeout;
+      engine.close();
+    }
+    return out;
+  });
+  assert.deepEqual(r, [
+    ...['empty', 'short', 'gone', 'hang'].map((how) => [how, 'file-gone', 'storage', true, true]),
+    ['private', true, true],
+  ]);
+});
+
+test('a private file must stay readable through cleanup and checking it can be cancelled', async () => {
+  const r = await page.run(async () => {
+    const engine = new Engine();
+    const media = await engine.open(await bytes('mpeg4.mp4'));
+    const edit = { parts: [{ startUs: 0, endUs: 2e5 }] };
+    const first = await media.export(edit);
+    const stop = new AbortController();
+    let removed = false;
+    const release = engine.exported;
+    engine.exported = async () => {
+      await release();
+      removed = true;
+    };
+    const slice = Blob.prototype.slice;
+    Blob.prototype.slice = function (...args) {
+      const part = slice.apply(this, args);
+      if (part.size === 1 && this.name?.startsWith('pion-ffmpeg-export-')) {
+        if (removed) return new Blob([]);
+        if (!stop.signal.aborted) {
+          queueMicrotask(() => stop.abort());
+          part.arrayBuffer = () => new Promise(() => {});
+        }
+      }
+      return part;
+    };
+    try {
+      const cancelled = await why(() => media.export(edit, { signal: stop.signal }));
+      const kept = !removed && (await first.file.arrayBuffer()).byteLength === first.bytes;
+      const lost = await why(() => media.export(edit));
+      return [cancelled, kept, removed, lost];
+    } finally {
+      Blob.prototype.slice = slice;
+      await first.release();
+      engine.close();
+    }
+  });
+  assert.deepEqual(r, ['cancelled', true, true, 'file-gone']);
+});
+
+test('private exports are removed through the current directory, including when a page releases one twice', async () => {
+  const r = await page.run(async () => {
+    const engine = new Engine();
+    const media = await engine.open(await bytes('mpeg4.mp4'));
+    const edit = { parts: [{ startUs: 0, endUs: 2e5 }] };
+    // Force the default directory on the page. The worker must honour that choice.
+    Object.defineProperty(navigator, 'storageBuckets', { configurable: true, value: undefined });
+    const storage = navigator.storage;
+    const get = storage.getDirectory;
+    const removed = [];
+    let generation = 1;
+    storage.getDirectory = async () => {
+      const dir = await get.call(storage);
+      const remove = dir.removeEntry.bind(dir);
+      const opened = generation;
+      dir.removeEntry = async (name) => {
+        removed.push([opened, generation]);
+        return remove(name);
+      };
+      return dir;
+    };
+    try {
+      const first = await media.export(edit);
+      generation++;
+      const next = await media.export(edit);
+      await first.release();
+      generation++;
+      await Promise.all([next.release(), next.release()]);
+      return removed;
+    } finally {
+      delete navigator.storageBuckets;
+      delete storage.getDirectory;
+      engine.close();
+    }
+  });
+  assert.deepEqual(r, [[2, 2], [3, 3]]);
+});
+
 test('an export that cannot be written says why, leaves nothing and keeps the one before', async () => {
   const r = await page.run(async () => {
     const root = await navigator.storage.getDirectory();
     const files = async () => {
-      const names = [];
-      for await (const name of root.keys()) names.push(name);
-      return names.sort().join();
+      return (await storedNames()).join();
     };
     const out = [];
     const chosen = await root.getFileHandle('chosen-before.mp4', { create: true });
@@ -2334,9 +2665,7 @@ test('an export of a file without any good picture says so and leaves nothing', 
       if (String.fromCharCode(...good.subarray(at + 4, at + 8)) === 'mdat') good.fill(0, at + 8, at + view.getUint32(at));
     }
     const files = async () => {
-      let n = 0;
-      for await (const _ of (await navigator.storage.getDirectory()).keys()) n++;
-      return n;
+      return (await storedNames()).length;
     };
     const why = (work) => work.then(() => 'none', (error) => error.reason);
     const before = await files();

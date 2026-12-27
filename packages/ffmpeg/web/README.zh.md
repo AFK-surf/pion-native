@@ -102,7 +102,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `media.play(edit, { fromUs, maxWidth, maxHeight, sounds, onPicture, onState, takesOver, shiftUs, sameUntilUs })` | 一个 `Playback`，见下文；它会结束上一个（传入正在播放的 `takesOver`，可以交叉淡化） |
 | `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | 对每个时间调用一次 `onPicture({ index, atUs, bitmap })`；如果要由 FFmpeg 解码，给的是那个时间之前的关键帧 |
 | `media.peaks(count, { onProgress, signal })` | 一个 `Float32Array`：把文件分成若干段，每段按 48 kHz 全声道取最响的值，0 到 1；没有声音就报 `no-sound` |
-| `media.denoise({ onProgress, signal })` | 用独立的 `xiph/rnnoise` v0.1.1 Wasm（`dist/rnnoise.wasm`，BSD-3-Clause，首次用到时才按需下载）给人声降噪：按 30 秒分块边解边降（最多 2 个 Web Worker 并行，开头倒放 2 秒热身、段间 2 秒预热拼接、左右声道相同时只算一份），直接写入 OPFS 私有存储（不支持时回落内存 `Blob`），返回缓存的 48 kHz PCM16 WAV `File`/`Blob`（无可用音轨时返回 `null`）。返回的 `File` 在 `media.close()` 之后便无法再读取 |
+| `media.denoise({ onProgress, signal })` | 用独立的 `xiph/rnnoise` v0.1.1 Wasm（`dist/rnnoise.wasm`，BSD-3-Clause，首次用到时才按需下载）给人声降噪：按 30 秒分块边解边降（最多 2 个 Web Worker 并行，开头倒放 2 秒热身、段间 2 秒预热拼接、左右声道相同时只算一份），直接写入 OPFS 私有存储（不支持时回落内存 `Blob`），返回缓存的 48 kHz PCM16 WAV `File`/`Blob`（无可用音轨时返回 `null`）。浏览器若清掉缓存的 WAV，下次用到时会从原片重新降噪。返回的 `File` 在 `media.close()` 之后便无法再读取 |
 | `media.loudness({ denoise, signal })` | 文件按成片声道混音后的积分响度（ITU-R BS.1770-4，单位 LUFS；单声道按双声道同放、多声道按浮点缩成立体声），没有声音、不足 0.4 秒或全片静音时返回 `null`；跑过 `peaks()` 时直接复用同一遍结果；传入 `denoise: true` 时测量降噪后的响度并独立缓存 |
 | `media.samples({ startUs, endUs, signal })` | 一个 `Float32Array`：文件里这一段的声音，最多十分钟，格式是语音识别要的：单声道、每秒 16000 个采样，没有声音的地方是静音；整个文件没有声音就报 `no-sound`，文件在这一段里断掉就报 `incomplete` |
 | `media.lengthUs(edit)` | 剪辑后的视频有多长 |
@@ -271,7 +271,7 @@ playback = media.play(shorter, { takesOver: playback, ...how, onPicture });
 
 **导出的文件有多大**：`videoBitRate` 是画面编码器的平均目标，单位是比特每秒，1000 到 1e9；画面很短或者变化很多时，实际会超过它。这个数是按 H.264 定的；如果只能由 FFmpeg 编码成 MPEG-4 Part 2，会用它的两倍。不写的话，是每像素 0.1 比特，至少 400 kbit/s，和原文件的码率无关。声音另加 160 kbit/s。如果要的码率超过浏览器的 H.264 编码器能接受的（Chrome 接受了 100 Mbit/s，没有接受 300），导出就变成 MPEG-4 Part 2。`plan` 的 `encodedBy` 会事先说明，除非浏览器要到编码时才发现（Chrome 在 370 Mbit/s 时就是这样）：以导出结果里的为准。
 
-**导出到哪里**：给了 `handle`（来自 `showSaveFilePicker`）就写到那里；否则写到浏览器给这个网站的私有磁盘空间；再不行就放在内存里，最多 1 GiB。前两种情况下，`file` 在磁盘上。**私有空间里的那份，只保留到下一次导出成功、调用 `release()` 或者网页关闭为止**；失败或取消的导出不会动它。在那之前请另存一份，或者让用户保存。网页用完后调用 `release()`，把磁盘空间还回去。导出到 `handle` 失败或取消之后，用户刚起名的文件可能会留下，大小是 0 字节：那是文件选择框创建的。引擎分不清它是不是原来就有的，所以如果它仍然是空的，由网页来删掉。
+**导出到哪里**：给了 `handle`（来自 `showSaveFilePicker`）就写到那里；否则写到浏览器给这个网站的私有磁盘空间（支持时用单独的 `pion-ffmpeg` 存储桶，其他情况用默认桶）；再不行就放在内存里，最多 1 GiB。前两种情况下，`file` 在磁盘上。交出私有空间里的成片前，引擎核对文件大小，并读取首尾各一个字节。文件已丢失或无法读取时，导出报 `reason: 'file-gone'`、`outside: 'storage'`。**引擎会把上一份成片保留到下一次导出成功、调用 `release()` 或者网页关闭为止**。导出失败或取消时，引擎会留下上一份。浏览器随时可能清理网站数据，请及时另存。网站数据被清理后，请丢弃原有的私有文件，别再读取。部分旧版 Chromium 读取这些文件时可能连新文件也一起清掉。网页用完后调用 `release()` 释放磁盘空间。导出到 `handle` 失败或取消之后，用户刚起名的文件可能会留下，大小是 0 字节：那是文件选择框创建的。引擎分不清它是不是原来就有的，所以如果它仍然是空的，由网页来删掉。
 
 ## 它怎么工作
 

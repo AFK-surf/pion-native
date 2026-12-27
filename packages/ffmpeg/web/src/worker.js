@@ -555,7 +555,7 @@ const ops = {
   },
 
   /** Streams the file's audio through RNNoise v0.1.1 Wasm in bounded 30 s chunks into OPFS (or memory fallback) as a 48 kHz WAV. */
-  denoiseSound({ file: { blob, info }, name = null, signal, tell }) {
+  denoiseSound({ file: { blob, info }, target, signal, tell }) {
     return outliving(async () => {
       const ff = await ffmpeg();
       const srcChannels = info.audio === null ? 0 : (info.streams[info.audio]?.channels || 0);
@@ -571,7 +571,7 @@ const ops = {
       } catch (error) {
         throw error.code === NO_STREAM ? new FfmpegError(NO_SOUND, 'there is no sound that says what it is') : error;
       }
-      const output = await openOutput(null, name, null, 'wav');
+      const output = await openOutput(null, target, null, 'wav');
       try {
         const expectedSamples = Math.max(1, Math.round((Math.max(info.durationUs, 1) / 1e6) * LOUDNESS_RATE));
         await streamDenoise({
@@ -590,10 +590,10 @@ const ops = {
           onProgress: tell,
           breathe,
         });
-        const wav = await output.close();
-        return { blob: wav, storedIn: output.kind };
+        const wav = await finishOutput(output, tell);
+        return { blob: wav, bytes: output.size, storedIn: output.kind };
       } catch (error) {
-        await output.abort();
+        await discardOutput(output, tell);
         throw error;
       } finally {
         job.close();
@@ -647,7 +647,27 @@ const ops = {
   },
 };
 
-async function exported({ file, edit: given, size, format, copy, sound, sounds = [], overlays = [], handle, name, sink, compact = false, probeCache = null, soundCalibration = null, encoderMemory = null, signal, tell }) {
+// A failed attempt must close its file too. Stop timing it before another attempt starts.
+async function discardOutput(output, tell) {
+  if (output.kind !== 'private') return output.abort();
+  tell({ closing: true });
+  try {
+    await output.abort();
+  } finally {
+    tell({ closing: false });
+  }
+}
+
+async function finishOutput(output, tell) {
+  try {
+    return await output.close(() => tell({ closing: true }));
+  } catch (error) {
+    if (reason(error) === 'file-gone') throw Object.assign(new Error(error.message, { cause: error }), { outside: 'storage' });
+    throw error;
+  }
+}
+
+async function exported({ file, edit: given, size, format, copy, sound, sounds = [], overlays = [], handle, target, sink, compact = false, probeCache = null, soundCalibration = null, encoderMemory = null, signal, tell }) {
   const ff = await ffmpeg();
   seedProbeCache(ff, probeCache);
   seedSoundCalibration(soundCalibration);
@@ -679,7 +699,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
       retryAudio = false;
       signal.throwIfAborted();
       const useSoundEnc = copyHasOutSound ? await getAudioInfo() : null;
-      const output = await openOutput(handle, name, sink, format);
+      const output = await openOutput(handle, target, sink, format);
       try {
         const done = copyPlan.patch
           ? await patchExport(ff, {
@@ -695,10 +715,10 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
             signal,
             onProgress: (progress) => tell({ progress, bytes: output.size, decodedBy: null, encodedBy: null }),
           });
-        const made = await output.close();
+        const made = await finishOutput(output, tell);
         return { ...done, copied: true, patch: Boolean(copyPlan.patch), because: null, encodedUs: copyPlan.encodedUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack, _probeCache: readProbeCache(ff), _soundCalibration: await readSoundCalibration(), _encoderMemory: readEncoderMemory() };
       } catch (error) {
-        await output.abort();
+        await discardOutput(output, tell);
         signal.throwIfAborted();
         if (error.outside === 'audio-encode' && audioInfo !== null) {
           fellBack = error.message;
@@ -720,17 +740,17 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
   for (;;) {
     signal.throwIfAborted();
     const useSoundEnc = transcodeHasOutSound ? await getAudioInfo() : null;
-    const output = await openOutput(handle, name, sink, format);
+    const output = await openOutput(handle, target, sink, format);
     try {
       const done = await naming(how, () => (isGif ? makeGif : transcode)(ff, {
         ...how, output, edit, size, sound, sounds, soundEncoder: useSoundEnc, overlays, encoder, compact, signal,
         onProgress: (progress) => tell({ progress, bytes: output.size, ...madeBy(inputs, encoder) }),
       }));
-      const made = await output.close();
+      const made = await finishOutput(output, tell);
       if (firstBroken !== null && encoder !== null) rememberGoodEncoder(firstBroken, encoder);
       return { ...done, copied: false, patch: false, because: copyReason ?? (fellBack ? 'fallback' : null), encodedUs: done.lengthUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack, _probeCache: readProbeCache(ff), _soundCalibration: await readSoundCalibration(), _encoderMemory: readEncoderMemory() };
     } catch (error) {
-      await output.abort();
+      await discardOutput(output, tell);
       signal.throwIfAborted();
       // The browser said it can and then could not: once more with FFmpeg in its place, for that file.
       const failed = error.input === undefined ? inputs : [inputs[error.input]];

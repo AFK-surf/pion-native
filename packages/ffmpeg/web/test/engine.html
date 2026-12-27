@@ -13,6 +13,17 @@
 <script type="module">
   import { Engine } from '../src/engine.js';
 
+  // Count both the default directory and the bucket used for new temporary files.
+  window.storedNames = async () => {
+    const roots = [await navigator.storage.getDirectory()];
+    if ((await navigator.storageBuckets?.keys())?.includes('pion-ffmpeg')) {
+      roots.push(await (await navigator.storageBuckets.open('pion-ffmpeg')).getDirectory());
+    }
+    const names = [];
+    for (const root of roots) for await (const name of root.keys()) if (!name.includes('.lock')) names.push(name);
+    return names.sort();
+  };
+
   const $ = (id) => document.getElementById(id);
   const s = (us) => (us / 1e6).toFixed(2);
   const engine = new Engine();

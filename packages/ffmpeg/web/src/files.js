@@ -344,52 +344,178 @@ class HandleOutput {
 
 const PREFIX = 'pion-ffmpeg-export-'; // of nothing that the page itself would keep there
 
-/** The origin's private storage, or null where the browser has none, as in private windows of some. */
-const privateStorage = async () => (navigator.locks && (await navigator.storage?.getDirectory?.().catch(() => null))) || null;
+// Keep temporary files apart from the page's data where possible. After site
+// data is cleared, old and new default buckets can still share a directory on
+// disk in Chromium 149. Closing an old writer can then destroy a NEW file in
+// another tab. Named buckets get a separate directory on each creation.
+const BUCKET = 'pion-ffmpeg';
 
-/**
- * A name in the private storage for an export, an `mp4` or a `gif`, for the page to hold: a lock of that name tells the workers of
- * all pages that the file is still wanted. `letGo` ends that and removes the file. Null without such storage.
- */
-export async function reserve(format) {
-  const root = await privateStorage();
-  if (root === null) return null;
-  const name = `${PREFIX}${crypto.randomUUID()}.${format}`;
-  const free = await new Promise((held, failed) => {
-    navigator.locks.request(name, () => new Promise((resolve) => held(resolve))).catch(failed);
-  });
-  const letGo = async () => {
-    // A worker that was ended keeps the file for a moment more. What is still there after that goes with the next export.
-    for (let wait = 10; wait < 2000; wait *= 2) {
-      const gone = await root.removeEntry(name).then(() => true, (error) => error.name === 'NotFoundError');
-      if (gone) break;
-      await new Promise((resolve) => setTimeout(resolve, wait));
+async function privateStorage(bucket, creating = false) {
+  try {
+    let storage = navigator.storage;
+    if (bucket) {
+      // Keep any protection the page already has. Never ask for permission here.
+      const keep = creating && await storage.persisted?.().catch(() => false);
+      storage = await navigator.storageBuckets.open(BUCKET, keep ? { persisted: true } : {});
     }
-    free();
-  };
-  return { name, letGo };
+    return await storage.getDirectory();
+  } catch {
+    return null;
+  }
 }
 
-/** Removes unlocked temporary export/denoise files left behind in OPFS by closed tabs. */
-export async function sweepPrivate(root = null) {
-  const dir = root ?? (await privateStorage());
-  if (dir === null) return;
-  const names = [];
-  for await (const name of dir.keys()) if (name.startsWith(PREFIX)) names.push(name);
-  if (names.length === 0) return;
-  const { held } = await navigator.locks.query();
-  for (const name of names) if (!held.some((lock) => lock.name === name)) await dir.removeEntry(name).catch(() => {});
+// A stuck filesystem must not keep the page waiting for a file or its lock forever.
+export async function storageReply(work, ms, signal) {
+  let timer;
+  let cancel;
+  try {
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new DOMException('Storage did not answer.', 'TimeoutError')), ms);
+      cancel = () => reject(signal.reason);
+      if (signal?.aborted) cancel();
+      else signal?.addEventListener('abort', cancel);
+    });
+    return await Promise.race([work, deadline]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+
+// Ask for the current root at removal. After the browser clears a site, using an old
+// bucket's directory handle can make Chromium 149 discard the new directory too.
+async function removePrivate({ name, bucket }) {
+  const root = await privateStorage(bucket);
+  if (root) await root.removeEntry(name);
+}
+
+// Use the current directory even for a file already held by the page. After a
+// bucket change, merely reading an old handle may affect a new file on disk.
+async function privateFile({ name, bucket }) {
+  const root = await privateStorage(bucket);
+  if (!root) throw new DOMException('The file is no longer available.', 'NotReadableError');
+  const handle = await root.getFileHandle(name);
+  return handle.getFile();
+}
+
+// After site data is cleared, Web Locks can still refer to the old default bucket.
+// Keep a zero-byte file open for writing in the same bucket as each export. A sweep
+// cannot remove it while the page holds the writer, even from a newly opened tab.
+const marker = (name) => name + '.lock';
+
+// A page may keep just the File (even a URL made from it) after closing the
+// engine. Its marker must survive collection of the engine and the result.
+const writers = new Set();
+
+async function mark(name) {
+  if (!navigator.storageBuckets || !globalThis.FileSystemFileHandle?.prototype.createWritable) return null;
+  const root = await privateStorage(true, true);
+  if (!root) return null;
+  const file = await root.getFileHandle(marker(name), { create: true });
+  let writer;
+  try {
+    writer = await file.createWritable();
+    // A sweep can remove the marker between creating it and opening the writer.
+    // The writer now holds this name, so restore the entry before publishing it.
+    await root.getFileHandle(marker(name), { create: true });
+    writers.add(writer);
+    return writer;
+  } catch (error) {
+    if (writer) await storageReply(writer.abort(), 5000).catch(() => {});
+    await removePrivate({ name: marker(name), bucket: true }).catch(() => {});
+    throw error;
+  }
+}
+
+/** Reserve a private file for an export or a denoised soundtrack. Null without such storage. */
+export async function reserve(format) {
+  const name = `${PREFIX}${crypto.randomUUID()}.${format}`;
+  const writer = await mark(name).catch(() => null);
+  const target = { name, bucket: !!writer };
+  let free;
+  if (!writer) {
+    if (!navigator.locks || !(await privateStorage(false))) return null;
+    free = await new Promise((held, failed) => {
+      navigator.locks.request(name, () => new Promise((resolve) => held(resolve))).catch(failed);
+    });
+  }
+  const remove = async () => {
+    // A worker that was ended keeps the file for a moment more. The next sweep collects any leftovers.
+    for (let wait = 10; wait < 2000; wait *= 2) {
+      try {
+        await removePrivate(target);
+        return;
+      } catch (error) {
+        if (error.name !== 'NoModificationAllowedError' && error.name !== 'InvalidStateError') return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  };
+  let released;
+  const release = async () => {
+    try {
+      await storageReply(remove(), 5000);
+    } finally {
+      if (writer) {
+        writers.delete(writer);
+        await storageReply(writer.abort(), 5000);
+        await storageReply(removePrivate({ name: marker(name), bucket: true }), 5000);
+      } else free();
+    }
+  };
+  const letGo = () => (released ??= release().catch(() => {}));
+  return { target, letGo, file: () => privateFile(target) };
+}
+
+/** Remove private files left behind by closed pages. Take the list before checking who holds them. */
+export async function sweepPrivate(root = null, bucket = false, ours = null) {
+  if (!root) {
+    // Older versions used the default bucket. Do not create a new one just to sweep it.
+    const old = await privateStorage(false);
+    if (old && navigator.locks) await sweepPrivate(old);
+    if (!(await navigator.storageBuckets?.keys())?.includes(BUCKET)) return;
+    const own = await privateStorage(true);
+    if (own) await sweepPrivate(own, true);
+    return;
+  }
+  const names = new Set();
+  for await (const name of root.keys()) if (name.startsWith(PREFIX)) names.add(name);
+  if (!names.size) return;
+  if (!bucket) {
+    const { held } = await navigator.locks.query();
+    // A fresh worker may be in a different lock group from its page after a reset.
+    const live = new Set(held.map((lock) => lock.name));
+    if (ours && !live.has(ours)) return;
+    for (const name of names) if (!live.has(name)) await root.removeEntry(name).catch(() => {});
+    return;
+  }
+  // Chromium may list the writer's swap file too. Collect the whole group
+  // only after removing its marker. Each reservation has a unique name.
+  const groups = new Map();
+  for (const name of names) {
+    const [data] = name.split('.lock', 1);
+    if (!groups.has(data)) groups.set(data, []);
+    if (name !== marker(data)) groups.get(data).push(name);
+  }
+  for (const [data, files] of groups) {
+    try {
+      await root.removeEntry(marker(data));
+    } catch (error) {
+      if (error.name !== 'NotFoundError') continue; // still open or cannot tell
+    }
+    for (const name of files) await root.removeEntry(name).catch(() => {});
+  }
 }
 
 // A file of the origin's own storage: on disk, but the browser has to hand it over as a download.
 class PrivateOutput {
-  static async open(root, name) {
-    // What nobody can reach any more, of pages that are gone.
-    await sweepPrivate(root);
-    const out = Object.assign(new PrivateOutput(), { root, name });
+  static async open(root, target) {
+    await sweepPrivate(root, target.bucket, target.name);
+    if (target.bucket) await root.getFileHandle(marker(target.name)); // a new bucket lost our reservation
+    const out = Object.assign(new PrivateOutput(), { target });
     try {
-      out.handle = await root.getFileHandle(name, { create: true });
-      out.access = await out.handle.createSyncAccessHandle();
+      const handle = await root.getFileHandle(target.name, { create: true });
+      out.access = await handle.createSyncAccessHandle();
       return out;
     } catch (error) {
       await out.abort();
@@ -433,19 +559,23 @@ class PrivateOutput {
 
   settle() {}
 
-  async close() {
+  async close(onWritten) {
     this.flush();
     this.held = null;
     this.access.flush();
+    // A large flush may take longer than the wait for a reply. close() itself
+    // can block indefinitely after the browser has removed the storage bucket.
+    onWritten?.();
     this.access.close();
-    return this.handle.getFile();
+    this.access = null;
+    return privateFile(this.target);
   }
 
   async abort() {
     this.held = null;
     this.heldSize = 0;
     this.access?.close();
-    await this.root.removeEntry(this.name).catch(() => {});
+    await removePrivate(this.target).catch(() => {});
   }
 }
 
@@ -486,9 +616,18 @@ class MemoryOutput {
   }
 }
 
-/** The best place for an export, an `mp4` or a `gif`: the file the person chose, else `name` in private storage, else memory. */
-export async function openOutput(handle, name, only, format = 'mp4') {
+/** The best place for an export, an `mp4` or a `gif`: the file the person chose, else `target` in private storage, else memory. */
+export async function openOutput(handle, target, only, format = 'mp4') {
   if (handle) return HandleOutput.open(handle);
-  const root = name && only !== 'memory' && globalThis.FileSystemFileHandle?.prototype.createSyncAccessHandle ? await privateStorage() : null;
-  return root === null ? new MemoryOutput(format) : PrivateOutput.open(root, name);
+  if (!target || only === 'memory' || !globalThis.FileSystemFileHandle?.prototype.createSyncAccessHandle) return new MemoryOutput(format);
+  try {
+    const root = await privateStorage(target.bucket);
+    if (!root) throw new DOMException('Cannot open the temporary directory.', 'NotReadableError');
+    return await PrivateOutput.open(root, target);
+  } catch (error) {
+    if (error.name === 'NotFoundError' || error.name === 'NotReadableError') {
+      throw Object.assign(new Error(error.message, { cause: error }), { outside: 'storage' });
+    }
+    throw error;
+  }
 }

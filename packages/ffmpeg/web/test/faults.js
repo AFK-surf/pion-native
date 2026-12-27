@@ -293,7 +293,28 @@ const tooMuch = (bytes) => {
   return take('write');
 };
 if (typeof FileSystemSyncAccessHandle !== 'undefined') {
-  const { write, flush } = FileSystemSyncAccessHandle.prototype;
+  // Record the order across the worker boundary and which directory supplied the file.
+  const dirs = new WeakMap();
+  const { getFileHandle, removeEntry } = FileSystemDirectoryHandle.prototype;
+  FileSystemDirectoryHandle.prototype.removeEntry = function (...args) {
+    if (!args[0].includes('.lock') && take('no-cleanup')) return new Promise(() => {});
+    return removeEntry.apply(this, args);
+  };
+  FileSystemDirectoryHandle.prototype.getFileHandle = async function (name, options) {
+    const handle = await getFileHandle.call(this, name, options);
+    dirs.set(handle, this);
+    const trace = armed.get('trace-file');
+    if (trace) {
+      if (options?.create) trace.root = this;
+      else trace.fresh = trace.root !== this;
+    }
+    return handle;
+  };
+  const { write, flush, close } = FileSystemSyncAccessHandle.prototype;
+  FileSystemSyncAccessHandle.prototype.close = function () {
+    close.call(this);
+    if (armed.has('trace-file')) postMessage({ fault: 'closed-file' });
+  };
   FileSystemSyncAccessHandle.prototype.write = function (data, options) {
     const fault = tooMuch(data.length);
     if (fault === null) return write.call(this, data, options);
@@ -304,9 +325,21 @@ if (typeof FileSystemSyncAccessHandle !== 'undefined') {
   FileSystemSyncAccessHandle.prototype.flush = function () {
     const fault = take('flush');
     if (fault) refuse(fault, this.getSize());
-    return flush.call(this);
+    flush.call(this);
+    if (armed.has('trace-file')) postMessage({ fault: 'flushed-file' });
   };
-  const { createSyncAccessHandle } = FileSystemFileHandle.prototype;
+  const { createSyncAccessHandle, getFile } = FileSystemFileHandle.prototype;
+  FileSystemFileHandle.prototype.getFile = async function () {
+    const trace = take('trace-file');
+    if (trace) postMessage({ fault: trace.fresh ? 'new-root' : 'old-root' });
+    const fault = take('receipt');
+    const file = await getFile.call(this);
+    if (fault?.how === 'hang') return new Promise(() => {});
+    if (fault?.how === 'empty') return new File([], this.name);
+    if (fault?.how === 'short') return file.slice(0, -1);
+    if (fault?.how === 'gone') await dirs.get(this).removeEntry(this.name);
+    return file;
+  };
   FileSystemFileHandle.prototype.createSyncAccessHandle = async function (...args) {
     const fault = take('store');
     if (fault) refuse(fault, 0);

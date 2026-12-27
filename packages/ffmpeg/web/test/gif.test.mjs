@@ -72,9 +72,8 @@ before(async () => {
       return { ...place, image: await createImageBitmap(c.canvas) };
     };
     window.stored = async () => {
-      const names = [];
-      for await (const name of (await navigator.storage.getDirectory()).keys()) names.push(name);
-      return names.sort().join();
+      const names = await storedNames();
+      return names.join();
     };
     window.base64 = (blob) => new Promise((resolve) => {
       const reader = Object.assign(new FileReader(), { onload: () => resolve(reader.result.slice(reader.result.indexOf(',') + 1)) });

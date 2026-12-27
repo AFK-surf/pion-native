@@ -1,2 +1,0 @@
-| In every version and with any FFmpeg, a film or picture with opacity ended the program where `waveform` drew its lines (`waveform=g=green`) or the opacity (`waveform=c=8`) and nothing behind it takes opacity, like an encoder for H.264. So did `histogram=c=15:d=overlay` and `thistogram=c=15` | They draw | Nothing |
-| 每个版本、不管用哪份 FFmpeg，画面带透明度、后面又都不收透明度（例如 H.264 编码器）时，`waveform` 画刻度线（`waveform=g=green`）或画透明度那一路（`waveform=c=8`）会让程序崩溃，`histogram=c=15:d=overlay`、`thistogram=c=15` 也会 | 能画 | 不用改 |

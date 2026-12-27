@@ -1210,6 +1210,12 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.38.0 | 10 位的影片和每色 16 位的画面，交给 `h264_nvenc` 会失败：除了最新的几款，显卡的 H.264 只能编 8 位 | 在这种显卡上编成 8 位。`hevc_nvenc` 保留 10 位 | 不用改 |
+| 0.38.0 | `h264_nvenc`、`hevc_nvenc` 和 `av1_nvenc`（以前要用系统里的 FFmpeg）没写 `bit_rate` 时，`Writer` 不管多大尺寸都编成约 2 Mbit/s，`Transcoder` 按尺寸和帧率给码率 | 按画质来编，需要多少码率就用多少（[实测](#没有-x264-时的-h264)） | 想和以前一样，写 `bit_rate: 2000000L` |
+| 0.38.0 | 在 Linux 和 Windows 上，自带的 FFmpeg 用不了 NVIDIA 显卡，要用就得换成系统里的（`prebuilt = "none"`） | 自带的就能用它解码、编码和缩放（[详情](#nvidia-显卡)）。没有这种显卡的机器一点都不变。有的话，`Hardware::Auto` 会把其他设备不解的影片也交给它。为此，程序旁边的库大了 0.2 MB；下载 Linux 版从小 0.8% 到大 1.2%，Windows 版反而小 1.9%～3.1%，因为这次包压得更紧 | 要用它编码，就在 `has_encoder` 说有的时候写 `h264_nvenc` 或 `hevc_nvenc`。如果只是为了这个才写 `prebuilt = "none"`，可以去掉 |
+| 0.38.0 | 有些滤镜图里 `waveform` 画出来的颜色不对，`ffmpeg` 命令也一样：RGB 画面用 `filter=flat`、`aflat`、`chroma`、`xflat`、`yflat` 时（`format=gbrp,waveform=filter=flat`）；用某些版本的 FFmpeg，高于 8 位的 YUV 画面前面接了按 RGB 处理的滤镜时（`format=yuv420p10,curves=vintage,waveform`）。高于 8 位的画面经过 `extractplanes` 或 `alphaextract` 再接 `histogram`、`thistogram`、`vectorscope` 也会 | 颜色是对的 | 这样的 `waveform` 现在给出的是 YUV 画面，后面要写 `extractplanes=y`，写 `g` 会报错 |
+| 0.38.0 | 每个版本、不管用哪份 FFmpeg，画面带透明度、后面又都不收透明度（例如 H.264 编码器）时，`waveform` 画刻度线（`waveform=g=green`）或画透明度那一路（`waveform=c=8`）会让程序崩溃，`histogram=c=15:d=overlay`、`thistogram=c=15` 也会 | 能画 | 不用改 |
+| 0.38.0 | 用 FFmpeg 7.0 以上时（包自带的那份也是），有些滤镜图一打开程序就崩溃。0.30.1 到 0.37.0，`waveform` 接在几乎什么格式都收的滤镜后面（`drawbox`、`drawgrid`、`negate`、`curves`、`fade`、`colorbalance`、`oscilloscope`、`pixscope`、`datascope`），画面又是 RGB 时会这样，而 `Filter` 收到的画面就是 RGB，例如 `drawbox,waveform`；`thistogram` 接在这类滤镜后面，每个版本都这样；`alphaextract` 接在它们后面、画面是 `nv12` 这类格式时也是。另外，`waveform` 直接接在输入后面会报 `BadGraph`，16 位画面直接接 `histogram`、`vectorscope` 也会 | 前面接什么都能画（画面没有透明度时，`alphaextract` 和别处一样报错）。打开这样的图多花 1 到 5 毫秒，别的图不变 | 不用改。以前照 `message()` 说的在 `waveform` 前面写了 `format=yuv444p` 的，现在可以去掉；去掉后画的是红、绿、蓝，不再是亮度和颜色 |
 | 0.37.0 | 在 Mac 上用系统的 FFmpeg（`prebuilt = "none"`）6.1 到 7.0 时，`hevc_videotoolbox` 编的 HDR 影片在 MP4、MOV、Matroska 里红绿颜色不对，`prores_videotoolbox` 编的 HDR 影片读出来成了普通影片 | 颜色是对的 | 不用改。错在文件里，以前这样编的影片要重新编 |
 | 0.37.0 | 用系统的 FFmpeg 7.0（`prebuilt = "none"`）时，这个包编译不过：不认识 `AV_PKT_DATA_FRAME_CROPPING` | 能编译了 | 不用改 |
 | 0.36.0 | 影片的声音比画面先开始时，`seek(0)` 或者 `seek` 到第一张画面之前的位置，都会直接跳到第一张画面，中间的声音就丢了。MP4、MOV、MPEG-TS、NUT 都这样，WMV 除了 `seek(0)` 也这样，Matroska 只在画面晚约 5 秒以上时这样；`.mpg` 和 `.vob` 多半下一次读就报 `InvalidData` | 声音从 `seek` 去的位置开始，和在影片别处一样 | 不用改 |

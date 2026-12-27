@@ -881,7 +881,7 @@ typedef struct feed feed_t;
 #if !defined(__EMSCRIPTEN__)
 #define FEED_BLOCK  65536
 #if defined(PION_FFMPEG_TESTING)
-#define FEED_BLOCKS 64 // 4 MiB (>= 2 * FEED_MOST so prefetch cannot self-evict; LONG=6 MiB still evicts)
+#define FEED_BLOCKS 96 // 6 MiB: with no more than 2 * FEED_MOST what came ahead would be the oldest there is, and go unread
 #else
 #define FEED_BLOCKS 256 // 16 MiB, so that a file with its sound far from its pictures is not fetched twice
 #endif

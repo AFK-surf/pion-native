@@ -866,10 +866,10 @@ test('an encoder that says it puts pictures ahead of others is not begun with, a
   const title = { color: '#cc2222', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 2 * S, untilUs: 4 * S };
   const cases = { title: [300, title], cut: [150, null, { parts: [{ startUs: S, endUs: 7 * S }] }], whole: [300, null, {}, { copy: 'never' }] };
   for (const [what, [count, ...how]] of Object.entries(cases)) {
-    const made = await runFault({ fault: 'reorder', says: true }, ...how);
+    const made = await runFault({ fault: 'reorder', says: true, width: W }, ...how);
     assert.deepEqual([made.swapped, made.fellBack, made.copied, made.encodedBy], what === 'whole' ? [0, null, false, 'browser'] : [0, null, true, null], what);
     assert.equal((await rawFrames(made.path)).length, count, what);
-    const alone = await runFault({ fault: 'reorder', says: true, alone: true }, ...how);
+    const alone = await runFault({ fault: 'reorder', says: true, width: W, alone: true }, ...how);
     assert.deepEqual([alone.swapped > 0, typeof alone.fellBack, alone.copied, alone.encodedBy], [true, 'string', false, 'ffmpeg'], `${what}, without Baseline`);
     assert.equal((await rawFrames(alone.path)).length, count, `${what}, without Baseline`);
   }

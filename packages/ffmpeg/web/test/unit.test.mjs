@@ -2669,11 +2669,17 @@ test('an encoder that says it puts pictures ahead of others gives way to Baselin
   const now = performance.now;
   const open = new Set(); // encoders and pictures that nobody closed
   let tried = [];
+  let tick;
+  let time = 0;
+  const advance = (ms) => { time += ms; tick(); };
+  let sent = [];
   let [gives, takes] = [null, /./];
   globalThis.VideoFrame = class {
-    constructor(data, { codedWidth, codedHeight }) {
+    constructor(data, { codedWidth, codedHeight, timestamp }) {
       if (gives === 'no picture') throw new TypeError('As the test wants it.');
-      assert.equal(data.length, (codedWidth * codedHeight * 3) / 2);
+      if (data instanceof VideoFrame) assert.ok(open.has(data));
+      else assert.equal(data.length, (codedWidth * codedHeight * 3) / 2);
+      this.timestamp = timestamp;
       open.add(this);
     }
     close() { open.delete(this); }
@@ -2688,9 +2694,35 @@ test('an encoder that says it puts pictures ahead of others gives way to Baselin
       if (gives === 'no encoder') throw new TypeError('As the test wants it.');
       this.state = 'configured';
     }
-    encode() { this.encodeQueueSize = 1; }
+    encode(frame) {
+      assert.ok(open.has(frame));
+      sent.push(frame.timestamp);
+      this.encodeQueueSize++;
+    }
     async flush() {
       if (gives === 'nothing') return new Promise(() => {});
+      if (gives === 'takes four' || gives === 'slow' || gives === 'takes all' || gives === 'one out') {
+        const left = Math.max(0, this.encodeQueueSize - 4);
+        this.encodeQueueSize = gives === 'takes all' ? 0 : left;
+        advance(100);
+        advance(300);
+        advance(2000); // time spent off the page must not count
+        advance(300);
+        if (gives === 'one out') {
+          const bytes = headerOf(HEADERS.safari.high);
+          this.to.output({ type: 'key', byteLength: bytes.length, copyTo: (to) => to.set(bytes) }, {});
+          advance(750); // one queued, with output
+        }
+        if (gives === 'takes four' && left > 0) {
+          advance(200);
+          return new Promise(() => {});
+        }
+        this.encodeQueueSize = 0;
+        advance(300);
+        advance(800); // pictures accepted but still being encoded
+        await Promise.resolve(); // let any timeout win the race with flush
+        gives = HEADERS.safari.high;
+      }
       this.encodeQueueSize = 0;
       if (gives === 'an error') return this.to.error(new Error('As the test wants it.'));
       const bytes = headerOf(gives);
@@ -2759,6 +2791,29 @@ test('an encoder that says it puts pictures ahead of others gives way to Baselin
     // HEVC and Baseline are not asked, nor is what is not there.
     fresh(HEADERS.windows.high);
     for (const config of [configOf('hvc1.1.6.L120.B0'), configOf('avc1.42e028'), null]) assert.deepEqual(await asked(config), [config, 0]);
+    // Some encoders take four and wait for a flush. With one picture still queued the flush cannot run.
+    performance.now = () => time;
+    globalThis.setInterval = (work) => { tick = work; };
+    for (const config of [high, main]) {
+      fresh('takes four');
+      sent = [];
+      const baseline = { ...config, codec: 'avc1.42e028' };
+      assert.deepEqual(await asked(config), [baseline, 1]);
+      assert.deepEqual(sent, [0, 33333, 66667, 100000, 133333]);
+      assert.equal(isBrokenEncoder(config), false);
+      const known = readEncoderMemory();
+      resetBrokenEncoders();
+      seedEncoderMemory(known);
+      assert.deepEqual(await asked(config), [baseline, 0]);
+      // If Baseline cannot do this size, leave the normal fallback alone.
+      takes = /^avc1[.](?!42)/;
+      assert.deepEqual(await asked(config), [config, 0]);
+    }
+    for (const kind of ['slow', 'takes all', 'one out']) {
+      fresh(kind);
+      assert.deepEqual(await asked(high), [high, 1]);
+      assert.equal(isBrokenEncoder(high), false);
+    }
     // From one that gives nothing it goes on after four seconds, which take a fiftieth of that here, and nobody asks it again.
     fresh('nothing');
     const began = now.call(performance);

@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { promisify } from 'node:util';
+import { gunzipSync } from 'node:zlib';
 import { launch } from './chrome.mjs';
 import { serve } from '../serve.mjs';
 import { h264SpsInfo } from '../src/codecs.js';
@@ -19,6 +20,21 @@ const S = 1e6;
 const [SMALL, LARGE] = [{ width: 320, height: 180, fps: 10 }, { width: 1280, height: 720, fps: 10 }];
 // Red, green, blue and skin, one beside the other: by the other matrix each is off by 13 or more somewhere, by its encoder by 6 at most.
 const PATCHES = [[200, 40, 32], [40, 160, 60], [40, 60, 200], [220, 180, 150]];
+// Nine steps of grey from black to white (0, 32, ..., 255), in 288 x 64 full-range BT.709 H.264 (0.5 s at 10 fps).
+const GREYS = [0, 32, 64, 96, 128, 160, 192, 224, 255];
+const FULL_RANGE_GREYS = [
+  'H4sIADu0MGsC/41UTWgkRRSunpiQDXqRFUSClBo14Mykq2fMZgYaEsPiBFbYg4YVXdua6up0M1VdPVU1k5k9DeJBBEFYWGRR0KMHz3oRFLwsgoIXDXjxInrR',
+  'i/fxVWfGzEZ3seiq9+r91/eqGiGEEzsuMqMkQhXkKMyADhmRRZMgtPScVGqIEBJymMborrH0G0LeX8hD7jsb3t1W5/e76L6jAt+h1bQH/Ou2V+Zc+nc0yIvu',
+  'n+e/8nr4nwI2eGwN0HUujD3zmMUtfb3vZJxRYLCMz599E+ZF9Mo35aaWxkLPNcMs5ouWh7BXHZrHgjsbbyyzPHHeQ1kGXSxzIz7VrceaJwvHeHCgBZ4V2DK2',
+  'K4D/zFgTL9h85Jp2DyjcwXdRB5jOXPDIFbDfJnXSqhOfYJF1R8F2c8Hl0ekU1gZY7XsvfLU2/QU9dgT0xHsy+2J1dc11peKWzcc3rrzvoZX028l+deIO1rV6',
+  'hmi1mAcztkR7XtwyQg84/iIcYlHu5jrI2DnZ8oxugu7GQpEgr3wCdG02L8wmxGXqLMbSa0DpILaum69KXlI3nljsHHRb06IQi8BVs9PrsfGpVarsDC2dS4QB',
+  'wgQgvAQINmC7mmgOra98L8EIaHNleTr1f778+5e/nnQ+v1X9CZ889cefDmZcw0xpjgmwukH8HdwgnLSSFig6dTDYeunq5RdrTbx3uA+WMWeg2FfFWPDE4sD3',
+  'G7XADxogTK0t2ltbx8fHdXfxlKB5XemjLZelnlopwEYVNlO5aWNGu5SFPobLFTZwzLtCsV5I2n7bxzSnYmx46I9gPyKEYMnDlI+wGXSBu4QLMw6JWyMdh6Tu',
+  'gxMsWGYjHkcuovOINM2PeEi2MUu1kjQCV4Kt5kJkBrid0U7MLJTA+hLWmNP4hsp5GJAqZEyosVFhelkBprMA/SJSSWK4DWsBtqkGDxMGWCjVoylsormMYCMy',
+  'xs8EPs51mYNlklpXR5ZbrgUFI5B3xUDTccSULGhZEUAE/50shxBgqKmzSTSV3IU65tlRagvgenwM6jB4fs5G8KBD4mPDeM7ZwIZNH5cBHCqam9QhzkLWL7CE',
+  'p8EBY9wvnEdWAF7QG4ATfGg/9JF7QJy/83b7mU300Nd37ryLKtd+0N0JutX88IOP0dPvPQuKC+zgHoprBz9eH/yv7w1ItLJ3u7V7MDnlXr768JvuRe3d7k5u',
+  'njJvTW7+DXYwfLoiBgAA',
+];
 
 let dir, server, chrome, page;
 const at = (name) => join(dir, name);
@@ -82,7 +98,7 @@ async function saying(name, to, box, headers) {
 }
 
 /** The colours of the patches in the browser's own player, at each of `times` in seconds. */
-async function shown(name, times, isBoxed = true) {
+async function shown(name, times, isBoxed = true, count = PATCHES.length) {
   let media = name;
   if (!isBoxed) {
     const data = await readFile(at(name));
@@ -118,7 +134,7 @@ async function shown(name, times, isBoxed = true) {
     video.removeAttribute('src');
     video.load();
     return seen;
-  }, media, times, PATCHES.length);
+  }, media, times, count);
 }
 
 /** The checksum of each picture as the file has it. */
@@ -238,5 +254,67 @@ test('films that are joined and copied all say the same of their colours, whatev
   for (const isBoxed of [true, false]) {
     const seen = await shown('joined.mp4', [0.7, 1.8, 2.6, 3.3, 5], isBoxed);
     assert.ok(seen.every((one) => isNear(one, PATCHES, 7)), JSON.stringify(seen));
+  }
+});
+
+/** That the nine steps of grey of the film `name` are what they should be, as a single picture and in an export; and who decoded that. */
+async function greysStay(name) {
+  const expected = GREYS.map((v) => [v, v, v]);
+  const frame = await page.run(async (name, count) => {
+    const media = await engine.open(await (await fetch(`/media/${name}`)).blob());
+    const bmp = await media.frame(200_000);
+    const c = new OffscreenCanvas(bmp.width, bmp.height).getContext('2d', { willReadFrequently: true });
+    c.drawImage(bmp, 0, 0);
+    const y = bmp.height / 2;
+    const got = Array.from({ length: count }, (_, i) => [...c.getImageData((i + 0.5) * (bmp.width / count), y, 1, 1).data.slice(0, 3)]);
+    bmp.close();
+    await media.close();
+    return got;
+  }, name, GREYS.length);
+  assert.ok(isNear(frame, expected, 4), `${name} frame: ${JSON.stringify(frame)}`);
+  const out = `out-${name}.mp4`;
+  const { decodedBy, fellBack } = await exported(name, out, {}, { copy: 'never' });
+  for (const isBoxed of [true, false]) {
+    const [seen] = await shown(out, [0.2], isBoxed, GREYS.length);
+    assert.ok(isNear(seen, expected, 4), `${name} export (${isBoxed ? 'boxed' : 'bare'}): ${JSON.stringify(seen)}`);
+  }
+  return { decodedBy, fellBack };
+}
+
+const fullGreys = () => writeFile(at('full-greys.mp4'), gunzipSync(Buffer.from(FULL_RANGE_GREYS.join(''), 'base64')));
+
+test('a full-range film keeps all nine steps of grey from black to white, on screen and in an export', async () => {
+  await fullGreys();
+  const boxes = GREYS.map((v, i) => `drawbox=x=${i * 32}:y=0:w=32:h=64:color=0x${Buffer.from([v, v, v]).toString('hex')}:t=fill`);
+  await ffmpeg('-f', 'lavfi', '-i', `color=black:s=288x64:r=10:d=0.5,format=gbrp,${boxes}`, '-vf',
+    'scale=out_color_matrix=bt709:out_range=pc:flags=accurate_rnd+full_chroma_int,format=yuvj420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=full',
+    '-c:v', 'ffv1', at('full-greys.mkv'));
+  for (const name of ['full-greys.mp4', 'full-greys.mkv']) await greysStay(name);
+});
+
+test('it keeps them where the browser squashes full range too, as Firefox does on a Mac, and the browser still decodes it', async () => {
+  await fullGreys();
+  await page.run(() => {
+    const [Real, plain] = [Worker, engine];
+    window.Worker = class extends Real {
+      constructor(url, options) {
+        super(String(url).replace('/src/worker.js', '/test/worker.js'), options);
+      }
+    };
+    window.engine = new Engine();
+    for (const who of ['screen', 'exporter']) {
+      engine[who].start();
+      engine[who].worker.postMessage({ fault: 'squashed' });
+    }
+    window.Worker = Real;
+    window.unsquash = () => {
+      engine.close();
+      window.engine = plain;
+    };
+  });
+  try {
+    assert.deepEqual(await greysStay('full-greys.mp4'), { decodedBy: 'browser', fellBack: null });
+  } finally {
+    await page.run(() => unsquash());
   }
 });

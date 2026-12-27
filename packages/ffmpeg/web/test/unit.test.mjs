@@ -16,7 +16,7 @@ import { sweepPrivate } from '../src/files.js';
 import { dirtyIntervalsOf, patchExport, planPatch } from '../src/patch.js';
 import { COPY, CUT, FfmpegError, Reader, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
-import { copyPictures, Pump, transcode } from '../src/transcode.js';
+import { copyPictures, Pump, push, transcode } from '../src/transcode.js';
 import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, frameStartUs, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, overlayLayout, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { Duck, DUCK_WARMUP_SPANS_US, heard, Mix, mixFor } from '../src/mix.js';
@@ -630,6 +630,131 @@ test('a codec description that is cut short is not read beyond its end', async (
   } finally {
     delete globalThis.VideoDecoder;
   }
+});
+
+test('decoderFor asks once how the browser hands out full range, and goes by it', async (t) => {
+  const makeFake = (format, left, right, { fullRange = true, isStuck = false, hasSoftware = true } = {}) => {
+    let probes = 0;
+    class FakeDecoder {
+      static async isConfigSupported({ hardwareAcceleration }) { return { supported: hasSoftware || hardwareAcceleration !== 'prefer-software' }; }
+      constructor({ output }) { this.output = output; this.state = 'unconfigured'; }
+      configure(cfg) { this.cfg = cfg; this.state = 'configured'; }
+      decode() {
+        probes++;
+        if (isStuck) return;
+        const { codedWidth: w, codedHeight: h } = this.cfg;
+        const isRgb = /^(RGB|BGR)/.test(format);
+        const stride = isRgb ? w * 4 : w;
+        const size = isRgb ? stride * h : (w * h * 3) / 2;
+        this.output({
+          format,
+          colorSpace: { matrix: 'bt709', fullRange },
+          allocationSize: () => size,
+          async copyTo(buf) {
+            const out = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+            if (isRgb) {
+              for (let y = 0; y < h; y++) {
+                for (let x = 0; x < w; x++) {
+                  const v = x < w / 2 ? left : right;
+                  const p = y * stride + x * 4;
+                  out[p] = out[p + 1] = out[p + 2] = v;
+                  out[p + 3] = 255;
+                }
+              }
+            } else {
+              for (let y = 0; y < h; y++) {
+                for (let x = 0; x < w; x++) out[y * stride + x] = x < w / 2 ? left : right;
+              }
+            }
+            return [{ offset: 0, stride }];
+          },
+          close() {},
+        });
+      }
+      flush() { return isStuck ? new Promise(() => {}) : Promise.resolve(); }
+      close() { this.state = 'closed'; }
+    }
+    return { FakeDecoder, count: () => probes };
+  };
+  // Headers that x264 wrote: full range, the same with fields, and nothing of full range.
+  const [full, fields, limited] = ['AULAH//hABxnQsAf2gFAFuwFuBAQCgAAAwACAAADAHgeMGVAAQAFaM4CvIA=', 'AWQAIP/hAB5nZAAgrNlAUAu/LgLcBAQFAAADAAEAAAMAPB8WLZYBAAVo/oM8sP34+AA=',
+    'AULAH//hABxnQsAf2gFAFuwFqBAQCgAAAwACAAADAHgeMGVAAQAFaM4CvIA='].map((avcc) => ({ description: Uint8Array.from(Buffer.from(avcc, 'base64')) }));
+  const configs = {
+    h264: full,
+    hevc: { description: Uint8Array.from({ length: 23 }, (_, i) => (i < 2 ? 1 : 0)) },
+    vp9: { profile: 0, depth: 8 },
+    av1: { description: new Uint8Array([0x81, 8, 0, 0]), depth: 8 },
+  };
+  // What decodes such a stream: 'FFmpeg', or the browser, `squashed` where `push` is told so and `software` where that has to do it.
+  const by = async (codec, more = {}, header = configs[codec]) => {
+    const stream = { codec, width: 288, height: 64, matrix: 1, fullRange: true, ...more };
+    const config = await decoderFor(stream, header);
+    if (config === null) return 'FFmpeg';
+    assert.deepEqual([config.codedWidth, config.colorSpace.fullRange], [stream.width, stream.fullRange]);
+    return ['browser', stream.isSquashed && 'squashed', config.hardwareAcceleration === 'prefer-software' && 'software'].filter(Boolean).join(', ');
+  };
+  const savedChunk = globalThis.EncodedVideoChunk;
+  globalThis.EncodedVideoChunk = class { constructor(init) { Object.assign(this, init); } };
+  try {
+    // As Firefox does it on a Mac: BGRX in which black is 16 and white 235, called full.
+    const squashing = makeFake('BGRX', 16, 235);
+    globalThis.VideoDecoder = squashing.FakeDecoder;
+    for (const codec of Object.keys(configs)) assert.equal(await by(codec, { fullRange: false }), 'browser', codec);
+    assert.equal(squashing.count(), 0, 'nothing is asked for a film in limited range');
+    assert.deepEqual([await by('h264'), await by('vp9'), await by('av1'), await by('hevc')], ['browser, squashed', 'browser, software', 'browser, software', 'FFmpeg']);
+    // Not all H.264 comes squashed: what has fields or few rows does not, nor what says nothing of full range itself, only its container.
+    assert.deepEqual([await by('h264', { width: 128 }), await by('h264', { width: 126 }), await by('h264', { height: 62 })], ['browser, squashed', 'FFmpeg', 'FFmpeg']);
+    assert.deepEqual([await by('h264', {}, fields), await by('h264', {}, limited)], ['FFmpeg', 'FFmpeg']);
+    assert.deepEqual([await by('h264', { width: 126, onlyBrowser: true }), await by('hevc', { onlyBrowser: true })], ['browser', 'browser']);
+    assert.equal(squashing.count(), 1, 'it is asked once');
+
+    // No decoder in software; and levels that are wrong in another way, or in YUV, which `push` cannot put right.
+    globalThis.VideoDecoder = makeFake('BGRX', 16, 235, { hasSoftware: false }).FakeDecoder;
+    assert.deepEqual([await by('vp9'), await by('av1', { onlyBrowser: true })], ['FFmpeg', 'browser']);
+    for (const [format, left, right, more] of [['BGRX', 40, 200], ['I420', 16, 235], ['NV12', 0, 255, { fullRange: false }]]) {
+      globalThis.VideoDecoder = makeFake(format, left, right, more).FakeDecoder;
+      assert.deepEqual([await by('h264'), await by('vp9')], ['FFmpeg', 'browser, software'], format);
+    }
+
+    // Firefox on Windows, Chrome, and Safari, which makes limited range of it and says so.
+    for (const [format, left, right, more] of [['BGRX', 0, 255], ['I420', 0, 255], ['NV12', 16, 235, { fullRange: false }]]) {
+      const right_ = makeFake(format, left, right, more);
+      globalThis.VideoDecoder = right_.FakeDecoder;
+      for (const codec of Object.keys(configs)) assert.equal(await by(codec), 'browser', `${codec} by ${format}`);
+      assert.equal(right_.count(), 1, format);
+    }
+
+    // One that never answers does not hold up the film, and is asked again for the next.
+    const stuck = makeFake('BGRX', 16, 235, { isStuck: true });
+    globalThis.VideoDecoder = stuck.FakeDecoder;
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const times of [1, 2]) {
+      const answer = by('h264');
+      await new Promise(setImmediate);
+      t.mock.timers.tick(3000);
+      assert.deepEqual([await answer, stuck.count()], ['browser', times]);
+    }
+  } finally {
+    delete globalThis.VideoDecoder;
+    if (savedChunk === undefined) delete globalThis.EncodedVideoChunk;
+    else globalThis.EncodedVideoChunk = savedChunk;
+  }
+});
+
+test('of RGB from the browser FFmpeg is told whether it was squashed, whatever the browser calls it', async () => {
+  const told = async (format, fullRange, stream) => {
+    let said;
+    const job = { frame: () => [{ offset: 0, stride: 0 }], push: (...given) => { said = given; } };
+    await push({ heap: new Uint8Array(4) }, job, { format, visibleRect: { width: 1, height: 1 }, colorSpace: { matrix: 'bt709', fullRange }, copyTo: async () => {} }, 0, 40_000, { matrix: 1, ...stream });
+    return said;
+  };
+  for (const fullRange of [true, false, null]) {
+    assert.deepEqual(await told('BGRX', fullRange, {}), [0, 40_000, 1, true, 2, 2]);
+    assert.deepEqual(await told('BGRX', fullRange, { isSquashed: true }), [0, 40_000, 1, false, 2, 2]);
+    for (const isSquashed of [true, false]) assert.equal((await told('NV12', fullRange, { isSquashed }))[3], fullRange ?? false);
+  }
+  // Of a picture without a format the browser itself makes RGB.
+  assert.equal((await told(null, false, { isSquashed: true }))[3], true);
 });
 
 test('a decoder that starts in the middle does not get the pictures that need what was before', async () => {

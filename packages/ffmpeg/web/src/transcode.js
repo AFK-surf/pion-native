@@ -2,7 +2,7 @@
 // the pictures are decoded and encoded by the browser where it can, else by FFmpeg.
 
 import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
-import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, normalizeBridgeChunk, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
+import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, normalizeBridgeChunk, RGB, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
 import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
 import { AUDIO_BIT_RATE, audioFilters, framesUntil, jobCovers, jobParts, jobViews, layered, lengthUs, mpeg4Rate, OTHER_PRIMARIES, outputRate, overlayLayout, SOUND_RATE, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US } from './pace.js';
@@ -120,8 +120,11 @@ class Mark {
 /** Whether `picture` has no format that FFmpeg knows: it lies on the graphics card, and can only be had as RGB. */
 export const isSurface = ({ format }) => !FORMATS[format];
 
-/** Gives a picture of the browser's decoder to the filters of `job`; `hdr`, `matrix` and `onlyBrowser` are those of its stream, `wide` its primaries where they are to be changed. */
-export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, onlyBrowser, wide }, scratch = null) {
+/**
+ * Gives a picture of the browser's decoder to the filters of `job`; `hdr`, `matrix`, `onlyBrowser` and `isSquashed` (`decoderFor`) are those of its
+ * stream, `wide` its primaries where they are to be changed.
+ */
+export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, onlyBrowser, isSquashed = false, wide }, scratch = null) {
   const { width, height } = picture.visibleRect;
   const isRgb = isMadeRgb(picture, { hdr, matrix, onlyBrowser }); // throws where FFmpeg is to decode
   const format = isSurface(picture) ? 'RGBA' : picture.format;
@@ -143,7 +146,9 @@ export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, o
   // Browsers guess where a file does not say it, each in its way, and Safari says BT.709 even where the file names another
   // one. So it is as the file has it, as when FFmpeg decodes; the browser is asked only where that is not known.
   const said = matrix < 1 || (named === 'rgb' && !isRgb) ? (MATRICES[named] ?? 2) : matrix;
-  job.push(ptsUs, durationUs, said, fullRange ?? false, primaries, transfer);
+  // RGB is full range whatever the browser says of the film, unless its decoder squashed it.
+  const isFull = RGB.test(format) ? !(isRgb && isSquashed) : (fullRange ?? false);
+  job.push(ptsUs, durationUs, said, isFull, primaries, transfer);
 }
 
 /** The planes of a yuv420p picture in `heap`, one after the other with nothing between their rows. */

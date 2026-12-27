@@ -10691,6 +10691,7 @@ static const test_t TESTS[] = {
     {test_delay_unspent, "delay unspent", ONE_THREAD},
     {test_delay_late_pictures, "delay with late pictures", ONE_THREAD},
     {test_rest_of_frame, "rest of a frame", ONE_THREAD},
+    {test_rest_of_frame_feed, "rest of a frame on a feed", MAY_WAIT},
     {test_split_sound, "split sound", ONE_THREAD},
     {test_torn_sound, "torn sound", ONE_THREAD},
     {test_transcode_rest, "transcode rest", 0},

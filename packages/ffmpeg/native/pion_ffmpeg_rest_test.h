@@ -77,6 +77,44 @@ static int rest_frames(const char *path, int64_t from) {
     return rc < 0 ? rc : FFMIN(sounds, pictures);
 }
 
+typedef struct {
+    int64_t feed, len, cut, tail;
+    const uint8_t *data;
+    int fail, opened; // fail: 0 pause at `cut`, 1 call `feed_fail` at `cut`
+} vob_feed_t;
+
+static void *vob_feed_serve(void *arg) {
+    vob_feed_t *v = arg;
+    int64_t range[2];
+    int rc = 0;
+    while ((rc = pion_ffmpeg_feed_next(v->feed, range)) == 1) {
+        int64_t from = range[0], end = range[0] + range[1];
+        if (from >= v->cut && from < v->tail) {
+            if (!__atomic_load_n(&v->opened, __ATOMIC_ACQUIRE)) {
+                sleep_ms(1);
+                continue;
+            }
+            if (v->fail) {
+                EQ(pion_ffmpeg_feed_fail(v->feed), 0);
+            }
+            return NULL;
+        }
+        int64_t cap = from < v->cut ? v->cut : v->len;
+        if (end > cap) {
+            end = cap;
+        }
+        for (int64_t at = from; at < end;) {
+            int64_t n = end - at > 65536 ? 65536 : end - at;
+            rc = pion_ffmpeg_feed_give(v->feed, at, v->data + at, n);
+            if (rc != 1) {
+                break;
+            }
+            at += n;
+        }
+    }
+    return NULL;
+}
+
 static void test_rest_of_frame(void) {
     char path[512];
     for (int ac3 = 0; ac3 < 2; ac3++) {
@@ -265,6 +303,359 @@ static void test_rest_of_frame(void) {
         EQ(pion_ffmpeg_inspect_close(h), 0);
         EQ(remove(path), 0);
     }
+    // In a VOB (MPEG-PS), when the 7-byte header of an AC-3 frame is split across two PES packs
+    // (1-6 bytes at the end of the previous pack), raw `av_read_frame` stamps that frame with the
+    // next pack's pos and PTS (same as the following frame, 32 ms late). `read_on` (`fix_vob_ac3`)
+    // steps it back by one frame duration for Reader, FrameReader, and PacketReader alike.
+    if (avcodec_find_encoder(AV_CODEC_ID_AC3) != NULL && av_guess_format("vob", NULL, NULL) != NULL &&
+        av_guess_format("dvd", NULL, NULL) != NULL) {
+        for (int with_video = 0; with_video < 2; with_video++) {
+            char vob[512];
+            at(vob, with_video ? "split_hdr_v.vob" : "split_hdr_a.vob");
+            if (!with_video) {
+                int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {
+                    [6] = 1, [9] = 1, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 384000};
+                int64_t w = writer(vob, NAMES("vob\0\0\0\0\0ac3\0"), cfg);
+                CHECK(w > 0);
+                int16_t pcm[1536 * 2];
+                for (int i = 0; i < 125; i++) {
+                    sound(pcm, i * 1536, 1536);
+                    EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, 1536 * 4), 0);
+                }
+                EQ(pion_ffmpeg_writer_finish(w), 0);
+                EQ(pion_ffmpeg_writer_close(w), 0);
+            } else {
+                int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {
+                    [0] = 1, [1] = W, [2] = H, [3] = FPS, [4] = 1, [5] = 400000, [6] = 1, [9] = 1,
+                    [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 384000};
+                int64_t w = writer(vob, NAMES("dvd\0\0mpeg2video\0\0g=12\0ac3\0"), cfg);
+                CHECK(w > 0);
+                uint8_t rgba[W * H * 4];
+                int16_t pcm[1920 * 2];
+                for (int i = 0; i < 9 * FPS; i++) {
+                    memset(rgba, (i * 11) & 255, sizeof(rgba));
+                    EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), PION_FFMPEG_UNKNOWN), 1);
+                    sound(pcm, i * 1920, 1920);
+                    EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, 1920 * 4), 0);
+                }
+                EQ(pion_ffmpeg_writer_finish(w), 0);
+                EQ(pion_ffmpeg_writer_close(w), 0);
+            }
+            // Confirm raw av_read_frame hits a split-7-byte-header AC-3 frame and note its true time.
+            int64_t split_us = PION_FFMPEG_UNKNOWN;
+            {
+                AVFormatContext *f = NULL;
+                AVPacket *p = av_packet_alloc();
+                CHECK(p != NULL && avformat_open_input(&f, vob, NULL, NULL) >= 0 && avformat_find_stream_info(f, NULL) >= 0);
+                int aidx = av_find_best_stream(f, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+                CHECK(aidx >= 0);
+                int64_t start = f->start_time != AV_NOPTS_VALUE ? f->start_time : 0;
+                int64_t prev_pos = -2, prev_pts = AV_NOPTS_VALUE;
+                while (av_read_frame(f, p) >= 0) {
+                    if (p->stream_index == aidx) {
+                        if (prev_pos >= 0 && p->pos == prev_pos && p->pts != AV_NOPTS_VALUE && p->pts == prev_pts) {
+                            int64_t dur = p->duration > 0 ? p->duration : 2880;
+                            split_us = av_rescale_q(p->pts - dur, f->streams[aidx]->time_base, (AVRational){1, 1000000}) - start;
+                            av_packet_unref(p);
+                            break;
+                        }
+                        prev_pos = p->pos;
+                        prev_pts = p->pts;
+                    }
+                    av_packet_unref(p);
+                }
+                av_packet_free(&p);
+                avformat_close_input(&f);
+            }
+            CHECK(split_us != PION_FFMPEG_UNKNOWN && split_us >= 300000);
+            // Reader: linear timestamps monotonic (32 ms steps) + seek around split_us hits exact frame.
+            int64_t r = reader(vob, with_video, 1), rinfo[16];
+            CHECK(r > 0);
+            int64_t prev = PION_FFMPEG_UNKNOWN;
+            int64_t first_v[4] = {0}, first_a[4] = {0};
+            int frames = 0, nv = 0, na = 0;
+            for (;;) {
+                uint8_t *out = NULL;
+                int64_t n = pion_ffmpeg_reader_next(r, &out, rinfo);
+                CHECK(n >= 0);
+                if (n == 0) {
+                    break;
+                }
+                if (rinfo[0] == PION_FFMPEG_KIND_VIDEO && nv < 4) {
+                    first_v[nv++] = rinfo[1];
+                } else if (rinfo[0] == PION_FFMPEG_KIND_AUDIO) {
+                    if (na < 4) {
+                        first_a[na++] = rinfo[1];
+                    }
+                    if (prev != PION_FFMPEG_UNKNOWN) {
+                        EQ(rinfo[1] - prev, 32000);
+                    }
+                    prev = rinfo[1];
+                    frames++;
+                }
+                pion_ffmpeg_free(out);
+            }
+            CHECK(frames >= 120);
+            const int64_t offs[] = {0, 8000, 24000, 32000};
+            for (size_t k = 0; k < sizeof(offs) / sizeof(offs[0]); k++) {
+                int64_t t = split_us + offs[k];
+                int64_t want = offs[k] < 32000 ? split_us : split_us + 32000;
+                EQ(pion_ffmpeg_reader_seek(r, t), 0);
+                int64_t got = PION_FFMPEG_UNKNOWN;
+                for (;;) {
+                    uint8_t *out = NULL;
+                    int64_t n = pion_ffmpeg_reader_next(r, &out, rinfo);
+                    CHECK(n > 0);
+                    if (rinfo[0] == PION_FFMPEG_KIND_AUDIO && rinfo[1] + rinfo[2] > t) {
+                        got = rinfo[1];
+                        pion_ffmpeg_free(out);
+                        break;
+                    }
+                    pion_ffmpeg_free(out);
+                }
+                EQ(got, want);
+            }
+            if (with_video) {
+                CHECK(nv == 4 && na == 4);
+                EQ(pion_ffmpeg_reader_seek_keyframe(r, 0), 1);
+                int got_v = 0, got_a = 0;
+                while (got_v < 4 || got_a < 4) {
+                    uint8_t *out = NULL;
+                    int64_t n = pion_ffmpeg_reader_next(r, &out, rinfo);
+                    CHECK(n > 0);
+                    if (rinfo[0] == PION_FFMPEG_KIND_VIDEO && got_v < 4) {
+                        EQ(rinfo[1], first_v[got_v++]);
+                    } else if (rinfo[0] == PION_FFMPEG_KIND_AUDIO && got_a < 4) {
+                        EQ(rinfo[1], first_a[got_a++]);
+                    }
+                    pion_ffmpeg_free(out);
+                }
+            }
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            // FrameReader: linear timestamps monotonic + range ending mid-frame keeps the split frame.
+            int32_t rc;
+            int64_t info[11];
+            char names[5 * PION_FFMPEG_NAME_CAP];
+            int64_t fh = pion_ffmpeg_inspect_open(vob, (int64_t)strlen(vob), NULL, 0, 1, -1,
+                                                  PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, 1);
+            CHECK(fh > 0);
+            prev = PION_FFMPEG_UNKNOWN;
+            while ((rc = pion_ffmpeg_inspect_next_frame(fh, info, names)) == 1) {
+                if (info[1] == PION_FFMPEG_KIND_AUDIO) {
+                    if (prev != PION_FFMPEG_UNKNOWN) {
+                        EQ(info[3] - prev, 32000);
+                    }
+                    prev = info[3];
+                }
+            }
+            EQ(rc, 0);
+            EQ(pion_ffmpeg_inspect_close(fh), 0);
+            fh = pion_ffmpeg_inspect_open(vob, (int64_t)strlen(vob), NULL, 0, 1, -1,
+                                          split_us - 200000, split_us + 16000, 1);
+            CHECK(fh > 0);
+            int64_t last_end = -1;
+            while ((rc = pion_ffmpeg_inspect_next_frame(fh, info, names)) == 1) {
+                if (info[1] == PION_FFMPEG_KIND_AUDIO) {
+                    last_end = info[3] + info[4];
+                }
+            }
+            EQ(rc, 0);
+            CHECK(last_end >= split_us + 16000);
+            EQ(pion_ffmpeg_inspect_close(fh), 0);
+            // PacketReader: audio packet timestamps also strictly step by 32 ms with no duplicate PTS.
+            int64_t ph = pion_ffmpeg_inspect_open(vob, (int64_t)strlen(vob), NULL, 0, 0, -1,
+                                                  PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, 1);
+            CHECK(ph > 0);
+            int64_t pinfo[8];
+            prev = PION_FFMPEG_UNKNOWN;
+            while ((rc = pion_ffmpeg_inspect_next_packet(ph, pinfo)) == 1) {
+                if (pinfo[1] == PION_FFMPEG_KIND_AUDIO) {
+                    if (prev != PION_FFMPEG_UNKNOWN) {
+                        EQ(pinfo[2] - prev, 32000);
+                    }
+                    prev = pinfo[2];
+                }
+            }
+            EQ(rc, 0);
+            EQ(pion_ffmpeg_inspect_close(ph), 0);
+            EQ(remove(vob), 0);
+        }
+        // VOB + AC-3 with B-frames where audio comes before the first keyframe and several video packets
+        // sit between the first two AC-3 packets: `fix_vob_ac3` peeks those video packets into `seen` before
+        // `find_key` puts the keyframe and its audio back. `seek_keyframe(0)` must keep exact frame order.
+        {
+            char vob50[512];
+            at(vob50, "vob50_key.vob");
+            int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {
+                [0] = 1, [1] = 160, [2] = 120, [3] = 50, [4] = 1, [5] = 1500000, [6] = 1, [9] = 1,
+                [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 384000};
+            int64_t w = writer(vob50, NAMES("vob\0\0mpeg2video\0\0g=12\nbf=2\0ac3\0"), cfg);
+            CHECK(w > 0);
+            uint8_t *rgba = malloc(160 * 120 * 4);
+            CHECK(rgba != NULL);
+            int16_t pcm[960 * 2];
+            for (int i = 0; i < 60; i++) {
+                sound(pcm, i * 960, 960);
+                EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, 960 * 4), 0);
+                for (int y = 0; y < 120; y++) {
+                    for (int x = 0; x < 160; x++) {
+                        uint8_t *p = rgba + (y * 160 + x) * 4;
+                        p[0] = (uint8_t)((x * 3 + i * 17) & 255);
+                        p[1] = (uint8_t)((y * 5 + i * 29) & 255);
+                        p[2] = (uint8_t)(((x ^ y) * 7 + i * 43) & 255);
+                        p[3] = 255;
+                    }
+                }
+                EQ(pion_ffmpeg_writer_video(w, rgba, 160 * 120 * 4, PION_FFMPEG_UNKNOWN), 1);
+            }
+            free(rgba);
+            EQ(pion_ffmpeg_writer_finish(w), 0);
+            EQ(pion_ffmpeg_writer_close(w), 0);
+            int64_t r = reader(vob50, 1, 1), rinfo[16];
+            CHECK(r > 0);
+            int64_t want_v[6] = {0}, want_a[6] = {0};
+            int nv = 0, na = 0;
+            while (nv < 6 || na < 6) {
+                uint8_t *out = NULL;
+                int64_t n = pion_ffmpeg_reader_next(r, &out, rinfo);
+                CHECK(n > 0);
+                if (rinfo[0] == PION_FFMPEG_KIND_VIDEO && nv < 6) {
+                    want_v[nv++] = rinfo[1];
+                } else if (rinfo[0] == PION_FFMPEG_KIND_AUDIO && na < 6) {
+                    want_a[na++] = rinfo[1];
+                }
+                pion_ffmpeg_free(out);
+            }
+            EQ(pion_ffmpeg_reader_seek_keyframe(r, 0), 1);
+            int got_v = 0, got_a = 0;
+            while (got_v < 6 || got_a < 6) {
+                uint8_t *out = NULL;
+                int64_t n = pion_ffmpeg_reader_next(r, &out, rinfo);
+                CHECK(n > 0);
+                if (rinfo[0] == PION_FFMPEG_KIND_VIDEO && got_v < 6) {
+                    EQ(rinfo[1], want_v[got_v++]);
+                } else if (rinfo[0] == PION_FFMPEG_KIND_AUDIO && got_a < 6) {
+                    EQ(rinfo[1], want_a[got_a++]);
+                }
+                pion_ffmpeg_free(out);
+            }
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            EQ(remove(vob50), 0);
+        }
+    }
+}
+
+// 640 kbps AC-3 VOB (2560 B/frame > 2048 B PES pack, so every frame triggers `fix_vob_ac3` peek)
+// on a feed: (a) `reader_next_sound(..., wait=0)` must return LATER (`info[0] == -1`) without
+// blocking until `timeout_ms`; (b) `feed_fail` must not drop already-decoded frames before
+// reporting `E_FEED_FAILED`.
+static void test_rest_of_frame_feed(void) {
+    if (avcodec_find_encoder_by_name("ac3") == NULL || av_guess_format("vob", NULL, NULL) == NULL) {
+        return;
+    }
+    char vob640[512];
+    at(vob640, "vob640_feed.vob");
+    int64_t wcfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {
+        [6] = 1, [9] = 1, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 640000};
+    int64_t w = writer(vob640, NAMES("vob\0\0\0\0\0ac3\0"), wcfg);
+    CHECK(w > 0);
+    int16_t pcm[1536 * 2];
+    for (int i = 0; i < 480; i++) {
+        sound(pcm, i * 1536, 1536);
+        EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, 1536 * 4), 0);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    int64_t flen = 0;
+    uint8_t *buf = slurp(vob640, &flen);
+    CHECK(buf != NULL && flen > 1100000);
+    int64_t cut = 65536 * 7;
+    int64_t tail = flen - 327680;
+    CHECK(tail > cut + 200000);
+    int64_t rcfg[PION_FFMPEG_RCFG_CELLS] = {[1] = 1, [4] = RATE, [5] = 2, [6] = 1};
+    int64_t sinfo[16];
+    // Reference count of audio frames decodable from `[0, cut)`.
+    int64_t rm = pion_ffmpeg_reader_open_bytes(buf, cut, rcfg);
+    CHECK(rm > 0);
+    int af_eof = 0;
+    for (;;) {
+        uint8_t *out = NULL;
+        int64_t rn = pion_ffmpeg_reader_next(rm, &out, sinfo);
+        CHECK(rn >= 0);
+        if (rn == 0) {
+            break;
+        }
+        if (sinfo[0] == PION_FFMPEG_KIND_AUDIO) {
+            af_eof++;
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(pion_ffmpeg_reader_close(rm), 0);
+    CHECK(af_eof >= 150);
+    // (a) Paused feed: `reader_next_sound(..., wait=0)` returns LATER, never E_FEED_TIMEOUT.
+    {
+        vob_feed_t v = {pion_ffmpeg_feed_new(flen, 500), flen, cut, tail, buf, 0, 0};
+        CHECK(v.feed > 0);
+        pthread_t t;
+        CHECK(pthread_create(&t, NULL, vob_feed_serve, &v) == 0);
+        int64_t rh = pion_ffmpeg_reader_open_feed(v.feed, rcfg);
+        CHECK(rh > 0);
+        __atomic_store_n(&v.opened, 1, __ATOMIC_RELEASE);
+        int64_t prev_pts = PION_FFMPEG_UNKNOWN;
+        int got_later = 0, n_before = 0;
+        for (;;) {
+            uint8_t *out = NULL;
+            int64_t sn = pion_ffmpeg_reader_next_sound(rh, 1 << 20, 0, &out, sinfo);
+            CHECK(sn >= 0); // must not block and fail with E_FEED_TIMEOUT
+            if (sn == 0) {
+                EQ(sinfo[0], -1);
+                got_later = 1;
+                break;
+            }
+            if (prev_pts != PION_FFMPEG_UNKNOWN) {
+                EQ(sinfo[1] - prev_pts, 32000);
+            }
+            prev_pts = sinfo[1];
+            n_before++;
+            pion_ffmpeg_free(out);
+        }
+        CHECK(got_later && n_before >= 100);
+        EQ(pion_ffmpeg_reader_close(rh), 0);
+        EQ(pion_ffmpeg_feed_fail(v.feed), 0);
+        pthread_join(t, NULL);
+        EQ(pion_ffmpeg_feed_close(v.feed), 0);
+    }
+    // (b) Failing feed: `feed_fail` at `cut` delivers every frame decodable from `[0, cut)` before E_FEED_FAILED.
+    {
+        vob_feed_t v = {pion_ffmpeg_feed_new(flen, 5000), flen, cut, tail, buf, 1, 0};
+        CHECK(v.feed > 0);
+        pthread_t t;
+        CHECK(pthread_create(&t, NULL, vob_feed_serve, &v) == 0);
+        int64_t rh = pion_ffmpeg_reader_open_feed(v.feed, rcfg);
+        CHECK(rh > 0);
+        __atomic_store_n(&v.opened, 1, __ATOMIC_RELEASE);
+        int af_fail = 0;
+        int64_t last_rc = 0;
+        for (;;) {
+            uint8_t *out = NULL;
+            int64_t rn = pion_ffmpeg_reader_next(rh, &out, sinfo);
+            if (rn <= 0) {
+                last_rc = rn;
+                break;
+            }
+            if (sinfo[0] == PION_FFMPEG_KIND_AUDIO) {
+                af_fail++;
+            }
+            pion_ffmpeg_free(out);
+        }
+        EQ(last_rc, PION_FFMPEG_E_FEED_FAILED);
+        EQ(af_fail, af_eof);
+        EQ(pion_ffmpeg_reader_close(rh), 0);
+        pthread_join(t, NULL);
+        EQ(pion_ffmpeg_feed_close(v.feed), 0);
+    }
+    free(buf);
+    EQ(remove(vob640), 0);
 }
 
 enum { SPLIT_SOUND = -1, SMALLER_FRAME = -2, OTHER_RATE = -3, MONO_FRAME = -4 };

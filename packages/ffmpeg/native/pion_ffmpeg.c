@@ -2591,6 +2591,11 @@ typedef struct reader {
     // What `go_to` saw behind the place it went to, or `find_key` found: `read_on` gives that first, so that nobody reads it twice.
     packets_t seen;
     int seen_next;
+    int seen_err;
+    int32_t seen_lost;
+#if !defined(__EMSCRIPTEN__)
+    int no_wait; // 1 while `reader_next_sound(..., wait=0)` reads: `fix_vob_ac3` must not block on `feed`/`parts`
+#endif
     // Where it went back for the sound the pictures of the stream `key_of` are left out until the keyframe that it chose:
     int passes;
     int key_of;
@@ -2826,6 +2831,8 @@ static void forget_seen(reader_t *r) {
     }
     r->seen.n = r->seen_next = 0;
     r->seen.bytes = 0;
+    r->seen_err = 0;
+    r->seen_lost = 0;
     r->passes = 0;
 }
 
@@ -2879,18 +2886,203 @@ static int read_next(reader_t *r, AVPacket *pkt) {
     return rc;
 }
 
-// The next packet, for all who read behind `go_to`: never `av_read_frame`, which knows nothing of those that it saw.
-static int read_on(reader_t *r, AVPacket *pkt) {
-    if (r->seen_next < r->seen.n) {
-        av_packet_move_ref(pkt, r->seen.at[r->seen_next++]);
+static int program_stream(const reader_t *r) {
+    return r->fmt->iformat != NULL && r->fmt->iformat->name != NULL && !strcmp(r->fmt->iformat->name, "mpeg");
+}
+
+static int put_seen(reader_t *r, AVPacket *pkt) {
+    packets_t *q = &r->seen;
+    if (q->n == q->cap && r->seen_next > q->n / 2) {
+        q->n -= r->seen_next;
+        memmove(q->at, q->at + r->seen_next, (size_t)q->n * sizeof(*q->at));
+        r->seen_next = 0;
+    }
+    int64_t bytes = (int64_t)pkt->size + COPY_HELD_EACH;
+    int rc = put_last(q, pkt);
+    q->bytes += rc < 0 ? 0 : bytes;
+    return rc;
+}
+
+#if !defined(__EMSCRIPTEN__)
+static int can_peek_now(const reader_t *r);
+
+static int put_seen_front(reader_t *r, AVPacket *pkt) {
+    packets_t *q = &r->seen;
+    int64_t bytes = (int64_t)pkt->size + COPY_HELD_EACH;
+    if (r->seen_next > 0) {
+        AVPacket *slot = av_packet_alloc();
+        if (slot == NULL) {
+            return AVERROR(ENOMEM);
+        }
+        av_packet_move_ref(slot, pkt);
+        q->at[--r->seen_next] = slot;
+        q->bytes += bytes;
         return 0;
     }
-    int rc = read_next(r, pkt);
-    while (rc >= 0 && is_left_out(r, pkt)) {
-        av_packet_unref(pkt);
-        rc = read_next(r, pkt);
+    int rc = put_seen(r, pkt);
+    if (rc == 0 && q->n > 1) {
+        AVPacket *one = q->at[q->n - 1];
+        memmove(q->at + 1, q->at, (size_t)(q->n - 1) * sizeof(*q->at));
+        q->at[0] = one;
     }
     return rc;
+}
+#endif
+
+// Returns frame duration (> 0) if `pkt` is a complete AC-3 frame in an MPEG-PS stream that may need
+// `fix_vob_ac3` duplicate checking, else 0.
+static int64_t vob_ac3_dur(const reader_t *r, const AVPacket *pkt) {
+    if (!program_stream(r) || pkt->stream_index < 0 || (unsigned)pkt->stream_index >= r->fmt->nb_streams ||
+        pkt->pos < 0 || pkt->pts == AV_NOPTS_VALUE || pkt->pts != pkt->dts || pkt->size < 7) {
+        return 0;
+    }
+    const AVStream *st = r->fmt->streams[pkt->stream_index];
+    enum AVCodecID cid = st->codecpar->codec_id;
+    if (cid != AV_CODEC_ID_AC3 && cid != AV_CODEC_ID_EAC3) {
+        return 0;
+    }
+    uint8_t bsid = 0;
+    uint16_t frame_sz = 0;
+    if (av_ac3_parse_header(pkt->data, pkt->size, &bsid, &frame_sz) < 0 || bsid > 10 || frame_sz != pkt->size) {
+        return 0;
+    }
+    int64_t dur = pkt->duration;
+    if (dur <= 0 && st->codecpar->sample_rate > 0 && st->time_base.num > 0 && st->time_base.den > 0) {
+        dur = av_rescale_q(1536, (AVRational){1, st->codecpar->sample_rate}, st->time_base);
+    }
+    return dur > 0 && pkt->pts > INT64_MIN + dur ? dur : 0;
+}
+
+#if !defined(__EMSCRIPTEN__)
+// Whether popping `r->seen.at[r->seen_next]` still needs `fix_vob_ac3` to read more from the demuxer.
+static int seen_needs_peek(const reader_t *r) {
+    if (r->seen_next >= r->seen.n || r->seen_err < 0) {
+        return 0;
+    }
+    const AVPacket *pkt = r->seen.at[r->seen_next];
+    if (vob_ac3_dur(r, pkt) <= 0) {
+        return 0;
+    }
+    for (int i = r->seen_next + 1; i < r->seen.n; i++) {
+        if (r->seen.at[i]->stream_index == pkt->stream_index) {
+            return 0;
+        }
+    }
+    return 1;
+}
+#endif
+
+// In a VOB (MPEG-PS), when the 7-byte header of an AC-3 frame is split across two PES packs (1-6 bytes at
+// the end of the previous pack), FFmpeg's parser completes the frame in the next pack and stamps it with
+// that pack's pos and PTS — the same pos and PTS as the following AC-3 frame, one frame too late.
+// Peek ahead to the next packet of the same AC-3 stream and step this frame back by its duration when both
+// carry the same pack pos and timestamp.
+static int fix_vob_ac3(reader_t *r, AVPacket *pkt) {
+    int64_t dur = vob_ac3_dur(r, pkt);
+    if (dur <= 0) {
+        return 0;
+    }
+    for (int i = r->seen_next; i < r->seen.n; i++) {
+        const AVPacket *q = r->seen.at[i];
+        if (q->stream_index == pkt->stream_index) {
+            if (q->pos == pkt->pos && q->pts == pkt->pts && q->dts == pkt->dts) {
+                pkt->pts -= dur;
+                pkt->dts = pkt->pts;
+            }
+            return 0;
+        }
+    }
+    if (r->seen_err < 0 || r->seen_lost != 0) {
+        return 0;
+    }
+    AVPacket *peek = av_packet_alloc();
+    if (peek == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    int rc = 0;
+    int32_t had_lost = r->lost;
+    for (int n = 0; n < 64 && r->seen.bytes < (INT64_C(4) << 20); n++) {
+#if !defined(__EMSCRIPTEN__)
+        if (r->no_wait && !can_peek_now(r)) {
+            rc = put_seen_front(r, pkt);
+            av_packet_free(&peek);
+            return rc < 0 ? rc : AVERROR(EAGAIN);
+        }
+#endif
+        int rd = read_next(r, peek);
+        while (rd >= 0 && is_left_out(r, peek)) {
+            av_packet_unref(peek);
+#if !defined(__EMSCRIPTEN__)
+            if (r->no_wait && !can_peek_now(r)) {
+                rc = put_seen_front(r, pkt);
+                av_packet_free(&peek);
+                return rc < 0 ? rc : AVERROR(EAGAIN);
+            }
+#endif
+            rd = read_next(r, peek);
+        }
+        if (rd < 0) {
+            r->seen_err = rd;
+            break;
+        }
+        rc = put_seen(r, peek);
+        if (rc < 0) {
+            av_packet_unref(peek);
+            break;
+        }
+        const AVPacket *q = r->seen.at[r->seen.n - 1];
+        if (q->stream_index == pkt->stream_index) {
+            if (q->pos == pkt->pos && q->pts == pkt->pts && q->dts == pkt->dts) {
+                pkt->pts -= dur;
+                pkt->dts = pkt->pts;
+            }
+            break;
+        }
+    }
+    if (had_lost == 0 && r->lost != 0) {
+        r->seen_lost = r->lost;
+        r->lost = 0;
+    }
+    av_packet_free(&peek);
+    return rc;
+}
+
+// The next packet, for all who read behind `go_to`: never `av_read_frame`, which knows nothing of those that it saw.
+static int read_on(reader_t *r, AVPacket *pkt) {
+    int rc = 0;
+    if (r->seen_next < r->seen.n) {
+        av_packet_move_ref(pkt, r->seen.at[r->seen_next]);
+        av_packet_free(&r->seen.at[r->seen_next++]);
+        int64_t bytes = (int64_t)pkt->size + COPY_HELD_EACH;
+        r->seen.bytes = r->seen.bytes > bytes ? r->seen.bytes - bytes : 0;
+        if (r->seen_next == r->seen.n) {
+            r->seen.n = r->seen_next = 0;
+            r->seen.bytes = 0;
+        }
+    } else if (r->seen_err < 0 || r->seen_lost != 0) {
+        rc = r->seen_err < 0 ? r->seen_err : AVERROR(EIO);
+        r->seen_err = 0;
+        if (r->lost == 0 && r->seen_lost != 0) {
+            r->lost = r->seen_lost;
+        }
+        r->seen_lost = 0;
+        return rc;
+    } else {
+        rc = read_next(r, pkt);
+        while (rc >= 0 && is_left_out(r, pkt)) {
+            av_packet_unref(pkt);
+            rc = read_next(r, pkt);
+        }
+        if (rc < 0) {
+            return rc;
+        }
+    }
+    rc = fix_vob_ac3(r, pkt);
+    if (rc < 0) {
+        av_packet_unref(pkt);
+        return rc;
+    }
+    return 0;
 }
 
 #if !defined(__EMSCRIPTEN__) // pion_ffmpeg_input.h
@@ -6426,15 +6618,22 @@ static int find_key(reader_t *r, int64_t limit, int64_t till, keyframe_t *key) {
             }
         }
         if (found) {
-            // Nothing waits in `seen` now: `land` leaves no more than one picture there, and `go_to` without sound to be heard one keyframe.
-            for (int i = first; i < sound.n; i++) {
+            // `fix_vob_ac3` may have already peeked packets behind `pkt` into `seen`: keep them after the keyframe and its sound.
+            int waits = r->seen.n - r->seen_next;
+            for (int i = first; i < sound.n && rc == 0; i++) {
                 const AVStream *of = r->fmt->streams[sound.at[i]->stream_index];
                 int64_t from = sound.at[i]->pts != AV_NOPTS_VALUE ? sound.at[i]->pts : sound.at[i]->dts;
                 if (from == AV_NOPTS_VALUE || near_us(from, of->time_base) + lasts_us(sound.at[i], of) > near_us(dts, st->time_base)) {
-                    (void)put_last(&r->seen, sound.at[i]);
+                    rc = put_seen(r, sound.at[i]);
                 }
             }
-            rc = put_last(&r->seen, pkt);
+            rc = rc == 0 ? put_seen(r, pkt) : rc;
+            for (; rc == 0 && waits > 0; waits--) {
+                AVPacket *one = r->seen.at[r->seen_next];
+                memmove(r->seen.at + r->seen_next, r->seen.at + r->seen_next + 1,
+                        (size_t)(r->seen.n - r->seen_next - 1) * sizeof(*r->seen.at));
+                r->seen.at[r->seen.n - 1] = one;
+            }
         }
         av_packet_unref(pkt);
     }

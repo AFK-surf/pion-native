@@ -117,11 +117,7 @@ static int parts_has(parts_t *p) {
     return has;
 }
 
-// Whether to read on without waiting. The next packet may be as large as any before.
-static int has_more(const reader_t *r) {
-    if (r->seen_next < r->seen.n) { // waiting since the seek
-        return 1;
-    }
+static int can_peek_now(const reader_t *r) {
     if (r->feed != NULL) {
         // Leave room for one more refill of the demuxer's buffer. Asking for another whole download here would
         // keep the reader from using even the first 128 KiB until the second request had been answered.
@@ -129,6 +125,14 @@ static int has_more(const reader_t *r) {
         return feed_has(r->feed, r->mem_pos, enough);
     }
     return r->parts == NULL || parts_has(r->parts);
+}
+
+// Whether to read on without waiting. The next packet may be as large as any before.
+static int has_more(const reader_t *r) {
+    if ((r->seen_next < r->seen.n && !seen_needs_peek(r)) || (r->seen_next == r->seen.n && r->seen_err < 0)) {
+        return 1;
+    }
+    return can_peek_now(r);
 }
 
 // Keeps a packet of a picture until `reader_next` takes it.
@@ -212,7 +216,14 @@ static int64_t reader_next_sound(reader_t *r, int64_t most, int wait, uint8_t **
             info[0] = full ? -2 : -1;
             return 0;
         }
+        r->no_wait = !wait;
         int rc = read_whole(r, r->pkt);
+        r->no_wait = 0;
+        if (rc == AVERROR(EAGAIN)) {
+            av_packet_unref(r->pkt);
+            info[0] = -1;
+            return 0;
+        }
         if (lost_in(r, rc) != 0) {
             av_packet_unref(r->pkt);
             return r->lost;

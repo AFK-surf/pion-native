@@ -17,7 +17,7 @@ import { dirtyIntervalsOf, patchExport, planPatch } from '../src/patch.js';
 import { COPY, CUT, FfmpegError, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { copyPictures, transcode } from '../src/transcode.js';
-import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
+import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, frameStartUs, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { Duck, DUCK_WARMUP_SPANS_US, heard, Mix, mixFor } from '../src/mix.js';
 import { biquadCoeffs, LOUDNESS_RATE, LoudnessMeter } from '../src/loudness.js';
@@ -852,7 +852,7 @@ test('a picture is left out once the next one is late too, and never all of them
   const picture = (us) => ({ timestamp: us, close: () => closed.push(us) });
   const made = { pictures: { untilUs: 0 }, sound: { untilUs: 3 * S }, soundUntil: () => 3 * S };
   const playhead = { us: 0, moving: false };
-  const pace = new Pace({ job: null, parts: [{ startUs: S, endUs: 5 * S, speed: 2 }], fromUs: 0, playhead, made, hasRoom: () => true, lacksPictures: () => false, isOutside: true });
+  const pace = new Pace({ job: null, parts: [{ startUs: S, endUs: 5 * S, untilUs: 5 * S - 1000, speed: 2 }], fromUs: 0, playhead, made, hasRoom: () => true, lacksPictures: () => false, isOutside: true });
   const all = () => [0.92, 0.96, 1, 1.04, 1.08, 1.12, 1.16].map((s) => picture(s * S));
   // Before the clock runs only those ahead of the part are superfluous.
   let pictures = all();
@@ -871,10 +871,9 @@ test('a picture is left out once the next one is late too, and never all of them
   pace.gave();
   pictures = all();
   assert.deepEqual([pace.pick(pictures, null, 3), pictures.length, pace.kept], [null, 1, 1]);
-  // Of a part that ends, the last picture is not given up for one behind the end.
-  pictures = [4.96, 5, 5.04].map((s) => picture(s * S));
+  // Of a part that ends, the last picture is not given up for one behind the end, nor for one that its file has just before that.
   playhead.us = 3 * S;
-  assert.equal(pace.pick(pictures, 'one', 0).timestamp, 4.96 * S);
+  for (const us of [5 * S, 5 * S - 333]) assert.equal(pace.pick([picture(4.96 * S), picture(us), picture(5.04 * S)], 'one', 0).timestamp, 4.96 * S);
   pictures = all();
   playhead.us = 2 * S;
   assert.equal(pace.pick(pictures, null, 3), null);
@@ -1265,7 +1264,7 @@ test('each frame of a transition is one step on', () => {
 test('beside a transition stays the picture with which its parts begin and end', () => {
   // Pictures of 40 ms: the one that is there, and the frames that it is for.
   const beside = (edit, from, pictureUs = 40_000) => besideOf(edit, JOINED, from).map(({ first, end, part }) => {
-    assert.deepEqual([part.endUs - part.startUs, part.untilUs - part.startUs, part.speed, part.fromUs], [(end - first) * 40_000, 1, 1, undefined]);
+    assert.deepEqual([part.endUs - part.startUs, part.untilUs - part.startUs, part.speed, part.fromUs - part.startUs], [(end - first) * 40_000, 1, 1, 0]);
     return [first, end, Math.floor(part.startUs / pictureUs)];
   });
   assert.deepEqual(beside(meeting(DISSOLVE)), [[25, 30, 10], [30, 35, 29]]);
@@ -1300,6 +1299,66 @@ test('beside a transition stays the picture with which its parts begin and end',
   const inOne = meeting(DISSOLVE, { startUs: 1.2 * S, endUs: 2.4 * S });
   assert.deepEqual([25, 29, 30, 34].map((number) => single(inOne, number)), [[1.2 * S, 30], [1.2 * S, 30], [0, 29], [0, 29]]);
   for (const kind of ['black', 'white']) for (const number of [26, 33]) assert.equal(besideAt(meeting({ kind, lengthUs: 0.4 * S }), JOINED, number).shown, null);
+});
+
+test('whatever a cut leaves out is seen on neither side of it and whatever it keeps is, however the file rounds the times of its pictures', () => {
+  let seed = 5;
+  const random = (most) => (seed = (seed * 48271) % 2147483647) % most;
+  const pick = (all) => all[random(all.length)];
+  const roundings = { nearest: Math.round, down: Math.floor, up: Math.ceil };
+  for (const film of [{ fpsNum: 24, fpsDen: 1 }, { fpsNum: 25, fpsDen: 1 }, { fpsNum: 30, fpsDen: 1 }, { fpsNum: 30000, fpsDen: 1001 }, { fpsNum: 60, fpsDen: 1 }]) for (const [how, round] of Object.entries(roundings)) {
+    const fps = film.fpsNum / film.fpsDen;
+    const begins = (n) => round(frameStartUs(film, n) / 1000) * 1000; // as the file says it, in whole milliseconds
+    for (let i = 0; i < 60; i++) {
+      // A page cuts between two pictures by the rate of the film, and may drag the other ends of a part anywhere.
+      const parts = Array.from({ length: 6 }, () => {
+        const [first, last] = [2 + random(200), 3 + random(20)];
+        return { first, last: first + last, startUs: frameStartUs(film, first), endUs: frameStartUs(film, first + last + 1), speed: pick([0.5, 1, 1, 1.3, 2]) };
+      });
+      const rate = pick([24, 25, 30, 50, 60, 120]);
+      const edit = complete({ parts: parts.map(({ startUs, endUs, speed }) => ({ startUs, endUs, speed })), canvas: { width: 320, height: 180, fps: rate } }, 20 * S);
+      const size = { fpsNum: rate, fpsDen: 1, width: 320, height: 180 };
+      const said = JSON.stringify([fps, how, rate, parts]);
+      const isKept = (part, n) => n >= parts[part].first && n <= parts[part].last;
+      // What plays and what an export shows.
+      const timeline = new Timeline({ parts: jobParts(null, edit, size), edit, size, fromNumber: 0 });
+      for (const [k, { first, last }] of parts.entries()) {
+        for (let n = first - 2; n <= last + 2; n++) timeline.push({ n, timestamp: begins(n), close() {} });
+        if (k < parts.length - 1) timeline.endPart();
+      }
+      timeline.end();
+      const shown = [];
+      for (let next; (next = timeline.take()) !== null; ) for (let number = next.number; number < next.until; number++) shown[number] = [next.part, next.picture.n];
+      assert.deepEqual(shown.filter(([part, n]) => !isKept(part, n)), [], said);
+      for (const [k, { first, last, speed }] of parts.entries()) {
+        if (rate < 1.2 * fps * speed) continue; // there is no room for all of them
+        for (let n = first; n <= last; n++) assert.ok(shown.some(([part, m]) => part === k && m === n), `${said}: ${n} is missing in ${k}`);
+      }
+      // A single frame has the same picture.
+      const onScreen = (us, near) => {
+        let n = Math.floor((us * fps) / S) + 2;
+        while (begins(n) > us) n--;
+        assert.ok(Math.abs(n - near) <= 1, said);
+        return n;
+      };
+      for (const [number, [part, n]] of shown.entries()) {
+        const at = shownAt(edit, size, frameStartUs(size, number) + 1);
+        assert.deepEqual([at.number, edit.parts.indexOf(at.part), onScreen(at.us, n)], [number, part, n], `${said}: frame ${number}`);
+      }
+    }
+  }
+});
+
+test('a part that is shorter than its file is exact has a picture too, and a job is told which ones', () => {
+  const told = (startUs, endUs, fromUs) => jobParts(null, complete({ parts: [{ startUs, endUs }] }, 9 * S), JOINED, { fromUs }).map((part) => [part.startUs, part.fromUs, part.untilUs, part.endUs]);
+  assert.deepEqual(told(S, 2 * S), [[S, S + 1000, 2 * S - 1000, 2 * S]]);
+  assert.deepEqual(told(S, S + 2000), [[S, S + 1000, S + 1000, S + 2000]]);
+  assert.deepEqual(told(S, S + 3), [[S, S + 1, S + 2, S + 3]]);
+  assert.deepEqual(told(S, S + 1), [[S, S, S + 1, S + 1]]);
+  // From its middle on it begins with what is on screen there, and up to its end none comes that was cut out.
+  assert.deepEqual(told(S, 2 * S, 0.5 * S), [[1.5 * S, 1.5 * S, 2 * S - 1000, 2 * S]]);
+  assert.deepEqual(told(S, 2 * S, 400), [[S + 400, S + 1000, 2 * S - 1000, 2 * S]]);
+  assert.deepEqual(told(S, 2 * S, S - 400), [[2 * S - 400, 2 * S - 400, 2 * S - 1000, 2 * S]]);
 });
 
 test('a fade begins with the frame that its part begins with, also where the cut lies in the middle of one', () => {

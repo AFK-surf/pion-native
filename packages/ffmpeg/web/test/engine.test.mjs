@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { launch } from './chrome.mjs';
 import { serve } from '../serve.mjs';
-import { complete, editedSize, uprightSize } from '../src/edit.js';
+import { complete, editedSize, LATER_US, uprightSize } from '../src/edit.js';
 
 const run = promisify(execFile);
 const ffmpeg = (...args) => run('ffmpeg', ['-v', 'error', '-y', ...args], { encoding: 'buffer', maxBuffer: 1 << 28 });
@@ -545,6 +545,15 @@ test('sound that begins late, has holes or is twice in the file stays with the p
     const all = [{ startUs: 0, endUs: 7.5 * S, speed }];
     compare(`twice at ${speed}`, await waveOf((await exported('twice.ts', 'once.mp4', { parts: all })).path), all, () => false, 0, 0.1);
   }
+});
+
+test('a part has its sound from the cut on where its file says a little later of its first picture', async () => {
+  // Matroska has 667 ms for the key picture of 666.67: from there on there is no packet of the sound from before it, and these are 85 ms long.
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=30:d=2', '-f', 'lavfi', '-i', 'sine=f=1000:r=48000:d=2', '-c:v', 'mpeg4', '-g', '10', '-c:a', 'flac', '-frame_size', '4096', join(dir, 'behind.mkv'));
+  const { path } = await exported('behind.mkv', 'behind-out.mp4', { parts: [{ startUs: 0, endUs: 0.5 * S }, { startUs: 666_667, endUs: 1.5 * S }] }, { copy: 'never' });
+  const wave = await waveOf(path);
+  const loud = Array.from({ length: 100 }, (_, i) => Math.sqrt(wave.subarray((30 + i) * 480, (31 + i) * 480).reduce((sum, x) => sum + x * x, 0) / 480));
+  assert.ok(Math.min(...loud) > 0.7 * Math.max(...loud), `each 10 ms from 0.3 s on: ${loud.map((x) => x.toFixed(3))}`);
 });
 
 // Frames of the page as RGBA, one for each edit.
@@ -4330,6 +4339,38 @@ for (const by of ['browser', 'ffmpeg']) {
     }
   });
 }
+
+test('a film with an average rate for which MPEG-4 has no number is exported by FFmpeg too, every picture at its time', async () => {
+  // As phones film in the dark: about 25 pictures a second, each up to 20 ms late. MPEG-4 Part 2 divides a second into 65535 parts at most.
+  await ffmpeg('-f', 'lavfi', '-i', "nullsrc=s=320x180:r=30:d=4,geq=lum='if(mod(floor(N/pow(2,floor(X/40))),2),235,16)':cb=128:cr=128,settb=1/30000,setpts='N*1190+mod(N*N*37,601)'",
+    '-f', 'lavfi', '-i', 'sine=d=4.8', '-fps_mode', 'passthrough', '-enc_time_base', '1/30000', '-video_track_timescale', '30000', '-c:v', 'mpeg4', '-q:v', '2', '-c:a', 'aac', join(dir, 'uneven.mp4'));
+  const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v', '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', join(dir, 'uneven.mp4')]);
+  const begins = stdout.trim().split('\n').map((time) => Number.parseFloat(time) * S);
+  assert.equal(begins.length, 120);
+  const { fpsNum, fpsDen, durationUs } = await page.run(async () => {
+    const { info } = await load('uneven.mp4', 'ffmpeg');
+    return { ...info.streams[info.video], durationUs: info.durationUs };
+  });
+  assert.ok(fpsNum > 65535 && Math.abs(fpsNum / fpsDen - 25) < 1, `${fpsNum}/${fpsDen}`);
+  const title = { pixels: [80, 20], colour: 'rgb(255 0 0)', x: 0.1, y: 0.8, width: 0.25, height: 0.1, fromUs: S, untilUs: 1.5 * S };
+  for (const [what, edit, options, rate = fpsNum / fpsDen, by = 'ffmpeg'] of [
+    ['all of it', {}, { copy: 'never' }], ['with a title for half a second', {}, { overlays: [title] }], ['twice as fast', { parts: [{ startUs: 0, endUs: durationUs, speed: 2 }] }, {}],
+    ['at 119.88', { canvas: { width: 320, height: 180, fps: 119.88 }, parts: [{ startUs: 0, endUs: S }] }, {}, 120000 / 1001],
+    ['all of it, encoded by the browser', {}, { copy: 'never' }, fpsNum / fpsDen, 'browser'],
+  ]) {
+    const r = await exported('uneven.mp4', 'uneven-out.mp4', edit, options, by);
+    assert.deepEqual([r.encodedBy, r.copied, r.video.codec_name], [by, false, by === 'ffmpeg' ? 'mpeg4' : 'h264'], what);
+    const [num, den] = r.video.avg_frame_rate.split('/').map(Number);
+    if (by === 'ffmpeg') assert.ok(num <= 65535 && Math.abs(num / den / rate - 1) < 1e-7, `${what}: ${num}/${den}`);
+    else assert.deepEqual([num, den], [fpsNum, fpsDen], `${what}: only MPEG-4 needs another`);
+    const { stdout } = await ffmpeg('-i', r.path, '-vf', 'crop=iw:ih/2:0:0,scale=8:1:flags=area,format=gray', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-');
+    const numbers = range(0, stdout.length / 8).map((i) => range(0, 8).reduce((sum, bit) => sum + (stdout[8 * i + bit] > 127 ? 2 ** bit : 0), 0));
+    const { endUs = durationUs, speed = 1 } = edit.parts?.[0] ?? {};
+    assert.ok(Math.abs(numbers.length / rate - endUs / speed / S) <= 0.5 / rate + 0.001, `${what}: ${numbers.length} pictures`);
+    // The one that is there in the middle of a frame.
+    assert.deepEqual(numbers, numbers.map((_, n) => begins.findLastIndex((us) => us / speed + LATER_US < ((n + 0.5) * S) / rate)), what);
+  }
+});
 
 test('an export takes little longer because of the colours that the file names', async () => {
   await fullHdFile();

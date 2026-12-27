@@ -7269,7 +7269,8 @@ static int enter_part(job_t *j) {
             j->video_over = 1;
         }
     }
-    int64_t to_us = FFMAX(FFMIN(j->from_us, j->until_us - 1), 0); // the picture that is on screen there comes first
+    // The picture that is on screen there comes first, and the sound begins no later: the first picture may come a little behind the start.
+    int64_t to_us = FFMAX(FFMIN(FFMAX(j->from_us - CUT_NEAR_US, j->start_us), j->until_us - 1), 0);
     if (!j->moved_on && to_us == 0) {
         return 0;
     }

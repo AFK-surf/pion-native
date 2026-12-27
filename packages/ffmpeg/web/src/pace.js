@@ -44,8 +44,8 @@ export class Pace {
   constructor({ job, parts, fromUs, playhead, made, hasRoom, lacksPictures, isOutside, passed = () => {} }) {
     Object.assign(this, { job, playhead, made, hasRoom, lacksPictures, isOutside, fromUs, passed });
     let at = fromUs;
-    this.parts = parts.map(({ startUs, endUs, speed }) => {
-      const part = { startUs, endUs, speed, atUs: at };
+    this.parts = parts.map(({ startUs, endUs, speed, untilUs = endUs }) => {
+      const part = { startUs, untilUs, speed, atUs: at };
       at += (endUs - startUs) / speed;
       return part;
     });
@@ -107,10 +107,10 @@ export class Pace {
 
   /** Closes the decoded `pictures` that are not to be made; see Pump.settle for `rest`. */
   leaveOut(pictures, rest) {
-    const { atUs, endUs } = this.parts[this.part];
+    const { atUs, untilUs } = this.parts[this.part];
     let late = this.held ? Math.max(atUs, this.playhead.us) : atUs;
     if (this.playhead.moving) late = rest !== null && this.isShort() && !this.playhead.waits ? Infinity : Math.max(atUs, this.lateUs);
-    while (pictures.length > 1 && this.at(pictures[1].timestamp) <= late && pictures[1].timestamp < endUs) {
+    while (pictures.length > 1 && this.at(pictures[1].timestamp) <= late && pictures[1].timestamp < untilUs) {
       this.passed(pictures[0].timestamp);
       pictures.shift().close();
       const us = this.at(pictures[0].timestamp);

@@ -154,7 +154,7 @@ begins more than 30 s later, and then starts with the sound alone.)
 
 | Field | Values |
 | --- | --- |
-| `parts` | `[{ startUs, endUs, speed, keepPitch }]` in playing order, `speed` 1/16 to 16; with `keepPitch: false` the pitch goes with the speed. A stretch may come more than once |
+| `parts` | `[{ startUs, endUs, speed, keepPitch }]` in playing order, `speed` 1/16 to 16; with `keepPitch: false` the pitch goes with the speed. A stretch may come more than once. A picture that begins less than a millisecond beside a cut counts as at it, since many files round their times to that |
 | `rotate`, `flip` | quarter turns clockwise; then `true` swaps left and right |
 | `aspect` | width / height of the result, 0.1 to 10; `null` is that of the turned picture. It alone, with `rotate`, decides the size of the result |
 | `zoom`, `center` | 1 to 8; `{ x, y }`, 0 to 1 in the turned and flipped picture, moved as far as the edges need it |
@@ -364,7 +364,9 @@ FFmpeg reads and writes the containers and runs the filters. WebCodecs decodes t
 picture and encodes it as H.264 where the browser can; `src/codecs.js` asks it for the very stream.
 Where it cannot, or fails on the way, FFmpeg takes over. **Its MPEG-4 Part 2 pictures play in desktop
 players but not in browsers**: this build has no H.264 encoder, since x264 is GPL. `encodedBy` tells
-which one it was. Whenever an export re-encodes audio (including video-only transcodes or lowering
+which one it was. MPEG-4 Part 2 divides a second into at most 65535 parts, so a film whose average rate is something like
+3712500/148211 gets the nearest rate that fits, 19012/759; frames are filled by time, so nothing drifts by that.
+Whenever an export re-encodes audio (including video-only transcodes or lowering
 volume, not only `sounds` or `volume` above 1), WebCodecs `AudioEncoder` (`src/sound-encoder.js`)
 encodes 48 kHz stereo AAC-LC where the browser supports it (mono or 44.1 kHz sources become 48 kHz
 stereo), falling back to FFmpeg's `aac` (`twoloop`); `soundBy` tells which one it was, and untouched

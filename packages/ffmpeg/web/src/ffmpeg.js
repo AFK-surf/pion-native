@@ -20,7 +20,6 @@ const READER_CELLS = 32; // of numbers for a reader; the core checks that it tak
 const MOST_WAITING = 2; // pictures, of 12 MB each where the file is 4K
 export const COPY = { NONE: 0, PICTURES: 1, ALL: 2, PARTS: 3, SMART_VIDEO: 4 };
 export const CUT = { OK: 0, NO: 1, HIDDEN: 2, LATE: 3, TIMES: 4 };
-export const CUT_NEAR_US = 1000; // a cut is meant for a picture that is this near, as in native/pion_ffmpeg_web.c
 
 export class FfmpegError extends Error {
   constructor(code, message, cause) {

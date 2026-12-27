@@ -255,6 +255,47 @@ fn make_av_bytes(seconds : Int, fps : Int, with_audio : Bool, gop : Int = 10) ->
   data
 }
 
+/// A film of 25 pictures a second, `gop` of them from one keyframe to the next: in memory, or in a file, which whoever calls
+/// deletes. With `times` it has one picture at each of them instead.
+fn gop_film(w : Int, h : Int, seconds : Int, gop : Int, path : Option[String] = None, times : Array[Int64] = []) -> PlayerSource {
+  let config = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: if times.is_empty() { "matroska" } else { "mp4" },
+    video: Some(
+      ffmpeg::VideoConfig::{
+        ..ffmpeg::video_config(w, h, 25),
+        variable_rate: !times.is_empty(),
+        encoder: "mpeg4",
+        bit_rate: 800000L,
+        options: [("g", "\{gop}"), ("bf", "0")],
+      },
+    ),
+  }
+  let wr = match path {
+    Some(p) => ok_ff(ffmpeg::Writer::open(p, config), "Writer::open \{p}")
+    None => ok_ff(ffmpeg::Writer::open_memory(config), "Writer::open_memory")
+  }
+  let pic = Bytes::new(w * h * 4)
+  for f in 0..<(if times.is_empty() { seconds * 25 } else { times.length() }) {
+    pic[0] = ((f * 3) % 250).to_byte()
+    pic[3] = 255.to_byte()
+    if times.is_empty() {
+      ok_ff(wr.write_video(pic), "write_video")
+    } else {
+      assert_true(ok_ff(wr.write_video_at(pic, times[f]), "write_video_at"))
+    }
+  }
+  let film = match path {
+    Some(p) => {
+      ok_ff(wr.finish(), "finish")
+      PlayerSource::File(p)
+    }
+    None => PlayerSource::Bytes(ok_ff(wr.finish_bytes(), "finish_bytes").to_imm())
+  }
+  ok_ff(wr.close(), "Writer::close")
+  film
+}
+
 fn wait_workers_zero(timeout_ms : Int) -> Bool {
   let deadline = mono_us() + timeout_ms.to_int64() * 1000L
   while mono_us() < deadline {
@@ -603,42 +644,37 @@ test "2s+ audio lag in container: dual-reader Bytes and single-reader Feed never
   assert_true(wait_workers_zero(2000))
 }
 
+/// The time of the last picture that came once the film stands still behind a jump.
+fn settles_at(p : Player) -> Int64 {
+  let mut at = -1L
+  let deadline = mono_us() + 5000000L
+  while mono_us() < deadline {
+    match p.picture() {
+      PictureResult::New(f) => at = f.pts_us
+      _ => {
+        if !p.core.with_lock(fn(c) { c.is_seeking() || c.video_need_show }) {
+          return at
+        }
+        unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      }
+    }
+  }
+  panic("no exact picture within 5 s, the last one was that of \{at} us")
+}
+
 test "GOP > 2s seek shows keyframe preview first then refines to exact frame" {
   let path = "/tmp/pion_ffp_gop4s_\{mono_us()}.mkv"
-  let w = 64
-  let h = 48
-  let fps = 25
-  let vcfg = ffmpeg::VideoConfig::{
-    ..ffmpeg::video_config(w, h, fps),
-    encoder: "mpeg4",
-    bit_rate: 400000L,
-    options: [("g", "100"), ("bf", "0")],
-  }
-  let cfg = ffmpeg::WriterConfig::{
-    ..ffmpeg::writer_config(),
-    format: "matroska",
-    video: Some(vcfg),
-    audio: [],
-  }
-  let wr = ok_ff(ffmpeg::Writer::open(path, cfg), "Writer::open")
-  let pic = Bytes::new(w * h * 4)
-  for f in 0..<(6 * fps) {
-    pic[0] = ((f * 2) % 250).to_byte()
-    pic[3] = 255.to_byte()
-    ok_ff(wr.write_video(pic), "write_video")
-  }
-  ok_ff(wr.finish(), "finish")
-  ok_ff(wr.close(), "close")
+  let _ = gop_film(64, 48, 10, 100, path = Some(path))
 
   let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
   let opts = PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }
   let p = ok_pl(Player::open(path, opts), "Player::open")
   assert_true(wait_first_picture(p, 2000) is Some(_))
 
-  // Seek to 3.2s (keyframe at 0.0s is > 2s earlier -> preview near 0s first, then exact ~3.2s).
+  // Seek to 7.2s (keyframe at 4.0s is > 2s earlier -> preview near 4s first, then exact ~7.2s).
   // Poll tightly (without 1ms sleep) so fast CPUs that refine 64x48 mpeg4 in <1ms still observe
   // the preview frame; if refine completes before the first poll, the exact frame is still valid.
-  ok_pl(p.seek(3200000L), "seek 3.2s")
+  ok_pl(p.seek(7200000L), "seek 7.2s")
   let mut saw_preview = false
   let mut saw_exact = false
   let mut polls = 0
@@ -646,10 +682,10 @@ test "GOP > 2s seek shows keyframe preview first then refines to exact frame" {
   while mono_us() < deadline {
     match p.picture() {
       PictureResult::New(f) => {
-        if f.pts_us < 500000L {
+        if (f.pts_us - 4000000L).abs() <= 80000L {
           saw_preview = true
         }
-        if (f.pts_us - 3200000L).abs() <= 80000L {
+        if (f.pts_us - 7200000L).abs() <= 80000L {
           saw_exact = true
           break
         }
@@ -664,13 +700,39 @@ test "GOP > 2s seek shows keyframe preview first then refines to exact frame" {
   }
   let previews = p.core.with_lock(fn(c) { c.preview_frames_queued })
   if !saw_exact || previews < 1 {
-    let kf = ffmpeg::keyframe_before(ffmpeg::Source::File(path), 3200000L)
+    let kf = ffmpeg::keyframe_before(ffmpeg::Source::File(path), 7200000L)
     let kf_s = match kf {
       Ok(Some(v)) => "Some(\{v})"
       Ok(None) => "None"
       Err(e) => "Err(\{e.message()})"
     }
     panic("GOP seek failed: saw_preview=\{saw_preview} previews=\{previews} saw_exact=\{saw_exact} polls=\{polls} kf=\{kf_s}")
+  }
+
+  // The keyframe goes first (4 s) where it lies nearer than what is seen and far behind the place: 2 s, or a quarter of one while
+  // the jump before is not done, as while a pointer is dragged.
+  let cases : Array[(Int64, Bool, Bool)] = [
+    (7600000L, false, false), // 7.2 s is seen, which is nearer
+    (0L, false, false),
+    (5000000L, false, false),
+    (0L, false, false),
+    (5000000L, true, true),
+    (0L, true, false),
+    (4200000L, true, false),
+    (4600000L, true, false), // 4.2 s is seen
+  ]
+  for case in cases {
+    let (to, dragged, first) = case
+    let shown = p.core.with_lock(fn(c) {
+      if dragged {
+        c.video_seek_gen = c.seek_gen - 1L // the worker goes by its own count, so it does nothing yet
+      }
+      c.preview_frames_queued
+    })
+    ok_pl(p.seek(to), "seek \{to}")
+    assert_eq_i64(settles_at(p), to, "the exact picture of \{to} us")
+    let more = p.core.with_lock(fn(c) { c.preview_frames_queued }) - shown
+    assert_msg((more == 1) == first && more <= 1, "to \{to} us, dragged: \{dragged}: \{more} pictures on the way")
   }
   p.close()
   remove_file(path)
@@ -1625,6 +1687,268 @@ test "long-GOP seek aborts mid-refine when superseded by a newer seek" {
   assert_true(wait_workers_zero(2000))
 }
 
+test "the exact picture far behind its keyframe" {
+  // One keyframe in all: every place from 2 s on is far behind it. In the second film each picture is shown for 5 s, so that of the
+  // keyframe is the exact one for the first 5 s.
+  let even = "/tmp/pion_ffp_far_\{mono_us()}.mkv"
+  let slow = "/tmp/pion_ffp_far_\{mono_us()}.mp4"
+  let _ = gop_film(64, 48, 8, 250, path = Some(even))
+  let slow_times = [0L, 5000000L, 10000000L, 15000000L]
+  let _ = gop_film(64, 48, 0, 250, path = Some(slow), times = slow_times)
+  let to_even = [
+    (2500000L, 2480000L),
+    (3999999L, 3960000L),
+    (4000000L, 4000000L),
+    (7999999L, 7960000L),
+    (2100000L, 2080000L),
+    (8000000L, 7960000L),
+  ]
+  let to_slow = [(3000000L, 0L), (7000000L, 5000000L), (4999999L, 0L), (5000000L, 5000000L)]
+  for film in [
+    (PlayerSource::File(even), to_even),
+    (gop_film(64, 48, 8, 250), to_even),
+    (PlayerSource::File(slow), to_slow),
+    (gop_film(64, 48, 0, 250, times = slow_times), to_slow),
+  ] {
+    let (source, places) = film
+    let what = match source {
+      PlayerSource::File(path) => path
+      _ => "\{places.length()} places of a film in memory"
+    }
+    let options = PlayerOptions::{ ..player_options(), audio_sink: Some(silent_sink()) }
+    let p = ok_pl(open_dual_source(source, options), "open \{what}")
+    assert_true(wait_first_picture(p, 2000) is Some(_))
+    for place in places {
+      let (to, want) = place
+      ok_pl(p.seek(to), "seek \{to}")
+      assert_eq_i64(settles_at(p), want, "\{what}: the picture shown at \{to} us")
+    }
+    assert_eq_i64(p.state().dropped_frames, 0L, "\{what}: dropped")
+    p.close()
+  }
+  remove_file(even)
+  remove_file(slow)
+  assert_true(wait_workers_zero(2000))
+}
+
+test "behind the end of a film that breaks off its last picture is shown, wherever it breaks off" {
+  let film = match gop_film(64, 48, 4, 25) {
+    PlayerSource::Bytes(b) => b.to_bytes()
+    _ => panic("not in memory")
+  }
+  for part in [100, 92, 85, 78, 71, 64, 57, 50, 43] {
+    let what = "\{part} % of the film"
+    let some = film.slice(0, film.length() * part / 100)
+    let r = ok_ff(ffmpeg::Reader::open_bytes(some, ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), audio: false }), "open \{what}")
+    let mut last = -1L
+    while let Ok(Some(ffmpeg::Frame::Video(f))) = r.read_frame() {
+      last = f.pts_us
+    }
+    ok_ff(r.close(), "close")
+    let p = ok_pl(Player::open_bytes(some, PlayerOptions::{ ..player_options(), audio_sink: Some(silent_sink()) }), "open \{what}")
+    assert_true(wait_first_picture(p, 2000) is Some(_))
+    ok_pl(p.seek(4000000L), "seek")
+    assert_eq_i64(settles_at(p), last, what)
+    assert_true(p.state().error is None)
+    p.close()
+  }
+  assert_true(wait_workers_zero(2000))
+}
+
+test "a jump is given up behind the next picture once the program wants to be somewhere else" {
+  let options = PlayerOptions::{ ..player_options(), audio_sink: Some(silent_sink()) }
+  let p = ok_pl(open_dual_source(gop_film(320, 240, 10, 250), options), "open")
+  assert_true(wait_first_picture(p, 3000) is Some(_))
+  let passed = fn() -> Int { p.core.with_lock(fn(c) { c.passed_frames }) }
+  let mut caught = 0
+  for _ in 0..<100 {
+    if caught == 5 {
+      break
+    }
+    let before = passed()
+    ok_pl(p.seek(9900000L), "seek")
+    while p.core.with_lock(fn(c) { c.passed_frames == before && c.video_seek_gen != c.seek_gen }) {
+      ()
+    }
+    ok_pl(p.seek(0L), "seek back")
+    let (by_then, on_the_way) = p.core.with_lock(fn(c) { (c.passed_frames, c.video_seek_gen < c.seek_gen - 1L) })
+    assert_eq_i64(settles_at(p), 0L, "back at the start")
+    if on_the_way && by_then - before < 200 {
+      caught = caught + 1
+      assert_msg(passed() - by_then <= 1, "\{by_then - before} pictures were passed by then, and \{passed() - by_then} after it")
+    }
+  }
+  assert_eq(caught, 5, "jumps that were given up on their way")
+  p.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+/// A player of a film of 10 s whose workers have gone, so that nothing but the calls of a test changes what it holds.
+fn open_alone() -> Player {
+  let film = make_av_bytes(10, 10, false)
+  let p = ok_pl(Player::open_bytes(film, PlayerOptions::{ ..player_options(), audio_sink: Some(silent_sink()) }), "open")
+  p.core.with_lock(fn(c) { c.closed = true })
+  let _ = p.bell.ring()
+  assert_true(wait_workers_zero(2000))
+  p.core.with_lock(fn(c) {
+    c.closed = false
+    c.drop_pictures()
+  })
+  p
+}
+
+fn picture_at(pts_us : Int64) -> QueuedVideo {
+  let f = ffmpeg::VideoFrame::{ pts_us: pts_us, duration_us: 40000L, width: 2, height: 2, rgba: Bytes::new(16) }
+  QueuedVideo::from_frame(f, 0L, false)
+}
+
+/// The worker's jump comes to its end with the picture at `pts_us`: the last jump, or the one `before` it, for which nobody waits.
+fn land(p : Player, pts_us : Int64, before : Int64 = 0L) -> Unit {
+  let gen = p.core.with_lock(fn(c) { c.seek_gen }) - before
+  let at = QueuedVideo::{ ..picture_at(pts_us), seek_gen: gen }
+  let sink = p.sink
+  let wakes = p.core.with_lock(fn(c) { c.land(gen, pts_us, Ok(Some(at)), 0L, sink) })
+  assert_eq(wakes, before == 0L, "at \{pts_us} us: whether the others go on")
+}
+
+/// The time of the picture that comes next, -1 = there is none.
+fn comes_next(p : Player) -> Int64 {
+  match p.picture() {
+    PictureResult::New(f) => f.pts_us
+    _ => -1L
+  }
+}
+
+test "pictures on the way of a jump: each lies nearer than the one before" {
+  let p = open_alone()
+  let early = fn(pts_us : Int64) -> Unit { p.core.with_lock(fn(c) { c.show_early(picture_at(pts_us)) }) }
+  let jumps = fn() -> Int64 { p.core.with_lock(fn(c) { c.seek_gen }) }
+
+  // A player that is opened to go on in the middle does not show how the film begins.
+  land(p, 0L)
+  ok_pl(p.seek(5000000L), "seek 5 s")
+  assert_eq_i64(comes_next(p), -1L, "the first picture of the film")
+
+  // Nothing was seen yet, so any picture is better than none.
+  early(1000000L)
+  early(4000000L)
+  early(3000000L)
+  assert_eq_i64(comes_next(p), 4000000L, "of 1, 4 and 3 s on the way to 5 s")
+  early(3900000L)
+  early(6000000L)
+  assert_eq_i64(comes_next(p), -1L, "as far from 5 s as what is seen, or farther")
+
+  // Asked for the same place again while it is under way, and once more when it is there.
+  assert_eq_i64(jumps(), 1L, "jumps")
+  ok_pl(p.seek(5000000L), "seek 5 s again")
+  assert_eq_i64(jumps(), 1L, "jumps to a place where one goes already")
+  land(p, 5000000L)
+  ok_pl(p.seek(5000000L), "seek 5 s once it is there")
+  assert_eq_i64(jumps(), 2L, "jumps to the place where the film is")
+
+  // The picture of a jump that nobody has taken yet when the next one begins: kept where it lies nearer (4 s was seen).
+  land(p, 5000000L)
+  ok_pl(p.seek(7000000L), "seek 7 s")
+  assert_eq_i64(comes_next(p), 5000000L, "5 s on the way from 4 to 7 s")
+  land(p, 7000000L)
+  ok_pl(p.seek(1000000L), "seek 1 s")
+  assert_eq_i64(comes_next(p), -1L, "7 s on the way from 5 to 1 s")
+
+  // The one of a jump that was done just as the program asked for another place.
+  ok_pl(p.seek(2500000L), "seek 2.5 s")
+  land(p, 1000000L, before = 1L)
+  assert_eq_i64(comes_next(p), 1000000L, "1 s on the way from 5 to 2.5 s")
+  ok_pl(p.seek(2000000L), "seek 2 s")
+  land(p, 3000000L, before = 1L)
+  assert_eq_i64(comes_next(p), -1L, "3 s on the way from 1 to 2 s, as far as what is seen")
+  land(p, 2000000L)
+  assert_eq_i64(comes_next(p), 2000000L, "the exact one")
+
+  // The sound waits for the exact one.
+  let is_quiet = fn() -> Bool { ok_str(p.sink.clock(), "clock").paused }
+  ok_pl(p.play(), "play")
+  ok_pl(p.seek(6000000L), "seek 6 s")
+  early(5000000L)
+  assert_true(is_quiet())
+  land(p, 6000000L)
+  assert_true(!is_quiet())
+  assert_eq_i64(p.core.with_lock(fn(c) { c.video_last_end_us }), 6040000L, "the end of the last picture that is known")
+  assert_eq_i64(comes_next(p), 6000000L, "the exact one, in place of that of 5 s")
+
+  // Where the film is damaged another try begins anew, also to the same place.
+  ok_pl(p.seek(8000000L), "seek 8 s")
+  let gen = jumps()
+  let sink = p.sink
+  let _ = p.core.with_lock(fn(c) { c.land(gen, 8000000L, Err(ffmpeg::FfmpegError::InvalidData), 0L, sink) })
+  assert_true(p.state().error is Some(PlayerError::Corrupt(8000000L, _)))
+  ok_pl(p.seek(8000000L), "seek 8 s again")
+  assert_true(p.state().error is None && jumps() == gen + 1L)
+  p.close()
+}
+
+test "a feed gives the exact picture of a jump and no other" {
+  let film = make_av_bytes(10, 10, false).to_imm()
+  let feed = ok_ff(ffmpeg::Feed::new(film.length().to_int64()), "Feed::new")
+  feed_all_bg(feed, film)
+  let p = ok_pl(Player::open_feed(feed, PlayerOptions::{ ..player_options(), audio_sink: Some(silent_sink()) }), "open_feed")
+  assert_true(wait_first_picture(p, 5000) is Some(_))
+  for to in [4000000L, 7000000L, 5000000L] {
+    ok_pl(p.seek(to), "seek")
+    // That of the last one is not taken: it lies nearer to the next place than the first picture, which is seen.
+    let deadline = mono_us() + 5000000L
+    while p.core.with_lock(fn(c) { c.video_seek_gen != c.seek_gen || c.video_q.is_empty() }) && mono_us() < deadline {
+      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+    }
+  }
+  assert_eq(p.core.with_lock(fn(c) { c.preview_frames_queued }), 0, "pictures on the way")
+  assert_eq_i64(comes_next(p), 5000000L, "the exact one")
+  p.close()
+  let _ = feed.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "a pointer that drags along a film sees pictures before it rests" {
+  let path = "/tmp/pion_ffp_drag_\{mono_us()}.mkv"
+  for place in [Some(path), None] {
+    let what = if place is Some(_) { "a file" } else { "a film in memory" }
+    let film = gop_film(320, 240, 12, 100, path = place)
+    let options = PlayerOptions::{ ..player_options(), audio_sink: Some(silent_sink()) }
+    let p = ok_pl(open_dual_source(film, options), "open \{what}")
+    assert_true(wait_first_picture(p, 3000) is Some(_))
+    // To and fro, a new place every millisecond, so that hardly any jump gets to its end before the next one comes. It goes on
+    // until seven pictures were seen, which takes a slow machine longer.
+    let mut seen = 0L
+    let mut to = 0L
+    let mut step = 37000L
+    let mut n = 0
+    let deadline = mono_us() + 20000000L
+    while n < 7 && mono_us() < deadline {
+      if to + step < 0L || to + step > 11500000L {
+        step = 0L - step
+      }
+      to = to + step
+      ok_pl(p.seek(to), "seek")
+      let at = comes_next(p)
+      if at >= 0L {
+        assert_msg(
+          (at - to).abs() < (seen - to).abs() || (at - to).abs() <= 40000L,
+          "\{what}: the picture of \{at} us on the way from \{seen} to \{to}",
+        )
+        seen = at
+        n = n + 1
+      }
+      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+    }
+    assert_msg(n == 7, "\{what}: \{n} pictures while the pointer moved")
+    let rests = settles_at(p)
+    let last = if rests < 0L { seen } else { rests }
+    assert_msg((last - to).abs() <= 40000L, "\{what}: at rest at \{to} us the picture of \{last} us is seen")
+    p.close()
+  }
+  remove_file(path)
+  assert_true(wait_workers_zero(3000))
+}
+
 test "seek while playing keeps audio paused until video lands at target" {
   // 4s long-GOP AV file: seek while playing must NOT let audio run ahead before the target picture lands.
   let path = "/tmp/pion_ffp_seekplay_\{mono_us()}.mkv"
@@ -2079,8 +2403,7 @@ fn run_timed_audio_ranges(ranges_ms : Array[(Int, Int)], init_reset_us : Option[
       dropped_frames: 0L,
       repeated_frames: 0L,
       preview_frames_queued: 0,
-      refine_aborted: 0,
-      tail_seek_frames: 0,
+      passed_frames: 0,
       work_us: 0L,
       video_reader: None,
       audio_reader: None,
@@ -2241,8 +2564,7 @@ test "real playback audio-content alignment: continuous file, 3s hole, 2s late s
       dropped_frames: 0L,
       repeated_frames: 0L,
       preview_frames_queued: 0,
-      refine_aborted: 0,
-      tail_seek_frames: 0,
+      passed_frames: 0,
       work_us: 0L,
       video_reader: None,
       audio_reader: None,
@@ -2555,8 +2877,7 @@ test "audio sink stays paused while seek is in flight" {
     dropped_frames: 0L,
     repeated_frames: 0L,
     preview_frames_queued: 0,
-    refine_aborted: 0,
-    tail_seek_frames: 0,
+    passed_frames: 0,
     work_us: 0L,
     video_reader: None,
     audio_reader: None,
@@ -2665,8 +2986,8 @@ test "seek past short video (3s video / 90s audio -> 80s) decodes <= 1 GOP and a
     }
   }
   debug_assert(lf.pts_us >= 2800000L, "last frame pts >= 2.8s, got \{lf.pts_us}")
-  let tail_cnt = p.core.with_lock(fn(c : PlayerCore) { c.tail_seek_frames })
-  debug_assert(tail_cnt > 0 && tail_cnt <= 25, "tail seek decoded <= 1 GOP (20 frames), got \{tail_cnt}")
+  let tail_cnt = p.core.with_lock(fn(c : PlayerCore) { c.passed_frames })
+  debug_assert(tail_cnt > 0 && tail_cnt <= 20, "tail seek decoded <= 1 GOP (20 frames), got \{tail_cnt}")
 
   // Issue a tail seek followed immediately by a seek to 0.5s; the second seek must win cleanly.
   ok_pl(p.seek(85000000L), "seek 85s")
@@ -2750,8 +3071,7 @@ test "late video skip threshold rules, anti-freeze 250ms, and scoped Buffering" 
       dropped_frames: 0L,
       repeated_frames: 0L,
       preview_frames_queued: 0,
-      refine_aborted: 0,
-      tail_seek_frames: 0,
+      passed_frames: 0,
       work_us: 0L,
       video_reader: None,
       audio_reader: None,

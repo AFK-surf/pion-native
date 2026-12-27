@@ -36,7 +36,7 @@
 
 - `Player::play(self : Player) -> Result[Unit, PlayerError]` — starts or resumes playback; calling `play()` while `Ended` automatically rewinds to 0 and replays.
 - `Player::pause(self : Player) -> Result[Unit, PlayerError]`
-- `Player::seek(self : Player, pos_us : Int64) -> Result[Unit, PlayerError]` — clamps to `[0, duration_us]`, coalesces rapid seeks, clears `Corrupt` failures.
+- `Player::seek(self : Player, pos_us : Int64) -> Result[Unit, PlayerError]` — clamps to `[0, duration_us]`, coalesces rapid seeks, clears `Corrupt` failures. Until the exact picture is there, a file or a film in memory may give others, each nearer to `pos_us` than the one shown. A seek to where the last one is still going changes nothing.
 - `Player::set_rate(self : Player, rate : Float) -> Result[Unit, PlayerError]` — `[0.25, 4.0]` via pitch-preserving `atempo`.
 - `Player::set_volume(self : Player, volume : Float) -> Result[Unit, PlayerError]` — `[0.0, 2.0]`.
 - `Player::select_audio(self : Player, stream_index : Int) -> Result[Unit, PlayerError]` — validates stream index (`BadArg` if nonexistent), seeks new track to current position. Not supported on `Feed` or `Stream` sources (returns `BadArg`).

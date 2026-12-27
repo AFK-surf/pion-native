@@ -21,8 +21,9 @@ typedef struct {
 static void tc_paint(AVFrame *f, int i) {
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
     for (int k = 0; k < d->nb_components; k++) {
-        int w = k == 0 ? f->width : AV_CEIL_RSHIFT(f->width, d->log2_chroma_w);
-        int h = k == 0 ? f->height : AV_CEIL_RSHIFT(f->height, d->log2_chroma_h), up = d->comp[k].depth - 8;
+        const int whole = k == 0 || k == 3;
+        int w = whole ? f->width : AV_CEIL_RSHIFT(f->width, d->log2_chroma_w);
+        int h = whole ? f->height : AV_CEIL_RSHIFT(f->height, d->log2_chroma_h), up = d->comp[k].depth - 8;
         for (int y = 0; y < h; y++) {
             uint8_t *row = f->data[k] + y * f->linesize[k];
             for (int x = 0; x < w; x++) {

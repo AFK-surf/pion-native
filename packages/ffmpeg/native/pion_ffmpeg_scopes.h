@@ -21,6 +21,8 @@
 // Such a filter may still wait for ever, for its `format` offers several kinds. FFmpeg by itself refuses that graph or ends the
 // process at it. Here it gets the kind that is nearest to what comes (`narrow`). One that went by a wrong format shows so only when
 // the graph is made. That is then made anew, with a `format` that lets through only what is like that which came.
+//
+// Three of them also draw into the opacity of a picture that has none: see `draws_opacity`.
 
 enum { GRAPH_AGAIN = 1 }; // in the place of a status: make the graph anew
 
@@ -37,6 +39,8 @@ typedef struct {
     int n;                     // so many
     int only_like;             // it has to get what is like `gets`
     enum AVPixelFormat gets;
+    int needs_opacity;         // a `format` behind it has to ask for `gives`
+    enum AVPixelFormat gives;
 } settled_one_t;
 
 typedef struct {
@@ -350,6 +354,56 @@ static int32_t check_kinds(AVFilterContext *const *own, unsigned n, settled_t *s
     return st;
 }
 
+// Whether `waveform`, `histogram` or `thistogram` draws into the opacity of the picture it gives. Each does where it is told to
+// show that of what it gets. `waveform` counts the planes of what it gets: its lines go through all of them, and most of its ways
+// to draw take one or two planes behind their own, and go round at the end. When what comes in has opacity and what comes behind
+// takes none, there is none to draw into, and that ends the process in every version.
+static int draws_opacity(const AVFilterContext *ctx) {
+    static const uint8_t MORE[] = {0, 1, 2, 0, 2, 2, 2, 2}; // planes behind its own, for each `filter`
+    const char *name = ctx->filter->name;
+    const int is_wave = strcmp(name, "waveform") == 0, is_histogram = strcmp(name, "histogram") == 0;
+    if (!is_wave && !is_histogram && strcmp(name, "thistogram") != 0) {
+        return 0;
+    }
+    int64_t shown = 0, display = 0, kind = 0, lines = 0;
+    av_opt_get_int(ctx->priv, "components", 0, &shown);
+    av_opt_get_int(ctx->priv, is_wave ? "display" : "display_mode", 0, &display); // 0 is `overlay`
+    av_opt_get_int(ctx->priv, "filter", 0, &kind);                                // 0 is `lowpass`
+    av_opt_get_int(ctx->priv, "graticule", 0, &lines);
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get((enum AVPixelFormat)ctx->inputs[0]->format);
+    int draws = lines > 0;
+    for (int i = 0; i < d->nb_components; i++) {
+        int plane = d->comp[i].plane;
+        if (is_wave) {
+            plane = kind == 0 && display != 0 && (d->flags & AV_PIX_FMT_FLAG_RGB) == 0 ? 0 : plane + MORE[kind];
+        }
+        draws |= (shown >> i & 1) != 0 && plane >= 3 && (!is_histogram || display == 0);
+    }
+    return draws;
+}
+
+// Has a `format` with opacity put behind each filter that draws into it and gives a picture without. What is behind then gets that
+// picture converted. GRAPH_AGAIN where there is such a filter.
+static int32_t keep_opacity(AVFilterContext *const *own, unsigned n, settled_t *settled) {
+    int32_t st = 0;
+    for (unsigned i = 0; i < n; i++) {
+        const AVFilterContext *ctx = own[i];
+        settled_one_t *one = &settled->all[i];
+        if (!goes_by_others(ctx) || one->needs_opacity || !draws_opacity(ctx) ||
+            !has_opacity((enum AVPixelFormat)ctx->inputs[0]->format) || has_opacity((enum AVPixelFormat)ctx->outputs[0]->format)) {
+            continue;
+        }
+        const kind_t kind = kind_of((enum AVPixelFormat)ctx->outputs[0]->format);
+        for (int k = 0; k < one->n && !one->needs_opacity; k++) { // what they give is in there too, and has a colour for each pixel
+            const enum AVPixelFormat f = one->takes[k];
+            one->needs_opacity = has_opacity(f) && av_pix_fmt_desc_get(f)->log2_chroma_w == 0 && is_same(kind_of(f), kind);
+            one->gives = f;
+        }
+        st = one->needs_opacity ? GRAPH_AGAIN : st;
+    }
+    return st;
+}
+
 // Puts the filters that the graph had before all others in its list, in their order: by that place they are known.
 static void own_first(AVFilterGraph *graph, AVFilterContext *const *own, unsigned n) {
     unsigned to = graph->nb_filters, left = n;
@@ -371,6 +425,10 @@ static int put_formats(AVFilterGraph *graph, AVFilterContext *const *own, unsign
         if (one->only_like) {
             const kind_t kind = kind_of(one->gets);
             rc = put_format(graph, own[i], one, &kind);
+        }
+        if (rc >= 0 && one->needs_opacity) {
+            const unsigned place = place_of(graph->filters, graph->nb_filters, own[i]) + 1;
+            rc = put_into(graph, own[i]->outputs[0], place, "format", av_get_pix_fmt_name(one->gives));
         }
     }
     return rc;
@@ -421,7 +479,7 @@ static int32_t config_graph(AVFilterGraph *graph, settled_t *settled) {
                                         : 0;
     if (any && own != NULL && stands != NULL && settled->n >= n) {
         const int32_t wrong = check_kinds(own, n, settled);
-        st = wrong != 0 ? wrong : st;
+        st = wrong != 0 ? wrong : st == 0 ? keep_opacity(own, n, settled) : st;
         own_first(graph, own, n);
     }
     av_free(stands);

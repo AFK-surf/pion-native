@@ -423,7 +423,15 @@ test "http hop zero-byte dead pooled fd does not inflate request_count or retry_
         fn() -> Unit {
           let hop = HttpHop::new(HttpHopPolicy::local_http())
           let pool_key = "http://127.0.0.1:" + port.to_string()
-          hop.pool.set(pool_key, PooledConn::{ conn: TransportConn::Plain(-1), leftover: Bytes::new(0) })
+          hop.pool.set(
+            pool_key,
+            PooledConn::{
+              conn: TransportConn::Plain(-1),
+              leftover: Bytes::new(0),
+              peer_closed: false,
+              last_used_ms: monotonic_ms(),
+            },
+          )
           let resp = match hop.send(
             w,
             HttpHopRequest::{
@@ -646,4 +654,602 @@ test "HTTP hop rejects inconsistent content length before writing" (w : World) {
     expect(attempts.length() == 0, "no HTTP request attempted")
   }
   hop.close(w)
+}
+
+fn read_full_http_head(w : World, cfd : Int) -> String {
+  let mut raw = Bytes::new(0)
+  while find_header_end(raw) < 0 {
+    let chunk = tcp_read(w, cfd, 4096)
+    if chunk.length() == 0 {
+      break
+    }
+    raw = raw.concat(chunk.to_bytes())
+  }
+  bytes_to_raw_string(raw)
+}
+
+fn tls13_test_serve_one(
+  w : World,
+  cfd : Int,
+  cfg : tls13::ServerConfig,
+  resp_bytes : Bytes,
+  coalesce_close_notify : Bool,
+) -> Bool {
+  let ent = match generate_tls_server_entropy() {
+    Ok(e) => e
+    Err(_) => return false
+  }
+  let ts_res = tls13::TlsServer::new(cfg, ent)
+  ent.wipe()
+  let ts = match ts_res {
+    Ok(s) => s
+    Err(_) => return false
+  }
+  let mut req_buf = Bytes::new(0)
+  while !ts.is_connected() || find_header_end(req_buf) < 0 {
+    let raw = tcp_read(w, cfd, 16384)
+    if raw.length() == 0 {
+      return false
+    }
+    let outs = match ts.feed(raw.to_bytes()) {
+      Ok(o) => o
+      Err(_) => return false
+    }
+    let mut i = 0
+    while i < outs.length() {
+      match outs[i] {
+        tls13::Output::Send(rec) => {
+          let _ = tcp_write(w, cfd, bytes_to_raw_string(rec))
+        }
+        tls13::Output::AppData(b) => req_buf = req_buf.concat(b)
+        tls13::Output::PeerClosed => return false
+        _ => ()
+      }
+      i = i + 1
+    }
+  }
+  let enc = match ts.write(resp_bytes) {
+    Ok(b) => b
+    Err(_) => return false
+  }
+  if coalesce_close_notify {
+    let alert = ts.close()
+    let combined = enc.concat(alert)
+    let _ = tcp_write(w, cfd, bytes_to_raw_string(combined))
+  } else {
+    let _ = tcp_write(w, cfd, bytes_to_raw_string(enc))
+  }
+  true
+}
+
+test "http hop process_pinned_tls13_outputs preserves PeerClosed, leftover, request Connection: close, and 101" (w : World) {
+  let hop = HttpHop::new(HttpHopPolicy::local_http())
+  let key = "https://example.com:443"
+  let pc = PooledConn::{
+    conn: TransportConn::Plain(-1),
+    leftover: Bytes::new(0),
+    peer_closed: false,
+    last_used_ms: monotonic_ms(),
+  }
+  let payload = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_bytes()
+  let outs = [tls13::Output::AppData(payload), tls13::Output::PeerClosed]
+  let got = match process_pinned_tls13_outputs(outs, pc, fn(_rec : Bytes) { Ok(()) }) {
+    Ok(Some(b)) => b
+    _ => panic("expected AppData from coalesced batch")
+  }
+  expect(got == payload, "coalesced AppData mismatch")
+  expect(pc.peer_closed, "PeerClosed flag must be retained alongside AppData")
+  expect(read_chunk_pooled(w, pc, 16384, 30000) is Ok(None), "subsequent read_chunk_pooled must return Ok(None) immediately")
+  hop.return_pooled_conn(w, key, pc, true)
+  expect(hop.pool.get(key).is_none(), "peer_closed conn must never be returned to pool")
+
+  // Leftover bytes must never be returned to pool.
+  let pc_leftover = PooledConn::{
+    conn: TransportConn::Plain(-1),
+    leftover: "trailing".to_bytes(),
+    peer_closed: false,
+    last_used_ms: monotonic_ms(),
+  }
+  hop.return_pooled_conn(w, key, pc_leftover, true)
+  expect(hop.pool.get(key).is_none(), "conn with leftover bytes must never be returned to pool")
+
+  // Request Connection: close detection.
+  expect(request_wants_close([("Connection", "close")]), "Connection: close")
+  expect(request_wants_close([("connection", "keep-alive, Close")]), "mixed-case Connection: close")
+  expect(!request_wants_close([("Connection", "keep-alive")]), "keep-alive is not close")
+
+  // 101 Switching Protocols must never return keep_alive = true.
+  let pc_101 = PooledConn::{
+    conn: TransportConn::Plain(-1),
+    leftover: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n".to_bytes(),
+    peer_closed: false,
+    last_used_ms: monotonic_ms(),
+  }
+  let (res_101, _, _) = read_http11_response_counted(w, pc_101, "GET", HttpHopPolicy::local_http())
+  match res_101 {
+    Ok((resp, keep_alive)) => expect(resp.status == 101 && !keep_alive, "101 must not be pooled")
+    Err(e) => panic("101 response parse failed: " + e.to_string())
+  }
+  let pc_101_s = PooledConn::{
+    conn: TransportConn::Plain(-1),
+    leftover: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n".to_bytes(),
+    peer_closed: false,
+    last_used_ms: monotonic_ms(),
+  }
+  let (res_101_s, _, _) = read_http11_response_stream_counted(
+    w,
+    pc_101_s,
+    "GET",
+    HttpHopPolicy::local_http(),
+    fn(_chunk : Bytes) { Ok(()) },
+  )
+  match res_101_s {
+    Ok((resp, keep_alive)) => expect(resp.status == 101 && !keep_alive, "stream 101 must not be pooled")
+    Err(e) => panic("stream 101 response parse failed: " + e.to_string())
+  }
+  hop.close(w)
+}
+
+test "http hop PinnedTls13 does not pool connection when AppData arrives coalesced with PeerClosed" (w : World) {
+  guard base64::hex_decode(test_wss_leaf_der_hex) is Ok(leaf) &&
+  base64::hex_decode(test_wss_leaf_seed_hex) is Ok(seed)
+  else { panic("decode test TLS cert") }
+  let leaf_imm = leaf.to_imm()
+  let seed_imm = seed.to_imm()
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen pinned tls13 server")
+  let port = tcp_local_port(w, lfd)
+  let ok_flag = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let make_cfg = fn() -> tls13::ServerConfig {
+            let cert = tls13::ServerCredential::{
+              chain: [leaf_imm.to_bytes()],
+              key: tls13::ServerKey::Ed25519(seed_imm.to_bytes()),
+              names: [],
+            }
+            tls13::ServerConfig::{ ..tls13::ServerConfig::new([cert]), alpn: ["http/1.1"] }
+          }
+          // Conn 1: send HTTP 200 (no Connection: close) coalesced with TLS close_notify.
+          let cfd1 = tcp_accept(w, lfd)
+          if cfd1 >= 0 {
+            let _ = tls13_test_serve_one(
+              w,
+              cfd1,
+              make_cfg(),
+              "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_bytes(),
+              true,
+            )
+            sleep_ms(w, 50)
+            tcp_close(w, cfd1)
+          }
+          // Conn 2: fresh connection for second request (also coalesced with close_notify for stream check).
+          let cfd2 = tcp_accept(w, lfd)
+          if cfd2 >= 0 {
+            let _ = tls13_test_serve_one(
+              w,
+              cfd2,
+              make_cfg(),
+              "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld".to_bytes(),
+              true,
+            )
+            sleep_ms(w, 50)
+            tcp_close(w, cfd2)
+          }
+          // Conn 3: fresh connection after streaming coalesced PeerClosed.
+          let cfd3 = tcp_accept(w, lfd)
+          if cfd3 >= 0 {
+            let _ = tls13_test_serve_one(
+              w,
+              cfd3,
+              make_cfg(),
+              "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone".to_bytes(),
+              true,
+            )
+            tcp_close(w, cfd3)
+          }
+          tcp_close(w, lfd)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let trust = WssTrustMode::PinnedLeafSha256(crypto::sha256(leaf_imm.to_bytes()), Some("example.com"))
+          let hop = HttpHop::new(HttpHopPolicy::default())
+          .with_resolver(fn(_h : String) { Ok(["127.0.0.1"]) })
+          .with_tls_trust(trust)
+          let base = "https://example.com:" + port.to_string()
+          let r1 = match hop.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: base + "/one",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          ) {
+            Ok(r) => r
+            Err(e) => panic("first PinnedTls13 request failed: " + e.to_string())
+          }
+          expect(r1.status == 200 && r1.body == "hello".to_bytes(), "first response body mismatch")
+          expect(hop.connections_opened() == 1, "expected 1 opened connection after first request")
+          expect(hop.pool.get(base).is_none(), "coalesced PeerClosed conn must not be pooled after send")
+
+          let mut stream_body = Bytes::new(0)
+          let (sres, satts) = hop.send_stream_with_attempts(
+            w,
+            "GET",
+            base + "/two",
+            [],
+            0L,
+            fn() { Ok(None) },
+            fn(chunk : Bytes) {
+              stream_body = stream_body.concat(chunk)
+              Ok(())
+            },
+          )
+          let r2 = match sres {
+            Ok(r) => r
+            Err(e) => panic("streaming PinnedTls13 request failed: " + e.to_string())
+          }
+          expect(r2.status == 200 && stream_body == "world".to_bytes(), "stream response body mismatch")
+          expect(satts.length() == 1 && !satts[0].is_retry, "stream request must succeed on first attempt")
+          expect(hop.connections_opened() == 2, "expected 2nd opened connection for stream request")
+          expect(hop.pool.get(base).is_none(), "coalesced PeerClosed conn must not be pooled after send_stream")
+
+          let r3 = match hop.send(
+            w,
+            HttpHopRequest::{
+              method: "MOVE",
+              url: base + "/three",
+              headers: [("Destination", "/dst")],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          ) {
+            Ok(r) => r
+            Err(e) => panic("third PinnedTls13 request failed: " + e.to_string())
+          }
+          expect(r3.status == 200 && r3.body == "done".to_bytes(), "third response body mismatch")
+          expect(hop.connections_opened() == 3, "expected 3rd fresh connection after stream PeerClosed")
+          hop.close(w)
+          ok_flag.store(1)
+        }
+      )
+    }
+  )
+  expect(ok_flag.load() == 1, "PinnedTls13 coalesced PeerClosed test did not complete")
+}
+
+test "http hop PinnedTls13 rejects unauthenticated TCP EOF truncation without close_notify" (w : World) {
+  guard base64::hex_decode(test_wss_leaf_der_hex) is Ok(leaf) &&
+  base64::hex_decode(test_wss_leaf_seed_hex) is Ok(seed)
+  else { panic("decode test TLS cert") }
+  let leaf_imm = leaf.to_imm()
+  let seed_imm = seed.to_imm()
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen truncation server")
+  let port = tcp_local_port(w, lfd)
+  let ok_flag = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cert = tls13::ServerCredential::{
+            chain: [leaf_imm.to_bytes()],
+            key: tls13::ServerKey::Ed25519(seed_imm.to_bytes()),
+            names: [],
+          }
+          let cfg = tls13::ServerConfig::{ ..tls13::ServerConfig::new([cert]), alpn: ["http/1.1"] }
+          let cfd = tcp_accept(w, lfd)
+          if cfd >= 0 {
+            // Send EOF-delimited response (no Content-Length, not chunked) WITHOUT TLS close_notify.
+            let _ = tls13_test_serve_one(
+              w,
+              cfd,
+              cfg,
+              "HTTP/1.1 200 OK\r\n\r\npartial-body".to_bytes(),
+              false,
+            )
+            tcp_close(w, cfd)
+          }
+          tcp_close(w, lfd)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let trust = WssTrustMode::PinnedLeafSha256(crypto::sha256(leaf_imm.to_bytes()), Some("example.com"))
+          let hop = HttpHop::new(HttpHopPolicy::default())
+          .with_resolver(fn(_h : String) { Ok(["127.0.0.1"]) })
+          .with_tls_trust(trust)
+          let base = "https://example.com:" + port.to_string()
+          let res = hop.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: base + "/eof",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          )
+          match res {
+            Err(RuntimeError::Network(msg)) =>
+            expect(msg.contains("tls13 read:"), "expected tls13 truncation error, got: " + msg)
+            Ok(r) => panic("expected truncation error, silently got status " + r.status.to_string())
+            Err(e) => panic("expected Network tls13 truncation error, got: " + e.to_string())
+          }
+          expect(hop.pool.get(base).is_none(), "truncated conn must not be pooled")
+          hop.close(w)
+          ok_flag.store(1)
+        }
+      )
+    }
+  )
+  expect(ok_flag.load() == 1, "PinnedTls13 truncation test did not complete")
+}
+
+test "http hop discards server-closed idle pooled conn before non-idempotent MOVE" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen stale-probe server")
+  let port = tcp_local_port(w, lfd)
+  let closed_ch : Channel[Bool] = Channel::new(1)
+  let ok_flag = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd1 = tcp_accept(w, lfd)
+          if cfd1 >= 0 {
+            let _ = read_full_http_head(w, cfd1)
+            let _ = tcp_write(w, cfd1, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            // Server closes idle Keep-Alive connection immediately after response.
+            tcp_close(w, cfd1)
+          }
+          let _ = closed_ch.send(true)
+          let cfd2 = tcp_accept(w, lfd)
+          if cfd2 >= 0 {
+            let req2 = read_full_http_head(w, cfd2)
+            let ok_move = req2.starts_with("MOVE /src HTTP/1.1\r\n")
+            let resp2 = if ok_move {
+              "HTTP/1.1 201 Created\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmoved"
+            } else {
+              "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            }
+            let _ = tcp_write(w, cfd2, resp2)
+            tcp_close(w, cfd2)
+          }
+          tcp_close(w, lfd)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let hop = HttpHop::new(HttpHopPolicy::local_http())
+          let base = "http://127.0.0.1:" + port.to_string()
+          let r1 = match hop.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: base + "/warm",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          ) {
+            Ok(r) => r
+            Err(e) => panic("warm GET failed: " + e.to_string())
+          }
+          expect(r1.status == 200 && r1.body == "ok".to_bytes(), "warm response mismatch")
+          expect(hop.connections_opened() == 1, "expected 1 connection after warm GET")
+          let pooled_fd = match hop.pool.get(base) {
+            Some(pc) =>
+            match pc.conn {
+              Plain(fd) => fd
+              _ => panic("expected Plain pooled fd")
+            }
+            None => panic("expected warm connection in pool")
+          }
+          expect(closed_ch.recv_timeout(2000L) == Ok(Some(true)), "server close signal missing")
+          // Wait deterministically (non-destructive 0ms readiness probe) for kernel FIN delivery.
+          let deadline = monotonic_ms() + 1000L
+          while is_fd_idle_clean(w, pooled_fd) && monotonic_ms() < deadline {
+            sleep_ms(w, 5)
+          }
+          expect(!is_fd_idle_clean(w, pooled_fd), "pooled fd never observed peer FIN")
+          let (res2, attempts) = hop.send_with_attempts(
+            w,
+            HttpHopRequest::{
+              method: "MOVE",
+              url: base + "/src",
+              headers: [("Destination", "/dst")],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          )
+          let r2 = match res2 {
+            Ok(r) => r
+            Err(e) => panic("MOVE after stale pooled conn failed: " + e.to_string())
+          }
+          expect(r2.status == 201 && r2.body == "moved".to_bytes(), "MOVE response mismatch")
+          expect(hop.connections_opened() == 2, "stale conn should have been evicted before MOVE")
+          expect(attempts.length() == 1 && !attempts[0].is_retry, "MOVE must succeed on first attempt")
+          hop.close(w)
+          ok_flag.store(1)
+        }
+      )
+    }
+  )
+  expect(ok_flag.load() == 1, "stale-probe MOVE test did not complete")
+}
+
+test "http hop reuses fresh pooled conn and evicts past idle TTL without retry" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen ttl server")
+  let port = tcp_local_port(w, lfd)
+  let done_ch : Channel[Bool] = Channel::new(1)
+  let ok_flag = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          // Conn 1 serves two consecutive Keep-Alive requests on the same socket.
+          let cfd1 = tcp_accept(w, lfd)
+          if cfd1 >= 0 {
+            let _ = read_full_http_head(w, cfd1)
+            let _ = tcp_write(w, cfd1, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+            let _ = read_full_http_head(w, cfd1)
+            let _ = tcp_write(w, cfd1, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nreused")
+          }
+          // Conn 2 serves the post-TTL request after client evicts healthy conn 1.
+          let cfd2 = tcp_accept(w, lfd)
+          if cfd2 >= 0 {
+            let _ = read_full_http_head(w, cfd2)
+            let _ = tcp_write(w, cfd2, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfresh")
+            tcp_close(w, cfd2)
+          }
+          let _ = done_ch.recv_timeout(2000L)
+          if cfd1 >= 0 {
+            tcp_close(w, cfd1)
+          }
+          tcp_close(w, lfd)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let hop = HttpHop::new(HttpHopPolicy::local_http())
+          let pool_key = "http://127.0.0.1:" + port.to_string()
+          // 1. First MOVE opens conn 1 and pools it.
+          let (res1, att1) = hop.send_with_attempts(
+            w,
+            HttpHopRequest::{
+              method: "MOVE",
+              url: pool_key + "/step1",
+              headers: [("Destination", "/d1")],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          )
+          let r1 = match res1 {
+            Ok(r) => r
+            Err(e) => panic("first TTL MOVE failed: " + e.to_string())
+          }
+          expect(r1.status == 200 && r1.body == "one".to_bytes(), "first TTL response mismatch")
+          expect(hop.connections_opened() == 1 && att1.length() == 1 && !att1[0].is_retry, "step1 conn/attempts")
+
+          // 2. Second MOVE before TTL reuses conn 1 (non-idempotent, proves healthy reuse).
+          let (res2, att2) = hop.send_with_attempts(
+            w,
+            HttpHopRequest::{
+              method: "MOVE",
+              url: pool_key + "/step2",
+              headers: [("Destination", "/d2")],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          )
+          let r2 = match res2 {
+            Ok(r) => r
+            Err(e) => panic("second TTL MOVE failed: " + e.to_string())
+          }
+          expect(r2.status == 200 && r2.body == "reused".to_bytes(), "second TTL response mismatch")
+          expect(hop.connections_opened() == 1 && att2.length() == 1 && !att2[0].is_retry, "step2 must reuse conn 1")
+
+          // 3. Age conn 1 past idle TTL; third MOVE must evict conn 1 and open conn 2.
+          match hop.pool.get(pool_key) {
+            Some(pc) => pc.last_used_ms = monotonic_ms() - http_pool_idle_ttl_ms - 1000L
+            None => panic("expected healthy connection in pool")
+          }
+          let (res3, att3) = hop.send_with_attempts(
+            w,
+            HttpHopRequest::{
+              method: "MOVE",
+              url: pool_key + "/step3",
+              headers: [("Destination", "/d3")],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          )
+          let r3 = match res3 {
+            Ok(r) => r
+            Err(e) => panic("third TTL MOVE failed: " + e.to_string())
+          }
+          expect(r3.status == 200 && r3.body == "fresh".to_bytes(), "third TTL response mismatch")
+          expect(hop.connections_opened() == 2 && att3.length() == 1 && !att3[0].is_retry, "expired pooled conn must be evicted without retry")
+          hop.close(w)
+          let _ = done_ch.send(true)
+          ok_flag.store(1)
+        }
+      )
+    }
+  )
+  expect(ok_flag.load() == 1, "idle TTL eviction test did not complete")
+}
+
+test "http hop does not pool connection when request explicitly sends Connection: close" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen req-close server")
+  let port = tcp_local_port(w, lfd)
+  let done_ch : Channel[Bool] = Channel::new(1)
+  let ok_flag = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd)
+          if cfd >= 0 {
+            let _ = read_full_http_head(w, cfd)
+            // Server omits Connection: close, but client requested it.
+            let _ = tcp_write(w, cfd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+          }
+          let _ = done_ch.recv_timeout(2000L)
+          if cfd >= 0 {
+            tcp_close(w, cfd)
+          }
+          tcp_close(w, lfd)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let hop = HttpHop::new(HttpHopPolicy::local_http())
+          let base = "http://127.0.0.1:" + port.to_string()
+          let r = match hop.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: base + "/once",
+              headers: [("Connection", "close")],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          ) {
+            Ok(v) => v
+            Err(e) => panic("Connection: close request failed: " + e.to_string())
+          }
+          expect(r.status == 200 && r.body == "ok".to_bytes(), "response mismatch")
+          expect(hop.pool.get(base).is_none(), "request Connection: close must not pool conn")
+          hop.close(w)
+          let _ = done_ch.send(true)
+          ok_flag.store(1)
+        }
+      )
+    }
+  )
+  expect(ok_flag.load() == 1, "request Connection: close test did not complete")
 }

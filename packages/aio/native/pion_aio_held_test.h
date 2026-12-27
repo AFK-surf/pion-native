@@ -1966,6 +1966,56 @@ static void test_held_translated(void) {
   for (int i = 0; i < (int)(sizeof all / sizeof *all); i++) IS(pion_aio_test_translator(all[i].hypervisor, all[i].cpu), all[i].yes);
 }
 #endif
+/* `Auto` with `cores=1` (`strict=1`, sole hired thread) takes the direct `s->ready` fast path (`f->ahead`), atomic `g->local`
+ * batching, and `g->waiting` guarded `cv_all`: nested groups above `AHEAD`, `waits=1`, group cancel, and mid-group takeover. */
+static void sc_bump(fjob *j) { atomic_fetch_add((_Atomic int32_t *)(uintptr_t)j->a, 1); }
+static void sc_hold(fjob *j) {
+  until_alone();
+  atomic_fetch_add((_Atomic int32_t *)(uintptr_t)j->a, 1);
+}
+static void sc_root(fjob *j) {
+  static const int sizes[] = {1, 10, 200};
+  _Atomic int32_t done = 0;
+  fjob kids[200];
+  for (int s = 0; s < 3; s++) {
+    int n = sizes[s];
+    atomic_store(&done, 0);
+    IS(pion_aio_group_enter(j->io), 0);
+    for (int i = 0; i < n; i++) {
+      kids[i] = (fjob){.f = sc_bump, .io = j->io, .a = (int64_t)(uintptr_t)&done, .waits = (i == n - 1)};
+      fgo(&kids[i]);
+    }
+    pion_aio_group_exit();
+    IS(atomic_load(&done), n);
+  }
+  /* Cancel mid-batch with tasks ahead on `s->ready`. */
+  IS(pion_aio_group_enter(j->io), 0);
+  for (int i = 0; i < 80; i++) {
+    kids[i] = (fjob){.f = sc_bump, .io = j->io, .a = (int64_t)(uintptr_t)&done};
+    fgo(&kids[i]);
+  }
+  IS(pion_aio_group_cancel(j->io), 0);
+  pion_aio_group_exit();
+  /* Takeover mid-group: one task holds the hired thread while siblings queued via `f->ahead` run on the relief thread. */
+  atomic_store(&done, 0);
+  IS(pion_aio_group_enter(j->io), 0);
+  kids[0] = (fjob){.f = sc_hold, .io = j->io, .a = (int64_t)(uintptr_t)&done};
+  fgo(&kids[0]);
+  for (int i = 1; i < 100; i++) {
+    kids[i] = (fjob){.f = sc_bump, .io = j->io, .a = (int64_t)(uintptr_t)&done};
+    fgo(&kids[i]);
+  }
+  pion_aio_group_exit();
+  IS(atomic_load(&done), 100);
+}
+static void test_held_single_core_spawn(void) {
+  int64_t io = held_open(1);
+  fjob r = {.f = sc_root, .io = io};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&r);
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(io), 0);
+}
 
 static void test_held(void) {
 #if defined(__linux__) && defined(__x86_64__) && !TSAN
@@ -2028,6 +2078,7 @@ static void test_held(void) {
   RUN(test_held_data());
   RUN(test_held_direct_io());
   RUN(test_held_tasks_sentinel());
+  RUN(test_held_single_core_spawn());
 #if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
   RUN(test_held_stack());
 #endif

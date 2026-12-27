@@ -493,7 +493,8 @@ struct group {
   io_t *io;
   task *owner, *tasks;
   int32_t live, canceled;
-  int32_t local; /* on one core all the fibers of this group count as one in live and active */
+  int32_t waiting; /* a plain thread waits on `io->cond` for this group (`group_wait`) */
+  _Atomic int32_t local; /* all the fibers of this group count as one in live and active while > 0 */
   int32_t shared; /* only the owner starts tasks here. The first on several cores puts Pion in multi-threaded mode */
   fiber *waiter; /* fibers: who waits for the group to end */
   seat *at, *root; /* and, with more than one core: whose tasks it starts, and the thread that waits for all of them in the end */
@@ -3500,7 +3501,11 @@ static void group_wait(group *g) {
     mu_lock(&g->io->lock);
   }
 #endif
-  while (g->live > 0) cv_wait(&g->io->cond, &g->io->lock);
+  if (g->live > 0) {
+    g->waiting = 1;
+    while (g->live > 0) cv_wait(&g->io->cond, &g->io->lock);
+    g->waiting = 0;
+  }
 }
 /* Only the group's own thread touches the list. `all`: waits until every thread is gone, not just its task. */
 static void group_reap(group *g, int all) {
@@ -3612,9 +3617,18 @@ static int64_t task_new(int64_t h, fiber *fib, unsigned pins, task **out) {
     t->self = r;
     if (!fib) io_ref(io); /* fibers use the group's reference until task_gone */
     io->live++;
-    /* Only the thread of the group starts and finishes its local tasks. It takes the lock again after the last
-     * closure is gone. Until then the group and the Io wait for them all, even if a closure itself waits. */
-    if (!fib || g->at || ++g->local == 1) {
+    /* All the fibers of this group count as one in `live` and `active` until the last closure is gone (`local == 0`).
+     * On one core without `g->at` only this thread touches `local`; with `g->at` an atomic counter avoids taking `io->lock`
+     * on every task's `task_gone`. */
+    int first = !fib;
+    if (fib) {
+      if (!g->at) {
+        int32_t n = atomic_load_explicit(&g->local, memory_order_relaxed);
+        atomic_store_explicit(&g->local, n + 1, memory_order_relaxed);
+        first = !n;
+      } else first = atomic_fetch_add_explicit(&g->local, 1, memory_order_relaxed) == 0;
+    }
+    if (first) {
       __atomic_store_n(&g->live, g->live + 1, __ATOMIC_RELAXED); /* `group_looks` */
       io->active++;
     }
@@ -3653,7 +3667,7 @@ static __attribute__((noinline)) void group_less(group *g) {
 #ifdef FIBERS
     if (g->waiter) { told = fiber_waited(g->waiter); g->waiter = NULL; }
 #endif
-    cv_all(&io->cond);
+    if (g->waiting || !io->active) cv_all(&io->cond);
   }
   mu_unlock(&io->lock); /* that was the last of the group for this thread */
 #ifdef FIBERS
@@ -3738,14 +3752,19 @@ static void task_over(task *t, int holds) {
 #ifdef FIBERS
 /* The fiber of a task that is over has let go of its closure, and so of all that the task held. */
 QUICK void task_gone(group *g) {
-  if (g->at) { group_less(g); return; }
-  if (--g->local) return;
+  if (g->at) {
+    if (atomic_fetch_sub_explicit(&g->local, 1, memory_order_acq_rel) == 1) group_less(g);
+    return;
+  }
+  int32_t n = atomic_load_explicit(&g->local, memory_order_relaxed) - 1;
+  atomic_store_explicit(&g->local, n, memory_order_relaxed);
+  if (n) return;
   io_t *io = g->io;
   mu_lock(&io->lock);
   io->active--;
   if (!--g->live) {
     if (g->waiter) { fiber_resume(g->waiter); g->waiter = NULL; } /* it is at this thread as they all are, so nobody has to be told */
-    cv_all(&io->cond);
+    if (g->waiting || !io->active) cv_all(&io->cond);
   }
   mu_unlock(&io->lock);
 }

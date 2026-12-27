@@ -555,14 +555,15 @@ The program stays the same there too, and `cores` means the same (after 0.14.0; 
   | 256 | 2 | 177,000 | 153,000 | 141,000 | 96,000 |
   | 2048 | 2 | 150,000 | 129,000 | 121,000 | 82,000 |
 
-  That is 10 to 56% more than Go. It is 3 to 15% less than Tokio with 16 connections and one core, and 14 to 90% more in all other rows. Two
-  cores give 1.6 to 2.0 times as many answers as one. With 2048 connections the slowest 1% wait 145 ms with one core (Go 75, Tokio 68), and
-  56 ms with two (Go 41, Tokio 141).
+  That is 10 to 56% more than Go. It is 3 to 15% less than Tokio with 16 connections and one core, and 14 to 90% more in all other rows.
+  These percentages are from each machine by itself, so the medians above give somewhat different ones. Two cores give 1.6 to 2.0 times as
+  many answers as one. With 2048 connections the slowest 1% wait 145 ms with one core (Go 75, Tokio 68), and 56 ms with two (Go 41, Tokio
+  141).
 - **How a task waits.** The socket itself tells the thread that something came or that there is room again. Windows can do that
   (`ProcessSocketNotifications`) from Windows 11 and Server 2022 on. On older ones `Fibers` asks AFD, the driver behind the sockets, as libuv
-  and Rust's `mio` do everywhere, once for each wait. The column "by AFD" shows how fast that is, on the same three machines; older systems
-  were not measured. Where tasks at several threads wait for the same connection, one of these threads is told by the socket, and the others
-  ask AFD.
+  and Rust's `mio` do everywhere, once for each wait. The column "by AFD" shows how fast that is, on the same three machines. It was the
+  faster way in one case alone, by 4%: with 2048 connections and one core on an EPYC 7763. Older systems were not measured. Where tasks at
+  several threads wait for the same connection, one of these threads is told by the socket, and the others ask AFD.
 - **Small tasks**, all of one `io.all` as in the table [above](#more-than-one-core), µs for the whole call, medians of six of GitHub's
   machines, three with Server 2025 and three with Server 2022:
 

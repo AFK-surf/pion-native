@@ -163,8 +163,8 @@ static void test_notes_computes(int64_t io) {
   for (int i = 0; i < 3; i++) { pion_aio_close(io, g_over.c[i]); hang_up(g_over.raw[i]); }
   pion_aio_close(io, l);
 }
-/* Somebody waits at the home when it is asked to let go of the socket, so that stays. But once that one is through and nobody waits there
- * any more the other thread gets it after all, though the home goes on with others. */
+/* Somebody waits at the home when it is asked to let go of the socket, so that stays. But once that one is through, or was canceled
+ * (`told`), and nobody waits there any more the other thread gets it after all, though the home goes on with others. */
 static void *gets_it_late(void *p) {
   const moving *m = p;
   char x;
@@ -172,7 +172,8 @@ static void *gets_it_late(void *p) {
   IS(pion_aio_group_enter(m->io), 0);
   for (int i = 0; i < 3; i++) IS(pion_aio_recv(m->io, m->c, &x, 1, 1), PION_AIO_E_TIMED_OUT);
   IS(noted(NOTES_LEAVE) - leave, 1);
-  IS(put(m->raw, "x", 1), 1);
+  if (m->told) pion_aio_task_cancel(m->there->id);
+  else IS(put(m->raw, "x", 1), 1);
   while (!m->there->got) IS(pion_aio_sleep(m->io, 1), 0);
   IS(noted(NOTES_HOMES), homes);
   for (int i = 0; noted(NOTES_HOMES) == homes; i++) {
@@ -183,8 +184,8 @@ static void *gets_it_late(void *p) {
   pion_aio_group_exit();
   return p;
 }
-static void test_notes_through(int64_t io) {
-  moving m = {.io = io};
+static void test_notes_through(int64_t io, int canceled) {
+  moving m = {.io = io, .told = canceled};
   int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), quiet = pair(io, l, &m.quiet);
   m.c = pair(io, l, &m.raw);
   fjob j[2] = {{.f = hears_one, .io = io, .a = m.c}, {.f = hears_one, .io = io, .a = quiet}};
@@ -194,13 +195,77 @@ static void test_notes_through(int64_t io) {
   for (int i = 0; i < 2; i++) { fgo(&j[i]); waits_noted(io); }
   CHECK(!pthread_create(&t, NULL, gets_it_late, &m));
   pion_aio_group_exit();
-  for (int i = 0; i < 2; i++) IS(j[i].got, 1);
+  IS(j[0].got, canceled ? PION_AIO_E_CANCELED : 1);
+  IS(j[1].got, 1);
   CHECK(!pthread_join(t, NULL));
   pion_aio_close(io, m.c);
   pion_aio_close(io, quiet);
   pion_aio_close(io, l);
   hang_up(m.raw);
   hang_up(m.quiet);
+}
+/* What the system still was to tell a thread of a socket counts for nothing at the next one, once that thread is over. */
+static void *gives_up(void *p) {
+  const moving *m = p;
+  char x;
+  IS(pion_aio_group_enter(m->io), 0);
+  IS(pion_aio_recv(m->io, m->c, &x, 1, 1), PION_AIO_E_TIMED_OUT);
+  pion_aio_group_exit();
+  return p;
+}
+static void test_notes_left_there(int64_t io) {
+  moving m = {.io = io};
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), asked = noted(NOTES_ASKED), homes = noted(NOTES_HOMES);
+  m.c = pair(io, l, &m.raw);
+  pthread_t t;
+  CHECK(!pthread_create(&t, NULL, gives_up, &m) && !pthread_join(t, NULL));
+  IS(pion_aio_group_enter(io), 0);
+  hear(io, m.c, m.raw, 2);
+  pion_aio_group_exit();
+  IS(noted(NOTES_ASKED), asked);
+  IS(noted(NOTES_HOMES) - homes, 2);
+  pion_aio_close(io, m.c);
+  pion_aio_close(io, l);
+  hang_up(m.raw);
+}
+/* Of those who wait some leave before the system has heard of any, and it hears of the others all the same: of who reads, where another
+ * one waited for room, and of the second of three sockets, where first the first one goes, whose place the third one takes, and then that. */
+static void leaves_writer(fjob *j) {
+  pion_aio_task_cancel(j[-2].id);
+  j->got = 1;
+}
+static void leaves_both(fjob *j) {
+  pion_aio_task_cancel(j[-3].id);
+  pion_aio_task_cancel(j[-1].id);
+  j->got = 1;
+}
+static void test_notes_some_leave(int64_t io) {
+  int raw[3];
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c[3];
+  for (int i = 0; i < 3; i++) c[i] = pair(io, l, &raw[i]);
+  fjob a[3] = {{.f = waits_room, .io = io, .a = c[0]}, {.f = hears_one, .io = io, .a = c[0]}, {.f = leaves_writer, .io = io}};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&a[0]);
+  waits_noted(io);
+  pion_aio_test_note(c[0], 2 /* NOTE_OUT */); /* as if there was room again: it tries, and waits anew */
+  fgo(&a[1]);
+  fgo(&a[2]);
+  while (!a[2].got) IS(pion_aio_sleep(io, 1), 0);
+  IS(put(raw[0], "x", 1), 1);
+  pion_aio_group_exit();
+  IS(a[0].got, PION_AIO_E_CANCELED);
+  IS(a[1].got, 1);
+  pion_aio_close(io, c[0]);
+  hang_up(raw[0]);
+  c[0] = pair(io, l, &raw[0]);
+  fjob b[4] = {{.f = waits_long, .io = io, .a = c[0]}, {.f = hears_one, .io = io, .a = c[1]}, {.f = waits_long, .io = io, .a = c[2]}, {.f = leaves_both, .io = io}};
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 4; i++) fgo(&b[i]);
+  while (!b[3].got) IS(pion_aio_sleep(io, 1), 0);
+  IS(put(raw[1], "x", 1), 1);
+  pion_aio_group_exit();
+  for (int i = 0; i < 3; i++) { IS(b[i].got, 1); pion_aio_close(io, c[i]); hang_up(raw[i]); }
+  pion_aio_close(io, l);
 }
 /* One waits for room at the socket's home, and meanwhile another thread hears a hundred bytes. The first still hears of its room,
  * and is asked only once to let go of the socket. */
@@ -486,7 +551,10 @@ static void test_notes(int64_t io) {
   RUN(test_notes_home(io, 1));
   RUN(test_notes_home(io, 0));
   RUN(test_notes_computes(io));
-  RUN(test_notes_through(io));
+  RUN(test_notes_through(io, 0));
+  RUN(test_notes_through(io, 1));
+  RUN(test_notes_left_there(io));
+  RUN(test_notes_some_leave(io));
   RUN(test_notes_both(io));
   RUN(test_notes_back(io, 0));
   RUN(test_notes_back(io, 1));

@@ -6150,6 +6150,7 @@ typedef struct writer {
     uint8_t *data;
     int size;
     int over; // finished or failed: nothing more can be written
+    int header_open; // `avformat_write_header` succeeded and no trailer was written yet
     int tee_open; // `tee` closes its outputs in its trailer and nowhere else
     struct net *net; // what the output may open; NULL = there is no file
     int lost; // the first error of a file that the muxer opened itself (`watch_pieces`), or 0
@@ -6219,8 +6220,24 @@ static void encoder_free(encoder_t *e) {
     }
 }
 
+// FFmpeg's GIF muxer keeps its last packet in `prev_pkt` and has no `deinit`: it is freed only in `write_trailer`.
+// What was written until then stays. Marking `pb` failed after that keeps `av_write_trailer` from writing a byte more.
+static void drop_unfinished_muxer(AVFormatContext *fmt, int *header_open) {
+    if (!*header_open) {
+        return;
+    }
+    *header_open = 0;
+    if (fmt == NULL || fmt->oformat == NULL || fmt->pb == NULL || strcmp(fmt->oformat->name, "gif") != 0) {
+        return;
+    }
+    avio_flush(fmt->pb);
+    fmt->pb->error = AVERROR_EXIT;
+    (void)av_write_trailer(fmt);
+}
+
 // Closes the file, or puts what there is instead of one into `data`. Here a full disk shows at the latest.
 static int end_output(writer_t *w) {
+    drop_unfinished_muxer(w->fmt, &w->header_open);
     if (w->fmt->pb == NULL || (w->fmt->oformat->flags & AVFMT_NOFILE) != 0) {
         return 0;
     }
@@ -6268,6 +6285,7 @@ static void writer_free(writer_t *w) {
     net_farewell(w->net);
 #endif
     if (w->tee_open) { // those that did not fail end as they should
+        w->header_open = 0;
         av_write_trailer(w->fmt);
     }
     outlet_over(w->outlet, PION_FFMPEG_E_OUTLET_BROKEN, PION_FFMPEG_E_STATE); // so that nothing waits for room
@@ -8176,6 +8194,7 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
     }
     if (rc >= 0) {
         rc = or_lost(w, WHY(avformat_write_header(w->fmt, NULL)), 0);
+        w->header_open = rc >= 0;
         w->tee_open = rc >= 0 && strcmp(of->name, "tee") == 0;
     }
     if (rc >= 0 && w->cover != NULL) {
@@ -8604,6 +8623,7 @@ int32_t pion_ffmpeg_writer_finish(int64_t h) {
         } else if (rc >= 0) {
             NET_WIND(w);
             w->tee_open = 0;
+            w->header_open = 0;
             rc = or_lost(w, WHY(av_write_trailer(w->fmt)), 1);
         }
         int closed = end_output(w);
@@ -11322,7 +11342,7 @@ typedef struct remux {
     int n_tracks;
     clip_t *clips;
     int n_clips;
-    int header, over, complete;
+    int header, header_open, over, complete;
     int keep_cut;    // an input that breaks off is copied as far as it goes
     int was_cut;     // there was one
     int own;         // the caller says what the file says of itself, not the inputs
@@ -11491,8 +11511,10 @@ static void drop_held(remux_t *m, packets_t *q) {
 static int close_output(remux_t *m) {
     if (m->outlet != NULL) {
         outlet_over(m->outlet, PION_FFMPEG_E_OUTLET_BROKEN, PION_FFMPEG_E_STATE); // so that nothing waits for room
+        drop_unfinished_muxer(m->fmt, &m->header_open);
         return m->fmt != NULL && m->fmt->pb != NULL ? outlet_flush(m->fmt) : 0;
     }
+    drop_unfinished_muxer(m->fmt, &m->header_open);
     int rc = m->fmt != NULL && m->fmt->pb != NULL ? avio_closep(&m->fmt->pb) : 0;
     if (m->temp_made && !m->complete) {
         file_remove(m->temp);
@@ -13045,6 +13067,7 @@ static int32_t remux_start(remux_t *m) {
     m->fmt->nb_chapters = n_chapters;
     av_dict_free(&opts);
     m->header = rc >= 0; // without it there is no trailer to write
+    m->header_open = m->header;
     for (int i = 0; rc >= 0 && i < m->n_tracks; i++) {
         track_t *t = &m->tracks[i]; // the muxer has just chosen the ticks
         t->lane.off = av_rescale_q(t->in->start_us - t->offset_us, US, m->fmt->streams[t->lane.out]->time_base);
@@ -13617,6 +13640,7 @@ static int finish_file(remux_t *m) {
         cut_chapters(m->fmt, m->shown_us);
     }
     m->ending = 1;
+    m->header_open = 0;
     rc = WHY(av_write_trailer(m->fmt));
     if (m->outlet != NULL) {
         m->bytes = avio_tell(m->fmt->pb);

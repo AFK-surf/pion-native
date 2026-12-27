@@ -548,7 +548,10 @@ start test test_rest
 start aio run_aio
 if [ -n "${CI_GCC11:-}" ]; then start aio_gcc11 aio_gcc11; fi
 start win_ops "$PIONC" run packages/win_ops/e2e/threads
-if [ "$(uname -s)" = Linux ]; then start clocked clocked; fi
+if [ "$(uname -s)" = Linux ]; then
+  start clocked clocked
+  start prune_tmp python3 -B scripts/test_prune_tmp_branches.py
+fi
 if with_ffmpeg; then
   start check_ffmpeg check_ffmpeg
   start ffmpeg_pinned ffmpeg_pinned

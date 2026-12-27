@@ -768,10 +768,52 @@ fn check_event_driven_relay(w : World, url : String, trust : seep_p2p::RelayTrus
   let blob_b = share_relay_blob(w, b, gid, id_b, "b.bin", data_b)
   let sync_t0 = now_us()
   let sync_budget_us : Int64 = 8000000L
+  let max_stall_budget_us : Int64 = 1000000L
   ok(a.add_peer(w, seep_quic::EndpointAddr::new(b.id()).with_relay(url), Some(id_b.device_card().fingerprint()), [gid], sync_t0))
-  let sync_ok = poll_relay_nodes_until(w, poller, [a, b], sync_t0 + sync_budget_us, fn() {
-    ok(a.has_complete_blob(gid, blob_b.digest)) && ok(b.has_complete_blob(gid, blob_a.digest))
-  })
+  let progress_score = fn() -> Int {
+    let mut score = 0
+    if a.is_peer_connected(b.id()) { score = score + 1 }
+    if b.is_peer_connected(a.id()) { score = score + 1 }
+    if a.group_stats(gid) is Some(s) {
+      score = score + s.deltas_persisted + s.chunks_read + s.chunks_persisted + s.want_issued
+    }
+    if b.group_stats(gid) is Some(s) {
+      score = score + s.deltas_persisted + s.chunks_read + s.chunks_persisted + s.want_issued
+    }
+    score
+  }
+  let mut last_score = progress_score()
+  let mut last_progress_us = sync_t0
+  let mut max_stall_us : Int64 = 0L
+  let mut connected_at_us : Int64 = 0L
+  let mut max_transfer_stall_us : Int64 = 0L
+  let sync_end = sync_t0 + sync_budget_us
+  let mut sync_ok = false
+  while now_us() < sync_end {
+    let t = now_us()
+    for node in [a, b] { ok(node.poll(w, t)) }
+    let cur_score = progress_score()
+    if cur_score != last_score {
+      let stall = t - last_progress_us
+      if stall > max_stall_us { max_stall_us = stall }
+      if connected_at_us > 0L && stall > max_transfer_stall_us { max_transfer_stall_us = stall }
+      if connected_at_us == 0L && a.is_peer_connected(b.id()) && b.is_peer_connected(a.id()) {
+        connected_at_us = t
+      }
+      last_score = cur_score
+      last_progress_us = t
+    }
+    if ok(a.has_complete_blob(gid, blob_b.digest)) && ok(b.has_complete_blob(gid, blob_a.digest)) {
+      sync_ok = true
+      break
+    }
+    let mut due = sync_end
+    for node in [a, b] { due = due.min(node.next_timeout_us().unwrap_or(sync_end)) }
+    let _ = udp_ok(poller.wait_us((due - now_us()).max(0L)))
+  }
+  let final_stall = now_us() - last_progress_us
+  if final_stall > max_stall_us { max_stall_us = final_stall }
+  if connected_at_us > 0L && final_stall > max_transfer_stall_us { max_transfer_stall_us = final_stall }
   if !sync_ok {
     let elapsed_ms = (now_us() - sync_t0) / 1000L
     let a_has_b = ok(a.has_complete_blob(gid, blob_b.digest))
@@ -784,17 +826,43 @@ fn check_event_driven_relay(w : World, url : String, trust : seep_p2p::RelayTrus
       "bidirectional 1 MiB sync exceeded 8.0 s over " +
       url +
       " (elapsed_ms=" + elapsed_ms.to_string() +
+      " max_stall_ms=" + (max_stall_us / 1000L).to_string() +
       " a_has_b=" + a_has_b.to_string() +
       " b_has_a=" + b_has_a.to_string() +
       " path=" + path_str + ")",
     )
   }
+  expect(
+    max_transfer_stall_us < max_stall_budget_us,
+    "relay sync transfer stalled for " + (max_transfer_stall_us / 1000L).to_string() + " ms over " + url,
+  )
   expect(a.peer_path(b.id()) is Some(seep_quic::PathKind::Relay(_)), "sync must use the relay")
   expect(ok(a.read_blob_bytes(gid, blob_b.digest)) == Some(data_b), "blob B matches")
   expect(ok(b.read_blob_bytes(gid, blob_a.digest)) == Some(data_a), "blob A matches")
 
-  // Let the packet relay become idle before replacing A's identity.
-  let _ = poll_relay_nodes_until(w, poller, [a, b], now_us() + 300000L, fn() { false })
+  // Let the packet relay become idle, then verify event-driven polling avoids 200 Hz busy wakeups.
+  let _ = poll_relay_nodes_until(w, poller, [a, b], now_us() + 250000L, fn() { false })
+  let idle_start = now_us()
+  let idle_end = idle_start + 1000000L
+  let mut idle_wakeups = 0
+  while now_us() < idle_end {
+    let t = now_us()
+    for node in [a, b] { ok(node.poll(w, t)) }
+    let mut due = idle_end
+    for node in [a, b] { due = due.min(node.next_timeout_us().unwrap_or(idle_end)) }
+    let wait_us = (due - now_us()).max(0L)
+    if wait_us > 0L {
+      let _ = udp_ok(poller.wait_us(wait_us))
+    }
+    idle_wakeups = idle_wakeups + 1
+  }
+  // Two nodes sharing one poller with QUIC direct-path probes active should still stay far below
+  // the previous ~200 Hz timer-polling rate.
+  expect(
+    idle_wakeups <= 40,
+    "idle relay-only nodes woke " + idle_wakeups.to_string() + " times in 1 s over " + url,
+  )
+
   let duplicate = bind_node(w, id_a, ok(NodeStore::open_in_memory()), [url], KeepAliveProfile::Desktop, 2302, relay_trust=trust)
   ok(duplicate.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true)))
   ok(duplicate.register_poller(poller, 2, udp::EVENT_READ))
@@ -810,7 +878,7 @@ fn check_event_driven_relay(w : World, url : String, trust : seep_p2p::RelayTrus
   let nodes = [a, b, duplicate]
   let mut a_replaced : Array[String] = []
   let replace_t0 = now_us()
-  let replace_ok = poll_relay_nodes_until(w, poller, nodes, replace_t0 + 2000000L, fn() {
+  let replace_ok = poll_relay_nodes_until(w, poller, nodes, replace_t0 + 1000000L, fn() {
     for u in a.take_replaced_relays() { a_replaced.push(u) }
     a_replaced == [url]
   })
@@ -818,7 +886,7 @@ fn check_event_driven_relay(w : World, url : String, trust : seep_p2p::RelayTrus
   if !replace_ok {
     let dup_seen = duplicate.take_replaced_relays()
     panic(
-      "same identity replacement must arrive within 2000 ms (elapsed_ms=" +
+      "same identity replacement must arrive within 1000 ms (elapsed_ms=" +
       replace_ms.to_string() +
       " url=" + url +
       " a_replaced=" + fmt_urls(a_replaced) +
@@ -833,7 +901,7 @@ fn check_event_driven_relay(w : World, url : String, trust : seep_p2p::RelayTrus
   ok(a.apply_net(w, now_us(), seep_p2p::NetCommand::SetRelays([url])))
   let mut dup_replaced : Array[String] = []
   let recover_t0 = now_us()
-  let recover_ok = poll_relay_nodes_until(w, poller, nodes, recover_t0 + 2000000L, fn() {
+  let recover_ok = poll_relay_nodes_until(w, poller, nodes, recover_t0 + 1000000L, fn() {
     for u in duplicate.take_replaced_relays() { dup_replaced.push(u) }
     dup_replaced == [url]
   })
@@ -841,7 +909,7 @@ fn check_event_driven_relay(w : World, url : String, trust : seep_p2p::RelayTrus
   if !recover_ok {
     let a_seen = a.take_replaced_relays()
     panic(
-      "explicit SetRelays must recover the relay session within 2000 ms (elapsed_ms=" +
+      "explicit SetRelays must recover the relay session within 1000 ms (elapsed_ms=" +
       recover_ms.to_string() +
       " url=" + url +
       " a_replaced=" + fmt_urls(a_seen) +

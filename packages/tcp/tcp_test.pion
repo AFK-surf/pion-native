@@ -277,3 +277,63 @@ test "errors keep their status and have a text" {
   }
   expect(TcpError::from_status(0).is_none(), "0 is no error")
 }
+
+test "TcpStream and TcpDial integrate with UdpPoller and UdpWaker" {
+  let server = unsafe { pion_tcpio_test_server_open() }
+  expect(server >= 0L, "test server")
+  let port = unsafe { pion_tcpio_test_server_port(server) }
+  let up = match udp::UdpPoller::new() {
+    Ok(p) => p
+    Err(e) => panic("UdpPoller: " + e.message())
+  }
+  let dial = ok_or_panic(TcpDial::start_with_udp_waker("127.0.0.1", port, 5000, up.waker()), "dial")
+  let evs = match up.wait(5000) {
+    Ok(v) => v
+    Err(e) => panic("wait dial: " + e.message())
+  }
+  expect(evs.length() == 1 && evs[0].events == udp::EVENT_WAKE, "dial woke UdpPoller")
+  let stream = ok_or_panic(dial.try_take(), "take")
+  dial.close()
+  let peer = unsafe { pion_tcpio_test_server_accept(server) }
+  expect(peer >= 0L, "accept")
+
+  ok_or_panic(stream.register_udp_poller(up, 7, udp::EVENT_READ), "register")
+  expect_err(stream.register_udp_poller(up, 8, udp::EVENT_READ), TcpError::InvalidInput, "duplicate")
+  let idle = match up.wait(20) {
+    Ok(v) => v
+    Err(e) => panic("idle wait: " + e.message())
+  }
+  expect(idle.length() == 0, "silent stream does not wake UdpPoller")
+
+  ok_or_panic(stream.modify_udp_poller(up, udp::EVENT_READ | udp::EVENT_WRITE), "modify write")
+  let wr = match up.wait(5000) {
+    Ok(v) => v
+    Err(e) => panic("wait write: " + e.message())
+  }
+  expect(wr.length() == 1 && wr[0].token == 7 && (wr[0].events & udp::EVENT_WRITE) != 0, "writable event")
+  ok_or_panic(stream.modify_udp_poller(up, udp::EVENT_READ), "modify read")
+
+  let msg = "ping".to_bytes()
+  expect(ok_or_panic(stream.try_write(msg, 0, msg.length()), "write") == msg.length(), "wrote msg")
+  expect(unsafe { pion_tcpio_test_server_echo(peer, msg.length()) } == 1, "echo")
+  let rd = match up.wait(5000) {
+    Ok(v) => v
+    Err(e) => panic("wait read: " + e.message())
+  }
+  expect(rd.length() == 1 && rd[0].token == 7 && (rd[0].events & udp::EVENT_READ) != 0, "readable event")
+  let buf = Bytes::new(16)
+  expect(ok_or_panic(stream.try_read_into(buf, 0, 16), "read") == msg.length(), "read echo")
+
+  ok_or_panic(stream.close(), "close")
+  let closed = match up.wait(5000) {
+    Ok(v) => v
+    Err(e) => panic("wait close: " + e.message())
+  }
+  expect(closed.length() == 1 && closed[0].token == 7 && closed[0].events == udp::EVENT_CLOSED, "closed event")
+  ok_or_panic(stream.unregister_udp_poller(up), "unregister after close")
+  up.close()
+  unsafe {
+    pion_tcpio_test_server_close(peer)
+    pion_tcpio_test_server_close(server)
+  }
+}

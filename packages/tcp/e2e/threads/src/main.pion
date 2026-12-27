@@ -221,6 +221,53 @@ fn cross_round(world : World, round : Int, failures : AtomicInt) -> Unit {
   })
 }
 
+fn close_udp_round(world : World, port : Int, round : Int) -> Result[String, tcp::TcpError] {
+  let up = match udp::UdpPoller::new() {
+    Ok(p) => p
+    Err(e) => return Ok("UdpPoller::new: " + e.message())
+  }
+  let dial = tcp::TcpDial::start_with_udp_waker("127.0.0.1", port, 5000, up.waker())?
+  let uout : Array[udp::UdpEvent] = []
+  match up.wait_into(uout, 5000) {
+    Ok(n) => if n != 1 || uout[0].events != udp::EVENT_WAKE {
+      dial.close()
+      up.close()
+      return Ok("dial did not wake UdpPoller")
+    }
+    Err(e) => {
+      dial.close()
+      up.close()
+      return Ok("wait dial: " + e.message())
+    }
+  }
+  let s = dial.try_take()?
+  dial.close()
+  s.register_udp_poller(up, round, udp::EVENT_READ)?
+  let closed = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      sleep_ms(world, 10)
+      if s.close().is_ok() {
+        let _ = closed.store(1)
+      }
+    })
+    match up.wait_into(uout, -1) {
+      Ok(n) => if n != 1 || uout[0].token != round || uout[0].events != udp::EVENT_CLOSED {
+        let _ = closed.store(2)
+      }
+      Err(_) => {
+        let _ = closed.store(3)
+      }
+    }
+  })
+  up.close()
+  let st = closed.load()
+  if st != 1 {
+    return Ok("close_udp_round failed state=" + st.to_string())
+  }
+  Ok("")
+}
+
 pub fn main(world : World) -> Int {
   let listener = tcp_listen(world, "127.0.0.1", 0)
   let port = tcp_local_port(world, listener)
@@ -236,7 +283,7 @@ pub fn main(world : World) -> Int {
         panic("not done after 60 s")
       }
     })
-    spawn(sc, fn() -> Unit { serve(world, listener, CLIENTS * DIALS + CLOSE_ROUNDS) })
+    spawn(sc, fn() -> Unit { serve(world, listener, CLIENTS * DIALS + CLOSE_ROUNDS + 5) })
     scope(world, fn(work : Scope) -> Unit {
       for k in 0..<CLIENTS {
         spawn(work, fn() -> Unit {
@@ -255,6 +302,13 @@ pub fn main(world : World) -> Int {
           Err(e) => e.message()
         }
         report(world, "close: ", r, failures)
+      }
+      for round in 0..<5 {
+        let r = match close_udp_round(world, port, round) {
+          Ok(s) => s
+          Err(e) => e.message()
+        }
+        report(world, "close_udp: ", r, failures)
       }
     })
     for round in 0..<CROSS_ROUNDS {

@@ -2550,6 +2550,141 @@ static void test_poller_cross_wake(void) {
     }
 }
 
+typedef struct test_ext_wake_ops {
+    void (*wake)(int64_t arg);
+} test_ext_wake_ops_t;
+
+typedef struct test_tcp_foreign_ops {
+    size_t struct_size;
+    void *(*pin)(int64_t handle, uintptr_t *out_fd, int *out_closing, int *out_overloaded);
+    void (*unpin)(void *pin);
+    int (*is_gone)(int64_t handle);
+    int32_t (*watch_close)(int64_t handle, void (*wake)(int64_t), int64_t arg);
+    void (*unwatch_close)(int64_t handle, void (*wake)(int64_t), int64_t arg);
+} test_tcp_foreign_ops_t;
+
+static int32_t g_ext_wake_hits = 0;
+static int64_t g_ext_wake_last = 0;
+static void test_ext_wake_cb(int64_t arg) {
+    __atomic_store_n(&g_ext_wake_last, arg, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_ext_wake_hits, 1, __ATOMIC_ACQ_REL);
+}
+
+static const test_ext_wake_ops_t g_test_ext_wake_ops = {test_ext_wake_cb};
+
+typedef struct foreign_wait_ctx {
+    const test_tcp_foreign_ops_t *ops;
+    int64_t stream;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int pinned;
+    int woken;
+    int saw_gone;
+} foreign_wait_ctx_t;
+
+static foreign_wait_ctx_t *g_foreign_wait_ctx = NULL;
+
+static void foreign_wait_wake_cb(int64_t arg) {
+    (void)arg;
+    foreign_wait_ctx_t *ctx = __atomic_load_n(&g_foreign_wait_ctx, __ATOMIC_ACQUIRE);
+    if (ctx != NULL) {
+        pthread_mutex_lock(&ctx->mu);
+        ctx->woken = 1;
+        pthread_cond_broadcast(&ctx->cv);
+        pthread_mutex_unlock(&ctx->mu);
+    }
+}
+
+static void *foreign_waiter_thread(void *arg) {
+    foreign_wait_ctx_t *ctx = (foreign_wait_ctx_t *)arg;
+    uintptr_t raw_fd = 0;
+    int closing = 0;
+    int overloaded = 0;
+    void *pin = ctx->ops->pin(ctx->stream, &raw_fd, &closing, &overloaded);
+    CHECK(pin != NULL && !closing && !overloaded, "thread pin");
+    pthread_mutex_lock(&ctx->mu);
+    ctx->pinned = 1;
+    pthread_cond_broadcast(&ctx->cv);
+    while (!ctx->woken) {
+        pthread_cond_wait(&ctx->cv, &ctx->mu);
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    ctx->ops->unpin(pin);
+    ctx->saw_gone = ctx->ops->is_gone(ctx->stream);
+    return NULL;
+}
+
+static void test_foreign_ops_and_dial_ext(void) {
+    int32_t port = 0;
+    fd_t l = server(4, 1, &port);
+    CHECK(l != BAD_FD, "listener");
+    __atomic_store_n(&g_ext_wake_hits, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ext_wake_last, 0, __ATOMIC_RELEASE);
+    int64_t d = pion_tcpio_dial_ext((const uint8_t *)"127.0.0.1", 9, port, 5000, &g_test_ext_wake_ops, 4242);
+    CHECK(d > 0, "dial_ext");
+    for (int i = 0; i < 500 && __atomic_load_n(&g_ext_wake_hits, __ATOMIC_ACQUIRE) == 0; i++) {
+        sleep_ms(5);
+    }
+    CHECK(__atomic_load_n(&g_ext_wake_hits, __ATOMIC_ACQUIRE) == 1, "dial_ext woke once");
+    CHECK(__atomic_load_n(&g_ext_wake_last, __ATOMIC_ACQUIRE) == 4242, "dial_ext arg");
+    int64_t s = pion_tcpio_dial_take(d);
+    CHECK(s > 0, "dial_ext take");
+    CHECK(pion_tcpio_dial_close(d) == 0, "dial_ext close");
+    fd_t peer = accept_one(l);
+
+    const test_tcp_foreign_ops_t *ops = (const test_tcp_foreign_ops_t *)pion_tcpio_foreign_ops();
+    CHECK(ops != NULL && ops->struct_size == sizeof(*ops) && ops->pin != NULL && ops->unpin != NULL &&
+              ops->is_gone != NULL,
+          "foreign_ops");
+    CHECK(!ops->is_gone(s), "stream not gone");
+    uintptr_t raw_fd = 0;
+    int closing = 1;
+    int overloaded = 1;
+    void *pin = ops->pin(s, &raw_fd, &closing, &overloaded);
+    CHECK(pin != NULL && closing == 0 && overloaded == 0, "foreign pin");
+    ops->unpin(pin);
+
+    // Watcher table capacity (16) fails closed with PION_TCP_E_TABLE_FULL.
+    for (int i = 0; i < 16; i++) {
+        CHECK(ops->watch_close(s, test_ext_wake_cb, 100 + i) == 0, "watch_close %d", i);
+    }
+    CHECK(ops->watch_close(s, test_ext_wake_cb, 100) == 0, "watch_close idempotent");
+    CHECK(ops->watch_close(s, test_ext_wake_cb, 999) == PION_TCP_E_TABLE_FULL, "watch_close full");
+    for (int i = 0; i < 16; i++) {
+        ops->unwatch_close(s, test_ext_wake_cb, 100 + i);
+    }
+
+    // Cross-thread close while a foreign waiter holds a pin wakes the waiter and drains cleanly.
+    foreign_wait_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ops = ops;
+    ctx.stream = s;
+    CHECK(pthread_mutex_init(&ctx.mu, NULL) == 0, "mu");
+    CHECK(pthread_cond_init(&ctx.cv, NULL) == 0, "cv");
+    __atomic_store_n(&g_foreign_wait_ctx, &ctx, __ATOMIC_RELEASE);
+    CHECK(ops->watch_close(s, foreign_wait_wake_cb, 1) == 0, "watch_close cross-thread");
+
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, foreign_waiter_thread, &ctx) == 0, "spawn waiter");
+    pthread_mutex_lock(&ctx.mu);
+    while (!ctx.pinned) {
+        pthread_cond_wait(&ctx.cv, &ctx.mu);
+    }
+    pthread_mutex_unlock(&ctx.mu);
+
+    CHECK(pion_tcpio_close(s) == 0, "close stream under foreign pin");
+    pthread_join(th, NULL);
+    CHECK(ctx.woken == 1 && ctx.saw_gone == 1, "foreign waiter woken and saw gone");
+    CHECK(ops->watch_close(s, test_ext_wake_cb, 888) == PION_TCP_E_BAD_HANDLE, "watch after close");
+    CHECK(ops->pin(s, &raw_fd, &closing, &overloaded) == NULL, "pin after close");
+
+    __atomic_store_n(&g_foreign_wait_ctx, NULL, __ATOMIC_RELEASE);
+    pthread_cond_destroy(&ctx.cv);
+    pthread_mutex_destroy(&ctx.mu);
+    close_sock(peer);
+    close_sock(l);
+}
+
 // ---------------------------------------------------------------------------------------------
 
 typedef struct named_test {
@@ -2624,6 +2759,7 @@ int main(int argc, char **argv) {
         {"poller_other_side_ended", test_poller_other_side_ended},
         {"poller_urgent_data", test_poller_urgent_data},
         {"poller_cross_wake", test_poller_cross_wake},
+        {"foreign_ops_and_dial_ext", test_foreign_ops_and_dial_ext},
     };
     size_t n = sizeof(tests) / sizeof(tests[0]);
     const char *prefix = argc > 1 ? argv[1] : "";

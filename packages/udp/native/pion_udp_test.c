@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/resource.h>
@@ -32,12 +33,12 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #endif
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
-#include <fcntl.h>
 #endif
 
 #if defined(PION_UDP_TESTING)
@@ -2980,6 +2981,191 @@ static void test_multicast_concurrent_close(void) {
     }
 }
 
+typedef struct fake_foreign_sock {
+#if defined(_WIN32)
+    SOCKET fd;
+#else
+    int fd;
+#endif
+    pthread_mutex_t lock;
+    int closing;
+    int gone;
+    int pins;
+    int watch_calls;
+    int unwatch_calls;
+    int fail_watch_rc;
+    pion_udp_wake_fn_t close_wake;
+    int64_t close_arg;
+} fake_foreign_sock_t;
+
+static fake_foreign_sock_t g_fake_foreign;
+
+static void *fake_foreign_pin(int64_t handle, uintptr_t *out_fd, int *out_closing, int *out_overloaded) {
+    *out_overloaded = 0;
+    if (handle != 101 || __atomic_load_n(&g_fake_foreign.gone, __ATOMIC_ACQUIRE)) {
+        return NULL;
+    }
+    __atomic_fetch_add(&g_fake_foreign.pins, 1, __ATOMIC_ACQ_REL);
+    *out_fd = (uintptr_t)g_fake_foreign.fd;
+    *out_closing = __atomic_load_n(&g_fake_foreign.closing, __ATOMIC_ACQUIRE);
+    return &g_fake_foreign;
+}
+
+static void fake_foreign_unpin(void *pin) {
+    if (pin == &g_fake_foreign) {
+        __atomic_fetch_sub(&g_fake_foreign.pins, 1, __ATOMIC_ACQ_REL);
+    }
+}
+
+static int fake_foreign_is_gone(int64_t handle) {
+    return handle != 101 || __atomic_load_n(&g_fake_foreign.gone, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_fake_foreign.closing, __ATOMIC_ACQUIRE);
+}
+
+static int32_t fake_foreign_watch(int64_t handle, pion_udp_wake_fn_t wake, int64_t arg) {
+    if (handle != 101) {
+        return PION_UDP_E_BAD_HANDLE;
+    }
+    int32_t fail_rc = __atomic_load_n(&g_fake_foreign.fail_watch_rc, __ATOMIC_ACQUIRE);
+    if (fail_rc != 0) {
+        return fail_rc;
+    }
+    pthread_mutex_lock(&g_fake_foreign.lock);
+    if (__atomic_load_n(&g_fake_foreign.closing, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_fake_foreign.gone, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&g_fake_foreign.lock);
+        return PION_UDP_E_BAD_HANDLE;
+    }
+    g_fake_foreign.close_wake = wake;
+    g_fake_foreign.close_arg = arg;
+    __atomic_fetch_add(&g_fake_foreign.watch_calls, 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&g_fake_foreign.lock);
+    return 0;
+}
+
+static void fake_foreign_unwatch(int64_t handle, pion_udp_wake_fn_t wake, int64_t arg) {
+    if (handle != 101) {
+        return;
+    }
+    pthread_mutex_lock(&g_fake_foreign.lock);
+    if (g_fake_foreign.close_wake == wake && g_fake_foreign.close_arg == arg) {
+        g_fake_foreign.close_wake = NULL;
+        g_fake_foreign.close_arg = 0;
+        __atomic_fetch_add(&g_fake_foreign.unwatch_calls, 1, __ATOMIC_ACQ_REL);
+    }
+    pthread_mutex_unlock(&g_fake_foreign.lock);
+}
+
+static const pion_udp_foreign_ops_t g_fake_foreign_ops = {
+    sizeof(pion_udp_foreign_ops_t),
+    fake_foreign_pin,
+    fake_foreign_unpin,
+    fake_foreign_is_gone,
+    fake_foreign_watch,
+    fake_foreign_unwatch,
+};
+
+static const pion_udp_foreign_ops_t g_bad_size_foreign_ops = {
+    sizeof(pion_udp_foreign_ops_t) - 1,
+    fake_foreign_pin,
+    fake_foreign_unpin,
+    fake_foreign_is_gone,
+    fake_foreign_watch,
+    fake_foreign_unwatch,
+};
+
+static void *close_foreign_soon(void *arg) {
+    (void)arg;
+    sleep_ms(20);
+    pthread_mutex_lock(&g_fake_foreign.lock);
+    __atomic_store_n(&g_fake_foreign.closing, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fake_foreign.gone, 1, __ATOMIC_RELEASE);
+    pion_udp_wake_fn_t wake = g_fake_foreign.close_wake;
+    int64_t wake_arg = g_fake_foreign.close_arg;
+    g_fake_foreign.close_wake = NULL;
+    g_fake_foreign.close_arg = 0;
+    pthread_mutex_unlock(&g_fake_foreign.lock);
+    if (wake != NULL) {
+        wake(wake_arg);
+    }
+    return NULL;
+}
+
+static void test_poller_foreign(void) {
+    int64_t p = pion_udp_poller_open();
+    CHECK(p > 0, "poller_open");
+    // Open a real loopback UDP fd as the foreign descriptor.
+    memset(&g_fake_foreign, 0, sizeof(g_fake_foreign));
+    CHECK(pthread_mutex_init(&g_fake_foreign.lock, NULL) == 0, "foreign mutex");
+#if defined(_WIN32)
+    g_fake_foreign.fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(g_fake_foreign.fd != INVALID_SOCKET, "foreign socket");
+    u_long nb = 1;
+    CHECK(ioctlsocket(g_fake_foreign.fd, FIONBIO, &nb) == 0, "foreign nonblock");
+#else
+    g_fake_foreign.fd = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(g_fake_foreign.fd >= 0, "foreign socket");
+    CHECK(fcntl(g_fake_foreign.fd, F_SETFL, O_NONBLOCK) == 0, "foreign nonblock");
+#endif
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(g_fake_foreign.fd, (const struct sockaddr *)&sin, (socklen_t)sizeof(sin)) == 0, "foreign bind");
+    socklen_t slen = (socklen_t)sizeof(sin);
+    CHECK(getsockname(g_fake_foreign.fd, (struct sockaddr *)&sin, &slen) == 0, "foreign getsockname");
+
+    CHECK(pion_udp_poller_add_foreign(p, 101, NULL, 1, PION_UDP_EVENT_READ) == PION_UDP_E_INVALID_INPUT, "null ops");
+    CHECK(pion_udp_poller_add_foreign(p, 101, &g_bad_size_foreign_ops, 1, PION_UDP_EVENT_READ) == PION_UDP_E_INVALID_INPUT, "bad struct_size");
+    CHECK(pion_udp_poller_add_foreign(p, 999, &g_fake_foreign_ops, 1, PION_UDP_EVENT_READ) == PION_UDP_E_BAD_HANDLE, "bad handle");
+    __atomic_store_n(&g_fake_foreign.fail_watch_rc, PION_UDP_E_TABLE_FULL, __ATOMIC_RELEASE);
+    CHECK(pion_udp_poller_add_foreign(p, 101, &g_fake_foreign_ops, 9, PION_UDP_EVENT_READ) == PION_UDP_E_TABLE_FULL, "watch_close table full");
+    __atomic_store_n(&g_fake_foreign.fail_watch_rc, 0, __ATOMIC_RELEASE);
+    CHECK(pion_udp_poller_add_foreign(p, 101, &g_fake_foreign_ops, 9, PION_UDP_EVENT_READ) == 0, "add_foreign");
+    CHECK(pion_udp_poller_add_foreign(p, 101, &g_fake_foreign_ops, 9, PION_UDP_EVENT_READ) == PION_UDP_E_INVALID_INPUT, "dup foreign");
+    CHECK(__atomic_load_n(&g_fake_foreign.watch_calls, __ATOMIC_ACQUIRE) == 2, "watch_close called");
+
+    // Wake ops posts EVENT_WAKE.
+    const pion_udp_wake_ops_t *wops = (const pion_udp_wake_ops_t *)pion_udp_poller_wake_ops();
+    CHECK(wops != NULL && wops->wake != NULL, "wake_ops");
+    wops->wake(p);
+    pion_udp_event_t evs[4];
+    int32_t n = pion_udp_poller_wait(p, evs, 4, 5000);
+    CHECK(n == 1 && evs[0].token == -1 && evs[0].events == PION_UDP_EVENT_WAKE, "wake_ops event");
+
+    // Modify to WRITE fires immediately.
+    CHECK(pion_udp_poller_modify_foreign(p, 101, &g_fake_foreign_ops, PION_UDP_EVENT_READ | PION_UDP_EVENT_WRITE) == 0, "modify write");
+    n = pion_udp_poller_wait(p, evs, 4, 5000);
+    CHECK(n == 1 && evs[0].token == 9 && (evs[0].events & PION_UDP_EVENT_WRITE) != 0, "foreign writable");
+    CHECK(pion_udp_poller_modify_foreign(p, 101, &g_fake_foreign_ops, PION_UDP_EVENT_READ) == 0, "modify read");
+
+    // Send a datagram to foreign fd and verify READ wakes immediately.
+    int64_t sender = bind_v4();
+    const uint8_t msg[4] = {1, 2, 3, 4};
+    CHECK(pion_udp_send(sender, 4, 0, V4_LOCALHOST, ntohs(sin.sin_port), 0, -1, 0, 0, 0, 0, -1, msg, 4) == 0, "send to foreign");
+    n = pion_udp_poller_wait(p, evs, 4, 5000);
+    CHECK(n == 1 && evs[0].token == 9 && (evs[0].events & PION_UDP_EVENT_READ) != 0, "foreign readable");
+    uint8_t drain[16];
+    (void)recv(g_fake_foreign.fd, (char *)drain, sizeof(drain), 0);
+    CHECK(pion_udp_close(sender) == 0, "close sender");
+
+    // Concurrent close wakes an unlimited wait and emits EVENT_CLOSED.
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, close_foreign_soon, NULL) == 0, "spawn closer");
+    n = pion_udp_poller_wait(p, evs, 4, -1);
+    pthread_join(th, NULL);
+    CHECK(n == 1 && evs[0].token == 9 && evs[0].events == PION_UDP_EVENT_CLOSED, "foreign closed event");
+    CHECK(__atomic_load_n(&g_fake_foreign.pins, __ATOMIC_ACQUIRE) == 0, "pins drained");
+
+#if defined(_WIN32)
+    closesocket(g_fake_foreign.fd);
+#else
+    close(g_fake_foreign.fd);
+#endif
+    CHECK(pion_udp_poller_close(p) == 0, "poller_close");
+    pthread_mutex_destroy(&g_fake_foreign.lock);
+}
+
 // A test that hangs fails by name instead of holding up the suite.
 enum { TEST_LIMIT_S = 60 };
 static const char *g_running = "";      // atomic
@@ -3057,6 +3243,7 @@ int main(int argc, char **argv) {
         {"poller_last_port", test_poller_last_port},
 #endif
         {"poller_shared_socket", test_poller_shared_socket},
+        {"poller_foreign", test_poller_foreign},
         {"poller_stress", test_poller_stress},
         {"try_set_dscp", test_try_set_dscp},
         {"multicast_bind_and_validation", test_multicast_bind_and_validation},

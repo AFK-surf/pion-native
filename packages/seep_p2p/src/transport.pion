@@ -125,6 +125,8 @@ pub struct NetDriver {
   priv mut last_probe_us : Int64
   priv conn_streams : Map[UInt64, Array[UInt64]]
   priv conn_paths : Map[UInt64, seep_quic::PathKind]
+  priv mut poller : Option[udp::UdpPoller]
+  priv mut poller_token : Int
   priv mut udp_blocked : Bool
   priv mut closed : Bool
 }
@@ -214,6 +216,8 @@ pub fn NetDriver::bind(
     last_probe_us: if probe_servers.length() > 0 { now_us } else { 0L },
     conn_streams: Map::new(),
     conn_paths: Map::new(),
+    poller: None,
+    poller_token: 0,
     udp_blocked: false,
     closed: false,
   }
@@ -512,17 +516,36 @@ pub fn NetDriver::flush_tx(self : NetDriver, w : World, now_us : Int64) -> Array
   events
 }
 
-///| Watch the transport socket without handing out a handle that can close it.
+///| Watch the transport UDP socket and any active `/v1/pkt` relay TCP streams on `poller` without
+///| handing out handles that can close them. Relay TCP streams share `token` and may emit
+///| `udp::EVENT_WRITE` while draining outbound relay buffers; background relay TCP dials emit
+///| `udp::EVENT_WAKE` (`token = -1`). Event loops should call `poll` whenever `poller.wait*` returns.
 pub fn NetDriver::register_poller(self : NetDriver, poller : udp::UdpPoller, token : Int, events : Int) -> Result[Unit, NetError] {
   if self.closed { return Err(NetError::Closed) }
   match poller.add(self.socket, token, events) {
-    Ok(()) => Ok(())
+    Ok(()) => {
+      self.poller = Some(poller)
+      self.poller_token = token
+      for url in self.relays.keys() {
+        if self.relays.get(url) is Some(rc) {
+          rc.attach_poller(poller, token)
+        }
+      }
+      Ok(())
+    }
     Err(e) => Err(NetError::Other(e.message()))
   }
 }
 
 pub fn NetDriver::unregister_poller(self : NetDriver, poller : udp::UdpPoller) -> Result[Unit, NetError] {
   if self.closed { return Err(NetError::Closed) }
+  for url in self.relays.keys() {
+    if self.relays.get(url) is Some(rc) {
+      rc.detach_poller()
+    }
+  }
+  self.poller = None
+  self.poller_token = 0
   match poller.remove(self.socket) {
     Ok(()) => Ok(())
     Err(e) => Err(NetError::Other(e.message()))
@@ -570,9 +593,12 @@ pub fn NetDriver::close(self : NetDriver, w : World, now_us : Int64) -> Unit {
   for url in self.relays.keys() {
     if self.relays.get(url) is Some(rc) {
       let _ = rc.close_socket(now_us, false, self.entropy)
+      rc.detach_poller()
     }
   }
   self.relays.clear()
+  self.poller = None
+  self.poller_token = 0
   if self.lan is Some(l) {
     l.close()
     self.lan = None
@@ -620,6 +646,7 @@ fn NetDriver::set_relays(self : NetDriver, w : World, now_us : Int64, urls : Arr
     if !urls.contains(old) {
       if self.relays.get(old) is Some(rc) {
         let _ = rc.close_socket(now_us, false, self.entropy)
+        rc.detach_poller()
       }
       self.relays.remove(old)
     }
@@ -630,7 +657,12 @@ fn NetDriver::set_relays(self : NetDriver, w : World, now_us : Int64, urls : Arr
       rc.rearm_if_replaced(now_us)
     } else {
       match RelayWsConn::new(u, self.secret, self.relay_trust, now_us) {
-        Some(rc) => self.relays.set(u, rc)
+        Some(rc) => {
+          if self.poller is Some(p) {
+            rc.attach_poller(p, self.poller_token)
+          }
+          self.relays.set(u, rc)
+        }
         None => return Err(NetError::InvalidRelayUrl(u))
       }
     }
@@ -731,6 +763,9 @@ fn NetDriver::flush_outputs(
         } else if !self.closed {
           // Lazily open a relay connection if requested by an incoming peer's relay URL.
           if RelayWsConn::new(url, self.secret, self.relay_trust, now_us) is Some(rc) {
+            if self.poller is Some(p) {
+              rc.attach_poller(p, self.poller_token)
+            }
             self.relays.set(url, rc)
           }
         }

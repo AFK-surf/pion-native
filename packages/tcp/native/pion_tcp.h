@@ -145,6 +145,16 @@ int32_t pion_tcpio_poller_wake(int64_t poller);
 // PION_TCP_E_BAD_HANDLE when it is already closed.
 int32_t pion_tcpio_poller_close(int64_t poller);
 
+// Safe C-level foreign poller interop (matches `pion_udp_foreign_ops_t` / `pion_udp_wake_ops_t`).
+const void *pion_tcpio_foreign_ops(void);
+int64_t pion_tcpio_dial_ext(
+    const uint8_t *host,
+    int64_t host_len,
+    int32_t port,
+    int32_t timeout_ms,
+    const void *wake_ops,
+    int64_t wake_arg);
+
 // Monotonic clock in nanoseconds, or a negative status when the system cannot tell it.
 int64_t pion_tcpio_monotonic_ns(void);
 

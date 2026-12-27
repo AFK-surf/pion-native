@@ -5,6 +5,7 @@ license = "MIT"
 description = "Cross-platform non-blocking TCP client streams (staggered IPv4/IPv6 dials, cancellable lookups, poller) for Pion"
 
 [dependencies]
+udp = { path = "../udp" }
 
 [link.linux]
 c_sources = ["native/pion_tcp.c"]

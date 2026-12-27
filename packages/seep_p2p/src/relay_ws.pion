@@ -4,6 +4,7 @@ import "quic"
 import "seep_quic"
 import "tcp"
 import "tls13"
+import "udp"
 import "webpki_roots"
 import "websocket"
 
@@ -241,6 +242,10 @@ struct RelayWsConn {
   mut last_activity_us : Int64
   mut ready_reported : Bool
   mut pending_disconnected : Bool
+  mut poller : Option[udp::UdpPoller]
+  mut poller_token : Int
+  mut poller_events : Int
+  mut dial_woken_poller : Bool
 }
 
 fn RelayWsConn::new(
@@ -274,7 +279,60 @@ fn RelayWsConn::new(
     last_activity_us: now_us,
     ready_reported: false,
     pending_disconnected: false,
+    poller: None,
+    poller_token: 0,
+    poller_events: -1,
+    dial_woken_poller: false,
   })
+}
+
+fn RelayWsConn::desired_poller_events(self : RelayWsConn) -> Int {
+  if self.tx_buf.length() > 0 {
+    udp::EVENT_READ | udp::EVENT_WRITE
+  } else {
+    udp::EVENT_READ
+  }
+}
+
+fn RelayWsConn::sync_poller(self : RelayWsConn) -> Unit {
+  guard self.stream is Some(s) && self.poller is Some(p) else { return }
+  let want = self.desired_poller_events()
+  if self.poller_events < 0 {
+    if s.register_udp_poller(p, self.poller_token, want).is_ok() {
+      self.poller_events = want
+    }
+  } else if self.poller_events != want {
+    if s.modify_udp_poller(p, want).is_ok() {
+      self.poller_events = want
+    } else {
+      let _ = s.unregister_udp_poller(p)
+      self.poller_events = -1
+    }
+  }
+}
+
+fn RelayWsConn::detach_poller_stream(self : RelayWsConn) -> Unit {
+  if self.poller_events >= 0 {
+    if self.stream is Some(s) && self.poller is Some(p) {
+      let _ = s.unregister_udp_poller(p)
+    }
+    self.poller_events = -1
+  }
+}
+
+fn RelayWsConn::attach_poller(self : RelayWsConn, poller : udp::UdpPoller, token : Int) -> Unit {
+  self.detach_poller_stream()
+  self.poller = Some(poller)
+  self.poller_token = token
+  self.dial_woken_poller = false
+  self.sync_poller()
+}
+
+fn RelayWsConn::detach_poller(self : RelayWsConn) -> Unit {
+  self.detach_poller_stream()
+  self.poller = None
+  self.poller_token = 0
+  self.dial_woken_poller = false
 }
 
 fn RelayWsConn::close_socket(
@@ -284,6 +342,8 @@ fn RelayWsConn::close_socket(
   entropy : dyn quic::EntropySource,
 ) -> Bool {
   let was_ready = self.ready_reported
+  self.detach_poller_stream()
+  self.dial_woken_poller = false
   if self.dial is Some(d) {
     d.close()
     self.dial = None
@@ -400,9 +460,14 @@ fn RelayWsConn::send_ws_upgrade(self : RelayWsConn, entropy : dyn quic::EntropyS
 }
 
 fn RelayWsConn::start_dial(self : RelayWsConn, now_us : Int64, entropy : dyn quic::EntropySource) -> Unit {
-  match tcp::TcpDial::start(self.parsed.host, self.parsed.port, 5000) {
+  let (dial_res, woken) = match self.poller {
+    Some(p) => (tcp::TcpDial::start_with_udp_waker(self.parsed.host, self.parsed.port, 5000, p.waker()), true)
+    None => (tcp::TcpDial::start(self.parsed.host, self.parsed.port, 5000), false)
+  }
+  match dial_res {
     Ok(d) => {
       self.dial = Some(d)
+      self.dial_woken_poller = woken
       self.tx_buf = Bytes::new(0)
       self.upgrade_buf = Bytes::new(0)
       self.upgrade_deadline_us = now_us + relay_upgrade_timeout_us
@@ -421,7 +486,9 @@ fn RelayWsConn::on_tcp_connected(
   now_us : Int64,
   entropy : dyn quic::EntropySource,
 ) -> Unit {
+  self.dial_woken_poller = false
   self.stream = Some(stream)
+  self.poller_events = -1
   self.tx_buf = Bytes::new(0)
   self.upgrade_buf = Bytes::new(0)
   self.upgrade_deadline_us = now_us + relay_upgrade_timeout_us
@@ -461,6 +528,9 @@ fn RelayWsConn::on_tcp_connected(
       let _ = self.close_socket(now_us, true, entropy)
     }
   }
+  if self.stream.is_some() {
+    self.sync_poller()
+  }
 }
 
 fn RelayWsConn::send_datagram(
@@ -474,6 +544,7 @@ fn RelayWsConn::send_datagram(
     }
     return false
   }
+  self.sync_poller()
   true
 }
 
@@ -481,12 +552,20 @@ fn RelayWsConn::drain_client_tx(
   self : RelayWsConn, now_us : Int64, entropy : dyn quic::EntropySource,
 ) -> Bool {
   guard self.client is Some(c) else { return false }
-  if !self.flush_write(now_us) { return false }
-  while self.tx_buf.length() < relay_pkt_tx_high_water && c.poll_transmit(now_us) is Some(msg) {
-    let frame = encode_ws_client_binary(msg, mask_key_from_entropy(entropy))
-    if !self.queue_raw(frame) { return false }
+  while true {
+    if !self.flush_write(now_us) { return false }
+    if self.tx_buf.length() >= relay_pkt_tx_high_water { return true }
+    let mut pulled = false
+    while self.tx_buf.length() < relay_pkt_tx_high_water && c.poll_transmit(now_us) is Some(msg) {
+      pulled = true
+      let frame = encode_ws_client_binary(msg, mask_key_from_entropy(entropy))
+      if !self.queue_raw(frame) { return false }
+    }
+    if !pulled { return true }
+    if !self.flush_write(now_us) { return false }
+    if self.tx_buf.length() > 0 { return true }
   }
-  self.flush_write(now_us)
+  true
 }
 
 fn RelayWsConn::handle_plain_bytes(
@@ -687,6 +766,8 @@ fn RelayWsConn::poll(
   if !alive {
     became_disconnected = self.close_socket(now_us, !became_replaced, entropy)
     if became_replaced { self.state = RelayWsState::Replaced }
+  } else {
+    self.sync_poller()
   }
   (became_ready, became_disconnected, became_replaced)
 }
@@ -695,18 +776,37 @@ fn RelayWsConn::next_timeout_us(self : RelayWsConn, relay_busy : Bool) -> Option
   match self.state {
     RelayWsState::Disconnected => Some(self.next_retry_us)
     RelayWsState::Replaced => None
-    RelayWsState::Connecting | RelayWsState::TlsHandshake | RelayWsState::WsUpgrade => {
-      let poll_due = self.last_poll_us + 5000L
-      Some(if self.upgrade_deadline_us < poll_due { self.upgrade_deadline_us } else { poll_due })
+    RelayWsState::Connecting => {
+      if self.dial_woken_poller {
+        Some(self.upgrade_deadline_us)
+      } else {
+        let poll_due = self.last_poll_us + 5000L
+        Some(if self.upgrade_deadline_us < poll_due { self.upgrade_deadline_us } else { poll_due })
+      }
+    }
+    RelayWsState::TlsHandshake | RelayWsState::WsUpgrade => {
+      if self.poller_events >= 0 {
+        Some(self.upgrade_deadline_us)
+      } else {
+        let poll_due = self.last_poll_us + 5000L
+        Some(if self.upgrade_deadline_us < poll_due { self.upgrade_deadline_us } else { poll_due })
+      }
     }
     RelayWsState::Active => {
-      // The host poller watches UDP only. Sample TCP until its readiness can be registered.
-      let busy = relay_busy || self.tx_buf.length() > 0 || self.last_poll_us - self.last_activity_us < 250000L
-      let poll_due = self.last_poll_us + (if busy { 5000L } else { 50000L })
-      if self.client is Some(c) && c.next_timeout_us() is Some(due) && due < poll_due {
-        Some(due)
+      if self.poller_events >= 0 {
+        match self.client {
+          Some(c) => c.next_timeout_us()
+          None => None
+        }
       } else {
-        Some(poll_due)
+        // Fallback when the TCP stream is not registered on a host poller.
+        let busy = relay_busy || self.tx_buf.length() > 0 || self.last_poll_us - self.last_activity_us < 250000L
+        let poll_due = self.last_poll_us + (if busy { 5000L } else { 50000L })
+        if self.client is Some(c) && c.next_timeout_us() is Some(due) && due < poll_due {
+          Some(due)
+        } else {
+          Some(poll_due)
+        }
       }
     }
   }

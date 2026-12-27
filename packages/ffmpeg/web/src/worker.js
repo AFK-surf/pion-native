@@ -9,7 +9,7 @@ import { COPY, CUT_SHORT, EOF, FfmpegError, INVALID_DATA, NO_MEMORY, NO_PICTURE,
 import { loadFfmpeg } from './load.js';
 import { LOUDNESS_RATE, LoudnessMeter } from './loudness.js';
 import { openOutput } from './files.js';
-import { atCut, besideAt, besideEdit, canvasOf, complete, editedSize, fadedTo, fitInside, joinOf, outputRate, overAt, shownAt, withPictures } from './edit.js';
+import { besideAt, besideEdit, canvasOf, complete, editedSize, fadedTo, fitInside, joinOf, outputRate, overAt, shownAt } from './edit.js';
 import { decoderFor, nextEncoder, readEncoderMemory, rememberBrokenEncoder, rememberGoodEncoder, seedEncoderMemory } from './codecs.js';
 import { makeGif } from './gif.js';
 import { canvasSpace, Joiner } from './join.js';
@@ -31,7 +31,6 @@ const MOST_JOINED = 4; // Previews of joined files at once: each may hold a deco
 let joinedOnes = []; // { media, use, reel }, the last used last
 const laid = new Map(); // media, joined ones too -> `Laid`, while the last single picture of it has another one lying on it
 const firsts = new Map(); // media -> a promise of when its first picture begins, once something of it is covered
-const cuts = new Map(); // media -> the two picture times next to each cut, reused while the page moves about
 const running = new Map(); // id -> { abort, medias }
 const playheads = new Map(); // playback -> { us, moving, bell }
 const GPU_IDLE_MS = 4000; // extra idle wait after REST_MS (1 s) before releasing the WebGL 2 context
@@ -191,54 +190,6 @@ const sourcesOf = (file) => file.files ?? [file];
 const takenBy = ({ file, edit }) => (file.files && edit?.parts ? file.files.filter(({ number }) => [...edit.parts, ...(edit.over ?? [])].some((part) => part.file === number)) : sourcesOf(file));
 const durations = (file) => (file.files ? Object.fromEntries(file.files.map(({ number, info }) => [number, info.durationUs])) : file.info.durationUs);
 
-/**
- * For a single frame only a cut close to one of its pictures matters. For a clip we need each distinct cut once.
- * Read packet times without decoding, with at most one file open here even when many are joined.
- */
-async function picturesIn(ff, file, edit, signal, shown = null) {
-  signal.throwIfAborted();
-  const sources = new Map(sourcesOf(file).map((source) => [source.number, source]));
-  const of = (part) => sources.get(file.files ? part.file : undefined);
-  let reader, opened;
-  const nextTo = (part, atUs) => {
-    const { media, blob, info } = of(part);
-    if (!cuts.has(media)) cuts.set(media, new Map());
-    const times = cuts.get(media);
-    if (!times.has(atUs)) {
-      if (!reader || opened !== media) {
-        reader?.close();
-        reader = undefined;
-        reader = ff.openReader(blob, { video: false, audio: false });
-        opened = media;
-      }
-      if (times.size >= 2048) times.delete(times.keys().next().value);
-      try {
-        times.set(atUs, reader.nextTo(info.video, atUs));
-      } catch (error) {
-        if (!(error instanceof FfmpegError) || error.cause || error.code === NO_MEMORY) throw error;
-        times.set(atUs, null); // no packet times here: keep the allowance for rounding
-      }
-    }
-    return times.get(atUs);
-  };
-  try {
-    const infoOf = (part) => of(part).info;
-    if (shown) {
-      for (const one of shown) if (one) one.us = atCut(edit, one, infoOf, nextTo);
-      return;
-    }
-    let since = performance.now();
-    return await withPictures(edit, infoOf, nextTo, async () => {
-      if (performance.now() - since < 100) return;
-      await breathe();
-      signal.throwIfAborted();
-      since = performance.now();
-    });
-  } finally {
-    reader?.close();
-  }
-}
-
 /** When the first picture of a file begins. */
 function firstOf({ media, blob, info }) {
   if (!firsts.has(media)) {
@@ -390,7 +341,6 @@ async function picture(file, use, { atUs, edit, maxWidth, maxHeight, near, quick
   const of = (what) => single(file, { near, size, signal, ...what });
   const beside = use === 'frames' ? besideAt(all, size, shown.number) : null;
   const over = use === 'frames' ? overAt(all, size, shown.number) : null;
-  await picturesIn(await ffmpeg(), file, all, signal, [shown, beside?.shown, over?.shown]);
   const top = over && { media: sourceOf(file, over.shown).media, use: useOf('frames over', over.edit) };
   if (use === 'frames') layOn(file, top);
   const space = canvasSpace(streams[video], all.canvas !== null);
@@ -532,7 +482,6 @@ const ops = {
     const m = open.get(media);
     open.delete(media);
     firsts.delete(media);
-    cuts.delete(media);
     for (const call of running.values()) {
       if (call.medias.includes(media)) call.abort.abort(new DOMException('The file is closed.', 'AbortError'));
     }
@@ -681,7 +630,7 @@ const ops = {
     const playhead = { us: 0, moving: false };
     playheads.set(playback, playhead);
     try {
-      const all = await picturesIn(await ffmpeg(), file, await completed(file, edit), what.signal);
+      const all = await completed(file, edit);
       const inputs = await inputsOf(sourcesOf(file), all, prefer);
       await naming(inputs, async () => play(await ffmpeg(), { ...what, ...inputs, prefer, edit: all, playhead, compact }));
     } finally {
@@ -704,7 +653,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
   seedSoundCalibration(soundCalibration);
   seedEncoderMemory(encoderMemory);
   const started = performance.now();
-  let edit = await completed(file, given);
+  const edit = await completed(file, given);
   let fellBack = null;
   // First without encoding anything (whole file or multi-part cut, with H.264 GOP bridges when cuts are non-keyframe),
   // then with new sound (WebCodecs AudioEncoder with FFmpeg AAC fallback), and only then with new pictures.
@@ -763,7 +712,6 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
       }
     }
   }
-  edit = await picturesIn(ff, file, edit, signal);
   const how = await inputsOf(sourcesOf(file), edit, file.prefer, { likeJoined: isGif }); // a GIF cannot say that its colours are others
   const { inputs } = how;
   let encoder = isGif || inputs[0].stream === null ? null : await outsideEncoder(size, file.prefer);

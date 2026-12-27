@@ -469,6 +469,11 @@ static void test_scopes_together(void) {
          "split[a][b];[a]drawbox,format=gbrp,waveform[c];[b]scale=64:256,format=gray[d];[c][d]hstack"},
         {"format=rgba64,negate,histogram,negate,vectorscope,negate,histogram",
          "format=rgba64,negate,format=gbrap12,histogram,negate,format=gbrap12,vectorscope,negate,format=gbrap12,histogram"},
+        // Pictures of sound come in the first format of the filter that draws them, whatever that of the sound is.
+        {"[in]nullsink;sine=d=1,showcqt=s=64x48,scale,extractplanes=y",
+         "[in]nullsink;sine=d=1,showcqt=s=64x48,format=yuv420p,scale,extractplanes=y"},
+        {"[in]nullsink;sine=d=1,showwaves=s=64x48,scale,histogram",
+         "[in]nullsink;sine=d=1,showwaves=s=64x48,format=rgba,scale,histogram"},
     };
     for (size_t i = 0; i < FF_ARRAY_ELEMS(SPELT) && LIBAVFILTER_VERSION_MAJOR >= 10; i++) {
         scoped_t a, b;

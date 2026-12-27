@@ -569,9 +569,9 @@ static void test_sound_feed(void) {
         by_turns(&l, (uint32_t)i, -1);
         is_all(&l);
         EQ(l.hushed, 0);
-        CHECK(v.sent <= len + (2 << 20)); // nothing twice
         EQ(pion_ffmpeg_reader_close(l.x.h), 0);
         pthread_join(t, NULL);
+        CHECK(v.sent <= len + (2 << 20)); // nothing twice
         EQ(pion_ffmpeg_feed_close(v.feed), 0);
         free(data);
     }

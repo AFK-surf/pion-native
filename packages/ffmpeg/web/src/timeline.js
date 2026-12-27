@@ -2,7 +2,7 @@
 // show_before in native/pion_ffmpeg_web.c) and the `fps` filter do with their times, and only that.
 
 import { LONG_US } from './cover.js';
-import { fadedTo, framesUntil, isSameView, viewsOf } from './edit.js';
+import { CUT_NEAR_US, fadedTo, framesUntil, isSameView, viewsOf } from './edit.js';
 
 const sped = (us, speed) => Math.round((us * 1e6) / Math.round(speed * 1e6));
 
@@ -53,6 +53,7 @@ export class Timeline {
       this.begun = true;
       this.before?.picture.close();
       this.before = { picture, times };
+      if (Math.abs(fromUs - us) <= CUT_NEAR_US) this.showBefore(); // no other one follows so soon
       return;
     }
     if (us === fromUs) {

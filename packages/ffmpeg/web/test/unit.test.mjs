@@ -1310,6 +1310,12 @@ test('each picture is on screen from its own time to that of the next', () => {
   t.push(picture(120));
   t.end();
   assert.deepEqual(taken(t), [[120, 0, 5, 0]]);
+  // One with which a part begins says at once where the last of the part before ends: where a screen was recorded, the next one can be seconds away.
+  t = timeline([{ startUs: 0, endUs: 0.4 * S }, { startUs: 5 * S, endUs: 9 * S }]);
+  t.push(picture(0));
+  t.endPart();
+  t.push(picture(5000));
+  assert.deepEqual(taken(t), [[0, 0, 10, 0]]);
   // In the file one stays until the next that is there, also where that is not of the part; and the first of all does so from the start on.
   for (const [ms, fromUs] of [[120, 0], [240, 0], [0, 0]]) {
     t = timeline([{ startUs: 0, endUs: 0.2 * S }]);

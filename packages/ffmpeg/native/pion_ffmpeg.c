@@ -1578,6 +1578,18 @@ static int32_t parse_options(const char *text, AVDictionary **dict) {
     return 0;
 }
 
+static int is_segment(const AVOutputFormat *of) {
+    return av_match_name("segment", of->name) || av_match_name("stream_segment", of->name);
+}
+
+// The last decoding time in an ASF packet must be no earlier than the first. With audio_preload, FFmpeg can put sound
+// before a picture that should come first and abort the process in flush_packet (asfenc.c).
+static int32_t check_preload(const AVOutputFormat *of, int ahead) {
+    return ahead && of != NULL && av_match_name(of->name, "asf,asf_stream")
+               ? why_says(PION_FFMPEG_E_BAD_OPTION, "ASF needs packets in time order. Omit audio_preload or set it to 0")
+               : 0;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Connections
 // ---------------------------------------------------------------------------------------------
@@ -2160,9 +2172,43 @@ static int32_t check_dash(const net_t *n, const AVOutputFormat *of, int single) 
     return single ? PION_FFMPEG_E_BAD_ARG : !HANDS_ON && av_dict_count(n->tls) != 0 ? PION_FFMPEG_E_NET_UNGUARDED : 0;
 }
 
+// Options that tee or segment will read for itself later. Require a literal 0 there, since FFmpeg can evaluate an
+// expression differently each time it opens an output.
+static int asks_preload(const AVDictionary *opts) {
+    const AVDictionaryEntry *e = av_dict_get(opts, "audio_preload", NULL, 0);
+    return e != NULL && strcmp(e->value, "0") != 0;
+}
+
+// segment may write the packets as they come or interleave them again (reset_timestamps, for one), so look at
+// audio_preload both here and on the pieces. For an output of tee, only its options are known yet.
+static int32_t check_pieces(const AVFormatContext *fmt, const AVOutputFormat *of, const char *path, const AVDictionary *opts) {
+    int ahead = fmt->audio_preload != 0 || asks_preload(opts);
+    if (!is_segment(of)) {
+        return check_preload(of, ahead);
+    }
+    AVDictionary *each = NULL;
+    uint8_t *name = NULL;
+    const char *format = NULL;
+    int rc = 0;
+    if (fmt->oformat == of) {
+        rc = av_opt_get(fmt->priv_data, "segment_format", AV_OPT_ALLOW_NULL, &name);
+        format = (const char *)name;
+        rc = rc < 0 ? rc : av_opt_get_dict_val(fmt->priv_data, "segment_format_options", 0, &each);
+    } else {
+        const AVDictionaryEntry *f = av_dict_get(opts, "segment_format", NULL, 0);
+        const AVDictionaryEntry *inner = av_dict_get(opts, "segment_format_options", NULL, 0);
+        format = f != NULL ? f->value : NULL;
+        rc = inner != NULL ? av_dict_parse_string(&each, inner->value, "=", ":", 0) : 0;
+    }
+    int32_t st = rc < 0 ? status_of(rc) : check_preload(av_guess_format(format, path, NULL), ahead || asks_preload(each));
+    av_dict_free(&each);
+    av_free(name);
+    return st;
+}
+
 // `tee` hands neither list on, so each output it names is looked at before it opens any. Before 8.1 it forgets that
 // one that fails is a failure unless told otherwise, and goes on without it: `*told` is `url` with that said.
-static int32_t check_outputs(net_t *n, const char *url, char **told) {
+static int32_t check_outputs(net_t *n, const AVFormatContext *fmt, const char *url, char **told) {
     AVBPrint all;
     av_bprint_init(&all, 0, AV_BPRINT_SIZE_UNLIMITED);
     int32_t st = 1;
@@ -2186,6 +2232,7 @@ static int32_t check_outputs(net_t *n, const char *url, char **told) {
                 st = PION_FFMPEG_E_BAD_ARG;
             } else if (of != NULL) {
                 int32_t why = check_dash(n, of, single != NULL && strcmp(single->value, "0") != 0);
+                why = why == 0 ? check_pieces(fmt, of, file, opts) : why;
                 st = why == 0 ? st : why;
             }
         }
@@ -7052,7 +7099,7 @@ static enum AVCodecID or_aac(const AVOutputFormat *of, enum AVCodecID id) {
 // The codec a container usually holds. `segment` has none of its own: it is that of its pieces.
 static enum AVCodecID usual_codec(const AVFormatContext *fmt, enum AVMediaType type) {
     const AVOutputFormat *of = fmt->oformat;
-    if (av_match_name("segment", of->name) || av_match_name("stream_segment", of->name)) {
+    if (is_segment(of)) {
         uint8_t *named = NULL;
         const AVOutputFormat *piece = av_opt_get(fmt->priv_data, "segment_format", 0, &named) >= 0 && named != NULL
                                           ? av_guess_format((const char *)named, NULL, NULL) : NULL;
@@ -8416,6 +8463,9 @@ static int32_t set_container(AVFormatContext *fmt, const char *options, int inde
         }
         st = rc < 0 ? status_of(rc) : av_dict_count(dict) != 0 ? unknown_option(fmt->oformat->name, dict) : 0;
     }
+    if (st == 0) {
+        st = check_preload(fmt->oformat, fmt->audio_preload);
+    }
     if (st == 0 && in_memory && is_mov(fmt->oformat) && strcmp(fmt->oformat->name, "ismv") != 0 &&
         av_opt_flag_is_set(fmt->priv_data, "movflags", "faststart")) {
         st = PION_FFMPEG_E_BAD_ARG; // it reads the file again to move the index; ISMV has none and ignores the flag
@@ -8606,16 +8656,9 @@ static int write_cues(writer_t *w, int64_t until_us) {
 // Everything the format opens goes through the list, and what goes past it is refused.
 static int32_t prepare_output(writer_t *w, const char *url) {
     const AVOutputFormat *of = w->fmt->oformat;
+    int tee = strcmp(of->name, "tee") == 0;
     int32_t st = net_attach(w->net, w->fmt);
-    if (st == 0 && strcmp(of->name, "tee") == 0) {
-        char *told = NULL;
-        st = check_outputs(w->net, url, &told);
-        listen_to_log(0);
-        if (st == 0) {
-            av_free(w->fmt->url);
-            w->fmt->url = told;
-        }
-    } else if (st == 0 && !opens_by_asking(of) && (w->net->remote ? strcmp(of->name, "rtsp") != 0 : !stays_local(of))) {
+    if (st == 0 && !tee && !opens_by_asking(of) && (w->net->remote ? strcmp(of->name, "rtsp") != 0 : !stays_local(of))) {
         st = PION_FFMPEG_E_BAD_ARG;
     }
     if (st == 0 && (of->flags & AVFMT_NOFILE) != 0 && w->net->remote) { // there is no protocol to take the options
@@ -8626,15 +8669,25 @@ static int32_t prepare_output(writer_t *w, const char *url) {
         rc = rc < 0 ? rc : av_opt_set_dict2(w->fmt, &w->net->extra, AV_OPT_SEARCH_CHILDREN);
         st = rc < 0 ? status_of(rc) : av_dict_count(w->net->extra) != 0 ? PION_FFMPEG_E_BAD_OPTION : 0;
     }
-    // Now that all options are set.
+    // Now that all options are set, check what it will open in turn, before the first file is touched.
+    if (st == 0 && tee) {
+        char *told = NULL;
+        st = check_outputs(w->net, w->fmt, url, &told);
+        listen_to_log(0);
+        if (st == 0) {
+            av_free(w->fmt->url);
+            w->fmt->url = told;
+        }
+    } else if (st == 0 && is_segment(of)) {
+        st = check_pieces(w->fmt, of, url, NULL);
+    }
     int64_t flag = 0;
     if (st == 0 && strcmp(of->name, "dash") == 0) {
         st = check_dash(w->net, of, av_opt_get_int(w->fmt->priv_data, "single_file", 0, &flag) < 0 || flag != 0);
     }
     // Its outputs would be opened and written by threads of FFmpeg's own, behind one more reading of the address: what
     // `check_outputs` saw would not hold, and nobody there knows of this writer, its secrets and its `Cancel`.
-    if (st == 0 && strcmp(of->name, "tee") == 0 &&
-        (av_opt_get_int(w->fmt->priv_data, "use_fifo", 0, &flag) < 0 || flag != 0)) {
+    if (st == 0 && tee && (av_opt_get_int(w->fmt->priv_data, "use_fifo", 0, &flag) < 0 || flag != 0)) {
         st = PION_FFMPEG_E_BAD_ARG;
     }
     return st;

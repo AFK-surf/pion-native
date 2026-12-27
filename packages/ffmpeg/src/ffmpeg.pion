@@ -162,7 +162,7 @@ pub enum FfmpegError {
   Limit
   /// The writer is finished, or an earlier call on it failed.
   Finished
-  /// An encoder option that the encoder does not have.
+  /// An encoder or container option that is unknown or cannot take the given value.
   BadOption
   NoMemory
   NotFound
@@ -1872,7 +1872,7 @@ pub struct WriterConfig {
   /// The container (`mp4`, `matroska`). Empty: the file name decides.
   pub format : String
   /// Options of the container: `[("movflags", "frag_keyframe+empty_moov")]` for an MP4 that can be played while it
-  /// is being written.
+  /// is being written. For ASF (including WMV and WMA), omit `audio_preload` or set it to `0` (`BadOption` otherwise).
   pub options : Array[(String, String)]
   /// MP4 and MOV (else `COPY_MP4_ONLY`): puts the index at the beginning, so that a player can start before it has
   /// the whole file. `finish` then writes the file a second time.

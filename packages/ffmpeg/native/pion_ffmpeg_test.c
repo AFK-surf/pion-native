@@ -10460,6 +10460,7 @@ static const test_t TESTS[] = {
     {test_transcode_sound_ahead, "transcode sound ahead", 0},
     {test_transcode_along, "transcode along", 0},
     {test_copied_shape, "transcode shape", 0},
+    {test_asf_preload, "ASF preload", 0},
     {test_why, "why", 0},
     {test_why_broken, "why broken", ONE_THREAD},
     {test_list_caps, "list capabilities", ONE_THREAD},

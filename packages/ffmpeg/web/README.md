@@ -484,7 +484,7 @@ A file that does not say how long it is, as browsers record them, is read once a
 decoding it, for the last time it holds.
 
 `native/pion_ffmpeg_web.c` includes the bridge of the native package unchanged, so `Reader` in `src/ffmpeg.js`
-has the options, times and error codes of the Pion package.
+has the options, times and error codes of the Pion package. The browser reads ASF (WMV and WMA) but cannot write it.
 Only the native package has `Reader::read_sound`, which reads past pictures to the next sound.
 
 **Damaged files**: a packet that cannot be decoded costs its own picture or sound, and the work goes on; a file

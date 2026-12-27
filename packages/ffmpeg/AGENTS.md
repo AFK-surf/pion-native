@@ -35,6 +35,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 ### Writing
 
 - The writer opens its encoders and sets the container's options (`set_container`) before the file, so a refused configuration neither creates nor truncates anything; new parts of `WriterConfig` keep to that.
+- `check_preload` keeps ASF packets in time order. Check the actual `audio_preload` after applying the container options, including options passed by a URL, and check each output of `tee` and `segment` before opening any of them. FFmpeg's `asfenc.c` can abort when the last timestamp in a packet precedes the first.
 - `decoder_t` and `encoder_t` hold everything of one stream, the resampler too: there may be several of sound.
 - What a file says goes through `put_text`, since Pion strings are UTF-8.
 - Tags, chapters and the cover a caller gives go through `check_about` and `describe`, for the writer and the remuxer alike; `cover_place` is the one list of containers that really write a cover (FFmpeg takes one for MOV and drops it without a word), and the cover's stream comes behind all others, whose numbers it must not move.

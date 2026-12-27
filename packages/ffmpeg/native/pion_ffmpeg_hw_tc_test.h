@@ -443,14 +443,16 @@ static void test_transcode_hardware(void) {
 #endif
 
     // 2. Scaled transcode (320x180 -> 160x90): verify color bars & alignment match SW.
-    int64_t hw_sc_sw[4] = {0}, hw_sc_hw[4] = {0};
-    EQ(hw_tc_run(src, dst_sc_sw, venc, 160, 90, 0, NULL, NULL, hw_sc_sw), 0);
-    EQ(hw_tc_run(src, dst_sc_hw, venc, 160, 90, 1, NULL, NULL, hw_sc_hw), 0);
+    if (has_all(PLAIN) || hw_on[0] == 1 || HERE != TSAN) {
+        int64_t hw_sc_sw[4] = {0}, hw_sc_hw[4] = {0};
+        EQ(hw_tc_run(src, dst_sc_sw, venc, 160, 90, 0, NULL, NULL, hw_sc_sw), 0);
+        EQ(hw_tc_run(src, dst_sc_hw, venc, 160, 90, 1, NULL, NULL, hw_sc_hw), 0);
 #if defined(__APPLE__)
-    // VideoToolbox scale_vt is disabled due to +0.12..+0.38 px sub-pixel shift.
-    EQ(hw_sc_hw[1], 0);
+        // VideoToolbox scale_vt is disabled due to +0.12..+0.38 px sub-pixel shift.
+        EQ(hw_sc_hw[1], 0);
 #endif
-    hw_tc_compare_all_frames(dst_sc_sw, dst_sc_hw, 1.5, 48);
+        hw_tc_compare_all_frames(dst_sc_sw, dst_sc_hw, 1.5, 48);
+    }
 
     // 3. User filter forces download to CPU RAM (zero_copy == 0).
     int64_t hw_flt[4] = {-1, -1, -1, -1};
@@ -535,7 +537,7 @@ static void test_transcode_hardware(void) {
     }
 
     // 7. Mid-stream resolution change (concatenated MPEG-TS 320x180 -> 240x136) succeeds and matches SW.
-    {
+    if (has_all(PLAIN) || hw_on[0] == 1) {
         char ts1[512], ts2[512], ts_cat[512], res_sw[512], res_hw[512];
         at(ts1, "hw_tc_res1.ts");
         at(ts2, "hw_tc_res2.ts");

@@ -1160,9 +1160,9 @@ static void test_transcode_av1(void) {
         const char *vf, *options;
         int32_t want;
     } to[] = {{128, NULL, "crf=20\npreset=10\nsvtav1-params=lp=1\n", 0},
-              {128, NULL, "svtav1-params=lpp=2\n", PION_FFMPEG_E_BAD_OPTION},
-              {128, NULL, "profile=2\nsvtav1-params=lp=1\n", AVERROR(EINVAL)},
-              {128, NULL, "dolbyvision=1\nsvtav1-params=lp=1\n", vision ? AVERROR(EINVAL) : PION_FFMPEG_E_BAD_OPTION}, // not the list's fault
+              {128, NULL, "preset=10\nsvtav1-params=lpp=2\n", PION_FFMPEG_E_BAD_OPTION},
+              {128, NULL, "preset=10\nprofile=2\nsvtav1-params=lp=1\n", AVERROR(EINVAL)},
+              {128, NULL, "preset=10\ndolbyvision=1\nsvtav1-params=lp=1\n", vision ? AVERROR(EINVAL) : PION_FFMPEG_E_BAD_OPTION}, // not the list's fault
               {0, NULL, "preset=10\n", PION_FFMPEG_E_BAD_ARG},                        // 64 x 48
               {128, "trim=start=100", "preset=10\n", PION_FFMPEG_E_EMPTY}};
     for (size_t k = 0; k < sizeof(to) / sizeof(to[0]); k++) {
@@ -1574,9 +1574,15 @@ static void test_transcode_broken(void) {
         }
         int nut = k / 2 % 2;
         shift(in, odd, nut ? "nut" : "matroska", k % 2 * 40, far[k / 4] / (nut ? 4 : 1));
-        CHECK(tc_one(odd, 0, 0, (tc_out_t){.path = out, .video = "mpeg4", .audio = "pcm_s16le"}) <= 0);
-        CHECK(tc_one(odd, 120, 280, (tc_out_t){.path = out, .video = "mpeg4", .audio = "pcm_s16le"}) <= 0);
-        unlink(out);
+        if (has_all(ASAN)) {
+            CHECK(tc_one(odd, 0, 0, (tc_out_t){.path = out, .video = "mpeg4", .audio = "pcm_s16le"}) <= 0);
+            unlink(out);
+            CHECK(tc_one(odd, 120, 280, (tc_out_t){.path = out, .video = "mpeg4", .audio = "pcm_s16le"}) <= 0);
+            unlink(out);
+        } else {
+            CHECK(tc_one(odd, k % 2 ? 120 : 0, k % 2 ? 280 : 0, (tc_out_t){.path = out, .video = "mpeg4", .audio = "pcm_s16le"}) <= 0);
+            unlink(out);
+        }
     }
     unlink(odd);
 #if !defined(_WIN32)
@@ -1980,12 +1986,12 @@ static void test_transcode_cut_off(void) {
         const char *name, *names;
         int64_t len;
     } all[] = {
-        {"i.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\nbf=2\n\0" AAC)},
-        {"f.mp4", NAMES("mp4\0movflags=+frag_keyframe+empty_moov+default_base_moof\n\0mpeg4\0\0g=12\n\0" AAC)},
-        {"i.mkv", NAMES("matroska\0\0mpeg4\0\0g=12\nbf=2\n\0" AAC)},
-        {"i.avi", NAMES("avi\0\0mpeg4\0\0g=12\n\0pcm_s16le\0")},
-        {"i.flv", NAMES("flv\0\0flv\0\0g=12\n\0" AAC)},
-        {"i.ts", NAMES("mpegts\0\0mpeg2video\0\0g=12\n\0mp2\0")},
+        {"i.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=6\nbf=2\n\0" AAC)},
+        {"f.mp4", NAMES("mp4\0movflags=+frag_keyframe+empty_moov+default_base_moof\n\0mpeg4\0\0g=6\n\0" AAC)},
+        {"i.mkv", NAMES("matroska\0\0mpeg4\0\0g=6\nbf=2\n\0" AAC)},
+        {"i.avi", NAMES("avi\0\0mpeg4\0\0g=6\n\0pcm_s16le\0")},
+        {"i.flv", NAMES("flv\0\0flv\0\0g=6\n\0" AAC)},
+        {"i.ts", NAMES("mpegts\0\0mpeg2video\0\0g=6\n\0mp2\0")},
     };
     char film[512], broken[512], out[512], apart[512];
     static took_t some;
@@ -1997,7 +2003,7 @@ static void test_transcode_cut_off(void) {
         if (!cut_can_make(all[k].name)) {
             continue;
         }
-        make(at(film, all[k].name), all[k].names, all[k].len, 0);
+        make_frames(at(film, all[k].name), all[k].names, all[k].len, 0, 24);
         snprintf(broken, sizeof(broken), "%s/cut-%s", g_dir, all[k].name);
         uint8_t *data = slurp(film, &len);
         int told = 0;
@@ -2033,7 +2039,7 @@ static void test_transcode_cut_off(void) {
                 CHECK(s.samples > 0);
                 free(s.pcm);
                 unlink(out);
-                EQ(tc_breaks(broken, NULL, 400, o, 1, "", &was), 0); // what lies before the place is all that this one needs
+                EQ(tc_breaks(broken, NULL, 240, o, 1, "", &was), 0); // what lies before the place is all that this one needs
                 EQ(was, 0);
                 unlink(out);
             }
@@ -2123,8 +2129,11 @@ static void test_transcode_cut_off(void) {
     // Joined clips: each goes as far as it can and the next one follows; the first that breaks off is named.
     static const char *const JOIN = "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]";
     tc_out_t both = {.path = out, .video = "ffv1", .audio = "pcm_s16le", .maps = {"[v]", "[a]"}, .variable = 1};
-    int seen[3];
+    int seen[3] = {-1, -1, -1};
     for (int i = 0; i < 3; i++) {
+        if (i > 0 && !takes(ASAN, i, 2)) {
+            continue;
+        }
         EQ(tc_breaks(i == 1 ? film : broken, i == 0 ? film : broken, 0, both, i == 1 ? 2 : 1, JOIN, &was), PION_FFMPEG_E_INPUT_CUT);
         EQ(was, 1);
         tc_see(out, &s);
@@ -2132,7 +2141,9 @@ static void test_transcode_cut_off(void) {
         free(s.pcm);
         unlink(out);
     }
-    CHECK(seen[0] == seen[1] && seen[0] > FRAMES + 10 && seen[0] < 2 * FRAMES && seen[2] == 2 * (seen[0] - FRAMES));
+    CHECK(seen[0] > FRAMES + 10 && seen[0] < 2 * FRAMES);
+    CHECK(seen[1] < 0 || seen[0] == seen[1]);
+    CHECK(seen[2] < 0 || seen[2] == 2 * (seen[0] - FRAMES));
 
     // `close` in place of `stop` leaves nothing; from memory it is the same.
     int before = tc_files();

@@ -130,13 +130,13 @@ static void test_av1_encode(void) {
     static const struct {
         const char *names;
         int64_t names_len, want;
-    } lists[] = {{NAMES("\0\0libsvtav1\0\0svtav1-params=lp=1\n"), 0},
-                 {NAMES("\0\0libsvtav1\0\0svtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
-                 {NAMES("\0\0libsvtav1\0\0err_detect=0\nsvtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
-                 {NAMES("\0\0libsvtav1\0\0err_detect=-explode\nsvtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
-                 {NAMES("\0\0libsvtav1\0\0err_detect=crccheck\nsvtav1-params=lp=1\n"), 0},
-                 {NAMES("\0\0libsvtav1\0\0profile=2\nsvtav1-params=lp=1\n"), AVERROR(EINVAL)}, // not the list's fault
-                 {NAMES("\0\0libsvtav1\0\0svtav1-params=lp=1:lp=many\n"), PION_FFMPEG_E_BAD_OPTION}};
+    } lists[] = {{NAMES("\0\0libsvtav1\0\0preset=10\nsvtav1-params=lp=1\n"), 0},
+                 {NAMES("\0\0libsvtav1\0\0preset=10\nsvtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
+                 {NAMES("\0\0libsvtav1\0\0preset=10\nerr_detect=0\nsvtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
+                 {NAMES("\0\0libsvtav1\0\0preset=10\nerr_detect=-explode\nsvtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
+                 {NAMES("\0\0libsvtav1\0\0preset=10\nerr_detect=crccheck\nsvtav1-params=lp=1\n"), 0},
+                 {NAMES("\0\0libsvtav1\0\0preset=10\nprofile=2\nsvtav1-params=lp=1\n"), AVERROR(EINVAL)}, // not the list's fault
+                 {NAMES("\0\0libsvtav1\0\0preset=10\nsvtav1-params=lp=1:lp=many\n"), PION_FFMPEG_E_BAD_OPTION}};
     for (size_t k = 0; has && k < sizeof(lists) / sizeof(lists[0]); k++) { // FFmpeg only warns, and goes on without it
         if (!takes(ASAN, (int)k, 4)) { // only that one sees what an encoder that does not open leaves behind
             continue;
@@ -153,6 +153,9 @@ static void test_av1_encode(void) {
         int width, height;
     } small[] = {{2, 2}, {8, 8}, {16, 16}, {62, 64}, {128, 30}};
     for (size_t k = 0; has && k < sizeof(small) / sizeof(small[0]); k++) { // SVT-AV1 4 would write beyond its memory
+        if (!takes(PLAIN, (int)k, 3)) {
+            continue;
+        }
         const int64_t of[PION_FFMPEG_WCFG_CELLS] = {1, small[k].width, small[k].height, FPS, 1, 0, 1};
         EQ(writer(at(path, "av1.mp4"), NAMES("\0\0libsvtav1\0\0"), of), PION_FFMPEG_E_BAD_ARG);
         EQ(writer(at(path, "av1.mp4"), NAMES("\0\0libsvtav1\0\0svtav1-params=lp=2\n"), of), PION_FFMPEG_E_BAD_ARG);

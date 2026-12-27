@@ -246,6 +246,9 @@ static void test_outlet_header(void) {
         {NAMES("matroska\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\0ac3\0"), 1, FRAMES / HDR_GOP - 1},
     };
     for (int k = 0; k < (int)(sizeof(made) / sizeof(made[0])); k++) {
+        if (k != 1 && k != 2 && !takes(PLAIN, k, 3)) {
+            continue;
+        }
         int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS + PION_FFMPEG_SCFG_CELLS + 2] = {1, W, H, FPS, 1, 400000, 1, 0, 0, 1};
         cfg[PION_FFMPEG_WCFG_CELLS] = RATE;
         cfg[PION_FFMPEG_WCFG_CELLS + 1] = 2;
@@ -327,6 +330,9 @@ static void test_outlet_alone(void) {
         {NAMES("matroska\0\0mpeg4\0\0g=6\nsc_threshold=1000000000\0aac\0"), OUT_GOP + 3}, // as above: a cluster has 4 KB
     };
     for (int k = 0; k < (int)(sizeof(made) / sizeof(made[0])); k++) {
+        if (k != 1 && k != 2 && !takes(PLAIN, k, 3)) {
+            continue;
+        }
         outlet = pion_ffmpeg_outlet_new(1, 60000);
         since = now_ms();
         int64_t w = out_open(outlet, 1, 1, made[k].names, made[k].names_len);

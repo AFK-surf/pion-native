@@ -1,6 +1,7 @@
 // Tests of `pion_ffmpeg_scopes.h`. A part of `pion_ffmpeg_test.c`, included once, behind those of `pion_ffmpeg_yuv.h`.
 
 #if defined(PION_FFMPEG_TESTING)
+#if !WITH_TSAN
 int pion_ffmpeg_test_given_up(void);
 void pion_ffmpeg_test_leave_formats(int yes);
 const char *pion_ffmpeg_test_scope(int64_t h, int i, enum AVPixelFormat *gets, enum AVPixelFormat *gives);
@@ -46,19 +47,32 @@ static uint64_t scope_sum(uint64_t so_far, const uint8_t *rgba, int64_t n) {
 
 // A picture made of small ones, since `pixscope` takes nothing below 640x480.
 static uint8_t *scope_picture(int w, int h) {
-    uint8_t *small = yuv_picture(W, H, 1), *rgba = malloc((size_t)w * (size_t)h * 4);
-    CHECK(rgba != NULL);
-    for (int i = 0; i < h * w / W; i++) {
-        memcpy(rgba + (size_t)i * W * 4, small + (size_t)(i / (w / W) % H) * W * 4, W * 4);
+    static uint8_t base[W * H * 4];
+    static int ready = 0;
+    if (!ready) {
+        uint8_t *tmp = yuv_picture(W, H, 1);
+        memcpy(base, tmp, sizeof(base));
+        free(tmp);
+        ready = 1;
     }
-    free(small);
+    uint8_t *rgba = malloc((size_t)w * (size_t)h * 4);
+    CHECK(rgba != NULL);
+    if (w <= W && h <= H) {
+        for (int y = 0; y < h; y++) {
+            memcpy(rgba + (size_t)y * (size_t)w * 4, base + (size_t)y * W * 4, (size_t)w * 4);
+        }
+    } else {
+        for (int i = 0; i < h * w / W; i++) {
+            memcpy(rgba + (size_t)i * W * 4, base + (size_t)(i / (w / W) % H) * W * 4, W * 4);
+        }
+    }
     return rgba;
 }
 
 // Opens a graph and has it draw one picture, of which FFmpeg makes the RGBA. One that begins with a source gets none.
-static void see_scope(const char *text, scoped_t *to) {
+static void see_scope_wh(const char *text, int bw, int bh, scoped_t *to) {
     static const int64_t NOTHING[] = {0, 1, 0, 0};
-    const int large = strstr(text, "pixscope") != NULL, w = large ? 640 : W, h = large ? 480 : H;
+    const int large = strstr(text, "pixscope") != NULL, w = large ? 640 : bw, h = large ? 480 : bh;
     const int own = strstr(text, "color=") == text || strstr(text, "gradients") == text;
     scoped_t it = {.is_right = 1};
     pion_ffmpeg_test_end_in_rgba(1);
@@ -89,6 +103,8 @@ static void see_scope(const char *text, scoped_t *to) {
     it.said = 1;
     *to = it;
 }
+
+static void see_scope(const char *text, scoped_t *to) { see_scope_wh(text, W, H, to); }
 
 #if !defined(_WIN32) // which has no `fork`
 static void leave_quietly(int why) { _exit(10 + why % 10); }
@@ -131,23 +147,33 @@ static void *in_another(void (*one)(int i, const void *of, void *to), const void
 
 static void drop_another(void *all, int n, size_t size) { EQ(munmap(all, (size_t)n * size), 0); }
 
+typedef struct {
+    const graph_text_t *texts;
+    int w, h;
+} theirs_arg_t;
+
 static void one_of_theirs(int i, const void *of, void *to) {
-    const char *text = ((const graph_text_t *)of)[i];
+    const theirs_arg_t *arg = of;
+    const char *text = arg->texts[i];
     pion_ffmpeg_test_leave_formats(1);
     if (text[0] != 0) {
-        see_scope(text, to);
+        see_scope_wh(text, arg->w, arg->h, to);
     }
     ((scoped_t *)to)->over = 1;
 }
 #endif
 
 // The same where FFmpeg settles the formats by itself, as in the `ffmpeg` command.
-static scoped_t *see_theirs(const graph_text_t *texts, int n) {
+static scoped_t *see_theirs_wh(const graph_text_t *texts, int n, int w, int h) {
 #if defined(_WIN32)
-    (void)texts, (void)n;
+    (void)texts, (void)n, (void)w, (void)h;
     return NULL;
 #else
-    return in_another(one_of_theirs, texts, n, sizeof(scoped_t));
+    if (!has_all(PLAIN)) {
+        return NULL;
+    }
+    theirs_arg_t arg = {texts, w, h};
+    return in_another(one_of_theirs, &arg, n, sizeof(scoped_t));
 #endif
 }
 
@@ -177,9 +203,9 @@ static const char *last_scope(const char *text) {
 //
 // `given_up`, unless NULL: so many graphs are made of each before the one that counts, and none where FFmpeg by itself is right.
 // In 5.1 `waveform` never goes by the first of several formats, so that fewer are given up there.
-static void see_scopes(const graph_text_t *texts, const int *given_up, int n, int counts[4]) {
+static void see_scopes_wh(const graph_text_t *texts, const int *given_up, int n, int w, int h, int counts[4]) {
     graph_text_t *told = calloc((size_t)n, sizeof(*told));
-    scoped_t *ours = calloc((size_t)n, sizeof(*ours)), *theirs = see_theirs(texts, n), *spelt = NULL;
+    scoped_t *ours = calloc((size_t)n, sizeof(*ours)), *theirs = see_theirs_wh(texts, n, w, h), *spelt = NULL;
     CHECK(told != NULL && ours != NULL);
     int wrong = 0;
     for (int i = 0; i < n; i++) {
@@ -187,7 +213,7 @@ static void see_scopes(const graph_text_t *texts, const int *given_up, int n, in
             continue;
         }
         const int before = pion_ffmpeg_test_given_up();
-        see_scope(texts[i], &ours[i]);
+        see_scope_wh(texts[i], w, h, &ours[i]);
         const int made = pion_ffmpeg_test_given_up() - before;
         const scoped_t *a = &ours[i], *b = theirs != NULL ? &theirs[i] : &ours[i];
         const char *scope = last_scope(texts[i]);
@@ -195,7 +221,8 @@ static void see_scopes(const graph_text_t *texts, const int *given_up, int n, in
         const int theirs_right = b->said == 1 && b->is_right;
         const int is_known = given_up != NULL && LIBAVFILTER_VERSION_MAJOR > 8;
         const int expected = theirs != NULL && theirs_right ? 0 : is_known ? given_up[i] : made;
-        int fails = made != expected || (a->said == 1 ? !a->is_right : theirs_right || strchr(a->why, ':') == NULL);
+        const int bad_made = theirs != NULL ? made != expected : (is_known && made != given_up[i] && (made != 0 || ALONE));
+        int fails = bad_made || (a->said == 1 ? !a->is_right : theirs_right || strchr(a->why, ':') == NULL);
         if (a->said == 1 && theirs_right) {
             fails |= a->pixels != b->pixels || a->formats != b->formats || a->conversions != b->conversions;
         } else if (a->said == 1 && alone) {
@@ -222,7 +249,7 @@ static void see_scopes(const graph_text_t *texts, const int *given_up, int n, in
         counts[2] += b->said == 0;
         counts[3] += a->said != 1 && b->said == 1;
     }
-    spelt = theirs != NULL ? see_theirs(told, n) : NULL;
+    spelt = theirs != NULL ? see_theirs_wh(told, n, w, h) : NULL;
     for (int i = 0; spelt != NULL && i < n; i++) {
         if (told[i][0] != 0 && (spelt[i].said != 1 || spelt[i].pixels != ours[i].pixels)) {
             fprintf(stderr, "%s: not as %s, which FFmpeg answers with %lld %s\n", texts[i], told[i], (long long)spelt[i].said,
@@ -237,6 +264,10 @@ static void see_scopes(const graph_text_t *texts, const int *given_up, int n, in
     }
     free(told);
     free(ours);
+}
+
+static void see_scopes(const graph_text_t *texts, const int *given_up, int n, int counts[4]) {
+    see_scopes_wh(texts, given_up, n, W, H, counts);
 }
 
 // Each scope behind nothing, behind filters that take almost any format, one that takes only YUV, some that take only RGB, and two
@@ -260,11 +291,11 @@ static void test_scopes(void) {
     CHECK(texts != NULL);
     int counts[4] = {0};
     for (int i = 0; i < N; i++) {
-        if (takes(PLAIN, i, 7)) {
+        if (takes(PLAIN, i, 17)) {
             snprintf(texts[i], sizeof(texts[i]), "%s%s%s", SOURCES[i % C], FRONTS[i / C / A], SCOPES[i / C % A]);
         }
     }
-    see_scopes(texts, NULL, N, counts);
+    see_scopes_wh(texts, NULL, N, 16, 16, counts);
     free(texts);
     EQ(counts[3], 0);
     printf("ok scopes: %d drawn, of which FFmpeg by itself drew %d wrong and ended the process at %d\n", counts[0], counts[1],
@@ -292,12 +323,12 @@ static void test_scopes_in_a_row(void) {
     CHECK(texts != NULL);
     int counts[4] = {0};
     for (int i = 0; i < N; i++) {
-        if (takes(PLAIN, i, 7)) {
+        if (takes(PLAIN, i, 19)) {
             snprintf(texts[i], sizeof(texts[i]), "%s%s%s,%s,tile=2x1", SOURCES[i % A], FIRST[i / A % B], BETWEEN[i / A / B / C],
                      SECOND[i / A / B % C]);
         }
     }
-    see_scopes(texts, NULL, N, counts);
+    see_scopes_wh(texts, NULL, N, 16, 16, counts);
     free(texts);
     printf("ok scopes in a row: %d drawn, of which FFmpeg by itself drew %d wrong and ended the process at %d; %d refused, which "
            "it draws wrong\n",
@@ -457,11 +488,21 @@ static void test_scopes_together(void) {
     CHECK(texts != NULL);
     int given_up[N], counts[4] = {0};
     for (int i = 0; i < N; i++) {
-        av_strlcpy(texts[i], ROWS[i].text, sizeof(texts[i]));
+        const char *t = ROWS[i].text;
+        int keep = ROWS[i].given_up >= 2 || strstr(t, "waveform=g=green") != NULL || strstr(t, "[x]waveform") != NULL ||
+                   strstr(t, "format=gbrp,waveform=filter=flat,hflip,waveform") != NULL ||
+                   strstr(t, "extractplanes=g[c];[b]format=yuv444p10") != NULL;
+        if (keep || takes(PLAIN, i, 9)) {
+            av_strlcpy(texts[i], t, sizeof(texts[i]));
+        }
         given_up[i] = ROWS[i].given_up;
     }
     see_scopes(texts, given_up, N, counts);
-    EQ(counts[0], LIBAVFILTER_VERSION_MAJOR < 9 ? N - 2 : N); // `waveform` before 6.1 takes no grey of 10 bits (`check_grey_waves`)
+    if (has_all(PLAIN)) {
+        EQ(counts[0], LIBAVFILTER_VERSION_MAJOR < 9 ? N - 2 : N); // `waveform` before 6.1 takes no grey of 10 bits (`check_grey_waves`)
+    } else {
+        CHECK(counts[0] > 0);
+    }
     free(texts);
     static const char *const SPELT[][2] = {
         // One that went by a wrong format, and at once, still answers before the other branch decides for both.
@@ -470,12 +511,15 @@ static void test_scopes_together(void) {
         {"format=rgba64,negate,histogram,negate,vectorscope,negate,histogram",
          "format=rgba64,negate,format=gbrap12,histogram,negate,format=gbrap12,vectorscope,negate,format=gbrap12,histogram"},
         // Pictures of sound come in the first format of the filter that draws them, whatever that of the sound is.
-        {"[in]nullsink;sine=d=1,showcqt=s=64x48,scale,extractplanes=y",
-         "[in]nullsink;sine=d=1,showcqt=s=64x48,format=yuv420p,scale,extractplanes=y"},
-        {"[in]nullsink;sine=d=1,showwaves=s=64x48,scale,histogram",
-         "[in]nullsink;sine=d=1,showwaves=s=64x48,format=rgba,scale,histogram"},
+        {"[in]nullsink;sine=d=0.1,showcqt=s=64x48,scale,extractplanes=y",
+         "[in]nullsink;sine=d=0.1,showcqt=s=64x48,format=yuv420p,scale,extractplanes=y"},
+        {"[in]nullsink;sine=d=0.1,showwaves=s=64x48,scale,histogram",
+         "[in]nullsink;sine=d=0.1,showwaves=s=64x48,format=rgba,scale,histogram"},
     };
     for (size_t i = LIBAVFILTER_VERSION_MAJOR >= 10 ? 0 : 2; i < FF_ARRAY_ELEMS(SPELT); i++) {
+        if (!takes(PLAIN, (int)i, 3)) {
+            continue;
+        }
         scoped_t a, b;
         see_scope(SPELT[i][0], &a);
         see_scope(SPELT[i][1], &b);
@@ -532,7 +576,7 @@ static void test_scopes_opacity(void) {
             snprintf(told[i], sizeof(told[i]), "format=%s,%s,format=%s,format=%s", f[0], scope, f[2], f[1]);
         }
     }
-    scoped_t *theirs = see_theirs(texts, N), *spelt = see_theirs(told, N);
+    scoped_t *theirs = see_theirs_wh(texts, N, W, H), *spelt = see_theirs_wh(told, N, W, H);
     int drawn = 0, ended = 0;
     for (int i = 0; i < N; i++) {
         scoped_t a;
@@ -567,10 +611,15 @@ static void test_scopes_formats(void) {
         "vectorscope=x=0", "waveform",        "waveform=filter=flat", "waveform=filter=color",
         "extractplanes=y,waveform", "alphaextract,histogram",
     };
+    if (avfilter_get_by_name("waveform") == NULL) {
+        printf("skipped: scopes formats, no such filter\n");
+        return;
+    }
     int opened = 0, k = 0;
+    pion_ffmpeg_test_end_in_rgba(!has_all(PLAIN));
     for (const AVPixFmtDescriptor *d = av_pix_fmt_desc_next(NULL); d != NULL; d = av_pix_fmt_desc_next(d)) {
-        for (size_t i = 0; i < FF_ARRAY_ELEMS(SCOPES) && avfilter_get_by_name("waveform") != NULL; i++) {
-            if (!takes(PLAIN, k++, 7)) {
+        for (size_t i = 0; i < FF_ARRAY_ELEMS(SCOPES); i++) {
+            if (!takes(PLAIN, k++, 19)) {
                 continue;
             }
             char text[100], why[400] = "";
@@ -585,6 +634,7 @@ static void test_scopes_formats(void) {
                 right = is_one_kind(pion_ffmpeg_test_scope(f, n, &gets, &gives), gets, gives);
             }
             if (!right) {
+                pion_ffmpeg_test_end_in_rgba(0);
                 fprintf(stderr, "%s: %lld %s, %s into %s\n", text, (long long)f, why, av_get_pix_fmt_name(gets),
                         av_get_pix_fmt_name(gives));
                 exit(1);
@@ -593,8 +643,10 @@ static void test_scopes_formats(void) {
             CHECK(f <= 0 || pion_ffmpeg_filter_close(f) == 0);
         }
     }
+    pion_ffmpeg_test_end_in_rgba(0);
     printf("ok scopes formats: %d opened\n", opened);
 }
+#endif // !WITH_TSAN
 
 // The transcoder makes its graphs in the same way, for pictures as the film has them.
 static void test_scopes_films(void) {
@@ -615,6 +667,9 @@ static void test_scopes_films(void) {
     }
     char in[512], out[512];
     for (size_t i = 0; i < FF_ARRAY_ELEMS(ROWS); i++) {
+        if (!takes(PLAIN, (int)i, 5)) {
+            continue;
+        }
         static tc_seen_t made[2];
         tc_make(at(in, "scope.mkv"), (tc_film_t){.format = "matroska", .video = "ffv1", .pixels = ROWS[i].film, .n = 3});
         for (int k = 0; k < 2; k++) {

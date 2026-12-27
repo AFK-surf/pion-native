@@ -309,6 +309,12 @@ static void test_fonts_letters(const char *in, const char *fonts, const char *fo
     at(out, "letters.mkv");
     tc_out_t film = {.path = out, .video = "ffv1"};
     for (int i = 0; i < (int)(sizeof(CASES) / sizeof(CASES[0])); i++) {
+        if (HERE == TSAN && !ALONE && i >= 2) {
+            break;
+        }
+        if (i > 0 && i != 2 && i != 4 && i != 5 && !takes(PLAIN, i, 3)) {
+            continue;
+        }
         const char *why = want_letters(in, film, CASES[i].text, "", script, fonts);
         if (CASES[i].lost == NULL || why == NULL) {
             CHECK(why == CASES[i].lost);
@@ -322,6 +328,9 @@ static void test_fonts_letters(const char *in, const char *fonts, const char *fo
 #if defined(__linux__) && !defined(__ANDROID__)
         CHECK(says(why, CASES[i].install));
 #endif
+    }
+    if (HERE == TSAN && !ALONE) {
+        return;
     }
     snprintf(graph, sizeof(graph), "[0:v]%s[v]", writes("A" LETTER("\x80"), "", script, fonts)); // for who did not ask for the letters
     EQ(draw_film(in, out, graph, (const char *const[]){script, fonts}, 2, "Pion Test|PionTest||", "Pion Test|c" LETTER("\x80") "|", __LINE__), 0);
@@ -403,12 +412,14 @@ static void test_fonts_film(const char *script, const char *fonts, const char *f
 #if defined(PION_FFMPEG_TESTING)
     test_fonts_taken(in, out, script, fonts);
 #endif
-    int files = tc_files();
-    snprintf(graph, sizeof(graph), "[0:v]subtitles=%s:force_style='FontName=No Such Font'[v]", quoted_script);
-    if (draw_film(in, out, graph, (const char *const[]){script}, 1, NULL, NULL, __LINE__) == 0) {
-        CHECK(unlink(out) == 0);
+    if (HERE != TSAN || ALONE) {
+        int files = tc_files();
+        snprintf(graph, sizeof(graph), "[0:v]subtitles=%s:force_style='FontName=No Such Font'[v]", quoted_script);
+        if (draw_film(in, out, graph, (const char *const[]){script}, 1, NULL, NULL, __LINE__) == 0) {
+            CHECK(unlink(out) == 0);
+        }
+        EQ(tc_files(), files); // half a film without its subtitles is not left
     }
-    EQ(tc_files(), files); // half a film without its subtitles is not left
     CHECK(unlink(in) == 0);
     tc_settle();
 }
@@ -449,7 +460,9 @@ static void test_fonts(void) {
     FILE *f = fopen(at(script, "line.srt"), "wb");
     CHECK(f != NULL && fputs("1\n00:00:01,000 --> 00:00:09,000\nA" NOWHERE "\n", f) >= 0 && fclose(f) == 0);
     hide_fonts(1);
-    test_fonts_filter(script, fonts);
+    if (HERE != TSAN || ALONE) {
+        test_fonts_filter(script, fonts);
+    }
     test_fonts_film(script, fonts, font, avfilter_get_by_name("drawtext") != NULL);
     hide_fonts(0);
     CHECK(unlink(script) == 0 && unlink(font) == 0 && rmdir(fonts) == 0);

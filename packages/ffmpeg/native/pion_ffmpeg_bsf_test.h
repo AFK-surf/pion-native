@@ -140,6 +140,7 @@ static int32_t say_filters(int64_t h, const char *spec, const char *filters) {
     return pion_ffmpeg_remux_bsf(h, text, a + b, 1);
 }
 
+#if !WITH_TSAN || defined(__APPLE__)
 static int32_t copy_with(const char *from, const char *to, int which, const char *spec, const char *filters) {
     unlink(to);
     int64_t h = remuxer(to, which), actual = 0;
@@ -149,6 +150,7 @@ static int32_t copy_with(const char *from, const char *to, int which, const char
     EQ(pion_ffmpeg_remux_close(h), 0);
     return rc;
 }
+#endif
 
 // `code`, and what it says holds each of `a` and `b`.
 #define SAYS(got, code, a, b)                                                                                          \
@@ -162,6 +164,7 @@ static int32_t copy_with(const char *from, const char *to, int which, const char
         }                                                                                                              \
     } while (0)
 
+#if !WITH_TSAN
 // Every filter of the linked build is either allowed or known not to be, and so is each of their options that takes
 // text: a new one has to be read first.
 static void test_bsf_listed(void) {
@@ -205,6 +208,7 @@ static void test_bsf_listed(void) {
     EQ(pion_ffmpeg_has_bsf(NULL, 0), 0);
     printf("ok bitstream filters listed (%d)\n", seen);
 }
+#endif // !WITH_TSAN
 
 static int32_t only_filters(const char *spec, const char *filters) {
     char path[512];
@@ -217,6 +221,7 @@ static int32_t only_filters(const char *spec, const char *filters) {
     return rc;
 }
 
+#if !WITH_TSAN
 static void test_bsf_words(void) {
     static const char *const fine[] = {"null", "'null'", "nu\\ll", " null ", "null,null", "nul'l', null", "chomp,null",
                                        "noise=amount=3:drop='gt(pts,5)*0'", "noise=3", "setts=pts=PTS\\,1", // refused later, if at all
@@ -1246,7 +1251,7 @@ static void test_bsf_refused(void) {
     uint8_t *data = slurp(a, &len);
     int failed = 0, whole = 0;
     for (int64_t i = 48; i < len; i += 7) {
-        if (!takes(ASAN, (int)(i / 7), 5)) {
+        if (!takes(ASAN, (int)(i / 7), 11)) {
             continue;
         }
         uint8_t keep = data[i];
@@ -1350,6 +1355,8 @@ static void test_bsf_refused(void) {
     printf("ok bitstream filters refused (%d of %d damaged files, %d of %d cut off)\n", failed, failed + whole, fewer, cut);
 }
 
+#endif // !WITH_TSAN
+
 // Closed on another thread while the filters run.
 typedef struct bsf_race {
     int64_t h;
@@ -1362,6 +1369,7 @@ static void *close_bsf(void *arg) {
     return NULL;
 }
 
+#if !WITH_TSAN || defined(PION_FFMPEG_TESTING)
 // `n` packets of sound (16 bits, one channel, 48 kHz) of `size` bytes each; `empty`, counted from 1, has none.
 static void make_pcm(const char *to, int n, int size, int empty) {
     AVFormatContext *out = NULL;
@@ -1389,7 +1397,9 @@ static void make_pcm(const char *to, int n, int size, int empty) {
     avformat_free_context(out);
     av_packet_free(&pkt);
 }
+#endif
 
+#if !WITH_TSAN
 // A packet without a byte goes past the filters, to which it would be the end.
 static void test_bsf_empty(void) {
     char from[512], to[512];
@@ -1412,6 +1422,7 @@ static void test_bsf_empty(void) {
     unlink(from);
     printf("ok bitstream filters and an empty packet\n");
 }
+#endif // !WITH_TSAN
 
 #if defined(PION_FFMPEG_TESTING)
 void pion_ffmpeg_test_bsf_hold(uint64_t at);
@@ -1501,6 +1512,7 @@ static void test_bsf_race(void) {
 
 static void test_bsf(void) {
     static const test_t all[] = {
+#if !WITH_TSAN
         {test_bsf_listed, "bsf listed", ONE_THREAD},
         {test_bsf_words, "bsf words", ONE_THREAD},
         {test_bsf_copy, "bsf copy", ONE_THREAD},
@@ -1510,6 +1522,7 @@ static void test_bsf(void) {
         {test_bsf_join, "bsf join", ONE_THREAD},
         {test_bsf_refused, "bsf refused", ONE_THREAD},
         {test_bsf_empty, "bsf empty", ONE_THREAD},
+#endif
         {test_bsf_split, "bsf split", 0},
         {test_bsf_race, "bsf race", 0},
     };

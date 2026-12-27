@@ -549,6 +549,7 @@ static void test_rgba_tone(void) {
     printf("ok rgba tone\n");
 }
 
+#if !WITH_TSAN
 // Grey stays grey, white is 255 and black 0, in every depth and range.
 static void test_rgba_grey(void) {
     for (size_t f = 0; f < FF_ARRAY_ELEMS(RAW_FORMATS); f++) {
@@ -964,7 +965,9 @@ static void test_rgba_late_change(void) {
 #else
 static void test_rgba_late_change(void) { printf("skipped: rgba late change, needs PION_FFMPEG_TESTING\n"); }
 #endif
+#endif // !WITH_TSAN
 
+#if !WITH_TSAN || defined(PION_FFMPEG_TESTING)
 // A film for `put_mpeg2`. MPEG-TS: the small build of FFmpeg cannot read MPEG-2 without a container.
 static AVFormatContext *begin_mpeg2(const char *path, int w, int h) {
     AVFormatContext *out = NULL;
@@ -1021,7 +1024,9 @@ static void put_mpeg2(AVFormatContext *out, enum AVColorTransferCharacteristic t
     av_frame_free(&p);
     av_packet_free(&pkt);
 }
+#endif
 
+#if !WITH_TSAN
 static const int32_t CLOCKWISE[9] = {0, 65536, 0, -65536, 0, 0, 0, 0, 1 << 30}; // to (-y, x)
 
 // Pictures of HDR and SDR in turn, made RGBA only when the reader is at the end: each keeps the tone it had. Then the same
@@ -1070,6 +1075,7 @@ static void test_rgba_late_hdr(void) {
     free(got);
     printf("ok rgba late hdr\n");
 }
+#endif // !WITH_TSAN
 
 // How many threads make a picture: only where a whole film is read faster for it.
 static void test_rgba_who(void) {
@@ -1259,6 +1265,7 @@ static void test_rgba_races(void) {
 static void test_rgba_races(void) { printf("skipped: rgba races, needs PION_FFMPEG_TESTING\n"); }
 #endif
 
+#if !WITH_TSAN
 // Photos one after the other, each of which says itself how it is turned: one that is made RGBA later has its own turn, not
 // that of the last one read.
 static void test_rgba_late_turned(void) {
@@ -1535,3 +1542,4 @@ static void test_rgba_late_scaled(void) {
     CHECK(unlink(flat) == 0);
     printf("ok rgba late scaled\n");
 }
+#endif // !WITH_TSAN

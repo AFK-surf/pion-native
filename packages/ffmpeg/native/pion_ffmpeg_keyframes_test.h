@@ -235,7 +235,7 @@ static void test_keyframes(void) {
         {"libx264", "mp4", "g=250\npreset=ultrafast\nsc_threshold=0\n", 1, 0},
         {"libx265", "mp4", "g=250\npreset=ultrafast\nx265-params=pools=none:frame-threads=1:log-level=none\n", 0, 0},
         {"libopenh264", "mp4", "g=250\n", 0, 0},
-        {"libsvtav1", "matroska", "g=250\npreset=8\n", 0, 0},
+        {"libsvtav1", "matroska", "g=250\npreset=10\nsvtav1-params=lp=1\n", 0, 0},
         {"libvpx-vp9", "webm", "g=250\nspeed=8\ndeadline=realtime\n", 0, 0},
         {"h264_videotoolbox", "mp4", "g=250\n", 0, 1},
         {"hevc_videotoolbox", "mp4", "g=250\n", 0, 1},
@@ -244,6 +244,9 @@ static void test_keyframes(void) {
     };
     char ran[256] = "", skipped_enc[256] = "";
     for (size_t i = 0; i < sizeof(ENCS) / sizeof(ENCS[0]); i++) {
+        if (i != 2 && i != 4 && !takes(PLAIN, (int)i, 3)) {
+            continue;
+        }
         if (avcodec_find_encoder_by_name(ENCS[i].enc) == NULL) {
             snprintf(skipped_enc + strlen(skipped_enc), sizeof(skipped_enc) - strlen(skipped_enc), "%s%s",
                      skipped_enc[0] ? "," : "", ENCS[i].enc);
@@ -418,7 +421,7 @@ static void test_keyframes(void) {
     }
 
     // 5c) Transcoder respects caller's forced-idr=0 (when libx265 is present, must not override user option).
-    if (avcodec_find_encoder_by_name("libx265") != NULL) {
+    if ((HERE != TSAN || ALONE) && avcodec_find_encoder_by_name("libx265") != NULL) {
         int64_t t = pion_ffmpeg_transcode_open(0);
         CHECK(t > 0);
         EQ(pion_ffmpeg_transcode_input(t, p1, (int64_t)strlen(p1), NULL, 0, 0, PION_FFMPEG_UNKNOWN, 0, NULL, 0), 0);

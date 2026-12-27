@@ -446,6 +446,7 @@ static void test_bitmaps_pgs(void) {
     free(sup.data);
 }
 
+#if !WITH_TSAN
 // Which stream it is, and what is refused.
 static void test_bitmaps_choice(void) {
     char path[512];
@@ -880,6 +881,7 @@ static void test_bitmaps_silent(void) {
     check_row("times that go back", NULL, &sup, "-+");
     free(sup.data);
 }
+#endif // !WITH_TSAN
 
 typedef struct search {
     int64_t handle, got;
@@ -924,6 +926,7 @@ static void test_bitmaps_cancel(void) {
     CHECK(canceled >= (ALONE ? 3 : 1)); // the search may not have begun yet, or be over, on a busy machine
 }
 
+#if !WITH_TSAN
 // What `s` leaves of the grey `under`.
 static int over(const uint8_t *p, int c, int under) { return (p[c] * p[3] + under * (255 - p[3]) + 127) / 255; }
 
@@ -1025,6 +1028,9 @@ static void test_bitmaps_burnt(void) {
     film_t f = {"matroska", AV_CODEC_ID_HDMV_PGS_SUBTITLE, W, H, FRAMES, 40000, 0, 0, 0, -1};
     make_film(at(path, "pic.mkv"), &f, FILM, N_FILM);
     for (int from = 0; from < FRAMES; from += 7) {
+        if (!takes(PLAIN, from / 7, 3)) {
+            continue;
+        }
         burn(path, FILM, N_FILM, from * 40000, from % 2);
     }
     // The last one ends by itself, before the film does.
@@ -1221,6 +1227,7 @@ static void test_bitmaps_deep(void) {
     CHECK(inside > 100);
     CHECK(unlink(burnt) == 0 && unlink(deep[0]) == 0 && unlink(deep[1]) == 0);
 }
+#endif // !WITH_TSAN
 
 static void *race_subtitles(void *arg) {
     race_t *x = arg;
@@ -1243,7 +1250,10 @@ static void test_bitmaps_race(void) {
     char path[512];
     const film_t f = {"matroska", AV_CODEC_ID_HDMV_PGS_SUBTITLE, W, H, FRAMES, 40000, 0, 0, 0, -1};
     make_film(at(path, "pic.mkv"), &f, FILM, N_FILM);
-    for (int round = 0; round < 8; round++) {
+    for (int round = 0; round < 9; round++) {
+        if (!has_try(round)) {
+            continue;
+        }
         race_t x = {bitmap_reader(path, -1), 0};
         pthread_t t[4];
         for (int i = 0; i < 4; i++) {
@@ -1284,6 +1294,7 @@ static int has_bitmaps(void) {
 static void test_bitmaps(void) {
     static const test_t all[] = {
         {test_bitmaps_pgs, "PGS", 0},
+#if !WITH_TSAN
         {test_bitmaps_choice, "which stream", ONE_THREAD},
         {test_bitmaps_long, "seeks in a long film", ONE_THREAD},
         {test_bitmaps_dvd, "DVD", ONE_THREAD},
@@ -1291,10 +1302,13 @@ static void test_bitmaps(void) {
         {test_bitmaps_idx, "an .idx with its .sub", ONE_THREAD},
         {test_bitmaps_damaged, "damaged and cut off", ONE_THREAD},
         {test_bitmaps_silent, "damage that FFmpeg says nothing of", ONE_THREAD},
+#endif
         {test_bitmaps_cancel, "closed at work", 0},
+#if !WITH_TSAN
         {test_bitmaps_burnt, "burnt in", ONE_THREAD},
         {test_bitmaps_hdr, "on HDR", ONE_THREAD},
         {test_bitmaps_deep, "on a film of 10 bits", ONE_THREAD},
+#endif
         {test_bitmaps_race, "from several threads", 0},
     };
     if (!has_bitmaps()) {

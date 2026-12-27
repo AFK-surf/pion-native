@@ -648,6 +648,11 @@ class Job {
     for (const f of this.files) f.file?.enablePrefetch?.();
   }
 
+  /** For whoever keeps a job that has nothing to do for now: it forgets what it read of its files. */
+  rest() {
+    for (const f of this.files) f.file?.rest?.();
+  }
+
   settleInputs() {
     for (const f of this.files) {
       const p = f.file?.settle?.();

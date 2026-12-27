@@ -66,13 +66,16 @@ export class Preview {
   }
 
   /**
-   * Lets go of what makes the next picture come sooner, unless one is being made: the browser's decoder and the pictures
-   * that it gave ahead, which can be a hundred megabytes. The last picture stays, for other colours of it.
+   * Lets go of what makes the next picture come sooner, unless one is being made: the browser's decoder, the pictures that
+   * it gave ahead, which can be a hundred megabytes, and what was read of the film. The last picture stays, for other
+   * colours of it.
    */
   rest() {
     if (this.asked > 0 || this.job === null) return;
     clearTimeout(this.resting);
     this.resetCursor();
+    this.job.rest();
+    this.colours?.rest();
     this.dec?.close();
     this.reader?.close();
     this.dec = this.reader = null;

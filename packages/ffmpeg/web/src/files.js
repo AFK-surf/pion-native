@@ -7,6 +7,8 @@ const EINVAL = 28;
 const BLOCK = 1 << 20;
 const SEQ_BLOCK = 16 * BLOCK;
 const WRITE_BUF = 4 * BLOCK;
+// The memory of a block goes back at once. One that is only forgotten stays until the worker next sweeps.
+const letGo = (bytes) => bytes?.buffer.transfer?.(0);
 
 /** What an export may take up in memory when the browser can keep it nowhere else. */
 export const MEMORY_LIMIT = 1 << 30;
@@ -44,16 +46,34 @@ class BlobFile {
     return null;
   }
 
+  /** Forgets what was read, up to 48 MiB, where nothing more is for now: what is asked for next is read again. */
+  rest() {
+    this.resetSeq();
+    this.clearBlocks();
+  }
+
+  clearBlocks() {
+    for (const bytes of this.blocks.values()) letGo(bytes);
+    this.blocks.clear();
+  }
+
   resetSeq() {
+    letGo(this.seqBuf);
+    letGo(this.prevSeqBuf);
     this.seqStart = -1;
     this.seqBuf = null;
     this.prevSeqStart = -1;
     this.prevSeqBuf = null;
+    this.dropPrefetch();
+    this.seqRun = 0;
+  }
+
+  dropPrefetch() {
+    letGo(this.prefBuf);
     this.prefStart = -1;
     this.prefBuf = null;
     this.prefPending = -1;
     this.prefPromise = null;
-    this.seqRun = 0;
   }
 
   prefetch(start) {
@@ -66,6 +86,8 @@ class BlobFile {
         this.prefBuf = new Uint8Array(buf);
         this.prefPending = -1;
         this.prefPromise = null;
+      } else {
+        buf.transfer?.(0); // it comes too late
       }
     }, () => {
       if (this.prefPending === start) {
@@ -77,13 +99,11 @@ class BlobFile {
   }
 
   enterSeq(at) {
-    this.blocks.clear();
+    this.rest();
     const base = Math.floor(at / BLOCK) * BLOCK;
     const end = Math.min(this.size, base + SEQ_BLOCK);
     this.seqStart = base;
     this.seqBuf = new Uint8Array(this.reader.readAsArrayBuffer(this.blob.slice(base, end)));
-    this.prevSeqStart = -1;
-    this.prevSeqBuf = null;
     this.lastAt = at;
     this.prefetch(base + this.seqBuf.length);
   }
@@ -98,18 +118,17 @@ class BlobFile {
     }
     const seqEnd = this.seqStart + this.seqBuf.length;
     if (at >= seqEnd && at < seqEnd + SEQ_BLOCK) {
+      letGo(this.prevSeqBuf);
       this.prevSeqStart = this.seqStart;
       this.prevSeqBuf = this.seqBuf;
+      this.seqBuf = null; // the next one may fail to be read
       if (this.prefBuf !== null && at >= this.prefStart && at < this.prefStart + this.prefBuf.length) {
         this.seqStart = this.prefStart;
         this.seqBuf = this.prefBuf;
         this.prefStart = -1;
         this.prefBuf = null;
       } else {
-        this.prefPending = -1;
-        this.prefPromise = null;
-        this.prefStart = -1;
-        this.prefBuf = null;
+        this.dropPrefetch();
         const base = Math.floor(at / BLOCK) * BLOCK;
         const end = Math.min(this.size, base + SEQ_BLOCK);
         this.seqStart = base;
@@ -127,7 +146,11 @@ class BlobFile {
     let data = this.blocks.get(i);
     if (data === undefined) {
       data = new Uint8Array(this.reader.readAsArrayBuffer(this.blob.slice(i * BLOCK, (i + 1) * BLOCK)));
-      if (this.blocks.size >= 8) this.blocks.delete(this.blocks.keys().next().value);
+      if (this.blocks.size >= 8) {
+        const [oldest, bytes] = this.blocks.entries().next().value;
+        this.blocks.delete(oldest);
+        letGo(bytes);
+      }
     } else {
       this.blocks.delete(i);
     }
@@ -229,7 +252,7 @@ export function mountFiles(FS) {
         path: `/media/${name}`,
         file,
         remove: () => {
-          file.resetSeq?.();
+          file.rest?.();
           FS.destroyNode(n);
         },
         /** What the browser said when a read or write of it failed, which FFmpeg only knows as an I/O error. */

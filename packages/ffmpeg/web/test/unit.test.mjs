@@ -12,7 +12,7 @@ import { bridgeEncoderFor, bridgeRangeMatches, Decoder, decoderFor, encoderFor, 
 import { isHevcBridgeWorthwhile, planCopy, probeBridgeFullRange, soundStays } from '../src/copy.js';
 import { cellsOf, coverContains, coverGrid, coverRect, coverStrength, heldBy } from '../src/cover.js';
 import { encodeWavInt16, interleaveInt16, isIdenticalChannels, makeSilentWavBlob, makeWavHeader, planChunks, prependReverseWarmup, RNNOISE_FRAME, WARMUP_FRAMES } from '../src/denoise.js';
-import { sweepPrivate } from '../src/files.js';
+import { inputFile, sweepPrivate } from '../src/files.js';
 import { dirtyIntervalsOf, patchExport, planPatch } from '../src/patch.js';
 import { COPY, CUT, FfmpegError, Reader, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
@@ -25,6 +25,7 @@ import { boxAround, easePopEnter, isMoving, motionAt, motionDurs, poseAt, restOf
 import { biquadCoeffs, LOUDNESS_RATE, LoudnessMeter } from '../src/loudness.js';
 import { Pace } from '../src/pace.js';
 import { Playback } from '../src/playback.js';
+import { Preview } from '../src/preview.js';
 import { samplesOf, Thinner } from '../src/samples.js';
 import { AAC_FRAME_SAMPLES, extractAudioSpecificConfig, resetSoundEncoderCache, snapAudioBitRate, SoundEncoder, warmSoundEncoder } from '../src/sound-encoder.js';
 import { Timeline } from '../src/timeline.js';
@@ -877,6 +878,99 @@ test('pictures come in the order they are shown in, also from a decoder that giv
   } finally {
     for (const name of ['VideoDecoder', 'VideoFrame', 'EncodedVideoChunk']) delete globalThis[name];
   }
+});
+
+const MIB = 1 << 20;
+/**
+ * A film of 80 MiB as the workers read it, each four bytes of which say where they are in it. `held()`: how many MiB of it are in memory,
+ * of all that was ever read. `reads(at)` looks whether the right bytes come. With `gone` set it cannot be read.
+ */
+const numberedFilm = (t) => {
+  const given = [];
+  const size = 80 * MIB;
+  const it = { gone: false, held: () => given.reduce((sum, { byteLength }) => sum + byteLength, 0) / MIB };
+  const bytes = ({ from, to }) => {
+    if (it.gone) throw new Error('gone');
+    const all = new Uint32Array((to - from) / 4);
+    for (let i = 0; i < all.length; i++) all[i] = from / 4 + i;
+    given.push(all.buffer);
+    return all.buffer;
+  };
+  const { FileReaderSync: was } = globalThis;
+  t.after(() => { globalThis.FileReaderSync = was; });
+  globalThis.FileReaderSync = class { readAsArrayBuffer = bytes; };
+  const slice = (from, to) => {
+    const part = { from, to: Math.min(to, size) };
+    return { ...part, arrayBuffer: () => new Promise((done) => { setImmediate(() => done(bytes(part))); }) };
+  };
+  const film = inputFile({ size, slice, arrayBuffer() {} });
+  const piece = new Uint8Array(32 << 10);
+  const reads = (at) => {
+    assert.equal(film.read(piece, 0, piece.length, at), piece.length);
+    const all = new Uint32Array(piece.buffer);
+    assert.ok(all[0] === at / 4 && all.at(-1) === (at + piece.length) / 4 - 1, `what was read at ${at}`);
+  };
+  const readsOn = (from, to, then = () => {}) => { for (let at = from; at < to; at += piece.length) { reads(at); then(at); } };
+  return Object.assign(it, { film, reads, readsOn });
+};
+
+test('of a film no more stays in memory than what is being read, and nothing once nobody asks for more', async (t) => {
+  const { film, held, reads, readsOn } = numberedFilm(t);
+  // Now here, now there, as for the sound and the pictures of a film that keeps them apart.
+  for (let i = 0; i < 40; i++) {
+    reads(i * MIB);
+    reads((79 - i) * MIB);
+    assert.ok(held() <= 8, `${held()} MiB of blocks read one by one`);
+  }
+  // From one end to the other, with a look back into the block before.
+  readsOn(0, 70 * MIB, (at) => {
+    if (at > 20 * MIB && at % (5 * MIB) === 0) reads(at - 2 * MIB);
+    assert.ok(held() <= 32, `${held()} MiB at ${at / MIB}`);
+  });
+  assert.ok(held() > 16);
+
+  const preview = Object.assign(new Preview(), { job: { rest: () => film.rest() } });
+  preview.rest();
+  assert.equal(held(), 0);
+  reads(69 * MIB);
+  assert.equal(held(), 1);
+  preview.rest();
+  assert.equal(held(), 0);
+
+  // An export has the next block read meanwhile. That comes in time, or once it was read here, or when nobody wants it any more.
+  film.enablePrefetch();
+  const comes = () => new Promise(setImmediate);
+  for (const [from, to] of [[0, 11], [11, 44], [44, 64]]) {
+    readsOn(from * MIB, to * MIB, (at) => assert.ok(held() <= 48, `${held()} MiB at ${at / MIB} of an export`));
+    await comes();
+  }
+  assert.ok(held() > 32 && held() <= 48);
+  film.rest();
+  assert.equal(held(), 0);
+  readsOn(0, 8 * MIB);
+  assert.equal(held(), 16);
+  film.rest();
+  await comes();
+  assert.equal(held(), 0);
+});
+
+test('a film that cannot be read for a moment gives the right bytes after it, and nothing of it stays', (t) => {
+  const it = numberedFilm(t);
+  const { film, held, reads, readsOn } = it;
+  const fails = (at) => {
+    it.gone = true;
+    assert.throws(() => reads(at), /gone/);
+    it.gone = false;
+  };
+  readsOn(0, 18 * MIB); // up to the end of a large block
+  fails(18 * MIB);
+  readsOn(18 * MIB, 40 * MIB, (at) => assert.ok(held() <= 32, `${held()} MiB at ${at / MIB}`));
+  fails(52 * MIB);
+  film.rest();
+  assert.equal(held(), 0);
+  fails(52 * MIB);
+  reads(52 * MIB);
+  assert.equal(held(), 1);
 });
 
 test('an export into a file that is given up does not write what waits', async () => {

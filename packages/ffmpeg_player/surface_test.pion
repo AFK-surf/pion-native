@@ -242,6 +242,12 @@ fn open_for_surfaces(film : Bytes, as_feed : Bool, sink : FakeAudioOut) -> (Play
   (ok_pl(Player::open_feed(feed, options), "open_feed"), Some(feed))
 }
 
+/// The decoder can hold the last pictures behind a full queue of sound. Then only playback
+/// makes room for the reader to reach them.
+fn ready_to_advance(c : PlayerCore) -> Bool {
+  c.video_eof || c.video_q_enough() || (!c.video_q.is_empty() && c.audio_q_us >= 1000000L)
+}
+
 /// Plays until the film ends or fails, never faster than its pictures are read, and hands each on. Those on the card are the
 /// caller's to close. Also says whether to expect surfaces. After a failure the reader is gone and cannot be asked.
 fn play_through(p : Player, sink : FakeAudioOut, each : (PictureDecodedResult) -> Unit, keep : Bool = false) -> (PlayerState, Bool) {
@@ -258,13 +264,13 @@ fn play_through(p : Player, sink : FakeAudioOut, each : (PictureDecodedResult) -
     if is_new && !began {
       began = true
       on_card = expect_surfaces(p)
-      while !p.core.with_lock(fn(c) { c.video_eof || c.failed is Some(_) || c.video_q_enough() }) && mono_us() < deadline {
+      while !p.core.with_lock(fn(c) { c.failed is Some(_) || ready_to_advance(c) }) && mono_us() < deadline {
         unsafe { pion_ffmpeg_player_sleep_ms(1) }
       }
       ok_pl(p.play(), "play")
     }
     st = p.state()
-    if st.status is Playing && p.core.with_lock(fn(c) { c.video_eof || (keep && on_card && !c.video_q.is_empty()) || c.video_q_enough() }) {
+    if st.status is Playing && p.core.with_lock(fn(c) { ready_to_advance(c) || (keep && on_card && !c.video_q.is_empty()) }) {
       sink.advance_us(5000L)
     } else {
       unsafe { pion_ffmpeg_player_sleep_ms(1) }
@@ -348,9 +354,7 @@ test "surfaces: a program that plays on and closes none is told so, and gets no 
       assert_eq(plains, 0, "\{what}: \{plains} in RGBA beside \{kept.length()} surfaces")
       assert_status(st, PlaybackStatus::Failed, "\{what}: \{kept.length()} kept")
       assert_true(st.error is Some(PlayerError::Media(ffmpeg::FfmpegError::Other(code))) && code == ffmpeg::SURFACES_HELD)
-      // The sound of a feed runs out with the last few pictures, and then no more are shown.
-      let least = if as_feed { SURFACES_MOST - 8 } else { SURFACES_MOST }
-      assert_msg(kept.length() >= least && kept.length() <= SURFACES_MOST, "\{what}: \{kept.length()} kept")
+      assert_eq(kept.length(), SURFACES_MOST, "\{what}: \{kept.length()} kept")
     } else {
       assert_status(st, PlaybackStatus::Ended, what)
       assert_eq((kept.length(), plains), (0, 150), "\{what} without VideoToolbox")
@@ -440,8 +444,7 @@ test "surfaces: a feed whose sound lies behind more pictures than may stay on th
   assert_status(st, PlaybackStatus::Ended, "the end")
   assert_eq(cards + plains, 125, "\{cards} surfaces and \{plains} in RGBA")
   if on_card {
-    // Those that the card had no room for before the sound came. The ones after it could wait for room.
-    assert_msg(plains > 0 && plains < 125 - SURFACES_MOST, "\{plains} in RGBA")
+    assert_eq(plains, 0, "even a picture far before its sound stays on the card")
   } else {
     assert_eq(cards, 0, "surfaces without VideoToolbox")
   }
@@ -454,7 +457,7 @@ test "surfaces: a feed whose sound lies behind more pictures than may stay on th
 }
 
 test "surfaces: a feed of 60 pictures a second keeps each on the card" {
-  // Its sound is read a second ahead, and the 60 pictures of that second are nearly all that the card may keep.
+  // Its sound is read a second ahead. The 60 pictures of that second would overflow the queue.
   let film = film_for_surfaces(180, fps = 60)
   let sink = silent_sink()
   let (p, feed) = open_for_surfaces(film, true, sink)
@@ -478,51 +481,4 @@ test "surfaces: a feed of 60 pictures a second keeps each on the card" {
     let _ = f.close()
   }
   assert_true(wait_workers_zero(2000))
-}
-
-test "surfaces: what is done when the card is full" {
-  let film = film_for_surfaces(25)
-  let what = fn(todo : CardFull) -> String {
-    match todo {
-      Wait => "wait"
-      Convert => "convert"
-      Fail => "fail"
-    }
-  }
-  for as_feed in [false, true] {
-    let sink = silent_sink()
-    let (p, feed) = open_for_surfaces(film, as_feed, sink)
-    // (queued, sound queued in ms, whether it buffers) and what is to be done for a file and for a feed. It stops to buffer at 150 ms.
-    for row in [
-      (0, 900, false, "fail", "fail"),
-      (1, 900, false, "wait", "wait"),
-      (62, 900, false, "wait", "wait"),
-      (62, 90, false, "wait", "convert"),
-      (32, 0, false, "wait", "convert"),
-      (31, 0, false, "wait", "wait"),
-      (62, 140, true, "wait", "convert"),
-      (31, 140, true, "wait", "fail"),
-      (62, 900, true, "wait", "wait"),
-      (31, 900, true, "wait", "wait"),
-    ] {
-      let (queued, sound_ms, buffers, of_file, of_feed) = row
-      let got = p.core.with_lock(fn(c) {
-        let was = (c.audio_q_us, c.buffering, c.audio_eof)
-        c.audio_q_us = sound_ms.to_int64() * 1000L
-        c.buffering = buffers
-        c.audio_eof = false
-        let todo = c.when_card_full(queued, None, 0L)
-        c.audio_q_us = was.0
-        c.buffering = was.1
-        c.audio_eof = was.2
-        todo
-      })
-      assert_eq(what(got), if as_feed { of_feed } else { of_file }, "\{queued} queued, \{sound_ms} ms of sound, buffering: \{buffers}, feed: \{as_feed}")
-    }
-    p.close()
-    if let Some(f) = feed {
-      let _ = f.close()
-    }
-    assert_true(wait_workers_zero(2000))
-  }
 }

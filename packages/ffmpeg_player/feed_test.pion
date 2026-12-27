@@ -1,0 +1,233 @@
+///| A feed has only one reader. With no room for another picture it must still find the sound.
+
+import "ffmpeg"
+
+fn small_queue(film : Bytes, sink : FakeAudioOut, bytes : Int64, high_ms : Int = 150, packet_bytes : Int64 = FEED_PICTURE_BYTES) -> (Player, ffmpeg::Feed) {
+  let all = film.to_imm()
+  let feed = ok_ff(ffmpeg::Feed::new(all.length().to_int64()), "Feed::new")
+  feed_all_bg(feed, all)
+  let options = PlayerOptions::{
+    ..player_options(),
+    hardware: ffmpeg::Hardware::Off,
+    audio_sink: Some(sink),
+    max_video_queue_bytes: bytes,
+    buffer_high_ms: high_ms,
+  }
+  (ok_pl(open_feed_with_budget(feed, options, packet_bytes), "open_feed"), feed)
+}
+
+/// Let a paused player fill both queues. Even the last picture that fits must be there.
+fn when_full(p : Player, pictures : Int) -> Unit {
+  let deadline = mono_us() + 5000000L
+  while true {
+    let (n, bytes, sound, ready) = p.core.with_lock(fn(c) {
+      (c.video_q.length(), c.video_q_bytes, c.audio_q_us, !c.is_seeking() && (c.audio_eof || c.audio_q_us >= 1000000L))
+    })
+    assert_msg(n <= pictures, "\{n} pictures, room for \{pictures}")
+    if ready && n == pictures {
+      assert_eq_i64(bytes, pictures.to_int64() * 32L * 32L * 4L, "space taken by the pictures")
+      return
+    }
+    if mono_us() >= deadline {
+      panic("still waiting for \{pictures} pictures and a second of sound: \{n} pictures, \{sound} us of sound, \{status_name(p.state().status)}")
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(1) }
+  }
+}
+
+test "a feed with room for only a few pictures plays all of them, even where the sound begins late or ends early" {
+  for item in [(4, 4, 0, 4), (1, 5, 0, 2), (7, 7, 4400, 2), (16, 1, 0, 2)] {
+    let (seconds, sound, late, pictures) = item
+    let film = make_encoded_pcm_mkv(seconds, sound, 25)
+    if late > 0 {
+      silence_before(film, late)
+    }
+    // Room for four and part of another, or less than even one: two still fit.
+    let bytes = if pictures == 4 { 4L * 32L * 32L * 4L + 20L } else { 1L }
+    let sink = silent_sink()
+    let (p, feed) = small_queue(film, sink, bytes)
+    when_full(p, pictures)
+    let mut seen = 0
+    let (st, _) = play_through(p, sink, fn(got) {
+      let n = p.core.with_lock(fn(c) { c.video_q.length() })
+      assert_msg(n <= pictures, "\{n} pictures with \{seen} seen")
+      if let Rgba(f) = got {
+        assert_eq_i64(f.pts_us, seen.to_int64() * 40000L, "picture \{seen} of \{seconds} s")
+        seen += 1
+      }
+    })
+    assert_status(st, PlaybackStatus::Ended, "the end of \{seconds} s")
+    assert_eq(seen, seconds * 25, "pictures seen")
+    assert_eq_i64(st.dropped_frames, 0L, "pictures left out")
+    // Every tenth of a second of sound is a different number, starting at one.
+    let records = sink.records()
+    for k in 0..<(sound * 10) {
+      let at = k * 100 + 50
+      let v = sample_at_frame(records, at.to_int64() * 48L).unwrap_or(-1.0)
+      assert_eq((v * 32768.0 / 100.0 + 0.5).to_int(), if at < late { 0 } else { k + 1 }, "sound at \{at} ms of \{seconds} s")
+    }
+    p.close()
+    let _ = feed.close()
+    assert_true(wait_workers_zero(2000))
+  }
+}
+
+test "a feed leaves the pictures that waited for sound behind at every jump" {
+  let sink = silent_sink()
+  let (p, feed) = small_queue(make_encoded_pcm_mkv(8, 8, 25), sink, 1L)
+  when_full(p, 2)
+  for target in [4240000L, 1240000L, 5000000L, 0L] {
+    ok_pl(p.seek(target), "jump")
+    when_full(p, 2)
+    assert_eq_i64(comes_next(p), target, "the first picture after a jump")
+  }
+  p.close()
+  let _ = feed.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "a feed must finish writing the last sound before the clock can leave the sound card" {
+  // Each block is 20 ms. The last one only fits halfway, and the queue is empty while the pump waits.
+  let sink = FakeAudioOut::new(buffer_ms=990, latency_ms=0, virtual_clock=true)
+  let (p, feed) = small_queue(make_encoded_pcm_mkv(1, 1, 25), sink, 1L)
+  let until = mono_us() + 5000000L
+  while true {
+    let clk = ok_str(sink.clock(), "clock")
+    if clk.written_frames == 47520L && p.core.with_lock(fn(c) { c.audio_eof && c.audio_q.is_empty() }) {
+      // A snapshot as the device plays the last of what it has. The pump still holds 480 samples.
+      let dry = AudioClock::{ ..clk, position_frames: clk.written_frames, buffered_frames: 0L }
+      p.core.with_lock(fn(c) {
+        let _ = c.clock_us(Some(dry), dry.at_mono_us, None)
+        assert_msg(!c.audio_drained_to_sys, "switched clocks while the last sound was still being written")
+      })
+      break
+    }
+    if mono_us() >= until {
+      panic("not waiting in the last block, \{clk.written_frames} frames sent")
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(1) }
+  }
+  let (st, _) = play_through(p, sink, fn(_) { () })
+  assert_status(st, PlaybackStatus::Ended, "one second")
+  let clk = ok_str(sink.clock(), "final clock")
+  assert_eq_i64(clk.position_frames, 48000L, "all the samples played")
+  p.close()
+  let _ = feed.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "a feed with one picture and a long sound stops reading ahead and can still play" {
+  // With frame threads that one picture may only come out when the decoder drains.
+  let sink = silent_sink()
+  let (p, feed) = small_queue(make_encoded_pcm_mkv(1, 14, 1), sink, 1L)
+  let deadline = mono_us() + 10000000L
+  while true {
+    let (queued, ready) = p.core.with_lock(fn(c) {
+      (c.audio_q_us, !c.is_seeking() && (c.audio_eof || c.audio_q_us >= 1000000L))
+    })
+    assert_msg(queued <= 10020000L, "read \{queued} us of sound while paused")
+    if ready {
+      break
+    }
+    if mono_us() >= deadline {
+      panic("waiting for one picture with \{queued} us of sound")
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(1) }
+  }
+  ok_pl(p.play(), "play")
+  advance_until_ended(p, sink, 50000L, 16000000L, 60000, "one picture and fourteen seconds of sound")
+  assert_true(p.core.with_lock(fn(c) { c.shown_any }))
+  let last = sample_at_frame(sink.records(), 13950L * 48L).unwrap_or(-1.0)
+  assert_eq((last * 32768.0 / 100.0 + 0.5).to_int(), 140, "last sound")
+  p.close()
+  let _ = feed.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "a feed can leave Buffering when the next picture will not fit or the sound has ended" {
+  for film in [make_av_bytes(1, 25, false), make_encoded_pcm_mkv(3, 1, 25)] {
+    let sink = silent_sink()
+    let (p, feed) = small_queue(film, sink, 1L, 12000)
+    let deadline = mono_us() + 10000000L
+    while !p.core.with_lock(fn(c) { c.video_q_at_cap() && c.audio_eof }) {
+      if mono_us() >= deadline {
+        panic("waiting for the queues to fill")
+      }
+      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+    }
+    ok_pl(p.play(), "play")
+    p.core.with_lock(fn(c) {
+      c.buffering = true
+      assert_eq(c.update_buffering(0L, None, 0L), Some(false), "nothing more fits")
+    })
+    p.close()
+    let _ = feed.close()
+    assert_true(wait_workers_zero(2000))
+  }
+}
+
+test "only the part of a sound past the silence supplied by the player goes to the device" {
+  let line = AudioLine::new(48000)
+  line.reset(11000000L)
+  assert_true(line.place(0L, 48000, true) is Trim(48000))
+  assert_true(line.place(10000000L, 48000, true) is Trim(48000))
+  assert_eq_i64(line.expected_us(), 11000000L, "already played")
+  assert_true(line.place(10990000L, 960, true) is Trim(480))
+  assert_eq_i64(line.expected_us(), 11010000L, "last ten milliseconds")
+  // The same overlap is a real change of clock once the reader has caught up.
+  assert_true(line.step(0L, 960) is Reset(0L))
+}
+
+test "a feed with both picture queues full waits for play without adding silence" {
+  // Two decoded pictures and one packet fill the queues. Either the sound starts now, or the
+  // player has to advance one picture at a time to find it. After ten seconds the reader also
+  // gives silence for the same time. Playing that twice would send the clock back to the start.
+  for late in [0, 1600, 11200] {
+    let seconds = if late > 10000 { 13 } else { 3 }
+    let film = make_encoded_pcm_mkv(seconds, seconds, 25)
+    if late > 0 {
+      silence_before(film, late)
+    }
+    let sink = FakeAudioOut::new(buffer_ms=1000, latency_ms=0, virtual_clock=true)
+    let (p, feed) = small_queue(film, sink, 1L, 12000, 1L)
+    let until = mono_us() + 5000000L
+    while !p.core.with_lock(fn(c) { c.feed_full && !c.is_seeking() }) {
+      if mono_us() >= until {
+        panic("waiting for both queues")
+      }
+      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+    }
+    let start = ok_str(sink.clock(), "clock")
+    p.core.with_lock(fn(c) {
+      let before = c.audio_buffered_us(Some(start))
+      assert_msg(before < 1000000L, "full sink while paused: \{before}")
+      if late > 0 {
+        assert_eq_i64(before, 0L, "no silence queued while paused")
+      }
+      assert_eq(c.buffering_level_us(0L, Some(start)), None, "a picture has to go first")
+      c.buffering = true
+    })
+    let mut seen = 0
+    let (st, _) = play_through(p, sink, fn(got) {
+      if let Rgba(pic) = got {
+        assert_eq_i64(pic.pts_us, seen.to_int64() * 40000L, "picture")
+        seen += 1
+      }
+    })
+    assert_status(st, PlaybackStatus::Ended, "all the pictures and sound")
+    assert_eq(seen, seconds * 25, "pictures seen")
+    // The sink records the first sample of each write. A write may straddle a change of amplitude.
+    let mut end = 0L
+    for r in sink.records() {
+      assert_eq_i64(r.start_frame, end, "continuous sound")
+      let v = (r.first_sample.to_double() * 32768.0 / 100.0 + 0.5).to_int()
+      let want = if end < late.to_int64() * 48L { 0 } else { (end / 4800L).to_int() + 1 }
+      assert_eq(v, want, "sound at sample \{end}, starts at \{late} ms")
+      end += r.frames.to_int64()
+    }
+    assert_eq_i64(end, seconds.to_int64() * 48000L, "whole soundtrack")
+    p.close()
+    let _ = feed.close()
+    assert_true(wait_workers_zero(2000))
+  }
+}

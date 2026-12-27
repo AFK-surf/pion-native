@@ -9822,6 +9822,10 @@ static int indexed_pictures(const reader_t *r, AVStream *st, double **out) {
     if (!sc || sc->stsd_count != 1 || (sc->ctts_count && !sc->tts_data)) {
         return 0;
     }
+    int64_t size = r->fmt->pb != NULL ? avio_size(r->fmt->pb) : -1;
+    if (size < 0) {
+        return 0;
+    }
     double *times = malloc((size_t)n * sizeof(*times));
     if (times == NULL) {
         return PION_FFMPEG_E_NOMEM;
@@ -9831,9 +9835,14 @@ static int indexed_pictures(const reader_t *r, AVStream *st, double **out) {
     int64_t first = AV_NOPTS_VALUE;
     for (int i = 0; i < n; i++) {
         const AVIndexEntry *e = avformat_index_get_entry(st, i);
-        if (!e || e->timestamp == AV_NOPTS_VALUE || e->size <= 0) {
+        if (!e || e->timestamp == AV_NOPTS_VALUE || e->pos < 0 || e->size <= 0) {
             free(times);
             return 0;
+        }
+        // A fast-start MP4 can still have a complete index when the file breaks off.
+        // Stop in decoding order, before sorting by presentation time.
+        if (e->pos > size - e->size) {
+            break;
         }
         int64_t pts = e->timestamp;
         // As in mov_finalize_packet, the index has decoding times. The composition offsets run over

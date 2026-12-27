@@ -318,7 +318,24 @@ export class Reader {
   pictureTimes(index) {
     const { ff } = this;
     const n = ff.check(ff.core._pion_ffmpeg_web_reader_times(this.handle, index, ff.cells));
-    return n ? new Float64Array(ff.take(ff.cells, n * 8).buffer).sort() : null;
+    if (!n) return null;
+    const times = new Float64Array(ff.take(ff.cells, n * 8).buffer);
+    // Usually just the B pictures need to move back past a reference picture.
+    // Bound the work even when the index is in no particular order.
+    let moved = 0;
+    for (let i = 1; i < n; i++) {
+      const us = times[i];
+      if (us >= times[i - 1]) continue;
+      let j = i;
+      while (j && times[j - 1] > us) {
+        times[j] = times[j - 1];
+        j--;
+      }
+      times[j] = us;
+      moved += i - j;
+      if (moved > n) return times.sort();
+    }
+    return times;
   }
 
   /**

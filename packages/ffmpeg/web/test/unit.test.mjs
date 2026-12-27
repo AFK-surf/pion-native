@@ -4559,6 +4559,17 @@ test('dirtyIntervalsOf marks overlays, PiP, transitions, zooms, fades, per-part 
   ]);
 });
 
+test('picture times keep every entry, even far out of order', () => {
+  for (const times of [[-3, 5, 0, 0, 1, 6], [15, 14, 13, 12, 11, 10, 0, 0, -1, -2], []]) {
+    const reader = new Reader({
+      core: { _pion_ffmpeg_web_reader_times: () => times.length },
+      check: (n) => n,
+      take: () => Float64Array.from(times),
+    }, 5n);
+    assert.deepEqual(reader.pictureTimes(0), times.length ? Float64Array.from(times).sort() : null);
+  }
+});
+
 test('a stretch without a picture of its own comes to nothing, and one that begins nobody knows when is not counted', () => {
   const asked = [];
   const reader = new Reader({ core: { _pion_ffmpeg_web_reader_bytes: (...args) => { asked.push(args); return 700n; } } }, 5n);

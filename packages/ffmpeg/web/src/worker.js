@@ -149,7 +149,7 @@ async function probe(ff, blob, signal) {
     if (info.missing?.fromUs === 0) throw new FfmpegError(CUT_SHORT, 'the file breaks off before the first picture or sound');
     if (info.missing?.fromUs) Object.assign(info, { durationUs: info.missing.fromUs, bitRate: 0 }); // the rate was worked out by the length
     // A Blob can go to each worker with the file without copying the table with every request.
-    const times = info.video === null || info.missing ? null : reader.pictureTimes(info.video);
+    const times = info.video === null ? null : reader.pictureTimes(info.video);
     return { info, decodable, config, times: times && new Blob([times]) };
   } finally {
     reader.close();

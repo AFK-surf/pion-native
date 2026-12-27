@@ -408,19 +408,18 @@ static void test_fresh_all_told(int64_t io) {
     pion_aio_group_exit();
   }
 }
-static void test_fresh(int64_t io, int32_t cores) {
+static void test_fresh_of_two(int64_t io) {
+  RUN(test_fresh_talks(io));
+  RUN(test_fresh_lingers());
+  RUN(test_fresh_hears());
+  RUN(test_fresh_bets());
+  RUN(test_fresh_late());
+  RUN(test_fresh_long_one());
+}
+static void test_fresh(int64_t io) {
   RUN(test_fresh_stays(io));
   RUN(test_fresh_awaited(io));
   RUN(test_fresh_all_told(io));
-  if (cores == 2) {
-    RUN(test_fresh_talks(io));
-    RUN(test_fresh_lingers());
-    RUN(test_fresh_hears());
-    RUN(test_fresh_bets());
-    RUN(test_fresh_late());
-    RUN(test_fresh_long_one());
-  } else {
-    RUN(test_fresh_sleeps());
-    RUN(test_fresh_first_there());
-  }
+  if (g_cores > 2) RUN(test_fresh_sleeps());
+  if (g_cores > 2) RUN(test_fresh_first_there());
 }

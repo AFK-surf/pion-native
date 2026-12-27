@@ -15,7 +15,13 @@ static int64_t s_count(int what) {
 /* ---- The other side ----
  * What one sends says whose it is, which one of those, and how long; what follows can be told from that. So whoever reads knows
  * at once when a part is not whole or came between the pieces of another. */
-enum { WHO = 40, NTH = 64, HEAD = 8, PART_MOST = 9 << 20, HUGE_PART = 900 << 10, PERIOD = 65521 };
+enum { WHO = 40, NTH = 64, HEAD = 8, PART_MOST = 9 << 20, PERIOD = 65521 };
+/* Twice as much as a connection holds while nobody reads: 172 KB on Linux, 192 KB on macOS (`s_pair`). */
+#ifdef _WIN32
+enum { HUGE_PART = 900 << 10 };
+#else
+enum { HUGE_PART = 400 << 10 };
+#endif
 static uint8_t g_bytes[2 * PERIOD]; /* anything, twice */
 static const uint8_t *s_bytes(int who, int nth, uint32_t i) { return g_bytes + (i + (uint32_t)who * 4099 + (uint32_t)nth * 257) % PERIOD; } /* so many */
 static uint8_t *s_part(int who, int nth, int32_t len) {
@@ -54,7 +60,7 @@ static void *reads_parts(void *p) {
   uint32_t at = 0, len = HEAD;
   for (;;) {
     int64_t most = o->reads - o->bytes, some = o->moods ? 1 + s_any(&o->moods, s_any(&o->moods, 3) ? ROOM - 1 : 40) : ROOM;
-    if (most <= 0) { nap(1); continue; }
+    if (most <= 0) { usleep(100); continue; }
     int n = get(o->fd, x, (size_t)(some < most ? some : most));
     if (n <= 0) break;
 #ifdef __linux__ /* else what was read may be confirmed 40 ms later, and for so long there is no room again to send into */
@@ -94,7 +100,7 @@ static int64_t s_pair(int64_t io, int64_t l, other_side *o, unsigned moods) {
   /* Most of what goes out has to wait. Not so on the other side: with less room there than one packet of loopback has Linux
    * waits 200 ms before it sends the next. But Windows Server 2022 now and then takes all of `HUGE_PART` there though nobody
    * reads, and then nobody has to wait behind it. */
-#ifdef _WIN32
+#ifndef __linux__
   room = 64 << 10;
 #endif
   c = pair_with(io, l, &o->fd, room);
@@ -458,7 +464,7 @@ static int64_t takes_a_piece(int32_t at, int64_t n) {
 static void test_send_pieces(int64_t io, int64_t l, int kind) {
   enum { N = 4, LEN = 100 };
   for (int half = 0; half <= 2 * N; half++) {
-    for (int who = 1; who <= (kind == PLAIN ? 1 : N); who++) { /* 1, which leads: nobody */
+    for (int who = 1; who <= (kind == PLAIN ? 1 : TIMES(N, 3)); who++) { /* 1, which leads: nobody. 2 leads next, and 3 does not */
       if (who > 1 && half && half != 2 * N && (half < 2 * who - 2 || half > 2 * who)) continue;
       a_line *w = calloc(1, sizeof *w);
       s_line(w, io, l, kind, N);
@@ -922,7 +928,7 @@ static void *s_cancels_any(void *p) {
 /* `ends`: 1: the connection is closed meanwhile, 2: the other side breaks it. `slowly`: that one reads so little at a time that
  * nearly always one of them has begun and waits for room. */
 static int s_all_at_once(int64_t io, int64_t l, int kind, unsigned seed, int ends, int slowly) {
-  enum { N = 10, PARTS = 20 };
+  enum { N = 10, PARTS = TIMES(20, 10) };
   a_line *w = calloc(1, sizeof *w);
   unsigned x = seed * 2654435761u + 1;
   s_cancels k = {.s = w->s, .n = N, .x = x ^ 0x5bd1e995u};

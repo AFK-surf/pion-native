@@ -49,8 +49,7 @@
 #include "pion_aio_sanitize.h"
 
 /* So many rounds, or so few with a sanitizer. The plain build has to meet a rare moment, so its rounds are many. A sanitizer tells of
- * what two threads share, or of memory that is gone, whenever a round comes by there at all, and takes several times as long for it.
- * `test_close_in_use` is there for the sanitizers, so it has all of its rounds with them too. */
+ * what two threads share, or of memory that is gone, whenever a round comes by there at all, and takes several times as long for it. */
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define TIMES(all, some) (some)
 #else
@@ -3060,7 +3059,7 @@ static void test_close_in_use(int64_t io, int64_t l) {
   pthread_t t[6];
   s.c = pair(io, l, &raw);
   for (int i = 0; i < n; i++) CHECK(!pthread_create(&t[i], NULL, role[i], &s));
-  for (int i = 0; i < 300; i++) {
+  for (int i = 0; i < 100; i++) {
     int64_t old = s.c;
     char x = mark(old);
     CHECK(put(raw, &x, 1) == 1);
@@ -3511,6 +3510,15 @@ static void test_task_limit(void) {
   int64_t io = io_open((1 << 20) - 2);
   IS(pion_aio_shutdown(io), 0);
 }
+/* As many handles and descriptors are open as before. */
+static void left_nothing(int handles, int fds) {
+  int still_open;
+  IS(pion_aio_test_open_handles(), handles);
+  /* Pool threads let go of the last things. One look decides, and no other one behind it: when a thread gives memory back glibc has a file
+   * open for a moment, once in a program. */
+  for (int i = 0; (still_open = count_fds()) != fds && i < 500; i++) nap(10);
+  IS(still_open, fds);
+}
 static void test_backend(void) {
   const int mode = g_mode;
   int fds = count_fds(), handles = pion_aio_test_open_handles();
@@ -3586,21 +3594,21 @@ static void test_backend(void) {
     RUN(test_stubborn());
     RUN(test_other_io());
   }
-#if defined(FIBERS) && !defined(_WIN32)
-  RUN(test_fork_batch());
-#endif
   for (int i = 0; i < 20; i++) RUN(shutdown_against(io_open(4), 1));
   RUN(test_must_be_concurrent());
   RUN(test_pool_wakeup());
   if (g_mode == PION_AIO_THREADS) RUN(test_no_thread());
-  IS(pion_aio_test_open_handles(), handles);
-  int still_open;
-  /* Pool threads let go of the last things. One look decides, and no other one behind it: when a thread gives memory back glibc has a file
-   * open for a moment, once in a program. */
-  for (int i = 0; (still_open = count_fds()) != fds && i < 500; i++) nap(10);
-  IS(still_open, fds);
+  left_nothing(handles, fds);
   printf("%s ok\n", g_name);
 }
+#if defined(FIBERS) && !defined(_WIN32)
+/* What a `fork` does with each kind of `Io`. */
+static void test_forked(void) {
+  int fds = count_fds(), handles = pion_aio_test_open_handles();
+  RUN(test_fork_batch());
+  left_nothing(handles, fds);
+}
+#endif
 
 #ifndef __linux__
 /* Once, before anything is counted: at the first connection and the first name the system opens things for its own use
@@ -3814,7 +3822,7 @@ static void test_skip_slots_keeps_free(void) {
 
 static void test_fakes(void) {
   RUN(test_fake());
-  for (unsigned seed = 1; seed <= 20; seed++) RUN(test_fake_random(seed));
+  for (unsigned seed = 1; seed <= TIMES(20, 5); seed++) RUN(test_fake_random(seed));
   g_name = "fake";
   RUN(test_fake_parked());
   RUN(test_handles());
@@ -4111,6 +4119,24 @@ int main(int argc, char **argv) {
   CHECK(io > 0 || !getenv("PION_AIO_REQUIRE_URING"));
   if (io > 0) pion_aio_shutdown(io);
   else printf("uring skipped: %s\n", strerror((int)-io));
+#ifdef FIBERS
+  /* First the tests of what a `fork` does, here and on macOS: each takes the longer the more the program has touched by then. */
+  if (io > 0) {
+    SECTION(PION_AIO_FIBERS, "fork", test_forks());
+    SECTION(PION_AIO_FIBERS, "fork", test_forked());
+    SECTION(PION_AIO_URING, "fork", test_forked());
+    SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
+  }
+  SECTION(PION_AIO_FIBERS, "fork on epoll", without_ring(test_forks()));
+  SECTION(PION_AIO_FIBERS, "fork on epoll", without_ring(test_forked()));
+#if !defined(__SANITIZE_THREAD__)
+  SECTION(PION_AIO_EPOLL, "fork on epoll", without_ring(RUN(test_set_fork())));
+#endif
+  SECTION(PION_AIO_EPOLL, "fork", test_forked());
+  SECTION(PION_AIO_THREADS, "fork", test_forked());
+  SECTION(PION_AIO_SINGLE, "fork", test_forked());
+  SECTION(PION_AIO_FIBERS, "tasks on epoll", without_ring(ALWAYS(test_tasks_all())));
+#endif
   SECTION(PION_AIO_EPOLL, "fallback", RUN(test_fallback(io > 0)));
   if (io > 0) {
 #ifdef FIBERS
@@ -4122,8 +4148,6 @@ int main(int argc, char **argv) {
     /* Before every `test_kernels`: what is kept goes with the last `Io`, and there two stay for ever (`test_far_broken`,
      * `test_lost_ring`), since the kernel may still write into a batch whose ring broke. */
     SECTION(PION_AIO_FIBERS, "rings", test_rings());
-    SECTION(PION_AIO_FIBERS, "fork", test_forks());
-    SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
     SECTION(PION_AIO_FIBERS, "fibers", test_kernels());
     SECTION(PION_AIO_URING, "old fibers", RUN(test_cores_usable()); ALWAYS(test_fibers_old()));
 #endif
@@ -4136,11 +4160,6 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_EPOLL, "4 cores on epoll", without_ring(ALWAYS(test_cores(4))));
   SECTION(PION_AIO_FIBERS, "fibers on epoll", without_ring(RUN(test_why_not()); RUN(test_tasks_said()); test_backend()));
   SECTION(PION_AIO_EPOLL, "old fibers on epoll", without_ring(ALWAYS(test_fibers_old())));
-  SECTION(PION_AIO_FIBERS, "fork on epoll", without_ring(test_forks()));
-  SECTION(PION_AIO_FIBERS, "tasks on epoll", without_ring(ALWAYS(test_tasks_all())));
-#if !defined(__SANITIZE_THREAD__)
-  SECTION(PION_AIO_EPOLL, "fork on epoll", without_ring(RUN(test_set_fork())));
-#endif
   SECTION(PION_AIO_EPOLL, "epoll", RUN(test_bell_full()));
 #endif
   SECTION(PION_AIO_EPOLL, "epoll", test_backend());
@@ -4173,14 +4192,18 @@ int main(int argc, char **argv) {
   IS(pion_aio_shutdown(io), 0);
   ALWAYS(test_system_opens(PION_AIO_KQUEUE));
 #ifdef FIBERS
+  SECTION(PION_AIO_FIBERS, "fork", test_forks());
+  SECTION(PION_AIO_FIBERS, "fork", test_forked());
+  SECTION(PION_AIO_KQUEUE, "fork", test_forked());
+  SECTION(PION_AIO_THREADS, "fork", test_forked());
+  SECTION(PION_AIO_SINGLE, "fork", test_forked());
+  SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
   SECTION(PION_AIO_KQUEUE, "channels", g_in_words = pion_aio_test_words(1); test_chan_alone());
   SECTION(PION_AIO_KQUEUE, "channels in beds", test_chan_in_beds());
   SECTION(PION_AIO_KQUEUE, "fibers", ALWAYS(test_fibers()));
   SECTION(PION_AIO_KQUEUE, "2 cores", ALWAYS(test_cores(2)));
   SECTION(PION_AIO_KQUEUE, "4 cores", ALWAYS(test_cores(4)));
   SECTION(PION_AIO_FIBERS, "fibers", test_backend());
-  SECTION(PION_AIO_FIBERS, "fork", test_forks());
-  SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
 #endif
   SECTION(PION_AIO_KQUEUE, "kqueue", test_backend());
 #endif

@@ -266,6 +266,12 @@ static void test_led_by_this(int64_t io, int64_t l, int apart, int quick) {
   meet(&(fjob){.io = io});
   for (int round = 0; round < TIMES(5, 2);) round += led_by_this(io, l, apart, quick);
 }
+static void test_led_of_two(int64_t io) {
+  int64_t l = s_listen(io);
+  CHECK(l > 0);
+  RUN(test_led_away(io, l, TRIES_ON, 1)); /* nobody else can take it */
+  pion_aio_close(io, l);
+}
 static void test_led(int64_t io) {
   int64_t l = s_listen(io);
   CHECK(l > 0);
@@ -274,7 +280,6 @@ static void test_led(int64_t io) {
     if (g_cores > 2) RUN(test_led_away(io, l, COMPUTES_ON, quick));
     RUN(test_led_by_this(io, l, 0, quick));
   }
-  if (g_cores == 2) RUN(test_led_away(io, l, TRIES_ON, 1)); /* nobody else can take it */
   RUN(test_led_by_this(io, l, 1, 1));
   RUN(test_led_rested(io, l));
   RUN(test_led_bound(io, l));

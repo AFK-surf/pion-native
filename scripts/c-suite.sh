@@ -95,6 +95,7 @@ aio_compile() { # unit flags...
 
 # The library and its test are compiled side by side, and the test is not optimized: with that it takes the compiler twice
 # as long as the library, and it runs no faster, since it calls the library and waits. UBSan looks at the library alone.
+# The library stays optimized with the sanitizers: what the compiler takes less without that, the tests take longer.
 aio_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
   runner=""
   test_flags=-O0
@@ -760,6 +761,7 @@ ios_package() { # pkg
         ios_source opus "opus_$unit" "$ROOT/packages/opus/native/pion_opus_$unit.c" -std=c11 -w -fsyntax-only $OPUS_INC
       done ;;
     # }}}
+    aio) ios_source aio aio "$ROOT/packages/aio/native/pion_aio.c" -std=c11 -fsyntax-only ;; # no assembly there: it has no `Fibers`
     zstd) ;; # its library is not in the iOS SDK
     ffmpeg) ;; # nor is FFmpeg
     *)

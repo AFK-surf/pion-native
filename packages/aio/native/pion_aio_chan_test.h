@@ -723,6 +723,123 @@ static void test_chan_busy(int64_t io, int alive) {
   pion_rc_dec(c);
   for (int i = 0; i < 2; i++) pion_rc_dec(gate[i]);
 }
+/* What a task waits to send is there for whoever asks, also while its thread computes. `bare`: no thread has a bit, and there
+ * are three. `task`: one of another thread asks. */
+enum { SENDERS = 8 };
+static _Atomic int g_computes;
+static void holds_there(fjob *j) {
+  (void)j;
+  g_computes++;
+  UNTIL(g_second);
+}
+static void sends_its(fjob *j) {
+  j->got = __wrap_pion_chan_send(j->in, j->nth);
+  g_came++;
+}
+static void *all_send(void *p) { /* once `a` wait, here and elsewhere, it computes. `nth`: before the first one's number */
+  fjob *of = p, j[SENDERS], busy = {.f = holds_there, .io = of->io};
+  IS(pion_aio_group_enter(of->io), 0);
+  for (int i = 0; i < SENDERS; i++) { j[i] = (fjob){.f = sends_its, .io = of->io, .in = of->in, .nth = of->nth + i + 1}; fgo(&j[i]); }
+  while (g_waits < of->a) IS(pion_aio_check(of->io), 0);
+  fgo(&busy);
+  pion_aio_group_exit();
+  for (int i = 0; i < SENDERS; i++) of->got += j[i].got;
+  return NULL;
+}
+static void takes_while_busy(fjob *j) { /* `limit` values, of which `a` lie there. `nth`: the call */
+  parray into = {.stride = 8};
+  int64_t v, *got, room = j->a, nth = 0, came[3] = {0};
+  for (int64_t left = j->limit; left;) {
+    int n = 1;
+    got = &v;
+    if (!j->nth || nth < room + j->limit / SENDERS) IS(__wrap_pion_chan_recv(j->in, &v), 1); /* so much is there already, with those on their way */
+    else if (j->nth == 1) IS(__wrap_pion_chan_recv_timeout(j->in, 0, &v), 1);
+    else {
+      into.len = 0;
+      IS(n = __wrap_pion_chan_try_drain(j->in, &into, j->limit), left < room ? left : room);
+      got = into.data;
+    }
+    left -= n;
+    for (int i = 0; i < n; i++) {
+      int64_t *last = &came[(got[i] - 1) / SENDERS];
+      CHECK(got[i] > *last); /* those of one thread come in their order */
+      *last = got[i];
+      j->got |= INT64_C(1) << got[i];
+      nth++;
+    }
+  }
+  free(into.data);
+}
+static void test_chan_busy_sends(int64_t io, int way, int bare, int task) {
+  uint64_t all = bare ? pion_aio_test_parties(0) : 0;
+  int room = way < 3 ? 1 : 3, n = bare ? 3 : 1;
+  chan *c = CHAN(room);
+  fjob of[3], to = {.f = takes_while_busy, .io = io, .in = c, .a = room, .nth = way % 3, .limit = n * SENDERS};
+  pthread_t t[3];
+  g_second = g_computes = 0;
+  watch_waits();
+  for (int i = 0; i < n; i++) {
+    of[i] = (fjob){.io = io, .in = c, .a = n * SENDERS - room, .nth = i * SENDERS};
+    CHECK(!pthread_create(&t[i], NULL, all_send, &of[i]));
+  }
+  UNTIL(g_computes == n);
+  if (task) waits_there(&to);
+  else takes_while_busy(&to);
+  g_second = 1; /* so long the others compute */
+  for (int i = 0; i < n; i++) { CHECK(!pthread_join(t[i], NULL)); IS(of[i].got, SENDERS); }
+  pion_aio_test_gap(NULL);
+  IS(to.got, (INT64_C(2) << n * SENDERS) - 2);
+  IS(!bare || pion_aio_test_parties(all) == 0, 1);
+  pion_rc_dec(c);
+}
+/* But once it is closed nothing more goes in. */
+static void test_chan_closed_busy(int64_t io, int bare) {
+  uint64_t all = bare ? pion_aio_test_parties(0) : 0;
+  chan *c = CHAN(1);
+  fjob of = {.io = io, .in = c, .a = SENDERS - 1};
+  parray into = {.stride = 8};
+  int64_t v = 0;
+  pthread_t t;
+  g_second = g_computes = 0;
+  watch_waits();
+  CHECK(!pthread_create(&t, NULL, all_send, &of));
+  UNTIL(g_computes);
+  IS(__wrap_pion_chan_recv(c, &v), 1); /* the second one is on its way, and what it sends is there */
+  __wrap_pion_chan_close(c);
+  IS(__wrap_pion_chan_try_drain(c, &into, SENDERS), 1);
+  IS(__wrap_pion_chan_try_drain(c, &into, SENDERS), -1);
+  IS(__wrap_pion_chan_recv(c, &v), 0);
+  g_second = 1;
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_gap(NULL);
+  free(into.data);
+  IS(of.got, 2);
+  IS(!bare || pion_aio_test_parties(all) == 0, 1);
+  pion_rc_dec(c);
+}
+/* Those that send at the thread of the one that takes go on by themselves once it waits: it calls none while one is on its way there. */
+static void test_chan_sent_here(int64_t io, int bare) {
+  uint64_t all = bare ? pion_aio_test_parties(0) : 0;
+  chan *c = CHAN(1);
+  fjob j[3];
+  call a = {.c = c};
+  int64_t v = 0;
+  pthread_t t;
+  g_came = 0;
+  watch_waits();
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 3; i++) { j[i] = (fjob){.f = sends_its, .io = io, .in = c, .nth = i + 1}; fgo(&j[i]); }
+  while (g_waits < 2) IS(pion_aio_check(io), 0);
+  CHECK(!pthread_create(&t, NULL, takes_one, &a)); /* from then on it is not of one thread alone */
+  CHECK(!pthread_join(t, NULL));
+  IS(a.v, 1);
+  for (int i = 2; i < 4; i++) { IS(__wrap_pion_chan_recv(c, &v), 1); IS(v, i); }
+  CHECK(g_came >= 2); /* the second one was on its way when only the third one's was left */
+  pion_aio_group_exit();
+  pion_aio_test_gap(NULL);
+  IS(!bare || pion_aio_test_parties(all) == 0, 1);
+  pion_rc_dec(c);
+}
 /* A thread ends while one that sends has just read that a task of it is on its way. So long its bit is its own, then the next
  * one's, and that one gets what comes for it. */
 static _Thread_local int32_t t_stops; /* there it stops once */
@@ -809,6 +926,7 @@ static void test_chan_next_waits(int64_t io, int called) {
   chan *c = CHAN(4);
   fjob j[2] = {{.f = takes_next, .io = io, .in = c, .a = (int64_t)one, .nth = called}, {.f = takes_next, .io = io, .in = c}};
   call a = {.c = c};
+  int64_t v;
   pthread_t t, plain;
   g_second = g_came = 0;
   watch_waits();
@@ -823,6 +941,7 @@ static void test_chan_next_waits(int64_t io, int called) {
   UNTIL(g_second);
   for (int i = called; i < 2; i++) IS(__wrap_pion_chan_send(c, i + 1), 1);
   CHECK(!pthread_join(plain, NULL)); /* so long the other thread computes */
+  IS(__wrap_pion_chan_recv_timeout(c, 0, &v), -1); /* one waits there, but not to send */
   g_second = 2;
   IS(__wrap_pion_chan_send(c, 3), 1);
   CHECK(!pthread_join(t, NULL));
@@ -831,6 +950,84 @@ static void test_chan_next_waits(int64_t io, int called) {
   IS(a.v, 2);
   IS(j[1].got, 3);
   IS(pion_aio_test_parties(all), called ? 0 : one);
+  pion_rc_dec(c);
+}
+/* Nor does it need the next thread that was called to send, where the channel has room for one or two. */
+static void held_up(int32_t at) {
+  counts_waits(at);
+  if (at == 3) UNTIL(g_second); /* somebody has called it, and the system does not let it go on */
+}
+static void test_chan_little_room(int room) {
+  enum { THEY = 4 };
+  chan *c = CHAN(room);
+  call a[THEY];
+  pthread_t t[THEY];
+  int64_t v = 0;
+  g_second = g_waits = g_parks = 0;
+  pion_aio_test_gap(held_up);
+  for (int i = 1; i <= room; i++) IS(__wrap_pion_chan_send(c, i), 1);
+  for (int i = 0; i < THEY; i++) {
+    a[i] = (call){.c = c, .v = room + 1 + i};
+    CHECK(!pthread_create(&t[i], NULL, sends_one, &a[i]));
+    until_parks(i + 1);
+  }
+  for (int i = 1; i <= room + THEY; i++) { IS(__wrap_pion_chan_recv_timeout(c, 0, &v), 1); IS(v, i); }
+  g_second = 1;
+  for (int i = 0; i < THEY; i++) { CHECK(!pthread_join(t[i], NULL)); IS(a[i].r, 1); }
+  pion_aio_test_gap(NULL);
+  pion_rc_dec(c);
+}
+/* A task that waits once more, when nobody else of its thread does, is not put in front of those that stood behind it the last
+ * time: these are gone. `beside`: nor over those of other threads that were below it in the tree. */
+static _Atomic int g_turn;
+static void takes_twice(fjob *j) { /* the second time once it is its turn, if it has one */
+  for (int i = 0; i < 2; i++) {
+    int64_t v = 0;
+    IS(__wrap_pion_chan_recv(j->in, &v), 1);
+    j->got = j->got * 10 + v;
+    g_came++;
+    if (i || !j->nth) return;
+    while (g_turn < j->nth) IS(pion_aio_check(j->io), 0);
+  }
+}
+static void *three_wait(void *p) {
+  fjob *j = p;
+  IS(pion_aio_group_enter(j->io), 0);
+  for (int i = 0; i < 3; i++) fgo(&j[i]);
+  pion_aio_group_exit();
+  return NULL;
+}
+static void test_chan_comes_again(int64_t io, int beside) {
+  uint64_t all = pion_aio_test_parties(0);
+  int again = beside ? 3 : 1;
+  chan *c = CHAN(4);
+  fjob j[3];
+  pthread_t t[3];
+  int64_t v = 0;
+  g_came = g_turn = 0;
+  watch_waits();
+  for (int i = 0; i < 3; i++) j[i] = (fjob){.f = takes_twice, .io = io, .in = c, .nth = i < again ? i + 1 : 0};
+  for (int i = 0; i < again; i++) {
+    CHECK(!pthread_create(&t[i], NULL, beside ? waits_there : three_wait, &j[i]));
+    until_waits(beside ? i + 1 : 3);
+  }
+  for (int i = 1; i <= 3; i++) { IS(__wrap_pion_chan_send(c, i), 1); UNTIL(g_came == i); } /* each leaves while the others are there */
+  for (int i = 1; i <= again; i++) {
+    g_turn = i;
+    until_waits(3 + i);
+    IS(__wrap_pion_chan_send(c, 3 + i), 1);
+    IS(__wrap_pion_chan_recv_timeout(c, 0, &v), -1); /* the one that waits has it */
+    UNTIL(g_came == 3 + i);
+  }
+  IS(__wrap_pion_chan_send(c, 9), 1); /* nobody waits any more, so it stays there */
+  IS(__wrap_pion_chan_recv_timeout(c, 0, &v), 1);
+  IS(v, 9);
+  for (int i = 0; i < again; i++) CHECK(!pthread_join(t[i], NULL));
+  pion_aio_test_gap(NULL);
+  IS(j[0].got, 14);
+  IS(j[1].got, beside ? 25 : 2);
+  IS(j[2].got, beside ? 36 : 3);
+  IS(pion_aio_test_parties(all), 0);
   pion_rc_dec(c);
 }
 /* Nor does one that takes, while it is on its way there, keep out what another one of that thread sends. */
@@ -855,6 +1052,194 @@ static void test_chan_next_sends(int64_t io) {
   IS(j[0].got, 1);
   IS(pion_aio_test_parties(all), 0);
   pion_rc_dec(c);
+}
+/* Nor what one of the thread sends that got its number right before its own: then that one would be called to take. */
+static void sends_two_then(fjob *j) {
+  int64_t v;
+  IS(__wrap_pion_chan_recv(j->out, &v), 1);
+  sends_two(j);
+}
+static void test_chan_next_number(int64_t io) {
+  uint64_t all = pion_aio_test_parties(0);
+  chan *c = CHAN(1), *first = CHAN(1);
+  fjob sends = {.f = sends_two_then, .io = io, .in = c, .out = first}, takes = {.f = takes_next, .io = io, .in = c};
+  int64_t v = 0;
+  pthread_t t[2];
+  g_stopped = g_goes_on = 0;
+  g_waits = g_parks = 0;
+  pion_aio_test_gap(stops_there);
+  CHECK(!pthread_create(&t[0], NULL, waits_there, &sends)); /* a thread gets its number at the first wait */
+  until_waits(1);
+  CHECK(!pthread_create(&t[1], NULL, stops_and_waits, &takes));
+  until_waits(2);
+  IS(__wrap_pion_chan_send(c, 1), 1);
+  UNTIL(g_stopped == 3); /* it was called, and did not look yet */
+  IS(__wrap_pion_chan_send(first, 1), 1);
+  until_waits(3);
+  g_goes_on = 3;
+  CHECK(!pthread_join(t[1], NULL));
+  for (int i = 2; i < 4; i++) { IS(__wrap_pion_chan_recv(c, &v), 1); IS(v, i); }
+  CHECK(!pthread_join(t[0], NULL));
+  pion_aio_test_gap(NULL);
+  IS(takes.got, 1);
+  IS(pion_aio_test_parties(all), 0);
+  pion_rc_dec(c);
+  pion_rc_dec(first);
+}
+/* One that waits to take when nothing lies there counts on those of its thread that are on their way: the last of these brings
+ * it what others wait to send, though it sends nothing more itself (there are `here` of them), or takes nothing more (0: each
+ * that takes does so once). `none`: 1, this thread has no bit, 2, the one that computes has none, or 3, both. */
+static void bits(uint64_t *gone, int has) { /* for the threads that wait for the first time from here on */
+  if (has && *gone) { pion_aio_test_parties(*gone); *gone = 0; }
+  else if (!has && !*gone) *gone = pion_aio_test_parties(0);
+}
+static void *wait_there(void *p) { /* all up to the one without an `f` */
+  fjob *j = p;
+  IS(pion_aio_group_enter(j->io), 0);
+  while (j->f) fgo(j++);
+  pion_aio_group_exit();
+  return NULL;
+}
+static void takes_later(fjob *j) { /* `nth` values */
+  g_came = 1;
+  UNTIL(g_computes);
+  for (int i = 0; i < j->nth; i++) { takes_next(j); j->a += j->got; }
+}
+static void test_chan_brought_in(int64_t io, int none, int here) {
+  int n = SENDERS + here;
+  int64_t got = 0;
+  uint64_t gone = 0;
+  chan *c = CHAN(1);
+  fjob j[SENDERS + 2] = {{0}}, of = {.io = io, .in = c, .nth = here, .a = here ? n : 2 * SENDERS - 2};
+  pthread_t t[2];
+  g_second = g_computes = g_came = 0;
+  watch_waits();
+  if (here) IS(__wrap_pion_chan_send(c, 0), 1);
+  else for (int i = 0; i < SENDERS; i++) j[i] = (fjob){.f = takes_next, .io = io, .in = c};
+  for (int i = 0; i < here; i++) j[i] = (fjob){.f = sends_its, .io = io, .in = c, .nth = i + 1};
+  fjob *last = &j[here ? here : SENDERS];
+  *last = (fjob){.f = takes_later, .io = io, .in = c, .nth = here ? n + 1 : 0};
+  bits(&gone, !(none & 1));
+  CHECK(!pthread_create(&t[0], NULL, wait_there, j));
+  UNTIL(g_came); /* the others wait, and it holds them up */
+  bits(&gone, !(none & 2));
+  CHECK(!pthread_create(&t[1], NULL, all_send, &of));
+  CHECK(!pthread_join(t[0], NULL));
+  g_second = 1; /* so long the other one computes */
+  CHECK(!pthread_join(t[1], NULL));
+  pion_aio_test_gap(NULL);
+  bits(&gone, 1);
+  for (fjob *one = j; one != last; one++) got += here ? 0 : one->got;
+  IS(got + last->a, n * (n + 1) / 2);
+  pion_rc_dec(c);
+}
+/* Not what plain threads wait to send, where the channel has room for more than two: these come soon, and nobody goes round and
+ * round for them meanwhile. */
+static void *stops_then_sends(void *p) { t_stops = 3; return sends_one(p); }
+static void test_chan_threads_come(int64_t io, int bare) {
+  uint64_t gone = 0;
+  chan *c = CHAN(3);
+  fjob j[4] = {{0}};
+  call a[2];
+  pthread_t t, plain[2];
+  int64_t v, got = 0;
+  g_stopped = g_goes_on = 0;
+  g_waits = g_parks = 0;
+  pion_aio_test_gap(stops_there);
+  bits(&gone, !bare);
+  for (int i = 1; i < 4; i++) IS(__wrap_pion_chan_send(c, i), 1);
+  for (int i = 0; i < 2; i++) {
+    a[i] = (call){.c = c, .v = 4 + i};
+    CHECK(!pthread_create(&plain[i], NULL, stops_then_sends, &a[i]));
+    until_waits(i + 1);
+  }
+  for (int i = 1; i < 5; i++) { IS(__wrap_pion_chan_recv(c, &v), 1); IS(v, i); } /* the first of them is called, and stops */
+  for (int i = 0; i < 3; i++) j[i] = (fjob){.f = takes_next, .io = io, .in = c};
+  CHECK(!pthread_create(&t, NULL, wait_there, j));
+  until_waits(5);
+  for (int i = 6; i < 8; i++) IS(__wrap_pion_chan_send(c, i), 1);
+  UNTIL(j[0].got && j[1].got); /* both have looked for the third one */
+  UNTIL(g_stopped == 3);
+  g_goes_on = 3;
+  CHECK(!pthread_join(t, NULL));
+  for (int i = 0; i < 2; i++) CHECK(!pthread_join(plain[i], NULL));
+  pion_aio_test_gap(NULL);
+  bits(&gone, 1);
+  for (int i = 0; i < 3; i++) got += j[i].got;
+  IS(got, 5 + 6 + 7);
+  pion_rc_dec(c);
+}
+/* By chance: the tasks of two threads, and `plain` ones, send some values and take some, while a third thread computes whose
+ * tasks wait to send one each. It does so until all that was sent has been taken. */
+enum { BY_CHANCE = 60, THERE = 4 };
+static _Atomic int g_sum, g_all;
+static void takes_or_sends(fjob *j) { /* `nth` values, sent if `limit`, once `out` is closed */
+  unsigned x = (unsigned)j->a;
+  int64_t v;
+  IS(__wrap_pion_chan_recv(j->out, &v), 0);
+  for (int i = 0; i < j->nth; i++) {
+    if (j->io && !any(&x, 3)) IS(pion_aio_check(j->io), 0);
+    if (j->limit) { IS(__wrap_pion_chan_send(j->in, ++g_all), 1); continue; }
+    IS(__wrap_pion_chan_recv(j->in, &v), 1);
+    g_sum += (int)v;
+  }
+}
+static void *plainly(void *p) { takes_or_sends(p); return NULL; }
+static void sends_next(fjob *j) {
+  g_came++;
+  IS(__wrap_pion_chan_send(j->in, ++g_all), 1);
+}
+static void *send_and_compute(void *p) { /* until the sum of all that came is `a` */
+  fjob *of = p, j[SENDERS];
+  IS(pion_aio_group_enter(of->io), 0);
+  for (int i = 0; i < SENDERS; i++) { j[i] = (fjob){.f = sends_next, .io = of->io, .in = of->in}; fgo(&j[i]); }
+  while (g_came < SENDERS) IS(pion_aio_check(of->io), 0);
+  g_computes = 1;
+  UNTIL(g_sum == of->a);
+  pion_aio_group_exit();
+  return NULL;
+}
+static void one_by_chance(int64_t io, int plain, unsigned *x) {
+  chan *c = CHAN(1 + any(x, 3)), *gate = CHAN(1);
+  fjob j[3][THERE + 1] = {{{0}}}, of = {.io = io, .in = c}, *who[3 * THERE];
+  int n = 0, all = 2 * THERE + plain, sent = SENDERS, late = any(x, 2);
+  pthread_t t[3], other[THERE];
+  uint64_t gone = 0;
+  g_came = g_all = g_sum = g_computes = 0;
+  watch_waits();
+  for (int i = 0; i < all; i++) {
+    int sends = i && !any(x, 3);
+    who[i] = &j[i / THERE][i % THERE];
+    *who[i] = (fjob){.f = takes_or_sends, .io = i < 2 * THERE ? io : 0, .in = c, .out = gate, .limit = sends, .nth = sends ? 1 + any(x, 2) : 0, .a = any(x, 1000) + 1};
+    sent += who[i]->nth;
+  }
+  while (n < sent) {
+    fjob *one = who[any(x, (unsigned)all)];
+    if (!one->limit) { one->nth++; n++; }
+  }
+  of.a = sent * (sent + 1) / 2;
+  for (int i = 0; i < 2; i++) {
+    bits(&gone, any(x, 2));
+    CHECK(!pthread_create(&t[i], NULL, wait_there, j[i]));
+    until_waits(THERE * (i + 1));
+  }
+  for (int i = 0; i < plain; i++) CHECK(!pthread_create(&other[i], NULL, plainly, &j[2][i]));
+  until_waits(all);
+  bits(&gone, any(x, 2));
+  CHECK(!pthread_create(&t[2], NULL, send_and_compute, &of));
+  if (late) UNTIL(g_computes);
+  __wrap_pion_chan_close(gate);
+  for (int i = 0; i < 3; i++) CHECK(!pthread_join(t[i], NULL));
+  for (int i = 0; i < plain; i++) CHECK(!pthread_join(other[i], NULL));
+  pion_aio_test_gap(NULL);
+  bits(&gone, 1);
+  IS(g_sum, of.a);
+  pion_rc_dec(c);
+  pion_rc_dec(gate);
+}
+static void test_chan_by_chance(int64_t io, int plain) {
+  unsigned x = (unsigned)now_us() | 1;
+  for (int i = 0; i < BY_CHANCE; i++) one_by_chance(io, plain, &x);
 }
 /* The tasks of one thread get what comes in the order in which they waited, also those that came while the first one was on
  * its way, and without one that gave up. `bare`: no thread has a bit, and they stand behind each other. `beside`: a task of
@@ -955,7 +1340,8 @@ static void test_chan_many(int64_t io) {
   pion_rc_dec(c);
 }
 /* Nor do those of threads without a bit, however many threads: whoever comes there finds the one of its thread in a few steps,
- * and so does one that ran. Some are canceled in the end, and each value comes all the same. */
+ * and so does one that ran, and whoever finds no value has nothing to look for. Some are canceled in the end, and each value
+ * comes all the same. */
 enum { BARE = 64, FOUR = 4 };
 static void takes_some(fjob *j) { for (int64_t v; soft(j->io, j->in, 0, &v) == 1;) j->got += v; }
 static void *many_there(void *p) {
@@ -978,10 +1364,11 @@ static void test_chan_many_bare(int64_t io) {
     CHECK(!pthread_create(&t[i], NULL, many_there, j[i]));
   }
   until_waits(BARE * FOUR);
-  int64_t passed = pion_aio_test_passed();
+  int64_t passed = pion_aio_test_passed(), v;
   for (int i = 0; i < VALUES; i++) {
     IS(__wrap_pion_chan_send(c, i), 1);
     until_waits(BARE * FOUR + i + 1);
+    IS(__wrap_pion_chan_recv_timeout(c, 0, &v), -1);
   }
   passed = pion_aio_test_passed() - passed;
   pion_aio_test_gap(NULL);
@@ -1507,6 +1894,8 @@ static void test_chan_alone(void) {
   RUN(test_chan_sleeps());
   RUN(test_chan_drain());
   RUN(test_chan_stack_gone());
+  RUN(test_chan_little_room(1));
+  RUN(test_chan_little_room(2));
   RUN(test_chan_idle());
 #ifdef __linux__
   RUN(test_chan_signal());
@@ -1547,9 +1936,18 @@ static void test_chan(int64_t io) {
   RUN(test_chan_asks(io));
   RUN(test_chan_busy(io, 0));
   RUN(test_chan_busy(io, ALIVE));
+  for (int i = 0; i < 24; i++) RUN(test_chan_busy_sends(io, i % 6, i / 6 % 2, i / 12));
+  for (int i = 0; i < 2; i++) RUN(test_chan_closed_busy(io, i));
+  for (int i = 0; i < 2; i++) RUN(test_chan_sent_here(io, i));
   RUN(test_chan_bit_goes_on(io));
   for (int i = 0; i < 2; i++) RUN(test_chan_next_waits(io, i));
+  /* Where each lies in the tree goes by its number: in one of any four such rounds one goes that has nobody below it. */
+  for (int i = 0; i < 5; i++) RUN(test_chan_comes_again(io, i > 0));
   RUN(test_chan_next_sends(io));
+  RUN(test_chan_next_number(io));
+  for (int i = 0; i < 12; i++) RUN(test_chan_brought_in(io, i & 3, i >> 2));
+  for (int i = 0; i < 2; i++) RUN(test_chan_threads_come(io, i));
+  RUN(test_chan_by_chance(io, 2));
   for (int i = 0; i < 4; i++) RUN(test_chan_in_line(io, i & 1, i >> 1));
   RUN(test_chan_in_turn(io));
   RUN(test_chan_many(io));

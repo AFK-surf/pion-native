@@ -13,7 +13,9 @@
  * would lie there and everybody sleep. That goes by the thread at which each of them waits: one that is busy for long must not
  * keep others from what they could do now. So the tasks of one thread are a party, all plain threads are one, the parties
  * are a ring, and whether there is anybody to wake is one look at two words, however many wait. A word has bits for 61 threads
- * with tasks; how it goes with more is told at `bare_at`. */
+ * with tasks; how it goes with more is told at `bare_at`. For what somebody waits to send no thread has to run: so whoever
+ * comes to take something and finds nothing lets in the next one that sends itself (`take_next`), and whoever looks does it
+ * for those that wait to take (`bring_in`). */
 #ifdef __APPLE__
 #include <dlfcn.h>
 #include <os/lock.h>
@@ -24,7 +26,7 @@ enum { RECV, SEND };
 enum { WAITING = -1 };
 typedef struct waiter { /* on the stack of the one that waits */
   struct waiter *next, *before; /* a ring, its party: the first one's `before` is the last */
-  struct waiter *right, *left;  /* of the first one of a party: those of the parties beside it, a ring too. Else NULL */
+  struct waiter *right, *left;  /* of the first one of a party: those of the parties beside it, a ring too. Else NULL, but see `behind` */
   fiber *f;                     /* NULL: a thread */
   uint64_t party;               /* a bit */
   int64_t v;                    /* what it sends, or what it got */
@@ -117,6 +119,7 @@ typedef struct {
   int64_t room, most, head, count;
   int32_t closed, objects;
   fiber *bare;                /* the OTHERS, a tree, see `bare_at` */
+  waiter *behind;             /* who stands behind one of these and waits to send: a ring by `right`, the oldest first */
   int64_t cells[];
 } channel;
 /* The party of all that are no tasks. The system may keep one of them waiting too, but to call each for its own value costs
@@ -429,7 +432,7 @@ static __attribute__((noinline)) void party_new(waiter *w) {
     uint64_t left = atomic_load_explicit(&g_parties, memory_order_relaxed);
     while (left && !atomic_compare_exchange_weak(&g_parties, &left, left & (left - 1))) {}
     if (left) { w->party = w->comes = s->party = left & -left; return; }
-    s->bare = (atomic_fetch_add(&n, 2) + 2) * EVENLY;
+    s->bare = (atomic_fetch_add(&n, 2) + 2) * EVENLY; /* even: so the key of one that sends is odd */
   }
   w->party = OTHERS;
 }
@@ -490,7 +493,8 @@ static void leave(channel *c, waiter *w, int side) {
  * that computes would be given as many values as it has tasks here. Whoever comes has to find the one of its thread for that,
  * and may not walk past all the others: so these are a tree. From each one the next bit of the key, the highest first, leads
  * to one of two below it, which are as many steps as the number of threads has digits. One that was woken stays in there until
- * it has run, which is why it always looks (`told`), and then its place is the next one's. */
+ * it has run, which is why it always looks (`told`), and then its place is the next one's. All those behind one that wait to send
+ * are a ring besides (`behind`), so that `take_next` need not go through the tree for the next of them. */
 static fiber **bare_at(channel *c, uint64_t key) { /* where the one with this key is, or would be */
   fiber **at = &c->bare;
   for (uint64_t left = key; *at && (*at)->key != key; left <<= 1) {
@@ -506,28 +510,45 @@ static __attribute__((noinline)) void bare_queue(channel *c, waiter *w, int side
   f->below[0] = f->below[1] = NULL;
   w->told = 1;
   fiber **at = bare_at(c, f->key), *one = *at;
-  waiter *first = one ? one->rest : NULL;
   if (!one) {
     *at = f;
     queue(c, w, side);
-  } else if (!first) {
+    return;
+  }
+  waiter *first = one->rest;
+  if (!first) {
     one->rest = w->next = w->before = w;
   } else {
     w->next = first;
     w->before = first->before;
     first->before = first->before->next = w;
   }
+  w->right = w->left = NULL;
+  if (side == RECV) return;
+  if (!(first = c->behind)) {
+    c->behind = w->right = w->left = w;
+  } else {
+    w->right = first;
+    w->left = first->left;
+    first->left = first->left->right = w;
+  }
 }
-static void bare_goes(fiber *one, waiter *w) { /* it is no longer behind that one */
+static void bare_goes(channel *c, fiber *one, waiter *w) { /* it is no longer behind that one */
   if (one->rest == w) one->rest = w->next == w ? NULL : w->next;
   w->next->before = w->before;
   w->before->next = w->next;
+  if (!w->right) return;
+  if (c->behind == w) c->behind = w->right == w ? NULL : w->right;
+  w->right->left = w->left;
+  w->left->right = w->right;
 }
 static void bare_next(channel *c, waiter *w, int side) { /* it has run, or gave up */
-  fiber *f = w->f, **at = bare_at(c, f->key), **end = at, *next;
+  fiber *f = w->f;
+  if (c->bare == f && !f->rest && !f->below[0] && !f->below[1]) { c->bare = NULL; return; } /* the only one */
+  fiber **at = bare_at(c, f->key), **end = at, *next;
   if ((w = f->rest)) {
     next = w->f;
-    bare_goes(f, w);
+    bare_goes(c, f, w);
     next->rest = f->rest;
     queue(c, w, side);
   } else { /* one below it that has nobody below itself takes the place */
@@ -543,7 +564,7 @@ static void bare_next(channel *c, waiter *w, int side) { /* it has run, or gave 
 /* Nobody woke it. */
 static void give_up(channel *c, waiter *w, int side) {
   fiber *one = w->comes ? NULL : *bare_at(c, w->f->key);
-  if (one && one != w->f) { bare_goes(one, w); return; }
+  if (one && one != w->f) { bare_goes(c, one, w); return; }
   leave(c, w, side);
   if (one) bare_next(c, w, side);
 }
@@ -597,6 +618,31 @@ static void even_out(channel *c, bell *b) {
     else return;
   }
 }
+/* The next one that waits to send comes in, though one of its thread is on its way: that thread may compute for long before it
+ * runs. Of plain threads one comes soon, so with those it is done only where hardly anything fits in, and is up to five times
+ * as fast there. */
+#define LITTLE 2
+static void bare_in(channel *c, int64_t most, bell *b) { /* of those that wait behind one of their thread, see `bare_at` */
+  for (waiter *w; c->count < most && (w = c->behind);) {
+    bare_goes(c, *bare_at(c, w->f->key), w);
+    w->told = 0; /* the one it stood behind looks */
+    put_in(c, w->v);
+    wake(w, 1, b);
+  }
+}
+static void next_in(channel *c, bell *b) {
+  uint64_t some = c->there[SEND] & (c->most <= LITTLE ? ~UINT64_C(0) : ~THREADS);
+  if (some) let_in(c, party_in(c, SEND, some), b);
+  else bare_in(c, 1, b);
+}
+/* Nothing is there, but one waits to take, and none of its thread is on its way that would look. */
+static __attribute__((noinline)) void bring_in(channel *c, bell *b) {
+  while (!c->count && c->there[SEND] | (uintptr_t)c->behind && next_of(c, RECV)) {
+    next_in(c, b);
+    if (!c->count) return; /* plain threads */
+    even_out(c, b);
+  }
+}
 static void shut(channel *c, bell *b) { /* what is in there still comes, and all that wait hear that no more does */
   while (c->first[RECV] && c->count) hand_to(c, c->first[RECV], b);
   for (int side = RECV; side <= SEND; side++)
@@ -609,10 +655,16 @@ static void shut(channel *c, bell *b) { /* what is in there still comes, and all
 static void arrive(channel *c, waiter *w, int side) {
   if (w->comes && !(atomic_fetch_and(&c->coming[side], ~w->comes) & MORE)) return;
   bell b = {.own = enter(c)};
-  atomic_fetch_and(&c->coming[side], ~MORE); /* or the next one would look too, for nothing */
-  if (!w->comes) bare_next(c, w, side);
+  if (w->comes || atomic_load_explicit(&c->coming[side], memory_order_relaxed) & MORE) atomic_fetch_and(&c->coming[side], ~MORE); /* or the next one would look too, for nothing */
+  if (!w->comes) {
+    bare_next(c, w, side);
+    if (!c->first[RECV] && !c->first[SEND]) { leave_it(c, b.own); return; } /* so it is mostly, with one task at each thread */
+  }
   if (c->closed) shut(c, &b); /* nobody is there but who stood behind it */
-  else even_out(c, &b);
+  else {
+    even_out(c, &b);
+    if (!c->count && c->first[RECV]) bring_in(c, &b);
+  }
   unlock_and_ring(c, &b);
 }
 
@@ -841,19 +893,36 @@ QUICK int32_t chan_sends(channel *c, int64_t v, int64_t until, task *soft, const
   leave_it(c, b.own);
   return chan_wait(c, &w, SEND, until, soft);
 }
+QUICK int32_t takes(channel *c, int64_t *out, bell *b) { /* what lies there, and lets go of the channel */
+  int64_t v = take_out(c);
+  if (!all_told(c, SEND)) even_out(c, b);
+  unlock_and_ring(c, b);
+  if (!b->own && !b->woke) went_on();
+  if (out) *out = v;
+  return 1;
+}
+/* Whether one that sends is on its way at this thread, and looks once it runs. */
+static int one_comes(channel *c, const sched *s) {
+  if (s->bare) return *bare_at(c, s->bare + EVENLY) != NULL;
+  uint64_t coming = atomic_load_explicit(&c->coming[SEND], memory_order_relaxed);
+  return coming & s->party && (coming & MORE || atomic_fetch_or(&c->coming[SEND], MORE) & s->party);
+}
+/* Whoever finds nothing takes what somebody waits to send. Not so if one is on its way at this thread: then it goes on as soon
+ * as this task waits, and brings in much at once, which costs less than to call them one by one. */
+static __attribute__((noinline)) int32_t take_next(channel *c, int64_t *out) { /* a function of its own, or what lies there costs more to take */
+  bell b = {0};
+  if (t_sched && one_comes(c, t_sched)) return 0;
+  next_in(c, &b);
+  return c->count ? takes(c, out, &b) : 0;
+}
 QUICK int32_t chan_recvs(channel *c, int64_t *out, int64_t until, task *soft, const int own) {
   waiter w;
   bell b = {0};
   b.own = own || (until != FOREVER ? enter(c) : enter_locked(c));
   int32_t r = c->count ? 1 : c->closed ? 0 : WAITING;
-  if (r > 0) {
-    int64_t v = take_out(c);
-    if (!all_told(c, SEND)) even_out(c, &b);
-    unlock_and_ring(c, &b);
-    if (!b.own && !b.woke) went_on();
-    if (out) *out = v;
-    return 1;
-  }
+  if (r > 0) return takes(c, out, &b);
+  /* With `own` they are all at this thread. */
+  if (!b.own && c->there[SEND] | (uintptr_t)c->behind && r && take_next(c, out)) return 1;
   if (!r || until == NOT_AT_ALL || (soft && soft_over(soft))) {
     leave_it(c, b.own);
     if (r && t_sched) fiber_turn();
@@ -901,6 +970,7 @@ void *__wrap_pion_chan_new(int64_t most, int32_t objects) {
   c->closed = 0;
   c->objects = objects != 0;
   c->bare = NULL;
+  c->behind = NULL;
   pion_rc_freeze(c);
   return c;
 }
@@ -942,6 +1012,10 @@ int32_t __wrap_pion_chan_try_drain(void *ch, void *into, int64_t max) {
   if (max <= 0) return 0;
   if (max > INT32_MAX) max = INT32_MAX;
   b.own = enter(c);
+  if (!c->count && !c->closed) { /* as in `take_next` */
+    while (c->first[SEND] && c->count < c->most) let_in(c, c->first[SEND], &b);
+    bare_in(c, c->most, &b);
+  }
   int64_t n = c->count < max ? c->count : max;
   for (int64_t i = 0; i < n; i++) {
     int64_t v = take_out(c);

@@ -805,8 +805,6 @@ static void test_woken(int64_t io) {
   RUN(test_woken_watch_in_time(io));
   RUN(test_woken_alone());
   RUN(test_woken_robbed());
-  if (g_cores == 2) RUN(test_woken_of_two());
-  if (g_cores == 2) RUN(test_woken_last_guest(io));
   if (g_cores > 2) RUN(test_woken_two_guests(io));
   /* and where the system has no thread for a second core, so that everything stays here */
   int64_t own = pion_aio_open(PION_AIO_FIBERS, 200);

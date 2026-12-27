@@ -992,7 +992,7 @@ static _Atomic int32_t g_waits_first;
 #define WAITS_FIRST() atomic_fetch_add(&g_waits_first, 1)
 int32_t pion_aio_test_waits_first(void); /* so many receives since the last call waited before anybody looked whether something was there */
 int32_t pion_aio_test_waits_first(void) { return atomic_exchange(&g_waits_first, 0); }
-#define SLOW_WRITE() atomic_load(&g_slow_write)
+#define SLOW_WRITE(kind) ((kind) == PION_AIO_WRITE ? atomic_load(&g_slow_write) : 0) /* a read is done as ever */
 #define WAITED(is) (atomic_load(&g_waited) ? atomic_load(&g_waited) > 0 : (is))
 int32_t pion_aio_test_switches(void);
 int32_t pion_aio_test_switches(void) { return (int32_t)t_sched->switches; }
@@ -1029,7 +1029,7 @@ int32_t pion_aio_test_at_once(int32_t slow, int32_t waited) {
 #else
 #define AT_ONCE() ((void)0)
 #define WAITS_FIRST() ((void)0)
-#define SLOW_WRITE() 0
+#define SLOW_WRITE(kind) 0
 #define WAITED(is) (is)
 #endif
 #ifndef OWN_ERRNO

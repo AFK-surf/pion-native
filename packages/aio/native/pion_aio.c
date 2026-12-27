@@ -133,9 +133,8 @@ int32_t pion_aio_test_late_sleeps(void) { return t_late_sleeps; }
 int32_t pion_aio_test_late_sleeps(void) { return 0; }
 #endif
 #ifdef __linux__
-static _Atomic int32_t g_deaf; /* see `is_deaf` */
-void pion_aio_test_deaf(int32_t yes) { atomic_store(&g_deaf, yes); }
-#define AS_DEAF() atomic_load(&g_deaf)
+static _Atomic int32_t g_as_deaf, g_deaf_asked;
+#define AS_DEAF() atomic_load(&g_as_deaf)
 #endif
 #endif
 #ifndef AS_DEAF
@@ -826,15 +825,26 @@ static int settle(int fd) { return fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NO
 /* Whether `shutdown` wakes nobody who waits at a listener. Linux wakes them, but gVisor, where many containers run, does not: whoever
  * looks behind it finds nothing there either, so one thread can tell. Asked once, of a listener of its own. Without an answer a
  * bell does no harm. */
+static _Atomic int32_t g_deaf; /* 1: it wakes them, 2: it does not, 0: nobody asked yet */
+#ifdef PION_AIO_TESTING
+int32_t pion_aio_test_deaf(int32_t yes) {
+  atomic_store(&g_as_deaf, yes);
+  atomic_store(&g_deaf, 0);
+  return atomic_exchange(&g_deaf_asked, 0);
+}
+#define ASKED() atomic_fetch_add(&g_deaf_asked, 1)
+#else
+#define ASKED() ((void)0)
+#endif
 static int is_deaf(void) {
-  static _Atomic int32_t known; /* 1: it does, 2: it does not */
-  int32_t k = AS_DEAF() ? 2 : atomic_load_explicit(&known, memory_order_relaxed);
+  int32_t k = atomic_load_explicit(&g_deaf, memory_order_relaxed), n = -1;
   if (k) return k == 2;
+  ASKED();
   struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct pollfd p = {.fd = tcp_socket(AF_INET), .events = POLLIN};
   if (p.fd < 0) return 1;
-  if (!bind(p.fd, (struct sockaddr *)&a, sizeof a) && !listen(p.fd, 1) && !shutdown(p.fd, SHUT_RDWR))
-    atomic_store_explicit(&known, k = poll(&p, 1, 0) == 1 ? 1 : 2, memory_order_relaxed);
+  if (!bind(p.fd, (struct sockaddr *)&a, sizeof a) && !listen(p.fd, 1) && (AS_DEAF() || !shutdown(p.fd, SHUT_RDWR))) n = poll(&p, 1, 0);
+  if (n >= 0) atomic_store_explicit(&g_deaf, k = n ? 1 : 2, memory_order_relaxed);
   close(p.fd);
   return k != 1;
 }

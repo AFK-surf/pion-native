@@ -486,7 +486,7 @@ clocked() {
 
 # The packages of the workspace whose tests open a library that Linux installs, and skip a part without a word
 # elsewhere, and all the others.
-LIB_PKGS="gpu audio_loopback audio_out"
+LIB_PKGS="gpu threep_gpu audio_loopback audio_out"
 test_rest() {
   packages_ready libsqlite3-dev libzstd-dev || return 1
   # Keep varying Map iteration order, but let a failed seep_fs_host simulation be run again.

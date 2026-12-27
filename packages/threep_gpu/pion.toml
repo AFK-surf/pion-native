@@ -1,0 +1,9 @@
+[package]
+name = "threep_gpu"
+version = "0.1.0"
+license = "MIT"
+description = "Thin pure-Pion bridge binding threep (threep-v0.1.0) to pion-native gpu"
+
+[dependencies]
+gpu = { path = "../gpu" }
+threep = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "threep-v0.1.0", subdir = "packages/threep" }

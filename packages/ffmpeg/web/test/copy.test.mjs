@@ -676,6 +676,56 @@ test('plan copy.bytes matches actual copied bytes from packet index', async () =
     `plan.copy.bytes=${out.plan.copy.bytes} actual=${out.bytes}`);
 });
 
+test('plan copy.bytes is never less than what comes, though pictures are decoded earlier than they are shown', async () => {
+  // Key pictures as large as many others, each decoded two pictures before it is shown: one that is left out where a stretch begins, or
+  // counted where the next one does, is seen in the sum.
+  const even = at('num-bytes-b3.mp4');
+  await makeNumberedH264(even, { fileId: 1, frames: 240, gop: 60, bf: 3, highDetail: true, crf: 20, audioHz: 440 });
+  const packets = async (path) => JSON.parse((await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts,dts,size,flags', '-of', 'json', path])).stdout).packets.map((p) => ({ pts: Number(p.pts), dts: Number(p.dts), size: Number(p.size), isKey: p.flags.includes('K') }));
+  const all = await packets(even), tick = all[2].dts - all[1].dts, turn = all[60].pts;
+  const key = Math.min(...all.filter(({ isKey }) => isKey).map(({ size }) => size));
+  assert.ok(all[0].dts < all[0].pts, 'the film has no picture that is decoded before its time');
+  assert.ok(key > 15_000, `its key pictures are too small to be missed: ${key}`);
+  const keysAt = async (name, seconds) => assert.deepEqual((await packets(at(name))).filter(({ isKey }) => isKey).map(({ pts }) => pts / (30 * tick)), seconds, `${name}: when its key pictures are shown`);
+  // The same pictures at an uneven pace, three times as slow from the second key picture on, and before it. Those that make films tell in one of two
+  // ways how much earlier each is decoded: as many places as the first one ('place'), or by as much time.
+  const slower = (t) => `if(lt(${t},${turn}),${t},${turn}+(${t}-${turn})*3)`, faster = (t) => `if(lt(${t},${turn}),${t}*3,${turn * 3}+(${t}-${turn}))`;
+  const paced = async (name, pace, by, seconds) => {
+    const dts = by === 'place' ? pace('DTS') : `${pace(`(N*${tick})`)}-${6 * tick}`;
+    await ffmpeg('-i', even, '-an', '-c', 'copy', '-bsf:v', `setts=pts='${pace('PTS')}':dts='${dts}'`, at(name));
+    await keysAt(name, seconds);
+  };
+  // And one that was cut in the middle of its first group, whose pictures are all in the file: an edit list hides the first second.
+  const hidden = async () => {
+    await ffmpeg('-ss', '1', '-i', even, '-c', 'copy', at('num-bytes-hidden.mp4'));
+    await keysAt('num-bytes-hidden.mp4', [-1, 1, 3, 5]);
+  };
+  await Promise.all([hidden(), ...['place', 'time'].flatMap((by) => [paced(`num-bytes-slower-${by}.mp4`, slower, by, [0, 2, 8, 14]), paced(`num-bytes-faster-${by}.mp4`, faster, by, [0, 6, 8, 10])])]);
+  for (const [name, mores, stretches] of [
+    ['num-bytes-b3', [{}, { volume: 0.99 }], [[[0, 4]], [[2, 8]], [[6, 8]], [[2, 4]], [[4, 6], [0, 2]], [[1, 5]]]],
+    ['num-bytes-hidden', [{}], [[[1, 3]], [[1, 7]], [[5, 7], [1, 3]], [[2, 5.1]]]],
+    ...['place', 'time'].flatMap((by) => [
+      [`num-bytes-slower-${by}`, [{}], [[[0, 2]], [[2, 8]], [[8, 14]], [[8, 14], [2, 8]], [[5, 14.1]]]],
+      [`num-bytes-faster-${by}`, [{}], [[[0, 6]], [[6, 8]], [[8, 10]], [[8, 10], [6, 8]], [[1, 8.1]]]],
+    ]),
+  ]) {
+    for (const cuts of stretches) {
+      for (const more of mores) {
+        const { plan: { copy }, bytes, copied, sound } = await exported(`${name}.mp4`, edit(cuts.map((cut) => cut.map((s) => s * 1e6)), more));
+        const of = `${name}, ${JSON.stringify(cuts)} s, sound ${sound}: ${copy.bytes} planned, ${bytes} made`;
+        assert.equal(copied, true, of);
+        assert.ok(bytes <= copy.bytes, `more came than was said: ${of}`);
+        // (what is encoded anew may come to less than was reckoned with)
+        if (sound !== 'encode' && !copy.smart) assert.ok(copy.bytes - bytes < key / 2, `a picture too many was counted: ${of}, a key picture has ${key}`);
+      }
+    }
+  }
+  // A stretch so short that its start and its end meet the same key picture has none of its own, and the rest is counted as if it were not there.
+  const [alone, beside] = await Promise.all([[[2, 4]], [[2, 4], [5.9995, 6.0005]]].map((cuts) => plan('num-bytes-b3.mp4', edit(cuts.map((cut) => cut.map((s) => s * 1e6)), { volume: 0.99 }))));
+  assert.ok(alone.possible && beside.possible && !beside.smart);
+  assert.ok(beside.bytes >= alone.bytes && beside.bytes - alone.bytes < 100, `${alone.bytes} without it, ${beside.bytes} with it`);
+});
+
 test('pictures of a phone stay upright, and turning them is a change', async () => {
   await ffmpeg('-display_rotation', '90', '-i', at('closed264.mp4'), '-c', 'copy', at('phone.mp4'));
   const out = await exported('phone.mp4', edit([[480_000, END]]));

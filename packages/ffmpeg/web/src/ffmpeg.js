@@ -244,7 +244,7 @@ function jobWork(first, parts) {
   return { cells, texts: encode([...first, ...filters.keys()].map((s) => `${s}\0`).join('')) };
 }
 
-class Reader {
+export class Reader {
   constructor(ff, handle, file) {
     Object.assign(this, { ff, handle, file });
   }
@@ -295,11 +295,15 @@ class Reader {
     return { untilUs: ff.known(0), more };
   }
 
-  /** Whether stream `index` can be cut `atUs` without encoding; `edge`: 0 end, 1 first start, 2 later start. */
+  /**
+   * Whether stream `index` can be cut `atUs` without encoding; `edge`: 0 end, 1 first start, 2 later start. `decodedUs` is when the first picture
+   * is decoded of what begins there, or, where it cannot be cut, at the nearest place that would do (the later one for a start, the earlier one for
+   * an end); null: nothing begins there.
+   */
   cut(index, atUs, edge) {
     const { ff } = this;
     const answer = ff.check(ff.core._pion_ffmpeg_web_reader_cut(this.handle, index, BigInt(Math.round(atUs)), edge, ff.cells), [this.file]);
-    return { answer, nearest: [ff.known(0), ff.known(1)] };
+    return { answer, nearest: [ff.known(0), ff.known(1)], decodedUs: ff.known(2) };
   }
 
   /**
@@ -330,8 +334,13 @@ class Reader {
     return near === null || near.before !== null ? 0 : (near.after ?? 0);
   }
 
-  /** Estimated output bytes of stream `index` in `[startUs, endUs)`, or null if unindexed. */
+  /**
+   * Estimated output bytes of what is decoded of stream `index` in `[startUs, endUs)`, or null if unindexed. A stretch so short that its
+   * start and its end meet the same picture has none of its own: 0. Where it begins may not be known (null, a packet without a time).
+   */
   bytes(index, startUs, endUs) {
+    if (startUs === null || endUs === null) return null;
+    if (endUs <= startUs) return 0;
     const { ff } = this;
     const n = Number(ff.core._pion_ffmpeg_web_reader_bytes(this.handle, index, BigInt(Math.round(startUs)), BigInt(Math.round(endUs))));
     return n < 0 ? null : n;

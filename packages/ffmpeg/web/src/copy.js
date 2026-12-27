@@ -40,6 +40,12 @@ export function usedSources(given, edit) {
 }
 
 /**
+ * What is copied from the cut `start` to the cut `end`, by when it is decoded, since the index of a file tells that alone. Where pictures are
+ * reordered it is earlier than they are shown, by a different time in every film.
+ */
+export const packetsOf = (start, end) => ({ fromUs: start.decodedUs, untilUs: end.decodedUs ?? Number.MAX_SAFE_INTEGER });
+
+/**
  * From when until when the pictures begin on which something lies from `startUs` to `endUs` of their file, `{ fromUs, untilUs }`: the
  * second is when the next one does that is as it was, and the first of all is on screen from the start on. A cut there takes in or leaves out
  * whatever is nearer than `CUT_NEAR_US`, so neither is at a picture that has another one so shortly before it. What a file does not tell of
@@ -659,6 +665,7 @@ export async function planCopy(ff, given) {
             outStartUs: outOffsetUs,
             copyStartUs,
             copyEndUs,
+            packets: packetsOf(startForCopy, end),
             headBridge,
             tailBridge,
           });
@@ -762,12 +769,12 @@ export async function planCopy(ff, given) {
       let audioBytes = 0;
       let indexed = true;
       const videoSpans = smartRuns !== null
-        ? smartRuns.filter((r) => r.copyEndUs > r.copyStartUs).map((r) => ({ file: r.file, startUs: r.copyStartUs, endUs: r.copyEndUs }))
-        : pieces;
+        ? smartRuns.filter((r) => r.copyEndUs > r.copyStartUs).map((r) => ({ file: r.file, startUs: r.copyStartUs, endUs: r.copyEndUs, packets: r.packets }))
+        : pieces.map((piece, i) => ({ ...piece, packets: packetsOf(cuts[i].start, cuts[i].end) }));
       for (const span of videoSpans) {
         const key = joined ? span.file : undefined;
         const src = byFile.get(key);
-        const vb = readers.get(key).bytes(src.info.video, span.startUs, span.endUs);
+        const vb = readers.get(key).bytes(src.info.video, span.packets.fromUs, span.packets.untilUs);
         if (vb === null || vb < 0) { indexed = false; break; }
         videoBytes += vb;
       }

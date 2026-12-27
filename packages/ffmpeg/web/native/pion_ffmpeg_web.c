@@ -549,6 +549,7 @@ typedef struct job {
     int keep_pitch;
     int64_t offset_us;               // where the current part starts in the output
     int video_over, audio_over; // the input is past the end of the part for this stream
+    int past_audio;             // audio packets fed past sound_end_us to anchor initial undated frames
     int begun;                  // the part has a picture: one was decoded, or the caller got a key packet of it
     int pushed;                 // push_video received at least one decoded picture for this part
     int shows;                  // pictures offered to the filters, including `late`, capped at two
@@ -2412,7 +2413,7 @@ static int take_frames(job_t *j, decoder_t *d) {
     reader_t *r = j->r;
     while (d->index >= 0 && !d->done) {
         int before = g_ran_out;
-        int rc = avcodec_receive_frame(d->ctx, r->frame);
+        int rc = receive_frame(r, d, r->frame);
         int lost = too_large(j, d, before);
         if (rc == AVERROR(EAGAIN)) {
             return 0;
@@ -6051,6 +6052,7 @@ static int smart_decode_range(job_t *j, AVPacket **pkts, int n_pkts, int64_t wan
     AVCodecContext *dec = j->r->audio[0].ctx;
     const AVStream *in = j->r->fmt->streams[j->r->audio[0].index];
     avcodec_flush_buffers(dec);
+    undated_reset(&j->r->audio[0].undated);
 
     // Every packet stored in smart_audio_t carries exact contiguous sample units in pts (relative to r->start_us),
     // eliminating coarse container tick jitter (e.g. Matroska's 1 ms time_base).
@@ -6160,6 +6162,7 @@ static int smart_decode_range(job_t *j, AVPacket **pkts, int n_pkts, int64_t wan
         free(tmp_ch[ch]);
     }
     avcodec_flush_buffers(dec);
+    undated_reset(&j->r->audio[0].undated);
     if (rc < 0) {
         for (int ch = 0; ch < sa->channels; ch++) {
             free(out[ch]);
@@ -7447,6 +7450,7 @@ static int enter_part(job_t *j) {
     j->read_us[0] = j->read_us[1] = -1;
     j->video_over = j->video_index < 0;
     j->audio_over = r->audio[0].index < 0;
+    j->past_audio = 0;
     ahead_drop(&j->ahead);
     r->video.next_us = j->start_us;
     r->audio[0].next_us = j->start_us;
@@ -7493,6 +7497,7 @@ static int end_part(job_t *j) {
         if (all[i]->index >= 0 && !(i == 1 && j->copy.audio != NULL)) {
             rc = send(j, all[i], NULL);
             avcodec_flush_buffers(all[i]->ctx);
+            undated_reset(&all[i]->undated);
             all[i]->done = 0;
         }
     }
@@ -7522,6 +7527,7 @@ static int sound_over(job_t *j) {
     j->audio_over = 1;
     int rc = send(j, d, NULL);
     avcodec_flush_buffers(d->ctx);
+    undated_reset(&d->undated);
     d->done = 0;
     return rc;
 }
@@ -8039,10 +8045,18 @@ static int job_step(job_t *j, int for_sound, int64_t *info) {
                 return rc < 0 ? rc : PION_FFMPEG_JOB_PAUSED;
             }
         }
-        j->audio_over = past;
         if (past) {
             is_first(r, &r->audio[0], p); // or a later part takes the next one for it
-            rc = plays(j) ? sound_over(j) : rc;
+            int hold = j->copy.audio == NULL && !r->audio[0].undated.dated && r->audio[0].undated.n > r->audio[0].undated.head &&
+                       j->past_audio < 32;
+            if (hold) {
+                j->past_audio++;
+                rc = send(j, &r->audio[0], p); // anchor initial undated frames before draining
+            }
+            if (rc >= 0 && (!hold || r->audio[0].undated.dated || j->past_audio >= 32)) {
+                j->audio_over = 1;
+                rc = plays(j) ? sound_over(j) : rc;
+            }
         } else {
             rc = j->copy.audio != NULL ? copy_audio(j, p) : send(j, &r->audio[0], p);
         }

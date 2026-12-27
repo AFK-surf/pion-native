@@ -883,6 +883,179 @@ typedef struct { // Rejected packets from the middle of a frame of sound, before
     int needed;    // some would have been heard: an error if no whole one follows
 } sound_rest_t;
 
+// Audio frames that arrived without a timestamp since open or flush (e.g. WMA Pro superframe priming), held until the
+// first dated frame lets us count backward from its timestamp by their sample counts (or EOF / cap releases them as-is).
+#define UNDATED_MAX 128
+
+typedef struct {
+    AVFrame **at;
+    int n, cap, head;
+    int dated; // 1 once a dated frame, EOF, or cap ended initial buffering
+    int ready; // 1 while draining buffered frames in `at[head..n)`
+    int eof;   // 1 if EOF was seen while buffered frames waited
+#if defined(PION_FFMPEG_TESTING)
+    int test_init, test_left;
+#endif
+} undated_t;
+
+#if defined(PION_FFMPEG_TESTING)
+static volatile uint64_t g_undated_test_drop = 0;
+void pion_ffmpeg_test_drop_audio_ts(int n) { a_store64(&g_undated_test_drop, n > 0 ? (uint64_t)n : 0); }
+#endif
+
+static void undated_reset(undated_t *u) {
+    for (int i = u->head; i < u->n; i++) {
+        av_frame_free(&u->at[i]);
+    }
+    u->n = u->head = u->dated = u->ready = u->eof = 0;
+#if defined(PION_FFMPEG_TESTING)
+    u->test_init = u->test_left = 0;
+#endif
+}
+
+static void undated_free(undated_t *u) {
+    undated_reset(u);
+    free(u->at);
+    u->at = NULL;
+    u->cap = 0;
+}
+
+static int undated_push(undated_t *u, AVFrame *f) {
+    if (u->n == u->cap) {
+        int cap = u->cap == 0 ? 16 : u->cap * 2;
+        AVFrame **p = realloc(u->at, (size_t)cap * sizeof(*p));
+        if (p == NULL) {
+            return AVERROR(ENOMEM);
+        }
+        u->at = p;
+        u->cap = cap;
+    }
+    AVFrame *slot = av_frame_alloc();
+    if (slot == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    av_frame_move_ref(slot, f);
+    u->at[u->n++] = slot;
+    return 0;
+}
+
+static void undated_pop(undated_t *u, AVFrame *f) {
+    av_frame_move_ref(f, u->at[u->head]);
+    av_frame_free(&u->at[u->head++]);
+    if (u->head == u->n) {
+        u->head = u->n = u->ready = 0;
+    }
+}
+
+static void undated_backdate(undated_t *u, AVRational tb, int64_t anchor) {
+    if (tb.num <= 0 || tb.den <= 0) {
+        return;
+    }
+    int64_t base = anchor;
+    int64_t samples = 0;
+    int rate = 0;
+    for (int i = u->n - 1; i >= u->head; i--) {
+        AVFrame *h = u->at[i];
+        if (h->sample_rate <= 0 || h->nb_samples <= 0) {
+            break;
+        }
+        if (rate != 0 && h->sample_rate != rate) {
+            base = u->at[i + 1]->best_effort_timestamp;
+            samples = 0;
+        }
+        if (samples > INT64_MAX - h->nb_samples) {
+            break;
+        }
+        rate = h->sample_rate;
+        samples += h->nb_samples;
+        int64_t delta = av_rescale_q(samples, (AVRational){1, rate}, tb);
+        if (delta < 0) {
+            break;
+        }
+        int64_t t = av_sat_sub64(base, delta);
+        h->best_effort_timestamp = t;
+        h->pts = t;
+    }
+}
+
+static int undated_receive(AVCodecContext *ctx, AVRational tb, int hold, undated_t *u, AVFrame *f) {
+    av_frame_unref(f);
+    for (;;) {
+        if (u->ready) {
+            undated_pop(u, f);
+            return 0;
+        }
+        if (u->eof) {
+            return AVERROR_EOF;
+        }
+        int rc = avcodec_receive_frame(ctx, f);
+        if (rc == AVERROR_EOF) {
+            if (u->n > u->head) {
+                u->dated = 1;
+                u->ready = 1;
+                u->eof = 1;
+                continue;
+            }
+            return AVERROR_EOF;
+        }
+        if (rc < 0) {
+            return rc;
+        }
+#if defined(PION_FFMPEG_TESTING)
+        if (!u->test_init) {
+            u->test_init = 1;
+            u->test_left = (int)a_load64(&g_undated_test_drop);
+        }
+        if (u->test_left > 0) {
+            u->test_left--;
+            f->pts = AV_NOPTS_VALUE;
+            f->best_effort_timestamp = AV_NOPTS_VALUE;
+        }
+#endif
+        if (u->dated || !hold) {
+            u->dated = 1;
+            return 0;
+        }
+        int64_t ts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
+        if (ts != AV_NOPTS_VALUE) {
+            u->dated = 1;
+            if (u->n == u->head) {
+                return 0;
+            }
+            undated_backdate(u, tb, ts);
+            rc = undated_push(u, f);
+            if (rc < 0) {
+                av_frame_unref(f);
+                return rc;
+            }
+            u->ready = 1;
+            continue;
+        }
+        if (f->sample_rate <= 0 || f->nb_samples <= 0) {
+            u->dated = 1;
+            if (u->n == u->head) {
+                return 0;
+            }
+            rc = undated_push(u, f);
+            if (rc < 0) {
+                av_frame_unref(f);
+                return rc;
+            }
+            u->ready = 1;
+            continue;
+        }
+        rc = undated_push(u, f);
+        if (rc < 0) {
+            av_frame_unref(f);
+            return rc;
+        }
+        if (u->n - u->head >= UNDATED_MAX) {
+            u->dated = 1;
+            u->ready = 1;
+        }
+    }
+}
+
 typedef struct {
     int delay; // of sound: the samples that its encoder put before the beginning, which the first packet says (`send_sound`)
     int met;   // that packet came by: `first_packet` knows it again by these two
@@ -896,6 +1069,7 @@ typedef struct decoder {
     // Whether its decoder was told to leave samples out and has given none since, and if they lie where the reader was before.
     enum { OWES_NOTHING, OWES_HERE, OWES_ELSEWHERE } owes;
     sound_rest_t rest;
+    undated_t undated;
     AVCodecContext *ctx;
     int64_t next_us; // where the next frame starts if it does not say
     int64_t from_us; // frames that end by then were given before the demuxer had to go back; UNKNOWN = none
@@ -3146,6 +3320,7 @@ static void reader_free(reader_t *r) {
     avcodec_free_context(&r->video.ctx);
     for (int i = 0; i < r->n_audio; i++) {
         avcodec_free_context(&r->audio[i].ctx);
+        undated_free(&r->audio[i].undated);
         swr_free(&r->audio[i].swr);
         av_channel_layout_uninit(&r->audio[i].swr_in);
     }
@@ -5503,6 +5678,25 @@ static int64_t give_passed(reader_t *r, uint8_t **out, int64_t *info) {
     return n;
 }
 
+static int can_hold_undated(const reader_t *r) {
+    if (r->fmt == NULL || r->fmt->iformat == NULL || (r->fmt->iformat->flags & AVFMT_NOTIMESTAMPS) != 0) {
+        return 0;
+    }
+#if !defined(__EMSCRIPTEN__)
+    if (r->capture != NULL) {
+        return 0;
+    }
+#endif
+    return 1;
+}
+
+static int receive_frame(const reader_t *r, decoder_t *d, AVFrame *f) {
+    if (d == &r->video) {
+        return avcodec_receive_frame(d->ctx, f);
+    }
+    return undated_receive(d->ctx, r->fmt->streams[d->index]->time_base, can_hold_undated(r), &d->undated, f);
+}
+
 // One frame of `d` if its decoder has one: its length, 0 when it needs input or is done.
 static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *info) {
     while (d->index >= 0 && !d->done) {
@@ -5512,7 +5706,7 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
         }
 #endif
         int waited = d == &r->video && r->waits; // it is in `r->frame` already
-        int rc = waited ? 0 : avcodec_receive_frame(d->ctx, r->frame);
+        int rc = waited ? 0 : receive_frame(r, d, r->frame);
         if (rc == AVERROR(EAGAIN)) {
             return 0;
         }
@@ -5701,6 +5895,7 @@ static int send_sound(reader_t *r, decoder_t *d, AVPacket *pkt) {
             return AVERROR(ENOMEM); // it did open before
         }
         avcodec_free_context(&d->ctx);
+        undated_reset(&d->undated);
         d->ctx = c;
         d->owes = OWES_NOTHING;
     }
@@ -6519,6 +6714,7 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
         decoder_t *d = decoder_of(r, (int)i);
         if (d != NULL) {
             avcodec_flush_buffers(d->ctx);
+            undated_reset(&d->undated);
             swr_free(&d->swr); // drops the samples it holds
             d->done = 0;
             d->gave = 0;
@@ -6801,6 +6997,7 @@ int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
                     any_not_gave = 1;
                 }
                 avcodec_flush_buffers(d->ctx);
+                undated_reset(&d->undated);
                 swr_free(&d->swr);
                 d->done = 0;
             }
@@ -6822,6 +7019,7 @@ int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
         decoder_t *d = decoder_of(r, (int)i);
         if (d != NULL) {
             avcodec_flush_buffers(d->ctx);
+            undated_reset(&d->undated);
             swr_free(&d->swr);
             d->done = 0;
             d->gave = 0;

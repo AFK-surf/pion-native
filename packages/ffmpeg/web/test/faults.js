@@ -223,6 +223,13 @@ if (typeof VideoEncoder !== 'undefined') {
 const { openJob } = Ffmpeg.prototype;
 Ffmpeg.prototype.openJob = function (...args) {
   const job = openJob.call(this, ...args);
+  if (armed.has('store')) {
+    const { close } = job;
+    job.close = () => {
+      close.call(job);
+      postMessage({ fault: 'closed-job' });
+    };
+  }
   if (!armed.has('slow-step')) return job;
   const { step } = job;
   let part = 0;
@@ -316,6 +323,7 @@ if (typeof FileSystemSyncAccessHandle !== 'undefined') {
     if (armed.has('trace-file')) postMessage({ fault: 'closed-file' });
   };
   FileSystemSyncAccessHandle.prototype.write = function (data, options) {
+    if (take('lose-file')) close.call(this); // as when site data disappears during the write
     const fault = tooMuch(data.length);
     if (fault === null) return write.call(this, data, options);
     const done = write.call(this, data.subarray(0, data.length >> 1), options);

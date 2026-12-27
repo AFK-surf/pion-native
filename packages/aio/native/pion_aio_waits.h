@@ -241,6 +241,7 @@ static int wake_from(shard *h, const void *at, int32_t what, io_t **call) { /* 0
   return 1;
 }
 static AWAY void wake_first(shard *h, const void *at) {
+  CALL_HERE();
   io_t *call = NULL;
   pthread_mutex_lock(&h->mu);
   INSIDE(1);
@@ -321,9 +322,10 @@ int32_t pion_aio_test_owned(void) { return atomic_load(&g_owned); }
 #endif
 QUICK int owned_drop(const void *at, const void *by) { return atomic_load(&g_owned) && owned_take(at, by); }
 /* A task with a tid of its own is the only one that can get -1 for its lock. With the thread's tid, a lock
- * without a mark belongs to the thread itself, even across a group or from before the first Io. */
-static int mutex_ours(shard *h, const void *m, const fiber *f) {
+ * without a mark belongs to the thread itself, even across a group or from before the first Io. `f` runs here. */
+static int mutex_ours(const void *m, const fiber *f) {
   if (f->as) return 1;
+  shard *h = shard_of(m);
   pthread_mutex_lock(&h->mu);
   owned *x = owned_find(h, m);
   int mine = x ? x->by == f : f == &t_sched->first;
@@ -369,11 +371,14 @@ static void lock_waits(void) {
   if (!all_halt()) say_last("aio: membarrier failed\n");
   atomic_store_explicit(&g_lock_waits, 2, memory_order_release);
 }
-static AWAY void mutex_wait(void *m, fiber *f, int64_t *v) {
+static AWAY int mutex_wait(void *m, fiber *f, int64_t *v) { /* 0: it goes on without the others of its thread, and does not have it */
   shard *h = shard_of(m);
   lock_waits();
   for (;;) {
-    if (f->as && mutex_looks(m, v)) return;
+#ifdef HELD
+    if (is_bound(atomic_load(&f->on)) && !helm_give()) return 0; /* it has another one, or a batch */
+#endif
+    if (f->as && mutex_looks(m, v)) return 1;
     gap(0);
     parked p;
     pthread_mutex_lock(&h->mu);
@@ -382,41 +387,91 @@ static AWAY void mutex_wait(void *m, fiber *f, int64_t *v) {
     if (pion_mutex_try_lock(m, v) == 1) {
       ring_drop(ring_at(h, m, TO_LOCK), &p);
       pthread_mutex_unlock(&h->mu);
-      return;
+      return 1;
     }
     pthread_mutex_unlock(&h->mu);
     fiber_wait(f, 0);
     park_off(h, &p);
-    if (pion_mutex_try_lock(m, v) == 1) return;
+    if (pion_mutex_try_lock(m, v) == 1) return 1;
   }
 }
-QUICK int mutex_get(void *m, fiber *f, int64_t *v) {
-  int32_t got = pion_mutex_try_lock(m, v);
-  if (got == 1) return 1;
-  if (got < 0 && mutex_ours(shard_of(m), m, f)) return 0;
-  mutex_wait(m, f, v);
+/* `got`: what the runtime said. 0: the task has it already, and the runtime reports that. Behind this it may be at another thread. */
+static AWAY int mutex_gets(void *m, int32_t got, int64_t *v) {
+  sched *s = t_sched;
+  if (got < 0 && mutex_ours(m, runs_here(s))) return 0;
+  if (s && mutex_wait(m, s->cur, v)) return 1;
+  int64_t was = __real_pion_mutex_lock(m); /* it has the thread for itself */
+  if (v) *v = was;
   return 1;
 }
-QUICK void mutex_leaving(void *m) {
-  sched *s = t_sched;
-  if (!s || s->cur == &s->first) return;
-  if (s->cur->as) s->cur->stays--;
-  else owned_take(m, s->cur); /* such a task never leaves this thread */
+static AWAY int mutex_busy(void *m, int32_t got, int64_t *v) {
+  CALL(WAITS);
+  return mutex_gets(m, got, v);
 }
-int64_t __wrap_pion_mutex_lock(void *m) {
-  sched *s = t_sched;
-  if (!s) return __real_pion_mutex_lock(m);
-  fiber *f = s->cur;
+QUICK int mutex_get(void *m, int64_t *v) { /* 0: the task has it already, and the runtime reports that */
+  int32_t got = pion_mutex_try_lock(m, v);
+  return got == 1 || mutex_busy(m, got, v);
+}
+/* A task that counts as its thread, which it never leaves: to the runtime all of these are one owner. */
+static AWAY int64_t mutex_marked(void *m, fiber *f) {
   int64_t v;
-  if (!mutex_get(m, f, &v)) return __real_pion_mutex_lock(m); /* let the runtime report reentry */
-  if (f->as) f->stays++; /* the thread that locked it must unlock it */
-  else if (f != &s->first) {
-    shard *h = shard_of(m);
-    pthread_mutex_lock(&h->mu);
-    owned_add(h, m, f);
-    pthread_mutex_unlock(&h->mu);
-  }
+  if (!mutex_get(m, &v)) return __real_pion_mutex_lock(m);
+  shard *h = shard_of(m);
+  pthread_mutex_lock(&h->mu);
+  owned_add(h, m, f);
+  pthread_mutex_unlock(&h->mu);
   return v;
+}
+/* A lock counts for the task alone (`stays`). So with a tid of its own it comes in for none of this: when another thread has just taken the
+ * others over, it may as well be bound where it is. Only one that has a group whose seat they took along must not (`fiber.inside`). */
+#ifdef HELD
+static AWAY int64_t mutex_inside(void *m) {
+  CALL(BINDS);
+  int64_t v;
+  int32_t got = pion_mutex_try_lock(m, &v);
+  if (got != 1 && !mutex_gets(m, got, &v)) return __real_pion_mutex_lock(m);
+  runs_inside()->stays++;
+  return v;
+}
+#endif
+/* Whoever it is: the thread itself, a task that is over and lets go of what it had, or one that did not get it at once. */
+static AWAY int64_t mutex_any(void *m) {
+  fiber *f = runs_now();
+  if (f && !f->as && f != &t_sched->first) return mutex_marked(m, f);
+#ifdef HELD
+  if (f && f->inside) return mutex_inside(m); /* what goes with it may open a group as well */
+#endif
+  int64_t v;
+  if (!f || !mutex_get(m, &v)) return __real_pion_mutex_lock(m);
+  if (f->as) f->stays++;
+  return v;
+}
+/* Nearly all are tasks with a tid of their own that find it free. So these come first, and keep nothing in a register over a call. */
+int64_t __wrap_pion_mutex_lock(void *m) {
+  fiber *f = runs_task();
+  if (!f) return HAS_TASKS() ? mutex_any(m) : __real_pion_mutex_lock(m);
+  if (!f->as) return mutex_marked(m, f);
+#ifdef HELD
+  if (f->inside) return mutex_inside(m);
+#endif
+  int64_t v;
+  if (pion_mutex_try_lock(m, &v) != 1) return mutex_any(m);
+#ifdef HELD
+  f = runs_task(); /* the same */
+#endif
+  f->stays++; /* the thread that locked it must unlock it */
+  return v;
+}
+static AWAY void mutex_leaves(void *m) {
+  fiber *f = runs_now();
+  if (f && f->as) __atomic_store_n(&f->stays, f->stays - 1, __ATOMIC_RELAXED); /* `helm_seen` may read it just then */
+  else if (f && f != &t_sched->first) owned_take(m, f);
+}
+QUICK void mutex_leaving(void *m) {
+  fiber *f = runs_task();
+  if (f && f->as) __atomic_store_n(&f->stays, f->stays - 1, __ATOMIC_RELAXED); /* here too */
+  else if (f) owned_take(m, f);
+  else if (HAS_TASKS()) mutex_leaves(m);
 }
 /* Even a thread that took the lock before any Io opened comes here. All changes to `waiting` read
  * and write it with acquire and release. If the wait joined first we go through the shard's lock.
@@ -438,17 +493,20 @@ void __wrap_pion_mutex_set_and_unlock(void *m, int64_t v) {
   mutex_left(m);
 }
 void __wrap_pion_mutex_set(void *m, int64_t v) {
-  if (!t_sched) __real_pion_mutex_set(m, v);
-  else if (!mutex_get(m, t_sched->cur, NULL)) {
-    __real_pion_mutex_set(m, v); /* the caller keeps its lock */
-    return;
-  } else __real_pion_mutex_set_and_unlock(m, v);
+  if (!HAS_TASKS()) __real_pion_mutex_set(m, v);
+  else {
+    if (!mutex_get(m, NULL)) {
+      __real_pion_mutex_set(m, v); /* the caller keeps its lock */
+      return;
+    }
+    __real_pion_mutex_set_and_unlock(m, v); /* and no call in between, so it is at the same thread still */
+  }
   mutex_left(m);
 }
 
 /* ---- The end of a scope, sleeping ---- */
 void __wrap_pion_scope_spawn(void *scope, void (*fn)(void *), void *env) {
-  if (t_sched) {
+  if (HAS_TASKS()) {
     shard *h = shard_of(scope);
     pthread_mutex_lock(&h->mu);
     if (!owned_find(h, scope)) owned_add(h, scope, NULL);
@@ -457,28 +515,35 @@ void __wrap_pion_scope_spawn(void *scope, void (*fn)(void *), void *env) {
   __real_pion_scope_spawn(scope, fn, env);
 }
 static int32_t end_scope(void *scope) { __real_pion_scope_end(scope); return 0; }
-void __wrap_pion_scope_end(void *scope) {
-  if (owned_drop(scope, NULL) && t_sched) fiber_aside(end_scope, scope); /* it joins threads, which may wait for a task here */
-  else __real_pion_scope_end(scope);
+static AWAY int scope_aside(void *scope) { /* it joins threads, which may wait for a task here. 0: there is none, or no thread for that */
+  CALL(WAITS);
+  return t_sched && !fiber_aside_or(end_scope, scope, 1);
 }
-void __wrap_pion_sleep_ms(void *w, int32_t ms) {
-  (void)w;
-  if (!t_sched) { /* as the runtime does it */
-#ifdef _WIN32
-    if (ms > 0) Sleep((DWORD)ms);
-#elif defined(__APPLE__) /* or rather as it means to, see `poll_until` */
-    int64_t until = now_ns() + (ms > 0 ? ms * INT64_C(1000000) : 0);
-    while (ms > 0 && poll_until(NULL, 0, until) < 0 && errno == EINTR) {}
-#else
-    struct timespec t = {ms / 1000, ms % 1000 * 1000000L};
-    while (ms > 0 && nanosleep(&t, &t) && errno == EINTR) {}
-#endif
-    return;
-  }
+void __wrap_pion_scope_end(void *scope) {
+  if (!owned_drop(scope, NULL) || !scope_aside(scope)) __real_pion_scope_end(scope);
+}
+static AWAY int task_sleeps(int32_t ms) { /* 0: this is none */
+  CALL(WAITS);
+  if (!t_sched) return 0;
   fiber *me = t_sched->cur;
   int64_t end = now_ns() + (ms > 0 ? ms * INT64_C(1000000) : 0);
   if (ms <= 0) fiber_turn();
   me->firm = 1;
   while (now_ns() < end) fiber_sleep(end);
   me->firm = 0;
+  return 1;
+}
+void __wrap_pion_sleep_ms(void *w, int32_t ms) {
+  (void)w;
+  if (task_sleeps(ms)) return;
+  /* As the runtime does it. */
+#ifdef _WIN32
+  if (ms > 0) Sleep((DWORD)ms);
+#elif defined(__APPLE__) /* or rather as it means to, see `poll_until` */
+  int64_t until = now_ns() + (ms > 0 ? ms * INT64_C(1000000) : 0);
+  while (ms > 0 && poll_until(NULL, 0, until) < 0 && errno == EINTR) {}
+#else
+  struct timespec t = {ms / 1000, ms % 1000 * 1000000L};
+  while (ms > 0 && nanosleep(&t, &t) && errno == EINTR) {}
+#endif
 }

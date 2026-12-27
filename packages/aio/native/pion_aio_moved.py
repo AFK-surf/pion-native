@@ -8,15 +8,15 @@ and a test does only if a task moves at just that wait. So this compiles the lib
 each system, follows every such address on every way through the functions, and tells where one is used behind such a wait.
 
   pion_aio_moved.py [gcc-linux ...]     with all of COMPILERS, or only with these. Ends with 1 if there is a use that is not in KNOWN
-  pion_aio_moved.py -e [...]            as if a task, and what switches between them, could go on at another thread behind each switch.
-                                        So it will be once a thread's tasks can be handed to another one; no such use is known as right
+  pion_aio_moved.py -e [...]            as if all systems were like Linux, where another thread may take over the tasks of one that is held up
+                                        (`pion_aio_held.h`): behind each switch a task may be at another thread, and so may what switches
 
 `ZIG` (0.17), `MINGW_CC` and `ARM64_CC` say where those compilers are if they are not in PATH. It takes up to a minute on four
 processors. Run it before a review of whatever switches tasks or waits, and before each release of the package.
 
-Behind which calls a task may be at another thread: those that lead to `fiber_jump` in a function that sets `roams` of a `fiber`, and
-further down in what does the switch for it; those that may run the program's own code, which may wait (THEIRS), but for those in
-STILL; and those of whoever calls such a function.
+Behind which calls a task may be at another thread: on Linux all that lead to `fiber_jump`, but for those in STAY. Elsewhere those that do
+in a function that sets `roams` of a `fiber`, and further down in what does the switch for it. And those that may run the program's own
+code, which may wait (THEIRS), but for those in STILL; and those of whoever calls such a function.
 
 What is told as a use: behind the wait, to read or write at such an address, to compare it or to work something out of it, to put it
 anywhere, to give it to a function, in memory too, or to answer with it. And before the wait too, to put it into other memory than the
@@ -44,11 +44,16 @@ FLAGS = "-std=c11 -O2 -w -fno-jump-tables -g1 -fverbose-asm".split()
 # In these a variable of the thread is used behind a wait, and that is right for the reason given. `errno` never is.
 KNOWN = {
     "batch_run": "it waits only for an `Io` of `Single`, and whoever opened the batch stays at its thread (`stays`): no other task can use one, since it is not `Send`",
-    "hand_main": "it notes which thread it is, on Windows by such an address (`pthread_self`), and runs no task",
+    "hand_main": "it notes which thread it is, on Windows by such an address (`pthread_self`), and in a `sched` that it takes over what is this thread's; no task runs on its stack",
+    **dict.fromkeys(("helm_give", "hired_main"), "a `sched` notes where its own thread keeps its gate, for whoever takes over"),
+    "pion_aio_batch_wait": "whoever opened the batch stays at its thread, as with `batch_run`",
     "sched_enter": "a `sched` notes where its own thread keeps `t_task`, for whoever lists the tasks of the program",
 }
-# These switch tasks, too, but come back at their own thread, for the reason given: with `-e` nothing counts as moved behind a call of one.
-STAY = {}
+# These switch tasks, too, but come back at their own thread, for the reason given: nothing counts as moved behind a call of one.
+STAY = {
+    "fiber_alone": "only a thread without `seats` calls it, and nobody ever takes over the tasks of such a one",
+    "helm_park": "it comes back on the thread's own stack, which never goes to another thread",
+}
 RUNS = {"fiber_once"} # calls the task's own code, and behind that another task goes on in the same call
 # What may run the program's own code, which may wait: a call through a pointer, and what lets go of an object. But not in these functions, for the reason given.
 THEIRS = {"*", "pion_rc_dec"}
@@ -57,6 +62,7 @@ STILL = {
     "fiber_jump": "that is the switch itself",
     "fiber_pool": "it calls what the library does with a file, where no thread is left for that",
     "grow": "it lets go of plain memory, with nothing to be called at its end",
+    "pion_aio_task_start": "it lets go of a closure that whoever called it has as well: so nothing goes",
     "program_index": "it reads the names in the program's own file, with a function for that kind of file",
     "ring_now": "it wakes whoever waits for a word, with a function that older systems do not have",
     "thread_sleep": "it waits for a word, with a function that older systems do not have",
@@ -647,6 +653,7 @@ def those_that_wait(code, offset, size, moves, every):
 def look_through(text, source, every):
     """All uses in what a compiler wrote, each as (function, line in the source, whose address it is, what is wrong), and how many functions wait. `source`: what it was made of."""
     code, (moves, outs) = Code(text), told_by(source)
+    every = every or "helm_takes(" in source
     offset, size = map(int, re.search(r"pion_aio_roams\"?:\s*\.(?:long|word)\s+(\d+).*\s+\.(?:long|word)\s+(\d+)", text).groups())
     waits = those_that_wait(code, offset, size, moves, every)
     known = Known(waits, {(f, code.outs[0]) for f in ANSWERS}, set(), {(f, code.given[0], w, code.outs[0]) for f in SAME for w in (False, True)}, outs)
@@ -688,7 +695,7 @@ def main(args):
         for n, job in [(n, pool.submit(look_at, n, out, "-e" in args)) for n in names]:
             try: uses, many = job.result()
             except SystemExit as e: sys.exit(f"{n}: {e}")
-            known = collections.Counter(plain(f) for f, _, whose, _ in uses if plain(f) in KNOWN and whose not in ERRNO and "-e" not in args)
+            known = collections.Counter(plain(f) for f, _, whose, _ in uses if plain(f) in KNOWN and whose not in ERRNO)
             bad = [f"  {f}, {what}" for f, _, whose, what in uses if plain(f) not in ITS_OWN and (whose in ERRNO or plain(f) not in known)]
             missed = broken - {plain(f) for f, _, whose, _ in uses if whose in ERRNO or "errno" not in f}
             failed |= bool(bad or missed)

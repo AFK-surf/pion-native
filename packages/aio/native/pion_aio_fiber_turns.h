@@ -106,7 +106,10 @@ int64_t pion_aio_test_stay(void) {
 int64_t pion_aio_test_overdue(void) { return atomic_exchange(&g_overdue, 0); }
 /* What this thread has counted so far of how far apart its tasks are, and of how long their turns take. */
 int32_t pion_aio_test_counted(void);
-int32_t pion_aio_test_counted(void) { return t_sched->nfar + t_sched->fewer; }
+int32_t pion_aio_test_counted(void) {
+  CALL(WAITS);
+  return t_sched->nfar + t_sched->fewer;
+}
 #undef CREW
 #undef FAR_APART
 #undef ROUND

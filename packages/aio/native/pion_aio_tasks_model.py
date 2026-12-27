@@ -13,6 +13,10 @@ right there. (On arm64 two copies have to be alike each time, and all threads ha
 same at that moment, unless it was changed in front of it and changed back behind.) Threads change tasks as often as they like: of the
 numbers only the order counts, so there is an end all the same.
 
+With `held` another thread takes over what the one has while a task runs there (`pion_aio_held.h`), as often as you like: that task goes on by itself,
+and later lies among the others again. In this setup the one that is taken over from may also find no thread, and all is as before. What a
+look finds where the thread before kept its task it may take for anything.
+
   pion_aio_tasks_model.py                 all setups, and each fix taken back in turn, which has to be found
   pion_aio_tasks_model.py <setup> [fix]   one of them, with the shortest way there
 """
@@ -23,6 +27,7 @@ SETUPS = {
     'one':   dict(threads=1),
     'two':   dict(threads=2), # each may take the task along
     'first': dict(threads=1, first=True), # `F` is what the thread does outside of tasks
+    'held':  dict(threads=1, held=True),  # another thread takes over from the one, while `F` runs there or while it waits
 }
 # each is one thing the code does; without it the model has to find a place that is wrong: in the setup named here
 FIXES = {
@@ -42,27 +47,34 @@ FIXES = {
     'here':     ('two', 'the copy asks whether that is the number of the thread it is at'),
     'nth':      ('two', 'and whether it still is at the end'),
     'idler':    ('first', 'only from a task a thread goes to the idler. So what it did outside of them lies still there, though it runs none'),
+    'left':     ('held', 'whoever takes over writes 0 for that number into the task that goes on by itself'),
+    'taken':    ('held', 'and counts that as a switch'),
+    'early':    ('held', 'both before it says that the thread is at another one (`cur`)'),
+    'whose':    ('held', 'it also says where that thread keeps which task it runs (`sched.runs`), which is another place now'),
 }
 
 # A state is (threads, f, look).
-#   thread: the steps that are to come, each group in any order; on whose stack it is; `cur`; `t_task`; and to whom it goes
+#   thread: the steps that are to come, each group in any order; on whose stack it is; `cur`; `*runs`; and to whom it goes
 #   f:      `on`, `nth`, `at`, the two words, the number of this rest or, while it runs, of the next one, and how it rests, 0: it runs
 #   look:   the piece, and which of it are copied; `switches` and `enters` (1: still the same, 0: not any more, 2: that does not matter);
-#           `cur`, `*runs` and `nth`; `at` and the words; and the first rest that it could see
+#           `cur`, `*runs` and `nth`; `at` and the words; the first rest that it could see; and whether `runs`, as it was read, still is so
 STEPS = {'c': 'says to whom it goes', 's': 'counts that', 'n': 'writes its number', 'a': 'writes where it stops', 'j': 'goes there',
          'r': 'writes which task it runs', 'z': 'falls asleep', 'w': 'says that it is awake', 'e': 'counts that', 'o': 'ends its task',
-         'low': 'writes to the stack', 'high': 'writes to the stack above', 't': 'takes the task along'}
-RESTS, SLEEPS = 1, 2
+         'low': 'writes to the stack', 'high': 'writes to the stack above', 't': 'takes the task along', 'x': 'loses the others to a new one',
+         'u': 'writes 0 into the held task', 'v': 'says that it is at none', 'p': 'says where it keeps which task it runs',
+         'k': 'keeps them all, since there is no new one', 'b': 'writes where the held task stops', 'i': 'has it among the others again'}
+RESTS, SLEEPS, ALONE, STOPS = 1, 2, 3, 4 # the last two: it goes on by itself, or is about to end that
 OTHERS = -1 # where another one sleeps
+ANYTHING = -2 # what lies where a thread kept its task that has lost the others
 class Model:
-    def __init__(self, threads, first=False, off=()):
-        self.threads, self.several, self.first, self.has = threads, threads > 1, first, {fix: fix not in off for fix in FIXES}
+    def __init__(self, threads, first=False, held=False, off=()):
+        self.threads, self.several, self.first, self.held, self.has = threads, threads > 1 or held, first, held, {fix: fix not in off for fix in FIXES}
         self.t = {F: 0 if first else F, Q: Q, IDLER: 0} # what `t_task` is there
         has = self.has
         self.front = 'c' * has['says'] + 's' + 'r' * (not has['there'])
         self.back = 'c' * (not has['says']) + 'r' * has['there']
         self.wakes = ('w', 'e') if has['awake'] else ('e', 'w')
-        counts, who = ('switches', 'enters'), [('asleep',), ('cur',), ('runs',)]
+        counts, who = ('switches', 'enters'), [('asleep', 'whose')[:1 + held], ('cur',), ('runs',)]
         front = ([counts] + who if has['first'] else who + [counts]) + [('at', 'on', 'nth')[:1 + 2 * self.several], ('low', 'high')]
         rear = [('cur',)] * has['cur2'] + [('runs',)] * has['runs2']
         self.pieces, self.rear = front + [('nth',)] * self.several + (rear if has['then'] else rear[::-1]) + [counts], len(front)
@@ -76,7 +88,7 @@ class Model:
         if ns[-1] == len(ns) - 1: return st
         to = {n: i for i, n in enumerate(ns)}
         to[None], to[OTHERS] = None, OTHERS
-        return T, f[:2] + tuple([to[x] for x in f[2:6]]) + f[6:], k and k[:7] + tuple([to[x] for x in k[7:11]])
+        return T, f[:2] + tuple([to[x] for x in f[2:6]]) + f[6:], k and k[:7] + tuple([to[x] for x in k[7:11]]) + k[11:]
 
     def next(self, st):
         """All that may come next: who, what, the state, and whether a place that is told then is right."""
@@ -86,6 +98,7 @@ class Model:
                 l = k
                 if k and not x and what == 's' and k[2] == 1: l = self.kept(k[:2] + (0,) + k[3:])
                 if k and not x and what == 'e' and k[3] == 1: l = self.kept(k[:3] + (0,) + k[4:])
+                if k and what == 'p' and self.has['whose'] and k[11]: l = k[:11] + (0,)
                 yield x, what, (T[:x] + (t,) + T[x + 1:], g, l), None
             if f[6] == RESTS and f[0] != x and not any(t[4] == F for t in T): yield x, 't', (T, (x,) + f[1:], k), None
         for what, l, right in self.look(T[0], f, k): yield 'look', what, (T, f, l), right
@@ -95,9 +108,15 @@ class Model:
         todo, here, cur, runs, to = t
         on, nth, at, low, high, n, rests = f
         ready = low == high == n
-        if here == F and not rests: # each word in two steps; what lies there in between is of no rest
-            if low != n: yield 'low', t, (on, nth, at, n if low is None else None, high, n, 0)
-            if high != n: yield 'high', t, (on, nth, at, low, n if high is None else None, n, 0)
+        if rests == ALONE and ready: yield 'b', t, (on, nth, None, low, high, n, STOPS)
+        if rests == STOPS: yield 'i', t, (on, nth, n, low, high, n, RESTS)
+        if self.held and not todo and (here == Q or here == F and not rests):
+            left = 'u' * (here == F and self.has['left']) + 's' * self.has['taken']
+            yield 'x', (tuple([x for x in ((left, 'vp') if self.has['early'] else (left + 'vp',)) if x]), 0, cur, runs, 0), f[:6] + (ALONE,) if here == F else f
+        if self.held and todo == ('vp',) and rests == ALONE and cur == F: yield 'k', ((), F, F, F, 0), (on, 1) + f[2:6] + (0,)
+        if here == F and not rests or rests == ALONE: # each word in two steps; what lies there in between is of no rest
+            if low != n: yield 'low', t, (on, nth, at, n if low is None else None, high, n, rests)
+            if high != n: yield 'high', t, (on, nth, at, low, n if high is None else None, n, rests)
         goes = [(todo, to)]
         if not todo:
             goes = []
@@ -108,7 +127,7 @@ class Model:
                 todo = (self.front, number) if self.has['after'] else (self.front + number,)
                 goes.append((tuple([x for x in todo + ('a' * (here == F), 'j', self.back) if x]), y))
             if self.first and here == runs == Q: yield 'o', ((), here, cur, 0, 0), f
-            if here != F or ready: yield 'z', (self.wakes, here, cur, runs, 0), f[:6] + (SLEEPS,) if here == F else f
+            if here and (here != F or ready): yield 'z', (self.wakes, here, cur, runs, 0), f[:6] + (SLEEPS,) if here == F else f
         for todo, y in goes:
             for step in todo[0]:
                 left = todo[0].replace(step, '')
@@ -117,7 +136,10 @@ class Model:
                 if step == 'c': was = y
                 elif step == 'n': g = (on, 1 + x * self.has['number']) + f[2:]
                 elif step == 'a': g = (on, nth, None, low, high, n, 0)
-                elif step == 'r': r = self.t[y]
+                elif step == 'r': r = self.t[y] if runs != ANYTHING else runs
+                elif step == 'u': g = (on, 0) + f[2:]
+                elif step == 'v': was = 0
+                elif step == 'p': r = 0 if self.has['whose'] else ANYTHING
                 elif step == 'j':
                     if here == F and not ready: continue
                     if here == F: g = (on, nth, n, low, high, n, RESTS)
@@ -135,7 +157,7 @@ class Model:
     def look(self, t, f, k):
         """What the look copies next, in the order of `look_add`; and behind the last piece what `look_judge` says."""
         if not k:
-            yield 'begins', (0, 0, 2, 2, 0, None, 0, None, None, None, f[5]), None
+            yield 'begins', (0, 0, 2, 2, 0, None, 0, None, None, None, f[5], 1), None
             return
         todo, here, cur, runs, to = t
         has, (piece, mask) = self.has, k[:2]
@@ -145,11 +167,13 @@ class Model:
             if mask >> i & 1: continue
             l = list(k)
             l[1] = mask | 1 << i
+            if w in ('runs', 'runs2') and not k[11]: runs = ANYTHING
             if l[1] == (1 << len(words)) - 1: l[:2] = piece + 1, 0
             if piece < self.rear:
                 if w == 'switches': l[2] = 1 if has[w] else 2
                 elif w == 'enters': l[3] = 1 if has[w] else 2
                 elif w == 'asleep': l[7] = None if 'w' not in todo else f[5] if here == F else OTHERS
+                elif w == 'whose': l[11] = 1
                 elif w == 'cur':
                     if cur == F and l[7] is None and has[w]: continue # it runs
                     l[4] = cur

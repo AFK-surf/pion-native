@@ -43,6 +43,7 @@ static socklen_t addr_in(const int64_t *in, int six, struct sockaddr_storage *a)
 
 /* `names`: 0 only an address, 1 also a name, which waits for the system's resolver. How many there are, at most `max`. */
 int32_t pion_aio_lookup(int64_t io, const void *host, int32_t len, int32_t port, int32_t names, void *out, int32_t max) {
+  CALL(WAITS);
   struct addrinfo *all;
   int32_t e = names ? real_io(io) : 0, n = 0;
   if (!e && names && take_cancel(task_in(io))) e = CANCELED;
@@ -155,6 +156,7 @@ static int udp_socket(io_t *io, const struct sockaddr *a, socklen_t len) {
 #endif
 }
 int64_t pion_aio_udp_open(int64_t io, const void *host, int32_t len, int32_t port) {
+  CALL(WAITS);
   struct addrinfo *all;
   int32_t e = real_io(io);
   if (!e) e = resolve(host, len, port, 1, &all);
@@ -253,7 +255,7 @@ static int32_t udp_recv(slot *s, task *t, uint8_t *p, int32_t len, struct sockad
     struct iovec v = {p, (size_t)len};
     struct msghdr m = {.msg_name = from, .msg_namelen = sizeof *from, .msg_iov = &v, .msg_iovlen = 1};
     ssize_t n = recvmsg(s->fd, &m, MSG_DONTWAIT);
-    int e = errno;
+    int e = this_errno();
     if (is_closing(s)) return CLOSED;
     /* A socket that `close` shut down reads as an empty one from nowhere, which the look above has seen. */
     if (n >= 0) { *cut = (m.msg_flags & MSG_TRUNC) != 0; return (int32_t)n; }
@@ -265,8 +267,10 @@ static int32_t udp_recv(slot *s, task *t, uint8_t *p, int32_t len, struct sockad
 }
 #endif
 int32_t pion_aio_send_to(int64_t io, int64_t h, const void *p, int32_t len, const void *to, int64_t ms) {
+  CALL(WAITS);
   slot *s = target_of(io, h, K_UDP);
   if (!s) return CLOSED;
+  task *t = task_in(io);
   int64_t a[4];
   struct sockaddr_storage at;
   memcpy(a, to, sizeof a);
@@ -275,20 +279,22 @@ int32_t pion_aio_send_to(int64_t io, int64_t h, const void *p, int32_t len, cons
 #ifdef FIBERS
   if (t_sched) fiber_turn_amid();
 #endif
-  if (!r) r = udp_send(s, task_in(io), p, len, (const struct sockaddr *)&at, alen, deadline_of(ms));
+  if (!r) r = udp_send(s, t, p, len, (const struct sockaddr *)&at, alen, deadline_of(ms));
   unpin(s);
   return r;
 }
 /* `out`: the address as elsewhere, and behind it whether the datagram was longer than the buffer. */
 int32_t pion_aio_receive_from(int64_t io, int64_t h, void *p, int32_t len, void *out, int64_t ms) {
+  CALL(WAITS);
   slot *s = target_of(io, h, K_UDP);
   if (!s) return CLOSED;
+  task *t = task_in(io);
   struct sockaddr_storage from = {0};
   int32_t cut = 0, r = INVALID;
 #ifdef FIBERS
   if (t_sched) fiber_turn();
 #endif
-  if (len > 0) r = udp_recv(s, task_in(io), p, len, &from, &cut, deadline_of(ms));
+  if (len > 0) r = udp_recv(s, t, p, len, &from, &cut, deadline_of(ms));
   if (r >= 0) {
     int64_t all[5];
     addr_out(&from, all);

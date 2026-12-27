@@ -40,10 +40,6 @@ typedef struct sending {
   _Atomic int64_t beat;          /* its thread had changed tasks so often when it stopped */
 #endif
 } sending;
-#ifndef FIBERS /* there only threads wait, and they stay what they are */
-#define AWAY __attribute__((noinline))
-#define INSIDE(n) ((void)0)
-#endif
 #ifdef _WIN32
 typedef WSABUF part;
 typedef ULONG part_len;
@@ -73,7 +69,15 @@ void pion_aio_test_send_gap(send_gap_f *f);
 void pion_aio_test_send_gap(send_gap_f *f) { atomic_store(&g_send_gap, f); }
 static int64_t send_gap(int32_t at, int64_t n) {
   send_gap_f *f = atomic_load(&g_send_gap);
-  return f ? f(at, n) : n;
+  if (!f) return n;
+#ifdef FIBERS
+  hooked(1);
+#endif
+  n = f(at, n);
+#ifdef FIBERS
+  hooked(-1);
+#endif
+  return n;
 }
 static int64_t ms_left(int64_t deadline) { return deadline == FOREVER ? -1 : deadline > now_ns() ? (deadline - now_ns()) / 1000000 + 1 : 0; }
 /* How often the lock of a line was taken, a call had the parts of several, how many those were, one came into a line, was called
@@ -219,7 +223,7 @@ static int is_soon(int64_t beat, int64_t stopped, uint32_t rested) {
   return beat - stopped > 1 && turns > 1 && turns < 0xf0000000; /* above that `rested` is the newer one: it has just begun again */
 }
 static int comes_soon(const sched *home, const sending *x) {
-  int64_t beat = atomic_load(&home->beat); /* first, so that `rested` is no older */
+  int64_t beat = __atomic_load_n(&home->switches, __ATOMIC_SEQ_CST); /* first, so that `rested` is no older */
   return is_soon(beat, atomic_load_explicit(&x->beat, memory_order_relaxed), atomic_load_explicit(&home->rested, memory_order_relaxed));
 }
 #ifdef PION_AIO_TESTING
@@ -407,11 +411,11 @@ static AWAY int32_t lead(slot *s, task *t, sending *me, int64_t deadline) {
 
 /* ---- In the line ---- */
 /* Until it is woken, was canceled or its time is over: whether its descriptor told of something. A task may be at another thread
- * behind that, but not one with a limit, of which its own thread alone knows. */
+ * behind that. */
 static AWAY int line_sleep(sending *me, int64_t deadline) {
 #ifdef FIBERS
   if (me->f) {
-    atomic_store_explicit(&me->beat, atomic_load_explicit(&t_sched->beat, memory_order_relaxed), memory_order_relaxed);
+    atomic_store_explicit(&me->beat, SWITCHES(t_sched), memory_order_relaxed);
     if (me->goes || deadline == FOREVER) fiber_wait(me->f, !me->goes);
     else fiber_sleep(deadline);
     return 0;
@@ -471,8 +475,8 @@ static AWAY int32_t send_behind(slot *s, task *t, const uint8_t *p, int32_t len,
   int thread = 1;
 #ifdef FIBERS
   if (t_sched) {
-    if (!deadline) fiber_turn_amid(); /* it may go round without waiting */
     me.f = t_sched->cur;
+    if (!deadline) fiber_turn_amid(); /* it may go round without waiting */
     thread = 0;
   }
 #endif

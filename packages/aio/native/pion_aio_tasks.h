@@ -162,7 +162,9 @@ static int piece_by_piece(slice *one) {
   size_t most = (size_t)atomic_load(&g_piece);
   if (!f) return 0;
   if (most && one->iov_len > most) one->iov_len = most;
+  hooked(1);
   f(one->iov_base, one->iov_len);
+  hooked(-1);
   return 1;
 }
 #else
@@ -282,8 +284,8 @@ _Static_assert(offsetof(sched, runs) == offsetof(sched, asleep) + offsetof(state
 /* The pieces of a look, in this order. Behind the stack come the four of `rear`. While its thread is not known there is only the head. */
 enum { P_COUNTS, P_STATE, P_CUR, P_RUNS, P_HEAD, P_STACK };
 typedef struct { counts n; state is; fiber *cur; task *runs; } front;
-typedef struct { uint32_t nth; int32_t stays; fiber *cur; task *runs; counts n; } rear;
-_Static_assert(offsetof(rear, cur) == offsetof(fiber, stays) + sizeof(int32_t) - offsetof(fiber, nth), "as they lie in a fiber");
+typedef struct { uint32_t nth, beside; fiber *cur; task *runs; counts n; } rear; /* `beside`: what lies there in a fiber */
+_Static_assert(offsetof(rear, cur) <= HEAD - offsetof(fiber, nth), "all of that lies in a fiber");
 #define STACK_PIECES (STACK_MOST / 4096 + 1) /* of a stack whose end is not known: there it breaks off at a page */
 #define LOOKS (PIECES / (P_STACK + 5))
 /* arm64 may show what another thread wrote in another order. So there it counts only if two copies, one after the other, are alike. In
@@ -800,9 +802,9 @@ static void threads_find(listing *l, const sched *but) {
   }
 }
 /* Whoever asks. It runs, but where is known: up from `frame`, see `GOES_UP_FROM`. */
-static void asker_tell(listing *l, sched *s, uintptr_t frame) {
-  entry w = {.f = s->cur, .t = s->cur->of, .on = s};
-  uintptr_t top = (uintptr_t)s->cur->stack;
+static void asker_tell(listing *l, fiber *f, uintptr_t frame) {
+  entry w = {.f = f, .t = f->of};
+  uintptr_t top = (uintptr_t)f->stack;
   if (!w.t) return;
   size_t size = stack_size(frame, top);
   l->npieces = 0;
@@ -1046,8 +1048,12 @@ static size_t listing_make(listing *l, int32_t most, uintptr_t frame) {
   if (n > most) n = most;
 #ifdef FIBERS
   sched *s = frame ? t_sched : NULL;
-  tasks_sort(l, n, s ? s->cur : NULL);
-  if (s) asker_tell(l, s, frame);
+  fiber *me = s ? s->cur : NULL;
+#ifdef HELD
+  if (frame && !s) me = t_helm.held;
+#endif
+  tasks_sort(l, n, me);
+  if (me) asker_tell(l, me, frame);
   threads_find(l, s && s->cur == &s->first ? s : NULL);
   looks(l);
 #else
@@ -1061,6 +1067,7 @@ static size_t listing_make(listing *l, int32_t most, uintptr_t frame) {
 __attribute__((noinline)) void *pion_aio_tasks(void *len) {
 #ifdef FIBERS
   uintptr_t frame = GOES_UP_FROM();
+  CALL(NO_WAIT);
 #else
   uintptr_t frame = 0;
 #endif

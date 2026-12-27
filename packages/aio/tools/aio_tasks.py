@@ -535,6 +535,10 @@ class Listing:
             return
         if not cur:
             if task and integer(data, d.owner):
+                if not integer(data, d.nth):
+                    # It keeps a thread for itself: `helm_parts` in pion_aio_held.h.
+                    self.add(task, "running", self.entry(closure))
+                    return
                 # As in look_judge, the saved stack of a task that can move
                 # must be from this thread. It may be running elsewhere.
                 number = integer(self.read(sched + d.number, 4))

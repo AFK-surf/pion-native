@@ -72,8 +72,8 @@ static __attribute__((noinline)) uint64_t own_make(owns **all, uint32_t *of, uin
   return v;
 }
 uint64_t __wrap_pion_tl_get(uint32_t *of, uint64_t (*init)(void), int32_t obj) {
-  const sched *s = t_sched;
-  owns **all = s && s->cur->owns ? &s->cur->owns : t_aside ? t_aside->values : NULL;
+  fiber *f = runs_now();
+  owns **all = f && f->owns ? &f->owns : t_aside ? t_aside->values : NULL;
   if (!all) return __real_pion_tl_get(of, init, obj);
   const struct own *o = own_first(*all, of);
   return __builtin_expect(o->of == of, 1) ? o->v : own_make(all, of, init, obj);
@@ -93,7 +93,7 @@ static int32_t run_outside(void *v) {
   o->run(o->closure);
   return 0;
 }
-static void fiber_outside(void (*run)(void *), void *closure) {
+static int fiber_outside(void (*run)(void *), void *closure) { /* 0: no thread is to be had */
   fiber *me = t_sched->cur;
   aside a = {.f = run_outside, .with = &(outside){run, closure}, .as = me->as, .told = &g_owns_none};
   a.values = me->owns ? &me->owns : &a.told;
@@ -102,8 +102,9 @@ static void fiber_outside(void (*run)(void *), void *closure) {
     pion_rc_freeze(closure); /* the counts of what it holds are now for all threads */
     for (owns *o = *a.values; o->nshared < o->nkept; o->nshared++) pion_rc_freeze((void *)(uintptr_t)own_kept(o)[o->nshared]);
   }
-  aside_wait(&a, 0);
+  int none = aside_wait(&a, 1);
   if (a.told != &g_owns_none) free(a.told);
+  return !none;
 }
 #ifndef _WIN32
 /* In the child of a `fork` nobody is there who could be asked: what was told so far stays, and what is missing is made right here. */

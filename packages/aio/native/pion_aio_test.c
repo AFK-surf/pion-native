@@ -100,6 +100,14 @@ static int64_t now_us(void) {
   return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
+/* What a test begins with that goes by chance. It says so, or nobody could do the same again: with SEED=.. it does. */
+static unsigned by_chance(void) {
+  const char *said = getenv("SEED");
+  unsigned x = (said ? (unsigned)strtoul(said, NULL, 10) : (unsigned)now_us()) | 1;
+  fprintf(stderr, "[%s] by chance, SEED=%u\n", g_name, x);
+  return x;
+}
+
 #define ASKED_ANEW __asm__ volatile("" ::: "memory") /* or the compiler takes the thread for one that stays the same */
 /* Which thread this is: a number that no other one ever has. What `pthread_self` gives, the next one may have once this is over. */
 static __attribute__((noinline)) int64_t this_thread(void) {
@@ -3027,9 +3035,11 @@ static void *cu_cancels(void *p) {
   pion_aio_group_exit();
   return NULL;
 }
-static void *cu_ends(void *p) { /* an Io whose own users are still at it */
+/* An Io whose own users are still at it. Not without an end: each round takes two ports, which Windows keeps for a minute or two
+ * behind that, and it has 16384 for all. */
+static void *cu_ends(void *p) {
   shared *s = p;
-  while (!s->over) {
+  for (int i = 0; i < 300 && !s->over; i++) {
     int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pion_aio_connect(io, "127.0.0.1", 9, pion_aio_port(io, l), 5000);
     IS(l > 0 ? 0 : l, 0); /* so that it says what went wrong */
     IS(c > 0 ? 0 : c, 0);
@@ -3895,7 +3905,8 @@ static void gives(int32_t asked, int32_t mode, const char *why) {
     IS(pion_aio_group_enter(io), 0);
     CHECK(pion_aio_task_start(io, (void *)(uintptr_t)where_run, &at, NULL, 0) > 0);
     pion_aio_group_exit();
-    IS(at == this_thread(), mode == PION_AIO_FIBERS);
+    /* `Fibers` by name runs them right here. Where `Auto` took that, whoever opens the group only waits (`strict`), so far with epoll. */
+    IS(at == this_thread(), mode == PION_AIO_FIBERS && !(asked == PION_AIO_AUTO && strstr(p, "epoll, since")));
   }
   IS(pion_aio_shutdown(io), 0);
 }
@@ -3950,6 +3961,16 @@ static void test_tasks_said(void) {
     IS(pion_aio_open(PION_AIO_FIBERS, 1), PION_AIO_E_UNSUPPORTED);
   }
   pion_aio_test_no_fibers(0);
+#if defined(__linux__) && defined(FIBERS)
+  if (!*lacks) { /* nobody could go on with what a task holds up: who asks for `Fibers` by name has them all the same */
+    pion_aio_test_takes(-1);
+    snprintf(why, sizeof why, "PION_AIO_TASKS=fibers, but a test has it so%s%s", and, no);
+    gives(PION_AIO_AUTO, threads, why);
+    snprintf(why, sizeof why, "%s%s", since, no);
+    gives(PION_AIO_FIBERS, PION_AIO_FIBERS, why);
+    pion_aio_test_takes(1);
+  }
+#endif
   for (size_t i = 0; i < sizeof wrong / sizeof *wrong; i++) {
     say_tasks(wrong[i].is);
     snprintf(why, sizeof why, "PION_AIO_TASKS is \"%s\", neither `fibers` nor `threads`%s%s", wrong[i].shown, and, no);
@@ -4061,10 +4082,15 @@ static void test_tasks_said_to_nobody(void) {
 #else
 #define test_tasks_said_to_nobody() ((void)0) /* it has no such signal */
 #endif
+#if defined(__linux__) && defined(FIBERS)
+#include "pion_aio_held_test.h"
+#endif
 /* PION_AIO_ONLY=fibers, for whoever works on them: the sections of that name alone. */
 static int is_asked(const char *name) { const char *only = getenv("PION_AIO_ONLY"); return !only || !strcmp(only, name); }
 #define SECTION(mode, name, what) do { if (is_asked(name) && is_mine(__LINE__)) { g_mode = mode; g_name = name; what; } } while (0)
 /* `Fibers` as where the kernel gives no io_uring. */
+/* The tests of several cores hold threads up, and count on what is there to stay there. */
+#define where_it_is(what) do { pion_aio_test_takes(getenv("TAKES") != NULL); what; pion_aio_test_takes(1); } while (0)
 #define without_ring(what) do { pion_aio_test_refuse_uring(g_ringless = 1); what; pion_aio_test_refuse_uring(g_ringless = 0); } while (0)
 
 static int no_test(void) {
@@ -4156,11 +4182,15 @@ int main(int argc, char **argv) {
   }
 #ifdef FIBERS
   SECTION(PION_AIO_EPOLL, "fibers on epoll", without_ring(ALWAYS(test_fibers())));
-  SECTION(PION_AIO_EPOLL, "2 cores on epoll", without_ring(ALWAYS(test_cores(2))));
-  SECTION(PION_AIO_EPOLL, "4 cores on epoll", without_ring(ALWAYS(test_cores(4))));
+  SECTION(PION_AIO_EPOLL, "2 cores on epoll", without_ring(where_it_is(ALWAYS(test_cores(2)))));
+  SECTION(PION_AIO_EPOLL, "4 cores on epoll", without_ring(where_it_is(ALWAYS(test_cores(4)))));
   SECTION(PION_AIO_FIBERS, "fibers on epoll", without_ring(RUN(test_why_not()); RUN(test_tasks_said()); test_backend()));
   SECTION(PION_AIO_EPOLL, "old fibers on epoll", without_ring(ALWAYS(test_fibers_old())));
   SECTION(PION_AIO_EPOLL, "epoll", RUN(test_bell_full()));
+  SECTION(PION_AIO_FIBERS, "held on epoll", without_ring(test_held()));
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) /* it shows that all of these end with threads, too */
+  SECTION(PION_AIO_THREADS, "held by threads", test_held());
+#endif
 #endif
   SECTION(PION_AIO_EPOLL, "epoll", test_backend());
 #elif defined(_WIN32)

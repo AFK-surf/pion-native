@@ -1146,6 +1146,20 @@ function playing(options = {}) {
   return { context, gains, started, stopped, asked, makes, shown, playback, give, soon };
 }
 
+test('sound on the first sample starts whole, sound one sample late skips just that sample', async () => {
+  const { context, started, playback, give, soon } = playing();
+  context.currentTime = 10240 / 48000;
+  context.baseLatency = 1024 / 48000;
+  give(0, 0.5);
+  await soon();
+  assert.deepEqual(started[0], { when: (10240 + 1536) / 48000, offset: 0 });
+  context.currentTime = started[0].when + 0.5 + 1 / 48000;
+  give(0.5, 1);
+  assert.equal(started[1].when, context.currentTime);
+  assert.ok(Math.abs(started[1].offset * 48000 - 1) < 1e-9);
+  playback.stop();
+});
+
 test('the end of the sound is heard though it came late', async () => {
   const { context, started, makes, playback, give, soon } = playing();
   give(0, 0.5);

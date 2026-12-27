@@ -812,7 +812,7 @@ fn os[T](r : Result[T, aio::IoError], code : Int, what : String) -> Unit {
 }
 
 // Delete, rename, make, list, look at.
-fn names(io : aio::Io, dir : String) -> Unit {
+fn names(io : aio::Io, dir : String, many~ : Bool) -> Unit {
   must(io.create_dir(dir), "create_dir")
   os(io.create_dir(dir), 17, "create_dir twice")
   os(io.create_dir(dir + "/a/b"), 2, "create_dir without a parent")
@@ -852,15 +852,17 @@ fn names(io : aio::Io, dir : String) -> Unit {
   os(io.rename(dir + "/one", dir + "/two"), 2, "rename of nothing")
   refused(io.rename(dir + "/two", ""), aio::IoError::Invalid, "rename to nothing")
   refused(io.delete_file("a\u{0}b"), aio::IoError::Invalid, "a zero in a name")
-  // Thousands, which a system gives in pieces.
-  for i in 0..<3000 {
-    io.close_file(must(io.open_file(dir + "/a/a-name-of-some-length-" + i.to_string(), write=true), "many"))
-  }
-  let many = must(io.list_dir(dir + "/a"), "list many")
-  expect(many.length() == 3001, "3001 names")
-  for e in many {
-    if e.kind == aio::Kind::Plain {
-      must(io.delete_file(dir + "/a/" + e.name), "delete many")
+  if many {
+    // More than a system gives in one piece: Linux some 700 of these, the others fewer.
+    for i in 0..<1000 {
+      io.close_file(must(io.open_file(dir + "/a/a-name-of-some-length-" + i.to_string(), write=true), "many"))
+    }
+    let all = must(io.list_dir(dir + "/a"), "list many")
+    expect(all.length() == 1001, "1001 names")
+    for e in all {
+      if e.kind == aio::Kind::Plain {
+        must(io.delete_file(dir + "/a/" + e.name), "delete many")
+      }
     }
   }
   must(io.delete_file(dir + "/two"), "delete two")
@@ -1232,7 +1234,9 @@ fn run(w : World, backend : aio::Backend, name : String, cores : Int, dir : Stri
   alone(io)
   mixed_up(io)
   files(io, dir + "/" + name)
-  names(io, dir + "/names-" + name)
+  // Whatever the backend, a thread lists them itself and a task has another thread do it. So once each: macOS and Windows take long
+  // to make so many files and to delete them.
+  names(io, dir + "/names-" + name, many=backend == aio::Backend::Auto)
   network(io)
   everyone(w, backend, io)
   unheld(io, backend != aio::Backend::Single)
@@ -1248,7 +1252,7 @@ fn run(w : World, backend : aio::Backend, name : String, cores : Int, dir : Stri
     queues(io)
     if backend == aio::Backend::Fibers {
       io.group(fn(g) {
-        io.wait(must(io.concurrent(g, fn() { names(io, dir + "/names-in-a-task") }), "concurrent"))
+        io.wait(must(io.concurrent(g, fn() { names(io, dir + "/names-in-a-task", many=cores == 0) }), "concurrent"))
         io.wait(must(io.concurrent(g, fn() { network(io) }), "concurrent"))
         io.wait(must(io.concurrent(g, fn() { together(io) }), "concurrent"))
         io.wait(must(io.concurrent(g, fn() { queues(io) }), "concurrent"))

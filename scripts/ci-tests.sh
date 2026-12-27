@@ -71,10 +71,11 @@ start() { # name command...
   name=$1
   shift
   (
+    me=$name # what the command starts itself changes that one
     began=$(date +%s)
     status=0
     "$@" || status=$?
-    echo "$name: $(($(date +%s) - began))s"
+    echo "$me: $(($(date +%s) - began))s"
     exit "$status"
   ) >"$DIR/$name.log" 2>&1 &
   jobs="$jobs $name:$!"
@@ -344,44 +345,44 @@ record_screen() { # the screen, the file
 }
 # }}}
 
-# pionc keeps the C that it compiled, and these two programs take the same of aio: begun at the same moment, each would have it
-# compiled. So the second one waits for the first.
+# pionc keeps the C that it compiled, and these programs take the same of aio: begun at the same moment, each would have it
+# compiled. So the others wait for the first.
 hello() {
   status=0
   "$PIONC" run packages/aio/examples/hello || status=$?
   touch "$DIR/hello.over"
   return "$status"
 }
-run_docs() { # aio, audio_out, whisper and the packages of FFmpeg: only text, so no FFmpeg is needed
+behind_hello() { # command...
   while [ ! -e "$DIR/hello.over" ]; do sleep 0.2; done
+  "$@"
+}
+run_docs() { # aio, audio_out, whisper and the packages of FFmpeg: only text, so no FFmpeg is needed
   "$PIONC" run packages/aio/e2e/docs
 }
 
 # The Linux runner has io_uring, so a run that leaves it out is a failure.
 run_aio() {
-  hello &&
-    PION_AIO_REQUIRE_URING=1 "$PIONC" run packages/aio/e2e/threads &&
+  hello && "$PIONC" build -o "$DIR/e2e-aio" packages/aio/e2e/threads &&
+    PION_AIO_REQUIRE_URING=1 "$DIR/e2e-aio" &&
     "$PIONC" check --json packages/aio/e2e/other_package/app &&
     aio_none || return 1
   # Where the system lets no thread start. Linux alone counts threads there.
-  if [ "$(uname -s)" = Linux ]; then
-    "$PIONC" build -o "$DIR/e2e-aio" packages/aio/e2e/threads &&
-      PION_AIO_NO_THREADS=1 prlimit --nproc=1 "$DIR/e2e-aio" || return 1
-  fi
-  aio_fibers
+  [ "$(uname -s)" != Linux ] || PION_AIO_NO_THREADS=1 prlimit --nproc=1 "$DIR/e2e-aio"
 }
 
-# The tasks that are no threads.
+# The tasks that are no threads. What is done with that program goes side by side, since most of it only waits.
 aio_fibers() {
   f="$DIR/e2e-fibers"
-  "$PIONC" run packages/aio/e2e/least && "$PIONC" build -o "$f" packages/aio/e2e/fibers &&
-    sh packages/aio/e2e/fibers/linked.sh "$PIONC" "$DIR" || return 1
-  if [ "$(uname -s)" = Linux ]; then aio_fibers_boxed "$f" >"$f.boxed" 2>&1 & boxed=$!; else boxed=; fi
-  sh packages/aio/e2e/fibers/profile.sh "$PIONC" "$f.prof.json" >"$f.profile" 2>&1 & profile=$! # `run.sh` sleeps for 8 s
-  PION_AIO_REQUIRE_URING=1 sh packages/aio/e2e/fibers/run.sh "$f" || return 1
-  wait "$profile" || { cat "$f.profile"; return 1; }
-  cat "$f.profile"
-  [ -z "$boxed" ] || { wait "$boxed" && r=0 || r=1; echo "in a container:"; cat "$f.boxed"; return "$r"; }
+  "$PIONC" run packages/aio/e2e/least && "$PIONC" build -o "$f" packages/aio/e2e/fibers || return 1
+  jobs=""
+  rc=0
+  start fibers_linked sh packages/aio/e2e/fibers/linked.sh "$PIONC" "$DIR"
+  start fibers_profile sh packages/aio/e2e/fibers/profile.sh "$PIONC" "$f.prof.json"
+  start fibers_run env PION_AIO_REQUIRE_URING=1 sh packages/aio/e2e/fibers/run.sh "$f"
+  [ "$(uname -s)" != Linux ] || start fibers_boxed aio_fibers_boxed "$f"
+  finish
+  return "$rc"
 }
 
 # The same program where Docker's own rules refuse io_uring, so that its tasks wait with epoll. The image is empty: nothing
@@ -638,7 +639,7 @@ if [ -n "${CI_CC:-}" ]; then
 fi
 start fmt check_fmt
 start check check
-start docs run_docs
+start docs behind_hello run_docs
 if [ "$(uname -s)" = Linux ]; then
   start release_tags check_release_tags
   start changes check_changes
@@ -648,6 +649,7 @@ start c_passes python3 -B scripts/test_c_passes.py
 start web run_web
 start test test_rest
 start aio run_aio
+start aio_fibers behind_hello aio_fibers
 if [ -n "${CI_GCC11:-}" ]; then start aio_gcc11 aio_gcc11; fi
 start win_ops "$PIONC" run packages/win_ops/e2e/threads
 if [ "$(uname -s)" = Linux ]; then

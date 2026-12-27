@@ -5312,6 +5312,7 @@ static void test_cores(int32_t cores) {
   IS(has_any("io_uring"), !g_ringless); /* of the hired ones, which are still there: all wait in the same way */
   IS(has_any("eventpoll"), g_ringless);
 #endif
+  RUN(test_chan_by_chance(io, 0)); /* one whom a plain thread wakes goes on at its own thread, also if that computes */
   RUN(test_cores_spread(io));
   RUN(test_cores_ahead(io));
   RUN(test_cores_lone(io));

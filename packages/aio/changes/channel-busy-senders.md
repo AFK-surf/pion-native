@@ -1,0 +1,2 @@
+| With `Fibers`, when several tasks of one thread waited to `send` on a full `Channel` and that thread then computed for long, only one of their values came through, and whoever wanted the next one had to wait until that thread was free | All of them can be taken at once | Nothing |
+| 用 `Fibers` 时，如果同一个线程上有几个任务都在等着往一个满了的 `Channel` 里 `send`，而这个线程接着要算很久，别人只取得到其中一个值，要取下一个就得等这个线程空出来 | 这些值随时都能取到 | 不用改 |

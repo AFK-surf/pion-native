@@ -201,6 +201,206 @@ static void inspect_sound_from(const char *path, int sound, int64_t from) {
     }
 }
 
+static int mkv_read_vint(const uint8_t *buf, size_t len, size_t *pos, int keep_marker, uint64_t *out) {
+    if (*pos >= len || buf[*pos] == 0) {
+        return 0;
+    }
+    uint8_t first = buf[*pos];
+    size_t w = 1;
+    while (w <= 8 && (first & (0x80u >> (w - 1))) == 0) {
+        w++;
+    }
+    if (w > 8 || *pos + w > len) {
+        return 0;
+    }
+    uint64_t v = keep_marker ? first : (uint64_t)(first & ((0x80u >> (w - 1)) - 1u));
+    for (size_t i = 1; i < w; i++) {
+        v = (v << 8) | buf[*pos + i];
+    }
+    *pos += w;
+    *out = v;
+    return 1;
+}
+
+static size_t mkv_put_vint(uint8_t *dst, uint64_t v, size_t width) {
+    size_t w = width;
+    if (w == 0) {
+        for (w = 1; w <= 7; w++) {
+            if (v < ((uint64_t)1 << (7 * w)) - 1) {
+                break;
+            }
+        }
+    }
+    CHECK(w >= 1 && w <= 8);
+    uint64_t enc = v | ((uint64_t)1 << (7 * w));
+    for (size_t i = 0; i < w; i++) {
+        dst[w - 1 - i] = (uint8_t)(enc >> (8 * i));
+    }
+    return w;
+}
+
+static size_t mkv_put_uint(uint8_t *dst, uint64_t v) {
+    uint8_t tmp[8];
+    size_t n = 0;
+    do {
+        tmp[n++] = (uint8_t)(v & 0xffu);
+        v >>= 8;
+    } while (v != 0);
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = tmp[n - 1 - i];
+    }
+    return n;
+}
+
+static size_t mkv_put_elem(uint8_t *dst, uint32_t id, const uint8_t *body, size_t body_len) {
+    size_t n = mkv_put_uint(dst, id);
+    n += mkv_put_vint(dst + n, body_len, 0);
+    memcpy(dst + n, body, body_len);
+    return n + body_len;
+}
+
+// Appends Matroska CuePoint entries for `track_num` (1-based) using each cluster's raw block timestamp,
+// matching what mkvmerge writes for Opus tracks (before CodecDelay is subtracted by the demuxer).
+static void add_mkv_track_cues(const char *path, uint64_t track_num) {
+    FILE *f = fopen(path, "rb");
+    CHECK(f != NULL);
+    EQ(fseek(f, 0, SEEK_END), 0);
+    long sz = ftell(f);
+    CHECK(sz > 0);
+    EQ(fseek(f, 0, SEEK_SET), 0);
+    size_t len = (size_t)sz;
+    uint8_t *buf = malloc(len);
+    CHECK(buf != NULL && fread(buf, 1, len, f) == len);
+    EQ(fclose(f), 0);
+
+    size_t pos = 0, seg_sz_pos = 0, seg_sz_w = 0, seg_data = 0;
+    while (pos < len) {
+        uint64_t eid = 0, esz = 0;
+        CHECK(mkv_read_vint(buf, len, &pos, 1, &eid));
+        size_t sp = pos;
+        CHECK(mkv_read_vint(buf, len, &pos, 0, &esz));
+        if (eid == 0x18538067u) {
+            seg_sz_pos = sp;
+            seg_sz_w = pos - sp;
+            seg_data = pos;
+            break;
+        }
+        pos += (size_t)esz;
+    }
+    CHECK(seg_data > 0 && seg_sz_w > 0);
+
+    size_t cues_pos = 0, cues_body = 0, cues_end = 0;
+    uint8_t *extra = NULL;
+    size_t extra_len = 0, extra_cap = 0;
+    int added = 0;
+
+    while (pos < len) {
+        size_t el_start = pos;
+        uint64_t eid = 0, esz = 0;
+        CHECK(mkv_read_vint(buf, len, &pos, 1, &eid));
+        CHECK(mkv_read_vint(buf, len, &pos, 0, &esz));
+        CHECK(pos + (size_t)esz <= len);
+        size_t el_end = pos + (size_t)esz;
+        if (eid == 0x1F43B675u) { // Cluster
+            size_t cp = pos;
+            uint64_t cluster_ts = 0;
+            int got_track = 0;
+            while (cp < el_end) {
+                uint64_t ceid = 0, csz = 0;
+                CHECK(mkv_read_vint(buf, el_end, &cp, 1, &ceid));
+                CHECK(mkv_read_vint(buf, el_end, &cp, 0, &csz));
+                CHECK(cp + (size_t)csz <= el_end);
+                if (ceid == 0xE7u) { // Cluster Timestamp
+                    cluster_ts = 0;
+                    for (size_t k = 0; k < (size_t)csz; k++) {
+                        cluster_ts = (cluster_ts << 8) | buf[cp + k];
+                    }
+                } else if ((ceid == 0xA3u || ceid == 0xA0u) && !got_track) {
+                    size_t bp = cp, bend = cp + (size_t)csz;
+                    if (ceid == 0xA0u) { // BlockGroup -> find Block (0xA1)
+                        while (bp < bend) {
+                            uint64_t beid = 0, bsz = 0;
+                            CHECK(mkv_read_vint(buf, bend, &bp, 1, &beid));
+                            CHECK(mkv_read_vint(buf, bend, &bp, 0, &bsz));
+                            if (beid == 0xA1u) {
+                                bend = bp + (size_t)bsz;
+                                break;
+                            }
+                            bp += (size_t)bsz;
+                        }
+                    }
+                    uint64_t tr = 0;
+                    if (bp < bend && mkv_read_vint(buf, bend, &bp, 0, &tr) && tr == track_num && bp + 2 <= bend) {
+                        int16_t rel = (int16_t)(((uint16_t)buf[bp] << 8) | buf[bp + 1]);
+                        int64_t raw_ts = (int64_t)cluster_ts + rel;
+                        if (raw_ts >= 0) {
+                            uint8_t u_tr[8], u_cl[8], u_ts[8];
+                            size_t n_tr = mkv_put_uint(u_tr, track_num);
+                            size_t n_cl = mkv_put_uint(u_cl, (uint64_t)(el_start - seg_data));
+                            size_t n_ts = mkv_put_uint(u_ts, (uint64_t)raw_ts);
+                            uint8_t tp_body[40], tp_el[48], pt_body[80], pt_el[96];
+                            size_t n_tpb = mkv_put_elem(tp_body, 0xF7u, u_tr, n_tr);
+                            n_tpb += mkv_put_elem(tp_body + n_tpb, 0xF1u, u_cl, n_cl);
+                            size_t n_tpe = mkv_put_elem(tp_el, 0xB7u, tp_body, n_tpb);
+                            size_t n_ptb = mkv_put_elem(pt_body, 0xB3u, u_ts, n_ts);
+                            memcpy(pt_body + n_ptb, tp_el, n_tpe);
+                            n_ptb += n_tpe;
+                            size_t n_pt = mkv_put_elem(pt_el, 0xBBu, pt_body, n_ptb);
+                            if (extra_len + n_pt > extra_cap) {
+                                extra_cap = extra_cap == 0 ? 4096 : extra_cap * 2;
+                                extra = realloc(extra, extra_cap);
+                                CHECK(extra != NULL);
+                            }
+                            memcpy(extra + extra_len, pt_el, n_pt);
+                            extra_len += n_pt;
+                            added++;
+                            got_track = 1;
+                        }
+                    }
+                }
+                cp += (size_t)csz;
+            }
+        } else if (eid == 0x1C53BB6Bu) { // Cues
+            cues_pos = el_start;
+            cues_body = pos;
+            cues_end = el_end;
+        }
+        pos = el_end;
+    }
+    CHECK(added > 0 && cues_pos > 0);
+
+    size_t old_body_len = cues_end - cues_body;
+    size_t new_body_len = old_body_len + extra_len;
+    uint8_t cues_hdr[16];
+    size_t cues_hdr_len = mkv_put_uint(cues_hdr, 0x1C53BB6Bu);
+    cues_hdr_len += mkv_put_vint(cues_hdr + cues_hdr_len, new_body_len, 0);
+    size_t tail_len = len - cues_end;
+    size_t out_len = cues_pos + cues_hdr_len + new_body_len + tail_len;
+    uint8_t *out = malloc(out_len);
+    CHECK(out != NULL);
+    size_t o = 0;
+    memcpy(out + o, buf, cues_pos);
+    o += cues_pos;
+    memcpy(out + o, cues_hdr, cues_hdr_len);
+    o += cues_hdr_len;
+    memcpy(out + o, buf + cues_body, old_body_len);
+    o += old_body_len;
+    memcpy(out + o, extra, extra_len);
+    o += extra_len;
+    memcpy(out + o, buf + cues_end, tail_len);
+    o += tail_len;
+    EQ(o, out_len);
+    mkv_put_vint(out + seg_sz_pos, (uint64_t)(out_len - seg_data), seg_sz_w);
+
+    f = fopen(path, "wb");
+    CHECK(f != NULL);
+    EQ(fwrite(out, 1, out_len, f), out_len);
+    EQ(fclose(f), 0);
+    free(out);
+    free(extra);
+    free(buf);
+}
+
 static void test_inspect_delay(void) {
     if (avcodec_find_encoder_by_name("opus") == NULL) {
         printf("skipped: inspecting Opus, no encoder\n");
@@ -288,6 +488,133 @@ static void test_inspect_delay(void) {
         av_dict_free(&opts);
         CHECK(gap2 != PION_FFMPEG_UNKNOWN);
         inspect_sound_from(late, 2, 16080000);
+        EQ(remove(late), 0);
+    }
+    // Late-starting Opus track with Matroska Cues (raw CueTime before CodecDelay subtraction, as
+    // mkvmerge writes): track 0 has 2 ms PCM packets (> 1000 packets in the 5 s probe window so
+    // `before_seek`'s 1000-packet cap stops before reaching track 1, leaving track 1 known solely
+    // through Cues, as with 2.5 ms Opus in mkvmerge). `to_beginning` must not skip track 1's first
+    // block when reading track 1 alone, both when track 0 continues past track 1's start (mode 0)
+    // and when track 0 ends well before track 1 starts (mode 1); and audio-only seeks past the
+    // first cluster must not take the 200 ms video-only lead in `inspect_from`.
+    for (int mode = 0; mode < 2; mode++) {
+        AVFormatContext *in = NULL, *out = NULL;
+        AVPacket *pkt = av_packet_alloc();
+        AVDictionary *opts = NULL;
+        CHECK(pkt != NULL && avformat_open_input(&in, both, NULL, NULL) >= 0 && avformat_find_stream_info(in, NULL) >= 0);
+        CHECK(avformat_alloc_output_context2(&out, NULL, "matroska", at(late, mode == 0 ? "late_cue.mka" : "late_end0.mka")) >= 0);
+        AVStream *s0 = avformat_new_stream(out, NULL);
+        CHECK(s0 != NULL);
+        s0->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+        s0->codecpar->codec_id = AV_CODEC_ID_PCM_S16LE;
+        s0->codecpar->sample_rate = RATE;
+        av_channel_layout_default(&s0->codecpar->ch_layout, 1);
+        s0->time_base = (AVRational){1, 1000};
+        AVStream *s1 = avformat_new_stream(out, NULL);
+        CHECK(s1 != NULL && avcodec_parameters_copy(s1->codecpar, in->streams[2]->codecpar) >= 0);
+        s1->codecpar->codec_tag = 0;
+        s1->codecpar->initial_padding = 312;
+        AV_WL16(s1->codecpar->extradata + 10, 312);
+        s1->time_base = in->streams[2]->time_base;
+        CHECK(av_dict_set_int(&opts, "cluster_time_limit", 160, 0) >= 0);
+        CHECK(av_dict_set_int(&opts, "cluster_size_limit", 1048576, 0) >= 0);
+        CHECK(avio_open(&out->pb, late, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, &opts) >= 0);
+        EQ(av_dict_count(opts), 0);
+
+        // Write 2 ms (96-sample) PCM packets on stream 0: 0..10 s (mode 0) or 0..6 s (mode 1),
+        // giving exact 160 ms clusters (0, 160, ..., 7200 ms) and > 1000 packets in the 5 s probe window.
+        int n0_pkts = mode == 0 ? 5000 : 3000;
+        for (int k = 0; k < n0_pkts; k++) {
+            CHECK(av_new_packet(pkt, 96 * 2) >= 0);
+            memset(pkt->data, 0, (size_t)pkt->size);
+            pkt->stream_index = 0;
+            pkt->pts = pkt->dts = av_rescale_q((int64_t)k * 96, (AVRational){1, RATE}, s0->time_base);
+            pkt->duration = av_rescale_q(96, (AVRational){1, RATE}, s0->time_base);
+            CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        }
+        // Copy Opus stream 2 from `both` shifted so its raw Matroska timestamp (pts + 7 ms CodecDelay)
+        // lands at 7203 ms in mode 0 (inside track 0's 7200 ms cluster, while track 0 continues to
+        // 10 s) and at 7307 ms in mode 1 (after track 0 ends at 6 s).
+        int64_t t1_base = PION_FFMPEG_UNKNOWN;
+        int64_t target1 = av_rescale_q(mode == 0 ? 7196000 : 7300000, (AVRational){1, 1000000}, s1->time_base);
+        while (av_read_frame(in, pkt) >= 0) {
+            if (pkt->stream_index != 2) {
+                av_packet_unref(pkt);
+                continue;
+            }
+            av_packet_rescale_ts(pkt, in->streams[2]->time_base, s1->time_base);
+            if (t1_base == PION_FFMPEG_UNKNOWN) {
+                t1_base = pkt->pts;
+            }
+            pkt->pts = pkt->pts - t1_base + target1;
+            pkt->dts = pkt->pts;
+            if (av_rescale_q(pkt->pts, s1->time_base, (AVRational){1, 1000000}) > 9500000) {
+                av_packet_unref(pkt);
+                break;
+            }
+            pkt->stream_index = 1;
+            pkt->pos = -1;
+            CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        }
+        CHECK(av_write_trailer(out) >= 0);
+        avio_closep(&out->pb);
+        avformat_free_context(out);
+        avformat_close_input(&in);
+        av_packet_free(&pkt);
+        av_dict_free(&opts);
+
+        add_mkv_track_cues(late, 2);
+
+        // Find exact first frame PTS of track 1 from a sequential read from 0.
+        int64_t h0 = pion_ffmpeg_inspect_open(late, (int64_t)strlen(late), NULL, 0, 1, 1, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, 1);
+        CHECK(h0 > 0);
+        int64_t finfo[11];
+        char fnames[5 * PION_FFMPEG_NAME_CAP];
+        EQ(pion_ffmpeg_inspect_next_frame(h0, finfo, fnames), 1);
+        int64_t first_pts = finfo[3];
+        CHECK(first_pts > 7000000);
+        EQ(pion_ffmpeg_inspect_close(h0), 0);
+
+        inspect_sound_from(late, 1, 5000000);
+        inspect_sound_from(late, 1, first_pts);
+        inspect_sound_from(late, 1, first_pts + 3000);
+        inspect_sound_from(late, 1, first_pts + 7000);
+        inspect_sound_from(late, 1, first_pts + 200000);
+
+        if (mode == 0) {
+            // Audio-only seek into the second 160 ms cluster must not take the 200 ms video lead
+            // (which would pull it back before track 1's start and read an extra cluster of packets).
+            int64_t h1 = pion_ffmpeg_inspect_open(late, (int64_t)strlen(late), NULL, 0, 1, 1, first_pts + 200000, PION_FFMPEG_UNKNOWN, 1);
+            CHECK(h1 > 0);
+            EQ(pion_ffmpeg_inspect_next_frame(h1, finfo, fnames), 1);
+            int64_t pkts = 0, frms = 0;
+            EQ(pion_ffmpeg_inspect_counts(h1, &pkts, &frms), 0);
+            CHECK(pkts <= 9);
+            EQ(pion_ffmpeg_inspect_close(h1), 0);
+
+            // Reader reading track 1 alone must also match sequential PCM after seeking before track 1.
+            int64_t rcfg[PION_FFMPEG_RCFG_CELLS + 1] = {0};
+            rcfg[PION_FFMPEG_RCFG_AUDIO] = 1;
+            rcfg[PION_FFMPEG_RCFG_TRACKS] = 1;
+            rcfg[PION_FFMPEG_RCFG_CELLS] = 1;
+            int64_t r0 = pion_ffmpeg_reader_open(late, (int64_t)strlen(late), rcfg);
+            int64_t r1 = pion_ffmpeg_reader_open(late, (int64_t)strlen(late), rcfg);
+            CHECK(r0 > 0 && r1 > 0);
+            EQ(pion_ffmpeg_reader_seek(r1, 5000000), 0);
+            for (int k = 0; k < 3; k++) {
+                uint8_t *b0 = NULL, *b1 = NULL;
+                int64_t i0[9] = {0}, i1[9] = {0};
+                int64_t n0 = pion_ffmpeg_reader_next(r0, &b0, i0);
+                int64_t n1 = pion_ffmpeg_reader_next(r1, &b1, i1);
+                CHECK(n0 > 0 && n0 == n1);
+                EQ(i0[1], i1[1]);
+                EQ(memcmp(b0, b1, (size_t)n0), 0);
+                pion_ffmpeg_free(b0);
+                pion_ffmpeg_free(b1);
+            }
+            EQ(pion_ffmpeg_reader_close(r0), 0);
+            EQ(pion_ffmpeg_reader_close(r1), 0);
+        }
         EQ(remove(late), 0);
     }
     EQ(remove(both), 0);

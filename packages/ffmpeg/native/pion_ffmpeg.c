@@ -6255,6 +6255,53 @@ static AVStream *first_in_time(reader_t *r, AVStream *base) {
     return lead;
 }
 
+// Matroska Cues record raw block timestamps without subtracting CodecDelay, while packets from `matroska_parse_block`
+// have it subtracted. For an audio track with CodecDelay first met through Cues, seeking by its own first index entry
+// sets `skip_to_timecode` to the raw cue timestamp and skips its first block. Seeking via another stream's nearest
+// keyframe index entry strictly before `e0->timestamp - pad_us` at or before that cluster avoids skipping `lead`'s
+// first block across all FFmpeg versions (including 5.1, where `skip_to_timecode` also filters other streams).
+static int matroska_before(reader_t *r, AVStream *lead) {
+    const AVIndexEntry *e0 = avformat_index_get_entry(lead, 0);
+    if (e0 == NULL || e0->pos < 0 || e0->timestamp == AV_NOPTS_VALUE || lead->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
+        return -1;
+    }
+    int64_t pad = lead->codecpar->initial_padding;
+    if (pad <= 0 && lead->codecpar->codec_id == AV_CODEC_ID_OPUS) {
+        pad = 3840; // worst-case Opus pre-skip (80 ms at 48 kHz) if initial_padding is unset
+    }
+    if (pad <= 0) {
+        return -1;
+    }
+    int rate = lead->codecpar->sample_rate > 0 ? lead->codecpar->sample_rate : 48000;
+    int64_t ticks = lead->time_base.num > 0 && lead->time_base.den > 0
+                        ? av_rescale_q_rnd(pad, (AVRational){1, rate}, lead->time_base, AV_ROUND_UP) + 1
+                        : 0;
+    int64_t pad_us = av_clip64(ticks > 0 ? near_us(ticks, lead->time_base)
+                                         : av_rescale_q_rnd(pad, (AVRational){1, rate}, AV_TIME_BASE_Q, AV_ROUND_UP),
+                               0, LOOK_FAR_US);
+    int64_t limit_us = av_sat_sub64(near_us(e0->timestamp, lead->time_base), pad_us);
+    int best_s = -1;
+    int64_t best_pos = -1, best_ts = 0;
+    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        if ((int)i == lead->index) {
+            continue;
+        }
+        AVStream *st = r->fmt->streams[i];
+        int n = avformat_index_get_entries_count(st);
+        for (int k = 0; k < n; k++) {
+            const AVIndexEntry *e = avformat_index_get_entry(st, k);
+            if (e->pos >= 0 && e->pos <= e0->pos && e->pos > best_pos &&
+                (e->flags & AVINDEX_KEYFRAME) != 0 && e->timestamp != AV_NOPTS_VALUE &&
+                near_us(e->timestamp, st->time_base) < limit_us) {
+                best_pos = e->pos;
+                best_s = (int)i;
+                best_ts = e->timestamp;
+            }
+        }
+    }
+    return best_s < 0 ? -1 : avformat_seek_file(r->fmt, best_s, INT64_MIN, best_ts, best_ts, AVSEEK_FLAG_ANY);
+}
+
 // Goes back to where the reader was when it was opened, so that all comes again that came then: sound may begin long before
 // the pictures, by which most demuxers go. `base` is the stream that FFmpeg goes by. <0 = no way there is known, or nothing
 // is lost by the usual one, as no sound is read. In ASF no other way is right even then: behind a jump to a byte its demuxer
@@ -6270,7 +6317,10 @@ static int to_beginning(reader_t *r, AVStream *base) {
     forget_end(r);
     if (matroska || mov) { // a time before all of its index is that of its first entry
         AVStream *lead = matroska ? first_in_file(r, base) : first_in_time(r, base);
-        rc = avformat_index_get_entry(lead, 0) == NULL ? -1 : avformat_seek_file(r->fmt, lead->index, INT64_MIN, INT64_MIN / 2, INT64_MIN / 2, 0);
+        rc = matroska ? matroska_before(r, lead) : -1;
+        if (rc < 0 && avformat_index_get_entry(lead, 0) != NULL) {
+            rc = avformat_seek_file(r->fmt, lead->index, INT64_MIN, INT64_MIN / 2, INT64_MIN / 2, 0);
+        }
     } else if (asf) { // its 0 is the first byte behind the header, whatever the stream
         rc = avformat_seek_file(r->fmt, base->index, INT64_MIN, 0, 0, 0);
     } else if ((is_container(r, "mpeg") || is_container(r, "nut") || (is_container(r, "ogg") && !is_mistimed(r))) && r->fmt->pb != NULL &&

@@ -1171,6 +1171,7 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.39.2 | On a `Feed`, skipping late pictures could skip the next recording too | A picture that starts more than a second before the last one ends clears the threshold set by `Reader::set_video_skip_before` | Nothing |
 | 0.39.1 | Writing WMV, WMA or ASF with `audio_preload` greater than zero could end the process | `Writer`, `Remuxer` and `Transcoder` refuse the option with `BadOption` before opening the file. `Writer` checks ASF outputs of `tee` and `segment` too | Omit `audio_preload` or set it to `0` |
 | 0.39.0 | A reader had to decode all the pictures on the way to the next sound | `Reader::read_sound` keeps the packets for those pictures compressed until the program asks for pictures again | Nothing. Use the new call when one reader supplies both pictures and sound and the picture queue is full |
 | 0.38.4 | In an MPEG-4 Part 2 film, a seek past the end could make `read_step` report the last picture again with an earlier time (FFmpeg 6.1 and 7.1) | `read_passed` gives that picture at the same time as when reading from the beginning | Nothing |

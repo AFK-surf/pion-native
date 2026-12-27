@@ -54,6 +54,7 @@ MADE(void, mutex_set_and_unlock, void *m, int64_t v) { ((lock *)m)->v = v; CHECK
 MADE(void, scope_spawn, void *s, void (*f)(void *), void *v) { if (f) CHECK(!pthread_create(s, NULL, (void *(*)(void *))(uintptr_t)f, v)); }
 MADE(void, scope_end, void *s) { if (*(pthread_t *)s) CHECK(!pthread_join(*(pthread_t *)s, NULL)); }
 MADE(uint64_t, tl_get, uint32_t *id, uint64_t (*init)(void), int32_t obj) { (void)id, (void)obj; return init(); }
+MADE(void *, chan_new, int64_t most, int32_t objects) { (void)most, (void)objects; CHECK(!"nobody asks for the runtime's `Channel`"); return NULL; }
 void __wrap_pion_sleep_ms(void *w, int32_t ms);
 /* Whose the counts of a thread are. Nobody's are two threads' at once. */
 uint64_t pion_rc_new_tid(void);
@@ -3591,10 +3592,12 @@ static int count_threads(void) {
 #endif
 }
 static struct { int64_t l, quiet, file; _Atomic int over; } g_left;
-static __attribute__((noinline)) int goes_deep(int n) { /* 4 KB of the stack each time */
+/* 4 KB of the stack each time, and looked at again behind the call: else GCC would make a loop of it. */
+static __attribute__((noinline)) int goes_deep(int n) {
   volatile char some[4000];
   some[n] = 1;
-  return n ? some[n] + goes_deep(n - 1) : 0;
+  int below = n ? goes_deep(n - 1) : -1;
+  return some[n] + below;
 }
 static void does_one(fjob *j) {
   char p[8] = "abcd";

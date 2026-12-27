@@ -162,6 +162,8 @@ void pion_aio_test_lose_port(int32_t lost);
 int32_t pion_aio_test_batch(int64_t b, int32_t idle);
 void pion_aio_test_no_fibers(int32_t yes); /* this program can have no `Fibers`, "a test has it so" */
 void pion_aio_test_unmet_unsaid(void); /* what a process says once of `PION_AIO_TASKS`, it says again */
+void pion_aio_test_say(const char *line); /* as the library says something itself */
+int32_t pion_aio_test_stalls(void); /* so often was said that a task holds up its thread */
 int32_t pion_aio_test_open_handles(void);
 int32_t pion_aio_test_fd(int64_t h); /* the descriptor behind a handle that is open */
 void pion_aio_test_no_thread(void);

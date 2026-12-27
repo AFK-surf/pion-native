@@ -467,7 +467,7 @@ static void fp_check(const sched *s) {
   if (fp_now() == s->fp) return;
   fp_set(s->fp);
   if (!atomic_flag_test_and_set(&g_fp_said))
-    fputs("aio: a task changed the floating-point controls of its thread. Restore them before calling aio, waiting or returning.\n", SAY_TO);
+    say("aio: a task changed the floating-point controls of its thread. Restore them before calling aio, waiting or returning.\n");
 }
 #define TURNS 256 /* as many as a ring has places for (`ring_begin`), see `turns_of` */
 #include "pion_aio_fiber_turns.h"
@@ -1053,11 +1053,12 @@ int32_t pion_aio_test_at_once(int32_t slow, int32_t waited) {
 #ifndef _WIN32
 /* The thread can wait for nothing any more, and nobody could be told to go on. */
 static _Noreturn void wait_failed(const char *what, int err) {
+  char line[200];
   if (t_sched->wake_fd < 0) /* `rings_forked` */
-    fprintf(stderr, "aio: a task would have to wait in the child of a `fork`, at a thread whose group was open before it: only the parent hears of what comes there. "
-                    "The child can wait once it has left that group.\n");
-  else fprintf(stderr, "aio: %s failed: %s\n", what, strerror(err));
-  abort();
+    say_last("aio: a task would have to wait in the child of a `fork`, at a thread whose group was open before it: only the parent hears of what comes there. "
+             "The child can wait once it has left that group.\n");
+  snprintf(line, sizeof line, "aio: %s failed: %s\n", what, strerror(err));
+  say_last(line);
 }
 #endif
 /* As `pread`, `pwrite` and `fsync` answer, or -errno: on one of the threads of the `Io`. */
@@ -1261,6 +1262,7 @@ static void out_of_stack(int sig, siginfo_t *what, void *context) {
   const sched *s = t_sched;
   uintptr_t at = (uintptr_t)what->si_addr, low = s && s->cur->stack ? (uintptr_t)s->cur->stack->low : 0;
   if (low && at >= low && at < low + FIBER_GUARD) {
+    signal(SIGPIPE, SIG_IGN); /* else that would end it where nobody reads this. `say` may not be called here */
     if (write(2, OUT_OF_STACK, sizeof OUT_OF_STACK - 1) < 0) {}
   }
   sigaction(sig, &g_hit_before, NULL); /* it happens again, and ends the program as it always would */
@@ -1289,7 +1291,10 @@ static pthread_mutex_t g_area_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 static sched *g_watched;
 static int g_watching; /* there is such a thread: while it has something to look at. `g_watch_lock`, as all of that */
+#ifdef PION_AIO_TESTING
 static _Atomic int32_t g_stalls;
+int32_t pion_aio_test_stalls(void) { return atomic_load(&g_stalls); }
+#endif
 /* Of nobody: tasks may begin on one thread and end on another, and a thread may need some again. */
 static struct {
   stack *all;
@@ -1444,9 +1449,13 @@ static void *stall_watch(void *v) {
       s->still = busy && !atomic_load_explicit(&s->asleep, memory_order_relaxed) && beat == s->seen ? s->still + 1 : 0;
       s->seen = beat;
       if (s->still != FIBER_STALL) continue;
+      char line[240];
+      snprintf(line, sizeof line, "aio: for %d s one task has held up its thread, with %d more on it. It sleeps in something that is not of "
+               "this library, or computes without `io.check()`. Put that into `io.blocking`.\n", FIBER_STALL, busy - 1);
+      say(line);
+#ifdef PION_AIO_TESTING
       atomic_fetch_add(&g_stalls, 1);
-      fprintf(stderr, "aio: for %d s one task has held up its thread, with %d more on it. It sleeps in something that is not of "
-              "this library, or computes without `io.check()`. Put that into `io.blocking`.\n", FIBER_STALL, busy - 1);
+#endif
     }
     stack *rest = stacks_unused();
     rings_look();

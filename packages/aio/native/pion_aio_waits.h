@@ -56,12 +56,19 @@ CHANNELS(OWN)
   REAL(void, scope_end, void *) \
   REAL(uint64_t, tl_get, uint32_t *, uint64_t (*)(void), int32_t)
 #if !defined(__APPLE__) || defined(PION_AIO_TESTING)
-/* Weak: a program linked without the flags has none, and gets no `Fibers`. A weak name brings no member of the runtime's
- * library into the program, so only those of `pion_rt.o` may be here, which is always in it. `pion_sleep_ms` is not. */
+/* Weak: each is there only with its own flag, and a program that lacks one gets no `Fibers`. A weak name brings no member of the
+ * runtime's library into the program, so only those of `pion_rt.o` may be here, which is always in it. `pion_sleep_ms` is not.
+ * What is asked for stays in the program, though, so one of the runtime's `Channel` stands for all seven: they are 3.5 KB. */
 #define REAL(type, name, ...) extern type __real_pion_##name(__VA_ARGS__) __attribute__((weak));
-WAITS(REAL)
+#define FLAGS(REAL) WAITS(REAL) REAL(void *, chan_new, int64_t, int32_t)
+FLAGS(REAL)
 #define HAS(type, name, ...) && __real_pion_##name
-static int waits_linked(void) { return 1 WAITS(HAS); }
+#define ANY(type, name, ...) || __real_pion_##name
+static int waits_linked(void) { return 1 FLAGS(HAS); }
+static const char *waits_unlinked(void) {
+  return 0 FLAGS(ANY) ? "this program was linked with only some of the `--wrap` flags of aio's `pion.toml`"
+                      : "this program was linked without the `--wrap` flags of aio's `pion.toml`";
+}
 #else
 /* The linker of macOS has no `--wrap`. With `-interposable` (see `pion.toml`) it has each call from one file to another go
  * through a place that holds the address, one for each function, and those places are ours to change. That happens before
@@ -85,6 +92,7 @@ void pion_aio_waits_mark(void);
 __attribute__((noinline)) void pion_aio_waits_mark(void) { __asm__ volatile(""); }
 static int g_led;
 static int waits_linked(void) { return g_led; }
+static const char *waits_unlinked(void) { return "this program was linked without `-interposable`, or for a macOS before 12 without `-bind_at_load`"; }
 static void lead_all(const struct mach_header_64 *image, const char *segment, const char *section) {
 #define PAIR(type, name, ...) {(void *)pion_##name, (void *)__wrap_pion_##name},
   static void *const pairs[][2] = {WAITS(PAIR) CHANNELS(PAIR){(void *)pion_sleep_ms, (void *)__wrap_pion_sleep_ms}};
@@ -109,18 +117,31 @@ __attribute__((constructor)) static void waits_lead(void) {
   lead_all(mine.dli_fbase, "__DATA", "__got");
 }
 #endif
+#ifdef __linux__
+/* Where the processor keeps a second list of a thread's calls (its shadow stack), no other stack may be put in place of the thread's:
+ * the first return on it ends the program. A thread has that from the one that began it, the first one from what began the program.
+ * Neither of these does anything on a processor that knows nothing of it. */
+static int stacks_forbidden(void) {
+#ifdef __aarch64__
+  register uint64_t off __asm__("x16") = 1;
+  __asm__ volatile("hint #40" : "+r"(off)); /* `chkfeat x16` */
+  return !off;
+#else
+  uint64_t at = 0;
+  __asm__ volatile("rdsspq %0" : "+r"(at)); /* where that list is */
+  return at != 0;
+#endif
+}
+#endif
 /* Why this program can have no such tasks, or "". */
 static const char *waits_lack(void) {
-#ifdef _WIN32
+#ifndef __APPLE__
   if (stacks_forbidden()) return "the processor checks for this program where its calls return to, so it can have no stacks of its own";
+#endif
+#ifdef _WIN32
   if (!g_win.open || !g_win.ask || !g_win.error || !g_win.wait || !g_win.call) return "this Windows is too old";
 #endif
-  if (waits_linked()) return "";
-#ifdef __APPLE__
-  return "this program was linked without `-interposable`, or for a macOS before 12 without `-bind_at_load`";
-#else
-  return "this program was linked without the `--wrap` flags of aio's `pion.toml`";
-#endif
+  return waits_linked() ? "" : waits_unlinked();
 }
 
 /* Waits until another task or thread wakes this one, or, with `soft`, a cancel; it may come back on another thread. */
@@ -262,7 +283,7 @@ static owned *owned_find(shard *h, const void *at, const void *by, int same) {
 static void owned_add(shard *h, const void *at, const void *by) {
   owned *x = h->spare;
   if (x) h->spare = x->next;
-  else if (!(x = malloc(sizeof *x))) { fprintf(stderr, "aio: out of memory\n"); abort(); }
+  else if (!(x = malloc(sizeof *x))) say_last("aio: out of memory\n");
   *x = (owned){.next = h->owned, .at = at, .by = by};
   h->owned = x;
   atomic_fetch_add(&g_owned, 1);

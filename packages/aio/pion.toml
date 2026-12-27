@@ -11,7 +11,29 @@ description = "One IO interface for sockets, files and tasks over io_uring, epol
 c_sources = ["native/pion_aio.c"]
 cc_flags = ["-O2"]
 libs = ["pthread"]
-# What Pion waits with goes through `native/pion_aio_waits.h`, for `Backend::Fibers`.
+
+# What Pion waits with goes through `native/pion_aio_waits.h`, for `Backend::Fibers`. For each processor that has it, since for
+# any other one nothing is there to take these names. `e2e/docs` looks that every such list has all of them.
+[link.amd64_sysv]
+flags = [
+  "-Wl,--wrap=pion_chan_new",
+  "-Wl,--wrap=pion_chan_send",
+  "-Wl,--wrap=pion_chan_try_send",
+  "-Wl,--wrap=pion_chan_recv",
+  "-Wl,--wrap=pion_chan_recv_timeout",
+  "-Wl,--wrap=pion_chan_try_drain",
+  "-Wl,--wrap=pion_chan_close",
+  "-Wl,--wrap=pion_mutex_lock",
+  "-Wl,--wrap=pion_mutex_set",
+  "-Wl,--wrap=pion_mutex_set_and_unlock",
+  "-Wl,--wrap=pion_mutex_unlock",
+  "-Wl,--wrap=pion_scope_spawn",
+  "-Wl,--wrap=pion_scope_end",
+  "-Wl,--wrap=pion_sleep_ms",
+  "-Wl,--wrap=pion_tl_get",
+]
+
+[link.arm64]
 flags = [
   "-Wl,--wrap=pion_chan_new",
   "-Wl,--wrap=pion_chan_send",
@@ -48,7 +70,7 @@ c_sources = ["native/pion_aio.c"]
 cc_flags = ["-O2"]
 libs = ["ws2_32"]
 
-# The same as on Linux. MSVC's own linker cannot do that, so a program that it links gets no `Fibers`.
+# MSVC's own linker cannot do that, so a program that it links gets no `Fibers`.
 [link.amd64_win]
 flags = [
   "-Wl,--wrap=pion_chan_new",

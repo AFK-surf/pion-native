@@ -4,6 +4,7 @@
 ///| or out. Every Pion block in a README has to be a piece of a file that CI compiles. README.md and README.zh.md of each
 ///| package have to show the same headings, tables, examples and commands. Only text is read: FFmpeg need not be there.
 ///| OPTIONS.md of `ffmpeg` needs a row for every option of the `ffmpeg` command and its sisters (options.pion).
+///| And pion.toml of `aio` has to name the same functions to the linker as its C part (`check_wraps`).
 ///|
 ///|   pionc run packages/aio/e2e/docs                    # from the root of the repository: tells what does not match
 ///|   pionc run packages/aio/e2e/docs -- write           # writes every API.md anew
@@ -636,6 +637,40 @@ fn check_readmes(w : World, p : Package, dir : String, wrong : Array[String]) ->
   }
 }
 
+/// The linker leads to `aio` each function that its C part stands in for, on each processor where that part has them, and
+/// nothing else. With one too few a program would still link, and all of its tasks be threads.
+fn check_wraps(w : World, p : Package, wrong : Array[String]) -> Unit {
+  let ours = ["pion_sleep_ms"]
+  for l in read(w, p, "native/pion_aio_waits.h").split("\n") {
+    if starts_one_of(l, ["  OWN(", "  REAL("]) {
+      ours.push("pion_" + l.split(", ")[1])
+    }
+  }
+  ours.sort()
+  let want : Array[String] = []
+  for table in ["link.amd64_sysv", "link.arm64", "link.amd64_win"] {
+    for name in ours {
+      want.push(table + " " + name)
+    }
+  }
+  let there : Array[String] = []
+  for table in read(w, p, "pion.toml").split("\n[") {
+    let parts = table.split("--wrap=")
+    let names : Array[String] = []
+    for i in 1..<parts.length() {
+      names.push(parts[i].split("\"")[0])
+    }
+    names.sort()
+    for name in names {
+      there.push(table.split("]")[0] + " " + name)
+    }
+  }
+  let other = difference(there, want)
+  if other != "" {
+    wrong.push(p.name + "/pion.toml does not have the names of native/pion_aio_waits.h, first here:" + other)
+  }
+}
+
 pub fn main(world : World) -> Int {
   let wrong : Array[String] = []
   let args = args_get(world)
@@ -670,6 +705,9 @@ pub fn main(world : World) -> Int {
     }
     if p.name == "ffmpeg" {
       check_options(world, p, wrong)
+    }
+    if p.name == "aio" {
+      check_wraps(world, p, wrong)
     }
     if wrong.length() == before {
       io_println(world, p.name + " docs: they match the code, " + n.to_string() + " public types, functions and constants")

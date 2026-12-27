@@ -312,7 +312,7 @@ static __attribute__((noinline)) uint64_t own_get(fiber *f, uint32_t *of, uint64
     struct own *had = f->own;
     int32_t n = f->room_own;
     f->room_own = n ? 2 * n : 8;
-    if (!(f->own = calloc((size_t)f->room_own, sizeof *had))) { fprintf(stderr, "aio: out of memory\n"); abort(); }
+    if (!(f->own = calloc((size_t)f->room_own, sizeof *had))) say_last("aio: out of memory\n");
     for (int32_t i = 0; i < n; i++)
       if (had[i].of) *own_at(f, had[i].of) = had[i];
     free(had);

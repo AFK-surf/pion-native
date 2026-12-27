@@ -3934,9 +3934,51 @@ static void test_tasks_said(void) {
   no_stacks(); /* the thread that gives them back is there as long as there are any: on Windows the next section would count its handle */
 #endif
 }
+/* A program for which the processor keeps a second list of its calls (`stacks_forbidden`), as this child does from the first line on.
+ * What was called before that may not return then: so nothing does, and it ends here. */
+#if defined(__linux__) && defined(FIBERS) && !defined(__SANITIZE_THREAD__)
+enum { NO_SUCH_LIST = 9 };
+static _Noreturn __attribute__((noinline)) void listed(void) {
+#ifdef __aarch64__ /* `prctl(PR_SET_SHADOW_STACK_STATUS, PR_SHADOW_STACK_ENABLE, 0, 0, 0)` */
+  register long no __asm__("x0") = 75, a __asm__("x1") = 1, b __asm__("x2") = 0, c __asm__("x3") = 0, d __asm__("x4") = 0, call __asm__("x8") = 167;
+  __asm__ volatile("svc 0" : "+r"(no) : "r"(a), "r"(b), "r"(c), "r"(d), "r"(call) : "memory", "cc");
+#else /* `arch_prctl(ARCH_SHSTK_ENABLE, ARCH_SHSTK_SHSTK)` */
+  long no;
+  __asm__ volatile("syscall" : "=a"(no) : "a"(158), "D"(0x5001), "S"(1) : "rcx", "r11", "memory");
+#endif
+  char why[200] = "";
+  if (no) _exit(NO_SUCH_LIST);
+  pion_aio_why_not(PION_AIO_FIBERS, why, sizeof why - 1);
+  CHECK(strstr(why, "where its calls return to"));
+  test_tasks_said();
+  _exit(0);
+}
+static void test_tasks_listed(void) {
+  int how;
+  pid_t child = forks();
+  if (!child) {
+    alarm(20);
+    listed();
+  }
+  CHECK(waitpid(child, &how, 0) == child);
+  if (WIFEXITED(how) && WEXITSTATUS(how) == NO_SUCH_LIST) puts("shadow stacks: this machine has none");
+  else IS(how, 0);
+}
+#else
+#define test_tasks_listed() ((void)0)
+#endif
 #ifndef _WIN32
 static atomic_int g_piped;
 static void piped(int sig) { (void)sig; g_piped++; }
+static struct { FILE *to; atomic_int times[2]; } g_loud; /* two that say something, each until both have done so a thousand times */
+static void *is_loud(void *times) {
+  pion_aio_test_log = g_loud.to;
+  do {
+    pion_aio_test_say("\n");
+    (*(atomic_int *)times)++;
+  } while (g_loud.times[0] < 1000 || g_loud.times[1] < 1000);
+  return NULL;
+}
 /* Nobody reads stderr any more: that line ends no program with a `SIGPIPE`, and leaves it all others. */
 static void test_tasks_said_to_nobody(void) {
   int gone[2];
@@ -3949,6 +3991,11 @@ static void test_tasks_said_to_nobody(void) {
   void (*was)(int) = signal(SIGPIPE, piped);
   g_piped = 0;
   say_tasks("wrong");
+  pthread_t t[2];
+  g_loud.to = out;
+  g_loud.times[0] = g_loud.times[1] = 0;
+  for (int i = 0; i < 2; i++) CHECK(!pthread_create(&t[i], NULL, is_loud, &g_loud.times[i]));
+  for (int i = 0; i < 2; i++) CHECK(!pthread_join(t[i], NULL));
   for (int i = 0; i < 3; i++) { /* the program lets them in, keeps them out, and has kept one out already */
     if (i == 1) IS(pthread_sigmask(SIG_BLOCK, &pipes, &had), 0);
     if (i == 2) IS(raise(SIGPIPE), 0);
@@ -4015,7 +4062,7 @@ int main(int argc, char **argv) {
 #if defined(__linux__) && defined(FIBERS)
   SECTION(PION_AIO_FIBERS, "guards", RUN(test_fiber_guards(0))); /* before schedulers keep stacks */
 #endif
-  SECTION(PION_AIO_FAKE, "fake", RUN(test_why_not()); RUN(test_tasks_said()); RUN(test_tasks_said_to_nobody()); test_fakes());
+  SECTION(PION_AIO_FAKE, "fake", RUN(test_why_not()); RUN(test_tasks_said()); RUN(test_tasks_listed()); RUN(test_tasks_said_to_nobody()); test_fakes());
   pion_aio_test_skip_slots(65530); /* all that follows has handles on both sides of where the tables grow */
 #ifndef _WIN32
   snprintf(g_path, sizeof g_path, "/tmp/pion_aio_test_XXXXXX");

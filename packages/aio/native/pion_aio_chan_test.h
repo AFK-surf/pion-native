@@ -262,15 +262,18 @@ static pid_t fork_behind(void (*first)(void)) {
   return child;
 }
 #endif
-/* What ends the program, and what it says then: seen in the child of a `fork`, behind `first` in the parent. */
+/* What ends the program, and what it says then: seen in the child of a `fork`, behind `first` in the parent. Without a `why` nobody
+ * reads that. `by`: the signal that ends it, 0 where it goes on. */
 #if !defined(__SANITIZE_THREAD__) && !defined(_WIN32)
-static void ends_behind(void (*first)(void), void (*f)(void), const char *why) {
+static void ends_behind(void (*first)(void), void (*f)(void), int by, const char *why) {
   char said[200] = {0};
   int p[2], how;
-  CHECK(!pipe(p));
+  CHECK(!pipe(p) && (why || !close(p[0])));
   pid_t child = fork_behind(first);
   if (!child) {
+    alarm(20);
     signal(SIGABRT, SIG_DFL);
+    signal(SIGPIPE, SIG_DFL);
 #ifdef __linux__
     prctl(PR_SET_DUMPABLE, 0); /* nobody wants a picture of its memory, which takes 0.2 s */
 #endif
@@ -279,12 +282,15 @@ static void ends_behind(void (*first)(void), void (*f)(void), const char *why) {
     _exit(0);
   }
   close(p[1]);
-  CHECK(waitpid(child, &how, 0) == child && read(p[0], said, sizeof said - 1) > 0);
+  CHECK(waitpid(child, &how, 0) == child);
+  IS(WIFSIGNALED(how) ? WTERMSIG(how) : how, by);
+  if (!why) return;
+  CHECK(read(p[0], said, sizeof said - 1) > 0);
   close(p[0]);
   if (!strstr(said, why)) fprintf(stderr, "said: %s\n", said);
-  CHECK(WIFSIGNALED(how) && WTERMSIG(how) == SIGABRT && strstr(said, why));
+  CHECK(strstr(said, why));
 }
-static void ends_with(void (*f)(void), const char *why) { ends_behind(NULL, f, why); }
+static void ends_with(void (*f)(void), const char *why) { ends_behind(NULL, f, SIGABRT, why); }
 static void sends_to_foreign(void) { /* one that `pion_chan_new` did not make here is refused at once, not misread */
   int64_t other[64] = {0};
   __wrap_pion_chan_send(other, 1);

@@ -361,7 +361,8 @@ run_aio() {
 # The tasks that are no threads.
 aio_fibers() {
   f="$DIR/e2e-fibers"
-  "$PIONC" run packages/aio/e2e/least && "$PIONC" build -o "$f" packages/aio/e2e/fibers || return 1
+  "$PIONC" run packages/aio/e2e/least && "$PIONC" build -o "$f" packages/aio/e2e/fibers &&
+    sh packages/aio/e2e/fibers/linked.sh "$PIONC" "$DIR" || return 1
   if [ "$(uname -s)" = Linux ]; then aio_fibers_boxed "$f" >"$f.boxed" 2>&1 & boxed=$!; else boxed=; fi
   PION_AIO_REQUIRE_URING=1 sh packages/aio/e2e/fibers/run.sh "$f" || return 1
   [ -z "$boxed" ] || { wait "$boxed" && r=0 || r=1; echo "in a container:"; cat "$f.boxed"; return "$r"; }

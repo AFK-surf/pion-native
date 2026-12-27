@@ -12,8 +12,9 @@
  * whoever takes two of them the other way round (`lock_in_order`).
  *
  * The lock of one thing (an Io, a `Channel`, a batch, a thread with tasks) is not among them. Whoever has it just then is not there
- * in the child to let go of it, so the child can count only on what it opens itself. What was open before it can close, unless
- * another thread was at it, one of a pool too.
+ * in the child to let go of it, so the child can count only on what it opens itself. What was open before it can close: of a socket
+ * that ends its own share and nothing else, whoever is at it in the parent (`give_back`), while a file that another thread was at
+ * just then, one of a pool too, stays open in the child.
  *
  * A ring in which somebody waits (an epoll set, a kqueue) stays with the parent, who alone hears of what ends in it. The child gives
  * back what it has of all of them at once, in here, before anybody can use it: it would write to where the parent prepares its next
@@ -61,12 +62,22 @@ static void fork_after(void) {
   FORKED();
 }
 /* What is open keeps nothing that the parent waits with. On macOS a kqueue does not come along at all, and its number goes to what
- * the child opens next, which must not be closed with the thing that had it. One that is being closed has nothing any more. */
+ * the child opens next, which must not be closed with the thing that had it. What another thread was just closing is closed here:
+ * nobody else would. */
 static void things_forked(void) {
+  g_child++;
   for (int32_t i = SWEEP_FROM; i < g_used; i++) {
     slot *s = slot_at(i);
-    int32_t kind = atomic_load(&s->state) & CLOSING ? 0 : atomic_load(&s->kind);
-    if (kind == K_LISTENER || kind == K_UDP) wake_left(atomic_exchange(&s->bell, -1));
+    int32_t kind = atomic_load(&s->kind);
+    int over = (atomic_load(&s->state) & CLOSING) != 0;
+    if (is_thing(kind) && s->fd >= 0) {
+      wake_left(atomic_exchange(&s->bell, -1));
+      if (over) { fd_close(s); continue; }
+      if (kind == K_FILE) continue;
+      share(s);
+      s->asked = 0; /* a task that is not here had the turn to ask for all (`turn_wait`) */
+    }
+    if (over) continue;
     if (kind == K_TASK) wake_left(atomic_exchange(&((task *)s->p)->wake_fd, -1));
     if (kind == K_BATCH) batch_left(s->p);
   }

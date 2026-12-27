@@ -1262,6 +1262,12 @@ static AWAY int32_t turn_away(int asked) {
   turn_for(asked, 0);
   return 0;
 }
+/* A set tells only of what is new. And in the child of a `fork` nothing may stay with a ring at a socket that the parent has, too:
+ * the child's `close` would not end it (`bell_in`). */
+static int tries_first(fiber *me, const slot *s) {
+  (void)me; /* where nothing has a ring */
+  return RINGLESS(atomic_load(&me->on)) || s->shared;
+}
 static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline) {
   fiber *me = t_sched->cur;
   if (take_cancel(t)) return CANCELED; /* behind a wait `fiber_why` asks for that */
@@ -1270,12 +1276,13 @@ static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t dea
     me->roams = 1;
 #ifdef __linux__
     const sched *on = atomic_load(&me->on);
-    if (!on->far || (takes_at_once(on, me) && !RINGLESS(on))) n = fiber_op(IORING_OP_RECV, s->fd, (uint64_t)(uintptr_t)p, (uint32_t)len, 0, 0, deadline);
+    if (!s->shared && (!on->far || (takes_at_once(on, me) && !RINGLESS(on))))
+      n = fiber_op(IORING_OP_RECV, s->fd, (uint64_t)(uintptr_t)p, (uint32_t)len, 0, 0, deadline);
     else
 #endif
     { /* the kernel only waits, and it is read when its turn has come */
       WAITS_FIRST();
-      n = RINGLESS(atomic_load(&me->on)) && n != -EAGAIN ? turn_away(asked) : fiber_poll(s->fd, POLLIN, s, deadline);
+      n = tries_first(me, s) && n != -EAGAIN ? turn_away(asked) : fiber_poll(s->fd, POLLIN, s, deadline);
       if (n >= 0) n = is_closing(s) ? 0 : recv_away(s->fd, p, len);
     }
     me->roams = 0;
@@ -1297,7 +1304,8 @@ static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64
   if (take_cancel(t)) return CANCELED; /* behind a wait `fiber_why` asks for that */
   for (int32_t n = 0, e; *done < len;) {
     me->roams = 1;
-    if (!RINGLESS(atomic_load(&me->on))) n = fiber_op(IORING_OP_SEND, s->fd, (uint64_t)(uintptr_t)(p + *done), (uint32_t)(len - *done), 0, MSG_NOSIGNAL, deadline);
+    if (!tries_first(me, s))
+      n = fiber_op(IORING_OP_SEND, s->fd, (uint64_t)(uintptr_t)(p + *done), (uint32_t)(len - *done), 0, MSG_NOSIGNAL, deadline);
     else {
       n = n == -EAGAIN ? fiber_poll(s->fd, POLLOUT, s, deadline) : turn_away(0);
       if (n >= 0) n = is_closing(s) ? 0 : send_away(s->fd, p + *done, len - *done);

@@ -113,8 +113,7 @@ static int32_t fiber_stop(sched *s, int64_t deadline) {
   return me->res;
 }
 static AWAY int32_t fiber_sleep(int64_t deadline) { return fiber_stop(t_sched, deadline); }
-static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline) {
-  int bell = atomic_load(&of->bell);
+static AWAY int32_t fiber_poll_with(int bell, int fd, short events, int64_t deadline) {
   sched *s = t_sched;
   ring *r = &s->r;
   fiber *me = s->cur;
@@ -133,6 +132,14 @@ static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline)
   if (bell >= 0) fd_on(r, me, &me->w.fds[1], bell, 0);
   gap(12);
   return fiber_stop(s, deadline);
+}
+static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline) {
+  int bell;
+  int32_t held, r = bell_in(of, &bell, &held);
+  if (r) return r;
+  r = fiber_poll_with(bell, fd, events, deadline);
+  bell_out(of, held);
+  return r;
 }
 #ifdef PION_AIO_TESTING
 /* Whether the kernel looks after `fd` for this thread, to read; then no longer. */

@@ -2,6 +2,7 @@
  * `pion_aio_test.c`, Linux only. */
 int32_t pion_aio_test_rings(void), pion_aio_test_rings_kept(void), pion_aio_test_rings_unused(int32_t most),
     pion_aio_test_give_way(int32_t err), pion_aio_test_watching(void), pion_aio_test_area_try(void);
+void pion_aio_test_as_child(int32_t yes);
 typedef struct { int32_t opened; int64_t at; } rings;
 static rings rings_now(void) {
   int64_t at = now_us();
@@ -241,8 +242,10 @@ static void fill_up(int kept) {
     if (pion_aio_test_rings_kept() == 2) return;
   }
 }
-enum { W_ACCEPT, W_ACCEPTS, W_CONNECT, W_CONNECTS, W_LISTEN, W_UDP, W_FILE, W_DIR, W_NAME, W_SEND, W_BATCH, W_IO, W_GROUP, W_TASKS, W_PRINT, WANTS };
+enum { W_ACCEPT, W_ACCEPTS, W_CONNECT, W_CONNECTS, W_LISTEN, W_UDP, W_FILE, W_DIR, W_NAME, W_SEND, W_WAITS, W_BATCH, W_IO, W_GROUP,
+       W_TASKS, W_PRINT, WANTS };
 static struct { int64_t io, c; int fd; } g_busy; /* somebody sends there, and nobody reads */
+static struct { int64_t c; int fd; } g_quiet;    /* nobody sends there, and it is as one that a parent has, too */
 static void *keeps_sending(void *p) {
   static char x[1 << 20];
   int32_t r;
@@ -264,6 +267,12 @@ static int64_t asks_for(int what, int64_t io, int64_t l, int64_t b) {
     case W_DIR: pion_aio_free(pion_aio_list_dir(io, "/", 1, &names)); return names;
     case W_NAME: return pion_aio_lookup(io, "localhost", 9, 1, 1, addr, 1);
     case W_SEND: names = pion_aio_send(io, g_busy.c, "a", 1, 5); return names == PION_AIO_E_TIMED_OUT ? 0 : names; /* a thread waits its turn */
+    case W_WAITS: /* with a ring, for that and for a `close` (`with_bell`) */
+      CHECK((addr[0] = pion_aio_batch_submit(b, PION_AIO_RECV, g_quiet.c, buf_of(b), 0, -1, 0, 1)) > 0);
+      if (pion_aio_batch_wait(b, &d, 1, 5)) return d.res;
+      pion_aio_batch_cancel(b, addr[0]);
+      IS(one(b).res, PION_AIO_E_CANCELED);
+      return 0;
     case W_BATCH: return pion_aio_batch_open(io, 100, 64);
     case W_IO: return pion_aio_open(PION_AIO_URING, 4);
     case W_GROUP: return pion_aio_group_enter(io);
@@ -328,10 +337,15 @@ static void test_rings_give_way(int mode, int no_ring) {
   CHECK(!setsockopt(pion_aio_test_fd(g_busy.c), SOL_SOCKET, SO_SNDBUF, &small, sizeof small));
   CHECK(!pthread_create(&t, NULL, keeps_sending, NULL));
   UNTIL(pion_aio_test_send_line(g_busy.c) == S_ONE);
+  pion_aio_test_as_child(1);
+  g_quiet.c = pair(io, l, &g_quiet.fd);
+  pion_aio_test_as_child(0);
+  IS(pion_aio_recv(io, g_quiet.c, addr, 1, 1), PION_AIO_E_TIMED_OUT); /* its bell is there by now */
   two_begin(&j);
   for (int i = 0; i < 3 * WANTS; i++) {
     int what = i / 3, kept = i % 3 != 2, spare = i % 3 == 1;
     if ((what == W_GROUP && mode != PION_AIO_FIBERS) || (spare && what < (mode == PION_AIO_THREADS ? W_IO : W_BATCH))) continue;
+    if (what == W_WAITS && (no_ring || (mode != PION_AIO_FIBERS && mode != PION_AIO_URING))) continue;
     int comes = what == W_ACCEPT || what == W_ACCEPTS, raw = comes ? raw_to(pion_aio_port(io, l)) : -1;
     fill_up(kept);
     if (spare) close(g_full.fd[--g_full.n]);
@@ -365,6 +379,7 @@ static void test_rings_give_way(int mode, int no_ring) {
   pion_aio_close(io, g_busy.c);
   CHECK(!pthread_join(t, NULL));
   hang_up(g_busy.fd);
+  hang_up(g_quiet.fd);
   pion_aio_batch_close(b);
   IS(pion_aio_shutdown(io), 0);
   IS(pion_aio_shutdown(keeps), 0);
@@ -557,6 +572,15 @@ static int open_now(void) {
   closedir(d);
   return n;
 }
+/* How many a child has as it begins. The parent may have more than that says: it alone has what it is just closing, and a batch
+ * whose ring broke keeps such ones for ever (`test_lost_ring`). */
+static int open_in_child(void) {
+  int how;
+  pid_t child = forks();
+  if (!child) _exit(open_now());
+  CHECK(waitpid(child, &how, 0) == child && WIFEXITED(how));
+  return WEXITSTATUS(how);
+}
 /* Registered before the library, so this runs after its fork_before, just before the copy. */
 static int g_area_at_fork;
 static void try_area(void) { g_area_at_fork = pion_aio_test_area_try(); }
@@ -659,7 +683,7 @@ static void test_rings_mixed(void) {
 #if !defined(__SANITIZE_THREAD__) /* it allows no thread there */
 static struct { int64_t io; int raw, fds; } g_child;
 static void asks_in_child(void) {
-  IS(open_now(), g_child.fds + 2 - 4); /* two are of `ends_with` */
+  IS(open_now(), g_child.fds + 2); /* those of `ends_with` */
   CHECK(put(g_child.raw, "x", 1) == 1);
   pion_aio_sleep(g_child.io, 1);
 }
@@ -686,22 +710,23 @@ static void test_set_fork(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 100), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   int raw, st;
   int64_t c = pair(io, l, &raw);
-  pion_aio_close(io, l); /* it may have a bell (`is_deaf`), which the child gives back as well */
+  g_child.fds = open_in_child();
+  int had = open_now();
   fjob other = {.io = io};
   pthread_t t;
   CHECK(!pthread_create(&t, NULL, has_a_set, &other));
   while (!other.got) nap(1);
   g_child.io = io;
   g_child.raw = raw;
-  IS(pion_aio_group_enter(io), 0); /* its set, that of the other thread, and no other thing, are open meanwhile */
-  g_child.fds = open_now();
+  IS(pion_aio_group_enter(io), 0);
+  IS(open_now(), had + 4); /* the sets of both threads and what wakes them, which a child has not */
   one_hears(io, c, -1);
   pid_t child = forks();
   if (!child) {
     alarm(30);
     pion_aio_group_exit();
     for (int i = 0; i < 2; i++) one_hears(io, c, raw);
-    IS(open_now(), g_child.fds - 4);
+    IS(open_now(), g_child.fds + 1); /* the bell of `c`, since somebody waited there */
     _exit(0);
   }
   CHECK(waitpid(child, &st, 0) == child);
@@ -711,6 +736,7 @@ static void test_set_fork(void) {
   other.id = 1;
   CHECK(!pthread_join(t, NULL));
   hang_up(raw);
+  pion_aio_close(io, l);
   IS(pion_aio_shutdown(io), 0);
 }
 #endif
@@ -725,6 +751,9 @@ static void test_rings(void) {
   RUN(test_rings_fork());
   RUN(test_rings_two_kinds());
   RUN(test_rings_mixed());
+  pion_aio_test_as_child(1); /* so there no ring reads or sends, and each wait has a bell */
+  RUN(test_rings_mixed());
+  pion_aio_test_as_child(0);
   RUN(test_rings_give_way(PION_AIO_FIBERS, 0));
   RUN(test_rings_give_way(PION_AIO_FIBERS, 1));
   RUN(test_rings_give_way(PION_AIO_URING, 0));

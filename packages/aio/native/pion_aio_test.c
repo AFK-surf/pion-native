@@ -667,6 +667,15 @@ static void test_fake_parked(void) {
 /* ---- Every real implementation ----
  * First what the test itself needs of the system: the file, and sockets that the library knows nothing of. */
 static int g_mode;
+#ifndef _WIN32
+static int has_ring(void) { /* its batches wait with an io_uring, and those with tasks */
+#ifdef __linux__
+  return g_mode == PION_AIO_URING || (g_mode == PION_AIO_FIBERS && !g_ringless);
+#else
+  return 0;
+#endif
+}
+#endif
 #ifdef _WIN32
 /* MinGW's libgcc finds a `_Thread_local` under a lock of winpthreads, which opens an event the first time two threads meet
  * there, one for the whole program, and never closes it, and one for each thread that comes there, until that ends. Windows
@@ -3129,7 +3138,7 @@ static void *cu_uses2(void *p) {
   }
   return NULL;
 }
-static void test_close_in_use(int64_t io, int64_t l) {
+static void test_close_in_use(int64_t io, int64_t l, int rounds) {
   static void *(*const role[])(void *) = {cu_uses, cu_uses, cu_batch, cu_ends, cu_uses2, cu_cancels};
   int n = g_mode == PION_AIO_SINGLE ? 5 : 6; /* no task runs beside another one there */
   shared s = {.io = io, .l = l};
@@ -3137,7 +3146,7 @@ static void test_close_in_use(int64_t io, int64_t l) {
   pthread_t t[6];
   s.c = pair(io, l, &raw);
   for (int i = 0; i < n; i++) CHECK(!pthread_create(&t[i], NULL, role[i], &s));
-  for (int i = 0; i < TIMES(100, 50); i++) {
+  for (int i = 0; i < rounds; i++) {
     int64_t old = s.c;
     char x = mark(old);
     CHECK(put(raw, &x, 1) == 1);
@@ -3393,7 +3402,7 @@ static int door_tells(void) {
 static void before_door(void *p) { job *j = p; j->got[0] = pion_aio_accept(j->io, j->a, 10000); }
 static void *before_door_alone(void *p) { before_door(p); return NULL; }
 static void test_deaf(void) {
-  if (g_mode == PION_AIO_URING || (g_mode == PION_AIO_FIBERS && !g_ringless)) return; /* no such system has a ring */
+  if (has_ring()) return; /* no such system has one */
   int has_tasks = g_mode != PION_AIO_SINGLE;
   int64_t io = io_open(4), l;
   int fds = count_fds();
@@ -3559,7 +3568,7 @@ static void test_far(void) {
   RUN(test_closed_under_batch(io));
   RUN(test_reset_under_sends(io, l));
   RUN(test_random(io, l));
-  RUN(test_close_in_use(io, l));
+  RUN(test_close_in_use(io, l, TIMES(100, 50)));
   RUN(test_many_batches(io, l));
   RUN(test_far_told_late(io, l));
   RUN(test_far_broken(io, l));
@@ -3644,7 +3653,7 @@ static void test_backend(void) {
   RUN(test_files(io));
   RUN(test_short_reads(io, l));
   RUN(test_standing(io, l));
-  RUN(test_close_in_use(io, l));
+  RUN(test_close_in_use(io, l, TIMES(100, 50)));
   if (mode != PION_AIO_SINGLE) {
     RUN(test_next_task(io));
     RUN(test_successor(io, l));
@@ -3689,6 +3698,9 @@ static void test_backend(void) {
 static void test_forked(void) {
   int fds = count_fds(), handles = pion_aio_test_open_handles();
   RUN(test_fork_batch());
+  RUN(test_fork_open());
+  RUN(test_fork_client());
+  test_as_child();
   left_nothing(handles, fds);
 }
 #endif

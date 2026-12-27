@@ -85,6 +85,7 @@ int32_t pion_aio_addr(int64_t io, int64_t h, int32_t peer, void *out) {
   struct sockaddr_storage a = {0};
   socklen_t n = sizeof a;
   int32_t e = 0;
+  gap(23);
   if (s->p) e = INVALID;
 #ifdef _WIN32
   else if (peer ? getpeername(SOCK(s->fd), (struct sockaddr *)&a, &n) : getsockname(SOCK(s->fd), (struct sockaddr *)&a, &n)) e = last_error();
@@ -92,6 +93,7 @@ int32_t pion_aio_addr(int64_t io, int64_t h, int32_t peer, void *out) {
   else if (peer ? getpeername(s->fd, (struct sockaddr *)&a, &n) : getsockname(s->fd, (struct sockaddr *)&a, &n)) e = -errno;
 #endif
   if (!e && n == 0) e = -ENOTCONN; /* macOS, once the peer has reset it */
+  if (e && is_closing(s)) e = CLOSED;
   int64_t one[4];
   if (!e) {
     addr_out(&a, one);

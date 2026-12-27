@@ -1,7 +1,7 @@
 /* The ring of a thread with tasks of its own is io_uring. A part of `pion_aio_fiber.h`. A thread without one (RINGLESS) turns
  * off to `pion_aio_fiber_epoll.h` in each function that every task comes through. */
 static void epoll_ask(sched *s, int64_t wait);
-static AWAY int32_t epoll_poll(int fd, short events, const slot *of, int64_t deadline);
+static AWAY int32_t epoll_poll(int fd, short events, slot *of, int64_t deadline);
 static int32_t epoll_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at);
 static void epoll_part(on_fd *x);
 /* The kernel may still write to the buffers of its tasks, so nobody can be told to go on. */
@@ -151,7 +151,10 @@ static AWAY int32_t fiber_sleep(int64_t deadline) {
 }
 static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline) { /* `fiber_recv` may come here from another thread than before */
   if (RINGLESS(t_sched)) return epoll_poll(fd, events, of, deadline);
-  int32_t r = fiber_op(IORING_OP_POLL_ADD, fd, 0, 0, 0, (uint32_t)events, deadline);
+  int both = -1;
+  if (of->shared && (both = with_bell(of, (uint32_t)events)) < 0) return both;
+  int32_t r = fiber_op(IORING_OP_POLL_ADD, both < 0 ? fd : both, 0, 0, 0, both < 0 ? (uint32_t)events : POLLIN, deadline);
+  if (both >= 0) close(both);
   return r > 0 ? 0 : r;
 }
 

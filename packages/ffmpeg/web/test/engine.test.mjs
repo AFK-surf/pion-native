@@ -6830,6 +6830,91 @@ test('surface readViaCanvas reads multi-strip frames without seams, pre-scales s
   assert.ok(meanDiff <= 3.5, `scaled vs 256-row strip export mean RGB diff too high: ${meanDiff.toFixed(2)}`);
 });
 
+test('a phone can go from a still to playing and back on the same worker, and take a still while playing', async () => {
+  await browserFile();
+  const got = await page.run(async () => {
+    const engine = new Engine();
+    engine.compact = true;
+    try {
+      const media = await engine.open(await bytes('h264.mp4'));
+      const worker = engine.screen.worker;
+      const still = async () => {
+        const picture = await media.frame(0.5e6);
+        const { width, height } = picture;
+        const ctx = new OffscreenCanvas(width, height).getContext('2d');
+        ctx.drawImage(picture, 0, 0);
+        picture.close();
+        return ctx.getImageData(0, 0, width, height).data;
+      };
+      const pixels = await still();
+      const same = (data) => data.length > 0 && data.length === pixels.length && data.every((x, i) => x === pixels[i]);
+      const results = [];
+      for (let i = 0; i < 2; i++) {
+        let after;
+        const playback = media.play({}, { onPicture(picture) {
+          picture.close();
+          playback.stop();
+          after = still(); // as soon as the pointer goes down on the timeline
+        } });
+        const plays = engine.player.worker === worker && !engine.screen.worker;
+        const stopped = await playback.done;
+        results.push({ plays, stopped, same: same(await after), back: engine.screen.worker === worker && !engine.player.worker });
+      }
+
+      // A pending still can finish on the borrowed worker even when playback starts first.
+      const pending = still();
+      const together = media.play({}, { onPicture: (picture) => picture.close() });
+      const shared = engine.player.worker === worker && !engine.screen.worker;
+      const own = await pending;
+      together.stop();
+      await together.done;
+
+      // A whole strip of thumbnails still gets its own worker.
+      const again = await still();
+      let thumbnails = 0;
+      const strip = media.thumbnails([0, 0.5e6], ({ bitmap }) => {
+        bitmap.close();
+        thumbnails++;
+      });
+      const overlapping = media.play({}, { onPicture: (picture) => picture.close() });
+      const separate = engine.screen.worker === worker && !!engine.player.worker && engine.player.worker !== worker;
+      await strip;
+      overlapping.stop();
+      await overlapping.done;
+      await media.close();
+      return { results, shared, separate, kept: same(own) && same(again), thumbnails };
+    } finally {
+      engine.close();
+    }
+  });
+  assert.deepEqual(got.results, Array(2).fill({ plays: true, stopped: 'stopped', same: true, back: true }));
+  assert.ok(got.shared && got.kept, 'play while the last still finishes');
+  assert.ok(got.separate && got.thumbnails === 2, 'finish the strip on its own worker');
+
+  // Unlike the browser's decoder, FFmpeg keeps the reference pictures until the job closes.
+  const released = await page.run(async () => {
+    const engine = new Engine({ prefer: { decode: 'ffmpeg' } });
+    engine.compact = true;
+    try {
+      const media = await engine.open(await bytes('h264.mp4'));
+      (await media.frame(0.5e6)).close();
+      const before = engine.screen.worker;
+      const playback = media.play({}, { onPicture(picture) {
+        picture.close();
+        playback.stop();
+      } });
+      await playback.done;
+      const player = engine.player.worker;
+      const released = before && !engine.screen.worker && before !== player;
+      (await media.frame(0.5e6)).close();
+      return released && engine.screen.worker !== player;
+    } finally {
+      engine.close();
+    }
+  });
+  assert.ok(released, 'release the software decoder before playback');
+});
+
 test('idle GPU release does not trigger card loss recovery, fires after natural thumbnail idle, and compact mode manages workers lazily', async () => {
   await browserFile();
   // 1. Intentional GPU release across 3 consecutive rest cycles must never increment `losses` (losses > 1 would permanently disable WebGL).

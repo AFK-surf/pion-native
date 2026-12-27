@@ -1021,6 +1021,38 @@ test('a film that cannot be read for a moment gives the right bytes after it, an
   assert.equal(held(), 1);
 });
 
+test('a still on a shared worker lets playback start before decoding more or uploading a picture', async () => {
+  for (const when of ['before', 'during', 'cancel']) {
+    const steps = [];
+    const control = new AbortController();
+    let resolve;
+    const gate = new Promise((done) => { resolve = done; });
+    let starting = when === 'before';
+    const preview = Object.assign(new Preview(), {
+      cursor: { bestTs: 0, queued: [], eof: false, failure: null },
+      job: { step() { steps.push('read'); return STEP.DONE; } },
+      dec: { async flush() {
+        starting = when !== 'before';
+        preview.onPicture({ timestamp: 10, close() { steps.push('close'); } });
+      } },
+      painter: { load() { steps.push('upload'); } },
+    });
+    const still = preview.decodeForCard(10, control.signal, () => starting && gate);
+    await new Promise(setImmediate);
+    assert.deepEqual(steps, when === 'before' ? [] : ['read']);
+    if (when === 'cancel') {
+      control.abort();
+      await assert.rejects(still, { name: 'AbortError' });
+      assert.deepEqual(steps, ['read', 'close']);
+    } else {
+      starting = false;
+      resolve();
+      await still;
+      assert.deepEqual(steps, ['read', 'upload', 'close']);
+    }
+  }
+});
+
 test('an export into a file that is given up does not write what waits', async () => {
   const log = [];
   const output = await openOutput({

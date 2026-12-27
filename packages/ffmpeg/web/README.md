@@ -481,7 +481,11 @@ or that the processor stands in for, and from the moment on at which the card fa
 card: what is asked of one that is slower than the video would pile up in memory without end. While it has these, no other
 is asked for, and those that are late by then are left out.
 
-Everything runs in workers: one for single pictures, one for playing, one for exports.
+Single pictures, playback and exports run in separate workers. On phones and in small windows,
+when playback and single pictures take turns, they can use the same worker and its open files.
+With the browser's decoder this saves reopening the film for the first picture after stopping.
+Playback can reuse the canvas while the last still finishes. Its textures are then released.
+An idle worker that holds FFmpeg's decoded pictures is released before playback. Exports still release both idle workers.
 
 **Memory of single pictures**: the browser's decoder, and the pictures that it gives ahead for the next ones asked for, can
 take a hundred megabytes. They are let go one second after the last picture, and at once when something plays or is exported.

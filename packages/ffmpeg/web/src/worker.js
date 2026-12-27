@@ -32,7 +32,24 @@ let joinedOnes = []; // { media, use, reel }, the last used last
 const laid = new Map(); // media, joined ones too -> `Laid`, while the last single picture of it has another one lying on it
 const firsts = new Map(); // media -> a promise of when its first picture begins, once something of it is covered
 const running = new Map(); // id -> { abort, medias }
-const playheads = new Map(); // playback -> { us, moving, bell }
+const playheads = new Map(); // playback -> { us, moving, bell, ... }
+
+// A still in flight when a phone lends this worker to playback can otherwise hold up the first pictures of the film.
+// Wake it on the first tick or when playback ends, even on an error. The audio clock may be blocked until the next click.
+function startFirst(head) {
+  head.starting = new Promise((resolve) => {
+    const timer = setTimeout(() => head.resumeStills(), 500);
+    head.resumeStills = () => {
+      clearTimeout(timer);
+      head.starting = head.resumeStills = null;
+      resolve();
+    };
+  });
+}
+
+function starting() {
+  for (const head of playheads.values()) if (head.starting) return head.starting;
+}
 const GPU_IDLE_MS = 4000; // extra idle wait after REST_MS (1 s) before releasing the WebGL 2 context
 const PLAY_GPU_IDLE_MS = 1000; // after playback stops, release player's WebGL 2 context once idle
 let openingPreviews = 0;
@@ -434,7 +451,15 @@ function single(file, { use, edit, size, shown, near, signal }) {
       openingPreviews--;
     })));
     try {
-      return await (await opening).picture({ edit, size, shown, near, signal, compact: compactMode });
+      const preview = await opening;
+      try {
+        return await preview.picture({ edit, size, shown, near, signal, compact: compactMode, starting: compactMode ? starting : null });
+      } finally {
+        if (compactMode && playheads.size > 0) {
+          preview.rest();
+          preview.releaseGpu();
+        }
+      }
     } catch (error) {
       if (error === signal.reason) throw error;
       error.number ??= source.number;
@@ -628,12 +653,14 @@ const ops = {
 
   async play({ playback, file, prefer, edit, compact = compactMode, ...what }) {
     const playhead = { us: 0, moving: false };
+    if (compact) startFirst(playhead);
     playheads.set(playback, playhead);
     try {
       const all = await completed(file, edit);
       const inputs = await inputsOf(sourcesOf(file), all, prefer);
       await naming(inputs, async () => play(await ffmpeg(), { ...what, ...inputs, prefer, edit: all, playhead, compact }));
     } finally {
+      playhead.resumeStills?.();
       playheads.delete(playback);
     }
   },
@@ -841,6 +868,7 @@ onmessage = async ({ data: { id, op, ...message } }) => {
   if (op === 'playhead') {
     const playhead = playheads.get(message.playback);
     if (playhead) Object.assign(playhead, { us: message.us, moving: message.moving, waits: message.waits });
+    if (message.moving) playhead?.resumeStills?.();
     playhead?.bell?.ring();
     return;
   }
@@ -848,7 +876,10 @@ onmessage = async ({ data: { id, op, ...message } }) => {
     for (const media of [...laid.keys()]) layOn({ media }, null);
     for (const p of livePreviews) p.rest();
     for (const m of open.values()) for (const opening of Object.values(m)) opening?.then((p) => { if (!p.isResting) p.rest(); }, () => {});
-    if (!message.keepGpu) releaseIdleGpu({ clearLaid: true });
+    // A loan to playback keeps the canvas and shaders, not a second set of full-size textures.
+    if (message.keepGpu && compactMode) {
+      for (const p of livePreviews) p.releaseGpu();
+    } else if (!message.keepGpu) releaseIdleGpu({ clearLaid: true });
     return;
   }
   if (op === 'frame' || op === 'play' || (op === 'thumbnails' && (message.times?.length ?? 0) > 0)) cancelCardRelease();
@@ -861,7 +892,10 @@ onmessage = async ({ data: { id, op, ...message } }) => {
       : result instanceof Float32Array ? [result.buffer]
         : result?.peaks instanceof Float32Array ? [result.peaks.buffer]
           : Array.isArray(result?.channels) ? result.channels.map((c) => c.buffer) : [];
-    postMessage({ id, result }, move);
+    // A browser decoder can be closed on rest. FFmpeg keeps its reference pictures
+    // with the open job. Do not add a second decoder in the same heap in that case.
+    const canShare = compactMode && livePreviews.size > 0 && Array.from(livePreviews).every((p) => p.decoder !== null);
+    postMessage({ id, result, canShare }, move);
   } catch (error) {
     const { number: file, atUs = null } = error; // `file`: of joined ones, the one that it is about
     const cache = op === 'export' || op === 'plan' ? {

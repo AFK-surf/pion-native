@@ -1,5 +1,6 @@
 /* Who waits for a descriptor, where the kernel only says that something can be read or written now: in a kqueue
- * (`pion_aio_fiber_kqueue.h`) or an epoll set (`pion_aio_fiber_epoll.h`). A part of `pion_aio_fiber.h`.
+ * (`pion_aio_fiber_kqueue.h`), an epoll set (`pion_aio_fiber_epoll.h`) or a port of Windows (`pion_aio_fiber_notes.h`). A
+ * part of `pion_aio_fiber.h`.
  *
  * All who wait at one place are a ring, in the order they came. The place holds the last one, whose `next` is the first. The
  * thread's own, without a lock. */
@@ -8,6 +9,9 @@ typedef struct on_fd {
   fiber *f;
 #ifdef __APPLE__
   int fd, side; /* side: 0 to read, 1 to write */
+#elif defined(_WIN32)
+  slot *of;
+  int side;
 #else
   struct in_set *at;
   uint32_t what; /* any of these events ends it */

@@ -7,6 +7,9 @@ static SOCKET sock_of(int fd) { return (SOCKET)(uint32_t)fd; }
 static HANDLE file_of(int fd) { return (HANDLE)(intptr_t)fd; }
 #define SOCK(fd) sock_of(fd)
 static void sock_close(int fd) { closesocket(sock_of(fd)); }
+#ifndef FIBERS
+static void socket_end(slot *s) { sock_close(s->fd); }
+#endif
 static void file_close(int fd) { CloseHandle(file_of(fd)); }
 
 /* As a negative errno. What has none keeps its own number, out of the way. */
@@ -423,7 +426,7 @@ static int64_t do_connect(int64_t io, task *t, const struct sockaddr_storage *a,
     if (!e) e = single_end(&o, start_connect(fd, a, len, &o.ov), s, t, deadline);
     if (!e) e = connected(fd);
   }
-  if (is_closing(s)) e = CLOSED;
+  if (is_closing(s) && e != CANCELED) e = CLOSED; /* a cancel is told only once */
   if (e == ANEW) e = -ECONNABORTED; /* nobody else waits on this socket */
   if (e) close_handle(h);
   unpin(s);

@@ -31,9 +31,7 @@ typedef struct {
   int64_t until;                /* 0: it is not among the thread's `timers` */
   fiber *child, *beside, *over;
 } limit;
-#ifndef _WIN32
 #include "pion_aio_fiber_fds.h"
-#endif
 #ifdef __APPLE__
 /* What a task waits for in a kqueue: a descriptor, a second one that says that it is over. */
 typedef struct {
@@ -48,9 +46,20 @@ typedef struct {
   on_fd *(*fds)[2]; /* by descriptor, who waits to read and to write, the last one */
 } ring;
 #elif defined(_WIN32)
-typedef asked *waits_for; /* the question that the system has about it */
+/* What a task waits for at a socket: the thread's port tells it of itself (`pion_aio_fiber_notes.h`), or answers a question. */
+typedef struct {
+  on_fd at;
+  asked *q; /* the system has it */
+} waits_for;
+#ifdef PION_AIO_TESTING
+#define WANTS 8 /* so the tests often have more */
+#else
+#define WANTS 64
+#endif
 typedef struct {
   HANDLE port;
+  struct home *home;          /* it, for the sockets that tell it of themselves. NULL: this system has none that do */
+  int32_t nwants;
   _Atomic int32_t rung;       /* a packet that wakes the thread is on its way */
   int32_t flying;             /* so many questions the system still has, also those that nobody waits for any more */
   asked *spare;
@@ -59,6 +68,7 @@ typedef struct {
   int32_t fed;                /* a question was answered at once, which no packet tells: see `crews_fed` */
   int64_t goes_at;            /* when it does, 0: it is not set */
   int32_t coarse;             /* it was tried: with no `timer` there is none here */
+  note wants[WANTS];          /* what the system is told with the next question */
 } ring;
 #else
 /* See `pion_aio_fiber_epoll.h`. */
@@ -1152,6 +1162,7 @@ static void fiber_tell(task *t) {
 /* A signal came for this thread's ring. */
 static void sched_heard(sched *s) {
   sched_posted(s, NULL);
+  gap(24);
   if (!atomic_exchange(&s->told, 0)) return;
   pthread_mutex_lock(&s->mu);
   for (fiber *f = s->here; f; f = f->behind)

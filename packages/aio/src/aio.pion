@@ -251,7 +251,7 @@ pub struct Io {
 /// On Linux `Fibers` chooses in the same way. With epoll, what comes from the network is seen up to 10 µs later while other tasks keep the thread busy.
 /// `tasks`: how many may run at once, 1 to 1048574. Each task needs a free handle. The limit reserves no memory.
 /// `cores`: how many threads `Fibers` may use, 1 to 1024. By default (`cores=0`) it uses as many as the program may have
-/// (its CPU affinity and the limit of its container, rounded up). With `cores=1` all tasks of a group run on the thread
+/// (its CPU affinity, on Linux the limit of its container too, rounded up). With `cores=1` all tasks of a group run on the thread
 /// that opened it, or on one beside it where `Auto` took `Fibers` on Linux or macOS. Each task has its own `#thread_local` values in either
 /// case. Other backends ignore `cores`. With more than one, a task that another one woke through a `Channel` or a lock waits some 40 ms
 /// at most, on macOS and Windows some 60, while one of the threads that this `Io` started has nothing to do, even if whoever woke it

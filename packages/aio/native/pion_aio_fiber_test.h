@@ -1770,11 +1770,12 @@ static struct {
 } g_rush;
 static chan *g_talk[1000];
 static int64_t rush_us(void) { return g_rush.tick ? pion_aio_test_now(0) / 1000 : worked_us(); }
-/* What each of them does all the time: something new comes for it (`EATS`), which it answers (`ANSWERS`), or for which it computes
- * a little and then sleeps for 1 ms (`THINKS`): so long that no more than a hundred sleep at once, and the others are a crowd. The
- * kernel has nothing for the others: they compute for a little and let everybody go (`COMPUTES`), or two of them send each other
- * messages. These have no vote for crews, so the other half computes (`TALKS`), or eats (`HALVES`). Those that compute or talk have
- * no crews until the kernel tells of something, for whomever, and `round` after that the last one. */
+/* What each of them does all the time: something new comes for it (`EATS`), which it answers (`ANSWERS`), or half of them sleep for
+ * 1 ms behind that and the other half eats (`THINKS`). Those that sleep would be no crowd by themselves, since without crews only a
+ * few of those whose time is over go into line at a time (`timer_turn`). The kernel has nothing for the others: they compute for a
+ * little and let everybody go (`COMPUTES`), or two of them send each other messages. These have no vote for crews, so the other half
+ * computes (`TALKS`), or eats (`HALVES`). Those that compute or talk have no crews until the kernel tells of something, for
+ * whomever, and `round` after that the last one. */
 enum { EATS, ANSWERS, THINKS, HALVES, COMPUTES, TALKS };
 static int rush(fjob *j) {
   char x;
@@ -1786,10 +1787,7 @@ static int rush(fjob *j) {
   }
   IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
   if (g_rush.kind == ANSWERS) IS(pion_aio_send(j->io, j->a, &x, 1, 20000), 0);
-  if (g_rush.kind == THINKS) {
-    works(10);
-    IS(pion_aio_sleep(j->io, 1), 0);
-  }
+  if (g_rush.kind == THINKS && j->nth & 2) IS(pion_aio_sleep(j->io, 1), 0);
   return 1;
 }
 static void is_there(int fd) { /* on macOS a thread of the system's brings it */
@@ -2886,16 +2884,15 @@ static void test_fiber_both_ways(int64_t io) {
  * byte for each, they must all get theirs before it closes. More readers than fit behind one handle of AFD's. */
 static void test_fiber_readers(int64_t io) {
   enum { N = 70 };
+  pion_aio_test_gap(counts_waiting);
   for (int data = 0; data <= 1; data++) {
     int raw;
     int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pair(io, l, &raw);
     fjob j[N];
     IS(pion_aio_group_enter(io), 0);
-    for (int i = 0; i < 1000 && pion_aio_test_asked(); i++) IS(pion_aio_sleep(io, 1), 0);
-    IS(pion_aio_test_asked(), 0);
+    int32_t before = atomic_load(&g_waiting);
     for (int i = 0; i < N; i++) { j[i] = (fjob){.f = hears_one, .io = io, .a = c}; fgo(&j[i]); }
-    for (int i = 0; i < 1000 && pion_aio_test_asked() < N; i++) IS(pion_aio_sleep(io, 1), 0);
-    IS(pion_aio_test_asked(), N);
+    while (atomic_load(&g_waiting) - before < N) IS(pion_aio_sleep(io, 1), 0);
     if (data) {
       char bytes[N] = {0};
       IS(put(raw, bytes, N), N);
@@ -2906,6 +2903,7 @@ static void test_fiber_readers(int64_t io) {
     pion_aio_close(io, c);
     pion_aio_close(io, l);
   }
+  pion_aio_test_gap(NULL);
 }
 /* A wait that is over early takes back what it asked the system, or each one on a quiet connection would leave something. */
 static void waits_short(fjob *j) {
@@ -2920,13 +2918,15 @@ static void test_fiber_takes_back(int64_t io) {
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i < 100; i++) { j[i] = (fjob){.f = waits_short, .io = io, .a = c, .nth = i}; fgo(&j[i]); }
   for (int i = 0; i < 100; i++) while (!j[i].got) IS(pion_aio_sleep(io, 1), 0);
-  for (int i = 0; i < 1000 && pion_aio_test_asked(); i++) IS(pion_aio_sleep(io, 1), 0); /* the system says so of each */
-  IS(pion_aio_test_asked(), 0);
+  for (int i = 0; i < 1000 && pion_aio_test_asked(0); i++) IS(pion_aio_sleep(io, 1), 0); /* the system says so of each */
+  IS(pion_aio_test_asked(0), 0);
+  IS(pion_aio_test_asked(1), 0); /* and the next one may have it */
   pion_aio_group_exit();
   pion_aio_close(io, c);
   pion_aio_close(io, l);
   hang_up(raw);
 }
+#include "pion_aio_notes_test.h"
 #endif
 
 static int64_t memory_taken(void) { /* of addresses that may be written to; on Windows of memory that was promised */
@@ -3935,6 +3935,50 @@ static void does_one(fjob *j) {
   }
   atomic_fetch_add(&g_left.over, 1);
 }
+static struct { int64_t first; chan *second; _Atomic int on, now, done; } g_twice;
+static void comes_then(int32_t at) {
+  if (at != 24 || !atomic_exchange(&g_twice.on, 0)) return;
+  atomic_store(&g_twice.now, 1);
+  UNTIL(atomic_load(&g_twice.done));
+}
+static void *rings_twice(void *p) {
+  atomic_store(&g_twice.on, 1);
+  pion_aio_task_cancel(g_twice.first);
+  UNTIL(atomic_load(&g_twice.now));
+  IS(__wrap_pion_chan_send(g_twice.second, 1), 1);
+  atomic_store(&g_twice.done, 1);
+  return p;
+}
+static void sleeps_until(fjob *j) { j->got = pion_aio_sleep(j->io, 60000); }
+static void takes_that(fjob *j) {
+  int64_t v;
+  j->got = __wrap_pion_chan_recv(j->in, &v);
+}
+/* Another thread rings, and this one looks for whom. One that is woken just behind that has to ring again, or its task sleeps on: on
+ * Windows for 5 s, elsewhere until something else comes. */
+static void test_fiber_rung(int64_t io) {
+  for (int64_t took = INT64_MAX; took > 2000000;) {
+    pthread_t t;
+    chan *c = g_twice.second = CHAN(1);
+    fjob j[2] = {{.f = sleeps_until, .io = io}, {.f = takes_that, .io = io, .in = c}};
+    atomic_store(&g_twice.now, 0);
+    atomic_store(&g_twice.done, 0);
+    int64_t from = now_us();
+    pion_aio_test_gap(comes_then);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 2; i++) fgo(&j[i]);
+    IS(pion_aio_sleep(io, 1), 0); /* both wait */
+    g_twice.first = j[0].id;
+    CHECK(!pthread_create(&t, NULL, rings_twice, NULL));
+    pion_aio_group_exit();
+    CHECK(!pthread_join(t, NULL));
+    pion_aio_test_gap(NULL);
+    took = now_us() - from;
+    IS(j[0].got, PION_AIO_E_CANCELED);
+    IS(j[1].got, 1);
+    pion_rc_dec(c);
+  }
+}
 static void test_fiber_gives_back(void) {
   static fjob j[THINGS];
   int handles = pion_aio_test_open_handles(), fds = 0, threads = 0;
@@ -4037,9 +4081,11 @@ static void test_fibers(void) {
   RUN(test_fiber_goes_along(io));
 #endif
   RUN(test_fiber_ended());
+  RUN(test_fiber_rung(io));
 #ifdef _WIN32
-  RUN(test_fiber_takes_back(io));
   RUN(test_fiber_readers(io));
+  test_notes(io);
+  BY_AFD(RUN(test_fiber_ended()); RUN(test_fiber_ends_there(io)); RUN(test_fiber_both_ways(io)); RUN(test_fiber_takes_back(io)); RUN(test_fiber_readers(io)));
 #endif
   RUN(test_fiber_memory(io));
   RUN(test_fiber_cancel_late(io));
@@ -4107,6 +4153,9 @@ static void test_fibers(void) {
   IS(pion_aio_shutdown(io), 0);
   RUN(test_fiber_hands());
   RUN(test_fiber_gives_back());
+#ifdef _WIN32
+  RUN(test_notes_over());
+#endif
 }
 /* ---- More than one core ---- */
 static void here(fjob *j) { j->got = this_thread(); }
@@ -5813,6 +5862,24 @@ static void test_cores_usable(void) {
   long n = pion_aio_test_cores(NULL, NULL);
   CHECK(n >= 1 && n <= sysconf(_SC_NPROCESSORS_CONF));
 }
+#elif defined(_WIN32)
+int32_t pion_aio_test_cores_of(uint64_t mine, uint64_t all, int32_t spans, int32_t every);
+static void test_cores_usable(void) {
+  IS(pion_aio_test_cores_of(0xf, 0xf, 1, 4), 4);
+  IS(pion_aio_test_cores_of(0x5, 0xf, 1, 4), 2);     /* the program's own limit */
+  IS(pion_aio_test_cores_of(~0ULL, ~0ULL, 1, 192), 192); /* three groups, and it has them all */
+  IS(pion_aio_test_cores_of(~0ULL, ~0ULL, 0, 192), 64);  /* before Windows 11 it has one of them */
+  IS(pion_aio_test_cores_of(0xff, ~0ULL, 1, 192), 8);
+  IS(pion_aio_test_cores_of(0, 0, 1, 192), 192);         /* its threads have limits of their own, each in another group */
+  DWORD_PTR mine, all;
+  CHECK(GetProcessAffinityMask(GetCurrentProcess(), &mine, &all) && mine);
+  int32_t n = pion_aio_test_cores_of(0, 0, 0, 0);
+  CHECK(n >= 1 && n <= (int32_t)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+  CHECK(SetProcessAffinityMask(GetCurrentProcess(), mine & (~mine + 1))); /* one of them */
+  int32_t one = pion_aio_test_cores_of(0, 0, 0, 0);
+  CHECK(SetProcessAffinityMask(GetCurrentProcess(), mine));
+  IS(one, all == (all & (~all + 1)) ? n : 1);
+}
 #endif
 #include "pion_aio_woken_test.h"
 #include "pion_aio_fresh_test.h"
@@ -6128,7 +6195,7 @@ static void test_cores_check_guest_idle(void) {
   pion_rc_dec(st.stop_ch);
   pion_rc_dec(st.go_ch);
 }
-/* Checks that `pion_aio_check` flushes unsubmitted ring entries (kqueue changes / io_uring SQEs)
+/* Checks that `pion_aio_check` flushes unsubmitted ring entries (kqueue changes / io_uring SQEs / notes on Windows)
  * before `TURN` switches, and does not spuriously enter the kernel once the ring is quiet. */
 typedef struct {
   int64_t io, c;
@@ -6183,7 +6250,11 @@ static void cflush_driver(fjob *j) {
     IS(atomic_load(&st->waiter_got), 1);
   }
 #else
-  (void)asks2;
+  if (has_notes()) { /* AFD has been asked at once */
+    IS(asks2, asks1 + 1);
+    IS(pion_aio_check(st->io), 0);
+    IS(pion_aio_test_asks(&shown), asks2);
+  }
 #endif
   if (!atomic_load(&st->waiter_got)) CHECK(put(st->raw, "x", 1) == 1);
   pion_aio_group_exit();
@@ -6367,6 +6438,9 @@ static void test_cores(int32_t cores) {
   for (int i = 0; (still_open = count_fds()) > fds && i < 2000; i++) nap(1); /* as in `test_fiber_gives_back` */
   IS(still_open, fds);
   IS(pion_aio_test_missed(), 0);
+#ifdef _WIN32
+  RUN(test_notes_over());
+#endif
   g_cores = 1;
 }
 #ifdef __linux__

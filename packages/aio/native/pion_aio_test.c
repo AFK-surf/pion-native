@@ -3851,6 +3851,43 @@ static void test_aborted_late(void) {
   hang_up(raw);
   IS(pion_aio_shutdown(io), 0);
 }
+/* Windows gives out what lies at a port only while fewer threads run there than it was made for, and whoever asked it last counts as one
+ * for as long as it computes. So beside as many as there are processors, all of which compute behind their `wait`, the next one has to get
+ * what came for it all the same. */
+typedef struct { pthread_t t; int64_t io, c; int raw; } at_port;
+static _Atomic int g_port_told, g_port_left;
+static void *told_at_port(void *p) {
+  const at_port *m = p;
+  int64_t b = pion_aio_batch_open(m->io, 1, 16);
+  pion_aio_done d;
+  sub(b, PION_AIO_RECV, m->c, 0);
+  IS(pion_aio_batch_wait(b, &d, 1, 0), 0); /* now it is with the system: what is there before that comes without a packet */
+  IS(put(m->raw, "x", 1), 1);
+  IS(one(b).res, 1);
+  atomic_fetch_add(&g_port_told, 1);
+  while (!atomic_load(&g_port_left)) {} /* one that sleeps does not count, so it turns, for once */
+  pion_aio_batch_close(b);
+  return p;
+}
+static void test_port_for_all(void) {
+  SYSTEM_INFO has;
+  GetSystemInfo(&has);
+  int n = (int)has.dwNumberOfProcessors + 1;
+  at_port *m = calloc((size_t)n, sizeof *m);
+  int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  atomic_store(&g_port_told, 0);
+  atomic_store(&g_port_left, 0);
+  for (int i = 0; i < n; i++) {
+    m[i].io = io;
+    m[i].c = pair(io, l, &m[i].raw);
+    CHECK(!pthread_create(&m[i].t, NULL, told_at_port, &m[i]));
+    UNTIL(atomic_load(&g_port_told) > i);
+  }
+  atomic_store(&g_port_left, 1);
+  for (int i = 0; i < n; i++) { CHECK(!pthread_join(m[i].t, NULL)); hang_up(m[i].raw); }
+  IS(pion_aio_shutdown(io), 0);
+  free(m);
+}
 /* Nobody can look at the port any more: whoever waits is told, and the buffers stay for the kernel. */
 static void test_lost_port(void) {
   int before = pion_aio_test_open_handles();
@@ -4314,13 +4351,13 @@ int main(int argc, char **argv) {
 #ifdef FIBERS
   SECTION(PION_AIO_IOCP, "channels", test_chan_alone());
   SECTION(PION_AIO_IOCP, "fibers", ALWAYS(test_fibers()));
-  SECTION(PION_AIO_IOCP, "2 cores", ALWAYS(test_cores(2)));
+  SECTION(PION_AIO_IOCP, "2 cores", RUN(test_cores_usable()); BY_AFD(ALWAYS(test_cores(2)))); /* all but these hear of a socket by itself, where the system can */
   SECTION(PION_AIO_IOCP, "4 cores", ALWAYS(test_cores(4)));
   SECTION(PION_AIO_FIBERS, "fibers", test_backend());
   SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
 #endif
   SECTION(PION_AIO_IOCP, "iocp", test_backend());
-  SECTION(PION_AIO_IOCP, "aborted", RUN(test_aborted_late()));
+  SECTION(PION_AIO_IOCP, "aborted", RUN(test_aborted_late()); RUN(test_port_for_all()));
   SECTION(PION_AIO_IOCP, "lost port", RUN(test_lost_port()));
   if (!getenv("PION_SKIP_LAST_PORT")) SECTION(PION_AIO_IOCP, "last port", RUN(test_last_port()));
 #else

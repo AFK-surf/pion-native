@@ -238,9 +238,14 @@ typedef struct {
    * all that was open before, once somebody waited there (`bell_in`). Windows: of a connection, see `room_bell`. */
   _Atomic int32_t bell;
 #if defined(_WIN32) && defined(FIBERS)
-  _Alignas(64) mu mu;  /* of the next. A leaf */
-  struct asked *asks;  /* about this socket: `ask_again` */
-  int32_t mute;        /* this side sends no more: nobody waits until it can */
+  _Alignas(64) mu mu;         /* of the next four. Only that of a `home` is taken with it */
+  struct asked *asks;         /* about this socket: `ask_again` */
+  struct home *_Atomic home;  /* the thread whose port tells of it: `pion_aio_fiber_notes.h` */
+  _Atomic int32_t mute;       /* this side sends no more: nobody waits until it can */
+  _Atomic int32_t elsewhere;  /* so many waits in a row were not at its `home` */
+  /* The rest is its home's alone. */
+  int32_t wanted, armed;      /* its place in `wants`, from 1 on; what the system is to tell of next */
+  struct on_fd *waits[2];     /* who waits there, to read and to write: the last one */
 #endif
 } slot;
 _Static_assert(sizeof(slot) == SLOT_SIZE, "whole lines for each");
@@ -347,7 +352,7 @@ static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned p
     s->first = NULL;
     atomic_store(&s->line, 0);
 #if defined(_WIN32) && defined(FIBERS)
-    s->mute = 0;
+    atomic_store(&s->mute, 0);
 #endif
 #if defined(PION_AIO_TESTING) && !defined(_WIN32)
     if (atomic_load(&g_as_child) && is_thing(kind) && kind != K_FILE) share(s);
@@ -557,7 +562,9 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * wake at a `Channel` knows who is on its way; 19: a thread is about to be called for the tasks of another one, 17: it came
  * and is about to look for them, 18: the system had none; 20: a thread has seen the next one in its ring and not taken it yet,
  * 21: or another one that takes half of them; 22: somebody is about to wait at what a parent has, too, and may lack its bell
- * yet, 23: or to ask for an address. What others do right then is what the tests are after. */
+ * yet, 23: or to ask for an address; 24: a thread has just looked whom others woke; 25: on Windows a task is about to wait for a
+ * socket, and nobody has heard of it yet; 26: one for which nobody waits any more is about to be closed there, 27: or just was.
+ * What others do right then is what the tests are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
 void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }
@@ -594,7 +601,7 @@ static int rings_give_way(int err);
 static void fiber_rest(void);
 #ifdef _WIN32
 static int32_t fiber_aside(int32_t (*f)(void *), void *with), fiber_aside_or(int32_t (*f)(void *), void *with, int32_t or_else);
-static void asks_end(slot *s, int mute);
+static void asks_end(slot *s, int mute), socket_end(slot *s);
 #else
 static int32_t fiber_until(batch *b, int64_t deadline);
 #endif
@@ -2983,7 +2990,7 @@ static void destroy(slot *s) {
       if (s->fd < 0) break;
 #ifdef _WIN32
       if (atomic_load(&s->kind) == K_FILE) CloseHandle(file_of(s->fd));
-      else closesocket(sock_of(s->fd));
+      else socket_end(s);
       wake_free(atomic_load(&s->bell));
 #else
       fd_close(s);
@@ -3116,7 +3123,7 @@ static int64_t io_new(int32_t mode, int32_t no_ring, int32_t strict, int32_t tas
   cv_init(&io->cond);
   cv_init(&io->work);
 #ifdef _WIN32
-  if ((mode == PION_AIO_IOCP || mode == PION_AIO_SINGLE || mode == PION_AIO_FIBERS) && !(io->port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0))) {
+  if ((mode == PION_AIO_IOCP || mode == PION_AIO_SINGLE || mode == PION_AIO_FIBERS) && !(io->port = port_new())) {
     int32_t e = last_error();
     io->order = NULL;
     io_unref(io);
@@ -3907,6 +3914,8 @@ static void check_cores_away(sched *s, seat *v) {
   }
 #ifdef __APPLE__
   if (s->r.nchanges > 0) sched_ask(s, 0);
+#elif defined(_WIN32)
+  if (s->r.nwants > 0) sched_ask(s, 0);
 #elif defined(__linux__)
   /* Before Linux 6.1 the kernel does not show whether it has something to tell (`shown`): asking each time would be a system call for each check. */
   if (!RINGLESS(s) && (s->r.tail != s->r.sent || ring_ready(&s->r) || (s->r.shown && !ring_quiet(&s->r)))) sched_ask(s, 0);

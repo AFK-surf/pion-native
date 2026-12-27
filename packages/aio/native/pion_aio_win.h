@@ -63,6 +63,10 @@ static inline void cv_wait_ms(cv *c, mu *m, DWORD ms) { SleepConditionVariableSR
 static inline void cv_all(cv *c) { WakeAllConditionVariable(c); }
 static inline void cv_one(cv *c) { WakeConditionVariable(c); }
 
+/* A completion port, for any number of threads that run (the last number). Windows counts one as that at the port that it asked last, for as
+ * long as it computes, and gives nobody else what lies there once so many do as the port was made for. */
+static inline HANDLE port_new(void) { return CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, INT32_MAX); }
+
 static inline int64_t now_ns(void) {
   LARGE_INTEGER f, t;
   QueryPerformanceFrequency(&f);

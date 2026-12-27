@@ -194,7 +194,13 @@ void pion_aio_test_full(int32_t full);
 void pion_aio_test_skip_slots(int32_t to); /* no new handle gets a slot below `to` */
 int32_t pion_aio_test_parked(int64_t io);
 void pion_aio_test_on_full(void (*f)(void));
-int32_t pion_aio_test_asked(void); /* Windows: so many questions of this thread's tasks the system still has */
+int32_t pion_aio_test_asked(int32_t lost); /* Windows: so many questions of this thread's tasks the system still has, or (1) so many got lost for good */
+void pion_aio_test_no_notes(int32_t yes); /* Windows: sockets get no `home`, as before Windows 11 and Server 2022 */
+/* Windows: so many waits that a port was told of (0), or that asked AFD though there are notes (1); so many sockets that got a
+ * `home` (2), were refused (3) or are to leave theirs (4); so many homes there are (5). */
+int64_t pion_aio_test_noted(int32_t what);
+void pion_aio_test_note(int64_t handle, int32_t events); /* Windows: this thread finds a packet that says this of a socket, now */
+void pion_aio_test_spoil_note(void); /* Windows: a thread names a socket next that there is not, to be told of it */
 const char *pion_aio_test_why(void);
 int64_t pion_aio_test_copied(void); /* how many direct calls went through a buffer of the library's */
 int64_t pion_aio_test_pool_ops(void); /* how many operations batches gave to threads */

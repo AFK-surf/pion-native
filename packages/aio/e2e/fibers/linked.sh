@@ -28,6 +28,8 @@ flags=$(sed -n "/^\[link.$at\]/,/^]/s/.*\"\(.*\)\".*/\1/p" packages/aio/pion.tom
 # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
 {
   linked "fibers: " $flags
+  # Send this weak reference to a name that is absent, as with an older runtime.
+  linked "threads: PION_AIO_TASKS=fibers, but the Pion runtime has no pion_mutex_try_lock" $flags -Wl,--wrap=pion_mutex_try_lock
   linked "${no}out the"
   linked "$no only some" $(echo "$flags" | grep -v chan_)
   linked "$no only some" $(echo "$flags" | grep -v tl_get)

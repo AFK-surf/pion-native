@@ -326,6 +326,9 @@ on macOS (since 0.11.0), a completion port on [Windows](#fibers-on-windows) (sin
 own `Channel`, `Mutex`, `scope` and `sleep_ms`. `Auto` takes it only where [`PION_AIO_TASKS`](#pion_aio_tasks) says so, and it may
 change or go. What to know before you try it:
 
+- **Use Pion 0.2.1 or later for `Fibers`.** A task can wait even for a `Mutex` that another thread took before the first
+  `Io` opened. With an older runtime, `open` for `Fibers` returns `Unsupported`. With `PION_AIO_TASKS=fibers`, `Auto` uses
+  threads and `io.info().reason` says that the runtime lacks `pion_mutex_try_lock`.
 - **Use 0.13.0 or later.** Before that, on macOS, a `close` could now and then hang for good in a program with more than one
   thread, just after a cancel or a time limit had ended a wait for the same connection or listener. Killing such a program does
   not end it either, only the machine's next start does.

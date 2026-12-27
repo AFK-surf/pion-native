@@ -45,12 +45,46 @@ static int32_t chan_holds(chan *c) { /* and nothing after that */
  * for the other one, but for less than that, so that it is back while that one turns. A loop around `sched_yield` costs up to
  * 10 ms a time on macOS once the machine has too much to do. */
 #define UNTIL(what) for (int64_t since_ = now_us(); !(what);) if (now_us() - since_ > 1000) { usleep(50); since_ = now_us(); }
-typedef struct { pthread_mutex_t mu; int64_t v; } lock;
+static _Thread_local uint64_t t_tid;
+typedef struct { pthread_mutex_t mu; int64_t v; _Atomic uint64_t owner; } lock;
+static uint64_t lock_tid(void) { return t_tid ? t_tid : (uintptr_t)&t_tid; }
+int32_t pion_mutex_try_lock(void *m, int64_t *v);
+int32_t pion_mutex_try_lock(void *m, int64_t *v) {
+  lock *l = m;
+  uint64_t me = lock_tid(), owner = atomic_load_explicit(&l->owner, memory_order_relaxed);
+  if (owner) return owner == me ? -1 : 0;
+#ifdef _WIN32
+  if (!TryAcquireSRWLockExclusive(&l->mu)) return 0;
+#else
+  if (pthread_mutex_trylock(&l->mu)) return 0;
+#endif
+  atomic_store_explicit(&l->owner, me, memory_order_relaxed);
+  if (v) *v = l->v;
+  return 1;
+}
 #define MADE(type, name, ...) type __real_pion_##name(__VA_ARGS__); type __wrap_pion_##name(__VA_ARGS__); type __real_pion_##name(__VA_ARGS__)
-MADE(int64_t, mutex_lock, void *m) { CHECK(!pthread_mutex_lock(&((lock *)m)->mu)); return ((lock *)m)->v; }
-MADE(void, mutex_unlock, void *m) { CHECK(!pthread_mutex_unlock(&((lock *)m)->mu)); }
-MADE(void, mutex_set, void *m, int64_t v) { ((lock *)m)->v = v; }
-MADE(void, mutex_set_and_unlock, void *m, int64_t v) { ((lock *)m)->v = v; CHECK(!pthread_mutex_unlock(&((lock *)m)->mu)); }
+MADE(int64_t, mutex_lock, void *m) {
+  lock *l = m;
+  CHECK(l->owner != lock_tid());
+  CHECK(!pthread_mutex_lock(&l->mu));
+  l->owner = lock_tid();
+  return l->v;
+}
+MADE(void, mutex_unlock, void *m) {
+  lock *l = m;
+  CHECK(l->owner == lock_tid());
+  l->owner = 0;
+  CHECK(!pthread_mutex_unlock(&l->mu));
+}
+MADE(void, mutex_set, void *m, int64_t v) {
+  lock *l = m;
+  int own = l->owner == lock_tid();
+  if (!own) CHECK(!pthread_mutex_lock(&l->mu));
+  l->v = v;
+  if (!own) CHECK(!pthread_mutex_unlock(&l->mu));
+}
+MADE(void, mutex_set_and_unlock, void *m, int64_t v) { ((lock *)m)->v = v; __real_pion_mutex_unlock(m); }
+
 MADE(void, scope_spawn, void *s, void (*f)(void *), void *v) { if (f) CHECK(!pthread_create(s, NULL, (void *(*)(void *))(uintptr_t)f, v)); }
 MADE(void, scope_end, void *s) { if (*(pthread_t *)s) CHECK(!pthread_join(*(pthread_t *)s, NULL)); }
 MADE(uint64_t, tl_get, uint32_t *id, uint64_t (*init)(void), int32_t obj) { (void)id, (void)obj; return init(); }
@@ -61,7 +95,6 @@ uint64_t pion_rc_new_tid(void);
 void pion_rc_set_tid(uint64_t tid);
 static _Atomic uint32_t g_tid;
 static _Atomic char g_tid_on[1 << 20];
-static _Thread_local uint64_t t_tid;
 uint64_t pion_rc_new_tid(void) { uint32_t r = atomic_fetch_add(&g_tid, 1) + 100; CHECK(r < 1 << 20); return r; }
 void pion_rc_set_tid(uint64_t tid) {
   if (t_tid) CHECK(atomic_exchange(&g_tid_on[t_tid], 0));
@@ -843,12 +876,48 @@ static void test_fiber_held_before(int64_t io) {
   pthread_t t;
   CHECK(!pthread_create(&t, NULL, held_before, j));
   sema_wait(&g_at_cancel);
+  int early = !io;
+  if (early) {
+    CHECK((io = pion_aio_open(PION_AIO_FIBERS, 8)) > 0);
+    j[1].io = j[2].io = io;
+  }
   IS(pion_aio_group_enter(io), 0);
   fgo(&j[1]);
+  if (early) IS(pion_aio_check(io), 0); /* the only thread has to run the one that wants it first */
   fgo(&j[2]);
   pion_aio_group_exit();
   CHECK(!pthread_join(t, NULL));
   pion_rc_dec(c);
+  if (early) IS(pion_aio_shutdown(io), 0);
+}
+/* The owner lets go right after the first try. Its wake finds nobody yet. */
+static sema g_tried = SEMA, g_released = SEMA;
+static void just_tried(int32_t at) {
+  if (at != 0) return;
+  sema_post(&g_tried);
+  sema_wait(&g_released);
+}
+static void *lets_go_between(void *m) {
+  IS(__wrap_pion_mutex_lock(m), 0);
+  sema_post(&g_released);
+  sema_wait(&g_tried);
+  __wrap_pion_mutex_set_and_unlock(m, 41);
+  sema_post(&g_released);
+  return NULL;
+}
+static void test_fiber_lock_again(int64_t io) {
+  lock m = {.mu = PTHREAD_MUTEX_INITIALIZER};
+  pthread_t t;
+  CHECK(!pthread_create(&t, NULL, lets_go_between, &m));
+  sema_wait(&g_released);
+  IS(pion_aio_group_enter(io), 0);
+  pion_aio_test_gap(just_tried);
+  IS(__wrap_pion_mutex_lock(&m), 41);
+  pion_aio_test_gap(NULL);
+  __wrap_pion_mutex_unlock(&m);
+  pion_aio_group_exit();
+  CHECK(!pthread_join(t, NULL));
+  IS(pion_aio_test_owned(), 0);
 }
 /* The thread that opens a group has the same `Mutex` before, in and after it. */
 static void test_fiber_held_across(int64_t io) {
@@ -3716,6 +3785,7 @@ static void test_fiber_gives_back(void) {
 static void test_led_guests(int64_t io);
 static void test_led_again(int64_t io);
 static void test_fibers(void) {
+  RUN(test_fiber_held_before(0)); /* even before the first Io */
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
   int handles = pion_aio_test_open_handles();
 #ifndef _WIN32
@@ -3741,6 +3811,7 @@ static void test_fibers(void) {
   RUN(test_fiber_cancel_late(io));
   RUN(test_fiber_held_before(io));
   RUN(test_fiber_held_across(io));
+  RUN(test_fiber_lock_again(io));
   RUN(test_fiber_sleep(io));
 #ifdef __APPLE__
   RUN(test_in_time(io));
@@ -5384,6 +5455,7 @@ static void test_cores(int32_t cores) {
   RUN(test_fiber_cancel_late(io));
   RUN(test_fiber_held_before(io));
   RUN(test_fiber_held_across(io));
+  RUN(test_fiber_lock_again(io));
   RUN(test_fiber_exit_wake(io));
   RUN(test_fiber_sleep(io));
   RUN(test_fiber_rounding(io));

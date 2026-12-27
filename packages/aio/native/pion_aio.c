@@ -492,7 +492,6 @@ static int in_crowd(void);
 static const char *waits_lack(void);
 static int32_t turn_wait(slot *s, task *t, int64_t deadline);
 static void turn_over(slot *s);
-static _Atomic int32_t g_fiber_ios; /* so many Ios have such tasks */
 #ifdef __linux__
 static _Atomic int32_t g_ring_ios; /* so many use io_uring */
 static void rings_back(int room);
@@ -542,11 +541,8 @@ static void io_unref(io_t *io) {
 #ifdef _WIN32
   if (io->port) CloseHandle(io->port);
 #endif
-#ifdef FIBERS
-  if (io->mode == PION_AIO_FIBERS) atomic_fetch_sub(&g_fiber_ios, 1);
-#ifdef __linux__
+#if defined(FIBERS) && defined(__linux__)
   if (on_ring(io) && atomic_fetch_sub(&g_ring_ios, 1) == 1) rings_back(0);
-#endif
 #endif
   free(io);
 }
@@ -2890,11 +2886,8 @@ static int64_t io_new(int32_t mode, int32_t no_ring, int32_t tasks, int32_t core
   atomic_store(&io->refs, 1);
   io->mode = mode;
   io->no_ring = no_ring;
-#ifdef FIBERS
-  if (mode == PION_AIO_FIBERS) atomic_fetch_add(&g_fiber_ios, 1);
-#ifdef __linux__
+#if defined(FIBERS) && defined(__linux__)
   if (on_ring(io)) atomic_fetch_add(&g_ring_ios, 1);
-#endif
 #endif
   io->max_tasks = tasks;
   if (cores > 1) io->hired = calloc((size_t)cores - 1, sizeof *io->hired); /* else it uses one */

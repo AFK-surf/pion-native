@@ -212,7 +212,7 @@ int64_t pion_ffmpeg_web_job_hurry(int64_t h, int64_t late_us, int32_t skip);
 // A picture of the caller's decoder: `frame` makes room and gives info[8]: pointer and stride of up
 // to four planes; `push` sends it to the filters. `format` is FFmpeg's name (`yuv420p`, `nv12`).
 // `matrix` is an AVColorSpace, `primaries` and `transfer` are as reader_config gives them (2 = not known),
-// `full` the range.
+// `full` the range. RGB without it was made of studio range as if that were full: black is 16 in there, white 235.
 int32_t pion_ffmpeg_web_job_frame(int64_t h, const char *format, int64_t format_len, int32_t width, int32_t height,
                                   int64_t *info);
 int32_t pion_ffmpeg_web_job_push(int64_t h, int64_t pts_us, int64_t dur_us, int32_t matrix, int32_t full,

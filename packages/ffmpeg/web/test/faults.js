@@ -333,15 +333,18 @@ const shallow = (picture) => {
 };
 
 // `rgb`: the same with the pictures as they are, as Firefox gives plain video on a Mac.
-const asRgb = (picture) => {
+const asRgb = (picture, level = (v) => v) => {
   const { displayWidth: codedWidth, displayHeight: codedHeight, timestamp, duration } = picture;
   const c = new OffscreenCanvas(codedWidth, codedHeight).getContext('2d', { willReadFrequently: true });
   c.drawImage(picture, 0, 0);
   picture.close();
   const { data } = c.getImageData(0, 0, codedWidth, codedHeight);
-  for (let i = 0; i < data.length; i += 4) [data[i], data[i + 2]] = [data[i + 2], data[i]];
+  for (let i = 0; i < data.length; i += 4) [data[i], data[i + 1], data[i + 2]] = [level(data[i + 2]), level(data[i + 1]), level(data[i])];
   return new VideoFrame(data, { format: 'BGRX', codedWidth, codedHeight, timestamp, duration });
 };
+
+// `squashed`: the same of a film in full range, whose light Firefox takes for full after a Mac has made studio range of it.
+const squashed = (picture) => asRgb(picture, (v) => 16 + (v * 219) / 255);
 
 // `misnamed`: the pictures as they are, but said to go by BT.709 whatever the file names, as Safari does.
 const misnamed = (picture) => {
@@ -430,7 +433,7 @@ if (typeof VideoDecoder !== 'undefined') {
             this.feed();
             this.releasePool();
           };
-          if (++given <= (this.has('dies') ? armed.get('dies').after : Infinity)) return output(armed.has('shallow') ? shallow(picture) : armed.has('rgb') ? asRgb(picture) : armed.has('misnamed') ? misnamed(picture) : armed.has('surface') ? surface(picture) : armed.has('full-range-decode') ? fullRangeDecode(picture) : picture);
+          if (++given <= (this.has('dies') ? armed.get('dies').after : Infinity)) return output(armed.has('shallow') ? shallow(picture) : armed.has('rgb') ? asRgb(picture) : armed.has('squashed') ? squashed(picture) : armed.has('misnamed') ? misnamed(picture) : armed.has('surface') ? surface(picture) : armed.has('full-range-decode') ? fullRangeDecode(picture) : picture);
           picture.close();
           if (this.state === 'closed') return;
           take('dies');

@@ -62,7 +62,89 @@ export function colorSpaceOf(stream) {
   return { matrix: name, primaries: PRIMARIES[primaries] ?? 'bt709', transfer: 'bt709', fullRange: fullRange ?? false };
 }
 
-/** The configuration with which this browser decodes `stream`, or null. */
+const fromBase64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+// 128 x 64 (Macs decode pictures of 48 rows without their hardware) in full-range BT.709 H.264: left half black (Y=0), right half white (Y=255).
+const FULL_RANGE_PROBE = {
+  width: 128,
+  height: 64,
+  codec: 'avc1.42c00a',
+  avcc: 'AULACv/hABpnQsAK2QIJpuAgICgAAAMACAAAAwAQeJEyQAEABmjLgEMsgA==',
+  idr: 'AAAAKmWIhDomKAANwcnJyfh//h6KAAK1Xk5OTrrrrrrrrrrrrrrrrrrrrrrrrw==',
+};
+const PROBE_MS = 3000; // a decoder that is stuck must not hold up the film as well
+const fullRangeProbes = new WeakMap();
+
+/**
+ * How this browser's `VideoDecoder` hands out full range (0-255): `right`; `squashed`, as RGB that was made of studio range (16-235) as if
+ * that were full, which Firefox on macOS does with what the hardware decodes; or `wrong` in another way. Null when it did not answer in time.
+ */
+async function probeFullRange() {
+  if (typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk === 'undefined') return 'right';
+  const { width, height, codec, avcc, idr } = FULL_RANGE_PROBE;
+  const config = {
+    codec, description: fromBase64(avcc), codedWidth: width, codedHeight: height,
+    colorSpace: { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: true },
+  };
+  let frame = null;
+  let decoder = null;
+  let timer;
+  try {
+    if (!(await VideoDecoder.isConfigSupported(config)).supported) return 'right';
+    let isLate = false;
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => resolve((isLate = true)), PROBE_MS);
+      decoder = new VideoDecoder({
+        output: (f) => {
+          if (frame === null) frame = f;
+          else f.close();
+        },
+        error: reject,
+      });
+      decoder.configure(config);
+      decoder.decode(new EncodedVideoChunk({ type: 'key', timestamp: 0, duration: 100_000, data: fromBase64(idr) }));
+      decoder.flush().then(resolve, reject);
+    });
+    if (frame === null) return isLate ? null : 'right';
+    const [xs, y] = [[width >> 2, (width * 3) >> 2], height >> 1];
+    const isNear = (levels, black, white) => Math.abs(levels[0] - black) <= 8 && Math.abs(levels[1] - white) <= 8;
+    const isRgb = RGB.test(frame.format);
+    if (isRgb || /^(I420|NV12|I422|I444)/.test(frame.format)) {
+      const data = new Uint8Array(frame.allocationSize());
+      const [plane] = await frame.copyTo(data);
+      // Of RGB green, which is the second in RGBA, RGBX, BGRA and BGRX alike.
+      const levels = xs.map((x) => data[plane.offset + y * plane.stride + (isRgb ? x * 4 + 1 : x)]);
+      if (!isRgb && !frame.colorSpace?.fullRange) return isNear(levels, 16, 235) ? 'right' : 'wrong';
+      return isNear(levels, 0, 255) ? 'right' : isRgb && isNear(levels, 16, 235) ? 'squashed' : 'wrong';
+    }
+    const ctx = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(frame, 0, 0);
+    return isNear(xs.map((x) => ctx.getImageData(x, y, 1, 1).data[1]), 0, 255) ? 'right' : 'wrong';
+  } catch {
+    return 'right';
+  } finally {
+    clearTimeout(timer);
+    frame?.close();
+    if (decoder !== null && decoder.state !== 'closed') decoder.close();
+  }
+}
+
+/** What `probeFullRange` says, asked once for each `VideoDecoder` class. */
+async function fullRangeLevels() {
+  let probe = fullRangeProbes.get(VideoDecoder);
+  if (probe === undefined) {
+    probe = probeFullRange();
+    fullRangeProbes.set(VideoDecoder, probe);
+  }
+  const levels = await probe;
+  if (levels === null) fullRangeProbes.delete(VideoDecoder); // too late: the next film asks again
+  return levels ?? 'right';
+}
+
+/**
+ * The configuration with which this browser decodes `stream`, or null. In `stream.isSquashed` it notes for `push` that pictures of full
+ * range come squashed.
+ */
 export async function decoderFor(stream, config) {
   if (typeof VideoDecoder === 'undefined') return null;
   const name = named(stream, config);
@@ -70,11 +152,20 @@ export async function decoderFor(stream, config) {
   const full = { ...name, codedWidth: stream.width, codedHeight: stream.height };
   const colorSpace = colorSpaceOf(stream);
   if (colorSpace !== undefined) full.colorSpace = colorSpace;
-  try {
-    return (await VideoDecoder.isConfigSupported(full)).supported ? full : null;
-  } catch {
-    return null;
-  }
+  const isSupported = async (one) => (await VideoDecoder.isConfigSupported(one).catch(() => null))?.supported ?? false;
+  if (!(await isSupported(full))) return null;
+  if (!stream.fullRange) return full;
+  const levels = await fullRangeLevels();
+  // Squashing loses next to nothing, so FFmpeg's filters take such RGB for what it is, which is several times as quick as if FFmpeg
+  // decoded. But that is known only of what is decoded like the probe: progressive H.264, no smaller, that says full range itself.
+  const sps = stream.codec === 'h264' ? h264SpsInfo(config.description) : null;
+  stream.isSquashed = levels === 'squashed' && sps !== null && sps.fullRange && !sps.interlaced
+    && stream.width >= FULL_RANGE_PROBE.width && stream.height >= FULL_RANGE_PROBE.height;
+  if (levels === 'right' || stream.isSquashed) return full;
+  // VP9 and AV1 have a decoder in software as well, which leaves them as they are.
+  const soft = { ...full, hardwareAcceleration: 'prefer-software' };
+  if ((stream.codec === 'vp9' || stream.codec === 'av1') && (await isSupported(soft))) return soft;
+  return stream.onlyBrowser ? full : null;
 }
 
 // Level -> most macroblocks a second, most macroblocks a picture, H.264 MaxBR cap (bps, <= 50 Mbps).

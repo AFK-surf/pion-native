@@ -8372,8 +8372,8 @@ int32_t pion_ffmpeg_web_job_frame(int64_t h, const char *format, int64_t format_
 // Some browsers hand out plain video as 8-bit RGB. swscale takes five times as long to make YUV of that than for all
 // the rest of a picture, so it is done here: `rgb`, whose red is the first or the third byte of four, into `*out` as
 // yuv420p in `matrix`, the file's, or where that is not known in the one that a file of this height has; a colour for
-// each four pixels.
-static int yuv_of(const AVFrame *rgb, int red_first, enum AVColorSpace matrix, AVFrame **out) {
+// each four pixels. `is_studio`: black is 16 in there and white 235, since it was made of studio range as if that were full.
+static int yuv_of(const AVFrame *rgb, int red_first, enum AVColorSpace matrix, int is_studio, AVFrame **out) {
     AVFrame *f = av_frame_alloc();
     if (f == NULL) {
         return AVERROR(ENOMEM);
@@ -8392,8 +8392,9 @@ static int yuv_of(const AVFrame *rgb, int red_first, enum AVColorSpace matrix, A
     // What red and blue add to the light; green the rest.
     const double kr = f->colorspace == AVCOL_SPC_BT709 ? 0.2126 : 0.299;
     const double kb = f->colorspace == AVCOL_SPC_BT709 ? 0.0722 : 0.114;
-    const double light = 219.0 / 255 * 65536;
-    const double colour = 224.0 / 255 * 65536 / 2;
+    const double light = (is_studio ? 1 : 219.0 / 255) * 65536;
+    const double colour = is_studio ? 32767 : 224.0 / 255 * 65536 / 2; // with half of 65536 the bluest blue would come to 256
+    const int32_t black = is_studio ? 0 : 16 << 16;
     const int32_t yr = (int32_t)lrint(kr * light);
     const int32_t yb = (int32_t)lrint(kb * light);
     const int32_t yg = (int32_t)lrint(light) - yr - yb;
@@ -8413,7 +8414,7 @@ static int yuv_of(const AVFrame *rgb, int red_first, enum AVColorSpace matrix, A
         const uint8_t *restrict in = rgb->data[0] + (ptrdiff_t)y * rgb->linesize[0];
         uint8_t *restrict to = f->data[0] + (ptrdiff_t)y * f->linesize[0];
         for (int x = 0; x < w; x++) {
-            to[x] = (uint8_t)((in[x * 4] * y0 + in[x * 4 + 1] * yg + in[x * 4 + 2] * y2 + (16 << 16) + 32768) >> 16);
+            to[x] = (uint8_t)((in[x * 4] * y0 + in[x * 4 + 1] * yg + in[x * 4 + 2] * y2 + black + 32768) >> 16);
         }
         if ((y & 1) != 0) {
             continue;
@@ -8449,7 +8450,7 @@ int32_t pion_ffmpeg_web_job_push(int64_t h, int64_t pts_us, int64_t dur_us, int3
     int hdr = transfer == AVCOL_TRC_SMPTE2084 || transfer == AVCOL_TRC_ARIB_STD_B67; // stays as exact as it can be
     if (!hdr && (red_first || j->in->format == AV_PIX_FMT_BGR0 || j->in->format == AV_PIX_FMT_BGRA)) {
         AVFrame *yuv = NULL;
-        int made = yuv_of(j->in, red_first, matrix, &yuv);
+        int made = yuv_of(j->in, red_first, matrix, !full, &yuv);
         if (made < 0) {
             return leave(s, made);
         }

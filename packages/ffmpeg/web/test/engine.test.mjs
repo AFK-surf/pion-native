@@ -3869,30 +3869,32 @@ test('plain video that the browser gives as RGB looks as it does otherwise', asy
       assert.ok(off < 3, `${name} at ${t} s: the pictures differ by ${off}`);
     }
   }
-  // Each channel by itself, in both orders of the bytes, both matrices, and sizes that are odd.
+  // Each channel by itself, in both orders of the bytes, both matrices, both ranges, and sizes that are odd.
   const found = await withFfmpeg('mpeg4.mp4', (ff, blob, config) => {
     const out = [];
-    for (const [width, height] of [[64, 64], [63, 61], [1, 1], [1280, 720]]) for (const format of ['rgb0', 'bgr0', 'rgba', 'bgra']) for (const named of [0, 1, 6]) for (const rgb of [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0], [200, 90, 30]]) {
+    for (const [width, height] of [[64, 64], [63, 61], [1, 1], [1280, 720]]) for (const format of ['rgb0', 'bgr0', 'rgba', 'bgra']) for (const named of [0, 1, 6]) for (const isFull of [true, false]) for (const rgb of [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0], [200, 90, 30]]) {
       const job = ff.openJob(blob, null, { ...config, decodeOutside: true, videoFilters: '', width: 64, height: 64, parts: [{ startUs: 0, endUs: 1e6, speed: 1, videoFilters: 'scale=64:64:flags=area' }] });
       const [{ offset, stride }] = job.frame(format, width, height);
       const four = format.startsWith('b') ? [...rgb].reverse() : rgb;
       for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) ff.heap.set([...four, 0], offset + y * stride + x * 4);
-      job.push(0, 1e6, named, true, 2, 2);
+      job.push(0, 1e6, named, isFull, 2, 2);
       job.pushEnd();
       const f = job.pull();
-      out.push({ width, height, format, named, rgb, matrix: f.matrix, yuv: f.planes.map((p) => ff.heap[p.offset]), last: ff.heap[f.planes[0].offset + 63 * f.planes[0].stride + 63] });
+      out.push({ width, height, format, named, isFull, rgb, matrix: f.matrix, yuv: f.planes.map((p) => ff.heap[p.offset]), last: ff.heap[f.planes[0].offset + 63 * f.planes[0].stride + 63] });
       job.close();
     }
     return out;
   });
-  assert.equal(found.length, 288);
-  for (const { width, height, format, named, rgb: [r, g, b], matrix, yuv, last } of found) {
+  assert.equal(found.length, 576);
+  for (const { width, height, format, named, isFull, rgb: [r, g, b], matrix, yuv, last } of found) {
     assert.equal(matrix === 1, named === 0 ? height === 720 : named === 1, `matrix ${matrix} of ${width}x${height}`);
     const [kr, kb] = matrix === 1 ? [0.2126, 0.0722] : [0.299, 0.114];
     const y = kr * r + (1 - kr - kb) * g + kb * b;
-    const due = [16 + (y * 219) / 255, 128 + (((b - y) / (1 - kb) / 2) * 224) / 255, 128 + (((r - y) / (1 - kr) / 2) * 224) / 255];
+    // What is not full was made of studio range as if that were full, so it has the levels of the film already.
+    const [black, light, colour] = isFull ? [16, 219 / 255, 224 / 255] : [0, 1, 1];
+    const due = [black + y * light, 128 + ((b - y) / (1 - kb) / 2) * colour, 128 + ((r - y) / (1 - kr) / 2) * colour];
     const off = Math.max(...due.map((x, i) => Math.abs(x - yuv[i])), Math.abs(last - due[0]));
-    assert.ok(off <= 2, `${width}x${height} ${format} ${[r, g, b]}: ${yuv} instead of ${due}`);
+    assert.ok(off <= 2, `${width}x${height} ${format} ${isFull ? 'full' : 'squashed'} ${[r, g, b]}: ${yuv} instead of ${due}`);
   }
 });
 

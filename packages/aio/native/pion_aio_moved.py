@@ -19,14 +19,16 @@ in a function that sets `roams` of a `fiber`, and further down in what does the 
 code, which may wait (THEIRS), but for those in STILL; and those of whoever calls such a function.
 
 What is told as a use: behind the wait, to read or write at such an address, to compare it or to work something out of it, to put it
-anywhere, to give it to a function, in memory too, or to answer with it. And before the wait too, to put it into other memory than the
-task's own stack, or to give it to a function that does so or that uses it behind a wait. It is followed through all registers and the
-task's stack, also into the functions of the library that get it there. A way to such an address that this script does not know ends
-it, and so does an instruction that is not in its lists. What it does not see: what a thread-local variable held that was read before
-the wait, a `sched *` for example; an address that was put into memory whose own address lies in memory, or of which single bytes are
-written over; and of a function of another library, or behind a pointer, what it does with one that it is given before the wait, whom
-it calls back, and what it is given on the stack, since nothing tells how much of that is for it. And it goes every way that the code
-has, also one that cannot come. Each time it has to find all of BROKEN with each compiler, too.
+anywhere, to give it to a function, in memory too, or to answer with it. And before the wait too, to put it into other memory than
+the task's own stack, or to give it to a function that does so or that uses it behind a wait. It is followed through all registers
+and the task's stack, also into the functions of the library that get it there. A way to such an address that this script does not
+know ends it, and so does an instruction that is not in its lists. What it does not see: what a thread-local variable held that was
+read before the wait, a `sched *` for example; an address that was put into memory whose own address lies in memory, or of which
+single bytes are written over; and of a function of another library, or behind a pointer, what it does with one that it is given
+before the wait, whom it calls back, and what it is given on the stack, since nothing tells how much of that is for it. Nor does it
+see that a line sets `roams` through the address of what lies beside it or as if it were in another structure, or that a compiler has
+made one step of such a line and a like one for another structure, if nothing else of the first one's function is left there. And it
+goes every way that the code has, also one that cannot come. Each time it has to find all of BROKEN with each compiler, too.
 """
 import collections, concurrent.futures, functools, os, re, shutil, subprocess, sys, tempfile
 
@@ -68,6 +70,11 @@ STILL = {
     "thread_sleep": "it waits for a word, with a function that older systems do not have",
     **dict.fromkeys(("hand_main", "pool_thread", "win_thread_main", "worker_main"), "a thread begins there that runs no task of `Fibers`"),
 }
+START = """
+#include "pion_aio.c"
+enum { ROAMS_AT = __builtin_offsetof(fiber, roams) };
+const int pion_aio_roams[] = {ROAMS_AT, sizeof((fiber *)0)->roams};
+"""
 # The mistake, in each of the ways in which it can stand in the machine code. `KEPT`: the compiler does not know that it could ask anew.
 # Whatever only helps begins with `b_`, so that the library may call its own as it likes.
 BROKEN = """
@@ -154,6 +161,11 @@ int broken_second(int64_t io, struct b_lent *s) { MINE(p); *s = (struct b_lent){
 static APART struct b_lent b_both(void) { MINE(p); return (struct b_lent){1, p}; }
 int broken_second(int64_t io) { int *p = b_both().p; WAIT; return *p; }
 #endif
+/* And what is none: another structure has something where a `fiber` has `roams`, just as wide, or several things that a compiler writes in one step. */
+struct b_there { char before[ROAMS_AT]; __typeof__(((fiber *)0)->roams) b1; };
+struct b_wider { int64_t before[ROAMS_AT / 8]; int b1, b2, b3, b4; };
+void b_writes_there(struct b_there *s, long n) { s->b1 = n; }
+void b_writes_wider(struct b_wider *s) { s->b1 = s->b2 = 1, s->b3 = -1, s->b4 = 2; }
 """
 
 ITS_OWN = set(re.findall(r"\w+(?=\((?:void|(?:int64_t|int|struct \w+) \*{0,2}\w+[^;()]*)\) \{)", BROKEN)) # its functions
@@ -165,7 +177,7 @@ QUIET = {"___chkstk_ms", "__chkstk_darwin", "____chkstk_darwin", "___chkstk_darw
 NEVER = {"abort", "exit", "_exit", "__stack_chk_fail", "__assert_fail", "__chk_fail", "__fortify_fail"} # do not come back
 LIST = "the thread's list of its variables" # Windows: one for each library, and what stands there is an address of the thread's as well
 # The ways to what is a thread's, and those of them that are followed here. One that is not ends this, or it would find nothing.
-WAYS = re.compile(r"tpidr|%[fg]s:|@tls|:tls|tp(?:off|rel)|dtp|secrel|_tls_|emutls|(?<![a-z])_errno|__error|pthread_self", re.I)
+WAYS = re.compile(r"tpidr|%[fg]s:|@tls|:tls|tp(?:off|rel)|dtp|secrel|_tls_|emutls|(?<![a-z])_errno(?:_location)?\b|__error\b|pthread_self", re.I)
 FOLLOWED = re.compile(r"\btpidr_el0\b|%fs:(?=0$|(?:\d+)?\(%r|(?:\d+\+)?[\w.$]+(?:[+-]\d+)?@tpoff)|%fs:(?:40|0x28)$|%gs:(?=\(%r|0x[\da-f]+$|\d+$)"
                       r"|@(?:tls[lg]d|gottpoff|tpoff|dtpoff|TLVP(?:PAGE|PAGEOFF)?|SECREL32)\b|:(?:tlsdesc|gottprel|tprel)\w*:|_tls_index|__emutls_v\."
                       r"|^\*?(?:__imp_)?_?(?:" + "|".join(ANSWERS) + r")\b(?=$|@PLT$|(?:@GOTPCREL)?\(%rip\)$)", re.I)
@@ -182,6 +194,7 @@ At = collections.namedtuple("At", "base off") # an address on the task's own sta
 Of = collections.namedtuple("Of", "line whose wait") # one of the thread's. `wait`: behind which that may be another thread
 Ask = collections.namedtuple("Ask", "name own") # what one calls to get one (`own`: macOS, where each variable has something of its own to be called)
 NOTHING = frozenset([None])
+SOMETHING = "$0x" + "55" * 16 # what comes out of a table of constants: no byte of it counts as 0
 Mem = collections.namedtuple("Mem", "base index off size then", defaults=[None]) # a place in memory. `then`: how far its register goes on behind that
 # An instruction. `kind`: call, jump (perhaps), goes (always): to `to`; ends; stops; on. `does`: what it does, one after the other, the same for both processors: (how, where to, out of what).
 # copy. either: one of these. sum: a register, another one and a number, added up. mix: something is worked out. look: it is only looked at.
@@ -208,17 +221,75 @@ def somewhere(values): return frozenset(At(v.base, None) if isinstance(v, At) el
 def plain(f): return f.split(".")[0] # GCC puts `.isra.0` or the like behind the name of a function that it has changed
 
 
+def begins(text, end):
+    """Where the expression begins that ends there: names joined by `->` and `.`, each with what stands in brackets behind it."""
+    i = len(text[:end].rstrip())
+    while True:
+        last = i
+        while text[i - 1:i] in (")", "]"):
+            depth = 1
+            while depth and i > 1:
+                i -= 1
+                depth += (text[i - 1] in ")]") - (text[i - 1] in "([")
+            i -= 1
+        word = re.search(r"\w*$", text[:i])[0]
+        if i == last or word not in ("if", "while", "for", "switch", "return", "else", "do", "sizeof"): i -= len(word)
+        if i == last or not (m := re.search(r"(->|\.)\s*$", text[:i])): return i
+        i = len(text[:m.start()].rstrip())
+
+
+Told = collections.namedtuple("Told", "lines homes names answers")
+
+
 def told_by(source):
-    """What the source says, as the preprocessor leaves it: in which lines it lets a task move, and in how many registers each function answers."""
-    moves, answers, file, no = set(), {}, None, 0
-    for line in source.split("\n"):
+    """What the source says, as the preprocessor leaves it: each of its lines, where the function begins that it is in, the names in a `fiber`, and in how many
+    registers each function answers."""
+    lines, homes, answers, file, no, home = collections.defaultdict(str), {}, {}, None, 0, None
+    for k, line in enumerate(text := source.split("\n")):
         if m := re.match(r'#(?:line)? (\d+) "([^"]*)"', line): file, no = os.path.basename(m[2]), int(m[1]) - 1
         else:
             no += 1
-            if re.search(r"\broams *([-+|&^]?=(?!=)|\+\+|--)(?! *0 *[;,)}])", line): moves.add(f"{file}:{no}")
+            lines[f"{file}:{no}"] += " " + line # a macro of the system comes in pieces
+            if line[:1] not in ("", " ", "}"): home = f"{file}:{no}"
+            homes[f"{file}:{no}"] = home
             if m := line[:1].strip() and re.match(r"(\w[\w *]*?)\b(\w+) ?\(", re.sub(r"__attribute__ ?\(\(.*?\)\)+ ?", "", line)): # what it answers with, and its name
                 answers[m[2]] = 0 if re.search(r"\bvoid *$", m[1]) else 1 if re.search(r"(\*|\b(int|char|long|short|unsigned|signed|_Bool|float|double|u?int(8|16|32|64|ptr)_t|s?size_t|pthread_t)) *$", m[1]) else 2
-    return moves, answers
+            for m in re.finditer(r"\broams\b", line): # also where it stands in several lines
+                near = "\n".join(x for x in (*text[max(0, k - 30):k], line[:m.end()]) if x[:1] != "#")
+                if re.search(r"(^|[^&])&$", near[:begins(near, len(near))].rstrip(" (\n")) or re.search(r"(?<!ROAMS_AT = __builtin_)offsetof *\([^()]*$", near):
+                    sys.exit(f"{file}:{no}: this script does not see what is written through the address of `roams`")
+    if "roams" not in (names := names_in("fiber", source)): sys.exit("there is no `roams` in a `fiber`: is this script behind the code?")
+    return Told(lines, homes, names, answers)
+
+
+def names_in(kind, source):
+    """What is in a structure, and in those that are a part of it."""
+    m = re.search(rf"\bstruct {kind} {{(.*?)\n}}", source, re.S) or re.search(rf"\bstruct(?: \w+)? {{([^{{}}]*)}} {kind};", source)
+    return {*re.findall(r"([A-Za-z_]\w*) *[][,;:)]", m[1])}.union(*(names_in(part, source) for part in {*re.findall(r"\b(\w+) (?=\w)", m[1])})) if m else set()
+
+
+def set_by_name(line):
+    """The names in structures that a line of the source sets, if it writes in no other way: not through a pointer, nor by a function that writes where it is told to."""
+    def is_first(before): # whether an expression can begin behind that, and is not one that `*` or a cast stands in front of
+        return re.search(r"(^|[;{}(,?:=]|\b(else|do|return))$", before) or before[-1:] == ")" and re.search(r"\b(if|while|for|switch)\s*$", before[:begins(before, len(before))])
+    line, names = re.sub(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)+'", "0", line), set()
+    if re.search(r"mem(cpy|move|set)|atomic|_sync_|str\w*cpy|printf", line): return set()
+    for m in re.finditer(r"(?<![=!<>])(<<|>>|[-+*/%&|^])?=(?!=)|\+\+|--", line):
+        start = begins(line, m.start())
+        what, before = line[start:m.start()].rstrip(), line[:start].rstrip()
+        if m[0] in ("++", "--") and is_first(line[:m.start()].rstrip()): what, before = re.match(r"\s*(\w+((\s*(->|\.)\s*\w+)|\[[^][]*\])*|)", line[m.end():])[1], "" # it stands in front
+        if re.fullmatch(r"\.\s*\w+", what) and before[-1:] in ("{", ","): continue # a part of what stands before the brace
+        if is_first(before) and (m := re.search(r"(->|\.)\s*([A-Za-z_]\w*)$", what)): names.add(m[2])
+        elif not re.fullmatch(r"[A-Za-z_]\w*", what) or not is_first(before) and not re.search(r"\b(?!(return|else|do|case)\b)[A-Za-z_]\w*[\s*]*$", before): return set() # nor is it a variable
+    return names
+
+
+def is_elsewhere(line, just_as_wide, names):
+    """Whether what a line of the source writes lies in another structure, where that has something at the place of `roams`. Only what sets a name shows that. And a
+    compiler makes one step of several constants that lie side by side, under the line of any of them: so where a step is wider, its line may not set a name that is in
+    a `fiber` as well (`names`)."""
+    its = set_by_name(line)
+    return bool(its) and not re.search(r"\broams\b", line) and (just_as_wide or not its & names)
 
 
 def is_quiet(whom): return whom in QUIET or whom.startswith("__aarch64_") # GCC's own for an instruction that a processor may not have: what it changes stands in `does`
@@ -348,8 +419,11 @@ def arm64(op, ops, raw):
     if vectors and (x := {"ext": (1, 0), "zip1": (0, 0), "uzp1": (0, 0), "trn1": (0, 0), "zip2": (1, 1), "uzp2": (1, 1), "trn2": (1, 1)}.get(op)) and (raw[0].endswith(".2d") if op != "ext" else number(ops[-1]) == 8):
         return [("copy", "tmp", (halves(rest[0])[x[0]],)), ("copy", a + "h", (halves(rest[1])[x[1]],)), ("copy", a, ("tmp",))]
     if vectors and is_one(r"mvni|movi", op): return copies(a, None)
-    if vectors and is_one(r"adds?|subs?|and|orr|eor|bic|orn|mvn|neg|abs|mul|ml[as]|addp|addv|cnt|[us]?shl|[us]shr|[us]shll2?|xtn2?|cm(eq|gt|ge|hi|hs|le|lt|tst)|uaddlv|[us](min|max)[vp]?|zip[12]|uzp[12]|trn[12]|ext|rev(16|32|64)|tbl|bsl|bi[tf]|[su]cvtf"
-                          r"|f(add|sub|mul|div|neg|abs|sqrt|n?madd|n?msub|min|max|minnm|maxnm|cvt[a-z]*|rint[a-z])", op): return works_out(a, *(ops if is_one(r"ml[as]|bsl|bi[tf]|xtn2", op) else rest))
+    if vectors and is_one(r"([us]q|[us]r?h)?(add|sub)|[us](add|sub)[lw]2?|r?(add|sub)hn2?|addp|addv|[us]addl[pv]|[us]adalp|[us]ab[ad](l2?)?|mul|ml[as]|[us](mul|ml[as])l2?|neg|abs|cnt|cl[sz]|and|orr|eor|bic|orn|mvn|not|rbit|rev(16|32|64)"
+                          r"|(s|u|[us]r|[us]q)?shl|[us]r?s(hr|ra)|s[lr]i|[us]?shll2?|r?shrn2?|[us]xtl2?|(xt|[us]qxt|sqxtu)n2?|cm(eq|gt|ge|hi|hs|le|lt|tst)|[us](min|max)[vp]?|zip[12]|uzp[12]|trn[12]|ext|tb[lx]|bsl|bi[tf]|smov|[su]cvtf"
+                          r"|f(add|sub|mul|ml[as]|div|neg|abs|sqrt|n?madd|n?msub|min|max|minnm|maxnm|csel|cvt[a-z]*2?|rint[a-z])", op):
+        stays = is_one(r"[usf]?ml[as](l2?)?|[us]adalp|[us]aba(l2?)?|[us]r?sra|s[lr]i|bsl|bi[tf]|tbx|.*n2", op) or op in ("orr", "bic") and number(ops[1]) is not None # what was there counts too
+        return works_out(a, *(ops if stays else rest))
     if vectors: return None
     if is_one(r"movz?|movn|adrp?|mrs", op): return [("copy", a, (rest[0],))]
     if is_one(r"add|sub", op) and number(rest[1]) is not None: return [("sum", a, (rest[0], None, (number(rest[1]) if op == "add" else -number(rest[1])) << (12 if rest[2:] else 0)))]
@@ -373,10 +447,12 @@ class Code:
         self.lost = PLACES - kept # what a call may change
         self.given = [f"x{i}" for i in range(8)] if self.arm else ["rcx", "rdx", "r8", "r9"] if windows else ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
         comment = r"\s*#.*|^/(NO_)?APP$" if not self.arm else r"\s*;.*" if self.mac else r"\s*//.*|^#.*"
-        self.funcs, self.labels, self.source, self.same, now, variable, seen, files, source = {}, {}, {}, {}, None, None, {}, {}, "?"
+        self.funcs, self.labels, self.source, self.unsaid, self.same, now, variable, seen, files, source, unsaid = {}, {}, {}, set(), {}, None, None, {}, {}, "?", True
         for no, line in enumerate(lines, 1):
             if m := re.match(r'\s*\.(cv_)?file\s+(\d+) "', line): files[m[2]] = os.path.basename(re.findall(r'"([^"]*)"', line)[0 if m[1] else -1])
-            if m := re.match(r"\s*\.(?:cv_loc\s+\d+|loc)\s+(\d+)\s+([1-9]\d*)", line): source = f"{files.get(m[1])}:{m[2]}"
+            if m := re.match(r"\s*\.(?:cv_loc\s+\d+|loc)\s+(\d+)\s+(\d+)", line):
+                unsaid = m[2] == "0" # clang, where it made one step out of two lines
+                if not unsaid: source = f"{files.get(m[1])}:{m[2]}"
             spill = re.search(r"%sfp|-byte (Folded )?(Spill|Reload)", line) is not None
             line = re.sub(comment, "", line)
             if m := re.match(r'"?([A-Za-z_.$][^:\s"]*)"?:', line):
@@ -392,6 +468,7 @@ class Code:
                     try: seen[part] = self.step(" ".join(part.split()))
                     except (AttributeError, IndexError, KeyError, TypeError, ValueError): sys.exit(f"line {no}, `{part.strip()}`: this script does not know what that does")
                 step, self.source[no] = seen[part]._replace(line=no, spill=spill), source
+                if unsaid: self.unsaid.add(no)
                 if variable: step, variable = step._replace(to=Ask(variable, True)), None
                 self.funcs.setdefault(now, []).append(step)
         self.whoms = {f: [self.whom(f, s) for s in body] for f, body in self.funcs.items()}
@@ -470,19 +547,21 @@ class Code:
             todo = {k for n in todo for k in self.after(f, n)} - seen
         return False
 
-    def sets(self, f, offset, size):
-        """The lines of the source that write something else than 0 to that field of a structure: alone, or a constant together with what lies beside it."""
-        body, starts, found = self.funcs[f], {0, *(n for (g, _), n in self.labels.items() if g == f)}, set()
+    def sets(self, f, offset, size, told):
+        """The lines of the source that write something else than 0 to `roams`, alone, or a constant together with what lies beside it; and those that do so at its place in
+        another structure."""
+        body, starts, found = self.funcs[f], {0, *(n for (g, _), n in self.labels.items() if g == f)}, (set(), set())
         for k, s in enumerate(body):
             for how, to, of in s.does:
                 x = of[0] if of else None
                 if how != "copy" or not isinstance(to, Mem) or to.base in (None, self.sp) or to.off is None or not 0 <= (n := offset - to.off) < to.size: continue
                 if x in PLACES: # what was put into that register: behind the last label, or else anywhere
                     puts = [p for p in body[max(i for i in starts if i <= k):k] if p.kind == "call" and x in self.lost or any(x == t for _, t, _ in p.does)][-1:] or [p for p in body if any(x == t for _, t, _ in p.does)]
-                    values = ["$-1" if re.search(r"\bL?CPI|\.LC", p.text) else next((of[0] or "$0" for h, t, of in p.does if t == x and h == "copy"), None) for p in puts] or [None]
+                    values = [SOMETHING if re.search(r"\bL?CPI|\.LC", p.text) else next((of[0] or "$0" for h, t, of in p.does if t == x and h == "copy"), None) for p in puts] or [None]
                 else: values = [x or "$0"]
                 values = [number(v) for v in values]
-                if to.size == size if None in values else any(v >> 8 * n & 255 for v in values): found.add(self.source[s.line])
+                said = told.lines.get(self.source[s.line]) if s.line not in self.unsaid else None
+                if to.size == size if None in values else any(v >> 8 * n & 255 for v in values): found[bool(said) and is_elsewhere(said, to.size == size, told.names)].add(self.source[s.line])
         return found
 
     def asks(self, f, giving):
@@ -623,9 +702,10 @@ class Walk:
             if values: known[r] = together(values)
 
 
-def those_that_wait(code, offset, size, moves, every):
+def those_that_wait(code, offset, size, told, every):
     """For each function: behind whom its task may be at another thread, of those that it calls. With `every`: behind all that switch.
-    `offset`, `size`: where `roams` is. `moves`: the lines of the source that let a task move."""
+    `offset`, `size`: where `roams` is."""
+    moves = {at for at, line in told.lines.items() if re.search(r"\broams *([-+|&^]?=(?!=)|\+\+|--)(?! *0 *[;,)}])", line)} # those that let a task move
     calls = {f: {*whoms} - {None} for f, whoms in code.whoms.items()}
 
     def and_their_callers(some):
@@ -634,11 +714,15 @@ def those_that_wait(code, offset, size, moves, every):
     nobody = Known(collections.defaultdict(set), set(), set(), set(), {})
     theirs = {f for f in calls if calls[f] & THEIRS and plain(f) not in STILL and (calls[f] & THEIRS != {"*"} or Walk(code, nobody, f).anywhere)}
     switches = and_their_callers({f for f in calls if "fiber_jump" in f} | theirs)
-    sets = {f: code.sets(f, offset, size) for f in calls}
+    writes = {f: code.sets(f, offset, size, told) for f in calls}
+    sets, others = ({f: x[k] for f, x in writes.items()} for k in (0, 1))
     lets = {f: calls[f] & switches for f in calls if (plain(f) in RUNS or sets[f]) and calls[f] & switches}
     for f, body in code.funcs.items(): # those of them that became a part of this one
-        here = {code.source[s.line] for s in body} & moves
-        if sets[f] != here or here and f not in lets: sys.exit(f"{f}, {min(sets[f] ^ here or here)}: a task may move there, but this script does not see how. Is it behind the code?")
+        here = (all_here := {code.source[s.line] for s in body}) & moves
+        if sets[f] != here or here and f not in lets: sys.exit(f"{f}, {min(sets[f] ^ here or here)}: that may let a task move, but this script does not see how, by {offset} in a `fiber`. Is it behind the code?")
+        # GCC makes one step of two that are alike on two ways, and leaves it the line of either: then one that lets a task move is missing in a function that has more of what stands round it
+        if others[f] and (gone := {at for at in moves - here if told.homes[at] in {told.homes.get(x) for x in all_here}}):
+            sys.exit(f"{f}: {min(gone)} lets a task move and does not stand there. Is it one step with {min(others[f])}?")
     lost = moves - set().union(*sets.values())
     if lost or not moves: sys.exit(f"{len(moves)} lines of the source let a task move, and nothing in the code comes from {sorted(lost) or 'any'}: is this script behind the code?")
     behind, todo = dict(lets), list(lets)
@@ -652,11 +736,11 @@ def those_that_wait(code, offset, size, moves, every):
 
 def look_through(text, source, every):
     """All uses in what a compiler wrote, each as (function, line in the source, whose address it is, what is wrong), and how many functions wait. `source`: what it was made of."""
-    code, (moves, outs) = Code(text), told_by(source)
+    code, told = Code(text), told_by(source)
     every = every or "helm_takes(" in source
     offset, size = map(int, re.search(r"pion_aio_roams\"?:\s*\.(?:long|word)\s+(\d+).*\s+\.(?:long|word)\s+(\d+)", text).groups())
-    waits = those_that_wait(code, offset, size, moves, every)
-    known = Known(waits, {(f, code.outs[0]) for f in ANSWERS}, set(), {(f, code.given[0], w, code.outs[0]) for f in SAME for w in (False, True)}, outs)
+    waits = those_that_wait(code, offset, size, told, every)
+    known = Known(waits, {(f, code.outs[0]) for f in ANSWERS}, set(), {(f, code.given[0], w, code.outs[0]) for f in SAME for w in (False, True)}, told.answers)
     walks, todo = {}, [(f, None, False) for f in code.funcs if code.asks(f, ANSWERS)]
     while todo:
         at = f, given, waited = todo.pop()
@@ -678,7 +762,7 @@ def look_through(text, source, every):
 def look_at(compiler, out, every):
     """`look_through` what this compiler makes of the library."""
     source, asm = os.path.join(out, compiler + ".c"), os.path.join(out, compiler + ".s")
-    with open(source, "w") as c: c.write('#include <stddef.h>\n#include "pion_aio.c"\nconst int pion_aio_roams[] = {offsetof(fiber, roams), sizeof((fiber *)0)->roams};\n' + BROKEN)
+    with open(source, "w") as c: c.write(START + BROKEN)
     for more in (["-S", "-o", asm], ["-E", "-o", asm + ".c"]):
         r = subprocess.run([*COMPILERS[compiler], *FLAGS, "-I", HERE, *more, source], capture_output=True, text=True)
         if r.returncode: sys.exit(f"{compiler} does not compile it:\n{r.stderr[-2000:]}")

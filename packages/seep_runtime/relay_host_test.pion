@@ -1,8 +1,12 @@
 ///| White-box regression tests for `relay_host.pion` action ordering and backpressure credit.
 
+import "base64"
+import "crypto"
 import "dial"
 import "net"
 import "seep"
+import "seep_quic"
+import "tls13"
 import "websocket"
 
 fn relay_test_pattern(len : Int, seed : Int) -> Bytes {
@@ -55,6 +59,8 @@ fn relay_test_conn(id : Int, fd : Int) -> RelayClientConn {
     delivering: false,
     pending_close_after_rx: false,
     closing: false,
+    await_peer_eof: false,
+    discarded_rx_bytes: 0,
     closing_deadline_ms: 0L,
   }
 }
@@ -1158,5 +1164,573 @@ test "paused relay read ignores a peer reset until credit returns" (w : World) {
   expect(outcome is net::IoResult::Error || outcome is net::IoResult::Eof, "restored read sees reset")
   relay_close_conn(w, poller, conns, fd_to_id, 1)
   expect(conns.length() == 0 && fd_to_id.length() == 0, "reset connection cleaned up")
+  net::poller_close(w, poller)
+}
+
+fn run_pkt_replaced_inflight_delayed_close(w : World, secure : Bool) -> Unit {
+  let (lfd, waker, relay) = match relay_bind(w, "127.0.0.1", 0) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  let port = relay.port
+  guard base64::hex_decode(test_wss_leaf_der_hex) is Ok(leaf) &&
+  base64::hex_decode(test_wss_leaf_seed_hex) is Ok(seed) else { panic("decode test credential") }
+  let pin = if secure { Some(crypto::sha256(leaf)) } else { None }
+  let leaf_imm = leaf.to_imm()
+  let seed_imm = seed.to_imm()
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let core = match seep::RelayCore::new(None) { Ok(c) => c; Err(_) => panic("RelayCore") }
+      let cfg = if secure {
+        let cert = tls13::ServerCredential::{
+          chain: [leaf_imm.to_bytes()],
+          key: tls13::ServerKey::Ed25519(seed_imm.to_bytes()),
+          names: [],
+        }
+        Some(tls13::ServerConfig::{ ..tls13::ServerConfig::new([cert]), alpn: ["http/1.1"] })
+      } else {
+        None
+      }
+      serve_relay_loop_with_tls(w, lfd, waker, relay, core, cfg)
+    })
+
+    let seed_a = rand_bytes(32)
+    let key_a = match seep_quic::SecretKey::from_seed(seed_a) { Ok(k) => k; Err(_) => panic("key_a") }
+    let client_a = seep_quic::RelayClient::new(key_a, monotonic_ms() * 1000L, 1UL)
+    let (st_a, p_a, diag_a) = ws_dial_pkt(w, port, pin)
+    let drive_auth = fn(
+      stream : RelayStream,
+      p : net::Poller,
+      diag : RelayDialDiag,
+      client : seep_quic::RelayClient,
+    ) -> Unit {
+      while !client.is_ready() {
+        let msg = match ws_read_binary_msg(w, stream, p, diag) {
+          Some(b) => b
+          None => panic("relay closed during auth")
+        }
+        let t = monotonic_ms() * 1000L
+        client.handle_message(t, msg)
+        while client.poll_transmit(t) is Some(out) {
+          expect(ws_send_binary_msg(w, p, stream, out, diag.deadline_ms), "send auth frame")
+        }
+      }
+    }
+    drive_auth(st_a, p_a, diag_a, client_a)
+
+    // Queue valid /v1/pkt traffic on the old connection and hold its socket open without reading.
+    let dummy_b_key = match seep_quic::SecretKey::from_seed(rand_bytes(32)) { Ok(k) => k; Err(_) => panic("dummy_b") }
+    let t_inflight = monotonic_ms() * 1000L
+    expect(client_a.send(t_inflight, dummy_b_key.public(), relay_test_pattern(1024, 37)), "queue inflight datagram")
+    while client_a.poll_transmit(t_inflight) is Some(out) {
+      expect(ws_send_binary_msg(w, p_a, st_a, out, diag_a.deadline_ms), "send inflight bytes")
+    }
+
+    // Replace the same identity while old client leaves bytes in flight and does not read/close.
+    let replacement = seep_quic::RelayClient::new(key_a, monotonic_ms() * 1000L, 2UL)
+    let (st_new, p_new, diag_new) = ws_dial_pkt(w, port, pin)
+    drive_auth(st_new, p_new, diag_new, replacement)
+
+    // Delay before reading on the replaced socket so an eager close/RST would discard Close(4009).
+    sleep_ms(w, 80)
+    // Also queue a trailing /v1/pkt datagram before reading to exercise await_peer_eof discard.
+    let t_tail = monotonic_ms() * 1000L
+    expect(client_a.send(t_tail, dummy_b_key.public(), relay_test_pattern(128, 53)), "queue tail inflight datagram")
+    while client_a.poll_transmit(t_tail) is Some(out) {
+      expect(ws_send_binary_msg(w, p_a, st_a, out, diag_a.deadline_ms), "send tail inflight bytes")
+    }
+    let ended = ws_read_pkt_message(w, st_a, p_a, diag_a)
+    if !(ended is Some(websocket::Message::Close(Some(cf))) && cf.code == seep_quic::relay_close_replaced && cf.reason == "replaced") {
+      let detail = match ended {
+        None => "None".to_string()
+        Some(websocket::Message::Close(None)) => "Close(None)".to_string()
+        Some(websocket::Message::Close(Some(cf2))) => "Close(" + cf2.code.to_string() + ", " + cf2.reason + ")"
+        Some(websocket::Message::Binary(b)) => "Binary(" + b.length().to_string() + ")"
+        Some(websocket::Message::Text(s)) => "Text(" + s.length().to_string() + ")"
+        Some(websocket::Message::Ping(_)) => "Ping"
+        Some(websocket::Message::Pong(_)) => "Pong"
+      }
+      net::poller_close(w, p_a)
+      net::poller_close(w, p_new)
+      st_a.close(w)
+      st_new.close(w)
+      relay.stop(w)
+      panic("replaced client must receive Close(4009, replaced) with inflight bytes (secure=" + secure.to_string() + " got=" + detail + ")")
+    }
+
+    // Send trailing bytes and close the old socket so the server drains and reclaims promptly.
+    let t_after = monotonic_ms() * 1000L
+    expect(client_a.send(t_after, dummy_b_key.public(), relay_test_pattern(64, 91)), "queue post-close datagram")
+    while client_a.poll_transmit(t_after) is Some(out) {
+      expect(ws_send_binary_msg(w, p_a, st_a, out, diag_a.deadline_ms), "send post-close bytes")
+    }
+    net::poller_close(w, p_a)
+    st_a.close(w)
+
+    // Confirm the replacement session stays usable after the old peer closes.
+    let seed_b = rand_bytes(32)
+    let key_b = match seep_quic::SecretKey::from_seed(seed_b) { Ok(k) => k; Err(_) => panic("key_b") }
+    let client_b = seep_quic::RelayClient::new(key_b, monotonic_ms() * 1000L, 3UL)
+    let (st_b, p_b, diag_b) = ws_dial_pkt(w, port, pin)
+    drive_auth(st_b, p_b, diag_b, client_b)
+    let payload = "post-replace-ok".to_bytes()
+    let t_send = monotonic_ms() * 1000L
+    expect(replacement.send(t_send, key_b.public(), payload), "queue datagram after old close")
+    while replacement.poll_transmit(t_send) is Some(out) {
+      expect(ws_send_binary_msg(w, p_new, st_new, out, diag_new.deadline_ms), "send datagram frame")
+    }
+    let mut got_payload = false
+    while !got_payload {
+      let msg = match ws_read_binary_msg(w, st_b, p_b, diag_b) {
+        Some(b) => b
+        None => panic("replacement closed before peer received datagram")
+      }
+      let t = monotonic_ms() * 1000L
+      client_b.handle_message(t, msg)
+      while client_b.poll_transmit(t) is Some(out) {
+        expect(ws_send_binary_msg(w, p_b, st_b, out, diag_b.deadline_ms), "send peer b pong")
+      }
+      for ev in client_b.drain_events() {
+        if ev is seep_quic::RelayClientEvent::Received(src, data) {
+          expect(src == key_a.public() && data == payload, "datagram matches after old close")
+          got_payload = true
+        }
+      }
+    }
+
+    net::poller_close(w, p_b)
+    net::poller_close(w, p_new)
+    st_b.close(w)
+    st_new.close(w)
+    relay.stop(w)
+  })
+}
+
+fn relay_test_tls_handshake(w : World) -> (tls13::TlsServer, tls13::TlsClient) {
+  guard base64::hex_decode(test_wss_leaf_der_hex) is Ok(leaf) &&
+  base64::hex_decode(test_wss_leaf_seed_hex) is Ok(seed) else { panic("decode tls test credential") }
+  let pin = crypto::sha256(leaf)
+  let cred = tls13::ServerCredential::{
+    chain: [leaf],
+    key: tls13::ServerKey::Ed25519(seed),
+    names: [],
+  }
+  let scfg = tls13::ServerConfig::{ ..tls13::ServerConfig::new([cred]), alpn: ["http/1.1"] }
+  let srv_ent = match generate_tls_server_entropy() {
+    Ok(e) => e
+    Err(_) => panic("server entropy")
+  }
+  let srv = match tls13::TlsServer::new(scfg, srv_ent) {
+    Ok(s) => s
+    Err(_) => panic("tls server init")
+  }
+  let cli = match build_wss_tls_client(w, "127.0.0.1", WssTrustMode::PinnedLeafSha256(pin, Some("example.com"))) {
+    Ok(c) => c
+    Err(_) => panic("tls client init")
+  }
+  let mut to_srv : Array[Bytes] = []
+  let mut to_cli : Array[Bytes] = []
+  match cli.start() {
+    Ok(outs) => {
+      for out in outs {
+        if out is tls13::Output::Send(rec) { to_srv.push(rec) }
+      }
+    }
+    Err(_) => panic("tls client start")
+  }
+  let mut srv_ready = false
+  let mut cli_ready = false
+  let mut steps = 0
+  while !(srv_ready && cli_ready) {
+    steps = steps + 1
+    expect(steps <= 16, "in-memory TLS handshake exceeded 16 steps")
+    let prev_srv = to_srv
+    to_srv = []
+    for rec in prev_srv {
+      match srv.feed(rec) {
+        Ok(outs) => {
+          for out in outs {
+            match out {
+              tls13::Output::Send(r) => to_cli.push(r)
+              tls13::Output::Connected(_) => srv_ready = true
+              _ => ()
+            }
+          }
+        }
+        Err(_) => panic("tls server feed")
+      }
+    }
+    let prev_cli = to_cli
+    to_cli = []
+    for rec in prev_cli {
+      match cli.feed(rec) {
+        Ok(outs) => {
+          for out in outs {
+            match out {
+              tls13::Output::Send(r) => to_srv.push(r)
+              tls13::Output::Connected(_) => cli_ready = true
+              _ => ()
+            }
+          }
+        }
+        Err(_) => panic("tls client feed")
+      }
+    }
+  }
+  (srv, cli)
+}
+
+fn relay_test_read_all_until_eof(w : World, fd : Int, timeout_ms : Int64) -> Bytes {
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(_) => panic("read_all poller_new")
+  }
+  expect(net::poller_add(w, poller, fd, net::EV_READ), "read_all poller_add")
+  let deadline = monotonic_ms() + timeout_ms
+  let sb = StringBuilder::with_capacity(256)
+  while monotonic_ms() < deadline {
+    let rem = deadline - monotonic_ms()
+    if rem <= 0L { break }
+    match net::tcp_read_nb_result(w, fd, sb, 4096) {
+      net::IoResult::Bytes(_) => ()
+      net::IoResult::WouldBlock => {
+        let slice = if rem < 250L { rem.to_int() } else { 250 }
+        let _ = net::poller_wait_result(w, poller, slice)
+      }
+      net::IoResult::Eof => break
+      net::IoResult::Error => {
+        net::poller_close(w, poller)
+        panic("read_all expected clean EOF, got socket error")
+      }
+    }
+  }
+  net::poller_close(w, poller)
+  sb.to_string().to_bytes()
+}
+
+fn relay_test_write_all_bounded(w : World, fd : Int, data : Bytes, timeout_ms : Int64) -> Unit {
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(_) => panic("write_all poller_new")
+  }
+  expect(net::poller_add(w, poller, fd, net::EV_WRITE), "write_all poller_add")
+  let deadline = monotonic_ms() + timeout_ms
+  let mut off = 0
+  while off < data.length() {
+    let rem = deadline - monotonic_ms()
+    expect(rem > 0L, "write_all timed out")
+    match net::tcp_write_bytes_nb_result(w, fd, data, off) {
+      net::IoResult::Bytes(n) => {
+        expect(n > 0, "write_all returned zero bytes")
+        off = off + n
+      }
+      net::IoResult::WouldBlock => {
+        let slice = if rem < 250L { rem.to_int() } else { 250 }
+        let _ = net::poller_wait_result(w, poller, slice)
+      }
+      net::IoResult::Eof | net::IoResult::Error => {
+        net::poller_close(w, poller)
+        panic("write_all failed")
+      }
+    }
+  }
+  net::poller_close(w, poller)
+}
+
+fn run_replaced_backpressure_half_close(w : World, secure : Bool) -> Bool {
+  guard net::poller_new(w) is Ok(poller) &&
+  seep_quic::RelayServer::new(seep_quic::RelayServerConfig::default(), RelayEntropy::{}) is Ok(pkt_server) else {
+    panic("half-close fixture")
+  }
+  let pkt_to_id : Map[UInt64, Int] = Map::new()
+  let conns : Map[Int, RelayClientConn] = Map::new()
+  let fd_to_id : Map[Int, Int] = Map::new()
+  let (fd, peer) = relay_test_socketpair(w)
+  let c = relay_test_conn(1, fd)
+  c.mode = RelayConnMode::PktWs
+  let tls_cli = if secure {
+    let (srv, cli) = relay_test_tls_handshake(w)
+    c.outer_tls = Some(srv)
+    Some(cli)
+  } else {
+    None
+  }
+  conns.set(1, c)
+  fd_to_id.set(fd, 1)
+  expect(net::poller_add(w, poller, fd, net::EV_READ), "poller_add half-close conn")
+  c.in_poller = true
+
+  let filler_len = relay_test_fill_sndbuf(w, fd)
+  expect(filler_len > 0, "filled relay send buffer")
+  let t0 = 5000L
+  relay_arm_replaced_close(w, poller, conns, fd_to_id, c, t0)
+  if net::wq_is_empty(c.wq) {
+    relay_close_conn(w, poller, conns, fd_to_id, 1)
+    tcp_close(w, peer)
+    net::poller_close(w, poller)
+    return false
+  }
+  expect(c.closing && c.await_peer_eof && c.closing_deadline_ms == t0 + 1000L, "armed await_peer_eof under backpressure")
+  expect(net::wq_pending(c.wq) > 0, "Close(4009) remains queued in wq")
+
+  // Half-close peer write side while still reading.
+  expect(tcp_shutdown_write(w, peer) == 0, "tcp_shutdown_write peer")
+  expect(net::poller_wait_result(w, poller, 1000) is net::WaitResult::Ready(_), "half-close wakes EV_READ")
+  relay_drain_replaced_eof(w, poller, conns, fd_to_id, c, net::EV_READ)
+  expect(conns.length() == 1 && fd_to_id.length() == 1, "half-close keeps conn open while wq is non-empty")
+  expect(c.closing && !c.await_peer_eof && c.closing_deadline_ms == t0 + 1000L, "half-close clears await_peer_eof only")
+  expect(net::wq_pending(c.wq) > 0, "Close(4009) preserved in wq after half-close")
+
+  let expected_close = websocket::encode_frame(
+    websocket::Frame::close(Some(websocket::CloseFrame::new(seep_quic::relay_close_replaced, "replaced")), None),
+  )
+  let got_ch : Channel[ImmBytes] = Channel::new(1)
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let discarded = relay_test_read_exact(w, peer, filler_len, 10000L)
+      expect(
+        discarded.length() == filler_len,
+        "drained filler bytes: got=" + discarded.length().to_string() + " want=" + filler_len.to_string(),
+      )
+      let tail = relay_test_read_all_until_eof(w, peer, 5000L)
+      let _ = got_ch.send(tail.to_imm())
+    })
+    let deadline = monotonic_ms() + 10000L
+    while conns.get(1).is_some() {
+      let rem = deadline - monotonic_ms()
+      expect(rem > 0L, "timed out flushing queued Close(4009) after half-close")
+      let slice = if rem < 250L { rem.to_int() } else { 250 }
+      match net::poller_wait_result(w, poller, slice) {
+        net::WaitResult::Ready(n) => {
+          let mut idx = 0
+          while idx < n {
+            if poller.fds[idx] == fd && net::has_event(poller.events[idx], net::EV_WRITE) {
+              match net::wq_flush_result(w, c.fd, c.wq) {
+                net::FlushResult::Flushed =>
+                if c.closing && !c.await_peer_eof {
+                  relay_close_pkt_conn(w, poller, conns, fd_to_id, pkt_to_id, pkt_server, c, monotonic_ms())
+                } else {
+                  relay_update_interest(w, poller, conns, c)
+                }
+                net::FlushResult::WouldBlock => relay_update_interest(w, poller, conns, c)
+                net::FlushResult::Error => panic("unexpected write error flushing Close(4009)")
+              }
+            }
+            idx = idx + 1
+          }
+        }
+        net::WaitResult::Timeout => ()
+        net::WaitResult::Error => panic("poller_wait_result error")
+      }
+    }
+    let raw_tail = match got_ch.recv() {
+      Some(b) => b.to_bytes()
+      None => panic("reader channel closed")
+    }
+    match tls_cli {
+      None => expect(raw_tail == expected_close, "peer received exact plaintext Close(4009, replaced) after half-close")
+      Some(cli) => {
+        let mut plain = Bytes::new(0)
+        match cli.feed(raw_tail) {
+          Ok(outs) => {
+            for out in outs {
+              if out is tls13::Output::AppData(p) {
+                plain = plain.concat(p)
+              }
+            }
+          }
+          Err(_) => panic("tls client failed to decrypt Close(4009)")
+        }
+        expect(plain == expected_close, "peer received exact decrypted Close(4009, replaced) after half-close")
+      }
+    }
+  })
+  expect(conns.length() == 0 && fd_to_id.length() == 0, "conn cleaned up after Close(4009) flushed")
+  tcp_close(w, peer)
+  net::poller_close(w, poller)
+  true
+}
+
+test "pkt ws Replaced half-close while write queue is blocked still flushes Close 4009" (w : World) {
+  relay_test_until_blocked(fn() { run_replaced_backpressure_half_close(w, false) })
+}
+
+test "pkt wss Replaced half-close while write queue is blocked still flushes Close 4009" (w : World) {
+  relay_test_until_blocked(fn() { run_replaced_backpressure_half_close(w, true) })
+}
+
+test "pkt Replaced peer reset while write queue is blocked closes immediately" (w : World) {
+  relay_test_until_blocked(fn() {
+    guard net::poller_new(w) is Ok(poller) else { panic("reset wq poller") }
+    let conns : Map[Int, RelayClientConn] = Map::new()
+    let fd_to_id : Map[Int, Int] = Map::new()
+    let (fd, peer) = relay_test_socketpair(w)
+    let c = relay_test_conn(1, fd)
+    c.mode = RelayConnMode::PktWs
+    conns.set(1, c)
+    fd_to_id.set(fd, 1)
+    expect(net::poller_add(w, poller, fd, net::EV_READ), "poller_add reset wq conn")
+    c.in_poller = true
+
+    let filler_len = relay_test_fill_sndbuf(w, fd)
+    expect(filler_len > 0, "filled send buffer for reset test")
+    relay_arm_replaced_close(w, poller, conns, fd_to_id, c, 5000L)
+    if net::wq_is_empty(c.wq) {
+      relay_close_conn(w, poller, conns, fd_to_id, 1)
+      tcp_close(w, peer)
+      net::poller_close(w, poller)
+      return false
+    }
+    expect(net::wq_pending(c.wq) > 0, "Close(4009) queued before reset")
+    expect(unsafe { relay_test_linger_reset(peer) } == 0, "set linger reset on peer")
+    tcp_close(w, peer)
+
+    let deadline = monotonic_ms() + 1000L
+    while conns.length() > 0 {
+      let rem = deadline - monotonic_ms()
+      expect(rem > 0L, "peer reset did not close connection immediately")
+      let slice = if rem < 250L { rem.to_int() } else { 250 }
+      match net::poller_wait_result(w, poller, slice) {
+        net::WaitResult::Ready(n) => {
+          let mut idx = 0
+          while idx < n {
+            if poller.fds[idx] == fd && (net::has_event(poller.events[idx], net::EV_READ) || net::has_event(poller.events[idx], net::EV_ERR)) {
+              relay_drain_replaced_eof(w, poller, conns, fd_to_id, c, poller.events[idx])
+            }
+            idx = idx + 1
+          }
+        }
+        net::WaitResult::Timeout => ()
+        net::WaitResult::Error => panic("poller_wait_result error")
+      }
+    }
+    expect(conns.length() == 0 && fd_to_id.length() == 0, "reset with non-empty wq closed conn immediately")
+    net::poller_close(w, poller)
+    true
+  })
+}
+
+test "pkt ws Replaced delivers Close 4009 with inflight bytes and delayed close" (w : World) {
+  run_pkt_replaced_inflight_delayed_close(w, false)
+}
+
+test "pkt wss Replaced delivers Close 4009 with inflight bytes and delayed close" (w : World) {
+  run_pkt_replaced_inflight_delayed_close(w, true)
+}
+
+test "pkt Replaced closing drain expires silent peer at 1000 ms and closes on EOF" (w : World) {
+  guard net::poller_new(w) is Ok(poller) && seep::RelayCore::new(None) is Ok(core) else {
+    panic("replaced timeout fixture")
+  }
+  let conns : Map[Int, RelayClientConn] = Map::new()
+  let fd_to_id : Map[Int, Int] = Map::new()
+  let (fd, peer) = relay_test_socketpair(w)
+  let c = relay_test_conn(1, fd)
+  c.mode = RelayConnMode::PktWs
+  conns.set(1, c)
+  fd_to_id.set(fd, 1)
+  expect(net::poller_add(w, poller, fd, net::EV_READ), "poller_add replaced conn")
+  c.in_poller = true
+
+  let t0 = 5000L
+  relay_arm_replaced_close(w, poller, conns, fd_to_id, c, t0)
+  expect(c.closing && c.await_peer_eof && c.in_poller, "armed await_peer_eof keeps EV_READ")
+  expect(c.closing_deadline_ms == t0 + 1000L, "deadline is t0 + 1000 ms")
+  expect(relay_max_read_bytes(conns, c) == 0, "normal read path disabled during await_peer_eof")
+
+  // Verify the peer received Close(4009, "replaced").
+  let expected_close = websocket::encode_frame(
+    websocket::Frame::close(Some(websocket::CloseFrame::new(seep_quic::relay_close_replaced, "replaced")), None),
+  )
+  let got_close = relay_test_read_exact(w, peer, expected_close.length(), 1000L)
+  expect(got_close == expected_close, "peer received exact Close(4009, replaced) frame")
+
+  // Silent peer stays open at t0 + 999 ms and is reclaimed at t0 + 1000 ms.
+  relay_expire_closing_conns(w, poller, conns, fd_to_id, core, t0 + 999L)
+  expect(conns.length() == 1 && fd_to_id.length() == 1, "silent peer still open at t0 + 999 ms")
+  relay_expire_closing_conns(w, poller, conns, fd_to_id, core, t0 + 1000L)
+  expect(conns.length() == 0 && fd_to_id.length() == 0, "silent peer closed at t0 + 1000 ms")
+  relay_test_expect_eof(w, peer, 1000L, "silent peer timeout EOF")
+  tcp_close(w, peer)
+
+  // Unread in-flight bytes stay intact for Close(4009) delivery, are discarded, and clean FIN closes promptly.
+  let (fd2, peer2) = relay_test_socketpair(w)
+  let c2 = relay_test_conn(2, fd2)
+  c2.mode = RelayConnMode::PktWs
+  conns.set(2, c2)
+  fd_to_id.set(fd2, 2)
+  expect(net::poller_add(w, poller, fd2, net::EV_READ), "poller_add replaced conn 2")
+  c2.in_poller = true
+  let inflight_in = relay_test_pattern(1024, 29)
+  relay_test_write_all_bounded(w, peer2, inflight_in, 1000L)
+  expect(net::poller_wait_result(w, poller, 1000) is net::WaitResult::Ready(_), "inflight bytes readable before replace")
+  relay_arm_replaced_close(w, poller, conns, fd_to_id, c2, t0)
+  expect(conns.length() == 1 && c2.await_peer_eof && c2.discarded_rx_bytes == 0, "conn stays open with unread inflight bytes")
+  let got_close2 = relay_test_read_exact(w, peer2, expected_close.length(), 1000L)
+  expect(got_close2 == expected_close, "peer2 received exact Close(4009, replaced) before clean FIN")
+  relay_drain_replaced_eof(w, poller, conns, fd_to_id, c2, net::EV_READ)
+  expect(conns.length() == 1 && c2.discarded_rx_bytes == inflight_in.length(), "inflight unread bytes discarded while awaiting EOF")
+  tcp_close(w, peer2)
+  expect(net::poller_wait_result(w, poller, 1000) is net::WaitResult::Ready(_), "clean peer FIN wakes EV_READ")
+  relay_drain_replaced_eof(w, poller, conns, fd_to_id, c2, net::EV_READ)
+  expect(conns.length() == 0 && fd_to_id.length() == 0, "clean peer FIN closed conn immediately")
+  net::poller_close(w, poller)
+}
+
+test "pkt Replaced closing drain closes connection at 64 KiB discard cap" (w : World) {
+  guard net::poller_new(w) is Ok(poller) else { panic("flood cap poller") }
+  let conns : Map[Int, RelayClientConn] = Map::new()
+  let fd_to_id : Map[Int, Int] = Map::new()
+  let (fd, peer) = relay_test_socketpair(w)
+  let c = relay_test_conn(1, fd)
+  c.mode = RelayConnMode::PktWs
+  conns.set(1, c)
+  fd_to_id.set(fd, 1)
+  expect(net::poller_add(w, poller, fd, net::EV_READ), "poller_add flood conn")
+  c.in_poller = true
+
+  let t0 = 5000L
+  relay_arm_replaced_close(w, poller, conns, fd_to_id, c, t0)
+  let below_cap = 65535
+  let chunk = relay_test_pattern(4096, 13)
+  let mut sent = 0
+  let deadline = monotonic_ms() + 5000L
+  while c.discarded_rx_bytes < below_cap {
+    let rem_time = deadline - monotonic_ms()
+    expect(rem_time > 0L, "timed out draining 65535 bytes (sent=" + sent.to_string() + " discarded=" + c.discarded_rx_bytes.to_string() + ")")
+    if sent < below_cap {
+      let want = if below_cap - sent < chunk.length() { below_cap - sent } else { chunk.length() }
+      let piece = if want == chunk.length() { chunk } else { chunk.slice(0, want) }
+      match net::tcp_write_bytes_nb_result(w, peer, piece, 0) {
+        net::IoResult::Bytes(n) => sent = sent + n
+        net::IoResult::WouldBlock => ()
+        net::IoResult::Eof | net::IoResult::Error => panic("unexpected write error below 64 KiB cap")
+      }
+    }
+    let _ = net::poller_wait_result(w, poller, 50)
+    relay_drain_replaced_eof(w, poller, conns, fd_to_id, c, net::EV_READ)
+    expect(conns.length() == 1 && fd_to_id.length() == 1, "conn stays open at or below 65535 bytes")
+  }
+  expect(sent == 65535 && c.discarded_rx_bytes == 65535, "drained exactly 65535 bytes while still open")
+
+  let one_byte = relay_test_pattern(1, 97)
+  let cap_deadline = monotonic_ms() + 5000L
+  let mut sent_last = false
+  while conns.length() > 0 {
+    let rem_time = cap_deadline - monotonic_ms()
+    expect(rem_time > 0L, "timed out closing at 65536 bytes")
+    if !sent_last {
+      match net::tcp_write_bytes_nb_result(w, peer, one_byte, 0) {
+        net::IoResult::Bytes(n) => if n == 1 { sent_last = true }
+        net::IoResult::WouldBlock => ()
+        net::IoResult::Eof | net::IoResult::Error => panic("unexpected write error on 65536th byte")
+      }
+    }
+    let _ = net::poller_wait_result(w, poller, 50)
+    relay_drain_replaced_eof(w, poller, conns, fd_to_id, c, net::EV_READ)
+  }
+  expect(sent_last && conns.length() == 0 && fd_to_id.length() == 0, "flood conn closed on 65536th byte")
+  expect(c.discarded_rx_bytes == 65536, "discarded bytes capped at 65536")
+  tcp_close(w, peer)
   net::poller_close(w, poller)
 }

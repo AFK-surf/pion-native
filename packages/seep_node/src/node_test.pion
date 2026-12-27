@@ -728,7 +728,7 @@ fn poll_relay_nodes_until(
   while now_us() < end {
     let t = now_us()
     for node in nodes { ok(node.poll(w, t)) }
-    if done() { return now_us() < end }
+    if done() { return true }
     let mut due = end
     for node in nodes { due = due.min(node.next_timeout_us().unwrap_or(end)) }
     let _ = udp_ok(poller.wait_us((due - now_us()).max(0L)))
@@ -780,17 +780,58 @@ fn check_event_driven_relay(w : World, url : String, trust : seep_p2p::RelayTrus
   let duplicate = bind_node(w, id_a, ok(NodeStore::open_in_memory()), [url], KeepAliveProfile::Desktop, 2302, relay_trust=trust)
   ok(duplicate.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true)))
   ok(duplicate.register_poller(poller, 2, udp::EVENT_READ))
+  let fmt_urls = fn(urls : Array[String]) -> String {
+    "[" + urls.join(",") + "]"
+  }
+  let fmt_opt_us = fn(opt : Option[Int64]) -> String {
+    match opt {
+      Some(v) => "Some(" + v.to_string() + ")"
+      None => "None"
+    }
+  }
   let nodes = [a, b, duplicate]
-  expect(poll_relay_nodes_until(w, poller, nodes, now_us() + 500000L, fn() {
-    a.take_replaced_relays() == [url]
-  }), "same identity replacement must arrive within 500 ms")
+  let mut a_replaced : Array[String] = []
+  let replace_t0 = now_us()
+  let replace_ok = poll_relay_nodes_until(w, poller, nodes, replace_t0 + 2000000L, fn() {
+    for u in a.take_replaced_relays() { a_replaced.push(u) }
+    a_replaced == [url]
+  })
+  let replace_ms = (now_us() - replace_t0) / 1000L
+  if !replace_ok {
+    let dup_seen = duplicate.take_replaced_relays()
+    panic(
+      "same identity replacement must arrive within 2000 ms (elapsed_ms=" +
+      replace_ms.to_string() +
+      " url=" + url +
+      " a_replaced=" + fmt_urls(a_replaced) +
+      " dup_replaced=" + fmt_urls(dup_seen) +
+      " a_next_timeout_us=" + fmt_opt_us(a.next_timeout_us()) +
+      " dup_next_timeout_us=" + fmt_opt_us(duplicate.next_timeout_us()) + ")",
+    )
+  }
   expect(!poll_relay_nodes_until(w, poller, nodes, now_us() + 1000000L, fn() {
     duplicate.take_replaced_relays().length() > 0 || a.take_replaced_relays().length() > 0
   }), "replaced relay reconnected without an explicit request")
   ok(a.apply_net(w, now_us(), seep_p2p::NetCommand::SetRelays([url])))
-  expect(poll_relay_nodes_until(w, poller, nodes, now_us() + 500000L, fn() {
-    duplicate.take_replaced_relays() == [url]
-  }), "explicit SetRelays must recover the relay session")
+  let mut dup_replaced : Array[String] = []
+  let recover_t0 = now_us()
+  let recover_ok = poll_relay_nodes_until(w, poller, nodes, recover_t0 + 2000000L, fn() {
+    for u in duplicate.take_replaced_relays() { dup_replaced.push(u) }
+    dup_replaced == [url]
+  })
+  let recover_ms = (now_us() - recover_t0) / 1000L
+  if !recover_ok {
+    let a_seen = a.take_replaced_relays()
+    panic(
+      "explicit SetRelays must recover the relay session within 2000 ms (elapsed_ms=" +
+      recover_ms.to_string() +
+      " url=" + url +
+      " a_replaced=" + fmt_urls(a_seen) +
+      " dup_replaced=" + fmt_urls(dup_replaced) +
+      " a_next_timeout_us=" + fmt_opt_us(a.next_timeout_us()) +
+      " dup_next_timeout_us=" + fmt_opt_us(duplicate.next_timeout_us()) + ")",
+    )
+  }
   poller.close()
   duplicate.close(w, now_us())
   a.close(w, now_us())

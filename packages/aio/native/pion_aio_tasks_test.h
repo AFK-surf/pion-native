@@ -348,6 +348,52 @@ static void test_told_code(void) {
 #endif
 }
 
+#ifdef __linux__
+int32_t pion_aio_test_library(const void *at);
+int32_t pion_aio_test_symbols(int fd, ssize_t (*reader)(int, void *, size_t, off_t));
+static int g_elf_reads;
+static ssize_t read_some(int fd, void *to, size_t n, off_t at) {
+  /* Interrupt the second read after returning just part of the first. */
+  if (++g_elf_reads == 2) { errno = EINTR; return -1; }
+  return pread(fd, to, n > 1 && g_elf_reads < 8 ? n / 2 : n, at);
+}
+static ssize_t read_none(int fd, void *to, size_t n, off_t at) {
+  (void)fd; (void)to; (void)n; (void)at;
+  CHECK(++g_elf_reads < 100);
+  errno = EINTR;
+  return -1;
+}
+static void test_told_library(void) {
+  char dir[] = "/tmp/aio names XXXXXX", name[128], gone[160];
+  IS(pion_aio_test_symbols(-1, NULL), 1);
+  g_elf_reads = 0;
+  IS(pion_aio_test_symbols(-1, read_some), 1);
+  CHECK(g_elf_reads > 2);
+  g_elf_reads = 0;
+  IS(pion_aio_test_symbols(-1, read_none), -1);
+  CHECK(g_elf_reads > 1);
+  CHECK(mkdtemp(dir));
+  snprintf(name, sizeof name, "%s/my library", dir);
+  snprintf(gone, sizeof gone, "%s (deleted)", name);
+  int fd = open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+  CHECK(fd >= 0 && write(fd, "x", 1) == 1);
+  IS(pion_aio_test_symbols(fd, NULL), 0); /* shorter than an ELF header: no use trying again */
+  void *m = mmap(NULL, 1, PROT_READ, MAP_PRIVATE, fd, 0);
+  CHECK(m != MAP_FAILED);
+  close(fd);
+  fd = pion_aio_test_library(m);
+  char c;
+  CHECK(fd >= 0 && read(fd, &c, 1) == 1 && c == 'x');
+  close(fd);
+  /* The kernel still shows the old mapping. What it prints for its name now exists too, but has another inode. */
+  CHECK(!unlink(name));
+  fd = open(gone, O_CREAT | O_EXCL | O_WRONLY, 0600);
+  CHECK(fd >= 0);
+  close(fd);
+  IS(pion_aio_test_library(m), -1);
+  CHECK(!munmap(m, 1) && !unlink(gone) && !rmdir(dir));
+}
+#endif
 static void test_told_tables(void) {
   IS(pion_aio_test_places(), 0);
   IS(pion_aio_test_numbers(), 0);
@@ -512,6 +558,9 @@ static void test_tasks_all(void) {
   RUN(test_told_threads());
   RUN(test_told_signal());
   RUN(test_told_tables());
+#ifdef __linux__
+  RUN(test_told_library());
+#endif
   RUN(test_told_code());
 #ifdef _WIN32
   static const int32_t cores[] = {1};

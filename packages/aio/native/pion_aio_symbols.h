@@ -1,13 +1,14 @@
 /* What an address in the code of this program stands for: which function it lies in, and what its author calls that. A part of
  * `pion_aio.c`, for `pion_aio_tasks.h`.
  *
- * It reads the program's own table of symbols, on macOS where that lies in memory, else in the file that the program was started
- * from. `dladdr` and its like would not do: they take a lock of the loader, which a program that hangs may have, and they know only
- * what is exported. Whoever asks first reads it, and it is kept. A function without a name there (`--strip`) has only an address to
- * tell, as the file counts it: `addr2line`, on macOS `atos`, finds it in a copy that still has them. */
+ * It reads the program's own table of symbols, on macOS where that lies in memory, on Linux in the executable or library that
+ * contains aio, on Windows in the executable. `dladdr` and its like take a lock of the loader, which a program that hangs may
+ * have, and know only what is exported. Whoever asks first reads the table, which is kept. Where it has no name (`--strip`) the
+ * file address is given. `addr2line`, on macOS `atos`, finds it in a copy that still has them. */
 #ifdef __linux__
 #include <elf.h>
 #include <link.h>
+#include <sys/auxv.h>
 extern const char __ehdr_start[] __attribute__((weak, visibility("hidden")));
 #elif defined(__APPLE__)
 #include <mach-o/loader.h>
@@ -343,6 +344,90 @@ static int program_index(program *g, const table *b) {
 }
 
 #ifdef __linux__
+static int elf_again(int error) {
+  return error == EINTR || error == EAGAIN || error == EMFILE || error == ENFILE || error == ENOMEM;
+}
+static int elf_open(const char *path, int flags) {
+  int fd = open(path, flags | O_CLOEXEC);
+  if (fd < 0 && room_retry(errno)) fd = open(path, flags | O_CLOEXEC);
+  return fd;
+}
+/* One field of /proc/self/maps, including the separator after it. */
+static int map_number(span *p, unsigned base, char end, uint64_t *to) {
+  uint64_t v = 0;
+  for (size_t i = 0; i < p->n; i++) {
+    if (i && p->s[i] == end) {
+      *to = v;
+      *p = (span){p->s + i + 1, p->n - i - 1};
+      return 1;
+    }
+    unsigned d = (unsigned)hex_of(p->s[i]);
+    if (d >= base || v > (UINT64_MAX - d) / base) break;
+    v = v * base + d;
+  }
+  return 0;
+}
+/* A library may have been replaced. Check what the name stands for before opening it for reading: even a pipe
+ * or a device might now be there. Keep the descriptor until the other one is open. */
+static int mapped_file(span p, uintptr_t base) {
+  uint64_t end, offset, ino;
+  if (!map_number(&p, 16, ' ', &end) || end <= base || p.n < 5 || p.s[4] != ' ') return -1;
+  p = (span){p.s + 5, p.n - 5}; /* permissions */
+  if (!map_number(&p, 16, ' ', &offset) || offset) return -1;
+  /* On btrfs the device here can be that of the volume and fstat gives that of the subvolume. Check the
+   * path, the inode and the ELF header instead. */
+  size_t dev = find(p, " ");
+  if (dev == p.n) return -1;
+  p = (span){p.s + dev + 1, p.n - dev - 1};
+  if (!map_number(&p, 10, ' ', &ino) || !ino) return -1;
+  while (eat(&p, " ")) {}
+  if (!p.n || *p.s != '/' || (p.n >= 10 && !memcmp(p.s + p.n - 10, " (deleted)", 10))) return -1;
+  int path = elf_open(p.s, O_PATH | O_NOFOLLOW);
+  if (path < 0) return -1;
+  struct stat st;
+  int fd = -1;
+  if (!fstat(path, &st) && S_ISREG(st.st_mode) && st.st_ino == ino) {
+    char file[40];
+    text t = {file, file + sizeof file, 0};
+    put(&t, "/proc/self/fd/");
+    put_number(&t, (unsigned)path, 10, 0);
+    *t.at = 0;
+    fd = elf_open(file, O_RDONLY | O_NONBLOCK);
+  }
+  close(path);
+  return fd;
+}
+/* Find the mapping of the ELF header without asking the loader for its lock. Keep a partial line for the next
+ * read, and give up even if another thread keeps making mappings ahead of us. */
+static int elf_library(uintptr_t base) {
+  enum { ROOM = 8192 };
+  int maps = elf_open("/proc/self/maps", O_RDONLY);
+  if (maps < 0) return -1;
+  char *buf = room_new(ROOM);
+  size_t left = 0;
+  span found = {0};
+  for (int i = 0; buf && i < 2048 && left < ROOM; i++) {
+    ssize_t got = read(maps, buf + left, ROOM - left);
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) break;
+    left += (size_t)got;
+    char *line = buf, *end;
+    while ((end = memchr(line, '\n', left))) {
+      *end = 0;
+      span p = {line, (size_t)(end - line)};
+      uint64_t start;
+      if (map_number(&p, 16, '-', &start) && start == base) { found = p; break; }
+      left -= (size_t)(end + 1 - line);
+      line = end + 1;
+    }
+    if (found.s) break;
+    memmove(buf, line, left);
+  }
+  close(maps);
+  int fd = found.s ? mapped_file(found, base) : -1;
+  if (buf) room_gone(buf, ROOM);
+  return fd;
+}
 typedef struct { const ElfW(Sym) *syms; uint32_t names, size; } elf_table;
 static int elf_next(const void *file, int32_t i, symbol *to) {
   const elf_table *e = file;
@@ -352,7 +437,82 @@ static int elf_next(const void *file, int32_t i, symbol *to) {
   *to = (symbol){s->st_value, s->st_size, e->names + s->st_name};
   return 1;
 }
-static void program_read(program *g) {
+/* The executable stays mapped read-only. A library can be shortened under us. Read each part of it into
+ * private memory so that a short file costs us the names instead of a SIGBUS. Keep only the strings. */
+typedef struct { const char *map; size_t size; int fd, again; } elf_file;
+#ifdef PION_AIO_TESTING
+static _Thread_local ssize_t (*t_elf_pread)(int, void *, size_t, off_t);
+#define ELF_PREAD (t_elf_pread ? t_elf_pread : pread)
+#else
+#define ELF_PREAD pread
+#endif
+static const void *elf_part(elf_file *f, uint64_t at, uint64_t n) {
+  if (!n || at > f->size || n > f->size - at) return NULL;
+  if (f->map) return f->map + at;
+  if (n > 1 << 27) return NULL;
+  char *m = room_new(n);
+  if (!m) { f->again = 1; return NULL; }
+  size_t done = 0;
+  int interrupted = 0;
+  while (done < n) {
+    ssize_t got = ELF_PREAD(f->fd, m + done, n - done, (off_t)(at + done));
+    if (got < 0 && errno == EINTR && ++interrupted < 16) continue;
+    if (got <= 0) {
+      f->again = got < 0 && elf_again(errno);
+      room_gone(m, n);
+      return NULL;
+    }
+    done += (size_t)got;
+    interrupted = 0;
+  }
+  return m;
+}
+#undef ELF_PREAD
+static void elf_done(const elf_file *f, const void *part, size_t n) {
+  if (!f->map && part) room_gone((void *)(uintptr_t)part, n);
+}
+static void elf_names(program *g, elf_file *f) {
+  const ElfW(Ehdr) *h = elf_part(f, 0, sizeof *h);
+  if (!h) return;
+  const ElfW(Shdr) *sh = NULL;
+  unsigned count = h->e_shnum;
+  size_t bytes = count * sizeof *sh;
+  if (!memcmp(h, __ehdr_start, sizeof *h) && h->e_shentsize == sizeof *sh && !(h->e_shoff % 8))
+    sh = elf_part(f, h->e_shoff, bytes);
+  elf_done(f, h, sizeof *h);
+  if (!sh) return;
+  for (unsigned i = 0; i < count; i++) {
+    if (sh[i].sh_type != SHT_SYMTAB || sh[i].sh_link >= count) continue;
+    ElfW(Shdr) syms = sh[i], names = sh[syms.sh_link];
+    uint64_t offset = f->map ? names.sh_offset : 0;
+    if (syms.sh_offset % 8 || syms.sh_size / sizeof(ElfW(Sym)) > 1 << 25 ||
+        offset > UINT32_MAX || names.sh_size > UINT32_MAX - offset) break;
+    const ElfW(Sym) *entries = elf_part(f, syms.sh_offset, syms.sh_size);
+    if (!entries) break;
+    const char *strings = elf_part(f, names.sh_offset, names.sh_size);
+    elf_table e = {entries, (uint32_t)offset, (uint32_t)names.sh_size};
+    table b = {.names = f->map ? f->map : strings, .most = (int32_t)(syms.sh_size / sizeof *entries), .next = elf_next, .file = &e};
+    if (strings && !strings[names.sh_size - 1] && program_index(g, &b)) g->file_size = f->map ? f->size : names.sh_size;
+    else elf_done(f, strings, names.sh_size);
+    elf_done(f, entries, syms.sh_size);
+    break;
+  }
+  elf_done(f, sh, bytes);
+}
+static void elf_load(program *g, int fd, int library) {
+  struct stat st;
+  if (fstat(fd, &st)) { g->untold = elf_again(errno); return; }
+  if (st.st_size <= (off_t)sizeof(ElfW(Ehdr)) || (uint64_t)st.st_size > SIZE_MAX) return;
+  elf_file f = {.size = (size_t)st.st_size, .fd = fd};
+  if (!library) {
+    f.map = room_of(f.size, PROT_READ, 0, fd);
+    if (!f.map) { g->untold = 1; return; }
+  }
+  elf_names(g, &f);
+  if (f.again) g->untold = 1;
+  if (f.map && !g->names) room_gone((void *)(uintptr_t)f.map, f.size);
+}
+static void elf_read(program *g, uintptr_t main_phdr) {
   const char *base = __ehdr_start;
   if (!base) return;
   const ElfW(Ehdr) *image = (const void *)base;
@@ -366,35 +526,15 @@ static void program_read(program *g) {
     g->text = at;
     g->end = at + ph[i].p_memsz;
   }
-  g->untold = 1;
-  int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
-  if (fd < 0 && room_retry(errno)) fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
-  struct stat st;
-  size_t size = fd >= 0 && !fstat(fd, &st) ? (size_t)st.st_size : 0;
-  const char *m = size > sizeof(ElfW(Ehdr)) ? room_of(size, PROT_READ, 0, fd) : NULL;
-  if (fd >= 0) close(fd);
-  if (!m) return;
-  g->untold = 0;
-  const ElfW(Ehdr) *h = (const void *)m;
-  const ElfW(Shdr) *sh;
-#define WITHIN(at, n) ((at) <= size && (n) <= size - (at))
-  if (!memcmp(m, ELFMAG, SELFMAG) && h->e_shentsize == sizeof *sh && h->e_shoff % 8 == 0 && WITHIN(h->e_shoff, h->e_shnum * sizeof *sh)) {
-    sh = (const void *)(m + h->e_shoff);
-    for (int i = 0; i < h->e_shnum; i++) {
-      if (sh[i].sh_type != SHT_SYMTAB || sh[i].sh_link >= h->e_shnum) continue;
-      const ElfW(Shdr) *names = &sh[sh[i].sh_link];
-      if (sh[i].sh_offset % 8 || !WITHIN(sh[i].sh_offset, sh[i].sh_size) || !WITHIN(names->sh_offset, names->sh_size) || !names->sh_size) continue;
-      if (m[names->sh_offset + names->sh_size - 1] || names->sh_offset + names->sh_size > UINT32_MAX) continue;
-      elf_table e = {(const void *)(m + sh[i].sh_offset), (uint32_t)names->sh_offset, (uint32_t)names->sh_size};
-      if (program_index(g, &(table){.names = m, .most = (int32_t)(sh[i].sh_size / sizeof(ElfW(Sym))), .next = elf_next, .file = &e})) {
-        g->file_size = size;
-        return;
-      }
-    }
-  }
-#undef WITHIN
-  room_gone((void *)(uintptr_t)m, size);
+  int library = (uintptr_t)ph != main_phdr;
+  errno = 0;
+  int fd = library ? elf_library((uintptr_t)base) : elf_open("/proc/self/exe", O_RDONLY);
+  if (fd < 0) { g->untold = !library || elf_again(errno); return; }
+  elf_load(g, fd, library);
+  close(fd);
 }
+/* AT_PHDR belongs to the main executable even when the caller lives in a shared library. */
+static void program_read(program *g) { elf_read(g, getauxval(AT_PHDR)); }
 #elif defined(__APPLE__)
 typedef struct { const struct nlist_64 *syms; uint32_t size, section; } mach_table;
 static int mach_next(const void *file, int32_t i, symbol *to) {

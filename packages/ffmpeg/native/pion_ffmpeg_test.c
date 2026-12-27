@@ -9546,6 +9546,7 @@ static int lacks_chip(int hevc) { return !vt_decodes(hevc ? kCMVideoCodecType_HE
 #include "pion_ffmpeg_rgba_test.h"
 #include "pion_ffmpeg_yuv_test.h"
 #include "pion_ffmpeg_scopes_test.h"
+#include "pion_ffmpeg_random_test.h"
 #include "pion_ffmpeg_imm_test.h"
 #include "pion_ffmpeg_list_test.h"
 #include "pion_ffmpeg_nvidia_test.h"
@@ -10360,8 +10361,12 @@ static const test_t TESTS[] = {
     {test_scopes, "scopes", ONE_THREAD},
     {test_scopes_in_a_row, "scopes in a row", ONE_THREAD},
     {test_scopes_together, "scopes together", ONE_THREAD},
+    {test_scopes_opacity, "scopes opacity", ONE_THREAD},
     {test_scopes_formats, "scopes formats", ONE_THREAD},
     {test_scopes_films, "scopes films", 0},
+#if !defined(_WIN32)
+    {test_random_graphs, "random graphs", ONE_THREAD},
+#endif
 #endif
     {test_small_blurs, "small blurs", ONE_THREAD},
     {test_measured_pictures, "measured pictures", ONE_THREAD},
@@ -10448,6 +10453,13 @@ int main(int argc, char **argv) {
     if (getenv("PION_FFMPEG_TEST_LOG") != NULL) { // else it is quiet by itself (`test_why`)
         pion_ffmpeg_set_log_level(32);
     }
+#if defined(PION_FFMPEG_TESTING) && !defined(_WIN32)
+    if (getenv("PION_FFMPEG_TEST_GRAPHS") != NULL) {
+        show_random(getenv("PION_FFMPEG_TEST_GRAPHS"));
+        CHECK(rmdir(g_dir) == 0);
+        return 0;
+    }
+#endif
     run_tests(TESTS, (int)(sizeof(TESTS) / sizeof(TESTS[0])), argc > 1 ? argv[1] : NULL);
     static const char *const made[] = {"a.mkv", "b.mp4", "c.ts", "t.mkv", "s.wav", "v.mp4", "w.mkv", "x.mp4", "s.m4a",
                                        "m.ts", "m.mkv", "m.mp4", "n.mp4", "n.mkv", "n.ts", "wrap.ts", "wrap.mp4",

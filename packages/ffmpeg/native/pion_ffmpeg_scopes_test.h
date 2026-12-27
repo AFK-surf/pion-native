@@ -409,6 +409,7 @@ static void test_scopes_together(void) {
         {"null[a];[b]histogram,scale=64:48[c];testsrc=s=64x48:r=25[b];[c][a]midequalizer", 1},
         // What one of them gives comes back through the other branch.
         {"histogram,split[a][b];[a]rotate=0.3,waveform=m=0[c];[b]null[d];[c][d]hstack,extractplanes=r", 1},
+        {"split[a][b];[a]format=yuva444p,waveform=g=green[c];[b]scale=64:256,format=yuv444p[d];[d][c]hstack", 1},
         // Each has to answer in the same round as without us, also deep in a graph and where the text begins with its end.
         {"split[a][b];[a]format=yuv420p,hflip,histogram,waveform,histogram[c];[b]format=gbrp,hflip,histogram[d];"
          "[c][d]hstack,scale=64:64", 1},
@@ -493,6 +494,66 @@ static void test_scopes_together(void) {
            counts[1], counts[2]);
 }
 
+// A picture with opacity into a scope, and behind that one without. Where the scope draws into the opacity of what it gives, that
+// comes out as if a `format` with opacity stood behind it, and everywhere else as FFmpeg makes it.
+static void test_scopes_opacity(void) {
+    static const char *const SCOPES[] = {
+        "waveform",               "waveform=c=8",           "waveform=c=15:d=overlay",
+        "waveform=g=green",       "waveform=f=color",       "waveform=g=orange:m=row:d=parade:c=7",
+        "waveform=f=color:c=2",   "waveform=f=acolor:c=7",  "waveform=f=acolor:c=1:d=overlay",
+        "waveform=f=flat:c=2",    "waveform=f=flat:c=4",    "waveform=f=aflat:c=1",
+        "waveform=f=aflat:c=2",   "waveform=f=chroma:c=4",  "waveform=f=chroma:c=8",
+        "waveform=f=xflat:c=2",   "waveform=f=yflat:c=4",   "vectorscope=g=green",
+        "histogram=c=15",         "histogram=d=overlay",    "histogram=c=15:d=overlay",
+        "thistogram",             "thistogram=c=15",        "thistogram=c=8:d=overlay",
+    };
+    static const char *const FORMATS[][3] = { // what comes in, what goes out, and what does with opacity
+        {"yuva420p", "yuv444p", "yuva444p"},
+        {"yuva444p10", "yuv444p10", "yuva444p10"},
+        {"gbrap", "gbrp", "gbrap"},
+    };
+    enum { A = FF_ARRAY_ELEMS(SCOPES), N = A * FF_ARRAY_ELEMS(FORMATS) };
+    if (avfilter_get_by_name("waveform") == NULL) {
+        printf("skipped: scopes opacity, no such filter\n");
+        return;
+    }
+    graph_text_t *texts = calloc(N, sizeof(*texts)), *told = calloc(N, sizeof(*told));
+    CHECK(texts != NULL && told != NULL);
+    for (int i = 0; i < N; i++) {
+        const char *scope = SCOPES[i % A], *const *f = FORMATS[i / A];
+        const int in_rgb = strcmp(f[0], "gbrap") == 0 && (strstr(scope, "flat") != NULL || strstr(scope, "chroma") != NULL);
+        if (takes(PLAIN, i, 7) && !in_rgb) { // which these do not take
+            snprintf(texts[i], sizeof(texts[i]), "format=%s,%s,format=%s", f[0], scope, f[1]);
+            snprintf(told[i], sizeof(told[i]), "format=%s,%s,format=%s,format=%s", f[0], scope, f[2], f[1]);
+        }
+    }
+    scoped_t *theirs = see_theirs(texts, N), *spelt = see_theirs(told, N);
+    int drawn = 0, ended = 0;
+    for (int i = 0; i < N; i++) {
+        scoped_t a;
+        if (texts[i][0] == 0) {
+            continue;
+        }
+        see_scope(texts[i], &a);
+        const scoped_t *b = theirs == NULL ? &a : theirs[i].said == 0 ? &spelt[i] : &theirs[i];
+        if (a.said != 1 || !a.is_right || b->said != 1 || a.pixels != b->pixels || a.conversions != b->conversions) {
+            fprintf(stderr, "%s: %lld %s, %d conversions; %s: %lld %s, %d%s\n", texts[i], (long long)a.said, a.why, a.conversions,
+                    b == &spelt[i] ? told[i] : "FFmpeg by itself", (long long)b->said, b->why, b->conversions,
+                    a.pixels != b->pixels ? ", another picture" : "");
+            exit(1);
+        }
+        drawn++;
+        ended += b == &spelt[i];
+    }
+    if (theirs != NULL) {
+        drop_theirs(theirs, N);
+        drop_theirs(spelt, N);
+    }
+    free(texts);
+    free(told);
+    printf("ok scopes opacity: %d drawn, FFmpeg by itself ended the process at %d\n", drawn, ended);
+}
+
 // Every format of this FFmpeg into each scope, since a new one may look like those they take and not be one (`yuv444p10msble`):
 // the graph opens and draws into a picture of that kind, or says why not.
 static void test_scopes_formats(void) {
@@ -541,6 +602,7 @@ static void test_scopes_films(void) {
         {AV_PIX_FMT_YUV420P10, "negate,waveform,vflip", "negate,format=yuv420p10,waveform,vflip"},
         {AV_PIX_FMT_YUV420P, "format=rgba,drawbox,waveform", "format=rgba,drawbox,format=gbrap,waveform"},
         {AV_PIX_FMT_GRAY8, "negate,histogram,waveform", "negate,format=gray,histogram,format=yuv444p,waveform"},
+        {AV_PIX_FMT_YUVA420P, "waveform=g=green,format=yuv444p", "waveform=g=green,format=yuva444p,format=yuv444p"},
     };
     if (avfilter_get_by_name("waveform") == NULL) {
         printf("skipped: scopes films, no such filter\n");

@@ -271,7 +271,7 @@ async function safari(tries = 3, signal) {
         const input = document.getElementById(name), files = new DataTransfer();
         files.items.add(new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], 'film.mp4', { type: 'video/mp4' }));
         input.files = files.files;
-        input.dispatchEvent(new Event('change'));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
       }, id, text);
     },
     click: async (id) => ask('POST', `${at}/element/${await element(id)}/click`, {}),
@@ -321,6 +321,17 @@ const seconds = (text) => Number(/^([\d.]+) seconds$/.exec(text)?.[1] ?? NaN);
 async function walk(way, url, film, from) {
   await until(url, () => fetch(url).then(({ ok }) => ok, () => false));
   await browser.open(url);
+  await until('the page script', () => browser.run(() => typeof document.getElementById('pick')?.onchange === 'function'), 15_000);
+  await browser.run(() => {
+    const diag = (window.__installDiag = { changeCount: 0, errors: [], rejections: [] });
+    window.addEventListener('error', (event) => {
+      if (diag.errors.length < 10) diag.errors.push(event.message || String(event.error ?? 'error'));
+    });
+    window.addEventListener('unhandledrejection', (event) => {
+      if (diag.rejections.length < 10) diag.rejections.push(event.reason?.message || String(event.reason ?? 'rejection'));
+    });
+    document.getElementById('pick')?.addEventListener('change', () => { diag.changeCount += 1; });
+  });
   await browser.pick('pick', resolve(film));
   const length = seconds(await until('the length of the film', async () => {
     const text = await browser.run(said);
@@ -400,8 +411,20 @@ try {
 } catch (error) {
   console.error(error); // before anything below can fail as well
   const diagnose = () => {
-    const { width, height } = document.getElementById('screen');
-    return { address: location.href, says: document.getElementById('say')?.textContent, canvas: [width, height] };
+    const screen = document.getElementById('screen');
+    const pick = document.getElementById('pick');
+    const diag = window.__installDiag;
+    return {
+      address: location.href,
+      readyState: document.readyState,
+      says: document.getElementById('say')?.textContent ?? null,
+      canvas: screen ? [screen.width, screen.height] : null,
+      pickFiles: pick?.files?.length ?? null,
+      pickOnchange: typeof pick?.onchange,
+      changeCount: diag?.changeCount ?? null,
+      errors: diag?.errors ?? [],
+      rejections: diag?.rejections ?? [],
+    };
   };
   console.error(browser?.version, 'when it failed:', await (browser?.runQuick ? browser.runQuick(diagnose) : browser?.run(diagnose))?.catch(String));
   throw error;

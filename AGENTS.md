@@ -84,6 +84,7 @@ scripts/ci-apt.sh                # Ubuntu packages of the Linux CI job: cached .
 scripts/ci-cc.sh                 # C compiled before is not compiled again by the Linux CI job: ccache behind scripts/ci-cc/cc (ci-cc-test.sh tests it)
 scripts/devices-test.sh          # Runs a command with an Xvfb screen and a PulseAudio sink of its own (ffmpeg_devices)
 scripts/late-loopback.sh         # Runs a command while loopback is some ms late, which finds tests that count on a quick one (never in CI)
+scripts/slow-machine.sh          # Runs single C tests of aio as on a machine that is slow and has too much to do, which finds limits that only a quick one keeps (never in CI)
 scripts/web-check.sh             # Builds the browser's engine at a commit and runs its tests in Chrome, on a Mac a few films in WebKit too (CI runs two files of them, in ffmpeg-web.yml; web-check/ holds its parts)
 scripts/c-suite.sh               # All packages' C11 tests: -O2 -Werror, ASan+UBSan, TSan, in parallel
 .github/workflows/whisper.yml    # Hears with a real model on Linux, macOS and Windows when `packages/whisper` changes

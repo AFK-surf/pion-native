@@ -485,8 +485,12 @@ static void test_woken_slow_turns(int64_t io) {
   IS(pion_aio_test_slow(1, 100, 125), 1);
   IS(pion_aio_test_slow(1, 100, 124), 0);
 }
-/* `stall_watch` looks often only while some thread with several cores goes on. */
+/* `stall_watch` looks often only while some thread with several cores goes on. A group with one core is open meanwhile: once there is
+ * nothing to look at that thread ends, and may leave it as it was. */
 static void test_woken_watch(int64_t io) {
+  int64_t one = (pion_aio_open)(PION_AIO_FIBERS, 100, 1);
+  CHECK(one > 0);
+  IS(pion_aio_group_enter(one), 0);
   UNTIL(!pion_aio_test_brisk());
   IS(pion_aio_group_enter(io), 0);
   UNTIL(pion_aio_test_brisk());
@@ -496,6 +500,8 @@ static void test_woken_watch(int64_t io) {
     if (pion_aio_test_brisk()) { since = now_us(); looks = 0; }
     CHECK(since < end);
   }
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(one), 0);
 }
 /* And in between it does not sleep in what may end late on macOS (`poll_until`). */
 static void test_woken_watch_in_time(int64_t io) {

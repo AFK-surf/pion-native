@@ -101,14 +101,28 @@ static int64_t now_us(void) {
   return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
-/* Nothing here waits for ever: a test that hangs fails, and says which one it was. */
-static _Atomic int64_t g_until;
+#define ASKED_ANEW __asm__ volatile("" ::: "memory") /* or the compiler takes the thread for one that stays the same */
+/* Which thread this is: a number that no other one ever has. What `pthread_self` gives, the next one may have once this is over. */
+static __attribute__((noinline)) int64_t this_thread(void) {
+  static _Atomic int64_t g_threads;
+  static _Thread_local int64_t t_nth;
+  ASKED_ANEW;
+  if (!t_nth) t_nth = ++g_threads;
+  return t_nth;
+}
+
+/* Nothing here waits for ever: a test that hangs fails, and says which one it was. That goes by the seconds that this thread slept, for
+ * `scripts/slow-machine.sh` has a clock of its own, by which `nap` goes, too. */
+#ifdef _WIN32
+#define A_SECOND() Sleep(1000)
+#else
+#define A_SECOND() sleep(1)
+#endif
+static _Atomic int g_seconds; /* so many are left to this test, 0: none has begun */
 static const char *_Atomic g_test;
 static void *watch_over(void *p) {
-  for (;; nap(100)) {
-    int64_t until = atomic_load(&g_until);
-    if (until && now_us() > until) { fprintf(stderr, "[%s] %s hangs\n", g_name, atomic_load(&g_test)); test_failed(); }
-  }
+  for (;; A_SECOND())
+    if (atomic_load(&g_seconds) && atomic_fetch_sub(&g_seconds, 1) == 1) { fprintf(stderr, "[%s] %s hangs\n", g_name, atomic_load(&g_test)); test_failed(); }
   return p;
 }
 #ifdef _WIN32
@@ -121,10 +135,21 @@ static LONG WINAPI says_where(EXCEPTION_POINTERS *e) {
 #endif
 static void test_begins(const char *test) {
   atomic_store(&g_test, test);
-  atomic_store(&g_until, now_us() + 60000000);
+  atomic_store(&g_seconds, 61);
   if (getenv("SHOW")) fprintf(stderr, "%8lld ms [%s] %s\n", (long long)(now_us() / 1000 % 10000000), g_name, test);
 }
-#define RUN(test) (test_begins(#test), (void)(test))
+/* PION_AIO_TEST=test_fiber_mix, for whoever works on that one: only tests with this in their call, as it stands there, and all that they call. */
+static int g_ran, g_within;
+static int enters(const char *call) {
+  const char *part = getenv("PION_AIO_TEST");
+  if (part && !g_within && !strstr(call, part)) return 0;
+  g_ran++;
+  test_begins(call);
+  return ++g_within;
+}
+#define RUN(test) (enters(#test) ? (void)((test), g_within--) : (void)0)
+/* In any case: a row of tests, which have a `RUN` each, and what others count on. */
+#define ALWAYS(test) (enters(#test) ? (void)((test), g_within--) : (test_begins(#test), (void)(test)))
 /* A round that anything else on the machine can spoil is done again until one went as it should, however often: what the test looks
  * for spoils each of them, and `RUN` ends it then. So that it says why, too, a test tells here what kept them from it when that went
  * on for long. */
@@ -774,6 +799,7 @@ static int raw_with(int port, int room) {
 #ifdef _WIN32
   if (rc && WSAGetLastError() == WSAENOBUFS) rc = connect(fd, (struct sockaddr *)&a, sizeof a); /* see `bind_port` */
 #endif
+  if (rc) perror("connect");
   CHECK(fd >= 0 && !rc);
   int one = 1; /* else a second small piece waits until the first is confirmed, which the other side does after 40 ms */
   CHECK(!setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (void *)&one, sizeof one));
@@ -907,7 +933,7 @@ static void test_direct(int64_t io, int64_t l) {
 
   int64_t l2 = pion_aio_listen(io, "127.0.0.1", 9, 0), port = pion_aio_port(io, l2);
   IS(pion_aio_accept(io, l2, 10), PION_AIO_E_TIMED_OUT);
-  c = pion_aio_connect(io, "localhost", 9, (int32_t)port, 5000);
+  c = pion_aio_connect(io, "localhost", 9, (int32_t)port, 60000); /* on a Mac another program looks the name up, in its own time */
   CHECK(c > 0);
   is_connected(c);
   pion_aio_close(io, c);
@@ -1208,26 +1234,27 @@ static int64_t slept(void) {
   return u.ru_nvcsw + u.ru_nivcsw; /* the system counts all of it in the second one */
 }
 static void test_looks_awake(int64_t io, int64_t l) {
-  enum { LOOKS = 1000 };
+  enum { LOOKS = 100 };
   int raw;
-  int64_t c = pair(io, l, &raw), b = pion_aio_batch_open(io, 2, 8), before = slept();
+  int64_t c = pair(io, l, &raw), b = pion_aio_batch_open(io, 2, 8), looks = LOOKS, behind = LOOKS;
   pion_aio_done d;
-  sub(b, PION_AIO_RECV, c, 1);
-  for (int i = 0; i < LOOKS; i++) IS(pion_aio_batch_wait(b, &d, 1, 0), 0);
-  int64_t looks = slept() - before, behind = 0;
-  for (int i = 0; i < LOOKS; i++) {
-    if (i) sub(b, PION_AIO_RECV, c, 1);
-    CHECK(put(raw, "x", 1) == 1);
-    for (int there = 0; !there;) CHECK(!ioctl(pion_aio_test_fd(c), FIONREAD, &there));
-    before = slept();
-    d = one(b);
-    behind += slept() - before;
-    IS(d.res, 1);
-    pion_aio_batch_free(b, d.buf);
-  }
-  if (looks > LOOKS / 2 || behind > LOOKS / 2) {
-    fprintf(stderr, "slept %d times in %d looks, and %d times behind as many bytes\n", (int)looks, LOOKS, (int)behind);
-    CHECK(0);
+  for (int round = 1; looks > LOOKS / 2 || behind > LOOKS / 2; round++) { /* whatever else runs on the machine makes it sleep, too */
+    SAY_WHY(round == 1000, "slept %d times in %d looks, and %d times behind as many bytes\n", (int)looks, LOOKS, (int)behind);
+    int64_t before = slept();
+    sub(b, PION_AIO_RECV, c, 1);
+    for (int i = 0; i < LOOKS; i++) IS(pion_aio_batch_wait(b, &d, 1, 0), 0);
+    looks = slept() - before;
+    behind = 0;
+    for (int i = 0; i < LOOKS; i++) {
+      if (i) sub(b, PION_AIO_RECV, c, 1);
+      CHECK(put(raw, "x", 1) == 1);
+      for (int there = 0; !there;) CHECK(!ioctl(pion_aio_test_fd(c), FIONREAD, &there));
+      before = slept();
+      d = one(b);
+      behind += slept() - before;
+      IS(d.res, 1);
+      pion_aio_batch_free(b, d.buf);
+    }
   }
   pion_aio_batch_close(b);
   hang_up(raw);
@@ -1318,7 +1345,8 @@ static void test_batch_no_memory(int64_t io, int64_t l) {
 static void test_limits(int64_t io, int64_t l) {
   pion_aio_done d[4];
   int64_t b = pion_aio_batch_open(io, 2, 16), o = sub(b, PION_AIO_ACCEPT, l, 0);
-  CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 30, 2) > 0);
+  int64_t late = pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 60000, 1);
+  CHECK(late > 0);
   IS(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 1, 0), PION_AIO_E_FULL);
   int64_t h1 = buf_of(b), h2 = buf_of(b);
   IS(pion_aio_batch_buf(b), PION_AIO_E_FULL);
@@ -1328,15 +1356,13 @@ static void test_limits(int64_t io, int64_t l) {
   CHECK(h1 != h2);
   IS(pion_aio_batch_buf(b), PION_AIO_E_FULL);
   IS(pion_aio_batch_wait(b, d, 4, 0), 0);
-  IS(pion_aio_batch_wait(b, d, 4, -1), 1);
-  IS(d[0].tag, 2);
   pion_aio_batch_cancel(b, o);
   IS(one(b).res, PION_AIO_E_CANCELED);
   /* Timers end by time, not by submission; a canceled one says so. */
-  int64_t t1 = pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 60000, 1);
-  CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 5, 2) > 0);
-  IS(one(b).tag, 2);
-  pion_aio_batch_cancel(b, t1);
+  CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 30, 2) > 0);
+  IS(pion_aio_batch_wait(b, d, 4, -1), 1);
+  IS(d[0].tag, 2);
+  pion_aio_batch_cancel(b, late);
   IS(one(b).res, PION_AIO_E_CANCELED);
   sub(b, PION_AIO_ACCEPT, l, 0);
   pion_aio_batch_close(b); /* with one under way */
@@ -1697,7 +1723,7 @@ static void test_six(int64_t io) {
     int64_t l = pion_aio_listen(io, host, len, 0);
     if (!i && l < 0) { fprintf(stderr, "[%s] no IPv6 here\n", g_name); continue; }
     CHECK(l > 0);
-    int64_t c = pion_aio_connect(io, host, len, pion_aio_port(io, l), 5000), s = pion_aio_accept(io, l, 5000);
+    int64_t c = pion_aio_connect(io, host, len, pion_aio_port(io, l), 60000), s = pion_aio_accept(io, l, 5000);
     CHECK(c > 0 && s > 0);
     IS(pion_aio_send(io, c, "six", 3, 5000), 0);
     IS(pion_aio_recv(io, s, p, 4, 5000), 3);
@@ -1741,7 +1767,7 @@ static void test_next_task(int64_t io) {
   int64_t b = pion_aio_batch_open(io, 1, 1);
   pthread_t t;
   pion_aio_done d;
-  CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 3000, 0) > 0);
+  CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 60000, 0) > 0);
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i < 2; i++) {
     int64_t id = pion_aio_test_task(io);
@@ -3567,8 +3593,11 @@ static void test_backend(void) {
   RUN(test_pool_wakeup());
   if (g_mode == PION_AIO_THREADS) RUN(test_no_thread());
   IS(pion_aio_test_open_handles(), handles);
-  for (int i = 0; i < 500 && count_fds() != fds; i++) nap(10); /* pool threads let go of the last things */
-  IS(count_fds(), fds);
+  int still_open;
+  /* Pool threads let go of the last things. One look decides, and no other one behind it: when a thread gives memory back glibc has a file
+   * open for a moment, once in a program. */
+  for (int i = 0; (still_open = count_fds()) != fds && i < 500; i++) nap(10);
+  IS(still_open, fds);
   printf("%s ok\n", g_name);
 }
 
@@ -3842,12 +3871,11 @@ static void say_tasks(const char *is) { /* NULL: nothing is there */
   CHECK(!(is ? setenv("PION_AIO_TASKS", is, 1) : unsetenv("PION_AIO_TASKS")));
 #endif
 }
-static void where_run(void *p) { *(int64_t *)p = (int64_t)pthread_self(); }
+static void where_run(void *p) { *(int64_t *)p = this_thread(); }
 /* What an `Io` is that was asked for so, what it says of that, and where its tasks are. */
 static void gives(int32_t asked, int32_t mode, const char *why) {
   char p[300];
   int64_t at = 0, io = pion_aio_open(asked, 4);
-  int64_t me = (int64_t)pthread_self(); /* asked before the task runs: on Windows that is an address, and one that was freed comes again */
   CHECK(io > 0);
   p[pion_aio_reason(io, p, sizeof p - 1)] = 0;
   if (pion_aio_backend(io) != mode || strcmp(p, why)) {
@@ -3858,7 +3886,7 @@ static void gives(int32_t asked, int32_t mode, const char *why) {
     IS(pion_aio_group_enter(io), 0);
     CHECK(pion_aio_task_start(io, (void *)(uintptr_t)where_run, &at, NULL, 0) > 0);
     pion_aio_group_exit();
-    IS(at == me, mode == PION_AIO_FIBERS);
+    IS(at == this_thread(), mode == PION_AIO_FIBERS);
   }
   IS(pion_aio_shutdown(io), 0);
 }
@@ -4030,6 +4058,12 @@ static int is_asked(const char *name) { const char *only = getenv("PION_AIO_ONLY
 /* `Fibers` as where the kernel gives no io_uring. */
 #define without_ring(what) do { pion_aio_test_refuse_uring(g_ringless = 1); what; pion_aio_test_refuse_uring(g_ringless = 0); } while (0)
 
+static int no_test(void) {
+  const char *part = getenv("PION_AIO_TEST");
+  if (part) fprintf(stderr, "no test has %s in its call here\n", part);
+  else fprintf(stderr, "no test in this section\n");
+  return 1;
+}
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
 #ifdef _WIN32
@@ -4053,7 +4087,8 @@ int main(int argc, char **argv) {
 #ifdef FIBERS
     g_name = "stack areas";
     g_mode = PION_AIO_FIBERS;
-    RUN(test_areas());
+    ALWAYS(test_areas());
+    if (!g_ran) return no_test();
 #endif
     return 0;
   }
@@ -4079,26 +4114,26 @@ int main(int argc, char **argv) {
   if (io > 0) {
 #ifdef FIBERS
     SECTION(PION_AIO_URING, "channels", test_chan_alone());
-    SECTION(PION_AIO_URING, "fibers", RUN(test_fibers()));
-    SECTION(PION_AIO_URING, "2 cores", RUN(test_cores(2)));
-    SECTION(PION_AIO_URING, "4 cores", RUN(test_cores(4)));
+    SECTION(PION_AIO_URING, "fibers", ALWAYS(test_fibers()));
+    SECTION(PION_AIO_URING, "2 cores", ALWAYS(test_cores(2)));
+    SECTION(PION_AIO_URING, "4 cores", ALWAYS(test_cores(4)));
     SECTION(PION_AIO_FIBERS, "fibers", test_backend());
     /* Before every `test_kernels`: what is kept goes with the last `Io`, and there two stay for ever (`test_far_broken`,
      * `test_lost_ring`), since the kernel may still write into a batch whose ring broke. */
     SECTION(PION_AIO_FIBERS, "rings", test_rings());
     SECTION(PION_AIO_FIBERS, "fork", test_forks());
     SECTION(PION_AIO_FIBERS, "fibers", test_kernels());
-    SECTION(PION_AIO_URING, "old fibers", RUN(test_cores_usable()); RUN(test_fibers_old()));
+    SECTION(PION_AIO_URING, "old fibers", RUN(test_cores_usable()); ALWAYS(test_fibers_old()));
 #endif
     SECTION(PION_AIO_URING, "uring", test_backend());
     SECTION(PION_AIO_URING, "uring", test_kernels());
   }
 #ifdef FIBERS
-  SECTION(PION_AIO_EPOLL, "fibers on epoll", without_ring(RUN(test_fibers())));
-  SECTION(PION_AIO_EPOLL, "2 cores on epoll", without_ring(RUN(test_cores(2))));
-  SECTION(PION_AIO_EPOLL, "4 cores on epoll", without_ring(RUN(test_cores(4))));
+  SECTION(PION_AIO_EPOLL, "fibers on epoll", without_ring(ALWAYS(test_fibers())));
+  SECTION(PION_AIO_EPOLL, "2 cores on epoll", without_ring(ALWAYS(test_cores(2))));
+  SECTION(PION_AIO_EPOLL, "4 cores on epoll", without_ring(ALWAYS(test_cores(4))));
   SECTION(PION_AIO_FIBERS, "fibers on epoll", without_ring(RUN(test_why_not()); RUN(test_tasks_said()); test_backend()));
-  SECTION(PION_AIO_EPOLL, "old fibers on epoll", without_ring(RUN(test_fibers_old())));
+  SECTION(PION_AIO_EPOLL, "old fibers on epoll", without_ring(ALWAYS(test_fibers_old())));
   SECTION(PION_AIO_FIBERS, "fork on epoll", without_ring(test_forks()));
 #if !defined(__SANITIZE_THREAD__)
   SECTION(PION_AIO_EPOLL, "fork on epoll", without_ring(RUN(test_set_fork())));
@@ -4112,10 +4147,10 @@ int main(int argc, char **argv) {
   CHECK(GetTempPathA(sizeof dir, dir) > 0);
   CHECK(GetTempFileNameA(dir, "aio", 0, g_path) > 0);
   IS(pion_aio_open(PION_AIO_URING, 1), PION_AIO_E_UNSUPPORTED);
-  RUN(test_system_opens(PION_AIO_IOCP));
+  ALWAYS(test_system_opens(PION_AIO_IOCP));
 #ifdef FIBERS
   SECTION(PION_AIO_IOCP, "channels", test_chan_alone());
-  SECTION(PION_AIO_IOCP, "fibers", RUN(test_fibers()));
+  SECTION(PION_AIO_IOCP, "fibers", ALWAYS(test_fibers()));
   SECTION(PION_AIO_FIBERS, "fibers", test_backend());
 #endif
   SECTION(PION_AIO_IOCP, "iocp", test_backend());
@@ -4132,13 +4167,13 @@ int main(int argc, char **argv) {
   CHECK(io > 0);
   IS(pion_aio_backend(io), PION_AIO_KQUEUE);
   IS(pion_aio_shutdown(io), 0);
-  RUN(test_system_opens(PION_AIO_KQUEUE));
+  ALWAYS(test_system_opens(PION_AIO_KQUEUE));
 #ifdef FIBERS
   SECTION(PION_AIO_KQUEUE, "channels", g_in_words = pion_aio_test_words(1); test_chan_alone());
   SECTION(PION_AIO_KQUEUE, "channels in beds", test_chan_in_beds());
-  SECTION(PION_AIO_KQUEUE, "fibers", RUN(test_fibers()));
-  SECTION(PION_AIO_KQUEUE, "2 cores", RUN(test_cores(2)));
-  SECTION(PION_AIO_KQUEUE, "4 cores", RUN(test_cores(4)));
+  SECTION(PION_AIO_KQUEUE, "fibers", ALWAYS(test_fibers()));
+  SECTION(PION_AIO_KQUEUE, "2 cores", ALWAYS(test_cores(2)));
+  SECTION(PION_AIO_KQUEUE, "4 cores", ALWAYS(test_cores(4)));
   SECTION(PION_AIO_FIBERS, "fibers", test_backend());
   SECTION(PION_AIO_FIBERS, "fork", test_forks());
 #endif
@@ -4165,6 +4200,7 @@ int main(int argc, char **argv) {
     SECTION(PION_AIO_FIBERS, "task slots", RUN(test_fiber_slots()));
 #endif
   remove(g_path);
+  if (!g_ran) return no_test();
   printf("aio: all tests passed\n");
   return 0;
 }

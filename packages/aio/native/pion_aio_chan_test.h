@@ -180,6 +180,7 @@ static void test_chan_drain(void) {
 /* A thread sleeps on its own stack. Who wakes it does so when that may be gone: here it is, for certain. */
 static pthread_t g_sleeper;
 static void *g_sleeper_stack;
+static int g_sleeper_gone;
 enum { GONE = 1 << 20 };
 #ifdef _WIN32 /* the system's own stacks go with their threads */
 #define stack_for(at, from) (*(from) = NULL, (void)(at))
@@ -196,12 +197,13 @@ static void lets_it_go(int32_t at) {
   if (at != 4) return;
   CHECK(!pthread_join(g_sleeper, NULL)); /* its time was over */
   stack_gone(g_sleeper_stack);
+  g_sleeper_gone = 1;
 }
 static void test_chan_stack_gone(void) {
   chan *c = CHAN(1);
   call a = {.c = c, .ms = 30};
   pthread_attr_t at;
-  g_waits = 0;
+  g_waits = g_sleeper_gone = 0;
   pion_aio_test_gap(lets_it_go);
   CHECK(!pthread_attr_init(&at));
   stack_for(&at, &g_sleeper_stack);
@@ -209,9 +211,10 @@ static void test_chan_stack_gone(void) {
   until_waits(1);
   int32_t r = __wrap_pion_chan_try_send(c, 5);
   IS(r, 1);
-  if (a.r < 0) { /* this thread was held up until the other had left: nothing was shown */
+  if (!g_sleeper_gone) { /* this thread was held up until the other one gave up: nothing was shown */
     CHECK(!pthread_join(g_sleeper, NULL));
     stack_gone(g_sleeper_stack);
+    IS(a.r, -1);
   } else IS(a.v, 5);
   pion_aio_test_gap(NULL);
   pthread_attr_destroy(&at);
@@ -845,7 +848,7 @@ static void test_chan_sent_here(int64_t io, int bare) {
 static _Thread_local int32_t t_stops; /* there it stops once */
 static _Atomic int32_t g_stopped, g_goes_on;
 static void stops_there(int32_t at) {
-  counts_waits(at);
+  if (at != 5 || t_stops == 3) counts_waits(at); /* count only those who will stop after waking: another may lie down more than once */
   if (!at || at != t_stops) return;
   t_stops = 0;
   g_stopped = at;
@@ -871,7 +874,7 @@ static void test_chan_bit_goes_on(int64_t io) {
   g_waits = g_parks = 0;
   pion_aio_test_gap(stops_there);
   CHECK(!pthread_create(&t[0], NULL, stops_and_waits, &before));
-  until_waits(1);
+  until_parks(1); /* only one that lies down stops there */
   for (int i = 0; i < 2; i++) { CHECK(!pthread_create(&plain[i], NULL, takes_one, &a[i])); until_waits(2 + i); }
   IS(__wrap_pion_chan_send(c, 1), 1);
   UNTIL(g_stopped == 3); /* it was called, and did not look yet */
@@ -1071,7 +1074,7 @@ static void test_chan_next_number(int64_t io) {
   CHECK(!pthread_create(&t[0], NULL, waits_there, &sends)); /* a thread gets its number at the first wait */
   until_waits(1);
   CHECK(!pthread_create(&t[1], NULL, stops_and_waits, &takes));
-  until_waits(2);
+  until_parks(1);
   IS(__wrap_pion_chan_send(c, 1), 1);
   UNTIL(g_stopped == 3); /* it was called, and did not look yet */
   IS(__wrap_pion_chan_send(first, 1), 1);
@@ -1151,7 +1154,7 @@ static void test_chan_threads_come(int64_t io, int bare) {
   for (int i = 0; i < 2; i++) {
     a[i] = (call){.c = c, .v = 4 + i};
     CHECK(!pthread_create(&plain[i], NULL, stops_then_sends, &a[i]));
-    until_waits(i + 1);
+    until_parks(i + 1);
   }
   for (int i = 1; i < 5; i++) { IS(__wrap_pion_chan_recv(c, &v), 1); IS(v, i); } /* the first of them is called, and stops */
   for (int i = 0; i < 3; i++) j[i] = (fjob){.f = takes_next, .io = io, .in = c};
@@ -1926,7 +1929,7 @@ static void test_chan_in_beds(void) {
 static void test_chan(int64_t io) {
   RUN(test_chan_own_object(io));
   RUN(test_chan_buffered(io));
-  RUN(test_chan_answers(io));
+  ALWAYS(test_chan_answers(io));
   RUN(test_chan_between_again(io));
   RUN(test_chan_passed_on(io));
   RUN(test_chan_in_time(io));

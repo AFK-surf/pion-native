@@ -11,6 +11,9 @@ import { after, before, test } from 'node:test';
 import { promisify } from 'node:util';
 import { launch } from './chrome.mjs';
 import { serve } from '../serve.mjs';
+import { COPY, STEP } from '../src/ffmpeg.js';
+import { openOutput } from '../src/files.js';
+import { engineInNode, Film } from './node.mjs';
 
 const run = promisify(execFile);
 const ffmpeg = (...args) => run('ffmpeg', ['-v', 'error', '-y', ...args], { encoding: 'buffer', maxBuffer: 1 << 29 });
@@ -1255,7 +1258,8 @@ test('0-B-frame stream without VUI bitstream_restriction (VideoToolbox-like) kee
     const poc = ue();
     if (poc === 0) ue();
     else if (poc === 1) { u(1); se(); se(); const n = ue(); for (let i = 0; i < n; i++) se(); }
-    ue(); u(1); ue(); ue();
+    const refs = ue();
+    u(1); ue(); ue();
     if (!u(1)) u(1);
     u(1);
     if (u(1)) { ue(); ue(); ue(); ue(); }
@@ -1271,7 +1275,9 @@ test('0-B-frame stream without VUI bitstream_restriction (VideoToolbox-like) kee
     u(1);
     if (!u(1)) return null; // bitstream_restriction_flag == 0
     u(1); ue(); ue(); ue(); ue();
-    return ue(); // max_num_reorder_frames
+    const reorder = ue(), room = ue();
+    assert.ok(room >= refs && room >= reorder, `SPS has room for ${room} pictures but needs ${refs} references and reorders ${reorder}`);
+    return reorder;
   };
   // max_num_reorder_frames of every SPS that lies in a keyframe of `path`, null where one does not say it.
   const saidReorders = async (path) => {
@@ -1315,6 +1321,35 @@ test('0-B-frame stream without VUI bitstream_restriction (VideoToolbox-like) kee
     '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
     '-c:a', 'aac', '-b:a', '128k', '-shortest', at('vt-bframes.mp4'),
   );
+  // Supply the last picture ourselves so this also exercises the Mac playback failure on machines without
+  // VideoToolbox. The encoder uses five references but leaves the buffer size unsaid. The source allows four.
+  const { stdout: idr } = await ffmpeg(
+    '-f', 'lavfi', '-i', `color=blue:s=${W}x${H}:r=${FPS}`, '-frames:v', '1',
+    '-c:v', 'libx264', '-refs', '5', '-bf', '0', '-f', 'h264', '-',
+  );
+  const next = idr.indexOf(Buffer.from([0, 0, 0, 1]), 4);
+  assert.ok(next > 4 && (idr[4] & 31) === 7);
+  const bridge = Buffer.concat([idr.subarray(0, 4), clearSpsBr(idr.subarray(4, next)), idr.subarray(next)]);
+  const ff = await engineInNode();
+  const output = await openOutput(null, null, 'memory');
+  const job = ff.openJob(new Film(new Uint8Array(await readFile(at('vt-bframes.mp4')))), output, {
+    parts: [{ startUs: 0, endUs: 4 * S + S / FPS, speed: 1 }], copy: COPY.PICTURES | COPY.SMART_VIDEO,
+    video: true, audio: false, decodeOutside: false, encodeOutside: false,
+    width: 0, height: 0, fpsNum: 0, fpsDen: 0, videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: '',
+  });
+  try {
+    job.setCopyWindow(0, 4 * S);
+    while (job.step() !== STEP.DONE) { /* copy two GOPs */ }
+    job.writeBridgePacket(bridge, 4 * S, S / FPS, true);
+    job.finish();
+  } finally {
+    job.close();
+  }
+  const five = at('five-refs.mp4');
+  await writeFile(five, new Uint8Array(await (await output.close()).arrayBuffer()));
+  assert.equal((await rawFrames(five)).length, 101);
+  assert.ok((await saidReorders(five)).length >= 3);
+
   const joined = await runJoined(['vt-like-nobr.mp4', 'vt-bframes.mp4'], {
     canvas: { width: W, height: H, fps: FPS },
     parts: [

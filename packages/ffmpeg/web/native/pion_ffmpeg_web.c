@@ -3155,9 +3155,9 @@ static int smart_patch_bridge_sps(const copied_t *c, const uint8_t *nalu, int na
                        ? ((bs.has_br && bs.max_dec_frame_buffering > c->src_max_dpb) ? bs.max_dec_frame_buffering
                                                                                      : c->src_max_dpb)
                        : 1;
-    if (want_dpb < want_reorder) {
-        want_dpb = want_reorder;
-    }
+    // A bridge can use more reference pictures than the source (e.g. five for VideoToolbox, four in the file).
+    // H.264 E.2.1 requires room for them all even where the encoder left the buffer size unsaid.
+    want_dpb = FFMAX(want_dpb, FFMAX(want_reorder, bs.max_num_ref_frames));
     if (want_dpb > 16) {
         want_dpb = 16;
     }

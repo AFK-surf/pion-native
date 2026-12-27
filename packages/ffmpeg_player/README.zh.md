@@ -9,7 +9,7 @@
 - **不会让窗口等**：除了 `open`，每个调用都马上返回，`close` 也是。读文件和解码都在单独的线程里。
 - **片子可以来自文件、内存或网络**（`Feed`、HLS 和 DASH）。
 
-**打算正式用之前先看这里：** 还没有人在 Windows 上试过，也没有在 Linux 的真声卡上试过。试过什么，见[最后一张表](#哪些平台真机试过)。
+**打算正式用之前先看这里：** 在 Windows 和 Linux 上，只在没有声卡的机器上试过。试过什么，见[最后一张表](#哪些平台真机试过)。
 
 ## 想做什么，用哪个
 
@@ -42,7 +42,7 @@
 | --- | --- |
 | Linux（Debian、Ubuntu） | `sudo apt update && sudo apt install git curl python3 build-essential procps xz-utils` |
 | macOS，arm64 | `xcode-select --install` |
-| Windows，x86-64 | [MSYS2](https://www.msys2.org)，再在它的 UCRT64 窗口里运行 `pacman -S git python mingw-w64-ucrt-x86_64-gcc`。还没有试过 |
+| Windows，x86-64 | [MSYS2](https://www.msys2.org)，再在它的 UCRT64 窗口里运行 `pacman -S git python mingw-w64-ucrt-x86_64-gcc` |
 
 1. 安装 [Pion](https://github.com/AFK-surf/pion)。大陆连 GitHub 常常超时，装 `pionc`、`pionc add` 和第一次编译都要连它，先设好 `https_proxy` 再开始；只有 FFmpeg 那个包下不来时，见[`ffmpeg` 说明里的「下载不下来的时候」](../ffmpeg/README.zh.md#下载不下来的时候)。它要先编译自己，大约一两分钟：
 
@@ -220,7 +220,7 @@ fn show_now(p : ffmpeg_player::Player) -> Unit {
 | --- | --- | --- |
 | Linux，x86-64 | [从这里开始](#从这里开始)的每一步，从空的 Debian 13 一直走到片子放完，没有声卡。CI 用假的声音设备跑这个包的测试 | 真声卡 |
 | macOS，arm64 | 同样的步骤，用户目录是空的。一台真的 Mac（M5 Pro，macOS 27），用自带的扬声器放，FFmpeg 不是用 Homebrew 装的：从终端里运行，放了三遍，每遍 1253 张画面全都放了出来，最多比声音晚 7 毫秒。同一时刻由后台服务启动的那几遍，分别跳过了 33、41、13 张，因为程序只要求等 5 毫秒，系统却让它等了 40 多毫秒。GitHub 的 macOS 15 是虚拟机，程序全由服务启动，最多跳过 18 张。`surfaces` 用[上面](#4k-和-hdr画面留在显存里)那三个片子试过，有窗口和没有窗口都放了。HDR 片子停在同一张画面，和系统自带的播放器比，每个像素都一样 | 蓝牙耳机、能显示 HDR 的屏幕 |
-| Windows，x86-64 | | 全部 |
+| Windows，x86-64 | 同样的步骤，在 GitHub 的 Windows Server 2022 上：虚拟机，没有声卡，编译用的是 MSYS2 的 GCC 16。放了三遍，每遍 1253 张画面：两遍全都放了出来，一遍跳过 2 张，最多比声音晚 30 毫秒。像拖进度条那样连着调 180 次 `seek`，路上放出 112 到 116 张画面，停下来以后是准确的那一张 | 真声卡、Windows 10 和 11 |
 
 测试里放了十分钟的片子，时间是数出来的，没有真等，声音和画面相差始终在 40 毫秒以内。测试还包括跳转、变速、声音中间有空缺、声音来得晚或结束得早、HLS，以及坏掉的片子。没试过：连放几个小时，以及真实服务器上的网络流。
 

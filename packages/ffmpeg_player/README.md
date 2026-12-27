@@ -9,7 +9,7 @@ A film player without a window: it reads, decodes, plays the sound, and says whi
 - **Nothing makes the window wait**: every call but `open` returns at once, `close` too. Reading and decoding happen in threads of their own.
 - **From a file, from memory, from the network** (`Feed`, HLS and DASH).
 
-**Before you build on it:** nobody has tried it on Windows yet, nor with a real sound card on Linux. What was tried is in [the last table](#what-was-tried-on-which-system).
+**Before you build on it:** on Windows and Linux it was tried only on machines without a sound card. What was tried is in [the last table](#what-was-tried-on-which-system).
 
 ## What to use
 
@@ -42,7 +42,7 @@ First, once for each computer. FFmpeg comes with the package:
 | --- | --- |
 | Linux (Debian, Ubuntu) | `sudo apt update && sudo apt install git curl python3 build-essential procps xz-utils` |
 | macOS, arm64 | `xcode-select --install` |
-| Windows, x86-64 | [MSYS2](https://www.msys2.org), and in its UCRT64 window `pacman -S git python mingw-w64-ucrt-x86_64-gcc`. Not tried yet |
+| Windows, x86-64 | [MSYS2](https://www.msys2.org), and in its UCRT64 window `pacman -S git python mingw-w64-ucrt-x86_64-gcc` |
 
 1. Install [Pion](https://github.com/AFK-surf/pion). It compiles itself, which takes a minute or two:
 
@@ -220,7 +220,7 @@ A file and a film in memory are read by two threads, one for the pictures and on
 | --- | --- | --- |
 | Linux, x86-64 | The steps of [Start](#start), from an empty Debian 13 to the end of the film, without a sound card. CI runs the tests of the package on a pretended sound device | A real sound card |
 | macOS, arm64 | The same steps with an empty home folder. On a real Mac (M5 Pro, macOS 27) through its own speakers, with FFmpeg not from Homebrew: from a Terminal it showed all 1253 pictures each time (three runs), at most 7 ms after their sound. Started by a background service at the same moment, it left out 33, 41 and 13 of them, because the system had made waits of 5 ms longer than 40 ms. On GitHub's macOS 15, a virtual machine where a service starts everything, up to 18 were left out. With `surfaces`: the three films [above](#4k-and-hdr-pictures-that-stay-on-the-graphics-card), without a window and in one. A still of the HDR film there is the same at every pixel as in the system's own player | Bluetooth headphones, a screen that can show HDR |
-| Windows, x86-64 | | Everything |
+| Windows, x86-64 | The same steps on GitHub's Windows Server 2022: a virtual machine without a sound card, and the GCC 16 of MSYS2. The film was played three times, 1253 pictures each: twice all of them came, once 2 were left out, and they were at most 30 ms after the sound. With `seek` called 180 times in a row, as when a slider is dragged, 112 to 116 pictures came on the way, and the exact one at the end | A sound card, Windows 10 and 11 |
 
 The tests keep sound and pictures within 40 ms of each other for ten minutes of film, in time that is only counted. They cover jumps, changes of speed, gaps in the sound, sound that begins late or ends early, HLS and damaged films. Not tried: hours of playing, and a stream from a real server.
 

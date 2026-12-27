@@ -1218,6 +1218,10 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.39.3 | 很多含 `vflip`、`vectorscope`、小画面 `gblur`、色度减半奇数尺寸的 `vstack`/`hstack`/`xstack`/`framepack=lines`/`colormatrix`/`tinterlace`/`kerndeint`/`waveform`、奇数 `x` 的 `crop=exact=1`、`ya8`/`ya16` 上的 `alphaextract`/`extractplanes`，或 `crop` 后浮点 `lut3d`/`haldclut` 的滤镜图，以前会崩溃、画错或被拒绝 | 能画对的都会自动加辅助滤镜绕开；无法绕开的（如奇数色度减半尺寸下多分量的 `waveform` `lowpass` `parade`、不足 4 色度行的 `kerndeint`、带 `hsub`/`vsub` 且奇数 `x` 的 `crop=exact=1`，或缺少所需辅助滤镜含 `null`/`copy` 时）会拒绝并写明怎么改；在 `nv12`/`yuv420p10` `crop=exact=1` 图上用命令把 `x` 改成奇数或变化表达式，或在因奇数 `x` 展开后的图上发含 `hsub`/`vsub` 的命令，会返回 `Other(COMMAND_VALUE)` | 不用改，除非程序原先依赖这些图报错、在 `nv12`/`yuv420p10` `crop=exact=1` 里对奇数 `x` 用了 `hsub`/`vsub`，或向其发过奇数 `x` 或 `hsub`/`vsub` 命令 |
+| 0.39.3 | `FrameReader` 跳到 Matroska、WebM 的 Opus 或 FFmpeg 8.1 及以上音轨中间时，会把编码器开头的填充采样再扣一次，导致首帧变短（Opus 从 960 变成 648 采样）且晚约 7 毫秒 | `FrameReader` 只对音轨真正的首包扣编码延迟（`take_delay` / `inspect_delay`），在 FFmpeg 5.1 至 9.1 上与顺读一致 | 原有程序不用改 |
+| 0.39.3 | `Reader::seek_keyframe_after` 有时会越过下一个关键帧，或者明明还有却回答 `false`。在 MP4 和 MOV 里，画面存放的顺序和显示的顺序不同（有 B 帧），或解码到显示的间隔在片子中途变了，就会这样。分段的 MP4、MPEG-TS、MPEG-PS、ASF、NUT，以及索引没有列全关键帧的 Matroska，不管什么画面都会；文件里写了各段位置（`sidx`）的 MP4 几乎次次如此。拿一个关键帧自己的时间去找，不管什么容器都可能找到下一个，因为这个时间取整到了微秒。用编辑列表拼成的 MP4 或 MOV，还可能停在一个从不显示的关键帧上，或跳过交界处看得见的关键帧 | 去的就是这个时间或以后显示的第一个关键帧，真的没有了才回答 `false` | 不用改 |
+| 0.39.3 | 在 MPEG-PS、MPEG-TS 和一些旧 AVI 里跳转后，声音完好也可能在第一次读取时报解码错误 | `Reader` 和 `FrameReader` 从下一整帧 MP2 或 AC-3 接着读。开头只有半帧的 VOB 也能读 | 原有程序不用改。`PacketReader` 仍原样给出数据包 |
 | 0.39.2 | 用 `Feed` 拼接录像时，跳过迟到的画面可能把下一段也跳过去 | 如果一帧比上一帧的结束时间早了超过一秒，读取器会清除 `Reader::set_video_skip_before` 设的门槛 | 不用改 |
 | 0.39.1 | 写 WMV、WMA 或 ASF 时，`audio_preload` 大于零可能让程序直接退出 | `Writer`、`Remuxer` 和 `Transcoder` 在打开文件前就报 `BadOption`。`Writer` 还会检查 `tee` 和 `segment` 写出的 ASF | 去掉 `audio_preload` 或设为 `0` |
 | 0.39.0 | 要读到下一段声音，读取器得先解码路上的每张画面 | `Reader::read_sound` 把这些画面存成压缩包，等程序再要画面时解码 | 不用改。画面和声音共用一个读取器时，画面排满了可以用这个新接口接着读声音 |

@@ -1266,3 +1266,149 @@ static void test_undated_audio(void) {
     EQ(remove(path), 0);
 }
 #endif
+
+// Builds a synthetic mono 32 kHz bit-reservoir WMAv2 ASF (`flags2 & 0x0002`, 64-byte silent packets)
+// where packet `k` carries 4 x 2048-sample frames (256 ms) starting at `pts_ms[k]`.
+static void make_wma_reservoir_asf(const char *path, const int64_t *pts_ms, int count) {
+    AVFormatContext *oc = NULL;
+    CHECK(avformat_alloc_output_context2(&oc, NULL, "asf", path) >= 0);
+    AVStream *st = avformat_new_stream(oc, NULL);
+    CHECK(st != NULL);
+    st->time_base = (AVRational){1, 1000};
+    st->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+    st->codecpar->codec_id = AV_CODEC_ID_WMAV2;
+    st->codecpar->sample_rate = 32000;
+    av_channel_layout_default(&st->codecpar->ch_layout, 1);
+    st->codecpar->bit_rate = 32000;
+    st->codecpar->block_align = 64;
+    st->codecpar->extradata = av_mallocz(10 + AV_INPUT_BUFFER_PADDING_SIZE);
+    CHECK(st->codecpar->extradata != NULL);
+    st->codecpar->extradata_size = 10;
+    st->codecpar->extradata[4] = 2; // flags2 = 0x0002 (use_bit_reservoir)
+    CHECK(avio_open(&oc->pb, path, AVIO_FLAG_WRITE) >= 0);
+    CHECK(avformat_write_header(oc, NULL) >= 0);
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL);
+    for (int k = 0; k < count; k++) {
+        EQ(av_new_packet(pkt, 64), 0);
+        memset(pkt->data, 0, 64);
+        pkt->data[0] = (uint8_t)(((k & 0xf) << 4) | 4);
+        pkt->stream_index = st->index;
+        pkt->pts = pkt->dts = av_rescale_q(pts_ms[k], (AVRational){1, 1000}, st->time_base);
+        pkt->duration = av_rescale_q(256, (AVRational){1, 1000}, st->time_base);
+        pkt->flags = AV_PKT_FLAG_KEY;
+        CHECK(av_interleaved_write_frame(oc, pkt) >= 0);
+        av_packet_unref(pkt);
+    }
+    av_packet_free(&pkt);
+    CHECK(av_write_trailer(oc) >= 0);
+    avio_closep(&oc->pb);
+    avformat_free_context(oc);
+}
+
+static void test_wma_reservoir_pts(void) {
+    if (av_guess_format("asf", NULL, NULL) == NULL || avcodec_find_decoder(AV_CODEC_ID_WMAV2) == NULL) {
+        printf("skipped: WMA reservoir pts, not in this build\n");
+        return;
+    }
+    char path[512], gap_path[512], one_path[512];
+    const int64_t cont[8] = {0, 256, 512, 768, 1024, 1280, 1536, 1792};
+    const int64_t gapped[4] = {0, 2256, 2512, 2768};
+    const int64_t single[1] = {0};
+    make_wma_reservoir_asf(at(path, "wma_res.asf"), cont, 8);
+    make_wma_reservoir_asf(at(gap_path, "wma_res_gap.asf"), gapped, 4);
+    make_wma_reservoir_asf(at(one_path, "wma_res_one.asf"), single, 1);
+
+    // 1. FrameReader linear open: f0 (2048 samples = 64 ms) is back-dated from f1 (256 ms) to 192 ms,
+    //    eliminating the 64 ms gap that wmadec's fixed +2-block offset produces at 128 ms.
+    int64_t h = pion_ffmpeg_inspect_open(path, (int64_t)strlen(path), NULL, 0, 1, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, 1);
+    CHECK(h > 0);
+    int64_t info[11] = {0};
+    char names[5 * PION_FFMPEG_NAME_CAP] = {0};
+    EQ(pion_ffmpeg_inspect_next_frame(h, info, names), 1);
+    int64_t p0 = info[2], n0 = info[7], sr = info[5];
+    EQ(pion_ffmpeg_inspect_next_frame(h, info, names), 1);
+    int64_t p1 = info[2];
+    EQ(pion_ffmpeg_inspect_close(h), 0);
+    EQ(sr, 32000);
+    CHECK(n0 > 0);
+    int64_t dur0 = av_rescale_q(n0, (AVRational){1, (int)sr}, AV_TIME_BASE_Q);
+    CHECK(llabs((p0 + dur0) - p1) <= 2000);
+
+    // 2. FrameReader short range ending inside f0 [0, 220 ms]: past_sent feeds packet 1 past end_us to
+    //    anchor f0 at 192 ms (< 220 ms) while filtering out f1 (256 ms >= 220 ms).
+    h = pion_ffmpeg_inspect_open(path, (int64_t)strlen(path), NULL, 0, 1, 0, 0, 220000, 1);
+    CHECK(h > 0);
+    EQ(pion_ffmpeg_inspect_next_frame(h, info, names), 1);
+    CHECK(llabs(info[2] - p0) <= 2000);
+    EQ(pion_ffmpeg_inspect_next_frame(h, info, names), 0);
+    EQ(pion_ffmpeg_inspect_close(h), 0);
+
+    // 3. Reader linear open and mid-stream seek: first two decoded frames remain contiguous (gap <= 2 ms).
+    int64_t r = reader(path, 0, 1);
+    CHECK(r > 0);
+    int64_t rinfo[16], n;
+    uint8_t *out = NULL;
+    int64_t rp0 = -1, rdur0 = 0, rp1 = -1;
+    while ((n = pion_ffmpeg_reader_next(r, &out, rinfo)) > 0) {
+        if (rinfo[0] == PION_FFMPEG_KIND_AUDIO) {
+            if (rp0 < 0) {
+                rp0 = rinfo[1];
+                rdur0 = rinfo[2];
+            } else {
+                rp1 = rinfo[1];
+                pion_ffmpeg_free(out);
+                break;
+            }
+        }
+        pion_ffmpeg_free(out);
+    }
+    CHECK(rp0 >= 0 && rp1 > rp0);
+    CHECK(llabs((rp0 + rdur0) - rp1) <= 2000);
+    CHECK(llabs(rp0 - p0) <= 2000);
+
+    EQ(pion_ffmpeg_reader_seek(r, 700000), 0);
+    rp0 = -1;
+    rdur0 = 0;
+    rp1 = -1;
+    while ((n = pion_ffmpeg_reader_next(r, &out, rinfo)) > 0) {
+        if (rinfo[0] == PION_FFMPEG_KIND_AUDIO) {
+            if (rp0 < 0) {
+                rp0 = rinfo[1];
+                rdur0 = rinfo[2];
+            } else {
+                rp1 = rinfo[1];
+                pion_ffmpeg_free(out);
+                break;
+            }
+        }
+        pion_ffmpeg_free(out);
+    }
+    CHECK(rp0 >= 0 && rp1 > rp0);
+    CHECK(llabs((rp0 + rdur0) - rp1) <= 2000);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+
+    // 4. Real 2 s silence gap between packet 0 and packet 1 must NOT be collapsed into packet 1.
+    h = pion_ffmpeg_inspect_open(gap_path, (int64_t)strlen(gap_path), NULL, 0, 1, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, 1);
+    CHECK(h > 0);
+    EQ(pion_ffmpeg_inspect_next_frame(h, info, names), 1);
+    int64_t gp0 = info[2];
+    EQ(pion_ffmpeg_inspect_next_frame(h, info, names), 1);
+    int64_t gp1 = info[2];
+    EQ(pion_ffmpeg_inspect_close(h), 0);
+    CHECK(gp0 < 500000);
+    CHECK(gp1 > 2000000);
+
+    // 5. Single-packet EOF: f0 flushes cleanly at its original timestamp without hanging or dropping.
+    h = pion_ffmpeg_inspect_open(one_path, (int64_t)strlen(one_path), NULL, 0, 1, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, 1);
+    CHECK(h > 0);
+    EQ(pion_ffmpeg_inspect_next_frame(h, info, names), 1);
+    CHECK(info[2] >= 0 && info[2] < 500000);
+    while (pion_ffmpeg_inspect_next_frame(h, info, names) == 1) {
+    }
+    EQ(pion_ffmpeg_inspect_close(h), 0);
+
+    EQ(remove(one_path), 0);
+    EQ(remove(gap_path), 0);
+    EQ(remove(path), 0);
+}

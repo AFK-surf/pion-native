@@ -353,8 +353,25 @@ static AWAY int mutex_looks(void *m, int64_t *v) {
   looked_on(from);
   return 0;
 }
+/* Whether a task has ever had to wait for a `Mutex`: until then whoever lets go of one has nobody to look for, and pays for one plain look.
+ * The first one that waits says so, and has the system stop all other threads for a moment. So whoever let go of its lock before that and saw
+ * nothing has let go for all to see, and the try in the line gets it; everybody else sees that there is something to look for. 1: that is not
+ * over yet, so others do it too. Where the system cannot do that it is 2 from the beginning on (`HALTS`). */
+#ifdef __APPLE__
+static _Atomic int32_t g_lock_waits = 2;
+#else
+static _Atomic int32_t g_lock_waits;
+static __attribute__((constructor)) void lock_waits_ask(void) { if (!HALTS) atomic_store(&g_lock_waits, 2); } /* behind `own_ask` */
+#endif
+static void lock_waits(void) {
+  if (atomic_load_explicit(&g_lock_waits, memory_order_acquire) == 2) return;
+  atomic_store(&g_lock_waits, 1);
+  if (!all_halt()) say_last("aio: membarrier failed\n");
+  atomic_store_explicit(&g_lock_waits, 2, memory_order_release);
+}
 static AWAY void mutex_wait(void *m, fiber *f, int64_t *v) {
   shard *h = shard_of(m);
+  lock_waits();
   for (;;) {
     if (f->as && mutex_looks(m, v)) return;
     gap(0);
@@ -406,6 +423,7 @@ int64_t __wrap_pion_mutex_lock(void *m) {
  * If this add of zero came first, the next one to join sees the unlock when it tries again. With
  * a load here, both that and the try could see the old values and the task would sleep for ever. */
 QUICK void mutex_left(void *m) {
+  if (!atomic_load_explicit(&g_lock_waits, memory_order_relaxed)) return;
   shard *h = shard_of(m);
   if (atomic_fetch_add_explicit(&h->waiting, 0, memory_order_acq_rel)) wake_first(h, m);
 }

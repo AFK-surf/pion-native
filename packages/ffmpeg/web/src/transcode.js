@@ -1576,7 +1576,8 @@ export function openAudioPipe(job, { mix, ownSoundJob = null, soundEncoderInfo, 
         // Where the video has no sound of its own, this keeps in step with the pictures, for the order in the file.
         const targetUs = untilUs !== null ? untilUs : wrap(() => job.positionUs()) + 1e6;
         if (ownSoundJob !== null) {
-          const targetSamples = Math.min(mix.total, Math.round((targetUs * SOUND_RATE) / 1e6));
+          // Read the cleaned WAV a second at a time even when the target jumps to the end.
+          const targetSamples = Math.min(mix.total, mix.made + SOUND_RATE, Math.round((targetUs * SOUND_RATE) / 1e6));
           while (!mix.ended && mix.came < targetSamples) mix.take(wrap(() => pullOwnSound(ownSoundJob)));
         } else {
           for (let own = null; !mix.ended && (own = wrap(() => job.pullSound())) !== null; ) mix.take(own);
@@ -2031,7 +2032,9 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
       const { bytes, number, key } = packets.shift();
       job.writePacket(bytes, number, key);
     }
-    if (audioPipe !== null) await audioPipe.drain();
+    // The browser may keep the last pictures until flush, which itself waits for the mix.
+    // Once it has every picture, let the mix finish even if positionUs() is still behind.
+    if (audioPipe !== null) await audioPipe.drain(undefined, ended && enc !== null ? total : null);
     // Where FFmpeg encodes, that goes on within `join`.
     if (sides !== null && encoder === null) while (job.waits && sides.join());
     while (!ended && enc.encodeQueueSize < STALL_QUEUE) {

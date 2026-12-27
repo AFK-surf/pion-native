@@ -2981,6 +2981,60 @@ test('StallWatch lets an encoder look ahead, and still finds one that has stoppe
   assert.equal(last.tick(0, 30_000), true);
 });
 
+test('a video encoder that saves all its pictures for flush cannot hold up denoised sound', async () => {
+  const { VideoEncoder, VideoFrame } = globalThis;
+  const size = { width: 16, height: 16, fpsNum: 1, fpsDen: 1 };
+  const planes = [{ offset: 0, stride: 16 }, { offset: 256, stride: 8 }, { offset: 320, stride: 8 }];
+  const seconds = 12;
+  const stream = { ...size, primaries: 1, matrix: 1 };
+  const source = { stream, info: { video: 0, audio: 1, missing: null, streams: [stream, {}] }, denoisedBlob: {}, decoder: null, sound: true };
+  let given = 0, written = 0, read = 0, mixed = 0, rounds = 0;
+  const job = {
+    step: () => STEP.DONE,
+    pull: () => given < seconds ? { number: given++, planes, matrix: 1 } : false,
+    writePacket: () => written++,
+    positionUs: () => written * S,
+    pushSound: (piece) => { mixed += piece[0].length; },
+    finish() {},
+    close() {},
+  };
+  const wav = {
+    pullSound() {
+      if (read === seconds * 48000) return false;
+      read += 4800;
+      assert.ok(read - mixed <= 48000, 'kept more than a second of unmixed speech');
+      return [new Float32Array(4800), new Float32Array(4800)];
+    },
+    close() {},
+  };
+  const ff = { heap: new Uint8Array(384), memoryBytes: 384, openJob: (file) => file === source.denoisedBlob ? wav : job };
+  const output = { settle() { assert.ok(++rounds < 50, 'waiting for sound before flushing the pictures'); } };
+  globalThis.VideoFrame = class {
+    constructor(data, init) { this.timestamp = init.timestamp; }
+    close() {}
+  };
+  globalThis.VideoEncoder = class {
+    encodeQueueSize = 0;
+    held = [];
+    constructor({ output }) { this.output = output; }
+    configure() {}
+    encode({ timestamp }) { this.held.push(timestamp); }
+    async flush() {
+      for (const timestamp of this.held) this.output({ timestamp, byteLength: 1, copyTo() {} });
+    }
+    close() {}
+  };
+  try {
+    const edit = complete({ denoise: true }, seconds * S);
+    await transcode(ff, { inputs: [source], ofPart: () => 0, joined: false, stream, output, edit, size, encoder: {} });
+    assert.equal(written, seconds);
+    assert.equal(mixed, seconds * 48000);
+  } finally {
+    globalThis.VideoEncoder = VideoEncoder;
+    globalThis.VideoFrame = VideoFrame;
+  }
+});
+
 test('transcode switches encoder on stall and remembers working config across exports', async () => {
   const prevVE = globalThis.VideoEncoder;
   const prevVF = globalThis.VideoFrame;

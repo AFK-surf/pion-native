@@ -35,6 +35,7 @@ typedef SOCKET fd_t;
 #define BAD_FD INVALID_SOCKET
 #define SYS_REFUSED WSAECONNREFUSED
 #define SYS_AGAIN WSAEWOULDBLOCK
+#define SYS_INTR WSAEINTR
 #define close_sock closesocket
 #else
 #include <fcntl.h>
@@ -47,6 +48,7 @@ typedef int fd_t;
 #define BAD_FD (-1)
 #define SYS_REFUSED ECONNREFUSED
 #define SYS_AGAIN EAGAIN
+#define SYS_INTR EINTR
 #define close_sock close
 #endif
 
@@ -79,6 +81,7 @@ extern void pion_tcpio_test_cut_channel(int64_t poller);
 extern int32_t pion_tcpio_test_last_ports(void);
 #endif
 extern void pion_tcpio_test_set_fault(int32_t site, int32_t error, int32_t skip);
+extern void pion_tcpio_test_set_visitor(void (*fn)(int32_t site));
 enum { FAIL_NOTHING, FAIL_NET, FAIL_LOCK, FAIL_CLOCK, FAIL_CONNECT, FAIL_FINISH, FAIL_WAIT }; // (pion_tcpio_fault_t)
 
 static int g_checks = 0;
@@ -663,6 +666,96 @@ static void test_dial_first_wins(void) {
     close_sock(la);
     close_sock(lb);
     pion_tcpio_test_set_resolver(NULL);
+}
+
+// Lets in whoever still tries to connect, which nobody does for long on Windows.
+static void open_up(hole_t *h) {
+    close_sock(h->fill[--h->filled]); // (the one that never got in)
+    for (int i = 0; i < h->filled; i++) {
+        close_sock(accept_one(h->listener));
+    }
+}
+
+// These belong to the thread of the dial while it runs.
+static int g_hold_at = FAIL_NOTHING; // where it is held up, once, for longer than the delay between two attempts
+static hole_t *g_hole = NULL;        // opens up once the second attempt began, and holds it up until both connected
+static fd_t g_first;                 // the listeners
+static fd_t g_second;
+static int g_interrupts = 0;         // so many of its waits are interrupted
+static int g_attempts = 0;
+static int64_t g_attempt_ns[2];      // when each began
+
+static void hold_dial_up(int32_t site) {
+    if (site < FAIL_CONNECT) {
+        return; // (not only that thread comes there)
+    }
+    if (site == g_hold_at) {
+        g_hold_at = FAIL_NOTHING;
+        sleep_ms(PION_TCP_STAGGER_MS + 10);
+        CHECK(site != FAIL_WAIT || can_accept(g_first, 10000), "the first attempt never connects");
+    }
+    if (site == FAIL_CONNECT) {
+        g_attempt_ns[g_attempts++] = now_ns();
+    }
+    if (site == FAIL_WAIT) {
+        if (g_hole != NULL && g_attempts == 2) {
+            open_up(g_hole);
+            g_hole = NULL;
+            CHECK(can_accept(g_first, 10000) && can_accept(g_second, 10000), "both connect");
+        }
+        pion_tcpio_test_set_fault(g_interrupts-- > 0 ? FAIL_WAIT : FAIL_NOTHING, SYS_INTR, 0);
+    }
+}
+
+// The machine has too much to do and holds the thread up, so that the clock says other things than the attempts.
+static void test_dial_held_up(void) {
+    int before = open_fds();
+    uint8_t rec[2 * PION_TCP_ADDR_SIZE];
+    hole_t h;
+    dig(&h);
+    int32_t a = 0;
+    int32_t b = 0;
+    fd_t la = server(4, 8, &a);
+    fd_t lb = server(4, 8, &b);
+    pion_tcpio_test_set_visitor(hold_dial_up);
+
+    // Before the first attempt begins: this one, which gets no answer, still has its whole delay. Then until both connected.
+    answer_ports(h.port, b);
+    g_hold_at = FAIL_CONNECT;
+#if !defined(_WIN32)
+    g_hole = &h;
+#endif
+    g_first = h.listener;
+    g_second = lb;
+    int32_t wins = g_hole != NULL ? h.port : b;
+    int64_t s = finish_dial(dial("two.example", 1, 15000, 0));
+    await_threads_gone();
+    int64_t delay = g_attempt_ns[1] - g_attempt_ns[0];
+    CHECK(s > 0 && g_attempts == 2, "%lld after %d attempts", (long long)s, g_attempts);
+    CHECK(delay >= PION_TCP_STAGGER_MS * 1000000LL, "the second began %lld ns after the first", (long long)delay);
+    CHECK(pion_tcpio_addrs(s, rec) == 0 && rec_i32(rec + PION_TCP_ADDR_SIZE + 4) == wins, "the first to connect wins");
+    close_sock(accept_one(lb));
+    CHECK(pion_tcpio_close(s) == 0, "close");
+
+    // While it waits, until the first attempt connected and the second is due: the first is asked before, until it answers.
+    answer_ports(a, b);
+    g_hold_at = FAIL_WAIT;
+    g_first = la;
+    g_interrupts = 2;
+    g_attempts = 0;
+    s = finish_dial(dial("two.example", 1, 15000, 0));
+    await_threads_gone();
+    CHECK(s > 0 && g_attempts == 1, "%lld after %d attempts", (long long)s, g_attempts);
+    close_sock(accept_one(la));
+    CHECK(pion_tcpio_close(s) == 0, "close");
+
+    pion_tcpio_test_set_visitor(NULL);
+    pion_tcpio_test_set_resolver(NULL);
+    close_sock(la);
+    close_sock(lb);
+    fill_in(&h);
+    await_jobs_gone();
+    CHECK(open_fds() == before, "%d descriptors, %d before", open_fds(), before);
 }
 
 static void test_dial_refused(void) {
@@ -2486,6 +2579,7 @@ int main(int argc, char **argv) {
         {"strerror", test_strerror},
         {"dial_blackhole_then_good", test_dial_blackhole_then_good},
         {"dial_first_wins", test_dial_first_wins},
+        {"dial_held_up", test_dial_held_up},
         {"dial_refused", test_dial_refused},
         {"dial_timeout", test_dial_timeout},
         {"blocked_resolver", test_blocked_resolver},

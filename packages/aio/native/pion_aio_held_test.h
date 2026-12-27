@@ -124,7 +124,7 @@ static void test_held_late(int32_t cores) {
 /* ---- A crowd: each waits in C until all of them have begun ---- */
 /* So a thread has to come for each, one after the other. Looked for as seldom as one alone is, that would take 40 ms each. */
 enum { HELD_CROWD = 60 };
-#define CROWD_LATE 1000000 /* us */
+#define CROWD_LATE 2000000 /* us; where these looks never come sooner no round took less than 2.4 s, and on a busy machine many take more than one */
 static void waits_for_crowd(fjob *j) {
   (void)j;
   atomic_fetch_add(&g_alone.begun, 1);
@@ -1265,6 +1265,687 @@ static void test_held_checked(void) {
   pion_aio_group_exit();
   IS(pion_aio_shutdown(io), 0);
 }
+
+/* ---- Linux io_uring takeover tests ---- */
+int64_t pion_aio_test_direct_aio(void);
+int32_t pion_aio_test_has_iowq(void);
+void pion_aio_test_no_ring_relief(int32_t yes);
+void pion_aio_test_rings_back(void);
+
+static void direct_io_worker(fjob *j) {
+  int64_t f = j->a;
+  char *w = aligned(4096), *r = aligned(4096);
+  for (int i = 0; i < 4096; i++) w[i] = (char)(i * 13 + 7);
+  for (int round = 0; round < 8; round++) {
+    w[0] = (char)round;
+    int32_t e = pion_aio_write_at(j->io, f, 0, w, 4096);
+    if (e == -EINVAL) break; /* disk sector > 4096 */
+    IS(e, 0);
+    memset(r, 0, 4096);
+    IS(pion_aio_read_at(j->io, f, 0, r, 4096), 4096);
+    CHECK(!memcmp(w, r, 4096));
+    j->got++;
+  }
+  aligned_free(w);
+  aligned_free(r);
+  atomic_store(&g_alone.set, 1);
+}
+static void test_held_direct_io(void) {
+  int64_t io = held_open(1);
+  int64_t f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 1, 3);
+  if (f < 0) { IS(pion_aio_shutdown(io), 0); return; } /* file system lacks O_DIRECT */
+  int64_t took0 = pion_aio_test_took(0);
+  fjob spin = {.f = keeps_round, .io = io}, work = {.f = direct_io_worker, .io = io, .a = f};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&spin);
+  fgo(&work);
+  pion_aio_group_exit();
+  CHECK(pion_aio_test_took(0) > took0);
+  pion_aio_close(io, f);
+  IS(pion_aio_shutdown(io), 0);
+}
+static void spins_for_sentinel(fjob *j) {
+  (void)j;
+  until_alone();
+  atomic_store(&g_alone.begun, 1);
+  UNTIL(atomic_load(&g_alone.set));
+}
+/* Runtime check that at most 1 task reports `running` while a thread is held (the exact `nth == NUMBERS` vs `nth == 0`
+ * distinction for newly-moved tasks is covered exhaustively by `pion_aio_tasks_model.py` and `tools/test_aio_tasks.py`). */
+static void test_held_tasks_sentinel(void) {
+  int64_t io = held_open(1);
+  fjob spin = {.f = spins_for_sentinel, .io = io}, naps[4];
+  atomic_store(&g_alone.begun, 0);
+  atomic_store(&g_alone.set, 0);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&spin);
+  for (int i = 0; i < 4; i++) { naps[i] = (fjob){.f = pion_pkg_test_fn_naps, .io = io}; fgo(&naps[i]); }
+  UNTIL(atomic_load(&g_alone.begun));
+  usleep(10000);
+  char *text = told();
+  int running = 0;
+  for (const char *p = text; (p = strstr(p, "  running\n")); p += 10) {
+    const char *q = p;
+    while (q > text && q[-1] >= '0' && q[-1] <= '9') q--;
+    running += atoi(q);
+  }
+  if (running > 1) is_text(text, "at most 1 running", __LINE__);
+  free(text);
+  atomic_store(&g_alone.set, 1);
+  for (int i = 0; i < 4; i++) pion_aio_task_cancel(naps[i].id);
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(io), 0);
+}
+
+/* Run `body(io, arg)` inside a hired worker thread of an explicit `Backend::Fibers` `Io` using io_uring (since `Auto` uses epoll).
+ * Tasks that land on the opener stay pinned there with normal `pion_aio_sleep` (never blocking the opener's loop) so the opener stays
+ * responsive if any task is shared onto it, while `body` runs on a hired thread whose `io_uring` supports takeover. */
+typedef struct {
+  int64_t io, opener;
+  void (*body)(int64_t io, void *arg);
+  void *arg;
+  _Atomic int ran, done;
+} hired_ring_ctx;
+static _Atomic int64_t g_hired_opener;
+static void hired_ring_entry(fjob *j) {
+  hired_ring_ctx *ctx = (hired_ring_ctx *)(uintptr_t)j->a;
+  if (this_thread() == ctx->opener) {
+    pion_aio_stay(1);
+    while (!atomic_load(&ctx->done)) IS(pion_aio_sleep(ctx->io, 2), 0);
+    pion_aio_stay(-1);
+    return;
+  }
+  if (!atomic_exchange(&ctx->ran, 1)) {
+    ctx->body(ctx->io, ctx->arg);
+    atomic_store(&ctx->done, 1);
+  }
+}
+static void run_on_hired_io(int64_t io, void (*body)(int64_t io, void *arg), void *arg) {
+  int64_t opener = this_thread();
+  atomic_store(&g_hired_opener, opener);
+  hired_ring_ctx ctx = {.io = io, .opener = opener, .body = body, .arg = arg};
+  fjob j[16];
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 16; i++) { j[i] = (fjob){.f = hired_ring_entry, .io = io, .a = (int64_t)(uintptr_t)&ctx}; fgo(&j[i]); }
+  pion_aio_group_exit();
+  atomic_store(&g_hired_opener, 0);
+  IS(atomic_load(&ctx.done), 1);
+}
+static void run_on_hired_ring(int32_t hired_cores, void (*body)(int64_t io, void *arg), void *arg) {
+  int64_t io = (pion_aio_open)(PION_AIO_FIBERS, 1000, hired_cores + 1);
+  CHECK(io > 0);
+  char why[100] = {0};
+  pion_aio_reason(io, why, sizeof why);
+  IS(why[0], 0);
+  run_on_hired_io(io, body, arg);
+  IS(pion_aio_shutdown(io), 0);
+}
+
+/* Echo peer + workers that keep transferring until BOTH >= 128 KiB transferred AND so many takeovers happened that rings lost before are in use again:
+ * what one of them still has to do for a task would take the data of the next one. */
+enum { RING_DATA_BYTES = 128 << 10, RING_DATA_TAKEN = 100 };
+static _Atomic int64_t g_ring_data_took0;
+static void *ring_echo_peer(void *p) {
+  int fd = *(int *)p;
+  uint8_t buf[2048];
+  for (;;) {
+    int n = get(fd, (char *)buf, sizeof buf);
+    if (n <= 0) break;
+    if (put(fd, (char *)buf, (size_t)n) != n) break;
+  }
+  return NULL;
+}
+static void ring_io_task(fjob *j) {
+  uint8_t wbuf[2048], rbuf[2048];
+  int total = 0;
+  int64_t took0 = atomic_load(&g_ring_data_took0);
+  while (total < RING_DATA_BYTES || pion_aio_test_took(0) < took0 + RING_DATA_TAKEN) {
+    int n = (int)sizeof wbuf;
+    for (int i = 0; i < n; i++) wbuf[i] = (uint8_t)(j->nth * 37 + (total + i) * 13 + 7);
+    IS(pion_aio_send(j->io, j->a, wbuf, n, 20000), 0);
+    int got = 0;
+    while (got < n) {
+      int32_t r = pion_aio_recv(j->io, j->a, rbuf + got, n - got, 20000);
+      CHECK(r > 0);
+      got += r;
+    }
+    CHECK(!memcmp(wbuf, rbuf, (size_t)n));
+    total += n;
+  }
+  if (atomic_fetch_add(&g_alone.begun, 1) + 1 == 4) atomic_store(&g_alone.set, 1);
+}
+static void ring_data_spin(fjob *j) {
+  while (!atomic_load(&g_alone.set)) {
+    if (this_thread() != atomic_load(&g_hired_opener)) works(2000);
+    IS(pion_aio_sleep(j->io, 0), 0);
+  }
+}
+static void ring_data_body(int64_t io, void *arg) {
+  (void)arg;
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c[4];
+  int raw[4];
+  pthread_t th[4];
+  fjob ioj[4], sp[2];
+  for (int i = 0; i < 4; i++) {
+    c[i] = pair(io, l, &raw[i]);
+    CHECK(!pthread_create(&th[i], NULL, ring_echo_peer, &raw[i]));
+  }
+  int64_t took0 = pion_aio_test_took(0);
+  atomic_store(&g_ring_data_took0, took0);
+  atomic_store(&g_alone.begun, 0);
+  atomic_store(&g_alone.set, 0);
+  pion_aio_test_takes(2);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 4; i++) { ioj[i] = (fjob){.f = ring_io_task, .io = io, .a = c[i], .nth = i}; fgo(&ioj[i]); }
+  for (int i = 0; i < 2; i++) { sp[i] = (fjob){.f = ring_data_spin, .io = io}; fgo(&sp[i]); }
+  pion_aio_group_exit();
+  pion_aio_test_takes(1);
+  for (int i = 0; i < 4; i++) {
+    pion_aio_close(io, c[i]);
+    shutdown(raw[i], SHUT_RDWR);
+    CHECK(!pthread_join(th[i], NULL));
+    hang_up(raw[i]);
+  }
+  pion_aio_close(io, l);
+}
+static void test_held_ring_data(void) { run_on_hired_ring(2, ring_data_body, NULL); }
+
+static void waits_close_recv(fjob *j) {
+  char b;
+  j->got = pion_aio_recv(j->io, j->a, &b, 1, 10000);
+}
+static void holds_for_fin(fjob *j) {
+  IS(pion_aio_sleep(j->io, 10), 0);
+  if (this_thread() == atomic_load(&g_hired_opener)) { atomic_store(&g_alone.begun, -1); return; }
+  until_alone();
+  atomic_store(&g_alone.begun, 1);
+  UNTIL(atomic_load(&g_alone.set));
+}
+typedef struct { int64_t io, c; int raw; fjob *waiter; } close_fin_ctx;
+static void cancels_for_fin(fjob *j) {
+  close_fin_ctx *cf = (close_fin_ctx *)(uintptr_t)j->a;
+  while (!atomic_load(&g_alone.begun)) IS(pion_aio_sleep(cf->io, 1), 0);
+  if (atomic_load(&g_alone.begun) < 0) {
+    pion_aio_task_cancel(cf->waiter->id);
+    return;
+  }
+  /* Cancel waiter so its pin on `c` drops to 1 while Thread A still holds `old_ring` with the un-canceled RECV. */
+  pion_aio_task_cancel(cf->waiter->id);
+  while (atomic_load(&cf->waiter->got) != PION_AIO_E_CANCELED) IS(pion_aio_sleep(cf->io, 1), 0);
+  pion_aio_close(cf->io, cf->c); /* must send shutdown(SHUT_RDWR) because `c` had an op in `old_ring` */
+  struct pollfd pfd = {.fd = cf->raw, .events = POLLIN};
+  IS(poll(&pfd, 1, 2000), 1);
+  char b;
+  IS(recv(cf->raw, &b, 1, 0), 0);
+  atomic_store(&g_alone.set, 1);
+}
+static void ring_close_fin_body(int64_t io, void *arg) {
+  (void)arg;
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  for (;;) {
+    int raw;
+    int64_t c = pair(io, l, &raw);
+    fjob j[3];
+    close_fin_ctx cf = {.io = io, .c = c, .raw = raw, .waiter = &j[0]};
+    j[0] = (fjob){.f = waits_close_recv, .io = io, .a = c};
+    j[1] = (fjob){.f = holds_for_fin, .io = io};
+    j[2] = (fjob){.f = cancels_for_fin, .io = io, .a = (int64_t)(uintptr_t)&cf};
+    atomic_store(&g_alone.begun, 0);
+    atomic_store(&g_alone.set, 0);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 3; i++) fgo(&j[i]);
+    pion_aio_group_exit();
+    if (atomic_load(&g_alone.begun) > 0) {
+      IS(j[0].got, PION_AIO_E_CANCELED);
+      hang_up(raw);
+      break;
+    }
+    pion_aio_close(io, c);
+    hang_up(raw);
+  }
+  pion_aio_close(io, l);
+}
+static void test_held_ring_close_fin(void) { run_on_hired_ring(1, ring_close_fin_body, NULL); }
+
+/* Closing a connection that had NO op in an abandoned ring must NOT call shutdown() (a forked child still sends on it),
+ * and a child forked while another thread holds an abandoned `old_ring` must inherit 0 open io_uring fds. */
+#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
+static int open_uring_fds(void) {
+  int n = 0;
+  DIR *d = opendir("/proc/self/fd");
+  for (struct dirent *e; d && (e = readdir(d));) {
+    char path[300], to[64] = {0};
+    snprintf(path, sizeof path, "/proc/self/fd/%s", e->d_name);
+    if (readlink(path, to, sizeof to - 1) > 0 && strstr(to, "io_uring")) n++;
+  }
+  if (d) closedir(d);
+  return n;
+}
+static void shared_fork_close(fjob *j) {
+  while (!atomic_load(&g_alone.begun)) IS(pion_aio_sleep(j->io, 1), 0);
+  pid_t k = fork();
+  CHECK(k >= 0);
+  if (k == 0) _exit(open_uring_fds() == 0 ? 0 : 1);
+  int st = 0;
+  while (waitpid(k, &st, 0) < 0 && errno == EINTR) {}
+  CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  pion_aio_close(j->io, j->a);
+  atomic_store(&g_alone.set, 1);
+}
+static void shared_fork_body(int64_t io, void *arg) {
+  int64_t c = *(int64_t *)arg;
+  fjob cl = {.f = shared_fork_close, .io = io, .a = c};
+  atomic_store(&g_alone.begun, 0);
+  atomic_store(&g_alone.set, 0);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&cl);
+  /* This one computes, not a task of its own: the thread that opened the first group may take such a one, and nobody takes that thread over. */
+  until_alone();
+  atomic_store(&g_alone.begun, 1);
+  UNTIL(atomic_load(&g_alone.set));
+  pion_aio_group_exit();
+}
+static void test_held_ring_shared_fork(void) {
+  int64_t io = (pion_aio_open)(PION_AIO_FIBERS, 1000, 2);
+  CHECK(io > 0);
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  int raw;
+  int64_t c = pair(io, l, &raw);
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (child == 0) {
+    close(raw);
+    usleep(200000);
+    int32_t e = pion_aio_send(io, c, "hello", 5, 2000);
+    _exit(e == 0 ? 0 : 1);
+  }
+  run_on_hired_io(io, shared_fork_body, &c);
+  int st = 0;
+  while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
+  CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  char buf[16] = {0};
+  IS(get(raw, buf, 5), 5);
+  CHECK(!memcmp(buf, "hello", 5));
+  hang_up(raw);
+  pion_aio_close(io, l);
+  IS(pion_aio_shutdown(io), 0);
+}
+#endif
+
+static void overflow_recv(fjob *j) {
+  char b = 0;
+  int32_t n = pion_aio_recv(j->io, j->a, &b, 1, 10000);
+  j->got = n == 1 ? (unsigned char)b : n;
+}
+typedef struct { int64_t io; int *raw; fjob *j; int data, n; } overflow_ctx;
+static void overflow_driver(fjob *j) {
+  overflow_ctx *oc = (overflow_ctx *)(uintptr_t)j->a;
+  IS(pion_aio_sleep(oc->io, 15), 0);
+  /* Overflow CQ with 18 completions while canceling 6 ops via wake_fd (UD_BELL -> op_cancel -> fiber_sqe). */
+  for (int i = 0; i < oc->data; i++) { char ch = (char)('A' + i); CHECK(put(oc->raw[i], &ch, 1) == 1); }
+  for (int i = oc->data; i < oc->n; i++) pion_aio_task_cancel(oc->j[i].id);
+  are_through(oc->raw, oc->data);
+  pion_aio_test_takes(2);
+  works(60000);
+}
+static void ring_overflow_body(int64_t io, void *arg) {
+  (void)arg;
+  enum { N = 24, DATA = 18 };
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c[N];
+  int raw[N];
+  fjob j[N];
+  overflow_ctx oc = {.io = io, .raw = raw, .j = j, .data = DATA, .n = N};
+  fjob drv = {.f = overflow_driver, .io = io, .a = (int64_t)(uintptr_t)&oc};
+  for (int i = 0; i < N; i++) c[i] = pair(io, l, &raw[i]);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < N; i++) { j[i] = (fjob){.f = overflow_recv, .io = io, .a = c[i]}; fgo(&j[i]); }
+  fgo(&drv);
+  pion_aio_group_exit();
+  pion_aio_test_takes(1);
+  for (int i = 0; i < DATA; i++) IS(j[i].got, 'A' + i);
+  for (int i = DATA; i < N; i++) IS(j[i].got, PION_AIO_E_CANCELED);
+  for (int i = 0; i < N; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
+  pion_aio_close(io, l);
+}
+static void test_held_ring_overflow(void) {
+  pion_aio_test_small_ring(8);
+  run_on_hired_ring(1, ring_overflow_body, NULL);
+  pion_aio_test_small_ring(0);
+}
+
+/* Many tasks wait for 1 byte each; all arrive together, then the first woken task spins to trigger takeover while the
+ * remaining CQEs still sit in `old_ring`. `ring_drain_taken` must deliver every pending CQE without losing any byte. */
+typedef struct {
+  int64_t io;
+  int n;
+  int64_t *conn;
+  int *raw, *got;
+  _Atomic int first, waits, hold;
+} pending_cqe_ctx;
+static void pending_cqe_wait(fjob *j) {
+  pending_cqe_ctx *pc = (pending_cqe_ctx *)(uintptr_t)j->a;
+  int i = j->nth;
+  char b = 0;
+  atomic_fetch_add(&pc->waits, 1);
+  int32_t r = pion_aio_recv(pc->io, pc->conn[i], &b, 1, 5000);
+  pc->got[i] = r == 1 ? (unsigned char)b : r;
+  if (this_thread() != atomic_load(&g_hired_opener) && !atomic_fetch_add(&pc->first, 1)) works(60000);
+}
+static void pending_cqe_hold(fjob *j) {
+  pending_cqe_ctx *pc = (pending_cqe_ctx *)(uintptr_t)j->a;
+  while (atomic_load(&pc->waits) < pc->n) IS(pion_aio_sleep(pc->io, 1), 0);
+  IS(pion_aio_sleep(pc->io, 3), 0);
+  atomic_store(&pc->hold, 1);
+  UNTIL(atomic_load(&pc->hold) != 1);
+}
+static void *pending_cqe_sender(void *p) {
+  pending_cqe_ctx *pc = p;
+  UNTIL(atomic_load(&pc->hold) == 1);
+  for (int i = 0; i < pc->n; i++) {
+    char ch = (char)(i % 100 + 20);
+    CHECK(put(pc->raw[i], &ch, 1) == 1);
+  }
+  atomic_store(&pc->hold, 0);
+  return NULL;
+}
+static void ring_pending_cqes_body(int64_t io, void *arg) {
+  (void)arg;
+  int n = TIMES(200, 64);
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  int64_t *conn = calloc((size_t)n, sizeof *conn);
+  int *raw = calloc((size_t)n, sizeof *raw), *got = calloc((size_t)n, sizeof *got);
+  fjob *j = calloc((size_t)n, sizeof *j);
+  CHECK(conn && raw && got && j);
+  for (int i = 0; i < n; i++) {
+    int one = 1;
+    conn[i] = pair(io, l, &raw[i]);
+    setsockopt(raw[i], IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  }
+  for (int round = 0; round < TIMES(4, 2); round++) {
+    pending_cqe_ctx pc = {.io = io, .n = n, .conn = conn, .raw = raw, .got = got};
+    pthread_t th;
+    CHECK(!pthread_create(&th, NULL, pending_cqe_sender, &pc));
+    fjob hold = {.f = pending_cqe_hold, .io = io, .a = (int64_t)(uintptr_t)&pc};
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < n; i++) { j[i] = (fjob){.f = pending_cqe_wait, .io = io, .a = (int64_t)(uintptr_t)&pc, .nth = i}; fgo(&j[i]); }
+    fgo(&hold);
+    pion_aio_group_exit();
+    CHECK(!pthread_join(th, NULL));
+    for (int i = 0; i < n; i++) IS(got[i], i % 100 + 20);
+  }
+  for (int i = 0; i < n; i++) { pion_aio_close(io, conn[i]); hang_up(raw[i]); }
+  pion_aio_close(io, l);
+  free(conn); free(raw); free(got); free(j);
+}
+static void test_held_ring_pending_cqes(void) { run_on_hired_ring(1, ring_pending_cqes_body, NULL); }
+
+static void reuse_once(fjob *j) {
+  until_alone();
+  IS(pion_aio_sleep(j->io, 0), 0);
+}
+static void ring_reuse_body(int64_t io, void *arg) {
+  (void)arg;
+  int64_t before = pion_aio_test_took(0);
+  pion_aio_test_takes(2);
+  IS(pion_aio_group_enter(io), 0); /* with a group open it goes to no other thread by itself, so each time it is at a hired one */
+  for (int i = 0; i < 25; i++) {
+    until_alone();
+    IS(pion_aio_sleep(io, 0), 0);
+  }
+  pion_aio_group_exit();
+  pion_aio_test_takes(1);
+  CHECK(pion_aio_test_took(0) - before >= 25);
+  CHECK(pion_aio_test_rings_kept() <= 64);
+}
+static void test_held_ring_reuse(void) {
+  pion_aio_test_rings_back();
+  run_on_hired_ring(1, ring_reuse_body, NULL);
+  pion_aio_test_rings_back();
+  IS(pion_aio_test_rings_kept(), 0);
+}
+
+static void no_fd_spin(fjob *j) {
+  if (j->limit) works(80000);
+  else if (this_thread() != atomic_load(&g_hired_opener)) until_alone();
+}
+static void ring_no_fd_body(int64_t io, void *arg) {
+  (void)arg;
+  int64_t before = pion_aio_test_took(0);
+  pion_aio_test_no_ring_relief(1);
+  fjob j = {.f = no_fd_spin, .io = io, .limit = 1};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  IS(pion_aio_test_took(0), before);
+  pion_aio_test_no_ring_relief(0);
+  j.limit = 0;
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  CHECK(pion_aio_test_took(0) > before);
+}
+static void test_held_ring_no_fd(void) { run_on_hired_ring(1, ring_no_fd_body, NULL); }
+
+/* `Auto` + `PION_AIO_TASKS=fibers` always picks epoll on Linux so `strict` handoffs stay O(1). */
+static void test_held_auto_epoll(void) {
+  say_tasks("fibers");
+  int64_t io = (pion_aio_open)(PION_AIO_AUTO, 1000, 1);
+  say_tasks(NULL);
+  CHECK(io > 0);
+  IS(pion_aio_backend(io), PION_AIO_FIBERS);
+  char why[200] = {0};
+  pion_aio_reason(io, why, sizeof why);
+  CHECK(strstr(why, "io_uring cannot hand its ring over") != NULL);
+  int64_t before = pion_aio_test_took(0);
+  fjob j = {.f = reuse_once, .io = io};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  CHECK(pion_aio_test_took(0) > before);
+  IS(pion_aio_shutdown(io), 0);
+}
+
+/* `O_DIRECT` reads (`io_submit`) go on across a takeover: the thread that comes watches for their answers with its own ring (guards `s->aio.armed = 0`).
+ * One page at a time: btrfs begins no longer one without waiting, and what is not begun so goes to the threads. */
+enum { RING_DIRECT_N = 4, RING_DIRECT_SZ = 4096, RING_DIRECT_AFTER = 8 };
+static _Atomic int64_t g_ring_direct_took;
+static void ring_direct_worker(fjob *j) {
+  char *r = aligned(RING_DIRECT_SZ);
+  char want = (char)(j->nth * 17 + 5);
+  for (int after = 0; after < RING_DIRECT_AFTER; after += pion_aio_test_took(0) > atomic_load(&g_ring_direct_took)) {
+    r[0] = r[RING_DIRECT_SZ - 1] = 0;
+    IS(pion_aio_read_at(j->io, j->a, (int64_t)j->nth * RING_DIRECT_SZ, r, RING_DIRECT_SZ), RING_DIRECT_SZ);
+    CHECK(r[0] == want && r[RING_DIRECT_SZ - 1] == want);
+  }
+  aligned_free(r);
+}
+static void ring_direct_body(int64_t io, void *arg) {
+  (void)arg;
+  int wfd = open(g_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  CHECK(wfd >= 0);
+  char *buf = aligned(RING_DIRECT_SZ);
+  for (int i = 0; i < RING_DIRECT_N; i++) {
+    memset(buf, i * 17 + 5, RING_DIRECT_SZ);
+    IS((int)write(wfd, buf, RING_DIRECT_SZ), RING_DIRECT_SZ);
+  }
+  IS(fsync(wfd), 0);
+  IS(close(wfd), 0);
+  int64_t direct0 = pion_aio_test_direct_aio(), f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 1, 0);
+  for (int i = 0; f >= 0 && i < 100 && pion_aio_test_direct_aio() == direct0; i++)
+    if (pion_aio_read_at(io, f, 0, buf, RING_DIRECT_SZ) != RING_DIRECT_SZ) break;
+  aligned_free(buf);
+  if (pion_aio_test_direct_aio() == direct0) { /* a file system without `O_DIRECT`, or that begins none without waiting (`tmpfs`) */
+    if (f >= 0) pion_aio_close(io, f);
+    return;
+  }
+  for (int round = 0; round < 4; round++) {
+    fjob w[RING_DIRECT_N];
+    int64_t took0 = pion_aio_test_took(0);
+    atomic_store(&g_ring_direct_took, took0);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < RING_DIRECT_N; i++) { w[i] = (fjob){.f = ring_direct_worker, .io = io, .a = f, .nth = i}; fgo(&w[i]); }
+    /* With the group open this task goes to no other thread by itself. While it sleeps the thread waits in its ring, which so watches for the reads. */
+    IS(pion_aio_sleep(io, 1), 0);
+    CHECK(this_thread() != atomic_load(&g_hired_opener));
+    until_alone();
+    pion_aio_group_exit();
+    CHECK(pion_aio_test_took(0) > took0);
+  }
+  pion_aio_close(io, f);
+}
+static void test_held_ring_direct_io(void) { run_on_hired_ring(1, ring_direct_body, NULL); }
+
+/* Two tasks receive from one connection while a third spins once the kernel spawns an `iou-wrk` worker (after 128 empty poll
+ * wakes). In a PID namespace `iou-wrk-<host_tid>` does not match `gettid()`: `has_iowq()` must still detect `PF_IO_WORKER`,
+ * and `ring_cancel_all()` must wait for every in-flight task op. */
+enum { IOWQ_ENOUGH = 600, IOWQ_AFTER = 3 };
+typedef struct {
+  int64_t io, c;
+  int raw;
+  _Atomic int n, row, who, compute;
+  _Atomic int got[IOWQ_ENOUGH + IOWQ_AFTER + 8];
+  int32_t buf[2][4];
+} iowq_round;
+static void iowq_recv(fjob *j) {
+  iowq_round *r = (iowq_round *)(uintptr_t)j->a;
+  int me = j->nth;
+  int32_t *x = r->buf[me];
+  for (;;) {
+    x[0] = -1;
+    int32_t n = pion_aio_recv(r->io, r->c, x, 4, 5000);
+    if (n <= 0) return;
+    if (n == 4 && x[0] >= 0 && x[0] < IOWQ_ENOUGH + IOWQ_AFTER) atomic_fetch_add(&r->got[x[0]], 1);
+    atomic_store(&r->who, me);
+    atomic_fetch_add(&r->n, 1);
+  }
+}
+static void iowq_spin(fjob *j) {
+  iowq_round *r = (iowq_round *)(uintptr_t)j->a;
+  while (!atomic_load(&r->compute)) IS(pion_aio_sleep(r->io, 1), 0);
+  works(100000);
+  IS(pion_aio_sleep(r->io, 1), 0);
+}
+static void *iowq_peer(void *p) {
+  iowq_round *r = p;
+  int one = 1, winner = -1, row = 0;
+  setsockopt(r->raw, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  usleep(10000);
+  int32_t i = 0;
+  for (; i < IOWQ_ENOUGH && row < 130; i++) {
+    CHECK(put(r->raw, (const char *)&i, 4) == 4);
+    for (int64_t to = now_us() + 2000000LL; atomic_load(&r->n) < i + 1;) {
+      CHECK(now_us() < to);
+      usleep(20);
+    }
+    int w = atomic_load(&r->who);
+    if (w == winner) row++;
+    else { winner = w; row = 1; }
+    usleep(50);
+  }
+  atomic_store(&r->row, row);
+  if (row >= 130) CHECK(pion_aio_test_has_iowq());
+  atomic_store(&r->compute, 1);
+  usleep(60000);
+  for (int k = 0; k < IOWQ_AFTER; k++, i++) {
+    CHECK(put(r->raw, (const char *)&i, 4) == 4);
+    usleep(10000);
+  }
+  for (int64_t to = now_us() + 2000000LL; atomic_load(&r->n) < i;) {
+    CHECK(now_us() < to);
+    usleep(50);
+  }
+  for (int k = 0; k < i; k++) IS(atomic_load(&r->got[k]), 1);
+  shutdown(r->raw, SHUT_RDWR);
+  return NULL;
+}
+static void ring_iowq_body(int64_t io, void *arg) {
+  int rounds = *(int *)arg;
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  for (int k = 0; k < rounds; k++) {
+    iowq_round *r = calloc(1, sizeof *r);
+    CHECK(r != NULL);
+    r->io = io;
+    r->c = pair(io, l, &r->raw);
+    pthread_t th;
+    CHECK(!pthread_create(&th, NULL, iowq_peer, r));
+    fjob j[3] = {
+      {.f = iowq_recv, .io = io, .a = (int64_t)(uintptr_t)r, .nth = 0},
+      {.f = iowq_recv, .io = io, .a = (int64_t)(uintptr_t)r, .nth = 1},
+      {.f = iowq_spin, .io = io, .a = (int64_t)(uintptr_t)r},
+    };
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 3; i++) fgo(&j[i]);
+    pion_aio_group_exit();
+    CHECK(!pthread_join(th, NULL));
+    pion_aio_close(io, r->c);
+    hang_up(r->raw);
+    free(r);
+  }
+  pion_aio_close(io, l);
+}
+static void test_held_ring_iowq_run(int rounds) { run_on_hired_ring(1, ring_iowq_body, &rounds); }
+#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
+static int write_text(const char *path, const char *s) {
+  int fd = open(path, O_WRONLY);
+  if (fd < 0) return -1;
+  ssize_t n = write(fd, s, strlen(s));
+  close(fd);
+  return n == (ssize_t)strlen(s) ? 0 : -1;
+}
+#endif
+static void test_held_ring_iowq(void) {
+#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
+  /* Run inside a fresh PID namespace with its own /proc (where gettid() != host tid) when userns is allowed. */
+  pid_t p = fork();
+  CHECK(p >= 0);
+  if (p == 0) {
+    uid_t u = getuid();
+    gid_t g = getgid();
+    if (unshare(CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS) != 0) _exit(77);
+    char umap[64], gmap[64];
+    snprintf(umap, sizeof umap, "0 %u 1\n", (unsigned)u);
+    snprintf(gmap, sizeof gmap, "0 %u 1\n", (unsigned)g);
+    if (write_text("/proc/self/setgroups", "deny") != 0 ||
+        write_text("/proc/self/uid_map", umap) != 0 ||
+        write_text("/proc/self/gid_map", gmap) != 0) _exit(77);
+    pid_t gc = fork();
+    if (gc < 0) _exit(77);
+    if (gc == 0) {
+      if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0 && errno != EINVAL) _exit(77);
+      if (mount("proc", "/proc", "proc", 0, NULL) != 0) _exit(77);
+      test_held_ring_iowq_run(4);
+      _exit(0);
+    }
+    int st = 0;
+    while (waitpid(gc, &st, 0) < 0 && errno == EINTR) {}
+    _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
+  }
+  int st = 0;
+  while (waitpid(p, &st, 0) < 0 && errno == EINTR) {}
+  if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return;
+  if (!(WIFEXITED(st) && WEXITSTATUS(st) == 77)) CHECK(0);
+#endif
+  test_held_ring_iowq_run(TIMES(4, 2));
+}
+
+static void test_held_ring(void) {
+  pion_aio_test_rings_back();
+  RUN(test_held_by_name(0));
+  RUN(test_held_by_name(1));
+  RUN(test_held_ring_data());
+  RUN(test_held_ring_close_fin());
+#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
+  RUN(test_held_ring_shared_fork());
+#endif
+  RUN(test_held_ring_overflow());
+  RUN(test_held_ring_pending_cqes());
+  RUN(test_held_ring_reuse());
+  RUN(test_held_ring_no_fd());
+  RUN(test_held_ring_direct_io());
+  RUN(test_held_auto_epoll());
+  RUN(test_held_ring_iowq()); /* last: spawns an in-process iou-wrk under sanitizers */
+}
+
 static void test_held(void) {
 /* One core, and one goes round for another; then more of them than cores. */
 #define HELD_ROUNDS(way) do { RUN(test_held_round(1, 1, way)); RUN(test_held_round(4, 8, way)); } while (0)
@@ -1320,6 +2001,8 @@ static void test_held(void) {
   RUN(test_held_told_by_chance(1));
   RUN(test_held_told_by_chance(3));
   RUN(test_held_fork());
+  RUN(test_held_direct_io());
+  RUN(test_held_tasks_sentinel());
 #if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
   RUN(test_held_stack());
 #endif

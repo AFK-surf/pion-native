@@ -25,7 +25,9 @@ typedef struct aside { /* one call. Its task waits, and has this on its stack */
 struct hand {
   hand *next, *before; /* among those that rest: the last one to begin that goes first, so that the others may leave */
   aside *a;            /* what it has to do, itself guarded by nothing: the task waits for it */
-  const sched *whose;  /* and for `g_relief` whose tasks it was called for */
+  const sched *whose;  /* and for `g_relief` whose tasks it was called for, */
+  int64_t call;        /* which call number, */
+  int needs_ring;      /* and whether the relief thread needs an io_uring of its own */
   int over;
   pthread_t th;
   cv cond;
@@ -38,7 +40,7 @@ static int32_t g_hands_rest, g_hands_ios; /* so many rest; Ios that are not shut
 static aside g_relief;
 static int32_t g_hands_away; /* so many are at that, or were called for it (`hands_call`) */
 static pthread_cond_t g_hands_back = PTHREAD_COND_INITIALIZER; /* none is */
-static int helm_takes(const sched *whose);
+static int helm_takes(const sched *whose, int64_t call, int needs_ring);
 #define IS_RELIEF(a) ((a) == &g_relief)
 #else
 #define IS_RELIEF(a) 0
@@ -124,7 +126,7 @@ static void *hand_main(void *v) {
     aside *a = h->a;
     int relief = IS_RELIEF(a), vain = 0;
 #ifdef HELD
-    if (relief) vain = !helm_takes(h->whose); /* it may block all signals, as who began it does: so it does not stay */
+    if (relief) vain = !helm_takes(h->whose, h->call, h->needs_ring); /* it may block all signals, as who began it does: so it does not stay */
     else
 #endif
     {
@@ -160,7 +162,7 @@ static void *hand_main(void *v) {
   } while (hand_rest(h));
   return NULL;
 }
-static int hand_new(aside *a, const sched *whose);
+static int hand_new(aside *a, const sched *whose, int64_t call, int needs_ring);
 /* Of the thread that does `a`: something that only the task's own can do, which that one does while it waits. */
 static void aside_ask(aside *a, void (*f)(void *), void *v) {
   a->about = v;
@@ -191,7 +193,7 @@ static void hands_call(void) {
 }
 #endif
 /* Somebody does `a` and wakes its task then: 0, or nobody does. */
-static int hand_take(aside *a, const sched *whose) {
+static int hand_take_ex(aside *a, const sched *whose, int64_t call, int needs_ring) {
   mu_lock(&g_hands_mu);
   hand *h = g_hands, *left = g_hands_left;
   g_hands_left = NULL;
@@ -199,12 +201,14 @@ static int hand_take(aside *a, const sched *whose) {
     hand_off(h);
     h->a = a;
     h->whose = whose;
+    h->call = call;
+    h->needs_ring = needs_ring;
     cv_one(&h->cond);
   }
   mu_unlock(&g_hands_mu);
   hands_join(left); /* they do nothing any more */
   if (h) return 0;
-  int bad = hand_new(a, whose);
+  int bad = hand_new(a, whose, call, needs_ring);
 #ifdef HELD
   if (bad && IS_RELIEF(a)) {
     mu_lock(&g_hands_mu);
@@ -214,11 +218,14 @@ static int hand_take(aside *a, const sched *whose) {
 #endif
   return bad;
 }
-static int hand_new(aside *a, const sched *whose) {
+static int hand_take(aside *a, const sched *whose) { return hand_take_ex(a, whose, 0, 0); }
+static int hand_new(aside *a, const sched *whose, int64_t call, int needs_ring) {
   hand *h = calloc(1, sizeof *h);
   if (!h) return -ENOMEM;
   h->a = a;
   h->whose = whose;
+  h->call = call;
+  h->needs_ring = needs_ring;
   cv_init(&h->cond);
   pthread_attr_t how;
   pthread_t th;

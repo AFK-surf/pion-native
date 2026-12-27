@@ -421,7 +421,7 @@ change or go. What to know before you try it:
   after it is closed, with no program charged for it: one thread that opened a group after the other without a pause took 0.8 to
   5 GB of the machine's memory within two seconds. Up to 0.9.1 a task that waited for a `Channel` with `recv_timeout` could run twice,
   and the program's memory was damaged, when another thread sent to it just as some 255 operations of its thread had not gone to the system yet.
-- **By default `Fibers` uses the cores available to the process** (`cores=0`). On Linux it takes account of CPU affinity and the container's CPU quota, rounded up. On macOS it uses the machine's logical cores, on Windows those that the program may run on (after 0.14.0; before, one thread for each group). Threads start as needed and stay until `shutdown`. Use `cores=4` to allow up to four or `cores=1` to keep the tasks on the thread that opened the group, as in the example above (on Linux with epoll, where `Auto` took `Fibers`, on [one beside it](#a-task-that-keeps-its-thread)). One core can be faster for [small tasks](#more-than-one-core) that do little work between waits.
+- **By default `Fibers` uses the cores available to the process** (`cores=0`). On Linux it takes account of CPU affinity and the container's CPU quota, rounded up. On macOS it uses the machine's logical cores, on Windows those that the program may run on (after 0.14.0; before, one thread for each group). Threads start as needed and stay until `shutdown`. Use `cores=4` to allow up to four or `cores=1` to keep the tasks on the thread that opened the group, as in the example above (on Linux, where `Auto` took `Fibers`, on [one beside it](#a-task-that-keeps-its-thread)). One core can be faster for [small tasks](#more-than-one-core) that do little work between waits.
 - **On one core, tasks go on in groups when very many are busy** (since 0.13.0). Once 700 others have a turn before a task has its next one,
   most of what it needs is no longer in the processor's cache. So 64 of them go on again and again for 1 to 4 ms, then the next ones. Where the next turn comes
   sooner, all take turns in order. With 1000 to 5000 busy connections groups give 17 to 42% more answers a second, and [some come later](#many-busy-connections-on-one-core).
@@ -437,7 +437,7 @@ change or go. What to know before you try it:
   thread between two calls, as OpenGL does, puts both, with the wait in between, into `aio::on_one_thread`.
 - **Whoever does not wait holds up the others on its thread**: a long computation (`io.check()` in it lets them go on), and a C library
   that sleeps, SQLite for instance. Put that into `io.blocking`, which gives it a thread meanwhile. When one task has kept its thread for 5 seconds, a line on stderr says so.
-  On Linux with epoll [another thread goes on with them](#a-task-that-keeps-its-thread) after some 40 ms (after 0.14.0).
+  On Linux (with epoll, or io_uring on Linux 6.1 and later) [another thread goes on with them](#a-task-that-keeps-its-thread) after some 40 ms (after 0.14.0).
   With more than one core this also holds up a task that waited there and is woken by an ordinary thread, or by a task on a thread that opened another group:
   it goes on only where it waited.
 - **Each task has its own `#thread_local` values**, even with `cores=1`, just as with `Threads`. A task keeps them when it
@@ -459,13 +459,13 @@ change or go. What to know before you try it:
   nothing is overwritten there, but the program goes on without that message. Only what gets past the lower end as well writes into something else.
 - A `Mutex` that somebody took while no `Io` with `Fibers` was open, and still has, is one this library knows nothing of: a
   task that wants it keeps its thread asleep until it is free. Open the `Io` first.
-- Files: a read that the page cache can answer and a write of up to 64 KiB through the cache are done at once, since the ring
-  takes some ten times as long for a small write. Everything else waits in the ring. The system may keep a write waiting when
-  too much is not on the disk yet; when that kept the thread for more than 1 ms, twice in a row, writes go through the ring
-  for a hundred times as long, then it tries again. Without io_uring nothing can wait for a file but a thread, so one of the
-  threads for files (32 at most) does what the ring would. Some file systems do not tell whether the page cache can answer:
-  `tmpfs`, all of them on macOS and Windows, and often what a container sees as its own disk. There a small read is done at once as well, and goes
-  to a thread for as long as such calls were seen to wait; larger ones always do.
+- Files: a read that the page cache can answer and a write of up to 64 KiB through the cache are done at once. The system may
+  keep a write waiting when too much is not on the disk yet; when that kept the thread for more than 1 ms, twice in a row,
+  writes go to one of the threads for files (32 at most) for a hundred times as long, then it tries again. On Linux, `direct`
+  reads and writes use kernel AIO (`io_submit`, falling back to those threads where needed), and everything else that would
+  wait goes to those threads so no file operation runs on a thread's io_uring. Some file systems do not tell whether the page
+  cache can answer: `tmpfs`, all of them on macOS and Windows, and often what a container sees as its own disk. There a small
+  read is done at once as well, and goes to a thread for as long as such calls were seen to wait; larger ones always do.
 - A task has its stack from its first step to its last, so ten thousand that never wait need one, for all of them. Whoever
   starts a task may let others go first, once 64 it started have not begun.
   A thread keeps up to 64 idle stacks once others have gone unused for a while.
@@ -507,10 +507,10 @@ change or go. What to know before you try it:
 ### A task that keeps its thread
 
 Threads get their turns from the system, whatever one of them does. A task has to give up its thread by itself, and one that
-computes for long, or sleeps in a C library, does not. On Linux with epoll another thread then goes on with the others (after 0.14.0);
-with io_uring, on macOS and on Windows not yet:
+computes for long, or sleeps in a C library, does not. On Linux (with epoll, or io_uring on Linux 6.1 and later) another thread
+then goes on with the others (after 0.14.0); on macOS, on Windows, and with io_uring before Linux 6.1 not yet:
 
-| One task keeps its thread | Linux with epoll | Elsewhere |
+| One task keeps its thread | Linux (epoll, or io_uring on 6.1+) | Elsewhere |
 | --- | --- | --- |
 | The others there | wait for some 40 ms at most | wait until it waits itself |
 | It goes round until another task there has done something | It comes to its end, as with `Threads` | It goes round for ever |
@@ -524,10 +524,17 @@ with io_uring, on macOS and on Windows not yet:
 - The other thread blocks the signals that the first one did as it began. What else the system keeps for a thread, as its priority and
   the processors it may run on, it has from the one that opened a group while no other was open.
 - Where `Auto` took `Fibers` ([`PION_AIO_TASKS`](#pion_aio_tasks)) this holds for every task. So whoever opens a group there runs none of
-  its tasks but only waits for them, and one thread more is started.
+  its tasks but only waits for them, and one thread more is started. On Linux, `Auto` with `PION_AIO_TASKS=fibers` uses epoll so that
+  handing a thread over when a task waits with a `Mutex`, a `Batch` or `aio::on_one_thread` moves one descriptor instead of every waiting task.
 - Where a program asks for `Fibers` by name, the thread that opened the group runs tasks as well, and nobody takes those over. With
   `cores=1` that is all of them. Else it holds for the other threads, but not while one of the others there waits with a `Mutex`,
   an open `Batch` or `aio::on_one_thread`, since that one cannot leave.
+- With io_uring, the held thread keeps its old ring until it comes back to the library or ends. A TCP connection closed meanwhile
+  that had an operation in that ring still shuts down at once so its peer sees EOF, while a closed UDP socket's port stays in use
+  until that thread comes back. Taking over a thread with 10,000 waiting connections costs some 20 to 25 ms of processor time with
+  io_uring (against about 1 ms with epoll), since each waiting operation is re-submitted on the new ring and canceled on the old one.
+  Once the kernel has started an `iou-wrk` worker thread for the process (for example after 128 empty poll wakes or out of memory),
+  takeover pauses until that worker exits (typically up to 5 seconds).
 - Meanwhile such a task has a thread for itself, as with `Threads`. If the system has none left the others go on waiting, and a line on
   stderr says so. For those who wait 40 ms are a long time all the same: what may take that long still belongs into `io.blocking`.
 
@@ -902,12 +909,13 @@ For the rules on floating-point controls and other differences with [`Fibers`](#
 Order, speed and what overtakes what differ everywhere. A program that needs two things to go on at once has to say so
 with `start`, `concurrent` or a batch.
 
-On Linux `Fibers` is like `Uring` here, or like `Epoll` where the kernel or a container refuses io_uring. `info()` tells: then the
-reason is `epoll, since io_uring_setup: Operation not permitted`, for instance. Tasks do the same with both, except:
+On Linux `Fibers` is like `Uring` here, or like `Epoll` where the kernel or a container refuses io_uring, or where `Auto`
+takes `Fibers` via `PION_AIO_TASKS`. `info()` tells: then the reason is `epoll, since io_uring_setup: Operation not permitted`,
+or `epoll, since io_uring cannot hand its ring over`. Tasks do the same with both, except:
 
-- What cannot be done at once with a file goes to a thread, and at most 32 of them go on at once. io_uring has no such limit.
-- While other tasks keep a thread busy, what comes from the network is seen up to 10 µs later.
-- A task that keeps its thread holds up the others there for some 40 ms at most, with io_uring until it waits ([above](#a-task-that-keeps-its-thread)).
+- With epoll, while other tasks keep a thread busy, what comes from the network is seen up to 10 µs later.
+- Before Linux 6.1, a task that keeps its thread holds up the others there until it waits when io_uring is used directly,
+  whereas with epoll (and with io_uring from Linux 6.1 on) another thread takes over after some 40 ms ([above](#a-task-that-keeps-its-thread)).
 
 `io.take` and `io.put` hear of a cancel at once where the `Channel` is this library's own. Where it is Pion's they hear of it up to
 50 ms late, and a `put` that waits for room looks once a millisecond. That is so on iOS, on Linux with another processor than x86-64
@@ -975,8 +983,9 @@ PION_AIO_TASKS=fibers ./server
 
 - Only `Auto` looks at it, each time that a program opens an `Io`. One that names its backend gets that.
 - It says what a task is and nothing else: whether io_uring or epoll serves the network is found out as ever.
-- On Linux with epoll it is `Fibers` only where another thread can go on with the others when one task
-  [keeps its thread](#a-task-that-keeps-its-thread). That needs the call `membarrier`, of Linux 4.14, which a container may refuse.
+- On Linux it is `Fibers` only where another thread can go on with the others when one task
+  [keeps its thread](#a-task-that-keeps-its-thread). That needs the call `membarrier`, of Linux 4.14, which a container may refuse;
+  and `Auto` uses epoll for `Fibers` on Linux so handing a thread over costs one descriptor rather than every waiting task.
 - `open` never fails for it. In the second and the last case one line on stderr tells what runs instead, once in a process:
 
 ```text

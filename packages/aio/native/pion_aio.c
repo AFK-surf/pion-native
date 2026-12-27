@@ -31,11 +31,18 @@
 #include <sys/uio.h>
 #endif
 #ifdef __linux__
+#include <linux/aio_abi.h>
 #include <linux/io_uring.h>
 #include <linux/time_types.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
+#ifndef IOCB_FLAG_RESFD
+#define IOCB_FLAG_RESFD (1 << 0)
+#endif
+#ifndef RWF_NOWAIT
+#define RWF_NOWAIT 0x00000008
+#endif
 #endif
 #include "pion_aio_sanitize.h"
 #ifdef __APPLE__
@@ -214,6 +221,7 @@ typedef struct {
   union {
     _Atomic int32_t has;     /* an Io: so many things open that its `shutdown` closes, so 0 in the end; changed under the table's lock */
     _Atomic int32_t whole;   /* a connection on macOS: see `whole_of` */
+    _Atomic int32_t held_in_ring; /* Linux io_uring: set while an abandoned ring may still hold an op on this socket */
   };
   _Atomic uint8_t kind;
   uint8_t direct, six, over; /* six: an IPv6 listener; over: an Io that takes no new handles, under the table's lock */
@@ -528,6 +536,21 @@ static _Thread_local struct { sched *sched; struct aside *aside; } t_mine;
 static _Thread_local struct aside *t_aside;
 #endif
 #endif
+#endif
+#ifdef __linux__
+typedef struct {
+  int fd;
+  unsigned *sq_head, *sq_tail, *cq_head, *cq_tail, sq_mask, sq_size, cq_mask, tail, sent;
+  unsigned *shown; /* where the kernel shows that it has something to tell to one who asks; NULL: it does not */
+  int32_t tells; /* whether something lies behind what was received */
+  int32_t few;   /* that it moves only some 20 operations when asked, see `uring_step` */
+  int32_t broken; /* why the kernel takes no more operations; for good */
+  int32_t use;    /* as `ring_open` was asked, whatever the kernel knew of that */
+  struct io_uring_sqe *sqes;
+  struct io_uring_cqe *cqes;
+  void *map;
+  size_t map_len, sqes_len;
+} ring;
 #endif
 #include "pion_aio_gate.h"
 static _Thread_local group *t_holds; /* of a task's thread: the group that waits until its closure is gone too */
@@ -1503,21 +1526,6 @@ typedef struct {
 } watch;
 typedef struct { int32_t first, last; } list;
 typedef struct { int32_t op, len, next; } piece;
-#ifdef __linux__
-typedef struct {
-  int fd;
-  unsigned *sq_head, *sq_tail, *cq_head, *cq_tail, sq_mask, sq_size, cq_mask, tail, sent;
-  unsigned *shown; /* where the kernel shows that it has something to tell to one who asks; NULL: it does not */
-  int32_t tells; /* whether something lies behind what was received */
-  int32_t few;   /* that it moves only some 20 operations when asked, see `uring_step` */
-  int32_t broken; /* why the kernel takes no more operations; for good */
-  int32_t use;    /* as `ring_open` was asked, whatever the kernel knew of that */
-  struct io_uring_sqe *sqes;
-  struct io_uring_cqe *cqes;
-  void *map;
-  size_t map_len, sqes_len;
-} ring;
-#endif
 #ifdef __linux__
 /* `struct io_uring_buf`, which the headers of older systems lack; `resv` of the first one is the tail of the ring. */
 typedef struct { uint64_t addr; uint32_t len; uint16_t bid, resv; } lent_buf;
@@ -3185,11 +3193,17 @@ int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
     e = uring_tried(no, sizeof no);
     if (e < 0 && backend == PION_AIO_URING) return e;
     no_ring = e < 0;
+#ifdef HELD
+    if (!no_ring && by_auto && backend == PION_AIO_FIBERS) {
+      no_ring = 1;
+      snprintf(no, sizeof no, "io_uring cannot hand its ring over");
+    }
+#endif
     size_t n = strlen(why);
     if (no_ring) snprintf(why + n, sizeof why - n, "%s%s%s", n ? "; " : "", backend == PION_AIO_FIBERS ? "epoll, since " : "", no); /* that is no backend of its own */
     if (backend == PION_AIO_AUTO) backend = no_ring ? PION_AIO_EPOLL : PION_AIO_URING;
-#ifdef FIBERS
-    strict = by_auto && backend == PION_AIO_FIBERS && no_ring;
+#ifdef HELD
+    strict = by_auto && backend == PION_AIO_FIBERS;
 #endif
   }
 #else
@@ -3268,8 +3282,12 @@ static void close_handle(int64_t h) {
   int32_t k = atomic_load(&s->kind);
   if (k == K_CONN) tell_parked(s);
 #ifndef _WIN32
-  int used = (k == K_CONN || k == K_LISTENER || k == K_UDP) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1;
-  if (used && !s->shared && !(k == K_LISTENER && AS_DEAF())) shutdown(s->fd, SHUT_RDWR);
+  int used = (k == K_CONN || k == K_LISTENER || k == K_UDP) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1, held = 0;
+#ifdef HELD
+  held = (k == K_CONN || k == K_LISTENER) && s->fd >= 0 && atomic_load_explicit(&s->held_in_ring, memory_order_acquire) &&
+         atomic_load_explicit(&g_rings_left, memory_order_acquire) > 0;
+#endif
+  if ((used || held) && !s->shared && !(k == K_LISTENER && AS_DEAF())) shutdown(s->fd, SHUT_RDWR);
   if (k == K_LISTENER || k == K_UDP || s->shared) poke(atomic_load(&s->bell)); /* it stays rung */
   if (used && s->shared) bell_out(s, g_child);
 #else

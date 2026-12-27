@@ -67,6 +67,7 @@ static void lap_begin(sched *s, int64_t now) {
   s->lap.idle = 0;
   s->lap.tasks = 0;
   s->lap.nth += NUMBERS;
+  if (s->lap.nth == NUMBERS) s->lap.nth += NUMBERS; /* keep NUMBERS free as the held-task sentinel */
   s->lap.give = 0;
 }
 /* So many had a turn since then and are still here. One that another thread took along is not taken off `lap.tasks`, and counts

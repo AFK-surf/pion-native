@@ -208,35 +208,9 @@ static int32_t path_run(void *with) {
   }
 }
 #ifdef FIBERS
-#ifndef __linux__
+/* Always on the pool: file system operations in io_uring run on kernel worker threads (`io-wq`) even while the owning thread computes,
+ * which would clash with another thread taking over its tasks. */
 static int32_t path_fiber(int64_t io, path_job *j) { return fiber_pool(io, path_run, j); }
-#else
-/* What the ring has an operation for; -EINVAL is also what a kernel says that lacks it, and then the other way tells. */
-static int32_t path_fiber(int64_t io, path_job *j) {
-  if (RINGLESS(t_sched)) return fiber_pool(io, path_run, j);
-  uint64_t a = (uint64_t)(uintptr_t)j->a.name, b = (uint64_t)(uintptr_t)j->b.name;
-  fiber *me = t_sched->cur;
-  struct statx sx = {0};
-  int32_t r = -EINVAL;
-  me->firm = 1;
-  switch (j->op) {
-    case PION_AIO_DELETE_FILE: r = fiber_op(IORING_OP_UNLINKAT, AT_FDCWD, a, 0, 0, 0, FOREVER); break;
-    case PION_AIO_DELETE_DIR: r = fiber_op(IORING_OP_UNLINKAT, AT_FDCWD, a, 0, 0, AT_REMOVEDIR, FOREVER); break;
-    case PION_AIO_RENAME: r = fiber_op(IORING_OP_RENAMEAT, AT_FDCWD, a, (uint32_t)AT_FDCWD, b, 0, FOREVER); break;
-    case PION_AIO_MAKE_DIR: r = fiber_op(IORING_OP_MKDIRAT, AT_FDCWD, a, 0777, 0, 0, FOREVER); break;
-    case PION_AIO_STAT:
-      r = fiber_op(IORING_OP_STATX, AT_FDCWD, a, STATX_BASIC_STATS, (uint64_t)(uintptr_t)&sx, j->follow ? 0 : AT_SYMLINK_NOFOLLOW, FOREVER);
-      if (!r) {
-#define NS_AT(x) ns_of(sx.stx_##x##time.tv_sec, sx.stx_##x##time.tv_nsec)
-        const int64_t all[] = {kind_of(sx.stx_mode), (int64_t)sx.stx_size, NS_AT(m), NS_AT(c), NS_AT(a), (int64_t)sx.stx_ino, sx.stx_nlink};
-        memcpy(j->out, all, sizeof all);
-      }
-      break;
-  }
-  me->firm = 0;
-  return r == -EINVAL ? fiber_aside(path_run, j) : r;
-}
-#endif
 #endif
 static int32_t path_start(int64_t io, path_job *j, const void *a, int32_t alen, const void *b, int32_t blen) {
   int32_t e = real_io(io);

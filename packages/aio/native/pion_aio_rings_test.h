@@ -740,7 +740,53 @@ static void test_set_fork(void) {
   IS(pion_aio_shutdown(io), 0);
 }
 #endif
+/* Groups one after the other at a plain thread, and in each a task that reads a page past the cache: all with one context, since the system takes tens
+ * of milliseconds to end one. In the child of a `fork` that one is of no use. */
+int64_t pion_aio_test_aios(void);
+int64_t pion_aio_test_direct_aio(void);
+static void reads_a_page(fjob *j) {
+  char *b = aligned(4096);
+  j->got = pion_aio_read_at(j->io, j->a, 0, b, 4096);
+  aligned_free(b);
+}
+static int64_t pages_read(int64_t io, int64_t f, int32_t groups) { /* so many of them with `io_submit` */
+  int64_t had = pion_aio_test_direct_aio();
+  for (int32_t i = 0; i < groups; i++) {
+    fjob j = {.f = reads_a_page, .io = io, .a = f};
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&j);
+    pion_aio_group_exit();
+    IS(j.got, 4096);
+  }
+  return pion_aio_test_direct_aio() - had;
+}
+static void test_rings_direct(void) {
+  g_cores = 1;
+  char *b = aligned(4096);
+  memset(b, 7, 4096);
+  int w = open(g_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  CHECK(w >= 0 && write(w, b, 4096) == 4096 && !fsync(w) && !close(w));
+  aligned_free(b);
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 100), f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 1, 0);
+  CHECK(io > 0);
+  if (f >= 0 && pages_read(io, f, 10)) { /* else the file system has no `O_DIRECT`, or begins nothing without waiting */
+    int64_t had = pion_aio_test_aios();
+    CHECK(pages_read(io, f, 40) > 0);
+    IS(pion_aio_test_aios(), had);
+#if !defined(__SANITIZE_THREAD__) /* it lets the child of a program with threads begin none */
+    pid_t k = fork();
+    CHECK(k >= 0);
+    if (!k) _exit(pages_read(io, f, 10) > 0 && pion_aio_test_aios() == had + 1 ? 0 : 1);
+    int st = 0;
+    while (waitpid(k, &st, 0) < 0 && errno == EINTR) {}
+    CHECK(WIFEXITED(st) && !WEXITSTATUS(st));
+#endif
+  }
+  if (f >= 0) pion_aio_close(io, f);
+  IS(pion_aio_shutdown(io), 0);
+}
 static void test_rings(void) {
+  RUN(test_rings_direct());
   RUN(test_rings_few(PION_AIO_FIBERS, 1));
   RUN(test_rings_few(PION_AIO_FIBERS, 2));
   RUN(test_rings_few(PION_AIO_URING, 1));

@@ -2,7 +2,7 @@
 ///| argument it does something wrong on purpose: `deep`, `wide`, `panic`, `stall`. `run.sh` looks at how that ends, and at what
 ///| PION_AIO_TASKS does to a program that leaves the choice to the library: `auto`. `profile.sh` looks at what
 ///| `pionc run --profile` tells of `profile`. `print.py` asks `serve` what each task waits for while clients come and go.
-///| `held` wants PION_AIO_TASKS=fibers where io_uring is refused.
+///| `held` wants PION_AIO_TASKS=fibers on Linux (Auto on epoll, plus explicit Fibers on io_uring).
 ///| `debug.sh` stops `places` to see what the debugger says of its tasks.
 ///| PION_AIO_REQUIRE_URING=1 and PION_AIO_REQUIRE_EPOLL=1 say what the tasks have to wait with, where that is known, and
 ///| PION_AIO_REQUIRE_GCC=11 which GCC has to have compiled the C part.
@@ -926,6 +926,52 @@ fn held(world : World, cores : Int) -> Unit {
   must(io.shutdown(), "shutdown")
 }
 
+/// Explicit `Backend::Fibers` with `cores=2` uses io_uring on Linux 6.1+, where hired threads take over held tasks.
+fn held_uring(world : World) -> Unit {
+  let io = open(world, cores=2)
+  let info = io.info()
+  expect(info.reason == "" || env_get(world, "PION_AIO_REQUIRE_URING") != Some("1"), "io_uring is refused here: " + info.reason)
+  if info.reason != "" {
+    must(io.shutdown(), "shutdown")
+    return
+  }
+  let here = unsafe { foreign_thread() }
+  let done = AtomicInt::new(0)
+  let ran = AtomicInt::new(0)
+  io.group(fn(g) {
+    for _ in 0..<8 {
+      begin(io, g, fn() {
+        if unsafe { foreign_thread() } == here {
+          aio::on_one_thread(fn() {
+            while done.load() == 0 {
+              must(io.sleep(2L), "sleep")
+            }
+          })
+          return
+        }
+        if ran.fetch_add(1) != 0 {
+          return
+        }
+        io.group(fn(inner) {
+          let slept = AtomicInt::new(0)
+          begin(io, inner, fn() {
+            must(io.sleep(1L), "sleep")
+            slept.store(1)
+          })
+          begin(io, inner, fn() {
+            if unsafe { foreign_thread() } != here {
+              until(slept)
+            }
+          })
+        })
+        done.store(1)
+      })
+    }
+  })
+  expect(done.load() == 1, "held_uring finished")
+  must(io.shutdown(), "shutdown")
+}
+
 fn spin(from : Int64) -> Int64 {
   let mut x = from
   for i in 0..<2000000 {
@@ -991,6 +1037,11 @@ pub fn main(world : World) -> Int {
       let t = clock_monotonic_us()
       held(world, cores)
       io_println(world, "held, " + cores.to_string() + " cores: ok, " + ((clock_monotonic_us() - t) / 1000L).to_string() + " ms")
+    }
+    if env_get(world, "PION_AIO_REQUIRE_EPOLL") != Some("1") {
+      let t = clock_monotonic_us()
+      held_uring(world)
+      io_println(world, "held, io_uring: ok, " + ((clock_monotonic_us() - t) / 1000L).to_string() + " ms")
     }
     return 0
   }

@@ -66,13 +66,63 @@ static void say_no_relief(void) {
 /* Of a thread that an Io hired, once it has all it needs: from here on another one may take over. */
 static void helm_begin(int strict) {
   sched *s = t_sched;
-  if (!RINGLESS(s) || *takeover_lacks()) return;
+  if ((!RINGLESS(s) && !s->r.shown) || *takeover_lacks()) return;
   s->strict = strict;
   pthread_sigmask(SIG_SETMASK, NULL, &s->signals);
   pthread_mutex_lock(&g_watch_lock);
   s->by = &t_helm;
   pthread_mutex_unlock(&g_watch_lock);
   t_helm.may = 1;
+}
+/* Whether the kernel has a worker thread for some ring of this program (after 128 polls that found nothing, or without memory): it may be in
+ * the middle of a receive, into the buffer of a task that waits. Any one counts. Its name does not tell whose it is: in a container that is
+ * the thread's number outside. Nor does it have that name from the start, but it has the flag. If /proc cannot be read, wait. */
+#define IS_IO_WORKER 0x10 /* PF_IO_WORKER */
+static int has_iowq(void) {
+  DIR *d = opendir("/proc/self/task");
+  if (!d) return 1;
+  int found = 0;
+  struct dirent *de;
+  while (!found && (de = readdir(d))) {
+    if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+    char path[300], stat[256];
+    snprintf(path, sizeof path, "/proc/self/task/%.64s/stat", de->d_name);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { found = errno != ENOENT && errno != ESRCH; continue; }
+    ssize_t n = read(fd, stat, sizeof stat - 1);
+    close(fd);
+    if (n <= 0) continue; /* it just ended */
+    stat[n] = 0;
+    const char *at = strrchr(stat, ')'); /* behind the name: state ppid pgrp session tty_nr tpgid flags */
+    unsigned long flags;
+    found = !at || sscanf(at + 1, " %*c %*d %*d %*d %*d %*d %lu", &flags) != 1 || (flags & IS_IO_WORKER);
+  }
+  closedir(d);
+  return found;
+}
+#ifdef PION_AIO_TESTING
+int32_t pion_aio_test_has_iowq(void);
+int32_t pion_aio_test_has_iowq(void) { return has_iowq(); }
+#endif
+/* Thread A came back after losing its ring: cancel all in-flight operations, drain CQEs, and keep the clean ring for reuse. */
+static void old_ring_clean(helm *h) {
+  if (h->old_ring.fd < 0) return;
+  int saved = errno;
+  pthread_mutex_lock(&g_watch_lock);
+  ring r = h->old_ring;
+  int32_t ops = h->old_ops;
+  h->old_ring.fd = -1;
+  h->old_ops = 0;
+  for (helm **at = &g_old_rings; *at; at = &(*at)->old_next)
+    if (*at == h) { *at = h->old_next; h->old_next = NULL; break; }
+  pthread_mutex_unlock(&g_watch_lock);
+  if (r.fd >= 0) {
+    ring_cancel_all(&r, ops);
+    atomic_fetch_sub(&g_rings_left, 1);
+    if (!r.broken) ring_keep(&r, -1, 0);
+    else ring_close(&r);
+  }
+  errno = saved;
 }
 
 /* ---- Who is held up ---- */
@@ -91,6 +141,10 @@ static int helm_seen(sched *s, int64_t beat) {
   if (!gate_shut(s->by)) return 0;
   const fiber *f = s->cur;
   if (!f->as || s->tied || s->nstays != f->counted || (f->inside && __atomic_load_n(&f->stays, __ATOMIC_RELAXED))) return 0;
+  if (!RINGLESS(s)) {
+    if (!s->r.shown || (atomic_load_explicit((_Atomic unsigned *)s->r.shown, memory_order_relaxed) & IORING_SQ_CQ_OVERFLOW)) return 0;
+    if (s->ring_ops > 0 && has_iowq()) return 0;
+  }
   s->wants = NOT_CALLED;
   return 1;
 }
@@ -116,11 +170,12 @@ static void helms_call(void) {
   for (sched *s = g_watched; s;) {
     if (s->wants != NOT_CALLED) { s = s->next; continue; }
     int64_t call = s->wants = ++g_helm_calls;
+    int needs_ring = !RINGLESS(s);
     g_helm_called = now_ns();
     hands_call();
     pthread_mutex_unlock(&g_watch_lock);
     gap(19);
-    int bad = hand_take(&g_relief, s);
+    int bad = hand_take_ex(&g_relief, s, call, needs_ring);
     if (bad) gap(18);
     pthread_mutex_lock(&g_watch_lock);
     if (bad) { /* a later look tries again */
@@ -138,7 +193,7 @@ static void helms_call(void) {
  * (`look_judge`). */
 static void helm_parts(helm *h, sched *s) {
   h->held = s->cur;
-  s->cur->nth = 0;
+  s->cur->nth = NUMBERS; /* distinct from 0 (newly moved) and from any thread's number (1..NUMBERS-1) */
   SWITCHED(s);
   atomic_signal_fence(memory_order_seq_cst); /* both before another one is `cur` */
   h->rest = s->first.at;
@@ -210,21 +265,43 @@ static void helm_over(void) {
 /* What `hand_main` calls for `g_relief`: this thread goes on with those tasks, unless their own came back in time (0). Then they may be over by
  * now, and what is at that place may belong to others: that is all the same, since it is known by `wants`. `stall_watch`, which began this thread as a rule,
  * blocks all signals: so from here on this one blocks what theirs did, or a task could not tell that its stack is used up, and what it starts could not be ended. */
-static int helm_takes(const sched *whose) {
+static int helm_takes(const sched *whose, int64_t call, int needs_ring) {
   helm *h = &t_helm;
+  ring new_r = {.fd = -1};
+  if (needs_ring) ring_for_relief(&new_r);
   gap(17);
   pthread_mutex_lock(&g_watch_lock);
   sched *s = g_watched;
   while (s && s != whose) s = s->next;
   if (s && !s->wants) s = NULL;
+  if (s && needs_ring && new_r.fd < 0) {
+    if (s->wants == call) s->wants = 0;
+    pthread_mutex_unlock(&g_watch_lock);
+    say_no_relief();
+    return 0;
+  }
   if (s) {
-    if (s->by) { /* outside, and so it stays while this one has the lock */
-      gate_known_shut(s->by);
-      helm *was = s->by;
+    helm *was = s->by;
+    if (was) { /* outside, and so it stays while this one has the lock */
+      gate_known_shut(was);
       helm_parts(was, s);
-      __atomic_store_n(&was->sched, NULL, __ATOMIC_RELEASE);
       g_helm_took = now_ns() - g_helm_called;
     }
+    if (!RINGLESS(s)) {
+#ifdef PION_AIO_TESTING
+      if (!was) say_last("aio: io_uring takeover without owner\n");
+#endif
+      was->old_ring = s->r;
+      was->old_next = g_old_rings;
+      g_old_rings = was;
+      atomic_fetch_add(&g_rings_left, 1);
+      was->old_ops = ring_drain_taken(s, &was->old_ring);
+      s->r = new_r;
+      new_r.fd = -1;
+      s->armed = 0;
+      s->aio.armed = 0;
+    }
+    if (was) __atomic_store_n(&was->sched, NULL, __ATOMIC_RELEASE);
     s->wants = 0;
     s->by = h;
     h->may = 1;
@@ -241,11 +318,14 @@ static int helm_takes(const sched *whose) {
     s->cur = &s->first;
     __atomic_store_n(&t_sched, s, __ATOMIC_RELAXED);
     gate_opens();
+    TOOK(0); /* `pion_aio_test_alone` is true from here on */
   }
   pthread_mutex_unlock(&g_watch_lock);
+  if (new_r.fd >= 0) ring_keep(&new_r, -1, 0);
   if (!s) return 0;
   pthread_sigmask(SIG_SETMASK, &s->signals, NULL);
-  TOOK(0);
+  if (s->bell_missed) { s->bell_missed = 0; sched_heard(s); }
+  if (s->aio.inflight || s->aio_missed) { s->aio_missed = 0; aio_drain(s); }
   if (helm_park()) helm_over();
   return 1;
 }
@@ -286,6 +366,7 @@ static JUMP PLAIN void held_back(void) {
 /* Its task is over, and so is it: what `fiber_over` does, from a thread that has nothing else of the others. */
 static AWAY stack *held_ends(void) {
   helm *h = &t_helm;
+  old_ring_clean(h);
   fiber *me = h->held;
 #ifdef PION_AIO_TESTING
   if (me->checked) say_last("aio: one that is held is still checked\n");
@@ -312,7 +393,7 @@ static JUMP PLAIN void held_over(void) {
   fiber_landed(); /* as another task, which got this stack */
 }
 /* The running task is bound to this thread and about to wait. 0: the others are at another thread from here on, and it waits as a thread
- * does. 1: they have to stay, and it waits among them. */
+ * does. 1: they have to stay, and it waits among them. Only `strict` (`Auto` + `Fibers`, always epoll on Linux) calls this. */
 static AWAY int helm_give(void) {
   helm *h = &t_helm;
   sched *s = t_sched;
@@ -327,7 +408,7 @@ static AWAY int helm_give(void) {
     gate_closes(1);
     hands_call();
     pthread_mutex_unlock(&g_watch_lock);
-    if (!hand_take(&g_relief, s)) { TOOK(2); return 0; }
+    if (!hand_take_ex(&g_relief, s, call, 0)) { TOOK(2); return 0; }
     gap(18);
     pthread_mutex_lock(&g_watch_lock);
     stay = s->wants == call; /* else one has them that was called before, when this thread was held up, or had them */
@@ -342,7 +423,8 @@ static AWAY int helm_give(void) {
       gate_opens();
     }
     pthread_mutex_unlock(&g_watch_lock);
-    if (stay) say_no_relief();
+    if (!stay) { TOOK(2); return 0; }
+    say_no_relief();
   }
   if (stay) me->stuck = (uint32_t)s->switches; /* it tries again before its next wait */
   return stay;
@@ -376,6 +458,7 @@ static AWAY int stays_late(void) {
     pthread_mutex_unlock(&g_watch_lock);
     if (s) return 1;
   }
+  if (h->old_ring.fd >= 0) old_ring_clean(h);
   return h->held ? 3 : 0; /* that it has none it was told as the last thing, so all of `h` is there */
 }
 /* The same, but if the others are at another thread it goes there first. */

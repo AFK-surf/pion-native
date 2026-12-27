@@ -21,7 +21,6 @@
 #define __NR_epoll_pwait2 441
 #endif
 #define IN_VAIN 4 /* a power of two, or `in_set.of` has no room for it: handles have 62 bits */
-#define READ_LONG 50000 /* ns: a small one from memory takes a tenth of that, one from the disk more */
 #ifdef PION_AIO_TESTING
 static _Atomic int64_t g_in_vain;
 int64_t pion_aio_test_in_vain(void) { return atomic_load(&g_in_vain); }
@@ -134,7 +133,7 @@ static void epoll_ask(sched *s, int64_t wait) {
   e->tried = 0;
   s->unasked = 0;
   wait = timer_wait(s, wait);
-  int rests = ask_rests(s, wait, e->waits, e->asked, &now);
+  int rests = ask_rests(s, wait, e->waits + s->aio.inflight, e->asked, &now);
   if (rests && (atomic_load_explicit(&s->posted, memory_order_relaxed) || atomic_load_explicit(&s->told, memory_order_relaxed))) sched_heard(s);
   if (!rests) {
     if (wait) {
@@ -148,7 +147,8 @@ static void epoll_ask(sched *s, int64_t wait) {
   if (s->crewed || s->timers) s->now = turns_now(); /* nobody else needs it */
   while (n > 0) {
     for (int i = 0; i < n; i++) {
-      if (ev[i].data.u64) epoll_told(e, ev[i].data.u64, ev[i].events);
+      if (ev[i].data.u64 == UD_AIO) { drain(s->aio.fd); aio_drain(s); }
+      else if (ev[i].data.u64) epoll_told(e, ev[i].data.u64, ev[i].events);
       else sched_heard(s);
       fed |= ev[i].data.u64 != 0;
     }
@@ -197,18 +197,4 @@ static AWAY int32_t epoll_poll(int fd, short events, slot *of, int64_t deadline)
   gap(12);
   fiber_park(s);
   return me->res;
-}
-
-/* What the system has in memory is read at once, and what it has not goes to the threads of the `Io`. Some file systems do not
- * say which it is (`tmpfs`, and what a container sees as its own disk): there small reads are watched, as writes are. */
-static int32_t epoll_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
-  int32_t n;
-  int done = 0;
-  if (s->direct || kind == PION_AIO_SYNC) return file_elsewhere(kind, s, p, len, at);
-  if (kind == PION_AIO_READ) done = read_at_once(s, p, len, at, &n);
-  if (!done && (kind == PION_AIO_WRITE || errno == EOPNOTSUPP)) done = file_watched(kind, s, p, len, at, kind == PION_AIO_READ ? READ_LONG : WRITE_LONG, &n);
-  if (!done) return file_elsewhere(kind, s, p, len, at);
-  AT_ONCE();
-  fiber_turn_amid();
-  return n;
 }

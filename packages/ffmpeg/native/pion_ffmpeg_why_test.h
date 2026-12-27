@@ -10,6 +10,95 @@ static void why_has(int64_t rc, int64_t want, const char *words, int line) {
 }
 #define WHY_HAS(rc, want, words) why_has(rc, want, words, __LINE__)
 
+// Audio interleaved ahead of video in ASF can put the last timestamp of a packet before its first. FFmpeg then aborts.
+static void test_asf_preload(void) {
+    if (av_guess_format("asf", NULL, NULL) == NULL) {
+        printf("skipped: ASF, not in this build\n");
+        return;
+    }
+    char path[512], to[512], both[2300];
+    static const char ahead[] = "audio_preload=2000000";
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] =
+        {1, W, H, FPS, 1, 300000, 1, 0, 0, 1, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0};
+    FILE *f = fopen(at(path, "stay.wmv"), "wb");
+    CHECK(f != NULL && fputs("stay", f) >= 0 && fclose(f) == 0);
+    WHY_HAS(writer(path, NAMES("\0audio_preload=2000000\0wmv2\0\0\0wmav2\0"), cfg), PION_FFMPEG_E_BAD_OPTION, "audio_preload");
+    if (av_guess_format("asf_stream", NULL, NULL) != NULL) {
+        WHY_HAS(writer(NULL, NAMES("asf_stream\0audio_preload=500+500\0wmv2\0\0\0wmav2\0"), cfg), PION_FFMPEG_E_BAD_OPTION, "audio_preload");
+    }
+    if (av_guess_format("segment", NULL, NULL) != NULL) {
+        WHY_HAS(writer(at(to, "%03d.wmv"), NAMES("segment\0audio_preload=1\0wmv2\0\0\0wmav2\0"), cfg), PION_FFMPEG_E_BAD_OPTION, "audio_preload");
+        WHY_HAS(writer(at(to, "%03d.bin"), NAMES("segment\0segment_format=asf\nsegment_format_options=audio_preload=5\nreset_timestamps=1\0wmv2\0\0\0wmav2\0"),
+                       cfg), PION_FFMPEG_E_BAD_OPTION, "audio_preload");
+    }
+    if (av_guess_format("ssegment", NULL, NULL) != NULL) {
+        WHY_HAS(writer(at(to, "%03d.wma"), NAMES("ssegment\0audio_preload=2000000\0wmv2\0\0\0wmav2\0"), cfg), PION_FFMPEG_E_BAD_OPTION, "audio_preload");
+    }
+    int64_t h = remuxer(path, PION_FFMPEG_COPY_ALL);
+    WHY_HAS(pion_ffmpeg_remux_options(h, ahead, sizeof(ahead) - 1), PION_FFMPEG_E_BAD_OPTION, "audio_preload");
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    h = pion_ffmpeg_transcode_open(1);
+    CHECK(h > 0);
+    WHY_HAS(tc_output(h, &(tc_out_t){.path = path, .options = ahead, .video = "wmv2", .audio = "wmav2"}), PION_FFMPEG_E_BAD_OPTION, "audio_preload");
+    EQ(pion_ffmpeg_transcode_close(h), 0);
+    int64_t len = 0;
+    uint8_t *bytes = slurp(path, &len);
+    CHECK(len == 4 && memcmp(bytes, "stay", 4) == 0);
+    free(bytes);
+    if (av_guess_format("tee", NULL, NULL) != NULL) {
+        // The name of the test directory contains a backslash. Give tee two, as in its own list of outputs.
+        char *first = NULL, *last = NULL;
+        CHECK(av_escape(&first, at(to, "first.mkv"), "|", AV_ESCAPE_MODE_BACKSLASH, 0) >= 0);
+        CHECK(av_escape(&last, path, "|", AV_ESCAPE_MODE_BACKSLASH, 0) >= 0);
+        snprintf(both, sizeof(both), "%s|[f=asf:audio_preload=1]%s", first, last);
+        WHY_HAS(writer(both, NAMES("tee\0\0wmv2\0\0\0wmav2\0"), cfg), PION_FFMPEG_E_BAD_OPTION, "audio_preload");
+        snprintf(both, sizeof(both), "%s|[f=asf]%s", first, last);
+        WHY_HAS(writer(both, NAMES("tee\0audio_preload=1\0wmv2\0\0\0wmav2\0"), cfg), PION_FFMPEG_E_BAD_OPTION, "audio_preload");
+        WHY_HAS(pion_ffmpeg_writer_open_url(both, (int64_t)strlen(both), NAMES("file\0audio_preload=2000000\n"), 5000, 0,
+                                             NAMES("tee\0\0wmv2\0\0\0wmav2\0"), cfg, NULL, 0, (int64_t[2]){0}, NULL, 0),
+                PION_FFMPEG_E_BAD_OPTION, "audio_preload");
+        if (av_guess_format("segment", NULL, NULL) != NULL) {
+            snprintf(both, sizeof(both), "%s|[f=segment:segment_format=asf:reset_timestamps=1:segment_format_options=audio_preload=2000000]%s%%03d", first, last);
+            WHY_HAS(writer(both, NAMES("tee\0\0wmv2\0\0\0wmav2\0"), cfg), PION_FFMPEG_E_BAD_OPTION, "audio_preload");
+        }
+        CHECK(access(to, F_OK) != 0);
+        int64_t size = 0;
+        uint8_t *after = slurp(path, &size);
+        CHECK(size == 4 && memcmp(after, "stay", 4) == 0);
+        free(after);
+        if (avcodec_find_encoder_by_name("wmv2") != NULL && avcodec_find_encoder_by_name("wmav2") != NULL) {
+            snprintf(both, sizeof(both), "%s|[f=asf:audio_preload=0]%s", first, last);
+            make_frames(both, NAMES("tee\0\0wmv2\0\0\0wmav2\0"), 300000, 12);
+            for (int i = 0; i < 2; i++) {
+                heard_t got = sounds_again(i == 0 ? to : path, 1, 0, 0);
+                CHECK(got.shown == 12 && got.bytes >= RATE * 4 / 3);
+            }
+            EQ(remove(to), 0);
+        }
+        av_free(last);
+        av_free(first);
+    }
+    EQ(remove(path), 0);
+    // The same option works in Matroska, and zero leaves ASF alone.
+    make_frames(at(to, "early.mkv"), NAMES("\0audio_preload=2000000\0mpeg4\0\0\0" AAC), 300000, 12);
+    heard_t heard = sounds_again(to, 1, 0, 0);
+    CHECK(heard.shown == 12 && heard.bytes >= RATE * 4 / 3);
+    EQ(remove(to), 0);
+    if (av_guess_format("segment", NULL, NULL) != NULL) {
+        // An explicit choice of container overrides the suffix.
+        make_frames(at(to, "early%02d.wmv"), NAMES("segment\0segment_format=matroska\naudio_preload=2000000\0mpeg4\0\0\0" AAC), 300000, 12);
+        heard = sounds_again(at(to, "early00.wmv"), 1, 0, 0);
+        CHECK(heard.shown == 12 && heard.bytes >= RATE * 4 / 3);
+        EQ(remove(to), 0);
+    }
+    if (avcodec_find_encoder_by_name("wmv2") != NULL && avcodec_find_encoder_by_name("wmav2") != NULL) {
+        make_frames(path, NAMES("\0audio_preload=0\0wmv2\0\0\0wmav2\0"), 300000, 12);
+        heard = sounds_again(path, 1, 0, 0);
+        CHECK(heard.shown == 12 && heard.bytes >= RATE * 4 / 3);
+        EQ(remove(path), 0);
+    }
+}
+
 static void test_why(void) {
     char path[512], other[512], said[512];
     make(at(path, "y.mp4"), NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0" AAC), 0);

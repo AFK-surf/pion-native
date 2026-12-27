@@ -1,0 +1,2 @@
+| Writing WMV, WMA or ASF with `audio_preload` greater than zero could end the process | `Writer`, `Remuxer` and `Transcoder` refuse the option with `BadOption` before opening the file. `Writer` checks ASF outputs of `tee` and `segment` too | Omit `audio_preload` or set it to `0` |
+| 写 WMV、WMA 或 ASF 时，`audio_preload` 大于零可能让程序直接退出 | `Writer`、`Remuxer` 和 `Transcoder` 在打开文件前就报 `BadOption`。`Writer` 还会检查 `tee` 和 `segment` 写出的 ASF | 去掉 `audio_preload` 或设为 `0` |

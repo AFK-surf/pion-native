@@ -120,7 +120,7 @@ What can fail returns `Result[.., FfmpegError]`. `message()` describes any of th
 | `NoCodec` | This build of FFmpeg has no such decoder or encoder; `message()` names it. `has_decoder` and `has_encoder` tell beforehand |
 | `Limit` | Too large: a picture above 2^28 pixels or 65,535 on a side, a graph of more than 1024 filters, or a copy for which more than 64 MiB would have to wait in memory |
 | `Finished` | The writer is finished, or an earlier call on it failed. Only `close` is left |
-| `BadOption` | The encoder has no option of that name, or it cannot have that value |
+| `BadOption` | The encoder or container has no option of that name, or it cannot have that value |
 | `NoMemory` | The system gave no memory |
 | `NotFound` | There is no such file |
 | `InvalidData` | The input is damaged, or no media file. After it `read_frame` can be called again, and goes on behind the damage |
@@ -149,7 +149,7 @@ pub enum FfmpegError {
   Limit
   /// The writer is finished, or an earlier call on it failed.
   Finished
-  /// An encoder option that the encoder does not have.
+  /// An encoder or container option that is unknown or cannot take the given value.
   BadOption
   NoMemory
   NotFound
@@ -1791,7 +1791,7 @@ pub struct WriterConfig {
   /// The container (`mp4`, `matroska`). Empty: the file name decides.
   pub format : String
   /// Options of the container: `[("movflags", "frag_keyframe+empty_moov")]` for an MP4 that can be played while it
-  /// is being written.
+  /// is being written. For ASF (including WMV and WMA), omit `audio_preload` or set it to `0` (`BadOption` otherwise).
   pub options : Array[(String, String)]
   /// MP4 and MOV (else `COPY_MP4_ONLY`): puts the index at the beginning, so that a player can start before it has
   /// the whole file. `finish` then writes the file a second time.

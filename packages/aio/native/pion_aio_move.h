@@ -69,6 +69,7 @@ static void lap_begin(sched *s, int64_t now) {
 static void fiber_arrived(sched *s, fiber *f) {
   f->moves = 0;
   f->nth = 0;
+  f->seen = 0;
   here_add(s, f);
   s->lap.since = 0; /* with more to do than what it measured so far */
 }

@@ -67,10 +67,10 @@ void pion_rc_set_tid(uint64_t tid) {
   if ((t_tid = tid)) CHECK(!atomic_exchange(&g_tid_on[tid], 1));
 }
 
-int32_t pion_aio_test_at_once(int32_t slow, int32_t waited), pion_aio_test_switches(void), pion_aio_test_asks(int32_t *shown);
+int32_t pion_aio_test_at_once(int32_t slow, int32_t waited), pion_aio_test_switches(void), pion_aio_test_asks(int32_t *shown), pion_aio_test_waits_first(void), pion_aio_test_counted(void);
 void pion_aio_test_small_ring(int32_t room);
 int32_t pion_aio_test_owned(void), pion_aio_test_looks_after(int fd);
-void pion_aio_test_turns(int32_t crowd, int64_t round), pion_aio_test_tick(int64_t ns);
+void pion_aio_test_turns(int32_t crew, int32_t far, int64_t round), pion_aio_test_tick(int64_t ns);
 int64_t pion_aio_test_now(int64_t more);
 int64_t pion_aio_test_crew(int32_t n, int32_t before, int32_t early, int64_t us);
 int32_t pion_aio_test_many(int32_t n);
@@ -1143,7 +1143,7 @@ static void test_fiber_overdue(int64_t io) {
   int raw;
   int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), quiet = pair(io, l, &raw);
   feed_on(io, 1);
-  pion_aio_test_turns(1, 0); /* one is a crowd */
+  pion_aio_test_turns(1, 1, 0); /* one is a crew, and far from its last turn as soon as another one had one */
   for (int k = 0; k < 2; k++) {
     int64_t late = 0;
     for (int i = 0; late < 30000000; i++) { /* on a busy machine the time may have passed before it computes */
@@ -1160,7 +1160,7 @@ static void test_fiber_overdue(int64_t io) {
       IS(j[1].got, 0);
     }
   }
-  pion_aio_test_turns(0, 0);
+  pion_aio_test_turns(0, 0, 0);
   feed_off(io);
   hang_up(raw);
   pion_aio_close(io, quiet);
@@ -1172,7 +1172,7 @@ static void test_fiber_overdue(int64_t io) {
 enum { COMING = 80, FEW = 16 /* places in a small ring */ };
 static struct {
   const char *what;
-  int all, busy, looks, before; /* so many wait, others go on, may it take, and rounds of all until they wait */
+  int all, busy, looks, before, bytes; /* so many wait, others go on, may it take, rounds of all until they wait, and so much comes for each */
   int came, over, late, rounds, from;
   int64_t at;
   _Atomic int go, there;
@@ -1191,12 +1191,13 @@ static void goes_on(fjob *j) {
 }
 /* A look each 32 rounds, which finds 20 at least of many (Linux 6.13 and later; the rest shows), and then the others have their turn
  * first. With 32 and more that can go on the next one may be put off, for twice as many rounds as were told of last, yet
- * only once the kernel was asked: that is each time where it does not show when it is worth it, and for a batch. */
+ * only once the kernel was asked: that is each time where it does not show when it is worth it, and for a batch. For each byte
+ * a task stands in line once. */
 static void has_come(int batch) {
   int took = g_look.from ? g_look.rounds - g_look.from : 0, looks = g_look.looks + g_look.came / 20;
   int32_t shown, many = g_look.busy >= 32;
   pion_aio_test_asks(&shown);
-  int most = (many && (!shown || batch || g_look.all > 1) ? 64 : 32) * looks + g_look.busy + (many ? 2 * g_look.all : 0) + 8;
+  int most = (many && (!shown || batch || g_look.all > 1) ? 64 : 32) * looks + g_look.bytes * g_look.busy + (many ? 2 * g_look.all : 0) + 8;
   if (took > most && !g_look.late++) fprintf(stderr, "%s, %d busy: number %d of %d after %d rounds, not %d\n", g_look.what, g_look.busy, g_look.came, g_look.all, took, most);
   if (++g_look.came == g_look.all) g_look.over = 1;
 }
@@ -1204,6 +1205,11 @@ static void by_net(fjob *j) {
   char x;
   IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
   has_come(0);
+}
+static void by_net_twice(fjob *j) { /* the kernel is asked for the second one while the others go on, even if that is a single one */
+  char x;
+  IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
+  by_net(j);
 }
 #ifndef _WIN32 /* there another thread waits for it, and nobody knows when that one gets its turn */
 static void by_batch(fjob *j) { /* a ring of its own, for which the thread waits in the other one */
@@ -1233,7 +1239,7 @@ static void *brings_there(void *p) {
   const int *raw = (const int *)(uintptr_t)j->a;
   while (!atomic_load(&g_look.go)) {}
   if (j->in) IS(__wrap_pion_chan_send(j->in, 1), 1);
-  for (int i = 0; raw && i < g_look.all; i++) CHECK(put(raw[i], "x", 1) == 1);
+  for (int i = 0; raw && i < g_look.all; i++) CHECK(put(raw[i], "xx", (size_t)g_look.bytes) == g_look.bytes);
   if (raw) are_through(raw, g_look.all);
   atomic_store(&g_look.there, 1);
   return NULL;
@@ -1255,28 +1261,29 @@ static void lets_come(fjob *j) {
 }
 static void test_fiber_looked_for(int64_t io) {
   static int raw[COMING];
-  static fjob j[1 + COMING + 40];
+  static fjob j[1 + COMING + 200];
   int64_t c[COMING], l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   for (int i = 0; i < COMING; i++) c[i] = pair(io, l, &raw[i]);
   static const struct { const char *what; void (*f)(fjob *); int all, looks, limit, room; } ways[] = {
-      {"from the net", by_net, 1, 1, 0, 0}, {"much from the net", by_net, COMING, 2, 0, 0},
+      {"from the net", by_net, 1, 1, 0, 0}, {"much from the net", by_net, COMING, 2, 0, 0}, {"twice from the net", by_net_twice, 1, 2, 0, 0},
+      {"much twice from the net", by_net_twice, COMING, 4, 0, 0},
 #ifndef _WIN32
       {"from the net in a batch", by_batch, 1, 2, 0, 0},
 #endif
       {"from a thread", by_thread, 1, 1, 0, 0}, {"a time", by_time, 1, 1, 3, 0}, {"a limit", by_limit, 1, 2, 30, 0},
       /* Two answers for each, and the kernel keeps for itself what has no place. */
       {"more limits than places", by_limit, COMING, 4 + 2 * COMING / FEW, 30, FEW}};
-  static const int busy[] = {0, 1, 2, 40};
-  pion_aio_test_turns(1 << 30, 0); /* one by one: a crew of those that are busy would go on for a while */
+  static const int busy[] = {0, 1, 2, 40, 200};
+  pion_aio_test_turns(0, 1 << 30, 0); /* one by one: a crew of those that are busy would go on for a while */
   /* What takes no time comes now and then between two looks. */
-  for (size_t w = 0; w < sizeof ways / sizeof *ways; w++) for (int k = 0; k < 4; k++) for (int at = 0; at < (ways[w].limit ? 1 : 8); at += TIMES(1, 4)) {
+  for (size_t w = 0; w < sizeof ways / sizeof *ways; w++) for (int k = 0; k < 5; k++) for (int at = 0; at < (ways[w].limit ? 1 : 8); at += TIMES(1, 4)) {
     int n = ways[w].all;
     chan *in = CHAN(1);
     memset(&g_look, 0, sizeof g_look);
-    g_look.what = ways[w].what, g_look.all = n, g_look.busy = busy[k], g_look.looks = ways[w].looks, g_look.before = 200 + 5 * at;
+    g_look.what = ways[w].what, g_look.all = n, g_look.busy = busy[k], g_look.looks = ways[w].looks, g_look.before = 200 + 5 * at, g_look.bytes = 1 + (ways[w].f == by_net_twice);
     pion_aio_test_small_ring(ways[w].room);
     IS(pion_aio_group_enter(io), 0);
-    j[0] = (fjob){.f = lets_come, .io = io, .a = ways[w].f == by_net || ways[w].f == by_batch ? (int64_t)(uintptr_t)raw : 0, .in = ways[w].f == by_thread ? in : NULL, .limit = ways[w].limit};
+    j[0] = (fjob){.f = lets_come, .io = io, .a = ways[w].f == by_net || ways[w].f == by_net_twice || ways[w].f == by_batch ? (int64_t)(uintptr_t)raw : 0, .in = ways[w].f == by_thread ? in : NULL, .limit = ways[w].limit};
     for (int i = 0; i < n; i++) { j[i + 1] = (fjob){.f = ways[w].f, .io = io, .a = c[i], .in = in}; fgo(&j[i + 1]); }
     for (int i = 0; i < busy[k]; i++) { j[n + 1 + i] = (fjob){.f = goes_on, .io = io}; fgo(&j[n + 1 + i]); }
     fgo(&j[0]);
@@ -1287,7 +1294,7 @@ static void test_fiber_looked_for(int64_t io) {
     if (!ways[w].limit) CHECK(!pthread_join(g_look.by, NULL));
     pion_rc_dec(in);
   }
-  pion_aio_test_turns(0, 0);
+  pion_aio_test_turns(0, 0, 0);
   for (int i = 0; i < COMING; i++) { hang_up(raw[i]); pion_aio_close(io, c[i]); }
   pion_aio_close(io, l);
 }
@@ -1490,7 +1497,7 @@ static void test_fiber_fair(int64_t io, int hot) {
     j[i] = (fjob){.f = i < hot ? eats : quiet_one, .io = io, .a = pair(io, l, &raw[i])};
     if (i < hot) CHECK(put(raw[i], much, sizeof much) == sizeof much);
   }
-  pion_aio_test_turns(1 << 30, 0); /* one by one */
+  pion_aio_test_turns(0, 1 << 30, 0); /* one by one */
   g_peer = raw[hot];
   atomic_store(&g_eaten, 0);
   atomic_store(&g_before, -1);
@@ -1498,11 +1505,16 @@ static void test_fiber_fair(int64_t io, int hot) {
   fgo(&j[hot]);
   for (int i = 0; i < hot; i++) fgo(&j[i]);
   pion_aio_group_exit();
-  pion_aio_test_turns(0, 0);
+  pion_aio_test_turns(0, 0, 0);
   if (getenv("SHOW")) fprintf(stderr, "%d hot: %d before\n", hot, atomic_load(&g_before));
   for (int i = 0; i <= hot; i++) { pion_aio_close(io, j[i].a); hang_up(raw[i]); }
   pion_aio_close(io, l);
-  CHECK(atomic_load(&g_before) >= 0 && atomic_load(&g_before) <= 6 * hot);
+#ifdef __linux__
+  int most = g_ringless ? 6 * hot : hot; /* with a ring whoever had to wait goes in front of those that were done at once */
+#else
+  int most = 6 * hot;
+#endif
+  CHECK(atomic_load(&g_before) >= 0 && atomic_load(&g_before) <= most);
 }
 /* Starts `all`, the first `n` of which sleep for `g_nap` ms, and lets nobody go on until the time of these is over for `late` ms.
  * On a slow machine the first may be awake before the last one sleeps: then once more, for longer. */
@@ -1603,14 +1615,15 @@ static chan *g_talk[1000];
 static int64_t rush_us(void) { return g_rush.tick ? pion_aio_test_now(0) / 1000 : worked_us(); }
 /* What each of them does all the time: something new comes for it (`EATS`), which it answers (`ANSWERS`), or after which it
  * waits for 1 ms (`THINKS`). The kernel has nothing for the others: they compute for a little and let everybody go
- * (`COMPUTES`), or two of them send each other messages (`TALKS`). With `HALVES` one half eats and the other half talks. Those
- * that compute or talk have no crews until the kernel tells of something, for whomever, and `round` after that none again. */
+ * (`COMPUTES`), or two of them send each other messages. These have no vote for crews, so the other half computes (`TALKS`), or eats
+ * (`HALVES`). Those that compute or talk have no crews until the kernel tells of something, for whomever, and `round` after that
+ * the last one. */
 enum { EATS, ANSWERS, THINKS, HALVES, COMPUTES, TALKS };
 static int rush(fjob *j) {
   char x;
   int64_t v;
-  if (g_rush.kind == TALKS || (g_rush.kind == HALVES && !(j->nth & 2))) return __wrap_pion_chan_send(g_talk[j->nth ^ 1], 1) == 1 && __wrap_pion_chan_recv(g_talk[j->nth], &v) == 1;
-  if (g_rush.kind == COMPUTES) {
+  if ((g_rush.kind == TALKS || g_rush.kind == HALVES) && !(j->nth & 2)) return __wrap_pion_chan_send(g_talk[j->nth ^ 1], 1) == 1 && __wrap_pion_chan_recv(g_talk[j->nth], &v) == 1;
+  if (g_rush.kind >= COMPUTES) {
     if (!g_rush.tick) works(2);
     return !pion_aio_check(j->io);
   }
@@ -1623,14 +1636,16 @@ static void is_there(int fd) { /* on macOS a thread of the system's brings it */
   struct pollfd p = {.fd = fd, .events = POLLIN};
   IS(poll(&p, 1, 20000), 1);
 }
-static int rush_on(int64_t t) { return g_rush.turns < TIMES(20000, 10000) || t < g_rush.end || g_rush.left; }
+static int rush_on(int64_t t) { /* with `HALVES` those that eat have only one of some 60 turns */
+  return g_rush.turns < TIMES(20000, 10000) * (g_rush.kind == HALVES ? 5 : 1) || t < g_rush.end || g_rush.left || !g_rush.asked;
+}
 static void rushes(fjob *j) {
   int me = j->nth, began = g_rush.turns; /* one that comes late: who starts them lets the others go first (`AHEAD`) */
   for (int64_t t = rush_us(), now; rush_on(t) && rush(j); t = now) {
     now = rush_us();
     if (now - t > j->got) j->got = now - t;
     int nth = ++g_rush.turns, gap = nth - (g_rush.last[me] ? g_rush.last[me] : began), older = 0;
-    if (gap > CROWDED / 2 && rush_on(now)) { /* it comes from the line: few should have waited longer */
+    if (gap > CROWDED / 2 && nth > 4 * CROWDED && rush_on(now)) { /* it comes from the line, and by now there are crews: few should have waited longer */
       for (int i = 0; i < CROWDED; i++) older += g_rush.last[i] && g_rush.last[i] < g_rush.last[me]; /* 0: what it waits for first may have come just now */
       if (older > g_rush.older) g_rush.older = older;
     }
@@ -1641,14 +1656,14 @@ static void rushes(fjob *j) {
       if (g_rush.tick) pion_aio_test_now(g_rush.hog * 1000);
       else while (worked_us() < now + g_rush.hog) {}
     }
-    if (nth >= 4 * CROWDED && !g_rush.left && !g_rush.asked) {
+    if (nth >= 4 * CROWDED * (g_rush.kind == TALKS ? 32 : 1) && !g_rush.left && !g_rush.asked) { /* those that talk have some 32 turns in a row */
       if (g_rush.kind >= COMPUTES) IS(pion_aio_test_stay(), 0);
       CHECK(put(g_rush.peer, "x", 1) == 1);
       is_there(g_rush.fd);
       g_rush.asked = rush_us();
-      if (g_rush.kind >= COMPUTES && g_rush.tick) g_rush.end = g_rush.asked + g_rush.round * 3 / 2;
+      if (g_rush.kind >= COMPUTES && g_rush.tick) g_rush.end = g_rush.asked + g_rush.round * 7 / 4;
     }
-    if (g_rush.kind >= COMPUTES && g_rush.tick && !g_rush.stay && g_rush.asked && now > g_rush.asked + g_rush.round * 5 / 4) g_rush.stay = (int)pion_aio_test_stay();
+    if (g_rush.kind >= COMPUTES && g_rush.tick && !g_rush.stay && g_rush.asked && now > g_rush.asked + g_rush.round * 3 / 2) g_rush.stay = (int)pion_aio_test_stay();
   }
   __wrap_pion_chan_close(g_talk[me ^ 1]);
 }
@@ -1656,6 +1671,77 @@ static void comes_once(fjob *j) {
   char x;
   IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
   g_rush.late = rush_us() - g_rush.asked;
+}
+/* Back and forth over the border: a hundred connections always have something, and to two hundred others it comes all at once, again and
+ * again. While all go on they are far apart (`FAR_APART` is 200 here), and there are crews; the hundred alone are near each other, and
+ * there are none. Whoever is in the middle of something when that changes gets each byte, once and in order, and nobody is left behind.
+ * The clock goes by turns. */
+enum { TIDE_KEPT = 100, TIDE_COMES = 200, TIDE_BYTES = 40, TIDES = TIMES(20, 5), TIDE_TURNS = 8000 /* turns: some laps of all that are in */ };
+static struct { int raw[TIDE_KEPT + TIDE_COMES], eaten, over; } g_tide;
+static char tide_of(int64_t nth, int i) { return (char)(nth * 7 + i); }
+static void tide_comes(int nth, int from, int n) {
+  static char p[20000];
+  for (int i = 0; i < n; i++) p[i] = tide_of(nth, from + i);
+  CHECK(put(g_tide.raw[nth], p, (size_t)n) == n);
+}
+static void eats_tide(fjob *j) {
+  char x;
+  int64_t n;
+  for (; (n = pion_aio_recv(j->io, j->a, &x, 1, 20000)) == 1 && !g_tide.over; g_tide.eaten += j->nth >= TIDE_KEPT) CHECK(x == tide_of(j->nth, (int)j->got++));
+  IS(n, g_tide.over ? n : 1);
+}
+static void moves_tide(fjob *j) {
+  for (int i = 0; i < TIDES; i++) {
+    for (int k = TIDE_KEPT; k < TIDE_KEPT + TIDE_COMES; k++) tide_comes(k, i * TIDE_BYTES, TIDE_BYTES);
+    pion_aio_test_waits_first();
+    while (g_tide.eaten < (i + 1) * TIDE_COMES * TIDE_BYTES) IS(pion_aio_check(j->io), 0);
+    CHECK(pion_aio_test_stay() >= 64);
+    CHECK(pion_aio_test_waits_first() > 0); /* whose time is over has to stand in line first */
+    for (int k = 0; k < 2; k++) { /* the first while is for them to see that they are near again */
+      int32_t shown, asks = -pion_aio_test_asks(&shown);
+      pion_aio_test_waits_first();
+      for (int32_t at = pion_aio_test_switches(); pion_aio_test_switches() - at < TIDE_TURNS;) IS(pion_aio_check(j->io), 0);
+      asks += pion_aio_test_asks(&shown);
+      int64_t stay = pion_aio_test_stay();
+      int32_t waits = pion_aio_test_waits_first();
+      if (!k) continue;
+      IS(stay, 0);
+#ifdef __linux__
+      if (g_ringless) continue;
+      CHECK(asks <= TIDE_TURNS / TIDE_KEPT + 10); /* once for a round of all of them */
+      IS(waits, 0); /* what lies there already each has at once */
+#else
+      (void)asks;
+      (void)waits;
+#endif
+    }
+  }
+  g_tide.over = 1;
+  for (int k = TIDE_KEPT; k < TIDE_KEPT + TIDE_COMES; k++) CHECK(put(g_tide.raw[k], "x", 1) == 1);
+}
+static void test_fiber_tide(int64_t io) {
+  static fjob j[TIDE_KEPT + TIDE_COMES + 1];
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  memset(&g_tide, 0, sizeof g_tide);
+  for (int i = 0; i < TIDE_KEPT + TIDE_COMES; i++) {
+    j[i] = (fjob){.f = eats_tide, .io = io, .a = pair(io, l, &g_tide.raw[i]), .nth = i};
+    if (i < TIDE_KEPT) tide_comes(i, 0, 20000);
+  }
+  j[TIDE_KEPT + TIDE_COMES] = (fjob){.f = moves_tide, .io = io};
+  pion_aio_test_turns(0, 200, 0);
+  pion_aio_test_stay();
+  pion_aio_test_tick(2000);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i <= TIDE_KEPT + TIDE_COMES; i++) fgo(&j[i]);
+  pion_aio_group_exit();
+  pion_aio_test_tick(0);
+  pion_aio_test_turns(0, 0, 0);
+  for (int i = 0; i < TIDE_KEPT + TIDE_COMES; i++) {
+    if (i >= TIDE_KEPT) IS(j[i].got, TIDES * TIDE_BYTES);
+    pion_aio_close(io, j[i].a);
+    hang_up(g_tide.raw[i]);
+  }
+  pion_aio_close(io, l);
 }
 /* How long the next crew goes on, in us, when of `n` tasks the first `early` could go on `us` before the others: 64 of them are
  * the first crew, and wait. `before`: so many could do so 1 ms before these, and 64 of them are a crew too. */
@@ -1670,10 +1756,43 @@ static void test_fiber_crew_time(void) {
   };
   for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) IS(pion_aio_test_crew(of[k].n, of[k].before, of[k].early, of[k].us), of[k].stay);
 }
-/* 100 connections have no crews. Once there are any, they go on until fewer than `STILL` can. */
+/* However far apart they are, fewer than a crew have none. Once there are any, they go on until fewer than a crew can. */
 static void test_fiber_many(void) {
-  static const struct { int32_t n, turns; } of[] = {{100, 0}, {111, 0}, {112, 64}, {159, 64}, {160, 128}, {223, 128}, {224, 192}};
+  static const struct { int32_t n, turns; } of[] = {{63, 0}, {64, 64}, {127, 64}, {128, 128}, {191, 128}, {192, 192}};
   for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) IS(pion_aio_test_many(of[k].n), of[k].turns);
+}
+/* When crews begin and when they are over: when most of those that have a turn say that so many others, 300 here, had one since their
+ * last. In each step the tasks from the first number to the second have a turn each, so many times. With the last number they came
+ * from another thread before each (1), or each is a new one where another has been (2). 64 votes and no more, or -1: there are crews. */
+int32_t pion_aio_test_votes(int32_t n, const int32_t (*of)[4], int32_t steps);
+static void test_fiber_votes(void) {
+  static const struct { const char *what; int32_t votes, of[4][4]; } of[] = {
+    {"300 others in between", 64, {{0, 301, 2}}},
+    {"and then all of them once more", -1, {{0, 301, 3}}},
+    {"299 others in between", 0, {{0, 300, 50}}},
+    {"crews, and then only 264 go on", -1, {{0, 301, 3}, {0, 264, 5}}}, /* an eighth nearer is far enough for them to stay */
+    {"crews, and then only 263 go on", 0, {{0, 301, 3}, {0, 263, 5}}},
+    {"crews, and then only 100 go on", 0, {{0, 301, 3}, {0, 100, 3}}},
+    {"crews, and then 50 of them now and 50 then", 0, {{0, 301, 3}, {0, 50, 3}, {50, 100, 3}, {0, 50, 3}}},
+    {"each comes for the first time", 0, {{0, 1000, 1}, {1000, 1500, 1}, {1500, 2000, 1}}},
+    {"40 come for the first time after such votes", 64, {{0, 301, 2}, {1000, 1040, 1}}},
+    {"each is new where another has been", 0, {{0, 1000, 1}, {0, 1000, 1, 2}, {0, 1000, 1, 2}}},
+    {"40 are new where others have been, after such votes", 64, {{0, 301, 2}, {0, 40, 1, 2}}},
+    {"each comes from another thread", 0, {{0, 1000, 1}, {0, 1000, 1, 1}}},
+    {"40 come from another thread after such votes", 64, {{0, 301, 2}, {0, 40, 1, 1}}},
+    {"each comes from another thread, and then goes on at this one", 64, {{0, 1000, 1}, {0, 1000, 1, 1}, {0, 1000, 1}}},
+    {"one comes after a long time", 1, {{1000, 1001, 1}, {0, 10, 100}, {1000, 1001, 1}}},
+    {"and then 200 at once", 1, {{1000, 1001, 1}, {0, 10, 100}, {1000, 1001, 1}, {1100, 1300, 1}}},
+    {"and those that come all the time go on", 0, {{1000, 1001, 1}, {0, 10, 100}, {1000, 1001, 1}, {0, 10, 1}}},
+    {"63 come after a long time", 63, {{1000, 1063, 1}, {0, 10, 100}, {1000, 1063, 1}}},
+  };
+  pion_aio_test_turns(0, 300, 0);
+  for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) {
+    int32_t votes = pion_aio_test_votes(2000, of[k].of, 4); /* a step that is not there has no tasks */
+    if (votes != of[k].votes || getenv("SHOW")) fprintf(stderr, "%s: %d votes for crews, of %d\n", of[k].what, (int)votes, (int)of[k].votes);
+    IS(votes, of[k].votes);
+  }
+  pion_aio_test_turns(0, 0, 0);
 }
 /* Of 64 that begin and sleep the first one sleeps only when all of them have begun, so they do so until about the same time, and
  * the thread wakes up for all of them once. */
@@ -1699,6 +1818,7 @@ int64_t pion_aio_test_mix(int32_t n, int32_t each, int32_t talk, int64_t us, int
 static void test_fiber_mix(void) {
   static const struct { int32_t n, each, talk; int64_t us; } of[] = {
     {500, 500, 1, 2}, {5000, 5000, 1, 2}, {5000, 2, 1, 20}, {5000, 64, 1, 50}, {2000, 64, 1, 200}, {10000, 4, 1, 5}, {10000, 4, 0, 5}, {10000, 20, 0, 5}, {5000, 2, 0, 5},
+    {600, 2, 1, 100}, {900, 3, 1, 50}, {100, 2, 1, 1000}, {1300, 2, 1, 30}, /* so few are near each other, and there are no crews */
   };
   for (int k = 0; k < (int)(sizeof of / sizeof *of); k += TIMES(1, 3)) {
     int64_t turns[2] = {0}, most = pion_aio_test_mix(of[k].n, of[k].each, of[k].talk, of[k].us, turns);
@@ -1721,8 +1841,9 @@ static void test_fiber_order(void) {
   }
 }
 /* Tasks that never wait for anything new: files alone (0), answers that all go out at once (1) or never do (2). So there is
- * a time when all who can go on belong to a crew, and nobody is in line. With files somebody else is told of something. */
-static struct { int kind, n, left, conns, raw[400]; int64_t until; } g_own;
+ * a time when all who can go on belong to a crew, and nobody is in line. They have no vote for crews themselves, so 16 who
+ * are told of something all the time go on until there are some. */
+static struct { int kind, n, left, conns, raw[400], stay; int64_t until; } g_own;
 static void own_work(fjob *j) {
   static char much[1 << 20];
   char p[8];
@@ -1730,8 +1851,14 @@ static void own_work(fjob *j) {
     if (g_own.kind == 0) for (int i = 0; i < 16; i++) IS(pion_aio_read_at(j->io, j->a, (j->nth % 90) * 8, p, 8), 8);
     else IS(pion_aio_send(j->io, j->a, much, sizeof much, g_own.kind == 1 ? 20000 : 5), g_own.kind == 1 ? 0 : PION_AIO_E_TIMED_OUT);
     j->got++;
-  } while (g_own.kind != 1 && now_us() < g_own.until);
+  } while (g_own.kind != 1 && (now_us() < g_own.until || (!g_own.kind && !g_own.stay && j->got < 100)));
   if (!--g_own.left) atomic_store(&g_fed.over, 1);
+}
+static void wants_crews(fjob *j) {
+  while (!atomic_load(&g_fed.over) && !g_own.stay) {
+    eats_one(j->io, j->nth);
+    if (!g_own.stay) g_own.stay = (int)pion_aio_test_stay();
+  }
 }
 static void *reads_all(void *p) { /* the peers: all at once, from when everybody waits */
   static char into[1 << 16];
@@ -1766,7 +1893,7 @@ static int64_t own_file(int64_t io, char name[320], int n, int32_t how) {
 static void test_fiber_own_work(int64_t io, int kind, int n) {
   static fjob j[400];
   static int64_t to[400];
-  fjob fed = {.f = is_fed, .io = io};
+  static fjob fed[16];
   int64_t f = 0, l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   char at[320];
   if (!kind) f = own_file(io, at, 800, 1);
@@ -1786,13 +1913,19 @@ static void test_fiber_own_work(int64_t io, int kind, int n) {
   g_own.until = now_us() + 100000;
   pthread_t peers;
   if (kind == 1) CHECK(!pthread_create(&peers, NULL, reads_all, NULL));
-  if (!kind) feed_on(io, 1);
+  feed_on(io, 16);
+  pion_aio_test_turns(0, 1, 0);
+  pion_aio_test_stay();
+  g_own.stay = 0;
   g_own.left = n;
   IS(pion_aio_group_enter(io), 0);
-  if (!kind) fgo(&fed);
+  for (int i = 0; i < 16; i++) { fed[i] = (fjob){.f = wants_crews, .io = io, .nth = i}; fgo(&fed[i]); }
   for (int i = 0; i < n; i++) fgo(&j[i]);
   pion_aio_group_exit();
-  if (!kind) feed_off(io);
+  pion_aio_test_turns(0, 0, 0);
+  feed_off(io);
+  if (getenv("SHOW")) fprintf(stderr, "own work %d by %d: crews of %d\n", kind, n, g_own.stay);
+  CHECK(kind || g_own.stay); /* the others may all be done before so many can go on at once */
   if (kind == 1) CHECK(!pthread_join(peers, NULL));
   for (int i = 0; i < n; i++) CHECK(j[i].got > 0);
   for (int i = 0; i < g_own.conns; i++) { pion_aio_close(io, to[i]); hang_up(g_own.raw[i]); }
@@ -1809,7 +1942,7 @@ static void test_fiber_own_work(int64_t io, int kind, int n) {
  * within `REST` of the last time. The clock goes by turns, `tick` for each. */
 int32_t pion_aio_test_set_waits(int64_t h);
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) /* ThreadSanitizer takes more than 1 ms for each task that begins */
-enum { NEVER_STOP = 300, SHORTEST = 1000 }; /* of those that talk to each other half can go on, still a crowd */
+enum { NEVER_STOP = 300, SHORTEST = 1000 }; /* of those that talk to each other half can go on, still more than a crew */
 #else
 enum { NEVER_STOP = 1000, SHORTEST = 100 };
 #endif
@@ -1823,11 +1956,11 @@ static void heard_of(void) {
 static int does_more(fjob *j) {
   int64_t v;
   if (g_seen.kind == EATS) eats_one(j->io, j->nth % 16);
-  if (g_seen.kind == COMPUTES) IS(pion_aio_check(j->io), 0);
+  if (g_seen.kind == COMPUTES || (g_seen.kind == TALKS && j->nth & 2)) return !pion_aio_check(j->io);
   return g_seen.kind != TALKS || (__wrap_pion_chan_send(g_talk[j->nth ^ 1], 1) == 1 && __wrap_pion_chan_recv(g_talk[j->nth], &v) == 1);
 }
 static void never_stops(fjob *j) {
-  if (++g_seen.begun == NEVER_STOP && g_seen.crews) pion_aio_test_turns(0, 0); /* with them it takes long until all have begun */
+  if (++g_seen.begun == NEVER_STOP && g_seen.crews) pion_aio_test_turns(0, 100, 0); /* with them it takes long until all have begun */
   while (!g_seen.over && does_more(j)) {
     int32_t now = pion_aio_test_switches();
     int waits = pion_aio_test_set_waits(g_seen.c);
@@ -1864,7 +1997,7 @@ static void test_set_seen(void) {
     g_seen.c = c, g_seen.peer = peer, g_seen.crews = crews, g_seen.kind = (int[]){EATS, COMPUTES, TALKS}[kind];
     for (int i = 0; i < NEVER_STOP; i++) { g_talk[i] = CHAN(1); j[i] = (fjob){.f = never_stops, .io = io, .nth = i}; }
     j[NEVER_STOP] = (fjob){.f = waits_often, .io = io};
-    pion_aio_test_turns(1 << 30, 0);
+    pion_aio_test_turns(0, 1 << 30, 0);
     pion_aio_test_stay();
     pion_aio_test_tick(tick);
     IS(pion_aio_group_enter(io), 0);
@@ -1878,7 +2011,7 @@ static void test_set_seen(void) {
     IS(g_seen.sent, BYTES);
     CHECK(g_seen.late <= most + 1);
   }
-  pion_aio_test_turns(0, 0);
+  pion_aio_test_turns(0, 0, 0);
   feed_off(io);
   IS(pion_aio_shutdown(io), 0);
 }
@@ -1886,8 +2019,8 @@ static void test_set_seen(void) {
 /* Among 300 that compute and one that is told of something one starts many more, and after every `AHEAD` lets them go first. They
  * begin with the crew that is there or in the short line, so it is stopped about once for each `AHEAD` while turns are short. When
  * the crew's time is over before each of them had one, those that it started stand behind the rest of that crew. Meanwhile it has
- * the short line for itself and starts one more each time, up to `AGAIN` times until it stands in the long line. Among 64 there is
- * no crowd, since of those that stand in line most have not begun. */
+ * the short line for itself and starts one more each time, up to `AGAIN` times until it stands in the long line. Among 64 there are
+ * no crews: those are near each other, and what begins in between does not count. */
 static struct { _Atomic int32_t begun; _Atomic int over; int stops, most; } g_births;
 enum { BIRTHS = TIMES(10000, 2500) };
 static void begins(fjob *j) { j->got++; atomic_fetch_add(&g_births.begun, 1); }
@@ -1918,6 +2051,7 @@ static void test_fiber_begins(int64_t io, int n, int tick) {
   fjob fed = {.f = is_fed, .io = io};
   memset(&g_births, 0, sizeof g_births);
   feed_on(io, 1);
+  pion_aio_test_turns(0, 100, 0);
   pion_aio_test_stay();
   pion_aio_test_tick(tick);
   IS(pion_aio_group_enter(io), 0);
@@ -1925,6 +2059,7 @@ static void test_fiber_begins(int64_t io, int n, int tick) {
   for (int i = 0; i < n; i++) { j[i] = (fjob){.f = i == n / 2 ? starts_all : computes_till_then, .io = io}; fgo(&j[i]); }
   pion_aio_group_exit();
   pion_aio_test_tick(0);
+  pion_aio_test_turns(0, 0, 0);
   IS(pion_aio_test_stay() > 0, n == 300);
   feed_off(io);
   if (getenv("SHOW")) fprintf(stderr, "begins: stopped %d times for %d, at most %d ahead\n", g_births.stops, BIRTHS, g_births.most);
@@ -1944,7 +2079,7 @@ static void crews_by(int64_t io, int round, int hog, int kind, int tick) {
     if (i < CROWDED && kind < COMPUTES) CHECK(put(raw[i], much, sizeof much) == sizeof much);
   }
   for (int i = 0; i < CROWDED && kind < COMPUTES; i++) is_there(pion_aio_test_fd(j[i].a));
-  pion_aio_test_turns(100, (int64_t)round * 1000);
+  pion_aio_test_turns(0, 100, (int64_t)round * 1000);
   pion_aio_test_stay();
   g_rush.peer = raw[CROWDED];
   g_rush.fd = pion_aio_test_fd(j[CROWDED].a);
@@ -1961,7 +2096,7 @@ static void crews_by(int64_t io, int round, int hog, int kind, int tick) {
   pion_aio_test_tick(0);
   int64_t stay = pion_aio_test_stay();
   if (g_rush.stay) { IS(stay, 0); stay = g_rush.stay; }
-  pion_aio_test_turns(0, 0);
+  pion_aio_test_turns(0, 0, 0);
   for (int i = 0; i < CROWDED; i++) { pion_rc_dec(g_talk[i]); if (j[i].got > most) most = j[i].got; }
   if (getenv("SHOW")) fprintf(stderr, "round %d us, hog %d ms, kind %d, %d ns: %d turns, crews of %d, most %d us, the new one %d us, gap %d, older %d\n", round, hog, kind, tick, g_rush.turns, (int)stay, (int)most, (int)g_rush.late, g_rush.gap, g_rush.older);
   for (int i = 0; i <= CROWDED; i++) { pion_aio_close(io, j[i].a); hang_up(raw[i]); }
@@ -2022,11 +2157,13 @@ static void test_fiber_amid(int64_t io) {
     memcpy(g_pieces.to, to, sizeof to);
     atomic_store(&g_eaten, 0);
     j[CROWDED] = (fjob){.f = piece_by_piece, .io = io, .a = (int64_t[]){f, mine, from}[kind], .nth = kind};
+    pion_aio_test_turns(0, 100, 0);
     pion_aio_test_tick(2000);
     IS(pion_aio_group_enter(io), 0);
     for (int i = 0; i <= CROWDED; i++) fgo(&j[i]);
     pion_aio_group_exit();
     pion_aio_test_tick(0);
+    pion_aio_test_turns(0, 0, 0);
     if (getenv("SHOW")) fprintf(stderr, "%s: %d of %d pieces behind all, the others within %d turns\n", (const char *[]){"file", "own answer", "datagrams"}[kind], g_pieces.far, PIECES, g_pieces.most);
     CHECK(g_pieces.far >= 2 && g_pieces.far <= PIECES / 16 + 1);
   }
@@ -2037,8 +2174,8 @@ static void test_fiber_amid(int64_t io) {
 #endif
   pion_aio_close(io, l);
 }
-/* Four that go on among 300 that all wait: few can go on, however many there are. So there is no crew, and the kernel is not asked
- * more often than for four: once for 32 looks, of which each of these turns has two (`turn_for`, `fiber_next`). */
+/* Four that go on among 300 that all wait: few can go on, however many there are and however far apart. So there is no crew, and the
+ * kernel is not asked more often than for four: once for 32 looks, of which each of these turns has two (`turn_for`, `fiber_next`). */
 static void waits_quietly(fjob *j) {
   char x;
   IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
@@ -2063,9 +2200,11 @@ static void test_fiber_few(int64_t io) {
   static int raw[CROWDED];
   int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   for (int i = 0; i < CROWDED + 4; i++) j[i] = i < CROWDED ? (fjob){.f = waits_quietly, .io = io, .a = pair(io, l, &raw[i])} : (fjob){.f = one_of_few, .io = io, .a = (int64_t)(uintptr_t)raw, .nth = i - CROWDED};
+  pion_aio_test_turns(0, 1, 0);
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i < CROWDED + 4; i++) fgo(&j[i]);
   pion_aio_group_exit();
+  pion_aio_test_turns(0, 0, 0);
   if (getenv("SHOW")) fprintf(stderr, "a few: the kernel asked %d times in %d turns\n", (int)j[CROWDED].got, (int)j[CROWDED].limit);
   CHECK(j[CROWDED].limit > 4000 && j[CROWDED].got <= j[CROWDED].limit / 16 + 10);
   for (int i = 0; i < CROWDED; i++) { pion_aio_close(io, j[i].a); hang_up(raw[i]); }
@@ -2074,7 +2213,7 @@ static void test_fiber_few(int64_t io) {
 /* Two doors with a crowd at each, while all inside always have something new: of both together 8 come in for each 64 turns of the
  * others, and who came in is answered soon. */
 enum { EACH = 60 };
-static struct { int row, most, turn, turns, first, in, late, left; } g_doors;
+static struct { int row, most, turn, turns, first, in, late, left, crews; } g_doors;
 static void is_answered(fjob *j) { /* `limit`: since when it is in */
   char x;
   int64_t c = j->a;
@@ -2087,6 +2226,10 @@ static void is_answered(fjob *j) { /* `limit`: since when it is in */
 }
 static void lets_all_in(fjob *j) {
   static fjob k[2][EACH];
+  while (!g_doors.crews) { /* in one line it would take all who are there */
+    IS(pion_aio_check(j->io), 0);
+    if (!g_doors.crews) g_doors.crews = (int)pion_aio_test_stay();
+  }
   IS(pion_aio_group_enter(j->io), 0);
   for (int i = 0; i < EACH; i++) {
     int64_t c = pion_aio_accept(j->io, j->a, 20000);
@@ -2112,12 +2255,15 @@ static void test_fiber_doors(int64_t io) {
   for (int i = 0; i < 2; i++) j[CROWDED + i] = (fjob){.f = lets_all_in, .io = io, .a = l[i], .nth = i};
   memset(&g_doors, 0, sizeof g_doors);
   g_doors.left = 2 * EACH;
+  pion_aio_test_stay();
   atomic_store(&g_eaten, 0);
+  pion_aio_test_turns(0, 100, 0);
   pion_aio_test_tick(2000);
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i < CROWDED + 2; i++) fgo(&j[i]);
   pion_aio_group_exit();
   pion_aio_test_tick(0);
+  pion_aio_test_turns(0, 0, 0);
   if (getenv("SHOW")) fprintf(stderr, "%d came in through two doors in %d turns, at most %d in one; it took %d turns of all, and %d until one was answered\n", 2 * EACH, g_doors.turns, g_doors.most, g_doors.in, g_doors.late);
   for (int i = 0; i < 2 * EACH; i++) hang_up(new[i]);
   for (int i = 0; i < CROWDED; i++) { pion_aio_close(io, j[i].a); hang_up(raw[i]); }
@@ -2959,11 +3105,11 @@ static void test_fiber_door_busy(int64_t io) {
   crowd_at(pion_aio_port(io, l), raw, NEW);
   atomic_store(&g_eaten, 0);
   g_row = g_longest = 0;
-  pion_aio_test_turns(1 << 30, 0); /* with crews see `test_fiber_doors` */
+  pion_aio_test_turns(0, 1 << 30, 0); /* with crews see `test_fiber_doors` */
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i <= HOT; i++) { j[i] = (fjob){.f = i < HOT ? is_inside : lets_in, .io = io, .a = l, .nth = NEW}; fgo(&j[i]); }
   pion_aio_group_exit();
-  pion_aio_test_turns(0, 0);
+  pion_aio_test_turns(0, 0, 0);
   if (getenv("SHOW")) fprintf(stderr, "%d came in while others had %d turns, at most %d in a row\n", NEW, (int)j[HOT].got, g_longest);
   for (int i = 0; i < NEW; i++) hang_up(raw[i]);
   pion_aio_close(io, l);
@@ -3572,6 +3718,7 @@ static void test_fibers(void) {
   RUN(test_fiber_crews(io, 0, 0, HALVES));
   RUN(test_fiber_crews(io, 100000, 150, HALVES));
   RUN(test_fiber_amid(io));
+  RUN(test_fiber_tide(io));
 #ifdef __linux__
   if (g_ringless) RUN(test_set_seen());
 #endif
@@ -3579,6 +3726,7 @@ static void test_fibers(void) {
   RUN(test_fiber_doors(io));
   RUN(test_fiber_crew_time());
   RUN(test_fiber_many());
+  RUN(test_fiber_votes());
   RUN(test_fiber_together(io));
   RUN(test_fiber_mix());
   RUN(test_fiber_order());
@@ -5021,7 +5169,9 @@ static void visits_cores(fjob *j) {
   int64_t had[300];
   for (int i = 0; i < g_visit.n; i++) while (&all[i] != j && !all[i].got) IS(pion_aio_check(j->io), 0);
   g_visit.before = (int)pion_aio_test_stay();
+  IS(pion_aio_test_counted() > 0, g_visit.n == 300);
   IS(pion_aio_group_enter(g_visit.many), 0);
+  IS(pion_aio_test_counted(), 0); /* from here on that says nothing, and nobody counts */
   for (int i = 0; i < 4; i++) { k[i] = (fjob){.f = turns_often, .io = g_visit.many}; fgo(&k[i]); }
   for (int i = 0; i < g_visit.n; i++) had[i] = all[i].got;
   for (int i = 0; i < 20; i++) IS(pion_aio_check(j->io), 0);
@@ -5035,6 +5185,7 @@ static void visits_cores(fjob *j) {
 static void test_cores_one_line(int64_t io) {
   static fjob j[600];
   feed_on(io, 15);
+  pion_aio_test_turns(0, 100, 0);
   pion_aio_test_stay();
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i < 600; i++) { j[i] = (fjob){.f = turns_often, .io = io, .nth = i % 40 ? 0 : i / 40 + 1}; fgo(&j[i]); }
@@ -5056,6 +5207,7 @@ static void test_cores_one_line(int64_t io) {
     IS(g_visit.after > 0, n == 300);
     IS(g_visit.amid, 0);
   }
+  pion_aio_test_turns(0, 0, 0);
   feed_off(one);
   IS(pion_aio_shutdown(one), 0);
 }

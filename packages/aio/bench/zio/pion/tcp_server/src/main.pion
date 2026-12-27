@@ -98,7 +98,7 @@ fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
     }
   }
   let mode = mode
-  let io = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=10000, cores=cores(args))?
+  let io = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=1048574, cores=cores(args))?
   let l = io.listen("127.0.0.1", arg(args, "--port", 18800))?
   let why = io.group(fn(g) {
     let why = accept_loop(io, l, g, mode)

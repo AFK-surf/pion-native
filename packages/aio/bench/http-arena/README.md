@@ -45,7 +45,7 @@ python3 compare.py compare.log
 This builds the server once with each copy of `packages/aio` and lets them take turns, with HttpArena's requests,
 connections and CPUs of `split`, but without its scripts around each run: a measurement takes 5 s, not 15. The server runs
 outside of the container that built it, so the machine's C library must be no older than that of Ubuntu 24.04. All copies
-are built by the compiler that `pion-aio/Dockerfile` names: when `aio` needs a newer one, raise `PION_REV` there.
+use the Pion release in `pion-aio/Dockerfile`. When `aio` needs a newer one, update `PION_VERSION` and `PION_SHA256` together.
 `WHERE="new"` adds where the time goes in that copy, by function and by line of the source. `OTHERS="velvet tokio"` lets
 other entries take turns with them, and `PROFILES="async async-8192"` has the second one with 8192 connections: what
 helps at one number may cost at another.

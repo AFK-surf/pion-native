@@ -73,6 +73,7 @@ static void things_forked(void) {
 }
 static void fork_child(void) {
   things_forked();
+  prints_forked();
 #ifdef FIBERS
   rings_forked();
   if ((g_watched = t_sched)) {

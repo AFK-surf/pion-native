@@ -132,10 +132,13 @@ static int ring_to_try(void) {
   pthread_mutex_unlock(&g_watch_lock);
   return yes;
 }
-static void rings_back(int room) {
-  pthread_mutex_lock(&g_watch_lock);
+static void rings_return(int room) {
   for (keeper *k = g_kept.all; k; k = k->next)
     while (k->all && may_close(room)) kept_close(&k->all);
+}
+static void rings_back(int room) {
+  pthread_mutex_lock(&g_watch_lock);
+  rings_return(room);
   pthread_mutex_unlock(&g_watch_lock);
 }
 /* A descriptor is there again at once, the memory a moment later. Once more is always worth it: another thread may just have

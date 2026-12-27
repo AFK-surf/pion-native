@@ -125,6 +125,28 @@ pub fn Io::info(self : Io) -> Info
 
 Which implementation runs, and why it is not io_uring where `Auto` or `Fibers` could not take that. Also what came of `PION_AIO_TASKS`, where `Auto` found it.
 
+### `Io::tasks`
+
+```pion
+pub fn Io::tasks(self : Io) -> String
+```
+
+What the tasks of all `Io`s in this process are waiting for. For `Fibers`, tasks with the same call stack appear together. The report shows up to 100 groups and counts the rest. For tasks that have their own threads it gives a count. A debugger can show their stacks.
+
+This occupies the caller's thread while other threads keep running. A task that moves during the read may appear as running or be left out.
+
+### `Io::print_tasks_on`
+
+```pion
+pub fn Io::print_tasks_on(self : Io, signal : Int) -> Result[Unit, IoError]
+```
+
+Ask a separate thread to print the report of `tasks` to standard error on this signal. For example, register `os::sigusr1()` at startup, then use `kill -USR1` with the process ID even if a task has stopped yielding. Several signals may produce one report. A child of `fork` must register again.
+
+
+
+- **Errors**: `Os(16)` if the program already handles or ignores the signal. Its disposition stays unchanged. `Invalid` for an invalid signal number, `SIGKILL`, `SIGSTOP` or a fault signal such as `SIGSEGV` or `SIGABRT`. `Unsupported` on Windows. `Os` with the system error number if a thread, memory or a descriptor is unavailable.
+
 ### `Io::shutdown`
 
 ```pion

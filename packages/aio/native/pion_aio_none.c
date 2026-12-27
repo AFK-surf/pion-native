@@ -75,6 +75,8 @@ void *pion_aio_list_dir(int64_t io, const void *path, int32_t len, void *out) {
   return 0;
 }
 void pion_aio_free(void *p) { (void)p; }
+void *pion_aio_tasks(void *len) { memset(len, 0, 4); return NULL; }
+int32_t pion_aio_print_tasks_on(int32_t signal) { (void)signal; return NO; }
 int32_t pion_aio_lookup(int64_t io, const void *host, int32_t host_len, int32_t port, int32_t names, void *out, int32_t max) {
   (void)io, (void)host, (void)host_len, (void)port, (void)names, (void)out, (void)max;
   return NO;

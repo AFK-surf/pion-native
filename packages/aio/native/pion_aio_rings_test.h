@@ -241,7 +241,7 @@ static void fill_up(int kept) {
     if (pion_aio_test_rings_kept() == 2) return;
   }
 }
-enum { W_ACCEPT, W_ACCEPTS, W_CONNECT, W_CONNECTS, W_LISTEN, W_UDP, W_FILE, W_DIR, W_NAME, W_SEND, W_BATCH, W_IO, W_GROUP, WANTS };
+enum { W_ACCEPT, W_ACCEPTS, W_CONNECT, W_CONNECTS, W_LISTEN, W_UDP, W_FILE, W_DIR, W_NAME, W_SEND, W_BATCH, W_IO, W_GROUP, W_TASKS, W_PRINT, WANTS };
 static struct { int64_t io, c; int fd; } g_busy; /* somebody sends there, and nobody reads */
 static void *keeps_sending(void *p) {
   static char x[1 << 20];
@@ -267,6 +267,21 @@ static int64_t asks_for(int what, int64_t io, int64_t l, int64_t b) {
     case W_BATCH: return pion_aio_batch_open(io, 100, 64);
     case W_IO: return pion_aio_open(PION_AIO_URING, 4);
     case W_GROUP: return pion_aio_group_enter(io);
+    case W_TASKS: {
+      char *text = pion_aio_tasks(&names);
+      CHECK(text && names > 0);
+      int failed = strstr(text, "the tasks cannot be listed") != NULL;
+      pion_aio_free(text);
+      return failed ? -EMFILE : 0;
+    }
+    case W_PRINT: {
+      struct sigaction was, use = {.sa_handler = SIG_DFL};
+      CHECK(!sigaction(SIGUSR1, &use, &was));
+      int e = pion_aio_print_tasks_on(SIGUSR1);
+      CHECK(!sigaction(SIGUSR1, &was, NULL));
+      pion_aio_test_printer_end();
+      return e;
+    }
     case W_ACCEPTS: CHECK(pion_aio_batch_submit(b, PION_AIO_ACCEPT, l, 0, 0, 0, 0, 1) > 0); break;
     default: CHECK(pion_aio_batch_connect(b, "127.0.0.1", 9, port, 1) > 0);
   }

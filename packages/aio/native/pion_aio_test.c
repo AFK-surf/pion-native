@@ -3495,6 +3495,7 @@ static void test_far(void) {
 #include "pion_aio_send_test.h"
 #if ((defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))) || (defined(__MINGW32__) && defined(__x86_64__))
 #include "pion_aio_fiber_test.h"
+#include "pion_aio_tasks_test.h"
 #ifdef __linux__
 #include "pion_aio_rings_test.h"
 #endif
@@ -4122,6 +4123,7 @@ int main(int argc, char **argv) {
      * `test_lost_ring`), since the kernel may still write into a batch whose ring broke. */
     SECTION(PION_AIO_FIBERS, "rings", test_rings());
     SECTION(PION_AIO_FIBERS, "fork", test_forks());
+    SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
     SECTION(PION_AIO_FIBERS, "fibers", test_kernels());
     SECTION(PION_AIO_URING, "old fibers", RUN(test_cores_usable()); ALWAYS(test_fibers_old()));
 #endif
@@ -4135,6 +4137,7 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_FIBERS, "fibers on epoll", without_ring(RUN(test_why_not()); RUN(test_tasks_said()); test_backend()));
   SECTION(PION_AIO_EPOLL, "old fibers on epoll", without_ring(ALWAYS(test_fibers_old())));
   SECTION(PION_AIO_FIBERS, "fork on epoll", without_ring(test_forks()));
+  SECTION(PION_AIO_FIBERS, "tasks on epoll", without_ring(ALWAYS(test_tasks_all())));
 #if !defined(__SANITIZE_THREAD__)
   SECTION(PION_AIO_EPOLL, "fork on epoll", without_ring(RUN(test_set_fork())));
 #endif
@@ -4152,6 +4155,7 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_IOCP, "channels", test_chan_alone());
   SECTION(PION_AIO_IOCP, "fibers", ALWAYS(test_fibers()));
   SECTION(PION_AIO_FIBERS, "fibers", test_backend());
+  SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
 #endif
   SECTION(PION_AIO_IOCP, "iocp", test_backend());
   SECTION(PION_AIO_IOCP, "aborted", RUN(test_aborted_late()));
@@ -4176,6 +4180,7 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_KQUEUE, "4 cores", ALWAYS(test_cores(4)));
   SECTION(PION_AIO_FIBERS, "fibers", test_backend());
   SECTION(PION_AIO_FIBERS, "fork", test_forks());
+  SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
 #endif
   SECTION(PION_AIO_KQUEUE, "kqueue", test_backend());
 #endif

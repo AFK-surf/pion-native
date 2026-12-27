@@ -158,9 +158,9 @@ static void ring_ask(sched *s, int64_t wait) {
   if (has_enough(s)) return;
   wait = timer_wait(s, wait);
   int64_t ms = wait >= LOOK_UP * INT64_C(1000000) || (wait && wait <= FINE && fine_set(r, wait)) ? LOOK_UP : (wait + 999999) / 1000000;
-  if (wait) atomic_store_explicit(&s->asleep, 1, memory_order_relaxed);
+  if (wait) falls_asleep(s);
   DWORD e = GetQueuedCompletionStatusEx(r->port, got, TURN, &n, (DWORD)ms, FALSE) ? 0 : GetLastError();
-  if (wait) atomic_store_explicit(&s->asleep, 0, memory_order_relaxed);
+  if (wait) wakes_up(s);
   s->enters++;
   if (e) {
     n = 0; /* it may say anything then */

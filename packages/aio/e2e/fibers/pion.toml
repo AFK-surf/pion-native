@@ -4,6 +4,7 @@ version = "0.1.0"
 
 [dependencies]
 aio = { path = "../.." }
+os = { std = true }
 
 [link]
 c_sources = ["native/foreign.c"]

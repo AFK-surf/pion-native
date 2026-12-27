@@ -59,9 +59,9 @@ static void ring_ask(sched *s, int64_t wait) {
   int32_t sleeps = !told && wait;
   int quiet = ring_quiet(r) && !s->batches; /* what comes for a batch waits until this thread enters the kernel, and shows nowhere */
   if (!r->broken && (sleeps || r->tail != r->sent || !(later || quiet))) {
-    if (sleeps) atomic_store_explicit(&s->asleep, 1, memory_order_relaxed);
+    if (sleeps) falls_asleep(s);
     r->broken = ring_enter(r, sleeps, wait == FOREVER ? -1 : wait, later ? 0 : IORING_ENTER_GETEVENTS);
-    if (sleeps) atomic_store_explicit(&s->asleep, 0, memory_order_relaxed);
+    if (sleeps) wakes_up(s);
     s->enters++;
     told = ring_ready(r);
     if (!later) {

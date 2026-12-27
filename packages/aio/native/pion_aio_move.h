@@ -62,7 +62,7 @@ static void lap_begin(sched *s, int64_t now) {
   s->lap.from = s->switches;
   s->lap.idle = 0;
   s->lap.tasks = 0;
-  s->lap.nth++;
+  s->lap.nth += NUMBERS;
   s->lap.give = 0;
 }
 /* It came with `fiber_post`. */

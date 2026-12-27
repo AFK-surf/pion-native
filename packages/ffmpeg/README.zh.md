@@ -635,6 +635,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **原样复制其中一条**：把画面、声音或某一条音轨的编码器写成 `"copy"`，它就原样过去，没有损失，其余的照常编码。对这样的流再写尺寸、码率、选项或滤镜，都是 `BadArg`；这种格式放不下它的编码，返回 `COPY_CONTAINER`。画面是复制的时候，和 `remux` 一样只能从关键帧开始：整个影片从 `start_us` 之前的那个关键帧开始。在 `Clip` 里写 `hide_before_start`，播放器仍会从你要的时间开始放（限 MP4 和 MOV），藏起来的内容还在文件里。
 - **字幕、封面、附件**：不写 `map` 时，画面会带上第一条这种格式放得下的字幕，需要时转换格式；只有声音的 Matroska 和 WebM 也会带，和 `ffmpeg` 一样。有三种输出这时不带：自己的 `config` 里写了字幕的，用 `concat` 接起来的，写进 `Outlet` 的。写了 `map`，就要自己写上字幕（`"0:s"`）。格式能放封面就带封面；带 ASS 字幕时，附带的字体也一起带上。写 `keep_metadata: false`，封面和附件就不带。
 - **不带过去的**：输入里的其他数据。一次写出很多文件的格式（`hls`、`dash`）是 `BadArg`，请用 `Writer`。
+- **想用 NVIDIA 显卡编码，写 `h264_nvenc`**：30 秒 1080p 转 720p，从 14.3 秒降到 1.7 秒（Tesla T4，处理器两个核）。只写 `Hardware::Auto` 不会换编码器，显卡只负责解码（[详见下文](#nvidia-显卡)）。
 - **硬件端到端转码**：在 `Clip` 上写 `hardware: ffmpeg::Hardware::Auto`（或在 `transcode` 上写 `hardware=ffmpeg::Hardware::Auto`），并在 `VideoConfig.encoder` 写明硬件编码器——例如：
   - Mac：`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "hevc_videotoolbox" }), hardware=ffmpeg::Hardware::Auto)`
   - [NVIDIA 显卡](#nvidia-显卡)（Linux 和 Windows）：`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width=1920, height=1080), encoder: "h264_nvenc" }), hardware=ffmpeg::Hardware::Auto)`
@@ -664,7 +665,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 
 要用显卡来编，得写明编码器的名字：Linux 上是 `h264_vaapi`，Linux 和 Windows 上都有 [`h264_nvenc`](#nvidia-显卡)。
 
-同样大小时，它们的画质不如 x264，所以默认多给一些码率。下面拿 `ffmpeg -i in out.mp4`（x264）的结果来比，用了三段 1920x1080 的影片，长 5 到 10 秒。VMAF 表示保留了多少原片的画质，满分 100：
+同样大小时，它们大多画质不如 x264，所以默认多给一些码率。下面拿 `ffmpeg -i in out.mp4`（x264）的结果来比，用了三段 1920x1080 的影片，长 5 到 10 秒。VMAF 表示保留了多少原片的画质，满分 100：
 
 | VMAF，大小是 x264 的几倍 | 动画 | 奔跑的人群，细节很多 | 拖拉机 |
 | --- | ---: | ---: | ---: |
@@ -672,8 +673,9 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 | `h264_videotoolbox` | 93.3, 1.4 倍 | 99.3, 2.8 倍 | 100.0, 1.7 倍 |
 | `libopenh264` | 94.2, 1.6 倍 | 90.3, 1.2 倍 | 100.0, 1.8 倍 |
 | `h264_mf` | 92.6, 1.8 倍 | 99.6, 2.7 倍 | 99.9, 1.8 倍 |
+| `h264_nvenc` | 96.2, 1.4 倍 | 91.9, 0.9 倍 | 99.9, 0.9 倍 |
 
-也就是说，文件是 x264 的 1.2～2.8 倍大，画质最多比它低 4 分，有时更好。`h264_videotoolbox` 是在 Apple 芯片的 Mac 上测的；Intel 的 Mac 不能按画质来编，会按尺寸和帧率给码率，这种情况没有测过。想自己定码率，就写 `VideoConfig.bit_rate`。想要文件最小，用 [AV1](bundled/README.md#av1)（英文）：`encoder: "libsvtav1"`，除了 `slim`，每一份里都有；你的程序可以是 GPL 的话，也可以用 x264。
+也就是说，文件是 x264 的 1.2～2.8 倍大，用 `h264_nvenc` 是 0.9～1.4 倍；画质最多比它低 4 分，有时更好。`h264_nvenc` 是在 Tesla T4 上测的。`h264_videotoolbox` 是在 Apple 芯片的 Mac 上测的；Intel 的 Mac 不能按画质来编，会按尺寸和帧率给码率，这种情况没有测过。想自己定码率，就写 `VideoConfig.bit_rate`。想要文件最小，用 [AV1](bundled/README.md#av1)（英文）：`encoder: "libsvtav1"`，除了 `slim`，每一份里都有；你的程序可以是 GPL 的话，也可以用 x264。
 
 **画面最大能多大**：在 Mac 上，宽或高超过 4096 时，编码的不再是芯片，而是苹果的软件编码器，按码率来编，慢一些（试到 7680x4320）。编成 HEVC 时，芯片收得下这么大的画面，写 `encoder: "hevc_videotoolbox"`：3 秒 5120x2880、每秒 60 张的画面，这样编用了 4 秒；用苹果的软件编成 H.264，用了 22 秒和 27 秒；用 x264 的默认设置，用了 15 秒和 14 秒（在一台同时忙着别的事的 M5 Pro 上各试两次）。在 Windows 上最大 8192x4320，竖着也行（在 Windows 11、Windows Server 2022 和 2025 上量的，更老的可能小一些）。在 Linux 上，还有系统不带编码器的 Windows 上，像素总数最多和 4096x2304 一样多，竖着也行。更大的，例如 Linux 上的 5K 录屏、8K 影片，会报错，并告诉你怎么办：先缩小，`filter="scale=3840:-2"`；或者改用 AV1，`encoder: "libsvtav1"`（`slim` 里没有）；或者用 x264，它没有这个限制，写 [`prebuilt = "gpl"`](#带哪一份-ffmpeg) 或者用[系统里的 FFmpeg](#用系统里的-ffmpeg)。太小的也不行：`libopenh264` 至少要 16x16；`h264_mf` 的宽和高都要超过 32，不够时，报错会叫你改用 `libopenh264`。
 
@@ -689,7 +691,7 @@ ffmpeg::transcode("in.mp4", "out.mp4", video=Some(video), hardware=ffmpeg::Hardw
 ```
 
 - **编码**：写明编码器的名字才会用显卡：`h264_nvenc`、`hevc_nvenc`，较新的显卡还有 `av1_nvenc`。这台机器的显卡能不能编，问 `has_encoder`：它会试着打开一次，要半秒左右，能用就记住。用不了还写它的名字，就会报错并说明原因，不会换成别的编码器。
-- **画质和颜色**：没写 `bit_rate` 时按画质来编（[实测](#没有-x264-时的-h264)）。HDR 影片请写 `hevc_nvenc` 或 `av1_nvenc`，它们会保留 10 位；`h264_nvenc` 只编成 8 位。
+- **画质和颜色**：没写 `bit_rate` 时按画质来编。`h264_nvenc` 的实测[在这张表里](#没有-x264-时的-h264)。`hevc_nvenc` 用同样三段影片测，是 95.5、86.9、99.5，文件是 x264 的 0.9、0.7、0.7 倍：最多比 x264 低 7 分；比 `ffmpeg -c:v libx265` 默认编出来的高 3～4 分，文件是后者的 1.2～2.3 倍。想要更好的画质，就写 `bit_rate`，或者写 `options: [("cq", "24")]`，数字越小画质越好。HDR 影片请写 `hevc_nvenc` 或 `av1_nvenc`，它们会保留 10 位；`h264_nvenc` 只编成 8 位。
 - **解码**：`Hardware::Auto` 会把机器上其他设备不解的影片交给它（先问 VAAPI 和 Direct3D 11）；写了它的编码器时，全都交给它。它能解 H.264、H.265、VP8、VP9、MPEG-2、MPEG-4、VC-1 和 Motion JPEG，具体看显卡。AV1 总是由处理器来解。
 - **解码和编码都用它**，最快：画面一直留在显存里，缩放也在那里做。1920x1080 缩到 1280x720，30 秒、每秒 30 张的影片，Tesla T4 用了 1.7 秒，那台机器自己的两个核用了 20.4 秒。在一台机器上第一次用显卡缩放，要多等 1 秒左右：驱动要先编译缩放用的程序，编好就留着，以后不用再等。只取一张画面，用显卡不划算：第一张要等 0.44 秒，不用显卡是 0.10 秒。
 - **同时编好几部**：很多显卡同时只能编几部，所有程序加在一起算。再多一部就会报错，并说明是这个原因。

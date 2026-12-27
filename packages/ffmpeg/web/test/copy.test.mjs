@@ -2111,7 +2111,7 @@ test('always-on frame-count and timestamp integrity gates catch silent encoder d
   const planRange = await page.run(async ({ name, smartEdit }) => {
     const own = faulty();
     try {
-      own.fail('screen', { fault: 'range', fullRange: true, expand: true, at: 1 });
+      own.fail('screen', { fault: 'range', fullRange: true, expand: true, at: 2 }); // behind the one that tells the order
       const media = await own.open(await bytes(name));
       try {
         const smart1 = await media.plan(smartEdit);
@@ -2172,9 +2172,9 @@ test('always-on frame-count and timestamp integrity gates catch silent encoder d
     assert.deepEqual([safariDecoded[i].fileId, safariDecoded[i].frameIdx], [expectedSmart[i].fileId, expectedSmart[i].frameIdx], `Safari-like bridge frame ${i} mismatch`);
   }
 
-  // 8. Export-time bridge colour range gate: probe passes (keyframes #1 seed + #2 round-trip untouched), real bridge keyframe (#3)
+  // 8. Export-time bridge colour range gate: probe passes (keyframes #1 for the order, #2 seed + #3 round-trip untouched), real bridge keyframe (#4)
   // emits full-range SPS -> BridgeCoder catches the mismatch, aborts copy, and falls back cleanly to full H.264 re-encode.
-  const bridgeRange = await runFaulted(smartEdit, {}, { fault: 'range', fullRange: true, at: 3 });
+  const bridgeRange = await runFaulted(smartEdit, {}, { fault: 'range', fullRange: true, at: 4 });
   assert.equal(bridgeRange.copied, false, `bridge range mismatch must fall back: ${JSON.stringify(bridgeRange.fellBack)}`);
   assert.equal(bridgeRange.encodedBy, 'browser', `bridge range fallback must stay H.264 browser encoder, got ${bridgeRange.encodedBy}`);
   assert.equal(bridgeRange.video.codec_name, 'h264', `bridge range fallback codec must be h264, got ${bridgeRange.video.codec_name}`);

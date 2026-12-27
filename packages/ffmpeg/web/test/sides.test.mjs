@@ -1244,7 +1244,7 @@ test('an export hands on what FFmpeg shows of each frame, and outside of its zoo
       for (const edit of edits) {
         const made = [];
         const listen = ({ data }) => {
-          if (data.fault === 'encoded') made.push(createImageBitmap(data.picture).then((bitmap) => (data.picture.close(), bitmap)));
+          if (data.fault === 'encoded' && data.picture.codedWidth === width) made.push(createImageBitmap(data.picture).then((bitmap) => (data.picture.close(), bitmap)));
         };
         engine.exporter.worker.addEventListener('message', listen);
         const { fellBack } = await reel.export(edit, { copy: 'never' });

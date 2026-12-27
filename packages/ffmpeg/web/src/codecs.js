@@ -1,5 +1,7 @@
 // What the browser decodes and encodes by itself, and how WebCodecs wants it named.
 
+import { STALL_TICK_MS, StallWatch } from './stall.js';
+
 const hex = (n) => n.toString(16).padStart(2, '0');
 
 function avc(description) {
@@ -206,6 +208,7 @@ const encodes = async (config) => (await VideoEncoder.isConfigSupported(config).
 
 const brokenEncoders = new Set();
 const preferredEncoders = new Map();
+const reorders = new Map(); // how many pictures an encoder says that it puts ahead of others, null where it does not say
 
 /** Key identifying an H.264/HEVC encoder profile, acceleration, and latency configuration within this page. */
 export function encoderKey(config) {
@@ -243,14 +246,16 @@ export function isBrokenEncoder(config) {
 export function resetBrokenEncoders() {
   brokenEncoders.clear();
   preferredEncoders.clear();
+  reorders.clear();
 }
 
 /** Snapshot of learned broken/preferred WebCodecs encoder profiles for carrying across worker restarts. */
 export function readEncoderMemory() {
-  if (brokenEncoders.size === 0 && preferredEncoders.size === 0) return null;
+  if (!brokenEncoders.size && !preferredEncoders.size && !reorders.size) return null;
   return {
     broken: [...brokenEncoders],
     preferred: Object.fromEntries(preferredEncoders),
+    reorders: Object.fromEntries(reorders),
   };
 }
 
@@ -258,6 +263,7 @@ export function readEncoderMemory() {
 export function seedEncoderMemory(memory) {
   if (!memory) return;
   if (Array.isArray(memory.broken)) for (const key of memory.broken) brokenEncoders.add(key);
+  for (const [key, n] of Object.entries(memory.reorders ?? {})) reorders.set(key, n);
   if (memory.preferred && typeof memory.preferred === 'object') {
     for (const [key, value] of Object.entries(memory.preferred)) {
       if (value && typeof value === 'object') preferredEncoders.set(key, value);
@@ -285,6 +291,86 @@ export async function nextEncoder(config) {
     if (!isBrokenEncoder(sw) && (await encodes(sw))) return sw;
   }
   return null;
+}
+
+/** The size at which `config` is tried: small, but no larger than its own, which is all that a low level allows. */
+export const triedSize = ({ width = 256, height = 256 }) => [width, height].map((n) => Math.max(64, Math.min(256, n & ~1)));
+
+/**
+ * The key picture that the browser's encoder makes of `frame`, as `{ raw, desc, annexb }`, or null where it fails.
+ * Rejects where nothing comes, with `stalled`, and with the reason of `signal`.
+ */
+export async function encodeOne(codec, config, frame, signal) {
+  let raw = null;
+  let desc = null;
+  let failed = false;
+  const watch = new StallWatch();
+  const encoder = new VideoEncoder({
+    output: (chunk, meta) => {
+      if (meta?.decoderConfig?.description && desc === null) desc = new Uint8Array(meta.decoderConfig.description);
+      if (raw === null && chunk.type === 'key') {
+        raw = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(raw);
+      }
+      watch.out(encoder.encodeQueueSize, performance.now());
+    },
+    error: () => { failed = true; },
+  });
+  let timer;
+  let onAbort;
+  const over = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    timer = setInterval(() => {
+      if (watch.tick(encoder.encodeQueueSize, performance.now())) reject(Object.assign(new Error('the encoder gives nothing'), { stalled: true }));
+    }, STALL_TICK_MS);
+  });
+  over.catch(() => {});
+  signal?.addEventListener('abort', onAbort);
+  try {
+    signal?.throwIfAborted();
+    encoder.configure(config);
+    encoder.encode(frame, { keyFrame: true });
+    watch.fed(encoder.encodeQueueSize, performance.now());
+    watch.flushing(encoder.encodeQueueSize, performance.now());
+    await Promise.race([encoder.flush(), over]);
+    return failed || raw === null ? null : { raw, desc, annexb: normalizeBridgeChunk(codec, raw, true, desc) };
+  } finally {
+    clearInterval(timer);
+    signal?.removeEventListener('abort', onAbort);
+    if (encoder.state !== 'closed') encoder.close();
+  }
+}
+
+/**
+ * The encoder for what is written as it comes: `config`, or what comes next where its headers say that it puts pictures
+ * ahead of others, as Firefox's does on Windows and Linux in all profiles but Baseline. A small picture tells that before
+ * the first real one, once for each kind of encoder. Where the browser has nothing else it stays `config`, and the first
+ * picture that comes too late ends it as ever.
+ */
+export async function inOrder(config, signal) {
+  if (!/^avc1\.(?!42)/i.test(config?.codec)) return config;
+  const key = encoderKey(config);
+  if (!reorders.has(key) && !isBrokenEncoder(config)) {
+    const [width, height] = triedSize(config);
+    let frame = null;
+    try {
+      frame = new VideoFrame(new Uint8Array((width * height * 3) >> 1).fill(128), { format: 'I420', codedWidth: width, codedHeight: height, timestamp: 0 });
+      const made = await encodeOne('h264', { ...config, width, height, bitrate: Math.min(config.bitrate, 500_000) }, frame, signal);
+      if (made !== null) reorders.set(key, h264SpsInfo(made.annexb)?.reorder ?? null);
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason;
+      if (error.stalled) rememberBrokenEncoder(config);
+    } finally {
+      frame?.close();
+    }
+  }
+  const isBroken = isBrokenEncoder(config);
+  if (!isBroken && !(reorders.get(key) > 0)) return config;
+  const next = await nextEncoder(config);
+  // A second High encoder can reorder too. When Baseline is unavailable, leave the usual fallback in place.
+  if (!isBroken && !/^avc1\.42/i.test(next?.codec)) return config;
+  if (isBroken) rememberGoodEncoder(config, next);
+  return next ?? config;
 }
 
 /** The H.264 configuration with which this browser encodes such pictures, or null. */
@@ -460,7 +546,7 @@ function h264SpsNals(bytes) {
   return out;
 }
 
-/** Parses one H.264 SPS NAL unit (without start code) for interlace and VUI colour range/tags. */
+/** Parses one H.264 SPS NAL unit (without start code) for interlace, VUI colour range/tags and the order of pictures. */
 function parseSpsNal(nalu) {
   if (!nalu || nalu.length < 4 || (nalu[0] & 0x1f) !== 7) return null;
   const rbsp = [];
@@ -473,7 +559,7 @@ function parseSpsNal(nalu) {
   let bit = 0;
   const totalBits = rbsp.length * 8;
   const u = (n) => {
-    if (bit + n > totalBits) return -1;
+    if (bit + n > totalBits) return ((bit = totalBits), -1); // and so does all behind it
     let v = 0;
     for (let k = 0; k < n; k++, bit++) v = (v << 1) | ((rbsp[bit >> 3] >> (7 - (bit & 7))) & 1);
     return v;
@@ -520,7 +606,7 @@ function parseSpsNal(nalu) {
     }
   }
   if (ue() < 0) return null; // log2_max_frame_num_minus4
-  const poc = ue();
+  const poc = ue(); // pic_order_cnt_type: with 2 no picture may come ahead of another
   if (poc < 0) return null;
   if (poc === 0) { if (ue() < 0) return null; }
   else if (poc === 1) {
@@ -544,6 +630,7 @@ function parseSpsNal(nalu) {
   let primaries = 2;
   let transfer = 2;
   let matrix = 2;
+  let reorder = poc === 2 ? 0 : null;
   if (vuiPresent === 1) {
     const arPresent = u(1);
     if (arPresent < 0) return null;
@@ -571,11 +658,34 @@ function parseSpsNal(nalu) {
         if (primaries < 0 || transfer < 0 || matrix < 0) return null;
       }
     }
+    // What follows says only `reorder`: where it breaks off, all above still holds.
+    const hrd = () => {
+      const count = ue() + 1;
+      u(8);
+      for (let i = 0; i < count && bit < totalBits; i++) { ue(); ue(); u(1); }
+      u(20);
+      return true;
+    };
+    if (u(1) === 1) { ue(); ue(); } // chroma_loc_info
+    if (u(1) === 1) { u(32); u(32); u(1); } // timing_info
+    const hasNal = u(1) === 1 && hrd();
+    const hasVcl = u(1) === 1 && hrd();
+    if (hasNal || hasVcl) u(1); // low_delay_hrd_flag
+    u(1); // pic_struct_present_flag
+    if (u(1) === 1) { // bitstream_restriction
+      u(1);
+      for (let i = 0; i < 4; i++) ue();
+      const most = ue(); // max_num_reorder_frames
+      if (most >= 0) reorder ??= most;
+    }
   }
-  return { interlaced, fullRange, primaries, transfer, matrix };
+  return { interlaced, fullRange, primaries, transfer, matrix, reorder };
 }
 
-/** Parses the first H.264 SPS in AVCC or Annex B `bytes` for interlace and VUI colour range/tags, or null. */
+/**
+ * Parses the first H.264 SPS in AVCC or Annex B `bytes` for interlace and VUI colour range/tags, or null. `reorder` is how
+ * many pictures may come ahead of one that is shown before them, null where it does not say.
+ */
 export function h264SpsInfo(bytes) {
   for (const nalu of h264SpsNals(bytes)) {
     const info = parseSpsNal(nalu);

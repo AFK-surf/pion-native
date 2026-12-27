@@ -1,7 +1,7 @@
 // Exports that do not encode the pictures anew: whether an edit allows it, and how its parts go into the file.
 // Supports both a single file and joined files sharing the same `files` + `parts[{ file, startUs, endUs, ... }]` model.
 
-import { bridgeEncoderFor, bridgeRangeMatches, colorSpaceOf, correctRangeOf, decoderFor, encoderFor, encoderKey, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, RGB, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
+import { bridgeEncoderFor, bridgeRangeMatches, colorSpaceOf, correctRangeOf, decoderFor, encodeOne, encoderFor, encoderKey, inOrder, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, RGB, triedSize, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
 import { heldBy } from './cover.js';
 import { AUDIO_BIT_RATE, coversOf, CUT_NEAR_US, editedSize, entering, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
 import { CUT, FfmpegError, NO_MEMORY } from './ffmpeg.js';
@@ -174,10 +174,7 @@ export async function probeBridgeFullRange(ff, codec, encoderCfg, stream, decode
   const sourceFullRange = Boolean(stream.fullRange);
   const cs = colorSpaceOf(stream) ?? { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: sourceFullRange };
   const cache = (ff._bridgeRangeCache ??= new Map());
-  // Clamp probe size to the stream's dimensions (min 64, max 256) so small Level 1.0 streams
-  // (e.g. 64×64 with MaxFS = 99 macroblocks) do not exceed their level during the probe.
-  const w = Math.max(64, Math.min(256, (encoderCfg.width ?? 256) & ~1));
-  const h = Math.max(64, Math.min(256, (encoderCfg.height ?? 256) & ~1));
+  const [w, h] = triedSize(encoderCfg);
   const wantBrowserDec = preferDecode !== 'ffmpeg' && decoderCfg !== null && typeof VideoDecoder !== 'undefined';
   const encKey = `enc|${codec}|${encoderCfg.codec}|${encoderCfg.hardwareAcceleration ?? ''}|${encoderCfg.latencyMode ?? ''}|${w}x${h}|${cs.matrix}|${sourceFullRange ? 1 : 0}`;
   const decKey = `dec|${encKey}`;
@@ -210,49 +207,6 @@ export async function probeBridgeFullRange(ff, codec, encoderCfg, stream, decode
     signal?.addEventListener('abort', onAbort, { once: true });
   });
   aborted.catch(() => {});
-  const encodeOne = async (vf) => {
-    let rawBytes = null;
-    let desc = null;
-    let failed = false;
-    const watch = new StallWatch();
-    let stallTimer = null;
-    let onStall;
-    const stalled = new Promise((_, reject) => { onStall = reject; });
-    stalled.catch(() => {});
-    const enc = new VideoEncoder({
-      output: (chunk, meta) => {
-        if (meta?.decoderConfig?.description && desc === null) {
-          desc = new Uint8Array(meta.decoderConfig.description);
-        }
-        if (rawBytes === null && chunk.type === 'key') {
-          rawBytes = new Uint8Array(chunk.byteLength);
-          chunk.copyTo(rawBytes);
-        }
-        watch.out(enc.encodeQueueSize, performance.now());
-      },
-      error: () => { failed = true; },
-    });
-    try {
-      enc.configure(cfg);
-      enc.encode(vf, { keyFrame: true });
-      watch.fed(enc.encodeQueueSize, performance.now());
-      watch.flushing(enc.encodeQueueSize, performance.now());
-      stallTimer = setInterval(() => {
-        if (watch.tick(enc.encodeQueueSize, performance.now())) {
-          clearInterval(stallTimer);
-          stallTimer = null;
-          rememberBrokenEncoder(encoderCfg);
-          onStall(Object.assign(new Error('bridge probe encoder stalled'), { stalled: true }));
-        }
-      }, STALL_TICK_MS);
-      await Promise.race([enc.flush(), aborted, stalled]);
-      if (failed || rawBytes === null) return null;
-      return { raw: rawBytes, desc, annexb: normalizeBridgeChunk(codec, rawBytes, true, desc) };
-    } finally {
-      if (stallTimer !== null) clearInterval(stallTimer);
-      if (enc.state !== 'closed') enc.close();
-    }
-  };
   let frame = null;
   let dec = null;
   let decoded = null;
@@ -266,7 +220,7 @@ export async function probeBridgeFullRange(ff, codec, encoderCfg, stream, decode
       duration: 33_333,
       colorSpace: cs,
     });
-    const seed = await encodeOne(frame);
+    const seed = await encodeOne(codec, cfg, frame, signal);
     frame.close();
     frame = null;
     signal?.throwIfAborted();
@@ -312,7 +266,7 @@ export async function probeBridgeFullRange(ff, codec, encoderCfg, stream, decode
       cache.set(decKey, false);
       return 'ffmpeg';
     }
-    const roundTrip = await encodeOne(decoded);
+    const roundTrip = await encodeOne(codec, cfg, decoded, signal);
     signal?.throwIfAborted();
     if (roundTrip === null) {
       cache.set(decKey, false);
@@ -356,8 +310,7 @@ export async function probeHevcBridgeSpeedRatio(ff, hevcCfg, stream, signal) {
   const FAST = { ratio: 1, startupUs: 0 };
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return FAST;
   const cache = (ff._bridgeRangeCache ??= new Map());
-  const w = Math.max(64, Math.min(256, (hevcCfg.width ?? 256) & ~1));
-  const h = Math.max(64, Math.min(256, (hevcCfg.height ?? 256) & ~1));
+  const [w, h] = triedSize(hevcCfg);
   const probeArea = w * h;
   const scaleFor = ({ rawRatio, startupUs, area }) => {
     if (!(rawRatio > 3)) return { ratio: rawRatio, startupUs };
@@ -786,7 +739,7 @@ export async function planCopy(ff, given) {
             fps: rate0.fpsNum / rate0.fpsDen,
             bitRate: maxBitRate,
             configs: used.map((src) => src.config),
-          }),
+          }).then((config) => inOrder(config, signal)),
         ]);
         if (!enc) return noCopy('cut', { at: firstCutNo });
         const allBrowserDec = decList.every((d) => d !== null);

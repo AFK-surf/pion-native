@@ -1,7 +1,7 @@
 // Partial re-encode ("only-touched"): re-encodes only modified spans (overlays, PiP, transitions, zooms, covers, fades,
 // per-part colour/zoom/tilt/fit/speed) and copies all untouched GOPs verbatim with identical colour tags.
 
-import { bridgeEncoderFor, bridgeRangeMatches, browserError, colorSpaceOf, decoderFor, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
+import { bridgeEncoderFor, bridgeRangeMatches, browserError, colorSpaceOf, decoderFor, inOrder, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
 import { copiedPictures, coveredSpans, estimateEncodedSpanBytes, isHevcBridgeWorthwhile, largestSize, packetsOf, PICTURES, planSoundCopy, probeBridgeFullRange, probeHevcBridgeSpeedRatio, sameSar, smartFraming, soundStays, sourcesOf, usedSources, WHY } from './copy.js';
 import { heldBy } from './cover.js';
 import { AUDIO_BIT_RATE, audioFilters, coversOf, editedSize, entersOf, frameStartUs, framesOn, framesUntil, isSeen, jobParts, jobViews, lengthUs, OTHER_PRIMARIES, outputRate, oversOf, partPicturesStay, videoBitRate, videoFilters } from './edit.js';
@@ -316,12 +316,12 @@ export async function planPatch(ff, given, baseRefusal = null) {
     // Cap the partial re-encode bitrate floor so low-bitrate clips (e.g. screen recordings) neither inflate
     // the encoder target nor over-report plan.copy.bytes far above the actual output size.
     const patchFloor = Math.min(fullBitRate, Math.round(sourceBitRate * 2 + fullBitRate / 4));
-    const enc = await bridgeEncoderFor(s0, used[0].config, {
+    const enc = await inOrder(await bridgeEncoderFor(s0, used[0].config, {
       fps: rate0.fpsNum / rate0.fpsDen,
       bitRate: sourceBitRate,
       minBitRate: patchFloor,
       configs: used.map((src) => src.config),
-    });
+    }), signal);
     if (!enc) return no('codec');
     const dec0 = prefer.decode === 'ffmpeg' ? null : await decoderFor(s0, used[0].config);
     let picked = null;

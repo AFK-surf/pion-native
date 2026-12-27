@@ -361,13 +361,15 @@ try {
   if (options.package) quick = quick.replace(/https:\S+\.tgz/, resolve(options.package));
   const folder = join(dir, /^mkdir (\S+)/m.exec(quick)[1]);
   let from = performance.now();
+  // With a cache of its own, which goes with the folder: npm's would keep one more of our packages for every build that is tried.
+  const installOurs = () => run(quick.replace(/^node .*$/m, ''), dir, { npm_config_cache: join(dir, 'npm') });
   if (options.browser === 'safari') {
-    const quickRun = run(quick.replace(/^node .*$/m, ''), dir);
+    const quickRun = installOurs();
     quickRun.catch(() => startAbort.abort());
     startingBrowser = safari(3, startAbort.signal);
     [browser] = await Promise.all([startingBrowser, quickRun]);
   } else {
-    await run(quick.replace(/^node .*$/m, ''), dir);
+    await installOurs();
     browser = await chrome();
   }
   const [install, dev] = block('sh', 'npx vite').trim().split('\n').map((line) => line.replace(/ *#.*/, ''));
@@ -380,7 +382,9 @@ try {
       // On a Mac Vite brings `fsevents`. Its archive holds the finished binary and no sources, but the registry says
       // `install: node-gyp rebuild` of it. npm starts that, it fails, and npm leaves the package out, since it is optional.
       // It took 15 to 21 s of this test on GitHub's Macs. None of Vite's other packages has a script to install.
-      await run(install, folder, process.platform === 'darwin' ? { npm_config_ignore_scripts: 'true' } : {});
+      // npm also reads 51 MB of what the registry says of 33 packages that may stand beside Vite (`playwright`, `@types/node`)
+      // and installs none of them. The test in Chrome lets it, which would show if one did not go with ours.
+      await run(install, folder, process.platform === 'darwin' ? { npm_config_ignore_scripts: 'true', npm_config_legacy_peer_deps: 'true' } : {});
       isInstalled = true;
     }
     if (way === 'vite-build') await run('npx vite build', folder);

@@ -65,7 +65,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_FORCE_MACOS: ${{ contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
-          NPM_CACHE_KEY: ffmpeg-web-npm-macOS-${{ hashFiles('packages/ffmpeg/web/package.json') }}
+          NPM_CACHE_KEY: ffmpeg-web-npm-v2-macOS-${{ hashFiles('packages/ffmpeg/web/package.json') }}
         run: |
           out=$(mktemp)
           if GITHUB_OUTPUT="$out" timeout 40s python3 -B scripts/main_reuse.py --workflow ffmpeg-web; then
@@ -219,8 +219,8 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.npm
-          key: ffmpeg-web-npm-${{ runner.os }}-${{ hashFiles('packages/ffmpeg/web/package.json') }}
-          restore-keys: ffmpeg-web-npm-${{ runner.os }}-
+          key: ffmpeg-web-npm-v2-${{ runner.os }}-${{ hashFiles('packages/ffmpeg/web/package.json') }}
+          restore-keys: ffmpeg-web-npm-v2-${{ runner.os }}-
 
       - name: Install, open, play, cut, export
         run: node packages/ffmpeg/web/test/install.mjs got/film.mp4 --package got/ffmpeg-web-*.tgz --browser chrome --with none,vite,vite-build
@@ -392,12 +392,20 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 3
     steps:
+      # npm is hundreds of small files, which a new machine reads slowly the first time. Next to the first start of Safari, which
+      # reads from the same disk, the first install went on for 5 to 9 s after Safari was there. So npm reads itself already now,
+      # while nothing waits for it: in an empty folder `npm install` does nothing else.
       - name: Record job start
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+        run: |
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          (cd "$(mktemp -d)" && npm_config_cache=$PWD npm install) > /dev/null 2>&1 &
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          sparse-checkout: |
+            packages/ffmpeg/web
+            scripts
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -410,8 +418,8 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.npm
-          key: ffmpeg-web-npm-${{ runner.os }}-${{ hashFiles('packages/ffmpeg/web/package.json') }}
-          restore-keys: ffmpeg-web-npm-${{ runner.os }}-
+          key: ffmpeg-web-npm-v2-${{ runner.os }}-${{ hashFiles('packages/ffmpeg/web/package.json') }}
+          restore-keys: ffmpeg-web-npm-v2-${{ runner.os }}-
 
       # GitHub's Macs are virtual and have no chip that encodes H.264. In the High profile, which films mostly have, the system's
       # own encoder soon gives no more pictures there: the engine waits 4 s, leaves it and goes on in Baseline. The first way has

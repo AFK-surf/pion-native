@@ -4772,9 +4772,13 @@ static void *close_parts(void *arg) {
     return NULL;
 }
 
-static void *close_bell(void *arg) {
+static void *ring_bell(void *arg) {
     sleep_ms(20);
     EQ(pion_ffmpeg_bell_ring(*(int64_t *)arg), 0);
+    return NULL;
+}
+
+static void *close_bell(void *arg) {
     sleep_ms(20);
     EQ(pion_ffmpeg_bell_close(*(int64_t *)arg), 0);
     return NULL;
@@ -4887,8 +4891,11 @@ static void test_parts(void) {
     CHECK(bell > 0);
     EQ(pion_ffmpeg_bell_wait(bell, 0, 5), 0);
     EQ(pion_ffmpeg_bell_wait(bell, 7, 60000), 0);
-    CHECK(pthread_create(&t, NULL, close_bell, &bell) == 0);
+    CHECK(pthread_create(&t, NULL, ring_bell, &bell) == 0);
     EQ(pion_ffmpeg_bell_wait(bell, 0, -1), 1);
+    pthread_join(t, NULL);
+    // Only close once the waiter heard the ring. A closed bell reports BAD_HANDLE even if it rang first.
+    CHECK(pthread_create(&t, NULL, close_bell, &bell) == 0);
     EQ(pion_ffmpeg_bell_wait(bell, 1, -1), PION_FFMPEG_E_BAD_HANDLE);
     pthread_join(t, NULL);
     EQ(pion_ffmpeg_parts_new(bell, "mpegts", 6, 1000), PION_FFMPEG_E_BAD_HANDLE);

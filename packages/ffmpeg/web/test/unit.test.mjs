@@ -636,7 +636,8 @@ test('a codec description that is cut short is not read beyond its end', async (
 });
 
 test('decoderFor asks once how the browser hands out full range, and goes by it', async (t) => {
-  const makeFake = (format, left, right, { fullRange = true, isStuck = false, hasSoftware = true } = {}) => {
+  const makeFake = (format, left, right, { fullRange = true, isStuck = false, hasSoftware = true, expanded = false } = {}) => {
+    const bars = expanded ? [0, 19, 242, 255] : [0, 32, 224, 255].map((v) => Math.round(left + (right - left) * v / 255));
     let probes = 0;
     class FakeDecoder {
       static async isConfigSupported({ hardwareAcceleration }) { return { supported: hasSoftware || hardwareAcceleration !== 'prefer-software' }; }
@@ -658,7 +659,7 @@ test('decoderFor asks once how the browser hands out full range, and goes by it'
             if (isRgb) {
               for (let y = 0; y < h; y++) {
                 for (let x = 0; x < w; x++) {
-                  const v = x < w / 2 ? left : right;
+                  const v = bars[Math.floor(4 * x / w)];
                   const p = y * stride + x * 4;
                   out[p] = out[p + 1] = out[p + 2] = v;
                   out[p + 3] = 255;
@@ -666,7 +667,7 @@ test('decoderFor asks once how the browser hands out full range, and goes by it'
               }
             } else {
               for (let y = 0; y < h; y++) {
-                for (let x = 0; x < w; x++) out[y * stride + x] = x < w / 2 ? left : right;
+                for (let x = 0; x < w; x++) out[y * stride + x] = bars[Math.floor(4 * x / w)];
               }
             }
             return [{ offset: 0, stride }];
@@ -710,6 +711,53 @@ test('decoderFor asks once how the browser hands out full range, and goes by it'
     assert.deepEqual([await by('h264', {}, fields), await by('h264', {}, limited)], ['FFmpeg', 'FFmpeg']);
     assert.deepEqual([await by('h264', { width: 126, onlyBrowser: true }), await by('hevc', { onlyBrowser: true })], ['browser', 'browser']);
     assert.equal(squashing.count(), 1, 'it is asked once');
+
+    // The iOS AVC decoder expands even full-range input. Its black and white still look right.
+    globalThis.VideoDecoder = makeFake('NV12', 0, 255, { expanded: true }).FakeDecoder;
+    assert.equal(await by('h264'), 'FFmpeg');
+
+    // An AVC decoder can expand the samples with avcC yet give the right levels with the headers in the packet.
+    const wrong = makeFake('NV12', 0, 255, { expanded: true });
+    const right = makeFake('NV12', 0, 255);
+    const packets = [];
+    globalThis.VideoDecoder = class extends wrong.FakeDecoder {
+      decode(chunk) {
+        if (this.cfg.description) return super.decode(chunk);
+        if (this.cfg.codedWidth === 128) return right.FakeDecoder.prototype.decode.call(this, chunk);
+        packets.push(chunk);
+      }
+    };
+    const avc = { codec: 'h264', width: 288, height: 64, matrix: 1, fullRange: true };
+    const config = await decoderFor(avc, full);
+    assert.ok(config);
+    assert.equal(config.description, undefined);
+    assert.deepEqual([await by('hevc'), await by('vp9'), await by('av1')], ['browser', 'browser', 'browser']);
+    assert.deepEqual([await by('h264'), await by('h264', {}, fields), await by('h264', {}, limited)], ['browser', 'FFmpeg', 'FFmpeg']);
+    const short = full.description.slice();
+    short[4] = 0xfd;
+    assert.equal(await by('h264', {}, { description: short }), 'FFmpeg');
+    assert.deepEqual([wrong.count(), right.count()], [1, 1]);
+    const decoder = new Decoder(config, {});
+    try {
+      const key = Uint8Array.of(0, 0, 0, 2, 0x65, 0x80);
+      const delta = new Uint8Array(4 + 257); // its length starts with 00 00 01, also a start code
+      delta.set([0, 0, 1, 1, 0x41]);
+      for (const [ptsUs, data] of [key, delta, key].entries()) decoder.decode({ key: data === key, data, ptsUs, durationUs: 1 });
+      assert.deepEqual(packets.map((p) => p.timestamp), [0, 1, 2]);
+      for (const i of [0, 2]) {
+        assert.equal(h264SpsInfo(packets[i].data)?.fullRange, true);
+        assert.deepEqual([...packets[i].data.slice(-6)], [0, 0, 0, 1, 0x65, 0x80]);
+      }
+      assert.deepEqual([...packets[1].data.slice(0, 5)], [0, 0, 0, 1, 0x41]);
+      assert.equal(packets[1].data.length, delta.length);
+    } finally {
+      decoder.close();
+    }
+
+    globalThis.VideoDecoder = class extends wrong.FakeDecoder {
+      static async isConfigSupported({ description }) { return { supported: !!description }; }
+    };
+    assert.equal(await by('h264'), 'FFmpeg');
 
     // No decoder in software; and levels that are wrong in another way, or in YUV, which `push` cannot put right.
     globalThis.VideoDecoder = makeFake('BGRX', 16, 235, { hasSoftware: false }).FakeDecoder;

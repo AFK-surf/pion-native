@@ -11,6 +11,7 @@ import { mixFor, openDenoisedSound, pullOwnSound } from './mix.js';
 import { Sides } from './side.js';
 import { SoundEncoder } from './sound-encoder.js';
 import { mayBreakOff } from './whole.js';
+import { probeBridgeFullRange } from './copy.js';
 
 // WebCodecs' names for pixel formats, and FFmpeg's.
 const FORMATS = {
@@ -1175,6 +1176,10 @@ class BridgeCoder {
     const runOnce = async (encCfg, freshEncoder = false) => {
       if (freshEncoder) this.resetEncoder();
       const useFfmpegDecode = this.bridgeDecode === 'ffmpeg';
+      // A retry with another profile can use a different encoder. Its range must be checked in its own right.
+      if (useFfmpegDecode && this.encCfg !== encCfg && !await probeBridgeFullRange(this.ff, codec, encCfg, stream, null, 'ffmpeg', signal)) {
+        throw Object.assign(new Error('cut: replacement encoder cannot keep the colour range'), { copying: true, videoCopyFailed: true });
+      }
       const demux = useFfmpegDecode ? null : this.ff.openJob(blob, null, {
         parts: [{ startUs, endUs: readEndUs, speed: 1, keepPitch: true, videoFilters: '', audioFilters: '' }],
         video: true, audio: false, decodeOutside: true, encodeOutside: true,
@@ -1301,7 +1306,7 @@ class BridgeCoder {
           }
           if (chunk.type === 'key') {
             const sps = videoSpsInfo(codec, bytes);
-            if ((packets.length === 0 && sps === null) || (sps !== null && !bridgeRangeMatches(sps, stream.fullRange))) {
+            if ((packets.length === 0 && sps === null) || (sps !== null && !bridgeRangeMatches(sps, stream.fullRange, encCfg))) {
               const got = sps === null ? 'unknown' : (sps.fullRange ? 'full' : 'limited');
               const want = stream.fullRange ? 'full' : 'limited';
               const msg = `cut: bridge colour range mismatch at ${label} (encoder ${got}, source ${want})`;

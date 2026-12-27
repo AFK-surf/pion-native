@@ -581,7 +581,7 @@ async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, cod
           }
           if (isKey) {
             const sps = videoSpsInfo(codec, annexb);
-            if ((k === 0 && sps === null) || (sps !== null && !bridgeRangeMatches(sps, sourceFullRange))) {
+            if ((k === 0 && sps === null) || (sps !== null && !bridgeRangeMatches(sps, sourceFullRange, encoderCfg))) {
               const got = sps === null ? 'unknown' : (sps.fullRange ? 'full' : 'limited');
               const want = sourceFullRange ? 'full' : 'limited';
               const msg = `patch: colour range mismatch at keyframe ${k} (encoder ${got}, source ${want})`;

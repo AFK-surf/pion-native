@@ -258,8 +258,7 @@ test('films that are joined and copied all say the same of their colours, whatev
 });
 
 /** That the nine steps of grey of the film `name` are what they should be, as a single picture and in an export; and who decoded that. */
-async function greysStay(name) {
-  const expected = GREYS.map((v) => [v, v, v]);
+async function greysStay(name, expected = GREYS.map((v) => [v, v, v])) {
   const frame = await page.run(async (name, count) => {
     const media = await engine.open(await (await fetch(`/media/${name}`)).blob());
     const bmp = await media.frame(200_000);
@@ -292,6 +291,105 @@ test('a full-range film keeps all nine steps of grey from black to white, on scr
   for (const name of ['full-greys.mp4', 'full-greys.mkv']) await greysStay(name);
 });
 
+// A phone can write studio range in the MP4 box even though its H.264 says full and the samples are full.
+async function mixedGreys() {
+  await fullGreys();
+  const name = 'mixed-greys.mp4';
+  await ffmpeg('-i', at('full-greys.mp4'), '-c', 'copy', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', at(name));
+  const data = await readFile(at(name));
+  data[boxAt(data) + 14] = 0;
+  assert.equal(h264SpsInfo(data.subarray(data.indexOf('avcC') + 4)).fullRange, true);
+  await writeFile(at(name), data);
+  return name;
+}
+
+test('a copy of full-range H.264 says full range in the MP4 box too, even when the input box is wrong', async () => {
+  const { copied } = await exported(await mixedGreys(), 'copied-greys.mp4');
+  assert.equal(copied, true);
+  const data = await readFile(at('copied-greys.mp4'));
+  assert.equal(data[boxAt(data) + 14] >> 7, 1);
+  assert.equal(h264SpsInfo(data.subarray(data.indexOf('avcC') + 4)).fullRange, true);
+});
+
+// The same nine greys, exported by 0.3.4 on iOS 26.4.1. The samples are 16 to 235. The MP4 says so,
+// but both the track header and the two key pictures say full range.
+const OLD_GREYS = [
+  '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',
+];
+
+test('a WebKit export with the wrong range can be opened, encoded again and copied without turning grey', async () => {
+  const name = 'old-greys.mp4', data = gunzipSync(Buffer.from(OLD_GREYS.join(''), 'base64'));
+  const avcc = data.subarray(data.indexOf('avcC') + 4);
+  const old = avcc.subarray(8, 8 + avcc.readUInt16BE(6));
+  assert.equal(data[boxAt(data) + 14] >> 7, 0);
+  assert.equal(h264SpsInfo(avcc).fullRange, true);
+  await writeFile(at(name), data);
+  // Use the actual colours of these compressed patches. Only the range flag is wrong.
+  await ffmpeg('-i', at(name), '-c', 'copy', '-bsf:v', 'h264_metadata=video_full_range_flag=0', '-color_range', 'tv', at('studio.mp4'));
+  const [expected] = await shown('studio.mp4', [0.2], true, GREYS.length);
+  assert.ok(isNear(expected.map((rgb) => rgb[1]), GREYS, 3), JSON.stringify(expected));
+  await greysStay(name, expected);
+  await page.run(() => {
+    window.plainEngine = window.engine;
+    window.engine = new Engine({ prefer: { decode: 'ffmpeg' } });
+  });
+  try {
+    assert.equal((await greysStay(name, expected)).decodedBy, 'ffmpeg');
+  } finally {
+    await page.run(() => {
+      engine.close();
+      window.engine = window.plainEngine;
+      delete window.plainEngine;
+    });
+  }
+  const copy = 'old-copy.mp4';
+  assert.equal((await exported(name, copy)).copied, true);
+  const copied = await readFile(at(copy));
+  assert.equal(copied[boxAt(copied) + 14] >> 7, 0);
+  assert.equal(h264SpsInfo(copied.subarray(copied.indexOf('avcC') + 4)).fullRange, false);
+  assert.ok(!copied.includes(old), 'a key picture still says full range');
+  await greysStay(copy, expected);
+});
+
 test('it keeps them where the browser squashes full range too, as Firefox does on a Mac, and the browser still decodes it', async () => {
   await fullGreys();
   await page.run(() => {
@@ -314,6 +412,7 @@ test('it keeps them where the browser squashes full range too, as Firefox does o
   });
   try {
     assert.deepEqual(await greysStay('full-greys.mp4'), { decodedBy: 'browser', fellBack: null });
+    assert.deepEqual(await greysStay(await mixedGreys()), { decodedBy: 'browser', fellBack: null });
   } finally {
     await page.run(() => unsquash());
   }

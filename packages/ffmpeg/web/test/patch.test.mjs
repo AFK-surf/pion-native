@@ -835,6 +835,13 @@ test('dirty-span browser decode error, encoder reorder, and late keyframe full-r
   assert.ok(reord.fellBack, `reorder fault must populate fellBack: ${JSON.stringify(reord)}`);
   assert.equal((await rawFrames(reord.path)).length, 300);
 
+  // A consistently wrong flag with unchanged studio-range pixels can be corrected without encoding the other spans.
+  const kept = await runFault({ fault: 'range', fullRange: true, always: true }, ov2s);
+  assert.deepEqual([kept.copied, kept.patch, kept.fellBack], [true, true, null]);
+  const tagged = await frameMeta(kept.path);
+  assert.equal(tagged.length, 300);
+  assert.ok(tagged.every((frame) => frame.color_range === 'tv'));
+
   // 3. P2: Encoder switching to full-range (pc) on keyframe #4 (2nd keyframe of 6s dirty span, after 2 probe keyframes + 1st dirty keyframe).
   const range4 = await runFault({ fault: 'range', fullRange: true, at: 4 }, ov6s);
   assert.equal(range4.copied, false, `late full-range keyframe should fall back, got ${JSON.stringify(range4)}`);

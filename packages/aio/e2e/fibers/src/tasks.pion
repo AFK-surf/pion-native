@@ -19,14 +19,25 @@ fn places(io : aio::Io) -> Unit {
       }),
       "timer",
     )
-    while ready.load() != 3 {
+    // A direct call into the runtime, without an aio function around it.
+    let done : Channel[Int] = Channel::new(1)
+    must(
+      io.start(g, fn() {
+        let _ = ready.fetch_add(1)
+        let _ = done.recv()
+      }),
+      "reader",
+    )
+    while ready.load() != 4 {
       must(io.sleep(0L), "let them begin")
     }
     let text = io.tasks()
-    expect(text.starts_with("3 tasks wait, 0 run\n"), text)
+    expect(text.starts_with("4 tasks wait, 0 run\n"), text)
     expect(text.contains("    2  aio::Io::take[Int]\n       aio_e2e_fibers::waits_for_work +0x"), text)
     expect(text.contains("    1  aio::Io::sleep\n"), text)
+    expect(text.contains("    1  Channel::recv\n"), text)
     expect(text.contains("aio_e2e_fibers::places, closure"), text)
+    done.close()
     io.cancel_group(g)
   })
   expect(io.tasks() == "0 tasks wait, 0 run\n", "all gone")

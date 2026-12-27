@@ -4,7 +4,10 @@ set -u
 f=$1
 PION_AIO_FIBERS_DO=stall "$f" >"$f.stall" 2>&1 & # takes 8 s, asleep
 stall=$!
-if [ "$(uname -s)" = Linux ]; then python3 "$(dirname "$0")/print.py" "$f" || exit 1; fi
+if [ "$(uname -s)" = Linux ]; then
+  python3 -B "$(dirname "$0")/../../tools/test_aio_tasks.py" || exit 1
+  python3 "$(dirname "$0")/print.py" "$f" || exit 1
+fi
 "$f" && PION_AIO_FIBERS_DO=fits "$f" || exit 1
 for what in deep wide; do
   if (ulimit -c 0; PION_AIO_FIBERS_DO=$what "$f" >"$f.$what" 2>&1); then echo "$what: did not end"; exit 1; fi

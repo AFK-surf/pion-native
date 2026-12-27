@@ -10789,6 +10789,7 @@ static const test_t TESTS[] = {
     {test_sound_silence, "sound with gaps", ONE_THREAD},
 #endif
     {test_sound_joined, "sound joined", MAY_WAIT},
+    {test_sound_recordings, "sound recordings", MAY_WAIT | HEAVY},
     {test_sound_feed, "sound of a feed", MAY_WAIT},
 #if !WITH_TSAN
     {test_sound_device, "sound and devices", ONE_THREAD},

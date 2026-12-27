@@ -1,6 +1,7 @@
 // The next sound alone (`Reader::read_sound`).
 
 extern "C" fn pion_ffmpeg_reader_next_sound(h : Int64, most : Int64, wait : Int, out : Ptr, info : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_recording(h : Int64) -> Int64
 
 /// What `Reader::read_sound` gives. The number is that of the stream (`StreamInfo.index`).
 pub enum NextSound {
@@ -37,6 +38,11 @@ pub enum NextSound {
 /// is left out. If the input breaks off, a reader with video reports the cut after the last picture, a reader of sound
 /// alone after the last sound.
 ///
+/// An input may be several recordings, one behind the other, each with a clock of its own. Where one has no sound, `Silence` for
+/// all of it comes before the sound of the next. So a player hears each sound with its own pictures. For this the reader looks at
+/// what follows the sound, up to 1 s of it. A program that asked for sound here gets this silence from `read_frame` as well, there
+/// in step with the pictures and as an `AudioFrame` of zeros.
+///
 /// `BadArg` for `max_bytes` below 1 and for a reader of devices, `NoStream` for one without sound.
 pub fn Reader::read_sound(self : Reader, max_bytes : Int64, wait : Bool) -> Result[NextSound, FfmpegError] {
   let cell = unsafe { ptr_alloc(80L) }
@@ -61,4 +67,16 @@ pub fn Reader::read_sound(self : Reader, max_bytes : Int64, wait : Bool) -> Resu
   }
   unsafe { ptr_free(cell) }
   sound
+}
+
+/// Which recording the last frame is of, in an input that is several recordings one behind the other: 0 for the first, and one
+/// more each time the clock of the pictures goes back by more than 1 s, or on by more than 10 minutes. Each has the same times
+/// again, so a player tells by this which pictures and which sound belong together. Ask behind each call that gives a picture,
+/// sound or silence.
+///
+/// A recording without pictures has the number of the one before it. Behind a seek the one that has the time asked for is 0;
+/// `Parts` count on, since they only go forward. Always 0 without pictures and for devices.
+pub fn Reader::recording(self : Reader) -> Result[Int64, FfmpegError] {
+  let n = unsafe { pion_ffmpeg_reader_recording(self.handle) }
+  if n < 0L { Err(error_from_status(n.to_int())) } else { Ok(n) }
 }

@@ -91,7 +91,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
 
 - **[Reading sound ahead of pictures](#reading-sound-ahead-of-pictures)**
   - Types: [`NextSound`](#nextsound)
-  - `Reader`: [`read_sound`](#readerread_sound)
+  - `Reader`: [`read_sound`](#readerread_sound), [`recording`](#readerrecording)
 
 - **[cut](#cut)**
   - Types: [`Remuxed`](#remuxed)
@@ -3471,7 +3471,19 @@ At `max_bytes` it gives `Full`. Only reading pictures can make room. With `true`
 
 After 10 s of pictures without sound the reader gives `Silence`. With `wait` it does so after 2 s, except on a `Feed`: there it allows the same 10 s however fast the pieces come. Silence goes by the time of the pictures. Sound that comes too late is left out. If the input breaks off, a reader with video reports the cut after the last picture, a reader of sound alone after the last sound.
 
+An input may be several recordings, one behind the other, each with a clock of its own. Where one has no sound, `Silence` for all of it comes before the sound of the next. So a player hears each sound with its own pictures. For this the reader looks at what follows the sound, up to 1 s of it. A program that asked for sound here gets this silence from `read_frame` as well, there in step with the pictures and as an `AudioFrame` of zeros.
+
 `BadArg` for `max_bytes` below 1 and for a reader of devices, `NoStream` for one without sound.
+
+### `Reader::recording`
+
+```pion
+pub fn Reader::recording(self : Reader) -> Result[Int64, FfmpegError]
+```
+
+Which recording the last frame is of, in an input that is several recordings one behind the other: 0 for the first, and one more each time the clock of the pictures goes back by more than 1 s, or on by more than 10 minutes. Each has the same times again, so a player tells by this which pictures and which sound belong together. Ask behind each call that gives a picture, sound or silence.
+
+A recording without pictures has the number of the one before it. Behind a seek the one that has the time asked for is 0; `Parts` count on, since they only go forward. Always 0 without pictures and for devices.
 
 ## cut
 

@@ -169,27 +169,48 @@ test "a feed can leave Buffering when the next picture will not fit or the sound
 test "only the part of a sound past the silence supplied by the player goes to the device" {
   let line = AudioLine::new(48000)
   line.reset(11000000L)
-  assert_true(line.place(0L, 48000, Some(0L)) is Trim(48000))
-  assert_true(line.place(10000000L, 48000, Some(0L)) is Trim(48000))
+  assert_true(line.place(0L, 48000, false, true) is Trim(48000))
+  assert_true(line.place(10000000L, 48000, false, true) is Trim(48000))
   assert_eq_i64(line.expected_us(), 11000000L, "already played")
-  assert_true(line.place(10990000L, 960, Some(0L)) is Trim(480))
+  assert_true(line.place(10990000L, 960, false, true) is Trim(480))
   assert_eq_i64(line.expected_us(), 11010000L, "last ten milliseconds")
   // The same overlap is a real change of clock once the reader has caught up.
   assert_true(line.step(0L, 960) is Reset(0L))
 }
 
+/// 20 ms of sound, or of silence.
+fn sound_at(pts_us : Int64, recording : Int64) -> QueuedAudio {
+  let pcm = Bytes::new(960 * 2 * 4)
+  let af = ffmpeg::AudioFrame::{ pts_us, duration_us: 20000L, sample_rate: 48000, channels: 2, samples: 960, pcm }
+  QueuedAudio::from_frame(af, 0L, recording)
+}
+
 test "after supplying silence a feed follows a new recording from its beginning" {
   let line = AudioLine::new(48000)
-  // Six seconds of sound, then four more seconds played in silence to make room for pictures.
-  line.reset(6000000L)
-  assert_true(line.step(6000000L, 4 * 48000) is Pass)
-  assert_eq_i64(line.expected_us(), 10000000L, "played up to the join")
-  assert_true(line.place(6000000L, 48000, Some(6000000L)) is Trim(48000))
-  assert_true(line.place(5000000L, 960, Some(6000000L)) is Trim(960))
-  // A recording that restarts at zero is not late sound from the first one.
-  assert_true(line.place(0L, 960, Some(6000000L)) is Reset(0L))
-  assert_eq_i64(line.expected_us(), 20000L, "first block of the next recording")
-  assert_true(line.step(20000L, 960) is Pass)
+  let p = open_alone()
+  p.core.with_lock(fn(c) {
+    // Six seconds of sound, then four more seconds played in silence to make room for pictures.
+    assert_true(!c.turn_to(sound_at(5980000L, 0L), false))
+    assert_true(!c.turn_to(sound_at(9980000L, 0L), true))
+    line.reset(10000000L)
+    for late in [6000000L, 5000000L] {
+      assert_true(!c.begins_recording(sound_at(late, 0L)))
+      assert_true(line.place(late, 960, false, true) is Trim(960))
+    }
+    // A recording that restarts at zero is not late sound from the first one. Without pictures it has the same number.
+    assert_true(c.begins_recording(sound_at(0L, 0L)))
+    assert_true(c.begins_recording(sound_at(0L, 1L)))
+    assert_true(line.place(0L, 960, true, true) is Reset(0L))
+    assert_eq_i64(line.expected_us(), 20000L, "first block of the next recording")
+    assert_true(line.step(20000L, 960) is Pass)
+    // The third one seems to go on where the first ended. Until its sound comes nothing in it can be late by a clock of its own.
+    assert_true(c.begins_recording(sound_at(6000000L, 2L)))
+    assert_true(c.turn_to(sound_at(3000000L, 2L), true))
+    assert_true(!c.begins_recording(sound_at(0L, 2L)))
+    assert_true(!c.turn_to(sound_at(0L, 2L), false))
+    assert_true(!c.begins_recording(sound_at(20000L, 2L)))
+  })
+  p.close()
 }
 
 test "a feed with both picture queues full waits for play without adding silence" {
@@ -296,9 +317,8 @@ test "a feed keeps the pictures of the next recording while buffering" {
     c.last_shown_pts_us = 9960000L
     c.last_position_us = 10000000L
     c.audio_last_pts_us = 9960000L
-    c.silence_from = Some(6000000L)
     for t in [0L, 40000L, 80000L] {
-      c.queue_picture(picture_at(t))
+      c.queue_picture(QueuedVideo::{ ..picture_at(t), recording: 1L })
     }
   })
   let st = p.state()
@@ -309,14 +329,19 @@ test "a feed keeps the pictures of the next recording while buffering" {
   let clk = ok_str(sink.clock(), "clock")
   let old = AudioClock::{ ..clk, position_frames: 479999L, written_frames: 480000L }
   p.core.with_lock(fn(c) {
-    c.silence_from = None
     c.buffering = false
-    c.segments.push(RateSegment::{ start_frame: 0L, start_media_us: 0L, rate: 1.0f })
-    c.segments.push(RateSegment::{ start_frame: 480000L, start_media_us: 0L, rate: 1.0f })
+    c.segments.push(RateSegment::{ start_frame: 0L, start_media_us: 0L, rate: 1.0f, recording: 0L })
+    c.segments.push(RateSegment::{ start_frame: 480000L, start_media_us: 0L, rate: 1.0f, recording: 1L })
     let pos = c.clock_us(Some(old), old.at_mono_us, None)
     assert_eq_i64(pos, 9999979L, "one sample before the change of clock")
     assert_true(!c.drop_late_pictures(pos))
     assert_eq(c.video_q.length(), 3, "pictures kept after the first block of new sound")
+    assert_true(!c.is_due(c.video_q[0], pos))
+    let new = c.clock_us(Some(AudioClock::{ ..old, position_frames: 480000L }), old.at_mono_us, None)
+    assert_eq_i64(new, 0L, "the change of clock")
+    assert_true(c.is_due(c.video_q[0], new) && !c.is_due(c.video_q[1], new))
+    // One that the decoder gives only now has its time behind it.
+    assert_true(c.is_due(picture_at(9960000L), new))
   })
   p.close()
   let _ = feed.close()
@@ -326,12 +351,40 @@ test "a feed waits for the decoder between pictures of the previous recording" {
   let p = open_alone()
   let sink = AudioSink::Fake(FakeAudioOut::new(virtual_clock=true))
   p.core.with_lock(fn(c) {
-    c.silence_from = Some(6000000L)
+    c.queue_sound(sound_at(0L, 1L))
     c.video_eof = false
-    c.audio_q_us = 1000000L
     assert_true(c.playing_previous_recording(sink))
+    c.recordings.picture = 1L
+    assert_true(!c.playing_previous_recording(sink))
+    c.recordings.picture = 0L
     c.video_eof = true
     assert_true(!c.playing_previous_recording(sink))
+    // Sound without pictures of its own comes behind the last of those.
+    let _ = c.take_sound()
+    c.queue_sound(sound_at(0L, 0L))
+    c.queue_picture(picture_at(9960000L))
+    assert_true(c.playing_previous_recording(sink))
+  })
+  p.close()
+}
+
+test "a feed leaves no picture of the next recording out by the clock of a short one" {
+  let p = open_alone()
+  p.core.with_lock(fn(c) {
+    c.user_playing = true
+    c.shown_any = true
+    c.video_need_show = false
+    c.has_audio = false
+    c.sys_base_media_us = 1700000L
+    c.queue_picture(QueuedVideo::{ ..picture_at(1720000L), recording: 1L })
+    c.recordings.clock = 1L
+    c.recordings.picture = 1L
+    c.video_last_pts_us = 1720000L
+    assert_eq(c.video_skip_threshold(None, 0L, 0L, 4000L, 40000L), Some(1700000L), "in the same recording")
+    // The queue has come to the third, less than a second before the time of the second.
+    c.recordings.picture = 2L
+    c.video_last_pts_us = 730000L
+    assert_eq(c.video_skip_threshold(None, 0L, 0L, 4000L, 40000L), None, "in the next one")
   })
   p.close()
 }
@@ -397,4 +450,89 @@ test "a feed reads the next recording while the first still has sound playing" {
   for first in [250, 220] {
     play_recordings(feed_recording(first, 250).to_imm(), first, 125, 125, 1.0f, false, 40)
   }
+}
+
+// Three recordings, each starting at zero, with `middle` pictures in the second. The first has ten seconds of them. Nothing is
+// heard from picture `quiet` on until the third begins.
+fn play_three(parts : ImmArray[ImmBytes], middle : Int, speed : Float, budget : Int64, buffer_ms : Int, quiet : Int = 250) -> Unit {
+  let mut size = 0
+  for part in parts {
+    size += part.length()
+  }
+  let film = Bytes::new(size)
+  let mut at = 0
+  for part in parts {
+    part.blit_to(film, 0, at, part.length())
+    at += part.length()
+  }
+  let sink = FakeAudioOut::new(buffer_ms=buffer_ms, latency_ms=0, virtual_clock=true)
+  let (p, feed) = small_queue(film, sink, player_options().max_video_queue_bytes, 150, budget)
+  ok_pl(p.set_rate(speed), "speed")
+  let what = "\{middle} pictures in the second at \{speed}x"
+  let mut seen = 0
+  // How much the card had played when each picture came.
+  let shown : Array[Int64] = []
+  let (st, _) = play_through(p, sink, fn(got) {
+    // Whoever takes a picture is never given all the silence of a recording in its place.
+    let queued = p.core.with_lock(fn(c) { c.audio_q_us })
+    assert_msg(queued < 3000000L, "\{queued} us of sound read ahead, \{seen} pictures seen, \{what}")
+    if let Rgba(pic) = got {
+      let index = if seen < 250 { seen } else if seen < 250 + middle { seen - 250 } else { seen - 250 - middle }
+      assert_eq_i64(pic.pts_us / 40000L, index.to_int64(), "picture \{seen}, \{what}")
+      shown.push(ok_str(sink.clock(), "clock").position_frames)
+      seen += 1
+    }
+  })
+  assert_status(st, PlaybackStatus::Ended, what)
+  assert_eq(seen, 375 + middle, "pictures seen, \{what}")
+  assert_eq_i64(st.dropped_frames, 0L, "pictures left out, \{what}")
+  // When each block of sound behind that of the first is played, in milliseconds of the film from the first picture of the third.
+  // Where it lies on the card says less: some of it was taken before the speed was set.
+  let start = shown[250 + middle]
+  let from = shown[(quiet + 3).min(248 + middle)]
+  let mut first = 1000000L
+  let mut last = -1000000L
+  for r in sink.records() {
+    if r.start_frame > from && r.peak > 0.04 {
+      let ms = ((r.start_frame - start).to_double() * speed.to_double() / 48.0).to_int64()
+      first = first.min(ms)
+      last = last.max(ms)
+    }
+  }
+  assert_msg(first >= -100L && first <= 100L, "the third sound begins \{first} ms after its first picture, \{what}")
+  assert_msg(last >= 4800L && last <= 5100L, "the last of the third sound comes \{last} ms after its first picture, \{what}")
+  p.close()
+  let _ = feed.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "a feed plays the sound of a third recording with its own pictures when the second is silent" {
+  let whole = feed_recording(250, 250).to_imm()
+  let short = feed_recording(250, 150).to_imm()
+  let third = feed_recording(125, 125).to_imm()
+  let five = feed_recording(125, 0).to_imm()
+  for speed in [1.0f, 4.0f, 0.25f] {
+    play_three([whole, five, third], 125, speed, FEED_PICTURE_BYTES, 1000)
+  }
+  // With room for only one packet the player looks for the sound itself, and a small buffer runs dry at each join.
+  for buffer_ms in [1000, 40] {
+    play_three([whole, five, third], 125, 1.0f, 1L, buffer_ms)
+  }
+  let two = feed_recording(50, 0).to_imm()
+  play_three([whole, two, third], 50, 1.0f, FEED_PICTURE_BYTES, 40)
+  play_three([short, two, third], 50, 1.0f, 1L, 1000, quiet = 150)
+  // Longer than the first, whose sound ends early.
+  play_three([short, feed_recording(300, 0).to_imm(), third], 300, 1.0f, FEED_PICTURE_BYTES, 1000, quiet = 150)
+}
+
+test "a feed shows every picture of the recording behind a short one" {
+  // The queue runs far into the third while the second is shown, less than a second before the time of its clock.
+  play_three(
+    [feed_recording(250, 250).to_imm(), feed_recording(40, 40).to_imm(), feed_recording(125, 125).to_imm()],
+    40,
+    1.0f,
+    FEED_PICTURE_BYTES,
+    40,
+    quiet = 290,
+  )
 }

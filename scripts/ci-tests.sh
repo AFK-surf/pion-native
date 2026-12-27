@@ -13,6 +13,7 @@
 #
 # CI_CC (Linux) is a directory with C that was compiled before (scripts/ci-cc.sh): what is in there is not compiled again,
 # and what several programs want at the same time is compiled once.
+# CI_GCC11 (Linux) is one with the packages of GCC 11 (scripts/ci-apt.sh), for `aio_gcc11`.
 #
 # Some runs look at the clock:
 # - UDP_PKGS (`udp`, `seep_p2p`, `seep_node`): they wait for the udp C test (`c-suite-udp.done`, or `c-suite.rc` as
@@ -375,6 +376,16 @@ aio_fibers_boxed() { # program
     docker run --rm --network none -e PION_AIO_REQUIRE_EPOLL=1 "$@" pion-empty /fibers
 }
 
+# And with its C compiled by GCC 11, as on Ubuntu 22.04. It keeps things in other registers than those behind it, and in one
+# that a profiler goes by it had a task where the way ends.
+aio_gcc11() {
+  packages_ready || return 1
+  f="$DIR/e2e-fibers-gcc11"
+  for deb in "$CI_GCC11"/*.deb; do dpkg-deb -x "$deb" "$DIR/gcc-11" || return 1; done
+  CC="$DIR/gcc-11/usr/bin/gcc-11" "$PIONC" build -o "$f" packages/aio/e2e/fibers &&
+    PION_AIO_REQUIRE_GCC=11 PION_AIO_REQUIRE_URING=1 "$f"
+}
+
 # What Android links has every function that the package calls. A refused start must leave the closure alone.
 aio_none() {
   cc -std=c11 -O2 -Wall -Wextra -Werror -c packages/aio/native/pion_aio_none.c -o "$DIR/aio_none.o" &&
@@ -534,6 +545,7 @@ start main_reuse python3 -B scripts/test_main_reuse.py
 start web run_web
 start test test_rest
 start aio run_aio
+if [ -n "${CI_GCC11:-}" ]; then start aio_gcc11 aio_gcc11; fi
 start win_ops "$PIONC" run packages/win_ops/e2e/threads
 if [ "$(uname -s)" = Linux ]; then start clocked clocked; fi
 if with_ffmpeg; then

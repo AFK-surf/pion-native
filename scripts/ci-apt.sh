@@ -9,6 +9,8 @@
 # fit, the system is left as it was and they are downloaded.
 # A mirror that goes silent costs one short try, not the job: apt's own timeout (30 s, and the image asks for 10
 # retries) lasts longer than the job may.
+# Of gcc-11 only the files are kept, in <dir>/gcc-11, and `aio_gcc11` in ci-tests.sh unpacks them. Installed, it would bring
+# sanitizers of its own along, and ci-c-suite-linux.sh begins anew when the system has others than before.
 set -eu
 
 missing() {
@@ -35,6 +37,7 @@ missing() {
     /sbin/ldconfig -p | grep -q 'libGLESv2\.so\.2 ' || need libgles2
     ls /usr/share/glvnd/egl_vendor.d/*mesa*.json >/dev/null 2>&1 || need libegl-mesa0
     ls /usr/lib/x86_64-linux-gnu/dri/swrast_dri.so >/dev/null 2>&1 || need libgl1-mesa-dri
+    need gcc-11
   fi
   packages=${packages# }
   echo "missing: ${packages:-nothing}"
@@ -64,9 +67,11 @@ download() {
   timed 15 apt-get update "$@" -o APT::Update::Error-Mode=any \
     -o Dir::Etc::sourcelist="$sources" -o Dir::Etc::sourceparts=- || return 1
   # shellcheck disable=SC2086 # the packages are words
-  timed 30 apt-get install "$@" -y --no-install-recommends --download-only -o Dir::Cache::Archives="$debs" $packages ||
-    return 1
-  (cd "$debs" && sha256sum ./*.deb >SHA256SUMS)
+  [ -z "$packages" ] || timed 30 apt-get install "$@" -y --no-install-recommends --download-only \
+    -o Dir::Cache::Archives="$debs" $packages || return 1
+  # shellcheck disable=SC2086 # these too
+  [ -z "$gcc11" ] || (mkdir -p "$debs/gcc-11" && cd "$debs/gcc-11" && timed 20 apt-get download "$@" $gcc11) || return 1
+  (cd "$debs" && sha256sum ${packages:+./*.deb} ${gcc11:+./gcc-11/*.deb} >SHA256SUMS)
 }
 
 installed() { # all of them, whole
@@ -83,6 +88,7 @@ installed() { # all of them, whole
 unpack() {
   [ -f "$debs/SHA256SUMS" ] || return 1
   (cd "$debs" && sha256sum --check --quiet SHA256SUMS) || return 1
+  [ -n "$packages" ] || return 0
   timed 60 apt-get install -c "$debs.conf" -q -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io \
     -o Dpkg::Use-Pty=0 -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- "$debs"/*.deb && return
   [ "$rc" -ge 124 ] || return 1
@@ -116,7 +122,7 @@ install_packages() {
     echo "installed from the cache"
     return
   fi
-  rm -f "$debs"/*.deb "$debs/SHA256SUMS"
+  rm -rf "$debs"/*.deb "$debs/gcc-11" "$debs/SHA256SUMS"
   if ! download; then
     next_mirror
     download
@@ -133,7 +139,14 @@ missing)
   ;;
 install)
   debs=$2
-  packages=$3
+  packages=""
+  gcc11=""
+  for package in $3; do
+    case $package in
+    gcc-11) gcc11="gcc-11 cpp-11 libgcc-11-dev" ;;
+    *) packages="$packages $package" ;;
+    esac
+  done
   install_packages
   ;;
 *)

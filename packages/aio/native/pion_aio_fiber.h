@@ -1952,10 +1952,11 @@ static AWAY sched *fiber_over(fiber *me) {
   fiber_free(s, me);
   return s;
 }
-static AWAY PLAIN void fiber_done(fiber *me) { fiber_next(fiber_over(me), 1); }
+static AWAY PLAIN void fiber_done(void) { fiber_next(fiber_over(t_sched->cur), 1); }
 /* One task. `JUMP`: a part of nobody, since the compiler would keep where the thread's own things are (arm64 has that in a
  * register), and the next task may have this stack on another thread. So nothing in here uses any of them behind `run`.
- * `PLAIN`, as `fiber_done`: nor what the sanitizer had for this stack, which by then belonged to another task. */
+ * `PLAIN`, as `fiber_done`: nor what the sanitizer had for this stack, which by then belonged to another task. Nor `me`: a
+ * compiler would keep it in a register, and GCC 11 took the one by which a profiler knows where a task ends (%rbp). */
 static JUMP PLAIN void fiber_once(void) {
   sched *s = t_sched;
   fiber *me = s->cur;
@@ -1963,7 +1964,7 @@ static JUMP PLAIN void fiber_once(void) {
   me->run = NULL; /* it has begun */
   me->waited = 0;
   run(me->closure);
-  fiber_done(me); /* comes back as another task */
+  fiber_done(); /* comes back as another task */
 }
 static void fiber_main(void) {
   fiber_landed();

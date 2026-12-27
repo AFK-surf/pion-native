@@ -1,7 +1,8 @@
 ///| Tasks that are no threads (`Backend::Fibers`): what holds for threads by itself and has to hold here too. With an
 ///| argument it does something wrong on purpose: `deep`, `panic`, `stall`. `run.sh` looks at how that ends, and at what
 ///| PION_AIO_TASKS does to a program that leaves the choice to the library: `auto`.
-///| PION_AIO_REQUIRE_URING=1 and PION_AIO_REQUIRE_EPOLL=1 say what the tasks have to wait with, where that is known.
+///| PION_AIO_REQUIRE_URING=1 and PION_AIO_REQUIRE_EPOLL=1 say what the tasks have to wait with, where that is known, and
+///| PION_AIO_REQUIRE_GCC=11 which GCC has to have compiled the C part.
 
 import "aio"
 
@@ -9,6 +10,8 @@ extern "C" fn foreign_count() -> Int
 extern "C" fn foreign_thread() -> Int64
 extern "C" fn foreign_nap(ms : Int) -> Int
 extern "C" fn foreign_use(what : Int) -> Int64
+extern "C" fn foreign_frames() -> Int
+extern "C" fn foreign_gcc() -> Int
 
 #thread_local
 let MINE : AtomicInt = AtomicInt::new(0)
@@ -707,6 +710,38 @@ fn deep(n : Int) -> Int {
   }
 }
 
+/// How many frames a profiler finds from `n` calls below this one up to the first of the task. Each call has something to do
+/// behind the next one, so none gives its frame away.
+fn frames_below(n : Int) -> Int {
+  let all = if n == 0 { unsafe { foreign_frames() } } else { frames_below(n - 1) }
+  expect(all > n, "a profiler loses its way in a task, " + n.to_string() + " calls from where it began")
+  all
+}
+
+/// `perf` and Instruments see all of a task, and nothing behind its first function, also once it has waited.
+fn frames(io : aio::Io) -> Unit {
+  let from = fn(n : Int) {
+    io.group(fn(g) {
+      let f = must(
+        io.concurrent(
+          g,
+          fn() {
+            let all = frames_below(n)
+            must(io.sleep(1L), "sleep")
+            expect(frames_below(n) == all, "other frames behind a wait")
+            all
+          },
+        ),
+        "task",
+      )
+      io.wait(f)
+    })
+  }
+  let few = from(3)
+  let many = from(10)
+  expect(many == few + 7, "seven calls more, and " + few.to_string() + " -> " + many.to_string() + " frames")
+}
+
 fn all(io : aio::Io, world : World, cores : Int) -> Unit {
   let parts : Array[(String, () -> Unit)] = [
     ("counts", fn() { counts(io) }),
@@ -716,6 +751,10 @@ fn all(io : aio::Io, world : World, cores : Int) -> Unit {
     ("threads", fn() { threads(io, world) }),
     ("ends", fn() { ends(io, world, cores) }),
   ]
+  if used(5) != 1L {
+    // On Windows a profiler goes by tables, not by frames.
+    parts.push(("frames", fn() { frames(io) }))
+  }
   if cores == 1 {
     parts.push(("thread-local values", fn() { locals(io, world) }))
   } else {
@@ -754,13 +793,15 @@ fn unasked(world : World) -> Unit {
 /// Whatever the library took, a task is on the thread that started it with `Fibers` alone, and `info` tells which it is. Twice, since
 /// each `open` asks what PION_AIO_TASKS says.
 fn auto(world : World) -> Unit {
+  // Before there is any other thread: with MinGW this address is made at the first call, and may be that of a thread that is gone.
+  let here = unsafe { foreign_thread() }
   for _ in 0..<2 {
     let io = must(aio::Io::open(world), "open")
     let info = io.info()
     let fibers = info.backend == aio::Backend::Fibers
     io.group(fn(g) {
       let there = must(io.concurrent(g, fn() { unsafe { foreign_thread() } }), "task")
-      expect((io.wait(there) == unsafe { foreign_thread() }) == fibers, "where a task is")
+      expect((io.wait(there) == here) == fibers, "where a task is")
     })
     io_println(world, (if fibers { "fibers: " } else { "threads: " }) + info.reason)
     must(io.shutdown(), "shutdown")
@@ -768,6 +809,12 @@ fn auto(world : World) -> Unit {
 }
 
 pub fn main(world : World) -> Int {
+  let gcc = env_get(world, "PION_AIO_REQUIRE_GCC").unwrap_or("")
+  if gcc != "" {
+    let by = unsafe { foreign_gcc() }.to_string()
+    expect(by == gcc, "the C part was compiled by GCC " + by + ", not " + gcc)
+    io_println(world, "fibers: C compiled by GCC " + by)
+  }
   let what = env_get(world, "PION_AIO_FIBERS_DO").unwrap_or("")
   if what == "auto" {
     auto(world)

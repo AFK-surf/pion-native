@@ -44,6 +44,7 @@ typedef struct gif {
     AVFormatContext *fmt;
     int matrix;      // of the pictures in the graph
     int64_t last;    // when the last picture of this round begins, in ticks; -1: none came yet
+    int is_begun;    // the file, which has no end yet
     int failed;
     int finished;
 } gif_t;
@@ -59,6 +60,12 @@ static void gif_free(gif_t *g) {
     av_frame_free(&g->ends);
     av_packet_free(&g->pkt);
     avcodec_free_context(&g->enc);
+    if (g->is_begun) {
+        // FFmpeg's muxer keeps the last picture that it got until the next one or the end says how long it stays, and lets go of
+        // it nowhere else. So a file that is given up gets its end as well, of which nothing is written any more.
+        g->fmt->pb->error = AVERROR_EXIT;
+        av_write_trailer(g->fmt);
+    }
     if (g->fmt != NULL) {
         avio_closep(&g->fmt->pb);
         avformat_free_context(g->fmt);
@@ -178,7 +185,11 @@ static int gif_start(gif_t *g) {
     if (rc >= 0) {
         rc = av_opt_set_int(g->fmt->priv_data, "loop", 0, 0); // for ever
     }
-    return rc < 0 ? rc : avformat_write_header(g->fmt, NULL);
+    if (rc >= 0) {
+        rc = avformat_write_header(g->fmt, NULL);
+        g->is_begun = rc >= 0;
+    }
+    return rc;
 }
 
 // Gives a picture, or NULL for the end, to the encoder, and what comes out to the file.
@@ -431,9 +442,8 @@ int32_t pion_ffmpeg_web_gif_finish(int64_t h, int64_t length_us) {
         rc = av_opt_set_int(g->fmt->priv_data, "final_delay", av_clip64(rest, GIF_LEAST_TICKS, UINT16_MAX), 0);
     }
     if (rc >= 0) {
+        g->is_begun = 0;
         rc = av_write_trailer(g->fmt);
-    }
-    if (g->fmt->pb != NULL) {
         int closed = avio_closep(&g->fmt->pb); // where a full disk shows at the latest
         rc = rc < 0 ? rc : closed;
     }

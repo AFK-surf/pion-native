@@ -420,6 +420,61 @@ test('a GIF that is called off or fails leaves nothing behind, says why, and the
   assert.deepEqual([r.out.length, r.second, r.same, r.fellBack], [8, 'busy', true, null]);
 });
 
+test('a GIF that is given up leaves nothing in the memory of FFmpeg, and no more of it is written', async () => {
+  const { spare, sizes, late } = await page.run(async () => {
+    const code = `
+      import { loadFfmpeg } from '${location.origin}/src/load.js';
+      onunhandledrejection = ({ reason }) => { throw reason; };
+      const { grow } = WebAssembly.Memory.prototype;
+      onmessage = async ({ data: blob }) => {
+        const ff = await loadFfmpeg();
+        const size = { width: 480, height: 270 };
+        const spare = () => { // the bytes that it can have before its memory has to grow
+          const taken = [];
+          WebAssembly.Memory.prototype.grow = () => { throw new RangeError('No more.'); };
+          for (let n = 1 << 24; n >= 1024; n >>= 1) for (let p; (p = ff.core._malloc(n)) !== 0; ) taken.push([p, n]);
+          WebAssembly.Memory.prototype.grow = grow;
+          for (const [p] of taken) ff.core._free(p);
+          return taken.reduce((sum, [, n]) => sum + n, 0);
+        };
+        const told = { spare: [], sizes: [], late: 0 };
+        for (let i = 0; i < 6; i++) {
+          let isOver = false;
+          const file = {
+            size: 0,
+            write(bytes, at) {
+              if (isOver) told.late += bytes.length;
+              this.size = Math.max(this.size, at + bytes.length);
+            },
+          };
+          const gif = ff.openGif(file, size);
+          for (const round of [1, 2]) {
+            const job = ff.openJob(blob, null, {
+              ...size, parts: [{ startUs: 0, endUs: 3e5, speed: 1 }], joined: true, video: true, audio: false, decodeOutside: false, encodeOutside: true,
+              fpsNum: 12, fpsDen: 1, videoBitRate: 0, audioBitRate: 0, videoFilters: 'fps=fps=12:start_time=0', audioFilters: '',
+            });
+            for (let f = job.pull(); f !== false; f = job.pull()) f === null ? job.step() : gif.push(job);
+            job.close();
+            if (round === 1) gif.colours();
+          }
+          isOver = true;
+          gif.close();
+          told.spare.push(spare());
+          told.sizes.push(file.size);
+        }
+        postMessage(told);
+      };`;
+    const worker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })), { type: 'module' });
+    const done = new Promise((resolve, reject) => Object.assign(worker, { onmessage: ({ data }) => resolve(data), onerror: (event) => reject(new Error(event.message)) }));
+    worker.postMessage(await bytes('noise.mp4'));
+    return done.finally(() => worker.terminate());
+  });
+  console.log(`# ${spare} bytes to spare, ${sizes} written, ${late} too late`);
+  assert.ok(sizes.every((size) => size > 1e5), `${sizes}`);
+  assert.ok(Math.abs(spare.at(-1) - spare[1]) < 5e4, `${spare}`);
+  assert.equal(late, 0);
+});
+
 test('a GIF of a film that breaks off or has no good picture is an error, as an MP4 of it is', async () => {
   const r = await page.run(async () => {
     const out = [];

@@ -1,2 +1,0 @@
-| A reader had to decode all the pictures on the way to the next sound | `Reader::read_sound` keeps the packets for those pictures compressed until the program asks for pictures again | Nothing. Use the new call when one reader supplies both pictures and sound and the picture queue is full |
-| 要读到下一段声音，读取器得先解码路上的每张画面 | `Reader::read_sound` 把这些画面存成压缩包，等程序再要画面时解码 | 不用改。画面和声音共用一个读取器时，画面排满了可以用这个新接口接着读声音 |

@@ -6,10 +6,15 @@
 //    distinct offsets (2048 and 3072 samples), validated to be identical values in {0, 2048, 2112},
 //    and cached; any mismatch, unknown priming, error, or timeout falls back to FFmpeg's `aac`
 //    (`twoloop`) encoder.
+//    A third impulse, at sample 256, tells whether anything comes of the very first frame: Safari's
+//    encoder (27.3) makes nothing of the first 1024 samples it is given, and what it encoded would
+//    begin with 21 ms of silence. `lead` is then 1024: so much silence goes in before the sound, and
+//    the packet that comes of it is left out. The others keep their number, times and priming.
 // 3. `AudioSpecificConfig` is normalized to raw 2-byte ASC (unwrapping Safari's 39-byte ESDS).
 // 4. Packet timestamps are derived strictly from 1024-sample AAC-LC frame counts in the 48 kHz
-//    timebase (`idx * 1024 - priming`), never from `EncodedAudioChunk.timestamp`, which avoids
-//    both microsecond rounding drift and Safari's input-chunk timestamp jumps.
+//    timebase (`idx * 1024 - priming`, from the first packet that is kept), never from
+//    `EncodedAudioChunk.timestamp`, which avoids both microsecond rounding drift and Safari's
+//    input-chunk timestamp jumps.
 // 5. Queue depth is bounded (`queueCap`) so 10-minute / 1-hour exports run in constant memory.
 // 6. All four encoder fault modes (never emits first packet, stalls mid-stream, throws / async
 //    error callback, or `flush()` hangs) fail with `error.outside = 'audio-encode'` so callers
@@ -24,6 +29,7 @@ export const ALLOWED_PRIMING_SAMPLES = new Set([0, 2048, 2112]);
 const SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 const PROBE_TOTAL_SAMPLES = 12 * AAC_FRAME_SAMPLES; // 12288 samples = 256 ms
 const PROBE_IMPULSES = [2048, 3072];
+const PROBE_FIRST_FRAME = 256;
 const PROBE_TIMEOUT_MS = 4000;
 const FIRST_PACKET_TIMEOUT_MS = 4000;
 const STALL_TIMEOUT_MS = 4000;
@@ -284,7 +290,15 @@ async function calibrate({
       sampleRate, channels, probeTimeoutMs, AudioEncoderCtor, AudioDecoderCtor, AudioDataCtor, EncodedAudioChunkCtor,
     });
     if (!second || !isExpectedAsc(second.asc) || second.priming !== first.priming) return null;
-    return { config: chosen, priming: first.priming, asc: first.asc, sampleRate, channels, bitRate: snapped };
+    // (with less priming than a frame there is no packet before the sound that could be left out)
+    let lead = 0;
+    if (first.priming >= AAC_FRAME_SAMPLES) {
+      const early = await measureImpulseOnce(chosen, PROBE_FIRST_FRAME, {
+        sampleRate, channels, probeTimeoutMs, AudioEncoderCtor, AudioDecoderCtor, AudioDataCtor, EncodedAudioChunkCtor,
+      });
+      if (early?.priming !== first.priming) lead = AAC_FRAME_SAMPLES;
+    }
+    return { config: chosen, priming: first.priming, lead, asc: first.asc, sampleRate, channels, bitRate: snapped };
   } catch {
     return null;
   }
@@ -343,7 +357,8 @@ export function resetSoundEncoderCache() {
 /**
  * Streams 48 kHz planar float32 audio (`[left]` or `[left, right]`) through one WebCodecs
  * `AudioEncoder` and invokes `onPacket({ bytes, ptsSamples, durSamples })` with raw AAC-LC packets
- * stamped strictly on the 48 kHz sample grid (`idx * 1024 - priming`).
+ * stamped strictly on the 48 kHz sample grid (`idx * 1024 - priming`). `lead` samples of silence go in
+ * before the first of them, and what comes of these is left out.
  */
 export class SoundEncoder {
   enc = null;
@@ -361,6 +376,7 @@ export class SoundEncoder {
   constructor({
     config,
     priming,
+    lead = 0,
     sampleRate = SOUND_RATE,
     channels = 2,
     onPacket,
@@ -376,7 +392,7 @@ export class SoundEncoder {
       throw soundEncodeError(new Error(`unsupported priming delay: ${priming}`));
     }
     Object.assign(this, {
-      config, priming, sampleRate, channels, onPacket, signal, queueCap,
+      config, priming, lead, sampleRate, channels, onPacket, signal, queueCap,
       firstPacketTimeoutMs, stallTimeoutMs, flushTimeoutMs, AudioDataCtor,
     });
     this.failed = new Promise((_, reject) => {
@@ -395,7 +411,7 @@ export class SoundEncoder {
       });
       this.enc.ondequeue = () => {
         if ((this.enc?.encodeQueueSize ?? 0) === 0 && this.stallTimer !== null) {
-          const backlogSamples = this.fedSamples + this.priming - this.emittedPackets * AAC_FRAME_SAMPLES;
+          const backlogSamples = this.fedSamples + this.lead + this.priming - this.emittedPackets * AAC_FRAME_SAMPLES;
           if (backlogSamples <= 16 * AAC_FRAME_SAMPLES) {
             clearTimeout(this.stallTimer);
             this.stallTimer = null;
@@ -451,7 +467,7 @@ export class SoundEncoder {
       }
       return;
     }
-    const backlogSamples = this.fedSamples + this.priming - this.emittedPackets * AAC_FRAME_SAMPLES;
+    const backlogSamples = this.fedSamples + this.lead + this.priming - this.emittedPackets * AAC_FRAME_SAMPLES;
     const busy = (this.enc?.encodeQueueSize ?? 0) > 0 || backlogSamples > 16 * AAC_FRAME_SAMPLES;
     if (!busy) {
       if (this.stallTimer !== null) {
@@ -483,9 +499,9 @@ export class SoundEncoder {
       clearTimeout(this.stallTimer);
       this.stallTimer = null;
     }
-    const ptsSamples = this.emittedPackets * AAC_FRAME_SAMPLES - this.priming;
+    const ptsSamples = this.emittedPackets * AAC_FRAME_SAMPLES - this.lead - this.priming;
     this.emittedPackets++;
-    if (this.flushing && ptsSamples >= this.fedSamples) {
+    if (ptsSamples < -this.priming || (this.flushing && ptsSamples >= this.fedSamples)) {
       this.ring();
       return;
     }
@@ -518,16 +534,18 @@ export class SoundEncoder {
       });
       this.check();
     }
-    const planar = new Float32Array(n * this.channels);
-    planar.set(left, 0);
-    if (this.channels >= 2) planar.set(right, n);
-    const tsUs = Math.round((this.fedSamples * 1e6) / this.sampleRate);
+    const lead = this.fedSamples === 0 ? this.lead : 0; // silence, in one with the first sound
+    const frames = lead + n;
+    const planar = new Float32Array(frames * this.channels);
+    planar.set(left, lead);
+    if (this.channels >= 2) planar.set(right, frames + lead);
+    const tsUs = Math.round(((this.fedSamples + this.lead - lead) * 1e6) / this.sampleRate);
     let ad = null;
     try {
       ad = new this.AudioDataCtor({
         format: 'f32-planar',
         sampleRate: this.sampleRate,
-        numberOfFrames: n,
+        numberOfFrames: frames,
         numberOfChannels: this.channels,
         timestamp: tsUs,
         data: planar,
@@ -579,9 +597,9 @@ export class SoundEncoder {
       if (onAbort && this.signal) this.signal.removeEventListener('abort', onAbort);
     }
     this.check();
-    if (this.emittedPackets * AAC_FRAME_SAMPLES < this.fedSamples + this.priming) {
+    if (this.emittedPackets * AAC_FRAME_SAMPLES < this.fedSamples + this.lead + this.priming) {
       const err = soundEncodeError(new Error(
-        `audio encoder packet count too short: got ${this.emittedPackets} frames (${this.emittedPackets * AAC_FRAME_SAMPLES} samples) for ${this.fedSamples} + ${this.priming} samples`,
+        `audio encoder packet count too short: got ${this.emittedPackets} frames (${this.emittedPackets * AAC_FRAME_SAMPLES} samples) for ${this.fedSamples} + ${this.lead} + ${this.priming} samples`,
       ));
       this.fail(err);
       throw err;

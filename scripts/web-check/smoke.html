@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<title>A film is cut, and gets a caption; and two like those of phones</title>
+<title>A film is cut, gets a caption, and is made quieter; and two like those of phones</title>
 <!-- What smoke.mjs opens in WebKit: it sends each file there, where FFmpeg looks at it. -->
 <script type="module">
   const post = (name, body) => fetch(`${new URLSearchParams(location.search).get('to')}${name}`, { method: 'POST', body: new Blob([body]) });
@@ -13,8 +13,8 @@
     const tell = {};
     const make = async (name, media, edit, options) => {
       at(`the export of ${name}`);
-      const { file, release, decodedBy, encodedBy, copied, fellBack } = await media.export(edit, options);
-      tell[name] = { decodedBy, encodedBy, copied, fellBack };
+      const { file, release, decodedBy, encodedBy, copied, soundBy, fellBack } = await media.export(edit, options);
+      tell[name] = { decodedBy, encodedBy, copied, soundBy, fellBack };
       const bytes = await file.arrayBuffer();
       await release();
       await post(`${name}.mp4`, bytes);
@@ -36,6 +36,8 @@
     await post('caption.rgba', c.getImageData(0, 0, 320, 60).data);
     const image = await createImageBitmap(canvas);
     await make('captioned', film, {}, { overlays: [{ image, x: 160 / 640, y: 280 / 360, width: 320 / 640, height: 60 / 360, fromUs: 1e6, untilUs: 2e6 }] });
+    // Its pictures are copied, its sound is encoded by the browser.
+    await make('quiet', film, { volume: 0.5 });
     // As long as their pictures, since the second says that it is longer.
     for (const [name, endUs] of [['phone', 0.3e6], ['trimmed', 0.4e6]]) {
       const media = await engine.open(await (await fetch(`/check/${name}-film.mp4`)).blob());

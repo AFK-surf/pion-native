@@ -1,6 +1,6 @@
-// Cuts a film and puts a caption on it in WebKit, exports two like those of phones, and looks at what comes out with FFmpeg: the
-// length, the number of pictures, and whether each is the one that belongs there. It is the WebKit of macOS in a window of its own,
-// not the Safari app.
+// Cuts a film, puts a caption on it and makes it quieter in WebKit, exports two like those of phones, and looks at what comes out
+// with FFmpeg: the length, the number of pictures, whether each is the one that belongs there, and whether the sound is there from
+// the first moment on. It is the WebKit of macOS in a window of its own, not the Safari app.
 
 import { execFile, spawn } from 'node:child_process';
 import { openSync, readFileSync } from 'node:fs';
@@ -49,6 +49,16 @@ async function pictures(path, size = W * H * 3, ...how) {
 
 /** How light each picture is, of 255. */
 const lights = async (path) => (await pictures(path, 1, '-vf', 'scale=1:1:flags=area', '-pix_fmt', 'gray')).map(([light]) => light);
+
+/** How loud each hundredth of a second of its sound is. */
+async function loudness(path) {
+  const { stdout } = await run('ffmpeg', ['-v', 'error', '-i', path, '-vn', '-ac', '1', '-ar', '48000', '-f', 's16le', '-'], { encoding: 'buffer', maxBuffer: 1 << 28 });
+  return Array.from({ length: Math.floor(stdout.length / 960) }, (_, i) => {
+    let sum = 0;
+    for (let k = 0; k < 480; k++) sum += (stdout.readInt16LE((i * 480 + k) * 2) / 32768) ** 2;
+    return Math.sqrt(sum / 480);
+  });
+}
 
 async function seconds(path) {
   const { stdout } = await run('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_name,duration', '-of', 'json', path]);
@@ -110,8 +120,8 @@ export async function smoke(web, dir, open) {
       });
     });
     if (told.error) throw new Error(told.error);
-    const ms = Math.round((performance.now() - from) / 4);
-    const [film, cut, captioned] = await Promise.all(['film', 'cut', 'captioned'].map((name) => pictures(join(dir, `${name}.mp4`))));
+    const ms = Math.round((performance.now() - from) / 5);
+    const [film, cut, captioned, quiet] = await Promise.all(['film', 'cut', 'captioned', 'quiet'].map((name) => pictures(join(dir, `${name}.mp4`))));
     const caption = await readFile(join(dir, 'caption.rgba'));
 
     const cuts = await long(join(dir, 'cut.mp4'), 1.6, 40, cut.length);
@@ -132,22 +142,29 @@ export async function smoke(web, dir, open) {
       if (box > 10) captions.push(`picture ${i}: ${isOn ? 'the caption' : 'where no caption is to be, it'} is ${box.toFixed(1)} off`);
       if (rest > 6) captions.push(`picture ${i}: beside the caption it is ${rest.toFixed(1)} off`);
     }
+    // FFmpeg's `sine` is 1/8 high, the same all through. (The last 30 ms may fade.)
+    const quieter = await long(join(dir, 'quiet.mp4'), 3, 75, quiet.length);
+    const loud = await loudness(join(dir, 'quiet.mp4'));
+    const off = loud.slice(0, 297).map((is, i) => [i, is / (0.5 / 8 / Math.SQRT2)]).filter(([, is]) => is < 0.8 || is > 1.2);
+    if (loud.length < 297 || off.length > 0) quieter.push(`its sound is not as loud as it has to be at ${off.slice(0, 5).map(([i, is]) => `${i * 10} ms (${is.toFixed(2)} of that)`).join(', ')}, ${off.length} times 10 ms of ${loud.length}`);
+
     const [phone, trimmed] = await Promise.all(Object.keys(FILMS).map(async (name) => {
       const [made, wanted] = await Promise.all([lights(join(dir, `${name}.mp4`)), lights(join(dir, `${name}-film.mp4`))]);
       return made.length === wanted.length && made.every((light, i) => Math.abs(light - wanted[i]) <= 4) ? [] : [`its pictures are ${made.join(' ')} light, not ${wanted.join(' ')}`];
     }));
 
     // What is only cut or only partially touched (like a timed caption) is copied where unchanged,
-    // re-encoding only the touched span and bridge pictures.
+    // re-encoding only the touched span and bridge pictures. So are all pictures where only the sound is another.
     const byWhom = (name) => {
-      const { decodedBy, encodedBy, copied, fellBack } = told[name];
-      const how = copied ? 'copied' : `decoded by ${decodedBy}, encoded by ${encodedBy}`;
-      const isRight = !fellBack && ((name === 'cut' || name === 'captioned') ? copied : decodedBy === 'browser' && encodedBy === 'browser');
+      const { decodedBy, encodedBy, copied, soundBy, fellBack } = told[name];
+      const how = `${copied ? 'copied' : `decoded by ${decodedBy}, encoded by ${encodedBy}`}${name === 'quiet' ? `, its sound by ${soundBy}` : ''}`;
+      const isRight = !fellBack && (['cut', 'captioned', 'quiet'].includes(name) ? copied : decodedBy === 'browser' && encodedBy === 'browser') && (name !== 'quiet' || soundBy === 'browser');
       return [how, isRight ? [] : [`${how}, fell back at ${fellBack}`]];
     };
     return [
       ['cut', 'a film that is only cut', cuts],
       ['captioned', 'a film with a caption', captions],
+      ['quiet', 'a film made quieter', quieter],
       ['phone', 'a film with layers of time', phone],
       ['trimmed', 'a film whose beginning was cut off', trimmed],
     ].map(([key, name, wrong], n) => {

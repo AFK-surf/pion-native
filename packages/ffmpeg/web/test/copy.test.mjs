@@ -2860,7 +2860,7 @@ test('worker AudioEncoder faults fall back to FFmpeg AAC while preserving pictur
     const own = faulty();
     try {
       // Arm BEFORE own.open() so warmSound calibration runs under the fault harness (even on Linux where native AAC is absent).
-      own.fail('exporter', { fault: 'audio-encoder', mode: 'error', after: 0, skipProbes: 2 });
+      own.fail('exporter', { fault: 'audio-encoder', mode: 'error', after: 0, skipProbes: 3 });
       const [vid, bgm] = [await own.open(await bytes('closed264.mp4')), await own.open(await bytes('fault-bgm.wav'))];
       try {
         // 1. Copy + music with AudioEncoder configure error: MUST stay copied:true via FFmpeg AAC fallback.

@@ -40,10 +40,14 @@ export function usedSources(given, edit) {
 }
 
 /**
- * What is copied from the cut `start` to the cut `end`, by when it is decoded, since the index of a file tells that alone. Where pictures are
- * reordered it is earlier than they are shown, by a different time in every film.
+ * What is copied from the cut `start` to the cut `end`: by when it is decoded, `fromUs` and `untilUs`, since the index of a file tells that alone
+ * (where pictures are reordered it is earlier than they are shown, by a different time in every film), and by where it lies in the file, `from`
+ * and `until`, in bytes. What a cut does not tell is taken as far as it may go.
  */
-export const packetsOf = (start, end) => ({ fromUs: start.decodedUs, untilUs: end.decodedUs ?? Number.MAX_SAFE_INTEGER });
+export const packetsOf = (start, end) => ({
+  fromUs: start.decodedUs, untilUs: end.decodedUs ?? Number.MAX_SAFE_INTEGER, from: start.place ?? 0, until: end.place ?? Infinity,
+});
+const ALL_PACKETS = { fromUs: -Number.MAX_SAFE_INTEGER, untilUs: Number.MAX_SAFE_INTEGER, from: 0, until: Infinity };
 
 /**
  * From when until when the pictures begin on which something lies from `startUs` to `endUs` of their file, `{ fromUs, untilUs }`: the
@@ -446,9 +450,49 @@ export const sameSar = (a, b) => (a.sarNum || 1) * (b.sarDen || 1) === (b.sarNum
 // bitrates on high-entropy scenes and is not bounded by this estimate.
 export const ENCODED_VIDEO_HEADROOM = 1.25;
 export const ENCODED_SRC_FLOOR_HEADROOM = 1.5;
-export const ENCODED_AUDIO_HEADROOM = 1.05;
-export const UNINDEXED_COPY_HEADROOM = 1.15;
+const ENCODED_AUDIO_HEADROOM = 1.05;
 export const ENCODED_SPAN_OVERHEAD = 4096;
+
+const PICTURE_ROW = 30; // what the tables of an MP4 may take for a picture, as in native/pion_ffmpeg_web.c
+const HEADERS_ROW = 20; // and what they and a join may add to parameter sets that are put before one
+const MOST_PICTURES = 60; // a second: where that many come only now and then the rate of a film does not say so
+const REAL_RATE = 240; // and what is above that says nothing: FFmpeg makes 1000 of pictures that come at uneven times
+const MP4_HEAD = 1536; // what an MP4 has besides its packets, a row for each and the parameter sets
+
+/**
+ * How many bytes at most an MP4 gets by the copied pictures of `spans`, `[{ run, file, startUs, endUs, packets }]` with `packets` as `packetsOf`
+ * has them: by the index of their file, or else all that this has between the first of them and the first one behind them. The latter is told in
+ * `places`, `[{ run, from, until }]`, since the sound of that time lies in there as well. The parameter sets of one file are in the head as well,
+ * by x265 more than 2 KB, and `withHeaders` a key picture may get those of its file before it.
+ */
+export function copiedPictures({ joined, used, byFile }, readers, spans, withHeaders) {
+  let bytes = Math.max(...used.map(({ config }) => config?.description?.length ?? 0));
+  const places = [];
+  for (const { run, file, startUs, endUs, packets } of spans) {
+    const key = joined ? file : undefined;
+    const { info, blob, config } = byFile.get(key);
+    const told = readers.get(key).bytes(info.video, packets.fromUs, packets.untilUs);
+    if (told !== null) {
+      bytes += told;
+      continue;
+    }
+    const isInOrder = packets.from <= packets.until;
+    const from = isInOrder ? packets.from : 0;
+    const until = isInOrder ? Math.min(packets.until, blob.size) : blob.size;
+    const { fpsNum, fpsDen } = info.streams[info.video];
+    const fps = fpsDen > 0 && fpsNum / fpsDen <= REAL_RATE ? fpsNum / fpsDen : 0;
+    const count = Math.ceil(((endUs - startUs) * Math.max(fps, MOST_PICTURES)) / 1e6);
+    bytes += until - from + count * (PICTURE_ROW + (withHeaders ? HEADERS_ROW + (config?.description?.length ?? 0) : 0));
+    places.push({ run, from, until });
+  }
+  return { bytes, places };
+}
+
+/** How large a file gets at most: with `pictures` bytes of these, and `sound` (`'copy' | 'encode' | 'none'`) of `lengthUs`, `soundBytes` of it if copied. */
+export function largestSize({ pictures, sound, soundBytes, lengthUs: us }) {
+  const encoded = Math.round((AUDIO_BIT_RATE * ENCODED_AUDIO_HEADROOM * us) / 8e6);
+  return pictures + (sound === 'copy' ? soundBytes : sound === 'encode' ? encoded : 0) + MP4_HEAD;
+}
 
 /**
  * Upper-bound byte estimate for one re-encoded video span (patch dirty span or smart-cut bridge): steady-state
@@ -475,9 +519,12 @@ export function soundStays(infoOrFile, edit) {
   return Boolean(ref && ref.used.length > 0 && ref.used.every(({ info }) => info.audio !== null));
 }
 
-/** Asks C whether copying the sound of `runs` across `readers` will succeed under `COPY_ALL` or `COPY_PARTS`. */
-export function planSoundCopy(ff, runs, used, readers, joined, whole) {
-  if (typeof ff?.soundPlan !== 'function') return true;
+/**
+ * Asks C whether copying the sound of `runs` across `readers` will succeed under `COPY_ALL` or `COPY_PARTS`: null, or how many bytes at most it adds
+ * to the file, without what lies in `places` (see `copiedPictures`).
+ */
+export function planSoundCopy(ff, runs, used, readers, joined, whole, places) {
+  if (typeof ff?.soundPlan !== 'function') return 0;
   const readerList = [];
   const readerIdxByKey = new Map();
   for (const src of used) {
@@ -490,7 +537,7 @@ export function planSoundCopy(ff, runs, used, readers, joined, whole) {
     startUs: run.startUs,
     endUs: run.endUs,
   }));
-  return ff.soundPlan(readerList, cRuns, whole);
+  return ff.soundPlan(readerList, cRuns, whole, places);
 }
 
 /** Whether `edit` keeps a single entire file in one unbroken piece. */
@@ -507,8 +554,8 @@ export function isWholeFile(infoOrFile, edit) {
 }
 
 /**
- * `{ possible: true, sound, bytes?, smart?, runs?, inputs?, smartDecoders?, smartEncoder? }`, or the first reason why the
- * pictures of this edit have to be encoded anew (`sound`: `'copy' | 'encode' | 'none'`). Accepts either a single file
+ * `{ possible: true, sound, bytes, smart?, runs?, inputs?, smartDecoders?, smartEncoder? }`, or the first reason why the
+ * pictures of this edit have to be encoded anew (`sound`: `'copy' | 'encode' | 'none'`; `bytes`: how large the file gets at most). Accepts either a single file
  * `{ blob, info, config }` or joined `{ files: [{ number, blob, info, config }] }` sharing the same `edit.parts` list.
  */
 export async function planCopy(ff, given) {
@@ -756,89 +803,32 @@ export async function planCopy(ff, given) {
       smartRuns = runs;
     }
 
-    // Exact byte estimate from the container index (MP4/MOV) when available, plus honest upper-bound bridge/audio bytes.
-    let bytes = null;
     const whole = smartRuns === null && !multi && isWholeFile(given, edit);
-    const keepSound = sound && sounds.length === 0 && soundStays(given, edit) && planSoundCopy(ff, smartRuns ?? pieces, used, readers, joined, whole);
-    const copySound = !hasOutSound ? 'none' : keepSound ? 'copy' : 'encode';
-    const totalOutUs = lengthUs(edit);
-    if (whole && copySound !== 'encode') {
-      bytes = used[0].blob.size;
-    } else {
-      let videoBytes = 0;
-      let audioBytes = 0;
-      let indexed = true;
-      const videoSpans = smartRuns !== null
-        ? smartRuns.filter((r) => r.copyEndUs > r.copyStartUs).map((r) => ({ file: r.file, startUs: r.copyStartUs, endUs: r.copyEndUs, packets: r.packets }))
-        : pieces.map((piece, i) => ({ ...piece, packets: packetsOf(cuts[i].start, cuts[i].end) }));
-      for (const span of videoSpans) {
-        const key = joined ? span.file : undefined;
+    const spans = smartRuns !== null
+      ? smartRuns.map((r, run) => ({ run, file: r.file, startUs: r.copyStartUs, endUs: r.copyEndUs, packets: r.packets })).filter((s) => s.endUs > s.startUs)
+      : pieces.map((piece, run) => ({ run, ...piece, packets: whole ? ALL_PACKETS : packetsOf(cuts[run].start, cuts[run].end) }));
+    const copied = copiedPictures(ref, readers, spans, smartRuns !== null);
+    const soundBytes = sound && sounds.length === 0 && soundStays(given, edit)
+      ? planSoundCopy(ff, smartRuns ?? pieces, used, readers, joined, whole, copied.places) : null;
+    const copySound = !hasOutSound ? 'none' : soundBytes !== null ? 'copy' : 'encode';
+    let encVideoBytes = 0;
+    if (encodedUs > 0 && smartRuns !== null) {
+      const encBitRate = smartEncoder?.bitrate ?? 0;
+      for (const run of smartRuns) {
+        const key = joined ? run.file : undefined;
         const src = byFile.get(key);
-        const vb = readers.get(key).bytes(src.info.video, span.packets.fromUs, span.packets.untilUs);
-        if (vb === null || vb < 0) { indexed = false; break; }
-        videoBytes += vb;
-      }
-      if (indexed && copySound === 'copy') {
-        for (const piece of pieces) {
-          const key = joined ? piece.file : undefined;
-          const src = byFile.get(key);
-          if (src.info.audio !== null) {
-            const ab = readers.get(key).bytes(src.info.audio, piece.startUs, piece.endUs);
-            if (ab === null || ab < 0) { indexed = false; break; }
-            audioBytes += ab;
-          }
+        const reader = readers.get(key);
+        for (const br of [run.headBridge, run.tailBridge]) {
+          if (!br) continue;
+          const spanUs = br.endUs - br.startUs;
+          const kf = typeof reader.keyframeBytes === 'function' ? reader.keyframeBytes(src.info.video, br.startUs) : null;
+          const srcBytes = reader.bytes(src.info.video, br.startUs, br.endUs);
+          encVideoBytes += estimateEncodedSpanBytes({ spanUs, encBitRate, keyBytes: kf, srcSpanBytes: srcBytes });
         }
-      }
-      let encVideoBytes = 0;
-      if (encodedUs > 0 && smartRuns !== null) {
-        const encBitRate = smartEncoder?.bitrate ?? 0;
-        for (const run of smartRuns) {
-          const key = joined ? run.file : undefined;
-          const src = byFile.get(key);
-          const reader = readers.get(key);
-          for (const br of [run.headBridge, run.tailBridge]) {
-            if (!br) continue;
-            const spanUs = br.endUs - br.startUs;
-            const kf = typeof reader.keyframeBytes === 'function' ? reader.keyframeBytes(src.info.video, br.startUs) : null;
-            const srcBytes = reader.bytes(src.info.video, br.startUs, br.endUs);
-            encVideoBytes += estimateEncodedSpanBytes({ spanUs, encBitRate, keyBytes: kf, srcSpanBytes: srcBytes });
-          }
-        }
-      }
-      if (indexed) {
-        if (copySound === 'encode') {
-          audioBytes = Math.round((AUDIO_BIT_RATE * ENCODED_AUDIO_HEADROOM * totalOutUs) / 8e6);
-        }
-        bytes = videoBytes + encVideoBytes + audioBytes + 1536;
-      } else {
-        let estCopiedVideo = 0;
-        let estCopiedAudio = 0;
-        for (const span of videoSpans) {
-          const key = joined ? span.file : undefined;
-          const src = byFile.get(key);
-          const vst = src.info.streams[src.info.video];
-          const vRate = vst.bitRate > 0 ? vst.bitRate : (src.blob.size * 8e6) / src.info.durationUs;
-          estCopiedVideo += Math.round((vRate * UNINDEXED_COPY_HEADROOM * (span.endUs - span.startUs)) / 8e6);
-        }
-        if (copySound === 'copy') {
-          for (const piece of pieces) {
-            const key = joined ? piece.file : undefined;
-            const src = byFile.get(key);
-            if (src.info.audio !== null) {
-              const vst = src.info.streams[src.info.video];
-              const ast = src.info.streams[src.info.audio];
-              // When vst.bitRate === 0, vRate uses blob.size/durationUs which already includes audio.
-              const aRate = ast.bitRate > 0 ? ast.bitRate : (vst.bitRate > 0 ? AUDIO_BIT_RATE : 0);
-              estCopiedAudio += Math.round((aRate * (piece.endUs - piece.startUs)) / 8e6);
-            }
-          }
-        } else if (copySound === 'encode') {
-          estCopiedAudio = Math.round((AUDIO_BIT_RATE * ENCODED_AUDIO_HEADROOM * totalOutUs) / 8e6);
-        }
-        bytes = estCopiedVideo + encVideoBytes + estCopiedAudio + 1536;
       }
     }
-    const out = bytes === null ? { possible: true, sound: copySound, encodedUs, inputs: used } : { possible: true, sound: copySound, bytes, encodedUs, inputs: used };
+    const bytes = largestSize({ pictures: copied.bytes + encVideoBytes, sound: copySound, soundBytes, lengthUs: lengthUs(edit) });
+    const out = { possible: true, sound: copySound, bytes, encodedUs, inputs: used };
     if (smartRuns !== null) {
       Object.assign(out, { smart: true, runs: smartRuns, smartDecoders, smartEncoder, smartBridgeDecode });
     }

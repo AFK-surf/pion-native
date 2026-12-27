@@ -608,7 +608,7 @@ class Media {
 
   /**
    * What an export would give, before it is started. `copy` says whether the pictures can go into it as they are:
-   * `{ possible: true, bytes }`, with about the size it then has, or `{ possible: false, because }`; for `cut` also
+   * `{ possible: true, bytes }`, with the size it then has at most, or `{ possible: false, because }`; for `cut` also
    * `at: { part, edge, us, nearest: [before, after] }`, the first cut that needs new pictures. With `copy: 'never'`, for an
    * export that gets the same, the file is not read for that. Of a GIF nobody knows the `bytes` before: they are null.
    */
@@ -626,16 +626,6 @@ class Media {
     const length = lengthUs(all);
     const { _probeCache, ...how } = await this.ask('plan', { edit: this.given(edit), size, format, sound: ownSound, sounds: others, overlays: places, copy, probeCache: this.engine.probeCache });
     if (_probeCache) Object.assign(this.engine.probeCache, _probeCache);
-    if (how.copy.possible && how.copy.bytes === undefined) {
-      if (this.blob !== null) {
-        how.copy.bytes = Math.round((this.blob.size * length) / this.durationUs);
-      } else {
-        how.copy.bytes = Math.round(all.parts.reduce((sum, p) => {
-          const m = this.files.get(p.file);
-          return sum + (m.blob.size * (p.endUs - p.startUs)) / m.durationUs;
-        }, 0));
-      }
-    }
     const video = this.stream ? videoBitRate(size, how.encodedBy === 'browser') : 0;
     const bytes = isGif ? null : Math.round(((video + (hasSound ? AUDIO_BIT_RATE : 0)) * length) / 8e6);
     const { usage = 0, quota = 0 } = (await navigator.storage?.estimate?.().catch(() => null)) ?? {};

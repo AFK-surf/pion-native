@@ -306,7 +306,9 @@ in part. Calling `io.tasks()` occupies the caller's thread while it makes the re
 If the program has already stopped making progress, you can ask where the tasks wait even if it never
 calls `io.tasks()`. Stop all its threads in a debugger with Python 3, or open the executable and its core
 file together. Load [aio_tasks.py](tools/aio_tasks.py) from the version of `aio` that built the program.
-Here are the commands from the root of this repository.
+The commands below use paths from the root of this repository. If you installed the package with
+`pionc add`, run `pionc fetch --locked --json` at the root of the project that built the program.
+In `packages`, find the entry named `aio` and use its `dir` in place of `packages/aio` below.
 
 ```text
 (gdb) source packages/aio/tools/aio_tasks.py

@@ -253,7 +253,9 @@ io.print_tasks_on(os::sigusr1())?
 
 ### 在 GDB 或 LLDB 里看
 
-程序不动了，想知道每个任务在等什么，即使事先没写 `io.tasks()` 也能看。用带 Python 3 的调试器暂停程序的所有线程，或者一起打开可执行文件和它的 core 文件。脚本 [aio_tasks.py](tools/aio_tasks.py) 要和编译程序时用的 `aio` 同版本。在仓库根目录下，分别这样用。
+程序不动了，想知道每个任务在等什么，即使事先没写 `io.tasks()` 也能看。用带 Python 3 的调试器暂停程序的所有线程，或者一起打开可执行文件和它的 core 文件。脚本 [aio_tasks.py](tools/aio_tasks.py) 要和编译程序时用的 `aio` 同版本。下面的路径从仓库根目录算起。
+
+如果是用 `pionc add` 装的，在编译这个程序的项目根目录运行 `pionc fetch --locked --json`。在输出的 `packages` 里找到名字是 `aio` 的那一项，用它的 `dir` 换掉下面的 `packages/aio`。
 
 ```text
 (gdb) source packages/aio/tools/aio_tasks.py

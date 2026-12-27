@@ -1,2 +1,0 @@
-| `h264_nvenc`, `hevc_nvenc` and `av1_nvenc`, which took the system's FFmpeg, made about 2 Mbit/s of every size in `Writer` when no `bit_rate` was given, and in `Transcoder` a bit rate for size and frame rate | They keep to a quality and take the bits they need for that ([measured](#h264-without-x264)) | To have it as before, `bit_rate: 2000000L` |
-| `h264_nvenc`、`hevc_nvenc` 和 `av1_nvenc`（以前要用系统里的 FFmpeg）没写 `bit_rate` 时，`Writer` 不管多大尺寸都编成约 2 Mbit/s，`Transcoder` 按尺寸和帧率给码率 | 按画质来编，需要多少码率就用多少（[实测](#没有-x264-时的-h264)） | 想和以前一样，写 `bit_rate: 2000000L` |

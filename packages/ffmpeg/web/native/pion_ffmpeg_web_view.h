@@ -82,6 +82,7 @@ typedef struct view {
     int w, h;
     int left, top, across, down; // where the picture is in the frame when all of that is seen
     int tent;
+    int beyond; // `behind` cuts it off at its edges, once its colours are those of the result: see `view_around`
     seen_t seen;
     rect_t on;   // if not empty: the frame is that of a picture in the picture, and only these pixels of it are needed
     rect_t from; // and all of it shows this of the picture, in shares of that, of which `across` x `down` is then the least size
@@ -141,25 +142,36 @@ static void view_weigh(line_t *l, const double *cubic, int is_across, int size, 
     }
 }
 
-// `size` pixels of the picture lie on `across` of the `l->count` of the frame, from `left` on, all in those of one plane;
-// `begins`: the piece, in shares of the frame. `site`: how far into its pixel the middle of a value is.
+// All of the pixels that have anything of what lies between `from` and `until`, and of some around them, of which nobody sees
+// anything: what changes the colours of HDR and of other primaries behind this looks that far around each pixel, and black
+// there would stain the edge. `sub`: how many pixels of the output each is.
+static void view_around(line_t *l, double from, double until, int sub) {
+    for (int i = 0; i < l->count; i++) {
+        l->much[i] = (i + 1) * sub > from * sub - VIEW_AROUND && i * sub < until * sub + VIEW_AROUND ? 256 : 0;
+    }
+}
+
+// `size` pixels of the picture lie on `across` of the `l->count` of the frame, from `left` on, all in those of one plane, which
+// are `sub` of the output each; `begins`: the piece, in shares of the frame. `site`: how far into its pixel the middle of a value is.
 static void view_line(line_t *l, const view_t *s, const double *cubic, int is_across, double begins, int size, double left, double across,
-                      double site) {
+                      double site, int sub) {
     const double seen = s->seen.width;
     const double each = size / across;
-    seen_cover(l->much, l->count, (left - begins * l->count) / seen, (left + across - begins * l->count) / seen);
+    const double from = (left - begins * l->count) / seen, until = (left + across - begins * l->count) / seen;
+    if (s->beyond) {
+        view_around(l, from, until, sub);
+    } else {
+        seen_cover(l->much, l->count, from, until);
+    }
     // FFmpeg's scaler takes each value for the middle of its pixel. For the colours, which lie further left, that is a little
     // off, and stays as little here, or they would be off by as many times more as all is larger.
     view_weigh(l, cubic, is_across, size, (begins * l->count - left) * each + seen * (each / 2 - 0.5 + site) - site, each * seen);
 }
 
 // The same for a picture in the picture: the frame shows `width` of the `size` pixels, all in shares of these, from `x` on. Of its own
-// pixels, `sub` of the output each, those from `on` up to `until` are needed, and some around them that nobody sees: what changes
-// the colours of HDR and of other primaries behind this looks that far around each pixel, and black there would stain the edge.
+// pixels, `sub` of the output each, those from `on` up to `until` are needed.
 static void view_way(line_t *l, const double *cubic, int is_across, int size, double x, double width, double on, double until, int sub) {
-    for (int i = 0; i < l->count; i++) {
-        l->much[i] = (i + 1) * sub > on - VIEW_AROUND && i * sub < until + VIEW_AROUND ? 256 : 0;
-    }
+    view_around(l, on / sub, until / sub, sub);
     const double step = width * size / l->count;
     view_weigh(l, cubic, is_across, size, x * size + step / 2 - 0.5, step); // the middle of each value as in FFmpeg's scaler
 }
@@ -370,8 +382,8 @@ static int view_frame(AVFilterLink *link, AVFrame *in) {
             view_way(&s->lines[c][0], curve, 1, width, s->from.x, s->from.width, s->on.x, s->on.x + s->on.width, 1 + c);
             view_way(&s->lines[c][1], curve, 0, height, s->from.y, s->from.height, s->on.y, s->on.y + s->on.height, 1 + c);
         } else {
-            view_line(&s->lines[c][0], s, curve, 1, x, width, s->left >> c, s->across >> c, halved ? 0.25 : 0.5);
-            view_line(&s->lines[c][1], s, curve, 0, y, height, s->top >> c, s->down >> c, 0.5);
+            view_line(&s->lines[c][0], s, curve, 1, x, width, s->left >> c, s->across >> c, halved ? 0.25 : 0.5, 1 + c);
+            view_line(&s->lines[c][1], s, curve, 0, y, height, s->top >> c, s->down >> c, 0.5, 1 + c);
         }
         view_paint(s, out, in, c);
     }
@@ -451,6 +463,7 @@ static const AVOption VIEW_OPTIONS[] = {
     OWN_OPTION(view_t, "across", across, AV_OPT_TYPE_INT, i64, 2, 1, 65536),
     OWN_OPTION(view_t, "down", down, AV_OPT_TYPE_INT, i64, 2, 1, 65536),
     OWN_OPTION(view_t, "tent", tent, AV_OPT_TYPE_BOOL, i64, 0, 0, 1),
+    OWN_OPTION(view_t, "beyond", beyond, AV_OPT_TYPE_BOOL, i64, 0, 0, 1),
     SEEN_OPTIONS(view_t),
     RECT_OPTIONS(view_t, "from", from),
     RECT_OPTIONS(view_t, "on", on),

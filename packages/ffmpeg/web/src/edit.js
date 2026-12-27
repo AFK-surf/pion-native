@@ -865,9 +865,12 @@ const seenOptions = (view, part, size) => (view === null ? {} : {
  * The bridge's own filter (`pion_ffmpeg_web_behind.h`), which paints what lies behind over the bars around `x`, `y`, `w` and
  * `h` of the frame. `own`: out of the picture in there; else out of a second input.
  */
-const behindFilter = ({ columns, rows, x, y, w, h }, front, own, seen) => `behind=${optionsOf({
-  x: front.x, y: front.y, w: front.w, h: front.h, columns, rows, left: n(x), top: n(y), across: n(w), down: n(h), light: BEHIND.light, own: Number(own), ...seen,
+const behindFilter = ({ columns, rows, x, y, w, h, light = BEHIND.light }, front, own, seen) => `behind=${optionsOf({
+  x: front.x, y: front.y, w: front.w, h: front.h, columns, rows, left: n(x), top: n(y), across: n(w), down: n(h), light, own: Number(own), ...seen,
 })}`;
+
+/** What is there where nothing but black lies behind: the smallest that there is, without any light. */
+const BLACK = { columns: 2, rows: 2, x: 0, y: 0, w: 1, h: 1, light: 0 };
 
 const angleOf = (part) => n((part.tilt * Math.PI) / 180);
 
@@ -935,13 +938,15 @@ export function shapeFilters(stream, edit, part, size, scaler = 'bicubic', view 
   const { picture, x, y, w, h, isBlack, isCut, scale, hasBars, inner, left, top, behind } = layoutOf(stream, edit, part, size);
   const seen = seenOptions(view, part, size);
   const isNear = view !== null && !isBlack;
+  // Half a pixel of HDR on black is not half as light once it is SDR. So the picture goes on beyond its edges until then.
+  const beyond = isNear && hasBars && toSdr !== null ? { beyond: 1 } : {};
   const f = [];
   if (isCut) {
     // In fractions, since the pixels of the file need not be square.
     f.push(`crop=w=iw*${n(w / picture.width)}:h=ih*${n(h / picture.height)}:x=iw*${n(x / picture.width)}:y=ih*${n(y / picture.height)}`);
   }
   if (isNear) {
-    f.push(`view=${optionsOf({ w: scale.width, h: scale.height, left, top, across: inner.width, down: inner.height, tent: Number(scaler === 'bilinear'), ...seen })}`);
+    f.push(`view=${optionsOf({ w: scale.width, h: scale.height, left, top, across: inner.width, down: inner.height, tent: Number(scaler === 'bilinear'), ...beyond, ...seen })}`);
     f.push('scale=out_range=tv');
   } else {
     f.push(`scale=${inner.width}:${inner.height}:flags=${scaler}:out_range=tv`);
@@ -951,13 +956,13 @@ export function shapeFilters(stream, edit, part, size, scaler = 'bicubic', view 
   f.push('setsar=1', 'format=yuv420p');
   if (isBlack) f.push('lutyuv=y=16:u=128:v=128');
   if (hasBars && !isNear) f.push(`pad=${scale.width}:${scale.height}:${left}:${top}:black`);
-  if (behind === null) return [...turn, ...f, ...tilt].join(',');
   const front = isBlack ? { x: 0, y: 0, w: 0, h: 0 } : { x: left, y: top, w: inner.width, h: inner.height };
+  if (behind === null) return [...turn, ...f, ...(beyond.beyond ? [behindFilter(BLACK, front, true, { ...beyond, ...seen })] : []), ...tilt].join(',');
   if (!isCut && !isBlack && view === null) return [...turn, ...f, behindFilter(behind, front, true, seen), ...tilt].join(',');
   // Of all of the picture, where not all of it is shown.
   const sides = [[behind.columns, picture.width], [behind.rows, picture.height]].map(([small, side]) => Math.min(small * BEFORE_SMALL, Math.ceil(side)));
   const all = [`scale=${sides[0]}:${sides[1]}:flags=area:out_range=tv`, ...(toSdr === null ? [] : [toSdr]), 'format=yuv420p'];
-  return `${[...turn, 'split[part][all]'].join(',')};[part]${f.join(',')}[frame];[all]${all.join(',')}[picture];[frame][picture]${[behindFilter(behind, front, false, seen), ...tilt].join(',')}`;
+  return `${[...turn, 'split[part][all]'].join(',')};[part]${f.join(',')}[frame];[all]${all.join(',')}[picture];[frame][picture]${[behindFilter(behind, front, false, { ...beyond, ...seen }), ...tilt].join(',')}`;
 }
 
 const quartersOf = (stream, edit) => ((turns[stream.rotation] ? stream.rotation / 90 : 0) + edit.rotate) % 4;

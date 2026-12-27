@@ -20,9 +20,10 @@ typedef struct behind {
     int x, y, w, h; // of the picture in the frame, which stays as it is
     int columns, rows;
     double left, top, across, down; // which piece of the small picture the frame shows, in shares of its sides
-    double light;
+    double light;    // 0: nothing but black lies there
     seen_t seen;
     int own;         // the picture is that in the frame, not the second input
+    int beyond;      // the picture goes on beyond its edges, as `view` says; else there is black
     AVFrame *got[2]; // that wait for each other
     float *small;    // columns * rows of Y, then of U and of V
     float *before;   // so many times as wide and as high
@@ -181,11 +182,11 @@ static void behind_cut(behind_t *s, enum AVColorSpace matrix) {
     }
 }
 
-// Puts what is `mixed` in the place of the black that `view` left in pixels `from` to `until` of a line, of which the picture
-// covers only a part.
-static void behind_edge(uint8_t *out, const uint8_t *mixed, const int16_t *much, int of_line, int from, int until, int black) {
+// Puts what is `mixed` in pixels `from` to `until` of a line, of which the picture covers only a part, in the place of the black
+// that `view` left there, or of what goes on there `beyond` its edge.
+static void behind_edge(uint8_t *out, const uint8_t *mixed, const int16_t *much, int of_line, int from, int until, int beyond, int black) {
     for (int x = from; x < until; x++) {
-        out[x] = av_clip_uint8(out[x] + ((((1 << 16) - much[x] * of_line) * (mixed[x] - black) + (1 << 15)) >> 16));
+        out[x] = av_clip_uint8(out[x] + ((((1 << 16) - much[x] * of_line) * (mixed[x] - (beyond ? out[x] : black)) + (1 << 15)) >> 16));
     }
 }
 
@@ -237,9 +238,9 @@ static void behind_plane(behind_t *s, const float *plane, uint8_t *dst, ptrdiff_
             // Its edge lies within one pixel at each end, and in the first and the last line within all.
             const int near = of_line < 256 ? until : FFMIN(from + 1, until), far = FFMAX(near, until - 1);
             behind_mix(s->mixed, l, w, from, near);
-            behind_edge(line, s->mixed, much, of_line, from, near, black);
+            behind_edge(line, s->mixed, much, of_line, from, near, s->beyond, black);
             behind_mix(s->mixed, l, w, far, until);
-            behind_edge(line, s->mixed, much, of_line, far, until, black);
+            behind_edge(line, s->mixed, much, of_line, far, until, s->beyond, black);
         }
     }
 }
@@ -257,7 +258,11 @@ static int behind_paint(behind_t *s, AVFrame *f, const AVFrame *picture) {
     const size_t count = (size_t)s->columns * s->rows;
     for (int p = 0; p < 3; p++) {
         const int sub = p > 0;
-        if (picture == NULL) {
+        if (s->light == 0) {
+            for (size_t i = 0; i < count; i++) {
+                s->small[p * count + i] = sub ? 128 : 16;
+            }
+        } else if (picture == NULL) {
             behind_shrink(s, s->small + p * count, f->data[p] + (s->y >> sub) * (ptrdiff_t)f->linesize[p] + (s->x >> sub), f->linesize[p], s->w >> sub, s->h >> sub);
         } else {
             behind_shrink(s, s->small + p * count, picture->data[p], picture->linesize[p], AV_CEIL_RSHIFT(width, sub), AV_CEIL_RSHIFT(picture->height, sub));
@@ -384,6 +389,7 @@ static const AVOption BEHIND_OPTIONS[] = {
     BEHIND_OPTION(down, AV_OPT_TYPE_DOUBLE, dbl, 1, 0, 16),
     BEHIND_OPTION(light, AV_OPT_TYPE_DOUBLE, dbl, 1, 0, 1),
     BEHIND_OPTION(own, AV_OPT_TYPE_BOOL, i64, 1, 0, 1),
+    BEHIND_OPTION(beyond, AV_OPT_TYPE_BOOL, i64, 0, 0, 1),
     SEEN_OPTIONS(behind_t),
     {0},
 };

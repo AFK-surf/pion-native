@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bridgeEncoderFor, bridgeRangeMatches, Decoder, decoderFor, encoderFor, h264SpsInfo, hevcSpsInfo, inOrder, isBrokenEncoder, nextEncoder, normalizeBridgeChunk, readEncoderMemory, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders, seedEncoderMemory } from '../src/codecs.js';
-import { copiedPictures, isHevcBridgeWorthwhile, largestSize, packetsOf, planCopy, probeBridgeFullRange, soundStays } from '../src/copy.js';
+import { copiedPictures, estimateEncodedSpanBytes, isHevcBridgeWorthwhile, largestSize, packetsOf, planCopy, probeBridgeFullRange, soundStays } from '../src/copy.js';
 import { cellsOf, coverContains, coverGrid, coverRect, coverStrength, heldBy } from '../src/cover.js';
 import { encodeWavInt16, interleaveInt16, isIdenticalChannels, makeSilentWavBlob, makeWavHeader, planChunks, prependReverseWarmup, RNNOISE_FRAME, WARMUP_FRAMES } from '../src/denoise.js';
 import { inputFile, sweepPrivate } from '../src/files.js';
@@ -3808,6 +3808,121 @@ test('both READMEs show the example as it is, and the version that package.json 
   }
 });
 
+test('the reserve for each fresh encode covers both its first pictures and a sustained overshoot', () => {
+  // Measure just the video packets made on each side of a smart cut, or under a brightness change.
+  // These are real hardware AVC outputs, without sound, copied packets or MP4 headers to hide a shortfall.
+  const encoder = { width: 640, height: 360, framerate: 30 };
+  const samples = [
+    // encoder, duration (us), target (bits/s), nearest key picture, source bytes, bytes written,
+    // and, where both budgets are checked for an increase, expected estimate and reserve
+    [encoder, 33_333, 9_008_300, 31_784, 34_766, 114_587, 120_332, 184_672], // one picture at the end
+    [encoder, 300_000, 9_008_300, 54_798, 276_147, 714_951, 818_969, 954_672], // nine before the next key picture
+    [encoder, 1_333_333, 9_008_300, 54_798, 1_207_119, 3_058_767, 1_935_623, 3_249_334], // rate control caught up late
+    [encoder, 300_000, 559_873, 16_724, 23_281, 151_836],
+    [encoder, 3_000_000, 691_200, 7335, 167_927, 1_124_172],
+    [{ ...encoder, width: 1280, height: 720 }, 300_000, 2_764_800, 25_971, 83_678, 794_982],
+    [encoder, 300_000, 9_456_165, null, null, 760_460], // same cut in MPEG-TS, no packet index
+    [{ ...encoder, framerate: 60 }, 33_333, 8_510_445, 21_585, 36_932, 179_640],
+    [{ ...encoder, width: 320, height: 176 }, 1_800_000, 900_154, 8_151, 164_015, 373_250, 265_415, 823_255],
+    [{ ...encoder, width: 1920, height: 1080 }, 6_000_000, 6_220_800, 97_355, 2_353_441, 10_653_740],
+    [{ width: 1920, height: 1080, framerate: 30 }, 6_000_000, 3_225_290, 35_467, 645_324, 8_635_643, 3_063_272, 23_367_563],
+    [{ width: 3840, height: 2160, framerate: 30 }, 33_333, 15_349_046, 228_901, 134_090, 1_840_896, 434_132, 2_306_597],
+    [{ width: 1920, height: 1080, framerate: 60 }, 433_333, 7_896_875, 124_853, 362_048, 2_472_996],
+    [{ width: 1920, height: 1080, framerate: 30 }, 1_333_333, 1_040_689, 35_467, 157_120, 2_108_170],
+    [{ ...encoder, width: 1280, height: 720 }, 533_333, 2_764_800, 16_797, 87_623, 1_614_004],
+    [{ ...encoder, width: 1280, height: 720 }, 1_333_333, 2_764_800, 16_797, 211_061, 2_651_230],
+    [{ ...encoder, width: 1920, height: 1080, codec: 'avc1.42c028' }, 533_333, 4_897_410, 32_517, 101_671, 721_913],
+    [{ ...encoder, width: 1920, height: 1080, codec: 'avc1.42c028' }, 3_000_000, 4_825_696, 28_933, 587_080, 2_426_035],
+    [{ ...encoder, width: 1920, height: 1080, codec: 'avc1.640028' }, 6_000_000, 3_834_026, 23_861, 866_813, 5_408_466],
+    [{ ...encoder, width: 1280, height: 720 }, 2_000_000, 2_764_800, 16_797, 312_097, 4_668_452],
+    [{ ...encoder, width: 1080, height: 1920 }, 1_333_333, 6_220_800, 61_041, 549_901, 6_320_591],
+  ];
+  for (const [config, spanUs, encBitRate, keyBytes, srcSpanBytes, made, expected, reserve] of samples) {
+    const { bytes, reserveBytes } = estimateEncodedSpanBytes({ encoder: config, spanUs, encBitRate, keyBytes, srcSpanBytes });
+    const what = `${config.width} at ${config.framerate} fps, ${spanUs} us: ${bytes} planned, ${reserveBytes} reserved, ${made} made`;
+    assert.ok(reserveBytes >= bytes && reserveBytes >= made, what);
+    if (expected !== undefined) assert.deepEqual([bytes, reserveBytes], [expected, reserve], what);
+  }
+  const plain = { encoder: { ...encoder, width: 1280, height: 720 }, encBitRate: 859_364, keyBytes: 3703, srcSpanBytes: 68_028 };
+  assert.deepEqual(estimateEncodedSpanBytes({ ...plain, spanUs: 0 }), { bytes: 0, reserveBytes: 0 });
+  assert.equal(estimateEncodedSpanBytes({ ...plain, spanUs: 6_000_000 }).bytes, 813_453, 'keep the old budget for a still scene');
+  // Even a sliver can need one picture.
+  const sliver = (spanUs) => estimateEncodedSpanBytes({ ...plain, spanUs }).reserveBytes;
+  assert.equal(sliver(1000), sliver(33_333));
+  // The same ten seconds of AVC Baseline made with different numbers of x264 threads.
+  // A change to just the first picture must not make this patch cost more than redoing 40 s.
+  const baseline = { codec: 'avc1.42c01f', width: 1280, height: 720, framerate: 25 };
+  for (const [keyBytes, srcSpanBytes] of [[7564, 524_755], [14_307, 542_868]]) {
+    const { bytes } = estimateEncodedSpanBytes({ encoder: baseline, spanUs: 10_000_000, encBitRate: 800_000, keyBytes, srcSpanBytes });
+    assert.ok(bytes >= 1_000_000 && bytes < 2_400_000, `ten seconds of Baseline with a ${keyBytes} byte key picture: ${bytes}`);
+  }
+  const speech = { encoder: plain.encoder, spanUs: 6_000_000, encBitRate: 2_451_586, keyBytes: 47_807, srcSpanBytes: 712_829 };
+  const { bytes: cut } = estimateEncodedSpanBytes({ ...speech, spanUs: 300_000, encBitRate: 1_100_241, keyBytes: 48_123, srcSpanBytes: 80_666 });
+  assert.ok(cut >= 40_323 && cut < 200_000, `nine pictures of speech: ${cut} planned, 40323 made`);
+  // With a slightly smaller key picture, a similar cut should still be affordable.
+  const { bytes: other } = estimateEncodedSpanBytes({ ...speech, spanUs: 1_400_000, encBitRate: 1_100_241, keyBytes: 43_316, srcSpanBytes: 167_769 });
+  assert.ok(other >= 190_502 && other < 500_000, `42 pictures of speech: ${other} planned, 190502 made`);
+  const moving = estimateEncodedSpanBytes({ ...speech, srcSpanBytes: 1_500_000 });
+  assert.ok(moving.reserveBytes > 3_000_000, 'keep room for movement even when the key picture is large');
+  const { bytes } = estimateEncodedSpanBytes(speech);
+  assert.ok(bytes >= 1_847_525 && bytes < 3_000_000, `six seconds of speech: ${bytes} planned, 1847525 made`);
+  const large = estimateEncodedSpanBytes({ ...speech, srcSpanBytes: 12_000_000 });
+  assert.ok(large.bytes >= 18_000_000 && large.reserveBytes >= large.bytes, 'a large source span still counts');
+});
+
+test('the file size stays close to real exports, even with ten cuts in 22 seconds', () => {
+  // Seven recorded exports at 720p and 1080p, including 60 fps. The last two
+  // rows are ten short excerpts each. Charging for a worst case on each side of a cut
+  // used to turn 17.2 MB into 91.2 MB. The reserve may be large, the estimate must stay useful.
+  // width, height, fps, target, copied pictures + sound + container, file size, previous estimate,
+  // then [duration in us, bytes of the nearest key picture, source bytes] per new stretch.
+  const edits = [
+    [1920, 1080, 30_000 / 1001, 23_476_839, 19_653_809, 20_493_890, 21_166_540, [
+      [274_017, 279_166, 819_646],
+    ]],
+    [1920, 1080, 30_000 / 1001, 16_802_344, 43_763_352, 46_047_053, 50_104_336, [
+      [1_267_933, 221_638, 2_084_053], [1_001_000, 154_373, 1_734_992],
+    ]],
+    [1920, 1080, 24_000 / 1001, 23_532_919, 28_197_226, 55_190_055, 61_296_174, [
+      [8_800_458, null, 19_824_073],
+    ]],
+    [1280, 720, 59.940059669107676, 6_028_914, 4_397_968, 5_098_459, 5_679_707, [
+      [1_004_337, 123_651, 649_290], [38_713, 124_941, 34_013],
+    ]],
+    [1280, 720, 30, 2_838_673, 2_278_302, 2_542_089, 3_050_189, [
+      [898_700, 118_808, 345_182], [34_633, 111_753, 134],
+    ]],
+    [1920, 1080, 30, 6_002_926, 7_274_527, 17_235_079, 22_513_147, [
+      [1_296_667, 134_675, 1_083_663], [70_000, 121_939, 63_937], [2_200_000, 78_758, 839_320],
+      [215_715, 120_962, 224_777], [50_952, 85_455, 8349], [258_571, 150_699, 291_805],
+      [74_762, 47_977, 52_858], [34_762, 86_914, 36_370], [65_238, 86_914, 21_401],
+      [2_200_000, 93_049, 998_431], [1_687_143, 108_915, 726_943], [79_523, 127_046, 56_679],
+      [2_200_000, 176_205, 1_242_270], [1_972_857, 59_620, 782_100], [60_477, 67_691, 27_899],
+      [749_048, 88_919, 566_141], [84_286, 87_365, 61_593],
+    ]],
+    [1920, 1080, 24, 2_635_529, 2_362_060, 5_972_625, 11_696_548, [
+      [2_200_000, 5138, 673_347], [2_200_000, 5138, 836_942], [2_200_000, 211_372, 1_338_976],
+      [2_200_000, 211_372, 874_052], [662_500, 211_372, 221_377], [815_278, 31_005, 383_756],
+      [593_056, 27_564, 183_533], [2_200_000, 13_510, 399_659], [1_065_278, 13_510, 143_878],
+      [9722, 13_510, 163], [1_009_723, 13_510, 9049],
+    ]],
+  ];
+  const ratios = [];
+  for (const [width, height, framerate, encBitRate, copied, made, previous, spans] of edits) {
+    let estimate = copied, reserve = copied;
+    for (const [spanUs, keyBytes, srcSpanBytes] of spans) {
+      const size = estimateEncodedSpanBytes({ encoder: { width, height, framerate }, spanUs, encBitRate, keyBytes, srcSpanBytes });
+      estimate += size.bytes;
+      reserve += size.reserveBytes;
+    }
+    assert.equal(estimate, previous);
+    assert.ok(estimate < 2 * made && reserve >= made, `${estimate} planned, ${reserve} reserved, ${made} made`);
+    ratios.push(estimate / made);
+  }
+  const median = ratios.sort((a, b) => a - b)[Math.floor(ratios.length / 2)];
+  assert.ok(median >= 1 && median <= 1.15, `median estimate/file size: ${median}`);
+});
+
 test('isHevcBridgeWorthwhile and planCopy skip slow HEVC bridges on short clips but keep long clips', async () => {
   // Pure cost-gate cases.
   assert.equal(isHevcBridgeWorthwhile({ encodedUs: 700_000, totalOutUs: 3_400_000, bridgeCount: 1, speedRatio: 1.5, bridgeDecode: 'browser' }), true);
@@ -3891,6 +4006,10 @@ test('isHevcBridgeWorthwhile and planCopy skip slow HEVC bridges on short clips 
     });
     assert.equal(longPlan.possible, true);
     assert.equal(longPlan.smart, true);
+    assert.equal(longPlan.encodedUs, 700_000);
+    assert.equal(longPlan.encodedBytes, estimateEncodedSpanBytes({
+      encoder: longPlan.smartEncoder, encBitRate: longPlan.smartEncoder.bitrate, spanUs: longPlan.encodedUs,
+    }).bytes);
     assert.equal(hevcSpeedProbes, 1, 'speed probe result must be cached per engine');
   } finally {
     globalThis.VideoEncoder = prevVE;
@@ -4304,9 +4423,34 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     assert.equal(small.possible, true);
     assert.equal(small.patch, true);
     assert.equal(small.encodedUs, 4 * S);
+    assert.equal(small.bytes - small.encodedBytes, 4_000_000 + avccLim.length + 1536, 'only the copied 16 seconds, parameter sets and MP4 header');
     assert.equal(small.cleanWindows.length, 1);
     assert.deepEqual([small.cleanWindows[0].inStart, small.cleanWindows[0].inEnd], [4 * S, 20 * S]);
     assert.deepEqual(counted[0], [4 * S - EARLY, 20 * S - EARLY], 'what is copied is counted by when it is decoded');
+
+    // Both plans must use the picked encoder and what the reader knows about
+    // each stretch. Here the source dominates the estimate, the encoder the reserve.
+    const indexed = {
+      openReader: () => ({
+        ...ffFake.openReader(),
+        keyframeBytes: () => 45_678,
+        bytes: (_idx, a, b) => Math.round(((b - a) * 320_000) / S),
+      }),
+    };
+    const clipped = await planCopy(indexed, makeGiven({}, { parts: [{ startUs: S, endUs: 19 * S }] }));
+    const titled = await planPatch(indexed, makeGiven({}, {}, [0, 19].map((t) =>
+      completeOverlay({ fromUs: t * S, untilUs: (t + 1) * S, width: 0.4, height: 0.2 }, 0))));
+    for (const [plan, seconds] of [[clipped, 1], [titled, 2]]) {
+      assert.equal(plan.possible, true);
+      assert.equal(plan.encodedUs, 2 * seconds * S);
+      const { bytes, reserveBytes } = estimateEncodedSpanBytes({
+        spanUs: seconds * S, encBitRate: plan.smartEncoder.bitrate, encoder: plan.smartEncoder, keyBytes: 45_678, srcSpanBytes: seconds * 320_000,
+      });
+      assert.equal(bytes, seconds * 480_000 + 45_678 + 4096);
+      assert.ok(reserveBytes > bytes);
+      assert.equal(plan.encodedBytes, 2 * bytes);
+      assert.equal(plan.reserveBytes - plan.bytes, 2 * (reserveBytes - bytes));
+    }
 
     // Low-bitrate 1080p stream caps bridge encoder target at 2*sourceBitRate + fullBitRate/4 instead of
     // fullBitRate (keeping both encoder target and plan.copy.bytes proportional to low-bitrate sources).
@@ -4386,6 +4530,8 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     const wholeFile = makeAudioGiven([{ startUs: 0, endUs: 40 * S }], { channels: 6, durationUs: 40 * S });
     const wholeCopy = await planCopy(audioReader(70_000), wholeFile);
     assert.deepEqual([wholeCopy.possible, wholeCopy.sound], [true, 'copy']);
+    assert.equal(wholeCopy.encodedBytes, 0);
+    assert.equal(wholeCopy.reserveBytes, wholeCopy.bytes);
     assert.deepEqual([soundCalls.at(-1).whole, soundCalls.at(-1).places], [true, []]);
     const unindexedPatch = await planPatch(audioReader(null, false), brightStart(40 * S), changedBase);
     assert.deepEqual([unindexedPatch.possible, unindexedPatch.patch, unindexedPatch.sound], [true, true, 'encode']);

@@ -183,9 +183,12 @@ async function exported(name, edit = {}, options = {}, prefer = null) {
   await writeFile(path, Buffer.from(data, 'base64'));
   const { stderr } = await ffmpeg('-xerror', '-i', path, '-f', 'null', '-');
   assert.equal(stderr.toString(), '');
-  // (what is encoded anew around a cut goes by the encoder, not by the file)
   const { copied, bytes, plan: { copy } } = result;
-  if (copied && !(copy.encodedUs > 0)) assert.ok(bytes <= copy.bytes, `more came than was said: ${copy.bytes} bytes planned, ${bytes} made of ${name}, ${JSON.stringify(edit)}`);
+  if (copied) {
+    if (!copy.encodedUs) assert.equal(copy.reserveBytes, copy.bytes);
+    assert.ok(copy.reserveBytes >= copy.bytes);
+    assert.ok(bytes <= copy.reserveBytes, `more came than was reserved: ${copy.reserveBytes} bytes for ${bytes} made of ${name}, ${JSON.stringify(edit)}`);
+  }
   return { ...result, path };
 }
 
@@ -758,7 +761,7 @@ test('plan copy.bytes is never less than what comes, though pictures are decoded
   };
   await Promise.all([hidden(), ...['place', 'time'].flatMap((by) => [paced(`num-bytes-slower-${by}.mp4`, slower, by, [0, 2, 8, 14]), paced(`num-bytes-faster-${by}.mp4`, faster, by, [0, 6, 8, 10])])]);
   for (const [name, mores, stretches] of [
-    ['num-bytes-b3', [{}, { volume: 0.99 }], [[[0, 4]], [[2, 8]], [[6, 8]], [[2, 4]], [[4, 6], [0, 2]], [[1, 5]]]],
+    ['num-bytes-b3', [{}, { volume: 0.99 }], [[[0, 4]], [[2, 8]], [[6, 8]], [[2, 4]], [[4, 6], [0, 2]], [[1.7, 4]], [[1, 5]]]],
     ['num-bytes-hidden', [{}], [[[1, 3]], [[1, 7]], [[5, 7], [1, 3]], [[2, 5.1]]]],
     ...['place', 'time'].flatMap((by) => [
       [`num-bytes-slower-${by}`, [{}], [[[0, 2]], [[2, 8]], [[8, 14]], [[8, 14], [2, 8]], [[5, 14.1]]]],
@@ -770,6 +773,7 @@ test('plan copy.bytes is never less than what comes, though pictures are decoded
         const { plan: { copy }, bytes, copied, sound } = await exported(`${name}.mp4`, edit(cuts.map((cut) => cut.map((s) => s * 1e6)), more));
         const of = `${name}, ${JSON.stringify(cuts)} s, sound ${sound}: ${copy.bytes} planned, ${bytes} made`;
         assert.equal(copied, true, of);
+        assert.ok(copy.encodedUs ? copy.encodedBytes > 0 && copy.encodedBytes < copy.bytes : copy.encodedBytes === 0, of);
         assert.ok(bytes <= copy.bytes, `more came than was said: ${of}`);
         // (what is encoded anew may come to less than was reckoned with)
         if (sound !== 'encode' && !copy.smart) assert.ok(copy.bytes - bytes < key / 2, `a picture too many was counted: ${of}, a key picture has ${key}`);

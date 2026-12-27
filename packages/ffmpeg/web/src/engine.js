@@ -674,7 +674,9 @@ class Media {
 
   /**
    * What an export would give, before it is started. `copy` says whether the pictures can go into it as they are:
-   * `{ possible: true, bytes }`, with the size it then has at most, or `{ possible: false, because }`; for `cut` also
+   * `{ possible: true, bytes, reserveBytes, encodedUs, encodedBytes }`: a size estimate including `encodedBytes` for the
+   * `encodedUs` of pictures made anew. `reserveBytes` allows more room for encoders that overshoot.
+   * Neither is a hard limit. Or `{ possible: false, because }`; for `cut` also
    * `at: { part, edge, us, nearest: [before, after] }`, the first cut that needs new pictures. With `copy: 'never'`, for an
    * export that gets the same, the file is not read for that. Of a GIF nobody knows the `bytes` before: they are null.
    */

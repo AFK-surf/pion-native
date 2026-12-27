@@ -428,9 +428,8 @@ export async function probeHevcBridgeSpeedRatio(ff, hevcCfg, stream, signal) {
 
 export const sameSar = (a, b) => (a.sarNum || 1) * (b.sarDen || 1) === (b.sarNum || 1) * (a.sarDen || 1);
 
-// Safety headroom over nominal encoder bitrates so `plan.copy.bytes` stays an honest upper bound on Chrome
-// hardware/software and Safari (WebKit) encoders; Firefox's WebCodecs H.264 encoder does not honour target
-// bitrates on high-entropy scenes and is not bounded by this estimate.
+// Allow for the encoder spending more than asked, also on a long span. A browser can
+// disregard its target altogether, so a plan with new pictures cannot promise a limit.
 export const ENCODED_VIDEO_HEADROOM = 1.25;
 export const ENCODED_SRC_FLOOR_HEADROOM = 1.5;
 const ENCODED_AUDIO_HEADROOM = 1.05;
@@ -471,23 +470,42 @@ export function copiedPictures({ joined, used, byFile }, readers, spans, withHea
   return { bytes, places };
 }
 
-/** How large a file gets at most: with `pictures` bytes of these, and `sound` (`'copy' | 'encode' | 'none'`) of `lengthUs`, `soundBytes` of it if copied. */
+/** How much space to allow for a file: with `pictures` bytes of these, and `sound` (`'copy' | 'encode' | 'none'`) of `lengthUs`, `soundBytes` of it if copied. */
 export function largestSize({ pictures, sound, soundBytes, lengthUs: us }) {
   const encoded = Math.round((AUDIO_BIT_RATE * ENCODED_AUDIO_HEADROOM * us) / 8e6);
   return pictures + (sound === 'copy' ? soundBytes : sound === 'encode' ? encoded : 0) + MP4_HEAD;
 }
 
 /**
- * Upper-bound byte estimate for one re-encoded video span (patch dirty span or smart-cut bridge): steady-state
- * target bitrate bytes (or local source complexity when indexed) plus one fresh keyframe sized from the source's
- * nearest keyframe.
+ * Estimate the new pictures in one stretch between copies. Keep a separate allowance for
+ * encoders that overshoot: using that for the expected size adds megabytes at every cut.
  */
-export function estimateEncodedSpanBytes({ spanUs, encBitRate, keyBytes = null, srcSpanBytes = null }) {
-  if (!(spanUs > 0)) return 0;
-  const kf = keyBytes !== null && keyBytes > 0 ? keyBytes : Math.max(16_384, Math.round((encBitRate * 0.25) / 8));
+export function estimateEncodedSpanBytes({ spanUs, encBitRate, encoder, keyBytes = null, srcSpanBytes = null }) {
+  if (!(spanUs > 0)) return { bytes: 0, reserveBytes: 0 };
+  const { width, height, framerate } = encoder;
+  const pixels = width * height;
+  const target = encBitRate / (8 * framerate);
+  const kf = keyBytes > 0 ? keyBytes : Math.max(16_384, Math.round((encBitRate * 0.25) / 8));
+  const overhead = kf + ENCODED_SPAN_OVERHEAD;
   const rateBytes = Math.round((encBitRate * ENCODED_VIDEO_HEADROOM * spanUs) / 8e6);
-  const srcFloor = srcSpanBytes !== null && srcSpanBytes > 0 ? Math.round(srcSpanBytes * ENCODED_SRC_FLOOR_HEADROOM) : 0;
-  return Math.max(rateBytes, srcFloor) + kf + ENCODED_SPAN_OVERHEAD;
+  const srcFloor = srcSpanBytes > 0 ? Math.round(srcSpanBytes * ENCODED_SRC_FLOOR_HEADROOM) : 0;
+
+  // At a high target (one bit per pixel per frame) even a few pictures after a cut can
+  // cost over twice their share. Count up to half a second, tapering off at lower rates.
+  const bitsPerPixel = (8 * target) / pixels;
+  const burst = Math.round((2.25 * Math.min(1, bitsPerPixel) * encBitRate * Math.min(spanUs, 500_000)) / 8e6);
+  const bytes = overhead + Math.max(rateBytes, srcFloor, burst);
+
+  // For a separate space budget, allow for a first picture up to two bits per pixel
+  // even at a low rate, and sustained detail (0.4 bit per pixel, at least 8 KiB).
+  // Rate control can take a second to catch up. Count only pictures in this span.
+  const frames = Math.max(1, Math.round((spanUs * framerate) / 1e6));
+  const peak = Math.sqrt(target * pixels);
+  const first = Math.max(pixels / 4, 1.6 * peak);
+  const steady = Math.max(8192, pixels / 20, target);
+  const startup = Math.max(6 * peak, 1.5 * steady * Math.min(frames, framerate));
+  const reserve = overhead + Math.ceil(Math.min(first * frames, steady * frames + startup));
+  return { bytes, reserveBytes: Math.max(bytes, reserve) };
 }
 
 /** Whether edit settings allow copying the sound unchanged (no denoise, volume 1, speed 1, no fades). */
@@ -537,8 +555,8 @@ export function isWholeFile(infoOrFile, edit) {
 }
 
 /**
- * `{ possible: true, sound, bytes, smart?, runs?, inputs?, smartDecoders?, smartEncoder? }`, or the first reason why the
- * pictures of this edit have to be encoded anew (`sound`: `'copy' | 'encode' | 'none'`; `bytes`: how large the file gets at most). Accepts either a single file
+ * `{ possible: true, sound, bytes, reserveBytes, encodedUs, encodedBytes, smart?, runs?, inputs?, smartDecoders?, smartEncoder? }`, or the first reason why the
+ * pictures of this edit have to be encoded anew (`sound`: `'copy' | 'encode' | 'none'`; `bytes`: estimated space to allow for the file). Accepts either a single file
  * `{ blob, info, config }` or joined `{ files: [{ number, blob, info, config }] }` sharing the same `edit.parts` list.
  */
 export async function planCopy(ff, given) {
@@ -795,6 +813,7 @@ export async function planCopy(ff, given) {
       ? planSoundCopy(ff, smartRuns ?? pieces, used, readers, joined, whole, copied.places) : null;
     const copySound = !hasOutSound ? 'none' : soundBytes !== null ? 'copy' : 'encode';
     let encVideoBytes = 0;
+    let extraBytes = 0;
     if (encodedUs > 0 && smartRuns !== null) {
       const encBitRate = smartEncoder?.bitrate ?? 0;
       for (const run of smartRuns) {
@@ -806,12 +825,16 @@ export async function planCopy(ff, given) {
           const spanUs = br.endUs - br.startUs;
           const kf = typeof reader.keyframeBytes === 'function' ? reader.keyframeBytes(src.info.video, br.startUs) : null;
           const srcBytes = reader.bytes(src.info.video, br.startUs, br.endUs);
-          encVideoBytes += estimateEncodedSpanBytes({ spanUs, encBitRate, keyBytes: kf, srcSpanBytes: srcBytes });
+          const estimate = estimateEncodedSpanBytes({
+            spanUs, encBitRate, encoder: smartEncoder, keyBytes: kf, srcSpanBytes: srcBytes,
+          });
+          encVideoBytes += estimate.bytes;
+          extraBytes += estimate.reserveBytes - estimate.bytes;
         }
       }
     }
     const bytes = largestSize({ pictures: copied.bytes + encVideoBytes, sound: copySound, soundBytes, lengthUs: lengthUs(edit) });
-    const out = { possible: true, sound: copySound, bytes, encodedUs, inputs: used };
+    const out = { possible: true, sound: copySound, bytes, reserveBytes: bytes + extraBytes, encodedUs, encodedBytes: encVideoBytes, inputs: used };
     if (smartRuns !== null) {
       Object.assign(out, { smart: true, runs: smartRuns, smartDecoders, smartEncoder, smartBridgeDecode });
     }

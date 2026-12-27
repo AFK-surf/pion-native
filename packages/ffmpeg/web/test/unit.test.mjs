@@ -2219,6 +2219,45 @@ test('a file that names a length says whether its end is there', async () => {
   assert.equal(await is('mpegts', box('moof', 16), box('mdat', 300, 200)), false);
 });
 
+test('checking a 4K export can skip the software probe without changing the encoder configuration', async () => {
+  const original = globalThis.VideoEncoder;
+  const size = { width: 3840, height: 2160, fps: 30, bitRate: 24_900_000 };
+  const tried = [];
+  let hardware = true;
+  let softwareOnly = false;
+  globalThis.VideoEncoder = {
+    isConfigSupported(config) {
+      const pref = config.hardwareAcceleration;
+      tried.push(pref);
+      if (pref === 'prefer-hardware' && hardware === null) throw new TypeError('unsupported preference');
+      return Promise.resolve({ supported: pref === 'prefer-hardware' ? hardware : !softwareOnly || pref === 'prefer-software' });
+    },
+  };
+  try {
+    resetBrokenEncoders();
+    const first = await encoderFor(size);
+    assert.deepEqual(tried.splice(0), ['prefer-hardware']);
+    assert.equal(first.codec, 'avc1.640033');
+    assert.equal('hardwareAcceleration' in first, false);
+    const description = new Uint8Array([1, 0x64, 0, 0x33, 0xff, 0xe1, 0, 1, 0x67, 1, 0, 1, 0x68]);
+    const cut = await bridgeEncoderFor({ codec: 'h264', ...size }, { description }, size);
+    assert.deepEqual(tried.splice(0), ['prefer-hardware']);
+    assert.equal('hardwareAcceleration' in cut, false);
+    for (hardware of [false, null]) {
+      assert.deepEqual(await encoderFor(size), first);
+      assert.deepEqual(tried.splice(0), ['prefer-hardware', undefined]);
+    }
+    hardware = false;
+    softwareOnly = true;
+    const last = await encoderFor(size);
+    assert.equal(last.hardwareAcceleration, 'prefer-software');
+    assert.deepEqual(tried, [...Array(3).fill(['prefer-hardware', undefined]).flat(), 'prefer-software']);
+  } finally {
+    globalThis.VideoEncoder = original;
+    resetBrokenEncoders();
+  }
+});
+
 test('bridgeEncoderFor stays within source H.264 profile, raw dimensions, quality Annex B', async () => {
   const seen = [];
   globalThis.VideoEncoder = {

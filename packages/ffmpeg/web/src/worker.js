@@ -708,7 +708,7 @@ const ops = {
         const wav = await finishOutput(output, tell);
         return { blob: wav, bytes: output.size, storedIn: output.kind };
       } catch (error) {
-        if (output) await discardOutput(output, tell, error);
+        if (output) await discardOutput(output, tell, error, signal);
         throw error;
       } finally {
         job.close();
@@ -769,15 +769,16 @@ const ops = {
 };
 
 // A failed attempt must close its file too. Stop timing it before another attempt starts.
-async function discardOutput(output, tell, error) {
-  if (output.kind !== 'private') return output.abort();
-  tell({ closing: true });
+async function discardOutput(output, tell, error, signal) {
+  const privateFile = output.kind === 'private';
+  if (privateFile) tell({ closing: true });
   try {
-    const lost = output.wasClosed(error.cause ?? error);
+    const lost = privateFile && output.wasClosed(error.cause ?? error);
     await output.abort();
+    signal.throwIfAborted(); // cancellation can arrive while the worker removes a failed attempt
     if (lost) throw Object.assign(new DOMException('The temporary file was removed.', 'NotReadableError'), { outside: 'storage' });
   } finally {
-    tell({ closing: false });
+    if (privateFile) tell({ closing: false });
   }
 }
 
@@ -841,8 +842,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
         const made = await finishOutput(output, tell);
         return { ...done, copied: true, patch: Boolean(copyPlan.patch), because: null, encodedUs: copyPlan.encodedUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack, _probeCache: readProbeCache(ff), _soundCalibration: await readSoundCalibration(), _encoderMemory: readEncoderMemory() };
       } catch (error) {
-        await discardOutput(output, tell, error);
-        signal.throwIfAborted();
+        await discardOutput(output, tell, error, signal);
         if (error.outside === 'audio-encode' && audioInfo !== null) {
           fellBack = error.message;
           audioInfo = null;
@@ -874,8 +874,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
       if (firstBroken !== null && encoder !== null) rememberGoodEncoder(firstBroken, encoder);
       return { ...done, copied: false, patch: false, because: copyReason ?? (fellBack ? 'fallback' : null), encodedUs: done.lengthUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack, _probeCache: readProbeCache(ff), _soundCalibration: await readSoundCalibration(), _encoderMemory: readEncoderMemory() };
     } catch (error) {
-      await discardOutput(output, tell, error);
-      signal.throwIfAborted();
+      await discardOutput(output, tell, error, signal);
       // The browser said it can and then could not: once more with FFmpeg in its place, for that file.
       const failed = error.input === undefined ? inputs : [inputs[error.input]];
       if (error.outside === 'decode' && failed.some((one) => one.decoder !== null)) for (const one of failed) one.decoder = null;

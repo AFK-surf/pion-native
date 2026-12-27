@@ -1916,6 +1916,48 @@ test('closing the private handle mid-write loses that file alone', async () => {
   assert.deepEqual(r, [['file-gone', 'storage'], true, true]);
 });
 
+test('cancelling while a lost private file is being removed still counts as a cancellation', async () => {
+  await browserFile();
+  const result = await page.run(async () => {
+    const engine = faulty();
+    try {
+      const media = await engine.open(await bytes('h264.mp4'));
+      const whole = { copy: 'auto', videoBitRate: 1e9 };
+      const previous = await media.export({}, whole);
+      const lost = (who, make) => {
+        engine.fail(who, { fault: 'lose-file' });
+        return make().then(() => 'none', (error) => [error.reason, error.outside ?? null]);
+      };
+      const cancelled = async (options) => {
+        const removing = engine.told('exporter', 'removing');
+        engine.fail('exporter', { fault: 'hold-cleanup' });
+        const stop = new AbortController();
+        const done = lost('exporter', () => media.export({}, { ...options, signal: stop.signal }));
+        // Wait for the actual removal, without relying on how long it takes to write the file.
+        await Promise.race([removing, done.then(() => { throw new Error('no cleanup'); })]);
+        stop.abort();
+        engine.fail('exporter', { fault: 'release' });
+        return done;
+      };
+      const copy = await lost('exporter', () => media.export({}, whole));
+      const duringCopy = await cancelled(whole);
+      const duringEncode = await cancelled({ copy: 'never' });
+      const wav = await lost('screen', () => media.denoise());
+      const kept = (await previous.file.arrayBuffer()).byteLength === previous.bytes;
+      await previous.release();
+      const again = (await media.denoise()).size > 44;
+      return { copied: previous.copied && !previous.patch, copy, duringCopy, duringEncode, wav, kept, again };
+    } finally {
+      engine.close();
+    }
+  });
+  const gone = ['file-gone', 'storage'];
+  const stopped = ['cancelled', null];
+  assert.deepEqual(result, {
+    copied: true, copy: gone, duringCopy: stopped, duringEncode: stopped, wav: gone, kept: true, again: true,
+  });
+});
+
 test('an export that cannot be written says why, leaves nothing and keeps the one before', async () => {
   const r = await page.run(async () => {
     const root = await navigator.storage.getDirectory();

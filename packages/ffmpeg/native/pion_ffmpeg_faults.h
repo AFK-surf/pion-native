@@ -119,7 +119,9 @@ static int32_t mend_turned_link(const AVFilterContext *origin, const AVFilterLin
         const unsigned place = place_of(origin->graph->filters, aids->own, next);
         at = place < aids->own && strstr(next->filter->name, "format") == NULL ? place : at;
     }
-    if (next->nb_outputs == 0 || strcmp(next->filter->name, "vflip") == 0) {
+    // The six that go by the one before them take such a picture and give one of their own. With a filter between, FFmpeg would
+    // ask them in another round than it does by itself.
+    if (next->nb_outputs == 0 || strcmp(next->filter->name, "vflip") == 0 || goes_by_others(next)) {
         return 0;
     }
     if (depth < 32 && strcmp(next->filter->name, "split") == 0) {
@@ -731,6 +733,11 @@ static int32_t check_motion(const AVFilterContext *ctx) {
 
 // Puts all aids into a graph, whose own filters are `own`: those that some always need, and what was asked for.
 static int32_t put_aids(AVFilterGraph *graph, AVFilterContext *const *own, const aids_t *aids) {
+#if defined(PION_FFMPEG_TESTING)
+    if (t_leaves_formats) { // what the tests measure by gets nothing, or it would change along with what they look at
+        return 0;
+    }
+#endif
     int32_t st = keep_apart(graph, own, aids->own);
     int rc = 0;
     for (int i = 0; st == 0 && rc >= 0 && i < aids->n; i++) {
@@ -741,6 +748,11 @@ static int32_t put_aids(AVFilterGraph *graph, AVFilterContext *const *own, const
 
 // What can be told of a filter only once its graph is made. It is refused, or asks for aids: GRAPH_AGAIN.
 static int32_t check_made(AVFilterContext *ctx, unsigned at, aids_t *aids) {
+#if defined(PION_FFMPEG_TESTING)
+    if (t_leaves_formats) {
+        return 0;
+    }
+#endif
     static const struct {
         const char *name;
         int32_t (*check)(const AVFilterContext *);

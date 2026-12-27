@@ -1,0 +1,2 @@
+| Since 0.39.3 a scope right behind `vectorscope` (`waveform`, `histogram`, `thistogram`, `extractplanes`, `vectorscope`) could draw another picture than before, and some graphs of several scopes no longer opened | They come out as before 0.39.3 | Nothing |
+| 0.39.3 起，紧跟在 `vectorscope` 后面的示波器类滤镜（`waveform`、`histogram`、`thistogram`、`extractplanes`、`vectorscope`）画面可能和以前不一样，几个示波器串在一起的图有的打不开 | 画面和 0.39.3 之前一样 | 不用改 |

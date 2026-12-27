@@ -101,10 +101,11 @@ before(async () => {
     await ffmpeg('-i', at(`${name}-silent.mp4`), '-i', at('beeps.wav'), '-c:v', 'copy', ...(name.endsWith('265') ? ['-tag:v', 'hvc1'] : []), '-c:a', 'aac', at(`${name}.mp4`));
     // ADTS does not say how long the run-in is: FFmpeg 9 would write it into the MKV, and the sound would begin before 0.
     await ffmpeg('-i', at(`${name}.mp4`), '-vn', '-c', 'copy', at(`${name}.aac`));
-    const later = 'setts=pts=PTS+round(1024/48000/TB):dts=DTS+round(1024/48000/TB)';
     for (const ext of ['mkv', 'ts']) {
       // With the run-in of the sound the pictures are 21 ms behind; without it both begin at once.
-      await ffmpeg('-i', at(`${name}.mp4`), '-i', at(`${name}.aac`), '-map', '0:v', '-map', '1:a', '-c', 'copy', '-bsf:v', later, at(`${name}-behind.${ext}`));
+      // Shift the video input in seconds. In FFmpeg 6 setts can count in MP4 ticks but add them in MKV ticks.
+      await ffmpeg('-itsoffset', String(1024 / 48_000), '-i', at(`${name}.mp4`), '-i', at(`${name}.aac`),
+        '-map', '0:v', '-map', '1:a', '-c', 'copy', at(`${name}-behind.${ext}`));
       await ffmpeg('-i', at(`${name}.mp4`), '-c', 'copy', '-bsf:a', 'noise=drop=lt(pts\\,0)', at(`${name}.${ext}`));
     }
   }));

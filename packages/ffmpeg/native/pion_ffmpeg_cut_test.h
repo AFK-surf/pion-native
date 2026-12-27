@@ -197,8 +197,32 @@ static void test_broken_off(void) {
     }
 }
 
-// Behind the end of a film that breaks off, wherever that is, the last picture there is was passed last: also when it breaks off
-// within a keyframe, where none begins that could be decoded.
+// Behind the end the last picture passed is the one that was shown last. In particular, a B-picture shown before
+// the keyframe but stored behind it must not put the time back when we jump to that keyframe.
+static void cut_steps(int64_t r, int64_t rc, const took_t *some) {
+    int64_t n, info[15];
+    uint8_t *out = NULL;
+    EQ(pion_ffmpeg_reader_seek(r, 9000000), 0);
+    int64_t last_us = INT64_MIN;
+    while ((n = pion_ffmpeg_reader_next_step(r, &out, info)) > 0) {
+        EQ(info[0], PION_FFMPEG_KIND_PASSED);
+        CHECK(info[1] > last_us);
+        last_us = info[1];
+    }
+    EQ(n, rc);
+    n = pion_ffmpeg_reader_passed(r, &out, info);
+    EQ(n > 0, some->n > 0);
+    if (n > 0) {
+        uint8_t *last = malloc((size_t)n);
+        CHECK(last != NULL);
+        EQ(pion_ffmpeg_reader_picture(r, out, last, n), 0);
+        EQ(info[1], some->f[some->n - 1].pts);
+        EQ(sum_of(last, (int)n), some->f[some->n - 1].sum);
+        free(last);
+    }
+}
+
+// Whole films, and ones that break off, even within a keyframe, where none begins that could be decoded.
 static void test_broken_steps(void) {
     char path[512], broken[512];
     static took_t whole, some;
@@ -212,6 +236,7 @@ static void test_broken_steps(void) {
         uint8_t *data = slurp(path, &len);
         int64_t r = reader(path, 1, 0);
         EQ(cut_read(r, &whole), 0);
+        cut_steps(r, 0, &whole);
         EQ(pion_ffmpeg_reader_close(r), 0);
         for (int i = 0; i < 60; i++) {
             if (!takes(PLAIN, (int)k * 60 + i, 7)) {
@@ -222,23 +247,8 @@ static void test_broken_steps(void) {
             if (r <= 0) {
                 continue; // `test_broken_off` says which, and why
             }
-            int64_t rc = cut_read(r, &some), n = 0, info[15];
-            uint8_t *out = NULL;
-            EQ(pion_ffmpeg_reader_seek(r, 9000000), 0);
-            while ((n = pion_ffmpeg_reader_next_step(r, &out, info)) > 0) {
-                EQ(info[0], PION_FFMPEG_KIND_PASSED);
-            }
-            EQ(n, rc);
-            n = pion_ffmpeg_reader_passed(r, &out, info);
-            EQ(n > 0, some.n > 0);
-            if (n > 0) {
-                uint8_t *last = malloc((size_t)n);
-                CHECK(last != NULL);
-                EQ(pion_ffmpeg_reader_picture(r, out, last, n), 0);
-                EQ(info[1], some.f[some.n - 1].pts);
-                EQ(sum_of(last, (int)n), some.f[some.n - 1].sum);
-                free(last);
-            }
+            int64_t rc = cut_read(r, &some);
+            cut_steps(r, rc, &some);
             EQ(pion_ffmpeg_reader_close(r), 0);
         }
         free(data);

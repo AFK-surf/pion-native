@@ -522,7 +522,6 @@ static int32_t fiber_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_
 static void fiber_turn(void);
 static void door_open(void), door_shut(void);
 static void fiber_turn_amid(void);
-static int in_crowd(void);
 static const char *waits_lack(void);
 static int32_t turn_wait(slot *s, task *t, int64_t deadline);
 static void turn_over(slot *s);
@@ -3791,10 +3790,11 @@ static AWAY int32_t sleeps(int64_t h, int64_t ms);
 int32_t pion_aio_sleep(int64_t h, int64_t ms) {
   CALL(WAITS);
 #ifdef FIBERS
-  /* First the others that were started begin too: all of them then sleep until about the same time, and the thread wakes up for
-   * them once. One of a crowd that has long begun sleeps at once, since each turn is one more in line. */
+  /* It sleeps from now on: a turn for the others first would come on top of its time, and that takes as long as all who stand in
+   * line do. Only a task that has not waited yet lets them go first. So those that were started with it begin too, all of them sleep
+   * until about the same time, and the thread wakes up for them once. */
   if (t_sched && ms <= 0) fiber_turn();
-  else if (t_sched && !in_crowd()) fiber_turn_amid();
+  else if (t_sched && t_sched->cur->of && !t_sched->cur->waited) fiber_turn_amid();
 #endif
   return sleeps(h, ms);
 }

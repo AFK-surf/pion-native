@@ -13,10 +13,11 @@ import "udp"
 ///| A transfer that brings nothing new for this long has stalled. The pauses that belong to it (the
 ///| handshake, a page being merged and flushed to the disk) take a fraction of that on a busy machine.
 let stall_budget_ms : Int64 = 2500L
-///| Every transfer goes well above this: about 4 MB/s where `sleep_ms(5)` sleeps 5 ms, and 1.3 MB/s where the
-///| system stretches it to 30 to 45 ms, as macOS does to a process in the background. The defects this is
-///| here for (a window that never opened, a few datagrams taken per poll) stayed below 0.6 MB/s.
-let min_kb_per_s : Int64 = 800L
+///| Loopback throughput regression gate (4 MB/s). Measured medians reach ~59 MB/s on idle hosts
+///| and stay above 11.5 MB/s under moderate-to-heavy load; 4000 KB/s leaves headroom for
+///| Windows/Linux/macOS CI runner jitter while catching regressions such as an unopened window
+///| or single-datagram polling stalls.
+let min_kb_per_s : Int64 = 4000L
 ///| The window a peer grants to one stream. A congestion window beyond it is no estimate of anything.
 let max_cwnd_bytes : Int64 = 4194304L
 ///| What has to arrive to count as progress: more than keep-alives, probes and acknowledgements bring

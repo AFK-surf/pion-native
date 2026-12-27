@@ -2444,3 +2444,339 @@ fn with_locked_move(w : World, persistent : Bool) -> Unit {
     stop.store(1)
   })
 }
+
+fn hex_byte2(v : Int) -> String {
+  let digits = "0123456789abcdef"
+  let hi = (v >> 4) & 15
+  let lo = v & 15
+  digits.slice(hi, hi + 1) + digits.slice(lo, lo + 1)
+}
+
+fn pad4(v : Int) -> String {
+  let s = v.to_string()
+  if s.length() == 1 {
+    "000" + s
+  } else if s.length() == 2 {
+    "00" + s
+  } else if s.length() == 3 {
+    "0" + s
+  } else {
+    s
+  }
+}
+
+struct MockDavTreeState {
+  objects : Map[String, Int]
+  mut propfind_count : Int
+}
+
+fn mock_dav_dir_listing_xml(dir : String, objects : Map[String, Int]) -> String {
+  let sb = StringBuilder::with_capacity(1024)
+  sb.write_string("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">")
+  let dir_href = if dir.length() == 0 { "/dav/" } else { "/dav/" + dir + "/" }
+  sb.write_string("<D:response><D:href>")
+  sb.write_string(dir_href)
+  sb.write_string("</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
+  let prefix = if dir.length() == 0 { "" } else { dir + "/" }
+  let child_dirs : Map[String, Bool] = Map::new()
+  for k in objects.keys() {
+    if !k.starts_with(prefix) { continue }
+    let rest = k.slice(prefix.length(), k.length())
+    let slash = rest.index_of("/")
+    if slash >= 0 {
+      let sub = rest.slice(0, slash)
+      let sub_path = if dir.length() == 0 { sub } else { dir + "/" + sub }
+      if child_dirs.get(sub_path).is_none() {
+        child_dirs.set(sub_path, true)
+        sb.write_string("<D:response><D:href>/dav/")
+        sb.write_string(sub_path)
+        sb.write_string("/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
+      }
+    } else {
+      let len = match objects.get(k) { Some(n) => n; None => 0 }
+      sb.write_string("<D:response><D:href>/dav/")
+      sb.write_string(k)
+      sb.write_string("</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>")
+      sb.write_string(len.to_string())
+      sb.write_string("</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
+    }
+  }
+  sb.write_string("</D:multistatus>")
+  sb.to_string()
+}
+
+fn collect_all_webdav_pages(
+  store : WebDavBlindStore,
+  prefix : String,
+  limit : Int,
+) -> (Array[String], Int) {
+  let out : Array[String] = []
+  let mut cursor : Option[String] = None
+  let mut pages = 0
+  while true {
+    let page = match store.list(prefix, cursor, limit) {
+      Ok(p) => p
+      Err(e) => panic("list failed: " + e.to_string())
+    }
+    pages = pages + 1
+    for name in page.names {
+      out.push(name)
+    }
+    match page.next {
+      Some(c) => {
+        if cursor is Some(prev) {
+          expect(c > prev, "cursor must advance strictly")
+        }
+        cursor = Some(c)
+      }
+      None => break
+    }
+  }
+  (out, pages)
+}
+
+test "WebDavBlindStore list cursor cache eliminates pagination PROPFIND amplification and invalidates safely" (
+  w : World,
+) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen mock webdav tree")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+  let state_mu : Mutex[MockDavTreeState] = Mutex::new(
+    MockDavTreeState::{ objects: Map::new(), propfind_count: 0 },
+  )
+
+  // Seed 1,051 flat keys under flat/ and 1,051 sharded keys across 256 dirs under v4/p/<2-hex>/.
+  let expected_flat : Array[String] = []
+  let expected_sharded : Array[String] = []
+  state_mu.with_lock(fn(st : MockDavTreeState) -> Unit {
+    for i in 0..<1051 {
+      let fk = "flat/k" + pad4(i)
+      st.objects.set(fk, 16)
+      expected_flat.push(fk)
+      let shard = hex_byte2(i & 255)
+      let sk = "v4/p/" + shard + "/pack" + pad4(i)
+      st.objects.set(sk, 32)
+      expected_sharded.push(sk)
+    }
+    st.objects.set("v4/m/00/meta0001", 8)
+    st.objects.set("v4/m/00/meta0002", 8)
+  })
+  expected_flat.sort()
+  expected_sharded.sort()
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while stop_flag.load() == 0 {
+        let cfd = tcp_accept_nb(w, lfd)
+        if cfd < 0 {
+          sleep_ms(w, 1)
+          continue
+        }
+        let _ = spawn(s, fn() -> Unit {
+          let _ = tcp_set_nonblock(w, cfd, false)
+          let conn = http::new_conn(cfd)
+          while stop_flag.load() == 0 {
+            let req = match http::conn_read_request(w, conn) {
+              Ok(Some(r)) => r
+              _ => break
+            }
+            let rel = trim_trailing_slash(dav_rel_from_path(req.path))
+            let mut dest_hdr = ""
+            let mut depth_hdr = "1"
+            for hk in req.headers.keys() {
+              let kl = ascii_lower_str(hk)
+              let hv = match req.headers.get(hk) { Some(v) => v; None => "" }
+              if kl == "destination" { dest_hdr = hv }
+              if kl == "depth" { depth_hdr = hv }
+            }
+            if req.method == "MKCOL" {
+              let _ = tcp_write(w, cfd, "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if req.method == "PUT" {
+              let len = req.body.length()
+              state_mu.with_lock(fn(st : MockDavTreeState) -> Unit {
+                st.objects.set(rel, len)
+              })
+              let _ = tcp_write(w, cfd, "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if req.method == "MOVE" {
+              let dest_rel = trim_trailing_slash(dav_dest_rel(dest_hdr))
+              state_mu.with_lock(fn(st : MockDavTreeState) -> Unit {
+                let len = match st.objects.get(rel) { Some(n) => n; None => 0 }
+                st.objects.remove(rel)
+                st.objects.set(dest_rel, len)
+              })
+              let _ = tcp_write(w, cfd, "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if req.method == "DELETE" {
+              state_mu.with_lock(fn(st : MockDavTreeState) -> Unit { st.objects.remove(rel) })
+              let _ = tcp_write(w, cfd, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if req.method == "PROPFIND" {
+              let xml = state_mu.with_lock(fn(st : MockDavTreeState) -> Option[String] {
+                st.propfind_count = st.propfind_count + 1
+                if depth_hdr == "0" {
+                  match st.objects.get(rel) {
+                    Some(len) => Some(dav_propfind_xml("/dav/" + rel, len))
+                    None => None
+                  }
+                } else {
+                  Some(mock_dav_dir_listing_xml(rel, st.objects))
+                }
+              })
+              match xml {
+                Some(body) => {
+                  let resp = "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: " +
+                  body.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n" + body
+                  let _ = tcp_write(w, cfd, resp)
+                }
+                None => {
+                  let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                }
+              }
+            } else {
+              let _ = tcp_write(w, cfd, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+              break
+            }
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let endpoint = "http://127.0.0.1:" + port.to_string() + "/dav"
+    let cfg = seep_webdav::WebDavConfig::new(endpoint, seep_webdav::WebDavAuth::NoAuth)
+    .with_policy(seep_webdav::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+    let dav = match WebDavBlindStore::new(w, cfg, seep_runtime::HttpHopPolicy::local_http()) {
+      Ok(d) => d
+      Err(e) => panic("dav: " + e.to_string())
+    }
+    let reset_pf = fn() -> Unit {
+      state_mu.with_lock(fn(st : MockDavTreeState) -> Unit { st.propfind_count = 0 })
+    }
+    let get_pf = fn() -> Int {
+      state_mu.with_lock(fn(st : MockDavTreeState) -> Int { st.propfind_count })
+    }
+
+    // 1. Flat 1,051 keys across 5 pages (limit=256): exactly 1 PROPFIND total.
+    reset_pf()
+    let (flat_got, flat_pages) = collect_all_webdav_pages(dav, "flat/", 256)
+    expect(flat_pages == 5, "flat 1051 keys with limit=256 must take 5 pages")
+    expect(get_pf() == 1, "flat 5-page listing must issue exactly 1 PROPFIND, got " + get_pf().to_string())
+    expect(flat_got == expected_flat, "flat keys must match expected byte-for-byte")
+
+    // 2. Sharded 1,051 keys across 256 subdirs (v4/p/<2-hex>/) in 5 pages: 1 + 256 = 257 PROPFINDs.
+    reset_pf()
+    let (sharded_got, sharded_pages) = collect_all_webdav_pages(dav, "v4/p/", 256)
+    expect(sharded_pages == 5, "sharded 1051 keys with limit=256 must take 5 pages")
+    expect(get_pf() == 257, "sharded 5-page listing must issue 257 PROPFINDs, got " + get_pf().to_string())
+    expect(sharded_got == expected_sharded, "sharded keys must match expected byte-for-byte")
+
+    // 3. cursor == None forces a fresh PROPFIND and sees externally written keys.
+    reset_pf()
+    let p1 = match dav.list("flat/", None, 256) {
+      Ok(p) => p
+      Err(e) => panic("p1: " + e.to_string())
+    }
+    expect(p1.next.is_some(), "p1 has next cursor")
+    expect(get_pf() == 1, "first page issues 1 PROPFIND")
+    state_mu.with_lock(fn(st : MockDavTreeState) -> Unit {
+      st.objects.set("flat/k0000_new", 12)
+    })
+    let fresh = match dav.list("flat/", None, 256) {
+      Ok(p) => p
+      Err(e) => panic("fresh: " + e.to_string())
+    }
+    expect(get_pf() == 2, "cursor==None must refresh via PROPFIND")
+    let mut saw_new = false
+    for name in fresh.names {
+      if name == "flat/k0000_new" { saw_new = true }
+    }
+    expect(saw_new, "cursor==None must observe newly written key")
+    state_mu.with_lock(fn(st : MockDavTreeState) -> Unit {
+      st.objects.remove("flat/k0000_new")
+    })
+
+    // 4. create and delete invalidate the cached cursor snapshot so stale keys are not returned.
+    reset_pf()
+    let c1 = match dav.list("flat/", None, 256) {
+      Ok(p) => p
+      Err(e) => panic("c1: " + e.to_string())
+    }
+    expect(get_pf() == 1, "initial page before create")
+    let cur1 = match c1.next { Some(c) => c; None => panic("expected cursor") }
+    expect(dav.create("flat/k0260_added", "data".to_bytes()) is Ok(seep::BlindCreate::Created), "create key")
+    let pf_after_create = get_pf()
+    let c2 = match dav.list("flat/", Some(cur1), 256) {
+      Ok(p) => p
+      Err(e) => panic("c2: " + e.to_string())
+    }
+    expect(get_pf() == pf_after_create + 1, "create must invalidate list cache")
+    let mut saw_added = false
+    for name in c2.names {
+      if name == "flat/k0260_added" { saw_added = true }
+    }
+    expect(saw_added, "listing after create must see added key")
+
+    let cur2 = match c2.next { Some(c) => c; None => panic("expected cur2") }
+    expect(dav.delete("flat/k0520").is_ok(), "delete key")
+    let pf_after_delete = get_pf()
+    let c3 = match dav.list("flat/", Some(cur2), 256) {
+      Ok(p) => p
+      Err(e) => panic("c3: " + e.to_string())
+    }
+    expect(get_pf() == pf_after_delete + 1, "delete must invalidate list cache")
+    let mut saw_deleted = false
+    for name in c3.names {
+      if name == "flat/k0520" { saw_deleted = true }
+    }
+    expect(!saw_deleted, "listing after delete must not return deleted key")
+
+    let cur3 = match c3.next { Some(c) => c; None => panic("expected cur3") }
+    expect(
+      dav.put_stream("flat/k0780_streamed", 4L, one_chunk("strm".to_bytes())) is Ok(seep::BlindCreate::Created),
+      "put_stream key",
+    )
+    let pf_after_stream = get_pf()
+    let c4 = match dav.list("flat/", Some(cur3), 256) {
+      Ok(p) => p
+      Err(e) => panic("c4: " + e.to_string())
+    }
+    expect(get_pf() == pf_after_stream + 1, "put_stream must invalidate list cache")
+    let mut saw_streamed = false
+    for name in c4.names {
+      if name == "flat/k0780_streamed" { saw_streamed = true }
+    }
+    expect(saw_streamed, "listing after put_stream must see streamed key")
+
+    // 5. Mismatched cursor and changed prefix invalidate cache and safely fall back.
+    reset_pf()
+    let m1 = match dav.list("flat/", None, 256) {
+      Ok(p) => p
+      Err(e) => panic("m1: " + e.to_string())
+    }
+    expect(m1.next.is_some(), "m1 has next")
+    expect(get_pf() == 1, "m1 issued 1 PROPFIND")
+    let bad_cur = match dav.list("flat/", Some("flat/k0900"), 256) {
+      Ok(p) => p
+      Err(e) => panic("bad_cur: " + e.to_string())
+    }
+    expect(get_pf() == 2, "mismatched cursor must fall back to PROPFIND")
+    expect(bad_cur.names.length() > 0 && bad_cur.names[0] > "flat/k0900", "mismatched cursor slices accurately")
+
+    let m2 = match dav.list("flat/", None, 256) {
+      Ok(p) => p
+      Err(e) => panic("m2: " + e.to_string())
+    }
+    let m2_cur = match m2.next { Some(c) => c; None => panic("m2_cur") }
+    let pf_before_prefix_change = get_pf()
+    let other_prefix = match dav.list("v4/m/", Some(m2_cur), 10) {
+      Ok(p) => p
+      Err(e) => panic("other_prefix: " + e.to_string())
+    }
+    expect(get_pf() > pf_before_prefix_change, "changed prefix must fall back to PROPFIND")
+    expect(other_prefix.names.length() == 2 && other_prefix.next.is_none(), "changed prefix returns v4/m/ keys")
+
+    dav.close()
+    stop_flag.store(1)
+  })
+}

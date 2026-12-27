@@ -104,6 +104,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/seep-tmp"
           test_temp=$(cygpath -w "$RUNNER_TEMP/seep-tmp")
           echo "Seep test TEMP and TMP: $test_temp"
+          # Same as test_rest in scripts/ci-tests.sh, including in the isolated processes.
+          export PION_HASH_SEED="${PION_HASH_SEED:-$GITHUB_RUN_ID}"
+          echo "PION_HASH_SEED=$PION_HASH_SEED"
           TEMP="$test_temp" TMP="$test_temp" pionc test --no-test-cache --isolate --run-jobs 4 --events "$events" \
             --package seep_p2p --package seep_blind_host --package seep_runtime \
             --package seep_node --package seep_fs_host .

@@ -2445,7 +2445,8 @@ static VOID WINAPI addr_change_cb(PVOID ctx, PMIB_UNICASTIPADDRESS_ROW row, MIB_
 }
 #endif
 
-static int32_t mon_create(nw_mon **out) {
+static int32_t mon_create(nw_mon **out, int wake_only) {
+    (void)wake_only;
     nw_mon *m = (nw_mon *)calloc(1, sizeof(nw_mon));
     if (m == NULL) {
         return PION_NETWATCH_E_NOMEM;
@@ -2472,22 +2473,29 @@ static int32_t mon_create(nw_mon **out) {
     m->wake_r = -1;
     m->wake_w = -1;
 #if defined(PION_NW_LINUX)
-    m->sock = nl_socket(1);
-    if (m->sock < 0) {
-        int32_t rc = errno_status();
-        mon_destroy(m);
-        return rc;
+#if !defined(__ANDROID__)
+    if (!wake_only) {
+        m->sock = nl_socket(1);
+        if (m->sock >= 0) {
+            struct sockaddr_nl sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.nl_family = AF_NETLINK;
+            sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE |
+                           RTMGRP_IPV6_ROUTE | RTMGRP_IPV4_RULE | (1u << (RTNLGRP_IPV6_RULE - 1));
+            if (bind(m->sock, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+                int saved_errno = errno;
+                close(m->sock);
+                m->sock = -1;
+                errno = saved_errno;
+            }
+        }
+        if (m->sock < 0 && errno != EACCES && errno != EPERM) {
+            int32_t rc = errno_status();
+            mon_destroy(m);
+            return rc;
+        }
     }
-    struct sockaddr_nl sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.nl_family = AF_NETLINK;
-    sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE |
-                   RTMGRP_IPV4_RULE | (1u << (RTNLGRP_IPV6_RULE - 1));
-    if (bind(m->sock, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-        int32_t rc = errno_status();
-        mon_destroy(m);
-        return rc;
-    }
+#endif
     m->wake_r = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (m->wake_r < 0) {
         int32_t rc = errno_status();
@@ -2524,9 +2532,9 @@ static int32_t mon_create(nw_mon **out) {
     return 0;
 }
 
-int64_t pion_netwatch_monitor_open(void) {
+static int64_t monitor_open(int wake_only) {
     nw_mon *m = NULL;
-    int32_t rc = mon_create(&m);
+    int32_t rc = mon_create(&m, wake_only);
     if (rc != 0) {
         return rc;
     }
@@ -2552,6 +2560,16 @@ int64_t pion_netwatch_monitor_open(void) {
     }
     return handle;
 }
+
+int64_t pion_netwatch_monitor_open(void) {
+    return monitor_open(0);
+}
+
+#if defined(PION_NETWATCH_TESTING) && defined(PION_NW_LINUX)
+int64_t pion_netwatch_test_monitor_open_wake_only(void) {
+    return monitor_open(1);
+}
+#endif
 
 int32_t pion_netwatch_monitor_close(int64_t mon) {
     uint32_t idx = 0;
@@ -2717,7 +2735,8 @@ int32_t pion_netwatch_monitor_poll(int64_t mon, int32_t timeout_ms) {
         pfd[1].fd = m->sock;
         pfd[1].events = POLLIN;
         pfd[1].revents = 0;
-        int rc = poll(pfd, 2, wait_ms);
+        nfds_t nfds = m->sock >= 0 ? 2 : 1;
+        int rc = poll(pfd, nfds, wait_ms);
         // A close that started while we slept wins over whatever poll reported.
         if (slot_closing(s)) {
             result = PION_NETWATCH_E_BAD_HANDLE;
@@ -2730,13 +2749,14 @@ int32_t pion_netwatch_monitor_poll(int64_t mon, int32_t timeout_ms) {
             result = errno_status();
             break;
         }
-        if ((pfd[0].revents | pfd[1].revents) & POLLNVAL) {
+        short socket_events = nfds == 2 ? pfd[1].revents : 0;
+        if ((pfd[0].revents | socket_events) & POLLNVAL) {
             result = PION_NETWATCH_E_BAD_HANDLE;
             break;
         }
         int32_t changed = 0;
         int32_t err = 0;
-        if (pfd[0].revents != 0 || pfd[1].revents != 0) {
+        if (pfd[0].revents != 0 || socket_events != 0) {
             nw_lock(&m->conn_lock);
             if (pfd[0].revents != 0) {
                 drain_wake(m);
@@ -2751,7 +2771,7 @@ int32_t pion_netwatch_monitor_poll(int64_t mon, int32_t timeout_ms) {
                     changed = 1;
                 }
             }
-            if (pfd[1].revents != 0) {
+            if (socket_events != 0) {
                 int32_t d = drain_socket(m);
                 if (d > 0) {
                     changed = 1;

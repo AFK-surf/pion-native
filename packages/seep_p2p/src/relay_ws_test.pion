@@ -1,3 +1,5 @@
+import "netwatch"
+import "udp"
 import "net"
 import "quic"
 import "seep_quic"
@@ -72,18 +74,22 @@ fn test_relay_disconnect(w : World, code : Option[Int]) -> Unit {
     tcp_close(w, fd)
   }
 
-  let mut events : Array[String] = []
-  let deadline = now_ms() + 1000L
-  while events.length() == 0 && now_ms() < deadline {
-    for ev in driver.poll(w, now_ms() * 1000L) {
+  let events : Array[String] = []
+  guard udp::UdpPoller::new() is Ok(poller) else { panic("relay poller") }
+  expect(driver.register_poller(poller, 0, udp::EVENT_READ).is_ok(), "register UDP")
+  let deadline = netwatch::monotonic_ns() / 1000L + 500000L
+  while events.length() == 0 && netwatch::monotonic_ns() / 1000L < deadline {
+    let due = driver.next_timeout_us().unwrap_or(deadline).min(deadline)
+    expect(poller.wait_us((due - netwatch::monotonic_ns() / 1000L).max(0L)).is_ok(), "relay deadline wait")
+    for ev in driver.poll(w, netwatch::monotonic_ns() / 1000L) {
       match ev {
         NetEvent::RelayDisconnected(u) => events.push("disconnected " + u)
         NetEvent::RelayReplaced(u) => events.push("replaced " + u)
         _ => ()
       }
     }
-    if events.length() == 0 { sleep_ms(w, 2) }
   }
+  poller.close()
   let replaced = code == Some(4009)
   let offset = if replaced { 60000000L } else { 0L }
   guard driver.relays.get(url) is Some(conn) else { panic("configured relay") }
@@ -91,14 +97,14 @@ fn test_relay_disconnect(w : World, code : Option[Int]) -> Unit {
   expect(events[0] == "disconnected " + url, "legacy disconnect event")
   if replaced {
     expect(events[1] == "replaced " + url, "replacement follows disconnect")
-    expect(conn.next_timeout_us().is_none() && driver.next_timeout_us().is_none(), "no retry timer")
+    expect(conn.next_timeout_us(false).is_none() && driver.next_timeout_us().is_none(), "no retry timer")
     let later = now_ms() * 1000L + offset
     expect(driver.apply(w, later, NetCommand::TriggerNetworkChange).is_ok(), "network change")
     let _ = driver.poll(w, later)
-    expect(conn.dial.is_none() && conn.next_timeout_us().is_none(), "no dial after one minute or network change")
+    expect(conn.dial.is_none() && conn.next_timeout_us(false).is_none(), "no dial after one minute or network change")
     expect(driver.apply(w, later, NetCommand::SetRelays([url])).is_ok(), "explicit rearm")
   } else {
-    expect(conn.next_timeout_us().is_some(), "normal disconnect schedules backoff")
+    expect(conn.next_timeout_us(false).is_some(), "normal disconnect schedules backoff")
   }
   if code.is_some() { tcp_close(w, fd) }
   let next_fd = test_relay_admit(w, driver, listener, url, offset)

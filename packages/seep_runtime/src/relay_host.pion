@@ -1063,8 +1063,18 @@ pub fn serve_relay_loop_with_tls(
       return
     }
   }
-  let _ = net::poller_attach_waker(w, poller, waker)
-  let _ = net::poller_add(w, poller, listen_fd, net::EV_READ)
+  if !net::poller_attach_waker(w, poller, waker) {
+    tcp_close(w, listen_fd)
+    net::waker_close_unattached(w, waker)
+    net::poller_close(w, poller)
+    return
+  }
+  if !net::poller_add(w, poller, listen_fd, net::EV_READ) {
+    tcp_close(w, listen_fd)
+    net::waker_close(w, poller, waker)
+    net::poller_close(w, poller)
+    return
+  }
   let conns : Map[Int, RelayClientConn] = Map::new()
   let fd_to_id : Map[Int, Int] = Map::new()
   let pkt_to_id : Map[UInt64, Int] = Map::new()

@@ -11,11 +11,15 @@ talks to the kernel directly, with no framework or WMI dependency:
 | IPv6 address flags | `IFA_FLAGS` (`IFA_F_DEPRECATED` / `TEMPORARY` / `TENTATIVE` / `DADFAILED` / `PERMANENT`) | `SIOCGIFAFLAG_IN6` (`IN6_IFF_*`) | `NL_DAD_STATE`, `NL_SUFFIX_ORIGIN`, `IP_ADAPTER_ADDRESS_DNS_ELIGIBLE`, `PreferredLifetime` |
 | Physical NIC classification (0.3) | Linux: `/sys/class/net/<if>/device` (no `/proc`); Android: `None` (unknown) | macOS: `enN` + `IFT_ETHER` (non-loopback/non-P2P); iOS/BSD: `None` (unknown) | `MIB_IF_ROW2.HardwareInterface` (plus separate `ipv4_index` / `ipv6_index`) |
 | Default route (interface, index, gateway) | `RTM_GETROUTE` dumps + `RTM_GETLINK` | `sysctl(CTL_NET, PF_ROUTE, …, NET_RT_DUMP[2])` | `GetIpForwardTable2` |
-| Change monitor | `NETLINK_ROUTE` multicast groups (link, IPv4/IPv6 address, route, rule) + `eventfd` | `PF_ROUTE` socket + self-pipe | `NotifyRouteChange2` + `NotifyUnicastIpAddressChange` + events |
+| Change monitor | Linux: `NETLINK_ROUTE` multicast groups (link, IPv4/IPv6 address, route, rule) + `eventfd`; Android and Linux permission fallback: explicit wakes via `eventfd` | `PF_ROUTE` socket + self-pipe | `NotifyRouteChange2` + `NotifyUnicastIpAddressChange` + events |
 | System DNS servers (0.2) | Linux: `/etc/resolv.conf` `nameserver` lines; Android: `ConnectivityManager` → `LinkProperties.getDnsServers()` (JNI) | macOS / iOS: libresolv `res_ninit` + `res_getservers` (fallback `/etc/resolv.conf`); BSD: `/etc/resolv.conf` | `GetAdaptersAddresses` DNS servers of adapters that are up, by interface metric |
 
 `[link.windows]` links `iphlpapi` and `ws2_32`, `[link.macos]` / `[link.ios]` link `resolv` (0.2);
 Android links nothing (the JNI calls go through the registered `JavaVM`).
+
+On Android, use the host's network change callbacks to call `NetMonitor::wake()`.
+The monitor opens no route socket on Android. Interface snapshots and default route
+queries still use netlink and may return a permission error.
 
 ## API
 

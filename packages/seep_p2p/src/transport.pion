@@ -114,7 +114,9 @@ pub struct NetDriver {
   priv tx_batch : udp::TxBatch
   priv tx_buf : Bytes
   priv tx_pending : Array[udp::Transmit]
-  priv monitor : netwatch::NetMonitor
+  priv mut monitor : Option[netwatch::NetMonitor]
+  priv mut last_now_us : Int64
+  priv loopback_bind : Bool
   priv secret : seep_quic::SecretKey
   priv relay_trust : RelayTrustMode
   priv relays : Map[String, RelayWsConn]
@@ -140,13 +142,6 @@ pub fn NetDriver::bind(
     Err(_) => return Err(NetError::Bind("failed to bind UDP socket"))
   }
   let _ = socket.set_apple_fast_path(true)
-  let monitor = match netwatch::NetMonitor::open() {
-    Ok(m) => m
-    Err(_) => {
-      let _ = socket.close()
-      return Err(NetError::Bind("failed to open network monitor"))
-    }
-  }
   // UDP sets Dont Fragment at bind time. Probe only when the socket could set it.
   let endpoint_config = if socket.may_fragment() is Ok(false) {
     config.endpoint
@@ -156,7 +151,6 @@ pub fn NetDriver::bind(
   let endpoint = match seep_quic::Endpoint::new(endpoint_config, entropy) {
     Ok(ep) => ep
     Err(e) => {
-      let _ = monitor.close()
       let _ = socket.close()
       return Err(NetError::Endpoint(e))
     }
@@ -165,7 +159,6 @@ pub fn NetDriver::bind(
     match LanDriver::open(config.lan_config, entropy.random_bytes(32), config.lan_port) {
       Ok(l) => Some(l)
       Err(msg) => {
-        let _ = monitor.close()
         let _ = socket.close()
         return Err(NetError::Bind(msg))
       }
@@ -186,7 +179,6 @@ pub fn NetDriver::bind(
       Some(rc) => relays.set(u, rc)
       None => {
         if lan is Some(l) { l.close() }
-        let _ = monitor.close()
         let _ = socket.close()
         return Err(NetError::InvalidRelayUrl(u))
       }
@@ -205,7 +197,15 @@ pub fn NetDriver::bind(
     tx_batch: udp::TxBatch::new(),
     tx_buf: Bytes::new(tx_buffer_bytes),
     tx_pending: [],
-    monitor,
+    monitor: match netwatch::NetMonitor::open() {
+      Ok(m) => Some(m)
+      Err(_) => None
+    },
+    last_now_us: now_us,
+    loopback_bind: match bind_addr.ip {
+      udp::IpAddr::V4(ip) => ip >> 24 == 127L
+      udp::IpAddr::V6(hi, lo) => hi == 0L && lo == 1L
+    },
     secret: config.endpoint.secret,
     relay_trust: config.relay_trust,
     relays,
@@ -217,7 +217,10 @@ pub fn NetDriver::bind(
     udp_blocked: false,
     closed: false,
   }
-  driver.refresh_local_addrs(now_us)?
+  if driver.refresh_local_addrs(now_us) is Err(e) {
+    driver.close(w, now_us)
+    return Err(e)
+  }
   let _ = driver.flush_outputs(w, now_us, [])
   Ok(driver)
 }
@@ -409,8 +412,10 @@ pub fn NetDriver::poll(self : NetDriver, w : World, now_us : Int64) -> Array[Net
   let events : Array[NetEvent] = []
   if self.closed { return events }
 
+  self.last_now_us = now_us
+
   // 1. Check OS network changes.
-  if self.monitor.poll_change(0) is Ok(true) {
+  if self.monitor is Some(m) && m.poll_change(0) is Ok(true) {
     self.handle_network_change(now_us)
     events.push(NetEvent::NetworkChanged)
   }
@@ -490,6 +495,7 @@ pub fn NetDriver::poll(self : NetDriver, w : World, now_us : Int64) -> Array[Net
 pub fn NetDriver::flush_tx(self : NetDriver, w : World, now_us : Int64) -> Array[NetEvent] {
   let events : Array[NetEvent] = []
   if !self.closed {
+    self.last_now_us = now_us
     self.endpoint.flush(now_us)
     self.flush_outputs(w, now_us, events)
   }
@@ -524,13 +530,20 @@ pub fn NetDriver::next_timeout_us(self : NetDriver) -> Option[Int64] {
       (Some(a), Some(b)) => Some(if b < a { b } else { a })
     }
   }
+  let relay_busy = self.relays.length() > 0 && self.has_relay_only_conn()
+  let mut active_relay = false
   for url in self.relays.keys() {
-    if self.relays.get(url) is Some(rc) {
-      earliest = take_min(earliest, rc.next_timeout_us())
+    if self.relays.get(url) is Some(rc) && rc.next_timeout_us(relay_busy) is Some(due) {
+      earliest = take_min(earliest, Some(due))
+      active_relay = true
     }
   }
   if self.lan is Some(l) {
     earliest = take_min(earliest, l.next_timeout_us())
+    earliest = take_min(earliest, Some(self.last_now_us + 200000L))
+  }
+  if self.monitor is Some(_) && (active_relay || self.lan is Some(_) || (!self.loopback_bind && self.conn_paths.length() > 0)) {
+    earliest = take_min(earliest, Some(self.last_now_us + 500000L))
   }
   earliest
 }
@@ -554,7 +567,10 @@ pub fn NetDriver::close(self : NetDriver, w : World, now_us : Int64) -> Unit {
     l.close()
     self.lan = None
   }
-  let _ = self.monitor.close()
+  if self.monitor is Some(m) {
+    self.monitor = None
+    let _ = m.close()
+  }
   let _ = self.socket.close()
 }
 

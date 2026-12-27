@@ -93,13 +93,14 @@ fn test_direct_tcp_pairing(w : World) -> Unit {
           Err(e) => Err(seep_runtime::RuntimeError::Seep(e))
         }
       }
-      let res = seep_runtime::run_pairing_responder(
-        w, cfd, dom, ida, ra, inv,
+      let res = seep_runtime::run_pairing_responder_transport(
+        w, seep_runtime::PairingTransport::DirectTcp(cfd), dom, ida, ra, inv,
         fn(sas : String) -> Bool {
           let _ = sas_a_ch.send(sas)
           true
         },
         commit,
+        seep_runtime::PairingOptions::default(),
       )
       tcp_close(w, cfd)
       tcp_close(w, pair_lfd)
@@ -110,12 +111,13 @@ fn test_direct_tcp_pairing(w : World) -> Unit {
       let idb = match seep::DeviceIdentity::decode_secret(dom, id_b_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idb") }
       let inv = match seep::NearbyTicket::new(invite_imm.to_bytes()) { Ok(v) => seep::PairingInvite::Nearby(v); Err(_) => panic("inv b") }
       let cfd = match dial::tcp_connect_timeout(w, "127.0.0.1", pair_port, 5000) { Ok(f) => f; Err(_) => panic("pair connect") }
-      let res = seep_runtime::run_pairing_initiator(
-        w, cfd, dom, idb, inv,
+      let res = seep_runtime::run_pairing_initiator_transport(
+        w, seep_runtime::PairingTransport::DirectTcp(cfd), dom, idb, inv,
         fn(sas : String) -> Bool {
           let _ = sas_b_ch.send(sas)
           true
         },
+        seep_runtime::PairingOptions::default(),
       )
       tcp_close(w, cfd)
       match res {

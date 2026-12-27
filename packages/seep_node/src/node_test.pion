@@ -722,6 +722,94 @@ let test_wss_leaf_der_hex : String = "3082013f3081f2a003020102020102300506032b65
 
 let test_wss_leaf_seed_hex : String = "38dbfa0c8d5f4aaf7f78392f19fc2a33dfbe0d6ef449d3323e375efd5d650bc3"
 
+fn poll_relay_nodes_until(
+  w : World, poller : udp::UdpPoller, nodes : Array[SeepNode], end : Int64, done : () -> Bool,
+) -> Bool {
+  while now_us() < end {
+    let t = now_us()
+    for node in nodes { ok(node.poll(w, t)) }
+    if done() { return now_us() < end }
+    let mut due = end
+    for node in nodes { due = due.min(node.next_timeout_us().unwrap_or(end)) }
+    let _ = udp_ok(poller.wait_us((due - now_us()).max(0L)))
+  }
+  false
+}
+
+fn share_relay_blob(
+  w : World, node : SeepNode, gid : Bytes, id : seep::DeviceIdentity, path : String, data : Bytes,
+) -> dstate_sync::PackedBlobManifest {
+  let manifest = ok(node.put_local_blob(w, gid, data, now_us()))
+  guard manifest.blob_ref() is Ok(ref) else { panic("blob reference") }
+  let delta = make_blob_delta(id.device_card().actor_id(), 1L, path, "content", ref)
+  ok(node.apply_local_delta(w, gid, delta, now_us()))
+  manifest
+}
+
+fn check_event_driven_relay(w : World, url : String, trust : seep_p2p::RelayTrustMode) -> Unit {
+  let domain = test_domain()
+  let id_a = make_identity(domain, 2300)
+  let id_b = make_identity(domain, 2400)
+  let (roster, keys) = make_group(domain, id_a, id_b, 2500)
+  let gid = roster.group_id()
+  let a = bind_node(w, id_a, ok(NodeStore::open_in_memory()), [url], KeepAliveProfile::Desktop, 2301, relay_trust=trust)
+  let b = bind_node(w, id_b, ok(NodeStore::open_in_memory()), [url], KeepAliveProfile::Desktop, 2401, relay_trust=trust)
+  let poller = udp_ok(udp::UdpPoller::new())
+  for node in [a, b] {
+    ok(node.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true)))
+  }
+  ok(a.register_poller(poller, 0, udp::EVENT_READ))
+  ok(b.register_poller(poller, 1, udp::EVENT_READ))
+  ok(a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now_us()))
+  ok(b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now_us()))
+  let data_a = det_bytes(231, 1048576)
+  let data_b = det_bytes(241, 1048576)
+  let blob_a = share_relay_blob(w, a, gid, id_a, "a.bin", data_a)
+  let blob_b = share_relay_blob(w, b, gid, id_b, "b.bin", data_b)
+  let end = now_us() + 3500000L
+  ok(a.add_peer(w, seep_quic::EndpointAddr::new(b.id()).with_relay(url), Some(id_b.device_card().fingerprint()), [gid], now_us()))
+  expect(poll_relay_nodes_until(w, poller, [a, b], end, fn() {
+    ok(a.has_complete_blob(gid, blob_b.digest)) && ok(b.has_complete_blob(gid, blob_a.digest))
+  }), "bidirectional 1 MiB sync exceeded 3.5 s over " + url)
+  expect(a.peer_path(b.id()) is Some(seep_quic::PathKind::Relay(_)), "sync must use the relay")
+  expect(ok(a.read_blob_bytes(gid, blob_b.digest)) == Some(data_b), "blob B matches")
+  expect(ok(b.read_blob_bytes(gid, blob_a.digest)) == Some(data_a), "blob A matches")
+
+  // Let the packet relay become idle before replacing A's identity.
+  let _ = poll_relay_nodes_until(w, poller, [a, b], now_us() + 300000L, fn() { false })
+  let duplicate = bind_node(w, id_a, ok(NodeStore::open_in_memory()), [url], KeepAliveProfile::Desktop, 2302, relay_trust=trust)
+  ok(duplicate.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true)))
+  ok(duplicate.register_poller(poller, 2, udp::EVENT_READ))
+  let nodes = [a, b, duplicate]
+  expect(poll_relay_nodes_until(w, poller, nodes, now_us() + 500000L, fn() {
+    a.take_replaced_relays() == [url]
+  }), "same identity replacement must arrive within 500 ms")
+  expect(!poll_relay_nodes_until(w, poller, nodes, now_us() + 1000000L, fn() {
+    duplicate.take_replaced_relays().length() > 0 || a.take_replaced_relays().length() > 0
+  }), "replaced relay reconnected without an explicit request")
+  ok(a.apply_net(w, now_us(), seep_p2p::NetCommand::SetRelays([url])))
+  expect(poll_relay_nodes_until(w, poller, nodes, now_us() + 500000L, fn() {
+    duplicate.take_replaced_relays() == [url]
+  }), "explicit SetRelays must recover the relay session")
+  poller.close()
+  duplicate.close(w, now_us())
+  a.close(w, now_us())
+  b.close(w, now_us())
+}
+
+test "event-driven relay-only sync and replacement over ws" (w : World) {
+  guard seep_runtime::relay_bind(w, "127.0.0.1", 0) is Ok((lfd, waker, relay)) else { panic("bind WS relay") }
+  let url = "ws://127.0.0.1:" + relay.port.to_string() + "/v1/pkt"
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      guard seep::RelayCore::new(None) is Ok(core) else { panic("RelayCore") }
+      seep_runtime::serve_relay_loop(w, lfd, waker, relay, core)
+    })
+    check_event_driven_relay(w, url, seep_p2p::RelayTrustMode::WebPki)
+    relay.stop(w)
+  })
+}
+
 test "wss packet relay rejects untrusted certificate and syncs with trusted pin" (w : World) {
   let leaf_der = match base64::hex_decode(test_wss_leaf_der_hex) { Ok(b) => b; Err(_) => panic("leaf hex") }
   let leaf_seed = match base64::hex_decode(test_wss_leaf_seed_hex) { Ok(b) => b; Err(_) => panic("seed hex") }
@@ -770,41 +858,8 @@ test "wss packet relay rejects untrusted certificate and syncs with trusted pin"
     expect(!bad_ready, "default WebPKI trust must reject self-signed wss:// relay certificate")
     bad_driver.close(w, now_us())
 
-    // 2. Trusted certificate pin connects and syncs delta over wss://127.0.0.1:<port>/v1/pkt with UDP blocked.
     let trust = seep_p2p::RelayTrustMode::PinnedLeafSha256(leaf_pin, Some("example.com"))
-    let id_a = make_identity(domain, 2300)
-    let id_b = make_identity(domain, 2400)
-    let (roster, keys) = make_group(domain, id_a, id_b, 2500)
-    let gid = roster.group_id()
-
-    let store_a = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
-    let store_b = match NodeStore::open_in_memory() { Ok(st) => st; Err(e) => panic(e.to_string()) }
-    let node_a = bind_node(w, id_a, store_a, [wss_url], KeepAliveProfile::Desktop, 2301, relay_trust=trust)
-    let node_b = bind_node(w, id_b, store_b, [wss_url], KeepAliveProfile::Desktop, 2401, relay_trust=trust)
-
-    expect(node_a.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true)).is_ok(), "block UDP A")
-    expect(node_b.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true)).is_ok(), "block UDP B")
-    expect(node_a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now_us()).is_ok(), "A g")
-    expect(node_b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now_us()).is_ok(), "B g")
-
-    let b_relay_only = seep_quic::EndpointAddr::new(node_b.id()).with_relay(wss_url)
-    expect(node_a.add_peer(w, b_relay_only, Some(id_b.device_card().fingerprint()), [gid], now_us()).is_ok(), "A->B")
-    expect(
-      node_a.apply_local_delta(w, gid, make_text_delta(id_a.device_card().actor_id(), 1L, "wss/1", "v", "verified-tls"), now_us()).is_ok(),
-      "delta over wss",
-    )
-    expect(
-      poll_pair_until(w, node_a, node_b, 10000L, fn() -> Bool {
-        match (node_a.group_projection(gid), node_b.group_projection(gid)) {
-          (Ok(pa), Ok(pb)) => pa == pb && pa.length() > 0
-          _ => false
-        }
-      }),
-      "trusted wss:// packet relay completed handshake and synced delta",
-    )
-
-    node_a.close(w, now_us())
-    node_b.close(w, now_us())
+    check_event_driven_relay(w, wss_url, trust)
     relay.stop(w)
   })
 }

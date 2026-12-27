@@ -64,14 +64,6 @@
 #else
 static int hear_forks(void);
 #endif
-/* A lock that threads share is known to a `fork`, or ends the tests here. */
-#if defined(PION_AIO_TESTING) && !defined(_WIN32)
-static void lock_known(const void *m, const char *name);
-#define pthread_mutex_lock(m) (lock_known(m, #m), pthread_mutex_lock(m))
-#define pthread_mutex_trylock(m) (lock_known(m, #m), pthread_mutex_trylock(m))
-#else
-#define lock_known(m, name) ((void)0)
-#endif
 #ifndef _WIN32
 typedef pthread_mutex_t mu;
 typedef pthread_cond_t cv;
@@ -85,14 +77,22 @@ static void cv_destroy(cv *c) { pthread_cond_destroy(c); }
 static void cv_wait(cv *c, mu *m) { pthread_cond_wait(c, m); }
 static void cv_all(cv *c) { pthread_cond_broadcast(c); }
 static void cv_one(cv *c) { pthread_cond_signal(c); }
-#ifdef PION_AIO_TESTING
-#define mu_lock(m) (lock_known(m, #m), mu_lock(m))
-#endif
 static int64_t now_ns(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
+#endif
+/* A lock that threads share is known to a `fork`, and taken in the same order as there, or the tests end here. */
+#if defined(PION_AIO_TESTING) && !defined(_WIN32)
+static void lock_known(const void *m, const char *name), lock_in_order(const void *m, const char *name), lock_left(const void *m);
+#define mu_lock(m) (lock_in_order(m, #m), mu_lock(m))
+#define mu_unlock(m) (lock_left(m), mu_unlock(m))
+#define pthread_mutex_lock(m) (lock_in_order(m, #m), pthread_mutex_lock(m))
+#define pthread_mutex_trylock(m) (lock_known(m, #m), pthread_mutex_trylock(m)) /* it waits for nobody */
+#define pthread_mutex_unlock(m) (lock_left(m), pthread_mutex_unlock(m))
+#else
+#define lock_known(m, name) ((void)0)
 #endif
 #ifdef PION_AIO_TESTING
 /* So often this thread slept in what may end late on macOS, see `poll_until`. */

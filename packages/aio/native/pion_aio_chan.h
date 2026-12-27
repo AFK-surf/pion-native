@@ -345,6 +345,7 @@ static __attribute__((noinline)) void ring_now(bell *b) { /* with the lock only 
     if (atomic_load(&g_post_gap)) pause_us(atomic_load(&g_post_gap));
 #endif
     sched_poke(b->s);
+    gap(15);
     atomic_fetch_sub(&b->s->posting, 1);
   }
   if (b->thread) {

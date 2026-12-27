@@ -8,7 +8,8 @@
  * rest (`hands_forked`), tasks that wait (`waits_forked`), and what those sleep in (`rings_forked`, `beds_forked`).
  *
  * `g_shared` is the only place where these locks stand, and where their order does: one that is taken while somebody has another
- * comes behind that. A new one has to go in there, and one that does not ends the tests where it is first taken (`lock_known`).
+ * comes behind that. A new one has to go in there. One that does not ends the tests where it is first taken (`lock_known`), and so does
+ * whoever takes two of them the other way round (`lock_in_order`).
  *
  * The lock of one thing (an Io, a `Channel`, a batch, a thread with tasks) is not among them. Whoever has it just then is not there
  * in the child to let go of it, so the child can count only on what it opens itself. What was open before it can close, unless
@@ -76,7 +77,10 @@ static void fork_child(void) {
   things_forked();
 #ifdef FIBERS
   rings_forked();
-  if ((g_watched = t_sched)) t_sched->next = NULL;
+  if ((g_watched = t_sched)) {
+    t_sched->next = NULL;
+    atomic_store(&t_sched->posting, 0); /* whoever was about to wake it is not here */
+  }
   g_watching = 0; /* nobody looks once a second there */
   watch_call_begin();
   hands_forked();
@@ -109,23 +113,53 @@ static int is_static(const void *m) {
 extern char etext, end; /* see end(3) */
 static int is_static(const void *m) { return (uintptr_t)m - (uintptr_t)&etext < (uintptr_t)&end - (uintptr_t)&etext; }
 #endif
-static int is_shared(const void *m) {
-  for (size_t k = 0; k < KINDS; k++) {
+/* Its place in `g_shared`, from 1 on; 0: it is not in there. */
+static int32_t place_of(const void *m) {
+  int32_t before = 1;
+  for (size_t k = 0; k < KINDS; before += (int32_t)g_shared[k++].n) {
     size_t at = (uintptr_t)m - (uintptr_t)g_shared[k].first;
-    if (at < g_shared[k].n * g_shared[k].step && at % g_shared[k].step == 0) return 1;
+    if (at < g_shared[k].n * g_shared[k].step && at % g_shared[k].step == 0) return before + (int32_t)(at / g_shared[k].step);
   }
   return 0;
 }
 static void lock_known(const void *m, const char *name) {
-  if (!is_static(m) || is_shared(m)) return;
+  if (!is_static(m) || place_of(m)) return;
   fprintf(stderr, "aio: `%s` is a lock that threads share, and a `fork` does not know of it: it belongs into `g_shared` in pion_aio_fork.h\n", name);
   abort();
 }
-void pion_aio_test_lock_unlisted(void);
+/* What this thread has of `g_shared`, the last one at the end. Whoever wants one that stands in front of that goes the other way than
+ * a `fork`, and each of the two can wait for the other for ever. */
+static _Thread_local struct { int32_t place; const char *name; } t_has[2 * SHARED + KINDS];
+static _Thread_local int32_t t_nhas;
+static AWAY void lock_in_order(const void *m, const char *name) {
+  int32_t place = place_of(m), n = t_nhas;
+  lock_known(m, name);
+  if (!place) return;
+  if (n == (int32_t)(sizeof t_has / sizeof *t_has)) abort(); /* more came into `g_shared`: make room for all of them */
+  if (n && t_has[n - 1].place >= place) {
+    fprintf(stderr, "aio: `%s` is taken by a thread that has `%s`, and a `fork` takes them the other way round: see `g_shared` in pion_aio_fork.h\n", name, t_has[n - 1].name);
+    abort();
+  }
+  t_has[n].place = place;
+  t_has[n].name = name;
+  t_nhas = n + 1;
+}
+static AWAY void lock_left(const void *m) {
+  int32_t place = place_of(m), i = t_nhas;
+  while (i && t_has[i - 1].place != place) i--;
+  if (!i) return;
+  for (; i < t_nhas; i++) t_has[i - 1] = t_has[i];
+  t_nhas--;
+}
+void pion_aio_test_lock_unlisted(void), pion_aio_test_lock_backwards(void);
 void pion_aio_test_lock_unlisted(void) {
   static mu forgotten = MU_INIT;
   mu_lock(&forgotten);
   mu_unlock(&forgotten);
+}
+void pion_aio_test_lock_backwards(void) {
+  mu_lock(&g_lines[0]);
+  mu_lock(&g_table_lock);
 }
 /* Another thread has a lock while this program forks: it takes all of a kind, says so, and lets go once whoever forks wants the
  * first of them, or has forked without. 0: there are none of that kind here; with `has` NULL that is all it tells. The kinds stand

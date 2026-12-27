@@ -17,12 +17,17 @@ typedef struct owned { /* a `Mutex` that somebody has or is about to get, or a s
   struct owned *next;
   const void *at, *by;
 } owned;
+#ifdef __APPLE__
+#define LINE_SIZE 128
+#else
+#define LINE_SIZE 64
+#endif
 typedef struct {
-  pthread_mutex_t mu; /* a leaf */
-  parked *first[QUEUES];
+  _Alignas(LINE_SIZE) pthread_mutex_t mu; /* a leaf, on a line of the cache of its own */
   owned *owned, *spare;
 } shard;
 static shard g_shards[SHARED] = {[0 ... SHARED - 1] = {.mu = PTHREAD_MUTEX_INITIALIZER}};
+static _Alignas(LINE_SIZE) parked *g_queues[SHARED][QUEUES]; /* apart from the locks: a `fork` takes all of these, and each page that it writes to is copied */
 static _Atomic int32_t g_parked, g_owned;
 #ifdef _WIN32
 #define t_me (*my_block())
@@ -134,7 +139,7 @@ static const void *who(void) { return t_sched && t_sched->cur != &t_sched->first
 /* With the shard's lock: where the ring of those hangs, or belongs. However many wait for the same, nobody goes past them:
  * each one lies on another stack, and a thousand steps from one to the next take 0.1 ms. */
 static parked **ring_at(shard *h, const void *at, int32_t what) {
-  parked **r = &h->first[((((uintptr_t)at >> 4) * 0x9E3779B97F4A7C15u >> 52) + (unsigned)what) & (QUEUES - 1)];
+  parked **r = &g_queues[h - g_shards][((((uintptr_t)at >> 4) * 0x9E3779B97F4A7C15u >> 52) + (unsigned)what) & (QUEUES - 1)];
   while (*r && ((*r)->at != at || (*r)->what != what)) {
     r = &(*r)->beside;
     PASSED();
@@ -166,7 +171,7 @@ static AWAY void park_on(shard *h, parked *p, const void *at, int32_t what) { /*
 static void waits_forked(void) {
   if (!atomic_load(&g_parked)) return;
   for (int i = 0; i < SHARED * QUEUES; i++)
-    for (parked **r = &g_shards[i / QUEUES].first[i % QUEUES]; *r;) {
+    for (parked **r = &g_queues[i / QUEUES][i % QUEUES]; *r;) {
       int32_t n = 1, stay = 0;
       for (parked *p = (*r)->next; p != *r; p = p->next) n++;
       for (parked *p = *r, *next; n--; p = next) {

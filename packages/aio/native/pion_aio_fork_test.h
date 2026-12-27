@@ -3,7 +3,7 @@
  * thread, as each group with tasks does (`stall_watch`), nor change from one task to another, since from there on it looks only at
  * some of them: so there the child does what needs neither. */
 int32_t pion_aio_test_hold(int32_t kind, _Atomic int32_t *has);
-void pion_aio_test_lock_unlisted(void);
+void pion_aio_test_lock_unlisted(void), pion_aio_test_lock_backwards(void);
 /* The child ends well, or this test does not. One that stands still ends by its alarm. */
 static void child_does(pid_t child, void (*f)(void)) {
   int how;
@@ -232,7 +232,45 @@ static void test_fork_tasks(void) {
   for (int i = 0; i < 2; i++) IS(g_both.j[i].got, 1);
   waits_end();
 }
+/* Another thread has just woken a task here, and is not done with that yet: the child leaves its group all the same. */
+static struct { chan *c; _Atomic int32_t rang, forked; } g_rung;
+static void stays_at_it(int32_t at) {
+  if (at != 15) return;
+  g_rung.rang = 1;
+  while (!g_rung.forked) poll(NULL, 0, 1);
+}
+static void *says_seven(void *p) {
+  IS(__wrap_pion_chan_send(g_rung.c, 7), 1);
+  return p;
+}
+static void gets_seven(fjob *j) {
+  int64_t v;
+  IS(__wrap_pion_chan_recv(g_rung.c, &v), 1);
+  j->got = v;
+}
+static void test_fork_told(void) {
+  fjob j = {.f = gets_seven, .io = pion_aio_open(PION_AIO_FIBERS, 10)};
+  pthread_t t;
+  CHECK(j.io > 0);
+  g_rung.c = CHAN(1);
+  g_rung.rang = g_rung.forked = 0;
+  IS(pion_aio_group_enter(j.io), 0);
+  fgo(&j);
+  IS(pion_aio_sleep(j.io, 1), 0); /* so it waits */
+  pion_aio_test_gap(stays_at_it);
+  CHECK(!pthread_create(&t, NULL, says_seven, NULL));
+  while (!j.got) IS(pion_aio_sleep(j.io, 1), 0);
+  UNTIL(g_rung.rang);
+  child_does(forks(), pion_aio_group_exit);
+  g_rung.forked = 1;
+  pion_aio_group_exit();
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_gap(NULL);
+  pion_rc_dec(g_rung.c);
+  IS(pion_aio_shutdown(j.io), 0);
+}
 static void test_fork_unlisted(void) { ends_with(pion_aio_test_lock_unlisted, "belongs into `g_shared`"); }
+static void test_fork_order(void) { ends_with(pion_aio_test_lock_backwards, "`&g_table_lock` is taken by a thread that has `&g_lines[0]`"); }
 #endif
 static int64_t one_more(int i) { return pion_aio_batch_submit(g_both.b, PION_AIO_RECV, g_both.c[i], buf_of(g_both.b), 0, -1, 0, i); }
 static void parent_submits(void) { CHECK(one_more(1) > 0); }
@@ -298,7 +336,9 @@ static void test_forks(void) {
 #if !defined(__SANITIZE_THREAD__)
   RUN(test_fork_mutex());
   RUN(test_fork_unlisted());
+  RUN(test_fork_order());
   RUN(test_fork_tasks());
+  RUN(test_fork_told());
 #endif
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
   RUN(test_fork_any_time());

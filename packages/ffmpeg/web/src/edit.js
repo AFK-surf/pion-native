@@ -560,6 +560,12 @@ function picturesOf({ startUs, endUs, fromUs, untilUs }) {
 
 const goesOn = (a, b) => a && b && a.file === b.file && a.endUs === b.startUs;
 
+/** How near a cut the next or previous picture may take the place of the one cut through. */
+export function cutWindow({ fpsNum, fpsDen }, lengthUs) {
+  const fps = fpsDen > 0 ? fpsNum / fpsDen : 0;
+  return Math.min(50_000, 5e5 / (fps >= 5 && fps <= REAL_RATE ? fps : 30), lengthUs / 2);
+}
+
 /**
  * Where a cut falls inside a picture, leave the smaller piece out if it is shorter than half a frame.
  * Use the picture's own times: a phone may take several within half a frame. Nothing was cut out at
@@ -569,9 +575,7 @@ function atCuts(part, before, after, infoOf, nextTo, us) {
   const { streams, video, durationUs } = infoOf(part);
   if (video === null) return part;
   const { startUs, endUs } = part;
-  const { fpsNum, fpsDen } = streams[video];
-  const fps = fpsDen > 0 ? fpsNum / fpsDen : 0;
-  const half = Math.min(50_000, 5e5 / (fps >= 5 && fps <= REAL_RATE ? fps : 30), (endUs - startUs) / 2);
+  const half = cutWindow(streams[video], endUs - startUs);
   const bounds = picturesOf(part);
   const close = (cut) => half > CUT_NEAR_US && (us === undefined || Math.abs(us - cut) <= half);
   if (startUs > 0 && !goesOn(before, part) && close(startUs)) {

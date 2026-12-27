@@ -99,7 +99,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `engine.load()` | `{ version, license }`；在打开第一个文件之前先把 FFmpeg 加载好 |
 | `engine.open(blob, { signal })` | 一个 media（打开的文件）：`durationUs`、`format`、`bitRate`（整个文件的）、`video`（`width`、`height`、`fps`、`codec`、`bitRate`（文件没写就是 0）、`decodable`）或 null、`audio`（`codec`、`sampleRate`、`channels`、`decodable`）或 null |
 | `media.frame(atUs, { edit, maxWidth, maxHeight, quick })` | 剪辑后的视频在那个时间的画面，是一个 `ImageBitmap`；如果后来又调用了一次，前一次就作废，得到 null。画中画只改位置、圆角、不透明度时不用再解码。拖动改大小的过程中传 `quick: true`：这时只把已有的画面拉伸，所以松手后要不带它再要一次 |
-| `media.play(edit, { fromUs, maxWidth, maxHeight, sounds, onPicture, onState, takesOver })` | 一个 `Playback`，见下文；它会结束上一个（或传入正在播放的 `takesOver` 在就绪后无缝接棒） |
+| `media.play(edit, { fromUs, maxWidth, maxHeight, sounds, onPicture, onState, takesOver, shiftUs, sameUntilUs })` | 一个 `Playback`，见下文；它会结束上一个（传入正在播放的 `takesOver`，可以交叉淡化） |
 | `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | 对每个时间调用一次 `onPicture({ index, atUs, bitmap })`；如果要由 FFmpeg 解码，给的是那个时间之前的关键帧 |
 | `media.peaks(count, { onProgress, signal })` | 一个 `Float32Array`：把文件分成若干段，每段按 48 kHz 全声道取最响的值，0 到 1；没有声音就报 `no-sound` |
 | `media.denoise({ onProgress, signal })` | 用独立的 `xiph/rnnoise` v0.1.1 Wasm（`dist/rnnoise.wasm`，BSD-3-Clause，首次用到时才按需下载）给人声降噪：按 30 秒分块边解边降（最多 2 个 Web Worker 并行，开头倒放 2 秒热身、段间 2 秒预热拼接、左右声道相同时只算一份），直接写入 OPFS 私有存储（不支持时回落内存 `Blob`），返回缓存的 48 kHz PCM16 WAV `File`/`Blob`（无可用音轨时返回 `null`）。返回的 `File` 在 `media.close()` 之后便无法再读取 |
@@ -120,7 +120,23 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 - 视频里一张画面都没有出来；
 - 为了保证**画面最多晚一秒左右**：浏览器解码比播放慢，而且两秒内没有可以接着解码的关键帧。关键帧很少、只有一个，或者是开放式 GOP（关键帧后面的画面还要参考它前面的内容）时，会这样。这时声音和画面都会停下，等解码追上来，状态是 `waiting`。
 
-`Playback` 有 `pause()`、`resume()`、`stop()`、`positionUs`、`state`（`waiting`、`playing`、`paused`、`ended`、`stopped`；每次变化都会通知 `onState`）和 `done`（一个 promise，结果是 `ended` 或 `stopped`）。请在点击事件里调用 `play`：在用户点击之前，浏览器不让网页出声，状态会一直是 `waiting`。剪辑改了之后，从 `positionUs` 重新播放；或者传 `takesOver: playback` 让新的就绪后无缝接棒（接手时 `fromUs` 不用，若 `takesOver` 不在走则默认从 `takesOver.positionUs` 开始）。**两份剪辑在同一个时间上必须是同一段内容**；前面剪掉一段或改了快慢的，照旧用 `fromUs` 重放、不要传 `takesOver`。正在等接手时（状态为 `waiting`）先别反复再调，等 `onState` 报 `playing` 以后再用最新的值调一次。
+`Playback` 有 `pause()`、`resume()`、`stop()`、`positionUs`、`state`（`waiting`、`playing`、`paused`、`ended`、`stopped`；每次变化都会通知 `onState`）和 `done`（一个 promise，结果是 `ended` 或 `stopped`）。请在点击事件里调用 `play`：在用户点击之前，浏览器不让网页出声，状态会一直是 `waiting`。
+
+**播放中改了剪辑**，可以传 `takesOver: playback`。新剪辑准备好之前，旧剪辑会接着放已经缓冲的部分。两边还有相同内容，就可以交叉淡化，接着放下去。时间都按剪辑后的视频算，单位是微秒。
+
+- `shiftUs` 是正在放的内容在新剪辑里的时间减去原来的时间，默认是零。在播放位置之前剪掉一秒，后面的内容就提前一秒，传 `-1_000_000`。撤销这次剪辑，传 `1_000_000`。
+- `sameUntilUs` 是从正在放的地方往后，两边第一次出现差异的时间，按**新剪辑**算。默认到片尾都一样。旧剪辑放到这里为止。如果播放位置已经到了剪口，新的就从剪口接着放。
+
+比如，`shorter` 从剪辑后的视频里剪掉了 `[aUs, bUs)` 这一段。
+
+```js
+const how = playback.positionUs >= bUs ? { shiftUs: aUs - bUs } : { sameUntilUs: aUs };
+playback = media.play(shorter, { takesOver: playback, ...how, onPicture });
+```
+
+剪掉了正在放的内容，或者旧剪辑放完了缓冲、到了剪口而新的还没准备好，播放可能短暂停一下。已经交给设备的声音可能还会响一小会儿。新剪辑还在 `waiting` 时，拖动滑块只记下最新的值，等状态变成 `playing` 再调一次 `play`。设备有延迟时，旧剪辑最后几张画面可能在新剪辑开始后才送到。每个 `onPicture` 收到的都是各自剪辑里的时间，新剪辑的 `positionUs` 从一开始就算进了 `shiftUs`。
+
+`sounds` 跟着剪辑的时间走，时间一挪，配乐可能会跳。旧剪辑正在播放时，新的从那里接手。旧剪辑停着时，可以传 `fromUs` 指定新位置。改了正在放的内容的快慢时，只用 `fromUs` 重新播放。
 
 时间的单位都是微秒。给了剪辑（`edit`），就是剪辑后视频的时间，否则是文件里的时间。
 

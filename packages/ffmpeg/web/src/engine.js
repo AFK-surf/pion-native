@@ -646,10 +646,13 @@ class Media {
   /**
    * Plays the edited video from `fromUs` on, with its sound; it ends what played before. Call it in a
    * click: browsers let no page make a sound by itself. `onPicture(picture, atUs, { width, height })` gets
-   * each picture when it is due, an ImageBitmap or a VideoFrame, and has to close it. Gives a `Playback`: `pause()`, `resume()`, `stop()`, `positionUs`, `state`, `done`. To play an edit that has changed, play again from `positionUs`, or pass `takesOver: playback` to crossfade seamlessly once ready.
+   * each picture when it is due, an ImageBitmap or a VideoFrame, and has to close it. Gives a `Playback`: `pause()`, `resume()`, `stop()`, `positionUs`, `state`, `done`. After a change, play again from `positionUs` or pass `takesOver: playback` to crossfade.
+   * Add `shiftUs` to the old time to find the same content in the new edit, up to `sameUntilUs` in the new edit.
    */
-  play(edit = {}, { takesOver, fromUs = takesOver?.positionUs ?? 0, maxWidth = 1280, maxHeight = 1280, sounds, onPicture, onState } = {}) {
+  play(edit = {}, { takesOver, shiftUs = 0, sameUntilUs = Infinity, fromUs, maxWidth = 1280, maxHeight = 1280, sounds, onPicture, onState } = {}) {
     this.check();
+    if (!Number.isFinite(shiftUs)) throw new EngineError({ reason: 'bad-edit', message: 'shiftUs' });
+    if (typeof sameUntilUs !== 'number' || Number.isNaN(sameUntilUs)) throw new EngineError({ reason: 'bad-edit', message: 'sameUntilUs' });
     const others = this.under(sounds ?? [], edit);
     const { engine } = this;
     const all = this.completed(edit);
@@ -660,29 +663,43 @@ class Media {
     const last = Math.max(0, framesUntil(size, length) - 1);
     const numberAt = (us) => Math.min(last, frameNumberAt(size, us));
     const align = (us) => frameStartUs(size, numberAt(us));
+    const hereUs = takesOver ? Math.max(0, Math.min(takesOver.positionUs + shiftUs, sameUntilUs, length)) : 0;
     let prior = null;
-    if (takesOver && takesOver === engine.playing && !takesOver.finished) {
+    let priorShiftUs = shiftUs;
+    // Only on the same audio clock do the times of an earlier fade mean anything.
+    const current = engine.playing?.context === engine.sound ? engine.playing : null;
+    if (takesOver && takesOver === current && !takesOver.finished) {
       if (takesOver.moving) {
         prior = takesOver;
       } else if (takesOver.takingOver?.moving && !takesOver.takingOver.finished) {
         prior = takesOver.takingOver;
+        priorShiftUs += takesOver.shiftUs;
         takesOver.abandon();
       }
     }
-    if (prior) {
-      prior.yieldMaker();
-    } else {
+    if (prior && !prior.yieldMaker(sameUntilUs - priorShiftUs, length - priorShiftUs)) {
+      prior.stop();
+      prior = null;
+      fromUs = undefined;
+    } else if (!prior) {
       engine.playing?.stop();
     }
-    const startFromUs = prior
-      ? align(Math.min(length, prior.positionUs + engine.readyMs * 1000, prior.over ? length : Math.max(prior.positionUs, prior.untilUs - 60_000)))
-      : align(fromUs);
+    // Decode from the estimated handoff, allowing 60 ms of overlap before the old buffer runs out.
+    let startFromUs;
+    if (prior) {
+      const untilUs = Math.min(prior.untilUs, prior.lengthUs) + priorShiftUs;
+      startFromUs = align(Math.min(hereUs + engine.readyMs * 1000, Math.max(hereUs, untilUs - 60_000)));
+    } else {
+      startFromUs = fromUs !== undefined ? align(fromUs) : hereUs;
+    }
     engine.screen.tell('rest'); // the memory of single pictures is for what plays now
     engine.sound ??= new AudioContext({ sampleRate: SOUND_RATE, latencyHint: 'playback' });
     const playback = ++engine.last;
     engine.playing = new Playback({
       context: engine.sound, fromUs: startFromUs, align, lengthUs: length, hasSound: (us) => hasSound || heard(others, all, us).length > 0, onState,
       takesOver: prior,
+      loudAt: current?.loudAt,
+      shiftUs: priorShiftUs,
       onReady: (ms) => { engine.readyMs = Math.max(60, Math.min(300, Math.round(ms))); },
       onPicture: onPicture && ((picture, atUs) => onPicture(picture, atUs, { width: size.width, height: size.height })),
       make: async ({ fromUs, without, ...how }) => {

@@ -225,6 +225,7 @@ typedef struct transcode {
     int64_t held_bytes;
     int64_t done_us, total_us;
     AVBufferRef *hw_devs[16];
+    int cuda_alone; // `wants_nvidia`
     int hw_decode, hw_scale, hw_encode, hw_zero_copy;
 
     pion_ffmpeg_lock_t lock;
@@ -307,7 +308,7 @@ static enum AVHWDeviceType tc_hw_dev_type_for_fmt(int fmt) {
 
 static AVBufferRef *tc_get_hw_device(void *opaque, enum AVHWDeviceType type) {
     transcode_t *t = opaque;
-    if (type <= AV_HWDEVICE_TYPE_NONE || (int)type >= (int)COUNT(t->hw_devs)) {
+    if (type <= AV_HWDEVICE_TYPE_NONE || (int)type >= (int)COUNT(t->hw_devs) || (t->cuda_alone && type != AV_HWDEVICE_TYPE_CUDA)) {
         return NULL;
     }
     pion_ffmpeg_lock(&t->lock);
@@ -1521,10 +1522,21 @@ static int add_source(transcode_t *t, tc_graph_t *g, tc_end_t *in, const AVFilte
         av_bprintf(b, __VA_ARGS__);                                                                                    \
     }
 
-// What the encoder can take, for `format`.
-static void picture_formats(const tc_lane_t *l, AVBPrint *b) {
+// What the encoder can take, for `format`. `deep`: pictures of 10 bits or more go into the graph.
+static void picture_formats(const tc_lane_t *l, int deep, AVBPrint *b) {
     const AVCodecContext *c = l->e.ctx;
     const enum AVPixelFormat *formats = SUPPORTED(c, l->codec, AV_CODEC_CONFIG_PIX_FORMAT, pix_fmts);
+    enum AVPixelFormat shallow[64];
+    if (deep && l->format == AV_PIX_FMT_NONE && formats != NULL && is_shallow(l->codec)) {
+        int n = 0;
+        for (const enum AVPixelFormat *f = formats; *f != AV_PIX_FMT_NONE && n < 63; f++) {
+            if (!is_deep(*f)) {
+                shallow[n++] = *f;
+            }
+        }
+        shallow[n] = AV_PIX_FMT_NONE;
+        formats = shallow;
+    }
 #if LIBAVCODEC_VERSION_MAJOR < 61
     // It lists formats of the narrow range, which it then refuses.
     static const enum AVPixelFormat full[] = {AV_PIX_FMT_YUVJ420P, AV_PIX_FMT_YUVJ422P, AV_PIX_FMT_YUVJ444P, AV_PIX_FMT_NONE};
@@ -1681,7 +1693,11 @@ static int add_sink(transcode_t *t, tc_graph_t *g, int i, const AVFilterInOut *f
     }
     av_bprint_init(&args, 0, AV_BPRINT_SIZE_UNLIMITED);
     if (video) {
-        picture_formats(l, &args);
+        int deep = 0;
+        for (int k = 0; k < g->n_ins; k++) {
+            deep |= is_deep(g->ins[k].like_sw_fmt);
+        }
+        picture_formats(l, deep, &args);
     } else {
         sound_formats(l, &args);
     }
@@ -4239,9 +4255,21 @@ static void tc_size_hw_pools(transcode_t *t) {
     }
 }
 
+// Whether an output names an encoder of NVIDIA's. What that is to encode is decoded there too, or not on a device at all: a
+// picture of another one would go through main memory twice.
+static int wants_nvidia(const transcode_t *t) {
+    for (int i = 0; i < t->n_outs; i++) {
+        if (is_nvenc(t->outs[i]->video_encoder)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int32_t transcode_start(transcode_t *t, int n_files) {
     AVFilterInOut *outs = NULL;
     const char *graph = t->names;
+    t->cuda_alone = wants_nvidia(t);
     t->pkt = av_packet_alloc();
     int32_t st = t->pkt == NULL ? PION_FFMPEG_E_NOMEM : read_files(&t->files, graph + strlen(graph) + 1, n_files);
     if (st == 0 && graph[0] != 0) {

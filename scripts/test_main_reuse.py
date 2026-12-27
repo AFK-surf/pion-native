@@ -340,6 +340,8 @@ class ScopeHash(unittest.TestCase):
                 self.assertTrue(_gha_paths_match(pats, p), f"ffmpeg-windows {ev} missed {p}")
             for p in (
                 "packages/ffmpeg/native/pion_ffmpeg_cuda_test.c",
+                "packages/ffmpeg/native/pion_ffmpeg_driver_fake.c",
+                "packages/ffmpeg/native/pion_ffmpeg_driver_test.c",
                 "packages/ffmpeg/native/pion_ffmpeg_net_test.c",
                 "packages/ffmpeg/native/pion_ffmpeg_version_test.c",
                 "packages/ffmpeg_devices/native/pion_ffmpeg_devices_mac.m",

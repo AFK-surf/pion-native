@@ -288,7 +288,8 @@ pub fn license() -> String {
   unsafe { cstr_to_str(pion_ffmpeg_license()) }
 }
 
-/// Whether this FFmpeg build has the encoder of that name (`libx264`, `h264_videotoolbox`, `aac`).
+/// Whether this FFmpeg build has the encoder of that name (`libx264`, `h264_videotoolbox`, `aac`). Of the FFmpeg that comes
+/// along, `h264_nvenc`, `hevc_nvenc` and `av1_nvenc` count only where this machine has a card of NVIDIA that encodes so.
 pub fn has_encoder(name : String) -> Bool {
   let rc = unsafe { pion_ffmpeg_has_codec(str_data_ptr(name), name.length().to_int64(), 1) }
   let _ = name.length()
@@ -365,8 +366,8 @@ pub enum Hdr {
 pub enum Hardware {
   /// FFmpeg's own decoders, on the processor.
   Off
-  /// The system's video hardware for every stream it takes, FFmpeg's own decoders for the others and for the rest of a
-  /// film in which the hardware fails.
+  /// The system's video hardware or a graphics card for every stream it takes, FFmpeg's own decoders for the others and for
+  /// the rest of a film in which the hardware fails.
   Auto
 }
 

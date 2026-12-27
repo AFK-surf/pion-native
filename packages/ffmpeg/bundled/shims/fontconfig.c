@@ -61,9 +61,14 @@ static void load(void) {
   ret name params { return g_##name args; }
 CALLS(PASS_ON)
 
+static int is_set(const char *name) { // to something: an empty one names no file
+  const char *value = getenv(name);
+  return value != NULL && value[0] != 0;
+}
+
 // Without a file for it fontconfig says so on the program's stderr, and then takes fonts in no order at all.
 static int has_configuration(void) {
-  return getenv("FONTCONFIG_FILE") || getenv("FONTCONFIG_PATH") || access("/etc/fonts/fonts.conf", R_OK) == 0;
+  return is_set("FONTCONFIG_FILE") || is_set("FONTCONFIG_PATH") || access("/etc/fonts/fonts.conf", R_OK) == 0;
 }
 
 FcConfig *FcConfigCreate(void) {

@@ -1651,6 +1651,19 @@ static int has_mf(void) {
     return 0;
 }
 
+// A build of ours tells of cards of NVIDIA only where there is one, the system's FFmpeg what it was built with.
+#if defined(PION_FFMPEG_BUILD)
+enum { IS_OURS = 1 };
+#else
+enum { IS_OURS = 0 };
+#endif
+static int has_cuda(void) {
+    AVBufferRef *device = NULL;
+    int rc = av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_CUDA, NULL, NULL, 0);
+    av_buffer_unref(&device);
+    return rc >= 0;
+}
+
 static int64_t size_and_gone(const char *path) {
     FILE *f = fopen(path, "rb");
     CHECK(f != NULL && fseek(f, 0, SEEK_END) == 0);
@@ -1721,14 +1734,18 @@ static void test_usual_bits(void) {
     } TOLD[] = {{"libopenh264", NULL, 20e6, 0, 24, -1, -1},
                 {"h264_mf", "quality", 20e6, 0, 0, 65, -1},
                 {"h264_videotoolbox", "require_sw", 14e6, quality, 0, !by_chip, !by_chip},
-                {"hevc_videotoolbox", "require_sw", 5e6, quality, 0, 0, 0}};
+                {"hevc_videotoolbox", "require_sw", 5e6, quality, 0, 0, 0},
+                {"h264_nvenc", "cq", 0, 0, 0, 26, 0}, // of a card, by its quality alone
+                {"hevc_nvenc", "cq", 0, 0, 0, 28, 0},
+                {"av1_nvenc", "cq", 0, 0, 0, 32, 0}};
     for (size_t i = 0; i < sizeof(TOLD) / sizeof(TOLD[0]); i++) {
         const char *encoder = TOLD[i].encoder;
         if ((i == 0 && !has_openh264) || !pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1) || (i == 1 && !mf) ||
-            (i == 3 && !is_at_hand(encoder, ""))) {
+            (i >= 3 && !is_at_hand(encoder, ""))) {
             continue; // the chip of a Mac may not do HEVC, and does not for an Intel program on Apple's processor
         }
-        const int64_t usual = (int64_t)(TOLD[i].bits * small), bits[] = {0, usual / 16, 0}, want[] = {usual, usual / 16, 400000};
+        const int64_t usual = (int64_t)(TOLD[i].bits * small), few = usual > 0 ? usual / 16 : 300000;
+        const int64_t bits[] = {0, few, 0}, want[] = {usual, few, 400000};
         for (int k = 0; k < 3; k++) { // nothing is said; a `bit_rate`; the encoder's own word for it
             char path[512];
             int64_t told[4], w = begun(encoder, k == 2 ? "b=400000" : "", bits[k], path);
@@ -9492,6 +9509,7 @@ static int lacks_chip(int hevc) { return !vt_decodes(hevc ? kCMVideoCodecType_HE
 #include "pion_ffmpeg_yuv_test.h"
 #include "pion_ffmpeg_imm_test.h"
 #include "pion_ffmpeg_list_test.h"
+#include "pion_ffmpeg_nvidia_test.h"
 #include "pion_ffmpeg_keyframes_test.h"
 #include "pion_ffmpeg_fonts_test.h"
 
@@ -10359,6 +10377,7 @@ static const test_t TESTS[] = {
     {test_fonts, "fonts", 0},
     {test_transcode_hardware, "transcode hardware", 0},
     {test_who_encodes, "who encodes", 0},
+    {test_nvidia, "nvidia", 0},
 #if defined(__APPLE__) && TARGET_OS_OSX
     {test_who_decodes, "who decodes", 0},
 #endif

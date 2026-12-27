@@ -31,6 +31,9 @@ JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
 export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1795824000
 
 CROSS="" FROM="" HOST_CC="" CFLAGS_OS="" LDFLAGS_OS="" FF_OS="" HW_ENCODERS="" SO=so
+# NVIDIA's cards, from headers alone: FFmpeg opens what they speak of, the driver's libraries, when it is asked for.
+# Of the filters for them there is only the one that `transcode` uses (`CARD_FILTERS`).
+NVIDIA="--enable-ffnvcodec --enable-cuda --enable-cuda-llvm --enable-nvenc --enable-nvdec" CARD_FILTERS=""
 case "$TARGET" in
   *-x86_64) ARCH=x86_64 ;;
   *-arm64) ARCH=aarch64 ;;
@@ -51,14 +54,14 @@ esac
 CC="${CROSS}gcc" CXX="${CROSS}g++" AR="${CROSS}ar" RANLIB="${CROSS}ranlib" STRIP="${CROSS}strip" NM="${CROSS}nm"
 case "$OS" in
   linux)
-    FF_OS="--target-os=linux --enable-pthreads --enable-vaapi --enable-libopenh264 --disable-decoder=libopenh264"
-    HW_ENCODERS="h264_vaapi hevc_vaapi libopenh264" ;;
+    FF_OS="--target-os=linux --enable-pthreads --enable-vaapi $NVIDIA --enable-libopenh264 --disable-decoder=libopenh264"
+    HW_ENCODERS="h264_vaapi hevc_vaapi h264_nvenc hevc_nvenc av1_nvenc libopenh264" CARD_FILTERS=scale_cuda ;;
   windows)
     CC="${CROSS}gcc-win32" CXX="${CROSS}g++-win32" SO=dll
     CFLAGS_OS="-D_FORTIFY_SOURCE=0" # MinGW keeps the checked memcpy in a DLL of its own; opus asks for it
     LDFLAGS_OS="-static-libgcc"
-    FF_OS="--target-os=mingw32 --cross-prefix=$CROSS --enable-w32threads --enable-mediafoundation --enable-d3d11va --enable-dxva2 --enable-schannel --enable-libopenh264 --disable-decoder=libopenh264"
-    HW_ENCODERS="h264_mf hevc_mf libopenh264" ;;
+    FF_OS="--target-os=mingw32 --cross-prefix=$CROSS --enable-w32threads --enable-mediafoundation --enable-d3d11va --enable-dxva2 $NVIDIA --enable-schannel --enable-libopenh264 --disable-decoder=libopenh264"
+    HW_ENCODERS="h264_mf hevc_mf h264_nvenc hevc_nvenc av1_nvenc libopenh264" CARD_FILTERS=scale_cuda ;;
   macos)
     apple=arm64
     [ "$ARCH" = aarch64 ] || apple=x86_64
@@ -294,6 +297,12 @@ build_vaapi() {
   pc libva 1.24.0 "-lpionva -ldl -lpthread"
   pc libva-drm 1.24.0 "-lpionva -ldl -lpthread"
 }
+build_ffnvcodec() {
+  s=$(source_of ffnvcodec)
+  mkdir -p "$D/include/ffnvcodec"
+  cp "$s"/include/ffnvcodec/*.h "$D/include/ffnvcodec/"
+  pc ffnvcodec "$(row ffnvcodec | cut -f 2)" ""
+}
 build_openh264() { # the H.264 encoder where the system may have none
   s=$(source_of openh264); mkdir -p "$WORK/openh264"
   system=$OS more="-fno-exceptions -fno-rtti -fno-threadsafe-statics -fcheck-new" arch=$ARCH
@@ -374,6 +383,9 @@ configure_ffmpeg() {
   case "$GPL$OS" in yeslinux) unwinder=" -static-libgcc" ;; esac # what x265's C++ runtime asks of GCC's
   # With SecureTransport FFmpeg opens `ca_file` by the rules for what the server names, and those allow no file.
   case "$OS" in macos|ios*) in_source "$s/libavformat/tls_securetransport.c" 's|h->protocol_whitelist, h->protocol_blacklist|"file", NULL|' ;; esac
+  # The driver compiles the whole of this program when the first film is scaled, and all of its 624 parts take it 10 s beside a
+  # Tesla T4. What the bridge asks for stays: `bicubic`, to the format the pictures have or to NV12.
+  [ -z "$CARD_FILTERS" ] || in_source "$s/libavfilter/vf_scale_cuda.cu" '/^NEAREST_KERNELS/d;/^BILINEAR_KERNELS/d;/^LANCZOS_KERNELS/d;/^[A-Z]*_KERNELS_RGB(/d;/_KERNELS(semiplanar8)/!s/^\([A-Z]*\)_KERNELS(\(.*\))$/\1_KERNEL_RAW(\2_\2)/'
   set -- --prefix=/ffmpeg --libdir=/ffmpeg/lib --shlibdir=/ffmpeg/lib --arch="$ARCH" \
     --cc="$CC" --cxx="$CXX" --ar="$AR" --ranlib="$RANLIB" --nm="$NM" --strip="$STRIP" \
     --enable-shared --disable-static --enable-pic --disable-debug --disable-autodetect \
@@ -385,6 +397,9 @@ configure_ffmpeg() {
   [ -z "$HOST_CC" ] || set -- "$@" --host-cc="$HOST_CC"
   if [ "$FLAVOR" = full ]; then
     set -- "$@" --enable-libopus --enable-libmp3lame --enable-libvpx
+    if [ -n "$CARD_FILTERS" ]; then
+      for x in bilateral bwdif chromakey colorspace hwupload overlay pad thumbnail transpose yadif; do set -- "$@" --disable-filter="${x}_cuda"; done
+    fi
   else
     set -- "$@" --disable-everything --enable-bsfs --enable-parsers --enable-hwaccels
     for x in $SLIM_DECODERS; do set -- "$@" --enable-decoder="$x"; done
@@ -392,7 +407,8 @@ configure_ffmpeg() {
     for x in $SLIM_MUXERS; do set -- "$@" --enable-muxer="$x"; done
     for x in $SLIM_DEMUXERS; do set -- "$@" --enable-demuxer="$x"; done
     for x in $SLIM_PROTOCOLS; do set -- "$@" --enable-protocol="$x"; done
-    for x in $SLIM_FILTERS; do set -- "$@" --enable-filter="$x"; done
+    for x in $SLIM_FILTERS $CARD_FILTERS; do set -- "$@" --enable-filter="$x"; done
+    [ -z "$CARD_FILTERS" ] || set -- "$@" --disable-hwaccel=mpeg1_nvdec # it would bring a decoder of its own along
   fi
   if [ -n "$AV1" ]; then
     set -- "$@" --enable-libsvtav1
@@ -421,7 +437,7 @@ step zlib build_zlib
 pids=""
 deps=dav1d
 [ "$FLAVOR" = slim ] || deps="$deps opus lame libvpx"
-case "$OS" in linux) deps="$deps vaapi openh264" ;; windows) deps="$deps openh264" ;; esac
+case "$OS" in linux) deps="$deps vaapi ffnvcodec openh264" ;; windows) deps="$deps ffnvcodec openh264" ;; esac
 [ -z "$TEXT" ] || deps="$deps text"
 [ -z "$AV1" ] || deps="$deps svtav1"
 [ -z "$GPL" ] || deps="$deps x264 x265"
@@ -556,7 +572,13 @@ fi
 if [ "$OS" = linux ]; then
   cp "$S/libva/COPYING" "$P/licenses/libva.txt"
 fi
-case "$OS" in linux|windows) cp "$S/openh264/LICENSE" "$P/licenses/openh264.txt" ;; esac
+case "$OS" in
+  linux|windows)
+    cp "$S/openh264/LICENSE" "$P/licenses/openh264.txt"
+    h=include/ffnvcodec # and one of FFmpeg's own files is NVIDIA's as well
+    with_notices ffnvcodec README $h/dynlink_cuda.h $h/dynlink_cuviddec.h $h/dynlink_loader.h $h/dynlink_nvcuvid.h $h/nvEncodeAPI.h \
+      ../ffmpeg/libavfilter/vf_scale_cuda.c >"$P/licenses/nvidia.txt" ;;
+esac
 if [ "$OS" = windows ]; then
   # Parts of MinGW-w64 and of GCC's runtime are linked into the DLLs.
   mkdir -p "$P/licenses/windows-runtime"
@@ -568,6 +590,7 @@ fi
 not='^$'
 [ -n "$GPL" ] || not="$not|^x26[45]	"
 [ "$OS$TEXT" = linuxyes ] || not="$not|^fontconfig	"
+case "$OS" in linux|windows) ;; *) not="$not|^ffnvcodec	" ;; esac
 grep -vE "$not" "$HERE/sources.tsv" >"$P/licenses/sources.tsv"
 sed "s/@VERSION@/$(row ffmpeg | cut -f 2)/g" "$HERE/SOURCE.txt" >"$P/licenses/SOURCE.txt"
 if [ -n "$GPL" ]; then
@@ -593,6 +616,14 @@ libass is changed as well (packages/ffmpeg/bundled/libass.patch in that reposito
 the one that a text asks for is missing, cannot be drawn or lacks a character.
 E
 fi
+case "$OS" in linux|windows)
+  cat >>"$P/licenses/SOURCE.txt" <<'E'
+
+Four source files of NVIDIA are in these libraries, all under the MIT licence, which nvidia.txt has: three headers
+that say how to talk to the driver of a graphics card, and FFmpeg's libavfilter/vf_scale_cuda.c. The driver is not:
+where a machine has one, it is loaded when a program asks for it.
+E
+esac
 {
   echo "target: $TARGET $NAME"
   echo "compiler: $($CC --version | head -1)"
@@ -601,7 +632,8 @@ fi
 cd "$OUT/pkg"
 find "ffmpeg-$TARGET-$NAME" \( -type f -o -type l \) | LC_ALL=C sort >"$WORK/files"
 # Windows' own tar, with which pionc unpacks there, reads gzip in every version, but xz only in newer ones.
-if [ "$OS" = windows ]; then packer="gzip -9n" end=gz; else packer=xz end=xz; fi
+# libdeflate makes it 3 % smaller than gzip does. What `xz -9` made takes 65 MB of memory at most to unpack.
+if [ "$OS" = windows ]; then packer="libdeflate-gzip -12" end=gz; else packer="xz -9" end=xz; fi
 if tar --version | grep -q GNU; then
   tar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --mode='u=rwX,go=rX' \
     -I "$packer" -cf "$OUT/ffmpeg-$TARGET-$NAME.tar.$end" -T "$WORK/files"

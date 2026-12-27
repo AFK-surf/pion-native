@@ -6,8 +6,9 @@ sources.tsv lists the address and the SHA-256 of the source archives of FFmpeg @
 into it, BUILD.txt the compiler and the configure line. The scripts that build these libraries are in the
 directory packages/ffmpeg/bundled of https://github.com/AFK-surf/pion-native; the Linux and Windows libraries
 also contain files of its shims/, under the MIT licence. The sources are unmodified but for the lines that
-build.sh changes there: two of SVT-AV1 (the sizes of two buffers) and, for macOS and iOS, one of FFmpeg's
-libavformat/tls_securetransport.c (it may read the file that the option ca_file names).
+build.sh changes there: two of SVT-AV1 (the sizes of two buffers); of FFmpeg, for macOS and iOS one of
+libavformat/tls_securetransport.c (it may read the file that the option ca_file names), and for Linux and Windows
+those of libavfilter/vf_scale_cuda.cu that make parts which are not used (they are left out).
 
 You may replace the libraries by your own build of them. The other files here are the licences of what they
 contain.

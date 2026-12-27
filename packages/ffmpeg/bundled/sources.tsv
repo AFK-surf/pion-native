@@ -7,6 +7,7 @@ opus	1.6.1	6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1	http
 libvpx	1.17.0	1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a	https://github.com/webmproject/libvpx/archive/refs/tags/v1.17.0.tar.gz
 lame	3.100	ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e	https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz
 libva	2.24.1	0b4a3649ee8d683b9cce2ef094df4fb039d276c0cef7e49337c43d3b297b9f42	https://github.com/intel/libva/archive/refs/tags/2.24.1.tar.gz
+ffnvcodec	12.0.16.2	1b2d1aac6c1baa2c54459081f78ac2a4e4fb8be7760bdef5862e7fde9803cd1e	https://github.com/FFmpeg/nv-codec-headers/releases/download/n12.0.16.2/nv-codec-headers-12.0.16.2.tar.gz
 openh264	2.7.0	5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d	https://github.com/cisco/openh264/archive/refs/tags/v2.7.0.tar.gz
 freetype	2.15.0	93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5	https://download.savannah.gnu.org/releases/freetype/freetype-2.15.0.tar.xz
 harfbuzz	15.2.0	e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb	https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz

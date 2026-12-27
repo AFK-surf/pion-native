@@ -415,12 +415,25 @@ ffmpeg_parts() { # program 1 2 3...
   return "$parts_rc"
 }
 
-# The bridge with libraries of another major version than its headers.
-ffmpeg_versions() {
-  # shellcheck disable=SC2046 # word-split flag lists on purpose
-  $CC -std=c11 -O0 -Wall -Wextra -Werror "$ROOT/packages/ffmpeg/native/pion_ffmpeg.c" \
-    "$ROOT/packages/ffmpeg/native/pion_ffmpeg_version_test.c" $(libs_for ffmpeg) -o "$WORK/ffmpeg_versions" &&
-    release_slot && "$WORK/ffmpeg_versions"
+# What takes a program of its own: the bridge with libraries of another major version than its headers, and, on Linux, with
+# drivers of NVIDIA that are missing, old, half there or lying, which three libraries play.
+ffmpeg_small() {
+  native="$ROOT/packages/ffmpeg/native"
+  small="$WORK/ffmpeg_small"
+  set -- $CC -std=c11 -O0 -Wall -Wextra -Werror
+  # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
+  "$@" $FFMPEG_CFLAGS -c "$native/pion_ffmpeg.c" -o "$small.o" &&
+    "$@" "$small.o" "$native/pion_ffmpeg_version_test.c" $(libs_for ffmpeg) -o "$small.versions" || return 1
+  if [ "$OS" = Linux ]; then
+    mkdir "$small.driver" || return 1
+    for lib in cuda nvcuvid nvidia-encode; do
+      "$@" -shared -fPIC -Wl,-soname,lib$lib.so.1 "$native/pion_ffmpeg_driver_fake.c" -o "$small.driver/lib$lib.so.1" || return 1
+    done
+    # shellcheck disable=SC2046 # word-split flag lists on purpose
+    "$@" "$small.o" "$native/pion_ffmpeg_driver_test.c" $(libs_for ffmpeg) -o "$small.nvidia" || return 1
+  fi
+  release_slot
+  "$small.versions" && { [ "$OS" != Linux ] || "$small.nvidia" "$small.driver"; }
 }
 
 # The bridge as the browser's engine includes it (packages/ffmpeg/web), which CI does not build.
@@ -972,7 +985,7 @@ if has ffmpeg; then
   submit ffmpeg run_one ffmpeg asan -O1 -g1 -fsanitize=address,undefined -fno-sanitize-recover=undefined
   submit ffmpeg run_one ffmpeg o2 -O2
   submit ffmpeg run_one ffmpeg tsan -O1 -g1 -fsanitize=thread
-  submit ffmpeg piece "$WORK/ffmpeg_versions.o2" ffmpeg_versions
+  submit ffmpeg piece "$WORK/ffmpeg_small.o0" ffmpeg_small
   submit ffmpeg piece "$WORK/ffmpeg_for_web.syntax" ffmpeg_for_web
   package_submitted ffmpeg
 fi
@@ -1089,7 +1102,7 @@ fi
 # }}}
 # {{{ ffmpeg
 if has ffmpeg; then
-  summarize "$WORK/ffmpeg_versions" "ffmpeg versions" "libraries of another major version refused"
+  summarize "$WORK/ffmpeg_small" "ffmpeg versions and drivers" "$(sed 's/^pion_ffmpeg: //' "$WORK/ffmpeg_small.o0.log" | paste -sd , -)"
   summarize "$WORK/ffmpeg_for_web" "ffmpeg for the browser" "the bridge compiles without what the browser has not"
   summarize "$WORK/ffmpeg_net" "ffmpeg network" "servers near and far, honest and not (o2, asan, tsan)"
   summarize "$WORK/ffmpeg_device" "ffmpeg devices" "clocks that drift, silent, slow and unplugged devices (o2, asan, tsan); o2 $(

@@ -237,7 +237,9 @@ int64_t pion_ffmpeg_list(int32_t kind, uint8_t **out) {
     case PION_FFMPEG_LIST_HWACCELS: {
         for (enum AVHWDeviceType t = AV_HWDEVICE_TYPE_NONE;
              (t = av_hwdevice_iterate_types(t)) != AV_HWDEVICE_TYPE_NONE;) {
-            list_add(&b, av_hwdevice_get_type_name(t));
+            if (!IS_OURS || t != AV_HWDEVICE_TYPE_CUDA || has_nvidia()) {
+                list_add(&b, av_hwdevice_get_type_name(t));
+            }
         }
         break;
     }

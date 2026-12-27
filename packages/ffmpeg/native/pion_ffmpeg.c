@@ -401,15 +401,31 @@ static int32_t unknown_option(const char *of, const AVDictionary *dict) {
                     bsf_name(av_dict_get(dict, "", NULL, AV_DICT_IGNORE_SUFFIX)->key).s);
 }
 
+// Whether that is the name of one of the encoders on cards of NVIDIA: h264_nvenc, hevc_nvenc, av1_nvenc.
+static int is_nvenc(const char *name) {
+    const char *kind = strrchr(name, '_');
+    return kind != NULL && strcmp(kind, "_nvenc") == 0;
+}
+
+// Whether a warning tells what a card of NVIDIA lacks. The error behind it says only that none will do.
+static int is_lack(const char *who, const char *format) {
+    return is_nvenc(who) && (strstr(format, "not supported") != NULL || strstr(format, " exceed") != NULL) &&
+           strstr(format, "disabling") == NULL; // it goes on without
+}
+
 // Takes one line of the log, or a piece of one.
 static void why_hear(void *from, int level, const char *format, va_list args) {
-    if (!t_why.listens || t_why.own || t_why.whole || (level & 0xff) > AV_LOG_ERROR) {
+    if (!t_why.listens || t_why.own || t_why.whole || (level & 0xff) > AV_LOG_WARNING) {
+        return;
+    }
+    const AVClass *class = from != NULL ? *(const AVClass *const *)from : NULL;
+    const char *who = class != NULL && class->item_name != NULL ? class->item_name(from) : "";
+    if ((level & 0xff) > AV_LOG_ERROR && !is_lack(who, format)) {
         return;
     }
     size_t n = strlen(t_why.text);
-    const AVClass *class = from != NULL ? *(const AVClass *const *)from : NULL;
-    if (n == 0 && class != NULL && class->item_name != NULL) {
-        snprintf(t_why.text, sizeof(t_why.text), "%s: ", class->item_name(from));
+    if (n == 0 && who[0] != 0) {
+        snprintf(t_why.text, sizeof(t_why.text), "%s: ", who);
         n = strlen(t_why.text);
     }
     va_list again;
@@ -671,11 +687,17 @@ static int is_text(const char *s, int64_t len) {
 
 void PION_FFMPEG_SAME_BUILD(void) {} // pion_ffmpeg_build.h
 
+#include "pion_ffmpeg_nvidia.h"
+
 int32_t pion_ffmpeg_has_codec(const char *name, int64_t len, int32_t encoder) {
     if (!is_text(name, len)) {
         return 0;
     }
-    return (encoder ? avcodec_find_encoder_by_name(name) : avcodec_find_decoder_by_name(name)) != NULL;
+    const AVCodec *codec = encoder ? avcodec_find_encoder_by_name(name) : avcodec_find_decoder_by_name(name);
+    if (IS_OURS && encoder && codec != NULL && is_nvenc(codec->name)) {
+        return nvenc_works(codec);
+    }
+    return codec != NULL;
 }
 
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -2764,10 +2786,10 @@ static int32_t offer_device_with(reader_t *r, AVCodecContext *c, const AVCodec *
         return c->hw_device_ctx == NULL ? PION_FFMPEG_E_NOMEM : 0;
     }
     const AVCodecHWConfig *hw;
-    for (int i = 0; (hw = avcodec_get_hw_config(codec, i)) != NULL; i++) {
+    for (int i = 0; (hw = nth_device(codec, i)) != NULL; i++) {
         int known = (hw->device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX && !inside) ||
                     hw->device_type == AV_HWDEVICE_TYPE_VAAPI || hw->device_type == AV_HWDEVICE_TYPE_D3D11VA ||
-                    (hw->device_type == AV_HWDEVICE_TYPE_CUDA && c->height % 2 == 0); // see `copy_from_cuda`
+                    (hw->device_type == AV_HWDEVICE_TYPE_CUDA && c->height % 2 == 0 && has_nvidia()); // see `copy_from_cuda`
         if (!known || (hw->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) == 0) {
             continue;
         }
@@ -6295,7 +6317,7 @@ static int32_t pick_pixel_format(const AVCodecContext *ctx, const AVCodec *codec
         *out = want != AV_PIX_FMT_NONE ? want : deep ? AV_PIX_FMT_YUV420P10 : AV_PIX_FMT_YUV420P;
         return sws_isSupportedOutput(*out) ? 0 : PION_FFMPEG_E_BAD_ARG;
     }
-    if (deep && want == AV_PIX_FMT_NONE) {
+    if (deep && want == AV_PIX_FMT_NONE && !is_shallow(codec)) {
         int best = 0;
         for (const enum AVPixelFormat *f = list; *f != AV_PIX_FMT_NONE; f++) {
             int rank = *f == AV_PIX_FMT_YUV420P10 ? 3 : *f == AV_PIX_FMT_P010 ? 2 : is_deep(*f);
@@ -6468,26 +6490,20 @@ static int has_h264_mf(const AVCodec *codec) {
     static _Atomic int known; // 0: not asked yet, 1: no, 2: yes
     int now = known;
     if (now == 0) {
-        AVCodecContext *c = avcodec_alloc_context3(codec);
-        if (c == NULL) {
-            return 0;
-        }
-        c->width = 640;
-        c->height = 480;
-        c->pix_fmt = AV_PIX_FMT_NV12;
-        c->time_base = (AVRational){1, 25};
-        c->framerate = (AVRational){25, 1};
-        c->bit_rate = 1000000;
-        now = known = avcodec_open2(c, codec, NULL) < 0 ? 1 : 2;
-        avcodec_free_context(&c);
+        now = known = opens_small(codec, AV_PIX_FMT_NV12) ? 2 : 1;
     }
     return now == 2;
 }
 #endif
 
-// The encoder for a codec when nobody names one: the first that FFmpeg has.
+// The encoder for a codec when nobody names one: the first that FFmpeg has. In a build of ours never one of NVIDIA's, which it has
+// on every machine.
 static const AVCodec *usual_encoder(enum AVCodecID id) {
     const AVCodec *codec = avcodec_find_encoder(id);
+    void *at = NULL;
+    while (IS_OURS && codec != NULL && (codec->id != id || !av_codec_is_encoder(codec) || is_nvenc(codec->name))) {
+        codec = av_codec_iterate(&at);
+    }
 #if defined(PION_FFMPEG_BUILD) && defined(_WIN32)
     // Our build has OpenH264 for a Windows without an encoder of its own, and there FFmpeg would always take it.
     const AVCodec *own = codec != NULL && strcmp(codec->name, "libopenh264") == 0 ? avcodec_find_encoder_by_name("h264_mf") : NULL;
@@ -6505,6 +6521,7 @@ static int32_t new_encoder(writer_t *w, encoder_t *e, enum AVMediaType type, con
         if (codec != NULL && codec->type != type) {
             return PION_FFMPEG_E_BAD_ARG;
         }
+        codec = lacks_card(codec) ? NULL : codec;
     } else if (fallback != AV_CODEC_ID_NONE) {
         codec = usual_encoder(fallback);
     }
@@ -6600,6 +6617,9 @@ static int is_chip_lacking(void) {
 // Why an encoder did not open. OpenH264 and Windows' own leave out what to do about pictures of a size they do not take, if
 // they say anything of it, and those of a Mac say a number.
 static int32_t refused(const AVCodecContext *c, const AVCodec *codec, int rc, int who) {
+    if (is_nvenc(codec->name)) {
+        return refused_by_card(codec, rc);
+    }
     const char *av1 = avcodec_find_encoder_by_name("libsvtav1") != NULL ? ", such as libsvtav1" : "";
     int is_large = (int64_t)FFALIGN(c->width, 16) * FFALIGN(c->height, 16) > 4096 * 2304; // H.264 counts in blocks
     if (strcmp(codec->name, "libopenh264") == 0 && is_large) {
@@ -7152,6 +7172,10 @@ static void set_usual_rate(AVCodecContext *c, const AVCodec *codec, int width, i
         // rate is for an encoder of the graphics card that knows no such thing.
         (void)av_opt_set(c->priv_data, "rate_control", "quality", 0);
         (void)av_opt_set_int(c->priv_data, "quality", 65, 0);
+    } else if (is_nvenc(codec->name)) {
+        // The same here; FFmpeg then tells the card no rate at all. AV1 counts up to 63, the others up to 51.
+        double worst = codec->id == AV_CODEC_ID_H264 ? 26 : codec->id == AV_CODEC_ID_HEVC ? 28 : 32;
+        (void)av_opt_set_double(c->priv_data, "cq", worst, 0);
 #if defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__)
     } else if (strcmp(codec->name, "h264_videotoolbox") == 0 || strcmp(codec->name, "hevc_videotoolbox") == 0) {
         // The same here. Only Macs with Apple's own processor can, says FFmpeg; the others get the rate.
@@ -7161,8 +7185,8 @@ static void set_usual_rate(AVCodecContext *c, const AVCodec *codec, int width, i
     }
 }
 
-// OpenH264 takes 2 Mbit/s for every size when nobody says anything, and the encoders of Windows and macOS get 200 kbit/s
-// from FFmpeg.
+// OpenH264 and those of NVIDIA take 2 Mbit/s for every size when nobody says anything, and the encoders of Windows and macOS get
+// 200 kbit/s from FFmpeg.
 static int is_blind(const AVCodec *codec) {
     static const char *const BLIND[] = {"libopenh264", "h264_mf", "hevc_mf", "h264_videotoolbox", "hevc_videotoolbox"};
     for (size_t i = 0; i < sizeof(BLIND) / sizeof(BLIND[0]); i++) {
@@ -7170,7 +7194,7 @@ static int is_blind(const AVCodec *codec) {
             return 1;
         }
     }
-    return 0;
+    return is_nvenc(codec->name);
 }
 
 // By itself OpenH264 makes one keyframe for a film without cuts, so that no player can go to a place in it, and codes the
@@ -7189,7 +7213,7 @@ static int is_quality_said(const AVCodec *codec, const AVCodecContext *c, const 
                                       "rc_mode", "x264-params", "x265-params", "svtav1-params", "aom-params", "constant_bit_rate",
                                       "rate_control"};
     const AVCodecDescriptor *d = avcodec_descriptor_get(codec->id);
-    int constant = c->bit_rate == 200000 || is_blind(codec) || strstr(codec->name, "_nvenc") != NULL;
+    int constant = c->bit_rate == 200000 || is_blind(codec);
     if (!constant || d == NULL || (d->props & AV_CODEC_PROP_LOSSY) == 0) {
         return 1;
     }
@@ -7357,7 +7381,7 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
         tell_ticks(c, e->shown);
 #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(61, 19, 100)
         // Before 7.1 those of NVIDIA take a B-frame to be a tick of the clock late, and no container accepts the times.
-        c->max_b_frames = strstr(codec->name, "_nvenc") != NULL ? 0 : c->max_b_frames;
+        c->max_b_frames = is_nvenc(codec->name) ? 0 : c->max_b_frames;
 #endif
     }
     c->sample_aspect_ratio = (AVRational){1, 1};

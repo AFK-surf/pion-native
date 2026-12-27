@@ -801,17 +801,20 @@ static void test_surface_refusals(void) {
     pion_ffmpeg_surface_return(NULL);
     is_picture(s, &film, 0);
     close_surface(x.h, s, 0);
-    // What is too large as RGBA is too large.
-    char wide[512];
-    static const char dark[PION_FFMPEG_MAX_SIDE + 1];
-    FILE *f = fopen(at(wide, "surface.y4m"), "wb");
-    CHECK(f != NULL && fprintf(f, "YUV4MPEG2 W%d H1 F25:1 Ip A1:1 Cmono\nFRAME\n", (int)sizeof(dark)) > 0);
-    CHECK(fwrite(dark, 1, sizeof(dark), f) == sizeof(dark) && fclose(f) == 0);
-    int64_t large = open_surfaces(wide, PICTURES, 1, 1);
-    EQ(pion_ffmpeg_reader_next_decoded(large, &out, info), PION_FFMPEG_E_LIMIT);
-    CHECK(out == NULL && pion_ffmpeg_reader_surfaces(large) == 0);
-    EQ(pion_ffmpeg_reader_close(large), 0);
-    CHECK(unlink(wide) == 0);
+    if (av_find_input_format("yuv4mpegpipe") != NULL) { // What is too large as RGBA is too large.
+        char wide[512];
+        static const char dark[PION_FFMPEG_MAX_SIDE + 1];
+        FILE *f = fopen(at(wide, "surface.y4m"), "wb");
+        CHECK(f != NULL && fprintf(f, "YUV4MPEG2 W%d H1 F25:1 Ip A1:1 Cmono\nFRAME\n", (int)sizeof(dark)) > 0);
+        CHECK(fwrite(dark, 1, sizeof(dark), f) == sizeof(dark) && fclose(f) == 0);
+        int64_t large = open_surfaces(wide, PICTURES, 1, 1);
+        EQ(pion_ffmpeg_reader_next_decoded(large, &out, info), PION_FFMPEG_E_LIMIT);
+        CHECK(out == NULL && pion_ffmpeg_reader_surfaces(large) == 0);
+        EQ(pion_ffmpeg_reader_close(large), 0);
+        CHECK(unlink(wide) == 0);
+    } else {
+        printf("skipped: a surface that is too large, no Y4M in this build\n");
+    }
     // No handle is left: that picture is lost, and said to be.
     static int64_t bells[4096];
     int n = 0;

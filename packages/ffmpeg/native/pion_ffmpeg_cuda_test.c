@@ -136,7 +136,7 @@ static void sizes(void) {
 }
 
 int main(int argc, char **argv) {
-    static const char *const ENCODERS[] = {"h264_nvenc", "hevc_nvenc", "mpeg2video", "mjpeg", "libvpx-vp9"};
+    static const char *const ENCODERS[] = {"h264_nvenc", "hevc_nvenc", "mpeg2video", "mpeg4", "mjpeg", "libvpx", "libvpx-vp9"};
     static const int AT[] = {0, 1, 7, 12, 13, 39};
     pion_ffmpeg_set_log_level(-8);
     sizes();

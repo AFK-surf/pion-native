@@ -3927,6 +3927,64 @@ static void test_cores_ahead(int64_t io) {
   pion_aio_group_exit();
   IS(over, 900);
 }
+/* This thread only starts tasks and does none of them itself: not as many lie there as it would let go first. Where each has
+ * something to do, whoever looks helps it each time, though it gets on with starting them. Where they are over at once it is
+ * left to itself sooner or later; with a sanitizer none is. */
+int64_t pion_aio_test_got_on(int32_t several);
+static void for_a_while(fjob *j) {
+  works(50);
+  in_any_order(j);
+}
+static void test_cores_only_starts(int64_t io) {
+  static fjob j[500];
+  _Atomic int over = 0;
+  int64_t left = 0;
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 500; i++) {
+    j[i] = (fjob){.f = for_a_while, .io = io, .a = (int64_t)(uintptr_t)&over};
+    fgo(&j[i]);
+    while (atomic_load(&over) < (i < 10 ? i + 1 : i - 60)) {}
+    if (i == 9) left = pion_aio_test_got_on(1); /* one of them had four by now, so it is known how long the third took */
+  }
+  while (atomic_load(&over) < 500) {}
+  IS(pion_aio_test_got_on(1), left);
+  int64_t end = now_us() + 5000000;
+  while (TIMES(1, 0) && pion_aio_test_got_on(1) == left) {
+    CHECK(now_us() < end);
+    atomic_store(&over, 0);
+    for (int i = 0; i < 60; i++) {
+      j[i] = (fjob){.f = in_any_order, .io = io, .a = (int64_t)(uintptr_t)&over};
+      fgo(&j[i]);
+    }
+    while (atomic_load(&over) < 60) {}
+  }
+  pion_aio_group_exit();
+}
+/* A single one is left to a thread that gets on, however long it takes. Once a second one lies there too somebody takes one. */
+void pion_aio_test_get_on(int32_t yes);
+static void test_cores_last_one(int64_t io) {
+  fjob j[2];
+  _Atomic int over = 0;
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 4 * g_cores; i++) { /* so it is known how long they take */
+    j[0] = (fjob){.f = for_a_while, .io = io, .a = (int64_t)(uintptr_t)&over};
+    fgo(&j[0]);
+    UNTIL(atomic_load(&over) > i);
+  }
+  pion_aio_test_get_on(2);
+  atomic_store(&over, 0);
+  for (int i = 0; i < 2; i++) {
+    j[i] = (fjob){.f = for_a_while, .io = io, .a = (int64_t)(uintptr_t)&over};
+    fgo(&j[i]);
+    UNTIL(atomic_load(&over) >= i);
+    int64_t left = pion_aio_test_got_on(0);
+    UNTIL(pion_aio_test_got_on(0) - left >= 3 || atomic_load(&over) > i);
+    IS(over, i);
+  }
+  pion_aio_group_exit();
+  IS(over, 2);
+  pion_aio_test_get_on(0);
+}
 /* One that its starter waits for at once begins there, and no thread is called for it. */
 static int begins_here(int64_t io, int waits) {
   fjob j = {.f = here, .io = io, .waits = waits};
@@ -3952,7 +4010,6 @@ static void test_cores_lone(int64_t io) {
 }
 /* Who waits for another thread stays awake for that only while its own has nothing else to do, and a task that lies here and has
  * not begun is something: or that other thread would do all of them, one after the other. */
-void pion_aio_test_get_on(int32_t yes);
 static void sends_from_here(fjob *j) { IS(__wrap_pion_chan_send(j->in, 1), 1); }
 static void *waits_for_both(void *p) { /* a new thread: it has not looked on in vain yet */
   fjob *of = p, j = {.f = sends_from_here, .io = of->io, .in = of->in};
@@ -5309,6 +5366,7 @@ static void test_cores_usable(void) {
 }
 #endif
 #include "pion_aio_woken_test.h"
+#include "pion_aio_fresh_test.h"
 #ifdef __linux__
 static int has_any(const char *kind) { /* whether this program has a descriptor of that kind */
   DIR *d = opendir("/proc/self/fd");
@@ -5343,6 +5401,8 @@ static void test_cores(int32_t cores) {
   RUN(test_chan_by_chance(io, 0)); /* one whom a plain thread wakes goes on at its own thread, also if that computes */
   RUN(test_cores_spread(io));
   RUN(test_cores_ahead(io));
+  RUN(test_cores_only_starts(io));
+  RUN(test_cores_last_one(io));
   RUN(test_cores_lone(io));
   RUN(test_cores_begins_first(io));
   RUN(test_cores_compute(io));
@@ -5368,6 +5428,7 @@ static void test_cores(int32_t cores) {
   RUN(test_cores_set(io));
   RUN(test_cores_apart(io));
   RUN(test_cores_apart_sending(io));
+  test_fresh(io, cores);
   test_woken(io);
   RUN(test_cores_crowd(io));
   RUN(test_cores_one_line(io));

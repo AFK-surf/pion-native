@@ -122,15 +122,29 @@ static int64_t now_ns(void) {
   return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 #endif
+#ifdef PION_AIO_TESTING
+/* So many of these locks this thread has: with one of them nobody is told anything, see `to_tell`. */
+static _Thread_local int32_t t_locks;
+static __attribute__((noinline)) void has_lock(int32_t n) { t_locks += n; }
+static __attribute__((noinline)) void has_none(void) {
+  if (!t_locks) return;
+  fprintf(stderr, "aio: a thread is told something with the lock of an Io held\n");
+  abort();
+}
+#endif
 /* A lock that threads share is known to a `fork`, and taken in the same order as there, or the tests end here. */
 #if defined(PION_AIO_TESTING) && !defined(_WIN32)
 static void lock_known(const void *m, const char *name), lock_in_order(const void *m, const char *name), lock_left(const void *m);
-#define mu_lock(m) (lock_in_order(m, #m), mu_lock(m))
-#define mu_unlock(m) (lock_left(m), mu_unlock(m))
+#define mu_lock(m) (lock_in_order(m, #m), mu_lock(m), has_lock(1))
+#define mu_unlock(m) (has_lock(-1), lock_left(m), mu_unlock(m))
 #define pthread_mutex_lock(m) (lock_in_order(m, #m), pthread_mutex_lock(m))
 #define pthread_mutex_trylock(m) (lock_known(m, #m), pthread_mutex_trylock(m)) /* it waits for nobody */
 #define pthread_mutex_unlock(m) (lock_left(m), pthread_mutex_unlock(m))
 #else
+#ifdef PION_AIO_TESTING
+#define mu_lock(m) (mu_lock(m), has_lock(1))
+#define mu_unlock(m) (has_lock(-1), mu_unlock(m))
+#endif
 #define lock_known(m, name) ((void)0)
 #endif
 #ifdef PION_AIO_TESTING
@@ -399,6 +413,7 @@ typedef struct {
   _Atomic int32_t hands;
 #endif
   _Atomic int32_t brief; /* the last task that told was over without ever waiting, on whichever thread */
+  _Atomic int64_t lasts; /* what idle threads take from others keeps them busy for so many ns, about; 0: they took nothing yet */
   /* fake */
   fobj *fakes;
   int32_t *order, order_len;
@@ -3236,9 +3251,23 @@ int32_t pion_aio_group_enter(int64_t h) {
   unpin(s);
   return 0;
 }
+#ifdef FIBERS
+/* With the Io's lock. A task that told its result is still about to end at another thread, which takes it less than it would take
+ * this one to sleep and to be woken. 1: they are all over. */
+#define TAIL_NS 3000
+static __attribute__((noinline)) int group_looks(const group *g) {
+  if (!may_look_on()) return 0;
+  mu_unlock(&g->io->lock);
+  for (int64_t end = now_ns() + TAIL_NS; __atomic_load_n(&g->live, __ATOMIC_RELAXED) > 0 && now_ns() < end;)
+    for (int i = 0; i < 8; i++) relax();
+  mu_lock(&g->io->lock);
+  return g->live <= 0;
+}
+#endif
 static void group_wait(group *g) {
 #ifdef FIBERS
   while (g->live > 0 && g->io->mode == PION_AIO_FIBERS) {
+    if (g->at && group_looks(g)) break;
     g->waiter = t_sched->cur;
     mu_unlock(&g->io->lock);
     fiber_park(t_sched);
@@ -3346,7 +3375,7 @@ static int64_t task_new(int64_t h, fiber *fib, unsigned pins, task **out) {
     /* Only the thread of the group starts and finishes its local tasks. It takes the lock again after the last
      * closure is gone. Until then the group and the Io wait for them all, even if a closure itself waits. */
     if (!fib || g->at || ++g->local == 1) {
-      g->live++;
+      __atomic_store_n(&g->live, g->live + 1, __ATOMIC_RELAXED); /* `group_looks` */
       io->active++;
     }
     t->next = g->tasks;
@@ -3370,14 +3399,44 @@ void pion_aio_task_begin(int64_t h) {
   slot *s = pin(h, K_TASK); /* until `pion_aio_task_end` */
   t_task = s ? s->p : NULL;
 }
-/* With the Io's lock: one less for which the group waits. */
-static void group_less(group *g) {
-  g->io->active--;
-  if (--g->live) return;
+/* One less for which the group waits. */
+static __attribute__((noinline)) void group_less(group *g) {
+  io_t *io = g->io;
 #ifdef FIBERS
-  if (g->waiter) { fiber_wake(g->waiter); g->waiter = NULL; }
+  sched *told = NULL;
 #endif
-  cv_all(&g->io->cond);
+  mu_lock(&io->lock);
+  io->active--;
+  int32_t left = g->live - 1;
+  __atomic_store_n(&g->live, left, __ATOMIC_RELAXED);
+  if (!left) {
+#ifdef FIBERS
+    if (g->waiter) { told = fiber_waited(g->waiter); g->waiter = NULL; }
+#endif
+    cv_all(&io->cond);
+  }
+  mu_unlock(&io->lock); /* that was the last of the group for this thread */
+#ifdef FIBERS
+  if (told) fiber_told(told);
+#endif
+}
+/* With the Io's lock, but for the moment in which another thread is told. Whoever waits looks under the lock, so all that are on
+ * the list are still there. */
+static __attribute__((noinline)) void waits_over(task *t) {
+  for (waiting *w; (w = t->waits);) {
+    t->waits = w->next;
+    w->over = 1;
+#ifdef FIBERS
+    if (w->f) {
+      sched *told = fiber_waited(w->f);
+      if (!told) continue;
+      mu_unlock(&t->io->lock);
+      fiber_told(told);
+      mu_lock(&t->io->lock);
+    } else
+#endif
+      cv_one(&w->cond);
+  }
 }
 /* With its pin. `holds`: its closure is still there, and whoever runs it says when it is gone. */
 static void task_over(task *t, int holds) {
@@ -3402,15 +3461,7 @@ static void task_over(task *t, int holds) {
   else t->in->tasks = t->next;
   if (t->next) t->next->prev = t->prev;
   t->over = 1;
-  for (waiting *w = t->waits, *next; w; w = next) { /* whoever waits looks under the lock, so all of them are still there */
-    next = w->next;
-    w->over = 1;
-#ifdef FIBERS
-    if (w->f) fiber_wake(w->f);
-    else
-#endif
-      cv_one(&w->cond);
-  }
+  if (t->waits) waits_over(t);
   mu_unlock(&io->lock);
 #ifdef FIBERS
   if (fib) {
@@ -3432,20 +3483,21 @@ static void task_over(task *t, int holds) {
   close_handle(t->self);
   group *g = t->in;
   unpin(s);
-  if (!holds) {
-    mu_lock(&io->lock);
-    group_less(g);
-    mu_unlock(&io->lock);
-  }
+  if (!holds) group_less(g);
   io_unref(io);
 }
 #ifdef FIBERS
 /* The fiber of a task that is over has let go of its closure, and so of all that the task held. */
 static void task_gone(group *g) {
+  if (g->at) { group_less(g); return; }
+  if (--g->local) return;
   io_t *io = g->io;
-  if (!g->at && --g->local) return;
   mu_lock(&io->lock);
-  group_less(g);
+  io->active--;
+  if (!--g->live) {
+    if (g->waiter) { fiber_resume(g->waiter); g->waiter = NULL; } /* it is at this thread as they all are, so nobody has to be told */
+    cv_all(&io->cond);
+  }
   mu_unlock(&io->lock);
 }
 #endif
@@ -3494,9 +3546,7 @@ static void worker_run(worker *w) {
   pion_aio_task_end();
   pion_rc_dec(w->closure); /* what it held is closed before the group, or `shutdown`, is back */
   t_holds = NULL;
-  mu_lock(&g->io->lock);
-  group_less(g);
-  mu_unlock(&g->io->lock); /* the group's own thread joins this one before it lets go of the two */
+  group_less(g); /* the group's own thread joins this one before it lets go of the two */
   atomic_store(&w->gone, 1);
 }
 #ifdef _WIN32

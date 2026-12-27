@@ -1,0 +1,100 @@
+///| A server for small requests that come at a fixed rate: `steady PORT CORES KIND TURNS`. Each is 64 bytes, and as many go back.
+///|
+///| - `here`: the connection's own task computes for it.
+///| - `task`: a task is started for each request, which computes and answers.
+///| - `all`: `io.all` over four that compute at the same time, then the answer.
+///|
+///| Each of those computes for `TURNS` turns. `steady turns` prints how many of them take a millisecond on this machine.
+
+import "aio"
+
+fn work(seed : UInt64, times : Int) -> UInt64 {
+  let mut x = seed
+  let mut acc = 0UL
+  for _ in 0..<times {
+    x = x * 6364136223846793005UL + 1442695040888963407UL
+    acc = acc ^ (x >> 29)
+  }
+  acc
+}
+
+fn turns_of_ms() -> Int {
+  let mut best = 0
+  let mut sum = 0UL
+  for i in 0..<50 {
+    let from = clock_monotonic_us()
+    sum = sum ^ work(i.to_int64().to_uint64(), 2000000)
+    let us = (clock_monotonic_us() - from).to_int()
+    let n = 2000000 / us * 1000
+    if n > best { best = n }
+  }
+  if sum == 1UL { 1 } else { best } // the work must not be left out
+}
+
+/// `first` back, once that was computed: what comes out goes to the client, so none of it can be left out.
+fn computed(first : Byte, turns : Int) -> Byte {
+  if work(first.to_int().to_int64().to_uint64(), turns) == 1UL { b'y' } else { first }
+}
+
+fn serve(io : aio::Io, c : aio::Conn, kind : String, turns : Int) -> Unit {
+  let buf = Bytes::new(4096)
+  let items : Array[Int] = [0, 1, 2, 3]
+  io.group(fn(g) {
+    while io.recv(c, buf) is Ok(n) && n > 0 {
+      match kind {
+        "task" => {
+          let first = buf[0]
+          let _ = io.start(g, fn() {
+            let answer = Bytes::new(n)
+            answer[0] = computed(first, turns)
+            let _ = io.send(c, answer)
+          })
+        }
+        "all" => {
+          let first = buf[0]
+          match io.all(items, fn(_) -> Result[Byte, aio::IoError] { Ok(computed(first, turns)) }) {
+            Ok(done) => buf[0] = done[3]
+            Err(_) => return
+          }
+          if io.send(c, buf, len=n) is Err(_) { return }
+        }
+        _ => {
+          buf[0] = computed(buf[0], turns)
+          if io.send(c, buf, len=n) is Err(_) { return }
+        }
+      }
+    }
+  })
+}
+
+fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
+  let at = args.length() - 4
+  let port = args[at].to_int().unwrap_or(18900)
+  let cores = args[at + 1].to_int().unwrap_or(1)
+  let kind = args[at + 2]
+  let turns = args[at + 3].to_int().unwrap_or(1000)
+  let io = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=10000, cores=cores)?
+  let l = io.listen("127.0.0.1", port)?
+  io.group(fn(g) -> Result[Unit, aio::IoError] {
+    while true {
+      let c = io.accept(l)?
+      let _ = io.start(g, fn() { serve(io, c, kind, turns) })
+    }
+    Ok(())
+  })
+}
+
+pub fn main(world : World) -> Int {
+  let args = args_get(world)
+  if args[args.length() - 1] == "turns" {
+    io_println(world, "\{turns_of_ms()}")
+    return 0
+  }
+  match run(world, args) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "error: " + e.message())
+      1
+    }
+  }
+}

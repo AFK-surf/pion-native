@@ -340,7 +340,8 @@ change or go. What to know before you try it:
 - **By itself it uses one core**: every task runs on the thread that opened its group. `open(.., cores=4)` lets it use up to
   four, `cores=0` as many as the process may use, by its affinity and by the limit of its container (`cpu.max`; on macOS all the machine has), and the
   program stays the same. On Windows it is one for now, whatever `cores` says. The threads come when there is work for them and stay until `shutdown`. It is worth it for thousands
-  of connections, or where each task computes for more than some 10 to 20 µs; [smaller ones](#more-than-one-core) get slower.
+  of connections, for several tasks at a time that compute for some 10 µs or more each, or for many of 5 µs (up to 0.13.1 from 10 to 20 µs on);
+  [smaller ones](#more-than-one-core) take longer than on one core.
 - **On one core, tasks go on in groups when very many are busy** (since 0.13.0). Once 700 others have a turn before a task has its next one,
   most of what it needs is no longer in the processor's cache. So 64 of them go on again and again for 1 to 4 ms, then the next ones. Where the next turn comes
   sooner, all take turns in order. With 1000 to 5000 busy connections groups give 17 to 42% more answers a second, and [some come later](#many-busy-connections-on-one-core).
@@ -564,30 +565,38 @@ talk. Then some of those tasks go on at the other core, once a round over all of
 the other, twice in a row; measuring that takes some 40 ms, up to 0.2 s with thousands of clients, and the numbers here are from after that.
 Where a few tasks compute a lot, let them start new tasks for that: those go to whoever has time at once.
 
-Small tasks that never wait, all of one `io.all` in a group that is open already, µs for the whole call:
+Small tasks that never wait, all of one `io.all` in a group that is open already, µs for the whole call (after 0.13.1; medians of GitHub's machines,
+with AMD and Intel processors and with Linux 6.8 and 7.0: six of them for one core, 16 for the others):
 
-| Tasks | Each computes | Linux | One core | `cores=2` | `cores=4` |
-| --- | --- | --- | --- | --- | --- |
-| 1 | nothing | 7.0 | 0.7 | 1.0 | 1.0 |
-| 1 | nothing | 6.8 | 0.8 | 1.1 | 1.1 |
-| 4 | nothing | 7.0 | 2.4 | 3.6 | 4.6 |
-| 4 | nothing | 6.8 | 2.7 | 3.9 | 3.8 |
-| 16 | nothing | 7.0 | 8.8 | 13.1 | 13.1 |
-| 16 | nothing | 6.8 | 8.8 | 13.2 | 12.8 |
-| 1 | 12 µs | 7.0 | 12.4 | 12.7 | 12.8 |
-| 1 | 12 µs | 6.8 | 12.4 | 12.6 | 12.6 |
-| 2 | 12 µs | 7.0 | 24.4 | 28.2 | 28.1 |
-| 2 | 12 µs | 6.8 | 24.4 | 29.3 | 29.4 |
-| 4 | 12 µs | 7.0 | 48.2 | 42.2 | 42.1 |
-| 4 | 12 µs | 6.8 | 48.2 | 43.1 | 47.5 |
-| 16 | 12 µs | 7.0 | 192 | 152 | 139 |
-| 16 | 12 µs | 6.8 | 192 | 151 | 138 |
+| Tasks | Each computes | One core | `cores=2` | `cores=4` |
+| --- | --- | --- | --- | --- |
+| 1 | nothing | 0.6 | 1.0 | 1.0 |
+| 4 | nothing | 1.5 | 3.6 | 3.3 |
+| 16 | nothing | 4.9 | 11.0 | 10.7 |
+| 4 | 2 µs | 9.6 | 12.2 | 12.0 |
+| 16 | 2 µs | 37.2 | 45.1 | 45.0 |
+| 1 | 5 µs | 5.6 | 6.0 | 6.0 |
+| 2 | 5 µs | 11.0 | 10.8 | 12.3 |
+| 4 | 5 µs | 21.7 | 21.3 | 24.2 |
+| 16 | 5 µs | 85.8 | 61.0 | 54.8 |
+| 1 | 12 µs | 12.7 | 13.0 | 13.0 |
+| 2 | 12 µs | 25.1 | 16.0 | 22.3 |
+| 4 | 12 µs | 50.0 | 34.3 | 33.1 |
+| 16 | 12 µs | 199 | 118 | 83.9 |
 
 A group of its own around such a call adds 0.5 to 2 µs (up to 0.11.0 26 to 96 µs each time). The first one of a thread takes some 110 to
 200 µs, and so does one after a second or two without any, since it opens a ring.
 
-So more cores are worth it from some 10 to 20 µs in each task and several of them, or with many connections. A single
-task that is waited for at once, as here, begins on the thread that waits, without waking another one. One that you `start`
+So more cores are worth it for several tasks of some 10 µs or more at a time, for many of 5 µs, or with many connections. What takes less than
+about 5 µs is better not split up: with several cores each task costs some 0.5 µs more than with one, and to wake a thread that is to help takes 5 to 12 µs, longer than such a task itself.
+
+Where tasks last some 5 to 20 µs, a thread that is through with one stays awake for up to 10 µs for the next (after 0.13.1), but not on macOS, where that brought less than it cost.
+It takes processor time: calls as in the table, one behind the other without a pause, take 21 to 24% more of it in the same time with two cores than in 0.13.1, and 32 to 40% more with four.
+In a server on four cores that is half idle a request takes as much as before, to within 3% (10,000 and 100,000 requests a second, 2 µs of work in each). With an `io.all` of four
+tasks of 5 µs in each request half of the answers come 3 to 18% sooner, and the slowest 1% 10 to 31%. With 10,000 of these a second each takes 9% less to 4% more processor time, but 9 to 11%
+more on an EPYC 9V45; with 40,000 it is 1% less to 7% more, most on a Xeon 6973P-C. With more of them than it can answer, the server answers as many as before, to within 1.3%.
+
+A single task that is waited for at once, as here, begins on the thread that waits, without waking another one. One that you `start`
 while you compute yourself goes to another core: 20 ms there and 20 ms here take 20 ms together with `cores=2`.
 
 #### Against zio
@@ -686,7 +695,7 @@ Processor time for 4 KB of a file through the page cache, µs: btrfs does far mo
 
 Where it loses:
 
-- **Small tasks take longer with several cores than with one**, see [the table](#more-than-one-core).
+- **Tasks of up to some 2 µs take longer with several cores than with one**, and a few of 5 µs gain nothing, see [the table](#more-than-one-core).
 - **Against Go and Tokio**: with four cores ten thousand tasks that sleep at once take 1.6 to 1.9 times as long as in Go, and 2.4 to 2.9 times as long as in Tokio. With eight connections that
   only send or only receive these two get 2 to 13% more done, and Go 9 to 12% more where one task sends to a thousand that work on what they get. With one core Go passes messages from one
   task to a thousand 1.2 to 2.2 times as fast. See [the full table](bench/zio/README.md#what-came-out).

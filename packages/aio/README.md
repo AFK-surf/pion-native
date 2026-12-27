@@ -370,9 +370,11 @@ change or go. What to know before you try it:
 - Another task may run wherever yours waits. A `Mutex` keeps them out all the same.
 - A task has 8 MiB of stack, as a thread does, and only what it used takes memory. One that needs more ends the program with
   a message that says so, unless the program handles `SIGSEGV` (on macOS `SIGBUS`) itself. A C function with very large variables ends it the
-  same way. On Linux that takes a Pion newer than 0.2.0: in C that 0.2.0 or an older one compiled, and in a library that came compiled without
-  `-fstack-clash-protection`, a function whose own variables take more than 1 MiB may step over the guard below the stack and write into
-  something else, as on any thread.
+  same way. On Linux that takes a Pion newer than 0.2.0: C that 0.2.0 or an older one compiled, and a library that came compiled without
+  `-fstack-clash-protection`, may step over the guard below the stack, as on any thread. This guard is 1 MiB. Up to Linux 6.12 all of it is
+  closed, so that takes a function whose own variables take more than 1 MiB. From Linux 6.13 on only its upper and its lower 32 KiB are closed
+  (64 KiB on arm64), so a function with more variables than that may get past the upper end. Nobody uses what lies between the two, so
+  nothing is overwritten there, but the program goes on without that message. Only what gets past the lower end as well writes into something else.
 - A `Mutex` that somebody took while no `Io` with `Fibers` was open, and still has, is one this library knows nothing of: a
   task that wants it keeps its thread asleep until it is free. Open the `Io` first.
 - Files: a read that the page cache can answer and a write of up to 64 KiB through the cache are done at once, since the ring
@@ -385,17 +387,17 @@ change or go. What to know before you try it:
 - A task has its stack from its first step to its last, so ten thousand that never wait need one, for all of them. Whoever
   starts a task may let others go first, once 64 it started have not begun.
   A thread keeps up to 64 idle stacks once others have gone unused for a while.
-- On Linux, `mprotect` gives each stack a guard at the cost of two memory mappings per stack. With several cores,
-  after the first few stacks, `Fibers` prepares up to 64 at a time. The mappings of such a batch go back together with
-  its last stack, so there may be more of them than the tasks need just then. From Linux 6.13 on, `Fibers` can use
-  `MADV_GUARD_INSTALL` for some of the guards, and for all new stacks once about 16,000 have a guard from `mprotect`.
-  It protects the same 1 MiB without splitting
-  the mapping. On Linux 7.0 we ran 500,000 tasks waiting on channels at once. Even with very little on each stack, the
-  process and its page tables together took about 5 GiB. A task with a connection also needs two handles.
-- Where the kernel refuses that call, `Fibers` keeps using `mprotect`. With `vm.max_map_count` at 65530, other mappings
-  leave room for about 32,000 stacks. If `start` or `concurrent` reports `Os(12)`, check available memory and that limit.
-  Use fewer tasks at once, raise the mapping limit if appropriate, or use a kernel with the new call. A task already
-  accepted waits for a free stack. On macOS we tried 20,000 tasks at once, on Windows 10,000.
+- On Linux, `Fibers` gets stacks ready before tasks need them, up to 64 at a time: with several cores from a thread's fifth one on, and
+  from Linux 6.13 on with one core too, as many as the thread has made so far. Such a batch goes back to the system as a whole, once none of it
+  is in use, so there may be more stacks than the tasks need just then. From Linux 6.13 on a batch is one memory mapping, whose guards
+  one call closes (`MADV_GUARD_INSTALL`), and a stack in it that was not used yet takes 4 KiB. On Linux 7.0 we ran 500,000 tasks waiting on
+  channels at once. Even with very little on each stack, the process and its page tables together took about 4 GiB. A task with a
+  connection also needs two handles.
+- Where the kernel does not know that call or refuses it, as for memory that the program locked (`mlockall`), `mprotect` closes each guard,
+  at the cost of two memory mappings per stack. With `vm.max_map_count` at 65530, other mappings leave room for about 32,000 stacks. If
+  `start` or `concurrent` reports `Os(12)`, check available memory and that limit. Use fewer tasks at once, raise the mapping limit if
+  appropriate, or use a kernel with the new call. A task already accepted waits for a free stack. On macOS we tried 20,000 tasks at once, on
+  Windows 10,000.
 - A read or write of a file goes on to its end when its task is canceled, as with threads.
 - If io_uring itself fails, or the epoll set, kqueue or completion port in its place, the program ends: with io_uring the kernel may still be
   writing to what the tasks gave it, and without the others no task could be told to go on.

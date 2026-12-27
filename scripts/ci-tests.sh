@@ -344,9 +344,22 @@ record_screen() { # the screen, the file
 }
 # }}}
 
+# pionc keeps the C that it compiled, and these two programs take the same of aio: begun at the same moment, each would have it
+# compiled. So the second one waits for the first.
+hello() {
+  status=0
+  "$PIONC" run packages/aio/examples/hello || status=$?
+  touch "$DIR/hello.over"
+  return "$status"
+}
+run_docs() { # aio, audio_out, whisper and the packages of FFmpeg: only text, so no FFmpeg is needed
+  while [ ! -e "$DIR/hello.over" ]; do sleep 0.2; done
+  "$PIONC" run packages/aio/e2e/docs
+}
+
 # The Linux runner has io_uring, so a run that leaves it out is a failure.
 run_aio() {
-  "$PIONC" run packages/aio/examples/hello &&
+  hello &&
     PION_AIO_REQUIRE_URING=1 "$PIONC" run packages/aio/e2e/threads &&
     "$PIONC" check --json packages/aio/e2e/other_package/app &&
     aio_none || return 1
@@ -548,7 +561,7 @@ if [ -n "${CI_CC:-}" ]; then
 fi
 start fmt check_fmt
 start check check
-start docs "$PIONC" run packages/aio/e2e/docs # aio, audio_out, whisper and the packages of FFmpeg: only text, so no FFmpeg is needed
+start docs run_docs
 start release_tags check_release_tags
 start changes check_changes
 start main_reuse python3 -B scripts/test_main_reuse.py

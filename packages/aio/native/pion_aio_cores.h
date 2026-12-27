@@ -481,6 +481,7 @@ static fiber *woken_get(seat *v) { /* its thread does, too */
   uint32_t t = atomic_load_explicit(&v->tail, memory_order_relaxed), h = atomic_load_explicit(&v->head, memory_order_acquire);
   while (h != t) {
     fiber *f = atomic_load_explicit(&v->woken[h % WOKEN], memory_order_relaxed);
+    gap(20);
     if (atomic_compare_exchange_weak(&v->head, &h, h + 1)) return f;
   }
   return NULL;
@@ -491,6 +492,7 @@ static int32_t woken_half(seat *v, fiber **out) { /* another one does */
     n -= n / 2;
     if (n > WOKEN / 2) continue; /* these two do not belong together */
     for (uint32_t i = 0; i < n; i++) out[i] = atomic_load_explicit(&v->woken[(h + i) % WOKEN], memory_order_relaxed);
+    if (n) gap(21);
     if (!n || atomic_compare_exchange_strong(&v->head, &h, h + n)) return (int32_t)n;
   }
 }
